@@ -11,13 +11,125 @@
   (import audio_rt.x64_obj_coff_dec :as cd)
   (import audio_rt_test_helpers :only (u32-at))
   (import compiler.check_helpers :only (bool-cases bytes-of fields= must-ok patch-bytes patch-u32-le u16-at))
-  (import x64_enc_mods.x64_enc_checks :only (check-insn check-mem with-dec-one))
+  (import x64_enc_mods.x64_enc_checks :only (check-insn check-mem exact-bytes with-dec-one))
   (export t-gpr-limits t-branches t-elf-limits t-coff-limits t-obj-and-unwind-bounds)
 
+  ;; Legal selectors and immediates outside the direct-mode decoder's subset, pinned to the exact bytes
+  ;; `llvm-objdump` reads back as the instruction named on each row. Selector checks follow the hardware,
+  ;; so `adc`/`sbb`, the rotates, the packed-integer and FMA opcodes, a shift count of 32, a signed
+  ;; immediate byte, and every `movabs` value encode, while operands the hardware never defined don't.
+  (def- t-legal-selectors () -> bool
+    (bool-cases exact-bytes
+        ((enc/x-alu-rr (enc/buf-new) 2 1 0 1) (list 72 17 200)) ;; adc-rr
+        ((enc/x-alu-rr (enc/buf-new) 3 1 0 1) (list 72 25 200)) ;; sbb-rr
+        ((enc/x-alu-ri (enc/buf-new) 2 1 0 1000) (list 72 129 208 232 3 0 0)) ;; adc-ri
+        ((enc/x-alu-ri (enc/buf-new) 3 0 0 -5) (list 131 216 251)) ;; sbb-ri8
+        ((enc/x-shift-ri (enc/buf-new) 0 0 0 32) (list 193 192 32)) ;; rol
+        ((enc/x-shift-ri (enc/buf-new) 1 1 0 64) (list 72 193 200 64)) ;; ror64
+        ((enc/x-shift-cl (enc/buf-new) 2 1 0) (list 72 211 208)) ;; rcl-cl
+        ((enc/x-shift-ri (enc/buf-new) 3 0 0 -1) (list 193 216 255)) ;; rcr
+        ((enc/x-shift-ri (enc/buf-new) 4 0 0 32) (list 193 224 32)) ;; shl32
+        ((enc/x-shift-ri (enc/buf-new) 5 0 0 255) (list 193 232 255)) ;; shr255
+        ((enc/x-shift-ri (enc/buf-new) 7 1 0 -128) (list 72 193 248 128)) ;; sar-neg128
+        ((enc/x-movabs (enc/buf-new) 0 -1 -1) (list 72 184 255 255 255 255 255 255 255 255)) ;; movabs-m1
+        ((enc/x-movabs (enc/buf-new) 9 -2147483648 2147483648) (list 73 185 0 0 0 128 0 0 0 128)) ;; movabs-min
+        ((enc/x-movabs (enc/buf-new) 0 4294967295 -2147483648) (list 72 184 255 255 255 255 0 0 0 128)) ;; movabs-mix
+        ((enc/x-vshufps (enc/buf-new) 0 1 2 -1) (list 197 240 198 194 255)) ;; vshufps-m1
+        ((enc/x-vshufps256 (enc/buf-new) 0 1 2 -128) (list 197 244 198 194 128)) ;; vshufps256-neg128
+        ((enc/x-vpsrad-ri (enc/buf-new) 0 1 -1) (list 197 249 114 225 255)) ;; vpsrad-m1
+        ((enc/x-vblendps256 (enc/buf-new) 0 1 2 255) (list 196 227 117 12 194 255)) ;; vblendps255
+        ((enc/x-vint256-rr (enc/buf-new) 1 252 0 1 2) (list 197 245 252 194)) ;; vpaddb-ymm
+        ((enc/x-vint256-rm (enc/buf-new) 1 248 0 1 3 0) (list 197 245 248 3)) ;; vpsubb-ymm
+        ((enc/x-vfp256-rr (enc/buf-new) 0 85 0 1 2) (list 197 244 85 194)) ;; vandn-ymm
+        ((enc/x-vfp256-rr (enc/buf-new) 1 86 0 1 2) (list 197 245 86 194)) ;; vorpd-ymm
+        ((enc/x-vfma256-rr (enc/buf-new) 154 0 1 2) (list 196 226 117 154 194)) ;; vfmsub132ps-ymm
+        ((enc/x-vfma256-rr (enc/buf-new) 158 0 1 2) (list 196 226 117 158 194)) ;; vfnmsub132ps-ymm
+        ((enc/x-vfma256-rm (enc/buf-new) 174 0 1 3 0) (list 196 226 117 174 3)) ;; vfnmsub213ps-ymm
+        ((enc/x-vfma256-rr (enc/buf-new) 190 0 1 2) (list 196 226 117 190 194)) ;; vfnmsub231ps-ymm
+        ((enc/x-vfma-rr (enc/buf-new) 150 0 1 2) (list 196 226 113 150 194)) ;; vfmaddsub132ps
+        ((enc/x-vfma-rr (enc/buf-new) 155 0 1 2) (list 196 226 113 155 194)) ;; vfmsub132ss
+        ((enc/x-vint-rr (enc/buf-new) 1 96 0 1 2) (list 197 241 96 194)) ;; vpunpcklbw
+        ((enc/x-vint256-rr (enc/buf-new) 1 116 0 1 2) (list 197 245 116 194)) ;; vpcmpeqb-ymm
+        ((enc/x-vint-rr (enc/buf-new) 1 212 0 1 2) (list 197 241 212 194)) ;; vpaddq
+        ((enc/x-vint256-rr (enc/buf-new) 1 216 0 1 2) (list 197 245 216 194)) ;; vpsubusb-ymm
+        ((enc/x-vint-rr (enc/buf-new) 1 224 0 1 2) (list 197 241 224 194)) ;; vpavgb
+        ((enc/x-vint256-rr (enc/buf-new) 1 246 0 1 2) (list 197 245 246 194)) ;; vpsadbw-ymm
+        ((enc/x-vint256-rr (enc/buf-new) 1 215 0 0 2) (list 197 253 215 194)) ;; vpmovmskb-ymm
+        ((enc/x-vint-rr (enc/buf-new) 1 247 0 0 2) (list 197 249 247 194)) ;; vmaskmovdqu
+        ((enc/x-vint256-rr (enc/buf-new) 2 0 0 1 2) (list 196 226 117 0 194)) ;; vpshufb-ymm
+        ((enc/x-vint-rr (enc/buf-new) 2 40 0 1 2) (list 196 226 113 40 194)) ;; vpmuldq
+        ((enc/x-vint256-rr (enc/buf-new) 2 43 0 1 2) (list 196 226 117 43 194)) ;; vpackusdw-ymm
+        ((enc/x-vint256-rr (enc/buf-new) 2 54 0 1 2) (list 196 226 117 54 194)) ;; vpermd
+        ((enc/x-vint-rr (enc/buf-new) 2 55 0 1 2) (list 196 226 113 55 194)) ;; vpcmpgtq
+        ((enc/x-vint256-rr (enc/buf-new) 2 71 0 1 2) (list 196 226 117 71 194)) ;; vpsllvd-ymm
+        ((enc/x-vint256-rr (enc/buf-new) 2 28 0 0 2) (list 196 226 125 28 194)) ;; vpabsb-ymm
+        ((enc/x-vint-rr (enc/buf-new) 2 48 0 0 2) (list 196 226 121 48 194)) ;; vpmovzxbw
+        ((enc/x-vint256-rm (enc/buf-new) 2 37 0 0 3 0) (list 196 226 125 37 3)) ;; vpmovsxdq-ymm
+        ((enc/x-vint-rr (enc/buf-new) 2 23 0 0 2) (list 196 226 121 23 194)) ;; vptest
+        ((enc/x-vint-rr (enc/buf-new) 2 65 0 0 2) (list 196 226 121 65 194)) ;; vphminposuw
+        ((enc/x-vint256-rm (enc/buf-new) 2 140 0 1 3 0) (list 196 226 117 140 3)) ;; vpmaskmovd-ld
+        ((enc/x-vint256-rm (enc/buf-new) 2 142 0 1 3 0) (list 196 226 117 142 3)) ;; vpmaskmovd-st
+        ((enc/x-vint256-rm (enc/buf-new) 2 42 0 0 3 0) (list 196 226 125 42 3)) ;; vmovntdqa-ymm
+        ((enc/x-vint256-rip (enc/buf-new) 2 90 0 0 "S") (list 196 226 125 90 5 0 0 0 0)) ;; vbroadcasti128
+        ((enc/x-vfp256-rr (enc/buf-new) 3 124 0 1 2) (list 197 247 124 194)) ;; vhaddps-ymm
+        ((enc/x-vfp-rr (enc/buf-new) 1 208 0 1 2) (list 197 241 208 194)) ;; vaddsubpd
+        ((enc/x-vfp256-rr (enc/buf-new) 0 20 0 1 2) (list 197 244 20 194)) ;; vunpcklps-ymm
+        ((enc/x-vfp-rr (enc/buf-new) 0 82 0 0 2) (list 197 248 82 194)) ;; vrsqrtps
+        ((enc/x-vfp-rr (enc/buf-new) 2 83 0 1 2) (list 197 242 83 194)) ;; vrcpss
+        ((enc/x-vfp256-rr (enc/buf-new) 0 81 0 0 2) (list 197 252 81 194)) ;; vsqrtps-ymm
+        ((enc/x-vfp-rr (enc/buf-new) 3 81 0 1 2) (list 197 243 81 194)) ;; vsqrtsd-vfp
+        ((enc/x-vfp-rr (enc/buf-new) 0 47 0 0 2) (list 197 248 47 194)) ;; vcomiss
+        ((enc/x-vfp256-rr (enc/buf-new) 2 91 0 0 2) (list 197 254 91 194)) ;; vcvttps2dq-ymm
+        ((enc/x-vfp256-rr (enc/buf-new) 3 230 0 0 2) (list 197 255 230 194)) ;; vcvtpd2dq-ymm
+        ((enc/x-vfp-rr (enc/buf-new) 3 42 0 1 2) (list 197 243 42 194)) ;; vcvtsi2sd
+      ))
+
+  ;; True when every opcode in `opcs` encodes through `f` as `pre`, the opcode, then `post`. One row
+  ;; then covers a whole selector context, with its VEX prefix and ModRM bytes pinned beside the opcodes.
+  (def- enc-opcs ((f (fn (i64) enc/X64Buf)) (pre (list i64)) (post (list i64)) (opcs (list i64))) -> bool
+    (or (null opcs)
+        (and (exact-bytes (f (car opcs)) (append pre (cons (car opcs) post)))
+             (enc-opcs f pre post (cdr opcs)))))
+  ;; Every endpoint and singleton of the FP, FMA, and packed-integer selector tables, in each prefix,
+  ;; reserved-source, width, and operand-shape context where the hardware accepts it. Shrinking a range
+  ;; refuses an opcode this table expects, and the matching refusals in `x64_oracle_test` pin the neighbors
+  ;; just outside each range, since this suite runs without capabilities and can't catch an error.
+  (def- t-selector-edges () -> bool
+    (and
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 o 0 1 2)) (list 197 240) (list 194) (list 20 21 84 87 88 89 92 95)) ;; vfp128 pp0 s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 1 o 0 1 2)) (list 197 241) (list 194) (list 20 21 84 87 88 89 92 95 124 125 208)) ;; vfp128 pp1 s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 2 o 0 1 2)) (list 197 242) (list 194) (list 42 81 82 83 88 89 90 92 95)) ;; vfp128 pp2 s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 3 o 0 1 2)) (list 197 243) (list 194) (list 42 81 88 89 90 92 95 124 125 208)) ;; vfp128 pp3 s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 o 0 0 2)) (list 197 248) (list 194) (list 20 21 46 47 81 82 83 84 87 88 89 90 91 92 95)) ;; vfp128 pp0 s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 1 o 0 0 2)) (list 197 249) (list 194) (list 20 21 46 47 81 84 87 88 89 90 91 92 95 124 125 208 230)) ;; vfp128 pp1 s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 2 o 0 0 2)) (list 197 250) (list 194) (list 42 44 45 81 82 83 88 89 90 91 92 95 230)) ;; vfp128 pp2 s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 3 o 0 0 2)) (list 197 251) (list 194) (list 42 44 45 81 88 89 90 92 95 124 125 208 230)) ;; vfp128 pp3 s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 0 o 0 1 2)) (list 197 244) (list 194) (list 20 21 84 87 88 89 92 95)) ;; vfp256 pp0 s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 1 o 0 1 2)) (list 197 245) (list 194) (list 20 21 84 87 88 89 92 95 124 125 208)) ;; vfp256 pp1 s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 3 o 0 1 2)) (list 197 247) (list 194) (list 124 125 208)) ;; vfp256 pp3 s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 0 o 0 0 2)) (list 197 252) (list 194) (list 20 21 81 82 83 84 87 88 89 90 91 92 95)) ;; vfp256 pp0 s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 1 o 0 0 2)) (list 197 253) (list 194) (list 20 21 81 84 87 88 89 90 91 92 95 124 125 208 230)) ;; vfp256 pp1 s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 2 o 0 0 2)) (list 197 254) (list 194) (list 91 230)) ;; vfp256 pp2 s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 3 o 0 0 2)) (list 197 255) (list 194) (list 124 125 208 230)) ;; vfp256 pp3 s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfma-rr (enc/buf-new) o 0 1 2)) (list 196 226 113) (list 194) (list 150 159 166 175 182 191)) ;; fma128
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vfma256-rr (enc/buf-new) o 0 1 2)) (list 196 226 117) (list 194) (list 150 151 152 154 156 158 166 174 182 190)) ;; fma256
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 1 o 0 1 2)) (list 197 241) (list 194) (list 96 109 116 118 209 213 216 229 232 239 241 246 248 254)) ;; vint128 map1 rr s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 1 o 0 1 2)) (list 197 245) (list 194) (list 96 109 116 118 209 213 216 229 232 239 241 246 248 254)) ;; vint256 map1 rr s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 1 o 0 0 2)) (list 197 249) (list 194) (list 215 247)) ;; vint128 map1 rr s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 1 o 0 0 2)) (list 197 253) (list 194) (list 215)) ;; vint256 map1 rr s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 2 o 0 1 2)) (list 196 226 113) (list 194) (list 0 11 40 41 43 55 64 69 71)) ;; vint128 map2 rr s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 2 o 0 1 2)) (list 196 226 117) (list 194) (list 0 11 40 41 43 54 64 69 71)) ;; vint256 map2 rr s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 2 o 0 0 2)) (list 196 226 121) (list 194) (list 23 28 30 32 37 48 53 65 88 89 120 121)) ;; vint128 map2 rr s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 2 o 0 0 2)) (list 196 226 125) (list 194) (list 23 28 30 32 37 48 53 88 89 120 121)) ;; vint256 map2 rr s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rm (enc/buf-new) 2 o 0 1 3 0)) (list 196 226 113) (list 3) (list 140 142)) ;; vint128 map2 rm s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint256-rm (enc/buf-new) 2 o 0 1 3 0)) (list 196 226 117) (list 3) (list 140 142)) ;; vint256 map2 rm s1=1
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rm (enc/buf-new) 2 o 0 0 3 0)) (list 196 226 121) (list 3) (list 42)) ;; vint128 map2 rm s1=0
+      (enc-opcs (lambda ((o i64)) -> enc/X64Buf (enc/x-vint256-rm (enc/buf-new) 2 o 0 0 3 0)) (list 196 226 125) (list 3) (list 42 90)) ;; vint256 map2 rm s1=0
+      ))
   ;; 7. Encodings on both sides of each choice, taken from GNU as: imm8 or imm32, disp8 or disp32, a REX prefix for byte
   ;;    registers 4 to 7 and 8 up, and REX.X or VEX.X for index registers from r8.
   (def t-gpr-limits () -> bool
-    (and
+    (and (t-legal-selectors) (t-selector-edges)
       (bool-cases (lambda ((b enc/X64Buf) (want (list i64)) (op i64)) -> bool (check-insn b want op))
         ((enc/x-alu-ri (enc/buf-new) 0 0 (enc/RCX) 127) (list 131 193 127) (dec/OP-ALU))
         ((enc/x-alu-ri (enc/buf-new) 0 0 (enc/RCX) 128) (list 129 193 128 0 0 0) (dec/OP-ALU))
@@ -37,7 +149,16 @@
         ((enc/x-push (enc/buf-new) (enc/R12)) (list 65 84) (dec/OP-PUSH))
         ((enc/x-pop (enc/buf-new) (enc/RBP)) (list 93) (dec/OP-POP))
         ((enc/x-div (enc/buf-new) (enc/R8)) (list 65 247 240) (dec/OP-DIV))
-        ((enc/x-idiv (enc/buf-new) (enc/RCX)) (list 247 249) (dec/OP-IDIV)))
+        ((enc/x-idiv (enc/buf-new) (enc/RCX)) (list 247 249) (dec/OP-IDIV))
+        ;; The ends of the immediate ranges themselves still encode: sign-extended 64-bit, then the
+        ;; unsigned spelling a 32-bit mask arrives in, which is the same 32 bits either way.
+        ((enc/x-alu-ri (enc/buf-new) 0 1 (enc/RAX) -2147483648) (list 72 129 192 0 0 0 128) (dec/OP-ALU))
+        ((enc/x-alu-ri (enc/buf-new) 0 0 (enc/RAX) 4294967295) (list 129 192 255 255 255 255) (dec/OP-ALU))
+        ((enc/x-mov-ri32 (enc/buf-new) 1 (enc/RAX) 2147483647) (list 72 199 192 255 255 255 127) (dec/OP-MOV))
+        ;; vpsrad counts past 31 aren't an overflow: the whole byte is the count and the lanes fill
+        ;; with their sign bit, so 32 used to come out as a shift by 0 and 255 as a shift by 31.
+        ((enc/x-vpsrad-ri (enc/buf-new) 0 1 32) (list 197 249 114 225 32) (dec/OP-VINT))
+        ((enc/x-vpsrad-ri (enc/buf-new) 0 1 255) (list 197 249 114 225 255) (dec/OP-VINT)))
       ;; Memory forms, read back as base, index, scale, and displacement.
       (bool-cases check-mem
         ((enc/x-mov-rm (enc/buf-new) 0 (enc/RAX) (enc/RCX) -128) (list 139 65 128) 1 -1 1 -128)
@@ -54,7 +175,9 @@
         ((enc/x-vmov256-rsib (enc/buf-new) 17 1 (enc/R12) (enc/R13) 8 -128) (list 196 129 124 40 76 236 128) 12 13 8 -128)
         ((enc/x-vfma-rsib (enc/buf-new) 184 8 9 (enc/RAX) (enc/R8) 4 0) (list 196 34 49 184 4 128) 0 8 4 0)
         ((enc/x-vcmp-rsib (enc/buf-new) 0 1 2 (enc/RCX) (enc/RDX) 4 4 17) (list 197 232 194 76 145 4 17) 1 2 4 4)
-        ((enc/x-vblendv-rm (enc/buf-new) nil 1 2 (enc/R9) 128 15) (list 196 195 105 74 137 128 0 0 0 240) 9 -1 1 128))))
+        ((enc/x-vblendv-rm (enc/buf-new) nil 1 2 (enc/R9) 128 15) (list 196 195 105 74 137 128 0 0 0 240) 9 -1 1 128)
+        ((enc/x-mov-rm (enc/buf-new) 1 (enc/RAX) (enc/RBX) -2147483648) (list 72 139 131 0 0 0 128) 3 -1 1 -2147483648)
+        ((enc/x-mov-rm (enc/buf-new) 1 (enc/RAX) (enc/RBX) 2147483647) (list 72 139 131 255 255 255 127) 3 -1 1 2147483647))))
   ;; `nop; je L1; jmp L0; L1: ret; jne L1` with L0 at the start, as its own buffer.
   (def- branch-buf () -> enc/X64Buf
     (let* ((p0 (enc/buf-new-lbl (enc/buf-new))) (l0 (car p0)) (p1 (enc/buf-new-lbl (cdr p0))) (l1 (car p1))

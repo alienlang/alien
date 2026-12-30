@@ -180,15 +180,9 @@
   ;; left, and `(var shift)` a variable. Fields are validated left to right, so the first invalid one names the error.
   (defmacro word (base &rest fs) `(u32 (fxor ,base ,(word-fields fs))))
 
-  ;; Append one 32-bit little-endian AArch64 instruction word to `sb`.
-  (def emit-u32! ((sb !strbuf) (w i64)) -> !strbuf
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte! sb (fxand w 255))
-          (fxand (fxshr w 8) 255))
-        (fxand (fxshr w 16) 255))
-      (fxand (fxshr w 24) 255)))
+  ;; Append one 32-bit little-endian AArch64 instruction word to `sb`. The word must fit 32 bits, because
+  ;; truncating here would silently emit a different instruction (2^32 became `udf #0`).
+  (def emit-u32! ((sb !strbuf) (w i64)) -> !strbuf (strbuf-push-u32! sb (uimm w 32)))
 
   ;; Append a list of 32-bit AArch64 instruction words to `sb`.
   (def emit-insns! ((sb !strbuf) (ws (list i64))) -> !strbuf

@@ -9,7 +9,7 @@
 (import audio_rt.x64_enc :as enc)
 (import audio_rt.x64_obj_dec :as od)
 (import audio_rt.x64_obj_elf :as oe)
-(import compiler.check_helpers :only (bytes-of fields=))
+(import compiler.check_helpers :only (bool-cases bytes-of fields=))
 (import compiler.oracle_helpers :as oh)
 (import x64_oracle_test_mods.run_oracle_b :only (run-oracle))
 
@@ -32,7 +32,21 @@
                     (enc/x-vinsertps-rsib b 10 11 13 12 4 -32 120))
           (encoding "vsqrtpd xmm10, xmm13" (enc/x-vsqrt-rr b 1 10 0 13))
           (encoding "vsqrtsd xmm10, xmm12, xmm13" (enc/x-vsqrt-rr b 3 10 12 13))
-          (encoding "stmxcsr DWORD PTR [r12-128]" (enc/x-sse-stmxcsr-m b 12 -128)))))
+          (encoding "stmxcsr DWORD PTR [r12-128]" (enc/x-sse-stmxcsr-m b 12 -128))
+          ;; Legal selectors outside the decoder's subset, plus immediates assemblers keep whole.
+          (encoding "adc rax, rcx" (enc/x-alu-rr b 2 1 0 1))
+          (encoding "sbb eax, -5" (enc/x-alu-ri b 3 0 0 -5))
+          (encoding "rol eax, 32" (enc/x-shift-ri b 0 0 0 32))
+          (encoding "shl eax, 32" (enc/x-shift-ri b 4 0 0 32))
+          (encoding "movabs rax, -1" (enc/x-movabs b 0 -1 -1))
+          (encoding "vpaddb ymm0, ymm1, ymm2" (enc/x-vint256-rr b 1 252 0 1 2))
+          (encoding "vandnps ymm0, ymm1, ymm2" (enc/x-vfp256-rr b 0 85 0 1 2))
+          (encoding "vorpd ymm0, ymm1, ymm2" (enc/x-vfp256-rr b 1 86 0 1 2))
+          (encoding "vfmsub132ps ymm0, ymm1, ymm2" (enc/x-vfma256-rr b 154 0 1 2))
+          (encoding "vfnmsub231ps ymm0, ymm1, ymm2" (enc/x-vfma256-rr b 190 0 1 2))
+          (encoding "vshufps xmm0, xmm1, xmm2, 255" (enc/x-vshufps b 0 1 2 -1))
+          (encoding "vpermd ymm0, ymm1, ymm2" (enc/x-vint256-rr b 2 54 0 1 2))
+          (encoding "vhaddps ymm0, ymm1, ymm2" (enc/x-vfp256-rr b 3 124 0 1 2)))))
 
 ;; Exact golden bytes for the same cases, so encoder faults fail even without GNU as.
 (def- x64-pure-ok () -> bool
@@ -43,6 +57,262 @@
        (equal (car (enc/buf-finish (enc/x-vsqrt-rr (enc/buf-new) 1 10 0 13) 0)) (bytes-of (list 196 65 121 81 213)))
        (equal (car (enc/buf-finish (enc/x-vsqrt-rr (enc/buf-new) 3 10 12 13) 0)) (bytes-of (list 196 65 27 81 213)))
        (equal (car (enc/buf-finish (enc/x-sse-stmxcsr-m (enc/buf-new) 12 -128) 0)) (bytes-of (list 65 15 174 92 36 128)))))
+
+;; True when the encoder refuses the operands instead of emitting bytes.
+(def- enc-refuses ((th (fn () enc/X64Buf))) -> bool !try
+  (not (eq (at (xa-try th) 0) 'ok)))
+
+;; True when the encoder refuses the operands with exactly the error `want`, not just with any error.
+;; The text matters here, because a neighboring check can refuse the same operands for its own reason
+;; and leave the guard under test with nothing pinning it.
+(def- enc-error ((th (fn () enc/X64Buf)) (want str)) -> bool !try
+  (let ((r (xa-try th))) (and (eq (at r 0) 'err) (equal (str (at r 1)) want))))
+
+;; True when the encoder refuses every opcode in `opcs` through `f`, so one row covers a selector context.
+(def- opcs-refused ((f (fn (i64) enc/X64Buf)) (opcs (list i64))) -> bool !try
+  (or (null opcs)
+      (and (enc-refuses (lambda () -> enc/X64Buf (f (car opcs)))) (opcs-refused f (cdr opcs)))))
+
+;; The map and blend-mask guards themselves, pinned by their own error text. Opcode 4 is a legal
+;; packed-integer opcode, so only the map guard can refuse the map rows: the opcode check already
+;; rejects an undefined opcode, which means an undefined opcode here would pass with the map guard
+;; deleted and the encoder emitting a map the operands never named. The blend masks split the same
+;; way, since mask -1 shifts to a perfectly good immediate byte that also names mask register 15 and mask 16
+;; shifts past the byte, where the immediate check would refuse it for the wrong reason.
+(def- t-enc-map-and-mask () -> bool !try
+  (bool-cases enc-error
+    ((lambda () -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 0 4 0 1 2)) "x64_enc: VEX integer map out of range: 0") ;; x-vint-rr map0
+    ((lambda () -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 3 4 0 1 2)) "x64_enc: VEX integer map out of range: 3") ;; x-vint-rr map3
+    ((lambda () -> enc/X64Buf (enc/x-vint-rm (enc/buf-new) 0 4 0 1 3 0)) "x64_enc: VEX integer map out of range: 0") ;; x-vint-rm map0
+    ((lambda () -> enc/X64Buf (enc/x-vint-rm (enc/buf-new) 3 4 0 1 3 0)) "x64_enc: VEX integer map out of range: 3") ;; x-vint-rm map3
+    ((lambda () -> enc/X64Buf (enc/x-vint-rip (enc/buf-new) 0 4 0 1 "S")) "x64_enc: VEX integer map out of range: 0") ;; x-vint-rip map0
+    ((lambda () -> enc/X64Buf (enc/x-vint-rip (enc/buf-new) 3 4 0 1 "S")) "x64_enc: VEX integer map out of range: 3") ;; x-vint-rip map3
+    ((lambda () -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 0 4 0 1 2)) "x64_enc: VEX integer map out of range: 0") ;; x-vint256-rr map0
+    ((lambda () -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 3 4 0 1 2)) "x64_enc: VEX integer map out of range: 3") ;; x-vint256-rr map3
+    ((lambda () -> enc/X64Buf (enc/x-vint256-rm (enc/buf-new) 0 4 0 1 3 0)) "x64_enc: VEX integer map out of range: 0") ;; x-vint256-rm map0
+    ((lambda () -> enc/X64Buf (enc/x-vint256-rm (enc/buf-new) 3 4 0 1 3 0)) "x64_enc: VEX integer map out of range: 3") ;; x-vint256-rm map3
+    ((lambda () -> enc/X64Buf (enc/x-vint256-rip (enc/buf-new) 0 4 0 1 "S")) "x64_enc: VEX integer map out of range: 0") ;; x-vint256-rip map0
+    ((lambda () -> enc/X64Buf (enc/x-vint256-rip (enc/buf-new) 3 4 0 1 "S")) "x64_enc: VEX integer map out of range: 3") ;; x-vint256-rip map3
+    ((lambda () -> enc/X64Buf (enc/x-vblendv-rr (enc/buf-new) nil 0 1 2 -1)) "x64_enc: register out of range: -1") ;; x-vblendv-rr mask-1
+    ((lambda () -> enc/X64Buf (enc/x-vblendv-rr (enc/buf-new) nil 0 1 2 16)) "x64_enc: register out of range: 16") ;; x-vblendv-rr mask16
+    ((lambda () -> enc/X64Buf (enc/x-vblendv-rm (enc/buf-new) nil 0 1 3 0 -1)) "x64_enc: register out of range: -1") ;; x-vblendv-rm mask-1
+    ((lambda () -> enc/X64Buf (enc/x-vblendv-rm (enc/buf-new) nil 0 1 3 0 16)) "x64_enc: register out of range: 16") ;; x-vblendv-rm mask16
+    ((lambda () -> enc/X64Buf (enc/x-vblendv256-rr (enc/buf-new) nil 0 1 2 -1)) "x64_enc: register out of range: -1") ;; x-vblendv256-rr mask-1
+    ((lambda () -> enc/X64Buf (enc/x-vblendv256-rr (enc/buf-new) nil 0 1 2 16)) "x64_enc: register out of range: 16") ;; x-vblendv256-rr mask16
+    ((lambda () -> enc/X64Buf (enc/x-vblendv256-rm (enc/buf-new) t 0 1 3 0 -1)) "x64_enc: register out of range: -1") ;; x-vblendv256-rm mask-1
+    ((lambda () -> enc/X64Buf (enc/x-vblendv256-rm (enc/buf-new) t 0 1 3 0 16)) "x64_enc: register out of range: 16") ;; x-vblendv256-rm mask16
+    ))
+
+;; Every row used to emit a different instruction than the operands named, which `llvm-objdump` showed
+;; plainly: register 16 became r8/xmm8 and -1 became rdi, a SIB index of -4 became no index at all,
+;; disp32 and sign-extended imm32 values just past either end flipped sign or collapsed to 0, a VEX
+;; prefix selector of 4 bled into VEX.L and widened the instruction, and masked predicates, lanes,
+;; condition codes, and immediate bytes wrapped to their low bits, while legal selectors and whole-byte immediates (pinned in x64_enc_limits) still encode. The scalar kinds and opcodes asked
+;; of the 256-bit forms are the quietest of the set, since the hardware ignores VEX.L there and simply
+;; ran a 128-bit instruction. Refusing them all matches the AArch64 encoder, which already did.
+(def- t-enc-refusals () -> bool !try
+  (bool-cases enc-refuses
+    ((lambda () -> enc/X64Buf (enc/x-push (enc/buf-new) 16))) ;; push r16
+    ((lambda () -> enc/X64Buf (enc/x-push (enc/buf-new) -1))) ;; push r-1
+    ((lambda () -> enc/X64Buf (enc/x-mov-rr (enc/buf-new) 1 16 0))) ;; mov dst16
+    ((lambda () -> enc/X64Buf (enc/x-mov-rr (enc/buf-new) 1 0 -1))) ;; mov src-1
+    ((lambda () -> enc/X64Buf (enc/x-mov-rr (enc/buf-new) 2 0 1))) ;; mov w2
+    ((lambda () -> enc/X64Buf (enc/x-mov-rm (enc/buf-new) 1 0 16 0))) ;; mov base16
+    ((lambda () -> enc/X64Buf (enc/x-mov-rsib (enc/buf-new) 1 0 3 -4 4 0))) ;; sib idx-4 (none)
+    ((lambda () -> enc/X64Buf (enc/x-mov-rsib (enc/buf-new) 1 0 3 20 4 0))) ;; sib idx20
+    ((lambda () -> enc/X64Buf (enc/x-mov-rm (enc/buf-new) 1 0 3 2147483648))) ;; disp 2^31
+    ((lambda () -> enc/X64Buf (enc/x-mov-rm (enc/buf-new) 1 0 3 -2147483649))) ;; disp -2^31-1
+    ((lambda () -> enc/X64Buf (enc/x-mov-rm (enc/buf-new) 1 0 3 4294967296))) ;; disp 2^32
+    ((lambda () -> enc/X64Buf (enc/x-mov-rsib (enc/buf-new) 1 0 3 1 4 2147483648))) ;; sib disp 2^31
+    ((lambda () -> enc/X64Buf (enc/x-alu-ri (enc/buf-new) 0 1 0 2147483648))) ;; alu w1 imm2^31
+    ((lambda () -> enc/X64Buf (enc/x-alu-ri (enc/buf-new) 0 0 0 4294967296))) ;; alu w0 imm2^32
+    ((lambda () -> enc/X64Buf (enc/x-alu-ri (enc/buf-new) 0 0 0 -2147483649))) ;; alu w0 imm-2^31-1
+    ((lambda () -> enc/X64Buf (enc/x-mov-ri32 (enc/buf-new) 1 0 2147483648))) ;; movri w1 2^31
+    ((lambda () -> enc/X64Buf (enc/x-mov-ri32 (enc/buf-new) 0 0 4294967296))) ;; movri w0 2^32
+    ((lambda () -> enc/X64Buf (enc/x-test-ri (enc/buf-new) 1 0 2147483648))) ;; test w1 2^31
+    ((lambda () -> enc/X64Buf (enc/x-test-ri (enc/buf-new) 0 0 4294967296))) ;; test w0 2^32
+    ((lambda () -> enc/X64Buf (enc/x-imul-rri (enc/buf-new) 1 0 1 2147483648))) ;; imul w1 2^31
+    ((lambda () -> enc/X64Buf (enc/x-imul-rri (enc/buf-new) 0 0 1 4294967296))) ;; imul w0 2^32
+    ((lambda () -> enc/X64Buf (enc/x-movabs (enc/buf-new) 0 4294967296 0))) ;; movabs lo2^32
+    ((lambda () -> enc/X64Buf (enc/x-movabs (enc/buf-new) 0 0 4294967296))) ;; movabs hi2^32
+    ((lambda () -> enc/X64Buf (enc/x-movabs (enc/buf-new) 0 -2147483649 0))) ;; movabs lo-2^31-1
+    ((lambda () -> enc/X64Buf (enc/x-movabs (enc/buf-new) 0 0 -2147483649))) ;; movabs hi-2^31-1
+    ((lambda () -> enc/X64Buf (enc/x-alu-rr (enc/buf-new) -1 1 0 1))) ;; alu op-1
+    ((lambda () -> enc/X64Buf (enc/x-alu-rr (enc/buf-new) 8 1 0 1))) ;; alu op8
+    ((lambda () -> enc/X64Buf (enc/x-alu-ri (enc/buf-new) 8 1 0 1))) ;; alu-ri op8
+    ((lambda () -> enc/X64Buf (enc/x-shift-ri (enc/buf-new) 6 1 0 1))) ;; shift subop6 undefined
+    ((lambda () -> enc/X64Buf (enc/x-shift-cl (enc/buf-new) 6 1 0))) ;; shift-cl subop6
+    ((lambda () -> enc/X64Buf (enc/x-shift-cl (enc/buf-new) 8 1 0))) ;; shift-cl subop8
+    ((lambda () -> enc/X64Buf (enc/x-shift-ri (enc/buf-new) 8 1 0 1))) ;; shift subop8
+    ((lambda () -> enc/X64Buf (enc/x-shift-ri (enc/buf-new) 4 1 0 256))) ;; shl cnt256
+    ((lambda () -> enc/X64Buf (enc/x-shift-ri (enc/buf-new) 4 0 0 -129))) ;; shl cnt-129
+    ((lambda () -> enc/X64Buf (enc/x-setcc (enc/buf-new) 16 0))) ;; setcc cc16
+    ((lambda () -> enc/X64Buf (enc/x-cmovcc (enc/buf-new) -1 1 0 1))) ;; cmov cc-1
+    ((lambda () -> enc/X64Buf (enc/buf-def-lbl (enc/x-jcc (enc/buf-new) 16 7) 7))) ;; jcc cc16
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 88 16 1 2))) ;; vfp dst16
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 88 0 16 2))) ;; vfp s1=16
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 88 0 1 -1))) ;; vfp s2=-1
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 4 88 0 1 2))) ;; vfp pp4 bleeds L
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 256 0 1 2))) ;; vfp opc256
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 -1 0 1 2))) ;; vfp opc-1
+    ((lambda () -> enc/X64Buf (enc/x-vcvtsi2ss (enc/buf-new) 2 0 1 0))) ;; vcvtsi w2
+    ((lambda () -> enc/X64Buf (enc/x-vmov-rm (enc/buf-new) 5 0 3 0))) ;; vmov kind5
+    ((lambda () -> enc/X64Buf (enc/x-vmov-rm (enc/buf-new) 999 0 3 0))) ;; vmov kind999
+    ((lambda () -> enc/X64Buf (enc/x-vmov256-rm (enc/buf-new) 4 0 3 0))) ;; vmov256 kind4 scalar
+    ((lambda () -> enc/X64Buf (enc/x-vmov256-rm (enc/buf-new) 8 0 3 0))) ;; vmov256 kind8
+    ((lambda () -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 2 88 0 1 2))) ;; vfp256 pp2 scalar
+    ((lambda () -> enc/X64Buf (enc/x-vcmp256-rr (enc/buf-new) 3 0 1 2 0))) ;; vcmp256 pp3
+    ((lambda () -> enc/X64Buf (enc/x-vcmp256-rr (enc/buf-new) 0 0 1 2 32))) ;; vcmp256 pred32
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rsib (enc/buf-new) 0 88 0 1 3 16 4 0))) ;; vex sib idx16
+    ((lambda () -> enc/X64Buf (enc/x-vucomi-rr (enc/buf-new) 2 0 1))) ;; vucomi pp2
+    ((lambda () -> enc/X64Buf (enc/x-vcmp-rr (enc/buf-new) 0 0 1 2 32))) ;; vcmp pred32
+    ((lambda () -> enc/X64Buf (enc/x-vcmp-rr (enc/buf-new) 0 0 1 2 -1))) ;; vcmp pred-1
+    ((lambda () -> enc/X64Buf (enc/x-vpblendvb-rr (enc/buf-new) 0 1 2 -1))) ;; pblendvb mask-1
+    ((lambda () -> enc/X64Buf (enc/x-vpsrad-ri (enc/buf-new) 0 1 256))) ;; vpsrad cnt256
+    ((lambda () -> enc/X64Buf (enc/x-vshufps (enc/buf-new) 0 1 2 256))) ;; shufps imm256
+    ((lambda () -> enc/X64Buf (enc/x-vshufps (enc/buf-new) 0 1 2 -129))) ;; shufps imm-129
+    ((lambda () -> enc/X64Buf (enc/x-vpextrd (enc/buf-new) 0 1 4))) ;; pextrd lane4
+    ((lambda () -> enc/X64Buf (enc/x-vpextrq (enc/buf-new) 0 1 2))) ;; pextrq lane2
+    ((lambda () -> enc/X64Buf (enc/x-vpextrw (enc/buf-new) 0 1 8))) ;; pextrw lane8
+    ((lambda () -> enc/X64Buf (enc/x-vpinsrd (enc/buf-new) 0 1 0 -1))) ;; pinsrd lane-1
+    ((lambda () -> enc/X64Buf (enc/x-vextractf128-rr (enc/buf-new) 0 1 2))) ;; extractf128 imm2
+    ((lambda () -> enc/X64Buf (enc/x-vinsertf128-rr (enc/buf-new) 0 1 2 3))) ;; insertf128 imm3
+    ((lambda () -> enc/X64Buf (enc/buf-emit-bytes (enc/buf-new) (list 256)))) ;; buf bytes 256
+    ((lambda () -> enc/X64Buf (enc/buf-emit-bytes (enc/buf-new) (list -1)))) ;; buf bytes -1
+    ((lambda () -> enc/X64Buf (enc/x-vmov-rip (enc/buf-new) 17 16 "S"))) ;; rip dst16
+    ((lambda () -> enc/X64Buf (enc/x-vstmxcsr-m (enc/buf-new) 16 0))) ;; mxcsr base16
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 2 84 0 1 2))) ;; vfp vand ss
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 0 0 1 2))) ;; vfp opc0
+    ((lambda () -> enc/X64Buf (enc/x-vfma256-rr (enc/buf-new) 185 0 1 2))) ;; vfma256 ss185
+    ((lambda () -> enc/X64Buf (enc/x-vfma-rr (enc/buf-new) 0 0 1 2))) ;; vfma opc0
+    ((lambda () -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 1 0 0 1 2))) ;; vint mp1 opc0
+    ((lambda () -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 2 254 0 1 2))) ;; vint mp2 opc254
+    ((lambda () -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 2 254 0 1 2))) ;; vint256 mp2 opc254
+    ))
+
+;; The same refusal in every operand form, so no guard call site is dead: a scalar kind or opcode stays
+;; refused at 256 bits whether the source is a register, memory, SIB, or RIP-relative, and packed
+;; `vsqrt` refuses the first source the hardware reserves in all eight of its forms.
+(def- t-enc-refusals-vex () -> bool !try
+  (bool-cases enc-refuses
+    ((lambda () -> enc/X64Buf (enc/x-pop (enc/buf-new) 16))) ;; pop r16
+    ((lambda () -> enc/X64Buf (enc/x-mov-ri32 (enc/buf-new) 2 0 1))) ;; movri w2
+    ((lambda () -> enc/X64Buf (enc/x-alu-ri (enc/buf-new) 0 2 0 1))) ;; alu-ri w2
+    ((lambda () -> enc/X64Buf (enc/x-test-ri (enc/buf-new) 2 0 1))) ;; test w2
+    ((lambda () -> enc/X64Buf (enc/x-imul-rri (enc/buf-new) 2 0 1 1))) ;; imul w2
+    ((lambda () -> enc/X64Buf (enc/x-vcmp-rr (enc/buf-new) 4 0 1 2 0))) ;; vcmp pp4 (VEX pp guard)
+    ((lambda () -> enc/X64Buf (enc/x-vsqrt-rr (enc/buf-new) 4 0 0 2))) ;; vsqrt pp4
+    ((lambda () -> enc/X64Buf (enc/x-vcvtsi2sd (enc/buf-new) 2 0 1 0))) ;; vcvtsi2sd w2
+    ((lambda () -> enc/X64Buf (enc/x-sse-ldmxcsr-m (enc/buf-new) 16 0))) ;; sse mxcsr base16
+    ((lambda () -> enc/X64Buf (enc/x-lea-rip (enc/buf-new) 16 "S"))) ;; lea rip dst16
+    ((lambda () -> enc/X64Buf (enc/x-vmov-mr (enc/buf-new) 5 3 0 0))) ;; vmov-mr kind5
+    ((lambda () -> enc/X64Buf (enc/x-vmov-rsib (enc/buf-new) 5 0 3 1 4 0))) ;; vmov-rsib kind5
+    ((lambda () -> enc/X64Buf (enc/x-vmov-sibr (enc/buf-new) 999 3 1 4 0 0))) ;; vmov-sibr kind999
+    ((lambda () -> enc/X64Buf (enc/x-vmov-rip (enc/buf-new) 5 0 "S"))) ;; vmov-rip kind5
+    ((lambda () -> enc/X64Buf (enc/x-vmov256-mr (enc/buf-new) 8 3 0 0))) ;; vmov256-mr scalar
+    ((lambda () -> enc/X64Buf (enc/x-vmov256-rsib (enc/buf-new) 4 0 3 1 4 0))) ;; vmov256-rsib scalar
+    ((lambda () -> enc/X64Buf (enc/x-vmov256-sibr (enc/buf-new) 8 3 1 4 0 0))) ;; vmov256-sibr scalar
+    ((lambda () -> enc/X64Buf (enc/x-vmov256-rip (enc/buf-new) 4 0 "S"))) ;; vmov256-rip scalar
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 81 0 1 2))) ;; vsqrtps s1=1 (reserved vvvv)
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rm (enc/buf-new) 1 81 0 1 3 0))) ;; vsqrtpd mem s1=1
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rsib (enc/buf-new) 0 81 0 1 3 1 4 0))) ;; vsqrtps sib s1=1
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rip (enc/buf-new) 0 81 0 1 "S"))) ;; vsqrtps rip s1=1
+    ((lambda () -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 0 81 0 1 2))) ;; vsqrtps ymm s1=1
+    ((lambda () -> enc/X64Buf (enc/x-vfp256-rm (enc/buf-new) 1 81 0 1 3 0))) ;; vsqrtpd ymm mem s1=1
+    ((lambda () -> enc/X64Buf (enc/x-vfp256-rsib (enc/buf-new) 0 81 0 1 3 1 4 0))) ;; vsqrtps ymm sib s1=1
+    ((lambda () -> enc/X64Buf (enc/x-vfp256-rip (enc/buf-new) 0 81 0 1 "S"))) ;; vsqrtps ymm rip s1=1
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 1 82 0 0 2))) ;; vrsqrtpd does not exist
+    ((lambda () -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 3 88 0 1 2))) ;; vfp256 pp3 add scalar
+    ((lambda () -> enc/X64Buf (enc/x-vfp256-rm (enc/buf-new) 2 88 0 1 3 0))) ;; vfp256-rm scalar
+    ((lambda () -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 124 0 1 2))) ;; vhadd pp0
+    ((lambda () -> enc/X64Buf (enc/x-vfma-rm (enc/buf-new) 149 0 1 3 0))) ;; vfma-rm opc149
+    ((lambda () -> enc/X64Buf (enc/x-vfma-rsib (enc/buf-new) 160 0 1 3 1 4 0))) ;; vfma-rsib gap160
+    ((lambda () -> enc/X64Buf (enc/x-vfma-rip (enc/buf-new) 192 0 1 "S"))) ;; vfma-rip opc192
+    ((lambda () -> enc/X64Buf (enc/x-vfma256-rm (enc/buf-new) 155 0 1 3 0))) ;; vfmsub132ss ymm
+    ((lambda () -> enc/X64Buf (enc/x-vfma256-rsib (enc/buf-new) 169 0 1 3 1 4 0))) ;; vfma256-rsib scalar
+    ((lambda () -> enc/X64Buf (enc/x-vfma256-rip (enc/buf-new) 191 0 1 "S"))) ;; vfnmsub231ss ymm
+    ((lambda () -> enc/X64Buf (enc/x-vcmp-rm (enc/buf-new) 0 0 1 3 0 32))) ;; vcmp-rm pred32
+    ((lambda () -> enc/X64Buf (enc/x-vcmp-rsib (enc/buf-new) 0 0 1 3 1 4 0 -1))) ;; vcmp-rsib pred-1
+    ((lambda () -> enc/X64Buf (enc/x-vcmp-rip (enc/buf-new) 0 0 1 "S" 32))) ;; vcmp-rip pred32
+    ((lambda () -> enc/X64Buf (enc/x-vcmp256-rm (enc/buf-new) 0 0 1 3 0 32))) ;; vcmp256-rm pred32
+    ((lambda () -> enc/X64Buf (enc/x-vcmp256-rsib (enc/buf-new) 2 0 1 3 1 4 0 0))) ;; vcmp256-rsib pp2
+    ((lambda () -> enc/X64Buf (enc/x-vcmp256-rip (enc/buf-new) 0 0 1 "S" -1))) ;; vcmp256-rip pred-1
+    ((lambda () -> enc/X64Buf (enc/x-vcmp256-rm (enc/buf-new) 3 0 1 3 0 0))) ;; vcmp256-rm pp3
+    ((lambda () -> enc/X64Buf (enc/x-vcmp256-rip (enc/buf-new) 2 0 1 "S" 0))) ;; vcmp256-rip pp2
+    ((lambda () -> enc/X64Buf (enc/x-vcmp256-rsib (enc/buf-new) 0 0 1 3 1 4 0 32))) ;; vcmp256-rsib pred32
+    ((lambda () -> enc/X64Buf (enc/x-vucomi-rm (enc/buf-new) 2 0 3 0))) ;; vucomi-rm pp2
+    ((lambda () -> enc/X64Buf (enc/x-vucomi-rip (enc/buf-new) 3 0 "S"))) ;; vucomi-rip pp3
+    ((lambda () -> enc/X64Buf (enc/x-vblendv-rsib (enc/buf-new) t 0 1 3 1 4 0 -1))) ;; blend-rsib mask-1
+    ((lambda () -> enc/X64Buf (enc/x-vblendv-rip (enc/buf-new) nil 0 1 "S" 16))) ;; blend-rip mask16
+    ((lambda () -> enc/X64Buf (enc/x-vblendv256-rsib (enc/buf-new) nil 0 1 3 1 4 0 -1))) ;; blend256-rsib mask-1
+    ((lambda () -> enc/X64Buf (enc/x-vblendv256-rip (enc/buf-new) nil 0 1 "S" 16))) ;; blend256-rip mask16
+    ))
+
+;; Packed-integer opcode guards in every form, then each caller of the central immediate-byte
+;; check and each lane field. Whole bytes take `-128..255`, so only values past either end appear here.
+(def- t-enc-refusals-imm () -> bool !try
+  (bool-cases enc-refuses
+    ((lambda () -> enc/X64Buf (enc/x-vint-rm (enc/buf-new) 1 255 0 1 3 0))) ;; vint-rm opc255
+    ((lambda () -> enc/X64Buf (enc/x-vint-rip (enc/buf-new) 2 254 0 1 "S"))) ;; vint-rip mp2 opc254
+    ((lambda () -> enc/X64Buf (enc/x-vint256-rm (enc/buf-new) 2 65 0 0 3 0))) ;; vphminposuw ymm
+    ((lambda () -> enc/X64Buf (enc/x-vint256-rip (enc/buf-new) 1 240 0 1 "S"))) ;; vint256-rip opc240
+    ((lambda () -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 2 28 0 1 2))) ;; vpabsb s1=1 (reserved vvvv)
+    ((lambda () -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 2 140 0 1 2))) ;; vpmaskmovd reg-reg
+    ((lambda () -> enc/X64Buf (enc/x-vint-rm (enc/buf-new) 1 215 0 0 3 0))) ;; vpmovmskb mem
+    ((lambda () -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 2 54 0 1 2))) ;; vpermd 128-bit
+    ((lambda () -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 1 247 0 0 2))) ;; vmaskmovdqu ymm
+    ((lambda () -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 2 42 0 0 2))) ;; vmovntdqa reg-reg
+    ((lambda () -> enc/X64Buf (enc/x-vpsrad-ri (enc/buf-new) 0 1 -129))) ;; vpsrad cnt-129
+    ((lambda () -> enc/X64Buf (enc/x-vpermilps (enc/buf-new) 0 1 256))) ;; permilps imm256
+    ((lambda () -> enc/X64Buf (enc/x-vpermilps-rm (enc/buf-new) 0 3 0 -129))) ;; permilps-rm imm-129
+    ((lambda () -> enc/X64Buf (enc/x-vshufpd (enc/buf-new) 0 1 2 256))) ;; shufpd imm256
+    ((lambda () -> enc/X64Buf (enc/x-vpshufd (enc/buf-new) 0 1 -129))) ;; pshufd imm-129
+    ((lambda () -> enc/X64Buf (enc/x-vroundss-rr (enc/buf-new) 0 1 2 256))) ;; roundss imm256
+    ((lambda () -> enc/X64Buf (enc/x-vinsertps (enc/buf-new) 0 1 2 256))) ;; insertps imm256
+    ((lambda () -> enc/X64Buf (enc/x-vinsertps-rsib (enc/buf-new) 0 1 3 1 4 0 -129))) ;; insertps-rsib imm-129
+    ((lambda () -> enc/X64Buf (enc/x-vpermilps256 (enc/buf-new) 0 1 256))) ;; permilps256 imm256
+    ((lambda () -> enc/X64Buf (enc/x-vperm2f128 (enc/buf-new) 0 1 2 -129))) ;; perm2f128 imm-129
+    ((lambda () -> enc/X64Buf (enc/x-vshufps256 (enc/buf-new) 0 1 2 256))) ;; shufps256 imm256
+    ((lambda () -> enc/X64Buf (enc/x-vpalignr256 (enc/buf-new) 0 1 2 256))) ;; palignr imm256
+    ((lambda () -> enc/X64Buf (enc/x-vblendps256 (enc/buf-new) 0 1 2 -129))) ;; blendps imm-129
+    ((lambda () -> enc/X64Buf (enc/x-vpinsrq (enc/buf-new) 0 1 0 2))) ;; pinsrq lane2
+    ((lambda () -> enc/X64Buf (enc/x-vpinsrw (enc/buf-new) 0 1 0 8))) ;; pinsrw lane8
+    ((lambda () -> enc/X64Buf (enc/x-vpextrd (enc/buf-new) 0 1 -1))) ;; pextrd lane-1
+    ((lambda () -> enc/X64Buf (enc/x-vextractf128-rr (enc/buf-new) 0 1 -1))) ;; extractf128 imm-1
+    ))
+
+;; The neighbors just outside the FP, FMA, and packed-integer selector ranges, plus each context where
+;; the hardware doesn't define an opcode that a neighboring context accepts. `x64_enc_limits` pins
+;; the endpoints themselves, so widening a range fails here while shrinking one fails there.
+(def- t-selector-refusals () -> bool !try
+  (and
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 o 0 1 2)) (list 19 22 46 81 83 90 91 96 124 208 230)) ;; vfp128 pp0 s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 1 o 0 1 2)) (list 42 81 82 83 90 123 126 207 209)) ;; vfp128 pp1 s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 2 o 0 1 2)) (list 20 41 43 44 84 87 91 96 124)) ;; vfp128 pp2 s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 3 o 0 1 2)) (list 20 41 43 84 87 91 123 126 207 209)) ;; vfp128 pp3 s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 0 o 0 0 2)) (list 19 22 42 45 48 96 124 230)) ;; vfp128 pp0 s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 1 o 0 0 2)) (list 42 45 48 82 83 123 126)) ;; vfp128 pp1 s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 2 o 0 0 2)) (list 20 41 43 46 84 124)) ;; vfp128 pp2 s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp-rr (enc/buf-new) 3 o 0 0 2)) (list 20 41 43 46 82 91 123 126)) ;; vfp128 pp3 s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 0 o 0 1 2)) (list 19 22 83 90 96)) ;; vfp256 pp0 s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 2 o 0 1 2)) (list 20 42 81 82 88 90 124)) ;; vfp256 pp2 s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 3 o 0 1 2)) (list 88 123 126)) ;; vfp256 pp3 s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 0 o 0 0 2)) (list 46 230)) ;; vfp256 pp0 s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 2 o 0 0 2)) (list 42 44 81 82 88 90)) ;; vfp256 pp2 s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfp256-rr (enc/buf-new) 3 o 0 0 2)) (list 91)) ;; vfp256 pp3 s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfma-rr (enc/buf-new) o 0 1 2)) (list 149 160 165 176 181 192)) ;; fma128
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vfma256-rr (enc/buf-new) o 0 1 2)) (list 149 153 155 157 159 160 165 169 175 176 181 185 191 192)) ;; fma256
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 1 o 0 1 2)) (list 95 110 115 119 208 214 215 230 231 240 247 255)) ;; vint128 map1 rr s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 1 o 0 1 2)) (list 95 110 115 119 208 214 215 230 231 240 247 255)) ;; vint256 map1 rr s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 1 o 0 0 2)) (list 247)) ;; vint256 map1 rr s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rm (enc/buf-new) 1 o 0 0 3 0)) (list 215 247)) ;; vint128 map1 rm s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 2 o 0 1 2)) (list -1 12 23 28 39 42 44 54 65 68 72 140 142)) ;; vint128 map2 rr s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 2 o 0 1 2)) (list 12 39 42 44 53 65 68 72 140 142)) ;; vint256 map2 rr s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rr (enc/buf-new) 2 o 0 0 2)) (list 22 24 27 31 38 42 47 54 66 87 90 119 122)) ;; vint128 map2 rr s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vint256-rr (enc/buf-new) 2 o 0 0 2)) (list 22 24 27 31 38 42 47 65 66 87 90 119 122)) ;; vint256 map2 rr s1=0
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rm (enc/buf-new) 2 o 0 1 3 0)) (list 42 139 141 143)) ;; vint128 map2 rm s1=1
+    (opcs-refused (lambda ((o i64)) -> enc/X64Buf (enc/x-vint-rm (enc/buf-new) 2 o 0 0 3 0)) (list 90)) ;; vint128 map2 rm s1=0
+    ))
 
 ;; Compare the assembly fixture at exact instruction offsets, including the final RIP-relative load.
 (def- compare-x64-text ((cases (list (pair str str))) (text str) (off i64)) -> str
@@ -84,11 +354,22 @@
                    (t "")))))))
     (progn (print "[SKIP] x64_oracle encoder assembly: GNU as not found") "")))
 
+;; The name of the first encoder table that fails, or "" when they all pass, so a refusal failure
+;; reports the table that broke instead of only the assembly comparison's message.
+(def- encoder-table-failure () -> str !try
+  (cond ((not (x64-pure-ok)) "x64-pure-ok")
+        ((not (t-enc-map-and-mask)) "t-enc-map-and-mask")
+        ((not (t-enc-refusals)) "t-enc-refusals")
+        ((not (t-enc-refusals-vex)) "t-enc-refusals-vex")
+        ((not (t-enc-refusals-imm)) "t-enc-refusals-imm")
+        ((not (t-selector-refusals)) "t-selector-refusals")
+        (t "")))
+
 ;; Run the assembly check before the full live AVX2/FMA differential oracle.
 (def main () -> i64 (!io !fs !exec !actors !try)
   (sh/with-temp-dir "adsp_x64_oracle_"
     (lambda ((dir str)) -> i64
-      (let ((m (check-x64-assembly dir)))
-        (if (and (x64-pure-ok) (equal m ""))
-          (run-oracle dir)
-          (progn (print-err (cat "[FAIL] x64_oracle encoder assembly: " m)) 1))))))
+      (let* ((m (check-x64-assembly dir)) (bad (encoder-table-failure)))
+        (cond ((not (equal bad "")) (progn (print-err (cat "[FAIL] x64_oracle encoder table: " bad)) 1))
+              ((not (equal m "")) (progn (print-err (cat "[FAIL] x64_oracle encoder assembly: " m)) 1))
+              (t (run-oracle dir)))))))

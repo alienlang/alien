@@ -115,6 +115,11 @@
         (must-throw (lambda () -> i64 (len (enc/patch-u32 code -4 nop))))
         (must-throw (lambda () -> i64 (len (enc/patch-u32 code 1 nop))))
         (must-throw (lambda () -> i64 (len (enc/patch-u32 code 12 nop))))
+        ;; A word that doesn't fit 32 bits used to truncate on the way out, so 2^32 emitted `udf #0`
+        ;; and -1 emitted an all-ones word; patching goes through the same emission path.
+        (must-throw (lambda () -> i64 (len (strbuf-to-str (enc/emit-u32! (strbuf-new 4) 4294967296)))))
+        (must-throw (lambda () -> i64 (len (strbuf-to-str (enc/emit-u32! (strbuf-new 4) -1)))))
+        (must-throw (lambda () -> i64 (len (enc/patch-u32 code 4 7868719135))))
         (null (enc/a64-text-forbidden-err code))
         (text-error-is (cat code "x") "text length not 4-byte aligned")
         (equal (enc/a64-text-forbidden-err (enc/patch-u32 code 8 (test-linux-svc0)))
