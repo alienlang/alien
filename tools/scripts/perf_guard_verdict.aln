@@ -197,11 +197,14 @@
   ;; Returns the non-negative abs_limit_bytes override for id in budgets b (0 = strict zero-growth), or -1 when absent.
   (def- abs-cap ((b any) (id str)) -> i64 (let ((am (js/jget-map b "abs_limit_bytes" (make-map))))
       (if (and (mapp am) (has am id) (fixnump (get am id)) (fx>= (get am id) 0)) (get am id) -1)))
-  ;; Effective Gate 2 upper limit for metric id: invariants are strictly 0 (bypassing all noise floors); other metrics apply abs_limit_bytes cap (incl. 0 = strict freeze) and small-count noise floors.
+  ;; The one RSS probe retired from the percentage Debt Bank carries this absolute allowance, in KB, at both gates. Its single runs move by about 200 KB and its 5-run median read 1,988 KB, 2,112 KB and 2,100 KB on rows 309 to 311, so +512 KB clears the noise while the old +2048 KB floor let a 2,060 KB budget nearly double.
+  (def- retired-rss-abs-kb ((id str)) -> i64 (if (equal id "mem.rss_lib_trim.post_exit_rss_kb") 512 -1))
+  ;; Effective Gate 2 upper limit for metric id: invariants are strictly 0 (bypassing all noise floors); the retired RSS probe gets its absolute KB allowance instead of a percentage and a noise floor; other metrics apply abs_limit_bytes cap (incl. 0 = strict freeze) and small-count noise floors.
   (def row-limit ((b any) (id str) (bud i64) (tol i64)) -> i64
     (if (or (s/starts-with id "invariant.") (s/starts-with id "ci.invariant.")) 0
       (let* ((l0 (limit-of bud tol)) (cap (abs-cap b id))
-             (l (if (fx>= cap 0) (min-i64 l0 (fx+ bud cap)) l0))) (cond ((s/ends-with id ".gc_count") (max-i64 l (fx+ bud 1)))
+             (l (if (fx>= cap 0) (min-i64 l0 (fx+ bud cap)) l0)) (rkb (retired-rss-abs-kb id))) (cond ((fx>= rkb 0) (if (fx>= cap 0) (min-i64 (fx+ bud rkb) (fx+ bud cap)) (fx+ bud rkb)))
+          ((s/ends-with id ".gc_count") (max-i64 l (fx+ bud 1)))
           ((s/ends-with id ".branch_misses") (max-i64 l (fx+ bud 50000))) ((and (s/starts-with id "mem.") (s/ends-with id "_kb") (not (s/ends-with id ".max_rss_kb")))
            (max-i64 l (fx+ bud 2048))) ((s/ends-with id ".wall_us") (max-i64 l (fx+ bud 2000))) ((and (s/starts-with id "ci.") (s/ends-with id ".secs")) (max-i64 l (fx+ bud 1))) ((s/ends-with id ".peak_live_bytes") (max-i64 l (fx+ bud 4096)))
           (t l)))))
@@ -373,8 +376,8 @@
       ((equal c "size_non_aln") (let ((l (limit-of bv 20)) (cap (abs-cap b id))) (if (fx>= cap 0) (min-i64 l (fx+ bv cap)) l)))
       ((equal c "size_loc") (let ((l (limit-of bv 500)) (cap (abs-cap b id))) (if (fx>= cap 0) (min-i64 l (fx+ bv cap)) l)))
       ((equal c "size") (let ((l (limit-of bv 200)) (cap (abs-cap b id))) (if (fx>= cap 0) (min-i64 l (fx+ bv cap)) l)))
-      ((equal c "cachegrind") (limit-of bv 100)) ((equal c "mem") (let ((l (limit-of bv 500))) (cond ((s/ends-with id ".gc_count") (max-i64 l (fx+ bv 1)))
-           ((s/ends-with id "_kb") (max-i64 l (fx+ bv 2048))) (t l)))) ((equal c "rss") (limit-of bv 1000)) ((equal c "branches") (limit-of bv 100)) ((equal c "ci_static") bv) ((equal c "ci_insns") (limit-of bv 250)) (t -1)))
+      ((equal c "cachegrind") (limit-of bv 100)) ((equal c "mem") (let ((l (limit-of bv 500)) (rkb (retired-rss-abs-kb id))) (cond ((fx>= rkb 0) (fx+ bv rkb))
+           ((s/ends-with id ".gc_count") (max-i64 l (fx+ bv 1))) ((s/ends-with id "_kb") (max-i64 l (fx+ bv 2048))) (t l)))) ((equal c "rss") (limit-of bv 1000)) ((equal c "branches") (limit-of bv 100)) ((equal c "ci_static") bv) ((equal c "ci_insns") (limit-of bv 250)) (t -1)))
   ;; Evaluates Gate 2 verdict for one metric given its limit, floor, host quietness and warn-only flag. Fails closed (FAIL) on negative values or zero samples. Deterministic contract: when perf instruction counts are available (perf-ok), noisy categories (wall, cycles, branch_misses) only WARN (never FAIL), since 32-way parallel guard runs induce cross-core interference; wall FAILs only when perf is unavailable on quiet cores with n >= 3. Compiler peak RSS (category "rss") requires n >= 3 to FAIL or report IMPROVED (independent of quiet-ok), except multi-threaded parallel-compile RSS (warn-only = t via mt-par-rss-p), which is advisory WARN-only and never reports IMPROVED.
   (def verdict-at ((c str) (val i64) (bud i64) (lim i64) (floor-bp i64) (perf-ok bool) (quiet-ok bool) (warn-only bool) (n i64)) -> str
     (let ((noisy-cpu (or (equal c "wall") (equal c "cycles") (equal c "branch_misses"))) (noisy-rss (equal c "rss")))

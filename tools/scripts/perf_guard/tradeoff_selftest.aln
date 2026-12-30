@@ -20,8 +20,8 @@
          "profiles" (vec (map "host" h "metrics" hm))))
   ;; Number of metric IDs of the catalog for each rule and bucket. A ratchet adds budgets for known metrics at any time, so budgets.json is not counted.
   (def- want-counts () -> (map str i64)
-    (map "rule1:invariant" 11 "rule2a:frozen_redline" 11 "rule2b:target_size_redline" 94 "rule3:fast_dev_compile_redline" 23 "rule4:excluded" 810 "rule5:o2_compile_time" 62
-         "rule5:compiler_size" 21 "rule5:o2_emitted_size" 37 "rule5:peak_rss" 21 "rule5:gc_alloc" 12 "rule5:runtime_tail" 27 "rule5:ci_perf" 13))
+    (map "rule1:invariant" 11 "rule2a:frozen_redline" 11 "rule2b:target_size_redline" 94 "rule3:fast_dev_compile_redline" 23 "rule4:excluded" 811 "rule5:o2_compile_time" 62
+         "rule5:compiler_size" 21 "rule5:o2_emitted_size" 37 "rule5:peak_rss" 20 "rule5:gc_alloc" 12 "rule5:runtime_tail" 27 "rule5:ci_perf" 13))
   ;; Counts `ids`, each of them once, and lists those that come again: #(counts doubled).
   (def- rule-counts ((pol any) (ids (list str)) (seen (map str bool)) (acc (map str i64)) (twice (list str))) -> (vec any)
     (cond ((null ids) (vec acc (reverse twice))) ((has seen (car ids)) (rule-counts pol (cdr ids) seen acc (cons (car ids) twice)))
@@ -66,6 +66,37 @@
                              (equal (get r-ex-zero "verdict") "NON_TRADEOFF_OK")
                              (pairp e-ex-pe) (pairp e-ex-tf))
                         "size.examples_non_aln.loc Rule 2a non-waivable +0 freeze failed" f3b))) f4))))
+  ;; Tests the one retired RSS probe: Rule 4 for it alone, Rule 6 for malformed memory names, and the +512 KB verdict guard that replaces its percentage bucket at both gates.
+  (def- test-retired-rss ((pol any) (fails i64)) -> i64 !io
+    (let* ((ret "mem.rss_lib_trim.post_exit_rss_kb") (h "test-host")
+           (cl (lambda ((m str)) -> (vec any) (pgt/classify-metric pol m)))
+           (peak (lambda ((m str)) -> bool (let ((c (cl m))) (and (equal (at c 0) "rule5") (equal (at c 1) "peak_rss") (at c 3)))))
+           (rule (lambda ((m str) (r str)) -> bool (equal (at (cl m) 0) r)))
+           (bud (mk-budgets h (make-map) (map ret 2060 "mem.rss_jpeg_12mp.mid_rss_kb" 42292)))
+           (bef (map ret 2060 "mem.rss_jpeg_12mp.mid_rss_kb" 42292))
+           (score (lambda ((v i64)) -> any (pgts/score-tradeoff pol bud bef (put bef ret v) (make-map) (map "host" h))))
+           (row (lambda ((bud-v i64) (v i64) (opts any)) -> (vec any)
+                  (pgv/make-row bud (map ret bud-v) ret (list v v v v v) opts)))
+           (f1 (chk (and (let ((c (cl ret))) (and (equal (at c 0) "rule4") (equal (at c 1) "excluded")
+                                                  (equal (at c 2) "pos_num") (not (at c 3))))
+                         (peak "mem.rss_jpeg_12mp.mid_rss_kb") (peak "mem.rss_jpeg_12mp.idle_rss_kb")
+                         (peak "mem.rss_arena_stream.steady_rss_kb") (peak "mem.rss_lib_trim.private_dirty_kb")
+                         (peak "mem.rss_lib_trim.peak_hwm_kb") (peak "mem.stage2_self.max_rss_kb")
+                         (rule "mem.deltablue_o2_x64_par.max_rss_kb" "rule4")
+                         (rule "mem.max_rss_kb" "rule6") (rule "mem..max_rss_kb" "rule6")
+                         (rule "mem.foo_kb" "rule6") (rule "mem.foo._kb" "rule6")
+                         (rule "mem.a.b.max_rss_kb" "rule6")
+                         (rule "mem.deltablue_o2_x64.max_rss_kbb" "rule6"))
+                    "only post_exit_rss_kb must leave rule5:peak_rss, and malformed memory names must fail closed as rule6" fails))
+           (f2 (chk (and (fx= (pgv/row-limit bud ret 2060 500) 2572)
+                         (fx= (pgv/gate1-limit bud ret "mem" 1980 t) 2492)
+                         (fx= (pgv/row-limit bud "mem.rss_lib_trim.private_dirty_kb" 392 500) 2440)
+                         (equal (at (row 2060 2572 (make-map)) 5) "PASS")
+                         (equal (at (row 2060 2573 (make-map)) 5) "FAIL")
+                         (equal (at (row 3000 2493 (map "baseline" (map ret (vec 1980 5)))) 5) "FAIL")
+                         (equal (get (score 2460) "verdict") "NON_TRADEOFF_OK")
+                         (not (equal (get (score 2573) "verdict") "NON_TRADEOFF_OK")))
+                    "the retired probe needs exactly +512 KB at Gate 1 and Gate 2, while the other memory probes keep their +2048 KB floor" f1))) f2))
   ;; Tests canonical Tier A example (+1.20% compile.mini_o2_x64.insns + +1.20% companion branches vs -8.40% runtime) and verifies scorer-to-parser round-trip.
   (def- test-canonical-tier-a ((pol any) (fails i64)) -> i64 !io (let* ((h "test-host") (p1 "28f6f37a0411") (t1 "9f8e7d6c5b4a") (subj (cat p1 ":" t1))
            (bud (mk-budgets h (make-map) (map "runtime.awfy_deltablue.insns" 1000000
@@ -1526,7 +1557,7 @@
   (def self-test () -> i64 (!io !fs-ro !fs !exec !try) (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json") (read-file "bench/perf_guard/tradeoff.json") ""))
            (pol (pgt/policy-from-text pt))) (if (not (pgt/policy-valid-p pol))
         (progn (print (cat "[FAIL] tradeoff_selftest: cannot load bench/perf_guard/tradeoff.json: " (if (has pol "error") (get pol "error") "missing"))) 1)
-        (let* ((f0 0) (f1 (test-catalog-parity pol f0)) (f2 (test-canonical-tier-a pol f1))
+        (let* ((f0 0) (f1 (test-retired-rss pol (test-catalog-parity pol f0))) (f2 (test-canonical-tier-a pol f1))
                (f3 (test-waiver-only-tier-c pol f2)) (f4 (test-zero-transitions pol f3))
                (f5 (test-monotonicity-and-steps pol f4)) (f6 (test-trailers-and-policy-diff pol f5))
                (f7 (test-r2-hardening pol f6)) (f8 (test-r3-hardening pol f7))

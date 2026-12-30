@@ -971,13 +971,17 @@
             (tput "post_merge_snapshot" (get doc "post_merge_snapshot") r8)
             r8))))))
 
-;; Collects canonical Debt-Bank metric IDs from a v2 flattened metrics map.
+;; Collects canonical Debt-Bank metric IDs from a v2 flattened metrics map. A retired metric comes along,
+;; because replay still tracks it and its row needs the metric's own workload_sha rather than the fallback.
 (def- (collect-debt-mids-loop v) ((m (map str v)) (ks (list str)) (acc (list str))) -> (list str)
   (if (null ks)
     acc
     (let ((k (car ks)))
       (collect-debt-mids-loop m (cdr ks)
-                             (if (fx> (len (bhd/classify-debt-bucket k)) 0) (cons k acc) acc)))))
+                             (if (or (fx> (len (bhd/classify-debt-bucket k)) 0)
+                                     (bhd/retired-debt-metric-p k))
+                               (cons k acc)
+                               acc)))))
 
 ;; Puts the pinned identity of every CI metric of ids into rec's workload_shas, whatever the report's top-level
 ;; workload_sha or workload_shas say.

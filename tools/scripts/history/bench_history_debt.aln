@@ -9,7 +9,7 @@
   (export compute-workload-sha compute-metric-workload-shas
           compute-debt-bank compute-debt-bank-ex validate-append-debt-bank
           synthesize-merge-reconciled build-superseded-cohort find-recorded-frontier format-debt-bank-lines
-          classify-debt-bucket ci-workload-files ci-known-id-p validate-v2-ci-workloads ci-metric-rows norm-host-tag cohort-key-of active-cohort-map
+          classify-debt-bucket retired-debt-metric-p ci-workload-files ci-known-id-p validate-v2-ci-workloads ci-metric-rows norm-host-tag cohort-key-of active-cohort-map
           validate-pg-record-fields validate-v2-report-fields validate-v2-record-opts validate-cb-provenance
           pg-strict-size-key-p pg-o01-stem-p pg-volatile-metric-p
           pg-metric-kind classify-finding-sev)
@@ -23,10 +23,12 @@
   ;; Per-metric Debt-Bank state #(bucket workload-sha eff-best zero-locked current log-drift).
   (type MetricState (tuple str str f64 bool f64 f64))
   ;; Per-commit/cohort Debt-Bank state:
-  ;; #(metrics-map pay-down-vec rb-set rf-map log-rb-tot rb-chain rb-depth cohort-key state-id absorbed-sids).
+  ;; #(metrics-map pay-down-vec rb-set rf-map log-rb-tot rb-chain rb-depth cohort-key state-id absorbed-sids
+  ;;   historical-pay-down-vec). The last vector still counts retired metrics, because an old superseded_cohort
+  ;; disclosure was written under the bucket scope of its day and has to verify against that scope.
   (type CohortState
     (tuple (map str MetricState) (vec bool) (map str bool) (map str f64) (map str f64)
-           (list RebaseEv) i64 str i64 (map str bool)))
+           (list RebaseEv) i64 str i64 (map str bool) (vec bool)))
   ;; Final evaluated bucket summary #(worst-metric eff-best current log-drift pay-down cap-breached).
   (type BucketEval (tuple str f64 f64 f64 bool bool))
   ;; Extracted metric item #(canonical-id bucket value).
@@ -612,6 +614,31 @@
       (t (or (equal mid "ci.hosted.critical_path_secs") (equal mid "ci.hosted.lean_critical_path_secs")
              (equal mid "ci.hosted.macos_arm64_secs") (equal mid "ci.hosted.total_runner_mins")))))
 
+  ;; The fixed list of metrics retired from the percentage Debt Bank, by exact full name. It holds one metric.
+  ;; The roughly 2,000 KB rss_lib_trim process moves by more than 10% (about 200 KB) between single runs of one
+  ;; binary, and page reclaim moves its 5-run median too: rows 309 to 311 of perf_guard.jsonl read 1,988 KB,
+  ;; 2,112 KB and 2,100 KB against a 1,980 KB eff_best, so the last row alone would put peak_rss at +6.06% and
+  ;; into pay-down. The other 20 mem.*_kb metrics stay in peak_rss, mid_rss_kb and idle_rss_kb included, and
+  ;; perf_guard_verdict.aln guards the retired one at +512 KB over its budget and over its baseline instead.
+  (def- retired-debt-metrics () -> (list str)
+    (list "mem.rss_lib_trim.post_exit_rss_kb"))
+
+  ;; True iff mid appears, by exact full name, in the fixed list xs.
+  (def- str-in-list-p ((mid str) (xs (list str))) -> bool
+    (and (pairp xs) (or (equal mid (car xs)) (str-in-list-p mid (cdr xs)))))
+
+  ;; True iff mid is one of the fixed retired metrics. Nothing else is ever skipped as retired, so a typo such
+  ;; as mem.deltablue_o2_x64.max_rss_kbb still fails closed wherever a history row names it.
+  (def retired-debt-metric-p ((mid str)) -> bool
+    (str-in-list-p mid (retired-debt-metrics)))
+
+  ;; True iff mid has the canonical mem.<stem>.<field>_kb shape, with a non-empty stem and field and no further
+  ;; dot. Malformed names such as mem.max_rss_kb and mem..max_rss_kb carry no workload, so they are not peak RSS.
+  (def- mem-kb-key-p ((mid str)) -> bool
+    (and (starts-with? mid "mem.") (ends-with? mid "_kb")
+         (let ((d (string-find mid "." 4)))
+           (and (fx> d 4) (fx< (string-find mid "." (fx+ d 1)) 0) (fx> (fx- (len mid) d) 4)))))
+
   ;; Classifies canonical metric ID mid into one of the 6 frozen Debt-Bank bucket names, or "" if excluded.
   (def classify-debt-bucket ((mid str)) -> str
     (cond
@@ -620,7 +647,8 @@
          (if (rule3-fast-dev-stem-p stem) "" "o2_compile_time")))
       ((compiler-size-key-p mid) "compiler_size")
       ((o2-emitted-size-key-p mid) "o2_emitted_size")
-      ((and (starts-with? mid "mem.") (ends-with? mid "_kb")
+      ((and (mem-kb-key-p mid)
+            (not (retired-debt-metric-p mid))
             (not (equal mid "mem.deltablue_o2_x64_par.max_rss_kb")))
        "peak_rss")
       ((and (starts-with? mid "mem.")
@@ -629,6 +657,12 @@
       ((ci-perf-id-p mid)
        "ci_perf")
       (t "")))
+
+  ;; The bucket replay tracks mid under: its Debt-Bank bucket, or peak_rss for a retired metric. Replay keeps a
+  ;; retired metric's state, transitions and rebase_id, so old rows that name it still validate in full, while
+  ;; every current bucket scan, the cap escalation and the emitted metrics map leave it out.
+  (def- classify-replay-bucket ((mid str)) -> str
+    (if (retired-debt-metric-p mid) "peak_rss" (classify-debt-bucket mid)))
 
   ;; Maps canonical bucket name to its index 0..5 (or -1 if unknown).
   (def- bucket-index ((b str)) -> i64
@@ -896,7 +930,7 @@
           (validate-v2-rows-loop rows (fx+ i 1) n s2-ok)
           (let* ((id0 (get ent "id"))
                  (id (if (stringp id0) id0 ""))
-                 (b (if (fx> (len id) 0) (classify-debt-bucket id) "")))
+                 (b (if (fx> (len id) 0) (classify-replay-bucket id) "")))
             (if (or (fx= (len b) 0)
                     (and (equal id "mem.stage2_self.max_rss_kb") (not s2-ok)))
               (validate-v2-rows-loop rows (fx+ i 1) n s2-ok)
@@ -1076,13 +1110,14 @@
               r))))))
 
   ;; Extracts Debt-Bank metrics from mem map in O(M) without sorting (skipping unstable stage2 RSS when s2-ok is nil).
+  ;; A retired metric is extracted too, under its replay bucket, so its value and transitions stay validated.
   (def- (extract-mem-items v) ((sec (map str v)) (keys (list str)) (s2-ok bool)
                                (seen-gc (map str bool)) (acc (list MetricItem)))
     -> (pair (? str) (list MetricItem))
     (if (null keys)
       (cons nil acc)
       (let* ((k (car keys))
-             (b (classify-debt-bucket k)))
+             (b (classify-replay-bucket k)))
         (cond
           ((fx= (len b) 0) (extract-mem-items sec (cdr keys) s2-ok seen-gc acc))
           ((and (equal k "mem.stage2_self.max_rss_kb") (not s2-ok))
@@ -1172,7 +1207,7 @@
 
   ;; Returns an empty initial CohortState for cohort key ck.
   (def- empty-cohort-state ((ck str)) -> CohortState
-    (vec (map) (vec nil nil nil nil nil nil) (map) (map) (map) nil 0 ck 0 (map)))
+    (vec (map) (vec nil nil nil nil nil nil) (map) (map) (map) nil 0 ck 0 (map) (vec nil nil nil nil nil nil)))
 
   ;; Resolves per-metric workload_sha: explicit workload_shas[m], else "self" for compiler_size, else the workload key
   ;; for a ci.* metric (a top-level hash never names a CI workload), else default-wsha.
@@ -1210,6 +1245,11 @@
          (if (fx= idx 4) val (at pv 4))
          (if (fx= idx 5) val (at pv 5))))
 
+  ;; Element-wise OR of two 6-bool pay_down vectors, which is how a merge inherits pay-down from its parents.
+  (def- pd-or ((a (vec bool)) (b (vec bool))) -> (vec bool)
+    (vec (or (at a 0) (at b 0)) (or (at a 1) (at b 1)) (or (at a 2) (at b 2))
+         (or (at a 3) (at b 3)) (or (at a 4) (at b 4)) (or (at a 5) (at b 5))))
+
   ;; Advances hysteretic pay_down_mode given prior state pd0 and current bucket max log_drift.
   (def- next-pay-down ((pd0 bool) (has-any bool) (max-ld f64) (log-enter f64) (log-exit f64)) -> bool
     (cond
@@ -1219,15 +1259,16 @@
       (t pd0)))
 
   ;; Scans all metrics in mstate belonging to bucket bname in O(|metrics|) with deterministic lexicographical tie-break.
-  (def- scan-bucket-loop ((mstate (map str MetricState)) (keys (list str)) (bname str)
+  ;; A retired metric counts only when hist is true, which is the scope an old superseded_cohort was written under.
+  (def- scan-bucket-loop ((mstate (map str MetricState)) (keys (list str)) (bname str) (hist bool)
                           (has-any bool) (wm str) (wb f64) (wc f64) (mld f64))
     -> (tuple bool str f64 f64 f64)
     (if (null keys)
       (vec has-any wm wb wc mld)
       (let* ((m (car keys))
              (ms (get mstate m)))
-        (if (or (null ms) (not (equal (at ms 0) bname)))
-          (scan-bucket-loop mstate (cdr keys) bname has-any wm wb wc mld)
+        (if (or (null ms) (not (equal (at ms 0) bname)) (and (not hist) (retired-debt-metric-p m)))
+          (scan-bucket-loop mstate (cdr keys) bname hist has-any wm wb wc mld)
           (let* ((eb (at ms 2))
                  (cur (at ms 4))
                  (ld (at ms 5))
@@ -1235,19 +1276,19 @@
                              (f64> ld mld)
                              (and (f64= ld mld) (str-lt m wm)))))
             (if better
-              (scan-bucket-loop mstate (cdr keys) bname t m eb cur ld)
-              (scan-bucket-loop mstate (cdr keys) bname has-any wm wb wc mld)))))))
+              (scan-bucket-loop mstate (cdr keys) bname hist t m eb cur ld)
+              (scan-bucket-loop mstate (cdr keys) bname hist has-any wm wb wc mld)))))))
 
   ;; Recomputes 6-bucket pay_down vector from current retained mstate (preserving partial-row hysteresis).
-  (def- step-all-pay-down ((mstate (map str MetricState)) (pd0 (vec bool))
+  (def- step-all-pay-down ((mstate (map str MetricState)) (pd0 (vec bool)) (hist bool)
                            (log-enter f64) (log-exit f64)) -> (vec bool)
     (let* ((ks (map-keys mstate))
-           (w0 (scan-bucket-loop mstate ks "o2_compile_time" nil "" 0.0 0.0 0.0))
-           (w1 (scan-bucket-loop mstate ks "compiler_size" nil "" 0.0 0.0 0.0))
-           (w2 (scan-bucket-loop mstate ks "o2_emitted_size" nil "" 0.0 0.0 0.0))
-           (w3 (scan-bucket-loop mstate ks "peak_rss" nil "" 0.0 0.0 0.0))
-           (w4 (scan-bucket-loop mstate ks "gc_alloc" nil "" 0.0 0.0 0.0))
-           (w5 (scan-bucket-loop mstate ks "ci_perf" nil "" 0.0 0.0 0.0)))
+           (w0 (scan-bucket-loop mstate ks "o2_compile_time" hist nil "" 0.0 0.0 0.0))
+           (w1 (scan-bucket-loop mstate ks "compiler_size" hist nil "" 0.0 0.0 0.0))
+           (w2 (scan-bucket-loop mstate ks "o2_emitted_size" hist nil "" 0.0 0.0 0.0))
+           (w3 (scan-bucket-loop mstate ks "peak_rss" hist nil "" 0.0 0.0 0.0))
+           (w4 (scan-bucket-loop mstate ks "gc_alloc" hist nil "" 0.0 0.0 0.0))
+           (w5 (scan-bucket-loop mstate ks "ci_perf" hist nil "" 0.0 0.0 0.0)))
       (vec (next-pay-down (at pd0 0) (at w0 0) (at w0 4) log-enter log-exit)
            (next-pay-down (at pd0 1) (at w1 0) (at w1 4) log-enter log-exit)
            (next-pay-down (at pd0 2) (at w2 0) (at w2 4) log-enter log-exit)
@@ -1404,7 +1445,9 @@
       acc
       (items-id-set-loop (cdr items) (put acc (at (car items) 0) t))))
 
-  ;; Validates every key in transitions map (including keys omitted from items) fail-closed.
+  ;; Validates every key in transitions map (including keys omitted from items) fail-closed. Only an active debt
+  ;; metric or a metric on the fixed retired list may appear, and a retired entry still has to be a measured
+  ;; JSON object with a known op, so 12345 and a typo both fail closed.
   (def- (validate-transitions-keys-loop v) ((tr (map str v)) (ks (list str))
                                             (item-set (map str bool))) -> (? str)
     (if (null ks)
@@ -1413,7 +1456,7 @@
              (ent (get tr m))
              (b (classify-debt-bucket m)))
         (cond
-          ((fx= (len b) 0) (cat "transitions references non-debt metric " m))
+          ((and (fx= (len b) 0) (not (retired-debt-metric-p m))) (cat "transitions references non-debt metric " m))
           ((not (mapp ent)) (cat "non-object transition entry on metric " m))
           ((null (get item-set m)) (cat "transitions references unmeasured metric " m))
           (t
@@ -1538,7 +1581,7 @@
                                         (mb-comps (list RebaseEv))) -> (tuple (? str) (map str MetricState) (map str bool) (list RebaseEv))
     (let* ((ms1 (get (at p1 0) m))
            (ms2 (get (at p2 0) m))
-           (b (classify-debt-bucket m)))
+           (b (classify-replay-bucket m)))
       (cond
         ((and (null ms1) (null ms2))
          (vec (cat "reconciled snapshot references unknown metric " m) acc norm-migs mb-comps))
@@ -1727,19 +1770,18 @@
                     (rberr (check-rebase-ids-loop rbv 0 (len rbv) (at md 3) (map))))
                (if (stringp rberr)
                  (vec rberr p1 (map))
-                 (let* ((pd1 (at p1 1))
-                        (pd2 (at p2 1))
-                        (req-pd (vec (or (at pd1 0) (at pd2 0))
-                                     (or (at pd1 1) (at pd2 1))
-                                     (or (at pd1 2) (at pd2 2))
-                                     (or (at pd1 3) (at pd2 3))
-                                     (or (at pd1 4) (at pd2 4))
-                                     (or (at pd1 5) (at pd2 5))))
+                 (let* ((req-pd (pd-or (at p1 1) (at p2 1)))
+                        (hist-req (pd-or (at p1 10) (at p2 10)))
                         (pdm (j/jget-map snap "pay_down_mode" (map)))
                         (ci-active (or (at req-pd 5) (any-ci-perf-id-p (map-keys item-set))
                                        (any-ci-perf-id-p (map-keys (at p1 0))) (any-ci-perf-id-p (map-keys (at p2 0)))
                                        (any-ci-perf-id-p (map-keys (j/jget-map snap "eff_best" (map))))))
-                        (r-pd (validate-merge-pd-complete pdm req-pd ci-active)))
+                        (r-pd (validate-merge-pd-complete pdm req-pd ci-active))
+                        ;; An old snapshot's peak_rss pay-down may come from a retired metric alone, so the
+                        ;; current vector takes that bucket from the parents. The historical vector keeps
+                        ;; whatever the snapshot disclosed, and the other buckets keep the snapshot as before.
+                        (cur-pd (set-pd-idx (cdr r-pd) 3 (at req-pd 3)))
+                        (hist-pd (pd-or hist-req (cdr r-pd))))
                    (if (stringp (car r-pd))
                      (vec (car r-pd) p1 (map))
                      (let* ((ebm (j/jget-map snap "eff_best" (map)))
@@ -1762,7 +1804,7 @@
                          (vec (at r-ms 0) p1 (map))
                          (let ((adj (apply-mb-comps-loop (at r-ms 3) (at md 4) (at md 5) (at md 6) (at md 7))))
                            (vec nil
-                                (vec (at r-ms 1) (cdr r-pd) (at md 3) (at adj 0) (at adj 1) (at adj 2) (at adj 3) ck 0 (map))
+                                (vec (at r-ms 1) cur-pd (at md 3) (at adj 0) (at adj 1) (at adj 2) (at adj 3) ck 0 (map) hist-pd)
                                 (at r-ms 2)))))))))))))))
 
   ;; Handles a zero_locked 0->positive breach: fails closed unless allow-rl is t (--report-only),
@@ -2066,17 +2108,18 @@
                (t (reconcile-merge-snapshot rec default-wsha p1 p2 item-set ck)))))
           (t (vec "invalid parent_shas count (octopus merge >2 parents forbidden)" (empty-cohort-state ck) (map)))))))
 
-  ;; Evaluates #(any-pay-down any-cap-breached max-drift-pct) across all 6 buckets of CohortState st.
-  (def- eval-cohort-summary ((st CohortState) (log-cap f64)) -> (tuple bool bool f64)
+  ;; Evaluates #(any-pay-down any-cap-breached max-drift-pct) across all 6 buckets of CohortState st, counting
+  ;; retired metrics only when hist is true.
+  (def- eval-cohort-summary ((st CohortState) (hist bool) (log-cap f64)) -> (tuple bool bool f64)
     (let* ((ms (at st 0))
-           (pdv (at st 1))
+           (pdv (if hist (at st 10) (at st 1)))
            (mks (map-keys ms))
-           (w0 (scan-bucket-loop ms mks "o2_compile_time" nil "" 0.0 0.0 0.0))
-           (w1 (scan-bucket-loop ms mks "compiler_size" nil "" 0.0 0.0 0.0))
-           (w2 (scan-bucket-loop ms mks "o2_emitted_size" nil "" 0.0 0.0 0.0))
-           (w3 (scan-bucket-loop ms mks "peak_rss" nil "" 0.0 0.0 0.0))
-           (w4 (scan-bucket-loop ms mks "gc_alloc" nil "" 0.0 0.0 0.0))
-           (w5 (scan-bucket-loop ms mks "ci_perf" nil "" 0.0 0.0 0.0))
+           (w0 (scan-bucket-loop ms mks "o2_compile_time" hist nil "" 0.0 0.0 0.0))
+           (w1 (scan-bucket-loop ms mks "compiler_size" hist nil "" 0.0 0.0 0.0))
+           (w2 (scan-bucket-loop ms mks "o2_emitted_size" hist nil "" 0.0 0.0 0.0))
+           (w3 (scan-bucket-loop ms mks "peak_rss" hist nil "" 0.0 0.0 0.0))
+           (w4 (scan-bucket-loop ms mks "gc_alloc" hist nil "" 0.0 0.0 0.0))
+           (w5 (scan-bucket-loop ms mks "ci_perf" hist nil "" 0.0 0.0 0.0))
            (any-pd (or (at pdv 0) (at pdv 1) (at pdv 2) (at pdv 3) (at pdv 4) (at pdv 5)))
            (any-br (or (and (at w0 0) (f64-ge (at w0 4) log-cap))
                        (and (at w1 0) (f64-ge (at w1 4) log-cap))
@@ -2091,7 +2134,16 @@
                            (f64-max (log-drift->pct (at w4 4)) (log-drift->pct (at w5 4)))))))))
       (vec any-pd any-br max-dp)))
 
+  ;; True iff superseded disclosure sc, whose parsed max_drift_pct is md, matches computed summary sm exactly.
+  (def- (superseded-matches-p v) ((sc (map str v)) (md (? f64)) (sm (tuple bool bool f64))) -> bool
+    (and (equal (j/jget-bool sc "pay_down_mode" nil) (at sm 0))
+         (equal (j/jget-bool sc "cap_breached" nil) (at sm 1))
+         (not (null md))
+         (not (f64> (f64-abs (f64- md (at sm 2))) 1.0e-6))))
+
   ;; Verifies that rec's superseded_cohort matches the outgoing active cohort state (or is absent on empty ledger).
+  ;; The disclosure has to match one computed scope in full: the current one, or the historical one that still
+  ;; counts retired metrics, because an old row was written before the retirement. Mixing the two fails.
   (def- (verify-superseded-cohort v) ((rec (map str v)) (active-ck str) (last-cm str)
                                       (old-st (? CohortState)) (log-cap f64)) -> (? str)
     (cond
@@ -2103,13 +2155,15 @@
        "cohort_series_root requires superseded_cohort disclosure when retiring an active cohort")
       (t
        (let* ((sc (j/jget-map rec "superseded_cohort" (map)))
-              (sm (eval-cohort-summary old-st log-cap))
+              (sm (eval-cohort-summary old-st nil log-cap))
+              (hm (eval-cohort-summary old-st t log-cap))
               (md (val->finite-f64 (get sc "max_drift_pct"))))
          (cond
            ((not (equal (j/jget-str sc "cohort_key" "") active-ck))
             "superseded_cohort.cohort_key does not match outgoing active cohort")
            ((not (equal (j/jget-str sc "last_commit" "") last-cm))
             "superseded_cohort.last_commit does not match outgoing last_active_commit")
+           ((or (superseded-matches-p sc md sm) (superseded-matches-p sc md hm)) nil)
            ((not (equal (j/jget-bool sc "pay_down_mode" nil) (at sm 0)))
             "superseded_cohort.pay_down_mode does not match outgoing active cohort")
            ((not (equal (j/jget-bool sc "cap_breached" nil) (at sm 1)))
@@ -2188,9 +2242,10 @@
                                       (cerr (check-bridge-complete-loop (map-keys (at old-st 0)) nm)))
                                  (if (stringp cerr)
                                    (funcall fail cerr)
-                                   (let* ((npd (step-all-pay-down nm (at old-st 1) log-enter log-exit))
+                                   (let* ((npd (step-all-pay-down nm (at old-st 1) nil log-enter log-exit))
+                                          (hpd (step-all-pay-down nm (at old-st 10) t log-enter log-exit))
                                           (st1 (vec nm npd (at old-st 2) (at old-st 3) (at old-st 4)
-                                                    (at old-st 5) (at old-st 6) ck next-sid (put (map) (str next-sid) t))))
+                                                    (at old-st 5) (at old-st 6) ck next-sid (put (map) (str next-sid) t) hpd)))
                                      (vec nil (put cohorts ck st1) (put by-commit cmk st1)
                                           (put auth-commits dup-key t) ck cmk rec (at rb 2)
                                           retired active-sroot active-sup))))))))))
@@ -2218,9 +2273,10 @@
                                      (w-err (if is-sroot (sroot-waiver-err rec old-act) nil)))
                                 (if (stringp w-err)
                                   (funcall fail w-err)
-                                  (let* ((npd (step-all-pay-down nm (at st-s 1) log-enter log-exit))
+                                  (let* ((npd (step-all-pay-down nm (at st-s 1) nil log-enter log-exit))
+                                         (hpd (step-all-pay-down nm (at st-s 10) t log-enter log-exit))
                                          (st1 (vec nm npd (at acc1 1) (at acc1 2) (at acc1 3)
-                                                   (at acc1 4) (at acc1 5) ck next-sid (put (map) (str next-sid) t)))
+                                                   (at acc1 4) (at acc1 5) ck next-sid (put (map) (str next-sid) t) hpd))
                                          (ret1 (if is-sroot cohorts retired))
                                          (sr1 (if is-sroot cmk active-sroot))
                                          (sup1 (if is-sroot
@@ -2322,13 +2378,10 @@
                (rms (reconcile-skipped-metrics-loop all-ks p1 p2 md (map))))
           (if (stringp (car rms))
             (cons (car rms) p1)
-            (let* ((pd1 (at p1 1))
-                   (pd2 (at p2 1))
-                   (pd (vec (or (at pd1 0) (at pd2 0)) (or (at pd1 1) (at pd2 1))
-                            (or (at pd1 2) (at pd2 2)) (or (at pd1 3) (at pd2 3))
-                            (or (at pd1 4) (at pd2 4)) (or (at pd1 5) (at pd2 5))))
+            (let* ((pd (pd-or (at p1 1) (at p2 1)))
+                   (hpd (pd-or (at p1 10) (at p2 10)))
                    (abs1 (merge-absorbed-sids (at p1 9) (at p2 9) (at p1 8) (at p2 8) nsid)))
-              (cons nil (vec (cdr rms) pd (at md 3) (at md 4) (at md 5) (at md 6) (at md 7) (at p1 7) nsid abs1))))))))
+              (cons nil (vec (cdr rms) pd (at md 3) (at md 4) (at md 5) (at md 6) (at md 7) (at p1 7) nsid abs1 hpd))))))))
 
   ;; Preserves DAG continuity across skipped schema: 2 live_run rows (dirty or stage2_rss_ratchet_ok=false)
   ;; WITHOUT overwriting last-auth-cm. Uses O(1) idempotent state-id absorption + state-id pair caching so
@@ -2487,14 +2540,15 @@
         (tput "pay_down_mode" (j/json-bool pd))
         (tput "cap_breached" (j/json-bool br)))))
 
-  ;; Encodes all retained MetricState entries into the schema: 1 top-level "metrics" JSON map.
+  ;; Encodes retained MetricState entries into the schema: 1 top-level "metrics" JSON map, leaving retired
+  ;; metrics out so a Debt-Bank consumer cannot price one from its eff_best.
   (def- (encode-metrics-loop v) ((mstate (map str MetricState)) (keys (list str))
                                  (acc (map str v))) -> (map str v)
     (if (null keys)
       acc
       (let* ((m (car keys))
              (ms (get mstate m)))
-        (if (null ms)
+        (if (or (null ms) (retired-debt-metric-p m))
           (encode-metrics-loop mstate (cdr keys) acc)
           (let* ((ld (at ms 5))
                  (ent (->> (map)
@@ -2510,7 +2564,7 @@
   ;; Evaluates final BucketEval for one named bucket from final CohortState.
   (def- eval-final-bucket ((mstate (map str MetricState)) (keys (list str)) (bname str)
                            (pd bool) (log-cap f64)) -> BucketEval
-    (let* ((w (scan-bucket-loop mstate keys bname nil "" 0.0 0.0 0.0))
+    (let* ((w (scan-bucket-loop mstate keys bname nil nil "" 0.0 0.0 0.0))
            (has-any (at w 0))
            (ld (at w 4))
            (br (and has-any (f64-ge ld log-cap))))
@@ -2542,7 +2596,8 @@
         (tput "metrics" (map))
         (tput "buckets" bmap))))
 
-  ;; Builds the canonical superseded_cohort disclosure map for the current active cohort in ex-recs, or nil when none exists.
+  ;; Builds the canonical superseded_cohort disclosure map for the current active cohort in ex-recs under the
+  ;; current bucket scope, or nil when none exists.
   (def (build-superseded-cohort v) ((ex-recs (list (map str v)))) -> (? (map str v))
     (let* ((log-cap (math/log 1.08))
            (log-enter (math/log 1.06))
@@ -2556,7 +2611,7 @@
                (st (if (fx> (len last-cm) 0) (get (at rep 2) last-cm) nil)))
           (if (or (fx= (len active-ck) 0) (fx= (len last-cm) 0) (null st))
             nil
-            (let ((sm (eval-cohort-summary st log-cap)))
+            (let ((sm (eval-cohort-summary st nil log-cap)))
               (->> (map)
                 (tput "cohort_key" active-ck)
                 (tput "last_commit" last-cm)
@@ -2638,7 +2693,7 @@
   (def (compute-debt-bank v) ((recs (list (map str v)))) -> (pair sym v)
     (compute-debt-bank-ex recs nil))
 
-  ;; Scans metrics of cand-st checking the exact Layer 4 ESCALATE_DEBT_CAP predicate:
+  ;; Scans metrics of cand-st, retired ones aside, checking the exact Layer 4 ESCALATE_DEBT_CAP predicate:
   ;; returns first metric ID where proj_drift >= ln(1.08) AND proj_drift > max_parent_pre_drift.
   (def- scan-cap-escalation-loop ((ks (list str)) (cand-ms (map str MetricState))
                                   (p1 (? CohortState)) (p2 (? CohortState)) (log-cap f64)) -> (? str)
@@ -2646,7 +2701,7 @@
       nil
       (let* ((m (car ks))
              (ms (get cand-ms m)))
-        (if (null ms)
+        (if (or (null ms) (retired-debt-metric-p m))
           (scan-cap-escalation-loop (cdr ks) cand-ms p1 p2 log-cap)
           (let* ((proj (at ms 5))
                  (ms1 (if (null p1) nil (get (at p1 0) m)))

@@ -1537,7 +1537,8 @@
          (_r3 (commit-pg-file repo r4-dir "b.txt" "2\n" (norm-ts "2026-10" "03") "c3"))
          (rc3-cap (rec-v2-o2 repo r4-dir bin tmp "r4_j3c" "" "1090"))
          (rc3-waiv (rec-v2-o2 repo r4-dir bin tmp "r4_j3w" "\"debt_cap_waived\":true" "1090"))
-         (chk-r4 (bh-chk repo bin r4-dir "--report-only")))
+         (chk-r4 (bh-chk repo bin r4-dir "--report-only"))
+         (r4-pg (read-hist r4-dir "perf_guard.jsonl")))
     (bh-checks fails
       ("W3-23: omitted parent_shas, mid-ledger [], unknown row-1 parent, dup commit, and bad --record parent_shas all fail closed"
        (and (all-sc-rc pg-sc repo bin tmp 2
@@ -1558,9 +1559,14 @@
               ("w3_r4_mbad" "" r-ok1 p2-mig (mk-mmig "195.0")))
             (rc= sc-mok 0)
             (jnear (get-db-metric (at sc-mok 1) (M-O2)) "eff_best" 190.0 1e-6)))
-      ("W3-26: --record keeps identical-metric child commits, blocks unwaived cap_breached, and binds all mem.* workload_shas (zero product fallback)"
+      ("W3-26: --record keeps identical-metric child commits, blocks unwaived cap_breached, and binds all mem.* workload_shas (zero product fallback, retired probe included in the row)"
        (and (all-rc= 0 rc1 rc2-same rc3-waiv chk-r4) (rc= rc3-cap 2)
-            (all-no-prod-p (decode-stdout chk-r4) mem-ids))))))
+            (all-no-prod-p (decode-stdout chk-r4)
+                           (list "mem.dom_jpeg.alloc_bytes" "mem.hot_json.alloc_bytes"
+                                 "mem.rss_arena_stream.steady_rss_kb" "mem.rss_jpeg_12mp.peak_hwm_kb"
+                                 "mem.pc_lib_os.max_rss_kb"))
+            (str-contains r4-pg "\"mem.rss_lib_trim.post_exit_rss_kb\":\"")
+            (not (str-contains r4-pg "\"mem.rss_lib_trim.post_exit_rss_kb\":\"product\"")))))))
 
 ;; Tests Wave 3 R5 counterexamples: same-tree cohort_bridge, skipped 2-parent zero_locked reconciliation,
 ;; both-parents-at-A merge migrate->B, distinct dual-parent rebases requiring merge_bridge, and --record
@@ -2067,6 +2073,183 @@
       ("CI M2: --record accepts the largest exact count, zero jobs and invariants, and one-second samples"
        (and (rc= good 0) (str-contains (read-hist dir "perf_guard.jsonl") "\"ci.phase0_quick.insns\":9007199254740991"))))))
 
+;; Canonical metric ID of the one RSS probe retired from the percentage Debt Bank.
+(def- M-RET () -> str "mem.rss_lib_trim.post_exit_rss_kb")
+
+;; Canonical metric ID of a large RSS probe that stays in peak_rss.
+(def- M-MID () -> str "mem.rss_jpeg_12mp.mid_rss_kb")
+
+;; Builds a mem map holding only the retired probe and mid_rss_kb.
+(def- mem2 ((ret str) (mid str)) -> str
+  (cat "{\"" (M-RET) "\":" ret ",\"" (M-MID) "\":" mid "}"))
+
+;; Builds a schema-2 live_run row whose only metrics are in mem-json.
+(def- db-mem ((prev str) (day str) (sha str) (host str) (extra str) (mem-json str)) -> str
+  (mk-db-row-ex 2 (norm-ts "2026-10" day) sha "live_run" host "w111" nil (jcat (ps1 prev) extra)
+                "{}" "{}" mem-json "{}"))
+
+;; Writes rows as a perf_guard scenario, then checks it again so the caller can read the exact stderr.
+(def- pg-err ((repo str) (bin str) (tmp str) (name str) (rows (list str))) -> (tuple i64 str str) (!fs !exec !try)
+  (let ((_sc (run-scenario repo bin tmp name "" (join-nl rows) "--report-only")))
+    (bh-chk repo bin (sh/path-join tmp name) "--report-only")))
+
+;; True iff res failed closed with exit 2 and exactly this Debt-Bank integrity error.
+(def- err-is ((res (tuple i64 str str)) (msg str)) -> bool
+  (and (fx= (at res 0) 2) (str-contains (at res 2) (cat "ERROR: debt_bank integrity error: " msg))))
+
+;; Tests the retired RSS probe's scope and transitions: the other 20 catalog mem.*_kb metrics stay in
+;; peak_rss, malformed names never join it, and history may name only an active metric or the fixed retired one.
+(bh-deftest test-debt-bank-retired-rss-scope
+  (let* ((a (db-mem "" "01" "1" "H" "" (mem2 "1000" "1000")))
+         ;; 1) Every RSS field the catalog emits, with the retired probe up 20% and mid_rss_kb worst among the rest
+         (sc (pg-sc repo bin tmp "w3_ret_scope" "--report-only"
+               (db-mem "" "01" "1" "H" ""
+                 "{\"mem.deltablue_o2_x64.max_rss_kb\":10000,\"mem.deltablue_o2_x64_par.max_rss_kb\":10000,\"mem.rss_arena_stream.peak_hwm_kb\":10000,\"mem.rss_arena_stream.steady_rss_kb\":10000,\"mem.rss_arena_stream.private_dirty_kb\":10000,\"mem.rss_lib_trim.peak_hwm_kb\":10000,\"mem.rss_lib_trim.post_exit_rss_kb\":10000,\"mem.rss_lib_trim.private_dirty_kb\":10000,\"mem.rss_jpeg_12mp.peak_hwm_kb\":10000,\"mem.rss_jpeg_12mp.mid_rss_kb\":10000,\"mem.rss_jpeg_12mp.idle_rss_kb\":10000,\"mem.rss_jpeg_12mp.private_dirty_kb\":10000,\"mem.rss_acr_churn.peak_hwm_kb\":10000,\"mem.rss_acr_churn.steady_rss_kb\":10000,\"mem.rss_acr_churn.private_dirty_kb\":10000,\"mem.max_rss_kb\":10000,\"mem..max_rss_kb\":10000}")
+               (db-mem "1" "02" "2" "H" ""
+                 "{\"mem.deltablue_o2_x64.max_rss_kb\":10100,\"mem.deltablue_o2_x64_par.max_rss_kb\":99999,\"mem.rss_arena_stream.peak_hwm_kb\":10100,\"mem.rss_arena_stream.steady_rss_kb\":10100,\"mem.rss_arena_stream.private_dirty_kb\":10100,\"mem.rss_lib_trim.peak_hwm_kb\":10100,\"mem.rss_lib_trim.post_exit_rss_kb\":12000,\"mem.rss_lib_trim.private_dirty_kb\":10100,\"mem.rss_jpeg_12mp.peak_hwm_kb\":10100,\"mem.rss_jpeg_12mp.mid_rss_kb\":10400,\"mem.rss_jpeg_12mp.idle_rss_kb\":10300,\"mem.rss_jpeg_12mp.private_dirty_kb\":10100,\"mem.rss_acr_churn.peak_hwm_kb\":10100,\"mem.rss_acr_churn.steady_rss_kb\":10100,\"mem.rss_acr_churn.private_dirty_kb\":10100,\"mem.max_rss_kb\":99999,\"mem..max_rss_kb\":99999}")))
+         (obj (at sc 1)) (db (db-of sc)) (b-rss (get-db-bucket obj "peak_rss"))
+         ;; 2) Direct classifier probe over all 20 catalog mem.*_kb metrics that stay, plus everything that must not
+         (_cp (write-file (sh/path-join tmp "bench_history_debt.aln")
+                          (or (sh/read-file-or (sh/path-join repo "tools/scripts/history/bench_history_debt.aln") "") "")))
+         (probe (sh/path-join tmp "retired_rss_probe.aln"))
+         (_wp (write-file probe
+                (join-nl
+                  (list "(import bench_history_debt :as bhd)"
+                        "(def- all-b ((xs (list str)) (b str)) -> bool (or (null xs) (and (equal (bhd/classify-debt-bucket (car xs)) b) (all-b (cdr xs) b))))"
+                        "(def xa-cli-main () -> i64 !io"
+                        "  (let* ((active (list \"mem.deltablue_o2_x64.max_rss_kb\" \"mem.pc_lib_os.max_rss_kb\" \"mem.media_os_a64.max_rss_kb\" \"mem.app_dbm_native_x64.max_rss_kb\" \"mem.app_os_net_x64.max_rss_kb\" \"mem.app_media_full_a64.max_rss_kb\" \"mem.browser_web_wasm32.max_rss_kb\" \"mem.stage2_self.max_rss_kb\" \"mem.rss_arena_stream.peak_hwm_kb\" \"mem.rss_arena_stream.steady_rss_kb\" \"mem.rss_arena_stream.private_dirty_kb\" \"mem.rss_lib_trim.peak_hwm_kb\" \"mem.rss_lib_trim.private_dirty_kb\" \"mem.rss_jpeg_12mp.peak_hwm_kb\" \"mem.rss_jpeg_12mp.mid_rss_kb\" \"mem.rss_jpeg_12mp.idle_rss_kb\" \"mem.rss_jpeg_12mp.private_dirty_kb\" \"mem.rss_acr_churn.peak_hwm_kb\" \"mem.rss_acr_churn.steady_rss_kb\" \"mem.rss_acr_churn.private_dirty_kb\"))"
+                        "         (out (list \"mem.rss_lib_trim.post_exit_rss_kb\" \"mem.deltablue_o2_x64_par.max_rss_kb\" \"mem.deltablue_o2_x64.max_rss_kbb\" \"definitely.not_a_metric\" \"mem.max_rss_kb\" \"mem..max_rss_kb\" \"mem.foo_kb\" \"mem.foo._kb\" \"mem.a.b.max_rss_kb\" \"mem.rss_lib_trim.post_exit_rss_kbb\")))"
+                        "    (if (and (fx= (length active) 20) (all-b active \"peak_rss\") (all-b out \"\")"
+                        "             (bhd/retired-debt-metric-p \"mem.rss_lib_trim.post_exit_rss_kb\")"
+                        "             (not (bhd/retired-debt-metric-p \"mem.rss_jpeg_12mp.mid_rss_kb\"))"
+                        "             (not (bhd/retired-debt-metric-p \"mem.deltablue_o2_x64.max_rss_kbb\")))"
+                        "      (progn (print \"RETIRED_RSS_SCOPE_OK\") 0) 1)))"))))
+         (probe-bin (sh/path-join tmp "retired_rss_probe"))
+         (probe-b (run-in repo repo (list "build/alien" "--strict-types" "--verify-ir" "-O1" "--lib-dir" "lib"
+                                          "--file" probe "--bin" probe-bin)))
+         (probe-r (if (rc= probe-b 0) (run-in repo repo (list probe-bin)) (vec 1 "" "")))
+         ;; 3) Transitions: a typo, an unknown name, a non-object retired entry and an unmeasured retired entry
+         (tr-row (lambda ((body str)) -> str (db-mem "1" "02" "2" "H" (mk-trs body) (mem2 "1000" "1000"))))
+         (e-typo (pg-err repo bin tmp "w3_ret_tr_typo"
+                   (list a (tr-row (tr-rebase "mem.deltablue_o2_x64.max_rss_kbb" "r1" "1.10")))))
+         (e-unk (pg-err repo bin tmp "w3_ret_tr_unk"
+                  (list a (tr-row (tr-rebase "definitely.not_a_metric" "r1" "1.10")))))
+         (e-num (pg-err repo bin tmp "w3_ret_tr_num" (list a (tr-row (cat "\"" (M-RET) "\":12345")))))
+         (e-op (pg-err repo bin tmp "w3_ret_tr_op"
+                 (list a (tr-row (cat "\"" (M-RET) "\":{\"op\":\"bogus\"}")))))
+         (e-unm (pg-err repo bin tmp "w3_ret_tr_unm"
+                  (list a (db-mem "1" "02" "2" "H" (mk-trs (tr-rebase (M-RET) "r1" "1.10"))
+                                  (cat "{\"" (M-MID) "\":1000}")))))
+         (e-conf (pg-err repo bin tmp "w3_ret_tr_conf"
+                   (list a (db-mem "1" "02" "2" "H" (mk-trs (tr-rebase (M-RET) "r1" "1.10")) (mem2 "1100" "1000"))
+                     (db-mem "2" "03" "3" "H" (mk-trs (tr-rebase (M-RET) "r1" "1.25")) (mem2 "1100" "1000")))))
+         ;; 4) Old rows that rebase, migrate and bridge the retired probe still replay, and stay out of the bucket
+         (sc-rb (pg-sc repo bin tmp "w3_ret_rb" "--report-only" a
+                  (db-mem "1" "02" "2" "H" (mk-trs (tr-rebase (M-RET) "r1" "1.10")) (mem2 "1320" "1000"))))
+         (sc-mg (pg-sc repo bin tmp "w3_ret_mg" "--report-only" a
+                  (db-mem "1" "02" "2" "H"
+                    (jcat (cat "\"workload_shas\":{\"" (M-RET) "\":\"w222\"}") (mk-trs (tr-migrate (M-RET) "1000" "2000")))
+                    (mem2 "2400" "1000"))))
+         (sc-cb (pg-sc repo bin tmp "w3_ret_cb" "--report-only"
+                  (db-mem "" "01" "1" "H1" "" (mem2 "1000" "1000"))
+                  (db-mem "1" "02" "2" "H1" "" (mem2 "1090" "1030"))
+                  (mk-db-row-ex 2 (norm-ts "2026-10" "03") "2" "cohort_bridge" "H2" "w111" nil
+                                "\"from_cohort\":{\"host_profile\":\"H1\"}" "{}" "{}" (mem2 "2180" "2060") "{}"))))
+    (bh-checks fails
+      ("W3-68: only post_exit_rss_kb leaves peak_rss (other 20 catalog mem.*_kb stay, malformed names never join, +20% retired sets neither cap nor pay-down)"
+       (and (rc= sc 0) (fx= (len (j/jget-map db "metrics" (map))) 13)
+            (jstr= b-rss "worst_metric" (M-MID)) (jnear b-rss "drift_pct" 4.0 1e-6)
+            (jfalse db "cap_breached") (jfalse b-rss "pay_down_mode")
+            (fx> (len (get-db-metric obj "mem.rss_jpeg_12mp.idle_rss_kb")) 0)
+            (fx> (len (get-db-metric obj "mem.rss_arena_stream.steady_rss_kb")) 0)
+            (fx> (len (get-db-metric obj "mem.rss_lib_trim.private_dirty_kb")) 0)
+            (fx= (len (get-db-metric obj (M-RET))) 0)
+            (fx= (len (get-db-metric obj "mem.deltablue_o2_x64_par.max_rss_kb")) 0)
+            (fx= (len (get-db-metric obj "mem.max_rss_kb")) 0)
+            (all-rc= 0 probe-b probe-r) (str-contains (at probe-r 1) "RETIRED_RSS_SCOPE_OK")))
+      ("W3-69: transitions refuse a typo, an unknown name, a 12345 retired entry, a bogus op, an unmeasured retired metric and a conflicting retired rebase, each with its exact error"
+       (and (err-is e-typo "transitions references non-debt metric mem.deltablue_o2_x64.max_rss_kbb")
+            (err-is e-unk "transitions references non-debt metric definitely.not_a_metric")
+            (err-is e-num (cat "non-object transition entry on metric " (M-RET)))
+            (err-is e-op (cat "unknown transition op 'bogus' on metric " (M-RET)))
+            (err-is e-unm (cat "transitions references unmeasured metric " (M-RET)))
+            (err-is e-conf (cat "conflicting rebase ratio for existing (metric, rebase_id) " (M-RET) "|r1"))))
+      ("W3-70: old rebase, migrate and cohort_bridge rows naming the retired probe replay cleanly and leave peak_rss to mid_rss_kb"
+       (and (all-rc= 0 sc-rb sc-mg sc-cb)
+            (jnear (get-db-bucket (at sc-rb 1) "peak_rss") "drift_pct" 0.0 1e-6)
+            (jnear (get-db-bucket (at sc-mg 1) "peak_rss") "drift_pct" 0.0 1e-6)
+            (jstr= (get-db-bucket (at sc-cb 1) "peak_rss") "worst_metric" (M-MID))
+            (jnear (get-db-bucket (at sc-cb 1) "peak_rss") "drift_pct" 3.0 1e-6)
+            (fx= (len (get-db-metric (at sc-cb 1) (M-RET))) 0))))))
+
+;; Tests old merged snapshots and superseded cohorts that were written while the retired probe still counted,
+;; and the tampered versions of both that have to keep failing closed.
+(bh-deftest test-debt-bank-retired-rss-history
+  (let* (;; 1) P1 rebases the retired probe and puts it at +10%, so the old snapshot discloses peak_rss pay-down
+         (a (db-mem "" "01" "1" "H" "" (mem2 "1000" "1000")))
+         (p1 (db-mem "1" "02" "2" "H" (mk-trs (tr-rebase (M-RET) "rb-ret" "1.10")) (mem2 "1210" "1000")))
+         (p2 (db-mem "1" "02T12:00:00Z" "3" "H" "" (mem2 "1000" "980")))
+         (eb-ok (cat "\"" (M-RET) "\":1100.0,\"" (M-MID) "\":980.0"))
+         (snap (lambda ((eb str) (rbs str)) -> str
+                 (cat "\"reconciled\":{\"eff_best\":{" eb "},\"zero_locked\":{\"" (M-RET) "\":false,\"" (M-MID)
+                      "\":false},\"workload_shas\":{\"" (M-RET) "\":\"w111\",\"" (M-MID) "\":\"w111\"}"
+                      ",\"pay_down_mode\":{\"o2_compile_time\":false,\"compiler_size\":false"
+                      ",\"o2_emitted_size\":false,\"peak_rss\":true,\"gc_alloc\":false}"
+                      ",\"applied_rebase_ids\":[" rbs "]}")))
+         (mrg (lambda ((eb str) (rbs str)) -> str
+                (mk-db-row-ex 2 (norm-ts "2026-10" "03") "4" "live_run" "H" "w111" nil
+                              (jcat (ps2 "2" "3") (snap eb rbs)) "{}" "{}" (mem2 "1155" "1010") "{}")))
+         (sc-mrg (pg-sc repo bin tmp "w3_ret_mrg" "--report-only" a p1 p2 (mrg eb-ok "\"rb-ret\"")))
+         (e-typo (pg-err repo bin tmp "w3_ret_mrg_typo"
+                   (list a p1 p2 (mrg (cat eb-ok ",\"mem.deltablue_o2_x64.max_rss_kbb\":1000.0") "\"rb-ret\""))))
+         (e-unk (pg-err repo bin tmp "w3_ret_mrg_unk"
+                  (list a p1 p2 (mrg (cat eb-ok ",\"definitely.not_a_metric\":1000.0") "\"rb-ret\""))))
+         (e-num (pg-err repo bin tmp "w3_ret_mrg_num"
+                  (list a p1 p2 (mrg (cat "\"" (M-RET) "\":12345,\"" (M-MID) "\":980.0") "\"rb-ret\""))))
+         (e-str (pg-err repo bin tmp "w3_ret_mrg_str"
+                  (list a p1 p2 (mrg (cat "\"" (M-RET) "\":\"bad\",\"" (M-MID) "\":980.0") "\"rb-ret\""))))
+         (e-omit (pg-err repo bin tmp "w3_ret_mrg_omit" (list a p1 p2 (mrg eb-ok ""))))
+         (e-ur (pg-err repo bin tmp "w3_ret_mrg_ur" (list a p1 p2 (mrg eb-ok "\"rb-ret\",\"bogus\""))))
+         ;; 2) The outgoing cohort reached +9% on the retired probe, then settled at +5% with mid_rss_kb at +3%
+         (tc-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (tc-b "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+         (coh-a (cat "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"" tc-a "\""))
+         (coh-b (cat "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"" tc-b "\""))
+         (old (list (db-mem "" "01" "1" "H" coh-a (mem2 "1000" "1000"))
+                    (db-mem "1" "02" "2" "H" coh-a (mem2 "1090" "1030"))
+                    (db-mem "2" "03" "3" "H" coh-a (mem2 "1050" "1030"))))
+         (root (lambda ((pd str) (md str)) -> str
+                 (db-mem "" "04" "4" "H"
+                   (jcat coh-b
+                     (cat "\"values_kind\":\"measured\",\"cohort_series_root\":true,\"debt_cap_waived\":true"
+                          ",\"superseded_cohort\":{\"cohort_key\":\"H|solo|1|" tc-a "\",\"last_commit\":\"" (s40 "3")
+                          "\",\"max_drift_pct\":" md ",\"pay_down_mode\":" pd ",\"cap_breached\":false}"))
+                   (mem2 "1000" "1000"))))
+         (sc-hist (pg-sc+ repo bin tmp "w3_ret_sup_hist" "--report-only" old (root "true" "5.0")))
+         (sc-cur (pg-sc+ repo bin tmp "w3_ret_sup_cur" "--report-only" old (root "false" "3.0")))
+         (e-mix (pg-err repo bin tmp "w3_ret_sup_mix" (append old (list (root "true" "3.0")))))
+         (e-tamp (pg-err repo bin tmp "w3_ret_sup_tamp" (append old (list (root "false" "4.0"))))))
+    (bh-checks fails
+      ("W3-71: an old merge snapshot carrying the retired probe, its rebase_id and its pay-down replays cleanly, while a typo, an unknown name, a 12345 or string eff_best and a dropped or bogus rebase_id all fail closed"
+       (and (rc= sc-mrg 0)
+            (jstr= (get-db-bucket (at sc-mrg 1) "peak_rss") "worst_metric" (M-MID))
+            (jnear (get-db-metric (at sc-mrg 1) (M-MID)) "eff_best" 980.0 1e-6)
+            (jfalse (get-db-bucket (at sc-mrg 1) "peak_rss") "pay_down_mode")
+            (jfalse (db-of sc-mrg) "cap_breached")
+            (err-is e-typo "reconciled snapshot references unknown metric mem.deltablue_o2_x64.max_rss_kbb")
+            (err-is e-unk "reconciled snapshot references unknown metric definitely.not_a_metric")
+            (err-is e-num (cat "reconciled eff_best exceeds parent minimum on metric " (M-RET)))
+            (err-is e-str (cat "invalid non-positive reconciled eff_best on metric " (M-RET)))
+            (err-is e-omit "reconciled applied_rebase_ids omitted parent rebase ID(s)")
+            (err-is e-ur "reconciled applied_rebase_ids contains unknown rebase_id bogus")))
+      ("W3-72: a superseded_cohort written under the old scope (pay-down true, +5.0%) and one written under the current scope (+3.0%) both replay, while mixing the scopes or tampering with the drift fails closed"
+       (and (all-rc= 0 sc-hist sc-cur)
+            (jnear (j/jget-map (db-of sc-hist) "superseded_cohort" (map)) "max_drift_pct" 5.0 1e-6)
+            (jtrue (j/jget-map (db-of sc-hist) "superseded_cohort" (map)) "pay_down_mode")
+            (jnear (j/jget-map (db-of sc-cur) "superseded_cohort" (map)) "max_drift_pct" 3.0 1e-6)
+            (err-is e-mix "superseded_cohort.pay_down_mode does not match outgoing active cohort")
+            (err-is e-tamp "superseded_cohort.max_drift_pct does not match outgoing active cohort"))))))
+
 ;; Builds one synthetic schema-2 perf_guard JSONL line with configurable compile_wall_us and runtime_insns.
 (def- mk-pg-w32-row ((prev str) (ts str) (sha str) (src str) (host str) (extra str)
                      (ci str) (cw str) (sz str) (mm str) (rt str) (ab str)) -> str
@@ -2524,6 +2707,8 @@
       test-ci-record-row-validation
       test-ci-cohort-identity
       test-ci-ledger-invariants
+      test-debt-bank-retired-rss-scope
+      test-debt-bank-retired-rss-history
       test-w32-volatile-filter
       test-w32-r2-seal
       test-debt-bank-coverage-and-parity
