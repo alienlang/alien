@@ -26,9 +26,20 @@
       ((f64> x 1.0) 1.0)
       (t x)))
 
-  ;; Linear interpolation from a to b by t (convex form: no overflow when b - a overflows).
+  ;; Linear interpolation from a to b by t (exact equal-endpoint and extrapolation paths; convex only when b - a overflows).
   (def m3-lerp ((a f64) (b f64) (t f64)) -> f64
-    (f64+ (f64* a (f64- 1.0 t)) (f64* b t)))
+    (if (and (f64= t 0.0) (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0))
+      a
+      (if (and (f64= t 1.0) (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0))
+        b
+        (let ((d (f64- b a)))
+      (if (and (f64= (f64- d d) 0.0) (not (f64= a b)))
+        (f64+ a (f64* d t))
+        (if (and (f64= a b) (f64= (f64- t t) 0.0))
+          a
+          (if (and (or (f64< 0.0 t) (f64= 0.0 t)) (or (f64< t 1.0) (f64= t 1.0)))
+            (f64+ (f64* a (f64- 1.0 t)) (f64* b t))
+            (f64+ a (f64* d t)))))))))
 
   ;; Truncate x to a byte: same as (f64->int (m3-clamp x 0.0 255.0)) with NaN mapping to 0, but smaller on Wasm32.
   (def- clamp-byte ((x f64)) -> i64
