@@ -156,17 +156,42 @@
   (def- table-loop ((tb str) (c i64) (v !i64-vec)) -> !i64-vec
     (if (fx>= c 256) v (table-loop tb (fx+ c 1) (i64-vec-set v c (width-at tb c)))))
 
+  ;; Latin WinAnsi widths from code 32 on. Codes 32..126, 161..172 and 174..255 are their own code points and
+  ;; their glyphs head latin-cps in that order, so they read ws in order; 128..159 sit out of order there and
+  ;; take their glyph from winansi-high-glyphs, 127 has no glyph, and the no-break space and soft hyphen take
+  ;; glyphs 0 and 13.
+  (def- winansi-loop ((ws str) (c i64) (v !i64-vec)) -> i64-vec
+    (if (fx>= c 256) v
+      (winansi-loop ws (fx+ c 1)
+                    (i64-vec-set v c (let ((k (cond ((fx< c 127) (fx- c 32))
+                                                    ((fx< c 128) -1)
+                                                    ((fx< c 160) (fx- (bytes-u16-at (winansi-high-glyphs) (fxshl (fx- c 128) 1)) 1))
+                                                    ((fx= c 160) 0)
+                                                    ((fx< c 173) (fx- c 66))
+                                                    ((fx= c 173) 13)
+                                                    (t (fx- c 67)))))
+                                       (if (fx< k 0) -1 (width-at ws k)))))))
+
+  ;; Glyph index plus one of each WinAnsi code from 128 on, as little-endian words (macro time only).
+  (def- high-glyph-bytes ((c i64) (acc str)) -> str
+    (if (fx>= c 32) acc
+      (let ((n (fx+ (bisect (latin-cps) (hex-key (cp-at (winansi-high-cps) c)) 0 (fxshr (len (latin-cps)) 2)) 1)))
+        (high-glyph-bytes (fx+ c 1) (cat acc (bytes-byte (fxand n 255)) (bytes-byte (fxshr n 8)))))))
+
+  ;; Embeds the 64-byte glyph table of codes 128..159, which cost a bisection of latin-cps each at run time.
+  (defmacro winansi-high-glyphs () (high-glyph-bytes 0 ""))
+
   ;; The widths the writer measures with, per byte code: WinAnsi codes for the 12 Latin fonts (no-break space and
   ;; soft hyphen take the space and hyphen widths), built-in codes for Symbol and ZapfDingbats; -1 marks codes without
   ;; a glyph.
   (def writer-widths ((i i64)) -> i64-vec
     (cond ((fx= i 12) (table-loop (symbol-code-widths) 0 (i64-vec-make 256 0)))
           ((fx= i 13) (table-loop (zapf-code-widths) 0 (i64-vec-make 256 0)))
-          (t (let ((v (code-widths i (winansi-table))))
-               (i64-vec-set (i64-vec-set v 160 (i64-vec-ref v 32)) 173 (i64-vec-ref v 45))))))
+          (t (winansi-loop (font-widths i) 32 (i64-vec-make 256 -1)))))
 
-  ;; WinAnsiEncoding code points (the same table as pdf_enc, kept here so the metrics module stands alone).
-  (def- winansi-table () -> str "0000000100020003000400050006000700080009000A000B000C000D000E000F0010001100120013001400150016001700180019001A001B001C001D001E001F0020002100220023002400250026002700280029002A002B002C002D002E002F0030003100320033003400350036003700380039003A003B003C003D003E003F0040004100420043004400450046004700480049004A004B004C004D004E004F0050005100520053005400550056005700580059005A005B005C005D005E005F0060006100620063006400650066006700680069006A006B006C006D006E006F0070007100720073007400750076007700780079007A007B007C007D007E007F20AC0081201A0192201E20262020202102C62030016020390152008D017D008F009020182019201C201D20222013201402DC21220161203A0153009D017E017800A000A100A200A300A400A500A600A700A800A900AA00AB00AC00AD00AE00AF00B000B100B200B300B400B500B600B700B800B900BA00BB00BC00BD00BE00BF00C000C100C200C300C400C500C600C700C800C900CA00CB00CC00CD00CE00CF00D000D100D200D300D400D500D600D700D800D900DA00DB00DC00DD00DE00DF00E000E100E200E300E400E500E600E700E800E900EA00EB00EC00ED00EE00EF00F000F100F200F300F400F500F600F700F800F900FA00FB00FC00FD00FE00FF")
+  ;; WinAnsiEncoding code points of codes 128..159 (the same table as pdf_enc, kept here so the metrics module
+  ;; stands alone); every other code is its own code point, which is what winansi-loop relies on.
+  (def- winansi-high-cps () -> str "20AC0081201A0192201E20262020202102C62030016020390152008D017D008F009020182019201C201D20222013201402DC21220161203A0153009D017E0178")
 
   ;; Hexadecimal digit value accepting both cases.
   (def- hx ((b i64)) -> i64 (cond ((fx<= b 57) (fx- b 48)) ((fx<= b 70) (fx- b 55)) (t (fx- b 87))))
