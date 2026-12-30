@@ -37,7 +37,7 @@
     LogTruncated LogCorrupt log-err-msg
     Scan scan-header scan-frames scan-last-lsn scan-end-offset scan-tail-ended
     adml-op-valid-p adml-header-encode adml-header-decode adml-frame-encode adml-frame-payload
-    adml-next adml-scan adml-scan-chunk)
+    adml-next adml-frame-end-at adml-scan adml-scan-chunk)
 
   (import result :as res)
   (import db_mobile.scalar :as sl)
@@ -174,7 +174,8 @@
         (t (bind (n hcrc bad) (check-head raw off seed expected) (values n hcrc bad))))))
 
   ;; Return the next offset, -1 for short input, -2 for clean end, or an error tag below -2.
-  (def- frame-boundary ((raw str) (off i64) (seed i64) (expected i64)) -> i64
+  ;; The seed is CRC32C of the eight salt bytes, reusable across candidate offsets without metadata allocation.
+  (def- adml-frame-end-at ((raw str) (off i64) (seed i64) (expected i64)) -> i64
     (bind (n hcrc bad) (frame-head-at raw off seed expected)
       (if (fx< bad 0)
         bad
@@ -192,7 +193,7 @@
           (t "frame header invalid")))
 
   ;; Skip the frame at off by its header alone, for frames at or below the checkpoint cut.
-  ;; Uses the same negative boundary sentinels as frame-boundary, with every bad header reported as -3.
+  ;; Uses the same negative boundary sentinels as adml-frame-end-at, with every bad header reported as -3.
   (def- skip-at ((raw str) (off i64) (seed i64) (expected i64)) -> i64
     (bind (n _hcrc bad) (frame-head-at raw off seed expected)
       (cond
@@ -206,7 +207,7 @@
 
   ;; Decode and fully validate the frame at off, which must carry LSN expected.
   (def adml-next ((raw str) (off i64) (salt str) (expected i64)) -> Next
-    (let ((end (frame-boundary raw off (frame-seed salt) expected)))
+    (let ((end (adml-frame-end-at raw off (frame-seed salt) expected)))
       (cond
         ((fx>= end 0) (NextFrame (decoded-frame raw off end expected)))
         ((fx= end -2) (NextEnd))
@@ -226,7 +227,7 @@
       ((fx> expected stop)
        (if (not overlap?)
          (scan-out hdr acc (fx- expected 1) off nil -1)
-         (let ((next (frame-boundary raw off seed expected)))
+         (let ((next (adml-frame-end-at raw off seed expected)))
            (cond
              ((fx>= next 0) (res/Err (LogCorrupt "frame beyond the bound overlaps the next log")))
              ((or (fx< next -2) eof?) (scan-out hdr acc (fx- expected 1) off nil -1))
@@ -244,7 +245,7 @@
            (t (scan-out hdr acc expected (len raw) nil
                 (fx- (fx+ off (fx+ (bytes-u32-at raw off) 24)) (len raw)))))))
       (t
-       (let ((next (frame-boundary raw off seed expected)))
+       (let ((next (adml-frame-end-at raw off seed expected)))
          (cond
            ((fx< next -2) (stop-at hdr acc expected required off t (frame-error next)))
            ((fx< next 0) (scan-end-or-pause hdr acc expected required off (fx= next -1) eof?))

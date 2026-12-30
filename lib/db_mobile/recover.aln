@@ -289,19 +289,19 @@
 
   ;; Scan every byte offset in [off .. last] of an unlisted higher log for ANY valid frame with the log's salt and a
   ;; positive LSN (section 6.8: "whatever surrounds it or precedes it in the log"). A frame needs a known opcode, so that
-  ;; one lane rejects most offsets before the LSN is read. 100% tail-recursive.
-  (def- scan-any-valid-frame-p ((b str) (off i64) (last i64) (salt str)) -> bool
+  ;; one lane rejects most offsets before the LSN is read. The four-byte seed context avoids scalar bound spills
+  ;; in the native byte loop while reusing the CRC at each candidate. 100% tail-recursive.
+  (def- scan-any-valid-frame-p ((b str) (off i64) (last i64) (seed str)) -> bool
     (cond
       ((fx> off last) nil)
       ((not (lg/adml-op-valid-p (bytes-u32-at b (fx+ off 4))))
-       (scan-any-valid-frame-p b (fx+ off 1) last salt))
+       (scan-any-valid-frame-p b (fx+ off 1) last seed))
       (t
        (let ((lsn (sg/read-u60 b (fx+ off 8))))
-         (if (fx< lsn 1)
-           (scan-any-valid-frame-p b (fx+ off 1) last salt)
-           (match (lg/adml-next b off salt lsn)
-             ((lg/NextFrame _) t)
-             (_ (scan-any-valid-frame-p b (fx+ off 1) last salt))))))))
+         (cond
+           ((fx< lsn 1) (scan-any-valid-frame-p b (fx+ off 1) last seed))
+           ((fx>= (lg/adml-frame-end-at b off (bytes-u32-at seed 0) lsn) 0) t)
+           (t (scan-any-valid-frame-p b (fx+ off 1) last seed)))))))
 
   ;; Verify an unlisted log with seq > max_listed_log_seq (sections 6.7 and 6.8; note: in-memory helper operating on
   ;; the complete log buffer; residual risk: if the header's own 8 salt bytes [16..24) were corrupted, frames seeded
@@ -312,9 +312,9 @@
       (cond
         ((or (fx< expected-seq 1) (fx> expected-seq (dbt/DB-U60-MAX))) (res/Err (RecBadArg)))
         ((fx> n (lg/ADML-MAX-LOG-BYTES)) (res/Err (RecManifestCorrupt)))
-        ((fx< n (lg/ADML-HEADER-BYTES)) (res/Ok nil))
-        (t (let ((raw-salt (sub log-bytes 16 24)))
-             (if (scan-any-valid-frame-p log-bytes (lg/ADML-HEADER-BYTES) (fx- n (lg/ADML-FRAME-OVERHEAD)) raw-salt)
+        ((fx< n (fx+ (lg/ADML-HEADER-BYTES) (lg/ADML-FRAME-OVERHEAD))) (res/Ok nil))
+        (t (let ((seed (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (crc32c-str 0 log-bytes 16 8)))))
+             (if (scan-any-valid-frame-p log-bytes (lg/ADML-HEADER-BYTES) (fx- n (lg/ADML-FRAME-OVERHEAD)) seed)
                (res/Err (RecManifestCorrupt))
                (res/Ok nil)))))))
 
