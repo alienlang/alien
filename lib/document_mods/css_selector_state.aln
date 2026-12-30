@@ -1,0 +1,155 @@
+;;; Per-query state for css_selector: of-type positions for parents with over 64 element children, and the
+;;; ancestor-derived disabled state of HTML form controls. A whole-document query that can need disabled state
+;;; gets it from one document-order pass; a single-node match walks only that node's ancestors instead.
+(module css_selector_state
+  (export css-tix-all css-tix-root css-tix-any-big? css-tidx-big-parent? css-dis-step css-dis-possible?
+    css-dis-selector? css-dis-query css-dis-ancestor?)
+  (import html5_tags :as tg)
+  (import html5_dom :as d)
+  (import css_selector_parse :as cp)
+
+  ;; Unboxed bitfield extractors matching css_selector, so the arena walks below stay free of boxed reads.
+  (defmacro u64-lo (w mask) `(let ((ul--v (u64-and ,w ,mask))) (if (fixnump ul--v) ul--v 0)))
+  (defmacro u64-bf (w sh mask) `(let ((ub--v (u64-and (u64-shr ,w ,sh) ,mask))) (if (fixnump ub--v) ub--v 0)))
+  (defmacro bloom-has? (w mask) `(u64= (u64-and ,w ,mask) ,mask))
+  (defmacro m-kind (m id) `(u64-lo (i64-vec-ref ,m ,id) 15))
+  (defmacro m-ns (m id) `(u64-bf (i64-vec-ref ,m ,id) 4 3))
+  (defmacro m-tag (m id) `(u64-bf (i64-vec-ref ,m ,id) 10 2097151))
+  (defmacro m-idx (m id) `(u64-bf (i64-vec-ref ,m ,id) 31 33554431))
+  (defmacro m-nelem (m id) `(u64-lo (i64-vec-ref ,m (fx+ ,id 1)) 67108863))
+  (defmacro m-parent (m id) `(fx- (u64-lo (i64-vec-ref ,m (fx+ ,id 2)) 67108863) 1))
+  (defmacro m-next (m id) `(fx- (u64-lo (u64+ (i64-vec-ref ,m (fx+ ,id 3)) 1) 17179869183) 1))
+  (defmacro m-first (m id) `(fx- (u64-lo (u64+ (i64-vec-ref ,m (fx+ ,id 4)) 1) 17179869183) 1))
+  ;; Expands to the parent of e when it is an element, else -1.
+  (defmacro parent-elem (m e)
+    `(let ((pe--p (m-parent ,m ,e))) (if (and (fx>= pe--p 0) (fx= (m-kind ,m pe--p) 1)) pe--p -1)))
+  ;; Returns the next element sibling of e, or -1.
+  (def- next-elem ((m i64-vec) (e i64)) -> i64 (let ((p (m-next m e))) (cond ((fx< p 0) -1) ((fx= (m-kind m p) 1) p) (t (next-elem m p)))))
+  ;; Returns the first element child of e, or -1.
+  (def- first-elem ((m i64-vec) (e i64)) -> i64 (let ((c (m-first m e))) (cond ((fx< c 0) -1) ((fx= (m-kind m c) 1) c) (t (next-elem m c)))))
+
+  ;; Reads a positive per-type count, or the caller's initial count when absent.
+  (def- tix-count ((counts (map i64 i64)) (key i64) (initial i64)) -> i64
+    (let ((n (map-get counts key))) (if (fixnump n) n initial)))
+  ;; Packs namespace and tag from the same DOM word for the per-type counts map.
+  (defmacro tix-key (w) `(fxor (u64-bf ,w 10 2097151) (fxshl (u64-bf ,w 4 3) 21)))
+  ;; Writes the per-type totals for the element siblings starting at c.
+  (def- tix-counts ((m i64-vec) (c i64) (counts (map i64 i64)) (v !i64-vec)) -> !i64-vec
+    (if (fx< c 0) v
+      (let* ((w (i64-vec-ref m c)) (k (fxshl (u64-bf w 31 33554431) 1)))
+        (tix-counts m (next-elem m c) counts (i64-vec-set v (fx+ k 1) (tix-count counts (tix-key w) 1))))))
+  ;; Assigns running per-type positions, then writes final totals.
+  (def- tix-run ((m i64-vec) (c i64) (first i64) (counts (map i64 i64)) (v !i64-vec)) -> !i64-vec
+    (if (fx< c 0) (tix-counts m first counts v)
+      (let* ((w (i64-vec-ref m c)) (key (tix-key w)) (k (fx+ (tix-count counts key 0) 1))
+             ((v1 !i64-vec) (i64-vec-set v (fxshl (u64-bf w 31 33554431) 1) k)))
+        (tix-run m (next-elem m c) first (map-put counts key k) v1))))
+  ;; Computes same-type positions under every parent with more than 64 element children.
+  (def- css-tix-all ((m i64-vec) (order i64-vec) (olen i64) (i i64) (v !i64-vec)) -> !i64-vec
+    (if (fx>= i olen) v
+      (let ((p (fxshr (i64-vec-ref order i) 20)))
+        (if (or (fx< p 0) (fx<= (m-nelem m p) 64)) (css-tix-all m order olen (fx+ i 3) v)
+          (let ((f (first-elem m p))) (css-tix-all m order olen (fx+ i 3) (tix-run m f f (make-map) v)))))))
+  ;; Adds the of-type positions of the root's children.
+  (def- css-tix-root ((m i64-vec) (r i64) (v !i64-vec)) -> !i64-vec
+    (if (fx<= (m-nelem m r) 64) v (let ((f (first-elem m r))) (tix-run m f f (make-map) v))))
+  ;; True when any element in order[i..olen) has more than 64 element children (avoids an unused tix alloc).
+  (def- css-tix-any-big? ((m i64-vec) (order i64-vec) (olen i64) (i i64)) -> bool
+    (if (fx>= i olen) nil
+      (let ((p (fxshr (i64-vec-ref order i) 20)))
+        (if (and (fx>= p 0) (fx> (m-nelem m p) 64)) t (css-tix-any-big? m order olen (fx+ i 3))))))
+  ;; True when any bloom-matching element in tidx chain ei1 (1-based) has parent with nelem > 64.
+  (def- css-tidx-big-parent? ((m i64-vec) (order i64-vec) (tidx i32-vec) (ei1 i64) (fb i64) (anc i64)) -> bool
+    (and (fx> ei1 0)
+      (let* ((ei (fx- ei1 1)) (k (fx+ (fxshl ei 1) ei)))
+        (if (and (or (fx= fb 0) (bloom-has? (i64-vec-ref order (fx+ k 1)) fb))
+                 (or (fx= anc 0) (bloom-has? (i64-vec-ref order (fx+ k 2)) anc)))
+          (let* ((e (fxshr (i64-vec-ref order k) 20)) (p (m-parent m e)))
+            (or (and (fx>= p 0) (fx> (m-nelem m p) 64))
+                (css-tidx-big-parent? m order tidx (i32-vec-ref tidx (fx+ 160 ei)) fb anc)))
+          (css-tidx-big-parent? m order tidx (i32-vec-ref tidx (fx+ 160 ei)) fb anc)))))
+
+  ;; Bits: 1 disabled fieldset ancestor, 2 nearest optgroup-or-barrier is a disabled optgroup, 4 first
+  ;; legend of a disabled fieldset, 8 itself a disabled HTML fieldset or optgroup. Only 1 and 2 inherit.
+  ;; Inherited bits of a child (legend? = first legend child). Options (HTML 4.10.10) follow the nearest HTML
+  ;; optgroup, an HTML select, hr, datalist or option blocks it, and other elements are transparent.
+  (def- css-dis-step ((ptag i64) (pns i64) (pbits i64) (legend? bool)) -> i64
+    (fxor (if (and (fx= pns 0) (fx= ptag (tg/tag fieldset)) (fx= (fxand pbits 8) 8) (not legend?)) 1 (fxand pbits 1))
+          (cond ((not (fx= pns 0)) (fxand pbits 2))
+                ((fx= ptag (tg/tag optgroup)) (if (fx= (fxand pbits 8) 8) 2 0))
+                ((tg/tag-case ptag ((select hr datalist option) t) (else nil)) 0)
+                (t (fxand pbits 2)))))
+  ;; True when element e carries a disabled attribute.
+  (def- disabled-attr? ((m i64-vec) (ps d/ParseSrc) (e i64)) -> bool
+    (fx>= (d/attr-find m ps (d/nd-get m e y) (d/nd-get m e x) "disabled") 0))
+  ;; Returns the first HTML legend among the element siblings starting at c, or -1.
+  (def- legend-scan ((m i64-vec) (c i64)) -> i64
+    (cond ((fx< c 0) -1) ((and (fx= (m-tag m c) (tg/tag legend)) (fx= (m-ns m c) 0)) c) (t (legend-scan m (next-elem m c)))))
+  ;; True when any simple selector in xs can read disabled state, nested selector lists included.
+  (def- sel-xs? ((xs (list cp/CssSimple))) -> bool
+    (and (not (null xs))
+         (or (match (car xs)
+               ((cp/SPseudo k) (or (fx= k 11) (fx= k 12)))
+               ((cp/SNot cs) (sel-cs? cs)) ((cp/SIs cs _) (sel-cs? cs)) ((cp/SHas cs) (sel-cs? cs))
+               ((cp/SNth _ _ _ of) (sel-cs? of)) (_ nil))
+             (sel-xs? (cdr xs)))))
+  ;; True when any compound in ps can read disabled state.
+  (def- sel-parts? ((ps (list (list cp/CssSimple)))) -> bool
+    (and (not (null ps)) (or (sel-xs? (car ps)) (sel-parts? (cdr ps)))))
+  ;; True when any complex selector in cs can read disabled state.
+  (def- sel-cs? ((cs (list cp/CssComplex))) -> bool
+    (and (not (null cs)) (or (sel-parts? (cp/csscomplex-parts (car cs))) (sel-cs? (cdr cs)))))
+  ;; True when a parsed selector mentions :disabled or :enabled anywhere, including :not, :is, :has and
+  ;; :nth-child(of ...), so a query without either pseudo-class never pays for disabled state.
+  (def- css-dis-selector? ((sel cp/CssSelector)) -> bool (sel-cs? (cp/cssselector-list sel)))
+  ;; True when the document might hold a fieldset or optgroup at all: two tag-index loads settle it for the
+  ;; usual document, and only a document too large for a tag index has to be taken on faith.
+  (def- css-dis-possible? ((tidx i32-vec) (olen i64)) -> bool
+    (and (fx> olen 0)
+         (or (fx<= (len tidx) 160) (fx> (i32-vec-ref tidx (tg/tag fieldset)) 0) (fx> (i32-vec-ref tidx (tg/tag optgroup)) 0))))
+  ;; True when any HTML element in tidx chain ei1 (1-based) carries a disabled attribute.
+  (def- chain-dis? ((m i64-vec) (ps d/ParseSrc) (order i64-vec) (tidx i32-vec) (ei1 i64)) -> bool
+    (and (fx> ei1 0)
+         (let* ((ei (fx- ei1 1)) (e (fxshr (i64-vec-ref order (fx+ (fxshl ei 1) ei)) 20)))
+           (or (and (fx= (m-ns m e) 0) (disabled-attr? m ps e)) (chain-dis? m ps order tidx (i32-vec-ref tidx (fx+ 160 ei)))))))
+  ;; One document-order pass filling v by document-order index: parents come first, so each element needs one
+  ;; parent lookup, and first-legend scans cover disjoint child sets, which keeps the whole query O(N).
+  (def- dis-run ((m i64-vec) (ps d/ParseSrc) (order i64-vec) (olen i64) (i i64) (v !i64-vec)) -> !i64-vec
+    (if (fx>= i olen) v
+      (let* ((e (fxshr (i64-vec-ref order i) 20)) (w0 (i64-vec-ref m e)) (idx (u64-bf w0 31 33554431))
+             (t0 (u64-bf w0 10 2097151)) (prev (i64-vec-ref v idx)) (p (m-parent m e))
+             (inh (if (fx< p 0) 0 (css-dis-step (m-tag m p) (m-ns m p) (i64-vec-ref v (m-idx m p)) (fx= (fxand prev 4) 4))))
+             (own? (and (fx= (u64-bf w0 4 3) 0) (or (fx= t0 (tg/tag fieldset)) (fx= t0 (tg/tag optgroup))) (disabled-attr? m ps e)))
+             ((v1 !i64-vec) (i64-vec-set v idx (fxor inh (fxor prev (if own? 8 0)))))
+             (lg (if (and own? (fx= t0 (tg/tag fieldset))) (legend-scan m (first-elem m e)) -1)))
+        (dis-run m ps order olen (fx+ i 3)
+          (if (fx< lg 0) v1 (let ((li (m-idx m lg))) (i64-vec-set v1 li (fxor (i64-vec-ref v1 li) 4))))))))
+  ;; Disabled bits for a query, or a one-word vector when the fieldset and optgroup tag chains prove none is
+  ;; disabled, so such a document gets neither a pre-pass nor an ancestor walk per control.
+  (def- css-dis-query ((m i64-vec) (s str) (strs d/StrArr) (order i64-vec) (olen i64) (tidx i32-vec) (nodes i64)) -> i64-vec
+    (let ((ps (d/make-parsesrc s strs)))
+      (if (and (fx> (len tidx) 160) (not (chain-dis? m ps order tidx (i32-vec-ref tidx (tg/tag fieldset))))
+               (not (chain-dis? m ps order tidx (i32-vec-ref tidx (tg/tag optgroup)))))
+        (i64-vec-make 1 0)
+        (dis-run m ps order olen 0 (i64-vec-make (fx+ nodes 1) 0)))))
+  ;; True when a disabled fieldset ancestor disables c, walking ancestors directly and finding a disabled
+  ;; fieldset's first legend child only when c could be that legend.
+  (def- fs-direct? ((m i64-vec) (ps d/ParseSrc) (c i64)) -> bool
+    (let ((p (parent-elem m c)))
+      (and (fx>= p 0)
+           (or (and (fx= (m-tag m p) (tg/tag fieldset)) (fx= (m-ns m p) 0) (disabled-attr? m ps p)
+                    (not (and (fx= (m-tag m c) (tg/tag legend)) (fx= (m-ns m c) 0) (fx= c (legend-scan m (first-elem m p))))))
+               (fs-direct? m ps p)))))
+  ;; True when the nearest optgroup-or-barrier ancestor of c is a disabled optgroup, walking ancestors
+  ;; directly through ordinary and foreign elements.
+  (def- og-direct? ((m i64-vec) (ps d/ParseSrc) (c i64)) -> bool
+    (let ((p (parent-elem m c)))
+      (and (fx>= p 0)
+           (cond ((not (fx= (m-ns m p) 0)) (og-direct? m ps p))
+                 ((fx= (m-tag m p) (tg/tag optgroup)) (disabled-attr? m ps p))
+                 ((tg/tag-case (m-tag m p) ((select hr datalist option) t) (else nil)) nil)
+                 (t (og-direct? m ps p))))))
+  ;; Ancestor-derived disabled state of one element (option? picks the optgroup rule over the fieldset one),
+  ;; with no document scan of any kind, which is what single-node css-matches? needs.
+  (def- css-dis-ancestor? ((m i64-vec) (s str) (strs d/StrArr) (e i64) (option? bool)) -> bool
+    (let ((ps (d/make-parsesrc s strs))) (if option? (og-direct? m ps e) (fs-direct? m ps e)))))

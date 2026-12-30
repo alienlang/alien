@@ -8,6 +8,7 @@
 (import html5_sanitize :as sz)
 (import css_selector :as css)
 (import css_selector_parse :as cp)
+(import css_selector_state :as st)
 (import html5_tags :as tg)
 (import html5_ent :as ent)
 (import html5_dom :as dom)
@@ -1902,6 +1903,67 @@ vsubnE:10955+65024 yucy:1102")
           (let* ((js (cat "<!--\n" (dbl-str "var a = b(1) > 2; " 5) "// -- </b> --\n//-->")) (d (doc-of (h/html-parse-fragment (cat "<script>" js "</script><p DATA-Ab=1>x")))))
             (equal (res/result-unwrap-or (h/html-serialize d) "") (cat "<script>" js "</script><p data-ab=\"1\">x</p>"))))))))
 
+;; Ids of xs in order ("-" when an element has none), accumulated in reverse.
+(def- qids-of ((doc h/HtmlDoc) (xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (qids-of doc (cdr xs) (cons (match (h/html-attr doc (car xs) "id") ((res/Some v) v) ((res/None) "-")) acc))))
+
+;; Ids of the elements a selector matches in doc, in document order.
+(def- qids ((doc h/HtmlDoc) (sel str)) -> (list str) (qids-of doc (ids (css/css-query-all doc sel)) nil))
+
+;; HTML form state: a disabled fieldset disables its controls but not its first legend's, and an option
+;; follows its nearest optgroup-or-barrier ancestor. An option in a disabled fieldset stays enabled.
+(def- form-state-regress ((fails (list str))) -> (list str) !try
+  (let* ((d (doc-of (h/html-parse (cat "<fieldset disabled id=fs><legend><input id=i1></legend><input id=i2><legend><input id=i3></legend>"
+                                       "<button id=b1>x</button><select id=s1><option id=o1>1</select><textarea id=t1></textarea>"
+                                       "<fieldset id=inner><input id=i7></fieldset></fieldset><input id=i4>"
+                                       "<select><optgroup disabled id=g1><option id=o2>2</optgroup><option id=o3>3</select>"
+                                       "<input id=i5 disabled><fieldset id=fs2><input id=i6></fieldset>"))))
+         (nested (doc-of (h/html-parse (cat "<fieldset disabled><fieldset disabled><legend><input id=n1></legend></fieldset>"
+                                            "<legend><input id=n2></legend></fieldset>"))))
+         (big (doc-of (h/html-parse (cat "<fieldset disabled>" (rep "<div></div>" 100)
+                                         "<legend><input id=big1></legend>" (rep "<legend><input></legend>" 50)
+                                         "<input id=big3></fieldset>"))))
+         (g (doc-of (h/html-parse (cat "<optgroup disabled id=g><div><option id=o>A</option></div></optgroup>"
+                                       "<optgroup disabled><datalist><option id=a>A</option></datalist></optgroup>"
+                                       "<optgroup disabled><select id=s><option id=b>A</option></select></optgroup>"
+                                       "<optgroup disabled><option id=c><div><option id=e>A</option></div></option></optgroup>"
+                                       "<optgroup><div><option id=f>A</option></div></optgroup>"
+                                       "<optgroup disabled><div><optgroup><option id=k>A</option></optgroup></div></optgroup>")))))
+    (->> fails
+      (probe ":disabled covers fieldset and optgroup descendants"
+        (lambda () -> bool (equal (qids d ":disabled") (list "fs" "i2" "i3" "b1" "s1" "t1" "inner" "i7" "g1" "o2" "i5"))))
+      (probe ":enabled keeps the first legend and fieldset options"
+        (lambda () -> bool (equal (qids d ":enabled") (list "i1" "o1" "i4" "-" "o3" "fs2" "i6"))))
+      (probe "an outer disabled fieldset still disables an inner first legend"
+        (lambda () -> bool (and (equal (qids nested "input:disabled") (list "n1"))
+                                (equal (qids nested "input:enabled") (list "n2")))))
+      (probe "first legend past 64 fieldset children, with many legends after it"
+        (lambda () -> bool (and (fx= (length (qids big "input:disabled")) 51)
+                                (equal (qids big "input:enabled") (list "big1")))))
+      (probe "a disabled optgroup reaches options through ordinary elements"
+        (lambda () -> bool (and (equal (qids g "option:disabled") (list "o" "c"))
+                                (equal (qids g "option:enabled") (list "a" "b" "e" "f" "k")))))
+      (probe "css-dis-step treats hr as a barrier (a parsed hr is void, so never an ancestor)"
+        (lambda () -> bool
+          (and (fx= (st/css-dis-step (tg/tag hr) 0 10 nil) 0) (fx= (st/css-dis-step (tg/tag select) 0 10 nil) 0)
+               (fx= (st/css-dis-step (tg/tag datalist) 0 10 nil) 0) (fx= (st/css-dis-step (tg/tag option) 0 10 nil) 0)
+               (fx= (st/css-dis-step (tg/tag div) 0 10 nil) 2) (fx= (st/css-dis-step (tg/tag hr) 1 10 nil) 2))))
+      (probe "nested :not, :is, :has and nth-of selectors read disabled state"
+        (lambda () -> bool (and (equal (qids d "input:not(:enabled)") (list "i2" "i3" "i7" "i5"))
+                                (equal (qids d ":is(input:disabled)") (list "i2" "i3" "i7" "i5"))
+                                (equal (qids d "fieldset:has(input:disabled)") (list "fs" "inner"))
+                                (equal (qids d "input:nth-child(1 of :disabled)") (list "i2" "i3" "i7")))))
+      (probe "css-matches? walks ancestors directly and agrees with queries"
+        (lambda () -> bool
+          (let ((i2 (match (css/css-query-one d "#i2") ((res/Ok e) e) ((res/Err _) -1)))
+                (o (match (css/css-query-one g "#o") ((res/Ok e) e) ((res/Err _) -1)))
+                (a (match (css/css-query-one g "#a") ((res/Ok e) e) ((res/Err _) -1)))
+                (big1 (match (css/css-query-one big "#big1") ((res/Ok e) e) ((res/Err _) -1))))
+            (and (css/css-matches? d i2 "input:disabled") (not (css/css-matches? d i2 "input:not(:disabled)"))
+                 (css/css-matches? g o "option:disabled") (css/css-matches? g a "option:enabled")
+                 (css/css-matches? big big1 "input:enabled"))))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (nth-universal) (r361) (m5) (stack-safety)
@@ -1913,6 +1975,6 @@ vsubnE:10955+65024 yucy:1102")
                              (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)
                              (fp-unpacked-regress) (strarr-bigo-regress) (tok-fuel-regress)
                              (ser-escape-regress) (ser-buffer-regress) (svg-case-regress) (ent-names-regress)
-                             (no-doctype-regress) (tag-name-end-regress) (elements-regress) (script-run-regress)))))
+                             (no-doctype-regress) (tag-name-end-regress) (elements-regress) (script-run-regress) (form-state-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
