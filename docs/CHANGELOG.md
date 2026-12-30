@@ -31,6 +31,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   compiler change was needed. The relaxed object carries both tables because its tier borrows SIMD128 kernels, while
   the SIMD128 object holds no relaxed instruction. The probe audit pins every slot of both tables and refuses a
   planted swap.
+- **ML Mobile I8MM moves to Typed Alien-S:** AArch64 prefill keeps bit-exact Q4_0, Q8_0, Q4_K and Q6_K results,
+  and the scalar object now holds all four native dispatch tables, so ELF emits the verified object directly while
+  Mach-O certifies its code alone and attaches the tables as data without moving text. This removes 413 lines of
+  C and headers, and it was the last C file in `ext/ml_mobile/`, with a certified stack cap of 6,144 B. The tradeoffs are real: I8MM takes 7,253 B of AArch64 ELF
+  text against 6,601 B for the former C object (+652 B, about 10%), although the lower tiers keep their sizes and
+  no guarded budget row had to grow. Modeled cycles mostly rise too. Q8_0 four- and eight-token tiles take 1.19x
+  to 1.70x on big cores and 2.31x to 2.32x on Cortex-A510, Q4_0 at 16 tokens takes 1.15x to 1.29x and 1.41x,
+  and at `m=8, nb=8, groups=8` Q4_K takes 1.20x on Neoverse N2, 1.26x on Neoverse V2 and 1.26x on Apple M4,
+  while Q6_K takes 0.95x, 1.10x and 1.13x on the same models. On Cortex-A510 the Q4_K and Q6_K cases take
+  1.84x to 2.00x. [The full comparison](designs/ml/alien-ml-mobile-design.md#7-the-executor) uses `llvm-mca` on
+  QEMU instruction traces, not hardware timings.
 - **The AUv3 public header is generated:** [`adsp_auv3_abi.aln`](../ext/audio_rt/apple/adsp_auv3_abi.aln)
   now writes `<out>/apple/adsp_auv3.h` and `<out>/adsp_auv3.h`, removing the checked-in 132-line declarations-only
   `ext/audio_rt/apple/adsp_auv3.h` (the five control-thread lifecycle entry points and `adsp_auv3_enter` already moved

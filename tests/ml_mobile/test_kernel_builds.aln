@@ -34,6 +34,7 @@
 (import kernel_builds.attn_stack :only (run-attn-stack))
 (import kernel_builds.ir_verify :only (run-guard-ir))
 (import kernel_builds.cpu_probe :only (run-cpu-probe))
+(import kernel_builds.i8mm :only (macho-refusals))
 
 ;; Test files this suite executes by group (read by check-test-hygiene.aln and consumed via input-of).
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -139,9 +140,10 @@
          (stack (run-attn-stack dir (input-of "attn-stack") (input-of "attn-probe") (input-of "mem") (input-of "io")))
          (symbols (fp/audit dir))
          (cpu-probe (run-cpu-probe dir (input-of "cpu-probe-aln") (input-of "cpu-probe-os")))
+         (macho (macho-refusals dir))
          (tokenizer (wt/run dir full (input-of "tok-fixtures") (input-of "wt-native")
                             (list (input-of "wt-wasm") (input-of "mem") (input-of "wasm-region"))))
-         (total (sum-results (list flags inventory guard-ir shipped a64 x64 wasm wasm-pool footprint native a64-runtime stack symbols cpu-probe tokenizer) 0))
+         (total (sum-results (list flags inventory guard-ir shipped a64 x64 wasm wasm-pool footprint native a64-runtime stack symbols cpu-probe macho tokenizer) 0))
          (fails (fails-of total))
          (skips (skips-of total)))
     (cond

@@ -753,17 +753,11 @@
 
 ;; ---- Native builds and runners ----
 
-;; The I8MM object every hosted build links, compiled with cc, opt and extra flags:
-;; (i8) or nil after printing the compiler error.
+;; Reuse verified native leaves and hostile FP counters for each hosted build.
 (def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (shared str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
-  (let* ((i8 (cat dir (cat "/vi8_" (cat tag ".o"))))
-         (c2 (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
-                   (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")))
-    (if (fx= (at c2 0) 0) (append (tc/open-native-objs shared)
-          (list i8 (tc/counters-obj (input-of "counters") (tc/host-alien-target) dir)
-                (tc/fenv-obj (input-of "fenv") (tc/host-alien-target) dir)))
-      (progn (print-err (cat
-        "[FAIL] vision build " (cat tag (cat ": " (at c2 2))))) nil))))
+  (append (tc/open-native-objs shared)
+          (list (tc/counters-obj (input-of "counters") (tc/host-alien-target) dir)
+                (tc/fenv-obj (input-of "fenv") (tc/host-alien-target) dir))))
 
 ;; Build pure-Alien rt_vision_e2e.aln and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status .
 ;; rt-obj).
@@ -1122,17 +1116,12 @@
       ((null lld) (tc/skip "vision AArch64 E2E parity: ld.lld not found (set LLD)"))
       ((null qemu) (tc/skip "vision AArch64 E2E parity: qemu-aarch64 not found"))
       (t (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector"))
-                (bin (cat dir "/vision_a64")) (i8 (cat dir "/va64_i8.o"))
-                (c2 (sh/exec-cmd (cons cl (append (tc/prod-flags) (list
-                    "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector"
-                    "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) ""))
+                (bin (cat dir "/vision_a64"))
                 (alno (cat dir "/a64_vis_aln.o"))
-                (c2b (if (fx= (at c2 0) 0)
-                       (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "fenv"))
+                (c2b (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "fenv"))
                                           "-Os" "--strict-types" "--verify-ir"
                                           "--caps" "ffi,io,fs" "--target" "aarch64-linux"
-                                          "--file" (input-of "a64-aln") "--out-obj" alno) "")
-                       c2))
+                                          "--file" (input-of "a64-aln") "--out-obj" alno) ""))
                 (srcs (list
                             (cp/probe "math" dir)))
                 (e10r (if (fx= (at c2b 0) 0)
@@ -1143,7 +1132,7 @@
                                           (tc/run-objs "full" "aarch64-linux" dir)
                                           (tc/metal-objs (input-of "metal-native") "aarch64-linux" dir)
                                           (list (tc/fenv-obj (input-of "fenv") "aarch64-linux" dir)
-                                                alno i8 "-o" bin))))
+                                                alno "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld))
                                                               (append srcs tail)))) ""))

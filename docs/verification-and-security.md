@@ -1622,9 +1622,9 @@ the approved recovery process.
       [`check-ml-mobile-vectors.aln`](../bench/verify/ml_mobile/check-ml-mobile-vectors.aln).
       The [native bounds replay](../bench/verify/ml_mobile/native_bounds.aln) compares two layers of
       FP16 key and value writes through the last position, including untouched rows and a trailing sentinel.
-      It also cross-compiles the I8MM and DotProd tiers and checks the Plan stack theorem on the resulting
-      conservative frame sizes. Without Clang or `ld.lld`, local runs skip these LLVM checks and native
-      control replay. `MLM_REQUIRE_NATIVE=1` and the `lean-verify` job require all three. On supported Linux hosts,
+      It also checks the Plan stack theorem with the compiler-certified I8MM and DotProd caps and a charge for
+      the I8MM-to-DotProd fallback. The kernel build suite independently checks these caps in the decoded objects.
+      Without Clang or `ld.lld`, local runs skip the native bounds probes and native control replay. `MLM_REQUIRE_NATIVE=1` and the `lean-verify` job require all three. On supported Linux hosts,
       scratch vectors compare the B34 projection and Pure Alien planner with the shipped native allocator,
       even without LLVM. The three inputs include a 3,072-byte request that must not round up.
       Vision covers resize tap and byte bounds, signed Q22 rounding before storage, two-segment ring

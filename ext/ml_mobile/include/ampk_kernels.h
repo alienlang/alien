@@ -55,10 +55,6 @@ ampk_dot_qk_4r_fn ampk_dot_q4_k_4r_a8_256_dotprod, ampk_dot_q6_k_4r_a8_256_dotpr
 
 /* Zero-fill leaf of ampk_scalar_s.als. n counts floats, not bytes. */
 void ampk_zero_f32(float *out, size_t n);
-static inline uint64_t ampk_q4k_unpack1_u64(int is_mn, const uint8_t *sc12) {
-    uint32_t u = ampk_load_u32(sc12 + (is_mn ? 4u : 0u)), u2 = ampk_load_u32(sc12 + 8u);
-    return (uint64_t)(u & 0x3F3F3F3Fu) | ((uint64_t)(((is_mn ? (u2 >> 4) : u2) & 0x0F0F0F0Fu) | ((u >> 2) & 0x30303030u)) << 32);
-}
 
 typedef struct { unsigned dotprod, i8mm; } ampk_cpu_features;
 #define AMPK_HWCAP_ASIMDDP (1ul << 20)

@@ -778,6 +778,62 @@
              (ar (rand-a-rows m nb (cdr w) nil)))
         (dl2-lines q4 (cdr ms) (xs32 (cdr ar)) (cons (dl2-line q4 m nb (car w) (car ar)) acc)))))
 
+  ;; Exercise weight indexing and parity reloads in both four- and eight-token cores for each format.
+  (def- l2-reloads ((q4 bool) (nbs (list i64)) (s i64)) -> (list str)
+    (if (null nbs) nil
+      (let* ((nb (car nbs))
+             (w (rand-wblocks (fx* 8 nb) (if q4 18 34) s nil))
+             (ar (rand-a-rows 16 nb (cdr w) nil))
+             (as (car ar)))
+        (append (list (dl2-line q4 4 nb (car w) (skip-rows as 12))
+                      (dl2-line q4 8 nb (car w) (skip-rows as 8))
+                      (dl2-line q4 12 nb (car w) (skip-rows as 4))
+                      (dl2-line q4 16 nb (car w) as))
+                (l2-reloads q4 (cdr nbs) (xs32 (cdr ar)))))))
+
+  ;; Use ordinary positive, nonuniform quants so lane permutations or stale output cannot pass a zero/NaN test.
+  (def- positive-bytes ((n i64) (stride i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (= i n) (reverse acc)
+      (positive-bytes n stride (+ i 1) (cons (+ 1 (fxmod (+ (* i stride) (fx/ i 32)) 61)) acc))))
+
+  ;; The dispatch uses separate 4-, 8-, and single-token calls; use the same positive weights in all three.
+  (def- positive-q8-l2 () -> (list str)
+    (let* ((qs (positive-bytes 768 7 0 nil))
+           (ws (positive-weight-blocks qs nil))
+           (as (positive-a8-rows 13 nil))
+           (tail (skip-rows as 8)))
+      (list (dl2-line nil 4 3 ws (reverse (skip-rows (reverse tail) 1)))
+            (dl2-line nil 8 3 ws (reverse (skip-rows (reverse as) 5)))
+            (dl2-line nil 1 3 ws (skip-rows tail 4)))))
+
+  ;; Slice the common fixture into the 8-, 4-, and 1-token calls.
+  (def- skip-rows ((rows (list (list i64))) (n i64)) -> (list (list i64))
+    (if (= n 0) rows (skip-rows (cdr rows) (- n 1))))
+
+  ;; Three positive weight blocks per row, with scale 1.0.
+  (def- positive-weight-blocks ((qs (list i64)) (acc (list (list i64)))) -> (list i64)
+    (if (null qs) (prepend-blocks acc nil)
+      (positive-weight-blocks (drop-b qs 32) (cons (cons 0 (cons 60 (take-b qs 32))) acc))))
+
+  ;; Restore block order while copying each block once.
+  (def- prepend-blocks ((xs (list (list i64))) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (prepend-blocks (cdr xs) (append (car xs) acc))))
+
+  ;; The exact signed sum for an A8_32 block.
+  (def- sum-quants ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-quants (cdr xs) (+ acc (car xs)))))
+
+  ;; Fill the activation block's valid sum as well as its positive quants and half scale.
+  (def- positive-ablock ((h i64) (qs (list i64))) -> (list i64)
+    (hand-ablock h (sum-quants qs 0) qs))
+
+  ;; Give each activation row its own integer pattern, with positive half scales.
+  (def- positive-a8-rows ((m i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (= m 0) acc
+      (let ((a (positive-bytes 96 m 0 nil)))
+        (positive-a8-rows (- m 1) (cons (append (positive-ablock 15360 (take-b a 32))
+          (append (positive-ablock 14336 (take-b (drop-b a 32) 32)) (positive-ablock 13312 (drop-b a 64)))) acc)))))
+
   ;; f16 scale bits for the NaN-dot records: P widens to 0x7fc00000, Q to 0xffc02000, F is 1.0.
   (def- nan-P16 () -> i64 32256)
   (def- nan-Q16 () -> i64 65025)
@@ -984,8 +1040,10 @@
           (dqk-lines 60 777666555 nil nil) (dqk-lines 60 444333222 t nil)
           (dl1-lines nil (list 1 2 3 4 5) 135792468 nil)
           (dl1-lines t (list 1 2 3 4 5) 246813579 nil)
-          (dl2-lines nil (list 1 2 3 4 5 6 7 8 9) 918273645 nil)
-          (dl2-lines t (list 1 2 3 4 5 6 7 8 9) 546372819 nil)
+          ;; Positive Q8_0 inputs model the four-token fallback, eight-token core and one-token tail.
+          (append (positive-q8-l2) (l2-reloads nil (list 9 17 32) 816359021)
+                  (dl2-lines nil (list 1 2 3 4 5 6 7 8 9) 918273645 nil))
+          (append (l2-reloads t (list 5 9 17 33 40) 298549667) (dl2-lines t (list 1 2 3 4 5 6 7 8 9) 546372819 nil))
           (df32-lines 390 521288629 nil)))
 
   ;; MAX records written out as words, because the f64 reference cannot hold a signaling NaN. A strictly

@@ -184,7 +184,8 @@ It provides reusable conditional refinement and dispatch laws that future and re
 - **`ml-mobile-cpu-tiers`** (bit-exact 0-ULP):
   - **Ref:** [`lib/ml_mobile/ref_numerics.aln`](../lib/ml_mobile/ref_numerics.aln), [`lib/ml_mobile/ref_layout.aln`](../lib/ml_mobile/ref_layout.aln), [`lib/ml_mobile/ref_speech.aln`](../lib/ml_mobile/ref_speech.aln)
   - **Fast:** [`ext/ml_mobile/runtime/ampk_cpu_tiers_s.als`](../ext/ml_mobile/runtime/ampk_cpu_tiers_s.als),
-    [`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als), `ampk_tier_{neon,i8mm,wasm}.c`,
+    [`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als),
+    [Typed Alien-S NEON, DotProd and I8MM kernels](../ext/ml_mobile/neon/),
     [`ampk_wasm_fp_s.als`](../ext/ml_mobile/wasm/ampk_wasm_fp_s.als),
     [`ampk_wasm_relaxed_s.als`](../ext/ml_mobile/wasm/ampk_wasm_relaxed_s.als)
   - **Probe / Switch:** `ampk_find_tier`

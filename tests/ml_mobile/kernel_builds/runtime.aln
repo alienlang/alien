@@ -75,22 +75,19 @@
          (skip "native tests with gcc: gcc is clang here (Apple), already covered by the clang runs"))
         (t
         (let* ((bin (cat dir (cat "/fenv-test-" name)))
-               (i8 (cat dir (cat "/i8mm-" (cat name ".o"))))
                (base (append (base-flags) (cons "-O2" (host-isa nil))))
-               (c1b (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat
-                   "i8mm") (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) ""))
                (has-al (not (equal tgt "")))
-               (flink (append (append e10s (list i8 fobj)) (append (tc/host-link-libs) (list "-lm" "-o" bin))))
-               (c2 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at fac 0) 0)) fac)
+               (flink (append (append e10s (list fobj)) (append (tc/host-link-libs) (list "-lm" "-o" bin))))
+               (c2 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at fac 0) 0)) fac)
                      (t (sh/exec-cmd (cons cc (append base (cons (tc/fenv-obj hostile-src tgt dir) flink))) ""))))
                (gbin (cat dir (cat "/guard-test-" name)))
-               (glink (append (append e10s (list i8 gobj)) (append (tc/host-link-libs) (list "-lm" "-o" gbin))))
+               (glink (append (append e10s (list gobj)) (append (tc/host-link-libs) (list "-lm" "-o" gbin))))
                (gsrcs (append tier-in glink))
-               (c4 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at gac 0) 0)) gac)
+               (c4 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at gac 0) 0)) gac)
                      (t (sh/exec-cmd (cons cc (append base gsrcs)) ""))))
                (dbin (cat dir (cat "/dispatch-test-" name)))
-               (dlink (append (append e10s (list i8 dobj)) (append (tc/host-link-libs) (list "-lm" "-o" dbin))))
-               (c3 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at dac 0) 0)) dac)
+               (dlink (append (append e10s (list dobj)) (append (tc/host-link-libs) (list "-lm" "-o" dbin))))
+               (c3 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at dac 0) 0)) dac)
                      (t (let ((da (append tier-in dlink)))
                           (sh/exec-cmd (cons cc (append base da)) ""))))))
           (fx+ (fx+ (if has-al
@@ -136,26 +133,99 @@
       (!io !fs-ro !exec)
     (let* ((tgt (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector")
         extra))
-           (i8 (cat bin "-i8mm.o"))
-           (c3 (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu"
-               "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector") (append extra (list "-c"
-               "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) ""))
            (e10a (cdr (tc/build-e10-leaves "aarch64-none" "scalar" (sh/dirname bin))))
            (tail (append e10a (tc/nolibc-objs mem-src io-src (sh/dirname bin))
-                         (list aln-o i8 "-o" bin)))
+                         (list aln-o "-o" bin)))
            (srcs (append (list "-nostdlib" "-static" (cat "--ld-path=" lld))
                          (append mains tail))))
-      (if (not (fx= (at c3 0) 0)) c3
-        (sh/exec-cmd (cons cl (append (base-flags) (append tgt srcs))) ""))))
+      (sh/exec-cmd (cons cl (append (base-flags) (append tgt srcs))) "")))
 
   ;; Link one freestanding AArch64 test program at -O2.
   (def- build-a64-test ((cl str) (lld str) (mains (list str)) (aln-o str) (bin str)
                         (mem-src str) (io-src str)) -> (vec any) (!io !fs-ro !exec)
     (build-a64-test-flags cl lld mains (list "-O2") aln-o bin mem-src io-src))
 
+  ;; OBJD-T prints bytes in memory order; address lines print the numeric instruction word.
+  (def- trace-word ((line str) (i i64) (bits i64) (word i64) (le bool)) -> i64
+    (if (= bits 32) word
+      (let* ((digits "0123456789abcdefABCDEF")
+             (hi (string-find digits (sub line i (+ i 1)) 0))
+             (lo (string-find digits (sub line (+ i 1) (+ i 2)) 0)))
+        (if (or (< hi 0) (< lo 0)) -1
+          (trace-word line (+ i 2) (+ bits 8)
+                      (fxor word (fxshl (+ (* 16 (if (< hi 16) hi (- hi 6))) (if (< lo 16) lo (- lo 6)))
+                                       (if le bits (- 24 bits)))) le)))))
+
+  ;; Match SMMLA (FFE0FC00/4E80A400) independently of the disassembler's mnemonic support.
+  (def- smmla-word? ((w i64)) -> bool (= (fxand w 4292934656) 1317053440))
+
+  ;; Match vector and indexed SDOT (BFE0FC00/0E809400 and BFC0F400/0F80E000).
+  (def- sdot-word? ((w i64)) -> bool
+    (or (= (fxand w 3219192832) 243307520) (= (fxand w 3217093632) 260104192)))
+
+  ;; Count opcodes in a contiguous run of little-endian OBJD-T hex words.
+  (def- objdt-count ((line str) (i i64) (mm i64) (dot i64)) -> (pair i64 i64)
+    (if (> (+ i 8) (len line)) (cons mm dot)
+      (let ((w (trace-word line i 0 0 t)))
+        (if (< w 0) (cons mm dot)
+          (objdt-count line (+ i 8) (+ mm (if (smmla-word? w) 1 0)) (+ dot (if (sdot-word? w) 1 0)))))))
+
+  ;; QEMU emits either address/word/mnemonic lines or one OBJD-T line per translated block.
+  (def- trace-ops ((lines (list str)) (mm i64) (dot i64)) -> (pair i64 i64)
+    (if (null lines) (cons mm dot)
+      (let ((line (car lines)))
+        (cond
+          ((s/starts-with line "OBJD-T: ")
+           (let ((pair (objdt-count line 8 mm dot))) (trace-ops (cdr lines) (car pair) (cdr pair))))
+          ((s/starts-with line "0x")
+           (let* ((fields (s/split-ws line)) (hex (nth 1 fields)) (op (nth 2 fields))
+                  (w (if (and hex (= (len hex) 8)) (trace-word hex 0 0 0 nil) -1)))
+             (trace-ops (cdr lines) (+ mm (if (or (smmla-word? w) (equal op "smmla")) 1 0))
+                        (+ dot (if (or (sdot-word? w) (equal op "sdot")) 1 0)))))
+          (t (trace-ops (cdr lines) mm dot))))))
+
+  ;; Exercise decoded mnemonics, raw blocks and Capstone 4's .byte fallback, with negative controls.
+  (def- trace-self-check () -> i64 !io
+    (let ((asm (list "IN: not_sdot" "0x00000100:  4e80a400  smmla v0.4s, v0.16b, v0.16b"
+                     "0x00000104:  0e809400  sdot\tv0.2s, v0.8b, v0.8b" "0x00000108:  4fbfebff  sdot v31.4s, v31.16b, v31.4b[3]"
+                     "0x0000010c:  94000000  bl #0x100 ; smmla"))
+          (raw (list "OBJD-T: ffa79f4eFF979F4Effebbf4f00f0004f" "OBJD-T: 1f2003d500a4"))
+          (bytes (list "0x0000000000401000:  4e80a400  .byte 0x00, 0xa4, 0x80, 0x4e"
+                       "0x0000000000401004:  4E9F97FF  .byte 0xff, 0x97, 0x9f, 0x4e"
+                       "0x0000000000401008:  4fbfebff  .byte 0xff, 0xeb, 0xbf, 0x4f"
+                       "0x000000000040100c:  4f00f000  .byte 0x00, 0xf0, 0x00, 0x4f"
+                       "0x0000000000401010:  4e80a40z  .byte 0x00" "0x0000000000401014:")))
+      (if (and (equal (trace-ops asm 0 0) (cons 1 2)) (equal (trace-ops raw 0 0) (cons 1 2))
+               (equal (trace-ops bytes 0 0) (cons 1 2))
+               (equal (trace-ops (list "OBJD-T: 00a4804e") 0 0) (cons 1 0)))
+        (progn (print "[PASS] Layout-2 trace parser: mnemonic, OBJD-T and Capstone 4 .byte controls") 0)
+        (progn (print-err "[FAIL] Layout-2 trace parser: wrong SMMLA/SDOT counts") 1))))
+
+  ;; Each isolated call must reach SMMLA but not SDOT, even in the second half of a 16-token tile.
+  (def- l2-route-case ((qemu str) (bin str) (kind str) (m str)) -> i64 (!io !fs-ro !exec)
+    (let* ((r (sh/exec-cmd (list qemu "-cpu" "max" "-d" "in_asm" bin "i8mm" kind m) ""))
+           (ops (trace-ops (s/split-lines (at r 2)) 0 0)) (label (cat "I8MM Layout-2 " kind " m=" m))
+           (counts (cat (str (car ops)) " SMMLA, " (str (cdr ops)) " SDOT in translated blocks")))
+      (if (and (= (at r 0) 0) (s/contains (at r 1) "[PASS] guard: isolated Layout-2 call")
+               (> (car ops) 0) (= (cdr ops) 0))
+        (progn (print (cat "[PASS] " label ": " counts)) 0)
+        (progn (print-err (cat "[FAIL] " label ": expected a bit-exact SMMLA-only call, rc=" (str (at r 0)) "; " counts)) 1))))
+
+  ;; Exercise each full tile/remainder in a fresh process so a different width's instructions cannot satisfy the check.
+  (def- l2-routes ((qemu str) (bin str) (widths (list str))) -> i64 (!io !fs-ro !exec)
+    (if (null widths) 0
+      (+ (l2-route-case qemu bin "q4" (car widths)) (l2-route-case qemu bin "q8" (car widths))
+         (l2-routes qemu bin (cdr widths)))))
+
   ;; fenv_test on AArch64 for every tier, and dispatch under three CPU models, all under qemu-aarch64; or SKIP lines.
   (def run-a64-tests ((dir str) (fenv-src str) (hostile-src str) (dispatch-src str) (guard-src str)
                         (facts-src str) (mem-src str) (io-src str) (numerics-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (tc/add-results (trace-self-check)
+                    (run-a64-probes dir fenv-src hostile-src dispatch-src guard-src facts-src mem-src io-src numerics-src)))
+
+  ;; Build and run the live probes only when the cross toolchain and emulator are available.
+  (def- run-a64-probes ((dir str) (fenv-src str) (hostile-src str) (dispatch-src str) (guard-src str)
+                         (facts-src str) (mem-src str) (io-src str) (numerics-src str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (tc/find-clang)) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (cond
         ((null cl) (skip "FP environment, dispatch and guard tests AArch64: clang not found"))
@@ -176,7 +246,8 @@
                   (ubf (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
                   (guc (if (fx= (at gac 0) 0) (build-a64-test-flags cl lld tier-in ubf ga64
                       gubin mem-src io-src) gac)))
-             (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon"
+             (+ (if (= (at gc 0) 0) (l2-routes qemu gbin (list "4" "8" "12" "16")) 0)
+                (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon"
                  "dotprod" "i8mm"))
                                  (guard-tiers "guard test aarch64 UBSan" guc (list qemu "-cpu" "max" gubin) (list "scalar"
                                      "neon" "dotprod" "i8mm")))
@@ -194,4 +265,4 @@
                        (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin dsym
                            "dotprod" "1" "0"))
                             (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin dsym "i8mm" "1"
-                                "1")))))))))))
+                                "1"))))))))))))

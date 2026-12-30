@@ -124,7 +124,8 @@
   ;; The implementation of each slot: s scalar, n neon, d dotprod, - NULL.
   (def- tier-codes ((a64 bool)) -> (list (pair str str))
     (cons (cons "scalar" "sss-ssssss-sssssss--s")
-          (if a64 (list (cons "neon" "nnn-nnnnnn-nnnnnnn--n") (cons "dotprod" "nndddddddd-dddddddddn")) nil)))
+          (if a64 (list (cons "neon" "nnn-nnnnnn-nnnnnnn--n") (cons "dotprod" "nndddddddd-dddddddddn")
+                    (cons "i8mm" "nndddddddiiiddddddiin")) nil)))
 
   ;; The number that the lowercase hex digits of s from i on add to acc.
   (def- hex-at ((s str) (i i64) (acc i64)) -> i64
@@ -205,6 +206,7 @@
       (let* ((c (sub codes k (fx+ k 1)))
              (want (cond ((equal c "-") "") (t (cat "ampk_" (car bases) (cond ((equal c "s") "_scalar")
                                                                               ((equal c "n") "_neon")
+                                                                              ((equal c "i") "_i8mm")
                                                                               (t "_dotprod"))))))
              (got (slot-target (get-or rels (fx+ at0 (fx* 8 (fx+ k 1))) "") macho fns))
              (ok (equal got want)))

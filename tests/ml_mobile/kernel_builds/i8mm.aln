@@ -1,0 +1,105 @@
+;;; Reassemble each decoded feature class in the mixed AArch64 shipping object, and prove that the
+;;; Mach-O table attachment refuses every shape it doesn't understand.
+(module kernel_builds.i8mm
+  (export feature-reassembly macho-refusals)
+  (import sh :as sh)
+  (import str :as s)
+  (import test_kernel_asm :as ka)
+  (import kernel_builds.objects :as obj)
+  (import ml_mobile.ampk_defs :as ad)
+
+  ;; An objdump function header, not a branch operand with a symbol annotation.
+  (def- header ((ln str)) -> str
+    (let ((p (s/index-of ln "<")))
+      (if (and (>= p 0) (s/ends-with (s/trim ln) ">:")) (sub ln (+ p 1) (- (len ln) 2)) "")))
+
+  ;; Group every decoded instruction by the feature contract of its containing function.
+  (def- feature-lines ((ls (list str)) (dp (list str)) (i8 (list str)) (level i64)
+                       (base (list str)) (dot (list str)) (mat (list str))) -> (list (list str))
+    (if (null ls)
+      (list (reverse base) (reverse dot) (reverse mat))
+      (let ((fn (header (car ls))))
+        (cond
+          ((not (equal fn ""))
+           (feature-lines (cdr ls) dp i8 (cond ((ka/has-word i8 fn) 2) ((ka/has-word dp fn) 1) (t 0)) base dot mat))
+          ((= level 2) (feature-lines (cdr ls) dp i8 level base dot (cons (car ls) mat)))
+          ((= level 1) (feature-lines (cdr ls) dp i8 level base (cons (car ls) dot) mat))
+          (t (feature-lines (cdr ls) dp i8 level (cons (car ls) base) dot mat))))))
+
+  ;; Reassemble all instruction bytes of each feature class under exactly its permitted architecture flags.
+  (def feature-reassembly ((cl str) (ls (list str)) (dir str) (tag str)) -> i64 (!io !fs !exec)
+    (let* ((parts (feature-lines ls (obj/dotprod-leaves ls) (obj/i8mm-leaves ls) 0 nil nil nil))
+           (flags (list "-march=armv8-a" "-march=armv8-a+dotprod" "-march=armv8-a+dotprod+i8mm")))
+      (reassemble-parts cl parts flags dir tag 0)))
+
+  ;; A failed reassembly is a failure even if another feature class is empty.
+  (def- reassemble-parts ((cl str) (parts (list (list str))) (flags (list str)) (dir str) (tag str) (i i64)) -> i64 (!io !fs !exec)
+    (if (null parts) 0
+      (let* ((src (cat dir "/" tag "-features-" (str i) ".s"))
+             (_ (write-file src (cat ".text\n" (string-join (obj/reassemblable (car parts) nil) "\n") "\n")))
+             (r (sh/exec-cmd (list cl "--target=aarch64-linux-gnu" "-mcpu=generic" (car flags) "-c" "-x" "assembler"
+                                   src "-o" (cat src ".o")) "")))
+        (if (not (= (at r 0) 0)) (print-err (cat "[FAIL] Typed I8MM decoded feature class " (str i) ": " (at r 2))))
+        (+ (if (= (at r 0) 0) 0 1) (reassemble-parts cl (cdr parts) (cdr flags) dir tag (+ i 1))))))
+
+  ;; A copy of b with the little-endian u32 at i replaced, for one planted object fault.
+  (def- put-u32 ((b str) (i i64) (v i64)) -> str (cat (sub b 0 i) (ad/le32 v) (sub b (+ i 4) (len b))))
+
+  ;; Nineteen null slots after the name and two leaves make the 22 slots of a real tier record.
+  (def- null-slots ((n i64)) -> str (if (= n 0) "" (cat " null" (null-slots (- n 1)))))
+
+  ;; One dispatch table over the two leaves of the fixture, or over a leaf that isn't there.
+  (def- tiny-table ((second str)) -> str
+    (cat "(const-table tiny_name (array u8 5) (116 105 110 121 0))\n(const-ptr-table ampk_tier_tiny "
+         "((const-addr tiny_name) (leaf-addr ampk_leaf_a) (leaf-addr " second ")" (null-slots 19) ") :export)\n"))
+
+  ;; Run the production attach through a scratch driver, since ext/ml_mobile isn't a lib dir of this suite.
+  (def- run-attach ((driver str) (obj str) (table str) (out str)) -> (vec any) (!io !fs-ro !exec)
+    (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml_mobile" driver obj table out) ""))
+
+  ;; Each planted fault must fail closed for its own reason, not merely exit nonzero somewhere else.
+  (def- refusal-cases ((driver str) (dir str) (table str) (cases (list (vec any))) (i i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null cases) 0
+      (let* ((c (car cases)) (obj (cat dir "/macho-bad-" (str i) ".o")) (tab (cat dir "/macho-bad-" (str i) ".als"))
+             (_ (progn (write-file obj (at c 1)) (write-file tab (if (equal (at c 2) "") table (at c 2)))))
+             (r (run-attach driver obj tab (cat obj ".out")))
+             (ok (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) (at c 3)))))
+        (if ok (print (cat "[PASS] Mach-O attach refused " (at c 0) ": " (at c 3)))
+          (print-err (cat "[FAIL] Mach-O attach " (at c 0) ": rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))
+        (+ (if ok 0 1) (refusal-cases driver dir table (cdr cases) (+ i 1))))))
+
+  ;; The compiler makes a real two-leaf code object with one branch relocation. The valid table must attach
+  ;; without touching its text, and a truncated object, a wrong section layout, a non-branch relocation, a
+  ;; duplicate symbol and a missing dispatch target must all be refused.
+  (def macho-refusals ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (cat dir "/macho-tiny.als")) (obj (cat dir "/macho-tiny.o")) (driver (cat dir "/macho-driver.aln"))
+           (tab (cat dir "/macho-tiny-table.als")) (out (cat dir "/macho-tiny-attached.o"))
+           (_ (progn (write-file src (cat "(def ampk_leaf_a ((x i64)) -> i64 (return (+ x 1)))\n"
+                                          "(def ampk_leaf_b ((x i64)) -> i64 (return (+ (call-leaf ampk_leaf_a x) 2)))\n"))
+                     (write-file driver (cat "(import ampk_i8mm_macho :as mach)\n"
+                                             "(def xa-cli-main () -> i64 (!io !fs !fs-ro)\n"
+                                             "  (let ((a (cdr (sys-argv))))\n"
+                                             "    (write-file (nth 2 a) (mach/attach (read-file (car a)) (read-file (cadr a)))) 0))\n"))
+                     (write-file tab (tiny-table "ampk_leaf_b"))))
+           (c (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
+                                 "--file" src "--target" "aarch64-apple-darwin" "--out-obj" obj) ""))
+           (r (if (= (at c 0) 0) (run-attach driver obj tab out) c)))
+      (if (not (= (at r 0) 0))
+        (progn (print-err (cat "[FAIL] Mach-O attach refusals: the valid fixture didn't build\n" (at r 1) (at r 2))) 1)
+        (let* ((b (read-file obj)) (done (read-file out)) (rel (ad/u32 b 160)) (sy (ad/u32 b 376))
+               (kept (and (> (len done) (len b)) (equal (sub done 480 rel) (sub b 480 rel))
+                          (s/contains done "__DATA_CONST") (s/contains done "_ampk_tier_tiny")))
+               (cases (list (vec "a truncated object" (sub b 0 300) "" "truncated header")
+                            (vec "an unexpected section layout" (cat (sub b 0 184) "X" (sub b 185 (len b))) ""
+                                 "unexpected code object layout")
+                            (vec "a non-branch relocation" (put-u32 b (+ rel 4) (fxand (ad/u32 b (+ rel 4)) 16777215)) ""
+                                 "invalid text relocations")
+                            (vec "a duplicate symbol" (put-u32 b (+ sy 16) (ad/u32 b sy)) "" "duplicate text symbol")
+                            (vec "a missing dispatch target" b (tiny-table "ampk_leaf_missing")
+                                 "missing dispatch text definition _ampk_leaf_missing")))
+               (bad (refusal-cases driver dir (tiny-table "ampk_leaf_b") cases 0)))
+          (if (not kept) (print-err "[FAIL] Mach-O attach refusals: the valid table didn't attach cleanly"))
+          (if (and kept (= bad 0))
+            (progn (print "[PASS] Mach-O attach refusals: valid text kept, 5 planted faults refused") 0)
+            (+ bad (if kept 0 1)))))))
+)

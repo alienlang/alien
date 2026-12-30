@@ -65,7 +65,6 @@ ext/ml_mobile/ampk_ops_full_attn_leaf_s.aln
 ext/ml_mobile/ampk_sample.c
 ext/ml_mobile/ampk_sample_leaf_s.aln
 ext/ml_mobile/ampk_scalar_s.aln
-ext/ml_mobile/ampk_tier_i8mm.c
 ext/ml_mobile/ampk_tier_i8mm_leaf_s.aln
 ext/ml_mobile/ampk_tier_neon.c
 ext/ml_mobile/ampk_tier_neon_leaf_s.aln
@@ -76,7 +75,6 @@ ext/ml_mobile/ampk_tiers_leaf_s.aln
 ext/ml_mobile/include/ampk_fenv.h
 ext/ml_mobile/include/ampk_kernels.h
 ext/ml_mobile/include/ampk_neon_f16.h
-ext/ml_mobile/include/ampk_neon_impl.h
 ext/ml_mobile/include/ampk_numerics.h
 
 # Touch layout, reconciler and widget leaves

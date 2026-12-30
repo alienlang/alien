@@ -1635,7 +1635,7 @@
 (def- replay-mark () -> str "[PASS] 196 differential guards per view (Int and Int64)")
 
 ;; Rest of that line when the native I8MM paths ran too.
-(def- i8mm-mark () -> str " + 2 measured I8MM paths")
+(def- i8mm-mark () -> str " + 2 I8MM stack-path guards")
 
 ;; Replay identical operands in both views, with the extractions that the parent checked in src-dir and its snapshot src of
 ;; the plan proofs. Return the failure count; report-jobs sees a skip in the output, so skips cannot hide failures.

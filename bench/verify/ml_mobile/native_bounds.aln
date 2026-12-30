@@ -1,4 +1,4 @@
-;;; Production scratch, KV stores and compiler-reported AArch64 stack frames for mobile proof replay.
+;;; Production scratch, KV stores and compiler-certified AArch64 stack charges for mobile proof replay.
 (module native_bounds
   (import ml_mobile.ampk_defs :as ad)
   (import ml_mobile.ampk_format :as af)
@@ -236,73 +236,62 @@
                (progn (print "[PASS] KV_WRITE +1 rejected: sentinel overwritten at byte 2048 (one past eff_ctx)") t)
                (progn (print-err "[FAIL] expected exact KV_WRITE +1 fault and clean restoration") nil)))))))
 
-  ;; Conservative tier charges: maximum of the disjoint large cores, sum all other frames by tier.
-  ;; Reject missing, dynamic or malformed compiler output rather than treating it as a zero-byte leaf.
-  (def- frames ((lines (list str)) (acc (vec i64))) -> (vec i64)
-    (if (null lines) acc
-      (let ((ws (s/split-ws (car lines))))
-        (cond
-          ((null ws) (frames (cdr lines) acc))
-          ((not (and (fx= (len ws) 3) (equal (at ws 2) "static"))) (vec -1))
-          (t (let* ((name (car (reverse (s/split-char (car ws) ":")))) (n (s/parse-uint (cadr ws)))
-                    (tier (cond ((s/ends-with name "_core") 0) ((s/ends-with name "_single") 2)
-                                ((s/starts-with name "ampk_dot_") 1) (t 3)))
-                    (prev (at acc tier)))
-               (if (or (not (fixnump n)) (fx> n 8192)) (vec -1)
-                 (let ((next (if (fx= tier 0) (if (fx> n prev) n prev) (fx+ n prev))))
-                   (frames (cdr lines) (put acc tier next))))))))))
+  ;; Pin the production caps. The decoded audit bounds the I8MM entry and wrapper on fallback paths
+  ;; by 384 B (the ELF K-quant entry and rows4_i8mm use 128 + 240 B before reaching DotProd).
+  (def- tier-limits () -> (vec i64) !fs-ro
+    (let ((src (read-file "ext/ml_mobile/build_scalar.aln")))
+      (if (and (s/contains src "(def- i8mm-stack () -> str \"6144\")")
+               (s/contains src "(def- base-stack () -> str \"768\")")) (vec 6144 384 0 0 768) (vec -1))))
 
-  ;; Measure the I8MM unit as a freestanding AArch64 object even when the host running the gate is x86-64.
-  (def- measure ((dir str) (cc str)) -> (vec i64) (!io !fs-ro !exec !try)
-    (let ((path (cat dir "/i8mm")))
-      (if (build (list cc "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-O2" "-ffreestanding" "-ffp-contract=off"
-                       "-fno-stack-protector" "-fstack-usage" "-Iext/ml_mobile/include" "-c" "ext/ml_mobile/ampk_tier_i8mm.c"
-                       "-o" (cat path ".o")))
-        (frames (s/split-lines (sh/read-file-or (cat path ".su") "")) (vec 0 0 0 0 0)) (vec -1))))
-
-  ;; The stack bytes of a DotProd leaf with everything it calls: the limit that the compiler certifies for the object, or 0
-  ;; when the production build sets none or fails.
-  (def- dotprod-limit ((dir str)) -> i64 (!io !fs-ro !exec)
-    (if (and (s/contains (read-file "ext/ml_mobile/build_scalar.aln") "\"--max-stack-bytes\" \"768\"")
-             (build (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" "aarch64-none" (cat dir "/dotprod.o"))))
-      768 0))
-
-  ;; Exercise the proved path evaluator with measured inputs, including the mutually exclusive fallback.
-  (def- stack-guards ((f (vec i64)) (core i64) (dp i64)) -> str
-    (cat "-- I8MM\nopen MlMobilePlanProofs\ndef frame : I8mmTier -> Nat\n"
+  ;; The legacy DAG shares .wrapper between paths. On the core path this conservatively adds the wrapper
+  ;; charge to the already inclusive 6,144 B cap. The worker probe uses the certified cap without double counting.
+  (def- stack-guards ((f (vec i64))) -> str
+    (let* ((wrap (+ (at f 1) (at f 2))) (core (+ wrap (at f 0) (at f 3))) (dp (+ wrap (at f 4))))
+      (cat "-- I8MM\nopen MlMobilePlanProofs\ndef frame : I8mmTier -> Nat\n"
          "  | .core => " (str (at f 0)) "\n  | .wrapper => " (str (at f 1)) "\n  | .single => " (str (at f 2))
          "\n  | .helper => " (str (at f 3)) "\n  | .dotprod => " (str (at f 4)) "\n  | .leaf => 0\n"
          "#guard i8mmPathStack frame [.wrapper, .single, .core, .helper, .leaf] == " (str core) "\n"
          "#guard i8mmPathStack frame [.wrapper, .single, .dotprod, .leaf] == " (str dp) "\n"
          "example (p : List I8mmTier) (hv : i8mmValidPath p) : i8mmPathStack frame p <= 8192 :=\n"
-         "  i8mm_dag_call_chain_stack_bound frame (frame .core) rfl (by decide) (by decide) (by decide) p hv\n"))
+         "  i8mm_dag_call_chain_stack_bound frame (frame .core) rfl (by decide) (by decide) (by decide) p hv\n")))
 
   ;; Compile the real callback objects for AArch64 and certify post-lowering stack use, even on x86-64.
   (def- text-companion ((target str) (out str) (flags (list str))) -> bool (!io !exec)
     (build (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text_host.aln" target out) flags)))
 
-  ;; Include the call frames in the existing 8 KiB ceiling below &job. The job occupies 2,544 bytes above that
-  ;; address, so subtract it from the worker's certified frame; do not subtract anything from the dispatch frame.
-  (def- stack ((dir str) (cc str) (emit bool)) -> str (!io !fs-ro !exec !try)
-    (let* ((target "aarch64-none") (worker-cap 2704) (host-cap 256) (call-cap 256) (job 2544)
-           (below-job (fx+ (fx- worker-cap job) (fx+ host-cap call-cap)))
-           (header (cat dir "/a64-worker.h"))
-           (i (measure dir cc)) (f (if (fx= (len i) 5) (put i 4 (dotprod-limit dir)) i)))
-      (if (or (not (fx= (len f) 5)) (fx<= (at f 0) 0) (fx<= (at f 4) 0)
-              (not (s/contains (read-file "ext/ml_mobile/text/ampk_text_host_s.als") "(if (u> sp 8192) (- sp 8192) 0)"))
-              (not (text-companion target (cat dir "/a64-worker-call.o")
-                       (list "--worker-only" "--max-stack-bytes" (str worker-cap) "--emit-header" header "--emit-struct-defs")))
-              (not (s/contains (read-file header) (cat "#define textcall_SIZEOF " (str job) "\n")))
-              (not (text-companion target (cat dir "/a64-kernels-call.o") (list "--kernels-only" "--max-stack-bytes" (str call-cap))))
-              (not (text-companion target (cat dir "/a64-text-host.o") (list "--max-stack-bytes" (str host-cap))))) ""
-        (let* ((front (fx+ (at f 1) (at f 2))) (rest (fx+ front (at f 3))) (core (fx+ rest (at f 0)))
-               (dp (fx+ front (at f 4))) (peak (fx+ below-job (if (fx> core dp) core dp))))
-          (if (or (fx> peak 8192) (fx> rest 4096) (fx> (at f 4) 4096))
-            (progn (print-err (cat "[FAIL] AArch64 text stack: " (str peak) " bytes below job")) "")
-            (progn
-              (if emit nil (print (cat "[PASS] KV_WRITE 12 rows + guard; AArch64 worker and call frames certified; "
-                                       "I8MM core/fallback " (str core) "/" (str dp) ", total <= " (str peak) " / 8192 bytes")))
-              (stack-guards f core dp)))))))
+  ;; Verify the pooled worker, its host step and the dispatch shim at production optimization. Charge their
+  ;; full caps, except TextCall itself: it occupies 2,544 bytes above &job, the probe's reference address.
+  (def- stack-target ((dir str) (target str) (tier i64) (emit bool)) -> bool (!io !fs-ro !exec)
+    (let* ((worker 2704) (host 256) (shim 256) (job 2544) (below (+ (- worker job) host shim))
+           (peak (+ below tier)) (stem (cat dir "/" target)) (header (cat stem "-worker.h"))
+           (ok (and (<= peak 8192)
+                    (build (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" target (cat stem "-kernels.o")))
+                    (text-companion target (cat stem "-worker-call.o")
+                      (list "--worker-only" "--max-stack-bytes" (str worker) "--emit-header" header "--emit-struct-defs"))
+                    (s/contains (read-file header) (cat "#define textcall_SIZEOF " (str job) "\n"))
+                    (text-companion target (cat stem "-kernels-call.o") (list "--kernels-only" "--max-stack-bytes" (str shim)))
+                    (text-companion target (cat stem "-host.o") (list "--max-stack-bytes" (str host))))))
+      (cond ((not ok) (print-err (cat "[FAIL] text stack: " target)))
+            ((not emit) (print (cat "[PASS] text stack " target ": " (str below) " B caller below &job + " (str tier)
+                                   " B tier <= " (str peak) " / 8192 B; " (str (- 8192 peak)) " B headroom"))))
+      ok))
+
+  ;; Keep the explicit per-target checks, even on an x86-64 host without an Apple or Android SDK.
+  (def- stack-targets ((dir str) (targets (list str)) (tier i64) (emit bool)) -> bool (!io !fs-ro !exec)
+    (or (null targets) (and (stack-target dir (car targets) tier emit)
+                            (stack-targets dir (cdr targets) tier emit))))
+
+  ;; Compile the certified worker and tier chains before emitting the legacy Lean DAG's conservative charges.
+  (def- stack ((dir str) (emit bool)) -> str (!io !fs-ro !exec !try)
+    (let ((f (tier-limits)))
+      (if (and (= (len f) 5)
+               (s/contains (read-file "ext/ml_mobile/text/ampk_text_host_s.als") "(if (u> sp 8192) (- sp 8192) 0)")
+               (stack-targets dir (list "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin"
+                                        "aarch64-apple-ios" "aarch64-apple-ios-sim") (at f 0) emit))
+        (progn
+          (if (not emit) (print (cat "[PASS] I8MM fallback charge: " (str (at f 1)) " B entry and wrapper + "
+                                    (str (at f 4)) " B DotProd = " (str (+ (at f 1) (at f 4))) " B")) nil)
+          (stack-guards f)) "")))
 
   ;; Return the Lean appendix only after both live checks, never on a build error or partial run.
   (def run ((dir str) (arm bool) (self bool) (emit bool) (pair (pair str str))) -> str (!fs !fs-ro !io !exec !try)
@@ -316,5 +305,5 @@
                  (text-companion target (cat dir "/text-call.o") nil)
                  (text-companion target (cat dir "/text-host.o") nil)
                  (stores dir arm (cdr pair) leaf self))
-          (stack dir cc emit) ""))))
+          (stack dir emit) ""))))
 )

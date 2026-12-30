@@ -606,7 +606,7 @@
   ;; Header set of the pinned pre-port commit, not the live tree. Keep ampk_math.h for the C reference.
   (def- ref-header-names () -> (list str)
     (list "ampk_fenv.h" "ampk_format.h" "ampk_internal.h" "ampk_kernels.h" "ampk_math.h" "ampk_meta_tail.h"
-          "ampk_metal.h" "ampk_metal_abi.h" "ampk_metal_msl.h" "ampk_neon_f16.h" "ampk_neon_impl.h"
+          "ampk_metal.h" "ampk_metal_abi.h" "ampk_metal_msl.h" "ampk_neon_f16.h"
           "ampk_numerics.h" "ampk_plan.h" "ampk_rt_internal.h" "ampk_speech_abi.h" "ampk_text_gemm.h"
           "ampk_validate.h" "ampk_vision_abi.h" "ampk_wasm_f16.h" "ampk_wasm_impl.h"))
 

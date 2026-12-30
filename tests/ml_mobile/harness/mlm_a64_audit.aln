@@ -8,10 +8,9 @@
   (import test_kernel_asm :as ka)
   (import mlm_test_common :as tc)
 
-  ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
-  ;; Makefile: MLM_ISA for baseline units and MLM_ISA_I8MM for I8MM (Section 7.1).
+  ;; All remaining C units use baseline AArch64. The mixed Alien-S object has per-function contracts.
   (def unit-isa ((cnd str) (feat str)) -> (list str) !fs-ro
-    (tc/mk-flags cnd (if (equal feat "dotprod+i8mm") "MLM_ISA_I8MM" "MLM_ISA")))
+    (if (equal feat "") (tc/mk-flags cnd "MLM_ISA") (error (cat "unsupported C unit ISA: " feat))))
 
   ;; Compile src to assembly at s-path with cc and flags: the result #(rc out err).
   (def to-asm ((cc str) (flags (list str)) (src str) (s-path str)) -> (vec any) (!io !fs-ro !exec)
@@ -84,9 +83,9 @@
 
   ;; GCC emits GAS syntax (including sign-extended movi and unaligned prfm) that Clang MC may reject.
   (def run-a64-gcc-audit ((units (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (if (or (null units) (null opts))
+    (if (null opts)
       (progn
-        (print-err (cat "[FAIL] AArch64 GCC ISA audit: expected a nonempty matrix, got " (str (len units))
+        (print-err (cat "[FAIL] AArch64 GCC ISA audit: expected optimization levels, got " (str (len units))
                         " units x " (str (len opts)) " levels"))
         1)
       (let ((gcc (find-a64-gcc)))

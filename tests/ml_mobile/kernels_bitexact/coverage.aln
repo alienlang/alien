@@ -80,7 +80,18 @@
   (def- check-families ((ts (list str)) (groups (map str (list str)))) -> i64 !io
     (if (null ts) 0
       (let* ((tag (car ts)) (ls (reverse (get-or groups tag nil)))
-             (dims (dimensions (s/starts-with tag "DL2"))) (e (family-error ls tag dims 0))
+             (base (dimensions (s/starts-with tag "DL2")))
+             (dims (cond ((equal tag "DL28") (append (list (cons 4 3) (cons 8 3) (cons 1 3)
+                                                         (cons 4 9) (cons 8 9) (cons 12 9) (cons 16 9)
+                                                         (cons 4 17) (cons 8 17) (cons 12 17) (cons 16 17)
+                                                         (cons 4 32) (cons 8 32) (cons 12 32) (cons 16 32)) base))
+                         ((equal tag "DL24") (append (list (cons 4 5) (cons 8 5) (cons 12 5) (cons 16 5)
+                                                         (cons 4 9) (cons 8 9) (cons 12 9) (cons 16 9)
+                                                         (cons 4 17) (cons 8 17) (cons 12 17) (cons 16 17)
+                                                         (cons 4 33) (cons 8 33) (cons 12 33) (cons 16 33)
+                                                         (cons 4 40) (cons 8 40) (cons 12 40) (cons 16 40)) base))
+                         (t base)))
+             (e (family-error ls tag dims 0))
              (controls (and (equal e "") (controls-p ls tag dims))))
         (cond
           ((not (equal e "")) (print-err (cat "[FAIL] kernel record coverage " tag ": " e)))

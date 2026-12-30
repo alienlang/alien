@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/harness/rt_guard_rg.aln -- Batched row-group & K-quant guard-page checks (Q8_0 4r /
-;;; L2_rg K_TILE=16 boundaries + cancellation, Q4_K/Q6_K 4r odd-skew / extremes / scale lanes /
+;;; L2_rg K_TILE=16 boundaries + cancellation, Q4_K/Q6_K 4r odd-skew / even-nb / extremes / scale lanes /
 ;;; signed-zero normalization, and Q6_K m=1 pre_b16 cache boundaries).
 
 (module rt_guard_rg
@@ -81,13 +81,26 @@
             (init-a8-scales ab tk 0 nb)
             (mk-q8-ap8 ap8 nb bi (fx+ tk 1)))))))
 
-  ;; Initialize L2 weight scales ws[0..cnt) with deterministic f16 values.
-  (def- init-l2-ws ((ws int) (i i64) (cnt i64)) -> i64 !ffi
-    (if (fx>= i cnt)
-      0
+  ;; Each byte pair varies with its lane and is injective in block ID below the prime 65521.
+  (def- init-l2-quants ((wq int) (id i64) (lane i64)) -> i64 !ffi
+    (if (= lane 128) 0
       (progn
-        (ffi-write-u16 ws (fx* i 2) (fx+ 13056 (fx* (fxand i 15) 64)))
-        (init-l2-ws ws (fx+ i 1) cnt))))
+        (ffi-write-u16 wq (* lane 2) (fxmod (+ (* id 173) (* (+ lane 1) 499)) 65521))
+        (init-l2-quants wq id (+ lane 1)))))
+
+  ;; Assign distinct finite half scales to every lane of every block in the fixture.
+  (def- init-l2-scales ((ws int) (i i64) (cnt i64)) -> i64 !ffi
+    (if (= i cnt) 0
+      (progn
+        (ffi-write-u16 ws (* i 2) (+ 13056 i))
+        (init-l2-scales ws (+ i 1) cnt))))
+
+  ;; Block ID is group * nb + block, so neither tile reloads nor group aliases see identical weights.
+  (def- init-l2-rg-quants ((wq int) (id i64) (cnt i64)) -> i64 !ffi
+    (if (= id cnt) 0
+      (progn
+        (init-l2-quants (ffi-ptr-add wq (* id 256)) id 0)
+        (init-l2-rg-quants wq (+ id 1) cnt))))
 
   ;; Compare dot_q8_0_l2_rg outputs for one row-group rg against scalar dot_q8_0_l2.
   (def- chk-l2-rg-k ((got int) (want int) (rg i64) (m i64) (k i64) (bad i64)) -> i64 (!io !ffi)
@@ -129,7 +142,7 @@
                   (g/free-guarded (list (cons want (fx* m 32)) (cons got (fx* nrg (fx* m 32)))))
                   (chk-l2-rg-ms tr ref wq ws qrg srg nrg ap8 nb (cdr ms) nbad)))))))))
 
-  ;; Sweep the 6 K_TILE=16 boundary (nb . nrg) cases for dot_q8_0_l2_rg.
+  ;; Sweep K_TILE=16 boundaries and both sides of the odd-sum workspace group caps.
   (def- chk-l2-rg-cases ((tr int) (ref int) (ap8 int) (cases (list (pair i64 i64))) (bi i64) (bad i64)) -> i64 (!io !ffi)
     (if (null cases)
       bad
@@ -144,8 +157,8 @@
                (if (not ok)
                  (fx+ bad (g/fail-at "l2_rg alloc" nb))
                  (progn
-                   (g/fill-bytes-pat wq 0 (fx* nrg qrg) (fx+ 41 (fx* bi 13)))
-                   (init-l2-ws ws 0 (fx* nrg (fx* nb 8)))
+                   (init-l2-rg-quants wq 0 (* nrg nb))
+                   (init-l2-scales ws 0 (* nrg nb 8))
                    (chk-l2-rg-ms tr ref wq ws qrg srg nrg ap8 nb (list 1 4 5 8) bad)))))
         (g/free-ptr-table ap8 0 8 (fx* nb (g/k-a8-32)))
         (g/free-guarded (list (cons ws (fx* nrg srg)) (cons wq (fx* nrg qrg))))
@@ -202,7 +215,9 @@
                               (g/fail-at "l2_rg ap8 alloc" 0)
                               (chk-l2-rg-cases tr ref ap8
                                                (list (cons 1 1) (cons 3 1) (cons 17 8)
-                                                     (cons 32 16) (cons 35 8) (cons 33 9))
+                                                     (cons 32 16) (cons 35 8) (cons 33 9)
+                                                     (cons 19 10) (cons 21 11) (cons 23 12) (cons 25 13)
+                                                     (cons 27 14) (cons 29 15) (cons 33 16) (cons 33 17))
                                                0 0)))
                         (_ (g/c-guarded-free ap8 64))
                         (qrg (fx* 33 256))
@@ -485,6 +500,48 @@
         (g/free-guarded (list (cons got 128) (cons ap8 64)))
         (if (not ok) nbad (chk-q4-sc-lanes tr ref hb qb want (fx+ sg 1) nbad)))))
 
+  ;; Nonzero, non-uniform Q4_K or Q6_K at m=8, where an even block count puts the last block on the odd
+  ;; accumulator. Two row groups keep the groups distinct, and scalar is the reference for every row.
+  (def- chk-qk-even-kind ((tr int) (ref int) (is-q6 i64) (nb i64) (ap int) (want int) (bad i64)) -> i64 (!io !ffi)
+    (if (fx= (g/c-has-op tr is-q6) 0)
+      bad
+      (let* ((hsz (if (fx= is-q6 0) (g/k-q4k-h) (g/k-q6k-h)))
+             (qsz (if (fx= is-q6 0) (g/k-q4k-q) (g/k-q6k-q)))
+             (hrs (fx* nb hsz))
+             (qrs (fx* nb qsz))
+             (hb (g/c-guarded (fx* 8 hrs)))
+             (qb (g/c-guarded (fx* 8 qrs)))
+             (got (g/c-guarded 256))
+             (tag (if (fx= is-q6 0) "dot_q4_k_4r even-nb parity" "dot_q6_k_4r even-nb parity"))
+             (res
+               (if (or (= hb 0) (= qb 0) (= got 0))
+                 (fx+ bad (g/fail-at "qk_even alloc" nb))
+                 (progn
+                   (g/fill-bytes-pat hb 0 (fx* 8 hrs) (fx+ 211 (fx+ (fx* nb 7) (fx* is-q6 13))))
+                   (g/fill-bytes-pat qb 0 (fx* 8 qrs) (fx+ 223 (fx+ (fx* nb 11) (fx* is-q6 17))))
+                   (init-qk-hdrs hb is-q6 hrs 8 nb 0 0)
+                   (g/c-dot-qk-4r tr is-q6 hb hsz hrs qb qsz qrs 2 ap 8 nb got)
+                   (chk-qk-4r-rgs ref is-q6 hb qb hsz qsz hrs qrs 2 ap 8 nb got want 0 tag
+                                  (fx+ bad (if (fx= (ffi-read-u32 got 0) 0)
+                                             (g/fail-at "qk_even nonzero" nb) 0)))))))
+        (g/free-guarded (list (cons got 256) (cons qb (fx* 8 qrs)) (cons hb (fx* 8 hrs))))
+        res)))
+
+  ;; Even block counts nb=4 and nb=8. The odd-count cases above end on the even accumulator, and the
+  ;; signed-zero nb=2 case has no nonzero sum, so neither one can catch a fault in the odd final fold.
+  (def- chk-qk-even-nbs ((tr int) (ref int) (ap int) (want int) (nbs (list i64)) (bad i64)) -> i64 (!io !ffi)
+    (if (null nbs)
+      bad
+      (let* ((nb (car nbs))
+             (b0 (mk-qk-ap9 ap nb 0 0))
+             (nbad (if (fx< b0 0)
+                     (fx+ bad (fx- 0 b0))
+                     (->> (fx+ bad b0)
+                       (chk-qk-even-kind tr ref 0 nb ap want)
+                       (chk-qk-even-kind tr ref 1 nb ap want)))))
+        (g/free-ptr-table-skew ap 0 9 (fx* nb (g/k-a8-256)))
+        (chk-qk-even-nbs tr ref ap want (cdr nbs) nbad))))
+
   ;; Check batched Q4_K/Q6_K 4-row kernels across n_rg={5,16,17}, Q6_K extremes, Q4_K scale lanes, and negzero.
   (def check-rg-qk ((tr int) (ref int)) -> i64 (!io !ffi)
     (if (and (fx= (g/c-has-op tr 0) 0) (fx= (g/c-has-op tr 1) 0))
@@ -529,7 +586,8 @@
                                            (chk-q4-sc-lanes tr ref hb qb want 0 b2)))))
                                 (g/free-guarded (list (cons qb (fx* 4 (g/k-q4k-q))) (cons hb (fx* 4 (g/k-q4k-h)))))
                                 r3))))
-                   (if (fx= (g/c-has-op tr 0) 0) b3 (check-rg-qk-negzero tr ref 1 want b3))))))
+                   (chk-qk-even-nbs tr ref ap9 want (list 4 8)
+                                    (if (fx= (g/c-has-op tr 0) 0) b3 (check-rg-qk-negzero tr ref 1 want b3)))))))
         (g/free-guarded (list (cons want 36) (cons ap9 72)))
         res)))
 

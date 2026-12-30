@@ -63,17 +63,12 @@
 
   ;; Build the hosted harness with cc and extra flags into bin: the compile result #(rc out err).
   (def- build-harness-srcs ((inputs HarnessInputs) (cc str) (extra (list str)) (dir str) (bin str) (srcs (list str))) -> (vec any) (!io !fs-ro !exec)
-    (let* ((i8 (cat bin "-i8mm.o"))
-           (al-o (cat dir "/rt-kh-host.o"))
+    (let* ((al-o (cat dir "/rt-kh-host.o"))
            (ca (ensure-kh-aln-obj inputs (tc/host-alien-target) al-o))
            (flags (tc/base-flags))
            (base (append flags (append (tc/host-isa nil) extra)))
-           (c2 (if (fx= (at ca 0) 0)
-                 (sh/exec-cmd (cons cc (append flags (append (tc/host-isa-feat "i8mm") (append extra (list "-c"
-                                               "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "")
-                 ca))
-           (e10r (if (fx= (at c2 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "rows" dir) (cons c2 nil)))
-           (tail (append (append (cdr e10r) (list i8 al-o (tc/fenv-obj (HarnessInputs-fenv inputs) (tc/host-alien-target) dir))) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
+           (e10r (if (fx= (at ca 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "rows" dir) (cons ca nil)))
+           (tail (append (append (cdr e10r) (list al-o (tc/fenv-obj (HarnessInputs-fenv inputs) (tc/host-alien-target) dir))) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
       (if (fx= (at (car e10r) 0) 0)
         (sh/exec-cmd (cons cc (append base (append srcs tail))) "")
         (car e10r))))
@@ -275,18 +270,15 @@
 
   ;; build-a64 with extra compile flags (an optimization level first, then for example trapping UBSan).
   (def- build-a64-with ((inputs HarnessInputs) (cl str) (lld str) (flags (list str)) (bin str)) -> (vec any) (!io !fs !fs-ro !exec)
-    (let* ((i8 (cat bin "-i8mm.o"))
-           (al-o (cat (sh/dirname bin) "/rt-kh-a64.o"))
+    (let* ((al-o (cat (sh/dirname bin) "/rt-kh-a64.o"))
            (ca (ensure-kh-aln-obj inputs "aarch64-linux" al-o))
-           (c2 (if (fx= (at ca 0) 0)
-                 (a64-obj cl "-march=armv8.2-a+dotprod+i8mm" nil flags "ext/ml_mobile/ampk_tier_i8mm.c" i8) ca))
-           (e10r (if (fx= (at c2 0) 0)
+           (e10r (if (fx= (at ca 0) 0)
                    (tc/build-e10-leaves-pfx "aarch64-none" "rows" (sh/dirname bin) "kha64_")
-                   (cons c2 nil))))
+                   (cons ca nil))))
       (if (not (fx= (at (car e10r) 0) 0))
         (car e10r)
         (let ((tail (append (cdr e10r) (tc/nolibc-objs (HarnessInputs-mem inputs) (HarnessInputs-io inputs) (sh/dirname bin))
-                            (list al-o i8 (tc/fenv-obj (HarnessInputs-fenv inputs) "aarch64-linux" (sh/dirname bin)) "-o" bin)))
+                            (list al-o (tc/fenv-obj (HarnessInputs-fenv inputs) "aarch64-linux" (sh/dirname bin)) "-o" bin)))
               (ldfl (append flags (list "-nostdlib" "-static" (cat "--ld-path=" lld)))))
           (sh/exec-cmd (cons cl (append (tc/base-flags)
                                         (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a"
@@ -308,7 +300,7 @@
 
   ;; The tools of the AArch64 runs as #(clang ld.lld qemu-aarch64 reason), where reason is "" when none is missing.
   (def- a64-tools () -> (tuple str str str str) (!fs-ro !exec)
-    (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+    (let ((cl (tc/find-clang)) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (vec (or cl "") (or lld "") (or qemu "")
            (cond ((null cl) "clang not found")
                  ((null lld) "ld.lld not found (set LLD or put ld.lld on PATH)")
@@ -414,7 +406,7 @@
 
   ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
   (def- wasm-srcs ((dir str)) -> (list str) (!io !fs !exec)
-    (append (list "ext/ml_mobile/ampk_tier_i8mm.c")
+    (append
             (cp/typed-probes (list "quant" "dots") dir "wasm32-none") (cp/probes (list "math" "words") dir)))
 
   ;; Compile each source for wasm32 at opt with extra ISA flags into dir; returns (objects . first failing result or nil).

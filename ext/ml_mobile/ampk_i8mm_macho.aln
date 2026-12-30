@@ -1,0 +1,143 @@
+;;; Attach the data-only dispatch tables to the independently certified Mach-O code object.
+(module ampk_i8mm_macho
+  (export attach)
+  (import ml_mobile.ampk_defs :as ad)
+  (import str :as s)
+
+  ;; Require invariants before using an offset or accepting a relocation.
+  (def- need ((ok bool) (what str)) -> bool
+    (if ok t (error (cat "I8MM Mach-O: " what))))
+
+  ;; Mach-O names in this object fit in one fixed-width field, with zero padding.
+  (def- name16 ((x str)) -> str (cat x (ad/zeros (- 16 (len x)))))
+
+  ;; The generated code-only MH_OBJECT has one segment, three sections and no dynamic linking records.
+  ;; Refuse any other shape rather than trying to rewrite arbitrary Mach-O files.
+  (def- layout ((b str)) -> (vec i64)
+    (let* ((_ (need (>= (len b) 480) "truncated header"))
+           (text (ad/u32 b 152)) (size (ad/u32 b 144)) (rel (ad/u32 b 160)) (nr (ad/u32 b 164))
+           (sy (ad/u32 b 376)) (ns (ad/u32 b 380)) (st (ad/u32 b 384)) (ss (ad/u32 b 388))
+           (data (- rel text)) (locals (ad/u32 b 404)))
+      (need (and (= (ad/u32 b 0) 4277009103) (= (ad/u32 b 4) 16777228) (= (ad/u32 b 8) 0)
+                 (= (ad/u32 b 12) 1) (= (ad/u32 b 16) 4) (= (ad/u32 b 20) 440)
+                 (= (ad/u32 b 24) 8192) (= (ad/u32 b 28) 0)
+                 (= (ad/u32 b 32) 25) (= (ad/u32 b 36) 312) (= (ad/u32 b 96) 3)
+                 (equal (sub b 104 136) (cat (name16 "__text") (name16 "__TEXT")))
+                 (ad/zeros-p b 136 8) (= text 480) (> size 0) (= (ad/u32 b 148) 0)
+                 (= data (ad/align-up size 16)) (ad/u64-eq b 72 text) (ad/u64-eq b 80 data)
+                 (equal (sub b 184 216) (cat (name16 "__data") (name16 "__DATA")))
+                 (ad/u64-eq b 216 data) (ad/zeros-p b 224 8) (= (ad/u32 b 232) rel)
+                 (= (ad/u32 b 236) 4) (ad/zeros-p b 240 24)
+                 (equal (sub b 264 296) (cat (name16 "__bss") (name16 "__DATA")))
+                 (ad/zeros-p b 304 12) (ad/zeros-p b 320 8) (= (ad/u32 b 328) 1)
+                 (= (ad/u32 b 344) 50) (= (ad/u32 b 348) 24) (= (ad/u32 b 364) 0)
+                 (= (ad/u32 b 368) 2) (= (ad/u32 b 372) 24) (= (ad/u32 b 392) 11) (= (ad/u32 b 396) 80)
+                 (= (ad/u32 b 400) 0) (= (ad/u32 b 408) locals) (= (ad/u32 b 412) (- ns locals))
+                 (= (ad/u32 b 416) ns) (ad/zeros-p b 420 52)
+                 (>= locals 0) (<= locals ns) (> ns 0) (< ns 16777214) (= sy (+ rel (* 8 nr)))
+                 (= st (+ sy (* 16 ns))) (> ss 0) (= (len b) (+ st ss))) "unexpected code object layout")
+      (vec text size rel nr sy ns st ss data)))
+
+  ;; Every existing code relocation must be an in-bounds external-index branch to an original symbol.
+  (def- code-relocs ((b str) (p i64) (end i64) (size i64) (ns i64)) -> bool
+    (or (= p end)
+        (let ((off (ad/u32 b p)) (info (ad/u32 b (+ p 4))))
+          (and (<= off (- size 4)) (= (fxand off 3) 0) (= (fxshr info 24) 45)
+               (< (fxand info 16777215) ns) (code-relocs b (+ p 8) end size ns)))))
+
+  ;; Index unique, aligned text definitions only. These are the only legal slot targets after the tier name.
+  (def- text-symbols ((b str) (strs str) (p i64) (size i64) (i i64) (ns i64) (out (map str i64))) -> (map str i64)
+    (if (= i ns) out
+      (let* ((start (ad/u32 b p)) (end (if (< start (len strs)) (string-find strs (bytes-byte 0) start) -1))
+             (addr (ad/u32 b (+ p 8)))
+             (_ (need (and (> end start) (member (byte b (+ p 4)) (list 14 31)) (= (byte b (+ p 5)) 1)
+                           (= (ad/u32 b (+ p 12)) 0) (< addr size) (= (fxand addr 3) 0)) "invalid text symbol"))
+             (name (sub strs start end)))
+        (need (not (has out name)) "duplicate text symbol")
+        (text-symbols b strs (+ p 16) size (+ i 1) ns (put out name i)))))
+
+  ;; The bytes of one const-table name.
+  (def- name-bytes ((xs (list any)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (name-bytes (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+  ;; Every table in the source as (label name-symbol name slots). The same read-only definitions serve ELF and
+  ;; Mach-O; only their representation changes, and a null slot simply has no relocation.
+  (def- tables-of ((forms (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((null forms) (reverse acc))
+      ((eq (car (car forms)) 'const-table)
+       (let* ((name-form (car forms)) (ptrs (cadr forms)) (slots (nth 2 ptrs)) (nm (name-bytes (nth 3 name-form) nil)))
+         (need (and (= (len ptrs) 4) (eq (car ptrs) 'const-ptr-table) (eq (nth 3 ptrs) ':export)
+                    (= (len slots) 22) (equal (car slots) (list 'const-addr (cadr name-form))) (> (len nm) 1)
+                    (<= (len nm) 16) (= (byte nm (- (len nm) 1)) 0))
+               "invalid dispatch source")
+         (tables-of (cddr forms)
+           (cons (list (cat "_" (str (cadr ptrs))) (cat "_ampk_" (str (cadr name-form))) nm (cdr slots)) acc))))
+      (t (error "I8MM Mach-O: invalid dispatch source"))))
+
+  ;; ARM64_RELOC_UNSIGNED, 8-byte absolute external relocation, with zero addend at each non-null site.
+  (def- table-relocs ((xs (list any)) (syms (map str i64)) (off i64) (acc (list str))) -> (list str)
+    (if (null xs) acc
+      (let ((x (car xs)))
+        (if (eq x 'null)
+          (table-relocs (cdr xs) syms (+ off 8) acc)
+          (let* ((name (if (and (= (len x) 2) (eq (car x) 'leaf-addr)) (cat "_" (str (cadr x))) ""))
+                 (idx (get-or syms name -1)))
+            (need (>= idx 0) (cat "missing dispatch text definition " name))
+            (table-relocs (cdr xs) syms (+ off 8) (cons (cat (ad/le32 off) (ad/le32 (+ 234881024 idx))) acc)))))))
+
+  ;; The relocations of every table, each table's name first. Tables sit 192 bytes apart: 22 slots, then the name.
+  (def- all-relocs ((ts (list any)) (syms (map str i64)) (ns i64) (i i64) (acc (list str))) -> str
+    (if (null ts) (bytes-concat acc)
+      (all-relocs (cdr ts) syms ns (+ i 1)
+        (table-relocs (nth 3 (car ts)) syms (+ (* i 192) 8)
+          (cons (cat (ad/le32 (* i 192)) (ad/le32 (+ 234881025 ns (* i 2)))) acc)))))
+
+  ;; The payload of every table: zero slots the relocations fill, then the name in a 16-byte field.
+  (def- payload-of ((ts (list any)) (acc (list str))) -> str
+    (if (null ts) (bytes-concat (reverse acc))
+      (payload-of (cdr ts) (cons (cat (ad/zeros 176) (nth 2 (car ts)) (ad/zeros (- 16 (len (nth 2 (car ts)))))) acc))))
+
+  ;; The added symbols are private externs at section #2; they do not alter any original text symbol index.
+  (def- data-symbol ((strx i64) (addr i64)) -> str
+    (cat (ad/le32 strx) (ad/le32 543) (ad/le64 addr)))
+
+  ;; Two symbols per table, with string offsets that follow the original string table in table order.
+  (def- symbols-of ((ts (list any)) (ss i64) (data i64) (i i64) (acc (list str))) -> str
+    (if (null ts) (bytes-concat (reverse acc))
+      (let ((label (car (car ts))) (name (cadr (car ts))))
+        (symbols-of (cdr ts) (+ ss (len label) 1 (len name) 1) data (+ i 1)
+          (cons (data-symbol (+ ss (len label) 1) (+ data (* i 192) 176))
+            (cons (data-symbol ss (+ data (* i 192))) acc))))))
+
+  ;; The extra strings, in the same order the symbols name them.
+  (def- strings-of ((ts (list any)) (acc (list str))) -> str
+    (if (null ts) (bytes-concat (reverse acc))
+      (strings-of (cdr ts) (cons (cat (car (car ts)) (bytes-byte 0) (cadr (car ts)) (bytes-byte 0)) acc))))
+
+  ;; True when no table or name symbol already exists in the code object.
+  (def- fresh-p ((ts (list any)) (syms (map str i64))) -> bool
+    (or (null ts) (and (not (has syms (car (car ts)))) (not (has syms (cadr (car ts)))) (fresh-p (cdr ts) syms))))
+
+  ;; Retain the verified normal form exactly: text placement/bytes, branch relocation bytes, and all original
+  ;; symbol records and string indices are invariant. Only empty data, data-only relocations and their symbols
+  ;; are added. LC_BUILD_VERSION is copied verbatim. The old section ordinals and text file offset are unchanged.
+  (def attach ((b str) (table str)) -> str
+    (let* ((v (layout b)) (text (at v 0)) (size (at v 1)) (rel (at v 2)) (sy (at v 4))
+           (ns (at v 5)) (st (at v 6)) (ss (at v 7)) (data (at v 8))
+           (strs (sub b st (len b))) (syms (text-symbols b strs sy size 0 ns (map)))
+           (ts (tables-of (car (parse-lisp (cat "(\n" table "\n)"))) nil)) (nt (len ts))
+           (extra (strings-of ts nil)) (payload (payload-of ts nil)) (added (len payload))
+           (rels (all-relocs ts syms ns 0 nil)) (rs (len rels))
+           (sa (+ sy added rs)) (sb (+ st added rs (* nt 32))) (end (+ data added))
+           (csize (- added (- 16 (len (nth 2 (car (reverse ts))))))))
+      (need (and (> nt 0) (fresh-p ts syms) (code-relocs b rel sy size ns))
+            "overlapping dispatch symbols or invalid text relocations")
+      (bytes-concat (list (sub b 0 64) (ad/le64 end) (sub b 72 80) (ad/le64 end) (sub b 88 160)
+        (ad/le32 (+ rel added)) (sub b 164 184) (name16 "__const") (name16 "__DATA_CONST")
+        (ad/le64 data) (ad/le64 csize) (sub b 232 240) (ad/le32 (+ sy added)) (ad/le32 (/ rs 8))
+        (sub b 248 296) (ad/le64 end) (sub b 304 376)
+        (ad/le32 sa) (ad/le32 (+ ns (* nt 2))) (ad/le32 sb) (ad/le32 (+ ss (len extra))) (sub b 392 412)
+        (ad/le32 (+ (ad/u32 b 412) (* nt 2))) (ad/le32 (+ ns (* nt 2))) (sub b 420 text)
+        (sub b text rel) payload (sub b rel sy) rels (sub b sy st)
+        (symbols-of ts ss data 0 nil) strs extra)))))

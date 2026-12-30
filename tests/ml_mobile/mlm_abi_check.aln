@@ -802,7 +802,9 @@
   ;; won't be here, which fails the build instead of quietly checking less.
   (def- text-host-root ((stem str)) -> (? str) (!fs !fs-ro !exec)
     (let* ((root (cat stem "_text-root")) (text (cat root "/ext/ml_mobile/text")))
-      (if (and (sh/mkdir-p text) (sh/mkdir-p (cat root "/build")) (sh/cp-file "build/alien" (cat root "/build/alien")))
+      (if (and (sh/mkdir-p text) (sh/mkdir-p (cat root "/build")) (sh/cp-file "build/alien" (cat root "/build/alien"))
+               (sh/cp-file "build/alien-compiler" (cat root "/build/alien-compiler"))
+               (sh/cp-file "build/alien-ir-verify" (cat root "/build/alien-ir-verify")))
         (progn
           (write-file (cat text "/build_text_host.aln") (read-file "ext/ml_mobile/text/build_text_host.aln"))
           (write-file (cat text "/ampk_text_call_s.als") (read-file "ext/ml_mobile/text/ampk_text_call_s.als"))

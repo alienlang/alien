@@ -97,10 +97,10 @@
                "--out-obj" (sh/path-join wd "mlm_fenv_hostile.o"))
          nil nil 300)))
 
-;; An ml_mobile unit's architecture flags on this host, matching Makefile's MLM_ISA / MLM_ISA_I8MM.
-(def- mlm-isa ((feat str)) -> (list str) (!io !exec)
+;; Match the Makefile's baseline MLM_ISA flags for the C units.
+(def- mlm-isa () -> (list str) (!io !exec)
   (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-        (march (if (equal feat "i8mm") "-march=armv8.2-a+dotprod+i8mm" "-march=armv8-a")))
+        (march "-march=armv8-a"))
     (cond
       ((equal m "aarch64") (list march))
       ((equal m "arm64") (list "-mcpu=generic" march))
@@ -616,12 +616,7 @@
           (alien-s-leaf-job (cat (tier-name t0) " touch am_vm_leaf_s.o") "ext/touch/core/am_vm_leaf_s.als"
                             (art wd t0 "am_vm_leaf_s.o"))
           (alien-s-leaf-job (cat (tier-name t0) " touch am_rt_leaf_s.o") "ext/touch/core/am_rt_leaf_s.als"
-                            (art wd t0 "am_rt_leaf_s.o"))
-          (vec (cat (tier-name t0) " ml_mobile ampk_tier_i8mm.o")
-               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "i8mm") (list "-c"
-                   "ext/ml_mobile/ampk_tier_i8mm.c"
-                                  "-o" (art wd t0 "ampk_tier_i8mm.o")))))
-               nil nil 300))))
+                            (art wd t0 "am_rt_leaf_s.o")))))
 
 ;; Paths of one tier's prebuilt Touch core objects.
 (def- core-objs ((wd str) (t0 Tier) (us (list str)) (acc (list str))) -> (list str)
@@ -1147,13 +1142,12 @@
   (let ((n (san-jobs-check args)))
     (if (null n) (error "--jobs/SANITIZER_JOBS needs a positive integer") n)))
 
-;; Link each runtime harness with the core, WT, and FP/SIMD leaves shared across sanitizer tiers,
-;; mlm_<stem>.o and the tier's FP-environment, DotProd and I8MM objects.
+;; Link each runtime harness with the core, WT and FP/SIMD leaves shared across sanitizer tiers.
 (def- mlm-native-link-job ((wd str) (t0 Tier) (stem str) (srcs (list str))) -> any (!io !exec)
   (vec (cat (tier-name t0) " ml_mobile " stem " build")
        (append (tier-base t0)
                (append (mlm-flags)
-                       (append (mlm-isa "")
+                       (append (mlm-isa)
                                (append srcs (mlm-fp-objs wd (mlm-fp-names))
                                        (list (sh/path-join wd "mlm_open_native_fits.o")
                                              (sh/path-join wd "mlm_open_native_proc.o")
@@ -1173,7 +1167,6 @@
                                              (sh/path-join wd "mlm_ampk_whisper_s.o")
                                              (sh/path-join wd "mlm_xxh64_native.o")
                                              (sh/path-join wd (cat "mlm_" stem ".o"))
-                                             (art wd t0 "ampk_tier_i8mm.o")
                                              "-pthread" "-lm" "-o" (art wd t0 (cat "ampk_" stem)))))))
        nil nil 300))
 
@@ -1202,12 +1195,12 @@
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
                               (append (tier-base t0) (append (mlm-flags)
-                                (append (mlm-isa "") (append (mlm-format-srcs wd)
+                                (append (mlm-isa) (append (mlm-format-srcs wd)
                                   (list (sh/path-join wd "mlm_rt_format_harness.o")
                                     "-pthread" "-lm" "-o" (art wd t0 "ampk_format_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile tok_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs wd)
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa) (append (mlm-tok-srcs wd)
                                   (list (sh/path-join wd "mlm_rt_tok_harness.o") "-pthread" "-lm" "-o" (art wd t0
                                   "ampk_tok_harness"))))))
                               nil nil 300)
@@ -1219,11 +1212,10 @@
                    (cons (mlm-native-link-job wd t0 "rt_speech_e2e" (mlm-speech-srcs wd))
                    (cons (mlm-native-link-job wd t0 "rt_vision_e2e" (mlm-vision-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs wd)
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa) (append (mlm-srcs wd)
                                   (mlm-fp-objs wd (list "scalar" "math" "fenv" "fenv_call"))
                                         (list (sh/path-join wd "mlm_cpu_tiers.o")
                                               (sh/path-join wd "mlm_rt_fenv_test.o")
-                                  (art wd t0 "ampk_tier_i8mm.o")
                                   "-pthread" "-lm" "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
                          (cons (touch-str-pool-link-spec wd t0 vtable)

@@ -151,6 +151,8 @@
   (def- k-max-kblk () -> i64 256)
   (def- k-w-sz () -> i64 69632)
   (def- k-a-sz () -> i64 73728)
+  ;; Split Layout-2 scales for up to 40 Q4_0 blocks.
+  (def- k-l2-ws-sz () -> i64 640)
   (def- k-got-sz () -> i64 73792)
 
   ;; Portable stdout/stderr write.
@@ -489,7 +491,8 @@
   ;; +0 wants); the MT cross-check needs nb>=1 with finite wants, so nb=0 and NaN records skip it.
   (def- run-dot-l12 ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (m i64) (nb i64)
                      (q4 i64) (is-l2 i64) (nf i64)) -> (pair i64 i64) !ffi
-    (if (or (fx> nb 32) (if (fx= is-l2 1) (or (fx= m 0) (fx> m 16) (fx= nb 0)) (not (fx= m 0))))
+    (if (or (fx> nb (if (and (fx= is-l2 1) (fx= q4 1)) 40 32))
+            (if (fx= is-l2 1) (or (fx= m 0) (fx> m 16) (fx= nb 0)) (not (fx= m 0))))
       (cons -1 nf)
       (let* ((qbytes
                (fx* nb
@@ -503,7 +506,7 @@
              (nout (if (fx= is-l2 1) (fx* m 8) 4))
              (tot-a (fx* ntok abytes))
              (pay (fx+ (fx+ qbytes sbytes) (fx+ tot-a (fx* nout 4)))))
-        (if (or (fx> qbytes (k-w-sz)) (fx> sbytes 512) (fx> tot-a (k-a-sz)) (fx< (fx- nlen pos) pay))
+        (if (or (fx> qbytes (k-w-sz)) (fx> sbytes (k-l2-ws-sz)) (fx> tot-a (k-a-sz)) (fx< (fx- nlen pos) pay))
           (cons -1 nf)
           (let* ((gw (ffi-ptr-add (KhBufs-wb bs) (fx- (k-w-sz) qbytes)))
                  (ga (ffi-ptr-add (KhBufs-ab bs) (fx- (k-a-sz) tot-a)))
@@ -744,7 +747,7 @@
     (if (not (= ap 0)) (funcall free-fn ap (ap-bytes is32)) 0)
     (if (not (= want 0)) (funcall free-fn want (k-a-sz)) 0)
     (if (not (= got 0)) (funcall free-fn got (k-got-sz)) 0)
-    (if (not (= ws2 0)) (funcall free-fn ws2 512) 0)
+    (if (not (= ws2 0)) (funcall free-fn ws2 (k-l2-ws-sz)) 0)
     (if (not (= wh3 0)) (funcall free-fn wh3 4608) 0)
     (if (not (= wq3 0)) (funcall free-fn wq3 49152) 0)
     (if (not (= out-f 0)) (funcall free-fn out-f 8320) 0)
@@ -763,7 +766,7 @@
                    (in-alloc-fn (fn (i64) int !ffi)) (in-free-fn (fn (int i64) i64 !ffi))
                    (in-err str) (is32 bool)) -> (? KhBufs) !ffi
     (let* ((aux0 (funcall alloc-fn 1024)) (aux1 (funcall alloc-fn 1024)) (out-f (funcall alloc-fn 8320))
-           (wq3 (funcall alloc-fn 49152)) (wh3 (funcall alloc-fn 4608)) (ws2 (funcall alloc-fn 512))
+           (wq3 (funcall alloc-fn 49152)) (wh3 (funcall alloc-fn 4608)) (ws2 (funcall alloc-fn (k-l2-ws-sz)))
            (got (funcall alloc-fn (k-got-sz))) (want (funcall alloc-fn (k-a-sz)))
            (ap (funcall alloc-fn (ap-bytes is32))) (regs (funcall alloc-fn (regs-bytes))))
       (if (or (= aux0 0) (= aux1 0) (= out-f 0) (= wq3 0) (= wh3 0) (= ws2 0)

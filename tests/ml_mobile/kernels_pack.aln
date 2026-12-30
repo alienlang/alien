@@ -225,7 +225,7 @@
            (t-ws (next-tok buf (cdr t-wq) n))
            (m (if (fx>= (cdr t-m) 0) (parse-dec (car t-m)) -1))
            (nb (if (fx>= (cdr t-nb) 0) (parse-dec (car t-nb)) -1)))
-      (if (or (fx<= m 0) (fx> m 16) (fx<= nb 0) (fx> nb 32) (fx< (cdr t-ws) 0))
+      (if (or (fx<= m 0) (fx> m 16) (fx<= nb 0) (fx> nb (if (fx= tag 12) 40 32)) (fx< (cdr t-ws) 0))
         (bad-rec)
         (let* ((wq (hex->bin (car t-wq) (fx* nb qsz)))
                (ws (if (fx> (len wq) 0) (hex->bin (car t-ws) (fx* nb 16)) ""))

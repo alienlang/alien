@@ -45,30 +45,20 @@
         obj
         (progn (print-err (cat "[FAIL] " (cat label (cat " object build: " (cat (at r 1) (at r 2)))))) ""))))
 
-  ;; Compile the host tier input for one configuration.
-  (def- build-rt-aux ((cc str) (opt str) (extra (list str)) (base (list str)) (i8-o str))
-    -> (tuple i64 str str) (!io !fs-ro !exec)
-    (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
-                                  (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) ""))
-
   ;; Build an Alien runtime harness binary reading open-native objects from open-dir and writing outputs into dir.
   ;; `wrap` holds the Typed Alien-S wrapper source and the Alien counters source, or nil to link without allocation wrappers.
   (def- build-alien-rt-harness-in ((cc str) (opt str) (extra (list str)) (extra-link (list str))
                                    (wrap (? (pair str str))) (aobj str) (open-dir str) (dir str) (tag str))
     -> (pair bool str) (!io !fs-ro !exec)
     (let* ((base (append (tc/prod-flags) (cons opt (append (tc/host-isa nil) extra))))
-           (i8-o (cat dir (cat "/ai8_" (cat tag ".o"))))
            (bin (cat dir (cat "/rt_al_" tag)))
-           (c2b (build-rt-aux cc opt extra base i8-o))
            (srcs (if (null wrap)
                    extra-link
                    (append extra-link (append (ip/wrap-inputs (car wrap) dir)
                                        (list (tc/counters-obj (cdr wrap) (tc/host-alien-target) dir))))))
-           (c3 (if (fx= (at c2b 0) 0)
-                 (sh/exec-cmd (cons cc (append base (append srcs
-                                    (append (cons aobj (append (tc/open-native-objs open-dir) (list i8-o)))
-                                        (append (tc/host-link-libs) (list "-o" bin)))))) "")
-                 c2b)))
+           (c3 (sh/exec-cmd (cons cc (append base (append srcs
+                                    (append (cons aobj (tc/open-native-objs open-dir))
+                                        (append (tc/host-link-libs) (list "-o" bin)))))) "")))
       (if (fx= (at c3 0) 0)
         (cons t bin)
         (progn (print-err (cat "[FAIL] alien runtime link " (cat tag (cat ": " (at c3 2))))) (cons nil "")))))
@@ -269,11 +259,9 @@
                        (fx+ (tc/skip "l2-pad: unsupported host target for Alien native object link")
                             (tc/skip "text-ops: unsupported host target for Alien native object link")))))
         (let* ((flags (append (tc/prod-flags) (tc/host-isa nil)))
-               (i8 (cat dir "/ai8_clang_o2.o"))
-               (c (build-rt-aux cc "-O2" nil (cons "-O2" flags) i8))
-               (aux (append (tc/open-native-objs open-dir) (list i8))))
-          (if (or (fx= (len rt-mod) 0) (not (fx= (at c 0) 0)))
-            (progn (print-err (cat "[FAIL] runtime I8MM object build failed: " (at c 2))) 1)
+               (aux (tc/open-native-objs open-dir)))
+          (if (fx= (len rt-mod) 0)
+            (progn (print-err "[FAIL] runtime object build failed") 1)
             (let* ((fbin (build-one-alien-bin "rt_ffi_e2e" cc tgt (list "--caps" "ffi,io") e2e-src
                                               (cat dir "/rt_ffi_e2e.o") (cat dir "/rt_ffi_rt") aux))
                    (ubin (build-one-alien-bin "rt_kernel_unit" cc tgt (list "--caps" "ffi,io,fs-ro") unit-src
@@ -591,18 +579,11 @@
         (t
          (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc"
              "-fno-stack-protector" "-O2"))
-                (i8 (cat dir "/a64_rt_i8.o"))
                 (bin (cat dir "/a64_rt_test"))
-                (c2b (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu"
-                    "-march=armv8.2-a+dotprod+i8mm"
-                                              "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-O2"
-                                              "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) ""))
                 (alno (cat dir "/a64_rt_aln.o"))
-                (c2c (if (fx= (at c2b 0) 0)
-                       (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
+                (c2c (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
                                           "--caps" "ffi,io,fs" "--target" "aarch64-linux"
-                                          "--file" a64-src "--out-obj" alno) "")
-                       c2b))
+                                          "--file" a64-src "--out-obj" alno) ""))
                 (mobj (cat dir "/a64_metal_meta_native.o"))
                 (m3obj (cat dir "/a64_metal_e3_native.o"))
                 (c2d (if (fx= (at c2c 0) 0)
@@ -617,7 +598,7 @@
                                           (tc/runtime-leaves open-native-src "aarch64-linux" dir nil)
                                           (tc/run-objs "text" "aarch64-linux" dir)
                                           (list (cp/probe "math" dir) (tc/fenv-obj fenv-src "aarch64-linux" dir)
-                                                alno mobj m3obj i8 "-o" bin))))
+                                                alno mobj m3obj "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld))
                                                               tail))) ""))
@@ -789,16 +770,13 @@
     (let* ((obj (compile-alien-obj "open on iOS" "ffi,io,fs" main (cat dir "/rt_open_apple.o") tgt)) (os (cat dir "/open_ios_s.o"))
            (b (sh/exec-cmd (list "build/alien" "--alien-s" "-Os" "--hidden" "--emit-leaf-sigs" "--allow-extern-c" "--target" tgt
                                  "--file" "ext/ml_mobile/open/ampk_open_ios_s.als" "--out-obj" os) ""))
-           (bin (cat dir "/rt_open_apple")) (i8 (cat dir "/ai8.o"))
-           (x (if (fx= (at b 0) 0)
-                (build-rt-aux cl "-O2" nil (append (tc/prod-flags) (list "-O2") (tc/host-isa nil)) i8) b))
-           (r (if (fx= (at x 0) 0)
+           (bin (cat dir "/rt_open_apple"))
+           (r (if (fx= (at b 0) 0)
                 (sh/exec-cmd (cons cl (append (tc/prod-flags) (tc/host-isa nil)
-                                              (list obj os (tc/leaf-obj services tgt dir (list "--allow-static-mut"))
-                                                    i8)
+                                              (list obj os (tc/leaf-obj services tgt dir (list "--allow-static-mut")))
                                               (drop-obj (tc/open-native-objs roots) "/ampk_open_os_s.o")
                                               (wrap-flags (list "open" "fcntl" "fstat" "mmap"))
-                                              (tc/host-link-libs) (list "-o" bin))) "") x)))
+                                              (tc/host-link-libs) (list "-o" bin))) "") b)))
       (if (fx= (at r 0) 0)
         (run-expect-marker "open on iOS" "[PASS] open on iOS:" (list bin pkg))
         (progn (print-err (cat "[FAIL] open on iOS link: " (at r 2))) (cons nil "")))))

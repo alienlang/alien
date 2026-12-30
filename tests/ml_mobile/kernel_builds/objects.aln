@@ -1,6 +1,6 @@
 ;;; Shipped archive and decoded object instruction audits.
 (module kernel_builds.objects
-  (export decode-insn ref-names scan-objs find-a64-objdump run-shipped-audit reassemblable)
+  (export decode-insn ref-names scan-objs find-a64-objdump run-shipped-audit reassemblable dotprod-leaves i8mm-leaves)
 
   (import mlm_c_probes :as cp)
   (import sh :as sh)
@@ -136,41 +136,54 @@
   ;; True for a leaf that the source declares as DotProd by its name.
   (def- dotprod-name-p ((nm str)) -> bool (s/ends-with nm "_dotprod"))
 
+  ;; I8MM roots are the public entry points; a private core is eligible only when such a root reaches it.
+  (def- i8mm-name-p ((nm str)) -> bool
+    (and (ka/starts-with-any nm (list "ampk_dot_" "_ampk_dot_")) (s/ends-with nm "_i8mm")))
+  (def- i8mm-names ((g (list (pair str (list str))))) -> (list str)
+    (cond ((null g) nil) ((i8mm-name-p (car (car g))) (cons (car (car g)) (i8mm-names (cdr g))))
+          (t (i8mm-names (cdr g)))))
+
   ;; The functions of g that are DotProd leaves by name.
   (def- dotprod-names ((g (list (pair str (list str))))) -> (list str)
     (cond ((null g) nil) ((dotprod-name-p (car (car g))) (cons (car (car g)) (dotprod-names (cdr g))))
           (t (dotprod-names (cdr g)))))
 
-  ;; The functions of g that must run on a baseline CPU: every one outside from-dp (what the DotProd leaves reach), and
-  ;; every one inside it whose name survives in the object without marking it as DotProd.
-  (def- baseline-names ((g (list (pair str (list str)))) (from-dp (list str))) -> (list str)
+  ;; Private leaves qualify only if reachable from a higher-tier root; an orphan still has to decode as baseline.
+  (def- baseline-names ((g (list (pair str (list str)))) (tiered (list str))) -> (list str)
     (if (null g) nil
-      (let* ((nm (car (car g))) (rest (baseline-names (cdr g) from-dp)))
-        (if (and (ka/has-word from-dp nm) (or (dotprod-name-p nm) (s/starts-with nm "l_xa_"))) rest (cons nm rest)))))
+      (let* ((nm (caar g)) (rest (baseline-names (cdr g) tiered)))
+        (if (and (ka/has-word tiered nm)
+                 (or (dotprod-name-p nm) (i8mm-name-p nm) (s/ends-with nm "_i8mm")
+                     (ka/starts-with-any nm (list "i8mm_" "_i8mm_" "l_xa_"))))
+          rest (cons nm rest)))))
 
   ;; The names of xs that are not in ys.
   (def- without ((xs (list str)) (ys (list str))) -> (list str)
     (cond ((null xs) nil) ((ka/has-word ys (car xs)) (without (cdr xs) ys)) (t (cons (car xs) (without (cdr xs) ys)))))
 
-  ;; The functions of an object that may use DotProd. ELF keeps the names of private leaves, but Mach-O renames each one to
-  ;; l_xa_<n>, so the name of a private leaf cannot tell its tier there. One qualifies when a DotProd leaf reaches it and no
-  ;; baseline function does. A private leaf that nothing refers to counts as baseline.
-  (def- dotprod-leaves ((lines (list str))) -> (list str)
-    (let* ((g (ref-graph lines nil)) (roots (dotprod-names g)))
-      (if (null roots) nil
-        (let ((from-dp (reached g roots nil))) (without from-dp (reached g (baseline-names g from-dp) nil))))))
+  ;; Keep DotProd shared by DotProd and I8MM fallback paths, but never grant it to code reachable from baseline.
+  (def dotprod-leaves ((lines (list str))) -> (list str)
+    (let* ((g (ref-graph lines nil)) (from-dp (reached g (dotprod-names g) nil)) (from-i8 (reached g (i8mm-names g) nil))
+           (base (reached g (baseline-names g (append from-dp from-i8)) nil)))
+      (without from-dp base)))
 
-  ;; Count the forbidden decoded instructions of one object from its objdump -dr output lines.
-  (def- count-shipped ((lines (list str)) (i8mm-unit bool) (arm bool)) -> i64
-    (count-bad lines (if arm (dotprod-leaves lines) nil) nil i8mm-unit arm 0))
+  ;; I8MM is allowed only when neither baseline nor DotProd can reach the function.
+  (def i8mm-leaves ((lines (list str))) -> (list str)
+    (let* ((g (ref-graph lines nil)) (dp (dotprod-names g)) (from-dp (reached g dp nil))
+           (from-i8 (reached g (i8mm-names g) nil)) (base (baseline-names g (append from-dp from-i8))))
+      (without from-i8 (reached g (append dp base) nil))))
 
-  ;; Count forbidden instructions, where only the functions in dotprod may use DotProd. in-dp is true inside one of them.
-  (def- count-bad ((lines (list str)) (dotprod (list str)) (in-dp bool) (i8mm-unit bool) (arm bool) (n i64)) -> i64
+  ;; Count the forbidden decoded instructions independently of the object's filename.
+  (def- count-shipped ((lines (list str)) (arm bool)) -> i64
+    (count-bad lines (if arm (dotprod-leaves lines) nil) (if arm (i8mm-leaves lines) nil) nil nil arm 0))
+
+  ;; Each function has its own feature contract, even when all tiers share one shipping object.
+  (def- count-bad ((lines (list str)) (dotprod (list str)) (i8mm (list str)) (in-dp bool) (in-i8 bool) (arm bool) (n i64)) -> i64
     (if (null lines) n
       (let ((fn (header-name (car lines))))
         (cond
-          ((not (equal fn "")) (count-bad (cdr lines) dotprod (ka/has-word dotprod fn) i8mm-unit arm n))
-          (t (count-bad (cdr lines) dotprod in-dp i8mm-unit arm (if (shipped-bad-p (car lines) in-dp i8mm-unit arm) (fx+ n 1) n)))))))
+          ((not (equal fn "")) (count-bad (cdr lines) dotprod i8mm (ka/has-word dotprod fn) (ka/has-word i8mm fn) arm n))
+          (t (count-bad (cdr lines) dotprod i8mm in-dp in-i8 arm (if (shipped-bad-p (car lines) in-dp in-i8 arm) (fx+ n 1) n)))))))
 
   ;; The member names of an archive (ar t), sorted, or nil when ar fails.
   (def- archive-members ((ar str) (lib str)) -> (? (list str)) (!io !exec)
@@ -265,7 +278,7 @@
         (if (not (fx= (at r 0) 0))
           (cons acc (cat "objdump failed on " (cat (car objs) (cat ": " (at r 2)))))
           (scan-objs od dir (cdr objs) arm
-                     (fx+ acc (count-shipped (s/split-lines (at r 1)) (s/contains (car objs) "i8mm") arm)))))))
+                     (fx+ acc (count-shipped (s/split-lines (at r 1)) arm)))))))
 
   ;; The decoded scan on one line of each objdump layout (GNU: address, bytes and mnemonic in separate tab fields;
   ;; LLVM: address and bytes in one field), so a layout change cannot empty the scan. Returns the failure count.
@@ -346,7 +359,7 @@
              (obj (cat src ".o"))
              (b (sh/exec-cmd (list cl "--target=aarch64-linux-gnu" (at c 1) "-O2" "-nostdlibinc" "-c" src "-o" obj) ""))
              (r (if (fx= (at b 0) 0) (sh/exec-cmd (list od "-dr" obj) "") b))
-             (n (if (fx= (at r 0) 0) (count-shipped (s/split-lines (at r 1)) nil t) 0))
+             (n (if (fx= (at r 0) 0) (count-shipped (s/split-lines (at r 1)) t) 0))
              (ok (fx> n 0)))
         (if ok
           (print (cat "[PASS] decoded-scan canary: " (cat (at c 0) " is flagged")))

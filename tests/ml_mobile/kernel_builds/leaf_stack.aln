@@ -1,0 +1,235 @@
+;;; Independent stack witness over the decoded shipping AArch64 scalar/NEON/DotProd/I8MM object.
+(module kernel_builds.leaf_stack
+  (export audit)
+  (import sh :as sh)
+  (import str :as s)
+  (import kernel_builds.objects :as obj)
+
+  ;; A function owns a contiguous group of instructions. Text relocation targets override printed branch operands.
+  (struct Listing (entry (map str i64)) (owner (map i64 str)) (insns (map i64 str)) (relocs (map i64 str)))
+  (struct Node (pc i64) (sp i64) (fp i64))
+
+  ;; Parse the bounded hexadecimal addresses printed by LLVM; -1 is not an address.
+  (def- hex ((x str) (i i64) (a i64)) -> i64
+    (if (= i (len x)) (if (> i 0) a -1)
+      (let ((d (string-find "0123456789abcdef" (sub x i (+ i 1)) 0)))
+        (if (or (< d 0) (> a 268435455)) -1 (hex x (+ i 1) (+ (* a 16) d))))))
+
+  ;; The address field of an instruction, relocation or function header.
+  (def- address ((x str)) -> i64
+    (let ((hi (s/index-of x ":")))
+      (hex (if (< hi 0) x (sub x 0 hi)) 0 0)))
+
+  ;; Decode exact PC ownership and the optional branch relocation at that PC.
+  (def- listing ((ls (list str)) (fn str) (a Listing)) -> Listing
+    (if (null ls) a
+      (let* ((l (s/trim (car ls))) (ws (s/split-ws l)) (p (if (pairp ws) (address (car ws)) -1))
+             (lo (s/index-of l "<")) (entry (and (>= p 0) (>= lo 0) (s/ends-with l ">:")))
+             (e (listing-entry a)) (o (listing-owner a)) (is (listing-insns a)) (rs (listing-relocs a)))
+        (cond
+          (entry (let ((f (sub l (+ lo 1) (- (len l) 2))))
+                   (listing (cdr ls) f (make-listing (put e f p) o is rs))))
+          ((and (>= p 0) (member (nth 1 ws) (list "ARM64_RELOC_BRANCH26" "R_AARCH64_CALL26" "R_AARCH64_JUMP26")))
+           (listing (cdr ls) fn (make-listing e o is (put rs p (nth 2 ws)))))
+          ((and (>= p 0) (not (equal fn "")))
+           (let ((text (obj/decode-insn (car ls))))
+             (listing (cdr ls) fn (if (equal text "") a (make-listing e (put o p fn) (put is p text) rs)))))
+          (t (listing (cdr ls) fn a))))))
+
+  ;; A signed displacement must be an immediate and fit this compiler's narrow stack model.
+  (def- disp ((x str)) -> (? i64)
+    (if (not (s/starts-with x "#")) nil
+      (let* ((neg (s/starts-with x "#-")) (u (sub x (if neg 2 1) (len x)))
+             (n (if (s/starts-with u "0x") (hex (sub u 2 (len u)) 0 0) (s/parse-uint u))))
+        (and (fixnump n) (>= n 0) (<= n 4095) (if neg (- 0 n) n)))))
+
+  ;; Parse pre/post-indexed SP writes before considering ordinary destination operands.
+  ;; Zero means no writeback; nil means a writeback we do not know how to bound.
+  (def- writeback ((m str) (ops (list str)) (text str)) -> (? i64)
+    (let* ((pre (s/contains text "]!")) (post (s/contains text "],"))
+           (last (car (reverse ops))) (base (if (>= (len ops) 2) (nth (- (len ops) 2) ops) "")))
+      (cond
+        ((not (and (s/contains text "[sp") (or pre post))) 0)
+        ((not (member m (list "stp" "ldp" "str" "ldr" "strb" "ldrb" "strh" "ldrh" "ldrsw"))) nil)
+        ((and pre (not post) (equal base "[sp") (s/ends-with last "]!")) (disp (sub last 0 (- (len last) 2))))
+        ((and post (not pre) (equal base "[sp]")) (disp last))
+        (t nil))))
+
+  ;; A negative offset without pre-index writeback touches storage below the current SP.
+  (def- red-zone-p ((text str)) -> bool
+    (and (s/contains text "[sp, #-") (not (s/contains text "]!"))))
+
+  ;; For explicit SP destinations accept only immediate arithmetic or restoration from a known FP anchor.
+  (def- sp-next ((m str) (ops (list str)) (sp i64) (fp i64) (wb i64)) -> (? i64)
+    (cond
+      ((or (equal (car ops) "wsp") (equal m "msr")) nil)
+      ((not (equal (car ops) "sp")) (- sp wb))
+      ((not (= wb 0)) nil)
+      ((and (equal m "mov") (equal (cdr ops) (list "x29")) (>= fp 0)) fp)
+      ((and (member m (list "add" "sub")) (equal (nth 1 ops) "sp"))
+       (let* ((n (disp (or (nth 2 ops) "")))
+              (mult (cond ((= (len ops) 3) 1) ((and (= (len ops) 4) (equal (nth 3 ops) "lsl #12")) 4096) (t 0))))
+         (and (fixnump n) (>= n 0) (> mult 0) (+ sp (* (if (equal m "add") -1 1) n mult)))))
+      (t nil)))
+
+  ;; Recognize the frame-pointer setup; invalidate an overwritten anchor including paired loads.
+  (def- fp-next ((m str) (ops (list str)) (text str) (sp i64) (fp i64)) -> i64
+    (cond ((and (equal m "mov") (equal ops (list "x29" "sp"))) sp)
+          ((or (member (car ops) (list "x29" "w29"))
+               (and (member m (list "ldp" "ldnp" "ldpsw" "ldxp" "ldaxp")) (member (nth 1 ops) (list "x29" "w29")))
+               (and (or (s/contains text "[x29,") (s/contains text "[x29]"))
+                    (or (s/contains text "]!") (s/contains text "],")))) -1)
+          (t fp)))
+
+  ;; A direct branch either has a relocation or prints the exact destination PC as its final operand.
+  (def- destination ((a Listing) (p i64) (text str)) -> i64
+    (let* ((rel (get-or (listing-relocs a) p ""))
+           (raw (car (s/split-str text " <")))
+           (operand (car (reverse (s/split-ws raw)))))
+      (cond
+        ((not (equal rel "")) (get-or (listing-entry a) rel -1))
+        ((s/starts-with operand "0x") (hex (sub operand 2 (len operand)) 0 0))
+        (t -1))))
+
+  ;; Normalize the bounded comma-separated operand list.
+  (def- trim-ops ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (s/trim (car xs)) (trim-ops (cdr xs)))))
+
+  ;; Check one function's CFG at each reachable instruction. If SP/FP states disagree at a join,
+  ;; the graph has no witness (including accumulating backedges). Returned bytes are the local peak.
+  (def- walk ((a Listing) (fn str) (work (list Node)) (seen (map i64 (pair i64 i64)))
+              (peak i64) (edges (map str bool))) -> (pair i64 (map str bool))
+    (if (null work) (cons peak edges)
+      (let* ((n (car work)) (p (node-pc n)) (sp (node-sp n)) (fp (node-fp n))
+             (state (cons sp fp)) (old (get-or seen p nil)) (xs (cdr work)))
+        (cond ((not (equal (get-or (listing-owner a) p "") fn)) (cons -1 edges))
+              (old (if (equal old state) (walk a fn xs seen peak edges) (cons -1 edges)))
+              (t (let* ((text (get (listing-insns a) p)) (m (car (s/split-ws text)))
+                        (ops (trim-ops (s/split-char (s/trim (sub text (len m) (len text))) ",")))
+                        (wb (writeback m ops text)) (next (and (fixnump wb) (sp-next m ops sp fp wb))))
+                   (if (or (red-zone-p text) (not (fixnump next)) (< next 0) (> next 6144)) (cons -1 edges)
+                     (route a fn p m text next (fp-next m ops text sp fp) xs (put seen p state)
+                            (if (> next peak) next peak) edges))))))))
+
+  ;; Overcharge direct calls by combining any callee with the local peak. Reject indirect and opaque exits;
+  ;; ordinary branches may not jump into the middle of a different function or fall through a symbol boundary.
+  (def- route ((a Listing) (fn str) (p i64) (m str) (text str) (sp i64) (fp i64) (xs (list Node))
+               (seen (map i64 (pair i64 i64))) (peak i64) (edges (map str bool))) -> (pair i64 (map str bool))
+    (let ((fall (cons (make-node (+ p 4) sp fp) xs)))
+      (cond
+        ((equal m "brk") (walk a fn xs seen peak edges))
+        ((equal m "ret") (if (and (= sp 0) (equal text "ret")) (walk a fn xs seen peak edges) (cons -1 edges)))
+        ((or (s/starts-with m "br") (s/starts-with m "bl") (s/starts-with m "ret")
+             (s/starts-with m "eret") (s/starts-with m "bc.") (member m (list "svc" "hvc" "smc" "<unknown>")))
+         (if (equal m "bl") (direct a fn p text sp fp fall seen peak edges t) (cons -1 edges)))
+        ((equal m "b") (direct a fn p text sp fp xs seen peak edges nil))
+        ((or (s/starts-with m "b.") (member m (list "cbz" "cbnz" "tbz" "tbnz")))
+         (let ((d (destination a p text)))
+           (cond ((equal (get-or (listing-owner a) d "") fn)
+                  (walk a fn (cons (make-node d sp fp) fall) seen peak edges))
+                 ((trap-p a d) (walk a fn fall seen peak edges))
+                 (t (cons -1 edges)))))
+        ((has (listing-relocs a) p) (cons -1 edges))
+        (t (walk a fn fall seen peak edges)))))
+
+  ;; The ELF backend shares a stack-neutral, nonreturning trap across functions. Validate its actual opcode.
+  (def- trap-p ((a Listing) (d i64)) -> bool
+    (and (= d (get-or (listing-entry a) "rt_prim_oob" -2))
+         (equal (get-or (listing-insns a) d "") "brk #0x1")))
+
+  ;; Keep local branches in the CFG; calls and sibling exits become transitive stack edges.
+  (def- direct ((a Listing) (fn str) (p i64) (text str) (sp i64) (fp i64) (xs (list Node))
+                (seen (map i64 (pair i64 i64))) (peak i64) (edges (map str bool)) (call bool)) -> (pair i64 (map str bool))
+    (let* ((d (destination a p text)) (to (get-or (listing-owner a) d "")))
+      (cond ((equal to "") (cons -1 edges))
+            ((equal fn to) (if call (cons -1 edges) (walk a fn (cons (make-node d sp fp) xs) seen peak edges)))
+            ((and (not call) (trap-p a d)) (walk a fn xs seen peak edges))
+            ((and (= d (get (listing-entry a) to)) (or call (= sp 0)))
+             (walk a fn xs seen peak (put edges to t)))
+            (t (cons -1 edges)))))
+
+  ;; A transitive depth takes every direct call into account; recursion and failed local witnesses are rejected.
+  (def- chain ((g (map str (pair i64 (map str bool)))) (roots (list str)) (path (list str)) (best i64)) -> i64
+    (if (null roots)
+      best
+      (let* ((f (car roots))
+             (v (get-or g f nil)))
+        (if (or (null v) (< (car v) 0) (member f path))
+          -1
+          (let* ((below (chain g (map-keys (cdr v)) (cons f path) 0))
+                 (here (+ (car v) below)))
+            (if (< below 0) -1 (chain g (cdr roots) path (if (> here best) here best))))))))
+
+  ;; On the already validated DAG, measure the maximum prefix and full depth of paths reaching DotProd.
+  ;; A zero total is the identity for branches with no fallback. As in chain, charge each local frame at its peak.
+  (def- fallback ((g (map str (pair i64 (map str bool)))) (dp (list str)) (roots (list str)) (prefix i64)
+                  (best (pair i64 i64))) -> (pair i64 i64)
+    (if (null roots) best
+      (let* ((fn (car roots)) (node (get g fn))
+             (here (if (member fn dp)
+                     (cons prefix (+ prefix (chain g (list fn) nil 0)))
+                     (fallback g dp (map-keys (cdr node)) (+ prefix (car node)) (cons 0 0)))))
+        (fallback g dp (cdr roots) prefix
+                  (cons (if (> (car here) (car best)) (car here) (car best))
+                        (if (> (cdr here) (cdr best)) (cdr here) (cdr best)))))))
+
+  ;; Use the defined public text inventory, including every lower-tier, quantizer and FP entry.
+  (def- exports ((ls (list str)) (p str) (out (list str))) -> (list str)
+    (if (null ls) out
+      (let* ((ws (s/split-ws (car ls))) (name (car (reverse ws))))
+        (exports (cdr ls) p
+          (if (and (equal (nth 1 ws) "g") (equal (nth 2 ws) "F")
+                   (member (nth 3 ws) (list ".text" "__TEXT,__text")) (s/starts-with name p)) (cons name out) out)))))
+
+  ;; Split the exported inventory without treating private I8MM helpers as ABI roots.
+  (def- roots ((xs (list str)) (high bool)) -> (list str)
+    (cond ((null xs) nil)
+          ((equal (if (s/ends-with (car xs) "_i8mm") t nil) high) (cons (car xs) (roots (cdr xs) high)))
+          (t (roots (cdr xs) high))))
+
+  ;; Count only zero-frame I8MM-exclusive functions (including helpers), not the baseline or DotProd fallback.
+  (def- frameless ((g (map str (pair i64 (map str bool)))) (xs (list str))) -> i64
+    (if (null xs) 0
+      (+ (if (= (car (get g (car xs))) 0) 1 0) (frameless g (cdr xs)))))
+
+  ;; Pin the accepted writeback forms and reject register adjustments, unknown writeback and unproven FP writes.
+  (def- canaries () -> bool
+    (and (= (writeback "stp" (list "x29" "x30" "[sp" "#-16]!") "[sp, #-16]!") -16)
+         (= (writeback "str" (list "x0" "[sp]" "#-8") "[sp], #-8") -8)
+         (= (writeback "ldp" (list "x29" "x30" "[sp]" "#16") "[sp], #16") 16)
+         (null (writeback "st2" (list "{v0" "v1}" "[sp]" "x9") "[sp], x9"))
+         (null (writeback "str" (list "x0" "[sp" "x9]!") "[sp, x9]!"))
+         (= (sp-next "sub" (list "sp" "sp" "#1" "lsl #12") 0 -1 0) 4096)
+         (= (sp-next "add" (list "sp" "sp" "#0x10") 16 -1 0) 0)
+         (= (sp-next "mov" (list "sp" "x29") 768 16 0) 16)
+         (null (sp-next "mov" (list "sp" "x29") 768 -1 0))
+         (null (sp-next "mov" (list "wsp" "w0") 16 -1 0))
+         (null (sp-next "msr" (list "SPSel" "#1") 16 -1 0))
+         (red-zone-p "stur x0, [sp, #-0x10]")
+         (not (red-zone-p "stp x29, x30, [sp, #-16]!"))
+         (not (red-zone-p "str x0, [sp], #-16"))
+         (= (fp-next "ldnp" (list "x0" "x29" "[sp]" ) "ldnp x0, x29, [sp]" 16 16) -1)
+         (= (fp-next "str" (list "x1" "[x29]" "#16") "str x1, [x29], #16" 16 16) -1)
+         (null (sp-next "add" (list "sp" "x0" "#16") 16 -1 0))
+         (null (sp-next "sub" (list "sp" "sp" "x0") 0 -1 0))))
+
+  ;; Gate final object stack independently of the compiler certificate. Both the symbol and decode tools must succeed.
+  (def audit ((od str) (path str) (target str) (ls (list str))) -> i64 (!io !exec)
+    (let* ((r (sh/exec-cmd (list od "-t" path) ""))
+           (all (if (= (at r 0) 0) (exports (s/split-lines (at r 1)) (if (s/contains target "apple") "_ampk_" "ampk_") nil) nil))
+           (hi (roots all t)) (lo (roots all nil))
+           (a (listing ls "" (make-listing (map) (map) (map) (map))))
+           (g (map-fold (lambda (acc fn pc) (put acc fn (walk a fn (list (make-node pc 0 -1)) (map) 0 (map))))
+                        (map) (listing-entry a)))
+           (h (chain g hi nil 0)) (l (chain g lo nil 0))
+           (fb (if (> h 0) (fallback g (obj/dotprod-leaves ls) hi 0 (cons 0 0)) (cons 0 0)))
+           (detail (cat "; fallback prefix " (str (car fb)) " B, full " (str (cdr fb)) " B"))
+           ;; Match the fallback charges used by bench/verify/ml_mobile/native_bounds.aln.
+           (ok (and (canaries) (= (len hi) 5) (= (len lo) 53) (> l 0) (<= l 768) (> h 0) (<= h 6144)
+                    (> (cdr fb) 0) (<= (car fb) 384) (<= (cdr fb) (+ 384 768)))))
+      (if ok
+        (print (cat "[PASS] Typed stack " target ": lower " (str l) " B (" (str (len lo)) " entries), I8MM " (str h)
+                    " B (" (str (frameless g (obj/i8mm-leaves ls))) " exclusive frameless functions)" detail))
+        (print-err (cat "[FAIL] Typed stack " target ": lower " (str l) " B (" (str (len lo)) " entries), I8MM "
+                        (str h) " B (" (str (len hi)) " entries)" detail " " (at r 2))))
+      (if ok 0 1))))

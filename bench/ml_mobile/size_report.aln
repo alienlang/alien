@@ -325,7 +325,7 @@
 (def- a64-components () -> (list (pair str (list (list str))))
   (list
     (cons "text-kernels"
-          (list (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")))
+          nil)
     (cons "attn-norms-ops" nil)
     (cons "core-validators-state"
           (list (list (run-core) "" "")))
@@ -1289,7 +1289,7 @@
 
 ;; The C units and the runtime core linked into Apple & Android profiles (speech/vision differ by leaves and the core).
 (def- shipping-c-units () -> (list (list str))
-  (list (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
+  (list
         (list (run-core) "" "")))
 
 ;; Parse Apple `size -m` output: sum all `Section ...: <bytes>` values; returns bytes or -1.

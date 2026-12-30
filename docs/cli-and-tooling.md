@@ -1459,8 +1459,10 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     on 154 transitions, three traces and 53 boundaries. The native probe checks Whisper, BPE and sampling,
     including byte-boundary suppression and heap ties. The self-test requires 28 native kills, one re-extracted
     sampler limit kill and a clean replay.
-  - On Linux x86-64 and AArch64, Clang and `ld.lld` enable byte-exact KV writes, measured I8MM stack
-    bounds and native control replay without GNU `ld`. Set `MLM_CLANG` and `LLD` or use Clang as `CC`.
+  - On Linux x86-64 and AArch64, Clang and `ld.lld` enable byte-exact KV writes and native control replay
+    without GNU `ld`. The native bounds replay checks the Plan theorem with compiler-certified stack caps and
+    a fallback charge backed by the decoded-object audit in the kernel build suite. Set `MLM_CLANG` and `LLD`
+    or use Clang as `CC`.
     The checker searches `PATH` for unversioned tools and numbered drivers such as `clang-18` and `ld.lld-18`.
     Missing tools cause `[SKIP]` and `[PASS-WITH-SKIPS]` locally. To require the live checks as in
     `lean-verify` CI, run `make verify-ml-mobile MLM_REQUIRE_NATIVE=1` or pass `--require-native`

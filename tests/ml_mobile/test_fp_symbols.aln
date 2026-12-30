@@ -165,17 +165,26 @@
         (and (if calls (call-reloc-ok (car lines) kind imports task) (cpu-reloc-ok (car lines) kind imports))
              (relocs-ok-loop (cdr lines) kind imports calls task))))
 
-  ;; A tier record is 22 eight-byte slots. These are the offsets of its relocations: scalar first, then on AArch64 the
-  ;; NEON and DotProd records of the same object. Scalar and NEON have four null slots, DotProd one.
+  ;; A tier record is 22 eight-byte slots. These are the offsets of its relocations, in the order llvm-objdump
+  ;; prints them: scalar first on ELF, then NEON, DotProd and I8MM on AArch64, while Mach-O prints its records in
+  ;; descending offset order with 192 bytes per table. Scalar and NEON have four null slots, DotProd one, I8MM none.
   (def- scalar-table-slots ((kind str)) -> (list str)
-    (append
-      (s/split-ws "000 008 010 018 028 030 038 040 048 050 060 068 070 078 080 088 090 0a8")
-      (if (equal kind "elf-x64") nil
-        (s/split-ws (cat "0b0 0b8 0c0 0c8 0d8 0e0 0e8 0f0 0f8 100 110 118 120 128 130 138 140 158 "
-                         "160 168 170 178 180 188 190 198 1a0 1a8 1b0 1c0 1c8 1d0 1d8 1e0 1e8 1f0 1f8 200 208")))))
+    (cond
+      ((equal kind "macho")
+       (s/split-ws (cat "2e8 2e0 2d8 2d0 2c8 2c0 2b8 2b0 2a8 2a0 298 290 288 280 278 270 268 260 258 250 248 240 "
+                        "228 220 218 210 208 200 1f8 1f0 1e8 1e0 1d0 1c8 1c0 1b8 1b0 1a8 1a0 198 190 188 180 "
+                        "168 150 148 140 138 130 128 120 110 108 100 0f8 0f0 0e8 0d8 0d0 0c8 0c0 "
+                        "0a8 090 088 080 078 070 068 060 050 048 040 038 030 028 018 010 008 000")))
+      ((equal kind "elf-x64") (s/split-ws "000 008 010 018 028 030 038 040 048 050 060 068 070 078 080 088 090 0a8"))
+      (t (s/split-ws (cat "000 008 010 018 028 030 038 040 048 050 060 068 070 078 080 088 090 0a8 "
+                          "0b0 0b8 0c0 0c8 0d8 0e0 0e8 0f0 0f8 100 110 118 120 128 130 138 140 158 "
+                          "160 168 170 178 180 188 190 198 1a0 1a8 1b0 1c0 1c8 1d0 1d8 1e0 1e8 1f0 1f8 200 208 "
+                          "210 218 220 228 230 238 240 248 250 258 260 268 270 278 280 288 290 298 2a0 2a8 2b0 2b8")))))
 
   ;; The first slot of each record is its name.
-  (def- name-slot-p ((slot str)) -> bool (not (null (member slot (list "000" "0b0" "160")))))
+  (def- name-slot-p ((kind str) (slot str)) -> bool
+    (not (null (member slot (if (equal kind "macho") (list "000" "0c0" "180" "240")
+                              (list "000" "0b0" "160" "210"))))))
 
   ;; The relocated table section of a scalar object and its absolute relocation type.
   (def- table-section ((kind str)) -> str (if (equal kind "macho") "__const" ".data.rel.ro"))
@@ -204,7 +213,7 @@
              (and (pairp slots) (fx= (len ws) 3)
                   (equal (car ws) (cat "0000000000000" (car slots)))
                   (equal (cadr ws) (table-reloc kind))
-                  (table-target-p (nth 2 ws) kind (name-slot-p (car slots)))
+                  (table-target-p (nth 2 ws) kind (name-slot-p kind (car slots)))
                   (scalar-table-relocs-ok (cdr lines) kind (cdr slots) in-table))))))))
 
   ;; The Wasm32 scalar table: 22 four-byte slots, of which these 18 relocate. The name comes first.
@@ -439,8 +448,8 @@
     (if (null slots) acc
       (table-lines kind (cdr slots)
                    (cat acc "0000000000000" (car slots) " " (table-reloc kind) " "
-                        (cond ((equal kind "macho") (if (name-slot-p (car slots)) "_canary_name" "_ampk_canary"))
-                              ((name-slot-p (car slots)) ".rodata")
+                        (cond ((equal kind "macho") (if (name-slot-p kind (car slots)) "_canary_name" "_ampk_canary"))
+                              ((name-slot-p kind (car slots)) ".rodata")
                               (t ".text+0x40"))
                         "\n"))))
 

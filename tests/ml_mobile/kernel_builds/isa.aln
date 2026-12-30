@@ -12,6 +12,8 @@
   (import mlm_test_common :only (find-clang))
   (import kernel_builds.common :only (units unit-name base-flags mk-flags fails-of skip))
   (import kernel_builds.objects :only (decode-insn ref-names scan-objs find-a64-objdump reassemblable))
+  (import kernel_builds.i8mm :as i8mm)
+  (import kernel_builds.leaf_stack :as stack)
 
   ;; The flags Sections 5.1 and 7.1 require of the Makefile, as (condition name required words).
   (def required-flags () -> (list (list any))
@@ -19,9 +21,7 @@
         "-Werror"))
           (list "" "MLM_COLD_FLAGS" (list "-Oz"))
           (list "aarch64" "MLM_ISA" (list "-march=armv8-a" "-mno-outline-atomics"))
-          (list "aarch64" "MLM_ISA_I8MM" (list "-march=armv8.2-a+dotprod+i8mm" "-mno-outline-atomics"))
-          (list "arm64" "MLM_ISA" (list "-mcpu=generic" "-march=armv8-a"))
-          (list "arm64" "MLM_ISA_I8MM" (list "-mcpu=generic" "-march=armv8.2-a+dotprod+i8mm"))))
+          (list "arm64" "MLM_ISA" (list "-mcpu=generic" "-march=armv8-a"))))
 
   ;; True when some word is a machine flag (-march, -mcpu, -mfma and the like).
   (def- any-m-flag ((words (list str))) -> bool
@@ -139,8 +139,6 @@
   (def- unit-audit-extra ((path str) (opt str) (with-su bool)) -> (list str)
     (let ((su (if (and with-su (not (equal opt "-O0"))) (list "-fstack-usage") nil)))
       (cond
-        ((s/contains path "ampk_tier_i8mm") (append su (if (equal opt "-O0") (list "-Wcast-align") (list "-Wcast-align"
-            "-Wframe-larger-than=7600"))))
         ((s/contains path "ampk_tier_") (append su (if (equal opt "-O0") (list "-Wcast-align") (list "-Wcast-align"
             "-Wframe-larger-than=768"))))
         ((and (s/contains path "ampk_ops_text") (not (equal opt "-O0"))) (list "-Wframe-larger-than=3072"))
@@ -152,24 +150,18 @@
           (t (let ((b (byte s i))) (if (and (fx>= b 48) (fx<= b 57)) (parse-su-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- b
               48))) -1)))))
 
-  ;; Fold .su lines into (bad . (max-core . (non-core-sum . q4-0))) with fail-closed non-static detection.
-  (def- fold-su-lines ((ls (list str)) (mc i64) (nc i64) (q4 i64) (cnt i64)) -> (pair i64 (pair i64 (pair i64 i64)))
+  ;; Fold remaining C tier .su entries into (bad . total), rejecting non-static or malformed frames.
+  (def- fold-su-lines ((ls (list str)) (total i64) (cnt i64)) -> (pair i64 i64)
     (if (null ls)
-      (cons (if (fx= cnt 0) 1 0) (cons mc (cons nc q4)))
+      (cons (if (fx= cnt 0) 1 0) total)
       (let ((ln (s/trim (car ls))))
         (if (equal ln "")
-          (fold-su-lines (cdr ls) mc nc q4 cnt)
+          (fold-su-lines (cdr ls) total cnt)
           (let* ((fs (s/split-char ln "\t")) (ok3 (and (pairp fs) (pairp (cdr fs)) (pairp (cdr (cdr fs)))))
-                 (ps (if ok3 (s/split-char (car fs) ":") nil)) (fn (if (pairp ps) (car (reverse ps)) ""))
                  (sz (if ok3 (parse-su-int (s/trim (car (cdr fs))) 0 0) -1))
                  (qual (if ok3 (s/trim (car (cdr (cdr fs)))) "")))
-            (cond
-              ((or (not ok3) (fx< sz 0) (not (equal qual "static"))) (cons 1 (cons mc (cons nc q4))))
-              ((ka/has-word (list "i8mm_dot_q8_0_l2_rg_core" "i8mm_dot_q4_k_4r_core" "i8mm_dot_q6_k_4r_core") fn)
-               (fold-su-lines (cdr ls) (if (fx> sz mc) sz mc) nc q4 (fx+ cnt 1)))
-              ((equal fn "ampk_dot_q4_0_l2_a8_32_i8mm") (fold-su-lines (cdr ls) mc (fx+ nc sz) (if (fx> sz q4) sz q4) (fx+
-                  cnt 1)))
-              (t (fold-su-lines (cdr ls) mc (fx+ nc sz) q4 (fx+ cnt 1)))))))))
+            (if (or (not ok3) (fx< sz 0) (not (equal qual "static"))) (cons 1 total)
+              (fold-su-lines (cdr ls) (fx+ total sz) (fx+ cnt 1))))))))
 
   ;; The shared zero-fill leaf lives in the scalar object, whose call chains build_scalar.aln caps at 768 stack bytes
   ;; (pinned by the unit-lists check in kernel_builds/common.aln). A caller charges those bytes like any normal leaf.
@@ -182,20 +174,14 @@
           ((s/contains (car lines) "ampk_zero_f32") t)
           (t (calls-zero-leaf-p (cdr lines)))))
 
-  ;; Verify -fstack-usage .su call-chain ceiling: all-static, i8mm (max-core + non-core + shared leaf <= 8192,
-  ;; non-core <= 4096 and q4_0 <= 768), and non-i8mm tiers total <= 4096. A DotProd leaf that the i8mm tier calls uses at
-  ;; most 768 bytes, which the compiler certifies in build_scalar.aln, so that chain stays below 8192 as well.
-  (def- check-su-file ((su-path str) (is-i8mm bool) (leaf i64) (label str)) -> i64 (!io !fs-ro)
-    (let* ((r (fold-su-lines (s/split-lines (if (sh/file-p su-path) (read-file su-path) "")) 0 0 0 0))
-           (bad (car r)) (mc (car (cdr r))) (nc (car (cdr (cdr r)))) (q4 (cdr (cdr (cdr r)))) (chain (fx+ (fx+ mc nc)
-               leaf)))
+  ;; Remaining C tiers retain their conservative all-static <=4096-byte sum. Typed I8MM uses its independent
+  ;; compiler-certified <=6,144-byte chain and decoded local-edge audit, not a retired C .su exception.
+  (def- check-su-file ((su-path str) (leaf i64) (label str)) -> i64 (!io !fs-ro)
+    (let* ((r (fold-su-lines (s/split-lines (if (sh/file-p su-path) (read-file su-path) "")) 0 0))
+           (chain (fx+ (cdr r) leaf)))
       (cond
-        ((fx> bad 0) (print-err (cat "[FAIL] stack-usage " (cat label ": missing/dynamic/malformed .su entry"))) 1)
-        ((and is-i8mm (or (fx> chain 8192) (fx> nc 4096) (fx> q4 768)))
-         (print-err (cat "[FAIL] stack-usage " (cat label (cat ": i8mm chain " (cat (str chain) (cat " non-core " (cat
-             (str nc) (cat " q4_0 " (cat (str q4) (cat " leaf " (str leaf))))))))))) 1)
-        ((and (not is-i8mm) (fx> chain 4096))
-         (print-err (cat "[FAIL] stack-usage " (cat label (cat ": tier total stack " (cat (str chain) " > 4096"))))) 1)
+        ((fx> (car r) 0) (print-err (cat "[FAIL] stack-usage " label ": missing/dynamic/malformed .su entry")) 1)
+        ((fx> chain 4096) (print-err (cat "[FAIL] stack-usage " label ": tier total stack " (str chain) " > 4096")) 1)
         (t 0))))
 
   ;; Strip only the trailing C suffix; an embedded .c remains part of the filename.
@@ -221,13 +207,11 @@
                (lines (s/split-lines (read-file s-path)))
                (banned (ka/count-insns lines (ka/a64-banned)))
                (raw (ka/count-raw-in-text lines t))
-               (check-i8 (and (s/contains (car u) "ampk_tier_i8mm") (not (equal opt "-O0"))))
-               (stk-bad (ka/count-asm-stack-bad lines check-i8 (s/contains (car (cdr tgt)) "apple") 0))
+               (stk-bad (ka/count-asm-stack-bad lines (s/contains (car (cdr tgt)) "apple")))
                (su-bad (cond
                          ((equal opt "-O0") 0)
                          ((and (s/contains (car u) "ampk_tier_") (not (s/contains (car u) "wasm")))
-                          (check-su-file su-path (s/contains (car u) "i8mm")
-                                         (if (calls-zero-leaf-p lines) (zero-leaf-stack) 0) label))
+                          (check-su-file su-path (if (calls-zero-leaf-p lines) (zero-leaf-stack) 0) label))
                          (t 0)))
                (asm-bad (count-inline-asm-bad lines nil)))
           (cond
@@ -294,10 +278,12 @@
   ;; The canonical janitor removes only its own fresh directory, never the supplied scratch parent.
   (def- isa-matrix ((jobs i64) (tgts (list (pair str (list str)))) (cl str) (od str) (opts (list str)) (expected i64) (parent str))
       -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((exe (car (sys-argv)))
-           (counts (pool/run-pool "ISA" parent jobs (pool/max-deadline-ms) (pool/default-grace-ms)
-                     (lambda ((root str)) (isa-workers tgts cl od root opts expected exe)))))
-      (fx+ (car counts) (fx* (cdr counts) (tc/skip-mark)))))
+    ;; No C units remain, so no worker has a matrix to run. The typed tier scans still cover every object.
+    (if (fx= expected 0) 0
+      (let* ((exe (car (sys-argv)))
+             (counts (pool/run-pool "ISA" parent jobs (pool/max-deadline-ms) (pool/default-grace-ms)
+                       (lambda ((root str)) (isa-workers tgts cl od root opts expected exe)))))
+        (fx+ (car counts) (fx* (cdr counts) (tc/skip-mark))))))
 
   ;; Positive canaries: DotProd and LSE code must fail baseline reassembly, I8MM smmla must fail DotProd-only
   ;; reassembly, and -ffp-contract=fast output must show fused instructions to the scan. Returns failures.
@@ -529,7 +515,7 @@
                             " levels: baseline ARMv8-A only, no fused multiply-add")))))))
             nil)
           (tc/add-results boundaries (tc/add-results (neon-object-boundaries cl dir)
-            (tc/add-results (ka/stack-call-canary) (tc/add-results fails gcc-fails))))))))
+            (tc/add-results fails gcc-fails)))))))
 
   ;; Scan one compiler's x86-64-v3 output of every unit for fused multiply-adds; returns the failure count.
   (def- x64-units ((cc str) (us (list (pair str str))) (opt str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -612,8 +598,8 @@
                (units-scan (isa-matrix jobs (if macho-ok tgts (list (car tgts) (cadr tgts))) cl od opts (fx* (len (units)) (len opts)) dir))
                (scan (tc/add-results units-scan
                        (tc/add-results (dotprod-canary cl od macho-ok dir)
-                                       (typed-tier-scans od (append (list "aarch64-none" "aarch64-linux") (if macho-ok
-                                         (list "aarch64-apple-darwin" "aarch64-apple-ios") nil)) dir))))
+                                       (typed-tier-scans od (append (list "aarch64-linux" "aarch64-linux-android") (if macho-ok
+                                         (list "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim") nil)) dir))))
                (fails (if macho-ok scan
                         (tc/add-results scan
                           (tc/add-results
@@ -644,17 +630,14 @@
              (r (if (fx= built 0) (scan-objs od sub-dir (cross-obj-names (units)) t 0) (cons 0
                  "a unit failed to compile")))
              (bad (or (not (equal (cdr r) "")) (fx> (car r) 0)))
-             (allow (if (fx= built 0) (allowlist-units cl od tgt sub-dir (units)) (cons 0 0)))
-             (i8 (if (and (fx= built 0) (not (s/contains (car (cdr tgt)) "apple")))
-                   (i8mm-uses-smmla od (cat sub-dir "/ampk_tier_i8mm.c.o"))
-                   0)))
+             (allow (if (fx= built 0) (allowlist-units cl od tgt sub-dir (units)) (cons 0 0))))
         (if bad
           (print-err (cat "[FAIL] decoded scan of the AArch64 objects " (cat (car tgt) (cat " " (cat (car opts) (cat ": "
               (if (equal (cdr r) "")
                           (cat (str (car r)) " forbidden instructions") (cdr r))))))))
           nil)
         (let ((rest (cross-scan-opts cl od tgt (cdr opts) dir)))
-          (cons (fx+ (car allow) (car rest)) (tc/add-results (fx+ (if bad 1 0) (fx+ (cdr allow) i8)) (cdr rest)))))))
+          (cons (fx+ (car allow) (car rest)) (tc/add-results (fx+ (if bad 1 0) (cdr allow)) (cdr rest)))))))
 
   ;; The allowlist check of decoded objects: each unit's disassembly, reassembled with exactly baseline ARMv8-A plus
   ;; the unit's features, must assemble (an optional instruction such as crc32b fails, whatever its mnemonic).
@@ -720,28 +703,35 @@
   ;; Both tiers are leaves of one object, which may hold SDOT because of the DotProd ones. Its forbidden instructions are
   ;; those of a baseline unit outside a DotProd leaf. Each DotProd dot reaches sdot, and each NEON one reaches smull and
   ;; is unable to reach sdot. Returns the failure count.
-  (def- typed-tier-scan ((od str) (target str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (def- typed-tier-scan ((od str) (target str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((name (cat "ampk_scalar_" target ".o")) (obj (cat dir "/" name))
            (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" target obj) ""))
            (r (if (fx= (at b 0) 0) (scan-objs od dir (list name) t 0) (cons 0 (cat (at b 1) (at b 2))))))
       (if (or (fx> (car r) 0) (not (equal (cdr r) "")))
         (progn (print-err (cat "[FAIL] decoded scan of the NEON and DotProd leaves for " target ": "
                                (if (equal (cdr r) "") (cat (str (car r)) " forbidden instructions") (cdr r)))) 1)
-        (let* ((ls (s/split-lines (at (sh/exec-cmd (list od "-dr" obj) "") 1)))
+        (let* ((dec (sh/exec-cmd (list od "-dr" "--triple=aarch64-linux-gnu" obj) ""))
+               (ls (if (= (at dec 0) 0) (s/split-lines (at dec 1)) nil))
                (dots (with-prefix (if (s/contains target "apple") "_" "") (tier-dots)))
                (neon (with-suffix dots "neon"))
                (dp (with-suffix (append dots (with-prefix (if (s/contains target "apple") "_" "")
                      (list "ampk_dot_q8_0_4r_a8_32_" "ampk_dot_q4_k_4r_a8_256_" "ampk_dot_q6_k_4r_a8_256_"))) "dotprod"))
                (leaks (mnem-reach-dfs ls neon nil "sdot"))
-               (fails (fx+ (fx+ (check-fn-mnem ls dp "sdot" "DotProd") (check-fn-mnem ls neon "smull" "NEON")) (if (fx> leaks 0) 1 0))))
+               (i8 (with-prefix (if (s/contains target "apple") "_" "")
+                     (list "ampk_dot_q8_0_l2_a8_32_i8mm" "ampk_dot_q8_0_l2_rg_a8_32_i8mm"
+                           "ampk_dot_q4_0_l2_a8_32_i8mm" "ampk_dot_q4_k_4r_a8_256_i8mm" "ampk_dot_q6_k_4r_a8_256_i8mm")))
+               (fails (+ (check-fn-mnem ls dp "sdot" "DotProd") (check-fn-mnem ls neon "smull" "NEON")
+                         (check-fn-mnem ls i8 "smmla" "I8MM") (if (> leaks 0) 1 0)
+                         (i8mm/feature-reassembly (or (tc/find-clang) "clang") ls dir (cat "scalar-" target))
+                         (stack/audit od obj target ls))))
           (if (fx> leaks 0) (print-err (cat "[FAIL] a NEON entry point reaches sdot for " target)) nil)
           (if (fx= fails 0)
             (print (cat "[PASS] decoded scan of the NEON and DotProd leaves for " target ": 0 forbidden instructions, "
-                        (str (len dp)) " DotProd entry points reach sdot and " (str (len neon)) " NEON ones cannot")) nil)
+                        (str (len dp)) " DotProd entry points reach sdot, " (str (len neon)) " NEON ones cannot, and 5 I8MM entry points reach smmla")) nil)
           fails))))
 
   ;; The scan of the NEON and DotProd leaves for each target. Returns the failure count.
-  (def- typed-tier-scans ((od str) (targets (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+  (def- typed-tier-scans ((od str) (targets (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (if (null targets) 0
       (let ((here (typed-tier-scan od (car targets) dir)))
         (tc/add-results here (typed-tier-scans od (cdr targets) dir)))))
@@ -794,13 +784,6 @@
         (print (cat "[PASS] DotProd canary (" (string-join triples ", ") "): a DotProd leaf and its private helpers pass, and sdot in "
                     (str (len (dotprod-faults))) " kinds of baseline code is flagged")) nil)
       fails))
-
-  ;; Each I8MM Layout-2 and 4-row Q4_K/Q6_K prefill entry point reaches smmla; returns the failure count.
-  (def- i8mm-uses-smmla ((od str) (obj str)) -> i64 (!io !exec)
-    (let* ((ls (s/split-lines (at (sh/exec-cmd (list od "-dr" obj) "") 1)))
-           (fns (list "ampk_dot_q8_0_l2_a8_32_i8mm" "ampk_dot_q8_0_l2_rg_a8_32_i8mm"
-                      "ampk_dot_q4_0_l2_a8_32_i8mm" "ampk_dot_q4_k_4r_a8_256_i8mm" "ampk_dot_q6_k_4r_a8_256_i8mm")))
-      (check-fn-mnem ls fns "smmla" "I8MM")))
 
   ;; Verify every function in fns reaches at least one instruction of mnemonic mnem.
   (def- check-fn-mnem ((ls (list str)) (fns (list str)) (mnem str) (tag str)) -> i64 !io

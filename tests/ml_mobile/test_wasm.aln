@@ -456,19 +456,8 @@
       (progn (print-err (cat "[FAIL] wasm single memory.grow audit: simd=" (str c1)
                              " relaxed=" (str c2) " wasi=" (str c3))) 1))))
 
-;; Compile the fresh I8MM oracle unit with its original ISA flags.
-;; Result binding and nonempty object checks are shared with the shipping compiler pool.
-(def- oracle-specs ((cl str) (dir str) (srcs (list str)) (idx i64)) -> (list (vec any)) (!fs !fs-ro !exec)
-  (if (null srcs) nil
-    (let* ((src (car srcs)) (out-dir (cat dir "/oracle-" (str idx)))
-           (_ (sh/mkdir-p out-dir)) (out (cat out-dir "/unit.o"))
-           (isa (if (fx= idx 0) (tc/host-isa-feat "i8mm") (tc/host-isa nil)))
-           (argv (cons cl (append (tc/prod-flags) isa (list "-O2" "-c" src "-o" out)))))
-      (cons (vec out argv (list (cons "TMPDIR" out-dir)) nil 900)
-            (oracle-specs cl dir (cdr srcs) (fx+ idx 1))))))
-
-;; Build the Alien oracle first, so an Alien compiler failure can never be an optional C-tool skip. The I8MM tier that it
-;; calls then compiles on the pool, with the compiler in CC and its original flags.
+;; Build the Alien oracle first, so an Alien compiler failure can never be an optional C-tool skip. Its scalar
+;; object holds every native tier, I8MM included, so the hosted link adds no C unit.
 (def- compute-native-hash ((dir str) (llama-p str) (jobs i64)) -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
   (let* ((obj (cat dir "/native_oracle.o")) (bin (cat dir "/native_oracle"))
          (target (tc/host-alien-target))
@@ -479,14 +468,11 @@
       (let ((cc (tc/host-cc dir)))
         (if (null cc) (cons nil "no native C linker")
           (let* ((c0 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") target dir))
-                 (specs (oracle-specs cc dir (list "ext/ml_mobile/ampk_tier_i8mm.c") 0))
-                 (objects (if (fx= (at c0 0) 0)
-                            (compiled-objects specs (sh/run-parallel jobs specs) nil) (cons nil c0)))
-                 (c (if (null (cdr objects))
+                 (c (if (fx= (at c0 0) 0)
                       (sh/exec-cmd (cons cc (append (tc/prod-flags) (tc/host-isa nil)
                            (list "-O2" obj) (tc/open-native-objs dir)
-                           (cdr (car objects)) (list (car (car objects)) "-pthread" "-lm" "-o" bin))) "")
-                      (or (cdr objects) (vec 1 "" "missing oracle compiler result"))))
+                           (list "-pthread" "-lm" "-o" bin))) "")
+                      c0))
                  (r (if (fx= (at c 0) 0) (sh/exec-cmd (list bin llama-p) "") c)))
             (if (fx= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat (at r 1) (at r 2))))))))))
 

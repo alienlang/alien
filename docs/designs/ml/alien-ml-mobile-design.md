@@ -10,7 +10,7 @@ Sections 0-14, then [Appendix A. Byte Layouts](#appendix-a-byte-layouts), [Appen
 
 ## 0. Decision Summary
 
-- **D1-D2:** pure Alien AOT packer (`lib/ml_mobile/`) turns GGUF, `ggml`, and `.safetensors` into one data-only `AMPK` package (zero code or shaders; executor-owned op enums and bounded immediates), validated and run by a small C11 + Typed Alien-S executor (`ext/ml_mobile/`).
+- **D1-D2:** pure Alien AOT packer (`lib/ml_mobile/`) turns GGUF, `ggml`, and `.safetensors` into one data-only `AMPK` package (zero code or shaders; executor-owned op enums and bounded immediates), validated and run by a small Typed Alien-S executor (`ext/ml_mobile/`).
 - **D3:** explicit ISA tiers (scalar, NEON, NEON+DotProd `sdot`, NEON+I8MM `smmla`, Wasm32 SIMD128, Wasm32 relaxed SIMD), bit-identical across all CPU tiers (Section 5).
 - **D4-D5:** pre-allocation admission and bounded memory (Section 7): owned executor allocations enforced exactly; platform overhead and Metal framework allocations measured and reported separately.
 - **D6-D8:** GGUF-compatible weights with AMPK activation blocks (Section 5); scoped Lean 4 proofs (`0 sorry`: integer bounds, alignment, layout index bijections, derived liveness/non-aliasing, initialization, row-preserving dataflow) bridged to C by differential tests (Section 10.1); `text` and `full` profiles strictly `< 200,000 B` per target.
@@ -20,7 +20,7 @@ Sections 0-14, then [Appendix A. Byte Layouts](#appendix-a-byte-layouts), [Appen
 
 - **Goals:** Decoder LLMs (Llama 3.2 1B/3B, Qwen2.5 0.5B/1.5B, Qwen3 0.6B/1.7B, SmolLM2 360M), Whisper tiny/base, Silero VAD v5, and SigLIP/CLIP vision embeddings across `aarch64-apple-{darwin,ios,ios-sim}`, `aarch64-linux-{android,gnu}`, `wasm32-{unknown-unknown,wasi}` (plus `x86-64-linux` scalar/CI), beating comparators on decode speed, TTFT, and peak memory on physical devices.
 - **Non-Goals:** Training/fine-tuning (`lib/ml/`), Android Vulkan (`ext/ml/`), Metal for speech/vision in v1, x86 SIMD tiers, SVE/SME/ANE/NNAPI, dynamic shapes above packed caps, batch `> 1`, speculative/beam decoding, multi-threaded Wasm in v1.
-- **Honest Boundaries:** Emulators/simulators never publish headlines; bit-identity holds across CPU tiers on successful calls (not Metal), except for the sign and payload bits of a NaN that arithmetic gives, and `EMBED` keeps the bits of every encoding (Section 5); Lean proves integer/validator invariants while differential tests cover C code.
+- **Honest Boundaries:** Emulators/simulators never publish headlines; bit-identity holds across CPU tiers on successful calls (not Metal), except for the sign and payload bits of a NaN that arithmetic gives, and `EMBED` keeps the bits of every encoding (Section 5); Lean proves integer/validator invariants while differential tests cover the native implementation.
 
 ## 2. Ground Truth: What Exists Today
 
@@ -33,7 +33,7 @@ Sections 0-14, then [Appendix A. Byte Layouts](#appendix-a-byte-layouts), [Appen
 ## 3. Architecture
 
 - **Packer (`lib/ml_mobile/`, `--caps none` core):** streams checkpoints, repacks weights to target layout, emits `PLAN` + `MEMPLAN`, runs the pure checker before writing `.ampk`.
-- **Executor (`ext/ml_mobile/`, C11 + freestanding Typed Alien-S leaves):** validates untrusted `.ampk`, admits and zero-fills one slab, runs a static thread pool; public API in `ext/ml_mobile/ampk.h`. **Bindings** `lib/ml_mobile/rt.aln`: `!ffi` `extern-c` wrappers over small integer handles.
+- **Executor (`ext/ml_mobile/`, freestanding Typed Alien-S leaves):** validates untrusted `.ampk`, admits and zero-fills one slab, runs a static thread pool; public API in `ext/ml_mobile/ampk.h`. **Bindings** `lib/ml_mobile/rt.aln`: `!ffi` `extern-c` wrappers over small integer handles.
 - **Hosted FFI:** `lib/ml_mobile/rt_native.aln` marshals inputs and releases temporary native buffers in the same frame before any Alien function call. The hex image adapter decodes a full RGB8 buffer, up to 50,331,648 bytes at 4096 x 4096.
   `ext/ml_mobile/ampk_ffi_state_s.als` owns the generation-checked handle table and publishes the two process-lifetime POSIX TLS keys used for per-thread diagnostics. The little-endian LP64 binding stores each key in a separate zero-initialized eight-byte cell. Linux fills the low 32 bits and Darwin fills all 64 bits. Append, sample and decode reuse per-handle native scratch and perform no heap allocations on the hot path.
 - **References (`lib/ml_mobile/ref_*.aln`, `--caps none`):** bit-exact executable specification of Sections 5 and 7.7.
@@ -77,14 +77,14 @@ included.
 
 ## 7. The Executor
 
-- **Sources:** C11 units and Typed Alien-S leaves in `ext/ml_mobile/`, with the kernel headers in
+- **Sources:** Typed Alien-S leaves in `ext/ml_mobile/`, which holds no C file, with the kernel headers in
   `ext/ml_mobile/include/` and the runtime records in `ext/ml_mobile/ampk_abi_s.als`.
   - The SIMD128 and Relaxed-SIMD tiers are Typed Alien-S leaves in `ext/ml_mobile/wasm/`, and `wasm/build_wasm.aln`
     builds one object per tier with the `:u32` dispatch tables of `wasm/ampk_wasm_tiers_s.als` in it. A pointer table
     names only leaves of its own compilation unit, so the relaxed object also holds the SIMD128 leaves its tier borrows
     and both tables. A module links exactly one of the two objects, and only leaves that name a relaxed instruction
     contain one, which keeps relaxed SIMD out of the SIMD128 object.
-  - The NEON and DotProd tiers are Typed Alien-S leaves in `ext/ml_mobile/neon/`. `build_scalar.aln` adds them to the portable scalar object and derives the baseline copy of the shared kernels. Only leaves with the `(attrs a64-dotprod)` contract contain SDOT. `neon/ampk_neon_tiers_s.als` holds both tables.
+  - The NEON, DotProd and I8MM tiers are Typed Alien-S leaves in `ext/ml_mobile/neon/`. `build_scalar.aln` adds them to the portable scalar object on AArch64 and derives the baseline copy of the shared DotProd kernels. Only leaves with the `(attrs a64-dotprod)` contract contain SDOT, and only the five I8MM entries and their exclusive helpers may execute SMMLA. `neon/ampk_neon_tiers_s.als` holds the NEON and DotProd tables, and the I8MM leaves carry their own.
   - The Typed Alien-S protocol leaf `runtime/ampk_wasm_s.als` owns the WASI preview1 transport, including both reader
     callbacks and the `fd_filestat_get` and `fd_pread` imports. Link a browser module with `--gc-sections` and an explicit
     export list that leaves out `ampk_wasi_*`. `wasm-ld` then drops the callbacks and both imports. With `--export-all` or
@@ -172,15 +172,39 @@ included.
       object.
     - `ampk_scalar_s.o` from `ext/ml_mobile/ampk_scalar_s.als` quantizes A8 blocks and computes Q8_0, Q4_0,
       Q4_K and Q6_K dots. Every build includes the dispatch table of each of its tiers, derived from the one slot list
-      in `ampk_tier_scalar_s.als` and `neon/ampk_neon_tiers_s.als`: ELF64 as a `const-ptr-table`, Mach-O as relocated
-      `:ro` statics, and Wasm32 as a `:u32` table of 4-byte C pointers. The Mach-O statics make the compiler scrub
-      caller-saved registers in that object, which adds 656 bytes of code.
-      On AArch64 the same object also holds the NEON and DotProd leaves from `ext/ml_mobile/neon/`, so it contains SDOT
-      although its other leaves run on a baseline CPU. Mach-O renames private leaves, so the ISA audit follows calls and
-      relocations to find which functions may use SDOT: those that only DotProd leaves reach.
+      each tier declares: ELF64 as a `const-ptr-table`, AArch64 Mach-O as relocated read-only data attached to the
+      certified code object, and Wasm32 as a `:u32` table of 4-byte C pointers.
+      On AArch64 the same object also holds the NEON, DotProd and I8MM leaves and tables from `ext/ml_mobile/neon/`, so it contains SDOT and SMMLA
+      although its other leaves run on a baseline CPU. Other targets contain no I8MM code or table. The ISA audit
+      follows calls and relocations: scalar, quantizer, FP and NEON entries cannot reach SDOT or SMMLA, and DotProd
+      cannot reach SMMLA. Only the five I8MM entries and their exclusive helpers may execute SMMLA. I8MM may fall
+      back to DotProd, never the reverse.
+      ELF emits the verified tables directly. Mach-O statics would scrub caller-saved registers through the I8MM
+      packing loops, so Mach-O certifies the code alone and then attaches every table as read-only data; the code
+      bytes, placement, symbol indices and branch relocations are unchanged, and the builder rejects any other
+      object layout. Below the pool worker's job address, the compiler-certified caller and I8MM caps sum to 6,816 B
+      of the 8,192 B probe budget; the job itself sits above that address.
       `llvm-mca` estimates that the DotProd kernels take 0.48 to 1.09 times the cycles of the C kernels that they
       replaced on Neoverse N1 and 0.41 to 1.12 times on Neoverse V2. On an in-order Cortex-A55 it estimates 1.3 to
       1.6 times for the eight-row Q8_0 and the four-row kernels. None of this was measured on hardware.
+
+      For I8MM prefill, these ratios compare the Typed Alien-S path with the former C I8MM tier. Instruction
+      counts come from QEMU instruction traces; cycle ratios are `llvm-mca` estimates on those traces, not hardware
+      timings. Big-core models are Neoverse N2, Neoverse V2 and Apple M4:
+
+      - Q8_0, `m=8`, 64 blocks, 8 groups: 1.06x instructions; 1.19x to 1.38x cycles on big cores, 2.32x on Cortex-A510.
+      - Q8_0, `m=4`, 64 blocks, 8 groups: 1.23x instructions; 1.35x to 1.70x cycles on big cores, 2.31x on Cortex-A510.
+      - Q4_0, `m=16`, 64 blocks: 0.87x instructions; 1.15x to 1.29x cycles on big cores, 1.41x on Cortex-A510.
+      - Q4_K, `m=8, nb=8, groups=8`: 1.20x cycles on Neoverse N2, 1.26x on Neoverse V2 and 1.26x on Apple M4.
+      - Q6_K, `m=8, nb=8, groups=8`: 0.95x cycles on Neoverse N2, 1.10x on Neoverse V2 and 1.13x on Apple M4.
+      - Q4_K and Q6_K on Cortex-A510: 1.84x to 2.00x cycles.
+      - Q4_0, `m=2..3` DotProd tails: 1.13x to 1.34x cycles on big cores, 1.40x to 1.70x on Cortex-A510.
+
+      The I8MM code itself also grows. On AArch64 ELF it takes 7,253 B of text, measured as the scalar object's
+      increment over the lower tiers, against 6,601 B for the former C object: +652 B, about 10%. The lower tiers
+      keep their sizes, and no guarded size or footprint budget row had to grow for the extra code. The migration
+      accepts those modeled regressions to remove 413 lines of C and headers while preserving bit-exact outputs
+      and certifying a whole-tier stack cap of 6,144 B, including the DotProd fallback.
     - `cpu-tiers.o` from `runtime/build_cpu.aln` holds the tier policy, the dispatch, and one OS probe: `getauxval`
       on Linux and Android, `sysctlbyname` on Apple, and no features on an `aarch64-none-elf` image. A Wasm32 module
       contains the tiers its link selected, so the SIMD128 and Relaxed-SIMD tables are weak references that read as 0
@@ -236,7 +260,10 @@ included.
 ## 8. Kernels per Tier
 
 - **Decode (GEMV):** memory-bound; NEON widening `smull`/`sadalp`, DotProd `sdot` over layout 1 (4-row reuse), Wasm SIMD128 `extmul`/`dot_i16x8_s`, Wasm relaxed SIMD `i32x4.relaxed_dot_i8x16_i7x16_add_s` with unsigned `Q4_0` nibbles and `-8 * s` correction. Interleaved `Q4_0` XOR-`0x88` enables sign-extended `16 * q` shifts. I8MM unused for 1-row decode.
-- **Prefill (GEMM):** compute-bound; I8MM `smmla` 8x4 tiles over layout 2, NEON/DotProd 4x4 tiles, the exact Section 5 attention contract across call boundaries.
+- **Prefill (GEMM):** compute-bound. For Layout-2 Q8_0 and Q4_0, I8MM uses `smmla` over eight weight rows and
+  eight or four activation tokens. A 16-token tile takes two passes; only sub-four-token tails use DotProd.
+  Each packed 16-block activation tile serves all weight groups in the batch, keeping even and odd sums separate.
+  The exact Section 5 attention contract holds across call boundaries.
 - **KV cache:** `[layer][kv_head][pos][head_dim]`; `Q8_0` KV requires `head_dim % 32 == 0` and `<= 1%` PPL delta + `>= 99%` top-1 agreement vs `F16`.
 - **8.4 Metal (text `STEP`, strict profile `metal-strict-v1`):** Exact CPU-matching set (norms, attention, quant, KV, RoPE, embed, add/mul/act) + bounded matrix set (decode/prefill, including `MATMUL` and `LOGITS`).
   - Pre-bias dot-product bound (for reduction length `K <= 2^20`, block count `nb`, `g(n) = n * 2^-24 / (1 - n * 2^-24)`, and `T` = sum of absolute values of exact product terms, counting `Q4_K` scale and minimum terms separately before cancellation): `|y_gpu - y_cpu| <= (g(K+4) + g(nb+4)) * T + K * 2^-126`.
@@ -270,7 +297,8 @@ included.
   B34 with the shipped `ampk_view_scratch` allocator and run native pool and tensor boundary checks.
   The three scratch inputs exercise rounding up and preserving an already-aligned 3,072-byte request.
   With Clang and `ld.lld`, the gate compares B13 offsets with live `ampk_exec_ops` KV writes and evaluates
-  `i8mmPathStack` using conservative frame sizes from Clang's AArch64 `-fstack-usage` reports.
+  `i8mmPathStack` using the verified AArch64 I8MM and lower-tier stack caps. The kernel build suite independently
+  walks the decoded ELF and Mach-O call graphs and checks each call chain against the same caps.
   These LLVM checks are mandatory in `lean-verify` CI and with `MLM_REQUIRE_NATIVE=1`. They cover the
   declared call paths, not arbitrary machine code.
   - [Control proofs](../../../bench/verify/ml_mobile/MlMobileControlProofs.lean) use 15 extracted projections
