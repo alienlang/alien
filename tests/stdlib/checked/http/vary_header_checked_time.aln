@@ -1,0 +1,54 @@
+;;; Vary 4-shape N-vs-4N linear scaling gate. Needs !io for sys-time-ns, so it
+;;; lives apart from the --caps none conformance suite; the runner builds it
+;;; with --caps io and checks the VARY_SCALING_OK marker (any superlinear shape
+;;; errors instead, failing the run).
+(import vary_header_checked :as v)
+
+;; Scaling support: fill buf [0, n) with the cyclic shape, then patch a valid tail.
+(def- shape-fill ((b !u8-vec) (pat str) (i i64) (e i64)) -> !u8-vec
+  (if (fx>= i e) b
+    (shape-fill (u8-vec-set b i (byte pat (fxmod i (len pat)))) pat (fx+ i 1) e)))
+
+;; Timed full validation runs; returns elapsed ns for `iters` warm iterations.
+(def- shape-time ((b &u8-vec) (n i64) (iters i64) (m !i64-vec)) -> i64 !io
+  (let ((t0 (sys-time-ns)))
+    (progn
+      (shape-repeat b n iters m)
+      (fx- (sys-time-ns) t0))))
+
+(def- shape-repeat ((b &u8-vec) (n i64) (iters i64) (m !i64-vec)) -> !i64-vec
+  (if (fx<= iters 0) m
+    (let (((m1 !i64-vec) (v/vary-validate-into b 0 n 0 1048576 1048576 m)))
+      (if (fx= (v/vary-meta-rc m1) 0) (shape-repeat b n (fx- iters 1) m1)
+        (error "VARY_ASSERT scaling-valid")))))
+
+;; Best of 3 runs for one shape and size.
+(def- shape-best ((b &u8-vec) (n i64) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0) best
+    (let ((t (shape-time b n 20 (v/vary-meta-new))))
+      (shape-best b n (fx- k 1) (if (or (fx= best 0) (fx< t best)) t best)))))
+
+;; One shape at N and ~4N bytes (both valid full scans): the ~4N best must stay
+;; under 8x the N best (+ 5 ms floor), proving linear instead of quadratic cost.
+(def- shape-gate ((tag str) (pat str) (n i64) (m i64)) -> str !io
+  (let* ((b1 (shape-fill (u8-vec-make n 0) pat 0 n))
+         (b4 (shape-fill (u8-vec-make m 0) pat 0 m))
+         (t1 (shape-best b1 n 3 0))
+         (t4 (shape-best b4 m 3 0)))
+    (if (fx<= t4 (fx+ (fx* t1 8) 5000000))
+      (cat tag " n=" (str t1) "ns 4n=" (str t4) "ns")
+      (error (cat "VARY_ASSERT scaling " tag " 4n=" (str t4) "ns n=" (str t1) "ns")))))
+
+;; Builds `i`..2047 as distinct field names (`f0, f1, ...`) joined by ", " for the
+;; lookback shape below.
+(def- pat-gen ((i i64) (acc str)) -> str
+  (if (fx>= i 2048) acc (pat-gen (fx+ i 1) (cat acc "f" (str i) ", "))))
+
+;; 4-shape N-vs-4N linear scaling gate, best-of-3 in process. The lookback shape
+;; cycles 2048 distinct field names, so every duplicate scan walks the full 64 window.
+(def main () -> str !io
+  (cat "VARY_SCALING_OK "
+       (shape-gate "tok" "Ab, " 65534 262134) " "
+       (shape-gate "ows" "A , \t" 65531 262131) " "
+       (shape-gate "star" "*, " 65536 262144) " "
+       (shape-gate "lookback" (pat-gen 0 "") 8001 32004)))

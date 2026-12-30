@@ -1,0 +1,795 @@
+;;; RFC 9110 Section 12.5.5 `Vary` cache-key header strict wire validator, streaming
+;;; field-name iterator, zero-GC cache-key matcher and canonical lowercase emitter.
+;;; Grammar: `Vary = #( "*" / field-name )`
+;;; (RFC 9110 5.6.1) and `field-name = token = 1*tchar` (RFC 9110 5.6.2).
+;;; OWS (SP / HTAB) may surround entries and the commas. No obs-text, no empty header
+;;; in strict mode, no bare `:` pseudo-headers (`:path` and friends are refused).
+;;; Deviation: strict mode rejects empty elements (`,,` / leading / trailing comma,
+;;; error -11) instead of skipping them; FLAG-ALLOW-EMPTY-ELEMENTS opts in.
+;;;
+;;; LOUD CACHE-SAFETY CONTRACT (RFC 9110 12.5.5 with RFC 9111 4.1):
+;;;   - Bare `*` sets `is-wildcard = 1`: the response MUST NOT be cached.
+;;;   - `*, Accept-Encoding` or `Accept-Encoding, *` is REFUSED by default in strict mode
+;;;     (error -6) because a mixed list is ambiguous cache-key poisoning. With
+;;;     FLAG-ALLOW-MIXED-WILDCARD (2) it is ACCEPTED with `is-wildcard = 1`, and the wildcard
+;;;     dominates the header per RFC 9111 4.1 (the canonical form collapses to `"*"`).
+;;;   - A REFUSED `Vary` header is NOT a missing `Vary` header. Treat every refused
+;;;     response as NOT cacheable until a validator-accepted `Vary` value says otherwise.
+;;;     A response with no `Vary` header at all is a different signal; never conflate them.
+;;;   - FLAG-FORBID-WILDCARD (8) rejects `*` entirely (error -8).
+;;;
+;;; Policy flags (unknown bits fail closed with -1):
+;;;   0 FLAG-NONE                    strict non-empty list, no empty elements, no mixed `*`,
+;;;                                    duplicates allowed.
+;;;   1 FLAG-ALLOW-EMPTY-ELEMENTS    skip `, ,` empty elements (and an empty / OWS-only
+;;;                                    header); the empty header is then valid, canonical "".
+;;;   2 FLAG-ALLOW-MIXED-WILDCARD    accept `*` mixed with field-names (`is-wildcard = 1`).
+;;;   4 FLAG-REJECT-DUPLICATES       reject case-insensitive duplicate field-names (-7).
+;;;                                    Requires `max-fields <= 64` (else -1) so the duplicate
+;;;                                    scan is strictly bounded O(N).
+;;;   8 FLAG-FORBID-WILDCARD         reject `*` entirely (-8).
+;;;
+;;; Error codes (-1..-12), left-to-right first-error precedence, absolute offsets:
+;;;   -1  O(1) arguments / bounds / flags / caps (err-off echoes `start`).
+;;;   -2  header holds no entries at all (empty or OWS-only) in strict mode (err-off `end`).
+;;;   -3  printable separator byte where a field-name byte was expected (err-off byte).
+;;;   -4  pseudo-header: entry starts with `:` (err-off the `:`).
+;;;   -5  missing comma: a token char where `,` / OWS / end was expected (err-off byte).
+;;;   -6  mixed `*` + field-names refused in strict mode (err-off the second-kind entry).
+;;;   -7  duplicate field-name with FLAG-REJECT-DUPLICATES (err-off the duplicate entry).
+;;;   -8  forbidden wildcard with FLAG-FORBID-WILDCARD (err-off the `*`).
+;;;   -9  `max-fields` exceeded (err-off the offending entry; wildcards do not count).
+;;;   -10 header longer than `max-len` (err-off `end`; global O(1) pre-check).
+;;;   -11 empty element: `,` where an entry was expected, or a trailing comma (err-off).
+;;;   -12 control byte or non-ASCII byte (err-off byte).
+;;; Global precedence: untouched short meta, then -1 (args), then -10 (global length),
+;;; then left-to-right first scan error. At one entry, shape errors win first: -4 / -3 /
+;;; -12 (an entry that is not even a token, e.g. `/A` stays -3 with `max-fields = 0`,
+;;; and `*, /A` stays -3, never -6), then -8 before -6 at `*` (forbid before mixed),
+;;; then -6 (identity: a second kind after a wildcard), then -9 before -7 (budget
+;;; before duplicate), then the separator after the entry (-5 / -3 / -12).
+;;; Every bad prefix reports the exact same `(rc, err-off)` no matter which bytes
+;;; follow behind `end`: the scan never reads at or past `end`.
+;;;
+;;; Meta record (12 slots, reusable `!i64-vec`, tail `>= 12` untouched, short meta `< 12`
+;;; untouched):
+;;;   [0]=rc  [1]=err-off  [2]=field-count  [3]=is-wildcard  [4]=common-mask
+;;;   [5]=unknown-count  [6]=has-upper  [7]=has-dup  [8]=canon-len
+;;;   [9]=first-field-off  [10]=first-field-len  [11]=flags-seen
+;;;   field-count counts field-name entries only (wildcards do not count, and do not count
+;;;   toward `max-fields`). common-mask bits: Accept-Encoding=1, Accept-Language=2, Accept=4,
+;;;   Origin=8, User-Agent=16, Cookie=32, Authorization=64, Accept-Charset=128, Range=256,
+;;;   Save-Data=512 (case-insensitive). has-upper is 1 iff any field-name has A-Z. has-dup
+;;;   is 1 iff a field-name repeats case-insensitively within a 64-entry lookback window
+;;;   (exact whenever field-count <= 64, and therefore exact whenever
+;;;   FLAG-REJECT-DUPLICATES is set, which caps max-fields at 64). first-field is the
+;;;   first field-NAME entry (`-1` / `0` when there is none). canon-len is the byte length
+;;;   of the canonical form. flags-seen echoes the flags argument verbatim. On success
+;;;   err-off is `end`. On error only rc / err-off / flags-seen are meaningful; every
+;;;   other slot reads 0.
+;;;
+;;; Integer Domain And Unboxed `u64<` Accessor Guards:
+;;;   - Every public scalar argument (`start`, `pos`, `end`, `flags`, `max-len`,
+;;;     `max-fields`, `wp`, `ns`, `ne`, `b`) is typed `int` and gated with
+;;;     `fixnump` at the entry before any `fx` op runs, so a wide scalar (for
+;;;     example `2^60`, `INT64_MAX`, `INT64_MIN`, including one loaded from an
+;;;     `i64-vec` slot) fails closed with -1 (iterator rc -1, emitter dst
+;;;     untouched) without boxing or trapping. After the gate every argument is
+;;;     a 61-bit signed Alien fixnum (`[-2^60 .. 2^60 - 1]` =
+;;;     `[-1152921504606846976 .. 1152921504606846975]`) and all `fx` arithmetic
+;;;     runs only on proven fixnums: every range comparison is checked before
+;;;     any `fx+` / `fx-` on caller scalars.
+;;;   - Exact checked ranges: `0 <= start <= end <= (u8-vec-len buf)` for spans
+;;;     (the iterator also checks `start <= pos <= end`); `0 <= flags <= 15`;
+;;;     `0 <= max-len`; `0 <= max-fields` (and `max-fields <= 64` when bit 2 is set);
+;;;     `0 <= wp <= (u8-vec-len dst)` for the emitter; `0 <= ns < ne` with a
+;;;     `1*tchar` name span for the matcher. `(u8-vec-len buf)` itself is fixnum.
+;;;   - Metadata slots (`!i64-vec` / `&i64-vec`) may hold arbitrary full 64-bit words
+;;;     (a caller-corrupted `INT64_MAX`, `INT64_MIN`, `2^60`, `-2^60 - 1`).
+;;;     Production only ever writes fixnums; foreign words surface only through
+;;;     caller-owned vectors passed to the accessors.
+;;;   - Every accessor guards the length with inline unboxed `u64<` on
+;;;     `(i64-vec-len meta)` and clamps any non-fixnum word to -1 with unboxed
+;;;     `u64+` / `u64<` (a word `w` is fixnum iff `(w + 2^60) < 2^61` mod 2^64),
+;;;     so reading arbitrary 64-bit slot values never boxes a heap bignum, never
+;;;     traps, and allocates `0 B` at `-O1`, `-O2` and `-Os`. Short vectors read
+;;;     `rc = -1`, `first-field-off = -1` and `0` in every other slot.
+;;;
+;;; Zero-alloc discipline: every `-into` / `-check` / `-size` / iterator / matcher /
+;;; accessor function allocates 0 B at -O1, -O2 and -Os. vary-validate and vary-valid?
+;;; are the only allocating wrappers (one caller-owned meta vec). All loops are
+;;; self-tail-recursive (constant stack, Wasm32 `--wasm-no-tail-call` safe; zero mutual
+;;; recursion) with `requires` / `decreases` contracts and no fuel parameters. All
+;;; integer arithmetic is fixnum-only fx-ops, validated before subtraction. The
+;;; streaming iterator is stateless, so it cannot enforce the three stateful rules
+;;; of the validator (-6 mixed wildcard, -7 duplicates, -9 max-fields: run
+;;; vary-validate-into first when they matter). It matches the validator strictly on
+;;; everything else, including trailing commas and the leading-comma / empty-header cases.
+;;; The emitter re-validates the header before writing a single byte and leaves `dst`
+;;; 100% untouched on ANY refusal (bad arguments, invalid header, short room).
+(module vary_header_checked
+  (export vary-flag-none vary-flag-allow-empty-elements vary-flag-allow-mixed-wildcard
+          vary-flag-reject-duplicates vary-flag-forbid-wildcard
+          vary-common-accept-encoding vary-common-accept-language vary-common-accept vary-common-origin
+          vary-common-user-agent vary-common-cookie vary-common-authorization vary-common-accept-charset
+          vary-common-range vary-common-save-data
+          vary-meta-len vary-meta-new
+          vary-meta-rc vary-meta-err-off vary-meta-field-count vary-meta-is-wildcard vary-meta-common-mask
+          vary-meta-unknown-count vary-meta-has-upper vary-meta-has-dup vary-meta-canon-len
+          vary-meta-first-field-off vary-meta-first-field-len vary-meta-flags-seen
+          vary-tchar?
+          vary-validate-into vary-validate vary-valid?
+          vary-next-field-into vary-contains-field?
+          vary-canonical-size vary-emit-canonical-into)
+
+  ;; No policy bits: strict non-empty list, no empty elements, no mixed `*`, duplicates allowed.
+  (def vary-flag-none () -> i64 0)
+
+  ;; Skip `, ,` empty elements (and an empty / OWS-only header).
+  (def vary-flag-allow-empty-elements () -> i64 1)
+
+  ;; Accept `*` mixed with field-names (`is-wildcard = 1`, canonical collapses to `*`).
+  (def vary-flag-allow-mixed-wildcard () -> i64 2)
+
+  ;; Reject case-insensitive duplicate field-names (-7); requires max-fields <= 64.
+  (def vary-flag-reject-duplicates () -> i64 4)
+
+  ;; Reject `*` entirely (-8).
+  (def vary-flag-forbid-wildcard () -> i64 8)
+
+  ;; Common cache-key header ids in table order (iterator common-id values 0..9).
+  (def vary-common-accept-encoding () -> i64 0)
+
+  ;; Common cache-key header ids in table order (iterator common-id values 0..9).
+  (def vary-common-accept-language () -> i64 1)
+
+  ;; Common cache-key header ids in table order (iterator common-id values 0..9).
+  (def vary-common-accept () -> i64 2)
+
+  ;; Common cache-key header ids in table order (iterator common-id values 0..9).
+  (def vary-common-origin () -> i64 3)
+
+  ;; Common cache-key header ids in table order (iterator common-id values 0..9).
+  (def vary-common-user-agent () -> i64 4)
+
+  ;; Common cache-key header ids in table order (iterator common-id values 0..9).
+  (def vary-common-cookie () -> i64 5)
+
+  ;; Common cache-key header ids in table order (iterator common-id values 0..9).
+  (def vary-common-authorization () -> i64 6)
+
+  ;; Common cache-key header ids in table order (iterator common-id values 0..9).
+  (def vary-common-accept-charset () -> i64 7)
+
+  ;; Common cache-key header ids in table order (iterator common-id values 0..9).
+  (def vary-common-range () -> i64 8)
+
+  ;; Common cache-key header ids in table order (iterator common-id values 0..9).
+  (def vary-common-save-data () -> i64 9)
+
+  ;; Meta record length in slots.
+  (def vary-meta-len () -> i64 12)
+
+  ;; Allocate the caller-owned meta record once.
+  (def vary-meta-new () -> !i64-vec (i64-vec-make 12 0))
+
+  ;; Raw slot word as a fixnum, or -1 when the word is outside 61-bit range.
+  ;; Unboxed `u64+` / `u64<` / `u64->i64`: wide words never box and never trap.
+  (def- slot-or-neg1 ((meta &i64-vec) (i i64)) -> i64
+    (let ((w (u64 (i64-vec-ref meta i))))
+      (if (u64< (u64+ w 1152921504606846976) 2305843009213693952)
+        (let ((x (u64->i64 w))) (if (fixnump x) x -1))
+        -1)))
+
+  ;; Status of the last validation (0 on success, else -1..-12; -1 on a short meta).
+  (def vary-meta-rc ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) -1 (slot-or-neg1 meta 0)))
+
+  ;; Absolute offset of the first error (`end` on success, `start` on -1, 0 on short meta).
+  (def vary-meta-err-off ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) 0 (slot-or-neg1 meta 1)))
+
+  ;; Number of field-name entries (wildcards do not count; 0 on short meta).
+  (def vary-meta-field-count ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) 0 (slot-or-neg1 meta 2)))
+
+  ;; 1 iff a `*` entry was seen (0 on short meta).
+  (def vary-meta-is-wildcard ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) 0 (slot-or-neg1 meta 3)))
+
+  ;; Bitmask of the 10 common headers present, case-insensitive (0 on short meta).
+  (def vary-meta-common-mask ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) 0 (slot-or-neg1 meta 4)))
+
+  ;; Number of field-name entries outside the 10 common headers (0 on short meta).
+  (def vary-meta-unknown-count ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) 0 (slot-or-neg1 meta 5)))
+
+  ;; 1 iff any field-name contains an uppercase A-Z (0 on short meta).
+  (def vary-meta-has-upper ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) 0 (slot-or-neg1 meta 6)))
+
+  ;; 1 iff a field-name repeats case-insensitively within a 64-entry lookback (0 on short meta).
+  (def vary-meta-has-dup ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) 0 (slot-or-neg1 meta 7)))
+
+  ;; Byte length of the canonical form (0 on short meta).
+  (def vary-meta-canon-len ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) 0 (slot-or-neg1 meta 8)))
+
+  ;; Offset of the first field-NAME entry, or -1 when there is none (also on short meta).
+  (def vary-meta-first-field-off ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) -1 (slot-or-neg1 meta 9)))
+
+  ;; Length of the first field-NAME entry (0 when there is none, also on short meta).
+  (def vary-meta-first-field-len ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) 0 (slot-or-neg1 meta 10)))
+
+  ;; The flags argument echoed verbatim (0 on short meta).
+  (def vary-meta-flags-seen ((meta &i64-vec)) -> i64
+    (if (u64< (i64-vec-len meta) 12) 0 (slot-or-neg1 meta 11)))
+
+  ;; One policy bit test on the validated flags word.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (not (fx= (fxand flags bit) 0)))
+
+  ;; Unboxed 61-bit fixnum test: a word x is fixnum iff (x + 2^60) < 2^61 mod 2^64.
+  ;; Guards every caller scalar with u64 ops before any fx op, so out-of-fixnum
+  ;; arguments fail closed with -1 without boxing or trapping (0 B).
+  (def- fix-range? ((x i64)) -> bool
+    (u64< (u64+ (u64 x) 1152921504606846976) 2305843009213693952))
+
+  ;; err-off/flags echo for a possibly-wide `int`: the value itself when fixnum, else -1.
+  (def- arg-off ((x int)) -> i64 (if (fixnump x) x -1))
+
+  ;; All O(1) argument checks, before any (fx- end start) or buffer access.
+  (def- valid-args? ((blen i64) (start i64) (end i64) (flags i64) (max-len i64) (max-fields i64)) -> bool
+    (and (fix-range? start) (fix-range? end) (fix-range? flags)
+         (fix-range? max-len) (fix-range? max-fields)
+         (fx<= 0 start) (fx<= start end) (fx<= end blen)
+         (fx<= 0 flags) (fx<= flags 15)
+         (fx<= 0 max-len) (fx<= 0 max-fields)
+         (or (not (flag-set? flags 4)) (fx<= max-fields 64))))
+
+  ;; Guarded buffer read (callers keep indices inside [start, end) anyway).
+  (def- load ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx<= 0 i) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) -1))
+
+  ;; Guarded output write (emitter room is precomputed; this is fail-closed belt and braces).
+  (def- put-u8 ((out !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (and (fx<= 0 i) (fx< i (u8-vec-len out)) (fx<= 0 v) (fx<= v 255))
+      (u8-vec-set out i v)
+      out))
+
+  ;; RFC 9110 Section 5.6.2 tchar core (private i64, the public entry gates wide ints).
+  (def- tchar-core ((b i64)) -> bool
+    (if (or (fx< b 33) (fx> b 126))
+      nil
+      (not (or (fx= b 34) (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 47)
+               (and (fx<= 58 b) (fx<= b 64)) (and (fx<= 91 b) (fx<= b 93))
+               (fx= b 123) (fx= b 125)))))
+
+  ;; RFC 9110 Section 5.6.2 tchar: 0x21..0x7e minus separators and controls.
+  ;; Wide (non-fixnum) bytes are never tchars: nil, no trap.
+  (def vary-tchar? ((b int)) -> bool
+    (if (fixnump b) (tchar-core b) nil))
+
+  ;; OWS is SP or HTAB only.
+  (def- ows? ((b i64)) -> bool (or (fx= b 9) (fx= b 32)))
+
+  ;; Bad-byte error class: printable separator misuse (-3) vs control / non-ASCII (-12).
+  (def- bad-class ((b i64)) -> i64
+    (if (or (fx< b 32) (fx>= b 127)) -12 -3))
+
+  ;; ASCII lowercase one byte (A-Z fold, everything else unchanged).
+  (def- lo ((b i64)) -> i64
+    (if (and (fx<= 65 b) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Common-mask bit for a common id 0..9 (0 outside).
+  (def- bit-of ((id i64)) -> i64
+    (case id
+      (0 1) (1 2) (2 4) (3 8) (4 16)
+      (5 32) (6 64) (7 128) (8 256) (9 512)
+      (else 0)))
+
+  ;; Case-insensitive exact match of the entry against the 10 common names.
+  (def- common-id ((buf &u8-vec) (o i64) (n i64)) -> i64
+    (cond
+      ((fx= n 15)
+       (cond
+         ((and (fx= (lo (load buf o)) 97) (fx= (lo (load buf (fx+ o 1))) 99)
+               (fx= (lo (load buf (fx+ o 2))) 99) (fx= (lo (load buf (fx+ o 3))) 101)
+               (fx= (lo (load buf (fx+ o 4))) 112) (fx= (lo (load buf (fx+ o 5))) 116)
+               (fx= (lo (load buf (fx+ o 6))) 45) (fx= (lo (load buf (fx+ o 7))) 101)
+               (fx= (lo (load buf (fx+ o 8))) 110) (fx= (lo (load buf (fx+ o 9))) 99)
+               (fx= (lo (load buf (fx+ o 10))) 111) (fx= (lo (load buf (fx+ o 11))) 100)
+               (fx= (lo (load buf (fx+ o 12))) 105) (fx= (lo (load buf (fx+ o 13))) 110)
+               (fx= (lo (load buf (fx+ o 14))) 103))
+          0)
+         ((and (fx= (lo (load buf o)) 97) (fx= (lo (load buf (fx+ o 1))) 99)
+               (fx= (lo (load buf (fx+ o 2))) 99) (fx= (lo (load buf (fx+ o 3))) 101)
+               (fx= (lo (load buf (fx+ o 4))) 112) (fx= (lo (load buf (fx+ o 5))) 116)
+               (fx= (lo (load buf (fx+ o 6))) 45) (fx= (lo (load buf (fx+ o 7))) 108)
+               (fx= (lo (load buf (fx+ o 8))) 97) (fx= (lo (load buf (fx+ o 9))) 110)
+               (fx= (lo (load buf (fx+ o 10))) 103) (fx= (lo (load buf (fx+ o 11))) 117)
+               (fx= (lo (load buf (fx+ o 12))) 97) (fx= (lo (load buf (fx+ o 13))) 103)
+               (fx= (lo (load buf (fx+ o 14))) 101))
+          1)
+         (t -1)))
+      ((fx= n 6)
+       (cond
+         ((and (fx= (lo (load buf o)) 97) (fx= (lo (load buf (fx+ o 1))) 99)
+               (fx= (lo (load buf (fx+ o 2))) 99) (fx= (lo (load buf (fx+ o 3))) 101)
+               (fx= (lo (load buf (fx+ o 4))) 112) (fx= (lo (load buf (fx+ o 5))) 116))
+          2)
+         ((and (fx= (lo (load buf o)) 111) (fx= (lo (load buf (fx+ o 1))) 114)
+               (fx= (lo (load buf (fx+ o 2))) 105) (fx= (lo (load buf (fx+ o 3))) 103)
+               (fx= (lo (load buf (fx+ o 4))) 105) (fx= (lo (load buf (fx+ o 5))) 110))
+          3)
+         ((and (fx= (lo (load buf o)) 99) (fx= (lo (load buf (fx+ o 1))) 111)
+               (fx= (lo (load buf (fx+ o 2))) 111) (fx= (lo (load buf (fx+ o 3))) 107)
+               (fx= (lo (load buf (fx+ o 4))) 105) (fx= (lo (load buf (fx+ o 5))) 101))
+          5)
+         (t -1)))
+      ((fx= n 10)
+       (if (and (fx= (lo (load buf o)) 117) (fx= (lo (load buf (fx+ o 1))) 115)
+                (fx= (lo (load buf (fx+ o 2))) 101) (fx= (lo (load buf (fx+ o 3))) 114)
+                (fx= (lo (load buf (fx+ o 4))) 45) (fx= (lo (load buf (fx+ o 5))) 97)
+                (fx= (lo (load buf (fx+ o 6))) 103) (fx= (lo (load buf (fx+ o 7))) 101)
+                (fx= (lo (load buf (fx+ o 8))) 110) (fx= (lo (load buf (fx+ o 9))) 116))
+         4 -1))
+      ((fx= n 13)
+       (if (and (fx= (lo (load buf o)) 97) (fx= (lo (load buf (fx+ o 1))) 117)
+                (fx= (lo (load buf (fx+ o 2))) 116) (fx= (lo (load buf (fx+ o 3))) 104)
+                (fx= (lo (load buf (fx+ o 4))) 111) (fx= (lo (load buf (fx+ o 5))) 114)
+                (fx= (lo (load buf (fx+ o 6))) 105) (fx= (lo (load buf (fx+ o 7))) 122)
+                (fx= (lo (load buf (fx+ o 8))) 97) (fx= (lo (load buf (fx+ o 9))) 116)
+                (fx= (lo (load buf (fx+ o 10))) 105) (fx= (lo (load buf (fx+ o 11))) 111)
+                (fx= (lo (load buf (fx+ o 12))) 110))
+         6 -1))
+      ((fx= n 14)
+       (if (and (fx= (lo (load buf o)) 97) (fx= (lo (load buf (fx+ o 1))) 99)
+                (fx= (lo (load buf (fx+ o 2))) 99) (fx= (lo (load buf (fx+ o 3))) 101)
+                (fx= (lo (load buf (fx+ o 4))) 112) (fx= (lo (load buf (fx+ o 5))) 116)
+                (fx= (lo (load buf (fx+ o 6))) 45) (fx= (lo (load buf (fx+ o 7))) 99)
+                (fx= (lo (load buf (fx+ o 8))) 104) (fx= (lo (load buf (fx+ o 9))) 97)
+                (fx= (lo (load buf (fx+ o 10))) 114) (fx= (lo (load buf (fx+ o 11))) 115)
+                (fx= (lo (load buf (fx+ o 12))) 101) (fx= (lo (load buf (fx+ o 13))) 116))
+         7 -1))
+      ((fx= n 5)
+       (if (and (fx= (lo (load buf o)) 114) (fx= (lo (load buf (fx+ o 1))) 97)
+                (fx= (lo (load buf (fx+ o 2))) 110) (fx= (lo (load buf (fx+ o 3))) 103)
+                (fx= (lo (load buf (fx+ o 4))) 101))
+         8 -1))
+      ((fx= n 9)
+       (if (and (fx= (lo (load buf o)) 115) (fx= (lo (load buf (fx+ o 1))) 97)
+                (fx= (lo (load buf (fx+ o 2))) 118) (fx= (lo (load buf (fx+ o 3))) 101)
+                (fx= (lo (load buf (fx+ o 4))) 45) (fx= (lo (load buf (fx+ o 5))) 100)
+                (fx= (lo (load buf (fx+ o 6))) 97) (fx= (lo (load buf (fx+ o 7))) 116)
+                (fx= (lo (load buf (fx+ o 8))) 97))
+         9 -1))
+      (t -1)))
+
+  ;; Case-insensitive equality of two byte ranges (for the matcher and duplicate walk).
+  (def- eq-ci? ((b1 &u8-vec) (o1 i64) (l1 i64) (b2 &u8-vec) (o2 i64) (l2 i64) (rem i64)) -> bool
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond ((not (fx= l1 l2)) nil)
+          ((fx<= rem 0) t)
+          ((fx= (lo (load b1 o1)) (lo (load b2 o2)))
+           (eq-ci? b1 (fx+ o1 1) l1 b2 (fx+ o2 1) l2 (fx- rem 1)))
+          (t nil)))
+
+  ;; Case-insensitive equality of two byte ranges, or nil when lengths differ.
+  (def- eq-eq? ((b1 &u8-vec) (o1 i64) (l1 i64) (b2 &u8-vec) (o2 i64) (l2 i64)) -> bool
+    (if (fx= l1 l2) (eq-ci? b1 o1 l1 b2 o2 l2 l1) nil))
+
+  ;; Every byte in the range is a tchar (rem counts the bytes left).
+  (def- range-tchar? ((buf &u8-vec) (o i64) (rem i64)) -> bool
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond ((fx<= rem 0) t)
+          ((tchar-core (load buf o)) (range-tchar? buf (fx+ o 1) (fx- rem 1)))
+          (t nil)))
+
+  ;; 1 iff the byte range holds any uppercase A-Z.
+  (def- upper? ((buf &u8-vec) (o i64) (rem i64)) -> i64
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (cond ((fx<= rem 0) 0)
+          ((and (fx<= 65 (load buf o)) (fx<= (load buf o) 90)) 1)
+          (t (upper? buf (fx+ o 1) (fx- rem 1)))))
+
+  ;; Advance past SP / HTAB bytes from pos.
+  (def- skip-ows ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (requires (and (fx<= 0 pos) (fx<= pos end)))
+    (decreases (fx- end pos))
+    (cond ((fx>= pos end) pos)
+          ((ows? (load buf pos)) (skip-ows buf (fx+ pos 1) end))
+          (t pos)))
+
+  ;; End of the maximal tchar run starting at pos.
+  (def- token-end ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (requires (and (fx<= 0 pos) (fx<= pos end)))
+    (decreases (fx- end pos))
+    (cond ((fx>= pos end) pos)
+          ((tchar-core (load buf pos)) (token-end buf (fx+ pos 1) end))
+          (t pos)))
+
+  ;; After a token ending at te: OWS, then comma (returns comma pos) or end (returns te).
+  ;; Returns (values rc next) where next is the comma position or te on success.
+  (def- after-entry ((buf &u8-vec) (te i64) (end i64)) -> (values i64 i64)
+    (bind ((p i64)) (skip-ows buf te end)
+      (cond ((fx>= p end) (values 0 te))
+            ((fx= (load buf p) 44) (values 0 p))
+            ((tchar-core (load buf p)) (values -5 p))
+            (t (values (bad-class (load buf p)) p)))))
+
+  ;; Backward OWS skip from pos down to (and not past) start.
+  (def- back-ows ((buf &u8-vec) (pos i64) (start i64)) -> i64
+    (requires (fx<= start pos))
+    (decreases (fx- pos start))
+    (cond ((fx<= pos start) pos)
+          ((ows? (load buf (fx- pos 1))) (back-ows buf (fx- pos 1) start))
+          (t pos)))
+
+  ;; Backward tchar scan: start of the token ending just before pos.
+  (def- token-back ((buf &u8-vec) (pos i64) (start i64)) -> i64
+    (requires (fx<= start pos))
+    (decreases (fx- pos start))
+    (cond ((fx<= pos start) pos)
+          ((tchar-core (load buf (fx- pos 1))) (token-back buf (fx- pos 1) start))
+          (t pos)))
+
+  ;; Backward duplicate lookback: 1 iff a field-name equal (case-insensitively) to
+  ;; [nstart, nstart+nlen) already appears among the previous field-name entries
+  ;; (at most `steps` of them; the caller passes 64 for the documented window).
+  ;; Wildcard `*` entries are skipped without consuming the budget, so any number
+  ;; of wildcards between two field names cannot hide a duplicate. Every recursion
+  ;; moves strictly left, so (decreases (fx- cursor start)) terminates on any
+  ;; input. The empty-span case is unreachable on validated prefixes (entries
+  ;; are non-empty there) and reports no duplicate, terminating safely.
+  (def- dup-walk ((buf &u8-vec) (start i64) (cursor i64) (nstart i64) (nlen i64) (steps i64)) -> i64
+    (requires (and (fx<= start cursor) (fx>= steps 0)))
+    (decreases (fx- cursor start))
+    (cond ((fx<= steps 0) 0)
+          ((fx<= cursor start) 0)
+          (t (bind ((p1 i64)) (back-ows buf cursor start)
+               (cond ((fx<= p1 start) 0)
+                     ((fx= (load buf (fx- p1 1)) 44)
+                      (dup-walk buf start (fx- p1 1) nstart nlen steps))
+                     (t (bind ((p2 i64)) (token-back buf p1 start)
+                          (cond ((fx= p2 p1) 0)
+                                ((and (fx= (fx- p1 p2) 1) (fx= (load buf p2) 42))
+                                 (dup-walk buf start p2 nstart nlen steps))
+                                ((eq-eq? buf p2 (fx- p1 p2) buf nstart nlen) 1)
+                                (t (dup-walk buf start p2 nstart nlen (fx- steps 1)))))))))))
+
+  ;; Canonical length from the scan totals: any wildcard set collapses to `"*"` (length
+  ;; 1) exactly when the header is valid with wildcards (mixed allowed, or no fields).
+  (def- canon-of ((wc i64) (fc i64) (sum i64) (flags i64)) -> i64
+    (cond ((and (fx>= wc 1) (or (flag-set? flags 2) (fx= fc 0))) 1)
+          ((fx> fc 0) (fx- (fx+ sum (fx* 2 fc)) 2))
+          (t 0)))
+
+  ;; The single self-tail-recursive scan loop. Always tracks a case-insensitive match
+  ;; against the caller name span [ns, ne) (the validator passes an empty span, which
+  ;; no field-name entry can equal, so `matched` stays 0 there). `wantd = 1` asks for
+  ;; the has-dup lookback; 0 skips the 64-entry scan unless FLAG-REJECT-DUPLICATES
+  ;; needs it for -7.
+  ;; Returns (values rc err-off canon-len fc wc matched dupd); mask / unknown / upper /
+  ;; first-field come from the metrics post-pass so the value arity stays bounded.
+  (def- scan ((buf &u8-vec) (start i64) (end i64) (flags i64) (maxf i64)
+              (nbuf &u8-vec) (ns i64) (ne i64) (pos i64) (fc i64) (wc i64) (sum i64)
+              (matched i64) (dupd i64) (wantd i64) (cs i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (requires (and (fx<= start pos) (fx<= pos end)))
+    (decreases (fx- end pos))
+    (bind ((p i64)) (skip-ows buf pos end)
+      (cond
+        ((fx>= p end)
+         (cond ((fx= cs 1)
+                (if (flag-set? flags 1)
+                  (values 0 end (canon-of wc fc sum flags) fc wc matched dupd)
+                  (values -11 end 0 fc wc matched dupd)))
+               ((and (fx= fc 0) (fx= wc 0))
+                (if (flag-set? flags 1)
+                  (values 0 end (canon-of wc fc sum flags) fc wc matched dupd)
+                  (values -2 end 0 fc wc matched dupd)))
+               (t (values 0 end (canon-of wc fc sum flags) fc wc matched dupd))))
+        ((fx= (load buf p) 44)
+         (cond
+           ((flag-set? flags 1)
+            (scan buf start end flags maxf nbuf ns ne (fx+ p 1) fc wc sum matched dupd wantd 1))
+           ((or (fx= cs 1) (and (fx= fc 0) (fx= wc 0)))
+            (values -11 p 0 fc wc matched dupd))
+           (t
+            (scan buf start end flags maxf nbuf ns ne (fx+ p 1) fc wc sum matched dupd wantd 1))))
+        ((fx= (load buf p) 58) (values -4 p 0 fc wc matched dupd))
+        (t (bind ((te i64)) (token-end buf p end)
+             (cond ((fx= te p) (values (bad-class (load buf p)) p 0 fc wc matched dupd))
+                   ((and (fx= (fx- te p) 1) (fx= (load buf p) 42))
+                    (cond ((flag-set? flags 8) (values -8 p 0 fc wc matched dupd))
+                          ((and (fx> fc 0) (not (flag-set? flags 2)))
+                           (values -6 p 0 fc wc matched dupd))
+                          (t (bind ((rc i64) (nx i64)) (after-entry buf te end)
+                               (if (fx< rc 0)
+                                 (values rc nx 0 fc wc matched dupd)
+                                 (scan buf start end flags maxf nbuf ns ne nx fc (fx+ wc 1)
+                                       sum matched dupd wantd 0))))))
+                   ((and (fx>= wc 1) (not (flag-set? flags 2))) (values -6 p 0 fc wc matched dupd))
+                   ((fx>= fc maxf) (values -9 p 0 fc wc matched dupd))
+                   (t (bind ((d i64)) (if (or (flag-set? flags 4) (fx= wantd 1)) (dup-walk buf start p p (fx- te p) 64) 0)
+                        (if (and (fx= d 1) (flag-set? flags 4))
+                          (values -7 p 0 fc wc matched dupd)
+                          (bind ((rc i64) (nx i64)) (after-entry buf te end)
+                            (if (fx< rc 0)
+                              (values rc nx 0 fc wc matched dupd)
+                              (scan buf start end flags maxf nbuf ns ne nx
+                                    (fx+ fc 1) wc (fx+ sum (fx- te p))
+                                    (if (and (fx= matched 0)
+                                             (eq-eq? buf p (fx- te p) nbuf ns (fx- ne ns)))
+                                      1 matched)
+                                    (if (fx= d 1) 1 dupd) wantd 0))))))))))))
+
+  ;; Metrics post-pass over a validated header: common mask, unknown count, has-upper,
+  ;; first-field span. Navigation only (input already proven valid, so every entry is a
+  ;; non-empty token or `*`); wildcards are skipped.
+  (def- metrics ((buf &u8-vec) (start i64) (end i64) (pos i64) (seen i64) (mask i64) (unk i64)
+                 (upper i64) (foff i64) (flen i64))
+    -> (values i64 i64 i64 i64 i64)
+    (requires (and (fx<= start pos) (fx<= pos end)))
+    (decreases (fx- end pos))
+    (bind ((p i64)) (skip-ows buf pos end)
+      (cond ((fx>= p end) (values mask unk upper foff flen))
+            ((fx= (load buf p) 44)
+             (metrics buf start end (fx+ p 1) seen mask unk upper foff flen))
+            ((fx= (load buf p) 58) (values mask unk upper foff flen))
+            (t (bind ((te i64)) (token-end buf p end)
+                 (cond ((and (fx= (fx- te p) 1) (fx= (load buf p) 42))
+                        (bind ((rc i64) (nx i64)) (after-entry buf te end)
+                          (if (fx< rc 0)
+                            (values mask unk upper foff flen)
+                            (metrics buf start end nx seen mask unk upper foff flen))))
+                       (t (bind ((rc i64) (nx i64)) (after-entry buf te end)
+                            (if (fx< rc 0)
+                              (values mask unk upper foff flen)
+                              (let* ((id (common-id buf p (fx- te p)))
+                                     (bit (if (fx>= id 0) (bit-of id) 0))
+                                     (mask2 (if (and (fx>= id 0) (fx= (fxand mask bit) 0))
+                                              (fx+ mask bit) mask)))
+                                (metrics buf start end nx
+                                         (if (fx= seen 0) 1 seen)
+                                         mask2
+                                         (if (fx>= id 0) unk (fx+ unk 1))
+                                         (if (fx= 1 (upper? buf p (fx- te p))) 1 upper)
+                                         (if (fx= seen 0) p foff)
+                                         (if (fx= seen 0) (fx- te p) flen))))))))))))
+
+  ;; Write all twelve meta slots (the tail of a longer record stays untouched).
+  (def- record ((m !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)
+                (s6 i64) (s7 i64) (s8 i64) (s9 i64) (s10 i64) (s11 i64)) -> !i64-vec
+    (let* (((m0 !i64-vec) (i64-vec-set m 0 s0)) ((m1 !i64-vec) (i64-vec-set m0 1 s1))
+          ((m2 !i64-vec) (i64-vec-set m1 2 s2)) ((m3 !i64-vec) (i64-vec-set m2 3 s3))
+          ((m4 !i64-vec) (i64-vec-set m3 4 s4)) ((m5 !i64-vec) (i64-vec-set m4 5 s5))
+          ((m6 !i64-vec) (i64-vec-set m5 6 s6)) ((m7 !i64-vec) (i64-vec-set m6 7 s7))
+          ((m8 !i64-vec) (i64-vec-set m7 8 s8)) ((m9 !i64-vec) (i64-vec-set m8 9 s9))
+          ((m10 !i64-vec) (i64-vec-set m9 10 s10)))
+      (i64-vec-set m10 11 s11)))
+
+  ;; Validate a Vary header value into the caller-owned 12-slot meta record (0 B).
+  ;; Wide (non-fixnum) scalars fail closed with -1 before any i64 conversion.
+  (def vary-validate-into ((buf &u8-vec) (start int) (end int) (flags int) (max-len int)
+                           (max-fields int) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((and (fixnump start) (fixnump end) (fixnump flags) (fixnump max-len) (fixnump max-fields))
+       (validate-core buf start end flags max-len max-fields m))
+      ((u64< (i64-vec-len m) 12) m)
+      (t (record m -1 (arg-off start) 0 0 0 0 0 0 0 0 0 (arg-off flags)))))
+
+  ;; Fixnum-only validator core (the gate above proves every argument).
+  (def- validate-core ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                       (max-fields i64) (m !i64-vec)) -> !i64-vec
+    (cond ((u64< (i64-vec-len m) 12) m)
+          ((not (valid-args? (u8-vec-len buf) start end flags max-len max-fields))
+           (record m -1 start 0 0 0 0 0 0 0 0 0 flags))
+          ((fx> (fx- end start) max-len)
+           (record m -10 end 0 0 0 0 0 0 0 0 0 flags))
+          (t (bind ((rc i64) (off i64) (canon i64) (fc i64) (wc i64) (matched i64) (dupd i64))
+               (scan buf start end flags max-fields buf 0 0 start 0 0 0 0 0 1 0)
+               (if (fx< rc 0)
+                 (record m rc off 0 0 0 0 0 0 0 0 0 flags)
+                 (bind ((mask i64) (unk i64) (upper i64) (foff i64) (flen i64))
+                   (metrics buf start end start 0 0 0 0 -1 0)
+                   (record m 0 off fc (if (fx>= wc 1) 1 0) mask unk upper dupd canon foff flen flags)))))))
+
+  ;; One-shot validation for callers that do not maintain a reusable record (allocates 1 meta vec).
+  (def vary-validate ((buf &u8-vec) (start int) (end int) (flags int) (max-len int)
+                      (max-fields int)) -> !i64-vec
+    (vary-validate-into buf start end flags max-len max-fields (vary-meta-new)))
+
+  ;; True iff the header validates (allocates 1 meta vec).
+  (def vary-valid? ((buf &u8-vec) (start int) (end int) (flags int) (max-len int)
+                    (max-fields int)) -> bool
+    (fx= (vary-meta-rc (vary-validate buf start end flags max-len max-fields)) 0))
+
+  ;; Streaming single-step iterator core. Returns (values off len cid next rc) where rc
+  ;; is 0 (field-name), 1 (wildcard), 2 (done) or a negative validator error. The caller
+  ;; starts at pos = start and calls until rc = 2 or rc < 0. next-pos points at the
+  ;; following comma (or at the token end when only OWS follows), so the caller can
+  ;; detect trailing commas strictly. `first` marks the opening call (leading commas
+  ;; and the empty-header -2 need it). This step is stateless: -6 / -7 / -9 are not
+  ;; enforced here (run vary-validate-into first when they matter).
+  (def- iter-expect ((buf &u8-vec) (start i64) (end i64) (flags i64) (pos i64)
+                     (first bool) (cs i64))
+    -> (values i64 i64 i64 i64 i64)
+    (requires (and (fx<= start pos) (fx<= pos end)))
+    (decreases (fx- end pos))
+    (bind ((p i64)) (skip-ows buf pos end)
+      (cond
+        ((fx>= p end)
+         (cond ((fx= cs 1)
+                (if (flag-set? flags 1) (values end 0 -1 end 2) (values end 0 -1 end -11)))
+               (first
+                (if (flag-set? flags 1) (values end 0 -1 end 2) (values end 0 -1 end -2)))
+               (t (values end 0 -1 end 2))))
+        ((fx= (load buf p) 44)
+         (cond ((flag-set? flags 1)
+                (iter-expect buf start end flags (fx+ p 1) nil 1))
+               ((or (fx= cs 1) first) (values p 0 -1 p -11))
+               (t (iter-expect buf start end flags (fx+ p 1) nil 1))))
+        ((fx= (load buf p) 58) (values p 0 -1 p -4))
+        (t (bind ((te i64)) (token-end buf p end)
+             (cond ((and (fx= (fx- te p) 1) (fx= (load buf p) 42))
+                    (if (flag-set? flags 8)
+                      (values p 0 -1 p -8)
+                      (bind ((rc i64) (nx i64)) (after-entry buf te end)
+                        (if (fx< rc 0)
+                          (values nx 0 -1 nx rc)
+                          (values p 1 -1 nx 1)))))
+                   (t (bind ((rc i64) (nx i64)) (after-entry buf te end)
+                        (if (fx< rc 0)
+                          (values nx 0 -1 nx rc)
+                          (values p (fx- te p) (common-id buf p (fx- te p)) nx 0))))))))))
+
+  ;; Write the 5 iterator slots: [0]=name-off (err-off on error), [1]=name-len,
+  ;; [2]=common-id (-1 wildcard / unknown / error / done), [3]=next-pos (err-off on
+  ;; error, `end` on done), [4]=rc (0 field, 1 wildcard, 2 done, < 0 error). 0 B.
+  (def vary-next-field-into ((buf &u8-vec) (start int) (pos int) (end int) (flags int)
+                             (max-len int) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((and (fixnump start) (fixnump pos) (fixnump end) (fixnump flags) (fixnump max-len))
+       (iter-core buf start pos end flags max-len out))
+      ((u64< (i64-vec-len out) 5) out)
+      (t
+       (let* (((o0 !i64-vec) (i64-vec-set out 0 (arg-off start))) ((o1 !i64-vec) (i64-vec-set o0 1 0))
+             ((o2 !i64-vec) (i64-vec-set o1 2 -1)) ((o3 !i64-vec) (i64-vec-set o2 3 (arg-off start))))
+         (i64-vec-set o3 4 -1)))))
+
+  ;; Fixnum-only iterator core (the gate above proves every argument).
+  (def- iter-core ((buf &u8-vec) (start i64) (pos i64) (end i64) (flags i64)
+                   (max-len i64) (out !i64-vec)) -> !i64-vec
+    (cond ((u64< (i64-vec-len out) 5) out)
+          ((not (and (fix-range? start) (fix-range? pos) (fix-range? end)
+                      (fix-range? flags) (fix-range? max-len)
+                      (fx<= 0 start) (fx<= start pos) (fx<= pos end) (fx<= end (u8-vec-len buf))
+                      (fx<= 0 flags) (fx<= flags 15) (fx<= 0 max-len)))
+           (let* (((o0 !i64-vec) (i64-vec-set out 0 start)) ((o1 !i64-vec) (i64-vec-set o0 1 0))
+                 ((o2 !i64-vec) (i64-vec-set o1 2 -1)) ((o3 !i64-vec) (i64-vec-set o2 3 start)))
+             (i64-vec-set o3 4 -1)))
+          ((fx> (fx- end start) max-len)
+           (let* (((o0 !i64-vec) (i64-vec-set out 0 end)) ((o1 !i64-vec) (i64-vec-set o0 1 0))
+                 ((o2 !i64-vec) (i64-vec-set o1 2 -1)) ((o3 !i64-vec) (i64-vec-set o2 3 end)))
+             (i64-vec-set o3 4 -10)))
+          (t (bind ((off i64) (len i64) (cid i64) (nx i64) (rc i64))
+               (iter-expect buf start end flags pos (fx= pos start) 0)
+               (let* (((o0 !i64-vec) (i64-vec-set out 0 off)) ((o1 !i64-vec) (i64-vec-set o0 1 len))
+                     ((o2 !i64-vec) (i64-vec-set o1 2 cid)) ((o3 !i64-vec) (i64-vec-set o2 3 nx)))
+                 (i64-vec-set o3 4 rc))))))
+
+  ;; Zero-GC cache-key matcher: 2 on wildcard `*` (dominates), 1 on a case-insensitive
+  ;; field-name match, 0 on no match, negative validator rc on an invalid header.
+  ;; The request header name span must be a valid token (1*tchar, which excludes a
+  ;; leading `:`), else -1. The full header is scanned once (errors beat a match, as in
+  ;; the validator).
+  (def vary-contains-field? ((buf &u8-vec) (start int) (end int)
+                             (nbuf &u8-vec) (ns int) (ne int)
+                             (flags int) (max-len int) (max-fields int)) -> i64
+    (if (and (fixnump start) (fixnump end) (fixnump ns) (fixnump ne)
+             (fixnump flags) (fixnump max-len) (fixnump max-fields))
+      (contains-core buf start end nbuf ns ne flags max-len max-fields)
+      -1))
+
+  ;; Fixnum-only matcher core: every bound is proven before (fx- ne ns) runs.
+  (def- contains-core ((buf &u8-vec) (start i64) (end i64)
+                       (nbuf &u8-vec) (ns i64) (ne i64)
+                       (flags i64) (max-len i64) (max-fields i64)) -> i64
+    (cond ((not (and (fix-range? ns) (fix-range? ne) (fix-range? start) (fix-range? end)
+                      (fix-range? flags) (fix-range? max-len) (fix-range? max-fields)
+                      (fx<= 0 ns) (fx< ns ne) (fx<= ne (u8-vec-len nbuf))
+                      (fx<= 0 start) (fx<= start end) (fx<= end (u8-vec-len buf))
+                      (fx<= 0 flags) (fx<= flags 15)
+                      (fx<= 0 max-len) (fx<= 0 max-fields)
+                      (or (not (flag-set? flags 4)) (fx<= max-fields 64))))
+           -1)
+          ((not (range-tchar? nbuf ns (fx- ne ns))) -1)
+          ((fx> (fx- end start) max-len) -10)
+          (t (bind ((rc i64) (off i64) (canon i64) (fc i64) (wc i64) (matched i64) (dupd i64))
+               (scan buf start end flags max-fields nbuf ns ne start 0 0 0 0 0 0 0)
+               (cond ((fx< rc 0) rc)
+                     ((fx>= wc 1) 2)
+                     ((fx= matched 1) 1)
+                     (t 0))))))
+
+  ;; Canonical form byte length, or the validator rc (< 0) on an invalid header. 0 B.
+  (def vary-canonical-size ((buf &u8-vec) (start int) (end int) (flags int) (max-len int)
+                            (max-fields int)) -> i64
+    (if (and (fixnump start) (fixnump end) (fixnump flags) (fixnump max-len) (fixnump max-fields))
+      (size-core buf start end flags max-len max-fields)
+      -1))
+
+  ;; Fixnum-only canonical-size core (the gate above proves every argument).
+  (def- size-core ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                   (max-fields i64)) -> i64
+    (cond ((not (valid-args? (u8-vec-len buf) start end flags max-len max-fields)) -1)
+          ((fx> (fx- end start) max-len) -10)
+          (t (bind ((rc i64) (off i64) (canon i64) (fc i64) (wc i64) (matched i64) (dupd i64))
+               (scan buf start end flags max-fields buf 0 0 start 0 0 0 0 0 0 0)
+               (if (fx< rc 0) rc canon)))))
+
+  ;; Copy one byte range into dst lowercased, starting at wp (room is precomputed).
+  (def- copy-lower ((buf &u8-vec) (dst !u8-vec) (sp i64) (wp i64) (rem i64)) -> !u8-vec
+    (requires (fx>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 0) dst
+      (copy-lower buf (put-u8 dst wp (lo (load buf sp))) (fx+ sp 1) (fx+ wp 1) (fx- rem 1))))
+
+  ;; Field write walk over a validated wildcard-free header (the emitter short-circuits
+  ;; any header with a `*` to the dominating `"*"` before calling this).
+  (def- write-scan ((buf &u8-vec) (start i64) (end i64) (dst !u8-vec)
+                    (pos i64) (fc i64) (wp i64)) -> !u8-vec
+    (requires (and (fx<= start pos) (fx<= pos end)))
+    (decreases (fx- end pos))
+    (bind ((p i64)) (skip-ows buf pos end)
+      (cond
+        ((fx>= p end) dst)
+        ((fx= (load buf p) 44)
+         (write-scan buf start end dst (fx+ p 1) fc wp))
+        ((fx= (load buf p) 58) dst)
+        (t
+         (bind ((te i64)) (token-end buf p end)
+           (bind ((rc i64) (nx i64)) (after-entry buf te end)
+             (cond
+               ((fx< rc 0) dst)
+               ((fx> fc 0)
+                (write-scan buf start end
+                            (copy-lower buf
+                                      (put-u8 (put-u8 dst wp 44) (fx+ wp 1) 32)
+                                      p (fx+ wp 2) (fx- te p))
+                            nx (fx+ fc 1) (fx+ (fx+ wp 2) (fx- te p))))
+               (t
+                (write-scan buf start end
+                            (copy-lower buf dst p wp (fx- te p))
+                            nx (fx+ fc 1) (fx+ wp (fx- te p)))))))))))
+
+  ;; Canonical emitter: lowercase field names, `", "` joins, any `*` collapses to `"*"`.
+  ;; Re-validates the header and checks 0 <= wp and room BEFORE writing a single byte;
+  ;; dst is 100% untouched on any refusal. 0 B.
+  (def vary-emit-canonical-into ((buf &u8-vec) (start int) (end int) (dst !u8-vec) (wp int)
+                                 (flags int) (max-len int) (max-fields int)) -> !u8-vec
+    (if (and (fixnump wp) (fixnump start) (fixnump end) (fixnump flags)
+             (fixnump max-len) (fixnump max-fields))
+      (emit-core buf start end dst wp flags max-len max-fields)
+      dst))
+
+  ;; Fixnum-only emitter core (the gate above proves every argument).
+  (def- emit-core ((buf &u8-vec) (start i64) (end i64) (dst !u8-vec) (wp i64)
+                   (flags i64) (max-len i64) (max-fields i64)) -> !u8-vec
+    (cond ((not (and (fix-range? wp) (fx<= 0 wp) (fx<= wp (u8-vec-len dst)))) dst)
+          ((not (valid-args? (u8-vec-len buf) start end flags max-len max-fields)) dst)
+          ((fx> (fx- end start) max-len) dst)
+          (t (bind ((rc i64) (off i64) (canon i64) (fc i64) (wc i64) (matched i64) (dupd i64))
+               (scan buf start end flags max-fields buf 0 0 start 0 0 0 0 0 0 0)
+               (cond ((fx< rc 0) dst)
+                     ((fx> (fx+ wp canon) (u8-vec-len dst)) dst)
+                     ((fx>= wc 1) (put-u8 dst wp 42))
+                     (t (write-scan buf start end dst start 0 wp))))))))

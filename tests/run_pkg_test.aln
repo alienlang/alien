@@ -511,6 +511,13 @@
 ;;;         all native modes, -O1/-O2 contracts, compact Wasm32/AArch64, 60,000 independent oracle
 ;;;         response headers, scratch mutations (100% non-equivalent kills), and every public zero-alloc
 ;;;         API at -O1/-O2/-Os with an exact 0 B delta across 10,000 rounds under GC64K.
+;;;   vary_header_checked RFC 9110 Section 12.5.5 Vary header strict zero-GC validator,
+;;;         streaming field-name iterator, cache-key matcher and canonical lowercase emitter:
+;;;         -O1/-O2/GC64K, --check-contracts, -O2 --fail-on-opt-fallback (check-only and
+;;;         --out-obj on x86-64 and AArch64), exact 0 B allocation probes at -O1/-O2/-Os,
+;;;         AArch64 under qemu-aarch64, Wasm32 compact on a 200 KiB node stack, a 60,000-trial
+;;;         independent Python oracle, timed O(1) 1 MiB refusals plus N-vs-4N scaling, and
+;;;         the scratch-only mutation sweep in the full tier (100% non-equivalent kills).
 ;;;   semver_range_checked semver_range_checked zero-GC SemVer 2.0 comparator and range validator,
 ;;;         satisfies? evaluator, and canonical comparator emitter (--strict-types --caps none,
 ;;;         --check-contracts at -O1/-O2, -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64,
@@ -2285,6 +2292,7 @@
     ((equal name "accept_encoding_checked") '(("-4" "gc-probe" "--args" "(0001)") ("-8000" "gc-probe" "--args" "(2000)")))
     ((equal name "range_header_checked") '(("1000" "gc-probe-0") ("1000" "gc-probe-1000") ("0" "gc-probe")))
     ((equal name "content_range_checked") '(("\"CONTENT_RANGE_GC_OK\"" "gc-probe-00000") ("\"CONTENT_RANGE_GC_OK\"" "gc-probe-10000") ("\"CONTENT_RANGE_GC_OK\"" "gc-probe")))
+    ((equal name "vary_header_checked") '(("\"VARY_GC_PROBE_OK\"" "gc-probe-0") ("\"VARY_GC_PROBE_OK\"" "gc-probe-2000")))
     ((equal name "iban_checked") '(("\"IBAN_GC_PROBE_OK\"" "gc-probe-0") ("\"IBAN_GC_PROBE_OK\"" "gc-probe-10000")))
     ;; The mutation suite measures gc-refusal-probe and gc-extreme-probe at
     ;; 0/20000 rounds with an exact 0 B growth limit at -O1/-O2/-Os.
@@ -5507,6 +5515,452 @@
     (run-content-disp-alloc repo-dir alien tmp-dir "-O1")
     (run-content-disp-alloc repo-dir alien tmp-dir "-O2")
     (run-content-disp-alloc repo-dir alien tmp-dir "-Os")))
+
+;; Build the vary_header_checked suite with `opt`; 2000 probe rounds must allocate exactly as much as none.
+(def- run-vary-alloc-opt ((repo-dir str) (alien str) (tmp-dir str) (opt str)
+                          (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir (cat "vary_header_checked" opt)))
+         (built (run-marker-check repo-dir (cat "vary_header_checked allocation probe build " opt)
+                  (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                        "--file" "tests/stdlib/checked/http/vary_header_checked_test.aln" "--bin" bin)
+                  nil nil tally)))
+    (if (not (sh/file-p bin)) built
+      (let* ((r0 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-0") ""))
+             (o0 (cat (at r0 1) (at r0 2)))
+             (rn (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-2000") ""))
+             (on (cat (at rn 1) (at rn 2)))
+             (a0 (stat-figure o0 "ALLOC_BYTES="))
+             (an (stat-figure on "ALLOC_BYTES="))
+             (ok (and (fx= (at r0 0) 0) (fx= (at rn 0) 0) (s/contains o0 "VARY_GC_PROBE_OK")
+                      (s/contains on "VARY_GC_PROBE_OK") (fx> a0 0) (fx= an a0))))
+        (print (cat (if ok "[PASS] " "[FAIL] ") "vary_header_checked " opt " 0 B per round at GC64K: 0 rounds="
+                    (str a0) " B, 2000 rounds=" (str an) " B"))
+        (if ok (cons (fx+ (car built) 1) (cdr built)) (cons (car built) (fx+ (cdr built) 1)))))))
+
+;; Exact 0 B GC64K allocation probes at -O1, -O2 and -Os.
+(def- run-vary-alloc ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (->> tally
+    (run-vary-alloc-opt repo-dir alien tmp-dir "-O1")
+    (run-vary-alloc-opt repo-dir alien tmp-dir "-O2")
+    (run-vary-alloc-opt repo-dir alien tmp-dir "-Os")))
+
+;; Emit the vary_header_checked module as a -O2 object for `target`; the object route may not report a fallback either.
+(def- run-vary-obj ((repo-dir str) (alien str) (tmp-dir str) (target str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (run-marker-check repo-dir (cat "vary_header_checked module --out-obj -O2 --fail-on-opt-fallback " target)
+    (list alien "-O2" "--target" target "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib"
+          "--file" "lib/checked_http_mods/vary_header_checked.aln" "--out-obj" (sh/path-join tmp-dir (cat "vary_header_checked_" target ".o")))
+    nil "0 fallback(s)" tally))
+
+;; Fastest wall time in ns of n runs of the 1 MiB early refusals, or -1 if one fails.
+(def- vary-early-ns ((bin str) (n i64) (best i64)) -> i64 (!io !exec)
+  (if (fx= n 0) best
+    (let* ((t0 (sys-time-ns)) (r (sh/exec-timeout 60 nil (list bin "--call" "early-refusals") "")) (ns (fx- (sys-time-ns) t0)))
+      (if (not (and (fx= (at r 0) 0) (s/contains (at r 1) "VARY_EARLY_REFUSALS_OK"))) -1
+        (vary-early-ns bin (fx- n 1) (if (or (fx= best 0) (fx< ns best)) ns best))))))
+
+;; Independent Python RFC 9110 12.5.5 baseline: 60,000 randomized and adversarial
+;; trials over validator, iterator, matcher and emitter ([SKIP] without python3).
+(def- run-vary-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((py (sh/sys-which "python3"))
+        (code (cat "import random, subprocess, sys, pathlib\n"
+                    "r = random.Random(138)\n"
+                    "TCH = frozenset(b\"!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~\")\n"
+                    "COMMON = ['accept-encoding', 'accept-language', 'accept', 'origin', 'user-agent', 'cookie',\n"
+                    "          'authorization', 'accept-charset', 'range', 'save-data']\n"
+                    "SEPS = [34, 40, 41, 44, 47, 58, 59, 60, 61, 62, 63, 64, 91, 92, 93, 123, 125]\n"
+                    "\n"
+                    "\n"
+                    "def badclass(b):\n"
+                    "    return -12 if b < 32 or b >= 127 else -3\n"
+                    "\n"
+                    "\n"
+                    "def common_id(word):\n"
+                    "    try:\n"
+                    "        return COMMON.index(word.lower().decode())\n"
+                    "    except Exception:\n"
+                    "        return -1\n"
+                    "\n"
+                    "\n"
+                    "def after_entry(data, te, n):\n"
+                    "    p = te\n"
+                    "    while p < n and data[p] in (9, 32):\n"
+                    "        p += 1\n"
+                    "    if p >= n:\n"
+                    "        return (0, te)\n"
+                    "    if data[p] == 44:\n"
+                    "        return (0, p)\n"
+                    "    if data[p] in TCH:\n"
+                    "        return (-5, p)\n"
+                    "    return (badclass(data[p]), p)\n"
+                    "\n"
+                    "\n"
+                    "def ref_validate(data, flags, maxlen, maxfields):\n"
+                    "    if flags < 0 or flags > 15 or maxlen < 0 or maxfields < 0 or (flags & 4 and maxfields > 64):\n"
+                    "        return (-1, 0, 0, 0, b'', [])\n"
+                    "    n = len(data)\n"
+                    "    if n > maxlen:\n"
+                    "        return (-10, n, 0, 0, b'', [])\n"
+                    "    fc = 0\n"
+                    "    wc = 0\n"
+                    "    total = 0\n"
+                    "    p = 0\n"
+                    "    cs = 0\n"
+                    "    seen = []\n"
+                    "    fields = []\n"
+                    "    while True:\n"
+                    "        while p < n and data[p] in (9, 32):\n"
+                    "            p += 1\n"
+                    "        if p >= n:\n"
+                    "            if cs == 1:\n"
+                    "                if flags & 1:\n"
+                    "                    break\n"
+                    "                return (-11, n, 0, 0, b'', [])\n"
+                    "            if fc == 0 and wc == 0:\n"
+                    "                if flags & 1:\n"
+                    "                    break\n"
+                    "                return (-2, n, 0, 0, b'', [])\n"
+                    "            break\n"
+                    "        b = data[p]\n"
+                    "        if b == 44:\n"
+                    "            if flags & 1:\n"
+                    "                p += 1\n"
+                    "                cs = 1\n"
+                    "                continue\n"
+                    "            if cs == 1 or (fc == 0 and wc == 0):\n"
+                    "                return (-11, p, 0, 0, b'', [])\n"
+                    "            p += 1\n"
+                    "            cs = 1\n"
+                    "            continue\n"
+                    "        if b == 58:\n"
+                    "            return (-4, p, 0, 0, b'', [])\n"
+                    "        te = p\n"
+                    "        while te < n and data[te] in TCH:\n"
+                    "            te += 1\n"
+                    "        if te == p:\n"
+                    "            return (badclass(b), p, 0, 0, b'', [])\n"
+                    "        if te - p == 1 and b == 42:\n"
+                    "            if flags & 8:\n"
+                    "                return (-8, p, 0, 0, b'', [])\n"
+                    "            if fc > 0 and not flags & 2:\n"
+                    "                return (-6, p, 0, 0, b'', [])\n"
+                    "            rc2, nx = after_entry(data, te, n)\n"
+                    "            if rc2 < 0:\n"
+                    "                return (rc2, nx, 0, 0, b'', [])\n"
+                    "            wc += 1\n"
+                    "            fields.append((p, 1, -1))\n"
+                    "            p = nx\n"
+                    "            cs = 0\n"
+                    "            continue\n"
+                    "        if wc >= 1 and not flags & 2:\n"
+                    "            return (-6, p, 0, 0, b'', [])\n"
+                    "        if fc >= maxfields:\n"
+                    "            return (-9, p, 0, 0, b'', [])\n"
+                    "        if flags & 4:\n"
+                    "            low = data[p:te].lower()\n"
+                    "            for (so, sl) in seen:\n"
+                    "                if data[so:so + sl].lower() == low:\n"
+                    "                    return (-7, p, 0, 0, b'', [])\n"
+                    "        rc2, nx = after_entry(data, te, n)\n"
+                    "        if rc2 < 0:\n"
+                    "            return (rc2, nx, 0, 0, b'', [])\n"
+                    "        seen.append((p, te - p))\n"
+                    "        fields.append((p, te - p, common_id(data[p:te])))\n"
+                    "        fc += 1\n"
+                    "        total += te - p\n"
+                    "        p = nx\n"
+                    "        cs = 0\n"
+                    "    if wc >= 1 and (flags & 2 or fc == 0):\n"
+                    "        canon = b'*'\n"
+                    "    elif fc > 0:\n"
+                    "        canon = b', '.join(data[o:o + l].lower() for (o, l, c) in fields if not (l == 1 and data[o] == 42))\n"
+                    "    else:\n"
+                    "        canon = b''\n"
+                    "    return (0, n, fc, wc, canon, fields)\n"
+                    "\n"
+                    "\n"
+                    "def ref_entries(data, flags, maxlen):\n"
+                    "    n = len(data)\n"
+                    "    if flags < 0 or flags > 15 or maxlen < 0:\n"
+                    "        return ([], -1, 0)\n"
+                    "    if n > maxlen:\n"
+                    "        return ([], -10, n)\n"
+                    "    p = 0\n"
+                    "    cs = 0\n"
+                    "    first = True\n"
+                    "    fields = []\n"
+                    "    while True:\n"
+                    "        while p < n and data[p] in (9, 32):\n"
+                    "            p += 1\n"
+                    "        if p >= n:\n"
+                    "            if cs == 1 and not flags & 1:\n"
+                    "                return (fields, -11, n)\n"
+                    "            if first and not flags & 1:\n"
+                    "                return (fields, -2, n)\n"
+                    "            return (fields, 2, n)\n"
+                    "        b = data[p]\n"
+                    "        if b == 44:\n"
+                    "            if flags & 1:\n"
+                    "                p += 1\n"
+                    "                cs = 1\n"
+                    "                first = False\n"
+                    "                continue\n"
+                    "            if cs == 1 or first:\n"
+                    "                return (fields, -11, p)\n"
+                    "            p += 1\n"
+                    "            cs = 1\n"
+                    "            first = False\n"
+                    "            continue\n"
+                    "        if b == 58:\n"
+                    "            return (fields, -4, p)\n"
+                    "        te = p\n"
+                    "        while te < n and data[te] in TCH:\n"
+                    "            te += 1\n"
+                    "        if te == p:\n"
+                    "            return (fields, badclass(b), p)\n"
+                    "        if te - p == 1 and b == 42:\n"
+                    "            if flags & 8:\n"
+                    "                return (fields, -8, p)\n"
+                    "            rc2, nx = after_entry(data, te, n)\n"
+                    "            if rc2 < 0:\n"
+                    "                return (fields, rc2, nx)\n"
+                    "            fields.append((p, 1, -1))\n"
+                    "            p = nx\n"
+                    "            cs = 0\n"
+                    "            first = False\n"
+                    "            continue\n"
+                    "        rc2, nx = after_entry(data, te, n)\n"
+                    "        if rc2 < 0:\n"
+                    "            return (fields, rc2, nx)\n"
+                    "        fields.append((p, te - p, common_id(data[p:te])))\n"
+                    "        p = nx\n"
+                    "        cs = 0\n"
+                    "        first = False\n"
+                    "\n"
+                    "\n"
+                    "def ref_match(data, flags, maxlen, maxfields, name):\n"
+                    "    if len(name) == 0 or any(b not in TCH for b in name):\n"
+                    "        return -1\n"
+                    "    rc, off, fc, wc, canon, fields = ref_validate(data, flags, maxlen, maxfields)\n"
+                    "    if rc < 0:\n"
+                    "        return rc\n"
+                    "    if wc >= 1:\n"
+                    "        return 2\n"
+                    "    nl = name.lower()\n"
+                    "    for (o, l, c) in fields:\n"
+                    "        if l == 1 and data[o] == 42:\n"
+                    "            continue\n"
+                    "        if data[o:o + l].lower() == nl:\n"
+                    "            return 1\n"
+                    "    return 0\n"
+                    "\n"
+                    "\n"
+                    "def mangle(w):\n"
+                    "    return ''.join(c.upper() if r.random() < 0.3 else c for c in w)\n"
+                    "\n"
+                    "\n"
+                    "def rand_token():\n"
+                    "    k = r.randrange(10)\n"
+                    "    if k < 4:\n"
+                    "        return mangle(r.choice(COMMON))\n"
+                    "    if k == 4:\n"
+                    "        return '*'\n"
+                    "    n = 1 + r.randrange(24)\n"
+                    "    alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&\\'*+-.^_`|~'\n"
+                    "    return ''.join(r.choice(alpha) for _ in range(n))\n"
+                    "\n"
+                    "\n"
+                    "def rand_ows():\n"
+                    "    return ''.join(r.choice([' ', '\\t']) for _ in range(r.randrange(4)))\n"
+                    "\n"
+                    "\n"
+                    "def rand_list():\n"
+                    "    parts = []\n"
+                    "    for _ in range(1 + r.randrange(6)):\n"
+                    "        parts.append(rand_token())\n"
+                    "    s = parts[0]\n"
+                    "    for t in parts[1:]:\n"
+                    "        s += rand_ows() + ',' + rand_ows() + t\n"
+                    "    if r.random() < 0.4:\n"
+                    "        s = rand_ows() + s\n"
+                    "    if r.random() < 0.4:\n"
+                    "        s = s + rand_ows()\n"
+                    "    return s\n"
+                    "\n"
+                    "\n"
+                    "FLAGPOOL = [0, 0, 0, 1, 1, 2, 2, 3, 4, 5, 8, 9, 10, 12, 15, 16, 32]\n"
+                    "MFPOOL = [0, 1, 2, 3, 7, 64, 65, 4096]\n"
+                    "\n"
+                    "\n"
+                    "def rand_name():\n"
+                    "    k = r.randrange(12)\n"
+                    "    if k < 5:\n"
+                    "        return mangle(r.choice(COMMON))\n"
+                    "    if k < 9:\n"
+                    "        return rand_token().replace('*', 'q')\n"
+                    "    if k == 9:\n"
+                    "        return ''\n"
+                    "    if k == 10:\n"
+                    "        return r.choice(['A B', 'A:B', ':b', 'a;b', 'a/b', 'a,b'])\n"
+                    "    return 'X-Extra-' + str(r.randrange(50))\n"
+                    "\n"
+                    "\n"
+                    "def metrics(data, fields):\n"
+                    "    mask = 0\n"
+                    "    unk = 0\n"
+                    "    upper = 0\n"
+                    "    foff = -1\n"
+                    "    flen = 0\n"
+                    "    dup = 0\n"
+                    "    seen = []\n"
+                    "    for (o, l, c) in fields:\n"
+                    "        if l == 1 and data[o] == 42:\n"
+                    "            continue\n"
+                    "        if c >= 0:\n"
+                    "            mask |= (1 << c)\n"
+                    "        else:\n"
+                    "            unk += 1\n"
+                    "        if any(65 <= b <= 90 for b in data[o:o + l]):\n"
+                    "            upper = 1\n"
+                    "        if foff == -1:\n"
+                    "            foff = o\n"
+                    "            flen = l\n"
+                    "        low = data[o:o + l].lower()\n"
+                    "        for prev in seen[-64:]:\n"
+                    "            if prev == low:\n"
+                    "                dup = 1\n"
+                    "                break\n"
+                    "        seen.append(low)\n"
+                    "    return (mask, unk, upper, dup, foff, flen)\n"
+                    "\n"
+                    "\n"
+                    "cases = []\n"
+                    "for _ in range(30000):\n"
+                    "    cases.append((r.choice(FLAGPOOL), r.choice(MFPOOL), rand_name(), rand_list()))\n"
+                    "seeds = [c[3] for c in cases[:400]]\n"
+                    "for s in seeds:\n"
+                    "    b = s.encode()\n"
+                    "    for _ in range(37):\n"
+                    "        op = r.randrange(5)\n"
+                    "        bb = bytearray(b)\n"
+                    "        if op == 0 and len(bb) > 0:\n"
+                    "            bb[r.randrange(len(bb))] = r.randrange(256)\n"
+                    "        elif op == 1:\n"
+                    "            pos = r.randrange(len(bb) + 1)\n"
+                    "            bb[pos:pos] = [r.randrange(256)]\n"
+                    "        elif op == 2 and len(bb) > 0:\n"
+                    "            del bb[r.randrange(len(bb))]\n"
+                    "        elif op == 3 and len(bb) > 0:\n"
+                    "            bb = bb[:r.randrange(len(bb) + 1)]\n"
+                    "        else:\n"
+                    "            bb += bytes([r.randrange(256) for _ in range(r.randrange(6))])\n"
+                    "        cases.append((r.choice(FLAGPOOL), r.choice(MFPOOL), rand_name(), bb))\n"
+                    "for s in seeds[:200]:\n"
+                    "    b = s.encode()\n"
+                    "    for q in range(0, len(b) + 1, 3):\n"
+                    "        cases.append((r.choice(FLAGPOOL), r.choice(MFPOOL), rand_name(), b[:q]))\n"
+                    "for byte in range(256):\n"
+                    "    for fl in (0, 1, 2, 8):\n"
+                    "        cases.append((fl, 4096, 'a', bytes([byte])))\n"
+                    "edge_inputs = ['', ' ', '\\t', '   ', ',', ',,', ', ,', ',A', 'A,', 'A,,B', 'A, ,B', '*', '*,*',\n"
+                    "               '*, *, *', ':', ':a', 'A:', 'A B', 'A\\tB', 'a,a', 'A,A', 'accept,ACCEPT',\n"
+                    "               'Accept, AcceptX', '!', 'a', 'Z', '0', '9', '-', '_', '~', 'a*b', 'aBcDeFgHiJ' * 40]\n"
+                    "for s in edge_inputs:\n"
+                    "    for fl in (0, 1, 2, 3, 4, 8, 15):\n"
+                    "        cases.append((fl, 4096, 'accept', s))\n"
+                    "    cases.append((16, 4096, 'a', s))\n"
+                    "    cases.append((4, 65, 'a', s))\n"
+                    "    cases.append((0, 1, 'a', s))\n"
+                    "cases.append((0, 4096, 'a', 'Ab, ' * 1400))\n"
+                    "cases.append((0, 4096, 'a', 'A' * 5000))\n"
+                    "cases.append((0, 4096, 'a', '*, ' * 1500 + '*'))\n"
+                    "while len(cases) < 60000:\n"
+                    "    cases.append((r.choice(FLAGPOOL), r.choice(MFPOOL), rand_name(), rand_list()))\n"
+                    "cases = cases[:60000]\n"
+                    "assert len(cases) == 60000\n"
+                    "lines = []\n"
+                    "for idx, (fl, mf, nm, inp) in enumerate(cases):\n"
+                    "    data = inp.encode() if isinstance(inp, str) else bytes(inp)\n"
+                    "    nm_b = nm.encode() if isinstance(nm, str) else bytes(nm)\n"
+                    "    if idx % 7 == 0 and len(data) > 0:\n"
+                    "        start = 1 + (idx % 5)\n"
+                    "        wp = idx % 6\n"
+                    "        full = bytes([239] * start) + data\n"
+                    "    elif idx % 11 == 0:\n"
+                    "        start = 0\n"
+                    "        wp = idx % 6\n"
+                    "        full = data\n"
+                    "    else:\n"
+                    "        start = 0\n"
+                    "        wp = 0\n"
+                    "        full = data\n"
+                    "    rc, off, fc, wc, canon, fields = ref_validate(data, fl, 4096, mf)\n"
+                    "    off = off + start\n"
+                    "    efields, itrc, itoff = ref_entries(data, fl, 4096)\n"
+                    "    itoff = itoff + start\n"
+                    "    efields = [(o + start, l, c) for (o, l, c) in efields]\n"
+                    "    fstr = ';'.join('%d,%d,%d' % t for t in efields)\n"
+                    "    m = ref_match(data, fl, 4096, mf, nm_b)\n"
+                    "    mask, unk, upper, dup, foff, flen = metrics(data, fields) if rc == 0 else (0, 0, 0, 0, 0, 0)\n"
+                    "    if rc == 0 and foff != -1:\n"
+                    "        foff = foff + start\n"
+                    "    wc01 = 1 if wc >= 1 else 0\n"
+                    "    lines.append('%d\\t%d\\t%s\\t%s\\t%d\\t%d\\t%d\\t%s\\t%d\\t%d\\t%d\\t%d\\t%d\\t%d\\t%d\\t%d\\t%s\\t%d\\t%d\\t%d\\t%d\\n'\n"
+                    "                 % (fl, mf, nm_b.hex(), full.hex(), rc, off, m, canon.hex(), fc, wc01, mask, unk, upper, dup, foff, flen, fstr, itrc, itoff, start, wp))\n"
+                    "p = pathlib.Path(sys.argv[2])\n"
+                    "p.write_text(''.join(lines))\n"
+                    "v = subprocess.run([sys.argv[1], '--gc-size', '65536', '--call', 'oracle', '--file-arg', str(p)],\n"
+                    "                   capture_output=True, text=True, timeout=300)\n"
+                    "if v.returncode or v.stdout.strip() != '60000':\n"
+                    "    print(v.stdout[-2000:])\n"
+                    "    print(v.stderr[-2000:])\n"
+                    "    raise SystemExit(1)\n"
+                    "print('VARY_ORACLE_OK 60000 trials 0 mismatches')\n")))
+    (if (null py)
+      (progn (print "[SKIP] vary_header_checked oracle: python3 not found") tally)
+      (let* ((bin (sh/path-join tmp-dir "vary_oracle_o2"))
+             (built (run-marker-check repo-dir "vary_header_checked oracle build -O2"
+                      (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                            "--file" "tests/stdlib/checked/http/vary_header_checked_test.aln" "--bin" bin)
+                      nil nil tally)))
+        (if (not (sh/file-p bin)) built
+          (run-line-check repo-dir "vary_header_checked Python RFC 9110 oracle"
+            (list py "-c" code bin (sh/path-join tmp-dir "vary_oracle.txt"))
+            nil "VARY_ORACLE_OK 60000 trials 0 mismatches" built))))))
+
+;; Scratch-only production operator sweep (minutes-long, full tier only). Mutant
+;; library copies compile under the temp dir; the repo tree is never touched.
+(def- run-vary-mutation ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (if (pkg-fast-p)
+    (progn (print "[SKIP] vary_header_checked scratch mutation sweep: fast tier") tally)
+    (run-marker-check repo-dir "vary_header_checked scratch mutation sweep (100% non-equivalent kills)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/stdlib/checked/http/vary_header_checked_mutation.aln"
+            alien (sh/path-join tmp-dir "vary_mutation"))
+      nil "VARY_MUTATION" tally)))
+
+;; Section vary_header_checked: strict RFC 9110 12.5.5 Vary conformance in every native
+;; mode with contracts, on AArch64 and Wasm32 compact (also on a small stack), check-only
+;; and object fallback gates, exact 0 B allocation probes at -O1/-O2/-Os, a 60,000-trial
+;; Python oracle, timed O(1) 1 MiB refusals plus 4-shape N-vs-4N scaling, and the
+;; scratch-only mutation sweep (full tier only).
+(def run-vary-header-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((t1 (->> tally
+               (run-checked-codec-wasm-stack repo-dir alien tmp-dir "vary_header_checked"
+                 "tests/stdlib/checked/http/vary_header_checked_test.aln" "VARY_HEADER_CHECKED_OK ALL_TESTS_PASSED"
+                 nil t)
+               (run-modes repo-dir alien "vary_header_checked --check-contracts" "tests/stdlib/checked/http/vary_header_checked_test.aln"
+                 (list "--strict-types" "--caps" "none" "--check-contracts") "VARY_HEADER_CHECKED_OK ALL_TESTS_PASSED" (opt-modes))
+               (run-opt-fallback-check repo-dir alien "vary_header_checked module -O2 --fail-on-opt-fallback"
+                 "lib/checked_http_mods/vary_header_checked.aln" nil)
+               (run-vary-obj repo-dir alien tmp-dir "x86-64-linux")
+               (run-vary-obj repo-dir alien tmp-dir "aarch64-linux")
+               (run-modes-call repo-dir alien "vary_header_checked 4-shape N-vs-4N scaling"
+                 "tests/stdlib/checked/http/vary_header_checked_time.aln" (list "--strict-types" "--caps" "io") "main" nil
+                 "VARY_SCALING_OK" (list 'o2))
+               (run-vary-alloc repo-dir alien tmp-dir)
+               (run-vary-oracle repo-dir alien tmp-dir)))
+         (ns (vary-early-ns (sh/path-join tmp-dir "vary_header_checked-O2") 5 0)) (ok (and (fx> ns 0) (fx< ns 25000000))))
+    (progn (print (cat (if ok "[PASS] " "[FAIL] ") "vary_header_checked 10000 O(1) refusals of 1 MiB with process start, best of 5: " (str (fx/ ns 1000)) " us (< 25000)"))
+      (if ok (cons (fx+ (car t1) 1) (cdr t1)) (cons (car t1) (fx+ (cdr t1) 1))))))
 
 ;; Verify iban-meta-rc allocates exact 0 B at -O1/-O2/-Os GC64K on out-of-fixnum values (2^60, INT64_MAX, INT64_MIN).
 (def- run-iban-meta-rc-big-opt ((repo-dir str) (alien str) (tmp-dir str) (opt str) (src str) (strict-opt bool)
@@ -9821,6 +10275,8 @@
       (r run-marker-check "content_range_checked scratch source mutation sweep (100% non-equivalent kills)"
         ((repo "build/alien-run") "--lib-dir" "lib" "tests/stdlib/checked/http/content_range_checked_mutation.aln" alien
           (tmp "content_range_mutation")) nil "CONTENT_RANGE_MUTATION")))
+    ;; Section vary_header_checked: strict RFC 9110 12.5.5 Vary conformance, contracts, probes and oracle.
+    (sec "vary_header_checked" '((rat run-vary-header-checked) (rat run-vary-mutation)))
     ;; Section iban_checked: ISO 13616 IBAN + ISO 7064 Mod-97-10 conformance, contracts (-O1/-O2), and 0 B probe.
     (sec "iban_checked" '((rat run-checked-codec "iban_checked" "tests/stdlib/checked/data/iban_checked_test.aln" "IBAN_CHECKED_OK ALL_TESTS_PASSED")
       (ra run-modes "iban_checked --strict-types --caps none --check-contracts" "tests/stdlib/checked/data/iban_checked_test.aln"
@@ -10577,7 +11033,7 @@
            (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked" "uri_template_checked" "varint_checked"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg"
+    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "css_color_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -10689,7 +11145,7 @@
    (append (media-sections)
            (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked" "uri_template_checked" "varint_checked"
     "ropecrdt" "tls13" "http2" "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
