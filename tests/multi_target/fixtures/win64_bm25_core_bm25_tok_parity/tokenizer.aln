@@ -1,0 +1,88 @@
+(import text.bm25_tok :as tok)
+(import str :as s)
+
+;; Serialize raw text as hex so non-ASCII bytes are compared without terminal conversions.
+(def- hexes ((tokens (list str))) -> (list str)
+  (if (null tokens) nil (cons (s/bytes-to-hex (car tokens)) (hexes (cdr tokens)))))
+
+;; Build raw UTF-8 and malformed sequences from explicit octets.
+(def- raw ((hex str)) -> str (or (s/hex-to-bytes hex) (error "bad hex fixture")))
+
+;; Compare the scalar lowercasing and classification of each probe byte.
+(def- scalar-rows ((bytes (list i64))) -> any !io
+  (if (null bytes) nil
+    (let ((c (car bytes)))
+      (print (cat "scalar-" (str c) "=" (str (tok/ascii-lower c)) "," (if (tok/ascii-alnum? c) "1" "0")))
+      (scalar-rows (cdr bytes)))))
+
+;; Emit the complete sequence of folded tokens.
+(def- tokens-row ((name str) (text str) (opts tok/TokOpts)) -> any !io
+  (print (cat name "=" (string-join (hexes (tok/tokenize-opts text opts)) ","))))
+
+;; Show whether a folded token survives the configured filters and how it stems.
+(def- norm-row ((name str) (word str) (opts tok/TokOpts)) -> any !io
+  (print (cat name "=" (s/bytes-to-hex (tok/normalize-token word opts)))))
+
+;; Probe both sides of both byte-length boundaries with the same options.
+(def- normalize-rows () -> any !io
+  (let ((opts (tok/make-tokopts nil nil 4 7))
+        (english (tok/english-tok-opts)))
+    (norm-row "lo-below" "quz" opts)
+    (norm-row "lo-at" "quzz" opts)
+    (norm-row "lo-above" "quzzz" opts)
+    (norm-row "hi-below" "quzzzz" opts)
+    (norm-row "hi-at" "quzzzzz" opts)
+    (norm-row "hi-above" "quzzzzzz" opts)
+    (norm-row "utf8-lo-below" (raw "c3a978") opts)
+    (norm-row "utf8-lo-at" (raw "c3a97879") opts)
+    (norm-row "stop" "through" english)
+    (norm-row "stem-stop" "thes" english)
+    (norm-row "stem-doubled" "running" english)
+    (norm-row "stem-ies" "ponies" english)
+    (norm-row "stem-sses" "classes" english)
+    (norm-row "stem-us" "focus" english)))
+
+;; Keep the compared slices away from the ends and emit both complete spans' backing strings.
+(def- slice-row ((name str) (input str) (ref str) (lo i64) (hi i64)) -> any !io
+  (let* ((other-lo (len "!?"))
+         (other-hi (fx- (len ref) (len "|#")))
+         (same (tok/eq-ascii-lower-str? input lo hi ref other-lo other-hi)))
+    (print (cat name "=" (if same "1" "0") ":" (s/bytes-to-hex input) ":" (s/bytes-to-hex ref)))))
+
+;; Probe the scalar, four-byte and eight-byte slice paths and an independently refused slice.
+(def- slice-rows () -> any !io
+  (let ((input "^^^AZ9mBcDeFG$!")
+        (ref "!?az9mbcdefg|#")
+        (lo (len "^^^")))
+    (slice-row "slice-equal" input ref lo (fx- (len input) (len "$!")))
+    (slice-row "slice-tail" input "!?az9mbcdefq|#" lo (fx- (len input) (len "$!")))
+    (slice-row "slice-short" input ref lo (fx- (len input) (len "G$!")))
+    (slice-row "slice-four" "^^^AZ9m$!" "!?az9m|#" lo (fx+ lo (len "AZ9m")))))
+
+;; Walk the ASCII and Unicode scanners with the same options and nearby token lengths.
+(def- token-rows () -> any !io
+  (let ((default (tok/default-tok-opts))
+        (bounds (tok/make-tokopts nil nil 2 6))
+        (english (tok/english-tok-opts)))
+    (tokens-row "empty" "" default)
+    (tokens-row "separators" "___!@[/,-" default)
+    (tokens-row "ascii-spans" "x AB CD7 0123_AbCdEf ABCDEFGH!AbCdEFgH9_ZZ" default)
+    (tokens-row "ascii-bounds" "X Ax Abc Abcde Abcdef Abcdefg" bounds)
+    (tokens-row "unicode-bounds" (cat (raw "c3a9") " X Ax Abc Abcde Abcdef Abcdefg") bounds)
+    (tokens-row "swar-separators" (cat (s/repeat "!_" 19) "AZ9mBcDeFG"
+                                    (s/repeat "._" 13) "Tail") default)
+    (tokens-row "default-limit" (cat (s/repeat "Q" 127) " " (s/repeat "R" 128) " " (s/repeat "S" 129)) default)
+    (tokens-row "case-fold" (raw "53747261c39f6520c4b020cea3cf8220efac8320f0909080") default)
+    (tokens-row "unicode-classes" (raw "41cc8120e285a320e4b8ad33e38082f09f988042") default)
+    (tokens-row "malformed" (raw "4142ff4344e2824546804748c3") default)
+    (tokens-row "ascii-english" "A THE Through THES RUNNING PONIES CLASSES FOCUS" english)
+    (tokens-row "unicode-english" (cat (raw "c389") " A THE Through THES RUNNING PONIES CLASSES FOCUS") english)))
+
+;; Print scalar, normalization, slice and scanner transcripts in stable order.
+(def xa-cli-main () -> i64 !io
+  (scalar-rows (list 0 47 48 49 56 57 58 64 65 66 89 90 91 96 97 122 123 127 128 255))
+  (normalize-rows)
+  (slice-rows)
+  (token-rows)
+  (print "complete")
+  0)
