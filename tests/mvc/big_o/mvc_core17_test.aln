@@ -12,12 +12,15 @@
 ;;;      (timed against the same schemas without bindings), with leaks still reported.
 ;;;   6. mvc.openapi public handlers: thousands of public routes stay linear (timed against
 ;;;      the same routes without the public list), with unsafe public routes still refused.
+;;;   7. mvc.migrate sorting: ascending declarations (the normal order) stay fast, timed
+;;;      against descending ones, with duplicate and out-of-order status order preserved.
 ;;; Run with (must return 42):
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir tests/mvc --file tests/mvc/big_o/mvc_core17_test.aln --run main
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --lib-dir tests/mvc --file tests/mvc/big_o/mvc_core17_test.aln --run main
 
 (import result :as res)
 (import db.types :as dbt)
+(import db.store :as st)
 (import web.types :as wt)
 (import web.html :as html)
 (import acr_supervisor :as sup)
@@ -307,9 +310,42 @@
          (chk "openapi-unsafe-public-refused"
            (match unsafe ((res/Err e) (equal e "W: unsafe session routes cannot be public")) ((res/Ok _) nil))))))
 
+;; One no-op migration at version v named nm.
+(def- mig-one ((v i64) (nm str)) -> mig/MigrationDef
+  (mig/make-migrationdef v nm "x" (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (res/Ok tx))))
+
+;; Migrations at versions 1..n, ascending when asc and descending otherwise.
+(def- mig-list ((i i64) (n i64) (asc bool) (acc (list mig/MigrationDef))) -> (list mig/MigrationDef)
+  (if (fx>= i n) (if asc (reverse acc) acc)
+    (mig-list (fx+ i 1) n asc (cons (mig-one (fx+ i 1) (cat "m" (str i))) acc))))
+
+;; Best status time in ns over k runs; every migration must appear in the result.
+(def- mig-best-ns ((db mig/DiskDb) (xs (list mig/MigrationDef)) (k i64) (best i64)) -> i64 !io
+  (if (fx= k 0) best
+    (let* ((t0 (sys-time-ns)) (r (mig/migrate-status db xs)) (ns (fx- (sys-time-ns) t0)))
+      (if (fx= (len r) (len xs)) (mig-best-ns db xs (fx- k 1) (if (fx< ns best) ns best))
+        (error "FAIL: migration status length")))))
+
+;; Insertion sorting cost about 270 ms for 12000 ascending migrations and almost nothing for descending ones,
+;; because each ascending insert walked the whole sorted list. The bound separates that from key grouping.
+(def- test-migrate-sort-scale () -> bool (!io !fs !fs-ro !try)
+  (let* ((db (match (mig/disk-db-create "" "c17c17c17c17c171" (mig/DurableMemory) 0)
+               ((res/Ok d) d) ((res/Err _) (error "FAIL: db-create"))))
+         (desc (mig-best-ns db (mig-list 0 12000 nil nil) 3 100000000000))
+         (asc (mig-best-ns db (mig-list 0 12000 t nil) 3 100000000000))
+         (mixed (mig/migrate-status db (list (mig-one 3 "c") (mig-one 1 "a") (mig-one 2 "b1") (mig-one 2 "b2")
+                                              (mig-one 1 "a2") (mig-one -5 "neg") (mig-one 0 "zero")))))
+    (and (chk "migrate-ascending-linear" (fx< asc (fx+ (fx* desc 3) 60000000)))
+         (chk "migrate-status-order"
+           (equal (mig-status-names mixed nil) (list "neg" "zero" "a2" "a" "b2" "b1" "c"))))))
+
+;; Status names in result order.
+(def- mig-status-names ((xs (list mig/MigrationStatus)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (mig-status-names (cdr xs) (cons (mig/migrationstatus-name (car xs)) acc))))
+
 ;; Entrypoint running all CORE-17 parity tests; returns 42 when every check passes.
 (def main () -> i64 (!fs !fs-ro !io !actors !try)
-  (let* ((base-ok (and (test-schema-uniq) (test-admin-clauses) (test-live-stems) (test-openapi-chain-scale) (test-openapi-pubs-scale)))
+  (let* ((base-ok (and (test-schema-uniq) (test-admin-clauses) (test-live-stems) (test-openapi-chain-scale) (test-openapi-pubs-scale) (test-migrate-sort-scale)))
          (job-ok (if (null (sys-stat "/proc/stat"))
                    (progn (print "[SKIP] live mvc.job pool requires /proc/stat (verified on Linux CI)") t)
                    (let* ((db0 (match (mig/disk-db-create "" "c17c17c17c17c170" (mig/DurableMemory) 0)

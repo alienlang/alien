@@ -474,17 +474,26 @@
                (cons db1 (res/Err (core/RepoErrFenced (dbt/db-err-msg e))))
                (cons db1 (res/Err (db-err->repo-err e))))))))))
 
+  ;; Prepend rp onto tail in reverse order.
   (def- rev-app-migs ((rp (list MigrationDef)) (tail (list MigrationDef))) -> (list MigrationDef)
     (if (null rp) tail (rev-app-migs (cdr rp) (cons (car rp) tail))))
 
-  (def- insert-mig-asc ((m MigrationDef) (xs (list MigrationDef)) (rp (list MigrationDef))) -> (list MigrationDef)
-    (cond
-      ((null xs) (reverse (cons m rp)))
-      ((fx<= (migrationdef-version m) (migrationdef-version (car xs))) (rev-app-migs rp (cons m xs)))
-      (t (insert-mig-asc m (cdr xs) (cons (car xs) rp)))))
+  ;; Group migrations by version. Consing keeps duplicates newest first, which is the order the old
+  ;; insertion sort produced for equal versions, so duplicate diagnostics don't change.
+  (def- group-migs ((xs (list MigrationDef)) (acc (map i64 (list MigrationDef)))) -> (map i64 (list MigrationDef))
+    (if (null xs) acc
+      (let ((m (car xs)))
+        (group-migs (cdr xs) (put acc (migrationdef-version m) (cons m (get-or acc (migrationdef-version m) nil)))))))
 
-  (def- sort-migs-asc ((xs (list MigrationDef)) (acc (list MigrationDef))) -> (list MigrationDef)
-    (if (null xs) acc (sort-migs-asc (cdr xs) (insert-mig-asc (car xs) acc nil))))
+  ;; Flatten version groups in ascending key order into a reversed accumulator.
+  (def- flatten-mig-groups ((ks (list i64)) (m (map i64 (list MigrationDef))) (acc (list MigrationDef)))
+    -> (list MigrationDef)
+    (if (null ks) (reverse acc) (flatten-mig-groups (cdr ks) m (rev-app-migs (get-or m (car ks) nil) acc))))
+
+  ;; Sort by version through the canonical ordering of map keys. Insertion into a sorted list was
+  ;; quadratic exactly for the normal case, because migrations are usually declared in ascending order.
+  (def- sort-migs-asc ((xs (list MigrationDef))) -> (list MigrationDef)
+    (let ((m (group-migs xs (map)))) (flatten-mig-groups (map-keys m) m nil)))
 
   (def- check-sorted-versions ((xs (list MigrationDef)) (prev i64)) -> str
     (if (null xs) ""
@@ -560,7 +569,7 @@
       (match (cdr ens)
         ((res/Err e) (cons (car ens) (res/Err e)))
         ((res/Ok _)
-         (let* ((db0 (car ens)) (sorted (sort-migs-asc migs nil)) (ver-err (check-sorted-versions sorted 0)))
+         (let* ((db0 (car ens)) (sorted (sort-migs-asc migs)) (ver-err (check-sorted-versions sorted 0)))
            (if (not (equal ver-err ""))
              (cons db0 (res/Err (core/RepoErrConflict ver-err)))
              (let ((app (load-applied (diskdb-snap db0))))
@@ -580,5 +589,5 @@
           (cons (make-migrationstatus v (migrationdef-name m) (migrationdef-checksum m) app-p ts ok-p) acc)))))
 
   (def migrate-status ((ddb DiskDb) (migs (list MigrationDef))) -> (list MigrationStatus)
-    (let ((app (load-applied (diskdb-snap ddb))) (sorted (sort-migs-asc migs nil)))
+    (let ((app (load-applied (diskdb-snap ddb))) (sorted (sort-migs-asc migs)))
       (status-loop sorted (car app) nil))))
