@@ -40,7 +40,7 @@
              (append (c11-cmd clang root tmp) (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
                      (list (obj "ca_absent_cap_reg.o") (inlines-obj tmp "capture") (obj "adsp_native_leaf_s.o") shim
                            (obj "adsp_coreaudio_core_leaf_s.o") (obj "adsp_native_core_leaf_s.o")
-                           (src "native/adsp_gate.c") (src "apple/adsp_coreaudio_core.c") "-lm" "-pthread")
+                           (src "native/adsp_gate.c") "-lm" "-pthread")
                      ca-probe)
              nil)
         (bin "fp_leaf_parity" (append (list clang (obj "fp_leaf_parity.o") shim) ts-probe) nil)

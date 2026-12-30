@@ -607,33 +607,72 @@ timings are development measurements of a test tool.
   The host validates readback before starting the unit. The restart manager checks the returned
   status, sample rate and maximum slice after `create_and_start` and before opening the gate.
 
-  The core render and lifecycle policy lives in verified Typed Alien-S
-  ([`adsp_coreaudio_core_leaf_s.als`](../ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als)). Its callback leaves
-  validate and silence buffers, track timestamps, prepare capture and count telemetry. One more leaf picks each
-  step of a start, stop or destruction, and the C shell runs that step and hands back the result. C keeps
-  allocation, gate entry and exit, and calls through function pointers. Build the object with the same shared
-  shim object as the duplex leaf, because it calls some of those leaves:
+  The entire CoreAudio core (all 7 public `adsp_ca_*` functions of `adsp_coreaudio.h` plus its 7 hidden
+  `adsp_s_cac_*` policy leaves) lives in verified Typed Alien-S
+  ([`adsp_coreaudio_core_leaf_s.als`](../ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als)); there is no C
+  shell file. It uses `--allow-extern-c` to call libc `calloc`/`free`, the shared native gate helpers, and
+  kernel/platform function pointers, with zero `.data`, zero `.bss`, zero `.rodata`, and zero `.eh_frame`.
+  Build the object with the same shared shim object as the duplex leaf:
 
   ```bash
   core_externs=adsp_s_sh_core_cfg_ok:5:gpr:0,adsp_s_sh_ca_bufs_check:6:gpr:0,adsp_s_sh_ca_cb_gate:5:gpr:0
   core_externs=$core_externs,adsp_s_sh_ca_ts_step:5:gpr:1,adsp_s_sh_core_val_prep:8:gpr:0
-  core_externs=$core_externs,adsp_s_sh_ca_chunk_ptrs:9:gpr:0,adsp_s_sh_slab_reusable:5:gpr:0,adsp_s_sh_ca_ctx_init:10:gpr:0
-  build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target aarch64-apple-darwin --minos 14.0 \
-    --allow-extern-leaf "$core_externs" --file ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als \
+  core_externs=$core_externs,adsp_s_sh_slab_reusable:5:gpr:0,adsp_s_sh_ca_ctx_init:10:gpr:0
+  build/alien --alien-s --hidden --allow-fp-simd --allow-extern-c -O2 --verify-ir \
+    --target aarch64-apple-darwin --minos 14.0 --allow-extern-leaf "$core_externs" \
+    --file ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als \
     --out-obj <out>/adsp_coreaudio_core_leaf_s.o --emit-header <out>/adsp_coreaudio_core_leaf_s.h
   ```
 
   Replace the target and drop `--minos` for Linux. Generate the CoreAudio views into the same directory
   and the shared ABI with `build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln <out>`. Pass
-  `-I<out>/include-relative -I<out>` before every other include directory, including `ext/audio_rt`, to the C compiler.
-  Link the object with the shell and the shim object, which needs `--emit-leaf-sigs`. The object has no data
-  and no BSS. Its callback leaves allocate nothing. The shell makes three leaf calls per callback, one more
-  before each kernel call and a last one that ends the loop. With a kernel that does nothing, a callback of 64
-  to 512 frames takes between 7 ns less and 3 ns more (-1.7% to +4.1%) than in the earlier C shell on x86-64.
-  It took 9 to 33 ns more (+6.5% to +18.7%) while its usual path called small private leaves, which the
-  compiler doesn't inline here. The shell and leaf have 6,925 bytes of code with GCC, up from 6,797, and
-  with Clang the leaf and C shell together grow by 112 bytes in every version: Clang 17 from 6,670 to 6,782,
-  Clang 21 from 6,686 to 6,798, and Clang 23 from 6,638 to 6,750.
+  `-I<out>/include-relative -I<out>` before every other include directory, including
+  `ext/audio_rt`, to the C compiler. Link the object with the shim object (built with
+  `--emit-leaf-sigs`) and the native gate object; no C core file is needed. The generated leaf
+  header and the generated `adsp_coreaudio.h` also belong in one translation unit, because the leaf
+  uses the public records and signatures directly. The suite compiles both headers together for
+  x86-64 Linux, AArch64 Linux and Darwin, each target with a generated leaf header file of its own.
+  It checks the exact type of every generated core field and pins every record size and field
+  offset, so swapping two fields stops the build.
+
+  A lifecycle run stays on the control thread's stack, exactly where the old shell kept it. That
+  ordering matters when allocation fails: a restart stops and disposes the old unit first, then
+  reports -7 when it can't allocate the new context, while a stop or destruction allocates nothing.
+  The render callback allocates nothing either. It reads each descriptor list once, then fills its
+  channel tables directly in the chunk loop, with no helper call per channel and no bypassed chunk
+  leaf left behind. One pair of thirty-two-channel stack tables serves every stream. The verifier
+  won't follow a stack table into a helper that writes it at a dynamic index, so sizing the tables
+  to the stream would mean spelling the whole chunk loop out once per size, and the callback
+  doesn't carry two copies of its loop.
+
+  The callback costs 1.33x, 1.32x and 1.12x the deleted C version in one chunk, while eight
+  chunks run 1.07x, 1.06x and 1.04x faster. Those ratios come from one pinned x86-64 CPU with an
+  empty kernel, telemetry present and 512 frames, taking the median of six interleaved processes
+  per side, where each process kept the best of seven runs of two million callbacks. Both versions
+  used -O2, with Clang 21 for the old C shell, the same harness on either side, and each side's own
+  shared shim object:
+
+  - One 512-frame chunk takes 98.8 ns against 74.3 ns for one channel, 102.6 ns against 77.7 ns
+    for stereo, and 253.1 ns against 226.3 ns for 32 channels. Typed Alien-S zeroes both
+    256-byte tables on every admitted callback, which is the price a narrow stream pays for the
+    single loop.
+  - Eight 64-frame chunks take 138.3 ns against 148.6 ns, 160.1 ns against 169.3 ns, and
+    846.8 ns against 882.2 ns, in the same channel order. The old shell paid a policy-leaf call
+    for every chunk, which is why chunked callbacks still come out ahead here.
+  - Code size isn't a win for the core itself. At -Os on x86-64 it's 1.50x the old pair, with
+    8,824 B of `.text` against 5,865 B (4,034 B of policy leaf plus 1,831 B of Clang C shell). At
+    -O2 it's 10,113 B against 6,798 B (4,725 B plus 2,073 B). The lifecycle dispatch and Alien-S
+    bounds and provenance checks account for the growth. The C shell's 136 B of `.rodata` and
+    464 B of `.eh_frame` are gone at both settings, and `.data` and `.bss` stay at zero. Deleting
+    the bypassed chunk leaf shrinks the shared shim object in the other direction: 9,540 B to
+    9,052 B of `.text` at -Os, and 11,205 B to 10,693 B at -O2.
+
+  The native suite links a `--tsan-atomics` build of this core into its ThreadSanitizer mode, so
+  TSan sees the atomics the core itself executes through its C11 hooks. The shared shim object
+  links plain, so the counters its leaves add stay invisible, and plain loads and stores inside
+  any Alien-S leaf aren't instrumented either. Its interposer mode wraps
+  the render entry at link time, and a planted `calloc` in the admitted callback has to abort
+  through that mode's own link command. Dropping the wrapper therefore fails the suite.
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio_duplex.c`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and a full-duplex paired input/output restart unit with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation. [`adsp_aaudio_duplex_leaf_s.als`](../ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als) owns admission, the callback-private capture FIFO, and bus assembly. C keeps the SDK and kernel calls, gate entry and exit, and the far-end and send FIFOs, whose other end is on another thread.
   [`emit_adsp_aaudio_h.aln`](../ext/audio_rt/android/emit_adsp_aaudio_h.aln) and
   [`emit_adsp_aaudio_duplex_h.aln`](../ext/audio_rt/android/emit_adsp_aaudio_duplex_h.aln) write `adsp_aaudio.h`

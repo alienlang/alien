@@ -1,26 +1,40 @@
 #!/usr/bin/env alien-run
-;;; Verify the CoreAudio core leaves on x86-64 Linux, AArch64 Linux and Apple AArch64,
-;;; audit their symbols, then run differential parity, the real C shell and mutants.
+;;; Verify the CoreAudio core module (pure Typed Alien-S, no C shell) on x86-64 Linux,
+;;; AArch64 Linux and Apple AArch64, audit its hidden + public symbols and imports,
+;;; then run differential parity, the end-to-end adapter, invalid-list checks, and mutants.
 (import sh :as sh)
 (import str :as s)
 (import apple.core_leaf_suite)
 (import apple.core_leaf_suite :as cs)
-(import apple.coreaudio_abi_checks :only (core-field-types))
 (import apple.macho_audit :as ma)
-(import audio_rt_host_helpers :only (ca-core-leaf-flags stage-coreaudio-headers))
-(import bridges.leaf_suite_helpers :only (minos all-p map-l bad))
-(import bridges.core_header_pins :only (record-pins kernel-pins))
-(import bridges.core_driver_boundary :only (stray-writes))
+(import apple.coreaudio_core_leaf_contract :only (check-contract contract-src))
+(import audio_rt_host_helpers :only (ca-core-leaf-flags find-tool stage-coreaudio-headers))
+(import bridges.leaf_suite_helpers :only (alien-s-cmd all-p bad count-p map-l minos plant-once))
+(import bridges.core_header_pins :only (check-pins kernel-pins readelf-c record-pins))
+(import bridges.core_driver_boundary
+  :only (build-gate-inlines build-guards check-guard-faults compile-context-slot compile-driver))
 
-;; The leaf exports exactly these 8 leaves. Helpers stay local.
-(def- expected-syms () -> (list str)
-  (list "adsp_s_cac_ctx_bytes" "adsp_s_cac_ctx_bufs" "adsp_s_cac_ctx_post" "adsp_s_cac_gate" "adsp_s_cac_begin" "adsp_s_cac_chunk"
-        "adsp_s_cac_finish" "adsp_s_cac_mgr_next"))
+;; The module exports exactly 7 hidden policy leaves and 7 default-visibility C API functions.
+(def- hidden-syms () -> (list str)
+  (list "adsp_s_cac_ctx_bytes" "adsp_s_cac_ctx_bufs" "adsp_s_cac_ctx_post" "adsp_s_cac_gate"
+        "adsp_s_cac_begin" "adsp_s_cac_finish" "adsp_s_cac_mgr_next"))
 
-;; The shared shim leaves it calls, which are its only undefined symbols.
-(def- shim-imports () -> (list str)
+(def- public-syms () -> (list str)
+  (list "adsp_ca_ctx_create" "adsp_ca_ctx_destroy" "adsp_ca_render_callback" "adsp_ca_manager_init"
+        "adsp_ca_manager_start_or_restart" "adsp_ca_manager_stop" "adsp_ca_manager_destroy"))
+
+(def- expected-syms () -> (list str) (append (hidden-syms) (public-syms)))
+
+;; The shared shim leaves, native gate functions, and libc allocator calls it imports.
+(def- all-imports () -> (list str)
   (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_ca_bufs_check" "adsp_s_sh_ca_cb_gate" "adsp_s_sh_ca_ts_step"
-        "adsp_s_sh_core_val_prep" "adsp_s_sh_ca_chunk_ptrs" "adsp_s_sh_slab_reusable" "adsp_s_sh_ca_ctx_init"))
+        "adsp_s_sh_core_val_prep" "adsp_s_sh_slab_reusable" "adsp_s_sh_ca_ctx_init"
+        "adsp_s_sh_ca_mgr_init" "adsp_validate_kernel_vtable" "adsp_slab_alloc" "adsp_slab_free"
+        "adsp_gate_close_and_wait" "adsp_producer_gate_init" "adsp_producer_pause_and_wait"
+        "adsp_producer_resume" "adsp_shim_stats_init" "adsp_shim_stats_record_frames" "calloc" "free"))
+
+;; The hidden leaves and the render callback the parity driver calls, each through a guard.
+(def- parity-calls () -> (list str) (append (hidden-syms) (list "adsp_ca_render_callback")))
 
 ;; The public functions the adapter driver calls, each through a register guard.
 (def- adapter-calls () -> (list str)
@@ -39,14 +53,24 @@
 (def- layout-pins () -> (list (list str))
   (list
     (record-pins "adsp_ca_ctx" 280
-      (list (cons "struct adsp_gate gate" 0) (cons "float * zero_in_buf" 200) (cons "float * validity_buf" 208)
-            (cons "float * extra_out_buf" 216) (cons "uint32_t extra_out_chans" 224) (cons "uint32_t last_frame0_gap" 248)
-            (cons "adsp_ca_test_hook_fn test_hook" 264)))
+      (list (cons "struct adsp_gate gate" 0) (cons "uint32_t h_max" 12) (cons "uint32_t speaker_chans" 16)
+            (cons "uint32_t input_chans" 20) (cons "uint32_t output_chans" 24)
+            (cons "uint32_t has_validity_bus" 28) (cons "uint32_t sample_rate" 32)
+            (cons "struct adsp_kernel_vtable vt" 40) (cons "void * slab" 184) (cons "uint32_t max_frames" 192)
+            (cons "float * zero_in_buf" 200) (cons "float * validity_buf" 208)
+            (cons "float * extra_out_buf" 216) (cons "uint32_t extra_out_chans" 224)
+            (cons "double last_sample_time" 232) (cons "uint32_t last_frames" 240)
+            (cons "uint32_t ts_baseline_valid" 244) (cons "uint32_t last_frame0_gap" 248)
+            (cons "struct adsp_shim_stats * stats" 256) (cons "adsp_ca_test_hook_fn test_hook" 264)
+            (cons "void * test_hook_user" 272)))
     (record-pins "adsp_ca_manager" 208
       (list (cons "struct adsp_ca_platform_ops ops" 0) (cons "struct adsp_producer_gate prod_gate" 32)
             (cons "struct adsp_shim_stats stats" 40) (cons "struct adsp_ca_ctx * active_ctx" 136)
-            (cons "void * active_unit" 144) (cons "struct adsp_ca_ctx * retired_ctx" 152) (cons "void * slab" 160)
-            (cons "uint32_t slab_bytes" 168) (cons "uint32_t slab_align" 172) (cons "int failed" 200)))
+            (cons "void * active_unit" 144) (cons "struct adsp_ca_ctx * retired_ctx" 152)
+            (cons "void * slab" 160) (cons "uint32_t slab_bytes" 168) (cons "uint32_t slab_align" 172)
+            (cons "int slab_mlocked" 176) (cons "uint32_t h_max" 180) (cons "uint32_t speaker_chans" 184)
+            (cons "uint32_t has_validity_bus" 188) (cons "uint64_t quiesce_timeout_ns" 192)
+            (cons "int failed" 200)))
     (record-pins "adsp_ca_platform_ops" 32
       (list (cons "void * user" 0)
             (cons (cat "int (*)(void *, struct adsp_ca_ctx *, uint32_t, uint32_t, uint32_t *, uint32_t *, void **) "
@@ -56,7 +80,10 @@
       (list (cons "uint32_t num_channels" 0) (cons "uint32_t data_byte_size" 4) (cons "void * data" 8)))
     (record-pins "adsp_ca_buffer_list" 16
       (list (cons "uint32_t num_buffers" 0) (cons "struct adsp_ca_buffer * buffers" 8)))
-    (record-pins "adsp_ca_timestamp" 16 (list (cons "double sample_time" 0) (cons "uint32_t flags" 8)))))
+    (record-pins "adsp_ca_timestamp" 16 (list (cons "double sample_time" 0) (cons "uint32_t flags" 8)))
+    (record-pins "adsp_event" 24
+      (list (cons "uint16_t kind" 0) (cons "uint16_t flags" 2) (cons "uint32_t target" 4)
+            (cons "uint32_t when" 8) (cons "uint32_t group" 12) (cons "double value" 16)))))
 
 ;; Every signature the adapter driver declares, and every callback type it implements.
 (def- signature-pins () -> (list str)
@@ -97,8 +124,15 @@
         (list "gap doesn't reach the validity bus" "(if (!= gap 0) 4 0)" "0")
         (list "unusable capture reaches the kernel" "(set! cap 0) (set! mask 0)" "(set! cap 0)")
         (list "validity bus counts as audio" "(bit-and (- ci 1) 4294967295)" "ci")
-        (list "chunk ignores the kernel limit" "(if (> rem limit) limit rem)" "rem")
-        (list "chunk tables stay at the first frame" "(bit-or done (shl mask 32))" "(shl mask 32)")
+        (list "chunk ignores the kernel limit" "(limit i64 (field-get adsp_ca_ctx max_frames ctx))"
+          "(limit i64 frames)")
+        (list "validity bus stays at the first frame"
+              "(ptr-put-u64! in c\n                          (cond ((and (!= has 0) (= c ain)) (+ val off))"
+              "(ptr-put-u64! in c\n                          (cond ((and (!= has 0) (= c ain)) val)")
+        (list "extra outputs share one span"
+              "(ptr-put-u64! out c ep) (set! ep (+ ep stride))" "(ptr-put-u64! out c ep)")
+        (list "absent telemetry counts into the context"
+              "(if (= st 0) 0 (sizeof ca_stats_bytes))" "(sizeof ca_stats_bytes)")
         (list "silence flag never clears" "4294967279" "4294967295")
         (list "masked silencing writes nothing" "(while (< i frames) (ptr-put-u32! p i 0)" "(while (< i start) (ptr-put-u32! p i 0)")
         (list "failed chunk erases rendered frames" "ctx)) 1) done frames)" "ctx)) 1) 0 frames)")
@@ -129,9 +163,10 @@
         (list "invalid dimensions still allocate" "(if (= (call-leaf adsp_s_sh_core_cfg_ok ci co spk has rate) 0) (return 0))" "")
         (list "scratch spans miss their rounding" "(* 2 (call-leaf ca-round (* h_max 4)))" "(* 2 (* h_max 4))")
         (list "validity scratch stays null" "(field-put! adsp_ca_ctx validity_buf ctx 0 (+ zero span))" "")
-        (list "missing context reports bad buffers" "(if (ptr-null? ctx) (return -10863))" "(if (ptr-null? ctx) (return -50))")
+        (list "missing context reports bad buffers"
+              "(if (ptr-null? ctx) (return -10863))\n  (if (= gate 3)"
+              "(if (ptr-null? ctx) (return -50))\n  (if (= gate 3)")
         (list "empty-only callback misses zero frames" "(if (= frames 0) (progn" "(if (= frames 1) (progn")
-        (list "last chunk still renders" "(if (<= frames done) (return 0))" "(if (< frames done) (return 0))")
         (list "full render is silenced" "(if (< done frames)" "(if (<= done frames)")
         (list "start gives up the slab" "((= goal 0) 7) ((= goal 1) 0) (t 8)" "((= goal 0) 8) ((= goal 1) 0) (t 8)")
         (list "started stream never publishes" "(field-put! adsp_ca_manager active_ctx mgr (field-get adsp_ca_run ctx run))" "")
@@ -160,7 +195,9 @@
         (list "unit may not shrink the slice" "(> (field-get adsp_ca_run eff_slice run) (field-get adsp_ca_manager h_max mgr)))"
               "(or (> (field-get adsp_ca_run eff_slice run) (field-get adsp_ca_manager h_max mgr)) (< (field-get adsp_ca_run eff_slice run) (field-get adsp_ca_manager h_max mgr))))")
         (list "status below -100 looks uncertain" "((<= step 12) (field-put! adsp_ca_run result run (- 5 step)) (return 18)))"
-              "((<= step 12) (field-put! adsp_ca_run result run (- 5 step)) (return 18)) ((and (= step 13) (< rc -100)) (return (call-leaf ca-strand mgr run))))")
+              (cat "((<= step 12) (field-put! adsp_ca_run result run (- 5 step)) (return "
+                     "18)) ((and (= step 13) (< rc -100)) (return (call-leaf ca-strand run "
+                     "mgr))))"))
         (list "creation presets no ceiling" "\n     (field-put! adsp_ca_run eff_slice run (field-get adsp_ca_manager h_max mgr))" "")
         (list "slab borrows the needed alignment" "(field-get adsp_ca_manager slab_align mgr)" "(field-get adsp_ca_run slab_align run)")
         (list "finish clears the top action bit" "(bit-and (ptr-load-u32 flags 0) 4294967279)"
@@ -175,52 +212,385 @@
 ;; and the adapter must fail it cleanly.
 (def- post-mutations () -> (list (list str))
   (list (list "post shrinks the admission ceiling" "ctx vt h_spk ci_co" "ctx vt (- h_spk 1) ci_co")
-        (list "post grows the channel packing" "h_spk ci_co val_sr" "h_spk (+ ci_co 1) val_sr")
-        (list "post flips the validity flag" "ci_co val_sr slab_addr" "ci_co (- val_sr 1) slab_addr")
-        (list "post shifts the telemetry" "max_fr stats_addr)" "max_fr (+ stats_addr 8))")
-        (list "post shrinks the frame limit" "slab_addr max_fr stats_addr" "slab_addr (- max_fr 1) stats_addr")
-        (list "post drops the frame limit" "max_fr stats_addr)" "0 stats_addr)")))
+        (list "post grows the channel packing" "ctx vt h_spk ci_co val_sr" "ctx vt h_spk (+ ci_co 1) val_sr")
+        (list "post flips the validity flag" "ctx vt h_spk ci_co val_sr slab_addr"
+          "ctx vt h_spk ci_co (- val_sr 1) slab_addr")
+        (list "post shifts the telemetry" "slab_addr max_fr stats_addr)" "slab_addr max_fr (+ stats_addr 8))")
+        (list "post shrinks the frame limit" "slab_addr max_fr stats_addr)"
+          "slab_addr (- max_fr 1) stats_addr)")
+        (list "post drops the frame limit" "slab_addr max_fr stats_addr)" "slab_addr 0 stats_addr)")))
 
-;; Shell mutants break the calls and results that remain in C.
-(def- c-mutations () -> (list (list str))
-  (list (list "unready callback proceeds" "if (ctx && adsp_gate_is_ready(&ctx->gate)) gate" "if (ctx) gate")
-        (list "gate answer doesn't reach the leaf" "io_data, frames, gate);" "io_data, frames, 0);")
-        (list "rejected callback renders" "if (gate != ADSP_GATE_ADMITTED) {" "if (gate == CA_UNREADY) {")
-        (list "hooks change stage" "? ADSP_CA_HOOK_AFTER_ADMIT : ADSP_CA_HOOK_AFTER_REJECT" "? ADSP_CA_HOOK_AFTER_REJECT : ADSP_CA_HOOK_AFTER_ADMIT")
-        (list "unready callback runs a hook" "if (gate != CA_UNREADY) ca_hook" "if (ctx) ca_hook")
-        (list "exit hook is lost" "ca_hook(ctx, ADSP_CA_HOOK_BEFORE_EXIT);" "")
-        (list "admitted callback keeps the gate" "adsp_gate_exit(&ctx->gate);" "")
-        (list "kernel loses its inputs" "ctx->input_chans ? in : NULL" "ctx->input_chans ? NULL : in")
-        (list "capture mask doesn't reach the kernel" "(uint32_t)inputs, done" "0u, done")
-        (list "gap doesn't reach capture" "status, took_gap);" "status, 0);")
-        (list "failed chunk counts as rendered" "!= ADSP_OK) break;" "!= ADSP_OK) {}")
-        (list "callback length isn't recorded" "adsp_shim_stats_record_frames(ctx->stats, frames);" "")
-        (list "zero rate starts" " || !r->rate" "")
-        (list "busy producer isn't awaited" "return !adsp_producer_pause_and_wait(" "return 0 && !adsp_producer_pause_and_wait(")
-        (list "held gate isn't awaited" "return !adsp_gate_close_and_wait(" "return 0 && !adsp_gate_close_and_wait(")
-        (list "stop disposes the unit" "return mgr->ops.stop_unit(" "return mgr->ops.dispose_unit(")
-        (list "kernel isn't measured" "r->slab_bytes = r->vt->slab_bytes();" "r->slab_bytes = 128u;")
-        (list "init failure is ignored" "return r->vt->init(mgr->slab, r->rate) != ADSP_OK ||" "return (r->vt->init(mgr->slab, r->rate), 0) ||")
-        (list "new context isn't published" "if (r->ctx) adsp_gate_publish_ready" "if (0) adsp_gate_publish_ready")
-        (list "effective rate is lost" "&r->eff_rate, &r->eff_slice" "&(uint32_t){0}, &r->eff_slice")
-        (list "gate never opens" "(void)adsp_gate_open(&r->ctx->gate); return 0;" "return 0;")
-        (list "producer stays paused" "adsp_producer_resume(&mgr->prod_gate); return 0;" "return 0;")))
+;; Public-half mutants break the calls and results the shell used to own. The callback rows use
+;; the narrow stream the adapter drives, while the parity rows above cover narrow and wide ones.
+(def- shell-mutations () -> (list (list str))
+  (list (list "unready callback proceeds"
+              "(if (= (atomic-load-u32 gate (offsetof gate_words ready) :acquire) 0) (return 3))" "")
+        (list "gate answer doesn't reach the leaf"
+              "(status i64 (call-leaf adsp_s_cac_gate ctx st flags io frames gate))"
+              "(status i64 (call-leaf adsp_s_cac_gate ctx st flags io frames 0))")
+        (list "rejected callback renders" "(if (!= gate 0) (return status))"
+          "(if (= gate 3) (return status))")
+        (list "hooks change stage" "(if (= gate 0) 1 3)" "(if (= gate 0) 3 1)")
+        (list "unready callback runs a hook" "(and (!= gate 3) (not (ptr-null?"
+          "(and (!= gate 9) (not (ptr-null?")
+        (list "exit hook is lost" "(call-leaf run-hook ctx 2)" "(progn)")
+        (list "admitted callback keeps the gate" "(call-leaf gate-exit ctx)" "")
+        (list "kernel loses its inputs" "slab ctx) in out chunk)" "slab ctx) (null-ptr (ptr u64)) out chunk)")
+        (list "capture mask doesn't reach the kernel"
+              (cat "(let ((inputs i64 (call-leaf adsp_s_cac_begin ctx st ts in-opt frames "
+                     "status (if (= code 4) 1 0))))")
+              (cat "(let ((inputs i64 (sar (call-leaf adsp_s_cac_begin ctx st ts in-opt "
+                     "frames status (if (= code 4) 1 0)) 63)))"))
+        (list "output pointer ignores frame offset"
+              (cat "(ptr-put-u64! out c\n"
+                     "                          (+ (field-get adsp_ca_buffer data ob "
+                     "(* c (sizeof adsp_ca_buffer))) off))")
+              "(ptr-put-u64! out c (field-get adsp_ca_buffer data ob (* c (sizeof adsp_ca_buffer))))")
+        (list "gap doesn't reach capture" "frames status (if (= code 4) 1 0)" "frames status 0")
+        (list "failed chunk counts as rendered"
+              "(null-ptr (ptr u64)) out chunk)) 0)\n                      (break))"
+              "(null-ptr (ptr u64)) out chunk)) 0)\n                      (progn))")
+        (list "callback length isn't recorded" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)" "")
+        (list "present telemetry gets an empty slice"
+              "(if (= st 0) 0 (sizeof ca_stats_bytes))" "0")
+        (list "zero rate starts" "(or (ptr-null? vt) (= (vtable-ok vt h) 0) (= rate 0))"
+              "(or (ptr-null? vt) (= (vtable-ok vt h) 0))")
+        (list "busy producer isn't awaited"
+              (cat "((= step 2)\n       (return (if (= (producer-pause prod (field-get "
+                     "adsp_ca_manager quiesce_timeout_ns mgr)) 0) 1 0)))")
+              "((= step 2) (return 0))")
+        (list "producer timeout only stops a start"
+              (cat "((= step 2)\n       (return (if (= (producer-pause prod (field-get "
+                     "adsp_ca_manager quiesce_timeout_ns mgr)) 0) 1 0)))")
+              (cat "((= step 2) (return (if (and (= (field-get adsp_ca_run goal r) 0) (= "
+                     "(producer-pause prod (field-get adsp_ca_manager quiesce_timeout_ns mgr)) "
+                     "0)) 1 0)))"))
+        (list "held gate isn't awaited"
+              (cat "((= step 3) (return (if (= (gate-close (field-get adsp_ca_run ctx r)\n   "
+                     "                                           (field-get adsp_ca_manager "
+                     "quiesce_timeout_ns mgr)) 0) 1 0)))")
+              "((= step 3) (return 0))")
+        (list "stop disposes the unit" "(field-get adsp_ca_platform_ops stop_unit ops)"
+              "(field-get adsp_ca_platform_ops dispose_unit ops)")
+        (list "kernel isn't measured"
+              (cat "(field-put! adsp_ca_run slab_bytes r (call-fn-ptr (field-get "
+                     "adsp_kernel_vtable slab_bytes vt)))")
+              "(field-put! adsp_ca_run slab_bytes r 128)")
+        (list "init failure is ignored"
+              "(return (if (or (!= (call-fn-ptr (field-get adsp_kernel_vtable init vt) slab rate) 0)"
+              "(return (if (or (= (* 0 (call-fn-ptr (field-get adsp_kernel_vtable init vt) slab rate)) 1)")
+        (list "new context isn't published" "(if (not (ptr-null? ctx)) (call-leaf gate-publish ctx))" "")
+        (list "effective rate is lost" "(field-put! adsp_ca_run eff_rate r (bit-and eff 4294967295))"
+              "(field-put! adsp_ca_run eff_rate r 0)")
+        (list "untouched effective values aren't prefilled"
+              "(field-put! adsp_ca_run eff_rate run (field-get adsp_ca_run rate run))" "")
+        (list "gate never opens" "(call-leaf gate-open-a (field-get adsp_ca_run ctx r))" "")
+        (list "producer stays paused" "(t (producer-resume prod) (return 0))" "(t (return 0))")))
 
-;; A stray byte on each side of every object the driver hands to the C shell.
+;; Stray writes on each side of every object the driver hands to the core. Each mutant corrupts
+;; one guard word just before/after the object at a call site, and the adapter must name that guard.
 (def- stray-mutations () -> (list (list str))
-  (append (stray-writes "adsp_s_cac_ctx_post((uint8_t *)ctx, sizeof(*ctx), (const uint8_t *)vt, sizeof(*vt),"
-            (list (vec "kernel table" "vt" 144) (vec "slab" "slab" 128)))
-    (append (stray-writes "adsp_shim_stats_record_frames(ctx->stats, frames);"
-              (list (vec "stats" "ctx->stats" 96) (vec "action flags" "action_flags" 4) (vec "timestamp" "ts" 16)
-                    (vec "input list" "in_opt" 16) (vec "input buffers" "in_opt->buffers" 16)
-                    (vec "input" "in_opt->buffers[0].data" 32) (vec "output list" "io_data" 16)
-                    (vec "output buffers" "io_data->buffers" 32) (vec "output 0" "io_data->buffers[0].data" 32)
-                    (vec "output 1" "io_data->buffers[1].data" 32)))
-            (stray-writes "adsp_producer_gate_init(&mgr->prod_gate);"
-              (list (vec "unit operations" "ops" 32) (vec "manager" "mgr" 208))))))
+  (list
+    (list "stray byte before kernel table" "(if (= ctx 0) (return (null-ptr (ptr adsp_ca_ctx mut))))"
+          (cat "(if (not (ptr-null? vt)) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf "
+                 "ca-as-u32 (- (ptr-addr vt) 4)) (ptr-put-u32! p 0 1))) (if (= ctx 0) "
+                 "(return (null-ptr (ptr adsp_ca_ctx mut))))")
+          "guard before kernel table at ")
+    (list "stray byte after kernel table" "(if (= ctx 0) (return (null-ptr (ptr adsp_ca_ctx mut))))"
+          (cat "(if (not (ptr-null? vt)) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf "
+                 "ca-as-u32 (+ (ptr-addr vt) 144)) (ptr-put-u32! p 0 1))) (if (= ctx 0) "
+                 "(return (null-ptr (ptr adsp_ca_ctx mut))))")
+          "guard after kernel table at ")
+    (list "stray byte before slab" "(if (= ctx 0) (return (null-ptr (ptr adsp_ca_ctx mut))))"
+          (cat "(if (!= slab 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf "
+                 "ca-as-u32 (- slab 4)) (ptr-put-u32! p 0 1))) (if (= ctx 0) (return "
+                 "(null-ptr (ptr adsp_ca_ctx mut))))")
+          "guard before slab at ")
+    (list "stray byte after slab" "(if (= ctx 0) (return (null-ptr (ptr adsp_ca_ctx mut))))"
+          (cat "(if (!= slab 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf "
+                 "ca-as-u32 (+ slab 128)) (ptr-put-u32! p 0 1))) (if (= ctx 0) (return "
+                 "(null-ptr (ptr adsp_ca_ctx mut))))")
+          "guard after slab at ")
+    (list "stray byte before stats" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= (field-get adsp_ca_ctx stats ctx) 0) (let-mv ((p (ptr u32 mut)) "
+                 "(_x i64)) (call-leaf ca-as-u32 (- (field-get adsp_ca_ctx stats ctx) 4)) "
+                 "(ptr-put-u32! p 0 1))) (stats-record (field-get adsp_ca_ctx stats ctx) "
+                 "frames)")
+          "guard before stats at ")
+    (list "stray byte after stats" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= (field-get adsp_ca_ctx stats ctx) 0) (let-mv ((p (ptr u32 mut)) "
+                 "(_x i64)) (call-leaf ca-as-u32 (+ (field-get adsp_ca_ctx stats ctx) 96)) "
+                 "(ptr-put-u32! p 0 1))) (stats-record (field-get adsp_ca_ctx stats ctx) "
+                 "frames)")
+          "guard after stats at ")
+    (list "stray byte before action flags" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (not (ptr-null? flags)) (let-mv ((p (ptr u32 mut)) (_x i64)) "
+                 "(call-leaf ca-as-u32 (- (ptr-addr flags) 4)) (ptr-put-u32! p 0 1))) "
+                 "(stats-record (field-get adsp_ca_ctx stats ctx) frames)")
+          "guard before action flags at ")
+    (list "stray byte after action flags" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (not (ptr-null? flags)) (let-mv ((p (ptr u32 mut)) (_x i64)) "
+                 "(call-leaf ca-as-u32 (+ (ptr-addr flags) 4)) (ptr-put-u32! p 0 1))) "
+                 "(stats-record (field-get adsp_ca_ctx stats ctx) frames)")
+          "guard after action flags at ")
+    (list "stray byte before timestamp" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= ts 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 "
+                 "(- ts 4)) (ptr-put-u32! p 0 1))) (stats-record (field-get adsp_ca_ctx "
+                 "stats ctx) frames)")
+          "guard before timestamp at ")
+    (list "stray byte after timestamp" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= ts 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 "
+                 "(+ ts 16)) (ptr-put-u32! p 0 1))) (stats-record (field-get adsp_ca_ctx "
+                 "stats ctx) frames)")
+          "guard after timestamp at ")
+    (list "stray byte before input list" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= in-opt 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf "
+                 "ca-as-u32 (- in-opt 4)) (ptr-put-u32! p 0 1))) (stats-record (field-get "
+                 "adsp_ca_ctx stats ctx) frames)")
+          "guard before input list at ")
+    (list "stray byte after input list" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= in-opt 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf "
+                 "ca-as-u32 (+ in-opt 16)) (ptr-put-u32! p 0 1))) (stats-record (field-get "
+                 "adsp_ca_ctx stats ctx) frames)")
+          "guard after input list at ")
+    (list "stray byte before input buffers" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= in-opt 0) (let-mv ((b i64) (_n i64)) (call-leaf ca-bufs in-opt) "
+                 "(if (!= b 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 "
+                 "(- b 4)) (ptr-put-u32! p 0 1))))) (stats-record (field-get adsp_ca_ctx "
+                 "stats ctx) frames)")
+          "guard before input buffers at ")
+    (list "stray byte after input buffers" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= in-opt 0) (let-mv ((b i64) (_n i64)) (call-leaf ca-bufs in-opt) "
+                 "(if (!= b 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 "
+                 "(+ b 16)) (ptr-put-u32! p 0 1))))) (stats-record (field-get adsp_ca_ctx "
+                 "stats ctx) frames)")
+          "guard after input buffers at ")
+    (list "stray byte before input" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= in-opt 0) (let-mv ((b i64) (_n i64)) (call-leaf ca-bufs in-opt) "
+                 "(let ((s (slice u8) (slice-from-addr b 16))) (let ((d i64 (field-get "
+                 "adsp_ca_buffer data s 0))) (if (!= d 0) (let-mv ((p (ptr u32 mut)) (_x "
+                 "i64)) (call-leaf ca-as-u32 (- d 4)) (ptr-put-u32! p 0 1))))))) "
+                 "(stats-record (field-get adsp_ca_ctx stats ctx) frames)")
+          "guard before input at ")
+    (list "stray byte after input" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= in-opt 0) (let-mv ((b i64) (_n i64)) (call-leaf ca-bufs in-opt) "
+                 "(let ((s (slice u8) (slice-from-addr b 16))) (let ((d i64 (field-get "
+                 "adsp_ca_buffer data s 0))) (if (!= d 0) (let-mv ((p (ptr u32 mut)) (_x "
+                 "i64)) (call-leaf ca-as-u32 (+ d 32)) (ptr-put-u32! p 0 1))))))) "
+                 "(stats-record (field-get adsp_ca_ctx stats ctx) frames)")
+          "guard after input at ")
+    (list "stray byte before output list" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= io 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 "
+                 "(- io 4)) (ptr-put-u32! p 0 1))) (stats-record (field-get adsp_ca_ctx "
+                 "stats ctx) frames)")
+          "guard before output list at ")
+    (list "stray byte after output list" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= io 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 "
+                 "(+ io 16)) (ptr-put-u32! p 0 1))) (stats-record (field-get adsp_ca_ctx "
+                 "stats ctx) frames)")
+          "guard after output list at ")
+    (list "stray byte before output buffers" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= io 0) (let-mv ((b i64) (_n i64)) (call-leaf ca-bufs io) (if (!= "
+                 "b 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 (- b 4)) "
+                 "(ptr-put-u32! p 0 1))))) (stats-record (field-get adsp_ca_ctx stats ctx) "
+                 "frames)")
+          "guard before output buffers at ")
+    (list "stray byte after output buffers" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= io 0) (let-mv ((b i64) (_n i64)) (call-leaf ca-bufs io) (if (!= "
+                 "b 0) (let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 (+ b 32)) "
+                 "(ptr-put-u32! p 0 1))))) (stats-record (field-get adsp_ca_ctx stats ctx) "
+                 "frames)")
+          "guard after output buffers at ")
+    (list "stray byte before output 0" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= io 0) (let-mv ((b i64) (_n i64)) (call-leaf ca-bufs io) (let ((s "
+                 "(slice u8) (slice-from-addr b 16))) (let ((d i64 (field-get "
+                 "adsp_ca_buffer data s 0))) (if (!= d 0) (let-mv ((p (ptr u32 mut)) (_x "
+                 "i64)) (call-leaf ca-as-u32 (- d 4)) (ptr-put-u32! p 0 1))))))) "
+                 "(stats-record (field-get adsp_ca_ctx stats ctx) frames)")
+          "guard before output 0 at ")
+    (list "stray byte after output 0" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= io 0) (let-mv ((b i64) (_n i64)) (call-leaf ca-bufs io) (let ((s "
+                 "(slice u8) (slice-from-addr b 16))) (let ((d i64 (field-get "
+                 "adsp_ca_buffer data s 0))) (if (!= d 0) (let-mv ((p (ptr u32 mut)) (_x "
+                 "i64)) (call-leaf ca-as-u32 (+ d 32)) (ptr-put-u32! p 0 1))))))) "
+                 "(stats-record (field-get adsp_ca_ctx stats ctx) frames)")
+          "guard after output 0 at ")
+    (list "stray byte before output 1" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= io 0) (let-mv ((b i64) (_n i64)) (call-leaf ca-bufs io) (let ((s "
+                 "(slice u8) (slice-from-addr b 32))) (let ((d i64 (field-get "
+                 "adsp_ca_buffer data s 16))) (if (!= d 0) (let-mv ((p (ptr u32 mut)) (_x "
+                 "i64)) (call-leaf ca-as-u32 (- d 4)) (ptr-put-u32! p 0 1))))))) "
+                 "(stats-record (field-get adsp_ca_ctx stats ctx) frames)")
+          "guard before output 1 at ")
+    (list "stray byte after output 1" "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+          (cat "(if (!= io 0) (let-mv ((b i64) (_n i64)) (call-leaf ca-bufs io) (let ((s "
+                 "(slice u8) (slice-from-addr b 32))) (let ((d i64 (field-get "
+                 "adsp_ca_buffer data s 16))) (if (!= d 0) (let-mv ((p (ptr u32 mut)) (_x "
+                 "i64)) (call-leaf ca-as-u32 (+ d 32)) (ptr-put-u32! p 0 1))))))) "
+                 "(stats-record (field-get adsp_ca_ctx stats ctx) frames)")
+          "guard after output 1 at ")
+    (list "stray byte before unit operations"
+      "(producer-init (+ (ptr-addr mgr) (offsetof adsp_ca_manager prod_gate)))"
+          (cat "(if (not (ptr-null? ops)) (let-mv ((p (ptr u32 mut)) (_x i64)) "
+                 "(call-leaf ca-as-u32 (- (ptr-addr ops) 4)) (ptr-put-u32! p 0 1))) "
+                 "(producer-init (+ (ptr-addr mgr) (offsetof adsp_ca_manager prod_gate)))")
+          "guard before unit operations at ")
+    (list "stray byte after unit operations"
+      "(producer-init (+ (ptr-addr mgr) (offsetof adsp_ca_manager prod_gate)))"
+          (cat "(if (not (ptr-null? ops)) (let-mv ((p (ptr u32 mut)) (_x i64)) "
+                 "(call-leaf ca-as-u32 (+ (ptr-addr ops) 32)) (ptr-put-u32! p 0 1))) "
+                 "(producer-init (+ (ptr-addr mgr) (offsetof adsp_ca_manager prod_gate)))")
+          "guard after unit operations at ")
+    (list "stray byte before manager"
+      "(producer-init (+ (ptr-addr mgr) (offsetof adsp_ca_manager prod_gate)))"
+          (cat "(if (not (ptr-null? mgr)) (let-mv ((p (ptr u32 mut)) (_x i64)) "
+                 "(call-leaf ca-as-u32 (- (ptr-addr mgr) 4)) (ptr-put-u32! p 0 1))) "
+                 "(producer-init (+ (ptr-addr mgr) (offsetof adsp_ca_manager prod_gate)))")
+          "guard before manager at ")
+    (list "stray byte after manager" "(producer-init (+ (ptr-addr mgr) (offsetof adsp_ca_manager prod_gate)))"
+          (cat "(if (not (ptr-null? mgr)) (let-mv ((p (ptr u32 mut)) (_x i64)) "
+                 "(call-leaf ca-as-u32 (+ (ptr-addr mgr) 208)) (ptr-put-u32! p 0 1))) "
+                 "(producer-init (+ (ptr-addr mgr) (offsetof adsp_ca_manager prod_gate)))")
+          "guard after manager at ")))
 
-;; Only the reading mutant is expected to fault in this isolated run, and only after the ready
-;; line. Without it a crash during setup would look like the read of the unmapped list.
+;; Build pure-Alien-S CoreAudio dependencies, header DWARF pins, and drivers (no C shell).
+(def- build-ca-deps ((c cs/Core)) -> bool (!exec !io !fs !fs-ro)
+  (let* ((root (core-root c)) (target (core-target c)) (cc (core-cc c)) (fp (list "--allow-fp-simd"))
+         (hdr-src (core-path c "hdr-pins.c")) (hdr-obj (core-obj c "header-pins"))
+         (flags (append (core-flags c) (list "-Werror")))
+         (leaf (lambda ((src str) (name str) (both (list str)) (tail (list str))) -> bool
+                 (compile-checked root target (sh/path-join root src) (core-obj c name) both
+                                  (append tail (list "--emit-header" (core-path c
+                                  (cat "adsp_" name "_leaf_s.h"))))))))
+    (write-file hdr-src
+      (cat "#include \"apple/adsp_coreaudio.h\"\n"
+           "void *const adsp_pin_refs[] = {\n"
+           "  (void *)adsp_ca_ctx_create, (void *)adsp_ca_ctx_destroy, (void *)adsp_ca_render_callback,\n"
+           "  (void *)adsp_ca_manager_init, (void *)adsp_ca_manager_start_or_restart,\n"
+           "  (void *)adsp_ca_manager_stop, (void *)adsp_ca_manager_destroy,\n"
+           "  (void *)adsp_shim_stats_init, (void *)adsp_shim_stats_record_frames,\n"
+           "  (void *)adsp_gate_publish_ready, (void *)adsp_gate_open\n};\n"))
+    ;; The shared contract reads the host target's leaf header under its plain name. Each target
+    ;; kept its own file above, so this copy can't be a later target's header in disguise.
+    (write-file (core-path c "adsp_coreaudio_core_leaf_s.h")
+                (read-file (core-path c (leaf-header-name target))))
+    (and (stage-coreaudio-headers root (core-dir c))
+         (leaf "ext/audio_rt/native/adsp_shim_leaf_s.aln" "shim" fp (list "--emit-leaf-sigs"))
+         (leaf "lib/audio_rt/adsp_native_leaf_s.aln" "native" nil nil)
+         (leaf "ext/audio_rt/native/adsp_native_core_leaf_s.als" "native_core" fp nil)
+         (compile-driver root target "coreaudio_core_leaf_driver.aln" (core-obj c "driver"))
+         (build-guards cc target (parity-calls) (core-obj c "driver-guard"))
+         (compile-driver root target "coreaudio_core_adapter_driver.aln" (core-obj c "adapter"))
+         (build-guards cc target (adapter-calls) (core-obj c "adapter-guard"))
+         (compile-context-slot root target (core-obj c "slot"))
+         (run-ok (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir" "--allow-extern-c") target
+                              (sh/path-join root "tests/audio_rt/apple/coreaudio_calloc_fault_s.als")
+                              (core-obj c "calloc-fault") (minos target)))
+         (build-gate-inlines cc (core-flags c) (core-obj c "gate-inlines"))
+         (run-ok (append (cons cc flags)
+           (list "-g" "-fno-eliminate-unused-debug-types" "-c" hdr-src "-o" hdr-obj)))
+         (check-pins cc hdr-src hdr-obj flags target (header-pins)) (check-contract c)
+         (run-ok (append (cons cc flags) (list "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                                               "-o" (core-obj c "gate")))))))
+
+;; Link objects for either the parity or adapter harness (single leaf object replaces leaf + C shell).
+(def- ca-objs ((c cs/Core) (kind str) (leaf str)) -> (list str)
+  (if (equal kind "parity")
+    (list (core-obj c "driver") (core-obj c "gate") (core-obj c "native") (core-obj c "native_core")
+          (core-obj c "shim") leaf)
+    (list (core-obj c "adapter") (core-obj c "gate-inlines") (core-obj c "slot") (core-obj c "gate")
+          (core-obj c "native") (core-obj c "native_core") (core-obj c "shim") leaf)))
+
+(def- link-ca ((c cs/Core) (kind str) (leaf str)) -> bool (!exec !io)
+  (run-ok (append (list (core-cc c) (core-obj c (if (equal kind "parity") "driver-guard" "adapter-guard")))
+                  (ca-objs c kind leaf) (list "-lm" "-pthread" "-o" (core-path c (cat kind "-bin"))))))
+
+(def- run-ca ((c cs/Core) (kind str) (leaf str) (mutant (? (list str)))) -> bool (!exec !io)
+  (and (link-ca c kind leaf)
+       (let* ((r (sh/exec-cmd (list (core-path c (cat kind "-bin"))) "")) (out (s/trim (at r 1)))
+              (parity (equal kind "parity"))
+              (want (if parity "[OK] coreaudio core leaf parity: 15552 cases" "[OK] coreaudio core adapter"))
+              (fail (cat (if parity "[FAIL] coreaudio core leaf" "[FAIL] coreaudio core adapter: ")
+                         (if (= (len mutant) 4) (nth 3 mutant) ""))))
+         (cond ((not (if mutant (and (= (at r 0) 1) (s/starts-with out fail))
+                       (and (= (at r 0) 0) (equal out want))))
+                (bad (cat "[FAIL] " kind " process rc=" (str (at r 0)) "\n" out "\n" (at r 2))))
+               (mutant t)
+               (t (progn (print out) t))))))
+
+(def- ca-guards-trap? ((c cs/Core) (leaf str)) -> bool (!exec !io)
+  (and (check-guard-faults (core-cc c) (core-target c) (parity-calls) (ca-objs c "parity" leaf) (core-dir c))
+       (check-guard-faults (core-cc c) (core-target c) (adapter-calls) (ca-objs c "adapter" leaf)
+         (core-dir c))))
+
+;; Link the adapter with calloc wrapped and fail one restart allocation. Only ELF linkers offer
+;; --wrap, so other hosts say so rather than pretending they ran it.
+(def- run-oom-restart ((c cs/Core) (leaf str) (fault bool)) -> bool (!exec !io)
+  (if (not (s/contains (core-target c) "-linux"))
+    (cs/skip "CoreAudio failed restart allocation: host isn't Linux")
+    (and (run-ok (append (list (core-cc c) (core-obj c "adapter-guard"))
+                         (ca-objs c "adapter" leaf)
+                         (list (core-obj c "calloc-fault") "-Wl,--wrap=calloc"
+                               "-Wl,--defsym=__wrap_calloc=ca_calloc_fault"
+                               "-lm" "-pthread" "-o" (core-path c "oom-bin"))))
+         (let* ((r (sh/exec-cmd (list (core-path c "oom-bin") "oom-restart") "")) (out (s/trim (at r 1))))
+           (cond (fault (and (= (at r 0) 1) (s/starts-with out "[FAIL] coreaudio core adapter: ")))
+                 ((and (= (at r 0) 0) (equal out "[OK] coreaudio core adapter: failed restart allocation"))
+                  (progn (print out) t))
+                 (t (bad (cat "[FAIL] oom-restart process rc=" (str (at r 0)) "\n" out "\n" (at r 2)))))))))
+
+;; Audit an ELF object: exact 7 GLOBAL HIDDEN + 7 GLOBAL DEFAULT functions and exact 19 UND symbols.
+(def- audit-ca-elf ((label str) (machine i64) (obj str)) -> bool (!exec !io !fs-ro)
+  (let ((bs (read-file obj))
+        (nm (find-tool "nm"))
+        (re (or (find-tool "readelf") (find-tool "llvm-readelf")))
+        (tag (cat "CoreAudio core ELF " label))
+        (want (expected-syms))
+        (want-hid (hidden-syms))
+        (want-pub (public-syms))
+        (want-und (all-imports)))
+    (and
+      (or (and (>= (len bs) 64) (= (byte bs 0) 127) (equal (sub bs 1 4) "ELF") (= (byte bs 4) 2)
+               (= (byte bs 16) 1) (= (byte bs 17) 0) (= (byte bs 18) machine) (= (byte bs 19) 0))
+          (bad (cat "[FAIL] " tag ": wrong header")))
+      (if-some (p nm)
+        (let* ((r (sh/exec-cmd (list p "-u" obj) ""))
+               (got (s/sort-strings (filter-und (s/split-lines (at r 1)) nil))))
+          (or (and (= (at r 0) 0) (equal got (s/sort-strings want-und)))
+              (bad (cat "[FAIL] " tag " UND mismatch: got " (str got)))))
+        (skip (cat tag " UND: nm not found")))
+      (if-some (p re)
+        (let* ((r (readelf-c p (list "-sW" obj)))
+               (lines (s/split-lines (at r 1)))
+               (own (own-ca-rows lines))
+               (ok (and (= (at r 0) 0) (= (count-p (lambda ((l str)) -> bool (s/contains l " GLOBAL ")) own)
+                 (len want))
+                        (all-p (lambda ((sym str)) -> bool
+                                 (any-row? own sym "GLOBAL HIDDEN")) want-hid)
+                        (all-p (lambda ((sym str)) -> bool
+                                 (any-row? own sym "GLOBAL DEFAULT")) want-pub))))
+          (or ok (bad (cat "[FAIL] " tag " visibility:\n" (at r 1) (at r 2)))))
+        (skip (cat tag " visibility: readelf not found")))
+      (progn (if (and nm re) (print (cat "[OK] " tag ": 7 GLOBAL HIDDEN + 7 GLOBAL DEFAULT, 19 UND"))) t))))
+
+(def- filter-und ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((name (s/trim (s/replace-all (car lines) " U " ""))))
+      (filter-und (cdr lines)
+                  (if (or (equal name "") (s/starts-with name "xa_leafsig_adsp_s_")) acc (cons name acc))))))
+
+(def- own-ca-rows ((lines (list str))) -> (list str)
+  (cond ((null lines) nil)
+        ((or (s/contains (car lines) " UND ") (s/contains (car lines) " xa_leafsig_adsp_s_")
+             (s/contains (car lines) " xa_leafsig_adsp_ca_")) (own-ca-rows (cdr lines)))
+        (t (cons (car lines) (own-ca-rows (cdr lines))))))
+
+(def- any-row? ((lines (list str)) (sym str) (vis str)) -> bool
+  (= (count-p (lambda ((l str)) -> bool
+                (and (s/contains l vis) (s/contains l "FUNC") (s/ends-with (s/trim l)
+                  (cat " " sym)))) lines) 1))
+
+;; Only the reading mutant is expected to fault in this isolated run, and only after the ready line.
 (def- run-invalid-lists ((c cs/Core) (fault bool)) -> bool (!exec !io)
   (let* ((r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" invalid-lists" "sh" (core-path c "adapter-bin")) ""))
          (rc (at r 0))
@@ -233,87 +603,183 @@
           (fault t)
           (t (print out) t))))
 
-;; Compile and audit all three targets. Each compile writes the same generated header.
+;; Compile a CoreAudio module with --verify-ir (which invokes alien-ir-verify --strict-unpriv
+;; with the exact compiler-generated --extern-c-fp-args metadata for extern-c and callback calls).
+(def- compile-ca ((root str) (target str) (src str) (obj str) (both (list str)) (tail (list str))) -> bool
+  (!exec !io)
+  (run-ok (alien-s-cmd root (append (list "--hidden" "-O2" "--verify-ir") both) target src obj tail)))
+
+;; Plant each (name, unique text, replacement) mutation in the CoreAudio source, recompile with
+;; --verify-ir, and require `dies?` to catch it.
+(def- kill-ca-by ((c cs/Core) (rows (list (list str)))
+                  (dies? (fn (str (list str)) bool (!exec !io)))) -> bool (!exec !io !fs !fs-ro)
+  (let ((source (read-file (core-src c (core-leaf-file c))))
+        (file (core-path c "mutant.als"))
+        (obj (core-obj c "mutant")))
+    (and (all-p (lambda ((row (list str))) -> bool
+                  (if-some (text (plant-once source (nth 1 row) (nth 2 row)))
+                    (progn (write-file file text)
+                           (if (and (compile-ca (core-root c) (core-target c) file obj
+                           (core-leaf-flags c) nil)
+                                    (dies? obj row))
+                             (progn (print (cat "[OK] killed: " (car row))) t)
+                             (bad (cat "[FAIL] CoreAudio core mutant survived or could not run: "
+                             (car row)))))
+                    (bad (cat "[FAIL] non-unique CoreAudio core mutation site: " (car row))))) rows)
+         (progn (print (cat "[OK] CoreAudio core mutation kills: " (str (len rows)) "/" (str
+           (len rows)))) t))))
+
+;; The old heap-run ordering as a mutant: a restart allocates before retirement and reports -4
+;; while the old unit is still live. The failed-allocation driver has to reject it.
+(def- oom-mutations () -> (list (list str))
+  (list (list "restart allocates before retirement" "  (alloca-fixed r adsp_ca_run"
+              "  (if (= (c-calloc 1 8) 0) (return -4))\n  (alloca-fixed r adsp_ca_run")))
+
+;; Swapped layout fields, one record at a time. Each mutant still compiles as a leaf, so only
+;; the header contract can notice that its generated offsets no longer match the public structs.
+(def- layout-mutations () -> (list (list str))
+  (list (list "context swaps speakers and inputs" "(speaker_chans u32) (input_chans u32)"
+              "(input_chans u32) (speaker_chans u32)")
+        (list "manager swaps slab size and alignment"
+          "(slab_bytes u32) (slab_align u32)\n  (slab_mlocked i32)"
+              "(slab_align u32) (slab_bytes u32)\n  (slab_mlocked i32)")
+        (list "run swaps goal and rate" "(goal u32) (rate u32)" "(rate u32) (goal u32)")))
+
+;; True when `cc` refuses the contract in `dir`, whose leaf header comes first on the include
+;; path, for the layout mismatch itself rather than for some unrelated build error.
+(def- contract-refuses? ((c cs/Core) (dir str) (cc (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                         "-ffreestanding" (cat "-I" (sh/path-join (core-dir c) "include-relative"))
+                                         (cat "-I" dir)
+                                         (cat "-I" (sh/path-join (core-root c) "ext/audio_rt"))
+                                         (cat "-I" (core-dir c)) "-fsyntax-only"
+                                         (sh/path-join dir "contract.c"))) "")))
+    (and (not (= (at r 0) 0))
+         (s/contains (cat (at r 1) (at r 2)) "ABI layout/constant mismatch"))))
+
+;; Compile one swapped layout, generate its header, and require the contract to refuse it.
+(def- layout-fault? ((c cs/Core) (row (list str))) -> bool (!exec !io !fs !fs-ro)
+  (let* ((dir (core-path c "mutant-header")) (file (core-path c "mutant.als")) (obj (core-obj c "mutant"))
+         (text (plant-once (read-file (core-src c (core-leaf-file c))) (nth 1 row) (nth 2 row))))
+    (if (null text) nil
+      (progn
+        (sh/mkdir-p dir) (write-file file text)
+        (write-file (sh/path-join dir "contract.c") (read-file (core-path c "coreaudio_contract.c")))
+        (and (compile-ca (core-root c) (core-target c) file obj (core-leaf-flags c)
+                         (list "--emit-header" (sh/path-join dir "adsp_coreaudio_core_leaf_s.h")))
+             (contract-refuses? c dir (list (core-cc c))))))))
+
+;; Every swapped layout must stop the contract build.
+(def- check-layout-faults ((c cs/Core)) -> bool (!exec !io !fs !fs-ro)
+  (and (all-p (lambda ((row (list str))) -> bool
+                (if (layout-fault? c row) (progn (print (cat "[OK] killed: " (car row))) t)
+                  (bad (cat "[FAIL] layout mutant survived: " (car row)))))
+              (layout-mutations))
+       (progn (print "[OK] CoreAudio layout mutation kills: 3/3") t)))
+
+;; The generated leaf header of one target. Targets never share a file name, because a later
+;; compile would otherwise overwrite a header nobody had checked yet.
+(def- leaf-header-name ((tgt str)) -> str (cat "adsp_coreaudio_core_leaf_s." tgt ".h"))
+
+;; Compile and audit all three targets, each with a generated header of its own.
 (def- verify-objects ((c cs/Core)) -> bool (!exec !io !fs-ro)
-  (let ((hdr (list "--emit-header" (core-path c "adsp_coreaudio_core_leaf_s.h"))))
-    (and (all-p (lambda ((tgt str)) -> bool
-                  (compile-checked (core-root c) tgt (core-src c (core-leaf-file c)) (core-obj c tgt) (core-leaf-flags c)
-                                   (append (minos tgt) hdr)))
-                (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
-         (audit-elf-imports "CoreAudio core" "x86-64-linux" 62 (core-obj c "x86-64-linux") (expected-syms) (shim-imports))
-         (audit-elf-imports "CoreAudio core" "aarch64-linux" 183 (core-obj c "aarch64-linux") (expected-syms) (shim-imports))
-         (let* ((names (lambda ((syms (list str))) -> (list str) (map-l (lambda ((sym str)) -> str (cat "_" sym)) syms)))
-                (why (ma/macho-imports-audit (core-obj c "aarch64-apple-darwin") (names (expected-syms)) (names (shim-imports)))))
-           (or (equal why "") (bad (cat "[FAIL] CoreAudio core Apple Mach-O audit: " why))))
-         (progn (print "[OK] CoreAudio core objects: 3 targets, strict verification, hidden exports") t))))
+  (and (all-p (lambda ((tgt str)) -> bool
+                (compile-ca (core-root c) tgt (core-src c (core-leaf-file c)) (core-obj c tgt)
+                  (core-leaf-flags c)
+                  (append (minos tgt)
+                          (list "--emit-header" (core-path c (leaf-header-name tgt))))))
+              (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
+       (audit-ca-elf "x86-64-linux" 62 (core-obj c "x86-64-linux"))
+       (audit-ca-elf "aarch64-linux" 183 (core-obj c "aarch64-linux"))
+       (let* ((names (lambda ((syms (list str))) -> (list str) (map-l (lambda ((sym str)) -> str (cat "_" sym)) syms)))
+              (why (ma/macho-mixed-audit (core-obj c "aarch64-apple-darwin")
+                                         (names (hidden-syms)) (names (public-syms)) (names
+                                         (all-imports)))))
+         (or (equal why "") (bad (cat "[FAIL] CoreAudio core Apple Mach-O audit: " why))))
+       (progn (print (cat "[OK] CoreAudio core objects: 3 targets, strict verification, 7 hidden + "
+                "7 public exports")) t)))
 
-;; The generated core header beside one target's core leaf header: the exact type of every generated
-;; field, then every size and offset the leaf publishes, including the operator table it flattens into
-;; the manager and the two fields the shell never asserted. The shell can't serve as this probe,
-;; because it includes <stdlib.h> and so won't read freestanding for another target.
-(def- header-contract-src () -> str
-  (s/join-nonempty (list
-    "#include \"adsp_coreaudio.h\""
-    "#include <adsp_coreaudio_core_leaf_s.h>"
-    (core-field-types)
-    "#define CA_SIZED(T) ADSP_SIZED(ca_##T, adsp_ca_##T)"
-    "#define CA_SAME(T, f) ADSP_SAME(ca_##T, adsp_ca_##T, f)"
-    "#define CA_OP(f) ADSP_OFFSET(ca_manager, ops.f, adsp_ca_manager_OFF_##f)"
-    "_Static_assert(ADSP_LEAF_LAYOUT && CA_SIZED(buffer) && CA_SAME(buffer, num_channels) &&"
-    "  CA_SAME(buffer, data_byte_size) && CA_SAME(buffer, data) && CA_SIZED(buffer_list) &&"
-    "  CA_SAME(buffer_list, num_buffers) && CA_SAME(buffer_list, buffers) && CA_SIZED(timestamp) &&"
-    "  CA_SAME(timestamp, sample_time) && CA_SAME(timestamp, flags), \"CoreAudio callback record mismatch\");"
-    "_Static_assert(CA_SIZED(ctx) && CA_SAME(ctx, gate) && CA_SAME(ctx, h_max) && CA_SAME(ctx, speaker_chans) &&"
-    "  CA_SAME(ctx, input_chans) && CA_SAME(ctx, output_chans) && CA_SAME(ctx, has_validity_bus) &&"
-    "  CA_SAME(ctx, sample_rate) && CA_SAME(ctx, vt) && CA_SAME(ctx, slab) && CA_SAME(ctx, max_frames) &&"
-    "  CA_SAME(ctx, zero_in_buf) && CA_SAME(ctx, validity_buf) && CA_SAME(ctx, extra_out_buf) &&"
-    "  CA_SAME(ctx, extra_out_chans) && CA_SAME(ctx, last_sample_time) && CA_SAME(ctx, last_frames) &&"
-    "  CA_SAME(ctx, ts_baseline_valid) && CA_SAME(ctx, last_frame0_gap) && CA_SAME(ctx, stats) &&"
-    "  CA_SAME(ctx, test_hook) && CA_SAME(ctx, test_hook_user), \"CoreAudio context record mismatch\");"
-    "_Static_assert(CA_SIZED(manager) && CA_OP(user) && CA_OP(create_and_start) && CA_OP(stop_unit) &&"
-    "  CA_OP(dispose_unit) && CA_SAME(manager, prod_gate) && CA_SAME(manager, stats) &&"
-    "  CA_SAME(manager, active_ctx) && CA_SAME(manager, active_unit) && CA_SAME(manager, retired_ctx) &&"
-    "  CA_SAME(manager, slab) && CA_SAME(manager, slab_bytes) && CA_SAME(manager, slab_align) &&"
-    "  CA_SAME(manager, slab_mlocked) && CA_SAME(manager, h_max) && CA_SAME(manager, speaker_chans) &&"
-    "  CA_SAME(manager, has_validity_bus) && CA_SAME(manager, quiesce_timeout_ns) && CA_SAME(manager, failed),"
-    "  \"CoreAudio manager record mismatch\");"
-    "_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 && ADSP_CA_OK == 0 && ADSP_CA_ERR_PARAM == -50 &&"
-    "  ADSP_CA_ERR_CANNOT_DO == -10863 && ADSP_CA_ERR_TOO_MANY_FRAMES == -10874 && ADSP_CA_MAX_CHANS == 32u &&"
-    "  ADSP_CA_ACTION_OUTPUT_IS_SILENCE == 16u && ADSP_CA_TS_SAMPLE_TIME_VALID == 1u &&"
-    "  ADSP_CA_HOOK_AFTER_ADMIT == 1u && ADSP_CA_HOOK_BEFORE_EXIT == 2u && ADSP_CA_HOOK_AFTER_REJECT == 3u,"
-    "  \"CoreAudio constant mismatch\");") "\n"))
+;; Link the core leaf and its shim leaves into a shared library: exactly the 7 public C API
+;; exports, no hidden export, and no jump slot through a shim leaf (Gate/libc imports use PLT).
+(def- audit-dso-ca ((c cs/Core) (leaf str)) -> bool (!exec !io)
+  (let ((so (core-path c "libcore_leaf.so")) (tag "CoreAudio core leaf DSO")
+        (nm (find-tool "nm")) (re (or (find-tool "readelf") (find-tool "llvm-readelf"))))
+    (if (not (s/contains (core-target c) "-linux")) (cs/skip (cat tag ": host isn't Linux"))
+      (and (cs/run-ok (list (core-cc c) "-shared" "-fPIC" leaf (core-obj c "shim") "-o" so))
+           (if-some (p re)
+             (let* ((rr (readelf-c p (list "-rW" "--dyn-syms" so)))
+                   (out (at rr 1)))
+               (or (and (= (at rr 0) 0) (not (s/contains out "adsp_s_sh_")) (not
+                 (s/contains out "adsp_s_cac_")))
+                   (bad (cat "[FAIL] " tag " readelf:\n" out (at rr 2)))))
+             (cs/skip (cat tag " jump slots: readelf not found")))
+           (if-some (p nm)
+             (let* ((rr2 (sh/exec-cmd (list p "-D" "--defined-only" so) "")))
+               (or (and (= (at rr2 0) 0) (= (count-p (lambda ((l str)) -> bool (not (equal (s/trim l) "")))
+                 (s/split-lines (s/trim (at rr2 1)))) 7))
+                   (bad (cat "[FAIL] " tag " exports:\n" (at rr2 1) (at rr2 2)))))
+             (cs/skip (cat tag " exports: nm not found")))
+           (progn (print (cat "[OK] " tag ": 7 exports, no shim jump slot")) t)))))
 
-;; Generate the leaf header for `tgt` in a directory of its own, so that header wins over the host one,
-;; then compile the C shell against it with the host compiler. That compares the leaf's macros and the
-;; shared shim's with the host's layout, and no more. The header contract follows as its own check,
-;; which Clang reads for `clang-tgt` when Clang is there.
+;; Generate the leaf header for one target in a directory of its own, so that header wins over
+;; the host one, then read the full contract for that target. The host run alone isn't a
+;; cross-target check, however many leaf headers it reads.
 (def- check-leaf-layout ((c cs/Core) (tgt str) (clang-tgt str)) -> bool (!exec !io !fs)
   (let ((dir (core-path c (cat "abi-" tgt))))
     (and (sh/mkdir-p dir)
-         (compile-checked (core-root c) tgt (core-src c (core-leaf-file c)) (sh/path-join dir "leaf.o")
-                          (core-leaf-flags c)
-                          (append (minos tgt) (list "--emit-header" (sh/path-join dir "adsp_coreaudio_core_leaf_s.h"))))
-         (run-ok (append (list (core-cc c) (cat "-I" (core-dir c) "/include-relative") (cat "-I" dir)) (core-flags c)
-                         (list "-Werror" "-c" (core-src c ".c") "-o" (sh/path-join dir "shell.o"))))
-         (check-header-contract c dir (header-contract-src) clang-tgt))))
+         (compile-ca (core-root c) tgt (core-src c (core-leaf-file c)) (sh/path-join dir "leaf.o")
+                     (core-leaf-flags c)
+                     (append (minos tgt)
+                             (list "--emit-header" (sh/path-join dir "adsp_coreaudio_core_leaf_s.h"))))
+         (cs/check-header-contract c dir (contract-src) clang-tgt))))
 
-;; Build the host dependencies, then run parity, the adapter and the mutants.
+;; Move h_max in the AArch64 Linux leaf header the layout check just read, and require the
+;; contract to refuse that copy. Reading the checked directory also pins the check itself: drop
+;; the AArch64 Linux layout call and there's no header here to mutate. Clang reads the fault for
+;; aarch64-linux-gnu when the host has it, and the host compiler always reads it too.
+(def- check-a64-header-fault ((c cs/Core)) -> bool (!exec !io !fs !fs-ro)
+  (let* ((checked (core-path c "abi-aarch64-linux")) (dir (core-path c "mutant-header-a64-linux"))
+         (text (plant-once (read-file (sh/path-join checked "adsp_coreaudio_core_leaf_s.h"))
+                           "#define adsp_ca_ctx_OFF_h_max 12" "#define adsp_ca_ctx_OFF_h_max 16")))
+    (if (null text) (bad "[FAIL] non-unique AArch64 Linux h_max mutation site")
+      (progn
+        (sh/mkdir-p dir)
+        (write-file (sh/path-join dir "adsp_coreaudio_core_leaf_s.h") text)
+        (write-file (sh/path-join dir "contract.c") (contract-src))
+        (if (and (contract-refuses? c dir (list (core-cc c)))
+                 (if-some (clang (find-tool "clang"))
+                   (contract-refuses? c dir (list clang "--target=aarch64-linux-gnu"))
+                   (cs/skip "CoreAudio AArch64 Linux h_max fault cross target: clang not found")))
+          (progn (print "[OK] killed: AArch64 Linux leaf header moves h_max from 12 to 16") t)
+          (bad "[FAIL] AArch64 Linux h_max header mutant survived"))))))
+
+;; Build host dependencies, then run parity, the adapter, invalid-lists, guards and all mutants.
 (def- host-tests ((c cs/Core)) -> bool (!exec !io !fs !fs-ro)
-  (let ((leaf (core-obj c (core-target c))) (shell (core-obj c "core")))
-    (and (stage-coreaudio-headers (core-root c) (core-dir c)) (build-core c)
+  (let ((leaf (core-obj c (core-target c))))
+    (and (build-ca-deps c)
+         (check-leaf-layout c "aarch64-linux" "aarch64-linux-gnu")
+         (check-a64-header-fault c)
          (check-leaf-layout c "aarch64-apple-darwin" "arm64-apple-macos14")
          (check-leaf-layout c "x86-64-linux" "x86_64-linux-gnu")
-         (progn (print "[OK] CoreAudio generated header matches the core leaf headers for aarch64-apple-darwin and x86-64-linux, every field type included") t)
-         (audit-dso c leaf) (run-harness c "parity" shell leaf nil)
-         (run-harness c "adapter" shell leaf nil) (run-invalid-lists c nil) (guards-trap? c leaf)
-         (kill-leaf c (leaf-mutations))
-         (kill-leaf-by c (reading-mutations)
-                       (lambda ((obj str) (row (list str))) -> bool
-                         (and (link-harness c "adapter" shell obj) (run-invalid-lists c t))))
-         (kill-leaf-by c (post-mutations)
-                       (lambda ((obj str) (row (list str))) -> bool (run-harness c "adapter" shell obj row)))
-         (kill-shell c "shell" (append (c-mutations) (stray-mutations))
-                     (lambda ((obj str) (row (list str))) -> bool (run-harness c "adapter" obj leaf row))))))
+         (audit-dso-ca c leaf) (run-ca c "parity" leaf nil)
+         (run-ca c "adapter" leaf nil) (run-oom-restart c leaf nil) (run-invalid-lists c nil)
+           (ca-guards-trap? c leaf)
+         (kill-ca-by c (leaf-mutations)
+                     (lambda ((obj str) (row (list str))) -> bool (run-ca c "parity" obj row)))
+         (kill-ca-by c (reading-mutations)
+                     (lambda ((obj str) (row (list str))) -> bool
+                       (and (link-ca c "adapter" obj) (run-invalid-lists c t))))
+         (kill-ca-by c (post-mutations)
+                     (lambda ((obj str) (row (list str))) -> bool (run-ca c "adapter" obj row)))
+         (kill-ca-by c (shell-mutations)
+                     (lambda ((obj str) (row (list str))) -> bool (run-ca c "adapter" obj row)))
+         (kill-ca-by c (stray-mutations)
+                     (lambda ((obj str) (row (list str))) -> bool (run-ca c "adapter" obj row)))
+         (if (s/contains (core-target c) "-linux")
+           (kill-ca-by c (oom-mutations)
+                       (lambda ((obj str) (_row (list str))) -> bool (run-oom-restart c obj t)))
+           (cs/skip "CoreAudio early-allocation mutant: host isn't Linux"))
+         (check-layout-faults c))))
 
 ;; Audit all three objects, then run the host tests.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)

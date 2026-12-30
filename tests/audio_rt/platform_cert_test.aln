@@ -635,7 +635,7 @@
   (if (null ks) acc
     (emit-kernel-list dir (cdr ks) (fx+ acc (emit-one-kernel dir (car ks))))))
 
-;; Expected 41 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
+;; Expected 40 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
 (def- shim-leaf-expected-syms () -> (list str)
   (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_duplex_cfg_ok" "adsp_s_sh_fifo_ok" "adsp_s_sh_slab_reusable"
         "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_stream_info_ok" "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem"
@@ -646,7 +646,7 @@
         "adsp_s_sh_aa_ctx_init" "adsp_s_sh_ca_ctx_init" "adsp_s_sh_aa_mgr_init" "adsp_s_sh_ca_mgr_init"
         "adsp_s_sh_aa_dup_ctx_init" "adsp_s_sh_ca_dup_ctx_init" "adsp_s_sh_aa_cb_gate" "adsp_s_sh_aa_dup_cb_gate"
         "adsp_s_sh_ca_cb_gate" "adsp_s_sh_ca_dup_cb_gate" "adsp_s_sh_core_val_prep" "adsp_s_sh_aa_chunk_prep"
-        "adsp_s_sh_ca_chunk_ptrs" "adsp_s_sh_aa_dup_chunk_ptrs" "adsp_s_sh_ca_dup_chunk_ptrs" "adsp_s_sh_dup_far_finish"
+        "adsp_s_sh_aa_dup_chunk_ptrs" "adsp_s_sh_ca_dup_chunk_ptrs" "adsp_s_sh_dup_far_finish"
         "adsp_s_sh_aa_dup_cap_finish" "adsp_s_sh_aa_dup_cap_disconn" "adsp_s_sh_ca_dup_send_acct"
         "adsp_s_sh_aa_default_info"))
 
@@ -678,10 +678,12 @@
      (car lines))
     (t (first-bad-adsp-vis (cdr lines)))))
 
-;; Count `GLOBAL HIDDEN` `adsp_s_*` rows in `readelf -sW` output.
+;; Count defined `GLOBAL HIDDEN` `adsp_s_*` functions in `readelf -sW` output. Signature
+;; companions are NOTYPE, so they don't inflate the count.
 (def- count-hidden-adsp-syms ((lines (list str)) (acc i64)) -> i64
   (if (null lines) acc
-    (let ((ok (and (s/contains (car lines) "adsp_s_") (s/contains (car lines) " GLOBAL ") (s/contains (car lines) " HIDDEN "))))
+    (let ((ok (and (s/contains (car lines) " adsp_s_") (s/contains (car lines) " FUNC ")
+                   (s/contains (car lines) " GLOBAL ") (s/contains (car lines) " HIDDEN "))))
       (count-hidden-adsp-syms (cdr lines) (if ok (fx+ acc 1) acc)))))
 
 ;; True when `lines` contains a `GLOBAL HIDDEN` `readelf -sW` row ending with exact symbol `sym`.
@@ -777,6 +779,9 @@
                         (cond
                           ((not (equal bad "")) (progn (print-err (cat "[FAIL] non-HIDDEN adsp_s_* in " path ": " bad)) 1))
                           ((fx<= cnt 0) (progn (print-err (cat "[FAIL] zero GLOBAL HIDDEN adsp_s_* in " path)) 1))
+                          ((and (not (null want)) (not (fx= cnt (len want))))
+                           (progn (print-err (cat "[FAIL] GLOBAL HIDDEN adsp_s_* count in " path ": "
+                                                  (str cnt) ", want " (str (len want)))) 1))
                           ((not (equal miss "")) (progn (print-err (cat "[FAIL] missing GLOBAL HIDDEN symbol in " path ": " miss)) 1))
                           (t 0)))))
                   (progn (print (cat "[SKIP] platform_cert_test (readelf -sW " path "): readelf not found")) 0)))
@@ -974,7 +979,7 @@
 (def- build-qemu-smoke ((root str) (dir str) (tmp str) (cc str) (boundary str) (driver str) (v (vec any)) (bin str)) -> (vec any) !exec
   (let ((platform (if (null (at v 1))
                     (list (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o"))
-                    (append (list (sh/path-join tmp "stub_sdk.c") (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
+                    (append (list (sh/path-join tmp "stub_sdk.c")
                                   (sh/path-join tmp "adsp_coreaudio_core_leaf_s_qemu.o"))
                             (coreaudio-host-objs tmp "qemu" (fx= (at v 2) 5))))))
     (sh/exec-cmd (append (cons cc (qemu-cflags)) (audio-includes root dir)
@@ -1355,8 +1360,7 @@
                  nil)))
     (sh/exec-cmd (append (list xc "--sdk" sdk "clang" "-arch" "arm64" "-std=c11" "-O2") options (audio-includes root dir)
                          (gate-inputs root dir tag)
-                         (list (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
-                               (sh/path-join dir (cat "adsp_coreaudio_core_leaf_s_" tag ".o")))
+                         (list (sh/path-join dir (cat "adsp_coreaudio_core_leaf_s_" tag ".o")))
                          (coreaudio-host-objs dir tag (equal tag "macos"))
                          (suffixed dir (kernel-names) (cat "_" tag ".o")) smoke duplex
                          (list "-framework" "AudioToolbox" "-lm" "-o" out)) "")))

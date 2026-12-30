@@ -60,18 +60,25 @@
     (if (null names) nil (cons (cat "--globalize-symbol=adsp_" (car names)) (globalize-flags (cdr names)))))
 
   ;; Build modes of the suite with their flags. The timed ones bound the commit latency, and the interposer mode also links
-  ;; and preloads `so` and runs the rack, the AAudio core and the CoreAudio duplex callback in the interposer's callback scope.
+  ;; and preloads `so` and runs the rack, the AAudio core, the CoreAudio duplex and the CoreAudio callback
+  ;; in the interposer's callback scope.
   (type Modes (list (pair str (list str))))
   (def timed-modes ((tmp str) (so str)) -> Modes
     (list (cons "ubsan_trap" (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
           (cons "rt_interpose" (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so (cat "-Wl,-rpath," tmp)
-                                     (sh/path-join tmp "rack_scope_s.o") "-Wl,--wrap=adsp_swap_rack_process"
+                                     (sh/path-join tmp "rack_scope_s.o")
+                                     (sh/path-join tmp "adsp_coreaudio_rt_scope_s.o")
+                                     "-Wl,--wrap=adsp_swap_rack_process"
                                      "-Wl,--defsym=__wrap_adsp_swap_rack_process=adsp_test_rack_process_in_scope"
                                      "-Wl,--wrap=adsp_aa_data_callback" "-Wl,--wrap=adsp_aa_data_callback_ex"
                                      "-Wl,--defsym=__wrap_adsp_aa_data_callback=adsp_test_aa_callback_in_scope"
                                      "-Wl,--defsym=__wrap_adsp_aa_data_callback_ex=adsp_test_aa_callback_ex_in_scope"
                                      "-Wl,--wrap=adsp_ca_duplex_render_callback"
-                                     "-Wl,--defsym=__wrap_adsp_ca_duplex_render_callback=adsp_test_ca_duplex_in_scope"))))
+                                     (cat "-Wl,--defsym=__wrap_adsp_ca_duplex_render_callback="
+                                          "adsp_test_ca_duplex_in_scope")
+                                     "-Wl,--wrap=adsp_ca_render_callback"
+                                     (cat "-Wl,--defsym=__wrap_adsp_ca_render_callback="
+                                          "adsp_ca_render_callback_in_rt_scope")))))
 
   ;; Compiler flags of the two sanitizers that need a runtime library.
   (def- sanitizer-flags ((tag str)) -> (list str)
@@ -91,8 +98,14 @@
       (cons (cons "capture" (list "-fsanitize=undefined" "-fsanitize-trap=undefined")) (if cxx (list (cons "oboe" nil)) nil))
       (cons (if (equal (car (car rows)) "rt_interpose") (cons "rt_interpose" nil) (car rows)) (inline-rows (cdr rows) cxx))))
 
-  ;; The Alien driver, Typed Alien-S leaves and native adapters linked in every mode. TSan links the TSan builds of the
-  ;; synchronizing leaves. Only the sanitized modes and Valgrind may skip the 1 us commit bound.
+  ;; The Alien driver, Typed Alien-S leaves and native adapters linked in every mode. The TSan
+  ;; mode swaps in --tsan-atomics builds of the objects named with that suffix below, the
+  ;; CoreAudio core among them, so TSan sees the atomics those objects execute through its C11
+  ;; hooks, plus whatever the C sources compiled in this command do. That isn't every atomic in
+  ;; the binary: the shared shim, native and AAudio duplex leaves, the bridge and the drivers
+  ;; link plain, so their telemetry and FIFO atomics stay invisible, and plain loads and stores
+  ;; inside any Alien-S leaf aren't instrumented either. Only the sanitized modes and Valgrind
+  ;; may skip the 1 us commit bound.
   (def shim-bins ((clang str) (root str) (tmp str) (ksrc str) (so str) (rows Modes)) -> (list Bin)
     (if (null rows) nil
       (let* ((tag (car (car rows))) (sanitized (or (equal tag "tsan") (equal tag "asan_ubsan")))
@@ -102,12 +115,12 @@
         (cons (bin (cat "shim_" tag)
                    (append (c11-cmd clang root tmp) (cdr (car rows))
                            (list (obj "native_shim_driver.o") (obj "adsp_native_leaf_s.o") (obj "adsp_shim_leaf_s.o")
-                                 (obj "adsp_coreaudio_core_leaf_s.o") (obj (cat "adsp_aaudio_core_leaf_s" tsan)) (obj "audio_test_cb_s.o")
+                                 (obj (cat "adsp_coreaudio_core_leaf_s" tsan))
+                                 (obj (cat "adsp_aaudio_core_leaf_s" tsan)) (obj "audio_test_cb_s.o")
                                  (obj "adsp_aaudio_duplex_leaf_s.o") (obj (cat "adsp_native_core_leaf_s" tsan))
                                  (obj (cat "adsp_swap_rack_leaf_s" tsan))
                                  (obj "nsb_bridge.o") (obj (cat "audio_bridge_atomic" tsan)) (obj (cat "adsp_coreaudio_duplex_leaf_s" tsan))
                                  (src "native/adsp_gate.c") (obj (cat "adsp_fifo_leaf_s" tsan))
-                                 (src "apple/adsp_coreaudio_core.c")
                                  (src "android/adsp_aaudio_duplex.c")
                                  (inlines-obj tmp tag) ksrc "-pthread" "-lm"))
                    (append (list "env" "-u" "ADSP_SHIM_UNTIMED" (if sanitized "ADSP_SHIM_SANITIZED=1" "ADSP_SHIM_SANITIZED=0"))

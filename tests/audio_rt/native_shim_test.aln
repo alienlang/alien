@@ -21,7 +21,8 @@
 (import native.native_shim_test_build :only (Modes check-shim check-shims check-swap-rack-cxx17 inline-rows link-jobs linked? run-jobs sanitized-modes shim-bins timed-modes))
 (import native.native_shim_test_compile :only (build-objects))
 (import native.native_shim_test_units :only (check-leaf-bins leaf-bins))
-(import native.native_shim_test_audit :only (audit-host-policy-vis audit-shim-leaf check-swap-rack-calls))
+(import native.native_shim_test_audit :only
+  (audit-host-policy-vis audit-shim-leaf check-coreaudio-rt-scope check-swap-rack-calls))
 (import native.native_shim_test_oboe :only (check-oboe glibc-host? libaudio-job oboe-jobs probe-host-sdks valgrind-job))
 
 ;; Link everything around the kernel source `ksrc`, run it, then run each gate and return the number of failures. A
@@ -62,7 +63,8 @@
               ((fx= r-link 0) (fx+ (check-oboe cxx tmp glibc) (check-swap-rack-cxx17 cxx root tmp)))
               (t 1))
         (probe-host-sdks root tmp)
-        (check-swap-rack-calls root tmp (host-alien-target))))))
+        (check-swap-rack-calls root tmp (host-alien-target))
+        (check-coreaudio-rt-scope clang root tmp (host-alien-target) ksrc so)))))
 
 ;; Entry point: emit gain_mix C11, then build and run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)

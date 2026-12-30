@@ -1,11 +1,11 @@
 (module native.native_shim_test_audit
-  (export audit-host-policy-vis audit-shim-leaf check-swap-rack-calls)
-  (import audio_rt_host_helpers :only (find-tool tok-at first-defined-dynsym))
+  (export audit-host-policy-vis audit-shim-leaf check-coreaudio-rt-scope check-swap-rack-calls)
+  (import audio_rt_host_helpers :only (ca-core-leaf-flags find-tool tok-at first-defined-dynsym))
   (import sh :as sh)
   (import str :as s)
   (import native.native_core_leaf_s_host :only (plant-once))
   (import native.native_shim_test_support :only (check fail find-readelf pass run-out skip total))
-  (import native.native_shim_test_build :only (ran))
+  (import native.native_shim_test_build :only (ran shim-bins timed-modes))
 
   ;; The public rack functions that must stay free of allocation, locks and system calls, each with every function outside
   ;; the object that it may reach, sorted, and the number of kernel callbacks behind it.
@@ -185,7 +185,7 @@
            (equal (outside mach (refs-of mach (reach mach (list "f") nil)) nil) (list "malloc" "syscall"))
            (equal (map-get-or mach "l_xa_1" nil) (list "syscall" "indirect")))))
 
-  ;; Expected 41 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
+  ;; Expected 40 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
   (def- shim-leaf-expected-syms () -> (list str)
     (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_duplex_cfg_ok" "adsp_s_sh_fifo_ok" "adsp_s_sh_slab_reusable"
           "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_stream_info_ok" "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem"
@@ -196,7 +196,7 @@
           "adsp_s_sh_aa_ctx_init" "adsp_s_sh_ca_ctx_init" "adsp_s_sh_aa_mgr_init" "adsp_s_sh_ca_mgr_init"
           "adsp_s_sh_aa_dup_ctx_init" "adsp_s_sh_ca_dup_ctx_init" "adsp_s_sh_aa_cb_gate" "adsp_s_sh_aa_dup_cb_gate"
           "adsp_s_sh_ca_cb_gate" "adsp_s_sh_ca_dup_cb_gate" "adsp_s_sh_core_val_prep" "adsp_s_sh_aa_chunk_prep"
-          "adsp_s_sh_ca_chunk_ptrs" "adsp_s_sh_aa_dup_chunk_ptrs" "adsp_s_sh_ca_dup_chunk_ptrs" "adsp_s_sh_dup_far_finish"
+          "adsp_s_sh_aa_dup_chunk_ptrs" "adsp_s_sh_ca_dup_chunk_ptrs" "adsp_s_sh_dup_far_finish"
           "adsp_s_sh_aa_dup_cap_finish" "adsp_s_sh_aa_dup_cap_disconn" "adsp_s_sh_ca_dup_send_acct"
           "adsp_s_sh_aa_default_info"))
 
@@ -248,7 +248,8 @@
            (good (cat "  12: 0000000000000000 32 FUNC GLOBAL HIDDEN 1 " nm))
            (undef (cat "  12: 0000000000000000 0 NOTYPE GLOBAL HIDDEN UND " nm))
            (weak "  13: 0000000000000000 0 NOTYPE WEAK HIDDEN UND helper")
-           (visible (cat "  12: 0000000000000000 32 FUNC GLOBAL DEFAULT 1 " nm)))
+           (visible (cat "  12: 0000000000000000 32 FUNC GLOBAL DEFAULT 1 " nm))
+           (sig "  13: 0000000000000000 0 NOTYPE GLOBAL HIDDEN 3 xa_leafsig_adsp_s_sh_core_cfg_ok_abcd"))
       (and (has-hidden-sym (list good) nm)
            (not (has-hidden-sym (list undef) nm)) (not (has-hidden-sym (list visible) nm))
            (not (has-hidden-sym (list (cat good "_extra")) nm))
@@ -257,16 +258,33 @@
            (equal (first-invalid-external (list good undef)) undef)
            (equal (first-invalid-external (list good weak)) weak)
            (equal (first-invalid-external (list visible)) visible)
+           (fx= (count-hidden-adsp-fns (list good sig undef visible) 0) 1)
            (dynsym-row-p (list "12:")) (not (dynsym-row-p (list "12x:")))
            (not (dynsym-row-p (list ":"))))))
 
+  ;; Count defined GLOBAL HIDDEN `adsp_s_*` functions. Signature companions are NOTYPE, so
+  ;; they don't inflate the count.
+  (def- count-hidden-adsp-fns ((lines (list str)) (acc i64)) -> i64
+    (if (null lines) acc
+      (let ((toks (s/split-ws (car lines))))
+        (count-hidden-adsp-fns (cdr lines)
+          (if (and (dynsym-row-p toks) (equal (tok-at toks 3) "FUNC") (equal (tok-at toks 4) "GLOBAL")
+                   (equal (tok-at toks 5) "HIDDEN") (not (equal (tok-at toks 6) "UND"))
+                   (s/starts-with (tok-at toks 7) "adsp_s_"))
+            (fx+ acc 1) acc)))))
+
   ;; Audit the symbols of `obj`: `first-bad` must find no offending row, and every symbol in `want` must be GLOBAL HIDDEN,
-  ;; so a missing leaf can't pass just because nothing else escaped either.
-  (def- audit-hidden ((re str) (obj str) (rule str) (first-bad (fn ((list str)) str)) (want (list str))) -> i64 (!io !fs-ro !exec)
+  ;; so a missing leaf can't pass just because nothing else escaped either. With `exact`, the
+  ;; object must hold no other hidden `adsp_s_*` function either, so a dead leaf can't return.
+  (def- audit-hidden ((re str) (obj str) (rule str) (first-bad (fn ((list str)) str)) (want (list str))
+                      (exact bool)) -> i64 (!io !fs-ro !exec)
     (if-some (out (run-out (list re "-sW" obj) (cat "readelf -sW " obj)))
-      (let* ((lines (s/split-lines out)) (bad (funcall first-bad lines)) (miss (first-missing-sym lines want)))
-        (if (not (equal bad "")) (fail (cat rule " in " obj ": " bad))
-          (check (equal miss "") (cat "missing GLOBAL HIDDEN symbol in " obj ": " miss))))
+      (let* ((lines (s/split-lines out)) (bad (funcall first-bad lines)) (miss (first-missing-sym lines want))
+             (cnt (count-hidden-adsp-fns lines 0)))
+        (cond ((not (equal bad "")) (fail (cat rule " in " obj ": " bad)))
+              ((not (equal miss "")) (check nil (cat "missing GLOBAL HIDDEN symbol in " obj ": " miss)))
+              (t (check (or (not exact) (fx= cnt (len want)))
+                        (cat "GLOBAL HIDDEN adsp_s_* count in " obj ": " (str cnt) ", want " (str (len want)))))))
       1))
 
   ;; Verify hidden visibility for the duplex dimension packer; host suites own the SDK-linked policy objects.
@@ -274,7 +292,7 @@
     (if-some (re (find-readelf))
       (if (fx= 0 (total (list
                    (check (audit-parser-selftest) "native audit parser controls")
-                   (audit-hidden re aa-duplex "" (lambda ((_lines (list str))) -> str "") (list "adsp_s_aa_duplex_dims")))))
+                   (audit-hidden re aa-duplex "" (lambda ((_lines (list str))) -> str "") (list "adsp_s_aa_duplex_dims") nil))))
         (pass "AAudio duplex dimension packer GLOBAL HIDDEN")
         1)
       (skip "(host policy hidden vis): readelf not found")))
@@ -294,7 +312,7 @@
           (fx+ (check (not (s/contains relocs "JUMP_SLOT")) (cat "JUMP_SLOT in leaf DSO:\n" relocs))
                (check (equal def-dyn "") (cat "defined .dynsym export in leaf DSO: " def-dyn)))))))
 
-  ;; Audit `adsp_shim_leaf_s.o`: 0 UND, all 41 GLOBAL HIDDEN, leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym exports.
+  ;; Audit `adsp_shim_leaf_s.o`: 0 UND, all 40 GLOBAL HIDDEN, leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym exports.
   (def audit-shim-leaf ((clang str) (tmp str) (obj str)) -> i64 (!io !fs-ro !exec)
     (let* ((nm (find-tool "nm"))
            (re (find-readelf))
@@ -303,7 +321,7 @@
                    (skip "(shim leaf nm -u): nm not found")))
            (r-self (check (audit-parser-selftest) "native audit parser controls"))
            (r-vis (if-some (re-p re)
-                    (audit-hidden re-p obj "non-HIDDEN adsp_s_*" first-bad-adsp-vis (shim-leaf-expected-syms))
+                    (audit-hidden re-p obj "non-HIDDEN adsp_s_*" first-bad-adsp-vis (shim-leaf-expected-syms) t)
                     (skip "(shim leaf hidden vis): readelf not found")))
            (so (sh/path-join tmp "libadsp_shim_leaf.so"))
            (r-dso
@@ -319,7 +337,81 @@
                  (fx+ rj rd))
                1))
            (ran (append (if (null nm) nil (list "0 UND" "nm -D 0 defined"))
-                        (if (null re) nil (list "41 GLOBAL HIDDEN" "leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym")))))
+                        (if (null re) nil (list "40 GLOBAL HIDDEN" "leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym")))))
       (cond ((not (fx= (total (list r-nm r-self r-vis r-dso)) 0)) 1)
             ((null ran) (skip "(adsp_shim_leaf_s.o ELF audit: neither nm nor readelf found)"))
-            (t (pass (cat "adsp_shim_leaf_s.o: " (s/join-nonempty ran ", "))))))))
+            (t (pass (cat "adsp_shim_leaf_s.o: " (s/join-nonempty ran ", ")))))))
+  ;; `xs` with its one occurrence of `old` replaced by `new`, or nil when it doesn't occur once.
+  (def- swap-one ((xs (list str)) (old str) (new str)) -> (? (list str))
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) old) (if (null (member old (cdr xs))) (cons new (cdr xs)) nil))
+      (t
+       (if-some (rest (swap-one (cdr xs) old new)) (cons (car xs) rest) nil))))
+
+  ;; The link command the suite itself uses for one mode, so a control can't pass by adding a
+  ;; wrapper or an object that the real mode doesn't have.
+  (def- mode-link ((clang str) (root str) (tmp str) (ksrc str) (so str) (tag str)) -> (list str)
+    (let ((rows (if (equal tag "tsan") (list (cons "tsan" nil)) (timed-modes tmp so))))
+      (mode-link-in (shim-bins clang root tmp ksrc so rows) (cat "shim_" tag))))
+
+  ;; Find one binary's link command by name.
+  (def- mode-link-in ((bins (list (tuple str (list str) (list str)))) (name str)) -> (list str)
+    (cond ((null bins) nil)
+          ((equal (at (car bins) 0) name) (at (car bins) 1))
+          (t (mode-link-in (cdr bins) name))))
+
+  ;; Plant a calloc in the admitted CoreAudio callback, link it with the interposer mode's own
+  ;; command, and require the interposer to abort on it. Removing the RT scope wrapper from that
+  ;; mode makes this binary run to completion, so the control fails instead of passing quietly.
+  ;; The same check pins the TSan link to the instrumented core and its __tsan_atomic hooks.
+  (def check-coreaudio-rt-scope ((clang str) (root str) (tmp str) (target str) (ksrc str) (so str)) -> i64
+    (!io !fs !fs-ro !exec)
+    (let* ((leaf (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als"))
+           (src (sh/path-join tmp "coreaudio_rt_alloc.als"))
+           (obj (sh/path-join tmp "coreaudio_rt_alloc.o"))
+           (bin (sh/path-join tmp "shim_rt_alloc"))
+           (plain (sh/path-join tmp "adsp_coreaudio_core_leaf_s.o"))
+           (tsan (sh/path-join tmp "adsp_coreaudio_core_leaf_s_tsan.o"))
+           (tsan-link (mode-link clang root tmp ksrc so "tsan"))
+           (nm (find-tool "nm"))
+           (hooks
+             (if-some (p nm)
+               (run-out (list p "-u" tsan) "nm -u CoreAudio TSan core")
+               nil))
+           (r-tsan (cond ((null nm) (skip "(CoreAudio TSan core): nm not found"))
+                         ((null hooks) 1)
+                         (t (check (and (not (null (member tsan tsan-link))) (null (member plain tsan-link))
+                                        (s/contains hooks "__tsan_atomic32_compare_exchange_val")
+                                        (s/contains hooks "__tsan_atomic32_fetch_and")
+                                        (s/contains hooks "__tsan_atomic64_fetch_add"))
+                                   (cat "TSan doesn't link the instrumented CoreAudio core:\n" hooks)))))
+           (text (plant-once (read-file leaf) "(stats-record (field-get adsp_ca_ctx stats ctx) frames)"
+                             (cat "(c-free (c-calloc 1 8)) (stats-record (field-get adsp_ca_ctx stats ctx) "
+                         "frames)")))
+           (link (swap-one (mode-link clang root tmp ksrc so "rt_interpose") plain obj)))
+      (cond
+        ((or (null text) (null link))
+          (fail "CoreAudio RT allocation control: anchor or core object isn't unique"))
+        ((fx> r-tsan 0) 1)
+        (t
+         (progn
+           (write-file src text)
+           (cond
+             ((null (run-out (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2"
+                                           "--verify-ir" "--target" target "--file" src "--out-obj" obj)
+                                     (ca-core-leaf-flags))
+                             "compile CoreAudio RT allocation control"))
+              1)
+             ((null (run-out (append link (list "-o" bin)) "link CoreAudio RT allocation control"))
+              1)
+             (t
+              (let* ((r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$@\"" "sh" "env"
+                                           (cat "LD_PRELOAD=" so) bin) ""))
+                     (out (cat (at r 1) (at r 2))))
+                (if (and (not (fx= (at r 0) 0))
+                         (s/contains out "[ADSP_RT_VIOLATION] calloc called inside audio callback"))
+                  (pass (cat "CoreAudio callback runs in the RT scope: planted calloc aborted, TSan "
+                         "core instrumented"))
+                  (fail (cat "interposer didn't catch a calloc in the CoreAudio callback (rc="
+                             (str (at r 0)) "):\n" out))))))))))))

@@ -26,7 +26,8 @@
                (append (list "--alien-s" "--hidden" "--emit-header" (sh/path-join tmp (cat name ".h"))) flags)))
 
   ;; Every Alien object of the suite, longest first: the drivers, the bridge and its atomics, and the leaves, with TSan
-  ;; builds of the ones that synchronize. `cxx` and `glibc` tell whether the comparator and the lazy-binding runs, which
+  ;; builds of some of the ones that synchronize (the link comment in native_shim_test_build
+  ;; says which stay plain). `cxx` and `glibc` tell whether the comparator and the lazy-binding runs, which
   ;; link the two Oboe drivers, can run here.
   (def- alien-jobs ((root str) (tmp str) (target str) (cxx bool) (glibc bool)) -> (list Job)
     (let ((leaf (lambda ((rel str) (name str) (flags (list str))) -> Job (leaf-job root tmp target rel name flags)))
@@ -50,6 +51,8 @@
           (driver "bridges/native_timestamp_driver.aln" "fp_leaf_parity.o")
           (leaf "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
           (leaf "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als" "adsp_coreaudio_core_leaf_s" (ca-core-leaf-flags))
+          (leaf "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als" "adsp_coreaudio_core_leaf_s_tsan"
+                (cons "--tsan-atomics" (ca-core-leaf-flags)))
           (leaf (ca-duplex-leaf) "adsp_coreaudio_duplex_leaf_s" (ca-duplex-flags))
           (leaf (ca-duplex-leaf) "adsp_coreaudio_duplex_leaf_s_tsan" (cons "--tsan-atomics" (ca-duplex-flags)))
           (leaf core "adsp_native_core_leaf_s" (list fp))
@@ -59,6 +62,8 @@
           (leaf rack "adsp_swap_rack_leaf_s" rack-flags)
           (leaf rack "adsp_swap_rack_leaf_s_tsan" (cons "--tsan-atomics" rack-flags))
           (leaf "tests/audio_rt/rack_scope_mods/rack_scope_s.als" "rack_scope_s" (list "--allow-extern-c"))
+          (leaf "ext/audio_rt/apple/adsp_coreaudio_rt_scope_s.als" "adsp_coreaudio_rt_scope_s"
+            (list "--allow-extern-c"))
           (driver "bridges/native_host_policy_driver.aln" "host_policy_unit.o"))
         (if glibc (list (driver "android/oboe_lazy_driver.aln" "oboe-lazy.o")) nil)
         (list

@@ -1,11 +1,11 @@
 #!/usr/bin/env -S alien-run --lib-dir lib
 ;;; ext/audio_rt/apple/adsp_coreaudio_abi.aln -- the CoreAudio C ABI as structured Alien tables, and the
-;;; emitter of the two C views that the core C shell and C callers compile against.
+;;; emitter of the two C views that C callers compile against.
 ;;;
 ;;; Run it with one output directory, for example:
 ;;;   build/alien-run --lib-dir lib ext/audio_rt/apple/adsp_coreaudio_abi.aln <out>
 ;;; It writes adsp_coreaudio.h and adsp_coreaudio_duplex.h both in <out> and in <out>/apple, and nothing
-;;; generated is checked in. The flat copies serve the shells' own #include "adsp_coreaudio.h" from the
+;;; generated is checked in. The flat copies serve C callers' own #include "adsp_coreaudio.h" from the
 ;;; include path, and the apple/ copies serve drivers that spell -include apple/adsp_coreaudio_duplex.h;
 ;;; the include guards make the two placements one header when a build reaches both. Builds also need
 ;;; ext/audio_rt on the include path, because the views include "native/adsp_gate.h" by that name rather
@@ -234,11 +234,19 @@
      (("void *" "host_state")))))
 
 ;; The core view: it separates the render callback and lifecycle state machine of
-;; adsp_coreaudio_core.c, which Linux tests under the sanitizers, from the AudioUnit adapter in
+;; adsp_coreaudio_core_leaf_s.als, which Linux tests under the sanitizers, from the AudioUnit adapter in
 ;; adsp_coreaudio_host_leaf_s.als.
 (def- core-header () -> str
   (header
-    "/* ext/audio_rt/apple/adsp_coreaudio.h -- CoreAudio (iOS RemoteIO & macOS HAL) real-time audio shim\n * (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 2.4, 8.1, 8.5, and 8.6).\n *\n * Separates the pure C11 render callback & lifecycle state machine (adsp_coreaudio_core.c, testable on Linux\n * under ASan/UBSan/TSan and LD_PRELOAD RT interposer) from the Apple AudioUnit/AVAudioSession adapter\n * (adsp_coreaudio_host_leaf_s.als, built for macOS 14+ / iOS 17+ / iOS Simulator 17+).\n */\n"
+    (cat "/* ext/audio_rt/apple/adsp_coreaudio.h -- CoreAudio (iOS RemoteIO & macOS HAL)\n"
+         " * real-time audio shim (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 2.4, 8.1, 8.5, and 8.6).\n"
+         " *\n"
+         " * Separates the Typed Alien-S render callback & lifecycle state machine\n"
+         " * (adsp_coreaudio_core_leaf_s.als, exercised on Linux under ASan/UBSan,\n"
+         " * a --tsan-atomics build in the ThreadSanitizer mode, and the LD_PRELOAD RT\n"
+         " * interposer through its scope wrapper) from the Apple AudioUnit adapter\n"
+         " * (adsp_coreaudio_host_leaf_s.als, built for macOS 14+ / iOS 17+ / iOS Simulator 17+).\n"
+         " */\n")
     "ALIEN_AUDIO_RT_ADSP_COREAUDIO_H"
     (list "<stddef.h>" "<stdint.h>" "\"native/adsp_gate.h\"")
     (list "\n/* CoreAudio-compatible OSStatus / action-flag / timestamp constants. */\n" (consts (core-consts)) (structs (callback-structs))

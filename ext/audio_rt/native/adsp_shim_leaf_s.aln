@@ -541,31 +541,6 @@
     (if (!= has 0) (ptr-put-u64! in_ptrs audio_in (+ (field-get ShimAaCtx validity_buf ctx 0) (* off 4))))
     (return (call-leaf adsp_s_sh_fill_ptrs out_ptrs (field-get ShimAaCtx planar_out_buf ctx 0) co (* h_max 4) 0))))
 
-;; Fill CoreAudio core channel tables for one chunk from 16-byte buffer descriptors,
-;; using zeros for input channels outside in_mask and scratch for non-speaker outputs.
-;; off_mask is frame offset | in_mask<<32; an absent input list has length 0.
-(def adsp_s_sh_ca_chunk_ptrs ((ctx (slice u8)) (in_bufs (slice u8)) (io_bufs (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (off_mask i64)) -> i64
-  (if (< (len ctx) (sizeof ShimCaCtx)) (return -1))
-  (let* ((h_max i64 (field-get ShimCaCtx h_max ctx 0)) (spk i64 (field-get ShimCaCtx speaker_chans ctx 0)) (ci i64 (field-get ShimCaCtx input_chans ctx 0))
-         (co i64 (field-get ShimCaCtx output_chans ctx 0)) (has i64 (field-get ShimCaCtx has_validity_bus ctx 0))
-         (audio_in i64 (if (!= has 0) (- ci 1) ci))
-         (off i64 (call-leaf sh-lo off_mask)) (mask i64 (shr off_mask 32)) (c i64 0))
-    (while (< c audio_in)
-      (ptr-put-u64! in_ptrs c
-                    (if (!= (bit-and mask (shl 1 c)) 0)
-                      (+ (field-get ShimCaBuffer data in_bufs (* c (sizeof ShimCaBuffer))) (* off 4))
-                      (field-get ShimCaCtx zero_in_buf ctx 0)))
-      (set! c (+ c 1)))
-    (if (!= has 0) (ptr-put-u64! in_ptrs audio_in (+ (field-get ShimCaCtx validity_buf ctx 0) (* off 4))))
-    (set! c 0)
-    (while (< c spk)
-      (ptr-put-u64! out_ptrs c (+ (field-get ShimCaBuffer data io_bufs (* c (sizeof ShimCaBuffer))) (* off 4)))
-      (set! c (+ c 1)))
-    (if (> co spk)
-      (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (field-get ShimCaCtx extra_out_buf ctx 0) (* off 4))
-                 (- co spk) (* h_max 4) spk))
-    (return 0)))
-
 ;; Fill the five-bus AAudio duplex channel tables at frame done from the context scratch.
 (def adsp_s_sh_aa_dup_chunk_ptrs ((ctx (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (done i64)) -> i64
   (if (< (len ctx) (sizeof ShimAaDuplexCtx)) (return -1))

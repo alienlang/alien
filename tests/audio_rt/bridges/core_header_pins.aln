@@ -39,7 +39,8 @@
             "adsp_gate_stats_record -> adsp_shim_stats_record_frames: void (struct adsp_shim_stats *, uint32_t)"
             "adsp_gate_publish_ready: void (struct adsp_gate *)"
             "adsp_gate_open: int (struct adsp_gate *)")
-      (record-pins "adsp_gate" 12 (list (cons "uint32_t word" 0)))
+      (record-pins "adsp_gate" 12
+        (list (cons "uint32_t word" 0) (cons "uint32_t ready" 4) (cons "uint32_t ever_opened" 8)))
       (record-pins "adsp_producer_gate" 4 (list (cons "uint32_t word" 0)))
       (record-pins "adsp_kernel_vtable" 144
         (list (cons "uint32_t (*)(void) abi_version" 0) (cons "uint64_t (*)(void) layout_hash" 8)
@@ -59,8 +60,9 @@
               (cons "uint64_t callbacks_rejected_closed" 16) (cons "uint64_t callbacks_rejected_held" 24)
               (cons "uint64_t callbacks_oversized" 32) (cons "uint64_t callbacks_bad_buffers" 40)
               (cons "uint64_t chunk_errors" 48) (cons "uint64_t ts_discontinuities" 56)
-              (cons "uint64_t frames_rendered" 72) (cons "uint64_t restarts" 80)
-              (cons "uint32_t min_callback_frames" 88)))))
+              (cons "uint64_t gap_frames_marked" 64) (cons "uint64_t frames_rendered" 72)
+              (cons "uint64_t restarts" 80) (cons "uint32_t min_callback_frames" 88)
+              (cons "uint32_t max_callback_frames" 92)))))
 
   ;; The `adsp_kernel_vtable` pins, each as its slot name and the function type the slot points to.
   (def- slot-types () -> (list (pair str str))

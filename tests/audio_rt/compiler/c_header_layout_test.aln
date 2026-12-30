@@ -66,14 +66,25 @@
 (def- chl-aaudio-header ((dir str)) -> str (chl-sh/path-join dir "android/adsp_aaudio.h"))
 
 ;; Compile specs for the four audio objects. The rack's C file has code only for Windows, but calls no Windows API.
+;; CoreAudio's core moved into Typed Alien-S, so its header is compiled directly for DWARF layout pins.
 (def- chl-object-compile-specs ((cc str) (root str) (dir str)
                                (specs (list (pair str str))) (acc (list (vec any)))) -> (list (vec any))
   (if (null specs)
     (reverse acc)
-    (let* ((stem (cdr (car specs)))
-           (source (if (equal stem "adsp_aaudio_core") (chl-aaudio-header dir)
-                     (chl-sh/path-join root (cat "ext/audio_rt/" (car (car specs)) "/" stem ".c"))))
-           (obj (chl-sh/path-join dir (cat stem ".o"))))
+    (let* ((dir-name (car (car specs)))
+           (stem (cdr (car specs)))
+           (hdr-only (equal stem "adsp_coreaudio_core"))
+           (source
+             (cond
+               (hdr-only "/dev/null")
+               ((equal stem "adsp_aaudio_core") (chl-aaudio-header dir))
+               (t
+                (chl-sh/path-join root (cat "ext/audio_rt/" dir-name "/" stem ".c")))))
+           (obj (chl-sh/path-join dir (cat stem ".o")))
+           (hdr-flags (if hdr-only
+                        (list "-I" (chl-sh/path-join root "ext/audio_rt") "-include" "apple/adsp_coreaudio.h"
+                              "-x" "c" "-fno-eliminate-unused-debug-types")
+                        nil)))
       (chl-object-compile-specs cc root dir (cdr specs)
                                 (cons (chl-pool-spec stem source
                                                      (layout/compile-argv cc source obj
@@ -81,6 +92,7 @@
                                                                      ((equal stem "adsp_aaudio_core")
                                                                       (list "-x" "c" "-fno-eliminate-unused-debug-types"))
                                                                      (t nil))
+                                                               hdr-flags
                                                                (list "-std=c11" "-fPIC" (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (chl-sh/path-join root "ext/audio_rt"))))))
                                       acc)))))
 

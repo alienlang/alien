@@ -1,4 +1,4 @@
-;;; End-to-end driver for the real CoreAudio C shell. It supplies a recording kernel and mock unit
+;;; End-to-end driver for the real CoreAudio core leaf. It supplies a recording kernel and mock unit
 ;;; operations through C callbacks, then drives the public API. Call order is part of the contract,
 ;;; so the kernel and unit calls append to one log. Every failed check prints, and the run continues.
 ;;; The suite pins every offset used here to adsp_coreaudio.h, links the gate inlines straight from
@@ -6,9 +6,10 @@
 ;;;
 ;;; State block, published through the bridge context slot because kernel callbacks get no user
 ;;; pointer: inputs 0, outputs 4, frame limit 8, slab bytes 12, process calls 16, failing call 20,
-;;; init result 24, create result 36, stop result 40, dispose result 44, unit present 48, effective
+;;; init result 24, armed calloc failures 28, create result 36, stop result 40, dispose result 44, unit
+;;; present 48, effective
 ;;; rate 52, effective slice 56, hook count 60 and stages 64..128, failures 128, log count 132 and
-;;; log 136..264. The objects that the shell receives follow, each inside its own guard words, and
+;;; log 136..264. The objects that the core receives follow, each inside its own guard words, and
 ;;; every check also looks at all the guards. Their offsets are in the functions below.
 
 (import bridges.core_guard_words :only (arm-guards broken-guard guards-watch?))
@@ -58,7 +59,7 @@
         (vec "timestamp" 1424 16) (vec "action flags" 1472 4) (vec "slab" 1536 128)))
 
 ;; Print a failed check and count it. The process status comes from the count. A damaged guard ends the
-;; run, because later scenarios would use memory that the shell has already overwritten.
+;; run, because later scenarios would use memory that the core has already overwritten.
 (def- chk ((name str) (ok bool)) -> i64 (!ffi !io)
   (let* ((g (slot-get)) (broken (broken-guard g (spans))))
     (cond ((not (equal broken ""))
@@ -151,6 +152,15 @@
     (ffi-read-i32 g 36)))
 (def- op-stop ((u int) (unit int)) -> i64 !ffi (progn (logc 115) (ffi-read-i32 (slot-get) 40)))
 (def- op-dispose ((u int) (unit int)) -> i64 !ffi (progn (logc 100) (ffi-read-i32 (slot-get) 44)))
+
+;; Create that leaves effective rate/slice untouched, relying on the values creation prefilled.
+;; It logs its own letter, so a manager that copied the ordinary operation instead can't pass.
+(def- op-create-untouched ((u int) (c int) (rate i64) (h i64) (eff-rate int) (eff-slice int)
+  (unit int)) -> i64 !ffi
+  (let* ((g (slot-get)))
+    (logc 117)
+    (ffi-write-ptr unit 0 (if (= (ffi-read-i32 g 48) 0) 0 (+ g 136)))
+    (ffi-read-i32 g 36)))
 
 ;; One replay succeeds and logs, the other fails.
 (def- replay-ok ((u int) (vt int) (s int) (rate i64)) -> i64 !ffi (logc 114))
@@ -310,7 +320,7 @@
         (chk "invalid list context destroyed" t)
         (if (= (i32-at g 128) 0) (progn (print "[OK] coreaudio core adapter: 4 invalid lists left unread") 0) 1)))))
 
-;; Restore healthy unit operations and poison then initialize the manager, so a field the shell
+;; Restore healthy unit operations and poison then initialize the manager, so a field the core
 ;; forgets to set can't read as zero.
 (def- fresh-mgr ((g int) (ops int) (spk i64)) -> int !ffi
   (let ((m (mgr-p g)))
@@ -364,6 +374,26 @@
     (mgr-destroy m)
     (chk (cat "rejected unit slab " (str mode)) (not (set-at? m 160)))))
 
+;; A platform op that leaves effective values untouched still starts, because creation prefilled
+;; them. The operation goes in before the manager copies the table, which is the only way the
+;; manager ever receives it.
+(def- untouched-start ((g int)) -> i64 (!ffi !io)
+  (ffi-write-ptr (ops-p g) 8
+    (ffi-callback op-create-untouched ((u c-ptr) (c c-ptr) (r u32) (h u32) (er c-ptr) (es c-ptr)
+      (o c-ptr)) -> i32))
+  (let ((m (fresh-mgr g (ops-p g) 2)))
+    (chk "untouched effective values" (= (start g 48000) 0))
+    (chk "untouched effective state"
+         (and (set-at? m 136) (set-at? m 144) (= (i32-at m 200) 0) (equal (log-text g) "ipu")))
+    (mgr-destroy m)
+    (fresh-mgr g (ops-p g) 2) (ffi-write-i32 g 36 -77)
+    (chk "untouched operation can fail the start"
+         (and (= (start g 48000) -8) (equal (log-text g) "ipusd") (not (set-at? m 136))))
+    (ffi-write-ptr (ops-p g) 8
+      (ffi-callback op-create ((u c-ptr) (c c-ptr) (r u32) (h u32) (er c-ptr) (es c-ptr) (o c-ptr)) -> i32))
+    (mgr-destroy m)
+    (chk "untouched slab freed" (not (set-at? m 160)))))
+
 ;; Uncertain cleanup latches failure and keeps the context and slab alive.
 (def- latched-units ((g int)) -> i64 (!ffi !io)
   (let ((m (fresh-mgr g (ops-p g) 3)))
@@ -400,12 +430,53 @@
     (chk "start before a held stop" (= (start g 48000) 0))
     (if (set-at? m 136) (let ((c (ffi-read-ptr m 136))) (store-rel c (fxor (load-acq c) 1))))
     (chk "held stop" (and (= (mgr-stop m) -10) (not (= (i32-at m 200) 0)) (set-at? m 152)))
+    (fresh-mgr g (ops-p g) 2)
+    (chk "start before a producer-held stop" (= (start g 48000) 0))
+    (store-rel (+ m 32) 1) (clear-log g)
+    (chk "producer-held stop"
+         (and (= (mgr-stop m) -3) (not (= (i32-at m 200) 0)) (set-at? m 136) (set-at? m 160)
+              (equal (log-text g) "")))
+    (fresh-mgr g (ops-p g) 2)
+    (chk "start before a producer-held destroy" (= (start g 48000) 0))
+    (store-rel (+ m 32) 1) (clear-log g)
+    (mgr-destroy m)
+    (chk "producer-held destroy"
+         (and (not (= (i32-at m 200) 0)) (set-at? m 136) (set-at? m 160) (equal (log-text g) "")
+              (= (mgr-stop m) -1)))
     (fresh-mgr g 0 2)
     (chk "start without unit operations"
          (and (= (start g 48000) 0) (set-at? m 136) (not (set-at? m 144))))
     (mgr-destroy m)
     (chk "destroy without unit operations" (and (not (set-at? m 160)) (not (set-at? m 136))))
     (chk "null manager" (= (mgr-stop 0) -1))))
+
+;; A failed allocation during a restart. The run record is stack storage, so the first calloc
+;; a restart makes is the new context, which comes after the old unit has been stopped and
+;; disposed. The restart therefore reports the context failure -7 with the old stream gone,
+;; rather than failing before retirement, and a stop or destroy needs no allocation at all.
+(def- oom-tests ((g int)) -> i64 (!ffi !io)
+  (set-up g)
+  (ffi-write-ptr (ops-p g) 8
+    (ffi-callback op-create ((u c-ptr) (c c-ptr) (r u32) (h u32) (er c-ptr) (es c-ptr) (o c-ptr)) -> i32))
+  (ffi-write-ptr (ops-p g) 16 (ffi-callback op-stop ((u c-ptr) (x c-ptr)) -> i32))
+  (ffi-write-ptr (ops-p g) 24 (ffi-callback op-dispose ((u c-ptr) (x c-ptr)) -> i32))
+  (let ((m (fresh-mgr g (ops-p g) 2)))
+    (chk "start before a failed restart" (= (start g 48000) 0))
+    (clear-log g) (ffi-write-i32 g 28 1)
+    (chk "failed restart allocation" (= (start g 44100) -7))
+    (chk "failed restart retired the old stream first"
+         (and (equal (log-text g) "sdip") (not (set-at? m 136)) (not (set-at? m 152))
+              (set-at? m 160) (= (i32-at m 200) 0) (= (i32-at m 32) 0) (= (i32-at g 28) 0)))
+    (chk "start before an allocation-free stop" (= (start g 48000) 0))
+    (clear-log g) (ffi-write-i32 g 28 1)
+    (chk "stop needs no allocation"
+         (and (= (mgr-stop m) 0) (equal (log-text g) "sd") (= (i32-at g 28) 1)))
+    (mgr-destroy m)
+    (chk "destroy needs no allocation" (and (not (set-at? m 160)) (= (i32-at g 28) 1)))
+    (ffi-write-i32 g 28 0)
+    (if (= (i32-at g 128) 0)
+      (progn (print "[OK] coreaudio core adapter: failed restart allocation") 0)
+      1)))
 
 ;; Build the tables and run every group. Return the number of failed checks.
 (def- run-all ((g int)) -> i64 (!ffi !io)
@@ -414,7 +485,8 @@
     (ffi-callback op-create ((u c-ptr) (c c-ptr) (r u32) (h u32) (er c-ptr) (es c-ptr) (o c-ptr)) -> i32))
   (ffi-write-ptr (ops-p g) 16 (ffi-callback op-stop ((u c-ptr) (x c-ptr)) -> i32))
   (ffi-write-ptr (ops-p g) 24 (ffi-callback op-dispose ((u c-ptr) (x c-ptr)) -> i32))
-  (callback-tests g) (lifecycle-test g) (latched-units g) (failed-teardown g 0) (failed-teardown g 1)
+  (callback-tests g) (lifecycle-test g) (latched-units g) (untouched-start g) (failed-teardown g 0)
+  (failed-teardown g 1)
   (quiescence g)
   (ffi-read-i32 g 128))
 
@@ -427,6 +499,8 @@
               (cond
                 ((equal (cdr (sys-argv)) (list "invalid-lists"))
                  (invalid-list-tests g))
+                ((equal (cdr (sys-argv)) (list "oom-restart"))
+                 (oom-tests g))
                 ((= (run-all g) 0)
                  (progn (print "[OK] coreaudio core adapter") 0))
                 (t 1))))

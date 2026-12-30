@@ -60,12 +60,12 @@
            (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list "-x" "c" "/dev/null" "-x" "none" main-obj "-o" bin))) "")))
       (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
 
-  ;; Extra compile flags of adsp_coreaudio_core_leaf_s.als, which takes sample times and calls the shared shim leaves.
+  ;; Extra compile flags of adsp_coreaudio_core_leaf_s.als, which owns the full CoreAudio core API.
   (def ca-core-leaf-flags () -> (list str)
-    (list "--allow-fp-simd" "--allow-extern-leaf"
+    (list "--allow-fp-simd" "--allow-extern-c" "--allow-extern-leaf"
           (s/join-nonempty
             (list "adsp_s_sh_core_cfg_ok:5:gpr:0" "adsp_s_sh_ca_bufs_check:6:gpr:0" "adsp_s_sh_ca_cb_gate:5:gpr:0"
-                  "adsp_s_sh_ca_ts_step:5:gpr:1" "adsp_s_sh_core_val_prep:8:gpr:0" "adsp_s_sh_ca_chunk_ptrs:9:gpr:0"
+                  "adsp_s_sh_ca_ts_step:5:gpr:1" "adsp_s_sh_core_val_prep:8:gpr:0"
                   "adsp_s_sh_slab_reusable:5:gpr:0" "adsp_s_sh_ca_ctx_init:10:gpr:0") ",")))
 
   ;; Extra compile flags of adsp_aaudio_core_leaf_s.als. The core calls libc, the native gate and the
@@ -87,7 +87,7 @@
                                  (sh/path-join root "ext/audio_rt/native/emit_adsp_fifo_h.aln") path) "")))
       (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] generate " path ":\n" (at r 1) (at r 2))) nil))))
 
-  ;; Generate the CoreAudio C views into `dir` with the production emitter, so the C shells find
+  ;; Generate the CoreAudio C views into `dir` with the production emitter, so C callers find
   ;; "adsp_coreaudio.h" there and drivers find apple/adsp_coreaudio_duplex.h under it. The emitter
   ;; holds the ABI tables; also stage the shared ABI and anchor for every generated view's nested includes.
   ;; The duplex view includes the generated FIFO header, so that comes with it rather than every caller remembering it.

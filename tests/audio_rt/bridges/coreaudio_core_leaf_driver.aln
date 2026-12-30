@@ -1,5 +1,6 @@
-;;; Differential driver for the CoreAudio core leaves. The reference decisions below restate the C shell's
-;;; behavior from before the migration, including which state a failed manager step must leave behind. Each
+;;; Differential driver for the CoreAudio core leaves. The reference decisions below restate the old shell's
+;;; behavior from before the migration, including which state a failed manager step must leave behind. The
+;;; chunk cases go through the real render callback, whose recording kernel keeps every channel table. Each
 ;;; call goes through a register guard from core_driver_boundary.aln, because Alien wouldn't notice a leaf
 ;;; that lost a callee-saved register. Guard words surround every object a leaf receives, and every case
 ;;; checks all of them.
@@ -15,8 +16,8 @@
   ((ctx c-ptr) (st c-ptr) (sn i64) (flags c-ptr) (io c-ptr) (frames u32) (gate i32)) -> i32)
 (extern-c cb-begin "guard_adsp_s_cac_begin"
   ((ctx c-ptr) (st c-ptr) (sn i64) (ts c-ptr) (in c-ptr) (frames u32) (status i32) (gap i32)) -> i64)
-(extern-c chunk "guard_adsp_s_cac_chunk"
-  ((ctx c-ptr) (in c-ptr) (io c-ptr) (ins c-ptr) (outs c-ptr) (mask u32) (done u32) (frames u32)) -> u32)
+(extern-c render "guard_adsp_ca_render_callback"
+  ((ctx c-ptr) (flags c-ptr) (ts c-ptr) (frames u32) (in c-ptr) (io c-ptr)) -> i32)
 (extern-c finish "guard_adsp_s_cac_finish"
   ((ctx c-ptr) (st c-ptr) (sn i64) (io c-ptr) (flags c-ptr) (done u32) (frames u32)) -> void)
 (extern-c mgr-next "guard_adsp_s_cac_mgr_next" ((mgr c-ptr) (run c-ptr) (step i32) (rc i32)) -> i32)
@@ -35,13 +36,17 @@
 (def- outs-p ((p int)) -> int (+ p 3632))
 (def- mgr-p ((p int)) -> int (+ p 3920))
 (def- run-p ((p int)) -> int (+ p 4160))
-(def- block-size () -> i64 4256)
+(def- in-list-p ((p int)) -> int (+ p 4288))
+(def- in-bufs-p ((p int)) -> int (+ p 4336))
+(def- rec-p ((p int)) -> int (+ p 4880))
+(def- block-size () -> i64 9216)
 
 ;; The same objects as guarded spans.
 (def- spans () -> (list (tuple str i64 i64))
   (list (vec "context" 32 280) (vec "stats" 352 96) (vec "action flags" 480 4) (vec "list" 528 16)
         (vec "descriptors" 576 512) (vec "audio" 1120 2048) (vec "timestamp" 3200 16) (vec "validity" 3248 64)
-        (vec "inputs" 3344 256) (vec "outputs" 3632 256) (vec "manager" 3920 208) (vec "run" 4160 72)))
+        (vec "inputs" 3344 256) (vec "outputs" 3632 256) (vec "manager" 3920 208) (vec "run" 4160 72)
+        (vec "input list" 4288 16) (vec "input descriptors" 4336 512) (vec "recording" 4880 4224)))
 
 ;; The byte that fills an object before a case, and a word of it.
 (def- poison () -> i64 1515870810)
@@ -178,38 +183,99 @@
 (def-indexed-cases begins ((p int)) i 1920 nil
   (passed? p (cat "begin " (str i)) (begin-case? p i)))
 
-;; Compare channel c's table entry, and the untouched entries after the last channel.
-(def- table-ok? ((tab int) (n i64) (want (fn (i64) int)) (c i64)) -> bool !ffi
-  (or (= c 32)
-      (and (= (ffi-read-i64 tab (fx* c 8)) (if (< c n) (want c) 6510615555426900570)) (table-ok? tab n want (fx+ c 1)))))
+;; Copy n table entries into the recording, or compare them with what the kernel should have seen.
+(def- copy-table ((tab int) (rec int) (n i64) (c i64)) -> i64 !ffi
+  (if (= c n) 0 (progn (ffi-write-i64 rec (fx* c 8) (ffi-read-i64 tab (fx* c 8))) (copy-table tab rec n
+    (fx+ c 1)))))
+(def- table-ok? ((rec int) (n i64) (want (fn (i64) int)) (c i64)) -> bool !ffi
+  (or (= c n) (and (= (ffi-read-i64 rec (fx* c 8)) (want c)) (table-ok? rec n want (fx+ c 1)))))
 
-;; One chunk's length and channel tables. The input list may be missing or have no descriptors. Inputs outside the mask
-;; read zeros, the validity bus comes last, and outputs past the speakers go to their own spans of the scratch buffer.
+;; The recording kernel. Its slab is the whole block, so it can find the context and the recording.
+;; Each call keeps its length, whether the inputs were null, and both tables as the kernel saw them.
+(def- k-process ((p int) (in int) (out int) (n i64)) -> i64 !ffi
+  (let* ((rec (rec-p p)) (k (ffi-read-i32 rec 0)) (ctx (ctx-p p)))
+    (if (< k 8)
+      (progn
+        (ffi-write-i32 rec (fx+ 4 (fx* k 4)) n)
+        (ffi-write-i32 rec (fx+ 36 (fx* k 4)) (bit (= in 0)))
+        (if (not (= in 0)) (copy-table in (+ rec (fx+ 112 (fx* k 512))) (ffi-read-u32 ctx 20) 0))
+        (copy-table out (+ rec (fx+ 368 (fx* k 512))) (ffi-read-u32 ctx 24) 0)))
+    (ffi-write-i32 rec 0 (fx+ k 1))
+    0))
+
+;; Describe the audio inputs. A channel the mask leaves out has no buffer, which is how the real
+;; callback comes to see that mask in the first place.
+(def- fill-inputs ((p int) (n i64) (frames i64) (mask i64) (c i64)) -> i64 !ffi
+  (if (= c 32)
+    (progn (ffi-write-i32 (in-list-p p) 0 n) (ffi-write-i64 (in-list-p p) 8 (in-bufs-p p)) 0)
+    (let ((at (+ (in-bufs-p p) (fx* c 16))))
+      (ffi-write-i32 at 0 1) (ffi-write-i32 at 4 (fx* frames 4))
+      (ffi-write-i64 at 8 (if (in-mask? mask c) (+ (audio-p p) (fx* c 64)) 0))
+      (fill-inputs p n frames mask (fx+ c 1)))))
+
+;; One recorded call at frame done: its length and both tables, entry by entry. The validity bus
+;; and every extra output keep their frame offset, and extra outputs keep their own scratch spans,
+;; so dropping either offset fails here rather than passing through a helper the callback bypasses.
+(def- call-ok? ((p int) (k i64) (done i64) (chunk i64) (shape (vec i64)) (mask i64)) -> bool !ffi
+  (let* ((rec (rec-p p)) (has (at shape 0)) (in (at shape 1)) (spk (at shape 2)) (co (at shape 3)) (off
+    (fx* done 4)))
+    (and (= (ffi-read-i32 rec (fx+ 4 (fx* k 4))) chunk)
+         (= (ffi-read-i32 rec (fx+ 36 (fx* k 4))) (bit (= (fx+ in has) 0)))
+         (table-ok? (+ rec (fx+ 112 (fx* k 512))) (fx+ in has)
+           (lambda ((c i64)) -> int
+             (cond ((= c in) (+ (valid-p p) off))
+                   ((in-mask? mask c) (+ (audio-p p) (fx+ (fx* c 64) off)))
+                   (t 11000))) 0)
+         (table-ok? (+ rec (fx+ 368 (fx* k 512))) co
+           (lambda ((c i64)) -> int
+             (if (< c spk) (+ (audio-p p) (fx+ (fx* c 64) off)) (+ 13000 (fx+ (fx*
+               (fx- c spk) 32) off)))) 0))))
+
+;; Every call of one callback, in order.
+(def- calls-ok? ((p int) (k i64) (done i64) (frames i64) (limit i64) (shape (vec i64))
+  (mask i64)) -> bool !ffi
+  (or (= done frames)
+      (let ((chunk (if (> (fx- frames done) limit) limit (fx- frames done))))
+        (and (call-ok? p k done chunk shape mask)
+             (calls-ok? p (fx+ k 1) (fx+ done chunk) frames limit shape mask)))))
+
+;; One whole callback across stream shapes, half of them narrow and half of them wide. The input list may be missing, capture may be partial
+;; with a validity bus (which makes it unusable), inputs outside the mask read zeros, and outputs
+;; past the speakers go to their own spans. A gap is waiting, so the validity bus itself differs
+;; between frame zero and the rest whenever capture is usable. There's no telemetry, so the
+;; kernel-table and stats words a counter write into the context would dirty must stay zero.
 (def- chunk-case? ((p int) (i i64)) -> bool !ffi
-  (let* ((ctx (ctx-p p)) (has (mod i 2)) (in (mod (fx* i 5) (if (= has 1) 32 33)))
-         (spk (fx+ 1 (mod (fx* i 3) 32))) (co (fx+ spk (mod (fx/ i 3) (fx- 33 spk))))
-         (limit (at (vec 1 3 4096) (mod i 3))) (frames (at (vec 8 0 1 5) (mod (fx/ i 3) 4))) (done (mod (fx/ i 5) 9))
-         (mask (mod (fx* i 40503) (fxshl 1 in))) (off (fx* done 4)) (none (= (mod i 5) 0))
-         (list-in (cond ((not none) (list-p p)) ((= (mod i 2) 0) 0) (t (time-p p))))
-         (left (fx- frames done)) (idle (<= left 0)))
-    (ffi-memset ctx 90 280) (ffi-memset (ins-p p) 90 256) (ffi-memset (outs-p p) 90 256)
-    (fill-list p 32 frames -1 0)
-    (write-fields! ffi-write-i32 ctx (12 8) (16 spk) (20 (fx+ in has)) (24 co) (28 has) (192 limit))
-    (write-fields! ffi-write-i64 ctx (200 11000) (208 12000) (216 13000))
-    (write-fields! ffi-write-i64 (time-p p) (0 32) (8 0))
-    (and (= (chunk ctx list-in (list-p p) (ins-p p) (outs-p p) (if none 0 mask) done frames)
-            (cond (idle 0) ((> left limit) limit) (t left)))
-         (table-ok? (ins-p p) (if idle 0 (fx+ in has))
-           (lambda ((c i64)) -> int
-             (cond ((= c in) (+ 12000 off)) ((and (not none) (in-mask? mask c)) (+ (audio-p p) (fx+ (fx* c 64) off))) (t 11000))) 0)
-         (table-ok? (outs-p p) (if idle 0 co)
-           (lambda ((c i64)) -> int
-             (if (< c spk) (+ (audio-p p) (fx+ (fx* c 64) off)) (+ 13000 (fx+ (fx* (fx- c spk) 32) off)))) 0)
+  (let* ((ctx (ctx-p p)) (has (mod i 2)) (small (< (mod i 4) 2))
+         (in (if small (mod (fx* i 5) (fx- 4 has)) (mod (fx* i 5) (if (= has 1) 32 33))))
+         (spk (fx+ 1 (mod (fx* i 3) (if small 3 32))))
+         (co (fx+ spk (mod (fx/ i 3) (fx- (if small 5 33) spk))))
+         (limit (at (vec 1 3 4096) (mod i 3))) (frames (at (vec 8 0 1 5) (mod (fx/ i 4) 4)))
+         (none (= (mod i 5) 0)) (partial (and (= has 1) (> in 0) (= (mod i 7) 0)))
+         (all (fx- (fxshl 1 in) 1))
+         (listed (cond (none 0) ((= has 1) (if partial (fx- all 1) all))
+                       ((= in 0) 0) (t (mod (fx* i 40503) (fxshl 1 in)))))
+         (mask (if (or none partial) 0 listed)) (one 1065353216)
+         (calls (if (= frames 0) 0 (fx/ (fx+ frames (fx- limit 1)) limit))))
+    (ffi-memset ctx 0 280) (ffi-memset (rec-p p) 0 4224) (ffi-memset (valid-p p) 90 64)
+    (fill-list p spk frames -1 0)
+    (fill-inputs p in frames listed 0)
+    (write-fields! ffi-write-i32 ctx (0 4) (4 1) (12 8) (16 spk) (20 (fx+ in has)) (24 co) (28 has)
+      (192 limit))
+    (write-fields! ffi-write-i64 ctx (184 p) (200 11000) (208 (valid-p p)) (216 13000))
+    (ffi-write-ptr ctx 168 (ffi-callback k-process ((s c-ptr) (x c-ptr) (y c-ptr) (n u32)) -> i32))
+    (ffi-write-i32 (flags-p p) 0 16)
+    (and (= (render ctx (flags-p p) 0 frames (if none 0 (in-list-p p)) (list-p p)) 0)
+         (= (ffi-read-i32 (rec-p p) 0) calls)
+         (calls-ok? p 0 0 frames limit (vec has in spk co) mask)
+         (if (and (= has 1) (> frames 0))
+           (valid-ok? (valid-p p) frames 0 (if (or none partial) 0 one) 0)
+           (valid-ok? (valid-p p) 0 0 0 0))
+         (fields-match? = ffi-read-i64 ctx (40 0) (64 0) (72 0) (256 0) (264 0))
          (audio-ok? (audio-p p) 0 0 0 0 0))))
 
-;; Run the chunk cases across table shapes and frame positions.
+;; Run the callback cases across table shapes, chunk lengths and capture faults.
 (def-indexed-cases chunks ((p int)) i 1024 nil
-  (passed? p (cat "chunk " (str i)) (chunk-case? p i)))
+  (passed? p (cat "callback chunk " (str i)) (chunk-case? p i)))
 
 ;; Finish one callback. A short count silences the rest of each speaker, even when a later slot has no buffer, marks a
 ;; gap and counts an error. The action flag says silence only when nothing was rendered.

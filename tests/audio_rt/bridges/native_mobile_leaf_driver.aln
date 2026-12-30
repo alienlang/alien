@@ -24,7 +24,6 @@
   ((ctx c-ptr) (n i64) (st c-ptr) (sn i64) (val c-ptr) (frames i64) (flags i64) (diag i64)) -> i64)
 
 (extern-c aa-chunk "adsp_s_sh_aa_chunk_prep" ((ctx c-ptr) (n i64) (in c-ptr) (out c-ptr) (planar c-ptr) (ilv c-ptr) (fc i64) (ok i64)) -> i64)
-(extern-c ca-chunk "adsp_s_sh_ca_chunk_ptrs" ((ctx c-ptr) (n i64) (ib c-ptr) (ni i64) (ob c-ptr) (no i64) (in c-ptr) (out c-ptr) (fm i64)) -> i64)
 (extern-c aa-dup-chunk "adsp_s_sh_aa_dup_chunk_ptrs" ((ctx c-ptr) (n i64) (in c-ptr) (out c-ptr) (done i64)) -> i64)
 (extern-c ca-dup-chunk "adsp_s_sh_ca_dup_chunk_ptrs" ((ctx c-ptr) (n i64) (ob c-ptr) (no i64) (in c-ptr) (out c-ptr) (done i64)) -> i64)
 
@@ -227,22 +226,6 @@
               (words64? ins (list 1000 1000 2012 0)))
          "AAudio planar chunk with and without capture"))
 
-;; Check a sparse capture mask, zero substitution, and split speaker/scratch offsets.
-(def- ca-chunks ((ctx int) (ins int) (outs int) (ib int) (ob int)) -> i64 (!ffi !io)
-  (write-fields! ffi-write-i32 ctx (12 8) (16 2) (20 32) (24 4) (28 0))
-  (write-fields! ffi-write-i64 ctx (200 1000) (208 2000) (216 3000))
-  (write-fields! ffi-write-i64 ib (8 4000) (440 5000))
-  (write-fields! ffi-write-i64 ob (8 6000) (24 7000))
-  (ffi-memset ins 0 264) (ffi-memset outs 0 40)
-  (check (and (= (ca-chunk ctx 279 ib 512 ob 32 ins outs (pack 3 134217729)) -1)
-              (= (ca-chunk ctx 280 ib 512 ob 32 ins outs (pack 3 134217729)) 0)
-              (words64? ins (list 4012 1000 1000)) (words64? (+ ins 208) (list 1000 5012 1000 1000 1000 1000 0))
-              (words64? outs (list 6012 7012 3012 3044 0))
-              (progn (write-fields! ffi-write-i32 ctx (20 3) (28 1))
-                     (= (ca-chunk ctx 280 0 0 ob 32 ins outs (pack 2 0)) 0))
-              (words64? ins (list 1000 1000 2008)))
-         "CoreAudio capture mask, validity and extra outputs"))
-
 ;; Nonzero frame offsets on each bus distinguish the scratch bases from the current chunk.
 (def- duplex-chunks ((ctx int) (ins int) (outs int) (ob int)) -> i64 (!ffi !io)
   (write-fields! ffi-write-i32 ctx (16 8) (20 2) (24 1) (28 2) (32 2))
@@ -312,12 +295,12 @@
 (def- run-leaves ((p int)) -> i64 (!ffi !io)
   (let* ((ref (+ p 512)) (vt (+ p 1024)) (ops (+ p 1280)) (ptrs (+ p 1408))
          (st (+ p 1536)) (ilv (+ p 1664)) (pl (+ p 1792)) (last (+ p 1920)) (val (+ p 1952))
-         (ins (+ p 2048)) (outs (+ p 2368)) (ib (+ p 2496)) (ob (+ p 3072))
+         (ins (+ p 2048)) (outs (+ p 2368)) (ob (+ p 3072))
          (a (core-inits p ref vt)) (packed (packed-high-word p vt)) (b (managers p ref ops)) (c (duplex-inits p ref vt ops ptrs))
          (d (gates-and-validity p st ilv)) (e (aa-chunks p ins outs pl ilv))
-         (f (ca-chunks p ins outs ib ob)) (g (duplex-chunks p ins outs ob))
+         (g (duplex-chunks p ins outs ob))
          (h (finish-blocks ilv pl st last val)) (i (account-and-info st val p ref)))
-    (+ a packed b c d e f g h i)))
+    (+ a packed b c d e g h i)))
 
 (def main () -> i64 (!ffi !io)
   (let ((rc (with-scratch (p (alloc 1 3200)) release (check nil "scratch allocation")
