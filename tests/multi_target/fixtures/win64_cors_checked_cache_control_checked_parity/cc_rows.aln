@@ -1,0 +1,264 @@
+;;; Print Cache-Control validator, emitter and diagnostic rows for parity.
+(import cache_control_checked :as cc)
+(import observe :as o)
+
+;; Bytes after the source that would continue the open directive if the end were ignored.
+(def- tails () -> (list str) (list "x" "0" " " ",1" "zz"))
+
+;; Largest fixnum, as a budget that does not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Show ten meta slots with the wrapper and predicate verdicts.
+(def- cc-text ((src str) (max-len i64) (max-dirs i64) (flags i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (sp 3) (ep (fx+ 3 (len src)))
+         ((m !i64-vec) (cc/cc-validate-into b sp ep max-len max-dirs flags (i64-vec-make 12 77))))
+    (cat (o/ints m) " rc=" (str (cc/cc-validate b sp ep max-len max-dirs flags))
+      " ok=" (o/flag (cc/cc-valid? b sp ep max-len max-dirs flags)))))
+
+;; Print one header with its budgets, flags and the end tail check.
+(def- ccrow ((name str) (src str) (max-len i64) (max-dirs i64) (flags i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (cc-text src max-len max-dirs flags tail)) (tails))))
+
+;; Print one header with budgets that do not bind.
+(def- basic ((name str) (src str) (flags i64)) -> nil !io
+  (ccrow name src (top) (top) flags))
+
+;; Show one explicit span of an exact buffer, so its edges can meet either buffer end.
+(def- span-text ((buf str) (sp i64) (ep i64)) -> str
+  (let* ((b (o/exact buf))
+         ((m !i64-vec) (cc/cc-validate-into b sp ep (top) (top) 0 (i64-vec-make 12 77))))
+    (cat (o/ints m) " rc=" (str (cc/cc-validate b sp ep (top) (top) 0))
+      " ok=" (o/flag (cc/cc-valid? b sp ep (top) (top) 0)) " len=" (str (len buf)))))
+
+;; Show a placed source whose byte i was replaced, for a control byte.
+(def- byte-text ((src str) (i i64) (c i64)) -> str
+  (let* ((b (o/with-byte src i c)) (sp 3) (ep (fx+ 3 (len src)))
+         ((m !i64-vec) (cc/cc-validate-into b sp ep (top) (top) 0 (i64-vec-make 12 77))))
+    (cat (o/ints m) " rc=" (str (cc/cc-validate b sp ep (top) (top) 0)))))
+
+;; Directives with each known name and each delta state.
+(def- basic-rows () -> nil !io
+  (basic "cc-public" "public" 0)
+  (basic "cc-private" "private" 0)
+  (basic "cc-no-cache" "no-cache" 0)
+  (basic "cc-no-store" "no-store" 0)
+  (basic "cc-must-revalidate" "must-revalidate" 0)
+  (basic "cc-proxy-revalidate" "proxy-revalidate" 0)
+  (basic "cc-no-transform" "no-transform" 0)
+  (basic "cc-immutable" "immutable" 0)
+  (basic "cc-only-if-cached" "only-if-cached" 0)
+  (basic "cc-must-understand" "must-understand" 0)
+  (basic "cc-max-age-0" "max-age=0" 0)
+  (basic "cc-max-age-60" "max-age=60" 0)
+  (basic "cc-s-maxage" "s-maxage=120" 0)
+  (basic "cc-swr" "stale-while-revalidate=30" 0)
+  (basic "cc-sie" "stale-if-error=45" 0)
+  (basic "cc-min-fresh" "min-fresh=5" 0)
+  (basic "cc-max-stale" "max-stale" 0)
+  (basic "cc-max-stale-val" "max-stale=5" 0)
+  (basic "cc-mixed" "public, max-age=60, no-cache" 0)
+  (basic "cc-upper" "Public" 0)
+  (basic "cc-spaces" " public , max-age=60 " 0))
+
+;; Window edges where the span touches the buffer and the prefix on both sides.
+(def- window-rows () -> nil !io
+  (o/row "span-whole" (span-text "public" 0 6))
+  (o/row "span-start-zero-tail-x" (span-text "publicx" 0 6))
+  (o/row "span-prefix-x-end-len" (span-text "xpublic" 1 7))
+  (o/row "span-inner-x-both" (span-text "xpublicx" 1 7))
+  (o/row "span-inner-delta-digit" (span-text "xmax-age=600" 1 11))
+  (o/row "span-delta-start-zero" (span-text "max-age=600" 0 10))
+  (o/row "span-delta-end-len" (span-text "xmax-age=60" 1 11))
+  (o/row "span-empty-whole" (span-text "" 0 0))
+  (o/row "span-empty-inner" (span-text "xx" 1 1))
+  (o/row "span-empty-at-len" (span-text "x" 1 1))
+  (o/row "span-comma-adjacent" (span-text "9public, no-cache9" 1 17))
+  (ccrow "window-fit" "public" 6 1 0)
+  (ccrow "window-short-len" "public" 5 1 0)
+  (ccrow "window-short-dirs" "public, no-cache" (top) 1 0)
+  (ccrow "window-fit-dirs" "public, no-cache" (top) 2 0)
+  (ccrow "window-neg-len" "public" -1 (top) 0)
+  (ccrow "window-neg-dirs" "public" (top) -1 0)
+  (ccrow "window-empty" "" (top) (top) 0))
+
+;; Bounds and meta edge cases with bad spans, flags and short vectors.
+(def- bounds-rows () -> nil !io
+  (o/row "bounds-start-after-end" (o/ints (cc/cc-validate-into (o/place "public" "") 4 3 (top) (top) 0 (i64-vec-make 12 77))))
+  (o/row "bounds-end-past" (o/ints (cc/cc-validate-into (o/place "public" "") 3 99 (top) (top) 0 (i64-vec-make 12 77))))
+  (o/row "bounds-negative-start" (o/ints (cc/cc-validate-into (o/place "public" "") -1 8 (top) (top) 0 (i64-vec-make 12 77))))
+  (o/row "bounds-negative-end" (o/ints (cc/cc-validate-into (o/place "public" "") 3 -1 (top) (top) 0 (i64-vec-make 12 77))))
+  (o/row "bounds-flags-32" (o/ints (cc/cc-validate-into (o/place "public" "") 3 9 (top) (top) 32 (i64-vec-make 12 77))))
+  (o/row "bounds-flags-neg1" (o/ints (cc/cc-validate-into (o/place "public" "") 3 9 (top) (top) -1 (i64-vec-make 12 77))))
+  (o/row "meta-short-9" (o/ints (cc/cc-validate-into (o/place "public" "") 3 9 (top) (top) 0 (i64-vec-make 9 77))))
+  (o/row "meta-exact-10" (o/ints (cc/cc-validate-into (o/place "public" "") 3 9 (top) (top) 0 (i64-vec-make 10 77))))
+  (o/row "meta-rc-short" (str (cc/cc-meta-rc (i64-vec-make 9 77))))
+  (o/row "meta-rc-past" (str (cc/cc-meta-rc (i64-vec-set (i64-vec-make 10 -1) 8 1152921504606846976)))))
+
+;; Each flag bit alone plus combined states and cross-flag isolation.
+(def- flag-rows () -> nil !io
+  (basic "flag-empty-off" "public,,no-cache" 0)
+  (basic "flag-empty-on" "public,,no-cache" 1)
+  (basic "flag-empty-lead" ",public" 1)
+  (basic "flag-empty-trail" "public," 1)
+  (basic "flag-dup-off" "public, public" 0)
+  (basic "flag-dup-on" "public, public" 2)
+  (basic "flag-unknown-off" "public, x-foo" 0)
+  (basic "flag-unknown-on" "public, x-foo" 4)
+  (basic "flag-upper-off" "Public" 0)
+  (basic "flag-upper-on" "Public" 8)
+  (basic "flag-strict-token" "max-age=60" 16)
+  (basic "flag-strict-quoted" "max-age=\"60\"" 16)
+  (basic "flag-lenient-quoted" "max-age=\"60\"" 0)
+  (basic "flag-combo-31" "public" 31)
+  (basic "flag-combo-3" "public,,public" 3)
+  (basic "flag-combo-7" "public, x-foo" 7)
+  (basic "flag-combo-15" "Public, public" 15))
+
+;; Delta-seconds with zeros, caps, quoted forms and duplicate minima.
+(def- delta-rows () -> nil !io
+  (basic "delta-zeros" "max-age=0005" 0)
+  (basic "delta-max" "max-age=2147483648" 0)
+  (basic "delta-over-lenient" "max-age=2147483649" 0)
+  (basic "delta-over-strict" "max-age=2147483649" 16)
+  (basic "delta-quoted" "max-age=\"5\"" 0)
+  (basic "delta-quoted-strict" "max-age=\"5\"" 16)
+  (basic "delta-esc" "max-age=\"\\5\"" 0)
+  (basic "delta-missing" "max-age=" 0)
+  (basic "delta-empty-quoted" "max-age=\"\"" 0)
+  (basic "delta-junk" "max-age=5x" 0)
+  (basic "delta-noeq" "max-age" 0)
+  (basic "delta-min-a" "max-age=0, max-age=3600" 0)
+  (basic "delta-min-b" "max-age=3600, max-age=0" 0)
+  (basic "delta-min-smax" "s-maxage=0, s-maxage=3600" 0)
+  (basic "delta-min-swr" "stale-while-revalidate=0, stale-while-revalidate=3600" 0)
+  (basic "delta-min-sie" "stale-if-error=3600, stale-if-error=0" 0)
+  (basic "delta-min-fresh-noeq" "min-fresh" 0)
+  (basic "delta-max-stale-junk" "max-stale=x" 0))
+
+;; Field lists, quoted strings and trailing junk.
+(def- value-rows () -> nil !io
+  (basic "value-private-token" "private=Set-Cookie" 0)
+  (basic "value-private-quoted" "private=\"Set-Cookie, X\"" 0)
+  (basic "value-private-esc" "private=\"a\\,b\"" 0)
+  (basic "value-private-tail" "private=\"a,\"" 0)
+  (basic "value-private-lead" "private=\",a\"" 0)
+  (basic "value-private-mid" "private=\"a,,b\"" 0)
+  (basic "value-nocache-quoted" "no-cache=\"Set-Cookie\"" 0)
+  (basic "value-valueless-arg" "no-store=1" 0)
+  (basic "value-valueless-dangle" "public=" 0)
+  (basic "value-immutable-lenient" "immutable=x" 0)
+  (basic "value-immutable-strict" "immutable=x" 16)
+  (basic "value-trailing-junk" "public junk" 0)
+  (o/row "value-ctl" (byte-text "public x" 7 1))
+  (o/row "value-del" (byte-text "public x" 7 127))
+  (o/row "value-nonascii" (byte-text "public x" 7 128))
+  (basic "value-unclosed" "private=\"abc" 0)
+  (basic "value-bad-escape" "private=\"a\\z\"" 0)
+  (basic "value-unknown-16" (unknowns 16) 0)
+  (basic "value-unknown-17" (unknowns 17) 0))
+
+;; Unknown names built one piece at a time.
+(def- unknowns ((n i64)) -> str (o/repeat-text "x-a, " n (strbuf-new (fx* n 5))))
+
+;; Delimiters, OWS and forbidden bytes.
+(def- syntax-rows () -> nil !io
+  (basic "syntax-tab" "public,\tno-cache" 0)
+  (basic "syntax-space-eq" "max-age =60" 0)
+  (basic "syntax-eq-space" "max-age= 60" 0)
+  (basic "syntax-token-bad" "pub*lic" 0)
+  (basic "syntax-name-empty" "=" 0)
+  (basic "syntax-comma-eq" "public, =60" 0))
+
+;; Emitter size and bytes at offsets zero and one with exact and short room.
+(def- emit-text ((bits i64) (max-age i64) (smaxage i64) (swr i64) (sie i64) (wp i64)) -> str
+  (let* ((size (cc/cc-wire-size bits max-age smaxage swr sie))
+         (n (if (fx< size 0) 8 size))
+         ((dst !u8-vec) (cc/cc-emit-into bits max-age smaxage swr sie (u8-vec-make (fx+ n 2) 255) wp)))
+    (cat (str size) ":" (o/hex dst 0 (u8-vec-len dst)))))
+
+;; Show wire size and a destination of one exact length, filled with 255 canaries.
+(def- emit-cap ((bits i64) (max-age i64) (smaxage i64) (swr i64) (sie i64) (n i64) (wp i64)) -> str
+  (let* ((size (cc/cc-wire-size bits max-age smaxage swr sie))
+         ((dst !u8-vec) (cc/cc-emit-into bits max-age smaxage swr sie (u8-vec-make n 255) wp)))
+    (cat (str size) "/len" (str n) "/wp" (str wp) ":" (o/hex dst 0 (u8-vec-len dst)))))
+
+;; Print one emitter case at offsets zero and one.
+(def- emitted ((name str) (bits i64) (max-age i64) (smaxage i64) (swr i64) (sie i64)) -> nil !io
+  (o/row name (cat "wp0=" (emit-text bits max-age smaxage swr sie 0) " wp1=" (emit-text bits max-age smaxage swr sie 1))))
+
+;; Emitter with each directive bit and each mismatch state.
+(def- emit-rows () -> nil !io
+  (emitted "emit-empty" 0 -1 -1 -1 -1)
+  (emitted "emit-public" 1 -1 -1 -1 -1)
+  (emitted "emit-private" 2 -1 -1 -1 -1)
+  (emitted "emit-few" 15 -1 -1 -1 -1)
+  (emitted "emit-max-age" 1024 60 -1 -1 -1)
+  (emitted "emit-max-age-0" 1024 0 -1 -1 -1)
+  (emitted "emit-max-age-max" 1024 2147483648 -1 -1 -1)
+  (emitted "emit-max-age-over" 1024 2147483649 -1 -1 -1)
+  (emitted "emit-has-miss" 1024 -1 -1 -1 -1)
+  (emitted "emit-miss-has" 0 60 -1 -1 -1)
+  (emitted "emit-bits-bad" 16384 -1 -1 -1 -1)
+  (emitted "emit-bits-neg1" -1 -1 -1 -1 -1)
+  (emitted "emit-order" 16383 60 120 30 45)
+  (o/row "emit-wp-neg" (emit-text 1 -1 -1 -1 -1 -1))
+  (o/row "emit-wp-past" (emit-text 1 -1 -1 -1 -1 999))
+  (o/row "cap-public-exact-wp0" (emit-cap 1 -1 -1 -1 -1 6 0))
+  (o/row "cap-public-short-wp0" (emit-cap 1 -1 -1 -1 -1 5 0))
+  (o/row "cap-public-exact-wp1" (emit-cap 1 -1 -1 -1 -1 7 1))
+  (o/row "cap-public-short-wp1" (emit-cap 1 -1 -1 -1 -1 6 1))
+  (o/row "cap-public-roomy-wp1" (emit-cap 1 -1 -1 -1 -1 8 1))
+  (o/row "cap-delta-exact-wp2" (emit-cap 1024 60 -1 -1 -1 12 2))
+  (o/row "cap-delta-short-wp2" (emit-cap 1024 60 -1 -1 -1 11 2))
+  (o/row "cap-full-exact-wp0" (emit-cap 16383 60 120 30 45 200 0))
+  (o/row "cap-full-short-wp0" (emit-cap 16383 60 120 30 45 199 0))
+  (o/row "cap-full-exact-wp1" (emit-cap 16383 60 120 30 45 201 1))
+  (o/row "cap-full-short-wp1" (emit-cap 16383 60 120 30 45 200 1))
+  (o/row "cap-empty-zero" (emit-cap 0 -1 -1 -1 -1 0 0))
+  (o/row "cap-wp-at-len-empty" (emit-cap 0 -1 -1 -1 -1 3 3))
+  (o/row "cap-wp-at-len-public" (emit-cap 1 -1 -1 -1 -1 6 6)))
+
+;; Flag and bit predicates at, past and below their ceilings.
+(def- predicate-rows () -> nil !io
+  (o/row "pred-flags-0" (o/flag (cc/cc-flags-valid? 0)))
+  (o/row "pred-flags-31" (o/flag (cc/cc-flags-valid? 31)))
+  (o/row "pred-flags-32" (o/flag (cc/cc-flags-valid? 32)))
+  (o/row "pred-flags-neg1" (o/flag (cc/cc-flags-valid? -1)))
+  (o/row "pred-bits-0" (o/flag (cc/cc-bits-valid? 0)))
+  (o/row "pred-bits-max" (o/flag (cc/cc-bits-valid? 16383)))
+  (o/row "pred-bits-over" (o/flag (cc/cc-bits-valid? 16384)))
+  (o/row "pred-bits-neg1" (o/flag (cc/cc-bits-valid? -1)))
+  (o/row "consts" (cat (str (cc/FLAG_FORBID_EMPTY_ELEMENTS)) "," (str (cc/FLAG_FORBID_DUPLICATES)) "," (str (cc/FLAG_FORBID_UNKNOWN_DIRECTIVES)) "," (str (cc/FLAG_REQUIRE_CANONICAL_LOWER)) "," (str (cc/FLAG_STRICT_RFC)) "," (str (cc/MAX-UNKNOWN-EXT)) (o/ints (cc/cc-meta-new)))))
+
+;; Diagnostics for every code with one unknown code.
+(def- err-rows () -> nil !io
+  (o/row "err-0" (cc/cc-err-msg 0))
+  (o/row "err-neg1" (cc/cc-err-msg -1))
+  (o/row "err-neg2" (cc/cc-err-msg -2))
+  (o/row "err-neg3" (cc/cc-err-msg -3))
+  (o/row "err-neg4" (cc/cc-err-msg -4))
+  (o/row "err-neg5" (cc/cc-err-msg -5))
+  (o/row "err-neg6" (cc/cc-err-msg -6))
+  (o/row "err-neg7" (cc/cc-err-msg -7))
+  (o/row "err-neg8" (cc/cc-err-msg -8))
+  (o/row "err-neg9" (cc/cc-err-msg -9))
+  (o/row "err-neg10" (cc/cc-err-msg -10))
+  (o/row "err-neg11" (cc/cc-err-msg -11))
+  (o/row "err-neg12" (cc/cc-err-msg -12))
+  (o/row "err-unknown" (cc/cc-err-msg 99)))
+
+;; Entry point that prints every Cache-Control data row then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (predicate-rows)
+    (basic-rows)
+    (window-rows)
+    (bounds-rows)
+    (flag-rows)
+    (delta-rows)
+    (value-rows)
+    (syntax-rows)
+    (emit-rows)
+    (err-rows)
+    (print "complete")
+    0))

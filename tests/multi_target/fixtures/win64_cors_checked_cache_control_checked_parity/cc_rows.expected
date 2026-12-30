@@ -1,0 +1,162 @@
+pred-flags-0=1
+pred-flags-31=1
+pred-flags-32=0
+pred-flags-neg1=0
+pred-bits-0=1
+pred-bits-max=1
+pred-bits-over=0
+pred-bits-neg1=0
+consts=1,2,4,8,16,16-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+cc-public=1,1,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-private=1,2,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-no-cache=1,4,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-no-store=1,8,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-must-revalidate=1,16,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-proxy-revalidate=1,32,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-no-transform=1,64,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-immutable=1,128,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-only-if-cached=1,256,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-must-understand=1,512,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-max-age-0=1,1024,0,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-max-age-60=1,1024,60,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-s-maxage=1,2048,-1,120,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-swr=1,4096,-1,-1,30,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-sie=1,8192,-1,-1,-1,45,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-min-fresh=1,0,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-max-stale=1,0,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-max-stale-val=1,0,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-mixed=3,1029,60,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-upper=1,1,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+cc-spaces=2,1025,60,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+span-whole=1,1,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 len=6
+span-start-zero-tail-x=1,1,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 len=7
+span-prefix-x-end-len=1,1,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 len=7
+span-inner-x-both=1,1,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 len=8
+span-inner-delta-digit=1,1024,60,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 len=12
+span-delta-start-zero=1,1024,60,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 len=11
+span-delta-end-len=1,1024,60,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 len=11
+span-empty-whole=-1,-1,-1,-1,-1,-1,-1,-1,-4,0,77,77 rc=-4 ok=0 len=0
+span-empty-inner=-1,-1,-1,-1,-1,-1,-1,-1,-4,1,77,77 rc=-4 ok=0 len=2
+span-empty-at-len=-1,-1,-1,-1,-1,-1,-1,-1,-4,1,77,77 rc=-4 ok=0 len=1
+span-comma-adjacent=2,5,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 len=18
+window-fit=1,1,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+window-short-len=-1,-1,-1,-1,-1,-1,-1,-1,-2,8,77,77 rc=-2 ok=0 tails=same
+window-short-dirs=-1,-1,-1,-1,-1,-1,-1,-1,-3,11,77,77 rc=-3 ok=0 tails=same
+window-fit-dirs=2,5,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+window-neg-len=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 tails=same
+window-neg-dirs=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 tails=same
+window-empty=-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 tails=same
+bounds-start-after-end=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+bounds-end-past=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+bounds-negative-start=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+bounds-negative-end=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+bounds-flags-32=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+bounds-flags-neg1=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+meta-short-9=77,77,77,77,77,77,77,77,77
+meta-exact-10=1,1,-1,-1,-1,-1,0,0,0,-1
+meta-rc-short=-1
+meta-rc-past=-1
+flag-empty-off=2,5,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+flag-empty-on=-1,-1,-1,-1,-1,-1,-1,-1,-4,10,77,77 rc=-4 ok=0 tails=same
+flag-empty-lead=-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 tails=same
+flag-empty-trail=-1,-1,-1,-1,-1,-1,-1,-1,-4,9,77,77 rc=-4 ok=0 tails=same
+flag-dup-off=2,1,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+flag-dup-on=-1,-1,-1,-1,-1,-1,-1,-1,-6,11,77,77 rc=-6 ok=0 tails=same
+flag-unknown-off=2,1,-1,-1,-1,-1,1,0,0,-1,77,77 rc=0 ok=1 tails=same
+flag-unknown-on=-1,-1,-1,-1,-1,-1,-1,-1,-7,11,77,77 rc=-7 ok=0 tails=same
+flag-upper-off=1,1,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+flag-upper-on=-1,-1,-1,-1,-1,-1,-1,-1,-8,3,77,77 rc=-8 ok=0 tails=same
+flag-strict-token=1,1024,60,-1,-1,-1,0,16,0,-1,77,77 rc=0 ok=1 tails=same
+flag-strict-quoted=-1,-1,-1,-1,-1,-1,-1,-1,-9,11,77,77 rc=-9 ok=0 tails=same
+flag-lenient-quoted=1,1024,60,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+flag-combo-31=1,1,-1,-1,-1,-1,0,31,0,-1,77,77 rc=0 ok=1 tails=same
+flag-combo-3=-1,-1,-1,-1,-1,-1,-1,-1,-4,10,77,77 rc=-4 ok=0 tails=same
+flag-combo-7=-1,-1,-1,-1,-1,-1,-1,-1,-7,11,77,77 rc=-7 ok=0 tails=same
+flag-combo-15=-1,-1,-1,-1,-1,-1,-1,-1,-8,3,77,77 rc=-8 ok=0 tails=same
+delta-zeros=1,1024,5,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+delta-max=1,1024,2147483648,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+delta-over-lenient=1,1024,2147483648,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+delta-over-strict=-1,-1,-1,-1,-1,-1,-1,-1,-9,20,77,77 rc=-9 ok=0 tails=same
+delta-quoted=1,1024,5,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+delta-quoted-strict=-1,-1,-1,-1,-1,-1,-1,-1,-9,11,77,77 rc=-9 ok=0 tails=same
+delta-esc=1,1024,5,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+delta-missing=-1,-1,-1,-1,-1,-1,-1,-1,-9,11,77,77 rc=-9 ok=0 tails=same
+delta-empty-quoted=-1,-1,-1,-1,-1,-1,-1,-1,-9,11,77,77 rc=-9 ok=0 tails=same
+delta-junk=-1,-1,-1,-1,-1,-1,-1,-1,-9,12,77,77 rc=-9 ok=0 tails=same
+delta-noeq=-1,-1,-1,-1,-1,-1,-1,-1,-9,10,77,77 rc=-9 ok=0 tails=same
+delta-min-a=2,1024,0,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+delta-min-b=2,1024,0,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+delta-min-smax=2,2048,-1,0,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+delta-min-swr=2,4096,-1,-1,0,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+delta-min-sie=2,8192,-1,-1,-1,0,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+delta-min-fresh-noeq=-1,-1,-1,-1,-1,-1,-1,-1,-9,12,77,77 rc=-9 ok=0 tails=same
+delta-max-stale-junk=-1,-1,-1,-1,-1,-1,-1,-1,-9,13,77,77 rc=-9 ok=0 tails=same
+value-private-token=1,2,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+value-private-quoted=1,2,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+value-private-esc=1,2,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+value-private-tail=-1,-1,-1,-1,-1,-1,-1,-1,-10,13,77,77 rc=-10 ok=0 tails=same
+value-private-lead=-1,-1,-1,-1,-1,-1,-1,-1,-10,12,77,77 rc=-10 ok=0 tails=same
+value-private-mid=-1,-1,-1,-1,-1,-1,-1,-1,-10,14,77,77 rc=-10 ok=0 tails=same
+value-nocache-quoted=1,4,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+value-valueless-arg=-1,-1,-1,-1,-1,-1,-1,-1,-10,11,77,77 rc=-10 ok=0 tails=same
+value-valueless-dangle=-1,-1,-1,-1,-1,-1,-1,-1,-10,9,77,77 rc=-10 ok=0 tails=same
+value-immutable-lenient=1,128,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+value-immutable-strict=-1,-1,-1,-1,-1,-1,-1,-1,-10,12,77,77 rc=-10 ok=0 tails=same
+value-trailing-junk=-1,-1,-1,-1,-1,-1,-1,-1,-10,10,77,77 rc=-10 ok=0 tails=same
+value-ctl=-1,-1,-1,-1,-1,-1,-1,-1,-5,10,77,77 rc=-5
+value-del=-1,-1,-1,-1,-1,-1,-1,-1,-5,10,77,77 rc=-5
+value-nonascii=-1,-1,-1,-1,-1,-1,-1,-1,-5,10,77,77 rc=-5
+value-unclosed=-1,-1,-1,-1,-1,-1,-1,-1,-11,11,77,77 rc=-11 ok=0 tails=same
+value-bad-escape=1,2,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+value-unknown-16=16,0,-1,-1,-1,-1,16,0,0,-1,77,77 rc=0 ok=1 tails=same
+value-unknown-17=-1,-1,-1,-1,-1,-1,-1,-1,-12,83,77,77 rc=-12 ok=0 tails=same
+syntax-tab=2,5,-1,-1,-1,-1,0,0,0,-1,77,77 rc=0 ok=1 tails=same
+syntax-space-eq=-1,-1,-1,-1,-1,-1,-1,-1,-10,11,77,77 rc=-10 ok=0 tails=same
+syntax-eq-space=-1,-1,-1,-1,-1,-1,-1,-1,-9,11,77,77 rc=-9 ok=0 tails=same
+syntax-token-bad=1,0,-1,-1,-1,-1,1,0,0,-1,77,77 rc=0 ok=1 tails=same
+syntax-name-empty=-1,-1,-1,-1,-1,-1,-1,-1,-10,3,77,77 rc=-10 ok=0 tails=same
+syntax-comma-eq=-1,-1,-1,-1,-1,-1,-1,-1,-10,11,77,77 rc=-10 ok=0 tails=same
+emit-empty=wp0=0:ffff wp1=0:ffff
+emit-public=wp0=6:7075626c6963ffff wp1=6:ff7075626c6963ff
+emit-private=wp0=7:70726976617465ffff wp1=7:ff70726976617465ff
+emit-few=wp0=35:7075626c69632c20707269766174652c206e6f2d63616368652c206e6f2d73746f7265ffff wp1=35:ff7075626c69632c20707269766174652c206e6f2d63616368652c206e6f2d73746f7265ff
+emit-max-age=wp0=10:6d61782d6167653d3630ffff wp1=10:ff6d61782d6167653d3630ff
+emit-max-age-0=wp0=9:6d61782d6167653d30ffff wp1=9:ff6d61782d6167653d30ff
+emit-max-age-max=wp0=18:6d61782d6167653d32313437343833363438ffff wp1=18:ff6d61782d6167653d32313437343833363438ff
+emit-max-age-over=wp0=-1:ffffffffffffffffffff wp1=-1:ffffffffffffffffffff
+emit-has-miss=wp0=-1:ffffffffffffffffffff wp1=-1:ffffffffffffffffffff
+emit-miss-has=wp0=-1:ffffffffffffffffffff wp1=-1:ffffffffffffffffffff
+emit-bits-bad=wp0=-1:ffffffffffffffffffff wp1=-1:ffffffffffffffffffff
+emit-bits-neg1=wp0=-1:ffffffffffffffffffff wp1=-1:ffffffffffffffffffff
+emit-order=wp0=200:7075626c69632c20707269766174652c206e6f2d63616368652c206e6f2d73746f72652c206d7573742d726576616c69646174652c2070726f78792d726576616c69646174652c206d7573742d756e6465727374616e642c206e6f2d7472616e73666f726d2c206d61782d6167653d36302c20732d6d61786167653d3132302c207374616c652d7768696c652d726576616c69646174653d33302c207374616c652d69662d6572726f723d34352c206f6e6c792d69662d6361636865642c20696d6d757461626c65ffff wp1=200:ff7075626c69632c20707269766174652c206e6f2d63616368652c206e6f2d73746f72652c206d7573742d726576616c69646174652c2070726f78792d726576616c69646174652c206d7573742d756e6465727374616e642c206e6f2d7472616e73666f726d2c206d61782d6167653d36302c20732d6d61786167653d3132302c207374616c652d7768696c652d726576616c69646174653d33302c207374616c652d69662d6572726f723d34352c206f6e6c792d69662d6361636865642c20696d6d757461626c65ff
+emit-wp-neg=6:ffffffffffffffff
+emit-wp-past=6:ffffffffffffffff
+cap-public-exact-wp0=6/len6/wp0:7075626c6963
+cap-public-short-wp0=6/len5/wp0:ffffffffff
+cap-public-exact-wp1=6/len7/wp1:ff7075626c6963
+cap-public-short-wp1=6/len6/wp1:ffffffffffff
+cap-public-roomy-wp1=6/len8/wp1:ff7075626c6963ff
+cap-delta-exact-wp2=10/len12/wp2:ffff6d61782d6167653d3630
+cap-delta-short-wp2=10/len11/wp2:ffffffffffffffffffffff
+cap-full-exact-wp0=200/len200/wp0:7075626c69632c20707269766174652c206e6f2d63616368652c206e6f2d73746f72652c206d7573742d726576616c69646174652c2070726f78792d726576616c69646174652c206d7573742d756e6465727374616e642c206e6f2d7472616e73666f726d2c206d61782d6167653d36302c20732d6d61786167653d3132302c207374616c652d7768696c652d726576616c69646174653d33302c207374616c652d69662d6572726f723d34352c206f6e6c792d69662d6361636865642c20696d6d757461626c65
+cap-full-short-wp0=200/len199/wp0:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+cap-full-exact-wp1=200/len201/wp1:ff7075626c69632c20707269766174652c206e6f2d63616368652c206e6f2d73746f72652c206d7573742d726576616c69646174652c2070726f78792d726576616c69646174652c206d7573742d756e6465727374616e642c206e6f2d7472616e73666f726d2c206d61782d6167653d36302c20732d6d61786167653d3132302c207374616c652d7768696c652d726576616c69646174653d33302c207374616c652d69662d6572726f723d34352c206f6e6c792d69662d6361636865642c20696d6d757461626c65
+cap-full-short-wp1=200/len200/wp1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+cap-empty-zero=0/len0/wp0:
+cap-wp-at-len-empty=0/len3/wp3:ffffff
+cap-wp-at-len-public=6/len6/wp6:ffffffffffff
+err-0=ok
+err-neg1=cache_control_checked: invalid bounds, budgets, or flags
+err-neg2=cache_control_checked: header exceeds max-len
+err-neg3=cache_control_checked: too many directives (max-directives)
+err-neg4=cache_control_checked: empty input or forbidden empty element
+err-neg5=cache_control_checked: forbidden byte (CTL, DEL, or non-ASCII)
+err-neg6=cache_control_checked: duplicate directive
+err-neg7=cache_control_checked: unknown directive
+err-neg8=cache_control_checked: non-lowercase directive name
+err-neg9=cache_control_checked: invalid delta-seconds
+err-neg10=cache_control_checked: malformed directive value or trailing junk
+err-neg11=cache_control_checked: invalid quoted-string
+err-neg12=cache_control_checked: too many unknown extension directives
+err-unknown=cache_control_checked: unknown validation error
+complete

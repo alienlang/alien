@@ -1,0 +1,54 @@
+;;; Shared observation helpers for the CORS and Cache-Control parity fixtures.
+(module observe
+  (export row flag place exact with-byte ints hex repeat-text agree)
+
+  (import str :as s)
+
+  ;; Print one named result on its own line.
+  (def row ((name str) (text str)) -> nil !io (print (cat name "=" text)))
+
+  ;; Serialize a boolean result as one digit.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Copy the bytes of s into out from position at.
+  (def- copy ((s str) (i i64) (at i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i (len s)) out (copy s (fx+ i 1) at (u8-vec-set out (fx+ at i) (byte s i)))))
+
+  ;; Put a source between three foreign bytes and a tail past its end.
+  (def place ((src str) (tail str)) -> !u8-vec
+    (let ((all (cat "XYZ" src tail))) (copy all 0 0 (u8-vec-make (len all) 0))))
+
+  ;; Hold exactly the bytes of a source, with no foreign byte on either side.
+  (def exact ((src str)) -> !u8-vec (copy src 0 0 (u8-vec-make (len src) 0)))
+
+  ;; Hold a placed source whose byte i has value c.
+  (def with-byte ((src str) (i i64) (c i64)) -> !u8-vec (u8-vec-set (place src "") (fx+ i 3) c))
+
+  ;; Show each number of a vector in order, from a reversed fragment list.
+  (def ints ((v &i64-vec)) -> str (string-join (reverse (ints-from v 0 nil)) ","))
+
+  ;; Collect the numbers from index i, newest first.
+  (def- ints-from ((v &i64-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (i64-vec-len v)) acc
+      (ints-from v (fx+ i 1) (cons (str (i64-vec-ref v i)) acc))))
+
+  ;; Show each byte from a to e as lowercase hex, two chars per byte.
+  (def hex ((b &u8-vec) (a i64) (e i64)) -> str (s/bytes-to-hex (bytes-from b a e (strbuf-new (fx- e a)))))
+
+  ;; Collect the raw bytes from a.
+  (def- bytes-from ((b &u8-vec) (a i64) (e i64) (out !strbuf)) -> str
+    (if (fx>= a e) (strbuf-to-str out)
+      (bytes-from b (fx+ a 1) e (strbuf-push-byte! out (u8-vec-ref b a)))))
+
+  ;; Build long wire inputs one piece at a time.
+  (def repeat-text ((piece str) (n i64) (out !strbuf)) -> str
+    (if (fx= n 0) (strbuf-to-str out)
+      (repeat-text piece (fx- n 1) (strbuf-push-str! out piece))))
+
+  ;; Show a result once, and tell whether the same source gives it before each tail.
+  (def agree ((f (fn (str) str)) (tails (list str))) -> str
+    (let ((first (funcall f ""))) (cat first (if (same? f first tails) " tails=same" " tails=differ"))))
+
+  ;; True when f gives want for each tail.
+  (def- same? ((f (fn (str) str)) (want str) (tails (list str))) -> bool
+    (if (null tails) t (and (equal (funcall f (car tails)) want) (same? f want (cdr tails))))))

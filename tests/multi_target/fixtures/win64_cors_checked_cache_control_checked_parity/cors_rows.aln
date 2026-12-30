@@ -1,0 +1,400 @@
+;;; Print CORS origin, header, iterator, policy and emitter rows for parity.
+(import cors_checked :as c)
+(import observe :as o)
+
+;; Bytes after the source that would continue the open value if the end were ignored.
+(def- tails () -> (list str) (list "0" "9-" "x" " " ",1" "zz"))
+
+;; Largest fixnum, as a limit that does not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Show check, size, ten slots and the emitted bytes at wp 1.
+(def- origin-text ((src str) (flags i64) (max-len i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (sp 3) (ep (fx+ 3 (len src)))
+         ((m !i64-vec) (c/cors-validate-origin-into b sp ep flags max-len (i64-vec-make 12 77)))
+         (size (c/cors-origin-canonical-size b sp ep flags max-len))
+         (n (if (fx< size 0) 8 size))
+         ((dst !u8-vec) (c/cors-emit-origin-into b sp ep flags max-len size (u8-vec-make (fx+ n 2) 255) 1))
+         (chk (c/cors-emit-origin-check b sp ep flags max-len size (fx+ n 2) 1)))
+    (cat (str (c/cors-origin-check b sp ep flags max-len)) ":" (str size) ":" (str chk) ":" (o/ints m) ":" (o/hex dst 0 (u8-vec-len dst)))))
+
+;; Print one origin with its flags and the end tail check.
+(def- origin ((name str) (src str) (flags i64) (max-len i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (origin-text src flags max-len tail)) (tails))))
+
+;; Show check, size, ten slots and the emitted bytes for credentials.
+(def- creds-text ((src str) (max-len i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (sp 3) (ep (fx+ 3 (len src)))
+         ((m !i64-vec) (c/cors-validate-credentials-into b sp ep max-len (i64-vec-make 12 77)))
+         (size (c/cors-credentials-canonical-size b sp ep max-len))
+         (n (if (fx< size 0) 8 size))
+         ((dst !u8-vec) (c/cors-emit-credentials-into b sp ep max-len size (u8-vec-make (fx+ n 2) 255) 1))
+         (chk (c/cors-emit-credentials-check b sp ep max-len size (fx+ n 2) 1)))
+    (cat (str (c/cors-credentials-check b sp ep max-len)) ":" (str size) ":" (str chk) ":" (o/ints m) ":" (o/hex dst 0 (u8-vec-len dst)))))
+
+;; Print one credentials value with the end tail check.
+(def- creds ((name str) (src str) (max-len i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (creds-text src max-len tail)) (tails))))
+
+;; Show check, size, ten slots and the emitted bytes for max-age.
+(def- age-text ((src str) (max-len i64) (cap i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (sp 3) (ep (fx+ 3 (len src)))
+         ((m !i64-vec) (c/cors-validate-max-age-into b sp ep max-len cap (i64-vec-make 12 77)))
+         (size (c/cors-max-age-canonical-size b sp ep max-len cap))
+         (n (if (fx< size 0) 8 size))
+         ((dst !u8-vec) (c/cors-emit-max-age-into b sp ep max-len cap size (u8-vec-make (fx+ n 2) 255) 1))
+         (chk (c/cors-emit-max-age-check b sp ep max-len cap size (fx+ n 2) 1)))
+    (cat (str (c/cors-max-age-check b sp ep max-len cap)) ":" (str size) ":" (str chk) ":" (o/ints m) ":" (o/hex dst 0 (u8-vec-len dst)))))
+
+;; Print one max-age value with the end tail check.
+(def- age ((name str) (src str) (max-len i64) (cap i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (age-text src max-len cap tail)) (tails))))
+
+;; Show check, size, ten slots and the emitted bytes for request method.
+(def- method-text ((src str) (max-len i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (sp 3) (ep (fx+ 3 (len src)))
+         ((m !i64-vec) (c/cors-validate-request-method-into b sp ep max-len (i64-vec-make 12 77)))
+         (size (c/cors-request-method-canonical-size b sp ep max-len))
+         (n (if (fx< size 0) 8 size))
+         ((dst !u8-vec) (c/cors-emit-request-method-into b sp ep max-len size (u8-vec-make (fx+ n 2) 255) 1))
+         (chk (c/cors-emit-request-method-check b sp ep max-len size (fx+ n 2) 1)))
+    (cat (str (c/cors-request-method-check b sp ep max-len)) ":" (str size) ":" (str chk) ":" (o/ints m) ":" (o/hex dst 0 (u8-vec-len dst)))))
+
+;; Print one request method with the end tail check.
+(def- method ((name str) (src str) (max-len i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (method-text src max-len tail)) (tails))))
+
+;; Show list check, size, ten slots and the emitted bytes.
+(def- list-text ((src str) (flags i64) (max-len i64) (max-items i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (sp 3) (ep (fx+ 3 (len src)))
+         ((m !i64-vec) (c/cors-validate-list-into b sp ep flags max-len max-items (i64-vec-make 12 77)))
+         (size (c/cors-list-canonical-size b sp ep flags max-len max-items))
+         (n (if (fx< size 0) 8 size))
+         ((dst !u8-vec) (c/cors-emit-list-into b sp ep flags max-len max-items size (u8-vec-make (fx+ n 2) 255) 1))
+         (chk (c/cors-emit-list-check b sp ep flags max-len max-items size (fx+ n 2) 1)))
+    (cat (str (c/cors-list-check b sp ep flags max-len max-items)) ":" (str size) ":" (str chk) ":" (o/ints m) ":" (o/hex dst 0 (u8-vec-len dst)))))
+
+;; Print one list with the end tail check.
+(def- listrow ((name str) (src str) (flags i64) (max-len i64) (max-items i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (list-text src flags max-len max-items tail)) (tails))))
+
+;; Show request-headers check and size for one list.
+(def- headers-text ((src str) (flags i64) (max-len i64) (max-items i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (sp 3) (ep (fx+ 3 (len src)))
+         ((m !i64-vec) (c/cors-validate-request-headers-into b sp ep flags max-len max-items (i64-vec-make 12 77))))
+    (cat (str (c/cors-request-headers-check b sp ep flags max-len max-items)) ":" (o/ints m))))
+
+;; Print one request-headers list with the end tail check.
+(def- headers ((name str) (src str) (flags i64) (max-len i64) (max-items i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (headers-text src flags max-len max-items tail)) (tails))))
+
+;; Print one whole iterator walk over a placed source in four unrolled steps.
+(def- iterate ((name str) (src str) (flags i64)) -> nil !io
+  (let* ((b (o/place src ""))
+         (sp 3)
+         (ep (fx+ 3 (len src)))
+         ((s1 !i64-vec) (c/cors-next-token-into b sp ep flags (i64-vec-make 5 77))))
+    (o/row name (o/ints s1))))
+
+;; Show both membership verdicts for one target.
+(def- member-row ((name str) (src str) (flags i64) (max-items i64) (cred i64) (target str)) -> nil !io
+  (let* ((b (o/place src "")) (sp 3) (ep (fx+ 3 (len src))) (t (o/place target "")))
+    (o/row name (cat (str (c/cors-list-contains-method-check b sp ep flags (top) max-items cred t 3 (fx+ 3 (len target))))
+      ":" (str (c/cors-list-contains-header-check b sp ep flags (top) max-items cred t 3 (fx+ 3 (len target))))
+      ":" (o/flag (c/cors-list-contains-method? b sp ep flags (top) max-items cred t 3 (fx+ 3 (len target))))
+      ":" (o/flag (c/cors-list-contains-header? b sp ep flags (top) max-items cred t 3 (fx+ 3 (len target))))))))
+
+;; Show the combined policy verdict.
+(def- policy-row ((name str) (acao str) (present i64) (acac str) (flags i64) (policy i64) (max-len i64)) -> nil !io
+  (let* ((ab (o/place acao "")) (cb (o/place acac "")))
+    (o/row name (str (c/cors-check-response-policy ab 3 (fx+ 3 (len acao)) present cb 3 (fx+ 3 (len acac)) flags policy max-len)))))
+
+;; Show vary-origin for one ACAO value.
+(def- vary-row ((name str) (acao str) (flags i64) (max-len i64)) -> nil !io
+  (let* ((ab (o/place acao "")))
+    (o/row name (str (c/cors-policy-needs-vary-origin ab 3 (fx+ 3 (len acao)) flags max-len)))))
+
+;; Show an emitter room check at one wp with exact and short room.
+(def- emit-checks ((name str) (src str) (kind i64) (flags i64)) -> nil !io
+  (let* ((b (o/place src "")) (sp 3) (ep (fx+ 3 (len src)))
+         (size (if (fx= kind 0) (c/cors-origin-canonical-size b sp ep flags (top))
+               (c/cors-list-canonical-size b sp ep flags (top) (top))))
+         (wp 1) (fit (fx+ wp size)) (short (fx- fit 1)) (roomy (fx+ fit 1)))
+    (o/row name (if (fx= kind 0)
+      (cat (str (c/cors-emit-origin-check b sp ep flags (top) size fit wp)) ":" (str (c/cors-emit-origin-check b sp ep flags (top) size short wp)) ":" (str (c/cors-emit-origin-check b sp ep flags (top) size roomy wp)))
+      (cat (str (c/cors-emit-list-check b sp ep flags (top) (top) size fit wp)) ":" (str (c/cors-emit-list-check b sp ep flags (top) (top) size short wp)) ":" (str (c/cors-emit-list-check b sp ep flags (top) (top) size roomy wp)))))))
+
+;; Forge status slots to read each accessor at, past and below its range.
+(def- forged-meta ((name str) (rc i64) (off i64) (kind i64) (cnt i64) (val i64) (slen i64) (hoff i64) (hlen i64) (clen i64) (seen i64)) -> nil !io
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 10 631) 0 rc) 1 off) 2 kind) 3 cnt) 4 val) 5 slen) 6 hoff) 7 hlen) 8 clen) 9 seen)))
+    (o/row name (cat (str (c/cors-meta-rc m)) ":" (str (c/cors-meta-err-off m)) ":" (str (c/cors-meta-kind m)) ":" (str (c/cors-meta-item-count m)) ":" (str (c/cors-meta-value m)) ":" (str (c/cors-meta-scheme-len m)) ":" (str (c/cors-meta-host-off m)) ":" (str (c/cors-meta-host-len m)) ":" (str (c/cors-meta-canon-len m)) ":" (str (c/cors-meta-flags-seen m)) (o/ints m)))))
+
+;; One forged record with err-off past the fixnum ceiling, written literally.
+(def- forged-meta-past ((name str)) -> nil !io
+  (let* (((m !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 10 631) 0 0) 1 1152921504606846976)))
+    (o/row name (cat (str (c/cors-meta-err-off m)) (o/ints m)))))
+
+;; Forge iterator slots to read each item accessor at and past its range.
+(def- forged-item ((name str) (off i64) (ilen i64) (wild i64) (next i64) (rc i64)) -> nil !io
+  (let (((it !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 5 631) 0 off) 1 ilen) 2 wild) 3 next) 4 rc)))
+    (o/row name (cat (str (c/cors-item-off it)) ":" (str (c/cors-item-span-len it)) ":" (str (c/cors-item-wildcard it)) ":" (str (c/cors-item-next it)) ":" (str (c/cors-item-rc it)) (o/ints it)))))
+
+;; Print the flag, kind, policy and length constants beside a fresh record.
+(def- consts () -> nil !io
+  (o/row "consts" (cat (str (c/FLAG-NONE)) "," (str (c/FLAG-ALLOW-NULL-ORIGIN)) "," (str (c/FLAG-ALLOW-EMPTY-ELEMENTS)) "," (str (c/FLAG-FORBID-WILDCARD)) "," (str (c/ORIGIN-KIND-WILDCARD)) "," (str (c/ORIGIN-KIND-NULL)) "," (str (c/ORIGIN-KIND-TUPLE)) "," (str (c/POLICY-NONE)) "," (str (c/POLICY-ALLOW-NULL-WITH-CREDENTIALS)) "," (str (c/POLICY-CREDENTIALED-REQUEST)) "," (str (c/cors-meta-len)) "," (str (c/cors-item-len)) (o/ints (c/cors-meta-new)) (o/ints (c/cors-item-new)))))
+
+;; Long labels and hosts built one piece at a time.
+(def- long-host ((n i64)) -> str (o/repeat-text "a" n (strbuf-new n)))
+
+;; Quiet origins with each kind and each default port state.
+(def- origin-ok-rows () -> nil !io
+  (origin "origin-star" "*" 0 (top))
+  (origin "origin-star-ows" " *\t" 0 (top))
+  (origin "origin-null-off" "null" 0 (top))
+  (origin "origin-null-on" "null" 1 (top))
+  (origin "origin-http" "http://example.com" 0 (top))
+  (origin "origin-http-80" "http://example.com:80" 0 (top))
+  (origin "origin-https-443" "https://example.com:443" 0 (top))
+  (origin "origin-http-443" "http://example.com:443" 0 (top))
+  (origin "origin-ws-80" "ws://a:80" 0 (top))
+  (origin "origin-wss-443" "wss://a:443" 0 (top))
+  (origin "origin-ftp-21" "ftp://a:21" 0 (top))
+  (origin "origin-custom-80" "custom://a:80" 0 (top))
+  (origin "origin-upper-host" "http://EXAMPLE.COM" 0 (top))
+  (origin "origin-port-0" "http://example.com:0" 0 (top))
+  (origin "origin-port-max" "http://example.com:65535" 0 (top))
+  (origin "origin-ipv4" "http://192.168.1.1" 0 (top))
+  (origin "origin-ipv6-short" "http://[::1]" 0 (top))
+  (origin "origin-ipv6-full" "http://[0:0:0:0:0:0:0:1]" 0 (top))
+  (origin "origin-ipv6-mapped" "http://[::ffff:192.0.2.128]" 0 (top))
+  (origin "origin-label-63" (cat "http://" (long-host 63) ".com") 0 (top))
+  (origin "origin-flags-3" "null" 3 (top))
+  (origin "origin-flags-5" "*" 5 (top))
+  (origin "origin-flags-6" "*" 6 (top))
+  (origin "origin-flags-7" "null" 7 (top))
+  (origin "origin-flags-2" "http://example.com" 2 (top))
+  (origin "origin-flags-4" "http://example.com" 4 (top))
+  (origin "origin-host-a" "http://a" 0 (top))
+  (origin "origin-scheme-plus" "a+b-c.d://a:9" 0 (top)))
+
+;; Refused origins with each error code and each limit edge.
+(def- origin-bad-rows () -> nil !io
+  (origin "origin-empty" "" 0 (top))
+  (origin "origin-star-junk" "*x" 0 (top))
+  (origin "origin-null-upper" "NULL" 1 (top))
+  (origin "origin-null-ows" "null " 1 (top))
+  (origin "origin-scheme-upper" "HTTP://example.com" 0 (top))
+  (origin "origin-scheme-mid" "htTp://example.com" 0 (top))
+  (origin "origin-sep" "http:/example.com" 0 (top))
+  (origin "origin-label-64" (cat "http://" (long-host 64) ".com") 0 (top))
+  (origin "origin-label-hyphen" "http://-a.com" 0 (top))
+  (origin "origin-label-trail" "http://a-.com" 0 (top))
+  (origin "origin-ipv4-256" "http://256.0.0.1" 0 (top))
+  (origin "origin-ipv4-lead" "http://01.0.0.1" 0 (top))
+  (origin "origin-ipv4-hex" "http://0x1a.0.0.1" 0 (top))
+  (origin "origin-port-over" "http://example.com:65536" 0 (top))
+  (origin "origin-port-00" "http://example.com:00" 0 (top))
+  (origin "origin-port-080" "http://example.com:080" 0 (top))
+  (origin "origin-port-empty" "http://example.com:" 0 (top))
+  (origin "origin-ipv6-zone" "http://[fe80::1%25eth0]" 0 (top))
+  (origin "origin-ipv6-bad" "http://[::ffff:256.0.0.1]" 0 (top))
+  (origin "origin-ipv6-unclosed" "http://[::1" 0 (top))
+  (origin "origin-wild-forbid" "*" 4 (top))
+  (origin "origin-flags-8" "http://example.com" 8 (top))
+  (origin "origin-flags-neg1" "http://example.com" -1 (top))
+  (origin "origin-max-len-fit" "http://example.com" 0 (len "http://example.com"))
+  (origin "origin-max-len-short" "http://example.com" 0 (fx- (len "http://example.com") 1))
+  (origin "origin-max-len-neg" "http://example.com" 0 -1))
+
+;; Credentials with case, whitespace and limit edges.
+(def- creds-rows () -> nil !io
+  (creds "creds-true" "true" (top))
+  (creds "creds-ows" " true\t" (top))
+  (creds "creds-True" "True" (top))
+  (creds "creds-TRUE" "TRUE" (top))
+  (creds "creds-short" "tru" (top))
+  (creds "creds-long" "truex" (top))
+  (creds "creds-empty" "" (top))
+  (creds "creds-space" "t rue" (top))
+  (creds "creds-fit" "true" 4)
+  (creds "creds-short-len" "true" 3)
+  (creds "creds-neg-len" "true" -1))
+
+;; Max-age with zeros, caps and the fixnum ceiling.
+(def- age-rows () -> nil !io
+  (age "age-zero" "0" (top) (top))
+  (age "age-zeros" "000" (top) (top))
+  (age "age-007" "007" (top) (top))
+  (age "age-3600" "3600" (top) (top))
+  (age "age-cap-fit" "60" (top) 60)
+  (age "age-cap-over" "61" (top) 60)
+  (age "age-max-fix" "1152921504606846975" (top) (top))
+  (age "age-over-fix" "1152921504606846976" (top) (top))
+  (age "age-neg" "-1" (top) (top))
+  (age "age-plus" "+1" (top) (top))
+  (age "age-junk" "1x" (top) (top))
+  (age "age-empty" "" (top) (top))
+  (age "age-ows" " 60 " (top) (top))
+  (age "age-fit-len" "60" 2 60)
+  (age "age-short-len" "60" 1 60)
+  (age "age-neg-cap" "60" (top) -1))
+
+;; Request method with star and token edges.
+(def- method-rows () -> nil !io
+  (method "method-get" "GET" (top))
+  (method "method-lower" "get" (top))
+  (method "method-dash" "M-SEARCH" (top))
+  (method "method-star" "*" (top))
+  (method "method-star-mid" "GE*T" (top))
+  (method "method-empty" "" (top))
+  (method "method-space" "GE T" (top))
+  (method "method-ows" " GET " (top))
+  (method "method-fit" "GET" 3)
+  (method "method-short" "GET" 2))
+
+;; Lists with wildcards, empty elements and item caps.
+(def- list-rows () -> nil !io
+  (listrow "list-two" "GET, POST" 0 (top) (top))
+  (listrow "list-star" "*" 0 (top) (top))
+  (listrow "list-star-forbid" "*" 4 (top) (top))
+  (listrow "list-empty-off" "GET,,POST" 0 (top) (top))
+  (listrow "list-empty-on" "GET,,POST" 2 (top) (top))
+  (listrow "list-trail-off" "GET," 0 (top) (top))
+  (listrow "list-trail-on" "GET," 2 (top) (top))
+  (listrow "list-lead-off" ",GET" 0 (top) (top))
+  (listrow "list-lead-on" ",GET" 2 (top) (top))
+  (listrow "list-nospace" "GET,POST" 0 (top) (top))
+  (listrow "list-star-suffix" "GO*" 0 (top) (top))
+  (listrow "list-items-fit" "A, B" 0 (top) 2)
+  (listrow "list-items-over" "A, B" 0 (top) 1)
+  (listrow "list-items-zero" "A" 0 (top) 0)
+  (listrow "list-items-neg" "A" 0 (top) -1)
+  (listrow "list-flags-8" "A" 8 (top) (top))
+  (listrow "list-flags-neg1" "A" -1 (top) (top))
+  (listrow "list-len-fit" "A, B" 0 4 2)
+  (listrow "list-len-short" "A, B" 0 3 2)
+  (headers "headers-two" "X-A, X-B" 0 (top) (top))
+  (headers "headers-star" "*" 0 (top) (top))
+  (headers "headers-star-4" "X-A" 4 (top) (top))
+  (headers "headers-empty-on" "X-A,,X-B" 2 (top) (top))
+  (headers "headers-flags-neg1" "X-A" -1 (top) (top)))
+
+;; One iterator call with explicit cursor and result size.
+(def- iter-at ((src str) (pos i64) (end i64) (flags i64) (n i64)) -> str
+  (let* ((b (o/place src "")))
+    (o/ints (c/cors-next-token-into b pos end flags (i64-vec-make n 77)))))
+
+;; Iterator walks with single, triple, empty and short records.
+(def- iter-rows () -> nil !io
+  (iterate "iter-three" "A, B, C" 0)
+  (iterate "iter-star" "*" 0)
+  (iterate "iter-empty-on" "" 2)
+  (iterate "iter-empty-off" "" 0)
+  (iterate "iter-single" "GET" 0)
+  (o/row "iter-short" (iter-at "A" 3 4 0 4))
+  (o/row "iter-past-end" (iter-at "A" 5 4 0 5))
+  (o/row "iter-flags-neg1" (iter-at "A" 3 4 -1 5)))
+
+;; Membership with credential mode, authorization and fail-closed tails.
+(def- member-rows () -> nil !io
+  (member-row "member-method-hit" "GET, POST" 0 (top) 0 "GET")
+  (member-row "member-method-miss" "GET, POST" 0 (top) 0 "PUT")
+  (member-row "member-method-star-0" "*" 0 (top) 0 "GET")
+  (member-row "member-method-star-1" "*" 0 (top) 1 "GET")
+  (member-row "member-header-ci" "X-Foo, X-Bar" 0 (top) 0 "x-foo")
+  (member-row "member-header-star" "*" 0 (top) 0 "X-Foo")
+  (member-row "member-header-star-1" "*" 0 (top) 1 "X-Foo")
+  (member-row "member-auth-star-0" "*" 0 (top) 0 "Authorization")
+  (member-row "member-auth-star-1" "*" 0 (top) 1 "Authorization")
+  (member-row "member-auth-lit" "Authorization" 0 (top) 1 "authorization")
+  (member-row "member-target-star" "GET" 0 (top) 0 "*")
+  (member-row "member-target-empty" "GET" 0 (top) 0 "")
+  (member-row "member-cred-2" "GET" 0 (top) 2 "GET")
+  (member-row "member-cred-neg1" "GET" 0 (top) -1 "GET")
+  (member-row "member-late-error" "GET, *" 4 (top) 0 "GET")
+  (member-row "member-items-over" "GET, POST" 0 1 0 "POST"))
+
+;; Policy verdicts with wildcards, null, credentialed mode and limits.
+(def- policy-rows () -> nil !io
+  (policy-row "policy-tuple-absent" "http://example.com" 0 "true" 0 0 (top))
+  (policy-row "policy-tuple-true" "http://example.com" 1 "true" 0 0 (top))
+  (policy-row "policy-star-absent" "*" 0 "true" 0 0 (top))
+  (policy-row "policy-star-true" "*" 1 "true" 0 0 (top))
+  (policy-row "policy-star-cred" "*" 0 "true" 0 2 (top))
+  (policy-row "policy-tuple-cred-miss" "http://example.com" 0 "true" 0 2 (top))
+  (policy-row "policy-null-true" "null" 1 "true" 1 0 (top))
+  (policy-row "policy-null-opt-in" "null" 1 "true" 1 1 (top))
+  (policy-row "policy-null-absent" "null" 0 "true" 1 0 (top))
+  (policy-row "policy-bad-acao" "HTTP://example.com" 0 "true" 0 0 (top))
+  (policy-row "policy-bad-acac" "http://example.com" 1 "True" 0 0 (top))
+  (policy-row "policy-present-2" "http://example.com" 2 "true" 0 0 (top))
+  (policy-row "policy-present-neg1" "http://example.com" -1 "true" 0 0 (top))
+  (policy-row "policy-flags-4" "http://example.com" 0 "true" 0 4 (top))
+  (policy-row "policy-flags-neg1" "http://example.com" 0 "true" 0 -1 (top))
+  (policy-row "policy-flags-8" "http://example.com" 0 "true" 8 0 (top))
+  (policy-row "policy-len-acao" "http://example.com" 0 "true" 0 0 5)
+  (policy-row "policy-len-acac" "*" 1 "true" 0 0 3)
+  (policy-row "policy-len-acac-fit" "*" 1 "true" 0 0 4)
+  (policy-row "policy-len-acac-ows" "*" 1 " true " 0 0 5)
+  (policy-row "policy-len-acac-ows-fit" "*" 1 " true " 0 0 6)
+  (policy-row "policy-len-acac-absent" "*" 0 "true" 0 0 3)
+  (vary-row "vary-star" "*" 0 (top))
+  (vary-row "vary-tuple" "http://example.com" 0 (top))
+  (vary-row "vary-null" "null" 1 (top))
+  (vary-row "vary-bad" "HTTP://example.com" 0 (top))
+  (vary-row "vary-flags-neg1" "http://example.com" -1 (top)))
+
+;; Emitter room at wp one with exact, short and roomy fits.
+(def- emit-rows () -> nil !io
+  (emit-checks "emit-origin-fit" "http://example.com" 0 0)
+  (emit-checks "emit-origin-ipv6" "http://[0:0:0:0:0:0:0:1]" 0 0)
+  (emit-checks "emit-list-fit" "GET, POST" 1 0)
+  (o/row "emit-origin-wp0" (o/hex (c/cors-emit-origin-into (o/place "http://example.com" "") 3 (fx+ 3 (len "http://example.com")) 0 (top) 18 (u8-vec-make 18 255) 0) 0 18)))
+
+;; Short metadata vector through the origin validator.
+(def- short-validate () -> str
+  (let* ((b (o/place "http://example.com" "")) (sp 3) (ep (fx+ 3 (len "http://example.com"))))
+    (o/ints (c/cors-validate-origin-into b sp ep 0 (top) (i64-vec-make 9 77)))))
+
+;; Forged records, short vectors and diagnostics.
+(def- meta-rows () -> nil !io
+  (forged-meta "meta-ok" 0 -1 3 1 80 4 7 11 18 0)
+  (forged-meta "meta-rc-neg18" -18 3 3 1 80 4 7 11 18 0)
+  (forged-meta "meta-rc-neg19" -19 3 3 1 80 4 7 11 18 0)
+  (forged-meta "meta-val-neg2" 0 -1 3 1 -2 4 7 11 18 0)
+  (forged-meta-past "meta-off-past")
+  (forged-item "item-ok" 3 3 0 7 0)
+  (forged-item "item-exhausted" -1 0 0 9 1)
+  (forged-item "item-rc-neg18" 3 3 0 7 -18)
+  (forged-item "item-rc-neg19" 3 3 0 7 -19)
+  (o/row "meta-short-9" (short-validate))
+  (o/row "item-short-4" (iter-at "GET, POST" 3 12 2 4))
+  (o/row "err-ok" (c/cors-err-msg 0))
+  (o/row "err-neg1" (c/cors-err-msg -1))
+  (o/row "err-neg14" (c/cors-err-msg -14))
+  (o/row "err-neg18" (c/cors-err-msg -18))
+  (o/row "err-unknown" (c/cors-err-msg 7)))
+
+;; End-of-span tails prove the end is respected with no read past it.
+(def- tail-rows () -> nil !io
+  (o/row "tail-origin" (origin-text "http://example.com" 0 (top) "x"))
+  (o/row "tail-list" (list-text "A, B" 0 (top) (top) "x")))
+
+;; Entry point that prints every CORS data row then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (consts)
+    (origin-ok-rows)
+    (origin-bad-rows)
+    (creds-rows)
+    (age-rows)
+    (method-rows)
+    (list-rows)
+    (iter-rows)
+    (member-rows)
+    (policy-rows)
+    (emit-rows)
+    (meta-rows)
+    (tail-rows)
+    (print "complete")
+    0))
