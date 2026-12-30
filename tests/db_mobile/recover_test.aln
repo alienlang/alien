@@ -888,6 +888,47 @@
          (fx= (rc/manifest-kept (mk-reg-m (mk-reg-p "ADRG" 2 0))) (vv/KEPT-SYNC))
          (fx= (rc/manifest-kept (mk-reg-m (mk-reg-p "ADRG" 1 1))) (vv/KEPT-SYNC)))))
 
+;; Group 27: wave-2 surviving single-site guards across filename digit parsing, ADMG decode validation,
+;; inspect-dir classification/ordering, close-and-append-log on empty list, invalid entry kind precedence,
+;; open-end selected-slot validation, and genesis exclusion from replaceable bytes.
+(def- g-wave2-mutation-gaps () -> bool
+  (let* ((gp1 (ok-str (rc/genesis-payload-encode (rc/make-genesisparams 2 2 1048576 1 "ADSC-V1-SCHEMA"))))
+         (gpb (ok-str (rc/genesis-payload-encode (rc/make-genesisparams 2 2 1048576 987654321 "ADSC-V1-SCHEMA"))))
+         (gb (mk-genesis-seg 2 2 1048576 1))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
+         (rows128 (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" 128 0 0 0 0))
+         (l2 (log-at 2 1 0))
+         (l3 (log-at 3 1 0))
+         (m-insp (manifest 1 (fp32 42) 1 0 0 5 nil (list gs) (list l2)))
+         (sum (must (rc/inspect-dir m-insp (list "genesis.adms" "log-2.adml" "log-5.adml" "log-6.adml" "log-7.adml"
+                                                 "seg-1-0.adms" "seg-0-0.adms") 10)))
+         (m-oe (manifest 1 (fp32 42) 1 0 0 2 nil (list gs) (list l2)))
+         (rep-oe (rc/make-replayresult nil 0 (list (rc/make-closedlog l2 0)) nil)))
+    (and (fx= (rc/parse-log-seq "log-102.adml") 102) (fx= (rc/parse-log-seq "log-192.adml") 192)
+         (fx= (rc/parse-log-seq "log-1/2.adml") -1) (fx= (rc/parse-log-seq "log-1:2.adml") -1)
+         (err= (rc/genesis-payload-decode gp1) 0) (err= (rc/genesis-payload-decode (set-b gpb 4 2)) 7)
+         (err= (rc/genesis-payload-decode (set-b gpb 9 0)) 7)
+         (err= (rc/genesis-payload-decode (set-b gpb 11 1)) 7)
+         (err= (rc/genesis-payload-decode (cat (sub gpb 0 20) (bytes-u64 0) (sub gpb 28 (len gpb)))) 7)
+         (equal (rc/inspectsummary-suspect-higher-logs sum)
+                (list (cons 6 "log-6.adml") (cons 7 "log-7.adml")))
+         (equal (rc/inspectsummary-obsolete-files sum) (list "log-5.adml" "seg-1-0.adms"))
+         (equal (rc/close-and-append-log (list l2) 5 l3 nil) (list (log-at 2 1 5) l3))
+         (equal (rc/close-and-append-log nil 5 l3 nil) (list l3))
+         (err= (rc/verify-segments (manifest 1 (fp32 42) 1 0 0 2 nil (list gs) (list l2))
+                 (put (map) "genesis.adms" gb)) 0)
+         (err= (rc/verify-segments
+                 (manifest 1 (fp32 42) 1 0 0 2 nil (list gs (sg/make-segentry 0 "missing.adms" 84 0 0 0 0)) (list l2))
+                 (put (map) "genesis.adms" gb)) 7)
+         (ok-with (rc/build-open-end-manifest 0 m-oe rep-oe 2 3 "NEWSALT3")
+           (lambda (pl) (fx= (rc/openendplan-target-slot pl) 1)))
+         (ok-with (rc/build-open-end-manifest 1 m-oe rep-oe 2 3 "NEWSALT3")
+           (lambda (pl) (fx= (rc/openendplan-target-slot pl) 0)))
+         (err= (rc/build-open-end-manifest 2 m-oe rep-oe 2 3 "NEWSALT3") 1)
+         (err= (rc/build-open-end-manifest -1 m-oe rep-oe 2 3 "NEWSALT3") 1)
+         (fx= (rc/sum-replaceable-segs (list rows128) 0) 128)
+         (fx= (rc/sum-replaceable-segs (list gs rows128) 0) 128))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end
@@ -897,4 +938,5 @@
                     g-higher-log-limit g-owned-ckpt-id g-new-log-above-active
                     g-rotation-recorded-end g-checkpoint-segment-split g-replay-end-empty-logs
                     g-genesis-min-budget g-replay-end-sources g-higher-log-seq
-                    g-replaceable-byte-limit g-replaced-segs g-inspect-reserved-and-adrg) 1))
+                    g-replaceable-byte-limit g-replaced-segs g-inspect-reserved-and-adrg
+                    g-wave2-mutation-gaps) 1))
