@@ -6,7 +6,7 @@
 (extern-c sync-depth "double_sync_depth" () -> i64)
 
 (def- probe ((name int)) -> i64 !ffi
-  (let* ((s (k/setup)) (race (start-race)) (free0 (fx= (sync-depth) 0)) (_f (k/finish s)))
-    (k/total (list (k/check "16,384 two-thread races each have exactly one winner of an answer, and one of an invocation" (= (claim-race) 0))
+  (let* ((s (k/setup)) (race (start-race)) (free0 (fx= (sync-depth) 0)) (_f (k/finish s)) (bad (claim-race)))
+    (k/total (list (k/check (cat "16,384 two-thread races and 256 that are held open each have exactly one winner of an answer, and one of an invocation, bad rounds: " (str bad)) (= bad 0))
       (k/check (cat "a second thread waits for the start, and finds the host: " (str race)) (fx= race 0)) (k/check "the start gives its lock back" free0)))))
 (export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

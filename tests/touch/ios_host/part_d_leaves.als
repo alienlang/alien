@@ -115,22 +115,41 @@
 (extern-c x_pthread_create ((out i64) (attr i64) (work (c-fn ((x c-ptr)) -> i64)) (ctx i64)) -> i32 "pthread_create")
 (extern-c x_pthread_join ((worker i64) (result i64)) -> i32 "pthread_join")
 (extern-c x_sched_yield () -> i32 "sched_yield")
-(struct-layout ClaimRace (phase u64) (claim u64) (arrived u64) (wins u64) (ready u64) (worker_a i64) (worker_b i64) (slot u64))
+(struct-layout ClaimRace (phase u64) (claim u64) (arrived u64) (wins u64) (ready u64) (worker_a i64) (worker_b i64) (slot u64) (hold u64) (held u64))
 (def- to-claim-race ((p c-ptr)) -> (ptr ClaimRace mut) (return (ptr-cast p (ptr ClaimRace mut))))
 (struct-layout RaceCall (work (c-fn ((x c-ptr)) -> i64)))
+;; The race that runs now, or 0. test_ios_host.aln puts a call to x-claim-overlap into the copy of getter-take that it compiles, just after the load
+;; of the slot and its test for 0. The shipped file has no such call, and here it does nothing outside the last rounds of the race below.
+(static-i64 x-race-state 0)
+;; Holds the first worker to have read the invocation until the second has read it too, in the rounds that ask for it.
+;; Taking an invocation is a load and then a compare-and-swap a few instructions later. Only a second worker that reads the slot between the two
+;; can tell that from a load and a plain store of 0, and a busy machine may never give the workers CPUs close enough together for that: the first
+;; one to run finishes the round before the second starts, in every round, as it must when the two share one CPU and take turns at sched_yield.
+;; Holding the first one at this point is a delay the scheduler could have chosen itself, and it changes no word of the host, so the leaf still
+;; has to make exactly one of them the winner once both have read the same invocation.
+(def- x-claim-overlap () -> i64
+  (let ((p i64 (static-get x-race-state)))
+    (if (= p 0) (return 0))
+    (let* ((r (ptr ClaimRace mut) (call-leaf to-claim-race p)) (held (ptr u64 mut) (ptr-field ClaimRace held r))
+           (hold (ptr u64 mut) (ptr-field ClaimRace hold r)) (seen i64 0))
+      (if (= (atomic-load-acq-u64 hold 0) 0) (return 0))
+      (set! seen (atomic-xadd-u64! held 0 1))
+      (while (!= (atomic-load-acq-u64 held 0) 2) (x_sched_yield))
+      (return 0))))
 ;; Two workers wait at each numbered round, then race for the same word, and for the invocation in a slot of the process table. The first counts
-;; as 1 and the second as 1,024.
+;; as 1 and the second as 1,024. The first 16,384 rounds run as the scheduler leaves them. In the last 256 the race holds the taking of the
+;; invocation open, see x-claim-overlap, so that the workers overlap however few CPUs they get.
 (def- x-claim-worker ((at0 c-ptr)) -> i64
   (let* ((r (ptr ClaimRace mut) (ptr-cast at0 (ptr ClaimRace mut))) (i i64 1) (phase i64 0)
          (ready (ptr u64 mut) (ptr-field ClaimRace ready r)) (phase-word (ptr u64 mut) (ptr-field ClaimRace phase r))
          (wins (ptr u64 mut) (ptr-field ClaimRace wins r)) (arrived (ptr u64 mut) (ptr-field ClaimRace arrived r)))
-    (while (<= i 16384)
+    (while (<= i 16640)
       (set! phase (atomic-xadd-u64! ready 0 1))
       (set! phase (atomic-load-acq-u64 phase-word 0))
       (while (< phase i)
         (x_sched_yield)
         (set! phase (atomic-load-acq-u64 phase-word 0)))
-      (if (= phase 16385) (return 0))
+      (if (= phase 16641) (return 0))
       (if (= (call-leaf effect-claim-flag (ptr-field ClaimRace claim r)) 1)
         (set! phase (atomic-xadd-u64! wins 0 1)))
       (if (!= (call-leaf getter-take (ptr-field ClaimRace slot r)) 0)
@@ -138,11 +157,14 @@
       (set! phase (atomic-xadd-u64! arrived 0 1))
       (set! i (+ i 1)))
     (return 0)))
-;; C entry from the test runner. Returns the number of rounds with other than one winner of each, or -7 if no threads.
+;; C entry from the test runner. Returns the number of rounds with other than one winner of each, or in which a held round did not hold both
+;; workers, or -7 if no threads.
 (def x_claim_race () -> i64
   (let ((p i64 (c_calloc 1 (sizeof ClaimRace))))
     (if (= p 0) (return -7))
+    (static-set! x-race-state p)
     (let ((rc i64 (call-leaf x-start-race p)))
+      (static-set! x-race-state 0)
       (c_free p)
       (return rc))))
 (def- x-start-race ((p i64)) -> i64
@@ -151,23 +173,29 @@
     (let* ((work (c-fn ((x c-ptr)) -> i64) (field-get RaceCall work cb)) (r (ptr ClaimRace mut) (call-leaf to-claim-race p))
            (bad i64 0) (i i64 1) (ready (ptr u64 mut) (ptr-field ClaimRace ready r))
            (phase (ptr u64 mut) (ptr-field ClaimRace phase r)) (claim (ptr u64 mut) (ptr-field ClaimRace claim r)) (place (ptr u64 mut) (ptr-field ClaimRace slot r))
-           (wins (ptr u64 mut) (ptr-field ClaimRace wins r)) (arrived (ptr u64 mut) (ptr-field ClaimRace arrived r)))
+           (wins (ptr u64 mut) (ptr-field ClaimRace wins r)) (arrived (ptr u64 mut) (ptr-field ClaimRace arrived r))
+           (hold (ptr u64 mut) (ptr-field ClaimRace hold r)) (held (ptr u64 mut) (ptr-field ClaimRace held r)))
       (if (!= (x_pthread_create (+ p (offsetof ClaimRace worker_a)) 0 work p) 0) (return -7))
       (if (!= (x_pthread_create (+ p (offsetof ClaimRace worker_b)) 0 work p) 0)
         (progn
-          (atomic-store-rel-u64! phase 0 16385)
+          (atomic-store-rel-u64! phase 0 16641)
           (x_pthread_join (field-get ClaimRace worker_a r) 0)
           (return -7)))
-      (while (<= i 16384)
+      (while (<= i 16640)
         (while (!= (atomic-load-acq-u64 ready 0) 2) (x_sched_yield))
         (atomic-store-rel-u64! ready 0 0)
         (atomic-store-rel-u64! claim 0 0)
         (atomic-store-rel-u64! place 0 5)
         (atomic-store-rel-u64! arrived 0 0)
         (atomic-store-rel-u64! wins 0 0)
+        ;; Both workers are out of the round before once both are ready, so its hold can go now. The phase goes last.
+        (atomic-store-rel-u64! held 0 0)
+        (atomic-store-rel-u64! hold 0 (if (> i 16384) 1 0))
         (atomic-store-rel-u64! phase 0 i)
         (while (!= (atomic-load-acq-u64 arrived 0) 2) (x_sched_yield))
-        (if (!= (atomic-load-acq-u64 wins 0) 1025) (set! bad (+ bad 1)))
+        ;; A held round has to have held both workers. Without that, a copy of the host that lost the call into x-claim-overlap would pass
+        ;; whenever the scheduler happened to keep the workers apart, which is the fault this race missed on a busy runner.
+        (if (or (!= (atomic-load-acq-u64 wins 0) 1025) (and (> i 16384) (!= (atomic-load-acq-u64 held 0) 2))) (set! bad (+ bad 1)))
         (set! i (+ i 1)))
       (if (!= (x_pthread_join (field-get ClaimRace worker_a r) 0) 0) (set! bad (+ bad 1)))
       (if (!= (x_pthread_join (field-get ClaimRace worker_b r) 0) 0) (set! bad (+ bad 1)))

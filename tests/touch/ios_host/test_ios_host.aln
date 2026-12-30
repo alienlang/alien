@@ -13,6 +13,8 @@
 ;;;   host's memory ends at closed pages in every probe.
 ;;; - Each part has probes of its own. Part A: tree_probe.aln, tree_parity.aln, which compares with the Objective-C code, and the sweeps
 ;;;   fault_a.aln and fault_a_ends.aln, where app code destroys every node.
+;;; - The copy of the host that the probes run holds one call of theirs inside getter-take, so that part_d_race can make its two workers overlap
+;;;   instead of waiting for a scheduler to do it. See held-open and x-claim-overlap in part_d_leaves.als.
 ;;; - The arm64 iOS objects are compiled, checked by --verify-ir and linked. They never run here: the simulator does that.
 ;;; - A part that is still a stub logs `UIKit host stub`. The probe of a finished part must not print that.
 
@@ -120,6 +122,17 @@
 ;; The same source with the double's allocator, whose blocks end at a closed page.
 (def- guarded ((text str)) -> str
   (s/replace-all (s/replace-all (s/replace-all text "\"calloc\")" "\"guard_calloc\")") "\"realloc\")" "\"guard_realloc\")") "\"free\")" "\"guard_free\")"))
+;; The same source with a call to x-claim-overlap inside getter-take, between the load of the slot and whatever the leaf does with what it read.
+;; part_d_leaves.als says why the race needs it. The call goes in after a planted fault has changed the file, and the text it hangs on ends
+;; before the part that a fault turns into a plain store, so the healthy leaf and the faulty one are held at the same place. Text without that
+;; place, or with it twice, is an error here rather than a race that quietly goes back to needing luck. The object of a debug build takes no
+;; call: it has a copy of getter-take but none of the leaves of the probes, and no probe races it.
+(def- held-open ((text str)) -> str
+  (let* ((at0 "(def- getter-take ((slot (ptr u64 mut))) -> i64\n  (let ((inv i64 (atomic-load-acq-u64 slot 0)))\n    (if (= inv 0) (return 0))\n")
+         (i (s/index-of text at0)))
+    (if (or (null i) (< i 0) (s/contains (sub text (+ i (len at0)) (len text)) at0))
+      (error "getter-take is not in the host once, so part_d_race can not hold it open: move the text in held-open with it")
+      (s/replace-all text at0 (cat at0 "    (call-leaf x-claim-overlap)\n")))))
 ;; For a probe of part B, which knows no other part: calls into the parts beside it go to the leaves of part_b_leaves.als, and messages
 ;; through a function of the double that part_b_trace_kit.aln can listen to.
 (def- recorded ((text str) (names (list str))) -> str
@@ -143,7 +156,7 @@
 ;; The host's leaves from the files of dir as one object, and that of a debug build. On a compile error, names the definition that has it.
 (def- host-object ((dir str) (level str) (out str) (alone bool)) -> str (!exec !fs !fs-ro !try)
   (let* ((_j (join (list "join" (cat out ".als")) dir)) (_d (dev-object dir level (dev-of out)))
-         (_g (sh/write-atomic (cat out ".als") (let ((x (guarded (read-file (cat out ".als"))))) (if alone (recorded x (beside)) x)) 420))
+         (_g (sh/write-atomic (cat out ".als") (let ((x (guarded (read-file (cat out ".als"))))) (held-open (if alone (recorded x (beside)) x))) 420))
          (r (sh/exec-cmd (list "timeout" "120" "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" level
                            "--file" (cat out ".als") "--out-obj" out) "")))
     (if (= (at r 0) 0) out (error (cat "the host does not compile: " (join (list "where" "build/alien" (cat out ".als")) dir))))))
@@ -152,7 +165,9 @@
 
 ;; host_parts.aln has the idea. Text of a file as host-object compiles it. The files of this folder are one part more, "extra".
 (def- part-text ((dir str) (alone bool) (name str)) -> str !fs-ro
-  (let ((x (guarded (if (equal name "extra") (bytes-concat (read-each (extra-files))) (read-file (cat dir "/host_" name ".als")))))) (if alone (recorded x (beside)) x)))
+  (let* ((x (guarded (if (equal name "extra") (bytes-concat (read-each (extra-files))) (read-file (cat dir "/host_" name ".als")))))
+         (y (if alone (recorded x (beside)) x)))
+    (if (equal name "geom") (held-open y) y)))
 (def- read-each ((xs (list str))) -> (list str) !fs-ro (if (null xs) nil (cons (read-file (car xs)) (cons "\n" (read-each (cdr xs))))))
 (def- part-names () -> (list str) !fs-ro (append (hp/host-files (read-file (cat (host-dir) "/join_host.aln"))) (list "extra")))
 (def- part-texts ((alone bool) (names (list str))) -> (list (tuple str str)) !fs-ro
