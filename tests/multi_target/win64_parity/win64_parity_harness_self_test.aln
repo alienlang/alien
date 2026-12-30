@@ -521,20 +521,20 @@
                        (cat "cd \"$1\" || exit 1; cp \"/proc/$PPID/exe\" self; mkdir bin solo slow libs sdk empty part build fix plain; mkdir -p a/b && ln -s a/b link\n"
                             "IFS=:; for d in $PATH; do ln -s \"$d\"/* plain; done 2>/dev/null; unset IFS; rm -f plain/wine plain/wine64 plain/wineserver plain/lld-link plain/x86_64-w64-mingw32-gcc\n"
                             "for n in kernel32 ws2_32 bcrypt synchronization; do : >libs/lib$n.a; : >sdk/$n.lib; done; : >part/libkernel32.a; : >file\n"
-                            "for kw in 0-0 1-0 124-0 0-1 2-0 0-124; do printf '#!/bin/sh\\necho \"$1 $WINEPREFIX\" >>\"${0%%/*}/log\"\\n[ \"$1\" = -k ] && exit %s\\nexit %s\\n' ${kw%-*} ${kw#*-} >bin/server$kw; done\n"
+                            "for kw in 0-0 1-0 124-0 0-1 2-0 0-124; do printf '#!/bin/sh\\nprintf \"%%s\\\\n\" \"$1 $WINEPREFIX\" >>\"${0%%/*}/log\"\\n[ \"$1\" = -k ] && exit %s\\nexit %s\\n' ${kw%-*} ${kw#*-} >bin/server$kw; done\n"
                             "cp bin/server0-0 bin/wineserver\n"
                             "printf '#!/bin/sh\nif [ \"${WINEPREFIX+set}\" = set ] && [ -z \"$WINEPREFIX\" ]; then echo refusing-empty >&2; exit 77; fi\n[ $# -eq 2 ] || exit 77\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\n' >bin/link-strict\n"
                             "mkdir -p sysroot/usr/bin sysroot/usr/lib/wine && cp bin/server0-0 sysroot/usr/lib/wine/wineserver && chmod +x sysroot/usr/lib/wine/wineserver\n"
-                            "printf '#!/bin/sh\nwant=$(cat \"${0%%/*}/want-prefix\")\n[ -n \"$WINEPREFIX\" ] && [ \"$WINEPREFIX\" = \"$want\" ] || { echo \"bad-prefix=$WINEPREFIX\" >&2; exit 77; }\n[ $# -eq 2 ] || exit 77\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\n' >bin/link-need-prefix\n"
+                            "printf '#!/bin/sh\nwant=$(cat \"${0%%/*}/want-prefix\")\n[ -n \"$WINEPREFIX\" ] && [ \"$WINEPREFIX\" = \"$want\" ] || { printf \"%%s\\\\n\" \"bad-prefix=$WINEPREFIX\" >&2; exit 77; }\n[ $# -eq 2 ] || exit 77\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\n' >bin/link-need-prefix\n"
                             "printf '#!/bin/sh\\n: >\"${0%%/*}/started\"\\necho started\\nexec sleep 600\\n' >bin/wine; cp bin/wine solo\n"
                             "printf '#!/bin/sh\\necho called >>\"${0%%/*}/../bin/wine-calls\"\\n' >solo/counting\n"
                             "cat >bin/link-wine <<'EOF'\n#!/bin/sh\np=${WINEPREFIX:-$HOME/.wine}; bin=${0%/*}\n"
-                            "echo \"$p\" >>\"$bin/link-prefixes\"; mkdir -p \"$p\" || exit 77; : >\"$p/link-wine-ran\"\n"
+                            "printf '%s\\n' \"$p\" >>\"$bin/link-prefixes\"; mkdir -p \"$p\" || exit 77; : >\"$p/link-wine-ran\"\n"
                             "f=$bin/link-daemon-$(basename \"$2\"); rm -f \"$f\"\n"
                             "setsid /bin/sh -c 'echo $$ >\"$1\"; exec sleep 600' sh \"$f\" >/dev/null 2>&1 & until [ -s \"$f\" ]; do sleep 0.01; done\n"
                             "[ $# -eq 2 ] || exit 77\nexec cp \"$bin/../../tiny.exe\" \"$2\"\nEOF\n"
                             "cat >bin/link-detached <<'EOF'\n#!/bin/sh\np=${WINEPREFIX:-$HOME/.wine}; bin=${0%/*}\n"
-                            "echo \"$p\" >>\"$bin/link-prefixes\"\n"
+                            "printf '%s\\n' \"$p\" >>\"$bin/link-prefixes\"\n"
                             "f=$bin/link-daemon-$(basename \"$2\"); rm -f \"$f\"\n"
                             "setsid /bin/sh -c 'echo $$ >\"$1\"; exec sleep 600' sh \"$f\" >/dev/null 2>&1 & until [ -s \"$f\" ]; do sleep 0.01; done\n"
                             "[ $# -eq 2 ] || exit 77\nexec cp \"$bin/../../tiny.exe\" \"$2\"\nEOF\n"
@@ -552,17 +552,17 @@
                             "if [ \"$(cat \"$p/.update-timestamp\" 2>/dev/null)\" != current ]; then\n  mkdir \"$p/init.lock\" 2>/dev/null || { echo 'wine: prefix update raced' >&2; exit 77; }\n"
                             "  sleep 1; echo current >\"$p/.update-timestamp\"; : >\"$p/system.reg\"\nfi\n[ $# -eq 2 ] || exit 77\nexec cp \"$bin/../../tiny.exe\" \"$2\"\nEOF\n"
                             "printf '#!/bin/sh\\necho called >>\"${0%%/*}/lld-calls\"\\necho planted lld failure >&2\\nexit 73\\n' >bin/lld-fail\n"
-                            "printf '#!/bin/sh\\ncase $* in *slow*) exec bin/wine ;; esac\\necho \"cc $*\"\\nfor out; do :; done\\necho junk >\"$out\"\\n' >build/alien\n"
+                            "printf '#!/bin/sh\\ncase $* in *slow*) exec bin/wine ;; esac\\nprintf \"%%s\\\\n\" \"cc $*\"\\nfor out; do :; done\\necho junk >\"$out\"\\n' >build/alien\n"
                             "printf '#!/bin/sh\\n[ $# -eq 2 ] || exit 77\\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\\n' >bin/link\n"
-                            "printf '#!/bin/sh\\necho \"ld $*\"\\nfor a; do case $a in /out:*) out=${a#*:} ;; esac; done\\ncase $* in */junk*) echo junk >\"$out\" ;; *) cp \"${0%%/*}/../../tiny.exe\" \"$out\" ;; esac\\n' >bin/lld-link\n"
+                            "printf '#!/bin/sh\\nprintf \"%%s\\\\n\" \"ld $*\"\\nfor a; do case $a in /out:*) out=${a#*:} ;; esac; done\\ncase $* in */junk*) echo junk >\"$out\" ;; *) cp \"${0%%/*}/../../tiny.exe\" \"$out\" ;; esac\\n' >bin/lld-link\n"
                             "printf '#!/bin/sh\\nexe=${1%%-win.exe}-linux.exe; shift; exec \"$exe\" \"$@\"\\n' >bin/linux; printf '#!/bin/sh\\n\"${1%%-win.exe}-linux.exe\" | sed \"s/$/\\r/\"\\n' >bin/crlf\n"
                             "printf '#!/bin/sh\\nsetsid /bin/sh -c \"sleep 600; :\" >/dev/null 2>&1 & echo $! >\"${0%%/*}/helper.pid\"\\n' >bin/helper\n"
                             "printf '#!/bin/sh\\ncase $1 in\\n  long) echo first; head -c 9000 /dev/zero | tr \"\\\\0\" x; echo last >&2; exit 3 ;;\\n  1*) echo late; exit $1 ;;\\n  warn) echo careful >&2 ;;\\nesac\\necho \"$1,$2,$#\"\\necho complete\\n' >bin/talk\n"
                             "printf '#!/bin/sh\\nPATH=${PATH#*:}\\ncase $* in *win64_child*) : >\"${0%%/*}/../bin/gap\"; sleep 2 ;; esac\\nexec mktemp \"$@\"\\n' >slow/mktemp\n"
                             "mkdir order; nl=$(printf '\\nx'); nl=${nl%x}; ln -s \"line${nl}feed\" feed-link; ln -s \"feed$nl\" tail-link; ln -s tmp \"odd${nl}link\"\n"
                             "cat >bin/stay-although-asked <<'EOF'\n#!/bin/sh\ncd \"${0%/*}\" || exit 3; runs() { grep -qsE '[)] [^ZXx] [^)]*$' \"/proc/$1/stat\"; }\ncase $1 in serve) trap 'echo TERM stay >>log' TERM; echo $$ >stay.pid; echo $$ >>left; while :; do sleep 1; done ;; esac\n"
-                            "echo \"$1 $WINEPREFIX\" >>log; [ \"$1\" = -k ] || ! runs \"$(cat stay.pid)\"\nEOF\n"
-                            "cat >order/rm <<'EOF'\n#!/bin/sh\nPATH=${PATH#*:} bin=${0%/*}/../bin; for p; do :; done\ncase $p in *win64_guard_child*) echo \"rm $p\" >>\"$bin/log\"\n"
+                            "printf '%s\\n' \"$1 $WINEPREFIX\" >>log; [ \"$1\" = -k ] || ! runs \"$(cat stay.pid)\"\nEOF\n"
+                            "cat >order/rm <<'EOF'\n#!/bin/sh\nPATH=${PATH#*:} bin=${0%/*}/../bin; for p; do :; done\ncase $p in *win64_guard_child*) printf '%s\\n' \"rm $p\" >>\"$bin/log\"\n"
                             "  { while read -r q; do grep -lsE '[)] [^ZXx] [^)]*$' \"/proc/$q/stat\"; done <\"$bin/left\"; grep -lszF \"=${p%-wine}\" /proc/[0-9]*/environ; } | sed 's/^/outlived by /' >>\"$bin/log\" ;; esac\nexec rm \"$@\"\nEOF\n"
                             "cat >order/sleep <<'EOF'\n#!/bin/sh\nPATH=${PATH#*:} site=${0%/*}/..; if [ \"$1\" = 0.1 ] && [ -e \"$site/bin/late\" ] && [ $((0x$(sed -n 's/^SigIgn:[^0-9a-f]*//p' \"/proc/$PPID/status\") & 0x4000)) -ne 0 ]; then for dir in \"$site\"/guard-*/alien-*[0-9a-f]; do\n"
                             "  if read -r mark _ <\"$dir/sessions\"; then rm -f \"$site/bin/late\"; cd \"$site\"\n"
@@ -1099,7 +1099,9 @@
 ;; uses, because nothing ties that file to the Wine that actually runs. The wrapper case is the one that proves it, since a shell
 ;; WIN64_RUN execs a Wine elsewhere while another share/wine sits beside the wrapper and the stamp matches that wine.inf exactly,
 ;; yet the Wine behind it still has an update note to print. The caller runs this below a plain directory and below one with
-;; spaces, because TMPDIR may hold spaces. Generated scripts therefore get no path in their source at all: a calls link beside
+;; spaces, because TMPDIR may hold spaces. The stand-in prints every note and path with printf rather than echo, because the
+;; syswow64 note holds doubled backslashes and dash's echo collapses them while bash keeps them, and a path may hold a backslash
+;; either way. Generated scripts therefore get no path in their source at all: a calls link beside
 ;; each runner, and a target link beside the wrapper, carry those paths as filesystem data instead.
 (def- check-warm ((st (list i64)) (env h/Env) (where str) (suffix str)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (let* ((root (cat (h/env-dir env) "/" where))
@@ -1110,21 +1112,21 @@
          (calls (cat root "/calls"))
          (want "rows=1\ncomplete\n")
          (prefix (lambda ((name str)) -> str (cat root "/" name "/nested/prefix")))
-         (text (cat "#!/bin/sh\necho \"$1\" >>\"${0%/*}/calls\"\n"
+         (text (cat "#!/bin/sh\nprintf '%s\\n' \"$1\" >>\"${0%/*}/calls\"\n"
                     "case $1 in *bad-out*) printf 'wrong\\n'; exit 0 ;; esac\n"
                     "printf 'rows=1\\ncomplete\\n'\n"
                     "case $1 in\n"
                     "  *rc42*) exit 42 ;;\n"
-                    "  *bad-err*) echo 'wine: something else' >&2 ;;\n"
-                    "  *blank*) echo >&2 ;;\n"
-                    "  *other*) echo \"wine: created the configuration directory '/other'\" >&2 ;;\n"
-                    "  *both*) echo \"wine: created the configuration directory '$WINEPREFIX'\" >&2; echo \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
-                    "  *quoted*) echo \"wine: configuration in '$WINEPREFIX' has been updated.\" >&2 ;;\n"
-                    "  *wrapper*) echo \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
-                    "  *newer*) echo \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
-                    "  *stale*) echo 'wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135' >&2; echo \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
-                    "  *fresh9*) echo \"wine: created the configuration directory '$WINEPREFIX'\" >&2; echo 'wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135' >&2; echo \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
-                    "  *syswow*) echo 'wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135' >&2 ;;\n"
+                    "  *bad-err*) printf '%s\\n' 'wine: something else' >&2 ;;\n"
+                    "  *blank*) printf '\\n' >&2 ;;\n"
+                    "  *other*) printf '%s\\n' \"wine: created the configuration directory '/other'\" >&2 ;;\n"
+                    "  *both*) printf '%s\\n' \"wine: created the configuration directory '$WINEPREFIX'\" >&2; printf '%s\\n' \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
+                    "  *quoted*) printf '%s\\n' \"wine: configuration in '$WINEPREFIX' has been updated.\" >&2 ;;\n"
+                    "  *wrapper*) printf '%s\\n' \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
+                    "  *newer*) printf '%s\\n' \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
+                    "  *stale*) printf '%s\\n' 'wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135' >&2; printf '%s\\n' \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
+                    "  *fresh9*) printf '%s\\n' \"wine: created the configuration directory '$WINEPREFIX'\" >&2; printf '%s\\n' 'wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135' >&2; printf '%s\\n' \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
+                    "  *syswow*) printf '%s\\n' 'wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135' >&2 ;;\n"
                     "esac\n")))
     (sh/mkdir-p (cat root "/bin"))
     (sh/mkdir-p (cat root "/share/wine"))

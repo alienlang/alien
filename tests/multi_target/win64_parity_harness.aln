@@ -844,10 +844,10 @@
          (reap-function) (stop-function)
          "if called && sleep 0.3 && dir=$(mktemp -d \"$4\"); then\n"
          "  { [ -z \"$5\" ] || { prefix=$dir-wine; [ ! -e \"$prefix\" ] && [ ! -L \"$prefix\" ] && { [ \"$5\" != own ] || { mkdir -m 700 -- \"$prefix\" && made=1; }; }; }; } && called || { restore \"$dir\"; if [ -L \"$dir\" ]; then rm -f -- \"$dir\"; else rm -rf -- \"$dir\"; fi; [ -z \"$made\" ] || { restore \"$prefix\"; if [ -L \"$prefix\" ]; then rm -f -- \"$prefix\"; else rm -rf -- \"$prefix\"; fi; }; dir= prefix=; }; fi\n"
-         "[ -z \"$dir\" ] || echo \"$$ $(started $$)\" >\"$dir/supervisor\"; echo \"$dir\"; exec >/dev/null\n[ -n \"$dir\" ] || { watch ''; exit; }\nwatch \"$dir/stop\"\n"
+         "[ -z \"$dir\" ] || echo \"$$ $(started $$)\" >\"$dir/supervisor\"; printf '%s\\n' \"$dir\"; exec >/dev/null\n[ -n \"$dir\" ] || { watch ''; exit; }\nwatch \"$dir/stop\"\n"
          "if alive; then stop; printf %s \"$why\" >\"$dir/stopping\"; mv -- \"$dir/stopping\" \"$dir/stopped\"; fi 2>/dev/null\n"
          "watch ''\nreap 2\nsay=; if [ -z \"$why\" ] || [ -e \"$dir/stopped\" ]; then stop; say=$why; fi\nrestore \"$dir\"; if [ -L \"$dir\" ]; then rm -f -- \"$dir\"; else rm -rf -- \"$dir\"; fi\n"
-         "[ -z \"$say\" ] || echo \"$say\" >&2 || echo \"$say\" >&3\n"))
+         "[ -z \"$say\" ] || printf '%s\\n' \"$say\" >&2 || printf '%s\\n' \"$say\" >&3\n"))
 
   ;; Process that started this one, or "" without /proc. Read it first: it changes when alien-run is killed.
   (def parent-pid () -> str (!fs-ro !try)
@@ -1008,7 +1008,7 @@
   ;; 20 + 1 + 10 + 20 for the lines with a limit below, and what 140 looks at /proc and the removal of the files take.
   (def- sweep-functions () -> str
     (cat (process-functions) (server-function) "chain=${mark%%:*} list=${mark#*:} idle= gone=\n"
-         "over() { [ \"$list\" = \"$dir/sessions\" ] || { q=$(sed -n \"s/^$chain[-0-9a-f]* [0-9]* [0-9]*\\$/& over/p\" \"$list\") && [ -z \"$q\" ] || echo \"$q\" >>\"$list\"; }; } 2>/dev/null\n"
+         "over() { [ \"$list\" = \"$dir/sessions\" ] || { q=$(sed -n \"s/^$chain[-0-9a-f]* [0-9]* [0-9]*\\$/& over/p\" \"$list\") && [ -z \"$q\" ] || printf '%s\\n' \"$q\" >>\"$list\"; }; } 2>/dev/null\n"
          "prefixed() { [ -z \"$server\" ] && [ -n \"$prefix\" ] && grep -qszxF \"WINEPREFIX=$prefix\" \"/proc/$1/environ\"; }\n"
          "look() { now= ids=' ' ended=$(sed -n \"s/^$chain-[-0-9a-f]*\\( [0-9]* [0-9]*\\) over\\$/\\1,/p\" \"$list\"); found=$(grep -lszE \"^ALIEN_PARITY_MARK=$chain[-:]\" /proc/[0-9]*/environ; [ -n \"$server\" ] || [ -z \"$prefix\" ] || grep -lszxF \"WINEPREFIX=$prefix\" /proc/[0-9]*/environ)\n"
          "  while read -r c p s o; do case $o$c- in \"$chain\"-*) ;; *) continue ;; esac; case $s:$gone$ended in :* | *\" $p $s,\"*) continue ;; esac\n"
