@@ -1947,6 +1947,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/multi_target/win64_parity_ext/win64_db_mobile_adm_core_leaf_s_parity_test.aln`
 - `tests/multi_target/win64_parity_ext/win64_db_mobile_adm_store_leaf_s_parity_test.aln`
 - `tests/multi_target/win64_parity_ext/win64_db_mobile_profiles_core_search_parity_test.aln`
+- `tests/multi_target/win64_parity_ext/win64_db_mobile_profiles_seal_full_parity_test.aln`
 - `tests/multi_target/win64_parity_ext/win64_db_query_plan_parity_test.aln`
 - `tests/multi_target/win64_parity_ext/win64_depth3d_net_frame_ptw_ipa_wasm_frame_elision_parity_test.aln`
 - `tests/multi_target/win64_parity_ext/win64_dns_fast_parity_test.aln`

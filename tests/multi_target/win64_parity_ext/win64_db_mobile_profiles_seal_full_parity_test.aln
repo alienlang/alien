@@ -1,3 +1,4 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/win64_parity_ext/win64_db_mobile_profiles_seal_full_parity_test.aln -- profile_full_native and profile_seal_native print the
 ;;; same bytes on Linux and Windows x64
 ;;; Two drivers in fixtures/win64_db_mobile_profiles_seal_full_parity call the native C ABI of db_mobile.profile_full_native (profile level,
@@ -32,7 +33,7 @@
 (import pe :as pe)
 
 ;; Programs of this suite, and how many lines each prints before `complete`.
-;; Seal is first so the smaller seal program sets up the new Wine prefix in time; full runs warm after it.
+;; Seal is first, so the smaller seal program is the one the Wine prefix warm-up runs.
 (def- programs () -> (list (pair str i64)) (list (cons "seal" 132) (cons "full" 139)))
 
 ;; Names of the programs.
@@ -548,10 +549,15 @@
 ;; cc for the native link, or "" when it is not on PATH.
 (def- cc () -> str (!fs-ro !exec) (find-host-cc))
 
-;; Run the Windows programs. The first one runs alone, because it sets up the new prefix.
-(def- windows-runs ((st (list i64)) (env h/Env) (tools h/Tools) (wins (list h/Build)) (refs (map str str))) -> (list i64) (!io !fs-ro !exec !actors !try)
-  (let* ((jobs (run-jobs env (h/wine-vars env tools) (list (h/tools-runner tools)) wins)) (first (h/run-files env 1 (list (car jobs)))))
-    (comparisons st wins (append first (h/run-files env (h/compilers) (cdr jobs))) refs)))
+;; Run the Windows programs. The shared warm-up runs the first one once before any measured run, so a cold
+;; prefix prints its startup notes there (Wine 9 prints two) and every measured run still needs an empty
+;; stderr. The first measured run still runs alone, as before.
+(def- windows-runs ((st (list i64)) (env h/Env) (tools h/Tools) (wins (list h/Build)) (refs (map str str))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((warmed (tally3-check st "Wine prefix warm-up"
+                  (h/warm-wine-prefix env tools (h/file-of env (car wins) ".exe") (get-or refs (h/title (car wins)) "")))))
+    (if (fx> (nth 1 warmed) (nth 1 st)) warmed
+      (let* ((jobs (run-jobs env (h/wine-vars env tools) (list (h/tools-runner tools)) wins)) (first (h/run-files env 1 (list (car jobs)))))
+        (comparisons warmed wins (append first (h/run-files env (h/compilers) (cdr jobs))) refs)))))
 
 ;; Compile everything, link and run the Linux programs, then link and run the Windows programs as far as the
 ;; tools allow. Missing cc is a tally3-skip, which --no-skip turns into a failure.

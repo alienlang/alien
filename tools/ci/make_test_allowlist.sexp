@@ -2154,6 +2154,7 @@
       "tests/multi_target/win64_parity_ext/win64_db_mobile_adm_core_leaf_s_parity_test.aln"
       "tests/multi_target/win64_parity_ext/win64_db_mobile_adm_store_leaf_s_parity_test.aln"
       "tests/multi_target/win64_parity_ext/win64_db_mobile_profiles_core_search_parity_test.aln"
+      "tests/multi_target/win64_parity_ext/win64_db_mobile_profiles_seal_full_parity_test.aln"
       "tests/multi_target/win64_parity_ext/win64_db_query_plan_parity_test.aln"
       "tests/multi_target/win64_parity_ext/win64_depth3d_net_frame_ptw_ipa_wasm_frame_elision_parity_test.aln"
       "tests/multi_target/win64_parity_ext/win64_dns_fast_parity_test.aln"
@@ -3383,8 +3384,6 @@
       "No make target or CI workflow starts it; its header has the command")
     (file "tests/ml/recsys/m15_4gpu_hstu_tbe_oss_parity_test.aln" (unwired "tests/ml/recsys/m15_4gpu_hstu_tbe_oss_parity_test.aln")
       "No make target or CI workflow starts it; it is an alien-run script")
-    (file "tests/multi_target/win64_parity_ext/win64_db_mobile_profiles_seal_full_parity_test.aln" (unwired "tests/multi_target/win64_parity_ext/win64_db_mobile_profiles_seal_full_parity_test.aln")
-      "No alien-run first line, so run-mt-ci discovery skips it; its header has the command")
     (file "tests/os/boot/run_os_boot_test.aln" (unwired "tests/os/boot/run_os_boot_test.aln")
       "No make target or CI workflow starts it; its header has the command")
     (file "tests/os/fs/os_vfs_service_sec_test.aln" (unwired "tests/os/fs/os_vfs_service_sec_test.aln")
