@@ -9,7 +9,6 @@
 ;;; 100% pure (`--caps none --strict-types`). Validators return "" when an input is acceptable and a "dsp: ..."
 ;;; message otherwise, so callers turn them into (res/Err msg) without raising. Every size is compared with
 ;;; DspLimits, whose fields are clamped to the runtime's 33,554,432-lane vector ceiling, before allocation.
-
 (module num.dsp_core
   (export DspLimits make-dsplimits dsplimits-p dsplimits-max-samples dsplimits-max-taps dsplimits-max-order
           dsplimits-max-ratio dsplimits-max-work
@@ -23,25 +22,19 @@
           dsp-ola4s-j0-re dsp-ola4s-j0-im dsp-ola4s-gen-re dsp-ola4s-gen-im
           dsp-slab-cmul-3legs dsp-ab-cmul-3legs
           dsp-choose-par-strips dsp-gather-f64-chunks)
-
   (import common_util :as _cu)
   (import result :as res)
   (import ml.math_pure :as mp)
-
   ;; Resource limits for every dsp entry point: signal lanes, FIR taps, IIR order, rational resampling
   ;; factor (after gcd reduction) and work units per call (one unit is roughly one scalar multiply-add, about a
   ;; nanosecond). Checked before any buffer is allocated.
   (struct DspLimits (max-samples i64) (max-taps i64) (max-order i64) (max-ratio i64) (max-work i64))
-
   ;; The runtime's largest f64-vec, in lanes: no dsp buffer can hold more.
   (def dsp-max-lanes () -> i64 33554432)
-
   ;; Defaults: the full vector ceiling, 262,144 FIR taps, Butterworth order 16, resampling factors up to 1,024 and
   ;; 2^32 work units per call (a few seconds of scalar work), so hostile parameters cannot stall a caller.
   (def dsp-default-limits () -> DspLimits
     (make-dsplimits 33554432 262144 16 1024 4294967296))
-
-
   ;; Clamps every field of lim to its hard ceiling (vector lanes, 2^20 taps, order 32, factor 65,536, 2^40 work).
   (def dsp-limits-clamp ((lim DspLimits)) -> DspLimits
     (make-dsplimits (_cu/clamp-cap (dsplimits-max-samples lim) (dsp-max-lanes))
@@ -49,62 +42,46 @@
                     (_cu/clamp-cap (dsplimits-max-order lim) 32)
                     (_cu/clamp-cap (dsplimits-max-ratio lim) 65536)
                     (_cu/clamp-cap (dsplimits-max-work lim) 1099511627776)))
-
   ;; Effective sample ceiling of lim (never above the vector ceiling).
   (def dsp-cap-samples ((lim DspLimits)) -> i64 (_cu/clamp-cap (dsplimits-max-samples lim) (dsp-max-lanes)))
-
   ;; Effective FIR tap ceiling of lim.
   (def dsp-cap-taps ((lim DspLimits)) -> i64 (_cu/clamp-cap (dsplimits-max-taps lim) 1048576))
-
   ;; Effective IIR order ceiling of lim.
   (def dsp-cap-order ((lim DspLimits)) -> i64 (_cu/clamp-cap (dsplimits-max-order lim) 32))
-
   ;; Effective resampling factor ceiling of lim.
   (def dsp-cap-ratio ((lim DspLimits)) -> i64 (_cu/clamp-cap (dsplimits-max-ratio lim) 65536))
-
   ;; Effective multiply-add budget of lim.
   (def dsp-cap-work ((lim DspLimits)) -> i64 (_cu/clamp-cap (dsplimits-max-work lim) 1099511627776))
-
   ;; ---------------------------------------------------------------------------
   ;; Scalar helpers
   ;; ---------------------------------------------------------------------------
-
   ;; pi rounded to the nearest double.
   (def dsp-pi () -> f64 3.141592653589793)
-
   ;; 2*pi rounded to the nearest double.
   (def dsp-two-pi () -> f64 6.283185307179586)
-
   ;; Positive infinity.
   (def dsp-inf () -> f64 (f64 "inf"))
-
   ;; A quiet NaN.
   (def dsp-nan () -> f64 (f64 "nan"))
-
   ;; |x| (NaN stays NaN, -0.0 becomes 0.0).
   (def dsp-fabs ((x f64)) -> f64
     (cond
       ((f64< x 0.0) (f64- 0.0 x))
       ((f64= x 0.0) 0.0)
       (t x)))
-
   ;; The smaller of a and b (b when either is NaN).
   (def dsp-fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
-
   ;; The larger of a and b (b when either is NaN).
   (def dsp-fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
-
   ;; t iff x is neither NaN nor infinite (x - x is 0 exactly for every finite x).
   (def dsp-finite-p ((x f64)) -> bool
     (f64= (f64- x x) 0.0))
-
   ;; Scans v[i..n) for a NaN or infinity.
   (def- finite-scan ((v f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((f64= (f64- (f64-vec-ref v i) (f64-vec-ref v i)) 0.0) (finite-scan v (fx+ i 1) n))
       (t nil)))
-
   ;; 4-way unrolled lane sum of v[i..hi) for fast range finiteness pre-check.
   (def- range-sum4 ((v f64-vec) (i i64) (hi4 i64) (hi i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
     (cond
@@ -114,7 +91,6 @@
                    (f64+ s2 (f64-vec-ref v (fx+ i 2))) (f64+ s3 (f64-vec-ref v (fx+ i 3)))))
       ((fx< i hi) (range-sum4 v (fx+ i 1) hi4 hi (f64+ s0 (f64-vec-ref v i)) s1 s2 s3))
       (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
-
   ;; t iff every lane of v[lo..hi) clamped to [0, len) is finite (empty/inverted ranges are t); a finite 4-way lane sum proves it in one pass, else scans.
   (def dsp-range-finite-p ((v f64-vec) (lo i64) (hi i64)) -> bool
     (let* ((n (f64-vec-len v))
@@ -122,18 +98,15 @@
            (z (cond ((fx< hi a) a) ((fx> hi n) n) (t hi)))
            (hi4 (fx+ a (fxand (fx- z a) (fx- 0 4)))))
       (if (dsp-finite-p (range-sum4 v a hi4 z 0.0 0.0 0.0 0.0)) t (finite-scan v a z))))
-
   ;; t iff every lane of v is finite; a finite AVX2 lane sum proves it in one pass, else the lanes are scanned.
   (def dsp-all-finite-p ((v f64-vec)) -> bool
     (if (dsp-finite-p (f64-vec-sum v)) t (finite-scan v 0 (f64-vec-len v))))
-
   ;; Largest |v[i]| over v[i..n) folded into m.
   (def- max-abs-loop ((v f64-vec) (i i64) (n i64) (m f64)) -> f64
     (if (fx>= i n)
       m
       (let ((a (dsp-fabs (f64-vec-ref v i))))
         (max-abs-loop v (fx+ i 1) n (if (f64> a m) a m)))))
-
   ;; Folds |v[o + i]| into the partial maxima p[i] for i in [0, b): an elementwise store loop, so the
   ;; vectorizer widens it where the serial scalar reduction in max-abs-loop cannot widen at all.
   (def- max-abs-block ((p !f64-vec) (v &f64-vec) (o i64) (i i64) (b i64)) -> !f64-vec
@@ -141,13 +114,11 @@
       p
       (let ((a (dsp-fabs (f64-vec-ref v (fx+ o i)))) (m (f64-vec-ref p i)))
         (max-abs-block (f64-vec-set p i (if (f64> a m) a m)) v o (fx+ i 1) b))))
-
   ;; Folds v[o..hi) block by block into the partial maxima p, the last block possibly short.
   (def- max-abs-blocks ((p !f64-vec) (v &f64-vec) (o i64) (hi i64) (b i64)) -> !f64-vec
     (if (fx>= o hi)
       p
       (max-abs-blocks (max-abs-block p v o 0 (if (fx< (fx- hi o) b) (fx- hi o) b)) v (fx+ o b) hi b)))
-
   ;; Largest |v[i]| over v[lo..hi) clamped to v (0.0 for an empty range, NaN lanes ignored, -0.0 lanes
   ;; give 0.0). Long ranges run through 256 partial maxima: a maximum has no rounding and no order, and
   ;; a NaN loses every comparison it enters, so the blocked fold returns exactly max-abs-loop's value.
@@ -158,27 +129,22 @@
       (if (fx<= (fx- z a) 256)
         (max-abs-loop v a z 0.0)
         (max-abs-loop (max-abs-blocks (f64-vec-make 256 0.0) v a z 256) 0 256 0.0))))
-
   ;; Largest absolute lane of v (0.0 for an empty vector, NaN lanes ignored).
   (def dsp-max-abs ((v f64-vec)) -> f64
     (dsp-range-max-abs v 0 (f64-vec-len v)))
-
   ;; floor(x) for |x| < 2^52 (larger or non-finite values are already integral or unchanged).
   (def dsp-floor ((x f64)) -> f64
     (if (or (not (dsp-finite-p x)) (not (f64< (dsp-fabs x) 4503599627370496.0)))
       x
       (let ((tv (f64 (f64->int x))))
         (if (f64> tv x) (f64- tv 1.0) tv))))
-
   ;; tan(x) as sin(x)/cos(x) from the pure software libm (<= 2 ulp each for |x| <= 2^20).
   (def dsp-tan ((x f64)) -> f64
     (f64/ (mp/sin x) (mp/cos x)))
-
   ;; ln(m) for m in [sqrt(0.5), sqrt(2)]: atanh series 2s (1 + s^2/3 + ... + s^22/23) with s = (m - 1)/(m + 1).
   (def- ln-mant ((m f64)) -> f64
     (let* ((s (f64/ (f64- m 1.0) (f64+ m 1.0))) (z (f64* s s)) (p (f64+ 0.3333333333333333 (f64* z (f64+ 0.2 (f64* z (f64+ 0.14285714285714285 (f64* z (f64+ 0.1111111111111111 (f64* z (f64+ 0.09090909090909091 (f64* z (f64+ 0.07692307692307693 (f64* z (f64+ 0.06666666666666667 (f64* z (f64+ 0.058823529411764705 (f64* z (f64+ 0.05263157894736842 (f64* z (f64+ 0.047619047619047616 (f64* z 0.043478260869565216))))))))))))))))))))))
       (f64+ (f64* 2.0 s) (f64* (f64* 2.0 s) (f64* z p)))))
-
   ;; ln(x 2^e0) for positive finite normal x: the exponent bits give the same (mantissa, exponent) the
   ;; exact power-of-two steps reached -- x in [1, 2) times 2^E stays put for E >= 0 and halves for E < 0,
   ;; because scaling stopped at the first entry into [0.5, 2) -- then m lands in [sqrt(0.5), sqrt(2)] and
@@ -194,7 +160,6 @@
            (m (cond (hi (f64* xd1 0.5)) (lo (f64* xd1 2.0)) (t xd1)))
            (e (f64 (cond (hi (fx+ ed1 1)) (lo (fx- ed1 1)) (t ed1)))))
       (f64+ (f64* e 0.6931471803691238) (f64+ (ln-mant m) (f64* e 1.9082149292705877e-10)))))
-
   ;; Natural logarithm within about 1 ulp of the double-double ml.math_pure log, without its allocations (several
   ;; times faster for per-sample dB conversions): NaN for NaN or x < 0, -inf at 0, +inf at +inf.
   (def dsp-ln ((x f64)) -> f64
@@ -205,26 +170,21 @@
       ((not (dsp-finite-p x)) x)
       ((f64< x 2.2250738585072014e-308) (ln-normal (f64* x 18014398509481984.0) -54))
       (t (ln-normal x 0))))
-
   ;; log10(x): -inf at 0, NaN below 0.
   (def dsp-log10 ((x f64)) -> f64
     (f64* (dsp-ln x) 0.4342944819032518))
-
   ;; 10^x via the pure pow (<= 4 ulp).
   (def dsp-pow10 ((x f64)) -> f64
     (mp/pow 10.0 x))
-
   ;; Linear amplitude of a level in decibels: 10^(db/20).
   (def dsp-db-to-amp ((db f64)) -> f64
     (dsp-pow10 (f64/ db 20.0)))
-
   ;; Level in decibels of a linear amplitude: 20*log10(a), -inf for a <= 0, NaN for NaN.
   (def dsp-amp-to-db ((a f64)) -> f64
     (cond
       ((not (f64= a a)) a)
       ((f64> a 0.0) (f64* 20.0 (dsp-log10 a)))
       (t (f64- 0.0 (dsp-inf)))))
-
   ;; Normalized sinc sin(pi x)/(pi x) with sinc(0) = 1, evaluated like numpy.sinc.
   (def dsp-sinc ((x f64)) -> f64
     (cond
@@ -232,11 +192,9 @@
       ((not (dsp-finite-p x)) (f64/ 0.0 0.0))
       ((or (f64> x 5.0e307) (f64< x -5.0e307)) 0.0)
       (t (let ((y (f64* (dsp-pi) x))) (f64/ (mp/sin y) y)))))
-
   ;; ---------------------------------------------------------------------------
   ;; Modified Bessel I0 (exact power series, Hankel asymptotics beyond 700)
   ;; ---------------------------------------------------------------------------
-
   ;; Sums the all-positive series sum_k (x^2/4)^k / (k!)^2 until a term drops below 1e-17 of the sum.
   (def- i0-series ((q f64) (k i64) (term f64) (sum f64)) -> f64
     (if (or (fx> k 4000) (and (fx> k 1) (f64< term (f64* 1.0e-17 sum))))
@@ -244,7 +202,6 @@
       (let* ((fk (f64 k))
              (nt (f64* term (f64/ q (f64* fk fk)))))
         (i0-series q (fx+ k 1) nt (f64+ sum nt)))))
-
   ;; Hankel expansion of sqrt(2 pi x) e^-x I0(x) for x > 700, stopping at the smallest term.
   (def- i0-asymp ((inv8x f64) (k i64) (term f64) (sum f64)) -> f64
     (if (fx> k 30)
@@ -254,7 +211,6 @@
         (if (or (f64> nt term) (f64< nt (f64* 1.0e-18 sum)))
           sum
           (i0-asymp inv8x (fx+ k 1) nt (f64+ sum nt))))))
-
   ;; Exponentially scaled e^-|x| I0(x): finite for every finite x, NaN for NaN, 0 for infinities.
   (def dsp-bessel-i0e ((x f64)) -> f64
     (let ((ax (dsp-fabs x)))
@@ -263,7 +219,6 @@
         ((not (dsp-finite-p ax)) 0.0)
         ((not (f64> ax 700.0)) (f64* (i0-series (f64* 0.25 (f64* ax ax)) 1 1.0 1.0) (mp/exp (f64- 0.0 ax))))
         (t (f64/ (i0-asymp (f64/ 0.125 ax) 1 1.0 1.0) (f64* (f64sqrt (dsp-two-pi)) (f64sqrt ax)))))))
-
   ;; I0(x) from the exact series for |x| <= 700, e^|x| * i0e(|x|) up to its overflow at |x| ~ 713.99 (then +inf).
   (def dsp-bessel-i0 ((x f64)) -> f64
     (let ((ax (dsp-fabs x)))
@@ -272,7 +227,6 @@
         ((not (f64> ax 700.0)) (i0-series (f64* 0.25 (f64* ax ax)) 1 1.0 1.0))
         ((f64> ax 714.0) (dsp-inf))
         (t (let ((h (mp/exp (f64* 0.5 ax)))) (f64* h (f64* h (dsp-bessel-i0e ax))))))))
-
   ;; Kaiser window shape parameter for a stopband attenuation of a dB (scipy.signal.kaiser_beta; NaN for NaN).
   (def dsp-kaiser-beta ((a f64)) -> f64
     (cond
@@ -281,15 +235,12 @@
       ((f64> a 21.0)
        (let ((d (f64- a 21.0))) (f64+ (f64* 0.5842 (mp/pow d 0.4)) (f64* 0.07886 d))))
       (t 0.0)))
-
   ;; Stopband attenuation in dB of a Kaiser FIR with numtaps taps and transition width (relative to Nyquist).
   (def dsp-kaiser-atten ((numtaps i64) (width f64)) -> f64
     (f64+ (f64* (f64* (f64* 2.285 (f64 (fx- numtaps 1))) (dsp-pi)) width) 7.95))
-
   ;; ---------------------------------------------------------------------------
   ;; Validation ("" when acceptable, else a "dsp: ..." message)
   ;; ---------------------------------------------------------------------------
-
   ;; Checks that x is non-empty, within the sample limit and free of NaN and infinities.
   (def dsp-check-signal ((x f64-vec) (lim DspLimits)) -> str
     (let ((n (f64-vec-len x)))
@@ -298,7 +249,6 @@
         ((fx> n (dsp-cap-samples lim)) "dsp: signal length exceeds limit")
         ((not (dsp-all-finite-p x)) "dsp: signal contains NaN or Inf")
         (t ""))))
-
   ;; Checks a sample rate: finite, positive and at most 1e9 Hz.
   (def dsp-check-rate ((fs f64)) -> str
     (cond
@@ -306,7 +256,6 @@
       ((not (f64> fs 0.0)) "dsp: sample rate must be positive")
       ((f64> fs 1.0e9) "dsp: sample rate exceeds 1e9 Hz")
       (t "")))
-
   ;; Checks a frequency strictly inside (0, fs/2) for an already validated rate fs.
   (def dsp-check-band ((f f64) (fs f64)) -> str
     (cond
@@ -314,7 +263,6 @@
       ((not (f64> f 0.0)) "dsp: frequency must be positive")
       ((not (f64< f (f64* 0.5 fs))) "dsp: frequency must be below Nyquist (fs/2)")
       (t "")))
-
   ;; a*b when both are non-negative and the product stays <= cap, else -1 (overflow-safe).
   (def dsp-mul-cap ((a i64) (b i64) (cap i64)) -> i64
     (cond
@@ -322,29 +270,23 @@
       ((or (fx= a 0) (fx= b 0)) 0)
       ((fx> a (fx/ cap b)) -1)
       (t (fx* a b))))
-
   ;; Checks that a*b multiply-adds fit the work budget of lim.
   (def dsp-check-work ((a i64) (b i64) (lim DspLimits)) -> str
     (if (fx< (dsp-mul-cap a b (dsp-cap-work lim)) 0) "dsp: work exceeds limit" ""))
-
   ;; ---------------------------------------------------------------------------
   ;; Vector helpers
   ;; ---------------------------------------------------------------------------
-
   ;; A fresh zero vector of max(n, 0) lanes.
   (def dsp-zeros ((n i64)) -> !f64-vec
     (f64-vec-make (cond ((fx< n 0) 0) ((fx> n (dsp-max-lanes)) (dsp-max-lanes)) (t n)) 0.0))
-
   ;; A fresh exact copy of v (one AVX2 pass; multiplying by 1.0 is exact).
   (def dsp-copy ((v f64-vec)) -> !f64-vec
     (f64-vec-scale v 1.0))
-
   ;; Copies lanes [i, count) of src[so..] into dst[d0..] in place (dst param-0 __pwf, single-latch AVX2).
   (def- copy-loop ((dst !f64-vec) (src f64-vec) (so i64) (d0 i64) (i i64) (count i64)) -> !f64-vec
     (if (fx>= i count)
       dst
       (copy-loop (f64-vec-set dst (fx+ d0 i) (f64-vec-ref src (fx+ so i))) src so d0 (fx+ i 1) count)))
-
   ;; Copies lanes [i, count) of src[so..] into dst[d0..] in place; a range reaching outside either vector copies
   ;; nothing and returns dst unchanged.
   (def dsp-copy-into ((src f64-vec) (so i64) (dst !f64-vec) (d0 i64) (i i64) (count i64)) -> !f64-vec
@@ -352,7 +294,6 @@
             (fx> count (fx- (f64-vec-len src) so)) (fx> count (fx- (f64-vec-len dst) d0)))
       dst
       (copy-loop dst src so d0 i count)))
-
   ;; A fresh vector holding the part of src[off .. off+count) inside src (empty when none); overflow-safe for all 61-bit i64.
   (def dsp-copy-range ((src f64-vec) (off i64) (count i64)) -> !f64-vec
     (let ((n (f64-vec-len src)))
@@ -368,29 +309,23 @@
          (let* ((rem (fx- n off))
                 (cnt (if (fx> count rem) rem count)))
            (copy-loop (f64-vec-make cnt 0.0) src off 0 0 cnt))))))
-
   ;; Writes src reversed into dst.
   (def- reverse-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n)
       dst
       (reverse-loop src (f64-vec-set dst i (f64-vec-ref src (fx- (fx- n 1) i))) (fx+ i 1) n)))
-
   ;; A fresh reversed copy of v.
   (def dsp-reverse ((v f64-vec)) -> !f64-vec
     (let ((n (f64-vec-len v)))
       (reverse-loop v (f64-vec-make n 0.0) 0 n)))
-
   ;; Sum of squares of v via one AVX2 dot product.
   (def dsp-sum-sq ((v f64-vec)) -> f64
     (f64-vec-dot v v))
-
   ;; Euclid's loop on non-negative operands.
   (def- gcd-loop ((a i64) (b i64)) -> i64
     (if (fx= b 0) a (gcd-loop b (fxmod a b))))
-
   ;; Non-negative magnitude of a 61-bit fixnum except MIN_FIXNUM (-2^60), which is handled separately by dsp-gcd.
   (def- min-fx () -> i64 -1152921504606846976)
-
   ;; Greatest common divisor, always non-negative (gcd(0, 0) = 0; signs are ignored; MIN_FIXNUM handled without overflow).
   (def dsp-gcd ((a i64) (b i64)) -> i64
     (let ((mn (min-fx)))
@@ -410,7 +345,6 @@
                      (r (fxmod b na)))
                 (gcd-loop na (if (fx< r 0) (fx- 0 r) r))))))
         (t (gcd-loop (if (fx< a 0) (fx- 0 a) a) (if (fx< b 0) (fx- 0 b) b))))))
-
   ;; Scale search: halves or doubles s until pk * s lies in [0.5, 2), staying within [2^-1000, 2^1000].
   (def- pow2-loop ((pk f64) (s f64) (it i64)) -> f64
     (cond
@@ -418,17 +352,14 @@
       ((not (f64< (f64* pk s) 2.0)) (pow2-loop pk (f64* s 0.5) (fx+ it 1)))
       ((f64< (f64* pk s) 0.5) (pow2-loop pk (f64* s 2.0) (fx+ it 1)))
       (t s)))
-
   ;; A power of two s putting a finite positive peak pk into [0.5, 2) (1.0 for zero or non-finite pk; deep
   ;; subnormals stop at 2^1000). Scaling by s is exact, so peak-normalized sums neither overflow nor underflow and
   ;; are bit-identical to the unscaled ones whenever pk is already in [0.5, 2).
   (def dsp-pow2-norm ((pk f64)) -> f64
     (if (and (dsp-finite-p pk) (f64> pk 0.0)) (pow2-loop pk 1.0 0) 1.0))
-
   ;; ---------------------------------------------------------------------------
   ;; Shared 4-store constant-stride 8-wide %zmm Radix-4 & slab-cmul kernels
   ;; ---------------------------------------------------------------------------
-
   ;; Defines a 4-store constant-stride 8-wide %zmm Radix-4 real combine (snc in {128, 512, 2048, 8192}).
   (defmacro def-ab-r4-re4 (nm snc)
     `(def- ,nm ((dst !f64-vec) (src &f64-vec) (ab &f64-vec) (p0 i64) (d0 i64) (sgn f64) (c i64) (lim i64)) -> !f64-vec
@@ -441,7 +372,6 @@
                 ((t0 !f64-vec) (f64-vec-set (f64-vec-set dst dc (f64+ a b)) (fx+ dc ,(* 2 snc)) (f64- a b))))
            (,nm (f64-vec-set (f64-vec-set t0 (fx+ dc ,snc) (f64+ u v)) (fx+ dc ,(* 3 snc)) (f64- u v))
                 src ab p0 d0 sgn (fx+ c 1) lim)))))
-
   ;; Defines a 4-store constant-stride 8-wide %zmm Radix-4 imag combine (snc in {128, 512, 2048, 8192}).
   (defmacro def-ab-r4-im4 (nm snc)
     `(def- ,nm ((dst !f64-vec) (src &f64-vec) (ab &f64-vec) (p0 i64) (d0 i64) (sgn f64) (c i64) (lim i64)) -> !f64-vec
@@ -454,49 +384,42 @@
                 ((t0 !f64-vec) (f64-vec-set (f64-vec-set dst dc (f64+ a b)) (fx+ dc ,(* 2 snc)) (f64- a b))))
            (,nm (f64-vec-set (f64-vec-set t0 (fx+ dc ,snc) (f64- u v)) (fx+ dc ,(* 3 snc)) (f64+ u v))
                 src ab p0 d0 sgn (fx+ c 1) lim)))))
-
   (def-ab-r4-re4 ab-r4-re4-512 512)
   (def-ab-r4-re4 ab-r4-re4-2048 2048)
   (def-ab-r4-re4 ab-r4-re4-8192 8192)
   (def-ab-r4-im4 ab-r4-im4-512 512)
   (def-ab-r4-im4 ab-r4-im4-2048 2048)
   (def-ab-r4-im4 ab-r4-im4-8192 8192)
-
   ;; 2-store fallback Radix-4 combines for non-standard snc.
   (def- ab-r4-02 ((dst !f64-vec) (src &f64-vec) (ab &f64-vec) (p0 i64) (d0 i64) (d2 i64) (c i64) (lim i64)) -> !f64-vec
     (if (fx>= c lim) dst
       (let* ((a (f64+ (f64-vec-ref src (fx+ p0 c)) (f64-vec-ref ab (fx+ c 1032))))
              (b (f64+ (f64-vec-ref ab c) (f64-vec-ref ab (fx+ c 2064)))))
         (ab-r4-02 (f64-vec-set (f64-vec-set dst (fx+ d0 c) (f64+ a b)) (fx+ d2 c) (f64- a b)) src ab p0 d0 d2 (fx+ c 1) lim))))
-
   ;; 2-store fallback Radix-4 real odd combine.
   (def- ab-r4-re13 ((dst !f64-vec) (src &f64-vec) (ab &f64-vec) (p0 i64) (d1 i64) (d3 i64) (c i64) (lim i64)) -> !f64-vec
     (if (fx>= c lim) dst
       (let* ((u (f64- (f64-vec-ref src (fx+ p0 c)) (f64-vec-ref ab (fx+ c 1032))))
              (v (f64- (f64-vec-ref ab (fx+ c 516)) (f64-vec-ref ab (fx+ c 2580)))))
         (ab-r4-re13 (f64-vec-set (f64-vec-set dst (fx+ d1 c) (f64+ u v)) (fx+ d3 c) (f64- u v)) src ab p0 d1 d3 (fx+ c 1) lim))))
-
   ;; 2-store fallback Radix-4 imag odd combine.
   (def- ab-r4-im13 ((dst !f64-vec) (src &f64-vec) (ab &f64-vec) (p0 i64) (d1 i64) (d3 i64) (c i64) (lim i64)) -> !f64-vec
     (if (fx>= c lim) dst
       (let* ((u (f64- (f64-vec-ref src (fx+ p0 c)) (f64-vec-ref ab (fx+ c 1548))))
              (v (f64- (f64-vec-ref ab c) (f64-vec-ref ab (fx+ c 2064)))))
         (ab-r4-im13 (f64-vec-set (f64-vec-set dst (fx+ d1 c) (f64- u v)) (fx+ d3 c) (f64+ u v)) src ab p0 d1 d3 (fx+ c 1) lim))))
-
   ;; 2-store fallback twiddle-free Radix-4 even/odd combines for qs=8192.
   (def- tf-r4-8k-02 ((dst !f64-vec) (sa &f64-vec) (o0 i64) (o2 i64) (c i64) (lim i64)) -> !f64-vec
     (if (fx>= c lim) dst
       (let* ((a (f64+ (f64-vec-ref sa c) (f64-vec-ref sa (fx+ c 16384))))
              (b (f64+ (f64-vec-ref sa (fx+ c 8192)) (f64-vec-ref sa (fx+ c 24576)))))
         (tf-r4-8k-02 (f64-vec-set (f64-vec-set dst (fx+ c o0) (f64+ a b)) (fx+ c o2) (f64- a b)) sa o0 o2 (fx+ c 1) lim))))
-
   ;; 2-store fallback twiddle-free Radix-4 odd combine for qs=8192, other snc.
   (def- tf-r4-8k-13 ((dst !f64-vec) (sa &f64-vec) (sb &f64-vec) (o1 i64) (o3 i64) (c i64) (lim i64)) -> !f64-vec
     (if (fx>= c lim) dst
       (let* ((u (f64- (f64-vec-ref sa c) (f64-vec-ref sa (fx+ c 16384))))
              (v (f64- (f64-vec-ref sb (fx+ c 8192)) (f64-vec-ref sb (fx+ c 24576)))))
         (tf-r4-8k-13 (f64-vec-set (f64-vec-set dst (fx+ c o1) (f64+ u v)) (fx+ c o3) (f64- u v)) sa sb o1 o3 (fx+ c 1) lim))))
-
   ;; General twiddle-free 1-store Radix-4 combines for arbitrary qs.
   (defmacro def-tf-r4 (nm cross op1 op2 op3)
     (let ((ps (if cross '((dst !f64-vec) (sa &f64-vec) (sb &f64-vec) (p0 i64) (qs i64) (doff i64) (c i64) (nc i64))
@@ -508,12 +431,10 @@
            (let* ((k0 (fx+ p0 c)) (k1 (fx+ k0 qs)) (k2 (fx+ k1 qs)) (k3 (fx+ k2 qs))
                   (v (,op2 (,op1 (f64-vec-ref sa k0) (f64-vec-ref sa k2)) (,op3 (f64-vec-ref ,sb k1) (f64-vec-ref ,sb k3)))))
              (,nm (f64-vec-set dst (fx+ doff c) v) ,@tl))))))
-
   (def-tf-r4 tf-r4-ppp nil f64+ f64+ f64+)
   (def-tf-r4 tf-r4-pmp nil f64+ f64- f64+)
   (def-tf-r4 tf-r4-mpm t f64- f64- f64-)
   (def-tf-r4 tf-r4-mpp t f64- f64+ f64-)
-
   ;; Twiddle-free Radix-4 real combine for j = 0.
   (def dsp-ola4s-j0-re ((dre !f64-vec) (sre &f64-vec) (sim &f64-vec) (p0 i64) (qs i64)
                         (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
@@ -526,7 +447,6 @@
                ((dr2 !f64-vec) (if inv (tf-r4-mpm dr1 sre sim p0 qs d1 0 nc) (tf-r4-mpp dr1 sre sim p0 qs d1 0 nc)))
                ((dr3 !f64-vec) (tf-r4-pmp dr2 sre p0 qs d2 0 nc)))
           (if inv (tf-r4-mpp dr3 sre sim p0 qs d3 0 nc) (tf-r4-mpm dr3 sre sim p0 qs d3 0 nc))))))
-
   ;; Twiddle-free Radix-4 imag combine for j = 0.
   (def dsp-ola4s-j0-im ((dim !f64-vec) (sre &f64-vec) (sim &f64-vec) (p0 i64) (qs i64)
                         (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
@@ -539,7 +459,6 @@
                ((di2 !f64-vec) (if inv (tf-r4-mpp di1 sim sre p0 qs d1 0 nc) (tf-r4-mpm di1 sim sre p0 qs d1 0 nc)))
                ((di3 !f64-vec) (tf-r4-pmp di2 sim p0 qs d2 0 nc)))
           (if inv (tf-r4-mpm di3 sim sre p0 qs d3 0 nc) (tf-r4-mpp di3 sim sre p0 qs d3 0 nc))))))
-
   ;; Twiddled Radix-4 real combine (dispatches 4-store %zmm for snc in {512, 2048, 8192}).
   (def dsp-ola4s-gen-re ((dre !f64-vec) (sre &f64-vec) (ab &f64-vec)
                          (p0 i64) (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
@@ -552,7 +471,6 @@
          (let* ((d1 (fx+ d0 snc)) (d2 (fx+ d0 (fxshl snc 1))) (d3 (fx+ d2 snc))
                 ((r1 !f64-vec) (ab-r4-02 dre sre ab p0 d0 d2 0 nc)))
            (if inv (ab-r4-re13 r1 sre ab p0 d3 d1 0 nc) (ab-r4-re13 r1 sre ab p0 d1 d3 0 nc)))))))
-
   ;; Twiddled Radix-4 imag combine (dispatches 4-store %zmm for snc in {512, 2048, 8192}).
   (def dsp-ola4s-gen-im ((dim !f64-vec) (sim &f64-vec) (ab &f64-vec)
                          (p0 i64) (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
@@ -565,7 +483,6 @@
          (let* ((d1 (fx+ d0 snc)) (d2 (fx+ d0 (fxshl snc 1))) (d3 (fx+ d2 snc))
                 ((i1 !f64-vec) (ab-r4-02 dim sim ab (fx- p0 516) (fx- d0 516) (fx- d2 516) 516 (fx+ 516 nc))))
            (if inv (ab-r4-im13 i1 sim ab p0 d3 d1 0 nc) (ab-r4-im13 i1 sim ab p0 d1 d3 0 nc)))))))
-
   ;; 2-store 8-wide %zmm 1-leg slab twiddle cmul into ab[c, c+516].
   (def- slab-cmul-pair ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (tw f64-vec)
                         (p i64) (sb i64) (c i64) (lim i64)) -> !f64-vec
@@ -575,7 +492,6 @@
         (slab-cmul-pair (f64-vec-set (f64-vec-set ab c (f64- (f64* wr sr) (f64* wi si)))
                                      (fx+ c 516) (f64+ (f64* wi sr) (f64* wr si)))
                         sre sim tw p sb (fx+ c 1) lim))))
-
   ;; Runs all 3 slab twiddle legs into packed ab via 3 zero-spill 8-wide %zmm loops.
   (def dsp-slab-cmul-3legs ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (tw f64-vec)
                             (p0 i64) (qs i64) (sb i64) (sc i64)) -> !f64-vec
@@ -583,7 +499,6 @@
            ((b1 !f64-vec) (slab-cmul-pair ab sre sim tw p1 sb 0 sc))
            ((b2 !f64-vec) (slab-cmul-pair b1 sre sim tw (fx- p2 1032) sb 1032 (fx+ 1032 sc))))
       (slab-cmul-pair b2 sre sim tw (fx- p3 2064) sb 2064 (fx+ 2064 sc))))
-
   ;; 4-store 8-wide %zmm 2-leg scalar-twiddle cmul into ab[0, 516, 1032, 1548].
   (def- ab-cmul-2legs ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (p1 i64) (p2 i64)
                        (w1r f64) (w1i f64) (w2r f64) (w2i f64) (c i64) (lim i64)) -> !f64-vec
@@ -597,7 +512,6 @@
           (f64-vec-set (f64-vec-set t0 (fx+ c 1032) (f64- (f64* w2r sr2) (f64* w2i si2)))
                        (fx+ c 1548) (f64+ (f64* w2i sr2) (f64* w2r si2)))
           sre sim p1 p2 w1r w1i w2r w2i (fx+ c 1) lim))))
-
   ;; 2-store 8-wide %zmm 1-leg scalar-twiddle cmul into ab[2064, 2580].
   (def- ab-cmul-pair ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (p i64) (wr f64) (wi f64) (c i64) (lim i64)) -> !f64-vec
     (if (fx>= c lim) ab
@@ -605,14 +519,12 @@
         (ab-cmul-pair (f64-vec-set (f64-vec-set ab c (f64- (f64* wr sr) (f64* wi si)))
                                    (fx+ c 516) (f64+ (f64* wi sr) (f64* wr si)))
                       sre sim p wr wi (fx+ c 1) lim))))
-
   ;; Runs all 3 scalar-twiddle legs into packed ab (2 %zmm calls instead of 3).
   (def dsp-ab-cmul-3legs ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (p0 i64) (qs i64)
                           (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64) (cnt i64)) -> !f64-vec
     (let* ((p1 (fx+ p0 qs)) (p2 (fx+ p1 qs)) (p3 (fx+ p2 qs))
            ((b1 !f64-vec) (ab-cmul-2legs ab sre sim p1 p2 w1r w1i w2r w2i 0 cnt)))
       (ab-cmul-pair b1 sre sim (fx- p3 2064) w3r w3i 2064 (fx+ 2064 cnt))))
-
   ;; Chooses a balanced pmap-vec strip count in {1} U [4, min(max-strips, 16)] so small/cold calls stay scalar.
   (def dsp-choose-par-strips ((items i64) (work i64) (min-work i64) (min-per-strip i64) (max-strips i64)) -> i64
     (let ((cap-m (if (fx> max-strips 16) 16 max-strips))
@@ -624,7 +536,6 @@
                (k0 (if (fx< by-items cap-m) by-items cap-m))
                (k1 (if (fx< k0 by-work) k0 by-work)))
           (if (fx< k1 4) 1 k1)))))
-
   ;; Concatenates flat f64-vec chunks parts[i..k) sequentially into out starting at offset off.
   (def dsp-gather-f64-chunks ((parts (vec f64-vec)) (i i64) (k i64) (out !f64-vec) (off i64)) -> !f64-vec
     (if (fx>= i k)

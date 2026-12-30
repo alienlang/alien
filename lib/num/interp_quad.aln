@@ -9,7 +9,6 @@
 ;;; 0.5 b - 0.5 a, so intervals near the f64 limit do not overflow. Infinite bounds use QUADPACK's map
 ;;; x = a + (1 - t) / t over t in (0, 1] (dx = dt / t^2), placing infinity at t = 0 where the f64 grid is finest.
 ;;; The integrand is never trusted: a non-finite value ends the run with status 3 instead of raising.
-
 (module num.interp_quad
   (export QuadResult quadresult-p quadresult-value quadresult-abserr quadresult-neval quadresult-nsub quadresult-status
           QuadFn QuadVecFn QuadKulisch quad quad-vec gk15 gk15-vec quad-status-name
@@ -22,18 +21,13 @@
           quad-hdr-resum-val quad-hdr-resum-err
           quad-hdr-ensure-cap quad-hdr-result quad-validate-args
           quad-hdr-eval-child! quad-hdr-set-out! quad-hdr-finish! define-quad-avx)
-
   (import result :as res)
-
   ;; Opaque affine handle wrapping a 75-lane exact base-2^30 Kulisch superaccumulator (or 0-lane inactive sentinel).
   (newtype QuadKulisch !i64-vec)
-
   ;; Scalar integrand.
   (type QuadFn (fn (f64) f64))
-
   ;; Vectorized batch integrand: evaluates f at every lane of xs, returning a same-length f64-vec of values.
   (type QuadVecFn (fn (f64-vec) f64-vec))
-
   ;; Quadrature outcome: estimate, error estimate, integrand calls, subintervals and status (0 converged,
   ;; 1 subinterval cap reached, 2 bisection stalled at roundoff level, 3 non-finite integrand value).
   (struct QuadResult
@@ -42,7 +36,6 @@
     (neval i64)
     (nsub i64)
     (status i64))
-
   ;; Human-readable name of a QuadResult status code.
   (def quad-status-name ((status i64)) -> str
     (cond
@@ -51,20 +44,15 @@
       ((fx= status 2) "roundoff limits further bisection")
       ((fx= status 3) "integrand returned a non-finite value")
       (t "unknown")))
-
   ;; Returns t iff x is neither NaN nor an infinity (inlined to avoid boxing).
   (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
-
   ;; Clamps sample coordinate x strictly into [lo, hi] (lo <= hi) so subnormal rounding never evaluates outside [a, b].
   (defmacro clamp-ab (lo hi x)
     `(let ((x# ,x)) (if (f64< x# ,lo) ,lo (if (f64> x# ,hi) ,hi x#))))
-
   ;; Branchless magnitude via vmaxsd for already-unboxed f64 expressions (preserves NaN and maps -0.0 to +0.0).
   (defmacro absf-u (x) `(let* ((v# ,x) (n# (f64- 0.0 v#))) (if (f64> v# n#) v# n#)))
-
   ;; Branchless magnitude via vmaxsd (preserves NaN; (f64+ x 0.0) ensures unboxed f64 even across cold helper calls).
   (defmacro absf-m (x) `(let* ((v# (f64+ ,x 0.0)) (n# (f64- 0.0 v#))) (if (f64> v# n#) v# n#)))
-
   ;; QUADPACK error estimate from Kronrod/Gauss difference err0, resasc and resabs (inlined, zero boxing).
   (defmacro qk-err-m (err0 resasc resabs)
     `(let* ((e0# ,err0) (ra# ,resasc) (rb# ,resabs)
@@ -74,11 +62,9 @@
                    e0#))
             (fl# (f64* (f64* 50.0 2.220446049250313e-16) rb#)))
        (if (and (f64> rb# (f64/ 2.2250738585072014e-308 (f64* 50.0 2.220446049250313e-16))) (f64> fl# e1#)) fl# e1#)))
-
   ;; Weighted |f - mean| of one node pair (inlined, branchless, zero boxing).
   (defmacro dev2-m (mag w f1 f2 mean)
     `(let ((m# ,mean)) (f64* ,w (f64+ (,mag (f64- ,f1 m#)) (,mag (f64- ,f2 m#))))))
-
   ;; Reduces unboxed samples into a heap record using balanced sums. The packed path skips the deviation
   ;; reduction when the scaled Gauss-Kronrod difference is zero and reuses its input on the safe fallback.
   (defmacro gk15-finish! (mag packed fallback h dst a b hw dh fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)
@@ -125,7 +111,6 @@
          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,h k# ,a) (fx+ k# 1) ,b) (fx+ k# 2) v#) (fx+ k# 3) e#)
          (mv-let (v# e#) ,fallback
            (hset ,h ,dst ,a ,b v# e#)))))
-
   ;; Inline 15-point GK15 reduction from ys[off..off+14] directly into h[dst] (hoists pwf in enclosing loop).
   (defmacro gk15-from-ys-inline! (ys off a b h dst)
     `(let* ((hw# (f64- (f64* 0.5 ,b) (f64* 0.5 ,a))) (dh# (absf-m hw#))
@@ -138,7 +123,6 @@
             (a5# (f64-vec-ref ,ys (fx+ ,off 11))) (b5# (f64-vec-ref ,ys (fx+ ,off 12)))
             (a6# (f64-vec-ref ,ys (fx+ ,off 13))) (b6# (f64-vec-ref ,ys (fx+ ,off 14))))
        (gk15-finish! absf-u t (gk15-panel-safe-impl ,ys ,off ,a ,b "") ,h ,dst ,a ,b hw# dh# fc# a0# b0# a1# b1# a2# b2# a3# b3# a4# b4# a5# b5# a6# b6#)))
-
   ;; Cold subnormal-safe 15-point scalar panel evaluator clamping every node strictly into [lo, hi].
   (def- gk15-into-sub! ((f QuadFn) (a f64) (b f64) (lo f64) (hi f64) (c f64) (hw f64) (h !f64-vec) (dst i64)) -> !f64-vec
     (let* ((u0 (f64* hw 0.991455371120812639206854697526329)) (u1 (f64* hw 0.949107912342758524526189684047851))
@@ -156,7 +140,6 @@
                        (f (clamp-ab lo hi (f64- c u6))) (f (clamp-ab lo hi (f64+ c u6)))))))
       (mv-let (v e) (gk15-panel-safe-impl ys 0 a b "")
         (hset h dst a b v e))))
-
   ;; One 15-point Gauss-Kronrod panel on [a, b], writing (a, b, value, error) directly into heap record `dst`
   ;; (zero Seg allocation, zero (values f64 f64) boxing, all arithmetic unboxed; clamps subnormal samples into [a, b]).
   (def- gk15-into! ((f QuadFn) (a f64) (b f64) (h !f64-vec) (dst i64)) -> !f64-vec
@@ -175,35 +158,29 @@
           (gk15-finish! absf-m nil
             (gk15-panel-safe-impl (f64-vec-from-list (list fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)) 0 a b "")
             h dst a b hw dh fc a0 b0 a1 b1 a2 b2 a3 b3 a4 b4 a5 b5 a6 b6)))))
-
   ;; @opt-hot Pure single-store affine loop writing 15 abscissas c + hw * sgn_xgk[k] into xs[off + k] (auto-vectorizes to AVX2!).
   (def- fill-xs-avx! ((qtol &f64-vec) (c f64) (hw f64) (xs !f64-vec) (off i64) (k i64)) -> !f64-vec
     (if (fx>= k 15) xs
       (fill-xs-avx! qtol c hw (f64-vec-set xs (fx+ off k) (f64+ c (f64* hw (f64-vec-ref qtol (fx+ k 3))))) off (fx+ k 1))))
-
   ;; Cold subnormal-safe abscissa writer clamping each sample c + hw * sgn_xgk[k] strictly into [lo, hi].
   (def- fill-xs-clamp! ((qtol &f64-vec) (lo f64) (hi f64) (c f64) (hw f64) (xs !f64-vec) (off i64) (k i64)) -> !f64-vec
     (if (fx>= k 15) xs
       (let ((x0 (f64+ c (f64* hw (f64-vec-ref qtol (fx+ k 3))))))
         (fill-xs-clamp! qtol lo hi c hw (f64-vec-set xs (fx+ off k) (clamp-ab lo hi x0)) off (fx+ k 1)))))
-
   ;; Writes 15 abscissas for [a, b] into xs[off..off+14], using pure AVX2 on normal intervals and [lo, hi] clamping on subnormals.
   (def- fill-xs! ((qtol &f64-vec) (a f64) (b f64) (c f64) (hw f64) (xs !f64-vec) (off i64)) -> !f64-vec
     (if (f64< (absf-m hw) 1.0e-300)
       (fill-xs-clamp! qtol (if (f64< b a) b a) (if (f64< b a) a b) c hw xs off 0)
       (fill-xs-avx! qtol c hw xs off 0)))
-
   ;; Evaluates a 15-point GK15 panel from ys[off..off+14] into heap record dst.
   (def- gk15-from-ys-at! ((ys &f64-vec) (off i64) (a f64) (b f64) (h !f64-vec) (dst i64)) -> !f64-vec
     (if (fx< (f64-vec-len ys) (fx+ off 15))
       (hset h dst a b (f64/ 0.0 0.0) (f64/ 0.0 0.0))
       (gk15-from-ys-inline! ys off a b h dst)))
-
   ;; One 15-point Gauss-Kronrod panel on [a, b]: (value . QUADPACK error estimate); NaN when f is not finite.
   (def gk15 ((f QuadFn) (a f64) (b f64)) -> (pair f64 f64)
     (let (((tmp !f64-vec) (gk15-into! f a b (f64-vec-make 4 0.0) 0)))
       (cons (f64-vec-ref tmp 2) (f64-vec-ref tmp 3))))
-
   ;; One vectorized 15-point Gauss-Kronrod panel on [a, b]: (value . QUADPACK error estimate); NaN on non-finite/wrong len.
   (def gk15-vec ((f QuadVecFn) (a f64) (b f64)) -> (pair f64 f64)
     (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (hw (f64- (f64* 0.5 b) (f64* 0.5 a)))
@@ -214,30 +191,25 @@
                              (gk15-from-ys-at! ys 0 a b (f64-vec-make 4 0.0) 0)
                              (hset (f64-vec-make 4 0.0) 0 a b (f64/ 0.0 0.0) (f64/ 0.0 0.0)))))
       (cons (f64-vec-ref tmp 2) (f64-vec-ref tmp 3))))
-
   ;; Writes subinterval record i (bounds, value, error) into the flat heap (4 lanes per record).
   (def- hset ((h !f64-vec) (i i64) (a f64) (b f64) (v f64) (e f64)) -> !f64-vec
     (let ((k (fxshl i 2)))
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h k a) (fx+ k 1) b) (fx+ k 2) v) (fx+ k 3) e)))
-
   ;; Shared non-acyclic, ret-sroa-opaque error Result builder for num.interp_quad.
   (def- (iq-err a) ((msg str)) -> (res/Result a str)
     (cond
       ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
       ((fx< (len msg) -1) (iq-err msg))
       (t (res/Err msg))))
-
   ;; Swaps 4 consecutive lanes at ki+k and kj+k in place (self-recursive so sift loops keep one shared copy).
   (def- hdr-swap-loop ((h !f64-vec) (ki i64) (kj i64) (k i64)) -> !f64-vec
     (if (fx>= k 4)
       h
       (let ((a (f64-vec-ref h (fx+ ki k))) (b (f64-vec-ref h (fx+ kj k))))
         (hdr-swap-loop (f64-vec-set (f64-vec-set h (fx+ ki k) b) (fx+ kj k) a) ki kj (fx+ k 1)))))
-
   ;; Swaps heap records i and j in place.
   (def- hswap ((h !f64-vec) (i i64) (j i64)) -> !f64-vec
     (hdr-swap-loop h (fxshl i 2) (fxshl j 2) 0))
-
   ;; Restores the max-error heap order upward from record i.
   (def- sift-up ((h !f64-vec) (i i64)) -> !f64-vec
     (if (fx<= i 0)
@@ -246,7 +218,6 @@
         (if (f64< (f64-vec-ref h (fx+ (fxshl pa 2) 3)) (f64-vec-ref h (fx+ (fxshl i 2) 3)))
           (sift-up (hswap h i pa) pa)
           h))))
-
   ;; Restores the max-error heap order downward from record i among n records.
   (def- sift-down ((h !f64-vec) (i i64) (n i64)) -> !f64-vec
     (let* ((l (fx+ (fxshl i 1) 1))
@@ -255,11 +226,9 @@
       (if (and (fx< c n) (f64> (f64-vec-ref h (fx+ (fxshl c 2) 3)) (f64-vec-ref h (fx+ (fxshl i 2) 3))))
         (sift-down (hswap h i c) c n)
         h)))
-
   ;; Copies lanes [i, end) from src into dst uniquely.
   (def- hcopy! ((dst !f64-vec) (src &f64-vec) (i i64) (end i64)) -> !f64-vec
     (if (fx>= i end) dst (hcopy! (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) end)))
-
   ;; Ensures the heap has room for index n (doubling capacity up to limit + 1 on demand so smooth integrands never
   ;; allocate a large heap).
   (def- ensure-cap ((h !f64-vec) (n i64) (limit i64)) -> !f64-vec
@@ -267,14 +236,12 @@
       (if (fx< n cap) h
         (let* ((lim1 (fx+ limit 1)) (c2 (fxshl cap 1)) (ncap (if (fx< c2 lim1) c2 lim1)))
           (hcopy! (f64-vec-make (fxshl ncap 2) 0.0) h 0 (fxshl n 2))))))
-
   ;; Ensures the parallel subtree-sum vector st (2 lanes per heap node: [sub_val, sub_err]) has room for index n.
   (def- ensure-st-cap ((st !f64-vec) (n i64) (limit i64)) -> !f64-vec
     (let ((cap (fxshr (f64-vec-len st) 1)))
       (if (fx< n cap) st
         (let* ((lim1 (fx+ limit 1)) (c2 (fxshl cap 1)) (ncap (if (fx< c2 lim1) c2 lim1)))
           (hcopy! (f64-vec-make (fxshl ncap 1) 0.0) st 0 (fxshl n 1))))))
-
   ;; Read-only O(log n) walk returning the final node index where `key` lands under max-error sift-down from i.
   (def- sift-down-stop ((h &f64-vec) (base i64) (i i64) (n i64) (key f64)) -> i64
     (let* ((l (fx+ (fxshl i 1) 1))
@@ -286,10 +253,8 @@
       (if (and (fx< c n) (f64> (f64-vec-ref h (fx+ base (fx+ (fxshl c 2) 3))) key))
         (sift-down-stop h base c n key)
         i)))
-
   ;; Narrows a non-negative < 2^60 u64 bitfield to strict i64 (inlined; always fixnum for IEEE 754 exp/mantissa fields).
   (defmacro u64->fx (v) `(let ((x# ,v)) (if (fixnump x#) x# 0)))
-
   ;; Adds `sgn * v * 2^sh-extra` (sgn in {-1, 1}, sh-extra in {0, 16}) into a 75-lane base-2^30 Kulisch superaccumulator.
   ;; Limbs 0..70 hold unsigned 30-bit chunks after carry propagation, limb 71 is signed, and lanes 72..74 track multiset
   ;; counts of (NaN, +Inf, -Inf); any unmatched non-finite removal sets sticky poison lane 72 = -1 (permanent NaN).
@@ -327,39 +292,33 @@
          (if eff-neg
            (i64-vec-set (i64-vec-set (i64-vec-set acc limb (fx- a0 c0)) l1 (fx- a1 c1)) l2 (fx- a2 c2))
            (i64-vec-set (i64-vec-set (i64-vec-set acc limb (fx+ a0 c0)) l1 (fx+ a1 c1)) l2 (fx+ a2 c2)))))))
-
   ;; Copies 72 limbs from borrowed Kulisch accumulator `src` into `dst` while propagating signed base-2^30 carries.
   (def- kulisch-norm-copy! ((dst !i64-vec) (src &i64-vec) (k i64) (carry i64)) -> !i64-vec
     (if (fx>= k 71)
       (i64-vec-set dst 71 (fx+ (i64-vec-ref src 71) carry))
       (let ((v (fx+ (i64-vec-ref src k) carry)))
         (kulisch-norm-copy! (i64-vec-set dst k (fxand v 1073741823)) src (fx+ k 1) (fxshr v 30)))))
-
   ;; Negates a normalized negative 72-limb base-2^30 accumulator into its exact positive magnitude in-place (raw-mv omits cold PWF twin).
   (def- kulisch-neg! ((mag !i64-vec) (k i64) (bor i64)) -> (values i64-vec i64)
     (if (fx>= k 71)
       (values (i64-vec-set mag 71 (fx- (fx- 0 (i64-vec-ref mag 71)) bor)) 0)
       (let ((v (fx- (fx- 0 (i64-vec-ref mag k)) bor)))
         (kulisch-neg! (i64-vec-set mag k (fxand v 1073741823)) (fx+ k 1) (fx- 0 (fxshr v 30))))))
-
   ;; Highest nonzero limb index in [0..k] of non-negative 72-limb magnitude, or -1 if all zero.
   (def- kulisch-hi-limb ((mag &i64-vec) (k i64)) -> i64
     (cond
       ((fx< k 0) -1)
       ((not (fx= (i64-vec-ref mag k) 0)) k)
       (t (kulisch-hi-limb mag (fx- k 1)))))
-
   ;; Bit length of positive integer x < 2^30.
   (def- kulisch-bitlen ((x i64) (n i64)) -> i64
     (if (fx<= x 0) n (kulisch-bitlen (fxshr x 1) (fx+ n 1))))
-
   ;; True iff any limb in mag[k..end) is nonzero (exact sticky-bit scan).
   (def- kulisch-any-nz? ((mag &i64-vec) (k i64) (end i64)) -> bool
     (cond
       ((fx>= k end) nil)
       ((not (fx= (i64-vec-ref mag k) 0)) t)
       (t (kulisch-any-nz? mag (fx+ k 1) end))))
-
   ;; Rounds exact non-negative 72-limb base-2^30 magnitude (in 2^-1074 units) with sign `neg` to IEEE 754 f64.
   (def- kulisch-mag->f64 ((mag &i64-vec) (neg bool)) -> f64
     (let ((inf (f64/ 1.0 0.0)))
@@ -401,7 +360,6 @@
                         (bits->f64 (u64-or (if neg (u64-shl (u64 1) (u64 63)) (u64 0))
                                            (u64-or (u64-shl (u64 bexp) (u64 52))
                                                    (u64 (fx- sig2 4503599627370496))))))))))))))))
-
   ;; Exact IEEE 754 round-to-nearest-even readout from a 75-lane Kulisch superaccumulator (respects signed NaN/+Inf/-Inf counts).
   (def- kulisch-to-f64 ((acc &i64-vec)) -> f64
     (cond
@@ -421,14 +379,12 @@
               (if (fx< (i64-vec-ref norm 71) 0)
                 (mv-let (neg _ng) (kulisch-neg! norm 0 0) (kulisch-mag->f64 neg t))
                 (kulisch-mag->f64 norm nil)))))))))
-
   ;; Accumulates heap record values h[base + 4*i + 2] for i in [i, n) into 75-lane exact Kulisch accumulator `acc`.
   (def- kulisch-build-loop! ((acc !i64-vec) (h &f64-vec) (base i64) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n)
       acc
       (kulisch-build-loop! (kulisch-add-sh! acc (f64-vec-ref h (fx+ base (fx+ (fxshl i 2) 2))) 1 0)
                            h base (fx+ i 1) n)))
-
   ;; Restores exact IEEE 754 rounded (hi + lo) * 2^+16 for ANY arbitrary (hi, lo) (finite or non-finite, zero spurious NaN/overflow).
   (def quad-restore-2p16 ((hi f64) (lo f64)) -> f64
     (if (or (not (fin? hi)) (not (fin? lo)))
@@ -438,11 +394,9 @@
         (if (and (fin? hi16) (fin? lo16))
           (f64+ hi16 lo16)
           (kulisch-to-f64 (kulisch-add-sh! (kulisch-add-sh! (i64-vec-make 75 0) hi 1 16) lo 1 16))))))
-
   ;; Exact IEEE 754 round-to-nearest-even sum of panel values over heap records [0, n) starting at lane `base`.
   (def- exact-sum-vals ((h &f64-vec) (base i64) (n i64)) -> f64
     (kulisch-to-f64 (kulisch-build-loop! (i64-vec-make 75 0) h base 0 n)))
-
   ;; Recomputes pairwise subtree (val, err) sums in st[2*u..2*u+1] bottom-up along u -> parent(u) -> ... -> 0
   ;; in strict O(log n) time (zero subtraction, zero O(n) rescan), for heap records starting at lane `base` (0 or 8).
   (def- st-fixup-off! ((st !f64-vec) (h &f64-vec) (base i64) (u i64) (n i64)) -> !f64-vec
@@ -458,7 +412,6 @@
            (su (fxshl u 1))
            ((st1 !f64-vec) (f64-vec-set (f64-vec-set st su sv) (fx+ su 1) se)))
       (if (fx<= u 0) st1 (st-fixup-off! st1 h base (fxshr (fx- u 1) 1) n))))
-
   ;; Builds pairwise subtree (val, err) sums in st[0..2*n) bottom-up in O(n).
   (def- st-build-off! ((st !f64-vec) (h &f64-vec) (base i64) (u i64) (n i64)) -> !f64-vec
     (if (fx< u 0)
@@ -474,27 +427,21 @@
         (st-build-off! (f64-vec-set (f64-vec-set st su (f64+ (f64-vec-ref h (fx+ ku 2)) (f64+ lv rv)))
                                     (fx+ su 1) (f64+ (f64-vec-ref h (fx+ ku 3)) (f64+ le re)))
                        h base (fx- u 1) n))))
-
   ;; Result for n subintervals (every bisection evaluates two 15-point panels, so neval = 15 (2 n - 1)).
   (def- result-of ((val f64) (err f64) (n i64) (status i64)) -> QuadResult
     (make-quadresult val err (fx* 15 (fx- (fxshl n 1) 1)) n status))
-
   ;; Tolerance max(epsabs, epsrel * |val|) (inlined, zero boxing).
   (defmacro tol-m (epsabs epsrel val)
     `(let ((rt# (f64* ,epsrel (absf-m ,val)))) (if (f64> rt# ,epsabs) rt# ,epsabs)))
-
   ;; Sums exact record values over borrowed heap records [i, n) (unboxed f64 return, O(1) stack).
   (def- resum-val ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx< i n) (resum-val h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ (fxshl i 2) 2)))) acc))
-
   ;; Sums exact record errors over borrowed heap records [i, n) (unboxed f64 return, O(1) stack).
   (def- resum-err ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx< i n) (resum-err h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ (fxshl i 2) 3)))) acc))
-
   ;; The scalar adaptive loop needs only the tolerances and limit; its nodes are immediate constants.
   (def- scalar-qtol ((epsabs f64) (epsrel f64) (limit i64)) -> f64-vec
     (f64-vec-set (f64-vec-set (f64-vec-make 3 epsabs) 1 epsrel) 2 (f64 limit)))
-
   ;; Packs invariant tolerances and signed 15-point GK15 nodes [epsabs epsrel limit 0 -x0 +x0 ... -x6 +x6].
   (def- make-qtol ((epsabs f64) (epsrel f64) (limit i64)) -> f64-vec
     (f64-vec-from-list
@@ -506,7 +453,6 @@
             -0.586087235467691130294144845693013 0.586087235467691130294144845693013
             -0.405845151377397166906606412076961 0.405845151377397166906606412076961
             -0.207784955007898467600689403773245 0.207784955007898467600689403773245)))
-
   ;; Inline fast-guard before sift-down: skips function call when root already dominates both children.
   (defmacro maybe-sift-down (h n le)
     `(let (((h# !f64-vec) ,h) (n# ,n) (le# ,le))
@@ -514,13 +460,11 @@
                 (or (f64> (f64-vec-ref h# 7) le#)
                     (and (fx> n# 2) (f64> (f64-vec-ref h# 11) le#))))
          (sift-down h# 0 n#) h#)))
-
   ;; Inline fast-guard before sift-up: skips function call when leaf error does not exceed its parent.
   (defmacro maybe-sift-up (h n re)
     `(let (((h# !f64-vec) ,h) (n# ,n) (re# ,re))
        (if (f64> re# (f64-vec-ref h# (fx+ (fxshl (fxshr (fx- n# 1) 1) 2) 3)))
          (sift-up h# n#) h#)))
-
   ;; Adaptive subdivision loop for scalar integrand with O(log n) pairwise subtree-sum tree st (strict O(n log n);
   ;; switches once to an exact 75-lane Kulisch superaccumulator with O(1) incremental updates near +-DBL_MAX).
   (def- adapt ((g QuadFn) (qtol f64-vec) (h !f64-vec) (st !f64-vec) (n i64) (kacc !i64-vec)) -> QuadResult
@@ -559,7 +503,6 @@
                     ((st2 !f64-vec) (st-fixup-off! st1 h3 0 n n1))
                     ((ka1 !i64-vec) (if use-k (kulisch-add-sh! (kulisch-add-sh! (kulisch-add-sh! kacc wv -1 0) lv 1 0) rv 1 0) kacc)))
                (adapt g qtol h3 st2 n1 ka1))))))))
-
   ;; Adaptive subdivision loop for vectorized batch integrand with O(log n) subtree-sum tree st (strict O(n log n);
   ;; evaluates both child panels = 30 nodes in ONE vectorized call and switches once to O(1) Kulisch near +-DBL_MAX).
   (def- adapt-vec ((g QuadVecFn) (qtol f64-vec) (h !f64-vec) (st !f64-vec) (n i64) (kacc !i64-vec)) -> QuadResult
@@ -605,38 +548,32 @@
                     ((st2 !f64-vec) (st-fixup-off! st1 h3 0 n n1))
                     ((ka1 !i64-vec) (if use-k (kulisch-add-sh! (kulisch-add-sh! (kulisch-add-sh! kacc wv -1 0) lv 1 0) rv 1 0) kacc)))
                (adapt-vec g qtol h3 st2 n1 ka1))))))))
-
   ;; Maps u in (0, 1] -> x = a + (1-u)/u into out for semi-infinite [a, +Inf).
   (def- map-inf-hi! ((us &f64-vec) (xs !f64-vec) (a f64) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) xs
       (let ((u (f64-vec-ref us i)))
         (map-inf-hi! us (f64-vec-set xs i (if (f64> u 0.0) (f64+ a (f64/ (f64- 1.0 u) u)) 0.0)) a (fx+ i 1) n))))
-
   ;; Maps u in (0, 1] -> x = b - (1-u)/u into out for semi-infinite (-Inf, b].
   (def- map-inf-lo! ((us &f64-vec) (xs !f64-vec) (b f64) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) xs
       (let ((u (f64-vec-ref us i)))
         (map-inf-lo! us (f64-vec-set xs i (if (f64> u 0.0) (f64- b (f64/ (f64- 1.0 u) u)) 0.0)) b (fx+ i 1) n))))
-
   ;; Maps u in (0, 1] -> x = +/-(1-u)/u into out (sgn = +1 or -1) for doubly-infinite (-Inf, +Inf).
   (def- map-inf-both! ((us &f64-vec) (xs !f64-vec) (sgn f64) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) xs
       (let ((u (f64-vec-ref us i)))
         (map-inf-both! us (f64-vec-set xs i (if (f64> u 0.0) (f64* sgn (f64/ (f64- 1.0 u) u)) 0.0)) sgn (fx+ i 1) n))))
-
   ;; Scales ys[i] /= u[i]^2 (0 when u <= 0) into out for semi-infinite Jacobian.
   (def- scale-inf-jac! ((us &f64-vec) (ys &f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
       (let ((u (f64-vec-ref us i)))
         (scale-inf-jac! us ys (f64-vec-set out i (if (f64> u 0.0) (f64/ (f64/ (f64-vec-ref ys i) u) u) 0.0)) (fx+ i 1) n))))
-
   ;; Combines (yp[i] + ym[i]) / u[i]^2 into out for doubly-infinite Jacobian.
   (def- scale-inf-both! ((us &f64-vec) (yp &f64-vec) (ym &f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
       (let ((u (f64-vec-ref us i)))
         (scale-inf-both! us yp ym (f64-vec-set out i (if (f64> u 0.0) (f64/ (f64/ (f64+ (f64-vec-ref yp i) (f64-vec-ref ym i)) u) u) 0.0))
                          (fx+ i 1) n))))
-
   ;; Shared non-acyclic validation of quad/quad-vec bounds, tolerances and limit (returns "" when valid).
   (def- quad-check-bounds ((a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64) (finite-only bool) (tag str)) -> str
     (cond
@@ -650,7 +587,6 @@
        "quad: need epsabs > 0 or epsrel >= 50 * machine epsilon")
       ((or (fx< limit 1) (fx> limit 10000)) "quad: limit must be in [1, 10000]")
       (t "")))
-
   ;; Integrates scalar f over [a, b] (either bound may be infinite, b < a flips the sign) to max(epsabs, epsrel * |I|)
   ;; with at most `limit` subintervals; Err only for invalid bounds or tolerances.
   (def quad ((f QuadFn) (a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> (res/Result QuadResult str)
@@ -689,7 +625,6 @@
              ((fx<= limit 1) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 1)))
              (t (res/Ok (adapt g (scalar-qtol epsabs epsrel limit) h0
                                (f64-vec-set (f64-vec-set (f64-vec-make (fxshl init-cap 1) 0.0) 0 v0) 1 e0) 1 (i64-vec-make 0 0))))))))))
-
   ;; Adaptive GK15 quadrature for a vectorized batch integrand f(xs) -> ys (evaluates 15 initial / 30 child nodes
   ;; per call with zero per-node f64 boxing; bit-identical semantics and error rules to `quad`).
   (def quad-vec ((f QuadVecFn) (a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> (res/Result QuadResult str)
@@ -746,17 +681,14 @@
              ((fx<= limit 1) (res/Ok (result-of (f64+ 0.0 v0) (f64+ 0.0 e0) 1 1)))
              (t (res/Ok (adapt-vec g qtol h0
                                    (f64-vec-set (f64-vec-set (f64-vec-make (fxshl init-cap 1) 0.0) 0 v0) 1 e0) 1 (i64-vec-make 0 0))))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Shared AVX2 GK15 helpers & compile-time specialization macro `define-quad-avx`
   ;; ---------------------------------------------------------------------------
-
   ;; Copies list elements into length-indexed 16-lane vector dst starting at index i.
   (def- fill-v16! ((dst (f64-vec 16)) (xs (list f64)) (i i64)) -> (f64-vec 16)
     (if (or (null xs) (fx>= i 16))
       dst
       (fill-v16! (f64-vec-set dst i (car xs)) (cdr xs) (fx+ i 1))))
-
   ;; 16-lane GK15 signed abscissa table [0, -x0, +x0, ..., -x6, +x6, 0] for length-indexed AVX2 evaluation.
   (def gk15-nodes16 () -> (f64-vec 16)
     (fill-v16! (f64-vec-make 16 0.0)
@@ -770,7 +702,6 @@
                      -0.207784955007898467600689403773245 0.207784955007898467600689403773245
                      0.0)
                0))
-
   ;; Inline O(1) check that `tab` matches the canonical 15 GK15 abscissae (lanes 0..14, exact +0.0 at lane 0; lane 15 is padding).
   (defmacro gk15-tab-ok-m (tab)
     `(let ((t# ,tab))
@@ -790,19 +721,15 @@
             (f64= (f64-vec-ref t# 12) 0.405845151377397166906606412076961)
             (f64= (f64-vec-ref t# 13) -0.207784955007898467600689403773245)
             (f64= (f64-vec-ref t# 14) 0.207784955007898467600689403773245))))
-
   ;; Verifies in O(1) that `tab` matches the canonical 15 GK15 abscissae (lanes 0..14, exact +0.0 at lane 0; lane 15 is padding).
   (def gk15-nodes16-ok? ((tab &f64-vec)) -> bool
     (if (fx< (f64-vec-len tab) 0) (gk15-nodes16-ok? tab) (gk15-tab-ok-m tab)))
-
   ;; Weighted |ys[i] - mean| + |ys[j] - mean| (zero-spill, branchless vmaxsd).
   (defmacro dev2-at (w ys i j mean)
     `(let ((m# ,mean)) (f64* ,w (f64+ (absf-m (f64- (f64-vec-ref ,ys ,i) m#)) (absf-m (f64- (f64-vec-ref ,ys ,j) m#))))))
-
   ;; Weighted |ys[i]| + |ys[j]| (zero-spill, branchless vmaxsd).
   (defmacro abs2-at (w ys i j)
     `(f64* ,w (f64+ (absf-m (f64-vec-ref ,ys ,i)) (absf-m (f64-vec-ref ,ys ,j)))))
-
   ;; Computes unscaled 15-point Kronrod rule sum resk from ys[off..off+14] (NaN on out-of-bounds slice).
   (def gk15-val-at ((ys &f64-vec) (off i64)) -> f64
     (cond
@@ -821,7 +748,6 @@
                            (f64* 0.169004726639267902826583426598550 (f64+ (f64-vec-ref ys (fx+ off 9)) (f64-vec-ref ys (fx+ off 10)))))
                      (f64+ (f64* 0.190350578064785409913256402421014 s5)
                            (f64* 0.204432940075298892414161999234649 (f64+ (f64-vec-ref ys (fx+ off 13)) (f64-vec-ref ys (fx+ off 14)))))))))))
-
   ;; Computes exact QUADPACK QK15 error estimate from ys[off..off+14], resk, and dh = |hw| (NaN on OOB slice).
   (def gk15-err-at ((ys &f64-vec) (off i64) (resk f64) (dh f64)) -> f64
     (if (or (fx< off 0) (fx> off (fx- (f64-vec-len ys) 15)))
@@ -860,7 +786,6 @@
                  (resabs (f64* dh ra))
                  (fl (f64* 1.1102230246251565e-14 resabs)))
             (if (and (f64> resabs 2.004168360008973e-294) (f64> fl e1)) fl e1))))))
-
   ;; Exact 2-accumulator asc QUADPACK QK15 error helper for define-quad-avx initial panel and tree mode (NaN on OOB).
   (def gk15-err-at-2acc ((ys &f64-vec) (off i64) (resk f64) (dh f64)) -> f64
     (cond
@@ -894,7 +819,6 @@
            (let* ((resabs (f64* dh (gk15-floor-ra ys off resk asc)))
                   (fl (f64* 1.1102230246251565e-14 resabs)))
              (if (and (f64> resabs 2.004168360008973e-294) (f64> fl e1)) fl e1)))))))
-
   ;; Checks finiteness and computes max |ys[off..off+14]| (-1.0 if any lane is non-finite).
   (def- ys-max-abs15 ((ys &f64-vec) (off i64) (k i64) (mx f64)) -> f64
     (if (fx>= k 15)
@@ -903,12 +827,10 @@
         (if (fin? v)
           (let ((av (absf-m v))) (ys-max-abs15 ys off (fx+ k 1) (if (f64> av mx) av mx)))
           -1.0))))
-
   ;; Scales 15 lanes ys[off..off+14] by exact power-of-two factor sc into dst[0..14] (raw-mv omits cold PWF twin).
   (def- ys-scale15! ((dst !f64-vec) (ys &f64-vec) (off i64) (sc f64) (k i64)) -> (values f64-vec i64)
     (if (fx>= k 15) (values dst 0)
       (ys-scale15! (f64-vec-set dst k (f64* (f64-vec-ref ys (fx+ off k)) sc)) ys off sc (fx+ k 1))))
-
   ;; Combines a scaled unnormalized GK15 quantity x with interval width (d, hw-raw) and inverse scale inv-sc
   ;; without subnormal underflow or intermediate overflow.
   (def- gk15-scale-width ((x f64) (d f64) (hw-raw f64) (inv-sc f64)) -> f64
@@ -921,7 +843,6 @@
       ((or (and (f64> inv-sc 1.0) (f64< hw-raw 1.0)) (and (f64< inv-sc 1.0) (f64> hw-raw 1.0)))
        (f64* x (f64* hw-raw inv-sc)))
       (t (f64* (f64* x hw-raw) inv-sc))))
-
   ;; Computes 2^+512-upscaled GK15 value from symmetric pairs when all 8 pair sums satisfy |p_k| < 1e-150
   ;; (handles subnormal center/pairs alongside huge cancelling outer pairs like [bits->f64(1), 1e308, -1e308, ...]).
   (def- gk15-val-pairs-up ((ys &f64-vec) (off i64) (sup f64)) -> f64
@@ -952,7 +873,6 @@
                       (f64+ (f64* (f64* p6 sup) 0.190350578064785409913256402421014)
                             (f64* (f64* p7 sup) 0.204432940075298892414161999234649))))
           (f64/ 0.0 0.0)))))
-
   ;; Non-acyclic multi-value worker for gk15-panel-safe (single copy shared across direct and -at! callers, zero cons alloc).
   (def- gk15-panel-safe-impl ((ys &f64-vec) (off i64) (a f64) (b f64) (tag str)) -> (values f64 f64)
     (cond
@@ -1017,11 +937,9 @@
                          ((f64> resabs 2.004168360008973e-294) (f64* 1.1102230246251565e-14 resabs))
                          (t 0.0))))
               (values val (if (f64> fl e1) fl e1)))))))))
-
   ;; Cold overflow- and subnormal-safe 15-point GK15 evaluator from ys[off..off+14] on [a, b].
   (def gk15-panel-safe ((ys &f64-vec) (off i64) (a f64) (b f64)) -> (pair f64 f64)
     (mv-let (v e) (gk15-panel-safe-impl ys off a b "") (cons v e)))
-
   ;; Cold shared GK15 panel evaluator + safe fallback storing (val, err) into h[slot+2..slot+3] (shared by tree mode and initial panel).
   (def quad-hdr-eval-child! ((h !f64-vec) (slot i64) (ys &f64-vec) (off i64) (a f64) (b f64) (hw f64) (sub? bool)) -> !f64-vec
     (if (fx< (f64-vec-len h) 0)
@@ -1039,7 +957,6 @@
              (if (and (not sn) (fin? v0) (fin? e0))
                (f64-vec-set (f64-vec-set h (fx+ slot 3) e0) (fx+ slot 2) v0)
                (gk15-panel-safe-at! h slot ys off a b))))))))
-
   ;; Cold helper writing overflow-/subnormal-safe GK15 (val, err) from ys[off..off+14] on [a, b] into h[slot+2..slot+3]
   ;; (no-op on OOB, overflow-safe bounds check) so define-quad-avx keeps its hot path 100% unboxed with zero cons allocation.
   (def gk15-panel-safe-at! ((h !f64-vec) (slot i64) (ys &f64-vec) (off i64) (a f64) (b f64)) -> !f64-vec
@@ -1048,73 +965,62 @@
         h
         (mv-let (v e) (gk15-panel-safe-impl ys off a b "")
           (f64-vec-set (f64-vec-set h (fx+ slot 2) v) (fx+ slot 3) e)))))
-
   ;; Swaps headered-heap records i and j (records start at lane 8: k = 8 + 4*i).
   (def- hdr-swap ((h !f64-vec) (i i64) (j i64)) -> !f64-vec
     (hdr-swap-loop h (fx+ 8 (fxshl i 2)) (fx+ 8 (fxshl j 2)) 0))
-
   ;; Inner upward sift loop over validated 8-lane-headered heap.
   (def- hdr-sift-up-loop ((h !f64-vec) (i i64)) -> !f64-vec
     (if (fx<= i 0) h
       (let ((pa (fxshr (fx- i 1) 1)))
         (if (f64< (f64-vec-ref h (fx+ 11 (fxshl pa 2))) (f64-vec-ref h (fx+ 11 (fxshl i 2))))
           (hdr-sift-up-loop (hdr-swap h i pa) pa) h))))
-
   ;; @opt-hot Restores max-error heap order upward from record i in an 8-lane-headered heap (no-op on OOB).
   (def quad-hdr-sift-up ((h !f64-vec) (i i64)) -> !f64-vec
     (let ((hl (f64-vec-len h)))
       (if (or (fx<= i 0) (fx< hl 12) (fx> i (fxshr (fx- hl 12) 2)))
         h
         (hdr-sift-up-loop h i))))
-
   ;; Inner downward sift loop over validated 8-lane-headered heap.
   (def- hdr-sift-down-loop ((h !f64-vec) (i i64) (n i64)) -> !f64-vec
     (let* ((l (fx+ (fxshl i 1) 1)) (r (fx+ l 1))
            (c (if (and (fx< r n) (f64> (f64-vec-ref h (fx+ 11 (fxshl r 2))) (f64-vec-ref h (fx+ 11 (fxshl l 2))))) r l)))
       (if (and (fx< c n) (f64> (f64-vec-ref h (fx+ 11 (fxshl c 2))) (f64-vec-ref h (fx+ 11 (fxshl i 2)))))
         (hdr-sift-down-loop (hdr-swap h i c) c n) h)))
-
   ;; @opt-hot Restores max-error heap order downward from record i among n records in an 8-lane-headered heap (no-op on OOB).
   (def quad-hdr-sift-down ((h !f64-vec) (i i64) (n i64)) -> !f64-vec
     (let ((hl (f64-vec-len h)))
       (if (or (fx< i 0) (fx<= n i) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)))
         h
         (hdr-sift-down-loop h i n))))
-
   ;; Returns the O(log n) stopping node index of max-error sift-down of `key` from i among n headered records (0 on OOB).
   (def quad-hdr-sift-down-stop ((h &f64-vec) (i i64) (n i64) (key f64)) -> i64
     (let ((hl (f64-vec-len h)))
       (if (or (fx< i 0) (fx<= n i) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)))
         0
         (sift-down-stop h 8 i n key))))
-
   ;; Recursive scan returning t iff any of ys[off+k..off+14] is nonzero (including subnormals and NaN).
   (def- ys-any-nz15-loop ((ys &f64-vec) (off i64) (k i64)) -> bool
     (cond
       ((fx>= k 15) nil)
       ((not (f64= (f64-vec-ref ys (fx+ off k)) 0.0)) t)
       (t (ys-any-nz15-loop ys off (fx+ k 1)))))
-
   ;; Returns t iff any of the 15 samples ys[off..off+14] is nonzero (t on OOB so callers fall back safely).
   (def quad-ys-any-nz? ((ys &f64-vec) (off i64)) -> bool
     (if (or (fx< off 0) (fx> off (fx- (f64-vec-len ys) 15)))
       t
       (ys-any-nz15-loop ys off 0)))
-
   ;; @opt-hot Updates pairwise subtree (val, err) sums in st along u -> parent(u) -> ... -> 0 for an 8-lane-headered heap (no-op on OOB).
   (def quad-hdr-st-fixup! ((st !f64-vec) (h &f64-vec) (u i64) (n i64)) -> !f64-vec
     (let ((hl (f64-vec-len h)) (sl (f64-vec-len st)))
       (if (or (fx< u 0) (fx<= n u) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)) (fx> n (fxshr sl 1)))
         st
         (st-fixup-off! st h 8 u n))))
-
   ;; Builds pairwise subtree (val, err) sums in st[0..2*n) bottom-up for an 8-lane-headered heap in O(n) (no-op on OOB).
   (def quad-hdr-st-build! ((st !f64-vec) (h &f64-vec) (n i64)) -> !f64-vec
     (let ((hl (f64-vec-len h)) (sl (f64-vec-len st)))
       (if (or (fx<= n 0) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)) (fx> n (fxshr sl 1)))
         st
         (st-build-off! st h 8 (fx- n 1) n))))
-
   ;; Exact IEEE 754 round-to-nearest-even sum of values in an 8-lane-headered heap [0, n)
   ;; (+Inf/-Inf when all non-finite panels share one sign; NaN on OOB, NaN, or mixed +Inf/-Inf).
   (def quad-hdr-safe-sum-val ((h &f64-vec) (n i64)) -> f64
@@ -1122,13 +1028,10 @@
       (if (or (fx<= n 0) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)))
         (f64/ 0.0 0.0)
         (exact-sum-vals h 8 n))))
-
   ;; Inactive 0-lane sentinel QuadKulisch handle used by define-quad-avx tree mode until +-DBL_MAX escalation.
   (def quad-kulisch-empty () -> QuadKulisch (make-quadkulisch (i64-vec-make 0 0)))
-
   ;; True iff opaque QuadKulisch handle `acc` holds an active 75-lane exact superaccumulator.
   (def quad-kulisch-active? ((acc &QuadKulisch)) -> bool (fx> (i64-vec-len (quadkulisch-val acc)) 0))
-
   ;; Builds an opaque 75-lane exact Kulisch superaccumulator over an 8-lane-headered heap [0, n) (returns inactive sentinel on OOB).
   (def quad-hdr-kulisch-build ((h &f64-vec) (n i64)) -> QuadKulisch
     (let ((hl (f64-vec-len h)))
@@ -1136,7 +1039,6 @@
         (if (or (fx<= n 0) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)))
           (i64-vec-make 0 0)
           (kulisch-build-loop! (i64-vec-make 75 0) h 8 0 n)))))
-
   ;; O(1) incremental Kulisch update replacing `old-v` with children `lv` + `rv` (no-op on inactive empty handle).
   (def quad-hdr-kulisch-step! ((acc QuadKulisch) (old-v f64) (lv f64) (rv f64)) -> QuadKulisch
     (let (((v !i64-vec) (quadkulisch-val acc)))
@@ -1144,32 +1046,26 @@
         (if (fx< (i64-vec-len v) 75)
           v
           (kulisch-add-sh! (kulisch-add-sh! (kulisch-add-sh! v old-v -1 0) lv 1 0) rv 1 0)))))
-
   ;; O(1) exact IEEE 754 round-to-nearest-even f64 readout from an opaque QuadKulisch handle (NaN if inactive/corrupt).
   (def quad-hdr-kulisch-val ((acc &QuadKulisch)) -> f64 (kulisch-to-f64 (quadkulisch-val acc)))
-
   ;; Inner sum loop for headered-heap record values [i, n).
   (def- hdr-resum-val-loop ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx< i n) (hdr-resum-val-loop h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ 10 (fxshl i 2))))) acc))
-
   ;; Exact sum of record values in an 8-lane-headered heap [i, n) (returns acc on OOB).
   (def quad-hdr-resum-val ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (let ((hl (f64-vec-len h)))
       (if (or (fx< i 0) (fx<= n i) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)))
         acc
         (hdr-resum-val-loop h i n acc))))
-
   ;; Inner sum loop for headered-heap record errors [i, n).
   (def- hdr-resum-err-loop ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx< i n) (hdr-resum-err-loop h (fx+ i 1) n (f64+ acc (f64-vec-ref h (fx+ 11 (fxshl i 2))))) acc))
-
   ;; Exact sum of record errors in an 8-lane-headered heap [i, n) (returns acc on OOB).
   (def quad-hdr-resum-err ((h &f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (let ((hl (f64-vec-len h)))
       (if (or (fx< i 0) (fx<= n i) (fx< hl 8) (fx> n (fxshr (fx- hl 8) 2)))
         acc
         (hdr-resum-err-loop h i n acc))))
-
   ;; Grows an 8-lane-headered heap on demand so record n fits (doubles capacity up to limit + 1; no-op on bad args).
   (def quad-hdr-ensure-cap ((h !f64-vec) (n i64) (limit i64)) -> !f64-vec
     (let ((hl (f64-vec-len h)))
@@ -1181,11 +1077,9 @@
             ((fx> n cap) h)
             (t (let* ((lim1 (fx+ limit 1)) (c2 (fxshl (if (fx< cap 16) 16 cap) 1)) (ncap (if (fx< c2 lim1) c2 lim1)))
                  (hcopy! (f64-vec-make (fx+ 8 (fxshl ncap 2)) 0.0) h 0 (fx+ 8 (fxshl n 2))))))))))
-
   ;; Validates finite bounds, tolerances and limit for specialized quadrature; returns "" on success.
   (def quad-validate-args ((a f64) (b f64) (epsabs f64) (epsrel f64) (limit i64)) -> str
     (quad-check-bounds a b epsabs epsrel limit t ""))
-
   ;; Builds a QuadResult from the output header slots h[4..7] = [val, err, nsub, status] (fails closed on short/non-finite header).
   (def quad-hdr-result ((h &f64-vec)) -> QuadResult
     (if (fx< (f64-vec-len h) 8)
@@ -1196,7 +1090,6 @@
           (make-quadresult (f64/ 0.0 0.0) (f64/ 0.0 0.0) 0 0 3)
           (let ((n (f64->int nf)) (st (f64->int sf)))
             (make-quadresult (f64-vec-ref h 4) (f64-vec-ref h 5) (if (fx= n 0) 0 (fx* 15 (fx- (fxshl n 1) 1))) n st))))))
-
   ;; 16-lane GK15 Kronrod weights paired with gk15-nodes16 (lane 15 = 0.0 for 4-wide AVX2 f64-vec-dot).
   (def gk15-weights16 () -> (f64-vec 16)
     (fill-v16! (f64-vec-make 16 0.0)
@@ -1210,24 +1103,20 @@
                      0.204432940075298892414161999234649 0.204432940075298892414161999234649
                      0.0)
                0))
-
   ;; Weighted absolute sum over 15 GK15 lanes for sign-changing integrands when the non-negative fast path does not hold.
   (def gk15-abs15 ((ys &f64-vec) (w (f64-vec 16)) (i i64) (acc f64)) -> f64
     (if (fx>= i 15) acc
       (let* ((v (f64-vec-ref ys i)) (nv (f64- 0.0 v)))
         (gk15-abs15 ys w (fx+ i 1) (f64+ acc (f64* (f64-vec-ref w i) (if (f64> v nv) v nv)))))))
-
   ;; Branchless min evaluating each operand once (lowers to single minsd with zero duplicate loads).
   (defmacro min2-u (a b)
     `(let ((__m2_a ,a) (__m2_b ,b)) (if (f64< __m2_a __m2_b) __m2_a __m2_b)))
-
   ;; Cold helper returning true iff all 15 samples ys[off..off+14] are non-negative and non-NaN.
   (def- gk15-nn15? ((ys &f64-vec) (off i64) (i i64)) -> bool
     (cond
       ((fx>= i 15) t)
       ((let ((v (f64-vec-ref ys (fx+ off i)))) (not (or (f64> v 0.0) (f64= v 0.0)))) nil)
       (t (gk15-nn15? ys off (fx+ i 1)))))
-
   ;; @opt-hot Exported cold helper returning exact paired-sum unscaled resabs for ys[off..off+14] (0 alloc; NaN on OOB or NaN lane).
   (def gk15-floor-ra ((ys &f64-vec) (off i64) (resk f64) (asc f64)) -> f64
     (cond
@@ -1243,7 +1132,6 @@
                              (abs2-at 0.169004726639267902826583426598550 ys (fx+ off 9) (fx+ off 10)))
                        (f64+ (abs2-at 0.190350578064785409913256402421014 ys (fx+ off 11) (fx+ off 12))
                              (abs2-at 0.204432940075298892414161999234649 ys (fx+ off 13) (fx+ off 14)))))))))
-
   ;; Cold QUADPACK roundoff-floor body returning max(fl, e1) from ys[off..off+14] (compact same-module tail-callee).
   (defmacro gk15-floor-core (self-fn ys off resk asc dh e1)
     `(if (fx< ,off 0)
@@ -1251,24 +1139,20 @@
        (let* ((__qf_resabs (f64* ,dh (gk15-floor-ra ,ys ,off ,resk ,asc)))
               (__qf_fl (if (f64> __qf_resabs 2.004168360008973e-294) (f64* __qf_resabs 1.1102230246251565e-14) 0.0)))
          (if (f64> __qf_fl ,e1) __qf_fl ,e1))))
-
   ;; Weighted |ys[i] - mean| + |ys[j] - mean| (zero-spill, branchless maxsd, dead sum on LHS for 2-op SSE).
   (defmacro dev2-u (w ys i j mean)
     `(let ((m# ,mean)) (f64* (f64+ (absf-u (f64- (f64-vec-ref ,ys ,i) m#)) (absf-u (f64- (f64-vec-ref ,ys ,j) m#))) ,w)))
-
   ;; @opt-hot Shared cold helper writing final output header h[4..7] = [val, err, nsub, status] (keeps adapt loop tiny & -Os small).
   (def quad-hdr-set-out! ((h !f64-vec) (v f64) (e f64) (n i64) (st f64)) -> !f64-vec
     (if (fx< (f64-vec-len h) 8)
       h
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set h 7 st) 6 (f64 n)) 5 e) 4 v)))
-
   ;; @opt-hot Single-pass helper summing both record values and errors over h[8..8+4*n) directly into h[4..5] (1 loop instead of 2).
   (def- hdr-resum-both! ((h !f64-vec) (i i64) (n i64) (av f64) (ae f64)) -> !f64-vec
     (if (fx< i n)
       (let* ((k (fx+ 8 (fxshl i 2))) (av1 (f64+ av (f64-vec-ref h (fx+ k 2)))) (ae1 (f64+ ae (f64-vec-ref h (fx+ k 3)))))
         (hdr-resum-both! h (fx+ i 1) n av1 ae1))
       (f64-vec-set (f64-vec-set h 5 ae) 4 av)))
-
   ;; @opt-hot Single-pass cold finish / stall check: resums exact val & err in one loop, applies Kulisch safe-sum if needed,
   ;; and writes h[4..7] = [v0, e0, n, st]. When `lim < 0`, writes status 2.0 (roundoff stall); otherwise writes
   ;; status in {0.0, 1.0, 3.0}, -4.0 for tree handoff, or -1.0 to resume fast adapt with exact resummed totals.
@@ -1289,7 +1173,6 @@
                            ((fx>= n 16) -4.0)
                            (t -1.0))))))
         (f64-vec-set (f64-vec-set (f64-vec-set h1 7 st) 6 (f64 n)) 4 v0))))
-
   ;; Same-module non-inlined zero-spill frameless leaf GK15 asc + QUADPACK error tail at compile-time offset `off` (0 or 16).
   ;; Takes pre-multiplied `e200 = 200 * e0` directly (saving a multiply/const load per call), uses 2 accumulators (0 spills!),
   ;; `(f64+ arg 0.0)` so ALL 3 f64 args pass 100% unboxed in XMM0..2 (0 heap boxes!), ordered `f64<` for the floor check,
@@ -1333,7 +1216,6 @@
                (let* ((__p_ra (f64* __p_dh __p_rk)) (__p_fl (f64* __p_ra 1.1102230246251565e-14)))
                  (if (and (f64> __p_ra 2.004168360008973e-294) (f64> __p_fl __p_e1)) __p_fl __p_e1))
                (,gfl ,ys ,off __p_rk __p_asc __p_dh __p_e1)))))))
-
   ;; Single-pass zero-spill GK15 panel reduction at compile-time offset `off` (0 or 16): loads ys[off..off+14] ONCE,
   ;; computing bit-exact resk, resg, ym = min(y[0..14]), and d3 = |y8 - y7| on the fly (peak 8 XMMs, ZERO y/WGK GVN
   ;; spills!). Fast-rejects non-smooth panels via e200 >= 1e-7*resk in 2 insns and calls frameless zero-box `asc-fn`.
@@ -1390,7 +1272,6 @@
                  (f64* (f64* __p_dh __p_resk) 1.1102230246251565e-14)
                  (,asc-fn ,ys __p_resk __p_dh __p_e200))))
          (let ((,v-var __p_val) (,e-var __p_err)) ,body))))
-
   ;; Fast adaptive subdivision body of define-quad-avx: compact single-copy cold exit via quad-hdr-finish!/stall!,
   ;; zero-spill single-pass panel reducers (y32, 0 WGK/y GVN spills!), zero-boxing frameless leaf asc taking e200,
   ;; bottom-of-loop done check (0 redundant fin? checks in hot loop), positive-fast lv/rv check, and 1 BCE/pwf burst.
@@ -1447,7 +1328,6 @@
                                        __qa_hd))
                                    (,adapt-fn __qa_hf __qa_tab __qa_y1 __qa_n1 __qa_lim __qa_v1 __qa_ec))))))
                          (,csafe __qa_h1 __qa_tab __qa_y1 __qa_n __qa_lim __qa_val __qa_err nil))))))))))))
-
   ;; O(log n) subtree-sum adaptive subdivision body of define-quad-avx (entered at most once if n >= 16 triggers
   ;; cancellation rescan, guaranteeing strict O(n log n) total work across all adversarial integrands; switches once to
   ;; an opaque 75-lane exact Kulisch superaccumulator with O(1) incremental updates near +-DBL_MAX).
@@ -1502,7 +1382,6 @@
                         ((__qa_st2 !f64-vec) (quad-hdr-st-fixup! __qa_st1 __qa_h3 __qa_n __qa_n1))
                         ((__qa_ka2 QuadKulisch) (if __qa_usek (quad-hdr-kulisch-step! __qa_ka __qa_wv __qa_lv __qa_rv) __qa_ka)))
                    (,adapt-t __qa_h3 __qa_tab __qa_y1 __qa_st2 __qa_n1 __qa_lim __qa_ka2)))))))))
-
   ;; Cold fallback body for define-quad-avx when a split hits subnormal width, near-subnormal/overflow values,
   ;; or cancelling sums; evaluates clamped subnormal nodes when `sub?` is true, updates heap safely, checks
   ;; convergence/limit/non-finite before re-entering adapt-fn, and hands off to tree mode once n >= 16.
@@ -1533,7 +1412,6 @@
          ((fx>= __qa_n1 16) (quad-hdr-set-out! __qa_h3 __qa_v1 __qa_e1 __qa_n1 -4.0))
          ((fx>= __qa_st 0) (quad-hdr-set-out! __qa_h3 __qa_v1 __qa_e1 __qa_n1 (f64 __qa_st)))
          (t (,adapt-fn __qa_h3 __qa_tab __qa_y1 __qa_n1 __qa_lim __qa_v1 __qa_e1)))))
-
   ;; Reusable-workspace entry body for define-quad-avx (authenticates canonical GK15 abscissa table, validates args,
   ;; runs initial GK15 panel with subnormal clamping and overflow fallback, then enters fast adaptive loop).
   (defmacro gk15-into-body (eval-lo eval-sub adapt-fn grow-fn)
@@ -1570,7 +1448,6 @@
                   (let (((__qa_ha !f64-vec) (,adapt-fn __qa_h0 __qa_tab __qa_y0 1 __qa_lim __qa_v0 __qa_e0)))
                     (if (f64< (f64-vec-ref __qa_ha 7) 0.0) (,grow-fn __qa_tab __qa_ha __qa_lim) __qa_ha)))))
           (if __qa_flip (f64-vec-set __qa_h1 4 (f64- 0.0 (f64-vec-ref __qa_h1 4))) __qa_h1)))))
-
   ;; Compile-time specialized adaptive GK15 generator (Alien equivalent of Rust's generic `quad<F: Fn(f64)->f64>`).
   ;; Defines `(name ctx a b epsabs epsrel limit) -> (res/Result QuadResult str)` and reusable-workspace
   ;; `(into-name ctx tab a b epsabs epsrel limit h) -> !f64-vec` using fused dual-panel AVX-512/AVX2 integrand

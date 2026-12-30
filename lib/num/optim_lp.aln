@@ -3,51 +3,42 @@
   (import result :as res)
   (import stats.num :as n)
   (export LPSolution lpsolution-x lpsolution-value lp-simplex)
-
   ;; Stores a primal solution and its maximized linear objective.
   (struct LPSolution (x f64-vec) (value f64))
-
   ;; Populates one constraint row [A[i, 0..p), -1.0, b[i]] into flat tableau tab at offset dst.
   (def- init-con-row ((a &f64-vec) (src i64) (dst i64) (p i64) (bi f64) (j i64) (tab !f64-vec)) -> !f64-vec
     (if (fx>= j p)
       (f64-vec-set (f64-vec-set tab (fx+ dst p) -1.0) (fx+ dst (fx+ p 1)) bi)
       (init-con-row a src dst p bi (fx+ j 1) (f64-vec-set tab (fx+ dst j) (f64-vec-ref a (fx+ src j))))))
-
   ;; Populates the negated objective row [-c[0..p), 0.0, 0.0] at offset dst of flat tab.
   (def- init-obj-row ((c &f64-vec) (dst i64) (p i64) (j i64) (tab !f64-vec)) -> !f64-vec
     (if (fx>= j p) tab
       (init-obj-row c dst p (fx+ j 1) (f64-vec-set tab (fx+ dst j) (f64- 0.0 (f64-vec-ref c j))))))
-
   ;; Builds the contiguous (m+2) x (p+2) tableau: m constraints, objective row m, auxiliary phase-I row m+1.
   (def- init-tab ((a &f64-vec) (b &f64-vec) (c &f64-vec) (m i64) (p i64) (w i64) (i i64) (tab !f64-vec)) -> !f64-vec
     (if (fx< i m)
       (init-tab a b c m p w (fx+ i 1) (init-con-row a (fx* i p) (fx* i w) p (f64-vec-ref b i) 0 tab))
       (let (((t1 !f64-vec) (init-obj-row c (fx* m w) p 0 tab)))
         (f64-vec-set t1 (fx+ (fx* (fx+ m 1) w) p) 1.0))))
-
   ;; Sets labels in increasing order so Bland's rule can compare original identities.
   (def- labels ((v !i32-vec) (i i64) (size i64) (base i64)) -> !i32-vec
     (if (fx= i size) v (labels (i32-vec-set v i (fx+ base i)) (fx+ i 1) size base)))
-
   ;; Copies pivot row r into disjoint scratch piv-buf[0..width) for SLP-vectorized row elimination.
   (def- copy-piv! ((tab &f64-vec) (rbase i64) (j i64) (width i64) (piv !f64-vec)) -> !f64-vec
     (if (fx>= j width) piv
       (copy-piv! tab rbase (fx+ j 1) width (f64-vec-set piv j (f64-vec-ref tab (fx+ rbase j))))))
-
   ;; Normalizes pivot row r in place from piv-buf by direct division (exact on integer multiples).
   (def- normalize-piv! ((tab !f64-vec) (piv &f64-vec) (rbase i64) (s i64) (j i64) (width i64) (divisor f64)) -> !f64-vec
     (if (fx>= j width)
       (f64-vec-set tab (fx+ rbase s) (f64/ 1.0 divisor))
       (normalize-piv! (f64-vec-set tab (fx+ rbase j) (f64/ (f64-vec-ref piv j) divisor))
         piv rbase s (fx+ j 1) width divisor)))
-
   ;; Subtracts factor * piv[j] from tab[ibase + j] in place with disjoint buffers (#505 BCE + #641 AVX2 SLP).
   (def- elim-row! ((tab !f64-vec) (piv &f64-vec) (ibase i64) (j i64) (width i64) (factor f64)) -> !f64-vec
     (if (fx>= j width) tab
       (let ((ij (fx+ ibase j)))
         (elim-row! (f64-vec-set tab ij (f64- (f64-vec-ref tab ij) (f64* factor (f64-vec-ref piv j))))
           piv ibase (fx+ j 1) width factor))))
-
   ;; Updates every non-pivot row in place on the flat tableau (zero allocations), then normalizes row r.
   (def- eliminate! ((tab !f64-vec) (piv &f64-vec) (width i64) (nrows i64) (row i64) (s i64)
                     (i i64) (ibase i64) (divisor f64)) -> !f64-vec
@@ -60,7 +51,6 @@
              (let (((t1 !f64-vec) (elim-row! tab piv ibase 0 width factor)))
                (eliminate! (f64-vec-set t1 is (f64- 0.0 factor))
                  piv width nrows row s (fx+ i 1) (fx+ ibase width) divisor)))))))
-
   ;; Picks the smallest eligible nonbasic identity by Bland's rule among costs below neg, ignoring the artificial variable (-1 if
   ;; optimal).
   (def- find-entering ((tab &f64-vec) (free &i32-vec) (p i64) (obase i64) (j i64) (best i64) (neg f64)) -> i64
@@ -69,7 +59,6 @@
       ((not (f64< (f64-vec-ref tab (fx+ obase j)) neg)) (find-entering tab free p obase (fx+ j 1) best neg))
       (t (let ((k (i32-vec-ref free j)))
            (find-entering tab free p obase (fx+ j 1) (if (and (fx>= k 0) (or (fx< best 0) (fx< k (i32-vec-ref free best)))) j best) neg)))))
-
   ;; Applies the minimum ratio test with Bland's label order for equal ratios (-1 if unbounded).
   (def- find-leaving ((tab &f64-vec) (basis &i32-vec) (m i64) (p i64) (w i64)
                       (s i64) (i i64) (ibase i64) (best i64) (ratio f64) (eps f64)) -> i64
@@ -84,14 +73,12 @@
                         (and (f64= q ratio) (fx< (i32-vec-ref basis i) (i32-vec-ref basis best))))))
             (find-leaving tab basis m p w s (fx+ i 1) (fx+ ibase w)
               (if use i best) (if use q ratio) eps))))))
-
   ;; Finds the artificial basic row if still present after phase I (-1 if already nonbasic).
   (def- find-art-row ((basis &i32-vec) (m i64) (i i64)) -> i64
     (cond
       ((fx= i m) -1)
       ((fx< (i32-vec-ref basis i) 0) i)
       (t (find-art-row basis m (fx+ i 1)))))
-
   ;; Picks the largest-magnitude eligible column to expel a zero artificial basic variable (-1 if none).
   (def- find-remove-col ((tab &f64-vec) (free &i32-vec) (p i64) (rbase i64)
                          (j i64) (best i64) (old f64) (eps f64)) -> i64
@@ -101,7 +88,6 @@
              (use (and (fx>= id 0) (f64> z eps)
                        (or (f64> z old) (and (f64= z old) (fx< id (i32-vec-ref free best)))))))
         (find-remove-col tab free p rbase (fx+ j 1) (if use j best) (if use z old) eps))))
-
   ;; Extracts primal variables, treating nonbasic coordinates as zero; empty when a basic variable drifted below -eps.
   (def- primal ((tab &f64-vec) (basis &i32-vec) (m i64) (p i64) (w i64) (i i64) (rhs-off i64) (eps f64) (x !f64-vec)) -> f64-vec
     (if (fx= i m) x
@@ -109,20 +95,17 @@
         (if (f64< v (f64- 0.0 eps)) (f64-vec-make 0 0.0)
           (primal tab basis m p w (fx+ i 1) (fx+ rhs-off w) eps
             (if (and (fx>= idx 0) (fx< idx p)) (f64-vec-set x idx (if (f64> v 0.0) v 0.0)) x))))))
-
   ;; Checks finiteness of the flat tableau with one AVX2 sum pass (falling back to scalar on overflow).
   (def- tab-finite-scan? ((tab &f64-vec) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((x (f64-vec-ref tab i)))
         (and (f64= (f64- x x) 0.0) (tab-finite-scan? tab (fx+ i 1) n)))))
-
   ;; Fast finiteness check on the borrowed flat tableau.
   (def- tab-finite? ((tab &f64-vec)) -> bool
     (let ((sz (f64-vec-len tab)))
       (if (fx>= sz 16)
         (let ((s (f64-vec-sum tab))) (or (f64= (f64- s s) 0.0) (tab-finite-scan? tab 0 sz)))
         (tab-finite-scan? tab 0 sz))))
-
   ;; Runs simplex in a single self-tail-recursive loop (O(1) Wasm32 stack) with zero per-pivot heap allocations. A pivot at row r and
   ;; column s is pending when s >= 0; the loop applies it first and then looks for the next one.
   (def- simplex ((tab !f64-vec) (piv !f64-vec) (basis !i32-vec) (free !i32-vec) (m i64) (p i64)
@@ -159,32 +142,27 @@
                        (let* (((t1 !f64-vec) (if (f64= res0 0.0) tab (f64-vec-set tab rj 0.0)))
                               (col (find-remove-col t1 free p rbase 0 -1 0.0 eps)))
                          (simplex t1 piv basis free m p nil eps left ar col))))))))))))))
-
   ;; Finds the most negative RHS before installing the artificial variable.
   (def- min-rhs ((b f64-vec) (i i64) (best i64) (size i64)) -> i64
     (if (fx= i size) best
       (min-rhs b (fx+ i 1) (if (f64< (f64-vec-ref b i) (f64-vec-ref b best)) i best) size)))
-
   ;; Compensates the original-space row residual before comparing it with the caller's tolerance.
   (def- row-residual ((a f64-vec) (x f64-vec) (off i64) (p i64) (j i64) (sum f64) (comp f64)) -> f64
     (if (fx= j p) (f64+ sum comp)
       (let* ((v (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j))) (s (f64+ sum v))
              (c (if (f64> (n/abs sum) (n/abs v)) (f64+ (f64- sum s) v) (f64+ (f64- v s) sum))))
         (row-residual a x off p (fx+ j 1) s (f64+ comp c)))))
-
   ;; Returns the maximum of acc and every original-space row residual of x (+inf when one is not finite): acc itself exactly when all
   ;; inequalities hold to within acc. A feasible tableau alone is not a primal certificate.
   (def- max-residual ((a f64-vec) (b f64-vec) (x f64-vec) (p i64) (i i64) (acc f64)) -> f64
     (if (fx= i (f64-vec-len b)) acc
       (let ((r (row-residual a x (fx* i p) p 0 (f64- 0.0 (f64-vec-ref b i)) 0.0)))
         (if (not (n/finite? r)) (f64/ 1.0 0.0) (max-residual a b x p (fx+ i 1) (if (f64> r acc) r acc))))))
-
   ;; Publishes the objective evaluated at the exact primal vector returned to the caller.
   (def- certificate ((a f64-vec) (b f64-vec) (c f64-vec) (x f64-vec) (eps f64)) -> (res/Result LPSolution str)
     (let ((value (f64-vec-dot c x)))
       (if (and (n/finite? value) (f64= (max-residual a b x (f64-vec-len x) 0 eps) eps))
         (res/Ok (make-lpsolution x value)) (res/Err "lp-simplex: failed primal certificate"))))
-
   ;; Builds a fresh tableau and runs simplex at teps (with or without Phase I), then verifies the primal certificate at eps.
   (def- lp-run ((a f64-vec) (b f64-vec) (c f64-vec) (m i64) (p i64) (r i64) (use-p1 bool) (teps f64) (eps f64) (limit i64))
       -> (res/Result LPSolution str)
@@ -193,12 +171,10 @@
                (i32-vec-set (labels (i32-vec-make (fx+ p 1) 0) 0 p 0) p -1) m p use-p1 teps limit r (if use-p1 p -1))
         ((res/Err e) (res/Err e))
         ((res/Ok x) (certificate a b c x eps)))))
-
   ;; sol unless s2, feasible to within tol, has a larger objective.
   (def- better ((a f64-vec) (b f64-vec) (sol LPSolution) (s2 LPSolution) (tol f64)) -> LPSolution
     (let ((x (lpsolution-x s2)))
       (if (and (f64> (lpsolution-value s2) (lpsolution-value sol)) (f64= (max-residual a b x (f64-vec-len x) 0 tol) tol)) s2 sol)))
-
   ;; Maximizes a linear objective from flat row-major inequalities; no implicit equalities or bounds. When the most negative RHS is
   ;; within eps of zero, a run with a tighter phase I and one without it may replace the first solution by a better one.
   (def lp-simplex ((a f64-vec) (b f64-vec) (c f64-vec) (eps f64) (limit i64)) -> (res/Result LPSolution str)

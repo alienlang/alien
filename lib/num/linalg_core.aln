@@ -3,7 +3,6 @@
 ;;; Pure (`--caps none --strict-types`). Provides the `Matrix` struct, strict overflow/finiteness/dimension
 ;;; validation (`0` raises on any input), cache-blocked transpose, norms, trace, Frobenius dot product,
 ;;; row/column packing helpers, and cache-tiled AVX2+FMA3 `mat-mul` / `pmap-vec` `mat-mul-par`.
-
 (module num.linalg_core
   (export mat-max-elems mat-eps
           Matrix matrix-p make-matrix matrix-rows matrix-cols matrix-data
@@ -19,37 +18,28 @@
           GemmPairCtx make-gemmpairctx gemm-2x3-k gemm-1x3-k
           mat-mul mat-mul-par
           tridiag-steqr-vecs tridiag-steqr-vals)
-
   (import result :as res)
-
   ;; The mat-max-elems bound as a literal.
   (defmacro max-elems () 16777216)
-
   ;; Hard upper bound on matrix elements (16M f64s = 128 MiB, safely below runtime 33.5M vector limit).
   (def mat-max-elems () -> i64 (max-elems))
-
   ;; IEEE-754 double precision machine epsilon (2^-52).
   (def mat-eps () -> f64 2.220446049250313e-16)
-
   ;; Row-major dense f64 matrix; data has length rows * cols.
   (struct Matrix
     (rows i64)
     (cols i64)
     (data f64-vec))
-
   ;; f64-finite-p inline.
   (defmacro fin-p (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
-
   ;; |x| inline, keeping -0.0.
   (defmacro abs-m (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
-
   ;; Returns |x| in IEEE-754 f64 (maps -0.0 to 0.0).
   (def f64-abs ((x f64)) -> f64
     (cond
       ((f64< x 0.0) (f64- 0.0 x))
       ((f64= x 0.0) 0.0)
       (t x)))
-
   ;; Overflow- and underflow-safe sqrt(a^2 + b^2) honoring IEEE-754 infinities (+Inf even with NaN) and NaN.
   (def f64-hypot ((a f64) (b f64)) -> f64
     (let* ((aa (f64-abs a)) (bb (f64-abs b)) (inf (f64/ 1.0 0.0)))
@@ -61,22 +51,17 @@
            (if (f64= hi 0.0)
              0.0
              (let ((r (f64/ lo hi))) (f64* hi (f64sqrt (f64+ 1.0 (f64* r r)))))))))))
-
   ;; Returns |mag| with the sign of sgn (+ for sgn >= 0.0, - for sgn < 0.0).
   (def f64-copysign ((mag f64) (sgn f64)) -> f64
     (let ((am (f64-abs mag)))
       (if (f64< sgn 0.0) (f64- 0.0 am) am)))
-
   ;; Returns t iff x is finite (neither NaN nor +/-inf).
   (def f64-finite-p ((x f64)) -> bool (fin-p x))
-
   ;; Tail loop verifying every element of v[i..n-1] is finite.
   (def- all-finite-loop ((v &f64-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((fin-p (f64-vec-ref v i)) (all-finite-loop v (fx+ i 1) n)) (t nil)))
-
   ;; Returns t iff every element in v is finite (AVX2 f64-vec-sum fast path: a finite sum proves no NaN/Inf).
   (def f64-vec-all-finite-p ((v f64-vec)) -> bool (if (fin-p (f64-vec-sum v)) t (all-finite-loop v 0 (f64-vec-len v))))
-
   ;; Overflow-free non-negative multiplication returning -1 when negative or > limit.
   (def checked-mul-max ((a i64) (b i64) (limit i64)) -> i64
     (cond
@@ -84,25 +69,21 @@
       ((or (fx= a 0) (fx= b 0)) 0)
       ((fx> a (fx/ limit b)) -1)
       (t (fx* a b))))
-
   ;; Allocates a fresh unique !f64-vec of length n initialized to val (bounded by mat-max-elems to prevent OOM).
   (def alloc-filled-f64 ((n i64) (val f64)) -> !f64-vec
     (if (or (fx<= n 0) (fx> n (max-elems)))
       (f64-vec-make 0 0.0)
       (f64-vec-make n val)))
-
   ;; Allocates a fresh unique !f64-vec of length n initialized to 0.0 (bounded by mat-max-elems to prevent OOM).
   (def alloc-zeros-f64 ((n i64)) -> !f64-vec
     (if (or (fx<= n 0) (fx> n (max-elems)))
       (f64-vec-make 0 0.0)
       (f64-vec-make n 0.0)))
-
   ;; Computes exact 2^e as a normal f64 for any integer e in [-1022, 1023] by binary exponentiation.
   (def- pow2-pos-loop ((e i64) (base f64) (acc f64)) -> f64
     (if (fx<= e 0)
       acc
       (pow2-pos-loop (fxshr e 1) (f64* base base) (if (fx= (fxand e 1) 1) (f64* acc base) acc))))
-
   ;; Returns exact f64 power of two 2^e (0.0 below -1074, +Inf above 1023; safe on MIN_FIXNUM).
   (def pow2-f64 ((e i64)) -> f64
     (cond
@@ -111,7 +92,6 @@
       ((fx< e -1074) 0.0)
       ((fx> e 0) (pow2-pos-loop e 2.0 1.0))
       (t (pow2-pos-loop (fx- 0 e) 0.5 1.0))))
-
   ;; Returns the exponent for scaling a positive finite v into [1, 2).
   ;; For a subnormal, the leading mantissa bit at k represents 2^(k - 1074), where k = 63 - clz.
   (def- find-pow2-exp ((v f64)) -> i64
@@ -119,7 +99,6 @@
       (if (u64= eb 0)
         (fx+ 1011 (i64-clz (f64->bits v)))
         (let ((k (u64->i64 eb))) (if (fixnump k) (fx- 1023 k) 0)))))
-
   ;; Returns split powers of two mapping a positive finite maximum into [1, 2).
   ;; Each half and its inverse fit a normal exponent; reuse literals when either half is zero.
   (def pow2-unit-factors ((amax f64)) -> (tuple f64 f64 f64 f64)
@@ -133,22 +112,18 @@
           (t (let* ((e1 (fxshr e 1)) (e2 (fx- e e1)))
                (vec (bits->f64 (u64-shl (fx+ 1023 e1) 52)) (bits->f64 (u64-shl (fx+ 1023 e2) 52))
                     (bits->f64 (u64-shl (fx- 1023 e1) 52)) (bits->f64 (u64-shl (fx- 1023 e2) 52)))))))))
-
   ;; Skips scaling in the safe band for kernels that do not need unit-scale input.
   (def pow2-scale-factors ((amax f64)) -> (tuple f64 f64 f64 f64)
     (if (and (not (f64< amax 1.0e-60)) (not (f64> amax 1.0e+60)))
       (vec 1.0 1.0 1.0 1.0)
       (pow2-unit-factors amax)))
-
   ;; Applies two-step exact power-of-two scaling (s1 then s2) to an f64-vec (no-op when s1 = s2 = 1.0).
   (def scale-f64-vec-2step ((v f64-vec) (s1 f64) (s2 f64)) -> f64-vec
     (let ((v1 (if (f64= s1 1.0) v (f64-vec-scale v s1))))
       (if (f64= s2 1.0) v1 (f64-vec-scale v1 s2))))
-
   ;; Applies two-step exact power-of-two scaling (s1 then s2) to a scalar f64.
   (def scale-f64-2step ((x f64) (s1 f64) (s2 f64)) -> f64
     (f64* (f64* x s1) s2))
-
   ;; Inner FBIP copy loop over pre-validated slices [src-off+i..src-off+count) -> [dst-off+i..dst-off+count).
   (def- copy-f64-into-loop ((src f64-vec) (src-off i64) (dst !f64-vec) (dst-off i64) (i i64) (count i64)) -> !f64-vec
     (if (fx>= i count)
@@ -156,7 +131,6 @@
       (copy-f64-into-loop src src-off
         (f64-vec-set dst (fx+ dst-off i) (f64-vec-ref src (fx+ src-off i)))
         dst-off (fx+ i 1) count)))
-
   ;; Copies count lanes from src[src-off+i..] into dst[dst-off+i..] in place via single-latch 256-bit AVX2 SLP (no-op on OOB).
   (def copy-f64-into ((src f64-vec) (src-off i64) (dst !f64-vec) (dst-off i64) (i i64) (count i64)) -> !f64-vec
     (let ((sl (f64-vec-len src)) (dl (f64-vec-len dst)))
@@ -165,7 +139,6 @@
               (fx> count (fx- sl src-off)) (fx> count (fx- dl dst-off)))
         dst
         (copy-f64-into-loop src src-off dst dst-off i count))))
-
   ;; Runs ok when a rows x cols shape (each and the product within max-elems, so that the product cannot wrap) matches a buffer of dl
   ;; lanes, else err applied to the error text.
   (defmacro dims-case (rows cols dl err ok)
@@ -175,36 +148,29 @@
         (,@err "linalg: matrix dimensions exceed maximum limit"))
        ((not (fx= ,dl (fx* ,rows ,cols))) (,@err "linalg: matrix data length does not match rows * cols"))
        (t ,ok)))
-
   ;; The element count of a valid shape over dl lanes, or -1 and the error text.
   (def- check-dims ((rows i64) (cols i64) (dl i64)) -> (values i64 str)
     (dims-case rows cols dl (values -1) (values dl "")))
-
   ;; check-dims of m plus the finiteness of its elements.
   (def- check-mat ((m Matrix)) -> (values i64 str)
     (let ((d (matrix-data m)))
       (bind ((tot i64) (e str)) (check-dims (matrix-rows m) (matrix-cols m) (f64-vec-len d))
         (if (or (fx< tot 0) (fin-p (f64-vec-sum d)) (all-finite-loop d 0 tot)) (values tot e)
           (values -1 "linalg: matrix contains non-finite values")))))
-
   ;; Runs body with tot bound to the element count of the valid Matrix m, else returns its Err.
   (defmacro with-mat (m tot body)
     `(bind ((,tot i64) (e# str)) (check-mat ,m) (if (fx< ,tot 0) (res/Err e#) ,body)))
-
   ;; with-mat without the finiteness scan.
   (defmacro with-dims (m tot body)
     `(bind ((,tot i64) (e# str)) (check-dims (matrix-rows ,m) (matrix-cols ,m) (f64-vec-len (matrix-data ,m)))
        (if (fx< ,tot 0) (res/Err e#) ,body)))
-
   ;; Validates dimensions (each <= mat-max-elems), element count, buffer length, and finiteness to build a Matrix.
   (def mat-new ((rows i64) (cols i64) (data f64-vec)) -> (res/Result Matrix str)
     (dims-case rows cols (f64-vec-len data) (res/Err)
       (if (f64-vec-all-finite-p data) (res/Ok (make-matrix rows cols data)) (res/Err "linalg: matrix contains non-finite values"))))
-
   ;; Validates that Matrix has consistent dimensions, buffer length, and only finite elements, returning rows * cols.
   (def mat-validate ((m Matrix)) -> (res/Result i64 str)
     (bind ((tot i64) (e str)) (check-mat m) (let ((out (res/Ok tot))) (if (fx< tot 0) (res/Err e) out))))
-
   ;; Checks purely relative symmetry |aij - aji| <= 1e-12 * max(|aij|, |aji|) and rejects non-finite (Inf/NaN) pairs.
   (def- sym-pair-ok ((aij f64) (aji f64)) -> bool
     (let ((d0 (f64- aij aji)))
@@ -215,7 +181,6 @@
                (m2 (abs-m aji))
                (sc (if (f64> m1 m2) m1 m2)))
           (and (f64= (f64- diff diff) 0.0) (not (f64> diff (f64* 1.0e-12 sc))))))))
-
   ;; Checks symmetry across one row of an upper-triangle tile [j..j1) with 4x unrolling, running jn=j*n, and zero-call exact fast path.
   (def- sym-check-row ((d &f64-vec) (i i64) (in0 i64) (j i64) (jn i64) (j1 i64) (n i64)) -> bool
     (cond
@@ -235,7 +200,6 @@
          (sym-check-row d i in0 (fx+ j 1) (fx+ jn n) j1 n)
          nil))
       (t t)))
-
   ;; Checks symmetry within one 16 x 16 upper-triangle tile [i0..i1) x [j0..j1).
   (def- sym-check-tile ((d &f64-vec) (i i64) (i1 i64) (j0 i64) (j1 i64) (n i64)) -> bool
     (if (fx>= i i1)
@@ -244,7 +208,6 @@
         (if (sym-check-row d i (fx* i n) js (fx* js n) j1 n)
           (sym-check-tile d (fx+ i 1) i1 j0 j1 n)
           nil))))
-
   ;; Checks symmetry across upper-triangle 16 x 16 blocks to avoid stride-2048 L1d conflict misses.
   (def- sym-check-loop ((d &f64-vec) (i0 i64) (j0 i64) (n i64)) -> bool
     (cond
@@ -256,59 +219,47 @@
          (if (sym-check-tile d i0 i1 j0 j1 n)
            (sym-check-loop d i0 (fx+ j0 16) n)
            nil)))))
-
   ;; Verifies every diagonal entry d[i*n + i] is finite (neither NaN nor +/-Inf).
   (def- sym-diag-ok ((d f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((f64-finite-p (f64-vec-ref d (fx+ (fx* i n) i))) (sym-diag-ok d (fx+ i 1) n))
       (t nil)))
-
   ;; True when an n x n square fits a buffer of l lanes (at most 2^25, so n * n cannot wrap here).
   (defmacro square-fits? (n l) `(and (fx>= ,n 0) (fx<= ,n ,l) (fx<= (fx* ,n ,n) ,l)))
-
   ;; Returns t iff flat n x n row-major data d is in-bounds, finite on its diagonal, and symmetric within 1e-12 relative tolerance.
   (def mat-sym-p ((d f64-vec) (n i64)) -> bool
     (and (square-fits? n (f64-vec-len d)) (sym-diag-ok d 0 n) (sym-check-loop d 0 0 n)))
-
   ;; Extracts strict lower triangle + unit diagonal into flat L (row r, cols 0..r).
   (def- unpack-l-row ((lu f64-vec) (dst !f64-vec) (roff i64) (j i64) (r i64)) -> !f64-vec
     (if (fx< j r)
       (unpack-l-row lu (f64-vec-set dst (fx+ roff j) (f64-vec-ref lu (fx+ roff j))) roff (fx+ j 1) r)
       (f64-vec-set dst (fx+ roff r) 1.0)))
-
   ;; Inner row loop extracting unit-lower-triangular L from validated flat LU into dst.
   (def- unpack-l-loop ((lu f64-vec) (dst !f64-vec) (r i64) (n i64)) -> f64-vec
     (if (fx>= r n) dst (unpack-l-loop lu (unpack-l-row lu dst (fx* r n) 0 r) (fx+ r 1) n)))
-
   ;; Runs one flat LU unpacking loop over all rows from r when an n x n square fits both buffers.
   (defmacro unpack-lu (loop)
     `(if (and (fx>= r 0) (square-fits? n (f64-vec-len lu)) (fx<= (fx* n n) (f64-vec-len dst))) (,loop lu dst r n) dst))
-
   ;; Extracts all n rows of unit-lower-triangular L from combined flat LU into dst (no-op when they do not fit).
   (def unpack-l-flat ((lu f64-vec) (dst !f64-vec) (r i64) (n i64)) -> f64-vec (unpack-lu unpack-l-loop))
-
   ;; Inner row loop extracting upper triangle U from validated flat LU into dst.
   (def- unpack-u-loop ((lu f64-vec) (dst !f64-vec) (r i64) (n i64)) -> f64-vec
     (if (fx>= r n)
       dst
       (let ((off (fx+ (fx* r n) r)))
         (unpack-u-loop lu (copy-f64-into lu off dst off 0 (fx- n r)) (fx+ r 1) n))))
-
   ;; Extracts upper triangle (cols r..n-1) of all n rows from combined flat LU into dst (no-op when they do not fit).
   (def unpack-u-flat ((lu f64-vec) (dst !f64-vec) (r i64) (n i64)) -> f64-vec (unpack-lu unpack-u-loop))
-
   ;; Updates per-column upper-triangle maxima peaks[c] = max(peaks[c], |lu[r*n + c]|) across row r.
   (def- u-peaks-row ((lu f64-vec) (peaks !f64-vec) (roff i64) (c i64) (n i64)) -> !f64-vec
     (if (fx>= c n)
       peaks
       (let* ((v (f64-vec-ref lu (fx+ roff c))) (av (abs-m v)))
         (u-peaks-row lu (if (f64> av (f64-vec-ref peaks c)) (f64-vec-set peaks c av) peaks) roff (fx+ c 1) n))))
-
   ;; Computes per-column upper-triangle maxima max_{0<=r<=c} |U[r, c]| in one row-major pass.
   (def- u-peaks-all ((lu f64-vec) (peaks !f64-vec) (r i64) (n i64)) -> f64-vec
     (if (fx>= r n) peaks (u-peaks-all lu (u-peaks-row lu peaks (fx* r n) r n) (fx+ r 1) n)))
-
   ;; Verifies every diagonal entry satisfies |U[j, j]| > 1e-15 * peaks[j].
   (def- u-diag-ok-loop ((lu f64-vec) (peaks f64-vec) (j i64) (n i64)) -> bool
     (if (fx>= j n)
@@ -317,21 +268,18 @@
         (if (or (f64= ujj 0.0) (not (f64> ujj (f64* 1.0e-15 (f64-vec-ref peaks j)))))
           t
           (u-diag-ok-loop lu peaks (fx+ j 1) n)))))
-
   ;; Fast diagonal screen: returns 0 (guaranteed non-singular), 1 (exact zero diag), or 2 (needs exact per-column check).
   (def- u-diag-fast-screen ((lu f64-vec) (thresh f64) (j i64) (n i64)) -> i64
     (if (fx>= j n)
       0
       (let* ((v (f64-vec-ref lu (fx+ (fx* j n) j))) (ujj (abs-m v)))
         (cond ((f64= ujj 0.0) 1) ((not (f64> ujj thresh)) 2) (t (u-diag-fast-screen lu thresh (fx+ j 1) n))))))
-
   ;; Checks per-column LU singularity reusing cached ||lu||_F^2 ss (fails closed on negative/out-of-bounds n).
   (def u-zero-diag-p ((lu f64-vec) (ss f64) (n i64)) -> bool
     (let ((st (cond ((not (square-fits? n (f64-vec-len lu))) 1)
                     ((and (f64-finite-p ss) (f64> ss 0.0)) (u-diag-fast-screen lu (f64* 2.0e-15 (f64sqrt ss)) 0 n))
                     (t 2))))
       (cond ((fx= st 0) nil) ((fx= st 1) t) (t (u-diag-ok-loop lu (u-peaks-all lu (f64-vec-make n 0.0) 0 n) 0 n)))))
-
   ;; Normalizes non-zero finite mantissa into [0.5, 2.0) by exact power-of-two shifts, updating binary exponent exp2.
   (def- det-norm ((m f64) (e i64)) -> (values f64 i64)
     (if (or (not (f64-finite-p m)) (f64= m 0.0))
@@ -345,7 +293,6 @@
           ((f64< am 2.3283064365386963e-10) (det-norm (f64* m 4.294967296e+9) (fx- e 32)))
           ((f64< am 0.5) (det-norm (f64* m 2.0) (fx- e 1)))
           (t (values m e))))))
-
   ;; Multiplies diagonal entries U[j, j] in normalized (mantissa, exp2) form (returns non-finite mantissa on NaN/Inf).
   (def- det-prod-loop ((lu f64-vec) (j i64) (n i64) (m f64) (e i64)) -> (values f64 i64)
     (if (fx>= j n)
@@ -356,7 +303,6 @@
           ((f64= uj 0.0) (values 0.0 0))
           (t (bind ((um f64) (ue i64)) (det-norm uj 0)
                (bind ((m1 f64) (e1 i64)) (det-norm (f64* m um) (fx+ e ue)) (det-prod-loop lu (fx+ j 1) n m1 e1))))))))
-
   ;; Reconstructs signed determinant from combined flat LU diagonal without intermediate overflow or non-finite hangs.
   (def det-from-lu ((lu f64-vec) (n i64) (sgn i64)) -> (res/Result f64 str)
     (if (not (square-fits? n (f64-vec-len lu)))
@@ -368,38 +314,32 @@
           ((fx> e 1024) (res/Err "linalg: determinant overflow"))
           (t (let* ((e1 (fx/ e 2)) (d (f64* (f64* m (pow2-f64 e1)) (pow2-f64 (fx- e e1)))))
                (if (f64-finite-p d) (res/Ok d) (res/Err "linalg: determinant overflow"))))))))
-
   ;; Unblocked pivot search on small flat n x n lu[i*n + k] for i in [k, n).
   (def- lu-sm-piv ((lu &f64-vec) (k i64) (n i64) (i i64) (best-i i64) (best-v f64)) -> i64
     (if (fx>= i n) best-i
       (let* ((x (f64-vec-ref lu (fx+ (fx* i n) k))) (v (abs-m x)))
         (if (f64> v best-v) (lu-sm-piv lu k n (fx+ i 1) i v) (lu-sm-piv lu k n (fx+ i 1) best-i best-v)))))
-
   ;; Swaps two full rows o1 and o2 of small flat n x n lu across columns [j, n).
   (def- lu-sm-swap ((v !f64-vec) (o1 i64) (o2 i64) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) v
       (let* ((p1 (fx+ o1 j)) (p2 (fx+ o2 j)) (v1 (f64-vec-ref v p1)) (v2 (f64-vec-ref v p2)))
         (lu-sm-swap (f64-vec-set (f64-vec-set v p1 v2) p2 v1) o1 o2 (fx+ j 1) n))))
-
   ;; Unblocked column scaling lu[i*n + k] /= pv for i in [k+1, n) with subnormal division fallback.
   (def- lu-sm-scale ((lu !f64-vec) (k i64) (n i64) (i i64) (pv f64) (use-mul bool) (inv f64)) -> !f64-vec
     (if (fx>= i n) lu
       (let* ((idx (fx+ (fx* i n) k)) (v (f64-vec-ref lu idx)))
         (lu-sm-scale (f64-vec-set lu idx (if use-mul (f64* v inv) (f64/ v pv))) k n (fx+ i 1) pv use-mul inv))))
-
   ;; Unblocked trailing row update lu[ro + j] += nlik * lu[ko + j] for j in [k+1, n).
   (def- lu-sm-upd-row ((lu !f64-vec) (ro i64) (ko i64) (nlik f64) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) lu
       (let ((p (fx+ ro j)))
         (lu-sm-upd-row (f64-vec-set lu p (f64+ (f64-vec-ref lu p) (f64* nlik (f64-vec-ref lu (fx+ ko j)))))
           ro ko nlik (fx+ j 1) n))))
-
   ;; Unblocked trailing update over rows i in [k+1, n) for small dense LU (n <= 16).
   (def- lu-sm-upd ((lu !f64-vec) (k i64) (ko i64) (n i64) (i i64)) -> !f64-vec
     (if (fx>= i n) lu
       (let* ((ro (fx* i n)) (lik (f64-vec-ref lu (fx+ ro k))))
         (lu-sm-upd (if (f64= lik 0.0) lu (lu-sm-upd-row lu ro ko (f64- 0.0 lik) (fx+ k 1) n)) k ko n (fx+ i 1)))))
-
   ;; Inner loop for unblocked zero-scratch right-looking LU on validated buffers (n <= 16).
   (def- lu-small-loop ((lu !f64-vec) (piv !i64-vec) (sgn i64) (k i64) (n i64)) -> (res/Result (tuple f64-vec i64-vec i64) str)
     (if (fx>= k n)
@@ -427,35 +367,29 @@
                   ((lu2 !f64-vec) (lu-sm-scale lu1 k n (fx+ k 1) pv use-mul inv))
                   ((lu3 !f64-vec) (lu-sm-upd lu2 k ko n (fx+ k 1))))
              (lu-small-loop lu3 piv1 nsgn (fx+ k 1) n)))))))
-
   ;; Unblocked zero-scratch right-looking LU with exact partial pivoting for small matrices (guards bounds and 61-bit wrap).
   (def lu-small-factor ((lu !f64-vec) (piv !i64-vec) (sgn i64) (k i64) (n i64)) -> (res/Result (tuple f64-vec i64-vec i64) str)
     (if (or (fx< k 0) (not (square-fits? n (f64-vec-len lu))) (fx< (i64-vec-len piv) n)) (res/Err "linalg: invalid LU buffer dimensions")
       (lu-small-loop lu piv sgn k n)))
-
   ;; Constructs a rows x cols zero matrix with overflow and per-axis dimension protection.
   (def mat-zeros ((rows i64) (cols i64)) -> (res/Result Matrix str)
     (dims-case rows cols (fx* rows cols) (res/Err) (res/Ok (make-matrix rows cols (alloc-zeros-f64 (fx* rows cols))))))
-
   ;; Sets diagonal entries dst[i*n + i] = 1.0 for i in [0, n).
   (def- eye-fill-loop ((dst !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n)
       dst
       (eye-fill-loop (f64-vec-set dst (fx+ (fx* i n) i) 1.0) (fx+ i 1) n)))
-
   ;; Constructs the n x n identity matrix (0x0 allowed).
   (def mat-eye ((n i64)) -> (res/Result Matrix str)
     (cond
       ((fx< n 0) (res/Err "linalg: identity dimension must be non-negative"))
       ((fx> n 4096) (res/Err "linalg: matrix element count exceeds maximum limit"))
       (t (res/Ok (make-matrix n n (eye-fill-loop (alloc-zeros-f64 (fx* n n)) 0 n))))))
-
   ;; Pushes the elements of xs onto acc: their number on top of cnt (-1 at a non-finite one) and the list.
   (def- flatten-row ((xs (list f64)) (cnt i64) (acc (list f64))) -> (values i64 (list f64))
     (if (null xs) (values cnt acc)
       (let ((v (car xs)))
         (if (f64-finite-p v) (flatten-row (cdr xs) (fx+ cnt 1) (cons v acc)) (values -1 acc)))))
-
   ;; Flattens rectangular row lists: error text, row count (-1 on an error), column count (-1 before the first row), reversed elements.
   (def- flatten-rows ((rows (list (list f64))) (nrows i64) (ncols i64) (acc (list f64))) -> (values str i64 i64 (list f64))
     (if (null rows) (values "" nrows ncols acc)
@@ -466,12 +400,10 @@
           ((or (fx> (fx+ nrows 1) (max-elems)) (fx> rc (max-elems)) (fx< (checked-mul-max (fx+ nrows 1) rc (max-elems)) 0))
            (values "linalg: matrix element count exceeds maximum limit" -1 0 nil))
           (t (flatten-rows (cdr rows) (fx+ nrows 1) rc acc1))))))
-
   ;; Constructs a Matrix from a rectangular list of f64 row lists (nil yields 0x0).
   (def mat-from-lists ((rows (list (list f64)))) -> (res/Result Matrix str)
     (bind ((e str) (m i64) (n i64) (xs (list f64))) (flatten-rows rows 0 -1 nil)
       (if (fx< m 0) (res/Err e) (res/Ok (make-matrix m (if (fx< n 0) 0 n) (f64-vec-from-list (reverse xs)))))))
-
   ;; Safe O(1) checked element read A[r, c] (validates dimensions, buffer length, bounds, and element finiteness).
   (def mat-get ((a Matrix) (r i64) (c i64)) -> (res/Result f64 str)
     (let ((rows (matrix-rows a)) (cols (matrix-cols a)) (d (matrix-data a)))
@@ -479,45 +411,37 @@
         (if (or (fx< r 0) (fx>= r rows) (fx< c 0) (fx>= c cols)) (res/Err "linalg: matrix index out of bounds")
           (let ((v (f64-vec-ref d (fx+ (fx* r cols) c))))
             (if (f64-finite-p v) (res/Ok v) (res/Err "linalg: matrix contains non-finite values")))))))
-
   ;; Validates a and b and their equal shape: nil or the first error (msg for a shape mismatch).
   (def- check-pair ((a Matrix) (b Matrix) (msg str)) -> (? str)
     (bind ((ta i64) (ea str)) (check-mat a)
       (if (fx< ta 0) ea
         (bind ((tb i64) (eb str)) (check-mat b)
           (cond ((fx< tb 0) eb) ((and (fx= (matrix-rows a) (matrix-rows b)) (fx= (matrix-cols a) (matrix-cols b))) nil) (t msg))))))
-
   ;; Ok x when x is finite, else Err msg.
   (def- finite-or ((x f64) (msg str)) -> (res/Result f64 str) (if (f64-finite-p x) (res/Ok x) (res/Err msg)))
-
   ;; The rows x cols Matrix over d when every element is finite, else Err msg.
   (def- finite-mat ((rows i64) (cols i64) (d f64-vec) (msg str)) -> (res/Result Matrix str)
     (if (f64-vec-all-finite-p d) (res/Ok (make-matrix rows cols d)) (res/Err msg)))
-
   ;; Elementwise matrix addition A + B via AVX2 f64-vec-add.
   (def mat-add ((a Matrix) (b Matrix)) -> (res/Result Matrix str)
     (let ((e (check-pair a b "linalg: matrix dimensions mismatch for add")))
       (if (null e) (finite-mat (matrix-rows a) (matrix-cols a) (f64-vec-add (matrix-data a) (matrix-data b))
                      "linalg: overflow in matrix add")
         (res/Err e))))
-
   ;; Elementwise matrix subtraction A - B via AVX2 f64-vec-axpy.
   (def mat-sub ((a Matrix) (b Matrix)) -> (res/Result Matrix str)
     (let ((e (check-pair a b "linalg: matrix dimensions mismatch for sub")))
       (if (null e)
         (finite-mat (matrix-rows a) (matrix-cols a) (f64-vec-axpy -1.0 (matrix-data b) (matrix-data a)) "linalg: overflow in matrix sub")
         (res/Err e))))
-
   ;; Scales every entry of A by finite scalar s via AVX2 f64-vec-scale.
   (def mat-scale ((a Matrix) (s f64)) -> (res/Result Matrix str)
     (if (not (f64-finite-p s)) (res/Err "linalg: scale factor must be finite")
       (with-mat a _tot
         (finite-mat (matrix-rows a) (matrix-cols a) (f64-vec-scale (matrix-data a) s) "linalg: overflow in matrix scale"))))
-
   ;; ---------------------------------------------------------------------------
   ;; Cache-Blocked Transpose & Matrix Utilities
   ;; ---------------------------------------------------------------------------
-
   ;; Copies one row r of tile [r0..r1) x [c0..c1) transposed from src (m x n) into dst (n x m) (hoists roff = r * n).
   (def- transpose-tile-row ((src f64-vec) (dst !f64-vec) (m i64) (roff i64) (r i64) (c i64) (c1 i64)) -> !f64-vec
     (if (fx>= c c1)
@@ -525,7 +449,6 @@
       (transpose-tile-row src
         (f64-vec-set dst (fx+ (fx* c m) r) (f64-vec-ref src (fx+ roff c)))
         m roff r (fx+ c 1) c1)))
-
   ;; Copies 4 rows (first at flat offset s0) x columns [c..c1) of src transposed into 4 adjacent dst lanes from row r (dst
   ;; row stride m). One 4x4 block per step on a single induction variable keeps the loop free of bounds checks.
   (def- transpose-rows4 ((dst !f64-vec) (src &f64-vec) (s0 i64) (n i64) (r i64) (c i64) (c1 i64) (m i64)) -> !f64-vec
@@ -546,7 +469,6 @@
                d3 (f64-vec-ref src (fx+ a0 3))) (fx+ d3 1) (f64-vec-ref src (fx+ a1 3)))
                (fx+ d3 2) (f64-vec-ref src (fx+ a2 3))) (fx+ d3 3) (f64-vec-ref src (fx+ a3 3)))))
         (transpose-rows4 m4 src s0 n r (fx+ c 4) c1 m))))
-
   ;; Copies one tile [r..r1) x [c0..c1) transposed from src (m x n) into dst (n x m): 4x4 blocks, then edge rows/columns.
   (def- transpose-tile ((src f64-vec) (dst !f64-vec) (m i64) (n i64)
                         (r i64) (r1 i64) (c0 i64) (c1 i64)) -> !f64-vec
@@ -562,7 +484,6 @@
                                  (transpose-tile-row src d0 m s0 r c4 c1) m s1 (fx+ r 1) c4 c1)
                                  m s2 (fx+ r 2) c4 c1) m s3 (fx+ r 3) c4 c1))))
          (transpose-tile src d1 m n (fx+ r 4) r1 c0 c1)))))
-
   ;; Iterates 32 x 32 tiles across m x n to build the transposed flat buffer.
   (def- transpose-blocked ((src f64-vec) (dst !f64-vec) (m i64) (n i64) (r0 i64) (c0 i64)) -> f64-vec
     (cond
@@ -572,41 +493,34 @@
        (let* ((r1 (if (fx< (fx+ r0 32) m) (fx+ r0 32) m))
               (c1 (if (fx< (fx+ c0 32) n) (fx+ c0 32) n)))
          (transpose-blocked src (transpose-tile src dst m n r0 r1 c0 c1) m n r0 (fx+ c0 32))))))
-
   ;; Returns a cache-blocked flat transpose of an m x n row-major buffer (n x m); guards 61-bit m*n wraparound.
   (def transpose-flat ((src f64-vec) (m i64) (n i64)) -> f64-vec
     (let ((tot (checked-mul-max m n (max-elems))))
       (if (or (fx<= tot 0) (not (fx= (f64-vec-len src) tot)))
         (f64-vec-make 0 0.0)
         (transpose-blocked src (f64-vec-make tot 0.0) m n 0 0))))
-
   ;; Returns the transpose A^T of an m x n matrix using 32 x 32 cache tiling.
   (def mat-transpose ((a Matrix)) -> (res/Result Matrix str)
     (with-mat a tot
       (let ((m (matrix-rows a)) (n (matrix-cols a)))
         (res/Ok (make-matrix n m (transpose-blocked (matrix-data a) (f64-vec-make tot 0.0) m n 0 0))))))
-
   ;; Inner loop scanning maximum |v[i]| over pre-validated range [i..n).
   (def- vec-max-abs-loop ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
     (if (fx>= i n)
       best
       (let* ((x (f64-vec-ref v i)) (av (cond ((f64< x 0.0) (f64- 0.0 x)) ((f64= x 0.0) 0.0) (t x))))
         (vec-max-abs-loop v (fx+ i 1) n (if (f64> av best) av best)))))
-
   ;; Finds maximum |v[i]| over v[i..n-1] for overflow-safe norm and decomposition scaling (returns best on OOB).
   (def vec-max-abs ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
     (if (or (fx< i 0) (fx<= n i) (fx> n (f64-vec-len v)))
       best
       (vec-max-abs-loop v i n best)))
-
   ;; Computes the SIMD dot product of two statically equal-length f64 vectors.
   (def (vec-dot-n N) ((a (f64-vec N)) (b (f64-vec N))) -> f64
     (f64-vec-dot a b))
-
   ;; Computes alpha * x + y over statically equal-length f64 vectors, preserving length N with O(1) stack.
   (def (vec-axpy-n N) ((alpha f64) (x (f64-vec N)) (y (f64-vec N))) -> (f64-vec N)
     (f64-vec-add (f64-vec-scale x alpha) y))
-
   ;; Finds max |v[i]| propagating NaN for the scaled norm fallback with zero inner-loop bounds checks at -O2.
   (def- norm2-max-abs ((v f64-vec) (i i64) (best f64)) -> f64
     (if (fx< i (f64-vec-len v))
@@ -615,14 +529,12 @@
           (norm2-max-abs v (fx+ i 1) (if (f64> a best) a best))
           a))
       best))
-
   ;; Accumulates sum of (v[i] / mx)^2 for the scaled norm fallback with zero inner-loop bounds checks at -O2.
   (def- norm2-scaled-sq ((v f64-vec) (mx f64) (i i64) (acc f64)) -> f64
     (if (fx< i (f64-vec-len v))
       (let ((q (f64/ (f64-vec-ref v i) mx)))
         (norm2-scaled-sq v mx (fx+ i 1) (f64+ acc (f64* q q))))
       acc))
-
   ;; Computes the overflow- and underflow-safe Euclidean norm of a length-indexed f64 vector (SIMD fast path).
   (def (vec-norm2-n N) ((v (f64-vec N))) -> f64
     (let ((ss (f64-vec-dot v v)))
@@ -632,7 +544,6 @@
           (if (or (f64= mx 0.0) (not (f64-finite-p mx)))
             mx
             (f64* mx (f64sqrt (norm2-scaled-sq v mx 0 0.0))))))))
-
   ;; Returns the Frobenius norm ||A||_F with overflow- and underflow-safe scaling.
   (def mat-norm-fro ((a Matrix)) -> (res/Result f64 str)
     (with-mat a tot
@@ -644,11 +555,9 @@
               (res/Ok 0.0)
               (let* ((sf (pow2-scale-factors mx)) (sd (scale-f64-vec-2step d (at sf 0) (at sf 1))))
                 (finite-or (scale-f64-2step (f64sqrt (f64-vec-dot sd sd)) (at sf 2) (at sf 3)) "linalg: overflow in mat-norm-fro"))))))))
-
   ;; Loads |d[p]| without a branch (+0.0 for either zero), so random signs cannot stall the row sums.
   (defmacro abs-lane (d p)
     `(let* ((x# (f64-vec-ref ,d ,p)) (nx# (f64- 0.0 x#))) (if (f64< nx# x#) x# nx#)))
-
   ;; Computes max_i sum_j |A[i, j]| two rows at a time, summing each row left to right: p walks the first row up to e and
   ;; the second row starts st lanes later. An odd last row pairs with itself.
   (def- norm-inf-loop ((d &f64-vec) (p i64) (e i64) (st i64) (cols i64) (s0 f64) (s1 f64) (best f64)) -> f64
@@ -658,34 +567,28 @@
         (if (fx<= left 0)
           b1
           (norm-inf-loop d q (fx+ q cols) (if (fx> left cols) cols 0) cols 0.0 0.0 b1)))))
-
   ;; Returns the infinity norm (maximum absolute row sum) of A (Err on overflow).
   (def mat-norm-inf ((a Matrix)) -> (res/Result f64 str)
     (with-mat a tot
       (if (fx= tot 0) (res/Ok 0.0)
         (finite-or (norm-inf-loop (matrix-data a) 0 0 0 (matrix-cols a) 0.0 0.0 0.0) "linalg: overflow in mat-norm-inf"))))
-
   ;; Sums diagonal entries A[i, i] for i in [0, n).
   (def- trace-loop ((d f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n)
       acc
       (trace-loop d (fx+ i 1) n (f64+ acc (f64-vec-ref d (fx+ (fx* i n) i))))))
-
   ;; Returns the trace of a square matrix (Err if non-square or on overflow).
   (def mat-trace ((a Matrix)) -> (res/Result f64 str)
     (with-mat a _tot
       (if (not (fx= (matrix-rows a) (matrix-cols a))) (res/Err "linalg: trace requires a square matrix")
         (finite-or (trace-loop (matrix-data a) 0 (matrix-cols a) 0.0) "linalg: overflow in mat-trace"))))
-
   ;; Returns the Frobenius inner product sum_{i,j} A[i,j] * B[i,j] via AVX2 f64-vec-dot (Err on overflow).
   (def mat-dot ((a Matrix) (b Matrix)) -> (res/Result f64 str)
     (let ((e (check-pair a b "linalg: matrix dimensions mismatch for dot")))
       (if (null e) (finite-or (f64-vec-dot (matrix-data a) (matrix-data b)) "linalg: overflow in mat-dot") (res/Err e))))
-
   ;; ---------------------------------------------------------------------------
   ;; Row / Column Vector Packing Helpers (Shared with Decompositions)
   ;; ---------------------------------------------------------------------------
-
   ;; Packs m rows of flat m x n data into an affine (!vec f64-vec) of length m without intermediate lists.
   (def- pack-rows-loop ((d f64-vec) (out (!vec f64-vec)) (r i64) (m i64) (n i64)) -> (vec f64-vec)
     (if (fx>= r m)
@@ -693,14 +596,11 @@
       (pack-rows-loop d
         (vec-set out r (copy-f64-into d (fx* r n) (f64-vec-make n 0.0) 0 0 n))
         (fx+ r 1) m n)))
-
   ;; Shared empty f64-vec sentinel for vec-make initialization (avoids aliasing a fresh !f64-vec).
   (def- empty-f64v () -> f64-vec (f64-vec-make 0 0.0))
-
   ;; True unless a rows x cols shape is valid for a buffer of dl lanes.
   (defmacro bad-dims? (rows cols dl)
     `(or (fx< ,rows 0) (fx< ,cols 0) (fx> ,rows (max-elems)) (fx> ,cols (max-elems)) (fx> ,dl (max-elems)) (not (fx= ,dl (fx* ,rows ,cols)))))
-
   ;; Converts an m x n Matrix into m contiguous row f64-vecs (empty for an invalid shape or a short buffer).
   (def mat-to-rows ((a Matrix)) -> (vec f64-vec)
     (let ((m (matrix-rows a)) (n (matrix-cols a)) (d (matrix-data a)))
@@ -709,14 +609,12 @@
         ((fx= m 0) (vec))
         ((fx= n 0) (vec-make m (empty-f64v)))
         (t (pack-rows-loop d (vec-make m (empty-f64v)) 0 m n)))))
-
   ;; Verifies every vector in vs[i..count) has exact length want before flat unpacking.
   (def- vecs-len-ok? ((vs (vec f64-vec)) (i i64) (count i64) (want i64)) -> bool
     (cond
       ((fx>= i count) t)
       ((not (fx= (f64-vec-len (vec-ref vs i)) want)) nil)
       (t (vecs-len-ok? vs (fx+ i 1) count want))))
-
   ;; Converts an m x n Matrix into n contiguous column f64-vecs via blocked transpose (empty for an invalid shape or a short buffer).
   (def mat-to-cols ((a Matrix)) -> (vec f64-vec)
     (let* ((m (matrix-rows a)) (n (matrix-cols a)) (d (matrix-data a)) (lim (mat-max-elems)) (tot (checked-mul-max m n lim)))
@@ -725,13 +623,11 @@
         ((fx= n 0) (vec))
         ((fx= m 0) (vec-make n (empty-f64v)))
         (t (pack-rows-loop (transpose-blocked d (f64-vec-make tot 0.0) m n 0 0) (vec-make n (empty-f64v)) 0 n m)))))
-
   ;; Copies m row vectors of length n into flat m x n dst.
   (def- unpack-rows-loop ((rows (vec f64-vec)) (dst !f64-vec) (r i64) (m i64) (n i64)) -> f64-vec
     (if (fx>= r m)
       dst
       (unpack-rows-loop rows (copy-f64-into (vec-ref rows r) 0 dst (fx* r n) 0 n) (fx+ r 1) m n)))
-
   ;; Joins k vectors of length w into the flat rows of a matrix, returned after its shape: 0 x 0 for a negative or oversized shape or a
   ;; wrong length. A shape without elements reads no vector; otherwise the lengths of real vectors bound k and w: k * w cannot wrap.
   (def- join-vecs ((vs (vec f64-vec)) (k i64) (w i64)) -> (values i64 i64 f64-vec)
@@ -739,22 +635,18 @@
           (and (fx> k 0) (fx> w 0) (or (not (fx= (len vs) k)) (not (vecs-len-ok? vs 0 k w)) (fx> (fx* k w) (max-elems)))))
       (values 0 0 (empty-f64v))
       (values k w (unpack-rows-loop vs (f64-vec-make (fx* k w) 0.0) 0 (if (fx= w 0) 0 k) w))))
-
   ;; Builds an m x n Matrix from m row f64-vecs of length n (0x0 when they do not fit).
   (def rows-to-mat ((rows (vec f64-vec)) (m i64) (n i64)) -> Matrix
     (bind ((k i64) (w i64) (d f64-vec)) (join-vecs rows m n) (make-matrix k w d)))
-
   ;; Builds an m x n Matrix from n column f64-vecs of length m via blocked transpose (0x0 when they do not fit).
   (def cols-to-mat ((cols (vec f64-vec)) (m i64) (n i64)) -> Matrix
     (bind ((k i64) (w i64) (d f64-vec)) (join-vecs cols n m)
       (make-matrix w k (transpose-blocked d (f64-vec-make (fx* k w) 0.0) k w 0 0))))
-
   ;; Ordered scalar row dot product acc + sum A[off+j] * x[j] over [j..n): tail of mv-row-dot8, and whole rows when overflow is possible.
   (def- mv-row-dot ((ad f64-vec) (x f64-vec) (off i64) (j i64) (n i64) (acc f64)) -> f64
     (if (fx>= j n)
       acc
       (mv-row-dot ad x off (fx+ j 1) n (f64+ acc (f64* (f64-vec-ref ad (fx+ off j)) (f64-vec-ref x j))))))
-
   ;; 8-accumulator row dot product over [j..n8) plus ordered tail [n8..n). The independent lanes vectorize (NEON/AVX2/AVX-512)
   ;; where the ordered chain above cannot.
   (def- mv-row-dot8 ((ad f64-vec) (x f64-vec) (off i64) (j i64) (n8 i64) (n i64)
@@ -771,13 +663,11 @@
           (f64+ s5 (f64* (f64-vec-ref ad (fx+ p 5)) (f64-vec-ref x (fx+ j 5))))
           (f64+ s6 (f64* (f64-vec-ref ad (fx+ p 6)) (f64-vec-ref x (fx+ j 6))))
           (f64+ s7 (f64* (f64-vec-ref ad (fx+ p 7)) (f64-vec-ref x (fx+ j 7))))))))
-
   ;; Ordered tail of the row sum of squares: acc + sum A[p]^2 over flat positions [p..end).
   (def- mv-row-ss-tail ((ad f64-vec) (p i64) (end i64) (acc f64)) -> f64
     (if (fx>= p end)
       acc
       (let ((v (f64-vec-ref ad p))) (mv-row-ss-tail ad (fx+ p 1) end (f64+ acc (f64* v v))))))
-
   ;; 8-accumulator row sum of squares sum A[off+j]^2 over [j..n8) plus tail [n8..n), loading each element once per lane.
   (def- mv-row-ss8 ((ad f64-vec) (off i64) (j i64) (n8 i64) (n i64)
                     (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
@@ -792,13 +682,11 @@
         (mv-row-ss8 ad off (fx+ j 8) n8 n
           (f64+ s0 (f64* v0 v0)) (f64+ s1 (f64* v1 v1)) (f64+ s2 (f64* v2 v2)) (f64+ s3 (f64* v3 v3))
           (f64+ s4 (f64* v4 v4)) (f64+ s5 (f64* v5 v5)) (f64+ s6 (f64* v6 v6)) (f64+ s7 (f64* v7 v7))))))
-
   ;; Largest row sum of squares for which ||row|| * ||x|| < 1e300. By Cauchy-Schwarz no partial sum of that row product, in any
   ;; order, can then overflow. Squares that underflow hide at most about 1 per term, since the other factor stays below 1.4e154.
   ;; Returns 0 or NaN, which certify nothing, when ssx = ||x||^2 is Inf or NaN.
   (def- mv-ss-limit ((ssx f64)) -> f64
     (let ((r (f64/ 1.0e300 (f64sqrt ssx)))) (f64* r r)))
-
   ;; Computes y = A * x with 8-lane rows. A row whose sum of squares is below lim is finite and cannot overflow in any order; the
   ;; first row that fails returns an empty vector so the caller reruns the whole product in order.
   (def- mv-wide-loop ((ad f64-vec) (x f64-vec) (dst !f64-vec) (i i64) (m i64) (n i64) (lim f64)) -> f64-vec
@@ -809,13 +697,11 @@
           (mv-wide-loop ad x
             (f64-vec-set dst i (mv-row-dot8 ad x off 0 n8 n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)) (fx+ i 1) m n lim)
           (f64-vec-make 0 0.0)))))
-
   ;; Computes matrix-vector product y = A * x in order directly over flat A data without copying rows.
   (def- mv-flat-loop ((ad f64-vec) (x f64-vec) (dst !f64-vec) (i i64) (m i64) (n i64)) -> f64-vec
     (if (fx>= i m)
       dst
       (mv-flat-loop ad x (f64-vec-set dst i (mv-row-dot ad x (fx* i n) 0 n 0.0)) (fx+ i 1) m n)))
-
   ;; Validates A and x, then computes A * x in order: small widths, bad input, and any product that might overflow.
   (def- mat-vec-ordered ((a Matrix) (x f64-vec)) -> (res/Result f64-vec str)
     (with-mat a _tot
@@ -826,7 +712,6 @@
           (t
            (let ((out (mv-flat-loop (matrix-data a) x (f64-vec-make m 0.0) 0 m n)))
              (if (f64-vec-all-finite-p out) (res/Ok out) (res/Err "linalg: overflow in mat-vec-mul"))))))))
-
   ;; Computes matrix-vector product A * x returning length-m f64-vec. Ok or Err always matches the ordered row sums; widths of 16
   ;; and up are regrouped into SIMD lanes when every row is certified free of overflow.
   (def mat-vec-mul ((a Matrix) (x f64-vec)) -> (res/Result f64-vec str)
@@ -836,11 +721,9 @@
           (let ((out (mv-wide-loop (matrix-data a) x (f64-vec-make m 0.0) 0 m n (mv-ss-limit (f64-vec-dot x x)))))
             (if (fx= (f64-vec-len out) m) (res/Ok out) (mat-vec-ordered a x)))
           (mat-vec-ordered a x)))))
-
   ;; ---------------------------------------------------------------------------
   ;; Blocked Register-Tiled 512-bit AVX-512 / 256-bit AVX2 GEMM (mat-mul & mat-mul-par)
   ;; ---------------------------------------------------------------------------
-
   ;; Compact per-row-pair context for exported gemm-2x3-k.
   ;; Optional a10 (0.0 for GEMM) applies an in-place c1 += a10 * c0 finish for 2-row unit-lower TRSM.
   (struct GemmPairCtx
@@ -851,13 +734,11 @@
     (kk i64)
     (n i64)
     (a10 f64))
-
   ;; Copies w contiguous f64 lanes from borrowed src[soff..soff+w) into dst[doff..doff+w) via 512-bit/256-bit SIMD (dst first -> __pwf).
   (def- gemm-copy-lanes ((dst !f64-vec) (doff i64) (src &f64-vec) (soff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w)
       dst
       (gemm-copy-lanes (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) doff src soff (fx+ j 1) w)))
-
   ;; Fused 2-strip 512-bit/256-bit SIMD merge copying equal-length s0 -> dst[d0..] and s1 -> dst[d1..] in one pass.
   (def- gemm-copy2-strips ((dst !f64-vec) (d0 i64) (d1 i64) (s0 &f64-vec) (s1 &f64-vec) (j i64) (cnt i64)) -> !f64-vec
     (if (fx>= j cnt)
@@ -866,7 +747,6 @@
              (v1 (f64-vec-ref s1 j))
              ((da !f64-vec) (f64-vec-set dst (fx+ d0 j) v0)))
         (gemm-copy2-strips (f64-vec-set da (fx+ d1 j) v1) d0 d1 s0 s1 (fx+ j 1) cnt))))
-
   ;; Fused 2-row 512-bit/256-bit SIMD B-panel packer writing bd[s0..+jw) and bd[s1..+jw) into stride-264 bp[boff..].
   (def- gemm-pack2-264 ((bp !f64-vec) (boff i64) (bd &f64-vec) (s0 i64) (s1 i64) (j i64) (jw i64)) -> !f64-vec
     (if (fx>= j jw)
@@ -876,7 +756,6 @@
              (v1 (f64-vec-ref bd (fx+ s1 j)))
              ((b1 !f64-vec) (f64-vec-set bp d v0)))
         (gemm-pack2-264 (f64-vec-set b1 (fx+ d 264) v1) boff bd s0 s1 (fx+ j 1) jw))))
-
   ;; Single-latch 2x3 SIMD SLP inner loop updating two output rows c0, c1 across 3 k-steps.
   (def- gemm-2x3-j ((rc GemmPairCtx) (k i64) (c0 !f64-vec) (c1 !f64-vec)
                     (b0 f64-vec) (b1 f64-vec) (b2 f64-vec)
@@ -895,7 +774,6 @@
              (r12 (f64+ r11 (f64* a12 v2))))
         (gemm-2x3-j rc k (f64-vec-set c0 j r02) (f64-vec-set c1 j r12)
           b0 b1 b2 a00 a01 a02 a10 a11 a12 (fx+ j 1) n))))
-
   ;; Single-latch 2x1 SIMD SLP tail loop for k remainder.
   (def- gemm-2x1-j ((rc GemmPairCtx) (k i64) (c0 !f64-vec) (c1 !f64-vec) (b0 f64-vec)
                     (a00 f64) (a10 f64) (j i64) (n i64)) -> (pair f64-vec f64-vec)
@@ -905,7 +783,6 @@
              (r0 (f64+ (f64-vec-ref c0 j) (f64* a00 v0)))
              (r1 (f64+ (f64-vec-ref c1 j) (f64* a10 v0))))
         (gemm-2x1-j rc k (f64-vec-set c0 j r0) (f64-vec-set c1 j r1) b0 a00 a10 (fx+ j 1) n))))
-
   ;; Bounded-depth K-driver (called with kk - k <= 72 -> <= 24 mutual tail steps) stepping by 3 then 1.
   (def- gemm-2x3-k-step ((rc GemmPairCtx) (k i64) (c0 !f64-vec) (c1 !f64-vec)) -> (pair f64-vec f64-vec)
     (let ((kk (gemmpairctx-kk rc))
@@ -927,14 +804,12 @@
              (cons c0 c1)
              (let ((c0f c0))
                (cons c0f (gemm-1x1-j c1 c0f a10 0 (gemmpairctx-n rc))))))))))
-
   ;; Verifies every B-panel row brows[k..kk) has length >= n before entering GEMM inner kernels.
   (def- gemm-brows-ok? ((br (vec f64-vec)) (k i64) (kk i64) (n i64)) -> bool
     (cond
       ((fx>= k kk) t)
       ((fx< (f64-vec-len (vec-ref br k)) n) nil)
       (t (gemm-brows-ok? br (fx+ k 1) kk n))))
-
   ;; Inner self-tail-recursive K-driver chunking arbitrary kk in <= 72-step spans over validated GemmPairCtx.
   (def- gemm-2x3-k-loop ((rc GemmPairCtx) (k i64) (c0 !f64-vec) (c1 !f64-vec)) -> (pair f64-vec f64-vec)
     (let ((kk (gemmpairctx-kk rc)))
@@ -947,7 +822,6 @@
                ((nc0 !f64-vec) (f64-vec-scale (car p) 1.0))
                ((nc1 !f64-vec) (f64-vec-scale (cdr p) 1.0)))
           (gemm-2x3-k-loop rc k1 nc0 nc1)))))
-
   ;; Self-tail-recursive K-driver chunking arbitrary kk in <= 72-step spans (guards forged GemmPairCtx bounds).
   (def gemm-2x3-k ((rc GemmPairCtx) (k i64) (c0 !f64-vec) (c1 !f64-vec)) -> (pair f64-vec f64-vec)
     (let* ((a (gemmpairctx-a rc)) (al (f64-vec-len a))
@@ -961,7 +835,6 @@
               (not (gemm-brows-ok? br k kk n)))
         (cons c0 c1)
         (gemm-2x3-k-loop rc k c0 c1))))
-
   ;; 1x3 SIMD SLP loop for an unpaired final odd row (matches 2x3 k-grouping bit-for-bit).
   (def- gemm-1x3-j ((c0 !f64-vec) (b0 f64-vec) (b1 f64-vec) (b2 f64-vec)
                     (a0 f64) (a1 f64) (a2 f64) (j i64) (n i64)) -> !f64-vec
@@ -971,13 +844,11 @@
              (r1 (f64+ r0 (f64* a1 (f64-vec-ref b1 j))))
              (r2 (f64+ r1 (f64* a2 (f64-vec-ref b2 j)))))
         (gemm-1x3-j (f64-vec-set c0 j r2) b0 b1 b2 a0 a1 a2 (fx+ j 1) n))))
-
   ;; 1x1 SIMD SLP tail step for an unpaired final odd row.
   (def- gemm-1x1-j ((c0 !f64-vec) (b0 f64-vec) (a0 f64) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n)
       c0
       (gemm-1x1-j (f64-vec-set c0 j (f64+ (f64-vec-ref c0 j) (f64* a0 (f64-vec-ref b0 j)))) b0 a0 (fx+ j 1) n)))
-
   ;; Inner K-driver for an unpaired odd row over validated buffers.
   (def- gemm-1x3-k-loop ((a f64-vec) (br (vec f64-vec)) (c0 !f64-vec) (ao i64) (k i64) (kk i64) (n i64)) -> f64-vec
     (cond
@@ -990,7 +861,6 @@
       ((fx< k kk)
        (gemm-1x3-k-loop a br (gemm-1x1-j c0 (vec-ref br k) (f64-vec-ref a (fx+ ao k)) 0 n) ao (fx+ k 1) kk n))
       (t c0)))
-
   ;; K-driver for an unpaired odd row computing C[i, :] via identical 3-step + 1-step grouping (guards bounds).
   (def gemm-1x3-k ((a f64-vec) (br (vec f64-vec)) (c0 !f64-vec) (ao i64) (k i64) (kk i64) (n i64)) -> f64-vec
     (let ((al (f64-vec-len a)))
@@ -999,7 +869,6 @@
               (not (gemm-brows-ok? br k kk n)))
         c0
         (gemm-1x3-k-loop a br c0 ao k kk n))))
-
   ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 2x4 microkernel over direct C and 8.25 KiB stride-264 B slab.
   (def- gemm-k2x4-264 ((c !f64-vec) (co0 i64) (co1 i64) (bp &f64-vec)
                        (a00 f64) (a01 f64) (a02 f64) (a03 f64)
@@ -1016,7 +885,6 @@
              (r1 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref c c1) (f64* v0 a10)) (f64* v1 a11)) (f64* v2 a12)) (f64* v3 a13)))
              ((ca !f64-vec) (f64-vec-set c c0 r0)))
         (gemm-k2x4-264 (f64-vec-set ca c1 r1) co0 co1 bp a00 a01 a02 a03 a10 a11 a12 a13 (fx+ j 1) jw))))
-
   ;; Zero-spill 512-bit / 256-bit 1x1 rank-1 update for odd rows, k % 4 remainder, and small/skinny GEMM.
   (def- gemm-k1x1 ((dst !f64-vec) (coff i64) (src &f64-vec) (boff i64) (a0 f64) (j i64) (jw i64)) -> !f64-vec
     (if (fx>= j jw)
@@ -1024,7 +892,6 @@
       (let ((cj (fx+ coff j)))
         (gemm-k1x1 (f64-vec-set dst cj (f64+ (f64-vec-ref dst cj) (f64* (f64-vec-ref src (fx+ boff j)) a0)))
           coff src boff a0 (fx+ j 1) jw))))
-
   ;; Packs 4 rows of B[k0..k0+4, j0..j0+jw) into 64B-aligned odd-cache-line stride-264 buffer bp (8.25 KiB) in 2 fused ZMM passes.
   (def- gemm-pack-b264 ((bd &f64-vec) (bp !f64-vec) (k0 i64) (n i64) (j0 i64) (jw i64)) -> !f64-vec
     (let* ((s0 (fx+ (fx* k0 n) j0))
@@ -1033,7 +900,6 @@
            (s3 (fx+ s2 n))
            ((b1 !f64-vec) (gemm-pack2-264 bp 0 bd s0 s1 0 jw)))
       (gemm-pack2-264 b1 528 bd s2 s3 0 jw)))
-
   ;; Sweeps rows [i..i1) directly into C strip across B rows [k0..k1) via ordered 1x1 updates (row-major on A and C).
   (def- gemm-sweep-1 ((a &f64-vec) (bd &f64-vec) (c !f64-vec)
                       (i i64) (r0 i64) (i1 i64) (kk i64) (n i64) (j0 i64) (jw i64) (k i64) (k0 i64) (k1 i64)) -> !f64-vec
@@ -1044,7 +910,6 @@
        (gemm-sweep-1 a bd
          (gemm-k1x1 c (fx+ (fx* (fx- i r0) n) j0) bd (fx+ (fx* k n) j0) (f64-vec-ref a (fx+ (fx* i kk) k)) 0 jw)
          i r0 i1 kk n j0 jw (fx+ k 1) k0 k1))))
-
   ;; Sweeps rem even row pairs against 3 preallocated 8.25 KiB B slabs using running offsets (zero inner multiplies).
   (def- gemm-sweep-12 ((a &f64-vec) (bp0 &f64-vec) (bp1 &f64-vec) (bp2 &f64-vec) (c !f64-vec)
                        (rem i64) (co0 i64) (ak0 i64) (kk i64) (n i64) (jw i64)) -> !f64-vec
@@ -1069,7 +934,6 @@
             (f64-vec-ref a (fx+ ak1 8)) (f64-vec-ref a (fx+ ak1 9))
             (f64-vec-ref a (fx+ ak1 10)) (f64-vec-ref a (fx+ ak1 11)) 0 jw)
           (fx- rem 1) (fx+ co1 n) (fx+ ak1 kk) kk n jw))))
-
   ;; Sweeps rem even row pairs against 1 L1D-hot 8.25 KiB B slab for k % 12 remainder using running offsets.
   (def- gemm-sweep-4 ((a &f64-vec) (bp0 &f64-vec) (c !f64-vec)
                       (rem i64) (co0 i64) (ak0 i64) (kk i64) (n i64) (jw i64)) -> !f64-vec
@@ -1083,7 +947,6 @@
             (f64-vec-ref a ak1) (f64-vec-ref a (fx+ ak1 1))
             (f64-vec-ref a (fx+ ak1 2)) (f64-vec-ref a (fx+ ak1 3)) 0 jw)
           (fx- rem 1) (fx+ co1 n) (fx+ ak1 kk) kk n jw))))
-
   ;; Direct-C L1D/L2-tiled GEMM driver (MC=256 for n<384 so B packs once, MC=128 for n>=384 for 4K dTLB/L2, NC=256).
   (def- gemm-strip ((a &f64-vec) (bd &f64-vec) (bp0 !f64-vec) (bp1 !f64-vec) (bp2 !f64-vec) (c !f64-vec)
                     (r0 i64) (r1 i64) (mc i64) (kk i64) (n i64) (i0 i64) (j0 i64) (k i64)) -> f64-vec
@@ -1116,13 +979,11 @@
            (t
             (let (((c1 !f64-vec) (gemm-sweep-1 a bd c i0 r0 i1 kk n j0 jw k k kk)))
               (gemm-strip a bd bp0 bp1 bp2 c1 r0 r1 mc kk n i0 j0 kk))))))))
-
   ;; Allocates output strip and three reusable 8.25 KiB B slabs to compute C[r0..r1, 0..n) = A[r0..r1, :] * B.
   (def- gemm-run-strip ((ad &f64-vec) (bd &f64-vec) (r0 i64) (r1 i64) (kk i64) (n i64)) -> f64-vec
     (let ((mc (if (fx< n 384) 256 128)))
       (gemm-strip ad bd (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0)
         (f64-vec-make (fx* (fx- r1 r0) n) 0.0) r0 r1 mc kk n r0 0 0)))
-
   ;; Copies contiguous parallel flat strip buffers into dst using fused 2-strip ZMM copies when equal-sized; returns empty on overflow.
   (def- merge-flat-strips ((strips (vec f64-vec)) (idx i64) (nb i64) (m i64) (n i64) (dst !f64-vec)) -> f64-vec
     (if (fx>= idx nb)
@@ -1146,17 +1007,14 @@
                (t
                 (merge-flat-strips strips (fx+ idx 1) nb m n (gemm-copy-lanes dst (fx* r0 n) st0 0 0 c0))))))
           (t (merge-flat-strips strips (fx+ idx 1) nb m n (gemm-copy-lanes dst (fx* r0 n) st0 0 0 c0)))))))
-
   ;; Err msg for finite inputs, else the non-finite input error.
   (def- gemm-cold-err ((ad f64-vec) (bd f64-vec) (msg str)) -> (res/Result Matrix str)
     (res/Err (if (and (f64-vec-all-finite-p ad) (f64-vec-all-finite-p bd)) msg "linalg: matrix contains non-finite values")))
-
   ;; One of the 8 parallel output strips of A * B, or an empty vector when it is empty or not finite.
   (def- gemm-par-strip ((ad f64-vec) (bd f64-vec) (m i64) (k i64) (n i64) (idx i64)) -> f64-vec
     (let* ((r0 (fx/ (fx* idx m) 8)) (r1 (fx/ (fx* (fx+ idx 1) m) 8)))
       (if (fx<= r1 r0) (empty-f64v)
         (let ((st (gemm-run-strip ad bd r0 r1 k n))) (if (f64-vec-all-finite-p st) st (empty-f64v))))))
-
   ;; Shared validated GEMM entrypoint supporting sequential (par-p = nil) and bit-identical pmap-vec (par-p = t) execution.
   ;; Defers upfront finiteness scan only for bounded, non-output-amplifying products (<= 2 MiB C, <= 512^3 FMAs, mn <= 2*(mk+kn))
   ;; where zero zero-skips guarantee any NaN/Inf propagates into C; larger or output-amplifying shapes validate upfront in O(mk+kn).
@@ -1186,23 +1044,18 @@
                              (t (gemm-run-strip ad bd 0 m k n)))))
                  (if (if par (fx= (f64-vec-len out) tot) (f64-vec-all-finite-p out)) (res/Ok (make-matrix m n out))
                    (gemm-cold-err ad bd (if par-p "linalg: overflow in mat-mul-par" "linalg: overflow in mat-mul")))))))))))
-
   ;; Computes L1/L2 cache-blocked 512-bit AVX-512 / 256-bit AVX2 matrix product A * B on a single core.
   (def mat-mul ((a Matrix) (b Matrix)) -> (res/Result Matrix str)
     (mat-mul-impl a b nil))
-
   ;; Computes L1/L2 cache-blocked 512-bit AVX-512 / 256-bit AVX2 matrix product A * B parallelized via pmap-vec.
   (def mat-mul-par ((a Matrix) (b Matrix)) -> (res/Result Matrix str)
     (mat-mul-impl a b t))
-
   ;; ---------------------------------------------------------------------------
   ;; Symmetric Tridiagonal Implicit QR/QL Eigensolver (LAPACK DSTEQR Orientation
   ;; + Cancellation-Free Direct 2x2 Givens Similarity + Subnormal-Safe Rescaling)
   ;; ---------------------------------------------------------------------------
-
   ;; Unboxed absolute value preserving f64 registers in hot STEQR loops.
   (def- steqr-abs ((x f64)) -> f64 (abs-m x))
-
   ;; @opt-hot Scans forward from k to hi for first negligible off-diagonal |e[k]| <= eps*|d[k]| + eps*|d[k+1]| (overflow-safe).
   (def- steqr-split-fwd ((d &f64-vec) (e &f64-vec) (k i64) (hi i64)) -> i64
     (if (fx>= k hi)
@@ -1213,7 +1066,6 @@
         (if (or (f64= ek 0.0) (not (f64> ek thresh)))
           k
           (steqr-split-fwd d e (fx+ k 1) hi)))))
-
   ;; @opt-hot Scans backward from k to lo for largest negligible off-diagonal |e[k-1]| <= eps*|d[k]| + eps*|d[k-1]| (overflow-safe).
   (def- steqr-split-bwd ((d &f64-vec) (e &f64-vec) (k i64) (lo i64)) -> i64
     (if (fx<= k lo)
@@ -1225,7 +1077,6 @@
         (if (or (f64= ek 0.0) (not (f64> ek thresh)))
           k
           (steqr-split-bwd d e km1 lo)))))
-
   ;; @opt-hot Maximum magnitude of d[k..hi] and e[k..hi-1] inside one irreducible tridiagonal subblock.
   (def- steqr-block-max ((d &f64-vec) (e &f64-vec) (k i64) (hi i64) (mx f64)) -> f64
     (if (fx> k hi)
@@ -1236,7 +1087,6 @@
                    (let ((ae (steqr-abs (f64-vec-ref e k)))) (if (f64> ae m1) ae m1))
                    m1)))
         (steqr-block-max d e (fx+ k 1) hi m2))))
-
   ;; Finds index bk in [k..hi) minimizing |e[k]| to split V-shaped graded bottlenecks on stalled iterations.
   (def- steqr-min-e-idx ((e &f64-vec) (k i64) (hi i64) (bk i64) (bv f64)) -> i64
     (if (fx>= k hi)
@@ -1245,25 +1095,21 @@
         (if (or (fx< bk 0) (f64< ae bv))
           (steqr-min-e-idx e (fx+ k 1) hi k ae)
           (steqr-min-e-idx e (fx+ k 1) hi bk bv)))))
-
   ;; @opt-hot Scales d[k..hi] in place by exact two-step power-of-two factors (s1, s2).
   (def- steqr-scale-d! ((d !f64-vec) (k i64) (hi i64) (s1 f64) (s2 f64)) -> !f64-vec
     (if (fx> k hi)
       d
       (steqr-scale-d! (f64-vec-set d k (f64* (f64* (f64-vec-ref d k) s1) s2)) (fx+ k 1) hi s1 s2)))
-
   ;; @opt-hot Scales e[k..hi-1] in place by exact two-step power-of-two factors (s1, s2).
   (def- steqr-scale-e! ((e !f64-vec) (k i64) (hi i64) (s1 f64) (s2 f64)) -> !f64-vec
     (if (fx>= k hi)
       e
       (steqr-scale-e! (f64-vec-set e k (f64* (f64* (f64-vec-ref e k) s1) s2)) (fx+ k 1) hi s1 s2)))
-
   ;; LAPACK DSTEQR orientation: true (QR, deflate at lend) when end scale |d[lend]|+|e[lend-1]| < |d[l]|+|e[l]|.
   (def- steqr-use-qr? ((d &f64-vec) (e &f64-vec) (l i64) (lend i64)) -> bool
     (let ((sl (f64+ (steqr-abs (f64-vec-ref d l)) (steqr-abs (f64-vec-ref e l))))
           (sm (f64+ (steqr-abs (f64-vec-ref d lend)) (steqr-abs (f64-vec-ref e (fx- lend 1))))))
       (f64< sm sl)))
-
   ;; Wilkinson shift for end pair (d0, d1, e0) with exceptional shift on stalled iterations 15, 35, 60.
   (def- steqr-shift ((d0 f64) (d1 f64) (e0 f64) (e1 f64) (iter i64)) -> f64
     (if (or (fx= iter 15) (fx= iter 35) (fx= iter 60))
@@ -1273,7 +1119,6 @@
           d0
           (let ((r0 (f64-hypot g0 1.0)))
             (f64- d0 (f64/ e0 (f64+ g0 (f64-copysign r0 g0)))))))))
-
   ;; Computes end Wilkinson/exceptional shift for active end (lend if qr-p, else l) on [l..lend].
   (def- steqr-end-shift ((d &f64-vec) (e &f64-vec) (l i64) (lend i64) (qr-p bool) (iter i64)) -> f64
     (if qr-p
@@ -1281,13 +1126,11 @@
         (f64-vec-ref e (fx- lend 1)) (if (fx>= (fx- lend 2) l) (f64-vec-ref e (fx- lend 2)) 0.0) iter)
       (steqr-shift (f64-vec-ref d l) (f64-vec-ref d (fx+ l 1))
         (f64-vec-ref e l) (if (fx< (fx+ l 1) lend) (f64-vec-ref e (fx+ l 1)) 0.0) iter)))
-
   ;; Pure read-only unscaling of one eigenvalue by 2^(-exp) via exact split IEEE-754 powers of two.
   (def- steqr-unscale-val ((v f64) (exp i64)) -> f64
     (let* ((e1 (fx/ exp 2)) (e2 (fx- exp e1)))
       (f64* (f64* v (bits->f64 (u64-shl (u64+ (fx- 0 e1) 1023) 52)))
             (bits->f64 (u64-shl (u64+ (fx- 0 e2) 1023) 52)))))
-
   ;; Finds index in [j, n) holding the smallest value in borrowed d.
   (def- steqr-min-idx ((d &f64-vec) (j i64) (n i64) (best-i i64) (best-v f64)) -> i64
     (if (fx>= j n)
@@ -1296,7 +1139,6 @@
         (if (f64< v best-v)
           (steqr-min-idx d (fx+ j 1) n j v)
           (steqr-min-idx d (fx+ j 1) n best-i best-v)))))
-
   ;; Selection-sorts paired affine (d, q) ascending by eigenvalue in place (O(1) pointer swaps).
   (def- steqr-sort-asc ((d !f64-vec) (q (!vec f64-vec)) (i i64) (n i64)) -> (values f64-vec (vec f64-vec))
     (if (fx>= i (fx- n 1))
@@ -1310,13 +1152,10 @@
               (f64-vec-set (f64-vec-set d i vk) k vi)
               (vec-set (vec-set q i qk) k qi)
               (fx+ i 1) n))))))
-
   ;; Packs (l, lend) into one 61-bit fixnum (28 bits each, supporting n up to 268M).
   (def- steqr-pack-lr ((l i64) (lend i64)) -> i64 (fxor (fxshl l 28) lend))
-
   ;; Packs (iter, mode) into one 61-bit fixnum (mode in 0..4: 0=pop, 1=outer-QL, 2=outer-QR, 3=chase-QL, 4=chase-QR).
   (def- steqr-pack-mi ((iter i64) (mode i64)) -> i64 (fxor (fxshl iter 3) mode))
-
   ;; Expands the body of the symmetric tridiagonal QR/QL engine for vecs or vals-only mode.
   ;; Pending blocks live in a flat pre-allocated !i64-vec stack stk (stk[0]=n, frames (lr, exp) at top-2, top-1);
   ;; pushing the larger sub-block first bounds stack depth to <= log2(n)+2 <= 30 frames with zero heap allocations.
@@ -1441,26 +1280,21 @@
                         ,@(if wv '((ncur (vec-ref q (if qr-p l lend)))) nil)
                         (ngx (f64- (f64-vec-ref d (if qr-p l lend)) sig)) (ngy (f64-vec-ref e st-i)))
                    ,(rec 'd 'e 'q 'ncur 'stk 'top 'lr '(steqr-pack-mi iter (if qr-p 4 3)) 'st-i 'sig 'ngx 'ngy))))))))))
-
   ;; @opt-hot Strictly self-tail-recursive symmetric tridiagonal QR/QL engine with eigenvectors (9 GPR + 3 FPR, O(1) stack).
   (def- steqr-vecs-loop ((d !f64-vec) (e !f64-vec) (q (!vec f64-vec)) (cur f64-vec) (stk !i64-vec) (top i64)
                          (lr i64) (mi i64) (i i64) (sigma f64) (gx f64) (gy f64)) -> (values bool f64-vec (vec f64-vec))
     (steqr-loop-body steqr-vecs-loop t))
-
   ;; @opt-hot Strictly self-tail-recursive symmetric tridiagonal QR/QL engine for eigenvalues only (7 GPR + 3 FPR, O(1) stack).
   (def- steqr-vals-loop ((d !f64-vec) (e !f64-vec) (stk !i64-vec) (top i64)
                          (lr i64) (mi i64) (i i64) (sigma f64) (gx f64) (gy f64)) -> (res/Result f64-vec str)
     (steqr-loop-body steqr-vals-loop nil))
-
   ;; Initializes the flat 128-slot STEQR block stack with stk[0]=n and initial frame [0..n-1] (exp=0).
   (def- steqr-init-stk ((n i64)) -> !i64-vec
     (i64-vec-set (i64-vec-set (i64-vec-make 128 0) 0 n) 1 (steqr-pack-lr 0 (fx- n 1))))
-
   ;; True when n is in 0..268435455 and d[0..n) and e[0..n-1) exist and are finite.
   (def- steqr-input-ok? ((d &f64-vec) (e &f64-vec) (n i64)) -> bool
     (let ((ne (if (fx> n 1) (fx- n 1) 0)))
       (and (fx>= n 0) (fx<= n 268435455) (fx>= (f64-vec-len d) n) (fx>= (f64-vec-len e) ne) (all-finite-loop d 0 n) (all-finite-loop e 0 ne))))
-
   ;; Solves symmetric tridiagonal (d, e) with eigenvectors in q, sorted ascending by eigenvalue.
   ;; Validates dimension bounds, vector lengths (>= n / >= n-1), input finiteness, and output finiteness.
   (def tridiag-steqr-vecs ((d !f64-vec) (e !f64-vec) (q (!vec f64-vec)) (n i64) (err-msg str))
@@ -1471,7 +1305,6 @@
       (t
        (bind ((ok bool) (ds f64-vec) (qs (vec f64-vec))) (steqr-vecs-loop d e q (f64-vec-make 0 0.0) (steqr-init-stk n) 3 0 0 0 0.0 0.0 0.0)
          (let ((out (res/Ok (cons ds qs)))) (if ok out (res/Err err-msg)))))))
-
   ;; Solves symmetric tridiagonal (d, e) eigenvalues only (returns unsorted finite d).
   ;; Validates dimension bounds, vector lengths (>= n / >= n-1), input finiteness, and output finiteness.
   (def tridiag-steqr-vals ((d !f64-vec) (e !f64-vec) (n i64) (err-msg str)) -> (res/Result f64-vec str)

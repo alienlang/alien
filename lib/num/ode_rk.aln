@@ -6,45 +6,34 @@
 ;;; 4th-order Shampine interpolant (scipy's RkDenseOutput P matrix). `verlet` integrates q'' = a(q) with the
 ;;; time-reversible, symplectic kick-drift-kick scheme. Callback failures never raise: a non-finite or wrong-length
 ;;; stage rejects the step, and persistent failure ends the run with status 2 or 3.
-
 (module num.ode_rk
   (export rk45 VerletResult verletresult-p verletresult-t verletresult-q verletresult-v verletresult-dim
           verletresult-status verletresult-nfev verlet rk45-3d-result rk45-3d-init rk45-3d-nan-skip rk45-3d-err2 define-rk45-3d
           dp5-coef stg-dot)
-
   (import result :as res)
   (import num.ode_core :as oc)
-
   ;; Local unboxed finiteness check (x - x is zero iff x is finite).
   (def- fin? ((x f64)) -> bool (f64= (f64- x x) 0.0))
-
   ;; Local unboxed magnitude.
   (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
   ;; Local unboxed min (b when either is NaN, matching num.ode_core/minf).
   (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
-
   ;; Local unboxed max (b when either is NaN, matching num.ode_core/maxf).
   (def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
-
   ;; Local unboxed min-step (10 ulp of |t|, matching num.ode_core/min-step).
   (def- min-step ((t f64)) -> f64
     (let ((u (f64* (absf t) 2.220446049250313e-16)))
       (f64* 10.0 (if (f64> u 4.9406564584124654e-324) u 4.9406564584124654e-324))))
-
   ;; Shared non-acyclic, ret-sroa-opaque error Result builder for num.ode_rk.
   (def- (rk-err a) ((msg str)) -> (res/Result a str)
     (cond
       ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
       ((fx< (len msg) -1) (rk-err msg))
       (t (res/Err msg))))
-
   ;; Invariant problem record: #(f cfg max-steps te te-len n), allocated once per rk45 call.
   (type Pb (tuple oc/OdeFn f64-vec i64 f64-vec i64 i64))
-
   ;; Output accumulator: #(ti nrows rows ts), only rebuilt when a row is actually emitted.
   (type Out (tuple i64 i64 (list f64-vec) (list f64)))
-
   ;; Tiny stages keep the finiteness check fused into their scalar fill, because vector guards and a
   ;; separate certificate cost more than the lanes. Larger stages use the plain fills below.
   (defmacro call-stage (name scalar n args)
@@ -52,26 +41,22 @@
        (if (fx< m# 8)
          (,scalar ,@args out# 0 m# 0.0)
          (,name ,@args out# 0 m#))))
-
   ;; Stage 1 input y + (1/5 * k0) * h.
   (defmacro stg1-lane (y k0 h i)
     `(let* ((x (f64+ (f64-vec-ref ,y ,i) (f64* (f64+ 0.0 (f64* 0.2 (f64-vec-ref ,k0 ,i))) ,h))))
        x))
-
   ;; Fills the stage with a single store per lane, then certifies the vector.
   ;; @opt-hot
   (def- stg1 ((y f64-vec) (k0 f64-vec) (h f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n)
       (if (oc/vec-finite-p out) out (f64-vec-make 0 0.0))
       (stg1 y k0 h (f64-vec-set out i (stg1-lane y k0 h i)) (fx+ i 1) n)))
-
   ;; Folds finiteness into the fill for short stages.
   (def- stg1-scalar ((y f64-vec) (k0 f64-vec) (h f64) (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
     (if (fx>= i n)
       (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
       (let ((x (stg1-lane y k0 h i)))
         (stg1-scalar y k0 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
-
   ;; Shared 5-term Dormand-Prince stage lane for stages 2 through 6 (y + (0.0 + sum_{0..4} c_j*k_j) * h).
   ;; A stage with fewer terms passes zero coefficients for the rest. For finite lanes those terms are
   ;; signed zeros, and the accumulator starts at +0.0 and never becomes -0.0, so the sum keeps its
@@ -83,7 +68,6 @@
             (a (f64+ a2 (f64* ,c4 (f64-vec-ref ,k4 ,i))))
             (x (f64+ (f64-vec-ref ,y ,i) (f64* a ,h))))
        x))
-
   ;; Fills the stage with a single store per lane, then certifies the vector.
   ;; @opt-hot
   (def- stg5-loop ((y f64-vec) (k0 f64-vec) (k1 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec)
@@ -91,7 +75,6 @@
     (if (fx>= i n)
       (if (oc/vec-finite-p out) out (f64-vec-make 0 0.0))
       (stg5-loop y k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 h (f64-vec-set out i (stg5-loop-lane y k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 h i)) (fx+ i 1) n)))
-
   ;; Folds finiteness into the fill for short stages.
   (def- stg5-loop-scalar ((y f64-vec) (k0 f64-vec) (k1 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec)
                    (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64) (h f64) (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
@@ -99,7 +82,6 @@
       (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
       (let ((x (stg5-loop-lane y k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 h i)))
         (stg5-loop-scalar y k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
-
   ;; Non-acyclic unboxed Dormand-Prince 5(4) Butcher coefficient lookup for cold NaN-skip and subnormal error fallbacks.
   ;; Layout: A1..A5[0..15), B[15..20), E[20..26), C[26..31); returns 0.0 for any out-of-range index.
   (def dp5-coef ((idx i64)) -> f64
@@ -131,7 +113,6 @@
       ((fx= idx 28) 0.8)
       ((fx= idx 29) 0.8888888888888888)
       (t 1.0)))
-
   ;; Left-to-right weighted sum acc + sum_{j..m-1} dp5-coef(c0 + j) * ks[j][i] for cold fallbacks (bounds-safe, bit-exact).
   (def stg-dot ((ks (vec f64-vec)) (c0 i64) (i i64) (j i64) (m i64) (acc f64)) -> f64
     (if (or (fx>= j m) (fx< j 0) (fx>= j (vec-len ks)) (fx< i 0))
@@ -140,7 +121,6 @@
         (if (fx>= i (f64-vec-len kj))
           acc
           (stg-dot ks c0 i (fx+ j 1) m (f64+ acc (f64* (dp5-coef (fx+ c0 j)) (f64-vec-ref kj i))))))))
-
   ;; Materializes the embedded error estimate e[i] = (E0 k0[i] + E1 k2[i] + ... + E5 k6[i]) * h with
   ;; one store per lane, keeping the scalar loop's left-to-right rounding exactly. Large systems
   ;; take the vectorized fill, and the cold fallback below doesn't need the coefficient table.
@@ -155,7 +135,6 @@
              (e3 (f64+ e2 (f64* -0.0419047619047619 (f64-vec-ref k5 i)))))
         (err-vec! (f64-vec-set out i (f64* (f64+ e3 (f64* 0.025 (f64-vec-ref k6 i))) h))
                   k0 k2 k3 k4 k5 k6 h (fx+ i 1) n))))
-
   ;; Fused sum of squared error ratios (e[i] / (atol + rtol * max(|y[i]|, |y1[i]|)))^2 with zero boxing and BCE.
   (def- err-sq-loop ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
                      (y f64-vec) (y1 f64-vec) (h f64) (rtol f64) (atol f64) (i i64) (n i64) (acc f64)) -> f64
@@ -172,7 +151,6 @@
              (s (f64+ atol (f64* mx rtol)))
              (q (if (and (f64= ev 0.0) (f64= s 0.0)) 0.0 (f64/ ev s))))
         (err-sq-loop k0 k2 k3 k4 k5 k6 y y1 h rtol atol (fx+ i 1) n (f64+ acc (f64* q q))))))
-
   ;; Scaled RMS error norm from direct stage vectors (precomputed sqrt_n from cfg avoids per-step (f64 n) + f64sqrt).
   (def- step-err ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
                   (y f64-vec) (y1 f64-vec) (h f64) (rtol f64) (atol f64) (sqrt-n f64) (n i64)) -> f64
@@ -182,7 +160,6 @@
         (if (and (fin? ss) (f64> ss 1.0e-280))
           (f64/ (f64sqrt ss) sqrt-n)
           (oc/err-norm (err-vec! (f64-vec-make n 0.0) k0 k2 k3 k4 k5 k6 h 0 n) y y1 rtol atol)))))
-
   ;; Non-acyclic 6-term dense-output dot product preserving exact right-nested axpy accumulation order for n < 4.
   (def- dense-q6 ((v0 f64) (v2 f64) (v3 f64) (v4 f64) (v5 f64) (v6 f64)
                   (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64) (c5 f64) (tag str)) -> f64
@@ -194,7 +171,6 @@
             (f64+ (f64* c2 v3)
               (f64+ (f64* c1 v2)
                 (f64+ (f64* c0 v0) 0.0))))))))
-
   ;; Single-pass Shampine 4th-order dense output for tiny systems (n < 4); multi-value return omits cold PWF twin.
   (def- dense-loop ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
                     (yold f64-vec) (h f64) (x f64) (x2 f64) (x3 f64) (x4 f64)
@@ -209,7 +185,6 @@
              (acc (f64+ (f64* x4 q3) (f64+ (f64* x3 q2) (f64+ (f64* x2 q1) (f64* q0 x)))))
              (val (f64+ (f64* h acc) (f64-vec-ref yold i))))
         (dense-loop k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 (f64-vec-set out i val) (fx+ i 1) n))))
-
   ;; Non-acyclic AVX2/FMA3 dense interpolant at x from one step's coefficient vectors q0..q3 (2 allocations per lane).
   (def- dense-eval-axpy ((q0 f64-vec) (q1 f64-vec) (q2 f64-vec) (q3 f64-vec)
                          (yold f64-vec) (h f64) (x f64) (x2 f64) (x3 f64) (x4 f64) (tag str)) -> f64-vec
@@ -217,7 +192,6 @@
       (dense-eval-axpy q0 q1 q2 q3 yold h x x2 x3 x4 tag)
       (let (((acc !f64-vec) (f64-vec-axpy x4 q3 (f64-vec-axpy x3 q2 (f64-vec-axpy x2 q1 (f64-vec-scale q0 x))))))
         (f64-vec-axpy h acc yold))))
-
   ;; Emits dense output rows and times for every t-eval lane from ti at or before tnew (direction dir); for n >= 4 the
   ;; step's Shampine coefficient vectors q0..q3 (right-nested axpy order) are built once at the first interior lane
   ;; (qok) and shared by later lanes.
@@ -258,7 +232,6 @@
                            (dense-eval-axpy q0 q1 q2 q3 yold h x x2 x3 x4 ""))))))
            (emit-teval te te-len (fx+ ti 1) told tnew dir k0 k2 k3 k4 k5 k6 yold ynew n
                        (cons row rows) (cons tv ts) (fx+ nrows 1) q0 q1 q2 q3 qok))))))
-
   ;; Non-acyclic step growth factor after an accepted step (scipy when beta = 0, DOPRI5 PI otherwise).
   (def- accept-factor ((err f64) (errold f64) (beta f64) (tag str)) -> f64
     (cond
@@ -267,7 +240,6 @@
       ((f64= beta 0.0) (minf 10.0 (f64* 0.9 (oc/inv-fifth-root err))))
       (t (minf 10.0 (maxf 0.2 (f64* (f64* 0.9 (oc/fast-pow err (f64- 0.0 (f64- 0.2 (f64* 0.75 beta)))))
                                     (oc/fast-pow errold beta)))))))
-
   ;; Non-acyclic step shrink factor after a rejected step.
   (def- reject-factor ((err f64) (beta f64) (tag str)) -> f64
     (cond
@@ -275,7 +247,6 @@
       ((not (fin? err)) 0.2)
       ((f64= beta 0.0) (maxf 0.2 (f64* 0.9 (oc/inv-fifth-root err))))
       (t (maxf 0.2 (f64* 0.9 (oc/fast-pow err (f64- 0.0 (f64- 0.2 (f64* 0.75 beta)))))))))
-
   ;; Non-acyclic, ret-sroa-opaque final OdeResult builder from output accumulator and counters.
   (def- pack-out ((out Out) (n i64) (status i64) (nfev i64) (nacc i64) (nrej i64) (tag str)) -> oc/OdeResult
     (cond
@@ -284,14 +255,12 @@
       ((fx< (len tag) -1) (pack-out out n status nfev nacc nrej tag))
       (t (oc/make-oderesult (f64-vec-from-list (reverse (at out 3))) (oc/rows-flatten (at out 2) (at out 1) n) n
                             status nfev 0 0 nacc nrej))))
-
   ;; True iff the k newest output rows are finite (a dense-output row can overflow even when the step is finite).
   (def- rows-finite-p ((rows (list f64-vec)) (k i64)) -> bool
     (cond
       ((or (fx<= k 0) (null rows)) t)
       ((not (oc/vec-finite-p (car rows))) nil)
       (t (rows-finite-p (cdr rows) (fx- k 1)))))
-
   ;; Non-acyclic, ret-sroa-opaque cold output-emission helper returning (status . out1): 0 = accepted, 1 = reject, 4 = cap.
   (def- rk-emit-acc ((pb Pb) (out Out) (tc f64) (tn f64) (y f64-vec) (y1 f64-vec)
                      (k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec) (tag str)) -> (pair i64 Out)
@@ -312,17 +281,14 @@
                ((not (rows-finite-p (at em 2) (fx- nr1 nrows))) (cons 1 out))
                ((fx> (fx* nr1 n) (oc/ode-max-out)) (cons 4 out))
                (t (cons 0 em)))))))))
-
   ;; Result of one 6-stage RK45 attempt: kind = 0 success (yn k2 k3 k4 k5 k6 err), or < 0 failure with dfev = -1 - kind.
   (type RkStep (tuple i64 f64-vec f64-vec f64-vec f64-vec f64-vec f64-vec f64))
-
   ;; Non-acyclic, ret-sroa-opaque stage-failure result builder for rk-loop3 and rk-loop-gen.
   (def- rk-step-fail ((dfev i64) (y f64-vec) (tag str)) -> RkStep
     (cond
       ((fx< (len tag) 0) (at (vec (vec (fx- -1 dfev) y y y y y y 0.0)) 0))
       ((fx< (len tag) -1) (rk-step-fail dfev y tag))
       (t (vec (fx- -1 dfev) y y y y y y 0.0))))
-
   ;; Executes the 6 Dormand-Prince stages and general-n error norm for one step attempt. Only the
   ;; length of k1 through k5 needs a check here, because the next stage certifies its own lanes: a
   ;; non-finite callback lane enters that stage with a non-zero coefficient, so it can't produce a
@@ -355,7 +321,6 @@
                                                     (vec 0 y1 k2 k3 k4 k5 k6
                                                          (step-err k0 k2 k3 k4 k5 k6 y y1 h (f64-vec-ref cfg 2) (f64-vec-ref cfg 3)
                                                                    (f64-vec-ref cfg 6) n)))))))))))))))))))))))))))
-
   ;; Unified self-tail-recursive RK45 loop shared by all problem dimensions n >= 1.
   (def- rk-loop ((pb Pb) (out Out) (tc f64) (h0 f64) (errold f64) (rej bool)
                  (y f64-vec) (k0 f64-vec) (nacc i64) (nrej i64) (nfev i64)) -> oc/OdeResult
@@ -392,19 +357,16 @@
                          ((fx= (car em) 1) (rk-loop pb out tc (f64* ah 0.2) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6)))
                          (t (pack-out out n 4 (fx+ nfev 6) nacc nrej ""))))))
                  (rk-loop pb out tc (f64* ah (reject-factor err beta "")) errold t y k0 nacc (fx+ nrej 1) (fx+ nfev 6))))))))))
-
   ;; Emits the t-eval lanes equal to t0 as copies of y0 (dense output never revisits t0).
   (def- emit-start ((te f64-vec) (i i64) (t0 f64) (y0 f64-vec) (rows (list f64-vec)) (ts (list f64)))
       -> (tuple i64 (list f64-vec) (list f64))
     (if (or (fx>= i (f64-vec-len te)) (not (f64= (f64-vec-ref te i) t0)))
       (vec i rows ts)
       (emit-start te (fx+ i 1) t0 y0 (cons y0 rows) (cons t0 ts))))
-
   ;; Packs invariant f64 integration options [t1 dir rtol atol max-step beta sqrt-n] into one flat f64-vec.
   (def- make-cfg ((t1 f64) (dir f64) (opts oc/OdeOpts) (n i64)) -> f64-vec
     (f64-vec-from-list (list t1 dir (oc/odeopts-rtol opts) (oc/odeopts-atol opts)
                              (oc/odeopts-max-step opts) (oc/odeopts-beta opts) (f64sqrt (f64 n)))))
-
   ;; Non-acyclic RK45 driver worker so callers share one copy.
   (def- rk45-impl ((f oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts) (tag str))
       -> (res/Result oc/OdeResult str)
@@ -434,16 +396,13 @@
                       (let ((pb (vec f (make-cfg t1 dir opts n) (oc/odeopts-max-steps opts) te te-len n))
                             (h0f (f64+ h0 0.0)))
                         (res/Ok (rk-loop pb out0 t0 h0f 1.0e-4 nil y0 f0 0 0 (fx+ 1 (cdr hs)))))))))))))))))
-
   ;; Integrates y' = f(t, y) from t0 to t1 (either direction) with adaptive Dormand-Prince RK45, returning the
   ;; states at t-eval (or at every accepted step when t-eval is empty); Err only for invalid arguments.
   (def rk45 ((f oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts)) -> (res/Result oc/OdeResult str)
     (rk45-impl f t0 t1 y0 te opts ""))
-
   ;; ---------------------------------------------------------------------------
   ;; Symplectic velocity Verlet
   ;; ---------------------------------------------------------------------------
-
   ;; Verlet trajectory: sample times t, positions q and velocities v (row-major, dim lanes per sample),
   ;; status (0 success, 3 non-finite or wrong-length acceleration or an overflowing state) and acceleration call count.
   (struct VerletResult
@@ -453,7 +412,6 @@
     (dim i64)
     (status i64)
     (nfev i64))
-
   ;; Kick-drift-kick steps from step k using AVX2+FMA3 f64-vec-axpy (f64-vec-axpy never writes a shared y, avoiding
   ;; redundant f64-vec-scale copies while preserving exact FMA rounding); samples every `every` steps and final step.
   (def- verlet-loop ((acc oc/AccelFn) (q f64-vec) (v f64-vec) (a f64-vec) (t0 f64) (h f64) (hh f64) (k i64) (nsteps i64)
@@ -477,11 +435,9 @@
                    (verlet-loop acc q1 v1 a1 t0 h hh k1 nsteps every n (cons q1 qs) (cons v1 vs) (cons tk ts) (fx+ ns 1)
                                 (fx+ nfev 1)))
                   (t (verlet-loop acc q1 v1 a1 t0 h hh k1 nsteps every n qs vs ts ns (fx+ nfev 1)))))))))))
-
   ;; Ends a Verlet run with status 3 (an unusable acceleration or a state that overflowed), keeping the samples so far.
   (def- verlet-stop ((qs (list f64-vec)) (vs (list f64-vec)) (ts (list f64)) (ns i64) (n i64) (nfev i64)) -> VerletResult
     (make-verletresult (f64-vec-from-list (reverse ts)) (oc/rows-flatten qs ns n) (oc/rows-flatten vs ns n) n 3 nfev))
-
   ;; Integrates q'' = a(q) from (q0, v0) at t0 with nsteps fixed velocity-Verlet steps of size h (one acceleration
   ;; call per step), sampling every `every` steps plus the initial and final states.
   (def verlet ((acc oc/AccelFn) (q0 f64-vec) (v0 f64-vec) (t0 f64) (h f64) (nsteps i64) (every i64))
@@ -501,11 +457,9 @@
            (if (not (and (fx= (f64-vec-len a0) n) (oc/vec-finite-p a0)))
              (res/Ok (make-verletresult (f64-vec-make 1 t0) q0 v0 n 3 1))
              (res/Ok (verlet-loop acc q0 v0 a0 t0 h (f64* 0.5 h) 0 nsteps every n (list q0) (list v0) (list t0) 1 1))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Compile-time specialized 3D Dormand-Prince RK45 (`define-rk45-3d`)
   ;; ---------------------------------------------------------------------------
-
   ;; Non-acyclic safe counter conversion from finite lane in [0, 2^52] to i64.
   (def- safe-st-i64 ((x f64) (fallback i64) (tag str)) -> i64
     (cond
@@ -513,7 +467,6 @@
       ((and (f64= (f64- x x) 0.0) (not (f64< x 0.0)) (f64< x 4503599627370496.0))
        (f64->int x))
       (t fallback)))
-
   ;; Non-acyclic, ret-sroa-opaque 3D RK45 OdeResult builder.
   (def- rk45-3d-result-impl ((st &f64-vec) (t1 f64) (nfev0 i64) (tag str)) -> oc/OdeResult
     (cond
@@ -532,11 +485,9 @@
                                                         1 (f64-vec-ref st 1)) 2 (f64-vec-ref st 2))
                               3 0 nfev 0 0 nacc nrej)
            (oc/make-oderesult (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 3 status nfev 0 0 nacc nrej))))))
-
   ;; Packs an OdeResult from the 15-lane specialized 3D RK45 state buffer (t-eval = [t1]).
   (def rk45-3d-result ((st &f64-vec) (t1 f64) (nfev0 i64)) -> oc/OdeResult
     (rk45-3d-result-impl st t1 nfev0 ""))
-
   ;; Validates inputs, computes f0 and initial step h0 for specialized 3D RK45, returning
   ;; (Ok (st0 h0 nfev0)) or (Err msg) or empty st0 on immediate callback failure.
   (def rk45-3d-init ((rhs oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (opts oc/OdeOpts))
@@ -564,7 +515,6 @@
                                          6 t1) 7 (oc/odeopts-rtol opts)) 8 (oc/odeopts-atol opts)))
                         (st0 (f64-vec-set (f64-vec-set s2 9 (oc/odeopts-max-step opts)) 10 (f64 (oc/odeopts-max-steps opts)))))
                    (res/Ok (vec st0 (f64+ h0 0.0) (fx+ 1 (cdr hs))))))))))))))
-
   ;; Non-acyclic finiteness check for 3-lane stage vector.
   (def- ok3? ((v f64-vec) (tag str)) -> bool
     (if (fx< (len tag) 0)
@@ -572,7 +522,6 @@
       (and (fx= (f64-vec-len v) 3)
            (let ((a (f64-vec-ref v 0)) (b (f64-vec-ref v 1)) (c (f64-vec-ref v 2)))
              (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64- c c)) 0.0)))))
-
   ;; Builds 3-lane stage vector y[d] + (c[0]*ks[0][d] + ... + c[m-1]*ks[m-1][d]) * h (empty on non-finite, zero inlining).
   (def- nan-stage3 ((y f64-vec) (ks (vec f64-vec)) (c0 i64) (m i64) (h f64)
                     (d i64) (out !f64-vec) (ok f64)) -> f64-vec
@@ -581,7 +530,6 @@
       (let* ((a0 (f64* (dp5-coef c0) (f64-vec-ref (vec-ref ks 0) d)))
              (x (f64+ (f64-vec-ref y d) (f64* (stg-dot ks c0 d 1 m a0) h))))
         (nan-stage3 y ks c0 m h (fx+ d 1) (f64-vec-set out d x) (f64+ ok (f64- x x))))))
-
   ;; Walks Dormand-Prince stages s = 0..5 for cold 3D NaN/Inf skip counting (returns 6 - actual_evals).
   (def- nan-skip-go ((rhs oc/OdeFn) (tc f64) (h f64) (y f64-vec) (ks (vec f64-vec))
                      (s i64) (tag str)) -> f64
@@ -597,7 +545,6 @@
            (if (not (ok3? kn tag))
              (f64 (fx- 5 s))
              (nan-skip-go rhs tc h y (vec-set ks (fx+ s 1) kn) (fx+ s 1) tag)))))))
-
   ;; Non-acyclic cold NaN/Inf skip counter for 3D RK45.
   (def- rk45-3d-nan-skip-impl ((rhs oc/OdeFn) (tc f64) (h f64) (st &f64-vec) (tag str)) -> f64
     (cond
@@ -607,12 +554,10 @@
        (let* ((y (f64-vec-from-list (list (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2))))
               (k0 (f64-vec-from-list (list (f64-vec-ref st 3) (f64-vec-ref st 4) (f64-vec-ref st 5)))))
          (nan-skip-go rhs tc h y (vec k0 k0 k0 k0 k0 k0) 0 tag)))))
-
   ;; Cold helper called only when a 3D RK45 step produces a non-finite stage: returns (6 - actual_evals)
   ;; so the hot loop never keeps k1..k5 live past stage 6 (zero XMM spill) while keeping exact nfev parity.
   (def rk45-3d-nan-skip ((rhs oc/OdeFn) (tc f64) (h f64) (st &f64-vec)) -> f64
     (rk45-3d-nan-skip-impl rhs tc h st ""))
-
   ;; Scale-safe single-component error ratio (h * ee) / s avoiding premature overflow/underflow and 0/0.
   (def- rk45-3d-ratio ((h f64) (ee f64) (s f64)) -> f64
     (if (and (or (f64= ee 0.0) (f64= h 0.0)) (fin? h) (fin? ee) (f64= s s))
@@ -626,7 +571,6 @@
                  (f64* h es)
                  (let ((hs (f64/ h s)))
                    (if (fin? hs) (f64* hs ee) (f64* h es))))))))))
-
   ;; Scale-safe squared 3D RMS error norm avoiding h^2 underflow and (ee/s)^2 overflow in num.ode_rk/define-rk45-3d.
   (def rk45-3d-err2 ((h f64) (ee0 f64) (ee1 f64) (ee2 f64) (s0 f64) (s1 f64) (s2 f64)) -> f64
     (let* ((q0 (rk45-3d-ratio h ee0 s0))
@@ -643,7 +587,6 @@
              (f64* mx mx)
              (let ((r0 (f64/ q0 mx)) (r1 (f64/ q1 mx)) (r2 (f64/ q2 mx)))
                (f64* mx (f64* mx (f64* 0.3333333333333333 (f64+ (f64+ (f64* r0 r0) (f64* r1 r1)) (f64* r2 r2))))))))))))
-
   ;; Compile-time specialized 3D Dormand-Prince RK45 generator (Alien equivalent of Rust's `rk45<F>`).
   ;; Defines `(name t0 t1 y0 te opts) -> (res/Result oc/OdeResult str)` where `rhs-exprs` is `(e0 e1 e2)` in
   ;; terms of `(t-var y0-var y1-var y2-var)`. Uses a hygienic 6-param zero-allocation unboxed XMM loop with

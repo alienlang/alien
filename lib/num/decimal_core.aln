@@ -16,7 +16,6 @@
     dec-add dec-sub dec-mul dec-div dec-div-int dec-rem dec-fma dec-compare dec-eq dec-lt dec-min dec-max dec-quantize
     dec-quantize-exp dec-round-places dec-to-integral dec-to-int dec-normalize dec-same-quantum round-coef ctx-ok-p
     etiny etop dec-mul-exact dec-from-f64 dec-to-f64 strip-zeros ctx-work max-emax)
-
   ;;; --- Types ---
   ;; 4-field canonical finite decimal (40 bytes: identical size to original Dec, zero GC bloat!).
   ;;   - meta: sign | (nd << 1)   (sign in bit 0, decimal digit count nd >= 1 in bits 1..59)
@@ -76,7 +75,6 @@
   (defmacro p10-table (n) (let ((go (lambda (self i x acc)
                                        (if (> i n) (car (parse-lisp (cat "#(" (string-join (reverse acc) " ") ")")))
                                          (self self (+ i 1) (* x 10) (cons (str x) acc)))))) (go go 0 1 nil)))
-
   ;;; --- Limits and contexts ---
   ;; The largest exponent bound a context may carry (libmpdec MAX_EMAX on 64-bit hosts).
   (def max-emax () -> int 999999999999999999)
@@ -284,7 +282,6 @@
       (let* ((fits (>= maxk k)) (p (if fits (pow10 k) 1)) (q (if fits (/ c p) 0)))
         (if (and fits (= (* q p) c)) (strip-step q (- maxk k) (+ done k) (if up (fx+ k k) (fxshr k 1)) up)
           (strip-step c maxk done (fxshr k 1) nil)))))
-
   ;;; --- Rounding and the context fit (Python Decimal._fix) ---
   ;; Whether a truncated coefficient q with a nonzero dropped part must be incremented; cmp compares the dropped part
   ;; with half a unit (-1 below, 0 exactly half, 1 above). Shared by fixnum and BigInt paths.
@@ -455,7 +452,6 @@
                (eo (+ e (fx+ drop (fx- x 1))))) (if (< eo (etiny ctx)) (dec-fix ctx sign c e (fx+ g (fx- x 1)))
                                                   (let ((q (round-q1 (decctx-rnd ctx) sign c p1 q1 x)))
                                                     (dec-fix ctx sign q eo (nd-round q prec))))))))
-
   ;;; --- Construction and inspection ---
   ;; An exact Dec from a trusted triple (c >= 0); the digit count is computed.
   (def dec-make ((sign i64) (c int) (e int)) -> Dec (mk-dec-int sign c e (ndigits c)))
@@ -501,7 +497,6 @@
   (def dec-copy-neg ((d Dec)) -> Dec (make-dec (fxxor (dec-meta d) 1) (dec-hi d) (dec-lo d) (dec-ex d)))
   ;; The value with its sign cleared, exact (zero BigInt materialization).
   (def dec-copy-abs ((d Dec)) -> Dec (make-dec (fxand (dec-meta d) -2) (dec-hi d) (dec-lo d) (dec-ex d)))
-
   ;;; --- Parsing ---
   ;; True for the ASCII whitespace bytes Python's str.strip removes.
   (def- ws-p ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
@@ -869,7 +864,6 @@
                                  ((fx= hi 0) (r/Ok (mk-dec-fx sgn lo e nd)))
                                  (t (r/Ok (mk-dec-2 sgn hi lo e nd)))))))
                          (dec-parse-exact-slow lim s))))
-
   ;;; --- Formatting ---
   ;; Appends n ASCII '0' bytes to sb in 8-byte chunks.
   (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
@@ -988,7 +982,6 @@
                                 (let ((ds (coef-digits d))) (r/Ok (render (dec-sign d) ds (+ e (len ds)) nil 0))))))))
   ;; The scientific string (an alias of dec-to-sci, Python's str()).
   (def dec-format ((d Dec)) -> str (dec-to-sci d))
-
   ;;; --- Sign operations ---
   ;; True when ctx rounds toward negative infinity.
   (def- floor-p ((ctx DecCtx)) -> bool (match (decctx-rnd ctx) ((RFloor) t) (_ nil)))
@@ -1005,7 +998,6 @@
   (def dec-neg ((ctx DecCtx) (d Dec)) -> (r/Result Dec str) (fit-signed ctx d 1))
   ;; Python's abs(): the magnitude fitted to ctx.
   (def dec-abs ((ctx DecCtx) (d Dec)) -> (r/Result Dec str) (if (fx= (dec-sign d) 1) (dec-neg ctx d) (dec-plus ctx d)))
-
   ;;; --- Addition and subtraction ---
   ;; Pads the nonzero side of a zero + x sum to exponent max(min exponent, ex - prec - 1) and fits it.
   (def- add-zero ((ctx DecCtx) (sign i64) (c int) (e int) (nd i64) (emin-both int)) -> (r/Result Dec str)
@@ -1213,7 +1205,6 @@
   (def dec-add ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str) (add-signed ctx a (d-sgn b) b))
   ;; a - b rounded to ctx (zero-BigInt 2-limb fast path for all <=35-digit Dec!).
   (def dec-sub ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str) (add-signed ctx a (fx- 1 (d-sgn b)) b))
-
   ;;; --- Multiplication, fused multiply-add, division ---
   ;; The exact product (no rounding): sign xor, coefficient product, exponent sum.
   (def dec-mul-exact ((a Dec) (b Dec)) -> Dec (mul-exact-w a b))
@@ -1601,7 +1592,6 @@
     (cond ((not (ctx-ok-p ctx)) (r/Err "decimal: invalid context"))
       ((dec-zero-p b) (r/Err (if (dec-zero-p a) "decimal: InvalidOperation: 0 // 0" "decimal: DivisionByZero: x // 0")))
       (t (divide-parts ctx a b nil))))
-
   ;;; --- Comparison ---
   ;; Shifts canonical 2-limb (hi, lo) left by sh (0..35) assuming nd + sh <= 36 into (values nh nl) without BigInt.
   (def- shl-2limb ((hi i64) (lo i64) (sh i64)) -> (values i64 i64)
@@ -1650,7 +1640,6 @@
   (def dec-min ((a Dec) (b Dec)) -> Dec (if (fx> (dec-compare a b) 0) b a))
   ;; The larger value (a on ties).
   (def dec-max ((a Dec) (b Dec)) -> Dec (if (fx< (dec-compare a b) 0) b a))
-
   ;;; --- Quantize and integral values ---
   ;; Python's Decimal._rescale: d at exponent e (zero-BigInt base-10^18 rounding for all <= 36-digit Dec!).
   (def- rescale ((d Dec) (e int) (rnd Rounding)) -> Dec

@@ -8,58 +8,44 @@
 ;;; buffer) and solves the 4 stage systems; non-autonomous problems get the df/dt correction. Output at t-eval
 ;;; uses the cubic Hermite interpolant (third order, like the method). A singular matrix or a failed stage rejects
 ;;; the step; Err is returned only for invalid arguments.
-
 (module num.ode_stiff
   (export rosenbrock rosenbrock-jac stiff-max-dim ros-2d-result ros-2d-init ros-cbrt ros-fac9 ros-fac9-ss-fn ros-2d-err-norm ros-2d-fac9-cold ros-2d-save-j ros-2d-pack-sub ros-2d-pack-done ros-2d-sub-continue ros-2d-fallback define-rosenbrock-jac-2d)
-
   (import result :as res)
   (import num.ode_core :as oc)
   (import num.linalg :as la)
   (import num.linalg_core :as lc)
-
   ;; Largest system size for the dense Jacobian (n * n within the dense matrix element cap).
   (def stiff-max-dim () -> i64 4096)
-
   ;; Square root of the double-precision machine epsilon (finite-difference increment scale).
   (defmacro sqrt-eps () `1.4901161193847656e-08)
-
   ;; Local unboxed finiteness check (x - x is zero iff x is finite).
   (defmacro fin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
-
   ;; Exact finite-difference increment for base v with positive magnitude mag, flipping downward if v + mag overflows.
   (defmacro fd-step (v mag)
     `(let* ((v# ,v) (m# ,mag) (vp# (f64+ v# m#)))
        (if (fin? vp#) (f64- vp# v#) (f64- (f64- v# m#) v#))))
-
   ;; Local unboxed magnitude.
   (defmacro absf (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
-
   ;; Local unboxed max (b when either is NaN, matching num.ode_core/maxf).
   (defmacro maxf (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
-
   ;; Local unboxed min (b when either is NaN, matching num.ode_core/minf).
   (defmacro minf (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
-
   ;; Local unboxed min-step (10 ulp of |t|, matching num.ode_core/min-step).
   (defmacro min-step (tc)
     `(let ((u# (f64* (absf ,tc) 2.220446049250313e-16)))
        (f64* 10.0 (if (f64> u# 4.9406564584124654e-324) u# 4.9406564584124654e-324))))
-
   ;; Copies n lanes from src[soff..soff+n) into dst[doff..doff+n) in place (keeps cold setup/fallback paths compact).
   (def- copy-lanes-at ((src &f64-vec) (soff i64) (dst !f64-vec) (doff i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst (copy-lanes-at src soff (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
-
   ;; Copies n lanes from src[off..off+n) into dst[0..n) in place (keeps cold setup/fallback paths compact).
   (def- copy-lanes ((src &f64-vec) (off i64) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
     (copy-lanes-at src off dst 0 i n))
-
   ;; Scans lanes [i, n) for non-finite values (a packed Jacobian prefix, so the whole-vector check won't do).
   (def- scan-fin ((v &f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (fin? (f64-vec-ref v i))) nil)
       (t (scan-fin v (fx+ i 1) n))))
-
   ;; Packs two finite lanes into a fresh 2-lane vector, or returns empty vector on overflow.
   (defmacro pack2 (x0 x1)
     `(let ((a# ,x0) (b# ,x1))
@@ -67,7 +53,6 @@
          (let (((v# !f64-vec) (f64-vec-make 2 0.0)))
            (f64-vec-set (f64-vec-set v# 0 a#) 1 b#))
          (f64-vec-make 0 0.0))))
-
   ;; Packs three finite lanes into a fresh 3-lane vector, or returns empty vector on overflow.
   (defmacro pack3 (x0 x1 x2)
     `(let ((a# ,x0) (b# ,x1) (c# ,x2))
@@ -75,23 +60,18 @@
          (let (((v# !f64-vec) (f64-vec-make 3 0.0)))
            (f64-vec-set (f64-vec-set (f64-vec-set v# 0 a#) 1 b#) 2 c#))
          (f64-vec-make 0 0.0))))
-
   ;; True iff v has length 3 and all three lanes are finite.
   (defmacro ok3? (v)
     `(let ((v# ,v))
        (and (fx= (f64-vec-len v#) 3)
             (let ((a# (f64-vec-ref v# 0)) (b# (f64-vec-ref v# 1)) (c# (f64-vec-ref v# 2)))
               (f64= (f64+ (f64+ (f64- a# a#) (f64- b# b#)) (f64- c# c#)) 0.0)))))
-
   ;; Invariant problem record: #(f jf jac-p cfg max-steps te te-len n); cfg holds [t1 dir rtol atol max-step].
   (type Pb (tuple oc/OdeFn oc/JacFn bool f64-vec i64 f64-vec i64 i64))
-
   ;; Output accumulator: #(ti nr rows ts), rebuilt only when output rows are emitted.
   (type Out (tuple i64 i64 (list f64-vec) (list f64)))
-
   ;; LU factors (lower data, upper data, row permutation); tiny systems share one packed buffer for both.
   (type Lu (tuple f64-vec f64-vec i64-vec))
-
   ;; Inline 3x3 partial-pivoting LU solve from reusable 12-lane lu3 buffer (exact match with lu-fwd + lu-bwd).
   (defmacro with-lu3 (lu b0 b1 b2 x0v x1v x2v &rest body)
     `(let* ((p0# (f64-vec-ref ,lu 9)) (p1# (f64-vec-ref ,lu 10)) (p2# (f64-vec-ref ,lu 11))
@@ -104,17 +84,14 @@
             (,x0v (f64/ (f64- (f64- z0# (f64* (f64-vec-ref ,lu 1) ,x1v)) (f64* (f64-vec-ref ,lu 2) ,x2v))
                         (f64-vec-ref ,lu 0))))
        (progn ,@body)))
-
   ;; One Newton step g <- (2 g + x / g^2) / 3 toward x^(1/3) (inlined).
   (defmacro cbrt-step (x g) `(let ((g# ,g)) (f64/ (f64+ (f64* 2.0 g#) (f64/ ,x (f64* g# g#))) 3.0)))
-
   ;; Fallback power-of-two bracket seed outside fixnum bit window [2^-126, 2^127].
   (def- cbrt-seed-slow ((x f64) (g f64)) -> f64
     (cond
       ((f64> x (f64* 8.0 (f64* g (f64* g g)))) (cbrt-seed-slow x (f64* g 2.0)))
       ((f64< x (f64* 0.125 (f64* g (f64* g g)))) (cbrt-seed-slow x (f64* g 0.5)))
       (t g)))
-
   ;; O(1) bit-exact power-of-two seed matching cbrt-seed-slow: direct constant for [0.125, 8.0] (common RODAS3 steps),
   ;; IEEE-754 fixnum window for [2^-126, 2^127], exact loop fallback beyond.
   (def- cbrt-seed ((x f64)) -> f64
@@ -134,20 +111,17 @@
                    (t g)))
            (cbrt-seed-slow x 1.0))))
       (t (cbrt-seed-slow x 1.0))))
-
   ;; Shared non-acyclic, ret-sroa-opaque error Result builder for num.ode_stiff.
   (def- (st-err a) ((msg str)) -> (res/Result a str)
     (cond
       ((fx< (len msg) 0) (at (vec (res/Err msg)) 0))
       ((fx< (len msg) -1) (st-err msg))
       (t (res/Err msg))))
-
   ;; Tail-recursive Newton cube root iteration (exact match with 8 unrolled steps, compact Wasm32).
   (def- cbrt-newton ((x f64) (g f64) (k i64)) -> f64
     (if (fx<= k 0) g
       (let ((g1 (cbrt-step x g)))
         (if (and (fx<= k 4) (f64= g1 g)) g1 (cbrt-newton x g1 (fx- k 1))))))
-
   ;; Non-acyclic, ret-sroa-opaque cube root worker shared by cbrt and ros-cbrt (1 copy across all solvers).
   (def- cbrt-impl ((x f64) (tag str)) -> f64
     (cond
@@ -155,15 +129,12 @@
       ((and (f64> x 0.0) (f64= (f64- x x) 0.0)) (cbrt-newton x (cbrt-seed x) 8))
       ((and (f64< x 0.0) (f64= (f64- x x) 0.0)) (f64- 0.0 (cbrt-impl (f64- 0.0 x) tag)))
       (t (f64* x 1.0))))
-
   ;; Bit-exact cube root for any f64 (handles zero, negative values, infinities and NaN without extra wrapper calls).
   (def- cbrt ((x f64)) -> f64
     (cbrt-impl x ""))
-
   ;; Exported cube root for specialized 2D RODAS3 step-size control outside the inline mantissa window.
   (def ros-cbrt ((x f64)) -> f64
     (cbrt-impl x ""))
-
   ;; Non-acyclic, ret-sroa-opaque final OdeResult builder from output accumulator and counters.
   (def- pack-out ((out Out) (n i64) (status i64) (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64) (tag str)) -> oc/OdeResult
     (cond
@@ -172,14 +143,12 @@
       ((fx< (len tag) -1) (pack-out out n status nfev njev nlu nacc nrej tag))
       (t (oc/make-oderesult (f64-vec-from-list (reverse (at out 3))) (oc/rows-flatten (at out 2) (at out 1) n) n
                             status nfev njev nlu nacc nrej))))
-
   ;; True iff the k newest output rows are finite (a Hermite output row can overflow between finite steps).
   (def- new-rows-finite-p ((rows (list f64-vec)) (k i64)) -> bool
     (cond
       ((or (fx<= k 0) (null rows)) t)
       ((not (oc/vec-finite-p (car rows))) nil)
       (t (new-rows-finite-p (cdr rows) (fx- k 1)))))
-
   ;; Emits Hermite dense output rows for t-eval lanes at or before tn.
   (def- emit ((te f64-vec) (te-len i64) (ti i64) (dir f64) (ta f64) (ya f64-vec) (fa f64-vec)
               (tn f64) (yn f64-vec) (fnew f64-vec) (rows (list f64-vec)) (ts (list f64)) (nr i64)) -> Out
@@ -188,17 +157,14 @@
       (let* ((tv (f64-vec-ref te ti))
              (row (if (f64= tv tn) yn (oc/hermite-eval tv ta ya fa tn yn fnew))))
         (emit te te-len (fx+ ti 1) dir ta ya fa tn yn fnew (cons row rows) (cons tv ts) (fx+ nr 1)))))
-
   ;; Outcome of one RODAS3 step: #(kind h yn fnew out dfev), kind 0 = accept, 1 = reject, 4 = output cap.
   (type RosStep (tuple i64 f64 f64-vec f64-vec Out i64))
-
   ;; Non-acyclic, ret-sroa-opaque RosStep builder shared by all accept/reject/cap exits.
   (def- ros-step-res ((kind i64) (h f64) (yn f64-vec) (fnew f64-vec) (out Out) (dfev i64) (tag str)) -> RosStep
     (cond
       ((fx< (len tag) 0) (at (vec (vec kind h yn fnew out dfev)) 0))
       ((fx< (len tag) -1) (ros-step-res kind h yn fnew out dfev tag))
       (t (vec kind h yn fnew out dfev))))
-
   ;; Non-acyclic, ret-sroa-opaque cold acceptance output emission for RODAS3 returning (status . out1): 0 ok, 1 rej, 4 cap.
   (def- ros-emit-out ((pb Pb) (out Out) (n i64) (tc f64) (tn f64)
                       (y f64-vec) (f0 f64-vec) (yn f64-vec) (fnew f64-vec) (tag str)) -> (pair i64 Out)
@@ -228,7 +194,6 @@
                 ((not (new-rows-finite-p (at em 2) (fx- nr1 nr))) (cons 1 out))
                 ((fx> (fx* nr1 n) (oc/ode-max-out)) (cons 4 out))
                 (t (cons 0 em))))))))))
-
   ;; Packs jbuf[0..n*n) + df[n*n..n*n+n) and runs overflow-free subnormal RODAS3 for n=3 with |h| < 1e-300.
   (def- ros-sub-step ((pb Pb) (out Out) (jbuf &f64-vec) (tc f64) (tn f64) (h f64) (rejl bool) (rejm bool)
                       (y f64-vec) (f0 f64-vec) (n i64)) -> RosStep
@@ -238,11 +203,9 @@
       (match (factor-small jm h n t)
         ((res/None) (ros-step-res 1 (f64* (absf h) (if rejm 0.1 0.5)) y f0 out 0 ""))
         ((res/Some lu) (ros-gen-step pb out lu tc tn h rejl rejm y f0 df t lu-apply-gen)))))
-
   ;; ---------------------------------------------------------------------------
   ;; 3-equation register-resident RODAS3 fast path (zero per-step LU/stage alloc)
   ;; ---------------------------------------------------------------------------
-
   ;; Evaluates the 3x3 Jacobian (user callback or forward differences) and df/dt into reusable 13-lane jbuf3.
   (def- fill-jac3 ((pb Pb) (tc f64) (y f64-vec) (f0 f64-vec) (jbuf !f64-vec)) -> !f64-vec
     (let* ((f (at pb 0)) (jf (at pb 1)) (jac-p (at pb 2)) (cfg (at pb 3))
@@ -288,7 +251,6 @@
               (if (f64= (f64+ (f64+ (f64- df0 df0) (f64- df1 df1)) (f64- df2 df2)) 0.0)
                 (f64-vec-set (f64-vec-set (f64-vec-set jb1 9 df0) 10 df1) 11 df2)
                 (f64-vec-set jb1 12 -1.0))))))))
-
   ;; Factors 3x3 M = I / (h*0.5) - J in place into reusable 12-lane lu3 with exact partial pivoting; lane 9 < 0 on singular.
   (def- factor3 ((jbuf &f64-vec) (h f64) (lu !f64-vec)) -> !f64-vec
     (let* ((s (f64/ 1.0 (f64* h 0.5)))
@@ -367,7 +329,6 @@
                       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
                         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set lu
                           0 u00) 1 u01) 2 u02) 3 l10) 4 u11) 5 u12) 6 l20) 7 l21) 8 u22) 9 q0) 10 q1) 11 q2)))))))))))
-
   ;; Executes the 4 RODAS3 stages for 3-equation systems with borrowed jbuf/lu, returning a RosStep (O(1) stack).
   (def- ros3-step ((pb Pb) (out Out) (jbuf &f64-vec) (lu &f64-vec) (tc f64) (tn f64) (h f64) (rejl bool) (rejm bool)
                    (y f64-vec) (f0 f64-vec)) -> RosStep
@@ -436,7 +397,6 @@
                                               (t (ros-step-res 4 hn y f0 out 3 ""))))))
                                       (let ((rf (if (fin? err) (maxf 0.2 (f64/ 0.9 (cbrt err))) 0.2)))
                                         (ros-step-res 1 (f64* ah (if rejm 0.1 rf)) y f0 out 2 ""))))))))))))))))))))
-
   ;; Outer RODAS3 loop for 3-equation systems (pure self-tail, O(1) Wasm32 stack).
   (def- ros-loop3 ((pb Pb) (out Out) (jbuf !f64-vec) (lu !f64-vec) (tc f64) (h0 f64) (rejl bool) (rejm bool) (has-j bool)
                    (y f64-vec) (f0 f64-vec) (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64)) -> oc/OdeResult
@@ -474,16 +434,13 @@
                  ((fx= (at st 0) 1)
                   (ros-loop3 pb out jbuf lu1 tc (at st 1) t rejl t y f0 nf1 njev nlu1 nacc (fx+ nrej 1)))
                  (t (pack-out out 3 4 nf1 njev nlu1 nacc nrej ""))))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; General-dimension RODAS3 (n = 1 and n >= 4; in-place small-lu & BCE LU solve)
   ;; ---------------------------------------------------------------------------
-
   ;; Stores (fj - f0) / d as column j of the flat row-major Jacobian.
   (def- fd-store ((fj f64-vec) (f0 f64-vec) (d f64) (jm !f64-vec) (i i64) (j i64) (n i64)) -> !f64-vec
     (if (fx>= i n) jm
       (fd-store fj f0 d (f64-vec-set jm (fx+ (fx* i n) j) (f64/ (f64- (f64-vec-ref fj i) (f64-vec-ref f0 i)) d)) (fx+ i 1) j n)))
-
   ;; Forward-difference Jacobian column j into the flat row-major matrix (one f call per column).
   (def- fd-columns ((f oc/OdeFn) (tc f64) (y f64-vec) (f0 f64-vec) (thr f64) (j i64) (n i64) (jm !f64-vec))
       -> (res/Option f64-vec)
@@ -495,7 +452,6 @@
         (if (and (fx= (f64-vec-len fj) n) (oc/vec-finite-p fj))
           (fd-columns f tc y f0 thr (fx+ j 1) n (fd-store fj f0 d jm 0 j n))
           (res/None)))))
-
   ;; Evaluates df/dt and packages (jm dfdt dfev) after Jacobian evaluation.
   (def- jac-finish ((f oc/OdeFn) (tc f64) (y f64-vec) (f0 f64-vec) (jm f64-vec) (n i64) (extra i64))
       -> (res/Option (tuple f64-vec f64-vec i64))
@@ -508,7 +464,6 @@
           (if (and (oc/vec-finite-p dfdt) (oc/vec-finite-p jm))
             (res/Some (vec jm dfdt (fx+ extra 1)))
             (res/None))))))
-
   ;; Analytic-only Jacobian + df/dt evaluator (tree-shakes fd-columns out of analytic-Jacobian 2D callers).
   (def- jac-analytic ((f oc/OdeFn) (jf oc/JacFn) (jac-p bool) (tc f64) (y f64-vec) (f0 f64-vec) (atol f64) (n i64))
       -> (res/Option (tuple f64-vec f64-vec i64))
@@ -516,7 +471,6 @@
       (if (and (fx= (f64-vec-len jv) (fx* n n)) (oc/vec-finite-p jv))
         (jac-finish f tc y f0 jv n 0)
         (res/None))))
-
   ;; General Jacobian + df/dt evaluator supporting both user analytic callbacks and forward-difference columns.
   (def- jac-any ((f oc/OdeFn) (jf oc/JacFn) (jac-p bool) (tc f64) (y f64-vec) (f0 f64-vec) (atol f64) (n i64))
       -> (res/Option (tuple f64-vec f64-vec i64))
@@ -525,33 +479,28 @@
       (match (fd-columns f tc y f0 (maxf atol 1.0e-12) 0 n (f64-vec-make (fx* n n) 0.0))
         ((res/None) (res/None))
         ((res/Some j) (jac-finish f tc y f0 j n n)))))
-
   ;; Adds s to every diagonal lane of the flat n x n matrix (step = n + 1 so #505 BCE hoists bounds checks).
   (def- add-diag ((mv !f64-vec) (s f64) (i i64) (n i64) (step i64)) -> !f64-vec
     (if (fx>= i n) mv
       (let ((k (fx* i step)))
         (add-diag (f64-vec-set mv k (f64+ (f64-vec-ref mv k) s)) s (fx+ i 1) n step))))
-
   ;; Row of the largest |a[i, k]| for i in [i, n) (first one on ties).
   (def- pivot-row ((a &f64-vec) (k i64) (i i64) (n i64) (best i64) (bestv f64)) -> i64
     (if (fx>= i n) best
       (let ((v (absf (f64-vec-ref a (fx+ (fx* i n) k)))))
         (if (f64> v bestv) (pivot-row a k (fx+ i 1) n i v) (pivot-row a k (fx+ i 1) n best bestv)))))
-
   ;; Swaps rows r and q of the n x n unique buffer in place.
   (def- swap-rows! ((a !f64-vec) (r0 i64) (q0 i64) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) a
       (let* ((ir (fx+ r0 j)) (iq (fx+ q0 j))
              (x (f64-vec-ref a ir)) (y (f64-vec-ref a iq)))
         (swap-rows! (f64-vec-set (f64-vec-set a ir y) iq x) r0 q0 (fx+ j 1) n))))
-
   ;; Eliminates one row i from column k+1..n-1 in place using multiplier l (ascending j for BCE).
   (def- elim-row! ((a !f64-vec) (l f64) (ri i64) (rk i64) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) a
       (let* ((idx (fx+ ri j))
              (v (f64- (f64-vec-ref a idx) (f64* l (f64-vec-ref a (fx+ rk j))))))
         (elim-row! (f64-vec-set a idx v) l ri rk (fx+ j 1) n))))
-
   ;; Eliminates column k below the pivot in place, storing multipliers in column k.
   (def- eliminate! ((a !f64-vec) (k i64) (rk i64) (piv f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) a
@@ -559,7 +508,6 @@
              (l (f64/ (f64-vec-ref a (fx+ ri k)) piv))
              ((a1 !f64-vec) (f64-vec-set a (fx+ ri k) l)))
         (eliminate! (elim-row! a1 l ri rk (fx+ k 1) n) k rk piv (fx+ i 1) n))))
-
   ;; Packed partial-pivoting Doolittle LU in place for tiny systems (n <= 4); None when a pivot is zero or non-finite.
   (def- small-lu ((a !f64-vec) (piv !i64-vec) (k i64) (n i64)) -> (res/Option Lu)
     (if (fx>= k n)
@@ -574,27 +522,22 @@
           ((or (f64= pv 0.0) (not (fin? pv))) (res/None))
           ((fx= n 1) (small-lu a1 piv1 (fx+ k 1) n))
           (t (small-lu (eliminate! a1 k rk pv (fx+ k 1) n) piv1 (fx+ k 1) n))))))
-
   ;; Identity permutation lanes.
   (def- iota ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) v (iota (i64-vec-set v i i) (fx+ i 1) n)))
-
   ;; True iff every pivot U[i, i] for i in [i, n) is non-zero (num.linalg lu accepts singular matrices).
   (def- pivots-ok-p ((ud f64-vec) (i i64) (n i64) (step i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((f64= (f64-vec-ref ud (fx* i step)) 0.0) nil)
       (t (pivots-ok-p ud (fx+ i 1) n step))))
-
   ;; Fresh M = I / (h/2) - J (sub-p nil) or scaled M_s = I - (h/2) * J (sub-p t).
   (def- damped-matrix ((jm f64-vec) (h f64) (n i64) (sub-p bool)) -> !f64-vec
     (add-diag (f64-vec-scale jm (if sub-p (f64* -0.5 h) -1.0)) (if sub-p 1.0 (f64/ 1.0 (f64* h 0.5))) 0 n (fx+ n 1)))
-
   ;; Factors M = I / (h/2) - J (sub-p nil) or scaled M_s = I - (h/2) * J (sub-p t) for tiny systems (n <= 4) without num.linalg.
   (def- factor-small ((jm f64-vec) (h f64) (n i64) (sub-p bool)) -> (res/Option Lu)
     (let (((mv !f64-vec) (damped-matrix jm h n sub-p)))
       (if (oc/vec-finite-p mv) (small-lu mv (iota (i64-vec-make n 0) 0 n) 0 n) (res/None))))
-
   ;; Factors M = I / (h/2) - J (sub-p nil) or scaled M_s = I - (h/2) * J (sub-p t, for subnormal |h| < 1e-300).
   (def- factor ((jm f64-vec) (h f64) (n i64) (sub-p bool)) -> (res/Option Lu)
     (if (fx<= n 4)
@@ -621,12 +564,10 @@
                   (if (and (pivots-ok-p ud 0 n (fx+ n 1)) (oc/vec-finite-p ld) (oc/vec-finite-p ud))
                     (res/Some (vec ld ud (la/lufactor-piv lu)))
                     (res/None))))))))))))
-
   ;; acc - sum_{j in [j, end)} a[row + j] * x[j] in ascending j.
   (def- lu-row-sub ((a f64-vec) (x &f64-vec) (row i64) (j i64) (end i64) (acc f64)) -> f64
     (if (fx>= j end) acc
       (lu-row-sub a x row (fx+ j 1) end (f64- acc (f64* (f64-vec-ref a (fx+ row j)) (f64-vec-ref x j))))))
-
   ;; Forward substitution with unit lower factor L on permuted b into fresh z: lane i is b[piv[i]] - sum_{j < i} L[i, j] *
   ;; z[j], with acc the partial sum and row = i * n. Short rows are summed inside this loop, so they pay no calls; rows
   ;; with more than 4 lanes left go to the unrolled row loop.
@@ -638,7 +579,6 @@
          (lu-fwd ld piv b z i row (fx+ j 1) n acc1)))
       (t (let ((i1 (fx+ i 1)) ((z1 !f64-vec) (f64-vec-set z i acc)))
            (if (fx>= i1 n) z1 (lu-fwd ld piv b z1 i1 (fx+ row n) 0 n (f64-vec-ref b (i64-vec-ref piv i1))))))))
-
   ;; Back substitution with upper factor U in place over x: lane i is (x[i] - sum_{j > i} U[i, j] * x[j]) / U[i, i], with
   ;; the same short and long row split.
   (def- lu-bwd ((ud f64-vec) (x !f64-vec) (i i64) (row i64) (j i64) (n i64) (acc f64)) -> f64-vec
@@ -650,7 +590,6 @@
       (t (let (((x1 !f64-vec) (f64-vec-set x i (f64/ acc (f64-vec-ref ud (fx+ row i))))))
            (if (fx<= i 0) x1
              (let* ((i1 (fx- i 1)) (xi (f64-vec-ref x1 i1))) (lu-bwd ud x1 i1 (fx- row n) i n xi)))))))
-
   ;; Zero-division 0.9 * err^(-1/3) on [2^-9, 8.0] (max 2.14 ULP) via degree-7 Estrin Chebyshev + 1 Halley step,
   ;; delegating outliers to (f64/ 0.9 (ros-cbrt err)). Shared by generic ros-gen-step and define-rosenbrock-jac-2d.
   (defmacro ros-fac9-inline (err)
@@ -675,26 +614,21 @@
                 (__rf_y1 (f64+ __rf_y0 (f64* __rf_y0 (f64* __rf_r (f64+ 0.3333333333333333 (f64* 0.2222222222222222 __rf_r)))))))
            (f64* __rf_y1 __rf_sc))
          (f64/ 0.9 (ros-cbrt __rf_e)))))
-
   ;; True iff symbol sym occurs anywhere inside S-expression form (conservative macro-time autonomy test).
   (def- ros-ast-has? (form sym)
     (cond
       ((eq form sym) t)
       ((pairp form) (or (ros-ast-has? (car form) sym) (ros-ast-has? (cdr form) sym)))
       (t nil)))
-
   ;; Fills dst[i..end) with geometric progression cur, cur*step, ... (raw-mv omits cold one-time setup PWF twin).
   (def- fill-geom! ((dst !f64-vec) (i i64) (end i64) (cur f64) (step f64)) -> (values f64-vec i64)
     (if (fx>= i end) (values dst 0) (fill-geom! (f64-vec-set dst i cur) (fx+ i 1) end (f64* cur step) step)))
-
   ;; Fills 31-entry geometric table ~0.9 * 2^((1 - e)/6) for e = -16..14 at dst[off..off+30] (<= 4 ULP vs exact).
   (def- fill-ros-ss-tab! ((dst !f64-vec) (off i64)) -> f64-vec
     (mv-let (r _g) (fill-geom! dst off (fx+ off 31) 6.414470770610444 0.8908987181403393) r))
-
   ;; Shared 31-entry table 0.9 * 2^((1 - e)/6) for generic 2D RODAS3 step parity.
   (def- ros-ss-tab () -> f64-vec
     (fill-ros-ss-tab! (f64-vec-make 31 0.0) 0))
-
   ;; Cold out-of-line 2D RODAS3 error-norm + step-factor fallback for extreme scales (100% unboxed -> f64 ABI:
   ;; returns +fac9 when step accepted, -rf when step rejected; zero mv-let boxing!).
   (def ros-2d-fac9-cold ((k40 f64) (k41 f64) (s0 f64) (s1 f64)) -> f64
@@ -703,7 +637,6 @@
            (en (ros-2d-err-norm q0 q1))
            (f9 (if (fin? en) (ros-fac9 (maxf 1.0e-10 en)) 0.2)))
       (if (and (fin? en) (not (f64> en 1.0))) f9 (f64- 0.0 (if (fin? f9) (maxf 0.2 f9) 0.2)))))
-
   ;; Zero-sqrtsd, zero-divsd 0.9 * (0.5 * ss)^(-1/6) clamped to [0.2, 6.0] (<= 8 ULP across non-clamped ss > 0).
   (defmacro ros-fac9-ss-inline (ss tab base)
     `(let ((__rs_s ,ss))
@@ -722,14 +655,12 @@
                        (__rs_r (f64- 1.0 (f64* __rs_m (f64* (f64* __rs_y2 __rs_y2) __rs_y2)))))
                   (f64* (f64+ __rs_y0 (f64* __rs_y0 (f64* __rs_r (f64+ 0.16666666666666666 (f64* 0.09722222222222222 __rs_r))))) __rs_sc))
                 (ros-fac9 (f64* (f64sqrt __rs_s) 0.7071067811865476))))))))
-
   ;; Macro helper returning 0.9 * (0.5 * ss)^(-1/6) clamped to [0.2, 6.0] (NaN -> NaN, bad tab/base -> 0.2).
   (def ros-fac9-ss-fn ((ss f64) (tab &f64-vec) (base i64)) -> f64
     (cond
       ((not (f64= ss ss)) ss)
       ((or (fx< base 0) (fx> base (fx- (f64-vec-len tab) 31))) 0.2)
       (t (ros-fac9-ss-inline ss tab base))))
-
   ;; Exact 2x2 partial-pivoting Doolittle LU factorizer for M = I/(h/2)-J or I-(h/2)*J (bit-exact with factor-small,
   ;; tree-shaking general-n LU loops out of 2D-only callers).
   (def- factor-2d ((jm f64-vec) (h f64) (n i64) (sub-p bool)) -> (res/Option Lu)
@@ -749,7 +680,6 @@
                 (res/None)
                 (res/Some (vec (f64-vec-from-list (list a00 a01 l10 u11)) (f64-vec-make 0 0.0)
                                (i64-vec-from-list (list (if sw 1 0) (if sw 0 1))))))))))))
-
   ;; Exact 2x2 LU forward/back solve paired with factor-2d (bit-exact with lu-fwd + lu-bwd for n = 2).
   (def- lu-apply-2d ((lu Lu) (b f64-vec) (n i64)) -> f64-vec
     (let* ((a (at lu 0)) (piv (at lu 2))
@@ -758,19 +688,15 @@
            (x1 (f64/ z1 (f64-vec-ref a 3)))
            (x0 (f64/ (f64- z0 (f64* (f64-vec-ref a 1) x1)) (f64-vec-ref a 0))))
       (f64-vec-from-list (list x0 x1))))
-
   ;; General-n LU solve callback wrapping lu-apply-ni.
   (def- lu-apply-gen ((lu Lu) (b f64-vec) (n i64)) -> f64-vec
     (lu-apply-ni lu b n ""))
-
   ;; Non-acyclic shared zero-division 0.9 * err^(-1/3) worker (prevents 2x macro expansion in ros-gen-step).
   (def- ros-fac9-ni ((err f64) (tag str)) -> f64
     (if (fx< (len tag) 0) (ros-fac9-ni err tag) (ros-fac9-inline err)))
-
   ;; Shared zero-division 0.9 * err^(-1/3) helper (exact unclamped contract via ros-fac9-inline).
   (def ros-fac9 ((err f64)) -> f64
     (ros-fac9-ni err ""))
-
   ;; Non-acyclic M x = b solver reusing one n-lane buffer (single shared copy across 4 RODAS3 stages).
   (def- lu-apply-ni ((lu Lu) (b f64-vec) (n i64) (tag str)) -> f64-vec
     (if (fx< (len tag) 0)
@@ -779,7 +705,6 @@
              ((z !f64-vec) (lu-fwd (at lu 0) piv b (f64-vec-make n 0.0) 0 0 0 n (f64-vec-ref b (i64-vec-ref piv 0))))
              (zl (f64-vec-ref z l)))
         (lu-bwd (at lu 1) z l (fx* l n) n n zl))))
-
   ;; Fused error-norm sum of squares on k4 against y and yn with zero scale-vector allocation.
   (def- err-sq-vec ((e f64-vec) (y f64-vec) (yn f64-vec) (rtol f64) (atol f64) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc
@@ -790,7 +715,6 @@
              (s (f64+ atol (f64* mx rtol)))
              (q (if (and (f64= ei 0.0) (f64= s 0.0)) 0.0 (f64/ ei s))))
         (err-sq-vec e y yn rtol atol (fx+ i 1) n (f64+ acc (f64* q q))))))
-
   ;; Executes the 4 RODAS3 stages for general dimensions (or subnormal |h| < 1e-300 when sub-p is t), returning a RosStep.
   (def- ros-gen-step ((pb Pb) (out Out) (lu Lu) (tc f64) (tn f64) (h f64) (rejl bool) (rejm bool)
                       (y f64-vec) (f0 f64-vec) (dfdt f64-vec) (sub-p bool)
@@ -858,15 +782,12 @@
                                     (t (ros-step-res 4 hn y f0 out 3 ""))))))
                             (let ((rf (if (fin? err) (maxf 0.2 (ros-fac9-ni err "")) 0.2)))
                               (ros-step-res 1 (f64* ah (if rejm 0.1 rf)) y f0 out 2 "")))))))))))))))
-
   ;; Shared rejection RosStep helper for compact Wasm32 code size.
   (def- ros-rej2 ((ah f64) (rf f64) (y f64-vec) (f0 f64-vec) (out Out) (nf i64)) -> RosStep
     (if (fx< nf -1) (ros-rej2 ah rf y f0 out nf) (ros-step-res 1 (f64* ah rf) y f0 out nf "")))
-
   ;; True iff v is a 2-lane finite f64-vec (non-inlined for compact Wasm32).
   (def- ros-fin2? ((v f64-vec)) -> bool
     (if (fx< (f64-vec-len v) 0) (ros-fin2? v) (and (fx= (f64-vec-len v) 2) (oc/vec-finite-p v))))
-
   ;; Shared 2D RODAS3 step-factor helper (takes k40, k41, y0, yn0, y1, yn1, rt, at, tab -> +f9 accept / -rf reject).
   (def- ros-2d-sf ((k40 f64) (k41 f64) (y0 f64) (yn0 f64) (y1 f64) (yn1 f64) (rt f64) (at f64) (tab &f64-vec)) -> f64
     (let* ((s0 (f64+ at (f64* (maxf (absf y0) (absf yn0)) rt)))
@@ -879,7 +800,6 @@
         (let ((f9 (ros-fac9-ss-fn ss tab 0)))
           (if (not (f64> ss 2.0)) f9 (f64- 0.0 (if (fin? f9) (maxf 0.2 f9) 0.2))))
         (ros-2d-fac9-cold k40 k41 s0 s1))))
-
   ;; Compact 2D RODAS3 step helper using A = 2*I - h*J (zero 1/h), 1-div Cramer inverse, 1-div s0*s1 norm, and
   ;; zero-sqrtsd ros-fac9-ss-fn; bit-exact twin of define-rosenbrock-jac-2d (returns nil to fall back to LU).
   (def- ros-step2-fast ((pb Pb) (out Out) (jm f64-vec) (tc f64) (tn f64) (h f64) (rejl bool) (rejm bool)
@@ -929,7 +849,6 @@
                                             ((fx= (car em) 1) (ros-rej2 ah rf0 y f0 out 3))
                                             (t (ros-step-res 4 hn y f0 out 3 ""))))))
                                 (ros-rej2 ah (if rejm 0.1 (f64- 0.0 sf)) y f0 out 2)))))))))))))))))
-
   ;; Compact 2D RODAS3 outer loop (tail-delegates subnormal/extreme steps to ros-loop-gen; keeps ros-step2-fast
   ;; tree-shaken out of specialized define-rosenbrock-jac-2d binaries while keeping Wasm32 compact).
   (def- ros-loop2 ((pb Pb) (out Out) (tab f64-vec) (tc f64) (h0 f64) (rejl bool) (rejm bool) (has-j bool)
@@ -963,7 +882,6 @@
                  ((fx= (at f2 0) 1)
                   (ros-loop2 pb out tab tc (at f2 1) t rejl t y f0 jm dfdt nf1 njev nlu1 nacc (fx+ nrej 1)))
                  (t (pack-out out 2 4 nf1 njev nlu1 nacc nrej ""))))))))))
-
   ;; Outer RODAS3 loop for general dimensions (parameterized by LU factorizer, solver, and Jacobian evaluator so
   ;; 2D analytic-Jacobian callers tree-shake num.linalg, general-n LU, and fd-columns).
   (def- ros-loop-gen ((pb Pb) (out Out) (tc f64) (h0 f64) (rejl bool) (rejm bool) (has-j bool)
@@ -1006,14 +924,12 @@
                   ((fx= (at st 0) 1)
                    (ros-loop-gen pb out tc (at st 1) t rejl t y f0 jm dfdt nf1 njev nlu1 nacc (fx+ nrej 1) fac sol jeval))
                   (t (pack-out out n 4 nf1 njev nlu1 nacc nrej "")))))))))))
-
   ;; Emits the t-eval lanes equal to t0 as copies of y0.
   (def- emit-start ((te f64-vec) (i i64) (t0 f64) (y0 f64-vec) (rows (list f64-vec)) (ts (list f64)))
       -> (tuple i64 (list f64-vec) (list f64))
     (if (or (fx>= i (f64-vec-len te)) (not (f64= (f64-vec-ref te i) t0)))
       (vec i rows ts)
       (emit-start te (fx+ i 1) t0 y0 (cons y0 rows) (cons t0 ts))))
-
   ;; Shared driver for both Jacobian modes.
   (def- run ((f oc/OdeFn) (jf oc/JacFn) (jac-p bool) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts))
       -> (res/Result oc/OdeResult str)
@@ -1051,22 +967,18 @@
                                  (ros-loop-gen pb out0 t0 h0f nil nil nil y0 f0
                                                (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) nfev0 0 0 0 0
                                                (if (fx<= n 4) factor-small factor) lu-apply-gen jac-any))))))))))))))))
-
   ;; Integrates a stiff system y' = f(t, y) from t0 to t1 with RODAS3, using a forward-difference Jacobian
   ;; (n extra calls per step) and returning states at t-eval (or every accepted step when t-eval is empty).
   (def rosenbrock ((f oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts))
       -> (res/Result oc/OdeResult str)
     (run f (lambda ((tc f64) (y f64-vec)) -> f64-vec y) nil t0 t1 y0 te opts))
-
   ;; Integrates a stiff system with RODAS3 and a user Jacobian jac(t, y) (flat row-major n x n df/dy).
   (def rosenbrock-jac ((f oc/OdeFn) (jac oc/JacFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts))
       -> (res/Result oc/OdeResult str)
     (run f jac t t0 t1 y0 te opts))
-
   ;; ---------------------------------------------------------------------------
   ;; Compile-time specialized 2D RODAS3 (`define-rosenbrock-jac-2d`)
   ;; ---------------------------------------------------------------------------
-
   ;; Non-acyclic safe counter conversion from finite lane in [0, 2^52] to i64.
   (def- safe-st-i64 ((x f64) (fallback i64) (tag str)) -> i64
     (cond
@@ -1074,7 +986,6 @@
       ((and (f64= (f64- x x) 0.0) (not (f64< x 0.0)) (f64< x 4503599627370496.0))
        (f64->int x))
       (t fallback)))
-
   ;; Non-acyclic, ret-sroa-opaque 2D RODAS3 OdeResult builder.
   (def- ros-2d-result-impl ((st &f64-vec) (t1 f64) (nfev0 i64) (tag str)) -> oc/OdeResult
     (cond
@@ -1094,18 +1005,15 @@
                               (f64-vec-from-list (list (f64-vec-ref st 0) (f64-vec-ref st 1)))
                               2 0 nfev njev nlu nacc nrej)
            (oc/make-oderesult (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 2 status nfev njev nlu nacc nrej))))))
-
   ;; Packs an OdeResult from the 21-lane specialized 2D RODAS3 state buffer (t-eval = [t1]).
   (def ros-2d-result ((st &f64-vec) (t1 f64) (nfev0 i64)) -> oc/OdeResult
     (ros-2d-result-impl st t1 nfev0 ""))
-
   ;; Exported overflow/underflow-safe 2D RMS error norm fallback for specialized 2D RODAS3.
   (def ros-2d-err-norm ((q0 f64) (q1 f64)) -> f64
     (let* ((a0 (absf q0)) (a1 (absf q1)) (m (maxf a0 a1)))
       (if (or (not (fin? m)) (f64= m 0.0)) m
         (let ((r0 (f64/ a0 m)) (r1 (f64/ a1 m)))
           (f64/ (f64* m (f64sqrt (f64+ (f64* r0 r0) (f64* r1 r1)))) 1.4142135623730951)))))
-
   ;; Non-acyclic 2D RODAS3 initializer worker (single shared copy across specialized solvers).
   (def- ros-2d-init-impl ((rhs oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (opts oc/OdeOpts) (tag str))
       -> (res/Result (tuple f64-vec f64 i64) str)
@@ -1133,13 +1041,11 @@
                                                   12 (oc/odeopts-atol opts) 13 (oc/odeopts-max-step opts) tag))
                          (st0 (fill-ros-ss-tab! (f64-vec-set s1 14 (f64 (oc/odeopts-max-steps opts))) 24)))
                     (res/Ok (vec st0 (f64+ h0 0.0) (fx+ 1 (cdr hs)))))))))))))))
-
   ;; Validates inputs, computes f0 and initial step h0 for specialized 2D RODAS3, returning
   ;; (Ok (st0 h0 nfev0)) or (Err msg) or empty st0 on immediate callback failure.
   (def ros-2d-init ((rhs oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (opts oc/OdeOpts))
       -> (res/Result (tuple f64-vec f64 i64) str)
     (ros-2d-init-impl rhs t0 t1 y0 opts ""))
-
   ;; Non-acyclic subnormal continuation worker for specialized 2D RODAS3.
   (def- ros-2d-sub-continue-impl ((f oc/OdeFn) (jf oc/JacFn) (st f64-vec) (tag str)) -> f64-vec
     (cond
@@ -1177,11 +1083,9 @@
          (ros-2d-pack-done (f64-vec-scale st 1.0) (f64-vec-ref ry 0) (f64-vec-ref ry 1)
                            (f64 (oc/oderesult-status r)) (oc/oderesult-naccept r) (oc/oderesult-nreject r)
                            (oc/oderesult-nfev r) (oc/oderesult-njev r) (oc/oderesult-nlu r) tag)))))
-
   ;; Completes a specialized 2D RODAS3 run from tc..t1 via ros-loop-gen + factor-2d after lp exits with sentinel -1.0.
   (def ros-2d-sub-continue ((f oc/OdeFn) (jf oc/JacFn) (st f64-vec)) -> f64-vec
     (ros-2d-sub-continue-impl f jf st ""))
-
   ;; Non-acyclic 2D-only fallback driver using ros-loop-gen + factor-2d (tree-shakes num.linalg, general-n LU, and ros-loop3).
   (def- ros-2d-fallback-impl ((f oc/OdeFn) (jac oc/JacFn) (t0 f64) (t1 f64) (y0 f64-vec)
                               (te f64-vec) (opts oc/OdeOpts) (tag str)) -> (res/Result oc/OdeResult str)
@@ -1216,26 +1120,22 @@
                         (res/Ok (ros-loop-gen pb out0 t0 (f64+ h0 0.0) nil nil nil y0 f0
                                               (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
                                               (fx+ 1 (cdr hs)) 0 0 0 0 factor-2d lu-apply-2d jac-analytic)))))))))))))))
-
   ;; 2D-only fallback driver for define-rosenbrock-jac-2d (general t-eval, backward spans, subnormal initial step)
   ;; keeping num.linalg, 3D and general-n RODAS3 paths tree-shaken out of 2D-only callers.
   (def ros-2d-fallback ((f oc/OdeFn) (jac oc/JacFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts))
       -> (res/Result oc/OdeResult str)
     (ros-2d-fallback-impl f jac t0 t1 y0 te opts ""))
-
   ;; Zero-alloc non-acyclic 2-lane state store (shares one FBIP write probe across cold 2D exit/reject packers, preserving nogc).
   (def- st-set2! ((st !f64-vec) (i0 i64) (v0 f64) (i1 i64) (v1 f64) (tag str)) -> !f64-vec
     (if (fx< (len tag) 0)
       (st-set2! st i0 v0 i1 v1 tag)
       (f64-vec-set (f64-vec-set st i0 v0) i1 v1)))
-
   ;; Helper storing cached Jacobian on first rejection of a step (keeps hot loop2d completely free of f64-vec-set!).
   (def ros-2d-save-j ((st !f64-vec) (hadj bool) (j00 f64) (j01 f64) (j10 f64) (j11 f64) (df0 f64) (df1 f64) (tag str)) -> !f64-vec
     (cond
       ((fx< (len tag) 0) (ros-2d-save-j st hadj j00 j01 j10 j11 df0 df1 tag))
       (hadj st)
       (t (st-set2! (st-set2! (st-set2! st 4 j00 5 j01 tag) 6 j10 7 j11 tag) 8 df0 9 df1 tag))))
-
   ;; Non-acyclic shared subnormal/extreme-pivot handoff packer for define-rosenbrock-jac-2d (zero-alloc).
   (def ros-2d-pack-sub ((st !f64-vec) (y0 f64) (y1 f64) (f00 f64) (f01 f64)
                         (na i64) (nr i64) (nf i64) (nj i64) (nl i64)
@@ -1246,7 +1146,6 @@
              ((s2 !f64-vec) (st-set2! (st-set2! s1 15 -1.0 16 (f64 nf) tag) 17 (f64 nj) 18 (f64 nl) tag))
              ((s3 !f64-vec) (st-set2! (st-set2! s2 19 (f64 na) 20 (f64 nr) tag) 21 tc 22 h0 tag)))
         (f64-vec-set s3 23 (f64 fl)))))
-
   ;; Non-acyclic shared exit packer for define-rosenbrock-jac-2d (zero-alloc, eliminates per-macro done-fn duplication).
   (def ros-2d-pack-done ((st !f64-vec) (y0 f64) (y1 f64) (code f64)
                          (na i64) (nr i64) (nf i64) (nj i64) (nl i64) (tag str)) -> f64-vec
@@ -1254,13 +1153,11 @@
       (ros-2d-pack-done st y0 y1 code na nr nf nj nl tag)
       (let* (((s1 !f64-vec) (st-set2! (st-set2! st 0 y0 1 y1 tag) 15 code 16 (f64 nf) tag)))
         (st-set2! (st-set2! s1 17 (f64 nj) 18 (f64 nl) tag) 19 (f64 na) 20 (f64 nr) tag))))
-
   ;; Helper macro for 2x2 Cramer solve g = C * b (zero branches, zero divisions, 4 muls + 2 adds).
   (defmacro ros-2d-cramer (c00 c01 c10 c11 b0 b1 g0v g1v &rest body)
     `(let* ((,g0v (f64+ (f64* ,c00 ,b0) (f64* ,c01 ,b1)))
             (,g1v (f64+ (f64* ,c10 ,b0) (f64* ,c11 ,b1))))
        (progn ,@body)))
-
   ;; Helper macro computing 4 RODAS3 stages via A = 2*I - h*J (zero 1/h division), 1-div Cramer inverse, 1-div s0*s1 norm,
   ;; and inline zero-sqrtsd ros-fac9-ss-inline (100% self-tail-recursive, zero f64 memo boxing, zero st stores on accept).
   (defmacro ros-2d-stages-body (lp savej-fn tv v0 v1 fe0 fe1 auto?)
@@ -1342,7 +1239,6 @@
                                  (,lp __ros_tc (f64* __ros_ah (if __ros_rejm 0.1 (f64- 0.0 __ros_sf))) __ros_y0 __ros_y1 __ros_f00 __ros_f01
                                       (,savej-fn __ros_st __ros_hadj __ros_tc __ros_y0 __ros_y1 __ros_df0 __ros_df1 "")
                                       (fxor 5 (if __ros_rejl 2 0)) (fx- __ros_rem 1) (fx+ __ros_nr 1) (fx+ __ros_nf1 2) __ros_nl1))))))))))))))))
-
   ;; Compile-time specialized 2D RODAS3 generator with analytic Jacobian.
   ;; Defines `(name t0 t1 y0 te opts) -> (res/Result oc/OdeResult str)` where `vars` is `(t y0 y1)`,
   ;; `rhs-exprs` is `(f0 f1)`, and `jac-exprs` is `(j00 j01 j10 j11)`. Uses a register-resident

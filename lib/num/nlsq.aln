@@ -9,57 +9,44 @@
   (import num.autodiff :as fwd)
   (import num.autodiff_rev :as rev)
   (import num.nlsq_linear :as lin)
-
   ;; IEEE-754 less-than-or-equal (nil on NaN), keeping num.nlsq independent of raster_math.
   (def- f64-le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
-
   (type ResidualFn (fn (f64-vec) f64-vec))
   (type JacobianFn (fn (f64-vec) f64-vec))
   (type Eval (fn (f64-vec) (res/Result fwd/EvalCol0 str)))
   (type Linearize (fn (f64-vec f64-vec f64-vec bool) (res/Result fwd/AdJacobian str)))
-
   ;; Empty bounds mean unbounded; a zero initial lambda tries undamped Gauss-Newton first.
   (struct NlsqOptions (ftol f64) (xtol f64) (gtol f64) (max-evals i64)
     (lambda0 f64) (lo f64-vec) (hi f64-vec) (limits ad/AdLimits))
-
   ;; A valid solve returns its best accepted point even on budget exhaustion or stagnation.
   (struct NlsqResult (x f64-vec) (residuals f64-vec) (cost f64) (status sym)
     (evals i64) (accepted i64) (rejected i64))
-
   ;; Model evaluation, linearization, and the exact callback cost of a valid linearization.
   (struct Model (eval Eval) (linearize Linearize) (linear-cost i64) (n i64) (m i64))
-
   ;; Accepted iterate, optional precomputed Jacobian column 0, and trial controller state.
   (struct State (x f64-vec) (r f64-vec) (c0 f64-vec) (c0-ok bool) (cost f64)
     (calls i64) (yes i64) (no i64) (damping f64) (nu f64))
-
   ;; Immutable local linear model kept across damping retries.
   (struct Local (j f64-vec) (g f64-vec) (gram f64-vec) (active i32-vec))
-
   ;; Defaults target high-accuracy double-precision fits with a finite callback budget.
   (def nlsq-options () -> NlsqOptions
     (let ((z (f64-vec-make 0 0.0)))
       (make-nlsqoptions 1.0e-12 1.0e-12 1.0e-12 2000 1.0e-3 z z (ad/ad-limits))))
-
   ;; Adds a box with optional one-sided bounds, checked before invoking any callback.
   (def nlsq-with-bounds ((o NlsqOptions) (lo f64-vec) (hi f64-vec)) -> NlsqOptions
     (make-nlsqoptions (nlsqoptions-ftol o) (nlsqoptions-xtol o) (nlsqoptions-gtol o) (nlsqoptions-max-evals o)
       (nlsqoptions-lambda0 o) lo hi (nlsqoptions-limits o)))
-
   ;; Starts undamped and falls back to LM on non-descent or singular steps.
   (def nlsq-gauss-newton ((o NlsqOptions)) -> NlsqOptions
     (make-nlsqoptions (nlsqoptions-ftol o) (nlsqoptions-xtol o) (nlsqoptions-gtol o) (nlsqoptions-max-evals o)
       0.0 (nlsqoptions-lo o) (nlsqoptions-hi o) (nlsqoptions-limits o)))
-
   ;; All tolerances and the starting damping must be finite and nonnegative.
   (def- nonnegative? ((x f64)) -> bool (and (f64= (f64- x x) 0.0) (not (f64< x 0.0))))
-
   ;; General loop for borrowed finiteness check.
   (def- finite-b-loop? ((v &f64-vec) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((x (f64-vec-ref v i)))
         (and (f64= (f64- x x) 0.0) (finite-b-loop? v (fx+ i 1) n)))))
-
   ;; Borrowed finiteness check for small affine scratch vectors (zero consume, fast-paths n=4 and n=16).
   (def- finite-b? ((v &f64-vec) (i i64) (n i64)) -> bool
     (cond
@@ -74,7 +61,6 @@
               (s (f64+ (f64+ s0 s1) (f64+ s2 s3))))
          (if (f64= (f64- s s) 0.0) t (finite-b-loop? v 0 16))))
       (t (finite-b-loop? v i n))))
-
   ;; An interval may be unbounded in either direction, but must contain a finite point.
   (def- ordered? ((lo f64-vec) (hi f64-vec) (i i64) (n i64)) -> bool
     (if (fx= i n) t
@@ -83,7 +69,6 @@
              (or (f64= (f64- a a) 0.0) (f64< a 0.0))
              (or (f64= (f64- b b) 0.0) (f64> b 0.0))
              (ordered? lo hi (fx+ i 1) n)))))
-
   ;; Enforces both Jacobian and normal-matrix limits before starting any allocation.
   (def- options-ok? ((o NlsqOptions) (x f64-vec) (n i64) (m i64)) -> bool
     (let ((l (nlsqoptions-limits o)) (lo (nlsqoptions-lo o)) (hi (nlsqoptions-hi o)))
@@ -95,23 +80,19 @@
            (f64-le (nlsqoptions-lambda0 o) 1.0e30)
            (or (and (fx= (f64-vec-len lo) 0) (fx= (f64-vec-len hi) 0))
                (and (fx= (f64-vec-len lo) n) (fx= (f64-vec-len hi) n) (ordered? lo hi 0 n))))))
-
   ;; Leaves a nonfinite proposed coordinate untouched so it cannot be hidden by clipping.
   (def- clip ((o NlsqOptions) (v f64) (i i64)) -> f64
     (if (or (fx= (f64-vec-len (nlsqoptions-lo o)) 0) (not (f64= (f64- v v) 0.0))) v
       (let ((lo (f64-vec-ref (nlsqoptions-lo o) i)) (hi (f64-vec-ref (nlsqoptions-hi o) i)))
         (cond ((f64< v lo) lo) ((f64> v hi) hi) (t v)))))
-
   ;; Projects the initial point or a trial x+p, with an empty direction for initialization.
   (def- project ((o NlsqOptions) (x f64-vec) (p &f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx= i n) out
       (let ((v (if (fx= (f64-vec-len p) 0) (f64-vec-ref x i) (f64+ (f64-vec-ref x i) (f64-vec-ref p i)))))
         (project o x p (fx+ i 1) n (f64-vec-set out i (clip o v i))))))
-
   ;; Unbounded x+p loop without per-lane bounds checks.
   (def- add-trial! ((x f64-vec) (p &f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx= i n) out (add-trial! x p (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64-vec-ref p i))))))
-
   ;; Builds a fresh trial point y = project(x + delta), specializing the common unbounded 4D case.
   (def- trial-point ((o NlsqOptions) (has-b bool) (x f64-vec) (delta &f64-vec) (n i64)) -> f64-vec
     (cond
@@ -123,11 +104,9 @@
          1 (f64+ (f64-vec-ref x 1) (f64-vec-ref delta 1)))
          0 (f64+ (f64-vec-ref x 0) (f64-vec-ref delta 0))))
       (t (add-trial! x delta 0 n (f64-vec-make n 0.0)))))
-
   ;; General loop computing displacement y - x into caller-owned out.
   (def- disp-loop! ((x f64-vec) (y f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i n) out (disp-loop! x y (fx+ i 1) n (f64-vec-set out i (f64- (f64-vec-ref y i) (f64-vec-ref x i))))))
-
   ;; Computes the actually accepted candidate displacement into caller-owned out (fast-pathing n=4).
   (def- displacement-into! ((x f64-vec) (y f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (and (fx= i 0) (fx= n 4))
@@ -137,35 +116,29 @@
         1 (f64- (f64-vec-ref y 1) (f64-vec-ref x 1)))
         0 (f64- (f64-vec-ref y 0) (f64-vec-ref x 0)))
       (disp-loop! x y i n out)))
-
   ;; Minimization KKT signs: at lo block descent below lo, at hi block descent above hi.
   (def- locked? ((o NlsqOptions) (x f64-vec) (g &f64-vec) (i i64)) -> bool
     (and (fx> (f64-vec-len (nlsqoptions-lo o)) 0)
          (let ((lo (f64-vec-ref (nlsqoptions-lo o) i)) (hi (f64-vec-ref (nlsqoptions-hi o) i))
                (xi (f64-vec-ref x i)) (gi (f64-vec-ref g i)))
            (or (f64= lo hi) (and (f64= xi lo) (f64> gi 0.0)) (and (f64= xi hi) (f64< gi 0.0))))))
-
   ;; Records outward-active coordinates so their matrix rows and columns can be eliminated.
   (def- active-set ((o NlsqOptions) (x f64-vec) (g &f64-vec) (i i64) (n i64) (out !i32-vec)) -> !i32-vec
     (if (fx= i n) out
       (active-set o x g (fx+ i 1) n (i32-vec-set out i (if (locked? o x g i) 1 0)))))
-
   ;; Computes the infinity norm of the free/projected gradient for first-order convergence.
   (def- projected-norm ((g &f64-vec) (active &i32-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx= i n) acc
       (let* ((gv (f64-vec-ref g i))
              (a (if (fx= (i32-vec-ref active i) 0) (if (f64> gv 0.0) gv (f64- 0.0 gv)) 0.0)))
         (projected-norm g active (fx+ i 1) n (if (f64> a acc) a acc)))))
-
   ;; Exact zero residuals imply stationarity without evaluating a Jacobian.
   (def- zero-residuals? ((r f64-vec) (i i64) (n i64)) -> bool
     (or (fx= i n) (and (f64= (f64-vec-ref r i) 0.0) (zero-residuals? r (fx+ i 1) n))))
-
   ;; Packs the public terminal state without exposing internal controller values.
   (def- finish ((s State) (status sym)) -> (res/Result NlsqResult str)
     (res/Ok (make-nlsqresult (state-x s) (state-r s) (state-cost s) status
               (state-calls s) (state-yes s) (state-no s))))
-
   ;; Nielsen's accepted-step update; relaxes rapidly (1e-5x) when no==0, |rho-1| < 0.03, and actual > 0.85*old-cost.
   (def- shrink ((mu f64) (rho f64) (actual f64) (old-cost f64) (no i64)) -> f64
     (if (f64= mu 0.0)
@@ -178,7 +151,6 @@
                          (if (f64< f0 0.3333333333333333) 0.3333333333333333 f0))))
              (next (f64* mu factor)))
         (cond ((f64< next 1.0e-30) 1.0e-30) ((f64> next 1.0e30) 1.0e30) (t next)))))
-
   ;; Evaluates termination criteria on an accepted step, returning 'cont to keep iterating.
   (def- accept-status ((o NlsqOptions) (x f64-vec) (r f64-vec) (p &f64-vec) (n i64) (m i64)
                        (old-cost f64) (cost f64) (actual f64) (pred f64) (rho f64)) -> sym
@@ -188,13 +160,11 @@
         ((and (f64> rho 0.25) (f64-le actual (f64* ftol old-cost)) (f64-le pred (f64* ftol old-cost))) 'ftol)
         ((f64-le (lin/norm-inf p 0 n 0.0) (f64* xtol (f64+ xtol (lin/norm-inf x 0 n 0.0)))) 'xtol)
         (t 'cont))))
-
   ;; Step outcome for the AD Levenberg-Marquardt loop so lm-loop stays strictly self-tail-recursive (O(1) stack).
   (data LmStep
     (LmIter (s State))
     (LmAttempt (s State) (a Local))
     (LmDone (res (res/Result NlsqResult str))))
-
   ;; Retains the linearization on rejection and doubles Nielsen's growth multiplier.
   (def- reject ((o NlsqOptions) (s State) (a Local) (calls i64)) -> LmStep
     (let* ((lam (state-damping s)) (nu (state-nu s)) (d (if (f64= lam 0.0) 1.0e-6 (f64* lam nu)))
@@ -203,7 +173,6 @@
       (cond ((fx>= calls (nlsqoptions-max-evals o)) (LmDone (finish next 'max-evals)))
             ((or (not (f64= (f64- d d) 0.0)) (f64> d 1.0e30)) (LmDone (finish next 'stalled)))
             (t (LmAttempt next a)))))
-
   ;; Convergence checks apply only to successful projected trials, not tiny rejected steps.
   (def- accept ((model Model) (o NlsqOptions) (s State) (x f64-vec) (r f64-vec) (c0 f64-vec) (c0-ok bool)
                  (p f64-vec) (cost f64) (actual f64) (pred f64) (calls i64)) -> LmStep
@@ -212,7 +181,6 @@
            (next (make-state x r c0 c0-ok cost calls (fx+ (state-yes s) 1) (state-no s) mu 2.0))
            (st (accept-status o x r p n (model-m model) (state-cost s) cost actual pred rho)))
       (if (eq st 'cont) (LmIter next) (LmDone (finish next st)))))
-
   ;; A trial costs exactly one callback. Invalid or nonfinite trial values increase damping.
   (def- try-point ((model Model) (o NlsqOptions) (s State) (a Local) (x f64-vec) (p f64-vec)
                    (pred f64)) -> LmStep
@@ -225,7 +193,6 @@
            (if (and (f64= (f64- cost cost) 0.0) (f64> actual 0.0))
              (accept model o s x r (fwd/evalcol0-col0 ev) (fwd/evalcol0-ok? ev) p cost actual pred calls)
              (reject o s a calls)))))))
-
   ;; Solves the damped system and projects the step before predicting its reduction.
   (def- attempt ((model Model) (o NlsqOptions) (s State) (a Local)) -> LmStep
     (if (fx>= (state-calls s) (nlsqoptions-max-evals o)) (LmDone (finish s 'max-evals))
@@ -238,7 +205,6 @@
                     (pred (lin/predicted-decrease-b (local-j a) p (local-g a) (model-m model) n)))
                (if (and (f64= (f64- pred pred) 0.0) (f64> pred 0.0)) (try-point model o s a y p pred)
                  (reject o s a (state-calls s))))))))))
-
   ;; Recomputes Jacobian only after accepting a point and never starts a partial seed sweep.
   (def- iterate-step ((model Model) (o NlsqOptions) (s State)) -> LmStep
     (let* ((calls (fx+ (state-calls s) (model-linear-cost model))) (linearize (model-linearize model))
@@ -259,18 +225,15 @@
                       (let ((gram (lin/normal-hessian j n m)))
                         (if (ad/ad-finite-vec? gram) (LmAttempt s1 (make-local j g gram a))
                           (LmDone (res/Err "nlsq: nonfinite normal matrix"))))))))))))))
-
   ;; Strictly self-tail-recursive Levenberg-Marquardt driver (O(1) Wasm32 --wasm-no-tail-call stack).
   (def- lm-loop ((model Model) (o NlsqOptions) (step LmStep)) -> (res/Result NlsqResult str)
     (match step
       ((LmDone res) res)
       ((LmIter s) (lm-loop model o (iterate-step model o s)))
       ((LmAttempt s a) (lm-loop model o (attempt model o s a)))))
-
   ;; Starts the Levenberg-Marquardt loop from an evaluated initial state.
   (def- iterate ((model Model) (o NlsqOptions) (s State)) -> (res/Result NlsqResult str)
     (lm-loop model o (LmIter s)))
-
   ;; Validated entrypoint shared by forward and reverse AD Jacobian sources.
   (def- begin ((model Model) (o NlsqOptions) (x0 f64-vec)) -> (res/Result NlsqResult str)
     (let* ((n (model-n model)) (m (model-m model)) (eval (model-eval model)))
@@ -284,13 +247,11 @@
                  (iterate model o (make-state x r (fwd/evalcol0-col0 ev) (fwd/evalcol0-ok? ev) c 1 0 0
                                     (nlsqoptions-lambda0 o) 2.0))
                  (res/Err "nlsq: nonfinite initial cost")))))))))
-
   ;; Wraps a plain residual vector result as an EvalCol0 with empty column 0.
   (def- plain-eval ((r (res/Result f64-vec str)) (empty f64-vec)) -> (res/Result fwd/EvalCol0 str)
     (match r
       ((res/Err e) (res/Err e))
       ((res/Ok v) (res/Ok (fwd/make-evalcol0 v empty t)))))
-
   ;; Applies 1-step Anderson(1) extrapolation in R^4 into out (leaving d untouched so d can be saved into dp).
   (def- aa1-into! ((x f64-vec) (xp f64-vec) (dp &f64-vec) (d &f64-vec) (out !f64-vec)) -> !f64-vec
     (let* ((d0 (f64-vec-ref d 0)) (d1 (f64-vec-ref d 1)) (d2 (f64-vec-ref d 2)) (d3 (f64-vec-ref d 3))
@@ -307,17 +268,14 @@
                    (s2 (f64- d2 (f64* th (f64+ (f64- (f64-vec-ref x 2) (f64-vec-ref xp 2)) g2))))
                    (s3 (f64- d3 (f64* th (f64+ (f64- (f64-vec-ref x 3) (f64-vec-ref xp 3)) g3)))))
               (lin/store4! out 0 1 2 3 s0 s1 s2 s3)))))))
-
   ;; Copies 4 chord-direction entries from d into dp (zero allocation).
   (def- save4! ((d &f64-vec) (dp !f64-vec)) -> !f64-vec
     (lin/store4! dp 0 1 2 3 (f64-vec-ref d 0) (f64-vec-ref d 1) (f64-vec-ref d 2) (f64-vec-ref d 3)))
-
   ;; True when an accepted unbounded overdetermined LM step is deep inside the quadratic basin for Shamanskii chord reuse.
   (def- chord-ready? ((has-b bool) (m i64) (n i64) (mu f64) (rho f64) (cost f64) (cost1 f64)) -> bool
     (let ((err (let ((d (f64- rho 1.0))) (if (f64< d 0.0) (f64- 0.0 d) d))))
       (and (not has-b) (fx> m n) (f64> mu 0.0) (f64> cost1 0.0)
            (f64< cost1 (f64* 0.15 cost)) (f64< err 0.15))))
-
   ;; Direct self-tail-recursive LM driver reusing workspace buffers for explicit ResidualFn + JacobianFn callbacks (O(1) Wasm32 stack).
   ;; phase: 0 = linearize, 1 = attempt step, 2 = rejection damping update, 3 = first chord step, 4..10 = AA(1)-accelerated chord steps.
   (def- lm-jac-loop ((f ResidualFn) (jac JacobianFn) (o NlsqOptions) (n i64) (m i64) (has-b bool) (phase i64)
@@ -414,7 +372,6 @@
                                (let ((np (if (chord-ready? has-b m n mu rho cost cost1) 3 0)))
                                  (lm-jac-loop f jac o n m has-b np y x r1 j cost1 calls1 yes1 no mu 2.0 dp g gram active lb1 d1 p1))
                                (res/Ok (make-nlsqresult y r1 cost1 st calls1 yes1 no)))))))))))))))))
-
   ;; Uses a row-major user Jacobian; each residual or Jacobian callback consumes one evaluation.
   (def nlsq-solve-jac ((f ResidualFn) (jac JacobianFn) (x0 f64-vec) (m i64)
                        (o NlsqOptions)) -> (res/Result NlsqResult str)
@@ -437,7 +394,6 @@
                 ((ad/ad-finite-vec? r)
                  (res/Err "nlsq: nonfinite initial cost"))
                 (t (res/Err "nlsq: invalid residual callback")))))))))
-
   ;; Chooses forward when n<=m and reverse otherwise; only the selected callback is invoked.
   (def nlsq-solve ((f fwd/DualVecFn) (g rev/RevVecFn) (x f64-vec) (m i64)
                    (o NlsqOptions)) -> (res/Result NlsqResult str)

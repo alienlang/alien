@@ -1,21 +1,17 @@
 ;;; Internal DCT-II representation kernels. num.dsp_spectral owns the public frame type and validation.
 ;;; Preserve every rounded basis product and the four accumulation chains, including the scalar tail.
-
 (module num.dsp_dct
   (export dct-apply)
   (import ml.math_pure :as mp)
   (import num.dsp_core :as dc)
-
   ;; One period of sqrt(2/n) cos(pi m / (2n)); scaling once preserves each basis lane's exact arithmetic.
   (def- dct-table ((dst !f64-vec) (m i64) (n4 i64) (step f64) (c1 f64)) -> !f64-vec
     (if (fx>= m n4) dst
       (dct-table (f64-vec-set dst m (f64* c1 (mp/cos (f64* (f64 m) step)))) (fx+ m 1) n4 step c1)))
-
   ;; Tiny coefficient counts retain the unscaled table and direct basis indexing, avoiding redundant scaling work.
   (def- dct-table-small ((dst !f64-vec) (m i64) (n4 i64) (step f64)) -> !f64-vec
     (if (fx>= m n4) dst
       (dct-table-small (f64-vec-set dst m (mp/cos (f64* (f64 m) step))) (fx+ m 1) n4 step)))
-
   ;; The base representation is cheaper for two or three coefficients; retain its exact rounded products.
   (def- dct-basis-small ((dst !f64-vec) (tb f64-vec) (k i64) (i i64) (n-out i64) (n i64) (c0 f64) (c1 f64)) -> !f64-vec
     (cond
@@ -23,21 +19,18 @@
       ((fx>= i n) (dct-basis-small dst tb (fx+ k 1) 0 n-out n c0 c1))
       (t (let ((v (if (fx= k 0) c0 (f64* c1 (f64-vec-ref tb (fxmod (fx* k (fx+ (fx* 2 i) 1)) (fx* 4 n)))))))
            (dct-basis-small (f64-vec-set dst (fx+ (fx* k n) i) v) tb k (fx+ i 1) n-out n c0 c1)))))
-
   ;; Copies one periodic basis row. q = k(2i+1) mod 4n; adding 2k needs at most one subtraction since k < n.
   (def- dct-row ((dst !f64-vec) (tb f64-vec) (i i64) (end i64) (q i64) (dk i64) (n4 i64) (c0 f64)) -> !f64-vec
     (if (fx>= i end) dst
       (let ((nq (fx+ q dk)))
         (dct-row (f64-vec-set dst i (if (fx= dk 0) c0 (f64-vec-ref tb q))) tb (fx+ i 1) end
                  (if (fx>= nq n4) (fx- nq n4) nq) dk n4 c0))))
-
   ;; Orthonormal DCT-II basis [n-out x n], with a constant DC row and exact integer phase recurrence.
   (def- dct-basis ((dst !f64-vec) (tb f64-vec) (k i64) (n-out i64) (n i64) (c0 f64)) -> !f64-vec
     (if (fx>= k n-out) dst
       (let ((off (fx* k n)))
         (dct-basis (dct-row dst tb off (fx+ off n) k (fx* 2 k) (fx* 4 n) c0)
                    tb (fx+ k 1) n-out n c0))))
-
   ;; Basis row k (from ao) . frame (from bo) over lanes [i, n) with four accumulators.
   (def- row-dot ((a f64-vec) (ao i64) (b f64-vec) (bo i64) (i i64) (n4 i64) (n i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
     (cond
@@ -50,7 +43,6 @@
                   (f64+ s3 (f64* (f64-vec-ref a (fx+ ai 3)) (f64-vec-ref b (fx+ bi 3)))))))
       ((fx< i n) (row-dot a ao b bo (fx+ i 1) n4 n (f64+ s0 (f64* (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i)))) s1 s2 s3))
       (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
-
   ;; Applies materialized basis rows to a strip without extra frame probes on varying batches.
   (def- dct-rows-range ((d f64-vec) (basis f64-vec) (out !f64-vec) (r i64) (r1 i64) (r0 i64) (k i64) (n-out i64) (n i64)) -> !f64-vec
     (cond
@@ -60,15 +52,12 @@
                          (f64-vec-set out (fx+ (fx* (fx- r r0) n-out) k)
                                       (row-dot basis (fx* k n) d (fx* r n) 0 (fx- n (fxand n 3)) n 0.0 0.0 0.0 0.0))
                          r r1 r0 (fx+ k 1) n-out n))))
-
   ;; Tests a constant frame before reusing identical basis products; stops at its first change.
   (def- dct-constant? ((d f64-vec) (i i64) (end i64) (v f64)) -> bool
     (cond ((fx>= i end) t) ((f64= (f64-vec-ref d i) v) (dct-constant? d (fx+ i 1) end v)) (t nil)))
-
   ;; Advances the exact modular basis index; 0 <= q, dk < period, so one subtraction suffices.
   (defmacro dct-next (q dk period)
     `(let ((v# (fx+ ,q ,dk))) (if (fx>= v# ,period) (fx- v# ,period) v#)))
-
   ;; A compact periodic basis dot product, preserving row-dot's four chains and scalar remainder.
   (def- dct-dot ((tb f64-vec) (d f64-vec) (bo i64) (i i64) (lim4 i64) (n i64) (q i64) (dk i64)
                  (period i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
@@ -86,7 +75,6 @@
        (dct-dot tb d bo (fx+ i 1) lim4 n (dct-next q dk period) dk period
                 (f64+ s0 (f64* (f64-vec-ref tb q) (f64-vec-ref d (fx+ bo i)))) s1 s2 s3))
       (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
-
   ;; Constant-frame products have already rounded once. Keep the four addition chains, including their tail.
   (def- dct-dot-constant ((tb f64-vec) (i i64) (lim4 i64) (n i64) (q i64) (dk i64) (period i64)
                          (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
@@ -100,7 +88,6 @@
       ((fx< i n) (dct-dot-constant tb (fx+ i 1) lim4 n (dct-next q dk period) dk period
                                  (f64+ s0 (f64-vec-ref tb q)) s1 s2 s3))
       (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
-
   ;; Applies compact basis rows without materializing n-out*n lanes for a short batch.
   (def- dct-compact ((tb f64-vec) (d f64-vec) (out !f64-vec) (r i64) (rows i64) (k i64) (n-out i64) (n i64)
                      (c0 f64) (products f64-vec)) -> !f64-vec
@@ -119,13 +106,11 @@
                               (dct-dot-constant products 0 (fxand n -4) n k (fx* 2 k) (fx* 4 n) 0.0 0.0 0.0 0.0)
                               (dct-dot tb d (fx* r n) 0 (fxand n -4) n k (fx* 2 k) (fx* 4 n) 0.0 0.0 0.0 0.0)))
                       r rows (fx+ k 1) n-out n c0 products))))
-
   ;; Balanced (start . count) ranges keep frame strips independent for parallel projection.
   (def- dct-ranges ((i i64) (k i64) (total i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
     (if (fx>= i k) (apply vec (reverse acc))
       (let ((s0 (fx/ (fx* i total) k)) (s1 (fx/ (fx* (fx+ i 1) total) k)))
         (dct-ranges (fx+ i 1) k total (cons (cons s0 (fx- s1 s0)) acc)))))
-
   ;; Projects validated finite frames. Short batches use a periodic basis; DC-only calls need no cosine table.
   (def dct-apply ((d f64-vec) (rows i64) (n i64) (n-out i64)) -> f64-vec
     (let* ((tb (cond ((fx= n-out 1) (f64-vec-make 0 0.0))

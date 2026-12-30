@@ -9,7 +9,6 @@
   (import result :as r)
   (import num.decimal_core :as c)
   (export dec-sqrt dec-exp dec-ln dec-log10 dec-pow)
-
   ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
   (defmacro ok-let (bnds body)
     (let ((go (lambda (self bs)
@@ -18,7 +17,6 @@
                         (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
                         (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
       (go go bnds)))
-
   ;; The first 1,250 digits of ln(10) (2.302585...), joined at expansion time.
   (defmacro ln10-text ()
     (cat
@@ -35,20 +33,15 @@
               "8748873771345686209167058498078280597511938544450099781311469159346662410718466923101075984383191912"
               "9223079250374729865092900988039194170265441681633572755570315159611356484654619089704281976336583698"
               "37163289821744073660091621778505417792763677311450"))
-
   ;; ---------------------------------------------------------------------------
   ;; Integer helpers (CPython _div_nearest, _rshift_nearest, _sqrt_nearest, _nbits)
   ;; ---------------------------------------------------------------------------
-
   ;; Narrows an int already proven to lie in the fixnum range (0 for anything wider).
   (def- ix ((x int)) -> i64 (if (fixnump x) x 0))
-
   ;; Narrows a u64 below 2^60 to a fixnum. The mask lets the compiler drop the conversion's overflow check.
   (defmacro u64-fx60 (u) `(ix (u64->i64 (u64-and ,u 1152921504606846975))))
-
   ;; |n|.
   (def- iabs ((n int)) -> int (if (< n 0) (- 0 n) n))
-
   ;; The closest integer to a / b for b > 0, ties to even (avoids (* 2 m) and >99% of mod q 2).
   (def- div-nearest ((a int) (b int)) -> int
     (let* ((q (/ a b)) (m (- a (* q b))) (m2 (+ m m)))
@@ -56,52 +49,42 @@
             ((> m2 b) (+ q 1))
             ((= (mod q 2) 1) (+ q 1))
             (t q))))
-
   ;; 2^k by squaring (single shift for k <= 59).
   (def- p2 ((k i64)) -> int
     (if (fx<= k 59) (fxshl 1 k)
       (let* ((h (p2 (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* sq 2) sq))))
-
   ;; The closest integer to sqrt(n) by Newton iteration from the approximation a (n, a > 0).
   (def- sqrt-nearest ((n int) (a int) (b int)) -> int
     (if (= a b) a (sqrt-nearest n (/ (- a (/ (- 0 n) a)) 2) a)))
-
   ;; The bit length of n >= 0 (tail-recursive, O(1) stack on Wasm32 and native).
   (def- nbits ((n int)) -> i64
     (nbits-loop n 0))
-
   ;; Accumulates 60-bit chunks of n >= 0 and finishes the fixnum head via hardware CLZ.
   (def- nbits-loop ((n int) (acc i64)) -> i64
     (if (fixnump n)
       (if (fx= n 0) acc (fx+ acc (fx- 64 (i64-clz n))))
       (nbits-loop (/ n 1152921504606846976) (fx+ acc 60))))
-
   ;; len(str(n)) in Python: the digit count plus one for a minus sign.
   (def- len-str ((n int)) -> i64 (if (< n 0) (fx+ 1 (c/ndigits (- 0 n))) (c/ndigits n)))
-
   ;; Reduction depth for a BigInt series at p digits: deeper reduction pays off as p grows, because each
   ;; extra step (one square root or one squaring) removes p / depth^2 series terms.
   (def- series-depth ((p i64) (lo i64)) -> i64
     (cond ((fx<= p 160) lo) ((fx<= p 450) (fx+ lo 3)) ((fx<= p 1500) (fx+ lo 6)) (t (fx+ lo 9))))
-
   ;; ---------------------------------------------------------------------------
   ;; 4-limb base-2^56 (Q4.220, 66.2 decimal digits) zero-BigInt fixed-point engine
   ;; ---------------------------------------------------------------------------
-
   ;; Adds two non-negative Q4.220 numbers in 4 base-2^56 fixnum limbs.
   (def- qadd ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (b3 i64) (b2 i64) (b1 i64) (b0 i64)) -> (values i64 i64 i64 i64)
     (let* ((s0 (fx+ a0 b0)) (r0 (fxand s0 72057594037927935))
            (s1 (fx+ (fxshr s0 56) (fx+ a1 b1))) (r1 (fxand s1 72057594037927935))
            (s2 (fx+ (fxshr s1 56) (fx+ a2 b2))) (r2 (fxand s2 72057594037927935)))
       (values (fx+ (fxshr s2 56) (fx+ a3 b3)) r2 r1 r0)))
-
   ;; Subtracts two non-negative Q4.220 numbers (requires A >= B).
   (def- qsub ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (b3 i64) (b2 i64) (b1 i64) (b0 i64)) -> (values i64 i64 i64 i64)
     (let* ((d0 (fx- a0 b0)) (w0 (if (fx< d0 0) 1 0)) (r0 (if (fx= w0 1) (fx+ d0 72057594037927936) d0))
            (d1 (fx- (fx- a1 b1) w0)) (w1 (if (fx< d1 0) 1 0)) (r1 (if (fx= w1 1) (fx+ d1 72057594037927936) d1))
            (d2 (fx- (fx- a2 b2) w1)) (w2 (if (fx< d2 0) 1 0)) (r2 (if (fx= w2 1) (fx+ d2 72057594037927936) d2)))
       (values (fx- (fx- a3 b3) w2) r2 r1 r0)))
-
   ;; Right-shifts a Q4.220 number by k in 1..55 bits.
   (def- qshr ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (k i64)) -> (values i64 i64 i64 i64)
     (let ((rk (fx- 56 k)))
@@ -109,7 +92,6 @@
               (fxor (fxand (fxshl a3 rk) 72057594037927935) (fxshr a2 k))
               (fxor (fxand (fxshl a2 rk) 72057594037927935) (fxshr a1 k))
               (fxor (fxand (fxshl a1 rk) 72057594037927935) (fxshr a0 k)))))
-
   ;; Multiplies two Q4.220 numbers (product < 16) keeping all 10 mul56 sums in unboxed u64 (hoisted hi<<8, 4 u64->i64).
   (def- qmul ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (b3 i64) (b2 i64) (b1 i64) (b0 i64)) -> (values i64 i64 i64 i64)
     (let* ((ua3 (u64 a3)) (ua2 (u64 a2)) (ua1 (u64 a1)) (ua0 (u64 a0))
@@ -144,14 +126,12 @@
               (u64-fx60 (u64-or (u64-shl (u64-and d6 m52) (u64 4)) (u64-shr d5 (u64 52))))
               (u64-fx60 (u64-or (u64-shl (u64-and d5 m52) (u64 4)) (u64-shr d4 (u64 52))))
               (u64-fx60 (u64-or (u64-shl (u64-and d4 m52) (u64 4)) t3)))))
-
   ;; Multiplies Q4.220 (a3,a2,a1,a0) by small fixnum m in 0..10 (requires m * a3 < 2^60).
   (def- qmul-k ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (m i64)) -> (values i64 i64 i64 i64)
     (let* ((p0 (fx* a0 m)) (r0 (fxand p0 72057594037927935))
            (p1 (fx+ (fx* a1 m) (fxshr p0 56))) (r1 (fxand p1 72057594037927935))
            (p2 (fx+ (fx* a2 m) (fxshr p1 56))) (r2 (fxand p2 72057594037927935)))
       (values (fx+ (fx* a3 m) (fxshr p2 56)) r2 r1 r0)))
-
   ;; True when Q4.220 A >= B.
   (def- qge ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (b3 i64) (b2 i64) (b1 i64) (b0 i64)) -> bool
     (cond
@@ -159,7 +139,6 @@
       ((not (fx= a2 b2)) (fx> a2 b2))
       ((not (fx= a1 b1)) (fx> a1 b1))
       (t (fx>= a0 b0))))
-
   ;; Signed Q4.220 sum of (neg-a, A) + (neg-b, B), returning (values neg-r r3 r2 r1 r0).
   (def- qadd-signed ((na bool) (a3 i64) (a2 i64) (a1 i64) (a0 i64)
                      (nb bool) (b3 i64) (b2 i64) (b1 i64) (b0 i64)) -> (values bool i64 i64 i64 i64)
@@ -170,15 +149,12 @@
        (bind ((d3 i64) (d2 i64) (d1 i64) (d0 i64)) (qsub a3 a2 a1 a0 b3 b2 b1 b0) (values na d3 d2 d1 d0)))
       (t
        (bind ((d3 i64) (d2 i64) (d1 i64) (d0 i64)) (qsub b3 b2 b1 b0 a3 a2 a1 a0) (values nb d3 d2 d1 d0)))))
-
   ;; Compact 9-entry fixnum fxmulhi multipliers for k in {3/6, 5/10, 7/14, 9, 11, 12, 13, 15} (powers of 2 use fxshr!).
   (def- qdiv-m-tab () -> (vec i64)
     #(0 384307168202282326 461168601842738791 658812288346769701 512409557603043101
       838488366986797801 768614336404564651 709490156681136601 614891469123651721))
-
   ;; Zero-init ASCII-offset table (byte - 48): [0..16]=qdiv-m-idx (0 => power-of-2 shift), [17..33]=shift.
   (def- qdiv-s-str () -> str "0001021304256738000102112322333334")
-
   ;; Divides a Q4.220 number (a3 < 2^56) by k in 1..16 via zero-div pure-fixnum shift/fxmulhi.
   (def- qdiv-small ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (k i64)) -> (values i64 i64 i64 i64)
     (if (fx<= k 1)
@@ -193,7 +169,6 @@
                  (n1 (fxor (fxshl r2 56) a1)) (q1 (fxshr (fxmulhi n1 m) s)) (r1 (fx- n1 (fx* q1 k)))
                  (n0 (fxor (fxshl r1 56) a0)) (q0 (fxshr (fxmulhi n0 m) s)))
             (values q3 q2 q1 q0))))))
-
   ;; Multiplies Q0.220 fraction (f3 < 2^52, f2, f1, f0) by 10^18, returning (values digit18 r3 r2 r1 r0) with zero BigInt.
   (def- qmul-10e18 ((f3 i64) (f2 i64) (f1 i64) (f0 i64)) -> (values i64 i64 i64 i64 i64)
     (let* ((t18 (u64 1000000000000000000)) (m56 (u64 72057594037927935)) (m52 (u64 4503599627370495))
@@ -210,7 +185,6 @@
            (dlo (u64+ (u64-and l3 m52) c3)) (r3 (u64-and dlo m52))
            (dig (u64+ (u64-shl h3 s12) (u64+ (u64-shr l3 s52) (u64-shr dlo s52)))))
       (values (u64-fx60 dig) (u64-fx60 r3) (u64-fx60 r2) (u64-fx60 r1) (u64-fx60 r0))))
-
   ;; Single Horner step ((a >> 60) + d / 2^60) * (2^60 / 10^18) in Q4.220.
   (def- dec3-step ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (d i64)) -> (values i64 i64 i64 i64)
     (if (and (fx= d 0) (fx= a3 0) (fx= a2 0) (fx= a1 0))
@@ -219,13 +193,11 @@
         (qadd 0 (fxshr a3 4) (fxor (fxshl (fxand a3 15) 52) (fxshr a2 4)) (fxor (fxshl (fxand a2 15) 52) (fxshr a1 4))
               (fxshr d 8) (fxshl (fxand d 255) 48) 0 0)
         (qmul t3 t2 t1 t0 5192296858534827 45290395344948296 32644390086142092 41251610958332299))))
-
   ;; Converts 3 base-10^18 fixnum limbs (d2*10^36 + d1*10^18 + d0) * 10^-54 into Q4.220 (0 BigInt!).
   (def- dec3-to-q220 ((d2 i64) (d1 i64) (d0 i64)) -> (values i64 i64 i64 i64)
     (bind ((a3 i64) (a2 i64) (a1 i64) (a0 i64)) (dec3-step 0 0 0 0 d0)
       (bind ((b3 i64) (b2 i64) (b1 i64) (b0 i64)) (dec3-step a3 a2 a1 a0 d1)
         (dec3-step b3 b2 b1 b0 d2))))
-
   ;; Shifts 3 base-10^18 fixnum limbs left by sh in 0..17 decimal digits and converts to Q4.220.
   (def- dec3-shl-q220 ((d2 i64) (d1 i64) (d0 i64) (sh i64)) -> (values i64 i64 i64 i64)
     (if (fx= sh 0)
@@ -234,7 +206,6 @@
              (c1 (if (fx= d0 0) 0 (fx/ d0 pc))) (r0 (fx- d0 (fx* c1 pc)))
              (c2 (if (fx= d1 0) 0 (fx/ d1 pc))) (r1 (fx- d1 (fx* c2 pc))))
         (dec3-to-q220 (fx+ (fx* d2 p) c2) (fx+ (fx* r1 p) c1) (fx* r0 p)))))
-
   ;; Converts positive Dec x (nd <= 54) to m_small = coef(x) * 10^(-nd) in [0.1, 1.0) in Q4.220 (0..4 u32 BigInt divs).
   (def- dec-norm-q220 ((x c/Dec)) -> (values i64 i64 i64 i64)
     (let ((nd (c/dec-nd x)) (c (c/dec-coef x)))
@@ -247,7 +218,6 @@
          (bind ((q1 int) (d0 i64)) (peel2 c 1000000000)
            (bind ((q2 int) (d1 i64)) (peel2 q1 1000000000)
              (dec3-shl-q220 (ix q2) d1 d0 (fx- 54 nd))))))))
-
   ;; Extracts k chunks of 18 decimal digits from Q0.220 fraction into hi, Ziv-guarded for all p in 1..51 (drop in 1..18).
   ;; A rounding carry out of the last chunk is ordinary arithmetic here, including the 9.99... to 1.00...
   ;; exponent bump, because sending it to the general path would slow whole precisions (1, 19, 37) down.
@@ -271,7 +241,6 @@
               (if (and (fx>= q1 keep) (= coeff (c/pow10 p)))
                 (c/dec-fix hc sgn (c/pow10 (fx- p 1)) (fx+ e-out 1) p)
                 (c/dec-fix hc sgn coeff e-out p))))))))
-
   ;; Converts normalized Q4.220 val in [1, 10) at decimal exponent e10 to exact rounded Dec (all prec 1..51, Ziv-guarded).
   (def- q220-to-dec-ziv ((hc c/DecCtx) (sgn i64) (w3 i64) (w2 i64) (w1 i64) (w0 i64) (e10 i64)) -> (? (r/Result c/Dec str))
     (let ((d-int (fxshr w3 52)) (p (c/decctx-prec hc)))
@@ -280,24 +249,20 @@
                (k (fx+ (fx/ (fx- p 1) 18) 1)))
           (if (or (< e-out (c/etiny hc)) (> e10 (c/decctx-emax hc))) nil
             (q220-ziv-loop hc sgn d-int (fxand w3 4503599627370495) w2 w1 w0 k (fx- (fx+ (fx* k 18) 1) p) e-out p))))))
-
   ;; Normalizes a positive Q4.220 magnitude at decimal exponent e10 and rounds it under the Ziv guard.
   (def- q-finish ((hc c/DecCtx) (sgn i64) (a3 i64) (a2 i64) (a1 i64) (a0 i64) (e10 i64)) -> (? (r/Result c/Dec str))
     (bind ((w3 i64) (w2 i64) (w1 i64) (w0 i64) (e2 i64)) (q-scale10 a3 a2 a1 a0 e10)
       (q220-to-dec-ziv hc sgn w3 w2 w1 w0 e2)))
-
   ;; Divides a Q4.220 value by 10^n, n >= 0.
   (def- qdiv10-n ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (n i64)) -> (values i64 i64 i64 i64)
     (if (fx<= n 0) (values a3 a2 a1 a0)
       (bind ((z3 i64) (z2 i64) (z1 i64) (z0 i64)) (qdiv-small a3 a2 a1 a0 10)
         (qdiv10-n z3 z2 z1 z0 (fx- n 1)))))
-
   ;; Peels two base-b (b < 2^32) digits from non-negative BigInt v using strictly u32 division (rt_w1n_div_big_fixnum).
   (def- peel2 ((v int) (b i64)) -> (values int i64)
     (let* ((q1 (/ v b)) (r1 (ix (- v (* q1 b))))
            (q2 (/ q1 b)) (r2 (ix (- q1 (* q2 b)))))
       (values q2 (fx+ (fx* r2 b) r1))))
-
   ;; Evaluates expm1(+z) or 1 - exp(-z) Horner series for 0 <= z < 2^-8 in Q4.220 (k = terms down to 1).
   (def- exp-q-horner ((z3 i64) (z2 i64) (z1 i64) (z0 i64) (y3 i64) (y2 i64) (y1 i64) (y0 i64) (k i64) (neg bool))
     -> (values i64 i64 i64 i64)
@@ -307,7 +272,6 @@
         (bind ((p3 i64) (p2 i64) (p1 i64) (p0 i64)) (qmul z3 z2 z1 z0 t3 t2 t1 t0)
           (bind ((q3 i64) (q2 i64) (q1 i64) (q0 i64)) (qdiv-small p3 p2 p1 p0 k)
             (exp-q-horner z3 z2 z1 z0 q3 q2 q1 q0 (fx- k 1) neg))))))
-
   ;; Repeatedly applies expm1(2u) = 2y + y^2 (or 1 - exp(-2u) = 2y - y^2) n times in Q4.220.
   (def- exp-q-sq ((y3 i64) (y2 i64) (y1 i64) (y0 i64) (n i64) (neg bool)) -> (values i64 i64 i64 i64)
     (if (fx<= n 0) (values y3 y2 y1 y0)
@@ -316,7 +280,6 @@
           (bind ((r3 i64) (r2 i64) (r1 i64) (r0 i64))
             (if neg (qsub d3 d2 d1 d0 s3 s2 s1 s0) (qadd d3 d2 d1 d0 s3 s2 s1 s0))
             (exp-q-sq r3 r2 r1 r0 (fx- n 1) neg))))))
-
   ;; Computes exp(+X) (neg=nil, 0 <= X <= 3.0) or exp(-X) (neg=t, 0 <= X <= 0.5) in Q4.220 (0 rt_divmod_big).
   (def- exp-q220 ((x3 i64) (x2 i64) (x1 i64) (x0 i64) (neg bool)) -> (values i64 i64 i64 i64)
     (let ((sh (if neg 10 12)) (terms (if neg 15 16)))
@@ -324,7 +287,6 @@
         (bind ((y3 i64) (y2 i64) (y1 i64) (y0 i64)) (exp-q-horner z3 z2 z1 z0 0 0 0 0 terms neg)
           (bind ((u3 i64) (u2 i64) (u1 i64) (u0 i64)) (exp-q-sq y3 y2 y1 y0 sh neg)
             (if neg (qsub 4503599627370496 0 0 0 u3 u2 u1 u0) (qadd 4503599627370496 0 0 0 u3 u2 u1 u0)))))))
-
   ;; Reduces Q4.220 X in [0.1, 10.0] into ~[1/sqrt(2), sqrt(2)] by powers of 2 using top limb only (0 qcmp needed).
   (def- ln-q-norm ((m3 i64) (m2 i64) (m1 i64) (m0 i64) (k i64)) -> (values i64 i64 i64 i64 i64)
     (cond
@@ -333,7 +295,6 @@
       ((fx< m3 3184525836262886)
        (bind ((r3 i64) (r2 i64) (r1 i64) (r0 i64)) (qadd m3 m2 m1 m0 m3 m2 m1 m0) (ln-q-norm r3 r2 r1 r0 (fx- k 1))))
       (t (values m3 m2 m1 m0 k))))
-
   ;; Compact 4-term Q4.220 series for |ln(1 +- a)| = a * (1 +- a/2 + a^2/3 +- a^3/4) using exact constants for 1/k.
   (def- ln-q-tail ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (neg bool) (k i64) (u3 i64) (u2 i64) (u1 i64) (u0 i64))
     -> (values i64 i64 i64 i64)
@@ -348,7 +309,6 @@
           (if neg (qadd c3 c2 c1 c0 u3 u2 u1 u0) (qsub c3 c2 c1 c0 u3 u2 u1 u0))
           (bind ((p3 i64) (p2 i64) (p1 i64) (p0 i64)) (qmul a3 a2 a1 a0 s3 s2 s1 s0)
             (ln-q-tail a3 a2 a1 a0 neg (fx- k 1) p3 p2 p1 p0))))))
-
   ;; Computes ln(m) in Q4.220 for m in [1/sqrt(2), sqrt(2)] returning (values neg-flag a3 a2 a1 a0) with zero BigInt.
   (def- ln-q220-core ((m3 i64) (m2 i64) (m1 i64) (m0 i64)) -> (values bool i64 i64 i64 i64)
     (let* ((mf (f64/ (f64+ (f64 m3) (f64/ (f64 m2) 72057594037927936.0)) 4503599627370496.0))
@@ -369,15 +329,12 @@
               (if neg-e (qsub 4503599627370496 0 0 0 r3 r2 r1 r0) (qsub r3 r2 r1 r0 4503599627370496 0 0 0))
               (bind ((u3 i64) (u2 i64) (u1 i64) (u0 i64)) (ln-q-tail a3 a2 a1 a0 neg-e 4 0 0 0 0)
                 (qadd-signed neg-y0 y0-hi 0 0 0 neg-e u3 u2 u1 u0))))))))
-
   ;; Converts 4 base-2^56 limbs into a non-negative BigInt (used by ilog/iexp p<=60 fallback paths).
   (def- q-to-big ((w3 i64) (w2 i64) (w1 i64) (w0 i64)) -> int
     (+ (* (+ (* (+ (* w3 72057594037927936) w2) 72057594037927936) w1) 72057594037927936) w0))
-
   ;; Right-shifts non-negative Q4.220 BigInt v by 30*k bits via fast u32 fixnum division.
   (def- qbig-rshift30 ((v int) (k i64)) -> int
     (if (fx<= k 0) v (qbig-rshift30 (/ v 1073741824) (fx- k 1))))
-
   ;; Converts 72-digit decimal BigInt v into Q4.220 using 4-step Horner loop (zero rt_divmod_big).
   (def- dec-to-q220-loop ((v int) (k i64) (a3 i64) (a2 i64) (a1 i64) (a0 i64)) -> (values i64 i64 i64 i64)
     (if (fx<= k 0)
@@ -385,11 +342,9 @@
       (bind ((v1 int) (d i64)) (peel2 v 1000000000)
         (bind ((c3 i64) (c2 i64) (c1 i64) (c0 i64)) (dec3-step a3 a2 a1 a0 d)
           (dec-to-q220-loop v1 (fx- k 1) c3 c2 c1 c0)))))
-
   ;; Rounds non-negative Q4.220 BigInt qbig * 10^p / 2^220 using 7 fixed u32 divisions.
   (def- qbig-to-dec ((qbig int) (p i64)) -> int
     (/ (+ (qbig-rshift30 (* qbig (c/pow10 p)) 7) 512) 1024))
-
   ;; The signed Q4.220 logarithm of a mantissa in [0.1, 10], from the f64-seeded core plus the
   ;; power-of-two reduction term.
   (def- ln-q-mantissa ((x3 i64) (x2 i64) (x1 i64) (x0 i64)) -> (values bool i64 i64 i64 i64)
@@ -398,22 +353,18 @@
         (bind ((k3 i64) (k2 i64) (k1 i64) (k0 i64))
           (qmul-k 3121657384082679 43554534197919807 13346920365044327 11693730702610806 (if (fx< k 0) (fx- 0 k) k))
           (qadd-signed nl l3 l2 l1 l0 (fx< k 0) k3 k2 k1 k0)))))
-
   ;; Computes M * ln(x / M) for 0.1 <= x/M <= 10 and M = 10^p (1 <= p <= 60) in Q4.220.
   (def- ilog-q220 ((x int) (p i64)) -> int
     (bind ((x3 i64) (x2 i64) (x1 i64) (x0 i64)) (dec-to-q220-loop (* x (c/pow10 (fx- 72 p))) 4 0 0 0 0)
       (bind ((neg bool) (a3 i64) (a2 i64) (a1 i64) (a0 i64)) (ln-q-mantissa x3 x2 x1 x0)
         (let ((res (qbig-to-dec (q-to-big a3 a2 a1 a0) p))) (if neg (- 0 res) res)))))
-
   ;; ---------------------------------------------------------------------------
   ;; Fixed-point kernels (CPython _ilog, _iexp, _log10_digits, _dlog, _dlog10, _dexp)
   ;; ---------------------------------------------------------------------------
-
   ;; The reduction test of _ilog at depth L: |y| * 2^(L - R) >= M (R <= L), else |y| * 2^L >= M * 2^R.
   (def- ilog-big-p ((y int) (m int) (rr i64) (p2r int) (ll i64)) -> bool
     (let ((ay (iabs y)))
       (if (fx<= rr ll) (>= (* ay (fxshl 1 (fx- ll rr))) m) (>= (* ay (fxshl 1 ll)) (* m p2r)))))
-
   ;; Binary64 seeds the root within one unit for a positive fixnum.
   ;; The integer gap to the square and the next square determine the exact floor.
   (def- isqrt-fix ((x i64)) -> i64
@@ -423,13 +374,11 @@
           (cond ((fx< gap 0) (fx- n 1))
                 ((fx> gap (fx* n 2)) (fx+ n 1))
                 (t n))))))
-
   ;; Integer sqrt upper bound for top0 * 10^(2*k), shared by log reduction and decimal sqrt.
   (def- isqrt-top-seed ((top0 int) (k i64) (fallback int)) -> int
     (if (and (fixnump top0) (fx> top0 0))
       (* (fx+ (isqrt-fix top0) 1) (c/pow10 k))
       fallback))
-
   ;; Applies log1p(y) = 2 log1p(y / (1 + sqrt(1 + y))) until y is small; returns (y . R).
   ;; Threads p2r = 2^R and uses a tight integer sqrt seed to minimize BigInt divisions.
   (def- ilog-reduce ((y int) (m int) (p i64) (rr i64) (p2r int) (ll i64)) -> (pair int i64)
@@ -440,14 +389,12 @@
              (seed (if (fx< p 16) fb (isqrt-top-seed (+ (/ (+ m d) (c/pow10 (fx- p 16))) 1) (fx- p 8) fb))))
         (ilog-reduce (div-nearest (* 2 (* m y)) (+ m (sqrt-nearest (* m (+ m d)) seed 0)))
           m p (fx+ rr 1) (* p2r 2) ll))))
-
   ;; The atanh series 1 + z^2/3 + z^4/5 + ... in Horner form (z2 = M * z^2), over k = K-1 .. 0. At the
   ;; same reduction depth this needs about half the Horner steps of the log1p Taylor series, because
   ;; successive terms shrink by z^2 (under 2^-12 at depth 5) instead of by the reduced argument itself.
   (def- ilog-series ((m int) (z2 int) (w int) (k i64)) -> int
     (if (fx< k 0) w
       (ilog-series m z2 (+ (div-nearest m (fx+ (fx* 2 k) 1)) (div-nearest (* z2 w) m)) (fx- k 1))))
-
   ;; Approximates M * log(x / M) for 0.1 <= x/M <= 10. The BigInt path is within 35 units of M's
   ;; last place. Depth L <= 14 needs at most L+2 square roots. The rounded reductions cost under
   ;; 29 units in log space: at step R the nearest-root error is at most 0.5 + 0.25/sqrt(v) for
@@ -464,16 +411,13 @@
                (kk (fx+ (fx/ (fx* (fx+ p 4) 1000) (fx* 602 (fx+ ll 1))) 3))
                (w (ilog-series m z2 (div-nearest m (fx+ (fx* 2 kk) 1)) (fx- kk 1))))
           (div-nearest (* 2 (* z w)) m)))))
-
   ;; The expm1 Taylor series of _iexp over i = T-1 .. 1.
   (def- iexp-series ((x int) (msh int) (y int) (i i64)) -> int
     (if (fx<= i 0) y (iexp-series x msh (div-nearest (* x (+ msh y)) (* msh i)) (fx- i 1))))
-
   ;; Undoes the 2^R argument reduction with expm1(2z) = expm1(z) (expm1(z) + 2), halving ms each step.
   (def- iexp-expand ((y int) (ms int) (k i64)) -> int
     (if (fx< k 0) y
       (iexp-expand (div-nearest (* y (+ y ms)) ms) (/ ms 2) (fx- k 1))))
-
   ;; Approximates M * exp(x / M) for 0 <= x/M <= 2.4. The BigInt path is within 11 units
   ;; of M's last place. It reduces the argument by at most 27 bits and works at 16 * M.
   ;; The Horner roundings shrink by the reduced argument, so the initial error is under one
@@ -490,29 +434,23 @@
                (tt (fx+ (fx/ (fx* (fx+ p 4) 1000) (fx* 301 (fx+ extra 8))) 3))
                (mm (* m 16)) (xx (* x 16)) (msh (* mm (p2 rr))))
           (div-nearest (+ mm (iexp-expand (iexp-series xx msh (div-nearest xx tt) (fx- tt 1)) (* msh 2) (fx- rr 1))) 16)))))
-
   ;; The embedded digits of ln(10).
   (def- ln10-digits () -> str (ln10-text))
-
   ;; Computes p + extra digits of ln(10) correct to 1 ulp, adding 3 digits until one extra digit is nonzero;
   ;; returns floor(10^p * ln(10)).
   (def- log10-digits-slow ((p i64) (extra i64)) -> int
     (let* ((mm (c/pow10 (fx+ (fx+ p extra) 2))) (ds (str (div-nearest (ilog (* 10 mm) mm) 100))) (n (len ds)))
       (if (= (int (sub ds (fx- n extra) n)) 0) (log10-digits-slow p (fx+ extra 3))
         (int (sub ds 0 (fx+ p 1))))))
-
   ;; floor(10^p * ln(10)) for p >= 0.
   (def- log10-digits ((p i64)) -> int
     (if (fx< p 1249) (int (sub (ln10-digits) 0 (fx+ p 1))) (log10-digits-slow p 3)))
-
   ;; f with c * 10^e = d * 10^f, f >= 0 and 1 <= d <= 10 or f <= 0 and 0.1 <= d <= 1.
   (def- ten-power ((cc int) (e int)) -> int
     (let ((el (+ e (c/ndigits cc)))) (if (>= el 1) (- el 1) el)))
-
   ;; c * 10^k (k >= 0) or the nearest integer to c / 10^-k.
   (def- scale-nearest ((cc int) (k int)) -> int
     (if (>= k 0) (* cc (c/pow10 (ix k))) (div-nearest cc (c/pow10 (ix (- 0 k))))))
-
   ;; An integer approximation to 10^p * ln(c * 10^e), or to log10 when ten, with error at most 1
   ;; (c * 10^e != 1); p may be negative.
   (def- dlog ((cc int) (e int) (p0 i64) (ten bool)) -> int
@@ -528,7 +466,6 @@
                                  (if (fx< (fx+ p extra) 0) 0
                                    (div-nearest (* f (log10-digits (fx+ p extra))) (c/pow10 extra)))))))
              (div-nearest (+ f-log-ten log-d) 100))))))
-
   ;; (d . f) with (d - 1) * 10^f < exp(c * 10^e) < (d + 1) * 10^f and 10^(p-1) <= d <= 10^p.
   (def- dexp ((cc int) (e int) (p0 i64)) -> (pair int int)
     (let* ((p (fx+ p0 2)) (ex0 (+ e (fx- (len-str cc) 1))) (extra (if (> ex0 0) ex0 0)) (q (+ p extra))
@@ -540,30 +477,24 @@
                    (t (/ cshift l10))))
            (rem (div-nearest (- cshift (* quot l10)) (c/pow10 (ix extra)))))
       (cons (div-nearest (iexp rem (c/pow10 p)) 1000) (+ (- quot p) 3))))
-
   ;; True when the approximation coeff (error < 1 unit) rounds the same way as the exact value at p digits.
   (def- roundable-p ((coeff int) (p i64)) -> bool
     (let ((k (fx- (fx- (c/ndigits (iabs coeff)) p) 1)))
       (and (fx>= k 0) (not (= (mod coeff (* 5 (c/pow10 k))) 0)))))
-
   ;; ctx with ROUND_HALF_EVEN (exp, ln, log10 and sqrt always round half even).
   (def- half-even ((ctx c/DecCtx)) -> c/DecCtx (c/dec-ctx-with-rounding ctx (c/RHalfEven)))
-
   ;; ---------------------------------------------------------------------------
   ;; Square root
   ;; ---------------------------------------------------------------------------
-
   ;; floor(sqrt(cc)) by Newton iteration from n >= floor(sqrt(cc)).
   (def- isqrt-from ((cc int) (n int)) -> int
     (let ((q (/ cc n))) (if (<= n q) n (isqrt-from cc (/ (+ n q) 2)))))
-
   ;; A tight integer-only upper bound for floor(sqrt(cc)) reusing shared isqrt-top-seed.
   (def- isqrt-seed ((cc int) (prec i64)) -> int
     (if (fx<= prec 9)
       (c/pow10 prec)
       (let ((k (fx- prec 8)))
         (isqrt-top-seed (+ (/ cc (c/pow10 (fx* 2 k))) 1) k (c/pow10 prec)))))
-
   ;; The correctly rounded square root (Python Decimal.sqrt, always ROUND_HALF_EVEN).
   (def dec-sqrt ((ctx c/DecCtx) (x c/Dec)) -> (r/Result c/Dec str)
     (cond
@@ -571,7 +502,6 @@
       ((c/dec-zero-p x) (c/dec-fix ctx (c/dec-sign x) 0 (/ (c/dec-ex x) 2) 1))
       ((c/dec-neg-p x) (r/Err "decimal: InvalidOperation: sqrt of a negative value"))
       (t (sqrt-pos ctx x))))
-
   ;; Square root of a positive value: c * 100^e with the coefficient scaled to prec + 1 base-100 digits.
   (def- sqrt-pos ((ctx c/DecCtx) (x c/Dec)) -> (r/Result c/Dec str)
     (let* ((prec (fx+ (c/decctx-prec ctx) 1)) (xe (c/dec-ex x)) (nd (c/dec-nd x)) (odd (= (mod xe 2) 1))
@@ -582,7 +512,6 @@
       (if (and (fx> root 0) (= (fx* root root) cc0))
         (c/dec-fix hc 0 root e0 (c/ndigits root))
         (sqrt-scaled hc cc0 e0 shift prec))))
-
   ;; Rounds the square root using one extra decimal digit and sticky information from the square.
   (def- sqrt-scaled ((hc c/DecCtx) (cc0 int) (e0 int) (shift i64) (prec i64)) -> (r/Result c/Dec str)
     (let* ((k (if (fx< shift 0) (fx- 0 shift) shift)) (p (c/pow10 (fx* 2 k)))
@@ -592,17 +521,14 @@
         (let* ((p1 (c/pow10 k)) (n2 (if (fx>= shift 0) (/ n p1) (* n p1))))
           (c/dec-fix hc 0 n2 e0 (c/ndigits n2)))
         (c/dec-fix hc 0 (if (= (mod n 5) 0) (+ n 1) n) (- e0 shift) prec))))
-
   ;; ---------------------------------------------------------------------------
   ;; exp
   ;; ---------------------------------------------------------------------------
-
   ;; The Ziv loop of Decimal.exp: _dexp at p + extra digits until roundable.
   (def- exp-loop ((cc int) (e int) (p i64) (extra i64) (cap i64)) -> (? (pair int int))
     (if (fx> (fx+ p extra) cap) nil
       (let ((de (exp-approx cc e (fx+ p extra))))
         (if (roundable-p (car de) p) de (exp-loop cc e p (fx+ extra (if (fx< extra 64) 3 (fx/ extra 8))) cap)))))
-
   ;; Strips trailing base-10 zeros from nonzero integer c via halving step, returning (c' . e').
   (def- strip-tz-step ((c int) (e int) (k i64)) -> (pair int int)
     (if (or (fx<= k 0) (not (= (mod c 10) 0)))
@@ -611,7 +537,6 @@
         (if (= (mod c p) 0)
           (strip-tz-step (/ c p) (+ e k) k)
           (strip-tz-step c e (fxshr k 1))))))
-
   ;; Removes trailing base-10 zeros from nonzero integer c in O(log N) BigInt divisions, returning (c' . e').
   (def- strip-tz ((c int) (e int)) -> (pair int int)
     (if (or (= c 0) (not (= (mod c 10) 0)))
@@ -619,7 +544,6 @@
       (let* ((nd (c/ndigits (iabs c)))
              (k (if (fx> nd 1) (fxshr nd 1) 1)))
         (strip-tz-step c e k))))
-
   ;; Truncates u before summing ln(1 + u) at scale 10^(pp-8), with |u| < 10^-3.
   ;; Bounds the work to 400 terms and 40,000-digit powers.
   (def- tiny-series ((cc0 int) (e0 int) (pp int)) -> (? int)
@@ -628,7 +552,6 @@
            (kmax (if (or (= cc 0) (>= adj -3)) 1000 (+ 2 (/ (+ pp 1) (- -1 adj))))))
       (if (or (= cc 0) (> kmax 400) (> (* kmax nd) 40000)) nil
         (div-nearest (tiny-sum cc e pp 1 kmax cc 0) 100000000))))
-
   ;; Adds alternating terms u^k/k at scale 10^pp.
   (def- tiny-sum ((cc int) (e int) (pp int) (k int) (kmax int) (pw int) (acc int)) -> int
     (if (> k kmax) acc
@@ -636,7 +559,6 @@
              (term (/ num k)))
         (tiny-sum cc e pp (+ k 1) kmax (* pw cc)
                   (if (= (mod k 2) 1) (+ acc term) (- acc term))))))
-
   ;; dexp's (d . f) with exp(cc * 10^e) within one unit of d * 10^f and d of about p0 digits: the Taylor series
   ;; for |x| < 10^-3 at 8 guard digits (truncating tiny inputs to scale -(sc+g+2) so long tails stay O(p0)),
   ;; else Python's _dexp.
@@ -650,13 +572,11 @@
                (kmax (if (or (= cc 0) (>= adj -3)) 1000 (+ 2 (/ (+ pp 1) (- -1 adj))))))
           (if (or (= cc 0) (> kmax 400) (> (* kmax nd) 40000)) (dexp cc0 e0 p0)
             (cons (div-nearest (exp-sum cc e pp 1 kmax cc 1 (c/pow10 (ix pp))) (c/pow10 g)) (- 0 sc)))))))
-
   ;; Adds the terms k .. kmax of the exponential series (pw = cc^k, fk = k!) at scale 10^pp.
   (def- exp-sum ((cc int) (e int) (pp int) (k int) (kmax int) (pw int) (fk int) (acc int)) -> int
     (if (> k kmax) acc
       (let* ((sh (+ (* e k) pp)) (num (if (>= sh 0) (* pw (c/pow10 (ix sh))) (/ pw (c/pow10 (ix (- 0 sh)))))))
         (exp-sum cc e pp (+ k 1) kmax (* pw cc) (* fk (+ k 1)) (+ acc (/ num fk))))))
-
   ;; Reduces non-negative Q4.220 X modulo ln(10), returning (values r3 r2 r1 r0 q10).
   (def- q-mod-ln10 ((x3 i64) (x2 i64) (x1 i64) (x0 i64) (q i64)) -> (values i64 i64 i64 i64 i64)
     (if (qge x3 x2 x1 x0 10369921366796843 1612527042224308 54758121355820662 42641550411401121)
@@ -664,7 +584,6 @@
         (qsub x3 x2 x1 x0 10369921366796843 1612527042224308 54758121355820662 42641550411401121)
         (q-mod-ln10 r3 r2 r1 r0 (fx+ q 1)))
       (values x3 x2 x1 x0 q)))
-
   ;; Pulls n decimal digits out of a Q4.220 value under 10, returning ten times the remaining
   ;; fraction together with the integer those digits form. The caller takes at most seven digits.
   (def- exp-q-digits ((u3 i64) (u2 i64) (u1 i64) (u0 i64) (q i64) (n i64)) -> (values i64 i64 i64 i64 i64)
@@ -673,7 +592,6 @@
         (bind ((f3 i64) (f2 i64) (f1 i64) (f0 i64)) (qsub u3 u2 u1 u0 (fxshl d 52) 0 0 0)
           (bind ((z3 i64) (z2 i64) (z1 i64) (z0 i64)) (qmul-k f3 f2 f1 f0 10)
             (exp-q-digits z3 z2 z1 z0 (fx+ (fx* q 10) d) (fx- n 1)))))))
-
   ;; Direct Q4.220 exp(x) when |x| has adjusted exponent 1..6. Splitting x / ln(10) into an
   ;; integer and fraction leaves a decimal exponent and one kernel call. The fractional error
   ;; grows by at most 10^6, still inside the Ziv margin at prec 51. The exponent stays within 10^7.
@@ -695,7 +613,6 @@
                     (qmul g3 g2 g1 g0 10369921366796843 1612527042224308 54758121355820662 42641550411401121)
                     (bind ((e3 i64) (e2 i64) (e1 i64) (e0 i64)) (exp-q220 r3 r2 r1 r0 nil)
                       (q-finish hc 0 e3 e2 e1 e0 e10)))))))))))
-
   ;; Direct Q4.220 exp(x) for prec <= 51 and nd <= 54, Ziv-guarded throughout. Adjusted
   ;; exponents -3..0 are reduced modulo ln(10). For exponents 1..6, split off the decimal exponent.
   ;; A context that guarantees overflow or underflow goes straight to the general path.
@@ -722,7 +639,6 @@
                       (values r3 r2 r1 r0 q0))
                     (bind ((e3 i64) (e2 i64) (e1 i64) (e0 i64)) (exp-q220 u3 u2 u1 u0 nil)
                       (q220-to-dec-ziv hc 0 e3 e2 e1 e0 q10)))))))))))
-
   ;; The correctly rounded e^x (Python Decimal.exp).
   (def dec-exp ((ctx c/DecCtx) (x c/Dec)) -> (r/Result c/Dec str)
     (cond
@@ -730,7 +646,6 @@
       ((c/dec-zero-p x) (r/Ok (c/dec-one)))
       (t (let* ((hc (half-even ctx)) (fast (exp-q220-direct hc x)))
            (if (null fast) (exp-nonzero hc x) fast)))))
-
   ;; e^x for x != 0: the overflow, underflow and near-one shortcuts, else the series.
   (def- exp-nonzero ((hc c/DecCtx) (x c/Dec)) -> (r/Result c/Dec str)
     (let* ((p (c/decctx-prec hc)) (adj (c/dec-adjusted x)) (neg (c/dec-neg-p x)) (emax (c/decctx-emax hc))
@@ -745,17 +660,14 @@
                                 (fx+ (fx+ (c/declimits-max-prec lim) (c/declimits-max-digits lim)) 64))))
              (if (null de) (r/Err "decimal: limit: the exponential needs more working digits than the limits allow")
                (c/dec-fix hc 0 (car de) (cdr de) (c/ndigits (car de)))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; ln and log10
   ;; ---------------------------------------------------------------------------
-
   ;; True when str(a) < str(b) lexicographically for positive integers a, b (avoids allocating decimal strings).
   (def- int-lex-lt ((a int) (na i64) (b int) (nb i64)) -> bool
     (let* ((a1 (if (fx< na nb) (* a (c/pow10 (fx- nb na))) a))
            (b1 (if (fx< nb na) (* b (c/pow10 (fx- na nb))) b)))
       (cond ((< a1 b1) t) ((> a1 b1) nil) (t (fx< na nb)))))
-
   ;; A lower bound r with |ln x| >= 10^r, or |log10 x| when ten (Python Decimal._ln_exp_bound and
   ;; _log10_exp_bound; x positive, x != 1).
   (def- ln-exp-bound ((x c/Dec) (ten bool)) -> int
@@ -770,14 +682,12 @@
         (ten (let* ((num (- (c/pow10 (ix (- 0 e))) cc)) (nn (c/ndigits num)))
                (- (+ nn e) (if (int-lex-lt num nn 231 3) 2 1))))
         (t (+ e (fx- (len-str (- (c/pow10 (ix (- 0 e))) cc)) 1))))))
-
   ;; u = x - 1 as (coefficient . exponent) when x is within 10^-3 of one, else nil.
   (def- near-one-u ((x c/Dec)) -> (? (pair int int))
     (let ((adjx (c/dec-adjusted x)) (e (c/dec-ex x)))
       (if (or (> adjx 0) (< adjx -1) (>= e 0)) nil
         (let* ((uc (- (c/dec-coef x) (c/pow10 (ix (- 0 e))))) (au (iabs uc)))
           (if (or (= uc 0) (>= (+ e (- (c/ndigits au) 1)) -3)) nil (cons uc e))))))
-
   ;; 10^places * ln x to within 1, or log10 x when ten: the near-one series when it applies
   ;; (divided by ln(10) at relative precision for log10), else Python's _dlog or _dlog10.
   (def- ln-approx ((x c/Dec) (places i64) (ten bool)) -> int
@@ -791,7 +701,6 @@
             (t (let* ((adju (+ e (- (c/ndigits (iabs uc)) 1))) (sig (+ places (+ adju 2)))
                       (m (ix (+ (if (> sig 4) sig 4) 6))))
                  (div-nearest (* sr (c/pow10 (fx- m 6))) (log10-digits m)))))))))
-
   ;; The Ziv loop of Decimal.ln / Decimal.log10 at places digits after the point: places grows by 3 like
   ;; Python's, then by an eighth once past 64, so a result near a rounding boundary costs O(log) evaluations;
   ;; nil once places would pass cap (the result needs more working digits than the limits allow).
@@ -800,7 +709,6 @@
       (let ((coeff (ln-approx x places ten)))
         (if (roundable-p coeff p) (cons coeff places)
           (log-loop x p (fx+ places (if (fx< places 64) 3 (fx/ places 8))) ten cap)))))
-
   ;; ln x for x within 10^-(prec+2) of one, in O(log N): strips trailing zeros from u = x - 1 so trailing zeros
   ;; never defeat the shortcut; ln x lies strictly between u - 10^ex(u) and u whenever u^2 < 10^ex(u).
   (def- ln-near-one ((ctx c/DecCtx) (x c/Dec)) -> (? (r/Result c/Dec str))
@@ -813,12 +721,10 @@
               (if (or (>= adju (- -1 p)) (> (* 2 (+ adju 1)) e)) nil
                 (let* ((k (- (if (< e (- adju p)) e (- adju p)) 2)) (wc (- (* uc (c/pow10 (ix (- e k)))) 1)))
                   (c/dec-fix (half-even ctx) (if (< wc 0) 1 0) (iabs wc) k (c/ndigits (iabs wc)))))))))))
-
   ;; Tests magnitude one by comparing the coefficient with the power of ten at the same scale.
   (def- unit-magnitude-p ((x c/Dec)) -> bool
     (let ((nd (fx- (c/dec-nd x) 1)))
       (and (= (c/dec-ex x) (fx- 0 nd)) (= (c/dec-coef x) (c/pow10 nd)))))
-
   ;; Normalizes a positive Q4.220 value into [1, 10), returning (values w3 w2 w1 w0 e10).
   (def- q-scale10 ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (e10 i64)) -> (values i64 i64 i64 i64 i64)
     (cond
@@ -827,7 +733,6 @@
       ((fx< a3 4503599627370496)
        (bind ((z3 i64) (z2 i64) (z1 i64) (z0 i64)) (qmul-k a3 a2 a1 a0 10) (q-scale10 z3 z2 z1 z0 (fx- e10 1))))
       (t (values a3 a2 a1 a0 e10))))
-
   ;; The scaled adj * ln(10) term of a direct logarithm, together with its decimal scale. Small
   ;; exponents stay unscaled, as they were. Larger ones divide by 10^digits(adj) first, which keeps
   ;; the sum inside Q4.220 at any exponent: the term lands in [0.23, 2.31) and the mantissa part,
@@ -845,7 +750,6 @@
               (bind ((d3 i64) (d2 i64) (d1 i64) (d0 i64))
                 (qmul 10369921366796843 1612527042224308 54758121355820662 42641550411401121 n3 n2 n1 n0)
                 (values d3 d2 d1 d0 scale))))))))
-
   ;; Adds the exponent contribution to the logarithm of the normalized mantissa.
   (def- ln-q-adjust ((neg bool) (u3 i64) (u2 i64) (u1 i64) (u0 i64) (af i64)) -> (values bool i64 i64 i64 i64 i64)
     (if (fx= af 0)
@@ -855,7 +759,6 @@
           (bind ((nt bool) (a3 i64) (a2 i64) (a1 i64) (a0 i64))
             (qadd-signed neg t3 t2 t1 t0 (fx< af 0) d3 d2 d1 d0)
             (values nt a3 a2 a1 a0 scale))))))
-
   ;; Direct Q4.220 ln(x), or log10(x) when ten, for prec <= 51 and nd <= 54.
   ;; Bound the adjusted exponent before negating or scaling it. Logs too close to zero or a
   ;; rounding boundary and values outside the normal context range take the general path.
@@ -875,7 +778,6 @@
                         (if ten (qmul a3 a2 a1 a0 1955888466868547 39593048062393705 44721063352479762 13032580342479210)
                           (values a3 a2 a1 a0))
                         (q-finish hc (if nt 1 0) b3 b2 b1 b0 scale))))))))))))
-
   ;; Shared front end of ln and log10: zero is -Infinity (Err), negatives are invalid, one is 0.
   (def- log-common ((ctx c/DecCtx) (x c/Dec) (ten bool)) -> (r/Result c/Dec str)
     (cond
@@ -889,7 +791,6 @@
            (if (not (null fast)) fast
              (let ((near (if ten nil (ln-near-one ctx x))))
                (if (not (null near)) near (log-general ctx x ten))))))))
-
   ;; The general logarithm: the Ziv loop from Python's starting precision.
   (def- log-general ((ctx c/DecCtx) (x c/Dec) (ten bool)) -> (r/Result c/Dec str)
     (let* ((p (c/decctx-prec ctx)) (lim (c/decctx-lim ctx))
@@ -898,30 +799,24 @@
       (if (null lp) (r/Err "decimal: limit: the logarithm needs more working digits than the limits allow")
         (let ((coeff (car lp)))
           (c/dec-fix (half-even ctx) (if (< coeff 0) 1 0) (iabs coeff) (- 0 (cdr lp)) (c/ndigits (iabs coeff)))))))
-
   ;; The correctly rounded natural logarithm (Python Decimal.ln).
   (def dec-ln ((ctx c/DecCtx) (x c/Dec)) -> (r/Result c/Dec str) (log-common ctx x nil))
-
   ;; The correctly rounded base-10 logarithm (Python Decimal.log10; exact for powers of ten).
   (def dec-log10 ((ctx c/DecCtx) (x c/Dec)) -> (r/Result c/Dec str) (log-common ctx x t))
-
   ;; ---------------------------------------------------------------------------
   ;; Power (libmpdec mpd_qpow)
   ;; ---------------------------------------------------------------------------
-
   ;; True when y is an odd integer (never computes a power of ten past y's own digit count).
   (def- odd-int-p ((y c/Dec)) -> bool
     (let ((e (c/dec-ex y)))
       (cond ((or (> e 0) (= (c/dec-coef y) 0) (>= (- 0 e) (c/dec-nd y))) nil) ((= e 0) (= (mod (c/dec-coef y) 2) 1))
             (t (= (mod (/ (c/dec-coef y) (c/pow10 (ix (- 0 e)))) 2) 1)))))
-
   ;; |y| as an exact integer (y integral, |y| below 10^1100).
   (def- int-value ((y c/Dec)) -> int
     (let ((e (c/dec-ex y)) (coef (c/dec-coef y)))
       (cond ((= e 0) coef)
             ((> e 0) (* coef (c/pow10 (ix e))))
             (t (/ coef (c/pow10 (ix (- 0 e))))))))
-
   ;; x^y for |x| == 1 (libmpdec _qcheck_pow_one): one with shift trailing zeros, where shift is 0 for a negative
   ;; integral y, prec - 1 for a non-integral y, and otherwise y * -exp(x) multiplied in ctx itself (so a product
   ;; that overflows Emax, or exceeds prec - 1, gives prec - 1); 1 ** 1E+50 is exactly 1.
@@ -934,7 +829,6 @@
                              ((r/Err _e) pm1)
                              ((r/Ok pr) (if (> (c/dec-adjusted pr) 18) pm1 (let ((v (int-value pr))) (if (> v pm1) pm1 (ix v))))))))))
       (r/Ok (c/dec-make rs (c/pow10 shift) (- 0 shift)))))
-
   ;; A lower bound for log10(log10(|x|)) (libmpdec _lower_bound_zeta; x positive, x != 1).
   (def- lower-bound-zeta ((x c/Dec)) -> int
     (let ((t1 (c/dec-adjusted x)))
@@ -944,7 +838,6 @@
         (t (let* ((e (c/dec-ex x)) (dd (iabs (- (c/dec-coef x) (c/pow10 (ix (- 0 e))))))
                   (u (+ e (- (c/ndigits dd) 1))))
              (if (= t1 0) (- u 2) (- u 1)))))))
-
   ;; libmpdec _qcheck_pow_bounds: Err on certain overflow, the underflow result on certain underflow, else nil.
   (def- pow-bounds ((ctx c/DecCtx) (x c/Dec) (y c/Dec) (rs i64)) -> (? (r/Result c/Dec str))
     (let* ((lb (+ (lower-bound-zeta x) (c/dec-adjusted y)))
@@ -955,10 +848,8 @@
         ((< (c/ndigits (iabs (c/etiny ctx))) lb)
          (c/dec-fix ctx rs 1 (- (c/etiny ctx) 1) 1))
         (t nil))))
-
   ;; One rounded multiplication step of the power loops.
   (def- wmul ((w c/DecCtx) (a c/Dec) (b c/Dec)) -> (r/Result c/Dec str) (c/dec-mul w a b))
-
   ;; Left-to-right binary exponentiation over the bits of n = (hi << 32) | lo below bit k (zero BigInt bit tests).
   (def- pow-ltr-bits ((w c/DecCtx) (acc c/Dec) (base c/Dec) (hi i64) (lo i64) (k i64)) -> (r/Result c/Dec str)
     (if (fx< k 0) (r/Ok acc)
@@ -967,14 +858,12 @@
           (if (fx= bit 1)
             (ok-let ((m (wmul w sq base))) (pow-ltr-bits w m base hi lo (fx- k 1)))
             (pow-ltr-bits w sq base hi lo (fx- k 1)))))))
-
   ;; Starts left-to-right exponentiation below the leading bit of 0 < n < 2^64.
   (def- pow-ltr ((w c/DecCtx) (base c/Dec) (n int)) -> (r/Result c/Dec str)
     (if (fixnump n)
       (pow-ltr-bits w base base (fxshr n 32) (fxand n 4294967295) (fx- 62 (i64-clz n)))
       (let* ((hi (ix (/ n 4294967296))) (lo (ix (- n (* hi 4294967296)))))
         (pow-ltr-bits w base base hi lo (fx- 94 (i64-clz hi))))))
-
   ;; Right-to-left binary exponentiation (libmpdec _mpd_qpow_mpd, exponents of 2^64 and above).
   (def- pow-rtl ((w c/DecCtx) (acc c/Dec) (base c/Dec) (n int)) -> (r/Result c/Dec str)
     (if (= n 0) (r/Ok acc)
@@ -982,7 +871,6 @@
         (ok-let ((acc2 (if (= (mod n 2) 1) (wmul w acc base) (r/Ok acc))))
           (if (= next 0) (r/Ok acc2)
             (ok-let ((b2 (wmul w base base))) (pow-rtl w acc2 b2 next)))))))
-
   ;; x^y for integral y (libmpdec _mpd_qpow_int): the working precision grows by digits(y) + 2 (+1 when y < 0).
   (def- pow-int ((ctx c/DecCtx) (x c/Dec) (y c/Dec) (rs i64)) -> (r/Result c/Dec str)
     (let ((ydig (+ (c/dec-nd y) (c/dec-ex y))))
@@ -993,7 +881,6 @@
                    (res (if (< n 18446744073709551616) (pow-ltr w tb n)
                           (pow-rtl w (c/dec-one) tb n))))
             (c/dec-fix ctx rs (c/dec-coef res) (c/dec-ex res) (c/dec-nd res)))))))
-
   ;; x^y for non-integral y (libmpdec _mpd_qpow_real): exp(y * ln x) at max(prec, digits(x')) + 23 digits
   ;; after stripping trailing zeros from x (which do not affect the value or quantum of real powers).
   (def- pow-real ((ctx c/DecCtx) (x0 c/Dec) (y c/Dec)) -> (r/Result c/Dec str)
@@ -1005,7 +892,6 @@
           (ok-let ((l (dec-ln w x)) (m (c/dec-mul w l y)) (e (dec-exp w m)))
             (if (unit-magnitude-p e) (r/Ok (c/dec-make 0 (c/pow10 (fx- p 1)) (- 1 p)))
               (c/dec-fix ctx 0 (c/dec-coef e) (c/dec-ex e) (c/dec-nd e))))))))
-
   ;; x^y (Python's ** under the C decimal module): 0^0 and negative bases with non-integral exponents are
   ;; invalid, 0^-n is Infinity (Err), integral exponents use binary exponentiation, others exp(y ln x).
   (def dec-pow ((ctx c/DecCtx) (x c/Dec) (y c/Dec)) -> (r/Result c/Dec str) (pow-w ctx x y))

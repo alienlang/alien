@@ -7,11 +7,9 @@
   (import num.optim_lp :as lp)
   (export Evaluation make-evaluation Solution solution-x solution-value solution-iterations LPSolution lpsolution-x lpsolution-value
     brent-root brent-min lbfgs-minimize cg-minimize nelder-mead lp-simplex)
-
   (type Evaluation d/Evaluation)
   (type Solution d/Solution)
   (type LPSolution lp/LPSolution)
-
   ;; Packages the value and analytic gradient evaluated at the same point.
   (def make-evaluation ((value f64) (gradient f64-vec)) -> Evaluation (d/make-evaluation value gradient))
   ;; Gives the final coordinates from a converged optimizer.
@@ -24,7 +22,6 @@
   (def lpsolution-x ((x LPSolution)) -> f64-vec (lp/lpsolution-x x))
   ;; Gives the maximum objective under the supplied inequalities.
   (def lpsolution-value ((x LPSolution)) -> f64 (lp/lpsolution-value x))
-
   ;; Finds a zero in a sign-changing bracket using interpolation safeguarded by bisection.
   (def brent-root ((f (fn (f64) f64)) (a f64) (b f64) (tol f64) (limit i64)) -> (res/Result f64 str)
     (s/brent-root f a b tol limit))

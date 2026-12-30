@@ -14,15 +14,12 @@
           rat-from-str rat-to-str rat-from-f64 rat-to-f64 rat-to-fixed rat-to-dec rat-from-dec rat-limit-denom
           rat-cf rat-from-cf rat-convergents rat-sum rat-min rat-max rat-mediant rat-digits idigits idigits-over ipow10
           iabs-int)
-
   ;; A canonical rational number num/den (den > 0, lowest terms).
   (struct Rat (num int) (den int))
-
   ;; Digit bounds on parsed and computed numerators and denominators, with the written coefficient and decimal
   ;; shift each bounded before reduction. A refined
   ;; zero-cost newtype: only rat-limits and rat-limits-default can build one, so the 64 .. 4,000,000 range holds.
   (newtype RatLimits (i64 d (and (>= d 64) (<= d 4000000))) max-digits)
-
   ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
   (defmacro ok-let (bnds body)
     (let ((go (lambda (self bs)
@@ -31,28 +28,21 @@
                         (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
                         (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
       (go go bnds)))
-
   ;; Limits brought into range (64 .. 4,000,000 digits).
   (def rat-limits ((max-digits i64)) -> RatLimits
     (make-ratlimits (if (fx< max-digits 64) 64 (if (fx> max-digits 4000000) 4000000 max-digits))))
-
   ;; Default limits: numerators and denominators of up to 20,000 digits (decimal text conversion of a BigInt is
   ;; quadratic, so this keeps every rendering under about 0.1 s).
   (def rat-limits-default () -> RatLimits (make-ratlimits 20000))
-
   ;; ---------------------------------------------------------------------------
   ;; Integer helpers
   ;; ---------------------------------------------------------------------------
-
   ;; |n|.
   (def- iabs ((n int)) -> int (if (< n 0) (- 0 n) n))
-
   ;; Narrows an int already proven to lie in the fixnum range (0 for anything wider).
   (def- ix ((x int)) -> i64 (if (fixnump x) x 0))
-
   ;; Euclid remainder loop on fixnums (a, b >= 0).
   (def- gcd-euclid ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd-euclid b (fxmod a b))))
-
   ;; Fixnum GCD: strips powers of two via hardware i64-ctz only when even, then finishes with Euclid.
   (def- gcd-fix ((a i64) (b i64)) -> i64
     (cond
@@ -62,20 +52,16 @@
        (let* ((ta (i64-ctz a)) (tb (i64-ctz b)) (tz (if (fx< ta tb) ta tb)))
          (fxshl (gcd-euclid (fxshr a ta) (fxshr b tb)) tz)))
       (t (gcd-euclid a b))))
-
   ;; The integer remainder primitive avoids allocating a quotient and multiplying it back.
   (def- gcd-rem ((a int) (b int)) -> int
     (mod a b))
-
   ;; Bounded right-shift by 2^sh (0 <= sh <= 305, strictly <= 10 u32 rt_w1n_div_big_fixnum steps; O(1) iterations).
   (def- rshift-small ((v int) (sh i64)) -> int
     (cond ((fx<= sh 0) v)
           ((fx>= sh 30) (rshift-small (/ v 1073741824) (fx- sh 30)))
           (t (/ v (fxshl 1 sh)))))
-
   ;; Fixnum absolute value for Lehmer matrix bounds.
   (def- fxabs ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))
-
   ;; Exact Interval-Lehmer 2x2 cosequence matrix in pure fixnums (zero BigInt): guarantees gcd(a', b') == gcd(a, b).
   (def- lehmer-coseq ((xlo i64) (xhi i64) (ylo i64) (yhi i64) (u00 i64) (u01 i64) (u10 i64) (u11 i64))
     -> (values i64 i64 i64 i64)
@@ -88,22 +74,18 @@
             (if (or (fx< nylo 0) (fx> (fxabs nu10) 268435456) (fx> (fxabs nu11) 268435456))
               (values u00 u01 u10 u11)
               (lehmer-coseq ylo yhi nylo nyhi u10 u11 nu10 nu11)))))))
-
   ;; Parity on exact signed integers, with a single bit test for fixnums.
   (def- int-odd? ((n int)) -> bool
     (if (fixnump n) (fx= (fxand n 1) 1) (not (= n (* (/ n 2) 2)))))
-
   ;; Shared 2^300 threshold for O(1) limb-count gating of bounded Interval-Lehmer (matches Lehmer/Euclid crossover).
   (def- lim300 () -> int
     2037035976334486086268445688409378161051468393665936250636140449354381299763336706183397376)
-
   ;; A positive fixnum divisor bounds the remainder to a fixnum.
   (def- gcd-big-fix ((a int) (b i64)) -> i64
     (let ((r (mod a b)))
       (cond ((fx= r 0) b)
             ((fx= r 1) 1)
             (t (gcd-fix b r)))))
-
   ;; Euclid handles a fixnum divisor or a skewed pair in one remainder step.
   ;; The size guard bounds the shifts used by Interval-Lehmer on similarly sized BigInts.
   (def- gcd-big ((a int) (b int)) -> int
@@ -122,13 +104,11 @@
               (if (fx= u10 0) (gcd-big b (gcd-rem a b))
                 (gcd-big (+ (* u00 a) (* u01 b)) (+ (* u10 a) (* u11 b))))))
           (gcd-big b (gcd-rem a b))))))
-
   ;; The greatest common divisor of |a| and |b| (gcd(0, 0) = 0).
   (def igcd ((a int) (b int)) -> int
     (if (and (fixnump a) (fixnump b) (fx> a -1152921504606846975) (fx> b -1152921504606846975))
       (gcd-fix (fxabs a) (fxabs b))
       (let ((x (iabs a)) (y (iabs b))) (if (< x y) (gcd-big y x) (gcd-big x y)))))
-
   ;; The least common multiple of |a| and |b| (0 when either is zero).
   (def ilcm ((a int) (b int)) -> int
     (cond
@@ -137,11 +117,9 @@
        (let ((ua (fxabs a)) (ub (fxabs b)))
          (fx* (fx/ ua (gcd-fix ua ub)) ub)))
       (t (* (/ (iabs a) (igcd a b)) (iabs b)))))
-
   ;; ---------------------------------------------------------------------------
   ;; Construction
   ;; ---------------------------------------------------------------------------
-
   ;; The canonical num/den for den != 0. A positive unit fraction is already reduced.
   (def- canon ((n int) (d int)) -> Rat
     (cond
@@ -155,29 +133,22 @@
              (if (fx< qd 0) (make-rat (fx- 0 qn) (fx- 0 qd)) (make-rat qn qd))))))
       (t (let* ((g (igcd n d)) (qn (if (eq g 1) n (/ n g))) (qd (if (eq g 1) d (/ d g))))
            (if (< qd 0) (make-rat (- 0 qn) (- 0 qd)) (make-rat qn qd))))))
-
   ;; num/den in lowest terms; Err for a zero denominator.
   (def rat-make ((n int) (d int)) -> (r/Result Rat str)
     (if (= d 0) (r/Err "rational: ZeroDivisionError: zero denominator") (r/Ok (canon n d))))
-
   ;; The integer n as n/1.
   (def rat-from-int ((n int)) -> Rat (make-rat n 1))
-
   ;; 0/1.
   (def rat-zero () -> Rat (make-rat 0 1))
-
   ;; 1/1.
   (def rat-one () -> Rat (make-rat 1 1))
-
   ;; ---------------------------------------------------------------------------
   ;; Arithmetic (Fraction._add, _sub, _mul, _div)
   ;; ---------------------------------------------------------------------------
-
   ;; True when fixnum x satisfies |x| <= 536870911 (2^29 - 1), so a*b + c*d never overflows 61-bit fixnums.
   (defmacro small29? (x) `(and (fx>= ,x -536870911) (fx<= ,x 536870911)))
   ;; True when fixnum x satisfies |x| <= 1073741823 (2^30 - 1), so a*b never overflows 61-bit fixnums.
   (defmacro small30? (x) `(and (fx>= ,x -1073741823) (fx<= ,x 1073741823)))
-
   ;; a + s * b with Knuth's gcd-saving formula (s = 1 or -1), fast-pathing integer and 29-bit fixnum operands.
   (def- add-signed ((a Rat) (b Rat) (s i64)) -> Rat
     (let ((da (rat-den a)) (db (rat-den b)) (na (rat-num a)) (nb0 (rat-num b)))
@@ -200,16 +171,12 @@
              (if (= g 1) (make-rat-or-zero (+ (* na db) (* da nb)) (* da db))
                (let* ((sa (/ da g)) (tt (+ (* na (/ db g)) (* nb sa))) (g2 (igcd tt g)))
                  (if (= g2 1) (make-rat-or-zero tt (* sa db)) (make-rat-or-zero (/ tt g2) (* sa (/ db g2)))))))))))
-
   ;; num/den already coprime, except that a zero numerator becomes 0/1.
   (def- make-rat-or-zero ((n int) (d int)) -> Rat (if (= n 0) (make-rat 0 1) (make-rat n d)))
-
   ;; a + b.
   (def rat-add ((a Rat) (b Rat)) -> Rat (add-signed a b 1))
-
   ;; a - b.
   (def rat-sub ((a Rat) (b Rat)) -> Rat (add-signed a b -1))
-
   ;; a * b, cancelling cross gcds first (fast-pathing integer and 30-bit fixnum operands).
   (def rat-mul ((a Rat) (b Rat)) -> Rat
     (let ((na (rat-num a)) (da (rat-den a)) (nb (rat-num b)) (db (rat-den b)))
@@ -223,7 +190,6 @@
            (make-rat (fx* (fx/ na g1) (fx/ nb g2)) (fx* (fx/ db g1) (fx/ da g2)))))
         (t (let ((g1 (igcd na db)) (g2 (igcd nb da)))
              (make-rat (* (/ na g1) (/ nb g2)) (* (/ db g1) (/ da g2))))))))
-
   ;; a / b; Err when b is zero (fast-pathing 30-bit fixnum operands).
   (def rat-div ((a Rat) (b Rat)) -> (r/Result Rat str)
     (let ((nb (rat-num b)) (db (rat-den b)) (na (rat-num a)) (da (rat-den a)))
@@ -239,52 +205,40 @@
            (r/Ok (if (fx< d 0) (make-rat (fx- 0 n) (fx- 0 d)) (make-rat n d)))))
         (t (let* ((g1 (igcd na nb)) (g2 (igcd db da)) (n (* (/ na g1) (/ db g2))) (d (* (/ nb g1) (/ da g2))))
              (r/Ok (if (< d 0) (make-rat (- 0 n) (- 0 d)) (make-rat n d))))))))
-
   ;; -a.
   (def rat-neg ((a Rat)) -> Rat (make-rat (- 0 (rat-num a)) (rat-den a)))
-
   ;; |a|.
   (def rat-abs ((a Rat)) -> Rat (make-rat (iabs (rat-num a)) (rat-den a)))
-
   ;; 1 / a; Err for zero.
   (def rat-inv ((a Rat)) -> (r/Result Rat str)
     (let ((n (rat-num a)) (d (rat-den a)))
       (cond ((= n 0) (r/Err "rational: ZeroDivisionError: inverse of zero"))
             ((< n 0) (r/Ok (make-rat (- 0 d) (- 0 n))))
             (t (r/Ok (make-rat d n))))))
-
   ;; n^k for k >= 0 by squaring.
   (def- ipow ((n int) (k int)) -> int
     (cond ((= k 0) 1) ((= k 1) n)
           (t (let* ((h (ipow n (/ k 2))) (sq (* h h))) (if (int-odd? k) (* sq n) sq)))))
-
   ;; |n| for an exact integer.
   (def iabs-int ((n int)) -> int (iabs n))
-
   ;; 10^k for 0 <= k (k bounded by the caller's limits).
   (def ipow10 ((k int)) -> int (dc/pow10 (ix k)))
-
   ;; The decimal digit count of n (sign ignored).
   (def rat-digits ((n int)) -> i64 (dc/ndigits (iabs n)))
-
   ;; The exact decimal digit count of |n| without rendering it: 330 digits are peeled per division, so the cost
   ;; is O(len(n)^2 / 330) word operations instead of the quadratic decimal conversion. Fixnums take one table probe.
   (def idigits ((n int)) -> i64
     (let ((x (iabs n))) (if (fixnump x) (dc/ndigits x) (idigits-loop x 0))))
-
   ;; Peels 10^330 until n fits the table search.
   (def- idigits-loop ((n int) (acc i64)) -> i64
     (if (< n (dc/pow10 330)) (fx+ acc (dc/ndigits n)) (idigits-loop (/ n (dc/pow10 330)) (fx+ acc 330))))
-
   ;; True when |n| has more than mx digits; stops peeling once mx is passed, so the cost is bounded by mx. A fixnum has at
   ;; most 19 digits, so any larger limit is met without counting them.
   (def idigits-over ((n int) (mx i64)) -> bool
     (if (and (fixnump n) (fx>= mx 19)) nil (digits-over-loop (iabs n) mx)))
-
   ;; Peels 10^330 while the budget lasts.
   (def- digits-over-loop ((n int) (mx i64)) -> bool
     (cond ((< n (dc/pow10 330)) (fx> (dc/ndigits n) mx)) ((fx< mx 330) t) (t (digits-over-loop (/ n (dc/pow10 330)) (fx- mx 330)))))
-
   ;; a^k for an integer k; Err for 0^negative or when the result would exceed the digit limit (pre-checked
   ;; from operand bit lengths before exponentiation and verified against max-digits).
   (def rat-pow ((lim RatLimits) (a Rat) (k int)) -> (r/Result Rat str)
@@ -307,11 +261,9 @@
              ((> k 0) (r/Ok (make-rat pn pd)))
              (t
               (r/Ok (if (< pn 0) (make-rat (- 0 pd) (- 0 pn)) (make-rat pd pn))))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Comparison and rounding
   ;; ---------------------------------------------------------------------------
-
   ;; Exact comparison: -1, 0 or 1 (fast-pathing 30-bit fixnum operands).
   (def rat-cmp ((a Rat) (b Rat)) -> i64
     (let ((na (rat-num a)) (da (rat-den a)) (nb (rat-num b)) (db (rat-den b)))
@@ -321,95 +273,70 @@
           (cond ((fx< l rr) -1) ((fx> l rr) 1) (t 0)))
         (let ((l (* na db)) (rr (* nb da)))
           (cond ((< l rr) -1) ((> l rr) 1) (t 0))))))
-
   ;; Equality (canonical forms make it structural).
   (def rat-eq ((a Rat) (b Rat)) -> bool (and (= (rat-num a) (rat-num b)) (= (rat-den a) (rat-den b))))
-
   ;; a < b.
   (def rat-lt ((a Rat) (b Rat)) -> bool (fx< (rat-cmp a b) 0))
-
   ;; The smaller of a and b.
   (def rat-min ((a Rat) (b Rat)) -> Rat (if (rat-lt b a) b a))
-
   ;; The larger of a and b.
   (def rat-max ((a Rat) (b Rat)) -> Rat (if (rat-lt a b) b a))
-
   ;; -1, 0 or 1.
   (def rat-sign ((a Rat)) -> i64
     (cond
       ((< (rat-num a) 0) -1)
       ((> (rat-num a) 0) 1)
       (t 0)))
-
   ;; True for zero.
   (def rat-zero-p ((a Rat)) -> bool (= (rat-num a) 0))
-
   ;; True for an integer.
   (def rat-is-int ((a Rat)) -> bool (= (rat-den a) 1))
-
   ;; floor(a).
   (def rat-floor ((a Rat)) -> int (/ (rat-num a) (rat-den a)))
-
   ;; ceil(a).
   (def rat-ceil ((a Rat)) -> int (- 0 (/ (- 0 (rat-num a)) (rat-den a))))
-
   ;; a truncated toward zero.
   (def rat-trunc ((a Rat)) -> int (if (< (rat-num a) 0) (rat-ceil a) (rat-floor a)))
-
   ;; round(a): nearest integer, ties to even (Python round(Fraction)).
   (def rat-round ((a Rat)) -> int
     (let* ((n (rat-num a)) (d (rat-den a)) (fl (/ n d)) (rem (- n (* fl d))) (twice (* 2 rem)))
       (cond ((< twice d) fl) ((> twice d) (+ fl 1)) ((not (int-odd? fl)) fl) (t (+ fl 1)))))
-
   ;; The sum of a list.
   (def rat-sum ((xs (list Rat))) -> Rat (sum-loop xs (rat-zero)))
-
   ;; Accumulates a sum.
   (def- sum-loop ((xs (list Rat)) (acc Rat)) -> Rat (if (null xs) acc (sum-loop (cdr xs) (rat-add acc (car xs)))))
-
   ;; The mediant (na + nb) / (da + db).
   (def rat-mediant ((a Rat) (b Rat)) -> Rat (canon (+ (rat-num a) (rat-num b)) (+ (rat-den a) (rat-den b))))
-
   ;; ---------------------------------------------------------------------------
   ;; Parsing and formatting
   ;; ---------------------------------------------------------------------------
-
   ;; True for an ASCII digit byte.
   (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
-
   ;; True for the whitespace bytes Python's \s matches in ASCII.
   (def- ws-p ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)) (and (fx>= b 28) (fx<= b 31))))
-
   ;; The end of the digit group run at i: \d+(_\d+)* ; returns i itself when no digit starts there.
   (def- scan-groups ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (digit-p (byte s i))) (scan-group-rest s (fx+ i 1) n) i))
-
   ;; Continues a digit-group run after a digit.
   (def- scan-group-rest ((s str) (i i64) (n i64)) -> i64
     (cond ((and (fx< i n) (digit-p (byte s i))) (scan-group-rest s (fx+ i 1) n))
           ((and (fx< (fx+ i 1) n) (fx= (byte s i) 95) (digit-p (byte s (fx+ i 1)))) (scan-group-rest s (fx+ i 2) n))
           (t i)))
-
   ;; The digits of s[i, j) without underscores.
   (def- digits-of ((s str) (i i64) (j i64) (sb !strbuf)) -> str
     (if (fx>= i j) (strbuf-to-str sb)
       (let ((b (byte s i))) (digits-of s (fx+ i 1) j (if (fx= b 95) sb (strbuf-push-byte! sb b))))))
-
   ;; Skips whitespace from i.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (ws-p (byte s i))) (skip-ws s (fx+ i 1) n) i))
-
   ;; The first significant digit in s[i, j), or j when the group is all zeros and underscores.
   (def- group-start ((s str) (i i64) (j i64)) -> i64
     (if (and (fx< i j) (or (fx= (byte s i) 48) (fx= (byte s i) 95))) (group-start s (fx+ i 1) j) i))
-
   ;; How many digits s[i, j) holds, counted on the text itself so no copy is allocated.
   (def- count-digits ((s str) (i i64) (j i64) (acc i64)) -> i64
     (if (fx>= i j) acc (count-digits s (fx+ i 1) j (if (digit-p (byte s i)) (fx+ acc 1) acc))))
-
   ;; The integer value of the digit groups s[i, j) (0 when empty), copying only from the first significant digit.
   (def- group-int ((s str) (i i64) (j i64)) -> int
     (let ((i2 (group-start s i j))) (if (fx= i2 j) 0 (int (digits-of s i2 j (strbuf-new (fx- j i2)))))))
-
   ;; num * 10^scale, for a scale the caller has already bounded by mx. Only scale = -mx can leave a
   ;; denominator past the limit, and it does so exactly when nothing cancels: a nonzero coefficient
   ;; divisible by neither 2 nor 5 keeps all mx + 1 digits of 10^mx, while 5e-64 reduces inside the limit.
@@ -421,7 +348,6 @@
       ((>= scale 0) (r/Ok (make-rat (* num (dc/pow10 (ix scale))) 1)))
       ((and (= scale (- 0 mx)) (= (igcd num 10) 1)) (r/Err "rational: limit: exponent too large"))
       (t (r/Ok (canon num (dc/pow10 (ix (- 0 scale))))))))
-
   ;; Parses Fraction's grammar: [sign] num [/ den] or [sign] num [. frac] [e exp], whitespace around.
   ;; The text itself may run to four times the digit limit plus 64 characters, which leaves room for two
   ;; full underscored components, their sign and separator, and ordinary spacing, while still bounding
@@ -435,7 +361,6 @@
           (if (not (or (fx> j i1) (and (fx< (fx+ i1 1) n0) (fx= (byte s i1) 46) (digit-p (byte s (fx+ i1 1))))))
             (r/Err "rational: ValueError: invalid literal")
             (parse-tail lim s n0 neg i1 j))))))
-
   ;; Parses what follows the numerator digits s[i1, j), enforcing max-digits per numerator/denominator before BigInt allocation.
   (def- parse-tail ((lim RatLimits) (s str) (n i64) (neg bool) (i1 i64) (j i64)) -> (r/Result Rat str)
     (let* ((k (skip-ws s j n)) (mx (ratlimits-max-digits lim)))
@@ -449,7 +374,6 @@
                  (if (= den 0) (r/Err "rational: ZeroDivisionError: zero denominator")
                    (r/Ok (canon (if neg (- 0 num) num) den)))))))
         (parse-decimal lim s n neg i1 j))))
-
   ;; Parses [. frac] [e exp] after the integer digits. The written coefficient, trailing zeros included,
   ;; and the decimal shift are each bounded by max-digits before reduction, so a value that would only fit
   ;; after cancellation past those bounds is refused. Zero is zero at any shift, but the text of an exponent
@@ -479,7 +403,6 @@
                          (num0 (if (fx= isig 0) frac-int (+ (* (group-int s i1 j) (dc/pow10 flen)) frac-int)))
                          (num (if neg (- 0 num0) num0)))
                     (scaled-rat num scale mx)))))))))
-
   ;; The number of significant digits in s[i, j): leading zeros and underscores are skipped.
   (def- sig-digits ((s str) (i i64) (j i64) (acc i64) (seen bool)) -> i64
     (if (fx>= i j) acc
@@ -487,11 +410,9 @@
         (cond ((and (fx>= b 49) (fx<= b 57)) (sig-digits s (fx+ i 1) j (fx+ acc 1) t))
               ((fx= b 48) (sig-digits s (fx+ i 1) j (if seen (fx+ acc 1) acc) seen))
               (t (sig-digits s (fx+ i 1) j acc seen))))))
-
   ;; Python str(Fraction): "n" for integers, else "n/d".
   (def rat-to-str ((a Rat)) -> str
     (if (= (rat-den a) 1) (str (rat-num a)) (cat (str (rat-num a)) "/" (str (rat-den a)))))
-
   ;; Python format(f, '.Nf'): rounded to places digits after the point, ties to even, sign kept on -0.
   (def rat-to-fixed ((lim RatLimits) (a Rat) (places i64)) -> (r/Result str str)
     (if (or (fx< places 0) (fx> places (ratlimits-max-digits lim))) (r/Err "rational: limit: places out of range")
@@ -502,34 +423,26 @@
                 (let* ((pad (if (fx<= (len digits) places) (cat (zeros (fx+ (fx- places (len digits)) 1)) digits) digits))
                        (k (fx- (len pad) places)))
                   (cat sign (sub pad 0 k) "." (sub pad k (len pad)))))))))
-
   ;; A string of k zeros, built in one buffer (constant stack, linear time).
   (def- zeros ((k i64)) -> str (zeros-loop k (strbuf-new (if (fx> k 0) k 0))))
-
   ;; Pushes k more zeros.
   (def- zeros-loop ((k i64) (sb !strbuf)) -> str (if (fx<= k 0) (strbuf-to-str sb) (zeros-loop (fx- k 1) (strbuf-push-byte! sb 48))))
-
   ;; ---------------------------------------------------------------------------
   ;; IEEE-754 conversion
   ;; ---------------------------------------------------------------------------
-
   ;; 2^k by squaring (one shift while it fits a fixnum).
   (def- pow2 ((k i64)) -> int
     (if (fx<= k 59) (fxshl 1 k) (let* ((h (pow2 (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* sq 2) sq))))
-
   ;; The bit length of n >= 0 (tail-recursive, O(1) stack on Wasm32 and native).
   (def- nbits ((n int)) -> i64
     (nbits-loop n 0))
-
   ;; Accumulates 60-bit chunks of n >= 0 and finishes the fixnum head via CLZ (matches base speed on huge BigInts).
   (def- nbits-loop ((n int) (acc i64)) -> i64
     (if (fixnump n)
       (let ((x (ix n))) (if (fx= x 0) acc (fx+ acc (fx- 64 (i64-clz x)))))
       (nbits-loop (/ n 1152921504606846976) (fx+ acc 60))))
-
   ;; Narrows a masked u64 below 2^60 to i64 without boxing.
   (defmacro u64->fx (v) `(let ((x# ,v)) (if (fixnump x#) x# 0)))
-
   ;; The exact value of a finite f64 (Python Fraction(float)); Err for infinities and NaN. The significand is reduced to
   ;; an odd integer first, so num and den are coprime without a gcd.
   (def rat-from-f64 ((x f64)) -> (r/Result Rat str)
@@ -544,23 +457,19 @@
                 (tz (i64-ctz m0)) (m (fxshr m0 tz)) (sm (if (f64< x 0.0) (fx- 0 m) m))
                 (e (fx+ (if (fx= be 0) -1074 (fx- be 1075)) tz)))
            (r/Ok (if (fx>= e 0) (make-rat (* sm (pow2 e)) 1) (make-rat sm (pow2 (fx- 0 e)))))))))
-
   ;; x * 2^k for an f64 holding an integer below 2^54, applied in steps that stay exact.
   (def- ldexp ((x f64) (k i64)) -> f64
     (cond ((fx> k 600) (ldexp (f64* x (pow2-f 600)) (fx- k 600)))
           ((fx< k -600) (ldexp (f64* x (f64/ 1.0 (pow2-f 600))) (fx+ k 600)))
           ((fx>= k 0) (f64* x (pow2-f k)))
           (t (f64* x (f64/ 1.0 (pow2-f (fx- 0 k)))))))
-
   ;; Exact 2^k in f64 by squaring for 0 <= k <= 600 (every intermediate is an exact IEEE-754 power of two).
   (def- pow2-f-loop ((k i64) (base f64) (acc f64)) -> f64
     (cond ((fx= k 0) acc)
           ((fx= (fxand k 1) 1) (pow2-f-loop (fxshr k 1) (f64* base base) (f64* acc base)))
           (t (pow2-f-loop (fxshr k 1) (f64* base base) acc))))
-
   ;; 2^k as an exact f64 for 0 <= k <= 600 (zero BigInt allocation, zero rt_b_f64).
   (def- pow2-f ((k i64)) -> f64 (pow2-f-loop k 2.0 1.0))
-
   ;; The correctly rounded f64 of n/d for n, d > 0 (ties to even, subnormals included); Err on overflow.
   (def- quot-f64 ((n int) (d int)) -> (r/Result f64 str)
     (let* ((ex0 (fx- (nbits n) (nbits d)))
@@ -574,7 +483,6 @@
         ((fx< prec 0) (r/Ok 0.0))
         ((fx> (fx+ ex (if (= q2 (pow2 (if (fx> prec 0) prec 0))) 1 0)) 1023) (r/Err "rational: OverflowError: too large for an f64"))
         (t (r/Ok (ldexp (f64 (ix q2)) (fx- 0 sh)))))))
-
   ;; The correctly rounded f64 nearest a (Python float(Fraction)); Err when it overflows. Values certainly beyond
   ;; the f64 range (by digit counts, before any power of two is built) overflow or flush to a signed zero, and a
   ;; negative value that underflows keeps its sign (-0.0), as in Python. When both parts are exact f64 integers one
@@ -587,16 +495,13 @@
           (cond ((fx> dd 310) (r/Err "rational: OverflowError: too large for an f64"))
                 ((fx< dd -326) (r/Ok (if neg (f64* -1.0 0.0) 0.0)))
                 (t (match (quot-f64 an d) ((r/Ok v) (r/Ok (if neg (f64* -1.0 v) v))) ((r/Err e) (r/Err e)))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Decimal interop
   ;; ---------------------------------------------------------------------------
-
   ;; a rounded to ctx as a decimal (num / den with one rounding); Err past the decimal limits.
   (def rat-to-dec ((ctx dc/DecCtx) (a Rat)) -> (r/Result dc/Dec str)
     (ok-let ((n (dc/dec-from-int ctx (rat-num a))) (d (dc/dec-from-int ctx (rat-den a))))
       (dc/dec-div ctx n d)))
-
   ;; The exact rational value of a decimal. The coefficient and the exponent are each bounded by the digit
   ;; limit before reduction, matching rat-from-str, and zero is zero at any exponent.
   (def rat-from-dec ((lim RatLimits) (d dc/Dec)) -> (r/Result Rat str)
@@ -608,11 +513,9 @@
         ((> (iabs e) mx) (r/Err "rational: limit: exponent too large"))
         ((and (> e 0) (> (+ nd e) mx)) (r/Err "rational: limit: exponent too large"))
         (t (scaled-rat sc e mx)))))
-
   ;; ---------------------------------------------------------------------------
   ;; Continued fractions and best rational approximation
   ;; ---------------------------------------------------------------------------
-
   ;; Exact Interval-Lehmer continued-fraction accelerator for rat-limit-denom: certifies quotients in pure fixnums.
   ;; Encodes done=true by negating q1 as (-1 - q1) so return count stays within the 8-value limit.
   (def- ld-lehmer-go ((xlo i64) (xhi i64) (ylo i64) (yhi i64) (p0 i64) (q0 i64) (p1 i64) (q1 i64)
@@ -631,13 +534,11 @@
                 (if (or (fx< nylo 0) (fx> (fxabs nu10) 268435456) (fx> (fxabs nu11) 268435456) (fx> (fxabs p2) 268435456))
                   (values p0 q0 p1 q1 u00 u01 u10 u11)
                   (ld-lehmer-go ylo yhi nylo nyhi p1 q1 p2 q2 u10 u11 nu10 nu11 maxd)))))))))
-
   ;; Single exact Euclid continued-fraction step for ld-loop (avoids duplicating BigInt arithmetic across fallback arms).
   (def- ld-step ((p0 int) (q0 int) (p1 int) (q1 int) (n int) (d int) (maxd int)) -> (vec int)
     (let* ((a (/ n d)) (q2 (+ q0 (* a q1))))
       (if (> q2 maxd) (vec p0 q0 p1 q1 d)
         (ld-loop p1 q1 (+ p0 (* a p1)) q2 d (- n (* a d)) maxd))))
-
   ;; The continued fraction loop of Fraction.limit_denominator: O(1) < 2^300 guard gates bounded Interval-Lehmer so
   ;; >= 300-bit inputs stay pure O(n) Euclid with zero shift overhead while 60..300-bit inputs stay accelerated.
   (def- ld-loop ((p0 int) (q0 int) (p1 int) (q1 int) (n int) (d int) (maxd int)) -> (vec int)
@@ -658,7 +559,6 @@
               ((and (fx= u10 0) (fx= u11 1)) (ld-step p0 q0 p1 q1 n d maxd))
               (t (ld-loop rp0 rq0 rp1 rq1 (+ (* u00 n) (* u01 d)) (+ (* u10 n) (* u11 d)) maxd)))))
         (ld-step p0 q0 p1 q1 n d maxd))))
-
   ;; Python Fraction.limit_denominator: the closest rational with denominator at most maxd (ties favour the
   ;; smaller denominator); Err when maxd < 1.
   (def rat-limit-denom ((a Rat) (maxd int)) -> (r/Result Rat str)
@@ -670,34 +570,27 @@
                 (k (/ (- maxd q0) q1)))
            (if (<= (* (* 2 d) (+ q0 (* k q1))) (rat-den a)) (r/Ok (make-rat p1 q1))
              (r/Ok (make-rat (+ p0 (* k p1)) (+ q0 (* k q1)))))))))
-
   ;; The simple continued fraction [a0; a1, a2, ...] of a (a0 = floor(a), later terms positive).
   (def rat-cf ((a Rat)) -> (list int) (cf-loop (rat-num a) (rat-den a) nil))
-
   ;; Euclid's quotients of n/d.
   (def- cf-loop ((n int) (d int) (acc (list int))) -> (list int)
     (if (= d 0) (reverse acc)
       (let ((q (/ n d))) (cf-loop d (- n (* q d)) (cons q acc)))))
-
   ;; True when some term after the head is zero. Such a term isn't a simple continued fraction, and the
   ;; fold alone wouldn't always notice: [1, 0, 1] folds to a perfectly ordinary 2.
   (def- cf-zero-tail? ((ts (list int))) -> bool
     (and (not (null ts)) (or (= (car ts) 0) (cf-zero-tail? (cdr ts)))))
-
   ;; The rational value of a finite continued fraction (Err for an empty list or a zero inner term).
   (def rat-from-cf ((terms (list int))) -> (r/Result Rat str)
     (cond ((null terms) (r/Err "rational: ValueError: empty continued fraction"))
           ((cf-zero-tail? (cdr terms)) (r/Err "rational: ValueError: zero inner term in continued fraction"))
           (t (let ((rev (reverse terms))) (from-cf-loop (cdr rev) (make-rat (car rev) 1))))))
-
   ;; Folds a reversed term list: x <- t + 1/x.
   (def- from-cf-loop ((ts (list int)) (x Rat)) -> (r/Result Rat str)
     (if (null ts) (r/Ok x)
       (ok-let ((inv (rat-inv x))) (from-cf-loop (cdr ts) (rat-add (rat-from-int (car ts)) inv)))))
-
   ;; The convergents p_k/q_k of a's continued fraction.
   (def rat-convergents ((a Rat)) -> (list Rat) (conv-loop (rat-cf a) 1 0 0 1 nil))
-
   ;; p_k = a_k p_{k-1} + p_{k-2}, q_k likewise.
   (def- conv-loop ((ts (list int)) (p1 int) (q1 int) (p2 int) (q2 int) (acc (list Rat))) -> (list Rat)
     (if (null ts) (reverse acc)

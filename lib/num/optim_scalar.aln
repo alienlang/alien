@@ -3,24 +3,19 @@
   (import result :as res)
   (import stats.num :as n)
   (export brent-root brent-min)
-
   ;; Grows an absolute tolerance by a few ulps to avoid a stationary bracket.
   (def- xtol ((x f64) (tol f64)) -> f64
     (f64+ tol (f64* 8.881784197001252e-16 (n/abs x))))
-
   ;; Overflow-safe convex combination a*(1-t)+b*t for finite a,b and t in [0,1] (no (b-a) overflow).
   (def- lerp-safe ((a f64) (b f64) (t f64)) -> f64
     (f64+ (f64* a (f64- 1.0 t)) (f64* b t)))
-
   ;; Validates a finite, ordered bracket and work budget (width itself may overflow to +Inf).
   (def- valid-bracket? ((a f64) (b f64) (tol f64) (steps i64)) -> bool
     (and (n/finite? a) (n/finite? b) (f64< a b)
       (n/finite? tol) (f64> tol 0.0) (fx> steps 0)))
-
   ;; Tests opposite signs without a multiplication that could overflow or underflow.
   (def- opposite? ((a f64) (b f64)) -> bool
     (not (eq (f64< a 0.0) (f64< b 0.0))))
-
   ;; Uses inverse quadratic interpolation when all three ordinates differ, otherwise secant.
   (def- root-proposal ((a f64) (fa f64) (b f64) (fb f64) (c f64) (fc f64)) -> f64
     (if (or (f64= fa fc) (f64= fb fc))
@@ -29,7 +24,6 @@
             (v (f64* (f64/ fa (f64- fb fa)) (f64/ fc (f64- fb fc))))
             (w (f64* (f64/ fa (f64- fc fa)) (f64/ fb (f64- fc fb)))))
         (f64+ (f64+ (f64* a u) (f64* b v)) (f64* c w)))))
-
   ;; Maintains opposite endpoint signs and the best (smallest residual) endpoint in b.
   (def- root-loop ((f (fn (f64) f64)) (a f64) (fa f64) (b f64) (fb f64) (c f64) (fc f64)
                     (d f64) (bisected bool) (tol f64) (steps i64)) -> (res/Result f64 str)
@@ -51,7 +45,6 @@
                     (if (f64< (n/abs fx) (n/abs fs))
                       (root-loop f s fs x fx b fb c (not interp) tol (fx- steps 1))
                       (root-loop f x fx s fs b fb c (not interp) tol (fx- steps 1)))))))))))
-
   ;; Finds a root in a sign-changing bracket, accepting an exact root at either endpoint.
   (def brent-root ((f (fn (f64) f64)) (a f64) (b f64) (tol f64) (steps i64)) -> (res/Result f64 str)
     (if (not (valid-bracket? a b tol steps)) (res/Err "brent-root: invalid bracket or tolerance")
@@ -62,13 +55,11 @@
           ((not (opposite? fa fb)) (res/Err "brent-root: endpoints have the same sign"))
           ((f64< (n/abs fa) (n/abs fb)) (root-loop f b fb a fa b fb b t tol steps))
           (t (root-loop f a fa b fb a fa a t tol steps))))))
-
   ;; Finds the minimum of the parabola through the last three distinct observations.
   (def- parabolic ((x f64) (fx f64) (w f64) (fw f64) (v f64) (fv f64)) -> f64
     (let* ((dxw (f64- x w)) (dxv (f64- x v))
            (r (f64* dxw (f64- fx fv))) (q (f64* dxv (f64- fx fw))))
       (f64/ (f64- (f64* dxw r) (f64* dxv q)) (f64* 2.0 (f64- q r)))))
-
   ;; Retains the current minimum and two historical points, with golden fallback.
   (def- min-loop ((f (fn (f64) f64)) (a f64) (b f64) (x f64) (fx f64)
                    (w f64) (fw f64) (v f64) (fv f64) (last f64) (d f64) (tol f64) (steps i64)) -> (res/Result f64 str)
@@ -98,7 +89,6 @@
                       ((or (not (f64> fy fw)) (f64= w x)) (min-loop f lo hi x fx y fy w fw prev delta tol next))
                       ((or (not (f64> fy fv)) (f64= v x) (f64= v w)) (min-loop f lo hi x fx w fw y fy prev delta tol next))
                       (t (min-loop f lo hi x fx w fw v fv prev delta tol next)))))))))))
-
   ;; Minimizes a finite unimodal objective over [a,b], with endpoints included in the result.
   (def brent-min ((f (fn (f64) f64)) (a f64) (b f64) (tol f64) (steps i64)) -> (res/Result f64 str)
     (if (not (valid-bracket? a b tol steps)) (res/Err "brent-min: invalid bracket or tolerance")
