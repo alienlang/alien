@@ -2137,11 +2137,6 @@
         (list alien "--jit-aln" flat "--sandbox" "--max-steps" "20000" "--run" "refuse") nil "\"snappy: invalid copy offset or length\"" built)
       built)))
 
-;; Checks one real file's round trips and level 6 compression ratio through an entry of tests/stdlib/codec/compression/deflate_test.aln.
-(def run-deflate-ratio (repo-dir alien label fn path tally) (!io !exec !fs-ro !try)
-  (run-modes-call repo-dir alien (cat "deflate " label " " path) "tests/stdlib/codec/compression/deflate_test.aln"
-    (list "--strict-types" "--caps" "none") fn (list "--file-arg" path) "ALL_TESTS_PASSED" (list 'o2 'o1gc) tally))
-
 ;; Runs each ALIEN_MAX_HEAP=50000000 --gc-stats OOM gate (fn max-live max-alloc max-ms [live-key]) on prebuilt bin;
 ;; live-key defaults to PEAK_LIVE= (last-GC survivors, may be 0), and a TRUE_PEAK_LIVE= case must print it above 0.
 (def- run-deflate-oom-list (repo-dir bin cases tally) (!io !exec)
@@ -2175,13 +2170,9 @@
       (run-deflate-oom-list repo-dir bin (cdr cases)
         (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
 
-;; Builds tests/stdlib/codec/compression/deflate_test.aln once at -O2 and runs all 18 bounded-heap OOM regression gates under ALIEN_MAX_HEAP=50000000.
+;; Runs, on the -O2 binary of tests/stdlib/codec/compression/deflate_test.aln from the ratio rows, all 18 bounded-heap OOM regression gates under ALIEN_MAX_HEAP=50000000.
 (def- run-deflate-oom (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
-  (let* ((bin (sh/path-join tmp-dir "deflate_oom_bin"))
-         (t1 (run-marker-check repo-dir "deflate build ALIEN_MAX_HEAP=50000000 OOM gate binary -O2"
-               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/codec/compression/deflate_test.aln"
-                     "--bin" bin)
-               nil nil tally)))
+  (let ((bin (shared-o2-bin tmp-dir "deflate_test.aln")))
     (if (sh/file-p bin)
       (run-deflate-oom-list repo-dir bin
         (list (list "oom-zm-t6-r6" 12000000 40000000 0)
@@ -2202,8 +2193,8 @@
               (list "oom-stored-tail-bad-m1-crc-fl" 26000000 34000000 0)
               (list "oom-neon-l1-trunc" 4000000 24000000 0)
               (list "oom-gz-hinted-members" 40000000 125000000 0))
-        t1)
-      t1)))
+        tally)
+      (fail-unbuilt (list "deflate ALIEN_MAX_HEAP=50000000 OOM gates") "-O2" tally))))
 
 ;; Runs each (id label marker) case against a compiled wasm32-wasip1 1024p module in fresh Node WASI instances.
 (def- run-deflate-wasm32-cases (repo-dir node runner wasm mode-label cases tally) (!io !exec)
@@ -2352,6 +2343,22 @@
           (if (sh/file-p bin)
             (run-marker-check repo-dir run-desc (list qemu bin "--call" call-fn) nil marker t1)
             t1))))))
+
+;; Runs entry fn of the AArch64 binary <name>_a64, which a row before this one in its section built into tmp-dir, under
+;; qemu-aarch64 when available. A missing binary is a counted FAIL, because then that row failed or is gone.
+(def- run-a64-built ((repo-dir str) (alien str) (tmp-dir str) (fast-skip bool) (name str) (fn str) (marker str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (and fast-skip (pkg-fast-p))
+    tally
+    (let ((qemu (sh/find-qemu-aarch64)) (bin (sh/path-join tmp-dir (cat name "_a64"))) (desc (cat name " aarch64 -O2"))
+          (label (cat name " aarch64 -O2 (qemu-aarch64)" (if (equal fn "main") "" (cat " " fn)))))
+      (cond ((null qemu) (progn (print (cat "[SKIP] " desc ": qemu-aarch64 not found")) tally))
+            ((sh/file-p bin) (run-marker-check repo-dir label (list qemu bin "--call" fn) nil marker tally))
+            (t (fail-unbuilt (list label) "-O2" tally))))))
+
+;; The -O2 binary of file that a run-shared-rows row before this one in its section left in tmp-dir. Whoever uses it must
+;; count a FAIL when it is missing. Its flags are those of that row, --strict-types --caps none in all uses here.
+(def- shared-o2-bin ((tmp-dir str) (file str)) -> str (sh/path-join tmp-dir (cat (sh/basename file) "-O2")))
 
 ;; Verify that `file` passes `-O2 --check-only --strict-types --caps none --fail-on-opt-fallback` (plus optional `extra` flags).
 (def- run-opt-fallback-check ((repo-dir str) (alien str) (desc str) (file str) (extra (list str))
@@ -4419,14 +4426,11 @@
       (list compiler "--jit-aln" src "--call" "main") nil "MODEXP_FUEL_OK" tally)))
 
 ;; Verifies tar-pow2-cap 1024-slot initial dup-table avoids mid-unpack tar-ht-grow on 300x16 KiB (~5.07 MiB) archives:
-;; 10 unpacks allocate 49,764,720 B with 1024 slots vs 49,806,080 B (+41,360 B) if capped at 512 slots.
+;; 10 unpacks allocate 49,764,720 B with 1024 slots vs 49,806,080 B (+41,360 B) if capped at 512 slots. Runs on the -O2
+;; binary that the archive row (run-modes-o2opt) left in tmp-dir.
 (def- run-archive-ht1024-alloc-gate ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((bin (sh/path-join tmp-dir "archive_ht1024"))
-         (t1 (run-marker-check repo-dir "archive tar 1024-slot dup-table probe build -O2"
-               (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
-                     "--file" "tests/stdlib/codec/archive_test.aln" "--bin" bin)
-               nil nil tally)))
-    (if (not (sh/file-p bin)) t1
+  (let ((bin (sh/path-join tmp-dir "archive_test.aln_o2opt")) (t1 tally))
+    (if (not (sh/file-p bin)) (fail-unbuilt (list "archive tar 1024-slot dup-table no-rehash ALLOC_BYTES") "-O2" tally)
       (let* ((r1 (sh/exec-in-dir repo-dir nil (list bin "--gc-stats" "--call" "tar-ht-1024-probe-1") ""))
              (r11 (sh/exec-in-dir repo-dir nil (list bin "--gc-stats" "--call" "tar-ht-1024-probe-11") ""))
              (o1 (cat (at r1 1) (at r1 2))) (o11 (cat (at r11 1) (at r11 2)))
@@ -8809,20 +8813,16 @@
                 (list qemu bin "--call" "main") nil "XLSX_ORACLE_OK" t3)
               t3)))))))
 
-;; Runs real-assets on docs/assets/charts/bench-steady-state.svg and DejaVuSans.ttf when the system font exists ([SKIP] otherwise).
+;; Runs real-assets on docs/assets/charts/bench-steady-state.svg and DejaVuSans.ttf with the -O2 binary of the raster row
+;; when the system font exists ([SKIP] otherwise).
 (def- run-raster-real-assets ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((font "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"))
-    (if (not (sh/file-p font))
-      (progn (print (cat "[SKIP] raster real-assets: " (cat font " not found"))) tally)
-      (let* ((bin (sh/path-join tmp-dir "raster_real_o2"))
-             (t1 (run-marker-check repo-dir "raster real-assets build -O2"
-                   (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
-                         "--file" "tests/stdlib/media/raster_test.aln" "--bin" bin) nil nil tally)))
-        (if (sh/file-p bin)
-          (run-marker-check repo-dir "raster real-assets bench-steady-state.svg + DejaVuSans.ttf -> PNG"
-            (list bin "--call" "real-assets" "--file-arg" "docs/assets/charts/bench-steady-state.svg" "--file-arg" font)
-            nil "ALL_TESTS_PASSED" t1)
-          t1)))))
+  (let ((font "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf") (bin (shared-o2-bin tmp-dir "raster_test.aln"))
+        (desc "raster real-assets bench-steady-state.svg + DejaVuSans.ttf -> PNG"))
+    (cond ((not (sh/file-p font)) (progn (print (cat "[SKIP] raster real-assets: " (cat font " not found"))) tally))
+          ((not (sh/file-p bin)) (fail-unbuilt (list desc) "-O2" tally))
+          (t (run-marker-check repo-dir desc
+               (list bin "--call" "real-assets" "--file-arg" "docs/assets/charts/bench-steady-state.svg" "--file-arg" font)
+               nil "ALL_TESTS_PASSED" tally)))))
 
 ;; Runs bidirectional ttf_checked (flags=31) + lib/graphics_mods/ttf.aln interop on DejaVuSans.ttf ([SKIP] if absent).
 (def- run-ttf-checked-real-font ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -8980,8 +8980,9 @@
       (run-modes repo-dir alien "hpack shadow bytes-u16-at fn" f3 nil "\"www-authenticate\"" ms)
       (run-modes repo-dir alien "hpack shadow bytes-u16-at macro" f4 nil "\"www-authenticate\"" ms))))
 
-;; Checks all 14 hot text.rope and store.crdt_rga kernels for 0 opt fallbacks on both x86-64 and AArch64.
-(def- run-ropecrdt-hot-kernels ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+;; Checks all 14 hot text.rope and store.crdt_rga kernels for 0 opt fallbacks on both x86-64 and AArch64. The AArch64
+;; binary stays in tmp-dir as rope_crdt_a64 for run-a64-built.
+(def- run-ropecrdt-hot-kernels ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let ((fns "text.rope/c2b,text.rope/c2b-leaf,text.rope/ins-leaf,text.rope/del-leaf,text.rope/char-off,text.rope/char-off-back,text.rope/line-in-leaf,store.crdt_rga/batch-loop-2rep,store.crdt_rga/scatter-2rep,store.crdt_rga/splice-c8-pk-in,store.crdt_rga/vis-pos,store.crdt_rga/integrate-ins-local,store.crdt_rga/del-direct-12,store.crdt_rga/scan-tag-c8-fast"))
     (->> tally
       (run-marker-check repo-dir "ropecrdt hot kernels x86-64 -O2 --fail-on-opt-fallback"
@@ -8989,7 +8990,7 @@
               "--file" "tests/stdlib/text/rope_crdt_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" fns)
         nil "0 fallback(s)")
       (run-marker-check repo-dir "ropecrdt hot kernels aarch64 -O2 --fail-on-opt-fallback"
-        (list alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+        (list alien "-O2" "--target" "aarch64-linux" "--bin" (sh/path-join tmp-dir "rope_crdt_a64") "--strict-types" "--caps" "none" "--lib-dir" "lib"
               "--file" "tests/stdlib/text/rope_crdt_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" fns)
         nil "0 fallback(s)"))))
 ;; Builds the HTTP/2 and WebSocket hostile suite for aarch64-linux -O2 and runs its crafted attacks, oracles and 5,000
@@ -9177,26 +9178,23 @@
               (vec "(65 3 128 32768 t)" t 16 18) (vec "(65 32768 128 32768 t)" nil 16 32768)) gather-p profiled)
       profiled)))
 
-;; Builds tests/stdlib/media/vision_regress_test.aln at -O2 and bounds crash + peak RSS on large column-tiled Harris
+;; Runs the -O2 binary of the vision_regress row and bounds crash + peak RSS on large column-tiled Harris
 ;; workloads, and the allocation of radius-0 filters.
 (def- vision-harris-mem ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((b (sh/path-join tmp-dir "vision_harris_mem")) (tm (sh/find-gnu-time))
-         (built (run-marker-check repo-dir "vision_regress Harris tiling build -O2"
-                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
-                    "--file" "tests/stdlib/media/vision_regress_test.aln" "--bin" b) nil nil tally))
+  (let* ((b (shared-o2-bin tmp-dir "vision_regress_test.aln")) (tm (sh/find-gnu-time))
          (cmd (if tm (list tm "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" b) (list b)))
          (b2m (vec 33554432 268435456 (if tm 57344 0) 30))
          (bresp (vec 33554432 536870912 (if tm 102400 0) 30))
          (b33m (vec 67108864 2147483648 (if tm 169984 0) 60)))
     (if tm nil (print "[SKIP] vision Harris tiling RSS: GNU time not found"))
     (if (sh/file-p b)
-      (->> built
+      (->> tally
         (vision-par-workers-parity repo-dir b)
         (run-peak-live-case cmd "vision_regress radius 0 filters copy at most once -O2" "check-radius-zero-mem" "RADIUS_ZERO_MEM_OK" (vec 8388608 30000000 0 30))
         (run-peak-live-case cmd "vision_regress Harris 2M threshold tiling RSS -O2" "check-harris-2m-mem" "HARRIS_2M_MEM_OK" b2m)
         (run-peak-live-case cmd "vision_regress Harris 8.37M response tiling RSS -O2" "check-harris-resp-mem" "HARRIS_RESP_MEM_OK" bresp)
         (run-peak-live-case cmd "vision_regress Harris 33.59M ring crash+RSS -O2" "check-harris-33m" "HARRIS_33M_OK" b33m))
-      built)))
+      (fail-unbuilt (list "vision_regress Harris tiling and radius 0") "-O2" tally))))
 
 ;; Builds file for aarch64-linux -O2 (--strict-types, --caps caps) and requires marker from entry point fn under
 ;; qemu-aarch64 ([SKIP] without qemu-aarch64).
@@ -9377,14 +9375,12 @@
     (run-marker-check repo-dir "graph analytics planted and Karate community oracles" (list bin "--call" "main-quality")
       nil "GRAPH_QUALITY_OK" (check-exec-result "graph analytics community oracle build" res nil nil tally))))
 
-;; Runs check-par-digest under ALIEN_POOL_MAX_WORKERS=1,4,8,16 and requires exact bit-identical SHA-256 across all 4 pools.
+;; Runs check-par-digest of the -O2 binary of the review row under ALIEN_POOL_MAX_WORKERS=1,4,8,16 and requires exact
+;; bit-identical SHA-256 across all 4 pools.
 (def- run-graph-par-workers-parity ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((bin (sh/path-join tmp-dir "graph-par-workers"))
-         (want "GRAPH_PAR_DIGEST=991fc2df32de0745b4908b8d5621a366cbe3f13fdcd80a812382fbe55e097e3d")
-         (built (run-marker-check repo-dir "graph_comm_review par-workers build -O2"
-                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
-                    "--file" "tests/stdlib/data/graph_comm_review_test.aln" "--bin" bin) nil nil tally)))
-    (if (not (sh/file-p bin)) built
+  (let ((bin (shared-o2-bin tmp-dir "graph_comm_review_test.aln")) (built tally)
+        (want "GRAPH_PAR_DIGEST=991fc2df32de0745b4908b8d5621a366cbe3f13fdcd80a812382fbe55e097e3d"))
+    (if (not (sh/file-p bin)) (fail-unbuilt (list "graph_comm_review T1==T4==T8==T16 bit-exact SHA-256 parity") "-O2" tally)
       (let* ((r1 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) (list bin "--call" "check-par-digest") ""))
              (r4 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "4")) (list bin "--call" "check-par-digest") ""))
              (r8 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "8")) (list bin "--call" "check-par-digest") ""))
@@ -9655,18 +9651,16 @@
     (r run-marker-check "jtools.jsonl_par aarch64 -O2 --opt-notes --fail-on-opt-fallback"
       (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
         "lib/jtools/jsonl_par.aln") nil nil)
-    (ra run-modes "data_par (csv/jsonl/json/jsonschema pmap-vec T1..T16) --caps none" "tests/stdlib/formats/json/data_par_test.aln"
-      ("--caps" "none") "ALL_TESTS_PASSED" all)
+    (rat run-shared-rows "data_par" "tests/stdlib/formats/json/data_par_test.aln" ("--caps" "none")
+      ((call "data_par (csv/jsonl/json/jsonschema pmap-vec T1..T16) --caps none" all "main" nil "ALL_TESTS_PASSED")))
     (rat run-a64-file t "[SKIP] data_par aarch64 -O2: qemu-aarch64 not found" "data_par_a64" "data_par build aarch64 -O2"
       ("-O2" "--target" "aarch64-linux" "--caps" "none") "tests/stdlib/formats/json/data_par_test.aln" "data_par aarch64 -O2 (qemu-aarch64)"
       "main" "ALL_TESTS_PASSED")
-    (r run-marker-check "data_par build -O2 for hostile/5M gates"
-      (alien "-O2" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/formats/json/data_par_test.aln" "--bin" (tmp "data_par_o2")) nil nil)
     (r run-line-check "data_par hostile 16 MiB floods & 1M {} / 1.5M empty under ALIEN_MAX_HEAP=50000000 (-O2)"
-      ((tmp "data_par_o2") "--call" "main-hostile")
+      ((tmp "data_par_test.aln-O2") "--call" "main-hostile")
       ((pair "ALIEN_MAX_HEAP" "50000000") (pair "ALIEN_POOL_MAX_WORKERS" "16")) "\"HOSTILE_PAR_OK\"")
     (r run-line-check "data_par >5M lines unlimited parse-lines-par & 5.1M-cell CSV flat order (-O2)"
-      ((tmp "data_par_o2") "--call" "main-large")
+      ((tmp "data_par_test.aln-O2") "--call" "main-large")
       ((pair "ALIEN_POOL_MAX_WORKERS" "16")) "\"LARGE_PAR_OK\"")
     (rat run-a64-file t "[SKIP] jsonl_fastpath aarch64 -O2: qemu-aarch64 not found" "jsonl_fastpath_a64" "jsonl_fastpath build aarch64 -O2"
       ("-O2" "--target" "aarch64-linux" "--caps" "io") "tests/stdlib/formats/json/jsonl_fastpath_test.aln" "jsonl_fastpath aarch64 -O2 (qemu-aarch64)"
@@ -9910,9 +9904,14 @@
         (alien "-O2" "--lib-dir" "lib" "--file" "bench/media/w4_deflate_bench.aln" "--bin" (tmp "w4_prod_drv")) nil nil)
       (r run-marker-check "deflate production-extracted rev15 (65,535 pairs) & builder-request hints"
         ((tmp "w4_prod_drv") "--check-prod" (tmp "w4_prod") alien) nil "W4_DEFLATE_PROD_OK rev15=65535 hints=7")
-      (ra run-deflate-ratio "ratio >= 3x (Alien source)" "ratio-file" "lib/compressors_mods/deflate.aln")
-      (ra run-deflate-ratio "ratio >= 3x (JSON)" "ratio-file" "bench/ml/results/cpu/results.json")
-      (ra run-deflate-ratio "ratio >= 2.5x (English prose)" "ratio-prose" "docs/language-guide.md")
+      ;; Round trips and level 6 compression ratios of real files. The -O2 binary also serves run-deflate-oom.
+      (rat run-shared-rows "deflate ratios" "tests/stdlib/codec/compression/deflate_test.aln" strict
+        ((call "deflate ratio >= 3x (Alien source) lib/compressors_mods/deflate.aln" (o2 o1gc) "ratio-file"
+           ("--file-arg" "lib/compressors_mods/deflate.aln") "ALL_TESTS_PASSED")
+          (call "deflate ratio >= 3x (JSON) bench/ml/results/cpu/results.json" (o2 o1gc) "ratio-file"
+            ("--file-arg" "bench/ml/results/cpu/results.json") "ALL_TESTS_PASSED")
+          (call "deflate ratio >= 2.5x (English prose) docs/language-guide.md" (o2 o1gc) "ratio-prose"
+            ("--file-arg" "docs/language-guide.md") "ALL_TESTS_PASSED")))
       (rat run-a64-file nil "[SKIP] deflate --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found" "deflate_a64"
         "deflate build aarch64-linux -O2" ("-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux") "tests/stdlib/codec/compression/deflate_test.aln"
         "deflate --strict-types --caps none aarch64-linux -O2 (qemu)" "main" "ALL_TESTS_PASSED")
@@ -9924,7 +9923,7 @@
         ((call "compression_r54 frame/member joins --strict-types --caps none" all "main" nil "COMPRESSION_R54_OK ALL_TESTS_PASSED")
           (peak "compression_r54 tiny gzip members" all ("gzip-many") "COMPRESSION_R54_OK" (mem 25165824 3200000000 0))))
       (rat run-pure-a64 "compression_r54" "tests/stdlib/codec/compression/compression_r54_regress_test.aln")
-      (rat run-a64-cases "compression_r54_gzip" "tests/stdlib/codec/compression/compression_r54_regress_test.aln" ("gzip-many") "COMPRESSION_R54_OK")
+      (rat run-a64-built t "compression_r54" "gzip-many" "COMPRESSION_R54_OK")
       (rat run-deflate-oom) (rat run-deflate-wasm32-1024p) (rat run-named-checked-codec "gzip_checked")))
     (only "gzip_checked" '((rat run-named-checked-codec "gzip_checked")))))
 
@@ -9961,18 +9960,16 @@
     (sec "archive" '((rat run-pdf-compiles ("compress.archive" "compress.tar_num"))
 
       (r run-marker-check "archive tar hot kernels aarch64 -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+        (alien "-O2" "--target" "aarch64-linux" "--bin" (tmp "archive_a64") "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/codec/archive_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "compress.archive/tar-pack,compress.archive/tar-unpack,compress.archive/tar-measure,compress.archive/tar-write-loop,compress.archive/tar-emit-entry!,compress.archive/tar-push-file-hdr!,compress.archive/tar-decode-loop,compress.archive/sum-u8-512,compress.archive/sum-u8-name32,compress.archive/tar-chksum-fast?,compress.archive/tar-oct12-fast,compress.archive/path-ascii-fast?,compress.archive/path-ascii-safe?,compress.archive/tar-ht-probe,compress.archive/tar-pow2-cap,compress.archive/tar-scan-name-loop,compress.archive/tar-scan-fast-name,compress.archive/tar-hash-str,compress.archive/tar-hash-loop,compress.archive/tar-hash-long")
         nil "0 fallback(s)")
-      (rat run-archive-ht1024-alloc-gate)
       (rat run-modes-o2opt "archive --strict-types --caps none" "tests/stdlib/codec/archive_test.aln" strict
         ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "compress.archive/tar-pack,compress.archive/tar-unpack,compress.archive/tar-measure,compress.archive/tar-write-loop,compress.archive/tar-emit-entry!,compress.archive/tar-push-file-hdr!,compress.archive/tar-decode-loop,compress.archive/sum-u8-512,compress.archive/sum-u8-name32,compress.archive/tar-chksum-fast?,compress.archive/tar-oct12-fast,compress.archive/path-ascii-fast?,compress.archive/path-ascii-safe?,compress.archive/tar-ht-probe,compress.archive/tar-pow2-cap,compress.archive/tar-scan-name-loop,compress.archive/tar-scan-fast-name,compress.archive/tar-hash-str,compress.archive/tar-hash-loop,compress.archive/tar-hash-long")
         "ALL_TESTS_PASSED")
+      (rat run-archive-ht1024-alloc-gate)
       (ra run-modes "archive_tar_opt --strict-types --caps none" "tests/stdlib/codec/archive_tar_opt_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-a64-file nil "[SKIP] archive aarch64 -O2: qemu-aarch64 not found" "archive_a64" "archive build aarch64 -O2"
-        ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/codec/archive_test.aln" "archive aarch64 -O2 (qemu-aarch64)"
-        "main" "ALL_TESTS_PASSED")
+      (rat run-a64-built nil "archive" "main" "ALL_TESTS_PASSED")
       (rat run-a64-file nil "[SKIP] archive_tar_opt aarch64 -O2: qemu-aarch64 not found" "archive_tar_opt_a64" "archive_tar_opt build aarch64 -O2"
         ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/codec/archive_tar_opt_test.aln"
         "archive_tar_opt aarch64 -O2 (qemu-aarch64)" "main" "ALL_TESTS_PASSED")
@@ -10162,7 +10159,8 @@
         "GRAPH_ANALYTICS_OK sha256=32aa87ed785b220dcf36048824c033cb28bd8684b0e5ea28e206def0df1baaf1" all)
       (rat run-pure-a64-marker "graph_analytics" "tests/stdlib/data/graph_comm_test.aln"
         "GRAPH_ANALYTICS_OK sha256=32aa87ed785b220dcf36048824c033cb28bd8684b0e5ea28e206def0df1baaf1")
-      (ra run-modes "graph analytics review regressions" "tests/stdlib/data/graph_comm_review_test.aln" strict "GRAPH_REVIEW_OK" all)
+      (rat run-shared-rows "graph analytics review" "tests/stdlib/data/graph_comm_review_test.aln" strict
+        ((call "graph analytics review regressions" all "main" nil "GRAPH_REVIEW_OK")))
       (rat run-pure-a64-marker "graph_review" "tests/stdlib/data/graph_comm_review_test.aln" "GRAPH_REVIEW_OK")
       (ra run-modes "graph analytics wasm32 stack regressions" "tests/stdlib/data/graph_comm_wasm32_test.aln" ("--strict-types" "--caps" "io")
         "GRAPH_WASM32_OK" (o1 o2 o2gc))
@@ -10184,13 +10182,13 @@
     (sec "markdown" '((rat run-pdf-compiles ("doc.markdown"))
 
       (r run-marker-check "markdown hot kernels aarch64 -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+        (alien "-O2" "--target" "aarch64-linux" "--bin" (tmp "markdown_a64") "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/formats/markdown_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "doc.markdown_inline/span-eq?,doc.markdown_inline/emit-fence-l1!") nil nil)
       (rat run-modes-o2opt "markdown --strict-types --caps none" "tests/stdlib/formats/markdown_test.aln" strict
         ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "doc.markdown_inline/span-eq?,doc.markdown_inline/emit-fence-l1!")
         "ALL_TESTS_PASSED")
-      (rat run-pure-a64 "markdown" "tests/stdlib/formats/markdown_test.aln")
+      (rat run-a64-built t "markdown" "main" "ALL_TESTS_PASSED")
       (ra run-modes "markdown_redos --strict-types --caps io" "tests/stdlib/formats/markdown_redos_test.aln" ("--strict-types" "--caps" "io")
         "MD_REDOS_OK" (o1 o2))
       (ra run-modes "markdown_tight --strict-types --caps none" "tests/stdlib/formats/markdown_tight_test.aln" strict "MD_TIGHT_OK" all)
@@ -10328,7 +10326,7 @@
     (sec "yaml" '((rat run-pdf-compiles ("data.yaml"))
 
       (r run-marker-check "yaml hot kernels aarch64 -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+        (alien "-O2" "--target" "aarch64-linux" "--bin" (tmp "yaml_a64") "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/formats/yaml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "data.yaml/fast-shape-map,data.yaml/fast-shape-seq,data.yaml/seq-cache-hit,data.yaml/cache-seq-item,data.yaml/fast-flow-val,data.yaml/fast-block-seq-loop,data.yaml_lex/validate-clean-lf-swar,data.yaml_scalar/yblk-hash16,data.yaml_scalar/scan-fast-quoted-nl")
         nil nil)
@@ -10336,7 +10334,7 @@
         ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "data.yaml/fast-shape-map,data.yaml/fast-shape-seq,data.yaml/seq-cache-hit,data.yaml/cache-seq-item,data.yaml/fast-flow-val,data.yaml/fast-block-seq-loop,data.yaml_lex/validate-clean-lf-swar,data.yaml_scalar/yblk-hash16,data.yaml_scalar/scan-fast-quoted-nl")
         ((call "yaml --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
           (call "yaml 64 MiB parse/emit ceilings" (o2) "main-caps" nil "YAML_CAPS_OK")))
-      (rat run-pure-a64 "yaml" "tests/stdlib/formats/yaml_test.aln")
+      (rat run-a64-built t "yaml" "main" "ALL_TESTS_PASSED")
       (ra run-modes "yaml Billion Laughs & nesting bombs rejected in < 2 ms" "tests/stdlib/formats/yaml_bomb_time.aln" ("--strict-types" "--caps" "io")
         "YAML_BOMB_OK" (o1 o2))
       (ra run-modes "yaml R41 %TAG/split-props/alias-key/directive regressions" "tests/stdlib/formats/yaml_r41_test.aln" strict "YAML_R41_REGRESS_OK" all)
@@ -10943,10 +10941,9 @@
     (sec "trees" '((r run-marker-check "trees compiles with --caps none --strict-types -O2"
                      (alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" "lib/stats/trees.aln" "--bin" (tmp "trees_core")) nil
                      nil)
-      (ra run-modes "trees --strict-types --caps none" "tests/stdlib/data/trees_test.aln" strict "ALL_TESTS_PASSED" all)
-      (r run-marker-check "trees large bounds (>2^20 k-NN, >2^23 GBDT rows, dim=4096 depth=16) -O2"
-        (alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/data/trees_test.aln" "--run" "test-large-bounds") nil
-        "TREES_LARGE_BOUNDS_OK")
+      (rat run-shared-rows "trees" "tests/stdlib/data/trees_test.aln" strict
+        ((call "trees --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
+          (call "trees large bounds (>2^20 k-NN, >2^23 GBDT rows, dim=4096 depth=16)" (o2) "test-large-bounds" nil "TREES_LARGE_BOUNDS_OK")))
       (rat run-pure-a64 "trees" "tests/stdlib/data/trees_test.aln")
       (ra run-modes "swiss_map --strict-types --caps none" "tests/core/swiss_map_test.aln" strict "ALL_TESTS_PASSED swiss_map" all)
       (ra run-opt-fallback-check "swiss_map -O2 --fail-on-opt-fallback" "tests/core/swiss_map_test.aln" nil)
@@ -11257,8 +11254,9 @@
     ;; svg_parse_w8q Wave-8Q SWAR/color/decimal/O(1)-stack parity (all modes + AArch64 + Wasm32 compact), and ttf_checked.
     (sec "raster" '((rat run-pdf-compiles ("raster_math" "raster_path" "raster_stroke" "raster_scan" "raster" "ttf" "svg_parse" "svg"))
       (ra run-opt-fallback-dual "svg_parse" "lib/document_mods/svg_parse.aln")
-      (ra run-modes "raster --strict-types --caps none" "tests/stdlib/media/raster_test.aln" strict
-        "PIXEL_SHA256=d28b7808ffddcf1559b36099dfd1d7cc45f6eec38502f94a308d039761d056ce ALL_TESTS_PASSED" all)
+      (rat run-shared-rows "raster" "tests/stdlib/media/raster_test.aln" strict
+        ((call "raster --strict-types --caps none" all "main" nil
+          "PIXEL_SHA256=d28b7808ffddcf1559b36099dfd1d7cc45f6eec38502f94a308d039761d056ce ALL_TESTS_PASSED")))
       (rat run-pure-a64 "raster" "tests/stdlib/media/raster_test.aln") (rat run-raster-real-assets)
       (rat run-shared-rows "raster_hostile" "tests/stdlib/media/raster_hostile_test.aln" ("--strict-types" "--caps" "io,try")
         ((call "raster_hostile crafted + 4k mutants --strict-types --caps io,try" all "main" nil "ALL_TESTS_PASSED")
@@ -11349,12 +11347,12 @@
     (sec "ropecrdt" '((rat run-pdf-compiles ("text.rope" "text.merge3" "store.crdt" "store.crdt_rga" "store.crdt_wire"))
       (ra run-opt-fallback-a64 "text.rope (7 @opt-hot)" "lib/text/rope.aln")
       (ra run-opt-fallback-a64 "store.crdt_rga (7 @opt-hot)" "lib/store/crdt_rga.aln")
-      (ra run-ropecrdt-hot-kernels)
+      (rat run-ropecrdt-hot-kernels)
       (rat run-modes-modopt "rope_crdt rope oracle + git-pinned merges + 2,000 SEC runs --strict-types --caps none" "tests/stdlib/text/rope_crdt_test.aln" strict
         ("lib/text/rope.aln" "lib/store/crdt_rga.aln")
         nil
         "ALL_TESTS_PASSED")
-      (rat run-pure-a64 "rope_crdt" "tests/stdlib/text/rope_crdt_test.aln")
+      (rat run-a64-built t "rope_crdt" "main" "ALL_TESTS_PASSED")
       (ra run-modes "rope_crdt_regress adversarial-review regressions --strict-types --caps none" "tests/stdlib/text/rope_crdt_regress_test.aln" strict
         "ROPECRDT_REGRESS_OK" all)
       (rat run-pure-a64 "rope_crdt_regress" "tests/stdlib/text/rope_crdt_regress_test.aln")
@@ -11382,10 +11380,15 @@
           "--opt-notes-fn" "http.http2/feed-loop,http.http2/on-frame-open") nil nil)
       (ra run-opt-fallback-dual "http.hpack_huff" "lib/http/hpack_huff.aln")
       (ra run-opt-fallback-dual "http.hpack" "lib/http/hpack.aln")
-      (ra run-opt-fallback-dual "h2_ws_test" "tests/stdlib/net/h2_ws_test.aln")
+      (r run-marker-check "h2_ws_test x86-64 -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback"
+          "--lib-dir" "lib" "--file" "tests/stdlib/net/h2_ws_test.aln") nil nil)
+      (r run-marker-check "h2_ws_test aarch64 -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--target" "aarch64-linux" "--bin" (tmp "h2_ws_a64") "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+          "--lib-dir" "lib" "--file" "tests/stdlib/net/h2_ws_test.aln") nil nil)
       (ra run-modes "h2_ws RFC 7541/9113/6455 vectors (pinned digest)" "tests/stdlib/net/h2_ws_test.aln" strict
         "ALL_TESTS_PASSED (396 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf" all)
-      (rat run-pure-a64-marker "h2_ws" "tests/stdlib/net/h2_ws_test.aln"
+      (rat run-a64-built t "h2_ws" "main"
         "ALL_TESTS_PASSED (396 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
       (rat run-h2ws-wasm)
       (rat run-hpack-shadow-pins)

@@ -71,7 +71,7 @@ chmod +x \"$o\"; if [ -n \"$json\" ]; then echo \"$j\"; else echo 'opt-notes: 0 
            (a (stale-reject-run \"good\" row alien tmp)) (b (stale-reject-run \"quiet\" row alien tmp)) (c (stale-reject-run \"broken\" row alien tmp)))
       (progn (print (string-join (list \"REJECT\" (car row) (str (car a)) (str (cdr a)) (str (car b)) (str (cdr b)) (str (car c)) (str (cdr c))) \" \"))
              (stale-reject-all (cdr rows) say alien tmp)))))
-(def- stale-names () (list \"shared-rows\" \"shared-rows-o2opt\" \"modes-o2opt\" \"modes\" \"varint-exact\" \"peak-live-cases\" \"a64-file\" \"a64-cases\" \"checked-codec\" \"wasm-strict\" \"wasm-marker\" \"out-elf\" \"out\" \"out-bin\" \"lean-out\" \"render-out\" \"cc-o\" \"html5-group\" \"gif-group\" \"jsonschema-group\" \"object\"))
+(def- stale-names () (list \"shared-rows\" \"shared-rows-o2opt\" \"modes-o2opt\" \"modes\" \"varint-exact\" \"peak-live-cases\" \"a64-file\" \"a64-cases\" \"checked-codec\" \"a64-built\" \"wasm-strict\" \"wasm-marker\" \"out-elf\" \"out\" \"out-bin\" \"lean-out\" \"render-out\" \"cc-o\" \"html5-group\" \"gif-group\" \"jsonschema-group\" \"object\"))
 (def- stale-one (name alien tmp t0) (!io !fs !fs-ro !exec !try)
   (let ((file \"tests/stdlib/checked/data/varint_checked_test.aln\") (row (list (list 'call \"shared\" (list 'o2 'o2gc) \"main\" nil \"STALE_MARK\"))))
     (cond
@@ -84,6 +84,8 @@ chmod +x \"$o\"; if [ -n \"$json\" ]; then echo \"$j\"; else echo 'opt-notes: 0 
       ((equal name \"a64-file\") (run-a64-file \".\" alien tmp nil \"[SKIP] no qemu\" \"one_a64\" \"a64 build\" nil file \"a64 run\" \"main\" \"STALE_MARK\" t0))
       ((equal name \"a64-cases\") (run-a64-cases \".\" alien tmp \"two\" file (list \"main\" \"other\") \"STALE_MARK\" t0))
       ((equal name \"checked-codec\") (run-checked-codec \".\" alien tmp \"varint_checked\" file \"STALE_MARK\" t0))
+      ((equal name \"a64-built\") (run-a64-built \".\" alien tmp nil \"gate\" \"main\" \"STALE_MARK\"
+        (run-marker-check \".\" \"gate\" (list alien \"--file\" file \"--bin\" (sh/path-join tmp \"gate_a64\")) nil nil t0)))
       ((equal name \"wasm-strict\") (run-wasm32-compact-strict \".\" alien tmp \"ws\" file nil \"STALE_MARK\" t0))
       ((equal name \"wasm-marker\") (run-wasm32-compact-marker \".\" alien tmp \"wm\" file nil \"STALE_MARK\" t0))
       ((equal name \"out-elf\") (run-marker-check \".\" \"--out-elf\" (list alien \"--file\" file \"--out-elf\" (sh/path-join tmp \"x.out-elf\")) nil nil t0))
@@ -144,7 +146,7 @@ chmod +x \"$o\"; if [ -n \"$json\" ]; then echo \"$j\"; else echo 'opt-notes: 0 
              (r (sh/exec-timeout 200 (list (cons "PATH" (cat dir ":" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "ALIEN_PKG_FAST" nil))
                   (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests" copy "--list-sections" "semver") ""))
              (lines (keep-if (lambda ((l str)) -> bool (or (s/starts-with l "STALE ") (s/starts-with l "REJECT "))) (s/split-lines (at r 1)) nil))
-             (fails (judge-all lines 0)) (want (fx+ 22 rejects)))
+             (fails (judge-all lines 0)) (want (fx+ 23 rejects)))
         (if (and (fx= (at r 0) 0) (fx= fails 0) (fx> rejects 0) (fx= (len lines) want)) (progn (print "STALE_BUILD_OK") 0)
           (progn (print-err (cat "stale_build_test: " (str fails) " failed, " (str (len lines)) " of " (str want) " checks reported, rc " (str (at r 0)) "\n" (at r 2))) 1))))))
 
