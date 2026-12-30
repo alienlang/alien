@@ -9,6 +9,9 @@
 ;;;   3. A leader is announced only in its own term, and a new term starts without a vote.
 ;;;   4. A confirmed write is committed, and a read returns the value after every write confirmed before it was asked.
 ;;;   5. A leader whose store says that its log is closed leaves its office at the next tick, whatever the store says after that.
+;;;   6. Every server gets the number of servers started before it, also one that is added later, and keeps it. Seen by its waits.
+;;;   7. A server waits by its rank for its first campaign after a leader or a start, and by its number for each further one, also when
+;;;      another server's higher term has made it a follower in between.
 ;;; What this process does not play is the router's own work: partitions, chaos settings and the leader cache (t35).
 
 (import acr_raft :as raft)
@@ -39,7 +42,7 @@
 (def- start ((i i64) (n i64) (vs (list i64)) (router (pid raft/RaftRouterMsg)))
     -> (pid (or raft/RaftNodeControl rw/PackedAppend rw/FastPutAppend raft/FastPut)) !actors
   (let ((rt (raft/make-raftnodert (raft/initial-state i) n router (make-map) -1 0 (make-map) (make-map) 0 nil nil nil 0
-              (rw/min-election-ticks) nil vs vs 0 nil 0)))
+              (rw/min-election-ticks) nil vs vs 0 nil 0 i)))
     (spawn raft/node-loop (list rt))))
 
 ;; Replicas i..n-1.
@@ -326,13 +329,13 @@
 ;; answers to all of them, since a replica drops the ticks that come while it waits for its store.
 (def- role-after ((whys (list str))) -> raft/RaftRole !actors
   (let* ((me (self)) (vs (list 0 1 2)) (st (raft/raft-make-node 0 3 'leader 0 (list (raft/make-raftlogentry 3 1 (vec 'noop "" "" ""))) 1 0 0))
-         (rt (raft/make-raftnodert st 3 me (make-map) 0 1 (make-map) (make-map) 0 nil nil nil 0 0 nil vs vs 0 (spawn refusing-store (list whys)) 0)) (p (spawn raft/node-loop (list rt))))
+         (rt (raft/make-raftnodert st 3 me (make-map) 0 1 (make-map) (make-map) 0 nil nil nil 0 0 nil vs vs 0 (spawn refusing-store (list whys)) 0 0)) (p (spawn raft/node-loop (list rt))))
     (send-writes p whys) (send p (raft/NodeTick)) (send p (raft/NodeInspect me 99))
     (let ((role (role-said))) (progn (send p (raft/NodeStop)) role))))
 (def- send-writes ((p (pid raft/RaftNodeMsg)) (whys (list str))) -> bool !actors
-  (or (null whys) (progn (send p (raft/NodeClient (self) 1 (raft/ClientWrite (vec 'put "k" "1" "")))) (ck/check "a refused write isn't confirmed" (refused-p)) (send-writes p (cdr whys)))))
+  (or (null whys) (progn (send p (raft/NodeClient (self) 1 (raft/ClientWrite (vec 'put "k" "1" "")))) (ck/check "nobody knows about a write that the store refused" (refused-p)) (send-writes p (cdr whys)))))
 (def- refused-p () -> bool !actors
-  (recv-match ((raft/RaftReply _ res) (match res ((raft/ResBool ok) (not ok)) (_ nil))) ((:after 5000) nil)))
+  (recv-match ((raft/RaftReply _ res) (match res ((raft/ResUnknown) t) (_ nil))) ((:after 5000) nil)))
 (def- role-said () -> raft/RaftRole !actors
   (recv-match
     ((raft/RaftReply r res) (match res ((raft/ResState st) (if (null st) (error "raft FAIL: no state") (raft/raftnodestate-role st))) (_ (role-said))))
@@ -345,6 +348,68 @@
     (ck/check "also when the store says the same again" (eq (role-after (list closed closed)) 'follower))
     (ck/check "also when it has said something else before" (eq (role-after (list "store timeout" closed)) 'follower))))
 
+;; Ticks that server p, a candidate, waits before each of its next n campaigns, as (term . ticks), newest first. Its own clock can add a
+;; tick now and then, so a wait can look shorter than it is.
+(def- waits ((p (pid raft/RaftNodeMsg)) (n i64) (term i64) (k i64) (left i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64)) !actors
+  (cond ((fx= n 0) acc) ((fx= left 0) (error "raft FAIL: a server that is alone doesn't campaign"))
+        (t (let ((tm (progn (send p (raft/NodeTick)) (term-said p)))) (if (fx= tm term) (waits p n term (fx+ k 1) (fx- left 1) acc) (waits p (fx- n 1) tm 0 left (cons (cons term (fx+ k 1)) acc)))))))
+(def- term-said ((p (pid raft/RaftNodeMsg))) -> i64 !actors
+  (progn (send p (raft/NodeInspect (self) 77))
+    (recv-match ((raft/RaftReply _ res) (match res ((raft/ResState st) (if (null st) (error "raft FAIL: no state") (raft/raftnodestate-term st))) (_ (error "raft FAIL: no state")))) ((:after 5000) (error "raft FAIL: a server does not answer")))))
+(def- as-number ((ws (list (pair i64 i64))) (vs (list i64)) (num i64)) -> bool
+  (or (null ws) (let ((d (fx- (rw/campaign-ticks vs 0 num (car (car ws)) t nil) (cdr (car ws))))) (and (fx>= d 0) (fx<= d 1) (as-number (cdr ws) vs num)))))
+
+;; True when server p waits like number num of the first 8, and like no other one. Tried again when its own clock came between.
+(def- has-number ((p (pid raft/RaftNodeMsg)) (vs (list i64)) (num i64) (tries i64)) -> bool !actors
+  (let* ((w1 (waits p 1 (term-said p) 0 200 nil)) (ws (waits p 12 (fx+ (car (car w1)) 1) 0 2000 nil)))
+    (or (and (as-number ws vs num) (fx= (like ws vs 0 0) 1)) (and (fx> tries 0) (has-number p vs num (fx- tries 1))))))
+(def- like ((ws (list (pair i64 i64))) (vs (list i64)) (num i64) (n i64)) -> i64 (if (fx= num 8) n (like ws vs (fx+ num 1) (if (as-number ws vs num) (fx+ n 1) n))))
+
+;; Three servers from the start, then 7 and 5 as the router adds them, and 7 once more: that one is there already. An added server
+;; stands only when an entry says that it is a voter.
+(def- test-numbers () -> bool !actors
+  (let* ((me (self)) (vs (list 0 1 2)) (ns (raft/spawn-nodes 0 3 vs me nil (make-map))) (r0 (raft/raftrouterst-with-nodes (raft/initial-router-st 3 nil) ns))
+         (r3 (raft/router-spawn-node (raft/router-spawn-node (raft/router-spawn-node r0 7) 7) 5)) (all (raft/raftrouterst-nodes r3))
+         (join (lambda ((id i64)) -> bool (progn (send (get all id) (raft/NodeRpc 0 (raft/RpcAppendReq 1 0 0 (list (raft/make-raftlogentry 1 1 (vec 'cfg-add (str id) "" ""))) 0 1))) t)))
+         (is (lambda ((id i64) (vs (list i64)) (num i64)) -> bool (ck/check (cat "server " (str id) " has the number " (str num)) (has-number (get all id) vs num 6)))))
+    (join 7) (join 5) (is 0 vs 0) (is 1 vs 1) (is 2 vs 2) (is 7 (list 0 1 2 7) 3) (is 5 (list 0 1 2 5) 4)
+    (stop-list all (map-keys all))))
+(def- stop-list ((m (map i64 (pid raft/RaftNodeMsg))) (ks (list i64))) -> bool !actors (or (null ks) (progn (send (get m (car ks)) (raft/NodeStop)) (stop-list m (cdr ks)))))
+
+;; Server id of three, with number num, in term 3 as a follower. It has no clock of its own, so the ticks before each campaign can be
+;; counted. It waits by its rank before the first one, and by its number before each further one, also behind a reply of a higher
+;; term and behind its vote for another server, which make it a follower. By its rank again after a heartbeat, after it has led itself, and after a restart.
+(def- by-role ((id i64) (num i64)) -> bool !actors
+  (let* ((me (self)) (vs (list 0 1 2)) (o (if (fx= id 0) 1 0)) (st (raft/raft-make-node id 3 'follower nil nil 0 0 0)) (p (spawn raft/node-loop (list (raft/make-raftnodert st 3 me (make-map) -1 0 (make-map) (make-map) 0 nil nil nil 0 (rw/min-election-ticks) nil vs vs 0 nil 0 num))))
+         (w (lambda ((term i64) (again bool)) -> (pair i64 i64) (cons term (rw/campaign-ticks vs id num term again nil)))) (rpc (lambda ((r raft/RaftRpc)) -> sym (progn (send p (raft/NodeRpc o r)) 'ok)))
+         (a (waits p 2 3 0 200 nil)) (_r (rpc (raft/RpcVoteResp 7 nil))) (b (waits p 1 7 0 200 nil)) (_q (rpc (raft/RpcVoteReq 11 0 0))) (c (waits p 1 11 0 200 nil))
+         (_h (rpc (raft/RpcAppendReq 12 0 0 nil 0 1))) (d (waits p 2 12 0 200 nil)) (_v (rpc (raft/RpcVoteResp 14 t))) (role (progn (send p (raft/NodeInspect me 99)) (role-said))) (_s (rpc (raft/RpcVoteResp 15 nil))) (e (waits p 2 15 0 200 nil))
+         (_c (progn (send p (raft/NodeCrash me 1)) (yes-said) (send p (raft/NodeRestart me 2)) (yes-said))) (f (waits p 1 17 0 200 nil)))
+    (progn (send p (raft/NodeStop))
+      (ck/check (cat "server " (str id) " with number " (str num) " waits by its rank first, then by its number: " (str a) ", behind higher terms: " (str b) (str c) ", after a leader: " (str d) ", after it has led: " (str e) ", after a restart: " (str f))
+        (and (equal a (list (w 4 t) (w 3 nil))) (equal b (list (w 7 t))) (equal c (list (w 11 t))) (equal d (list (w 13 t) (w 12 nil))) (eq role 'leader) (equal e (list (w 16 t) (w 15 nil))) (equal f (list (w 17 nil))))))))
+
+;; The answer to a crash or a restart.
+(def- yes-said () -> bool !actors (recv-match ((raft/RaftReply _ res) (match res ((raft/ResBool ok) ok) (_ nil))) ((:after 5000) (error "raft FAIL: a server does not answer"))))
+
+;; The first number from num on for which both rules give server id different times in all of these terms, so that one in the
+;; place of the other is seen.
+(def- telling ((id i64) (num i64) (terms (list i64))) -> i64
+  (cond ((differ-in id num terms) num) ((fx< num 5000) (telling id (fx+ num 1) terms)) (t (error "raft FAIL: no number tells the two rules apart"))))
+(def- differ-in ((id i64) (num i64) (terms (list i64))) -> bool
+  (or (null terms) (and (not (fx= (rw/campaign-ticks (list 0 1 2) id num (car terms) nil nil) (rw/campaign-ticks (list 0 1 2) id num (car terms) t nil))) (differ-in id num (cdr terms)))))
+(def- test-by-role () -> bool !actors
+  (let* ((ts (list 3 4 7 11 12 13 15 16 17)) (go (lambda ((id i64)) -> bool (let ((n (telling id 0 ts))) (and (by-role id n) (by-role id (telling id (fx+ n 1) ts))))))) (and (go 0) (go 1) (go 2))))
+
+;; The number stays when the state of a server is built anew: a write that waits, one that is answered, and a snapshot.
+(def- test-number-stays () -> bool !actors
+  (let* ((me (self)) (vs (list 0 1 2)) (e (lambda ((i i64)) -> raft/RaftLogEntry (raft/make-raftlogentry 3 i (vec 'put "k" "1" "")))) (st (raft/raft-apply-committed (raft/raft-make-node 0 3 'leader 0 (list (e 1) (e 2)) 2 0 0)))
+         (rt (raft/make-raftnodert st 3 me (make-map) 0 1 (make-map) (make-map) 0 nil nil nil 0 0 nil vs vs 0 nil 0 6)) (w (raft/record-pend-write rt st 3 (raft/make-raftpendwrite 3 me 1))) (c (raft/node-compact-now rt)))
+    (ck/check "a write that waits is there" (fx= (raft/raftnodert-pend-idx w) 3)) (ck/check "a snapshot is taken" (cdr c))
+    (ck/check "the number stays with a write that waits" (fx= (raft/raftnodert-num w) 6))
+    (ck/check "the number stays when a write is answered" (fx= (raft/raftnodert-num (raft/rt-clear-pend-one w st)) 6))
+    (ck/check "the number stays with a snapshot" (fx= (raft/raftnodert-num (car c)) 6))))
+
 ;; Entry point: k schedules of len0 steps on n replicas, which reach at least the totals least, and the single cases.
 (def main ((n i64) (k i64) (len0 i64) (least (list i64))) -> i64 (!io !actors)
   (test-old-replies)
@@ -356,4 +421,8 @@
   (let ((a (runs k n len0 (list 0 0 0 0 0 0))))
     (print (cat (str n) " replicas: leaders, commits, cut logs, snapshots, writes, reads = " (str a)))
     (ck/check "the schedules reach what the checks are about" (reach a least))
+    ;; Last, since what these servers send would reach the next schedule.
+    (test-by-role)
+    (test-numbers)
+    (test-number-stays)
     42))

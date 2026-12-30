@@ -26,8 +26,10 @@
              "    RaftNodeControl RaftRouterControl RaftReplyControl RaftTickMsg RaftPendWrite RaftPendRead RaftNodeMsg"
              " RaftRouterMsg RaftReplyMsg RaftRpc RaftResult RaftClientReq RpcVoteReq RpcVoteResp RpcAppendReq"
              " RpcAppendResp RpcSnapReq RpcSnapResp ClientWrite ClientRead NodeRpc NodeClient NodeInspect NodeCompact"
-             " NodeTick NodeCrash NodeRestart NodeStop RouterRpc RouterRole RouterVoters RaftReply ResState ResBool ResVal"
-             " FastPut make-fastput RaftNodeRt make-raftnodert initial-state node-loop\n"))
+             " NodeTick NodeCrash NodeRestart NodeStop RouterRpc RouterRole RouterVoters RaftReply ResState ResBool ResUnknown ResVal"
+             " FastPut make-fastput RaftNodeRt make-raftnodert initial-state node-loop RaftRouterSt initial-router-st"
+             " raftrouterst-with-nodes raftrouterst-nodes spawn-nodes router-spawn-node make-raftpendwrite record-pend-write"
+             " rt-clear-pend-one node-compact-now raftnodert-num raftnodert-pend-idx\n"))
       es)
     "acr_raft_actors_program" rs))
 

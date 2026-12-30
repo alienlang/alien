@@ -158,6 +158,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   coordinator and compared as a whole with its shards and interval, so what a shard says is always about this very move. A frozen
   source thaws only after the destination has recorded an abort. The move messages changed, so stop the cluster and finish moves
   before upgrading. `EXPORT` (48) and `IMPORT` (49), which had no caller, are gone. The functions that move need `!fs-ro` and `!try`.
+- **A Raft cluster that got no leader after a server had left:** `acr_raft` gave each voter an election slot by its id modulo the
+  number of voters. When server 1 of 0, 1 and 2 left, the two others had the same slot and campaigned against each other,
+  often for more than 10 s. The slot is now the voter's rank among the voters, which is the same for the ids of a new cluster. After
+  a try without a leader it comes from the term and the number of the server, which no two servers of a cluster share, since
+  servers can know different lists of voters for a while.
+  - A write that waits while its leader loses its office was answered like one that is refused, though a later leader can
+    commit it. `raft-write-outcome` says `unknown` for it. The functions that return a bool still give nil.
 - **Linux system calls without C or libc:** Two Typed Alien-S files,
   [`linux_sys_x64.als`](../lib/os/linux_mods/linux_sys_x64.als) and
   [`linux_sys_a64.als`](../lib/os/linux_mods/linux_sys_a64.als), export 41 system calls under the same `als_linux_*` names,

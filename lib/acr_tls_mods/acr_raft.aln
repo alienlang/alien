@@ -23,7 +23,7 @@
     raft-cluster-start raft-start-persistent
     raft-kv-put raft-kv-get raft-kv-del raft-kv-cas
     raft-kv-put-on raft-kv-get-on raft-kv-del-on raft-kv-cas-on
-    raft-add-voter raft-add-voter-on raft-remove-voter raft-remove-voter-on
+    raft-write-outcome raft-add-voter raft-add-voter-on raft-remove-voter raft-remove-voter-on
     raft-voters raft-node-voters
     raft-partition raft-heal raft-kill-node raft-restart-node
     raft-set-chaos raft-chaos-stats
@@ -50,9 +50,10 @@
     (snapshot-index i64) (snapshot-term i64) (snapshot-kv (map str str)) (kv (map str str))
     (next-index (map i64 i64)) (match-index (map i64 i64)) (alive bool))
 
-  ;; Typed result payload for one correlated request (ResNotReady: a leader whose current-term no-op is uncommitted).
+  ;; Typed result payload for one correlated request. ResNotReady: a leader whose current-term no-op is uncommitted.
+  ;; ResUnknown: the write may be committed, now or later: its replica lost its office, or the store failed.
   (data RaftResult
-    (ResBool (ok bool)) (ResVal (val (? str))) (ResNotLeader (hint i64)) (ResNotReady)
+    (ResUnknown) (ResBool (ok bool)) (ResVal (val (? str))) (ResNotLeader (hint i64)) (ResNotReady)
     (ResLeader (leader-id i64)) (ResState (st (? RaftNodeState))) (ResVoters (voters (list i64)))
     (ResStats (forwarded i64) (dropped i64) (duplicated i64) (reordered i64)))
 
@@ -133,13 +134,13 @@
   ;; A leader-side ReadIndex read waiting for a heartbeat quorum acknowledging round or later.
   (struct RaftPendRead (round i64) (reply-to (pid RaftReplyMsg)) (ref i64) (key str))
 
-  ;; Actor-private runtime of one replica: Raft state, dynamic voters, storage handle, and pending calls.
+  ;; Actor-private runtime of one replica: Raft state, dynamic voters, storage handle, pending calls, and its number (rw/campaign-ticks).
   (struct RaftNodeRt
     (st RaftNodeState) (n i64) (router (pid RaftRouterMsg)) (votes (map i64 bool))
     (leader-hint i64) (round i64) (acked (map i64 i64)) (pend-w (map i64 RaftPendWrite))
     (pend-idx i64) (pend-one (? RaftPendWrite)) (pend-r (list RaftPendRead)) (down bool)
     (idle i64) (leader-idle i64) (ticker (? (pid RaftTickMsg))) (voters (list i64))
-    (snap-voters (list i64)) (config-index i64) (store (? (pid rs/RaftStoreMsg))) (store-seq i64))
+    (snap-voters (list i64)) (config-index i64) (store (? (pid rs/RaftStoreMsg))) (store-seq i64) (num i64))
 
   ;; Transport router state: replica pids, dense fast-path table, dynamic voters, liveness, discovery, storage, chaos.
   (struct RaftRouterSt
@@ -810,7 +811,7 @@
                (rt1 (set-st rt
                       (raftnodert-with-st st1)
                       (raftnodert-with-leader-hint (raftnodestate-id st))
-                      (raftnodert-with-leader-idle 0)
+                      (raftnodert-with-leader-idle 0) (raftnodert-with-votes (make-map))
                       (raftnodert-with-acked (make-map))))
                (pr (persist-append rt1 noop-entries nil)))
           (if (not (cdr pr))
@@ -927,12 +928,12 @@
             (raftnodert-with-st rt (become-follower st))
             (raftnodert-store-seq (car pr)))))))
 
-  ;; Reset election clocks on leader contact, avoiding allocations when nothing changed.
+  ;; Reset election clocks and votes on leader contact, avoiding allocations when nothing changed.
   (def- reset-leader-contact ((rt RaftNodeRt) (from i64)) -> RaftNodeRt
     (if (and (fx= from (raftnodert-leader-hint rt)) (fx= (raftnodert-idle rt) 0)
              (fx= (raftnodert-leader-idle rt) 0))
       rt
-      (set-st rt (raftnodert-with-leader-hint from) (raftnodert-with-idle 0) (raftnodert-with-leader-idle 0))))
+      (set-st rt (raftnodert-with-leader-hint from) (raftnodert-with-idle 0) (raftnodert-with-leader-idle 0) (raftnodert-with-votes (make-map)))))
 
   ;; Only replies that make progress or back the cursor up may trigger another send.
   ;; A duplicate/no-progress reply must not echo an outstanding batch indefinitely.
@@ -1068,7 +1069,7 @@
                 (apr (if (cdr mpr) (persist-append (car mpr) (list entry) nil) mpr)))
            (if (not (cdr apr))
              (progn
-               (send reply-to (RaftReply ref (ResBool nil)))
+               (send reply-to (RaftReply ref (ResUnknown)))
                (raftnodert-with-store-seq rt (raftnodert-store-seq (car apr))))
              (let ((rt2 (car apr)))
                (send (raftnodert-router rt2) (RouterVoters vs1))
@@ -1135,7 +1136,7 @@
         (raftnodert-leader-hint rt) (raftnodert-round rt) (raftnodert-acked rt) (raftnodert-pend-w rt)
         idx pw (raftnodert-pend-r rt) (raftnodert-down rt) (raftnodert-idle rt) (raftnodert-leader-idle rt)
         (raftnodert-ticker rt) (raftnodert-voters rt) (raftnodert-snap-voters rt) (raftnodert-config-index rt)
-        (raftnodert-store rt) (raftnodert-store-seq rt))
+        (raftnodert-store rt) (raftnodert-store-seq rt) (raftnodert-num rt))
       (raftnodert-with-pend-w (raftnodert-with-st rt st1) (put (raftnodert-pend-w rt) idx pw))))
 
   ;; Handle a flat client 'put on the leader directly from unpacked fields without FastPut re-allocation.
@@ -1156,7 +1157,7 @@
              (progn (broadcast-put-fast rt0 (raftnodert-voters rt0) idx prev prev-term entry key val) rt0)
              (let ((pr (persist-append rt0 (list entry) t)))
                (if (not (cdr pr))
-                 (progn (send reply-to (RaftReply ref (ResBool nil)))
+                 (progn (send reply-to (RaftReply ref (ResUnknown)))
                    (raftnodert-with-store-seq rt (raftnodert-store-seq (car pr))))
                  (let ((rt1 (car pr)))
                    (broadcast-put-fast rt1 (raftnodert-voters rt1) idx prev prev-term entry key val) rt1)))))))))
@@ -1179,7 +1180,7 @@
                      (rt0 (record-pend-write rt st1 idx (make-raftpendwrite term reply-to ref)))
                      (pr (if (null (raftnodert-store rt)) (cons rt0 t) (persist-append rt0 (list entry) t))))
                 (if (not (cdr pr))
-                  (progn (send reply-to (RaftReply ref (ResBool nil)))
+                  (progn (send reply-to (RaftReply ref (ResUnknown)))
                     (raftnodert-with-store-seq rt (raftnodert-store-seq (car pr))))
                   (let ((rt1 (car pr))) (broadcast-append rt1 t) rt1))))))
           ((ClientRead key)
@@ -1200,7 +1201,7 @@
       (raftnodert-leader-hint rt) (raftnodert-round rt) (raftnodert-acked rt) (raftnodert-pend-w rt)
       0 nil (raftnodert-pend-r rt) (raftnodert-down rt) (raftnodert-idle rt) (raftnodert-leader-idle rt)
       (raftnodert-ticker rt) (raftnodert-voters rt) (raftnodert-snap-voters rt) (raftnodert-config-index rt)
-      (raftnodert-store rt) (raftnodert-store-seq rt)))
+      (raftnodert-store rt) (raftnodert-store-seq rt) (raftnodert-num rt)))
 
   ;; Reply to pending writes whose indices were just applied, handling both the fast single slot and pend-w map.
   (def- answer-writes ((rt RaftNodeRt) (results (list (pair i64 bool)))) -> RaftNodeRt !actors
@@ -1221,12 +1222,12 @@
                 (reply-pend-write pw ok (raft-term-at (raftnodert-st rt) idx))
                 (answer-writes (raftnodert-with-pend-w rt (del pend idx)) (cdr results)))))))))
 
-  ;; Report every pending write in keys as not acknowledged (leadership lost or replica crashed).
+  ;; Report the outcome of every pending write in keys as unknown: leadership is lost, and a later leader may commit it.
   (def- fail-writes ((keys (list i64)) (pend (map i64 RaftPendWrite))) -> bool !actors
     (if (null keys)
       t
       (let ((pw (get pend (car keys))))
-        (send (raftpendwrite-reply-to pw) (RaftReply (raftpendwrite-ref pw) (ResBool nil)))
+        (send (raftpendwrite-reply-to pw) (RaftReply (raftpendwrite-ref pw) (ResUnknown)))
         (fail-writes (cdr keys) pend))))
 
   ;; Report every pending read as unavailable after leadership loss.
@@ -1283,7 +1284,7 @@
                       (raftnodert-leader-hint rt) (raftnodert-round rt) (raftnodert-acked rt) (raftnodert-pend-w rt)
                       (raftnodert-pend-idx rt) (raftnodert-pend-one rt) (raftnodert-pend-r rt) (raftnodert-down rt)
                       (raftnodert-idle rt) (raftnodert-leader-idle rt) (raftnodert-ticker rt) (raftnodert-voters rt)
-                      svs1 cidx1 (raftnodert-store rt) (raftnodert-store-seq rt)))
+                      svs1 cidx1 (raftnodert-store rt) (raftnodert-store-seq rt) (raftnodert-num rt)))
                (pr (persist-snap rt2)))
           (if (cdr pr) pr (cons (raftnodert-with-store-seq rt (raftnodert-store-seq (car pr))) nil))))))
 
@@ -1354,7 +1355,7 @@
                   (t
                    (let ((po (raftnodert-pend-one rt1b)))
                      (if (not (null po))
-                       (send (raftpendwrite-reply-to po) (RaftReply (raftpendwrite-ref po) (ResBool nil))) nil))
+                       (send (raftpendwrite-reply-to po) (RaftReply (raftpendwrite-ref po) (ResUnknown))) nil))
                    (fail-writes (map-keys (raftnodert-pend-w rt1b)) (raftnodert-pend-w rt1b))
                    (fail-reads (raftnodert-pend-r rt1b))
                    (set-st rt1b (raftnodert-with-pend-idx 0) (raftnodert-with-pend-one nil)
@@ -1419,7 +1420,7 @@
               ;; then its log may be the only one that can win, and nobody else could lead.
               ((and (not (rs/voters-has vs (raftnodestate-id st)))
                     (fx<= (raftnodert-config-index rt) (raftnodestate-commit-index st))) rt0)
-              ((fx>= idle (rw/election-ticks-calc (raftnodestate-id st) (raftnodestate-term st) (len vs) (not (null (raftnodert-store rt)))))
+              ((fx>= idle (rw/campaign-ticks vs (raftnodestate-id st) (raftnodert-num rt) (raftnodestate-term st) (fx> (len (raftnodert-votes rt)) 0) (not (null (raftnodert-store rt)))))
                (start-election (raftnodert-with-idle rt0 0)))
               (t (raftnodert-with-idle rt0 idle))))))))
 
@@ -1486,11 +1487,11 @@
         (progn (announce rt1) (node-loop rt1))
         (node-down-loop (raftnodert-with-down rt1 t)))))
 
-  ;; Spawn one replica actor bound to router with immutable initial config vs and optional storage.
-  (def- spawn-one-node ((id i64) (vs (list i64)) (router (pid RaftRouterMsg))
+  ;; Spawn one replica actor bound to router with immutable initial config vs and optional storage. num: servers started before it.
+  (def- spawn-one-node ((id i64) (num i64) (vs (list i64)) (router (pid RaftRouterMsg))
                         (store (? (pid rs/RaftStoreMsg)))) -> (pid (or RaftNodeControl rw/PackedAppend rw/FastPutAppend FastPut)) !actors
     (let ((rt (make-raftnodert (initial-state id) (len vs) router (make-map) -1 0 (make-map)
-                (make-map) 0 nil nil nil 0 (rw/min-election-ticks-for (not (null store))) nil vs vs 0 store 0)))
+                (make-map) 0 nil nil nil 0 (rw/min-election-ticks-for (not (null store))) nil vs vs 0 store 0 num)))
       (spawn node-start (list rt))))
 
   ;; Spawn every initial replica actor bound to the router and return the id -> pid map.
@@ -1499,7 +1500,7 @@
                      (nodes (map i64 (pid RaftNodeMsg)))) -> (map i64 (pid RaftNodeMsg)) !actors
     (if (fx>= id n)
       nodes
-      (spawn-nodes (fx+ id 1) n vs router store (put nodes id (spawn-one-node id vs router store)))))
+      (spawn-nodes (fx+ id 1) n vs router store (put nodes id (spawn-one-node id (len nodes) vs router store)))))
 
   ;; Return true when node id exists in the router and is currently alive.
   (def- router-alive-p ((rs RaftRouterSt) (id i64)) -> bool
@@ -1633,7 +1634,7 @@
   (def- router-spawn-node ((rs RaftRouterSt) (id i64)) -> RaftRouterSt !actors
     (if (or (fx< id 0) (has (raftrouterst-nodes rs) id))
       rs
-      (let* ((p (spawn-one-node id (raftrouterst-init-voters rs) (self) (raftrouterst-store rs)))
+      (let* ((p (spawn-one-node id (len (raftrouterst-nodes rs)) (raftrouterst-init-voters rs) (self) (raftrouterst-store rs)))
              (ns (put (raftrouterst-nodes rs) id p))
              (nv (raftrouterst-node-vec rs))
              (nv1 (if (fx< id 64) (build-node-vec ns 0 (if (fx> (fx+ id 1) (len nv)) (fx+ id 1) (len nv)) nil) nv)))
@@ -1879,6 +1880,15 @@
   (def raft-start-persistent ((n i64) (data-dir str)) -> RaftCluster (!io !fs !actors !try)
     (if (fx<= n 0) (error "raft-start-persistent: n must be positive")
       (start-cluster-with n (rs/raft-store-actor-start data-dir))))
+
+  ;; Submit write cmd ('put, 'del, 'cas, 'cfg-add or 'cfg-rem) to replica target, or to the leader for -1. 'done: committed, and
+  ;; a CAS has matched. 'refused: it changes nothing, now or later. No replica sees any other command: this refuses it, or ends in a type error.
+  ;; 'unknown: it may be committed, now or later, also when there was no answer in time or a store failed; read before you
+  ;; write again. The functions below that return a bool give t only for 'done, so their nil can be 'unknown as well.
+  (def raft-write-outcome ((cluster RaftCluster) (target i64) (cmd RaftCommand) (timeout-ms i64)) -> sym !actors
+    (if (or (not (rw/known-cmd-p cmd)) (and (eq (at cmd 0) 'cfg-add) (not (result-bool (rcall cluster RouterSpawnNode (rs/parse-node-id (at cmd 1))))))) 'refused
+      (let ((res (client-call cluster target (ClientWrite cmd) timeout-ms)))
+        (if (null res) 'unknown (match res ((ResBool ok) (if ok 'done 'refused)) ((ResNotLeader _) 'refused) ((ResNotReady) 'refused) (_ 'unknown))))))
 
   ;; Add voter node-id via Raft section 6 single-server dynamic membership change (spawning node-id if needed).
   (def raft-add-voter ((cluster RaftCluster) (node-id i64) (timeout-ms i64)) -> bool !actors

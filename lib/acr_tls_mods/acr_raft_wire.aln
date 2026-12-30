@@ -7,11 +7,11 @@
           pack-put-c
           fpa-from fpa-to fpa-term fpa-prev fpa-round fpa-commit fpa-prev-term
           alive-bit-p alive-mask-all alive-mask-set alive-all
-          apply-command-res config-cmd-p apply-cfg-cmd
+          known-cmd-p apply-command-res config-cmd-p apply-cfg-cmd
           majority-p log-up-to-date-p vote-code leader-commit follower-commit merge-code config-ok-p
           count-replicated-voters init-leader-maps-voters count-votes-voters count-acked-voters
           tick-ms max-batch compact-threshold min-election-ticks min-election-ticks-for election-stagger-for
-          election-ticks-calc node-group chaos-hit fill-groups-ids)
+          election-ticks-calc campaign-ticks node-group chaos-hit fill-groups-ids)
   (import acr_raft_store :as rs)
 
   ;; Two immediate fixnums use ACR's inline pair transport without a wire encode or decode.
@@ -142,6 +142,36 @@
            (r1 (fxmod (fxand term 1152921504606846975) slots)))
       (fx+ (min-election-ticks-for has-store)
            (fx* (election-stagger-for has-store) (fxmod (fx+ r0 (fx* 3 r1)) slots)))))
+
+  ;; How many voters in vs have a smaller id. For the ids 0, 1, .. of a new cluster that is the id itself.
+  (def- rank-in ((vs (list i64)) (id i64) (n i64)) -> i64 (if (null vs) n (rank-in (cdr vs) id (if (fx< (car vs) id) (fx+ n 1) n))))
+
+  ;; Mix the low 30 bits of x into h, a number of 30 bits.
+  (def- mix30 ((h i64) (x i64) (k i64)) -> i64
+    (let ((y (fxand (fx+ 1 (fx* (fxxor h (fxand x 1073741823)) k)) 1073741823))) (fxxor y (fxshr y 15))))
+  (def- try-slot ((num i64) (term i64)) -> i64 (let ((h (mix30 (mix30 1 num 524435) term 787921))) (fxshr (mix30 h (fxshr h 7) 517351) 9)))
+
+  ;; Idle ticks until server id campaigns. Two servers that wait equally long split the votes, so they mustn't do that again and
+  ;; again. The first campaign after a leader or a start takes the rank among the voters: servers with one list never share it in
+  ;; one term. Servers can be in other terms or know other lists for a while, and then two of them can. Each further one, until
+  ;; the server hears from a leader (again), takes a slot, one of at least five, from the term and num, the number of the server.
+  ;; It stays so when another server's higher term makes this one a follower. So a server collides by its rank once at most.
+  ;; num is how many servers its cluster had started before it, so no two of a cluster have the same. That holds because one
+  ;; process starts all servers of a cluster and forgets none. Whoever moves servers to other processes needs another way, such as
+  ;; a random number for each. Ids have no part in the slot, and of the list only its length when it has more than five voters.
+  ;; It is no proof: two servers still share a slot by chance, in about one term of five. For all pairs of numbers below 256 in
+  ;; terms 1 to 20,000 the longest run was 12 terms. Two numbers that always collide could exist.
+  ;; When only one of two servers can win, and the other's list lacks it, it has to get ahead of the other's term. That mostly
+  ;; takes some seconds, and has no upper limit.
+  (def campaign-ticks ((vs (list i64)) (id i64) (num i64) (term i64) (again bool) (has-store bool)) -> i64
+    (let ((n (len vs)))
+      (if (or (not again) (fx< n 2)) (election-ticks-calc (rank-in vs id 0) term n has-store)
+        (election-ticks-calc (try-slot num term) term (if (fx< n 5) 5 n) has-store))))
+
+  ;; True for the commands that a log can hold: one of five words and three strings. Anything else silences the replica that
+  ;; gets it, or can't be read back. The router (cfg-add) or the leader (cfg-rem) refuses a wrong server number.
+  (def known-cmd-p ((cmd (tuple sym str str str))) -> bool
+    (and (vecp cmd) (fx= (vec-len cmd) 4) (case (at cmd 0) ((put del cas cfg-add cfg-rem) t) (else nil)) (stringp (at cmd 1)) (stringp (at cmd 2)) (stringp (at cmd 3))))
 
   ;; Apply one replicated key/value command atomically, returning updated map and CAS status.
   (def apply-command-res ((kv (map str str)) (cmd (tuple sym str str str))) -> (pair (map str str) bool)

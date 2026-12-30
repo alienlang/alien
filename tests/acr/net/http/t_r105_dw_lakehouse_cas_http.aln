@@ -226,9 +226,23 @@
     (check (cat "create reported a conflict but committed: " c2) (not (and (string-eq-at c2 0 "ERR conflict") (fx= (car h3) 0))))
     (check (cat "unacked create settles to created: " c2) (and (equal c2 "OK t") (fx= (car h3) 0)))))
 
-;; Run the S3 framing cases, then the unacknowledged-CAS catalog cases.
+;; What a caller without types can send as a Raft command: something else than a string in one of its places. The replica that got
+;; it answered nothing any more. It is refused now. This file isn't compiled in strict mode, so it can send that.
+(def- untyped ((xs any)) -> any (apply vec xs))
+(def- test-raw-commands () -> bool (!io !actors)
+  (let* ((c (acr_raft/raft-cluster-start 1)) (_ (acr_raft/raft-await-leader c 5000))
+         (refused (lambda ((name str) (cmd any)) -> bool (check (cat "a raw command with " name " is refused") (eq (acr_raft/raft-write-outcome c -1 cmd 1000) 'refused)))))
+    (check "write a" (acr_raft/raft-kv-put c "a" "1" 3000))
+    (refused "a vector as its value" (untyped (list 'put "a" (vec "nested" 1) "")))
+    (refused "a number as its key" (untyped (list 'put 7 "x" "")))
+    (refused "a number as the new value of a CAS that matches" (untyped (list 'cas "a" "1" 7)))
+    (check "the replica still answers" (acr_raft/raft-kv-put c "b" "2" 3000))
+    (acr_raft/raft-cluster-stop c)))
+
+;; Run the S3 framing cases, the unacknowledged-CAS catalog cases, and raw commands.
 (def xa-cli-main () -> i64 (!io !actors)
   (test-framing)
   (test-unacked-cas)
-  (print "PASS t_r105_dw_lakehouse_cas_http: s3-framing=11 unacked-append=ok unacked-create=ok")
+  (test-raw-commands)
+  (print "PASS t_r105_dw_lakehouse_cas_http: s3-framing=11 unacked-append=ok unacked-create=ok raw-commands=ok")
   0)

@@ -73,6 +73,12 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
         the restart, even when the next leader has committed the removal since. The other servers ignore it while their
         leader is alive, but its own term keeps rising. Adding it back may then cost one election, and the first
         `raft-add-voter` may return nil although the change went through.
+      - `raft-write-outcome` answers `done`, `refused` or `unknown`. A write is `unknown` when it got no answer in time, when the
+        leader lost its office while the write waited, or when a store failed: it may be committed, now or later. Read before
+        you write it again. `refused` means that it changes nothing, also later. A command that isn't `put`, `del`, `cas`,
+        `cfg-add` or `cfg-rem` with three strings is seen by no server: it is refused, or the call ends in a type error. A `cfg-add` starts the new server
+        first, so that one can be there, without being a voter, also when the answer is `refused`. The functions that return a
+        bool give `t` only for `done`, so their nil can mean `unknown` as well.
 - **Tests & benchmarks:**
   - [`tests/acr/`](../tests/acr/) (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`): the runners, shared helpers and [fixture registry](../tests/acr/acr_fixture_registry.aln), with fixtures grouped by subject.
     - Runtime: basics, rejected programs and a few fixtures that other gates name by path stay in `tests/acr/`; the rest is in `codegen/`, `dirty_io/`, `ets/`, `io_uring/`, `lifecycle/`, `memory/`, `observer/`, `scheduler/` and `timers_mailboxes/`. `win64/` holds the Windows live suite, which only [`windows-acr.yml`](../.github/workflows/windows-acr.yml) builds and runs.
