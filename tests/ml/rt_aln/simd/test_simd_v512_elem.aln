@@ -1,6 +1,6 @@
 ;;; Pure-Alien C-ABI parity, guard-page, overlap and mutation coverage for simd_v512_elem.als.
 ;;; Auto-discovered and linked by tests/ml/run_ml_tests.aln rt_aln (extern-c requires --link-exe).
-;;; Builds and independently IR-verifies -O1/-O2 objects, then runs active and forced-fallback children.
+;;; Builds and independently IR-verifies -O1/-O2/-Os on Linux and bare metal, then runs both dispatch arms.
 ;;; ALIEN_V512_ELEM_BENCH=1 enables bandwidth timing; short enables the focused latency matrix.
 ;;; ALIEN_V512_FAULTS=0 disables planted-fault replay.
 
@@ -11,6 +11,7 @@
 
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fabs "fabs" ((x f64)) -> f64)
 (extern-c c-dlopen "dlopen" ((p c-str) (f i32)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((h c-ptr) (s c-str)) -> c-ptr)
 (extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
@@ -21,11 +22,18 @@
 (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
 (extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
 (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-fegetenv "fegetenv" ((env c-ptr)) -> i32)
+(extern-c c-fesetenv "fesetenv" ((env c-ptr)) -> i32)
 (extern-c clear-fp "feclearexcept" ((flags i32)) -> i32)
 (extern-c test-fp "fetestexcept" ((flags i32)) -> i32)
 (extern-c get-mask "sched_getaffinity" ((pid i32) (size u64) (mask c-ptr)) -> i32)
 (extern-c set-mask "sched_setaffinity" ((pid i32) (size u64) (mask c-ptr)) -> i32)
 (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((rc i32)) -> void)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limits c-ptr)) -> i32)
 
 ;; Resolved public kernel entry points.
 (struct Api (binary i64) (unary i64) (rms i64) (overlap i64) (has i64))
@@ -53,15 +61,20 @@
             (sym h "v512_elem_check_overlap") (sym h "v512_elem_has_avx512")))
 
 ;; Invokes the binary kernel without hidden lengths or allocations.
-(def- binary! ((a Api) (op i64) (d i64) (x i64) (b i64) (n i64)) -> i64 !ffi
+(def- binary! ((a Api) (op i64) (d int) (x int) (b int) (n i64)) -> i64 !ffi
   (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64) -> i64) (api-binary a) op d x b n))
 
 ;; Invokes the unary kernel, converting parameters to the C f32 ABI.
-(def- unary! ((a Api) (op i64) (d i64) (x i64) (n i64) (lo f64) (hi f64)) -> i64 !ffi
+(def- unary! ((a Api) (op i64) (d int) (x int) (n i64) (lo f64) (hi f64)) -> i64 !ffi
   (call-c-fn (c-fn (i64 c-ptr c-ptr i64 f32 f32) -> i64) (api-unary a) op d x n lo hi))
 
+;; Passes f32 parameters as raw low halves of the SysV xmm registers. Widening a signaling NaN to f64
+;; first would signal in the test itself and quiet the payload before the kernel ever saw it.
+(def- unary-bits! ((a Api) (op i64) (d int) (x int) (n i64) (p0 i64) (p1 i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr i64 f64 f64) -> i64) (api-unary a) op d x n (bits->f64 p0) (bits->f64 p1)))
+
 ;; Invokes the fused row kernel.
-(def- rms! ((a Api) (rows i64) (n i64) (h i64) (y i64) (x i64) (r i64) (w i64) (eps f64)) -> i64 !ffi
+(def- rms! ((a Api) (rows i64) (n i64) (h int) (y int) (x int) (r int) (w int) (eps f64)) -> i64 !ffi
   (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr f64) -> i64) (api-rms a) rows n h y x r w eps))
 
 ;; Invokes the exported unsigned byte-range checker.
@@ -283,7 +296,11 @@
                 (= (unary! a 0 0 p 0 0.0 0.0) -1) (= (unary! a 0 y 0 0 0.0 0.0) -1)
                 (= (unary! a 3 y p 0 nan 0.0) -1) (= (unary! a 3 y p 0 (f64/ 1.0 0.0) 0.0) -1)
                 (= (unary! a 4 y p 0 2.0 1.0) -1) (= (unary! a 4 y p 0 nan 1.0) -1)
-                (= (unary! a 4 y p 0 -1.0 nan) -1)
+                (= (unary! a 4 y p 0 -1.0 nan) -1) (= (unary! a 4 y p 0 (c-fabs nan) 1.0) -1)
+                ;; A NaN without the sign bit lies above every number, so the order check alone would let it pass.
+                (= (unary! a 4 y p 0 0.0 (c-fabs nan)) -1)
+                (= (unary! a 4 y p 0 -1.0 -2.0) -1) (= (unary! a 4 y p 0 0.0 -1.0) -1)
+                (= (unary! a 4 y p 0 -0.0 -1.0e-45) -1) (= (unary! a 4 y p 0 1.0e-45 -0.0) -1)
                 (= (unary! a 0 (ffi-ptr-add p 4) p 17 0.0 0.0) -1)) "unary rejected args")
     (must! (and (= (rms! a 0 0 h y p q r -1.0) -1) (= (rms! a 0 0 h y p q r nan) -1)
                 (= (rms! a 0 0 h y p q r (f64/ 1.0 0.0)) -1)
@@ -304,7 +321,7 @@
                 (= (overlap a (u64- 0 16) 8 16 8) 0)
                 (= (overlap a (u64- (u64-shl 1 63) 8) 24 (u64+ (u64-shl 1 63) 8) 8) 1)
                 (= (overlap a (u64- 0 4) 8 0 8) -1) (= (overlap a 0 -1 10 1) -1)
-                (= (overlap a 0 0 0 1) 0)) "unsigned overlap")
+                (= (overlap a 0 0 16 1) 0)) "unsigned overlap")
     (must! (f64> (worst-gap 0.0 nan) 1.0e6) "worst-gap hid NaN")
     (free-all! (list p q r h y))))
 
@@ -408,7 +425,8 @@
   (let ((x (buf 260)) (d (buf 260)))
     (fill! x 0 65 0 t)
     (param-list! a x d 3 (list (list 0.0 0.0) (list -0.0 0.0) (list -2.0 0.0) (list 1.0 0.0) (list 1000.0 0.0)))
-    (param-list! a x d 4 (list (list -0.0 0.0) (list 0.0 -0.0) (list (f64/ -1.0 0.0) (f64/ 1.0 0.0))))
+    (param-list! a x d 4 (list (list -0.0 0.0) (list 0.0 -0.0) (list (f64/ -1.0 0.0) (f64/ 1.0 0.0))
+                                 (list -2.0 -1.0) (list -1.0e-45 -0.0) (list -1.0 -1.0)))
     (free-all! (list x d))))
 
 ;; Checks each parameter pair with exact f32 oracle bits.
@@ -597,6 +615,216 @@
     (fp-scale-rms! a x b h d w 33 (f64->f32-bits 1.0e-38) 1.0 "fused 1e-38 n=33")
     (free-all! (list x b d h w ref))))
 
+;; ---- Live FP traps, resolved through dlsym so the suite still links without feenableexcept ----
+
+;; Keep deliberate signal children from dumping cores.
+(def- no-core! ((limit i64)) -> bool !ffi
+  (and (fx= (c-prctl 4 0 0 0 0) 0) (fx= (c-setrlimit 4 limit) 0)))
+
+;; Fork one child and return its raw wait status, so a signal can't masquerade as an ordinary exit.
+(def- child-status! ((f (fn () i64 !ffi))) -> i64 !ffi
+  (let* ((status (buf 4)) (limit (buf 16)) (_ (ffi-memset limit 0 16)) (pid (c-fork)))
+    (must! (not (fx= pid -1)) "fork failed")
+    (if (fx= pid 0)
+      (progn (c-exit (if (no-core! limit) (f) 111)) 0)
+      (progn (must! (fx= (c-waitpid pid status 0) pid) "waitpid did not return child pid")
+             (let ((v (ffi-read-u32 status 0))) (free-all! (list status limit)) v)))))
+
+;; Arm FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW inside the child only. Setup and oracles stay in the parent,
+;; because their own arithmetic may legitimately set flags. A clean run also has to leave the sticky bits clear.
+(def- armed! ((f (fn () i64 !ffi))) -> i64 !ffi
+  (let ((en (c-dlsym 0 "feenableexcept")))
+    (child-status! (lambda () -> i64
+      (if (and (not (= en 0)) (fx= (clear-fp 61) 0)
+               (fx>= (call-c-fn (c-fn (i32) -> i32) en 13) 0))
+        (if (and (fx= (f) 0) (fx= (test-fp 13) 0)) 0 112)
+        113)))))
+
+;; Signaling parameters in every slot, empty work included. Each call owes -1 from raw bits alone.
+(def- snan-params ((a Api) (x i64) (b i64) (d i64) (h i64) (w i64)) -> i64 !ffi
+  (if (and (fx= (unary-bits! a 4 d x 17 2139095041 1065353216) -1)
+           (fx= (unary-bits! a 4 d x 17 3212836864 4286578689) -1)
+           (fx= (unary-bits! a 4 d x 0 2139095041 4286578689) -1)
+           (fx= (unary-bits! a 3 d x 17 2139095041 0) -1)
+           (fx= (unary-bits! a 3 d x 0 4286578689 0) -1)
+           (fx= (rms! a 1 17 h d x b w (bits->f64 9218868437227405313)) -1)
+           (fx= (rms! a 0 0 h d x b w (bits->f64 18442240474082181121)) -1))
+    0 1))
+
+;; Valgrind neither delivers hardware FP traps faithfully nor refrains from calling the parent's live
+;; allocations leaks when a forked child calls _exit, so the intentional signals don't run under it.
+(def- valgrind? () -> bool !ffi
+  (let ((p (c-getenv "LD_PRELOAD")))
+    (and (not (= p 0)) (s/contains (or (ffi-read-cstr p 65536) "") "vgpreload_"))))
+
+;; A forked positive control comes first, since feenableexcept returning success doesn't prove that traps
+;; deliver signals here. Only a child that really dies with SIGFPE (wait status 8) licenses the safe cases.
+(def- traps-live! ((a Api)) -> i64 (!ffi !io)
+  (let ((x (buf 132)) (b (buf 132)) (d (buf 132)) (h (buf 132)) (w (buf 132)))
+    (fill! x 0 33 3 nil) (fill! b 0 33 1 nil) (weights! w 0 33)
+    (put-bits! x 0 2139095041) (put-bits! x 64 4286578689)
+    (let ((control (armed! (lambda () -> i64 (binary! a 0 d x b 17)))))
+    (if (not (fx= control 8))
+      (progn (print (cat "[SKIP] live FP traps: the deliberate sNaN control didn't die with SIGFPE here, status=" (str control)))
+             (free-all! (list x b d h w)))
+      (progn
+        (must! (fx= (armed! (lambda () -> i64
+          (if (and (fx= (binary! a 4 d x b 33) 0) (fx= (binary! a 5 d b x 33) 0)
+                   (fx= (unary! a 0 d x 33 0.0 0.0) 0) (fx= (unary! a 1 d x 33 0.0 0.0) 0)
+                   (fx= (unary! a 2 d x 33 0.0 0.0) 0) (fx= (unary! a 3 d x 33 1000.0 0.0) 0)
+                   (fx= (unary! a 4 d x 33 -1.0 1.0) 0) (fx= (unary! a 5 d x 33 0.0 0.0) 0)
+                   (fx= (unary! a 6 d x 33 0.0 0.0) 0)) 0 1))) 0) "scrubbed sNaN must not trap")
+        (must! (fx= (armed! (lambda () -> i64 (snan-params a x b d h w))) 0)
+               "sNaN parameters must not trap")
+        (fill! x 0 33 3 nil)
+        (put-bits! x 0 1610612736) (put-bits! x 64 3758096384) (put! x 32 -100.0)
+        (must! (fx= (armed! (lambda () -> i64
+          (if (and (fx= (binary! a 3 d x b 17) 0) (fx= (unary! a 5 d x 33 0.0 0.0) 0)
+                   (fx= (rms! a 1 16 h d x b w 0.0) 0) (fx= (rms! a 1 33 h d x b w 0.0) 0)) 0 1))) 0)
+          "finite extremes and inactive lanes must not trap")
+        (put-bits! x 0 2139095039) (put! b 0 2.0)
+        (must! (fx= (armed! (lambda () -> i64 (binary! a 2 d x b 17))) 8)
+               "real overflow control must SIGFPE")
+        (put! b 0 0.0)
+        (must! (fx= (armed! (lambda () -> i64 (binary! a 3 d x b 17))) 8)
+               "real divide-by-zero control must SIGFPE")
+        (print "[PASS] live feenableexcept traps: SIGFPE controls die, scrubbed and extreme cases stay clean")
+        (free-all! (list x b d h w)))))))
+
+;; Entry point for the trap controls, with the Valgrind exclusion stated out loud instead of hidden.
+(def- traps! ((a Api)) -> i64 (!ffi !io)
+  (if (valgrind?)
+    (progn (print "[SKIP] live FP traps: Valgrind doesn't deliver hardware FP signals faithfully") 0)
+    (traps-live! a)))
+
+;; ---- Audit regressions: value checks behind the trap controls ----
+
+;; Cycle exact bit patterns through a fixture, without widening a signaling or subnormal lane.
+(def- cycle-bits! ((p i64) (i i64) (n i64) (bs (list i64))) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (put-bits! p (fx* i 4) (nth (fxmod i (length bs)) bs)) (cycle-bits! p (fx+ i 1) n bs))))
+
+;; Write one sigmoid tail table at an offset, then check every lane against its pinned f32 bits.
+(def- sigmoid-tail-table! ((x i64) (rows (list (pair f64 i64))) (i i64) (write bool) (d i64)) -> i64 !ffi
+  (if (null rows) 0
+    (progn
+      (if write (put! x i (car (car rows)))
+        (must! (fx= (bits d i) (cdr (car rows)))
+               (cat "sigmoid subnormal tail lane=" (str i) " got=" (str (bits d i))
+                    " want=" (str (cdr (car rows))))))
+      (sigmoid-tail-table! x (cdr rows) (fx+ i 1) write d))))
+
+;; The same correctly rounded subnormal bits owe an answer in a full vector (or scalar head) and in the
+;; masked tail. A relative tolerance can't pin this region, since one subnormal ulp can be most of the value.
+(def- sigmoid-subnormal! ((a Api)) -> i64 !ffi
+  (let* ((x (buf 132)) (d (buf 132))
+         (rows (list (cons -104.0 0) (cons -103.5 1) (cons -103.0 1) (cons -100.0 27)
+                     (cons -95.0 3940) (cons -90.0 584744) (cons -88.0 4320708) (cons -85.0 36013792))))
+    (fill! x 0 33 3 nil)
+    (sigmoid-tail-table! x rows 0 t d) (sigmoid-tail-table! x rows 25 t d)
+    (must! (fx= (unary! a 5 d x 33 0.0 0.0) 0) "sigmoid subnormal tail call")
+    (sigmoid-tail-table! x rows 0 nil d) (sigmoid-tail-table! x rows 25 nil d)
+    (check-unary! 5 d x 0 33 0.0 0.0)
+    ;; M2: put ALL eight pinned subnormal rows into the masked AVX-512 tail (lanes 16..23 of n=24)!
+    (fill! x 0 24 3 nil)
+    (sigmoid-tail-table! x rows 0 t d) (sigmoid-tail-table! x rows 16 t d)
+    (must! (fx= (unary! a 5 d x 24 0.0 0.0) 0) "sigmoid masked-tail n=24 call")
+    (sigmoid-tail-table! x rows 0 nil d) (sigmoid-tail-table! x rows 16 nil d)
+    (check-unary! 5 d x 0 24 0.0 0.0)
+    (free-all! (list x d))))
+
+;; Synthetic high addresses and count caps are validation-only: accepted cases are empty, and every live
+;; case owes -1 before any access could happen.
+(def- audit-validation! ((a Api)) -> i64 !ffi
+  (let ((p (buf 256)) (q (buf 256)) (r (buf 256)) (h (buf 256)) (y (buf 256)))
+    (put! y 0 19.0)
+    (must! (and (fx= (overlap a 0 4 16 4) -1) (fx= (overlap a 16 4 0 4) -1)
+                (fx= (overlap a 0 0 0 0) 0) (fx= (overlap a 0 0 16 4) 0)
+                (fx= (overlap a (u64- 0 4) 4 16 4) -1) (fx= (overlap a (u64- 0 8) 4 16 4) 0)
+                (fx= (overlap a (u64- 0 8) 8 16 4) -1) (fx= (overlap a (u64- 0 4) 0 16 4) 0))
+           "overlap live null and 2^64 endpoint")
+    (must! (and (fx= (binary! a 0 (u64- 0 4) p q 1) -1) (fx= (binary! a 0 (u64- 0 4) p q 0) 0)
+                (fx= (binary! a 0 0 p q 17) -1) (fx= (unary! a 0 y (u64- 0 4) 1 0.0 0.0) -1)
+                (fx= (unary! a 0 0 p 17 0.0 0.0) -1)
+                (fx= (rms! a 0 1 h y p q (u64- 0 4) 0.0) -1) (fx= (rms! a 0 1 h y p q (u64- 0 8) 0.0) 0)
+                (fx= (rms! a 0 2 h y p q (u64- 0 8) 0.0) -1) (fx= (rms! a 1 17 h 0 p q r 0.0) -1)
+                (fx= (rms! a 0 1073741824 h y p q r 0.0) 0)
+                (fx= (rms! a 1073741824 0 h y p q r 0.0) 0))
+           "kernel wrap, live null and count caps")
+    (must! (and (fx= (snan-params a p q y h r) 0)
+                (fx= (unary-bits! a 4 y p 0 2 1) -1) (fx= (unary-bits! a 4 y p 0 1 2) 0)
+                (fx= (unary-bits! a 4 y p 0 2139095040 2139095040) 0)
+                (fx= (unary-bits! a 3 y p 0 2139095040 0) -1))
+           "bit-screened clamp and slope parameters")
+    (must! (and (fx= (unary-bits! a 4 y p 0 2147483648 0) 0)
+                (fx= (unary-bits! a 4 y p 0 0 2147483648) 0))
+           "clamp signed-zero bounds")
+    (must! (and (fx= (rms! a 0 0 h y p q r (bits->f64 9223372036854775809)) -1)
+                (fx= (rms! a 0 0 h y p q r (bits->f64 9218868437227405312)) -1)
+                (fx= (rms! a 0 0 h y p q r (bits->f64 9223372036854775808)) 0)
+                (fx= (rms! a 0 0 h y p q r (bits->f64 9218868437227405311)) 0))
+           "epsilon sign and finiteness by bits")
+    (must! (fx= (rms! a 0 0 h y p q r (bits->f64 1)) 0) "subnormal epsilon must be accepted")
+    ;; M3: DAZ (MXCSR bit 6 = 0x40 at fenv_t byte offset 28) validation rows proving bit-only clamp/epsilon screens!
+    (let ((env-saved (buf 64)) (env-daz (buf 64)))
+      (must! (fx= (c-fegetenv env-saved) 0) "fegetenv saved")
+      (must! (fx= (c-fegetenv env-daz) 0) "fegetenv daz")
+      (let ((mx (ffi-read-u32 env-daz 28)))
+        (ffi-write-i32 env-daz 28 (fxor mx 64))
+        (must! (fx= (c-fesetenv env-daz) 0) "fesetenv DAZ")
+        (put! h 0 19.0) (put! y 0 19.0)
+        (let ((daz-ok (and (fx= (unary-bits! a 4 y p 0 2 1) -1)
+                           (fx= (unary-bits! a 4 y p 0 1 2) 0)
+                           (fx= (rms! a 0 0 h y p q r (bits->f64 9223372036854775809)) -1)
+                           (fx= (rms! a 0 0 h y p q r (bits->f64 1)) 0)
+                           (f64= (val h 0) 19.0)
+                           (f64= (val y 0) 19.0))))
+          (must! (fx= (c-fesetenv env-saved) 0) "fesetenv restore")
+          (must! daz-ok "DAZ raw-bit clamp/epsilon validation failed")))
+      (free-all! (list env-saved env-daz)))
+    (must! (f64= (val y 0) 19.0) "audit validation wrote output")
+    (free-all! (list p q r h y))))
+
+;; Extreme finite RMSNorm rows on register and reduced widths, including a dominant 2^65 pair around
+;; subnormal lanes and an exact-zero row whose epsilon is the smallest f64 subnormal.
+(def- audit-rms! ((a Api)) -> i64 !ffi
+  (let ((x (buf 132)) (b (buf 132)) (d (buf 132)) (h (buf 132)) (w (buf 132)) (ref (buf 132)))
+    (fp-scale-rms! a x b h d w 16 1610612736 1.0 "fused +/-2^65 n=16")
+    (fp-scale-rms! a x b h d w 33 1610612736 1.0 "fused +/-2^65 n=33")
+    (fp-scale-rms! a x b h d w 16 1 1.0 "fused smallest subnormal n=16")
+    (fp-scale-rms! a x b h d w 33 1 -1.0 "fused smallest subnormal, negative weight n=33")
+    (fp-scale-rms! a x b h d w 33 1065353216 1099511627776.0 "fused weight at 2^40 n=33")
+    (cycle-bits! x 0 33 (list 1 2147483649))
+    (put-bits! x 0 1610612736) (put-bits! x 128 3758096384)
+    (ffi-memset b 0 132) (weights! w 0 33)
+    (fp-clear!)
+    (fp-check! (rms! a 1 33 h d x b w 0.0) "fused 2^65 pair around subnormals")
+    (rms-rows! a 1 33 x b h d w ref 0.0 0)
+    (zero-rms-fill! x b w 0 33)
+    (ffi-memset h 255 132) (ffi-memset d 255 132)
+    (must! (fx= (rms! a 1 33 h d x b w (bits->f64 1)) 0) "zero row, smallest subnormal epsilon")
+    (zero-rms-bits! h d 0 33 "zero row, smallest subnormal epsilon")
+    (free-all! (list x b d h w ref))))
+
+;; Every binary and unary op sees 2^65 with both signs beside the usual IEEE classes, in a full vector
+;; and a masked tail, against the same independent oracles as the main sweep.
+(def- audit-specials! ((a Api)) -> i64 !ffi
+  (let ((x (buf 132)) (b (buf 132)) (d (buf 132))
+        (bs (list 0 2147483648 1 2147483649 1610612736 3758096384 2139095039 4286578687
+                  2139095040 4286578688 2139095041 4286578689 8388608 1065353216)))
+    (cycle-bits! x 0 33 bs)
+    (cycle-bits! b 0 33 (append (cdr (cdr (cdr bs))) (list 0 2147483648 1)))
+    (elem-ops! a 33 x b d 0)
+    (free-all! (list x b d))))
+
+;; One audit pass on whichever arm this child selected, after the older fenv labels have had their say.
+(def- audit-regressions! ((a Api)) -> i64 (!ffi !io)
+  (traps! a)
+  (sigmoid-subnormal! a)
+  (audit-validation! a)
+  (audit-rms! a)
+  (audit-specials! a))
+
 ;; Read the libc environment used by the kernel, preserving an empty value versus no entry.
 (def- override () -> (? str) !ffi
   (let ((p (c-getenv "ALIEN_NO_AVX512"))) (if (= p 0) nil (ffi-read-cstr p 1048576))))
@@ -629,6 +857,7 @@
     (fp-regressions! a)
     (activation-regressions! a)
     (tiny-tanh! a)
+    (audit-regressions! a)
     (elem-sweep! a (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 31 32 33 63 64 65 1025))
     (zero-pairs! a)
     (params! a)
@@ -650,14 +879,33 @@
     (step! (list linker "-shared" "-z" "defs" obj "-o" so))
     so))
 
+;; Build one bare-metal object and verify its IR independently. It can't run here, so the empty undefined
+;; symbol list is the check that matters: no environment, no libc, and no hidden helper sneaks in at -Os.
+(def- compile-none! ((alien str) (dir str) (opt str)) -> i64 (!exec !io)
+  (let* ((stem (cat dir "/none" opt)) (obj (cat stem ".o")) (mir (cat stem ".mir"))
+         (irv (or (sh/getenv "ALIEN_IR_VERIFY_BIN") "build/alien-ir-verify")))
+    (print (step! (list alien "--file" (source) "--target" "x86-64-none" opt "--allow-fp-simd" "--verify-ir"
+                        "--ir-verify-bin" irv "--out-obj" obj "--emit-mir" mir)))
+    (print (step! (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd"
+                        "--air-file" mir "--obj-file" obj)))
+    (must! (equal (step! (list "nm" "-u" obj)) "") (cat "bare-metal undefined symbols at " opt)) 0))
+
+;; The Linux objects may import only the weak environment pointer that CPU dispatch reads.
+(def- linux-symbols! ((objs (list str))) -> i64 (!exec !io)
+  (if (null objs) 0
+    (let ((out (step! (list "nm" "-u" (car objs)))))
+      (must! (and (fx= (length (s/split-lines (s/trim out))) 1) (s/contains out " w environ"))
+             (cat "Linux undefined symbols: " out))
+      (linux-symbols! (cdr objs)))))
+
 ;; Runs an isolated accuracy child with exact exit-status and printed-marker checks.
 (def- child! ((so str) (off bool) (wide bool)) -> i64 (!exec !io)
   (let* ((env (if off (list "env" "ALIEN_NO_AVX512=1") (list "env" "-u" "ALIEN_NO_AVX512")))
          (out (step! (append env (list (cat "ALIEN_V512_SO=" so) (car (sys-argv))))))
          (expected
            (cond
-             (off (not (s/contains out "[SKIP]")))
-             (wide (not (s/contains out "[SKIP]")))
+             (off (not (s/contains out "[SKIP] v512 elementwise")))
+             (wide (not (s/contains out "[SKIP] v512 elementwise")))
              (t (s/starts-with out "[SKIP] ")))))
     (must! (and expected (s/contains out (cat "[PASS] v512 elementwise " (if (and wide (not off)) "AVX-512" "fallback") ":")))
            "accuracy child missing result")
@@ -678,11 +926,11 @@
     (list "neg" "(mask i32x16 (v512-set1-i32 0x80000000))" "(mask i32x16 (v512-set1-i32 0))")
     (list "relu" "(v512-max-f32 v0 zero_f)" "(v512-min-f32 v0 zero_f)")
     (list "clamp" "(vlo f32x16 (v512-cast-i512->f32 (v512-set1-i32 lo_bits)))" "(vlo f32x16 (v512-cast-i512->f32 (v512-set1-i32 hi_bits)))")
-    (list "sigmoid" "(one_f f32x16 (v512-set1-f32 1.0))" "(one_f f32x16 (v512-set1-f32 2.0))")
+    (list "sigmoid" "(big_f f32x16 (v512-set1-f32 4294967296.0))" "(big_f f32x16 (v512-set1-f32 8589934592.0))")
     (list "unsigned-overlap" "(and (u< a_addr b_end) (u< b_addr a_end))" "(and (< a_addr b_end) (< b_addr a_end))")
     (list "argument-op" "(< op 0) (> op 5)" "(< op 0) (> op 6)")
     (list "argument-null" "(= (ptr-addr dst) 0) (= (ptr-addr a) 0)" "(= (ptr-addr dst) 0) (= (ptr-addr dst) 0)")
-    (list "epsilon" "(= (f64-ge eps 0.0) 0)" "(= (f64-ge eps -2.0) 0)")
+    (list "epsilon" "(= (call-leaf v512-eps-ok eps) 0)" "(= 1 0)")
     (list "leaky-slope" "(vslope f32x16 (v512-cast-i512->f32 (v512-set1-i32 slope_bits)))" "(vslope f32x16 (v512-set1-f32 1.0))")
     (list "tanh" "(z f32x16 (v512-mul-f32 (v512-set1-f32 -2.0)" "(z f32x16 (v512-mul-f32 (v512-set1-f32 -1.0)")
     (list "rms-denominator" "(f64/ sum (i64->f64 n))" "(f64/ sum (i64->f64 (+ n 1)))")
@@ -733,24 +981,35 @@
     (must! (and (not (= (at r 0) 0)) (s/contains output (cat "test_simd_v512_elem: " label)))
            (cat "uncaught planted fault " (car f) ": " output))
     (print (cat "[PASS] caught planted fault " (car f) (if off " fallback: " " AVX-512: ")
-                (car (s/split-lines (s/trim output))))) 0))
+                (if (equal label "") (car (s/split-lines (s/trim output))) label))) 0))
 
-;; Replay overlap mutants on both dispatch arms; arithmetic SIMD mutants require the wide arm.
-(def- fault-sweep! ((alien str) (linker str) (dir str) (src str) (fs (list (list str))) (i i64)) -> i64 (!exec !io !fs)
-  (if (null fs) i
+;; Pairwise object comparison rules out textually different mutants that compile to the same bytes as the
+;; baseline or as each other. Only cmp exit 1 proves a difference; exit 2 is an error, never a pass.
+(def- distinct! ((obj str) (prior (list str))) -> i64 (!exec !io)
+  (if (null prior) 0
+    (let ((r (sh/exec-cmd (list "cmp" "-s" obj (car prior)) "")))
+      (must! (fx= (at r 0) 1) (cat "mutant object not byte-distinct: " obj " vs " (car prior)))
+      (distinct! obj (cdr prior)))))
+
+;; Replay overlap mutants on both dispatch arms; arithmetic SIMD mutants require the wide arm. The returned
+;; list carries every object so far, which keeps the next fault group pairwise distinct from this one too.
+(def- fault-sweep! ((alien str) (linker str) (dir str) (src str) (fs (list (list str))) (i i64) (prior (list str)))
+  -> (list str) (!exec !io !fs)
+  (if (null fs) prior
     (let* ((f (car fs)) (stem (cat dir "/fault" (str i))) (path (cat stem ".als")))
       (write-file path (mutate src (nth 1 f) (nth 2 f)))
       (let ((so (compile! alien linker path stem "-O2")))
+        (distinct! (cat stem ".o") prior)
         (fault-child! so f nil)
         (if (s/contains (car f) "overlap") (fault-child! so f t) 0)
         (if (or (equal (car f) "fused-output-last-row") (equal (car f) "fused-weight-last-row")
                 (equal (car f) "fused-weight-reverse")) (fault-child! so f t) 0))
-      (fault-sweep! alien linker dir src (cdr fs) (fx+ i 1)))))
+      (fault-sweep! alien linker dir src (cdr fs) (fx+ i 1) (cons (cat stem ".o") prior)))))
 
 ;; M3 regressions are replayed independently from the earlier ABI and fenv mutants.
 (def- review-faults () -> (list (list str))
   (list
-    (list "sigmoid-tail" "(v512-set1-f32 -88.0) neg_x" "(v512-set1-f32 -30.0) neg_x" "sigmoid relative tail")
+    (list "sigmoid-tail" "(v512-set1-f32 -104.0) neg_x" "(v512-set1-f32 -30.0) neg_x" "sigmoid relative tail")
     (list "tanh-negative-zero-wide" "(v512-or-i512 (v512-cast-f32->i512 mag) sgn)"
           "(v512-or-i512 (v512-cast-f32->i512 mag) (v512-and-i512 sgn (v512-cast-f32->i512 (v512-sub-f32 (v512-setzero-f32) mag))))"
           "tanh negative zero sign")
@@ -766,15 +1025,47 @@
           "activation split changed bits op=5")
     (list "tanh-split" "(else (return (call-leaf v512-un-tanh dst x n)))"
           "((< n 16) (return (call-leaf v512-un-scalar op dst x n p0 p1)))\n      (else (return (call-leaf v512-un-tanh dst x n)))"
-          "activation split changed bits op=6")))
+          "activation split changed bits op=6")
+    (list "sigmoid-subnormal-wide" "(v512-set1-f32 -104.0) neg_x" "(v512-set1-f32 -88.0) neg_x"
+          "sigmoid subnormal tail")
+    (list "sigmoid-subnormal-fallback" "(f64-lt z -104.0)" "(f64-lt z -88.0)" "sigmoid subnormal tail")
+    (list "overlap-live-null" "(and (> a_bytes 0) (= a_addr 0)) (and (> b_bytes 0) (= b_addr 0))"
+          "(= 1 0) (= 1 0)" "overlap live null")
+    (list "clamp-snan-compare" "(= (call-leaf v512-clamp-bad (f32->bits p0) (f32->bits p1)) 1)"
+          "(or (= (f32-gt p0 p1) 1) (= (call-leaf v512-clamp-bad (f32->bits p0) (f32->bits p1)) 1))"
+          "sNaN parameters must not trap")
+    (list "eps-snan-compare" "(= (call-leaf v512-eps-ok eps) 0)"
+          "(or (= (f64-lt eps 0.0) 1) (= (call-leaf v512-eps-ok eps) 0))"
+          "sNaN parameters must not trap")
+    (list "clamp-signed-zero" "(!= (bit-and (bit-or lo hi) 0x7fffffff) 0)" "(= 1 1)"
+          "clamp signed-zero bounds")
+    (list "eps-subnormal" "(>= abs 0x7ff0000000000000)"
+          "(or (>= abs 0x7ff0000000000000) (and (!= abs 0) (< abs 0x0010000000000000)))"
+          "subnormal epsilon must be accepted")))
 
-;; Arm-specific mutants must fail their precise assertion, not just crash or refuse to build.
-(def- review-faults! ((alien str) (linker str) (dir str) (src str) (fs (list (list str)))) -> i64 (!exec !io !fs)
-  (if (null fs) 0
+;; Arm-specific mutants must fail their precise assertion, not just crash or refuse to build. A name ending
+;; in -fallback runs against the scalar arm, since the wide arm can't see that change at all.
+(def- review-faults! ((alien str) (linker str) (dir str) (src str) (fs (list (list str))) (prior (list str)))
+  -> (list str) (!exec !io !fs)
+  (if (null fs) prior
     (let* ((f (car fs)) (stem (cat dir "/" (car f))) (path (cat stem ".als")))
       (write-file path (mutate src (nth 1 f) (nth 2 f)))
-      (fault-child! (compile! alien linker path stem "-O2") f (equal (car f) "tanh-negative-zero-fallback"))
-      (review-faults! alien linker dir src (cdr fs)))))
+      (let ((so (compile! alien linker path stem "-O2")))
+        (distinct! (cat stem ".o") prior)
+        (fault-child! so f (s/ends-with (car f) "-fallback")))
+      (review-faults! alien linker dir src (cdr fs) (cons (cat stem ".o") prior)))))
+
+;; A comment-only rewrite through the same mechanism must stay byte-identical to the baseline and survive
+;; the full accuracy child, which proves the replay itself isn't what's failing the real mutants.
+(def- noop! ((alien str) (linker str) (dir str) (src str) (baseline str) (wide bool)) -> i64 (!exec !io !fs)
+  (let* ((stem (cat dir "/noop")) (path (cat stem ".als")))
+    (write-file path (mutate src ";;; Argument and memory contracts:"
+                             ";;; Argument and memory contracts: (comment-only replay control)"))
+    (let ((so (compile! alien linker path stem "-O2")))
+      (must! (fx= (at (sh/exec-cmd (list "cmp" "-s" (cat stem ".o") baseline) "") 0) 0)
+             "noop object must be byte-identical")
+      (child! so nil wide)
+      (print "[PASS] comment-only noop is byte-identical and survives") 0)))
 
 ;; Only the disposable zero-path canary runs this isolated case.
 (def- zero-probe! ((so str) (n i64)) -> i64 (!ffi !io)
@@ -1032,26 +1323,63 @@
     (must! (and (fx= (c-dlclose hs) 0) (fx= (c-dlclose h) 0)) "close latency libraries")
     (free-all! (list saved cpus actual))))
 
-;; Probes fresh hardware state with the override cleared, then restores the caller's exact value.
-(def- hardware! ((so str)) -> bool !ffi
-  (let* ((h (open! so)) (wide (select-mode! (api h) nil)))
-    (must! (fx= (c-dlclose h) 0) "close hardware probe") wide))
+;; One isolated child reports its once-only dispatch cache, so the parent can vary the environment token.
+(def- token-probe! ((so str)) -> i64 (!ffi !io)
+  (let ((h (open! so)))
+    (print (cat "TOKEN has=" (if (has-wide? (api h)) "1" "0")))
+    (must! (fx= (c-dlclose h) 0) "close token probe") 0))
+
+;; Only the exact value 1 turns AVX-512 off. Near misses must leave the wide arm selected, and each case gets
+;; a fresh process because the kernel caches its probe, so no case can inherit another case's answer.
+(def- token-cases! ((so str) (cases (list (pair str str)))) -> i64 (!exec !io)
+  (if (null cases) 0
+    (let* ((c (car cases))
+           (env (if (equal (car c) "unset") (list "env" "-u" "ALIEN_NO_AVX512")
+                  (list "env" (cat "ALIEN_NO_AVX512=" (car c)))))
+           (out (step! (append env (list "ALIEN_V512_TOKEN_PROBE=1" (cat "ALIEN_V512_SO=" so)
+                                         (car (sys-argv)))))))
+      (must! (equal (s/trim out) (cat "TOKEN has=" (cdr c)))
+             (cat "ALIEN_NO_AVX512 exact token [" (car c) "] gave " (s/trim out)))
+      (token-cases! so (cdr cases)))))
+
+;; Sweep the exact token and its near misses on hardware that really has AVX-512.
+(def- tokens! ((so str)) -> i64 (!exec !io)
+  (token-cases! so (list (cons "unset" "1") (cons "1" "0") (cons "01" "1") (cons "1x" "1")
+                         (cons "0" "1") (cons "" "1") (cons " 1" "1") (cons "1 " "1")
+                         (cons "-1" "1") (cons "true" "1")))
+  (print "[PASS] ALIEN_NO_AVX512 exact token: only =1 selects the fallback") 0)
+
+;; Probes hardware in a fresh child with the override cleared. Asking in this process would disagree with
+;; the accuracy children under Valgrind, whose CPUID hides AVX-512 from the parent but not from exec'd code.
+(def- hardware! ((so str)) -> bool (!exec !io)
+  (let ((out (s/trim (step! (list "env" "-u" "ALIEN_NO_AVX512" "ALIEN_V512_TOKEN_PROBE=1"
+                                  (cat "ALIEN_V512_SO=" so) (car (sys-argv)))))))
+    (must! (or (equal out "TOKEN has=1") (equal out "TOKEN has=0")) (cat "hardware probe gave " out))
+    (equal out "TOKEN has=1")))
 
 ;; Runs the full two-mode build matrix, planted faults and optional live bandwidth measurements.
 (def- suite! ((alien str) (linker str) (dir str)) -> i64 (!exec !io !ffi !fs !fs-ro !try !actors !dyn)
-  (let* ((o1 (cat dir "/o1")) (o2 (cat dir "/o2"))
+  (let* ((o1 (cat dir "/o1")) (o2 (cat dir "/o2")) (os (cat dir "/os"))
          (s1 (compile! alien linker (source) o1 "-O1")) (s2 (compile! alien linker (source) o2 "-O2"))
-         (wide (hardware! s2)))
+         (ss (compile! alien linker (source) os "-Os")) (wide (hardware! s2)))
+    (compile-none! alien dir "-O1") (compile-none! alien dir "-O2") (compile-none! alien dir "-Os")
+    (linux-symbols! (list (cat o1 ".o") (cat o2 ".o") (cat os ".o")))
+    (print "[PASS] 6/6 -O1/-O2/-Os builds IR-verified; bare metal imports nothing, Linux only weak environ")
     (child! s1 nil wide) (child! s1 t wide)
     (if wide (child! s2 nil wide) 0)
     (child! s2 t wide)
+    (child! ss nil wide) (child! ss t wide)
+    (if wide (tokens! s2) 0)
     (if (and wide (not (equal (sh/getenv "ALIEN_V512_FAULTS") "0")))
-      (let ((caught (fault-sweep! alien linker dir (read-file (source)) (faults) 0)))
-        (print (cat "[PASS] planted faults caught " (str caught) "/" (str (length (faults)))))
-        (let ((src (read-file (source))))
-          (review-faults! alien linker dir src (review-faults))
-          (zero-retry-fault! alien linker dir src))
-        (print "[PASS] review fault groups caught 5/5")) 0)
+      (let* ((src (read-file (source))) (baseline (cat o2 ".o")))
+        (noop! alien linker dir src baseline wide)
+        (let* ((prior (fault-sweep! alien linker dir src (faults) 0 (list baseline)))
+               (all (review-faults! alien linker dir src (review-faults) prior)))
+          (print (cat "[PASS] byte-distinct planted faults caught "
+                      (str (fx- (length all) 1)) "/"
+                      (str (fx+ (length (faults)) (length (review-faults))))))
+          (zero-retry-fault! alien linker dir src)
+          (print "[PASS] review fault groups caught"))) 0)
     (if wide
       (let ((mode (sh/getenv "ALIEN_V512_ELEM_BENCH")))
         (cond ((equal mode "1") (benchmark! linker o2))
@@ -1063,7 +1391,8 @@
 (def main () -> i64 (!exec !io !ffi !fs !fs-ro !try !actors !dyn)
   (let ((so (sh/getenv "ALIEN_V512_SO")) (alien (or (sh/getenv "ALIEN") "build/alien")) (linker (sh/which "ld"))
         (probe (sh/getenv "ALIEN_V512_ZERO_PROBE")))
-    (cond ((and (stringp so) (equal probe "16")) (zero-probe! so 16))
+    (cond ((and (stringp so) (equal (sh/getenv "ALIEN_V512_TOKEN_PROBE") "1")) (token-probe! so))
+          ((and (stringp so) (equal probe "16")) (zero-probe! so 16))
           ((and (stringp so) (equal probe "65536")) (zero-probe! so 65536))
           ((stringp so) (check-library! so))
           ((null linker) (print "[SKIP-SUITE] simd_v512_elem: ELF linker not found") 0)

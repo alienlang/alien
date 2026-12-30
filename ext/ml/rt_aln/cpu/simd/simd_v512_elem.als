@@ -8,22 +8,33 @@
 ;;; implementation when (cpu-has-avx512) is true and falls back to scalar IEEE loops otherwise (including when
 ;;; ALIEN_NO_AVX512=1 is set on Linux/Android).
 ;;;
-;;; Pre-hardened contracts:
+;;; Argument and memory contracts:
 ;;;   - All arguments (op, n/rows <= 2^30, non-null pointers, eps, clamp/slope, overlap) are validated BEFORE any
-;;;     empty early return (n == 0 or rows == 0). Invalid calls return -1 without touching memory.
-;;;   - v512_elem_check_overlap performs unsigned u64 byte-range checks, rejecting negative lengths and u64 wrap.
-;;;   - Binary min/max and unary activations canonicalize NaNs without comparing them as floats.
-;;;   - Elementwise dispatch is width-independent. Vector tails use k-masked loads/stores (mmask16 in i64).
-;;;   - Scalar f32 parameters are broadcast via f32->bits + v512-set1-i32 + v512-cast-i512->f32.
-;;;   - The scalar tanh takes a series below 1e-4, where 1 - exp(-2|x|) would cancel in f64; the vector form does not cancel.
-;;;   - FE_UNDERFLOW is not suppressed. Vector sigmoid flushes the subnormal tail below about -87.7 to zero.
+;;;     empty early return (n == 0 or rows == 0). Invalid calls return -1 without touching memory. The kernels
+;;;     refuse every null pointer, empty work included, and every live span whose end reaches or passes 2^64.
+;;;   - v512_elem_check_overlap performs unsigned u64 byte-range checks. It returns -1 for a negative length, a
+;;;     live null span, or an end at or past 2^64 (that endpoint is unrepresentable), even against an empty span.
+;;;     Empty spans may sit at null and never overlap. There is no local buffer, so every byte count is elements * 4.
+;;;   - Elementwise dispatch is width-independent. Vector tails use k-masked loads/stores (mmask16 in i64), and
+;;;     scalar f32 parameters are broadcast via f32->bits + v512-set1-i32 + v512-cast-i512->f32.
+;;;
+;;; FP scope: every value promise in this file assumes the default IEEE-754 environment, meaning round to
+;;; nearest with ties to even and FTZ/DAZ off, and the kernels never alter that environment. Ordinary
+;;; arithmetic on active operands (add/sub/mul/div, a selected leaky-ReLU product, the residual add, and a
+;;; nonfinite, overflowing, or zero-denominator RMSNorm) follows IEEE-754 and may signal or trap. Parameter validation
+;;; and the NaN scrubbing in binary min/max and the unary activations classify raw integer bits instead, and
+;;; abs/neg only touch the sign bit, so a signaling NaN can't trap in any of those. Masked
+;;; tails feed benign values to inactive lanes. Sigmoid keeps its subnormal tail until true f32 underflow on
+;;; both arms, and tanh avoids cancellation near zero on both arms, but neither approximation is correctly
+;;; rounded, and the AVX-512 and scalar arms may differ in the last bits. The set of floating-point exception
+;;; flags is not part of the contract. Outside this scope, only argument validation and memory safety hold.
 
 ;; ---- Shared validation and bit/mask helpers ----
 
-;; Returns 1 if [a_addr, a_addr+a_bytes) and [b_addr, b_addr+b_bytes) overlap, 0 if disjoint or either is empty,
-;; or -1 if either length is negative or a byte range wraps past UINT64_MAX.
+;; Returns 1 if [a_addr, a_addr+a_bytes) and [b_addr, b_addr+b_bytes) overlap, or 0 if they are disjoint or
+;; either is empty. A negative length, a live null span, or an end at or past 2^64 returns -1.
 (def v512_elem_check_overlap ((a_addr u64) (a_bytes i64) (b_addr u64) (b_bytes i64)) -> i64
-  (if (or (< a_bytes 0) (< b_bytes 0))
+  (if (or (< a_bytes 0) (< b_bytes 0) (and (> a_bytes 0) (= a_addr 0)) (and (> b_bytes 0) (= b_addr 0)))
     (return -1))
   (let ((a_end u64 (+ a_addr a_bytes))
         (b_end u64 (+ b_addr b_bytes)))
@@ -51,9 +62,23 @@
 (def- v512-f32-isnan ((x f32)) -> i64
   (return (if (> (bit-and (f32->bits x) 0x7fffffff) 0x7f800000) 1 0)))
 
-;; Returns 1 if scalar f64 `x` is finite (not NaN or Inf), else 0.
-(def- v512-f64-isfinite ((x f64)) -> i64
-  (return (if (< (bit-and (f64->bits x) 0x7fffffffffffffff) 0x7ff0000000000000) 1 0)))
+;; Epsilon must be finite and nonnegative, with both zeros and subnormals accepted. Raw bits decide, so a
+;; signaling NaN returns 0 instead of trapping, and no optimizer choice can speculate a float comparison.
+(def- v512-eps-ok ((eps f64)) -> i64
+  (let* ((eb i64 (f64->bits eps)) (abs i64 (bit-and eb 0x7fffffffffffffff)))
+    (return (if (or (>= abs 0x7ff0000000000000) (and (< eb 0) (!= abs 0))) 0 1))))
+
+;; Map f32 bits to increasing integer order, with -0 ordered before +0 and no float comparison anywhere.
+(def- v512-f32-key ((bits i64)) -> i64
+  (return (bit-xor bits (if (>= bits 0x80000000) 0xffffffff 0x80000000))))
+
+;; Clamp bounds must be non-NaN and ordered, except that either order of the two zeros is fine because they
+;; compare equal. Infinities and subnormals are fine, and a signaling bound never reaches a float compare.
+(def- v512-clamp-bad ((lo i64) (hi i64)) -> i64
+  (return (if (or (> (bit-and lo 0x7fffffff) 0x7f800000) (> (bit-and hi 0x7fffffff) 0x7f800000)
+                  (and (> (call-leaf v512-f32-key lo) (call-leaf v512-f32-key hi))
+                       (!= (bit-and (bit-or lo hi) 0x7fffffff) 0)))
+            1 0)))
 
 ;; Scalar IEEE quiet NaN payload used consistently across AVX-512 and fallback paths.
 (def- v512-scalar-qnan () -> f32
@@ -372,11 +397,14 @@
       (set! i (+ i 16)))
     (return 0)))
 
-;; AVX-512F f32x16 sigmoid: 1 / (1 + exp(-x)) via exp(-|x|) with exact 2^k exponent construction and degree-7
-;; Taylor polynomial for exp(r) - 1 on [-ln2/2, ln2/2] (max error < 2e-7, NaN/Inf safe).
+;; AVX-512F f32x16 sigmoid: 1 / (1 + exp(-x)) via exp(-|x|) with degree-7 Taylor polynomial for exp(r) - 1 on
+;; [-ln2/2, ln2/2]. The exponent field carries an extra 32, and the 1 in numerator and denominator becomes
+;; 2^32 to match, so the division itself produces the subnormal tail with the same instruction sequence (division can be slower on subnormal outputs). The old form built a
+;; zero 2^k once k reached -127, which flushed every result below about -87.7.
+;; Clipping |x| at 104 only discards tails that already round to zero, since exp(-104) is under half of 2^-149.
 (def- v512-un-sigmoid ((dst (ptr f32 mut)) (x (ptr f32)) (n i64)) -> i64
   (attrs avx512)
-  (let ((one_f f32x16 (v512-set1-f32 1.0))
+  (let ((big_f f32x16 (v512-set1-f32 4294967296.0))
         (magic_f f32x16 (v512-set1-f32 12582912.0))
         (i i64 0))
     (while (< i n)
@@ -392,7 +420,7 @@
              (nm i32x16 (v512-sub-i32 (v512-setzero-i512) (v512-and-i512 (v512-cast-f32->i512 nf) (v512-set1-i32 1))))
              (ax0 i32x16 (v512-and-i512 ax (v512-xor-i512 nm (v512-set1-i32 -1))))
              (neg_x f32x16 (v512-cast-i512->f32 (v512-or-i512 ax0 (v512-set1-i32 0x80000000))))
-             (z f32x16 (v512-max-f32 (v512-set1-f32 -88.0) neg_x))
+             (z f32x16 (v512-max-f32 (v512-set1-f32 -104.0) neg_x))
              (kf f32x16 (v512-sub-f32 (v512-fmadd-f32 z (v512-set1-f32 1.4426950408889634) magic_f) magic_f))
              (r f32x16 (v512-sub-f32 (v512-sub-f32 z (v512-mul-f32 kf (v512-set1-f32 0.693359375)))
                                      (v512-mul-f32 kf (v512-set1-f32 -0.00021219444005469058))))
@@ -402,7 +430,7 @@
              (p f32x16 (v512-fmadd-f32 p r (v512-set1-f32 0.166666667)))
              (p f32x16 (v512-fmadd-f32 p r (v512-set1-f32 0.5)))
              (p f32x16 (v512-fmadd-f32 p (v512-mul-f32 r r) r))
-             (m i32x16 (v512-and-i512 (v512-cast-f32->i512 (v512-add-f32 (v512-add-f32 kf (v512-set1-f32 127.0)) magic_f))
+             (m i32x16 (v512-and-i512 (v512-cast-f32->i512 (v512-add-f32 (v512-add-f32 kf (v512-set1-f32 159.0)) magic_f))
                                       (v512-set1-i32 255)))
              (sh i64 0))
         (while (< sh 23)
@@ -419,9 +447,9 @@
                               (v512-set1-i32 1)))
                (negm i32x16 (v512-sub-i32 (v512-setzero-i512) flag))
                (ei i32x16 (v512-cast-f32->i512 e))
-               (onei i32x16 (v512-cast-f32->i512 one_f))
-               (num f32x16 (v512-cast-i512->f32 (v512-xor-i512 onei (v512-and-i512 (v512-xor-i512 onei ei) negm))))
-               (rout i32x16 (v512-cast-f32->i512 (v512-div-f32 num (v512-add-f32 one_f e))))
+               (bigi i32x16 (v512-cast-f32->i512 big_f))
+               (num f32x16 (v512-cast-i512->f32 (v512-xor-i512 bigi (v512-and-i512 (v512-xor-i512 bigi ei) negm))))
+               (rout i32x16 (v512-cast-f32->i512 (v512-div-f32 num (v512-add-f32 big_f e))))
                (out f32x16 (v512-cast-i512->f32
                             (v512-xor-i512 rout (v512-and-i512 (v512-xor-i512 rout (v512-set1-i32 0x7fc00000)) nm)))))
           (if (= full 1)
@@ -479,9 +507,11 @@
       (set! i (+ i 16)))
     (return 0)))
 
-;; Scalar f64 exp(-|x|) helper for fallback sigmoid/tanh (Cody-Waite reduction + degree-7 Taylor).
+;; Scalar f64 exp(-|x|) helper for fallback sigmoid/tanh (range reduction + degree-8 Taylor). The -104 cut
+;; matches the vector arm: below it the f32 sigmoid tail rounds to zero and tanh has already saturated to 1.
+;; Cutting at -88 here used to drop roughly sixteen units of representable subnormal sigmoid tail.
 (def- v512-scalar-exp-neg ((z f64)) -> f64
-  (if (= (f64-lt z -88.0) 1) (return 0.0))
+  (if (= (f64-lt z -104.0) 1) (return 0.0))
   (let* ((kf f64 (f64- (f64+ (f64* z 1.4426950408889634) 6755399441055744.0) 6755399441055744.0))
          (ki i64 (f64->i64 kf))
          (r f64 (f64- z (f64* kf 0.6931471805599453)))
@@ -492,11 +522,7 @@
          (p f64 (f64+ 0.16666666666666666 (f64* p r)))
          (p f64 (f64+ 0.5 (f64* p r)))
          (er f64 (f64+ 1.0 (f64+ r (f64* p (f64* r r)))))
-         (sc f64 1.0)
-         (n i64 (- 0 ki)))
-    (while (> n 0)
-      (set! sc (f64* sc 0.5))
-      (set! n (- n 1)))
+         (sc f64 (bits->f64 (shl (+ 1023 ki) 52))))
     (return (f64* er sc))))
 
 ;; Scalar fallback for v512_unary_f32.
@@ -522,21 +548,29 @@
              (let ((t1 f32 (call-leaf v512-scalar-max vx p0)))
                (set! r (call-leaf v512-scalar-min t1 p1)))))
           ((= op 5)
-           (if (= (call-leaf v512-f32-isnan vx) 1)
-             (set! r (call-leaf v512-scalar-qnan))
-             (let* ((ax f64 (f32->f64 (bits->f32 (bit-and (f32->bits vx) 0x7fffffff))))
-                    (e f64 (call-leaf v512-scalar-exp-neg (f64- 0.0 ax))))
-               (set! r (f64->f32 (f64/ (if (= (f32-lt vx 0.0) 1) e 1.0) (f64+ 1.0 e)))))))
+           (cond
+             ((= (call-leaf v512-f32-isnan vx) 1)
+              (set! r (call-leaf v512-scalar-qnan)))
+             ((= (f32-gt vx 88.0) 1) (set! r 1.0))
+             (t
+              (let* ((neg i64 (f32-lt vx 0.0))
+                     (ax f64 (f32->f64 (bits->f32 (bit-and (f32->bits vx) 0x7fffffff))))
+                     (e f64 (call-leaf v512-scalar-exp-neg (f64- 0.0 ax))))
+                (set! r (f64->f32 (f64/ (if (= neg 1) e 1.0) (f64+ 1.0 e))))))))
           (else
            (if (= (call-leaf v512-f32-isnan vx) 1)
              (set! r (call-leaf v512-scalar-qnan))
              (let* ((ax f64 (f32->f64 (bits->f32 (bit-and (f32->bits vx) 0x7fffffff))))
                     (sgn i64 (bit-and (f32->bits vx) 0x80000000)))
-               (if (= (f64-lt ax 1.0e-4) 1)
-                 (set! r (bits->f32 (bit-or (f32->bits (f64->f32 (f64- ax (f64/ (f64* ax (f64* ax ax)) 3.0)))) sgn)))
-                 (let* ((e f64 (call-leaf v512-scalar-exp-neg (f64* -2.0 ax)))
-                        (m f64 (f64/ (f64- 1.0 e) (f64+ 1.0 e))))
-                   (set! r (bits->f32 (bit-or (f32->bits (f64->f32 m)) sgn)))))))))
+               (cond
+                 ((= (f64-lt ax 1.0e-4) 1)
+                  (set! r (bits->f32 (bit-or (f32->bits (f64->f32 (f64- ax (f64/ (f64* ax (f64* ax ax)) 3.0)))) sgn))))
+                 ((= (f64-gt ax 44.0) 1)
+                  (set! r (bits->f32 (bit-or 0x3f800000 sgn))))
+                 (else
+                  (let* ((e f64 (call-leaf v512-scalar-exp-neg (f64* -2.0 ax)))
+                         (m f64 (f64/ (f64- 1.0 e) (f64+ 1.0 e))))
+                    (set! r (bits->f32 (bit-or (f32->bits (f64->f32 m)) sgn))))))))))
         (put-f32! dst i r))
       (set! i (+ i 1)))
     (return 0)))
@@ -549,9 +583,7 @@
     (return -1))
   (if (and (= op 3) (>= (bit-and (f32->bits p0) 0x7fffffff) 0x7f800000))
     (return -1))
-  (if (and (= op 4) (or (= (call-leaf v512-f32-isnan p0) 1)
-                        (= (call-leaf v512-f32-isnan p1) 1)
-                        (= (f32-gt p0 p1) 1)))
+  (if (and (= op 4) (= (call-leaf v512-clamp-bad (f32->bits p0) (f32->bits p1)) 1))
     (return -1))
   (if (= (call-leaf v512-ok-alias (ptr-addr dst) (ptr-addr x) (* n 4)) 0)
     (return -1))
@@ -726,7 +758,7 @@
         (= (ptr-addr h) 0) (= (ptr-addr y) 0) (= (ptr-addr x) 0)
         (= (ptr-addr residual) 0) (= (ptr-addr weight) 0)
         (> (* rows n) 1073741824)
-        (= (call-leaf v512-f64-isfinite eps) 0) (= (f64-ge eps 0.0) 0))
+        (= (call-leaf v512-eps-ok eps) 0))
     (return -1))
   (let* ((total i64 (* rows n))
          (bytes i64 (* total 4))
