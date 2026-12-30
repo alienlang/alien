@@ -1533,20 +1533,23 @@
       (let* ((p (cat dir "/" (car names))) (s (fd-fstatat -100 p 0)))
         (pager-mode dir (cdr names) (if (and (not (vecp s)) (fx= s -2)) acc (fxand (wal/wal-mode-like dir p) (if (fx< acc 0) 511 acc)))))))
   (def- own-mode ((dir str)) -> i64 (!fs-ro) (pager-mode dir (list "pager.db" "pager.wal") -1))
-  ;; Open the file at path, or make it with the rights m0 (see pager-mode; -1: the umask decides): the fd or -errno. Its owner always
-  ;; gets read and write, or the store would never open again. It is made exclusively. When the name is taken then, it is a link to
-  ;; nothing, or somebody was faster: that file is opened, or made where the link leads. NOTHING IS REMOVED when this fails: an empty
-  ;; file is what a stopped open leaves too, the next one takes it as new, and a name alone doesn't say who made the file.
-  (def- open-or-make ((path str) (m0 i64)) -> i64 (!fs)
+  ;; Open the file at path, or make it with the rights m0 (see pager-mode; -1: the umask decides): the fd or -errno. It is made
+  ;; exclusively. When the name is taken then, it is a link to nothing, or somebody was faster: that file is opened, or made where
+  ;; the link leads. NOTHING IS REMOVED when this fails: an empty file is what a stopped open leaves too, the next one takes it as
+  ;; new, and a name alone doesn't say who made the file.
+  (def- open-or-make ((path str) (m0 i64)) -> i64 (!fs !fs-ro)
     (let ((fd (fd-open path 2 0)))
       (if (not (fx= fd -2)) fd
         (let ((new (fd-open path 14 (if (fx< m0 0) 420 m0))))
-          (cond ((fx>= new 0) (owned path new)) ((not (fx= new -17)) new)
-                (t (let ((there (fd-open path 6 (if (fx< m0 0) 420 m0)))) (if (fx< there 0) there (owned path there)))))))))
-  ;; fd, just opened by the name path, when it opens by that name again, with read and write for its owner. Else -errno, and fd is closed.
-  ;; A link is followed here: pager.db and pager.wal may be links to another disk.
-  (def- owned ((path str) (fd i64)) -> i64 (!fs)
-    (let* ((o (wal/wal-owner-rw fd)) (f (if (fx< o 0) o (fd-open path 2 0))))
+          (cond ((fx>= new 0) (owned path new m0)) ((not (fx= new -17)) new)
+                (t (let ((there (fd-open path 6 (if (fx< m0 0) 420 m0)))) (if (fx< there 0) there (owned path there m0)))))))))
+  ;; fd, just opened by the name path: an empty file gets exactly the rights m0 of the other files, which the umask can have cut
+  ;; down (when they can't be set, it keeps the fewer ones). Then it has to open by that name again, with read and write for its
+  ;; owner, or the store would never open again. Else -errno, and fd is closed. A link is followed here: pager.db and pager.wal may
+  ;; be links to another disk.
+  (def- owned ((path str) (fd i64) (m0 i64)) -> i64 (!fs !fs-ro)
+    (let* ((_m (if (and (fx>= m0 0) (fx= (fd-size fd) 0)) (fd-fchmod fd m0) 0))
+           (o (wal/wal-owner-rw fd)) (f (if (fx< o 0) o (fd-open path 2 0))))
       (if (fx>= f 0) (let ((_ (fd-close f))) fd) (let ((_ (fd-close fd))) f))))
   ;; 1 when two files with these device and file numbers are the same one, 0 when not, 2 when a number can't say: a Windows file
   ;; system without file numbers gives 0, or all ones, for every file.
