@@ -73,9 +73,15 @@
 ;; Number of distinct reactor wait paths driven by victim.
 (def- n-kinds () -> i64 13)
 
-;; Enter wait path kind forever; the caller kills this actor.
+;; Tell parent once that this actor runs, then enter wait path kind forever; the caller kills this actor.
 (def- victim ((parent (pid sym)) (kind i64) (s Socks) (big str)) -> bool (!io !net !actors)
   (send parent 'in)
+  (wait-again kind s big))
+
+;; Enter wait path kind again and again. For a killed actor each wait ends at once, so it comes here a thousand times until its
+;; time slice is over. A notice from here would leave parent tens of thousands of messages. Each later receive walks them all,
+;; and they pass for the notices of the next victims.
+(def- wait-again ((kind i64) (s Socks) (big str)) -> bool (!io !net !actors)
   (cond
     ((fx= kind 0) (net/acr-tcp-accept-opt (socks-lfd s) -1))
     ((fx= kind 1) (net/acr-tcp-read-opt (socks-rfd s) 64 -1))
@@ -90,7 +96,7 @@
     ((fx= kind 10) (net/udp-recv-batch (socks-ufd s) 64 4 -1))
     ((fx= kind 11) (net/acr-udp-recv-gro (socks-ufd s) 64 -1))
     (t (net/acr-signal-wait -1)))
-  (victim parent kind s big))
+  (wait-again kind s big))
 
 ;; Spawn and monitor n victims of one kind.
 (def- spawn-victims ((n i64) (kind i64) (s Socks) (big str) (acc (list (pid sym))))
@@ -112,6 +118,7 @@
       (if (fx>= j 6) (recv-match ((:after (fx- j 5)) t)) (fx> (spin (fx* j 4000) 1) -1))
       (kill-all ps)
       (await-downs (cat "wait path " (str kind)) ps)
+      (assert-ok "a victim reported twice" (recv-match ('in nil) ((:after 0) t)))
       (storm (fx+ i 1) rounds s big))))
 
 ;; ---------------------------------------------------------------------------
