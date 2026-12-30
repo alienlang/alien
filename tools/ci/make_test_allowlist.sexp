@@ -2293,6 +2293,7 @@
       "tests/multi_target/win64_parity_ext4/win64_accept_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_alt_svc_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_asn1_der_checked_parity_test.aln"
+      "tests/multi_target/win64_parity_ext4/win64_ip_addr_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_rrule_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_tnetstring_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_uuid_v7_checked_parity_test.aln"
