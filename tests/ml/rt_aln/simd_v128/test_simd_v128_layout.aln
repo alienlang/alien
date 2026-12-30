@@ -1,6 +1,10 @@
 ;;; Pure-Alien Linux C-ABI tests for the freestanding layout object.
 ;;; From the repo root: build/alien -Os --lib-dir lib --file <this> --link-lib m --link-lib dl --link-exe <exe>
 ;;; ALIEN_NO_SIMD=1 runs the scalar arm first. ALIEN_V128_LAYOUT_BENCH=1 adds unpinned timings.
+;;; The main object uses the address selector matching the host target. A second
+;;; object always selects v128-layout-a64 for that same host target, which is
+;;; x86-64-linux on an x86-64 host, so the AArch64 Top Byte Ignore checks and
+;;; their planted faults execute live instead of only cross-compiling.
 
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
@@ -317,10 +321,19 @@
   (must! (= (invoke api op (vec-set a arg bad) mode) -1)
     (cat (at (names) op) " accepted invalid argument " (str arg) " = " (str bad))))
 
+;; Pointer argument slots for each kernel, output first and inputs after it.
+(def- ptr-slots ((op i64)) -> (list i64)
+  (cond ((fx< op 2) '(0 2 4)) ((= op 2) '(0 2 4 6)) ((= op 5) '(0)) (t '(0 2))))
+
+;; The same arguments with no work. Padding needs its width and both side
+;; widths cleared, while every other kernel has one dimension that empties it.
+(def- empty-args ((op i64) (a (vec int)) (work i64)) -> (vec int)
+  (if (= op 9) (vec-set (vec-set (vec-set a 5 0) 8 0) 9 0) (vec-set a work 0)))
+
 ;; Check every declaration both for productive work and before an empty return.
 (def- declarations! ((api (vec i64)) (op i64) (mode i64) (a (vec int)) (ptrs (list i64)) (dims (list i64)) (work i64))
     -> i64 !ffi
-  (let ((empty (if (= op 9) (vec-set (vec-set (vec-set a 5 0) 8 0) 9 0) (vec-set a work 0))))
+  (let ((empty (empty-args op a work)))
     (must! (= (invoke api op empty mode) 0) (cat "valid empty " (at (names) op)))
     (for-cases ptrs (lambda ((p i64)) -> i64
       (let ((c (fx+ p 1)))
@@ -345,25 +358,45 @@
       (reject! api op (vec-set a 0 tail-in) i base mode)
       (reject! api op a i tail-out mode)))))
 
-;; Exercise unsigned ordering, touching endpoints, containment, null and both wrap directions.
-(def- overlap! ((api (vec i64))) -> i64 !ffi
-  (for-cases '((100 8 108 1 0) (100 8 107 1 1) (101 1 100 8 1) (100 8 100 8 1) (108 1 100 8 0)
-               (0 0 100 8 0) (100 8 104 0 0) (0 1 100 8 -1) (100 8 0 1 -1) (-8 7 -2 1 1)
-               (4 8 -8 7 0) (9223372036854775806 4 9223372036854775808 1 1)
-               (-4 4 100 8 -1) (0 0 -4 4 -1) (-4 4 0 0 -1) (1 18446744073709551615 0 0 -1))
-    (lambda ((c (list int))) -> i64
-      (must! (= (invoke api 11 (vec (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c)) 0) (nth 4 c))
-        (cat "overlap classification " (str c))))))
+;; Run byte-range cases whose last word is the answer the checker must give.
+(def- overlap-cases! ((api (vec i64)) (cases (list (list int))) (label str)) -> i64 !ffi
+  (for-cases cases (lambda ((c (list int))) -> i64
+    (must! (= (invoke api 11 (vec (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c)) 0) (nth 4 c))
+      (cat label " " (str c))))))
 
-;; An empty range shares no byte with a range around it, and needs no valid address in either position.
-(def- empty-ranges! ((api (vec i64))) -> i64 !ffi
-  (for-cases '((104 0 100 8) (100 8 104 0) (0 0 100 8) (100 8 0 0) (0 0 0 0))
-    (lambda ((c (list int))) -> i64
-      (must! (= (invoke api 11 (vec (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c)) 0) 0)
-        (cat "empty range overlaps nothing " (str c))))))
+;; Exercise unsigned ordering, touching endpoints, containment, null and wrap.
+;; The policies agree until a range reaches the top byte, so the boundary cases
+;; after the shared ones name the answer each selector owes its callers.
+(def- overlap! ((api (vec i64)) (a64 bool)) -> i64 !ffi
+  (overlap-cases! api
+    '((100 8 108 1 0) (100 8 107 1 1) (101 1 100 8 1) (100 8 100 8 1) (108 1 100 8 0)
+      (100 8 104 0 0) (0 1 100 8 -1) (100 8 0 1 -1) (-8 7 -2 1 1) (4 8 -8 7 0)
+      (0 0 -4 4 -1) (-4 4 0 0 -1) (1 18446744073709551615 0 0 -1))
+    "overlap classification")
+  (overlap-cases! api
+    (if a64
+      ;; Untagged zero fails even when empty, a high tag is the same low
+      ;; address, and 2^56-4 plus four bytes ends exactly at the limit.
+      '((0 0 100 8 -1) (9223372036854775806 4 9223372036854775808 1 -1) (-4 4 100 8 0) (-4 5 100 8 -1))
+      ;; The landed x86-64 answers: an empty null overlaps nothing, distinct
+      ;; high ranges keep their bits (0xb4 and 0xb5 over 4096 included), a
+      ;; tagged zero is an ordinary high address, and 2^64 has wrapped.
+      '((0 0 100 8 0) (9223372036854775806 4 9223372036854775808 1 1) (-4 4 100 8 -1)
+        (12970366926827028480 16 4096 16 0) (12970366926827032576 16 13042424520864960512 16 0)
+        (12970366926827032576 16 4096 16 0)))
+    "policy overlap classification"))
+
+;; An empty range shares no byte with a range around it. Only x86-64 lets that
+;; empty range sit at null, because AArch64 refuses an untagged zero outright.
+(def- empty-ranges! ((api (vec i64)) (a64 bool)) -> i64 !ffi
+  (overlap-cases! api '((104 0 100 8 0) (100 8 104 0 0)) "empty range overlaps nothing")
+  (let ((want (if a64 -1 0)))
+    (for-cases '((0 0 100 8) (100 8 0 0) (0 0 0 0)) (lambda ((c (list int))) -> i64
+      (must! (= (invoke api 11 (vec (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c)) 0) want)
+        (cat "empty null range " (str c)))))))
 
 ;; Strides, tapped inputs and output shapes have independent bounds.
-(def- invalid-shapes! ((api (vec i64)) (mode i64) (a (vec int)) (op i64) (dst i64) (src i64)) -> i64 !ffi
+(def- invalid-shapes! ((api (vec i64)) (mode i64) (a (vec int)) (op i64) (dst i64) (src i64) (a64 bool)) -> i64 !ffi
   (let ((top 1073741824))
     (cond
       ((fx< op 2)
@@ -377,7 +410,8 @@
        (must! (= (invoke api op (vec dst 0 src 0 4 top top 1) mode) -1) "transpose byte size overflow"))
       ((= op 5)
        (reject! api op a 3 4294967296 mode) (reject! api op (vec-set a 2 0) 3 -1 mode)
-       (must! (= (invoke api op (vec 3 4611686018427387903 0 0) mode) 0) "largest nonwrapping empty declaration"))
+       (must! (= (invoke api op (vec 3 4611686018427387903 0 0) mode) (if a64 -1 0))
+         "largest nonwrapping empty declaration, or far past 2^56 under TBI"))
       ((= op 6)
        (reject! api op a 6 6 mode) (reject! api op a 7 4 mode)
        (reject! api op (vec-set a 4 0) 6 6 mode))
@@ -393,7 +427,7 @@
 
 ;; All rejected and empty calls leave the full output unchanged. Adjacent used
 ;; ranges with overlapping declared capacities, and read/read aliasing, remain legal.
-(def- validation! ((api (vec i64)) (pg i64) (mode i64)) -> i64 (!ffi !try)
+(def- validation! ((api (vec i64)) (pg i64) (mode i64) (a64 bool)) -> i64 (!ffi !try)
   (with-buffers pg t '(512 220 51 51 3) (vec) (lambda ((ps (vec i64))) -> i64
     (let* ((dst (at ps 0)) (src (at ps 1)) (g (at ps 2)) (b (at ps 3)) (k (at ps 4))
            (cv (vec dst 45 src 45 k 3 9 5 1)) (tr (vec dst 210 src 210 2 5 3 7))
@@ -404,16 +438,101 @@
                       '(4 5 6) '(4 5 6) '(4 5 6 7 8 9) '(4 5 6))))
       (poison! dst 512)
       (each 0 11 (lambda ((op i64)) -> i64
-        (let* ((a (at rows op)) (ds (at dims op)) (ptrs (cond ((fx< op 2) '(0 2 4)) ((= op 2) '(0 2 4 6))
-                                                             ((= op 5) '(0)) (t '(0 2)))))
+        (let* ((a (at rows op)) (ds (at dims op)) (ptrs (ptr-slots op)))
           (declarations! api op mode a ptrs ds (if (= op 9) 5 (car ds)))
-          (invalid-shapes! api mode a op dst src)
+          (invalid-shapes! api mode a op dst src a64)
           (aliases! api op mode a (cdr ptrs) dst))))
       (must! (= (bad-index 0 512 (lambda ((i i64)) -> bool (= (bits-at dst i) 2779096485))) -1) "rejections wrote output")
       (fixture! src 16 1)
       (let ((next (ffi-ptr-add src 16)))
         (must! (= (invoke api 2 (vec src 16 next 12 next 12 next 12 4) mode) mode)
           "adjacent used ranges with overlapping capacities and read/read alias"))))))
+
+;; 2^56, the first address past the low bits AArch64 hardware actually uses.
+(def- tbi-top () -> int 72057594037927936)
+
+;; Every Top Byte Ignore rule for the exported byte-range checker, in both
+;; operand orders. Tags 0xb4 and 0xb5 and no tag at all name one address when
+;; their low bits match, whether the ranges match exactly, sit one 32-bit
+;; element apart, or share a single byte. Touching and separated ranges stay
+;; legal, while a tagged null fails even when a range is empty.
+(def- tbi-overlap! ((api (vec i64))) -> i64 !ffi
+  (let* ((top (tbi-top)) (b4 (* 180 top)) (b5 (* 181 top)) (p (+ b4 4096)) (q (+ b5 4096)))
+    (for-cases
+      (list (list p 16 q 16 1) (list p 16 4096 16 1) (list q 16 4096 16 1)
+            (list (+ top 4096) 16 4096 16 1) (list (+ (* 255 top) 4096) 16 q 16 1)
+            (list p 16 (+ b5 4100) 16 1) (list p 16 4100 16 1)
+            (list p 16 (+ b5 4092) 16 1) (list p 16 4092 16 1)
+            (list p 16 (+ b5 4111) 8 1) (list p 16 (+ b5 4112) 8 0) (list p 16 4112 8 0)
+            (list p 32 (+ b5 4104) 4 1) (list p 16 (+ b5 8192) 16 0)
+            (list p 16 8192 16 0) (list q 16 8192 16 0)
+            (list p 16 (+ b5 4100) 0 0) (list p 0 q 16 0) (list p 0 q 0 0)
+            (list b4 16 4096 16 -1) (list b5 16 4096 16 -1) (list b4 16 4096 0 -1)
+            (list b4 0 4096 16 -1) (list b5 0 4096 0 -1) (list b4 0 b5 0 -1)
+            (list 0 0 4096 16 -1)
+            (list (+ b4 (- top 16)) 16 4096 16 0) (list (+ b5 (- top 16)) 16 4096 0 0)
+            (list (- top 16) 16 4096 16 0) (list (+ b4 (- top 16)) 17 4096 0 -1)
+            (list (+ b5 (- top 16)) 17 4096 0 -1) (list (- top 16) 17 4096 0 -1)
+            (list (+ b4 (- top 1)) 1 4096 0 0) (list (+ b4 (- top 1)) 2 4096 0 -1)
+            (list 1 (- top 1) 4096 0 0) (list (+ b4 1) (- top 1) 4096 0 0)
+            (list 1 top 4096 0 -1) (list 4096 (- 18446744073709551616 4096) 8192 0 -1)
+            (list p 18446744073709551615 8192 0 -1) (list p top 8192 0 -1))
+      (lambda ((c (list int))) -> i64
+        (must! (= (invoke api 11 (vec (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c)) 0) (nth 4 c))
+          (cat "AArch64 TBI overlap " (str c)))
+        (must! (= (invoke api 11 (vec (nth 2 c) (nth 3 c) (nth 0 c) (nth 1 c)) 0) (nth 4 c))
+          (cat "AArch64 TBI overlap, operands swapped " (str c)))))))
+
+;; Require one exact TBI status and name the kernel and arguments when it differs.
+(def- tbi-call! ((api (vec i64)) (op i64) (a (vec int)) (mode i64) (want i64) (label str)) -> i64 !ffi
+  (must! (= (invoke api op a mode) want) (cat (at (names) op) " TBI " label " " (str a))))
+
+;; Every operand of every kernel, under no tag, 0xb4 and 0xb5. Synthetic
+;; tagged pointers reach only validation here, since an x86-64 host could not
+;; dereference them even though AArch64 hardware would: accepted calls are
+;; empty, and every live call below owes a refusal.
+(def- tbi-kernels! ((api (vec i64)) (mode i64)) -> i64 !ffi
+  (let* ((top (tbi-top)) (b4 (* 180 top)) (b5 (* 181 top))
+         (o (+ b4 65536)) (a (+ b5 4096)) (b 12288) (c (+ b4 20480))
+         (cv (vec o 45 a 45 b 3 9 5 1)) (tr (vec o 210 a 210 2 5 3 7))
+         (rows (vec cv cv (vec o 17 a 17 b 17 c 17 17) tr tr (vec o 19 19 0)
+                    (vec o 53 a 43 5 7 9 8) (vec o 40 a 43 5 7 9) (vec o 43 a 39 5 7 9)
+                    (vec o 88 a 35 5 7 1 2 3 1 0) (vec o 105 a 105 3 5 7)))
+         (works (vec 6 6 8 4 4 2 4 4 4 5 4)))
+    (each 0 11 (lambda ((op i64)) -> i64
+      (let* ((args (at rows op)) (empty (empty-args op args (at works op))) (ptrs (ptr-slots op)))
+        (tbi-call! api op empty mode 0 "disjoint tagged and untagged bases, empty")
+        (for-cases ptrs (lambda ((p i64)) -> i64
+          (let ((cap (at args (fx+ p 1))) (low (mod (at args p) top)))
+            (for-cases (list 0 b4 b5) (lambda ((tag int)) -> i64
+              (tbi-call! api op (vec-set empty p tag) mode -1 "null after untagging, empty")
+              (tbi-call! api op (vec-set args p tag) mode -1 "null after untagging, live")
+              (tbi-call! api op (vec-set (vec-set empty (fx+ p 1) 0) p tag) mode -1
+                "null after untagging, zero capacity")
+              (tbi-call! api op (vec-set empty p (+ tag low)) mode 0 "disjoint base retagged")
+              (let ((exact (+ tag (- top (* 4 cap)))))
+                (tbi-call! api op (vec-set empty p exact) mode 0 "declared span ending at 2^56")
+                (tbi-call! api op (vec-set empty p (+ exact 1)) mode -1 "span one byte past 2^56, empty")
+                (tbi-call! api op (vec-set args p (+ exact 1)) mode -1 "span one byte past 2^56, live")
+                (tbi-call! api op (vec-set (vec-set empty p exact) (fx+ p 1) (+ cap 1)) mode -1
+                  "one word past 2^56")))))))
+        ;; The output keeps tag 0xb4, so 0xb5 is the b4/b5 alias and the bare
+        ;; address is the b4/untagged one, exactly and one element either way.
+        (for-cases (cdr ptrs) (lambda ((i i64)) -> i64
+          (for-cases (list (+ b5 65536) 65536 (+ b5 65540) 65540 (+ b5 65532) 65532)
+            (lambda ((alias int)) -> i64
+              (tbi-call! api op (vec-set args i alias) mode -1 "live output alias under another tag"))))))))
+    ;; Untagging must not invent a read/read ban. Luma planes may share one
+    ;; address under three tags, and convolution taps may sit in its source.
+    (tbi-call! api 2 (vec o 17 (+ b4 4096) 17 (+ b5 4096) 17 4096 17 0) mode 0 "inputs may alias")
+    (each 0 2 (lambda ((op i64)) -> i64
+      (tbi-call! api op (vec o 45 (+ b4 4096) 45 (+ b5 4096) 3 0 5 1) mode 0 "inputs may alias")))))
+
+;; The checker once, then every kernel under both dispatch tokens, because
+;; validation owes the same answer before either arm is chosen.
+(def- tbi-checks! ((api (vec i64))) -> i64 !ffi
+  (tbi-overlap! api)
+  (each 0 2 (lambda ((mode i64)) -> i64 (tbi-kernels! api mode))))
 
 ;; One full vector and an odd tail must not evaluate an inactive lane with 0*Inf.
 (def- infinite-taps! ((api (vec i64)) (pg i64) (mode i64) (overflow i64)) -> i64 (!ffi !try)
@@ -518,10 +637,13 @@
   (let ((r (sh/exec-timeout 120 nil args "")))
     (must! (= (at r 0) 0) (cat (str args) ": " (at r 1) (at r 2))) (at r 1)))
 
-;; Build and link the verified object without generating or compiling C.
-(def- build! ((alien str) (target str) (source str) (stem str)) -> str (!exec !fs-ro)
+;; Build and link the verified object without generating or compiling C. The
+;; caller names the address selector, since passing one that does not match a
+;; shipped target is unsafe and only the TBI checks may do it on purpose.
+(def- build! ((alien str) (target str) (qdef str) (source str) (stem str)) -> str (!exec !fs-ro)
   (let ((obj (cat stem ".o")) (so (cat stem ".so")))
-    (step! (list alien "--file" source "--target" target "-Os" "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! (list alien "--file" source "--target" target "-Os" "--allow-fp-simd" "--verify-ir"
+                 "--quoted-def" qdef "--out-obj" obj))
     (step! (list "ld" "-shared" "-z" "defs" "-z" "noexecstack" "-o" so obj)) so))
 
 ;; Patch one unique expression inside exactly one named function.
@@ -567,28 +689,28 @@
   (car (s/split-ws (step! (list "sha256sum" (cat stem ".o"))))))
 
 ;; Refuse equivalent mutants and require a numeric/bit mismatch, not a build or loader error.
-(def- plant! ((alien str) (target str) (pg i64) (dir str) (source str) (fs (list Fault)) (seen (list str)))
+(def- plant! ((alien str) (target str) (qdef str) (pg i64) (dir str) (source str) (fs (list Fault)) (seen (list str)))
     -> i64 (!io !exec !fs !fs-ro !ffi !try)
   (if (null fs) (fx- (len seen) 1)
     (let* ((f (car fs)) (stem (cat dir "/fault-" (str (len seen)))) (path (cat stem ".als")))
       (write-file path (patch source (fault-fn f) (fault-old f) (fault-new f)))
-      (let* ((so (build! alien target path stem)) (hash (digest stem)))
+      (let* ((so (build! alien target qdef path stem)) (hash (digest stem)))
         (must! (not (member hash seen)) (cat "duplicate object bytes for " (fault-name f)))
         (with-api so (lambda ((api (vec i64))) -> i64
           (let ((i (fault-result! api pg f)))
             (must! (fx>= i 0) (cat "surviving fault " (fault-name f)))
             (print (cat "[PASS] caught " (fault-name f) " at word " (str i))) 0)))
-        (plant! alien target pg dir source (cdr fs) (cons hash seen))))))
+        (plant! alien target qdef pg dir source (cdr fs) (cons hash seen))))))
 
 ;; A source-only change must compile to the original bytes and pass every fault oracle.
-(def- planted! ((alien str) (target str) (pg i64) (dir str) (source str) (base str)) -> i64 (!io !exec !fs !fs-ro !ffi !try)
+(def- planted! ((alien str) (target str) (qdef str) (pg i64) (dir str) (source str) (base str)) -> i64 (!io !exec !fs !fs-ro !ffi !try)
   (let* ((noop (cat dir "/noop")) (path (cat noop ".als")) (hash (digest base)) (fs (faults)))
     (write-file path (patch source "def v128_layout_init" "(return (if" "; noop control\n  (return (if"))
-    (let ((so (build! alien target path noop)))
+    (let ((so (build! alien target qdef path noop)))
       (must! (equal (digest noop) hash) "noop changed the object bytes")
       (with-api so (lambda ((api (vec i64))) -> i64
         (for-cases fs (lambda ((f Fault)) -> i64 (must! (= (fault-result! api pg f) -1) "noop oracle failed"))))))
-    (let ((caught (plant! alien target pg dir source fs (list hash))))
+    (let ((caught (plant! alien target qdef pg dir source fs (list hash))))
       (must! (= caught (len fs)) "fault count")
       (print (cat "[PASS] " (str caught) "/" (str (len fs)) " byte-distinct numerical faults caught; byte-identical noop survived")) 0)))
 
@@ -608,16 +730,120 @@
 ;; Project-relative source path; never patch or replace the production file during tests.
 (def- kernel-path () -> str "ext/ml/rt_aln/cpu/simd/v128/simd_v128_layout.als")
 
-;; Exercise both tokens in the requested order, then run positive controls and mutations.
+;; Patch one expression that occurs once in the whole source. Both address
+;; groups define the same helper names, so the function-scoped mutator above
+;; cannot name the AArch64 copy, while each untagged expression is unique.
+(def- patch-once ((source str) (old str) (new str)) -> str
+  (let ((parts (s/split-str source old)))
+    (must! (= (len parts) 2) (cat "ambiguous TBI fault expression " old))
+    (cat (car parts) new (nth 1 parts))))
+
+;; One TBI fault and the safe probe that must expose it. Probes use the range
+;; checker or an empty fill, so a mutant that accepts a synthetic tagged
+;; pointer still never dereferences one on an x86-64 host.
+(struct TbiFault (name str) (old str) (new str) (kind i64) (want i64))
+
+;; Untagging each checker operand, its null and per-operand 2^56 rules, and the
+;; span check's untag and limit. The limit faults come in both directions,
+;; because accepting one byte too many and refusing an exact end are distinct.
+(def- tbi-faults () -> (list TbiFault)
+  (list
+    (make-tbifault "TBI overlap first untag" "(ua u64 (bit-and a 0x00ffffffffffffff))" "(ua u64 a)" 0 1)
+    (make-tbifault "TBI overlap second untag" "(ub u64 (bit-and b 0x00ffffffffffffff))" "(ub u64 b)" 1 1)
+    (make-tbifault "TBI overlap empty null" "(if (or (= ua 0) (= ub 0)"
+      "(if (or (and (!= an 0) (= ua 0)) (and (!= bn 0) (= ub 0))" 2 -1)
+    (make-tbifault "TBI overlap past 2^56" "(u> an (- 0x0100000000000000 ua))"
+      "(u> an (+ (- 0x0100000000000000 ua) 1))" 3 -1)
+    (make-tbifault "TBI overlap exact 2^56" "(u> an (- 0x0100000000000000 ua))"
+      "(u>= an (- 0x0100000000000000 ua))" 4 0)
+    (make-tbifault "TBI span untag" "(up u64 (bit-and p 0x00ffffffffffffff))" "(up u64 p)" 5 -1)
+    (make-tbifault "TBI span past 2^56" "(u<= (shl cap 2) (- 0x0100000000000000 up))"
+      "(u<= (shl cap 2) (+ (- 0x0100000000000000 up) 1))" 6 -1)
+    (make-tbifault "TBI span exact 2^56" "(u<= (shl cap 2) (- 0x0100000000000000 up))"
+      "(u< (shl cap 2) (- 0x0100000000000000 up))" 7 0)
+    (make-tbifault "TBI overlap second past 2^56" "(u> bn (- 0x0100000000000000 ub))"
+      "(u> bn (+ (- 0x0100000000000000 ub) 1))" 8 -1)
+    (make-tbifault "TBI overlap second exact 2^56" "(u> bn (- 0x0100000000000000 ub))"
+      "(u>= bn (- 0x0100000000000000 ub))" 9 0)
+    (make-tbifault "TBI span signed le wrap" "(u<= (shl cap 2) (- 0x0100000000000000 up))"
+      "(<= (shl cap 2) (- 0x0100000000000000 up))" 10 -1)))
+
+;; Read one fault probe through dlsym, exactly as the shipped TBI checks do.
+(def- tbi-probe! ((api (vec i64)) (kind i64)) -> i64 !ffi
+  (let* ((top (tbi-top)) (b4 (* 180 top)) (exact (+ b4 (- top 76))))
+    (cond
+      ((= kind 0) (invoke api 11 (vec (+ b4 4096) 16 4096 16) 0))
+      ((= kind 1) (invoke api 11 (vec 4096 16 (+ (* 181 top) 4096) 16) 0))
+      ((= kind 2) (invoke api 11 (vec b4 0 4096 16) 0))
+      ((= kind 3) (invoke api 11 (vec (+ b4 (- top 16)) 17 4096 0) 0))
+      ((= kind 4) (invoke api 11 (vec (+ b4 (- top 16)) 16 4096 0) 0))
+      ((= kind 5) (invoke api 5 (vec b4 19 0 0) 0))
+      ((= kind 6) (invoke api 5 (vec (+ exact 1) 19 0 0) 0))
+      ((= kind 7) (invoke api 5 (vec exact 19 0 0) 0))
+      ((= kind 8) (invoke api 11 (vec 4096 0 (+ b4 (- top 16)) 17) 0))
+      ((= kind 9) (invoke api 11 (vec 4096 0 (+ b4 (- top 16)) 16) 0))
+      (t (invoke api 5 (vec (+ b4 4096) 4611686018427387903 0 0) 0)))))
+
+;; Refuse equivalent TBI mutants and require the probe status itself to
+;; change, rather than settling for a build or loader error.
+(def- plant-tbi! ((alien str) (target str) (dir str) (source str) (fs (list TbiFault)) (seen (list str)))
+    -> i64 (!io !exec !fs !fs-ro !ffi !try)
+  (if (null fs) (fx- (len seen) 1)
+    (let* ((f (car fs)) (stem (cat dir "/tbi-fault-" (str (len seen)))) (path (cat stem ".als")))
+      (write-file path (patch-once source (tbifault-old f) (tbifault-new f)))
+      (let* ((so (build! alien target "v128-layout-a64" path stem)) (hash (digest stem)))
+        (must! (not (member hash seen)) (cat "duplicate object bytes for " (tbifault-name f)))
+        (with-api so (lambda ((api (vec i64))) -> i64
+          (let ((got (tbi-probe! api (tbifault-kind f))))
+            (must! (not (= got (tbifault-want f))) (cat "surviving fault " (tbifault-name f)))
+            (print (cat "[PASS] caught " (tbifault-name f) ": probe returned " (str got)
+                        ", owes " (str (tbifault-want f)))) 0)))
+        (plant-tbi! alien target dir source (cdr fs) (cons hash seen))))))
+
+;; Build the AArch64 definitions for the host and run them here. The selector
+;; picks the address rules while --target picks the instruction set, so an
+;; x86-64 host executes every TBI check in an x86-64-linux object and an
+;; AArch64 host simply runs its own native one.
+(def- tbi! ((alien str) (target str) (pg i64) (fp i64) (dir str) (source str)) -> i64 (!io !exec !fs !fs-ro !ffi !try)
+  (let* ((base (cat dir "/layout-a64")) (so (build! alien target "v128-layout-a64" (kernel-path) base))
+         (fs (tbi-faults)))
+    (with-api so (lambda ((api (vec i64))) -> i64
+      (overlap! api t)
+      (empty-ranges! api t)
+      (tbi-checks! api)
+      ;; Explicit a64 layout-span-ok capacity/wrap/signed-le bounds on tagged buffers (empty work, never dereferenced):
+      ;; cap = 2^62 (cap*4 wraps to 0), cap = 2^63 (high bit set), cap = 2^62-1 (cap*4 = -4 signed), and cap < need.
+      (let ((tb (+ (* 180 (tbi-top)) 4096)))
+        (must! (= (invoke api 5 (vec tb 4611686018427387904 0 0) 0) -1) "a64 span cap=2^62 must refuse")
+        (must! (= (invoke api 5 (vec tb -9223372036854775808 0 0) 0) -1) "a64 span cap=2^63 must refuse")
+        (must! (= (invoke api 5 (vec tb 4611686018427387903 0 0) 0) -1) "a64 span cap=2^62-1 must refuse")
+        (must! (= (invoke api 5 (vec tb 18 19 0) 0) -1) "a64 span cap<need must refuse"))
+      ;; Full validation and real work through the a64 definitions, on untagged buffers beside guard pages.
+      (each 0 2 (lambda ((mode i64)) -> i64
+        (validation! api pg mode t)
+        (arithmetic! api pg t mode)
+        (movement! api pg t mode fp)))
+      (for-cases fs (lambda ((f TbiFault)) -> i64
+        (must! (= (tbi-probe! api (tbifault-kind f)) (tbifault-want f))
+          (cat "shipped TBI fault probe " (tbifault-name f)))))))
+    (print "[PASS] AArch64 TBI natively: tagged null on empty and live shapes, exact 2^56, 0xb4/0xb5 and 0xb4/untagged aliases")
+    (let ((caught (plant-tbi! alien target dir source fs (list (digest base)))))
+      (must! (= caught (len fs)) "TBI fault count")
+      (print (cat "[PASS] " (str caught) "/" (str (len fs)) " byte-distinct TBI faults caught")) 0)))
+
+;; Exercise both tokens in the requested order, then run positive controls,
+;; numerical mutations, and the AArch64 TBI object with its own mutations.
 (def- suite! ((alien str) (target str) (pg i64) (fp i64) (overflow i64) (dir str)) -> i64 (!io !exec !fs !fs-ro !ffi !try)
-  (let* ((base (cat dir "/layout")) (so (build! alien target (kernel-path) base))
+  (let* ((a64 (equal target "aarch64-linux")) (qdef (if a64 "v128-layout-a64" "v128-layout-x64"))
+         (base (cat dir "/layout")) (so (build! alien target qdef (kernel-path) base))
+         (source (read-file (kernel-path)))
          (off (if (equal (sh/getenv "ALIEN_NO_SIMD") "1") 1 0)))
     (with-api so (lambda ((api (vec i64))) -> i64
-      (overlap! api)
-      (empty-ranges! api)
+      (overlap! api a64)
+      (empty-ranges! api a64)
       (for-cases (list off (fx- 1 off)) (lambda ((disable i64)) -> i64
         (let ((mode (mode! api disable)))
-          (validation! api pg mode)
+          (validation! api pg mode a64)
           (infinite-taps! api pg mode overflow)
           (rounding! api pg mode)
           (propagation! api pg mode fp)
@@ -630,7 +856,8 @@
         (progn (print "[BENCH] single-threaded, unpinned; -Os, five alternating samples after checked warm-ups; scalar/SIMD wall ns")
                (benchmark! api pg fp nil) (benchmark! api pg fp t)) 0)))
     (print (step! (list (car (sys-argv)) "--native-controls" so)))
-    (planted! alien target pg dir (read-file (kernel-path)) base))
+    (planted! alien target qdef pg dir source base)
+    (tbi! alien target pg fp dir source))
   (print "[PASS] test_simd_v128_layout") 0)
 
 ;; Linux glibc uses different FE_ALL_EXCEPT and FE_OVERFLOW encodings on the two architectures.

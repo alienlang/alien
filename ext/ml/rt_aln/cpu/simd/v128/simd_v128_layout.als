@@ -1,12 +1,52 @@
 ;;; Freestanding layout kernels for baseline x86-64 SSE2 and AArch64 NEON.
-;;; Build with --allow-fp-simd --verify-ir. The host owns ALIEN_NO_SIMD and passes
-;;; its choice to v128_layout_init; pass the resulting token as the final kernel argument.
+;;; Build with --allow-fp-simd --verify-ir and exactly one address selector:
+;;;
+;;;   --quoted-def v128-layout-x64 for --target x86-64-linux and x86-64-none
+;;;   --quoted-def v128-layout-a64 for --target aarch64-linux and aarch64-none
+;;;
+;;; Typed Alien-S has no arch-id query, so the caller picks address validation
+;;; at compile time and the selector must match --target. Omitting the
+;;; selector fails closed, because the file then contains no leaves. The host owns
+;;; ALIEN_NO_SIMD and passes its choice to v128_layout_init; pass the resulting
+;;; token as the final kernel argument.
 ;;; Capacities count 32-bit words. All pointers must be non-null, even for empty work.
 ;;; Declared spans must not wrap. Used spans must fit in signed byte offsets.
 ;;; Output and input used spans must be disjoint; inputs may alias each other.
 ;;; A strided used span includes inter-row gaps.
 ;;; Kernels return -1 for invalid input, 0 for empty or scalar work, 1 if a vector ran.
+;;;
+;;; The x86-64 selector keeps the landed full 64-bit checks unchanged. Null
+;;; means the address itself is zero, no range may wrap past 2^64, and
+;;; different top bytes are different memory. Its exported overlap checker
+;;; still treats an empty range as overlapping nothing, even at null.
+;;;
+;;; The AArch64 selector applies Top Byte Ignore (TBI), where the hardware
+;;; ignores bits[63:56]. Android MTE and HWASan tags such as 0xb4 and 0xb5
+;;; live in that byte, so validation untags every address copy with AND
+;;; 0x00ffffffffffffff before the null, range and overlap tests below.
+;;; Untagged zero counts as null and is refused even for empty work or an
+;;; empty range. A declared span or checked range may end exactly at 2^56,
+;;; but one byte past that limit is refused. The same low 56 bits under 0xb4
+;;; versus 0xb5, or 0xb4 versus untagged, are the same memory. Memory
+;;; accesses keep the caller's original tagged pointer, because only the
+;;; validation copies are untagged.
+;;;
+;;; A wrong selector is unsafe, not merely strict. The x64 definitions on
+;;; AArch64 would accept a tagged null, treat differently tagged aliases as
+;;; disjoint and then overwrite an unread input, and accept a span crossing
+;;; 2^56 whose accesses wrap in the low 56 bits. The a64 definitions on
+;;; x86-64 would strip meaningful high bits, reject valid high ranges, and
+;;; conflate distinct addresses. Only the test suite builds the a64
+;;; definitions for an x86-64 host. There, kernels get tagged pointers only in
+;;; refused or empty calls and do live work on the host's own addresses, and
+;;; the overlap checker never dereferences any pointer.
+;;; Inner quoted forms start at column zero so the test fault mutator still works.
 
+;; Shared kernels. The matching address group below supplies the two helpers
+;; that every kernel reaches through layout-span-ok and layout-disjoint, so
+;; this group is extracted only as part of v128-layout-x64 or v128-layout-a64.
+(def v128-layout-common ()
+  '(
 ;; Return a dispatch token without storing process-wide mutable state.
 (def v128_layout_init ((disable i64)) -> i64
   (return (if (= disable 0) 1 0)))
@@ -15,19 +55,9 @@
 (def v128_layout_has_simd ((simd i64)) -> i64
   (return (if (= simd 1) 1 0)))
 
-;; Classify unsigned half-open byte ranges, rejecting invalid spans even if the other is empty.
-(def v128_layout_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
-  (let ((ae u64 (+ a an)) (be u64 (+ b bn)))
-    (if (or (and (!= an 0) (or (= a 0) (u< ae a)))
-            (and (!= bn 0) (or (= b 0) (u< be b)))) (return -1))
-    (return (if (and (!= an 0) (!= bn 0) (u< a be) (u< b ae)) 1 0))))
-
-;; Check the full declared span, bounding its word count before scaling it to bytes.
-(def- layout-span-ok ((p u64) (cap i64) (need i64)) -> i64
-  (if (or (= p 0) (u> cap 0x3fffffffffffffff) (u> need 0x1fffffffffffffff) (u< cap need)) (return 0))
-  (return (if (u>= (+ p (shl cap 2)) p) 1 0)))
-
-;; Sizes passed here have already been bounded by valid declarations.
+;; Sizes passed here have already been bounded by valid declarations. The
+;; selected address group supplies v128_layout_check_overlap and layout-span-ok,
+;; and these two helpers are the only pointer validation in the file.
 (def- layout-disjoint ((out u64) (dn i64) (src u64) (sn i64)) -> i64
   (return (if (= (call-leaf v128_layout_check_overlap out (shl dn 2) src (shl sn 2)) 0) 1 0)))
 
@@ -347,3 +377,51 @@
             (set! x (+ x 1))))
         (set! y (+ y 1)))
       (return arm))))
+))
+
+;; Full 64-bit address validation for x86-64 targets, unchanged from the
+;; landed definitions.
+(def v128-layout-x64-addr ()
+  '(
+;; Classify unsigned half-open byte ranges, rejecting invalid spans even if the other is empty.
+(def v128_layout_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
+  (let ((ae u64 (+ a an)) (be u64 (+ b bn)))
+    (if (or (and (!= an 0) (or (= a 0) (u< ae a)))
+            (and (!= bn 0) (or (= b 0) (u< be b)))) (return -1))
+    (return (if (and (!= an 0) (!= bn 0) (u< a be) (u< b ae)) 1 0))))
+
+;; Check the full declared span, bounding its word count before scaling it to bytes.
+(def- layout-span-ok ((p u64) (cap i64) (need i64)) -> i64
+  (if (or (= p 0) (u> cap 0x3fffffffffffffff) (u> need 0x1fffffffffffffff) (u< cap need)) (return 0))
+  (return (if (u>= (+ p (shl cap 2)) p) 1 0)))
+))
+
+;; Top Byte Ignore address validation for AArch64 targets.
+(def v128-layout-a64-addr ()
+  '(
+;; Untag both bases before any test, because the hardware ignores the top byte.
+;; Untagged zero is null even for an empty range, and comparing each length
+;; with the room below 2^56 allows an end exactly there while refusing one
+;; byte more, without ever forming a wrapping end address.
+(def v128_layout_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
+  (let ((ua u64 (bit-and a 0x00ffffffffffffff)) (ub u64 (bit-and b 0x00ffffffffffffff)))
+    (if (or (= ua 0) (= ub 0)
+            (u> an (- 0x0100000000000000 ua))
+            (u> bn (- 0x0100000000000000 ub))) (return -1))
+    (return (if (and (!= an 0) (!= bn 0) (u< ua (+ ub bn)) (u< ub (+ ua an))) 1 0))))
+
+;; Untag the declared base before the null test, so a tagged null fails even
+;; when the work and the capacity are both empty. The word-count bound keeps
+;; cap*4 inside u64, and that byte count may use all the room below 2^56.
+(def- layout-span-ok ((p u64) (cap i64) (need i64)) -> i64
+  (let ((up u64 (bit-and p 0x00ffffffffffffff)))
+    (if (or (= up 0) (u> cap 0x3fffffffffffffff) (u> need 0x1fffffffffffffff) (u< cap need)) (return 0))
+    (return (if (u<= (shl cap 2) (- 0x0100000000000000 up)) 1 0))))
+))
+
+;; Full x86-64 module: 64-bit address validation, then the shared kernels. In the other order the compiler inlines
+;; less, and the object is 112 bytes larger.
+(def v128-layout-x64 () (append (v128-layout-x64-addr) (v128-layout-common)))
+
+;; Full AArch64 module: Top Byte Ignore validation, then the same kernels.
+(def v128-layout-a64 () (append (v128-layout-a64-addr) (v128-layout-common)))
