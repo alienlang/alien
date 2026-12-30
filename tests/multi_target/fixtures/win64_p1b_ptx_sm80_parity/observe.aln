@@ -1,0 +1,130 @@
+;;; Shared printers and digests for the p1b PTX sm80 parity fixtures.
+(module observe
+  (export flag row hex-u32 ptx-image count-sub strip-comments count-token directive-values)
+
+  ;; Encode booleans as a single stable ASCII digit.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Print one transcript row as label equals value.
+  (def row ((label str) (value str)) -> i64 !io (progn (print (cat label "=" value)) 0))
+
+  ;; Render one lowercase hex nibble.
+  (def- hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Format an unsigned 32-bit value as eight hex digits.
+  (def- hex-loop ((v i64) (shift i64) (out !strbuf)) -> str
+    (if (fx< shift 0) (strbuf-to-str out)
+      (hex-loop v (fx- shift 4) (strbuf-push-byte! out (hex-nib (fxand (fxshr v shift) 15))))))
+
+  ;; Render the low 32 bits of v as eight hex digits.
+  (def hex-u32 ((v i64)) -> str (hex-loop (fxand v 4294967295) 28 (strbuf-new 8)))
+
+  ;; Count newline characters in text from pos.
+  (def- lines-loop ((text str) (pos i64) (acc i64)) -> i64
+    (let ((nl (string-find text "\n" pos)))
+      (if (fx< nl 0) acc (lines-loop text (fx+ nl 1) (fx+ acc 1)))))
+
+  ;; Update an FNV-1a 32-bit digest over the rest of the text.
+  (def- fnv-loop ((text str) (i i64) (h i64)) -> i64
+    (if (fx>= i (len text)) (fxand h 4294967295)
+      (fnv-loop text (fx+ i 1) (fxand (fx* (fxxor h (byte text i)) 16777619) 4294967295))))
+
+  ;; Update a DJB2 32-bit digest over the rest of the text.
+  (def- djb-loop ((text str) (i i64) (h i64)) -> i64
+    (if (fx>= i (len text)) (fxand h 4294967295)
+      (djb-loop text (fx+ i 1) (fxand (fx+ (fx+ (fxshl h 5) h) (byte text i)) 4294967295))))
+
+  ;; Process one CRC-32 bit with the IEEE polynomial.
+  (def- crc-bits ((c i64) (k i64)) -> i64
+    (if (fx= k 0) c
+      (crc-bits (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)) (fx- k 1))))
+
+  ;; Update CRC-32 state over the rest of the text.
+  (def- crc-loop ((text str) (i i64) (c i64)) -> i64
+    (if (fx>= i (len text)) (fxand c 4294967295)
+      (crc-loop text (fx+ i 1) (crc-bits (fxxor c (byte text i)) 8))))
+
+  ;; Length, lines and three digests pin one emitted text in one row.
+  (def ptx-image ((text str)) -> str
+    (cat (str (len text)) ":" (str (lines-loop text 0 0)) ":"
+      (hex-u32 (fnv-loop text 0 2166136261)) ":" (hex-u32 (djb-loop text 0 5381)) ":"
+      (hex-u32 (fxxor (crc-loop text 0 4294967295) 4294967295))))
+
+  ;; Count non-overlapping occurrences of needle from pos.
+  (def- count-go ((text str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((hit (string-find text needle pos)))
+      (if (fx< hit 0) acc (count-go text needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+  ;; Count occurrences of needle in text.
+  (def count-sub ((text str) (needle str)) -> i64 (count-go text needle 0 0))
+
+  ;; Remove line and block comments, keeping line feeds.
+  (def- strip-line ((text str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i n) sb)
+      ((fx= (byte text i) 10) (strip-normal text (fx+ i 1) n (strbuf-push-byte! sb 10)))
+      (t (strip-line text (fx+ i 1) n sb))))
+
+  ;; Drop a block-comment body whole. The caller already wrote the single space that stands for it.
+  (def- strip-block ((text str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i n) sb)
+      ((and (fx< (fx+ i 1) n) (fx= (byte text i) 42) (fx= (byte text (fx+ i 1)) 47))
+       (strip-normal text (fx+ i 2) n sb))
+      (t (strip-block text (fx+ i 1) n sb))))
+
+  ;; Scan text once into one buffer. A line comment goes away up to its line feed, and a block comment becomes one
+  ;; space, so .maxn/* c */tid can never glue itself into .maxntid.
+  (def- strip-normal ((text str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i n) sb)
+      ((and (fx< (fx+ i 1) n) (fx= (byte text i) 47) (fx= (byte text (fx+ i 1)) 47))
+       (strip-line text (fx+ i 2) n sb))
+      ((and (fx< (fx+ i 1) n) (fx= (byte text i) 47) (fx= (byte text (fx+ i 1)) 42))
+       (strip-block text (fx+ i 2) n (strbuf-push-byte! sb 32)))
+      (t (strip-normal text (fx+ i 1) n (strbuf-push-byte! sb (byte text i))))))
+
+  ;; Return text with double-slash and slash-star comments removed.
+  (def strip-comments ((text str)) -> str (strbuf-to-str (strip-normal text 0 (len text) (strbuf-new (len text)))))
+
+  ;; Check the byte before a hit starts a fresh token.
+  (def- boundary-ok ((text str) (hit i64)) -> bool
+    (or (fx<= hit 0)
+        (let ((b (byte text (fx- hit 1))))
+          (or (fx<= b 32) (fx= b 59) (fx= b 123)))))
+
+  ;; Count token-aligned hits in already-stripped text from pos.
+  (def- count-token-go ((text str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((hit (string-find text needle pos)))
+      (cond
+        ((fx< hit 0) acc)
+        ((boundary-ok text hit) (count-token-go text needle (fx+ hit (len needle)) (fx+ acc 1)))
+        (t (count-token-go text needle (fx+ hit 1) acc)))))
+
+  ;; Count token-aligned directive hits. Callers pass comment-stripped text, stripped once for every row.
+  (def count-token ((text str) (needle str)) -> i64
+    (count-token-go text needle 0 0))
+
+  ;; End of the value that starts at i: the first blank, control byte, semicolon, paren, comma or brace.
+  (def- value-end ((text str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((let ((b (byte text i)))
+         (or (fx<= b 32) (fx= b 59) (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 123) (fx= b 125)))
+       i)
+      (t (value-end text (fx+ i 1) n))))
+
+  ;; Collect the value of every token-aligned directive from pos, in emitted order.
+  (def- values-go ((text str) (needle str) (pos i64) (acc (list str))) -> (list str)
+    (let ((hit (string-find text needle pos)))
+      (cond
+        ((fx< hit 0) (reverse acc))
+        ((boundary-ok text hit)
+         (let* ((start (fx+ hit (len needle))) (end (value-end text start (len text))))
+           (values-go text needle (if (fx> end start) end start) (cons (sub text start end) acc))))
+        (t (values-go text needle (fx+ hit 1) acc)))))
+
+  ;; Exact directive values in already-stripped text, comma-joined, or <none> when none survived.
+  (def directive-values ((text str) (needle str)) -> str
+    (let ((vs (values-go text needle 0 nil)))
+      (if (null vs) "<none>" (string-join vs ",")))))

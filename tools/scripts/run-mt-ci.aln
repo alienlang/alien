@@ -217,6 +217,7 @@
 (def- heavy-names-3 () -> (list str)
   (list "win64_game_hud_web_core_aql_multi_parity_test.aln"
     "win64_ml_mobile_bpe_parity_test.aln"
+    "win64_p1b_ptx_sm80_parity_test.aln"
     "win64_pqc_keysched_parity_test.aln"
     "win64_db_mobile_profiles_core_search_parity_test.aln"
     "win64_arrow_ipc_dump_ai_memory_web_live_aml_sexp_parity_test.aln"

@@ -1,0 +1,94 @@
+;;; Print quant PTX rows for comparison with the fixed transcript.
+(import p1b_frontier_ptx_quant_sm80 :as q)
+(import observe :as o)
+
+;; One forward cursor over comment-stripped text. The cursor only moves ahead, so collecting every entry
+;; name with its offset takes a single pass, and the image rows below reuse those offsets.
+(def- collect-entries ((text str) (pos i64) (names (list str)) (offs (list i64))) -> (pair (list str) (list i64))
+  (let ((hit (string-find text ".visible .entry " pos)))
+    (if (fx< hit 0) (cons (reverse names) (reverse offs))
+      (let* ((start (fx+ hit 16)) (end (string-find text "(" start)))
+        (if (fx< end 0) (cons (reverse (cons "<absent>" names)) (reverse (cons hit offs)))
+          (collect-entries text (fx+ end 1) (cons (sub text start end) names) (cons hit offs)))))))
+
+;; Return the last name on a non-empty list.
+(def- last-str ((xs (list str))) -> str
+  (if (null (cdr xs)) (car xs) (last-str (cdr xs))))
+
+;; Return the stripped text of entry k, from its recorded offset to the next recorded offset.
+(def- entry-slice ((text str) (offs (list i64)) (k i64) (total i64)) -> str
+  (sub text (nth k offs) (if (fx< (fx+ k 1) total) (nth (fx+ k 1) offs) (len text))))
+
+;; Synthetic text whose line and block comments hide fake directives, entries and returns.
+(def- synthetic () -> str
+  "// .version 7.0 .target sm_90\n/* .version 7.5 .address_size 32 */.version 8.0\n.target sm_80\n// .address_size 16\n.address_size 64\n.maxn/* c */tid 256\n// .visible .entry k_fake(\n/* .visible .entry k_block( ret; */\n.visible .entry k_real(.param .u64 p) { ret; }\n")
+
+;; Print rows for the quant bundle and terminate with complete. Header values, the roster and the opcode
+;; tallies all read one comment-stripped copy of the bundle, while whole, head, tail and chunk images
+;; digest the raw emitted text.
+(def xa-cli-main () -> i64 !io
+  (let* ((text (q/p1b-quant-sm80-ptx-str))
+         (active (o/strip-comments text))
+         (entries (collect-entries active 0 nil nil))
+         (names (car entries))
+         (offs (cdr entries))
+         (total (len names))
+         (syn (synthetic))
+         (syn-active (o/strip-comments syn)))
+    (progn
+      (o/row "hdr_version_active" (str (o/count-token active ".version ")))
+      (o/row "hdr_version_values" (o/directive-values active ".version "))
+      (o/row "hdr_target_active" (str (o/count-token active ".target ")))
+      (o/row "hdr_target_values" (o/directive-values active ".target "))
+      (o/row "hdr_addr_active" (str (o/count-token active ".address_size ")))
+      (o/row "hdr_addr_values" (o/directive-values active ".address_size "))
+      (o/row "hdr_version_raw" (str (o/count-sub text ".version ")))
+      (o/row "hdr_target_raw" (str (o/count-sub text ".target ")))
+      (o/row "hdr_addr_raw" (str (o/count-sub text ".address_size ")))
+      (o/row "roster_count" (str total))
+      (o/row "roster_first" (car names))
+      (o/row "roster_last" (last-str names))
+      (o/row "roster_names" (string-join names ","))
+      (o/row "whole_len" (str (len text)))
+      (o/row "whole_len_hex" (o/hex-u32 (len text)))
+      (o/row "whole_lines" (str (o/count-sub text "\n")))
+      (o/row "cnt_entry" (str (o/count-sub active ".visible .entry ")))
+      (o/row "cnt_ret" (str (o/count-sub active "ret;")))
+      (o/row "cnt_bar" (str (o/count-sub active "bar.sync")))
+      (o/row "cnt_shfl" (str (o/count-sub active "shfl.sync")))
+      (o/row "cnt_mma" (str (o/count-sub active "mma.sync")))
+      (o/row "cnt_atom_global" (str (o/count-sub active "atom.global")))
+      (o/row "cnt_atom_shared" (str (o/count-sub active "atom.shared")))
+      (o/row "cnt_ldglobal" (str (o/count-sub active "ld.global")))
+      (o/row "cnt_stglobal" (str (o/count-sub active "st.global")))
+      (o/row "cnt_stshared" (str (o/count-sub active "st.shared")))
+      (o/row "cnt_ldshared" (str (o/count-sub active "ld.shared")))
+      (o/row "cnt_fma" (str (o/count-sub active "fma.rn")))
+      (o/row "cnt_setp" (str (o/count-sub active "setp.")))
+      (o/row "cnt_ldparam" (str (o/count-sub active "ld.param")))
+      (o/row "cnt_reg" (str (o/count-sub active ".reg ")))
+      (o/row "cnt_shared" (str (o/count-sub active ".shared ")))
+      (o/row "proof_version_raw" (str (o/count-sub syn ".version ")))
+      (o/row "proof_version_values" (o/directive-values syn-active ".version "))
+      (o/row "proof_target_raw" (str (o/count-sub syn ".target ")))
+      (o/row "proof_target_values" (o/directive-values syn-active ".target "))
+      (o/row "proof_addr_raw" (str (o/count-sub syn ".address_size ")))
+      (o/row "proof_addr_values" (o/directive-values syn-active ".address_size "))
+      (o/row "proof_entry_raw" (str (o/count-sub syn ".visible .entry ")))
+      (o/row "proof_entry_names" (string-join (car (collect-entries syn-active 0 nil nil)) ","))
+      (o/row "proof_ret_raw" (str (o/count-sub syn "ret;")))
+      (o/row "proof_ret_active" (str (o/count-sub syn-active "ret;")))
+      (o/row "proof_glue_maxntid" (str (o/count-sub syn-active ".maxntid")))
+      (o/row "proof_glue_split" (str (o/count-sub syn-active ".maxn tid")))
+      (o/row "proof_stripped_len" (str (len syn-active)))
+      (o/row "first_is_version" (o/flag (fx= (string-find text ".version " 0) 0)))
+      (o/row "whole_image" (o/ptx-image text))
+      (o/row "head_image" (o/ptx-image (sub text 0 16384)))
+      (o/row "tail_image" (o/ptx-image (sub text (fx- (len text) 16384) (len text))))
+      (o/row "entry0_image" (o/ptx-image (entry-slice active offs 0 total)))
+      (o/row "entry_last_image" (o/ptx-image (entry-slice active offs (fx- total 1) total)))
+      (o/row "entry_mid_image" (o/ptx-image (entry-slice active offs 19 total)))
+      (o/row "chunk0_image" (o/ptx-image (sub text 0 65536)))
+      (o/row "chunk_last_image" (o/ptx-image (sub text (fx- (len text) 65536) (len text))))
+      (print "complete")
+      0)))
