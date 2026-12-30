@@ -380,7 +380,10 @@
               (match (open-lock-fd dir mode)
                 ((res/Err e) (dbt/db-err e ""))
                 ((res/Ok lkfd)
-                 (match (create-init-files dir mode (st/dbengine-snap eng0))
+                 ;; Look again under the lock: whoever held it can have made a database here since the look above.
+                 (match (match (create-preflight dir)
+                          ((res/Err e) (dbt/db-err e ""))
+                          ((res/Ok _) (create-init-files dir mode (st/dbengine-snap eng0))))
                    ((res/Err e) (let ((_ (fd-close lkfd))) (dbt/db-err e "")))
                    ((res/Ok wfd)
                     (res/Ok (make-diskdb dir mode 1 36 ckpt-thresh eng0 ctbl wfd lkfd

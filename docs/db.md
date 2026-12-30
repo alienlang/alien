@@ -337,6 +337,12 @@ handles, and with them their locks:
       (stor/disk-db-close ddb-fenced)))))
 ```
 
+`disk-db-create` and `pitr-restore-to-dir` look and write under the `LOCK` of their directory, so neither writes over a
+database that was made there while it ran. They refuse a directory that somebody else has locked.
+`pitr-restore-to-dir` also refuses a database whose `MANIFEST` is missing; a restore that was stopped can leave files
+with rows that look like one: delete them only if you don't need the rows. **Known problem:** `disk-db-create` looks for
+`MANIFEST` only. Don't call it on a directory that has lost it, or it writes over the rows there.
+
 ### Known problem: older handles aren't refused (`db.storage`)
 
 Every commit, group commit, checkpoint and [`db.pitr`](#known-problem-archiving-after-a-restore-dbpitr) vacuum that

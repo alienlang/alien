@@ -10,6 +10,7 @@
 (import db.types :as dbt)
 (import db.store :as st)
 (import db.storage :as stor)
+(import db.wal :as wal)
 (import db.vector :as vec)
 (import db.fts :as fts)
 (import db.pitr :as pitr)
@@ -255,12 +256,23 @@
                              (ok2 (fx= (row-bal (stor/diskdb-snap rd2) 7) 700))
                              (_c2 (stor/disk-db-close rd2)))
                         (and ok1 ok2))))))
+         ;; 6b. No restore into a database that has lost its MANIFEST, nor into a directory whose LOCK somebody holds.
+         (ok-lost (chk "pitr-restore-to-dir-refuses-database-without-manifest"
+                    (let* ((_u (sys-unlink (cat rest-dir "/MANIFEST"))) (was (read-file (cat rest-dir "/wal.1.adbw"))))
+                      (and (err-has-p (pitr/pitr-restore-to-dir bkp-dir arch-dir (pitr/PitrTargetLsn k-lsn)
+                                                                rest-dir (stor/DurableTier2Sync)) "MANIFEST is missing")
+                           (equal (read-file (cat rest-dir "/wal.1.adbw")) was)))))
+         (ok-held (chk "pitr-restore-to-dir-refuses-locked-directory"
+                    (let* ((held (cat rest-dir "-held")) (_m (sys-mkdir held)) (lk (wal/wal-take-lock held))
+                           (r (pitr/pitr-restore-to-dir bkp-dir arch-dir (pitr/PitrTargetLsn k-lsn) held (stor/DurableTier2Sync)))
+                           (_c (fd-close lk)))
+                      (and (fx>= lk 0) (err-has-p r "database locked") (null (sys-stat (cat held "/ckpt.1.adbc")))))))
          ;; 7. Fail-closed target before base-lsn and before backup-ts.
          (ok-pre-lsn (chk "pitr-target-before-base-lsn-fails"
                        (err-has-p (pitr/pitr-restore-to-lsn bkp-dir arch-dir (fx- base-lsn 1)) "range:")))
          (ok-pre-ts (chk "pitr-target-before-backup-ts-fails"
                       (err-has-p (pitr/pitr-restore-to-ts bkp-dir arch-dir 999) "range:"))))
-    (and ok-bkp ok-vb ok-va ok-lsn ok-ts ok-lat ok-dir ok-pre-lsn ok-pre-ts)))
+    (and ok-bkp ok-vb ok-va ok-lsn ok-ts ok-lat ok-dir ok-lost ok-held ok-pre-lsn ok-pre-ts)))
 
 ;; ---------------------------------------------------------------------------
 ;; Suite 2: Corruption, Missing Segment Gap & Truncated WAL Tail Torture

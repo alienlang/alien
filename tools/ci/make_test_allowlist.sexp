@@ -545,6 +545,7 @@
       "tests/db/ssi_test.aln"
       "tests/db/storage/btree_append_test.aln"
       "tests/db/storage/ckpt_pieces_test.aln"
+      "tests/db/storage/create_lock_test.aln"
       "tests/db/storage/fuzz_storage_wire_test.aln"
       "tests/db/storage/fuzz_wave5_test.aln"
       "tests/db/storage/heap_first_test.aln"

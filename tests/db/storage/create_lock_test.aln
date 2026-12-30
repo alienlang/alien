@@ -1,0 +1,116 @@
+;;; tests/db/storage/create_lock_test.aln -- disk-db-create and pitr-restore-to-dir look and write under LOCK
+;;; Run with: build/alien -O2 --lib-dir lib --file tests/db/storage/create_lock_test.aln --run main
+;;; Create looked for MANIFEST before it took the lock and not again, and pitr-restore-to-dir took no lock. So each
+;;; could write over a database that the other, or a second create, had made in between, after its commits were
+;;; acknowledged.
+;;; 1. Under strace, a create waits for the lock while another process makes a database there, or restores one there:
+;;;    refused, the rows are there.
+;;; 2. Under strace, a restore waits to give its first file its name while another process creates there: that create is
+;;;    refused, the restored rows are there.
+;;; 3. Under strace, a create is killed at each of its writes, syncs, renames and opens: a second create works, unless
+;;;    MANIFEST had got its name, and then it is refused.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as stor)
+(import db.pitr :as pitr)
+(import sh :as sh)
+
+(def- chk ((label str) (ok-p bool)) -> bool !io
+  (if ok-p t (progn (print (cat "[FAIL] create_lock_test: " label)) nil)))
+(def- (must a) ((r (res/Result a dbt/DbErr))) -> a (match r ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+(def- finds ((s str) (x str)) -> bool (fx>= (string-find s x 0) 0))
+(def- T2 () -> stor/DurabilityMode (stor/DurableTier2Sync))
+
+(def- table () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil 'full))
+(def- row ((x st/DbTxn) (i i64)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+  (match (st/db-txn-put x 1 (dbt/make-dbrow i (vec (dbt/DbInt i))))
+    ((res/Ok y) (res/Ok (cons y t))) ((res/Err e) (res/Err e))))
+;; Commits row i, and the table with row 1.
+(def- commit ((d stor/DiskDb) (i i64)) -> stor/DiskDb (!fs !try)
+  (match (stor/disk-db-exec-txn-checked d
+           (lambda ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+             (if (fx> i 1) (row x i)
+               (match (st/db-txn-create-table x (table)) ((res/Ok y) (row y i)) ((res/Err e) (res/Err e))))))
+    ((stor/DiskTxnOk y _) y) ((stor/DiskTxnErr _ e) (error (dbt/db-err-msg e)))))
+(def- create ((dir str)) -> (res/Result stor/DiskDb dbt/DbErr) (!fs !fs-ro !try)
+  (stor/disk-db-create dir "0123456789abcdef" (T2) 0 0))
+;; "created", or the error of a create in dir.
+(def- tried ((dir str)) -> str (!fs !fs-ro !try)
+  (match (create dir)
+    ((res/Ok d) (let ((_ (stor/disk-db-close d))) "created")) ((res/Err e) (dbt/db-err-msg e))))
+;; The rows of the database in dir, or -1.
+(def- rows ((dir str)) -> i64 (!fs !fs-ro !try)
+  (match (stor/disk-db-open-mode dir 0 0 (T2))
+    ((res/Err _) -1)
+    ((res/Ok d) (let ((_ (stor/disk-db-close d))) (st/db-snap-count (stor/diskdb-snap d) 1)))))
+;; A database with rows 1 and 2, closed.
+(def- make ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((_ (stor/disk-db-close (commit (commit (must (create dir)) 1) 2)))) t))
+
+;; Strace children.
+(def child-create ((dir str)) -> str (!fs !fs-ro !try) (tried dir))
+(def child-make ((dir str)) -> str (!fs !fs-ro !try) (let ((_ (make dir))) "made"))
+(def child-restore ((bk str) (dir str)) -> str (!fs !fs-ro !try)
+  (match (pitr/pitr-restore-to-dir bk "" (pitr/PitrTargetLatest) dir (T2))
+    ((res/Ok d) (let ((_ (stor/disk-db-close d))) "restored")) ((res/Err e) (dbt/db-err-msg e))))
+(def- quoted ((xs (list str))) -> str (if (null xs) "" (cat "'" (car xs) "' " (quoted (cdr xs)))))
+(def- child-cmd ((child str) (args (list str))) -> (list str) !io
+  (list (car (sys-argv)) "--call" child "--args"
+        (cat "(\"" (car args) "\"" (if (null (cdr args)) "" (cat " \"" (car (cdr args)) "\"")) ")")))
+;; What slow, under strace with these options, and then other say. other starts 1.2 s after slow.
+(def- raced ((sp str) (dir str) (opts (list str)) (slow (list str)) (other (list str)))
+    -> (pair str str) (!io !fs !fs-ro !exec)
+  (let* ((_m (sh/mkdir-p dir)) (out (cat dir ".out"))
+         (first (quoted (append (append (list sp "-f" "-o" "/dev/null") opts) slow)))
+         (r (sys-exec (list "/bin/sh" "-c" (cat first "> '" out "' 2>&1 & sleep 1.2; " (quoted other) "; wait")) "")))
+    (cons (read-file out) (nth 1 r))))
+
+;; 1.
+(def- late ((sp str) (dir str) (other (list str)) (said str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((r (raced sp dir (list "-e" "inject=flock:delay_enter=3000000") (child-cmd "child-create" (list dir)) other)))
+    (chk (cat "a create that waits for the lock: " (car r) "; the other: " (cdr r))
+         (and (finds (cdr r) said) (finds (car r) "database already exists at: ") (fx= (rows dir) 2)))))
+;; 2.
+(def- during ((sp str) (bk str) (dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((r (raced sp dir (list "-e" "inject=rename,renameat,renameat2:delay_enter=3000000:when=1")
+             (child-cmd "child-restore" (list bk dir)) (child-cmd "child-create" (list dir)))))
+    (chk (cat "a create while a restore writes: " (cdr r) "; the restore: " (car r))
+         (and (finds (car r) "restored") (finds (cdr r) "database locked: ") (fx= (rows dir) 2)))))
+;; 3. Kills a create at call k, k + 1, .. of sc, and tries again each time.
+(def- killed ((sp str) (dir str) (sc str) (k i64)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((_r (sh/rm-rf dir))
+         (r (sys-exec (append (list sp "-f" "-o" "/dev/null" "-e" (cat "inject=" sc ":signal=KILL:when=" (str k)))
+                              (child-cmd "child-create" (list dir))) ""))
+         (named (not (null (sys-stat (cat dir "/MANIFEST"))))) (again (tried dir)))
+    (if (finds (nth 1 r) "created")
+      (chk (cat sc ": no call was killed") (fx> k 1))
+      (and (chk (cat "create killed at " sc " " (str k) ", again: " again)
+                (equal again (if named (cat "conflict: database already exists at: " dir) "created")))
+           (killed sp dir sc (fx+ k 1))))))
+
+;; True when this binary is an x86-64 ELF: under qemu-user strace would trace the emulator.
+(def- x86-64-p () -> bool (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file (car (sys-argv)))))))
+    (and (eq (vec-ref r 0) 'ok) (fx>= (len (vec-ref r 1)) 20) (fx= (at (vec-ref r 1) 18) 62))))
+(def- faults ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((w (sh/which "strace")) (sp (if (stringp w) w "")) (d (lambda ((s str)) -> str (cat root "/" s))))
+    (if (or (equal sp "") (not (x86-64-p))
+            (not (fx= (car (sys-exec (list sp "-f" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS" "/bin/true") ""))
+                   0)))
+      (progn (print "[SKIP] create_lock_test: strace not found, cannot trace, or not x86-64") t)
+      (let* ((_m (make (d "src"))) (src (must (stor/disk-db-open-mode (d "src") 0 0 (T2))))
+             (_b (must (pitr/pitr-backup-online src (d "bk") 1))) (_c (stor/disk-db-close src)))
+        (and (late sp (d "a") (child-cmd "child-make" (list (d "a"))) "made")
+             (late sp (d "b") (child-cmd "child-restore" (list (d "bk") (d "b"))) "restored")
+             (during sp (d "bk") (d "c"))
+             (killed sp (d "k") "pwrite64" 1) (killed sp (d "k") "fdatasync" 1)
+             (killed sp (d "k") "renameat,renameat2" 1)
+             (killed sp (d "k") "fsync" 1) (killed sp (d "k") "openat" 1))))))
+
+(def main () -> str (!io !fs !fs-ro !try !exec)
+  (let ((ok (sh/with-temp-dir "alien_create_lock"
+              (lambda ((root str)) -> bool (faults root)))))
+    (if ok "CREATE_LOCK_OK" (error "create_lock_test: FAILED (see the [FAIL] line above)"))))
