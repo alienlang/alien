@@ -8,8 +8,9 @@
 ;;; fdatasync failing (EIO) at each sync and a kill at the rename or the directory fsync: every case must reopen to
 ;;; the full model. The fresh-load batch encoder of db.pager_inline (inl-encode-batch) is checked word for word
 ;;; against inl-encode-typed over 1 to 20 columns of every type, edge values and the 64-byte inline limit.
-;;; An open of another process that has opened pager.db but not yet locked it while this one vacuums (strace holds it
-;;; there) writes into the new file or is refused, never into the old one.
+;;; An open beside a vacuum (strace stops one of the two behind a call): it writes into the new file or is refused,
+;;; never into the old one, and gets in nowhere between the rename and the vacuum's new handle. pager.wal is opened under
+;;; the lock, and a file number that says nothing is refused.
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/storage/w14_pager_vacuum_test.aln --run main
 
 (import db.pager :as pg)
@@ -487,60 +488,114 @@
 ;; An open against a vacuum
 ;; ---------------------------------------------------------------------------
 
-;; Child (run under strace, which holds its first flock): open dir, and put 500 more keys when the open works.
+(def- open-fds () -> i64 (!fs-ro !try) (len (sys-readdir "/proc/self/fd")))
+
+;; Child (run under strace): open dir, put 500 more keys when that works, and end without a checkpoint.
 (def- race-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
-  (let* ((n (len (sys-readdir "/proc/self/fd")))
+  (let* ((n (open-fds))
          ((s !i64-vec) (pg/pager-open dir 64 1))
          (e (perr s))
-         (m (len (sys-readdir "/proc/self/fd")))
-         (rc (if (fx= e 0) (pg/pager-close (pg/pager-commit (kput s 1000 1500 0))) (pg/pager-crash-close s)))
-         (_p (print (cat "w14 race child err=" (str e) " rc=" (str (if (fx= e 0) rc 0)) " left=" (str (if (fx= e 0) 0 (fx- m n)))))))
+         (rc (if (fx= e 0) (pg/pager-crash-close (kput s 1000 1500 0)) (let ((_c (pg/pager-crash-close s))) 0)))
+         (m (open-fds))
+         (_p (print (cat "w14 race child err=" (str e) " rc=" (str rc) " left=" (str (fx- m n))))))
     0))
 
 ;; Run script with the arguments args; 0 when it ends with status 0.
 (def- race-sh ((script str) (args (list str))) -> i64 !exec (car (sys-exec (append (list "/bin/sh" "-c" script) args) "")))
 
-;; Close the handle s of the vacuum, after one more row when it is kept until the other process has ended; else before that. 0 when
-;; the other process ended and the handle closed well.
-(def- race-end ((s !i64-vec) (keep bool) (out str)) -> i64 (!fs !fs-ro !try !exec)
-  (let* ((script "i=0; while [ $i -lt 6000 ]; do grep -q 'race child' \"$0\" && exit 0; sleep 0.01; i=$((i+1)); done; exit 1"))
-    (if keep
-      (let* ((w (race-sh script (list out))) (c (pg/pager-close (pg/pager-commit (kput s 2000 2001 0))))) (if (fx= c 0) w 1))
-      (let* ((c (pg/pager-close s)) (w (race-sh script (list out)))) (if (fx= c 0) w 1)))))
+;; Start this program with --call main -- mode dir under strace with the options opts, which stop it with SIGSTOP behind one call, and
+;; wait until it stands there. Output: dir.out, the trace dir.log, the status dir.rc when it is over. 0 when it stands.
+(def- stop-start ((self str) (opts str) (mode str) (dir str)) -> i64 !exec
+  (race-sh (cat "rm -f \"$2.rc\" \"$2.log\"; (strace -f -qq -o \"$2.log\" " opts " \"$0\" --call main -- \"$1\" \"$2\"; echo $? > \"$2.rc\") > \"$2.out\" 2>&1 & "
+             "i=0; while [ $i -lt 3000 ]; do grep -q 'stopped by SIGSTOP' \"$2.log\" 2>/dev/null && exit 0; [ -e \"$2.rc\" ] && exit 2; sleep 0.02; i=$((i+1)); done; exit 1")
+    (list self mode dir)))
+;; Let it go on and wait until it is over. 0 when it ended with status 0.
+(def- stop-end ((dir str)) -> i64 !exec
+  (race-sh (cat "kill -CONT $(grep -m1 'stopped by SIGSTOP' \"$0.log\" | cut -d' ' -f1); i=0; while [ $i -lt 6000 ]; do [ -e \"$0.rc\" ] && exit $(cat \"$0.rc\"); sleep 0.02; i=$((i+1)); done; "
+             "kill -9 $(grep -m1 'stopped by SIGSTOP' \"$0.log\" | cut -d' ' -f1); exit 1")
+    (list dir)))
+;; The number of lines of the trace of dir that contain what.
+(def- traced ((dir str) (what str) (n i64)) -> bool !exec (fx= (race-sh "[ $(grep -c -- \"$1\" \"$0.log\") -eq \"$2\" ]" (list dir what (str n))) 0))
+(def- said ((dir str) (want str)) -> bool !fs-ro (fx>= (string-find (read-file (cat dir ".out")) want 0) 0))
+;; A plain pager with keys 0..999 in dir, closed. 0 when that worked.
+(def- thousand ((dir str)) -> i64 (!fs !fs-ro !try) (pg/pager-close (kput (pg/pager-open dir 64 1) 0 1000 0)))
+;; The rows of dir, or -1 when it does not open.
+(def- rows-left ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* (((r !i64-vec) (pg/pager-open dir 64 1)) (e (perr r)) (n (i64-vec-ref r (pg/pager-ix-rows))) (c (pg/pager-close r))) (if (and (fx= e 0) (fx= c 0)) n -1)))
 
-;; The open of another process has pager.db open and has yet to lock it (strace holds its flock for 5 s) while this one vacuums:
-;; pager.db is another file then. The other open has to take that one, or be refused while this handle is kept; it must not write into
-;; the file that is gone. keep: the handle stays open until the other process has ended.
-(def- race-case ((root str) (self str) (keep bool)) -> bool (!io !fs !fs-ro !try !exec)
-  (let* ((dir (cat root (if keep "/race-kept" "/race-closed"))) (out (cat dir ".out"))
-         (rc0 (pg/pager-close (kput (pg/pager-open dir 64 1) 0 1000 0)))
-         (started (race-sh "/usr/bin/strace -f -qq -o \"$1.log\" -e trace=flock -e inject=flock:delay_enter=5000000:when=1 \"$0\" --call main -- --w14-race-child \"$1\" > \"$1.out\" 2>&1 &" (list self dir)))
-         (opened (race-sh "i=0; while [ $i -lt 3000 ]; do ls -l /proc/[0-9]*/fd 2>/dev/null | grep -qF -- \"-> $0/pager.wal\" && exit 0; sleep 0.01; i=$((i+1)); done; exit 1" (list dir)))
+;; Behind the open of pager.db and before its lock.
+(def- AT-OPEN ((dir str)) -> str (cat "-P '" dir "/pager.db' -e trace=openat -e inject=openat:signal=SIGSTOP:when=1"))
+
+;; Another process stands between its open of pager.db and its lock while this one vacuums. pager.db is another file then: the other
+;; one has to take that, or be refused while this handle is kept. It must not write into the file that is gone.
+(def- race-open ((root str) (self str) (keep bool)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (cat root (if keep "/race-kept" "/race-closed")))
+         (rc0 (thousand dir))
+         (started (stop-start self (AT-OPEN dir) "--w14-race-child" dir))
          ((s0 !i64-vec) (pv/pager-vacuum (pg/pager-open dir 64 1)))
          (fnd (i64-vec-ref s0 (pg/pager-ix-found)))
-         (held (fx= (race-sh "[ ! -s \"$0\" ]" (list out)) 0))
-         (ended (race-end s0 keep out))
-         (said (read-file out))
-         ((r !i64-vec) (pg/pager-open dir 64 1)) (e (perr r)) (rows (i64-vec-ref r (pg/pager-ix-rows))) (c (pg/pager-close r))
+         (ended (race-end s0 keep dir))
+         (out (read-file (cat dir ".out")))
+         (rows (rows-left dir))
          (want (if keep 1001 1500)))
-    (chk (cat "an open against a vacuum, handle " (if keep "kept" "closed") ": " said "rows " (str rows) ", error " (str e))
-      (and (fx= rc0 0) (fx= started 0) (fx= opened 0) (fx= fnd 1) held (fx= ended 0) (fx= c 0) (fx= e 0) (fx= rows want)
-        (fx>= (string-find said (if keep "err=7 rc=0 left=0" "err=0 rc=0 left=0") 0) 0)))))
+    (chk (cat "an open against a vacuum, handle " (if keep "kept" "closed") ": " out "rows " (str rows))
+      (and (fx= rc0 0) (fx= started 0) (fx= fnd 1) (fx= ended 0) (fx= rows want) (traced dir "openat(" 2)
+        (said dir (if keep "err=7 rc=0 left=0" "err=0 rc=0 left=0"))))))
+;; Close the handle s of the vacuum, after one more row when it is kept until the other process has ended; else before that. 0 when
+;; both went well.
+(def- race-end ((s !i64-vec) (keep bool) (dir str)) -> i64 (!fs !fs-ro !try !exec)
+  (if keep
+    (let* ((w (stop-end dir)) (c (pg/pager-close (pg/pager-commit (kput s 2000 2001 0))))) (if (fx= c 0) w 1))
+    (let* ((c (pg/pager-close s)) (w (stop-end dir))) (if (fx= c 0) w 1))))
 
-;; Every look at the name says that it is gone (strace): the open gives up after a few times, as locked, with nothing left open.
-(def- race-bound ((root str) (self str)) -> bool (!io !fs !fs-ro !try !exec)
-  (let* ((dir (cat root "/race-bound"))
-         (rc0 (pg/pager-close (kput (pg/pager-open dir 64 1) 0 10 0)))
-         (r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" (cat dir ".log") "-P" (cat dir "/pager.db") "-e" "inject=newfstatat:error=ENOENT" self "--call" "main" "--" "--w14-race-child" dir) ""))
-         (tries (fx= (race-sh "[ $(grep -c 'flock(.*= 0' \"$0.log\") -eq 9 ]" (list dir)) 0)))
-    (chk (cat "an open whose file never has the name: " (nth 1 r) (nth 2 r)) (and (fx= rc0 0) tries (fx>= (string-find (nth 1 r) "err=7 rc=0 left=0" 0) 0)))))
+;; The vacuum stands behind its rename, and this process opens: it has to be refused, for the vacuum has the lock of the new file
+;; already. A handle that gets in here writes rows that the vacuum's handle, made next, knows nothing of.
+(def- race-handoff ((root str) (self str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (cat root "/race-handoff"))
+         (rc0 (ps/pschema-close (open-t dir)))
+         (started (stop-start self "-e trace='openat,?rename,?renameat,?renameat2' -e inject='?rename,?renameat,?renameat2':signal=SIGSTOP:when=1" "--w14-vac-child" dir))
+         ((s !i64-vec) (pg/pager-open dir 64 1)) (e (perr s)) (c (pg/pager-crash-close s))
+         (ended (stop-end dir)))
+    (chk (cat "an open between the rename and the new handle: error " (str e) ", " (read-file (cat dir ".out")))
+      ;; The vacuum opens pager.db by name once, at its start: the handle behind the rename is on the file that it has locked.
+      (and (fx= rc0 0) (fx= started 0) (fx= e (pg/PG-ERR-LOCKED)) (fx= ended 0) (said dir "found=1 val=0 err=0") (traced dir "openat(.*/pager\\.db\"," 1)))))
 
+;; A refused open makes no pager.wal: it belongs to whoever has the lock.
+(def- race-refused ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (cat root "/race-refused"))
+         (rc0 (thousand dir))
+         ((s !i64-vec) (pg/pager-open dir 64 1))
+         (gone (race-sh "rm \"$0/pager.wal\"" (list dir)))
+         ((t2 !i64-vec) (pg/pager-open dir 64 1)) (e (perr t2)) (c2 (pg/pager-crash-close t2))
+         (none (null (sys-stat (cat dir "/pager.wal"))))
+         (c (pg/pager-crash-close s)))
+    (chk "a refused open makes no pager.wal" (and (fx= rc0 0) (fx= gone 0) (fx= e (pg/PG-ERR-LOCKED)) none))))
+
+;; Every look at the name fails (strace). Gone (ENOENT): the open gives up after a few times, as locked. Another error: PG-ERR-IO.
+;; Nothing stays open.
+(def- race-look ((root str) (self str) (err str) (want i64) (locks i64)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (cat root "/race-look-" err))
+         (rc0 (thousand dir))
+         (r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" (cat dir ".log") "-P" (cat dir "/pager.db") "-e" (cat "inject=newfstatat:error=" err) self "--call" "main" "--" "--w14-race-child" dir) "")))
+    (chk (cat "an open whose look at the name says " err ": " (nth 1 r) (nth 2 r))
+      (and (fx= rc0 0) (fx= (car r) 0) (traced dir "flock(.*= 0" locks) (fx>= (string-find (nth 1 r) (cat "err=" (str want) " rc=0 left=0") 0) 0)))))
+
+;; File numbers that say nothing are refused.
+(def- id-case () -> bool !io
+  (chk "file numbers: the same, another, and none that says"
+    (equal (list (pg/pager-id-match 1 5 1 5) (pg/pager-id-match 1 5 1 6) (pg/pager-id-match 1 5 2 5) (pg/pager-id-match 1 0 1 0)
+             (pg/pager-id-match 1 -1 1 -1) (pg/pager-id-match 1 18446744073709551615 1 18446744073709551615) (pg/pager-id-match 1 5 1 0))
+           (list 1 0 0 -5 -5 -5 -5))))
+
+;; All of the above; without a usable strace only what needs none.
 (def- race-cases ((root str)) -> bool (!io !fs !fs-ro !try !exec)
-  (let ((self (car (sys-argv))))
+  (let ((self (car (sys-argv))) (ids (id-case)) (a (race-refused root)))
     (if (not (and (not (null (sys-stat "/usr/bin/strace"))) (not (null (sys-stat self)))
                (fx= (car (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" "/dev/null" "true") "")) 0)))
-      (let ((_ (print "[SKIP] w14 open against vacuum: strace not found or cannot trace"))) t)
-      (let* ((a (race-case root self nil)) (b (race-case root self t)) (c (race-bound root self))) (and a b c)))))
+      (let ((_ (print "[SKIP] w14 open against vacuum: strace not found or cannot trace"))) (and ids a))
+      (let* ((c (race-open root self nil)) (d (race-open root self t)) (e (race-handoff root self))
+             (g (race-look root self "ENOENT" (pg/PG-ERR-LOCKED) 9)) (h (race-look root self "EACCES" (pg/PG-ERR-IO) 1)))
+        (and ids a c d e g h)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. Batch encoder parity (db.pager_inline inl-encode-batch vs inl-encode-typed)
