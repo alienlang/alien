@@ -1,0 +1,34 @@
+;;; Paired boundary checks over the shipped Web host and shared ABI handle table.
+;;; Checkpoint and admission checks over the Web host state. The host runner compares exact diagnostics; foreign buffers include sentinel bytes.
+
+(import web_host_state :as ws)
+
+(def- chk ((label str) (got i64) (want i64)) -> bool !io
+  (if (fx= got want) t
+    (progn (print (cat "[FAIL] " label " want=" (str want) " got=" (str got))) nil)))
+
+;; All checkpoint refusals sit beside the closest accepted boundary.
+(def- checkpoint () -> bool !io
+  (and
+    (chk "chunk-total control" (ws/web-check-ckpt-chunk 0 1 1 -1 1 0) 0)
+    (chk "chunk-total" (ws/web-check-ckpt-chunk 0 1 2 -1 1 0) -1)
+    (chk "chunk-expected control" (ws/web-check-ckpt-chunk 0 1 1 1 1 0) 0)
+    (chk "chunk-expected" (ws/web-check-ckpt-chunk 0 1 1 0 1 0) -2)
+    (chk "chunk-negative-length control" (ws/web-check-ckpt-chunk 1 0 1 1 1 1) 0)
+    (chk "chunk-negative-length" (ws/web-check-ckpt-chunk 2 -1 1 1 1 1) -3)
+    (chk "chunk-negative-offset control" (ws/web-check-ckpt-chunk 0 1 1 1 1 0) 0)
+    (chk "chunk-negative-offset" (ws/web-check-ckpt-chunk -1 1 1 1 1 0) -4)
+    (chk "chunk-overrun control" (ws/web-check-ckpt-chunk 0 1 1 1 1 0) 0)
+    (chk "chunk-overrun" (ws/web-check-ckpt-chunk 1 1 1 1 1 0) -4)))
+
+;; Negative slot counts and reservations must refuse before byte-budget arithmetic.
+(def- admission () -> bool !io
+  (and (chk "admission-slots control" (ws/web-admission-check 0 1 0 0 0 0) 0)
+       (chk "admission-slots" (ws/web-admission-check -1 1 0 0 0 0) -1)
+       (chk "admission-reserved control" (ws/web-admission-check 0 1 0 0 0 1) 0)
+       (chk "admission-reserved" (ws/web-admission-check 0 1 -1 0 0 1) -2)))
+
+;; Run the state checks and return a clean status, with one exact failure diagnostic.
+(def xa-cli-main () -> i64 !io
+  (if (and (checkpoint) (admission))
+    (progn (print "[PASS] web ABI gap pairs") 0) 1))

@@ -188,7 +188,7 @@
 ;; needs the Wasm engines of web_sdk_runner_test. This only decides what starts early: a suite that is missing here still
 ;; runs, after these, and a name without a suite is ignored.
 (def- slow-suites () -> (list str)
-  (list "web_sdk_runner_test.aln" "host/web_abi_gaps_test.aln" "host/c_core_reopen_test.aln"
+  (list "web_sdk_runner_test.aln" "web_abi_gaps/web_abi_gaps_test.aln" "host/c_core_reopen_test.aln"
         "sync/sync_page_peers_test.aln" "engine_shards/c_core_test_6_test.aln"
         "engine_shards/posix_leaf_s_test_9_test.aln" "engine_shards/posix_leaf_s_test_8_test.aln"
         "host/c_power_test.aln" "jni_leaf/jni_leaf_s_0_test.aln" "engine_shards/posix_leaf_s_test_6_test.aln"

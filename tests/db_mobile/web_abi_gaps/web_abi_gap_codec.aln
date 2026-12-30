@@ -1,0 +1,58 @@
+;;; Paired boundary checks over the shipped Web host and shared ABI handle table.
+;;; Name, frame and kind checks over the Web host codec. The host runner compares exact diagnostics; foreign buffers include sentinel bytes.
+
+(import web_host_codec :as wc)
+
+(def- chk ((label str) (got i64) (want i64)) -> bool !io
+  (if (fx= got want) t
+    (progn (print (cat "[FAIL] " label " want=" (str want) " got=" (str got))) nil)))
+
+;; Fill a foreign buffer with a guard value to expose writes after a refusal.
+(def- fill! ((b int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 b i 165) (fill! b (fx+ i 1) n))))
+
+;; Compare every guard byte rather than just the first byte after an output span.
+(def- intact ((b int) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 b i) 165) (intact b (fx+ i 1) n))))
+
+;; Pin encoded fit and invalid-call output preservation.
+(def- names ((b int) (o int)) -> bool (!io !ffi)
+  (and (progn (ffi-write-bytes b 1 "Z") (fill! o 0 32)
+         (and (chk "name-fit control" (wc/web-encode-name b 1 o 2) 2)
+              (equal (ffi-read-str o 2) "+z") (intact o 2 32)))
+       (progn (fill! o 0 32)
+         (and (chk "name-fit" (wc/web-encode-name b 1 o 1) -1) (intact o 0 32)))))
+
+;; A minimal ADML frame yields exact metadata; rejected spans never write output.
+(def- frame ((b int) (o int) (n i64) (cap i64) (want i64) (label str)) -> bool (!io !ffi)
+  (fill! o 0 32)
+  (let ((rc (wc/web-check-adml-frame b n 1 9 o cap)))
+    (and (chk label rc want)
+         (if (fx= want 0)
+           (and (fx= (ffi-read-u32 o 0) 7) (fx= (ffi-read-u32 o 4) 0)
+                (fx= (ffi-read-i64-fx o 8) 9) (intact o 16 32))
+           (intact o 0 32)))))
+
+;; Header and output bounds precede frame-length consistency; all buffers are physically large.
+(def- frames ((b int) (o int)) -> bool (!io !ffi)
+  (ffi-zeroize! b 128)
+  (wc/write-u32-le! b 4 7) (ffi-write-u64 b 8 9)
+  (and (frame b o 24 16 0 "frame-input control")
+       (frame b o 23 16 -1 "frame-input")
+       (frame b o 24 16 0 "frame-output control")
+       (frame b o 24 15 -1 "frame-output")
+       (frame b o 24 16 0 "frame-length-code control")
+       (frame b o 25 16 -2 "frame-length-code")))
+
+;; The kind byte is only available at byte length nine, even if backing memory is larger.
+(def- kind ((b int)) -> bool (!io !ffi)
+  (wc/write-u32-le! b 0 1397572673) (ffi-write-u8 b 8 6)
+  (and (chk "kind-header control" (wc/web-seg-kind 1 b 9 42) 6)
+       (chk "kind-header" (wc/web-seg-kind 1 b 8 42) 42)))
+
+;; Run the codec checks and return a clean status, with one exact failure diagnostic.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((b (ffi-alloc-buf 128)) (o (ffi-alloc-buf 32))
+         (ok (and (names b o) (frames b o) (kind b))))
+    (ffi-free-buf b 128) (ffi-free-buf o 32)
+    (if ok (progn (print "[PASS] web ABI gap pairs") 0) 1)))

@@ -1,0 +1,68 @@
+;;; Paired boundary checks over the shipped Web host and shared ABI handle table.
+;;; Profile and inner load checks over the Web host control plane. The host runner compares exact diagnostics; foreign buffers include sentinel bytes.
+
+(import web_host_codec :as wc)
+(import web_host_ctl :as ctl)
+
+(def- chk ((label str) (got i64) (want i64)) -> bool !io
+  (if (fx= got want) t
+    (progn (print (cat "[FAIL] " label " want=" (str want) " got=" (str got))) nil)))
+
+;; A full slot with a valid header and CRC participates in the profile decision.
+(def- slot! ((b int) (off i64) (sealed i64)) -> i64 !ffi
+  (let ((slot (ffi-ptr-add b (fx+ off 5))))
+    (ffi-write-u8 b off 6) (wc/write-u32-le! b (fx+ off 1) 65536)
+    (wc/write-u32-le! slot 0 1313686593) (wc/write-u32-le! slot 4 1)
+    (ffi-write-u64 slot 8 1) (ffi-write-u8 slot 18 sealed)
+    (wc/write-u32-le! slot 65532 (wc/web-crc32c-update 0 slot 65532))
+    (fx+ off 65541)))
+
+;; Compare the reply tag and scratch wipe after probing both slots.
+(def- profile-reply ((b int) (n i64) (sc int) (o int)) -> i64 !ffi
+  (let ((r (ctl/web-ctl 56 b n sc o 32)))
+    (if (and (fx= r 1) (fx= (ffi-read-u32 sc 0) 0)) (ffi-read-u8 o 0) -1)))
+
+;; Plain, sealed, mixed and corrupt slot combinations distinguish structural validity from a seal flag.
+(def- profiles ((b int) (sc int) (o int)) -> bool (!io !ffi)
+  (ffi-write-u8 b 0 7) (wc/write-u32-le! b 1 3)
+  (let* ((second (slot! b 5 0)) (key (slot! b second 3)) (n (fx+ key 1))
+         (tail (fx- key 1)))
+    (ffi-write-u8 b key 2)
+    (and (chk "mixed profile with key" (profile-reply b n sc o) 2)
+         (progn (ffi-write-u8 b key 1)
+                (chk "mixed profile without key" (profile-reply b n sc o) 1))
+         (progn (ffi-write-u8 b tail (fxxor (ffi-read-u8 b tail) 1))
+                (chk "ignore corrupt sealed slot" (profile-reply b n sc o) 2))
+         (progn (ffi-write-u8 b 10 0)
+                (chk "all invalid slots defer to recovery" (profile-reply b n sc o) 2)))))
+
+;; Hand-build a bounded MvBytes prefix and an exact full size.
+(def- load-reply ((b int) (sc int) (o int) (prefix i64) (size i64)) -> i64 !ffi
+  (let ((at (fx+ 10 prefix)))
+    (ffi-write-u8 b 0 7) (wc/write-u32-le! b 1 2)
+    (ffi-write-u8 b 5 6) (wc/write-u32-le! b 6 prefix)
+    (wc/write-u32-le! b 10 1397572673) (wc/write-u32-le! b 14 1)
+    (ffi-write-u8 b at 3) (ffi-write-i64 b (fx+ at 1) size)
+    (if (and (fx= (ctl/web-ctl 57 b (fx+ at 9) sc o 32) 9) (fx= (ffi-read-u8 o 0) 3))
+      (ffi-read-i64-fx o 1) -99)))
+
+;; Check the minimum envelope, transport boundary, and available prefix independently.
+(def- inner-load ((b int) (sc int) (o int)) -> bool (!io !ffi)
+  (and (chk "inner load control" (load-reply b sc o 8 1048575) 5)
+       (chk "inner load exact chunk" (load-reply b sc o 8 1048576) 5)
+       (chk "inner load stream" (load-reply b sc o 8 1048577) 9)
+       (chk "inner load short prefix" (load-reply b sc o 7 1048577) -1)
+       (chk "inner load short envelope" (load-reply b sc o 8 83) -1)))
+
+;; Reuse one bounded scratch span across both migrated browser policies.
+(def- open-policy ((o int)) -> bool (!io !ffi)
+  (let ((b (ffi-alloc-buf 131088)) (sc (ffi-alloc-buf 32)))
+    (ffi-zeroize! b 131088) (ffi-zeroize! sc 32)
+    (let ((ok (and (profiles b sc o) (inner-load b sc o))))
+      (ffi-free-buf sc 32) (ffi-free-buf b 131088) ok)))
+
+;; Run the control checks and return a clean status, with one exact failure diagnostic.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((o (ffi-alloc-buf 32)) (ok (open-policy o)))
+    (ffi-free-buf o 32)
+    (if ok (progn (print "[PASS] web ABI gap pairs") 0) 1)))

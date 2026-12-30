@@ -459,7 +459,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/db_mobile/host/step_pipeline_gaps_test.aln`
 - `tests/db_mobile/host/swift_host_test.aln`
 - `tests/db_mobile/host/tagged_ptr_test.aln`
-- `tests/db_mobile/host/web_abi_gaps_test.aln`
+- `tests/db_mobile/web_abi_gaps/web_abi_gaps_test.aln`
 - `tests/db_mobile/jni_leaf/jni_leaf_s_0_test.aln`
 - `tests/db_mobile/jni_leaf/jni_leaf_s_1_test.aln`
 - `tests/db_mobile/jni_leaf/jni_leaf_s_2_test.aln`

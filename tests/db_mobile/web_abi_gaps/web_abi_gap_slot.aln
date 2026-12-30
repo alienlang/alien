@@ -1,0 +1,52 @@
+;;; Paired boundary checks over the shipped Web host and shared ABI handle table.
+;;; Slot table checks over the shared ABI handle table. The host runner compares exact diagnostics; foreign buffers include sentinel bytes.
+
+(import db_mobile.ffi_slot :as sl)
+
+(def- chk ((label str) (got i64) (want i64)) -> bool !io
+  (if (fx= got want) t
+    (progn (print (cat "[FAIL] " label " want=" (str want) " got=" (str got))) nil)))
+
+;; Read back an idle slot payload, exposing both missing handles and illicit state changes.
+(def- payload ((tb (sl/FfiSlotTable i64)) (h i64)) -> i64
+  (let* ((r (sl/ffi-table-get-for-exec tb h)) (slot (cdr r)))
+    (if (null slot) (car r) (sl/ffislot-payload slot))))
+
+;; Fill slots through the public allocator, retaining the table for the boundary call.
+(def- opened ((tb (sl/FfiSlotTable i64)) (n i64)) -> (sl/FfiSlotTable i64)
+  (if (fx= n 0) tb (opened (car (sl/ffi-table-open tb n)) (fx- n 1))))
+
+;; Empty tables clamp to one slot, and an oversized request clamps to 64 slots.
+(def- allocation () -> bool !io
+  (let* ((one (sl/ffi-table-open (sl/ffi-table-empty 1) 10))
+         (zero (sl/ffi-table-open (sl/ffi-table-empty 0) 10))
+         (near (opened (sl/ffi-table-empty 65) 63))
+         (last (sl/ffi-table-open near 20))
+         (full (sl/ffi-table-open (car last) 30)))
+    (and (chk "slot-clamp control" (cdr one) 1)
+         (chk "slot-clamp" (cdr zero) 1)
+         (chk "slot-clamp payload" (payload (car zero) 1) 10)
+         (chk "slot-limit control" (cdr last) 64)
+         (chk "slot-limit" (cdr full) -9)
+         (chk "slot-limit preserved" (payload (car full) 64) 20))))
+
+;; Short replies poison, pending slots resist idle replacement, and negative read capacity wins.
+(def- replies () -> bool !io
+  (let* ((o (sl/ffi-table-open (sl/ffi-table-empty 2) 10)) (tb (car o))
+         (valid (sl/ffi-table-commit-exec tb 1 20 "rrrrrrrrrrrrrrrrrrrrr" nil))
+         (short (sl/ffi-table-commit-exec tb 1 20 "rrrrrrrrrrrrrrrrrrrr" nil))
+         (idle (sl/ffi-table-replace-idle tb 1 30))
+         (pending (sl/ffi-table-replace-idle (car valid) 1 30)))
+    (and (chk "reply-minimum control" (cdr valid) 21)
+         (chk "reply-minimum" (cdr short) -7)
+         (chk "reply-minimum state" (car (sl/ffi-table-get-for-exec (car short) 1)) -7)
+         (chk "replace-pending control" (payload idle 1) 30)
+         (chk "replace-pending" (car (sl/ffi-table-get-for-exec pending 1)) -6)
+         (equal (sl/ffi-table-check-read pending 1 21) (cons 21 "rrrrrrrrrrrrrrrrrrrrr"))
+         (chk "read-capacity control" (car (sl/ffi-table-check-read tb 1 0)) -5)
+         (chk "read-capacity" (car (sl/ffi-table-check-read tb 1 -1)) -4))))
+
+;; Run the slot checks and return a clean status, with one exact failure diagnostic.
+(def xa-cli-main () -> i64 !io
+  (if (and (allocation) (replies))
+    (progn (print "[PASS] web ABI gap pairs") 0) 1))

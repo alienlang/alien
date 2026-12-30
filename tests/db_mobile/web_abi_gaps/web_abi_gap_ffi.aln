@@ -1,0 +1,158 @@
+;;; Paired boundary checks over the shipped Web host and shared ABI handle table.
+;;; Direct and framed output checks over the shared ABI handle table. The host runner compares exact diagnostics; foreign buffers include sentinel bytes.
+
+(import db_mobile.ffi_ext_native :as fe)
+(import db_mobile.ffi_lib :as fl)
+(import db_mobile.ffi_slot :as sl)
+(import result :as res)
+
+(def- chk ((label str) (got i64) (want i64)) -> bool !io
+  (if (fx= got want) t
+    (progn (print (cat "[FAIL] " label " want=" (str want) " got=" (str got))) nil)))
+
+;; Fill a foreign buffer with a guard value to expose writes after a refusal.
+(def- fill! ((b int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 b i 165) (fill! b (fx+ i 1) n))))
+
+;; Compare every guard byte rather than just the first byte after an output span.
+(def- intact ((b int) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 b i) 165) (intact b (fx+ i 1) n))))
+
+;; Callback bodies distinguish empty success, a two-byte copy, and engine errors.
+(def- direct-body ((p i64) (tid i64) (pk i64)) -> (res/Result str i64)
+  (if (fx= tid 2) (res/Err -10) (res/Ok (if (fx= tid 0) "" "xy"))))
+
+;; A key of 0 leaves the payload alone, while a key of 1 hands back a payload to commit.
+(def- direct-stateful ((p i64) (tid i64) (pk i64)) -> (pair (? i64) (res/Result str i64))
+  (cons (if (fx= pk 0) nil p) (direct-body p tid pk)))
+
+;; Range reads share the point-read oracle, with lo deciding whether they update the payload.
+(def- direct-range ((p i64) (tid i64) (lo i64) (hi i64) (lim i64)) -> (pair (? i64) (res/Result str i64))
+  (direct-stateful p tid lo))
+
+;; Preparation admits the arena point emitter at status 0, and it changes no payload.
+(def- direct-prep ((p i64) (tid i64) (pk i64)) -> (values (? i64) i64 i64 i64)
+  (values nil 0 0 0))
+
+;; Preparation can also commit a payload before the emitter runs at a nonzero status.
+(def- direct-prep-update ((p i64) (tid i64) (pk i64)) -> (values (? i64) i64 i64 i64)
+  (values p 1 0 0))
+
+;; The point arena emitter has the same body oracle as the other direct reads.
+(def- direct-emit ((p i64) (tid i64) (pk i64) (status i64) (o0 i64) (o1 i64)) -> (res/Result str i64)
+  (direct-body p tid pk))
+
+;; A corrupt arena emit at status 0 makes the point read run its fallback instead.
+(def- direct-emit-corrupt ((p i64) (tid i64) (pk i64) (status i64) (o0 i64) (o1 i64)) -> (res/Result str i64)
+  (res/Err (sl/ADM-ABI-ERR-CORRUPT)))
+
+;; Stateless tables stay in the arena and discard any payload the scan hands back.
+(def- direct-stateless ((p i64) (tid i64)) -> bool t)
+
+;; Other tables rerun a payload-changing scan outside the arena so the change can commit.
+(def- direct-not-stateless ((p i64) (tid i64)) -> bool nil)
+
+;; Vector exports carry the selector as their sid rather than a point key.
+(def- direct-export ((p i64) (sid i64)) -> (pair (? i64) (res/Result str i64))
+  (direct-stateful p sid 1))
+
+;; Every kind runs a live direct-read entry: the point read plain, committing or falling back after a corrupt emit,
+;; and the range scan stateless or stateful, each with and without a payload change.
+(def- direct-call ((kind i64) (h i64) (tid i64) (dst int) (cap i64)) -> i64 !ffi
+  (cond
+    ((fx= kind 0) (fl/r1-adm-get-pk-arena h tid 0 dst cap direct-prep direct-emit direct-stateful))
+    ((fx= kind 1) (fl/r1-adm-range-pk-arena h tid 0 9 9 dst cap direct-stateless direct-range))
+    ((fx= kind 2) (fl/r1-adm-get-pk-arena h tid 1 dst cap direct-prep-update direct-emit direct-stateful))
+    ((fx= kind 3) (fl/r1-adm-range-pk-arena h tid 0 9 9 dst cap direct-not-stateless direct-range))
+    ((fx= kind 4) (fl/r1-adm-range-pk-arena h tid 1 9 9 dst cap direct-not-stateless direct-range))
+    ((fx= kind 5) (fl/r1-adm-get-pk-arena h tid 1 dst cap direct-prep direct-emit-corrupt direct-stateful))
+    ((fx= kind 6) (fl/r1-adm-range-pk-arena h tid 1 9 9 dst cap direct-stateless direct-range))
+    (t (fe/r1-adm-vec-export h tid dst cap direct-export))))
+
+;; NULL+0 empty success must never reach ffi-write-bytes, which rejects NULL even for zero bytes.
+;; Refusals preserve every sentinel, while exact fit copies only the advertised two bytes.
+(def- direct-pairs ((kind i64) (h i64) (o int)) -> bool (!io !ffi)
+  (fill! o 0 32)
+  (and (chk "direct-empty-null" (direct-call kind h 0 0 0) 0)
+       (chk "direct-empty-null-cap" (direct-call kind h 0 0 2) 0)
+       (chk "direct-empty-buffer" (direct-call kind h 0 o 0) 0) (intact o 0 32)
+       (chk "direct-null" (direct-call kind h 1 0 2) -2)
+       (chk "direct-null-short" (direct-call kind h 1 0 1) -66)
+       (chk "direct-null-zero-cap" (direct-call kind h 1 0 0) -66)
+       (chk "direct-short" (direct-call kind h 1 o 1) -66) (intact o 0 32)
+       (chk "direct-negative-cap" (direct-call kind h 0 0 -1) -4)
+       (chk "direct-error" (direct-call kind h 2 0 0) -10)
+       (chk "direct-fit" (direct-call kind h 1 o 2) 2)
+       (equal (ffi-read-str o 2) "xy") (intact o 2 32)
+       (chk "direct-handle-idle" (fl/r1-vp-err (ffi-handle-valid-p h)) 0)))
+
+;; Reuse one idle handle so an accidental poison or busy leak fails the next pair.
+(def- direct-all ((kind i64) (h i64) (o int)) -> bool (!io !ffi)
+  (or (fx= kind 8) (and (direct-pairs kind h o) (direct-all (fx+ kind 1) h o))))
+
+;; Framed reads reject empty engine replies, and preserve a pending nonempty reply on NULL/short reads.
+(def- framed-step ((p i64) (raw str)) -> (pair i64 (pair str bool))
+  (cons p (cons "rrrrrrrrrrrrrrrrrrrrr" nil)))
+
+;; A tiny request is enough for the fake step; native and Wasm share the pending-read contract.
+(def- framed-pairs ((o int)) -> bool (!io !ffi)
+  (let* ((q (ffi-alloc-buf 21)) (h (fl/r1-adm-open 7)) (w (fl/wasm-adm-open 7)))
+    (ffi-zeroize! q 21) (fill! o 0 32)
+    (let ((ok (and
+                (chk "r1-step" (fl/r1-adm-step h q 21 framed-step) 21)
+                (chk "r1-read-null" (fl/r1-adm-read h 0 21) -2)
+                (chk "r1-read-null-short" (fl/r1-adm-read h 0 0) -21)
+                (chk "r1-read-short" (fl/r1-adm-read h o 20) -21) (intact o 0 32)
+                (chk "r1-read-fit" (fl/r1-adm-read h o 21) 21) (intact o 21 32)
+                (chk "r1-read-consumed" (fl/r1-adm-read h 0 0) -5)
+                (chk "wasm-step" (fl/wasm-adm-exec w q 21 framed-step) 21)
+                (chk "wasm-read-null" (fl/wasm-adm-read-response w 0 21) -2)
+                (chk "wasm-read-null-short" (fl/wasm-adm-read-response w 0 0) -21)
+                (progn (fill! o 0 32)
+                  (and (chk "wasm-read-short" (fl/wasm-adm-read-response w o 20) -21) (intact o 0 32)))
+                (chk "wasm-read-fit" (fl/wasm-adm-read-response w o 21) 21) (intact o 21 32)
+                (chk "wasm-read-consumed" (fl/wasm-adm-read-response w 0 0) -5))))
+      (fl/r1-adm-close h) (fl/wasm-adm-close w) (ffi-free-buf q 21) ok)))
+
+;; Empty framed replies are invalid ADMR, not empty direct-read successes.
+(def- framed-empty ((p i64) (raw str)) -> (pair i64 (pair str bool))
+  (cons p (cons "" nil)))
+
+;; Force exec-into-fast through its ordinary fallback for the same invalid reply.
+(def- framed-no-select ((p i64) (slot i64) (raw str)) -> (? (pair i64 (pair str bool))) nil)
+
+;; No staged write is available for the dummy request.
+(def- framed-no-stage ((p i64) (raw str)) -> (values (? i64) i64 i64 (? i64))
+  (values nil 1 0 nil))
+
+;; The staged emitter must not run without a staged write.
+(def- framed-no-emit ((w i64)) -> str "")
+
+;; All framed producers poison on zero bytes before ever considering the NULL output pointer.
+(def- framed-empty-pairs () -> bool (!io !ffi)
+  (let* ((q (ffi-alloc-buf 21)) (w (fl/wasm-adm-open 7))
+         (h (fl/r1-adm-open 7)) (ho (fl/r1-adm-open 7)) (hf (fl/r1-adm-open 7)))
+    (ffi-zeroize! q 21)
+    (let ((ok (and
+                (chk "r1-empty-step" (fl/r1-adm-step h q 21 framed-empty) -7)
+                (chk "r1-empty-read" (fl/r1-adm-read h 0 0) -7)
+                (chk "wasm-empty-step" (fl/wasm-adm-exec w q 21 framed-empty) -7)
+                (chk "wasm-empty-read" (fl/wasm-adm-read-response w 0 0) -7)
+                (chk "exec-into-empty" (fl/r1-adm-exec-into-open ho q 21 0 0 framed-empty framed-no-select) -7)
+                (chk "exec-into-empty-read" (fl/r1-adm-read ho 0 0) -7)
+                (chk "exec-fast-empty"
+                     (fl/r1-adm-exec-into-fast hf q 21 0 0 framed-empty framed-no-select framed-no-stage framed-no-emit) -7)
+                (chk "exec-fast-empty-read" (fl/r1-adm-read hf 0 0) -7))))
+      (fl/r1-adm-close h) (fl/r1-adm-close ho) (fl/r1-adm-close hf)
+      (fl/wasm-adm-close w) (ffi-free-buf q 21) ok)))
+
+;; Close the test handle even when a semantic assertion returns false.
+(def- ffi-outputs ((o int)) -> bool (!io !ffi)
+  (let* ((h (fl/r1-adm-open 7)) (ok (and (direct-all 0 h o) (framed-pairs o) (framed-empty-pairs))))
+    (fl/r1-adm-close h) ok))
+
+;; Run the output checks and return a clean status, with one exact failure diagnostic.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((o (ffi-alloc-buf 32)) (ok (ffi-outputs o)))
+    (ffi-free-buf o 32)
+    (if ok (progn (print "[PASS] web ABI gap pairs") 0) 1)))
