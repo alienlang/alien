@@ -295,7 +295,8 @@
     "win64_os_sys_dev_access_parity_test.aln"
     "win64_range_header_sexp_parity_test.aln"
     "win64_emit_c11_size_lint_parity_test.aln"
-    "win64_audio_ptx_gemv_train_fp8_parity_test.aln"))
+    "win64_audio_ptx_gemv_train_fp8_parity_test.aln"
+    "win64_bzip2_sort_ui_json_lite_parity_test.aln"))
 
 ;; Ordered list of slowest known multi-target suites (longest first). It stands in three parts, because a function has at most
 ;; 150 lines.
