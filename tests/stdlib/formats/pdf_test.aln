@@ -995,6 +995,14 @@
 (def- fonts-ok? ((i i64) (w pw/Writer)) -> bool
   (or (fx>= i 14) (and (glyphs-ok? i (record-widths (pa/font-records i) 0 (map)) 0) (equal (i64s (pw/font-width-table i w) 255 nil) (i64s (pa/writer-widths i) 255 nil)) (fonts-ok? (fx+ i 1) w))))
 
+;; The Latin writer tables of the font indices in is, invalid ones included, match the generic WinAnsi
+;; code-widths with the no-break space and soft hyphen taken from codes 32 and 45, code by code.
+(def- writer-widths-ok? ((is (list i64))) -> bool
+  (or (null is)
+      (let* ((v (pa/code-widths (car is) (pe/enc-table "WinAnsiEncoding")))
+             (want (i64-vec-set (i64-vec-set v 160 (i64-vec-ref v 32)) 173 (i64-vec-ref v 45))))
+        (and (equal (i64s (pa/writer-widths (car is)) 255 nil) (i64s want 255 nil)) (writer-widths-ok? (cdr is))))))
+
 ;; Elements 0..k of an i64-vec.
 (def- i64s ((v i64-vec) (k i64) (acc (list i64))) -> (list i64) (if (fx< k 0) acc (i64s v (fx- k 1) (cons (i64-vec-ref v k) acc))))
 
@@ -1068,6 +1076,8 @@
   (list (chk "shown text is escaped like the byte model"
              (and (shown-ok? 58 "(") (shown-ok? 58 ")") (shown-ok? 58 "\\") (shown-ok? 58 "\n") (shown-ok? 58 "\"") (shown-ok? 58 (bytes-byte 200)) (shown-ok? 58 "*+'&, !") (shown-ok? 58 "")))
         (chk "glyph widths match the font records and the shared writer tables" (fonts-ok? 0 (pw/new-writer)))
+        (chk "Latin writer tables match generic WinAnsi code widths"
+             (writer-widths-ok? (list -1152921504606846975 -1000000 -2 -1 0 1 2 3 4 5 6 7 8 9 10 11 14 15 1000000 1152921504606846975)))
         (chk "UTF-8 of one code point" (and (utf8-ok? -3) (equal (pe/utf8-of-cp 8364) (bytes-of (list 226 130 172))) (equal (pe/utf8-of-cp 1114112) (pe/utf8-of-cp 65533))))
         (chk "CMap <HHHH> tokens with every byte in every place" (hex4-ok? 0 0))
         (chk "CMap arrays around the list limit" (and (long-arrays-ok? (list 1 255 256 257 258 300 700)) (mixed-array-ok?)))
