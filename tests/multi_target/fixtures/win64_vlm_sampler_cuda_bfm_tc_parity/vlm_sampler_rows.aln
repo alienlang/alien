@@ -1,0 +1,67 @@
+;;; Parity fixture for vlm_ptx_sampler. Prints one LABEL=VALUE row per case, then `complete`. Rows snapshot emitted PTX text via digests and marker counts.
+(import vlm_ptx_sampler :as vlm)
+(import observe :as o)
+
+;; Join the emitter output with newlines, as production does, so the snapshot detects emitted-byte changes at fragment boundaries.
+(def- full-text () -> str
+  (string-join (vlm/emit-vlm-sampler-ptx) "\n"))
+
+;; Print one digest row for a PTX string.
+(def- drow ((name str) (text str)) -> any !io
+  (o/row name (o/digest text)))
+
+;; Print 4096-byte chunk digests for one PTX string.
+(def- chunk-loop ((prefix str) (text str) (off i64) (idx i64) (step i64)) -> any !io
+  (let ((n (len text)))
+    (if (fx>= off n) 0
+      (let* ((hi (if (fx< (fx+ off step) n) (fx+ off step) n))
+             (slice (sub text off hi)))
+        (progn
+          (o/row (cat prefix "_" (str idx)) (cat (str off) ":" (str (fx- hi off)) ":" (o/digest slice)))
+          (chunk-loop prefix text hi (fx+ idx 1) step))))))
+
+;; Find the nth occurrence offset of needle, or -1 when absent.
+(def- nth-hit ((text str) (needle str) (pos i64) (k i64)) -> i64
+  (let ((hit (string-find text needle pos)))
+    (cond
+      ((fx< hit 0) -1)
+      ((fx<= k 0) hit)
+      (t (nth-hit text needle (fx+ hit 1) (fx- k 1))))))
+
+;; Offset of the nth entry header, or -1 when absent.
+(def- entry-off ((text str) (k i64)) -> i64
+  (nth-hit text ".visible .entry " 0 k))
+
+;; Print per-entry digests for entries 0..5.
+(def- entry-loop ((text str) (i i64)) -> any !io
+  (if (fx>= i 6) 0
+    (let* ((lo (entry-off text i))
+           (hi (if (fx= i 5) (len text) (entry-off text (fx+ i 1)))))
+      (progn
+        (o/row (cat "entry_" (str i)) (if (fx< lo 0) "missing"
+          (o/digest (sub text lo hi))))
+        (entry-loop text (fx+ i 1))))))
+
+;; Count markers over the full text, one row per marker.
+(def- count-row ((name str) (text str) (needle str)) -> any !io
+  (o/row name (str (o/count-sub text needle))))
+
+;; Run all sampler rows and terminate with complete.
+(def xa-cli-main () -> i64 !io
+  (let ((text (full-text)))
+    (progn
+      (drow "full" text)
+      (chunk-loop "chunk" text 0 0 4096)
+      (entry-loop text 0)
+      (o/row "count_entry" (str (o/count-sub text ".visible .entry ")))
+      (count-row "count_maxntid256" text ".maxntid 256")
+      (count-row "count_maxntid64" text ".maxntid 64")
+      (count-row "count_orderkey" text "0x80000000")
+      (count-row "count_fma" text "fma.rn.f64")
+      (count-row "count_atom" text "atom.shared.add.u64")
+      (count-row "count_bar" text "bar.sync 0")
+      (count-row "count_philox" text "mul.hi.u32")
+      (count-row "count_commit" text "st.global.s32")
+      (count-row "count_ld64" text "ld.global.u64")
+      (print "complete")
+      0)))

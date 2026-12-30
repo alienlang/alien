@@ -1,0 +1,146 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare 29 vlm sampler rows and 96 cuda bfm rows (125 total, excluding complete). Numeric oracle rows (dt, arch, splits, elig, grids, names, catalog len/names/threads) compute from formulas in the two modules in Python; snapshot rows (vlm digests/counts, cuda ptx digests/counts plus cat_ptx) record emitted PTX text today for drift detection, not checked by ptxas or GPU.
+;;; Rules held by rows:
+;;; - dt-arch-p: bf16 and f16 give 1, f32 and others give 0; sm_80 and sm_90 give 1, sm_86 and empty give 0.
+;;; - splits: b 255 gives 1 and b 256 gives 2, b 4095 gives 31 and b 4096 gives 32, xor-large gives 1, guard 4096x0x16 gives 1 with ctas 0, overlap 4096x0x0 gives 1 with ctas 0, ctas 512 gives 1 and ctas 496 gives 2, ctas 16 gives 32 and ctas 17 gives 31.
+;;; - eligible: b 0 gives 0 and b 1 gives 1, b 2097120 gives 1 and b 2097121 gives 0, d 0 gives 0 with 15 and 17 giving 0, r 0 gives 0 with 15 and 17 giving 0, plus d and r upper edges, products 65536x65536 give 0 for bd, br and dr.
+;;; - grids: 1x32 and 32x64 tiles give 1,1,1 and 33x65 gives 2,2,1 for fwd and dx, asym 128x32 gives 1,4,1, s1 split 4096x16x16 gives 1,1,32, s2 round 16x17 gives 2,1,1.
+;;; - names: fwd has infer and train for bf16 and f16, dx and s1 and s2 have bf16 and f16 forms, catalog lists 10 names with threads 64,64,128,128,256 twice and ptx payload digest.
+;;; - sampler-entries: six .visible .entry names, three 256 and one 64 .maxntid, s_bins 4096 with 4 atom adds and 18 bar syncs pin first and last kernels.
+;;; - sampler-epilogue: 18 order-key marks, 91 fma steps, 2 philox hi-muls, 8 commit stores, 4 ld64 loads with 12 chunks pin non-first text, fragments join with newline.
+;;; - fwd-bwd-ptx: fwd gives 128 mma and 32 ldmatrix, dx and s1 give 16 mma each, s2 trap 1 with version and target pins for sm_80 and sm_90 plus bf16 and f16 diffs.
+;;;
+;;; Other rules of these modules are only sampled; a fault in them can pass.
+
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; Name the suite for the harness and fixture lookup.
+(def- suite-name () -> str "win64_vlm_sampler_cuda_bfm_tc_parity")
+
+;; Read the fixed reference for each program, preserving the final newline.
+(def- references ((dir str)) -> (map str str) (!fs-ro !try)
+  (map "vlm_sampler_rows" (sh/read-file-or (cat dir "/vlm_sampler_rows.expected") "")
+       "cuda_bfm_tc_rows" (sh/read-file-or (cat dir "/cuda_bfm_tc_rows.expected") "")))
+
+;; Apply the same byte comparison to missing, duplicate, swapped, cut and changed rows.
+(def- row-tampering-refused? ((want str)) -> bool !io
+  (let* ((a (string-find want "\n" 0))
+         (b (if (fx< a 0) -1 (string-find want "\n" (fx+ a 1)))))
+    (and (fx>= b 0)
+         (let* ((p (fx+ a 1)) (q (fx+ b 1))
+                (first (sub want 0 p)) (second (sub want p q)) (rest (sub want q (len want))))
+           (and (not (h/same? want (cat first rest)))
+                (not (h/same? want (cat first second second rest)))
+                (not (h/same? want (cat second first rest)))
+                (not (h/same? want (cat first (sub second 0 (fx- (len second) 2)) "\n" rest)))
+                (not (h/same? want (cat first "wrong=row\n" rest))))))))
+
+;; Count newline-terminated lines in a transcript.
+(def- line-count ((text str) (pos i64) (acc i64)) -> i64
+  (let ((nl (string-find text "\n" pos)))
+    (if (fx< nl 0) acc (line-count text (fx+ nl 1) (fx+ acc 1)))))
+
+;; A golden file must be complete, match the pinned row count, and refuse negative controls.
+(def- check-reference ((st (list i64)) (name str) (want str) (rows i64)) -> (list i64) !io
+  (tally3-check st (cat name " golden transcript has " (str rows) " rows and rejects tampering")
+    (and (s/ends-with want "\ncomplete\n")
+         (fx= (line-count want 0 0) (fx+ rows 1))
+         (h/tampering-refused? want) (row-tampering-refused? want))))
+
+;; Extract imports case-insensitively while preserving duplicates.
+(def- imports ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len dlls)) (s/sort-strings acc)
+    (imports dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Check the exact DLL set before running the linked binaries.
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (imports (pe/pefile-imports f) 0 nil)))
+       (or (equal names (list "kernel32.dll" "ws2_32.dll"))
+           (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Apply the same import check at each Windows optimization level.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok)
+                  env (cdr bs)))))
+
+;; One Windows run under the harness prefix rules, in files named by the suffix.
+(def- win-job ((env h/Env) (tools h/Tools) (b h/Build) (secs i64) (suffix str)) -> h/Job !exec
+  (vec (h/wine-vars env tools) secs (h/file-of env b suffix)
+       (list (h/tools-runner tools) (h/file-of env b ".exe"))))
+
+;; Queue every Windows executable once the prefix exists.
+(def- win-jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job) !exec
+  (if (null bs) nil (cons (win-job env tools (car bs) 120 ".run") (win-jobs env tools (cdr bs)))))
+
+;; Initialize the prefix with one run before checked runs share it. A fresh prefix,
+;; private when WINEPREFIX is unset or a given one Wine has not created yet, can make
+;; Wine report the new configuration directory on stderr, so this run checks the exit
+;; and the whole transcript but not stderr; checked runs below still require empty stderr.
+(def- initialize-wine ((st (list i64)) (env h/Env) (tools h/Tools) (b h/Build) (want (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((r (car (h/run-files env 1 (list (win-job env tools b 300 ".wine-init")))))
+         (ok (if (fx= (at r 0) 0)
+               (h/same? (get-or want (h/title b) "") (at r 1))
+               (progn (print (cat "    rc=" (str (at r 0)) " " (at r 2))) nil))))
+    (tally3-check st "initialize the Wine prefix" ok)))
+
+;; Require a clean exit and the complete oracle transcript for each executable.
+(def- check-windows ((st (list i64)) (bs (list h/Build)) (runs (list h/Run)) (want (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car runs))
+           (ok (if (and (fx= (at r 0) 0) (equal (at r 2) ""))
+                   (h/same? (get-or want (h/title b) "") (at r 1))
+                   (progn (print (cat "    rc=" (str (at r 0)) " " (at r 2))) nil))))
+      (check-windows (tally3-check st (cat (h/label b) " prints the same bytes") ok)
+                     (cdr bs) (cdr runs) want))))
+
+;; Link, check imports, and initialize Wine before starting parallel runs.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (want (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let ((linked (if (equal (h/tools-no-linker tools) "")
+                  (check-dlls (h/link-all st env bs tools) env bs) st))
+        (missing (h/missing tools)))
+    (cond
+      ((fx> (nth 1 linked) 0) linked)
+      ((not (equal missing "")) (tally3-skip linked "running Win64 fixtures" missing))
+      (t (let ((ready (initialize-wine linked env tools (car bs) want)))
+           (if (fx> (nth 1 ready) 0) ready
+             (check-windows ready bs (h/run-files env (h/compilers) (win-jobs env tools bs)) want)))))))
+
+;; Compare each of the eight transcripts directly with its oracle output.
+(def- suite ((g h/Guard) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (cat "tests/multi_target/fixtures/" (suite-name)))
+         (want (references dir))
+         (checked (check-reference
+                   (check-reference (list 0 0 0) "vlm_sampler_rows" (get-or want "vlm_sampler_rows" "") 29)
+                   "cuda_bfm_tc_rows" (get-or want "cuda_bfm_tc_rows" "") 96))
+         (prefix (h/guard-prefix g))
+         (env (h/make-env "" (h/guard-dir g) (if (equal prefix "") (h/absolute (sh/getenv-or "WINEPREFIX" "")) prefix)
+                (not (equal prefix "")) (fx+ (sys-wall-seconds) 500)))
+         (names (list "vlm_sampler_rows" "cuda_bfm_tc_rows"))
+         (linux (append (h/builds names "-O1" nil) (h/builds names "-O2" nil)))
+         (win (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (builds (append linux win)))
+    (if (fx> (nth 1 checked) 0) checked
+      (let ((built (h/check-compiled checked env builds (h/compile-all env dir builds))))
+        (if (fx> (nth 1 built) 0) built
+          (let ((native (h/check-outputs built env linux nil nil want)))
+            (if (fx> (nth 1 native) 0) native (windows native env tools win want))))))))
+
+;; Preflight the tools and let the supervisor own process cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (tools (h/find-tools)) (strict (h/strict? args))
+         (code (h/refuse (suite-name) args "" tools strict)))
+    (if (fx>= code 0) code
+      (h/guarded-main (suite-name) 520 (h/own-server tools)
+        (lambda ((g h/Guard)) -> i64 (h/finish (suite-name) strict (suite g tools)))))))
