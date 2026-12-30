@@ -822,14 +822,36 @@
 
   ;; Insert pr into sorted conjunct list xs by selectivity rank.
   (def- insert-pred-by-cost ((pr p/DwPred) (xs (list p/DwPred))) -> (list p/DwPred) (insert-pred-by-cost-lp pr (pred-cost-rank pr) xs nil))
-  (def- sort-conjuncts ((ps (list p/DwPred)) (acc (list p/DwPred))) -> (list p/DwPred)
-    (if (null ps) acc (sort-conjuncts (cdr ps) (insert-pred-by-cost (car ps) acc))))
+
+  ;; Insertion sort for a handful of conjuncts, where allocating rank buckets would cost more than it saves.
+  (def- ins-sort-conjuncts ((ps (list p/DwPred)) (acc (list p/DwPred))) -> (list p/DwPred)
+    (if (null ps) acc (ins-sort-conjuncts (cdr ps) (insert-pred-by-cost (car ps) acc))))
+
+  ;; Cons each conjunct onto the bucket for its selectivity rank (ranks run 1..9, so nine buckets always
+  ;; suffice and one pass over ps fills them).
+  (def- bucket-conjuncts ((ps (list p/DwPred)) (bks (!vec (list p/DwPred)))) -> (!vec (list p/DwPred))
+    (if (null ps) bks
+      (let* ((pr (car ps)) (rk (pred-cost-rank pr))
+             ((b1 (!vec (list p/DwPred))) (vec-set bks rk (cons pr (vec-ref bks rk)))))
+        (bucket-conjuncts (cdr ps) b1))))
+
+  ;; Join buckets rk down to 1 in front of acc, copying each bucket exactly once.
+  (def- join-conjunct-buckets ((bks (vec (list p/DwPred))) (rk i64) (acc (list p/DwPred))) -> (list p/DwPred)
+    (if (fx< rk 1) acc (join-conjunct-buckets bks (fx- rk 1) (append (vec-ref bks rk) acc))))
+
+  ;; Order conjuncts by selectivity rank in time linear in their count. Insertion alone was quadratic
+  ;; whenever cheap conjuncts came first, because each later costly one rescanned and recopied all of
+  ;; them, and simplification runs per stripe. Consing onto a bucket leaves a rank in reverse input
+  ;; order, which is exactly where insertion put it, so the predicate a scan runs does not change.
+  (def- sort-conjuncts ((ps (list p/DwPred))) -> (list p/DwPred)
+    (if (fx<= (len ps) 16) (ins-sort-conjuncts ps nil)
+      (join-conjunct-buckets (bucket-conjuncts ps (vec-make 10 nil)) 9 nil)))
 
   ;; Simplify & selectivity-order pred for stripe st (returns nil when every row in st is guaranteed to match!).
   (def dw-simplify-pred-for-stripe ((sc s/DwSchema) (st c/DwStripe) (pred (? p/DwPred))) -> (? p/DwPred)
     (cond ((null pred) nil) ((not (p/dw-pred-total-p pred)) pred)
           (t (let ((rem (drop-proven-conjuncts sc (c/dwstripe-zones st) (p/dw-pred-split-and pred) nil)))
-               (if (null rem) nil (p/dw-pred-join-and (sort-conjuncts rem nil)))))))
+               (if (null rem) nil (p/dw-pred-join-and (sort-conjuncts rem)))))))
 
   ;; Build boolean dictionary-code LUT u8-vec for ChunkStrDict prefix matching (Q5 fast path, hoisted plen, 0 cross-mod calls).
   (def- build-dict-pfx-lut-lp ((dict (pvec str)) (pfx str) (pl i64) (out !u8-vec) (i i64) (n i64)) -> u8-vec

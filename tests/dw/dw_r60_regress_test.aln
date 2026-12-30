@@ -1383,6 +1383,76 @@
                                                   (pvec-push (pvec-empty) "x")))))
     (and ok-and ok-or ok-allm ok-oob ok-fj ok-ext (fx= (c/dwtable-total-rows tbl) 1))))
 
+;; Equality conjunct on column 0, the cheapest selectivity rank.
+(def- conj-eq ((v i64)) -> pl/DwPred (pl/PredCmp (pl/CmpEq) (pl/ExprCol 0) (pl/ExprLit (s/DwValI64 v))))
+
+;; Or conjunct on column 0, the costliest selectivity rank.
+(def- conj-or ((v i64)) -> pl/DwPred (pl/PredOr (conj-eq v) (conj-eq (fx+ v 1000000))))
+
+;; Equality conjuncts for 0..i in order, in front of acc.
+(def- conj-eqs ((i i64) (acc (list pl/DwPred))) -> (list pl/DwPred)
+  (if (fx< i 0) acc (conj-eqs (fx- i 1) (cons (conj-eq i) acc))))
+
+;; Or conjuncts for 0..i in order, in front of acc.
+(def- conj-ors ((i i64) (acc (list pl/DwPred))) -> (list pl/DwPred)
+  (if (fx< i 0) acc (conj-ors (fx- i 1) (cons (conj-or i) acc))))
+
+;; Literal of an equality conjunct, or -1 for any other shape.
+(def- conj-eq-val ((p pl/DwPred)) -> i64
+  (match p ((pl/PredCmp _ _ (pl/ExprLit (s/DwValI64 v))) v) (_ -1)))
+
+;; Literal of the left equality inside an or conjunct, or -1 for any other shape.
+(def- conj-or-val ((p pl/DwPred)) -> i64 (match p ((pl/PredOr l _) (conj-eq-val l)) (_ -1)))
+
+;; Conjunct at index i of xs.
+(def- conj-at ((xs (list pl/DwPred)) (i i64)) -> pl/DwPred
+  (if (fx= i 0) (car xs) (conj-at (cdr xs) (fx- i 1))))
+
+;; Conjuncts a simplification kept, in the order a scan would run them.
+(def- conj-kept ((sc s/DwSchema) (st0 c/DwStripe) (ps (list pl/DwPred))) -> (list pl/DwPred)
+  (let ((out (esc/dw-simplify-pred-for-stripe sc st0 (pl/dw-pred-join-and ps))))
+    (if (null out) nil (pl/dw-pred-split-and out))))
+
+;; Two conjuncts of every selectivity rank, scrambled past the bucket threshold, must come back grouped
+;; by rank with each rank reversed, and a handful must keep the same order through the insertion path.
+(def- test-conjunct-rank-order ((sc s/DwSchema) (st0 c/DwStripe)) -> bool
+  (let* ((e1 (conj-eq 1)) (e2 (conj-eq 2))
+         (n1 (pl/PredIsNull (pl/ExprCol 0))) (n2 (pl/PredIsNull (pl/ExprLit (s/DwValI64 1))))
+         (i1 (pl/PredIn (pl/ExprCol 0) (pvec-push (pvec-empty) (s/DwValI64 1)) nil))
+         (i2 (pl/PredIn (pl/ExprCol 0) (pvec-push (pvec-empty) (s/DwValI64 2)) nil))
+         (g1 (pl/PredCmp (pl/CmpGt) (pl/ExprCol 0) (pl/ExprLit (s/DwValI64 10))))
+         (g2 (pl/PredCmp (pl/CmpGt) (pl/ExprCol 0) (pl/ExprLit (s/DwValI64 20))))
+         (b1 (pl/PredBetween (pl/ExprCol 0) (pl/ExprLit (s/DwValI64 10)) (pl/ExprLit (s/DwValI64 90))))
+         (b2 (pl/PredBetween (pl/ExprCol 0) (pl/ExprLit (s/DwValI64 20)) (pl/ExprLit (s/DwValI64 80))))
+         (nn1 (pl/PredIsNotNull (pl/ExprLit (s/DwValI64 1)))) (nn2 (pl/PredIsNotNull (pl/ExprLit (s/DwValI64 2))))
+         (p1 (pl/PredPrefix 0 "a")) (p2 (pl/PredPrefix 0 "b"))
+         (l1 (pl/PredLike 0 "a%" 0)) (l2 (pl/PredLike 0 "b%" 0))
+         (o1 (conj-or 3)) (o2 (conj-or 4)))
+    (and (equal (conj-kept sc st0 (list o1 l1 e1 b1 nn1 i1 p1 g1 n1 o2 e2 l2 n2 g2 p2 i2 nn2 b2))
+                (list e2 e1 n2 n1 i2 i1 g2 g1 b2 b1 nn2 nn1 p2 p1 l2 l1 o2 o1))
+         (equal (conj-kept sc st0 (list o1 e1 g1)) (list e1 g1 o1)))))
+
+;; Simplification runs per stripe, so a generated predicate whose cheap conjuncts come first must not pay
+;; for every later costly conjunct to rescan and recopy them. The old insertion sort took 2.4 seconds at
+;; 16,000 equalities plus 16,000 ors and quadrupled on each doubling, while keeping this exact order.
+(def- test-conjunct-scale () -> bool !io
+  (let* ((sc (s/make-dwschema "t" (pvec-push (pvec-empty) (s/make-dwcoldef "a" (s/DwI64) nil)) (pvec-empty) 0))
+         (ch (c/make-dwchunk 2 (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-set (i64-vec-make 2 0) 1 100) nil))))
+         (st0 (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0))
+         (n 16000)
+         (pred (pl/dw-pred-join-and (append (conj-eqs (fx- n 1) nil) (conj-ors (fx- n 1) nil))))
+         (t0 (sys-time-ns))
+         (out (esc/dw-simplify-pred-for-stripe sc st0 pred))
+         (dt (fx- (sys-time-ns) t0))
+         (cs (if (null out) nil (pl/dw-pred-split-and out))))
+    (and (test-conjunct-rank-order sc st0)
+         (fx= (len cs) (fx* 2 n))
+         (fx= (conj-eq-val (car cs)) (fx- n 1))
+         (fx= (conj-eq-val (conj-at cs (fx- n 1))) 0)
+         (fx= (conj-or-val (conj-at cs n)) (fx- n 1))
+         (fx= (conj-or-val (conj-at cs (fx- (fx* 2 n) 1))) 0)
+         (fx< dt 500000000))))
+
 ;; Group 12b: 61-bit fixnum wraparound safety in dw-valid-words / dw-prev-pow2 + O(1)-stack deep plans, scan OOB & AQL.
 (def- test-dw-61bit-and-deep-plan-regressions () -> i64 (!io)
   (let* ((mx (s/DW-I61-MAX))
@@ -1404,7 +1474,7 @@
          (ch (c/make-dwchunk 1 (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 1 7) nil))))
          (st0 (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0))
          (tbl (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st0)))
-         (ok-scan (test-dw-scan-o1-and-oob-ok sc st0 ch tbl))
+         (ok-scan (and (test-dw-scan-o1-and-oob-ok sc st0 ch tbl) (test-conjunct-scale)))
          (tabs (put (map) "t" tbl))
          (cfg (s/dw-default-config))
          (q-cte (cat "(with (" (mk-flat-cte-bindings 100 1 "") ") (query :from c100 :select (a)))"))
