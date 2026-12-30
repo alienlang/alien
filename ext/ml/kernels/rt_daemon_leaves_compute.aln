@@ -313,13 +313,6 @@
                   (return 2)))))
           (return -1))))
 
-    ;; Parses optional "h:" prefix + strict u64 handle into out_h[0..8); returns 1 ok / 0 fail.
-    (def- w7rt_parse_opt_handle ((tok (slice u8)) (out_h (slice u8 mut))) -> i64
-      (if (or (!= (call-leaf w7c_bad_sl tok) 0) (!= (call-leaf w7c_bad_sl out_h) 0) (< (len out_h) 8)) (return 0))
-      (let ((n i64 (len tok)) (off i64 0))
-        (if (and (>= n 2) (= (at tok 0) 104) (= (at tok 1) 58)) (set! off 2))
-        (return (call-leaf w7c_parse_u64 tok off (- n off) out_h 0))))
-
     ;; Parses KERNEL_LAUNCH arg header "<kind>:<dtype>:<val>" into W7KernArgHdr.
     ;; Returns: 0=ok, -1=bad spec, -2=missing dtype, -3=bad dtype len, -4=unknown dtype, -5=unknown kind.
     (def w7rt_parse_kernel_arg_hdr ((spec (slice u8)) (out (slice u8 mut))) -> i64

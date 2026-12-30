@@ -11,8 +11,6 @@
   (import emit_flash_attn_common :as c)
   (import emit_ptx_common :as pc)
 
-  ;; Signed 32-bit literal shorthand.
-  (def- i32 ((n i64)) -> any (cg/c-lit 'i32 n))
   ;; F32 absolute value.
   (def- f-abs ((x any)) -> any (cg/c-unop 'f32 'abs x))
 

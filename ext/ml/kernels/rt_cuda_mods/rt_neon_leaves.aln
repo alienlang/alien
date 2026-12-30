@@ -358,25 +358,7 @@
                    (rem i64 (bit-and sig (- (shl 1 sh) 1)))
                    (half i64 (shl 1 (- sh 1)))
                    (inc i64 (if (or (> rem half) (and (= rem half) (!= (bit-and q0 1) 0))) 1 0)))
-              (return (+ q0 inc)))))))
-
-    ;; Binary64 tanh(x) for GELU-tanh activation (< 1 ULP f64, 0 ULP f32).
-    (def- nn_f64_tanh ((x i64)) -> i64
-      (let ((s i64 (bit-and x -9223372036854775808))
-            (ax i64 (bit-and x 9223372036854775807)))
-        (if (u> ax 9218868437227405312) (return 9221120237041090560))
-        (if (>= ax 4626322717216342016) (return (bit-or s 4607182418800017408)))
-        (if (< ax 4562146422526312448)
-          (let* ((x2 i64 (call-leaf nn_f64_mul x x))
-                 (q1 i64 (call-leaf nn_f64_add -4623695617433709227 (call-leaf nn_f64_mul x2 4593971859893063953)))
-                 (q2 i64 (call-leaf nn_f64_add 4607182418800017408 (call-leaf nn_f64_mul x2 q1)))
-                 (res i64 (call-leaf nn_f64_mul x q2)))
-            (return res)))
-        (let* ((e i64 (call-leaf nn_f64_exp (call-leaf nn_f64_mul -4611686018427387904 ax)))
-               (num i64 (call-leaf nn_f64_add 4607182418800017408 (bit-xor e -9223372036854775808)))
-               (den i64 (call-leaf nn_f64_add 4607182418800017408 e))
-               (mag i64 (call-leaf nn_f64_div num den)))
-          (return (bit-or mag s)))))))
+              (return (+ q0 inc)))))))))
 
 ;; Piecewise-rational binary64 erfc and exact scalar activations (sigmoid/silu/gelu/gelu-tanh).
 (def xa-nn-fp-erfc-src ()
