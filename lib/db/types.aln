@@ -686,7 +686,7 @@
 
   ;; Compute Castagnoli CRC32C over the full byte string s (RFC 3720: "123456789" -> 0xE3069283).
   (def crc32c ((s str)) -> i64
-    (crc32c-with-table (crc32c-make-table) s 0 (len s)))
+    (crc32c-str 0 s 0 (len s)))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Zero-Allocation !u8-vec Binary Writers & Castagnoli CRC32C over u8-vec
