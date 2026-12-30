@@ -11,8 +11,15 @@
 ;;; Full declared ranges are checked before early returns. Read-only inputs may
 ;;; alias, but every written byte range must be disjoint from all other buffers.
 ;;; BCE/KL losses and focal/triplet outputs are f64; BCE gradients are f32.
-;;; BCE/KL/focal use scalar directly for n < 8; triplet uses scalar for d < 8.
+;;; BCE/KL/focal and triplet use scalar directly for n/d < 8 (keeping the
+;;; existing d >= 8 wide triplet dispatch limit unchanged).
 ;;; Focal targets outside [0,1], including NaN, yield a quiet NaN for that lane.
+;;; KL inputs are log-probabilities, not probabilities. A log_p above zero is
+;;; invalid and yields a quiet NaN, as does any NaN log_q, even when the mass
+;;; exp(log_p) is zero or rounds to zero. Zero mass with any other log_q,
+;;; including either infinity, contributes exactly zero; positive mass with
+;;; log_q = -infinity contributes +infinity. The difference of logs is taken
+;;; directly, so no probability ratio can overflow or underflow in f32.
 ;;;
 ;;; AVX2 exp uses f64 degree-14 Taylor on x/1024 and ten squarings, with x
 ;;; clamped to [-746, 0]. Scalar exp reduces by ln(2) and rescales by 2^k.
@@ -20,7 +27,9 @@
 ;;; Finite moderate fixtures have absolute error < 1e-5 and focal relative error
 ;;; < 2e-10; these are tested bounds, not universal ULP or large-sum guarantees.
 ;;; Triplet uses compensated f32 squares for d <= 2048, with per-row f64 retry
-;;; when the conservative absolute loss error bound reaches 1e-5. Tiny, large,
+;;; when the conservative absolute loss error bound reaches 1e-5. A tiny squared
+;;; distance first gets an exact bit-equality rescan, so an anchor that equals
+;;; its positive or negative does not pay for a full retry. Other tiny, large,
 ;;; nonfinite and cancellation-prone rows retry without downgrading neighbors.
 ;;; FE_INEXACT/FE_UNDERFLOW are allowed. Quiet NaNs alone do not raise FE_INVALID;
 ;;; signaling NaNs and indeterminate arithmetic can. Extreme focal powers and
@@ -271,12 +280,16 @@
     (ptr-put-f64! out 0 (f64/ sum div))
     (return path)))
 
-;; One KL term. A rounded zero probability does not even load q, avoiding
-;; both 0 * infinity and arithmetic on a skipped NaN. log_p > 0 is invalid.
+;; One KL term in the log domain. Classify log_q by its bits before looking at
+;; the mass, so zero mass cannot swallow a NaN and a signaling NaN cannot raise
+;; FE_INVALID either. Only then may zero mass skip the product, which avoids
+;; 0 * infinity for either sign of infinite log_q. log_p > 0 is invalid.
 (def- metrics-kl-lane ((p f64) (q (ptr f32)) (i i64) (e f64)) -> f64
   (if (= (f64-gt p 0.0) 1) (return (bits->f64 0x7ff8000000000000)))
-  (if (= (f64-eq e 0.0) 1) (return 0.0))
-  (return (f64* e (f64- p (f32->f64 (ptr-load-f32 q i))))))
+  (let ((qb i64 (f32->bits (ptr-load-f32 q i))))
+    (if (> (bit-and qb 0x7fffffff) 0x7f800000) (return (bits->f64 0x7ff8000000000000)))
+    (if (= (f64-eq e 0.0) 1) (return 0.0))
+    (return (f64* e (f64- p (f32->f64 (bits->f32 qb)))))))
 
 ;; Clamp the exponent by sign, not MINSD (which signals on quiet NaNs).
 ;; The unmodified log-probability still reaches the lane helper.
@@ -289,7 +302,7 @@
       (set! i (+ i 1)))
     (return sum)))
 
-;; Read only active terms, with fixed offsets for the scratch operands.
+;; Visit every term, with fixed offsets for the scratch operands.
 (def- metrics-kl-chunk ((q (ptr f32)) (i i64) (n i64) (buf (slice u8)) (sum f64)) -> f64
   (if (< (len buf) 96) (return (bits->f64 0x7ff8000000000000)))
   (let ((s f64 sum))
@@ -303,7 +316,7 @@
     (if (> n 7) (set! s (f64+ s (call-leaf metrics-kl-lane (f32->f64 (load-f32 buf 28)) q (+ i 7) (load-f64 buf 88)))))
     (return s)))
 
-;; Vectorize full blocks only; q loads remain conditional on nonzero probability.
+;; Vectorize full blocks only; each lane still classifies its own log_q.
 (def- metrics-kl-wide ((p (ptr f32)) (q (ptr f32)) (n i64)) -> f64 (attrs avx2-fma)
   (local-buf buf 160)
   (let ((sum f64 0.0) (i i64 0))
@@ -373,8 +386,9 @@
 (def v256_focal_loss_with_logits_f32 ((z (ptr f32)) (y (ptr f32)) (out (ptr f64 mut)) (n i64) (alpha f32)
                                       (gamma f32)) -> i64
   (if (or (ptr-null? z) (ptr-null? y) (ptr-null? out) (< n 0) (> n 1073741824)
+          (>= (bit-and (f32->bits alpha) 0x7fffffff) 0x7f800000)
           (= (f32-ge alpha 0.0) 0) (= (f32-le alpha 1.0) 0)
-          (= (f32-ge gamma 0.0) 0) (>= (bit-and (f32->bits gamma) 0x7fffffff) 0x7f800000))
+          (>= (bit-and (f32->bits gamma) 0x7fffffff) 0x7f800000) (= (f32-ge gamma 0.0) 0))
     (return -1))
   (if (or (= (call-leaf metrics-disjoint (ptr-addr out) (* n 8) (ptr-addr z) (* n 4)) 0)
           (= (call-leaf metrics-disjoint (ptr-addr out) (* n 8) (ptr-addr y) (* n 4)) 0))
@@ -385,8 +399,12 @@
   (return (call-leaf metrics-focal-scalar z y out n (f32->f64 alpha) (f32->f64 gamma))))
 
 ;; Use an ordered comparison instead of MAXSD: a quiet NaN passes through
-;; without signaling, while a strictly negative loss is clamped.
+;; without signaling, while a strictly negative loss is clamped. Two infinite
+;; distances are indeterminate, so name that quiet NaN instead of forming
+;; infinity minus infinity and raising FE_INVALID for a defined result.
 (def- metrics-hinge ((ap f64) (an f64) (margin f64)) -> f64
+  (if (and (= (f64->bits ap) 0x7ff0000000000000) (= (f64->bits an) 0x7ff0000000000000))
+    (return (bits->f64 0x7ff8000000000000)))
   (let ((loss f64 (f64+ (f64- (f64-sqrt ap) (f64-sqrt an)) margin)))
     (return (if (= (f64-lt loss 0.0) 1) 0.0 loss))))
 
@@ -454,19 +472,30 @@
       (if (or (= (f64-ge ps 32768.0) 1) (= (f64-ge ns 32768.0) 1)) (return -1))
       (set! ps (f64+ ps (f32->f64 (v256-hsum-f32 (v256-add-f32 (v256-sub-f32 ap hp) ep)))))
       (set! ns (f64+ ns (f32->f64 (v256-hsum-f32 (v256-add-f32 (v256-sub-f32 an hn) en)))))
+      ;; Rescale the quarter sums once, by an exact power of two, so the tail
+      ;; adds plain squares and the finish takes plain square roots. The cold
+      ;; leaf therefore sees full squared distances, not quarter distances.
+      (set! ps (f64* 4.0 ps))
+      (set! ns (f64* 4.0 ns))
       ;; At most 7 f64 tail elements, without reading across the next row.
       (while (< i end)
         (let* ((x f64 (f32->f64 (ptr-load-f32 a i)))
                (dp f64 (f64- x (f32->f64 (ptr-load-f32 p i))))
-               (dn f64 (f64- x (f32->f64 (ptr-load-f32 n i)))))
-          (if (or (>= (f64->bits (f64-abs dp)) (f64->bits 1e16))
-                  (>= (f64->bits (f64-abs dn)) (f64->bits 1e16)))
-            (return -1))
-          (set! ps (f64+ ps (f64* 0.25 (f64* dp dp))))
-          (set! ns (f64+ ns (f64* 0.25 (f64* dn dn)))))
+               (dn f64 (f64- x (f32->f64 (ptr-load-f32 n i))))
+               (sp f64 (f64* dp dp)) (sn f64 (f64* dn dn)))
+          ;; Squaring is monotone and 1e16 squared is exactly the f64 nearest
+          ;; 1e32, so this keeps the old |difference| < 1e16 gate, NaN and
+          ;; infinity included, without picking the sign bit apart each step.
+          (if (or (= (f64-lt sp 1e32) 0) (= (f64-lt sn 1e32) 0)) (return -1))
+          (set! ps (f64+ ps sp))
+          (set! ns (f64+ ns sn)))
         (set! i (+ i 1)))
-      (if (or (= (f64-lt ps 1e-36) 1) (= (f64-lt ns 1e-36) 1)) (return -1))
-      (let* ((rp f64 (f64* 2.0 (f64-sqrt ps))) (rn f64 (f64* 2.0 (f64-sqrt ns)))
+      ;; Hand a tiny distance to the cold leaf below after both loops finish, so
+      ;; no loop accumulator stays live across the call and ordinary rows keep
+      ;; the register allocation they had without the equality rescan.
+      (if (or (= (f64-lt ps 4e-36) 1) (= (f64-lt ns 4e-36) 1))
+        (return (call-leaf metrics-triplet-tiny a p n start end margin ps ns)))
+      (let* ((rp f64 (f64-sqrt ps)) (rn f64 (f64-sqrt ns))
              (loss f64 (f64+ (f64- rp rn) margin))
              (err f64 (f64+ (f64* 9.5e-8 (f64+ rp rn)) (f64+ (f64* 2.3e-16 margin) 1.2e-7))))
         ;; Per norm: one f32 rounding in the difference and about half a
@@ -476,6 +505,50 @@
         (if (= (f64-le loss (f64-neg err)) 1) (return 0))
         (if (= (f64-ge err 1e-5) 1) (return -1))
         (return (f64->bits (f64-max 0.0 loss)))))))
+
+;; Test bit equality over one row. This runs only after a squared distance
+;; came out tiny, where halving may have rounded a nonzero subnormal difference
+;; to zero, so the vector sum alone cannot tell exact zero from underflow.
+;; Opposite-signed zeros simply fail the test and take the exact retry.
+(def- metrics-triplet-equal ((a (ptr f32)) (b (ptr f32)) (start i64) (end i64)) -> i64 (attrs avx2-fma)
+  (let ((i i64 start) (bad i32x8 (v256-set1-i32 0)))
+    (while (<= i (- end 8))
+      (set! bad (v256-or-i256 bad (v256-xor-i256 (v256-cast-f32->i256 (v256-loadu-f32 a i))
+                                                 (v256-cast-f32->i256 (v256-loadu-f32 b i)))))
+      (set! i (+ i 8)))
+    ;; Equality is idempotent, so one overlapping block at the row end covers
+    ;; the tail without a scalar loop. The row is at least 8 wide here.
+    (if (< i end)
+      (set! bad (v256-or-i256 bad (v256-xor-i256 (v256-cast-f32->i256 (v256-loadu-f32 a (- end 8)))
+                                                 (v256-cast-f32->i256 (v256-loadu-f32 b (- end 8)))))))
+    ;; A lane differs exactly when bad or its negation carries the sign bit.
+    (return (if (= (v256-movemask-f32 (v256-cast-i256->f32
+                     (v256-or-i256 bad (v256-sub-i32 (v256-set1-i32 0) bad)))) 0) 1 0))))
+
+;; Finish a row whose squared distance came out tiny. Exact zero is common when
+;; an anchor repeats a positive or negative, and it needs no f64 retry. A tiny
+;; distance that is not exact zero still retries, because the f32 squares may
+;; have lost it entirely. Keeping this decision in its own leaf, called only
+;; after both loops finish, means no loop state stays live across a call in the hot function,
+;; so ordinary rows keep their sums in registers through both loops. ps and ns
+;; arrive as full squared distances.
+(def- metrics-triplet-tiny ((a (ptr f32)) (p (ptr f32)) (n (ptr f32)) (start i64) (end i64)
+                            (margin f64) (ps0 f64) (ns0 f64)) -> i64 (attrs avx2-fma)
+  (let ((ps f64 ps0) (ns f64 ns0))
+    (if (= (f64-lt ps 4e-36) 1)
+      (if (= (call-leaf metrics-triplet-equal a p start end) 1) (set! ps 0.0) (return -1)))
+    (if (= (f64-lt ns 4e-36) 1)
+      (if (= (call-leaf metrics-triplet-equal a n start end) 1) (set! ns 0.0) (return -1)))
+    ;; A -0.0 margin still gives +0.0 here, exactly as the scalar hinge does.
+    ;; The finish below is the hot function's own, error bound included.
+    (if (and (= (f64-eq ps 0.0) 1) (= (f64-eq ns 0.0) 1))
+      (return (if (= (f64-eq margin 0.0) 1) 0 (f64->bits margin))))
+    (let* ((rp f64 (f64-sqrt ps)) (rn f64 (f64-sqrt ns))
+           (loss f64 (f64+ (f64- rp rn) margin))
+           (err f64 (f64+ (f64* 9.5e-8 (f64+ rp rn)) (f64+ (f64* 2.3e-16 margin) 1.2e-7))))
+      (if (= (f64-le loss (f64-neg err)) 1) (return 0))
+      (if (= (f64-ge err 1e-5) 1) (return -1))
+      (return (f64->bits (f64-max 0.0 loss))))))
 
 ;; Retry only the exceptional row; one row cannot downgrade its neighbors.
 (def- metrics-triplet-wide ((a (ptr f32)) (p (ptr f32)) (n (ptr f32)) (out (ptr f64 mut)) (rows i64)
@@ -491,13 +564,13 @@
     (return 1)))
 
 ;; One margin loss per contiguous row of d features, with no distance epsilon.
-;; Use scalar for d < 8 or when the f32 error bound (at most 256 FMAs per lane)
-;; does not apply to the width.
+;; From d = 8 on (dispatch limit unchanged), at least one full 8-lane block
+;; runs wide. Smaller widths and widths above 2048 use scalar.
 (def v256_triplet_margin_loss_f32 ((a (ptr f32)) (p (ptr f32)) (n (ptr f32)) (out (ptr f64 mut)) (rows i64)
                                    (d i64) (margin f32)) -> i64
   (if (or (ptr-null? a) (ptr-null? p) (ptr-null? n) (ptr-null? out)
           (< rows 0) (> rows 1073741824) (< d 0) (> d 1073741824)
-          (= (f32-ge margin 0.0) 0) (>= (bit-and (f32->bits margin) 0x7fffffff) 0x7f800000))
+          (>= (bit-and (f32->bits margin) 0x7fffffff) 0x7f800000) (= (f32-ge margin 0.0) 0))
     (return -1))
   ;; The dimension cap already bounds rows*d by 2^60. Keep the explicit
   ;; UINT64_MAX/4 check here to document the precondition of the byte multiply.

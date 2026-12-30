@@ -157,6 +157,10 @@
 ;; Select either a whole SIMD vector or the direct small-input fallback.
 (def- loss-path ((path i64) (n i64)) -> i64 (if (fx< n 8) 0 path))
 
+;; Triplet goes wide from one full block on, up to the f32 error bound.
+(def- triplet-path ((path i64) (d i64)) -> i64
+  (if (and (fx>= d 8) (fx<= d 2048)) path 0))
+
 ;; Check the exact dispatch return and sample FE flags before any oracle arithmetic.
 ;; Linux x86-64 fenv.h: FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW = 1 | 4 | 8.
 (def- clean-call! ((f (fn () i64 !ffi)) (expect i64) (label str)) -> i64 !ffi
@@ -266,7 +270,7 @@
   (let* ((rows 3) (n (fx* rows d)) (label (cat "triplet d=" (str d)))
          (xb (alloc (fx* n 4) guard)) (yb (alloc (fx* n 4) guard)) (zb (alloc (fx* n 4) guard)) (ob (alloc 24 guard))
          (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb)) (o (buffer-data ob))
-         (expect (if (or (fx< d 8) (fx> d 2048)) 0 path)))
+         (expect (triplet-path path d)))
     (fill! 'triplet x y z n 0)
     (ffi-memset o (if (fx= d 0) 177 255) 24)
     (clean-call! (lambda () (triplet a x y z o rows d 0.625)) expect label)
@@ -346,6 +350,95 @@
     (clean-call! (lambda () (triplet a x y z o 1 257 0.0)) path "triplet precision retry")
     (check! (f64= (triplet-oracle x y z o 1 257 0 0.0 0.0) 0.0) "triplet precision retry must be exact")
     (release! (list ob zb yb xb))))
+
+;; Copy finite f32 values between separate buffers, so equality never aliases.
+(def- copy-f32! ((dest i64) (src i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-f32 dest (fx* 4 i) (f32@ src i)) (copy-f32! dest src n (fx+ i 1)))))
+
+;; Put exact zero positive, zero negative and doubly zero rows side by side at
+;; one width. A huge margin checks the doubly zero shortcut on its own.
+(def- triplet-zero-case! ((a Metrics) (path i64) (d i64)) -> i64 !ffi
+  (let* ((n (fx* 3 d)) (xb (alloc (fx* n 4) t)) (yb (alloc (fx* n 4) t))
+         (zb (alloc (fx* n 4) t)) (ob (alloc 24 t))
+         (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb)) (o (buffer-data ob))
+         (expect (triplet-path path d)) (label (cat "triplet zero d=" (str d))))
+    (fill! 'triplet x y z n 0)
+    (copy-f32! y x d 0)
+    (copy-f32! (ffi-ptr-add z (fx* 4 d)) (ffi-ptr-add x (fx* 4 d)) d 0)
+    (copy-f32! (ffi-ptr-add y (fx* 8 d)) (ffi-ptr-add x (fx* 8 d)) d 0)
+    (copy-f32! (ffi-ptr-add z (fx* 8 d)) (ffi-ptr-add x (fx* 8 d)) d 0)
+    (clean-call! (lambda () (triplet a x y z o 3 d 0.625)) expect label)
+    (close! (triplet-oracle x y z o 3 d 0 0.625 0.0) label)
+    (check! (f64= (f64@ o 2) 0.625) "triplet doubly zero row must equal the margin")
+    (clean-call! (lambda () (triplet a x y z o 3 d 1099511627776.0)) expect (cat label " huge margin"))
+    (check! (f64= (f64@ o 2) 1099511627776.0) "triplet doubly zero row with a huge margin")
+    (release! (list ob zb yb xb))))
+
+;; Sweep the dispatch boundary and the medium widths with the longest tails.
+(def- triplet-zero-widths! ((a Metrics) (path i64) (ds (list i64))) -> i64 !ffi
+  (if (null ds) 0
+    (progn (triplet-zero-case! a path (car ds)) (triplet-zero-widths! a path (cdr ds)))))
+
+;; Exact zero must not swallow a subnormal difference in the overlapping tail
+;; block on either side, opposite-signed zeros stay clean, two infinite
+;; distances give a quiet NaN with no invalid flag, and a -0.0 margin on a
+;; doubly zero row still returns +0.0.
+(def- triplet-zero-tiny! ((a Metrics) (path i64)) -> i64 !ffi
+  (let* ((xb (alloc 128 t)) (yb (alloc 128 t)) (zb (alloc 128 t)) (ob (alloc 8 t))
+         (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb)) (o (buffer-data ob)))
+    (ffi-memset x 0 128)
+    (ffi-memset y 0 128)
+    (ffi-memset z 0 128)
+    (ffi-write-u32 y 120 1)
+    (clean-call! (lambda () (triplet a x y z o 1 31 0.0)) path "triplet subnormal at the row end")
+    (check! (f64= (f64@ o 0) (f32@ y 30)) "triplet exact-zero rescan swallowed a tail subnormal")
+    (ffi-write-u32 y 120 0)
+    ;; Negative side: the anchor equals its positive and the margin is two
+    ;; least subnormals, so keeping the negative subnormal gives exactly one
+    ;; back. Forcing that tiny distance to zero would give two instead.
+    (ffi-write-u32 z 120 1)
+    (clean-call! (lambda () (triplet a x y z o 1 31 (f64* 2.0 (f32@ z 30)))) path "triplet negative subnormal at the row end")
+    (check! (f64= (f64@ o 0) (f32@ z 30)) "triplet negative rescan swallowed a tail subnormal")
+    (ffi-write-u32 z 120 0)
+    ;; The same negative check inside a vector block, where halving itself
+    ;; rounds the subnormal away before any tail element sees it.
+    (ffi-write-u32 z 4 1)
+    (clean-call! (lambda () (triplet a x y z o 1 32 (f64* 2.0 (f32@ z 1)))) path "triplet negative subnormal in a SIMD lane")
+    (check! (f64= (f64@ o 0) (f32@ z 1)) "triplet negative rescan swallowed a SIMD subnormal")
+    (ffi-write-u32 z 4 0)
+    (ffi-write-u32 y 0 2147483648)
+    (clean-call! (lambda () (triplet a x y z o 1 32 0.5)) path "triplet opposite-signed zeros")
+    (check! (f64= (f64@ o 0) 0.5) "triplet opposite-signed zeros must have zero distance")
+    (ffi-write-u32 y 0 2139095040)
+    (ffi-write-u32 z 0 2139095040)
+    (clean-call! (lambda () (triplet a x y z o 1 32 0.5)) path "triplet two infinite distances")
+    (check! (not (f64= (f64@ o 0) (f64@ o 0))) "triplet two infinite distances must be NaN")
+    ;; Both distances zero with a -0.0 margin: the scalar hinge forms
+    ;; 0 - 0 + (-0.0) = +0.0, and the exact-zero shortcut must agree bit for
+    ;; bit rather than handing the margin back as it found it.
+    (ffi-memset y 0 128)
+    (ffi-memset z 0 128)
+    (clean-call! (lambda () (triplet a x y z o 1 32 (f64* -1.0 0.0))) path "triplet doubly zero, -0.0 margin")
+    (check! (= (f64->bits (f64@ o 0)) 0) "triplet doubly zero row must return +0.0, not -0.0")
+    (clean-call! (lambda () (triplet a x y z o 1 7 (f64* -1.0 0.0))) 0 "triplet scalar doubly zero, -0.0 margin")
+    (check! (= (f64->bits (f64@ o 0)) 0) "triplet scalar doubly zero row must return +0.0")
+    ;; Leave the ordinary distance visible in the loss on each side. With the
+    ;; margins above it would clamp to zero, so a wrong scale in the exact-zero
+    ;; finish could hide behind the hinge.
+    (splat! z 32 0.5)
+    (clean-call! (lambda () (triplet a x y z o 1 32 5.0)) path "triplet zero positive, visible negative")
+    (close! (worst-gap 0.0 (f64@ o 0) (f64- 5.0 (c-sqrt 8.0))) "triplet zero positive, visible negative")
+    (ffi-memset z 0 128)
+    (splat! y 32 0.5)
+    (clean-call! (lambda () (triplet a x y z o 1 32 0.0)) path "triplet zero negative, visible positive")
+    (close! (worst-gap 0.0 (f64@ o 0) (c-sqrt 8.0)) "triplet zero negative, visible positive")
+    (release! (list ob zb yb xb))))
+
+;; Check exact zero distances across dispatch, tails and specials.
+(def- triplet-zero! ((a Metrics) (path i64)) -> i64 !ffi
+  (triplet-zero-widths! a path '(1 15 16 17 23 24 25 31 32 33 64 255))
+  (triplet-zero-tiny! a path))
 
 ;; Repeat one f32 value without any reference-side rounding assumptions.
 (def- splat! ((p i64) (n i64) (v f64)) -> i64 !ffi
@@ -485,27 +578,82 @@
       (check! (fx= (ffi-read-u8 p i) value) "rejected call changed an operand")
       (unchanged! p i value))))
 
-;; Check zero-probability masking, including an unread signaling NaN in q and
-;; a subnormal nonzero probability multiplying negative infinity.
+;; Plant one KL pair among zero-mass lanes and require clean FP flags. The
+;; inputs are log-probabilities, so zero mass is log_p = -infinity or a value
+;; whose f64 exponential rounds to zero, not a literal zero probability.
+(def- kl-plant! ((a Metrics) (path i64) (x i64) (y i64) (o i64) (idx i64) (pv f64) (qv f64)) -> f64 !ffi
+  (splat! x 17 (f64-neg (inf)))
+  (splat! y 17 0.0)
+  (ffi-write-f32 x (fx* idx 4) pv)
+  (ffi-write-f32 y (fx* idx 4) qv)
+  (clean-call! (lambda () (kl a x y o 17)) path "KL planted special")
+  (f64@ o 0))
+
+;; Plant raw log_q bits, preserving signaling and subnormal patterns exactly.
+(def- kl-plant-qbits! ((a Metrics) (path i64) (x i64) (y i64) (o i64) (idx i64) (pv f64) (qb i64)) -> f64 !ffi
+  (splat! x 17 (f64-neg (inf)))
+  (splat! y 17 0.0)
+  (ffi-write-f32 x (fx* idx 4) pv)
+  (ffi-write-u32 y (fx* idx 4) qb)
+  (clean-call! (lambda () (kl a x y o 17)) path "KL planted log_q bits")
+  (f64@ o 0))
+
+;; Require a NaN result without assuming its payload.
+(def- kl-nan! ((got f64) (label str)) -> i64
+  (check! (not (f64= got got)) label))
+
+;; Cover the log-domain zero-mass table at one lane. A NaN log_q always wins,
+;; while any other log_q leaves zero mass at exactly zero. Positive mass with
+;; log_q = -infinity is +infinity, even when the mass itself is subnormal.
+(def- kl-cases! ((a Metrics) (path i64) (x i64) (y i64) (o i64) (idx i64)) -> i64 !ffi
+  (check! (f64= (kl-plant! a path x y o idx (f64-neg (inf)) (f64-neg (inf))) 0.0) "KL zero mass, zero q mass")
+  (check! (f64= (kl-plant! a path x y o idx (f64-neg (inf)) (inf)) 0.0) "KL zero mass, infinite log_q")
+  (check! (f64= (kl-plant! a path x y o idx (f64-neg (inf)) -744.0) 0.0) "KL zero mass, subnormal q mass")
+  (check! (f64= (kl-plant! a path x y o idx -746.0 (f64-neg (inf))) 0.0) "KL rounded zero mass, zero q mass")
+  (check! (f64= (kl-plant! a path x y o idx -1000.0 (inf)) 0.0) "KL rounded zero mass, infinite log_q")
+  (kl-nan! (kl-plant! a path x y o idx (f64-neg (inf)) (qnan)) "KL zero mass must not swallow NaN log_q")
+  (kl-nan! (kl-plant! a path x y o idx -746.0 (qnan)) "KL rounded zero mass must not swallow NaN log_q")
+  (kl-nan! (kl-plant! a path x y o idx -1000.0 (qnan)) "KL tiny log_p must not swallow NaN log_q")
+  (kl-nan! (kl-plant! a path x y o idx 0.0 (qnan)) "KL NaN log_q")
+  (kl-nan! (kl-plant! a path x y o idx (qnan) 0.0) "KL NaN log_p")
+  (kl-nan! (kl-plant! a path x y o idx (inf) (inf)) "KL infinite log_p and log_q")
+  ;; The API rejects every log_p above zero, including +infinity, rather than
+  ;; inventing a probability for an invalid log-probability.
+  (kl-nan! (kl-plant! a path x y o idx (inf) 0.0) "KL infinite log_p is invalid")
+  (kl-nan! (kl-plant! a path x y o idx 1000.0 0.0) "KL positive log_p is invalid")
+  (check! (f64= (kl-plant! a path x y o idx 0.0 (f64-neg (inf))) (inf)) "KL positive mass, zero q mass")
+  (check! (f64= (kl-plant! a path x y o idx -744.0 (f64-neg (inf))) (inf)) "KL subnormal mass, zero q mass")
+  (check! (f64= (kl-plant! a path x y o idx -745.0 -745.0) 0.0) "KL equal subnormal masses")
+  (check! (f64= (kl-plant! a path x y o idx -745.0 0.0) (f64* (c-exp -745.0) -745.0))
+          "KL least subnormal mass against libm")
+  (let ((got (kl-plant! a path x y o idx -700.0 -3.4e38)))
+    (relative! got (f64* (c-exp (f32@ x idx)) (f64- (f32@ x idx) (f32@ y idx)))
+               "KL tiny mass and huge log gap"))
+  (let ((got (kl-plant! a path x y o idx -100.0 3.4e38)))
+    (relative! got (f64* (c-exp (f32@ x idx)) (f64- (f32@ x idx) (f32@ y idx)))
+               "KL small mass and huge opposite log gap"))
+  (let ((got (kl-plant! a path x y o idx 0.0 -3.4e38)))
+    (check! (f64= got (f64-neg (f32@ y idx))) "KL unit mass and huge log gap"))
+  ;; Raw bits: a signaling NaN log_q becomes a quiet NaN without trapping, and
+  ;; a positive subnormal log_q keeps its exact tiny value.
+  (kl-nan! (kl-plant-qbits! a path x y o idx (f64-neg (inf)) 2139095041) "KL zero mass, signaling NaN log_q")
+  (check! (quiet-nan64-at? o 0) "KL signaling NaN log_q must return a quiet NaN")
+  (kl-nan! (kl-plant-qbits! a path x y o idx 0.0 2139095041) "KL signaling NaN log_q")
+  (let ((got (kl-plant-qbits! a path x y o idx 0.0 1)))
+    (check! (f64= got (f64-neg (f32@ y idx))) "KL positive subnormal log_q")))
+
+;; Run the table at both ends of a vector block and in the scalar tail, then
+;; check that zero-mass neighbors do not poison an ordinary finite term.
 (def- kl-special! ((a Metrics) (path i64) (x i64) (y i64) (o i64)) -> i64 !ffi
-  (ffi-write-f32 x 0 (f64-neg (inf)))
-  (ffi-write-u32 y 0 2139095041)
-  (ffi-write-f32 x 4 -746.0)
-  (ffi-write-f32 y 4 (f64-neg (inf)))
-  (ffi-write-f32 x 8 0.0)
-  (ffi-write-f32 y 8 -2.5)
-  (splat! (ffi-ptr-add x 12) 13 (f64-neg (inf)))
-  (clean-call! (lambda () (kl a x y o 16)) path "KL zero mass has no invalid flag")
-  (check! (f64= (f64@ o 0) 2.5) "KL zero-mass lane poisoned finite result")
-  (ffi-write-f32 x 4 -744.0)
-  (clean-call! (lambda () (kl a x y o 16)) path "KL nonzero subnormal")
-  (check! (f64= (f64@ o 0) (inf)) "KL incorrectly discarded nonzero subnormal mass")
-  (ffi-write-f32 x 4 -746.0)
-  (ffi-write-f32 y 8 (qnan))
-  (check! (and (fx= (kl a x y o 16) path) (not (f64= (f64@ o 0) (f64@ o 0)))) "KL NaN q propagation")
-  (ffi-write-f32 y 8 -2.5)
-  (ffi-write-f32 x 8 (qnan))
-  (check! (and (fx= (kl a x y o 16) path) (not (f64= (f64@ o 0) (f64@ o 0)))) "KL NaN p propagation"))
+  (kl-cases! a path x y o 0)
+  (kl-cases! a path x y o 7)
+  (kl-cases! a path x y o 16)
+  (splat! x 17 (f64-neg (inf)))
+  (splat! y 17 (f64-neg (inf)))
+  (ffi-write-f32 x 32 0.0)
+  (ffi-write-f32 y 32 -2.5)
+  (clean-call! (lambda () (kl a x y o 17)) path "KL zero-mass neighbors")
+  (check! (f64= (f64@ o 0) 2.5) "KL zero-mass lane poisoned finite result"))
 
 ;; Exercise focal tails, both sides of the target interval, and a subnormal
 ;; factor. Check the floating-point flags before doing oracle arithmetic.
@@ -633,6 +781,7 @@
                          (triplet-extremes! a expected)
                          (triplet-tiny! a expected)
                          (triplet-precision! a expected)
+                         (triplet-zero! a expected)
                          (triplet-case! a expected 2048 nil)
                          (triplet-case! a expected 2049 nil)
                          (dimensions! a expected '(0 1 2 7 8 9 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
@@ -815,12 +964,16 @@
          (gb (alloc (if (fx= k 0) nb 0) nil)) (ob (alloc (fx* nt (if (fx< k 2) 64 (fx* n 8))) nil))
          (cb (alloc 128 nil)) (ctx (buffer-data cb))
          (w (make-work k n d (buffer-data xb) (buffer-data yb) (buffer-data zb) (buffer-data gb) (buffer-data ob)))
-         (path (if (fx= k 3) (if (fx>= d 8) 1 0) (loss-path 1 n)))
+         (path (if (fx= k 3) (triplet-path 1 d) (loss-path 1 n)))
          (logical (case k (0 (fx+ (fx* 3 nb) (fx* nt 8))) (1 (fx+ (fx* 2 nb) (fx* nt 8)))
                     (2 (fx* 4 nb)) (else (fx+ (fx* 3 nb) (fx* 8 (fx* nt n)))))))
     (fill! (at #(bce kl bce triplet-bench) k) (work-x w) (work-y w) (work-z w) elems 0)
     (if (and (fx= k 3) (or (eq regime 'narrow) (eq regime 'retry-stress)))
       (progn (splat! (work-x w) elems 10.0) (splat! (work-y w) elems 1e-5) (splat! (work-z w) elems -1e-5)) 0)
+    (if (and (fx= k 3) (or (eq regime 'zero-positive) (eq regime 'zero-negative)))
+      (progn (splat! (work-x w) elems 0.5)
+             (splat! (work-y w) elems (if (eq regime 'zero-positive) 0.5 -0.25))
+             (splat! (work-z w) elems (if (eq regime 'zero-positive) -0.25 0.5))) 0)
     (let* ((err-on (bench-oracle! on w nt path 0 0.0 t)) (err-off (bench-oracle! off w nt 0 0 0.0 t))
            (warm (if (eq regime 'narrow) 128 1))
            (_ (bench-sample! pool nt on w ctx path warm))
@@ -854,13 +1007,27 @@
            (e4 (if (fx= k 3) (bench-case! on off pool nt pin 'retry-stress k n d 128) 0.0)))
       (bench-sizes! on off pool nt pin (fx+ k 1) (max64 (max64 worst e4) (max64 (max64 e0 e1) (max64 e2 e3)))))))
 
+;; Time many rows at each small or medium triplet width, where fixed vector
+;; reduction and tail costs can erase the wide loop's advantage.
+(def- bench-small! ((on Metrics) (off Metrics) (pool tp/CpuPool) (nt i64) (pin str) (regime sym)
+                    (ds (list i64))) -> f64 (!io !ffi !actors !dyn !try)
+  (if (null ds) 0.0
+    (max64 (bench-case! on off pool nt pin regime 3 128 (car ds) 128)
+           (bench-small! on off pool nt pin regime (cdr ds)))))
+
 ;; Deliberately unpinned measurements; no unsupported affinity claim.
 (def- bench-width! ((on Metrics) (off Metrics) (nt i64)) -> f64 (!io !ffi !actors !dyn !try)
   (let* ((pool (tp/cpu-pool-create nt))
          (r (xa-try (lambda ()
                       (check! (fx= (tp/cpu-pool-threads pool) nt) "benchmark pool width")
                       (print (cat "[BENCH] -O2 " (str nt) "T unpinned"))
-                      (bench-sizes! on off pool nt "unpinned" 0 0.0)))))
+                      (let* ((e0 (bench-sizes! on off pool nt "unpinned" 0 0.0))
+                             (e1 (if (fx= nt 1) (bench-small! on off pool nt "unpinned" 'small '(8 15 16 17 20 23 24 31 32 64 255)) 0.0))
+                             (e2 (if (fx= nt 1) (bench-small! on off pool nt "unpinned" 'zero-positive '(17 23 24 31 32 64 255)) 0.0))
+                             (e3 (if (fx= nt 1) (bench-small! on off pool nt "unpinned" 'zero-negative '(23 24 31 32 64 255)) 0.0))
+                             (e4 (if (fx= nt 1) (bench-case! on off pool nt "unpinned" 'small 1 15 1 32768) 0.0))
+                             (e5 (if (fx= nt 1) (bench-case! on off pool nt "unpinned" 'small 1 16 1 32768) 0.0)))
+                        (max64 (max64 (max64 e0 e1) (max64 e2 e3)) (max64 e4 e5)))))))
     (tp/cpu-pool-destroy! pool)
     (check! (eq (at r 0) 'ok) (str (at r 1)))
     (at r 1)))
@@ -974,13 +1141,17 @@
     (cond ((or (fx= bits 2143289345) (fx= bits 2139095040) (fx= bits 1))
            (check! (not (f64= (f64@ o 0) (f64@ o 0))) "lane KL invalid p"))
           (t (close! (worst-gap 0.0 (f64@ o 0) 0.0) "lane KL zero/subnormal")))
-    ;; Triplet inputs are reset, then one positive-distance feature is planted.
-    (splat! x n 0.0)
-    (ffi-write-u32 y off bits)
-    (check! (fx= (triplet a x y x o 1 n 0.0) path) "lane triplet status")
-    (cond ((fx= bits 2143289345) (check! (not (f64= (f64@ o 0) (f64@ o 0))) "lane triplet NaN"))
-          ((or (fx= bits 2139095040) (fx= bits 4286578688)) (check! (f64= (f64@ o 0) (inf)) "lane triplet Inf"))
-          (t (check! (f64= (f64@ o 0) (f64-abs (f32@ y idx))) "lane triplet exact subnormal/-0")))
+    ;; Triplet gets its own guarded row, wide enough for the vector path. The
+    ;; tail form ends the row one lane past the special, up to a 7-lane tail.
+    (let* ((td (if tail (if (fx< lane 7) (fx+ 25 lane) 31) 32)) (tdx (if tail (fx- td 1) lane))
+           (txb (alloc (fx* td 4) t)) (tyb (alloc (fx* td 4) t)) (tob (alloc 8 t))
+           (tx (buffer-data txb)) (ty (buffer-data tyb)) (to (buffer-data tob)))
+      (ffi-write-u32 ty (fx* tdx 4) bits)
+      (check! (fx= (triplet a tx ty tx to 1 td 0.0) path) "lane triplet status")
+      (cond ((fx= bits 2143289345) (check! (not (f64= (f64@ to 0) (f64@ to 0))) "lane triplet NaN"))
+            ((or (fx= bits 2139095040) (fx= bits 4286578688)) (check! (f64= (f64@ to 0) (inf)) "lane triplet Inf"))
+            (t (check! (f64= (f64@ to 0) (f64-abs (f32@ ty tdx))) "lane triplet exact subnormal/-0")))
+      (release! (list tob tyb txb)))
     (release! (list ob gb yb xb))))
 
 ;; Check every nonexceptional focal output, rather than only the planted lane.
@@ -1039,7 +1210,7 @@
     (ffi-write-f64 o 0 0.0)
     (check! (and (fx= (kl a x y o 17) path) (quiet-nan64-at? o 0)) "live KL NaN p")
     (ffi-write-f64 o 0 0.0)
-    (check! (and (fx= (triplet a x y y o 1 17 0.5) path) (quiet-nan64-at? o 0)) "live triplet NaN anchor")
+    (check! (and (fx= (triplet a x y y o 1 33 0.5) path) (quiet-nan64-at? o 0)) "live triplet NaN anchor")
     (ffi-write-f32 x off 0.0)
     (ffi-write-u32 y off 2143289345)
     (ffi-write-f64 o 0 0.0) (ffi-write-f32 g off 0.0)
@@ -1049,16 +1220,16 @@
     (ffi-write-f64 o 0 0.0)
     (check! (and (fx= (kl a x y o 17) path) (quiet-nan64-at? o 0)) "live KL NaN q")
     (ffi-write-f64 o 0 0.0)
-    (check! (and (fx= (triplet a x y x o 1 17 0.5) path) (quiet-nan64-at? o 0)) "live triplet NaN positive")
+    (check! (and (fx= (triplet a x y x o 1 33 0.5) path) (quiet-nan64-at? o 0)) "live triplet NaN positive")
     (ffi-write-f64 o 0 0.0)
-    (check! (and (fx= (triplet a x x y o 1 17 0.5) path) (quiet-nan64-at? o 0)) "live triplet NaN negative")
+    (check! (and (fx= (triplet a x x y o 1 33 0.5) path) (quiet-nan64-at? o 0)) "live triplet NaN negative")
     (ffi-write-f32 y off 0.0) 0))
 
 ;; Keep clean inputs, regression inputs and deliberate SIGFPE controls separate.
 (def- trap-child! ((a Metrics) (path i64) (kind sym)) -> i64 !ffi
-  (let* ((x (c-malloc 68)) (y (c-malloc 68)) (g (c-malloc 68)) (o (c-malloc 136)))
+  (let* ((x (c-malloc 132)) (y (c-malloc 132)) (g (c-malloc 132)) (o (c-malloc 264)))
     (check! (and (not (= x 0)) (not (= y 0)) (not (= g 0)) (not (= o 0))) "trap allocation")
-    (ffi-memset x 0 68) (ffi-memset y 0 68) (ffi-memset g 0 68) (ffi-memset o 0 136)
+    (ffi-memset x 0 132) (ffi-memset y 0 132) (ffi-memset g 0 132) (ffi-memset o 0 264)
     (no-core!) (c-alarm 30)
     (check! (= (c-clear 61) 0) "trap clear")
     ;; FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW on Linux x86-64.
@@ -1074,10 +1245,15 @@
       (else (check! (fx= (bce a x y g o 17 0 1.0) path) "live BCE status")
             (check! (fx= (focal a x y o 17 0.5 1.375) path) "live focal status")
             (check! (fx= (kl a x y o 17) path) "live KL status")
-            (check! (fx= (triplet a x y x o 1 17 0.5) path) "live triplet status")
-            ;; Zero probability must suppress even an sNaN in q.
-            (splat! x 17 (f64-neg (inf))) (ffi-write-u32 y 0 2139095041)
-            (check! (and (fx= (kl a x y o 17) path) (f64= (f64@ o 0) 0.0)) "live KL skipped sNaN")))
+            (check! (fx= (triplet a x y x o 1 33 0.5) path) "live triplet status")
+            ;; Zero mass against zero q mass is exactly zero, but a signaling
+            ;; NaN log_q still wins and comes back quiet, all under live traps.
+            (splat! x 17 (f64-neg (inf))) (splat! y 17 (f64-neg (inf)))
+            (check! (and (fx= (kl a x y o 17) path) (f64= (f64@ o 0) 0.0)) "live KL zero mass both sides")
+            (ffi-write-u32 y 0 2139095041)
+            (check! (and (fx= (kl a x y o 17) path) (quiet-nan64-at? o 0)) "live KL zero mass sNaN log_q")
+            (ffi-write-f32 y 0 (f64-neg (inf))) (ffi-write-u32 y 64 2139095041)
+            (check! (and (fx= (kl a x y o 17) path) (quiet-nan64-at? o 0)) "live KL tail sNaN log_q")))
     (check! (fx= (c-flags 13) 0) "live clean FP flags")
     (c-disable 13)
     (c-free o) (c-free g) (c-free y) (c-free x)
@@ -1142,7 +1318,9 @@
     ("bce-soft" "metrics-bce-value" "soft)))" "(f64* soft 2.0))))" "off")
     ("exp-scale" "metrics-exp-neg" "1.4426950408889634" "1.4" "off")
     ("log1p-scale" "metrics-log1p" "(f64+ u u)" "u" "off")
-    ("kl-sign" "metrics-kl-lane" "(f64- p (f32->f64 (ptr-load-f32 q i)))" "(f64- (f32->f64 (ptr-load-f32 q i)) p)" "off")
+    ("kl-sign" "metrics-kl-lane" "(f64- p (f32->f64 (bits->f32 qb)))" "(f64- (f32->f64 (bits->f32 qb)) p)" "off")
+    ("kl-nan-q" "metrics-kl-lane" "0x7f800000)" "0x7f800001)" "off")
+    ("triplet-both-inf" "metrics-hinge" "(= (f64->bits an) 0x7ff0000000000000)" "(= (f64->bits ap) 0x7ff0000000000000)" "off")
     ("kl-drop" "metrics-kl-scalar" "(set! i (+ i 1))" "(set! i (+ i 2))" "off")
     ("focal-alpha" "metrics-focal-lane" "(f64* alpha y)" "(f64* (f64- 1.0 alpha) y)" "off")
     ("focal-gamma" "metrics-focal-lane" "(f64* gamma (call-leaf" "(f64* (f64+ gamma 1.0) (call-leaf" "off")
@@ -1157,8 +1335,11 @@
     ("wide-kl-lane" "metrics-kl-chunk" "(load-f64 buf 80)" "(load-f64 buf 72)" "on")
     ("wide-focal-lane" "metrics-focal-chunk" "(load-f64 buf 88)" "(load-f64 buf 80)" "on")
     ("wide-triplet-positive" "metrics-triplet-row32" "(v256-fmadd-f32 dp dp ep)" "(v256-fmadd-f32 dn dn ep)" "on")
-    ("wide-triplet-scale" "metrics-triplet-row32" "(rp f64 (f64* 2.0" "(rp f64 (f64* 1.0" "on")
-    ("wide-triplet-tail" "metrics-triplet-row32" "(f64* 0.25 (f64* dp dp))" "(f64* 0.5 (f64* dp dp))" "on")
+    ("wide-triplet-scale" "metrics-triplet-row32" "(rp f64 (f64-sqrt ps))" "(rp f64 (f64* 2.0 (f64-sqrt ps)))" "on")
+    ("wide-triplet-tail" "metrics-triplet-row32" "(set! ps (f64+ ps sp))" "(set! ps (f64+ ps (f64* 2.0 sp)))" "on")
+    ("wide-triplet-equal-tail" "metrics-triplet-equal" "(if (< i end)" "(if (< i start)" "on")
+    ("wide-triplet-negative-zero" "metrics-triplet-tiny" "(set! ns 0.0) (return -1)" "(set! ns 0.0) (set! ns 0.0)" "on")
+    ("wide-triplet-tiny-scale" "metrics-triplet-tiny" "(rn f64 (f64-sqrt ns))" "(rn f64 (f64* 2.0 (f64-sqrt ns)))" "on")
     ("wide-bce-stride" "metrics-bce-wide" "(set! i (+ i 8))" "(set! i (+ i 16))" "on")
     ("wide-kl-stride" "metrics-kl-wide" "(set! i (+ i 8))" "(set! i (+ i 16))" "on")
     ("wide-kl-exp-limit" "metrics-prepare-exp" "(v256-min-f32 (v256-setzero-f32) v)" "v" "on")
@@ -1217,7 +1398,7 @@
         (check! (and (fx= (at r 0) 0) (s/contains (at r 1) "SIMD_V256_METRICS PASS")) "noop must survive"))
       (print "[PASS] numerical no-op survives"))
     (let ((n (fault-sweep! dir alien verify ld nm source control (fault-list) 0 wide)))
-      (check! (fx= n (if wide 29 17)) "planted kernel fault count")
+      (check! (fx= n (if wide 34 19)) "planted kernel fault count")
       (print (cat "[PASS] planted kernel faults caught " (str n) "/" (str n) "; noop survives")) 0)))
 
 ;; External switches affect the native arm; the disabled probe never bypasses scalar checks.
