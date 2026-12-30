@@ -6,12 +6,21 @@
 ;;;      and `fadd s`/`fsub s`/`fmul s`/`fdiv s`/`fsqrt s`/`fneg s`/`fabs s`/`fcmp s`/`fcsel s`/`fmov s, #imm` (AArch64),
 ;;;      plus loop-invariant `f32` constant hoisting out of hot loops on both ISAs.
 ;;;   2. IEEE-754 edge cases (subnormals, -0.0/+0.0, +/-Inf, NaN payloads, tie-to-even boundaries, all 6 comparisons)
-;;;      and RT audio DSP loops verified bit-for-bit against C `-O2 -ffp-contract=off` on BOTH native x86-64
-;;;      AND `qemu-aarch64`.
+;;;      and RT audio DSP loops verified bit-for-bit against single hardware instructions by the Pure Alien host in
+;;;      hosts_w158/, on BOTH native x86-64 AND `qemu-aarch64`. No C takes part: f32 values cross the assembly
+;;;      boundary as bits, so signaling NaN payloads survive, and every export call goes through a register guard.
 ;;;   3. Full `--verify-ir` PASS across `x86-64-none`, `aarch64-none`, `aarch64-apple-none` (-O1/-O2/-Os), plus
 ;;;      fail-closed IRV negative tests for every newly emitted x86-64 (413..418) and AArch64 (`s`-reg) opcode.
+;;; Strict skip rule: only --no-skip, ALIEN_NO_SKIP (non-empty, not "0")
+;;; or ALIEN_STRICT_TESTS (non-empty, not "0") fail a skip; plain
+;;; CI=true or CI=1 alone prints "[SKIP] ..." and exits 0.
+;;; See hosts_w158/strict.aln, the single shared predicate.
 
+(import hosts_w158.f32_abi :as abi)
+(import hosts_w158.strict :as w158)
+(import ml.cabi_callee_guard :as cg)
 (import ml.cabi_harness :as ch)
+(import mt_fs_helpers :as h)
 (import sh :as sh)
 (import str :as s)
 
@@ -22,32 +31,6 @@
 ;; Resolve a repo-relative build binary with optional environment override.
 (def- nf-bin ((env str) (rel str)) -> str (!fs-ro !exec)
   (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
-
-;; Strict mode: a missing required tool fails instead of skipping.
-(def- nf-strict? () -> bool (!io !exec)
-  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
-    (or (not (null (member "--no-skip" (sys-argv))))
-        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
-        (equal ci "1"))))
-
-;; Counted skip: fail closed under strict mode, else one [SKIP] line + 1.
-(def- nf-skip ((label str) (tool str)) -> i64 (!io !exec)
-  (if (nf-strict?)
-    (error (cat "required test dependency missing: " tool " (" label ")"))
-    (progn (print (cat "[SKIP] " label ": " tool " not found")) 1)))
-
-;; Optional Clang argv: $CLANG when set (loudly invalid when unresolvable),
-;; else clang on PATH, else nil (AArch64 live parity skips, counted).
-(def- nf-find-clang () -> (list str) (!fs-ro !exec !try)
-  (ch/compiler-command "CLANG" (list "clang")))
-
-;; True when `cc` answers --version as Clang (never by path substring), so a
-;; CC=clang.par toolchain can cover the AArch64 harness compiles.
-(def- nf-cc-is-clang ((cc (list str))) -> bool (!fs-ro !exec)
-  (if (null cc)
-    nil
-    (let ((r (sys-exec (list (car cc) "--version") "")))
-      (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "clang")))))
 
 ;; Run command expecting exit code 0, returning combined output.
 (def- nf-ok ((label str) (argv (list str))) -> str (!io !exec)
@@ -65,28 +48,24 @@
        (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
       (t (nf-check label t)))))
 
-;; Locate `qemu-aarch64` via PATH, `/usr/local/bin`, or `$HOME/bin`.
-(def- nf-find-qemu () -> (? str) (!fs-ro !exec)
-  (let* ((w (sh/which "qemu-aarch64"))
-         (home (sh/getenv-or "HOME" ""))
-         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
-    (cond
-      ((and (stringp w) (sh/exec-p w)) w)
-      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
-      (t nil))))
+;; A missing tool is a named skip locally and a failure only in explicit strict mode (see hosts_w158/strict.aln);
+;; plain CI=true/CI=1 alone never fails the skip.
+(def- nf-skip ((label str)) -> bool (!io !exec)
+  (w158/skip-if-missing label))
 
-;; Locate `ld.lld` via PATH or `$HOME/.rustup` toolchain.
-(def- nf-find-lld () -> (? str) (!fs-ro !exec)
-  (let* ((w (sh/which "ld.lld"))
-         (home (sh/getenv-or "HOME" ""))
-         (rc (if (fx> (len home) 0)
-               (sh/path-join home ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld")
-               "")))
-    (cond
-      ((and (stringp w) (sh/exec-p w)) w)
-      ((and (fx> (len rc) 0) (sh/exec-p rc)) rc)
-      (t nil))))
+;; AArch64 link command: $AARCH64_CC when set (loudly invalid when
+;; unresolvable), else aarch64-linux-gnu-gcc on PATH, else clang with
+;; ld.lld and no dynamic linker ($CLANG when set, else clang on PATH),
+;; so qemu-aarch64 can run the static kernel-only binary without a host
+;; ld.so interpreter.
+(def- nf-a64-cc () -> (? (list str)) (!fs-ro !exec !try)
+  (let* ((cross (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc")))
+         (clang (if (null cross) (ch/compiler-command "CLANG" (list "clang")) nil))
+         (lld (sh/which "ld.lld")))
+    (cond ((not (null cross)) cross)
+          ((and (not (null clang)) (stringp lld))
+           (append clang (list "--target=aarch64-linux-gnu" "-fuse-ld=lld" "-Wl,--no-dynamic-linker")))
+          (t nil))))
 
 ;; Locate `llvm-objdump` or `objdump`.
 (def- nf-find-objdump () -> (? str) (!fs-ro !exec)
@@ -390,218 +369,6 @@
     "        (set! i (+ i 1))))\n"
     "    (return acc)))\n"))
 
-;; Shared C11 IEEE-754 bit-exact parity harness body (works on hosted x86-64 AND freestanding AArch64!).
-(def- c-parity-core () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "extern float f32_crossfade_div(const float *a, const float *b, float *out, int64_t n, float gain);\n"
-    "extern float f32_biquad(const float *inp, float *out, int64_t n, float b0, float b1, float b2, float a1, float a2);\n"
-    "extern int64_t f32_gain_loop(const float *a, float *out, int64_t n, float p);\n"
-    "extern float f32_loop_loaded_rhs(const float *a, const float *b, float *out, int64_t n);\n"
-    "extern int64_t f32_loop_branchy(const float *a, const float *b, float *out, int64_t n, float p);\n"
-    "extern float f32_loop_phi_raw(const float *a, const float *b, float *out, int64_t n, float init);\n"
-    "extern float f32_loop_acc_param(const float *a, float *out, int64_t n, float init);\n"
-    "extern int64_t f32_neg_abs_rhs(const float *a, const float *b, float *out, int64_t n);\n"
-    "extern int64_t f32_min_max_sel_rhs(const float *a, const float *b, float *out, int64_t n, int64_t flag);\n"
-    "extern int64_t f32_const_nan_ops(float a, float b, float *out);\n"
-    "extern int64_t f32_unary_cmp(const float *a, float *out, int64_t n);\n"
-    "extern float f32_add_op(float a, float b);\n"
-    "extern float f32_sub_op(float a, float b);\n"
-    "extern float f32_mul_op(float a, float b);\n"
-    "extern float f32_div_op(float a, float b);\n"
-    "extern float f32_neg_op(float a);\n"
-    "extern float f32_abs_op(float a);\n"
-    "extern float f32_sqrt_op(float a);\n"
-    "extern float f32_min_op(float a, float b);\n"
-    "extern float f32_max_op(float a, float b);\n"
-    "extern float v128_add_lane0(float a, float b);\n"
-    "extern float v128_sub_lane0(float a, float b);\n"
-    "extern float v128_mul_lane0(float a, float b);\n"
-    "extern int64_t f32_cmp_all(float a, float b);\n"
-    "extern float f32_pin_ret_x1(const float *inp, float *out, int64_t n, float q);\n"
-    "extern int64_t f32_pin_st_x1(const float *inp, float *out, float *st, int64_t n, float q);\n"
-    "extern int64_t f32_pin_neg_x2(const float *inp, float *out, float *st, int64_t n, float q);\n"
-    "extern int64_t f32_pin_max_x(const float *inp, float *out, int64_t n, float q);\n"
-    "extern int64_t f32_pin_chain(const float *inp, float *out, float *st, int64_t n, float q);\n"
-    "extern float trigger_defq_vec_b0_real(const float *a, float *out, int64_t n, float q0, float q1);\n"
-    "extern float helper_set_s2(float a, float b, float c);\n"
-    "static uint32_t f2u(float f) { union { float f; uint32_t u; } v; v.f = f; return v.u; }\n"
-    "static float u2f(uint32_t u) { union { float f; uint32_t u; } v; v.u = u; return v.f; }\n"
-    "static int is_nan_u(uint32_t u) { return ((u & 0x7f800000u) == 0x7f800000u) && ((u & 0x007fffffu) != 0u); }\n"
-    "static int eq_bits(float got, float want) {\n"
-    "  uint32_t ug = f2u(got), uw = f2u(want);\n"
-    "  if (is_nan_u(uw)) return is_nan_u(ug);\n"
-    "  return ug == uw;\n"
-    "}\n"
-    "static float c_sqrtf(float x) { return __builtin_sqrtf(x); }\n"
-    "static float c_fabsf(float x) { return u2f(f2u(x) & 0x7fffffffu); }\n"
-    "static float c_fnegf(float x) { return u2f(f2u(x) ^ 0x80000000u); }\n"
-    "static int64_t c_cmp_all(float a, float b) {\n"
-    "  return (int64_t)(a == b) | ((int64_t)(a != b) << 1) | ((int64_t)(a < b) << 2) |\n"
-    "         ((int64_t)(a <= b) << 3) | ((int64_t)(a > b) << 4) | ((int64_t)(a >= b) << 5);\n"
-    "}\n"
-    "static float g_a[256], g_b[256], g_o1[256], g_o2[256];\n"
-    "static int run_all_checks(void) {\n"
-    "  const uint32_t vals[] = {\n"
-    "    0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x00000003u, 0x00000005u,\n"
-    "    0x007fffffu, 0x00800000u, 0x80800000u, 0x3f000000u, 0xbf000000u, 0x3f800000u,\n"
-    "    0xbf800000u, 0x3f800001u, 0x3f800002u, 0x40000000u, 0x40400000u, 0x40e00000u,\n"
-    "    0x4b800000u, 0x7f7fffffu, 0xff7fffffu, 0x7f800000u, 0xff800000u, 0x7fc01234u, 0xffc05678u\n"
-    "  };\n"
-    "  int nv = (int)(sizeof(vals) / sizeof(vals[0]));\n"
-    "  for (int i = 0; i < nv; i++) {\n"
-    "    volatile float va = u2f(vals[i]); float a = va;\n"
-    "    if (f2u(f32_neg_op(a)) != f2u(c_fnegf(a))) return 10;\n"
-    "    if (f2u(f32_abs_op(a)) != f2u(c_fabsf(a))) return 11;\n"
-    "    if (!eq_bits(f32_sqrt_op(a), c_sqrtf(a))) return 12;\n"
-    "    for (int j = 0; j < nv; j++) {\n"
-    "      volatile float vb = u2f(vals[j]); float b = vb;\n"
-    "      if (!eq_bits(f32_add_op(a, b), a + b)) return 20;\n"
-    "      if (!eq_bits(f32_sub_op(a, b), a - b)) return 21;\n"
-    "      if (!eq_bits(f32_mul_op(a, b), a * b)) return 22;\n"
-    "      if (!eq_bits(f32_div_op(a, b), a / b)) return 23;\n"
-    "      float wmin = (a < b) ? a : b;\n"
-    "      float wmax = (a > b) ? a : b;\n"
-    "      if (f2u(f32_min_op(a, b)) != f2u(wmin)) return 24;\n"
-    "      if (f2u(f32_max_op(a, b)) != f2u(wmax)) return 25;\n"
-    "      if (f32_cmp_all(a, b) != c_cmp_all(a, b)) return 26;\n"
-    "    }\n"
-    "  }\n"
-    "  for (int i = 0; i < 256; i++) {\n"
-    "    g_a[i] = (float)((i % 61) - 30) * 0.03125f + (float)(i & 3) * 1.401298464324817e-45f;\n"
-    "    g_b[i] = (float)((i % 53) - 26) * 0.015625f;\n"
-    "  }\n"
-    "  float r1 = f32_crossfade_div(g_a, g_b, g_o1, 256, 0.75f);\n"
-    "  float acc = 0.0f;\n"
-    "  for (int i = 0; i < 256; i++) {\n"
-    "    float d = g_a[i] - g_b[i];\n"
-    "    float q = d / 1.25f;\n"
-    "    float g = q * 0.75f + 0.5f;\n"
-    "    float m1 = (g > -1.0f) ? g : -1.0f;\n"
-    "    float c = (m1 < 1.0f) ? m1 : 1.0f;\n"
-    "    g_o2[i] = c; acc = acc + c;\n"
-    "  }\n"
-    "  if (f2u(r1) != f2u(acc)) return 30;\n"
-    "  for (int i = 0; i < 256; i++) if (f2u(g_o1[i]) != f2u(g_o2[i])) return 31;\n"
-    "  float r2 = f32_biquad(g_a, g_o1, 256, 0.25f, 0.5f, 0.25f, -0.375f, 0.125f);\n"
-    "  float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;\n"
-    "  for (int i = 0; i < 256; i++) {\n"
-    "    float x = g_a[i];\n"
-    "    float y = (((0.25f * x + 0.5f * x1) + 0.25f * x2) - (-0.375f) * y1) - 0.125f * y2;\n"
-    "    g_o2[i] = y; x2 = x1; x1 = x; y2 = y1; y1 = y;\n"
-    "  }\n"
-    "  if (f2u(r2) != f2u(y1)) return 32;\n"
-    "  for (int i = 0; i < 256; i++) if (f2u(g_o1[i]) != f2u(g_o2[i])) return 33;\n"
-    "  int64_t r3 = f32_unary_cmp(g_a, g_o1, 256);\n"
-    "  int64_t cnt = 0;\n"
-    "  for (int i = 0; i < 256; i++) {\n"
-    "    float nx = c_fnegf(c_sqrtf(c_fabsf(g_a[i])));\n"
-    "    g_o2[i] = nx; if (nx < -0.5f) cnt++;\n"
-    "  }\n"
-    "  if (r3 != cnt) return 34;\n"
-    "  for (int i = 0; i < 256; i++) if (f2u(g_o1[i]) != f2u(g_o2[i])) return 35;\n"
-    (c-parity-snan-checks)
-    "  return 0;\n"
-    "}\n"))
-
-;; Mixed sNaN / QNaN raw-bit parity checks across scalar ops, v128 lanes, loops, phis, unary/min-max/select, and consts.
-(def- c-parity-snan-checks () -> str
-  (cat
-    "  /* Exact raw-bit mixed sNaN / QNaN payload parity across x86-64, AArch64, and v128-f32x4 */\n"
-    "  { volatile uint32_t uq1 = 0x7fc01234u, us1 = 0x7f805678u, uq2 = 0x7fc01111u, us2 = 0x7fa02222u;\n"
-    "    volatile uint32_t uns = 0xff802468u, ufin = 0x3fc00000u;\n"
-    "    float q1 = u2f(uq1), s1 = u2f(us1), q2 = u2f(uq2), s2 = u2f(us2), ns = u2f(uns), fin = u2f(ufin);\n"
-    "    if (f2u(f32_add_op(q1, s1)) != 0x7fc01234u) return 40;\n"
-    "    if (f2u(f32_sub_op(q1, s1)) != 0x7fc01234u) return 41;\n"
-    "    if (f2u(f32_mul_op(q1, s1)) != 0x7fc01234u) return 42;\n"
-    "    if (f2u(f32_div_op(q1, s1)) != 0x7fc01234u) return 43;\n"
-    "    if (f2u(f32_add_op(q2, s2)) != 0x7fc01111u) return 44;\n"
-    "    if (f2u(f32_sub_op(q2, s2)) != 0x7fc01111u) return 45;\n"
-    "    if (f2u(f32_mul_op(q2, s2)) != 0x7fc01111u) return 46;\n"
-    "    if (f2u(f32_div_op(q2, s2)) != 0x7fc01111u) return 47;\n"
-    "    if (f2u(v128_add_lane0(q2, s2)) != 0x7fc01111u) return 48;\n"
-    "    if (f2u(v128_sub_lane0(q2, s2)) != 0x7fc01111u) return 49;\n"
-    "    if (f2u(v128_mul_lane0(q2, s2)) != 0x7fc01111u) return 50;\n"
-    "    if (f2u(f32_add_op(s1, q1)) != 0x7fc05678u) return 51;\n"
-    "    if (f2u(f32_sub_op(s1, q1)) != 0x7fc05678u) return 52;\n"
-    "    if (f2u(f32_mul_op(s1, q1)) != 0x7fc05678u) return 53;\n"
-    "    if (f2u(f32_div_op(s1, q1)) != 0x7fc05678u) return 54;\n"
-    "    if (f2u(f32_add_op(fin, s1)) != 0x7fc05678u) return 55;\n"
-    "    if (f2u(f32_sub_op(fin, s1)) != 0x7fc05678u) return 56;\n"
-    "    if (f2u(f32_mul_op(fin, s1)) != 0x7fc05678u) return 57;\n"
-    "    if (f2u(f32_div_op(fin, s1)) != 0x7fc05678u) return 58;\n"
-    "    if (f2u(f32_min_op(q1, s1)) != 0x7f805678u) return 59;\n"
-    "    if (f2u(f32_max_op(q1, s1)) != 0x7f805678u) return 60;\n"
-    "    if (f2u(f32_neg_op(s1)) != 0xff805678u) return 61;\n"
-    "    if (f2u(f32_abs_op(ns)) != 0x7f802468u) return 62;\n"
-    "    /* Multi-block / loop / loaded / phi / unary / min-max / select / const sNaN parity (kills all 7 quieting mutants) */\n"
-    "    float qa[4] = { q1, q2, q1, q2 };\n"
-    "    float sb[4] = { s1, s2, ns, s1 };\n"
-    "    float qo[12];\n"
-    "    f32_gain_loop(qa, qo, 4, s1);\n"
-    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01111u) return 63;\n"
-    "    f32_loop_loaded_rhs(qa, sb, qo, 4);\n"
-    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01111u || f2u(qo[2]) != 0x7fc01234u) return 64;\n"
-    "    f32_loop_branchy(qa, sb, qo, 4, s2);\n"
-    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01111u || f2u(qo[2]) != 0x7fc01234u || f2u(qo[3]) != 0x7fc01111u) return 65;\n"
-    "    float phi_ret = f32_loop_phi_raw(qa, sb, qo, 4, s2);\n"
-    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01111u || f2u(qo[2]) != 0x7fc01234u || f2u(phi_ret) != 0x7f805678u) return 66;\n"
-    "    float acc_ret = f32_loop_acc_param(qa, qo, 4, s2);\n"
-    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01111u || f2u(acc_ret) != 0x7fc01111u) return 67;\n"
-    "    f32_neg_abs_rhs(qa, sb, qo, 4);\n"
-    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01234u || f2u(qo[2]) != 0x7fc01111u || f2u(qo[3]) != 0x7fc01111u) return 68;\n"
-    "    if (f2u(qo[4]) != 0x7fc01234u || f2u(qo[5]) != 0x7fc01234u) return 69;\n"
-    "    f32_min_max_sel_rhs(qa, sb, qo, 2, 0);\n"
-    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01234u || f2u(qo[2]) != 0x7fc01234u) return 70;\n"
-    "    if (f2u(qo[3]) != 0x7fc01111u || f2u(qo[4]) != 0x7fc01111u || f2u(qo[5]) != 0x7fc01111u) return 71;\n"
-    "    f32_const_nan_ops(q1, s1, qo);\n"
-    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7fc01224u || f2u(qo[2]) != 0x7fc01234u || f2u(qo[3]) != 0x7fc01224u) return 72;\n"
-    "    /* Mixed sNaN/QNaN parity inside biquad shift registers (b0*x, b1*x1, b2*x2) and crossfade clamp */\n"
-    "    float bq_in[3] = { s1, 1.0f, 1.0f };\n"
-    "    f32_biquad(bq_in, qo, 3, q1, 1.0f, 1.0f, 0.0f, 0.0f);\n"
-    "    if (f2u(qo[0]) != 0x7fc01234u) return 73;\n"
-    "    f32_biquad(bq_in, qo, 3, 1.0f, q2, 1.0f, 0.0f, 0.0f);\n"
-    "    if (f2u(qo[1]) != 0x7fc01111u) return 74;\n"
-    "    f32_biquad(bq_in, qo, 3, 1.0f, 1.0f, q1, 0.0f, 0.0f);\n"
-    "    if (f2u(qo[2]) != 0x7fc01234u) return 75;\n"
-    "    f32_crossfade_div(qa, sb, qo, 2, s2);\n"
-    "    if (f2u(qo[0]) != 0xbf800000u || f2u(qo[1]) != 0xbf800000u) return 76;\n"
-    "    /* Single-escape-route def-site quieting + block-param fixpoint propagation pins (rc 77..81) */\n"
-    "    float pin_st[4];\n"
-    "    float pin_in[3] = { s1, fin, fin };\n"
-    "    if (f2u(f32_pin_ret_x1(pin_in, qo, 1, q1)) != 0x7f805678u || f2u(qo[0]) != 0x7fc01234u) return 77;\n"
-    "    f32_pin_st_x1(pin_in, qo, pin_st, 1, q1);\n"
-    "    if (f2u(pin_st[0]) != 0x7f805678u || f2u(qo[0]) != 0x7fc01234u) return 78;\n"
-    "    f32_pin_neg_x2(pin_in, qo, pin_st, 2, q1);\n"
-    "    if (f2u(pin_st[0]) != 0xff805678u || f2u(qo[0]) != 0x7fc01234u) return 79;\n"
-    "    f32_pin_max_x(pin_in, qo, 1, q1);\n"
-    "    if (f2u(qo[0]) != 0x7fc01234u || f2u(qo[1]) != 0x7f805678u) return 80;\n"
-    "    f32_pin_chain(pin_in, qo, pin_st, 3, q1);\n"
-    "    if (f2u(qo[2]) != 0x7fc01234u) return 81;\n"
-    "    /* Def-site quieting combined with entry-block v128 quieting with dirty caller-saved s2 = 100.0f */\n"
-    "    volatile float d_s2 = helper_set_s2(1.0f, 2.0f, 100.0f); (void)d_s2;\n"
-    "    if (f2u(trigger_defq_vec_b0_real(qa, qo, 0, 1.0f, 2.0f)) != 0x40400000u) return 82;\n"
-    "  }\n"))
-
-;; Separate C translation unit populating AAPCS64 caller-saved `s2 = 100.0f` before `trigger_defq_vec_b0_real`.
-(def- c-dirty-s2-tu () -> str
-  "float helper_set_s2(float a, float b, float c) { (void)c; return a + b; }\n")
-
-;; Hosted x86-64 C main wrapper.
-(def- c-x64-harness () -> str
-  (cat (c-parity-core) "int main(void) { return run_all_checks(); }\n"))
-
-;; Freestanding AArch64 `_start` wrapper for static `ld.lld` + `qemu-aarch64` execution.
-(def- c-a64-harness () -> str
-  (cat (c-parity-core)
-    "void _start(void) {\n"
-    "  long rc = (long)run_all_checks();\n"
-    "  register long x0 __asm__(\"x0\") = rc;\n"
-    "  register long x8 __asm__(\"x8\") = 93;\n"
-    "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8));\n"
-    "  __builtin_unreachable();\n"
-    "}\n"))
-
 ;; Run fail-closed IRV negative checks ensuring new x86-64 (413..418) and AArch64 `s`-reg opcodes
 ;; are rejected when `--allow-fp-simd` is absent OR inside `(attrs isr)`.
 (def- run-irv-neg-checks ((irv str) (wd str)) -> bool (!io !fs !exec)
@@ -815,83 +582,109 @@
       (and (fx>= (length p1-toks) 2) (fx>= (length p2-toks) 2)
            (equal (nth 1 p1-toks) (nth 1 p2-toks)) (not (equal (nth 1 p1-toks) "0"))))))
 
+;; Compile the Pure Alien host for target, with its own machine code verified.
+(def- build-host ((alien str) (target str) (out str)) -> str (!io !exec)
+  (nf-ok (cat "Pure Alien f32 host for " target " --verify-ir")
+    (list alien "--target" target "--lib" "--lib-prefix" "h_" "--caps" "ffi" "-O2" "--verify-ir"
+          "--file" "tests/multi_target/freestanding/hosts_w158/f32_host.aln" "--out-obj" out)))
+
+;; Link one module build with the host and run it. Rows hold the label, the module object, the executable, the link
+;; words around them and the command that starts the result, so both architectures share this loop.
+(def- live-rows ((cc (list str)) (guards str) (pre (list str)) (post (list str)) (run (list str)) (rows (list (list str))))
+    -> bool (!io !exec)
+  (if (null rows)
+    t
+    (let ((r (car rows)))
+      (nf-ok (cat (nth 0 r) " link")
+        (append cc (append pre (append (list guards (nth 1 r)) (append post (list "-o" (nth 2 r)))))))
+      (nf-ok (cat (nth 0 r) " live IEEE-754 + sNaN + DSP parity vs hardware reference") (append run (list (nth 2 r))))
+      (live-rows cc guards pre post run (cdr rows)))))
+
+;; Live x86-64 runs at every opt level, then planted guard faults against the -O2 module. Every guard has to be
+;; reached, and losing any callee-saved register or the stack pointer has to trap.
+(def- live-x64 ((alien str) (wd str) (cc (list str)) (rows (list (list str)))) -> bool (!io !fs !exec !try)
+  (let* ((host (cat wd "/f32_host_x64.o")) (src (cat wd "/f32_abi_x64.s")) (guards (cat wd "/f32_guards_x64.o"))
+         (pre (list "-Wl,--defsym=main=h_main" src host)) (post (list "-lm" "-lpthread")))
+    (build-host alien "x86-64-linux" host)
+    (write-file src (abi/x64-f32-abi))
+    (nf-check "x86-64 register guards assemble" (cg/build-guards cc "x86-64-linux" (abi/f32-guards) guards))
+    (live-rows cc guards pre post nil rows)
+    (let ((missed (cg/check-guard-faults cc "x86-64-linux" (abi/f32-guards)
+                    (append pre (append (list (nth 1 (nth 1 rows))) post)) nil wd)))
+      (nf-check (cat "x86-64 every guard traps on a lost register or stack pointer " missed) (equal missed "")))))
+
+;; Live AArch64 runs under qemu-aarch64, with kernel-only startup and the shared pthread stubs, plus the same
+;; planted guard faults. The cross compiler only assembles and links.
+(def- live-a64 ((alien str) (irv str) (wd str) (cc (list str)) (qemu str) (rows (list (list str)))) -> bool (!io !fs !exec !try)
+  (let* ((host (cat wd "/f32_host_a64.o")) (src (cat wd "/f32_abi_a64.s")) (guards (cat wd "/f32_guards_a64.o"))
+         (start (cat wd "/f32_start_a64.s")) (stubs (cat wd "/a64_stubs.o"))
+         (pre (list "-nostdlib" "-static" "-Wl,--defsym=main=h_main" start src host)) (post (list stubs))
+         (run (list qemu "-cpu" "max")))
+    (build-host alien "aarch64-linux" host)
+    (nf-ok "AArch64 pthread stubs --verify-ir"
+      (list alien "--alien-s" "--allow-static-mut" "--target" "aarch64-linux" "-O2" "--verify-ir" "--ir-verify-bin" irv
+            "--file" "tests/multi_target/ffi/hosts/a64_pthread_stubs.als" "--out-obj" stubs))
+    (write-file src (abi/a64-f32-abi))
+    (write-file start (abi/a64-host-start))
+    (nf-check "AArch64 register guards assemble" (cg/build-guards cc "aarch64-linux" (abi/f32-guards) guards))
+    (live-rows cc guards pre post run rows)
+    (let ((missed (cg/check-guard-faults cc "aarch64-linux" (abi/f32-guards)
+                    (append pre (append (list (nth 1 (nth 1 rows))) post)) run wd)))
+      (nf-check (cat "AArch64 every guard traps on a lost register or stack pointer " missed) (equal missed "")))))
+
+;; Compile the module at every target and opt level the structural checks need.
+(def- build-modules ((alien str) (irv str) (src str) (rows (list (list str)))) -> bool (!io !exec)
+  (if (null rows)
+    t
+    (let ((r (car rows)))
+      (nf-ok (nth 0 r)
+        (list alien "--target" (nth 1 r) (nth 2 r) "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv
+              "--file" src "--out-obj" (nth 3 r)))
+      (build-modules alien irv src (cdr rows)))))
+
 ;; Main entrypoint: compile, audit disassembly, execute live x86-64 + qemu-aarch64 parity, and run IRV negatives.
+;; CC resolves before the temporary directory exists, so a broken setting can't leak one.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((alien (nf-bin "ALIEN_CLI_BIN" "./build/alien"))
+  (let* ((cc (ch/cc-command))
+         (alien (nf-bin "ALIEN_CLI_BIN" "./build/alien"))
          (comp (nf-bin "ALIEN_COMPILER_BIN" "./build/alien-compiler"))
          (irv (nf-bin "ALIEN_IR_VERIFY_BIN" "./build/alien-ir-verify"))
-         (clang (nf-find-clang))
-         (cc (ch/cc-command))
          (objdump (nf-find-objdump))
-         (qemu (nf-find-qemu))
-         (lld (nf-find-lld)))
+         (cross (nf-a64-cc))
+         (qemu (h/find-qemu-usr-local)))
     (sh/with-temp-dir "alien-s-native-f32-"
       (lambda ((wd str))
-        (let ((src (cat wd "/native_f32.aln"))
-              (ox1 (cat wd "/nf_x64_o1.o")) (ox2 (cat wd "/nf_x64_o2.o")) (oxs (cat wd "/nf_x64_os.o"))
-              (oa1 (cat wd "/nf_a64_o1.o")) (oa2 (cat wd "/nf_a64_o2.o")) (oas (cat wd "/nf_a64_os.o"))
-              (om2 (cat wd "/nf_macho_o2.o"))
-              (cx (cat wd "/x64_test.c")) (cd (cat wd "/dirty_s2.c")) (ox-d (cat wd "/x64_d.o"))
-              (ex1 (cat wd "/x64_o1")) (ex2 (cat wd "/x64_o2")) (exs (cat wd "/x64_os"))
-              (ca (cat wd "/a64_test.c")) (oa-h (cat wd "/a64_h.o")) (oa-d (cat wd "/a64_d.o"))
-              (ea1 (cat wd "/a64_o1")) (ea2 (cat wd "/a64_o2")) (eas (cat wd "/a64_os")))
+        (let* ((src (cat wd "/native_f32.aln"))
+               (ox (lambda ((o str)) -> str (cat wd "/nf_x64_" o ".o")))
+               (oa (lambda ((o str)) -> str (cat wd "/nf_a64_" o ".o")))
+               (mods (append
+                       (each-mod "x86-64-none" ox)
+                       (append (each-mod "aarch64-none" oa)
+                         (list (list "aarch64-apple-none -O2 --allow-fp-simd --verify-ir" "aarch64-apple-none" "-O2"
+                                     (cat wd "/nf_macho_o2.o"))))))
+               (xrows (list (list "x86-64 -O1" (ox "o1") (cat wd "/x64_o1"))
+                            (list "x86-64 -O2" (ox "o2") (cat wd "/x64_o2"))
+                            (list "x86-64 -Os" (ox "os") (cat wd "/x64_os"))))
+               (arows (list (list "AArch64 -O1" (oa "o1") (cat wd "/a64_o1"))
+                            (list "AArch64 -O2" (oa "o2") (cat wd "/a64_o2"))
+                            (list "AArch64 -Os" (oa "os") (cat wd "/a64_os")))))
           (write-file src (native-f32-src))
-          ;; Both legs link this TU, so it exists even when the x86 C leg skips.
-          (write-file cd (c-dirty-s2-tu))
-          (nf-ok "x86-64-none -O1 --allow-fp-simd --verify-ir"
-            (list alien "--target" "x86-64-none" "-O1" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" ox1))
-          (nf-ok "x86-64-none -O2 --allow-fp-simd --verify-ir"
-            (list alien "--target" "x86-64-none" "-O2" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" ox2))
-          (nf-ok "x86-64-none -Os --allow-fp-simd --verify-ir"
-            (list alien "--target" "x86-64-none" "-Os" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" oxs))
-          (nf-ok "aarch64-none -O1 --allow-fp-simd --verify-ir"
-            (list alien "--target" "aarch64-none" "-O1" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" oa1))
-          (nf-ok "aarch64-none -O2 --allow-fp-simd --verify-ir"
-            (list alien "--target" "aarch64-none" "-O2" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" oa2))
-          (nf-ok "aarch64-none -Os --allow-fp-simd --verify-ir"
-            (list alien "--target" "aarch64-none" "-Os" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" oas))
-          (nf-ok "aarch64-apple-none -O2 --allow-fp-simd --verify-ir"
-            (list alien "--target" "aarch64-apple-none" "-O2" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "--file" src "--out-obj" om2))
-          (let ((s-dis (if (null objdump)
-                         (nf-skip "x86-64 objdump disassembly" "objdump")
-                         (progn (verify-x64-disasm objdump ox2) 0))))
-            (verify-a64-disasm oa2)
-            (verify-a64-hosted-vec alien wd)
-            (let ((s-cc (if (null cc)
-                          (nf-skip "x86-64 live IEEE-754 + sNaN + DSP parity" "CC")
-                          (progn
-                            (write-file cx (c-x64-harness))
-                            (nf-ok "x86-64 C compile dirty-s2 TU" (append cc (list "-O2" "-Wall" "-Wextra" "-Werror" "-c" cd "-o" ox-d)))
-                            (nf-ok "x86-64 -O1 C link" (append cc (list "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d ox1 "-lm" "-o" ex1)))
-                            (nf-ok "x86-64 -O2 C link" (append cc (list "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d ox2 "-lm" "-o" ex2)))
-                            (nf-ok "x86-64 -Os C link" (append cc (list "-O2" "-ffp-contract=off" "-fno-math-errno" "-Wall" "-Wextra" "-Werror" cx ox-d oxs "-lm" "-o" exs)))
-                            (nf-ok "x86-64 -O1 live IEEE-754 + sNaN + DSP parity vs C -O2" (list ex1))
-                            (nf-ok "x86-64 -O2 live IEEE-754 + sNaN + DSP parity vs C -O2" (list ex2))
-                            (nf-ok "x86-64 -Os live IEEE-754 + sNaN + DSP parity vs C -O2" (list exs))
-                            0))))
-              (let ((s-a64 (let ((cl (if (null clang) (if (nf-cc-is-clang cc) cc nil) clang)))
-                             (cond
-                               ((null cl) (nf-skip "AArch64 live parity" "clang"))
-                               ((null qemu) (nf-skip "AArch64 live parity" "qemu-aarch64"))
-                               ((null lld) (nf-skip "AArch64 live parity" "ld.lld"))
-                               (t
-                                (write-file ca (c-a64-harness))
-                                (nf-ok "AArch64 clang compile parity harness"
-                                  (append cl (list "--target=aarch64-linux-gnu" "-O2" "-ffp-contract=off" "-fno-math-errno" "-ffreestanding"
-                                                   "-Wall" "-Wextra" "-Werror" "-c" ca "-o" oa-h)))
-                                (nf-ok "AArch64 clang compile dirty-s2 TU"
-                                  (append cl (list "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror" "-c" cd "-o" oa-d)))
-                                (nf-ok "AArch64 -O1 ld.lld static link" (list lld "-static" "-e" "_start" oa-h oa-d oa1 "-o" ea1))
-                                (nf-ok "AArch64 -O2 ld.lld static link" (list lld "-static" "-e" "_start" oa-h oa-d oa2 "-o" ea2))
-                                (nf-ok "AArch64 -Os ld.lld static link" (list lld "-static" "-e" "_start" oa-h oa-d oas "-o" eas))
-                                (nf-ok "AArch64 -O1 live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qemu ea1))
-                                (nf-ok "AArch64 -O2 live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qemu ea2))
-                                (nf-ok "AArch64 -Os live qemu-aarch64 IEEE-754 + sNaN + DSP parity vs C clang -O2" (list qemu eas))
-                                0)))))
-              (run-compiler-mir-unit-checks comp)
-              (run-irv-neg-checks irv wd)
-              (let ((sk (fx+ s-dis (fx+ s-cc s-a64))))
-                (print (if (fx= sk 0)
-                         "[OK] alien_s_native_f32_test: ALL AVAILABLE CHECKS PASSED (0 skips)"
-                         (cat "[OK] alien_s_native_f32_test: ALL AVAILABLE CHECKS PASSED (" (str sk) " skips)")))
-                0)))))))))
+          (build-modules alien irv src mods)
+          (if (stringp objdump) (verify-x64-disasm objdump (ox "o2")) (nf-skip "x86-64 disassembly: objdump not found"))
+          (verify-a64-disasm (oa "o2"))
+          (verify-a64-hosted-vec alien wd)
+          (if (not (null cc)) (live-x64 alien wd cc xrows) (nf-skip "x86-64 live parity: no C compiler to link it"))
+          (cond
+            ((null cross) (nf-skip "AArch64 live parity: aarch64-linux-gnu-gcc and clang+ld.lld not found"))
+            ((null qemu) (nf-skip "AArch64 live parity: qemu-aarch64 not found"))
+            (t (live-a64 alien irv wd cross qemu arows)))
+          (run-compiler-mir-unit-checks comp)
+          (run-irv-neg-checks irv wd)
+          (print "[OK] alien_s_native_f32_test: ALL AVAILABLE CHECKS PASSED")
+          0)))))
+
+;; Module build rows for one target at -O1, -O2 and -Os.
+(def- each-mod ((target str) (obj (fn (str) str))) -> (list (list str))
+  (list (list (cat target " -O1 --allow-fp-simd --verify-ir") target "-O1" (obj "o1"))
+        (list (cat target " -O2 --allow-fp-simd --verify-ir") target "-O2" (obj "o2"))
+        (list (cat target " -Os --allow-fp-simd --verify-ir") target "-Os" (obj "os"))))

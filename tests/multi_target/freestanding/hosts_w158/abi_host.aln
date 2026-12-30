@@ -1,0 +1,504 @@
+;;; tests/multi_target/freestanding/hosts_w158/abi_host.aln -- Hand-written assembly caller for alien_s_native_abi_test.
+;;;
+;;; The suite checks the C aggregate ABI itself: where the hidden result
+;;; pointer goes, which arguments stay in registers and which go on the
+;;; stack, how fields and padding land in memory, and what a relocated
+;;; vtable holds. A caller written in Alien would put the compiler on both
+;;; sides of every one of those calls, so a mistake it makes the same way
+;;; twice would still pass. This caller is fixed assembly instead, written
+;;; from the System V and AAPCS64 rules, and it contains no C at all.
+;;;
+;;; Every call into the compiled module goes through a guard from
+;;; lib/ml/cabi_callee_guard.aln. The vtable entry is no exception: the
+;;; guard calls w158_dispatch_run, which loads the function pointer out of
+;;; the relocated dispatch table and jumps to it, so the indirect call gets
+;;; the same callee-saved register and stack pointer check as the exports.
+;;;
+;;; Result buffers start filled with 0xa5 and run past the end of each
+;;; aggregate, so the checks catch padding that the callee left alone and
+;;; stores that write too far. Return codes keep the old caller's groups:
+;;; 1 vtable, 2 and 3 BSS, 4 address views, 5 to 7 the three aggregates.
+
+(module hosts_w158.abi_host
+  (export x64-abi-host a64-abi-host abi-guards)
+
+  ;; Guard pairs for the suite: guard_NAME calls the symbol on the right.
+  (def abi-guards () -> (list (pair str str))
+    (list (cons "dispatch_run" "w158_dispatch_run") (cons "last_constant" "last_constant")
+          (cons "use_big" "use_big") (cons "borrow" "borrow") (cons "read_byte" "read_byte")
+          (cons "float_address" "float_address") (cons "make24" "make24")
+          (cons "make32" "make32") (cons "make48" "make48")))
+
+  ;; System V caller. A hidden result pointer takes rdi and shifts the
+  ;; integer arguments along, so make24 passes f, g, h and i on the stack
+  ;; and returns the result pointer in rax. main also answers the five
+  ;; trap cases, which the suite runs one at a time under their letters.
+  ;; The trap cases call the leaves directly, never through a guard, so a
+  ;; SIGILL there can only be the leaf span trap (trap bounds), not a guard
+  ;; ud2; a return instead fails with code 9. Guard traps stay SIGILL from
+  ;; guard ud2 on guarded calls, proven separate by the guard fault runs.
+  (def x64-abi-host () -> str (cat (x64-traps) (x64-checks)))
+
+  ;; Helpers, macros and the five trap cases of the System V caller.
+  (def- x64-traps () -> str
+    ".text
+.globl w158_dispatch_run
+w158_dispatch_run:
+  movq dispatch(%rip), %rax
+  jmp *%rax
+.Lsame:
+  xorl %ecx, %ecx
+1:
+  cmpq %rdx, %rcx
+  jae 2f
+  movzbl (%rdi,%rcx), %eax
+  cmpb (%rsi,%rcx), %al
+  jne 3f
+  incq %rcx
+  jmp 1b
+2:
+  movl $1, %eax
+  ret
+3:
+  xorl %eax, %eax
+  ret
+.Lfill:
+  xorl %ecx, %ecx
+1:
+  cmpq %rdx, %rcx
+  jae 2f
+  movb %sil, (%rdi,%rcx)
+  incq %rcx
+  jmp 1b
+2:
+  ret
+.macro FAIL code
+  movl $\\code, %eax
+  jmp .Lout
+.endm
+.macro EQ imm, code
+  cmpq $\\imm, %rax
+  je 1f
+  FAIL \\code
+1:
+.endm
+.macro SAME buf, exp, n, code
+  leaq \\buf(%rip), %rdi
+  leaq \\exp(%rip), %rsi
+  movq $\\n, %rdx
+  call .Lsame
+  testl %eax, %eax
+  jne 1f
+  FAIL \\code
+1:
+.endm
+.macro TAIL buf, n, code
+  leaq (\\buf+\\n)(%rip), %rdi
+  leaq sent(%rip), %rsi
+  movq $(64-\\n), %rdx
+  call .Lsame
+  testl %eax, %eax
+  jne 1f
+  FAIL \\code
+1:
+.endm
+.globl main
+main:
+  pushq %rbp
+  pushq %rbx
+  pushq %r12
+  cmpl $1, %edi
+  jle .Lnormal
+  movq 8(%rsi), %rax
+  movzbl (%rax), %eax
+  cmpl $110, %eax
+  je .Ltrap_n
+  cmpl $115, %eax
+  je .Ltrap_s
+  cmpl $119, %eax
+  je .Ltrap_w
+  cmpl $97, %eax
+  je .Ltrap_a
+  cmpl $98, %eax
+  je .Ltrap_b
+  jmp .Lnormal
+.Ltrap_n:
+  xorl %edi, %edi
+  movq $1, %rsi
+  call borrow
+  FAIL 9
+.Ltrap_s:
+  leaq value(%rip), %rdi
+  movq $-1, %rsi
+  call borrow
+  FAIL 9
+.Ltrap_w:
+  movq $-4, %rdi
+  movq $8, %rsi
+  call borrow
+  FAIL 9
+.Ltrap_a:
+  leaq (aligned+1)(%rip), %rdi
+  movq $1, %rsi
+  call float_address
+  FAIL 9
+.Ltrap_b:
+  leaq value(%rip), %rdi
+  xorl %esi, %esi
+  call read_byte
+  FAIL 9
+")
+
+  ;; The passing checks and data of the System V caller.
+  (def- x64-checks () -> str
+    ".Lnormal:
+  movq $20, %rdi
+  call guard_dispatch_run
+  EQ 28, 1
+  cmpq $14, (dispatch+16)(%rip)
+  je 1f
+  FAIL 1
+1:
+  leaq constants(%rip), %rax
+  cmpq %rax, (dispatch+8)(%rip)
+  je 1f
+  FAIL 1
+1:
+  cmpq $23, (constants+8)(%rip)
+  je 1f
+  FAIL 1
+1:
+  call guard_last_constant
+  EQ 23, 1
+  cmpq $0, big(%rip)
+  jne .Lfail2
+  cmpq $0, (big+8388600)(%rip)
+  je 1f
+.Lfail2:
+  FAIL 2
+1:
+  movq $123, %rdi
+  call guard_use_big
+  EQ 123, 3
+  cmpq $123, (big+8388600)(%rip)
+  je 1f
+  FAIL 3
+1:
+  leaq value(%rip), %rdi
+  movq %rdi, %rbx
+  movq $1, %rsi
+  call guard_borrow
+  cmpq %rbx, %rax
+  je 1f
+  FAIL 4
+1:
+  xorl %edi, %edi
+  xorl %esi, %esi
+  call guard_borrow
+  EQ 0, 4
+  movq %rbx, %rdi
+  movq $1, %rsi
+  call guard_read_byte
+  EQ 74, 4
+  leaq aligned(%rip), %rdi
+  movq %rdi, %r12
+  movq $1, %rsi
+  call guard_float_address
+  cmpq %r12, %rax
+  je 1f
+  FAIL 4
+1:
+  leaq out(%rip), %rdi
+  movl $165, %esi
+  movq $64, %rdx
+  call .Lfill
+  pushq $9
+  pushq $8
+  pushq $7
+  pushq $6
+  leaq out(%rip), %rdi
+  movq $1, %rsi
+  movq $2, %rdx
+  movq $3, %rcx
+  movq $4, %r8
+  movq $5, %r9
+  call guard_make24
+  addq $32, %rsp
+  leaq out(%rip), %rcx
+  cmpq %rcx, %rax
+  je 1f
+  FAIL 5
+1:
+  SAME out, e24, 24, 5
+  TAIL out, 24, 5
+  leaq e32(%rip), %rdi
+  xorl %esi, %esi
+  movq $32, %rdx
+  call .Lfill
+  movq $42, e32(%rip)
+  movl $795, (e32+8)(%rip)
+  movb $1, (e32+12)(%rip)
+  movsd neg125(%rip), %xmm0
+  movsd %xmm0, (e32+16)(%rip)
+  movq %rbx, (e32+24)(%rip)
+  leaq out(%rip), %rdi
+  movl $165, %esi
+  movq $64, %rdx
+  call .Lfill
+  leaq out(%rip), %rdi
+  movq %rbx, %rsi
+  movq $42, %rdx
+  movsd neg125(%rip), %xmm0
+  movq $795, %rcx
+  call guard_make32
+  leaq out(%rip), %rcx
+  cmpq %rcx, %rax
+  je 1f
+  FAIL 6
+1:
+  SAME out, e32, 32, 6
+  TAIL out, 32, 6
+  leaq out(%rip), %rdi
+  movl $165, %esi
+  movq $64, %rdx
+  call .Lfill
+  leaq out(%rip), %rdi
+  movq $-5, %rsi
+  call guard_make48
+  leaq out(%rip), %rcx
+  cmpq %rcx, %rax
+  je 1f
+  FAIL 7
+1:
+  SAME out, e48, 48, 7
+  TAIL out, 48, 7
+  xorl %eax, %eax
+.Lout:
+  popq %r12
+  popq %rbx
+  popq %rbp
+  ret
+.data
+value: .byte 74
+.balign 8
+aligned: .double 1.25
+neg125: .double -1.25
+e24: .quad 12, 15, 18
+e48: .quad -5, -4, -3, -2, -1, 0
+sent: .fill 64, 1, 165
+.bss
+.balign 16
+out: .skip 64
+e32: .skip 32
+.section .note.GNU-stack,\"\",@progbits
+")
+
+  ;; AAPCS64 caller, with kernel-only startup so the cross link needs no
+  ;; target libc. The hidden result pointer travels in x8 and leaves the
+  ;; argument registers alone, so make24 passes only its ninth integer on
+  ;; the stack. AAPCS64 does not promise the result pointer back in x0,
+  ;; and this caller does not ask for it.
+  (def a64-abi-host () -> str (cat (a64-setup) (a64-checks)))
+
+  ;; Helpers and macros of the AAPCS64 caller.
+  (def- a64-setup () -> str
+    ".text
+.globl w158_dispatch_run
+w158_dispatch_run:
+  adrp x9, dispatch
+  ldr x9, [x9, :lo12:dispatch]
+  br x9
+.Lsame:
+  mov x3, #0
+1:
+  cmp x3, x2
+  b.hs 2f
+  ldrb w4, [x0, x3]
+  ldrb w5, [x1, x3]
+  cmp w4, w5
+  b.ne 3f
+  add x3, x3, #1
+  b 1b
+2:
+  mov x0, #1
+  ret
+3:
+  mov x0, #0
+  ret
+.Lfill:
+  mov x3, #0
+1:
+  cmp x3, x2
+  b.hs 2f
+  strb w1, [x0, x3]
+  add x3, x3, #1
+  b 1b
+2:
+  ret
+.macro FAIL code
+  mov x0, #\\code
+  b .Lout
+.endm
+.macro EQ imm, code
+  cmp x0, #\\imm
+  b.eq 1f
+  FAIL \\code
+1:
+.endm
+.macro ADDR reg, sym
+  adrp \\reg, \\sym
+  add \\reg, \\reg, :lo12:\\sym
+.endm
+.macro SAME buf, exp, n, code
+  ADDR x0, \\buf
+  ADDR x1, \\exp
+  mov x2, #\\n
+  bl .Lsame
+  cbnz x0, 1f
+  FAIL \\code
+1:
+.endm
+.macro TAIL n, code
+  ADDR x0, out
+  add x0, x0, #\\n
+  ADDR x1, sent
+  mov x2, #(64-\\n)
+  bl .Lsame
+  cbnz x0, 1f
+  FAIL \\code
+1:
+.endm
+.macro FILL165
+  ADDR x0, out
+  mov w1, #165
+  mov x2, #64
+  bl .Lfill
+.endm
+")
+
+  ;; Kernel startup, the passing checks and data of the AAPCS64 caller.
+  (def- a64-checks () -> str
+    ".globl _start
+_start:
+  stp x29, x30, [sp, #-32]!
+  mov x29, sp
+  stp x19, x20, [sp, #16]
+  mov x0, #20
+  bl guard_dispatch_run
+  EQ 28, 1
+  ADDR x19, dispatch
+  ldr x0, [x19, #16]
+  EQ 14, 1
+  ADDR x20, constants
+  ldr x0, [x19, #8]
+  cmp x0, x20
+  b.eq 1f
+  FAIL 1
+1:
+  ldr x0, [x20, #8]
+  EQ 23, 1
+  bl guard_last_constant
+  EQ 23, 1
+  ADDR x19, big
+  ldr x0, [x19]
+  cbnz x0, .Lfail2
+  ldr x2, =8388600
+  ldr x0, [x19, x2]
+  cbz x0, 1f
+.Lfail2:
+  FAIL 2
+1:
+  mov x0, #123
+  bl guard_use_big
+  EQ 123, 3
+  ldr x2, =8388600
+  ldr x0, [x19, x2]
+  EQ 123, 3
+  ADDR x19, value
+  mov x0, x19
+  mov x1, #1
+  bl guard_borrow
+  cmp x0, x19
+  b.eq 1f
+  FAIL 4
+1:
+  mov x0, #0
+  mov x1, #0
+  bl guard_borrow
+  EQ 0, 4
+  mov x0, x19
+  mov x1, #1
+  bl guard_read_byte
+  EQ 74, 4
+  ADDR x20, aligned
+  mov x0, x20
+  mov x1, #1
+  bl guard_float_address
+  cmp x0, x20
+  b.eq 1f
+  FAIL 4
+1:
+  FILL165
+  sub sp, sp, #16
+  mov x0, #9
+  str x0, [sp]
+  ADDR x8, out
+  mov x0, #1
+  mov x1, #2
+  mov x2, #3
+  mov x3, #4
+  mov x4, #5
+  mov x5, #6
+  mov x6, #7
+  mov x7, #8
+  bl guard_make24
+  add sp, sp, #16
+  SAME out, e24, 24, 5
+  TAIL 24, 5
+  ADDR x0, e32
+  mov w1, #0
+  mov x2, #32
+  bl .Lfill
+  ADDR x20, e32
+  mov x0, #42
+  str x0, [x20]
+  mov w0, #795
+  str w0, [x20, #8]
+  mov w0, #1
+  strb w0, [x20, #12]
+  fmov d0, #-1.25
+  str d0, [x20, #16]
+  str x19, [x20, #24]
+  FILL165
+  ADDR x8, out
+  mov x0, x19
+  mov x1, #42
+  fmov d0, #-1.25
+  mov x2, #795
+  bl guard_make32
+  SAME out, e32, 32, 6
+  TAIL 32, 6
+  FILL165
+  ADDR x8, out
+  mov x0, #-5
+  bl guard_make48
+  SAME out, e48, 48, 7
+  TAIL 48, 7
+  mov x0, #0
+.Lout:
+  mov x8, #93
+  svc #0
+.data
+value: .byte 74
+.balign 8
+aligned: .double 1.25
+e24: .quad 12, 15, 18
+e48: .quad -5, -4, -3, -2, -1, 0
+sent: .fill 64, 1, 165
+.bss
+.balign 16
+out: .skip 64
+e32: .skip 32
+.section .note.GNU-stack,\"\",@progbits
+")
+)

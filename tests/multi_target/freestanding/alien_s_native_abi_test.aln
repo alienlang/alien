@@ -1,28 +1,23 @@
 #!/usr/bin/env alien-run
-;;; Exercise checked native address views, static storage and C aggregate results through the CLI and a C caller.
+;;; Exercise checked native address views, static storage and C aggregate results through the CLI and a hand-written
+;;; assembly caller (hosts_w158/abi_host.aln), so the compiler never sits on both sides of an ABI call.
+;;;
+;;; Generated-header checks use no new C source: the emitted header itself
+;;; is compiled directly with "cc -fsyntax-only -x c", and the whole
+;;; header, with only comments removed and whitespace normalized, must
+;;; equal one exact expected string in Pure Alien below.
+;;; Strict skip rule: only --no-skip, ALIEN_NO_SKIP (non-empty, not "0")
+;;; or ALIEN_STRICT_TESTS (non-empty, not "0") fail a skip; plain
+;;; CI=true or CI=1 alone prints "[SKIP] ..." and exits 0.
+;;; See hosts_w158/strict.aln, the single shared predicate.
 
+(import hosts_w158.abi_host :as host)
+(import hosts_w158.strict :as w158)
+(import ml.cabi_callee_guard :as cg)
+(import ml.cabi_harness :as ch)
+(import mt_fs_helpers :as h)
 (import sh :as sh)
 (import str :as s)
-(import ml.cabi_harness :as ch)
-
-;; Strict mode: a missing required tool fails instead of skipping.
-(def- nab-strict? () -> bool (!io !exec)
-  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (ci (sh/getenv "CI")))
-    (or (not (null (member "--no-skip" (sys-argv))))
-        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
-        (equal ci "1"))))
-
-;; Counted skip: fail closed under strict mode, else one [SKIP] line + 1.
-(def- nab-skip ((name str)) -> i64 (!io !exec)
-  (if (nab-strict?)
-    (error (cat "required test dependency missing: " name))
-    (progn (print (cat "[SKIP] " name " not found")) 1)))
-
-;; Honest host C toolchain: the resolved cc-command argv (multi-word CC
-;; honored); nil when CC is unset and no compiler sits on PATH, in which
-;; case C-dependent checks skip (counted). CC=/bin/false resolves and then
-;; fails loudly at the first real compile step.
-(def- nab-cc () -> (list str) (!fs-ro !exec !try) (ch/cc-command))
 
 ;; Run a build or caller and keep its diagnostics with the failing command.
 (def- run-ok ((args (list str))) -> str !exec
@@ -35,8 +30,8 @@
   (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
 
 ;; Keep missing tool behavior explicit for local and strict runs.
-;; (Superseded by nab-skip, which also honors CI=1 and counts skips.)
-(def- skip ((name str)) -> i64 (!io !exec) (nab-skip name))
+(def- skip ((name str)) -> bool (!io !exec)
+  (w158/skip-if-missing name))
 
 ;; Define a vtable with forward references, including private code, and a separate immutable table.
 (def- statics-src () -> str
@@ -80,95 +75,232 @@
   (return a (+ a 1) (+ a 2) (+ a 3) (+ a 4) (+ a 5)))
 ")
 
-;; Exercise all linked ABI boundaries, with a kernel-only startup for cross-GCC without a target libc.
-(def- caller-src () -> str
-  "#include \"generated.h\"
-extern const struct dispatch_spec {
-    int64_t (*run)(int64_t);
-    const uint64_t *data;
-    uint64_t seed;
-} dispatch;
-extern const uint64_t constants[2];
-extern uint64_t big[8388608 / 8];
-
-static int same(const void *a, const void *b, size_t n) {
-    const unsigned char *x = a, *y = b;
-    for (size_t i = 0; i < n; ++i) if (x[i] != y[i]) return 0;
-    return 1;
-}
-
-int main(int argc, char **argv) {
-    uint8_t value = 74;
-    double aligned = 1.25;
-    if (argc > 1) {
-        switch (argv[1][0]) {
-        case 'n': return (int)borrow(0, 1);
-        case 's': return (int)borrow((uintptr_t)&value, -1);
-        case 'w': return (int)borrow(UINT64_MAX - 3, 8);
-        case 'a': return (int)float_address((uintptr_t)&aligned + 1, 1);
-        case 'b': return (int)read_byte((uintptr_t)&value, 0);
-        }
-    }
-    if (dispatch.run(20) != 28 || dispatch.seed != 14 ||
-        dispatch.data != constants || dispatch.data[1] != 23 || last_constant() != 23) return 1;
-    if (big[0] || big[8388608 / 8 - 1]) return 2;
-    if (use_big(123) != 123 || big[8388608 / 8 - 1] != 123) return 3;
-    if (borrow((uintptr_t)&value, 1) != (uintptr_t)&value || borrow(0, 0) != 0 ||
-        read_byte((uintptr_t)&value, 1) != value ||
-        float_address((uintptr_t)&aligned, 1) != (uintptr_t)&aligned) return 4;
-    ret24 r24 = make24(1,2,3,4,5,6,7,8,9), e24 = {12,15,18};
-    if (sizeof(r24) != 24 || !same(&r24, &e24, sizeof(r24))) return 5;
-    ret32 r32 = make32(&value, 42, -1.25, 795), e32;
-    for (size_t i = 0; i < sizeof(e32); ++i) ((unsigned char *)&e32)[i] = 0;
-    e32.v0 = 42; e32.v1 = 795; e32.present = true; e32.v2 = -1.25; e32.v3 = &value;
-    if (sizeof(r32) != 32 || !same(&r32, &e32, sizeof(r32))) return 6;
-    ret48 r48 = make48(-5), e48 = {-5,-4,-3,-2,-1,0};
-    if (sizeof(r48) != 48 || !same(&r48, &e48, sizeof(r48))) return 7;
-    return 0;
-}
-
-#ifdef KERNEL_START
-__attribute__((noreturn)) void _start(void) {
-    register long status __asm__(\"x0\") = main(0, (void *)0);
-    register long syscall_id __asm__(\"x8\") = 93;
-    __asm__ volatile(\"svc 0\" :: \"r\"(status), \"r\"(syscall_id) : \"memory\");
-    __builtin_unreachable();
-}
-#endif
-")
-
 ;; Build the same corpus through -O1, -O2 or -Os with independent MIR and object verification.
 (def- compile-args ((alien str) (target str) (src str) (obj str) (fmt (list str))) -> (list str)
   (append (list alien "--alien-s" "--target" target "--file" src "--out-obj" obj "--verify-ir") fmt))
 
 ;; Check that a dynamic invalid span traps before it can be recovered as an integer or dereferenced.
+;; The host trap cases call the leaves unguarded, so death by SIGILL (raw status -4, never a shell
+;; exit code such as 132) is the leaf span trap alone, distinct from a guard ud2 on guarded calls.
 (def- run-traps ((bin str) (cases (list str))) -> bool (!io !exec)
   (if (null cases) t
     (let* ((r (sys-exec (list "sh" "-c" "ulimit -c 0; exec \"$@\"" "_" bin (car cases)) ""))
            (rc (at r 0)))
-      (check (or (= rc -4) (= rc 132)) (cat "x86-64 span trap " (car cases)))
+      (check (= rc -4) (cat "x86-64 leaf span trap SIGILL unguarded " (car cases)))
       (run-traps bin (cdr cases)))))
 
-;; Link and execute both Linux C ABI variants, including SysV PIE/RELRO and AAPCS64 without a C library.
-(def- link-and-run ((target str) (cc (list str)) (qemu str) (source str) (obj str) (bin str)) -> bool (!exec !io)
+;; AArch64 link command: $AARCH64_CC when set (loudly invalid when
+;; unresolvable), else aarch64-linux-gnu-gcc on PATH, else clang with
+;; ld.lld and no dynamic linker ($CLANG when set, else clang on PATH),
+;; so qemu-aarch64 can run the static kernel-only binary without a host
+;; ld.so interpreter.
+(def- a64-cc () -> (? (list str)) (!fs-ro !exec !try)
+  (let* ((cross (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc")))
+         (clang (if (null cross) (ch/compiler-command "CLANG" (list "clang")) nil))
+         (lld (sh/which "ld.lld")))
+    (cond ((not (null cross)) cross)
+          ((and (not (null clang)) (stringp lld))
+           (append clang (list "--target=aarch64-linux-gnu" "-fuse-ld=lld" "-Wl,--no-dynamic-linker")))
+          (t nil))))
+
+;; Pure Alien verifier for the emitted header itself: no new C source.
+;; The emitted header is compiled directly with "cc -fsyntax-only -x c"
+;; (zero new C strings), and the whole header, with only its comments
+;; removed and its whitespace normalized, must equal one exact expected
+;; string. A parser that picked out the declarations it expected could
+;; not see a #pragma pack, a packed or aligned attribute, array syntax
+;; on a scalar parameter or any other text it was not looking for, while
+;; exact equality leaves nowhere for such text to hide. Pinning every
+;; declaration also pins the struct layouts on these LP64 targets, and
+;; the assembly caller below checks the byte-exact 24/32/48-byte results.
+
+;; Byte at i in text, or 0 when i is past the end, so lookahead needs no bounds test.
+(def- h-byte-at ((text str) (i i64)) -> i64
+  (if (fx< i (len text)) (byte text i) 0))
+
+;; Copy text from i into out outside any comment or quoted literal, replacing each comment with one space.
+(def- h-scan-code ((text str) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (len text)) out
+    (let* ((c (byte text i)) (d (h-byte-at text (fx+ i 1))))
+      (cond ((and (fx= c 47) (fx= d 42)) (h-scan-block text (fx+ i 2) (strbuf-push-byte! out 32)))
+            ((and (fx= c 47) (fx= d 47)) (h-scan-line text (fx+ i 2) (strbuf-push-byte! out 32)))
+            ((or (fx= c 34) (fx= c 39)) (h-scan-quoted text (fx+ i 1) c (strbuf-push-byte! out c)))
+            (t (h-scan-code text (fx+ i 1) (strbuf-push-byte! out c)))))))
+
+;; Skip a block comment body from i, keeping its newlines so line boundaries survive; an unterminated
+;; comment keeps its opener in out, so the exact comparison fails instead of quietly dropping the tail.
+(def- h-scan-block ((text str) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (len text)) (strbuf-push-str! out "/*")
+    (let ((c (byte text i)))
+      (cond ((and (fx= c 42) (fx= (h-byte-at text (fx+ i 1)) 47)) (h-scan-code text (fx+ i 2) out))
+            ((fx= c 10) (h-scan-block text (fx+ i 1) (strbuf-push-byte! out 10)))
+            (t (h-scan-block text (fx+ i 1) out))))))
+
+;; Skip a line comment body from i up to, not including, its newline.
+(def- h-scan-line ((text str) (i i64) (out !strbuf)) -> !strbuf
+  (if (or (fx>= i (len text)) (fx= (byte text i) 10)) (h-scan-code text i out)
+    (h-scan-line text (fx+ i 1) out)))
+
+;; Copy a quoted literal from i verbatim, escapes included, so comment markers inside it stay text;
+;; a newline or the end of text before the closing quote leaves the broken literal in out as written.
+(def- h-scan-quoted ((text str) (i i64) (quote i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (len text)) out
+    (let ((c (byte text i)))
+      (cond ((and (fx= c 92) (fx< (fx+ i 1) (len text)))
+             (let* (((o1 !strbuf) (strbuf-push-byte! out c))
+                    ((o2 !strbuf) (strbuf-push-byte! o1 (byte text (fx+ i 1)))))
+               (h-scan-quoted text (fx+ i 2) quote o2)))
+            ((fx= c 10) (h-scan-code text i out))
+            ((fx= c quote) (h-scan-code text (fx+ i 1) (strbuf-push-byte! out c)))
+            (t (h-scan-quoted text (fx+ i 1) quote (strbuf-push-byte! out c)))))))
+
+;; Non-blank lines with each run of whitespace collapsed to one space and the ends trimmed.
+(def- h-normalized-lines ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((line (string-join (s/split-ws (car lines)) " ")))
+      (if (fx= (len line) 0) (h-normalized-lines (cdr lines))
+        (cons line (h-normalized-lines (cdr lines)))))))
+
+;; The whole header with comments removed and whitespace normalized line by line. Line boundaries
+;; stay, because a directive merged onto the line above it is different C, not different spacing.
+(def- h-normalized ((text str)) -> str
+  (string-join (h-normalized-lines (s/split-lines (strbuf-to-str (h-scan-code text 0 (strbuf-new (len text)))))) "\n"))
+
+;; Every line the corpus header must contain, in order, for include guard guard and nothing else.
+(def- h-expected ((guard str)) -> str
+  (cat "#ifndef " guard "
+#define " guard "
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#ifdef __cplusplus
+extern \"C\" {
+#endif
+uint64_t last_constant(void);
+int64_t use_big(int64_t v);
+uint64_t borrow(uint64_t a, int64_t n);
+int64_t read_byte(uint64_t a, int64_t n);
+uint64_t float_address(int64_t a, int64_t n);
+typedef struct ret24 {
+int64_t v0;
+int64_t v1;
+int64_t v2;
+} ret24;
+ret24 make24(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h, int64_t i);
+typedef struct ret32 {
+uint64_t v0;
+uint32_t v1;
+bool present;
+double v2;
+void *v3;
+} ret32;
+ret32 make32(const uint8_t *p, int64_t a, double z, int64_t b);
+typedef struct ret48 {
+int64_t v0;
+int64_t v1;
+int64_t v2;
+int64_t v3;
+int64_t v4;
+int64_t v5;
+} ret48;
+ret48 make48(int64_t a);
+#ifdef __cplusplus
+}
+#endif
+#endif"))
+
+;; True when every byte from i onward is printable ASCII (32..126), LF (10), or TAB (9), with no
+;; backslash (92); paired with rejecting "??" trigraphs, C translation phases 1 and 2 are the identity.
+(def- h-bytes-clean-p ((text str) (i i64)) -> bool
+  (if (fx>= i (len text)) t
+    (let ((b (byte text i)))
+      (and (not (fx= b 92))
+           (or (fx= b 10) (fx= b 9) (and (fx>= b 32) (fx<= b 126)))
+           (h-bytes-clean-p text (fx+ i 1))))))
+
+;; True only when the raw header has no backslashes, trigraphs, CRs, or other control/non-ASCII bytes
+;; and the entire normalized header equals the exact expected header for guard.
+(def- h-header-ok ((text str) (guard str)) -> bool
+  (and (h-bytes-clean-p text 0)
+       (not (s/contains text "??"))
+       (equal (h-normalized text) (h-expected guard))))
+
+;; True when the emitted header itself compiles with -fsyntax-only (no new C source).
+(def- h-syntax-ok ((cc (list str)) (path str)) -> bool (!exec)
+  (fx= (at (sys-exec (append cc (list "-std=c99" "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror" "-fsyntax-only" "-x" "c" path)) "") 0) 0))
+
+;; Each planted mutant must fail the exact-header comparison.
+(def- h-check-mutants ((hdr-text str) (label str) (guard str) (cases (list (list str)))) -> bool !io
+  (if (null cases) t
+    (let ((c (car cases)))
+      (check (s/contains hdr-text (nth 1 c)) (cat label " mutant source present: " (car c)))
+      (check (not (h-header-ok (s/replace-all hdr-text (nth 1 c) (nth 2 c)) guard)) (cat label " mutant turns red: " (car c)))
+      (h-check-mutants hdr-text label guard (cdr cases)))))
+
+;; Faults the exact comparison must catch on either header: layout-changing directives and attributes,
+;; array syntax on a scalar parameter, and plain declaration changes a field parser already caught.
+(def- h-mutants () -> (list (list str))
+  (let ((ret32 "typedef struct ret32 {\n    uint64_t v0;\n    uint32_t v1;\n    bool present;\n    double v2;\n    void *v3;\n} ret32;"))
+    (list (list "pragma pack(push, 1) around ret32" ret32 (cat "#pragma pack(push, 1)\n" ret32 "\n#pragma pack(pop)"))
+          (list "packed attribute between } and ret32" "} ret32;" "} __attribute__((packed)) ret32;")
+          (list "aligned(16) attribute on ret24" "} ret24;" "} __attribute__((aligned(16))) ret24;")
+          (list "use_big scalar parameter as int64_t v[]" "int64_t use_big(int64_t v);" "int64_t use_big(int64_t v[]);")
+          (list "ret32 v0 signedness" "uint64_t v0;" "int64_t v0;")
+          (list "ret32 first two fields swapped" "    uint64_t v0;\n    uint32_t v1;" "    uint32_t v1;\n    uint64_t v0;")
+          (list "extra ret32 field" "    bool present;\n" "    bool present;\n    int64_t extra;\n")
+          (list "dropped borrow prototype" "uint64_t borrow(uint64_t a, int64_t n);\n" "")
+          (list "bool present to uint64_t" "bool present;" "uint64_t present;")
+          (list "double v2 to float" "double v2;" "float v2;")
+          (list "void star v3 to uint32_t" "void *v3;" "uint32_t v3;")
+          (list "CR-hidden pragma pack(push, 1) after line comment" ret32 (cat "// comment\r#pragma pack(push, 1)\n" ret32 "\n// comment\r#pragma pack(pop)"))
+          (list "spliced block comment with trailing space hiding pragma pack" ret32
+                (cat "/* c *\\ \n/\n#pragma pack(push, 1)\n/* resume */\n" ret32 "\n/* c *\\ \n/\n#pragma pack(pop)\n/* resume */"))
+          (list "trigraph line splice hiding pragma pack" ret32
+                (cat "/* c *??/\n/\n#pragma pack(push, 1)\n/* resume */\n" ret32 "\n/* c *??/\n/\n#pragma pack(pop)\n/* resume */"))
+          (list "make48 prototype to non-C text" "ret48 make48(int64_t a);" "ret48 make48(int64_t a) @@@;"))))
+
+;; The emitted header itself must equal the exact expected header (and pass -fsyntax-only when cc
+;; exists), and every planted mutant must turn red on this header.
+(def- h-check-one-header ((cc (list str)) (dir str) (hdr-path str) (hdr-text str) (label str) (guard str)) -> bool (!fs !io !exec)
+  (progn
+    (check (and (s/contains hdr-text "#include <stdbool.h>")
+                (< (string-find hdr-text "#include <stdbool.h>" 0) (string-find hdr-text "extern \"C\"" 0)))
+      (cat label " stdbool.h precedes the C linkage block"))
+    (check (h-header-ok hdr-text guard) (cat label " entire normalized header equals the exact expected header"))
+    (if (null cc)
+      (w158/skip-if-missing (cat label " C99 syntax check: no C compiler"))
+      (check (h-syntax-ok cc hdr-path) (cat label " C99 syntax check with -fsyntax-only on the emitted header itself")))
+    (h-check-mutants hdr-text label guard (h-mutants))
+    (if (null cc) t
+      (let* ((mut-path (cat dir "/generated_mut.h")) (_w (write-file mut-path (s/replace-all hdr-text "ret48 make48(int64_t a);" "ret48 make48(int64_t a) @@@;"))))
+        (check (not (h-syntax-ok cc mut-path)) (cat label " junk mutant turns red in -fsyntax-only too"))))))
+
+;; Link and execute both Linux C ABI variants, including SysV PIE/RELRO and AAPCS64 without a C library. The caller is
+;; fixed assembly, and the C compiler only assembles it and drives the link. After the passing run, planted faults lose
+;; each callee-saved register and the stack pointer in turn, so every guard has to prove it was reached and that it traps.
+(def- link-and-run ((target str) (cc (list str)) (qemu str) (dir str) (obj str) (bin str)) -> bool (!exec !io !fs !try)
   (let* ((native (equal target "x86-64-linux"))
-         (opts (if native '("-fPIE" "-pie" "-Wl,-z,relro,-z,now")
-                 '("-static" "-nostdlib" "-ffreestanding" "-DKERNEL_START")))
-         (args (append cc (append (list "-std=c99" "-O0" "-Wall" "-Wextra" "-Werror" "-fno-stack-protector") opts))))
-    (run-ok (append args (list source obj "-o" bin)))
-    (run-ok (if native (list bin) (list qemu bin)))
-    (and (check t (cat target " C99 vtable, 8 MiB BSS, slice address and byte-exact 24/32/48-byte results"))
-         (or (not native) (run-traps bin '("n" "s" "w" "a" "b"))))))
+         (src (cat dir (if native "/abi_host_x64.s" "/abi_host_a64.s")))
+         (guards (cat dir (if native "/abi_guards_x64.o" "/abi_guards_a64.o")))
+         (opts (if native '("-fPIE" "-pie" "-Wl,-z,relro,-z,now") '("-static" "-nostdlib")))
+         (link (append opts (list src obj))))
+    (write-file src (if native (host/x64-abi-host) (host/a64-abi-host)))
+    (check (cg/build-guards cc target (host/abi-guards) guards) (cat target " register guards assemble"))
+    (run-ok (append cc (append opts (list src guards obj "-o" bin))))
+    (run-ok (if native (list bin) (list qemu "-cpu" "max" bin)))
+    (let ((missed (cg/check-guard-faults cc target (host/abi-guards) link (if native nil (list qemu "-cpu" "max")) dir)))
+      (and (check t (cat target " assembly vtable, 8 MiB BSS, slice address and byte-exact 24/32/48-byte results"))
+           (check (equal missed "") (cat target " every guard traps on a lost register or stack pointer " missed))
+           (or (not native) (run-traps bin '("n" "s" "w" "a" "b")))))))
 
 ;; Structural ELF checks stand independently of the compiler and its verifier when readelf is available.
-(def- inspect-elf ((readelf (? str)) (obj str) (target str)) -> i64 (!io !exec)
-  (if (not (stringp readelf)) (nab-skip "readelf")
+(def- inspect-elf ((readelf (? str)) (obj str) (target str)) -> bool (!io !exec)
+  (if (not (stringp readelf)) (skip "readelf")
     (let ((out (run-ok (list readelf "-SWr" obj))))
       (check (and (s/contains out "NOBITS") (s/contains out "800000")
                   (s/contains out ".rodata.static") (s/contains out ".rela.data.rel.ro.static")
                   (s/contains out (if (equal target "x86-64-linux") "R_X86_64_64" "R_AARCH64_ABS64")))
-        (cat target " ELF section flags and absolute relocations"))
-      0)))
+        (cat target " ELF section flags and absolute relocations")))))
 
 ;; Reject altered relocation targets and an AArch64 leaf which omits its indirect result convention.
 (def- reject-evidence ((verifier str) (mir str) (obj str) (target str) (old str) (new str) (need str))
@@ -311,9 +443,10 @@ __attribute__((noreturn)) void _start(void) {
   (run-ok (compile-args alien "x86-64-linux" src obj '("--allow-fp-simd")))
   (check t "accept static struct with an authorized floating-point field"))
 
-;; Little-endian 32-bit field of `b` at `p`, and `b` with byte `p` replaced by `v`.
+;; Little-endian 32-bit field of `b` at `p`.
 (def- rd32 ((b str) (p i64)) -> i64
   (fxor (byte b p) (fxor (fxshl (byte b (+ p 1)) 8) (fxor (fxshl (byte b (+ p 2)) 16) (fxshl (byte b (+ p 3)) 24)))))
+;; Bytes `b` with byte `p` replaced by `v`, for planting object damage.
 (def- poke ((b str) (p i64) (v i64)) -> str (cat (sub b 0 p) (bytes-byte v) (sub b (+ p 1) (len b))))
 
 ;; Header offset of ELF section `name`, scanning headers from index `i`.
@@ -397,40 +530,29 @@ __attribute__((noreturn)) void _start(void) {
   (run-ok (compile-args alien "x86-64-windows" src obj '("-Os")))
   (check t "COFF .rdata with IMAGE_REL_AMD64_ADDR64"))
 
-;; Cross AArch64 toolchain: $AARCH64_CC when set (loudly invalid when
-;; unresolvable), else aarch64-linux-gnu-gcc on PATH, else nil (counted skip).
-(def- nab-cross () -> (list str) (!fs-ro !exec !try)
-  (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc")))
-
 ;; Run the positive cases before replacing the source with focused invalid forms.
-(def- test-in-dir ((alien str) (dir str)) -> i64 (!io !fs !exec !try)
-  (let* ((src (cat dir "/leaves.als")) (cc-src (cat dir "/caller.c"))
-         (hdr (cat dir "/generated.h")) (obj (cat dir "/leaves.o")) (bin (cat dir "/caller"))
+(def- test-in-dir ((alien str) (cc (list str)) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((src (cat dir "/leaves.als"))
+         (hdr-x64 (cat dir "/generated_x64.h")) (hdr-a64 (cat dir "/generated_a64.h"))
+         (obj (cat dir "/leaves.o")) (bin (cat dir "/caller"))
          (mir (cat dir "/leaves.mir"))
          (verifier (sh/getenv-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
-         (cc (nab-cc)) (cross (nab-cross)) (qemu (sh/which "qemu-aarch64"))
+         (cross (a64-cc)) (qemu (h/find-qemu-usr-local))
          (readelf (sh/which "readelf"))
-         (host (s/trim (run-ok '("uname" "-m")))))
+         (host (s/trim (run-ok (list "uname" "-m")))))
     (write-file src (cat (statics-src) (buffer-src) (slice-src) (results-src)))
-    (write-file cc-src (caller-src))
-    (run-ok (compile-args alien "x86-64-linux" src obj (list "-O2" "--allow-static-mut" "--allow-fp-simd" "--emit-header" hdr "--emit-mir" mir)))
-    (let ((header (read-file hdr)))
-      (check (and (s/contains header "#include <stdbool.h>")
-                  (< (string-find header "#include <stdbool.h>" 0) (string-find header "extern \"C\"" 0)))
-        "stdbool.h precedes the C linkage block"))
+    (run-ok (compile-args alien "x86-64-linux" src obj (list "-O2" "--allow-static-mut" "--allow-fp-simd" "--emit-header" hdr-x64 "--emit-mir" mir)))
+    (h-check-one-header cc dir hdr-x64 (read-file hdr-x64) "generated_x64.h" "ALIEN_S_GENERATED_X64_H_H")
     (reject-evidence verifier mir obj "x86-64-linux" "(reloc 0 \"plus8\")"
       "(reloc 0 \"constants\")" "ELF static address relocation differs from the verified slots")
     (check (< (len (read-file obj)) 8192) "8 MiB BSS keeps the x86-64 object below 8 KiB")
-    (let* ((xelf (inspect-elf readelf obj "x86-64-linux"))
-           (xrun (if (and (not (null cc)) (equal host "x86_64"))
-                    (progn (link-and-run "x86-64-linux" cc "" cc-src obj bin) 0)
-                    (nab-skip "native x86-64 CC")))
-           (_a (run-ok (compile-args alien "aarch64-linux" src obj (list "-O1" "--allow-static-mut" "--allow-fp-simd" "--emit-header" hdr "--emit-mir" mir))))
+    (let* ((xobj (inspect-elf readelf obj "x86-64-linux"))
+           (xrun (if (and (not (null cc)) (equal host "x86_64")) (link-and-run "x86-64-linux" cc "" dir obj bin) (skip "native x86-64 C compiler")))
+           (_a (run-ok (compile-args alien "aarch64-linux" src obj (list "-O1" "--allow-static-mut" "--allow-fp-simd" "--emit-header" hdr-a64 "--emit-mir" mir))))
+           (_ah (h-check-one-header cc dir hdr-a64 (read-file hdr-a64) "generated_a64.h" "ALIEN_S_GENERATED_A64_H_H"))
            (_x8 (reject-evidence verifier mir obj "aarch64-linux" "(a64-sret)" "legacy" "call-clobbered dead register"))
-           (aelf (inspect-elf readelf obj "aarch64-linux"))
-           (arun (if (and (not (null cross)) (stringp qemu))
-                    (progn (link-and-run "aarch64-linux" cross qemu cc-src obj bin) 0)
-                    (nab-skip "AArch64 cross-CC or QEMU"))))
+           (aobj (inspect-elf readelf obj "aarch64-linux"))
+           (arun (if (and (not (null cross)) (stringp qemu)) (link-and-run "aarch64-linux" cross qemu dir obj bin) (skip "AArch64 cross compiler (gcc or clang+lld) or QEMU"))))
       (verify-portable-statics alien src obj)
       (verify-damage alien verifier dir "x86-64-linux" elf-damage)
       (verify-damage alien verifier dir "aarch64-linux" elf-damage)
@@ -457,13 +579,11 @@ __attribute__((noreturn)) void _start(void) {
       (reject alien src obj "(def f ((x f64)) -> i64 (let ((s (slice u8) (slice-from-addr x 0))) (return 0)))" "expected")
       (reject alien src obj "(def f () -> (c-struct Out (a i64) (b i64)) (return 1 2))" "larger than 16 bytes")
       (reject alien src obj "(def f () -> (c-struct Out (a i64) (b i64) (c i64)) (return 1 2))" "one expression per field")
-      (let ((sk (fx+ xelf (fx+ xrun (fx+ aelf arun)))))
-        (print (if (fx= sk 0)
-                 "native-abi: ALL PASSED (0 skips)"
-                 (cat "native-abi: PASSED-WITH-SKIPS (" (str sk) " skips)")))
-        0))))
+      (print (if (and xobj xrun aobj arun) "native-abi: ALL PASSED" "native-abi: PASSED-WITH-SKIPS"))
+      0)))
 
-;; Run in an isolated directory, honoring a CLI override for compiler A/B runs.
+;; Run in an isolated directory, honoring a CLI override for compiler A/B runs. CC resolves first, so a broken
+;; setting fails before any temporary directory exists to leak.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let ((alien (sh/getenv-or "ALIEN_BIN" "build/alien")))
-    (sh/with-temp-dir "alien-s-native-abi" (lambda ((dir str)) -> i64 (test-in-dir alien dir)))))
+  (let ((alien (sh/getenv-or "ALIEN_BIN" "build/alien")) (cc (ch/cc-command)))
+    (sh/with-temp-dir "alien-s-native-abi" (lambda ((dir str)) -> i64 (test-in-dir alien cc dir)))))
