@@ -314,13 +314,12 @@
            (s/trim (car parts)))
           (t (clang-field (cdr ls) field)))))
 
-;; Compare the driver's offsets with Clang's layout of the CoreAudio and AAudio headers for one arm64
-;; target. The headers need only freestanding <stdint.h> and <stddef.h>, so no SDK is involved. The AAudio
-;; header is the generated one in `dir`.
+;; Check the driver offsets and the generated duplex ABI pins for one arm64 target. The C headers
+;; need only freestanding <stdint.h> and <stddef.h>, so no SDK is involved.
 (def- shim-layout-fault ((root str) (dir str) (clang str) (target str)) -> str !exec
   (let ((r (sh/exec-cmd (list clang (cat "--target=" target) "-std=c11" "-ffreestanding" "-nostdlibinc" "-Wall" "-Wextra" "-Werror"
                               (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" "apple/adsp_coreaudio.h"
-                              "-include" (sh/path-join dir "android/adsp_aaudio.h") "-Xclang" "-fdump-record-layouts-complete"
+                              "-include" (sh/path-join dir "android/adsp_aaudio_duplex.h") "-Xclang" "-fdump-record-layouts-complete"
                               "-fsyntax-only" "-x" "c" "/dev/null") "")))
     (if (not (fx= (at r 0) 0)) (at r 2)
       (let* ((ls (s/split-lines (at r 1)))
@@ -337,7 +336,7 @@
   (if-some (clang (find-tool "clang"))
     (let ((bad (if (emit-aaudio-header root dir)
                  (first-target-fault root dir clang (list "arm64-apple-macos14" "arm64-apple-ios17" "aarch64-linux-android29"))
-                 "no adsp_aaudio.h")))
+                 "AAudio headers were not generated")))
       (if (equal bad "")
         (progn (print "[OK] platform_cert_test (driver offsets match Clang -fdump-record-layouts of the shim headers)") 0)
         (progn (print-err (cat "[FAIL] C shim header layout, " bad)) 1)))

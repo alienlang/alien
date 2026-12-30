@@ -120,9 +120,10 @@
                (equal (line-containing ls "#define ADSP_GATE_C ") "#define ADSP_GATE_C (1u << 1)")
                (equal (line-containing ls "#define ADSP_GATE_GAP ") "#define ADSP_GATE_GAP (1u << 2)")
                (equal (line-containing ls "#define ADSP_AA_CONTINUE ") "#define ADSP_AA_CONTINUE 0")
-               (equal (line-containing ls "#define ADSP_AA_STOP ") "#define ADSP_AA_STOP 1"))
+               (equal (line-containing ls "#define ADSP_AA_STOP ") "#define ADSP_AA_STOP 1")
+               (equal (line-containing ls "#define ADSP_AA_DUPLEX_HOOK_BEFORE_READ ") "#define ADSP_AA_DUPLEX_HOOK_BEFORE_READ 1u"))
         t
-        (progn (print-err "[FAIL] ADSP vtable, RT scope, gate or callback-result macro drift") nil))))
+        (progn (print-err "[FAIL] ADSP vtable, RT scope, gate, callback-result or duplex hook macro drift") nil))))
 
   ;; Parse the real C11 headers for matching sizes, offsets and callback prototypes.
   (def check-headers ((clang str) (root str) (tmp str) (w9-source str)) -> bool (!io !exec)

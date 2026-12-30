@@ -112,8 +112,8 @@ given without a file name refer to the `.c` file of the pair:
     [`ext/audio_rt/native/adsp_fifo.h`](../../../ext/audio_rt/native/adsp_fifo.h) (`103` lines): lock-free SPSC float32
     ring FIFO (`struct adsp_spsc_fifo`, `384` bytes, **128-byte aligned** via `_Alignas(128)` / `alignas(128)` with
     `wr_idx @ 128` and `rd_idx @ 256`) and 32-bit acquire/release atomics.
-    Note: `adsp_fifo.h` is also included by Android (`adsp_aaudio_duplex.h`), Apple (`adsp_coreaudio_duplex.h`), and
-    Windows (`adsp_wasapi.h`).
+    Note: `adsp_fifo.h` is also included by Android's [generated duplex header](../../../ext/audio_rt/android/emit_adsp_aaudio_duplex_h.aln),
+    Apple (`adsp_coreaudio_duplex.h`), and Windows (`adsp_wasapi.h`).
   - [`ext/audio_rt/native/adsp_gate.c`](../../../ext/audio_rt/native/adsp_gate.c) (`98` lines) and
     [`ext/audio_rt/native/adsp_gate.h`](../../../ext/audio_rt/native/adsp_gate.h) (`331` lines): single-use atomic
     callback gate (`struct adsp_gate`, 32-bit CAS and old-value-returning `fetch_or` / `fetch_and`),

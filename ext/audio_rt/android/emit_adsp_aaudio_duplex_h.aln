@@ -1,0 +1,311 @@
+#!/usr/bin/env alien-run
+;;; Generate the public C11 and C++17 AAudio duplex ABI beside the generated adsp_aaudio.h.
+;;; Run from the repository root with build/alien-run ext/audio_rt/android/emit_adsp_aaudio_duplex_h.aln
+;;; <out>/android/adsp_aaudio_duplex.h. Compile with -Iext/audio_rt -I<out> -I<out>/android.
+;;; The 64-bit pins come from the original C ABI. adsp_aaudio_duplex.c and aaudio_duplex_leaf_s_test
+;;; also cross-check the layout against adsp_aaudio_duplex_leaf_s.als.
+
+(import sh :as sh)
+(import str :as s)
+
+;; An unsigned macro: its name after ADSP_AA_DUPLEX_, and its value.
+(type Macro (tuple str i64))
+;; A declaration's base type and name; pointer stars stay with the type in the table.
+(type Decl (tuple str str))
+;; Field declaration, byte offset, leading comment, inline comment, and callback parameters (if any).
+(type Field (tuple Decl i64 (list str) str (list Decl)))
+;; A leading group comment and the fields it describes, in declaration order.
+(type Group (tuple (list str) (list Field)))
+;; Record tag, size, alignment, leading comment, and groups in layout order.
+(type AbiRecord (tuple str i64 i64 (list str) (list Group)))
+;; A function or callback typedef: leading comment, declaration, and parameters.
+(type Proto (tuple (list str) Decl (list Decl)))
+
+;; A scalar, pointer or embedded record with an optional inline contract comment.
+(def- field ((ty str) (name str) (off i64) (doc str)) -> Field
+  (vec (vec ty name) off nil doc nil))
+
+;; An operations-table slot, with its own comment immediately above the callback.
+(def- op ((ty str) (name str) (off i64) (doc (list str)) (params (list Decl))) -> Field
+  (vec (vec ty name) off doc "" params))
+
+;; Collect fragments before joining, so each rendered row is copied only once by the join.
+(def- (fragments a) ((f (fn (a) str)) (rows (list a))) -> (list str)
+  (if (null rows) nil (cons (funcall f (car rows)) (fragments f (cdr rows)))))
+
+;; Render prose lines at a record, group or function boundary, without storing C comment delimiters in the rows.
+(def- comment ((indent str) (doc (list str))) -> str
+  (cond ((null doc) "")
+        ((null (cdr doc)) (cat indent "/* " (car doc) " */\n"))
+        (t (let ((lines (fragments (lambda ((line str)) -> str
+                          (cat indent " *" (if (equal line "") "" (cat " " line)) "\n")) (cdr doc))))
+             (cat indent "/* " (car doc) "\n" (string-join lines "") indent " */\n")))))
+
+;; Attach a name to its type without putting a space between a pointer star and the name.
+(def- declarator ((d Decl)) -> str
+  (cat (at d 0) (if (s/ends-with (at d 0) "*") "" " ") (at d 1)))
+
+;; Wrap parameter rows below the first parameter before they pass column 100.
+(def- parameters ((ps (list Decl)) (indent i64) (col i64)) -> (list str)
+  (let ((arg (declarator (car ps))))
+    (if (null (cdr ps)) (list arg)
+      (let ((next (fx+ col (fx+ (len arg) 2))))
+        (if (fx> (fx+ next (len (declarator (cadr ps)))) 98)
+          (cons (cat arg ",\n" (s/repeat " " indent)) (parameters (cdr ps) indent indent))
+          (cons (cat arg ", ") (parameters (cdr ps) indent next)))))))
+
+;; One function, callback field, or callback typedef, with the head supplied by its declaration kind.
+(def- prototype ((head str) (params (list Decl))) -> str
+  (let ((indent (fx+ (len head) 1)))
+    (cat head "(" (if (null params) "void" (string-join (parameters params indent indent) "")) ");\n")))
+
+;; Render a function pointer declarator before adding its parameters.
+(def- pointer-head ((d Decl)) -> str (cat (at d 0) " (*" (at d 1) ")"))
+
+;; Render one record field, including its leading or trailing comment when present.
+(def- field-line ((f Field)) -> str
+  (let ((d (at f 0)) (doc (at f 3)) (params (at f 4)))
+    (cat (comment "  " (at f 2))
+      (if (null params)
+        (cat "  " (declarator d) ";" (if (equal doc "") "" (cat " /* " doc " */")) "\n")
+        (prototype (cat "  " (pointer-head d)) params)))))
+
+;; Keep group comments immediately before the fields that have the same ownership or lifetime.
+(def- group-lines ((g Group)) -> str
+  (cat (comment "  " (at g 0)) (string-join (fragments field-line (at g 1)) "")))
+
+;; Render a record and its inline operation slots in order.
+(def- record ((r AbiRecord)) -> str
+  (cat (comment "" (at r 3)) "struct " (at r 0) " {\n"
+       (string-join (fragments group-lines (at r 4)) "\n") "};\n\n"))
+
+;; The original header banner describes the capture and paired restart contracts together.
+(def- banner () -> (list str)
+  '("adsp_aaudio_duplex.h -- Android AAudio full-duplex capture + render engine"
+    "and paired input/output restart unit (docs/designs/audio/alien-audio-dsp-design.md sections 8.5 and 8.6)."
+    ""
+    "Implements:"
+    "  - Non-blocking capture read into preallocated capture SPSC FIFO with low/high watermark drop/repeat"
+    "    drift control and short-read zero-filling."
+    "  - Input xrun probing & post-read xrun detection with bounded non-blocking drain (at most input_capacity),"
+    "    backlog discard, and first-fresh-frame validity marking (`0.0`)."
+    "  - Exact per-epoch frame accounting:"
+    "      handoff_frames == R + zero_filled + repeated - dropped - discarded_resync - (fifo_end - fifo_start)"
+    "  - Paired input/output restart unit: `AAUDIO_ERROR_DISCONNECTED` on input read zero-fills capture, marks"
+    "    validity 0.0, and sets output context `teardown_req` (callback never closes handles); control thread"
+    "    closes output gate, waits for owner, closes both streams, and reopens a fresh pair only after both close."))
+
+;; Nonblocking platform input operations, including the signed probe and cumulative frame query.
+(def- input-ops () -> AbiRecord
+  (vec "adsp_aa_input_ops" 32 8
+    '("Platform input stream operations (wraps AAudioStream_read / getXRunCount / getFramesRead on Android).")
+    (list (vec nil (list
+      (field "void *" "user" 0 "")
+      (op "int32_t" "read_nonblocking" 8
+        '("Non-blocking read of up to `num_frames` interleaved float frames (timeout = 0)."
+          "Returns >= 0 frames read, or negative AAudio error (e.g. ADSP_AA_ERR_DISCONNECTED).")
+        (list #("void *" "user") #("void *" "in_stream") #("float *" "dst_ilv") #("int32_t" "num_frames")))
+      (op "int32_t" "get_xrun_count" 16 '("Query input xrun count (>= 0) or negative if unsupported.")
+        (list #("void *" "user") #("void *" "in_stream")))
+      (op "int64_t" "get_frames_read" 24 '("Cumulative frames read from input stream (`AAudioStream_getFramesRead`).")
+        (list #("void *" "user") #("void *" "in_stream"))))))))
+
+;; Independent frame accounting and discontinuity counters for one epoch.
+(def- account () -> AbiRecord
+  (vec "adsp_aa_duplex_account" 112 8
+    '("Per-epoch independent frame accounting + discontinuity counters (section 8.5 Certification).")
+    (list (vec nil (list
+      (field "uint64_t" "handoff_frames" 0 "Capture-adapter assembled frames supplied toward kernel calls (pre-status).")
+      (field "uint64_t" "kernel_attempted_frames" 8 "Frames passed into vt.process() calls.")
+      (field "uint64_t" "kernel_ok_frames" 16 "Frames successfully processed by kernel.")
+      (field "uint64_t" "speaker_frames" 24 "Total speaker frames rendered.")
+      (field "uint64_t" "zero_filled_frames" 32 "Short-read / disconnect / resync zero-filled frames.")
+      (field "uint64_t" "repeated_frames" 40 "Drift-control repeated frames.")
+      (field "uint64_t" "dropped_frames" 48 "Drift-control dropped frames.")
+      (field "uint64_t" "discarded_resync_frames" 56 "Frames drained + FIFO backlog discarded on xrun resync.")
+      (field "uint64_t" "resync_events" 64 "Number of ordinary queries where xrun count rose.")
+      (field "uint64_t" "xrun_delta_sum" 72 "Sum of xrun count increases across ordinary queries.")
+      (field "uint64_t" "far_end_underflows" 80 "") (field "uint64_t" "send_drops" 88 "")
+      (field "int32_t" "xrun_probe_result" 96 "Logged result of get_xrun_count() at open.")
+      (field "uint64_t" "capture_read_errors" 104 "Negative errors returned by read_nonblocking()."))))))
+
+;; Hook declaration and the stages observable through it.
+(def- hook () -> Proto
+  (vec nil #("void" "adsp_aa_duplex_hook_fn")
+    (list #("struct adsp_aa_duplex_ctx *" "ctx") #("void *" "user") #("uint32_t" "stage"))))
+
+;; Render an unsigned stage macro from a numeric row.
+(def- macro-line ((m Macro)) -> str
+  (cat "#define ADSP_AA_DUPLEX_" (at m 0) " " (str (at m 1)) "u\n"))
+
+;; Stream-lifetime configuration and state owned by the admitted callback.
+(def- context () -> AbiRecord
+  (vec "adsp_aa_duplex_ctx" 400 8 nil (list
+    (vec nil (list (field "struct adsp_gate" "gate" 0 "") (field "uint32_t" "teardown_req" 12 "")))
+    (vec '("Immutable stream-lifetime metadata (written BEFORE adsp_gate_publish_ready).")
+      (list (field "uint32_t" "h_max" 16 "") (field "uint32_t" "cap_chans" 20 "")
+            (field "uint32_t" "far_chans" 24 "") (field "uint32_t" "spk_chans" 28 "")
+            (field "uint32_t" "send_chans" 32 "") (field "uint32_t" "input_capacity" 36 "")
+            (field "uint32_t" "fifo_low_water" 40 "") (field "uint32_t" "fifo_high_water" 44 "")))
+    (vec '("Kernel, slab, and stream handles (touched ONLY while holding gate ownership bit B).")
+      (list (field "struct adsp_kernel_vtable" "vt" 48 "") (field "void *" "slab" 192 "")
+            (field "uint32_t" "max_frames" 200 "") (field "uint32_t" "sample_rate" 204 "")
+            (field "void *" "in_stream" 208 "") (field "struct adsp_aa_input_ops" "in_ops" 216 "")))
+    (vec '("Preallocated FIFOs (capture FIFO owned/used exclusively inside admitted callback).")
+      (list (field "struct adsp_spsc_fifo *" "cap_fifo" 248 "")
+            (field "struct adsp_spsc_fifo *" "far_fifo" 256 "")
+            (field "struct adsp_spsc_fifo *" "send_fifo" 264 "")))
+    (vec '("Preallocated scratch buffers (sized to h_max).")
+      (list (field "float *" "read_ilv_buf" 272 "cap_chans * h_max")
+            (field "float *" "cap_ilv_buf" 280 "cap_chans * h_max")
+            (field "float *" "cap_buf" 288 "cap_chans * h_max planar")
+            (field "float *" "far_ilv_buf" 296 "far_chans * h_max")
+            (field "float *" "far_buf" 304 "far_chans * h_max planar")
+            (field "float *" "val_buf" 312 "h_max validity")
+            (field "float *" "spk_buf" 320 "spk_chans * h_max planar")
+            (field "float *" "send_buf" 328 "send_chans * h_max planar")
+            (field "float *" "send_ilv_buf" 336 "send_chans * h_max")
+            (field "float *" "last_cap_fr" 344 "cap_chans last real capture sample (for repeat drift control).")))
+    (vec '("State carried across callbacks while holding gate B. The first two words also"
+           "form the packed little-endian baseline used by the xrun leaf.")
+      (list (field "int32_t" "last_xrun_count" 352 "") (field "uint32_t" "have_xrun_baseline" 356 "")
+            (field "uint32_t" "pending_next_gap" 360 "1 when next surviving fresh frame (even in next chunk/callback) must get 0.0.")
+            (field "uint32_t" "has_last_cap_fr" 364 "")))
+    (vec nil (list (field "struct adsp_shim_stats *" "stats" 368 "")
+                   (field "struct adsp_aa_duplex_account *" "acct" 376 "")))
+    (vec nil (list (field "adsp_aa_duplex_hook_fn" "test_hook" 384 "") (field "void *" "test_hook_user" 392 ""))))))
+
+;; Operations that open and start a pair, and stop and close each stream.
+(def- pair-ops () -> AbiRecord
+  (vec "adsp_aa_duplex_pair_ops" 32 8 '("Paired input+output platform operations for section 8.5 restart unit.")
+    (list (vec nil (list
+      (field "void *" "user" 0 "")
+      (op "int" "open_pair" 8 nil
+        (list #("void *" "user") #("struct adsp_aa_duplex_ctx *" "ctx") #("uint32_t" "req_rate")
+              #("void **" "out_in_stream") #("void **" "out_out_stream") #("uint32_t *" "out_in_cap")))
+      (op "int32_t" "start_pair" 16 nil (list #("void *" "user") #("void *" "in_stream") #("void *" "out_stream")))
+      (op "int32_t" "stop_and_close_stream" 24 nil (list #("void *" "user") #("void *" "stream"))))))))
+
+;; Control-thread state for the active pair and its accounting.
+(def- manager () -> AbiRecord
+  (vec "adsp_aa_duplex_manager" 336 8 nil
+    (list (vec nil (list
+      (field "struct adsp_aa_duplex_pair_ops" "ops" 0 "") (field "struct adsp_aa_input_ops" "in_ops" 32 "")
+      (field "struct adsp_producer_gate" "prod_gate" 64 "") (field "struct adsp_shim_stats" "stats" 72 "")
+      (field "struct adsp_aa_duplex_account" "acct" 168 "") (field "struct adsp_aa_duplex_ctx *" "active_ctx" 280 "")
+      (field "int" "active_ctx_owned" 288 "Non-zero only when active_ctx was heap-allocated by manager.")
+      (field "void *" "active_in_stream" 296 "") (field "void *" "active_out_stream" 304 "")
+      (field "void *" "slab" 312 "") (field "uint32_t" "slab_bytes" 320 "")
+      (field "uint32_t" "restart_count" 324 "") (field "int" "failed_fatal" 328 ""))))))
+
+;; Public C linkage, with function-specific contracts next to the corresponding declarations.
+(def- functions () -> (list Proto)
+  (list
+    (vec nil #("int" "adsp_aa_duplex_ctx_init")
+      (list #("struct adsp_aa_duplex_ctx *" "ctx") #("const struct adsp_kernel_vtable *" "vt") #("void *" "slab")
+            #("uint32_t" "sample_rate") #("uint32_t" "h_max") #("uint32_t" "cap_chans") #("uint32_t" "far_chans")
+            #("uint32_t" "spk_chans") #("uint32_t" "send_chans") #("void *" "in_stream")
+            #("const struct adsp_aa_input_ops *" "in_ops") #("uint32_t" "input_capacity")
+            #("uint32_t" "fifo_low_water") #("uint32_t" "fifo_high_water") #("struct adsp_spsc_fifo *" "cap_fifo")
+            #("struct adsp_spsc_fifo *" "far_fifo") #("struct adsp_spsc_fifo *" "send_fifo")
+            #("struct adsp_shim_stats *" "stats") #("struct adsp_aa_duplex_account *" "acct")))
+    (vec nil #("void" "adsp_aa_duplex_ctx_destroy") (list #("struct adsp_aa_duplex_ctx *" "ctx")))
+    (vec '("Output stream data callback driving full duplex (returns ADSP_AA_CONTINUE or ADSP_AA_STOP).")
+      #("int32_t" "adsp_aa_duplex_data_callback")
+      (list #("struct adsp_aa_duplex_ctx *" "ctx") #("void *" "audio_data") #("int32_t" "num_frames")))
+    (vec '("Paired input+output teardown & restart (control thread only; closes output gate, waits for owner,"
+           "closes BOTH input and output streams before opening a fresh pair).")
+      #("int" "adsp_aa_duplex_manager_stop_pair") (list #("struct adsp_aa_duplex_manager *" "mgr") #("uint64_t" "timeout_ns")))))
+
+;; Render one public declaration after its contract comment.
+(def- public-function ((p Proto)) -> str
+  (cat (comment "" (at p 0)) (prototype (declarator (at p 1)) (at p 2))))
+
+;; A named static assertion, with the same diagnostic in C and C++.
+(def- assertion ((expr str) (label str)) -> str
+  (cat "ADSP_AA_DUPLEX_ASSERT(" expr ", \"" label "\");\n"))
+
+;; Every field offset is pinned independently of the order of declaration rows.
+(def- offset-pins ((name str) (g Group)) -> str
+  (string-join (fragments (lambda ((f Field)) -> str
+    (let ((member (at (at f 0) 1)))
+      (assertion (cat "offsetof(struct " name ", " member ") == " (str (at f 1))) (cat name "." member " offset"))))
+    (at g 1)) ""))
+
+;; Render size, alignment and offsets for the native 64-bit ABI.
+(def- record-pins ((r AbiRecord)) -> str
+  (let ((name (at r 0)))
+    (cat (assertion (cat "sizeof(struct " name ") == " (str (at r 1))) (cat name " size"))
+         (assertion (cat "ADSP_AA_DUPLEX_ALIGNOF(struct " name ") == " (str (at r 2))) (cat name " alignment"))
+         (string-join (fragments (lambda ((g Group)) -> str (offset-pins name g)) (at r 4)) ""))))
+
+;; Width alone cannot detect signedness or a callback signature change. Spell these C11 expectations
+;; independently of the declaration rows; the C++17 counterparts live in the leaf suite's probe.
+(def- type-pin ((expr str) (ret str) (params (list str)) (label str)) -> str
+  (let ((ty (if (null params) ret (cat ret " (*)(" (string-join params ", ") ")"))))
+    (assertion (cat "ADSP_AA_DUPLEX_TYPE_IS(" expr ", " ty ")") (cat label " type"))))
+
+;; Select a member of a record in the unevaluated C11 type probe.
+(def- member-type-pin ((tag str) (member str) (ret str) (params (list str))) -> str
+  (type-pin (cat "((struct adsp_aa_" tag " *)0)->" member) ret params member))
+
+;; Pin the callback surface and the signed input probe without relying on C++ type traits.
+(def- type-pins () -> str
+  (cat
+    (member-type-pin "duplex_account" "xrun_probe_result" "int32_t" nil)
+    (member-type-pin "input_ops" "read_nonblocking" "int32_t" '("void *" "void *" "float *" "int32_t"))
+    (member-type-pin "input_ops" "get_xrun_count" "int32_t" '("void *" "void *"))
+    (member-type-pin "input_ops" "get_frames_read" "int64_t" '("void *" "void *"))
+    (member-type-pin "duplex_pair_ops" "open_pair" "int" '("void *" "struct adsp_aa_duplex_ctx *" "uint32_t" "void **" "void **" "uint32_t *"))
+    (member-type-pin "duplex_pair_ops" "start_pair" "int32_t" '("void *" "void *" "void *"))
+    (member-type-pin "duplex_pair_ops" "stop_and_close_stream" "int32_t" '("void *" "void *"))
+    (member-type-pin "duplex_ctx" "test_hook" "void" '("struct adsp_aa_duplex_ctx *" "void *" "uint32_t"))
+    (type-pin "&adsp_aa_duplex_data_callback" "int32_t" '("struct adsp_aa_duplex_ctx *" "void *" "int32_t") "adsp_aa_duplex_data_callback")
+    (type-pin "ADSP_AA_DUPLEX_HOOK_BEFORE_READ" "unsigned int" nil "ADSP_AA_DUPLEX_HOOK_BEFORE_READ")))
+
+;; Only record layouts depend on pointer width. Keep the hook value pinned in both languages.
+(def- abi-pins ((rows (list AbiRecord))) -> str
+  (cat "/* 64-bit duplex ABI pins. */\n"
+       "#ifdef __cplusplus\n"
+       "#define ADSP_AA_DUPLEX_ASSERT static_assert\n#define ADSP_AA_DUPLEX_ALIGNOF alignof\n"
+       "#else\n"
+       "#define ADSP_AA_DUPLEX_ASSERT _Static_assert\n#define ADSP_AA_DUPLEX_ALIGNOF _Alignof\n"
+       "#endif\n\n"
+       "#if UINTPTR_MAX == UINT64_MAX\n"
+       (string-join (fragments record-pins rows) "\n")
+       "#endif\n#undef ADSP_AA_DUPLEX_ALIGNOF\n\n"
+       "#ifndef __cplusplus\n"
+       "#define ADSP_AA_DUPLEX_TYPE_IS(expr, ...) _Generic((expr), __VA_ARGS__: 1, default: 0)\n"
+       (type-pins) "#undef ADSP_AA_DUPLEX_TYPE_IS\n#endif\n\n"
+       (assertion "ADSP_AA_DUPLEX_HOOK_BEFORE_READ == 1u" "ADSP_AA_DUPLEX_HOOK_BEFORE_READ value")
+       "#undef ADSP_AA_DUPLEX_ASSERT\n\n"))
+
+;; The public header, with the hook's forward declaration between dependent record groups.
+(def- header () -> str
+  (let ((early (list (input-ops) (account))) (late (list (context) (pair-ops) (manager))))
+    (cat "/* Generated by ext/audio_rt/android/emit_adsp_aaudio_duplex_h.aln. Do not edit. */\n"
+         (comment "" (banner))
+         "#ifndef ALIEN_AUDIO_RT_ADSP_AAUDIO_DUPLEX_H\n#define ALIEN_AUDIO_RT_ADSP_AAUDIO_DUPLEX_H\n\n"
+         "#include <stddef.h>\n#include <stdint.h>\n\n"
+         "#include \"native/adsp_fifo.h\"\n#include \"native/adsp_gate.h\"\n#include \"adsp_aaudio.h\"\n\n"
+         "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+         (string-join (fragments record early) "")
+         "struct adsp_aa_duplex_ctx;\n"
+         (let ((p (hook))) (prototype (cat "typedef " (pointer-head (at p 1))) (at p 2)))
+         (macro-line #("HOOK_BEFORE_READ" 1)) "\n"
+         (string-join (fragments record late) "")
+         (string-join (fragments public-function (functions)) "\n") "\n"
+         "#ifdef __cplusplus\n}\n#endif\n\n"
+         (abi-pins (append early late))
+         "#endif /* ALIEN_AUDIO_RT_ADSP_AAUDIO_DUPLEX_H */\n")))
+
+;; Stage only the requested file. Report the target for both directory and atomic-write failures.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let ((args (cdr (sys-argv))))
+    (if (or (not (fx= (len args) 1)) (s/starts-with (car args) "-"))
+      (progn (print-err "Usage: emit_adsp_aaudio_duplex_h.aln <output-header>") 2)
+      (let* ((path (car args))
+             (result (xa-try (lambda () -> bool
+                       (and (sh/mkdir-p (sh/dirname path)) (sh/write-atomic path (header) 420))))))
+        (if (and (eq (at result 0) 'ok) (at result 1)) 0
+          (progn (print-err (cat "emit_adsp_aaudio_duplex_h: cannot write " path)) 1))))))

@@ -199,6 +199,7 @@
          (a64 (compile-aa-duplex-leaf root dir "aarch64-linux" leaf "a64"))
          (obj (if (equal host "x86-64-linux") x64 a64))
          (src (read-file leaf))
+         (cxx (or (find-tool "clang++") (find-tool "c++")))
          ;; Use PATH lookup so omitting readelf skips only the DWARF checks.
          (have-readelf (not (null (find-tool "readelf"))))
          (plain (if (one-cpu) nil (plain-mutants))))
@@ -209,11 +210,11 @@
                                      host driver (sh/path-join dir "driver.o")))
              (command-ok (driver-cmd root (list "-O2" "--lib" "--lib-prefix" "aar_" "--strict-types" "--verify-ir" "--caps" "ffi")
                                      host race (sh/path-join dir "race.o")))
-             (check-layout root dir host cc leaf have-readelf)
+             (check-layout root dir host cc cxx leaf have-readelf)
              (check-run cc dir obj "" "")
              (check-mutants root dir host cc src "" (mutants))
              (check-mutants root dir host cc src "4096 cases matched\n" plain))
-      (progn (print (cat (if (and have-readelf (not (null plain))) "[PASS]" "[PASS-WITH-SKIPS]")
+      (progn (print (cat (if (and cxx have-readelf (not (null plain))) "[PASS]" "[PASS-WITH-SKIPS]")
                          " aaudio_duplex_leaf_s_test: strict IR and object checks on x86-64 and AArch64, "
                          (str (fx+ (len (mutants)) (len plain))) " mutation kills")) 0)
       1)))
@@ -324,46 +325,119 @@
   (layout/compile-object cc src obj
     (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-fno-eliminate-unused-debug-types") flags)))
 
-;; Change only the private header copy; every mutant must compile and reach its specific assertion.
-(def- kill-layout-faults ((cc str) (src str) (obj str) (flags (list str)) (include-dir str) (dir str))
-    -> bool (!fs !fs-ro !exec !io !try)
-  (let* ((name "adsp_aaudio_duplex.h") (original (read-file (sh/path-join include-dir name)))
-         (mutant (sh/path-join dir name)))
-    (all-p (lambda ((row (tuple str str str))) -> bool
-             (let ((diagnostic (at row 2)))
-               (write-file mutant (plant! (cat "nonunique layout mutation for " diagnostic) original (at row 0) (at row 1)))
-               (let* ((data (layout/read-layouts (compile-layout-object cc src obj flags)))
-                      (defs (layout/read-defines cc src "" flags))
-                      (r (xa-try (lambda () (check-layout-facts data defs)))))
-                 (if (and (eq (at r 0) 'err) (s/contains (str (at r 1)) diagnostic))
-                   (progn (print (cat "[KILLED] " diagnostic)) t)
-                   (bad (cat "[FAIL] layout mutation did not yield " diagnostic ": " (str r)))))))
-           (list (vec "int failed_fatal;\n}" "int failed_fatal;\n  uint64_t padding;\n}"
-                      "size of adsp_aa_duplex_manager expected 336, got 344")
-                 (vec "int32_t  last_xrun_count;\n  uint32_t have_xrun_baseline;"
-                      "uint32_t have_xrun_baseline;\n  int32_t  last_xrun_count;"
-                      "offset of adsp_aa_duplex_ctx.last_xrun_count expected 352, got 356")
-                 (vec "int32_t  xrun_probe_result;" "int16_t  xrun_probe_result;"
-                      "field width of adsp_aa_duplex_account.xrun_probe_result expected 4, got 2")
-                 (vec "float *read_ilv_buf; /* cap_chans * h_max */\n  float *cap_ilv_buf;"
-                      "float *cap_ilv_buf; /* cap_chans * h_max */\n  float *read_ilv_buf;"
-                      "offset of adsp_aa_duplex_ctx.read_ilv_buf expected 272, got 280")))))
+;; A private header mutation: unique old text, replacement, and the expected diagnostic.
+(type HeaderFault (tuple str str str))
 
-;; Compile both headers with warnings as errors even if the DWARF inspection tool is absent.
-(def- check-layout ((root str) (dir str) (host str) (cc str) (leaf str) (have-readelf bool)) -> bool (!io !fs !fs-ro !exec !try)
+;; Keep the compile-fail ABI checks independent of the DWARF comparisons below.
+(def- abi-faults () -> (list HeaderFault)
+  (list #("int32_t xrun_probe_result;" "uint32_t xrun_probe_result;" "xrun_probe_result type")
+        #("uint64_t far_end_underflows;\n  uint64_t send_drops;" "uint64_t send_drops;\n  uint64_t far_end_underflows;"
+          "adsp_aa_duplex_account.far_end_underflows offset")
+        #("float *dst_ilv, int32_t num_frames);" "float *dst_ilv, int64_t num_frames);" "read_nonblocking type")
+        #("int64_t (*get_frames_read)" "int32_t (*get_frames_read)" "get_frames_read type")
+        #("#define ADSP_AA_DUPLEX_HOOK_BEFORE_READ 1u" "#define ADSP_AA_DUPLEX_HOOK_BEFORE_READ 2u"
+          "ADSP_AA_DUPLEX_HOOK_BEFORE_READ value")))
+
+;; Compile the actual generated header and reject each one-change mutant for its own ABI assertion.
+(def- kill-abi-faults ((cc str) (standard str) (flags (list str)) (input (list str)) (original str) (mutant str))
+    -> bool (!fs !exec !io)
+  (let ((cmd (append (list cc standard "-Wall" "-Wextra" "-Werror" "-pedantic-errors") flags
+                     (cons "-fsyntax-only" input))))
+    (write-file mutant original)
+    (and (command-ok cmd)
+         (all-p (lambda ((row HeaderFault)) -> bool
+                  (let ((diagnostic (at row 2)))
+                    (write-file mutant (plant! (cat "nonunique ABI mutation for " diagnostic) original (at row 0) (at row 1)))
+                    (let ((r (sh/exec-cmd cmd "")))
+                      (if (and (fx= (at r 0) 1)
+                               (not (all-p (lambda ((line str)) -> bool
+                                      (not (and (s/contains line "error: static assertion failed") (s/contains line diagnostic))))
+                                      (s/split-lines (at r 2)))))
+                        (progn (print (cat "[KILLED] " standard " " diagnostic)) t)
+                        (bad (cat "[FAIL] " standard " ABI mutation did not yield " diagnostic ": " (at r 2)))))))
+                (abi-faults)))))
+
+;; Keep C++17 type equality out of the public header and independent of the emitter's declaration rows.
+(def- cxx-type-probe () -> str
+  (cat "#include \"adsp_aaudio_duplex.h\"\n#include <type_traits>\n"
+       "#define TYPE_PIN(expr, ...) static_assert(std::is_same_v<decltype(expr), __VA_ARGS__>, #expr \" type\")\n"
+       "TYPE_PIN(adsp_aa_duplex_account::xrun_probe_result, int32_t);\n"
+       "TYPE_PIN(adsp_aa_input_ops::read_nonblocking, int32_t (*)(void *, void *, float *, int32_t));\n"
+       "TYPE_PIN(adsp_aa_input_ops::get_xrun_count, int32_t (*)(void *, void *));\n"
+       "TYPE_PIN(adsp_aa_input_ops::get_frames_read, int64_t (*)(void *, void *));\n"
+       "TYPE_PIN(adsp_aa_duplex_pair_ops::open_pair, int (*)(void *, adsp_aa_duplex_ctx *, uint32_t, void **, void **, uint32_t *));\n"
+       "TYPE_PIN(adsp_aa_duplex_pair_ops::start_pair, int32_t (*)(void *, void *, void *));\n"
+       "TYPE_PIN(adsp_aa_duplex_pair_ops::stop_and_close_stream, int32_t (*)(void *, void *));\n"
+       "TYPE_PIN(adsp_aa_duplex_ctx::test_hook, void (*)(adsp_aa_duplex_ctx *, void *, uint32_t));\n"
+       "TYPE_PIN(&adsp_aa_duplex_data_callback, int32_t (*)(adsp_aa_duplex_ctx *, void *, int32_t));\n"
+       "TYPE_PIN(ADSP_AA_DUPLEX_HOOK_BEFORE_READ, unsigned int);\n"))
+
+;; Exercise the installed include path without a C++ library or inside a caller's C linkage block.
+(def- check-cxx-include ((cmd (list str)) (label str) (source str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd cmd source)))
+    (if (fx= (at r 0) 0)
+      (progn (print (cat "[OK] duplex header: " label)) t)
+      (bad (cat "[FAIL] duplex header: " label ": " (at r 2))))))
+
+;; Reject a C++ dependency in the public header before using type traits in the private probe.
+(def- check-cxx-abi ((cxx str) (dir str) (flags (list str)) (original str) (mutant str)) -> bool (!io !fs !exec)
+  (let ((cmd (append (list cxx "-std=c++17" "-fsyntax-only" "-x" "c++") flags))
+        (include "#include \"android/adsp_aaudio_duplex.h\"\n")
+        (probe (sh/path-join dir "abi-types.cc")))
+    (write-file probe (cxx-type-probe))
+    (and (check-cxx-include (append cmd (list "-nostdinc++" "-")) "C++17 without C++ standard headers" include)
+         (check-cxx-include (append cmd (list "-")) "C++17 inside extern C" (cat "extern \"C\" {\n" include "}\n"))
+         (kill-abi-faults cxx "-std=c++17" flags (list probe) original mutant))))
+
+;; For the four independent DWARF controls, omit the generated assertions in the private copy only.
+;; Otherwise the compiler would reject each mutant before the DWARF checker could see it.
+(def- kill-layout-faults ((cc str) (src str) (obj str) (flags (list str)) (original str) (mutant str))
+    -> bool (!fs !fs-ro !exec !io !try)
+  (let ((pins (string-find original "/* 64-bit duplex ABI pins. */" 0)))
+    (if (fx< pins 0) (bad "[FAIL] duplex header ABI pins not found")
+      (let ((decls (cat (sub original 0 pins) "#endif\n")))
+        (all-p (lambda ((row HeaderFault)) -> bool
+                 (let ((diagnostic (at row 2)))
+                   (write-file mutant (plant! (cat "nonunique layout mutation for " diagnostic) decls (at row 0) (at row 1)))
+                   (let* ((data (layout/read-layouts (compile-layout-object cc src obj flags)))
+                          (defs (layout/read-defines cc src "" flags))
+                          (r (xa-try (lambda () (check-layout-facts data defs)))))
+                     (if (and (eq (at r 0) 'err) (s/contains (str (at r 1)) diagnostic))
+                       (progn (print (cat "[KILLED] " diagnostic)) t)
+                       (bad (cat "[FAIL] layout mutation did not yield " diagnostic ": " (str r)))))))
+               (list #("int failed_fatal;\n}" "int failed_fatal;\n  uint64_t padding;\n}"
+                       "size of adsp_aa_duplex_manager expected 336, got 344")
+                     #("int32_t last_xrun_count;\n  uint32_t have_xrun_baseline;"
+                       "uint32_t have_xrun_baseline;\n  int32_t last_xrun_count;"
+                       "offset of adsp_aa_duplex_ctx.last_xrun_count expected 352, got 356")
+                     #("int32_t xrun_probe_result;" "int16_t xrun_probe_result;"
+                       "field width of adsp_aa_duplex_account.xrun_probe_result expected 4, got 2")
+                     #("float *read_ilv_buf; /* cap_chans * h_max */\n  float *cap_ilv_buf;"
+                       "float *cap_ilv_buf; /* cap_chans * h_max */\n  float *read_ilv_buf;"
+                       "offset of adsp_aa_duplex_ctx.read_ilv_buf expected 272, got 280")))))))
+
+;; Compile the clean public header and test its ABI pins even if the DWARF inspection tool is absent.
+(def- check-layout ((root str) (dir str) (host str) (cc str) (cxx (? str)) (leaf str) (have-readelf bool))
+    -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join dir "layout.c")) (obj (sh/path-join dir "layout-c.o"))
-         (include-dir (sh/path-join root "ext/audio_rt/android"))
-         (flags (list "-iquote" include-dir "-I" dir "-I" (sh/path-join dir "android") "-I" (sh/path-join root "ext/audio_rt"))))
-    (write-file src "#include \"adsp_aaudio_duplex.h\"\n#include <adsp_aaudio_duplex_layout.h>\n")
+         (mutant (sh/path-join dir "adsp_aaudio_duplex.h"))
+         (android (sh/path-join dir "android"))
+         (flags (list "-I" android "-I" dir "-I" (sh/path-join root "ext/audio_rt"))))
+    (write-file src "#include <adsp_aaudio_duplex.h>\n#include <adsp_aaudio_duplex_layout.h>\n")
     (and (emit-aaudio-header root dir)
          (command-ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--emit-struct-defs") host leaf (sh/path-join dir "layout.o")
                                   (list "--emit-header" (sh/path-join dir "adsp_aaudio_duplex_layout.h"))))
-         (let ((compiled (compile-layout-object cc src obj flags)))
-           (if have-readelf
-             (and (check-layout-facts (layout/read-layouts compiled) (layout/read-defines cc src "" flags))
-                  (kill-layout-faults cc src obj flags include-dir dir)
-                  (progn (print "[OK] duplex leaf DWARF layouts match the C structs (4 layout mutation kills)") t))
-             (progn (print "[SKIP] aaudio_duplex_leaf_s_test (DWARF layout and its 4 mutants): readelf not found") t))))))
+         (let* ((compiled (compile-layout-object cc src obj flags))
+                (original (read-file (sh/path-join android "adsp_aaudio_duplex.h"))))
+           (and (kill-abi-faults cc "-std=c11" flags (list "-include" mutant "-x" "c" "/dev/null") original mutant)
+                (if (null cxx)
+                  (progn (print "[SKIP] aaudio_duplex_leaf_s_test (C++17 ABI checks): no C++ compiler found") t)
+                  (check-cxx-abi cxx dir flags original mutant))
+                (if have-readelf
+                  (and (check-layout-facts (layout/read-layouts compiled) (layout/read-defines cc src "" flags))
+                       (kill-layout-faults cc src obj (append (list "-I" dir) flags) original mutant)
+                       (progn (print "[OK] duplex leaf DWARF layouts match the C structs (4 layout mutation kills)") t))
+                  (progn (print "[SKIP] aaudio_duplex_leaf_s_test (DWARF layout and its 4 mutants): readelf not found") t)))))))
 
 ;; One CPU cannot overlap the two threads, so plain adds may keep every update there.
 (def- one-cpu () -> bool (!io !exec)

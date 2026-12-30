@@ -107,13 +107,17 @@
             (progn (print-err (cat "[FAIL] duplex object audit (" target "): " (at audit 1) (at audit 2))) nil)))
         (progn (print-err (cat "[FAIL] duplex object build (" target "): " (at build 1) (at build 2))) nil))))
 
-  ;; Write the public AAudio header, which has no checked-in copy, to `dir`/android/adsp_aaudio.h, or report why it
-  ;; couldn't be written. The C and C++ sources beside its generator include it as "adsp_aaudio.h", so they also
-  ;; need -I`dir`/android.
+  ;; Run one declaration emitter. Include its output path even if the runner fails before invoking it.
+  (def- emit-aaudio-file ((root str) (dir str) (stem str)) -> bool (!io !exec)
+    (let* ((path (sh/path-join dir (cat "android/" stem ".h")))
+           (emitter (sh/path-join root (cat "ext/audio_rt/android/emit_" stem "_h.aln")))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien-run") emitter path) "")))
+      (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] generate " path ":\n" (at r 1) (at r 2))) nil))))
+
+  ;; Stage both public headers side by side. Include `dir` for android/ names and `dir`/android for bare names.
   (def emit-aaudio-header ((root str) (dir str)) -> bool (!io !exec)
-    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") (sh/path-join root "ext/audio_rt/android/emit_adsp_aaudio_h.aln")
-                                (sh/path-join dir "android/adsp_aaudio.h")) "")))
-      (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] generate adsp_aaudio.h:\n" (at r 1) (at r 2))) nil))))
+    (and (emit-aaudio-file root dir "adsp_aaudio")
+         (emit-aaudio-file root dir "adsp_aaudio_duplex")))
 
   ;; Linker arguments that let the Typed Alien-S object `obj` call the C functions `names`. An `extern-leaf` call also
   ;; refers to a signature symbol, which only Alien-S definers emit, so each one becomes an alias of its C function.

@@ -22,19 +22,19 @@
 
   ;; A plain _WIN32 include of every public header must stay clean C++17. Only a shim's own C file
   ;; defines ADSP_WIN32_INLINE_LEAVES, so the inline leaf copies never reach an embedder who includes one.
-  ;; Of the headers a build generates, the check sees only adsp_aaudio.h, which has no other copy.
+  ;; The two generated AAudio headers are included individually, like the checked-in headers.
   (def run-cxx-header-check ((root str) (wd str)) -> i64 (!io !exec !actors !try)
-    (let* ((inc (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" (sh/path-join wd "android"))))
+    (let* ((inc (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" wd)))
            (headers (list "native/adsp_fifo.h" "native/adsp_gate.h" "native/adsp_swap_rack.h"
                           "clap/adsp_clap_adapter.h" "windows/adsp_wasapi.h" "apple/adsp_coreaudio_duplex.h"
-                          "android/adsp_aaudio_duplex.h"))
+                          "android/adsp_aaudio.h" "android/adsp_aaudio_duplex.h"))
            (hooks (list "native/adsp_gate.h")) ;; again, with the interposer hooks it declares
            (g (find-tool "g++"))
            (c (find-tool "clang++")))
       (if (and (null g) (null c))
         (progn (print "[SKIP] native_leaf_s_test (public headers as C++17): no C++ compiler found") 1)
         (progn
-          (or (emit-aaudio-header root wd) (error "adsp_aaudio.h was not generated"))
+          (or (emit-aaudio-header root wd) (error "AAudio headers were not generated"))
           (checked-jobs (append (if g (append (cxx-specs g (list "-Wold-style-cast") inc headers)
                                               (cxx-specs g (list "-Wold-style-cast" "-DADSP_USE_RT_INTERPOSE") inc hooks)) nil)
                                 (if c (append (cxx-specs c (list "-Wold-style-cast" "-Wpedantic") inc headers)

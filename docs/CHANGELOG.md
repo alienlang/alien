@@ -55,6 +55,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   macros and layouts as before. An embedder generates it to `<out>/android/adsp_aaudio.h`, adds `-I<out> -I<out>/android`
   beside `-Iext/audio_rt`, and ships it with the native library; [the audio guide](audio-dsp.md) has the command. The
   suites generate it into their own directories and still pin every record size, field offset and constant.
+- **The AAudio duplex header is generated:** [`emit_adsp_aaudio_duplex_h.aln`](../ext/audio_rt/android/emit_adsp_aaudio_duplex_h.aln)
+  now writes `<out>/android/adsp_aaudio_duplex.h`. If you overlay `ext/audio_rt` onto an older tree, delete any stale
+  checked-in `ext/audio_rt/android/adsp_aaudio_duplex.h`: quoted includes would otherwise find it before the generated header.
 - **Three audio C headers are gone:** The AlienOS media gate's header now comes from `--emit-header` with
   `--emit-struct-defs`, which also works in C++17. C embedders that included `adsp_os_media_gate.h` see six header-level
   API breaks (object ABI unchanged): no `ADSP_OS_MEDIA_*` constants, plain `uint64_t` instead of `_Atomic` fields,

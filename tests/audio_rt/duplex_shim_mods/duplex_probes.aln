@@ -57,13 +57,12 @@
                       (progn (print "[SKIP] duplex_shim_test (memcpy@PLT check): objdump not found") 0)))))
       r-plt))
 
-  ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17). It sees the
-  ;; generated AAudio header, but not the generated leaf headers in `tmp`.
+  ;; C++17 portability check for the FIFO and duplex headers, including the generated public AAudio headers.
   (def check-cxx17-headers ((root str) (tmp str)) -> i64 (!io !exec)
     (if-some (cxx (find-tool "clang++"))
       (let ((cr (sh/exec-cmd
                   (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                (cat "-I" tmp "/android"))
+                                (cat "-I" tmp))
                           (append (duplex-headers) (list "-fsyntax-only" "-x" "c++" "/dev/null"))) "")))
         (if (fx= (at cr 0) 0)
           (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)

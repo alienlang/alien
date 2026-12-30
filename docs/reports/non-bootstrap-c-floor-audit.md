@@ -232,7 +232,7 @@ Description: --allow-syscall / POSIX/Linux/Mach/Win32/pthread/mmap/driver FFI ca
      225 LOC | ML & GPU | ext_ml_root_c          | ext/ml/rt_cuda_hopper_soc.c | signals=[syscall/os/threading,cuda_driver_ffi]
      210 LOC | ML & GPU | ext_ml_dw_gpu          | ext/ml/dw_gpu/dw_gate_z_preload.c (deleted after this inventory; see ext/ml/dw_gpu/dw_gate_z_preload.als)
      202 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/android/adsp_aaudio.h (deleted after this inventory; see ext/audio_rt/android/emit_adsp_aaudio_h.aln)
-     166 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/android/adsp_aaudio_duplex.h | signals=[extern_fn/call_indirect,syscall/os/threading]
+     166 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/android/adsp_aaudio_duplex.h (deleted after this inventory; see ext/audio_rt/android/emit_adsp_aaudio_duplex_h.aln)
      165 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/android/adsp_aaudio_host.c | signals=[syscall/os/threading]
      138 LOC | Core     | ext_game_ch            | ext/game/ios/DemoApp/ag_native_bridge.c | signals=[bss/data_static(3),syscall/os/threading,cross_mod_typed_s_link]
       84 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/linux/adsp_linux_periodic.h | signals=[extern_fn/call_indirect,syscall/os/threading]
