@@ -3,7 +3,7 @@
 (module duplex_shim_mods.duplex_run_matrix
   (export run-suite)
 
-  (import audio_rt_host_helpers :only (find-tool compile-aa-duplex-leaf compile-sanitizer-main))
+  (import audio_rt_host_helpers :only (find-tool compile-aa-duplex-leaf emit-aaudio-header compile-sanitizer-main))
   (import audio_rt_pool_helpers :only (pool-by-label all-passed))
   (import duplex_shim_mods.duplex_driver_src :only (write-driver-source))
   (import duplex_shim_mods.duplex_header_checks :only (check-headers))
@@ -39,15 +39,16 @@
            (_ (write-file (sh/path-join tmp "adsp_w9_aec.c") w9-source))
            (aa-leaf (compile-aa-duplex-leaf root tmp tgt
                       (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als") "adsp_aaudio_duplex_leaf_s"))
+           (aa-header (emit-aaudio-header root tmp))
            ;; The sanitizer compiles of W9 take longest, so they go first.
            (jobs (append (w9-jobs root tmp instrumented)
                          (alien-jobs root tmp tgt (or driver-src "/dev/null"))
                          (list (w9-job root tmp "plain" clang nil))))
            (built (all-passed (pool-by-label "duplex_shim_test compile" jobs nil) jobs))
-           (r-host (if (or (null driver-src) (null san-main) (null aa-leaf) (not built) (not (check-headers clang root tmp w9-source))) 1
+           (r-host (if (or (null driver-src) (null san-main) (null aa-leaf) (not aa-header) (not built) (not (check-headers clang root tmp w9-source))) 1
                      (run-host-matrix clang root tmp (build-interposer clang root tmp (sh/path-join tmp "libadsp_rt_interpose.so")) instrumented)))
            (r-ndk (probe-ndk root tmp))
-           (r-cxx (check-cxx17-headers root))
+           (r-cxx (check-cxx17-headers root tmp))
            (r-relocs (if (or (null aa-leaf) (not built)) 1 (check-callback-relocs clang root tmp))))
       (fx+ (fx+ r-host r-ndk) (fx+ r-cxx r-relocs))))
 )

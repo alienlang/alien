@@ -1109,11 +1109,11 @@ One file here needs nothing from S3-8, and it stays C on purpose.
 
 ### 12.3 Audio
 
-**Deletable after S3-8a with S3-1, 12 files and `1,888` lines:**
+**Deletable after S3-8a with S3-1, 10 files and `1,430` lines:**
 
-- `android/`: `adsp_aaudio.h` (210), `adsp_aaudio_core.c` (248), `adsp_aaudio_duplex.c` (162), and
-  `adsp_aaudio_duplex.h` (167). The host adapter's C file is gone, since a Typed Alien-S module can call the NDK
-  and pass it callbacks.
+- `android/`: `adsp_aaudio_duplex.c` (162) and `adsp_aaudio_duplex.h` (167). The core's and the host adapter's C
+  files are gone, since a Typed Alien-S module can call the NDK and pass it callbacks. So is `adsp_aaudio.h`, which
+  [`emit_adsp_aaudio_h.aln`](../../../ext/audio_rt/android/emit_adsp_aaudio_h.aln) now writes for each build.
 - `apple/`: `adsp_auv3.h` (262), `adsp_auv3_render_c.c` (159), `adsp_coreaudio.h` (173), `adsp_coreaudio_core.c`
   (140), `adsp_coreaudio_duplex.c` (95), and `adsp_coreaudio_duplex.h` (99). The host adapter's
   C file is gone, since a Typed Alien-S module can call AudioToolbox and pass it the render callback.

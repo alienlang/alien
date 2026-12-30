@@ -7,7 +7,7 @@
   (export repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool host-alien-target expose-i64-inlines
           compile-driver-object ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags aa-duplex-allow compile-sanitizer-main probe-sanitizer
           check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type
-          tok-at first-defined-dynsym compile-aa-duplex-leaf aa-core-leaf-flags ca-core-leaf-flags fmt-f32-line c-callee-args)
+          tok-at first-defined-dynsym compile-aa-duplex-leaf emit-aaudio-header aa-core-leaf-flags ca-core-leaf-flags fmt-f32-line c-callee-args)
 
   (import plugin_shim.host_helpers_probe :as probe)
   (import plugin_shim.host_helpers_build :as builder)
@@ -96,6 +96,10 @@
   ;; Delegate to plugin_shim/host_helpers_build.
   (def compile-aa-duplex-leaf ((root str) (dir str) (target str) (src str) (name str)) -> (? str) (!io !exec)
     (builder/compile-aa-duplex-leaf root dir target src name))
+
+  ;; Delegate to plugin_shim/host_helpers_build.
+  (def emit-aaudio-header ((root str) (dir str)) -> bool (!io !exec)
+    (builder/emit-aaudio-header root dir))
 
   ;; Delegate to plugin_shim/host_helpers_build.
   (def aa-core-leaf-flags () -> (list str)

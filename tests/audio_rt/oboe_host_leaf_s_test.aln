@@ -3,7 +3,7 @@
 ;;; real-source mutation checks on the host.
 (import sh :as sh)
 (import str :as s)
-(import audio_rt_host_helpers :only (find-tool))
+(import audio_rt_host_helpers :only (emit-aaudio-header find-tool))
 (import bridges.leaf_suite_helpers :only (host-target plant! cmd-ok))
 
 ;; Run one tool and print both diagnostics on failure.
@@ -78,7 +78,7 @@
     (if (run-ok (list (sh/path-join build "alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" "x86-64-linux"
                       "--file" src "--out-obj" (sh/path-join dir "layout.o")
                       "--emit-header" (sh/path-join dir "adsp_oboe_host_leaf_s.h")))
-      (sh/exec-cmd (list cxx "-std=c++17" "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-x" "c++" "-I" dir
+      (sh/exec-cmd (list cxx "-std=c++17" "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-x" "c++" "-I" dir "-I" (sh/path-join dir "android")
                          "-I" (sh/path-join root "ext/audio_rt")
                          (sh/path-join root "tests/audio_rt/native_oboe_test.cc")) "")
       (vec -1 "" "leaf build failed"))))
@@ -161,7 +161,7 @@
 ;; The adapter compiles against the live layout and against no swapped one.
 (def- check-layout-pins ((root str) (build str) (dir str) (source str)) -> bool (!exec !io !fs)
   (if-some (cxx (find-tool "c++"))
-    (let ((r (check-adapter root build dir cxx source)))
+    (let ((r (if (emit-aaudio-header root dir) (check-adapter root build dir cxx source) (vec -1 "" "no adsp_aaudio.h"))))
       (if (= (at r 0) 0)
         (if (reject-swaps root build dir cxx source (layout-swaps))
           (progn (print (cat "[OK] Oboe layout pins: " (str (len (layout-swaps))) " field swaps stop the C++ build")) t))

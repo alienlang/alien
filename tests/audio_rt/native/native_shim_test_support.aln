@@ -35,9 +35,10 @@
   ;; Sum of the failure counts in `counts`.
   (def total ((counts (list i64))) -> i64 (if (null counts) 0 (fx+ (car counts) (total (cdr counts)))))
 
-  ;; Strict C11 compile command for the shims, with the generated headers of `tmp`.
+  ;; Strict C11 compile command for the shims, with the generated headers of `tmp` and the generated AAudio header.
   (def c11-cmd ((cc str) (root str) (tmp str)) -> (list str)
-    (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)))
+    (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
+          (cat "-I" tmp "/android")))
 
   ;; The host's ELF reader under either of its names.
   (def find-readelf () -> (? str) !exec (or (find-tool "readelf") (find-tool "llvm-readelf")))

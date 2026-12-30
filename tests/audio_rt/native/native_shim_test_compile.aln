@@ -1,6 +1,6 @@
 (module native.native_shim_test_compile
   (export build-objects)
-  (import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags find-tool compile-aa-duplex-leaf))
+  (import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags find-tool compile-aa-duplex-leaf emit-aaudio-header))
   (import sh :as sh)
   (import audio_rt_pool_helpers :only (Job all-passed pool-by-label))
   (import bridges.leaf_suite_helpers :only (interposer-flags interposer-lib-cmd))
@@ -84,7 +84,7 @@
              (built (all-passed (pool-by-label "native_shim_test compile" jobs nil) jobs))
              (dup (compile-aa-duplex-leaf root tmp target
                     (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als") "adsp_aaudio_duplex_leaf_s")))
-        (and built (not (null dup)) (promote-inlines objcopy tmp rows)
+        (and built (not (null dup)) (emit-aaudio-header root tmp) (promote-inlines objcopy tmp rows)
              (audit-cb-s-obj (sh/path-join tmp "audio_test_cb_s.o")) (audit-headers clang root tmp)
              (build-interposer clang root tmp so)))
       (progn (fail "native shim header inlines: objcopy not found") nil)))

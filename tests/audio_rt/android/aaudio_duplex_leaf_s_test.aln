@@ -3,7 +3,7 @@
 ;;; From the repository root:
 ;;; build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/android/aaudio_duplex_leaf_s_test.aln --run main -O2
 
-(import audio_rt_host_helpers :only (compile-aa-duplex-leaf find-tool repo-root aa-duplex-allow))
+(import audio_rt_host_helpers :only (compile-aa-duplex-leaf emit-aaudio-header find-tool repo-root aa-duplex-allow))
 (import sh :as sh)
 (import audio_rt_pool_helpers :only (SubJob Out job pool-check Job pool-by-label result-of))
 (import str :as s)
@@ -353,9 +353,10 @@
 (def- check-layout ((root str) (dir str) (host str) (cc str) (leaf str) (have-readelf bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join dir "layout.c")) (obj (sh/path-join dir "layout-c.o"))
          (include-dir (sh/path-join root "ext/audio_rt/android"))
-         (flags (list "-iquote" include-dir "-I" dir)))
+         (flags (list "-iquote" include-dir "-I" dir "-I" (sh/path-join dir "android") "-I" (sh/path-join root "ext/audio_rt"))))
     (write-file src "#include \"adsp_aaudio_duplex.h\"\n#include <adsp_aaudio_duplex_layout.h>\n")
-    (and (command-ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--emit-struct-defs") host leaf (sh/path-join dir "layout.o")
+    (and (emit-aaudio-header root dir)
+         (command-ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--emit-struct-defs") host leaf (sh/path-join dir "layout.o")
                                   (list "--emit-header" (sh/path-join dir "adsp_aaudio_duplex_layout.h"))))
          (let ((compiled (compile-layout-object cc src obj flags)))
            (if have-readelf
