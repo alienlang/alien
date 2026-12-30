@@ -373,6 +373,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/db/storage/wal_no_database_test.aln`
 - `tests/db/storage/wal_perf_test.aln`
 - `tests/db/storage/wal_rights_test.aln`
+- `tests/db/vector/compact_save_rights_test.aln`
 - `tests/db/vector/vector_oob_test.aln`
 - `tests/db/vector/vector_test.aln`
 - `tests/db/vector/vector_w6_test.aln`
