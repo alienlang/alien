@@ -1617,7 +1617,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `check-lean-extraction.aln --files-file ...` whenever any `.lean`, `lib/`, `bench/verify/`, extractor, or
   certificate source changes; ready-to-copy base-controlled `pull_request_target` workflow template in
   [`tools/ci/pre-push-gate.yml`](../tools/ci/pre-push-gate.yml) pending maintainer `.github/workflows/`
-  activation). Stops [directories from growing past 50 files](agents/review.md) and validates staged
+  activation). Stops [directories from growing past 50 files](agents/review.md), asks the
+  [OS Git audit](../tools/scripts/pre_push/check-os-audit.aln) about each commit of a push to main (see below), and validates staged
   (`--staged`) or committed blobs and outgoing history for zero binary blobs,
   zero net non-`.aln` growth per frozen top-level tree (outside narrow exemptions), zero OSS leak patterns
   in files, commit messages and author, committer and encoding headers
@@ -1634,6 +1635,24 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `ALIEN_PRE_PUSH_VERIFY_LEAN=1` to also kernel-check affected Lean proofs locally when `lean` is
   installed).
   A standalone home path in a commit message is refused even when it is meant as a route, so reword it or write the whole URL with its scheme and host.
+  The OS Git audit refuses a commit, new to main, that holds work of one domain and a protected file. ASCII letters are compared
+  without case. Topics are not asked, the OS suites judge them in CI:
+  - **Refused together:** OS, HAL or AlienFS work and crypto files; Whole-Access work and frozen, crypto or AlienFS files;
+    AlienFS work and the compiler or the verification tools. Two commits in one push may do both.
+  - **Merges:** work on one side and a protected file that the merge itself changes or settles.
+  - **Way out:** the line `OS-Audit-Exempt: one commit because REASON` among the trailers, at most 240 bytes of ASCII text with a
+    reason of three words or more, beside `Reviewed-By:` lines of three designated families and without
+    `Provider-Block-Fallback:`. It does not lift the third rule or any other check. The gate prints each commit that it lets
+    pass, without the reason, and the HAL, AlienFS and Whole-Access suites read it too.
+  - **Not work:** the D2 manifest, and its pin in `tests/run_alienfs_hw_storage_test.aln` when that is all that
+    an ordinary commit changes there. A merge that settles two such updates of one compiler file has to be a rebase.
+  - **Not seen by gate and suites:** A protected file that Git itself merges cleanly, whatever else the merge does, can carry an
+    edit that the other side made to the same file under its old, unprotected name. The gate does not see that. None of the 1,682
+    merges of main up to December 2026 did it.
+    The gate rebuilds a merge with Git's ordinary text merge and does not read .gitattributes: a protected file that such a rule
+    made somebody settle by hand passes when the result is byte for byte what the text merge gives.
+  - **Not seen by the gate:** the crypto and AlienFS parts of `Makefile`, `run_verify.aln` and `docs/os.md`, the closure audit, and
+    what only the AlienNet or the Boot suite refuses. These two suites do not read the trailer either.
   The `Reviewed-By:` check takes the highest [review tier](agents/review.md) of all paths in a commit (3, 2 or 1 distinct families):
   - **Tier 1 burn-down list:** [`tools/scripts/pre_push/tier1_burndown_allowlist.txt`](../tools/scripts/pre_push/tier1_burndown_allowlist.txt) is the only list of the leaf files that one review can land, by exact path. It is Tier 3 itself and is read from `--trusted-ref`, so a new wave first lands one Tier 3 commit that adds its paths. The [review protocol](agents/review.md) has the rules.
   - **Tier 3 paths outside `lib/` and `src/` (any letter case):** `tests/crypto*`, `tests/security*`, `tests/ci/` and every `ext/` path that contains `crypt` or `security`.

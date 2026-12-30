@@ -1,135 +1,152 @@
 ;;; The OS Git audit: which paths belong to the OS, to crypto and to AlienFS, which are frozen, and which commits of a history mix them.
-;;; The OS modularity suites use it. Their fixtures are in tests/os/os_git_audit.aln.
+;;; The OS modularity suites use it, and so does the push gate through tools/scripts/pre_push/check-os-audit.aln. The fixtures are in
+;;; tests/os/os_git_audit.aln, and tests/os/os_path_owners.aln lists the clauses of the ownership rules a second time.
 (module devtools.os_git_audit
-  (export crypto-owned-path-p whole-owned-path-p whole-crypto-domain-p audit-git git-input audit-base audit-diff audit-history audit-dirty audit-paths audit-any audit-filter audit-path-set unique-paths status-paths audit-row-paths with-prepared-units prepared-git gated-paths ancestor-domains audit-units scan-branch verdict alienfs-owned-path-p frozen-path-p zero-edit-path-p parse-log prepare-merge)
+  (export audit-git git-input audit-base audit-diff audit-history history-of audit-dirty audit-paths audit-any audit-filter
+     audit-path-set unique-paths status-paths audit-row-paths with-prepared-units prepared-git parse-log prepare-merge shallow-grafts
+     gated-paths ancestor-domains audit-units audit-question question-hits works-p protected-p waived-in scan-branch verdict
+     crypto-owned-path-p whole-owned-path-p whole-crypto-domain-p hal-owned-path-p alienfs-owned-path-p alienfs-work
+     alienfs-freeze-path-p frozen-path-p zero-edit-path-p)
 
   (import sh :as sh)
   (import str :as s)
 
+  ;; Paths are compared without regard to ASCII case: on macOS and Windows lib/Crypto_x.aln is the file lib/crypto_x.aln.
+  (def- low ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+  (def- meets ((p str) (i i64) (x str) (j i64)) -> bool
+    (or (fx= j (len x)) (and (fx< (fx+ i j) (len p)) (fx= (low (byte p (fx+ i j))) (low (byte x j))) (meets p i x (fx+ j 1)))))
+  (def- starts ((p str) (x str)) -> bool (meets p 0 x 0))
+  (def- ends ((p str) (x str)) -> bool (let ((i (fx- (len p) (len x)))) (and (fx>= i 0) (meets p i x 0))))
+  (def- same ((p str) (x str)) -> bool (and (fx= (len p) (len x)) (meets p 0 x 0)))
+  (def- holds ((p str) (x str)) -> bool (holds-from p x 0))
+  (def- holds-from ((p str) (x str) (i i64)) -> bool
+    (and (fx<= (fx+ i (len x)) (len p)) (or (meets p i x 0) (holds-from p x (fx+ i 1)))))
+  (def- among ((p str) (xs (list str))) -> bool (and (pairp xs) (or (same p (car xs)) (among p (cdr xs)))))
+
   ;; Crypto ownership used by the OS modularity gates.
   (def crypto-owned-path-p ((p str)) -> bool
-    (or (s/starts-with p "lib/crypto")
-        (s/starts-with p "lib/acr_tls")
-        (s/starts-with p "lib/acr_quic")
-        (s/starts-with p "lib/x509")
-        (s/starts-with p "lib/pki_mods/")
-        (s/starts-with p "lib/secret_mods/")
-        (s/starts-with p "lib/checked_mods/x509")
-        (s/starts-with p "lib/checked_mods/quic")
-        (s/starts-with p "lib/checked_mods/cose")
-        (s/starts-with p "lib/checked_mods/jwt")
-        (s/starts-with p "lib/checked_mods/ssh")
-        (and (s/starts-with p "lib/")
-             (or (s/contains p "crypto") (s/contains p "tls"))
-             (not (s/starts-with p "lib/os/")))
-        (s/starts-with p "lib/age")
-        (s/starts-with p "lib/argon2")
-        (s/starts-with p "lib/asn1")
-        (equal p "lib/bcrypt.aln")
-        (equal p "lib/bech32.aln")
-        (s/starts-with p "lib/ct")
-        (s/starts-with p "lib/tls")
-        (s/starts-with p "lib/quic")
-        (s/starts-with p "lib/net/tls")
-        (s/starts-with p "lib/net/quic")
-        (s/starts-with p "lib/net/noise")
-        (s/starts-with p "lib/browser/webauthn")
-        (s/starts-with p "tools/crypto/")
-        (s/starts-with p "tools/ir_verify/xa_irv_ct")
-        (equal p "src/air/rt/xa_air_rt_w1_data_aead.aln")
-        (equal p "src/air/rt/xa_air_rt_w1_data_blake2b.aln")
-        (equal p "src/air/rt/xa_air_rt_w1_data_hmac.aln")
-        (equal p "src/air/rt/xa_air_rt_w1_data_modexp.aln")
-        (equal p "src/air/rt/xa_air_rt_w1_data_sha1.aln")
-        (equal p "src/air/rt/xa_air_rt_w1_data_siv.aln")
-        (equal p "src/air/rt/xa_air_rt_w1_data_zc_crypto.aln")
-        (equal p "src/comp/xa_comp_aead_a64.aln")
-        (equal p "src/comp/xa_comp_aead_simd_x64.aln")
-        (equal p "src/comp/xa_comp_modexp_x64.aln")
-        (equal p "src/xa_comp_aead_x64.aln")
-        (s/starts-with p "tools/alienkey")
-        (s/starts-with p "lib/aes_")
-        (s/starts-with p "lib/blake2")
-        (s/starts-with p "lib/blake3")
-        (s/starts-with p "lib/chacha20")
-        (s/starts-with p "lib/cose")
-        (s/starts-with p "lib/ed25519")
-        (s/starts-with p "lib/ghash")
-        (s/starts-with p "lib/hkdf")
-        (s/starts-with p "lib/hmac")
-        (s/starts-with p "lib/jwt")
-        (s/starts-with p "lib/mlkem")
-        (s/starts-with p "lib/mldsa")
-        (s/starts-with p "lib/p256")
-        (s/starts-with p "lib/poly1305")
-        (s/starts-with p "lib/sha1")
-        (s/starts-with p "lib/sha256")
-        (s/starts-with p "lib/sha3")
-        (s/starts-with p "lib/sha512")
-        (s/starts-with p "lib/slhdsa")
-        (s/starts-with p "lib/x25519")
-        (s/starts-with p "bench/verify/tls13_checked/")
-        (s/starts-with p "bench/verify/quic_checked/")
-        (s/starts-with p "bench/verify/ssh_checked/")
-        (s/starts-with p "bench/verify/x509_checked/")
-        (s/starts-with p "bench/verify/cose_checked/")
-        (s/starts-with p "bench/verify/asn1_checked/")
-        (s/starts-with p "bench/verify/pem_checked/")
-        (s/starts-with p "bench/verify/jwt_checked/")
-        (s/starts-with p "lib/noise")
-        (s/starts-with p "lib/pem")
-        (s/starts-with p "lib/ssh")
-        (s/starts-with p "lib/webauth")
-        (equal p "lib/db/acr_mtls.aln")
-        (equal p "lib/web/tls_split.aln")
-        (equal p "lib/web/tls_trust.aln")
-        (equal p "lib/acr_grpc_tls.aln")
-        (equal p "lib/acr_http_tls_buf.aln")
-        (s/starts-with p "bench/verify/crypto/")
-        (equal p "bench/verify/acr/QuicH2Safety.lean")
-        (s/starts-with p "bench/verify/acr/AcrQuic")
-        (s/starts-with p "bench/crypto/")
-        (s/starts-with p "bench/crypto_proto/")
-        (s/starts-with p "bench/x509/")
-        (s/starts-with p "bench/hmac_")
-        (s/starts-with p "bench/web/bench_w2_tls")
-        (equal p "bench/acr/proto_bench/bench_quic_h3.aln")
-        (equal p "bench/db/results_mtls_pool_w12.json")
-        (equal p "tests/node_auth_mac.aln")
-        (equal p "tests/node_auth_check.sh")
-        (equal p "tests/act_auth_check.aln")
-        (equal p "tests/act_harness_common.aln")
-        (equal p "tests/rt3_tls_check.aln")
-        (equal p "tests/web/tls_perf_test.aln")
-        (equal p "tests/db/w12_dist_rejoin_mtls_test.aln")
-        (s/starts-with p "tests/crypto")
-        (s/starts-with p "tests/x509")
-        (s/starts-with p "tests/regress/hmac_rfc4231")
-        (equal p "tests/acr/t33_acr_otp_ets_wss.aln")
-        (s/starts-with p "tests/webauth")
-        (s/starts-with p "tests/age")
-        (s/starts-with p "tests/argon2")
-        (s/starts-with p "tests/asn1")
-        (s/starts-with p "tests/bech32")
-        (s/starts-with p "tests/noise")
-        (s/starts-with p "tests/pem")
-        (s/starts-with p "tests/pqc_")
-        (and (s/starts-with p "tests/acr/")
-             (or (s/contains p "aead") (s/contains p "quic") (s/contains p "tls")
-                 (s/contains p "x509") (s/contains p "crypto")))
-        (and (s/starts-with p "tests/")
-             (or (s/contains p "crypto") (s/contains p "x509") (s/contains p "tls")
-                 (s/contains p "curve") (s/contains p "ed25519") (s/contains p "p256")
-                 (s/contains p "mlkem") (s/contains p "mldsa") (s/contains p "webauth"))
-             (not (s/contains p "alienfs"))
-             (not (s/contains p "os.fs"))
-             (not (s/starts-with p "tests/run_os_"))
-             (not (s/starts-with p "tests/fixtures/os_"))
-             (not (s/starts-with p "tests/os/")))
-        (s/starts-with p "docs/assets/bench/crypto/")
-        (s/starts-with p "docs/designs/crypto/")
-        (s/starts-with p "docs/crypto")
-        (equal p "examples/crypto_ct_verified.aln")))
+    (or (starts p "lib/crypto")
+        (starts p "lib/acr_tls")
+        (starts p "lib/acr_quic")
+        (starts p "lib/x509")
+        (starts p "lib/pki_mods/")
+        (starts p "lib/secret_mods/")
+        (starts p "lib/checked_mods/x509")
+        (starts p "lib/checked_mods/quic")
+        (starts p "lib/checked_mods/cose")
+        (starts p "lib/checked_mods/jwt")
+        (starts p "lib/checked_mods/ssh")
+        (and (starts p "lib/")
+             (or (holds p "crypto") (holds p "tls"))
+             (not (starts p "lib/os/")))
+        (starts p "lib/age")
+        (starts p "lib/argon2")
+        (starts p "lib/asn1")
+        (same p "lib/bcrypt.aln")
+        (same p "lib/bech32.aln")
+        (starts p "lib/ct")
+        (starts p "lib/tls")
+        (starts p "lib/quic")
+        (starts p "lib/net/tls")
+        (starts p "lib/net/quic")
+        (starts p "lib/net/noise")
+        (starts p "lib/browser/webauthn")
+        (starts p "tools/crypto/")
+        (starts p "tools/ir_verify/xa_irv_ct")
+        (same p "src/air/rt/xa_air_rt_w1_data_aead.aln")
+        (same p "src/air/rt/xa_air_rt_w1_data_blake2b.aln")
+        (same p "src/air/rt/xa_air_rt_w1_data_hmac.aln")
+        (same p "src/air/rt/xa_air_rt_w1_data_modexp.aln")
+        (same p "src/air/rt/xa_air_rt_w1_data_sha1.aln")
+        (same p "src/air/rt/xa_air_rt_w1_data_siv.aln")
+        (same p "src/air/rt/xa_air_rt_w1_data_zc_crypto.aln")
+        (same p "src/comp/xa_comp_aead_a64.aln")
+        (same p "src/comp/xa_comp_aead_simd_x64.aln")
+        (same p "src/comp/xa_comp_modexp_x64.aln")
+        (same p "src/xa_comp_aead_x64.aln")
+        (starts p "tools/alienkey")
+        (starts p "lib/aes_")
+        (starts p "lib/blake2")
+        (starts p "lib/blake3")
+        (starts p "lib/chacha20")
+        (starts p "lib/cose")
+        (starts p "lib/ed25519")
+        (starts p "lib/ghash")
+        (starts p "lib/hkdf")
+        (starts p "lib/hmac")
+        (starts p "lib/jwt")
+        (starts p "lib/mlkem")
+        (starts p "lib/mldsa")
+        (starts p "lib/p256")
+        (starts p "lib/poly1305")
+        (starts p "lib/sha1")
+        (starts p "lib/sha256")
+        (starts p "lib/sha3")
+        (starts p "lib/sha512")
+        (starts p "lib/slhdsa")
+        (starts p "lib/x25519")
+        (starts p "bench/verify/tls13_checked/")
+        (starts p "bench/verify/quic_checked/")
+        (starts p "bench/verify/ssh_checked/")
+        (starts p "bench/verify/x509_checked/")
+        (starts p "bench/verify/cose_checked/")
+        (starts p "bench/verify/asn1_checked/")
+        (starts p "bench/verify/pem_checked/")
+        (starts p "bench/verify/jwt_checked/")
+        (starts p "lib/noise")
+        (starts p "lib/pem")
+        (starts p "lib/ssh")
+        (starts p "lib/webauth")
+        (same p "lib/db/acr_mtls.aln")
+        (same p "lib/web/tls_split.aln")
+        (same p "lib/web/tls_trust.aln")
+        (same p "lib/acr_grpc_tls.aln")
+        (same p "lib/acr_http_tls_buf.aln")
+        (starts p "bench/verify/crypto/")
+        (same p "bench/verify/acr/QuicH2Safety.lean")
+        (starts p "bench/verify/acr/AcrQuic")
+        (starts p "bench/crypto/")
+        (starts p "bench/crypto_proto/")
+        (starts p "bench/x509/")
+        (starts p "bench/hmac_")
+        (starts p "bench/web/bench_w2_tls")
+        (same p "bench/acr/proto_bench/bench_quic_h3.aln")
+        (same p "bench/db/results_mtls_pool_w12.json")
+        (same p "tests/node_auth_mac.aln")
+        (same p "tests/node_auth_check.sh")
+        (same p "tests/act_auth_check.aln")
+        (same p "tests/act_harness_common.aln")
+        (same p "tests/rt3_tls_check.aln")
+        (same p "tests/web/tls_perf_test.aln")
+        (same p "tests/db/w12_dist_rejoin_mtls_test.aln")
+        (starts p "tests/crypto")
+        (starts p "tests/x509")
+        (starts p "tests/regress/hmac_rfc4231")
+        (same p "tests/acr/t33_acr_otp_ets_wss.aln")
+        (starts p "tests/webauth")
+        (starts p "tests/age")
+        (starts p "tests/argon2")
+        (starts p "tests/asn1")
+        (starts p "tests/bech32")
+        (starts p "tests/noise")
+        (starts p "tests/pem")
+        (starts p "tests/pqc_")
+        (and (starts p "tests/acr/")
+             (or (holds p "aead") (holds p "quic") (holds p "tls")
+                 (holds p "x509") (holds p "crypto")))
+        (and (starts p "tests/")
+             (or (holds p "crypto") (holds p "x509") (holds p "tls")
+                 (holds p "curve") (holds p "ed25519") (holds p "p256")
+                 (holds p "mlkem") (holds p "mldsa") (holds p "webauth"))
+             (not (holds p "alienfs"))
+             (not (holds p "os.fs"))
+             (not (starts p "tests/run_os_"))
+             (not (starts p "tests/fixtures/os_"))
+             (not (starts p "tests/os/")))
+        (starts p "docs/assets/bench/crypto/")
+        (starts p "docs/designs/crypto/")
+        (starts p "docs/crypto")
+        (same p "examples/crypto_ct_verified.aln")))
 
   ;; Keep matching paths in their original order.
   (def audit-filter ((pred (fn (str) bool)) (paths (list str)) (acc (list str))) -> (list str)
@@ -172,7 +189,7 @@
            (or (fx> major 2) (and (fx= major 2) (fx>= minor 43))))))
 
   ;; Read the repository's shallow graft IDs and their absolute file path.
-  (def- shallow-grafts ((git str) (root str)) -> (vec any) !exec
+  (def shallow-grafts ((git str) (root str)) -> (vec any) !exec
     (let ((r (audit-git git root (list "rev-parse" "--is-shallow-repository"))))
       (cond
         ((not (fx= (at r 0) 0)) (vec "git could not determine shallow repository status" "" (map)))
@@ -230,16 +247,18 @@
         (t (vec "" (unique-paths (status-paths (audit-paths (at stat 1)) nil)))))))
 
   ;; Repository-local overrides can be inherited from hooks and rebase --exec.
-  ;; Always select the repository through -C, including for read-only queries.
+  ;; Always select the repository through -C, including for read-only queries. Neither info/grafts nor a replacement object of this
+  ;; clone may show another history than the one that is pushed.
   (def- git-command ((git str) (root str) (args (list str)) (env (list str)) (input str)) -> (vec any) !exec
     (sh/exec-cmd
       (append (list "/usr/bin/env"
                    "-u" "GIT_DIR" "-u" "GIT_WORK_TREE" "-u" "GIT_INDEX_FILE" "-u" "GIT_COMMON_DIR"
                    "-u" "GIT_OBJECT_DIRECTORY" "-u" "GIT_ALTERNATE_OBJECT_DIRECTORIES" "-u" "GIT_PREFIX"
                    "-u" "GIT_CONFIG" "-u" "GIT_CONFIG_PARAMETERS" "-u" "GIT_CONFIG_COUNT" "-u" "GIT_IMPLICIT_WORK_TREE"
-                   "-u" "GIT_GRAFT_FILE" "-u" "GIT_NO_REPLACE_OBJECTS" "-u" "GIT_REPLACE_REF_BASE" "-u" "GIT_SHALLOW_FILE"
+                   "-u" "GIT_REPLACE_REF_BASE" "-u" "GIT_SHALLOW_FILE"
                    "-u" "GIT_NAMESPACE" "-u" "GIT_QUARANTINE_PATH" "-u" "GIT_CONFIG_GLOBAL" "-u" "GIT_CONFIG_SYSTEM"
                    "-u" "GIT_ATTR_SOURCE" "-u" "GIT_TEMPLATE_DIR"
+                   "GIT_GRAFT_FILE=/dev/null" "GIT_NO_REPLACE_OBJECTS=1"
                    "GIT_CONFIG_GLOBAL=/dev/null" "GIT_CONFIG_SYSTEM=/dev/null" "GIT_CONFIG_NOSYSTEM=1" "GIT_ATTR_NOSYSTEM=1")
               env (list git "--no-optional-locks" "--no-replace-objects" "-C" root
                         "-c" "core.attributesFile=/dev/null") args)
@@ -330,10 +349,12 @@
           (t (log-units (s/split-char raw 0) "" nil nil nil))))
 
   ;; Batch ordinary paths and all commit parent lists in one Git process.
-  (def audit-history ((git str) (root str) (base str)) -> (vec any) !exec
-    (let ((r (audit-git git root (list "log" "--topo-order" "--format=%x00%H %P" "--raw" "--no-abbrev" "--no-renames"
-                                     "--no-diff-merges" "--no-color" "--no-ext-diff" "--no-textconv"
-                                     "--root" "-r" "-z" (cat base "..HEAD") "--"))))
+  (def audit-history ((git str) (root str) (base str)) -> (vec any) !exec (history-of git root (list (cat base "..HEAD"))))
+  ;; The same for the commits that revs name, such as a head and ^base.
+  (def history-of ((git str) (root str) (revs (list str))) -> (vec any) !exec
+    (let ((r (audit-git git root (append (list "log" "--encoding=UTF-8" "--no-show-signature" "--topo-order" "--format=%x00%H %P" "--raw"
+                                     "--no-abbrev" "--no-renames" "--no-diff-merges" "--no-color" "--no-ext-diff" "--no-textconv"
+                                     "--root" "-r" "-z") (append revs (list "--"))))))
       (if (fx= (at r 0) 0) (parse-log (at r 1))
         (vec (cat "git log failed: " (at r 2)) nil))))
 
@@ -362,12 +383,13 @@
         (let ((a (side-context ctx left bases t nil)) (b (side-context ctx right bases t nil)))
           (vec (cat (at a 0) (at b 0)) (append (at a 1) (at b 1)) (list (vec left bases (at a 1)) (vec right bases (at b 1))))))))
 
-  ;; A shallow parent pair needs visible best bases before reconstruction.
+  ;; In a shallow repository the parents need a visible merge base, and no commit between it and them may stand at the border. The base
+  ;; itself may: what lies before it cannot hold another best base.
   (def- shallow-merge-error ((ctx (list str)) (left str) (right str) (grafts (map str bool))) -> str !exec
     (if (fx= (len grafts) 0) ""
-      (let* ((r (prepared-git ctx (list "merge-base" "--all" left right)))
-             (bases (s/split-lines (s/trim (at r 1)))))
-        (if (or (not (fx= (at r 0) 0)) (audit-any (lambda (p) (has grafts p)) bases))
+      (let* ((r (prepared-git ctx (list "merge-base" "--all" left right))) (bases (s/split-lines (s/trim (at r 1))))
+             (between (if (fx= (at r 0) 0) (prepared-git ctx (append (list "rev-list" left right "--not") bases)) r)))
+        (if (or (not (fx= (at between 0) 0)) (audit-any (lambda (p) (has grafts p)) (s/split-lines (s/trim (at between 1)))))
           "merge parents lack a complete merge base in shallow repository; fetch full history"
           ""))))
 
@@ -411,7 +433,8 @@
           (merge-context ctx (cdr pairs) (append (at r 1) paths) (append (at r 2) comparisons))))))
 
   ;; Unit fields: label, raw rows, automatic tree (empty for ordinary units),
-  ;; clean authored paths, conflict paths, parent work paths, parent comparisons, parents.
+  ;; clean authored paths, conflict paths, parent work paths, parent comparisons, parents, and
+  ;; whether an ordinary commit changes only the D2 pin in the AlienFS storage test (see alienfs-work), never true for a merge.
   (def prepare-merge ((ctx (list str)) (sha str) (parents (list str)) (grafts (map str bool))) -> (vec any) !exec
     (let ((auto (automatic-tree ctx (car parents) (cdr parents) nil nil (pairp (cddr parents)) grafts)))
       (if (not (equal (at auto 0) "")) (vec (at auto 0) nil)
@@ -425,14 +448,14 @@
           (cond
             ((not (fx= (at delta 0) 0)) (vec (cat "git merge tree diff failed: " (at delta 2)) nil))
             ((not (equal (at context 0) "")) (vec (at context 0) nil))
-            (t (vec "" (vec sha nil tree clean conflicts (at context 1) (at context 2) parents))))))))
+            (t (vec "" (vec sha nil tree clean conflicts (at context 1) (at context 2) parents nil))))))))
 
   ;; Translate raw history into comparable units, failing closed on a merge reconstruction error.
   (def- prepare-units ((ctx (list str)) (history (list any)) (grafts (map str bool)) (acc (list any))) -> (vec any) !exec
     (if (null history) (vec "" (reverse acc))
       (let* ((u (car history)) (sha (at u 0)) (parents (at u 1)) (rows (at u 2))
              (r (if (pairp (cdr parents)) (prepare-merge ctx sha parents grafts)
-                  (vec "" (vec sha rows "" (audit-row-paths rows nil) nil nil nil parents)))))
+                  (vec "" (let ((paths (audit-row-paths rows nil))) (vec sha rows "" paths nil nil nil parents (and (has-pins-p paths) (pin-commit-p ctx sha))))))))
         (if (equal (at r 0) "") (prepare-units ctx (cdr history) grafts (cons (at r 1) acc))
           (vec (cat (at r 0) " (" sha ")") nil)))))
 
@@ -480,15 +503,12 @@
   (def scan-branch ((git str) (root str) (ref str)) -> (vec any) (!io !fs-ro !exec !try)
     (let* ((base (audit-base git root ref))
            (history (if (equal (at base 0) "") (audit-history git root (at base 2)) base))
-           (dirty (if (equal (at history 0) "") (audit-dirty git root) history)))
-      (if (not (equal (at dirty 0) ""))
-        (vec (at dirty 0) nil nil (if (fx> (len base) 3) (at base 3) ""))
+           (dirty (if (equal (at history 0) "") (audit-dirty git root) history))
+           (waived (if (equal (at dirty 0) "") (waived-in git root (at base 2)) dirty)))
+      (if (not (equal (at waived 0) ""))
+        (vec (at waived 0) nil nil (if (fx> (len base) 3) (at base 3) ""))
         (with-prepared-units git root (at history 1)
-          (lambda (r ctx) (vec (at r 0) (at r 1) (at dirty 1)))))))
-
-  ;; Own edits and work since a merge's parent bases both activate its local policy.
-  (def unit-domain-p ((u (vec any)) (owned (fn (str) bool))) -> bool
-    (or (audit-any owned (at u 3)) (audit-any owned (at u 4)) (audit-any owned (at u 5))))
+          (lambda (r ctx) (vec (at r 0) (at r 1) (at dirty 1) "" (at waived 1)))))))
 
   ;; Parents outside base..HEAD contribute no range evidence. Parent-side diffs
   ;; can still activate a merge locally when a side is already in the selected base.
@@ -510,51 +530,97 @@
           ((and ancestor (not (equal (at u 2) ""))) (at u 3))
           (t nil)))
 
-  ;; Report at most one line per label and one occurrence of each path in that line.
-  (def- report-hits ((label str) (paths (list str)) (kind str) (quiet bool)
-                     (hits (map str bool))) -> (map str bool) !io
-    (let ((unique (unique-paths paths)))
-      (if (and (not quiet) (pairp unique))
-        (print-err (cat "[" kind "] " label ": " (string-join unique ", "))) nil)
-      (audit-path-set unique hits)))
+  ;; (label . protected paths) of each unit that has work of the domain and protected paths. A waived unit has no hits, but its work
+  ;; counts for the merges after it. works tells whether a list of paths, with the pin of its unit, has work of the domain.
+  (def- hits-loop ((units (list any)) (works (fn ((list str) bool) bool)) (protected (fn (str) bool)) (domains (map str bool))
+                   (waived (map str bool)) (acc (list (pair str (list str))))) -> (list (pair str (list str)))
+    (if (null units) (reverse acc)
+      (let* ((u (car units)) (local (or (own-work-p u works) (funcall works (at u 5) (at u 8)))) (ancestor (get-or domains (at u 0) nil))
+             (paths (if (has waived (at u 0)) nil (audit-filter protected (gated-paths u local ancestor) nil))))
+        (hits-loop (cdr units) works protected domains waived (if (null paths) acc (cons (cons (at u 0) paths) acc))))))
+  (def- own-work-p ((u (vec any)) (works (fn ((list str) bool) bool))) -> bool (or (funcall works (at u 3) (at u 8)) (funcall works (at u 4) (at u 8))))
+  (def- hits-of ((units (list any)) (works (fn ((list str) bool) bool)) (protected (fn (str) bool)) (waived (map str bool))) -> (list (pair str (list str)))
+    (hits-loop units works protected (ancestor-domains (reverse units) (lambda (u) u) (lambda (u) (own-work-p u works)) (map)) waived nil))
 
-  ;; Apply ownership once per history unit, using ancestry only for merge deltas.
-  (def- audit-units-loop ((units (list any)) (owned (fn (str) bool)) (protected (fn (str) bool))
-                          (domains (map str bool)) (kind str) (quiet bool) (hits (map str bool))) -> (map str bool) !io
-    (if (null units) hits
-      (let* ((u (car units))
-             (paths (gated-paths u (unit-domain-p u owned) (get-or domains (at u 0) nil))))
-        (audit-units-loop (cdr units) owned protected domains kind quiet
-          (report-hits (at u 0) (audit-filter protected paths nil) kind quiet hits)))))
+  ;; Print a line for each hit unless quiet, and return their paths.
+  (def- report-hits ((xs (list (pair str (list str)))) (kind str) (quiet bool) (hits (map str bool))) -> (map str bool) !io
+    (if (null xs) hits
+      (progn
+        (if quiet nil (print-err (cat "[" kind "] " (car (car xs)) ": " (string-join (cdr (car xs)) ", "))))
+        (report-hits (cdr xs) kind quiet (audit-path-set (cdr (car xs)) hits)))))
 
   ;; Audit protected paths in domain units and apply the gate's unconditional
   ;; dirty-path policy when the working tree has no domain edit.
-  (def audit-units ((units (list any)) (dirty (list str)) (owned (fn (str) bool)) (protected (fn (str) bool))
+  (def audit-units ((units (list any)) (dirty (list str)) (works (fn ((list str) bool) bool)) (protected (fn (str) bool)) (waived (map str bool))
                     (kind str) (quiet bool) (always-dirty-pred (fn (str) bool))) -> (map str bool) !io
-    (let* ((dirty-domain (audit-any owned dirty))
-           (domains (ancestor-domains (reverse units) (lambda (u) u)
-                      (lambda (u) (or (audit-any owned (at u 3)) (audit-any owned (at u 4)))) (map)))
-           (d (audit-filter (lambda (p) (and (or dirty-domain (funcall always-dirty-pred p)) (funcall protected p))) dirty nil)))
-      (audit-units-loop units owned protected domains kind quiet (report-hits "working tree" d kind quiet (map)))))
+    (let* ((dirty-domain (funcall works dirty nil))
+           (d (unique-paths (audit-filter (lambda (p) (and (or dirty-domain (funcall always-dirty-pred p)) (funcall protected p))) dirty nil)))
+           (hits (hits-of units works protected waived)))
+      (report-hits (if (null d) hits (cons (cons "working tree" d) hits)) kind quiet (map))))
+
+  ;; The questions of the audit, for the OS suites and for the push gate (tools/scripts/pre_push/check-os-audit.aln). A question
+  ;; asks for commits with work of one domain that change protected paths too. A protected file that Git itself merges cleanly, whatever
+  ;; else the merge does, can carry an edit that the other side made to the same file under its old, unprotected name. The gate does not
+  ;; see that. The gate rebuilds a merge with Git's ordinary text merge and does not read .gitattributes: a protected file that such a
+  ;; rule made somebody settle by hand passes when the result is byte for byte what the text merge gives. The questions:
+  ;;   os-crypto, hal-crypto, alienfs-crypto: OS, HAL or AlienFS work beside crypto files. crypto is all three at once.
+  ;;   alienfs-freeze: AlienFS work beside the compiler and the verification tools
+  ;;   whole-edit: Whole-Access work beside frozen, crypto or AlienFS paths
+  (def works-p ((q sym) (paths (list str)) (pin bool)) -> bool
+    (case q
+      (os-crypto (audit-any whole-crypto-domain-p paths))
+      (hal-crypto (audit-any hal-owned-path-p paths))
+      (crypto (or (works-p 'os-crypto paths pin) (works-p 'hal-crypto paths pin) (works-p 'alienfs-crypto paths pin)))
+      (whole-edit (audit-any whole-owned-path-p paths))
+      (else (pairp (alienfs-work paths pin)))))
+  (def protected-p ((q sym) (p str)) -> bool
+    (case q (whole-edit (zero-edit-path-p p)) (alienfs-freeze (alienfs-freeze-path-p p)) (else (crypto-owned-path-p p))))
+  (def- kind-of ((q sym)) -> str (case q (whole-edit "ZERO_EDIT_HITS") (alienfs-freeze "FREEZE_HITS") (else "CRYPTO_HITS")))
+
+  (def question-hits ((q sym) (units (list any)) (waived (map str bool))) -> (list (pair str (list str)))
+    (hits-of units (lambda (ps pin) (works-p q ps pin)) (lambda (p) (protected-p q p)) waived))
+  (def audit-question ((q sym) (units (list any)) (dirty (list str)) (waived (map str bool)) (quiet bool) (always-dirty-pred (fn (str) bool))) -> (map str bool) !io
+    (audit-units units dirty (lambda (ps pin) (works-p q ps pin)) (lambda (p) (protected-p q p)) waived (kind-of q) quiet always-dirty-pred))
+
+  ;; #(error waived): the commits of base..HEAD in the repository root whose trailer `OS-Audit-Exempt:` counts. The push gate's own
+  ;; script tells, so gate and suites cannot disagree. It lies in the checkout where this program runs.
+  (def waived-in ((git str) (root str) (base str)) -> (vec any) !exec
+    (let ((g (audit-git git root (list "log" "--format=%H" "-i" "--grep=os-audit-exempt" (cat base "..HEAD") "--"))))
+      (cond ((not (fx= (at g 0) 0)) (vec "git could not search the commit messages" (map)))
+            ((equal (at g 1) "") (vec "" (map)))
+            (t (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tools/scripts" "tools/scripts/pre_push/check-os-audit.aln" "--waived" root base) "")))
+                 (if (fx= (at r 0) 0) (vec "" (waived-lines (s/split-lines (at r 1)) (map)))
+                   (vec (cat "check-os-audit.aln --waived failed: " (s/trim (at r 2))) (map))))))))
+  (def- waived-lines ((ls (list str)) (m (map str bool))) -> (map str bool)
+    (cond ((null ls) m) ((s/starts-with (car ls) "WAIVED ") (waived-lines (cdr ls) (put m (sub (car ls) 7 (len (car ls))) t))) (t (waived-lines (cdr ls) m))))
 
   ;; Implementation, proof statements and composition tests activate Whole-Access.
   ;; Driver changes participate in the same composition policy as implementation changes.
   (def whole-owned-path-p ((p str)) -> bool
-    (or (s/starts-with p "lib/os/whole_") (equal p "tools/os_whole_audit.aln")
-        (s/starts-with p "tests/os/capstone/run_os_capstone_")
-        (and (s/starts-with p "tests/os/run_os_whole_") (s/ends-with p "_test.aln"))
-        (equal p "tests/run_os_whole_kernel_test.aln")
-        (s/starts-with p "bench/verify/os/OsWholeSystem") (equal p "bench/verify/os/AlienOsWholeSystemCert.lean")
-        (s/starts-with p "bench/verify/whole_v4/")
-        (not (null (member p (list "examples/alien_os/embedded/embedded_min.aln"
+    (or (starts p "lib/os/whole_") (same p "tools/os_whole_audit.aln")
+        (starts p "tests/os/capstone/run_os_capstone_")
+        (and (starts p "tests/os/run_os_whole_") (ends p "_test.aln"))
+        (same p "tests/run_os_whole_kernel_test.aln")
+        (starts p "bench/verify/os/OsWholeSystem") (same p "bench/verify/os/AlienOsWholeSystemCert.lean")
+        (starts p "bench/verify/whole_v4/")
+        (among p (list "examples/alien_os/embedded/embedded_min.aln"
                                   "examples/alien_os/embedded/embedded_io.aln"
                                   "examples/alien_os/embedded/embedded_io_enc.aln"
-                                  "examples/alien_os/embedded/embedded_net_udp.aln"))))))
+                                  "examples/alien_os/embedded/embedded_net_udp.aln"))))
 
   ;; Every OS subsystem activates the crypto policy, along with composition drivers.
   (def whole-crypto-domain-p ((p str)) -> bool
     (or (whole-owned-path-p p)
-        (and (s/starts-with p "lib/os/") (not (crypto-owned-path-p p)))))
+        (and (starts p "lib/os/") (not (crypto-owned-path-p p)))))
+
+  ;; HAL work: its directories, its leaves in any OS topic folder, and the other modules and files of the HAL manifest, which
+  ;; tests/os/hal/run_os_hal_modularity_test.aln compares with this rule.
+  (def hal-owned-path-p ((p str)) -> bool
+    (and (not (crypto-owned-path-p p))
+         (or (starts p "examples/alien_os/hal/") (starts p "tests/os/hal/") (same p "examples/alien_os/web_hal_bridge.mjs")
+             (and (starts p "lib/os/") (starts (sh/basename p) "hal_"))
+             (among p (list "lib/os/dev.aln" "lib/os/dev_access.aln" "lib/os/dev_cert.aln" "lib/os/dev_profiles.aln" "lib/os/power.aln"
+                            "lib/os/power_xn.aln" "lib/os/rng.aln" "lib/os/time.aln" "lib/os/time_auth.aln")))))
 
   ;; Name the actual audit outcome for fixture assertions.
   (def verdict ((r (vec any))) -> str
@@ -565,42 +631,69 @@
 
   ;; True iff repository-relative path `p` falls under an AlienFS/Proven-Access path pattern (Tracks afs-1..5).
   (def alienfs-owned-path-p ((p str)) -> bool
-    (or (s/starts-with p "lib/os/fs_")
-        (equal p "lib/os/sys.aln")
-        (s/starts-with p "lib/os/access")
-        (s/starts-with p "bench/verify/os/OsAccess")
-        (equal p "bench/verify/os/AlienOsAccessCert.lean")
-        (s/starts-with p "examples/alien_os/embedded/")
-        (equal p "examples/alien_os/fs_wasm.aln")
-        (equal p "examples/alien_os/smp_net_x64/server_fs.aln")
-        (equal p "examples/alien_os/unified_x64/desktop_fs.aln")
-        (equal p "examples/alien_os/web_fs_persist.mjs")
-        (s/starts-with p "bench/alien_os/alienfs_")
-        (equal p "docs/designs/os/alien-fs-proven-access-design.md")
-        (s/starts-with p "tests/run_os_fs_")
-        (s/starts-with p "tests/run_alienfs")
-        (s/starts-with p "tests/run_os_access")
-        (s/starts-with p "tests/os/fs/")
-        (equal p "examples/alien_os/desktop/desktop_wasm.aln")
-        (s/starts-with p "bench/verify/os/OsFs")
-        (s/starts-with p "bench/verify/os/typed_extract/OsFs")
-        (s/starts-with p "bench/verify/os/flash_journal_")))
+    (or (starts p "lib/os/fs_")
+        (same p "lib/os/sys.aln")
+        (starts p "lib/os/access")
+        (starts p "bench/verify/os/OsAccess")
+        (same p "bench/verify/os/AlienOsAccessCert.lean")
+        (starts p "examples/alien_os/embedded/")
+        (same p "examples/alien_os/fs_wasm.aln")
+        (same p "examples/alien_os/smp_net_x64/server_fs.aln")
+        (same p "examples/alien_os/unified_x64/desktop_fs.aln")
+        (same p "examples/alien_os/web_fs_persist.mjs")
+        (starts p "bench/alien_os/alienfs_")
+        (same p "docs/designs/os/alien-fs-proven-access-design.md")
+        (starts p "tests/run_os_fs_")
+        (starts p "tests/run_alienfs")
+        (starts p "tests/run_os_access")
+        (starts p "tests/os/fs/")
+        (same p "examples/alien_os/desktop/desktop_wasm.aln")
+        (starts p "bench/verify/os/OsFs")
+        (starts p "bench/verify/os/typed_extract/OsFs")
+        (starts p "bench/verify/os/flash_journal_")))
+
+  ;; AlienFS freezes compiler and verification tooling separately from crypto ownership.
+  (def alienfs-freeze-path-p ((p str)) -> bool
+    (or (starts p "src/") (starts p "tools/ir_verify/") (same p "tools/xa_ir_verify.aln") (starts p "tools/eval/")
+        (same p "tools/common/xa_scope_scan.aln") (starts p "tools/lean/") (starts p "tools/verify/") (same p "bench/verify/AlienPrelude.lean")))
+
+  ;; The AlienFS work among the paths of one unit. Who changes a file that the D2 manifest pins has to bring the manifest and its
+  ;; pin in the AlienFS storage test along, in the same commit (check-os-d2.aln). So the manifest is no work, and beside it neither
+  ;; is the test when only its pin changes, which pin tells. A merge gets no such pin: its sides can hold real work on the test.
+  (def- d2-manifest () -> str "bench/verify/os/flash_journal_d2_manifest.json")
+  (def- d2-test () -> str "tests/run_alienfs_hw_storage_test.aln")
+  (def- has-pins-p ((paths (list str))) -> bool (and (not (null (member (d2-manifest) paths))) (not (null (member (d2-test) paths)))))
+  (def alienfs-work ((paths (list str)) (pin bool)) -> (list str)
+    (let ((d2 (audit-any (lambda (p) (same p (d2-manifest))) paths)))
+      (audit-filter (lambda (p) (and (alienfs-owned-path-p p) (not (and d2 (or (same p (d2-manifest)) (and pin (same p (d2-test)))))))) paths nil)))
+  ;; True when the pin is all that the ordinary commit sha changes in the storage test.
+  (def- pin-commit-p ((ctx (list str)) (sha str)) -> bool !exec
+    (let ((r (prepared-git ctx (list "diff-tree" "--root" "--no-commit-id" "-p" "-U1" "--no-renames" "--no-ext-diff" "--no-textconv" "--no-color" sha "--" (d2-test)))))
+      (and (fx= (at r 0) 0) (pin-diff-p (at r 1)))))
+  ;; The text of a diff with one line of context whose only hunk replaces the hash below the declaration of the pin, in a file of the
+  ;; same mode.
+  (def- pin-diff-p ((d str)) -> bool
+    (let* ((at0 (string-find d "\n@@ " 0)) (ls (if (fx< at0 0) nil (s/split-char (sub d (fx+ at0 1) (len d)) 10))))
+      (and (fx>= (length ls) 4) (fx< (string-find d "\nold mode " 0) 0) (equal (nth 1 ls) " (def- D2-MANIFEST-PINNED-SHA256 () -> str") (hash-line-p (nth 2 ls) "-  \"") (hash-line-p (nth 3 ls) "+  \"")
+           (not (audit-any (lambda (l) (or (s/starts-with l "-") (s/starts-with l "+") (s/starts-with l "@@"))) (cddr (cddr ls)))))))
+  (def- hash-line-p ((l str) (start str)) -> bool
+    (and (s/starts-with l start) (fx= (len l) 70) (s/ends-with l "\")") (hex-p (sub l 4 68) 0)))
 
   ;; Frozen Section 2.2 paths are protected even without a dirty Whole-Access path.
   ;; Crypto and the fs_ prefix are covered by their respective ownership predicates.
   (def frozen-path-p ((p str)) -> bool
-    (or (s/starts-with p "src/") (s/starts-with p ".github/workflows/")
-        (s/starts-with p "lib/os/access")
-        (s/starts-with p "lib/os/net_wl_") (s/starts-with p "lib/os/vault_") (s/starts-with p "bench/verify/vault/")
-        (pairp (member p (list "lib/os/net_mods/net_access.aln" "lib/os/ui_access.aln" "lib/os/dev_access.aln" "lib/os/boot_mods/boot_access.aln"
+    (or (starts p "src/") (starts p ".github/workflows/")
+        (starts p "lib/os/access")
+        (starts p "lib/os/net_wl_") (starts p "lib/os/vault_") (starts p "bench/verify/vault/")
+        (among p (list "lib/os/net_mods/net_access.aln" "lib/os/ui_access.aln" "lib/os/dev_access.aln" "lib/os/boot_mods/boot_access.aln"
                           "lib/os/net_proto_mods/net_ipv6_access.aln" "lib/os/net_proto_mods/net_tcp_srv_access.aln" "lib/os/ui_v2_sm.aln"
-                          "lib/os/sys.aln")))
-        (s/starts-with p "examples/alien_os/embedded/")
-        (and (s/starts-with p "bench/verify/os/")
-             (not (pairp (member p (list "bench/verify/os/OsWholeSystemExtracted.lean" "bench/verify/os/OsWholeSystemSafety.lean"
+                          "lib/os/sys.aln"))
+        (starts p "examples/alien_os/embedded/")
+        (and (starts p "bench/verify/os/")
+             (not (among p (list "bench/verify/os/OsWholeSystemExtracted.lean" "bench/verify/os/OsWholeSystemSafety.lean"
                                     "bench/verify/os/OsWholeSystemObligations.lean"
-                                    "bench/verify/os/AlienOsWholeSystemCert.lean")))))))
+                                    "bench/verify/os/AlienOsWholeSystemCert.lean"))))))
 
   ;; Paths that no commit with a Whole-Access path may change: the frozen and crypto-owned ones, and the AlienFS ones outside tests/os/.
   (def zero-edit-path-p ((p str)) -> bool
-    (or (frozen-path-p p) (crypto-owned-path-p p) (and (alienfs-owned-path-p p) (not (s/starts-with p "tests/os/"))))))
+    (or (frozen-path-p p) (crypto-owned-path-p p) (and (alienfs-owned-path-p p) (not (starts p "tests/os/"))))))

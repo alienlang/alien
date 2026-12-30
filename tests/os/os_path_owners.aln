@@ -1,7 +1,8 @@
 ;;; tests/os/os_path_owners.aln -- What the ownership rules of the OS Git audit have to say, written down apart from the rules
 ;;; A path that changes its owner by accident takes itself out of the audit, and no test of single paths sees that. So this list
 ;;; names every clause of the rules in lib/devtools/os_git_audit.aln, and tests/run_os_whole_kernel_test.aln compares both. Who
-;;; changes a rule on purpose changes this list in the same commit. "^x" is a path that starts with x, "=x" is the path x.
+;;; changes a rule on purpose changes this list in the same commit. "^x" is a path that starts with x, "=x" is the path x, both in
+;;; any letters.
 (module os_path_owners
   (export rule-problem)
 
@@ -10,31 +11,31 @@
         "^lib/crypto" "^lib/acr_tls" "^lib/acr_quic" "^lib/x509" "^lib/pki_mods/" "^lib/secret_mods/"
         "^lib/checked_mods/x509" "^lib/checked_mods/quic" "^lib/checked_mods/cose" "^lib/checked_mods/jwt"
         "^lib/checked_mods/ssh"
-        (and (s/starts-with p "lib/") (or (s/contains p "crypto") (s/contains p "tls")) (not (s/starts-with p "lib/os/")))
-        "^lib/age" "^lib/argon2" "^lib/asn1" "=lib/bcrypt.aln" "=lib/bech32.aln" "^lib/ct" "^lib/tls" "^lib/quic"
-        "^lib/net/tls" "^lib/net/quic" "^lib/net/noise" "^lib/browser/webauthn" "^tools/crypto/"
-        "^tools/ir_verify/xa_irv_ct" "=src/air/rt/xa_air_rt_w1_data_aead.aln"
-        "=src/air/rt/xa_air_rt_w1_data_blake2b.aln" "=src/air/rt/xa_air_rt_w1_data_hmac.aln"
-        "=src/air/rt/xa_air_rt_w1_data_modexp.aln" "=src/air/rt/xa_air_rt_w1_data_sha1.aln"
-        "=src/air/rt/xa_air_rt_w1_data_siv.aln" "=src/air/rt/xa_air_rt_w1_data_zc_crypto.aln"
-        "=src/comp/xa_comp_aead_a64.aln" "=src/comp/xa_comp_aead_simd_x64.aln" "=src/comp/xa_comp_modexp_x64.aln"
-        "=src/xa_comp_aead_x64.aln" "^tools/alienkey" "^lib/aes_" "^lib/blake2" "^lib/blake3" "^lib/chacha20"
-        "^lib/cose" "^lib/ed25519" "^lib/ghash" "^lib/hkdf" "^lib/hmac" "^lib/jwt" "^lib/mlkem" "^lib/mldsa"
-        "^lib/p256" "^lib/poly1305" "^lib/sha1" "^lib/sha256" "^lib/sha3" "^lib/sha512" "^lib/slhdsa" "^lib/x25519"
-        "^bench/verify/tls13_checked/" "^bench/verify/quic_checked/" "^bench/verify/ssh_checked/"
-        "^bench/verify/x509_checked/" "^bench/verify/cose_checked/" "^bench/verify/asn1_checked/"
-        "^bench/verify/pem_checked/" "^bench/verify/jwt_checked/" "^lib/noise" "^lib/pem" "^lib/ssh" "^lib/webauth"
-        "=lib/db/acr_mtls.aln" "=lib/web/tls_split.aln" "=lib/web/tls_trust.aln" "=lib/acr_grpc_tls.aln"
-        "=lib/acr_http_tls_buf.aln" "^bench/verify/crypto/" "=bench/verify/acr/QuicH2Safety.lean"
-        "^bench/verify/acr/AcrQuic" "^bench/crypto/" "^bench/crypto_proto/" "^bench/x509/" "^bench/hmac_"
-        "^bench/web/bench_w2_tls" "=bench/acr/proto_bench/bench_quic_h3.aln" "=bench/db/results_mtls_pool_w12.json"
-        "=tests/node_auth_mac.aln" "=tests/node_auth_check.sh" "=tests/act_auth_check.aln"
-        "=tests/act_harness_common.aln" "=tests/rt3_tls_check.aln" "=tests/web/tls_perf_test.aln"
-        "=tests/db/w12_dist_rejoin_mtls_test.aln" "^tests/crypto" "^tests/x509" "^tests/regress/hmac_rfc4231"
-        "=tests/acr/t33_acr_otp_ets_wss.aln" "^tests/webauth" "^tests/age" "^tests/argon2" "^tests/asn1"
-        "^tests/bech32" "^tests/noise" "^tests/pem" "^tests/pqc_"
-        (and (s/starts-with p "tests/acr/") (or (s/contains p "aead") (s/contains p "quic") (s/contains p "tls") (s/contains p "x509") (s/contains p "crypto")))
-        (and (s/starts-with p "tests/") (or (s/contains p "crypto") (s/contains p "x509") (s/contains p "tls") (s/contains p "curve") (s/contains p "ed25519") (s/contains p "p256") (s/contains p "mlkem") (s/contains p "mldsa") (s/contains p "webauth")) (not (s/contains p "alienfs")) (not (s/contains p "os.fs")) (not (s/starts-with p "tests/run_os_")) (not (s/starts-with p "tests/fixtures/os_")) (not (s/starts-with p "tests/os/")))
+        (and (starts p "lib/") (or (holds p "crypto") (holds p "tls")) (not (starts p "lib/os/"))) "^lib/age"
+        "^lib/argon2" "^lib/asn1" "=lib/bcrypt.aln" "=lib/bech32.aln" "^lib/ct" "^lib/tls" "^lib/quic" "^lib/net/tls"
+        "^lib/net/quic" "^lib/net/noise" "^lib/browser/webauthn" "^tools/crypto/" "^tools/ir_verify/xa_irv_ct"
+        "=src/air/rt/xa_air_rt_w1_data_aead.aln" "=src/air/rt/xa_air_rt_w1_data_blake2b.aln"
+        "=src/air/rt/xa_air_rt_w1_data_hmac.aln" "=src/air/rt/xa_air_rt_w1_data_modexp.aln"
+        "=src/air/rt/xa_air_rt_w1_data_sha1.aln" "=src/air/rt/xa_air_rt_w1_data_siv.aln"
+        "=src/air/rt/xa_air_rt_w1_data_zc_crypto.aln" "=src/comp/xa_comp_aead_a64.aln"
+        "=src/comp/xa_comp_aead_simd_x64.aln" "=src/comp/xa_comp_modexp_x64.aln" "=src/xa_comp_aead_x64.aln"
+        "^tools/alienkey" "^lib/aes_" "^lib/blake2" "^lib/blake3" "^lib/chacha20" "^lib/cose" "^lib/ed25519"
+        "^lib/ghash" "^lib/hkdf" "^lib/hmac" "^lib/jwt" "^lib/mlkem" "^lib/mldsa" "^lib/p256" "^lib/poly1305"
+        "^lib/sha1" "^lib/sha256" "^lib/sha3" "^lib/sha512" "^lib/slhdsa" "^lib/x25519" "^bench/verify/tls13_checked/"
+        "^bench/verify/quic_checked/" "^bench/verify/ssh_checked/" "^bench/verify/x509_checked/"
+        "^bench/verify/cose_checked/" "^bench/verify/asn1_checked/" "^bench/verify/pem_checked/"
+        "^bench/verify/jwt_checked/" "^lib/noise" "^lib/pem" "^lib/ssh" "^lib/webauth" "=lib/db/acr_mtls.aln"
+        "=lib/web/tls_split.aln" "=lib/web/tls_trust.aln" "=lib/acr_grpc_tls.aln" "=lib/acr_http_tls_buf.aln"
+        "^bench/verify/crypto/" "=bench/verify/acr/QuicH2Safety.lean" "^bench/verify/acr/AcrQuic" "^bench/crypto/"
+        "^bench/crypto_proto/" "^bench/x509/" "^bench/hmac_" "^bench/web/bench_w2_tls"
+        "=bench/acr/proto_bench/bench_quic_h3.aln" "=bench/db/results_mtls_pool_w12.json" "=tests/node_auth_mac.aln"
+        "=tests/node_auth_check.sh" "=tests/act_auth_check.aln" "=tests/act_harness_common.aln"
+        "=tests/rt3_tls_check.aln" "=tests/web/tls_perf_test.aln" "=tests/db/w12_dist_rejoin_mtls_test.aln"
+        "^tests/crypto" "^tests/x509" "^tests/regress/hmac_rfc4231" "=tests/acr/t33_acr_otp_ets_wss.aln"
+        "^tests/webauth" "^tests/age" "^tests/argon2" "^tests/asn1" "^tests/bech32" "^tests/noise" "^tests/pem"
+        "^tests/pqc_"
+        (and (starts p "tests/acr/") (or (holds p "aead") (holds p "quic") (holds p "tls") (holds p "x509") (holds p "crypto")))
+        (and (starts p "tests/") (or (holds p "crypto") (holds p "x509") (holds p "tls") (holds p "curve") (holds p "ed25519") (holds p "p256") (holds p "mlkem") (holds p "mldsa") (holds p "webauth")) (not (holds p "alienfs")) (not (holds p "os.fs")) (not (starts p "tests/run_os_")) (not (starts p "tests/fixtures/os_")) (not (starts p "tests/os/")))
         "^docs/assets/bench/crypto/" "^docs/designs/crypto/" "^docs/crypto" "=examples/crypto_ct_verified.aln")
       (alienfs-owned-path-p
         "^lib/os/fs_" "=lib/os/sys.aln" "^lib/os/access" "^bench/verify/os/OsAccess"
@@ -46,25 +47,29 @@
         "^bench/verify/os/typed_extract/OsFs" "^bench/verify/os/flash_journal_")
       (frozen-path-p
         "^src/" "^.github/workflows/" "^lib/os/access" "^lib/os/net_wl_" "^lib/os/vault_" "^bench/verify/vault/"
-        (pairp (member p (list "lib/os/net_mods/net_access.aln" "lib/os/ui_access.aln" "lib/os/dev_access.aln" "lib/os/boot_mods/boot_access.aln" "lib/os/net_proto_mods/net_ipv6_access.aln" "lib/os/net_proto_mods/net_tcp_srv_access.aln" "lib/os/ui_v2_sm.aln" "lib/os/sys.aln")))
+        (among p (list "lib/os/net_mods/net_access.aln" "lib/os/ui_access.aln" "lib/os/dev_access.aln" "lib/os/boot_mods/boot_access.aln" "lib/os/net_proto_mods/net_ipv6_access.aln" "lib/os/net_proto_mods/net_tcp_srv_access.aln" "lib/os/ui_v2_sm.aln" "lib/os/sys.aln"))
         "^examples/alien_os/embedded/"
-        (and (s/starts-with p "bench/verify/os/") (not (pairp (member p (list "bench/verify/os/OsWholeSystemExtracted.lean" "bench/verify/os/OsWholeSystemSafety.lean" "bench/verify/os/OsWholeSystemObligations.lean" "bench/verify/os/AlienOsWholeSystemCert.lean"))))))
+        (and (starts p "bench/verify/os/") (not (among p (list "bench/verify/os/OsWholeSystemExtracted.lean" "bench/verify/os/OsWholeSystemSafety.lean" "bench/verify/os/OsWholeSystemObligations.lean" "bench/verify/os/AlienOsWholeSystemCert.lean")))))
       (whole-owned-path-p
         "^lib/os/whole_" "=tools/os_whole_audit.aln" "^tests/os/capstone/run_os_capstone_"
-        (and (s/starts-with p "tests/os/run_os_whole_") (s/ends-with p "_test.aln"))
-        "=tests/run_os_whole_kernel_test.aln" "^bench/verify/os/OsWholeSystem"
-        "=bench/verify/os/AlienOsWholeSystemCert.lean" "^bench/verify/whole_v4/"
-        (not (null (member p (list "examples/alien_os/embedded/embedded_min.aln" "examples/alien_os/embedded/embedded_io.aln" "examples/alien_os/embedded/embedded_io_enc.aln" "examples/alien_os/embedded/embedded_net_udp.aln")))))
+        (and (starts p "tests/os/run_os_whole_") (ends p "_test.aln")) "=tests/run_os_whole_kernel_test.aln"
+        "^bench/verify/os/OsWholeSystem" "=bench/verify/os/AlienOsWholeSystemCert.lean" "^bench/verify/whole_v4/"
+        (among p (list "examples/alien_os/embedded/embedded_min.aln" "examples/alien_os/embedded/embedded_io.aln" "examples/alien_os/embedded/embedded_io_enc.aln" "examples/alien_os/embedded/embedded_net_udp.aln")))
       (whole-crypto-domain-p
-        (whole-owned-path-p p) (and (s/starts-with p "lib/os/") (not (crypto-owned-path-p p))))
+        (whole-owned-path-p p) (and (starts p "lib/os/") (not (crypto-owned-path-p p))))
+      (alienfs-freeze-path-p
+        "^src/" "^tools/ir_verify/" "=tools/xa_ir_verify.aln" "^tools/eval/" "=tools/common/xa_scope_scan.aln" "^tools/lean/"
+        "^tools/verify/" "=bench/verify/AlienPrelude.lean")
+      (hal-owned-path-p
+        (and (not (crypto-owned-path-p p)) (or (starts p "examples/alien_os/hal/") (starts p "tests/os/hal/") (same p "examples/alien_os/web_hal_bridge.mjs") (and (starts p "lib/os/") (starts (sh/basename p) "hal_")) (among p (list "lib/os/dev.aln" "lib/os/dev_access.aln" "lib/os/dev_cert.aln" "lib/os/dev_profiles.aln" "lib/os/power.aln" "lib/os/power_xn.aln" "lib/os/rng.aln" "lib/os/time.aln" "lib/os/time_auth.aln")))))
       (zero-edit-path-p
-        (frozen-path-p p) (crypto-owned-path-p p) (and (alienfs-owned-path-p p) (not (s/starts-with p "tests/os/"))))))
+        (frozen-path-p p) (crypto-owned-path-p p) (and (alienfs-owned-path-p p) (not (starts p "tests/os/"))))))
 
-  ;; The clauses of a rule body in the form of the list. Nested `or` forms count as one.
+  ;; The clauses of a rule body in the form of the list, those of nested `or` forms included.
   (def- clauses ((e any)) -> (list any)
     (cond ((and (pairp e) (eq (car e) 'or)) (clauses-of (cdr e)))
-          ((and (pairp e) (fx= (length e) 3) (stringp (nth 2 e)) (eq (nth 1 e) 'p) (eq (car e) 's/starts-with)) (list (cat "^" (nth 2 e))))
-          ((and (pairp e) (fx= (length e) 3) (stringp (nth 2 e)) (eq (nth 1 e) 'p) (eq (car e) 'equal)) (list (cat "=" (nth 2 e))))
+          ((and (pairp e) (fx= (length e) 3) (stringp (nth 2 e)) (eq (nth 1 e) 'p) (eq (car e) 'starts)) (list (cat "^" (nth 2 e))))
+          ((and (pairp e) (fx= (length e) 3) (stringp (nth 2 e)) (eq (nth 1 e) 'p) (eq (car e) 'same)) (list (cat "=" (nth 2 e))))
           (t (list e))))
   (def- clauses-of ((es (list any))) -> (list any)
     (if (null es) nil (append (clauses (car es)) (clauses-of (cdr es)))))
@@ -77,8 +82,19 @@
           (t (body-of (cdr forms) name))))
   (def- sub-list ((xs (list any)) (n i64)) -> (list any) (if (fx= n 0) nil (cons (car xs) (sub-list (cdr xs) (fx- n 1)))))
 
+  ;; The first name that the module defines twice, or a form that may define something out of sight, else "". The compiler takes the
+  ;; last definition of a name and body-of the first, so a second one would go unseen, of a rule or of a word like `starts`.
+  (def- twice-in ((forms (list any)) (seen (map sym bool))) -> str
+    (if (null forms) ""
+      (let* ((f (car forms)) (head (if (pairp f) (car f) nil)) (x (if (and (pairp f) (pairp (cdr f))) (nth 1 f) nil)) (name (if (pairp x) (car x) x)))
+        (cond ((or (eq head 'import) (eq head 'export)) (twice-in (cdr forms) seen))
+              ((not (and (or (eq head 'def) (eq head 'def-)) (symbolp name))) (cat "the module has a form that is no plain definition: " (str head)))
+              ((has seen name) (cat (str name) " is defined more than once"))
+              (t (twice-in (cdr forms) (put seen name t)))))))
+
   (def- first-extra ((xs (list any)) (ys (list any))) -> str
     (cond ((null xs) "") ((null (member (car xs) ys)) (format-sexp (car xs))) (t (first-extra (cdr xs) ys))))
+  ;; A clause that is gone or new is named. One that stands twice or in another place is only reported.
   (def- row-problem ((row (list any)) (forms (list any))) -> str
     (let* ((name (car row)) (want (cdr row)) (have (clauses (body-of forms name)))
            (new (first-extra have want)) (gone (first-extra want have)))
@@ -92,5 +108,6 @@
   ;; "" when the rules in the source text of lib/devtools/os_git_audit.aln are the listed ones, else the first difference.
   (def rule-problem ((src str)) -> str !try
     (let ((r (xa-try (lambda () (parse-lisp src)))))
-      (if (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))) (rows-problem (expected) (cddr (car (at r 1))))
-        "the source of the rules cannot be read"))))
+      (if (and (eq (at r 0) 'ok) (pairp (at r 1)) (null (cdr (at r 1))) (pairp (car (at r 1))) (eq (car (car (at r 1))) 'module))
+        (let* ((forms (cddr (car (at r 1)))) (e (twice-in forms (map)))) (if (equal e "") (rows-problem (expected) forms) e))
+        "the source of the rules is not one module that can be read"))))

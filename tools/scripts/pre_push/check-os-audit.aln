@@ -1,0 +1,140 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/pre_push/check-os-audit.aln -- The OS Git audit for the commits of a push, and the trailer that lets one pass
+;;; The OS suites compare a branch with main, so in CI they see nothing of a commit that was pushed to main. check_pre_push.aln
+;;; therefore runs this script from the trusted ref for each push to main and each reviewed range. It asks the questions of
+;;; lib/devtools/os_git_audit.aln about every commit that main does not have yet (ASCII letters are compared without case):
+;;;   CRYPTO_HITS     OS, HAL or AlienFS work beside crypto files
+;;;   ZERO_EDIT_HITS  Whole-Access work beside frozen, crypto or AlienFS paths
+;;;   FREEZE_HITS     AlienFS work beside the compiler and the verification tools
+;;; Two commits in one push may do these things one after the other. A commit that cannot be two, such as a move of many files, can
+;;; carry the line `OS-Audit-Exempt: one commit because REASON`, with a REASON in at least three words. It takes the first two kinds of
+;;; hits away, and only when `Reviewed-By:` lines of the same commit name three designated families, without Provider-Block-Fallback.
+;;; A merge is judged as in the OS suites. A protected file that Git itself merges cleanly, whatever else the merge does, can carry an
+;;; edit that the other side made to the same file under its old, unprotected name. The gate does not see that. None of the 1,682 merges
+;;; of main up to December 2026 did it. The gate rebuilds a merge with Git's ordinary text merge and does not read .gitattributes: a
+;;; protected file that such a rule made somebody settle by hand passes when the result is byte for byte what the text merge gives.
+;;; Not seen here either: the crypto and AlienFS parts of Makefile, run_verify.aln and docs/os.md, and the closure audit, which the OS
+;;; suites look at, and the rules of the AlienNet and the Boot suite.
+;;; Usage: check-os-audit.aln --commits REV...       from the repository root, for example HEAD ^origin/main
+;;;        check-os-audit.aln --waived REPO BASE    prints `WAIVED SHA` for the trailers of BASE..HEAD that count
+
+(import devtools.os_git_audit :as ga)
+(import perf_guard_tradeoff :as pgt)
+(import sh :as sh)
+(import str :as s)
+
+(def- form () -> str "OS-Audit-Exempt: one commit because ")
+(def- most-bytes () -> i64 240)
+
+;; True when Git or a careless reader could take the line l for the trailer key, which is in lower case.
+(def- key-line-p ((l str) (key str)) -> bool
+  (let ((c (string-find l ":" 0))) (and (fx> c 0) (equal (pgt/lower-ascii (s/trim (sub l 0 c))) key))))
+(def- key-lines ((ls (list str)) (key str)) -> (list str)
+  (cond ((null ls) nil) ((key-line-p (car ls) key) (cons (car ls) (key-lines (cdr ls) key))) (t (key-lines (cdr ls) key))))
+;; The line behind l, or "".
+(def- line-after ((ls (list str)) (l str)) -> str
+  (cond ((or (null ls) (null (cdr ls))) "") ((equal (car ls) l) (cadr ls)) (t (line-after (cdr ls) l))))
+
+;; Number of words. A word starts with a letter and has no digit, so the name of a task is none.
+(def- word-count ((ws (list str)) (n i64)) -> i64 (if (null ws) n (word-count (cdr ws) (if (word-p (car ws) 0) (fx+ n 1) n))))
+(def- word-p ((x str) (i i64)) -> bool
+  (if (fx= i (len x)) (fx> i 0)
+    (let ((c (byte x i))) (and (if (fx= i 0) (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))) (not (and (fx>= c 48) (fx<= c 57)))) (word-p x (fx+ i 1))))))
+;; True when x holds only printable ASCII.
+(def- plain-p ((x str) (i i64)) -> bool (or (fx= i (len x)) (and (fx>= (byte x i) 32) (fx< (byte x i) 127) (plain-p x (fx+ i 1)))))
+
+;; What is wrong with the trailer of a commit, or "" when it counts. msg is the raw message and footer what Git reads as trailers.
+(def- waiver-err ((msg str) (footer (list str))) -> str
+  (let* ((ls (s/split-char msg 10)) (xs (key-lines ls "os-audit-exempt")) (x (if (pairp xs) (car xs) "")) (n (len (form)))
+         (after (line-after ls x)) (rev (pgt/eval-commit-reviews (pgt/validated-trailer-lines msg footer))))
+    (cond
+      ((not (fx= (length xs) 1)) "must be there exactly once")
+      ((not (s/starts-with x (form))) (cat "must read `" (form) "REASON`"))
+      ((not (plain-p x 0)) "has a byte that is not plain ASCII text")
+      ((fx> (len x) (most-bytes)) (cat "has more than " (str (most-bytes)) " bytes"))
+      ((and (fx> (len after) 0) (fx<= (byte after 0) 32)) "is followed by a line that starts with white space")
+      ((null (member x footer)) "does not stand in the last paragraph with the other trailers")
+      ((fx< (word-count (s/split-char (sub x n (len x)) 32) 0) 3) "needs a reason of at least three words, names of tasks and numbers not counted")
+      ((pairp (key-lines ls "provider-block-fallback")) "does not count beside Provider-Block-Fallback")
+      ((not (at rev 0)) "needs Reviewed-By lines that are valid and passed")
+      ((fx< (pgt/family-mask-count (at rev 3)) 3)
+       (cat "needs Reviewed-By lines of three designated families, but has " (str (pgt/family-mask-count (at rev 3)))))
+      (t ""))))
+
+;; #(error waivers): (sha error) for each commit of revs whose message names the trailer.
+(def- waivers ((git str) (repo str) (revs (list str))) -> (vec any) !exec
+  (let ((r (ga/audit-git git repo (append (list "log" "-z" "--encoding=UTF-8" "--no-show-signature" "--format=%H%n%B") (append revs (list "--"))))))
+    (if (fx= (at r 0) 0) (waivers-in git (ga/audit-paths (at r 1)) nil) (vec "git cannot read the commit messages" nil))))
+(def- waivers-in ((git str) (recs (list str)) (acc (list any))) -> (vec any) !exec
+  (if (null recs) (vec "" (reverse acc))
+    (let* ((rec (car recs)) (nl (string-find rec "\n" 0)) (msg (if (fx< nl 0) "" (sub rec (fx+ nl 1) (len rec)))))
+      (if (not (s/contains (pgt/lower-ascii msg) "os-audit-exempt")) (waivers-in git (cdr recs) acc)
+        (let ((f (ga/git-input git "/" (list "-c" "core.commentChar=#" "-c" "trailer.separators=:" "interpret-trailers" "--parse" "--no-divider") msg))
+              (xs (key-lines (s/split-char msg 10) "os-audit-exempt")))
+          (cond ((not (fx= (at f 0) 0)) (vec "git cannot parse the commit trailers" nil))
+                ((null xs) (waivers-in git (cdr recs) acc))
+                (t (waivers-in git (cdr recs)
+                     (cons (list (sub rec 0 nl) (waiver-err msg (s/split-char (at f 1) 10))) acc)))))))))
+
+;; The commits whose trailer counts.
+(def- counting ((ws (list any)) (m (map str bool))) -> (map str bool)
+  (if (null ws) m (counting (cdr ws) (if (equal (nth 1 (car ws)) "") (put m (nth 0 (car ws)) t) m))))
+(def- wrong ((ws (list any)) (errs (list str))) -> (list str)
+  (if (null ws) errs
+    (wrong (cdr ws) (if (equal (nth 1 (car ws)) "") errs (cons (cat "commit " (sub (nth 0 (car ws)) 0 12) ": OS-Audit-Exempt " (nth 1 (car ws))) errs)))))
+
+(def- first-paths ((xs (list str)) (n i64)) -> str
+  (cond ((null xs) "") ((fx= n 0) (cat " and " (str (length xs)) " more"))
+        (t (cat (if (fx= n 5) "" ", ") (car xs) (first-paths (cdr xs) (fx- n 1))))))
+
+;; errs and an error for each hit without a waiver. A waived one is printed, so that waivers can be counted, but never its reason:
+;; the text of a message may hold what another check refuses to repeat.
+(def- hit-errs ((hs (list (pair str (list str)))) (waived (map str bool)) (kind str) (what str) (way str) (errs (list str))) -> (list str) !io
+  (if (null hs) errs
+    (let* ((sha (car (car hs))) (paths (cdr (car hs))))
+      (if (has waived sha)
+        (progn (print (cat "[OS-AUDIT-EXEMPT] " (sub sha 0 12) " " kind "=" (str (length paths))))
+               (hit-errs (cdr hs) waived kind what way errs))
+        (hit-errs (cdr hs) waived kind what way
+          (cons (cat "commit " (sub sha 0 12) ": " kind ", " what ": " (first-paths paths 5) ". Make two commits of it, they can be in one push, or rebase a merge" way) errs))))))
+
+;; Why Git could not judge the merges. A partial clone lacks files that a merge needs, and this script asks no server for them.
+(def- judge-err ((git str) (why str)) -> str !exec
+  (if (fx= (at (ga/audit-git git "." (list "config" "--get-regexp" "^(extensions[.]partialclone|remote[.].*[.]promisor)$")) 0) 0)
+    (cat "this partial clone lacks files that a merge needs. Fetch them with `git fetch --refetch --no-filter` first")
+    why))
+
+(def- border-p ((units (list any)) (cut (map str bool))) -> bool (and (pairp units) (or (has cut (at (car units) 0)) (border-p (cdr units) cut))))
+
+;; The errors of the commits that revs name.
+(def- audit-errs ((git str) (revs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let* ((cut (ga/shallow-grafts git ".")) (h0 (if (equal (at cut 0) "") (ga/history-of git "." revs) cut))
+         ;; A shallow clone will do when none of the new commits stands at its border, where Git shows no parents.
+         (h (if (and (equal (at h0 0) "") (border-p (at h0 1) (at cut 2))) (vec "this shallow clone ends among the new commits. Fetch the full history with `git fetch --unshallow` first" nil) h0))
+         (w (if (equal (at h 0) "") (waivers git "." revs) h))
+         (r (if (equal (at w 0) "") (ga/with-prepared-units git "." (at h 1) (lambda (r ctx) (vec (at r 0) (at r 1)))) w)))
+    (if (not (equal (at r 0) "")) (list (cat "cannot judge this push: " (if (equal (at w 0) "") (judge-err git (at r 0)) (at r 0))))
+      (let* ((units (at r 1)) (waived (counting (at w 1) (map))) (or-else ". If that is impossible, `OS-Audit-Exempt: one commit because REASON` and three reviews let it pass"))
+        (->> (wrong (at w 1) nil)
+          (hit-errs (ga/question-hits 'crypto units (map)) waived "CRYPTO_HITS" "OS, HAL or AlienFS work beside crypto files" or-else)
+          (hit-errs (ga/question-hits 'whole-edit units (map)) waived "ZERO_EDIT_HITS" "Whole-Access work beside frozen paths" or-else)
+          (hit-errs (ga/question-hits 'alienfs-freeze units (map)) (map) "FREEZE_HITS" "AlienFS work beside the compiler" ""))))))
+
+(def- print-errs ((errs (list str))) -> i64 !io
+  (if (null errs) 1 (progn (print (cat "[FAIL] os-audit: " (car errs))) (print-errs (cdr errs)))))
+(def- print-waived ((ws (list any))) -> i64 !io
+  (if (null ws) 0
+    (progn (if (equal (nth 1 (car ws)) "") (print (cat "WAIVED " (nth 0 (car ws))))
+             (print-err (cat "[INFO] commit " (sub (nth 0 (car ws)) 0 12) ": OS-Audit-Exempt " (nth 1 (car ws)))))
+           (print-waived (cdr ws)))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((a (cdr (sys-argv))) (git (sh/which "git")))
+    (cond
+      ((null git) (print-errs (list "git not found")))
+      ((and (fx= (length a) 3) (equal (nth 0 a) "--waived"))
+       (let ((w (waivers git (nth 1 a) (list (cat (nth 2 a) "..HEAD"))))) (if (equal (at w 0) "") (print-waived (at w 1)) (progn (print-err (at w 0)) 1))))
+      ((and (fx> (length a) 1) (equal (car a) "--commits"))
+       (let ((errs (audit-errs git (cdr a))))
+         (if (null errs) (progn (print "[PASS] check-os-audit: no commit mixes OS work with protected files") 0) (print-errs (reverse errs)))))
+      (t (print-err "Usage: check-os-audit.aln --commits REV... | --waived REPO BASE") 2))))

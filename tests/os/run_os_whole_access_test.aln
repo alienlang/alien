@@ -204,9 +204,8 @@
   (let ((r (ga/scan-branch git root base)))
     (if (not (equal (at r 0) "")) (vec (at r 0) (map) (map) (if (fx> (len r) 3) (at r 3) ""))
       (vec ""
-           (ga/audit-units (at r 1) (at r 2) ga/whole-crypto-domain-p ga/crypto-owned-path-p
-                           "CRYPTO_HITS" quiet (lambda (p) nil))
-           (ga/audit-units (at r 1) (at r 2) ga/whole-owned-path-p (lambda (p) (has closure p))
+           (ga/audit-question 'os-crypto (at r 1) (at r 2) (at r 4) quiet (lambda (p) nil))
+           (ga/audit-units (at r 1) (at r 2) (lambda (ps _pin) (ga/audit-any ga/whole-owned-path-p ps)) (lambda (p) (has closure p)) (map)
                            "CLOSURE_HITS" quiet (lambda (p) t))))))
 
 ;; Check both ownership policies from the same history and dirty-tree snapshot.

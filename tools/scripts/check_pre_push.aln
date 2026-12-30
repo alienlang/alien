@@ -36,6 +36,7 @@
 ;;;      Moved .aln files with unchanged bytes skip the format check (tools/scripts/pre_push/pure-moves.aln), one per deleted file
 ;;;  10. OS flash D2 pins (tools/scripts/pre_push/check-os-d2.aln): a change that touches a file the D2 manifest pins, the manifest,
 ;;;      its runner or either design verifies the row set, every row, the normative design and the outer pin (merged result for --pr)
+;;;      The OS Git audit (tools/scripts/pre_push/check-os-audit.aln): no commit new to main mixes OS work with protected files
 ;;;  11. Doc links (tools/scripts/pre_push/check-doc-links.aln): no change may break a documentation link, and a change to
 ;;;      documentation needs every link to resolve (merged result for --pr). It checks the wiring of the tests too:
 ;;;      no push may add a finding of check-test-hygiene.aln
@@ -1434,7 +1435,7 @@
 ;; Runs a trusted helper of tools/scripts/pre_push/. A trusted ref from before the helper gives exit code -1, which neither blocks nor excuses anything.
 (def- run-pre-push-helper ((trusted-sha str) (name str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((p (cat "tools/scripts/pre_push/" name)) (st (br/git-tree-path-state trusted-sha p)))
-    (cond ((equal st "present") (run-trusted-script trusted-sha (if (equal name "check-doc-links.aln") (append (list "lib" "tools/scripts") (let ((r "tests/acr/acr_fixture_registry.aln")) (if (equal (br/git-tree-path-state trusted-sha r) "absent") nil (list r)))) (list "tools/scripts/pre_push")) p args))
+    (cond ((equal st "present") (run-trusted-script trusted-sha (cond ((equal name "check-doc-links.aln") (append (list "lib" "tools/scripts") (let ((r "tests/acr/acr_fixture_registry.aln")) (if (equal (br/git-tree-path-state trusted-sha r) "absent") nil (list r))))) ((equal name "check-os-audit.aln") (list "lib/devtools" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/pre_push")) (t (list "tools/scripts/pre_push"))) p args))
       ((equal st "absent") (print (cat "[PENDING] " name " is not on the trusted ref yet")) (vec -1 "" "")) (t (vec 1 "" (cat "git cannot inspect " p))))))
 ;; Doc links of the index, the head tree or the merged pull request, judged by the helper and checker of the trusted ref. Any problem fails a change that touches documentation; other changes fail only for problems that they cause or whose file they touch.
 (def- doc-links-check ((trusted-sha str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
@@ -1451,6 +1452,13 @@
 (def- check-os-d2 ((trusted-sha str) (args (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (let* ((r (run-pre-push-helper trusted-sha "check-os-d2.aln" args)) (out (s/trim (cat (at r 1) (at r 2)))))
     (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-os-d2: "))) errs (cons (cat "check-os-d2 failed:\n" out) errs))))
+(def- print-exempt ((ls (list str))) -> bool !io
+  (or (null ls) (progn (if (s/starts-with (car ls) "[OS-AUDIT-EXEMPT] ") (print (car ls)) nil) (print-exempt (cdr ls)))))
+;; The OS Git audit of the trusted ref for every commit that is new to it. Topics are not asked: the OS suites judge them in CI. It prints each commit that a trailer lets pass.
+(def- check-os-audit ((trusted-sha str) (revs (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((r (run-pre-push-helper trusted-sha "check-os-audit.aln" (cons "--commits" revs))) (out (s/trim (cat (at r 1) (at r 2)))))
+    (print-exempt (s/split-lines out))
+    (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-os-audit: "))) errs (cons (cat "check-os-audit failed:\n" out) errs))))
 ;; Removes every path of `gone` (a set) from `paths`, keeping their order.
 (def- drop-paths ((paths (list str)) (gone (map str bool)) (acc (list str))) -> (list str)
   (if (null paths) (reverse acc) (drop-paths (cdr paths) gone (if (has gone (car paths)) acc (cons (car paths) acc)))))
@@ -1634,7 +1642,7 @@
                        (e4d (wp/pin-check-gate (if pr base0 mb-sha) head-sha trusted-sha pr
                               (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha (if pr (cicov/merged-tree base0 head-sha) head-sha) pr del-paths all-paths e4b))))
                        (dens (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (coa/drop-hidden (at tr-d 1) hid)))))
-                       (e4c (check-os-d2 trusted-sha cmp (check-dir-density trusted-sha dens e4d)))
+                       (e4o (if (and skip-review (not force-3)) e4d (check-os-audit trusted-sha fresh e4d))) (e4c (check-os-d2 trusted-sha cmp (check-dir-density trusted-sha dens e4o)))
                        (errs (reverse (run-committed-tool-checks trusted-sha mb-sha bud-base head-sha check-paths del-paths all-paths blobs base-layout layout run-legacy-bud verify-lean require-ff cmp e4c))))
                   (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len all-paths)) " changed file(s), 0 violations"))

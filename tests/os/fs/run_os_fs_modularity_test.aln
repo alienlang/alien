@@ -1659,20 +1659,9 @@
            (ok2 (chk (not has-act) (cat abs " contains forbidden !actors annotation") ok1)))
       (check-files-no-actors (cdr paths) total ok2))))
 
-;; AlienFS freezes compiler and verification tooling separately from crypto ownership.
-(def- alienfs-compiler-freeze-path-p ((p str)) -> bool
-  (or (s/starts-with p "src/")
-      (s/starts-with p "tools/ir_verify/")
-      (equal p "tools/xa_ir_verify.aln")
-      (s/starts-with p "tools/eval/")
-      (equal p "tools/common/xa_scope_scan.aln")
-      (s/starts-with p "tools/lean/")
-      (s/starts-with p "tools/verify/")
-      (equal p "bench/verify/AlienPrelude.lean")))
-
 ;; Paths protected by the AlienFS audit, including its compiler freeze.
 (def- alienfs-protected-path-p ((p str)) -> bool
-  (or (ga/crypto-owned-path-p p) (alienfs-compiler-freeze-path-p p)))
+  (or (ga/protected-p 'alienfs-crypto p) (ga/protected-p 'alienfs-freeze p)))
 
 ;; Filter `paths` down to the non-empty ones matching ownership predicate `owned-p` (`ga/crypto-owned-path-p` or
 ;; `ga/alienfs-owned-path-p`).
@@ -2875,9 +2864,9 @@ R=1
                         (ga/crypto-owned-path-p "lib/acr_quic_crypto.aln")
                         (ga/crypto-owned-path-p "lib/pki_mods/x509_crypto.aln")
                         (ga/crypto-owned-path-p "lib/pki_mods/x509_verify.aln")
-                        (alienfs-compiler-freeze-path-p "src/xa_air_rt_w1_data_aead.aln")
-                        (alienfs-compiler-freeze-path-p "src/xa_comp_mod_tramp.aln")
-                        (alienfs-compiler-freeze-path-p "tools/common/xa_scope_scan.aln")
+                        (ga/alienfs-freeze-path-p "src/xa_air_rt_w1_data_aead.aln")
+                        (ga/alienfs-freeze-path-p "src/xa_comp_mod_tramp.aln")
+                        (ga/alienfs-freeze-path-p "tools/common/xa_scope_scan.aln")
                         (mixed-crypto-fail-p "examples/alien_os/smp_net_x64/server_fs.aln"
                           (list "lib/pki_mods/x509.aln" "tests/crypto_test.aln" "tests/x509_test.aln" "bench/crypto/run.aln"
                                 "src/xa_comp_aead_x64.aln" "src/xa_air_rt_w1_data_str.aln" "tests/acr/t64_acr_quic_pq_hw_aead.aln"
@@ -3161,13 +3150,13 @@ R=1
         rest))))
 
 ;; Read the existing path and projection policies as (crypto paths, domain, valid).
-(def- fs-unit-policy ((paths (list str)) (rv (vec any)) (mk (vec any)) (api (vec any))) -> (vec any)
+(def- fs-unit-policy ((paths (list str)) (rv (vec any)) (mk (vec any)) (api (vec any)) (pin bool)) -> (vec any)
   (vec (effective-crypto-paths paths (at rv 1) (at rv 0) (at mk 1) (at mk 0) (at api 0))
-       (or (at rv 2) (at mk 2) (at api 2) (ga/audit-any ga/alienfs-owned-path-p paths))
+       (or (at rv 2) (at mk 2) (at api 2) (ga/works-p 'alienfs-crypto paths pin))
        (and (at rv 0) (at mk 0) (at api 0))))
 
 ;; Batch projection decisions so each merge sees its ancestors' shared AlienFS edits.
-;; Each classified unit holds Git gating fields, its local domain and its own domain.
+;; Each classified unit holds Git gating fields, its local domain, its own domain and whether its shared files could be read.
 (def- fs-unit-policies ((ctx (list str)) (units (list any)) (blobs (map str str))
                          (acc (list any))) -> (list any) (!fs-ro !fs !exec !try)
   (if (null units) (reverse acc)
@@ -3177,14 +3166,14 @@ R=1
                     (merge-shared-edits ctx tree sha paths (shared-projections) (map))
                     (audit-log-edits (at u 1) paths blobs)))
            (policy (fs-unit-policy paths (get-or edits "bench/verify/run_verify.aln" (vec t nil nil))
-                     (get-or edits "Makefile" (vec t nil nil)) (get-or edits "docs/os.md" (vec t nil nil))))
-           (own (or (at policy 1) (ga/audit-any ga/alienfs-owned-path-p conflicts)))
-           (local (or own (ga/audit-any ga/alienfs-owned-path-p (at u 5))
+                     (get-or edits "Makefile" (vec t nil nil)) (get-or edits "docs/os.md" (vec t nil nil)) (at u 8)))
+           (own (or (at policy 1) (ga/works-p 'alienfs-crypto conflicts (at u 8))))
+           (local (or own (ga/works-p 'alienfs-crypto (at u 5) (at u 8))
                       (shared-side-domain-p ctx (at u 6))))
            (protected-conflicts (append (ga/audit-filter alienfs-protected-path-p conflicts nil)
                                         (shared-conflict-hits ctx u (shared-projections))))
            (gating (vec sha nil tree (at policy 0) protected-conflicts nil nil (at u 7))))
-      (fs-unit-policies ctx (cdr units) blobs (cons (vec gating (or local (not (at policy 2))) own) acc)))))
+      (fs-unit-policies ctx (cdr units) blobs (cons (vec gating (or local (not (at policy 2))) own (at policy 2)) acc)))))
 
 ;; Report an offending unit and add its paths to the distinct hit map.
 (def- report-fs-crypto-unit ((label str) (hits (list str)) (acc (map str bool)) (quiet bool)) -> (map str bool) !io
@@ -3193,12 +3182,14 @@ R=1
     (ga/audit-path-set paths acc)))
 
 ;; Use the same clean-vs-conflict merge gating as the other modularity drivers.
+;; A waiver takes the crypto hits away, never those of the compiler freeze or of a shared file that cannot be read.
 (def- fs-crypto-commits ((units (list any)) (domains (map str bool)) (strict bool) (quiet bool)
-                         (hits (map str bool))) -> (map str bool) !io
+                         (waived (map str bool)) (hits (map str bool))) -> (map str bool) !io
   (if (null units) hits
     (let* ((policy (car units)) (u (at policy 0))
-           (paths (ga/gated-paths u (or strict (at policy 1)) (get-or domains (at u 0) nil))))
-      (fs-crypto-commits (cdr units) domains strict quiet
+           (all (ga/gated-paths u (or strict (at policy 1)) (get-or domains (at u 0) nil)))
+           (paths (if (and (has waived (at u 0)) (at policy 3)) (ga/audit-filter ga/alienfs-freeze-path-p all nil) all)))
+      (fs-crypto-commits (cdr units) domains strict quiet waived
         (report-fs-crypto-unit (at u 0) paths hits quiet)))))
 
 ;; Read staged and unstaged shared-file projections independently.
@@ -3210,19 +3201,30 @@ R=1
          (api (if (ga/audit-any audit-api-path-p paths)
                  (api-doc-inspect-git-stages git root "HEAD") (vec t nil nil))))
     (fs-unit-policy paths (vec (at rv 0) (at rv 3) (at rv 4))
-                    (vec (at mk 0) (at mk 3) (at mk 4)) api)))
+                    (vec (at mk 0) (at mk 3) (at mk 4)) api nil)))
+
+;; The crypto files outside the freeze that only waived commits change. The net diff of strict mode does not count them.
+(def- waived-only ((units (list any)) (waived (map str bool)) (acc (map str bool))) -> (map str bool)
+  (if (fx= (len waived) 0) acc (waived-only-in units waived acc (map))))
+(def- waived-only-in ((units (list any)) (waived (map str bool)) (acc (map str bool)) (others (map str bool))) -> (map str bool)
+  (if (null units)
+    (ga/audit-path-set (ga/audit-filter (lambda (p) (not (or (has others p) (ga/alienfs-freeze-path-p p)))) (map-keys acc) nil) (map))
+    (let* ((u (car units)) (paths (append (at u 3) (at u 4))))
+      (if (has waived (at u 0)) (waived-only-in (cdr units) waived (ga/audit-path-set paths acc) others)
+        (waived-only-in (cdr units) waived acc (ga/audit-path-set paths others))))))
 
 ;; Compare a resolved shared conflict with its parents while synthetic objects are live.
 (def- fs-audit-prepared ((prepared (vec any)) (ctx (list str))
                          (dirty (vec any)) (blobs (map str str)) (net (list str))
-                         (strict bool) (quiet bool)) -> (vec any) (!fs-ro !fs !io !exec !try)
-  (if (not (equal (at prepared 0) "")) (vec (at prepared 0) (map))
+                         (waived (vec any)) (strict bool) (quiet bool)) -> (vec any) (!fs-ro !fs !io !exec !try)
+  (if (not (and (equal (at prepared 0) "") (equal (at waived 0) ""))) (vec (cat (at prepared 0) (at waived 0)) (map))
     (let* ((dirty-hits (if (or strict (at dirty 1) (not (at dirty 2))) (at dirty 0) nil))
            (hits (report-fs-crypto-unit "working tree" dirty-hits (map) quiet))
-           (net-hits (ga/audit-filter alienfs-protected-path-p net nil))
+           (excused (waived-only (at prepared 1) (at waived 1) (map)))
+           (net-hits (ga/audit-filter (lambda (p) (and (alienfs-protected-path-p p) (not (has excused p)))) net nil))
            (units (fs-unit-policies ctx (at prepared 1) blobs nil))
            (domains (ga/ancestor-domains (reverse units) (lambda (p) (at p 0)) (lambda (p) (at p 2)) (map))))
-      (vec "" (fs-crypto-commits units domains strict quiet
+      (vec "" (fs-crypto-commits units domains strict quiet (at waived 1)
                  (report-fs-crypto-unit "net base..HEAD diff" net-hits hits quiet))))))
 
 ;; Strict mode adds the merge-base-to-HEAD diff to the individual history and dirty checks.
@@ -3239,7 +3241,7 @@ R=1
              (d (fs-audit-dirty git root (at dirty 1))))
          (if (not (at blobs 0)) (vec "git cat-file failed to read shared history" (map))
            (ga/with-prepared-units git root (at history 1)
-             (lambda (prepared ctx) (fs-audit-prepared prepared ctx d (at blobs 1) (at net 1) strict quiet)))))))))
+             (lambda (prepared ctx) (fs-audit-prepared prepared ctx d (at blobs 1) (at net 1) (ga/waived-in git root (at base 2)) strict quiet)))))))))
 
 ;; Convert the audit's verdict into the suite's pass/fail counters and diagnostics.
 (def- check-zero-crypto-units ((git str) (root str) (base (vec any)) (strict bool) (quiet bool)) -> (vec any) (!fs !io !fs-ro !exec !try)
@@ -3323,6 +3325,19 @@ R=1
          (gf/fixture-git git dir (list "commit" "-qm" "mixed legacy doc and crypto"))
          (equal (fs-fixture-verdict git dir "base") "hit"))))
 
+;; A waived commit keeps the hits of the compiler freeze and loses those of crypto files, also in the net diff of strict mode.
+(def- fixture-waived-freeze ((git str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((hits (lambda ((strict bool)) -> (list str)
+                (let ((r (fs-audit-branch git dir (ga/audit-base git dir "base") strict t))) (if (equal (at r 0) "") (map-keys (at r 1)) (list (at r 0)))))))
+    (and (gf/fixture-steps git dir '(("init" "-qb" "os") ("commit" "--allow-empty" "-qm" "base") ("tag" "base")))
+         (gf/fixture-write git dir "lib/os/fs_mods/fs_core.aln" "os\n") (gf/fixture-write git dir "lib/crypto.aln" "crypto\n")
+         (gf/fixture-git git dir (list "commit" "-qm" (cat "mixed\n\nReviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)\n"
+                                                           "OS-Audit-Exempt: one commit because both files change the same interface\n")))
+         (null (hits nil)) (null (hits t))
+         (gf/fixture-write git dir "src/z.aln" "compiler\n")
+         (gf/fixture-git git dir (list "commit" "--amend" "-q" "--no-edit"))
+         (equal (hits nil) (list "src/z.aln")) (equal (hits t) (list "src/z.aln")))))
+
 ;; Strict mode uses the fork point and still checks an edit reverted by a second unit.
 (def- fixture-strict-history ((git str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((crypto "lib/crypto.aln") (fs "lib/os/fs_mods/fs_core.aln"))
@@ -3348,7 +3363,7 @@ R=1
 (def- fixture-strict-net-hit-p ((git str) (dir str) (path str)) -> bool (!fs-ro !fs !io !exec !try)
   (let* ((base (ga/audit-base git dir "upstream"))
          (net (ga/audit-diff git dir (at base 2) "HEAD"))
-         (r (fs-audit-prepared (vec "" nil) (list git dir) (vec nil nil t) (map) (at net 1) t t)))
+         (r (fs-audit-prepared (vec "" nil) (list git dir) (vec nil nil t) (map) (at net 1) (vec "" (map)) t t)))
     (and (equal (at base 0) "") (fx= (at net 0) 0) (equal (at r 0) "")
          (equal (map-keys (at r 1)) (list path)))))
 
@@ -3429,6 +3444,7 @@ R=1
       (and (gf/merge-fixtures git "lib/os/fs_mods/fs_core.aln" fs-fixture-verdict)
            (gf/path-pair-fixtures git 1 fs-fixture-verdict)
            (sh/with-temp-dir "r4-osmod-strict" (lambda (dir) (fixture-strict-history git dir)))
+           (chk (sh/with-temp-dir "r4-osmod-freeze" (lambda (dir) (fixture-waived-freeze git dir))) "a waiver leaves the hits of the compiler freeze" t)
            (sh/with-temp-dir "r4-osmod-fs"
              (lambda (dir) (gf/fixture-history git dir "lib/os/fs_mods/fs_core.aln" fs-fixture-verdict)))
            (sh/with-temp-dir "r4-osmod-shared"

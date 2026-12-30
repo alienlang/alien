@@ -104,6 +104,10 @@
       ("tests/run_os_whole_kernel_test.aln" "lib/crypto.aln"                             "pass" "pass" "hit"  "pass" "hit")
       ("tests/os/run_os_whole_proof_test.aln" "lib/os/net_mods/net_core_state.aln"        "pass" "pass" "pass" "hit"  "pass")
       ("lib/os/fs_mods/fs_core.aln" "lib/crypto.aln"                                     "pass" "hit"  "hit"  "pass" "pass")
+      ("lib/os/fs_mods/fs_core.aln" "src/be/x64/xa_be_x64.aln"                           "pass" "hit"  "pass" "pass" "pass")
+      ("lib/os/fs_mods/fs_core.aln" "SRC/be/x64/xa_be_x64.aln"                           "pass" "hit"  "pass" "pass" "pass")
+      ("tests/os/hal/run_os_hal_all.aln" "lib/crypto.aln"                                "hit"  "pass" "pass" "pass" "pass")
+      ("bench/verify/os/flash_journal_d2_manifest.json" "src/be/x64/xa_be_x64.aln"         "pass" "pass" "pass" "pass" "pass")
       ("src/xa_comp.aln" ""                                                            "pass" "pass" "pass" "pass" "hit")
       ("lib/os/access.aln" ""                                                          "pass" "pass" "pass" "pass" "hit")
       ("lib/os/net_mods/net_core_state.aln" ""                                          "pass" "pass" "pass" "hit"  "pass")))
@@ -306,6 +310,16 @@
                                     ("config" "merge.renames" "false")))
            (expect (funcall audit git dir "base") "pass" "clean rename and edit with local merge.renames=false"))))
 
+  ;; Local grafts must not hide a mixed commit whose revert follows.
+  (def- graft-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (and (fixture-steps git dir '(("init" "-qb" "os") ("commit" "--allow-empty" "-qm" "base") ("tag" "base")))
+         (fixture-write git dir domain "os\n") (fixture-write git dir "lib/crypto.aln" "crypto\n")
+         (fixture-steps git dir '(("commit" "-qm" "mixed") ("revert" "--no-edit" "HEAD")))
+         (let ((id (lambda ((r str)) -> str (s/trim (at (ga/audit-git git dir (list "rev-parse" r)) 1)))))
+           (sh/write-atomic (sh/path-join dir ".git/info/grafts") (cat (id "HEAD") " " (id "base") "\n") 420))
+         (expect (funcall audit git dir "base") "hit" "mixed commit behind local grafts")))
+
   ;; A local ours driver can discard an incoming edit in the real merge.
   ;; The isolated reconstruction must still detect the discarded crypto edit.
   (def- driver-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
@@ -340,6 +354,37 @@
          (fixture-steps git dir '(("reset" "--hard" "base")
                                   ("merge" "-q" "-s" "ours" "--allow-unrelated-histories" "--no-edit" "upstream")))
          (expect (funcall audit git dir "base") "hit" "ours merge of unrelated roots")))
+
+  ;; A trailer with three reviews takes the crypto hits of its own commit away. The suite reads it as the push gate does, and a
+  ;; replacement object of this machine cannot bring one along.
+  (def- waiver-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (let* ((why "OS-Audit-Exempt: one commit because both files change the same interface\n") (crypto "lib/crypto_fixture.aln")
+           (two "Reviewed-By: gemini-4-neon, muse (0C/0H/0M)\n") (three "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)\n")
+           (amend (lambda ((msg str)) -> bool (fixture-git git dir (list "commit" "--amend" "-q" "-m" (cat "mixed\n\n" msg))))))
+      (and (fixture-steps git dir '(("init" "-qb" "os") ("commit" "--allow-empty" "-qm" "base") ("tag" "base")))
+           (fixture-write git dir domain "os\n") (fixture-write git dir crypto "crypto\n")
+           (fixture-git git dir (list "commit" "-qm" "mixed"))
+           (amend (cat three why)) (expect (funcall audit git dir "base") "pass" "waiver with three reviews")
+           (fixture-git git dir (list "tag" "waived"))
+           (amend (cat two why)) (expect (funcall audit git dir "base") "hit" "waiver with two reviews")
+           (amend why) (expect (funcall audit git dir "base") "hit" "waiver without a review")
+           (fixture-git git dir (list "replace" "HEAD" "waived"))
+           (expect (funcall audit git dir "base") "hit" "waiver from a replacement object")
+           (fixture-steps git dir '(("replace" "-d" "HEAD") ("reset" "--hard" "waived")))
+           (fixture-write git dir crypto "more crypto\n") (fixture-write git dir domain "more os\n")
+           (fixture-git git dir (list "commit" "-qm" "mixed again"))
+           (expect (funcall audit git dir "base") "hit" "waiver of the commit before")
+           ;; The work of a waived commit still counts for the merges after it.
+           (fixture-steps git dir '(("reset" "--hard" "waived") ("checkout" "-qb" "side")))
+           (fixture-write git dir "side" "side\n")
+           (fixture-steps git dir '(("commit" "-qm" "side") ("checkout" "os")))
+           (fixture-write git dir "left" "left\n")
+           (fixture-steps git dir '(("commit" "-qm" "left") ("merge" "-q" "--no-edit" "side")))
+           (expect (funcall audit git dir "base") "pass" "clean merge after a waiver")
+           (fixture-write git dir "lib/noise_fixture.aln" "novel in merge\n")
+           (fixture-git git dir (list "commit" "--amend" "-q" "--no-edit"))
+           (expect (funcall audit git dir "base") "hit" "new crypto path in a merge after a waiver"))))
 
   ;; A broken parent must yield a reconstruction error instead of a clean unit.
   (def- merge-error-fixture ((git str) (dir str)) -> bool (!io !exec)
@@ -376,8 +421,10 @@
          (fixture-check (sh/with-temp-dir "r4-osmod-evil" (lambda (d) (evil-merge-fixture git d domain audit))) "merge amendment setup")
          (fixture-check (sh/with-temp-dir "r4-osmod-multibase" (lambda (d) (multibase-fixture git d domain audit))) "multibase setup")
          (fixture-check (sh/with-temp-dir "r4-osmod-rename" (lambda (d) (rename-fixture git d domain audit))) "rename setup")
+         (fixture-check (sh/with-temp-dir "r4-osmod-graft" (lambda (d) (graft-fixture git d domain audit))) "graft setup")
          (fixture-check (sh/with-temp-dir "r4-osmod-driver" (lambda (d) (driver-fixture git d domain audit))) "merge driver setup")
          (fixture-check (sh/with-temp-dir "r4-osmod-unrelated" (lambda (d) (unrelated-fixture git d domain audit))) "unrelated roots setup")
+         (fixture-check (sh/with-temp-dir "r4-osmod-waiver" (lambda (d) (waiver-fixture git d domain audit))) "waiver setup")
          (fixture-check (sh/with-temp-dir "r4-osmod-merge-error" (lambda (d) (merge-error-fixture git d))) "merge error handling")))
 
   ;; Snapshot the canary's live repository metadata before running the child.

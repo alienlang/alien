@@ -725,8 +725,7 @@
 
 ;; Apply the same zero-edit predicate to both the real and fixture histories.
 (def- zero-edit-hits ((snapshot (vec any)) (quiet bool)) -> (map str bool) !io
-  (ga/audit-units (at snapshot 1) (at snapshot 2) ga/whole-owned-path-p
-    ga/zero-edit-path-p "ZERO_EDIT_HITS" quiet ga/frozen-path-p))
+  (ga/audit-question 'whole-edit (at snapshot 1) (at snapshot 2) (at snapshot 4) quiet ga/frozen-path-p))
 
 ;; Exercise standalone and coupled dirty edits to frozen and domain-owned files.
 (def- fixture-dirty-zero-edit ((git str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)

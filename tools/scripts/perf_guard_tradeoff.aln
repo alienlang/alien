@@ -14,7 +14,7 @@
           int-le-eps-bp-p f64-le-eps-bp-p designated-panel-bit designated-panel-p
           family-mask-count family-mask-names reviewer-token-bits parse-one-review-trailer
           check-review-tier check-commit-review-tier eval-commit-reviews validated-trailer-lines
-          has-ctl-ws-p raw-review-ctl-err raw-log-has-modify-p
+          lower-ascii has-ctl-ws-p raw-review-ctl-err raw-log-has-modify-p
           move-bag-key
           release-path-p template-hook-p bench-data-doc-p review-tier-for-path classify-review-paths
           tier1-list-path parse-tier1-list listed-review-tier tier1-self-test
@@ -911,6 +911,8 @@
                  (cons "Tradeoff: Tier B obligation requires unanimous 3-LLM Reviewed-By: (0C/0H/0M)" e0) e0))
            (e2 (if (and req-b (not (rationale-matches-p rationales subj)))
                  (cons (cat "Tradeoff: Tier B obligation requires Tradeoff-Rationale: referencing subject=" subj) e1) e1))) (reverse e2)))
+  ;; ASCII-lowercased copy of `s0`.
+  (def lower-ascii ((s0 str)) -> str (string-downcase s0))
   ;; True when string `p` starts with any prefix in `pfxs`.
   (def starts-any-p ((p str) (pfxs (list str))) -> bool
     (cond ((null pfxs) nil) ((s/starts-with p (car pfxs)) t) (t (starts-any-p p (cdr pfxs)))))
@@ -1192,7 +1194,7 @@
                (s/contains lo "release"))
           (pairp (member lo
             (list "makefile" "gnumakefile" "lib/non_aln_scope.aln" "lib/topic-folders"
-                  "lib/devtools/ci_coverage.aln" "lib/devtools/par_check.aln" "lib/devtools/size_lint.aln"
+                  "lib/devtools/ci_coverage.aln" "lib/devtools/os_git_audit.aln" "lib/devtools/par_check.aln" "lib/devtools/size_lint.aln"
                   "tools/xao_linker/xa_xao_build.aln" "tools/xao_linker/xa_xao_build_b.aln"
                   "tools/xao_linker/xa_xao_cli.aln"
                   "tools/scripts/check_pre_push.aln" "tools/scripts/bisect_perf_guard.aln"

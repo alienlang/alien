@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/pre_push/gate-test.aln -- Runs the whole check_pre_push.aln on small repositories to prove that the
-;;; directory density, pure-move, OS D2, doc-link, Tier 1 list, docs/ layout, Markdown byte, commit message and CI coverage checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
+;;; directory density, pure-move, OS D2, doc-link, Tier 1 list, docs/ layout, Markdown byte, OS Git audit, commit message and CI coverage checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
 ;;; The cases are divided into groups that need nothing from each other. The groups and the self-tests of the helpers run side
 ;;; by side under the guard of gate_pool.aln, each for at most 300 s. Every group works in a directory of its own with a
 ;;; copy of one prepared repository, HOME, TMPDIR and script cache. The report always has the same order.
@@ -97,14 +97,14 @@
 ;; the gate reads. `old` is the same tree without the helpers, as an earlier main would be. m1 splits big/.
 (def- history ((root str)) -> str
   (cat "g init -q -b work .; g config user.name T; g config user.email 1+t@users.noreply.github.com; mkdir -p lib/devtools tools/scripts; cp '" root "'/lib/*.aln lib/; "
-       "cp '" root "/lib/devtools/ci_coverage.aln' '" root "/lib/devtools/mod_path.aln' '" root "/lib/devtools/par_check.aln' '" root "/lib/devtools/size_lint.aln' lib/devtools/; "
+       "for m in ci_coverage mod_path par_check size_lint os_git_audit; do cp '" root "/lib/devtools/'$m.aln lib/devtools/; done; "
        "mkdir -p bench/perf_guard bench/verify tools/scripts/perf_guard tests/browser; cp '" root "/bench/perf_guard/budgets.json' bench/perf_guard/; cp '" root "/tools/scripts/perf_guard/catalog.aln' tools/scripts/perf_guard/; "
        "echo '(def xa-cli-main () -> i64 0)' > tools/scripts/sync-doc-links.aln; echo '; stub' > bench/verify/stub.txt; "
        "for s in tools/os_lean_extract.aln tools/os_unified_extract.aln tools/os_whole_audit.aln tests/browser/check_browser_extraction.aln; do echo '; stub' > \"$s\"; done; "
        "bad a/x.aln 1; bad a/y.aln 2; mk full 50; mk big 60; mk ext/ml 1; ci old; g tag old; cp -R '" root "/tools/scripts/pre_push' tools/scripts/; cp -R '" root "/tools/scripts/oss_hygiene' tools/scripts/; "
        "for f in check_pre_push perf_guard_tradeoff perf_guard_verdict; do cp '" root "/tools/scripts/'$f.aln tools/scripts/; done; "
        "mkdir -p bench/verify/os bench/alien_os tests docs/designs/os; echo pinned > a/pinned.txt; echo '(def d2-pinned () -> i64 1)' > lib/d2_pinned.aln; echo '(def d2-ram () -> i64 1)' > $W; echo keystore > $K; "
-       "printf '(def- D2-MANIFEST-PINNED-SHA256 () -> str \"%064d\")\\n(def- build-d2-manifest-json () -> str\\n  (let* ((trans-mods (closure-bfs (list \"lib/d2_pinned.aln\") (map)))\\n' 0 > $R; "
+       "printf '(def- D2-MANIFEST-PINNED-SHA256 () -> str\\n  \"%064d\")\\n(def- build-d2-manifest-json () -> str\\n  (let* ((trans-mods (closure-bfs (list \"lib/d2_pinned.aln\") (map)))\\n' 0 > $R; "
        "printf '         (extra (list \"a/pinned.txt\" \"%s\" \"%s\" \"%s\")))\\n    (cat trans-mods extra)))\\n' $W $K $F >> $R; "
        "printf '# Design\\n\\n**Status: Approved.** One paragraph.\\n\\nNormative body.\\n' > $D; echo flash > $F; pair; ci m0; g tag m0; "
        "mkdir big/t; for i in $(seq 21 60); do g mv big/f$i.txt big/t/; done; ci m1; g tag m1; cp .git/config .git/config.clean"))
@@ -1182,6 +1182,88 @@
       (vec "the subject Reviewed-By: explain passes above a full trailer block" (cat co "co \"Reviewed-By: explain\n\nReviewed-By: and Co-authored-by: lines belong in one block,\nor Git drops the upper ones.\n\n" bot "\nReviewed-By: muse (0C/0H/0M)\n\"") (topic "m0") 0 "0 violations")
       (vec "prose between a trailer paragraph and the footer ends the block" (say (cat "Reviewed-By: muse (0C/0H/0M)\n\nMore text.\n\n" bot)) (topic "m0") 0 "0 violations"))))
 
+;; The OS Git audit. `w FILE [N]` writes a small module. lib/os/ is OS work, lib/os/whole_ is Whole-Access work, lib/os/fs_ is
+;; AlienFS work, and src/ is frozen for the last two.
+(def- os-audit-cases () -> (list any)
+  (let* ((u (cat "new m0; w() { mkdir -p \"$(dirname \"$1\")\"; echo \"(def z () -> i64 ${2:-1})\" > \"$1\"; }; mix() { w lib/os/z.aln; w lib/crypto_z.aln; }; "
+                "key='OS-Audit-Exempt:'; why=\"$key one commit because both files change the same interface\"; "))
+        ;; work edits line 9 of lib/s.aln beside OS work, and the case goes on on the branch side, before that edit.
+        (carry (cat u "for i in 1 2 3 4 5 6 7 8 9; do echo \"(def f$i () -> i64 $i)\"; done > lib/s.aln; ci s \"$three\"; g branch side; sed -i 's/i64 9/i64 90/; s/f1 /h1 /' lib/s.aln; w lib/os/z.aln; ci a \"$three\"; g checkout -q side; "))
+        (os "CRYPTO_HITS, OS, HAL or AlienFS work beside crypto files: lib/crypto_z.aln. Make two commits"))
+    (list
+      (vec "OS work and a crypto file in one commit fail" (cat u "mix; ci a \"$three\"") (to-main "m0") 1 os)
+      (vec "so does a mere change of the file mode" (cat u "w lib/crypto_z.aln; ci c \"$three\"; chmod 755 lib/crypto_z.aln; w lib/os/z.aln; ci a \"$three\"") (to-main "m0") 1 os)
+      (vec "as two commits of one push they pass" (cat u "w lib/os/z.aln; ci a \"$three\"; w lib/crypto_z.aln; ci b \"$three\"") (to-main "m0") 0 "0 violations")
+      (vec "a topic is not asked" (cat u "mix; ci a") (topic "m0") 0 "0 violations")
+      (vec "a HAL test and a crypto file fail" (cat u "w tests/os/hal/z.aln; w lib/crypto_z.aln; ci a \"$three\"") (to-main "m0") 1 os)
+      (vec "a HAL example and a crypto file fail" (cat u "w examples/alien_os/hal/z.aln; w lib/crypto_z.aln; ci a \"$three\"") (to-main "m0") 1 os)
+      (vec "an AlienFS test and a crypto file fail" (cat u "w tests/os/fs/z.aln; w lib/crypto_z.aln; ci a \"$three\"") (to-main "m0") 1 os)
+      (vec "the AlienFS server and a crypto file fail" (cat u "w examples/alien_os/smp_net_x64/server_fs.aln; w lib/crypto_z.aln; ci a \"$three\"") (to-main "m0") 1 os)
+      (vec "a crypto path in other letters fails" (cat u "w lib/os/z.aln; w lib/Crypto_z.aln; ci a \"$three\"") (to-main "m0") 1 "beside crypto files: lib/Crypto_z.aln")
+      (vec "AlienFS work beside the compiler fails" (cat u "w lib/os/fs_z.aln; w src/z.aln; ci a \"$three\"") (to-main "m0") 1 "FREEZE_HITS, AlienFS work beside the compiler: src/z.aln")
+      (vec "and no trailer lets it pass" (cat u "w lib/os/fs_z.aln; w src/z.aln; w lib/crypto_z.aln; ci a \"$three\n$why\"") (to-main "m0") 1 "FREEZE_HITS, AlienFS work beside the compiler: src/z.aln" "CRYPTO_HITS, ")
+      (vec "as two commits it passes" (cat u "w lib/os/fs_z.aln; ci a \"$three\"; w src/z.aln; ci b \"$three\"") (to-main "m0") 0 "0 violations")
+      (vec "Whole-Access work beside a frozen path fails" (cat u "w lib/os/whole_z.aln; w src/z.aln; ci a \"$three\"") (to-main "m0") 1 "ZERO_EDIT_HITS, Whole-Access work beside frozen paths: src/z.aln")
+      (vec "also in other letters" (cat u "w lib/os/whole_z.aln; w SRC/z.aln; ci a \"$three\"") (to-main "m0") 1 "beside frozen paths: SRC/z.aln")
+      (vec "other OS work beside a frozen path passes" (cat u "w lib/os/z.aln; w src/z.aln; ci a \"$three\"") (to-main "m0") 0 "0 violations")
+      (vec "a pinned file, its D2 manifest and the compiler pass" (cat u "w src/z.aln; w lib/crypto_z.aln; echo changed > a/pinned.txt; pair; ci a \"$three\"") (to-main "m0") 0 "0 violations")
+      (vec "a real edit of the test that holds the pin fails" (cat u "w src/z.aln; echo changed > a/pinned.txt; echo '; more' >> $R; pair; ci a \"$three\"") (to-main "m0") 1 "FREEZE_HITS")
+      (vec "the pin with another file mode fails" (cat u "w src/z.aln; echo changed > a/pinned.txt; pair; chmod 755 $R; ci a \"$three\"") (to-main "m0") 1 "FREEZE_HITS")
+      (vec "no file in the push can stand for the pin" (cat u "w src/z.aln; echo changed > a/pinned.txt; echo '; more' >> $R; echo x > 'the D2 pin alone'; pair; ci a \"$three\"") (to-main "m0") 1 "FREEZE_HITS")
+      (vec "a merge of two D2 updates passes" (cat u "g checkout -q -b side; w src/z.aln; echo b > a/pinned.txt; pair; ci b \"$three\"; g checkout -q work; w src/y.aln; echo '(def d2-pinned () -> i64 2)' > lib/d2_pinned.aln; pair; ci a \"$three\"; g merge -q --no-ff --no-commit side || true; g checkout -q --ours $M $R; pair; ci m \"$three\"; g branch -q -D side") (to-main "m0") 0 "0 violations")
+      (vec "but not when both change the same compiler file" (cat u "g checkout -q -b side; w src/z.aln 2; echo b > a/pinned.txt; pair; ci b \"$three\"; g checkout -q work; w src/z.aln 3; echo '(def d2-pinned () -> i64 2)' > lib/d2_pinned.aln; pair; ci a \"$three\"; g merge -q --no-ff --no-commit side || true; g checkout -q --ours $M $R; w src/z.aln 4; pair; ci m \"$three\"; g branch -q -D side") (to-main "m0") 1 "FREEZE_HITS, AlienFS work beside the compiler: src/z.aln")
+      (vec "nor when both hold the same real edit of the test" (cat u "g checkout -q -b side; echo '; real' >> $R; pair; ci e \"$three\"; w src/z.aln 2; echo b > a/pinned.txt; pair; ci b \"$three\"; g checkout -q work; echo '; real' >> $R; pair; ci e \"$three\"; w src/z.aln 3; echo c > a/pinned.txt; pair; ci a \"$three\"; g merge -q --no-ff --no-commit side || true; g checkout -q --ours $M $R; w src/z.aln 4; echo d > a/pinned.txt; pair; ci m \"$three\"; g branch -q -D side") (to-main "m0") 1 "FREEZE_HITS, AlienFS work beside the compiler: src/z.aln")
+      (vec "the pin without the manifest fails" (cat u "w src/z.aln; pin; sed -i 's/pinned/changed/' $R; ci a \"$three\"") (to-main "m0") 1 "FREEZE_HITS")
+      (vec "with other AlienFS work they fail" (cat u "w src/z.aln; w lib/os/fs_z.aln; echo changed > a/pinned.txt; pair; ci a \"$three\"") (to-main "m0") 1 "FREEZE_HITS")
+      (vec "the trailer and three reviews let both rules pass" (cat u "w lib/os/whole_z.aln; w lib/crypto_z.aln; ci a \"$three\n$why\"") (to-main "m0") 0 "ZERO_EDIT_HITS=1\n" "same interface")
+      (vec "a blocked word in the reason is refused and not repeated" (cat u "mix; ci a \"$three\n$key one commit because the Zeta-Widget needs both\"") (cons "env" (cons "ALIEN_EXTRA_IP_TOKENS=zeta-widget" (to-main "m0"))) 1 "contains blocked OSS IP\n" "zeta-widget")
+      (vec "it does not count with a fallback" (cat u "mix; ci a \"$two\nProvider-Block-Fallback: claude\n$why\"") (to-main "m0") 1 "does not count beside Provider-Block-Fallback" "[OS-AUDIT-EXEMPT]")
+      (vec "nor with two reviews" (cat u "mix; ci a \"$two\n$why\"") (to-main "m0") 1 "three designated families, but has 2" "[OS-AUDIT-EXEMPT]")
+      (vec "nor with a third reviewer outside the panel" (cat u "mix; ci a \"Reviewed-By: gemini-4-neon, claude-sonnet-5-5, muse (0C/0H/0M)\n$why\"") (to-main "m0") 1 "three designated families, but has 2" "[OS-AUDIT-EXEMPT]")
+      (vec "nor without a review" (cat u "mix; ci a \"$why\"") (to-main "m0") 1 "three designated families, but has 0")
+      (vec "nor with a review that failed" (cat u "mix; ci a \"Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/1H/0M)\n$why\"") (to-main "m0") 1 "OS-Audit-Exempt needs Reviewed-By lines that are valid and passed")
+      (vec "nor for another commit of the push" (cat u "mix; ci a \"$three\"; echo b > note; ci b \"$three\n$why\"") (to-main "m0") 1 os)
+      (vec "two of them fail" (cat u "mix; ci a \"$three\n$why\n$why too\"") (to-main "m0") 1 "must be there exactly once")
+      (vec "one above an empty line fails" (cat u "mix; ci \"a\n\n$why\" \"$three\"") (to-main "m0") 1 "does not stand in the last paragraph")
+      (vec "a wrong one above a good one fails" (cat u "mix; ci \"a\n\n$key T1234567\" \"$three\n$why\"") (to-main "m0") 1 "must be there exactly once")
+      (vec "a second line fails" (cat u "mix; ci a \"$three\n$why\n  and the same tests\"") (to-main "m0") 1 "is followed by a line that starts with white space")
+      (vec "so does one of a carriage return alone" (cat u "mix; g add -A; printf 'a\\n\\n%s\\n%s\\n\\r\\n' \"$three\" \"$why\" | g commit -q --cleanup=verbatim -F -") (to-main "m0") 1 "is followed by a line that starts with white space")
+      (vec "a tab fails" (cat u "mix; ci a \"$three\n$why\\tand tests\"") (to-main "m0") 1 "has a byte that is not plain ASCII text")
+      (vec "a carriage return fails" (cat u "mix; g add -A; printf 'a\\n\\n%s\\n%s\\r\\n' \"$three\" \"$why\" | g commit -q --cleanup=verbatim -F -") (to-main "m0") 1 "has a byte that is not plain ASCII text")
+      (vec "240 bytes pass" (cat u "mix; ci a \"$three\n$why $(printf '%0167d' 0)\"") (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
+      (vec "241 bytes fail" (cat u "mix; ci a \"$three\n$why $(printf '%0168d' 0)\"") (to-main "m0") 1 "has more than 240 bytes")
+      (vec "a task name is no reason" (cat u "mix; ci a \"$three\n$key one commit because T1234567\"") (to-main "m0") 1 "needs a reason of at least three words")
+      (vec "nor are two words, also with two blanks between them" (cat u "mix; ci a \"$three\n$key one commit because single  rename\"") (to-main "m0") 1 "needs a reason of at least three words")
+      (vec "nor are two words with names of tasks" (cat u "mix; ci a \"$three\n$key one commit because move T0 and T9\"") (to-main "m0") 1 "needs a reason of at least three words")
+      (vec "three words are one, short ones too" (cat u "mix; ci a \"$three\n$key one commit because a single rename\"") (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
+      (vec "also of one letter each" (cat u "mix; ci a \"$three\n$key one commit because A Z z\"") (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
+      (vec "a no-break space fails" (cat u "mix; ci a \"$three\n$why\\0302\\0240and tests\"") (to-main "m0") 1 "not plain ASCII text")
+      (vec "so does a DEL" (cat u "mix; ci a \"$three\n$why\\0177and tests\"") (to-main "m0") 1 "not plain ASCII text")
+      (vec "another form fails and names the right one" (cat u "mix; ci a \"$three\n$key both files change the same interface\"") (to-main "m0") 1 "must read `OS-Audit-Exempt: one commit because REASON`")
+      (vec "a wrong trailer fails also where nothing needs it" (cat u "echo b > note; ci a \"$three\n$key T1234567\"") (to-main "m0") 1 "OS-Audit-Exempt must read")
+      (vec "it does not hide a stale D2 manifest" (cat u "mix; echo changed > a/pinned.txt; ci a \"$three\n$why\"") (to-main "m0") 1 "stale manifest row for a/pinned.txt")
+      (vec "a merge that brings crypto work into OS work passes" (cat u "w lib/os/z.aln; ci a \"$three\"; g checkout -q -b side m0; w lib/crypto_z.aln; ci b \"$three\"; g checkout -q work; g merge -q --no-ff -m \"m\n\n$three\" side; g branch -q -D side") (to-main "m0") 0 "0 violations")
+      (vec "a merge that changes a crypto file itself fails" (cat u "w lib/os/z.aln; ci a \"$three\"; g checkout -q -b side m0; w lib/crypto_z.aln; ci b \"$three\"; g checkout -q work; g merge -q --no-ff --no-commit side; w lib/crypto_z.aln 7; ci m \"$three\"; g branch -q -D side") (to-main "m0") 1 os)
+      (vec "a merge that settles two crypto commits beside OS work fails" (cat u "w lib/crypto_z.aln 1; ci c \"$three\"; g checkout -q -b side; w lib/crypto_z.aln 2; ci d \"$three\"; g checkout -q work; w lib/os/z.aln; ci a \"$three\"; w lib/crypto_z.aln 3; ci b \"$three\"; g merge -q --no-ff --no-commit side || true; w lib/crypto_z.aln 4; ci m \"$three\"; g branch -q -D side") (to-main "m0") 1 "or rebase a merge")
+      (vec "and passes with a waiver" "why='OS-Audit-Exempt: one commit because the merge settles two crypto commits'; g commit -q --amend -m \"m
+
+$three
+$why\"" (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
+      (vec "a conflict solved with bytes of neither side fails" (cat carry "g mv lib/s.aln lib/crypto_s.aln; sed -i 's/f1/g1/' lib/crypto_s.aln; ci r \"$three\"; g checkout -q work; g merge -q --no-ff --no-commit side || true; w lib/crypto_s.aln 5; rm -f lib/s.aln; ci m \"$three\"; g branch -q -D side") (to-main "HEAD^2^") 1 "beside crypto files: lib/crypto_s.aln")
+      (vec "a conflict solved with the bytes of the OS side fails" (cat carry "g mv lib/s.aln lib/crypto_s.aln; sed -i 's/f1/g1/' lib/crypto_s.aln; ci r \"$three\"; g checkout -q work; g merge -q --no-ff --no-commit side || true; g show work:lib/s.aln > lib/crypto_s.aln; rm -f lib/s.aln; ci m \"$three\"; g branch -q -D side") (to-main "HEAD^2^") 1 "beside crypto files: lib/crypto_s.aln")
+      (vec "a mixed commit and its revert behind local grafts fail" (cat u "mix; ci a \"$three\"; g revert --no-edit HEAD > /dev/null; g commit -q --amend -m \"r
+
+$three\"; mkdir -p .git/info; echo \"$(git rev-parse HEAD) $(git rev-parse m0)\" > .git/info/grafts") (to-main "m0") 1 os)
+      (vec "commits that main has are not judged again" (cat u "mix; ci a \"$three\"; echo b > note; ci b \"$three\"") (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "HEAD^") 0 "0 violations")
+      (vec "but the whole range is once main has the head too" "true" (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "HEAD") 1 os)
+      (vec "the rules come from main and not from the push" (cat u "mix; sed -i 's/(def crypto-owned-path-p ((p str)) -> bool/(def crypto-owned-path-p ((p str)) -> bool (and (equal p \"\") (old-p p))) (def- old-p ((p str)) -> bool/' lib/devtools/os_git_audit.aln; ci a \"$three\"") (to-main "m0") 1 os)
+      (vec "a shallow clone with all new commits passes" (cat u "echo b > note; ci a \"$three\"; git rev-parse m0 > .git/shallow") (to-main "m0") 0 "0 violations")
+      (vec "also when the merge base stands at its border" (cat u "w lib/os/z.aln; ci a \"$three\"; g checkout -q -b side m0; w lib/y.aln; ci b \"$three\"; g checkout -q work; g merge -q --no-ff -m \"m\n\n$three\" side; g branch -q -D side; git rev-parse m0 > .git/shallow") (to-main "m0") 0 "0 violations")
+      (vec "one that ends among them fails" (cat u "w lib/os/z.aln; ci a \"$three\"; g checkout -q -b side m0; w lib/crypto_z.aln; ci b \"$three\"; echo c > note; ci c \"$three\"; g checkout -q work; g merge -q --no-ff -m \"m\n\n$three\" side; git rev-parse side^ > .git/shallow; g branch -q -D side") (to-main "m0") 1 "this shallow clone ends among the new commits")
+      (vec "so does one that hides a part of a merged side" (cat u "g checkout -q -b side m0; echo s > note; ci s \"$three\"; g checkout -q work; g merge -q --no-ff -m \"x\n\n$three\" side; g tag -f cut > /dev/null; g checkout -q -B work m0; w lib/os/z.aln; ci o \"$three\"; g merge -q --no-ff -m \"m\n\n$three\" cut; git rev-parse side > .git/shallow; g branch -q -D side") (to-main "cut") 1 "merge parents lack a complete merge base")
+      (vec "a push that deletes the audit fails" (cat u "g rm -q tools/scripts/pre_push/check-os-audit.aln; ci \"d\n\n$three\"") (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/check-os-audit.aln")
+      (vec "or its rules" (cat u "g rm -q lib/devtools/os_git_audit.aln; ci \"d\n\n$three\"") (to-main "m0") 1 "forbidden deletion of lib/devtools/os_git_audit.aln"))))
+
 ;; The full way of the gate: alien-run compiles or finds the script and starts it, and the script starts itself again without
 ;; replace refs. Each step must hand on the exact exit code. Without the restart the first two cases would swap their results.
 (def- launch-cases () -> (list any)
@@ -1254,8 +1336,9 @@
     (vec "tradeoff" 4 (tradeoff-cases))
     (vec "ci-gate" 17 (gate-cases))
     (vec "test-hygiene" 20 (hygiene-cases root))
+    (vec "os-audit" 67 (os-audit-cases))
     (vec "launcher" 3 (launch-cases))))
-(def- group-count () -> i64 20)
+(def- group-count () -> i64 21)
 
 ;; One helper check: #(name script arguments phrase). It must exit with 0 and print the phrase.
 (def- helpers () -> (list any)
@@ -1308,7 +1391,7 @@
 
 ;; Scripts that the gate runs from the trusted ref. Compiling them beforehand only saves time, so a failure is left to the cases.
 (def- trusted-scripts () -> (list str)
-  (list "pre_push/check-dir-density.aln" "pre_push/pure-moves.aln" "pre_push/check-doc-links.aln" "pre_push/check-os-d2.aln" "sync-doc-links.aln" "loc_hygiene.aln"))
+  (list "pre_push/check-dir-density.aln" "pre_push/pure-moves.aln" "pre_push/check-doc-links.aln" "pre_push/check-os-d2.aln" "pre_push/check-os-audit.aln" "sync-doc-links.aln" "loc_hygiene.aln"))
 (def- compile-to ((dir str) (a (list str)) (script str)) -> (vec any) !exec
   (sh/exec-cmd (list (car a) "--lib-dir" (nth 3 a) "--lib-dir" "tools/scripts" "--cache-dir" (cat dir "/cache") "--build-only" script) ""))
 (def- compile-all ((dir str) (a (list str)) (scripts (list str))) -> i64 !exec

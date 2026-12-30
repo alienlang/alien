@@ -948,17 +948,11 @@
   (if (null profiles) paths
     (hal-audit-artifacts (cdr profiles) (ga/audit-path-set (at-l (car profiles) 7) paths))))
 
-;; HAL sources include the manifest and HAL leaves in any OS topic folder.
-(def- hal-owned-path-p ((paths (map str bool)) (p str)) -> bool
-  (and (not (ga/crypto-owned-path-p p))
-       (or (has paths p) (s/starts-with p "examples/alien_os/hal/") (s/starts-with p "tests/os/hal/")
-           (and (s/starts-with p "lib/os/") (s/starts-with (sh/basename p) "hal_")))))
-
-;; Apply HAL ownership and the canonical crypto predicate to the shared Git units.
-(def- hal-audit ((git str) (root str) (base str) (owned (fn (str) bool)) (quiet bool)) -> (vec any) (!io !fs-ro !exec !try)
+;; Ask the HAL question of the shared Git audit.
+(def- hal-audit ((git str) (root str) (base str) (quiet bool)) -> (vec any) (!io !fs-ro !exec !try)
   (let ((r (ga/scan-branch git root base)))
     (vec (at r 0) (if (equal (at r 0) "")
-                    (ga/audit-units (at r 1) (at r 2) owned ga/crypto-owned-path-p "CRYPTO_HITS" quiet (lambda (p) nil))
+                    (ga/audit-question 'hal-crypto (at r 1) (at r 2) (at r 4) quiet (lambda (p) nil))
                     (map))
          (if (fx> (len r) 3) (at r 3) ""))))
 
@@ -970,16 +964,15 @@
          (gf/path-pair-fixtures git 0 audit))))
 
 ;; Exercise mixed and separate commits, merge inheritance and reverts, and dirty Git state.
-(def- test-crypto-history ((git str) (owned (fn (str) bool))) -> bool (!io !fs !fs-ro !exec !try)
-  (hal-fixtures git (lambda (g r base) (ga/verdict (hal-audit g r base owned t)))))
+(def- test-crypto-history ((git str)) -> bool (!io !fs !fs-ro !exec !try)
+  (hal-fixtures git (lambda (g r base) (ga/verdict (hal-audit g r base t)))))
 
 ;; Check the real worktree and run the scratch history even when origin/main is missing.
 (def- test-crypto-edits ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec !try)
   (let ((git (sh/which "git")))
     (if (null git) (progn (print "[SKIP] zero-crypto-edit check: git not found") nil)
       (let* ((paths (hal-audit-artifacts (hal-profiles) (hal-audit-modules root (hal-module-rows) (map))))
-             (owned (lambda (p) (hal-owned-path-p paths p)))
-             (r (hal-audit git root "origin/main" owned nil))
+             (r (hal-audit git root "origin/main" nil))
              (err (at r 0))
              (n (len (at r 1)))
              (audit (cond
@@ -989,13 +982,15 @@
                       ((not (equal err "")) (list (ck err nil)))
                       (t (progn (print (cat "CRYPTO_HITS=" (str n))) (list (ck "CRYPTO_HITS = 0" (fx= n 0))))))))
         (append audit
-          (list (ck "HAL manifest paths" (and (funcall owned "lib/os/dev_cert.aln")
-                    (funcall owned "lib/os/dev_profiles.aln") (funcall owned "lib/os/dev.aln")
-                    (funcall owned "lib/os/virtio_mods/hal_virtio_media.aln")
-                    (funcall owned "examples/alien_os/web_hal_bridge.mjs")
-                    (not (funcall owned "lib/result.aln"))
-                    (not (funcall owned "lib/str.aln"))
-                    (not (funcall owned "lib/os/sys.aln"))))
+          (list (ck "every path of the HAL manifest is HAL work in lib/devtools/os_git_audit.aln"
+                    (null (ga/audit-filter (lambda (p) (not (or (ga/hal-owned-path-p p) (ga/crypto-owned-path-p p)))) (map-keys paths) nil)))
+                (ck "HAL paths" (and (ga/hal-owned-path-p "lib/os/dev_cert.aln")
+                    (ga/hal-owned-path-p "lib/os/dev_profiles.aln") (ga/hal-owned-path-p "lib/os/dev.aln")
+                    (ga/hal-owned-path-p "lib/os/virtio_mods/hal_virtio_media.aln")
+                    (ga/hal-owned-path-p "examples/alien_os/web_hal_bridge.mjs")
+                    (not (ga/hal-owned-path-p "lib/result.aln"))
+                    (not (ga/hal-owned-path-p "lib/str.aln"))
+                    (not (ga/hal-owned-path-p "lib/os/sys.aln"))))
                 (ck "crypto path inventory" (and (ga/crypto-owned-path-p "lib/acr_tls_msg.aln")
                                                     (ga/crypto-owned-path-p "lib/pki_mods/x509.aln")
                                                     (ga/crypto-owned-path-p "bench/verify/crypto/X.lean")
@@ -1006,15 +1001,15 @@
                                             "tools/ir_verify/check.aln" "tools/eval/xa_eval_dispatch.aln"
                                             "tools/lean/frontend/xa_lean_frontend.aln" "tools/verify/xa_verify_parse.aln"
                                             "tests/run_pkg_test.aln" "bench/verify/AlienPrelude.lean")))))
-                (ck "HAL directories are owned" (and (funcall owned "examples/alien_os/hal/probe.aln")
-                                                      (funcall owned "tests/os/hal/probe.aln")
-                                                      (not (funcall owned "lib/crypto.aln"))))
+                (ck "HAL directories are owned" (and (ga/hal-owned-path-p "examples/alien_os/hal/probe.aln")
+                                                      (ga/hal-owned-path-p "tests/os/hal/probe.aln")
+                                                      (not (ga/hal-owned-path-p "lib/crypto.aln"))))
                 (ck "porcelain rename endpoints"
                     (equal (ga/status-paths (list "R  lib/a.aln" "lib/crypto_x.aln" "?? x.txt") nil)
                            (list "lib/a.aln" "lib/crypto_x.aln" "x.txt")))
                 (ck "porcelain copy endpoints"
                     (equal (ga/status-paths (list " C c" "source") nil) (list "c" "source")))
-                (ck "real Git commit, merge and dirty-tree audit" (and (test-crypto-history git owned)
+                (ck "real Git commit, merge and dirty-tree audit" (and (test-crypto-history git)
                          (sh/with-temp-dir "r4-osmod-canary"
                            (lambda (dir) (gf/isolation-fixture git root dir)))))))))))
 
