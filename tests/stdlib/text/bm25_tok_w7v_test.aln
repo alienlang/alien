@@ -430,6 +430,11 @@
                          (check-wrap-bounds))
                     t7c))
          (t8b (check "tok-edge-cases-and-opts" (check-tok-edge-cases) t8))
+         (t8b (check "cmp-str-loop-oob"
+                    (and (fx= (tok/cmp-str-loop "abc" 0 100 "abd" 0 100) -1)
+                         (fx= (tok/cmp-str-loop "abc" (fx- 0 2) 3 "abc" 0 3) 0)
+                         (fx= (tok/cmp-str-loop "abc" 0 3 "abc" 0 100) 0))
+                    t8b))
          (t8c (check "ascii-token-lanes-0-15" (check-token-lanes 0) t8b))
          (t8d (check "mixed-token-lanes-0-15" (check-mixed-lanes 0) t8c))
          (t9 (check "unicode-tokenize"
