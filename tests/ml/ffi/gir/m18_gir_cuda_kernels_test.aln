@@ -11,7 +11,10 @@
 ;;;   5. Critical numerical and safety invariants (zero .local, 64-bit grid-stride, single-rounding
 ;;;      f64->bf16/f16, Murmur3 constants, 16B alignment guards + scalar tails, max.NaN.f32, non-FTZ
 ;;;      exp/silu/softmax, NaN-safe softmax -Inf skip, u32 magic-div + wraparound guard, static smem).
-;;;   6. Optional live ptxas -arch=sm_80 -O3 --verbose audit (0 err/warn/spill/stack, [SKIP] if absent).
+;;;   6. Executed half and vec kernels on ml.ptx_interp, where shape checks alone cannot see a lane,
+;;;      stride, tail, accumulation-loop, warp-partial, vector or scalar softmax, signed-zero or
+;;;      random-fill fault in the values a kernel writes.
+;;;   7. Optional live ptxas -arch=sm_80 -O3 --verbose audit (0 err/warn/spill/stack, [SKIP] if absent).
 
 (import ptx_emit_cabi_verify :as cv)
 (import ml.ptx_verify_isa :as isa)
@@ -23,6 +26,9 @@
 (import ml_ffi_effect_helpers :only (find-alien))
 (import ml_ffi_pure_helpers :only (count-substr))
 (import ml_ffi_str_pure_helpers :only (trim-list))
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import ml.num :as num)
 
 ;; Indexes all .visible .entry blocks in ONE linear O(N) pass, returning (ordered-names . entry-map).
 (def- index-entries-go ((ptx str) (pos i64) (n i64) (names (list str)) (emap any)) -> (pair (list str) any) !io
@@ -232,6 +238,146 @@
                  (s/contains k-smx "shfl.sync.down.b32 ")
                  (s/contains k-smx "bar.sync 0;")))))
 
+
+;; ---- executed half and vec kernels ----
+
+;; One entry of a PTX module as a module of its own, for up to 256 threads.
+(def- px-entry ((ptx str) (name str)) -> str
+  (let* ((i (s/index-of ptx (cat ".visible .entry " name "("))) (rest (sub ptx i (len ptx)))
+         (k (s/index-of rest "{")) (head (sub rest 0 k)))
+    (cat ".version 7.8\n.target sm_80\n.address_size 64\n" head
+         (if (s/contains head "ntid") "" ".maxntid 256, 1, 1\n")
+         (sub rest k (fx+ 3 (s/index-of rest "\n}\n"))))))
+;; Buffer and scalar launch arguments, plus n copies of x.
+(def- px-pvec ((xs (list any)) (v any)) -> any (if (null xs) v (px-pvec (cdr xs) (pvec-push v (car xs)))))
+(def- px-buf ((ty sym) (xs (list any))) -> (list any) (pi/ptx-arg-ptr (sim/make-simbuf -1 ty (px-pvec xs (pvec-empty)))))
+(def- px-val ((ty sym) (x any)) -> (list any) (list 'sim-scalar ty x))
+(def- px-same ((x any) (n i64)) -> (list any) (if (fx= n 0) nil (cons x (px-same x (fx- n 1)))))
+;; Elements of the out buffer after one block of nt threads runs an entry.
+(def- px-list ((v any) (i i64)) -> (list any)
+  (if (fx= i (pvec-len v)) nil (cons (pvec-ref v i) (px-list v (fx+ i 1)))))
+(def- px-run ((ptx str) (name str) (nt i64) (args (list any))) -> (list any)
+  (let ((r (pi/ptx-launch (px-entry ptx name) '(1 1 1) (list nt 1 1) args 100000000)))
+    (if (eq (car r) 'ok) (px-list (sim/simbuf-data (get (cadr (cdr r)) "out")) 0) (error (str (cdr r))))))
+;; Fails by name, with both values, unless got equals want.
+(def- px-want! ((name str) (got any) (want any)) -> bool !io
+  (check! (cat name ": got " (format-sexp got) ", expected " (format-sexp want)) (equal got want)))
+;; n values in blocks of b, worth 1 to 4 by block and 10 more on each pass over four blocks, so the
+;; four warp sums stay distinct and a later accumulation pass cannot pass as the first one.
+(def- px-warps ((i i64) (n i64) (b i64)) -> (list any)
+  (if (fx= i n)
+    nil
+    (cons (f64 (fx+ 1 (fx+ (fxmod (fx/ i b) 4) (fx* 10 (fx/ i (fx* 4 b))))))
+          (px-warps (fx+ i 1) n b))))
+;; n values holding x at the sorted positions in pos and rest everywhere else, in one pass.
+(def- px-sparse ((i i64) (n i64) (pos (list i64)) (x any) (rest any)) -> (list any)
+  (cond
+    ((fx= i n) nil)
+    ((and (not (null pos)) (fx= i (car pos)))
+     (cons x (px-sparse (fx+ i 1) n (cdr pos) x rest)))
+    (t (cons rest (px-sparse (fx+ i 1) n pos x rest)))))
+;; Exact f32 bit patterns of xs, which tell positive zero apart from negative zero.
+(def- px-bits ((xs (list any))) -> (list any)
+  (if (null xs) nil (cons (f64->f32-bits (car xs)) (px-bits (cdr xs)))))
+;; One softmax row with 16 entries at 100.0, the rest -Inf, and four sentinels past it. That maximum
+;; overflows f32 if a kernel adds it or leaves it in, while the right answer stays exact sixteenths.
+(def- px-softmax! ((vec str) (name str) (cols i64) (pos (list i64))) -> bool !io
+  (px-want! name
+    (px-run vec "alien_vec_softmax_row_f32" 128
+      (list (px-buf 'f32 (px-sparse 0 cols pos 100.0 (num/f64-ninf)))
+            (px-buf 'f32 (px-same 777.0 (fx+ cols 4))) (px-val 'u64 1) (px-val 'u64 cols)))
+    (append (px-sparse 0 cols pos 0.0625 0.0) '(777.0 777.0 777.0 777.0))))
+
+;; Executes the binary, broadcast, reduce and softmax kernels on inputs whose values expose their
+;; lanes, tails and reductions. Subtraction is here because addition cannot see swapped operands.
+(def- verify-vec-executed! ((vec str)) -> bool !io
+  (px-want! "vec add vector stride and tail"
+    (px-run vec "alien_vec_add_f32" 1
+      (list (px-buf 'f32 '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 999.0 999.0))
+            (px-buf 'f32 '(10.0 20.0 30.0 40.0 50.0 60.0 70.0 80.0 90.0 100.0 999.0 999.0))
+            (px-buf 'f32 (px-same 777.0 12)) (px-val 'u64 10)))
+    '(11.0 22.0 33.0 44.0 55.0 66.0 77.0 88.0 99.0 110.0 777.0 777.0))
+  (px-want! "vec sub keeps its operand order in the vector body and the tail"
+    (px-run vec "alien_vec_sub_f32" 1
+      (list (px-buf 'f32 '(10.0 20.0 30.0 40.0 50.0 60.0 70.0 80.0 90.0 100.0 999.0 999.0))
+            (px-buf 'f32 '(1.0 3.0 5.0 7.0 9.0 11.0 13.0 15.0 17.0 19.0 999.0 999.0))
+            (px-buf 'f32 (px-same 777.0 12)) (px-val 'u64 10)))
+    '(9.0 17.0 25.0 33.0 41.0 49.0 57.0 65.0 73.0 81.0 777.0 777.0))
+  (px-want! "vec bcast scalar path reads the scalar of each row"
+    (px-run vec "alien_vec_bcast_f32" 1
+      (list (px-buf 'f32 '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0))
+            (px-buf 'f32 '(10.0 20.0 30.0 999.0 888.0)) (px-buf 'f32 (px-same 777.0 10))
+            (px-val 'u64 3) (px-val 'u64 3) (px-val 's32 1) (px-val 's32 0) (px-val 's32 0)))
+    '(11.0 12.0 13.0 24.0 25.0 26.0 37.0 38.0 39.0 777.0))
+  (px-want! "vec bcast vector path reads the scalar of each row"
+    (px-run vec "alien_vec_bcast_f32" 1
+      (list (px-buf 'f32 '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0
+                           17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0))
+            (px-buf 'f32 '(10.0 20.0 30.0 999.0 888.0)) (px-buf 'f32 (px-same 777.0 26))
+            (px-val 'u64 3) (px-val 'u64 8) (px-val 's32 1) (px-val 's32 0) (px-val 's32 0)))
+    '(11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 29.0 30.0 31.0 32.0 33.0 34.0 35.0 36.0
+      47.0 48.0 49.0 50.0 51.0 52.0 53.0 54.0 777.0 777.0))
+  (px-want! "vec bcast vector path loads the broadcast row and honors swap"
+    (px-run vec "alien_vec_bcast_f32" 1
+      (list (px-buf 'f32 '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0))
+            (px-buf 'f32 '(100.0 90.0 80.0 70.0 60.0 50.0 40.0 30.0))
+            (px-buf 'f32 (px-same 777.0 18))
+            (px-val 'u64 2) (px-val 'u64 8) (px-val 's32 2) (px-val 's32 1) (px-val 's32 1)))
+    '(99.0 88.0 77.0 66.0 55.0 44.0 33.0 22.0 91.0 80.0 69.0 58.0 47.0 36.0 25.0 14.0
+      777.0 777.0))
+  ;; 260 and 1024 columns both make 128 threads take another accumulation pass, scalar then v4.
+  (px-want! "vec reduce scalar accumulation sums distinct warp partials"
+    (px-run vec "alien_vec_reduce_row_f32" 128
+      (list (px-buf 'f32 (px-warps 0 260 32)) (px-buf 'f32 '(777.0 777.0 777.0))
+            (px-val 'u64 1) (px-val 'u64 260) (px-val 's32 0)))
+    '(2004.0 777.0 777.0))
+  (px-want! "vec reduce vector accumulation sums distinct warp partials"
+    (px-run vec "alien_vec_reduce_row_f32" 128
+      (list (px-buf 'f32 (px-warps 0 1024 128)) (px-buf 'f32 '(777.0 777.0 777.0))
+            (px-val 'u64 1) (px-val 'u64 1024) (px-val 's32 0)))
+    '(7680.0 777.0 777.0))
+  ;; The softmax rows are the 512 register path, the 516 online v4 path (512 and 515 are finite, and
+  ;; only thread 0 revisits them), then a 132 scalar row. Finite counts by warp are 1/2/5/8 and then
+  ;; 4/1/3/8 twice, so reading one warp partial twice and dropping another changes the denominator.
+  (px-softmax! vec "vec softmax 512-column fast path subtracts the row maximum and sums distinct warp partials"
+    512 '(3 128 201 256 290 333 370 383 384 400 417 433 450 470 501 511))
+  (px-softmax! vec "vec softmax 516-column online vector path subtracts the row maximum and sums distinct warp partials"
+    516 '(1 127 200 256 300 383 384 401 418 435 452 469 490 511 512 515))
+  (px-softmax! vec "vec softmax 132-column scalar path subtracts the row maximum and sums distinct warp partials"
+    132 '(0 31 32 64 80 95 96 100 104 108 112 116 120 127 128 131)))
+
+;; Executes SiLU, the bf16 widening, the u16 copy and the random fill on exact expected values.
+;; Cast values are 1 to 10 as packed bf16 words, and the random words use seed 12345.
+(def- verify-half-executed! ((half str) (vec str)) -> bool !io
+  ;; Two SiLU v4 groups and a tail, with +Inf placing the lanes. Bits are 0 for +0.0, 2139095040 for
+  ;; +Inf and 1145192448 for the sentinels, because value equality cannot separate -0.0 from +0.0.
+  (px-want! "silu vector and tail send -Inf to exact positive zero bits"
+    (px-bits (px-run vec "alien_vec_silu_f32" 1
+               (list (px-buf 'f32 (list (num/f64-ninf) 0.0 (num/f64-inf) (num/f64-ninf) 0.0
+                                        (num/f64-inf) (num/f64-ninf) 0.0 (num/f64-inf)
+                                        (num/f64-ninf)))
+                     (px-buf 'f32 (px-same 777.0 12)) (px-val 'u64 10))))
+    '(0 0 2139095040 0 0 2139095040 0 0 2139095040 0 1145192448 1145192448))
+  (let ((packed '(1073758080 1082146880 1086341280 1090535648 1092632848)))
+    (px-want! "bf16 to f32 keeps the high lane"
+      (px-run half "alien_bf16_to_f32" 1
+        (list (px-buf 'u32 packed) (px-buf 'f32 (px-same 777.0 12)) (px-val 'u64 10)))
+      '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 777.0 777.0)))
+  (px-want! "copy u16 tail steps by one element"
+    (px-run half "alien_copy_u16" 1
+      (list (px-buf 'u16 '(11 22 33 44 55 66 999 999 999 999 999 999))
+            (px-buf 'u16 (px-same 777 12)) (px-val 'u64 6)))
+    '(11 22 33 44 55 66 777 777 777 777 777 777))
+  (px-want! "copy u16 vector groups and tail keep every element in place"
+    (px-run half "alien_copy_u16" 1
+      (list (px-buf 'u16 '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 999 999))
+            (px-buf 'u16 (px-same 777 24)) (px-val 'u64 22)))
+    '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 777 777))
+  (px-want! "fill rand u32 uses the exact Murmur3 mix"
+    (px-run half "alien_fill_rand_u32" 1
+      (list (px-buf 'u32 (px-same 777 8)) (px-val 'u64 6) (px-val 'u32 12345) (px-val 'f32 1.0)))
+    '(1227203258 3836781485 2461574751 2831261278 1503324788 4184089737 777 777)))
+
 ;; Locates ptxas from ALIEN_ML_PTXAS, PATH, or /usr/local/cuda/bin/ptxas, or returns nil.
 (def- find-ptxas () -> (? str) (!fs-ro !exec)
   (let ((env-p (sh/getenv-or "ALIEN_ML_PTXAS" ""))
@@ -328,6 +474,8 @@
                              (vmap (verify-module-all! "RT_CUDA_VEC_PTX" vec (expected-vec-specs))))
                         (verify-half-semantics! half hmap)
                         (verify-vec-semantics! vmap)
+                        (verify-vec-executed! vec)
+                        (verify-half-executed! half vec)
                         (if (null ptxas)
                           (print "[SKIP] m18_gir_cuda_kernels ptxas: ptxas not found")
                           (progn
