@@ -6,8 +6,8 @@
   (import png :as png)
   (import jpeg :as jpeg)
   (import image_scale_mods.fixtures :only (verify-jpg-fixtures verify-png-fixtures))
-  (import image_scale_mods.png_bombs :only (make-empty-chunk-png make-h2-adam7-png make-png-bomb verify-ma-idat64m))
-  (import image_scale_mods.bench :only (best-bomb-us best-jpg-us best-pipeline-us best-png-us make-multiscan-jpg))
+  (import image_scale_mods.png_bombs :only (make-empty-chunk-png make-h2-adam7-png make-oversized-3chunk-png make-png-bomb verify-ma-idat64m))
+  (import image_scale_mods.bench :only (best-bomb-us best-jpg-us best-oversized-us best-pipeline-us best-png-us make-multiscan-jpg))
   (export run-png-section run-jpeg-section run-image-section)
 
   ;; Runs the PNG section: 23 fixtures, M6 license, 100 MiB bomb, M1 10k-chunk gate, H2 >256 MiB Adam7 gate, and M-A >64 MiB IDAT gate.
@@ -31,16 +31,19 @@
                               (fx= (vec-len (img/image-chunks im)) 5)
                               (fx= (img/image-sample-at im 0 0 0) 0)
                               (fx= (img/image-sample-at im 16383 4099 3) 0))))))
-             (ma-ok (if (fx> (len tmp-dir) 0) (verify-ma-idat64m tmp-dir) t)))
+             (ma-ok (if (fx> (len tmp-dir) 0) (verify-ma-idat64m tmp-dir) t))
+             (oversized-us (best-oversized-us (make-oversized-3chunk-png) 3 -1)))
         (cond
           ((or (fx< bomb-us 0) (fx>= bomb-us 25000))
            (cat "FAIL: PNG 100 MiB bomb took " (str bomb-us) " us (limit 25000)"))
+          ((or (fx< oversized-us 0) (fx>= oversized-us 25000))
+           (cat "FAIL: oversized 3-chunk refusal batch took " (str oversized-us) " us (limit 25000)"))
           ((or (fx< ck1k-us 0) (fx< ck10k-us 0) (fx>= ck10k-us 100000))
            (cat "FAIL: M1 10k empty PNG chunks took " (str ck10k-us) " us (limit 100000)"))
           ((or (not h2-ok) (fx>= h2-ms 30000))
            (cat "FAIL: H2 >256 MiB Adam7 PNG failed or took " (str h2-ms) " ms (limit 30000)"))
           ((not ma-ok) "FAIL: M-A >64 MiB single/multi-IDAT PNG decode")
-          (t (cat "PNG_SCALE_OK bomb_us=" (str bomb-us) " ck10k_us=" (str ck10k-us) " h2_ms=" (str h2-ms)))))))
+          (t (cat "PNG_SCALE_OK bomb_us=" (str bomb-us) " oversized_us=" (str oversized-us) " ck10k_us=" (str ck10k-us) " h2_ms=" (str h2-ms)))))))
 
   ;; Runs the JPEG section: 15 fixtures (incl. 256x256 prog 4:2:0), 256x256 throughput gate, and H3 80-scan gate.
   ;; How the work grows with the scans is counted in tests/stdlib/growth/growth_test.aln.

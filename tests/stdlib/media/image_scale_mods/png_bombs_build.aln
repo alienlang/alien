@@ -1,7 +1,7 @@
 ;;; tests/stdlib/media/image_scale_mods/png_bombs_build.aln -- In-memory builders for the PNG bomb, empty-chunk and large Adam7 inputs.
 
 (module image_scale_mods.png_bombs_build
-  (export make-png-bomb make-empty-chunk-png make-h2-adam7-png)
+  (export make-png-bomb make-empty-chunk-png make-h2-adam7-png make-oversized-3chunk-png)
   (import deflate :as z)
   (import media_stdlib_helpers :only (rep-str))
   (import image_scale_mods.helpers :only (mk-chunk unhex zeros))
@@ -21,6 +21,13 @@
            (ck (mk-chunk "zzZz" ""))
            (idat (mk-chunk "IDAT" (z/zlib-compress (cat (bytes-byte 0) (bytes-byte 42))))))
       (cat sig (mk-chunk "IHDR" ihdr) (rep-str ck n) idat (mk-chunk "IEND" ""))))
+
+  ;; Builds a 65536-byte 3-chunk PNG whose IHDR is 2147483648x1 gray8, so the fast path must refuse it
+  ;; on dimensions before it pays for the IDAT checksum. The IDAT payload is zero bytes with a valid CRC.
+  (def make-oversized-3chunk-png () -> str
+    (let* ((sig (unhex "89504e470d0a1a0a"))
+           (ihdr (unhex "80000000000000010800000000")))
+      (cat sig (mk-chunk "IHDR" ihdr) (mk-chunk "IDAT" (zeros 65479)) (mk-chunk "IEND" ""))))
 
   ;; Builds the H2 >256 MiB Adam7 interlaced 16384x4100 RGBA PNG (268,705,288 filtered bytes, 5 output chunks).
   (def make-h2-adam7-png () -> str

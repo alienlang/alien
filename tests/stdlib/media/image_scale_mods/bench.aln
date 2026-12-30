@@ -7,7 +7,7 @@
   (import jpeg :as jpeg)
   (import media_stdlib_helpers :only (rep-str))
   (import image_scale_mods.helpers :only (unhex zeros))
-  (export make-multiscan-jpg best-bomb-us best-png-us best-jpg-us best-pipeline-us)
+  (export make-multiscan-jpg best-bomb-us best-png-us best-jpg-us best-pipeline-us best-oversized-us)
 
   ;; Builds a 512x512 4:4-luma baseline JPEG with 1 full Y scan + n small Cb scans (H3 quadratic-cloning regression).
   (def make-multiscan-jpg ((n-cb i64)) -> str
@@ -73,5 +73,27 @@
                             ((res/Ok fv) (fx= (f32-vec-len fv) 49152))))))))))
              (us (fx/ (fx- (sys-time-ns) t0) 1000)))
         (if ok (best-pipeline-us png-raw (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)) -1))))
+
+  ;; Counts refusals of file with the exact oversized-dimension error over iters decodes.
+  (def- loop-oversized ((file str) (i i64) (acc i64)) -> i64
+    (if (fx>= i 20000)
+      acc
+      (loop-oversized file (fx+ i 1)
+        (match (png/png-decode file)
+          ((res/Ok _) acc)
+          ((res/Err e) (if (equal e "png: invalid image dimensions") (fx+ acc 1) acc))))))
+
+  ;; Best total wall time in microseconds over runs batches of 20000 oversized 3-chunk refusals.
+  ;; A refusal that pays for the IDAT checksum costs about 30x a refusal that stops on dimensions,
+  ;; so the total separates the two by an order of magnitude with best-of-runs.
+  (def best-oversized-us ((file str) (runs i64) (best i64)) -> i64 !io
+    (if (fx<= runs 0)
+      best
+      (let* ((t0 (sys-time-ns))
+             (n (loop-oversized file 0 0))
+             (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+        (if (fx= n 20000)
+          (best-oversized-us file (fx- runs 1) (if (or (fx< best 0) (fx< us best)) us best))
+          -1))))
 
 )
