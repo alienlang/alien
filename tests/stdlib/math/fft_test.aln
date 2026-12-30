@@ -1556,6 +1556,88 @@
     (assert-true (vec-bits-eq? (fft/complexvec-im blue) (fft/complexvec-im blue-p) 0 10007) "bluestein fused cmul im bits")
     t))
 
+;; Packed Four-Step twiddle path (plan mode 'both') must be bit-identical to the strided oneshot path:
+;; one wrong packed index or first-tile twiddle breaks these exact comparisons.
+(def- check-plan-mode-bitexact ((n i64) (seed i64)) -> bool
+  (let* ((re (gen-sig n seed)) (im (gen-sig n (fx+ seed 991)))
+         (xp (gen-sig (fxshl n 1) (fx+ seed 37)))
+         (pb (ok-plan (fc/fft-plan-create-for n 'both) (cat "pb-" (str n))))
+         (po (ok-plan (fc/fft-plan-create-for n 'oneshot-complex) (cat "po-" (str n))))
+         (pi (ok-plan (fc/fft-plan-create-for n 'oneshot-inverse) (cat "pi-" (str n))))
+         (fb (ok-cv (fc/fft-exec-fwd-checked re im pb) (cat "fb-" (str n))))
+         (fo (ok-cv (fc/fft-exec-fwd-checked re im po) (cat "fo-" (str n))))
+         (ib (ok-cv (fc/fft-exec-inv-checked re im pb) (cat "ib-" (str n))))
+         (io (ok-cv (fc/fft-exec-inv-checked re im po) (cat "io-" (str n))))
+         (rb (ok-cv (fc/fft-exec-real-pairs-checked xp pb) (cat "rb-" (str n))))
+         (ri (ok-cv (fc/fft-exec-real-pairs-checked xp pi) (cat "ri-" (str n)))))
+    (assert-true (vec-bits-eq? (fft/complexvec-re fb) (fft/complexvec-re fo) 0 n) (cat "packed fwd re bits n=" (str n)))
+    (assert-true (vec-bits-eq? (fft/complexvec-im fb) (fft/complexvec-im fo) 0 n) (cat "packed fwd im bits n=" (str n)))
+    (assert-true (vec-bits-eq? (fft/complexvec-re ib) (fft/complexvec-re io) 0 n) (cat "packed inv re bits n=" (str n)))
+    (assert-true (vec-bits-eq? (fft/complexvec-im ib) (fft/complexvec-im io) 0 n) (cat "packed inv im bits n=" (str n)))
+    (assert-true (vec-bits-eq? (fft/complexvec-re rb) (fft/complexvec-re ri) 0 n) (cat "packed real-pairs re bits n=" (str n)))
+    (assert-true (vec-bits-eq? (fft/complexvec-im rb) (fft/complexvec-im ri) 0 n) (cat "packed real-pairs im bits n=" (str n)))
+    t))
+
+;; Bit-exact packed-vs-oneshot parity across Four-Step sizes (first tile, middle tiles, and all rows).
+(def- test-plan-mode-bitexact () -> bool
+  (progn
+    (check-plan-mode-bitexact 16384 801)
+    (check-plan-mode-bitexact 32768 802)
+    (check-plan-mode-bitexact 65536 803)
+    (check-plan-mode-bitexact 262144 804)
+    t))
+
+;; True when any lane of v[0..n) is NaN.
+(def- vec-any-nan? ((v f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((not (f64= (f64-vec-ref v i) (f64-vec-ref v i))) t)
+    (t (vec-any-nan? v (fx+ i 1) n))))
+
+;; Column-0 bit-exactness with re[0] = +Inf: the c0 = 0 tile must leave column 0 untouched (the strided path
+;; starts at j0 = 1), so multiplying by (1, +0) there would turn Inf lanes into NaN. 'both' must match the strided
+;; oneshot plan bit for bit (and introduce zero NaNs).
+(def- check-plan-mode-col0-inf ((n i64)) -> bool
+  (let* ((re (f64-vec-set (f64-vec-make n 0.0) 0 (f64/ 1.0 0.0)))
+         (im (f64-vec-make n 0.0))
+         (pb (ok-plan (fc/fft-plan-create-for n 'both) (cat "pb-inf-" (str n))))
+         (po (ok-plan (fc/fft-plan-create-for n 'oneshot-complex) (cat "po-inf-" (str n))))
+         (fb (fc/fft-exec-fwd re im pb))
+         (fo (fc/fft-exec-fwd re im po)))
+    (assert-true (vec-bits-eq? (fft/complexvec-re fb) (fft/complexvec-re fo) 0 n) (cat "packed inf fwd re bits n=" (str n)))
+    (assert-true (vec-bits-eq? (fft/complexvec-im fb) (fft/complexvec-im fo) 0 n) (cat "packed inf fwd im bits n=" (str n)))
+    (assert-true (not (vec-any-nan? (fft/complexvec-re fb) 0 n)) (cat "packed inf fwd re no NaN n=" (str n)))
+    (assert-true (not (vec-any-nan? (fft/complexvec-im fb) 0 n)) (cat "packed inf fwd im no NaN n=" (str n)))
+    t))
+
+;; Column-0 bit-exactness with im[0] = -0.0 and everything else +0.0: multiplying column 0 by (1, +0) flips -0.0
+;; signs downstream, so 'both' must match the strided oneshot plans bit for bit on both checked paths.
+(def- check-plan-mode-col0-negzero ((n i64)) -> bool
+  (let* ((re (f64-vec-make n 0.0))
+         (im (f64-vec-set (f64-vec-make n 0.0) 0 -0.0))
+         (xp (f64-vec-set (f64-vec-make (fxshl n 1) 0.0) 1 -0.0))
+         (pb (ok-plan (fc/fft-plan-create-for n 'both) (cat "pb-nz-" (str n))))
+         (po (ok-plan (fc/fft-plan-create-for n 'oneshot-complex) (cat "po-nz-" (str n))))
+         (pi (ok-plan (fc/fft-plan-create-for n 'oneshot-inverse) (cat "pi-nz-" (str n))))
+         (fb (ok-cv (fc/fft-exec-fwd-checked re im pb) (cat "fb-nz-" (str n))))
+         (fo (ok-cv (fc/fft-exec-fwd-checked re im po) (cat "fo-nz-" (str n))))
+         (rb (ok-cv (fc/fft-exec-real-pairs-checked xp pb) (cat "rb-nz-" (str n))))
+         (ri (ok-cv (fc/fft-exec-real-pairs-checked xp pi) (cat "ri-nz-" (str n)))))
+    (assert-true (vec-bits-eq? (fft/complexvec-re fb) (fft/complexvec-re fo) 0 n) (cat "packed -0.0 fwd re bits n=" (str n)))
+    (assert-true (vec-bits-eq? (fft/complexvec-im fb) (fft/complexvec-im fo) 0 n) (cat "packed -0.0 fwd im bits n=" (str n)))
+    (assert-true (vec-bits-eq? (fft/complexvec-re rb) (fft/complexvec-re ri) 0 n) (cat "packed -0.0 real-pairs re bits n=" (str n)))
+    (assert-true (vec-bits-eq? (fft/complexvec-im rb) (fft/complexvec-im ri) 0 n) (cat "packed -0.0 real-pairs im bits n=" (str n)))
+    t))
+
+;; Bit-exact column-0 parity across the reported failure sizes (Inf unchecked, -0.0 checked and real-pairs).
+(def- test-plan-mode-col0 () -> bool
+  (progn
+    (check-plan-mode-col0-inf 16384)
+    (check-plan-mode-col0-inf 32768)
+    (check-plan-mode-col0-negzero 16384)
+    (check-plan-mode-col0-negzero 32768)
+    t))
+
 ;; Runs all num.fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -1580,4 +1662,6 @@
     (test-flat-stockham 128 37)
     (test-par-stft-and-arb-fft2)
     (test-oneshot-plans)
+    (test-plan-mode-bitexact)
+    (test-plan-mode-col0)
     "ALL_TESTS_PASSED"))
