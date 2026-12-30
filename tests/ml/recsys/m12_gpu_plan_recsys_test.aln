@@ -26,12 +26,17 @@
 ;;;   refused mid-capture; the tests/ml/fixtures/m12_planrun_r16_unit.c fault unit (live plan graphs keep
 ;;;   cuBLASLt buffers, failed graph launches / post-launch copies poison with no eager rerun); and a PTX
 ;;;   audit of the 64-bit HSTU dense-bias index.
+;;; Unless --rt names a daemon, this file still builds the C daemon itself, through
+;;; rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default. The split only moved the mocks, fault unit and sanitizer
+;;; builds out. Its PTX comes from the Pure-Alien runtime catalog, so gate (1) and the R16 PTX
+;;; audit always run, and the physical gate runs whenever a GPU is here. The mock gates need ALIEN_ML_TEST_MOCK_CUDA_LIB plus
+;;; ALIEN_ML_TEST_MOCK_CUBLAS_LIB, the fault unit comes from ALIEN_ML_M12_R16_UNIT, and gate (5)
+;;; needs ALIEN_ML_M12_ASAN_BIN plus ALIEN_ML_M12_R16_UNIT_ASAN; anything this run was not
+;;; handed reports [SKIP].
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
 (import ml.bin_codec :as bc)
 (import sh :as sh)
 (import valgrind_support :as vgs)
-(import san_probe :as sp)
 (import str :as s)
 (import ml.cuda_ops :as cops)
 (import ml.gpu_ir :as ir)
@@ -66,13 +71,25 @@
       ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
       (t nil))))
 
-;; Extracts RT_CUDA_PLAN_RECSYS_PTX via the pure-Alien extractor (zero embedded C).
-(def- extract-ptx! ((cc str) (dir str) (out str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "--lib-dir" "tools/scripts/ptx"
-                               "tests/ml/w31_pure_drivers/plan_recsys_ptx.aln" cc dir out) ""))
-         (_r (check (cat "extract plan_recsys PTX: " (at r 2)) (fx= 0 (at r 0)))))
-    (read-file out)))
+;; Writes the PTX module that the Pure-Alien runtime loads under catalog key to out-path. The
+;; catalog runs in an alien-run child, because importing every emitter into this suite would
+;; dwarf the suite itself.
+(def- catalog-ptx! ((dir str) (key str) (out-path str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/path-join dir "catalog_ptx.aln"))
+         (_w (write-file script
+               (cat "(import cuda_ptx_catalog :as c)\n"
+                    "(def xa-cli-main () -> i64 (!io !fs)\n"
+                    "  (let* ((av (sys-argv)) (r (c/ptx-catalog-emit (nth 1 av))))\n"
+                    "    (if (eq (car r) 'ok) (progn (write-file (nth 2 av) (cdr r)) 0)"
+                    " (error (str (cdr r))))))\n")))
+         (r (sh/exec-cmd (list (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                               "--lib-dir" "ext/ml/rt_aln/cuda" script key out-path) "")))
+    (check (cat "catalog PTX " key ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    out-path))
+
+;; The RecSys plan module exactly as the Pure-Alien runtime loads it.
+(def- extract-ptx! ((dir str) (out str)) -> str (!io !fs !fs-ro !exec !try)
+  (read-file (catalog-ptx! dir "plan_recsys" out)))
 
 ;; Runs ptxas -v for one target and checks every kernel reports 0 spill bytes. An optional target [SKIP]s only when this
 ;; ptxas does not know it ("is not defined for option 'gpu-name'"); any other ptxas failure fails the gate.
@@ -93,12 +110,11 @@
 
 ;; Gate 1 driver.
 (def- ptxas-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((ptxas (ptxas-path))
-        (cc (sh/which "cc")))
-    (if (or (null ptxas) (null cc))
-      (let ((_m (print "[SKIP] ptxas 0-spill cert: ptxas or cc not found (set ALIEN_ML_PTXAS)"))) t)
+  (let ((ptxas (ptxas-path)))
+    (if (null ptxas)
+      (let ((_m (print "[SKIP] ptxas 0-spill cert: ptxas not found (set ALIEN_ML_PTXAS)"))) t)
       (let* ((ptx-path (sh/path-join dir "plan_recsys.ptx"))
-             (txt (extract-ptx! cc dir ptx-path))
+             (txt (extract-ptx! dir ptx-path))
              (n (count-sub txt ".visible .entry" 0 0)))
         (check "PTX has >= 13 entries" (fx>= n 13))
         (ptxas-arch! ptxas ptx-path dir "sm_80" n nil)
@@ -1129,10 +1145,7 @@
 
 ;; MEDIUM-5: the HSTU forward, dQ and dK / dV kernels index the dense bias block b * H + h in 64 bits.
 (def- r16-ptx-audit! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((cc (sh/which "cc")))
-    (if (null cc)
-      (let ((_m (print "[SKIP] R16-5 HSTU dense-bias PTX audit: cc not found"))) t)
-      (let* ((txt (extract-ptx! cc dir (sh/path-join dir "r16_recsys.ptx")))
+  (let* ((txt (extract-ptx! dir (sh/path-join dir "r16_recsys.ptx")))
              (segs (r16-entry-segs txt (list "alien_pr_hstu_fwd(" "alien_pr_hstu_dq(" "alien_pr_hstu_dkv(") nil))
              (narrow (r16-count-segs segs "mad.lo.s32 " 0))
              (tail11 (cat "cvt.u64.u32 %trdu1, %vru19;\nadd.u64 %trdu2, %trdu0, %trdu1;\nmov.u64 %vrdu12, %trdu2;\n"
@@ -1149,7 +1162,22 @@
         (check "R16-5 negative self-test: rejects 12-line chain with line 0 mutated to truncating 32-bit mul.lo.u32"
                (not (r16-all-bh2-chains (list bad-mut))))
         (print "[M12] R16-5 HSTU fwd / dQ / dK-dV dense-bias index b * H + h is 64-bit (mul.wide.u32 -> add.u64 -> mul.lo.s64) PASS")
-        t))))
+    t))
+
+;; A provided binary named by env, or nil when none was. A set path that is not executable is
+;; an error, so a stale handoff cannot look like a clean skip.
+(def- provided-bin ((env str)) -> (? str) (!io !fs-ro !exec)
+  (let ((b (sh/getenv-or env "")))
+    (cond ((equal b "") nil)
+          (t (check (cat env " must be executable") (sh/exec-p b)) b))))
+
+;; True when both mock driver libraries were provided, under the same rule.
+(def- mock-libs-p () -> bool (!io !fs-ro !exec)
+  (let ((cu (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUDA_LIB" ""))
+        (bl (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" "")))
+    (cond ((and (equal cu "") (equal bl "")) nil)
+          (t (check "ALIEN_ML_TEST_MOCK_CUDA_LIB and ALIEN_ML_TEST_MOCK_CUBLAS_LIB must both name files"
+                    (and (sh/file-p cu) (sh/file-p bl)))))))
 
 ;; Runs each R16 unit scenario and requires its pass marker.
 (def- r16-unit-run! ((bin str) (mc str) (mb str) (names (list str))) -> bool (!io !exec)
@@ -1172,47 +1200,23 @@
                       (and (fx= 0 (at r 0)) (s/contains (at r 1) (cat "R16_UNIT_PASSED " (car names)))))))
       (r16-unit-vg! vg bin mc mb (cdr names)))))
 
-;; R16-2 / R16-3: builds tests/ml/fixtures/m12_planrun_r16_unit.c with cc-argv and runs every scenario on mock CUDA.
-;; The unit's callbacks are Alien and the adapter declares them with the runtime's types, so the ABI check runs
-;; first: a drifted export-c signature would otherwise link and run.
-(def- r16-unit! ((dir str) (cc-argv (list str)) (mc str) (mb str) (tag str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-         (abi (sh/exec-cmd (list ar "--lib-dir" "lib" "tests/ml/fixtures/ml_abi_check.aln" "callbacks"
-                                 "tests/ml/fixtures/m12_planrun_r16_unit.aln" "tests/ml/fixtures/m12_planrun_r16_unit.c") ""))
-         (_abi (check (cat "R16 callback signatures: " (at abi 1) (at abi 2)) (fx= 0 (at abi 0))))
-         (pdir (sh/realpath dir))
-         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
-         (_ov (check (cat "emit PTX overlays (" tag "): " (at ov 2)) (fx= 0 (at ov 0))))
-         (bin (sh/path-join pdir (cat "m12_planrun_r16_unit_" tag)))
-         (obj (sh/path-join pdir (cat "m12_planrun_r16_unit_" tag "_aln.o")))
-         (alien (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien"))))
-                  (if (stringp w) w "build/alien")))
-         (ao (sh/exec-cmd (list alien "--lib-dir" "lib" "--caps" "ffi,io" "-O2"
-                                "--file" "tests/ml/fixtures/m12_planrun_r16_unit.aln" "--out-obj" obj) ""))
-         (_ao (check (cat "build R16 unit alien --out-obj (" tag "): " (at ao 2)) (fx= 0 (at ao 0))))
-         (w2r (rb/emit-ptx-overlays-into "." pdir "w2+w4"))
-         (_w2 (check (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
-         (w2f (cdr w2r))
-         (b (sh/exec-cmd (append cc-argv
-                                 (append (list "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                               (cat "-I" pdir) "-Iext/ml" obj "tests/ml/fixtures/m12_planrun_r16_unit.c")
-                                         (append w2f (list "-o" bin "-pthread" "-ldl" "-lm"))))
-                         ""))
-         (_b (check (cat "build R16 unit (" tag "): " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0))))
-         (scns (list "lt" "replay" "first" "copy" "slots" "pure"))
-         (_r (r16-unit-run! bin mc mb scns))
-         (_vg (if (equal tag "cc")
-                (let ((vg (sh/which "valgrind")))
-                  (if (null vg)
-                    (progn (print "[SKIP] M12 R16 unit Valgrind Memcheck: valgrind not found") t)
-                    (progn (r16-unit-vg! vg bin mc mb scns)
-                           (print "[M12] R16 PLAN_RUN graph unit Valgrind Memcheck (6/6 scenarios, 0 errors/leaks) PASS") t)))
-                t)))
-    (print (s/trim (at abi 1)))
-    (print (cat "[M12] R16 PLAN_RUN graph unit (" tag "): live plan graphs keep cuBLASLt buffers; failed replay / first "
-                "launch / post-launch copy poison with 0 eager reruns; full slot table refused before launch PASS"))
-    t))
+;; R16-2 / R16-3: runs every scenario of the provided fault unit on mock CUDA, with Valgrind
+;; over the plain build when it is here.
+(def- r16-unit! ((bin (? str)) (mc str) (mb str) (tag str)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null bin)
+    (let ((_m (print "[SKIP] R16 fault unit: set ALIEN_ML_M12_R16_UNIT"))) t)
+    (let* ((scns (list "lt" "replay" "first" "copy" "slots" "pure"))
+           (_r (r16-unit-run! bin mc mb scns))
+           (_vg (if (equal tag "cc")
+                  (let ((vg (sh/which "valgrind")))
+                    (if (null vg)
+                      (progn (print "[SKIP] M12 R16 unit Valgrind Memcheck: valgrind not found") t)
+                      (progn (r16-unit-vg! vg bin mc mb scns)
+                             (print "[M12] R16 PLAN_RUN graph unit Valgrind Memcheck (6/6 scenarios, 0 errors/leaks) PASS") t)))
+                  t)))
+      (print (cat "[M12] R16 PLAN_RUN graph unit (" tag "): live plan graphs keep cuBLASLt buffers; failed replay / first "
+                  "launch / post-launch copy poison with 0 eager reruns; full slot table refused before launch PASS"))
+      t)))
 
 ;; Every R16 session regression: dev auto-captures plans (ALIEN_ML_PLAN_CGRAPH=1), dev0 runs them eagerly.
 (def- r16-suite! ((tag str) (cpu rt/RtSession) (dev rt/RtSession) (dev0 rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
@@ -1237,29 +1241,10 @@
 ;; Sessions
 ;; ---------------------------------------------------------------------------
 
-;; Builds a mock shared object from ext/ml.
-(def- build-mock! ((dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((cc (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
-         (so (sh/path-join dir name))
-         (leaf (cond
-                 ((equal src "ext/ml/mock_libcublas.c") "mock_libcublas_fs")
-                 ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
-                 (t "")))
-         (extra (if (fx> (len leaf) 0)
-                  (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                               "--out-dir" dir "--leaf" leaf) "")))
-                    (check (cat "build " leaf ".o: " (at rf 2)) (fx= 0 (at rf 0)))
-                    (list (sh/path-join dir (cat leaf ".o"))))
-                  nil))
-         (r (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so src)
-                                 (append extra (list "-lm"))) "")))
-    (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
-    so))
-
 ;; Gate 2 on mock CUDA (and gate 5 when asan-bin is given); unit-cc is the R16 unit fixture's compiler argv.
-(def- mock-gate! ((rt-bin str) (dir str) (tag str) (unit-cc (list str))) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((mc (build-mock! dir "ext/ml/mock_libcuda.c" "mock_libcuda.so"))
-         (mb (build-mock! dir "ext/ml/mock_libcublas.c" "mock_libcublas.so"))
+(def- mock-gate! ((rt-bin str) (dir str) (tag str) (unit (? str))) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((mc (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUDA_LIB" ""))
+         (mb (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" ""))
          (env (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" mc " ALIEN_ML_CUBLAS_LIB=" mb))
          (ln (launcher! dir (cat "mock_" tag ".sh") rt-bin (cat env " ALIEN_ML_PLAN_CGRAPH=1")))
          (ln0 (launcher! dir (cat "mock0_" tag ".sh") rt-bin (cat env " ALIEN_ML_PLAN_CGRAPH=0")))
@@ -1269,7 +1254,7 @@
          (_b (check (cat "mock daemon backend: " (rt/rtsession-backend dev)) (equal (rt/rtsession-backend dev) "cuda")))
          (_r (regress-suite! tag dev nil))
          (_r16 (r16-suite! tag cpu dev dev0))
-         (_u (r16-unit! dir unit-cc mc mb (if (equal tag "asan") "asan" "cc")))
+         (_u (r16-unit! unit mc mb (if (equal tag "asan") "asan" "cc")))
          (_o (op-suite! tag cpu dev))
          (_p (plan-suite! tag cpu dev))
          (_s1 (expect-ok "stop cpu" (rt/rt-stop cpu)))
@@ -1322,28 +1307,28 @@
          (print "[M12] PyTorch CUDA parity PASS (DLRM f32 / INT8 fwd + train step, HSTU fwd + train step at bench shapes)")
          t)))))
 
-;; Gate 5: ASan + UBSan daemon on mock CUDA (direct verbs, plans, PLAN_FREE, handle release), built with the compiler
-;; san_probe proves can build and run sanitized programs ([SKIP] when none can); a build error fails.
+;; Gate 5: the provided ASan + UBSan daemon and fault unit on mock CUDA.
 (def- asan-gate! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let ((clang (sp/san-cc-or-skip! 'asan-ubsan nil "ASan gate")))
-    (if (null clang)
-      t
-      (let* ((bin (sh/path-join dir "alien_ml_rt_asan"))
-             (ov (rb/emit-ptx-overlays-into "." dir "all"))
-             (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
-             (b (sh/exec-cmd (append (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                           "-fno-omit-frame-pointer" "-ffp-contract=off")
-                                     (cdr ov)
-                                     (list "ext/ml/alien_ml_rt.c" "-o" bin
-                                           "-pthread" "-ldl" "-lm")) "")))
-        (check (cat "ASan build: " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0)))
-        (mock-gate! bin dir "asan" (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
-                                         "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
-        (print (cat "[M12] ASan + UBSan (" clang ") mock-CUDA plans + PLAN_FREE PASS"))
+  (let ((bin (provided-bin "ALIEN_ML_M12_ASAN_BIN")) (unit (provided-bin "ALIEN_ML_M12_R16_UNIT_ASAN")))
+    (if (or (null bin) (not (mock-libs-p)))
+      (let ((_m (print "[SKIP] ASan gate: set ALIEN_ML_M12_ASAN_BIN and the mock libraries"))) t)
+      (progn
+        (mock-gate! bin dir "asan" unit)
+        (print "[M12] ASan + UBSan mock-CUDA plans + PLAN_FREE PASS")
         t))))
+
+;; Checks every binary and mock library this run may have been handed, before any gate is
+;; selected, so a stale fault-unit or sanitizer path cannot pass because its gate stayed off.
+(def- check-provided-paths! () -> bool (!io !fs-ro !exec)
+  (provided-bin "ALIEN_ML_M12_R16_UNIT")
+  (provided-bin "ALIEN_ML_M12_R16_UNIT_ASAN")
+  (provided-bin "ALIEN_ML_M12_ASAN_BIN")
+  (mock-libs-p)
+  t)
 
 ;; Drives the gates.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (check-provided-paths!)
   (let* ((argv (sys-argv))
          (dir (sh/mktemp-dir "m12-gpu-plan-recsys"))
          (r (xa-try
@@ -1352,8 +1337,10 @@
                 (r16-ptx-audit! dir)
                 (let* ((ov (arg-after argv "--rt"))
                        (rt-bin (if (fx> (len ov) 0) ov (expect-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))
-                       (cc (let ((c (sh/which "cc"))) (if (stringp c) c "cc"))))
-                  (mock-gate! rt-bin dir "mock CUDA" (list cc "-std=c11" "-O1"))
+                       (mock (mock-libs-p)))
+                  (if mock
+                    (mock-gate! rt-bin dir "mock CUDA" (provided-bin "ALIEN_ML_M12_R16_UNIT"))
+                    (print "[SKIP] mock CUDA gate: set ALIEN_ML_TEST_MOCK_CUDA_LIB and ALIEN_ML_TEST_MOCK_CUBLAS_LIB"))
                   (let ((g (gpu-gate! rt-bin dir)))
                     (torch-gate! g))
                   (if (has-flag argv "--asan") (asan-gate! dir) (print "[SKIP] ASan gate: pass --asan"))

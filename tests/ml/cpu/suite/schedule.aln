@@ -57,7 +57,7 @@
     (arrange (lambda ((job Job)) -> str (first-stem (at job 1)))
       (list "m18_gemm_qmm_dispatch_fs_test" "m18_w10a_plan_p2_fs_test" "m18_w7b_hybrid_tbe_hstu_fs_test"
             "m18_w10d_cuda_shampoo_cg_fs_test" "m18_c7a_rt_lib_fs_test" "m18_c8b_audio_omni_tts_fs_test"
-            "m9_cgraph_ptx_audit_test" "m18_w8d_teardown_probes_test" "m18_w10b_path_cluster_fs_test"
+            "m9_cgraph_ptx_audit_legacy_c_test" "m18_w8d_teardown_probes_test" "m18_w10b_path_cluster_fs_test"
             "m18_gpu_launch_trace_fs_test" "m18_parquet_programs_fs_test" "m6_cuda_cert_test" "m18_bd2_dma_ops_fs_test"
             "m20_rt_cpu_selftest_ffi_test" "m18_w8d_nccl_tp_ep_fs_test" "m18_w8f_shampoo_pretrain_fs_test")
       (list "m18_etbe_frames_fs_test" "m18_w8b_cuda_core_fs_test" "m18_jagged_frames_fs_test"

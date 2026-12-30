@@ -1,0 +1,224 @@
+#!/usr/bin/env alien-run
+;;; Legacy half of the atomic embedding-bag suite: the freestanding leaf cases and the mock driver.
+;;;
+;;; The retained suite, m39_plan_emb_bwd_atom_test.aln, holds every PTX and daemon assertion and
+;;; still builds the C daemon itself for its graph gates when ALIEN_ML_RT_BIN names none, through
+;;; rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default. This file runs the leaf cases that only make sense against
+;;; the leaf object itself, then builds the mock CUDA and cuBLAS libraries and runs the retained
+;;; suite with them, so together the two files run exactly what the combined suite ran. The
+;;; cutover deletes this file with the leaf and the mock sources.
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/gpu/plan/m39_plan_emb_bwd_atom_legacy_c_test.aln --run xa-cli-main
+
+(import sh :as sh)
+(import str :as s)
+
+;; Fails closed with the given label.
+(def- check! ((label str) (pass bool)) -> bool
+  (if pass t (error label)))
+
+;; Runs a build command and returns its stdout only on success.
+(def- run! ((cmd (list str))) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (check! (cat (string-join cmd " ") "\n" (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; The host C compiler, or plain cc when PATH has none.
+(def- cc-bin () -> str (!fs-ro !exec)
+  (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
+
+;; Path of alien-run.
+(def- alien-run-path () -> str (!fs-ro !exec)
+  (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run"))))
+    (if (stringp w) w (error "alien-run not found"))))
+
+;; The arguments after the first -- of xs, or nil when there is none.
+(def- after-sep ((xs (list str))) -> (? (list str))
+  (cond ((null xs) nil)
+        ((equal (car xs) "--") (cdr xs))
+        (t (after-sep (cdr xs)))))
+
+;; The arguments meant for the retained suite: those after --, or a script's own arguments. A
+;; compiled binary run without -- carries only its --call entry, which is not a suite argument.
+(def- user-args () -> (list str) !io
+  (let* ((av (sys-argv)) (rest (after-sep av)))
+    (cond ((not (null rest)) rest)
+          ((and (pairp (cdr av)) (equal (cadr av) "--call")) nil)
+          (t (cdr av)))))
+
+;; Optimization tier for the retained suite. The default matches the ML runner, and the runner
+;; sets ALIEN_ML_LEGACY_SUITE_OPT on every mode row, so both halves always run at the same tier.
+(def- suite-opt () -> str !exec
+  (let ((o (sh/getenv-or "ALIEN_ML_LEGACY_SUITE_OPT" "-O1")))
+    (check! (cat "ALIEN_ML_LEGACY_SUITE_OPT must be -O0, -O1, -O2 or -Os, got " o)
+            (if (member o (list "-O0" "-O1" "-O2" "-Os")) t nil))
+    o))
+
+;; Compiler flags for the retained suite: its tier, plus the GC size when the runner asked for
+;; one. ALIEN_ML_LEGACY_SUITE_GC_SIZE is how the GC64K row reaches the suite this file compiles,
+;; since the companion's own --gc-size doesn't carry into that build.
+(def- suite-flags () -> (list str) !exec
+  (let ((gc (sh/getenv-or "ALIEN_ML_LEGACY_SUITE_GC_SIZE" "")))
+    (if (equal gc "")
+      (list (suite-opt))
+      (progn
+        (check! (cat "ALIEN_ML_LEGACY_SUITE_GC_SIZE must be a positive integer, got " gc)
+                (not (null (s/parse-pos-int gc))))
+        (list (suite-opt) "--gc-size" gc)))))
+
+;; Library roots as --lib-dir arguments, in order.
+(def- lib-args ((roots (list str))) -> (list str)
+  (if (null roots) nil (cons "--lib-dir" (cons (car roots) (lib-args (cdr roots))))))
+
+;; Prints captured output without adding a blank line for empty output.
+(def- show! ((txt str)) -> bool !io
+  (let ((t1 (s/rstrip-nl txt))) (if (fx> (len t1) 0) (progn (print t1) t) t)))
+
+;; Requires each fragment of lines to appear in out, or none of them to when wanted is nil. A
+;; companion built these binaries for particular gates, so it holds the run to those gates having
+;; executed: their pass lines must be there and their [SKIP] lines must not be. An exit code and
+;; a final marker alone wouldn't catch a broken handoff, because skips still pass.
+(def- check-lines! ((out str) (lines (list str)) (wanted bool)) -> bool
+  (if (null lines)
+    t
+    (progn
+      (check! (cat (if wanted "the retained suite didn't run a gate this companion built for: "
+                       "the retained suite skipped a gate this companion built for: ")
+                   (car lines))
+              (eq wanted (s/contains out (car lines))))
+      (check-lines! out (cdr lines) wanted))))
+
+;; Compiles the retained suite and runs it with env plus this suite's own arguments. Its output
+;; goes through unchanged. It must exit cleanly with its pass marker, print every fragment in
+;; ran, and print none of the [SKIP] fragments in not-skipped.
+(def- run-suite! ((tmp str) (suite str) (entry str) (roots (list str)) (env (list any)) (marker str)
+                  (ran (list str)) (not-skipped (list str)))
+  -> bool (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "retained_suite"))
+         (_c (run! (append (cons "build/alien" (suite-flags)) (lib-args roots)
+                           (list "--file" suite "--out-elf" bin))))
+         (r (sh/exec-env env (append (list bin "--call" entry "--") (user-args)) "")))
+    (show! (at r 1))
+    (if (fx> (len (s/rstrip-nl (at r 2))) 0) (print-err (s/rstrip-nl (at r 2))) nil)
+    (check! (cat suite " exited " (str (at r 0)) " or lost its " marker " marker")
+            (and (fx= (at r 0) 0) (s/contains (at r 1) marker)))
+    (check-lines! (at r 1) ran t)
+    (check-lines! (at r 1) not-skipped nil)))
+
+;; Builds one legacy mock driver library from its ext/ml C source and freestanding support object.
+(def- build-mock! ((tmp str) (src str) (name str)) -> str (!fs-ro !exec)
+  (let ((so (sh/path-join tmp (cat name ".so"))))
+    (run! (list (alien-run-path) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                "--out-dir" tmp "--leaf" (cat name "_fs")))
+    (run! (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm"))
+    so))
+
+;; Environment pairs that hand the retained suite both mock driver libraries.
+(def- mock-env ((tmp str)) -> (list any) (!fs-ro !exec)
+  (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" (build-mock! tmp "ext/ml/mock_libcuda.c" "mock_libcuda"))
+        (cons "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" (build-mock! tmp "ext/ml/mock_libcublas.c" "mock_libcublas"))))
+
+;; Exercises the freshly built freestanding object through its C ABI, including O(K) prefix sums,
+;; null-base safety, and parallelism-aware crossover checks.
+(def- leaf-driver () -> str
+  (string-join
+    (list
+      "(extern-c alloc \"calloc\" ((n u64) (size u64)) -> c-ptr)"
+      "(extern-c free-buf \"free\" ((p c-ptr)) -> void)"
+      "(extern-c mode \"w5a_cp_emb_atom_mode\" ((d c-ptr) (dl i64) (k i64) (det i64)) -> i64)"
+      "(extern-c pack \"w5a_cp_emb_blk\" ((d c-ptr) (dl i64) (k i64) (m i64) (p c-ptr) (pl i64)) -> i64)"
+      "(def- ck ((label str) (a i64) (b i64)) -> bool (if (= a b) t (error (cat label \": \" (str a) \" != \" (str b)))))"
+      "(def- desc! ((p i64) (o i64) (v i64) (d i64) (l i64) (b i64) (flags i64)) -> bool !ffi"
+      "  (ffi-write-i64 p o 4096) (ffi-write-i64 p (+ o 8) 8192) (ffi-write-i64 p (+ o 16) 12288)"
+      "  (ffi-write-i64 p (+ o 24) 16384) (ffi-write-i64 p (+ o 32) 20480) (ffi-write-i64 p (+ o 40) v)"
+      "  (ffi-write-i64 p (+ o 48) d) (ffi-write-i64 p (+ o 56) l) (ffi-write-i64 p (+ o 64) b)"
+      "  (ffi-write-i64 p (+ o 72) flags) t)"
+      "(def- hostile! ((p i64) (out i64) (off i64) (x i64)) -> bool !ffi"
+      "  (let ((saved (ffi-read-i64 p off)))"
+      "    (ffi-write-i64 p off x) (ck (cat \"unsafe mode at byte \" (str off)) (mode p 128 1 0) 0)"
+      "    (ck \"unsafe pack\" (pack p 128 1 2 out 0) -1) (ffi-write-i64 p off saved) t))"
+      "(def- empty! ((p i64) (out i64) (off i64)) -> bool !ffi"
+      "  (let ((saved (ffi-read-i64 p off))) (ffi-write-i64 p off 0)"
+      "    (ck \"no scatter for empty table\" (mode p 128 1 0) 0)"
+      "    (ck \"empty table has no CTA\" (pack p 128 1 2 out 0) 0) (ffi-write-i64 p off saved) t))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (let ((p (alloc 3 128)) (out (alloc 6 8)))"
+      "    (desc! p 0 9000 65 7 3 550) (desc! p 128 4 1 0 9 0) (desc! p 256 4 7 2 4 9)"
+      "    (ck \"null desc mode\" (mode 0 128 1 0) 0)"
+      "    (ck \"null desc pack\" (pack 0 128 1 2 out 16) -1)"
+      "    (ck \"null desc pack k=0\" (pack 0 128 0 2 out 0) -1)"
+      "    (ck \"null blk pack\" (pack p 128 1 2 0 128) -1)"
+      "    (ck \"null blk count ok\" (pack p 384 3 2 0 0) 4)"
+      "    (ck \"work qualifies\" (mode p 384 3 0) 1) (ck \"det overrides\" (mode p 384 3 1) 0)"
+      "    (ck \"strict empty table still zeroed\" (pack p 384 3 1 out 0) 4)"
+      "    (ck \"count only\" (pack p 384 3 2 out 0) 4) (ck \"short pfx slice\" (pack p 384 3 2 out 31) -1)"
+      "    (ffi-write-i64 out 32 99) (ck \"pack O(K) pfx\" (pack p 384 3 2 out 32) 4)"
+      "    (ck \"pfx[0]\" (ffi-read-i64 out 0) 0) (ck \"pfx[1]\" (ffi-read-i64 out 8) 2)"
+      "    (ck \"pfx[2] skips empty\" (ffi-read-i64 out 16) 2) (ck \"pfx[3] total\" (ffi-read-i64 out 24) 4)"
+      "    (ck \"pack canary\" (ffi-read-i64 out 32) 99) (ck \"bad mode\" (pack p 384 3 3 out 0) -1)"
+      "    (ck \"truncated descriptor\" (mode p 383 3 0) 0) (ck \"truncated pack\" (pack p 383 3 2 out 0) -1)"
+      "    (ck \"negative count\" (pack p 128 -1 2 out 0) -1) (ck \"negative slice\" (pack p 128 1 2 out -1) -1)"
+      "    (empty! p out 40) (empty! p out 48) (empty! p out 56) (empty! p out 64)"
+      "    (hostile! p out 72 64) (hostile! p out 72 48) (hostile! p out 72 768)"
+      "    (hostile! p out 0 0) (hostile! p out 16 3) (hostile! p out 24 0) (hostile! p out 32 -4)"
+      "    (hostile! p out 56 2147483648) (hostile! p out 48 -1) (hostile! p out 48 1152921504606846975)"
+      "    (hostile! p out 64 4294967296) (hostile! p out 64 4294967297)"
+      "    (desc! p 0 9000 1 0 3 8) (ffi-write-u8 p 63 16)"
+      "    (ck \"i64 offset width allows large L\" (mode p 128 1 0) 1)"
+      "    (ffi-write-i64 p 72 12) (ck \"i64 values byte overflow\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 2147483649 1 7 3 0) (ck \"i32 row ceiling\" (mode p 128 1 0) 0)"
+      "    (ffi-write-i64 p 72 4) (ck \"i64 rows not narrowed\" (mode p 128 1 0) 1)"
+      "    (desc! p 0 4 1 7 2147483647 0) (desc! p 128 4 1 7 2147483647 0)"
+      "    (ck \"aggregate grid overflow\" (pack p 256 2 2 out 0) -1) (ck \"grid overflow falls back\" (mode p 256 2 0) 0)"
+      "    (desc! p 0 4 1 7 31 0) (ck \"small table stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 128 4 1 7 1 0) (ck \"enough coalesced bags\" (mode p 256 2 0) 1)"
+      "    (desc! p 0 1 8192 8193 1 0) (ck \"wide-D B=1 L=8193 stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 1 32 8193 1 0) (ck \"single-bag L=8193 stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 4 8192 1 32 0) (ck \"wide-D B=32 under-parallel stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 100000 8192 8192 1 0) (ck \"V=100000 D=8192 L=8192 B=1 stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 65537 4096 8192 2 0) (ck \"V=65537 D=4096 L=8192 B=2 stays strict\" (mode p 128 1 0) 0)"
+      "    (desc! p 0 1 8192 8192 1 0) (desc! p 128 8193 1 256 256 0)"
+      "    (ck \"mixed 2-table under-parallel stays strict\" (mode p 256 2 0) 0)"
+      "    (desc! p 0 10000 64 16384 2048 0) (ck \"B=2048 D=64 L=16384 V=10000 atomic\" (mode p 128 1 0) 1)"
+      "    (desc! p 0 8193 1 1 100000000 0) (ck \"B=100M V=8193 D=1 L=1 atomic\" (mode p 128 1 0) 1)"
+      "    (ffi-write-i64 out 16 77)"
+      "    (ck \"B=100M O(K) 16-byte pfx\" (pack p 128 1 2 out 16) 50000000)"
+      "    (ck \"B=100M pfx[0]\" (ffi-read-i64 out 0) 0)"
+      "    (ck \"B=100M pfx[1]\" (ffi-read-i64 out 8) 50000000)"
+      "    (ck \"B=100M pfx canary\" (ffi-read-i64 out 16) 77)"
+      "    (free-buf out) (free-buf p) (print \"leaf-cases-pass\") 0))")
+    "\n"))
+
+;; Builds w5a_cuda_plan_leaves.o into tmp (auditing 0 UND / 0 relocs / strict-unpriv portably)
+;; and links the Pure-Alien C-ABI driver against it.
+(def- test-leaves! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((leaf (sh/path-join tmp "w5a_cuda_plan_leaves.o"))
+         (src (sh/path-join tmp "leaf_cases.aln")) (obj (sh/path-join tmp "leaf_cases.o"))
+         (exe (sh/path-join tmp "leaf_cases")))
+    (run! (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                "--src" "ext/ml/kernels/rt_tail_mods/w5a_cuda_plan_leaves.aln"
+                "--quoted-def" "xa-w5a-cuda-plan-leaves-src"
+                "--visibility" "hidden" "--out" leaf))
+    (check! "no undefined symbols" (equal (s/trim (run! (list "nm" "-u" leaf))) ""))
+    (write-file src (leaf-driver))
+    (run! (list "./build/alien" "--lib-dir" "lib" "--file" src "--out-obj" obj))
+    (run! (list "cc" obj leaf "-o" exe "-lm" "-pthread"))
+    (check! "ABI, null-base, O(K) pfx, and crossover cases ran" (s/contains (run! (list exe)) "leaf-cases-pass"))
+    (print "[PASS] freestanding mode, null-base guards, and O(K) prefix packing (0 UND, 0 relocations)")
+    t))
+
+;; Runs the leaf cases, then the retained suite with the mock drivers, in one scratch directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "emb_atom_legacy"
+    (lambda ((tmp str)) -> i64
+      (test-leaves! tmp)
+      (run-suite! tmp "tests/ml/gpu/plan/m39_plan_emb_bwd_atom_test.aln" "xa-cli-main"
+                  (list "lib" "tests/ml/gpu" "tests/ml/w31_pure_drivers") (mock-env tmp)
+                  "M39_PLAN_EMB_BWD_ATOM_PASS"
+                  (list "[PASS] same plan dynamically captures atomic/strict/atomic"
+                        "[PASS] atomic staging fallback retries strict once")
+                  (list "[SKIP] mock CUDA graph gates"))
+      (print "M39_PLAN_EMB_BWD_ATOM_LEGACY_C_PASS")
+      0)))

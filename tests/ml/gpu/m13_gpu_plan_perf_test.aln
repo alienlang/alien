@@ -37,15 +37,20 @@
 ;;; gate (4) checks both defenses with the mock libraries and CUDA hidden.
 ;;; tests/ml/run_ml_tests.aln runs the CPU + mock gates in its m13 section and the physical gate
 ;;; (--gpu-only --require-gpu) in its cuda section, pinning the other flags to 0.
+;;; This file still builds the C daemon itself, through rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default
+;;; and caches it; the split only moved the mock, harness, GCC and sanitizer builds out. Its PTX
+;;; comes from the Pure-Alien runtime catalog, and the CPU and physical gates always run when selected. The compiled-in harness
+;;; comes from ALIEN_ML_M13_HARNESS, the mock gates need ALIEN_ML_TEST_MOCK_CUDA_LIB plus
+;;; ALIEN_ML_TEST_MOCK_CUBLAS_LIB, gate (6) needs ALIEN_ML_M13_ASAN_BIN plus
+;;; ALIEN_ML_M13_HARNESS_ASAN, and gate (2) lives with the C build it checks; anything this run
+;;; was not handed reports [SKIP].
 ;;; Run from the repo root:
 ;;;   [ALIEN_ML_SKIP_GPU=1] build/alien -O1 --lib-dir lib --file tests/ml/gpu/m13_gpu_plan_perf_test.aln --run xa-cli-main
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/gpu/m13_gpu_plan_perf_test.aln --out-elf /tmp/m13_perf &&
 ;;;     /tmp/m13_perf --call xa-cli-main -- --asan
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
 (import sh :as sh)
 (import valgrind_support :as vgs)
-(import san_probe :as sp)
 (import str :as s)
 (import ml_gpu_pure_helpers :only (cli-has count-sub drop-n))
 
@@ -570,32 +575,20 @@
     (err-code! (cat tag " PLAN_CREATE OUTPUTS 2 0 0") r "ERR_INVALID_ARG")
     (alive! (cat tag " duplicate-output PLAN_CREATE") sess)))
 
-;; The host C compiler (cc on PATH, else plain "cc").
-(def- cc-bin () -> str (!exec !fs-ro)
-  (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
+;; A provided binary named by env, or nil when none was. A set path that is not executable is
+;; an error, so a stale handoff cannot look like a clean skip.
+(def- provided-bin ((env str)) -> (? str) (!io !fs-ro !exec)
+  (let ((b (sh/getenv-or env "")))
+    (cond ((equal b "") nil)
+          (t (check (cat env " must be executable") (sh/exec-p b)) b))))
 
-;; Builds tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln directly against alien_ml_rt_lib.c
-;; via tests/ml/ffi/shared_callers/m13_gpp_build.aln (zero embedded C) as dir/name with cc and extra flags.
-(def- perf-harness! ((dir str) (cc str) (name str) (flags (list str))) -> str (!io !fs !fs-ro !exec)
-  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-         (pdir (sh/realpath dir))
-         (hdir (sh/path-join pdir (cat name "_build")))
-         (_mk (sh/mkdir-p hdir))
-         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
-         (_ov (check (cat "emit PTX overlays (" name "): " (at ov 2)) (fx= 0 (at ov 0))))
-         (lr (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" pdir) ""))
-         (_lr (check (cat "compile freestanding rt_lib leaves (" name "): " (at lr 2)) (fx= 0 (at lr 0))))
-         (bin (sh/path-join pdir name))
-         (w2r (rb/emit-ptx-overlays-into "." pdir "w2+w4"))
-         (_w2 (check (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
-         (argv (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
-                             "--lib-dir" "tests/ml/w31_pure_drivers"
-                             "tests/ml/ffi/shared_callers/m13_gpp_build.aln" hdir pdir bin cc "--")
-                       (append flags (cons "--" (cdr w2r)))))
-         (rb-res (sh/exec-cmd argv "")))
-    (check (cat "build harness " name ": " (s/trunc (cat (at rb-res 1) (at rb-res 2)) 3000 "...")) (fx= 0 (at rb-res 0)))
-    bin))
+;; True when both mock driver libraries were provided, under the same rule.
+(def- mock-libs-p () -> bool (!io !fs-ro !exec)
+  (let ((cu (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUDA_LIB" ""))
+        (bl (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" "")))
+    (cond ((and (equal cu "") (equal bl "")) nil)
+          (t (check "ALIEN_ML_TEST_MOCK_CUDA_LIB and ALIEN_ML_TEST_MOCK_CUBLAS_LIB must both name files"
+                    (and (sh/file-p cu) (sh/file-p bl)))))))
 
 ;; TOPK_F32 overlap check on synthetic CPU and CUDA slot pairs (integer address ranges, including ranges
 ;; that end at the top of the address space); passes iff the harness prints TOPK_OVERLAP_HARNESS_OK.
@@ -1066,46 +1059,38 @@
         (check (cat arch ": expected " (str n) " zero-spill kernels, got " (str z)) (fx= z n))
         (print (cat "[M13-PERF] ptxas " arch ": " (str n) " plan kernels incl. alien_topk_f32_radix, 0 spills PASS"))))))
 
-;; Gate 1: extract RT_CUDA_PLAN_RECSYS_PTX and certify it.
+;; Writes the PTX module that the Pure-Alien runtime loads under catalog key to out-path. The
+;; catalog runs in an alien-run child, because importing every emitter into this suite would
+;; dwarf the suite itself.
+(def- catalog-ptx! ((dir str) (key str) (out-path str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/path-join dir "catalog_ptx.aln"))
+         (_w (write-file script
+               (cat "(import cuda_ptx_catalog :as c)\n"
+                    "(def xa-cli-main () -> i64 (!io !fs)\n"
+                    "  (let* ((av (sys-argv)) (r (c/ptx-catalog-emit (nth 1 av))))\n"
+                    "    (if (eq (car r) 'ok) (progn (write-file (nth 2 av) (cdr r)) 0)"
+                    " (error (str (cdr r))))))\n")))
+         (r (sh/exec-cmd (list (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                               "--lib-dir" "ext/ml/rt_aln/cuda" script key out-path) "")))
+    (check (cat "catalog PTX " key ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    out-path))
+
+;; Gate 1: certify the RecSys plan module exactly as the Pure-Alien runtime loads it. The
+;; module check runs whether or not ptxas is here, so a broken composition cannot hide.
 (def- ptxas-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((ptxas (ptxas-path)) (cc (sh/which "cc")))
-    (if (or (null ptxas) (null cc))
-      (let ((_m (print "[SKIP] ptxas 0-spill cert: ptxas or cc not found (set ALIEN_ML_PTXAS)"))) t)
-      (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-             (pdir (sh/realpath dir))
-             (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                              (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
-                                    "--out-dir" pdir "--only" "plan-ops") ""))
-             (_ov (check (cat "emit plan-ops PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
-             (ptx (sh/path-join pdir "plan_recsys.ptx"))
-             (w2c (rb/emit-ptx-overlays-into "." pdir "common"))
-             (_w2c (check (cat "build common leaf: " (str (cdr w2c))) (eq (car w2c) 'ok)))
-             (w9c (rb/emit-ptx-overlays-into "." pdir "w9c"))
-             (_w9c (check (cat "build w9c leaf: " (str (cdr w9c))) (eq (car w9c) 'ok)))
-             (b (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
-                                           "--lib-dir" "tests/ml/w31_pure_drivers"
-                                           "tests/ml/gpu/ptx_extract/m13_ptx_extract.aln" pdir ptx cc "--")
-                                     (append (cdr w2c) (cdr w9c))) ""))
-             (_b (check (cat "extract plan PTX: " (at b 1) (at b 2)) (fx= 0 (at b 0))))
-             (ptx-txt (read-file ptx))
-             (n (count-sub ptx-txt ".visible .entry" 0 0)))
-        (check "alien_topk_f32_radix is in the plan module" (s/contains ptx-txt ".visible .entry alien_topk_f32_radix("))
+  (let* ((ptxas (ptxas-path))
+         (ptx (catalog-ptx! dir "plan_recsys" (sh/path-join dir "plan_recsys.ptx")))
+         (ptx-txt (read-file ptx))
+         (n (count-sub ptx-txt ".visible .entry" 0 0)))
+    (check "alien_topk_f32_radix is in the plan module" (s/contains ptx-txt ".visible .entry alien_topk_f32_radix("))
+    (check (cat "the plan module has its 69 entries, got " (str n)) (fx= n 69))
+    (if (null ptxas)
+      (let ((_m (print "[SKIP] ptxas 0-spill cert: ptxas not found (set ALIEN_ML_PTXAS)"))) t)
+      (progn
         (ptxas-arch! ptxas ptx dir "sm_80" n nil)
         (ptxas-arch! ptxas ptx dir "sm_86" n nil)
         (ptxas-arch! ptxas ptx dir "sm_90" n nil)
         (ptxas-arch! ptxas ptx dir "sm_100" n t)))))
-
-;; Gate 2: GCC -Wall -Wextra -Werror daemon build.
-(def- gcc-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((gcc (sh/which "gcc")))
-    (if (null gcc)
-      (let ((_m (print "[SKIP] GCC -Werror build: gcc not found"))) t)
-      (let* ((w2f (rb/w2-leaf-flags "." dir))
-             (r (sh/exec-cmd (append (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                           "ext/ml/alien_ml_rt.c")
-                                     (append w2f (list "-o" (sh/path-join dir "alien_ml_rt_gcc") "-pthread" "-ldl" "-lm"))) "")))
-        (check (cat "GCC -Werror build: " (s/trunc (at r 2) 3000 "...")) (fx= 0 (at r 0)))
-        (print "[M13-PERF] GCC -std=c11 -Wall -Wextra -Werror daemon build PASS")))))
 
 ;; Writes a launcher script that exports env-prefix before exec'ing rt-bin.
 (def- launcher! ((dir str) (name str) (rt-bin str) (env-prefix str)) -> str (!io !fs !fs-ro !exec !try)
@@ -1166,27 +1151,8 @@
                 "and harness find no device, mock device refused PASS"))
     t))
 
-;; Builds a mock library from ext/ml.
-(def- build-mock! ((dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((cc (cc-bin))
-         (so (sh/path-join dir name))
-         (leaf (cond
-                 ((equal src "ext/ml/mock_libcublas.c") "mock_libcublas_fs")
-                 ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
-                 (t "")))
-         (extra (if (fx> (len leaf) 0)
-                  (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                               "--out-dir" dir "--leaf" leaf) "")))
-                    (check (cat "build " leaf ".o: " (at rf 2)) (fx= 0 (at rf 0)))
-                    (list (sh/path-join dir (cat leaf ".o"))))
-                  nil))
-         (r (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so src)
-                                 (append extra (list "-lm"))) "")))
-    (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
-    so))
-
 ;; Gate 3: CPU daemon (hb is the compiled-in harness).
-(def- cpu-gate! ((rt-bin str) (hb str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+(def- cpu-gate! ((rt-bin str) (hb (? str)) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((cpu (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu")))
          (live0 (live-handles cpu))
          (_a (alloc-suite! (cat tag " CPU") cpu nil))
@@ -1194,7 +1160,7 @@
          (_e (topk-errors! cpu))
          (_p (topk-plan-suite! (cat tag " CPU") cpu cpu nil t))
          (_d (dup-refused! (cat tag " CPU") cpu))
-         (_o (topk-overlap-run! (cat tag " CPU") hb))
+         (_o (if (null hb) (print "[SKIP] TOPK_F32 overlap harness: set ALIEN_ML_M13_HARNESS") (topk-overlap-run! (cat tag " CPU") hb)))
          (_y (self-dirty-suite! (cat tag " CPU") cpu nil))
          (pcpu (expect-ok "cpu daemon (poison)" (rt/rt-start rt-bin "cpu")))
          (_b (topk-batch-suite! (cat tag " CPU") cpu pcpu nil))
@@ -1207,9 +1173,9 @@
 
 ;; Gate 4: mock CUDA (plumbing; the mock computes the vector adds, EMBEDDING_BAG and TOPK_F32, and
 ;; with ALIEN_ML_MOCK_CUDA_BCOPY=1 the batched replay copies, so those paths are checked exactly).
-(def- mock-gate! ((rt-bin str) (dir str) (hb str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((mc (build-mock! dir "ext/ml/mock_libcuda.c" "mock_libcuda.so"))
-         (mb (build-mock! dir "ext/ml/mock_libcublas.c" "mock_libcublas.so"))
+(def- mock-gate! ((rt-bin str) (dir str) (hb (? str)) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((mc (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUDA_LIB" ""))
+         (mb (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" ""))
          (env (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" mc " ALIEN_ML_CUBLAS_LIB=" mb " ALIEN_ML_PLAN_CGRAPH=1"))
          (ln (launcher! dir (cat "mock_" tag ".sh") rt-bin env))
          (ln0 (launcher! dir (cat "mock0_" tag ".sh") rt-bin (cat env " ALIEN_ML_PLAN_CG_BIND=0")))
@@ -1234,12 +1200,13 @@
          (_nb (nobind-suite! (cat tag " mock CUDA batch-copy") devb0 t))
          (_d (dup-refused! (cat tag " mock CUDA") dev))
          (menv (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" mc) (cat "ALIEN_ML_CUBLAS_LIB=" mb) "ALIEN_ML_PLAN_CGRAPH=1"))
-         (_h1 (dupout-run! (cat tag " mock CUDA batch-copy") hb (cons "ALIEN_ML_MOCK_CUDA_BCOPY=1" menv)))
-         (_h2 (dupout-run! (cat tag " mock CUDA per-buffer copies") hb (cons "ALIEN_ML_PLAN_CG_BATCH_COPY=0" menv)))
+         (_h1 (if (null hb) (print "[SKIP] duplicate-output harness: set ALIEN_ML_M13_HARNESS")
+                (progn (dupout-run! (cat tag " mock CUDA batch-copy") hb (cons "ALIEN_ML_MOCK_CUDA_BCOPY=1" menv))
+                       (dupout-run! (cat tag " mock CUDA per-buffer copies") hb (cons "ALIEN_ML_PLAN_CG_BATCH_COPY=0" menv)))))
          (_y (self-dirty-suite! (cat tag " mock CUDA") dev t))
          (_t (topk-batch-suite! (cat tag " mock CUDA") dev pdev t))
          (_f (probe-fault-suite! (cat tag " mock CUDA") dir rt-bin env lnf log))
-         (_sp (spoof-suite! tag dir rt-bin hb mc mb))
+         (_sp (if (null hb) t (spoof-suite! tag dir rt-bin hb mc mb)))
          (_s1 (expect-ok "stop" (rt/rt-stop cpu)))
          (_s2 (expect-ok "stop" (rt/rt-stop dev)))
          (_s3 (expect-ok "stop" (rt/rt-stop dev0)))
@@ -1329,10 +1296,11 @@
              (_bp (bind-policy-suite! "physical GPU" gpu))
              (_bc (bind-cancel-suite! "physical GPU" gpu))
              (_n (nobind-suite! "physical GPU" gpu0 t))
-             (hb (perf-harness! dir (cc-bin) "m13_perf_harness_gpu" (list "-O1")))
-             (_h1 (dupout-run! "physical GPU batch-copy" hb (phys-env (list "ALIEN_ML_PLAN_CGRAPH=1"))))
-             (_h2 (dupout-run! "physical GPU per-buffer copies" hb
-                               (phys-env (list "ALIEN_ML_PLAN_CGRAPH=1" "ALIEN_ML_PLAN_CG_BATCH_COPY=0"))))
+             (hb (provided-bin "ALIEN_ML_M13_HARNESS"))
+             (_h1 (if (null hb) (print "[SKIP] physical GPU duplicate-output harness: set ALIEN_ML_M13_HARNESS")
+                    (progn (dupout-run! "physical GPU batch-copy" hb (phys-env (list "ALIEN_ML_PLAN_CGRAPH=1")))
+                           (dupout-run! "physical GPU per-buffer copies" hb
+                                        (phys-env (list "ALIEN_ML_PLAN_CGRAPH=1" "ALIEN_ML_PLAN_CG_BATCH_COPY=0"))))))
              (_y (self-dirty-suite! "physical GPU" gpu t))
              (pgpu (expect-ok "gpu daemon (poison)" (rt/rt-start ln "cuda")))
              (_t (topk-batch-suite! "physical GPU" gpu pgpu t))
@@ -1345,25 +1313,15 @@
              (_s4 (expect-ok "stop" (rt/rt-stop gpub))))
         t))))
 
-;; Gate 6: ASan + UBSan -Werror daemon on the CPU and mock CUDA gates, built with the compiler san_probe proves can
-;; build and run sanitized programs ([SKIP] when none can); a build error in the sanitized daemon fails.
+;; Gate 6: the provided ASan + UBSan daemon and harness on the CPU and mock CUDA gates.
 (def- asan-gate! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let ((clang (let ((c (sp/san-cc-or-skip! 'asan-ubsan nil "ASan gate"))) (if (stringp c) c ""))))
-    (if (fx= (len clang) 0)
-      t
-      (let* ((bin (sh/path-join dir "alien_ml_rt_asan"))
-             (ov (rb/emit-ptx-overlays-into "." dir "all"))
-             (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
-             (b (sh/exec-cmd (append (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
-                                           "-fno-omit-frame-pointer" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror")
-                                     (cdr ov)
-                                     (list "ext/ml/alien_ml_rt.c" "-o" bin "-pthread" "-ldl" "-lm")) "")))
-        (check (cat "ASan build: " (s/trunc (at b 2) 3000 "...")) (fx= 0 (at b 0)))
-        (let ((hb (perf-harness! dir clang "m13_perf_harness_asan"
-                                 (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))))
-          (cpu-gate! bin hb "asan")
-          (mock-gate! bin dir hb "asan"))
-        (print "[M13-PERF] Clang ASan + UBSan -Werror daemon: CPU + mock CUDA gates PASS")
+  (let ((bin (provided-bin "ALIEN_ML_M13_ASAN_BIN")) (hb (provided-bin "ALIEN_ML_M13_HARNESS_ASAN")))
+    (if (or (null bin) (null hb) (not (mock-libs-p)))
+      (let ((_m (print "[SKIP] ASan gate: set ALIEN_ML_M13_ASAN_BIN, ALIEN_ML_M13_HARNESS_ASAN and the mock libraries"))) t)
+      (progn
+        (cpu-gate! bin hb "asan")
+        (mock-gate! bin dir hb "asan")
+        (print "[M13-PERF] ASan + UBSan -Werror daemon: CPU + mock CUDA gates PASS")
         t))))
 
 ;; True when flag is in argv or the environment variable env is "1".
@@ -1404,17 +1362,30 @@
         (print "[M13-PERF] valgrind native Alien harness (--mode topk-overlap): 0 errors, 0 definite/indirect leaks PASS")
         t))))
 
+;; Checks every harness, sanitizer binary and mock library this run may have been handed,
+;; before any gate is selected, so a stale path cannot pass because its gate stayed off.
+(def- check-provided-paths! () -> bool (!io !fs-ro !exec)
+  (provided-bin "ALIEN_ML_M13_HARNESS")
+  (provided-bin "ALIEN_ML_M13_ASAN_BIN")
+  (provided-bin "ALIEN_ML_M13_HARNESS_ASAN")
+  (mock-libs-p)
+  t)
+
 ;; Runs the selected gates in dir; returns how many real test gates (CPU, mock CUDA, physical GPU) executed.
 (def- run-gates! ((dir str) (argv (list str)) (full bool)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((_x (if full (ptxas-gate! dir) t))
-         (_g (if full (gcc-gate! dir) t))
+         (_g (if (and full (not (equal (sh/getenv-or "ALIEN_ML_M13_GCC_GATE" "") "1")))
+               (print "[SKIP] GCC -Werror build: gate (2) runs in the legacy companion suite")
+               t))
          (rt-bin (expect-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
          (nf (if full
-               (let* ((hb (perf-harness! dir (cc-bin) "m13_perf_harness" (list "-O1")))
+               (let* ((hb (provided-bin "ALIEN_ML_M13_HARNESS"))
                       (_c (cpu-gate! rt-bin hb "gcc"))
-                      (_v (valgrind-harness! hb))
-                      (_m (mock-gate! rt-bin dir hb "gcc")))
-                 2)
+                      (_v (if (null hb) t (valgrind-harness! hb)))
+                      (mock (mock-libs-p))
+                      (_m (if mock (mock-gate! rt-bin dir hb "gcc")
+                            (print "[SKIP] mock CUDA gate: set ALIEN_ML_TEST_MOCK_CUDA_LIB and ALIEN_ML_TEST_MOCK_CUBLAS_LIB"))))
+                 (if mock 2 1))
                0))
          (ng (gpu-gate-gated! rt-bin dir argv))
          (_a (if (and full (flag-or-env argv "--asan" "ALIEN_ML_M13_ASAN"))
@@ -1425,6 +1396,7 @@
 ;; Drives the gates (--gpu-only skips the ptxas, GCC, CPU and mock gates). Contradictory gating fails
 ;; before any work, and the pass marker needs at least one real gate to have executed.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (check-provided-paths!)
   (let* ((argv (sys-argv))
          (conflict (mode-conflict argv))
          (_k (check (cat "conflicting gating: " (if (stringp conflict) conflict "")) (null conflict)))

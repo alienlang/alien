@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys_perf/sequence/m13_cr6_hstu_fast_test.aln -- CR6-W2 shared-memory tiled CUDA HSTU_ATTN_FWD / HSTU_ATTN_BWD.
 ;;;
-;;; Gate 1 (cc + ptxas): the 12 entries of RT_CUDA_HSTU_FAST_PTX_SRC (ext/ml/rt_cuda_hstu_fast.h) assemble with
-;;;   0 stack frame, 0 spill bytes and no warnings on sm_80, sm_86, sm_90 and sm_100 ([SKIP] when cc or ptxas is
+;;; Gate 1 (ptxas): the 12 fast entries the Pure-Alien emitter writes assemble with
+;;;   0 stack frame, 0 spill bytes and no warnings on sm_80, sm_86, sm_90 and sm_100 ([SKIP] when ptxas is
 ;;;   missing; sm_100 [SKIP]s on a ptxas without it).
 ;;; Gate 2 (cc): tests/ml/runtime_leaves/static_c_drivers/hstu_fast_cache.aln, a pure Alien program linked with
 ;;;   ext/ml/alien_ml_rt.c, runs 18 CUDA sessions under ALIEN_ML_HSTU_FAST=2 and checks the CUfunction cache:
@@ -27,12 +27,15 @@
 ;;;
 ;;; Run from the repo root: build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/sequence/m13_cr6_hstu_fast_test.aln --run main
 ;;; (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one from ext/ml).
+;;; The live gate still builds the plain C daemon itself when ALIEN_ML_RT_BIN names none, through
+;;; rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default. Gate 2 runs harness binaries it is handed
+;;; (ALIEN_ML_HSTU_FAST_HARNESS_NATIVE, ALIEN_ML_HSTU_FAST_HARNESS_ASAN and
+;;; ALIEN_ML_TEST_MOCK_CUDA_LIB), and the ASan daemon likewise comes from
+;;; ALIEN_ML_HSTU_FAST_ASAN_BIN; without them those parts [SKIP].
 
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
 (import sh :as sh)
 (import str :as s)
-(import san_probe :as sp)
 (import ml_common_helpers :as mh)
 (import ml_recsys_perf_common_pure_helpers :only (rnd-lens))
 (import ml_recsys_perf_pure_helpers :only (cli-has f64-abs iv nans offs-of))
@@ -77,12 +80,6 @@
     (check (cat "emit hstu-fast overlay: " (at r 2)) (fx= 0 (at r 0)))
     gen))
 
-;; What macro nm stands for in defs, the output of cc -E -dM.
-(def- macro ((defs str) (nm str)) -> str
-  (let* ((mark (cat "\n#define " nm " ")) (p (string-find defs mark 0)))
-    (check (cat "the C header defines no macro " nm) (fx>= p 0))
-    (sub defs (fx+ p (len mark)) (string-find defs "\n" (fx+ p 1)))))
-
 ;; Position of the quote that ends the C string literal whose text starts at i.
 (def- literal-end ((e str) (i i64)) -> i64
   (case (byte e i) ((34) i) ((92) (literal-end e (fx+ i 2))) (else (literal-end e (fx+ i 1)))))
@@ -95,50 +92,50 @@
         (check (cat "unknown C escape at " (str k)) (not (null c)))
         (unescape x (fx+ k 2) (cons (cdr c) (cons (sub x i k) acc)))))))
 
-;; The bytes of a C string expression from i on: adjacent literals, and macros of defs that stand for more of them.
-(def- c-string ((defs str) (e str) (i i64) (acc (list str))) -> str
+;; The bytes of every C string literal in e from i on, joined in order.
+(def- literals ((e str) (i i64) (acc (list str))) -> str
   (cond
     ((fx>= i (len e)) (string-join (reverse acc) ""))
-    ((fx= (byte e i) 32) (c-string defs e (fx+ i 1) acc))
     ((fx= (byte e i) 34)
-     (let ((j (literal-end e (fx+ i 1)))) (c-string defs e (fx+ j 1) (cons (unescape (sub e (fx+ i 1) j) 0 nil) acc))))
-    (t (let* ((sp (string-find e " " i)) (j (if (fx< sp 0) (len e) sp)))
-         (c-string defs e j (cons (c-string defs (macro defs (sub e i j)) 0 nil) acc))))))
+     (let ((j (literal-end e (fx+ i 1))))
+       (literals e (fx+ j 1) (cons (unescape (sub e (fx+ i 1) j) 0 nil) acc))))
+    (t (literals e (fx+ i 1) acc))))
 
-;; Gate 1 driver: reads RT_CUDA_HSTU_FAST_PTX_SRC as cc defines it for a file without the runtime, and certifies it on four
-;; targets.
+;; One PTX macro of the generated overlay header: its string literals, up to the next definition.
+;; The standalone module holds the 12 fast entries, so the tensor-core group stays out.
+(def- ptx-macro ((src str) (nm str)) -> str
+  (let* ((mark (cat "#define " nm " ")) (i (string-find src mark 0))
+         (_i (check (cat "the generated overlay defines no macro " nm) (fx>= i 0)))
+         (j (string-find src "\n#define " i))
+         (k (string-find src "\n#endif" i))
+         (end (cond ((and (fx>= j 0) (fx>= k 0)) (if (fx< j k) j k)) ((fx>= j 0) j) (t k))))
+    (check (cat "unterminated macro " nm) (fx> end i))
+    (literals (sub src (fx+ i (len mark)) end) 0 nil)))
+
+;; Gate 1 driver: reads the 12 fast entries from the generated Pure-Alien overlay, and certifies
+;; them on four targets. Counting the entries runs whether or not ptxas is here.
 (def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((cc (sh/which "cc"))
-         (pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
-         (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas"))))
-    (if (null cc)
-      (print "[SKIP] fast HSTU ptxas gate: cc not found")
-      (let* ((gen (emit-hstu-overlay! dir))
-             (ptx (sh/path-join dir "hstu_fast.ptx"))
-             (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" gen) "-Iext/ml" "-E" "-dM"
-                                   "-include" "rt_cuda_hstu_fast.h" "-x" "c" "/dev/null") ""))
-             (_r (check (cat "read the PTX macros: " (at r 2)) (fx= 0 (at r 0))))
-             (txt (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                       (c-string (cat "\n" (at r 1)) "RT_CUDA_HSTU_FAST_PTX_SRC" 0 nil)))
-             (_o (check "write the PTX" (sh/write-atomic ptx txt 384)))
-             (n (mh/count-sub txt ".visible .entry" 0 0)))
-        (check (cat "fast HSTU PTX has 12 entries, got " (str n)) (fx= n 12))
-        (if (null ptxas)
-          (print "[SKIP] fast HSTU ptxas gate: ptxas not found (set ALIEN_ML_PTXAS)")
-          (progn
-            (ptxas-arch! ptxas ptx dir "sm_80" n nil)
-            (ptxas-arch! ptxas ptx dir "sm_86" n nil)
-            (ptxas-arch! ptxas ptx dir "sm_90" n nil)
-            (ptxas-arch! ptxas ptx dir "sm_100" n t)))))
+  (let* ((pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
+         (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas")))
+         (gen (emit-hstu-overlay! dir))
+         (ptx (sh/path-join dir "hstu_fast.ptx"))
+         (txt (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                   (ptx-macro (read-file (sh/path-join gen "rt_cuda_hstu_fast_ptx.h")) "RT_CUDA_HSTU_FF_PTX_SRC")))
+         (_o (check "write the PTX" (sh/write-atomic ptx txt 384)))
+         (n (mh/count-sub txt ".visible .entry" 0 0)))
+    (check (cat "fast HSTU PTX has 12 entries, got " (str n)) (fx= n 12))
+    (if (null ptxas)
+      (print "[SKIP] fast HSTU ptxas gate: ptxas not found (set ALIEN_ML_PTXAS)")
+      (progn
+        (ptxas-arch! ptxas ptx dir "sm_80" n nil)
+        (ptxas-arch! ptxas ptx dir "sm_86" n nil)
+        (ptxas-arch! ptxas ptx dir "sm_90" n nil)
+        (ptxas-arch! ptxas ptx dir "sm_100" n t)))
     t))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: CUfunction cache lifecycle (pure Alien harness)
 ;; ---------------------------------------------------------------------------
-
-;; The lifecycle harness, and the program that links it with the C runtime. ext/ml/alien_ml_rt.c is compiled as it is.
-(def- harness-path () -> str "tests/ml/runtime_leaves/static_c_drivers/hstu_fast_cache.aln")
-(def- linker-path () -> str "tests/ml/runtime_leaves/static_c_drivers/link_driver.aln")
 
 ;; Runs the harness against one driver ("-" = real libcuda): pass marker and no sanitizer report.
 (def- run-case! ((label str) (bin str) (env (list str)) (driver str)) -> bool (!io !exec !try)
@@ -150,85 +147,35 @@
     (print (cat "[PASS] " label))
     t))
 
-;; SHA-256 over every ext/ml .c / .h and ext/ml/kernels source, topic folders included (name and contents, sorted).
-(def- src-digest () -> str !fs-ro
-  (let* ((ch (digest-parts "ext/ml" (s/sort-strings (sys-readdir "ext/ml")) nil))
-         (kn (digest-aln-parts "ext/ml/kernels" (rb/kernel-source-files "ext/ml/kernels") nil)))
-    (s/bytes-to-hex (sha256 (string-join (append ch kn) "\n")))))
+;; One harness variant against the mock driver and, when live, the real one.
+(def- harness-variant! ((label str) (bin str) (env (list str)) (mock str) (live bool)) -> bool (!io !exec !try)
+  (run-case! (cat label ": mock CUDA, 18 sessions, ALIEN_ML_HSTU_FAST=2 (C1 eviction, C2 context, C3 shutdown, C4 opt-in)")
+             bin env mock)
+  (if live
+    (run-case! (cat label ": live CUDA, 18 sessions, ALIEN_ML_HSTU_FAST=2 (C1 eviction, C2 context, C3 shutdown, C4 opt-in)")
+               bin env "-")
+    (print (cat "[SKIP] " label " live CUDA: set ALIEN_ML_HSTU_FAST_GPU=1 within an exclusive GPU allocation")))
+  t)
 
-;; Tail loop of src-digest: "name:sha256" of each .c / .h entry under dir.
-(def- digest-parts ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
-  (cond
-    ((null names) (reverse acc))
-    ((or (s/ends-with (car names) ".c") (s/ends-with (car names) ".h"))
-     (digest-parts dir (cdr names)
-                   (cons (cat (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car names))))))
-                         acc)))
-    (t (digest-parts dir (cdr names) acc))))
-
-;; Tail loop of src-digest: "kernels/name:sha256" of each .aln / .als source under dir.
-(def- digest-aln-parts ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
-  (cond
-    ((null names) (reverse acc))
-    ((or (s/ends-with (car names) ".aln") (s/ends-with (car names) ".als"))
-     (digest-aln-parts dir (cdr names)
-                       (cons (cat "kernels/" (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car names))))))
-                             acc)))
-    (t (digest-aln-parts dir (cdr names) acc))))
-
-;; Builds one harness variant (reusing a build in ALIEN_ML_HSTU_FAST_HARNESS_DIR whose recorded source and flags
-;; and ext/ml digest match, so a sanitizer build can happen outside the GPU allocation), runs it on the mock driver and,
-;; when live, on the real driver.
-(def- variant! ((label str) (cc str) (flags (list str)) (env (list str)) (dir str) (mock str) (live bool)) -> bool
-  (!io !fs !fs-ro !exec !try)
-  (let* ((hdir (sh/getenv-or "ALIEN_ML_HSTU_FAST_HARNESS_DIR" ""))
-         (bdir (if (and (fx> (len hdir) 0) (sh/dir-p hdir)) hdir dir))
-         (bin (sh/path-join bdir (cat "hfc_" label)))
-         (stamp (sh/path-join bdir (cat "hfc_" label ".stamp")))
-         (key (cat cc "\n" (string-join flags " ") "\n" (src-digest) "\n" (read-file (linker-path)) (read-file (harness-path))))
-         (fresh (and (sh/exec-p bin) (sh/file-p stamp) (equal (read-file stamp) key))))
-    (if fresh
-      (print (cat "[INFO] " label " harness reused from " bdir))
-      (let* ((pdir (sh/realpath dir))
-             (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
-             (_ov (check (cat "emit PTX overlays (" label "): " (str (cdr ov))) (eq (car ov) 'ok)))
-             (b (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
-                                           "--lib-dir" "tests/ml/w31_pure_drivers" (linker-path) bin cc (harness-path))
-                                     flags
-                                     (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                           "-I." "-Iext/ml" "-Dmain=rt_daemon_main" "-include" "alien_ml_rt.c")
-                                     (cdr ov))
-                             "")))
-        (check (cat "build " label " harness: " (at b 2)) (fx= 0 (at b 0)))
-        (check "write harness stamp" (sh/write-atomic stamp key 384))))
-    (run-case! (cat label ": mock CUDA, 18 sessions, ALIEN_ML_HSTU_FAST=2 (C1 eviction, C2 context, C3 shutdown, C4 opt-in)")
-               bin env mock)
-    (if live
-      (run-case! (cat label ": live CUDA, 18 sessions, ALIEN_ML_HSTU_FAST=2 (C1 eviction, C2 context, C3 shutdown, C4 opt-in)")
-                 bin env "-")
-      (print (cat "[SKIP] " label " live CUDA: set ALIEN_ML_HSTU_FAST_GPU=1 within an exclusive GPU allocation")))
-    t))
-
-;; Gate 2 driver: builds the mock driver, runs the native and ASan + UBSan variants.
-(def- cache-gate! ((dir str) (live bool)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((cc (sh/which "cc")))
-    (if (null cc)
-      (print "[SKIP] fast HSTU cache gate: cc not found")
-      (let* ((mock (sh/path-join dir "mock_libcuda.so"))
-             (mf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                    "--out-dir" dir "--leaf" "mock_libcuda_fs") ""))
-             (_mf (check (cat "build mock_libcuda_fs.o: " (at mf 2)) (fx= 0 (at mf 0))))
-             (m (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" mock
-                                   "ext/ml/mock_libcuda.c" (sh/path-join dir "mock_libcuda_fs.o")) ""))
-             (_m (check (cat "build mock libcuda: " (at m 2)) (fx= 0 (at m 0))))
-             (asan (sp/probe-sanitizer-cc 'asan-ubsan nil)))
-        (variant! "native" cc (list "-O2" "-march=native") nil dir mock live)
-        (if (eq (car asan) 'ok)
-          (variant! "asan-ubsan" (cdr asan) (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
-                                                  "-fno-omit-frame-pointer")
-                    (list "ASAN_OPTIONS=abort_on_error=1:detect_leaks=0:protect_shadow_gap=0"
-                          "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1") dir mock live)
-          (print (cat "[SKIP] asan-ubsan harness: " (cdr asan))))))
+;; Gate 2 driver: runs the provided native and sanitized harness binaries. A set path that is
+;; not executable is an error, so a stale handoff cannot look like a clean skip.
+(def- cache-gate! ((live bool)) -> bool (!io !fs-ro !exec !try)
+  (let ((native (sh/getenv-or "ALIEN_ML_HSTU_FAST_HARNESS_NATIVE" ""))
+        (asan (sh/getenv-or "ALIEN_ML_HSTU_FAST_HARNESS_ASAN" ""))
+        (mock (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUDA_LIB" "")))
+    (if (equal native "")
+      (print "[SKIP] fast HSTU cache gate: set ALIEN_ML_HSTU_FAST_HARNESS_NATIVE and ALIEN_ML_TEST_MOCK_CUDA_LIB")
+      (progn
+        (check "the native harness and mock driver must exist" (and (sh/exec-p native) (sh/file-p mock)))
+        (harness-variant! "native" native nil mock live)
+        (if (equal asan "")
+          (print "[SKIP] asan-ubsan harness: set ALIEN_ML_HSTU_FAST_HARNESS_ASAN")
+          (progn
+            (check "the sanitized harness must be executable" (sh/exec-p asan))
+            (harness-variant! "asan-ubsan" asan
+                              (list "ASAN_OPTIONS=abort_on_error=1:detect_leaks=0:protect_shadow_gap=0"
+                                    "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+                              mock live)))))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -495,25 +442,12 @@
     (check "write launcher" (sh/write-atomic path (cat "#!/bin/sh\nexport " env "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
     path))
 
-;; The ASan + UBSan daemon: ALIEN_ML_HSTU_FAST_ASAN_BIN when executable (prebuilt outside the GPU allocation),
-;; else a build with the compiler san_probe proves can link the sanitizers ([SKIP] and nil without one).
-(def- asan-daemon ((dir str)) -> (? str) (!io !fs !fs-ro !exec !try)
+;; The ASan + UBSan daemon, which ALIEN_ML_HSTU_FAST_ASAN_BIN names when one was built for this
+;; run. Without it the live gate keeps the plain daemon, exactly as a host with no sanitizer did.
+(def- asan-daemon ((dir str)) -> (? str) (!io !fs-ro !exec)
   (let ((pre (sh/getenv-or "ALIEN_ML_HSTU_FAST_ASAN_BIN" "")))
-    (if (and (fx> (len pre) 0) (sh/exec-p pre))
-      pre
-      (let ((cc (sp/san-cc-or-skip! 'asan-ubsan nil "ASan + UBSan fast daemon")))
-        (if (null cc)
-          nil
-          (let* ((bin (sh/path-join dir "alien_ml_rt_asan"))
-                 (ov (rb/emit-ptx-overlays-into "." dir "all"))
-                 (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
-                 (b (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                               "-fno-omit-frame-pointer" "-ffp-contract=off" "-fno-fast-math")
-                                         (cdr ov)
-                                         (list "ext/ml/alien_ml_rt.c" "-o"
-                                               bin "-pthread" "-ldl" "-lm")) "")))
-            (check (cat "ASan build: " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0)))
-            bin))))))
+    (cond ((and (fx> (len pre) 0) (sh/exec-p pre)) pre)
+          (t (let ((_m (print "[SKIP] ASan + UBSan fast daemon: set ALIEN_ML_HSTU_FAST_ASAN_BIN"))) nil)))))
 
 ;; Starts the three daemons, runs the live suite and stops them even when a check fails.
 (def- live! ((bin str) (dir str) (asan bool)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -533,14 +467,31 @@
     (check (cat "live suite: " (str (at r 1))) (eq (at r 0) 'ok))
     (if (null abin) t (print "[PASS] the fast daemon above was the ASan + UBSan build"))))
 
+;; A provided path named by env must exist (and run, when executable). Checking every handoff
+;; before any gate is selected keeps a stale path from passing just because its gate stayed off.
+(def- provided-path! ((env str) (executable bool)) -> bool (!fs-ro !exec)
+  (let ((path (sh/getenv-or env "")))
+    (if (equal path "")
+      t
+      (check (cat env (if executable " must be executable: " " must name a file: ") path)
+             (if executable (sh/exec-p path) (sh/file-p path))))))
+
+;; Checks every binary and library this run may have been handed, selected or not.
+(def- check-provided-paths! () -> bool (!fs-ro !exec)
+  (provided-path! "ALIEN_ML_HSTU_FAST_HARNESS_NATIVE" t)
+  (provided-path! "ALIEN_ML_HSTU_FAST_HARNESS_ASAN" t)
+  (provided-path! "ALIEN_ML_TEST_MOCK_CUDA_LIB" nil)
+  (provided-path! "ALIEN_ML_HSTU_FAST_ASAN_BIN" t))
+
 ;; Runs the gates with scratch cleanup even on a failing assertion.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (check-provided-paths!)
   (let* ((dir (sh/mktemp-dir "alien-cr6-hstu"))
          (live (equal (sh/getenv-or "ALIEN_ML_HSTU_FAST_GPU" "0") "1"))
          (asan (or (cli-has (sys-argv) "--asan") (equal (sh/getenv-or "ALIEN_ML_HSTU_FAST_ASAN" "0") "1")))
          (r (xa-try (lambda ()
                       (ptx-gate! dir)
-                      (cache-gate! dir live)
+                      (cache-gate! live)
                       (if live
                         (live! (mh/resolve-daemon!) dir asan)
                         (print "[SKIP] live CUDA HSTU parity: set ALIEN_ML_HSTU_FAST_GPU=1 within an exclusive GPU allocation"))))))

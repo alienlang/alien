@@ -18,8 +18,13 @@
 ;;;       on NaN/Inf/-0.0/zero-row edge cases (bucketize, argsort, RowWiseAdagrad, EmbeddingBag),
 ;;;       a scalar-built CPU daemon matches the native one (4b), and a captured CUDA Graph
 ;;;       plan replays bit-identically to the CPU plan (4c).
+;;; Unless --rt names a daemon, this file still builds the C daemon itself, through
+;;; rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default, plus its sanitized build for the PLAN_FREE leak check.
+;;; The split only moved the mock driver, scalar daemon and C header check out. The PTX comes from
+;;; the Pure-Alien runtime catalog, and gates (1), (2) and the interpreter half of (4) always run. The mock gates need
+;;; ALIEN_ML_TEST_MOCK_CUDA_LIB to name a mock driver library, and gate (4b) needs
+;;; ALIEN_ML_M10_SCALAR_RT_BIN to name a scalar-built daemon; without them those gates [SKIP].
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
 (import ml.ptx_interp :as pi)
 (import ml.simt_sim :as sim)
 (import ml.bin_codec :as bc)
@@ -52,55 +57,21 @@
 (def- alien-run-path () -> str (!fs-ro !exec)
   (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
 
-;; Text of the C string literals in src from position i up to the semicolon that ends their declaration. The overlay emitter
-;; writes three escapes, and any other one is an error.
-(def- literal-text ((src str) (i i64) (quoted bool) (sb !strbuf)) -> str
-  (let ((c (if (fx< i (len src)) (byte src i) (error "M10: C declaration without an end"))))
-    (cond
-      ((fx= c 34) (literal-text src (fx+ i 1) (not quoted) sb))
-      ((not quoted) (if (fx= c 59) (strbuf-to-str sb) (literal-text src (fx+ i 1) nil sb)))
-      ((fx= c 92)
-       (let ((e (byte src (fx+ i 1))))
-         (cond ((fx= e 110) (literal-text src (fx+ i 2) t (strbuf-push-byte! sb 10)))
-               ((or (fx= e 34) (fx= e 92)) (literal-text src (fx+ i 2) t (strbuf-push-byte! sb e)))
-               (t (error (cat "M10: unexpected escape \\" (sub src (fx+ i 1) (fx+ i 2)) " in a C string"))))))
-      (t (literal-text src (fx+ i 1) t (strbuf-push-byte! sb c))))))
-
-;; Value of the C array nm, which src has to define exactly once.
-(def- c-string-array ((src str) (nm str)) -> str
-  (let* ((decl (cat "static const char " nm "[]")) (i (string-find src decl 0)) (from (fx+ i (len decl))))
-    (cond ((fx< i 0) (error (cat "M10: no definition of " nm)))
-          ((fx>= (string-find src decl from) 0) (error (cat "M10: two definitions of " nm)))
-          (t (literal-text src from nil (strbuf-new 262144))))))
-
-;; The preprocessor flags among flags, which can also name leaf objects.
-(def- cpp-flags ((flags (list str))) -> (list str)
-  (cond ((null flags) nil)
-        ((or (s/starts-with (car flags) "-D") (s/starts-with (car flags) "-I")) (cons (car flags) (cpp-flags (cdr flags))))
-        (t (cpp-flags (cdr flags)))))
-
-;; Writes the RT_CUDA_PLAN_OPS_PTX that the C runtime embeds, as cc sees it, to out-path. RT_CUDA_PLAN_OPS_PTX_ONLY leaves out the
-;; launch wrappers, which need the daemon.
-(def- extract-ptx! ((cc str) (tmpdir str) (out-path str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((pdir (sh/realpath tmpdir))
-         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list (alien-run-path) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
-                                "--out-dir" pdir "--only" "plan-ops") ""))
-         (_ov (check (cat "emit plan-ops PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
-         (w2c (rb/emit-ptx-overlays-into "." pdir "common"))
-         (_w2 (check (cat "build common leaf: " (str (cdr w2c))) (eq (car w2c) 'ok)))
-         (w9c (rb/emit-ptx-overlays-into "." pdir "w9c"))
-         (_w9 (check (cat "build w9c leaf: " (str (cdr w9c))) (eq (car w9c) 'ok)))
-         (argv (append (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX" "-DRT_CUDA_PLAN_OPS_PTX_ONLY=1"
-                             (cat "-I" pdir) "-Iext/ml")
-                       (cpp-flags (cdr w2c)) (cpp-flags (cdr w9c))
-                       (list "-include" "rt_common.h" "-include" "rt_cuda_plan_ops.h" "-x" "c" "/dev/null")))
-         (syn (sh/exec-cmd (append argv (list "-fsyntax-only")) ""))
-         (_syn (check (cat "compile rt_cuda_plan_ops.h: " (at syn 2)) (fx= 0 (at syn 0))))
-         (pre (sh/exec-cmd (append argv (list "-E" "-P")) ""))
-         (_pre (check (cat "preprocess rt_cuda_plan_ops.h: " (at pre 2)) (fx= 0 (at pre 0)))))
-    (sh/write-atomic out-path (c-string-array (at pre 1) "RT_CUDA_PLAN_OPS_PTX") 384)
-    t))
+;; Writes the PTX module that the Pure-Alien runtime loads under catalog key to out-path. The
+;; catalog runs in an alien-run child, because importing every emitter into this suite would
+;; dwarf the suite itself.
+(def- catalog-ptx! ((dir str) (key str) (out-path str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/path-join dir "catalog_ptx.aln"))
+         (_w (write-file script
+               (cat "(import cuda_ptx_catalog :as c)\n"
+                    "(def xa-cli-main () -> i64 (!io !fs)\n"
+                    "  (let* ((av (sys-argv)) (r (c/ptx-catalog-emit (nth 1 av))))\n"
+                    "    (if (eq (car r) 'ok) (progn (write-file (nth 2 av) (cdr r)) 0)"
+                    " (error (str (cdr r))))))\n")))
+         (r (sh/exec-cmd (list (alien-run-path) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                               "--lib-dir" "ext/ml/rt_aln/cuda" script key out-path) "")))
+    (check (cat "catalog PTX " key ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    out-path))
 
 ;; Runs ptxas for one gpu-name and returns (ok . stdout-plus-stderr) or (err . msg).
 (def- run-ptxas ((ptxas str) (ptx-path str) (tmpdir str) (gpu-name str)) -> (pair sym str) !exec
@@ -140,11 +111,8 @@
     (if (null ptxas-opt)
       (let ((_m (print "[SKIP] ptxas 0-spill cert: ptxas not found (set ALIEN_ML_PTXAS or PTXAS_BIN)"))) t)
       (let* ((ptxas (if (stringp ptxas-opt) ptxas-opt "ptxas"))
-             (cc-opt (sh/which "cc"))
-             (_cc (check "cc needed to read the embedded PTX" (and (not (null cc-opt)) (stringp cc-opt))))
-             (cc (if (stringp cc-opt) cc-opt "cc"))
              (ptx (sh/path-join tmpdir "plan_ops.ptx"))
-             (_ex (extract-ptx! cc tmpdir ptx))
+             (_ex (catalog-ptx! tmpdir "plan_ops" ptx))
              (r80 (run-ptxas ptxas ptx tmpdir "sm_80"))
              (_80 (check (cat "ptxas sm_80: " (cdr r80)) (eq 'ok (car r80))))
              (_s80 (assert-zero-spills "sm_80" (cdr r80) 17))
@@ -203,19 +171,18 @@
 ;; Mock-CUDA E2E: compile mock_libcuda.so + a launcher binary preloading it.
 ;; ---------------------------------------------------------------------------
 
-;; Builds ext/ml/mock_libcuda.so under tmpdir with -Wall -Wextra -Werror.
-(def- build-mock-cuda! ((tmpdir str)) -> str (!fs !fs-ro !exec !try)
-  (let* ((cc-opt (sh/which "cc"))
-         (cc (if (stringp cc-opt) cc-opt "cc"))
-         (so (sh/path-join tmpdir "mock_libcuda.so"))
-         (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
-         (_cf (check (cat "build mock_libcuda_fs.o: " (at rf 2)) (fx= 0 (at rf 0))))
-         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                               "-fPIC" "-shared" "-Iext/ml"
-                               "-o" so "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o")) "")))
-    (check (cat "build mock_libcuda.so: " (at r 2)) (fx= 0 (at r 0)))
-    so))
+;; The provided mock CUDA library, or nil when none was. A set path that is not a file is an
+;; error, so a half-configured run cannot look like a clean skip.
+(def- mock-lib () -> (? str) (!io !fs-ro !exec)
+  (let ((cu (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUDA_LIB" "")))
+    (cond ((equal cu "") nil)
+          (t (check "ALIEN_ML_TEST_MOCK_CUDA_LIB must name a file" (sh/file-p cu)) cu))))
+
+;; The provided scalar-built daemon for gate 4b, under the same rule as mock-lib.
+(def- scalar-bin () -> (? str) (!io !fs-ro !exec)
+  (let ((b (sh/getenv-or "ALIEN_ML_M10_SCALAR_RT_BIN" "")))
+    (cond ((equal b "") nil)
+          (t (check "ALIEN_ML_M10_SCALAR_RT_BIN must be executable" (sh/exec-p b)) b))))
 
 ;; Builds mock_cuda_launcher.aln under tmpdir unless it is there. Returns the program.
 (def- launcher-program! ((tmpdir str)) -> str (!fs !fs-ro !exec !try)
@@ -1239,48 +1206,48 @@
   (make-tbuf 'i32 xs))
 
 ;; Runs one BUCKETIZE case three ways (CPU daemon, ptx_interp, mock-CUDA daemon) and checks parity.
-(def- g4-bucketize! ((cpu rt/RtSession) (cuda rt/RtSession) (km any) (label str)
+(def- g4-bucketize! ((cpu rt/RtSession) (cuda (? rt/RtSession)) (km any) (label str)
                      (x TBuf) (bnd TBuf) (right i64)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((tmpl (cat "BUCKETIZE $0 $1 " (str right)))
          (c (daemon-op cpu tmpl (list x bnd) 'i64))
          (_i (check-case (cat label " ptx_interp") c (interp-bucketize km x bnd right) nil))
-         (_m (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list x bnd) 'i64) nil)))
+         (_m (if (null cuda) t (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list x bnd) 'i64) nil))))
     t))
 
 ;; Runs one ARGSORT case three ways and checks parity.
-(def- g4-argsort! ((cpu rt/RtSession) (cuda rt/RtSession) (km any) (label str)
+(def- g4-argsort! ((cpu rt/RtSession) (cuda (? rt/RtSession)) (km any) (label str)
                    (x TBuf) (outer i64) (alen i64) (desc i64)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((tmpl (cat "ARGSORT $0 " (str outer) " " (str alen) " 1 " (str desc)))
          (c (daemon-op cpu tmpl (list x) 'i64))
          (_i (check-case (cat label " ptx_interp") c (interp-argsort km x outer alen desc) nil))
-         (_m (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list x) 'i64) nil)))
+         (_m (if (null cuda) t (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list x) 'i64) nil))))
     t))
 
 ;; Runs one ROWWISE_ADAGRAD_STATE case three ways and checks bitwise parity.
-(def- g4-rwad-state! ((cpu rt/RtSession) (cuda rt/RtSession) (km any) (label str)
+(def- g4-rwad-state! ((cpu rt/RtSession) (cuda (? rt/RtSession)) (km any) (label str)
                       (w TBuf) (g TBuf) (s TBuf) (v i64) (d i64) (wd-s str) (wd f64)) -> bool
   (!io !fs !fs-ro !net !try)
   (let* ((tmpl (cat "ROWWISE_ADAGRAD_STATE $0 $1 $2 " (str v) " " (str d) " " wd-s))
          (c (daemon-op cpu tmpl (list w g s) 'f32))
          (_i (check-case (cat label " ptx_interp") c (interp-rwad-state km w g s v d wd) t))
-         (_m (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list w g s) 'f32) t)))
+         (_m (if (null cuda) t (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list w g s) 'f32) t))))
     t))
 
 ;; Runs one ROWWISE_ADAGRAD_PARAM case three ways and checks bitwise parity.
-(def- g4-rwad-param! ((cpu rt/RtSession) (cuda rt/RtSession) (km any) (label str)
+(def- g4-rwad-param! ((cpu rt/RtSession) (cuda (? rt/RtSession)) (km any) (label str)
                       (w TBuf) (g TBuf) (s TBuf) (v i64) (d i64)
                       (lr-s str) (lr f64) (wd-s str) (wd f64) (eps-s str) (eps f64)) -> bool
   (!io !fs !fs-ro !net !try)
   (let* ((tmpl (cat "ROWWISE_ADAGRAD_PARAM $0 $1 $2 " (str v) " " (str d) " " lr-s " " wd-s " " eps-s))
          (c (daemon-op cpu tmpl (list w g s) 'f32))
          (_i (check-case (cat label " ptx_interp") c (interp-rwad-param km w g s v d lr wd eps) t))
-         (_m (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list w g s) 'f32) t)))
+         (_m (if (null cuda) t (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl (list w g s) 'f32) t))))
     t))
 
 ;; Runs one EMBEDDING_BAG (or EMBEDDING_BAG_BWD when bwd-p) case three ways and checks bitwise
 ;; parity. Backward cases keep every row in one bag and gradients normal: hardware f32 atomics
 ;; flush subnormals and reorder cross-bag sums, which neither reference models.
-(def- g4-emb-bag! ((cpu rt/RtSession) (cuda rt/RtSession) (km any) (label str)
+(def- g4-emb-bag! ((cpu rt/RtSession) (cuda (? rt/RtSession)) (km any) (label str)
                    (src TBuf) (ids TBuf) (offs TBuf) (wts (? TBuf)) (v i64) (b i64) (d i64) (mode i64)
                    (bwd-p bool)) -> bool
   (!io !fs !fs-ro !net !try)
@@ -1289,7 +1256,7 @@
          (bufs (if (null wts) (list src ids offs) (list src ids offs wts)))
          (c (daemon-op cpu tmpl bufs 'f32))
          (_i (check-case (cat label " ptx_interp") c (interp-emb-bag km src ids offs wts v b d mode bwd-p) t))
-         (_m (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl bufs 'f32) t)))
+         (_m (if (null cuda) t (check-case (cat label " mock-cuda") c (daemon-op cuda tmpl bufs 'f32) t))))
     t))
 
 ;; Checks that the CPU daemon and the mock-CUDA daemon both reject an OP (no silent CUDA result).
@@ -1307,16 +1274,8 @@
 
 ;; Gate 4b: a daemon built without -march=native (no AVX-512 path) must give the native
 ;; build's RowWiseAdagrad state bits, so CPU results never depend on the build host's ISA.
-(def- cpu-isa-invariance! ((rt-bin str) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((cc-opt (sh/which "cc"))
-         (cc (if (stringp cc-opt) cc-opt "cc"))
-         (bin (sh/path-join tmpdir "alien_ml_rt_scalar"))
-         (w2f (rb/w2-leaf-flags "." tmpdir))
-         (b (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                       "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
-                                 (append w2f (list "-o" bin "-pthread" "-ldl" "-lm"))) ""))
-         (_b (check (cat "build scalar CPU daemon: " (at b 2)) (fx= 0 (at b 0))))
-         (nat (expect-ok "native cpu session" (rt/rt-start rt-bin "cpu")))
+(def- cpu-isa-invariance! ((rt-bin str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((nat (expect-ok "native cpu session" (rt/rt-start rt-bin "cpu")))
          (sca (expect-ok "scalar cpu session" (rt/rt-start bin "cpu")))
          (_d (isa-case! nat sca 16 1))
          (_e (isa-case! nat sca 17 2))
@@ -1400,16 +1359,15 @@
 
 ;; Gate 4 driver: NaN-boundary bucketize, Inf/-0.0/zero-row adagrad, canonical-order adagrad
 ;; state (D = 3, 17, 33, wd != 0), stable multi-row argsort, EmbeddingBag fwd/bwd and D > 1024.
-(def- ptx-oracle-gate! ((rt-bin str) (mock-so str) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((cc-opt (sh/which "cc"))
-         (cc (if (stringp cc-opt) cc-opt "cc"))
-         (ptx-path (sh/path-join tmpdir "plan_ops_g4.ptx"))
-         (_ex (extract-ptx! cc tmpdir ptx-path))
+(def- ptx-oracle-gate! ((rt-bin str) (mock-so (? str)) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((ptx-path (sh/path-join tmpdir "plan_ops_g4.ptx"))
+         (_ex (catalog-ptx! tmpdir "plan_ops" ptx-path))
          (km (split-ptx-module (read-file ptx-path)))
          (_k (check "split 17 plan kernels" (fx= 17 (length (map-keys km)))))
-         (lcg (build-mock-launcher! tmpdir rt-bin mock-so "0" "m10_mock_cuda_g4"))
          (cpu (expect-ok "g4 cpu session" (rt/rt-start rt-bin "cpu")))
-         (cuda (expect-ok "g4 cuda session" (rt/rt-start lcg "cuda")))
+         (cuda (if (null mock-so) nil
+                 (expect-ok "g4 cuda session"
+                            (rt/rt-start (build-mock-launcher! tmpdir rt-bin mock-so "0" "m10_mock_cuda_g4") "cuda"))))
          (nan (b-nan)) (inf (b-inf)) (ninf (b-ninf)) (nz (b-nzero))
          ;; Kernel 7: NaN boundaries move lo right under torch's negated compares.
          (_b1 (g4-bucketize! cpu cuda km "bucketize NaN bnd left"
@@ -1468,22 +1426,23 @@
                            (ti (list 0 3 4)) nil 4 2 3 1 t))
          (_e4 (g4-emb-bag! cpu cuda km "emb_bag D=1030 mean" (tf (lcg-f32s 22 3090 1.0)) (ti (list 0 2 1))
                            (ti (list 0 2 3)) nil 3 2 1030 1 nil))
-         (_e5 (g4-mock-only! cpu cuda "emb_bag_bwd D=1030"
+         (_e5 (if (null cuda) t (g4-mock-only! cpu cuda "emb_bag_bwd D=1030"
                              (cat "EMBEDDING_BAG_BWD $0 $1 $2 none 3 2 1030 0")
-                             (list (tf (lcg-f32s 23 2060 1.0)) (ti (list 0 2 1)) (ti (list 0 2 3)))))
-         (_j1 (g4-mock-only! cpu cuda "jagged_to_padded D=1025"
+                             (list (tf (lcg-f32s 23 2060 1.0)) (ti (list 0 2 1)) (ti (list 0 2 3))))))
+         (_j1 (if (null cuda) t (g4-mock-only! cpu cuda "jagged_to_padded D=1025"
                              "JAGGED_TO_PADDED f32 $0 $1 2 2 1025 -1.5"
-                             (list (tf (lcg-f32s 24 3075 1.0)) (ti (list 0 1 3)))))
+                             (list (tf (lcg-f32s 24 3075 1.0)) (ti (list 0 1 3))))))
          ;; A pad parsed as f64 must not be reinterpreted through the f32 union member on CUDA.
-         (_j3 (g4-both-reject! cpu cuda "jagged_to_padded f64 pad on f32 values"
+         (_j3 (if (null cuda) t (g4-both-reject! cpu cuda "jagged_to_padded f64 pad on f32 values"
                                "JAGGED_TO_PADDED f64 $0 $1 2 2 3 1.5"
-                               (list (tf (lcg-f32s 26 9 1.0)) (ti (list 0 1 3)))))
-         (_j2 (g4-mock-only! cpu cuda "padded_to_jagged D=1027"
+                               (list (tf (lcg-f32s 26 9 1.0)) (ti (list 0 1 3))))))
+         (_j2 (if (null cuda) t (g4-mock-only! cpu cuda "padded_to_jagged D=1027"
                              "PADDED_TO_JAGGED $0 $1 2 2 1027 3"
-                             (list (tf (lcg-f32s 25 4108 1.0)) (ti (list 0 1 3)))))
+                             (list (tf (lcg-f32s 25 4108 1.0)) (ti (list 0 1 3))))))
          (_sc (expect-ok "g4 stop cpu" (rt/rt-stop cpu)))
-         (_su (expect-ok "g4 stop cuda" (rt/rt-stop cuda))))
-    (print "[M10] Gate 4 ptx_interp + mock-CUDA == CPU bit-exact PASS (bucketize, argsort, adagrad, embedding_bag)")
+         (_su (if (null cuda) t (expect-ok "g4 stop cuda" (rt/rt-stop cuda)))))
+    (print (cat "[M10] Gate 4 ptx_interp" (if (null mock-so) "" " + mock-CUDA")
+                " == CPU bit-exact PASS (bucketize, argsort, adagrad, embedding_bag)"))
     t))
 
 ;; Resolves the daemon under test: `--rt <bin>` when given, else one built from this tree's
@@ -1506,14 +1465,19 @@
                   (plan-info-cpu! sess)
                   (plan-info-unknown! sess)
                   (expect-ok "stop daemon" (rt/rt-stop sess))
-                  (let ((mock-so (build-mock-cuda! dir)))
+                  (let ((mock-so (mock-lib)) (scalar (scalar-bin)))
                     (ptx-oracle-gate! rt-bin mock-so dir)
-                    (cpu-isa-invariance! rt-bin dir)
-                    (plan-capture-parity! rt-bin mock-so dir)
-                    (cuda-session-tests! rt-bin mock-so dir)
-                    ;; H-1 regression on a FRESH session (own launcher/daemon):
-                    (cuda-same-size-chain! rt-bin mock-so dir)
-                    (cuda-asan-no-leak! mock-so dir)))
+                    (if (null scalar)
+                      (print "[SKIP] Gate 4b scalar daemon: set ALIEN_ML_M10_SCALAR_RT_BIN")
+                      (cpu-isa-invariance! rt-bin scalar))
+                    (if (null mock-so)
+                      (print "[SKIP] mock CUDA gates: set ALIEN_ML_TEST_MOCK_CUDA_LIB")
+                      (progn
+                        (plan-capture-parity! rt-bin mock-so dir)
+                        (cuda-session-tests! rt-bin mock-so dir)
+                        ;; H-1 regression on a FRESH session (own launcher/daemon):
+                        (cuda-same-size-chain! rt-bin mock-so dir)
+                        (cuda-asan-no-leak! mock-so dir)))))
                 t))))
     (sh/rm-rf dir)
     (check (cat "all checks ok: " (format-sexp r)) (eq 'ok (at r 0))))

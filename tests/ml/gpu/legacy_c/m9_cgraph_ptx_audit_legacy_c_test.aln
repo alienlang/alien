@@ -1,0 +1,192 @@
+#!/usr/bin/env alien-run
+;;; Legacy half of the CUDA Graph and PTX audit: the mock driver build.
+;;;
+;;; The retained suite, tests/ml/gpu/m9_cgraph_ptx_audit_test.aln, holds every assertion and
+;;; still builds the C daemon itself for its daemon gates, through rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default.
+;;; This file builds the mock CUDA and cuBLAS libraries from their ext/ml C sources, holds the
+;;; PTX alien_ml_rt.c embeds against the catalog modules the retained suite audits, and runs the
+;;; retained suite with the drivers, so together the two files run what the combined suite ran. The cutover deletes this file with the mock sources. It
+;;; sits in its own folder because tests/ml/gpu already holds the fifty direct files the
+;;; directory cap allows.
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/gpu/legacy_c/m9_cgraph_ptx_audit_legacy_c_test.aln --run xa-cli-main
+
+(import ml.runtime_build :as rb)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails closed with the given label.
+(def- check! ((label str) (pass bool)) -> bool
+  (if pass t (error label)))
+
+;; Runs a build command and returns its stdout only on success.
+(def- run! ((cmd (list str))) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (check! (cat (string-join cmd " ") "\n" (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; The host C compiler, or plain cc when PATH has none.
+(def- cc-bin () -> str (!fs-ro !exec)
+  (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
+
+;; Path of alien-run.
+(def- alien-run-path () -> str (!fs-ro !exec)
+  (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run"))))
+    (if (stringp w) w (error "alien-run not found"))))
+
+;; The arguments after the first -- of xs, or nil when there is none.
+(def- after-sep ((xs (list str))) -> (? (list str))
+  (cond ((null xs) nil)
+        ((equal (car xs) "--") (cdr xs))
+        (t (after-sep (cdr xs)))))
+
+;; The arguments meant for the retained suite: those after --, or a script's own arguments. A
+;; compiled binary run without -- carries only its --call entry, which is not a suite argument.
+(def- user-args () -> (list str) !io
+  (let* ((av (sys-argv)) (rest (after-sep av)))
+    (cond ((not (null rest)) rest)
+          ((and (pairp (cdr av)) (equal (cadr av) "--call")) nil)
+          (t (cdr av)))))
+
+;; Optimization tier for the retained suite. The default matches the ML runner, and the runner
+;; sets ALIEN_ML_LEGACY_SUITE_OPT on every mode row, so both halves always run at the same tier.
+(def- suite-opt () -> str !exec
+  (let ((o (sh/getenv-or "ALIEN_ML_LEGACY_SUITE_OPT" "-O1")))
+    (check! (cat "ALIEN_ML_LEGACY_SUITE_OPT must be -O0, -O1, -O2 or -Os, got " o)
+            (if (member o (list "-O0" "-O1" "-O2" "-Os")) t nil))
+    o))
+
+;; Compiler flags for the retained suite: its tier, plus the GC size when the runner asked for
+;; one. ALIEN_ML_LEGACY_SUITE_GC_SIZE is how the GC64K row reaches the suite this file compiles,
+;; since the companion's own --gc-size doesn't carry into that build.
+(def- suite-flags () -> (list str) !exec
+  (let ((gc (sh/getenv-or "ALIEN_ML_LEGACY_SUITE_GC_SIZE" "")))
+    (if (equal gc "")
+      (list (suite-opt))
+      (progn
+        (check! (cat "ALIEN_ML_LEGACY_SUITE_GC_SIZE must be a positive integer, got " gc)
+                (not (null (s/parse-pos-int gc))))
+        (list (suite-opt) "--gc-size" gc)))))
+
+;; Library roots as --lib-dir arguments, in order.
+(def- lib-args ((roots (list str))) -> (list str)
+  (if (null roots) nil (cons "--lib-dir" (cons (car roots) (lib-args (cdr roots))))))
+
+;; Prints captured output without adding a blank line for empty output.
+(def- show! ((txt str)) -> bool !io
+  (let ((t1 (s/rstrip-nl txt))) (if (fx> (len t1) 0) (progn (print t1) t) t)))
+
+;; Requires each fragment of lines to appear in out, or none of them to when wanted is nil. A
+;; companion built these binaries for particular gates, so it holds the run to those gates having
+;; executed: their pass lines must be there and their [SKIP] lines must not be. An exit code and
+;; a final marker alone wouldn't catch a broken handoff, because skips still pass.
+(def- check-lines! ((out str) (lines (list str)) (wanted bool)) -> bool
+  (if (null lines)
+    t
+    (progn
+      (check! (cat (if wanted "the retained suite didn't run a gate this companion built for: "
+                       "the retained suite skipped a gate this companion built for: ")
+                   (car lines))
+              (eq wanted (s/contains out (car lines))))
+      (check-lines! out (cdr lines) wanted))))
+
+;; Compiles the retained suite and runs it with env plus this suite's own arguments. Its output
+;; goes through unchanged. It must exit cleanly with its pass marker, print every fragment in
+;; ran, and print none of the [SKIP] fragments in not-skipped.
+(def- run-suite! ((tmp str) (suite str) (entry str) (roots (list str)) (env (list any)) (marker str)
+                  (ran (list str)) (not-skipped (list str)))
+  -> bool (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "retained_suite"))
+         (_c (run! (append (cons "build/alien" (suite-flags)) (lib-args roots)
+                           (list "--file" suite "--out-elf" bin))))
+         (r (sh/exec-env env (append (list bin "--call" entry "--") (user-args)) "")))
+    (show! (at r 1))
+    (if (fx> (len (s/rstrip-nl (at r 2))) 0) (print-err (s/rstrip-nl (at r 2))) nil)
+    (check! (cat suite " exited " (str (at r 0)) " or lost its " marker " marker")
+            (and (fx= (at r 0) 0) (s/contains (at r 1) marker)))
+    (check-lines! (at r 1) ran t)
+    (check-lines! (at r 1) not-skipped nil)))
+
+;; Builds one legacy mock driver library from its ext/ml C source and freestanding support object.
+(def- build-mock! ((tmp str) (src str) (name str)) -> str (!fs-ro !exec)
+  (let ((so (sh/path-join tmp (cat name ".so"))))
+    (run! (list (alien-run-path) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                "--out-dir" tmp "--leaf" (cat name "_fs")))
+    (run! (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm"))
+    so))
+
+;; Environment pairs that hand the retained suite both mock driver libraries.
+(def- mock-env ((tmp str)) -> (list any) (!fs-ro !exec)
+  (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" (build-mock! tmp "ext/ml/mock_libcuda.c" "mock_libcuda"))
+        (cons "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" (build-mock! tmp "ext/ml/mock_libcublas.c" "mock_libcublas"))))
+
+
+;; The PTX module that the Pure-Alien runtime loads under catalog key. The catalog runs in an
+;; alien-run child, because importing every emitter into this suite would dwarf the suite itself.
+(def- catalog-ptx! ((dir str) (key str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((script (sh/path-join dir "catalog_ptx.aln"))
+         (out (sh/path-join dir (cat key "_catalog.ptx")))
+         (_w (write-file script
+               (cat "(import cuda_ptx_catalog :as c)\n"
+                    "(def xa-cli-main () -> i64 (!io !fs)\n"
+                    "  (let* ((av (sys-argv)) (r (c/ptx-catalog-emit (nth 1 av))))\n"
+                    "    (if (eq (car r) 'ok) (progn (write-file (nth 2 av) (cdr r)) 0)"
+                    " (error (str (cdr r))))))\n")))
+         (r (sh/exec-cmd (list (alien-run-path) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                               "--lib-dir" "ext/ml/rt_aln/cuda" script key out) "")))
+    (check! (cat "catalog PTX " key ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (read-file out)))
+
+;; Requires the C module c-ptx and the catalog module under key to hold the same bytes, so the
+;; retained audit of the catalog also covers what the C runtime loads until the cutover.
+(def- check-ptx-parity! ((dir str) (c-name str) (c-ptx str) (key str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((catalog (catalog-ptx! dir key)))
+    (check! (cat c-name " equals catalog " key ": " (str (len c-ptx)) " and " (str (len catalog)) " bytes")
+            (equal c-ptx catalog))
+    (print (cat "[PASS] " c-name " == catalog " key " byte for byte (" (str (len c-ptx)) " bytes)"))
+    t))
+
+;; The words of xs that are object files, or the others.
+(def- objects ((xs (list str)) (wanted bool)) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (s/ends-with (car xs) ".o") wanted) (cons (car xs) (objects (cdr xs) wanted)))
+    (t (objects (cdr xs) wanted))))
+
+;; Dumps RT_CUDA_HALF_PTX and RT_CUDA_RECSYS_PTX as ext/ml/alien_ml_rt.c embeds them, through
+;; tests/ml/c_runtime_drivers/ptx_text_driver.aln, and holds both against the catalog modules
+;; the retained suite audits. This is the extraction the combined suite ran before the split.
+(def- check-builtin-ptx! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ar (alien-run-path))
+         (pdir (sh/realpath tmpdir))
+         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (half-path (sh/path-join pdir "half_c.ptx"))
+         (recsys-path (sh/path-join pdir "recsys_c.ptx"))
+         (w2r (rb/emit-ptx-overlays-into "." pdir "w2+w4"))
+         (_w2 (check! (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
+         (rr (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi/cuda_leaves"
+                                        "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/c_runtime_drivers/run_driver.aln" pdir
+                                        "tests/ml/c_runtime_drivers/ptx_text_driver.aln" "ext/ml/alien_ml_rt.c" (cc-bin) "--flags"
+                                        "-std=c11" "-w" "-DALIEN_ML_HAVE_GENERATED_PTX" "-Dmain=alien_ml_rt_main"
+                                        (cat "-I" pdir) "-Iext/ml")
+                                  (append (objects (cdr w2r) nil)
+                                          (append (cons "--link" (objects (cdr w2r) t)) (list "--args" half-path recsys-path)))) "")))
+    (check! (cat "dump built-in PTX: " (at rr 1) (at rr 2)) (fx= (at rr 0) 0))
+    (check-ptx-parity! pdir "RT_CUDA_HALF_PTX" (read-file half-path) "cuda_kernels_half")
+    (check-ptx-parity! pdir "RT_CUDA_RECSYS_PTX" (read-file recsys-path) "recsys")))
+
+;; Builds the mock drivers in a scratch directory and runs the retained suite with them.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "m9-cgraph-legacy"
+    (lambda ((tmp str)) -> i64
+      (check-builtin-ptx! tmp)
+      (run-suite! tmp "tests/ml/gpu/m9_cgraph_ptx_audit_test.aln" "xa-cli-main"
+                  (list "lib" "tests/ml" "tests/ml/w31_pure_drivers") (mock-env tmp)
+                  "M9_CGRAPH_PTX_AUDIT_OK"
+                  (list "[OK] CUDA Graph lifecycle" "[OK] exec_rt kernel cache names")
+                  (list "[SKIP] mock CUDA daemon gates"))
+      (print "M9_CGRAPH_PTX_AUDIT_LEGACY_C_OK")
+      0)))

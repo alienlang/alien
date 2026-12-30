@@ -3,6 +3,11 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/gpu/m9_cgraph_ptx_audit_test.aln --run main
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/gpu/m9_cgraph_ptx_audit_test.aln --run main
 ;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/gpu/m9_cgraph_ptx_audit_test.aln --run main
+;;; The built-in PTX audit always runs, against the modules the Pure-Alien runtime catalog emits.
+;;; The daemon gates still build the C daemon itself, sanitized when a sanitizer toolchain works,
+;;; through rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default. They need a mock CUDA driver, which this file never builds: set
+;;; ALIEN_ML_TEST_MOCK_CUDA_LIB and ALIEN_ML_TEST_MOCK_CUBLAS_LIB to driver libraries to run them,
+;;; or they report [SKIP].
 
 (import str :as strx)
 (import sh :as sh)
@@ -12,7 +17,6 @@
 (import ml.cuda_ops :as cops)
 (import ml.gpu_ir :as ir)
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
 (import ml.exec_rt :as xrt)
 (import ml.cuda_graph :as cg)
 (import ml_gpu_test_helpers :only (assert-eq))
@@ -73,23 +77,14 @@
 ;; Mock CUDA environment: mock driver (with stream capture), mock cuBLAS, launchers
 ;; ---------------------------------------------------------------------------
 
-;; Compiles one ext/ml C source into a shared object at out-path, raising on failure.
-(def- build-mock-so! ((src str) (out-path str)) -> str (!fs-ro !exec)
-  (let* ((dir (sh/dirname out-path))
-         (leaf (cond
-                 ((equal src "ext/ml/mock_libcublas.c") "mock_libcublas_fs")
-                 ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
-                 (t "")))
-         (extra (if (fx> (len leaf) 0)
-                  (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                               "--out-dir" dir "--leaf" leaf) "")))
-                    (assert-true (cat "build " leaf ".o: " (at rf 2)) (fx= (at rf 0) 0))
-                    (list (sh/path-join dir (cat leaf ".o"))))
-                  nil))
-         (r (sh/exec-cmd (append (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                       "-fPIC" "-shared" "-Iext/ml" "-o" out-path src) extra) "")))
-    (assert-true (cat "build " src ": " (at r 2)) (fx= (at r 0) 0))
-    out-path))
+;; True when both mock driver libraries were provided. One without the other, or a path that is
+;; not a file, is an error, so a half-configured run cannot look like a clean skip.
+(def- mock-libs-p () -> bool (!fs-ro !exec)
+  (let ((cu (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUDA_LIB" ""))
+        (bl (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" "")))
+    (cond ((and (equal cu "") (equal bl "")) nil)
+          (t (assert-true "ALIEN_ML_TEST_MOCK_CUDA_LIB and ALIEN_ML_TEST_MOCK_CUBLAS_LIB must both name files"
+                          (and (sh/file-p cu) (sh/file-p bl)))))))
 
 ;; Builds a launcher that points rt-bin at the mock CUDA and cuBLAS libraries and sets each NAME=VALUE of envs, such as
 ;; ALIEN_ML_PLAN_CGRAPH (PLAN_RUN's own CUDA Graph capture), ALIEN_ML_MOCK_CUDA_LOG or a mock fault knob.
@@ -103,8 +98,8 @@
 ;; compiler builds sanitized programs (rt-build-daemon's no-sanitizer result) falls back to a plain build with a
 ;; [SKIP]; a sanitized build that fails to compile fails.
 (def- build-env! ((tmpdir str)) -> (list any) (!io !fs !fs-ro !exec !try)
-  (let* ((cuda-so (build-mock-so! "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda.so")))
-         (cublas-so (build-mock-so! "ext/ml/mock_libcublas.c" (sh/path-join tmpdir "mock_libcublas.so")))
+  (let* ((cuda-so (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUDA_LIB" ""))
+         (cublas-so (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" ""))
          (asan-bin (sh/path-join tmpdir "alien-ml-rt-asan"))
          (ra (rt/rt-build-daemon asan-bin t))
          (_ra (if (eq (car ra) 'no-sanitizer) t (assert-ok "build ASan+UBSan alien-ml-rt" ra)))
@@ -859,33 +854,28 @@
 ;; Gate 5: built-in PTX modules (64-bit indexing, single rounding, adagrad barrier, ptxas)
 ;; ---------------------------------------------------------------------------
 
-;; The words of xs that are object files, or the others.
-(def- objects ((xs (list str)) (wanted bool)) -> (list str)
-  (cond
-    ((null xs) nil)
-    ((equal (strx/ends-with (car xs) ".o") wanted) (cons (car xs) (objects (cdr xs) wanted)))
-    (t (objects (cdr xs) wanted))))
+;; Writes the PTX module that the Pure-Alien runtime loads under catalog key to out-path. The
+;; catalog runs in an alien-run child, because importing every emitter into this suite would
+;; dwarf the suite itself.
+(def- catalog-ptx! ((dir str) (key str) (out-path str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((script (sh/path-join dir "catalog_ptx.aln"))
+         (_w (write-file script
+               (cat "(import cuda_ptx_catalog :as c)\n"
+                    "(def xa-cli-main () -> i64 (!io !fs)\n"
+                    "  (let* ((av (sys-argv)) (r (c/ptx-catalog-emit (nth 1 av))))\n"
+                    "    (if (eq (car r) 'ok) (progn (write-file (nth 2 av) (cdr r)) 0)"
+                    " (error (str (cdr r))))))\n")))
+         (r (sh/exec-cmd (list (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                               "--lib-dir" "ext/ml/rt_aln/cuda" script key out-path) "")))
+    (assert-true (cat "catalog PTX " key ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    out-path))
 
-;; Dumps RT_CUDA_HALF_PTX and RT_CUDA_RECSYS_PTX of alien_ml_rt.c with tests/ml/c_runtime_drivers/ptx_text_driver.aln.
+;; The half and RecSys PTX modules exactly as the Pure-Alien runtime loads them, written under
+;; tmpdir for ptxas and returned as (half . recsys).
 (def- dump-builtin-ptx! ((tmpdir str)) -> (pair str str) (!fs !fs-ro !exec !try)
-  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-         (pdir (sh/realpath tmpdir))
-         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
-         (_ov (assert-true (cat "emit PTX overlays: " (at ov 2)) (fx= (at ov 0) 0)))
-         (half-path (sh/path-join pdir "half.ptx"))
-         (recsys-path (sh/path-join pdir "recsys.ptx"))
-         (w2r (rb/emit-ptx-overlays-into "." pdir "w2+w4"))
-         (_w2 (assert-true (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
-         (rr (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi/cuda_leaves"
-                                        "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/c_runtime_drivers/run_driver.aln" pdir
-                                        "tests/ml/c_runtime_drivers/ptx_text_driver.aln" "ext/ml/alien_ml_rt.c" "cc" "--flags"
-                                        "-std=c11" "-w" "-DALIEN_ML_HAVE_GENERATED_PTX" "-Dmain=alien_ml_rt_main"
-                                        (cat "-I" pdir) "-Iext/ml")
-                                  (append (objects (cdr w2r) nil)
-                                          (append (cons "--link" (objects (cdr w2r) t)) (list "--args" half-path recsys-path)))) "")))
-    (assert-true (cat "dump built-in PTX: " (at rr 1) (at rr 2)) (fx= (at rr 0) 0))
-    (cons (read-file half-path) (read-file recsys-path))))
+  (let ((half (catalog-ptx! tmpdir "cuda_kernels_half" (sh/path-join tmpdir "half.ptx")))
+        (recsys (catalog-ptx! tmpdir "recsys" (sh/path-join tmpdir "recsys.ptx"))))
+    (cons (read-file half) (read-file recsys))))
 
 ;; Returns an executable ptxas path from ALIEN_ML_PTXAS, PATH, or well-known CUDA installs, or nil.
 (def- find-ptxas () -> (? str) (!fs-ro !exec)
@@ -1096,36 +1086,43 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
+;; Every daemon gate, against the provided mock CUDA and cuBLAS libraries.
+(def- test-mock-daemon! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((env (build-env! tmpdir))
+         (launcher (nth 0 env))
+         (plan-cgraph-launcher (nth 1 env))
+         (san (nth 2 env)))
+    (test-cgraph-basic! launcher san)
+    (test-cgraph-refusals! launcher san)
+    (test-cgraph-ownership! launcher san)
+    (test-cgraph-pool-overflow! launcher san)
+    (test-cgraph-plan-run! launcher san)
+    (test-cgraph-shm-capture! launcher san)
+    (test-cgraph-plan-autocapture! plan-cgraph-launcher san)
+    (test-plan-capture-pool-full! tmpdir env san)
+    (test-plan-capture-post-failure! tmpdir env san)
+    (print "  [OK] CUDA Graph lifecycle, mid-capture refusals (text verbs, SHM binary and framing errors), pinned capture buffers, PLAN_RUN and plan auto-capture (pool-full frees, no rerun after capture)")
+    (test-recsys-validation! launcher san)
+    (print "  [OK] fused RecSys/copy RPCs validate dims, dtypes and sizes")
+    (test-half-copy-strided! launcher san)
+    (print "  [OK] CUDA half COPY_STRIDED bounds proof and zero-filled gaps")
+    (test-kernel-cache-names! launcher san)
+    (test-empty-reduce-max! launcher san)
+    (test-gemm-folding! launcher san)
+    (print "  [OK] exec_rt kernel cache names, empty reduce-max and GEMM folding parity")
+  t))
+
 ;; Runs every gate in a fresh temp dir and prints the suite marker on success.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "m9-cgraph-ptx-audit"))
          (_chk (assert-true "mktemp-dir" (and (stringp tmpdir) (fx> (len tmpdir) 0))))
          (res (xa-try
                 (lambda ()
-                  (let* ((env (build-env! tmpdir))
-                         (launcher (nth 0 env))
-                         (plan-cgraph-launcher (nth 1 env))
-                         (san (nth 2 env)))
-                    (test-cgraph-basic! launcher san)
-                    (test-cgraph-refusals! launcher san)
-                    (test-cgraph-ownership! launcher san)
-                    (test-cgraph-pool-overflow! launcher san)
-                    (test-cgraph-plan-run! launcher san)
-                    (test-cgraph-shm-capture! launcher san)
-                    (test-cgraph-plan-autocapture! plan-cgraph-launcher san)
-                    (test-plan-capture-pool-full! tmpdir env san)
-                    (test-plan-capture-post-failure! tmpdir env san)
-                    (print "  [OK] CUDA Graph lifecycle, mid-capture refusals (text verbs, SHM binary and framing errors), pinned capture buffers, PLAN_RUN and plan auto-capture (pool-full frees, no rerun after capture)")
-                    (test-recsys-validation! launcher san)
-                    (print "  [OK] fused RecSys/copy RPCs validate dims, dtypes and sizes")
-                    (test-half-copy-strided! launcher san)
-                    (print "  [OK] CUDA half COPY_STRIDED bounds proof and zero-filled gaps")
-                    (test-kernel-cache-names! launcher san)
-                    (test-empty-reduce-max! launcher san)
-                    (test-gemm-folding! launcher san)
-                    (print "  [OK] exec_rt kernel cache names, empty reduce-max and GEMM folding parity")
-                    (test-builtin-ptx! tmpdir)
-                    0)))))
+                  (if (mock-libs-p)
+                    (test-mock-daemon! tmpdir)
+                    (print "[SKIP] mock CUDA daemon gates: set ALIEN_ML_TEST_MOCK_CUDA_LIB and ALIEN_ML_TEST_MOCK_CUBLAS_LIB"))
+                  (test-builtin-ptx! tmpdir)
+                  0))))
     (sh/rm-rf tmpdir)
     (if (and (vecp res) (eq (at res 0) 'ok))
       (progn

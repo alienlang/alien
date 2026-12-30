@@ -43,11 +43,15 @@
 ;;;      cleanly with zero leaked handles / bytes / graphs; eager and graph USE_NORM reject NO_FINALIZE partials and
 ;;;      consume a finalized round (a rerun without GRAD_NORM fails), NO_ADVANCE hybrids with AdamW run, and
 ;;;      LR_FROM_STATE / USE_NORM graphs replay with the state restored at step = 2^24.
+;;; Gate 5 still builds the C daemon itself when ALIEN_ML_RT_BIN names none, through
+;;; rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default; gate 6 reuses that daemon. Gates 1 and 5 always run. Gates 3 and 4 check
+;;; the harness output named by ALIEN_ML_M39_MUON_HARNESS_OUT, gate 2 lives with the leaf build
+;;; it audits, and gate 6 needs ALIEN_ML_TEST_MOCK_CUDA_LIB plus
+;;; ALIEN_ML_TEST_MOCK_CUBLAS_LIB; without them those gates [SKIP].
 
 (import str :as s)
 (import sh :as sh)
 (import ptx_emit_cabi :as cg)
-(import ml.cabi_harness :as ch)
 (import ml.runtime :as rt)
 (import ml.cuda_optim :as opt)
 (import ml.simt_sim :as sim)
@@ -93,9 +97,6 @@
 ;; Locates build/alien-run.
 (def- alien-run () -> str (!io !fs !fs-ro !exec !net !try)
   (if (sh/exec-p "build/alien-run") "build/alien-run" (error "build/alien-run not found")))
-
-;; Argv of the host C compiler (CC, else cc / gcc / clang from PATH) with args.
-(def- cc-argv ((args (list str))) -> (list str) (!fs-ro !exec !try) (append (ch/cc-command) args))
 
 ;; Runs argv, failing with tag unless it exits 0; returns stdout.
 (def- run-ok! ((tag str) (argv (list str))) -> str (!io !fs !fs-ro !exec !net !try)
@@ -381,64 +382,10 @@
 ;; Gate 2: freestanding leaf objects (x86-64 + aarch64 ELF64): exports, visibility, UND, relocations
 ;; ---------------------------------------------------------------------------
 
-;; Little-endian readers.
-(def- u16le ((b str) (o i64)) -> i64 (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8)))
-(def- u32le ((b str) (o i64)) -> i64 (fxor (u16le b o) (fxshl (u16le b (fx+ o 2)) 16)))
-(def- u64le ((b str) (o i64)) -> i64 (fxor (u32le b o) (fxshl (u32le b (fx+ o 4)) 32)))
-
-;; Reads a NUL-terminated string at o.
-(def- cstr-end ((b str) (o i64)) -> i64 (if (or (fx>= o (len b)) (fx= (byte b o) 0)) o (cstr-end b (fx+ o 1))))
-(def- cstr ((b str) (o i64)) -> str (sub b o (cstr-end b o)))
-
-;; Sums the sizes of REL / RELA sections and locates (symtab-off symtab-size strtab-off) over section headers.
-(def- elf-scan ((b str) (sh i64) (se i64) (n i64) (i i64) (rel i64) (sym (list i64))) -> (list i64)
-  (if (fx>= i n) (cons rel sym)
-    (let* ((p (fx+ sh (fx* i se))) (ty (u32le b (fx+ p 4))) (sz (u64le b (fx+ p 32))))
-      (elf-scan b sh se n (fx+ i 1) (if (or (fx= ty 4) (fx= ty 9)) (fx+ rel sz) rel)
-                (if (fx= ty 2)
-                  (let ((lk (fx+ sh (fx* (u32le b (fx+ p 40)) se)))) (list (u64le b (fx+ p 24)) sz (u64le b (fx+ lk 24))))
-                  sym)))))
-
-;; Collects GLOBAL symbol names (failing on UND or non-hidden globals).
-(def- elf-syms ((b str) (so i64) (n i64) (stro i64) (i i64) (acc (list str))) -> (list str)
-  (if (fx>= i n) acc
-    (let* ((p (fx+ so (fx* i 24))) (nm (cstr b (fx+ stro (u32le b p)))) (bind (fxshr (byte b (fx+ p 4)) 4)))
-      (check! (cat "UND symbol " nm) (not (and (fx= (u16le b (fx+ p 6)) 0) (fx> (len nm) 0))))
-      (if (fx= bind 1)
-        (progn (check! (cat "non-hidden global " nm) (fx= (fxand (byte b (fx+ p 5)) 3) 2))
-               (elf-syms b so n stro (fx+ i 1) (cons nm acc)))
-        (elf-syms b so n stro (fx+ i 1) acc)))))
-
-;; Builds the leaf object for tgt into out and audits it; returns the object path.
-(def- build-audit-leaf! ((tgt str) (out str)) -> str (!io !fs !fs-ro !exec !net !try)
-  (let* ((_b (run-ok! (cat "build_fs_leaf_obj " tgt)
-                      (list (alien-run) "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                            "--src" "ext/ml/kernels/rt_plan_multi_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
-                            "--allow-fp-simd" "--no-cache" "--target" tgt "--out" out "--alien" "build/alien"
-                            "--compiler" "build/alien-compiler" "--verifier" "build/alien-ir-verify")))
-         (b (read-file out))
-         (_h (check! (cat "ELF64 ET_REL header " tgt) (and (fx> (len b) 64) (fx= (byte b 0) 127) (fx= (byte b 4) 2) (fx= (u16le b 16) 1))))
-         (sc (elf-scan b (u64le b 40) (u16le b 58) (u16le b 60) 0 0 nil))
-         (syms (s/sort-strings (elf-syms b (nth 1 sc) (fx/ (nth 2 sc) 24) (nth 3 sc) 1 nil))))
-    (check! (cat "0 relocation bytes " tgt) (fx= (car sc) 0))
-    (check! (cat "exact 5 hidden exports " tgt ": " (str syms))
-            (equal syms (list "pml_emb_cpu" "pml_gnorm_cpu" "pml_muon_cpu" "pml_muon_plan" "pml_rwad_cpu")))
-    out))
-
 ;; ---------------------------------------------------------------------------
 ;; Gate 3: C-ABI harness over the freestanding leaf (w30_pure_drivers/m39_muon_driver.aln, which holds the former C
 ;; helpers as the bit-exact parity oracle).
 ;; ---------------------------------------------------------------------------
-
-;; Compiles and runs the harness driver against the audited leaf object; returns stdout lines as token lists.
-(def- run-harness! ((tmp str) (leaf-o str)) -> (list (list str)) (!io !fs !fs-ro !exec !net !try)
-  (let* ((drv-o (sh/path-join tmp "m39_muon_driver.o")) (bin (sh/path-join tmp "m39_muon_driver"))
-         (_d (run-ok! "alien m39_muon_driver" (list "build/alien" "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file"
-                                                    "tests/ml/gpu/plan/w30_pure_drivers/m39_muon_driver.aln" "--out-obj" drv-o)))
-         (_c (run-ok! "link m39_muon_driver" (cc-argv (list "-o" bin drv-o leaf-o
-                                                            "ext/ml/build/rt_common_leaves.o" "ext/ml/build/w5a_cuda_plan_leaves.o" "-lm"))))
-         (out (run-ok! "m39_muon_driver" (list bin))))
-    (split-lines-ws (s/split-lines out))))
 
 ;; Splits each line into whitespace tokens.
 (def- split-lines-ws ((ls (list str))) -> (list (list str))
@@ -563,12 +510,9 @@
   (if (null xs) nil
     (cons (make-lspec (car (car xs)) (cdr (car xs)) (if (fx= (fxmod t0 3) 0) 0 8) (fx= t0 3)) (k17-lp (cdr xs) (fx+ t0 1)))))
 
-;; Runs Gate 3 and returns the harness lines (reused by Gate 4).
-(def- gate-leaf! ((tmp str)) -> (list (list str)) (!io !fs !fs-ro !exec !net !try)
-  (let* ((leaf (build-audit-leaf! "x86-64-none" (sh/path-join tmp "pml_x64.o")))
-         (_a64 (build-audit-leaf! "aarch64-none" (sh/path-join tmp "pml_a64.o")))
-         (_p2 (print "[PASS] Gate 2: x86-64 + aarch64 leaf ELF64 (--allow-fp-simd, --strict-unpriv): 5 hidden exports, 0 UND, 0 relocs"))
-         (ls (run-harness! tmp leaf)))
+;; Runs Gate 3 over the provided harness lines and returns them for Gate 4.
+(def- gate-leaf! ((ls (list (list str)))) -> (list (list str)) (!io !fs !fs-ro !exec !net !try)
+  (let* ((ls ls))
     (check-model! ls "k1" (model-case (list (make-lspec 3 5 8 nil)) 65536 4 0.02 0.95 5 1e-7 0.01))
     (check-model! ls "k17" (model-case (k17-specs) 65536 136 0.01 0.9 5 1e-7 0.1))
     (check-model! ls "cpu_state" (model-case (list (make-lspec 10 3 0 t) (make-lspec 3 10 0 nil)) 65536 32 0.02 0.5 12 1e-3 0.0))
@@ -1221,15 +1165,9 @@
 (def- sh-quote ((s str)) -> str
   (cat "'" (s/replace-all s "'" "'\\''") "'"))
 
-;; Builds mock libcuda / libcublas and a shell launcher (mock CUDA call log at log) under tmp.
+;; Writes a shell launcher for the provided mock libraries, with the mock CUDA call log at log.
 (def- build-mock-launcher! ((tmp str) (log str)) -> str (!io !fs !fs-ro !exec !net !try)
-  (let* ((cu-so (sh/path-join tmp "mock_libcuda.so")) (bl-so (sh/path-join tmp "mock_libcublas.so"))
-         (_a (run-ok! "mock_libcuda_fs.o" (list (alien-run) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp "--leaf" "mock_libcuda_fs")))
-         (_b (run-ok! "mock_libcuda.so" (cc-argv (list "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" cu-so "ext/ml/mock_libcuda.c"
-                                                       (sh/path-join tmp "mock_libcuda_fs.o") "-lm"))))
-         (_c (run-ok! "mock_libcublas_fs.o" (list (alien-run) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp "--leaf" "mock_libcublas_fs")))
-         (_d (run-ok! "mock_libcublas.so" (cc-argv (list "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" bl-so "ext/ml/mock_libcublas.c"
-                                                         (sh/path-join tmp "mock_libcublas_fs.o") "-lm"))))
+  (let* ((cu-so (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUDA_LIB" "")) (bl-so (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" ""))
          (sh-path (sh/path-join tmp "muon_mock_launcher.sh"))
          (rt-bin (find-rt-bin))
          (src (cat "#!/bin/sh\n"
@@ -1412,12 +1350,35 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; Runs all 6 gates.
+;; True when both mock driver libraries were provided. One without the other, or a path that
+;; is not a file, is an error, so a half-configured run cannot look like a clean skip.
+(def- mock-libs-p () -> bool (!fs-ro !exec)
+  (let ((cu (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUDA_LIB" ""))
+        (bl (sh/getenv-or "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" "")))
+    (cond ((and (equal cu "") (equal bl "")) nil)
+          (t (check! "ALIEN_ML_TEST_MOCK_CUDA_LIB and ALIEN_ML_TEST_MOCK_CUBLAS_LIB must both name files"
+                     (and (sh/file-p cu) (sh/file-p bl)))))))
+
+;; The provided harness output as token lines, or nil when none was. A set path that is not a
+;; file is an error for the same reason.
+(def- harness-lines () -> (? (list (list str))) (!fs-ro !exec)
+  (let ((p (sh/getenv-or "ALIEN_ML_M39_MUON_HARNESS_OUT" "")))
+    (cond ((equal p "") nil)
+          (t (check! "ALIEN_ML_M39_MUON_HARNESS_OUT must name a file" (sh/file-p p))
+             (split-lines-ws (s/split-lines (read-file p)))))))
+
+;; Runs every gate this run was given the binaries for.
 (def main () -> i64 (!io !fs !fs-ro !exec !net !try)
   (let* ((mods (sh/with-temp-dir "m39_muon_" (lambda ((d str)) -> (list str) (gate-emit! d))))
-         (ls (sh/with-temp-dir "m39_muon_leaf_" (lambda ((d str)) -> (list (list str)) (gate-leaf! d))))
-         (_g4 (gate-interp! mods ls))
+         (ls (harness-lines))
+         (_g34 (if (null ls)
+                 (progn
+                   (print "[SKIP] Gate 2 leaf objects: the leaf audit runs in the legacy companion suite")
+                   (print "[SKIP] Gates 3 and 4 leaf harness and interp: set ALIEN_ML_M39_MUON_HARNESS_OUT"))
+                 (gate-interp! mods (gate-leaf! ls))))
          (_g5 (gate-cpu!))
-         (_g6 (sh/with-temp-dir "m39_muon_mock_" (lambda ((d str)) -> bool (gate-mock! d)))))
+         (_g6 (if (mock-libs-p)
+                (sh/with-temp-dir "m39_muon_mock_" (lambda ((d str)) -> bool (gate-mock! d)))
+                (print "[SKIP] Gate 6 mock CUDA: set ALIEN_ML_TEST_MOCK_CUDA_LIB and ALIEN_ML_TEST_MOCK_CUBLAS_LIB"))))
     (print "M39_PLAN_MUON_MULTI_PASS")
     0))

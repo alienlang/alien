@@ -1,0 +1,219 @@
+#!/usr/bin/env alien-run
+;;; Legacy half of the multi-tensor Muon suite: the leaf audit, harness, and mock driver.
+;;;
+;;; The retained suite, m39_plan_muon_multi_test.aln, holds the emitter, layout, interpreter,
+;;; CPU and mock assertions, and gate 5 still builds the C daemon itself when ALIEN_ML_RT_BIN
+;;; names none, through rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default. This file audits the
+;;; freestanding leaf objects, runs the harness driver against them, builds the mock CUDA and
+;;; cuBLAS libraries, and runs the retained suite with the harness output and the drivers.
+;;; Together the two files run exactly what the combined suite ran, and the cutover deletes
+;;; this file with the leaf and the mock sources.
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/gpu/plan/m39_plan_muon_multi_legacy_c_test.aln --run xa-cli-main
+
+(import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
+(import sh :as sh)
+(import str :as s)
+
+;; Runs argv, failing with tag unless it exits 0, and returns stdout.
+(def- run-ok! ((tag str) (argv (list str))) -> str (!io !fs !fs-ro !exec !net !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (check! (cat tag ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; Fails closed with the given label.
+(def- check! ((label str) (pass bool)) -> bool
+  (if pass t (error label)))
+
+;; Runs a build command and returns its stdout only on success.
+(def- run! ((cmd (list str))) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (check! (cat (string-join cmd " ") "\n" (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; The host C compiler, or plain cc when PATH has none.
+(def- cc-bin () -> str (!fs-ro !exec)
+  (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
+
+;; Path of alien-run.
+(def- alien-run-path () -> str (!fs-ro !exec)
+  (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run"))))
+    (if (stringp w) w (error "alien-run not found"))))
+
+;; The arguments after the first -- of xs, or nil when there is none.
+(def- after-sep ((xs (list str))) -> (? (list str))
+  (cond ((null xs) nil)
+        ((equal (car xs) "--") (cdr xs))
+        (t (after-sep (cdr xs)))))
+
+;; The arguments meant for the retained suite: those after --, or a script's own arguments. A
+;; compiled binary run without -- carries only its --call entry, which is not a suite argument.
+(def- user-args () -> (list str) !io
+  (let* ((av (sys-argv)) (rest (after-sep av)))
+    (cond ((not (null rest)) rest)
+          ((and (pairp (cdr av)) (equal (cadr av) "--call")) nil)
+          (t (cdr av)))))
+
+;; Optimization tier for the retained suite. The default matches the ML runner, and the runner
+;; sets ALIEN_ML_LEGACY_SUITE_OPT on every mode row, so both halves always run at the same tier.
+(def- suite-opt () -> str !exec
+  (let ((o (sh/getenv-or "ALIEN_ML_LEGACY_SUITE_OPT" "-O1")))
+    (check! (cat "ALIEN_ML_LEGACY_SUITE_OPT must be -O0, -O1, -O2 or -Os, got " o)
+            (if (member o (list "-O0" "-O1" "-O2" "-Os")) t nil))
+    o))
+
+;; Compiler flags for the retained suite: its tier, plus the GC size when the runner asked for
+;; one. ALIEN_ML_LEGACY_SUITE_GC_SIZE is how the GC64K row reaches the suite this file compiles,
+;; since the companion's own --gc-size doesn't carry into that build.
+(def- suite-flags () -> (list str) !exec
+  (let ((gc (sh/getenv-or "ALIEN_ML_LEGACY_SUITE_GC_SIZE" "")))
+    (if (equal gc "")
+      (list (suite-opt))
+      (progn
+        (check! (cat "ALIEN_ML_LEGACY_SUITE_GC_SIZE must be a positive integer, got " gc)
+                (not (null (s/parse-pos-int gc))))
+        (list (suite-opt) "--gc-size" gc)))))
+
+;; Library roots as --lib-dir arguments, in order.
+(def- lib-args ((roots (list str))) -> (list str)
+  (if (null roots) nil (cons "--lib-dir" (cons (car roots) (lib-args (cdr roots))))))
+
+;; Prints captured output without adding a blank line for empty output.
+(def- show! ((txt str)) -> bool !io
+  (let ((t1 (s/rstrip-nl txt))) (if (fx> (len t1) 0) (progn (print t1) t) t)))
+
+;; Requires each fragment of lines to appear in out, or none of them to when wanted is nil. A
+;; companion built these binaries for particular gates, so it holds the run to those gates having
+;; executed: their pass lines must be there and their [SKIP] lines must not be. An exit code and
+;; a final marker alone wouldn't catch a broken handoff, because skips still pass.
+(def- check-lines! ((out str) (lines (list str)) (wanted bool)) -> bool
+  (if (null lines)
+    t
+    (progn
+      (check! (cat (if wanted "the retained suite didn't run a gate this companion built for: "
+                       "the retained suite skipped a gate this companion built for: ")
+                   (car lines))
+              (eq wanted (s/contains out (car lines))))
+      (check-lines! out (cdr lines) wanted))))
+
+;; Compiles the retained suite and runs it with env plus this suite's own arguments. Its output
+;; goes through unchanged. It must exit cleanly with its pass marker, print every fragment in
+;; ran, and print none of the [SKIP] fragments in not-skipped.
+(def- run-suite! ((tmp str) (suite str) (entry str) (roots (list str)) (env (list any)) (marker str)
+                  (ran (list str)) (not-skipped (list str)))
+  -> bool (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "retained_suite"))
+         (_c (run! (append (cons "build/alien" (suite-flags)) (lib-args roots)
+                           (list "--file" suite "--out-elf" bin))))
+         (r (sh/exec-env env (append (list bin "--call" entry "--") (user-args)) "")))
+    (show! (at r 1))
+    (if (fx> (len (s/rstrip-nl (at r 2))) 0) (print-err (s/rstrip-nl (at r 2))) nil)
+    (check! (cat suite " exited " (str (at r 0)) " or lost its " marker " marker")
+            (and (fx= (at r 0) 0) (s/contains (at r 1) marker)))
+    (check-lines! (at r 1) ran t)
+    (check-lines! (at r 1) not-skipped nil)))
+
+;; Builds one legacy mock driver library from its ext/ml C source and freestanding support object.
+(def- build-mock! ((tmp str) (src str) (name str)) -> str (!fs-ro !exec)
+  (let ((so (sh/path-join tmp (cat name ".so"))))
+    (run! (list (alien-run-path) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                "--out-dir" tmp "--leaf" (cat name "_fs")))
+    (run! (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm"))
+    so))
+
+;; Environment pairs that hand the retained suite both mock driver libraries.
+(def- mock-env ((tmp str)) -> (list any) (!fs-ro !exec)
+  (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" (build-mock! tmp "ext/ml/mock_libcuda.c" "mock_libcuda"))
+        (cons "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" (build-mock! tmp "ext/ml/mock_libcublas.c" "mock_libcublas"))))
+
+;; Argv of the host C compiler (CC, else cc / gcc / clang from PATH) with args.
+(def- cc-argv ((args (list str))) -> (list str) (!fs-ro !exec !try) (append (ch/cc-command) args))
+
+;; Little-endian readers.
+(def- u16le ((b str) (o i64)) -> i64 (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8)))
+
+(def- u32le ((b str) (o i64)) -> i64 (fxor (u16le b o) (fxshl (u16le b (fx+ o 2)) 16)))
+
+(def- u64le ((b str) (o i64)) -> i64 (fxor (u32le b o) (fxshl (u32le b (fx+ o 4)) 32)))
+
+;; Reads a NUL-terminated string at o.
+(def- cstr-end ((b str) (o i64)) -> i64 (if (or (fx>= o (len b)) (fx= (byte b o) 0)) o (cstr-end b (fx+ o 1))))
+
+(def- cstr ((b str) (o i64)) -> str (sub b o (cstr-end b o)))
+
+;; Sums the sizes of REL / RELA sections and locates (symtab-off symtab-size strtab-off) over section headers.
+(def- elf-scan ((b str) (sh i64) (se i64) (n i64) (i i64) (rel i64) (sym (list i64))) -> (list i64)
+  (if (fx>= i n) (cons rel sym)
+    (let* ((p (fx+ sh (fx* i se))) (ty (u32le b (fx+ p 4))) (sz (u64le b (fx+ p 32))))
+      (elf-scan b sh se n (fx+ i 1) (if (or (fx= ty 4) (fx= ty 9)) (fx+ rel sz) rel)
+                (if (fx= ty 2)
+                  (let ((lk (fx+ sh (fx* (u32le b (fx+ p 40)) se)))) (list (u64le b (fx+ p 24)) sz (u64le b (fx+ lk 24))))
+                  sym)))))
+
+;; Collects GLOBAL symbol names (failing on UND or non-hidden globals).
+(def- elf-syms ((b str) (so i64) (n i64) (stro i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc
+    (let* ((p (fx+ so (fx* i 24))) (nm (cstr b (fx+ stro (u32le b p)))) (bind (fxshr (byte b (fx+ p 4)) 4)))
+      (check! (cat "UND symbol " nm) (not (and (fx= (u16le b (fx+ p 6)) 0) (fx> (len nm) 0))))
+      (if (fx= bind 1)
+        (progn (check! (cat "non-hidden global " nm) (fx= (fxand (byte b (fx+ p 5)) 3) 2))
+               (elf-syms b so n stro (fx+ i 1) (cons nm acc)))
+        (elf-syms b so n stro (fx+ i 1) acc)))))
+
+;; Builds the leaf object for tgt into out and audits it; returns the object path.
+(def- build-audit-leaf! ((tgt str) (out str)) -> str (!io !fs !fs-ro !exec !net !try)
+  (let* ((_b (run-ok! (cat "build_fs_leaf_obj " tgt)
+                      (list (alien-run-path) "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                            "--src" "ext/ml/kernels/rt_plan_multi_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
+                            "--allow-fp-simd" "--no-cache" "--target" tgt "--out" out "--alien" "build/alien"
+                            "--compiler" "build/alien-compiler" "--verifier" "build/alien-ir-verify")))
+         (b (read-file out))
+         (_h (check! (cat "ELF64 ET_REL header " tgt) (and (fx> (len b) 64) (fx= (byte b 0) 127) (fx= (byte b 4) 2) (fx= (u16le b 16) 1))))
+         (sc (elf-scan b (u64le b 40) (u16le b 58) (u16le b 60) 0 0 nil))
+         (syms (s/sort-strings (elf-syms b (nth 1 sc) (fx/ (nth 2 sc) 24) (nth 3 sc) 1 nil))))
+    (check! (cat "0 relocation bytes " tgt) (fx= (car sc) 0))
+    (check! (cat "exact 5 hidden exports " tgt ": " (str syms))
+            (equal syms (list "pml_emb_cpu" "pml_gnorm_cpu" "pml_muon_cpu" "pml_muon_plan" "pml_rwad_cpu")))
+    out))
+
+;; Compiles and runs the harness driver against the audited leaf object, and returns its stdout.
+(def- run-harness! ((tmp str) (leaf-o str)) -> str (!io !fs !fs-ro !exec !net !try)
+  (let* ((common (rb/emit-ptx-overlays-into "." (sh/realpath tmp) "common"))
+         (_cm (check! (cat "build common leaf: " (str (cdr common))) (eq (car common) 'ok)))
+         (w5a (rb/build-w5a-leaves "." (sh/realpath tmp)))
+         (_w5 (check! (cat "build w5a leaves: " (str (cdr w5a))) (eq (car w5a) 'ok)))
+         (drv-o (sh/path-join tmp "m39_muon_driver.o")) (bin (sh/path-join tmp "m39_muon_driver"))
+         (_d (run-ok! "alien m39_muon_driver" (list "build/alien" "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file"
+                                                    "tests/ml/gpu/plan/w30_pure_drivers/m39_muon_driver.aln" "--out-obj" drv-o)))
+         (_c (run-ok! "link m39_muon_driver" (cc-argv (list "-o" bin drv-o leaf-o
+                                                            (sh/path-join tmp "rt_common_leaves.o") (sh/path-join tmp "w5a_cuda_plan_leaves.o") "-lm"))))
+         (out (run-ok! "m39_muon_driver" (list bin))))
+    out))
+
+;; Gate 2 plus the harness run. The shared leaf objects the harness links are built into the
+;; scratch directory here, which the combined suite used to find already built.
+(def- harness-out! ((tmp str)) -> str (!io !fs !fs-ro !exec !net !try)
+  (let* ((leaf (build-audit-leaf! "x86-64-none" (sh/path-join tmp "pml_x64.o")))
+         (_a64 (build-audit-leaf! "aarch64-none" (sh/path-join tmp "pml_a64.o")))
+         (out (sh/path-join tmp "muon_harness.out")))
+    (print "[PASS] Gate 2: x86-64 + aarch64 leaf ELF64 (--allow-fp-simd, --strict-unpriv): 5 hidden exports, 0 UND, 0 relocs")
+    (write-file out (run-harness! tmp leaf))
+    out))
+
+;; Runs the leaf audit and harness, then the retained suite with their output and the mocks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (sh/with-temp-dir "m39_muon_legacy_"
+    (lambda ((tmp str)) -> i64
+      (run-suite! tmp "tests/ml/gpu/plan/m39_plan_muon_multi_test.aln" "main"
+                  (list "lib" "tests/ml/gpu" "tests/ml/w31_pure_drivers")
+                  (cons (cons "ALIEN_ML_M39_MUON_HARNESS_OUT" (harness-out! tmp)) (mock-env tmp))
+                  "M39_PLAN_MUON_MULTI_PASS"
+                  (list "[PASS] Gate 3: leaf layout model" "[PASS] Gate 4: ptx_interp full Muon step"
+                        "[PASS] Gate 6: Mock-CUDA one CUDA Graph capture")
+                  (list "[SKIP] Gate 2 leaf objects" "[SKIP] Gates 3 and 4 leaf harness and interp"
+                        "[SKIP] Gate 6 mock CUDA"))
+      (print "M39_PLAN_MUON_MULTI_LEGACY_C_PASS")
+      0)))

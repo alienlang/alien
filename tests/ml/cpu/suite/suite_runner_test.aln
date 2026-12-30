@@ -141,7 +141,7 @@
       "m61_cpu_opt_hot_batch15_test*2 m62_cpu_opt_hot_batch16_test*2 m63_cpu_opt_hot_batch17_test*2"
       "m64_cpu_opt_hot_batch18_test*2 m65_cpu_opt_hot_batch19_test*2 m66_cpu_opt_hot_batch20_test*2"
       "m67_cpu_opt_hot_batch21_test*2 m68_hstu_aliens_test m6_cuda_cert_test m70_pr1_istft_aliens_test"
-      "m71_aarch64_ml_parity_test m9_cgraph_ptx_audit_test m9_cudagraph_r12_test ml_deferred_ops ml_num_cast_test*2"
+      "m71_aarch64_ml_parity_test m9_cgraph_ptx_audit_legacy_c_test m9_cgraph_ptx_audit_test m9_cudagraph_r12_test ml_deferred_ops ml_num_cast_test*2"
       "ptx_emit_cabi_test pure_aln_gpu_bridge_test pure_aln_gpu_sm90a_bridge_test"
       "suite_daemon_legacy_c_test suite_runner_test test_h100_infer_pure_aln_cert"
       "test_h100_oss_frameworks_pure_aln_cert test_h100_w4a16_pure_aln_cert test_pure_aln")

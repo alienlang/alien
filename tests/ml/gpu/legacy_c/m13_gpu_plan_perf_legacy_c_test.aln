@@ -1,0 +1,217 @@
+#!/usr/bin/env alien-run
+;;; Legacy half of the GPU plan performance suite: the C build, harness, mocks, and sanitizer.
+;;;
+;;; The retained suite, tests/ml/gpu/m13_gpu_plan_perf_test.aln, holds every daemon and PTX
+;;; assertion. It still builds the C daemon itself through rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default;
+;;; this file keeps gate (2), the GCC daemon
+;;; build, then builds the compiled-in harness, the mock CUDA and cuBLAS libraries, and the
+;;; sanitized daemon and harness when gate (6) was asked for, and runs the retained suite with
+;;; them. Together the two files run exactly what the combined suite ran. The cutover deletes
+;;; this file with the C runtime, and it sits in its own folder because tests/ml/gpu already
+;;; holds the fifty direct files the directory cap allows.
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/gpu/legacy_c/m13_gpu_plan_perf_legacy_c_test.aln --run xa-cli-main
+
+(import ml.runtime_build :as rb)
+(import san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails closed with the given label.
+(def- check! ((label str) (pass bool)) -> bool
+  (if pass t (error label)))
+
+;; Runs a build command and returns its stdout only on success.
+(def- run! ((cmd (list str))) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (check! (cat (string-join cmd " ") "\n" (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; The host C compiler, or plain cc when PATH has none.
+(def- cc-bin () -> str (!fs-ro !exec)
+  (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
+
+;; Path of alien-run.
+(def- alien-run-path () -> str (!fs-ro !exec)
+  (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run"))))
+    (if (stringp w) w (error "alien-run not found"))))
+
+;; The arguments after the first -- of xs, or nil when there is none.
+(def- after-sep ((xs (list str))) -> (? (list str))
+  (cond ((null xs) nil)
+        ((equal (car xs) "--") (cdr xs))
+        (t (after-sep (cdr xs)))))
+
+;; The arguments meant for the retained suite: those after --, or a script's own arguments. A
+;; compiled binary run without -- carries only its --call entry, which is not a suite argument.
+(def- user-args () -> (list str) !io
+  (let* ((av (sys-argv)) (rest (after-sep av)))
+    (cond ((not (null rest)) rest)
+          ((and (pairp (cdr av)) (equal (cadr av) "--call")) nil)
+          (t (cdr av)))))
+
+;; Optimization tier for the retained suite. The default matches the ML runner, and the runner
+;; sets ALIEN_ML_LEGACY_SUITE_OPT on every mode row, so both halves always run at the same tier.
+(def- suite-opt () -> str !exec
+  (let ((o (sh/getenv-or "ALIEN_ML_LEGACY_SUITE_OPT" "-O1")))
+    (check! (cat "ALIEN_ML_LEGACY_SUITE_OPT must be -O0, -O1, -O2 or -Os, got " o)
+            (if (member o (list "-O0" "-O1" "-O2" "-Os")) t nil))
+    o))
+
+;; Compiler flags for the retained suite: its tier, plus the GC size when the runner asked for
+;; one. ALIEN_ML_LEGACY_SUITE_GC_SIZE is how the GC64K row reaches the suite this file compiles,
+;; since the companion's own --gc-size doesn't carry into that build.
+(def- suite-flags () -> (list str) !exec
+  (let ((gc (sh/getenv-or "ALIEN_ML_LEGACY_SUITE_GC_SIZE" "")))
+    (if (equal gc "")
+      (list (suite-opt))
+      (progn
+        (check! (cat "ALIEN_ML_LEGACY_SUITE_GC_SIZE must be a positive integer, got " gc)
+                (not (null (s/parse-pos-int gc))))
+        (list (suite-opt) "--gc-size" gc)))))
+
+;; Library roots as --lib-dir arguments, in order.
+(def- lib-args ((roots (list str))) -> (list str)
+  (if (null roots) nil (cons "--lib-dir" (cons (car roots) (lib-args (cdr roots))))))
+
+;; Prints captured output without adding a blank line for empty output.
+(def- show! ((txt str)) -> bool !io
+  (let ((t1 (s/rstrip-nl txt))) (if (fx> (len t1) 0) (progn (print t1) t) t)))
+
+;; Requires each fragment of lines to appear in out, or none of them to when wanted is nil. A
+;; companion built these binaries for particular gates, so it holds the run to those gates having
+;; executed: their pass lines must be there and their [SKIP] lines must not be. An exit code and
+;; a final marker alone wouldn't catch a broken handoff, because skips still pass.
+(def- check-lines! ((out str) (lines (list str)) (wanted bool)) -> bool
+  (if (null lines)
+    t
+    (progn
+      (check! (cat (if wanted "the retained suite didn't run a gate this companion built for: "
+                       "the retained suite skipped a gate this companion built for: ")
+                   (car lines))
+              (eq wanted (s/contains out (car lines))))
+      (check-lines! out (cdr lines) wanted))))
+
+;; True when env names key with a value, which is how a companion knows it built an optional gate.
+(def- env-has-p ((env (list any)) (key str)) -> bool
+  (cond ((null env) nil)
+        ((equal (car (car env)) key) (not (null (cdr (car env)))))
+        (t (env-has-p (cdr env) key))))
+
+;; Compiles the retained suite and runs it with env plus this suite's own arguments. Its output
+;; goes through unchanged. It must exit cleanly with its pass marker, print every fragment in
+;; ran, and print none of the [SKIP] fragments in not-skipped.
+(def- run-suite! ((tmp str) (suite str) (entry str) (roots (list str)) (env (list any)) (marker str)
+                  (ran (list str)) (not-skipped (list str)))
+  -> bool (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "retained_suite"))
+         (_c (run! (append (cons "build/alien" (suite-flags)) (lib-args roots)
+                           (list "--file" suite "--out-elf" bin))))
+         (r (sh/exec-env env (append (list bin "--call" entry "--") (user-args)) "")))
+    (show! (at r 1))
+    (if (fx> (len (s/rstrip-nl (at r 2))) 0) (print-err (s/rstrip-nl (at r 2))) nil)
+    (check! (cat suite " exited " (str (at r 0)) " or lost its " marker " marker")
+            (and (fx= (at r 0) 0) (s/contains (at r 1) marker)))
+    (check-lines! (at r 1) ran t)
+    (check-lines! (at r 1) not-skipped nil)))
+
+;; Builds one legacy mock driver library from its ext/ml C source and freestanding support object.
+(def- build-mock! ((tmp str) (src str) (name str)) -> str (!fs-ro !exec)
+  (let ((so (sh/path-join tmp (cat name ".so"))))
+    (run! (list (alien-run-path) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                "--out-dir" tmp "--leaf" (cat name "_fs")))
+    (run! (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm"))
+    so))
+
+;; Environment pairs that hand the retained suite both mock driver libraries.
+(def- mock-env ((tmp str)) -> (list any) (!fs-ro !exec)
+  (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" (build-mock! tmp "ext/ml/mock_libcuda.c" "mock_libcuda"))
+        (cons "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" (build-mock! tmp "ext/ml/mock_libcublas.c" "mock_libcublas"))))
+
+;; Builds tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln directly against alien_ml_rt_lib.c
+;; via tests/ml/ffi/shared_callers/m13_gpp_build.aln (zero embedded C) as dir/name with cc and extra flags.
+(def- perf-harness! ((dir str) (cc str) (name str) (flags (list str))) -> str (!io !fs !fs-ro !exec)
+  (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (pdir (sh/realpath dir))
+         (hdir (sh/path-join pdir (cat name "_build")))
+         (_mk (sh/mkdir-p hdir))
+         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (check! (cat "emit PTX overlays (" name "): " (str (cdr ov))) (eq (car ov) 'ok)))
+         (lr (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" pdir) ""))
+         (_lr (check! (cat "compile freestanding rt_lib leaves (" name "): " (at lr 2)) (fx= 0 (at lr 0))))
+         (bin (sh/path-join pdir name))
+         (argv (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+                             "--lib-dir" "tests/ml/w31_pure_drivers"
+                             "tests/ml/ffi/shared_callers/m13_gpp_build.aln" hdir pdir bin cc "--")
+                       (append flags (cons "--" (cdr ov)))))
+         (rb-res (sh/exec-cmd argv "")))
+    (check! (cat "build harness " name ": " (s/trunc (cat (at rb-res 1) (at rb-res 2)) 3000 "...")) (fx= 0 (at rb-res 0)))
+    bin))
+
+;; Gate 2: GCC -Wall -Wextra -Werror daemon build.
+(def- gcc-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((gcc (sh/which "gcc")))
+    (if (null gcc)
+      (let ((_m (print "[SKIP] GCC -Werror build: gcc not found"))) t)
+      (let* ((w2f (rb/w2-leaf-flags "." dir))
+             (r (sh/exec-cmd (append (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                           "ext/ml/alien_ml_rt.c")
+                                     (append w2f (list "-o" (sh/path-join dir "alien_ml_rt_gcc") "-pthread" "-ldl" "-lm"))) "")))
+        (check! (cat "GCC -Werror build: " (s/trunc (at r 2) 3000 "...")) (fx= 0 (at r 0)))
+        (print "[M13-PERF] GCC -std=c11 -Wall -Wextra -Werror daemon build PASS")))))
+
+;; True when the retained suite's arguments or the environment ask for flag.
+(def- asked-p ((flag str) (env str)) -> bool (!io !exec)
+  (or (if (member flag (user-args)) t nil) (equal (sh/getenv-or env "0") "1")))
+
+;; Gate (6) binaries when that gate was asked for and this host can build sanitized programs.
+;; A build error in the sanitized daemon fails, as it did in the combined suite.
+(def- asan-env ((tmp str)) -> (list any) (!io !fs !fs-ro !exec !try)
+  (if (not (asked-p "--asan" "ALIEN_ML_M13_ASAN"))
+    nil
+    (let ((clang (sp/san-cc-or-skip! 'asan-ubsan nil "ASan gate")))
+      (if (null clang)
+        nil
+        (let* ((bin (sh/path-join tmp "alien_ml_rt_asan"))
+               (ov (rb/emit-ptx-overlays-into "." tmp "all"))
+               (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok))))
+          (run! (append (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
+                              "-fno-sanitize-recover=all" "-fno-omit-frame-pointer" "-ffp-contract=off"
+                              "-Wall" "-Wextra" "-Werror")
+                        (cdr ov) (list "ext/ml/alien_ml_rt.c" "-o" bin "-pthread" "-ldl" "-lm")))
+          (list (cons "ALIEN_ML_M13_ASAN_BIN" bin)
+                (cons "ALIEN_ML_M13_HARNESS_ASAN"
+                      (perf-harness! tmp clang "m13_perf_harness_asan"
+                                     (list "-O1" "-g" "-fsanitize=address,undefined"
+                                           "-fno-sanitize-recover=all" "-fno-omit-frame-pointer")))))))))
+
+;; A GPU-only run needs just the harness, as the combined suite built nothing else for it.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "m13-gpu-plan-legacy"
+    (lambda ((tmp str)) -> i64
+      (let* ((full (not (asked-p "--gpu-only" "ALIEN_ML_M13_GPU_ONLY")))
+             (_g (if full (gcc-gate! tmp) t))
+             (env (cons (cons "ALIEN_ML_M13_HARNESS" (perf-harness! tmp (cc-bin) "m13_perf_harness" (list "-O1")))
+                        (if full
+                          (append (list (cons "ALIEN_ML_M13_GCC_GATE" "1")) (mock-env tmp) (asan-env tmp))
+                          nil))))
+        (let ((asan (env-has-p env "ALIEN_ML_M13_ASAN_BIN")))
+          (run-suite! tmp "tests/ml/gpu/m13_gpu_plan_perf_test.aln" "xa-cli-main"
+                      (list "lib" "tests/ml" "tests/ml/w31_pure_drivers") env "M13_GPU_PLAN_PERF_PASSED"
+                      ;; A GPU-only run builds just the harness, and the physical gate itself may
+                      ;; still skip on a host with no device, so only its harness skip is held.
+                      (if full
+                        (append (list "TOPK_F32 index / score overlap check"
+                                      "mock CUDA: plan ALLOC zero fill"
+                                      "duplicate CUDA Graph plan outputs (first launch + replays")
+                                (if asan (list "[M13-PERF] ASan + UBSan -Werror daemon") nil))
+                        nil)
+                      (if full
+                        (append (list "[SKIP] GCC -Werror build" "[SKIP] TOPK_F32 overlap harness"
+                                      "[SKIP] duplicate-output harness" "[SKIP] mock CUDA gate")
+                                (if asan (list "[SKIP] ASan gate") nil))
+                        (list "[SKIP] physical GPU duplicate-output harness"))))
+        (print "M13_GPU_PLAN_PERF_LEGACY_C_PASSED")
+        0))))

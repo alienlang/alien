@@ -417,12 +417,17 @@
 (def run-modes-entry (repo-dir alien label file extra entry marker modes tally) (!io !exec)
   (run-modes-entry-env repo-dir alien label file extra entry marker modes nil tally))
 
-;; Like run-modes-entry, adding the environment pairs env to every mode's run.
+;; Like run-modes-entry, adding the environment pairs env to every mode's run. The mode itself also
+;; travels in the environment, because a legacy companion compiles the retained suite it runs and
+;; would otherwise build that suite at -O1 whatever tier the companion got. Suites that compile
+;; nothing simply ignore both variables.
 (def- run-modes-entry-env (repo-dir alien label file extra entry marker modes env tally) (!io !exec)
   (if (null modes)
     tally
     (let* ((m (car modes))
            (env-pairs (append env
+                              (list (cons "ALIEN_ML_LEGACY_SUITE_OPT" (if (eq m 'o2) "-O2" "-O1"))
+                                    (cons "ALIEN_ML_LEGACY_SUITE_GC_SIZE" (if (eq m 'o1gc) "65536" nil)))
                               (if (eq m 'o1gc)
                                 (list (cons "ALIEN_ML_GC_STRESS" "1")
                                       (cons "ALIEN_ML_SKIP_LATENCY_ASSERT" "1"))
@@ -897,6 +902,16 @@
   "      \"M9_INFER_PURE_CAPS_NONE_OK\""
   "      (error \"m9 infer pure probe failed\"))))")
 
+;; Seven suites split their C builds into a legacy companion that the cutover deletes with the C runtime.
+;; Each companion runs in every mode its original suite ran in, and run-modes-entry-env hands it that
+;; mode for the retained suite it compiles, GC64K included. Heavier rows are the price of the split:
+;; the retained file alone skips its mock gates at -O2 and GC64K, so a companion at -O1 only would
+;; quietly drop that coverage. Without those rows the mock,
+;; harness and sanitizer gates would simply stop running, since a retained suite skips what nobody handed it.
+;; The two slots that certify a whole suite rather than a tier, pure_gpu's m9 job and the cuda section's
+;; physical m13 gate, get the companion for the same reason; cuda runs only the companion, so the GPU gate
+;; runs once, with its harness, while m13 keeps the standalone retained runs.
+;;
 ;; Run the M9 suite: --caps none purity probes, M9 inference tests, RLVR demo, DLRM, all M9 suites,
 ;; the CUDA Graph / built-in PTX / exec_rt audit, and the R12 GPU-verifier/graph regressions.
 (def run-m9 (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
@@ -916,6 +931,7 @@
            (ml "recsys" "m9b_recsys_prod_test" ok)
            (ml "core/regressions" "m9b_bug_swarm_r5_test" all)
            (ml "gpu" "m9_cgraph_ptx_audit_test" cli ok)
+           (ml "gpu/legacy_c" "m9_cgraph_ptx_audit_legacy_c_test" cli ok)
            (ml "gpu" "m9_gpuverify_r12_test" "ALL M9 GPU VERIFIER R12 TESTS PASSED"))
       (run-marker-check repo-dir "m9_cudagraph_r12_test"
         (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/gpu/m9_cudagraph_r12_test.aln" "--run" "xa-cli-main")
@@ -978,6 +994,7 @@
     (ml "core" "m10_shm_ipc_test" cli "[PASS] m10_shm_ipc_test: all functional, safety, fallback, and latency checks passed!")
     (ml "core" "m10_shm_ring_legacy_c_test" cli "[PASS] m10_shm_ring_legacy_c_test: TSan and Valgrind ring stress passed!")
     (ml "gpu/plan" "m10_gpu_plan_unify_test" cli passed)
+    (ml "gpu/plan" "m10_gpu_plan_unify_legacy_c_test" cli passed)
     (ml "gpu" "m10_formal_gpu_proofs_test" all)
     (ml-pure "gpu/plan" "cuda_mem_plan_test" passed)
     (ml "gpu" "m10_ptx_hygiene_test" all)
@@ -1595,10 +1612,20 @@
 ;; section runs its CPU + mock CUDA gates (ALIEN_ML_SKIP_GPU), the cuda section its physical GPU gate alone
 ;; (ALIEN_ML_M13_GPU_ONLY + ALIEN_ML_REQUIRE_GPU); each pins the opposite flags to 0 so inherited env cannot empty-pass,
 ;; and the cuda section also disables mock CUDA (physical-gpu-env) so an inherited mock cannot pass for silicon.
+;; The retained suite alone has no harness, mocks or GCC gate, so run-gpu-plan-perf-legacy runs the same
+;; gates through the companion that builds them: in every m13 mode, and in cuda in place of the retained run.
 (def- run-gpu-plan-perf ((repo-dir str) (alien str) (gate (list any)) (modes (list any)) (tally (list i64)))
   -> (list i64) (!io !exec)
   (run-modes-entry-env repo-dir alien "m13_gpu_plan_perf_test" "tests/ml/gpu/m13_gpu_plan_perf_test.aln"
     nil "xa-cli-main" "M13_GPU_PLAN_PERF_PASSED" modes gate tally))
+
+;; The legacy companion of the suite above, under the same gating pairs. It builds the TOPK harness and,
+;; for a full run, the GCC gate, the mocks and any sanitizer binaries the gates asked for.
+(def- run-gpu-plan-perf-legacy ((repo-dir str) (alien str) (gate (list any)) (modes (list any)) (tally (list i64)))
+  -> (list i64) (!io !exec)
+  (run-modes-entry-env repo-dir alien "m13_gpu_plan_perf_legacy_c_test"
+    "tests/ml/gpu/legacy_c/m13_gpu_plan_perf_legacy_c_test.aln"
+    nil "xa-cli-main" "M13_GPU_PLAN_PERF_LEGACY_C_PASSED" modes gate tally))
 
 ;; Builds ext/ml/<name>.c (linking freestanding mock_libcuda_fs.o / mock_libcublas_fs.o) as tmp-dir/<name>.so.
 (def- build-mock-so ((repo-dir str) (alien str) (cc str) (tmp-dir str) (name str)) -> (? str) (!io !exec)
@@ -1822,6 +1849,7 @@
   (run-mode-specs repo-dir alien (list 'o1)
     (ml-suites
       ("gpu/plan" "m39_plan_muon_multi_test" pass)
+      ("gpu/plan" "m39_plan_muon_multi_legacy_c_test" cli pass)
       ("recsys/cuda_layers" "m39_plan_sparse_multi_test" "ALL GATES PASSED")
       ("gpu/plan" "m39_plan_swish_ln_test" "ALL m39_plan_swish_ln_test CHECKS PASSED!")
       ("gpu/plan" "m39_plan_ln_warp_row_test" "ALL m39_plan_ln_warp_row_test CHECKS PASSED!")
@@ -1829,6 +1857,7 @@
       ("gpu/plan" "m39_plan_lt_bgrada_test" cli pass)
       ("gpu/plan" "m39_plan_gpu_sat_test" cli pass)
       ("gpu/plan" "m39_plan_emb_bwd_atom_test" cli pass)
+      ("gpu/plan" "m39_plan_emb_bwd_atom_legacy_c_test" cli pass)
       ("llm" "m40_cuda_moe_gate_dispatch_test" cli cpu)
       ("llm/serving" "m41_cuda_fused_flash_decode_test" cli cpu)
       ("" "m42_pr1_cuda_ops_test" cli cpu)
@@ -1897,6 +1926,7 @@
       ("recsys_perf/host_io" "m13_cr6_bulk_dma_test" "CR6 bulk DMA passed:")
       ("recsys/regressions" "m13_bp_bug11_recsys_test" tag)
       ("recsys_perf/sequence" "m13_cr6_hstu_fast_test" passed)
+      ("recsys_perf/sequence" "m13_cr6_hstu_fast_legacy_c_test" cli passed)
       ("recsys/regressions" "m13_bp_bug12_recsys_test" tag)
       ("recsys/regressions" "m13_bp_bug13_recsys_test" tag)
       ("recsys/regressions" "m13_bp_bug14_recsys_test" tag)
@@ -2078,6 +2108,8 @@
       (run-marker-check repo-dir "Pure Alien ML runtime (ext/ml/rt_aln)" (append (list "build/alien-run" "--lib-dir" "lib" "tests/ml/rt_aln/run_rt_aln_tests.aln") (rt-aln-matrix-names)) nil "RT_ALN_TESTS_PASSED")
       (run-m13-leaves repo-dir)
       (run-gpu-plan-perf repo-dir alien
+        (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0")) (ml-modes))
+      (run-gpu-plan-perf-legacy repo-dir alien
         (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0")) (ml-modes))
       (run-gpu-plan-perf-spoof repo-dir alien tmp-dir)
       (run-fp8 repo-dir alien)
@@ -3015,7 +3047,7 @@
 ;; time (runs 52338741275 & 52356146122): cpu_a..cpu_d hold the first 70 of the 76 workers. cpu_e and cpu_f share the last
 ;; six, which outgrew one part: four and two of them, because a part runs two side by side, and a third one would leave a slot
 ;; idle at the end. With two workers on 4 CPUs both take about 20 min, cpu_f with ML_TEST_TAIL=1 included.
-;; pure_gpu splits the 92 jobs into 32 parts (a..z, aa..af), breaking the
+;; pure_gpu splits the 93 jobs into 32 parts (a..z, aa..af), with the m9 legacy companion in the part that already held m9 alone, breaking the
 ;; former pure_gpu_t (1166s -> 3 parts <= 498s) and pure_gpu_z (>1500s timeout -> 5 parts <= 472s) well below the 1500s
 ;; worker limit. The table is data rather than a cond, so check-part-cuts catches a merge keeping two entries.
 ;; Each split suite keeps both halves in the part the original suite occupied, and the cuts after it shift
@@ -3024,7 +3056,7 @@
   (list (cons "cpu" '(0 28 47 61 70 74))
         (cons "pure_gpu"
               '(0 3 23 27 30 32 40 42 43 46 47 48 50 52 53 54 55 56 58
-                59 61 63 65 66 68 69 71 74 79 81 85 87))))
+                60 62 64 66 67 69 70 72 75 80 82 86 88))))
 
 ;; Sections split into parts named <base>_a.._z, <base>_aa.._zz: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
@@ -3110,7 +3142,7 @@
       (list "build/alien-run" "--cli" alien "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
             "tests/ml/gpu/wgmma_live_test.aln" "--require-gpu")
       (append (physical-gpu-env) (list (cons "ALIEN_ML_SKIP_GPU" "0"))) "WGMMA_LIVE_GPU_OK")
-    (run-gpu-plan-perf repo-dir alien
+    (run-gpu-plan-perf-legacy repo-dir alien
       (append (physical-gpu-env)
               (list (cons "ALIEN_ML_M13_GPU_ONLY" "1") (cons "ALIEN_ML_REQUIRE_GPU" "1") (cons "ALIEN_ML_SKIP_GPU" "0")))
       (list 'o1))
@@ -3216,6 +3248,9 @@
                             ("recsys" "m12_featprep_and_mmap_sigbus_r16_test" all)
                             ("recsys" "m12_gpu_plan_recsys_test" cli passed)
                             ("recsys/embedding_tables" "m12_gpu_plan_tbe_scratch_test" cli passed))))
+         (("m11" "m12") (run-modes-entry repo-dir alien "m12_gpu_plan_recsys_legacy_c_test"
+                          "tests/ml/recsys/m12_gpu_plan_recsys_legacy_c_test.aln"
+                          nil "xa-cli-main" "M12_GPU_PLAN_RECSYS_LEGACY_C_PASSED" (ml-modes)))
          (("m11") (run-modes repo-dir alien "m11_serve_v2_test" "tests/ml/llm/serving/m11_serve_v2_test.aln"
                     nil "M11_SERVE_V2_ALL_PASSED" (ml-modes)))
          (("m11") (run-modes repo-dir alien "m11_w7_bugswarm_r64_test"
@@ -3335,6 +3370,7 @@
              ("Leaf --seed-dir cache tests (m18_leaf_seed_cache_test)" "runtime_leaves" "m18_leaf_seed_cache_test" ok)
              ("Objects and record layouts of C for the pure Alien drivers (m18_c_object_layout_fs_test)" "ffi/host_leaves" "m18_c_object_layout_fs_test" ok)
              ("CUDA Graph capture, PTX audit and strided-copy bounds (m9_cgraph_ptx_audit_test)" "gpu" "m9_cgraph_ptx_audit_test" ok)
+             ("CUDA Graph and mock daemon gates with the C mock drivers built (m9_cgraph_ptx_audit_legacy_c_test)" "gpu/legacy_c" "m9_cgraph_ptx_audit_legacy_c_test" ok)
              ("Wave 8C Distributed Suite freestanding Typed Alien-S leaves (m18_w8c_dist_suite_fs_test)" "runtime_leaves" "m18_w8c_dist_suite_fs_test" ok)
              ("SHM DMA driver-call and reducer programs: golden traces and planted faults (m18_bd2)" "runtime_leaves" "m18_bd2_dma_ops_fs_test" ok)
              ("Wave 9D dist+LLM freestanding Typed Alien-S leaves (m18_w9d_dist_llm_fs_test)" "ffi/cuda_leaves" "m18_w9d_dist_llm_fs_test" ok)

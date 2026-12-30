@@ -1,0 +1,245 @@
+#!/usr/bin/env alien-run
+;;; Legacy half of the fast HSTU suite: the mock driver, cache harness, and sanitized daemon.
+;;;
+;;; The retained suite, m13_cr6_hstu_fast_test.aln, holds every assertion, and its live gate still
+;;; builds the plain C daemon itself when ALIEN_ML_RT_BIN names none, through
+;;; rt/rt-build-daemon (lib/ml/runtime.aln:213), which compiles ext/ml/alien_ml_rt.c by default. This file builds the mock CUDA library and the native and sanitized
+;;; cache harnesses, adds the sanitized daemon when a live run asks for one, and runs the
+;;; retained suite with them. Together the two files run exactly what the combined suite ran,
+;;; and the cutover deletes this file with the C runtime it links.
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/sequence/m13_cr6_hstu_fast_legacy_c_test.aln --run xa-cli-main
+
+(import ml.runtime_build :as rb)
+(import san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails closed with the given label.
+(def- check! ((label str) (pass bool)) -> bool
+  (if pass t (error label)))
+
+;; Runs a build command and returns its stdout only on success.
+(def- run! ((cmd (list str))) -> str !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (check! (cat (string-join cmd " ") "\n" (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; The host C compiler, or plain cc when PATH has none.
+(def- cc-bin () -> str (!fs-ro !exec)
+  (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
+
+;; Path of alien-run.
+(def- alien-run-path () -> str (!fs-ro !exec)
+  (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run"))))
+    (if (stringp w) w (error "alien-run not found"))))
+
+;; The arguments after the first -- of xs, or nil when there is none.
+(def- after-sep ((xs (list str))) -> (? (list str))
+  (cond ((null xs) nil)
+        ((equal (car xs) "--") (cdr xs))
+        (t (after-sep (cdr xs)))))
+
+;; The arguments meant for the retained suite: those after --, or a script's own arguments. A
+;; compiled binary run without -- carries only its --call entry, which is not a suite argument.
+(def- user-args () -> (list str) !io
+  (let* ((av (sys-argv)) (rest (after-sep av)))
+    (cond ((not (null rest)) rest)
+          ((and (pairp (cdr av)) (equal (cadr av) "--call")) nil)
+          (t (cdr av)))))
+
+;; Optimization tier for the retained suite. The default matches the ML runner, and the runner
+;; sets ALIEN_ML_LEGACY_SUITE_OPT on every mode row, so both halves always run at the same tier.
+(def- suite-opt () -> str !exec
+  (let ((o (sh/getenv-or "ALIEN_ML_LEGACY_SUITE_OPT" "-O1")))
+    (check! (cat "ALIEN_ML_LEGACY_SUITE_OPT must be -O0, -O1, -O2 or -Os, got " o)
+            (if (member o (list "-O0" "-O1" "-O2" "-Os")) t nil))
+    o))
+
+;; Compiler flags for the retained suite: its tier, plus the GC size when the runner asked for
+;; one. ALIEN_ML_LEGACY_SUITE_GC_SIZE is how the GC64K row reaches the suite this file compiles,
+;; since the companion's own --gc-size doesn't carry into that build.
+(def- suite-flags () -> (list str) !exec
+  (let ((gc (sh/getenv-or "ALIEN_ML_LEGACY_SUITE_GC_SIZE" "")))
+    (if (equal gc "")
+      (list (suite-opt))
+      (progn
+        (check! (cat "ALIEN_ML_LEGACY_SUITE_GC_SIZE must be a positive integer, got " gc)
+                (not (null (s/parse-pos-int gc))))
+        (list (suite-opt) "--gc-size" gc)))))
+
+;; Library roots as --lib-dir arguments, in order.
+(def- lib-args ((roots (list str))) -> (list str)
+  (if (null roots) nil (cons "--lib-dir" (cons (car roots) (lib-args (cdr roots))))))
+
+;; Prints captured output without adding a blank line for empty output.
+(def- show! ((txt str)) -> bool !io
+  (let ((t1 (s/rstrip-nl txt))) (if (fx> (len t1) 0) (progn (print t1) t) t)))
+
+;; Requires each fragment of lines to appear in out, or none of them to when wanted is nil. A
+;; companion built these binaries for particular gates, so it holds the run to those gates having
+;; executed: their pass lines must be there and their [SKIP] lines must not be. An exit code and
+;; a final marker alone wouldn't catch a broken handoff, because skips still pass.
+(def- check-lines! ((out str) (lines (list str)) (wanted bool)) -> bool
+  (if (null lines)
+    t
+    (progn
+      (check! (cat (if wanted "the retained suite didn't run a gate this companion built for: "
+                       "the retained suite skipped a gate this companion built for: ")
+                   (car lines))
+              (eq wanted (s/contains out (car lines))))
+      (check-lines! out (cdr lines) wanted))))
+
+;; True when env names key with a value, which is how a companion knows it built an optional gate.
+(def- env-has-p ((env (list any)) (key str)) -> bool
+  (cond ((null env) nil)
+        ((equal (car (car env)) key) (not (null (cdr (car env)))))
+        (t (env-has-p (cdr env) key))))
+
+;; Compiles the retained suite and runs it with env plus this suite's own arguments. Its output
+;; goes through unchanged. It must exit cleanly with its pass marker, print every fragment in
+;; ran, and print none of the [SKIP] fragments in not-skipped.
+(def- run-suite! ((tmp str) (suite str) (entry str) (roots (list str)) (env (list any)) (marker str)
+                  (ran (list str)) (not-skipped (list str)))
+  -> bool (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "retained_suite"))
+         (_c (run! (append (cons "build/alien" (suite-flags)) (lib-args roots)
+                           (list "--file" suite "--out-elf" bin))))
+         (r (sh/exec-env env (append (list bin "--call" entry "--") (user-args)) "")))
+    (show! (at r 1))
+    (if (fx> (len (s/rstrip-nl (at r 2))) 0) (print-err (s/rstrip-nl (at r 2))) nil)
+    (check! (cat suite " exited " (str (at r 0)) " or lost its " marker " marker")
+            (and (fx= (at r 0) 0) (s/contains (at r 1) marker)))
+    (check-lines! (at r 1) ran t)
+    (check-lines! (at r 1) not-skipped nil)))
+
+;; Builds one legacy mock driver library from its ext/ml C source and freestanding support object.
+(def- build-mock! ((tmp str) (src str) (name str)) -> str (!fs-ro !exec)
+  (let ((so (sh/path-join tmp (cat name ".so"))))
+    (run! (list (alien-run-path) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                "--out-dir" tmp "--leaf" (cat name "_fs")))
+    (run! (list (cc-bin) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml"
+                "-o" so src (sh/path-join tmp (cat name "_fs.o")) "-lm"))
+    so))
+
+;; Environment pairs that hand the retained suite both mock driver libraries.
+(def- mock-env ((tmp str)) -> (list any) (!fs-ro !exec)
+  (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" (build-mock! tmp "ext/ml/mock_libcuda.c" "mock_libcuda"))
+        (cons "ALIEN_ML_TEST_MOCK_CUBLAS_LIB" (build-mock! tmp "ext/ml/mock_libcublas.c" "mock_libcublas"))))
+
+;; The lifecycle harness, and the program that links it with the C runtime. ext/ml/alien_ml_rt.c is compiled as it is.
+(def- harness-path () -> str "tests/ml/runtime_leaves/static_c_drivers/hstu_fast_cache.aln")
+
+(def- linker-path () -> str "tests/ml/runtime_leaves/static_c_drivers/link_driver.aln")
+
+;; SHA-256 over every ext/ml .c / .h and ext/ml/kernels source, topic folders included (name and contents, sorted).
+(def- src-digest () -> str !fs-ro
+  (let* ((ch (digest-parts "ext/ml" (s/sort-strings (sys-readdir "ext/ml")) nil))
+         (kn (digest-aln-parts "ext/ml/kernels" (rb/kernel-source-files "ext/ml/kernels") nil)))
+    (s/bytes-to-hex (sha256 (string-join (append ch kn) "\n")))))
+
+;; Tail loop of src-digest: "name:sha256" of each .c / .h entry under dir.
+(def- digest-parts ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (cond
+    ((null names) (reverse acc))
+    ((or (s/ends-with (car names) ".c") (s/ends-with (car names) ".h"))
+     (digest-parts dir (cdr names)
+                   (cons (cat (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car names))))))
+                         acc)))
+    (t (digest-parts dir (cdr names) acc))))
+
+;; Tail loop of src-digest: "kernels/name:sha256" of each .aln / .als source under dir.
+(def- digest-aln-parts ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (cond
+    ((null names) (reverse acc))
+    ((or (s/ends-with (car names) ".aln") (s/ends-with (car names) ".als"))
+     (digest-aln-parts dir (cdr names)
+                       (cons (cat "kernels/" (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join dir (car names))))))
+                             acc)))
+    (t (digest-aln-parts dir (cdr names) acc))))
+
+;; Builds one harness variant, reusing a build in ALIEN_ML_HSTU_FAST_HARNESS_DIR whose recorded
+;; source and flags and ext/ml digest match, so a sanitizer build can happen outside the GPU
+;; allocation. The retained suite runs it.
+(def- build-variant! ((label str) (cc str) (flags (list str)) (dir str)) -> str
+  (!io !fs !fs-ro !exec !try)
+  (let* ((hdir (sh/getenv-or "ALIEN_ML_HSTU_FAST_HARNESS_DIR" ""))
+         (bdir (if (and (fx> (len hdir) 0) (sh/dir-p hdir)) hdir dir))
+         (bin (sh/path-join bdir (cat "hfc_" label)))
+         (stamp (sh/path-join bdir (cat "hfc_" label ".stamp")))
+         (key (cat cc "\n" (string-join flags " ") "\n" (src-digest) "\n" (read-file (linker-path)) (read-file (harness-path))))
+         (fresh (and (sh/exec-p bin) (sh/file-p stamp) (equal (read-file stamp) key))))
+    (if fresh
+      (print (cat "[INFO] " label " harness reused from " bdir))
+      (let* ((pdir (sh/realpath dir))
+             (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+             (_ov (check! (cat "emit PTX overlays (" label "): " (str (cdr ov))) (eq (car ov) 'ok)))
+             (b (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+                                           "--lib-dir" "tests/ml/w31_pure_drivers" (linker-path) bin cc (harness-path))
+                                     flags
+                                     (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                           "-I." "-Iext/ml" "-Dmain=rt_daemon_main" "-include" "alien_ml_rt.c")
+                                     (cdr ov))
+                             "")))
+        (check! (cat "build " label " harness: " (at b 2)) (fx= 0 (at b 0)))
+        (check! "write harness stamp" (sh/write-atomic stamp key 384))))
+    bin))
+
+;; True when the retained suite's arguments or the environment ask for flag.
+(def- asked-p ((flag str) (env str)) -> bool (!io !exec)
+  (or (if (member flag (user-args)) t nil) (equal (sh/getenv-or env "0") "1")))
+
+;; Environment for the retained suite: the mock driver and both harness variants, plus the
+;; sanitized daemon when a live run asked for one and this host can build it. A daemon the
+;; caller already named stays theirs.
+(def- legacy-env ((tmp str)) -> (list any) (!io !fs !fs-ro !exec !try)
+  (let* ((mock (build-mock! tmp "ext/ml/mock_libcuda.c" "mock_libcuda"))
+         (native (build-variant! "native" (cc-bin) (list "-O2" "-march=native") tmp))
+         (asan (sp/probe-sanitizer-cc 'asan-ubsan nil))
+         (harness (if (eq (car asan) 'ok)
+                    (list (cons "ALIEN_ML_HSTU_FAST_HARNESS_ASAN"
+                                (build-variant! "asan-ubsan" (cdr asan)
+                                                (list "-O1" "-g" "-fsanitize=address,undefined"
+                                                      "-fno-sanitize-recover=all" "-fno-omit-frame-pointer")
+                                                tmp)))
+                    (let ((_m (print (cat "[SKIP] asan-ubsan harness: " (cdr asan))))) nil)))
+         (live (equal (sh/getenv-or "ALIEN_ML_HSTU_FAST_GPU" "0") "1"))
+         (want (and live (asked-p "--asan" "ALIEN_ML_HSTU_FAST_ASAN")
+                    (equal (sh/getenv-or "ALIEN_ML_HSTU_FAST_ASAN_BIN" "") "")))
+         (daemon (if (not want)
+                   nil
+                   (let ((cc (sp/san-cc-or-skip! 'asan-ubsan nil "ASan + UBSan fast daemon")))
+                     (if (null cc)
+                       nil
+                       (let* ((bin (sh/path-join tmp "alien_ml_rt_asan"))
+                              (ov (rb/emit-ptx-overlays-into "." tmp "all"))
+                              (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok))))
+                         (run! (append (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
+                                             "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"
+                                             "-ffp-contract=off" "-fno-fast-math")
+                                       (cdr ov)
+                                       (list "ext/ml/alien_ml_rt.c" "-o" bin "-pthread" "-ldl" "-lm")))
+                         (list (cons "ALIEN_ML_HSTU_FAST_ASAN_BIN" bin))))))))
+    (append (list (cons "ALIEN_ML_TEST_MOCK_CUDA_LIB" mock)
+                  (cons "ALIEN_ML_HSTU_FAST_HARNESS_NATIVE" native))
+            (append harness daemon))))
+
+;; Builds the legacy binaries in a scratch directory and runs the retained suite with them.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-cr6-hstu-legacy"
+    (lambda ((tmp str)) -> i64
+      (let* ((env (legacy-env tmp))
+             (harness (env-has-p env "ALIEN_ML_HSTU_FAST_HARNESS_ASAN"))
+             (daemon (env-has-p env "ALIEN_ML_HSTU_FAST_ASAN_BIN")))
+        (run-suite! tmp "tests/ml/recsys_perf/sequence/m13_cr6_hstu_fast_test.aln" "main"
+                    (list "lib" "tests/ml/recsys_perf" "tests/ml/w31_pure_drivers") env
+                    "M13_CR6_HSTU_FAST_PASSED"
+                    (append (list "[PASS] native: mock CUDA, 18 sessions")
+                            (if harness (list "[PASS] asan-ubsan: mock CUDA, 18 sessions") nil)
+                            (if daemon (list "[PASS] the fast daemon above was the ASan + UBSan build") nil))
+                    (append (list "[SKIP] fast HSTU cache gate")
+                            (if harness (list "[SKIP] asan-ubsan harness: set") nil)
+                            (if daemon (list "[SKIP] ASan + UBSan fast daemon") nil))))
+      (print "M13_CR6_HSTU_FAST_LEGACY_C_PASSED")
+      0)))
