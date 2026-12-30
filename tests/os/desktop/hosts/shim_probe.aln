@@ -1,0 +1,39 @@
+;;; tests/os/desktop/hosts/shim_probe.aln -- Exercises both preload shim hooks in one small program.
+;;;
+;;; The probe syncs the path it is given and then locks a mutex, which is the exact pair of calls
+;;; snap_after_link_shim.als intercepts. Syncing a directory arms the shim, so the lock that follows
+;;; writes the marker named by SAL_MARK before it sleeps. Syncing a regular file leaves the shim
+;;; unarmed, and a process without the shim preloaded can't write a marker either. The KVM suite
+;;; runs all three cases offline, because a shim that merely loads -- or a hookless library copied
+;;; into its place -- wouldn't produce the marker in the first case.
+;;;
+;;; Exit codes say which call failed: 2 for a missing path or a failed open, 3 for fsync, 4 for
+;;; the mutex lock, and 5 for the unlock or close that follows.
+
+(extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+(extern-c c-fsync "fsync" ((fd i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+(extern-c c-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+
+;; Syncs the named path, then locks and unlocks a fresh mutex. The mutex buffer exists before the
+;; sync, so nothing between the two hooked calls needs to allocate (or take a lock of its own) and
+;; spend the shim's one shot on the wrong mutex. Zeroed memory is a default pthread mutex.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (null args)
+      2
+      (let* ((m (ffi-alloc-buf 64))
+             (_ (ffi-memset m 0 64))
+             (fd (c-open (car args) 0)))
+        (if (fx< fd 0)
+          (progn (ffi-free-buf m 64) 2)
+          (let* ((rc-sync (c-fsync fd))
+                 (rc-lock (c-lock m))
+                 (rc-unlock (if (fx= rc-lock 0) (c-unlock m) 0))
+                 (rc-close (c-close fd)))
+            (ffi-free-buf m 64)
+            (cond ((not (fx= rc-sync 0)) 3)
+                  ((not (fx= rc-lock 0)) 4)
+                  ((or (not (fx= rc-unlock 0)) (not (fx= rc-close 0))) 5)
+                  (t 0))))))))

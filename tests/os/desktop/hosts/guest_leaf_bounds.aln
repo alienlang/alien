@@ -1,0 +1,105 @@
+;;; tests/os/desktop/hosts/guest_leaf_bounds.aln -- Overflow-safe bounds checks in the guest leaves.
+;;;
+;;; run_os_desktop_hw_kvm_test.aln links this program against the desktop_hw_guest_leaves.o and
+;;; desktop_hw_leaves.o it just built, because these leaves take lengths and offsets a guest can
+;;; influence and a wrapping sum would turn a refusal into a write. Every call goes through a register
+;;; guard from lib/ml/cabi_callee_guard.aln, so a leaf that loses a callee-saved register or the stack
+;;; pointer stops the program instead of corrupting a caller that happens not to notice.
+;;;
+;;; The checks are the ones the suite used to carry as an embedded string. Moving them into a file
+;;; means alien-fmt, the type checker and --verify-ir see them like any other source.
+
+(extern-c sha-span "guard_dhw_aln_sha256_span" ((m c-ptr) (ml u64) (s c-ptr) (sl u64) (o u64) (n u64)) -> i64)
+(extern-c be32-put "guard_dhw_aln_be32_put" ((b c-ptr) (bl u64) (p u64) (v i64)) -> i64)
+(extern-c tpm-pwap "guard_dhw_aln_tpm_pwap" ((b c-ptr) (bl u64) (p u64)) -> i64)
+(extern-c blk-op "guard_dhw_aln_blk_st_op" ((st c-ptr) (stl u64) (sc c-ptr) (scl u64) (k i64)) -> i64)
+(extern-c fmt-u64 "guard_dhw_aln_fmt_u64" ((b c-ptr) (bl u64) (p u64) (v u64)) -> i64)
+(extern-c fmt-i64 "guard_dhw_aln_fmt_i64" ((b c-ptr) (bl u64) (p u64) (v i64)) -> i64)
+(extern-c fmt-h32 "guard_dhw_aln_fmt_hex32" ((b c-ptr) (bl u64) (p u64) (v u64)) -> i64)
+(extern-c pass-sp "guard_dhw_aln_passphrase_match_span" ((b c-ptr) (bl u64) (s c-ptr) (sl u64) (o u64) (n u64)) -> i64)
+;; Copies 32 bytes, which is one digest.
+(def- copy32 ((dst int) (doff i64) (src int) (i i64)) -> bool !ffi
+  (if (fx>= i 32) t (progn (ffi-write-u8 dst (fx+ doff i) (ffi-read-u8 src i)) (copy32 dst doff src (fx+ i 1)))))
+;; Builds a signed block manifest in st whose payload sector and sector base are the given words,
+;; so the block leaf sees a manifest it trusts and only the arithmetic can refuse it.
+(def- sign-man ((st int) (scr int) (psec i64) (sbase int)) -> bool !ffi
+  (ffi-memset st 0 2048) (ffi-memset scr 0 688)
+  (ffi-write-i32 st 512 1095713355) (ffi-write-i32 st 516 1)
+  (ffi-write-i32 st 528 1024) (ffi-write-i32 st 532 psec) (ffi-write-u64 scr 680 sbase)
+  (sha-span st 2048 scr 688 512 88) (copy32 st 600 scr 0) (copy32 scr 640 scr 0))
+;; The formatters and the passphrase span at their exact edges: one byte short, exactly enough,
+;; and the offsets and lengths that would wrap a 64-bit sum.
+(def- check-fmt-pass ((msg int) (scr int) (out int)) -> bool !ffi
+  (let* ((imax 9223372036854775807) (imin 9223372036854775808)
+         (f-ok (and (= (fmt-u64 out 64 imax 42) imax) (= (fmt-u64 out imin 0 42) 0) (= (fmt-u64 out 23 0 42) 0)
+                    (= (fmt-u64 out 24 1 42) 1) (= (fmt-u64 out 24 0 42) 2)
+                    (= (ffi-read-u8 out 0) 52) (= (ffi-read-u8 out 1) 50)
+                    (= (fmt-i64 out 64 imax -7) imax) (= (fmt-i64 out imin 0 -7) 0) (= (fmt-i64 out 24 0 -7) 0)
+                    (= (fmt-i64 out 25 1 -7) 1) (= (fmt-i64 out 25 0 -7) 2)
+                    (= (ffi-read-u8 out 0) 45) (= (ffi-read-u8 out 1) 55)
+                    (= (fmt-h32 out 64 imax 42) imax) (= (fmt-h32 out imin 0 42) 0) (= (fmt-h32 out 9 0 42) 0)
+                    (= (fmt-h32 out 10 1 42) 1) (= (fmt-h32 out 10 0 42) 10)
+                    (= (ffi-read-u8 out 0) 48) (= (ffi-read-u8 out 1) 120)))
+         (_ (progn (ffi-write-bytes (ffi-ptr-add msg 1) 15 "alien-hw-unlock") (ffi-write-u8 scr 0 170)))
+         (p1 (and (= (pass-sp msg 64 scr 640 imax 1) 0) (= (ffi-read-u8 scr 0) 170)
+                  (= (pass-sp msg imin scr 640 1 15) 0) (= (ffi-read-u8 scr 0) 170)
+                  (= (pass-sp msg 64 scr 640 65 0) 0) (= (ffi-read-u8 scr 0) 170)
+                  (= (pass-sp msg 64 scr 640 64 1) 0) (= (ffi-read-u8 scr 0) 170)))
+         (_ (ffi-write-bytes (ffi-ptr-add msg 49) 15 "alien-hw-unlock"))
+         (p2 (= (pass-sp msg 64 scr 640 49 15) 1)))
+    (and f-ok p1 p2)))
+(extern-c pix-act "guard_dhw_aln_draw_pixel_act" ((fb c-ptr) (fl u64) (fn c-ptr) (nl u64) (pg c-ptr) (pl u64)) -> i64)
+;; Writes a list of words into a buffer.
+(def- wr64s ((p int) (off i64) (xs (list i64))) -> bool !ffi
+  (if (null xs) t (progn (ffi-write-i64 p off (car xs)) (wr64s p (fx+ off 8) (cdr xs)))))
+;; Runs one pixel action with dc[3]=act|(st<<8), dc[13..15]=d13,d14,d15 and dc[0]=800, which is a
+;; valid cy1 past the ops region.
+(def- act ((fb int) (fnt int) (pg int) (a i64) (d13 i64) (d14 i64) (d15 i64)) -> i64 !ffi
+  (ffi-write-i64 pg 13312 800) (ffi-write-i64 pg 13336 a) (wr64s pg 13416 (list d13 d14 d15))
+  (pix-act fb 4096000 fnt 760 pg 13440))
+;; Rejected offsets point at drawable ops here, so dropping a range check draws or traps instead
+;; of returning -1.
+(def- check-pixel-act () -> bool !ffi
+  (let ((fb (ffi-alloc-buf 4096000)) (fnt (ffi-alloc-buf 760)) (pg (ffi-alloc-buf 13440)))
+    (ffi-memset fb 0 4096000) (ffi-memset fnt 255 760) (ffi-memset pg 0 13440)
+    (wr64s pg 13240 (list 1 40 2 3 287454020 0 40 1280 800))
+    (wr64s pg 11256 (list 1 40 2 3 287454020 0 40 1280 800))
+    (let ((ok1 (and (= (act fb fnt pg 1 4096000 1976 72) 6) (= (ffi-read-u32 fb 204804) 287454020)
+                    (= (act fb fnt pg 257 4096000 1976 72) -1) (= (act fb fnt pg 1 4096000 1976 73) -1)
+                    (= (act fb fnt pg 1 4096001 1976 72) -1) (= (act fb fnt pg 1 -1 1976 72) -1)
+                    (= (act fb fnt pg 1 4096000 -8 72) -1) (= (act fb fnt pg 1 4096000 1976 -1) -1)
+                    (= (act fb fnt pg 0 4096000 1976 72) -1) (= (act fb fnt pg 6 0 0 0) -1)
+                    (= (act fb fnt pg 4 0 5633 0) -1) (= (act fb fnt pg 4 0 -8 0) -1)
+                    (= (act fb fnt pg 5 0 0 0) 972800))))
+      (wr64s pg 13248 (list 1 40 2 3 287454020 0 40 1280))
+      (let ((ok2 (= (act fb fnt pg 1 4096000 1984 72) -1)))
+        (wr64s pg 13184 (list 0 40 287454020 0 40 1280 800 1 65))
+        (let ((ok3 (= (act fb fnt pg 2 0 1920 0) 1)))
+          (wr64s pg 13192 (list 0 40 287454020 0 40 1280 800 1 65))
+          (wr64s pg 11256 (list 0 40 287454020 0 40 1280 800 1 65))
+          (let ((ok (and ok1 ok2 ok3 (= (act fb fnt pg 2 0 1928 0) -1) (= (act fb fnt pg 2 0 -8 0) -1))))
+            (ffi-free-buf fb 4096000) (ffi-free-buf fnt 760) (ffi-free-buf pg 13440)
+            ok))))))
+;; Every bounds check, then 0. The suite also runs this program with one callee-saved register
+;; lost in each guard, so a leaf it stopped reaching would show up as a guard that didn't trap.
+(def main () -> i64 (!io !ffi)
+  (let* ((msg (ffi-alloc-buf 64)) (scr (ffi-alloc-buf 688)) (out (ffi-alloc-buf 64)) (st (ffi-alloc-buf 2048))
+         (imax 9223372036854775807) (imin 9223372036854775808) (umax 18446744073709551615)
+         (_ (sign-man st scr 0 umax)) (b-wrap (= (blk-op st 2048 scr 688 5) 2))
+         (_ (sign-man st scr 0 4294967295)) (b-u32m (= (blk-op st 2048 scr 688 5) 2))
+         (_ (sign-man st scr 4294967295 4294967294)) (b-ok (= (blk-op st 2048 scr 688 5) 0))
+         (_ (ffi-memset msg 0 64))
+         (ok (and (= (sha-span msg 64 scr 640 imax 1) -1) (= (sha-span msg imin scr 640 1 0) -1)
+                  (= (sha-span msg imin scr 640 1 4) -1)
+                  (= (sha-span msg 64 scr 640 0 imax) -1) (= (sha-span msg 64 scr 640 64 1) -1)
+                  (= (sha-span msg 63 scr 640 0 63) 0) (= (ffi-read-u8 scr 0) 199) (= (ffi-read-u8 scr 1) 114)
+                  (= (sha-span msg 64 scr 640 0 64) 0) (= (ffi-read-u8 scr 0) 245) (= (ffi-read-u8 scr 1) 165)
+                  (= (sha-span msg 64 scr 640 64 0) 0) (= (ffi-read-u8 scr 0) 227) (= (ffi-read-u8 scr 1) 176)
+                  (= (be32-put out 32 imax 1) -1) (= (be32-put out imin 0 1) -1) (= (be32-put out 3 0 1) -1)
+                  (= (be32-put out 4 1 1) -1) (= (be32-put out 4 0 19088743) 4)
+                  (= (ffi-read-u8 out 0) 1) (= (ffi-read-u8 out 3) 103)
+                  (= (tpm-pwap out 32 imax) -1) (= (tpm-pwap out imin 0) -1) (= (tpm-pwap out 12 0) -1)
+                  (= (tpm-pwap out 13 1) -1) (= (tpm-pwap out 13 0) 13)
+                  b-wrap b-u32m b-ok (check-fmt-pass msg scr out) (check-pixel-act))))
+    (ffi-free-buf msg 64) (ffi-free-buf scr 688) (ffi-free-buf out 64) (ffi-free-buf st 2048)
+    (if ok 0 1)))

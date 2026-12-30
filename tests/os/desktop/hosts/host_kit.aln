@@ -1,0 +1,64 @@
+;;; tests/os/desktop/hosts/host_kit.aln -- Strict-mode and compiler resolution shared by the desktop hardware suites.
+;;;
+;;; The suites resolve their compilers through lib/ml/cabi_harness.aln before they make any temporary
+;;; directory. A compiler that someone named but that doesn't run is then a loud failure that leaves
+;;; nothing behind, while a compiler that simply isn't installed stays an honest skip outside strict
+;;; mode. A resolved command keeps every wrapper flag its caller supplied, and checked appends
+;;; -Wno-unused-command-line-argument to it once, so each compile, assemble and link that uses the
+;;; command tolerates flags meant for another step (say -mllvm options under -Werror at link time).
+;;; Strict mode is one predicate for both suites, so explicit --no-skip and ALIEN_NO_SKIP can't
+;;; drift apart. Plain CI=true / CI=1 is not strict: it prints [SKIP] and exits 0.
+
+(module desktop.hosts.host_kit
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (export strict? host-cc a64-cc run-step)
+
+  ;; True for a set environment value that doesn't spell "off" (empty or "0" are off).
+  (def- on? ((v (? str))) -> bool
+    (and (stringp v) (fx> (len v) 0)
+         (not (or (equal v "0") (equal v "false") (equal v "False") (equal v "FALSE")
+                  (equal v "no") (equal v "off")))))
+
+  ;; True when a missing required tool must fail rather than skip: explicit --no-skip or
+  ;; ALIEN_NO_SKIP set to non-empty non-"0" (ALIEN_STRICT_TESTS is the same explicit opt-in).
+  ;; Plain CI=true / CI=1 does not fail a missing tool. An absent /dev/kvm isn't a tool, so callers
+  ;; keep that skip honest even here; --require-kvm is the switch that demands the hardware itself.
+  (def strict? () -> bool (!io !exec)
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (on? (sh/getenv "ALIEN_NO_SKIP"))
+        (on? (sh/getenv "ALIEN_STRICT_TESTS"))))
+
+  ;; Runs one build step under a timeout and returns "" or a diagnostic naming the step.
+  (def run-step ((label str) (argv (list str))) -> str (!fs-ro !exec)
+    (let ((r (sh/exec-timeout 120 nil argv "")))
+      (if (fx= (at r 0) 0) ""
+        (cat label " failed (rc=" (str (at r 0)) "): " (s/trim (cat (at r 1) (at r 2)))))))
+
+  ;; Checks a resolved compiler command by asking it for its version, after appending
+  ;; -Wno-unused-command-line-argument behind every flag the caller supplied. Appending it here
+  ;; (rather than at each call site) means guards, thunk links and program links all get it, and
+  ;; putting it last means a -Werror in the caller's own flags can't turn an unused-flag warning
+  ;; back into an error. Both GCC and Clang accept the flag. The pair is the command and "", nil
+  ;; and "" when no compiler is installed, or nil and what is wrong with a named one.
+  (def- checked ((label str) (r any)) -> (pair (list str) str) (!fs-ro !exec)
+    (cond
+      ((not (eq (at r 0) 'ok)) (cons nil (cat "invalid " label ": " (str (at r 1)))))
+      ((null (at r 1)) (cons nil ""))
+      (t (let* ((cc (append (at r 1) (list "-Wno-unused-command-line-argument")))
+                (p (sh/exec-timeout 15 nil (append cc (list "--version")) "")))
+           (if (fx= (at p 0) 0) (cons cc "")
+             (cons nil (cat label " doesn't run (rc=" (str (at p 0)) "): " (str cc))))))))
+
+  ;; The host compiler command: CC when it's set, else cc, gcc or clang. It only assembles the
+  ;; register guards and drives links here, because the suites compile no C.
+  (def host-cc () -> (pair (list str) str) (!fs-ro !exec !try)
+    (checked "CC" (xa-try (lambda () -> (list str) (ch/cc-command)))))
+
+  ;; The AArch64 cross compiler command: AARCH64_CC when it's set, else aarch64-linux-gnu-gcc.
+  ;; The host CC can't do this job, so a broken host CC doesn't fail the AArch64 suite.
+  (def a64-cc () -> (pair (list str) str) (!fs-ro !exec !try)
+    (checked "AARCH64_CC"
+      (xa-try (lambda () -> (list str) (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc"))))))
+)

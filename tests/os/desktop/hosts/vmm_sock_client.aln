@@ -1,0 +1,325 @@
+;;; tests/os/desktop/hosts/vmm_sock_client.aln -- The interactive-socket client of the desktop KVM suite.
+;;;
+;;; One program serves all five live socket scenarios that run_os_desktop_hw_kvm_test.aln drives, because
+;;; they differ only in their transcript: each one forks the VMM, connects to its Unix socket, writes
+;;; commands and reads replies. The command line names the scenario first.
+;;;
+;;;   interactive      VMM KERNEL SOCK          pointer, overlong line, ring slot 63, SAK, quit
+;;;   watchdog         VMM KERNEL SOCK          repeated SAKs mustn't push back the watchdog
+;;;   wait-snap        VMM KERNEL SOCK SNAPS    SAK and QUIT during a stalled WAIT_SNAP
+;;;   delayed-post-load VMM KERNEL SOCK SNAPS   a late WAIT_SNAP_POST_LOAD mustn't hang
+;;;   snap-after-link  VMM KERNEL SOCK SNAPS MARK  SAK after the writer's last generation check
+;;;
+;;; The transcripts, exit codes, retry counts and sleeps are the ones the five C clients used, and so
+;;; are the timing bounds apart from the watchdog cutoff, which has to be tighter than the original
+;;; to tell a kept deadline from a restarted one (watchdog below shows the arithmetic). The
+;;; single-write checks and the fresh 4 KiB buffer for every read also stay, so a reply that
+;;; arrives in the same chunk as the previous one is discarded exactly as it was before. SIGPIPE is
+;;; ignored, which is also how the C clients ran, since the suite ignores it and exec keeps that.
+;;; The client is
+;;; Linux-only, like the VMM it drives: the socket constants and the signal numbers below are Linux's,
+;;; and check_uapi_pins.aln pins the same values against the host headers on every VMM build.
+
+(import str :as s)
+
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-socket "socket" ((domain i32) (type i32) (protocol i32)) -> i32)
+(extern-c c-connect "connect" ((fd i32) (addr c-ptr) (n u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (buf c-str) (n u64)) -> i64)
+(extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (timeout i32)) -> i32)
+(extern-c c-usleep "usleep" ((usec u32)) -> i32)
+(extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+(extern-c c-sigemptyset "sigemptyset" ((set c-ptr)) -> i32)
+(extern-c c-sigaddset "sigaddset" ((set c-ptr) (sig i32)) -> i32)
+(extern-c c-sigprocmask "sigprocmask" ((how i32) (set c-ptr) (old c-ptr)) -> i32)
+(extern-c c-stat "stat" ((path c-str) (st c-ptr)) -> i32)
+
+;; Ends the scenario with this exit code unless the check held. Reading a transcript as a straight
+;; list of steps is worth an error here, because every step has its own code.
+(def- need ((ok bool) (code i64)) -> bool !io
+  (if ok t (error (cat "exit:" (str code)))))
+
+;; Stores C copies of the words and the closing null into argv from element i on.
+(def- fill-argv! ((argv int) (i i64) (words (list str))) -> int !ffi
+  (if (null words)
+    (progn (ffi-write-ptr argv (fx* 8 i) 0) argv)
+    (let* ((n (len (car words))) (p (ffi-alloc-buf (fx+ n 1))))
+      (if (fx> n 0) (ffi-write-bytes p n (car words)) nil)
+      (ffi-write-u8 p n 0)
+      (ffi-write-ptr argv (fx* 8 i) p)
+      (fill-argv! argv (fx+ i 1) (cdr words)))))
+
+;; Forks and replaces the child with the program the words name, returning its pid. A child that can't
+;; start the program exits 99, and a failed fork ends the scenario rather than signalling pid -1.
+(def- spawn ((words (list str))) -> i64 (!io !ffi)
+  (let* ((argv (fill-argv! (ffi-alloc-buf (fx* 8 (fx+ (len words) 1))) 0 words))
+         (pid (c-fork)))
+    (cond
+      ((fx= pid 0) (progn (c-execv (car words) argv) (c-exit 99) 99))
+      ((fx< pid 0) (error "exit:98"))
+      (t pid))))
+
+;; Blocks SIGUSR1 (10) in this process, so the VMM inherits the mask and its KVM signal mask has
+;; something to preserve. SIG_BLOCK is 0 on Linux.
+(def- block-sigusr1! () -> bool !ffi
+  (let ((set (ffi-alloc-buf 128)))
+    (c-sigemptyset set)
+    (c-sigaddset set 10)
+    (c-sigprocmask 0 set 0)
+    (ffi-free-buf set 128)
+    t))
+
+;; Connects to the Unix socket at path, retrying tries times because the VMM may not have bound it yet.
+;; The address is a whole sockaddr_un with the path truncated to fit, as snprintf left it. A socket that
+;; never connects comes back anyway, so the first write reports the failure with its own exit code.
+(def- connect-retry ((path str) (tries i64) (pause-us i64)) -> i64 !ffi
+  (let* ((addr (ffi-alloc-buf 110))
+         (n (if (fx> (len path) 107) 107 (len path))))
+    (ffi-memset addr 0 110)
+    (ffi-write-i32 addr 0 1)
+    (ffi-write-bytes (ffi-ptr-add addr 2) n (sub path 0 n))
+    (let ((fd (c-socket 1 1 0)))
+      (connect-loop fd addr tries pause-us)
+      (ffi-free-buf addr 110)
+      fd)))
+
+;; One connect attempt per try, pausing after each failure.
+(def- connect-loop ((fd i64) (addr int) (tries i64) (pause-us i64)) -> bool !ffi
+  (cond
+    ((fx<= tries 0) nil)
+    ((fx= (c-connect fd addr 110) 0) t)
+    (t (progn (c-usleep pause-us) (connect-loop fd addr (fx- tries 1) pause-us)))))
+
+;; The C string in a buffer of n bytes: everything before the first zero byte.
+(def- c-view ((buf int) (n i64)) -> str !ffi
+  (let* ((raw (ffi-read-str buf n)) (z (bytes-find-byte raw 0 0)))
+    (if (fx< z 0) raw (sub raw 0 z))))
+
+;; Reads into a fresh 4 KiB buffer until want appears, the socket closes, a poll times out, or the
+;; buffer fills. A poll-ms of 0 blocks instead. Returns whether want arrived, with what was read, and
+;; puts the bytes on stdout when echo is set -- the interactive scenario's caller checks them there.
+(def- read-until ((fd i64) (want str) (poll-ms i64) (echo bool)) -> (pair bool str) !ffi
+  (let* ((buf (ffi-alloc-buf 4096)) (pfd (ffi-alloc-buf 8))
+         (n (read-loop fd buf pfd want poll-ms 0))
+         (text (c-view buf n)))
+    (ffi-free-buf buf 4096)
+    (ffi-free-buf pfd 8)
+    (if echo (c-write 1 text (len text)) nil)
+    (cons (fx>= (string-find text want 0) 0) text)))
+
+;; The reading itself, returning how many bytes the buffer holds.
+(def- read-loop ((fd i64) (buf int) (pfd int) (want str) (poll-ms i64) (n i64)) -> i64 !ffi
+  (if (or (fx>= n 4095) (fx>= (string-find (c-view buf n) want 0) 0))
+    n
+    (progn
+      (ffi-write-i32 pfd 0 fd)
+      (ffi-write-i32 pfd 4 1)
+      (if (and (fx> poll-ms 0) (fx<= (c-poll pfd 1 poll-ms) 0))
+        n
+        (let ((r (c-read fd (ffi-ptr-add buf n) (fx- 4095 n))))
+          (if (fx<= r 0) n (read-loop fd buf pfd want poll-ms (fx+ n r))))))))
+
+;; Writes a whole command in one call and says whether the socket took all of it.
+(def- send ((fd i64) (text str)) -> bool !ffi
+  (fx= (c-write fd text (len text)) (len text)))
+
+;; A string of n copies of one byte, built by doubling so the overlong lines stay cheap.
+(def- repeated ((b i64) (n i64)) -> str
+  (if (fx<= n 0) "" (repeated-from (bytes-byte b) n)))
+
+;; Doubles acc until it covers n bytes.
+(def- repeated-from ((acc str) (n i64)) -> str
+  (if (fx>= (len acc) n) (sub acc 0 n) (repeated-from (cat acc acc) n)))
+
+;; Monotonic milliseconds. CLOCK_MONOTONIC is 1 on Linux.
+(def- ms-now () -> i64 !ffi
+  (let ((ts (ffi-alloc-buf 16)))
+    (c-clock-gettime 1 ts)
+    (let ((ms (fx+ (fx* (ffi-read-i64 ts 0) 1000) (fx/ (ffi-read-i64 ts 8) 1000000))))
+      (ffi-free-buf ts 16)
+      ms)))
+
+;; Waits for the VMM and returns its raw status.
+(def- wait-for ((pid i64)) -> i64 !ffi
+  (let ((st (ffi-alloc-buf 4)))
+    (ffi-write-i32 st 0 0)
+    (c-waitpid pid st 0)
+    (let ((v (ffi-read-i32 st 0)))
+      (ffi-free-buf st 4)
+      v)))
+
+;; True when a raw status says the process exited with this code.
+(def- exited-with? ((st i64) (code i64)) -> bool
+  (and (fx= (fxand st 127) 0) (fx= (fxand (fxshr st 8) 255) code)))
+
+;; True when the path exists.
+(def- exists? ((path str)) -> bool !ffi
+  (let* ((st (ffi-alloc-buf 144)) (rc (c-stat path st)))
+    (ffi-free-buf st 144)
+    (fx= rc 0)))
+
+;; The VMM arguments around a scenario's own middle, which names the socket where the original
+;; client put it.
+(def- vmm-words ((a (list str)) (middle (list str)) (timeout str)) -> (list str)
+  (append (list (car a) "--kernel" (cadr a) "--scenario" "i")
+          (append middle (list "--timeout" timeout))))
+
+;; The middle of a snapshot scenario: the socket, then the directory snapshots go to.
+(def- snap-words ((a (list str))) -> (list str)
+  (list "--interactive-sock" (nth 2 a) "--snap-dir" (nth 3 a)))
+
+;; Sends the 62 short unknown commands that walk the pending ring's head to slot 63.
+(def- walk-ring! ((fd i64) (k i64)) -> bool (!io !ffi)
+  (if (fx>= k 62) t
+    (progn
+      (need (send fd "XX\n") 14)
+      (need (car (read-until fd "(err unknown_cmd)" 0 t)) 15)
+      (walk-ring! fd (fx+ k 1)))))
+
+;; The interactive scenario: a pointer click, a disconnect in the middle of a wait, one overlong line,
+;; a maximum-length line in ring slot 63, then SAK and a clean quit. SIGUSR1 is blocked before the fork
+;; and sent twice, so the VMM has to preserve the inherited mask rather than die of the signal.
+(def- interactive ((a (list str))) -> i64 (!io !ffi)
+  (block-sigusr1!)
+  (let ((pid (spawn (vmm-words a (list "--interactive-sock" (nth 2 a)) "10"))))
+    (let ((fd (connect-retry (nth 2 a) 150 20000)))
+      (c-kill pid 10)
+      (need (send fd "WAIT_FLUSH 0\nPTR 650 200 1 1 50\nWAIT_FLUSH 2\n") 3)
+      (need (car (read-until fd "(ok flush 2 2 4252810266012233)" 0 t)) 4)
+      (need (send fd "WAIT_FLUSH 999999\n") 10)
+      (c-usleep 30000)
+      (c-close fd))
+    (let ((fd (connect-retry (nth 2 a) 100 10000)))
+      (need (send fd (cat (repeated 65 9000) "\n")) 11)
+      (need (send fd "STATUS\n") 12)
+      (need (car (read-until fd "(ok status" 0 t)) 13)
+      (walk-ring! fd 0)
+      (need (send fd (cat (repeated 88 510) "Y\n")) 16)
+      (need (car (read-until fd "(err unknown_cmd)" 0 t)) 17)
+      (need (send fd "STATUS\n") 18)
+      (need (car (read-until fd "(ok status" 0 t)) 19)
+      (c-kill pid 10)
+      (need (send fd "SAK\nWAIT_LOCK 1\n") 5)
+      (need (car (read-until fd "(ok locked 1 640742966430645)" 0 t)) 6)
+      (need (send fd "QUIT\n") 7)
+      (need (car (read-until fd "(ok quit)" 0 t)) 8)
+      (c-close fd)
+      (if (exited-with? (wait-for pid) 0) 0 9))))
+
+;; Repeated SAKs against a guest that spins on SAK mustn't push back the 500 ms watchdog deadline. The
+;; second SAK goes out unchecked 250 ms after the first, because the watchdog may already have closed
+;; the socket by then on a slow host. The elapsed time runs from the first SAK, so it holds the whole
+;; claim: a kept deadline fires at about 500 ms, while a deadline restarted by the second SAK fires
+;; at about 750 ms. The accepted window is 450 to 624 ms, with 625 sitting halfway between the two
+;; outcomes. That leaves roughly 125 ms of scheduling slack on either side, and the lower bound keeps
+;; an early or canned timeout reply from passing as a real one.
+(def- watchdog ((a (list str))) -> i64 (!io !ffi)
+  (let* ((pid (spawn (vmm-words a (list "--spin-on-sak" "--interactive-sock" (nth 2 a)) "5")))
+         (fd (connect-retry (nth 2 a) 150 20000)))
+    (need (send fd "WAIT_FLUSH 0\n") 3)
+    (read-until fd "(ok flush" 0 nil)
+    (let ((t0 (ms-now)))
+      (need (send fd "SAK\n") 4)
+      (c-usleep 250000)
+      (c-write fd "SAK\n" 4)
+      (let* ((r (read-until fd "(err watchdog_lock_timeout)" 1500 nil))
+             (dt (fx- (ms-now) t0)))
+        (c-close fd)
+        (let ((st (wait-for pid)))
+          (c-write 1 (cat "dt=" (str dt) " out=" (cdr r)) (len (cat "dt=" (str dt) " out=" (cdr r))))
+          (if (and (car r) (fx>= dt 450) (fx< dt 625) (fx= (fxand st 127) 0)
+                   (not (fx= (fxand (fxshr st 8) 255) 0)))
+            0 5))))))
+
+;; A SAK that arrives while WAIT_SNAP is pending on a 2000 ms stalled writer has to be serviced at
+;; once, and QUIT has to exit cleanly without waiting for the stall either.
+(def- wait-snap ((a (list str))) -> i64 (!io !ffi)
+  (let* ((pid (spawn (vmm-words a (snap-words a) "10")))
+         (fd (connect-retry (nth 2 a) 150 20000)))
+    (need (send fd "WAIT_FLUSH 0\nSTALL_SNAP pre_linkat 2000\nSNAP x.ppm\nWAIT_SNAP\n") 3)
+    (need (car (read-until fd "(ok stalled)" 1500 nil)) 4)
+    (c-usleep 50000)
+    (let ((t0 (ms-now)))
+      (need (send fd "SAK\nWAIT_LOCK 1\n") 5)
+      (need (car (read-until fd "(ok locked 1 640742966430645)" 1500 nil)) 6)
+      (let* ((dt-sak (fx- (ms-now) t0)) (tq (ms-now)))
+        (need (send fd "QUIT\n") 7)
+        (need (car (read-until fd "(ok quit)" 1500 nil)) 8)
+        (c-close fd)
+        (let* ((st (wait-for pid)) (dt-quit (fx- (ms-now) tq)))
+          (print (cat "dt_sak=" (str dt-sak) " dt_quit=" (str dt-quit)))
+          (if (and (fx< dt-sak 500) (fx< dt-quit 500) (exited-with? st 0)) 0 9))))))
+
+;; A WAIT_SNAP_POST_LOAD that arrives after the writer entered its post-load stall mustn't hang, and
+;; the SAK after it still has to abort the snapshot.
+(def- delayed-post-load ((a (list str))) -> i64 (!io !ffi)
+  (let* ((pid (spawn (vmm-words a (snap-words a) "10")))
+         (fd (connect-retry (nth 2 a) 150 20000)))
+    (need (send fd "WAIT_FLUSH 0\nSTALL_SNAP post_load 300\nSNAP y.ppm\n") 3)
+    (need (car (read-until fd "(ok stalled)" 1500 nil)) 4)
+    (c-usleep 120000)
+    (need (send fd "WAIT_SNAP_POST_LOAD\n") 5)
+    (need (car (read-until fd "(ok snap_post_load)" 1500 nil)) 6)
+    (need (send fd "SAK\nWAIT_LOCK 1\nWAIT_SNAP\n") 7)
+    (need (car (read-until fd "(err snap_aborted_by_sak)" 1500 nil)) 8)
+    (need (send fd "QUIT\n") 9)
+    (need (car (read-until fd "(ok quit)" 1500 nil)) 10)
+    (c-close fd)
+    (if (exited-with? (wait-for pid) 0) 0 11)))
+
+;; Waits up to 500 tries of 10 ms for the preload shim's marker file.
+(def- wait-marker ((path str) (tries i64)) -> bool !ffi
+  (cond ((exists? path) t)
+        ((fx<= tries 1) nil)
+        (t (progn (c-usleep 10000) (wait-marker path (fx- tries 1))))))
+
+;; A SAK that lands after the writer's last generation check, while the shim holds its snap_done publish
+;; open, mustn't leave the pre-SAK snapshot linked.
+(def- snap-after-link ((a (list str))) -> i64 (!io !ffi)
+  (let* ((pid (spawn (vmm-words a (snap-words a) "10")))
+         (fd (connect-retry (nth 2 a) 150 20000)))
+    (need (send fd "WAIT_FLUSH 0\nSNAP z.ppm\n") 3)
+    (need (car (read-until fd "(ok flush" 3000 nil)) 4)
+    (need (wait-marker (nth 4 a) 500) 5)
+    (need (send fd "SAK\nWAIT_LOCK 1\n") 6)
+    (need (car (read-until fd "(err snap_aborted_by_sak)" 3000 nil)) 7)
+    (need (send fd "QUIT\n") 8)
+    (need (car (read-until fd "(ok quit)" 3000 nil)) 9)
+    (c-close fd)
+    (let ((st (wait-for pid)))
+      (need (not (exists? (cat (nth 3 a) "/z.ppm"))) 10)
+      (if (exited-with? st 0) 0 11))))
+
+;; How many arguments a scenario needs after its name, or 0 for a name that isn't one.
+(def- arity ((mode str)) -> i64
+  (cond ((or (equal mode "interactive") (equal mode "watchdog")) 3)
+        ((or (equal mode "wait-snap") (equal mode "delayed-post-load")) 4)
+        ((equal mode "snap-after-link") 5)
+        (t 0)))
+
+;; Runs the named scenario. A failed step carries its exit code in the error, so this turns it back
+;; into the program's status. Anything else is a bug in the client and says so.
+(def main () -> i64 (!io !ffi !try)
+  (let* ((args (cdr (sys-argv)))
+         (mode (if (null args) "" (car args)))
+         (a (if (null args) nil (cdr args))))
+    (if (or (fx= (arity mode) 0) (fx< (len a) (arity mode)))
+      2
+      (let ((r (xa-try (lambda () -> i64
+                         (cond ((equal mode "interactive") (interactive a))
+                               ((equal mode "watchdog") (watchdog a))
+                               ((equal mode "wait-snap") (wait-snap a))
+                               ((equal mode "delayed-post-load") (delayed-post-load a))
+                               (t (snap-after-link a)))))))
+        (if (eq (at r 0) 'ok)
+          (at r 1)
+          (let ((msg (str (at r 1))))
+            (if (s/starts-with msg "exit:")
+              (s/parse-int-strict (sub msg 5 (len msg)))
+              (progn (print-err (cat "vmm_sock_client: " msg)) 97))))))))

@@ -1,0 +1,85 @@
+;;; tests/os/desktop/hosts/build_hosts.aln -- Builds the desktop KVM suite's host programs.
+;;;
+;;; Four programs live beside this file. The socket client drives the interactive scenarios, the
+;;; preload shim holds a snapshot writer in its last gap, the shim probe exercises both shim hooks
+;;; offline, and the guest leaf probe calls the leaves the suite just built. The compiler the caller
+;;; passes only assembles register guards and drives links, so building them compiles no C.
+;;;
+;;; Each builder always rebuilds into dir (never reusing stale binaries) and returns "" or what went wrong. The suite builds
+;;; all four before it looks for /dev/kvm, because most hosts haven't got one and a host program that
+;;; stopped compiling shouldn't wait for hardware to say so.
+
+(module desktop.hosts.build_hosts
+  (import sh :as sh)
+  (import abi_thunks :as th)
+  (import ml.cabi_callee_guard :as cg)
+  (import ml.cabi_harness :only (host-target))
+  (import desktop.hosts.host_kit :as hk)
+  (export sock-client shim shim-probe guest-leaf-names guest-leaf-objects)
+
+  ;; Compiles one Alien program to an object with its machine code verified.
+  (def- compile-alien ((src str) (obj str)) -> str (!fs-ro !exec)
+    (hk/run-step (cat "compile " src)
+      (list "build/alien" "--target" (host-target) "-O2" "--verify-ir" "--lib-dir" "lib"
+            "--file" src "--out-obj" obj)))
+
+  ;; Compiles one Alien program and links it as exe. The compiler command arrives whole (the
+  ;; caller's wrapper flags included, with -Wno-unused-command-line-argument already appended by
+  ;; host_kit), so every link below keeps exactly the flags the caller asked for.
+  (def- alien-program ((cc (list str)) (label str) (src str) (exe str)) -> str (!fs-ro !exec)
+    (let* ((obj (cat exe ".o")) (bad (compile-alien src obj)))
+      (if (fx> (len bad) 0) bad
+        (hk/run-step label (append cc (list "-O2" obj "-lpthread" "-lm" "-o" exe))))))
+
+  ;; Builds dir/dhw_sock_client, the client every interactive socket scenario runs.
+  (def sock-client ((cc (list str)) (dir str)) -> str (!fs-ro !exec)
+    (alien-program cc "link the socket client" "tests/os/desktop/hosts/vmm_sock_client.aln"
+      (cat dir "/dhw_sock_client")))
+
+  ;; Builds dir/sal_shim_probe, which syncs a path and then locks a mutex. That pair of calls is
+  ;; what proves the preload shim's hooks work, rather than merely loading.
+  (def shim-probe ((cc (list str)) (dir str)) -> str (!fs-ro !exec)
+    (alien-program cc "link the shim probe" "tests/os/desktop/hosts/shim_probe.aln"
+      (cat dir "/sal_shim_probe")))
+
+  ;; Builds dir/sal_shim.so. The thunk library supplies the hooks, the call through a pointer, the
+  ;; symbol names and the thread-local word, and it reports trouble as an error, so this turns that
+  ;; back into the string the other builders return.
+  (def shim ((cc (list str)) (dir str)) -> str (!io !fs !fs-ro !exec !try)
+    (let* ((so (cat dir "/sal_shim.so"))
+           (objs-dir (cat dir "/sal_shim_objs"))
+               (_ (sh/mkdir-p objs-dir))
+               (names (list "fsync" "pthread_mutex_lock"))
+               (r (xa-try
+                    (lambda () -> bool
+                      (let ((objs (th/objects! "build/alien" (host-target) objs-dir
+                                    (list (th/leaves
+                                            (list "tests/os/desktop/hosts/snap_after_link_shim.als")
+                                            (list "--verify-ir" "--allow-static-mut" "--allow-extern-c"
+                                                  "--allow-extern-leaf"
+                                                  "sal_call:7,sal_name:1,sal_tls:0")))
+                                    (append (th/hooks "sal_hook" names)
+                                            (list (th/call "sal_call")
+                                                  (th/names "sal_name" (append names (list "SAL_MARK" "sal-hook-armed\n")))
+                                                  (th/tls "sal_tls" 8 nil))))))
+                        (th/link! cc (append objs (append (th/shared) (list "-o" so))))
+                        t)))))
+      (if (eq (at r 0) 'ok) "" (cat "build the preload shim: " (str (at r 1))))))
+
+  ;; The guest leaves the bounds probe reaches. Every one of them gets a guard, and the suite loses a
+  ;; register in each guard in turn, so a leaf the probe stopped calling can't hide.
+  (def guest-leaf-names () -> (list str)
+    (list "dhw_aln_sha256_span" "dhw_aln_be32_put" "dhw_aln_tpm_pwap" "dhw_aln_blk_st_op"
+          "dhw_aln_fmt_u64" "dhw_aln_fmt_i64" "dhw_aln_fmt_hex32" "dhw_aln_passphrase_match_span"
+          "dhw_aln_draw_pixel_act"))
+
+  ;; Compiles dir/gleaf_bounds_probe.o and its register guards. Linking them needs the leaves from a
+  ;; desktop build, so that's the caller's job; this much works on a host without /dev/kvm.
+  (def guest-leaf-objects ((cc (list str)) (dir str)) -> str (!io !fs !fs-ro !exec !try)
+    (let* ((obj (cat dir "/gleaf_bounds_probe.o"))
+           (bad (compile-alien "tests/os/desktop/hosts/guest_leaf_bounds.aln" obj)))
+      (cond ((fx> (len bad) 0) bad)
+            ((cg/build-guards cc (host-target) (cg/plain-guards (guest-leaf-names))
+               (cat dir "/gleaf_guards.o")) "")
+            (t "the guest leaf register guards don't assemble"))))
+)

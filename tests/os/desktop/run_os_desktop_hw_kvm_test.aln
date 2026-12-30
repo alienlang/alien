@@ -10,7 +10,18 @@
 ;;; live /dev/kvm Scenario E Ring-3 CR3 #PF rogue-app containment + cross-restart TPM 2.0 NV rollback
 ;;; rejection (Group 7), and live /dev/kvm Scenario F VirtIO-Input mouse pointer + click hit-test
 ;;; confinement with Root 7 differential parity against lib/os/ui_access.aln (Group 8).
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_desktop_hw_kvm_test.aln [--require-kvm] [--work-dir DIR]
+;;; The suite compiles no C. Its host programs live in hosts/: one socket client serves every
+;;; interactive scenario, a Typed Alien-S preload shim holds a snapshot writer in its last gap, and
+;;; the guest leaf bounds probe reaches each leaf through a register guard. The suite builds all of
+;;; them (plus a small probe that exercises both shim hooks) before it looks for /dev/kvm, because
+;;; most hosts haven't got one. CC names the compiler that assembles guards and drives
+;;; links; strict mode is explicit --no-skip, ALIEN_NO_SKIP or ALIEN_STRICT_TESTS and fails on a
+;;; missing tool. Plain CI=true / CI=1 keeps it a skip, while an absent /dev/kvm stays an honest
+;;; skip unless --require-kvm demands the hardware itself. The preload shim reads x86-64 Linux's
+;;; struct stat layout, so the offline fixtures and the live x86-64 KVM groups run only on x86-64
+;;; Linux: another Linux architecture skips in plain and CI runs, and strict mode or
+;;; --require-kvm doesn't let that coverage go missing quietly.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_desktop_hw_kvm_test.aln [--require-kvm] [--no-skip] [--work-dir DIR]
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -23,14 +34,27 @@
 (import os.display_paint :as paint)
 (import os_kvm_test_helpers :only (report skip kvm-available-p))
 (import os_test_util :only (all-subs-p has-sub tally u8v-to-str))
+(import ml.cabi_callee_guard :as cg)
+(import ml.cabi_harness :only (host-target))
+(import desktop.hosts.host_kit :as hk)
+(import desktop.hosts.build_hosts :as bh)
 
-;; Check live KVM prerequisites, returning "" when ready or a human-readable skip reason.
-(def- kvm-prereq-missing () -> str (!fs-ro !exec)
+;; The tools a live KVM run needs beyond the hardware, or "". The desktop builder calls cc by name,
+;; so that check stays even when CC points somewhere else.
+(def- kvm-tools-missing ((cc (list str))) -> str (!fs-ro !exec)
   (cond
-    ((not (kvm-available-p)) "/dev/kvm not accessible")
+    ((null cc) "cc not found")
     ((not (sh/which "cc")) "cc not found")
     ((not (sh/which "ld")) "ld not found")
     (t "")))
+
+;; Rebuilds the socket client in work on every run (never reusing a stale binary from a reused
+;; --work-dir) and runs one scenario of it. A build that failed comes back as a failed run carrying
+;; the diagnostic, so callers keep one shape to check.
+(def- run-sock ((cc (list str)) (work str) (env any) (secs i64) (args (list str))) -> (vec any) (!fs-ro !fs !exec)
+  (let ((bad (bh/sock-client cc work)))
+    (if (fx> (len bad) 0) (vec 1 "" bad)
+      (sh/exec-timeout secs env (cons (cat work "/dhw_sock_client") args) ""))))
 
 ;; Compute lowercase SHA-256 hex digest of file path, or "" if absent.
 (def- file-sha256-hex ((path str)) -> str !fs-ro
@@ -417,15 +441,25 @@
         t
         (disasm-lines-have-simd-p (cdr lines))))))
 
-;; Verify desktop_hw_guest.elf contains zero xmm/ymm SSE/AVX instructions via objdump -d (passes if objdump absent).
-(def- test-elf-no-sse ((work str)) -> bool (!fs-ro !exec)
+;; Report whether desktop_hw_guest.elf contains zero xmm/ymm SSE/AVX instructions via objdump -d.
+;; This returns a status of its own instead of a boolean for Group 3 to fold in, because a host
+;; without objdump inspected nothing. Folding that case into a pass would print sse=0 without ever
+;; looking, so it's a named skip that the summary counts, and a failure in strict mode instead.
+(def- test-elf-no-sse ((work str)) -> sym (!io !fs-ro !exec)
   (let ((od (sh/which "objdump")))
-    (if (not od)
-      t
-      (let ((r (sh/exec-timeout 30 nil
-                 (list od "-d" "--no-show-raw-insn" "--" (cat work "/desktop_hw_guest.elf")) "")))
-        (and (fx= (at r 0) 0)
-             (not (disasm-lines-have-simd-p (s/split-lines (at r 1)))))))))
+    (cond
+      ((and (not od) (hk/strict?))
+       (report nil "Group 3 ELF SIMD check" "objdump not found (strict mode)"))
+      ((not od) (skip "Group 3 ELF SIMD check" "objdump not found"))
+      (t (let* ((r (sh/exec-timeout 30 nil
+                     (list od "-d" "--no-show-raw-insn" "--" (cat work "/desktop_hw_guest.elf")) ""))
+                (ok (and (fx= (at r 0) 0)
+                         (has-sub (at r 1) "\t")
+                         (not (disasm-lines-have-simd-p (s/split-lines (at r 1)))))))
+           (report ok "Group 3 ELF SIMD check: guest ELF contains zero xmm/ymm instructions"
+                   (if ok "sse=0"
+                     (cat "objdump_rc=" (str (at r 0)) " disasm_bytes=" (str (len (at r 1)))
+                          " " (s/trim (at r 2))))))))))
 
 ;; Verify --pin-vmm-sha256 rejects a co-tampered VMM + manifest pair whose internal SHA-256s match each other.
 (def- test-pin-vmm-rejects-co-tampered ((work str) (pin-vmm str) (pin-gst str)) -> bool (!fs-ro !fs !exec)
@@ -604,7 +638,7 @@
     (list st-e st-f st-g st-h)))
 
 ;; Build bare-metal 1280x800 KVM target into work and run live Scenarios A..H + regressions (Groups 3..10).
-(def- test-groups3456-live-kvm ((work str)) -> (list sym) (!io !fs-ro !fs !exec)
+(def- test-groups3456-live-kvm ((cc (list str)) (work str)) -> (list sym) (!io !fs-ro !fs !exec !try)
   (let* ((rb (sh/exec-timeout 240 nil
                (list "build/alien-run" "--lib-dir" "lib"
                      "examples/alien_os/desktop_hw/build_desktop_hw.aln" work)
@@ -633,7 +667,7 @@
             (report nil "Group 10 (KVM Scenario H): skipped due to build failure" ""))
       (let* ((ppm-dir (cat work "/saved_ppms"))
              (pin-args (list "--pin-vmm-sha256" pin-vmm "--pin-guest-sha256" pin-gst))
-             (no-sse-ok (test-elf-no-sse work))
+             (st-sse (test-elf-no-sse work))
              (ra (sh/exec-timeout 60 nil
                    (append (list "build/alien-run" "--lib-dir" "lib"
                                  "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
@@ -651,10 +685,10 @@
              (auth-ok (if a-live-ok (and (test-manifest-binary-auth work)
                                          (test-pin-vmm-rejects-co-tampered work pin-vmm pin-gst)) nil))
              (stale-ok (if a-live-ok (test-stale-ppm-rejected ppm-a) nil))
-             (ok-a (and no-sse-ok a-live-ok tamper-a-ok auth-ok stale-ok))
-             (st-a (report ok-a "Group 3 (KVM Scenario A + Regressions): 0-SSE ELF, live 1280x800 strip, tamper, binary+pin auth & stale-PPM"
-                           (if ok-a "sse=0 ppm=3072016 B strip_fnv=781948942980185 tamper=OK auth+pin=OK stale=OK"
-                             (cat "sse=" (str no-sse-ok) " live=" (str a-live-ok) " tamper=" (str tamper-a-ok)
+             (ok-a (and a-live-ok tamper-a-ok auth-ok stale-ok))
+             (st-a (report ok-a "Group 3 (KVM Scenario A + Regressions): live 1280x800 strip, tamper, binary+pin auth & stale-PPM"
+                           (if ok-a "ppm=3072016 B strip_fnv=781948942980185 tamper=OK auth+pin=OK stale=OK"
+                             (cat "live=" (str a-live-ok) " tamper=" (str tamper-a-ok)
                                   " auth=" (str auth-ok) " stale=" (str stale-ok)
                                   " rc=" (str (at ra 0)) " " (s/trim (cat (at ra 1) (at ra 2)))))))
              (rb2 (sh/exec-timeout 60 nil
@@ -718,20 +752,22 @@
                                   (s/trim (cat (at rd2 1) (at rd2 2)))))))
              (st78 (test-groups78-live-kvm work ppm-dir pin-args ppm-a))
              (st11 (test-group11-zero-c-and-custody work))
-             (st12 (test-group12-interactive-fixture work))
-             (st13 (test-group13-sak-races-and-watchdog work))
-             (st14 (test-group14-snap-security work)))
-        (append (list st-a st-b st-c st-d) (append st78 (list st11 st12 st13 st14)))))))
+             (st12 (test-group12-interactive-fixture cc work))
+             (st13 (test-group13-sak-races-and-watchdog cc work))
+             (st14 (test-group14-snap-security cc work)))
+        (append (list st-sse st-a st-b st-c st-d) (append st78 (list st11 st12 st13 st14)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; CLI Parsing & Main
 ;; ---------------------------------------------------------------------------
 
-;; Parse --require-kvm and optional --work-dir DIR from argv.
+;; Parse --require-kvm, --no-skip and optional --work-dir DIR from argv. Strict mode itself comes
+;; from hosts/host_kit.aln, which reads the flag and the environment together.
 (def- parse-args ((args (list str)) (req-kvm bool) (work str)) -> (vec any)
   (cond
     ((null args) (vec req-kvm work ""))
     ((equal (car args) "--require-kvm") (parse-args (cdr args) t work))
+    ((equal (car args) "--no-skip") (parse-args (cdr args) req-kvm work))
     ((and (equal (car args) "--work-dir") (pairp (cdr args)))
      (parse-args (cddr args) req-kvm (cadr args)))
     (t (vec nil "" (cat "unknown argument: " (car args))))))
@@ -817,71 +853,22 @@
   (if (fx<= n 0) acc (repeat-str s (fx- n 1) (cat acc s))))
 
 ;; Exercise live --interactive-sock (anchored bind + no pre-unlink + SO_PEERCRED + inherited SIGUSR1 mask preservation).
-(def- test-interactive-unix-sock ((work str)) -> bool (!fs-ro !fs !exec)
+;; The transcript itself lives in hosts/vmm_sock_client.aln, which echoes what it read so the checks
+;; below can see the replies as well as the exit code.
+(def- test-interactive-unix-sock ((cc (list str)) (work str)) -> bool (!fs-ro !fs !exec)
   (let* ((sdir (cat work "/sockdir"))
          (sock (cat sdir "/dhw.sock"))
          (exist-f (cat sdir "/preexist.sock"))
-         (csrc (cat work "/sock_cli.c"))
-         (cexe (cat work "/sock_cli"))
          (_ (progn (sh/mkdir-p sdir) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" sdir) "")
                    (write-file exist-f "keep-me")))
-         ;; Sol M6: pre-existing file at socket path MUST fail closed without unlinking it!
+         ;; A pre-existing file at the socket path has to fail closed without being unlinked.
          (r-pre (sh/exec-timeout 10 nil
                   (list (cat work "/desktop_hw_vmm") "--kernel" (cat work "/desktop_hw_guest.elf")
                         "--scenario" "i" "--interactive-sock" exist-f "--timeout" "5")
                   ""))
          (pre-ok (and (not (fx= (at r-pre 0) 0)) (sh/file-p exist-f) (equal (read-file exist-f) "keep-me")))
-         (_ (write-file csrc
-              (cat "#define _GNU_SOURCE\n#include <signal.h>\n#include <stdio.h>\n#include <string.h>\n"
-                   "#include <sys/socket.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
-                   "static int rd_until(int fd, const char *want){\n"
-                   "  char b[4096]; size_t n=0; b[0]=0;\n"
-                   "  while(n<sizeof(b)-1){ssize_t r=read(fd,b+n,sizeof(b)-1-n); if(r<=0)break;\n"
-                   "    n+=(size_t)r; b[n]=0; if(strstr(b,want)){fputs(b,stdout); return 0;}}\n"
-                   "  fputs(b,stdout); return -1;\n}\n"
-                   "int main(int c, char **v){\n"
-                   "  if(c<4)return 2;\n"
-                   "  /* Sol H2: block SIGUSR1 before fork/exec; verify KVM_SET_SIGNAL_MASK preserves it! */\n"
-                   "  sigset_t us; sigemptyset(&us); sigaddset(&us, SIGUSR1); sigprocmask(SIG_BLOCK, &us, NULL);\n"
-                   "  pid_t vp=fork(); if(vp==0){execl(v[1],v[1],\"--kernel\",v[2],\"--scenario\",\"i\",\"--interactive-sock\",v[3],\"--timeout\",\"10\",NULL); _exit(99);}\n"
-                   "  int fd=socket(AF_UNIX,SOCK_STREAM,0);\n"
-                   "  struct sockaddr_un a; memset(&a,0,sizeof a); a.sun_family=AF_UNIX;\n"
-                   "  snprintf(a.sun_path,sizeof a.sun_path,\"%s\",v[3]);\n"
-                   "  for(int i=0;i<150;++i){if(connect(fd,(struct sockaddr*)&a,sizeof a)==0)break; usleep(20000);}\n"
-                   "  kill(vp, SIGUSR1);\n"
-                   "  const char *q1=\"WAIT_FLUSH 0\\nPTR 650 200 1 1 50\\nWAIT_FLUSH 2\\n\";\n"
-                   "  if(write(fd,q1,strlen(q1))!=(ssize_t)strlen(q1))return 3;\n"
-                   "  if(rd_until(fd,\"(ok flush 2 2 4252810266012233)\")!=0)return 4;\n"
-                   "  /* Disconnect mid-wait (WAIT_FLUSH 999999) and verify a fresh client is NOT wedged, plus >8KiB single overlong line yields one error. */\n"
-                   "  if(write(fd,\"WAIT_FLUSH 999999\\n\",18)!=18)return 10;\n"
-                   "  usleep(30000); close(fd);\n"
-                   "  fd=socket(AF_UNIX,SOCK_STREAM,0);\n"
-                   "  for(int i=0;i<100;++i){if(connect(fd,(struct sockaddr*)&a,sizeof a)==0)break; usleep(10000);}\n"
-                   "  char big[9002]; memset(big,'A',9000); big[9000]='\\n'; big[9001]=0;\n"
-                   "  if(write(fd,big,9001)!=9001)return 11;\n"
-                   "  if(write(fd,\"STATUS\\n\",7)!=7)return 12;\n"
-                   "  if(rd_until(fd,\"(ok status\")!=0)return 13;\n"
-                   "  /* H1 regression: advance pending ring head to slot 63 (STATUS above used slot 0, 62 more use 1..62) and send a max 511-byte line. */\n"
-                   "  for(int k=0;k<62;++k){if(write(fd,\"XX\\n\",3)!=3)return 14; if(rd_until(fd,\"(err unknown_cmd)\")!=0)return 15;}\n"
-                   "  char s63[513]; memset(s63,'X',510); s63[510]='Y'; s63[511]='\\n'; s63[512]=0;\n"
-                   "  if(write(fd,s63,512)!=512)return 16;\n"
-                   "  if(rd_until(fd,\"(err unknown_cmd)\")!=0)return 17;\n"
-                   "  if(write(fd,\"STATUS\\n\",7)!=7)return 18;\n"
-                   "  if(rd_until(fd,\"(ok status\")!=0)return 19;\n"
-                   "  kill(vp, SIGUSR1);\n"
-                   "  const char *q2=\"SAK\\nWAIT_LOCK 1\\n\";\n"
-                   "  if(write(fd,q2,strlen(q2))!=(ssize_t)strlen(q2))return 5;\n"
-                   "  if(rd_until(fd,\"(ok locked 1 640742966430645)\")!=0)return 6;\n"
-                   "  const char *q3=\"QUIT\\n\";\n"
-                   "  if(write(fd,q3,strlen(q3))!=(ssize_t)strlen(q3))return 7;\n"
-                   "  if(rd_until(fd,\"(ok quit)\")!=0)return 8;\n"
-                   "  close(fd); int st=0; waitpid(vp,&st,0);\n"
-                   "  return (WIFEXITED(st)&&WEXITSTATUS(st)==0)?0:9;\n}\n")))
-         (rc (sh/exec-timeout 30 nil (list (sh/which "cc") "-O2" "-std=c11" csrc "-o" cexe) ""))
-         (run (if (fx= (at rc 0) 0)
-                (sh/exec-timeout 30 nil
-                  (list cexe (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") sock) "")
-                rc)))
+         (run (run-sock cc work nil 30
+                (list "interactive" (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") sock))))
     (and pre-ok
          (fx= (at run 0) 0)
          (has-sub (at run 1) "(ok flush 2 2 4252810266012233)")
@@ -897,112 +884,30 @@
   (let ((r (sh/exec-timeout 15 nil (cons vmm args) "")))
     (and (fx= (at r 0) rc) (has-sub (at r 2) sub))))
 
-;; Build Pure-Alien probe source testing overflow-safe bounds checks in desktop_hw_{guest_,}leaves.o.
-(def- guest-leaf-bounds-src () -> str
-  (cat
-    "(extern-c sha-span \"dhw_aln_sha256_span\" ((m c-ptr) (ml u64) (s c-ptr) (sl u64) (o u64) (n u64)) -> i64)\n"
-    "(extern-c be32-put \"dhw_aln_be32_put\" ((b c-ptr) (bl u64) (p u64) (v i64)) -> i64)\n"
-    "(extern-c tpm-pwap \"dhw_aln_tpm_pwap\" ((b c-ptr) (bl u64) (p u64)) -> i64)\n"
-    "(extern-c blk-op \"dhw_aln_blk_st_op\" ((st c-ptr) (stl u64) (sc c-ptr) (scl u64) (k i64)) -> i64)\n"
-    "(extern-c fmt-u64 \"dhw_aln_fmt_u64\" ((b c-ptr) (bl u64) (p u64) (v u64)) -> i64)\n"
-    "(extern-c fmt-i64 \"dhw_aln_fmt_i64\" ((b c-ptr) (bl u64) (p u64) (v i64)) -> i64)\n"
-    "(extern-c fmt-h32 \"dhw_aln_fmt_hex32\" ((b c-ptr) (bl u64) (p u64) (v u64)) -> i64)\n"
-    "(extern-c pass-sp \"dhw_aln_passphrase_match_span\" ((b c-ptr) (bl u64) (s c-ptr) (sl u64) (o u64) (n u64)) -> i64)\n"
-    "(def- copy32 ((dst int) (doff i64) (src int) (i i64)) -> bool !ffi\n"
-    "  (if (fx>= i 32) t (progn (ffi-write-u8 dst (fx+ doff i) (ffi-read-u8 src i)) (copy32 dst doff src (fx+ i 1)))))\n"
-    "(def- sign-man ((st int) (scr int) (psec i64) (sbase int)) -> bool !ffi\n"
-    "  (ffi-memset st 0 2048) (ffi-memset scr 0 688)\n"
-    "  (ffi-write-i32 st 512 1095713355) (ffi-write-i32 st 516 1)\n"
-    "  (ffi-write-i32 st 528 1024) (ffi-write-i32 st 532 psec) (ffi-write-u64 scr 680 sbase)\n"
-    "  (sha-span st 2048 scr 688 512 88) (copy32 st 600 scr 0) (copy32 scr 640 scr 0))\n"
-    "(def- check-fmt-pass ((msg int) (scr int) (out int)) -> bool !ffi\n"
-    "  (let* ((imax 9223372036854775807) (imin 9223372036854775808)\n"
-    "         (f-ok (and (= (fmt-u64 out 64 imax 42) imax) (= (fmt-u64 out imin 0 42) 0) (= (fmt-u64 out 23 0 42) 0)\n"
-    "                    (= (fmt-u64 out 24 1 42) 1) (= (fmt-u64 out 24 0 42) 2)\n"
-    "                    (= (ffi-read-u8 out 0) 52) (= (ffi-read-u8 out 1) 50)\n"
-    "                    (= (fmt-i64 out 64 imax -7) imax) (= (fmt-i64 out imin 0 -7) 0) (= (fmt-i64 out 24 0 -7) 0)\n"
-    "                    (= (fmt-i64 out 25 1 -7) 1) (= (fmt-i64 out 25 0 -7) 2)\n"
-    "                    (= (ffi-read-u8 out 0) 45) (= (ffi-read-u8 out 1) 55)\n"
-    "                    (= (fmt-h32 out 64 imax 42) imax) (= (fmt-h32 out imin 0 42) 0) (= (fmt-h32 out 9 0 42) 0)\n"
-    "                    (= (fmt-h32 out 10 1 42) 1) (= (fmt-h32 out 10 0 42) 10)\n"
-    "                    (= (ffi-read-u8 out 0) 48) (= (ffi-read-u8 out 1) 120)))\n"
-    "         (_ (progn (ffi-write-bytes (ffi-ptr-add msg 1) 15 \"alien-hw-unlock\") (ffi-write-u8 scr 0 170)))\n"
-    "         (p1 (and (= (pass-sp msg 64 scr 640 imax 1) 0) (= (ffi-read-u8 scr 0) 170)\n"
-    "                  (= (pass-sp msg imin scr 640 1 15) 0) (= (ffi-read-u8 scr 0) 170)\n"
-    "                  (= (pass-sp msg 64 scr 640 65 0) 0) (= (ffi-read-u8 scr 0) 170)\n"
-    "                  (= (pass-sp msg 64 scr 640 64 1) 0) (= (ffi-read-u8 scr 0) 170)))\n"
-    "         (_ (ffi-write-bytes (ffi-ptr-add msg 49) 15 \"alien-hw-unlock\"))\n"
-    "         (p2 (= (pass-sp msg 64 scr 640 49 15) 1)))\n"
-    "    (and f-ok p1 p2)))\n"
-    "(extern-c pix-act \"dhw_aln_draw_pixel_act\" ((fb c-ptr) (fl u64) (fn c-ptr) (nl u64) (pg c-ptr) (pl u64)) -> i64)\n"
-    "(def- wr64s ((p int) (off i64) (xs (list i64))) -> bool !ffi\n"
-    "  (if (null xs) t (progn (ffi-write-i64 p off (car xs)) (wr64s p (fx+ off 8) (cdr xs)))))\n"
-    ;; Runs one action with dc[3]=act|(st<<8), dc[13..15]=d13,d14,d15 and dc[0]=800 (a valid cy1 past the ops region).
-    "(def- act ((fb int) (fnt int) (pg int) (a i64) (d13 i64) (d14 i64) (d15 i64)) -> i64 !ffi\n"
-    "  (ffi-write-i64 pg 13312 800) (ffi-write-i64 pg 13336 a) (wr64s pg 13416 (list d13 d14 d15))\n"
-    "  (pix-act fb 4096000 fnt 760 pg 13440))\n"
-    ;; Rejected offsets point at drawable ops, so dropping a range check draws or traps instead of returning -1.
-    "(def- check-pixel-act () -> bool !ffi\n"
-    "  (let ((fb (ffi-alloc-buf 4096000)) (fnt (ffi-alloc-buf 760)) (pg (ffi-alloc-buf 13440)))\n"
-    "    (ffi-memset fb 0 4096000) (ffi-memset fnt 255 760) (ffi-memset pg 0 13440)\n"
-    "    (wr64s pg 13240 (list 1 40 2 3 287454020 0 40 1280 800))\n"
-    "    (wr64s pg 11256 (list 1 40 2 3 287454020 0 40 1280 800))\n"
-    "    (let ((ok1 (and (= (act fb fnt pg 1 4096000 1976 72) 6) (= (ffi-read-u32 fb 204804) 287454020)\n"
-    "                    (= (act fb fnt pg 257 4096000 1976 72) -1) (= (act fb fnt pg 1 4096000 1976 73) -1)\n"
-    "                    (= (act fb fnt pg 1 4096001 1976 72) -1) (= (act fb fnt pg 1 -1 1976 72) -1)\n"
-    "                    (= (act fb fnt pg 1 4096000 -8 72) -1) (= (act fb fnt pg 1 4096000 1976 -1) -1)\n"
-    "                    (= (act fb fnt pg 0 4096000 1976 72) -1) (= (act fb fnt pg 6 0 0 0) -1)\n"
-    "                    (= (act fb fnt pg 4 0 5633 0) -1) (= (act fb fnt pg 4 0 -8 0) -1)\n"
-    "                    (= (act fb fnt pg 5 0 0 0) 972800))))\n"
-    "      (wr64s pg 13248 (list 1 40 2 3 287454020 0 40 1280))\n"
-    "      (let ((ok2 (= (act fb fnt pg 1 4096000 1984 72) -1)))\n"
-    "        (wr64s pg 13184 (list 0 40 287454020 0 40 1280 800 1 65))\n"
-    "        (let ((ok3 (= (act fb fnt pg 2 0 1920 0) 1)))\n"
-    "          (wr64s pg 13192 (list 0 40 287454020 0 40 1280 800 1 65))\n"
-    "          (wr64s pg 11256 (list 0 40 287454020 0 40 1280 800 1 65))\n"
-    "          (and ok1 ok2 ok3 (= (act fb fnt pg 2 0 1928 0) -1) (= (act fb fnt pg 2 0 -8 0) -1)))))))\n"
-    "(def main () -> i64 (!io !ffi)\n"
-    "  (let* ((msg (ffi-alloc-buf 64)) (scr (ffi-alloc-buf 688)) (out (ffi-alloc-buf 64)) (st (ffi-alloc-buf 2048))\n"
-    "         (imax 9223372036854775807) (imin 9223372036854775808) (umax 18446744073709551615)\n"
-    "         (_ (sign-man st scr 0 umax)) (b-wrap (= (blk-op st 2048 scr 688 5) 2))\n"
-    "         (_ (sign-man st scr 0 4294967295)) (b-u32m (= (blk-op st 2048 scr 688 5) 2))\n"
-    "         (_ (sign-man st scr 4294967295 4294967294)) (b-ok (= (blk-op st 2048 scr 688 5) 0))\n"
-    "         (_ (ffi-memset msg 0 64))\n"
-    "         (ok (and (= (sha-span msg 64 scr 640 imax 1) -1) (= (sha-span msg imin scr 640 1 0) -1)\n"
-    "                  (= (sha-span msg imin scr 640 1 4) -1)\n"
-    "                  (= (sha-span msg 64 scr 640 0 imax) -1) (= (sha-span msg 64 scr 640 64 1) -1)\n"
-    "                  (= (sha-span msg 63 scr 640 0 63) 0) (= (ffi-read-u8 scr 0) 199) (= (ffi-read-u8 scr 1) 114)\n"
-    "                  (= (sha-span msg 64 scr 640 0 64) 0) (= (ffi-read-u8 scr 0) 245) (= (ffi-read-u8 scr 1) 165)\n"
-    "                  (= (sha-span msg 64 scr 640 64 0) 0) (= (ffi-read-u8 scr 0) 227) (= (ffi-read-u8 scr 1) 176)\n"
-    "                  (= (be32-put out 32 imax 1) -1) (= (be32-put out imin 0 1) -1) (= (be32-put out 3 0 1) -1)\n"
-    "                  (= (be32-put out 4 1 1) -1) (= (be32-put out 4 0 19088743) 4)\n"
-    "                  (= (ffi-read-u8 out 0) 1) (= (ffi-read-u8 out 3) 103)\n"
-    "                  (= (tpm-pwap out 32 imax) -1) (= (tpm-pwap out imin 0) -1) (= (tpm-pwap out 12 0) -1)\n"
-    "                  (= (tpm-pwap out 13 1) -1) (= (tpm-pwap out 13 0) 13)\n"
-    "                  b-wrap b-u32m b-ok (check-fmt-pass msg scr out) (check-pixel-act))))\n"
-    "    (ffi-free-buf msg 64) (ffi-free-buf scr 688) (ffi-free-buf out 64) (ffi-free-buf st 2048)\n"
-    "    (if ok 0 1)))\n"))
-
-;; Compile and run a Pure-Alien probe linking desktop_hw_{guest_,}leaves.o to pin overflow-safe bounds checks.
-(def- test-guest-leaf-bounds ((work str)) -> bool (!io !fs-ro !fs !exec)
+;; Builds hosts/guest_leaf_bounds.aln against the leaves this run produced, runs it, and then runs it
+;; again with one callee-saved register lost in each guard. That's what makes the guards evidence
+;; rather than decoration: a leaf the probe stopped reaching shows up as a guard that didn't trap.
+(def- test-guest-leaf-bounds ((cc (list str)) (work str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((lobj (cat work "/desktop_hw_guest_leaves.o"))
-         (psrc (cat work "/gleaf_bounds_probe.aln"))
          (pobj (cat work "/gleaf_bounds_probe.o"))
-         (pbin (cat work "/gleaf_bounds_probe")))
+         (pbin (cat work "/gleaf_bounds_probe"))
+         (link (list pobj lobj (cat work "/desktop_hw_leaves.o") "-lpthread" "-lm")))
     (if (not (sh/file-p lobj))
       nil
-      (progn
-        (write-file psrc (guest-leaf-bounds-src))
-        (let* ((rc1 (sh/exec-timeout 60 nil (list "./build/alien" "--file" psrc "-O2" "--out-obj" pobj) ""))
-               (rc2 (if (fx= (at rc1 0) 0)
-                      (sh/exec-timeout 30 nil (list (sh/which "cc") pobj lobj (cat work "/desktop_hw_leaves.o") "-lpthread" "-lm" "-o" pbin) "")
-                      rc1))
-               (rc3 (if (fx= (at rc2 0) 0) (sh/exec-timeout 15 nil (list pbin) "") rc2)))
-          (sh/exec-timeout 10 nil (list "rm" "-f" "--" psrc pobj pbin) "")
-          (fx= (at rc3 0) 0))))))
+      (let* ((bad (bh/guest-leaf-objects cc work))
+             (bad (if (fx> (len bad) 0) bad
+                    (hk/run-step "link the guest leaf bounds probe"
+                      (append cc (cons (cat work "/gleaf_guards.o") (append link (list "-o" pbin)))))))
+             (run (if (fx= (len bad) 0) (sh/exec-timeout 15 nil (list pbin) "") (vec 1 "" bad)))
+             (missed (if (fx= (at run 0) 0)
+                       (cg/check-guard-faults cc (host-target) (cg/plain-guards (bh/guest-leaf-names))
+                         link nil work)
+                       (cat "the probe didn't run: " (str (at run 2))))))
+        (if (and (fx= (at run 0) 0) (equal missed "")) t
+          (progn (print-err (cat "guest leaf bounds: rc=" (str (at run 0)) " " missed)) nil))))))
 
 ;; Verify all empty-path CLI overrides fail closed (rc=1), --ptr-auth 1 preserves high bits & clears bit 512, and required flags work.
-(def- test-empty-input-script-guards ((work str) (good-scr str)) -> bool (!io !fs-ro !fs !exec)
+(def- test-empty-input-script-guards ((cc (list str)) (work str) (good-scr str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((vmm (cat work "/desktop_hw_vmm"))
          (gst (cat work "/desktop_hw_guest.elf"))
          (e "cannot load --input-script")
@@ -1041,10 +946,10 @@
          (vmm-cli-expect vmm (list "--scenario" "a" "--input-script" good-scr "--timeout" "5") 2 "Usage:")
          (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--input-script" good-scr "--require-floor" "--timeout" "5") 2 "Usage:")
          (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--input-script" good-scr "--require-tpm-nv" "--timeout" "5") 2 "Usage:")
-         (test-guest-leaf-bounds work))))
+         (test-guest-leaf-bounds cc work))))
 
 ;; Group 12: Interactive KVM fixture (pointer/launcher/SAK/unlock/true-timer-redraw/2nd-SAK, EINTR>=1, SIGUSR1 mask, Unix sock).
-(def- test-group12-interactive-fixture ((work str)) -> sym (!io !fs-ro !fs !exec)
+(def- test-group12-interactive-fixture ((cc (list str)) (work str)) -> sym (!io !fs-ro !fs !exec !try)
   (let* ((scr (cat work "/g12.script"))
          (_ (write-file scr
               (cat "WAIT_FLUSH 0\n"
@@ -1066,65 +971,33 @@
                       (all-subs-p out '("(ok route 1 0)" "(ok flush 2 7 4252810266012233)"
                                         "(ok flush 3 9 3184002990568569)" "(ok locked 1 640742966430645)"
                                         "(ok flush 5 25 1607317886852145)"))
-                      ;; Sol M11: TIMER_REDRAW must NOT claim an input event (flushes=6, last_ev_seq stays 25!).
+                      ;; TIMER_REDRAW must NOT claim an input event (flushes=6, last_ev_seq stays 25!).
                       (all-subs-p out '("(ok timer_redraw)" "(ok flush 6 25 1607317886852145)"
                                         "(ok locked 2 640742966430645)" "dropped_flushes=0" "eintr="))
                       (not (has-sub out "eintr=0"))))
-         (empty-ok (test-empty-input-script-guards work scr))
-         (sock-ok (test-interactive-unix-sock work))
+         (empty-ok (test-empty-input-script-guards cc work scr))
+         (sock-ok (test-interactive-unix-sock cc work))
          (ok (and scr-ok empty-ok sock-ok)))
     (report ok "Group 12 (Interactive KVM Fixture): ptr/launcher/unlock/timer(ev_seq=0)/2nd-SAK, EINTR>=1, SIGUSR1 & SO_PEERCRED"
             (if ok "script=OK empty_scr=REJ eintr>=1 timer_ev0=OK lock2=OK sigusr1_mask=OK no_preunlink=OK unix_sock=OK"
               (cat "scr_ok=" (str scr-ok) " empty_ok=" (str empty-ok) " sock_ok=" (str sock-ok)
                    " rc=" (str (at r 0)) " " (s/trim out))))))
 
-;; Test Opus M3: repeated SAKs every 250ms against --spin-on-sak MUST NOT push back the 500ms watchdog deadline.
-(def- test-repeated-sak-watchdog ((work str)) -> bool (!fs-ro !fs !exec)
+;; Repeated SAKs every 250ms against --spin-on-sak MUST NOT push back the 500ms watchdog deadline.
+(def- test-repeated-sak-watchdog ((cc (list str)) (work str)) -> bool (!fs-ro !fs !exec)
   (let* ((sdir (cat work "/sock_wd"))
          (sock (cat sdir "/wd.sock"))
-         (csrc (cat work "/wd_cli.c"))
-         (cexe (cat work "/wd_cli"))
          (_ (progn (sh/mkdir-p sdir) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" sdir) "")))
-         (_ (write-file csrc
-              (cat "#define _GNU_SOURCE\n#include <poll.h>\n#include <stdio.h>\n#include <string.h>\n"
-                   "#include <sys/socket.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n#include <time.h>\n#include <unistd.h>\n"
-                   "static long long ms_now(void){struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (long long)t.tv_sec*1000LL+t.tv_nsec/1000000LL;}\n"
-                   "int main(int c, char **v){\n"
-                   "  if(c<4)return 2;\n"
-                   "  pid_t vp=fork(); if(vp==0){execl(v[1],v[1],\"--kernel\",v[2],\"--scenario\",\"i\",\"--spin-on-sak\",\"--interactive-sock\",v[3],\"--timeout\",\"5\",NULL); _exit(99);}\n"
-                   "  int fd=socket(AF_UNIX,SOCK_STREAM,0); struct sockaddr_un a; memset(&a,0,sizeof a); a.sun_family=AF_UNIX;\n"
-                   "  snprintf(a.sun_path,sizeof a.sun_path,\"%s\",v[3]);\n"
-                   "  for(int i=0;i<150;++i){if(connect(fd,(struct sockaddr*)&a,sizeof a)==0)break; usleep(20000);}\n"
-                   "  if(write(fd,\"WAIT_FLUSH 0\\n\",13)!=13)return 3;\n"
-                   "  char b[4096]; size_t n=0; b[0]=0;\n"
-                   "  while(n<sizeof(b)-1){ssize_t r=read(fd,b+n,sizeof(b)-1-n); if(r<=0)break; n+=(size_t)r; b[n]=0; if(strstr(b,\"(ok flush\"))break;}\n"
-                   "  long long t0=ms_now();\n"
-                   "  if(write(fd,\"SAK\\n\",4)!=4)return 4;\n"
-                   "  usleep(250000);\n"
-                   "  (void)write(fd,\"SAK\\n\",4);\n"
-                   "  n=0; b[0]=0;\n"
-                   "  while(n<sizeof(b)-1){\n"
-                   "    struct pollfd p={fd,POLLIN,0}; if(poll(&p,1,1500)<=0)break;\n"
-                   "    ssize_t r=read(fd,b+n,sizeof(b)-1-n); if(r<=0)break; n+=(size_t)r; b[n]=0;\n"
-                   "    if(strstr(b,\"(err watchdog_lock_timeout)\"))break;\n"
-                   "  }\n"
-                   "  long long dt=ms_now()-t0;\n"
-                   "  close(fd); int st=0; waitpid(vp,&st,0);\n"
-                   "  printf(\"dt=%lld out=%s\",dt,b);\n"
-                   "  return (strstr(b,\"(err watchdog_lock_timeout)\")!=NULL && dt<900 && WIFEXITED(st) && WEXITSTATUS(st)!=0)?0:5;\n}\n")))
-         (rc (sh/exec-timeout 30 nil (list (sh/which "cc") "-O2" "-std=c11" csrc "-o" cexe) ""))
-         (rr (if (fx= (at rc 0) 0)
-               (sh/exec-timeout 20 nil
-                 (list cexe (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") sock) "")
-               rc)))
+         (rr (run-sock cc work nil 20
+               (list "watchdog" (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") sock))))
     (fx= (at rr 0) 0)))
 
-;; Group 13: SAK-before-first-frame (Sol H1), full-FIFO priority SAK, 4 deterministic SAK race cuts,
-;; and repeated-SAK 500 ms watchdog_lock_timeout (Opus M3).
-(def- test-group13-sak-races-and-watchdog ((work str)) -> sym (!io !fs-ro !fs !exec)
+;; Group 13: SAK-before-first-frame, full-FIFO priority SAK, 4 deterministic SAK race cuts,
+;; and repeated-SAK 500 ms watchdog_lock_timeout.
+(def- test-group13-sak-races-and-watchdog ((cc (list str)) (work str)) -> sym (!io !fs-ro !fs !exec)
   (let* ((vmm (cat work "/desktop_hw_vmm"))
          (elf (cat work "/desktop_hw_guest.elf"))
-         ;; Sol H1: SAK issued BEFORE first guest frame MUST lock first and reject SNAP during lock!
+         ;; SAK issued BEFORE first guest frame MUST lock first and reject SNAP during lock!
          (s-boot (cat work "/g13_boot_sak.script"))
          (b-sdir (cat work "/snaps13_boot"))
          (_ (progn (sh/mkdir-p b-sdir) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" b-sdir) "")
@@ -1169,179 +1042,62 @@
                        (all-subs-p rout '("(ok locked 1 640742966430645)" "(ok locked 2 640742966430645)"
                                           "(ok locked 3 640742966430645)" "(ok locked 4 640742966430645)"
                                           "dropped_flushes=1" "route_ok=1 route_drop=1"))))
-         (spin-ok (test-repeated-sak-watchdog work))
+         (spin-ok (test-repeated-sak-watchdog cc work))
          (ok (and boot-ok fifo-ok race-ok spin-ok)))
     (report ok "Group 13 (SAK Before First Frame, Full-FIFO SAK, 4 Race Cuts & Repeated-SAK 500ms Watchdog)"
             (if ok "boot_sak=OK full_fifo_sak=OK cuts=4/4(drop_flush=1,drop_route=1) repeated_sak_wd=OK"
               (cat "boot=" (str boot-ok) " fifo=" (str fifo-ok) " race=" (str race-ok) " spin=" (str spin-ok))))))
 
-;; Test Sol H3: SAK sent while WAIT_SNAP is pending on a 2000ms stalled writer MUST be serviced immediately (<500ms),
-;; and QUIT MUST exit cleanly without waiting for the 2000ms stall!
-(def- test-sak-during-wait-snap ((work str)) -> bool (!fs-ro !fs !exec)
+;; A SAK sent while WAIT_SNAP is pending on a 2000ms stalled writer MUST be serviced immediately
+;; (<500ms), and QUIT MUST exit cleanly without waiting for the 2000ms stall.
+(def- test-sak-during-wait-snap ((cc (list str)) (work str)) -> bool (!fs-ro !fs !exec)
   (let* ((sdir (cat work "/sock_ws"))
          (snaps (cat work "/snaps_ws"))
          (sock (cat sdir "/ws.sock"))
-         (csrc (cat work "/ws_cli.c"))
-         (cexe (cat work "/ws_cli"))
          (_ (progn (sh/mkdir-p sdir) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" sdir) "")
                    (sh/mkdir-p snaps) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" snaps) "")))
-         (_ (write-file csrc
-              (cat "#define _GNU_SOURCE\n#include <poll.h>\n#include <stdio.h>\n#include <string.h>\n"
-                   "#include <sys/socket.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n#include <time.h>\n#include <unistd.h>\n"
-                   "static long long ms_now(void){struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (long long)t.tv_sec*1000LL+t.tv_nsec/1000000LL;}\n"
-                   "static int rd_until(int fd, const char *want){\n"
-                   "  char b[4096]; size_t n=0; b[0]=0;\n"
-                   "  while(n<sizeof(b)-1){struct pollfd p={fd,POLLIN,0}; if(poll(&p,1,1500)<=0)break;\n"
-                   "    ssize_t r=read(fd,b+n,sizeof(b)-1-n); if(r<=0)break; n+=(size_t)r; b[n]=0;\n"
-                   "    if(strstr(b,want))return 0;}\n"
-                   "  return -1;\n}\n"
-                   "int main(int c, char **v){\n"
-                   "  if(c<5)return 2;\n"
-                   "  pid_t vp=fork(); if(vp==0){execl(v[1],v[1],\"--kernel\",v[2],\"--scenario\",\"i\",\"--interactive-sock\",v[3],\"--snap-dir\",v[4],\"--timeout\",\"10\",NULL); _exit(99);}\n"
-                   "  int fd=socket(AF_UNIX,SOCK_STREAM,0); struct sockaddr_un a; memset(&a,0,sizeof a); a.sun_family=AF_UNIX;\n"
-                   "  snprintf(a.sun_path,sizeof a.sun_path,\"%s\",v[3]);\n"
-                   "  for(int i=0;i<150;++i){if(connect(fd,(struct sockaddr*)&a,sizeof a)==0)break; usleep(20000);}\n"
-                   "  const char *q1=\"WAIT_FLUSH 0\\nSTALL_SNAP pre_linkat 2000\\nSNAP x.ppm\\nWAIT_SNAP\\n\";\n"
-                   "  if(write(fd,q1,strlen(q1))!=(ssize_t)strlen(q1))return 3;\n"
-                   "  if(rd_until(fd,\"(ok stalled)\")!=0)return 4;\n"
-                   "  usleep(50000);\n"
-                   "  long long t0=ms_now();\n"
-                   "  const char *q2=\"SAK\\nWAIT_LOCK 1\\n\";\n"
-                   "  if(write(fd,q2,strlen(q2))!=(ssize_t)strlen(q2))return 5;\n"
-                   "  if(rd_until(fd,\"(ok locked 1 640742966430645)\")!=0)return 6;\n"
-                   "  long long dt_sak=ms_now()-t0;\n"
-                   "  long long tq=ms_now();\n"
-                   "  if(write(fd,\"QUIT\\n\",5)!=5)return 7;\n"
-                   "  if(rd_until(fd,\"(ok quit)\")!=0)return 8;\n"
-                   "  close(fd); int st=0; waitpid(vp,&st,0);\n"
-                   "  long long dt_quit=ms_now()-tq;\n"
-                   "  printf(\"dt_sak=%lld dt_quit=%lld\\n\",dt_sak,dt_quit);\n"
-                   "  return (dt_sak<500 && dt_quit<500 && WIFEXITED(st) && WEXITSTATUS(st)==0)?0:9;\n}\n")))
-         (rc (sh/exec-timeout 30 nil (list (sh/which "cc") "-O2" "-std=c11" csrc "-o" cexe) ""))
-         (rr (if (fx= (at rc 0) 0)
-               (sh/exec-timeout 20 nil
-                 (list cexe (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") sock snaps) "")
-               rc))
+         (rr (run-sock cc work nil 20
+               (list "wait-snap" (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") sock snaps)))
          (rls (sh/exec-timeout 10 nil (list "ls" "-A" "--" snaps) "")))
     (and (fx= (at rr 0) 0)
          (not (sh/exists-p (cat snaps "/x.ppm")))
          (not (has-sub (at rls 1) ".tmp.")))))
 
 ;; Regression: delayed WAIT_SNAP_POST_LOAD arriving after writer entered post-load stall must not hang.
-(def- test-delayed-post-load-wait ((work str)) -> bool (!fs-ro !fs !exec)
+(def- test-delayed-post-load-wait ((cc (list str)) (work str)) -> bool (!fs-ro !fs !exec)
   (let* ((sdir (cat work "/sock_dpl"))
          (snaps (cat work "/snaps_dpl"))
          (sock (cat sdir "/dpl.sock"))
-         (csrc (cat work "/dpl_cli.c"))
-         (cexe (cat work "/dpl_cli"))
          (_ (progn (sh/mkdir-p sdir) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" sdir) "")
                    (sh/mkdir-p snaps) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" snaps) "")))
-         (_ (write-file csrc
-              (cat "#define _GNU_SOURCE\n#include <poll.h>\n#include <stdio.h>\n#include <string.h>\n"
-                   "#include <sys/socket.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
-                   "static int rd_until(int fd, const char *want){\n"
-                   "  char b[4096]; size_t n=0; b[0]=0;\n"
-                   "  while(n<sizeof(b)-1){struct pollfd p={fd,POLLIN,0}; if(poll(&p,1,1500)<=0)break;\n"
-                   "    ssize_t r=read(fd,b+n,sizeof(b)-1-n); if(r<=0)break; n+=(size_t)r; b[n]=0;\n"
-                   "    if(strstr(b,want))return 0;}\n"
-                   "  return -1;\n}\n"
-                   "int main(int c, char **v){\n"
-                   "  if(c<5)return 2;\n"
-                   "  pid_t vp=fork(); if(vp==0){execl(v[1],v[1],\"--kernel\",v[2],\"--scenario\",\"i\",\"--interactive-sock\",v[3],\"--snap-dir\",v[4],\"--timeout\",\"10\",NULL); _exit(99);}\n"
-                   "  int fd=socket(AF_UNIX,SOCK_STREAM,0); struct sockaddr_un a; memset(&a,0,sizeof a); a.sun_family=AF_UNIX;\n"
-                   "  snprintf(a.sun_path,sizeof a.sun_path,\"%s\",v[3]);\n"
-                   "  for(int i=0;i<150;++i){if(connect(fd,(struct sockaddr*)&a,sizeof a)==0)break; usleep(20000);}\n"
-                   "  const char *q1=\"WAIT_FLUSH 0\\nSTALL_SNAP post_load 300\\nSNAP y.ppm\\n\";\n"
-                   "  if(write(fd,q1,strlen(q1))!=(ssize_t)strlen(q1))return 3;\n"
-                   "  if(rd_until(fd,\"(ok stalled)\")!=0)return 4;\n"
-                   "  usleep(120000);\n"
-                   "  if(write(fd,\"WAIT_SNAP_POST_LOAD\\n\",20)!=20)return 5;\n"
-                   "  if(rd_until(fd,\"(ok snap_post_load)\")!=0)return 6;\n"
-                   "  const char *q2=\"SAK\\nWAIT_LOCK 1\\nWAIT_SNAP\\n\";\n"
-                   "  if(write(fd,q2,strlen(q2))!=(ssize_t)strlen(q2))return 7;\n"
-                   "  if(rd_until(fd,\"(err snap_aborted_by_sak)\")!=0)return 8;\n"
-                   "  if(write(fd,\"QUIT\\n\",5)!=5)return 9;\n"
-                   "  if(rd_until(fd,\"(ok quit)\")!=0)return 10;\n"
-                   "  close(fd); int st=0; waitpid(vp,&st,0);\n"
-                   "  return (WIFEXITED(st)&&WEXITSTATUS(st)==0)?0:11;\n}\n")))
-         (rc (sh/exec-timeout 30 nil (list (sh/which "cc") "-O2" "-std=c11" csrc "-o" cexe) ""))
-         (rr (if (fx= (at rc 0) 0)
-               (sh/exec-timeout 20 nil
-                 (list cexe (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") sock snaps) "")
-               rc)))
+         (rr (run-sock cc work nil 20
+               (list "delayed-post-load" (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") sock snaps))))
     (and (fx= (at rr 0) 0)
          (not (sh/exists-p (cat snaps "/y.ppm"))))))
 
-;; Regression: a SAK that lands after the writer's last generation check but before the VMM consumes the OK result
-;; (forced by an LD_PRELOAD shim that delays the writer's snap_done publish) must not leave the pre-SAK snapshot linked.
-(def- test-snap-sak-after-link ((work str)) -> bool (!fs-ro !fs !exec)
+;; Regression: a SAK that lands after the writer's last generation check but before the VMM consumes
+;; the OK result must not leave the pre-SAK snapshot linked. hosts/snap_after_link_shim.als is what
+;; holds that gap open, by delaying the writer's snap_done publish under LD_PRELOAD.
+(def- test-snap-sak-after-link ((cc (list str)) (work str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((sdir (cat work "/sock_sal"))
          (snaps (cat work "/snaps_sal"))
          (sock (cat sdir "/sal.sock"))
          (mark (cat work "/sal_mark"))
-         (shsrc (cat work "/sal_shim.c"))
-         (shso (cat work "/sal_shim.so"))
-         (csrc (cat work "/sal_cli.c"))
-         (cexe (cat work "/sal_cli"))
          (_ (progn (sh/mkdir-p sdir) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" sdir) "")
                    (sh/mkdir-p snaps) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" snaps) "")
                    (sh/exec-timeout 10 nil (list "rm" "-f" "--" mark) "")))
-         (_ (write-file shsrc
-              (cat "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <fcntl.h>\n#include <pthread.h>\n#include <stdlib.h>\n"
-                   "#include <sys/stat.h>\n#include <unistd.h>\n"
-                   "static _Thread_local int armed;\n"
-                   "int fsync(int fd){\n"
-                   "  static int (*rf)(int); if(!rf) rf=(int(*)(int))dlsym(RTLD_NEXT,\"fsync\");\n"
-                   "  int rc=rf(fd); struct stat st;\n"
-                   "  if(rc==0&&fstat(fd,&st)==0&&S_ISDIR(st.st_mode)) armed=1;\n"
-                   "  return rc;\n}\n"
-                   "int pthread_mutex_lock(pthread_mutex_t *m){\n"
-                   "  static int (*rl)(pthread_mutex_t *); if(!rl) rl=(int(*)(pthread_mutex_t *))dlsym(RTLD_NEXT,\"pthread_mutex_lock\");\n"
-                   "  if(armed){armed=0; const char *mk=getenv(\"SAL_MARK\");\n"
-                   "    if(mk){int f=open(mk,O_WRONLY|O_CREAT,0600); if(f>=0)close(f);} usleep(600000);}\n"
-                   "  return rl(m);\n}\n")))
-         (_ (write-file csrc
-              (cat "#define _GNU_SOURCE\n#include <poll.h>\n#include <stdio.h>\n#include <string.h>\n#include <sys/socket.h>\n"
-                   "#include <sys/stat.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
-                   "static int rd_until(int fd, const char *want){\n"
-                   "  char b[4096]; size_t n=0; b[0]=0;\n"
-                   "  while(n<sizeof(b)-1){struct pollfd p={fd,POLLIN,0}; if(poll(&p,1,3000)<=0)break;\n"
-                   "    ssize_t r=read(fd,b+n,sizeof(b)-1-n); if(r<=0)break; n+=(size_t)r; b[n]=0;\n"
-                   "    if(strstr(b,want))return 0;}\n"
-                   "  return -1;\n}\n"
-                   "int main(int c, char **v){\n"
-                   "  if(c<6)return 2;\n"
-                   "  char zp[600]; snprintf(zp,sizeof zp,\"%s/z.ppm\",v[4]); struct stat st;\n"
-                   "  pid_t vp=fork(); if(vp==0){execl(v[1],v[1],\"--kernel\",v[2],\"--scenario\",\"i\",\"--interactive-sock\",v[3],\"--snap-dir\",v[4],\"--timeout\",\"10\",NULL); _exit(99);}\n"
-                   "  int fd=socket(AF_UNIX,SOCK_STREAM,0); struct sockaddr_un a; memset(&a,0,sizeof a); a.sun_family=AF_UNIX;\n"
-                   "  snprintf(a.sun_path,sizeof a.sun_path,\"%s\",v[3]);\n"
-                   "  for(int i=0;i<150;++i){if(connect(fd,(struct sockaddr*)&a,sizeof a)==0)break; usleep(20000);}\n"
-                   "  const char *q1=\"WAIT_FLUSH 0\\nSNAP z.ppm\\n\";\n"
-                   "  if(write(fd,q1,strlen(q1))!=(ssize_t)strlen(q1))return 3;\n"
-                   "  if(rd_until(fd,\"(ok flush\")!=0)return 4;\n"
-                   "  int i=0; for(;i<500;++i){if(stat(v[5],&st)==0)break; usleep(10000);}\n"
-                   "  if(i==500)return 5;\n"
-                   "  const char *q2=\"SAK\\nWAIT_LOCK 1\\n\";\n"
-                   "  if(write(fd,q2,strlen(q2))!=(ssize_t)strlen(q2))return 6;\n"
-                   "  if(rd_until(fd,\"(err snap_aborted_by_sak)\")!=0)return 7;\n"
-                   "  if(write(fd,\"QUIT\\n\",5)!=5)return 8;\n"
-                   "  if(rd_until(fd,\"(ok quit)\")!=0)return 9;\n"
-                   "  close(fd); int sv=0; waitpid(vp,&sv,0);\n"
-                   "  if(stat(zp,&st)==0)return 10;\n"
-                   "  return (WIFEXITED(sv)&&WEXITSTATUS(sv)==0)?0:11;\n}\n")))
-         (rs (sh/exec-timeout 30 nil (list (sh/which "cc") "-O2" "-shared" "-fPIC" shsrc "-o" shso "-ldl") ""))
-         (rc (if (fx= (at rs 0) 0) (sh/exec-timeout 30 nil (list (sh/which "cc") "-O2" "-std=c11" csrc "-o" cexe) "") rs))
-         (rr (if (fx= (at rc 0) 0)
-               (sh/exec-timeout 20 (list (cons "LD_PRELOAD" shso) (cons "SAL_MARK" mark))
-                 (list cexe (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") sock snaps mark) "")
-               rc)))
+         (bad (bh/shim cc work))
+         (rr (if (fx> (len bad) 0) (vec 1 "" bad)
+               (run-sock cc work (list (cons "LD_PRELOAD" (cat work "/sal_shim.so")) (cons "SAL_MARK" mark)) 20
+                 (list "snap-after-link" (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf")
+                       sock snaps mark)))))
     (and (fx= (at rr 0) 0)
          (sh/exists-p mark)
          (not (sh/exists-p (cat snaps "/z.ppm"))))))
 
 ;; Group 14: Off-loop SNAP security (lock-gap refusal, EEXIST no-replace, bad names/FIFO, post-load barrier ack,
 ;; zero leftover .tmp.* files, prior snapshot byte preservation, & SAK preemption during stalled WAIT_SNAP).
-(def- test-group14-snap-security ((work str)) -> sym (!io !fs-ro !fs !exec)
+(def- test-group14-snap-security ((cc (list str)) (work str)) -> sym (!io !fs-ro !fs !exec !try)
   (let* ((vmm (cat work "/desktop_hw_vmm"))
          (elf (cat work "/desktop_hw_guest.elf"))
          (sdir (cat work "/snaps14"))
@@ -1370,9 +1126,9 @@
          (good-raw (if (sh/file-p good-p) (read-file good-p) ""))
          (good2-raw (if (sh/file-p good2-p) (read-file good2-p) ""))
          (rls (sh/exec-timeout 10 nil (list "ls" "-A" "--" sdir) ""))
-         (ws-ok (test-sak-during-wait-snap work))
-         (dpl-ok (test-delayed-post-load-wait work))
-         (sal-ok (test-snap-sak-after-link work))
+         (ws-ok (test-sak-during-wait-snap cc work))
+         (dpl-ok (test-delayed-post-load-wait cc work))
+         (sal-ok (test-snap-sak-after-link cc work))
          (ok (and (fx= (at r 0) 0)
                   (all-subs-p out '("(err bad_snap_name)" "(ok snap good.ppm 0)" "(ok snap good2.ppm 0)"
                                     "(err snap_exists)" "(err snap_pending_lock)" "(err snap_aborted_by_sak)"
@@ -1392,19 +1148,137 @@
               (cat "rc=" (str (at r 0)) " good_sz=" (str (len good-raw)) " ws_ok=" (str ws-ok) " dpl_ok=" (str dpl-ok)
                    " sal_ok=" (str sal-ok) " out=" (s/trim out))))))
 
+;; Runs the shim probe on path with this preload and marker. An empty preload is the unarmed
+;; control, and setting it empty (rather than leaving the environment alone) keeps a caller's own
+;; LD_PRELOAD from arming a run that's supposed to have no shim at all.
+(def- run-shim-probe ((dir str) (preload str) (mark str) (path str)) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 15 (list (cons "LD_PRELOAD" preload) (cons "SAL_MARK" mark))
+    (list (cat dir "/sal_shim_probe") path) ""))
+
+;; Proves both shim hooks fire, and only in the case that should arm them.
+;;
+;; The probe syncs a path and then locks a mutex, so the armed run needs the fsync hook to notice
+;; a directory and the lock hook to write the exact marker bytes. A missing, unloadable or hookless
+;; shim leaves no marker there, which merely starting a process under LD_PRELOAD never showed. The
+;; two controls close the other side: the same probe without a preload, and the preloaded probe on
+;; a regular file, must both leave their marker paths absent.
+(def- shim-hooks-check ((dir str)) -> (pair bool str) (!io !fs-ro !fs !exec)
+  (let* ((regular (cat dir "/plain_file"))
+         (_ (write-file regular "plain\n"))
+         (armed-mark (cat dir "/mark_armed"))
+         (control-mark (cat dir "/mark_unarmed"))
+         (file-mark (cat dir "/mark_file"))
+         (shim (cat dir "/sal_shim.so"))
+         (armed (run-shim-probe dir shim armed-mark dir))
+         (control (run-shim-probe dir "" control-mark dir))
+         (on-file (run-shim-probe dir shim file-mark regular))
+         (mark-bytes (if (sh/file-p armed-mark) (read-file armed-mark) ""))
+         (ok (and (fx= (at armed 0) 0) (fx= (at control 0) 0) (fx= (at on-file 0) 0)
+                  (equal mark-bytes "sal-hook-armed\n")
+                  (not (sh/exists-p control-mark))
+                  (not (sh/exists-p file-mark)))))
+    (cons ok (cat "armed_rc=" (str (at armed 0)) " marker=" (format-sexp mark-bytes)
+                  " unarmed_rc=" (str (at control 0))
+                  " unarmed_mark=" (str (sh/exists-p control-mark))
+                  " file_rc=" (str (at on-file 0))
+                  " file_mark=" (str (sh/exists-p file-mark))
+                  " " (s/trim (at armed 2))))))
+
+;; One uname field, or "" when uname isn't there or won't run.
+(def- uname-field ((flag str)) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 10 nil (list "uname" flag) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; The host system and machine as uname reports them, read once so the offline and live gates
+;; below can't disagree about the machine they're on. This can't go through host-target, because
+;; that helper raises an error on a system or processor it doesn't know, and a Linux machine the
+;; shim can't run on deserves an honest skip or a named strict failure instead of a crash.
+(def- host-uname () -> (pair str str) (!fs-ro !exec)
+  (cons (uname-field "-s") (uname-field "-m")))
+
+;; True only for the one host the preload shim and the x86-64 guest support.
+(def- x86-64-linux? ((host (pair str str))) -> bool
+  (and (equal (car host) "Linux") (equal (cdr host) "x86_64")))
+
+;; Why a fixture that needs x86-64 Linux didn't run on this host.
+(def- needs-x86-64-linux ((host (pair str str))) -> str
+  (cat "needs x86-64 Linux (host is "
+       (if (fx= (len (car host)) 0) "unknown" (car host)) " "
+       (if (fx= (len (cdr host)) 0) "unknown" (cdr host)) ")"))
+
+;; Builds every host program and exercises the preload shim, without touching /dev/kvm.
+;;
+;; Most hosts haven't got KVM, and the socket client, the shim and the guarded probe shouldn't need
+;; hardware to prove they still compile and link. Running the client with no scenario exits 2, while
+;; the shim gets a real check rather than a load test: shim-hooks-check above needs its marker.
+;;
+;; The shim reads st_mode at offset 24, which is where x86-64 Linux puts it in struct stat;
+;; AArch64 Linux puts it at 16, so the shim would never arm there and a Linux-wide gate would fail
+;; a suite that has nothing wrong with it. Nothing here gets built until the architecture check
+;; passes, either: the guards and programs would compile for AArch64, but they can't prove the
+;; one fixture this check exists for. Plain and CI runs skip another Linux architecture, while
+;; strict mode and --require-kvm fail, because those runs asked for the coverage by name.
+(def- test-offline-hosts ((cc (list str)) (host (pair str str)) (req-kvm bool)) -> sym (!io !fs-ro !fs !exec !try)
+  (cond
+    ;; The VMM and everything that drives it are Linux programs, so a known non-Linux platform
+    ;; isn't a missing tool and strict mode doesn't turn it into one. A host uname can't name
+    ;; falls through to the next arm instead of quietly skipping a strict run.
+    ((and (fx> (len (car host)) 0) (not (equal (car host) "Linux")))
+     (skip "Offline hosts" "Linux host programs"))
+    ((not (x86-64-linux? host))
+     (if (or req-kvm (hk/strict?))
+       (report nil "Offline hosts"
+               (cat (needs-x86-64-linux host) (if req-kvm " (--require-kvm)" " (strict mode)")))
+       (skip "Offline hosts" (needs-x86-64-linux host))))
+    ((null cc)
+     (if (hk/strict?)
+       (report nil "Offline hosts" "cc not found (strict mode)")
+       (skip "Offline hosts" "cc not found")))
+    (t
+    (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-dhw-hosts-XXXXXX") ""))
+           (dir (s/trim (at rt 1))))
+      (if (or (not (fx= (at rt 0) 0)) (fx= (len dir) 0))
+        (report nil "Offline hosts" "mktemp failed")
+        (let* ((bad (bh/sock-client cc dir))
+               (bad (if (fx> (len bad) 0) bad (bh/shim cc dir)))
+               (bad (if (fx> (len bad) 0) bad (bh/shim-probe cc dir)))
+               (bad (if (fx> (len bad) 0) bad (bh/guest-leaf-objects cc dir)))
+               (plain (if (fx= (len bad) 0)
+                        (sh/exec-timeout 15 nil (list (cat dir "/dhw_sock_client")) "")
+                        (vec 1 "" bad)))
+               (hooks (if (fx= (len bad) 0) (shim-hooks-check dir) (cons nil "")))
+               (ok (and (fx= (len bad) 0) (fx= (at plain 0) 2) (car hooks))))
+          (sh/exec-timeout 10 nil (list "rm" "-rf" "--" dir) "")
+          (report ok "Offline hosts: socket client, preload shim, shim probe & guarded guest leaf probe build, and both shim hooks work"
+                  (if ok "client=OK shim=marker-exact controls=absent probe=OK guards=9"
+                    (cat bad " plain_rc=" (str (at plain 0)) " " (cdr hooks))))))))))
+
 ;; Execute Groups 3..14 in a private 0700 mktemp directory or user-supplied directory outside build/.
-(def- run-kvm-groups ((user-work str) (req-kvm bool)) -> (list sym) (!io !fs-ro !fs !exec)
-  (let ((missing (kvm-prereq-missing)))
+;; The guest and VMM are x86-64, and Group 14 drives the same preload shim the offline check gates,
+;; so a machine that isn't x86-64 Linux doesn't reach them merely because it has a /dev/kvm. An
+;; absent /dev/kvm is a skip unless --require-kvm asked for the hardware, because plain CI=true on
+;; a runner without KVM shouldn't fail a suite that never promised to have any. A missing tool on
+;; a host that does have KVM is different, and explicit strict mode fails on that.
+(def- run-kvm-groups ((cc (list str)) (user-work str) (req-kvm bool) (host (pair str str))) -> (list sym) (!io !fs-ro !fs !exec !try)
+  (let ((missing (kvm-tools-missing cc)))
     (cond
-      ((fx> (len missing) 0)
+      ((not (x86-64-linux? host))
        (if req-kvm
-         (list (report nil "run_os_desktop_hw_kvm_test (KVM)" (cat missing " (--require-kvm)")))
+         (list (report nil "run_os_desktop_hw_kvm_test (KVM)" (cat (needs-x86-64-linux host) " (--require-kvm)")))
+         (list (skip "run_os_desktop_hw_kvm_test (KVM)" (needs-x86-64-linux host)))))
+      ((not (kvm-available-p))
+       (if req-kvm
+         (list (report nil "run_os_desktop_hw_kvm_test (KVM)" "/dev/kvm not accessible (--require-kvm)"))
+         (list (skip "run_os_desktop_hw_kvm_test (KVM)" "/dev/kvm not accessible"))))
+      ((fx> (len missing) 0)
+       (if (or req-kvm (hk/strict?))
+         (list (report nil "run_os_desktop_hw_kvm_test (KVM)" (cat missing " (strict mode)")))
          (list (skip "run_os_desktop_hw_kvm_test (KVM)" missing))))
       ((fx> (len user-work) 0)
        (progn
          (sh/mkdir-p user-work)
          (sh/exec-timeout 10 nil (list "chmod" "0700" "--" user-work) "")
-         (test-groups3456-live-kvm user-work)))
+         (test-groups3456-live-kvm cc user-work)))
       (t
        (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-desktop-hw-test-XXXXXX") ""))
               (work (s/trim (at rt 1))))
@@ -1412,18 +1286,26 @@
            (list (report nil "run_os_desktop_hw_kvm_test (KVM)" "mktemp failed"))
            (progn
              (sh/exec-timeout 10 nil (list "chmod" "0700" "--" work) "")
-             (let ((res (test-groups3456-live-kvm work)))
+             (let ((res (test-groups3456-live-kvm cc work)))
                (progn (sh/exec-timeout 20 nil (list "rm" "-rf" "--" work) "") res)))))))))
 
-;; CLI entry point for the bare-metal 1280x800 KVM desktop test suite.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+;; CLI entry point for the bare-metal 1280x800 KVM desktop test suite. The compiler resolves before
+;; any group runs, so a broken CC fails without leaving a temporary directory behind.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((parsed (parse-args (cdr (sys-argv)) nil ""))
          (req-kvm (at parsed 0))
          (user-work (at parsed 1))
-         (perr (at parsed 2)))
-    (if (fx> (len perr) 0)
-      (progn (print-err (cat "usage: run_os_desktop_hw_kvm_test.aln [--require-kvm] [--work-dir DIR] (" perr ")")) 2)
-      (let* ((st1 (test-group1-profile-and-mod))
-             (st2 (test-group2-ppm-and-cli))
-             (st3456 (run-kvm-groups user-work req-kvm)))
-        (summarize (append (list st1 st2) st3456) req-kvm)))))
+         (perr (at parsed 2))
+         (cc-r (hk/host-cc)))
+    (cond
+      ((fx> (len perr) 0)
+       (progn (print-err (cat "usage: run_os_desktop_hw_kvm_test.aln [--require-kvm] [--no-skip] [--work-dir DIR] (" perr ")")) 2))
+      ((fx> (len (cdr cc-r)) 0)
+       (progn (print-err (cat "[FAIL] run_os_desktop_hw_kvm_test: " (cdr cc-r))) 1))
+      (t
+       (let* ((host (host-uname))
+              (st1 (test-group1-profile-and-mod))
+              (st2 (test-group2-ppm-and-cli))
+              (st-hosts (test-offline-hosts (car cc-r) host req-kvm))
+              (st3456 (run-kvm-groups (car cc-r) user-work req-kvm host)))
+         (summarize (append (list st1 st2 st-hosts) st3456) req-kvm))))))
