@@ -61,33 +61,34 @@
 
   ;; Small list, string, and metadata helpers
 
-  ;; Formats a list of i64 dimensions as a comma-separated string.
-  (def- format-shape-loop ((dims (list i64)) (first-p bool) (acc str)) -> str
+  ;; Collects i64 dimensions as strings in reverse order for one linear join.
+  (def- format-shape-rev ((dims (list i64)) (acc (list str))) -> (list str)
     (if (null dims)
       acc
-      (let* ((piece (str (car dims)))
-             (next-acc (if first-p piece (cat acc (cat "," piece)))))
-        (format-shape-loop (cdr dims) nil next-acc))))
+      (format-shape-rev (cdr dims) (cons (str (car dims)) acc))))
 
-  ;; Formats a shape list as "(d0,d1,...)".
+  ;; Formats a shape list as "(d0,d1,...)" with one linear join.
   (def- format-shape ((dims (list i64))) -> str
-    (cat "(" (cat (format-shape-loop dims t "") ")")))
+    (cat "(" (cat (string-join (reverse (format-shape-rev dims nil)) ",") ")")))
 
   ;; Converts an input spec name (string or symbol) to a string.
   (def- spec-name-str ((nm any)) -> str
     (if (stringp nm) nm (str nm)))
 
-  ;; Formats input-specs into a canonical string segment for cache keys.
-  (def- format-input-specs-loop ((specs (list any)) (first-p bool) (acc str)) -> str
+  ;; Collects input-specs as canonical entries in reverse order for one linear join.
+  (def- format-input-specs-rev ((specs (list any)) (acc (list str))) -> (list str)
     (if (null specs)
       acc
       (let* ((sp (car specs))
              (nm (spec-name-str (car sp)))
              (dt (car (cdr sp)))
              (shape (car (cdr (cdr sp))))
-             (entry (cat (str (len nm)) (cat ":" (cat nm (cat ":" (cat (str dt) (cat ":" (format-shape shape))))))))
-             (next-acc (if first-p entry (cat acc (cat "," entry)))))
-        (format-input-specs-loop (cdr specs) nil next-acc))))
+             (entry (cat (str (len nm)) (cat ":" (cat nm (cat ":" (cat (str dt) (cat ":" (format-shape shape)))))))))
+        (format-input-specs-rev (cdr specs) (cons entry acc)))))
+
+  ;; Formats input-specs into a canonical string segment for cache keys.
+  (def- format-input-specs ((specs (list any))) -> str
+    (string-join (reverse (format-input-specs-rev specs nil)) ","))
 
   ;; Computes the canonical cache key string for (name, version, fast-math, input-specs).
   (def- build-cache-key ((name str) (version i64) (fast-math-p bool) (input-specs (list any))) -> str
@@ -99,7 +100,7 @@
                              (cat "|fm="
                                   (cat (if fast-math-p "1" "0")
                                        (cat "|in=["
-                                            (cat (format-input-specs-loop input-specs t "") "]"))))))))))
+                                            (cat (format-input-specs input-specs) "]"))))))))))
 
   ;; Returns t iff op-sym denotes a collective communication operation.
   (def- collective-op-p ((op-sym sym)) -> bool

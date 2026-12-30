@@ -834,6 +834,40 @@
     (print "  [OK] Bounded concat flattening (24-level doubling DAG) & 61-bit shape-multiply guard")
     t))
 
+;; Captures a graph whose only output is its first input, or a fresh tensor when empty.
+(def- capture-first ((name str) (ver i64) (fast bool) (specs (list any))) -> any
+  (if (null specs)
+    (gr/ml-capture name ver (lambda ((ins any)) -> any (ten/tensor-from-f32-list '(1) '(1.0))) specs fast)
+    (gr/ml-capture name ver (lambda ((ins any)) -> any (car ins)) specs fast)))
+
+;; Builds n specs named inp_0..inp_{n-1} with shape (7 13) for cache-key stress.
+(def- mk-cache-specs ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    acc
+    (mk-cache-specs (fx+ i 1) n (cons (list (cat "inp_" (str i)) 'f32 '(7 13)) acc))))
+
+;; Independent cache-key oracle: literal expected keys for empty, scalar, and multi-spec cases.
+(def test-cachekey-parity! () -> bool !io
+  (let* ((g0 (assert-ok "cachekey empty" (capture-first "bench" 1 nil '())))
+         (g1 (assert-ok "cachekey scalar" (capture-first "b" 7 t (list (list "x" 'f32 '(2 3))))))
+         (g2 (assert-ok "cachekey sym" (capture-first "n" 0 nil (list (list 'sym 'f64 '(2 3 4))))))
+         (g3 (assert-ok "cachekey long" (capture-first "longname-xyz" 42 t (list (list "a-very-long-input-name-for-parity" 'i64 '(1 2 3 4 5))))))
+         (g4 (assert-ok "cachekey emptyname" (capture-first "" 0 nil (list (list "" 'f32 '())))))
+         (g5 (assert-ok "cachekey multi" (capture-first "m" 1 nil (list (list "p" 'f32 '(10)) (list "q" 'f16 '(9 8)) (list "r" 'f32 '(7 6 5)))))))
+    (assert-eq "cachekey empty" "5:bench|v=1|fm=0|in=[]" (gr/graph-cache-key g0))
+    (assert-eq "cachekey scalar" "1:b|v=7|fm=1|in=[1:x:f32:(2,3)]" (gr/graph-cache-key g1))
+    (assert-eq "cachekey sym" "1:n|v=0|fm=0|in=[3:sym:f64:(2,3,4)]" (gr/graph-cache-key g2))
+    (assert-eq "cachekey long" "12:longname-xyz|v=42|fm=1|in=[33:a-very-long-input-name-for-parity:i64:(1,2,3,4,5)]" (gr/graph-cache-key g3))
+    (assert-eq "cachekey emptyname" "0:|v=0|fm=0|in=[0::f32:()]" (gr/graph-cache-key g4))
+    (assert-eq "cachekey multi" "1:m|v=1|fm=0|in=[1:p:f32:(10),1:q:f16:(9,8),1:r:f32:(7,6,5)]" (gr/graph-cache-key g5))
+    (let* ((specs (mk-cache-specs 0 200 nil))
+           (g6 (assert-ok "cachekey 200" (capture-first "bench" 1 nil specs)))
+           (k6 (gr/graph-cache-key g6)))
+      (assert-eq "cachekey 200 length" 4111 (len k6))
+      (assert-true "cachekey 200 prefix" (equal (sub k6 0 21) "5:bench|v=1|fm=0|in=[")))
+    (print "  [OK] Cache-key parity oracle (empty, scalar, sym, long, emptyname, multi, 200)")
+    t))
+
 ;; Runs the complete M3b hard-gate test suite and returns 0 on success.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((ptxas-bin (find-ptxas))
@@ -842,6 +876,7 @@
          (tmpdir (sh/mktemp-dir "m3b-ptxas"))
          (tr (xa-try (lambda ()
                        (test-gate1-capture-and-opt! sess)
+                       (test-cachekey-parity!)
                        (test-deep-topo-sort!)
                        (test-hostile-concat-and-wrap!)
                        (test-gate2-fused-kernels! sess ptxas-bin tmpdir)
