@@ -198,11 +198,6 @@
       (bind ((_v i64) (p1 i64)) (wb/rd-u32 s p end)
         (if (fx< p1 0) p1 (skip-u32s s p1 end (fx- k 1))))))
 
-  ;; Skip the type list of a typed `select`. Only one type is valid, and `WiSelect` can't show another count.
-  (def- skip-select-type ((s str) (p i64) (end i64)) -> i64
-    (bind ((ts (list i64)) (p1 i64)) (wb/rd-valtypes s p end 1)
-      (if (and (fx>= p1 0) (null ts)) -5 p1)))
-
   ;; Skip the reference type byte of `ref.null` (`0x70` funcref or `0x6F` externref) at `p`.
   (def- skip-reftype ((s str) (p i64) (end i64)) -> i64
     (cond ((fx>= p end) -1) ((or (fx= (byte s p) 112) (fx= (byte s p) 111)) (fx+ p 1)) (t -5)))
@@ -237,7 +232,6 @@
          (values (WiCallIndirect) (skip-u32s s p1 end 2)))
         ((fx= b 26) (values (WiDrop) p1))
         ((fx= b 27) (values (WiSelect) p1))
-        ((fx= b 28) (values (WiSelect) (skip-select-type s p1 end)))
         ((or (fx= b 35) (fx= b 36))
          (bind ((_idx i64) (p2 i64)) (wb/rd-u32 s p1 end) (values (WiGlobalOp b) p2)))
         ((and (fx>= b 40) (fx<= b 62))
@@ -271,6 +265,8 @@
       ((fx= p end) (values (reverse acc) ""))
       ((fx> p end) (values nil "wasm_dec: instruction overran function body"))
       ((fx>= cnt 500000) (values nil "wasm_dec: instruction count exceeds 500000 ceiling"))
+      ;; The audio emitter only uses plain select. Never decode typed select as plain select, even in dead code.
+      ((fx= (byte s p) 28) (values nil "wasm_dec: typed select (0x1C) is not supported"))
       (t
        (bind ((ins WInsn) (p2 i64)) (dec-one-insn s p end)
          (if (fx< p2 0)
@@ -364,9 +360,16 @@
               (read-field (idx i64) p2 (wb/rd-u32 s (fx+ p1 1) end) "export idx" p1
                 (dec-exports-loop s p2 end (fx- n 1) (cons (we/make-wasmexport nm kd idx) acc)))))))))
 
-  ;; Decode Code section (10): vector of function bodies (capped at 64 bodies, 7 MB per body, and 50000 total locals).
-  (def- dec-code-sec ((s str) (p i64) (end i64)) -> (res/Result (list DecFunc) str)
-    (counted-section s p end 64 "code count" dec-codes-loop 50000 nil))
+  ;; Sum parameters across function declarations. The audit checks unresolved type references separately.
+  (def- count-params ((fts (list i64)) (ts (vec we/WasmType)) (acc i64)) -> i64
+    (if (null fts) acc
+      (let* ((i (car fts)) (n (if (fx< i (vec-len ts)) (len (we/wasmtype-params (at ts i))) 0)))
+        (count-params (cdr fts) ts (fx+ acc n)))))
+
+  ;; Decode Code section (10), reserving parameters against the cumulative 50000-local budget before expanding locals.
+  (def- dec-code-sec ((s str) (p i64) (end i64) (m DecMod)) -> (res/Result (list DecFunc) str)
+    (let ((cap (fx- 50000 (count-params (decmod-func-types m) (apply vec (decmod-types m)) 0))))
+      (counted-section s p end 64 "code count" dec-codes-loop cap nil)))
 
   ;; Read `n` length-prefixed function bodies enforcing the 7000000-byte and cumulative 50000-local ceilings before decode.
   (def- dec-codes-loop ((s str) (p i64) (end i64) (n i64) (rem-locals i64) (acc (list DecFunc)))
@@ -436,7 +439,7 @@
                  ((fx= sid 3) (decoded-section (dec-func-sec s p1 send) v (dec-sections s send end rk (decmod-with-func-types m v))))
                  ((fx= sid 5) (decoded-section (dec-mem-sec s p1 send) v (dec-sections s send end rk (decmod-with-mems m v))))
                  ((fx= sid 7) (decoded-section (dec-export-sec s p1 send) v (dec-sections s send end rk (decmod-with-exports m v))))
-                 ((fx= sid 10) (decoded-section (dec-code-sec s p1 send) v (dec-sections s send end rk (decmod-with-funcs m v))))
+                 ((fx= sid 10) (decoded-section (dec-code-sec s p1 send m) v (dec-sections s send end rk (decmod-with-funcs m v))))
                  ((fx= sid 11) (decoded-section (dec-data-sec s p1 send) v (dec-sections s send end rk (decmod-with-datas m v))))
                  ;; A custom section starts with a UTF-8 name; the bytes after it are free.
                  ((fx= sid 0)

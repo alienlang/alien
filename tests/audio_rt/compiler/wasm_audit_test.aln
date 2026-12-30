@@ -1551,6 +1551,24 @@
 ;; True when a freshly emitted module passes the full audit.
 (def- audit-ok ((p sc/Program) (shared bool)) -> bool (null (wa/audit-wasm p shared (must-emit p shared))))
 
+;; Typed select is outside the emitted subset, regardless of its arity, declared type, or reachability.
+(def- test-typed-select ((p sc/Program) (bin str)) -> bool
+  (let* ((args (bytes-of (list 65 0 65 1 65 0)))
+         (with-select (lambda ((immediate str)) -> str
+                        (cat args (bytes-of (list 28)) immediate (bytes-of (list 26)))))
+         (refused (lambda ((xs str)) -> bool
+                    (equal (wa/audit-wasm p nil (patch-func-body bin 20 xs))
+                           (list "wasm_audit: decode failed: wasm_dec: typed select (0x1C) is not supported")))))
+    (and
+      (null (wa/audit-wasm p nil (patch-func-body bin 20 (cat args (bytes-of (list 27 26))))))
+      (funcall refused (funcall with-select (bytes-of (list 0))))
+      (bool-cases (lambda ((n i64)) -> bool
+                    (funcall refused (funcall with-select (strbuf-to-str (push-repeat-byte! (strbuf-push-byte! (strbuf-new 17) n) 127 n)))))
+        (2) (3) (4) (5) (6) (7) (8) (9) (10) (11) (12) (13) (14) (15) (16))
+      (funcall refused (funcall with-select (bytes-of (list 1 125)))) ; i32 operands, f32 declared
+      (funcall refused (bytes-of (list 2 64 12 0 28 1 127 140 26 11))) ; dead i32 result used by f32.neg
+      (funcall refused (funcall with-select (bytes-of (list 1 127))))))) ; valid Wasm, still outside the subset
+
 ;; Every proper prefix of module `bs` down to `n` bytes is refused.
 (def- prefixes-refused ((p sc/Program) (bs str) (n i64)) -> bool
   (or (fx< n 0) (and (not (null (wa/audit-wasm p nil (sub bs 0 n)))) (prefixes-refused p bs (fx- n 1)))))
@@ -1630,5 +1648,6 @@
         (test-flow-write-slices rp wml)
         (test-recurrence-facts)
         (test-shadow-last-use)
-        (test-wasm-last-use))
+        (test-wasm-last-use)
+        (test-typed-select dv dv-u))
       1)))

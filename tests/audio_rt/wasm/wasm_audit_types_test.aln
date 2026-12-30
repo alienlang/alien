@@ -1,0 +1,371 @@
+;;; tests/audio_rt/wasm/wasm_audit_types_test.aln -- pure tests of audio_rt.wasm_audit_types, the operand type check of
+;;; audio_rt.wasm_audit.
+;;; The signature tables below come from the instruction index of the WebAssembly specification, not from the checker, and
+;;; V8 accepts and refuses the same operands. Each instruction is checked with its own operands and result, with every other
+;;; type in every place, with one operand missing and with one too many. Then come blocks, branches, unreachable code,
+;;; `select` and locals with their exact messages, and one-bit changes of emitted modules through the whole audit.
+;;; Runs under --caps none --strict-types; prints 0 on pass.
+
+(import audio_rt.sched :as sc)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.wasm_enc :as we)
+(import audio_rt.wasm_layout :as wl)
+(import audio_rt.wasm_dec :as wd)
+(import audio_rt.wasm_audit_flow :as waf)
+(import audio_rt.wasm_audit_types :as wat)
+(import audio_rt.wasm_audit :as wa)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt_test_helpers :only (first-fail has))
+(import audio_rt_lower_helpers :only (must-lower))
+(import compiler.check_helpers :only (bool-cases must-ok bytes-of))
+
+;; Value types by letter: i = i32, l = i64, f = f32, d = f64, v = v128. Locals 0..4 of every body here have these types.
+(def- letters () -> str "ilfdv")
+
+;; Binary type of the letter at `k` of `s`.
+(def- ty-at ((s str) (k i64)) -> i64
+  (case (byte s k) (105 127) (108 126) (102 125) (100 124) (118 123) (else 0)))
+
+;; All types of `s`, from letter `k` on.
+(def- types-of ((s str) (k i64)) -> (list i64)
+  (if (fx>= k (len s)) nil (cons (ty-at s k) (types-of s (fx+ k 1)))))
+
+;; Diagnostic name of letter `s`.
+(def- ty-name ((s str)) -> str
+  (cond ((equal s "i") "i32") ((equal s "l") "i64") ((equal s "f") "f32") ((equal s "d") "f64") (t "v128")))
+
+;; Reads of a local for each letter of `s`, from `k` on.
+(def- pushes ((s str) (k i64)) -> (list wd/WInsn)
+  (if (fx>= k (len s)) nil
+    (cons (wd/WiLocalGet (string-find (letters) (sub s k (fx+ k 1)) 0)) (pushes s (fx+ k 1)))))
+
+;; Errors of a body with five locals and the result types `res`; the first two locals are parameters.
+(def- errs-of ((res str) (xs (list wd/WInsn))) -> (list str)
+  (wat/audit-fn-types "f" (apply vec xs) (types-of "il" 0) (types-of "fdv" 0) (types-of res 0)))
+
+;; Body `xs; end` without a result is refused at instruction `i` with `msg`, or accepted when `msg` is "".
+(def- is ((xs (list wd/WInsn)) (i i64) (msg str)) -> bool
+  (equal (errs-of "" (append xs (list (wd/WiEnd))))
+         (if (equal msg "") nil (list (cat "f: type error at insn #" (str i) ": " msg)))))
+
+;; Store the result `r` of an instruction, if it has one, to the local of type `to`.
+(def- keep ((r str) (to str)) -> (list wd/WInsn)
+  (if (equal r "") nil (list (wd/WiLocalSet (string-find (letters) to 0)))))
+
+;; `args` with the letter at `k` replaced by `x`.
+(def- with-letter ((args str) (k i64) (x str)) -> str (cat (sub args 0 k) x (sub args (fx+ k 1) (len args))))
+
+;; For every letter from `j` on: as operand `k` it is refused unless it is the right one.
+(def- operand-exact ((ins wd/WInsn) (args str) (r str) (k i64) (j i64)) -> bool
+  (or (fx>= j 5)
+      (let* ((x (sub (letters) j (fx+ j 1))) (want (sub args k (fx+ k 1))) (n (len args)))
+        (and (is (append (pushes (with-letter args k x) 0) (cons ins (keep r r))) n
+                 (if (equal x want) "" (cat "expected " (ty-name want) ", found " (ty-name x))))
+             (operand-exact ins args r k (fx+ j 1))))))
+
+;; `operand-exact` for each operand from `k` on.
+(def- operands-exact ((ins wd/WInsn) (args str) (r str) (k i64)) -> bool
+  (or (fx>= k (len args)) (and (operand-exact ins args r k 0) (operands-exact ins args r (fx+ k 1)))))
+
+;; For every letter from `j` on: the result can be stored only to a local of its own type.
+(def- result-exact ((ins wd/WInsn) (args str) (r str) (j i64)) -> bool
+  (or (fx>= j 5) (equal r "")
+      (let ((x (sub (letters) j (fx+ j 1))))
+        (and (is (append (pushes args 0) (cons ins (keep r x))) (fx+ (len args) 1)
+                 (if (equal x r) "" (cat "expected " (ty-name x) ", found " (ty-name r))))
+             (result-exact ins args r (fx+ j 1))))))
+
+;; `ins` takes exactly the operands `args`, the last one on top, and leaves exactly `r`.
+(def- sig-ok ((ins wd/WInsn) (args str) (r str)) -> bool
+  (let ((n (len args)))
+    (and (operands-exact ins args r 0) (result-exact ins args r 0)
+         ;; One operand too many stays on the stack, and without the first one the block has too few.
+         (is (append (pushes "f" 0) (append (pushes args 0) (cons ins (keep r r)))) (if (equal r "") (fx+ n 2) (fx+ n 3))
+             "the block leaves unused operands")
+         (or (fx= n 0)
+             (is (append (pushes args 1) (cons ins (keep r r))) (fx- n 1)
+                 (cat "expected " (ty-name (sub args 0 1)) ", but the block has no operand left"))))))
+
+;; An instruction range `lo..hi` with its operands and result.
+(type sig-row (tuple i64 i64 str str))
+
+;; Row of `rows` that holds `x`, or nil.
+(def- row-of ((x i64) (rows (list sig-row))) -> (? sig-row)
+  (cond ((null rows) nil)
+        ((and (fx>= x (at (car rows) 0)) (fx<= x (at (car rows) 1))) (car rows))
+        (t (row-of x (cdr rows)))))
+
+;; Every scalar operator.
+(def- core-rows () -> (list sig-row)
+  (list (vec 69 69 "i" "i") (vec 70 79 "ii" "i") (vec 80 80 "l" "i") (vec 81 90 "ll" "i") (vec 91 96 "ff" "i") (vec 97 102 "dd" "i")
+        (vec 103 105 "i" "i") (vec 106 120 "ii" "i") (vec 121 123 "l" "l") (vec 124 138 "ll" "l") (vec 139 145 "f" "f")
+        (vec 146 152 "ff" "f") (vec 153 159 "d" "d") (vec 160 166 "dd" "d") (vec 167 167 "l" "i") (vec 168 169 "f" "i")
+        (vec 170 171 "d" "i") (vec 172 173 "i" "l") (vec 174 175 "f" "l") (vec 176 177 "d" "l") (vec 178 179 "i" "f")
+        (vec 180 181 "l" "f") (vec 182 182 "d" "f") (vec 183 184 "i" "d") (vec 185 186 "l" "d") (vec 187 187 "f" "d")
+        (vec 188 188 "f" "i") (vec 189 189 "d" "l") (vec 190 190 "i" "f") (vec 191 191 "l" "d") (vec 192 193 "i" "i")
+        (vec 194 196 "l" "l")))
+
+;; SIMD128 operations without immediates: splats, comparisons, bitwise and lane arithmetic.
+(def- simd-rows () -> (list sig-row)
+  (list (vec 16 17 "i" "v") (vec 18 18 "l" "v") (vec 19 19 "f" "v") (vec 20 20 "d" "v") (vec 35 76 "vv" "v") (vec 77 77 "v" "v")
+        (vec 78 81 "vv" "v") (vec 82 82 "vvv" "v") (vec 142 147 "vv" "v") (vec 149 149 "vv" "v") (vec 174 174 "vv" "v")
+        (vec 177 177 "vv" "v") (vec 181 181 "vv" "v") (vec 224 225 "v" "v") (vec 227 227 "v" "v") (vec 228 235 "vv" "v")
+        (vec 236 237 "v" "v") (vec 239 239 "v" "v") (vec 240 247 "vv" "v")))
+
+;; Lane reads and writes.
+(def- lane-rows () -> (list sig-row)
+  (list (vec 21 22 "v" "i") (vec 23 23 "vi" "v") (vec 24 25 "v" "i") (vec 26 26 "vi" "v") (vec 27 27 "v" "i") (vec 28 28 "vi" "v")
+        (vec 29 29 "v" "l") (vec 30 30 "vl" "v") (vec 31 31 "v" "f") (vec 32 32 "vf" "v") (vec 33 33 "v" "d") (vec 34 34 "vd" "v")))
+
+;; Saturating truncations.
+(def- trunc-rows () -> (list sig-row)
+  (list (vec 0 1 "f" "i") (vec 2 3 "d" "i") (vec 4 5 "f" "l") (vec 6 7 "d" "l")))
+
+;; Scalar loads and stores by opcode.
+(def- load-rows () -> (list sig-row)
+  (list (vec 40 40 "i" "i") (vec 41 41 "i" "l") (vec 42 42 "i" "f") (vec 43 43 "i" "d") (vec 44 47 "i" "i") (vec 48 53 "i" "l")))
+(def- store-rows () -> (list sig-row)
+  (list (vec 54 54 "ii" "") (vec 55 55 "il" "") (vec 56 56 "if" "") (vec 57 57 "id" "") (vec 58 59 "ii" "") (vec 60 62 "il" "")))
+
+;; Refusal of an instruction that has no signature.
+(def- no-sig () -> str "instruction or local index without a type signature")
+
+;; Instructions `(mk x)` for `x..last` have the signature of their row, or none.
+(def- rows-ok ((mk (fn (i64) wd/WInsn)) (rows (list sig-row)) (x i64) (last i64)) -> bool
+  (or (fx> x last)
+    (and
+      (if-some (r (row-of x rows))
+        (sig-ok (funcall mk x) (at r 2) (at r 3))
+        (is (list (funcall mk x)) 0 (no-sig)))
+      (rows-ok mk rows (fx+ x 1) last))))
+
+;; Every instruction of the decoder that only takes operands and leaves a result.
+(def- test-signatures () -> bool
+  (and
+    (rows-ok (lambda ((x i64)) -> wd/WInsn (wd/WiOp x)) (core-rows) 0 255)
+    (rows-ok (lambda ((x i64)) -> wd/WInsn (wd/WiSimdOp x)) (simd-rows) 0 255)
+    (rows-ok (lambda ((x i64)) -> wd/WInsn (wd/WiSimdLane x 0)) (lane-rows) 20 35)
+    (rows-ok (lambda ((x i64)) -> wd/WInsn (wd/WiTruncSat x)) (trunc-rows) 0 8)
+    (rows-ok (lambda ((x i64)) -> wd/WInsn (wd/WiMemLoad x 0 0 1)) (load-rows) 40 53)
+    (rows-ok (lambda ((x i64)) -> wd/WInsn (wd/WiMemStore x 0 0 1)) (store-rows) 54 62)
+    (bool-cases sig-ok
+      ((wd/WiSimdLoad 0 0) "i" "v") ((wd/WiSimdStore 0 0) "iv" "") ((wd/WiAtomicLoad 2 0) "i" "i") ((wd/WiAtomicStore 2 0) "ii" "")
+      ((wd/WiI32Const 0 0) "" "i") ((wd/WiI64Const 0) "" "l") ((wd/WiF32Const 0) "" "f") ((wd/WiF64Const 0) "" "d")
+      ((wd/WiSimdConst) "" "v") ((wd/WiNop) "" "")
+      ((wd/WiLocalGet 0) "" "i") ((wd/WiLocalGet 1) "" "l") ((wd/WiLocalGet 2) "" "f") ((wd/WiLocalGet 4) "" "v")
+      ((wd/WiLocalSet 0) "i" "") ((wd/WiLocalSet 1) "l" "") ((wd/WiLocalSet 3) "d" "") ((wd/WiLocalSet 4) "v" "")
+      ((wd/WiLocalTee 0) "i" "i") ((wd/WiLocalTee 2) "f" "f") ((wd/WiLocalTee 4) "v" "v"))))
+
+;; Local indexes past the last local, and every instruction that the audit forbids, have no signature.
+(def- test-no-signature () -> bool
+  (let ((none (lambda ((ins wd/WInsn)) -> bool (is (append (pushes "i" 0) (list ins)) 1 (no-sig)))))
+    (bool-cases none
+      ((wd/WiLocalGet 5)) ((wd/WiLocalSet 5)) ((wd/WiLocalTee 5)) ((wd/WiLocalGet -1)) ((wd/WiUnreachable)) ((wd/WiCall 0))
+      ((wd/WiCallIndirect)) ((wd/WiBrTable)) ((wd/WiGlobalOp 35)) ((wd/WiMemSize)) ((wd/WiMemGrow)) ((wd/WiAtomicOther 30))
+      ((wd/WiUnknown 6)))))
+
+;; Short names for the control instructions.
+(def- blk ((bt i64)) -> (list wd/WInsn) (list (wd/WiBlock bt)))
+(def- lop ((bt i64)) -> (list wd/WInsn) (list (wd/WiLoop bt)))
+(def- iff ((bt i64)) -> (list wd/WInsn) (list (wd/WiIf bt)))
+(def- els () -> (list wd/WInsn) (list (wd/WiElse)))
+(def- fin () -> (list wd/WInsn) (list (wd/WiEnd)))
+(def- br ((d i64)) -> (list wd/WInsn) (list (wd/WiBr d)))
+(def- brif ((d i64)) -> (list wd/WInsn) (list (wd/WiBrIf d)))
+(def- ret () -> (list wd/WInsn) (list (wd/WiReturn)))
+(def- dro () -> (list wd/WInsn) (list (wd/WiDrop)))
+(def- sel () -> (list wd/WInsn) (list (wd/WiSelect)))
+(def- local-get ((s str)) -> (list wd/WInsn) (pushes s 0))
+(def- set ((s str)) -> (list wd/WInsn) (keep s s))
+(def- VOID () -> i64 64)
+
+;; `select` takes two operands of one type and a condition. `drop` takes one of any type.
+(def- test-select-drop () -> bool
+  (let ((bad "'select' needs two operands of one type and an i32"))
+    (bool-cases is
+      ((append (local-get "iii") (sel) (set "i")) 0 "") ((append (local-get "lli") (sel) (set "l")) 0 "") ((append (local-get "ffi") (sel) (set "f")) 0 "")
+      ((append (local-get "ddi") (sel) (set "d")) 0 "") ((append (local-get "vvi") (sel) (set "v")) 0 "")
+      ((append (local-get "ffi") (sel) (set "i")) 4 "expected i32, found f32")
+      ((append (local-get "fdi") (sel) (dro)) 3 bad) ((append (local-get "ili") (sel) (dro)) 3 bad) ((append (local-get "iil") (sel) (dro)) 3 bad)
+      ((append (local-get "ii") (sel) (dro)) 2 bad) ((append (local-get "i") (sel) (dro)) 1 bad) ((sel) 0 bad)
+      ((append (local-get "iiii") (sel) (dro)) 6 "the block leaves unused operands")
+      ((append (local-get "v") (dro)) 0 "") ((append (local-get "fl") (dro) (dro)) 0 "")
+      ((dro) 0 "expected any type, but the block has no operand left")
+      ;; A block may not use the operands around it.
+      ((append (local-get "iii") (blk (VOID)) (sel) (dro) (fin) (dro) (dro) (dro)) 4 bad)
+      ((append (local-get "i") (blk (VOID)) (dro) (fin) (dro)) 2 "expected any type, but the block has no operand left"))))
+
+;; Blocks leave exactly their result, and an `if` with a result needs both arms.
+(def- test-blocks () -> bool
+  (let ((unused "the block leaves unused operands"))
+    (bool-cases is
+      ((append (blk 125) (local-get "f") (fin) (set "f")) 0 "")
+      ((append (lop 123) (local-get "v") (fin) (set "v")) 0 "")
+      ((append (blk 125) (local-get "i") (fin) (dro)) 2 "block result: expected f32, found i32")
+      ((append (blk 125) (fin) (dro)) 1 "block result: expected f32, but the block has no operand left")
+      ((append (local-get "f") (blk 125) (fin) (dro)) 2 "block result: expected f32, but the block has no operand left")
+      ((append (blk 125) (local-get "ff") (fin) (dro)) 3 unused)
+      ((append (blk (VOID)) (local-get "f") (fin)) 2 unused)
+      ((append (blk 124) (local-get "d") (fin) (set "f")) 3 "expected f32, found f64")
+      ((local-get "f") 1 unused)
+      ;; `if` takes its condition from the enclosing block.
+      ((append (local-get "i") (iff (VOID)) (fin)) 0 "")
+      ((append (local-get "l") (iff (VOID)) (fin)) 1 "expected i32, found i64")
+      ((append (iff (VOID)) (fin)) 0 "expected i32, but the block has no operand left")
+      ((append (local-get "i") (iff 126) (local-get "l") (els) (local-get "l") (fin) (set "l")) 0 "")
+      ((append (local-get "i") (iff 126) (local-get "l") (fin) (dro)) 3 "'if' with a result has no 'else'")
+      ((append (local-get "i") (iff 126) (local-get "i") (els) (local-get "l") (fin) (dro)) 3 "block result: expected i64, found i32")
+      ((append (local-get "i") (iff 126) (local-get "l") (els) (local-get "i") (fin) (dro)) 5 "block result: expected i64, found i32")
+      ((append (local-get "i") (iff 126) (local-get "l") (els) (fin) (dro)) 4 "block result: expected i64, but the block has no operand left")
+      ((append (local-get "i") (iff (VOID)) (local-get "l") (els) (fin)) 3 unused)
+      ((append (local-get "i") (iff (VOID)) (els) (els) (fin)) 3 "'else' without 'if'")
+      ((append (blk (VOID)) (els) (fin)) 1 "'else' without 'if'")
+      ((els) 0 "'else' without 'if'")
+      ((append (local-get "i") (blk (VOID)) (fin) (set "i")) 0 "")
+      ;; The function itself: a missing end, and code after it.
+      ((blk (VOID)) 2 "the function body is not closed")
+      ((append (fin) (list (wd/WiNop))) 1 "instruction after the end of the function"))))
+
+;; Branches take the result of the block that they leave. A loop is re-entered at its start and takes nothing.
+(def- test-branches () -> bool
+  (let ((none "expected f32, but the block has no operand left") (range "branch target depth out of range"))
+    (bool-cases is
+      ((append (blk 125) (local-get "f") (br 0) (fin) (set "f")) 0 "")
+      ((append (blk 125) (local-get "i") (br 0) (fin) (dro)) 2 "expected f32, found i32")
+      ((append (blk 125) (br 0) (fin) (dro)) 1 none)
+      ;; Other operands may be left behind by a branch.
+      ((append (blk 125) (local-get "llf") (br 0) (fin) (set "f")) 0 "")
+      ;; `br_if` keeps the result, and its condition comes last.
+      ((append (blk 125) (local-get "fi") (brif 0) (fin) (set "f")) 0 "")
+      ((append (blk 125) (local-get "i") (brif 0) (local-get "f") (fin) (dro)) 2 none)
+      ((append (blk 125) (local-get "ff") (brif 0) (fin) (dro)) 3 "expected i32, found f32")
+      ((append (blk 125) (local-get "fi") (brif 0) (dro) (fin) (dro)) 5 (cat "block result: " none))
+      ((append (blk (VOID)) (local-get "i") (brif 0) (fin)) 0 "")
+      ((append (blk (VOID)) (brif 0) (fin)) 1 "expected i32, but the block has no operand left")
+      ;; Outer targets.
+      ((append (blk 125) (blk 126) (local-get "f") (br 1) (fin) (dro) (local-get "f") (fin) (set "f")) 0 "")
+      ((append (blk 125) (blk 126) (local-get "l") (br 1) (fin) (dro) (local-get "f") (fin) (dro)) 3 "expected f32, found i64")
+      ((append (blk 125) (blk 126) (local-get "fi") (brif 1) (dro) (local-get "l") (fin) (dro) (local-get "f") (fin) (dro)) 0 "")
+      ((append (lop 125) (br 0) (fin) (set "f")) 0 "")
+      ((append (lop 125) (local-get "i") (brif 0) (local-get "f") (fin) (set "f")) 0 "")
+      ((append (local-get "i") (iff 125) (local-get "f") (br 0) (els) (local-get "i") (br 0) (fin) (dro)) 6 "expected f32, found i32")
+      ((br 0) 0 "") ((br 1) 0 range) ((append (blk (VOID)) (br 2) (fin)) 1 range) ((append (local-get "i") (brif 1)) 1 range) ((br -1) 0 range))))
+
+;; After an unconditional branch the code is still checked, but missing operands may have any type.
+(def- test-unreachable () -> bool
+  (let ((add (list (wd/WiOp 106))))
+    (bool-cases is
+      ((append (br 0) add (set "i")) 0 "")
+      ((append (br 0) add (set "f")) 2 "expected f32, found i32")
+      ((append (br 0) (local-get "f") add (dro)) 2 "expected i32, found f32")
+      ((append (br 0) (local-get "i") add (set "i")) 0 "")
+      ((append (br 0) (dro) (dro) (set "v")) 0 "")
+      ((append (br 0) (local-get "i")) 2 "the block leaves unused operands")
+      ;; A `select` of unknown operands can be used as any type, and a known operand decides it.
+      ((append (br 0) (sel) (set "f")) 0 "")
+      ((append (br 0) (sel) (sel) (set "v")) 0 "")
+      ((append (br 0) (local-get "fi") (sel) (set "f")) 0 "")
+      ((append (br 0) (local-get "fi") (sel) (set "d")) 4 "expected f64, found f32")
+      ((append (br 0) (sel) (local-get "di") (sel) (set "d")) 0 "")
+      ((append (br 0) (sel) (local-get "di") (sel) (set "l")) 5 "expected i64, found f64")
+      ((append (br 0) (local-get "f") (sel) (dro)) 2 "'select' needs two operands of one type and an i32")
+      ((append (br 0) (local-get "fdi") (sel) (dro)) 4 "'select' needs two operands of one type and an i32")
+      ;; `br_if` gives an unknown operand the type of its target.
+      ((append (blk 125) (local-get "f") (br 0) (brif 0) (set "f") (local-get "f") (fin) (dro)) 0 "")
+      ((append (blk 125) (local-get "f") (br 0) (brif 0) (set "i") (local-get "f") (fin) (dro)) 4 "expected i32, found f32")
+      ;; A block inside unreachable code starts with no unknown operands, and the code after it has them again.
+      ((append (br 0) (blk (VOID)) (dro) (fin)) 2 "expected any type, but the block has no operand left")
+      ((append (br 0) (blk (VOID)) (fin) (dro)) 0 "")
+      ((append (blk (VOID)) (br 0) (fin) (dro)) 3 "expected any type, but the block has no operand left")
+      ;; `else` is reachable again.
+      ((append (local-get "i") (iff (VOID)) (br 0) (els) (dro) (fin)) 4 "expected any type, but the block has no operand left")
+      ((append (blk 126) (br 1) (fin) (set "l")) 0 ""))))
+
+;; The function result, taken by the last `end`, by `return` and by a branch to the outermost block.
+(def- test-function-result () -> bool
+  (let* ((body (lambda ((res str) (xs (list wd/WInsn)) (want str)) -> bool
+                 (equal (errs-of res (append xs (fin))) (if (equal want "") nil (list (cat "f: type error at insn #" want))))))
+         (none "expected i64, but the block has no operand left"))
+    (bool-cases body
+      ("l" (local-get "l") "") ("l" (local-get "i") "1: block result: expected i64, found i32") ("l" nil (cat "0: block result: " none))
+      ("l" (append (local-get "l") (ret)) "") ("l" (append (local-get "fl") (ret)) "") ("l" (append (local-get "i") (ret)) "1: expected i64, found i32")
+      ("l" (ret) (cat "0: " none)) ("" (ret) "") ("" (append (local-get "i") (ret)) "")
+      ("l" (append (blk 125) (local-get "l") (ret) (fin) (dro) (local-get "l")) "")
+      ("l" (append (blk 125) (local-get "f") (ret) (fin) (dro) (local-get "l")) "2: expected i64, found f32")
+      ("l" (append (local-get "l") (br 0)) "") ("l" (append (local-get "f") (br 0)) "1: expected i64, found f32"))))
+
+;; True when the flow audit does not refuse the opcode of `ins`.
+(def- permitted ((p sc/Program) (wml wl/WasmMemLayout) (ins wd/WInsn)) -> bool
+  (let ((es (waf/flowres-errs (waf/audit-fn-flow "process" (vec ins (wd/WiEnd)) 2 0 p wml nil))))
+    (or (null es) (not (or (has (car es) "forbidden") (has (car es) "disallowed"))))))
+
+;; Each opcode `x..255` that the flow audit permits has a signature here, so a new one can't be added to only one of them.
+(def- permitted-have-signature ((p sc/Program) (wml wl/WasmMemLayout) (x i64)) -> bool
+  (let ((ok (lambda ((ins wd/WInsn)) -> bool (or (not (permitted p wml ins)) (not (is (list ins) 0 (no-sig)))))))
+    (or (fx> x 255)
+        (and (ok (wd/WiOp x)) (ok (wd/WiSimdOp x)) (ok (wd/WiSimdLane x 0)) (ok (wd/WiTruncSat x))
+             (permitted-have-signature p wml (fx+ x 1))))))
+
+;; `k` copies of `unit` before `acc`.
+(def- copies ((k i64) (unit (list wd/WInsn)) (acc (list wd/WInsn))) -> (list wd/WInsn)
+  (if (fx<= k 0) acc (copies (fx- k 1) unit (append unit acc))))
+
+;; The walk takes constant stack and linear time for long bodies, deep nesting, distant branches and tall operand stacks.
+;; wasm_oracle_test.aln also runs this file as Wasm32 without tail calls on a small stack.
+(def- test-long-bodies () -> bool
+  (let ((k 5000))
+    (bool-cases is
+      ((copies k (append (local-get "i") (set "i")) nil) 0 "")
+      ((copies k (append (local-get "vvi") (sel) (set "v")) nil) 0 "")
+      ((copies k (append (local-get "i") (iff 125) (local-get "f") (els) (local-get "f") (fin) (dro)) nil) 0 "")
+      ((append (copies k (local-get "f") nil) (copies k (dro) nil)) 0 "")
+      ((append (copies k (blk (VOID)) nil) (local-get "i") (brif k) (br k) (copies k (fin) nil)) 0 "")
+      ((append (copies k (blk (VOID)) nil) (br (fx+ k 1)) (copies k (fin) nil)) k "branch target depth out of range"))))
+
+;; Module `bin` with bit `bit` of the byte at `pos` changed.
+(def- flip ((bin str) (pos i64) (bit i64)) -> str
+  (cat (sub bin 0 pos) (bytes-of (list (fxxor (byte bin pos) (fxshl 1 bit)))) (sub bin (fx+ pos 1) (len bin))))
+
+;; Check every byte/bit pair against arithmetic, including clearing bits that were already set.
+(def- test-flips ((n i64)) -> bool
+  (if (fx= n 2048) t
+    (let* ((b (fxshr n 3)) (bit (fxand n 7)) (mask (fxshl 1 bit))
+           (want (if (fx= (fxand b mask) 0) (fx+ b mask) (fx- b mask))))
+      (and (equal (flip (bytes-of (list 170 b 85)) 1 bit) (bytes-of (list 170 want 85)))
+           (test-flips (fx+ n 1))))))
+
+;; True when all messages, of which there is at least one, are type errors.
+(def- only-type-errors ((es (list str))) -> bool
+  (and (not (null es)) (has (car es) ": type error at insn #") (or (null (cdr es)) (only-type-errors (cdr es)))))
+
+;; Number of one-bit changes, one at each of `pos`, `pos + step`, ..., that nothing but the type check refuses.
+(def- only-typed ((p sc/Program) (shared bool) (bin str) (pos i64) (step i64) (acc i64)) -> i64
+  (if (fx>= pos (len bin)) acc
+    (only-typed p shared bin (fx+ pos step) step
+      (if (only-type-errors (wa/audit-wasm p shared (flip bin pos (fxmod pos 8)))) (fx+ acc 1) acc))))
+
+;; The whole audit accepts emitted modules, and refuses many one-bit changes of them only by their operand types. Before the
+;; type check it accepted all of these, though no engine compiles them.
+(def- test-emitted ((p sc/Program) (shared bool) (at-least i64)) -> bool
+  (must-ok (ew/emit-wasm p shared) (lambda ((bin str)) -> bool
+    (and (null (wa/audit-wasm p shared bin)) (fx>= (only-typed p shared bin 8 5 0) at-least)))))
+
+;; Run every check; the result is the number of the first that fails.
+(def main () -> i64
+  (let* ((gm (must-lower (kw1/w1-gain-mix-graph nil))) (sv (must-lower (kw1/w2-svf16-graph nil))))
+    (first-fail
+      (list
+        (test-signatures)
+        (test-no-signature)
+        (test-select-drop)
+        (test-blocks)
+        (test-branches)
+        (test-unreachable)
+        (test-function-result)
+        (permitted-have-signature gm (wl/wasm-layout-of gm) 0)
+        (test-long-bodies)
+        (test-emitted gm nil 40)
+        (test-emitted gm t 35)
+        (test-emitted sv nil 45)
+        (test-flips 0))
+      1)))

@@ -1,0 +1,267 @@
+;;; audio_rt.wasm_audit_types -- Operand type check of decoded Wasm function bodies for audio_rt.wasm_audit.
+;;; Runs the validation algorithm of the WebAssembly specification (appendix "Validation Algorithm") over the value types
+;;; i32, i64, f32, f64 and v128: operand types and depth, locals, block, loop, `if` and branch results, `select`, memory
+;;; accesses and the function result, including the unknown operands of unreachable code.
+;;; audio_rt.wasm_audit_flow owns the opcode allowlist, lane indexes, alignment and addresses. An instruction without a
+;;; signature here is refused. The decoder drops the type of a typed `select`, so only its operands are compared.
+(module audio_rt.wasm_audit_types
+  (export audit-fn-types)
+
+  (import audio_rt.wasm_enc :as we)
+  (import audio_rt.wasm_dec :as wd)
+
+  ;; Operand types are the binary value types. An operand taken from unreachable code may have any type.
+  (def- T-ANY () -> i64 1)
+
+  ;; A signature packs the result type into bits 0..7 (0 for none) and the operand types, topmost first, into the bytes
+  ;; above it.
+  (def- NO-SIG () -> i64 -1)
+
+  ;; Signature of an instruction with operand types `args` (topmost in the low byte) and result `r`.
+  (def- sig ((args i64) (r i64)) -> i64 (fxor (fxshl args 8) r))
+
+  ;; One operand of type `a`.
+  (def- unary ((a i64) (r i64)) -> i64 (sig a r))
+
+  ;; An operand of type `a` below one of type `b`.
+  (def- binary ((a i64) (b i64) (r i64)) -> i64 (sig (fxor (fxshl a 8) b) r))
+
+  ;; Open block: `kind` 0=function, 1=block, 2=loop, 3=if, 4=else, its result type or `WT-VOID`, and the operands and
+  ;; reachability of the code around it.
+  (struct TFrm (kind i64) (bt i64) (outer-base (list i64)) (outer-dead bool))
+
+  ;; State after a control instruction: operands `stk`, of which the innermost block may not take those in `base`; whether
+  ;; the code is unreachable; the open blocks `frames[0 .. depth)`; and an error text that is empty on success.
+  (struct TSt (stk (list i64)) (base (list i64)) (dead bool) (frames (pvec TFrm)) (depth i64) (err str))
+
+  ;; Name of value type `ty` in a diagnostic.
+  (def- type-name ((ty i64)) -> str
+    (case ty (127 "i32") (126 "i64") (125 "f32") (124 "f64") (123 "v128") (else "any type")))
+
+  ;; Signatures of the scalar operators 69..196: comparisons, integer and float arithmetic, then conversions.
+  (def- core-sig ((op i64)) -> i64
+    (let ((i32 (we/WT-I32)) (i64t (we/WT-I64)) (f32 (we/WT-F32)) (f64t (we/WT-F64)))
+      (cond
+        ((fx< op 69) (NO-SIG))
+        ((fx< op 103)
+         (cond ((fx= op 69) (unary i32 i32)) ((fx< op 80) (binary i32 i32 i32)) ((fx= op 80) (unary i64t i32))
+               ((fx< op 91) (binary i64t i64t i32)) ((fx< op 97) (binary f32 f32 i32)) (t (binary f64t f64t i32))))
+        ((fx< op 139)
+         (cond ((fx< op 106) (unary i32 i32)) ((fx< op 121) (binary i32 i32 i32))
+               ((fx< op 124) (unary i64t i64t)) (t (binary i64t i64t i64t))))
+        ((fx< op 167)
+         (cond ((fx< op 146) (unary f32 f32)) ((fx< op 153) (binary f32 f32 f32))
+               ((fx< op 160) (unary f64t f64t)) (t (binary f64t f64t f64t))))
+        (t (conversion-sig op)))))
+
+  ;; Signatures of the conversions 167..191 and the sign extensions 192..196.
+  (def- conversion-sig ((op i64)) -> i64
+    (let ((i32 (we/WT-I32)) (i64t (we/WT-I64)) (f32 (we/WT-F32)) (f64t (we/WT-F64)))
+      (case op
+        (167 (unary i64t i32)) ((168 169 188) (unary f32 i32)) ((170 171) (unary f64t i32))
+        ((172 173) (unary i32 i64t)) ((174 175) (unary f32 i64t)) ((176 177 189) (unary f64t i64t))
+        ((178 179 190) (unary i32 f32)) ((180 181) (unary i64t f32)) (182 (unary f64t f32))
+        ((183 184) (unary i32 f64t)) ((185 186 191) (unary i64t f64t)) (187 (unary f32 f64t))
+        ((192 193) (unary i32 i32)) ((194 195 196) (unary i64t i64t))
+        (else (NO-SIG)))))
+
+  ;; Signatures of the SIMD128 operations without immediates that audio_rt.wasm_audit_flow permits, and of their neighbors
+  ;; with the same operands.
+  (def- simd-sig ((sub i64)) -> i64
+    (let ((v (we/WT-V128)))
+      (cond
+        ((fx< sub 16) (NO-SIG))
+        ((fx< sub 21) (unary (case sub (18 (we/WT-I64)) (19 (we/WT-F32)) (20 (we/WT-F64)) (else (we/WT-I32))) v))
+        ((fx= sub 82) (sig (fxor (fxshl v 16) (fxor (fxshl v 8) v)) v))
+        ((or (fx= sub 77) (fx= sub 224) (fx= sub 225) (fx= sub 227) (fx= sub 236) (fx= sub 237) (fx= sub 239)) (unary v v))
+        ((or (and (fx>= sub 35) (fx<= sub 81)) (and (fx>= sub 142) (fx<= sub 147)) (fx= sub 149) (fx= sub 174) (fx= sub 177) (fx= sub 181)
+             (and (fx>= sub 228) (fx<= sub 235)) (and (fx>= sub 240) (fx<= sub 247))) (binary v v v))
+        (t (NO-SIG)))))
+
+  ;; Signatures of `extract_lane` and `replace_lane` (21..34).
+  (def- lane-sig ((sub i64)) -> i64
+    (let ((v (we/WT-V128)) (i32 (we/WT-I32)))
+      (case sub
+        ((21 22 24 25 27) (unary v i32)) ((23 26 28) (binary v i32 v))
+        (29 (unary v (we/WT-I64))) (30 (binary v (we/WT-I64) v)) (31 (unary v (we/WT-F32))) (32 (binary v (we/WT-F32) v))
+        (33 (unary v (we/WT-F64))) (34 (binary v (we/WT-F64) v)) (else (NO-SIG)))))
+
+  ;; Type that scalar memory instruction `op` (40..62) loads or stores.
+  (def- mem-type ((op i64)) -> i64
+    (case op ((41 48 49 50 51 52 53 55 60 61 62) (we/WT-I64)) ((42 56) (we/WT-F32)) ((43 57) (we/WT-F64)) (else (we/WT-I32))))
+
+  ;; Signature of any instruction that `run-types` does not handle itself. Local types are in `lts`.
+  (def- insn-sig ((ins wd/WInsn) (lts (vec i64))) -> i64
+    (match ins
+      ((wd/WiOp op) (core-sig op))
+      ((wd/WiLocalSet k) (local-sig lts k nil))
+      ((wd/WiLocalTee k) (local-sig lts k t))
+      ((wd/WiSimdOp sub) (simd-sig sub))
+      ((wd/WiSimdLane sub _) (lane-sig sub))
+      ((wd/WiMemLoad op _ _ _) (unary (we/WT-I32) (mem-type op)))
+      ((wd/WiMemStore op _ _ _) (binary (we/WT-I32) (mem-type op) 0))
+      ((wd/WiSimdLoad _ _) (unary (we/WT-I32) (we/WT-V128)))
+      ((wd/WiSimdStore _ _) (binary (we/WT-I32) (we/WT-V128) 0))
+      ((wd/WiAtomicLoad _ _) (unary (we/WT-I32) (we/WT-I32)))
+      ((wd/WiAtomicStore _ _) (binary (we/WT-I32) (we/WT-I32) 0))
+      ((wd/WiF32Const _) (we/WT-F32))
+      ((wd/WiF64Const _) (we/WT-F64))
+      ((wd/WiI64Const _) (we/WT-I64))
+      ((wd/WiSimdConst) (we/WT-V128))
+      ((wd/WiDrop) (unary (T-ANY) 0))
+      ((wd/WiNop) 0)
+      ((wd/WiTruncSat sub)
+       (if (fx> sub 7) (NO-SIG)
+         (unary (if (fx= (fxand sub 2) 0) (we/WT-F32) (we/WT-F64)) (if (fx< sub 4) (we/WT-I32) (we/WT-I64)))))
+      (_ (NO-SIG))))
+
+  ;; Signature of a write to local `k`, which leaves the value on the stack if `keep`.
+  (def- local-sig ((lts (vec i64)) (k i64) (keep bool)) -> i64
+    (if (or (fx< k 0) (fx>= k (vec-len lts))) (NO-SIG)
+      (let ((ty (at lts k))) (unary ty (if keep ty 0)))))
+
+  ;; Top operand, or `T-ANY` when only unreachable code is left above `base`.
+  (def- top-type ((stk (list i64)) (base (list i64))) -> i64 (if (eq stk base) (T-ANY) (car stk)))
+
+  ;; Remove the top operand. Every push makes a new cell, so `stk` is `base` itself exactly when the block has none left.
+  (def- pop1 ((stk (list i64)) (base (list i64))) -> (list i64) (if (eq stk base) stk (cdr stk)))
+
+  ;; True when an operand of type `got` can be used as one of type `want`.
+  (def- fits ((got i64) (want i64)) -> bool (or (fx= got want) (fx= got (T-ANY)) (fx= want (T-ANY))))
+
+  ;; Take the operands `args` off the stack: the operands left, and whether all were there with the right types. Unreachable
+  ;; code (`dead`) supplies those that are missing.
+  (def- take-args ((stk (list i64)) (base (list i64)) (dead bool) (args i64)) -> (values (list i64) bool)
+    (cond ((fx= args 0) (values stk t))
+          ((eq stk base) (if dead (take-args stk base dead (fxshr args 8)) (values stk nil)))
+          ((fits (car stk) (fxand args 255)) (take-args (cdr stk) base dead (fxshr args 8)))
+          (t (values stk nil))))
+
+  ;; Leave result `r` on the stack, or nothing for 0.
+  (def- push-type ((r i64) (stk (list i64))) -> (list i64) (if (fx= r 0) stk (cons r stk)))
+
+  ;; Describe the first operand of `args` that is missing or has the wrong type, which `take-args` found.
+  (def- args-error ((stk (list i64)) (base (list i64)) (dead bool) (args i64)) -> str
+    (let ((want (fxand args 255)))
+      (cond ((fx= args 0) "")
+            ((and (eq stk base) (not dead)) (cat "expected " (type-name want) ", but the block has no operand left"))
+            ((fits (top-type stk base) want) (args-error (pop1 stk base) base dead (fxshr args 8)))
+            (t (cat "expected " (type-name want) ", found " (type-name (car stk)))))))
+
+  ;; Operands that a block type or function result `bt` stands for.
+  (def- bt-args ((bt i64)) -> i64 (if (fx= bt (we/WT-VOID)) 0 bt))
+
+  ;; Innermost open block.
+  (def- top-frame ((s TSt)) -> TFrm (pvec-ref (tst-frames s) (fx- (tst-depth s) 1)))
+
+  ;; Replace the error text.
+  (def- fail ((s TSt) (msg str)) -> TSt (tst-with-err s msg))
+
+  ;; Enter a block of kind `kind` with the operands `stk` below it.
+  (def- open-block ((s TSt) (kind i64) (bt i64) (stk (list i64))) -> TSt
+    (let ((d (tst-depth s)) (fs (tst-frames s)) (f (make-tfrm kind bt (tst-base s) (tst-dead s))))
+      (make-tst stk stk nil (if (fx< d (pvec-len fs)) (pvec-set fs d f) (pvec-push fs f)) (fx+ d 1) "")))
+
+  ;; Error of the innermost block's end: its result must be there, with no other operand.
+  (def- result-error ((s TSt) (bt i64)) -> str
+    (let ((stk (tst-stk s)) (base (tst-base s)) (dead (tst-dead s)) (args (bt-args bt)))
+      (bind ((left (list i64)) (ok bool)) (take-args stk base dead args)
+        (cond ((not ok) (cat "block result: " (args-error stk base dead args)))
+              ((eq left base) "")
+              (t "the block leaves unused operands")))))
+
+  ;; Close the innermost block and leave its result. An `if` without `else` can't have one.
+  (def- close-block ((s TSt)) -> TSt
+    (let* ((f (top-frame s)) (bt (tfrm-bt f)) (err (result-error s bt)))
+      (cond ((not (equal err "")) (fail s err))
+            ((and (fx= (tfrm-kind f) 3) (not (fx= bt (we/WT-VOID)))) (fail s "'if' with a result has no 'else'"))
+            (t (make-tst (push-type (bt-args bt) (tst-base s)) (tfrm-outer-base f) (tfrm-outer-dead f)
+                         (tst-frames s) (fx- (tst-depth s) 1) "")))))
+
+  ;; Close the first arm of an `if` and start the second one with the same operands.
+  (def- else-block ((s TSt)) -> TSt
+    (let* ((f (top-frame s)) (err (result-error s (tfrm-bt f))))
+      (cond ((not (fx= (tfrm-kind f) 3)) (fail s "'else' without 'if'"))
+            ((not (equal err "")) (fail s err))
+            (t (make-tst (tst-base s) (tst-base s) nil
+                         (pvec-set (tst-frames s) (fx- (tst-depth s) 1) (tfrm-with-kind f 4)) (tst-depth s) "")))))
+
+  ;; Leave for the block `d` levels out, taking its result. A branch to a loop goes to its start and takes nothing. The code
+  ;; after an unconditional branch is unreachable; `br_if` keeps the result.
+  (def- branch ((s TSt) (d i64) (cond-p bool)) -> TSt
+    (let ((i (fx- (fx- (tst-depth s) 1) d)))
+      (if (or (fx< d 0) (fx< i 0)) (fail s "branch target depth out of range")
+        (let* ((f (pvec-ref (tst-frames s) i)) (stk (tst-stk s)) (base (tst-base s)) (dead (tst-dead s))
+               (r (if (fx= (tfrm-kind f) 2) 0 (bt-args (tfrm-bt f))))
+               (args (if cond-p (fxor (fxshl r 8) (we/WT-I32)) r)))
+          (bind ((left (list i64)) (ok bool)) (take-args stk base dead args)
+            (cond ((not ok) (fail s (args-error stk base dead args)))
+                  (cond-p (tst-with-stk s (push-type r left)))
+                  (t (tst-with-dead (tst-with-stk s base) t))))))))
+
+  ;; Step over one control instruction.
+  (def- step-ctrl ((ins wd/WInsn) (s TSt)) -> TSt
+    (match ins
+      ((wd/WiBlock bt) (open-block s 1 bt (tst-stk s)))
+      ((wd/WiLoop bt) (open-block s 2 bt (tst-stk s)))
+      ((wd/WiIf bt)
+       (let ((stk (tst-stk s)) (base (tst-base s)) (dead (tst-dead s)))
+         (bind ((left (list i64)) (ok bool)) (take-args stk base dead (we/WT-I32))
+           (if ok (open-block s 3 bt left) (fail s (args-error stk base dead (we/WT-I32)))))))
+      ((wd/WiElse) (else-block s))
+      ((wd/WiEnd) (close-block s))
+      ((wd/WiBr d) (branch s d nil))
+      ((wd/WiBrIf d) (branch s d t))
+      ;; The caller passes only control instructions, so `return` is left: a branch out of the function.
+      (_ (branch s (fx- (tst-depth s) 1) nil))))
+
+  ;; Type of a `select` over the operands above `base` and the operands left below them, or -1 when its two values and its
+  ;; condition do not fit.
+  (def- take-select ((stk (list i64)) (base (list i64)) (dead bool)) -> (values i64 (list i64))
+    (bind ((s1 (list i64)) (ok1 bool)) (take-args stk base dead (we/WT-I32))
+      (bind ((left (list i64)) (ok2 bool)) (take-args s1 base dead (fxor (fxshl (T-ANY) 8) (T-ANY)))
+        (let ((a (top-type s1 base)) (b (top-type (pop1 s1 base) base)))
+          (values (cond ((not (and ok1 ok2 (fits a b))) -1) ((fx= a (T-ANY)) b) (t a)) left)))))
+
+  ;; Check `v[i..n)` and return the first error, or "". `stk`, `base` and `dead` are the current state; `s` holds the open
+  ;; blocks. Only a self call is a loop in Wasm32 without tail calls, so no helper calls this function back.
+  (def- run-types ((v (vec wd/WInsn)) (i i64) (n i64) (lts (vec i64))
+                   (stk (list i64)) (base (list i64)) (dead bool) (s TSt)) -> str
+    (if (fx>= i n) (at-insn i "the function body is not closed")
+      (let ((ins (at v i)))
+        (match ins
+          ;; The most frequent instructions come first and only push.
+          ((wd/WiLocalGet k)
+           (if (or (fx< k 0) (fx>= k (vec-len lts))) (at-insn i (no-sig-error))
+             (run-types v (fx+ i 1) n lts (cons (at lts k) stk) base dead s)))
+          ((wd/WiI32Const _ _) (run-types v (fx+ i 1) n lts (cons (we/WT-I32) stk) base dead s))
+          ((or (wd/WiEnd) (wd/WiBrIf _) (wd/WiIf _) (wd/WiBr _) (wd/WiBlock _) (wd/WiLoop _) (wd/WiElse) (wd/WiReturn))
+           (let ((s1 (step-ctrl ins (make-tst stk base dead (tst-frames s) (tst-depth s) ""))))
+             (cond ((not (equal (tst-err s1) "")) (at-insn i (tst-err s1)))
+                   ((fx> (tst-depth s1) 0) (run-types v (fx+ i 1) n lts (tst-stk s1) (tst-base s1) (tst-dead s1) s1))
+                   ((fx= (fx+ i 1) n) "")
+                   (t (at-insn (fx+ i 1) "instruction after the end of the function")))))
+          ((wd/WiSelect)
+           (bind ((ty i64) (left (list i64))) (take-select stk base dead)
+             (if (fx< ty 0) (at-insn i "'select' needs two operands of one type and an i32")
+               (run-types v (fx+ i 1) n lts (cons ty left) base dead s))))
+          (_
+           (let ((sg (insn-sig ins lts)))
+             (if (fx< sg 0) (at-insn i (no-sig-error))
+               (bind ((left (list i64)) (ok bool)) (take-args stk base dead (fxshr sg 8))
+                 (if ok (run-types v (fx+ i 1) n lts (push-type (fxand sg 255) left) base dead s)
+                   (at-insn i (args-error stk base dead (fxshr sg 8))))))))))))
+
+  ;; Error of an instruction that insn-sig does not know, or of a local index out of range.
+  (def- no-sig-error () -> str "instruction or local index without a type signature")
+
+  ;; Locate error `msg` at instruction `i`.
+  (def- at-insn ((i i64) (msg str)) -> str (cat "type error at insn #" (str i) ": " msg))
+
+  ;; Check the body `v` of entry `nm` with parameter types `params`, further locals `locals` and at most one result.
+  ;; Returns nil, or the first error, since the operands after it are not known.
+  (def audit-fn-types ((nm str) (v (vec wd/WInsn)) (params (list i64)) (locals (list i64)) (results (list i64))) -> (list str)
+    (let* ((s0 (make-tst nil nil nil (pvec-empty) 0 ""))
+           (err (run-types v 0 (vec-len v) (apply vec (append params locals)) nil nil nil
+                           (open-block s0 0 (if (null results) (we/WT-VOID) (car results)) nil))))
+      (if (equal err "") nil (list (cat nm ": " err))))))

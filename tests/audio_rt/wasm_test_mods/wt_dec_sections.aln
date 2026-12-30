@@ -108,6 +108,7 @@
            (results (lambda ((n i64)) -> str (we/wasm-sec 1 (cat (bytes-of (list 1 96 0 n)) (strbuf-to-str (push-copies! (strbuf-new 65) (bytes-of (list 127)) n))))))
            (locals (lambda ((leb (list i64))) -> str (sec 10 (append (list 1 6 1) (append leb (list 127 11))))))
            (pair-of (lambda ((lo i64)) -> str (sec 10 (list 2 6 1 176 234 1 127 11 6 1 lo 156 1 127 11))))
+           (with-params (cat (funcall i32s 1) (sec 3 (list 2 0 0))))
            (locals-msg "wasm_dec: local count exceeds 50000 engine ceiling"))
       (bool-cases req
         ((secs-ok (entries 1 (list 64) 64 (list 96 0 0))) "64 types")
@@ -130,6 +131,8 @@
         ((secs-say (funcall locals (list 209 134 3)) locals-msg) "50001 locals in one group")
         ((secs-ok (funcall pair-of 160)) "50000 locals in two bodies")
         ((secs-say (funcall pair-of 161) locals-msg) "50001 locals in two bodies")
+        ((secs-ok (cat with-params (funcall pair-of 158))) "49998 declared locals and two parameters")
+        ((secs-say (cat with-params (funcall pair-of 159)) locals-msg) "49999 declared locals and two parameters")
         ((secs-say (sec 10 (list 1 192 159 171 3)) "wasm_dec: code body exceeds section size") "a 7000000-byte body")
         ((secs-say (sec 10 (list 1 193 159 171 3)) "wasm_dec: code body exceeds 7000000-byte engine ceiling") "a 7000001-byte body")
         ((secs-ok (nop-code 500000)) "500000 instructions")

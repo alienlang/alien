@@ -1,5 +1,5 @@
 ;;; audio_rt.wasm_audit -- Decoded wasm32 object and control-flow audit (audio DSP design sections 5.6, 6.1, 6.5-6.6).
-;;; Checks fixed memory & disjoint data, exact entry roles, bounded locals/bodies and closed opcodes/sections.
+;;; Checks fixed memory & disjoint data, exact entry roles, bounded locals/bodies, operand types and closed opcodes/sections.
 ;;; Flow checks cover address provenance, per-entry access, shared header atomics, unconditional releases and loop exit;
 ;;; div/rem guards must dominate use. Per-site IR tagging, release operands and event_stage/cons order are outside this audit.
 (module audio_rt.wasm_audit
@@ -13,6 +13,7 @@
   (import audio_rt.wasm_layout :as wl)
   (import audio_rt.wasm_dec :as wd)
   (import audio_rt.wasm_audit_flow :as waf)
+  (import audio_rt.wasm_audit_types :as wat)
 
   ;; Exact expected 21 function export specifications `(name . (params . results))`.
   (def- expected-fn-exports () -> (list (pair str (pair (list i64) (list i64))))
@@ -290,7 +291,7 @@
            "wasm_audit: process must check header, read prod, and publish cons and pos"))
         (t nil))))
 
-  ;; Audit all 21 exported functions (flow/access/allowlist/CFG, division guards, and exact entry binding).
+  ;; Audit all 21 exported functions (flow/access/allowlist/CFG, operand types, division guards, and exact entry binding).
   (def- audit-all-fns ((m wd/DecMod) (es (list (pair str (pair (list i64) (list i64)))))
                        (p sc/Program) (wml wl/WasmMemLayout) (shared bool)
                        (facts (pair (list waf/AVal) (list (pair i64 i64))))) -> (list str)
@@ -309,10 +310,12 @@
             (append
               (waf/flowres-errs fr)
               (append
-                (audit-div-guards nm v 0 n nil)
+                (wat/audit-fn-types nm v (car sig) (wd/decfunc-locals df) (cdr sig))
                 (append
-                  (audit-entry-role nm df fr p wml)
-                  (audit-all-fns m (cdr es) p wml shared facts)))))))))
+                  (audit-div-guards nm v 0 n nil)
+                  (append
+                    (audit-entry-role nm df fr p wml)
+                    (audit-all-fns m (cdr es) p wml shared facts))))))))))
 
   ;; Run the decoded section 6.5 and structural/access section 6.6 audit on raw `wasm32` binary `bytes`.
   ;; Returns an empty list on pass, or a non-empty list of concrete violation diagnostics.

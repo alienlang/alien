@@ -1,11 +1,11 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/win64_parity/win64_audio_rt_parity_test.aln -- the audio real-time core
 ;;; prints the same bytes on Linux and Windows x64
-;;; The programs in fixtures/win64_audio_rt_parity cover 18 of the 118 modules under lib/audio_rt/
+;;; The programs in fixtures/win64_audio_rt_parity cover 18 of the 119 modules under lib/audio_rt/
 ;;; (641 exported symbols, 771 definitions across the 18: bounds, check, eval, f32_exact,
 ;;; gain_kernel, graph, guards, internal_helpers, ir, kernels_w1, kernels_w2, layout, lower,
-;;; midi_ump, pack_common, sched, voice_alloc, xfade; 100 modules left out: all 9 a64_mods,
-;;; all 11 x64_mods, all 23 emit_mods, all 13 opus_mods, all 23 nodes_mods, plus top-level
+;;; midi_ump, pack_common, sched, voice_alloc, xfade; 101 modules left out: all 9 a64_mods,
+;;; all 11 x64_mods, all 23 emit_mods, all 13 opus_mods, all 23 nodes_mods, the wasm_mods module, plus top-level
 ;;; adsp_native_leaf_s, celt_common, cert, cert_emit, fft_common, hrtf_synth, kernels_w4,
 ;;; kernels_w5, manifest, obj_common, obj_elf, obj_macho, opt_licm, os_media_bridge,
 ;;; regalloc_common, wasm_audit, wasm_audit_flow, wasm_dec, wasm_enc, wasm_layout and work,
