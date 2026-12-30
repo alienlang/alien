@@ -306,7 +306,7 @@
            (let ((ns (xae-eqt-add seen item)))
              (if (pairp item)
                (xae-has-nan-loop (cons (car item) (cons (cdr item) rem)) ns)
-               (xae-has-nan-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns)))))
+               (xae-has-nan-loop (xasc-vec-onto item (fx- (len item) 1) rem) ns)))))
         (t (xae-has-nan-loop rem seen))))))
 
 ;; Tests whether any f64 payload field (indices 1..n-1) of a raw-f64 struct inner vector is IEEE NaN.
@@ -1178,7 +1178,7 @@
                        (s2 (xae-push-map-work base (map-keys base) s1)))
                   (xae-val-has-raw-loop s2 ns)))
                ((pairp item) (xae-val-has-raw-loop (cons (car item) (cons (cdr item) rem)) ns))
-               ((vecp item) (xae-val-has-raw-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
+               ((vecp item) (xae-val-has-raw-loop (xasc-vec-onto item (fx- (len item) 1) rem) ns))
                (t (xae-val-has-raw-loop (xae-push-map-work item (map-keys item) rem) ns))))))
         (t (xae-val-has-raw-loop rem seen))))))
 
