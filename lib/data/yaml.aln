@@ -581,8 +581,8 @@
                                        (3 (str iv)) (else (codec/format-yaml-f64 fv))) (cond ((not (fx= k 0)) -3) ((and (fx= b0 60) (fx= (fx- te p) 2) (fx= (byte s (fx+ p 1)) 60)) -2) (t -1)) kc)))))))))))
   ;; Invariant configuration and singleton scalars for bounded-depth fast parsing (keeps hot loop arguments in GPRs).
   (struct YFastCfg (src str) (n i64) (max-d i64) (max-n i64) (max-e i64) (max-b i64) (max-a i64) (ynull YVal) (ytrue YVal) (yfalse YVal) (ctx Ctx))
-  ;; Compact 5-field first-write-wins cache: kc(120 keys, error text, and up to 64 bytes that count resumes), sv(129 / 178), tv(1 / 304), aent, sh(3 shapes).
-  (struct KCache (kc (vec str)) (sv (vec str)) (tv (vec YVal)) (aent (? AnchorEntry)) (sh (vec (? codec/YShape))))
+  ;; Compact 5-field first-write-wins cache: kc(120 keys, error text, resume count), sv(129 / 178), tv(1 / 304), aent(name . entry), sh(3 shapes).
+  (struct KCache (kc (vec str)) (sv (vec str)) (tv (vec YVal)) (aent (? (pair str AnchorEntry))) (sh (vec (? codec/YShape))))
   ;; Invariant bundle for fast-shape-map-loop (keeps loop args compact in GPRs).
   (struct ShapeRun (s str) (max-d i64) (cfg YFastCfg) (pv (vec str)) (kv (vec str)) (anc Anc) (ch KCache) (free i64))
   ;; Cached single-line mapping entry: packed (lo|(cl<<28)) into src (zero sub alloc!), immutable (key . val) pair, packed dp|(height<<48).
@@ -596,7 +596,7 @@
   ;; Creates empty caches. Storing an entry copies its vector, which only long inputs earn back: below 4 KiB no value or key is cached,
   ;; because every key slot starts out taken by text no name can equal and values share nothing.
   (def- new-kcache ((n i64) (yn YVal)) -> KCache
-    (let ((big? (fx>= n 4096)) ((kc (!vec str)) (vec-make 122 (if (fx>= n 4096) "" "<<"))))
+    (let* ((big? (fx>= n 4096)) ((kc (!vec str)) (vec-make 122 (if big? "" "<<"))))
       (make-kcache (put (put kc 120 "") 121 "") (vec-make (if big? 178 129) "") (vec-make (if big? 304 1) yn) nil (vec-make 3 nil))))
   ;; Returns the caches to keep once anc has become anc1. A new anchor drops them all, because a cached value may hold an alias.
   (def- ch-after ((cfg YFastCfg) (ch KCache) (anc Anc) (anc1 Anc)) -> KCache
@@ -864,10 +864,10 @@
                (values (cons kstr cv) (fx+ p2 1) (fxor rn1 (fxor (fxshl rn1 12) (fxor (fxshl eb1 24) (fxshl (if (fx= b1 123) 32 0) 48)))) (fx= b1 123))
                (values nil -1 0 nil)))))
         ((fx= b1 42)
-         (let* ((ent (kcache-aent ch)) (man (vec-ref (kcache-sv ch) 128)) (st (fx+ p1 1)))
-           (if (and (not (null ent)) (stringp man) (fx= (len (lex/panc-active anc)) 0)
-                    (let ((ml (string-length man))) (and (fx> ml 0) (fx< (fx+ st ml) n) (fx= (byte s (fx+ st ml)) 10) (codec/slice-eq-fast? s st (fx+ st ml) man ml))))
-             (let ((ml (string-length man)) (asz (anchorentry-size ent)) (ah (anchorentry-height ent)) (anb (fx+ kb (anchorentry-bytes ent))))
+         (let* ((ae (kcache-aent ch)) (st (fx+ p1 1)))
+           (if (and (not (null ae)) (fx= (len (lex/panc-active anc)) 0)
+                    (let* ((man (car ae)) (ml (string-length man))) (and (fx< (fx+ st ml) n) (fx= (byte s (fx+ st ml)) 10) (codec/slice-eq-fast? s st (fx+ st ml) man ml))))
+             (let* ((ent (cdr ae)) (ml (string-length (car ae))) (asz (anchorentry-size ent)) (ah (anchorentry-height ent)) (anb (fx+ kb (anchorentry-bytes ent))))
                (if (or (fx> asz 40) (fx> anb 1024) (fx> (fx+ depth ah) (yfastcfg-max-d cfg))) (values nil -1 0 nil)
                  (values (cons kstr (anchorentry-val ent)) (fx+ (fx+ p1 ml) 2) (fxor (fxshl asz 12) (fxor (fxshl anb 24) (fxshl ah 48))) (fx<= ah 31))))
              (values nil -2 0 nil))))
@@ -1087,23 +1087,22 @@
               (if (or (fx> (fx+ d (fxshr dp 21)) (yfastcfg-max-d cfg)) (over-budget? cfg rn1 en1 eb1)) (values (reverse acc) ls rn en eb)
                 (fast-shape-seq run lc sh d (fx+ ls (len (at sv (fx+ 129 bh)))) rn1 en1 eb1 mru (cons (at tv (fx+ 144 bh)) acc))))))
         (values (reverse acc) ls rn en eb))))
-  ;; Resolves one `*alias` checking 1-slot MRU BEFORE scanning anchor bytes (single shared cap check -> compact Wasm32).
-  ;; An alias charges expanded nodes but no parsed node.
+  ;; Resolves one `*alias` checking 1-slot MRU (pair str AnchorEntry, zero sv copy on miss); charges expanded nodes only.
   (def- fast-alias-lookup ((cfg YFastCfg) (depth i64) (p1 i64) (eb0 i64) (rn i64) (en i64)
                            (anc Anc) (ch KCache)) -> (values (? YVal) i64 i64 i64 i64 KCache)
-    (let* ((s (yfastcfg-src cfg)) (n (yfastcfg-n cfg)) (st (fx+ p1 1))
-           (man (at (kcache-sv ch) 128)) (ment (kcache-aent ch))
-           (ml (if (stringp man) (len man) 0)))
+    (let* ((s (yfastcfg-src cfg)) (n (yfastcfg-n cfg)) (st (fx+ p1 1)) (act (lex/panc-active anc))
+           (mru (kcache-aent ch)) (no-act? (fx= (len act) 0)))
       (bind (ent nxt ch1)
-        (if (and (not (null ment)) (fx> ml 0) (fx< (fx+ st ml) n) (fx= (byte s (fx+ st ml)) 10)
-                 (fx= (len (lex/panc-active anc)) 0) (codec/slice-eq-fast? s st (fx+ st ml) man ml))
-          (values ment (fx+ (fx+ st ml) 1) ch)
+        (if (and (not (null mru)) no-act?
+                 (let* ((man (car mru)) (ml (string-length man)))
+                   (and (fx< (fx+ st ml) n) (fx= (byte s (fx+ st ml)) 10) (codec/slice-eq-fast? s st (fx+ st ml) man ml))))
+          (values (cdr mru) (fx+ (fx+ st (string-length (car mru))) 1) ch)
           (let* ((ae (lex/scan-anchor-end s st n)) (nx (if (fx> ae st) (codec/fast-tail-ok? s ae n) -1)))
             (if (fx< nx 0) (values nil -1 ch)
               (let ((aname (sub s st ae)) (defs (lex/panc-anchors anc)))
-                (if (or (and (has (lex/panc-active anc) aname) (fx> (get (lex/panc-active anc) aname) 0)) (not (has defs aname))) (values nil -1 ch)
+                (if (or (and (not no-act?) (has act aname) (fx> (get act aname) 0)) (not (has defs aname))) (values nil -1 ch)
                   (let ((e (get defs aname)))
-                    (values e nx (make-kcache (kcache-kc ch) (put (kcache-sv ch) 128 aname) (kcache-tv ch) e (kcache-sh ch)))))))))
+                    (values e nx (make-kcache (kcache-kc ch) (kcache-sv ch) (kcache-tv ch) (cons aname e) (kcache-sh ch)))))))))
         (if (or (null ent) (fx< nxt 0)) (values nil -1 rn en eb0 ch1)
           (let ((asz (anchorentry-size ent)) (ah (anchorentry-height ent)) (anb (anchorentry-bytes ent)))
             (if (or (fx> asz (fx- (yfastcfg-max-e cfg) en)) (fx> anb (fx- (yfastcfg-max-b cfg) eb0)) (fx> (fx+ depth ah) (yfastcfg-max-d cfg)))
@@ -1329,7 +1328,7 @@
                                          (fast-block-map-loop cfg mi (fx+ depth 1) cls rn1 en1 eb1 anc1 ch2 (list (cons kstr v)) (if (fx= sl -2) 1073741825 1) (vec-make 1 nil) (map)))))
                                   (if (null mv) (resume-block cfg nil acc seq-indent depth ls rn en eb anc ch3)
                                     (let* ((sh3 (kcache-sh ch3)) (slot (if (fx<= depth 2) 0 1))
-                                           (sh4 (if (and (fx>= cnt0 0) (fx= mi (fx+ seq-indent 2)) (null (at sh3 slot)) (fx<= (fx- rn2 rn) 160))
+                                           (sh4 (if (and (fx>= cnt0 0) (fx< cnt0 8) (fx= mi (fx+ seq-indent 2)) (null (at sh3 slot)) (fx<= (fx- rn2 rn) 160))
                                                   (match mv
                                                     ((YMap kvs)
                                                      (bind (pv kv sl cm) (codec/extract-shape-pfx s ls0 mls mi seq-indent (codec/map-keys-fwd kvs nil))
@@ -1445,10 +1444,6 @@
                    ((and had-tab? (codec/tab-coll-at? s p1 n))
                     (values (TFail "yaml: tab character not allowed in block collection indentation") st frames))
                    (t (values (TBlockNode p1 ls seq-indent nil nil depth) st (cons fr frames))))))))))))
-  ;; Parses block node properties, continuing onto following more-indented lines that hold only further properties.
-  (def- parse-block-props-ml ((ctx Ctx) (p i64) (ls i64) (anchor str) (tag str) (had bool) (parent-indent i64)) -> (values str str str bool i64 i64)
-    (codec/parse-block-props-ml-raw (lex/pctx-src ctx) (lex/pctx-len ctx) (lex/pctx-no-cr ctx) (lex/pctx-tag-handles ctx)
-                                    p ls anchor tag had parent-indent))
   ;; Resolves a block-context alias at (p, ls) and verifies trailing line-end syntax.
   (def- parse-block-alias ((ctx Ctx) (st YSt) (p i64) (ls i64) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
     (bind (val aerr sz h nb st2) (parse-alias ctx (st-move st p ls) p depth)
@@ -1521,7 +1516,7 @@
             ((and (not (fx= b0 38)) (not (fx= b0 33)) (not (fx= b0 42))) (step-block-body ctx st p ls parent-indent same-line-map-forbidden? "" depth frames))
             ((and (not same-line-map-forbidden?) (lex/line-has-block-map-colon? s p n)) (start-block-map ctx st p ls col depth frames))
             ((fx= b0 42) (bind (v err sz h nb st1) (parse-block-alias ctx st p ls depth) (leaf-task v err sz h nb st1 frames)))
-            (t (bind (perr anchor tag had-props p1 ls1) (parse-block-props-ml ctx p ls "" "" nil parent-indent)
+            (t (bind (perr anchor tag had-props p1 ls1) (codec/parse-block-props-ml-raw s n (lex/pctx-no-cr ctx) (lex/pctx-tag-handles ctx) p ls "" "" nil parent-indent)
                  (cond
                    ((fx> (len perr) 0) (values (TFail perr) st frames))
                    ((and (fx< p1 n) (fx= (byte s p1) 42))
