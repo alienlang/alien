@@ -1,0 +1,1521 @@
+;;; tests/ml/rt_aln/simd_v256/test_simd_v256_geom3d.aln -- accuracy, safety, dispatch and speed of
+;;; ext/ml/rt_aln/cpu/simd/v256/simd_v256_geom3d.als. run_ml_tests.aln rt_aln discovers this suite.
+;;;
+;;; Standalone: build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file <this> --link-exe <exe>
+;;;   --link-lib dl --link-lib pthread --link-lib m, then run it from the repository root.
+;;;
+;;; The kernels are built at -O1, -O2 and -Os. Each build is loaded twice, once following the environment
+;;; and once forced to the scalar arm, and both must pass:
+;;;   - Every length from 0 to 33 and a few longer ones against f64 references, with the error bounds that
+;;;     the kernel header states. Each operand touches an inaccessible page at its start in one pass and at
+;;;     its end in the other. Inputs and frame are read-only during the call.
+;;;   - Out-of-range, cancelling, parallel, grazing, tiny and huge values in every lane.
+;;;   - Every malformed argument for full and empty calls, and overlaps of exactly one word in both orders.
+;;;     A refused call writes nothing.
+;;;   - NaN and infinity give the same bits on both arms, and finite input never traps under live FP traps.
+;;;   - Marked copies of the kernels count the vector blocks that ran, and forked children show that an
+;;;     access one word past an operand hits the exact guard page.
+;;; Planted faults must each change the object code and fail these checks, and a comment-only change must
+;;; do neither.
+;;;
+;;; ALIEN_NO_AVX2 with any non-empty value forces the scalar arm. ALIEN_V256_ZERO_PROBE=1 acts like a host
+;;; without AVX2. ALIEN_V256_GEOM3D_BENCH=1 adds the benchmark. Valgrind is detected from /proc/self/maps
+;;; and skips what it cannot run: FP flags, forked faults and planted faults.
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((handle c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-feclearexcept "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-alarm "alarm" ((secs u32)) -> u32)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+
+;; One loaded arm. marks is 0 unless the library is a marked copy, wide says whether AVX2 must run.
+(struct Api (lib i64) (cdist i64) (transform i64) (quat i64) (ray i64) (marks i64) (wide bool) (vg bool))
+;; Elements of a guarded buffer, and the mapping that holds it.
+(struct Buf (p i64) (n i64) (base i64) (size i64))
+;; One call: kernel 0 cdist (mode is m), 1 transform, 2 quaternion, 3 ray. The frame holds live pointers.
+(struct Call (kind i64) (n i64) (mode i64) (outs i64) (frame Buf) (bufs (list Buf)))
+;; One element to overwrite. Index -1 stands for the lane under test.
+(struct Poke (slot i64) (idx i64) (v f64))
+;; A named set of pokes, and the vector blocks that a 32-element call then runs out of 4.
+(struct Special (name str) (pokes (list Poke)) (blocks i64))
+;; A planted fault: scope "wide" needs AVX2, "any" runs on the scalar arm. old is replaced inside leaf.
+(struct Fault (name str) (scope str) (leaf str) (old str) (new str))
+
+;; Kernel source under test, relative to the repository root.
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/v256/simd_v256_geom3d.als")
+
+;; Fail a check. Planted faults count as caught only through this marker or a guard page hit.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "[CHECK-FAIL] " what))))
+
+;; Fail the suite for a reason that says nothing about the kernels.
+(def- setup! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "[SETUP-FAIL] " what))))
+
+;; Print one line.
+(def- say! ((m str)) -> i64 !io (progn (print m) 0))
+
+;; Run a command and show its output if it fails.
+(def- run! ((argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (setup! (fx= (at r 0) 0) (cat (string-join argv " ") "\n" (at r 1) (at r 2)))))
+
+;; True under a real Valgrind, whose tool images are mapped from a valgrind directory.
+(def- valgrind-maps? ((maps str)) -> bool
+  (and (s/contains maps "/valgrind/")
+       (or (s/contains maps "/vgpreload_core-") (s/contains maps "/vgpreload_memcheck-"))))
+
+;; Linux only: a missing file means no Valgrind.
+(def- under-valgrind? () -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/maps")))))
+    (and (eq (at r 0) 'ok) (stringp (at r 1)) (valgrind-maps? (at r 1)))))
+
+;; Larger of two integers.
+(def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; ---- Guarded memory ----
+
+;; True for a failed mmap.
+(def- unmapped? ((p int)) -> bool (or (= p 0) (= p -1) (= p 18446744073709551615)))
+
+;; Map n f32 elements between two PROT_NONE pages, touching the end guard or the start guard.
+(def- buf-new ((n i64) (at-end bool)) -> Buf !ffi
+  (let* ((page (c-sysconf 30)) (body (fx* page (imax 1 (fx/ (fx+ (fx* 4 n) (fx- page 1)) page))))
+         (size (fx+ body (fx* 2 page))) (base (c-mmap 0 size 0 34 -1 0)))
+    (setup! (and (fx> page 0) (not (unmapped? base))) "mmap")
+    (setup! (fx= (c-mprotect (fx+ base page) body 3) 0) "mprotect")
+    (make-buf (fx+ (fx+ base page) (if at-end (fx- body (fx* 4 n)) 0)) n base size)))
+
+;; Unmap a buffer and its guards.
+(def- buf-free! ((b Buf)) -> i64 !ffi
+  (setup! (fx= (c-munmap (buf-base b) (buf-size b)) 0) "munmap"))
+
+;; Make the pages between the guards read-only (1) or writable (3).
+(def- buf-protect! ((b Buf) (prot i64)) -> i64 !ffi
+  (let ((page (c-sysconf 30)))
+    (setup! (fx= (c-mprotect (fx+ (buf-base b) page) (fx- (buf-size b) (fx* 2 page)) prot) 0) "mprotect")))
+
+;; Pointer in one frame slot.
+(def- slot-ptr ((x Call) (slot i64)) -> i64 !ffi (ffi-read-i64-fx (buf-p (call-frame x)) (fx* slot 16)))
+;; Read element i of a slot.
+(def- at! ((x Call) (slot i64) (i i64)) -> f64 !ffi (ffi-read-f32 (slot-ptr x slot) (fx* i 4)))
+;; Read the bits of element i of a slot.
+(def- bits! ((x Call) (slot i64) (i i64)) -> i64 !ffi (ffi-read-u32 (slot-ptr x slot) (fx* i 4)))
+;; Set word 0 (pointer) or word 1 (length) of a slot.
+(def- word! ((x Call) (slot i64) (word i64) (v int)) -> i64 !ffi
+  (progn (ffi-write-i64 (buf-p (call-frame x)) (fx+ (fx* slot 16) (fx* word 8)) v) 0))
+
+;; Declared slot lengths. cdist has m = mode targets, a ray call broadcasts one side.
+(def- lengths ((kind i64) (n i64) (mode i64)) -> (list i64)
+  (cond
+    ((fx= kind 0) (list (fx* n mode) n n n mode mode mode))
+    ((fx= kind 1) (list n n n n n n 16))
+    ((fx= kind 2) (list n n n n n n n n n n))
+    (t (let ((r (if (fx= mode 0) n 1)) (b (if (fx= mode 0) 1 n)))
+         (list n r r r r r r b b b b b b)))))
+
+;; Reproducible value in [0, 1) for one element.
+(def- unit ((slot i64) (i i64)) -> f64
+  (let* ((a (fxand (fx+ (fx* (fx+ i 1) 2654435761) (fx* (fx+ slot 3) 40503077)) 2147483647))
+         (b (fxand (fx* (fxxor a (fxshr a 15)) 69069) 2147483647)))
+    (f64/ (f64 (fxxor b (fxshr b 13))) 2147483648.0)))
+
+;; Ordinary input. Weights stay positive, boxes straddle the origin and some directions are zero.
+(def- ordinary ((kind i64) (slot i64) (i i64)) -> f64
+  (let ((u (unit slot i)))
+    (cond
+      ((fx= kind 0) (f64- (f64* 8.0 u) 4.0))
+      ((fx= kind 1)
+       (cond ((fx< slot 6) (f64- (f64* 8.0 u) 4.0)) ((fx< i 12) (f64- (f64* 2.0 u) 1.0))
+             ((fx< i 15) (f64* 0.125 u)) (t (f64+ 4.0 u))))
+      ((fx= kind 2) (if (fx< slot 6) (f64- (f64* 8.0 u) 4.0) (f64- (f64* 2.0 u) 1.0)))
+      ((fx< slot 4) (f64- (f64* 8.0 u) 4.0))
+      ((fx< slot 7) (if (fx= (fxmod (fx+ i slot) 7) 0) 0.0 (f64- (f64* 2.0 u) 1.0)))
+      ((fx< slot 10) (f64- (f64* 2.0 u) 3.0))
+      (t (f64+ 1.0 (f64* 2.0 u))))))
+
+;; Fill one buffer from index i.
+(def- fill! ((p i64) (n i64) (kind i64) (slot i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-f32 p (fx* i 4) (ordinary kind slot i)) (fill! p n kind slot (fx+ i 1)))))
+
+;; Allocate, fill and describe the remaining slots.
+(def- slots! ((frame i64) (kind i64) (ns (list i64)) (slot i64) (at-end bool)) -> (list Buf) !ffi
+  (if (null ns) nil
+    (let ((b (buf-new (car ns) at-end)))
+      (ffi-write-i64 frame (fx* slot 16) (buf-p b))
+      (ffi-write-i64 frame (fx+ (fx* slot 16) 8) (car ns))
+      (fill! (buf-p b) (car ns) kind slot 0)
+      (cons b (slots! frame kind (cdr ns) (fx+ slot 1) at-end)))))
+
+;; Build a complete call with ordinary input.
+(def- call-new ((kind i64) (n i64) (mode i64) (at-end bool)) -> Call !ffi
+  (let* ((ns (lengths kind n mode)) (frame (buf-new (fx* 4 (length ns)) at-end)))
+    (make-call kind n mode (if (or (fx= kind 1) (fx= kind 2)) 3 1) frame
+               (slots! (buf-p frame) kind ns 0 at-end))))
+
+;; Free a list of buffers.
+(def- bufs-free! ((bs (list Buf))) -> i64 !ffi
+  (if (null bs) 0 (progn (buf-free! (car bs)) (bufs-free! (cdr bs)))))
+
+;; Free everything a call owns.
+(def- call-free! ((x Call)) -> i64 !ffi (bufs-free! (cons (call-frame x) (call-bufs x))))
+
+;; Protect the frame and every input. Outputs come first and stay writable.
+(def- protect! ((bs (list Buf)) (skip i64) (prot i64)) -> i64 !ffi
+  (cond ((null bs) 0) ((fx> skip 0) (protect! (cdr bs) (fx- skip 1) prot))
+        (t (buf-protect! (car bs) prot) (protect! (cdr bs) 0 prot))))
+
+;; Fill the outputs with NaN bits, so that a missing store cannot pass.
+(def- poison! ((bs (list Buf)) (outs i64)) -> i64 !ffi
+  (if (or (null bs) (fx= outs 0)) 0
+    (progn (ffi-memset (buf-p (car bs)) 255 (fx* 4 (buf-n (car bs)))) (poison! (cdr bs) (fx- outs 1)))))
+
+;; ---- Calling the kernels ----
+
+;; Call one kernel with explicit arguments.
+(def- invoke ((a Api) (kind i64) (n int) (mode i64) (frame i64) (bytes i64)) -> i64 !ffi
+  (if (fx= kind 2)
+    (call-c-fn (c-fn (i64 c-ptr i64) -> i64) (api-quat a) n frame bytes)
+    (call-c-fn (c-fn (i64 i64 c-ptr i64) -> i64)
+      (cond ((fx= kind 0) (api-cdist a)) ((fx= kind 1) (api-transform a)) (t (api-ray a)))
+      n mode frame bytes)))
+
+;; Call with the frame's exact size.
+(def- invoke-call ((a Api) (x Call)) -> i64 !ffi
+  (invoke a (call-kind x) (call-n x) (call-mode x) (buf-p (call-frame x)) (fx* 4 (buf-n (call-frame x)))))
+
+;; Vector blocks per kernel since the last call, 16 bits each, or 0 for an unmarked library.
+(def- take-marks! ((a Api)) -> i64 !ffi
+  (if (fx= (api-marks a) 0) 0 (call-c-fn (c-fn () -> i64) (api-marks a))))
+
+;; Blocks that ordinary input must run: ceil(length / 8) from length 8 on, for each cdist row.
+(def- full-blocks ((x Call)) -> i64
+  (let* ((c0 (fx= (call-kind x) 0)) (axis (if c0 (call-mode x) (call-n x))))
+    (if (fx< axis 8) 0 (fx* (if c0 (call-n x) 1) (fx/ (fx+ axis 7) 8)))))
+
+;; ---- References ----
+
+;; Magnitude of x.
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Larger of two values.
+(def- f64-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+;; Smaller of two values.
+(def- f64-min ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+;; Largest finite f32.
+(def- flt-max () -> f64 3.4028234663852886e38)
+
+;; Distance from source i to target j.
+(def- cdist-ref ((x Call) (i i64) (j i64)) -> f64 !ffi
+  (let ((dx (f64- (at! x 1 i) (at! x 4 j))) (dy (f64- (at! x 2 i) (at! x 5 j)))
+        (dz (f64- (at! x 3 i) (at! x 6 j))))
+    (f64sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)))))
+
+;; Row r of the matrix times point i.
+(def- row-ref ((x Call) (i i64) (r i64)) -> f64 !ffi
+  (let ((b (fx* r 4)))
+    (f64+ (f64+ (f64* (at! x 6 b) (at! x 3 i)) (f64* (at! x 6 (fx+ b 1)) (at! x 4 i)))
+          (f64+ (f64* (at! x 6 (fx+ b 2)) (at! x 5 i)) (at! x 6 (fx+ b 3))))))
+
+;; Largest term magnitude of that row.
+(def- row-top ((x Call) (i i64) (r i64)) -> f64 !ffi
+  (let ((b (fx* r 4)))
+    (f64-max (f64-max (f64-abs (f64* (at! x 6 b) (at! x 3 i))) (f64-abs (f64* (at! x 6 (fx+ b 1)) (at! x 4 i))))
+             (f64-max (f64-abs (f64* (at! x 6 (fx+ b 2)) (at! x 5 i))) (f64-abs (at! x 6 (fx+ b 3)))))))
+
+;; Component r of point i rotated by the 3x3 matrix of its normalized quaternion.
+(def- quat-ref ((x Call) (i i64) (r i64)) -> f64 !ffi
+  (let* ((qa (at! x 6 i)) (qb (at! x 7 i)) (qc (at! x 8 i)) (qd (at! x 9 i))
+         (sq (f64+ (f64+ (f64* qa qa) (f64* qb qb)) (f64+ (f64* qc qc) (f64* qd qd))))
+         (t2 (if (f64= sq 0.0) 0.0 (f64/ 2.0 sq)))
+         (two (lambda ((p f64) (q f64)) -> f64 (f64* (f64* t2 p) q)))
+         (vx (at! x 3 i)) (vy (at! x 4 i)) (vz (at! x 5 i)))
+    (cond
+      ((fx= r 0) (f64+ (f64+ (f64* (f64- 1.0 (f64+ (two qb qb) (two qc qc))) vx)
+                             (f64* (f64- (two qa qb) (two qc qd)) vy)) (f64* (f64+ (two qa qc) (two qb qd)) vz)))
+      ((fx= r 1) (f64+ (f64+ (f64* (f64+ (two qa qb) (two qc qd)) vx)
+                             (f64* (f64- 1.0 (f64+ (two qa qa) (two qc qc))) vy))
+                       (f64* (f64- (two qb qc) (two qa qd)) vz)))
+      (t (f64+ (f64+ (f64* (f64- (two qa qc) (two qb qd)) vx)
+                     (f64* (f64+ (two qb qc) (two qa qd)) vy)) (f64* (f64- 1.0 (f64+ (two qa qa) (two qb qb))) vz))))))
+
+;; Slab test of ray ri against box bi: entry distance or -1.
+(def- ray-ref ((x Call) (ri i64) (bi i64) (axis i64) (enter f64) (leave f64)) -> f64 !ffi
+  (if (fx= axis 3) (if (f64< leave enter) -1.0 enter)
+    (let ((o (at! x (fx+ 1 axis) ri)) (d (at! x (fx+ 4 axis) ri))
+          (lo (at! x (fx+ 7 axis) bi)) (hi (at! x (fx+ 10 axis) bi)))
+      (cond
+        ((f64> lo hi) -1.0)
+        ((f64= d 0.0) (if (or (f64< o lo) (f64> o hi)) -1.0 (ray-ref x ri bi (fx+ axis 1) enter leave)))
+        (t (let ((a (f64/ (f64- lo o) d)) (b (f64/ (f64- hi o) d)))
+             (ray-ref x ri bi (fx+ axis 1) (f64-max enter (f64-min a b)) (f64-min leave (f64-max a b)))))))))
+
+;; Reference for output r of item i. For cdist, r is the target.
+(def- want ((x Call) (i i64) (r i64)) -> f64 !ffi
+  (let ((kind (call-kind x)) (mode (call-mode x)))
+    (cond
+      ((fx= kind 0) (cdist-ref x i r))
+      ((fx= kind 1) (let ((w (if (fx= mode 1) (row-ref x i 3) 1.0)))
+                      (if (f64= w 0.0) 0.0 (f64/ (row-ref x i r) w))))
+      ((fx= kind 2) (quat-ref x i r))
+      (t (ray-ref x (if (fx= mode 0) i 0) (if (fx= mode 0) 0 i) 0 0.0 1.0e300)))))
+
+;; Error that the kernel header allows for that output. The scalar arm gets one f32 rounding (2^-24, with
+;; 1 percent for the f64 evaluation) where the wide arm gets its documented bound.
+(def- slack ((x Call) (i i64) (r i64) (v f64) (wide bool)) -> f64 !ffi
+  (let ((kind (call-kind x)) (mag (f64-abs v)) (once 6.02e-8))
+    (f64+ 1.5e-45
+      (cond
+        ((fx= kind 0) (f64* mag (if wide 2.384185791015625e-7 once)))
+        ((fx= kind 1)
+         (let* ((w (f64-abs (if (fx= (call-mode x) 1) (row-ref x i 3) 1.0)))
+                (tw (if (fx= (call-mode x) 1) (row-top x i 3) 1.0)) (top (row-top x i r)))
+           (if (f64= w 0.0) 0.0
+             (f64+ (f64* mag (if wide 9.5367431640625e-7 once))
+               (f64+ (f64* 2.220446049250313e-16 (f64/ (f64+ top (f64* mag tw)) w))
+                 (if wide (f64+ (f64-min 2.384185791015625e-7 (f64* 2.2737367544323206e-13 (f64/ top w)))
+                                (f64/ 5.605193857299268e-45 w)) 0.0))))))
+        ((fx= kind 2)
+         (f64* (if wide 9.5367431640625e-7 2.384185791015625e-7)
+           (f64-max (f64-abs (at! x 3 i)) (f64-max (f64-abs (at! x 4 i)) (f64-abs (at! x 5 i))))))
+        (t (f64* mag (if wide 4.76837158203125e-7 once)))))))
+
+;; True when one output is right: signed infinity beyond FLT_MAX, an exact -1 for a miss, else in bounds.
+(def- right? ((x Call) (i i64) (r i64) (got f64) (wide bool)) -> bool !ffi
+  (let ((v (want x i r)))
+    (cond
+      ((f64> (f64-abs v) (flt-max)) (f64= got (f32-bits->f64 (if (f64< v 0.0) 4286578688 2139095040))))
+      ((and (fx= (call-kind x) 3) (f64< v 0.0)) (f64= got -1.0))
+      (t (not (f64> (f64-abs (f64- got v)) (slack x i r v wide)))))))
+
+;; Check every output element, naming the first wrong one. NaN never passes.
+(def- verify! ((x Call) (wide bool) (what str) (i i64) (r i64)) -> i64 !ffi
+  (let ((c0 (fx= (call-kind x) 0)))
+    (cond
+      ((fx>= i (call-n x)) 0)
+      ((fx>= r (if c0 (call-mode x) (call-outs x))) (verify! x wide what (fx+ i 1) 0))
+      (t (let ((got (if c0 (at! x 0 (fx+ (fx* i (call-mode x)) r)) (at! x r i))))
+           (if (and (f64= got got) (right? x i r got wide)) (verify! x wide what i (fx+ r 1))
+             (must! nil (cat what " kernel " (str (call-kind x)) " n " (str (call-n x)) " mode " (str (call-mode x))
+                         " item " (str i) " output " (str r) ": got " (str got) " want " (str (want x i r))))))))))
+
+;; Run one call with read-only inputs. blocks is the exact count of vector blocks, or -1 to ignore it.
+(def- check! ((a Api) (x Call) (what str) (blocks i64)) -> i64 !ffi
+  (poison! (call-bufs x) (call-outs x))
+  (protect! (cons (call-frame x) nil) 0 1)
+  (protect! (call-bufs x) (call-outs x) 1)
+  (take-marks! a)
+  (c-feclearexcept 61)
+  (let* ((rc (invoke-call a x)) (flags (c-fetestexcept 13)) (ran (take-marks! a))
+         (expect (if (api-wide a) (fxshl blocks (fx* 16 (call-kind x))) 0)))
+    (protect! (cons (call-frame x) nil) 0 3)
+    (protect! (call-bufs x) (call-outs x) 3)
+    (must! (fx= rc 0) (cat what " returned " (str rc)))
+    (verify! x (api-wide a) what 0 0)
+    (must! (or (api-vg a) (fx= flags 0)) (cat what " raised FP flags " (str flags)))
+    (must! (or (fx= (api-marks a) 0) (fx< blocks 0) (fx= ran expect))
+           (cat what " kernel " (str (call-kind x)) " ran " (str ran) " marked blocks, not " (str expect)))))
+
+;; ---- Ordinary lengths ----
+
+;; One length on both guard sides.
+(def- length! ((a Api) (kind i64) (n i64) (mode i64) (at-end bool)) -> i64 !ffi
+  (let ((x (call-new kind n mode at-end)))
+    (check! a x (if at-end "end-guarded" "start-guarded") (full-blocks x))
+    (call-free! x)
+    (if at-end (length! a kind n mode nil) 0)))
+
+;; All six kernel modes for each length. cdist puts the length on both axes.
+(def- lengths! ((a Api) (ns (list i64))) -> i64 !ffi
+  (if (null ns) 0
+    (let ((n (car ns)))
+      (length! a 0 3 n t) (length! a 0 n 9 t)
+      (length! a 1 n 0 t) (length! a 1 n 1 t) (length! a 2 n 0 t) (length! a 3 n 0 t) (length! a 3 n 1 t)
+      (lengths! a (cdr ns)))))
+
+;; Integers i..n-1.
+(def- upto ((i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons i (upto (fx+ i 1) n))))
+
+;; ---- Special values in every lane ----
+
+;; Short constructor for a poke.
+(def- pk ((slot i64) (idx i64) (v f64)) -> Poke (make-poke slot idx v))
+
+;; Three pokes at slots slot..slot+2 with one index.
+(def- pk3 ((slot i64) (idx i64) (a f64) (b f64) (c f64)) -> (list Poke)
+  (list (pk slot idx a) (pk (fx+ slot 1) idx b) (pk (fx+ slot 2) idx c)))
+
+;; Matrix row r.
+(def- pk-row ((r i64) (a f64) (b f64) (c f64) (d f64)) -> (list Poke)
+  (let ((k (fx* 4 r))) (list (pk 6 k a) (pk 6 (fx+ k 1) b) (pk 6 (fx+ k 2) c) (pk 6 (fx+ k 3) d))))
+
+;; Distances: out of range on each axis for target and source, squares that underflow, exact zero, overflow.
+(def- cdist-specials () -> (list Special)
+  (let ((zero (pk3 1 0 0.0 0.0 0.0)) (far 1.0e30))
+    (list
+      (make-special "far target x" (list (pk 4 -1 far)) 3)
+      (make-special "far target y" (list (pk 5 -1 far)) 3)
+      (make-special "far target z" (list (pk 6 -1 (f64- 0.0 far))) 3)
+      (make-special "far source x" (list (pk 1 0 far)) 0)
+      (make-special "far source y" (list (pk 2 0 far)) 0)
+      (make-special "far source z" (list (pk 3 0 far)) 0)
+      (make-special "overflow" (list (pk 1 0 -3.0e38) (pk 4 -1 3.0e38)) 0)
+      (make-special "coordinate 2^60" (list (pk 4 -1 1152921504606846976.0)) 4)
+      (make-special "zero distance" (append zero (pk3 4 -1 0.0 0.0 0.0)) 4)
+      (make-special "tiny x" (append zero (pk3 4 -1 1.0e-22 0.0 0.0)) 3)
+      (make-special "tiny y" (append zero (pk3 4 -1 0.0 1.0e-22 0.0)) 3)
+      (make-special "tiny z" (append zero (pk3 4 -1 0.0 0.0 1.0e-22)) 3)
+      (make-special "subnormal" (append zero (pk3 4 -1 1.0e-42 1.0e-42 0.0)) 3)
+      (make-special "squared 2^-98" (append zero (pk3 4 -1 1.7763568394002505e-15 0.0 0.0)) 4))))
+
+;; Transforms in either mode: range limits, overflow of both signs, cancellation, small and zero weights.
+(def- transform-specials ((mode i64)) -> (list Special)
+  (append
+    (list
+      (make-special "far x" (list (pk 3 -1 1.0e30)) 3)
+      (make-special "far y" (list (pk 4 -1 1.0e30)) 3)
+      (make-special "far z" (list (pk 5 -1 1.0e30)) 3)
+      (make-special "zero point" (pk3 3 -1 0.0 0.0 0.0) 4)
+      (make-special "FLT_MAX terms cancel" (append (pk-row 0 2.0 -2.0 0.0 3.0) (pk3 3 -1 3.0e38 3.0e38 0.0)) 3)
+      (make-special "overflow up" (append (pk-row 0 900.0 0.0 0.0 0.0) (pk3 3 -1 3.0e38 0.0 0.0)) 3)
+      (make-special "overflow down" (append (pk-row 1 -900.0 0.0 0.0 0.0) (pk3 3 -1 3.0e38 0.0 0.0)) 3)
+      (make-special "product residual" (append (pk-row 0 1.000244140625 -1.0 0.0 0.000244140625)
+                                               (pk3 3 -1 1.000244140625 1.00048828125 0.0)) 4)
+      (make-special "huge a" (list (pk 6 0 3.0e38)) 0) (make-special "huge b" (list (pk 6 5 3.0e38)) 0)
+      (make-special "huge c" (list (pk 6 10 3.0e38)) 0) (make-special "huge d" (list (pk 6 11 -3.0e38)) 0))
+    (if (fx= mode 0)
+      (list
+        (make-special "zero row" (pk-row 2 0.0 0.0 0.0 0.0) 4)
+        (make-special "cancel below 2^-20" (append (pk-row 0 0.55486011505126953 -0.9060707688331604
+                                                     0.69171035289764404 -132113432576.0)
+                                                   (pk3 3 -1 358831095808.0 209928568832.0 178141773824.0)) 3)
+        (make-special "ignored weight row" (pk-row 3 3.0e38 3.0e38 3.0e38 3.0e38) 4))
+      (list
+        (make-special "zero weight row" (pk-row 3 0.0 0.0 0.0 0.0) 0)
+        (make-special "weight cancels to zero" (append (pk-row 3 1.0 -1.0 0.0 0.0) (pk3 3 -1 5.0 5.0 1.0)) 3)
+        (make-special "weight cancels" (append (pk-row 3 1.00000011920928955078125 -1.0 0.0 0.0)
+                                               (pk3 3 -1 8388609.0 8388610.0 0.0)) 3)
+        (make-special "weight 2^-41" (pk-row 3 0.0 0.0 0.0 4.547473508864641e-13) 0)
+        (make-special "weight 2^-39" (pk-row 3 0.0 0.0 0.0 1.8189894035458565e-12) 4)
+        (make-special "negative weight" (pk-row 3 0.0 0.0 0.0 -3.0) 4)
+        (make-special "subnormal terms" (append (pk-row 3 0.0 0.0 0.0 1.8189894035458565e-12)
+                                          (append (pk-row 0 0.3 0.0 0.0 0.0) (pk3 3 -1 1.0e-40 0.0 0.0))) 4)
+        (make-special "huge weight entry" (list (pk 6 13 3.0e38)) 0)))))
+
+;; Rotations: point range limits and quaternions at both ends of the f32 range.
+(def- quat-specials () -> (list Special)
+  (let ((q (append (pk3 6 -1 0.5 0.3 -0.7) (list (pk 9 -1 0.4)))) (m 1.401298464324817e-45))
+    (list
+      (make-special "far x" (list (pk 3 -1 1.0e30)) 3)
+      (make-special "far y" (list (pk 4 -1 1.0e30)) 3)
+      (make-special "far z" (list (pk 5 -1 1.0e30)) 3)
+      (make-special "point near FLT_MAX" (append q (pk3 3 -1 3.0e38 -1.5e38 7.5e37)) 3)
+      (make-special "point overflows" (list (pk 3 -1 3.0e38) (pk 4 -1 3.0e38) (pk 5 -1 0.0) (pk 6 -1 0.0) (pk 7 -1 0.0)
+                                            (pk 8 -1 0.3826834) (pk 9 -1 0.9238795)) 3)
+      (make-special "tiny point" (append q (pk3 3 -1 1.0e-30 -5.0e-31 2.5e-31)) 3)
+      (make-special "subnormal point" (append q (pk3 3 -1 1.0e-42 -5.0e-43 2.5e-43)) 3)
+      (make-special "zero point" (append q (pk3 3 -1 0.0 0.0 0.0)) 4)
+      (make-special "one tiny component" (append q (pk3 3 -1 1.0 1.0e-40 0.0)) 4)
+      (make-special "zero quaternion" (cons (pk 9 -1 0.0) (pk3 6 -1 0.0 0.0 0.0)) 4)
+      (make-special "FLT_MAX quaternion"
+        (cons (pk 9 -1 (flt-max)) (pk3 6 -1 (flt-max) (f64- 0.0 (flt-max)) (flt-max))) 4)
+      (make-special "subnormal quaternion" (cons (pk 9 -1 m) (pk3 6 -1 m 0.0 m)) 4)
+      (make-special "mixed quaternion" (cons (pk 9 -1 3.0e38) (pk3 6 -1 m -2.0e38 1.0)) 4))))
+
+;; Slabs: parallel rays inside, outside and on faces, grazes, tiny and huge values, inverted boxes. r and b
+;; index the ray and box under test. A rejected broadcast side makes the whole call scalar.
+(def- ray-specials ((mode i64)) -> (list Special)
+  (let* ((r (if (fx= mode 0) -1 0)) (b (if (fx= mode 0) 0 -1))
+         (bad-ray (if (fx= mode 0) 3 0)) (bad-box (if (fx= mode 0) 0 3))
+         (box (append (pk3 7 b -2.0 -2.0 -2.0) (pk3 10 b 2.0 2.0 2.0)))
+         (at (lambda ((o (list Poke)) (d (list Poke))) -> (list Poke) (append box (append o d)))))
+    (list
+      (make-special "parallel inside" (at (pk3 1 r 0.0 0.5 -3.0) (pk3 4 r 0.0 0.0 1.0)) 4)
+      (make-special "all axes parallel" (at (pk3 1 r 0.0 0.5 1.0) (pk3 4 r 0.0 -0.0 0.0)) 4)
+      (make-special "parallel below x" (at (pk3 1 r -9.0 0.0 0.0) (pk3 4 r 0.0 1.0 1.0)) 4)
+      (make-special "parallel above y" (at (pk3 1 r 0.0 9.0 0.0) (pk3 4 r 1.0 0.0 1.0)) 4)
+      (make-special "parallel below z" (at (pk3 1 r 0.0 0.0 -9.0) (pk3 4 r 1.0 1.0 -0.0)) 4)
+      (make-special "parallel on low face" (at (pk3 1 r -2.0 0.0 -4.0) (pk3 4 r 0.0 0.0 1.0)) 4)
+      (make-special "parallel on high face" (at (pk3 1 r 0.0 2.0 -4.0) (pk3 4 r 0.0 -0.0 1.0)) 4)
+      (make-special "behind the ray" (at (pk3 1 r 5.0 0.0 0.0) (pk3 4 r 1.0 0.25 0.0)) 4)
+      (make-special "starts inside" (at (pk3 1 r 1.0 0.5 0.0) (pk3 4 r 1.0 -1.0 0.5)) 4)
+      (make-special "edge graze" (append (at (pk3 1 r 0.0 0.0 0.0) (pk3 4 r 1.0 1.0 0.0))
+                                         (list (pk 7 b 1.0) (pk 11 b 1.0))) 3)
+      (make-special "edge miss by 2^-25" (append (at (pk3 1 r 0.0 2.98023223876953125e-8 0.0) (pk3 4 r 1.0 1.0 0.0))
+                                                 (list (pk 7 b 1.0) (pk 11 b 1.0))) 3)
+      (make-special "graze hit that f32 misses"
+        (append (at (pk3 1 r 0.0 0.0 0.0) (pk3 4 r 0.92009389400482178 0.69719147682189941 0.0))
+                (list (pk 7 b 1.2830991744995117) (pk 11 b 0.97225493192672729))) 3)
+      (make-special "graze miss that f32 hits"
+        (append (at (pk3 1 r 0.0 0.0 0.0) (pk3 4 r 0.5708012580871582 0.80348443984985352 0.0))
+                (list (pk 7 b 0.51630055904388428) (pk 11 b 0.72676688432693481))) 3)
+      (make-special "inverted box" (append (at (pk3 1 r 0.0 0.0 0.0) (pk3 4 r 1.0 0.5 0.0))
+                                           (list (pk 7 b 1.0) (pk 10 b -1.0))) bad-box)
+      (make-special "tiny direction x" (at (pk3 1 r -4.0 0.0 0.0) (pk3 4 r 1.0e-38 0.0 0.0)) bad-ray)
+      (make-special "tiny direction y" (at (pk3 1 r 0.0 -4.0 0.0) (pk3 4 r 0.0 1.0e-30 0.0)) bad-ray)
+      (make-special "huge direction z" (at (pk3 1 r 0.0 0.0 -4.0) (pk3 4 r 0.0 0.0 1.0e30)) bad-ray)
+      (make-special "far origin" (at (pk3 1 r -3.0e38 0.0 0.0) (pk3 4 r 0.001 0.0 0.0)) bad-ray)
+      (make-special "far low corner" (append (at (pk3 1 r 1.0 0.5 0.0) (pk3 4 r 0.001 0.0 0.0))
+                                             (list (pk 7 b -3.0e38))) bad-box)
+      (make-special "far high corner" (append (at (pk3 1 r 1.0 0.5 0.0) (pk3 4 r 0.0 0.001 0.0))
+                                              (list (pk 11 b 3.0e38))) bad-box)
+      (make-special "f32 overflow, f64 hit" (append (at (pk3 1 r -3.0e38 0.0 0.0) (pk3 4 r 1.0e10 0.0 0.0))
+                                                    (list (pk 7 b 1.0e38) (pk 10 b 2.0e38))) 0))))
+
+;; Special values of one kernel mode.
+(def- specials ((kind i64) (mode i64)) -> (list Special)
+  (cond ((fx= kind 0) (cdist-specials)) ((fx= kind 1) (transform-specials mode))
+        ((fx= kind 2) (quat-specials)) (t (ray-specials mode))))
+
+;; Apply pokes at one lane.
+(def- poke! ((x Call) (ps (list Poke)) (lane i64)) -> i64 !ffi
+  (if (null ps) 0
+    (let* ((p (car ps)) (i (if (fx= (poke-idx p) -1) lane (poke-idx p))))
+      (ffi-write-f32 (slot-ptr x (poke-slot p)) (fx* 4 i) (poke-v p))
+      (poke! x (cdr ps) lane))))
+
+;; Apply pokes at every step-th lane from lane on.
+(def- poke-every! ((x Call) (ps (list Poke)) (lane i64) (step i64) (end i64)) -> i64 !ffi
+  (if (fx>= lane end) 0 (progn (poke! x ps lane) (poke-every! x ps (fx+ lane step) step end))))
+
+;; A call whose vector axis has length n. cdist uses one source.
+(def- axis-call ((kind i64) (mode i64) (n i64)) -> Call !ffi
+  (if (fx= kind 0) (call-new 0 1 n t) (call-new kind n mode t)))
+
+;; One special value at each lane of lanes.
+(def- special-lanes! ((a Api) (kind i64) (mode i64) (sp Special) (n i64) (lanes (list i64))) -> i64 !ffi
+  (if (null lanes) 0
+    (let ((x (axis-call kind mode n)))
+      (poke! x (special-pokes sp) (car lanes))
+      (check! a x (cat (special-name sp) " at lane " (str (car lanes))) (if (fx= n 32) (special-blocks sp) -1))
+      (call-free! x)
+      (special-lanes! a kind mode sp n (cdr lanes)))))
+
+;; Every special in every lane of a 17-element call, whose last block overlaps the one before, then in each
+;; block of a 32-element call with an exact block count.
+(def- specials! ((a Api) (kind i64) (mode i64) (sps (list Special))) -> i64 !ffi
+  (if (null sps) 0
+    (progn
+      (special-lanes! a kind mode (car sps) 17 (if (api-vg a) '(0 7 8 16) (upto 0 17)))
+      (special-lanes! a kind mode (car sps) 32 '(0 9 18 31))
+      (specials! a kind mode (cdr sps)))))
+
+;; Rejected blocks only, then rejected and good blocks mixed, on a length that is no multiple of 8.
+(def- repairs! ((a Api) (kind i64) (mode i64) (ps (list Poke))) -> i64 !ffi
+  (let ((x (axis-call kind mode 1301)) (y (axis-call kind mode 1301)))
+    (poke-every! x ps 0 8 1301)
+    (check! a x "every block rejected" 0)
+    (poke-every! y ps 3 40 1301)
+    (check! a y "some blocks rejected" -1)
+    (call-free! x) (call-free! y)))
+
+;; Three rows from the origin with one tiny target in block 3 of 8 or in the last block, which overlaps. Its row
+;; must repair just that block, also after the first row, when wide runs look ahead for tiny differences.
+(def- tiny-targets! ((a Api)) -> i64 !ffi
+  (let ((x (call-new 0 3 64 t)) (y (call-new 0 3 61 t)))
+    (origin! x 0) (poke! x (pk3 4 26 1.0e-20 -1.0e-20 0.0) 0)
+    (check! a x "one tiny target in the middle" 21)
+    (origin! y 0) (poke! y (pk3 4 58 0.0 1.0e-20 1.0e-20) 0)
+    (check! a y "one tiny target in the last block" 21)
+    (call-free! x) (call-free! y)))
+;; Move the sources of a cdist call from i on to the origin.
+(def- origin! ((x Call) (i i64)) -> i64 !ffi
+  (if (fx>= i (call-n x)) 0 (progn (poke! x (pk3 1 i 0.0 0.0 0.0) 0) (origin! x (fx+ i 1)))))
+
+;; Set all n points to one value and make each row nearly cancel, leaving 2^-12 of its largest term. Any
+;; dropped rounding error then exceeds the bound.
+(def- cancel-rows! ((x Call) (seed i64) (r i64)) -> i64 !ffi
+  (if (fx= r 3) 0
+    (let ((b (fx* 4 r)) (m (slot-ptr x 6)))
+      (ffi-write-f32 m (fx* 4 b) (f64+ 0.5 (unit (fx+ 20 r) seed)))
+      (ffi-write-f32 m (fx* 4 (fx+ b 1)) (f64- 0.25 (unit (fx+ 30 r) seed)))
+      (ffi-write-f32 m (fx* 4 (fx+ b 2)) (f64- (unit (fx+ 40 r) seed) 0.75))
+      (ffi-write-f32 m (fx* 4 (fx+ b 3)) 0.0)
+      (ffi-write-f32 m (fx* 4 (fx+ b 3)) (f64* -1.000244140625 (row-ref x 0 r)))
+      (cancel-rows! x seed (fx+ r 1)))))
+
+;; Fill points [i, n) with point 0.
+(def- same-points! ((x Call) (i i64)) -> i64 !ffi
+  (if (fx>= i (call-n x)) 0
+    (progn (poke! x (pk3 3 i (at! x 3 0) (at! x 4 0) (at! x 5 0)) 0) (same-points! x (fx+ i 1)))))
+
+;; Many near-cancelling matrices in both modes.
+(def- cancels! ((a Api) (seed i64)) -> i64 !ffi
+  (if (fx>= seed 60) 0
+    (let ((x (call-new 1 8 (fxand seed 1) t)))
+      (poke! x (pk3 3 0 (f64+ 1.0 (unit 50 seed)) (f64- (unit 51 seed) 3.0) (f64+ 1.5 (unit 52 seed))) 0)
+      (same-points! x 1)
+      (cancel-rows! x seed 0)
+      (check! a x (cat "cancelling rows, seed " (str seed)) 1)
+      (call-free! x)
+      (cancels! a (fx+ seed 1)))))
+
+;; ---- NaN and infinity ----
+
+;; Store raw f32 bits, which keeps a signaling NaN signaling.
+(def- put-bits! ((p i64) (off i64) (b i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p off (if (fx> b 2147483647) (fx- b 4294967296) b)) 0))
+
+;; True when two calls have the same output bits.
+(def- same-outputs? ((x Call) (y Call) (r i64)) -> bool !ffi
+  (or (fx= r (call-outs x))
+      (and (fx= (c-memcmp (slot-ptr x r) (slot-ptr y r) (fx* 4 (buf-n (nth r (call-bufs x))))) 0)
+           (same-outputs? x y (fx+ r 1)))))
+
+;; Quiet NaN, signaling NaN and both infinities.
+(def- nonfinite-bits () -> (list i64) '(2143289344 2139095041 2139095040 4286578688))
+
+;; Put one non-finite value into each input slot of an 8-element call. The whole block goes through the same
+;; scalar code on both arms, so a and the scalar arm b must agree bit for bit.
+
+;; M3 scan-count regression: dx=2^-53 (0x25000000) and dy=2^-59 (0x22000000) have ORed bits 0x27000000 >= 2^-51,
+;; while max(|dx|,|dy|,|dz|)=2^-53 < 2^-51. Proves vg3-tiny-run catches tiny blocks without wasted wide blocks
+;; and scans at most O(m/8) blocks (not O((m/8)^2)) across a 256-point row.
+(def- fill-bits! ((p i64) (i i64) (n i64) (b i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (put-bits! p (fx* i 4) b) (fill-bits! p (fx+ i 1) n b))))
+
+(def- tiny-scan-check! ((a Api)) -> i64 !ffi
+  (let ((ts (c-dlsym (api-lib a) "v256_geom3d_tiny_scans")))
+    (if (or (not (api-wide a)) (= ts 0)) 0
+      (let ((x (call-new 0 2 256 nil)))
+        ;; Slots: 0=out, 1=ax, 2=ay, 3=az, 4=bx, 5=by, 6=bz.
+        (fill-bits! (slot-ptr x 1) 0 2 0) (fill-bits! (slot-ptr x 2) 0 2 0) (fill-bits! (slot-ptr x 3) 0 2 0)
+        (fill-bits! (slot-ptr x 4) 0 256 620756992) (fill-bits! (slot-ptr x 5) 0 256 570425344) (fill-bits! (slot-ptr x 6) 0 256 0)
+        (take-marks! a) (call-c-fn (c-fn () -> i64) ts)
+        (must! (fx= (invoke-call a x) 0) "tiny-scan all-tiny cdist failed")
+        (let ((blocks (take-marks! a)) (scans (call-c-fn (c-fn () -> i64) ts)))
+          (must! (fx= blocks 0) (cat "tiny-scan all-tiny ran " (str blocks) " wide blocks, expected 0"))
+          (must! (and (fx> scans 0) (fx<= scans 32)) (cat "tiny-scan all-tiny scans=" (str scans) " expected 1..32")))
+        ;; Huge block at j=120..127 (1e25 = 0x6904ee00) right before tiny block at j=128..135 (dx=2^-53, dy=2^-59):
+        ;; forces a rejection BEFORE the existing stop=128 and a repair landing ON stop=128, separating shipped (> j stop)
+        ;; (exact 46 scans) from (>= j stop) (47 scans) and always-rescan mutants!
+        (fill-bits! (slot-ptr x 4) 0 256 1065353216) (fill-bits! (slot-ptr x 5) 0 256 0) (fill-bits! (slot-ptr x 6) 0 256 0)
+        (fill-bits! (slot-ptr x 4) 120 128 1761930752)
+        (fill-bits! (slot-ptr x 4) 128 136 620756992) (fill-bits! (slot-ptr x 5) 128 136 570425344)
+        (take-marks! a) (call-c-fn (c-fn () -> i64) ts)
+        (must! (fx= (invoke-call a x) 0) "tiny-scan huge-before-tiny cdist failed")
+        (let ((scans2 (call-c-fn (c-fn () -> i64) ts)))
+          (must! (fx= scans2 46) (cat "tiny-scan huge-before-tiny scans=" (str scans2) " expected exact 46")))
+        (call-free! x) 0))))
+
+(def- nonfinite! ((a Api) (b Api) (kind i64) (mode i64) (slot i64) (vs (list i64))) -> i64 !ffi
+  (let ((x (axis-call kind mode 8)) (y (axis-call kind mode 8)))
+    (cond
+      ((fx>= slot (length (call-bufs x))) (call-free! x) (call-free! y))
+      ((null vs) (call-free! x) (call-free! y)
+       (nonfinite! a b kind mode (fx+ slot 1) (nonfinite-bits)))
+      (t (let ((off (if (fx= (buf-n (nth slot (call-bufs x))) 1) 0 20)))
+           (put-bits! (slot-ptr x slot) off (car vs)) (put-bits! (slot-ptr y slot) off (car vs))
+           (take-marks! a)
+           (must! (and (fx= (invoke-call a x) 0) (fx= (invoke-call b y) 0)) "non-finite input was refused")
+           (must! (same-outputs? x y 0) (cat "arms differ on bits " (str (car vs)) " in kernel " (str kind)
+                                             " mode " (str mode) " slot " (str slot)))
+           (must! (fx= (take-marks! a) 0) "a block with a non-finite value ran wide")
+           (call-free! x) (call-free! y)
+           (nonfinite! a b kind mode slot (cdr vs)))))))
+
+;; ---- Refused arguments ----
+
+;; True when all bytes of n elements at p are 255.
+(def- poisoned? ((p i64) (n i64) (i i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u32 p (fx* 4 i)) 4294967295) (poisoned? p n (fx+ i 1)))))
+
+;; True when the first outs buffers are still poisoned.
+(def- untouched? ((bs (list Buf)) (outs i64)) -> bool !ffi
+  (or (fx= outs 0) (and (poisoned? (buf-p (car bs)) (buf-n (car bs)) 0) (untouched? (cdr bs) (fx- outs 1)))))
+
+;; Require -1 and no write.
+(def- refused! ((a Api) (x Call) (n int) (mode i64) (frame i64) (bytes i64) (what str)) -> i64 !ffi
+  (poison! (call-bufs x) (call-outs x))
+  (let ((rc (invoke a (call-kind x) n mode frame bytes)))
+    (must! (fx= rc -1) (cat what " returned " (str rc) " for kernel " (str (call-kind x)) " n " (str n)
+                            " mode " (str mode)))
+    (must! (untouched? (call-bufs x) (call-outs x)) (cat what " wrote an output"))))
+
+;; The same, for the empty calls that a kernel has, which still have to validate everything.
+(def- refused-empty! ((a Api) (x Call) (what str)) -> i64 !ffi
+  (let ((f (buf-p (call-frame x))) (bytes (fx* 4 (buf-n (call-frame x)))))
+    (refused! a x 0 (call-mode x) f bytes (cat what " (empty)"))
+    (if (fx= (call-kind x) 0) (refused! a x (call-n x) 0 f bytes (cat what " (no targets)")) 0)))
+
+;; Corrupt one slot at a time, restoring it after each check.
+(def- bad-slots! ((a Api) (x Call) (slot i64)) -> i64 !ffi
+  (if (fx>= slot (length (call-bufs x))) 0
+    (let* ((b (nth slot (call-bufs x))) (p (buf-p b)) (n (buf-n b)) (f (buf-p (call-frame x)))
+           (bytes (fx* 4 (buf-n (call-frame x)))) (tag (cat " in slot " (str slot))))
+      (word! x slot 0 0) (refused-empty! a x (cat "null" tag))
+      (refused! a x (call-n x) (call-mode x) f bytes (cat "null" tag))
+      (word! x slot 1 0) (refused-empty! a x (cat "null with length 0" tag))
+      (word! x slot 0 p)
+      (word! x slot 1 -1) (refused-empty! a x (cat "length -1" tag))
+      (word! x slot 1 -4611686018427387904) (refused-empty! a x (cat "length -2^62" tag))
+      (word! x slot 1 2305843009213693952) (refused-empty! a x (cat "length 2^61" tag))
+      (word! x slot 1 (fx- n 1)) (refused! a x (call-n x) (call-mode x) f bytes (cat "short length" tag))
+      (word! x slot 1 4)
+      (word! x slot 0 -8) (refused-empty! a x (cat "wrapping span" tag))
+      (word! x slot 0 -16) (refused-empty! a x (cat "span ending at 2^64" tag))
+      (word! x slot 0 p) (word! x slot 1 n)
+      (bad-slots! a x (fx+ slot 1)))))
+
+;; Bad frame, size and mode arguments with otherwise valid slots.
+(def- bad-scalars! ((a Api) (x Call)) -> i64 !ffi
+  (let ((f (buf-p (call-frame x))) (bytes (fx* 4 (buf-n (call-frame x)))) (n (call-n x)) (m (call-mode x)))
+    (refused! a x n m 0 bytes "null frame") (refused! a x 0 m 0 bytes "null frame (empty)")
+    (refused! a x n m f (fx- bytes 1) "short frame") (refused! a x 0 m f (fx- bytes 1) "short frame (empty)")
+    (refused! a x n m f -1 "frame size -1") (refused! a x n m f 0 "frame size 0")
+    (refused! a x -1 m f bytes "n = -1") (refused! a x -4611686018427387904 m f bytes "n = -2^62")
+    (if (fx= (call-kind x) 2) 0
+      (progn (refused! a x n -1 f bytes "mode or m = -1") (refused! a x 0 -1 f bytes "mode or m = -1 (empty)")))
+    (if (or (fx= (call-kind x) 1) (fx= (call-kind x) 3))
+      (progn (refused! a x n 2 f bytes "mode 2") (refused! a x 0 4294967296 f bytes "mode 2^32")) 0)))
+
+;; ---- Overlaps ----
+
+;; Point output o and slot j into an arena and require the given result, with and without work.
+(def- place! ((a Api) (x Call) (o i64) (j i64) (op i64) (jp i64) (want-rc i64) (what str)) -> i64 !ffi
+  (let ((f (buf-p (call-frame x))) (bytes (fx* 4 (buf-n (call-frame x))))
+        (tag (cat what ", output " (str o) " and slot " (str j) " of kernel " (str (call-kind x)))))
+    (word! x o 0 op) (word! x j 0 jp)
+    (must! (fx= (invoke a (call-kind x) 0 (call-mode x) f bytes) want-rc) (cat tag " (empty)"))
+    (must! (fx= (invoke a (call-kind x) (call-n x) (call-mode x) f bytes) want-rc) tag)))
+
+;; One shared word in either order is refused, and touching spans are accepted. A span of length 0 inside
+;; another overlaps nothing.
+(def- overlap-pair! ((a Api) (x Call) (o i64) (j i64)) -> i64 !ffi
+  (let* ((bo (nth o (call-bufs x))) (bj (nth j (call-bufs x))) (lo (fx* 4 (buf-n bo))) (lj (fx* 4 (buf-n bj)))
+         (arena (buf-new (fx+ (buf-n bo) (buf-n bj)) nil)) (p (buf-p arena))
+         (f (buf-p (call-frame x))) (bytes (fx* 4 (buf-n (call-frame x)))))
+    (place! a x o j p (fx- (fx+ p lo) 4) -1 "last output word is the slot's first")
+    (place! a x o j (fx- (fx+ p lj) 4) p -1 "last slot word is the output's first")
+    (place! a x o j p p -1 "same start")
+    (place! a x o j p (fx+ p lo) 0 "slot touches the output's end")
+    (place! a x o j (fx+ p lj) p 0 "output touches the slot's end")
+    (word! x o 0 p) (word! x j 0 (fx+ p 4)) (word! x j 1 0)
+    (must! (or (fx> (nth j (lengths (call-kind x) 0 (call-mode x))) 0)
+               (fx= (invoke a (call-kind x) 0 (call-mode x) f bytes) 0)) "an empty slot inside an output was refused")
+    (word! x j 0 p) (word! x j 1 (buf-n bj)) (word! x o 0 (fx+ p (if (fx> lj 4) 4 0))) (word! x o 1 0)
+    (must! (fx= (invoke a (call-kind x) 0 (call-mode x) f bytes) 0) "an empty output inside a slot was refused")
+    (word! x o 0 (buf-p bo)) (word! x o 1 (buf-n bo)) (word! x j 0 (buf-p bj))
+    (buf-free! arena)))
+
+;; The same against a frame copied into the arena.
+(def- overlap-frame! ((a Api) (x Call) (o i64)) -> i64 !ffi
+  (let* ((bo (nth o (call-bufs x))) (lo (fx* 4 (buf-n bo))) (fb (fx* 4 (buf-n (call-frame x))))
+         (arena (buf-new (fx+ (buf-n bo) (buf-n (call-frame x))) nil)) (p (buf-p arena))
+         (go (lambda ((fp i64) (op i64) (n i64)) -> i64
+               (progn (word! x o 0 op) (ffi-memcpy fp (buf-p (call-frame x)) fb)
+                      (invoke a (call-kind x) n (call-mode x) fp fb))))
+         (tag (cat " output " (str o) " of kernel " (str (call-kind x)))))
+    (must! (fx= (go (fx- (fx+ p lo) 4) p 0) -1) (cat "frame starts in the last word of" tag))
+    (must! (fx= (go p (fx- (fx+ p fb) 4) 0) -1) (cat "frame ends in the first word of" tag))
+    (must! (fx= (go (fx+ p lo) p (call-n x)) 0) (cat "frame after" tag " was refused"))
+    (must! (fx= (go p (fx+ p fb) (call-n x)) 0) (cat "frame before" tag " was refused"))
+    (word! x o 0 (buf-p bo))
+    (buf-free! arena)))
+
+;; A frame may be declared longer than its slots, and then an output may not touch the extra bytes either.
+(def- overlap-long-frame! ((a Api) (x Call) (o i64)) -> i64 !ffi
+  (let* ((bo (nth o (call-bufs x))) (lo (fx* 4 (buf-n bo))) (fb (fx* 4 (buf-n (call-frame x))))
+         (arena (buf-new (fx+ (fx+ (buf-n bo) (buf-n (call-frame x))) 8) nil)) (p (buf-p arena))
+         (tag (cat " output " (str o) " of kernel " (str (call-kind x)))))
+    (word! x o 0 (fx+ p fb))
+    (ffi-memcpy p (buf-p (call-frame x)) fb)
+    (must! (fx= (invoke a (call-kind x) (call-n x) (call-mode x) p (fx+ fb 32)) -1) (cat "extra frame bytes overlap" tag))
+    (word! x o 0 (fx+ p (fx+ fb 32)))
+    (ffi-memcpy p (buf-p (call-frame x)) fb)
+    (must! (fx= (invoke a (call-kind x) (call-n x) (call-mode x) p (fx+ fb 32)) 0) (cat "a longer frame before" tag " was refused"))
+    (word! x o 0 (buf-p bo))
+    (buf-free! arena)))
+
+;; Overlap past a 4 GiB offset, which a check that truncates byte lengths to 32 bits would miss. The call
+;; is empty, so the made-up addresses are never read.
+(def- overlap-long! ((a Api) (x Call)) -> i64 !ffi
+  (let* ((j (call-outs x)) (bo (car (call-bufs x))) (bj (nth j (call-bufs x))) (f (buf-p (call-frame x)))
+         (bytes (fx* 4 (buf-n (call-frame x)))) (early 4294967296) (late 8589934608) (long 1073741829))
+    (word! x 0 0 early) (word! x 0 1 long) (word! x j 0 late)
+    (must! (fx= (invoke a (call-kind x) 0 (call-mode x) f bytes) -1) "slot at the end of a 4 GiB output")
+    (word! x 0 0 late) (word! x 0 1 (buf-n bo)) (word! x j 0 early) (word! x j 1 long)
+    (must! (fx= (invoke a (call-kind x) 0 (call-mode x) f bytes) -1) "output at the end of a 4 GiB slot")
+    (word! x 0 0 (buf-p bo)) (word! x j 0 (buf-p bj)) (word! x j 1 (buf-n bj))))
+
+;; Every output against every other slot and the frame.
+(def- overlaps! ((a Api) (x Call) (o i64) (j i64)) -> i64 !ffi
+  (cond
+    ((fx>= o (call-outs x)) (overlap-long! a x))
+    ((fx>= j (length (call-bufs x))) (overlap-frame! a x o) (overlap-long-frame! a x o) (overlaps! a x (fx+ o 1) 0))
+    (t (if (fx= o j) 0 (overlap-pair! a x o j)) (overlaps! a x o (fx+ j 1)))))
+
+;; Point every input from slot j on at p.
+(def- alias-inputs! ((x Call) (j i64) (p i64)) -> i64 !ffi
+  (if (fx>= j (length (call-bufs x))) 0 (progn (word! x j 0 p) (alias-inputs! x (fx+ j 1) p))))
+
+;; Inputs may all be the same memory.
+(def- inputs-alias! ((a Api) (kind i64) (mode i64)) -> i64 !ffi
+  (let* ((x (call-new kind 33 mode t)) (all (buf-new 33 t)))
+    (fill! (buf-p all) 33 0 1 0)
+    (alias-inputs! x (call-outs x) (buf-p all))
+    (must! (fx= (invoke-call a x) 0) "inputs that share memory were refused")
+    (verify! x (api-wide a) "inputs that share memory" 0 0)
+    (buf-free! all) (call-free! x)))
+
+;; Where the block after b starts: room for its values, one byte of shift, and 15 bytes of rounding.
+(def- after ((b Buf) (p i64)) -> i64 (fx+ p (fx+ 16 (fx* 4 (buf-n b)))))
+
+;; Point every slot one byte past the start of its own block, holding a copy of its values.
+(def- shift-slots! ((x Call) (bs (list Buf)) (j i64) (p i64)) -> i64 !ffi
+  (if (null bs) p
+    (progn (ffi-memcpy (fx+ p 1) (buf-p (car bs)) (fx* 4 (buf-n (car bs)))) (word! x j 0 (fx+ p 1))
+           (shift-slots! x (cdr bs) (fx+ j 1) (after (car bs) p)))))
+
+;; Copy the outputs of such a call back to where verify! looks.
+(def- take-outs! ((bs (list Buf)) (outs i64) (p i64)) -> i64 !ffi
+  (if (fx= outs 0) 0
+    (progn (ffi-memcpy (buf-p (car bs)) (fx+ p 1) (fx* 4 (buf-n (car bs))))
+           (take-outs! (cdr bs) (fx- outs 1) (after (car bs) p)))))
+
+;; No pointer needs an alignment, not even to a whole float, and the greatest length is 2^61 - 1.
+(def- loose-slots! ((a Api) (kind i64) (mode i64)) -> i64 !ffi
+  (let* ((x (call-new kind 33 mode t)) (n (length (call-bufs x))) (all (buf-new (fx+ 1089 (fx* 40 n)) nil)) (last (fx- n 1)))
+    (shift-slots! x (call-bufs x) 0 (buf-p all))
+    (must! (fx= (invoke-call a x) 0) (cat "unaligned slots were refused by kernel " (str kind)))
+    (take-outs! (call-bufs x) (call-outs x) (buf-p all))
+    (verify! x (api-wide a) "unaligned slots" 0 0)
+    (word! x last 0 4611686018427387904) (word! x last 1 1152921504606846977)
+    (must! (fx= (invoke a kind 0 mode (buf-p (call-frame x)) (fx* 4 (buf-n (call-frame x)))) 0) "a length of 2^60 + 1 was refused")
+    (buf-free! all) (call-free! x)))
+
+;; All refusals for one kernel mode.
+(def- refusals! ((a Api) (kind i64) (mode i64)) -> i64 !ffi
+  (let ((x (call-new kind 33 mode t)))
+    (bad-slots! a x 0) (bad-scalars! a x) (overlaps! a x 0 0)
+    (call-free! x)
+    (inputs-alias! a kind mode) (loose-slots! a kind mode)))
+
+;; ---- Size limits ----
+
+;; A frame of disjoint spans of n elements, one per TiB. Validation cannot find another reason to refuse.
+(def- tib-frame ((slots i64) (n i64)) -> Buf !ffi
+  (let ((b (buf-new (fx* 4 slots) t)))
+    (tib-slots! (buf-p b) slots n 0)
+    b))
+;; Describe slot i at (i + 1) TiB.
+(def- tib-slots! ((f i64) (slots i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i slots) 0
+    (progn (ffi-write-i64 f (fx* 16 i) (fx* (fx+ i 1) 1099511627776)) (ffi-write-i64 f (fx+ 8 (fx* 16 i)) n)
+           (tib-slots! f slots n (fx+ i 1)))))
+
+;; Call with such a frame. cdist moves its output to 2^62 when both sizes need it.
+(def- tib-call ((a Api) (kind i64) (n i64) (mode i64) (declared i64)) -> i64 !ffi
+  (let* ((slots (length (lengths kind 1 1))) (b (tib-frame slots declared)))
+    (if (and (fx= kind 0) (fx> n 1) (fx> mode 1))
+      (progn (ffi-write-i64 (buf-p b) 0 4611686018427387904) (ffi-write-i64 (buf-p b) 8 1152921504606846976)) 0)
+    (let ((rc (invoke a kind n mode (buf-p b) (fx* 16 slots))))
+      (buf-free! b) rc)))
+
+;; 2^30 + 1 is refused on every axis although the spans declare it, and 2^30 is accepted when empty.
+(def- size-limits! ((a Api)) -> i64 !ffi
+  (let* ((m 1073741824) (big (fx+ m 1))
+         (no! (lambda ((kind i64) (n i64) (mode i64) (len i64)) -> i64
+                (must! (fx= (tib-call a kind n mode len) -1)
+                       (cat "kernel " (str kind) " accepted n " (str n) " mode or m " (str mode))))))
+    (no! 0 big 1 big) (no! 0 1 big big) (no! 0 big 0 big) (no! 0 0 big big) (no! 0 big big big)
+    (no! 1 big 0 big) (no! 1 big 1 big) (no! 2 big 0 big) (no! 3 big 0 big) (no! 3 big 1 big)
+    (no! 0 m 1 (fx- m 1)) (no! 1 m 0 (fx- m 1)) (no! 2 m 0 (fx- m 1)) (no! 3 m 0 (fx- m 1)) (no! 3 m 1 (fx- m 1))
+    (must! (and (fx= (tib-call a 0 m 0 m) 0) (fx= (tib-call a 0 0 m m) 0)) "an empty cdist with 2^30 was refused")))
+
+;; ---- Forked children ----
+
+;; Exit code of a SIGSEGV by address: 42 and 43 for the pages below and above the fixed test page, 44 for
+;; the TiB spans, else 99. It only reads si_addr and calls _exit.
+(def- on-segv ((sig i64) (info int) (ctx int)) -> i64 !ffi
+  (let ((addr (ffi-read-i64 info 16)))
+    (c-exit (cond ((and (>= addr 100000000000000) (< addr 100000000004096)) 42)
+                  ((and (>= addr 100000000008192) (< addr 100000000012288)) 43)
+                  ((and (>= addr 1099511627776) (< addr 15393162788864)) 44)
+                  (t 99)))
+    0))
+
+;; Install on-segv.
+(def- catch-segv! () -> i64 !ffi
+  (let ((act (buf-new 38 nil)))
+    (ffi-write-i64 (buf-p act) 0 (ffi-callback on-segv ((sig i32) (info c-ptr) (ctx c-ptr)) -> void))
+    (ffi-write-i32 (buf-p act) 136 4)
+    (let ((rc (c-sigaction 11 (buf-p act) 0))) (buf-free! act) rc)))
+
+;; Run f in a forked child without core dumps. Returns its exit code, or 1000 plus the fatal signal.
+(def- child! ((f (fn () i64 !ffi))) -> i64 (!ffi !try)
+  (let ((pid (c-fork)))
+    (setup! (fx>= pid 0) "fork")
+    (if (fx= pid 0)
+      (let ((prctl (c-dlsym 0 "prctl")))
+        (c-alarm 60)
+        (if (= prctl 0) 0 (call-c-fn (c-fn (i64 i64 i64 i64 i64) -> i64) prctl 4 0 0 0 0))
+        (let ((r (xa-try (lambda () (funcall f)))))
+          (c-exit (if (eq (at r 0) 'ok) (at r 1) 98)) 0))
+      (let* ((st (buf-new 1 nil)) (got (c-waitpid pid (buf-p st) 0)) (code (ffi-read-i32 (buf-p st) 0)))
+        (buf-free! st)
+        (setup! (fx= got pid) "waitpid")
+        (if (fx= (fxand code 127) 0) (fxand (fxshr code 8) 255) (fx+ 1000 (fxand code 127)))))))
+
+;; Child body: put one slot so that its last word lies in the page above the test page, or its first word in
+;; the page below, and call. Returns 7 when the fixed address is taken.
+(def- guard-hit ((a Api) (kind i64) (mode i64) (slot i64) (above bool)) -> i64 !ffi
+  (let* ((g 100000000000000) (p (c-mmap g 12288 0 1048610 -1 0)))
+    (if (or (not (= p g)) (not (fx= (c-sysconf 30) 4096))) 7
+      (let* ((x (call-new kind 17 mode t)) (n (buf-n (nth slot (call-bufs x)))))
+        (c-mprotect (fx+ g 4096) 4096 3)
+        (ffi-memset (fx+ g 4096) 63 4096)
+        (word! x slot 0 (if above (fx- (fx+ g 8192) (fx* 4 (fx- n 1))) (fx+ g 4092)))
+        (catch-segv!)
+        (invoke-call a x)))))
+
+;; Both guards for every slot. Mode 0 of the transform never reads the weight row, so the last matrix word
+;; is not touched there.
+(def- guard-hits! ((a Api) (kind i64) (mode i64) (slot i64)) -> bool (!ffi !try)
+  (if (fx>= slot (length (lengths kind 1 1))) t
+    (let ((lo (child! (lambda () -> i64 (guard-hit a kind mode slot nil))))
+          (hi (child! (lambda () -> i64 (guard-hit a kind mode slot t)))))
+      (if (fx= lo 7) nil
+        (progn
+          (must! (and (fx= lo 42) (fx= hi (if (and (fx= kind 1) (fx= mode 0) (fx= slot 6)) 0 43)))
+                 (cat "guard hits of kernel " (str kind) " mode " (str mode) " slot " (str slot) ": "
+                      (str lo) " " (str hi)))
+          (guard-hits! a kind mode (fx+ slot 1)))))))
+
+;; Child body: reserve the TiB spans without access and call with the maximum size. Reaching an operand
+;; proves that validation accepted it.
+(def- size-hit ((a Api) (kind i64) (n i64) (mode i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx= i 13) (catch-segv!) (tib-call a kind n mode 1073741824))
+    ((not (= (c-mmap (fx* (fx+ i 1) 1099511627776) 4294967296 0 1064994 -1 0) (fx* (fx+ i 1) 1099511627776))) 7)
+    (t (size-hit a kind n mode (fx+ i 1)))))
+
+;; 2^30 elements are accepted by every kernel mode, and by both cdist axes at once.
+(def- size-hits! ((a Api)) -> bool (!ffi !try)
+  (let* ((m 1073741824)
+         (hit (lambda ((kind i64) (n i64) (mode i64)) -> i64 (child! (lambda () -> i64 (size-hit a kind n mode 0)))))
+         (codes (list (hit 0 m 1) (hit 0 1 m) (hit 0 m m) (hit 1 m 0) (hit 1 m 1) (hit 2 m 0) (hit 3 m 0) (hit 3 m 1))))
+    (if (fx= (car codes) 7) nil
+      (progn
+        (must! (equal codes '(44 44 44 44 44 44 44 44)) (cat "2^30 elements were not accepted: " (str codes)))
+        t))))
+
+;; feenableexcept at run time, since not every libc has it. -1 means missing.
+(def- traps-on! ((mask i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "feenableexcept"))) (if (= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f mask))))
+;; fedisableexcept at run time.
+(def- traps-off! ((mask i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "fedisableexcept"))) (if (= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f mask))))
+
+;; Call with FE_INVALID, FE_DIVBYZERO and FE_OVERFLOW trapping.
+(def- trapped-call ((a Api) (x Call)) -> i64 !ffi
+  (c-feclearexcept 61)
+  (traps-on! 13)
+  (let ((rc (invoke-call a x))) (traps-off! 13) (call-free! x) rc))
+
+;; Child body: every special at one lane, then ordinary lengths. Returns 0 when nothing trapped.
+(def- traps-clean ((a Api) (kind i64) (mode i64) (sps (list Special))) -> i64 !ffi
+  (if (null sps)
+    (fx+ (trapped-call a (axis-call kind mode 7))
+         (fx+ (trapped-call a (axis-call kind mode 9)) (trapped-call a (axis-call kind mode 33))))
+    (let ((x (axis-call kind mode 17)))
+      (poke! x (special-pokes (car sps)) 3)
+      (if (fx= (trapped-call a x) 0) (traps-clean a kind mode (cdr sps)) 1))))
+
+;; Child body: infinity minus infinity, which must trap.
+(def- traps-fire ((a Api)) -> i64 !ffi
+  (let ((x (axis-call 0 0 8)) (inf (f32-bits->f64 2139095040)))
+    (poke! x (list (pk 1 0 inf) (pk 4 3 inf)) 0)
+    (trapped-call a x)))
+
+;; ---- One arm ----
+
+;; Run f on the six kernel modes. cdist gets m = 33.
+(def- each-mode! ((f (fn (i64 i64) i64 !ffi))) -> i64 !ffi
+  (funcall f 0 33) (funcall f 1 0) (funcall f 1 1) (funcall f 2 0) (funcall f 3 0) (funcall f 3 1) 0)
+
+;; Everything that runs in process. b is the scalar arm of the same source.
+(def- witness! ((a Api) (b Api)) -> i64 !ffi
+  (lengths! a (append (upto 0 34) '(47 64 65 129)))
+  (each-mode! (lambda ((kind i64) (mode i64)) -> i64 (specials! a kind mode (specials kind mode))))
+  (cancels! a 0)
+  (repairs! a 0 0 (list (pk 4 -1 1.0e30)))
+  (tiny-targets! a)
+  (repairs! a 1 0 (list (pk 3 -1 1.0e30)))
+  (repairs! a 1 1 (list (pk 4 -1 1.0e30)))
+  (repairs! a 2 0 (list (pk 5 -1 1.0e30)))
+  (repairs! a 3 0 (list (pk 4 -1 1.0e-30)))
+  (repairs! a 3 1 (list (pk 7 -1 -1.0e30)))
+  (each-mode! (lambda ((kind i64) (mode i64)) -> i64
+    (if (fx= kind 0) (tiny-scan-check! a) 0)
+    (nonfinite! a b kind mode (if (or (fx= kind 0) (fx= kind 3)) 1 3) (nonfinite-bits))))
+  (each-mode! (lambda ((kind i64) (mode i64)) -> i64 (refusals! a kind mode)))
+  (size-limits! a))
+
+;; Finite input must not trap in any (kernel mode) of ks.
+(def- no-traps! ((a Api) (ks (list (list i64)))) -> i64 (!ffi !try)
+  (if (null ks) 0
+    (let* ((kind (nth 0 (car ks))) (mode (nth 1 (car ks)))
+           (code (child! (lambda () -> i64 (traps-clean a kind mode (specials kind mode))))))
+      (must! (fx= code 0) (cat "finite input trapped in kernel " (str kind) " mode " (str mode) ": " (str code)))
+      (no-traps! a (cdr ks)))))
+
+;; The forked checks for one arm.
+(def- children! ((a Api) (label str)) -> i64 (!io !ffi !try)
+  (if (and (guard-hits! a 0 17 0) (guard-hits! a 1 0 0) (guard-hits! a 1 1 0) (guard-hits! a 2 0 0)
+           (guard-hits! a 3 0 0) (guard-hits! a 3 1 0))
+    (say! (cat "[PASS] " label ": one word past either end of every operand hits its exact guard page"))
+    (say! (cat "[SKIP] " label " guard hits: fixed test page not available")))
+  (if (size-hits! a) (say! (cat "[PASS] " label ": 2^30 elements accepted, 2^30 + 1 refused"))
+    (say! (cat "[SKIP] " label " 2^30 acceptance: TiB test addresses not available")))
+  (if (= (c-dlsym 0 "feenableexcept") 0) (say! (cat "[SKIP] " label " live FP traps: feenableexcept not found"))
+    (progn
+      (no-traps! a '((0 33) (1 0) (1 1) (2 0) (3 0) (3 1)))
+      (must! (fx= (child! (lambda () -> i64 (traps-fire a))) 1008) "infinity minus infinity did not trap")
+      (say! (cat "[PASS] " label ": finite input never traps under feenableexcept, inf - inf does")))))
+
+;; ---- Loading and dispatch ----
+
+;; Address of an exported symbol.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym lib name))) (setup! (not (= p 0)) (cat "missing symbol " name)) p))
+
+;; Load a library and initialize its dispatch word. The probe must match exactly.
+(def- load! ((so str) (wide bool) (vg bool)) -> Api !ffi
+  (let ((lib (c-dlopen so 2)))
+    (setup! (not (= lib 0)) (cat "cannot load " so))
+    (let ((has (entry lib "v256_geom3d_has_avx2")))
+      (must! (fx= (call-c-fn (c-fn () -> i64) has) 0) "dispatch must be scalar before init")
+      (must! (fx= (call-c-fn (c-fn (i64) -> i64) (entry lib "v256_geom3d_init") (if wide 0 1)) 0) "init")
+      (must! (fx= (call-c-fn (c-fn () -> i64) has) (if wide 1 0)) (cat "dispatch of " so)))
+    (make-api lib (entry lib "v256_geom3d_cdist3d_f32") (entry lib "v256_geom3d_transform4x4_f32")
+              (entry lib "v256_geom3d_quat_rot_f32") (entry lib "v256_geom3d_ray_aabb_f32")
+              (c-dlsym lib "v256_geom3d_marks") wide vg)))
+
+;; Unload an arm.
+(def- unload! ((a Api)) -> i64 !ffi (setup! (fx= (c-dlclose (api-lib a)) 0) "dlclose"))
+
+;; ALIEN_NO_AVX2 with any non-empty value turns the wide arm off.
+(def- env-off? () -> bool !exec
+  (let ((v (sh/getenv "ALIEN_NO_AVX2"))) (and (stringp v) (not (equal v "")))))
+
+;; ALIEN_V256_ZERO_PROBE=1 pretends that the host has no AVX2.
+(def- zero-probe? () -> bool !exec (equal (sh/getenv "ALIEN_V256_ZERO_PROBE") "1"))
+
+;; Set or unset ALIEN_NO_AVX2.
+(def- env-set! ((v (? str))) -> i64 !ffi
+  (setup! (fx= (if (stringp v) (c-setenv "ALIEN_NO_AVX2" v 1) (c-unsetenv "ALIEN_NO_AVX2")) 0) "setenv"))
+
+;; The switch reads unset and empty as on, and everything else as off.
+(def- env-rule! () -> i64 (!exec !ffi)
+  (let ((old (sh/getenv "ALIEN_NO_AVX2"))
+        (off? (lambda ((v (? str))) -> bool (progn (env-set! v) (env-off?)))))
+    (let ((ok (and (not (off? nil)) (not (off? "")) (off? "0") (off? "1") (off? "yes") (off? "no"))))
+      (env-set! old)
+      (must! ok "ALIEN_NO_AVX2 rule")
+      (must! (equal (sh/getenv "ALIEN_NO_AVX2") old) "ALIEN_NO_AVX2 was not restored"))))
+
+;; An independent object runs CPUID and XGETBV, whatever the environment says.
+(def- probe-source () -> str
+  ";; AVX2, FMA, F16C and YMM state.\n(def probe () -> i64\n  (return (cpu-probe-avx2-fma)))\n")
+
+;; True when this host can run the wide arm.
+(def- host-wide? ((alien str) (cc (list str)) (dir str)) -> bool (!exec !ffi !fs)
+  (let ((b (cat dir "/probe")))
+    (write-file (cat b ".als") (probe-source))
+    (run! (list alien "--file" (cat b ".als") "--target" "x86-64-linux" "-O1" "--allow-fp-simd"
+                "--out-obj" (cat b ".o")))
+    (link! cc (cat b ".o") (cat b ".so"))
+    (let* ((lib (c-dlopen (cat b ".so") 2)) (_ (setup! (not (= lib 0)) "cannot load the probe"))
+           (yes (call-c-fn (c-fn () -> i64) (entry lib "probe"))))
+      (c-dlclose lib)
+      (fx= yes 1))))
+
+;; ---- Builds ----
+
+;; Link one freestanding object as a shared library.
+(def- link! ((cc (list str)) (obj str) (so str)) -> i64 !exec
+  (run! (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj))))
+
+;; Compile for x86-64 Linux with the IR verifier on.
+(def- compile! ((alien str) (src str) (opt str) (obj str) (more (list str))) -> i64 !exec
+  (run! (append (list alien "--file" src "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir" "--out-obj" obj)
+                more)))
+
+;; Leaves of a disassembly as (name ymm legacy vzeroupper zmm) counts, one entry per symbol. legacy counts
+;; instructions that touch an XMM register without a VEX prefix.
+(def- leaf-counts ((ls (list str)) (cur (list any)) (acc (list (list any)))) -> (list (list any))
+  (if (null ls) (reverse (cons cur acc))
+    (let* ((ln (car ls)) (tab (string-find ln ":\t" 0)))
+      (cond
+        ((s/ends-with ln ">:")
+         (let ((name (sub ln (fx+ 1 (string-find ln "<" 0)) (fx- (len ln) 2))))
+           (leaf-counts (cdr ls) (list name 0 0 0 0) (cons cur acc))))
+        ((fx< tab 0) (leaf-counts (cdr ls) cur acc))
+        (t (let* ((ins (sub ln (fx+ tab 2) (len ln)))
+                  (hit (lambda ((yes bool) (k i64)) -> i64 (fx+ (nth k cur) (if yes 1 0)))))
+             (leaf-counts (cdr ls)
+               (list (nth 0 cur) (hit (s/contains ins "%ymm") 1)
+                     (hit (and (s/contains ins "%xmm") (not (s/starts-with ins "v"))) 2)
+                     (hit (s/starts-with ins "vzeroupper") 3) (hit (s/contains ins "%zmm") 4))
+               acc)))))))
+
+;; Only the five run leaves use YMM registers, and they hold no legacy SSE instruction at all. The IR
+;; verifier already proves that no leaf returns or calls with dirty upper halves, so no legacy SSE
+;; instruction can run with them dirty.
+(def- audit-leaves! ((cs (list (list any))) (wide i64)) -> i64
+  (if (null cs) (must! (fx= wide 5) (cat "expected 5 YMM leaves, found " (str wide)))
+    (let* ((c (car cs)) (y (fx> (nth 1 c) 0)))
+      (must! (fx= (nth 4 c) 0) (cat "ZMM in " (nth 0 c)))
+      (must! (or (not y) (and (s/ends-with (nth 0 c) "-run") (fx= (nth 2 c) 0) (fx> (nth 3 c) 0)))
+             (cat "mixed or uncleared YMM code: " (str c)))
+      (audit-leaves! (cdr cs) (if y (fx+ wide 1) wide)))))
+
+;; Verify one build: IR verifier, strict MIR and object check, no undefined symbol, clean disassembly.
+(def- build-audit! ((alien str) (dir str) (target str) (opt str)) -> i64 (!io !exec)
+  (let* ((obj (cat dir "/" target opt ".o")) (tag (cat target " " opt))
+         (nm (progn
+               (run! (list alien "--file" (src-path) "--target" target opt "--allow-fp-simd" "--verify-ir"
+                           "--out-obj" obj "--emit-mir" (cat obj ".mir")))
+               (run! (list (sh/getenv-or "ALIEN_IR_VERIFY" "build/alien-ir-verify") "--air-file" (cat obj ".mir")
+                           "--obj-file" obj "--target" target "--strict-unpriv" "--allow-fp-simd"))
+               (sh/exec-cmd (list "nm" "-u" obj) "")))
+         (dump (sh/exec-cmd (list "objdump" "-d" "--no-show-raw-insn" obj) "")))
+    (if (fx= (at nm 0) 127) (say! (cat "[SKIP] " tag " undefined symbols: nm not found"))
+      (must! (and (fx= (at nm 0) 0) (equal (s/trim (at nm 1)) "")) (cat tag " has undefined symbols")))
+    (say! (cat "[PASS] " tag ": IR and object verified"))
+    (if (fx= (at dump 0) 127) (say! (cat "[SKIP] " tag " disassembly: objdump not found"))
+      (progn (must! (fx= (at dump 0) 0) "objdump")
+             (audit-leaves! (leaf-counts (s/split-lines (at dump 1)) (list "" 0 0 0 0) nil) 0)
+             (say! (cat "[PASS] " tag ": no legacy SSE in YMM leaves"))))))
+
+;; ---- Marked copies ----
+
+;; Position of text at or after i. It must be there.
+(def- find! ((src str) (text str) (i i64)) -> i64
+  (let ((j (string-find src text i))) (setup! (fx>= j 0) (cat "kernel source has no " text)) j))
+
+;; Replace old, which must occur inside the given leaf.
+(def- edit ((src str) (leaf str) (old str) (new str)) -> str
+  (let* ((f (find! src (cat " " leaf " ((") 0)) (i (find! src old f)) (next (string-find src "\n(def" f)))
+    (setup! (or (fx< next 0) (fx< i next)) (cat leaf " has no " old))
+    (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src)))))
+
+;; Count finished vector blocks at the point where a run leaf steps to its next block, after its last store.
+(def- mark ((leaf str) (step str) (kind i64) (src str)) -> str
+  (edit src leaf step (cat "(static-atomic-xadd! vg3_blocks " (str (fxshl 1 (fx* 16 kind))) " :relaxed)\n      " step)))
+
+;; The kernels with block counters and an export that returns and clears them.
+(def- mark-tiny ((src str)) -> str
+  (edit src "vg3-tiny-run" "(while (<= j last)"
+        "(while (<= j last)\n      (static-atomic-xadd! vg3_tiny_scans 1 :relaxed)"))
+
+(def- marked ((src str)) -> str
+  (cat "(static-i64 vg3_blocks 0 :atomic)\n(static-i64 vg3_tiny_scans 0 :atomic)\n"
+       (->> src
+         (mark "vg3-cdist-run" "(set! j\n" 0)
+         (mark "vg3-transform-run" "(set! i\n" 1)
+         (mark "vg3-quat-run" "(set! i\n" 2)
+         (mark "vg3-ray-run" "(set! i\n" 3)
+         (mark-tiny))
+       "\n;; Take the block counts.\n(def v256_geom3d_marks () -> i64\n"
+       "  (return (static-atomic-xchg! vg3_blocks 0 :relaxed)))\n"
+       ";; Take the tiny-run look-ahead block scan count.\n(def v256_geom3d_tiny_scans () -> i64\n"
+       "  (return (static-atomic-xchg! vg3_tiny_scans 0 :relaxed)))\n"))
+
+;; ---- Planted faults ----
+
+;; Short constructors. Wide faults need the AVX2 arm to show.
+(def- fw ((name str) (leaf str) (old str) (new str)) -> Fault (make-fault name "wide" leaf old new))
+;; Faults that the scalar arm shows on any host.
+(def- fa ((name str) (leaf str) (old str) (new str)) -> Fault (make-fault name "any" leaf old new))
+
+;; Faults in the vector leaves and their drivers.
+(def- wide-faults () -> (list Fault)
+  (let ((r "vg3-cdist-run") (x "vg3-transform-run") (q "vg3-quat-run") (y "vg3-ray-run"))
+    (list
+      (fw "cdist x from y" r "(v256-sub-f32 ax vx)" "(v256-sub-f32 ay vx)")
+      (fw "cdist y sign" r "(v256-sub-f32 ay vy)" "(v256-add-f32 ay vy)")
+      (fw "cdist z sign" r "(v256-sub-f32 az vz)" "(v256-add-f32 az vz)")
+      (fw "cdist no range limit" r "0x5d800000" "0x7f7fffff")
+      (fw "cdist no underflow limit" r "0x0d800000" "0")
+      (fw "cdist third-order term" r "0x3ec00000" "0x3f000000")
+      (fw "cdist no residual step" r "(v256-fmadd-f32 rest (v256-mul-f32 y1 half) g)" "g")
+      (fw "cdist row base" r "(v256-storeu-f32 out (+ base j)" "(v256-storeu-f32 out j")
+      (fw "cdist reads past the row" r "(- m 8)" "(- m 7)")
+      (fw "cdist drops the last block" r "(t last)" "(t m)")
+      (fw "cdist source x limit" "vg3-cdist-wide" "(> (bit-and ab 0x7fffffff) limit)" "(= 0 1)")
+      (fw "cdist source y limit" "vg3-cdist-wide" "(> (bit-and bb 0x7fffffff) limit)" "(= 0 1)")
+      (fw "cdist source z limit" "vg3-cdist-wide" "(> (bit-and cb 0x7fffffff) limit)" "(= 0 1)")
+      (fw "cdist short repair" "vg3-cdist-wide" "base at end)" "base at (- end 1))")
+      (fw "cdist dispatch at 9" "v256_geom3d_cdist3d_f32" "(>= m 8)" "(>= m 9)")
+      (fw "repair past the end" "vg3-repair-end" "(+ i span) n)))" "(+ i span) (+ i span))))")
+      (fw "repair skips the rest" "vg3-resume" "(- n 8))))" "n)))")
+      (fw "transform coefficient" x "(v256-set1-i32 a)" "(v256-set1-i32 b)")
+      (fw "transform translation" x "(v256-set1-i32 d)" "(v256-set1-i32 c)")
+      (fw "transform no compensation" x "(v256-sub-f32 s3 neg)" "s3")
+      (fw "transform drops a product error" x
+          "(v256-fmadd-f32 (v256-cast-i256->f32 (v256-set1-i32 (bit-xor b 0x80000000))) y q)"
+          "(v256-setzero-f32)")
+      (fw "transform drops a sum error" x "(v256-sub-f32 t2 u)" "(v256-setzero-f32)")
+      (fw "transform no point limit" x "0x53800000" "0x7f7fffff")
+      (fw "transform no weight floor" x "0x2b800000" "0")
+      (fw "transform no cancellation limit" x "(v256-max-f32 mag weight)"
+          "(v256-cast-i256->f32 (v256-set1-i32 0x7f000000))")
+      (fw "transform one reciprocal step" x "(set! inv (v256-fmadd-f32 v (v256-fmadd-f32 e e e) v))" "(set! inv v)")
+      (fw "transform output order" x "(= r 1)" "(= r 2)")
+      (fw "transform drops the last block" x "(t last)" "(t n)")
+      (fw "matrix no limit" "vg3-matrix-ok" "0x53800000" "0x7f7fffff")
+      (fw "matrix weight row unchecked" "vg3-transform-wide" "(+ 12 (* mode 4))" "12")
+      (fw "transform dispatch at 9" "v256_geom3d_transform4x4_f32" "(>= n 8)" "(>= n 9)")
+      (fw "quaternion x cross" q "(v256-sub-f32 (v256-mul-f32 b (v256" "(v256-add-f32 (v256-mul-f32 b (v256")
+      (fw "quaternion y cross" q "(v256-sub-f32 (v256-mul-f32 c (v256" "(v256-add-f32 (v256-mul-f32 c (v256")
+      (fw "quaternion z cross" q "(v256-sub-f32 (v256-mul-f32 a (v256" "(v256-add-f32 (v256-mul-f32 a (v256")
+      (fw "quaternion scalar part" q "(v256-fmadd-f32 d tx" "(v256-fmadd-f32 c tx")
+      (fw "quaternion no upper limit" q "0x58800000" "0x7f7fffff")
+      (fw "quaternion no lower limit" q "0x26800000" "0")
+      (fw "quaternion non-finite unchecked" q "0x7f7fffff" "0x7fffffff")
+      (fw "quaternion no clamp" q "0x7e800000" "0x7f7fffff")
+      (fw "quaternion no floor" q "0x27800000" "0")
+      (fw "quaternion reciprocal guess" q "0x7ef311c7" "0x7e800000")
+      (fw "quaternion dispatch at 9" "v256_geom3d_quat_rot_f32" "(>= n 8)" "(>= n 9)")
+      (fw "ray no operand limit" y "0x58800000" "0x7f7fffff")
+      (fw "ray accepts tiny directions" y "(!= (bit-and (v256-movemask-i8 moving) slow) 0)" "(= 0 1)")
+      (fw "ray one inverted box" y "(v256-sub-f32 s0 s1)" "(v256-sub-f32 s0 s0)")
+      (fw "ray inverted boxes" y "(v256-sub-f32 v0 v1)" "(v256-sub-f32 v0 v0)")
+      (fw "ray parallel below" y "(v256-cmpgt-i32 (v256-cast-f32->i256 a) zero)" "zero")
+      (fw "ray parallel above" y "(v256-cmpgt-i32 (v256-cast-f32->i256 (v256-xor-f32 b sign)) zero)" "zero")
+      (fw "ray parallel interval" y "(v256-xor-f32 unbounded sign)" "unbounded")
+      (fw "ray reciprocal guess" y "0x7ef311c7" "0x7e800000")
+      (fw "ray exit bound" y "(v256-min-f32 (v256-max-f32 a b) leave)" "(v256-max-f32 (v256-max-f32 a b) leave)")
+      (fw "ray trusts grazes" y "0x358637bd" "0")
+      (fw "ray miss value" y "0xbf800000" "0xc0000000")
+      (fw "ray skips z" y "(< axis 3)" "(< axis 2)")
+      (fw "ray low broadcast limit" "vg3-ray-ok" "(> (bit-and bits 0x7fffffff) 0x58800000)" "(= 0 1)")
+      (fw "ray high broadcast limit" "vg3-ray-ok" "(> (bit-and (shr bits 32) 0x7fffffff) 0x58800000)" "(= 0 1)")
+      (fw "ray dispatch at 9" "v256_geom3d_ray_aabb_f32" "(>= n 8)" "(>= n 9)"))))
+
+;; Faults in the scalar arm and in validation.
+(def- scalar-faults () -> (list Fault)
+  (let ((c "vg3-check") (cd "v256_geom3d_cdist3d_f32") (tf "v256_geom3d_transform4x4_f32")
+        (qr "v256_geom3d_quat_rot_f32") (ra "v256_geom3d_ray_aabb_f32"))
+    (list
+      (fa "scalar cdist z" "vg3-cdist-range" "(f64* z z)" "(f64* z y)")
+      (fa "positive overflow" "vg3-round" "0x7f800000" "0x7f7fffff")
+      (fa "negative overflow" "vg3-round" "0xff800000" "0x7f800000")
+      (fa "scalar row y" "vg3-row" "(+ b 1)" "b")
+      (fa "scalar row translation" "vg3-row" "(+ b 3)" "(+ b 2)")
+      (fa "scalar zero weight" "vg3-project" "(= (f64-eq w 0.0) 1)" "(= 0 1)")
+      (fa "scalar rotation sign" "vg3-quat-range" "(f64- (f64* b z) (f64* c y))" "(f64+ (f64* b z) (f64* c y))")
+      (fa "scalar zero quaternion" "vg3-quat-range" "(= (f64-eq s 0.0) 1)" "(= 0 1)")
+      (fa "scalar parallel side" "vg3-ray-slab" "(f64-lt o lo)" "(f64-gt o lo)")
+      (fa "scalar inverted box" "vg3-ray-slab" "(f64-gt lo hi)" "(f64-gt lo 1.0e300)")
+      (fa "scalar slab order" "vg3-ray-slab" "(f64-min a b)" "(f64-max a b)")
+      (fa "scalar start inside" "vg3-ray-range" "(f64-max 0.0 xl)" "(f64-max -9.0 xl)")
+      (fa "ray pack order" "vg3-ray-pack" "(+ slot 3)" "slot")
+      (fa "null accepted" "vg3-bad-bytes" "(= p 0)" "(= 0 1)")
+      (fa "wrap accepted" "vg3-bad-bytes" "(u< (+ p bytes) p)" "(= 0 1)")
+      (fa "length accepted" c "(u> n 2305843009213693951)" "(= 0 1)")
+      (fa "short frame accepted" c "(< flen (* slots 16))" "(= 0 1)")
+      (fa "last slot word shared" c "(u< a (+ b bl))" "(u< a (- (+ b bl) 4))")
+      (fa "last output word shared" c "(u< b end)" "(u< b (- end 4))")
+      (fa "last frame word shared" c "(u< a (+ fa flen))" "(u< a (- (+ fa flen) 4))")
+      (fa "first frame word shared" c "(u< fa end)" "(u< fa (- end 4))")
+      (fa "32-bit slot length" c "(u< a (+ b bl))" "(u< a (+ b (bit-and bl 0xffffffff)))")
+      (fa "32-bit output length" c "(+ a al)" "(+ a (bit-and al 0xffffffff))")
+      (fa "empty slot overlaps" c "(> bl 0)" "(>= bl 0)")
+      (fa "empty output overlaps" c "(> al 0)" "(>= al 0)")
+      (fa "lengths unchecked" "vg3-fit" "(+ (* i 2) 1)) n)" "(+ (* i 2) 1)) 0)")
+      (fa "cdist n limit" cd "(u> n 1073741824)" "(u> n 1073741825)")
+      (fa "cdist m limit" cd "(u> m 1073741824)" "(u> m 1073741825)")
+      (fa "cdist z length" cd "(call-leaf vg3-fit f 1 4 n)" "(call-leaf vg3-fit f 1 3 n)")
+      (fa "cdist target length" cd "(call-leaf vg3-fit f 4 7 m)" "(call-leaf vg3-fit f 4 6 m)")
+      (fa "transform n limit" tf "(u> n 1073741824)" "(u> n 1073741825)")
+      (fa "transform mode" tf "(u> mode 1)" "(u> mode 2)")
+      (fa "transform outputs" tf "f flen 7 3)" "f flen 7 2)")
+      (fa "transform matrix length" tf "(call-leaf vg3-fit f 6 7 16)" "(call-leaf vg3-fit f 6 7 15)")
+      (fa "quaternion n limit" qr "(u> n 1073741824)" "(u> n 1073741825)")
+      (fa "quaternion outputs" qr "f flen 10 3)" "f flen 10 2)")
+      (fa "quaternion lengths" qr "(call-leaf vg3-fit f 0 10 n)" "(call-leaf vg3-fit f 0 9 n)")
+      (fa "ray n limit" ra "(u> n 1073741824)" "(u> n 1073741825)")
+      (fa "ray mode" ra "(u> mode 1)" "(u> mode 2)")
+      (fa "ray slots" ra "f flen 13 1)" "f flen 12 1)"))))
+
+;; All planted faults.
+(def- faults () -> (list Fault) (append (wide-faults) (scalar-faults)))
+
+;; Job --fault i dir: build marked fault i and run the witness on the arm that shows it. Fault -1 is a
+;; comment-only change. Exit code 0 means that it survived.
+(def- fault-job! ((i i64) (dir str)) -> i64 (!io !exec !ffi !fs !fs-ro !try)
+  (let* ((alien (sh/getenv-or "ALIEN" "build/alien")) (cc (ch/cc-command)) (src (read-file (src-path)))
+         (f (if (fx< i 0) (fa "comment" "vg3-round" "0x7f800000" "0x7f800000 ;; +inf\n") (nth i (faults))))
+         (b (cat dir "/fault" (str i))) (wide (or (fx< i 0) (equal (fault-scope f) "wide"))))
+    (write-file (cat b ".als") (marked (edit src (fault-leaf f) (fault-old f) (fault-new f))))
+    (compile! alien (cat b ".als") "-O2" (cat b ".o") '("--allow-static-mut"))
+    (link! cc (cat b ".o") (cat b ".so"))
+    (run! (list "cp" (cat b ".so") (cat b "-off.so")))
+    (setup! (fx= (catch-segv!) 0) "sigaction")
+    (let ((off (load! (cat b "-off.so") nil nil)) (on (if (and wide (not (equal (sh/getenv "ALIEN_GEOM3D_SCALAR") "1")))
+                                                        (load! (cat b ".so") t nil) nil)))
+      (if (null on) 0 (witness! on off))
+      (if (or (null on) (fx< i 0)) (witness! off off) 0))))
+
+;; Text from the failed check on, or the whole output.
+(def- fail-line ((out str)) -> str
+  (let ((i (string-find out "[CHECK-FAIL]" 0)))
+    (if (fx< i 0) (s/trim out) (s/trim (car (s/split-lines (sub out i (len out))))))))
+
+;; Judge the jobs. A fault is caught by a failed check, or by an access that leaves an operand, for which
+;; on-segv has its own exit codes.
+(def- judge! ((rs (list any)) (n i64)) -> i64 !io
+  (if (null rs) n
+    (let* ((r (car rs)) (i (at r 0)) (rc (at r 1)) (out (cat (at r 2) (at r 3))))
+      (if (fx< i 0)
+        (progn (must! (fx= rc 0) (cat "the comment-only change failed: " out))
+               (say! "[PASS] comment-only change survives") (judge! (cdr rs) n))
+        (let ((segv (or (fx= rc 99) (and (fx>= rc 42) (fx<= rc 44)))) (name (fault-name (nth i (faults)))))
+          (must! (or segv (and (not (fx= rc 0)) (s/contains out "[CHECK-FAIL]")))
+                 (cat "planted fault not caught: " name " (exit " (str rc) ") " out))
+          (say! (cat "[PASS] caught " name ": " (if segv "left an operand" (fail-line out))))
+          (judge! (cdr rs) (fx+ n 1)))))))
+
+;; Indices of the faults that this host can show.
+(def- runnable ((fs (list Fault)) (i i64) (wide bool)) -> (list i64)
+  (if (null fs) nil
+    (let ((rest (runnable (cdr fs) (fx+ i 1) wide)))
+      (if (or wide (equal (fault-scope (car fs)) "any")) (cons i rest) rest))))
+
+;; First word of every line.
+(def- digests ((ls (list str))) -> (list str)
+  (cond ((null ls) nil) ((fx< (len (car ls)) 64) (digests (cdr ls))) (t (cons (sub (car ls) 0 64) (digests (cdr ls))))))
+
+;; True when no string repeats.
+(def- distinct? ((xs (list str))) -> bool
+  (or (null xs) (and (null (member (car xs) (cdr xs))) (distinct? (cdr xs)))))
+
+;; Object files of fault jobs.
+(def- fault-objects ((dir str) (is (list i64))) -> (list str)
+  (if (null is) nil (cons (cat dir "/fault" (str (car is)) ".o") (fault-objects dir (cdr is)))))
+
+;; Specifications for parallel fault jobs.
+(def- fault-jobs ((exe str) (dir str) (is (list i64)) (env (list any))) -> (list any)
+  (if (null is) nil
+    (cons (vec (car is) (list exe "--fault" (str (car is)) dir) env nil 120) (fault-jobs exe dir (cdr is) env))))
+
+;; Run every fault. Each one must also change the object code in its own way, and the comment must not.
+(def- faults! ((alien str) (dir str) (wide bool)) -> i64 (!io !exec !ffi !fs !fs-ro !try !actors !dyn)
+  (let* ((is (runnable (faults) 0 wide)) (exe (car (sys-argv))) (all (cons -1 is))
+         (env (if wide nil (list (cons "ALIEN_GEOM3D_SCALAR" "1"))))
+         (rs (sh/run-parallel (let ((n (sh/nproc))) (if (fx< n 8) n 8)) (fault-jobs exe dir all env)))
+         (caught (judge! rs 0)))
+    (write-file (cat dir "/base.als") (marked (read-file (src-path))))
+    (compile! alien (cat dir "/base.als") "-O2" (cat dir "/base.o") '("--allow-static-mut"))
+    (let* ((r (sh/exec-cmd (append (list "sha256sum" (cat dir "/base.o")) (fault-objects dir all)) ""))
+           (ds (digests (s/split-lines (at r 1)))))
+      (setup! (and (fx= (at r 0) 0) (fx= (length ds) (fx+ 2 (length is)))) "sha256sum")
+      (must! (equal (car ds) (cadr ds)) "the comment-only change altered the object")
+      (must! (distinct? (cdr ds)) "two planted faults build the same object"))
+    (must! (fx= caught (length is)) "fault count")
+    (if wide 0 (say! (cat "[SKIP] " (str (fx- (length (faults)) caught)) " planted faults: need AVX2")))
+    (say! (cat "[PASS] " (str caught) " planted faults caught, all with distinct object code"))))
+
+;; ---- Benchmark ----
+
+;; Words of a job context: kernel, kind, n, mode, repeats, then a frame per chunk and a result per chunk.
+(def- bench-word ((ctx int) (i i64)) -> i64 !ffi (ffi-read-i64-fx ctx (fx* 8 i)))
+
+;; Repeat one call. Returns 1 when every call succeeded.
+(def- bench-repeat ((f i64) (kind i64) (n i64) (mode i64) (frame i64) (reps i64)) -> i64 !ffi
+  (if (fx= reps 0) 1
+    (let ((rc (if (fx= kind 2) (call-c-fn (c-fn (i64 c-ptr i64) -> i64) f n frame 160)
+                (call-c-fn (c-fn (i64 i64 c-ptr i64) -> i64) f n mode frame (if (fx= kind 3) 208 112)))))
+      (if (fx= rc 0) (bench-repeat f kind n mode frame (fx- reps 1)) 0))))
+
+;; Run chunks [lo, hi) of a job.
+(def- bench-chunk ((lo i64) (hi i64) (ctx int)) -> i64 !ffi
+  (if (fx>= lo hi) 1
+    (let ((ok (bench-repeat (bench-word ctx 0) (bench-word ctx 1) (bench-word ctx 2) (bench-word ctx 3)
+                            (bench-word ctx (fx+ 5 lo)) (bench-word ctx 4))))
+      (ffi-write-i64 ctx (fx* 8 (fx+ 13 lo)) ok)
+      (if (fx= ok 1) (bench-chunk (fx+ lo 1) hi ctx) 0))))
+
+;; NaN-fill the outputs of all chunks.
+(def- bench-poison! ((xs (list Call))) -> i64 !ffi
+  (if (null xs) 0 (progn (poison! (call-bufs (car xs)) (call-outs (car xs))) (bench-poison! (cdr xs)))))
+
+;; Copy the outputs of all chunks into golden buffers, or compare with them.
+(def- bench-golden ((xs (list Call)) (r i64)) -> (list Buf) !ffi
+  (cond
+    ((null xs) nil)
+    ((fx= r (call-outs (car xs))) (bench-golden (cdr xs) 0))
+    (t (let* ((b (nth r (call-bufs (car xs)))) (g (buf-new (buf-n b) nil)))
+         (ffi-memcpy (buf-p g) (buf-p b) (fx* 4 (buf-n b)))
+         (cons g (bench-golden xs (fx+ r 1)))))))
+;; True when every output equals its golden copy.
+(def- bench-same? ((xs (list Call)) (r i64) (gs (list Buf))) -> bool !ffi
+  (cond
+    ((null xs) t)
+    ((fx= r (call-outs (car xs))) (bench-same? (cdr xs) 0 gs))
+    (t (and (fx= (c-memcmp (buf-p (nth r (call-bufs (car xs)))) (buf-p (car gs)) (fx* 4 (buf-n (car gs)))) 0)
+            (bench-same? xs (fx+ r 1) (cdr gs))))))
+
+;; Check all chunks against the f64 references.
+(def- bench-verify! ((xs (list Call)) (wide bool)) -> i64 !ffi
+  (if (null xs) 0 (progn (verify! (car xs) wide "benchmark" 0 0) (bench-verify! (cdr xs) wide))))
+
+;; Time one run of all 8 chunks in nanoseconds. Outputs are NaN-filled before it and compared with the
+;; verified result after it.
+(def- bench-run! ((pool tp/CpuPool) (ctx i64) (f i64) (xs (list Call)) (gs (list Buf))) -> i64 (!io !actors !ffi !try)
+  (bench-poison! xs)
+  (ffi-write-i64 ctx 0 f)
+  (let* ((t0 (sys-time-ns))
+         (r (tp/cpu-parallel-for-c! pool 8 1 (ffi-callback bench-chunk ((lo i64) (hi i64) (ctx c-ptr)) -> i64) ctx))
+         (ns (fx- (sys-time-ns) t0)))
+    (must! (and (eq (car r) 'ok) (equal (cdr r) (tp/cpu-pool-threads pool))) "benchmark dispatch")
+    (must! (bench-same? xs 0 gs) "benchmark output changed between runs")
+    (imax ns 1)))
+
+;; Insert into an ascending list.
+(def- insert ((n i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= n (car xs))) (cons n xs) (cons (car xs) (insert n (cdr xs)))))
+
+;; Median of an odd ascending list.
+(def- median ((xs (list i64))) -> i64 (nth (fx/ (length xs) 2) xs))
+
+;; Alternate both arms for k rounds and return the medians.
+(def- bench-pair ((pool tp/CpuPool) (ctx i64) (w i64) (b i64) (xs (list Call)) (gw (list Buf)) (gb (list Buf))
+                  (k i64) (ws (list i64)) (bs (list i64))) -> (pair i64 i64) (!io !actors !ffi !try)
+  (if (fx= k 0) (cons (median ws) (median bs))
+    (let* ((tb (bench-run! pool ctx b xs gb)) (tw (bench-run! pool ctx w xs gw)))
+      (bench-pair pool ctx w b xs gw gb (fx- k 1) (insert tw ws) (insert tb bs)))))
+
+;; n calls for the 8 chunks of a job, whose frames go into the context.
+(def- bench-calls ((ctx i64) (kind i64) (n i64) (mode i64) (i i64)) -> (list Call) !ffi
+  (if (fx= i 8) nil
+    (let ((x (call-new kind n mode t)))
+      (ffi-write-i64 ctx (fx* 8 (fx+ 5 i)) (buf-p (call-frame x)))
+      (cons x (bench-calls ctx kind n mode (fx+ i 1))))))
+
+;; Free all chunks.
+(def- bench-free! ((xs (list Call))) -> i64 !ffi (if (null xs) 0 (progn (call-free! (car xs)) (bench-free! (cdr xs)))))
+
+;; Entry point of one kernel.
+(def- kernel-of ((a Api) (kind i64)) -> i64
+  (cond ((fx= kind 0) (api-cdist a)) ((fx= kind 1) (api-transform a)) ((fx= kind 2) (api-quat a)) (t (api-ray a))))
+
+;; Picoseconds per item as nanoseconds with three decimals.
+(def- show-ns ((ps i64)) -> str
+  (let ((f (fxmod ps 1000))) (cat (str (fx/ ps 1000)) "." (if (fx< f 100) "0" "") (if (fx< f 10) "0" "") (str f))))
+
+;; Speedup with two decimals.
+(def- show-gain ((slow i64) (fast i64)) -> str
+  (let* ((c (fx/ (fx+ (fx* 100 slow) (fx/ fast 2)) fast)) (f (fxmod c 100)))
+    (cat (str (fx/ c 100)) "." (if (fx< f 10) "0" "") (str f) "x")))
+
+;; One benchmark row: 8 chunks of n items on 1 and on 8 threads.
+(def- bench-row! ((w Api) (b Api) (one tp/CpuPool) (eight tp/CpuPool) (label str) (kind i64) (n i64) (mode i64))
+    -> i64 (!io !actors !ffi !try)
+  (let* ((cb (buf-new 64 nil)) (ctx (buf-p cb)) (items (fx* n (if (fx= kind 0) mode 1)))
+         (reps (imax 1 (fx/ 200000 items))) (xs (bench-calls ctx kind n mode 0))
+         (fnw (kernel-of w kind)) (fnb (kernel-of b kind))
+         (gold (lambda ((f i64) (wide bool)) -> (list Buf)
+                 (progn (bench-poison! xs) (ffi-write-i64 ctx 0 f)
+                        (must! (fx= (bench-chunk 0 8 ctx) 1) "benchmark call")
+                        (bench-verify! xs wide) (bench-golden xs 0)))))
+    (ffi-write-i64 ctx 8 kind) (ffi-write-i64 ctx 16 n) (ffi-write-i64 ctx 24 mode) (ffi-write-i64 ctx 32 1)
+    (let* ((gw (gold fnw t)) (gb (gold fnb nil)) (_ (ffi-write-i64 ctx 32 reps))
+           (r1 (bench-pair one ctx fnw fnb xs gw gb 5 nil nil)) (r8 (bench-pair eight ctx fnw fnb xs gw gb 5 nil nil))
+           (per (lambda ((ns i64)) -> str (show-ns (fx/ (fx* 1000 ns) (fx* 8 (fx* items reps)))))))
+      (say! (cat "[BENCH] " label " n=" (str n) (if (fx= kind 0) (cat " m=" (str mode)) "")
+                  ": 1T " (show-gain (cdr r1) (car r1)) " (" (per (car r1)) " vs " (per (cdr r1)) " ns/item), 8T "
+                  (show-gain (cdr r8) (car r8)) " (" (per (car r8)) " vs " (per (cdr r8)) " ns/item)"))
+      (bufs-free! gw) (bufs-free! gb) (bench-free! xs) (buf-free! cb))))
+
+;; Short, cached and DRAM sizes for each kernel mode. Speed never fails the suite.
+(def- bench! ((w Api) (b Api)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((one (tp/cpu-pool-create 1)) (eight (tp/cpu-pool-create 8))
+         (row! (lambda ((label str) (kind i64) (n i64) (mode i64)) -> i64 (bench-row! w b one eight label kind n mode)))
+         (all! (lambda ((label str) (kind i64) (mode i64)) -> i64
+                 (progn (row! label kind 7 mode) (row! label kind 8 mode) (row! label kind 15 mode)
+                        (row! label kind 64 mode)
+                        (row! label kind 1024 mode) (row! label kind 262144 mode)))))
+    (must! (fx= (tp/cpu-pool-threads eight) 8) "benchmark needs 8 threads")
+    (say! "[BENCH] AVX2 vs scalar arm, -O2, unpinned, median of 5 interleaved samples, 8 chunks")
+    (row! "cdist" 0 1 7) (row! "cdist" 0 1 8) (row! "cdist" 0 1 15) (row! "cdist" 0 16 64) (row! "cdist" 0 16 1024)
+    (row! "cdist" 0 16 65536)
+    (all! "transform affine" 1 0) (all! "transform perspective" 1 1) (all! "quaternion" 2 0)
+    (all! "rays, one box" 3 0) (all! "boxes, one ray" 3 1)
+    (tp/cpu-pool-destroy! eight) (tp/cpu-pool-destroy! one)
+    0))
+
+;; ---- Suite ----
+
+;; Build, load and check both arms at one optimization level. marks selects the counting copy.
+(def- level! ((alien str) (cc (list str)) (dir str) (opt str) (marks bool) (wide bool) (vg bool))
+    -> i64 (!io !exec !ffi !fs !fs-ro !try)
+  (let* ((b (cat dir (if marks "/marked" "/plain") opt)) (src (if marks (cat b ".als") (src-path))))
+    (if marks (progn (write-file src (marked (read-file (src-path)))) 0) 0)
+    (compile! alien src opt (cat b ".o") (if marks '("--allow-static-mut") nil))
+    (link! cc (cat b ".o") (cat b ".so"))
+    (run! (list "cp" (cat b ".so") (cat b "-off.so")))
+    (let ((on (load! (cat b ".so") wide vg)) (off (load! (cat b "-off.so") nil vg)))
+      (setup! (equal marks (not (fx= (api-marks on) 0))) "block counters")
+      (witness! on off)
+      (say! (cat "[PASS] " (if marks "marked " "") opt (if wide " AVX2" " default (scalar)") " arm"))
+      (witness! off off)
+      (say! (cat "[PASS] " (if marks "marked " "") opt " forced scalar arm"))
+      (if (or marks vg) 0 (progn (children! on (cat opt " default")) (children! off (cat opt " forced scalar"))))
+      (unload! on) (unload! off))))
+
+;; The whole suite in a temporary directory.
+(def- suite! ((alien str) (cc (list str)) (dir str)) -> i64 (!io !exec !ffi !fs !fs-ro !try !actors !dyn)
+  (let* ((vg (under-valgrind?)) (host (and (not (zero-probe?)) (host-wide? alien cc dir)))
+         (wide (and host (not (env-off?)))))
+    (must! (and (not (valgrind-maps? "7f00-7f01 r-xp 0 00:1 1 /tmp/vgpreload_core-x.so")) (not (valgrind-maps? "")))
+           "Valgrind detection must need its directory")
+    (env-rule!)
+    (cond ((zero-probe?) (say! "[SKIP] AVX2 arm: ALIEN_V256_ZERO_PROBE=1"))
+          ((not host) (say! "[SKIP] AVX2 arm: host lacks AVX2, FMA, F16C or YMM state"))
+          ((not wide) (say! "[SKIP] AVX2 arm: ALIEN_NO_AVX2 is set")) (t 0))
+    (if vg (say! "[SKIP] FP flags, forked checks and planted faults under Valgrind") 0)
+    (build-audit! alien dir "x86-64-linux" "-O1") (build-audit! alien dir "x86-64-linux" "-O2")
+    (build-audit! alien dir "x86-64-linux" "-Os") (build-audit! alien dir "x86-64-none" "-O1")
+    (build-audit! alien dir "x86-64-none" "-O2") (build-audit! alien dir "x86-64-none" "-Os")
+    (level! alien cc dir "-O1" nil wide vg) (level! alien cc dir "-O2" nil wide vg)
+    (level! alien cc dir "-Os" nil wide vg)
+    (level! alien cc dir "-O1" t wide vg) (level! alien cc dir "-O2" t wide vg) (level! alien cc dir "-Os" t wide vg)
+    (if vg 0 (faults! alien dir wide))
+    (cond
+      ((not (equal (sh/getenv "ALIEN_V256_GEOM3D_BENCH") "1"))
+       (say! "[SKIP] benchmark: ALIEN_V256_GEOM3D_BENCH is not 1"))
+      ((or vg (not wide)) (say! "[SKIP] benchmark: needs the AVX2 arm outside Valgrind"))
+      (t (let ((w (load! (cat dir "/plain-O2.so") t nil)) (b (load! (cat dir "/plain-O2-off.so") nil nil)))
+           (bench! w b) (unload! w) (unload! b) (say! "[PASS] benchmark outputs"))))
+    (say! "[PASS] simd_v256_geom3d")
+    0))
+
+;; Entry point. Planted faults re-run this executable with --fault.
+(def main () -> i64 (!io !exec !ffi !fs !fs-ro !try !actors !dyn)
+  (let ((alien (sh/getenv-or "ALIEN" "build/alien")) (cc (ch/cc-command)) (args (cdr (sys-argv))))
+    (cond
+      ((equal (car args) "--fault") (fault-job! (s/parse-int-strict (nth 1 args)) (nth 2 args)) 0)
+      ((not (equal (ch/host-target) "x86-64-linux")) (say! "[SKIP-SUITE] simd_v256_geom3d: needs x86-64 Linux") 0)
+      ((not (sh/exec-p alien)) (say! (cat "[SKIP-SUITE] simd_v256_geom3d: " alien " not found")) 0)
+      ((null cc) (say! "[SKIP-SUITE] simd_v256_geom3d: no linker found") 0)
+      (t (sh/with-temp-dir "v256geom3d" (lambda ((dir str)) -> i64 (suite! alien cc dir)))))))
