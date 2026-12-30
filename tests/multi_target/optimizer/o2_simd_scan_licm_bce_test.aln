@@ -12,6 +12,7 @@
 (import str :as s)
 (import sh :as sh)
 (import runner_fixtures :only (safe-home-bin wasi-buffered-runner-js))
+(import sbce_edge_fixture :only (build-wide-params-acc build-guarded-param-blks build-edge-air))
 
 ;; Return env var value when non-empty, else fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec
@@ -319,12 +320,6 @@
        (build-multiloop-air-blks 0 n nil)
        " (block trp () (attrs cold) (trap (sym bounds)))))"))
 
-;; Build wide-param AIR-L lists `(params . (zero-args . pass-args))` for N header params (wide-param O(P) pin).
-(def- build-wide-params-acc ((i i64) (n i64) ps a0 ab)
-  (if (fx>= i n) (list (string-join (reverse ps) " ") (string-join (reverse a0) " ") (string-join (reverse ab) " "))
-    (let ((si (str i)))
-      (build-wide-params-acc (fx+ i 1) n (cons (cat "(k" si " i64)") ps) (cons "(i 0)" a0) (cons (cat "k" si) ab)))))
-
 ;; Build a single-loop AIR-L module with N header params to verify O(P) scaling in `xa-air-sbce-win-loop-fn`.
 (def- build-wide-param-air ((n i64)) -> str
   (let* ((ls (build-wide-params-acc 0 n nil nil nil))
@@ -337,19 +332,11 @@
          "(block trp () (attrs cold) (trap (sym bounds))) "
          "(block exit () (ret k0))))")))
 
-;; Build N guarded header-param blocks `g0 -> ... -> g{N-1} -> latch` + `N` dominated `l.ult`s (guarded-param O(P) pin).
-(def- build-guarded-param-blks ((i i64) (n i64) bs us)
-  (if (fx>= i n) (cons (string-join (reverse bs) " ") (string-join (reverse us) " "))
-    (let ((si (str i)) (nx (if (fx= (fx+ i 1) n) "latch" (cat "g" (str (fx+ i 1))))))
-      (build-guarded-param-blks (fx+ i 1) n
-        (cons (cat "(block g" si " () (= (p" si " i64) (l.add k" si " (i 16))) (= (c" si " b1) (l.le p" si " ln0)) (br c" si " " nx " exit))") bs)
-        (cons (cat "(= (u" si " b1) (l.ult p" si " ln0))") us)))))
-
 ;; Build a single-loop AIR-L module with N guarded header params to verify strictly linear O(P) scaling.
 (def- build-guarded-param-air ((n i64)) -> str
   (let* ((ls (build-wide-params-acc 0 n nil nil nil))
          (ps (nth 0 ls)) (a0 (nth 1 ls)) (ab (nth 2 ls))
-         (bu (build-guarded-param-blks 0 n nil nil)))
+         (bu (build-guarded-param-blks 0 n 1 nil nil)))
     (cat "(air-module m (func gp ((raw val ((kind u8-vec)))) -> (i64) (attrs (effects read trap) loop-opt) "
          "(block pre ((raw val ((kind u8-vec)))) (= (ln0 i64) (l.load (type i64) raw (i 3))) (jump hdr " a0 ")) "
          "(block hdr (" ps ") (attrs loop-header) (jump g0)) "
@@ -511,9 +498,13 @@
   (let ((r (sys-exec cmd "")))
     (cons (fx= (nth 0 r) 0) (s/trim (nth 1 r)))))
 
+;; Build the compiler invocation; use --file-arg for fixtures larger than a single argv element.
+(def- air-pass-argv ((compiler str) (mode str) (arg-kind str) (arg str)) -> (list str)
+  (list compiler "--call" "xa-air-sbce-run-air-str" "--arg" mode arg-kind arg "--raw"))
+
 ;; Run `xa-air-sbce-run-air-str` directly on synthetic AIR-L module `sexp` via `compiler`.
 (def- run-air-pass ((compiler str) (mode str) (sexp str)) -> (pair bool str) !exec
-  (let ((rr (sys-exec (list compiler "--call" "xa-air-sbce-run-air-str" "--arg" mode "--arg" sexp "--raw") "")))
+  (let ((rr (sys-exec (air-pass-argv compiler mode "--arg" sexp) "")))
     (if (and (fx= (nth 0 rr) 0) (not (equal (s/trim (nth 1 rr)) "ERR")))
       (cons t (s/trim (nth 1 rr)))
       (cons nil (cat mode " failed: " (cat (nth 1 rr) (nth 2 rr)))))))
@@ -859,18 +850,6 @@
                                           (fx+ (ck (and (car rc) (equal (cdr rc) base-out)) "Wasm32 -Os --wasm-compact (Node) == x86-64 -O0" (cdr rc))
                                                (ck (and (car rc2) (equal (cdr rc2) base-out)) "Wasm32 -O2 --wasm-compact (Node) == x86-64 -O0" (cdr rc2))))))))) 0))))))
 
-;; Two preheader edges. Every column has a guard and query, but only the last query fits its window.
-;; Changing just the final incoming operand must block the static fold (too many blocks to version).
-(def- build-edge-air ((n i64) differ) -> str
-  (let* ((last (fx- n 1)) (k (cat "k" (str last))) (ls (build-wide-params-acc 0 last nil nil nil))
-         (a (nth 1 ls)) (bu (build-guarded-param-blks 0 n nil nil)))
-    (cat "(air-module m (func edge ((raw val ((kind u8-vec))) (fl b1)) -> (i64) (attrs (effects read div) loop-opt) "
-         "(block pre ((raw val ((kind u8-vec))) (fl b1)) (= (ln0 i64) (l.load (type i64) raw (i 3))) "
-         "(br fl (hdr " a " (i 0)) (hdr " a (if differ " (i 1)" " (i 0)") "))) "
-         "(block hdr (" (nth 0 ls) " (" k " i64)) (attrs loop-header) (jump g0)) " (car bu)
-         " (block latch () " (cdr bu) " (= (q b1) (l.ult " k " ln0)) (jump hdr " (nth 2 ls) " " k ")) "
-         "(block exit () (ret k0))))")))
-
 ;; Each enclosing loop adds one header and one latch. All bodies overlap at the innermost query.
 (def- build-nested-air ((i i64) (n i64) hs ls) -> str
   (if (fx= i n)
@@ -884,27 +863,80 @@
         (cons (cat "(block h" s " ((k" s " i64)) (attrs loop-header) (jump " next "))") hs)
         (cons (cat "(block l" s " () (br c (h" s " k" s ") " out "))") ls)))))
 
-;; Time only the pass command. Use the best of three to exclude scheduling stalls, but validate every run.
-(def- win-best-us ((compiler str) (air str) (marker str) (want i64) (runs i64) (best i64)) -> i64 (!io !exec)
+;; Decode Bash time's seconds with exactly three decimal places; return -1 on invalid data.
+(def- elapsed-ms ((text str)) -> i64
+  (let* ((xs (s/split-str text ".")) (sec (if (pairp xs) (s/parse-int-strict (car xs)) nil))
+         (frac (if (fx= (len xs) 2) (cadr xs) "")) (ms (s/parse-int-strict frac)))
+    (if (and (fixnump sec) (fx>= sec 0) (fx= (len frac) 3) (fixnump ms) (fx>= ms 0) (fx< ms 1000))
+      (fx+ (fx* sec 1000) ms) -1)))
+
+;; The timer writes user+system CPU seconds after the compiler's own stderr.
+(def- compiler-cpu-us ((stderr str)) -> i64
+  (let* ((text (s/trim stderr)) (last-line (fx+ (s/last-index-of text "\n") 1))
+         (xs (s/split-ws (sub text last-line (len text)))))
+    (if (and (fx= (len xs) 3) (equal (car xs) "ALIEN_CPU_MS"))
+      (let ((u (elapsed-ms (cadr xs))) (s (elapsed-ms (nth 2 xs))))
+        (if (and (fx>= u 0) (fx>= s 0)) (fx* (fx+ u s) 1000) -1))
+      -1)))
+
+;; Measure the compiler, not scheduler wait. Start the timing record on its own line, even after partial stderr.
+;; Without Bash, 1 denotes a successful marker check only; callers must not interpret it as a time.
+(def- win-sample-us ((bash (? str)) (argv (list str)) (marker str) (want i64)) -> i64 (!io !exec)
+  (let* ((cmd (if bash (append (list bash "-p" "-c" "export LC_ALL=C; TIMEFORMAT=$'\\nALIEN_CPU_MS %3U %3S'; time \"$@\"" "bash") argv) argv))
+         (r (sys-exec cmd "")) (us (if bash (compiler-cpu-us (nth 2 r)) 1)))
+    (if (and (fx= (nth 0 r) 0) (fx= (count-sub (nth 1 r) marker 0 0) want) (fx> us 0)) us -1)))
+
+;; Keep the smallest positive timing until a sample fails; zero means no sample yet.
+(def- keep-us ((a i64) (b i64)) -> i64
+  (if (or (fx= a 0) (fx< b a)) b a))
+
+;; Sample the middle nested size three times too; it must keep all its loop markers.
+(def- win-best-us ((bash (? str)) (argv (list str)) (marker str) (want i64) (runs i64) (best i64)) -> i64 (!io !exec)
   (if (fx= runs 0) best
-    (let* ((start (sys-time-ns)) (r (run-air-pass compiler "win" air)) (us (fx/ (fx- (sys-time-ns) start) 1000)))
-      (if (or (not (car r)) (not (fx= (count-sub (cdr r) marker 0 0) want))) -1
-        (win-best-us compiler air marker want (fx- runs 1) (if (or (fx= best 0) (fx< us best)) us best))))))
+    (let ((us (win-sample-us bash argv marker want)))
+      (if (fx> us 0) (win-best-us bash argv marker want (fx- runs 1) (keep-us best us)) -1))))
+
+;; Run three adjacent pairs, reversing the middle pair to balance order effects.
+(def- win-pair-us ((bash (? str)) (a (list str)) (b (list str)) (marker str) (na i64) (nb i64)
+                   (runs i64) (lo i64) (hi i64)) -> (pair i64 i64) (!io !exec)
+  (if (fx= runs 0) (cons lo hi)
+    (let* ((ab (not (fx= runs 2)))
+           (first (win-sample-us bash (if ab a b) marker (if ab na nb)))
+           (second (if (fx> first 0) (win-sample-us bash (if ab b a) marker (if ab nb na)) -1)))
+      (if (and (fx> first 0) (fx> second 0))
+        (win-pair-us bash a b marker na nb (fx- runs 1) (keep-us lo (if ab first second)) (keep-us hi (if ab second first)))
+        (cons -1 -1)))))
+
+;; Keep both wide fold pins here. Count padded-edge growth in test-aln-tools, where CI has Valgrind.
+(def- check-padded-edge-folds ((compiler str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((a (jp dir "edge8000.airl")) (b (jp dir "edge16000.airl"))
+         (_a (write-file a (build-edge-air 400 20 nil))) (_b (write-file b (build-edge-air 800 20 nil)))
+         (lo (win-sample-us nil (air-pass-argv compiler "win" "--file-arg" a) "sbce-wl" 1))
+         (hi (win-sample-us nil (air-pass-argv compiler "win" "--file-arg" b) "sbce-wl" 1)))
+    (ck (and (fx> lo 0) (fx> hi 0)) "preheader edges: 8000->16000 padded params, late fold" "missing fold")))
 
 ;; Doubling params must stay below 3x; quadrupling nested depth must stay below 8x (quadratic: 16x).
-(def- check-window-work ((compiler str)) -> i64 (!io !exec)
-  (let* ((a (win-best-us compiler (build-edge-air 400 nil) "sbce-wl" 1 3 0))
-         (b (win-best-us compiler (build-edge-air 800 nil) "sbce-wl" 1 3 0))
-         (miss (run-air-pass compiler "win" (build-edge-air 800 t)))
-         (x (win-best-us compiler (build-nested-air 0 128 nil nil) "loop-header" 128 3 0))
-         (y (win-best-us compiler (build-nested-air 0 256 nil nil) "loop-header" 256 3 0))
-         (z (win-best-us compiler (build-nested-air 0 512 nil nil) "loop-header" 512 3 0)))
-    (fx+ (ck (and (fx> a 0) (fx> b 0) (fx< b (fx* 3 a)))
-             (cat "preheader edges: 400->800 params, late fold (us): " (str a) " -> " (str b)) "missing fold or nonlinear scan")
+(def- check-window-work ((compiler str) (dir str) (bash (? str))) -> i64 (!io !fs !exec)
+  (let* ((_note (if (null bash) (print "[SKIP] window-work CPU ratios: Bash unavailable; all marker checks still run") nil))
+         (a (air-pass-argv compiler "win" "--arg" (build-edge-air 400 1 nil)))
+         (b (air-pass-argv compiler "win" "--arg" (build-edge-air 800 1 nil)))
+         (edges (win-pair-us bash a b "sbce-wl" 1 1 3 0 0))
+         (miss (run-air-pass compiler "win" (build-edge-air 800 1 t)))
+         (x (air-pass-argv compiler "win" "--arg" (build-nested-air 0 128 nil nil)))
+         (y (air-pass-argv compiler "win" "--arg" (build-nested-air 0 256 nil nil)))
+         (z (air-pass-argv compiler "win" "--arg" (build-nested-air 0 512 nil nil)))
+         (nested (win-pair-us bash x z "loop-header" 128 512 3 0 0))
+         (mid (win-best-us bash y "loop-header" 256 3 0)))
+    (fx+ (ck (and (fx> (car edges) 0) (fx> (cdr edges) 0)
+                   (or (null bash) (and (fx> (cdr edges) (car edges)) (fx< (cdr edges) (fx* 3 (car edges))))))
+             (cat "preheader edges: 400->800 params, late fold" (if bash (cat " (CPU us): " (str edges)) "")) "missing fold or nonlinear scan")
          (fx+ (ck (and (car miss) (fx= (count-sub (cdr miss) "sbce-wl" 0 0) 0) (fx= (count-sub (cdr miss) "l.ult" 0 0) 801))
                   "preheader edges: disagreeing final argument blocks fold" (cdr miss))
-              (ck (and (fx> x 0) (fx> y 0) (fx> z 0) (fx< z (fx* 8 x)))
-                  (cat "nested loops: 128->256->512 (us): " (str x) " -> " (str y) " -> " (str z)) "missing loops or nonlinear scan")))))
+              (fx+ (ck (and (fx> (car nested) 0) (fx> mid 0) (fx> (cdr nested) 0)
+                            (or (null bash) (and (fx> (cdr nested) (car nested)) (fx< (cdr nested) (fx* 8 (car nested))))))
+                       (cat "nested loops: 128->256->512" (if bash (cat " (CPU us): " (str (list (car nested) mid (cdr nested)))) ""))
+                       "missing loops or nonlinear scan")
+                   (check-padded-edge-folds compiler dir))))))
 
 ;; Verify O(V + E + P + G + U) linear compile-time scaling across multi-fn, multi-loop, wide/guarded params, and descending/shrinking guards + ults.
 (def- check-linear-scaling ((alien str) (compiler str) (dir str)) -> i64 (!io !fs !exec)
@@ -1093,6 +1125,7 @@
          (aireval (env-or "AIR_EVAL" "build/alien-air-eval"))
          (qemu (find-tool "QEMU_AARCH64" "qemu-aarch64"))
          (node (find-tool "NODE" "node"))
+         (bash (sh/which "bash"))
          (objd0 (find-tool "LLVM_OBJDUMP" "llvm-objdump"))
          (objd (if (not (null objd0)) objd0 (find-tool "OBJDUMP" "objdump"))))
     (sh/with-temp-dir "alien-o2-simd-scan"
@@ -1133,8 +1166,8 @@
                (fg (check-gating-and-pins alien irv src dir objd))
                (ar (run-a64-parity alien src dir base-out qemu))
                (wr (run-wasm-parity alien src dir base-out node))
-               (fs (fx+ (check-linear-scaling alien compiler dir) (check-window-work compiler)))
+               (fs (fx+ (check-linear-scaling alien compiler dir) (check-window-work compiler dir bash)))
                (tot-f (fx+ fx0 (fx+ fu (fx+ fr3 (fx+ fr4 (fx+ fve (fx+ fr7 (fx+ fv (fx+ fg (fx+ (car ar) (fx+ (car wr) fs)))))))))))
-               (tot-sk (fx+ (cdr ar) (cdr wr))))
+               (tot-sk (fx+ (if bash 0 1) (fx+ (cdr ar) (cdr wr)))))
           (print (cat "o2_simd_scan_licm_bce_test: out=" base-out " fails=" (str tot-f) " skips=" (str tot-sk)))
           (if (and (fx= tot-f 0) (or (fx= tot-sk 0) (not (equal (env-or "ALIEN_NO_SKIP" "") "1")))) 0 1))))))

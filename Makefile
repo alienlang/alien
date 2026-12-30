@@ -5633,7 +5633,9 @@ $(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_BUILD)/
 	mkdir -p $(ML_RT_BUILD)
 	$(CC) -O3 -std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_W2C_LEAVES -DALIEN_ML_HAVE_C7B_LEAVES -pthread -DALIEN_ML_HAVE_GENERATED_PTX -DALIEN_ML_HAVE_W4E_LEAVES -I$(ML_RT_BUILD) "$<" $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o $(ML_CE_LEAVES_O) $(ML_C7B_RECSYS_LEAVES_O) -lm -ldl -o "$@"
 
-test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run
+test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run build/alien-compiler
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ALIEN_COMPILER="$(if $(ALN_TOOLS_BACKEND),$(abspath $(ALN_TOOLS_BACKEND)),$(ALIEN_COMPILER))" \
+		build/alien-run --lib-dir lib --lib-dir tests/multi_target tools/aln/test_sbce_edge_work.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/aln/test_aln_tools.aln build/aln "$(ALN_TOOLS_RECSYS)" "$(abspath $(ML_RT_BUILD))" "$(ALN_TOOLS_COMPILER)"
 
 # Fast (about 5 s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates,

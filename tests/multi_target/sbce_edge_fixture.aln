@@ -1,0 +1,30 @@
+;;; Shared AIR-L fixture for the window BCE preheader-edge regressions.
+(module sbce_edge_fixture
+  (export build-wide-params-acc build-guarded-param-blks build-edge-air)
+
+  ;; Build N header parameters, constant preheader operands and matching backedge operands.
+  (def build-wide-params-acc ((i i64) (n i64) ps a0 ab)
+    (if (fx>= i n) (list (string-join (reverse ps) " ") (string-join (reverse a0) " ") (string-join (reverse ab) " "))
+      (let ((si (str i)))
+        (build-wide-params-acc (fx+ i 1) n (cons (cat "(k" si " i64)") ps) (cons "(i 0)" a0) (cons (cat "k" si) ab)))))
+
+  ;; Build N guard blocks and dominated queries, one per group of stride parameters.
+  (def build-guarded-param-blks ((i i64) (n i64) (stride i64) bs us)
+    (if (fx>= i n) (cons (string-join (reverse bs) " ") (string-join (reverse us) " "))
+      (let* ((si (str i)) (ki (str (fx- (fx* (fx+ i 1) stride) 1)))
+             (nx (if (fx= (fx+ i 1) n) "latch" (cat "g" (str (fx+ i 1))))))
+        (build-guarded-param-blks (fx+ i 1) n stride
+          (cons (cat "(block g" si " () (= (p" si " i64) (l.add k" ki " (i 16))) (= (c" si " b1) (l.le p" si " ln0)) (br c" si " " nx " exit))") bs)
+          (cons (cat "(= (u" si " b1) (l.ult p" si " ln0))") us)))))
+
+  ;; Padding widens both incoming lists without exceeding the block cutoff; only the last query fits.
+  ;; Changing the final incoming operand must block the static fold (too many blocks to version).
+  (def build-edge-air ((n i64) (stride i64) differ) -> str
+    (let* ((last (fx- (fx* n stride) 1)) (k (cat "k" (str last))) (ls (build-wide-params-acc 0 last nil nil nil))
+           (a (nth 1 ls)) (bu (build-guarded-param-blks 0 n stride nil nil)))
+      (cat "(air-module m (func edge ((raw val ((kind u8-vec))) (fl b1)) -> (i64) (attrs (effects read div) loop-opt) "
+           "(block pre ((raw val ((kind u8-vec))) (fl b1)) (= (ln0 i64) (l.load (type i64) raw (i 3))) "
+           "(br fl (hdr " a " (i 0)) (hdr " a (if differ " (i 1)" " (i 0)") "))) "
+           "(block hdr (" (nth 0 ls) " (" k " i64)) (attrs loop-header) (jump g0)) " (car bu)
+           " (block latch () " (cdr bu) " (= (q b1) (l.ult " k " ln0)) (jump hdr " (nth 2 ls) " " k ")) "
+           "(block exit () (ret k0))))"))))

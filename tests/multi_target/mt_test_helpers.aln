@@ -10,7 +10,7 @@
     find-qemu-usr-local find-qemu-a64 find-qemu-a64-or-nil find-qemu-local-bin find-path-or-home-tool
     find-tool-or-fallback find-env-path-or-fallback find-env-file-path-or-fallback find-env-or-scan probe-dirs
     command-v-or-nil resolve-cmd which-or-empty find-host-cc find-a64-objdump find-ndk-bin-in-roots first-exec
-    first-exe mingw-import-libs exec-files wine-exec wine-run wine-server with-private-wine wine-skips-fail-p wine-verdict host-arch no-skip-mode-p no-skip-strict-mode-p no-skip-env-p file-exists-p file-nonempty-p sh-quote
+    first-exe mingw-import-libs exec-files wine-exec wine-run wine-server with-private-wine wine-skips-fail-p wine-verdict host-arch no-skip-mode-p no-skip-strict-mode-p ci-tools-required-p no-skip-env-p file-exists-p file-nonempty-p sh-quote
     sh-single-quote exec-argv exec-sh sh-out run-log-out-err run-log-cmd-rc run-log-stdout-stderr run-cmd run-bin
     run-bin-out-err run-rc-combined run-tgt run-expect build-and-run build-run lane-check ir-verify-file
     ir-verify-or-skip ok-marker-p fail-with-p combined-out out-nl-err compiler-supports-ffi-v2-p ck ck400 ck-detail
@@ -357,13 +357,26 @@
           (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
           (equal ci "1"))))
 
+  ;; Interpret a nonempty environment switch, allowing explicit 0 and optionally false to turn it off.
+  (def- skip-switch-on-p ((v (? str)) (allow-false bool)) -> bool
+    (and (stringp v) (fx> (len v) 0) (not (equal v "0")) (not (and allow-false (equal v "false")))))
+
+  ;; The strict skip switches shared by the tool gate and the existing suites.
+  (def- strict-skip-controls-p ((allow-false bool)) -> bool (!io !exec)
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (skip-switch-on-p (sh/getenv "ALIEN_NO_SKIP") allow-false)
+        (skip-switch-on-p (sh/getenv "ALIEN_STRICT_TESTS") allow-false)
+        (skip-switch-on-p (sh/getenv "CI") allow-false)))
+
   ;; True when SKIP must fail: --no-skip, or ALIEN_NO_SKIP, ALIEN_STRICT_TESTS, or CI set (not "0").
   (def no-skip-strict-mode-p () -> bool (!io !exec)
-    (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
-      (or (not (null (member "--no-skip" (sys-argv))))
-          (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
-          (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
-          (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+    (strict-skip-controls-p nil))
+
+  ;; Required developer tools also honor GitHub Actions and ALIEN_STRICT_CI; false is off here.
+  (def ci-tools-required-p () -> bool (!io !exec)
+    (or (strict-skip-controls-p t)
+        (skip-switch-on-p (sh/getenv "GITHUB_ACTIONS") t)
+        (skip-switch-on-p (sh/getenv "ALIEN_STRICT_CI") t)))
 
   ;; True when environment variable ALIEN_NO_SKIP is "1".
   (def no-skip-env-p () -> bool (!exec !try)
