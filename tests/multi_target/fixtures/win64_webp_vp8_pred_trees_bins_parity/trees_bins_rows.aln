@@ -1,0 +1,122 @@
+(import stats.trees_bins :as tb)
+(import observe :as o)
+(import str :as s)
+
+;; An integer for row i and feature j.
+(type Cell (fn (i64 i64) i64))
+
+;; Fill a row-major matrix with cell values times `unit`.
+(def- matrix ((v !f64-vec) (k i64) (dim i64) (unit f64) (f Cell)) -> f64-vec
+  (if (fx>= k (f64-vec-len v)) v
+    (matrix (f64-vec-set v k (f64* (f64 (f (fx/ k dim) (fxmod k dim))) unit)) (fx+ k 1) dim unit f)))
+
+;; The 64 bits of a double as a decimal number, so a change in any bit of a cut shows.
+(def- bits ((x f64)) -> str (str (f64->bits x)))
+
+;; Name a run of equal cuts; a run of one has no count.
+(def- run-text ((x str) (n i64)) -> str (if (fx= n 1) x (cat x "*" (str n))))
+
+;; List the cuts from i to n as runs of equal bits.
+(def- cut-runs ((v f64-vec) (i i64) (n i64) (x str) (k i64) (acc (list str))) -> str
+  (if (fx>= i n) (s/join-nonempty (reverse (cons (run-text x k) acc)) ",")
+    (let ((y (bits (f64-vec-ref v i))))
+      (if (equal x y) (cut-runs v (fx+ i 1) n x (fx+ k 1) acc)
+        (cut-runs v (fx+ i 1) n y 1 (cons (run-text x k) acc))))))
+
+;; Show the 255 cuts of each feature from j on.
+(def- features ((v f64-vec) (j i64) (dim i64) (acc (list str))) -> str
+  (if (fx>= j dim) (s/join-nonempty (reverse acc) "/")
+    (let ((at (fx* j 255)))
+      (features v (fx+ j 1) dim
+        (cons (cut-runs v (fx+ at 1) (fx+ at 255) (bits (f64-vec-ref v at)) 1 nil) acc)))))
+
+;; Show cuts, feature-major bins and row-major bins of one matrix.
+(def- bins ((name str) (rows i64) (dim i64) (unit f64) (f Cell)) -> nil !io
+  (let ((b (tb/bin-matrix (matrix (f64-vec-make (fx* rows dim) 0.0) 0 dim unit f) rows dim)))
+    (o/row (cat "cuts-" name) (features (tb/bins-thresholds b) 0 dim nil))
+    (o/row (cat "bins-" name) (o/bytes (tb/bins-ids b) 0 (fx* rows dim)))
+    (if (fx= dim 1) nil (o/row (cat "row-bins-" name) (o/bytes (tb/bins-row-ids b) 0 (fx* rows dim))))))
+
+;; Fold the bits of every cut into one number below 2147483647.
+(def- cut-digest ((v f64-vec) (i i64) (h int)) -> int
+  (if (fx>= i (f64-vec-len v)) h
+    (cut-digest v (fx+ i 1) (mod (+ (* h 48271) (+ (f64->bits (f64-vec-ref v i)) 1)) 2147483647))))
+
+;; Show digests of cuts, feature-major bins and row-major bins.
+(def- digests ((name str) (b tb/Bins)) -> nil !io
+  (o/row name
+    (cat (str (cut-digest (tb/bins-thresholds b) 0 7)) "," (str (o/digest (tb/bins-ids b) 0 7)) "," (str (o/digest (tb/bins-row-ids b) 0 7)))))
+
+;; Bin one matrix through both entry points; the second row starts with `tag`.
+(def- both-entries ((tag str) (rows i64) (dim i64) (f Cell)) -> nil !io
+  (let ((x (matrix (f64-vec-make (fx* rows dim) 0.0) 0 dim 1.0 f)) (name (cat (str rows) "x" (str dim))))
+    (digests (cat "large-serial-" name) (tb/bin-matrix x rows dim))
+    (digests (cat tag name) (tb/bin-matrix-par x rows dim))))
+
+;; At least 4 features and 32768 cells, so bin-matrix-par runs its parallel code.
+(def- large ((rows i64) (dim i64) (f Cell)) -> nil !io (both-entries "large-parallel-" rows dim f))
+
+;; Fewer features or cells, so bin-matrix-par hands the matrix to bin-matrix.
+(def- below-limit ((rows i64) (dim i64) (f Cell)) -> nil !io (both-entries "below-limit-" rows dim f))
+
+;; The integers 0 to n - 1 in a scattered order; n must have no factor 7, 11 or 13.
+(def- scattered ((n i64)) -> Cell (lambda ((i i64) (j i64)) -> i64 (fxmod (fx+ (fx* i 1001) (fx* j 37)) n)))
+
+;; Values below m that repeat.
+(def- repeated ((m i64)) -> Cell (lambda ((i i64) (j i64)) -> i64 (fxmod (fxshr (o/step (fx+ 1 (fx+ (fx* i 6007) (fx* j 9001)))) 8) m)))
+
+;; Distinct values for each number of rows from the list.
+(def- distinct-rows ((ns (list i64))) -> i64 !io
+  (if (null ns) 0 (progn (bins (cat "distinct-" (str (car ns))) (car ns) 1 1.0 (scattered (car ns))) (distinct-rows (cdr ns)))))
+
+;; Repeated values for each number of rows from the list.
+(def- repeated-rows ((m i64) (ns (list i64))) -> i64 !io
+  (if (null ns) 0
+    (progn (bins (cat "repeated-" (str m) "-" (str (car ns))) (car ns) 1 1.0 (repeated m)) (repeated-rows m (cdr ns)))))
+
+;; Twenty-four rows with each number of features from the list.
+(def- feature-rows ((ds (list i64))) -> i64 !io
+  (if (null ds) 0 (progn (bins (cat "features-" (str (car ds))) 24 (car ds) 1.0 (repeated 9)) (feature-rows (cdr ds)))))
+
+;; An order of 0 to 99 that splits off few values per pass, so that the selection has to sort the rest.
+(def- slow-order () -> (vec i64)
+  (vec 0 50 2 51 4 52 6 53 8 54 10 55 12 56 14 57 16 58 18 59 20 60 22 61 24 62 26 63 28 64 30 65 32 66 34
+       67 36 68 38 39 40 41 42 43 44 45 46 47 48 49 1 3 5 7 9 11 13 15 17 19 21 23 25 27 29 31 33 35
+       37 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98
+       99))
+
+;; Columns with a special shape.
+(def- shape-rows () -> nil !io
+  (progn
+    (bins "constant" 600 1 1.0 (lambda ((_i i64) (_j i64)) -> i64 42))
+    (bins "rising" 700 1 1.0 (lambda ((i i64) (_j i64)) -> i64 (fx* 3 i)))
+    (bins "falling" 700 1 1.0 (lambda ((i i64) (_j i64)) -> i64 (fx- 0 (fx* 3 i))))
+    (bins "slow" 100 1 1.0 (lambda ((i i64) (_j i64)) -> i64 (at (slow-order) i)))
+    (bins "quarters" 300 1 0.25 (lambda ((i i64) (_j i64)) -> i64 (fx- (fxmod (fx* i 1001) 300) 150)))
+    ;; Two outliers widen the range of the column far beyond its middle half.
+    (bins "outliers" 600 1 1.0
+      (lambda ((i i64) (_j i64)) -> i64 (cond ((fx= i 17) 1000000000000) ((fx= i 400) -5000000000) (t (fxmod (fx* i 1001) 600)))))
+    (bins "two-values" 512 1 1.0 (lambda ((i i64) (_j i64)) -> i64 (if (fx< (fxmod i 8) 3) 1000 -1000)))
+    ;; Steps of 2 to the power 1015; the distance between the ends is above the largest double.
+    (bins "huge" 544 1 3.511119404027961e305 (lambda ((i i64) (_j i64)) -> i64 (fx- (fxmod (fx* i 1001) 544) 272)))))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (distinct-rows (list 1 2 3 5 16 17 18 32 100 255 256 257 258 384 510 512 513 514 768 1000 1020 1025))
+    (repeated-rows 7 (list 40 300 511 512 1100))
+    (repeated-rows 300 (list 40 511 512 1100))
+    (feature-rows (list 2 3 4 5 8 11 15 16 17 22))
+    (shape-rows)
+    (below-limit 9000 3 (repeated 5000))
+    (below-limit 8191 4 (repeated 5000))
+    (large 8192 4 (repeated 5000))
+    (large 4096 8 (repeated 5000))
+    (large 1000 33 (repeated 5000))
+    (large 2047 17 (repeated 5000))
+    (below-limit 2047 16 (repeated 5000))
+    (large 2048 16 (repeated 5000))
+    (large 2050 35 (repeated 100000))
+    (large 400003 4 (repeated 1000000))
+    (print "complete")
+    0))

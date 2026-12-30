@@ -1,0 +1,238 @@
+(import webp_vp8_pred :as vp)
+(import observe :as o)
+(import str :as s)
+
+;; Table of 128 entries that rise by `rise` from `first`.
+(def- table ((v !i64-vec) (i i64) (first i64) (rise i64)) -> i64-vec
+  (if (fx>= i 128) v (table (i64-vec-set v i (fx+ first (fx* i rise))) (fx+ i 1) first rise)))
+
+;; One factor for the indexes -3 to 130, with the five deltas at d.
+(def- factor-row ((name str) (slot i64) (dc i64-vec) (ac i64-vec) (d i64)) -> nil !io
+  (o/row (cat "factor-" name)
+    (o/swept (lambda ((q i64)) -> i64
+               (i64-vec-ref (vp/vp8-dequant-factors dc ac q (fx* d 1) (fx* d 2) (fx* d 3) (fx* d 5) (fx* d 7)) slot))
+      -3 130 nil)))
+
+;; The six factors in order, for one pair of tables.
+(def- factor-rows ((tag str) (dc i64-vec) (ac i64-vec) (d i64)) -> nil !io
+  (progn
+    (factor-row (cat "y1-dc" tag) 0 dc ac d)
+    (factor-row (cat "y1-ac" tag) 1 dc ac d)
+    (factor-row (cat "y2-dc" tag) 2 dc ac d)
+    (factor-row (cat "y2-ac" tag) 3 dc ac d)
+    (factor-row (cat "uv-dc" tag) 4 dc ac d)
+    (factor-row (cat "uv-ac" tag) 5 dc ac d)))
+
+;; Narrowing, clamping and quantizer factors; the plain tables step by 1 through both limits.
+(def- scalar-rows () -> nil !io
+  (let ((dc (table (i64-vec-make 128 0) 0 8 1)) (ac (table (i64-vec-make 128 0) 0 2 1))
+        (dc2 (table (i64-vec-make 128 0) 0 1 3)) (ac2 (table (i64-vec-make 128 0) 0 31 997)))
+    (o/row "s16-low" (o/swept (lambda ((x i64)) -> i64 (vp/vp8-s16 x)) -32771 -32765 nil))
+    (o/row "s16-middle" (o/swept (lambda ((x i64)) -> i64 (vp/vp8-s16 (fx* x 5461))) -20 20 nil))
+    (o/row "s16-high" (o/swept (lambda ((x i64)) -> i64 (vp/vp8-s16 x)) 32765 32771 nil))
+    (o/row "s16-wrap" (o/swept (lambda ((x i64)) -> i64 (vp/vp8-s16 x)) 65533 65539 nil))
+    (o/row "clamp" (o/swept (lambda ((x i64)) -> i64 (vp/vp8-clamp-u8 x)) -20 275 nil))
+    (o/row "clamp-far" (o/swept (lambda ((x i64)) -> i64 (vp/vp8-clamp-u8 (fx* x 65536))) -3 3 nil))
+    (factor-rows "" dc ac 0)
+    (factor-rows "-delta" dc ac 1)
+    (factor-rows "-minus" dc2 ac2 -1)))
+
+;; Fill cells i to n with one value.
+(def- fill ((v !i64-vec) (i i64) (n i64) (x i64)) -> !i64-vec
+  (if (fx>= i n) v (fill (i64-vec-set v i x) (fx+ i 1) n x)))
+
+;; Store centered noise below span / 2 in cells i to n.
+(def- coeffs ((v !i64-vec) (i i64) (n i64) (state i64) (span i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (let ((next (o/step state)))
+      (coeffs (i64-vec-set v i (fx- (fxmod (fxshr next 8) span) (fx/ span 2))) (fx+ i 1) n next span))))
+
+;; List the cells that no longer hold the marker 77 as position:value.
+(def- cells ((v &i64-vec) (i i64) (acc (list str))) -> str
+  (cond ((fx>= i (i64-vec-len v)) (s/join-nonempty (reverse acc) ","))
+        ((fx= (i64-vec-ref v i) 77) (cells v (fx+ i 1) acc))
+        (t (cells v (fx+ i 1) (cons (cat (str i) ":" (str (i64-vec-ref v i))) acc)))))
+
+;; A state of 320 cells with 16 inputs of value x at `at` and markers elsewhere.
+(def- wht-state ((at i64) (x i64)) -> !i64-vec (fill (i64-vec-make 320 77) at (fx+ at 16) x))
+
+;; Show inputs, work area and outputs of one transform.
+(def- wht ((name str) (st !i64-vec) (in i64) (tmp i64) (out i64)) -> nil !io
+  (o/row (cat "wht-" name) (cells (vp/vp8-wht-off! st in tmp out) 0 nil)))
+
+;; One row per input position with a lone value.
+(def- wht-units ((k i64)) -> i64 !io
+  (if (fx>= k 16) 0
+    (progn (wht (cat "unit-" (str k)) (i64-vec-set (wht-state 0 0) k 80) 0 16 40) (wht-units (fx+ k 1)))))
+
+;; First output of a lone first input, which shows the rounding.
+(def- wht-first ((x i64)) -> i64 (i64-vec-ref (vp/vp8-wht-off! (i64-vec-set (wht-state 0 0) 0 x) 0 16 40) 40))
+
+;; Transforms at the rounding steps, of single inputs, of noise and at the 16-bit limits.
+(def- wht-rows () -> nil !io
+  (progn
+    (o/row "wht-round" (o/swept wht-first -29 29 nil))
+    (o/row "wht-narrow" (o/swept (lambda ((x i64)) -> i64 (wht-first (fx+ 262136 x))) 0 12 nil))
+    (wht-units 0)
+    (wht "noise-1" (coeffs (wht-state 0 0) 0 16 1 400) 0 16 40)
+    (wht "noise-2" (coeffs (wht-state 0 0) 0 16 2 4096) 0 16 40)
+    (wht "noise-3" (coeffs (wht-state 0 0) 0 16 3 65536) 0 16 40)
+    (wht "offsets" (coeffs (wht-state 300 0) 300 316 4 4096) 300 5 30)))
+
+;; A plane of n bytes with noise.
+(def- plane ((n i64) (seed i64) (low i64) (span i64)) -> !u8-vec (o/noise (u8-vec-make n 0) 0 n seed low span))
+
+;; Add one transformed row of four pixels to a mid-gray plane at byte 5.
+(def- add-row ((name str) (a i64) (b i64) (c i64) (d i64)) -> nil !io
+  (o/row (cat "idct-row-" name) (o/bytes (vp/vp8-idct-row-add! (u8-vec-make 16 128) 5 a b c d) 0 16)))
+
+;; Rows of single terms, rounding steps and clamps.
+(def- add-rows () -> nil !io
+  (progn
+    (add-row "zero" 0 0 0 0)
+    (add-row "three" 3 0 0 0) (add-row "four" 4 0 0 0) (add-row "minus-four" -4 0 0 0) (add-row "minus-five" -5 0 0 0)
+    (add-row "term-0" 400 0 0 0) (add-row "term-1" 0 400 0 0) (add-row "term-2" 0 0 400 0) (add-row "term-3" 0 0 0 400)
+    (add-row "high-limit" 1012 0 0 0) (add-row "high-over" 1020 0 0 0)
+    (add-row "low-limit" -1028 0 0 0) (add-row "low-under" -1036 0 0 0)
+    (add-row "one-high" 0 700 500 0) (add-row "one-low" 0 -700 -500 0)
+    (add-row "far" 30000 -20000 10000 5000)
+    ;; One pixel of each row sits on a step, where 1 more or less in a constant of 16 bits shows.
+    (add-row "cosine-below" -27442 21000 0 0) (add-row "cosine-above" -26135 20000 0 0)
+    (add-row "sine-below" -10828 20000 0 0) (add-row "sine-above" -11369 21000 0 0)))
+
+;; Coefficients for one block with noise at cell 3 of 24.
+(def- block ((seed i64) (span i64)) -> i64-vec (coeffs (i64-vec-make 24 0) 3 19 seed span))
+
+;; One coefficient of value x at position k.
+(def- lone ((k i64) (x i64)) -> i64-vec (i64-vec-set (i64-vec-make 24 0) (fx+ 3 k) x))
+
+;; Transform one block into a plane of 12 by 8 bytes at column 5 of line 1 through each entry point.
+(def- idct ((name str) (c i64-vec) (seed i64) (low i64) (span i64)) -> nil !io
+  (let ((k (lambda ((i i64)) -> i64 (i64-vec-ref c (fx+ 3 i)))))
+    (o/row (cat "idct-" name)
+      (o/delta (plane 96 seed low span) (vp/vp8-idct-add-off! c 3 (plane 96 seed low span) 17 12) 12))
+    (o/row (cat "idct-borrowed-" name)
+      (o/delta (plane 96 seed low span) (vp/vp8-idct-add-b! c 3 (plane 96 seed low span) 17 12) 12))
+    (o/row (cat "idct-registers-" name)
+      (o/delta (plane 96 seed low span)
+        (vp/vp8-idct-add-16! (k 0) (k 1) (k 2) (k 3) (k 4) (k 5) (k 6) (k 7) (k 8) (k 9) (k 10) (k 11) (k 12) (k 13) (k 14) (k 15)
+          (plane 96 seed low span) 17 12) 12))))
+
+;; One row per coefficient position.
+(def- lone-rows ((k i64)) -> i64 !io
+  (if (fx>= k 16) 0
+    (progn (idct (cat "lone-" (str k)) (lone k (if (fx= (fxand k 1) 0) 333 -333)) 1 128 1) (lone-rows (fx+ k 1)))))
+
+;; Blocks of growing noise; the last ones reach both clamps.
+(def- noise-rows ((k i64)) -> i64 !io
+  (if (fx>= k 11) 0
+    (progn (idct (cat "noise-" (str k)) (block (fx+ 20 k) (fxshl 64 k)) (fx+ 40 k) 64 128) (noise-rows (fx+ k 1)))))
+
+;; First pixel of a constant block on gray g.
+(def- dc-pixel ((g i64) (dc i64)) -> i64 (u8-vec-ref (vp/vp8-idct-dc-add! dc (u8-vec-make 16 g) 0 4) 0))
+
+;; Constant blocks over the rounding steps, both clamps and one noisy plane.
+(def- dc-rows () -> nil !io
+  (progn
+    (o/row "dc-middle" (o/swept (lambda ((dc i64)) -> i64 (dc-pixel 128 dc)) -40 40 nil))
+    (o/row "dc-black" (o/swept (lambda ((dc i64)) -> i64 (dc-pixel 2 dc)) -40 12 nil))
+    (o/row "dc-white" (o/swept (lambda ((dc i64)) -> i64 (dc-pixel 253 dc)) -12 40 nil))
+    (o/row "dc-plane" (o/delta (plane 96 7 0 256) (vp/vp8-idct-dc-add! 200 (plane 96 7 0 256) 17 12) 12))
+    (o/row "dc-plane-minus" (o/delta (plane 96 8 0 256) (vp/vp8-idct-dc-add! -200 (plane 96 8 0 256) 17 12) 12))
+    (o/row "dc-plane-none" (o/delta (plane 96 8 0 256) (vp/vp8-idct-dc-add! 3 (plane 96 8 0 256) 17 12) 12))))
+
+;; Predict one square block at column 3 of line 2 in a plane of 20 lines of 24 bytes.
+(def- square ((big bool) (mode i64) (mx i64) (my i64) (seed i64) (low i64) (span i64)) -> str
+  (o/delta (plane 480 seed low span)
+    (if big (vp/vp8-pred-16x16! (plane 480 seed low span) 51 24 mode mx my) (vp/vp8-pred-8x8! (plane 480 seed low span) 51 24 mode mx my)) 24))
+
+;; One row per mode for a macroblock position.
+(def- mode-rows ((big bool) (mode i64) (mx i64) (my i64) (seed i64) (low i64) (span i64)) -> i64 !io
+  (if (fx> mode 3) 0
+    (progn
+      (o/row (cat (if big "luma-" "chroma-") (str mode) "-" (str mx) "-" (str my)) (square big mode mx my (fx+ seed mode) low span))
+      (mode-rows big (fx+ mode 1) mx my seed low span))))
+
+;; Both block sizes at the frame corner, on each edge and inside.
+(def- square-rows ((big bool)) -> nil !io
+  (progn
+    (mode-rows big 0 0 0 100 0 256)
+    (mode-rows big 0 1 0 110 0 256)
+    (mode-rows big 0 0 1 120 0 256)
+    (mode-rows big 0 1 1 130 0 256)
+    (mode-rows big 0 2 5 140 100 30)
+    (mode-rows big 0 7 0 150 100 30)
+    (mode-rows big 0 0 3 160 100 30)))
+
+;; A plane for a mean: gray 100 around the block, with k added to the border byte `at`. That is the first byte of the
+;; top row in the two "both" rows and the last byte of its side in the other four.
+(def- mean-plane ((n i64) (at i64) (k i64)) -> !u8-vec (u8-vec-set (u8-vec-make n 100) at (fx+ 100 k)))
+
+;; Mean of the borders for the sums 100 * count + k, for each k from 0 to 40.
+(def- mean-row ((name str) (big bool) (mx i64) (my i64) (at i64)) -> nil !io
+  (o/row (cat "mean-" name)
+    (o/swept (lambda ((k i64)) -> i64
+               (u8-vec-ref (if big (vp/vp8-pred-16x16! (mean-plane 480 at k) 51 24 0 mx my)
+                             (vp/vp8-pred-8x8! (mean-plane 480 at k) 51 24 0 mx my)) 51)) 0 40 nil)))
+
+;; First pixel of a 4x4 mean where the eight border bytes are 101 and byte `at` is 101 + k.
+(def- small-mean ((at i64) (k i64)) -> i64
+  (u8-vec-ref (vp/vp8-pred-4x4! (u8-vec-set (u8-vec-make 288 101) at (fx+ 101 k)) 228 16 0 1 1 3 1 1) 228))
+
+;; Means over both borders and over one of them; the added value sits in the top row or in the left column.
+(def- mean-rows () -> nil !io
+  (progn
+    (mean-row "luma-both" t 1 1 27) (mean-row "luma-top" t 0 1 42) (mean-row "luma-left" t 1 0 410)
+    (mean-row "chroma-both" nil 1 1 27) (mean-row "chroma-top" nil 0 1 34) (mean-row "chroma-left" nil 1 0 218)
+    (o/row "mean-small-top" (o/swept (lambda ((k i64)) -> i64 (small-mean 212 k)) 0 40 nil))
+    (o/row "mean-small-left" (o/swept (lambda ((k i64)) -> i64 (small-mean 275 k)) 0 40 nil))))
+
+;; Predict one 4x4 block at column 4 of line 14 in a plane 16 bytes wide, in a frame three macroblocks wide.
+(def- small ((mode i64) (mx i64) (my i64) (sx i64) (sy i64) (seed i64) (low i64) (span i64)) -> str
+  (o/delta (plane 288 seed low span) (vp/vp8-pred-4x4! (plane 288 seed low span) 228 16 mode mx my 3 sx sy) 16))
+
+;; One row per mode for a block position.
+(def- small-modes ((tag str) (mode i64) (mx i64) (my i64) (sx i64) (sy i64) (seed i64) (low i64) (span i64)) -> i64 !io
+  (if (fx> mode 9) 0
+    (progn
+      (o/row (cat "small-" tag "-" (str mode)) (small mode mx my sx sy (fx+ seed mode) low span))
+      (small-modes tag (fx+ mode 1) mx my sx sy seed low span))))
+
+;; Mode 6 for the four columns of subblock row sy, which read the bytes above and above right.
+(def- corner-rows ((mx i64) (my i64) (sy i64)) -> i64 !io
+  (if (fx> sy 3) 0
+    (progn
+      (o/row (cat "above-right-" (str mx) "-" (str my) "-" (str sy))
+        (cat (small 6 mx my 0 sy 300 0 256) "/" (small 6 mx my 1 sy 300 0 256) "/" (small 6 mx my 2 sy 300 0 256) "/" (small 6 mx my 3 sy 300 0 256)))
+      (corner-rows mx my (fx+ sy 1)))))
+
+;; Ten modes at each kind of border, then the bytes above right for each subblock.
+(def- small-rows () -> nil !io
+  (progn
+    (small-modes "inside" 0 1 1 1 1 200 0 256)
+    (small-modes "inside-2" 0 1 2 2 3 280 0 256)
+    (small-modes "inside-3" 0 1 2 1 3 290 0 256)
+    (small-modes "smooth" 0 1 1 2 2 210 90 40)
+    (small-modes "corner" 0 0 0 0 0 220 0 256)
+    (small-modes "top" 0 1 0 0 0 230 0 256)
+    (small-modes "left" 0 0 1 0 0 240 0 256)
+    (small-modes "inner-top" 0 0 0 1 0 250 0 256)
+    (small-modes "inner-left" 0 0 0 0 1 260 0 256)
+    (small-modes "last" 0 2 1 3 2 270 0 256)
+    (corner-rows 0 0 0) (corner-rows 1 0 0) (corner-rows 0 1 0) (corner-rows 1 1 0) (corner-rows 2 1 0) (corner-rows 1 2 0) (corner-rows 2 2 0)))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (scalar-rows)
+    (wht-rows)
+    (add-rows)
+    (lone-rows 0)
+    (noise-rows 0)
+    (dc-rows)
+    (square-rows t)
+    (square-rows nil)
+    (mean-rows)
+    (small-rows)
+    (print "complete")
+    0))
