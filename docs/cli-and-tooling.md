@@ -7,7 +7,7 @@ debugging Alien programs (including the Alien-native LSP
 [`tools/scripts/alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln), and shrinking property tester
 [`tools/scripts/alien-prop.aln`](../tools/scripts/alien-prop.aln)).
 
-> **Related docs:** [README](../README.md) · [Language Guide](language-guide.md) · [Concurrency Guide](concurrency-guide.md) · [ACR Reference](acr.md) · [API Reference](api-reference.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmarks & Charts](benchmarks.md) · [AIR Spec](air.md)
+> **Related docs:** [README](../README.md) · [Language Guide](language-guide.md) · [Migrate Tool (`alien-migrate`)](https://github.com/alienlang/alien-migrate) · [Concurrency Guide](concurrency-guide.md) · [ACR Reference](acr.md) · [API Reference](api-reference.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmarks & Charts](benchmarks.md) · [AIR Spec](air.md)
 
 [Install Alien](install.md) and run `alien --version` to check the release tag. A checkout build reports `alien dev`.
 

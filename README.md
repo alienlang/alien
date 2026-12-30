@@ -38,7 +38,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#1-language"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-logo.svg"><img src="docs/assets/alien-logo.svg" alt="1. Language" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/why-alien-is-fast.md">Why It's Fast</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/why-alien-is-fast.md">Why It's Fast</a> · <a href="https://github.com/alienlang/alien-migrate">Migrate</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, formally verified code across 12 canonical targets.<br>
       &#8226; <strong>58.2 ms</strong> <code>-O1</code> / <strong>157.4 ms</strong> <code>-O2</code> compiles (<strong>1.37x</strong> Go, <strong>18.5x</strong> C <code>-O2</code>, <strong>45.1x</strong> Rust), <strong>1.74x</strong> Clang / <strong>1.66x</strong> GCC on 14/14 AWFY, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
     </td>
@@ -491,7 +491,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 }
 ```
 
-**Deep links:** [Language Intro](docs/language-intro.md) · [Language Guide](docs/language-guide.md) · [Why Alien Is Fast](docs/why-alien-is-fast.md) · [12 Targets & FFI](docs/multi-target.md#1-supported-targets--default-static-invariant) · [Concurrency & ACR](docs/concurrency-guide.md) ·
+**Deep links:** [Language Intro](docs/language-intro.md) · [Language Guide](docs/language-guide.md) · [Why Alien Is Fast](docs/why-alien-is-fast.md) · [Migrate Tool (`alien-migrate`)](https://github.com/alienlang/alien-migrate) · [12 Targets & FFI](docs/multi-target.md#1-supported-targets--default-static-invariant) · [Concurrency & ACR](docs/concurrency-guide.md) ·
 [Cryptography & Benchmarks](docs/cryptography.md) · [Why Verification & Caught Bugs](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification) · [All Benchmarks](docs/benchmarks.md) · [Compiler Internals](docs/internals.md)
 
 ---
@@ -1908,6 +1908,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[API & Builtins Reference](docs/api-reference.md):** Builtins, collections, SIMD vectors, actors, and [`lib/`](lib/) index.
 - **[Agent Skills Playbook (`skills/alien/SKILL.md`)](skills/alien/SKILL.md):** Ready-to-load open-standard playbook for external AI coding agents covering `.aln` idioms, low-GC FBIP, Big-O discipline, formal verification, and benchmarking.
 - **[CLI & Tooling](docs/cli-and-tooling.md):** CLI flags, warm daemon, `.xao` linker, 10-syntax `alien-render` (Alien-H first), `alien-fmt`, LSP, and flamegraph.
+- **[Migrate Tool (`alien-migrate`)](https://github.com/alienlang/alien-migrate):** Zero-C incremental codebase migration for Python `abi3`, Node.js N-API v8, and freestanding Wasm32 targets.
 - **[Concurrency & ACR](docs/concurrency-guide.md):** Pure fork-join (`par-let`, `pmap`, `pfold`), actors, and `--acr` green actors ([ACR Reference](docs/acr.md)).
 - **[OpenTelemetry (`--otel` & `lib/otel/`)](docs/otel.md):** Zero-cost compile-time tracing (`!trace`), pure W3C context/baggage, OTLP/HTTP & OTLP/gRPC exporters, and 214 public Lean 4 proofs ([Design](docs/designs/web/alien-otel-design.md)).
 

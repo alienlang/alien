@@ -26,6 +26,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 - **[`make test` file coverage](internals/make-test-coverage.md)**: The test files, fixture folders and library sections that the coverage gate cannot prove anything runs.
 - **[Concurrency Guide](concurrency-guide.md)**: Pure deterministic fork-join (`par-let`, `pmap`, `pmap-vec`, `pfold`, `future`), OS-thread actors, and opt-in ACR M:N preemptive green actors.
 - **[App Builder Guide](app-builder.md)**: Practical starting point for building real multi-platform apps across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS with Universal AlienMVC and AlienDB.
+- **[Migrate Tool (`alien-migrate`)](https://github.com/alienlang/alien-migrate)**: Zero-C incremental codebase migration for Python `abi3`, Node.js N-API v8, and freestanding Wasm32 targets, with equivalence checks and target-language review views.
 
 ## Compiler, Backends & Performance
 

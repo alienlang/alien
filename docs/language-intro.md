@@ -18,7 +18,7 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
 - **Self-hosted toolchain**: the day-to-day toolchain (compiler, linker, optimizer, evaluator, renderer, formatter, native verifier, fuzzer, LSP, profiler, property tester, test suite) is self-hosted in Alien and needs **no `gcc`, no `as`/`ld`, no `libc`, and no Python**.
 
 > **Related docs:** [Install Alien](install.md) | [Alien Stack Home](../README.md) | [Beginner Tutorial](tutorial.md) | [Docs Index](README.md) | [Language Guide](language-guide.md) | [API Reference](api-reference.md)
-> [CLI & Tooling](cli-and-tooling.md) · [Concurrency Guide](concurrency-guide.md) · [Verification & Security](verification-and-security.md) · [Benchmarks](benchmarks.md)
+> [CLI & Tooling](cli-and-tooling.md) · [Migrate Tool (`alien-migrate`)](https://github.com/alienlang/alien-migrate) · [Concurrency Guide](concurrency-guide.md) · [Verification & Security](verification-and-security.md) · [Benchmarks](benchmarks.md)
 
 ---
 
