@@ -18,7 +18,10 @@
 ;;; to test.
 ;;; ALIEN_V512_QUANT_FP4_BENCH=1 adds 1T/8T GB/s and GFLOP/s, in-cache and DRAM.
 ;;; ALIEN_V512_QUANT_FP4_SO runs an already built library (Memcheck or mutations).
-;;; ALIEN_V512_QUANT_FP4_FAULTS=1 runs compiling production mutations;
+;;; Long rows put Inf, quiet and signaling NaN, zero weights and reserved
+;;; scales at lane 100 and beyond, under live traps whose forked SIGFPE
+;;; positive controls run first. ALIEN_V512_QUANT_FP4_FAULTS=1 runs
+;;; byte-distinct planted faults plus a comment-only noop survivor;
 ;;; ALIEN_V512_QUANT_FP4_TEST_BIN must then name this compiled test executable.
 
 (import ml.cabi_harness :as ch)
@@ -43,6 +46,9 @@
 (extern-c c-fedisableexcept "fedisableexcept" ((flags i32)) -> i32)
 (extern-c c-fegetenv "fegetenv" ((env c-ptr)) -> i32)
 (extern-c c-fesetenv "fesetenv" ((env c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-_exit "_exit" ((status i32)) -> void)
 
 ;; Loaded entry points, all exercised below rather than merely resolved.
 (struct Api (mxdq i64) (nvdq i64) (mxdot i64) (nvdot i64) (mxq i64) (overlap i64) (isa i64))
@@ -552,6 +558,11 @@
     (must! (fx= (overlap! api 100 5 18446744073709551612 0) 0) "empty wraparound reverse")
     (must! (fx= (overlap! api 18446744073709551608 16 100 0) 1) "empty with real wrap fwd")
     (must! (fx= (overlap! api 100 0 18446744073709551608 16) 1) "empty with real wrap rev")
+    (must! (fx= (overlap! api 18446744073709551612 4 100 0) 1) "endpoint exactly 2^64")
+    (must! (fx= (overlap! api 18446744073709551612 3 100 5) 0) "endpoint 2^64-1 valid")
+    (must! (fx= (overlap! api 0 0 0 0) 0) "null empty ranges")
+    (must! (fx= (overlap! api 0 4 4 4) 0) "null adjacent range")
+    (must! (fx= (overlap! api 0 4 3 1) 1) "null overlapping range")
     (free-all! (list x q sy dst macro out arena))))
 
 ;; Valid base succeeds, then every single-argument spoil from that base fails.
@@ -1213,9 +1224,204 @@
       (must! (fx= (nvdot! api out act q sy macro 1073741840) -1) "far NV dot over cap")
       (must! (fx= (c-munmap base 6979321856) 0) "far munmap") 0))))
 
+;; One long fused-dot case in both formats, with FE_INVALID trapped: the
+;; exact canonical bits must come from integer classification alone.
+(def- long-dot! ((api Api) (act i64) (q i64) (sy i64) (macro i64) (out i64) (env i64)
+                 (label str) (want-mx int) (want-nv int) (nv-zero bool)) -> i64 (!ffi !io !dyn)
+  (ffi-memset sy 127 32) (f32! macro 0 1.0)
+  (print (cat "[TEST] live feenableexcept(FE_INVALID) long-dot " label))
+  (must! (fx= (c-feclearexcept 61) 0) "long-dot clear")
+  (must! (fx>= (c-feenableexcept 1) 0) "long-dot enable")
+  (must! (fx= (mxdot! api out act q sy 256) 0) (cat label " MX status"))
+  (must! (u64= (f64->bits (f64@ out 0)) want-mx) (cat label " MX exact bits"))
+  (ffi-memset sy 56 32)
+  (if nv-zero (ffi-write-u8 sy 6 0) 0)
+  (must! (fx= (nvdot! api out act q sy macro 256) 0) (cat label " NV status"))
+  (must! (u64= (f64->bits (f64@ out 0)) want-nv) (cat label " NV exact bits"))
+  (must! (fx= (c-fetestexcept 61) 0) (cat label " raised FP flags"))
+  (must! (fx= (c-fesetenv env) 0) "long-dot restore")
+  0)
+
+;; Bad lanes at 100 and beyond, in quant, both dots, late scale blocks and
+;; a signaling macro scale. Nothing here fits in the first 64 elements.
+(def- long-specials! ((api Api)) -> i64 (!ffi !io !dyn)
+  (let ((x (buf 1024)) (q (buf 128)) (sy (buf 32)) (dst (buf 1024))
+        (macro (buf 4)) (out (buf 8)) (env (buf 128)))
+    (must! (fx= (c-fegetenv env) 0) "long save fenv")
+    (let ((positions (lambda (positions ps)
+      (if (null ps) 0
+        (let ((pos (car ps)))
+          (let ((bits (lambda (bits xs)
+            (if (null xs) 0
+              (let ((label (cat "long-quant n=256 pos=" (str pos) " bits=" (str (car xs)))))
+                (fill! x 0 256 0) (put32! x (fx* pos 4) (car xs))
+                (ffi-memset q 165 128) (ffi-memset sy 165 32)
+                (print (cat "[TEST] live feenableexcept(FE_INVALID) " label))
+                (must! (fx= (c-feclearexcept 61) 0) "long-quant clear")
+                (must! (fx>= (c-feenableexcept 1) 0) "long-quant enable")
+                (must! (fx= (mxq! api q sy x 256) -1) (cat label " accepted"))
+                (must! (fx= (c-fetestexcept 61) 0) (cat label " raised FP flags"))
+                (must! (fx= (c-fesetenv env) 0) "long-quant restore")
+                (let ((bytes (lambda (bytes i)
+                  (if (fx>= i 128) 0
+                    (progn (must! (fx= (ffi-read-u8 q i) 165) (cat label " wrote codes"))
+                           (bytes bytes (fx+ i 1))))))) (bytes bytes 0))
+                (let ((bytes (lambda (bytes i)
+                  (if (fx>= i 8) 0
+                    (progn (must! (fx= (ffi-read-u8 sy i) 165) (cat label " wrote scales"))
+                           (bytes bytes (fx+ i 1))))))) (bytes bytes 0))
+                (bits bits (cdr xs)))))))
+            (bits bits (list 2139095040 4286578688 2143289345 2139095041 4286578689)))
+          (positions positions (cdr ps)))))))
+      (positions positions (list 100 255)))
+    ;; Canonical dot results whose deciding lanes sit at 100 and 200.
+    (fill! x 0 256 0) (put32! x 400 2139095040) (ffi-memset q 34 128)
+    (long-dot! api x q sy macro out env "single +Inf at 100"
+               9218868437227405312 9218868437227405312 nil)
+    (long-dot! api x q sy macro out env "+Inf at 100, NV scale block 6 is zero"
+               9218868437227405312 9221120237041090560 t)
+    (ffi-write-u8 q 50 32)
+    (long-dot! api x q sy macro out env "Inf times zero nibble at 100"
+               9221120237041090560 9221120237041090560 nil)
+    (ffi-memset q 34 128) (put32! x 400 2139095041)
+    (long-dot! api x q sy macro out env "signaling NaN at 100"
+               9221120237041090560 9221120237041090560 nil)
+    (fill! x 0 256 0) (put32! x 1020 2143289345)
+    (long-dot! api x q sy macro out env "quiet NaN at 255"
+               9221120237041090560 9221120237041090560 nil)
+    (fill! x 0 256 0) (put32! x 400 2139095040) (put32! x 800 4286578688)
+    (long-dot! api x q sy macro out env "+Inf at 100 and -Inf at 200"
+               9221120237041090560 9221120237041090560 nil)
+    (fill! x 0 256 0) (put32! x 400 4286578688) (ffi-write-u8 q 50 42)
+    (long-dot! api x q sy macro out env "-Inf at 100 with a negative weight"
+               9218868437227405312 9218868437227405312 nil)
+    ;; Reserved scales in the last blocks reject before any write.
+    (ffi-memset q 34 128) (ffi-memset dst 165 1024) (ffi-memset sy 127 32)
+    (ffi-write-u8 sy 7 255) (f64! out 0 7.0)
+    (must! (fx= (mxdq! api dst q sy 256) -1) "MX reserved scale block 7")
+    (must! (fx= (mxdot! api out x q sy 256) -1) "MX dot reserved scale block 7")
+    (ffi-memset sy 56 32) (ffi-write-u8 sy 15 127) (f32! macro 0 1.0)
+    (must! (fx= (nvdq! api dst q sy macro 256) -1) "NV reserved scale block 15")
+    (must! (fx= (nvdot! api out x q sy macro 256) -1) "NV dot reserved scale block 15")
+    (must! (and (fx= (ffi-read-u8 dst 0) 165) (fx= (ffi-read-u8 dst 1023) 165) (f64= (f64@ out 0) 7.0))
+           "late reserved scale wrote output")
+    ;; A macro scale is classified from bits, so sNaN cannot signal.
+    (ffi-memset sy 56 32)
+    (let ((loop (lambda (loop xs)
+      (if (null xs) 0
+        (let ((label (cat "macro scale bits=" (str (car xs)))))
+          (ffi-memset dst 165 1024) (put32! macro 0 (car xs)) (f64! out 0 7.0)
+          (print (cat "[TEST] live feenableexcept(FE_INVALID) " label))
+          (must! (fx= (c-feclearexcept 61) 0) "macro clear")
+          (must! (fx>= (c-feenableexcept 1) 0) "macro enable")
+          (must! (fx= (nvdq! api dst q sy macro 32) -1) (cat label " dequant accepted"))
+          (must! (fx= (nvdot! api out x q sy macro 32) -1) (cat label " dot accepted"))
+          (must! (fx= (nvdq! api dst q sy macro 0) -1) (cat label " empty accepted"))
+          (must! (fx= (c-fetestexcept 61) 0) (cat label " raised FP flags"))
+          (must! (fx= (c-fesetenv env) 0) "macro restore")
+          (must! (and (fx= (ffi-read-u8 dst 0) 165) (f64= (f64@ out 0) 7.0)) (cat label " wrote"))
+          (loop loop (cdr xs)))))))
+      (loop loop (list 2139095041 4286578689 2143289345 2139095040 4286578688 2147483649 2147483648 0)))
+    ;; Signed zeros across a long row, including NV scale code zero, where
+    ;; the weight sign alone decides the zero, and a dot of -0 weights.
+    (ffi-memset q 136 128) (ffi-memset sy 127 32)
+    (must! (fx= (mxdq! api dst q sy 256) 0) "long minus-zero MX dequant")
+    (let ((loop (lambda (loop i)
+      (if (fx>= i 256) 0
+        (progn (must! (= (ffi-read-u32 dst (fx* i 4)) 2147483648) "long minus-zero MX bits")
+               (loop loop (fx+ i 1))))))) (loop loop 0))
+    (fill! x 0 256 0)
+    (must! (fx= (mxdot! api out x q sy 256) 0) "dot of minus-zero weights status")
+    (must! (u64= (f64->bits (f64@ out 0)) 0) "dot of minus-zero weights is +0")
+    (let ((loop (lambda (loop i)
+      (if (fx>= i 128) 0 (progn (ffi-write-u8 q i (fxand (fx* i 37) 255)) (loop loop (fx+ i 1))))))) (loop loop 0))
+    (ffi-memset sy 0 32) (f32! macro 0 1.0)
+    (must! (fx= (nvdq! api dst q sy macro 256) 0) "NV zero-scale long dequant")
+    (let ((loop (lambda (loop i)
+      (if (fx>= i 256) 0
+        (let* ((b (ffi-read-u8 q (fx/ i 2)))
+               (nib (fxand (fxshr b (fx* (fxand i 1) 4)) 15)))
+          (must! (= (ffi-read-u32 dst (fx* i 4)) (if (fx>= nib 8) 2147483648 0))
+                 (cat "NV zero-scale signed zero lane " (str i)))
+          (loop loop (fx+ i 1))))))) (loop loop 0))
+    (free-all! (list x q sy dst macro out env))
+    ;; Finite long rows against the independent oracles, subnormals included.
+    (mx-case! api 256 0) (mx-case! api 256 2) (mx-case! api 256 4) (mx-case! api 256 3)
+    (nv-tail-one! api 256)
+      ;; M1: n=8192 sNaN at lane 0 (peeled tile), 100 (chunk 1), 4095 (chunk 1), and 5000 (chunk 2) must reject atomically!
+  (let* ((n 8192) (x (buf (fx* n 4))) (q (buf (fx/ n 2))) (s (buf (fx/ n 32))) (wantq (buf (fx/ n 2))) (wants (buf (fx/ n 32))))
+    (ffi-memset wantq 165 (fx/ n 2)) (ffi-memset wants 165 (fx/ n 32))
+    (let ((loop (lambda (loop lanes)
+      (if (null lanes) 0
+        (let ((pos (car lanes)))
+          (ffi-memset x 0 (fx* n 4)) (ffi-memset q 165 (fx/ n 2)) (ffi-memset s 165 (fx/ n 32))
+          (ffi-write-i32 x (fx* pos 4) 2139095041)
+          (must! (fx= (mxq! api q s x n) -1) (cat "FP4 n=8192 sNaN at " (str pos)))
+          (must! (and (ffi-memeq q 0 wantq 0 (fx/ n 2)) (ffi-memeq s 0 wants 0 (fx/ n 32)))
+                 (cat "FP4 n=8192 sNaN wrote output at " (str pos)))
+          (loop loop (cdr lanes)))))))
+      (loop loop (list 0 100 4095 5000)))
+    (free-all! (list x q s wantq wants)))
+  (print "[PASS] long rows: specials at 100+, late scales, sNaN macro, signed zeros, finite oracles") 0))
+
+;; Only the exact value 1 disables AVX-512; every near miss keeps dispatch.
+(def- dispatch-tokens! ((path str)) -> i64 (!ffi !io !dyn)
+  (must! (fx= (c-unsetenv "ALIEN_NO_AVX512") 0) "token unsetenv")
+  (let* ((h (c-dlopen path 2))
+         (expected (progn (must! (not (= h 0)) "token probe dlopen")
+                          (let ((isa (call-c-fn (c-fn () -> i64) (entry h "v512_quant_fp4_has_avx512"))))
+                            (must! (fx= (c-dlclose h) 0) "token probe dlclose") isa)))
+         (loop (lambda (loop xs)
+     (if (null xs) 0
+       (let ((token (car xs)))
+         (must! (fx= (c-setenv "ALIEN_NO_AVX512" token 1) 0) "token setenv")
+         (let ((g (c-dlopen path 2)))
+           (must! (not (= g 0)) "token dlopen")
+           (must! (fx= (call-c-fn (c-fn () -> i64) (entry g "v512_quant_fp4_has_avx512"))
+                       (if (equal token "1") 0 expected))
+                  (cat "dispatch exact token [" token "]"))
+           (must! (fx= (c-dlclose g) 0) "token dlclose"))
+         (loop loop (cdr xs)))))))
+    (loop loop (list "1" "0" "00" "01" "10" "2" "-1" "true" "" "1 " " 1")))
+  (print "[PASS] ALIEN_NO_AVX512 exact token: only 1 disables dispatch")
+  0)
+
+;; Forked positive controls: the live traps used above really do deliver
+;; SIGFPE, resolved with dlsym so a platform without them skips cleanly.
+(def- trap-control! () -> i64 (!ffi !io !dyn)
+  (let ((enable (c-dlsym 0 "feenableexcept")) (clear (c-dlsym 0 "feclearexcept")))
+    (if (or (= enable 0) (= clear 0))
+      (progn (print "[SKIP] live SIGFPE controls: feenableexcept not found") 0)
+      (let ((vals (buf 16)) (status (buf 4)))
+        (let ((loop (lambda (loop xs)
+          (if (null xs) 0
+            (let ((mask (car xs)))
+              (ffi-write-f64 vals 0 (if (fx= mask 1) 0.0 1e308))
+              (ffi-write-f64 vals 8 (if (fx= mask 1) 0.0 10.0))
+              (let ((pid (c-fork)))
+                (must! (not (fx= pid -1)) "fork trap control")
+                (if (fx= pid 0)
+                  (progn
+                    (call-c-fn (c-fn (i32) -> i32) clear 61)
+                    (call-c-fn (c-fn (i32) -> i32) enable mask)
+                    (ffi-write-f64 vals 0 (if (fx= mask 1)
+                                            (f64/ (ffi-read-f64 vals 0) (ffi-read-f64 vals 8))
+                                            (f64* (ffi-read-f64 vals 0) (ffi-read-f64 vals 8))))
+                    (c-_exit 0)) 0)
+                (must! (fx= (c-waitpid pid status 0) pid) "waitpid trap control")
+                (must! (fx= (fxand (ffi-read-u32 status 0) 127) 8)
+                       (cat "deliberate SIGFPE control mask=" (str mask))))
+              (loop loop (cdr xs)))))))
+          (loop loop (list 1 8)))
+        (free-all! (list vals status))
+        (print "[PASS] forked SIGFPE positive controls via dlsym feenableexcept (invalid, overflow)") 0))))
+
 ;; Run the complete non-timing contract against a freshly loaded library.
 (def- accuracy! ((api Api)) -> i64 (!ffi !io !dyn)
-  (args! api) (specials! api) (wide-f64! api) (nan-scales! api) (bound-witness! api)
+  ;; The far-apart bound witnesses run before the ordinary bad dimensions,
+  ;; whose buffers sit wherever the allocator put them: only the far cases
+  ;; reject an over-cap row cleanly rather than by accidental overlap.
+  (long-specials! api) (bound-witness! api) (args! api) (specials! api) (wide-f64! api) (nan-scales! api)
   (nv-case! api 16 0) (nv-case! api 16 1) (nv-tails! api)
   (shapes! api (list 0 32 64 96))
   (tie! api 32) (tie! api 64)
@@ -1435,6 +1641,7 @@
 
 ;; Reopen each library after changing the environment, resetting its private CPU cache.
 (def- run-library! ((path str) (fallback bool) (bench bool)) -> i64 (!ffi !io !actors !try !dyn !fs-ro !exec)
+  (dispatch-tokens! path)
   (if fallback (must! (fx= (c-setenv "ALIEN_NO_AVX512" "1" 1) 0) "setenv")
     (must! (fx= (c-unsetenv "ALIEN_NO_AVX512") 0) "unsetenv"))
   (let ((h (c-dlopen path 2)) (label (if fallback "fallback" "native")))
@@ -1463,7 +1670,7 @@
 (def- link! ((cc (list str)) (obj str) (so str)) -> i64 !exec
   (step! (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj))))
 
-;; Fifty-nine distinct semantic faults, each expected to compile and fail this suite.
+;; Sixty-three distinct semantic faults, each expected to compile and fail this suite.
 (def- faults () -> (list (list str))
   (list
     (list "E2M1 six" "(if (= code 7) (return 6.0))" "(if (= code 7) (return 5.0))")
@@ -1524,19 +1731,44 @@
     (list "M3 MX bound too small" "(> n 1073741824)" "(> n 32)")
     (list "M3 n<0 too strict" "(< n 0)" "(< n 32)")
     (list "M1 bound n<0 dropped" "(< n 0)" "(< 0 0)")
-    (list "M1 bound over cap dropped" "(> n 1073741824)" "(< 0 0)")))
+    (list "M1 bound over cap dropped" "(> n 1073741824)" "(< 0 0)")
+    (list "long vector classifier stops at 64"
+          "(v512-maskz-loadu-f32 mask act (+ off i))"
+          "(v512-maskz-loadu-f32 (if (< i 64) mask 0) act (+ off i))")
+    (list "long scalar classifier stops at 64"
+          "(def- fp4-has-nonfinite-scalar ((act (ptr f32)) (off i64) (n i64)) -> i64\n  (let ((i i64 0))\n    (while (< i n)"
+          "(def- fp4-has-nonfinite-scalar ((act (ptr f32)) (off i64) (n i64)) -> i64\n  (let ((i i64 0))\n    (while (< i (if (< n 64) n 64))")
+    (list "long classify stops at 64" "(let ((i i64 0) (has-pos i64 0) (has-neg i64 0))"
+          "(let ((i i64 0) (has-pos i64 0) (has-neg i64 0) (n i64 64))")
+    (list "overlap empty before wrap"
+          "  (if (or (u> an (- -1 a)) (u> bn (- -1 b))) (return 1))\n  (if (or (= an 0) (= bn 0)) (return 0))"
+          "  (if (or (= an 0) (= bn 0)) (return 0))\n  (if (or (u> an (- -1 a)) (u> bn (- -1 b))) (return 1))")
+    (list "FP4 chunk-2 skipped"
+          "(while (< i n)\n      (let ((chunk i64 (if (< (+ i 4096) n) (+ i 4096) n)))"
+          "(while (< i (if (< n 4096) n 4096))\n      (let ((chunk i64 (if (< (+ i 4096) n) (+ i 4096) n)))")
+    (list "FP4 intermediate checkpoint return 0"
+          "        (if (< i n)\n          (if (= (f32-gt (v512-reduce-max-f32\n                           (v512-cast-i512->f32 (v512-or-i512 (v512-set1-i32 1065353216) acc))) 0.0) 1)\n            (return 1)))))"
+          "        (if (< i n)\n          (if (= (f32-gt (v512-reduce-max-f32\n                           (v512-cast-i512->f32 (v512-or-i512 (v512-set1-i32 1065353216) acc))) 0.0) 1)\n            (return 0)))))")))
 
-;; Run mutations in child processes with bounded time; compiler failure is not a kill.
+;; Run mutations in child processes with bounded time; compiler failure is
+;; not a kill, and neither is an unattributed signal. A SIGFPE at a printed
+;; live-trap case does kill, because that is the failure the case exists to
+;; catch. Every fault must change the object bytes, while a comment-only
+;; copy must stay byte-identical and pass both dispatch modes.
 (def- mutations! ((alien str) (cc (list str)) (dir str)) -> i64 (!exec !fs !fs-ro !io !try !dyn)
   (let* ((source (read-file "ext/ml/rt_aln/cpu/simd/simd_v512_quant_fp4.als"))
          (exe (or (sh/getenv "ALIEN_V512_QUANT_FP4_TEST_BIN") ""))
+         (control (cat dir "/control.als")) (control-obj (cat control ".o"))
          (loop (lambda (self fs i caught skipped names)
                  (if (null fs) (list caught skipped names)
                    (let* ((fault (car fs)) (old (nth 1 fault)) (new (nth 2 fault))
                           (src (cat dir "/mut" (str i) ".als")) (obj (cat src ".o")) (so (cat src ".so")))
                      (must! (s/contains source old) (cat "mutation anchor " (car fault)))
                      (write-file src (s/replace-all source old new))
-                     (compile! alien src "-O2" obj) (link! cc obj so)
+                     (compile! alien src "-O2" obj)
+                     (must! (fx= (at (sh/exec-cmd (list "cmp" "-s" control-obj obj) "") 0) 1)
+                            (cat "byte-identical planted fault " (car fault)))
+                     (link! cc obj so)
                      (let* (((args (list str)) (list "timeout" "-k" "5" "60" "env" (cat "ALIEN_V512_QUANT_FP4_SO=" so)
                                         "ALIEN_V512_QUANT_FP4_FAULTS=0" "ALIEN_V512_QUANT_FP4_BENCH=0"))
                             (a (sh/exec-timeout 65 nil (append args (list "ALIEN_NO_AVX512=0" exe)) ""))
@@ -1549,21 +1781,35 @@
                            (self self (cdr fs) (fx+ i 1) caught (fx+ skipped 1)
                              (if (equal names "") (car fault) (cat names ", " (car fault)))))
                          (progn
-                           (if (or (fx= (at a 0) 124) (fx= (at b 0) 124) (fx>= (at a 0) 128) (fx>= (at b 0) 128) (fx= (at a 0) 137) (fx= (at b 0) 137))
-                             (print (cat "[FAIL] mutation timeout or signal (rc=" (str (at a 0)) "/" (str (at b 0)) "): " (car fault))) 0)
-                           (must! (and (< (at a 0) 128) (< (at b 0) 128) (not (fx= (at a 0) 124)) (not (fx= (at b 0) 124))
+                           (must! (and (or (< (at a 0) 128) (fx= (at a 0) 136))
+                                       (or (< (at b 0) 128) (fx= (at b 0) 136))
+                                       (not (fx= (at a 0) 124)) (not (fx= (at b 0) 124))
                                        (or (and (fx= (at a 0) 1) (s/contains (cat (at a 1) (at a 2)) "simd_v512_quant_fp4:"))
-                                           (and (fx= (at b 0) 1) (s/contains (cat (at b 1) (at b 2)) "simd_v512_quant_fp4:"))))
+                                           (and (fx= (at b 0) 1) (s/contains (cat (at b 1) (at b 2)) "simd_v512_quant_fp4:"))
+                                           (and (fx= (at a 0) 136) (s/contains (at a 1) "live feenableexcept"))
+                                           (and (fx= (at b 0) 136) (s/contains (at b 1) "live feenableexcept"))))
                                   (cat "surviving, timed-out, or signaled mutation " (car fault) " native_exit=" (str (at a 0)) " fallback_exit=" (str (at b 0))))
                            (print (cat "[PASS] caught planted fault: " (car fault)
                                        " native_exit=" (str (at a 0)) " fallback_exit=" (str (at b 0))))
                            (self self (cdr fs) (fx+ i 1) (fx+ caught 1) skipped names)))))))))
     (must! (and (stringp exe) (sh/exec-p exe)) "mutation test executable missing")
+    (write-file control source) (compile! alien control "-O2" control-obj)
     (let* ((fs (faults)) (total (len fs)) (r (loop loop fs 0 0 0 "")) (caught (nth 0 r)) (skipped (nth 1 r)) (names (nth 2 r)))
-      (must! (fx>= total 40) "insufficient faults")
+      (must! (fx= total 65) "insufficient faults")
+      (let* ((src (cat dir "/noop.als")) (obj (cat src ".o")) (so (cat src ".so")))
+        (write-file src (cat source "\n;; Comment-only noop: no code, data or dispatch change.\n"))
+        (compile! alien src "-O2" obj)
+        (must! (fx= (at (sh/exec-cmd (list "cmp" "-s" control-obj obj) "") 0) 0) "comment-only noop changed bytes")
+        (link! cc obj so)
+        (let* ((args (list "timeout" "-k" "5" "60" "env" (cat "ALIEN_V512_QUANT_FP4_SO=" so)
+                           "ALIEN_V512_QUANT_FP4_FAULTS=0" "ALIEN_V512_QUANT_FP4_BENCH=0"))
+               (a (sh/exec-timeout 65 nil (append args (list "ALIEN_NO_AVX512=0" exe)) ""))
+               (b (sh/exec-timeout 65 nil (append args (list "ALIEN_NO_AVX512=1" exe)) "")))
+          (must! (and (fx= (at a 0) 0) (fx= (at b 0) 0)) "comment-only noop must survive both modes")))
       (if (fx= skipped 0)
-        (print (cat "[PASS] planted faults " (str caught) "/" (str total) " caught"))
-        (print (cat "[PASS] planted faults " (str caught) "/" (str total) " caught (" (str skipped) " skipped: " names ")"))))
+        (print (cat "[PASS] planted faults " (str caught) "/" (str total)
+                    " byte-distinct and caught, comment-only noop survives"))
+        (print (cat "[PASS] planted faults " (str caught) "/" (str total) " caught (" (str skipped) " skipped: " names "), comment-only noop survives"))))
     0))
 
 ;; Both optimization levels and dispatch modes, with optional explicit extra gates.
@@ -1577,6 +1823,7 @@
                      (run-library! so t (and (equal opt "-O2") (equal (sh/getenv "ALIEN_V512_QUANT_FP4_BENCH") "1")))
                      (print (cat "[PASS] " opt " --verify-ir and both dispatch modes"))
                      (self self (cdr opts)))))))
+    (trap-control!)
     (loop loop (list "-O1" "-O2"))
     (if (equal (sh/getenv "ALIEN_V512_QUANT_FP4_FAULTS") "1") (mutations! alien cc dir) 0)
     (if (null saved) (must! (fx= (c-unsetenv "ALIEN_NO_AVX512") 0) "restore dispatch environment")

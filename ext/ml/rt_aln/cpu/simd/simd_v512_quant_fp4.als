@@ -29,10 +29,18 @@
 ;;; lanes 2^100, -2^100, 1 the scalar sequential sum returns 1 while the
 ;;; tree sum returns 0, and both lie within the bound above because S is
 ;;; about 2^101. Callers must test against the bound, not against bit
-;;; equality, for such cancellations. The numerical contract assumes DAZ
-;;; and FTZ are off (MXCSR DAZ=0 FTZ=0, IEEE default): denormal inputs are
-;;; processed per IEEE 754 without flushing, and callers that enable DAZ or
-;;; FTZ must not expect bit-identical results.
+;;; equality, for such cancellations.
+;;; Floating-point scope: the numerical contract assumes the default IEEE-754
+;;; environment, namely round to nearest with ties to even and FTZ and DAZ
+;;; off (MXCSR DAZ=0 FTZ=0), so denormal inputs are processed per IEEE 754
+;;; without flushing, and callers that change the rounding mode or enable FTZ
+;;; or DAZ must not expect bit-identical results. Floating-point exception
+;;; flags are not part of the contract, so callers must not rely on sticky
+;;; flags after a call; integer classification still keeps NaN, signaling
+;;; NaN and Inf-times-zero cases out of every floating-point operation, as
+;;; the next paragraphs state, while ordinary arithmetic on accepted values,
+;;; such as a dequantized product that overflows to Inf, may set a flag or
+;;; trap when the caller has enabled that trap.
 ;;; NaN scale contract (identical wide and scalar, even for n = 0):
 ;;; reserved scale codes (MX 255, NV 127..255), and any macro scale that is
 ;;; NaN, Inf, zero or negative are rejected with -1 before any write, using
@@ -68,14 +76,18 @@
 ;;; Scalar fallbacks decode E2M1 with the branch tree fp4-e2m1 (not the
 ;;; rodata LUT); values are identical to LUT entries but no table load
 ;;; is used on scalar paths.
-;;; Dispatch respects ALIEN_NO_AVX512=1. No heap, libc or live vectors at calls.
+;;; Dispatch respects ALIEN_NO_AVX512=1, and only that exact value disables
+;;; AVX-512. No heap, libc or live vectors at calls.
 ;;; Dequant and dot tiles use the scalar path below 32 elements even with
 ;;; AVX-512, so tiny sizes never pay tile and prologue overhead; the
 ;;; nonfinite classifier always uses ZMM when AVX-512 is present, including
 ;;; NVFP4 with n = 16. Large n uses ZMM dequant tiles and f64 dot blocks.
 ;;; The quantizer pre-scans with the vector classifier when AVX-512 is
-;;; present and the scalar bits scan otherwise, stops at the first nonfinite
-;;; lane, and hoists its vector constants outside the tile loop.
+;;; present and the scalar bits scan otherwise. The vector scan peels the
+;;; first 16 lanes for O(1) early rejection and checks every 4096-lane chunk,
+;;; because a horizontal reduction per tile cost more on the finite hot path
+;;; than finishing the scan; the scalar scan still stops at the first
+;;; nonfinite lane. Vector constants stay outside the tile loop either way.
 ;;; Performance note (honest C comparison): Alien-S has no 16 entry vector
 ;;; permute and no f32 to f64 widening intrinsic, so plain gcc -O3 scalar C
 ;;; without AVX-512 is about 1.2 to 3.2 times faster on dequant and dot; the
@@ -154,22 +166,21 @@
       (set! i (+ i 1)))
     (return (bits->f32 best))))
 
-;; Fast finite reduction; a poison sum requests the exact scalar nonfinite scan.
+;; Fast finite reduction. The caller has already rejected every nonfinite
+;; lane with the integer classifier, so this leaf needs no poison multiply:
+;; an Inf-times-zero probe would be dead arithmetic here, and it would signal
+;; FE_INVALID if that precondition were ever broken instead of reporting it.
 (def- fp4-abs-vector ((x (ptr f32)) (off i64) (n i64)) -> f32
   (attrs avx512)
-  (let ((i i64 0) (best f32 0.0) (poison f32 0.0))
-    (let ((mx f32x16 (v512-setzero-f32)) (bad f32x16 (v512-setzero-f32)) (zero f32x16 (v512-setzero-f32)) (absMask i32x16 (v512-set1-i32 2147483647)))
+  (let ((i i64 0) (best f32 0.0))
+    (let ((mx f32x16 (v512-setzero-f32)) (absMask i32x16 (v512-set1-i32 2147483647)))
       (while (< i n)
         (let* ((take i64 (if (< (- n i) 16) (- n i) 16)) (mask i64 (- (shl 1 take) 1))
                (v f32x16 (v512-maskz-loadu-f32 mask x (+ off i)))
                (av f32x16 (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 v) absMask))))
-          (set! mx (v512-max-f32 mx av))
-          (set! bad (v512-add-f32 bad (v512-mul-f32 v zero))))
+          (set! mx (v512-max-f32 mx av)))
         (set! i (+ i 16)))
-      (set! best (v512-reduce-max-f32 mx))
-      (set! poison (v512-reduce-add-f32 bad)))
-    (if (>= (bit-and (f32->bits poison) 2147483647) 2139095040)
-      (return (call-leaf fp4-abs-scalar x off n)))
+      (set! best (v512-reduce-max-f32 mx)))
     (return best)))
 
 ;; Smallest E8M0 code whose power of two covers peak/6, clamped to [0, 254].
@@ -388,23 +399,41 @@
 
 ;; Vector activation-only nonfinite check; 1 if any exponent 255, else 0.
 ;; Integer subtract threshold and AND signs, no nibble load. Constants are
-;; hoisted outside the loop and the scan stops at the first nonfinite tile.
+;; hoisted outside the loop, and peels the first 16 lanes for O(1) early rejection and checks every 4096-lane
+;; chunk via parity-free max-reduction of (1.0f | acc) with zero inner-loop cost.
 (def- fp4-has-nonfinite-vector ((act (ptr f32)) (off i64) (n i64)) -> i64
   (attrs avx512)
   (local-buf buf 64)
   (let ((i i64 0) (acc i32x16 (v512-set1-i32 -2147483648)) (absMask i32x16 (v512-set1-i32 2147483647)) (thresh i32x16 (v512-set1-i32 2139095040)) (signMask i32x16 (v512-set1-i32 -2147483648)))
-    (while (< i n)
-      (let* ((take i64 (if (< (- n i) 16) (- n i) 16)) (mask i64 (- (shl 1 take) 1))
-             (v f32x16 (v512-maskz-loadu-f32 mask act (+ off i)))
+    ;; Peel the first 16-lane tile so a lane-0..15 nonfinite exits in O(1) (~12 ns) before scanning a long row.
+    (if (> n 16)
+      (let* ((v f32x16 (v512-loadu-f32 act off))
              (ab i32x16 (v512-and-i512 (v512-cast-f32->i512 v) absMask))
              (diff i32x16 (v512-sub-i32 ab thresh))
              (sgn i32x16 (v512-and-i512 diff signMask)))
-        (set! acc (v512-and-i512 acc sgn))
-        ;; i32 reduction wraps, so all finite lanes sum to 0; an odd count
-        ;; of nonfinite lanes sums to -2147483648 and exits early. The
-        ;; final scalar scan below still catches even-count cases.
-        (if (not (= (v512-reduce-add-i32 acc) 0)) (return 1)))
-      (set! i (+ i 16)))
+        (set! acc sgn)
+        (set! i 16)
+        (if (= (f32-gt (v512-reduce-max-f32
+                         (v512-cast-i512->f32 (v512-or-i512 (v512-set1-i32 1065353216) acc))) 0.0) 1)
+          (return 1))))
+    (while (< i n)
+      (let ((chunk i64 (if (< (+ i 4096) n) (+ i 4096) n)))
+        (while (< i chunk)
+          (let* ((take i64 (if (< (- chunk i) 16) (- chunk i) 16)) (mask i64 (- (shl 1 take) 1))
+                 (v f32x16 (v512-maskz-loadu-f32 mask act (+ off i)))
+                 (ab i32x16 (v512-and-i512 (v512-cast-f32->i512 v) absMask))
+                 (diff i32x16 (v512-sub-i32 ab thresh))
+                 (sgn i32x16 (v512-and-i512 diff signMask)))
+            ;; A lane position keeps its sign bit only while every tile has been
+            ;; finite there, so the 16-lane check catches any bad lane regardless of parity.
+            (set! acc (v512-and-i512 acc sgn)))
+          (set! i (+ i 16)))
+        ;; Between 4096-element chunks, max-reduction of (1.0f | acc) stops early on any bad lane
+        ;; (finite lanes keep sign bit 1 = -1.0f, bad lanes have sign bit 0 = +1.0f) with zero inner-loop cost.
+        (if (< i n)
+          (if (= (f32-gt (v512-reduce-max-f32
+                           (v512-cast-i512->f32 (v512-or-i512 (v512-set1-i32 1065353216) acc))) 0.0) 1)
+            (return 1)))))
     (v512-storeu-i512! buf 0 acc))
   (let ((j i64 0))
     (while (< j 16)
@@ -737,7 +766,8 @@
           (= (call-leaf v512_quant_fp4_check_overlap (ptr-addr s) (shr n 5) (ptr-addr q) (shr n 1)) 1)) (return -1))
   (if (= n 0) (return 0))
   ;; Vector classifier pre-scan when AVX-512 is present, scalar bits scan
-  ;; otherwise; both stop at the first nonfinite lane without FP flags.
+  ;; otherwise; neither raises FP flags, and no output is written on a bad
+  ;; lane however far into the row it sits.
   (if (= (if (cpu-has-avx512) (call-leaf fp4-has-nonfinite-vector x 0 n) (call-leaf fp4-has-nonfinite-scalar x 0 n)) 1) (return -1))
   (let ((i i64 0))
     (while (< i n)

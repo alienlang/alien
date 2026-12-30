@@ -1,15 +1,38 @@
 ;;; Freestanding AVX-512F+BW row quantization; build with --allow-fp-simd.
 ;;; Destination first. Every pointer must be non-null, including for n = 0;
 ;;; callers provide n elements (ceil(n/2) bytes for INT4). No alignment required.
-;;; All dimensions are in [0, 2^30]. Overlapping byte ranges are rejected.
+;;; All dimensions are in [0, 2^30]. A wrapping endpoint is rejected before
+;;; empty ranges are considered, and an output range must not overlap any
+;;; other declared range; the read-only decode source and scale may overlap
+;;; each other. Empty ranges otherwise overlap nothing, so empty calls may
+;;; alias their operands.
 ;;; Quantizers reject nonfinite inputs before writing. Zero rows have scale +0;
 ;;; positive scales that underflow are floored to the least f32 subnormal.
 ;;; Codes use f32 division, saturation and rounding to nearest, ties to even.
+;;; A decode scale is classified from its integer bits alone, so a signaling
+;;; NaN scale can never signal: nonfinite and negative scales are rejected,
+;;; while +0 and -0 are accepted; the result is a zero whose sign is the code
+;;; sign times the scale sign.
 ;;; Q8_0 is 34 bytes per 32 values: little-endian f16 scale then signed bytes.
 ;;; Its codes use the original f32 scale; stored f16 can underflow or overflow.
 ;;; INT4 uses bias 8, even lane in low nibble, odd lane in high nibble, [-7,7].
+;;; Floating-point scope: the numerical contract assumes the default IEEE-754
+;;; environment, namely round to nearest with ties to even and FTZ and DAZ off,
+;;; and callers that change the rounding mode or enable FTZ or DAZ must not
+;;; expect bit-identical results. Floating-point exception flags are not part
+;;; of the contract, so callers must not rely on sticky flags after a call;
+;;; integer classification still keeps NaN, signaling NaN and Inf inputs out
+;;; of every floating-point operation, while ordinary arithmetic on accepted
+;;; values, such as a dequantized product that overflows to Inf, may set a
+;;; flag or trap when the caller has enabled that trap.
 ;;; SIMD lacks lane-width conversions: bounded stack tiles bridge scalar packing.
-;;; Dispatch respects ALIEN_NO_AVX512=1. No heap, libc or live vectors at calls.
+;;; Small rows take the scalar path even with AVX-512, because a masked tile
+;;; and its reductions have a fixed cost. The limits come from timings on an
+;;; AMD EPYC 9D64: below 6 for INT4 decode, below 7 for INT8 decode, below 8 for
+;;; row_absmax, below 9 for quantize_row_i8 and below 16 for INT4 packing. The
+;;; first scan of Q8_0 is scalar below 64 elements, that is for one block.
+;;; Dispatch respects ALIEN_NO_AVX512=1, and only that exact value disables
+;;; AVX-512. No heap, libc or live vectors at calls.
 ;;; Wide-loop evidence is injected only into temporary test copies.
 
 ;; Report the actual guarded dispatch choice for callers and benchmark evidence.
@@ -67,6 +90,69 @@
           (set! mx (v512-max-f32 mx
             (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 v) mag-mask))))))
       (set! best (v512-reduce-max-f32 mx)))
+    (return best)))
+
+(def- qc_abs_vector_long ((x (ptr f32)) (off i64) (n i64)) -> f32
+  (attrs avx512)
+  ;; Long rows (>= 4096): peel the first 16-lane tile and check between 4096-lane chunks so sNaN rows exit early
+  ;; (Inf still delegates to qc_abs_scalar across the whole row to preserve NaN precedence).
+  (let ((i i64 0) (special f32 0.0) (best f32 0.0))
+    (let ((bad i32x16 (v512-setzero-i512))
+          (mag-mask i32x16 (v512-set1-i32 2147483647))
+          (ceiling i32x16 (v512-set1-i32 2139095039)))
+      (let* ((v f32x16 (v512-loadu-f32 x off))
+             (mag i32x16 (v512-and-i512 (v512-cast-f32->i512 v) mag-mask)))
+        (set! bad (v512-sub-i32 ceiling mag))
+        (set! i 16)
+        (if (= (f32-gt (v512-reduce-max-f32
+                         (v512-cast-i512->f32 (v512-or-i512 (v512-set1-i32 1065353216)
+                           (v512-xor-i512 (v512-and-i512 bad (v512-set1-i32 2147483648))
+                                          (v512-set1-i32 2147483648))))) 0.0) 1)
+          (return (call-leaf qc_abs_scalar x off n))))
+      (while (<= (+ i 16) n)
+        (let ((chunk i64 (if (< (+ i 4096) n) (+ i 4096) n)))
+          (while (<= (+ i 16) chunk)
+            (let* ((v f32x16 (v512-loadu-f32 x (+ off i)))
+                   (mag i32x16 (v512-and-i512 (v512-cast-f32->i512 v) mag-mask)))
+              (set! bad (v512-or-i512 bad (v512-sub-i32 ceiling mag))))
+            (set! i (+ i 16)))
+          (if (< i n)
+            (if (= (f32-gt (v512-reduce-max-f32
+                             (v512-cast-i512->f32 (v512-or-i512 (v512-set1-i32 1065353216)
+                               (v512-xor-i512 (v512-and-i512 bad (v512-set1-i32 2147483648))
+                                              (v512-set1-i32 2147483648))))) 0.0) 1)
+              (return (call-leaf qc_abs_scalar x off n))))))
+      (if (< i n)
+        (let* ((v f32x16 (v512-maskz-loadu-f32 (- (shl 1 (- n i)) 1) x (+ off i)))
+               (mag i32x16 (v512-and-i512 (v512-cast-f32->i512 v) mag-mask)))
+          (set! bad (v512-or-i512 bad (v512-sub-i32 ceiling mag)))))
+      (set! special (v512-reduce-max-f32
+        (v512-cast-i512->f32 (v512-or-i512 (v512-set1-i32 1065353216)
+          (v512-xor-i512 (v512-and-i512 bad (v512-set1-i32 2147483648))
+                         (v512-set1-i32 2147483648)))))))
+    (if (= (f32-gt special 0.0) 1) (return (call-leaf qc_abs_scalar x off n)))
+    (set! i 0)
+    (let ((mx0 f32x16 (v512-setzero-f32)) (mx1 f32x16 (v512-setzero-f32))
+          (mag-mask i32x16 (v512-set1-i32 2147483647)))
+      (while (<= (+ i 32) n)
+        (let ((v0 f32x16 (v512-loadu-f32 x (+ off i)))
+              (v1 f32x16 (v512-loadu-f32 x (+ (+ off i) 16))))
+          (set! mx0 (v512-max-f32 mx0
+            (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 v0) mag-mask))))
+          (set! mx1 (v512-max-f32 mx1
+            (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 v1) mag-mask)))))
+        (set! i (+ i 32)))
+      (set! mx0 (v512-max-f32 mx0 mx1))
+      (if (<= (+ i 16) n)
+        (let ((v f32x16 (v512-loadu-f32 x (+ off i))))
+          (set! mx0 (v512-max-f32 mx0
+            (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 v) mag-mask))))
+          (set! i (+ i 16))))
+      (if (< i n)
+        (let ((v f32x16 (v512-maskz-loadu-f32 (- (shl 1 (- n i)) 1) x (+ off i))))
+          (set! mx0 (v512-max-f32 mx0
+            (v512-cast-i512->f32 (v512-and-i512 (v512-cast-f32->i512 v) mag-mask))))))
+      (set! best (v512-reduce-max-f32 mx0)))
     (return best)))
 
 ;; Scalar IEEE nearest-even conversion for a finite, already saturated value.
@@ -242,7 +328,7 @@
   (if (or (ptr-null? dst) (ptr-null? x) (< n 0) (> n 1073741824)) (return -1))
   (if (= (call-leaf v512_quant_check_overlap (ptr-addr dst) 4 (ptr-addr x) (* n 4)) 1) (return -1))
   (if (= n 0) (progn (ptr-put-f32! dst 0 0.0) (return 0)))
-  (ptr-put-f32! dst 0 (if (cpu-has-avx512) (call-leaf qc_abs_vector x 0 n) (call-leaf qc_abs_scalar x 0 n)))
+  (ptr-put-f32! dst 0 (if (and (cpu-has-avx512) (>= n 8)) (if (>= n 4096) (call-leaf qc_abs_vector_long x 0 n) (call-leaf qc_abs_vector x 0 n)) (call-leaf qc_abs_scalar x 0 n)))
   (return 0))
 
 ;; Validate all three pairwise ranges before scanning or touching an empty row.
@@ -252,11 +338,11 @@
           (= (call-leaf v512_quant_check_overlap (ptr-addr scale) 4 (ptr-addr x) (* n 4)) 1)
           (= (call-leaf v512_quant_check_overlap (ptr-addr scale) 4 (ptr-addr dst) n) 1)) (return -1))
   (if (= n 0) (progn (ptr-put-f32! scale 0 0.0) (return 0)))
-  (let* ((a f32 (if (cpu-has-avx512) (call-leaf qc_abs_vector x 0 n) (call-leaf qc_abs_scalar x 0 n)))
+  (let* ((a f32 (if (and (cpu-has-avx512) (>= n 9)) (if (>= n 4096) (call-leaf qc_abs_vector_long x 0 n) (call-leaf qc_abs_vector x 0 n)) (call-leaf qc_abs_scalar x 0 n)))
          (s f32 0.0))
     (if (>= (bit-and (f32->bits a) 2147483647) 2139095040) (return -1))
     (set! s (call-leaf qc_scale a 127.0))
-    (if (cpu-has-avx512) (call-leaf qc_encode_vector dst 0 x 0 n s) (call-leaf qc_encode_scalar dst 0 x 0 n s))
+    (if (and (cpu-has-avx512) (>= n 9)) (call-leaf qc_encode_vector dst 0 x 0 n s) (call-leaf qc_encode_scalar dst 0 x 0 n s))
     (ptr-put-f32! scale 0 s)
     (return 0)))
 
@@ -266,10 +352,13 @@
   (let ((bytes i64 (if (= i4 1) (shr (+ n 1) 1) n)))
     (if (or (= (call-leaf v512_quant_check_overlap (ptr-addr dst) (* n 4) (ptr-addr src) bytes) 1)
             (= (call-leaf v512_quant_check_overlap (ptr-addr dst) (* n 4) (ptr-addr scale) 4) 1)) (return -1)))
-  (let ((s f32 (ptr-load-f32 scale 0)))
-    (if (or (>= (bit-and (f32->bits s) 2147483647) 2139095040) (= (f32-lt s 0.0) 1)) (return -1))
+  ;; Bits alone decide: a signaling NaN never reaches a floating-point
+  ;; comparison, and -0 (sign set, magnitude zero) stays an accepted scale.
+  (let* ((s f32 (ptr-load-f32 scale 0)) (u i64 (f32->bits s))
+         (a i64 (bit-and u 2147483647)))
+    (if (or (>= a 2139095040) (and (not (= a 0)) (not (= (bit-and u 2147483648) 0)))) (return -1))
     (if (= n 0) (return 0))
-    (if (cpu-has-avx512) (return (call-leaf qc_decode_vector dst src n s i4)))
+    (if (and (cpu-has-avx512) (>= n (if (= i4 1) 6 7))) (return (call-leaf qc_decode_vector dst src n s i4)))
     (return (call-leaf qc_decode_scalar dst src n s i4))))
 
 ;; Expand signed INT8 codes with one finite, nonnegative row scale.
@@ -334,7 +423,12 @@
   (if (or (ptr-null? dst) (ptr-null? x) (< n 0) (> n 1073741824) (not (= (bit-and n 31) 0))) (return -1))
   (if (= (call-leaf v512_quant_check_overlap (ptr-addr dst) (* (shr n 5) 34) (ptr-addr x) (* n 4)) 1) (return -1))
   (if (= n 0) (return 0))
-  (let ((a f32 (call-leaf qc_abs_scalar x 0 n)))
+  ;; The integer vector preflight wins once a second block exists; a single
+  ;; block keeps the scalar scan, whose cost the reductions would not repay.
+  (let ((a f32 0.0))
+    (if (and (cpu-has-avx512) (>= n 64))
+      (set! a (if (>= n 4096) (call-leaf qc_abs_vector_long x 0 n) (call-leaf qc_abs_vector x 0 n)))
+      (set! a (call-leaf qc_abs_scalar x 0 n)))
     (if (>= (bit-and (f32->bits a) 2147483647) 2139095040) (return -1)))
   (let ((i i64 0) (b i64 0))
     (while (< i n)
@@ -357,11 +451,11 @@
             (= (call-leaf v512_quant_check_overlap (ptr-addr scale) 4 (ptr-addr x) (* n 4)) 1)
             (= (call-leaf v512_quant_check_overlap (ptr-addr scale) 4 (ptr-addr dst) bytes) 1)) (return -1)))
   (if (= n 0) (progn (ptr-put-f32! scale 0 0.0) (return 0)))
-  (let* ((a f32 (if (cpu-has-avx512) (call-leaf qc_abs_vector x 0 n) (call-leaf qc_abs_scalar x 0 n)))
+  (let* ((a f32 (if (and (cpu-has-avx512) (>= n 16)) (if (>= n 4096) (call-leaf qc_abs_vector_long x 0 n) (call-leaf qc_abs_vector x 0 n)) (call-leaf qc_abs_scalar x 0 n)))
          (s f32 0.0) (i i64 0))
     (if (>= (bit-and (f32->bits a) 2147483647) 2139095040) (return -1))
     (set! s (call-leaf qc_scale a 7.0))
-    (if (cpu-has-avx512)
+    (if (and (cpu-has-avx512) (>= n 16))
       (progn (call-leaf qc_encode4_vector dst x n s) (ptr-put-f32! scale 0 s) (return 0)))
     (while (< i n)
       (let ((lo i64 8) (hi i64 8))
