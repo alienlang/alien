@@ -1,0 +1,41 @@
+;;; Host for the H3 shutdown leak check of android_ndk_test.aln. Markers on standard output bracket the library's
+;;; init, its parallel exports, a 2000-element list transfer and the small-message par-let calls, then detach and
+;;; shutdown, so the strace log between them holds the library's mappings and nothing else that stays mapped. A
+;;; joined pthread runs first, because libc maps its thread machinery on the first thread it creates. Every call
+;;; into the library goes through a callee-saved register guard.
+
+(extern-c g-init "guard_alien_lib_init" () -> i32)
+(extern-c g-detach "guard_alien_lib_thread_detach" () -> i32)
+(extern-c g-shutdown "guard_alien_lib_shutdown" () -> i32)
+(extern-c g-par "guard_and_par" ((n i64)) -> i64)
+(extern-c g-fold "guard_and_fold" ((n i64)) -> i64)
+(extern-c g-fut "guard_and_fut" ((n i64)) -> i64)
+(extern-c g-xfer "guard_and_xfer" ((n i64)) -> i64)
+(extern-c g-small "guard_and_small" ((k i64)) -> i64)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (f c-ptr) (a c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+
+;; Start routine of the warm-up thread: it returns its argument and does nothing else.
+(def- warm ((p int)) -> int p)
+
+;; Create and join one thread, so libc's own thread mappings predate the markers.
+(def- warm-thread () -> i64 !ffi
+  (let ((b (ffi-alloc-buf 16)))
+    (if (fx= (c-create b 0 (ffi-callback warm ((a c-ptr)) -> c-ptr) 0) 0) (c-join (ffi-read-u64 b 0) 0) 0)))
+
+;; Run the library between the markers and report every value it returned. Status 2 when it would not
+;; initialize, 1 when a value is wrong.
+(def- check () -> i64 (!io !ffi)
+  (warm-thread)
+  (print "AND_LEAK_BEGIN")
+  (if (not (fx= (g-init) 0))
+    2
+    (let* ((a (g-par 10)) (b (g-fold 5)) (c (g-fut 7)) (x (g-xfer 2000))
+           (sm (fx+ (g-small 1) (g-small 10))) (d (g-detach)) (s (g-shutdown)))
+      (print "AND_LEAK_END")
+      (print (cat "AND_LEAK:" (str a) ":" (str b) ":" (str c) ":" (str x) ":" (str sm) ":" (str d) ":" (str s)))
+      (if (and (fx= a 95) (fx= b 45) (fx= c 70) (fx= x 4000000) (fx= sm 144) (fx= d 0) (fx= s 0)) 0 1))))
+
+;; Linked as main.
+(def host-main () -> i64 (!io !ffi) (check))
+(export-c "h_main" host-main () -> i32 :on-error 1)

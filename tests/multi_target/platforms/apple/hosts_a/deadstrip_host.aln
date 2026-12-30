@@ -1,0 +1,21 @@
+;;; Host for the live macOS link of macho_deadstrip_test.aln: it calls only al_live of the Darwin --lib object, so
+;;; ld64 has a dead al_dead atom to strip, and it prints the value al_live returned. Every call into the library
+;;; goes through a callee-saved register guard, and the suite plants a loss in each guard in turn.
+
+(extern-c g-init "guard_alien_lib_init" () -> i32)
+(extern-c g-shutdown "guard_alien_lib_shutdown" () -> i32)
+(extern-c g-live "guard_al_live" ((x i64)) -> i64)
+
+;; Initialize the library, print al_live(41), and shut it down.
+(def- check () -> i64 (!io !ffi)
+  (if (not (fx= (g-init) 0))
+    1
+    (let ((v (g-live 41)))
+      (print (str v))
+      ;; The main thread never detached, so shutdown's status is not this check's to judge.
+      (g-shutdown)
+      0)))
+
+;; Linked as main.
+(def host-main () -> i64 (!io !ffi) (check))
+(export-c "h_main" host-main () -> i32 :on-error 1)

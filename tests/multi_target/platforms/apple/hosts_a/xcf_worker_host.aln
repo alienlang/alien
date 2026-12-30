@@ -1,0 +1,28 @@
+;;; Host for the ACR XCFramework archive of xcframework_test.aln, on Apple Silicon macOS. It runs the green actor
+;;; behind kit_answer in its own process, because shutdown is final for a process, and an alarm bounds the run.
+;;; Every call into the archive goes through a callee-saved register guard, and each step also requires the
+;;; library to have left no error behind.
+
+(extern-c g-init "guard_kit_alien_lib_init" () -> i32)
+(extern-c g-detach "guard_kit_alien_lib_thread_detach" () -> i32)
+(extern-c g-shutdown "guard_kit_alien_lib_shutdown" () -> i32)
+(extern-c g-error "guard_kit_alien_last_error" () -> c-ptr)
+(extern-c g-answer "guard_kit_answer" () -> i64)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+
+;; True when the library has recorded no error.
+(def- no-error () -> bool !ffi (= (g-error) 0))
+
+;; One status per step, so a failure names the step that went wrong.
+(def- check () -> i64 !ffi
+  (c-alarm 20)
+  (cond
+    ((not (and (fx= (g-init) 0) (no-error))) 1)
+    ((not (and (fx= (g-answer) 42) (no-error))) 2)
+    ((not (and (fx= (g-detach) 0) (no-error))) 3)
+    ((not (and (fx= (g-shutdown) 0) (no-error))) 4)
+    (t 0)))
+
+;; Linked as main.
+(def host-main () -> i64 !ffi (check))
+(export-c "h_main" host-main () -> i32 :on-error 1)

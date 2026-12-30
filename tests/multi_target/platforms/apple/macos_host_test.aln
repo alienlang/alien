@@ -7,6 +7,8 @@
 ;;; one-compile proof, the parallel checks of test-darwin-full (with stand-ins), the clang
 ;;; argv `build/alien` uses for aarch64-apple-darwin links (-arch arm64, -mmacosx-version-min, -lpthread -lm, $CC), the
 ;;; unchanged Linux defaults, and the macOS portability of tools/bootstrap/stage0_vm.c.
+;;; The one C file it touches is tools/bootstrap/stage0_vm.c, the cold bootstrap, whose portability is the check
+;;; itself. Everything it builds and runs otherwise is Alien, Make recipes and their shell stand-ins.
 ;;; On a macOS Apple Silicon host it also checks the native toolchain: Mach-O build/alien-compiler `--call`, default
 ;;; `--bin` and `--acr --bin` links, and live stat/readdir/par-let/sys-exec runs.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/macos_host_test.aln [--no-skip] [--heavy]
@@ -15,6 +17,8 @@
 
 (import sh :as sh)
 (import runner_fixtures :only (count-substr-from has-substr-p))
+(import ml.cabi_harness :as ch)
+(import mt_platform_support :as sup)
 (import mt_test_helpers :only (exec-argv file-nonempty-p tally3-check tally3-skip-reason))
 
 ;; True when every needle occurs in haystack.
@@ -23,6 +27,11 @@
     ((null needles) t)
     ((has-substr-p haystack (car needles)) (mh-all-p haystack (cdr needles)))
     (t nil)))
+
+;; Run argv bounded by secs via sh/exec-timeout and return (rc stdout stderr).
+(def- mh-exec-to ((secs i64) (argv (list str))) -> (list any) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout secs nil argv "")))
+    (list (at r 0) (at r 1) (at r 2))))
 
 ;; First 4 bytes of a file as a lowercase hex string ("" when unreadable).
 (def mh-magic ((path str)) -> str (!fs-ro !try)
@@ -42,12 +51,8 @@
 (def mh-nib ((n i64)) -> str
   (sub "0123456789abcdef" n (fx+ n 1)))
 
-;; True when SKIP must fail the suite: --no-skip, ALIEN_NO_SKIP set (not "0"), or CI=1.
-(def mh-no-skip-p () -> bool (!io !exec)
-  (let ((env (sh/getenv "ALIEN_NO_SKIP")))
-    (or (not (null (member "--no-skip" (sys-argv))))
-        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
-        (equal (sh/getenv "CI") "1"))))
+;; True when SKIP must fail the suite on a Mac: --no-skip, ALIEN_NO_SKIP or ALIEN_STRICT_TESTS. Plain CI skips.
+(def mh-no-skip-p () -> bool (!io !exec) (sup/strict-p))
 
 ;; True on a macOS Apple Silicon host (`uname -sm` is "Darwin arm64").
 (def mh-macos-host-p () -> bool !exec
@@ -414,16 +419,25 @@
       (macos
        (progn (print "  [N/A] AArch64 ELF64 alien-eval live run: Linux-only (Darwin host)") st2))
       ((mh-linux-a64-host-p)
-       (let ((rq (exec-argv (list e1 "--eval" "(+ 19 23)"))))
-         (tally3-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 natively on Linux aarch64"
-           (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) "42\n")))))
+       (if (not (sup/has-timeout-p))
+         (if (sup/strict-p)
+           (tally3-check st2 "AArch64 alien-eval native live run: timeout/gtimeout not found (strict mode)" nil)
+           (sup/tally3-skip st2 "AArch64 alien-eval native live run" "timeout/gtimeout"))
+         (let ((rq (mh-exec-to 60 (list e1 "--eval" "(+ 19 23)"))))
+           (tally3-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 natively on Linux aarch64"
+             (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) "42\n"))))))
       (t
        (let ((q (sh/which "qemu-aarch64")))
-         (if (null q)
-           (tally3-skip-reason st2 "AArch64 alien-eval live run" "qemu-aarch64 not found")
-           (let ((rq (exec-argv (list q e1 "--eval" "(+ 19 23)"))))
-             (tally3-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 under qemu-aarch64"
-               (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) "42\n"))))))))))
+         (cond
+           ((null q) (tally3-skip-reason st2 "AArch64 alien-eval live run" "qemu-aarch64 not found"))
+           ((not (sup/has-timeout-p))
+            (if (sup/strict-p)
+              (tally3-check st2 "AArch64 alien-eval live run: timeout/gtimeout not found (strict mode)" nil)
+              (sup/tally3-skip st2 "AArch64 alien-eval live run" "timeout/gtimeout")))
+           (t
+            (let ((rq (mh-exec-to 60 (list q e1 "--eval" "(+ 19 23)"))))
+              (tally3-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 under qemu-aarch64"
+                (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) "42\n")))))))))))
 
 ;; Host-independent checks: dispatcher coverage, --eval-host, Darwin Makefile recipes, link argv, Linux defaults.
 (def mh-common ((tmp str) (st0 (list i64)) (macos bool)) -> (list i64) (!io !fs !exec !try)
@@ -506,9 +520,15 @@
       st6
       (let* ((lbin (cat tmp "/hello_linux"))
              (r-b (exec-argv (list "build/alien" "--file" hello "--bin" lbin)))
-             (r-x (if (fx= (nth 0 r-b) 0) (exec-argv (list lbin)) (list 1 "" "")))
-             (a (tally3-check st6 "Linux host: default --bin still emits a static x86-64 ELF that runs"
-                  (and (equal (mh-magic lbin) "7f454c46") (has-substr-p (nth 1 r-x) "MACOS_HOST_HELLO"))))
+             (st6m (tally3-check st6 "Linux host: default --bin still emits a static x86-64 ELF"
+                     (and (fx= (nth 0 r-b) 0) (equal (mh-magic lbin) "7f454c46"))))
+             (a (if (not (sup/has-timeout-p))
+                  (if (sup/strict-p)
+                    (tally3-check st6m "Linux host: default --bin static x86-64 ELF runs: timeout/gtimeout not found (strict mode)" nil)
+                    (sup/tally3-skip st6m "Linux host: default --bin static x86-64 ELF runs" "timeout/gtimeout"))
+                  (let ((r-x (if (fx= (nth 0 r-b) 0) (mh-exec-to 60 (list lbin)) (list 1 "" ""))))
+                    (tally3-check st6m "Linux host: default --bin static x86-64 ELF runs"
+                      (and (fx= (nth 0 r-x) 0) (equal (nth 1 r-x) "MACOS_HOST_HELLO\n"))))))
              (r-d (exec-argv (list "build/alien" "--target" "aarch64-apple-darwin" "--file" hello "--bin" (cat tmp "/x")))))
         (tally3-check a "Linux host: --target aarch64-apple-darwin --bin still fails closed (no host clang link)"
           (and (not (fx= (nth 0 r-d) 0)) (has-substr-p (cat (nth 1 r-d) (nth 2 r-d)) "--out-elf is not supported")))))))
@@ -525,43 +545,48 @@
                              "--out-elf" disp))))
          (st1 (tally3-check st0 "dispatcher compiler available (Mach-O build/alien-compiler, or packed ELF on Linux)"
                 (and (fx= (nth 0 r0) 0) (file-nonempty-p disp)))))
-    (if (not (fx= (nth 0 r0) 0))
-      (progn (print-err (nth 2 r0)) st1)
-      (let* ((src "examples/hello_pure.aln")
-             (dbin (cat tmp "/disp_caps_none"))
-             (rbin (cat tmp "/ref_caps_none"))
-             (r-d (exec-argv (list "build/alien" "--compiler" disp "--target" "x86-64-linux" "--caps" "none" "--file" src
-                                "--bin" dbin)))
-             (r-r (if macos (list 0 "" "") (exec-argv (list "build/alien" "--target" "x86-64-linux" "--caps" "none" "--file" src
-                                                          "--bin" rbin))))
-             (same-bin (or macos (fx= (nth 0 (exec-argv (list "cmp" "-s" dbin rbin))) 0)))
-             (_e1 (if (fx= (nth 0 r-d) 0) nil (print-err (nth 2 r-d))))
-             (st2 (tally3-check st1 "--args: build/alien --compiler <dispatcher> --target x86-64-linux --caps none --bin (8-arg full-prof entry)"
-                    (and (fx= (nth 0 r-d) 0) (fx= (nth 0 r-r) 0) (equal (mh-magic dbin) "7f454c46") same-bin)))
-             (st3 (mh-emit-check tmp st2 disp src "--emit-air" macos))
-             (st4 (mh-emit-check tmp st3 disp src "--emit-air-l" macos))
-             (r-ok (exec-argv (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0)")))
-             (r-bad1 (exec-argv (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) . 0)")))
-             (r-bad2 (exec-argv (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0) (1)")))
-             (msg "invalid --args: expected exactly one proper list")
-             (st5 (tally3-check st4 "--args unwraps one proper list and fails closed on an improper list or several forms"
-                    (and (fx= (nth 0 r-ok) 0) (has-substr-p (nth 1 r-ok) "t")
-                         (not (fx= (nth 0 r-bad1) 0)) (has-substr-p (nth 2 r-bad1) msg)
-                         (not (fx= (nth 0 r-bad2) 0)) (has-substr-p (nth 2 r-bad2) msg))))
-             (r-ob1 (exec-argv (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_b_fd_write_append\")")))
-             (r-ob2 (exec-argv (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_add2\")")))
-             (st6 (tally3-check st5 "dispatcher invokes xa-be-wasm-rt-uses-outbuf-p (t for outbuf rt, nil for rt_add2)"
-                    (and (fx= (nth 0 r-ob1) 0) (equal (nth 1 r-ob1) "t\n")
-                         (fx= (nth 0 r-ob2) 0) (equal (nth 1 r-ob2) "nil\n"))))
-             (r-w4u (exec-argv (list disp "--call" "xa-be-wasm-p3-precolor-opt" "--args"
-                                 "((161 (loc 32 4) (loc 32 0) (loc 33 4) 11 3 43 (loc 32 1)) 2)"))))
-        (tally3-check st6 "dispatcher invokes xa-be-wasm-p3-precolor-opt (Wave-4U-B sink-f64-load-sub)"
-          (and (fx= (nth 0 r-w4u) 0) (equal (nth 1 r-w4u) "(161 11 3 43 (loc 32 1) (loc 32 0))\n")))))))
+    (cond
+      ((not (fx= (nth 0 r0) 0)) (progn (print-err (nth 2 r0)) st1))
+      ((not (sup/has-timeout-p))
+       (if (sup/strict-p)
+         (tally3-check st1 "dispatcher live checks: timeout/gtimeout not found (strict mode)" nil)
+         (sup/tally3-skip st1 "dispatcher live checks" "timeout/gtimeout")))
+      (t
+       (let* ((src "examples/hello_pure.aln")
+              (dbin (cat tmp "/disp_caps_none"))
+              (rbin (cat tmp "/ref_caps_none"))
+              (r-d (mh-exec-to 120 (list "build/alien" "--compiler" disp "--target" "x86-64-linux" "--caps" "none" "--file" src
+                                     "--bin" dbin)))
+              (r-r (if macos (list 0 "" "") (exec-argv (list "build/alien" "--target" "x86-64-linux" "--caps" "none" "--file" src
+                                                           "--bin" rbin))))
+              (same-bin (or macos (fx= (nth 0 (exec-argv (list "cmp" "-s" dbin rbin))) 0)))
+              (_e1 (if (fx= (nth 0 r-d) 0) nil (print-err (nth 2 r-d))))
+              (st2 (tally3-check st1 "--args: build/alien --compiler <dispatcher> --target x86-64-linux --caps none --bin (8-arg full-prof entry)"
+                     (and (fx= (nth 0 r-d) 0) (fx= (nth 0 r-r) 0) (equal (mh-magic dbin) "7f454c46") same-bin)))
+              (st3 (mh-emit-check tmp st2 disp src "--emit-air" macos))
+              (st4 (mh-emit-check tmp st3 disp src "--emit-air-l" macos))
+              (r-ok (mh-exec-to 60 (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0)")))
+              (r-bad1 (mh-exec-to 60 (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) . 0)")))
+              (r-bad2 (mh-exec-to 60 (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0) (1)")))
+              (msg "invalid --args: expected exactly one proper list")
+              (st5 (tally3-check st4 "--args unwraps one proper list and fails closed on an improper list or several forms"
+                     (and (fx= (nth 0 r-ok) 0) (equal (nth 1 r-ok) "t\n")
+                          (not (fx= (nth 0 r-bad1) 0)) (has-substr-p (nth 2 r-bad1) msg)
+                          (not (fx= (nth 0 r-bad2) 0)) (has-substr-p (nth 2 r-bad2) msg))))
+              (r-ob1 (mh-exec-to 60 (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_b_fd_write_append\")")))
+              (r-ob2 (mh-exec-to 60 (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_add2\")")))
+              (st6 (tally3-check st5 "dispatcher invokes xa-be-wasm-rt-uses-outbuf-p (t for outbuf rt, nil for rt_add2)"
+                     (and (fx= (nth 0 r-ob1) 0) (equal (nth 1 r-ob1) "t\n")
+                          (fx= (nth 0 r-ob2) 0) (equal (nth 1 r-ob2) "nil\n"))))
+              (r-w4u (mh-exec-to 60 (list disp "--call" "xa-be-wasm-p3-precolor-opt" "--args"
+                                      "((161 (loc 32 4) (loc 32 0) (loc 33 4) 11 3 43 (loc 32 1)) 2)"))))
+         (tally3-check st6 "dispatcher invokes xa-be-wasm-p3-precolor-opt (Wave-4U-B sink-f64-load-sub)"
+           (and (fx= (nth 0 r-w4u) 0) (equal (nth 1 r-w4u) "(161 11 3 43 (loc 32 1) (loc 32 0))\n"))))))))
 
 ;; `build/alien --compiler <dispatcher> <flag> --file src` succeeds with an AIR module (identical to the default
 ;; compiler's output off macOS).
-(def mh-emit-check ((tmp str) (st (list i64)) (disp str) (src str) (flag str) (macos bool)) -> (list i64) (!io !exec)
-  (let* ((r-d (exec-argv (list "build/alien" "--compiler" disp flag "--file" src)))
+(def mh-emit-check ((tmp str) (st (list i64)) (disp str) (src str) (flag str) (macos bool)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((r-d (mh-exec-to 120 (list "build/alien" "--compiler" disp flag "--file" src)))
          (r-r (if macos r-d (exec-argv (list "build/alien" flag "--file" src)))))
     (if (fx= (nth 0 r-d) 0) nil (print-err (nth 2 r-d)))
     (tally3-check st (cat flag " through the dispatcher (xa-emit-air" (if (equal flag "--emit-air-l") "-l" "") "-text, 4 --args)")
@@ -569,7 +594,7 @@
            (equal (nth 1 r-d) (nth 1 r-r))))))
 
 ;; tools/bootstrap/stage0_vm.c portability: no Linux-only headers/APIs, and a clean -Wall -Wextra -Werror build.
-(def mh-stage0 ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec)
+(def mh-stage0 ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
   (let* ((src (read-file "tools/bootstrap/stage0_vm.c"))
          (banned (list "<linux/" "<sys/epoll.h>" "<sys/syscall.h>" "<sys/prctl.h>" "<sys/sysinfo.h>" "<malloc.h>"
                        "MAP_ANONYMOUS" "st_mtim." "getrandom(" "pipe2(" "accept4(" "/proc/self"))
@@ -578,11 +603,13 @@
          (st1 (tally3-check st0 "stage0_vm.c uses no Linux-only headers or APIs and opts into _DARWIN_C_SOURCE on __APPLE__"
                 (and (null hits) (has-substr-p src "#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)")
                      (has-substr-p src "#define _DARWIN_C_SOURCE 1"))))
-         (cc (sh/which "cc")))
+         ;; The resolved compiler command, so $CC may carry flags and a $CC that does not work fails here
+         ;; instead of quietly standing aside for whatever cc happens to be.
+         (cc (ch/cc-command)))
     (if (null cc)
       (tally3-skip-reason st1 "stage0_vm.c -std=c11 -Wall -Wextra -Werror build" "cc not found")
       (let* ((bin (cat tmp "/stage0_vm"))
-             (r (exec-argv (list cc "-O1" "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" bin "tools/bootstrap/stage0_vm.c" "-lm"))))
+             (r (exec-argv (append cc (list "-O1" "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" bin "tools/bootstrap/stage0_vm.c" "-lm")))))
         (if (fx= (nth 0 r) 0) nil (print-err (nth 2 r)))
         (tally3-check st1 "stage0_vm.c builds with cc -std=c11 -Wall -Wextra -Werror" (fx= (nth 0 r) 0))))))
 
@@ -601,30 +628,45 @@
          (r-e (exec-argv (list "build/alien-compiler" "--call" "xa-expand-program-source" "--aln-file-arg" hello "--raw")))
          (st2 (tally3-check st1 "Mach-O build/alien-compiler --call xa-expand-program-source --aln-file-arg --raw"
                 (and (fx= (nth 0 r-e) 0) (has-substr-p (nth 1 r-e) "MACOS_HOST_HELLO"))))
+         (has-to (sup/has-timeout-p))
+         (mh-to-skip (lambda ((st (list i64)) (lbl str))
+                       (if (sup/strict-p) (tally3-check st (cat lbl ": timeout/gtimeout not found (strict mode)") nil)
+                         (sup/tally3-skip st lbl "timeout/gtimeout"))))
          (hbin (cat tmp "/hello_native"))
          (r-b (exec-argv (list "build/alien" "--file" hello "--bin" hbin)))
-         (r-x (if (fx= (nth 0 r-b) 0) (exec-argv (list hbin)) (list 1 "" (nth 2 r-b))))
-         (st3 (tally3-check st2 "build/alien --file --bin (default aarch64-apple-darwin, temp .o + clang) runs natively"
-                (and (equal (mh-magic hbin) "cffaedfe") (has-substr-p (nth 1 r-x) "MACOS_HOST_HELLO"))))
+         (st3 (if (and (fx= (nth 0 r-b) 0) (not has-to))
+                (mh-to-skip st2 "build/alien --file --bin (default aarch64-apple-darwin, temp .o + clang) runs natively")
+                (let ((r-x (if (fx= (nth 0 r-b) 0) (sh/exec-timeout 60 nil (list hbin) "") (vec 1 "" (nth 2 r-b)))))
+                  (tally3-check st2 "build/alien --file --bin (default aarch64-apple-darwin, temp .o + clang) runs natively"
+                    (and (equal (mh-magic hbin) "cffaedfe") (fx= (at r-x 0) 0) (equal (at r-x 1) "MACOS_HOST_HELLO\n"))))))
          (live (cat tmp "/live.aln"))
          (_l (write-file live (mh-live-src)))
          (lbin (cat tmp "/live_native"))
          (r-lb (exec-argv (list "build/alien" "--target" "aarch64-apple-darwin" "--file" live "--bin" lbin)))
-         (r-lx (if (fx= (nth 0 r-lb) 0) (exec-argv (list lbin)) (list 1 "" (nth 2 r-lb))))
-         (st4 (tally3-check st3 "explicit --target aarch64-apple-darwin --bin: live stat + readdir + par-let + sys-exec"
-                (has-substr-p (nth 1 r-lx) "MACOS_LIVE_OK:t:t:113:0")))
+         (st4 (if (and (fx= (nth 0 r-lb) 0) (not has-to))
+                (mh-to-skip st3 "explicit --target aarch64-apple-darwin --bin: live stat + readdir + par-let + sys-exec")
+                (let ((r-lx (if (fx= (nth 0 r-lb) 0) (sh/exec-timeout 60 nil (list lbin) "") (vec 1 "" (nth 2 r-lb)))))
+                  (tally3-check st3 "explicit --target aarch64-apple-darwin --bin: live stat + readdir + par-let + sys-exec"
+                    (and (fx= (at r-lx 0) 0) (equal (at r-lx 1) "MACOS_LIVE_OK:t:t:113:0\n"))))))
          (acr (cat tmp "/acr.aln"))
          (_a (write-file acr (mh-acr-src)))
          (abin (cat tmp "/acr_native"))
          (r-ab (exec-argv (list "build/alien" "--acr" "--file" acr "--bin" abin)))
-         (r-ax (if (fx= (nth 0 r-ab) 0) (exec-argv (list abin)) (list 1 "" (nth 2 r-ab))))
-         (st5 (tally3-check st4 "build/alien --acr --bin links a kqueue ACR Mach-O that runs natively"
-                (has-substr-p (nth 1 r-ax) "MACOS_ACR_OK:42")))
-         (r-ar (exec-argv (list "build/alien" "--target" "aarch64-apple-darwin" "--acr" "--file" acr)))
-         (st6 (tally3-check st5 "build/alien --acr without an output links a temporary executable and runs it"
-                (has-substr-p (nth 1 r-ar) "MACOS_ACR_OK:42")))
-         (r-r (exec-argv (list "build/alien" "--file" hello "--run" "xa-cli-main")))
-         (st7 (tally3-check st6 "build/alien --file --run (temporary Mach-O link) runs" (has-substr-p (nth 1 r-r) "MACOS_HOST_HELLO")))
+         (st5 (if (and (fx= (nth 0 r-ab) 0) (not has-to))
+                (mh-to-skip st4 "build/alien --acr --bin links a kqueue ACR Mach-O that runs natively")
+                (let ((r-ax (if (fx= (nth 0 r-ab) 0) (sh/exec-timeout 60 nil (list abin) "") (vec 1 "" (nth 2 r-ab)))))
+                  (tally3-check st4 "build/alien --acr --bin links a kqueue ACR Mach-O that runs natively"
+                    (and (fx= (at r-ax 0) 0) (equal (at r-ax 1) "MACOS_ACR_OK:42\n"))))))
+         (st6 (if (not has-to)
+                (mh-to-skip st5 "build/alien --acr without an output links a temporary executable and runs it")
+                (let ((r-ar (sh/exec-timeout 60 nil (list "build/alien" "--target" "aarch64-apple-darwin" "--acr" "--file" acr) "")))
+                  (tally3-check st5 "build/alien --acr without an output links a temporary executable and runs it"
+                    (and (fx= (at r-ar 0) 0) (sup/line-p (at r-ar 1) "MACOS_ACR_OK:42"))))))
+         (st7 (if (not has-to)
+                (mh-to-skip st6 "build/alien --file --run (temporary Mach-O link) runs")
+                (let ((r-r (sh/exec-timeout 60 nil (list "build/alien" "--file" hello "--run" "xa-cli-main") "")))
+                  (tally3-check st6 "build/alien --file --run (temporary Mach-O link) runs"
+                    (and (fx= (at r-r 0) 0) (sup/line-p (at r-r 1) "MACOS_HOST_HELLO"))))))
          (xbin (cat tmp "/hello_x64"))
          (r-xl (exec-argv (list "build/alien" "--target" "x86-64-linux" "--file" hello "--bin" xbin))))
     (tally3-check st7 "explicit --target x86-64-linux --bin from macOS still emits a static Linux ELF"
@@ -884,9 +926,17 @@
          (hello (cat tmp "/hello.aln"))
          (lexe (cat d "/hello_tmp"))
          (r-l (exec-argv (list "build/alien" "--file" hello "--link-exe" lexe)))
-         (r-lx (if (fx= (nth 0 r-l) 0) (exec-argv (list lexe)) (list 1 "" (nth 2 r-l))))
-         (st1 (tally3-check st0 "MAC-LIVE-2: build/alien --link-exe /tmp/... (Apple root symlink) links and runs"
-                (has-substr-p (nth 1 r-lx) "MACOS_HOST_HELLO")))
+         (st1 (cond
+                ((not (fx= (nth 0 r-l) 0))
+                 (tally3-check st0 "MAC-LIVE-2: build/alien --link-exe /tmp/... (Apple root symlink) links and runs" nil))
+                ((not (sup/has-timeout-p))
+                 (if (sup/strict-p)
+                   (tally3-check st0 "MAC-LIVE-2: build/alien --link-exe /tmp/... runs: timeout/gtimeout not found (strict mode)" nil)
+                   (sup/tally3-skip st0 "MAC-LIVE-2: build/alien --link-exe /tmp/... runs" "timeout/gtimeout")))
+                (t
+                 (let ((r-lx (mh-exec-to 60 (list lexe))))
+                   (tally3-check st0 "MAC-LIVE-2: build/alien --link-exe /tmp/... (Apple root symlink) links and runs"
+                     (and (fx= (nth 0 r-lx) 0) (equal (nth 1 r-lx) "MACOS_HOST_HELLO\n")))))))
          (_s (exec-argv (list "/bin/ln" "-s" d (cat d "/ulink"))))
          (r-u (exec-argv (list "build/alien" "--file" hello "--link-exe" (cat d "/ulink/x"))))
          (st2 (tally3-check st1 "MAC-LIVE-2: a user symlink under /tmp is still refused"
@@ -1025,30 +1075,35 @@
 ;; compiler object as build/alien-compiler (the stage1 object `make bootstrap BOOTSTRAP_OBJ=...` links on macOS).
 (def mh-heavy ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec)
   (let ((qemu (sh/which "qemu-aarch64")))
-    (if (null qemu)
-      (tally3-skip-reason st0 "AArch64 dispatcher compiler emits the identical Mach-O compiler object" "qemu-aarch64 not found")
-      (let* ((man (cat tmp "/compiler.manifest"))
-             (_w (write-file man "build/xa_compiler_all.aln\ntools/cli/xa_compiler_main.aln\n"))
-             (a64 (cat tmp "/compiler_a64"))
-             (o1 (cat tmp "/stage1_linux.o"))
-             (o2 (cat tmp "/stage1_qemu.o"))
-             (r1 (exec-argv (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-packed" "--aln-manifest" man
-                               "--out-elf" a64)))
-             (oc (list "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "-O2" "--aln-manifest" man
-                       "--out-obj"))
-             (r2 (exec-argv (append (list "build/alien-compiler") oc (list o1))))
-             (r3 (if (fx= (nth 0 r1) 0) (exec-argv (append (list qemu a64) oc (list o2))) (list 1 "" (nth 2 r1))))
-             (same (and (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0)
-                        (fx= (nth 0 (exec-argv (list "cmp" "-s" o1 o2))) 0))))
-        (if same nil (print-err (cat (nth 2 r2) (nth 2 r3))))
-        (tally3-check st0 "AArch64 dispatcher compiler (qemu) emits the identical -O2 Mach-O compiler object" same)))))
+    (cond
+      ((null qemu)
+       (tally3-skip-reason st0 "AArch64 dispatcher compiler emits the identical Mach-O compiler object" "qemu-aarch64 not found"))
+      ((not (sup/has-timeout-p))
+       (if (sup/strict-p)
+         (tally3-check st0 "AArch64 dispatcher compiler (qemu): timeout/gtimeout not found (strict mode)" nil)
+         (sup/tally3-skip st0 "AArch64 dispatcher compiler (qemu)" "timeout/gtimeout")))
+      (t
+       (let* ((man (cat tmp "/compiler.manifest"))
+              (_w (write-file man "build/xa_compiler_all.aln\ntools/cli/xa_compiler_main.aln\n"))
+              (a64 (cat tmp "/compiler_a64"))
+              (o1 (cat tmp "/stage1_linux.o"))
+              (o2 (cat tmp "/stage1_qemu.o"))
+              (r1 (exec-argv (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-packed" "--aln-manifest" man
+                                "--out-elf" a64)))
+              (oc (list "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-apple-darwin" "-O2" "--aln-manifest" man
+                        "--out-obj"))
+              (r2 (exec-argv (append (list "build/alien-compiler") oc (list o1))))
+              (r3 (if (fx= (nth 0 r1) 0) (mh-exec-to 1800 (append (list qemu a64) oc (list o2))) (list 1 "" (nth 2 r1))))
+              (same (and (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0)
+                         (fx= (nth 0 (exec-argv (list "cmp" "-s" o1 o2))) 0))))
+         (if same nil (print-err (cat (nth 2 r2) (nth 2 r3))))
+         (tally3-check st0 "AArch64 dispatcher compiler (qemu) emits the identical -O2 Mach-O compiler object" same))))))
 
 ;; Entry point: run the suite in a private temp directory and exit non-zero on failure (or SKIP under --no-skip).
 (def xa-cli-main () (!io !fs !exec !try)
   (print "=== macOS Apple Silicon host support checks ===")
-  (let ((tmp (sh/mktemp-dir "mt-macos-host")))
-    (if (null tmp)
-      (progn (print "  [FAIL] cannot create a temporary directory") 1)
+  (sh/with-temp-dir "mt-macos-host"
+    (lambda ((tmp str))
       (let* ((macos (mh-macos-host-p))
              (s0a (mh-stand-ins (cat tmp "/stages") (mh-common tmp (list 0 0 0) macos) macos
                     "Darwin compiler stages: one compile only on equal bytes of the object and the binary it came from, else three"
@@ -1071,11 +1126,12 @@
                    (mh-emu tmp (tally3-skip-reason s2c "native macOS toolchain (Mach-O compiler, --bin, --acr --bin, live runs)"
                                  "not a macOS Apple Silicon host"))))
              (st (if (and (not macos) (not (null (member "--heavy" (sys-argv))))) (mh-heavy tmp s3) s3)))
-        (sh/rm-rf tmp)
         (print (cat "=== macos_host_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st))
                     " ==="))
+        ;; Strict mode binds this suite on a Mac, where every check can run. Off one, the native toolchain
+        ;; check is not a missing tool but a missing operating system, and Linux CI stays honest about that.
         (cond
           ((not (fx= (nth 1 st) 0)) 1)
           ((and (fx> (nth 2 st) 0) (mh-no-skip-p) macos)
-           (progn (print "  [FAIL] SKIP > 0 with --no-skip / ALIEN_NO_SKIP / CI=1") 1))
+           (progn (print "  [FAIL] SKIP > 0 in strict mode") 1))
           (t 0))))))

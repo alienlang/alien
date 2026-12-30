@@ -1,9 +1,14 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/apple/macho_deadstrip_test.aln -- Mach-O MH_SUBSECTIONS_VIA_SYMBOLS & ld64 -dead_strip Audit Suite
 ;;; Verifies Mach-O header flags, N_ALT_ENTRY discipline, zero cross-atom unrelocated branches,
-;;; valid relocation tables, and (on live macOS) actual clang -Wl,-dead_strip linking.
+;;; valid relocation tables, and (on live macOS) actual clang -Wl,-dead_strip linking of the Alien host in
+;;; hosts_a/deadstrip_host.aln, which calls the real al_live export through callee-saved register guards. No C
+;;; runs in this suite: the compiler only assembles those guards and links Mach-O objects on a Mac.
 
+(import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
+(import mt_platform_support :as sup)
 (import mt_test_helpers :only (record-tag3))
 
 ;; Read a little-endian unsigned 16-bit integer from byte string bs at offset off.
@@ -40,9 +45,13 @@
     (record-tag3 st "PASS" label)
     (record-tag3 st "FAIL" (cat label ": " detail))))
 
-;; Check whether a binary exists on PATH using /bin/sh command -v.
-(def- md-has-cmd ((cmd str)) -> bool !exec
-  (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" (cat "command -v " cmd " >/dev/null 2>&1")) "")) 0))
+;; Record a required tool that is missing: a SKIP normally, and a FAIL under --no-skip, ALIEN_NO_SKIP or ALIEN_STRICT_TESTS.
+;; Plain CI skips.
+;; A host that is not a Mac is not a missing tool, so that case stays a SKIP in every mode.
+(def- md-tool-skip ((st any) (label str)) -> any (!io !exec)
+  (if (sup/strict-p)
+    (record-tag3 st "FAIL" (cat label " (strict mode: a required tool is missing)"))
+    (record-tag3 st "SKIP" label)))
 
 ;; Return true when running on macOS (uname -s == Darwin).
 (def- md-darwin-host-p () -> bool !exec
@@ -250,68 +259,83 @@
       (let ((ar (md-audit-macho-file obj)))
         (md-check st (cat label " (" (nth 2 ar) ")") (nth 0 ar) (nth 1 ar))))))
 
-;; Run live macOS clang -Wl,-dead_strip link & execute test when on Darwin, else SKIP cleanly.
-(def- md-test-live-darwin ((st any) (tmp str) (obj str)) -> any (!fs !io !exec)
-  (if (or (not (md-darwin-host-p)) (not (md-has-cmd "clang")))
-    (record-tag3 st "SKIP" "live macOS ld64 -Wl,-dead_strip link & run: macOS host with clang not found")
-    (let* ((cpath (cat tmp "/driver.c"))
-           (bin0 (cat tmp "/app_plain"))
-           (bin1 (cat tmp "/app_stripped"))
-           (_ (write-file cpath
-                (cat "#include <stdio.h>\n#include <stdint.h>\n"
-                     "extern int alien_lib_init(void);\n"
-                     "extern void alien_lib_shutdown(void);\n"
-                     "extern int64_t al_live(int64_t x);\n"
-                     "int main(void) {\n"
-                     "  if (alien_lib_init() != 0) return 1;\n"
-                     "  printf(\"%lld\\n\", (long long)al_live(41));\n"
-                     "  alien_lib_shutdown();\n"
-                     "  return 0;\n"
-                     "}\n")))
-           (r0 (sys-exec (list "clang" "-O2" cpath obj "-o" bin0) ""))
-           (r1 (sys-exec (list "clang" "-O2" "-Wl,-dead_strip" cpath obj "-o" bin1) "")))
-      (if (or (not (fx= (nth 0 r0) 0)) (not (fx= (nth 0 r1) 0)))
-        (md-check st "live macOS ld64 -Wl,-dead_strip link & run" nil
-          (cat "clang failed: " (nth 2 r0) " " (nth 2 r1)))
-        (let* ((e0 (sys-exec (list bin0) ""))
-               (e1 (sys-exec (list bin1) ""))
-               (sz0 (len (read-file bin0)))
-               (sz1 (len (read-file bin1)))
-               (ok (and (fx= (nth 0 e0) 0) (fx= (nth 0 e1) 0)
-                        (equal (s/trim (nth 1 e0)) "42")
-                        (equal (s/trim (nth 1 e1)) "42")
-                        (fx<= sz1 sz0))))
-          (md-check st (cat "live macOS ld64 -Wl,-dead_strip link & run (plain="
-                            (str sz0) "B stripped=" (str sz1) "B)")
-            ok "execution or size check failed"))))))
+;; The exports the dead-strip host calls, each through its own register guard.
+(def- md-guards () -> (list str) (list "alien_lib_init" "alien_lib_shutdown" "al_live"))
+
+;; Clang for the live link: the configured compiler when --version says it is Clang, else clang on PATH, else nil.
+;; ld64 is what dead-strips, and only Clang drives it here, so a GCC in $CC does not stand in for it.
+(def- md-clang () -> (list str) (!fs-ro !exec !try)
+  (let ((cc (ch/cc-command)) (w (sh/which "clang")))
+    (cond ((sup/clang-p cc) cc) ((not (null w)) (list w)) (t nil))))
+
+;; Link the host with the Darwin --lib object plainly and with -Wl,-dead_strip, then run both.
+(def- md-live-link ((st any) (cc (list str)) (tmp str) (obj str)) -> any (!fs !io !exec !try)
+  (let* ((host (cat tmp "/deadstrip_host.o"))
+         (guards (cat tmp "/deadstrip_guards.o"))
+         (bin0 (cat tmp "/app_plain"))
+         (bin1 (cat tmp "/app_stripped"))
+         (tgt "aarch64-apple-darwin")
+         (built (and (sup/build-lib-host tgt tgt "platforms/apple/hosts_a/deadstrip_host.aln" host)
+                     (sup/build-guards cc tgt (md-guards) guards)))
+         (link (list "-Wl,-alias,_h_main,_main" host obj "-lpthread" "-lm"))
+         (r0 (if built (sys-exec (append cc (append (list "-O2" guards) (append link (list "-o" bin0)))) "") (list 1 "" "host did not build")))
+         (r1 (if built (sys-exec (append cc (append (list "-O2" "-Wl,-dead_strip" guards) (append link (list "-o" bin1)))) "") r0)))
+    (cond
+      ((or (not (fx= (nth 0 r0) 0)) (not (fx= (nth 0 r1) 0)))
+       (md-check st "live macOS ld64 -Wl,-dead_strip link & run" nil (cat "clang failed: " (nth 2 r0) " " (nth 2 r1))))
+      ((not (sup/has-timeout-p))
+       (md-tool-skip st "live macOS ld64 -Wl,-dead_strip run & register guard fault proof: timeout/gtimeout not found"))
+      (t
+       (let* ((e0 (sh/exec-timeout 60 nil (list bin0) ""))
+              (e1 (sh/exec-timeout 60 nil (list bin1) ""))
+              (sz0 (len (read-file bin0)))
+              (sz1 (len (read-file bin1)))
+              (base-ok (and (fx= (at e0 0) 0) (fx= (at e1 0) 0)
+                            (equal (at e0 1) "42\n") (equal (at e1 1) "42\n")
+                            (fx<= sz1 sz0)))
+              (st1 (md-check st (cat "live macOS ld64 -Wl,-dead_strip link & run (plain=" (str sz0) "B stripped=" (str sz1) "B)")
+                     base-ok "execution or stripped size check failed")))
+         (if (not base-ok)
+           st1
+           (let ((faults (sup/guard-faults cc tgt (md-guards) link tmp)))
+             (md-check st1 "live macOS ld64 register guards catch every planted loss"
+               (equal faults "") (cat "guard check failed: " faults)))))))))
+
+;; Run the live macOS link on Darwin. Another operating system skips it in every mode, because ld64 does not exist
+;; there; a Mac without Clang is missing a required tool.
+(def- md-test-live-darwin ((st any) (tmp str) (obj str)) -> any (!fs !io !exec !try)
+  (if (not (md-darwin-host-p))
+    (record-tag3 st "SKIP" "live macOS ld64 -Wl,-dead_strip link & run: macOS host required")
+    (let ((cc (md-clang)))
+      (if (null cc)
+        (md-tool-skip st "live macOS ld64 -Wl,-dead_strip link & run: clang not found")
+        (md-live-link st cc tmp obj)))))
 
 ;; Entry point: audit Mach-O MH_SUBSECTIONS_VIA_SYMBOLS across Darwin, iOS, iOS-sim, ACR, and standalone objects.
-(def xa-cli-main () (!fs !io !exec)
-  (let* ((tmp (cat "/tmp/macho_deadstrip_test_" (str (sys-time-ns))))
-         (_ (sys-exec (list "/bin/mkdir" "-p" tmp) ""))
-         (lib-src (cat tmp "/lib_fix.aln"))
-         (exe-src (cat tmp "/exe_fix.aln"))
-         (_ (write-file lib-src (md-lib-fixture)))
-         (_ (write-file exe-src (md-exe-fixture)))
-         (o-dar (cat tmp "/dar_lib.o"))
-         (o-ios (cat tmp "/ios_lib.o"))
-         (o-sim (cat tmp "/sim_lib.o"))
-         (o-acr (cat tmp "/dar_acr_lib.o"))
-         (o-exe (cat tmp "/dar_exe.o"))
-         (_ (print "=== Mach-O MH_SUBSECTIONS_VIA_SYMBOLS & ld64 -dead_strip Audit Suite ==="))
-         (st0 (list 0 0 0))
-         (st1 (md-test-target st0 "aarch64-apple-darwin --lib Mach-O audit"
-                (list "--target" "aarch64-apple-darwin" "--lib" "--out-obj" o-dar "--file" lib-src) o-dar))
-         (st2 (md-test-target st1 "aarch64-apple-ios --lib Mach-O audit"
-                (list "--target" "aarch64-apple-ios" "--lib" "--out-obj" o-ios "--file" lib-src) o-ios))
-         (st3 (md-test-target st2 "aarch64-apple-ios-sim --lib Mach-O audit"
-                (list "--target" "aarch64-apple-ios-sim" "--lib" "--out-obj" o-sim "--file" lib-src) o-sim))
-         (st4 (md-test-target st3 "aarch64-apple-darwin --acr --lib Mach-O audit"
-                (list "--target" "aarch64-apple-darwin" "--acr" "--lib" "--out-obj" o-acr "--file" lib-src) o-acr))
-         (st5 (md-test-target st4 "aarch64-apple-darwin standalone Mach-O audit"
-                (list "--target" "aarch64-apple-darwin" "--out-obj" o-exe "--file" exe-src) o-exe))
-         (st6 (md-test-live-darwin st5 tmp o-dar))
-         (_ (sys-exec (list "/bin/rm" "-rf" tmp) ""))
-         (p (nth 0 st6)) (f (nth 1 st6)) (k (nth 2 st6)))
-    (print (cat "=== macho_deadstrip_test: PASS=" (str p) " FAIL=" (str f) " SKIP=" (str k) " ==="))
-    (if (fx> f 0) (error "macho_deadstrip_test failed") 0)))
+(def xa-cli-main () (!fs !io !exec !try)
+  (print "=== Mach-O MH_SUBSECTIONS_VIA_SYMBOLS & ld64 -dead_strip Audit Suite ===")
+  (sh/with-temp-dir "macho_deadstrip_test"
+    (lambda ((tmp str))
+      (let* ((lib-src (cat tmp "/lib_fix.aln"))
+             (exe-src (cat tmp "/exe_fix.aln"))
+             (_1 (write-file lib-src (md-lib-fixture)))
+             (_2 (write-file exe-src (md-exe-fixture)))
+             (o-dar (cat tmp "/dar_lib.o"))
+             (o-ios (cat tmp "/ios_lib.o"))
+             (o-sim (cat tmp "/sim_lib.o"))
+             (o-acr (cat tmp "/dar_acr_lib.o"))
+             (o-exe (cat tmp "/dar_exe.o"))
+             (st1 (md-test-target (list 0 0 0) "aarch64-apple-darwin --lib Mach-O audit"
+                    (list "--target" "aarch64-apple-darwin" "--lib" "--out-obj" o-dar "--file" lib-src) o-dar))
+             (st2 (md-test-target st1 "aarch64-apple-ios --lib Mach-O audit"
+                    (list "--target" "aarch64-apple-ios" "--lib" "--out-obj" o-ios "--file" lib-src) o-ios))
+             (st3 (md-test-target st2 "aarch64-apple-ios-sim --lib Mach-O audit"
+                    (list "--target" "aarch64-apple-ios-sim" "--lib" "--out-obj" o-sim "--file" lib-src) o-sim))
+             (st4 (md-test-target st3 "aarch64-apple-darwin --acr --lib Mach-O audit"
+                    (list "--target" "aarch64-apple-darwin" "--acr" "--lib" "--out-obj" o-acr "--file" lib-src) o-acr))
+             (st5 (md-test-target st4 "aarch64-apple-darwin standalone Mach-O audit"
+                    (list "--target" "aarch64-apple-darwin" "--out-obj" o-exe "--file" exe-src) o-exe))
+             (st6 (md-test-live-darwin st5 tmp o-dar)))
+        (print (cat "=== macho_deadstrip_test: PASS=" (str (nth 0 st6)) " FAIL=" (str (nth 1 st6))
+                    " SKIP=" (str (nth 2 st6)) " ==="))
+        (if (fx> (nth 1 st6) 0) 1 0)))))

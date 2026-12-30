@@ -1,0 +1,26 @@
+;;; Host for the x86-64 Android parallel library of android_ndk_test.aln. The object keeps its thread context in
+;;; r15 and imports only libc and pthread symbols that glibc also provides, so it links and runs against the build
+;;; host's libc with real pthreads, while this host is an x86-64-linux one that uses %gs. Every call into the
+;;; library goes through a callee-saved register guard, and the suite plants a loss in each guard in turn.
+
+(extern-c g-init "guard_alien_lib_init" () -> i32)
+(extern-c g-shutdown "guard_alien_lib_shutdown" () -> i32)
+(extern-c g-par "guard_and_par" ((n i64)) -> i64)
+(extern-c g-fold "guard_and_fold" ((n i64)) -> i64)
+(extern-c g-fut "guard_and_fut" ((n i64)) -> i64)
+
+;; Initialize the library, run the parallel exports on its pool workers, and shut it down. Status 2 when the
+;; library would not initialize, 1 when a value is wrong.
+(def- check () -> i64 (!io !ffi)
+  (if (not (fx= (g-init) 0))
+    2
+    (let* ((a (g-par 10)) (b (g-fold 5)) (c (g-fut 7)))
+      (print (cat "AND_PAR:" (str a) ":" (str b) ":" (str c)))
+      ;; The main thread never detached, so shutdown's status is not this check's to judge. The dlopen and
+      ;; lib_host checks beside it detach first and require 0.
+      (g-shutdown)
+      (if (and (fx= a 95) (fx= b 45) (fx= c 70)) 0 1))))
+
+;; Linked as main.
+(def host-main () -> i64 (!io !ffi) (check))
+(export-c "h_main" host-main () -> i32 :on-error 1)

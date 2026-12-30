@@ -1,0 +1,446 @@
+;;; Shared checks of the Android and Apple platform suites: strict mode, whole-line output matching, Clang
+;;; detection, the callee-saved register guards for the Alien hosts, and the generated-header verifier. This
+;;; module lives under lib/ (like mt_fs_helpers) because the XCFramework and Android NDK suites must run with
+;;; `--lib-dir lib` alone as well as with `--lib-dir lib --lib-dir tests/multi_target`, and module lookup
+;;; searches only the entry directory and the --lib-dir roots. It therefore also carries the exact subset of
+;;; tests/multi_target/mt_test_helpers.aln that the Android NDK suite needs, with identical semantics. Strict
+;;; mode is explicit-only, so plain CI=1 / CI=true skips and exits 0 while --no-skip, ALIEN_NO_SKIP or
+;;; ALIEN_STRICT_TESTS fails a missing-tool check.
+
+(module mt_platform_support
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_callee_guard :as guard)
+  (export strict-p line-p line-prefix-p lines token-line-p clang-p has-timeout-p build-lib-host build-guards guard-faults
+    expected-lib-header generated-header-ok android-bad-needles dec-prefix-value disasm-fn-slice exec-argv
+    file-exists-p file-nonempty-p hex-prefix-value live-bytes llvm-extra-dirs ndk-supported-host-p page-round
+    probe-dirs tally3-check tally3-skip unmap-range)
+
+  ;; True when environment variable name is set to anything but "" or "0".
+  (def- env-on-p ((name str)) -> bool (!io !exec)
+    (let ((v (sh/getenv name)))
+      (and (stringp v) (fx> (len v) 0) (not (equal v "0")))))
+
+  ;; True when a missing required tool must fail the suite rather than skip: --no-skip on the command line, or
+  ;; ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set. CI on its own never makes a skip fail.
+  (def strict-p () -> bool (!io !exec)
+    (or (not (null (member "--no-skip" (sys-argv)))) (env-on-p "ALIEN_NO_SKIP") (env-on-p "ALIEN_STRICT_TESTS")))
+
+  ;; Lines of out. split-lines already omits a final trailing newline, so a trailing blank line stays: "a\n\n"
+  ;; is ("a" ""), not ("a").
+  (def lines ((out str)) -> (list str)
+    (s/split-lines out))
+
+  ;; True when out has a line that is exactly want. Markers and deterministic values are checked this way, so a
+  ;; value that merely contains the expected text (95 in 950, PASS in PASSED-WITH-FAILURES) does not pass.
+  (def line-p ((out str) (want str)) -> bool
+    (not (null (member want (lines out)))))
+
+  ;; True when some line of ls starts with prefix.
+  (def- prefix-in ((ls (list str)) (prefix str)) -> bool
+    (and (pairp ls)
+         (or (and (fx>= (len (car ls)) (len prefix)) (equal (sub (car ls) 0 (len prefix)) prefix))
+             (prefix-in (cdr ls) prefix))))
+
+  ;; True when out has a line starting with prefix, for lines whose tail is a timing or a thread count.
+  (def line-prefix-p ((out str) (prefix str)) -> bool
+    (prefix-in (lines out) prefix))
+
+  ;; True when every token of toks is a whole whitespace-separated token of ls.
+  (def- toks-in ((ls (list str)) (toks (list str))) -> bool
+    (or (null toks) (and (not (null (member (car toks) ls))) (toks-in ls (cdr toks)))))
+
+  ;; True when some line of ls starts with prefix and carries every token of toks as a whole token. This pins
+  ;; name=value fields on a line whose other fields vary, without accepting the text inside a longer value.
+  (def- token-in ((ls (list str)) (prefix str) (toks (list str))) -> bool
+    (and (pairp ls)
+         (or (and (fx>= (len (car ls)) (len prefix)) (equal (sub (car ls) 0 (len prefix)) prefix)
+                  (toks-in (s/split-ws (car ls)) toks))
+             (token-in (cdr ls) prefix toks))))
+
+  ;; token-in over the lines of out.
+  (def token-line-p ((out str) (prefix str) (toks (list str))) -> bool
+    (token-in (lines out) prefix toks))
+
+  ;; True when the compiler command cc is Clang, from what --version prints. The path is not evidence: cc may be
+  ;; Clang, a symlink named clang may be GCC, and a wrapper may be called anything.
+  (def clang-p ((cc (list str))) -> bool !exec
+    (and (pairp cc)
+         (let ((r (sh/exec-cmd (append cc (list "--version")) "")))
+           (and (fx= (at r 0) 0)
+                (or (s/contains (at r 1) "clang") (s/contains (at r 1) "Clang"))))))
+
+  ;; True when a host whose uname -s is os and whose uname -m is m can run an Android NDK toolchain. The suites
+  ;; look for the linux-x86_64 and darwin-x86_64 toolchains, and the Darwin one runs on Apple Silicon too, so
+  ;; x86-64 Linux and Darwin qualify. On any other host, such as AArch64 Linux, the NDK is unsupported by
+  ;; platform, so a missing NDK stays a skip in every mode rather than a strict failure.
+  (def ndk-supported-host-p ((os str) (m str)) -> bool
+    (or (equal os "Darwin") (and (equal os "Linux") (equal m "x86_64"))))
+
+  ;; Assemble the callee-saved register guards of lib/ml/cabi_callee_guard.aln for names into obj with cc. Each
+  ;; guard_NAME fills rbx, rbp and r12 to r15 (x19 to x28 and d8 to d15 on AArch64) with known values, calls the
+  ;; real export, and traps unless every one of them and the stack pointer came back intact.
+  (def build-guards ((cc (list str)) (tgt str) (names (list str)) (obj str)) -> bool (!io !fs !exec !try)
+    (guard/build-guards cc tgt (guard/plain-guards names) obj))
+
+  ;; True when GNU timeout or gtimeout is available to bound subprocess runs.
+  (def has-timeout-p () -> bool !exec
+    (not (null (sh/find-timeout))))
+
+  ;; Compile the Alien test host tests/multi_target/<src> for tgt into out. Uses a 300s timeout when
+  ;; timeout/gtimeout is present, falling back to direct compile execution only for host builds (never for
+  ;; runtime host binaries, which must always be bounded or skipped when timeout is absent).
+  (def build-lib-host ((tgt str) (lib-tgt str) (src str) (out str)) -> bool (!io !fs-ro !exec)
+    (let* ((cmd (append (list "build/alien" "--lib" "--lib-prefix" "h_" "--strict-types" "-O2" "--verify-ir" "--lib-dir"
+                              "tests/multi_target/fixtures" "--target" tgt "--file" (cat "tests/multi_target/" src)
+                              "--out-obj" out)
+                        (if (and (equal tgt "x86-64-linux") (equal lib-tgt tgt)) (list "--lib-tc=r15") nil)))
+           (r (if (has-timeout-p) (sh/exec-timeout 300 nil cmd "") (sh/exec-cmd cmd ""))))
+      (if (and (fx= (at r 0) 0) (sh/file-p out)) t (progn (print-err (cat "  [HOST] " src ": " (at r 1) (at r 2))) nil))))
+
+  ;; Prove the host reaches every guard and that no lost callee-saved register, and no moved stack pointer, goes
+  ;; unseen: link holds the program without its guards, and each planted loss must die of that guard's trap.
+  ;; Every fault run gets the same 60 second deadline as the baseline runs, through the timeout binary
+  ;; sh/exec-timeout itself uses, passed here as the run prefix. Going through the prefix keeps the raw sys-exec
+  ;; status, because timeout re-raises the guard's signal, so an ordinary exit with 132 still does not count as
+  ;; a trap and a fault that hangs comes back 124. There is no unbounded fallback when timeout is missing.
+  ;; Returns "" on success, or what went unseen.
+  (def guard-faults ((cc (list str)) (tgt str) (names (list str)) (link (list str)) (dir str)) -> str
+      (!io !fs !exec !try)
+    (let ((tbin (sh/find-timeout)))
+      (if (null tbin)
+        "timeout not found (refusing to run register guard faults without a time limit)"
+        (guard/check-guard-faults cc tgt (guard/plain-guards names) link (list tbin "-k" "2" "--" "60") dir))))
+
+  ;; ---- Generated-header verifier (no C probe is written anywhere) ----
+  ;;
+  ;; A generated header is checked two ways that cover each other: the host C compiler compiles the emitted .h
+  ;; itself as strict C99, which proves the text is a valid header, and the pure Alien normalizer below pins the
+  ;; whole normalized header to the expected text, which proves it declares exactly what it should. The compiler
+  ;; alone would accept a missing, renamed or retyped declaration, and the text pin alone would accept a header
+  ;; no compiler takes, so neither stands in for the other.
+
+  ;; True when byte c may appear in a generated header at all: printable ASCII or tab/newline, and never a
+  ;; backslash. Rejecting every backslash, every other control byte (CR, FF, VT and NUL included) and every
+  ;; non-ASCII byte before anything is stripped makes C translation phases 1 and 2 the identity, so a splice
+  ;; cannot hide inside a comment or join a directive behind the normalizer's back.
+  (def- hdr-byte-ok-p ((c i64)) -> bool
+    (and (not (fx= c 92)) (fx< c 127) (or (fx>= c 32) (fx= c 9) (fx= c 10))))
+
+  ;; True when every raw byte of s from i is allowed and no "??" occurs. Trigraphs are rejected in the raw bytes
+  ;; too, comments included, because phase 1 replaces them before comments are recognized.
+  (def- hdr-raw-loop ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((c (byte s i)))
+          (and (hdr-byte-ok-p c)
+               (not (and (fx= c 63) (fx< (fx+ i 1) (len s)) (fx= (byte s (fx+ i 1)) 63)))
+               (hdr-raw-loop s (fx+ i 1))))))
+
+  ;; True when the two bytes of s at i are a then b.
+  (def- hdr-pair-p ((s str) (i i64) (a i64) (b i64)) -> bool
+    (and (fx= (byte s i) a) (fx< (fx+ i 1) (len s)) (fx= (byte s (fx+ i 1)) b)))
+
+  ;; Index just past the quoted literal whose opening quote q is before i, or -1 when the line or the file ends
+  ;; first. A literal cannot hold an escape here, because the raw check already rejected every backslash, so the
+  ;; next matching quote really does close it.
+  (def- hdr-literal-end ((s str) (i i64) (q i64)) -> i64
+    (cond
+      ((fx>= i (len s)) -1)
+      ((fx= (byte s i) 10) -1)
+      ((fx= (byte s i) q) (fx+ i 1))
+      (t (hdr-literal-end s (fx+ i 1) q))))
+
+  ;; Normalize s from i onto the reversed pieces acc, or nil for an unterminated comment or literal. pend says one
+  ;; collapsed space is owed before the next token of this line, and has says the line already holds a token, so
+  ;; leading and trailing whitespace disappears while the newlines themselves stay. Each comment becomes exactly
+  ;; one space, as it does in translation phase 3: a block comment that spans lines does not leave a newline
+  ;; behind, which is why "#define X 1 /*\n*/ struct S;" normalizes with the struct inside the define. Quoted
+  ;; literals go through byte for byte, and every preprocessor directive and attribute is ordinary text here.
+  (def- hdr-scan ((s str) (i i64) (acc (list str)) (pend bool) (has bool)) -> (? str)
+    (if (fx>= i (len s))
+      (bytes-concat (reverse acc))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 10) (hdr-scan s (fx+ i 1) (cons "\n" acc) nil nil))
+          ((or (fx= c 32) (fx= c 9)) (hdr-scan s (fx+ i 1) acc has has))
+          ((hdr-pair-p s i 47 42)
+           (let ((e (string-find s "*/" (fx+ i 2))))
+             (if (fx< e 0) nil (hdr-scan s (fx+ e 2) acc has has))))
+          ((hdr-pair-p s i 47 47)
+           (let ((e (string-find s "\n" i)))
+             (hdr-scan s (if (fx< e 0) (len s) e) acc has has)))
+          ((or (fx= c 34) (fx= c 39))
+           (let ((e (hdr-literal-end s (fx+ i 1) c)))
+             (if (fx< e 0) nil
+               (hdr-scan s e (cons (sub s i e) (if pend (cons " " acc) acc)) nil t))))
+          (t (hdr-scan s (fx+ i 1) (cons (bytes-byte c) (if pend (cons " " acc) acc)) nil t))))))
+
+  ;; Normalized form of a raw header, or nil when the raw bytes or the comment/literal structure are refused.
+  (def- hdr-normalize ((raw str)) -> (? str)
+    (if (hdr-raw-loop raw 0) (hdr-scan raw 0 nil nil nil) nil))
+
+  ;; True when raw normalizes to exactly want, whole header and nothing left over.
+  (def- hdr-matches-p ((raw str) (want str)) -> bool
+    (let ((got (hdr-normalize raw)))
+      (and (stringp got) (equal got want))))
+
+  ;; s with the first occurrence of old replaced by new, or s itself when old is absent. The mutant check below
+  ;; refuses a mutant that came back unchanged, so an absent anchor fails the suite instead of passing quietly.
+  (def- hdr-replace ((s str) (old str) (new str)) -> str
+    (let ((i (string-find s old 0)))
+      (if (fx< i 0) s (cat (sub s 0 i) new (sub s (fx+ i (len old)) (len s))))))
+
+  ;; Planted faults over one user declaration decl of raw, whose function is name. Each one is a header a caller
+  ;; would read differently, or one the raw-byte rules refuse, so the matcher has to turn every one of them red.
+  ;; The caller passes the normalized header, never the header as written, because decl is a normalized
+  ;; declaration: a comment between the return type and the name (int64_t /* c */ fn(...)) is fine C and
+  ;; normalizes away, so anchoring on the raw text would miss the declaration and every mutant would fail setup.
+  (def- hdr-mutants ((raw str) (decl str) (name str)) -> (list str)
+    (list
+      (hdr-replace raw decl (sub decl 0 (fx- (len decl) 1)))
+      (hdr-replace raw decl (cat "#if 0\n" decl "\n#endif"))
+      (hdr-replace raw decl (cat "int32_t" (sub decl 7 (len decl))))
+      (hdr-replace raw decl (cat (sub decl 0 8) "\\\n" (sub decl 8 (len decl))))
+      (hdr-replace raw decl (cat "#define HDR_CR 1\r\n" decl))
+      (hdr-replace raw decl (cat "#define " name " hdr_renamed\n" decl))
+      (hdr-replace raw decl (cat decl "\nint64_t hdr_extra(void);"))
+      (hdr-replace raw decl "")
+      (hdr-replace raw decl (cat "#define HDR_X 1 /*\n*/ struct HdrS;\n" decl))
+      (hdr-replace raw decl (cat "// ??=\n" decl))
+      (hdr-replace raw decl (cat "/*" (bytes-byte 0) "*/\n" decl))
+      (hdr-replace raw decl (cat "/*" (bytes-byte 11) (bytes-byte 12) "*/\n" decl))
+      (hdr-replace raw decl (cat "/*" (bytes-byte 200) "*/\n" decl))
+      (hdr-replace raw decl (cat "__attribute__((visibility(\"hidden\"))) " decl))
+      (hdr-replace raw decl (cat "/*" decl "*/"))
+      (hdr-replace raw decl (cat decl "\n/*"))))
+
+  ;; True when every mutant really changed raw and the matcher rejects it.
+  (def- hdr-mutants-rejected-p ((ms (list str)) (raw str) (want str)) -> bool
+    (or (null ms)
+        (and (not (equal (car ms) raw)) (not (hdr-matches-p (car ms) want))
+             (hdr-mutants-rejected-p (cdr ms) raw want))))
+
+  ;; The translation-phase facts the normalizer rests on, stated directly: a multi-line block comment is one
+  ;; space and not a newline, comment markers and runs of spaces inside a quoted literal survive untouched, and a
+  ;; line comment stops at its newline.
+  (def- hdr-phases-ok-p () -> bool
+    (and (equal (hdr-normalize "#define X 1 /*\n*/ struct S;\n") "#define X 1 struct S;\n")
+         (equal (hdr-normalize "a \"/*  x  */\" b // c\nd\n") "a \"/*  x  */\" b\nd\n")
+         (equal (hdr-normalize "a '/*' b\n") "a '/*' b\n")
+         (equal (hdr-normalize "  a\t\tb  \n\n c\n") "a b\n\nc\n")))
+
+  ;; The exact normalized header --emit-header must produce for a library whose include guard is guard, whose
+  ;; runtime exports carry prefix, and whose user exports are the declaration lines users. The blank lines are
+  ;; part of the pin: a comment-only line keeps its newline, so the shape of the emitter's output is pinned with
+  ;; its declarations, directives and struct layout.
+  (def expected-lib-header ((guard str) (prefix str) (users str)) -> str
+    (cat
+    "\n"
+    (cat "#ifndef " guard "\n")
+    (cat "#define " guard "\n")
+    "\n"
+    "#include <stdint.h>\n"
+    "#include <stddef.h>\n"
+    "#ifndef __cplusplus\n"
+    "#include <stdbool.h>\n"
+    "#endif\n"
+    "\n"
+    "#ifdef __cplusplus\n"
+    "extern \"C\" {\n"
+    "#endif\n"
+    "\n"
+    "#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED\n"
+    "#define ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED 1\n"
+    "#define EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n"
+    "#define ALIEN_EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n"
+    "#define EXT_BYTES_REGISTRY_ABI_V1 1U\n"
+    "#define EXT_BYTES_UNMAP_NONE 0U\n"
+    "#define EXT_BYTES_UNMAP_MUNMAP 1U\n"
+    "#define EXT_BYTES_REVOKE_RETRYABLE 0U\n"
+    "#define EXT_BYTES_REVOKE_QUARANTINE 1U\n"
+    "#define EXT_BYTES_OK 0\n"
+    "#define EXT_BYTES_ERR_INVAL (-1)\n"
+    "#define EXT_BYTES_ERR_BUSY (-2)\n"
+    "#define EXT_BYTES_ERR_NOMEM (-3)\n"
+    "#define EXT_BYTES_ERR_VA_CAP (-4)\n"
+    "#define EXT_BYTES_ERR_RANGE (-5)\n"
+    "#define EXT_BYTES_ERR_ALIGN (-6)\n"
+    "#define EXT_BYTES_ERR_OVERLAP (-7)\n"
+    "#define EXT_BYTES_ERR_OWNER_EXHAUSTED (-8)\n"
+    "#define EXT_BYTES_ERR_GEN_EXHAUSTED (-9)\n"
+    "#define EXT_BYTES_ERR_ACTIVE_FRAME (-10)\n"
+    "#define EXT_BYTES_ERR_PINNED (-11)\n"
+    "#define EXT_BYTES_ERR_INVALID_SLOT (-12)\n"
+    "#define EXT_BYTES_ERR_UNMAP_FAILED (-13)\n"
+    "#define EXT_BYTES_ERR_TABLE_FULL (-14)\n"
+    "typedef struct ExtBytesRegistry {\n"
+    "uint64_t magic;\n"
+    "uint32_t abi_version;\n"
+    "uint32_t reg_size;\n"
+    "uint64_t va_lock;\n"
+    "uint64_t next_owner_id;\n"
+    "uint64_t next_gen;\n"
+    "uint64_t va_cap;\n"
+    "uint64_t va_reserved;\n"
+    "uint64_t r_ptr;\n"
+    "uint64_t r_len;\n"
+    "uint64_t r_cap;\n"
+    "uint64_t next_res_id;\n"
+    "uint64_t f_ptr;\n"
+    "uint64_t f_len;\n"
+    "uint64_t f_cap;\n"
+    "uint64_t reserved0;\n"
+    "uint64_t reserved1;\n"
+    "} ExtBytesRegistry;\n"
+    "#endif\n"
+    "\n"
+    "\n"
+    (cat "uint32_t " prefix "alien_abi_version(void);\n")
+    (cat "int32_t " prefix "alien_lib_init(void);\n")
+    (cat "int32_t " prefix "alien_lib_thread_detach(void);\n")
+    (cat "int64_t " prefix "alien_lib_thread_trim(void);\n")
+    (cat "int32_t " prefix "alien_lib_shutdown(void);\n")
+    (cat "const char *" prefix "alien_last_error(void);\n")
+    "\n"
+    (cat "int32_t " prefix "alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_bind_registry(ExtBytesRegistry *reg);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_disable_host_reg(void);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_set_va_cap(uint64_t cap_bytes);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_va_release(uint64_t res_id);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);\n")
+    (cat "int64_t " prefix "alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t unmap_mode, uint64_t res_id);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_pin(int64_t slot_tok);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_unpin(int64_t slot_tok);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_revoke(int64_t slot_tok);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);\n")
+    (cat "int32_t " prefix "alien_ext_bytes_force_revoke_thread(uint32_t flags);\n")
+    "\n"
+    "\n"
+    users
+    "\n"
+    "#ifdef __cplusplus\n"
+    "}\n"
+    "#endif\n"
+    "\n"
+    "#endif\n"))
+
+  ;; Check the generated header at path with compiler command cc. The compiler reads the .h itself as strict C99
+  ;; (-x c-header, so no probe file exists), the whole normalized header must equal want, and every planted fault
+  ;; over decl/name, plus the translation-phase facts, must come back red. Prints what failed and returns t on
+  ;; success.
+  (def generated-header-ok ((cc (list str)) (path str) (want str) (decl str) (name str)) -> bool (!io !fs-ro !exec)
+    (if (not (sh/file-p path))
+      (progn (print-err (cat "  [HDR] " path ": missing")) nil)
+      (let* ((raw (read-file path))
+             (r (sh/exec-cmd (append cc (list "-std=c99" "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror"
+                                              "-fsyntax-only" "-x" "c-header" path)) ""))
+             (norm (or (hdr-normalize raw) ""))
+             (text-ok (and (hdr-matches-p raw want) (hdr-phases-ok-p)
+                           (hdr-mutants-rejected-p (hdr-mutants norm decl name) norm want))))
+        (cond
+          ((not (fx= (at r 0) 0))
+           (progn (print-err (cat "  [HDR] " path ": strict C99 compile failed\n" (at r 1) (at r 2))) nil))
+          ((not text-ok)
+           (progn
+             (print-err (cat "  [HDR] " path ": whole-header pin or a planted fault failed\n"
+                             "  normalized header was:\n" (or (hdr-normalize raw) "<refused raw bytes>")))
+             nil))
+          (t t)))))
+
+  ;; ---- The mt_test_helpers subset the Android NDK suite needs, with identical semantics ----
+  ;;
+  ;; tests/multi_target/mt_test_helpers.aln stays the shared original for the suites that always get both library
+  ;; roots. These copies exist only because that file isn't reachable with `--lib-dir lib` alone.
+
+  ;; Print PASS/FAIL for name and bump the matching counter of the (pass fail skip) list.
+  (def tally3-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
+    (if ok
+      (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
+      (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
+
+  ;; Print a SKIP line naming the missing tool and bump the skip counter of the (pass fail skip) list.
+  (def tally3-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
+    (progn
+      (print (cat "  [SKIP] " name ": " tool " not found"))
+      (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+
+  ;; Run argv and return (rc stdout stderr).
+  (def exec-argv ((cmd (list str))) -> (list any) !exec
+    (sys-exec cmd ""))
+
+  ;; True when path names an existing file.
+  (def file-exists-p ((path str)) -> bool !fs-ro
+    (not (null (sys-stat path))))
+
+  ;; True when path names a non-empty file.
+  (def file-nonempty-p ((path str)) -> bool !fs-ro
+    (let ((st (sys-stat path)))
+      (and (not (null st)) (fx> (nth 0 st) 0))))
+
+  ;; First executable dir/name among dirs, or "".
+  (def probe-dirs ((name str) (dirs (list str))) -> str !fs-ro
+    (cond
+      ((null dirs) "")
+      ((sh/exec-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
+      (t (probe-dirs name (cdr dirs)))))
+
+  ;; Disassembly of function <fn>: from objdump output up to the next blank line, or "".
+  (def disasm-fn-slice ((d str) (fn str)) -> str
+    (let* ((hdr (cat "<" fn ">:"))
+           (p0 (string-find d hdr 0)))
+      (if (fx< p0 0) ""
+        (let ((p1 (string-find d "\n\n" p0)))
+          (if (fx< p1 0) (sub d p0 (len d)) (sub d p0 p1))))))
+
+  ;; Value of the lowercase hex prefix of text at i.
+  (def hex-prefix-value ((text str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len text))
+      acc
+      (let* ((c (char-code-at text i))
+             (d (cond
+                  ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                  ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                  (t -1))))
+        (if (fx< d 0) acc (hex-prefix-value text (fx+ i 1) (fx+ (fx* acc 16) d))))))
+
+  ;; Value of the decimal prefix of text at i.
+  (def dec-prefix-value ((text str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len text))
+      acc
+      (let ((c (char-code-at text i)))
+        (if (and (fx>= c 48) (fx<= c 57)) (dec-prefix-value text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) acc))))
+
+  ;; Remove [u, v) from every live (start . end) mapping, keeping the parts outside it.
+  (def unmap-range ((live (list any)) (u i64) (v i64) (acc (list any))) -> (list any)
+    (if (null live)
+      acc
+      (let* ((a (car (car live)))
+             (b (cdr (car live)))
+             (hi (if (fx< b u) b u))
+             (acc1 (if (fx< a hi) (cons (cons a hi) acc) acc))
+             (lo (if (fx> a v) a v))
+             (acc2 (if (fx< lo b) (cons (cons lo b) acc1) acc1)))
+        (unmap-range (cdr live) u v acc2))))
+
+  ;; Total bytes still mapped by the live (start . end) ranges, added to acc.
+  (def live-bytes ((live (list any)) (acc i64)) -> i64
+    (if (null live) acc (live-bytes (cdr live) (fx+ acc (fx- (cdr (car live)) (car (car live)))))))
+
+  ;; Length rounded up to a 4 KiB page.
+  (def page-round ((n i64)) -> i64
+    (fx* (fx/ (fx+ n 4095) 4096) 4096))
+
+  ;; Disassembly needles Android seccomp policies kill or Bionic forbids, for AArch64 or x86-64.
+  (def android-bad-needles ((a64-p bool)) -> (list str)
+    (if a64-p
+      (list "msr\ttpidr_el0" "x8, #0xdc " "x8, #0x1b3 " "x8, #0x123 " "x8, #0x1a9 " "x8, #0x1aa " "x8, #0x1ab "
+            "x8, #0x1b9 ")
+      (list "%gs:" "rdgsbase" "wrgsbase" "$0x9e, %eax" "$0x38, %eax" "$0x1b3, %eax" "$0x14c, %eax" "$0x1a9, %eax"
+            "$0x1aa, %eax" "$0x1ab, %eax" "$0x1b9, %eax")))
+
+  ;; Extra LLVM install directories probed after PATH.
+  (def llvm-extra-dirs () -> (list str)
+    (list "/opt/llvm/bin" "/usr/lib/llvm-19/bin" "/usr/lib/llvm-18/bin" "/usr/lib/llvm-17/bin"
+          "/opt/homebrew/opt/llvm/bin" "/usr/local/opt/llvm/bin"))
+)

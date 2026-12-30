@@ -3,12 +3,28 @@
 ;;; Verifies host native parity & benchmark with Alien C-ABI sampler linkage, Android NDK .aar packaging + 16 KiB
 ;;; PT_LOAD alignment + arm64 SDOT emission + QEMU AArch64 execution (when ANDROID_NDK_HOME is set), and Apple
 ;;; XCFramework + SwiftPM packaging (with live Darwin arm64 execution on macOS).
+;;; The one C file is tests/multi_target/fixtures/mobile_ml_neon_shim.c, which gives linkable names to the
+;;; static-inline C NEON kernels of ext/ml/rt_neon_ops.h. Those kernels are what this suite measures and checks
+;;; for parity, so an Alien stand-in would stop testing them. Everything that drives them is Alien: the bench
+;;; itself, the sampler --lib object, the Typed Alien-S NEON leaves, and the JNI host, whose dlopen calls go
+;;; through the lh_* assembly probes that canary the callee-saved registers. The shim's own calls into the
+;;; sampler are unguarded, because they are the C boundary under test.
 
 (import sh :as sh)
 (import str :as s)
 (import runner_fixtures :only (has-substr-p))
-(import mt_test_helpers :only (build-lib-host find-host-cc lib-host-fill0 lib-host-link load-align-16k-p native-target tally3-check
+(import ml.cabi_harness :as ch)
+(import mt_platform_support :as sup)
+(import mt_test_helpers :only (lib-host-fill0 lib-host-link load-align-16k-p native-target tally3-check
                                tally3-skip))
+
+;; A required tool that is missing: a SKIP normally, and a FAIL under --no-skip, ALIEN_NO_SKIP or ALIEN_STRICT_TESTS.
+;; Plain CI skips.
+;; A check that needs another operating system or another processor keeps tally3-skip, in every mode.
+(def- tool-skip ((st (list i64)) (name str) (tool str)) -> (list i64) (!io !exec)
+  (if (sup/strict-p)
+    (tally3-check st (cat name ": " tool " not found (strict mode)") nil)
+    (tally3-skip st name tool)))
 
 ;; Return t when host uname -s is Darwin.
 (def host-darwin-p () -> bool !exec
@@ -34,6 +50,13 @@
       ((sh/exec-p (cat root "/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang"))
        (cat root "/toolchains/llvm/prebuilt/darwin-x86_64/bin"))
       (t ""))))
+
+;; True when this host can run an Android NDK toolchain: x86-64 Linux or Darwin. On any other host, such as
+;; AArch64 Linux, a missing NDK is a platform skip in every mode rather than a strict failure.
+(def- ndk-supported-host-p () -> bool !exec
+  (let ((os (sh/exec-cmd (list "uname" "-s") "")) (m (sh/exec-cmd (list "uname" "-m") "")))
+    (and (fx= (at os 0) 0) (fx= (at m 0) 0)
+         (or (equal (s/trim (at os 1)) "Darwin") (equal (s/trim (at m 1)) "x86_64")))))
 
 ;; Verify that an ELF file has 16 KiB PT_LOAD alignment via readelf/llvm-readelf.
 (def elf-16k-aligned-p ((re str) (path str)) -> bool !exec
@@ -66,28 +89,46 @@
               (t (vec 1 "" "")))))
     (fx= (at r 0) 0)))
 
-;; Verify structured output from mobile_ml_kernel_bench --bench with Alien sampler linked.
-(def bench-output-ok-p ((out str)) -> bool
-  (and (has-substr-p out "RESULT PASS")
-       (has-substr-p out "failures=0")
-       (has-substr-p out "alien_sampler")
-       (has-substr-p out "alien_shutdown=0")
-       (has-substr-p out "bench arch=")
-       (has-substr-p out "gemm_f32 256x256 gflops=")
-       (has-substr-p out "q8_0_gemv 2048x2048 gbs=")
-       (has-substr-p out "q4_g32_gemv 2048x2048 gbs=")
-       (has-substr-p out "llama_2layer_decode_fp32")
-       (has-substr-p out "llama_2layer_decode_q8_0")
-       (has-substr-p out "llama_2layer_decode_q4_g32")))
+;; True when ls and ps have the same length and each line starts with its prefix, in order. The bench's timings
+;; vary from run to run, so the shape of its output is what can be pinned: every line accounted for, in the order
+;; the bench prints them, with no extra line hiding a failure.
+(def- line-shapes ((ls (list str)) (ps (list str))) -> bool
+  (cond
+    ((null ps) (null ls))
+    ((null ls) nil)
+    (t (and (fx>= (len (car ls)) (len (car ps))) (equal (sub (car ls) 0 (len (car ps))) (car ps))
+            (line-shapes (cdr ls) (cdr ps))))))
 
-;; Verify the --threads 2 bench lines: all three row-split kernels ran on 2 threads, bit-identical to 1 thread.
+;; The lines mobile_ml_kernel_bench --bench prints, with the row-split lines a two-thread run adds.
+(def- bench-shape ((mt bool)) -> (list str)
+  (append (list "llama_e2e top1=" "alien_sampler top1=" "bench arch=")
+          (append (if mt (list "bench threads requested=2 active=2") nil)
+                  (append (list "gemm_f32 256x256 gflops=")
+                          (append (if mt (list "gemm_f32 256x256 threads=2 gflops=") nil)
+                                  (append (list "q8_0_gemv 2048x2048 gbs=")
+                                          (append (if mt (list "q8_0_gemv 2048x2048 threads=2 gbs=") nil)
+                                                  (append (list "q4_g32_gemv 2048x2048 gbs=")
+                                                          (append (if mt (list "q4_g32_gemv 2048x2048 threads=2 gbs=") nil)
+                                                                  (list "llama_2layer_decode_fp32 ms_per_tok="
+                                                                        "llama_2layer_decode_q8_0 ms_per_tok="
+                                                                        "llama_2layer_decode_q4_g32 ms_per_tok="
+                                                                        "alien_shutdown=0" "RESULT PASS arch="))))))))))
+
+;; Verify a --bench run: its lines in order, shutdown exactly 0, and the summary's failures exactly 0.
+(def bench-output-ok-p ((out str)) -> bool
+  (and (line-shapes (sup/lines out) (bench-shape nil))
+       (sup/line-p out "alien_shutdown=0")
+       (sup/token-line-p out "RESULT PASS arch=" (list "failures=0"))))
+
+;; Verify the --threads 2 bench: the same lines plus the three row-split ones, each bit-identical to one thread.
 (def mt-bench-output-ok-p ((out str)) -> bool
-  (and (bench-output-ok-p out)
-       (has-substr-p out "bench threads requested=2 active=2")
-       (has-substr-p out "gemm_f32 256x256 threads=2 gflops=")
-       (has-substr-p out "q8_0_gemv 2048x2048 threads=2 gbs=")
-       (has-substr-p out "q4_g32_gemv 2048x2048 threads=2 gbs=")
-       (not (has-substr-p out "bitexact=0"))))
+  (and (line-shapes (sup/lines out) (bench-shape t))
+       (sup/line-p out "bench threads requested=2 active=2")
+       (sup/line-p out "alien_shutdown=0")
+       (sup/token-line-p out "gemm_f32 256x256 threads=2 " (list "bitexact=1"))
+       (sup/token-line-p out "q8_0_gemv 2048x2048 threads=2 " (list "bitexact=1"))
+       (sup/token-line-p out "q4_g32_gemv 2048x2048 threads=2 " (list "bitexact=1"))
+       (sup/token-line-p out "RESULT PASS arch=" (list "failures=0"))))
 
 ;; Builds freestanding Typed Alien-S NEON leaf object for ext/ml/rt_neon_ops.h (empty tgt uses host target).
 (def- build-neon-leaf ((out str) (tgt str) (fmt str)) -> bool (!exec)
@@ -100,10 +141,9 @@
     (fx= (at (sh/exec-cmd a2 "") 0) 0)))
 
 ;; Section 1: compile mobile_ml_sampler.aln + mobile_ml_kernel_bench.aln + mobile_ml_neon_shim.c natively and run parity + --bench.
-(def run-host-native-tests ((st (list i64)) (tmp str) (sampler-aln str) (bench-aln str) (shim-c str)) -> (list i64) (!io !fs !exec)
-  (let ((cc (find-host-cc)))
-    (if (fx= (len cc) 0)
-      (tally3-skip st "Host native: mobile_ml_sampler.aln + mobile_ml_kernel_bench.aln" "cc/gcc/clang")
+(def run-host-native-tests ((st (list i64)) (tmp str) (sampler-aln str) (bench-aln str) (shim-c str) (cc (list str))) -> (list i64) (!io !fs !exec)
+  (if (null cc)
+      (tool-skip st "Host native: mobile_ml_sampler.aln + mobile_ml_kernel_bench.aln" "cc/gcc/clang")
       (let* ((hdir (cat tmp "/host"))
              (_mk (sh/mkdir-p hdir))
              (obj (cat hdir "/sampler_host.o"))
@@ -121,46 +161,57 @@
              (s1 (tally3-check st "Host native: compile mobile_ml_sampler.aln (--lib) + C99 header + mobile_ml_kernel_bench.aln"
                    (and (fx= (at rc1 0) 0) (fx= (at rc1b 0) 0) nok (sh/file-p obj) (sh/file-p hdr) (sh/file-p bobj))))
              (darwin-arm64 (and (host-darwin-p) (host-arm64-p)))
-             (base-flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                               "-DMOBILE_ML_WITH_ALIEN" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"))
+             (base-flags (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               "-DMOBILE_ML_WITH_ALIEN" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES")))
              (arch-flags (if darwin-arm64 (append base-flags (list "-march=armv8.2-a+dotprod")) base-flags))
              (link-flags (if (host-darwin-p) (list "-lm") (list "-pthread" "-lm")))
              (cc-argv (append arch-flags (list shim-c bobj obj nobj "-o" bin) link-flags))
              (rc2 (if (and (fx= (at rc1 0) 0) (fx= (at rc1b 0) 0) nok) (sh/exec-cmd cc-argv "") (vec 1 "" "")))
              (s2 (tally3-check s1 "Host native: link mobile_ml_kernel_bench.o + mobile_ml_neon_shim.c + sampler_host.o (-Werror)"
                    (and (fx= (at rc2 0) 0) (sh/file-p bin))))
-             (rc3 (if (fx= (at rc2 0) 0) (sh/exec-cmd (list bin "--bench") "") (vec 1 "" "")))
-             (s3 (tally3-check s2 "Host native: full kernel parity + 2-layer Llama decode + Alien sampler + --bench + shutdown=0"
-                   (and (fx= (at rc3 0) 0) (bench-output-ok-p (at rc3 1)))))
-             (rc4 (if (fx= (at rc2 0) 0) (sh/exec-cmd (list bin "--bench" "--threads" "2") "") (vec 1 "" "")))
-             (s4 (tally3-check s3 "Host native: --bench --threads 2 row split GEMM/Q8_0/Q4_G32 bit-identical to 1 thread"
-                   (and (fx= (at rc4 0) 0) (mt-bench-output-ok-p (at rc4 1))))))
-        (run-host-jni-test s4 hdir bench-aln shim-c nobj cc)))))
+             (has-to (sup/has-timeout-p))
+             (s3 (if (and (fx= (at rc2 0) 0) (not has-to))
+                   (tool-skip s2 "Host native: full kernel parity + 2-layer Llama decode + Alien sampler + --bench + shutdown=0" "timeout/gtimeout")
+                   (let ((rc3 (if (fx= (at rc2 0) 0) (sh/exec-timeout 180 nil (list bin "--bench") "") (vec 1 "" ""))))
+                     (tally3-check s2 "Host native: full kernel parity + 2-layer Llama decode + Alien sampler + --bench + shutdown=0"
+                       (and (fx= (at rc3 0) 0) (bench-output-ok-p (at rc3 1)))))))
+             (s4 (if (and (fx= (at rc2 0) 0) (not has-to))
+                   (tool-skip s3 "Host native: --bench --threads 2 row split GEMM/Q8_0/Q4_G32 bit-identical to 1 thread" "timeout/gtimeout")
+                   (let ((rc4 (if (fx= (at rc2 0) 0) (sh/exec-timeout 180 nil (list bin "--bench" "--threads" "2") "") (vec 1 "" ""))))
+                     (tally3-check s3 "Host native: --bench --threads 2 row split GEMM/Q8_0/Q4_G32 bit-identical to 1 thread"
+                       (and (fx= (at rc4 0) 0) (mt-bench-output-ok-p (at rc4 1))))))))
+        (run-host-jni-test s4 hdir bench-aln shim-c nobj cc))))
 
 ;; Section 1b: the x86-64 Android JNI library, linked against this host's libc, runs parity and one decode benchmark
 ;; through its Java_* entry points (the Android object imports only libc / libm / pthread symbols).
-(def run-host-jni-test ((st (list i64)) (hdir str) (bench-aln str) (shim-c str) (nobj str) (cc str)) -> (list i64) (!io !fs !exec)
+(def run-host-jni-test ((st (list i64)) (hdir str) (bench-aln str) (shim-c str) (nobj str) (cc (list str))) -> (list i64) (!io !fs !exec)
   (let ((name "Host x86-64: Android JNI .so entry points run parity and a decode benchmark on glibc")
         (bobj (cat hdir "/bench_jni.o"))
         (so (cat hdir "/libmobile_ml_bench_jni.so"))
         (bin (cat hdir "/jni_host")))
-    (if (not (equal (native-target) "x86-64-linux"))
-      (tally3-skip st name "x86_64 Linux host")
-      (let* ((r1 (sh/exec-cmd (list "build/alien" "--target" "x86-64-linux-android" "-O2" "--lib" "--lib-dir"
-                                    "tests/multi_target/fixtures" "--caps" "io,ffi,actors" "--file" bench-aln "--out-obj" bobj) ""))
-             (r2 (if (fx= (at r1 0) 0)
-                   (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
-                                      "-shared" "-fPIC" shim-c bobj nobj "-pthread" "-lm" "-o" so) "")
-                   r1))
-             (r3 (if (and (fx= (at r2 0) 0)
-                          (build-lib-host "x86-64-linux" "android" "fixtures/mobile_ml_jni_host.aln" (cat hdir "/jni_host.o")))
-                   (sh/exec-cmd (lib-host-link (list cc) "x86-64-linux" (cat hdir "/jni_host.o") (list "-pthread" "-ldl") bin) "")
-                   (vec 1 "" (at r2 2))))
-             (r4 (if (fx= (at r3 0) 0) (sh/exec-cmd (list "timeout" "120" bin so) "") r3))
-             (r5 (if (fx= (at r3 0) 0) (sh/exec-cmd (lib-host-fill0 (list "timeout" "120" bin so)) "") r3)))
+    (cond
+      ((not (equal (native-target) "x86-64-linux"))
+       (tally3-skip st name "x86_64 Linux host"))
+      ((not (sup/has-timeout-p))
+       (tool-skip st name "timeout/gtimeout"))
+      (t
+       (let* ((r1 (sh/exec-cmd (list "build/alien" "--target" "x86-64-linux-android" "-O2" "--lib" "--lib-dir"
+                                     "tests/multi_target/fixtures" "--caps" "io,ffi,actors" "--file" bench-aln "--out-obj" bobj) ""))
+              (r2 (if (fx= (at r1 0) 0)
+                    (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                       "-shared" "-fPIC" shim-c bobj nobj "-pthread" "-lm" "-o" so)) "")
+                    r1))
+              (r3 (if (and (fx= (at r2 0) 0)
+                           (sup/build-lib-host "x86-64-linux" "android" "fixtures/mobile_ml_jni_host.aln" (cat hdir "/jni_host.o")))
+                    (sh/exec-cmd (lib-host-link cc "x86-64-linux" (cat hdir "/jni_host.o") (list "-pthread" "-ldl") bin) "")
+                    (vec 1 "" (at r2 2))))
+              (r4 (if (fx= (at r3 0) 0) (sh/exec-timeout 120 nil (list bin so) "") r3))
+              (r5 (if (fx= (at r3 0) 0) (sh/exec-timeout 120 nil (lib-host-fill0 (list bin so)) "") r3)))
         (if (and (fx= (at r4 0) 0) (fx= (at r5 0) 0)) nil (print (cat (at r4 1) (at r4 2) (at r5 1) (at r5 2))))
-        (tally3-check st name (and (fx= (at r4 0) 0) (has-substr-p (at r4 1) "MLJNI:PASS") (fx= (at r5 0) 0)
-                                   (has-substr-p (at r5 1) "MLJNI:PASS")))))))
+        (tally3-check st name (and (fx= (at r4 0) 0) (sup/line-p (at r4 1) "MLJNI:PASS")
+                                   (sup/token-line-p (at r4 1) "MLJNI:parity=0 " (list "error=(null)"))
+                                   (fx= (at r5 0) 0) (sup/line-p (at r5 1) "MLJNI:PASS")
+                                   (sup/token-line-p (at r5 1) "MLJNI:parity=0 " (list "error=(null)")))))))))
 
 ;; Section 2a: package mobile_ml_sampler.aln into Android .aar and verify 16 KiB PT_LOAD on both ABIs.
 (def run-android-aar-step ((st (list i64)) (tmp str) (sampler-aln str) (ndk-root str) (ndk-bin str)) -> (list i64) (!io !fs !exec)
@@ -175,7 +226,7 @@
          (aar-ok (and (fx= (at r 0) 0) (sh/file-p aar))))
     (if (not (aar-extractor-p))
       (let ((s1 (tally3-check st "Android NDK: build-android-aar.aln produces MobileMlSampler.aar" aar-ok)))
-        (tally3-skip s1 "Android NDK: .aar extraction + 16 KiB PT_LOAD alignment" "unzip/jar"))
+        (tool-skip s1 "Android NDK: .aar extraction + 16 KiB PT_LOAD alignment" "unzip/jar"))
       (let* ((ex-ok (and aar-ok (extract-aar aar uz)))
              (so-a64 (cat uz "/jni/arm64-v8a/libmobilemlsampler.so"))
              (so-x64 (cat uz "/jni/x86_64/libmobilemlsampler.so"))
@@ -236,7 +287,7 @@
 (def run-android-qemu-step ((st (list i64)) (tmp str) (sampler-aln str) (bench-aln str) (shim-c str) (ndk-bin str)) -> (list i64) (!io !fs !exec)
   (let ((qemu (sh/which "qemu-aarch64")))
     (if (null qemu)
-      (tally3-skip st "Android NDK: AArch64 NEON/SDOT + Alien sampler execution under qemu-aarch64" "qemu-aarch64")
+      (tool-skip st "Android NDK: AArch64 NEON/SDOT + Alien sampler execution under qemu-aarch64" "qemu-aarch64")
       (let* ((qdir (cat tmp "/android_qemu"))
              (_mk (sh/mkdir-p qdir))
              (obj (cat qdir "/sampler_a64.o"))
@@ -258,24 +309,25 @@
                                       "-DMOBILE_ML_WITH_ALIEN" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
                                       shim-c bobj obj nobj "-lm" "-o" bin) "")
                    (vec 1 "" "")))
-             (r3 (if (fx= (at r2 0) 0)
-                   (sh/exec-cmd (list "timeout" "60" qemu bin) "")
-                   (vec 1 "" "")))
-             (out (at r3 1)))
-        (tally3-check st "Android NDK: qemu-aarch64 static Bionic run (NEON+SDOT parity + 2-layer Llama + Alien sampler)"
-          (and (fx= (at r1 0) 0) (fx= (at r1b 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
-               (has-substr-p out "RESULT PASS")
-               (has-substr-p out "arch=aarch64")
-               (has-substr-p out "dotprod=1")
-               (has-substr-p out "failures=0")
-               (has-substr-p out "alien_sampler")
-               (has-substr-p out "alien_shutdown=0")))))))
+             (has-to (sup/has-timeout-p)))
+        (if (and (fx= (at r2 0) 0) (not has-to))
+          (tool-skip st "Android NDK: qemu-aarch64 static Bionic run (NEON+SDOT parity + 2-layer Llama + Alien sampler)" "timeout/gtimeout")
+          (let* ((r3 (if (fx= (at r2 0) 0) (sh/exec-timeout 60 nil (list qemu bin) "") (vec 1 "" "")))
+                 (out (at r3 1)))
+            (tally3-check st "Android NDK: qemu-aarch64 static Bionic run (NEON+SDOT parity + 2-layer Llama + Alien sampler)"
+              (and (fx= (at r1 0) 0) (fx= (at r1b 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+                   (sup/token-line-p out "RESULT PASS " (list "arch=aarch64" "dotprod=1" "failures=0"))
+                   (sup/line-prefix-p out "alien_sampler top1=")
+                   (sup/line-p out "alien_shutdown=0")))))))))
 
-;; Section 2: run Android NDK E2E checks when ANDROID_NDK_HOME is present, else emit clean [SKIP].
+;; Section 2: run Android NDK E2E checks when ANDROID_NDK_HOME is present, else emit clean [SKIP]. On a host that
+;; cannot run an NDK toolchain the missing NDK stays a skip in every mode.
 (def run-android-ndk-tests ((st (list i64)) (tmp str) (sampler-aln str) (bench-aln str) (shim-c str)) -> (list i64) (!io !fs !exec)
   (let ((ndk-bin (find-ndk-bin)))
     (if (fx= (len ndk-bin) 0)
-      (tally3-skip st "Android NDK E2E (.aar + 16 KiB PT_LOAD + arm64 sdot + qemu-aarch64)" "ANDROID_NDK_HOME")
+      (if (ndk-supported-host-p)
+        (tool-skip st "Android NDK E2E (.aar + 16 KiB PT_LOAD + arm64 sdot + qemu-aarch64)" "ANDROID_NDK_HOME")
+        (tally3-skip st "Android NDK E2E (.aar + 16 KiB PT_LOAD + arm64 sdot + qemu-aarch64)" "ANDROID_NDK_HOME"))
       (let* ((ndk-env (sh/getenv "ANDROID_NDK_HOME"))
              (ndk-root (if (stringp ndk-env) ndk-env ""))
              (s1 (run-android-aar-step st tmp sampler-aln ndk-root ndk-bin))
@@ -284,7 +336,7 @@
         s3))))
 
 ;; Section 3: package mobile_ml_sampler.aln via build-xcframework.aln and verify Mach-O slices + Info.plist + Package.swift.
-(def run-apple-xcf-tests ((st (list i64)) (tmp str) (sampler-aln str) (bench-aln str) (shim-c str)) -> (list i64) (!io !fs !exec)
+(def run-apple-xcf-tests ((st (list i64)) (tmp str) (sampler-aln str) (bench-aln str) (shim-c str) (cc (list str))) -> (list i64) (!io !fs !exec)
   (let* ((xdir (cat tmp "/xcf"))
          (spkg (cat tmp "/swift_pkg"))
          (darwin-p (host-darwin-p))
@@ -316,12 +368,14 @@
                     (has-substr-p (read-file plist) "ios-arm64-simulator")
                     (sh/file-p pkg-swift)
                     (has-substr-p (read-file pkg-swift) "MobileMlSampler"))))
-         (s2 (if live-xb
-               s1
-               (tally3-skip s1 "Apple XCFramework live xcodebuild" "xcodebuild"))))
+         ;; xcodebuild exists only on a Mac, so off one this is the operating system talking. On a Mac
+         ;; without it, a required tool is missing and strict mode says so.
+         (s2 (cond
+               (live-xb s1)
+               (darwin-p (tool-skip s1 "Apple XCFramework live xcodebuild" "xcodebuild"))
+               (t (tally3-skip s1 "Apple XCFramework live xcodebuild" "xcodebuild")))))
     (if (and darwin-p (host-arm64-p))
-      (let* ((cc (find-host-cc))
-             (bobj (cat xdir "/bench_mac.o"))
+      (let* ((bobj (cat xdir "/bench_mac.o"))
              (nobj (cat xdir "/rt_neon_leaves_mac.o"))
              (mbin (cat xdir "/mobile_ml_macos_slice"))
              (rb (sh/exec-cmd (list "build/alien" "--target" "aarch64-apple-darwin" "-O2"
@@ -329,30 +383,30 @@
                                     "--file" bench-aln "--out-obj" bobj) ""))
              (nok (and (fx= (at rb 0) 0) (build-neon-leaf nobj "aarch64-none" "macho64")))
              (rc1 (if nok
-                    (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                    (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                        "-march=armv8.2-a+dotprod" "-DMOBILE_ML_WITH_ALIEN"
                                        "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
-                                       shim-c bobj o-mac nobj "-lm" "-o" mbin) "")
+                                       shim-c bobj o-mac nobj "-lm" "-o" mbin)) "")
                     (vec 1 "" "")))
-             (rc2 (if (fx= (at rc1 0) 0) (sh/exec-cmd (list mbin "--bench") "") (vec 1 "" ""))))
-        (tally3-check s2 "Apple macOS arm64: live parity + --bench linked with macos-arm64 Mach-O slice"
-          (and (fx= (at rb 0) 0) (fx= (at rc1 0) 0) (fx= (at rc2 0) 0) (bench-output-ok-p (at rc2 1)))))
+             (has-to (sup/has-timeout-p)))
+        (if (and (fx= (at rc1 0) 0) (not has-to))
+          (tool-skip s2 "Apple macOS arm64: live parity + --bench linked with macos-arm64 Mach-O slice" "timeout/gtimeout")
+          (let ((rc2 (if (fx= (at rc1 0) 0) (sh/exec-timeout 180 nil (list mbin "--bench") "") (vec 1 "" ""))))
+            (tally3-check s2 "Apple macOS arm64: live parity + --bench linked with macos-arm64 Mach-O slice"
+              (and (fx= (at rb 0) 0) (fx= (at rc1 0) 0) (fx= (at rc2 0) 0) (bench-output-ok-p (at rc2 1)))))))
       (tally3-skip s2 "Apple macOS arm64 live" "Darwin arm64 host"))))
 
-;; Entry point: run host native, Android NDK, and Apple XCFramework mobile ML E2E checks.
-(def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((tmp (sh/mktemp-dir "alien-mobile-ml-e2e-"))
-         (sampler-aln "tests/multi_target/fixtures/mobile_ml_sampler.aln")
-         (bench-aln "tests/multi_target/fixtures/mobile_ml_kernel_bench.aln")
-         (shim-c "tests/multi_target/fixtures/mobile_ml_neon_shim.c")
-         (_h (print "=== Mobile ML NEON/SDOT + Alien Sampler E2E ==="))
-         (st0 (list 0 0 0))
-         (st1 (run-host-native-tests st0 tmp sampler-aln bench-aln shim-c))
-         (st2 (run-android-ndk-tests st1 tmp sampler-aln bench-aln shim-c))
-         (st3 (run-apple-xcf-tests st2 tmp sampler-aln bench-aln shim-c))
-         (_rm (sh/rm-rf tmp))
-         (pass (nth 0 st3))
-         (fail (nth 1 st3))
-         (skip (nth 2 st3)))
-    (print (cat "=== Summary: " (str pass) " PASS, " (str fail) " FAIL, " (str skip) " SKIP ==="))
-    (if (fx> fail 0) 1 0)))
+;; Entry point: run host native, Android NDK, and Apple XCFramework checks in a directory that goes away either way.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (print "=== Mobile ML NEON/SDOT + Alien Sampler E2E ===")
+  (sh/with-temp-dir "alien-mobile-ml-e2e"
+    (lambda ((tmp str))
+      (let* ((sampler-aln "tests/multi_target/fixtures/mobile_ml_sampler.aln")
+             (bench-aln "tests/multi_target/fixtures/mobile_ml_kernel_bench.aln")
+             (shim-c "tests/multi_target/fixtures/mobile_ml_neon_shim.c")
+             (cc (ch/cc-command))
+             (st1 (run-host-native-tests (list 0 0 0) tmp sampler-aln bench-aln shim-c cc))
+             (st2 (run-android-ndk-tests st1 tmp sampler-aln bench-aln shim-c))
+             (st3 (run-apple-xcf-tests st2 tmp sampler-aln bench-aln shim-c cc)))
+        (print (cat "=== Summary: " (str (nth 0 st3)) " PASS, " (str (nth 1 st3)) " FAIL, " (str (nth 2 st3)) " SKIP ==="))
+        (if (fx> (nth 1 st3) 0) 1 0)))))
