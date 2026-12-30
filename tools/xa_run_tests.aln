@@ -1687,6 +1687,7 @@
       (xrt-cmd-job "wasm32-simd-2x128" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_simd_2x128_test.aln" nil) env wd 300)
       (xrt-cmd-job "wasm32-simd-f64-f32-compact" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_simd_f64_f32_compact_test.aln" nil) env wd 300)
       (xrt-cmd-job "native-elf-diet" "" (xrt-aln-script repo "tests/multi_target/lib_objects/native_elf_diet_test.aln" nil) env wd 180)
+      (xrt-cmd-job "elf-bss-parity" "" (xrt-aln-script repo "tests/multi_target/lib_objects/elf_bss_parity_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-serial-par-r6" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_serial_par_r6_test.aln" nil) env wd 180)
       (xrt-cmd-job "r2-r3-crc32-adler32" "" (xrt-aln-script repo "tests/multi_target/runtime/r2_r3_crc32_adler32_test.aln" nil) env wd 180)
       (xrt-cmd-job "w13a-csp-targets" "" (xrt-aln-script repo "tests/multi_target/aarch64/w13a_csp_targets_test.aln" nil) env wd 300))

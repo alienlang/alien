@@ -146,6 +146,7 @@
 ("dense-airl-parity" (wave 1 width 8 limit 600) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/toolchain/dense_airl_parity_test.aln")
 ("dom_prop_ovf_range_pin_test" (wave 1 width 8 limit 120) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/optimizer/dom_prop_ovf_range_pin_test.aln")
 ("dwarf-debuginfo (-g)" (wave 1 width 8) "build/alien-run" "tests/tooling/dwarf_debuginfo_test.aln")
+("elf-bss-parity" (wave 1 width 8 limit 180) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/lib_objects/elf_bss_parity_test.aln")
 ("export-c-mut-bytes" (wave 1 width 8 limit 180) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/ffi/export_c_mut_bytes_test.aln")
 ("export-c-zerocopy-cstr" (wave 1 width 8 limit 180) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/ffi/export_c_zerocopy_cstr_test.aln")
 ("extern-c-gt16-params" (wave 1 width 8 limit 300) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/ffi/extern_c_gt16_params_test.aln")

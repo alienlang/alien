@@ -1602,37 +1602,24 @@
         (xa-m4b-data-objs-walk (cdr insts) (xa-m4b-data-dir-next ins pos) vaddr cur-sym cur-start acc)))))
 
 ;; Collect (sym base-va size) entries for relocated runtime BSS buffers from xa-rt-bss-split's (lbl . off) list.
-(def- xa-m4b-rt-bss-objs (lbls base tot acc)
+(def- xa-m4b-rt-bss-objs (lbls tbl tot acc)
   (if (null lbls)
     acc
     (let* ((e (car lbls)) (nxt (cdr lbls)) (off (cdr e)) (end (if (null nxt) tot (cdr (car nxt)))))
-      (xa-m4b-rt-bss-objs nxt base tot (xa-cl3 (car e) (fx+ base off) (fx- end off) acc)))))
+      (xa-m4b-rt-bss-objs nxt tbl tot (xa-cl3 (car e) (xa-lookup-label (car e) tbl) (fx- end off) acc)))))
 
-;; Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
-;; (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
-(def- xa-m4b-data-objs-from-parts (rtdata udata bsssize datavaddr)
+;; Describe file-backed and zero-fill objects, taking BSS addresses from the linked symbol table.
+(def- xa-m4b-data-objs (rtdata udata bsssize datavaddr tbl)
   (let* ((rt-split (xa-rt-bss-split rtdata 0 49))
          (u-split (xa-rt-bss-split udata 0 49))
          (prd (xa-pass1-data (car rt-split) 0 datavaddr (map)))
          (rtdsz (cadr prd))
-         (pud (xa-pass1-data (car u-split) rtdsz datavaddr (cddr prd)))
-         (datasz (cadr pud))
-         (bssbase (fx+ datasz (xa-align8-pad datasz)))
-         (bssend (fx+ bssbase bsssize))
-         (rt-bss-size (cadr rt-split))
-         (rt-bss-base (if (fx= rt-bss-size 0) bssend
-                        (fx+ bssend (xa-align16-pad bssend))))
-         (u-bss-size (cadr u-split))
-         (u-bss-4k-p (and (fx> u-bss-size 0) (not (null (xa-lbl-get-val "xa_qs_st_0" (cddr pud))))))
-         (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size)))
-                       (cond ((fx= u-bss-size 0) e)
-                             (u-bss-4k-p (fxand (fx+ e 4095) -4096))
-                             (t (fx+ e (xa-align16-pad e)))))))
+         (pud (xa-pass1-data (car u-split) rtdsz datavaddr (cddr prd))))
     (->> (xa-m4b-data-objs-walk (car prd) 0 datavaddr nil 0 nil)
       (xa-m4b-data-objs-walk (car pud) rtdsz datavaddr nil rtdsz)
-      (xa-cl3 "xa_bss_base" (fx+ datavaddr bssbase) bsssize)
-      (xa-m4b-rt-bss-objs (cddr rt-split) (fx+ datavaddr rt-bss-base) rt-bss-size)
-      (xa-m4b-rt-bss-objs (cddr u-split) (fx+ datavaddr u-bss-base) u-bss-size)
+      (xa-cl3 "xa_bss_base" (xa-lookup-label "xa_bss_base" tbl) bsssize)
+      (xa-m4b-rt-bss-objs (cddr rt-split) tbl (cadr rt-split))
+      (xa-m4b-rt-bss-objs (cddr u-split) tbl (cadr u-split))
       reverse)))
 
 ;; Read a little-endian 64-bit unsigned word from byte string `s` at `off`.
@@ -2038,7 +2025,7 @@
          (edges-m0 (xa-m4b-collect-code-edges codeacc elf vbase items-v (vec-len items-v) tbl (map)))
          (edges-m1 (xa-m4b-collect-user-edges user-irs items-v (vec-len items-v) tbl edges-m0))
          (edges-m (xa-m4b-collect-rt-self-calls items elf vbase edges-m1))
-         (dobjs (xa-m4b-data-objs-from-parts rtdata udata bsssize datavaddr))
+         (dobjs (xa-m4b-data-objs rtdata udata bsssize datavaddr tbl))
          (drefs (xa-m4b-scan-drefs-loop elf dataoff datavaddr 0 (fxand datasz -8) items-v (vec-len items-v) vbase codeend nil)))
     (xa-cat5
       (xa-cat5 "\n(rt-air-v1\n  (vbase 4194304)\n  (code-end " (str codeend) ")\n  (data-off " (str dataoff)

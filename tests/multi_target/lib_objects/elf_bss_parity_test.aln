@@ -1,0 +1,45 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; A word of unrelated initialized ELF data must not enlarge the slab-only zero-fill tail.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-or rd-u16 rd-u32 rd-u64))
+
+;; Select the RW PT_LOAD and report its file-backed and zero-fill byte counts.
+(def- rw-sizes ((elf str) (off i64) (stride i64) (left i64)) -> (vec i64)
+  (cond
+    ((or (fx<= left 0) (fx> (fx+ off 56) (len elf))) (error "missing RW PT_LOAD"))
+    ((and (fx= (rd-u32 elf off) 1) (fx= (rd-u32 elf (fx+ off 4)) 6))
+     (let ((filesz (rd-u64 elf (fx+ off 32))))
+       (vec filesz (fx- (rd-u64 elf (fx+ off 40)) filesz))))
+    (t (rw-sizes elf (fx+ off stride) stride (fx- left 1)))))
+
+;; Compile the fixture and measure the program header, just as the size guard does for ET_EXEC.
+(def- measure ((alien str) (target str) (opt str) (src str) (elf-path str)) -> (vec i64) (!exec !fs-ro)
+  (let ((r (sh/exec-cmd (list alien opt "--target" target "--lib-dir" "lib" "--file" src "--out-elf" elf-path) "")))
+    (if (not (fx= (at r 0) 0))
+      (error (cat target ": fixture compile failed: " (at r 2)))
+      (let ((elf (read-file elf-path)))
+        (rw-sizes elf (rd-u64 elf 32) (rd-u16 elf 54) (rd-u16 elf 56))))))
+
+;; Require exactly one more data word and identical 144-byte zero-fill tails in both images.
+(def- check-target ((alien str) (target str) (opt str) (plain str) (padded str) (out str)) -> nil (!exec !fs-ro !io)
+  (let* ((a (measure alien target opt plain out))
+         (b (measure alien target opt padded out)))
+    (if (and (fx= (fx- (at b 0) (at a 0)) 8) (fx= (at a 1) 144) (fx= (at b 1) 144))
+      (progn (print (cat "[PASS] " target ": .data +8 B; .bss 144 B in both images")) nil)
+      (error (cat target ": expected .data +8 and .bss 144/144; got " (str a) " -> " (str b))))))
+
+;; Perturb only a static string in the workload that exposed the two possible slab-tail sizes.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
+  (let ((alien (env-or "ALIEN" "./build/alien"))
+        (plain "bench/db/bench_aliendb.aln"))
+    (sh/with-temp-dir "alien-elf-bss"
+      (lambda (tmp)
+        (let ((padded (cat tmp "/padded.aln"))
+              (out (cat tmp "/fixture.elf"))
+              (marker "AlienDB Native (-O2)     |"))
+          (write-file padded (s/replace-all (read-file plain) marker (cat marker "        ")))
+          (check-target alien "x86-64-linux" "-O2" plain padded out)
+          (check-target alien "aarch64-linux" "-Os" plain padded out)
+          0)))))

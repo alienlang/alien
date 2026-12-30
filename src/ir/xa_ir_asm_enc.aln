@@ -2159,6 +2159,11 @@
         (xa-rt-bss-split-loop rem label-op zero-op (cons f acc) size labels)))))
 ;; Partition the runtime data IR before layout, returning (file-forms bss-size . bss-label-offsets).
 (def xa-rt-bss-split (forms label-op zero-op) (xa-rt-bss-split-loop forms label-op zero-op nil 0 nil))
+;; A lone slab pool uses only aligned 64-bit words; other runtime buffers keep 16-byte alignment.
+(def xa-elf-bss-mask (labels)
+  (cond ((null labels) 0)
+        ((and (null (cdr labels)) (equal (caar labels) "rt_slab_pool")) 7)
+        (t 15)))
 ;; Bind the relocated zero-buffer labels in a static address table or an object offset map.
 (def xa-rt-bss-bind-labels (labels base tbl)
   (if (null labels)
@@ -2191,13 +2196,14 @@
          (bssbase (fx+ datasz (xa-align8-pad datasz)))
          (bssend (fx+ bssbase bsssize))
          (rt-bss-size (cadr rt-split))
-         (rt-bss-base (if (fx= rt-bss-size 0) bssend
-                        (fx+ bssend (xa-align16-pad bssend))))
+         (rt-labels (cddr rt-split))
+         (rt-mask (xa-elf-bss-mask rt-labels))
+         (rt-bss-base (fx+ bssend (fxand (fx- 0 bssend) rt-mask)))
          (u-bss-size (cadr u-split))
          (u-bss-4k-p (and (fx> u-bss-size 0) (not (null (xa-lbl-get-val "xa_qs_st_0" tbl2)))))
          (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size)))
                        (cond ((fx= u-bss-size 0) e) (u-bss-4k-p (xa-page-align e)) (t (fx+ e (xa-align16-pad e))))))
-         (tbl3a (xa-rt-bss-bind-labels (cddr rt-split) (fx+ datavaddr rt-bss-base)
+         (tbl3a (xa-rt-bss-bind-labels rt-labels (fx+ datavaddr rt-bss-base)
                   (xa-lbl-put "xa_bss_base" (fx+ datavaddr bssbase) tbl2)))
          (tbl3 (xa-rt-bss-bind-labels (cddr u-split) (fx+ datavaddr u-bss-base) tbl3a))
          (entry (xa-lookup-label "_start" tbl3))

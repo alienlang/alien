@@ -2658,25 +2658,25 @@
     (let* ((ch (car chunks)) (r (xa-be-a64-ec-chunk ch (+ vbase pos) cend0-va tbl3 qs-set)))
       (xa-be-a64-ec-all (cdr chunks) (+ pos (nth 0 ch)) vbase cend0-va tbl3 qs-set (or chg (car r)) (cons (cdr r) acc)))))
 
-;; Compute packed code+data+BSS layout `#(code-end tbl3 placed data-off data-vaddr data-sz dmemsz)`.
+;; Lay out packed code, data and BSS; a lone word-aligned slab pool needs no 16-byte alignment gap.
 (def- xa-be-a64-pm-layout (code-chunks data-forms bss-size rt-bss-size rt-bss-labels code-off vbase)
   (let* ((sh (xa-be-a64-shift-chunks-loop code-chunks code-off vbase (map) nil))
          (code-end (nth 0 sh)) (tbl1 (nth 1 sh)) (placed (nth 2 sh))
          (dseg0 (xa-be-a64-data-seg-layout code-end vbase))
          (dlay0 (xa-be-a64-layout-loop data-forms 0 (cdr dseg0) nil tbl1))
          (data-sz0 (car dlay0))
-         (bss-end0 (fx+ (fx+ data-sz0 (xa-be-a64-align-pad data-sz0 8)) bss-size))
-         (rt-bss-off0 (if (fx= rt-bss-size 0) bss-end0 (fx+ bss-end0 (xa-be-a64-align-pad (fx+ (cdr dseg0) bss-end0) 16))))
+         (bss-end0 (fx+ (fx+ data-sz0 (xa-align8-pad data-sz0)) bss-size))
+         (rt-mask (xa-elf-bss-mask rt-bss-labels))
+         (rt-bss-off0 (fx+ bss-end0 (fxand (fx- 0 bss-end0) rt-mask)))
          (dseg (xa-be-a64-data-seg-layout-pg code-end vbase (fx+ rt-bss-off0 rt-bss-size)))
          (data-off (car dseg)) (data-vaddr (cdr dseg))
          (dlay (if (= data-vaddr (cdr dseg0)) dlay0 (xa-be-a64-layout-loop data-forms 0 data-vaddr nil tbl1)))
          (data-sz (car dlay)) (tbl2 (cdr dlay))
-         (bss-pad (xa-be-a64-align-pad data-sz 8))
-         (bss-vaddr (fx+ (fx+ data-vaddr data-sz) bss-pad))
-         (bss-end (fx+ (fx+ data-sz bss-pad) bss-size))
-         (rt-bss-off (if (fx= rt-bss-size 0) bss-end (fx+ bss-end (xa-be-a64-align-pad (fx+ data-vaddr bss-end) 16))))
+         (bss-off (fx+ data-sz (xa-align8-pad data-sz)))
+         (bss-end (fx+ bss-off bss-size))
+         (rt-bss-off (fx+ bss-end (fxand (fx- 0 bss-end) rt-mask)))
          (dmemsz (fx+ rt-bss-off rt-bss-size))
-         (tbl3 (xa-be-a64-bind-bss-labels rt-bss-labels (+ data-vaddr rt-bss-off) (put tbl2 "xa_bss_base" (cons bss-vaddr nil)))))
+         (tbl3 (xa-be-a64-bind-bss-labels rt-bss-labels (+ data-vaddr rt-bss-off) (put tbl2 "xa_bss_base" (cons (fx+ data-vaddr bss-off) nil)))))
     (vec code-end tbl3 placed data-off data-vaddr data-sz dmemsz)))
 
 ;; Resolve a chunk's `'b26`, `'qs-chk`, `'adrp2`, `'adr21`, `'ldr19`, and `'br19` relocations into `(word-idx, patched-u32)` pairs.
@@ -2753,13 +2753,10 @@
   (if (null labels) tbl
     (let ((ent (car labels))) (xa-be-a64-bind-bss-labels (cdr labels) base (put tbl (car ent) (cons (+ base (cdr ent)) nil))))))
 
-;; Link packed code with initialized data and an optional tail of zero-fill runtime buffers.
-;; Keep `xa_bss_base` at the original caller-owned BSS, before the separately aligned runtime buffers.
-(def- xa-be-a64-par-merge-packed-bss (code-chunks data-forms bss-size jit-note-p rt-bss-size rt-bss-labels)
-  (at (xa-be-a64-par-merge-packed-parts code-chunks data-forms bss-size jit-note-p rt-bss-size rt-bss-labels) 0))
-
-;; Linker body of `xa-be-a64-par-merge-packed-bss`: `#(elf labels code-end data-off data-size data-memsize
-;; jit-note-p data-vaddr)`, elf being the packed `(total-bytes . chunks)` image; `-g` builds read the layout from it.
+;; Packed-image convenience for the assembler selftests.
+(defmacro xa-be-a64-par-merge-packed-bss (code-chunks data-forms bss-size jit-note-p rt-bss-size rt-bss-labels)
+  `(at (xa-be-a64-par-merge-packed-parts ,code-chunks ,data-forms ,bss-size ,jit-note-p ,rt-bss-size ,rt-bss-labels) 0))
+;; Link packed ELF code, file-backed data and labeled zero-fill buffers; `-g` also uses the returned layout.
 (def- xa-be-a64-par-merge-packed-parts (code-chunks data-forms bss-size jit-note-p rt-bss-size rt-bss-labels)
   (let* ((vbase 4194304) (code-off (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)))
          (qs-set (xa-be-a64-qs-roots-set data-forms nil (map)))
@@ -2788,9 +2785,9 @@
 ;; Link initialized runtime and user data, moving only allowlisted zero buffers into the RW segment's NOBITS tail.
 (def xa-be-a64-link-runtime-packed (code-chunks rt-data user-data jit-note-p)
   (let ((sp (xa-be-a64-link-split-data rt-data user-data)))
-    (xa-be-a64-par-merge-packed-bss code-chunks (nth 0 sp) 0 jit-note-p (nth 1 sp) (nth 2 sp))))
+    (at (xa-be-a64-par-merge-packed-parts code-chunks (nth 0 sp) 0 jit-note-p (nth 1 sp) (nth 2 sp)) 0)))
 
-;; `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
+;; Link a debug ELF, returning the layout as well as the packed image.
 (def xa-be-a64-link-runtime-parts (code-chunks rt-data user-data jit-note-p)
   (let ((sp (xa-be-a64-link-split-data rt-data user-data))
         (chunks1 (xa-be-a64-p3-dbg-shorten-chunks code-chunks rt-data user-data jit-note-p)))
