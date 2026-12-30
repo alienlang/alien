@@ -1,0 +1,262 @@
+;;; tests/db/replica_rule_test.aln -- Every decision of db.replica_rule over small numbers and at the ends of its range
+;;; Run with: build/alien --strict-types --caps io --lib-dir lib [-O2] --file tests/db/replica_rule_test.aln --run main
+;;; bench/verify/db/DbReplicaRuleProofs.lean proves these decisions over the extracted code, for numbers from -1 to 2^59 - 1. Here the compiled code
+;;; answers every input within the limits below, and the answers are compared with rules that are written another way: groups as sets of
+;;; replicas, logs as lists of entries, the order of logs as one number. The number of answers of each kind is fixed as well. Longer logs get
+;;; the same answers when every length grows by the same amount. Traces that once lost a write or stopped a group are here as well.
+;;; tests/db/distributed/alnr_history_model_test.aln searches whole histories with the same functions.
+;;; The functions are called directly, so every failure is marked `direct:`.
+
+(import db.replica_rule :as rr)
+
+;; Report one check; 0 when got equals want.
+(def- expect ((name str) (got (list i64)) (want (list i64))) -> i64 !io
+  (if (equal got want) 0 (progn (print (cat "FAIL: direct: " name ": got " (format-sexp got) ", want " (format-sexp want))) 1)))
+;; Truth values as 1 and 0.
+(def- answers ((xs (list bool))) -> (list i64) (if (null xs) nil (cons (if (car xs) 1 0) (answers (cdr xs)))))
+;; Numbers lo .. hi.
+(def- span ((lo i64) (hi i64)) -> (list i64) (if (fx> lo hi) nil (cons lo (span (fx+ lo 1) hi))))
+;; Truth values as numbers, for sweep.
+(def- both () -> (list i64) (list 0 1))
+;; Sum of f over every choice of one number from each list of dims. f gets the chosen numbers in order.
+(def- sweep ((dims (list (list i64))) (f (fn ((list i64)) i64))) -> i64 (sweep-from dims nil f))
+;; sweep with the numbers chosen so far, newest first.
+(def- sweep-from ((dims (list (list i64))) (got (list i64)) (f (fn ((list i64)) i64))) -> i64
+  (if (null dims) (funcall f (reverse got)) (sweep-over (car dims) (cdr dims) got f 0)))
+;; sweep over the numbers xs of one list, onto n.
+(def- sweep-over ((xs (list i64)) (dims (list (list i64))) (got (list i64)) (f (fn ((list i64)) i64)) (n i64)) -> i64
+  (if (null xs) n (sweep-over (cdr xs) dims got f (fx+ n (sweep-from dims (cons (car xs) got) f)))))
+;; 0 when an answer is right. Else far more than there are inputs, so that the counts of answers can't hide it.
+(def- wrong ((bad bool)) -> i64 (if bad 1000000000 0))
+;; By how much the lengths of the logs grow when each question is asked again. The answer has to stay the same.
+(def- far () -> i64 1000000000000)
+;; Number of replicas in the set m of up to 6.
+(def- size ((m i64)) -> i64 (if (fx= m 0) 0 (fx+ (fxand m 1) (size (fxshr m 1)))))
+
+;; ---- Epochs and the order of logs ----
+
+;; The next epoch from e for want, written as a maximum. -1 when it leaves the range or jumps too far.
+(def- next-epoch ((e i64) (want i64)) -> i64
+  (let ((r (if (fx> want (fx+ e 1)) want (fx+ e 1))))
+    (if (or (fx< e 0) (fx> r 1048574) (fx> (fx- want e) 65536))
+      -1
+      r)))
+;; Epochs near the ends of the range and of the largest step.
+(def- edges () -> (list i64) (list -70000 -5 -1 0 1 2 7 65535 65536 65537 65538 983038 983039 983040 983041 1048572 1048573 1048574 1048575 1048576 2000000))
+;; A log (h, n) with n below 16 as one number.
+(def- place ((h i64) (n i64)) -> i64 (fx+ (fx* 16 h) n))
+;; Every pair of epochs, then every pair of logs with epochs -1 to 3 and up to 3 entries, with the number that one covers.
+(def- fences ((x (list i64))) -> i64 (let ((e (nth 0 x)) (w (nth 1 x))) (wrong (not (fx= (rr/fence-epoch e w) (next-epoch e w))))))
+(def- covers ((x (list i64))) -> i64
+  (let* ((h (nth 0 x)) (n (nth 1 x)) (k (nth 2 x)) (m (nth 3 x)) (c (rr/log-covers-p h n k m)))
+    (fx+ (if c 1 0) (wrong (not (and (eq c (fx>= (place h n) (place k m))) (eq c (rr/log-covers-p h (fx+ n (far)) k (fx+ m (far))))))))))
+;; The epoch after a request to catch up, written as a minimum: one largest step, but never up to a target that can be promised already.
+(def- caught-up ((x (list i64))) -> i64
+  (let* ((e (nth 0 x))
+         (w (nth 1 x))
+         (far-off (fx> (fx- w e) 65536)))
+    (wrong
+      (not
+        (fx= (rr/raise-epoch e w)
+          (cond
+            ((or (fx< e 0) (fx> w 1048574)) -1)
+            (far-off (fx+ e 65536))
+            (t e)))))))
+;; The epoch of a candidacy, written as a minimum and a maximum: one more than what it has or has seen, but at most one largest step.
+(def- stood ((x (list i64))) -> i64
+  (let* ((e (nth 0 x)) (m (nth 1 x)) (top (fx+ 1 (if (fx> m e) m e))) (r (if (fx> (fx- top e) 65536) (fx+ e 65536) top)))
+    (wrong (not (fx= (rr/next-epoch e m) (if (or (fx< e 0) (fx> r 1048574)) -1 r))))))
+;; Candidacies until a lone candidate with epoch e reaches an epoch above m, which is what the others answer.
+(def- stands ((e i64) (m i64) (n i64)) -> i64
+  (let ((r (rr/next-epoch e m))) (cond ((or (fx< r 0) (fx<= r e)) -1) ((fx> r m) (fx+ n 1)) (t (stands r m (fx+ n 1))))))
+;; Requests that bring a replica from epoch e close enough to want for a promise. Each arrives twice. Then the promise: requests, or -1 without one.
+(def- climb ((e i64) (want i64) (n i64)) -> i64
+  (let* ((r (rr/raise-epoch e want)) (again (rr/raise-epoch r want)))
+    (cond ((fx> n 20) -1) ((not (fx= r e)) (climb again want (fx+ n 1))) ((rr/promise-p t e 5 9 -1 want 5 9 nil) n) (t -1))))
+(def- check-order () -> i64 !io
+  (fx+ (expect "epochs of a replica that catches up" (list (sweep (list (edges) (edges)) caught-up)) (list 0))
+   (fx+ (expect "requests for a promise when each one arrives twice" (list (climb 0 1048574 0) (climb 983037 1048574 0) (climb 5 65541 0) (climb 5 65542 0) (climb 5 200000 0) (climb 0 1048575 0)) '(8 1 0 1 2 -1))
+   (fx+ (expect "epochs of a candidate" (list (sweep (list (edges) (filter-low (edges))) stood) (stands 0 0 0) (stands 7 7 0) (stands 0 65535 0) (stands 0 65536 0) (stands 3 900000 0) (stands 0 1048574 0)) '(0 1 1 1 2 14 -1))
+   ;; B has promised epoch 1 to A and stands then. For its stored epoch C would promise as well, and both would lead it. It stands for 2, and C may promise both.
+   ;; The promise to A comes to B, late or by mistake: it isn't for B, and for 2 it is too old as well.
+   (fx+ (expect "a candidate that has promised its epoch to another one" (list (rr/next-epoch 1 1) (rr/next-epoch 1 -1) (bits (list (rr/promise-p t 0 -1 0 -1 1 -1 0 nil) (rr/promise-p t 1 -1 0 -1 2 -1 0 nil) (rr/vote-p t 5 5 1 1) (rr/vote-p t 6 5 1 1) (rr/vote-p t 6 6 2 1) (rr/vote-p t 6 6 2 2)) 0)) '(2 2 57))
+   (fx+ (expect "epochs after a fence" (list (sweep (list (edges) (edges)) fences)) (list 0))
+    (expect "logs that cover others" (list (sweep (list (span -1 3) (span 0 3) (span -1 3) (span 0 3)) covers)) (list 210))))))))
+;; Numbers from -1 on.
+(def- filter-low ((xs (list i64))) -> (list i64) (cond ((null xs) nil) ((fx< (car xs) -1) (filter-low (cdr xs))) (t (cons (car xs) (filter-low (cdr xs))))))
+
+;; ---- Promises and majorities ----
+
+;; Should the replica (e, h, n) promise w to a candidate (ch, cn)? Two without a history compare their data, if there is any.
+(def- promise-want ((e i64) (h i64) (n i64) (leads bool) (w i64) (ch i64) (cn i64) (same bool)) -> bool
+  (cond (leads nil) ((fx<= w e) nil) ((fx< (fx+ h ch) -1) (if (fx= (fx+ n cn) 0) t (and same (fx= n cn)))) (t (fx>= (place ch cn) (place h n)))))
+;; Every promise between replicas with epochs up to 3 (and h <= e) and up to 2 entries. Counts those that are given.
+(def- promised ((x (list i64))) -> i64
+  (let ((e (nth 0 x)) (h (nth 1 x)) (n (nth 2 x)) (l (nth 3 x)) (w (nth 4 x)) (ch (nth 5 x)) (cn (nth 6 x)) (s (fx= 1 (nth 7 x))))
+    (if (fx> h e) 0
+      (let ((p (rr/promise-p t e h n l w ch cn s))) (fx+ (if p 1 0) (wrong (not (and (not (rr/promise-p nil e h n l w ch cn s)) (eq p (promise-want e h n (fx= l e) w ch cn s)) (or (and (fx= n 0) (fx< (fx+ h ch) -1)) (eq p (rr/promise-p t e h (fx+ n (far)) l w ch (fx+ cn (far)) s)))))))))))
+;; Sets of members, of those who agree, and the replica that asks: groups of up to 5 replicas out of 5, asked by replica 0.
+;; others are the members among those who agree without replica 0.
+(def- group ((x (list i64))) -> i64
+  (let* ((m (nth 0 x))
+         (v (nth 1 x))
+         (others (size (fxand (fxand m v) 30)))
+         (member (fx= 1 (fxand m 1)))
+         (all (size m))
+         (agree (size (fxand m (fxor v 1))))
+         (won (fx> agree (fx- all agree))))
+    (fx+ (wrong (not (eq (rr/backed-p others member all) won)))
+      (fx+
+        (wrong (not (eq (rr/settled-p 4 4 4 2 2 others all member) won)))
+        (fx+
+          (wrong
+            (or (rr/settled-p 4 4 3 2 5 others all member)
+              (rr/settled-p 4 4 4 2 1 others all member)
+              (rr/settled-p 3 4 4 2 5 others all member)
+              (rr/settled-p -1 4 4 2 5 others all member)))
+          (fx+ (wrong (not (eq (rr/won-p others all member t 9 9 t) (and member won))))
+            (fx+ (wrong (not (eq (rr/won-p 0 5 t nil others all member) (and member won)))) (wrong (rr/won-p 0 5 t t others all member)))))))))
+;; A list m, the same one with or without replica x, and those who agree with each: two majorities have somebody in common.
+(def- neighbours ((x (list i64))) -> i64
+  (let* ((m (nth 0 x))
+         (k (fxxor m (fxshl 1 (nth 1 x))))
+         (v (fxand m (nth 2 x)))
+         (u (fxand k (nth 3 x))))
+    (wrong
+      (and (rr/backed-p (size v) nil (size m))
+        (rr/backed-p (size u) nil (size k))
+        (fx= (fxand v u) 0)))))
+;; Promises given: for w above e, 9 (3 - h) + 6 logs cover the three logs of epoch h, with either value of same. A replica without a
+;; history promises to 24 logs with one, also to equal data, and to nothing when it has nothing: 3 * 24 + 4. Together 4 * 142 + 3 * 190 + 2 * 220 + 232, for each of four values of led.
+;; The fifth one is the epoch itself. Who may
+;; lead without a majority, by history and whether the group is an unchanged pair.
+(def- check-votes () -> i64 !io
+  (fx+ (expect "promises given" (list (sweep (list (span 0 3) (span -1 3) (span 0 2) (span -1 3) (span 0 4) (span -1 3) (span 0 2) (both)) promised)) (list 7240))
+    (fx+ (expect "promises at the end of the range" (answers (list (rr/promise-p t 1048573 5 9 -1 1048574 5 9 nil) (rr/promise-p t 1048574 5 9 -1 1048575 5 9 nil) (rr/promise-p t 5 5 9 -1 65541 5 9 nil) (rr/promise-p t 5 5 9 -1 65542 5 9 nil) (rr/promise-p t -70000 5 9 7 -1 5 9 nil) (rr/promise-p t -1 -1 9 7 0 5 9 nil))) '(1 0 1 0 0 0))
+      (fx+ (expect "majorities of groups of one to five" (list (sweep (list (span 1 31) (span 0 31)) group)) (list 0))
+        (fx+ (expect "counts that no group can have" (answers (list (rr/backed-p 0 t 0) (rr/backed-p 0 t -1) (rr/backed-p 5 t 3) (rr/backed-p 3 t 3) (rr/backed-p 3 nil 3) (rr/backed-p 0 nil 0))) '(0 0 0 0 1 0))
+        (fx+ (expect "majorities of lists that differ by one" (list (sweep (list (span 1 31) (span 0 4) (span 0 31) (span 0 31)) neighbours)) (list 0))
+         (fx+ (expect "leading before the first epoch" (list (rr/lead-code 0 -1 0 0 -1 0 t nil) (rr/lead-code 0 5 9 0 5 9 nil t) (rr/lead-code -1 5 9 -1 5 9 t t) (rr/lead-code 1 -1 0 1 -1 0 t nil) (rr/lead-code 1 0 9 1 0 9 nil t)) '(0 0 0 2 1))
+         (fx+ (expect "leading at the end of the range" (list (rr/lead-code 1048574 5 9 1048574 5 9 t nil) (rr/lead-code 1048575 5 9 1048575 5 9 t nil) (rr/lead-code 1048575 5 9 1048575 5 9 nil t) (rr/next-epoch 1048573 0) (rr/next-epoch 1048574 0)) '(2 0 0 1048574 -1))
+          (expect "what a candidate becomes" (list (sweep (list (span 1 2) (span -1 1) (span 0 1) (span 1 2) (span -1 1) (span 0 1) (both) (both)) elected)) (list 24008))))))))))
+;; What the replica (e, h, n) becomes that has asked with (we, wh, wn). A reader counts 1, a primary 1000. Of the 12 that are still the same all
+;; lead that have won, with either value of pair, and 8 have a history and can read.
+(def- elected ((x (list i64))) -> i64
+  (let* ((e (nth 0 x))
+         (h (nth 1 x))
+         (n (nth 2 x))
+         (a (nth 3 x))
+         (k (nth 4 x))
+         (m (nth 5 x))
+         (w (nth 6 x))
+         (p (nth 7 x))
+         (c (rr/lead-code e h n a k m (fx= w 1) (fx= p 1))))
+    (fx+ (cond ((fx= c 1) 1) ((fx= c 2) 1000) (t 0))
+      (wrong
+        (not
+          (fx= c
+            (if (equal (list e h n) (list a k m))
+              (cond
+                ((fx= w 1) 2)
+                ((fx= (fx* p (fx+ h 1)) 0) 0)
+                (t 1))
+              0)))))))
+
+;; ---- Logs of a primary and a follower ----
+
+;; The primary of epoch 5 held a log of epoch b with s entries, and has n now. Its log as a list: for each entry the epoch it
+;; was planned under. A follower with history fh and fn entries fits when its log is the beginning of one that the primary has
+;; had. Of a follower with another history nothing is known, so it never fits.
+(def- fits ((b i64) (s i64) (n i64) (fe i64) (fh i64) (fn i64) (same bool)) -> i64
+  (cond ((not (fx= fe 5)) 0) ((fx= fh 5) (if (null (has-from (span 1 fn) n)) 2 0))
+        ((not (fx= fh b)) 0) ((fx= b -1) (if (and (or same (fx< s 1)) (equal (span 1 fn) (span 1 s))) 1 0)) (t (if (null (has-from (span 1 fn) s)) 1 0))))
+;; Entries of xs behind number n.
+(def- has-from ((xs (list i64)) (n i64)) -> (list i64) (cond ((null xs) nil) ((fx> (car xs) n) xs) (t (has-from (cdr xs) n))))
+;; Every primary with b in -1 .. 5, s up to 2 and up to 2 entries more, against every follower with up to 5 entries. Counts the
+;; answers 1, and the answers 2 in thousands.
+(def- attached ((x (list i64))) -> i64
+  (let* ((b (nth 0 x)) (s (nth 1 x)) (n (fx+ s (nth 2 x))) (fe (nth 3 x)) (fh (nth 4 x)) (fn (nth 5 x)) (q (fx= 1 (nth 6 x))) (c (rr/attach-code 5 5 b s n fe fh fn q)))
+    (fx+ (cond ((fx= c 1) 1) ((fx= c 2) 1000) (t 0)) (wrong (not (and (fx= 0 (rr/attach-code 4 5 b s n fe fh fn q)) (fx= c (fits b s n fe fh fn q)) (or (fx= (fx+ (fx* 9 s) b) -1) (fx= c (rr/attach-code 5 5 b (fx+ s (far)) (fx+ n (far)) fe fh (fx+ fn (far)) q)))))))))
+;; What a follower of epoch 3 should do with a frame. An entry is good when it is number n + 1 of the follower's own log.
+(def- frame-want ((h i64) (n i64) (leads bool) (fe i64) (seq i64) (pe i64) (op i64)) -> i64
+  (cond ((or leads (not (fx= fe 3))) 0) ((not (fx= op 0)) (if (equal (list pe seq (fx< h 0)) (list h (fx+ n 1) nil)) 1 0))
+        ((fx= h 3) (if (fx> seq n) 0 3)) ((equal (list pe seq) (list h n)) 2) (t 0)))
+;; Every frame against every follower of epoch 3 with up to 2 entries. Counts the answers 1, 2 in thousands and 3 in millions.
+(def- framed ((x (list i64))) -> i64
+  (let* ((h (nth 0 x)) (n (nth 1 x)) (l (nth 2 x)) (fe (nth 3 x)) (sq (nth 4 x)) (pe (nth 5 x)) (op (nth 6 x)) (c (rr/take-code t 3 h n l fe sq pe op)))
+    (fx+ (cond ((fx= c 0) 0) ((fx= c 1) 1) ((fx= c 2) 1000) (t 1000000)) (wrong (not (and (fx= 0 (rr/take-code nil 3 h n l fe sq pe op)) (fx= c (frame-want h n (fx= l 3) fe sq pe op)) (fx= c (rr/take-code t 3 h (fx+ n (far)) l fe (fx+ sq (far)) pe op))))))))
+;; Followers: 27 * 7 * 2 with the log of epoch 5, (6 * 3 * 2) * 5 with an older one, 3 * 4 without a history. Frames: 3 * 4 * 3 entries
+;; appended, 4 * 3 changes of epoch, 3 * 12 repeated ones, each for four epochs that the follower has led and none for the epoch of the frame.
+(def- check-logs () -> i64 !io
+  (fx+ (expect "followers that fit" (list (sweep (list (span -1 5) (span 0 2) (span 0 2) (span 4 6) (span -1 5) (span 0 5) (both)) attached)) (list 378192))
+    (expect "frames that are taken" (list (sweep (list (span -1 3) (span 0 2) (span -1 3) (span 2 4) (span 0 3) (span -1 4) (list -1 0 3 37)) framed)) (list 144048144))))
+
+;; ---- Storing, giving data, membership ----
+
+;; Numbers of the truth values of xs as a binary number, first one highest.
+(def- bits ((xs (list bool)) (n i64)) -> i64 (if (null xs) n (bits (cdr xs) (fx+ (fx* 2 n) (if (car xs) 1 0)))))
+;; Answers of f for all truth values, four at a time.
+(def- (all4 a) ((f (fn (bool bool bool bool) a))) -> (list a)
+  (map-list (span 0 15) (lambda ((i i64)) -> a (funcall f (fx> (fxand i 8) 0) (fx> (fxand i 4) 0) (fx> (fxand i 2) 0) (fx> (fxand i 1) 0)))))
+;; f over xs.
+(def- (map-list a b) ((xs (list a)) (f (fn (a) b))) -> (list b) (if (null xs) nil (cons (funcall f (car xs)) (map-list (cdr xs) f))))
+;; Every copy (fe, fh, fn) for every replica (e, h, n), with epochs up to 3 and up to 2 entries. The end of it, when it was offered to
+;; this directory or to another one, and whether a primary with that log gives it. Counts the ends that replace the log, and in
+;; millions the gifts, which don't ask whether the receiver leads.
+(def- installed ((x (list i64))) -> i64
+  (let* ((e (nth 0 x)) (h (nth 1 x)) (n (nth 2 x)) (l (nth 3 x)) (fe (nth 4 x)) (fh (nth 5 x)) (fn (nth 6 x))
+         (fits (and (not (fx= fh -1)) (not (fx< fe e)) (fx>= (place fh fn) (place h n)))) (p (rr/install-p t e h n l fe fh fn)) (g (rr/give-p fe fh fn e h n)))
+    (if (fx> h e) 0
+      (fx+ (if p 1 0) (fx+ (if g 1000000 0)
+        (fx+ (wrong (rr/install-p nil e h n l fe fh fn)) (fx+ (wrong (not (eq p (and (not (fx= l e)) fits)))) (wrong (not (eq g (and fits (fx= fh fe))))))))))))
+;; Who takes a start, who may go on alone, whose connection counts and whose answer, for all truth values and small numbers.
+(def- started ((x (list i64))) -> i64
+  (let ((e (nth 0 x))
+        (h (nth 1 x))
+        (n (nth 2 x))
+        (o (nth 3 x))
+        (l (nth 4 x)))
+    (wrong
+      (not
+        (fx= (rr/start-code e h n (fx= o 1) (fx= l 1))
+          (cond
+            ((fx= o 1) l)
+            ((equal (list e h n) (list 0 -1 0)) 2)
+            (t 0)))))))
+(def- left-alone ((x (list i64))) -> i64
+  (let ((e (nth 0 x))) (wrong (not (eq (rr/alone-p e (nth 3 x) (nth 4 x) (fx= (nth 1 x) 1) (fx= (nth 2 x) 1)) (and (fx>= e 0) (fx< e 1048574) (fx= (nth 1 x) 1) (fx= (nth 2 x) 0) (fx> (fx+ (nth 3 x) (nth 4 x)) -1)))))))
+(def- connected ((x (list i64))) -> i64
+  (let ((g (nth 0 x)) (k (nth 1 x)) (w (nth 2 x)) (i (nth 3 x))) (wrong (not (eq (rr/speaks-p g k w i) (and (fx> (fx* g w) 0) (equal (list g w) (list k i))))))))
+(def- answered ((x (list i64))) -> i64
+  (let ((e (nth 0 x)) (f (nth 1 x)) (h (nth 2 x)) (k (nth 3 x)))
+    (fx+ (wrong (not (eq (rr/counts-p (fx= k 1) e f h) (equal (list e e 1) (list f h k))))) (wrong (not (eq (rr/vote-p (fx= k 1) h 2 e f) (equal (list e h 1) (list f 2 k))))))))
+;; Counted by a second program: 258 gifts and 1269 ends, five and four times for the values of led.
+(def- check-rest () -> i64 !io
+  (total (list
+    (expect "what may be stored (own epoch, member, opened, moving), then by a follower and by a former primary" (list (bits (all4 (lambda ((o bool) (m bool) (p bool) (v bool)) -> bool (rr/store-p 4 4 (if o 4 3) m (if p 4 3) v))) 0)
+      (bits (all4 (lambda ((o bool) (m bool) (p bool) (v bool)) -> bool (rr/store-p (if o 3 -1) 4 4 m (if p 4 -1) v))) 0)) (list 2 0))
+    (expect "unchanged pairs" (answers (list (rr/pair-p t 2 0 nil) (rr/pair-p t 3 0 nil) (rr/pair-p t 1 0 nil) (rr/pair-p t 2 1 nil) (rr/pair-p t 2 0 t) (rr/pair-p nil 2 0 nil))) '(1 0 0 0 0 0))
+    (expect "the last one of a pair" (list (sweep (list (edges) (both) (both) (span -1 1) (span 0 1)) left-alone)) (list 0))
+    (expect "the directory and the group that a list names" (list (sweep (list (span 0 2) (span 0 2) (span 0 2) (span 0 2)) connected)) (list 0))
+    (expect "answers and promises that count" (list (sweep (list (span 0 3) (span 0 3) (span -1 3) (both)) answered)) (list 0))
+    ;; Directory 2 has answered a connection of group 11 and is in group 12 now, where it has the numbers of a follower of epoch 1. A question, a frame and a
+    ;; copy of group 11 arrive, and group 12 gets an answer that names group 11. All are for epoch 1 and would fit by their numbers.
+    (expect "messages of a group that the directory has left" (let ((old (rr/speaks-p 11 12 2 2)) (now (rr/speaks-p 12 12 2 2)))
+      (list (rr/take-code old 1 1 0 -1 1 1 1 1) (rr/take-code now 1 1 0 -1 1 1 1 1) (bits (list old (rr/promise-p old 0 -1 0 -1 1 -1 0 nil) (rr/install-p old 1 -1 0 -1 1 1 1) (rr/counts-p old 1 1 1) (rr/vote-p old 2 2 1 1)) 0)
+            (bits (list now (rr/promise-p now 0 -1 0 -1 1 -1 0 nil) (rr/install-p now 1 -1 0 -1 1 1 1) (rr/counts-p now 1 1 1) (rr/vote-p now 2 2 1 1)) 0))) (list 0 1 0 31))
+    ;; A survivor has gone on alone in epoch 7. It has 3 entries from epoch 2 on the disk. An empty member comes. With the log from before the pair broke, or with none
+    ;; at all, it would be told to take the epoch at once, and then it could never take an entry. With base 7 and start 3 it gets a copy.
+    (expect "an empty member of a survivor" (list (rr/attach-code 7 7 -1 0 3 7 -1 0 nil) (rr/take-code t 7 -1 0 -1 7 0 -1 0) (rr/attach-code 7 7 -1 0 3 7 7 0 nil) (rr/take-code t 7 7 0 -1 7 1 2 1)
+                                                  (rr/attach-code 7 7 7 3 3 7 -1 0 nil) (rr/attach-code 7 7 7 3 4 7 7 3 nil) (rr/take-code t 7 7 3 -1 7 4 7 1)) '(1 2 2 0 0 2 1))
+    (expect "replicas that take a start" (list (sweep (list (span -1 1) (span -1 1) (span 0 1) (both) (both)) started)) (list 0))
+    (expect "copies that are given and that replace the log" (list (sweep (list (span 0 3) (span -1 3) (span 0 2) (span -1 3) (span 0 4) (span -1 3) (span 0 2)) installed)) (list 1290005076))
+    (expect "announcements (settled, add, listed, self)" (all4 (lambda ((s bool) (a bool) (m bool) (f bool)) -> i64 (rr/announce-code s nil a m f))) '(-1 -1 0 -1 0 0 -1 -1 -1 -1 1 -1 1 1 -1 -1))
+    (expect "announcements while one is pending" (all4 (lambda ((s bool) (a bool) (m bool) (f bool)) -> i64 (rr/announce-code s t a m f))) '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+    (expect "changes (settled, ready, given up)" (all4 (lambda ((u bool) (s bool) (r bool) (q bool)) -> i64 (if u 0 (rr/change-code s r q)))) '(0 0 0 0 0 3 2 3 0 0 0 0 0 0 0 0))
+    (expect "changes that are taken back (settled, pending)" (answers (list (rr/undo-p nil nil) (rr/undo-p nil t) (rr/undo-p t nil) (rr/undo-p t t))) '(0 0 1 0))) 0))
+;; Sum of xs.
+(def- total ((xs (list i64)) (n i64)) -> i64 (if (null xs) n (total (cdr xs) (fx+ n (car xs)))))
+
+(def main () -> i64 !io
+  (let ((bad (fx+ (check-order) (fx+ (check-votes) (fx+ (check-logs) (check-rest))))))
+    (if (fx= bad 0) (progn (print "PASS replica_rule_test") 0) (error (cat (str bad) " checks failed")))))

@@ -8,7 +8,7 @@ This appendix covers the module inventory, Lean 4 and ChaosDisk verification, an
 
 ## 2. Module Map
 
-The main AlienDB library under `lib/db/` has **65 modules** (50 at the top level, 15 in the topic folders `embed_mods/`, `acr_mods/` and `log_mods/`) and two distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`43,828 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `1,996 LOC` and `acr_raft_tcp.aln` at `1,913 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+The main AlienDB library under `lib/db/` has **65 modules** (50 at the top level, 15 in the topic folders `embed_mods/`, `acr_mods/` and `log_mods/`) and three distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln), [`replica_rule`](../../lib/db/dist_mods/replica_rule.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`44,154 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `1,996 LOC` and `acr_raft_tcp.aln` at `1,913 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
 - **Strict build and format gate:** targets all 65 modules with `--strict-types -O2` and `alien-fmt --check`. The distributed helpers are built as imported dependencies:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).

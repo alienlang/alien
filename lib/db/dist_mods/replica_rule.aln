@@ -1,0 +1,258 @@
+;;; lib/db/dist_mods/replica_rule.aln -- Who may lead a replica group, who counts as its follower, and what may be stored
+;;; Pure, import-free and total, so that alien-lean extracts the whole module. bench/verify/db/DbReplicaRuleProofs.lean proves what each
+;;; decision guarantees. They are the rules of Raft with one stored number for a whole log instead of one for each entry.
+;;;
+;;; Three numbers describe a replica, all durable. e: the highest epoch it has promised. h: the epoch of the primary whose log
+;;; it holds, -1 when it knows no history. n: its sequence number, the length of that log. A number of entries alone says
+;;; nothing: two logs of equal length can differ. Equal h means that the shorter log is the beginning of the longer one.
+;;; e >= h always, and h changes only with the whole log. The caller stores an answer that changes e or h before it sends it.
+;;; Two more are only in memory. led: the epoch in which this process has become primary, opened: the one in which a majority has followed it.
+;;; -1 stands for none. A replica leads while led is e, so every later epoch ends its role by itself.
+;;; A member is a directory, not a port. The list of members has the port of each and the id of its directory, a number made when the
+;;; directory is created. A replica that has lost its disk has a new directory, so it is somebody else, and so is a removed member
+;;; whose old disk comes back at the port of its successor. So a lost disk needs no rule of its own: the member is removed and its new
+;;; directory is added. An older copy of a directory (a copied one, a snapshot of the machine) has forgotten what the directory
+;;; has promised since. It counts as a lost disk: delete it and add a new one. No function can tell it from the real one.
+;;; A group has an id too. Who starts one makes it and sends it with the first list (START). Each member stores both and the size of
+;;; that list (launched). No replica is named as the first primary: it is elected like every later one, in epoch 1 or higher.
+;;; Two lists count: the one that holds now, and the one from before the last change, until the next change is announced. They
+;;; differ by one member, so each majority of one has a member in each majority of the other. A change that has left a list without a
+;;; majority can so be taken back by the list before it (undo-p).
+;;; members is the size of a list, member says whether it names the directory that decides. A primary can finish a removal of itself
+;;; that its predecessor announced. After that it leads a group that it doesn't belong to. It then counts only the others, stores
+;;; nothing more (store-p) but the list from before, and has to stop leading as soon as the change is settled.
+;;; Settled means that a majority has it. It doesn't mean that the client has got an answer. A change can be settled, and even the next one
+;;; can be announced, before anybody knows of the first one. From then on it can't be taken back.
+;;; Inputs: e, n and all counts from 0, h from -1, everything below 2^59, and no count above members.
+;;;
+;;; WHAT THE CALLER OWES. The proof holds for a caller that keeps all of this, and for groups that begin with a START. A cluster from before
+;;; histories, with data and h -1, isn't in the proof, only in the searches. No function can check these points. Each has a trace that goes wrong
+;;; without it. W and X are writes, "acknowledged" means that a client was told so. The replicas are A, B and C if nothing else is said.
+;;;  1. WHATEVER ONE YES OF ANY FUNCTION LETS A CALLER CHANGE IS ON THE DISK AS ALL OF THE OLD OR ALL OF THE NEW: epoch, history, log, lists, group,
+;;;     launched, or any other thing. No list of functions here makes an exception. A lock is for the processes, a power failure doesn't know it.
+;;;     Group, epoch and history are synced before the next message leaves, an entry before its answer leaves and before its primary asks
+;;;     settled-p about it, also a primary that isn't a member. And THE WHOLE LOG BEFORE A NEW HISTORY, wherever that comes from: 2 from lead-code or
+;;;     take-code, a copy (install-p), a new group (alone-p). A copy replaces the log as well, so log, history and epoch get to the disk in one step.
+;;;     Written isn't stored, synced is. So a crash can lose the end of a log, but never something from the middle and nothing of a copy. One file
+;;;     for all of it (the WAL) ensures that. A copy is one transaction there, or a new set of files that one rename puts in place. A frame may leave
+;;;     before its entry is synced.
+;;;     B answers for W and loses its power before the sync. A, which has W, is down for a moment. B and C elect C. W is gone.
+;;;     B and C have W, and A has it in memory only. C stops. A is elected for epoch 2, syncs its history and loses its power. Now its log is
+;;;     one entry shorter, but of epoch 2. That beats the log of B. A is elected for epoch 3, and W is gone.
+;;;     B and C have W from epoch 1. C stops. B leads epoch 2 and gives A a copy. A syncs epoch and history 2 and loses its power before the
+;;;     copied log is synced. It has an empty log of epoch 2, and that beats the log of C. B stops, C elects A, and W is gone.
+;;;     A has answered for W. An older copy of the same epoch, which has W too, replaces its log, and A loses its power before that is synced.
+;;;     A is blank in group {A, B, C}. A START of a group {A} comes, and A writes its list before its id. It loses its power in between, and is in the
+;;;     group of three with a list of itself. It elects itself for epoch 1 and acknowledges X alone. B and C elect B for epoch 1 as well.
+;;;  2. A decision and what follows from it are one step for all processes: one transaction, or one lock around both, with the numbers, the lists, the
+;;;     group and the whole log of that moment. A START, a copy and alone-p change the group in such a step as well. For the disk point 1 holds too.
+;;;     A asks announce-code and change-code for a removal and gets a yes from both. It stores that one, and later a second one with the same two
+;;;     answers. Now it is alone in its group and acknowledges W by itself. The others don't know that they were removed, elect B, and W is gone.
+;;;  3. speaks-p is asked again for each message that is applied and for each answer that is counted (known), also for a fence and a request to
+;;;     catch up. Every message between members carries the ids of the group and of the directory at both ends. An answer from the beginning of
+;;;     the connection is worth nothing.
+;;;     A has asked B once, in group {A, B}. A START puts B into group {B, C, D}. A's old question gets B's promise, and A's frames put W on B.
+;;;     C leads the other group with D and counts B for its entry X at the same place. C's disk is lost, B is elected, and X is gone.
+;;;  4. led and opened are only in memory and begin with -1. led becomes e when lead-code says 2, or with alone-p, opened when settled-p says
+;;;     yes to entries by their own list (point 8), not by the one from before (undo-p). With 1 from lead-code a replica doesn't lead, and led
+;;;     stays. Nobody has to end them: whatever raises e does it, a promise, a fence, a candidacy, a copy and a request to catch up that is far away.
+;;;     A promises epoch 2 to B and stops. It starts again as the primary of the epoch that it finds on its disk. That is 2, and B leads it too.
+;;;  5. A candidate gets its epoch from next-epoch and stores it before it asks, for each candidacy a new one. It never asks for the epoch
+;;;     that it finds on its disk. A question shows epoch, history and length of one moment. A promise names the epoch and the directory that
+;;;     it is for (vote-p).
+;;;     B stores its promise of epoch 1 to A. Then it stands for its stored epoch, 1, and C promises it. A has the promise of B. Both lead 1.
+;;;     B asks for epoch 2 and then for epoch 3. C promises 2 to B, later 3 to A. The promise of 2 comes late and is counted for 3. Now A and
+;;;     B lead epoch 3. The same when the promise of 3 to A comes to B.
+;;;  6. Frames of an epoch come only from its primary (led). A frame carries an entry of the log of its sender, with the epoch in which that
+;;;     entry was stored. "Take my epoch" carries the length and the epoch of the log from before the promotion. Never what the follower has
+;;;     named.
+;;;     A has X, which nobody else has. C leads and has acknowledged W at the same place with B. It sends "take my epoch" with the history and
+;;;     the length that A has named. A keeps X under the new epoch. C stops, B elects A because its log is as good, and W is gone.
+;;;  7. An answer carries the epoch, the history and the synced length of the moment when it is sent (counts-p).
+;;;     B has W from the old log and says "1 entry" before it has taken the new epoch. The new primary C counts it and acknowledges W. A, with
+;;;     another log of a later epoch than the one of W, is elected after that. W is gone.
+;;;  8. The list of an entry is the one that the last change up to this entry has stored, else the first list. The one from before is the list that
+;;;     held just before that change. A withdrawal and an undo are changes too. An announcement is the present list with one directory more or
+;;;     less. It is open (pending) until the change stores that very list, or the withdrawal the present one again.
+;;;     For an entry members are counted along its list, for a promise along the two at the end of the log of the candidate, never along the
+;;;     connections. Each counts once, and never the one that counts. A START has no directory twice.
+;;;     B's old and new connection are both counted, or the list names A twice. A and B seem to be three, or A seems to be two.
+;;;     A announces {A, B} and then stores {A}. It acknowledges W by itself. B and C know the list of three, elect B, and W is gone.
+;;;  9. A primary acknowledges the entries up to which settled-p has said yes. start is the length from before its promotion: nothing below it is
+;;;     acknowledged by itself, only everything from before at once.
+;;;     C has just been elected and has W from two epochs ago. It says yes for W because two have it, before they have taken its epoch.
+;;; 10. A copy and its three numbers are read in one moment, and replace data and numbers of the receiver in one step, on the disk too (point 1).
+;;;     The copy lacks W, but its length was read after W. B counts for W without having it.
+;;; 11. An id is drawn at random from 1 to 2^59 - 1, a new one for each new directory and for each START. Not a shard number, a port or a time.
+;;;     Two clusters have shard 0. A directory of the other one is started here, has the same epoch and length, and is counted as a copy.
+;;; 12. Nobody puts an older state of a directory back: no backup, no copied directory, no snapshot of a machine. It counts as a lost disk.
+;;;     B starts on yesterday's copy. It has answered for W since. A stops, B and C elect one of them, and W is gone.
+;;; And two that lose nothing but can stop the group:
+;;; 13. Until the next announcement a candidate asks the members of BOTH lists, and a primary sends its log, or a copy, to the members of both,
+;;;     and to a directory that an open announcement adds: it has to have the whole log before the change (ready in change-code).
+;;;     A removes B. C has answered and loses its disk before it knows. B gets nothing any more, so no majority of the old list has the whole
+;;;     log, and undo-p never says yes.
+;;; 14. After alone-p base in attach-code is the new epoch and start the length. The old entries keep their old epochs on the disk, so nobody can
+;;;     take them one by one: every new member gets a copy.
+;;;     With base -1 and start 0 an empty member that has promised the new epoch is told to take it at once. After that take-code refuses every
+;;;     old entry, for ever.
+;;; Only three things can be kept for later, because nothing makes them wrong: that a promise was given, that an answer was given, and that an entry
+;;; is permanent.
+
+(module db.replica_rule
+  (export epoch-limit fence-epoch next-epoch raise-epoch log-covers-p speaks-p start-code promise-p vote-p backed-p won-p lead-code
+          attach-code take-code counts-p settled-p store-p pair-p alone-p install-p give-p announce-code change-code undo-p)
+
+  ;; First epoch that nobody may use. Row versions have 20 bits for the epoch, and the rows of an old directory count one more.
+  (def epoch-limit () -> i64 1048575)
+
+  ;; Epoch that a replica with epoch e has after a request for epoch want: want when that is higher, else the next one. -1
+  ;; refuses a request that would use up the epochs at once, and every request at the end of the range. The same request twice uses two
+  ;; epochs.
+  (def fence-epoch ((e i64) (want i64)) -> i64
+    (cond ((or (fx< e 0) (fx> want (fx+ e 65536)) (fx>= want (epoch-limit)) (fx>= (fx+ e 1) (epoch-limit))) -1)
+          ((fx> want e) want)
+          (t (fx+ e 1))))
+
+  ;; Epoch for which a replica with epoch e stands, when the highest epoch in any answer so far is seen (-1 none): always above e, so nobody has
+  ;; promised it yet through this replica, not even this one. Above seen too if one step reaches that, else the largest step.
+  ;; -1 at the end of the range, also when only seen is there. The caller stores it before it asks.
+  (def next-epoch ((e i64) (seen i64)) -> i64 (fence-epoch e (if (fx>= seen (fx+ e 65536)) (fx+ e 65536) (fx+ seen 1))))
+
+  ;; Epoch that a replica with epoch e has after a candidate for epoch want has asked it to catch up, because want is too far away for a
+  ;; promise. It gets closer by one largest step, but never as far as want, and stays when it is close enough. So the request does nothing
+  ;; when it is repeated too often, and nobody gets a promise by it. -1 refuses an epoch outside of the range.
+  (def raise-epoch ((e i64) (want i64)) -> i64
+    (cond ((or (fx< e 0) (fx>= want (epoch-limit))) -1) ((fx> want (fx+ e 65536)) (fx+ e 65536)) (t e)))
+
+  ;; True when the log (h, n) has everything that a majority can have taken from the log (h2, n2): the later epoch wins, then
+  ;; the longer log.
+  (def log-covers-p ((h i64) (n i64) (h2 i64) (n2 i64)) -> bool (or (fx> h h2) (and (fx= h h2) (fx>= n n2))))
+
+  ;; True when a message of group grp for directory want is for this one: the directory id, which has stored the start of group mine. Or the
+  ;; other way round, when an answer comes back: grp and want are the own group and what the own list names, mine and id stand in the answer.
+  ;; A group or a directory without an id (0) never passes. Lists from before ids get them by an order of the operator.
+  (def speaks-p ((grp i64) (mine i64) (want i64) (id i64)) -> bool
+    (and (not (fx= grp 0)) (not (fx= want 0)) (fx= grp mine) (fx= want id)))
+
+  ;; What the replica (e, h, n) does with the start of a group: 2 store it and say yes, 1 only say yes, it has stored this very start
+  ;; (same: the same id of the group, alike: and the same list), 0 refuse. As long as it has promised and stored nothing, another start
+  ;; replaces the one that it has. Nothing is lost by that. But the group that it has left can count on it no more: it works as long
+  ;; as a majority of its list has stayed in it.
+  (def start-code ((e i64) (h i64) (n i64) (same bool) (alike bool)) -> i64
+    (cond (same (if alike 1 0)) ((and (fx= e 0) (fx< h 0) (fx= n 0)) 2) (t 0)))
+
+  ;; True when the replica (e, h, n) may promise epoch want to a candidate with the log (ch, cn). known: speaks-p for this question, asked now
+  ;; (point 3 above, here and in all functions below). It promises an epoch once, not while it leads itself, and only to a log that covers
+  ;; its own. A replica without a history has no data, or data from a time before histories. Every history began with all that was
+  ;; acknowledged in that time, so it covers both. Between two without a history the data has to be the same (same: equal digests). In a
+  ;; new group nobody has any.
+  (def promise-p ((known bool) (e i64) (h i64) (n i64) (led i64) (want i64) (ch i64) (cn i64) (same bool)) -> bool
+    (and known (not (fx= led e)) (fx>= e 0) (fx> want e) (fx= (fence-epoch e want) want)
+         (if (or (fx>= h 0) (fx>= ch 0)) (log-covers-p ch cn h n) (and (fx= cn n) (or (fx= n 0) same)))))
+
+  ;; True when a promise of epoch w to directory who counts for the candidate me, which has asked for epoch we. An answer that was meant for
+  ;; somebody else can come here late, and it can be for the same epoch.
+  (def vote-p ((known bool) (me i64) (who i64) (we i64) (w i64)) -> bool (and known (fx= who me) (fx= w we)))
+
+  ;; True when others, all of them members, are a majority of the group: with this replica when it is a member, else without it.
+  ;; db.protocol_guard/quorum-p always counts the replica that asks, so it can't be used here.
+  (def backed-p ((others i64) (member bool) (members i64)) -> bool
+    (let ((votes (if member (fx+ others 1) others))) (and (fx<= votes members) (fx> votes (fx- members votes)))))
+
+  ;; True when a candidate has won: by the list that holds at the end of its log (promises of that many other members, see vote-p), or by the
+  ;; one from before the last change (promises2, members2, member2; without a change it is the same). The second one counts
+  ;; only while the log has no open announcement (pending): after that the next change can have been made, and its list can
+  ;; differ from the one before by two members.
+  (def won-p ((promises i64) (members i64) (member bool) (pending bool) (promises2 i64) (members2 i64) (member2 bool)) -> bool
+    (or (and member (backed-p promises t members)) (and (not pending) member2 (backed-p promises2 t members2))))
+
+  ;; What a candidate becomes: 2 primary (it stores e as its history, and led is e from now on), 1 a primary that only reads (the last
+  ;; survivor of a pair, see pair-p; led stays), 0 nothing. It is (e, h, n) now and has asked for epoch we with the log (wh, wn). If it has
+  ;; promised another one or stored something since, it isn't the one for whom the others have voted. A primary that only reads answers reads,
+  ;; stores nothing and gives its data to nobody. It stops with its next promise, entry or group. Nobody leads an epoch that next-epoch can't
+  ;; give: below 1, or from epoch-limit on. pair: as pair-p says, but nil when the other one has answered. Then this one isn't the last, and the
+  ;; other one may know more.
+  (def lead-code ((e i64) (h i64) (n i64) (we i64) (wh i64) (wn i64) (won bool) (pair bool)) -> i64
+    (cond ((or (fx< e 1) (fx>= e (epoch-limit)) (not (and (fx= e we) (fx= h wh) (fx= n wn)))) 0) (won 2) ((and pair (fx>= h 0)) 1) (t 0)))
+
+  ;; How the primary of epoch e (led) attaches a member (fe, fh, fn). base and start are its own h and n from before the promotion, n is
+  ;; its number now. For a primary that has gone on alone base is e and start its length at that moment (point 14). 2: same log, send
+  ;; what follows fn. 1: the log it had before, send up to start and then "take epoch e". 0: another log, it has to take a snapshot.
+  ;; same: this member has shown equal data in its promise, for logs without a history. It comes from the answers of this candidacy,
+  ;; never from an earlier one. In a new group nobody has data.
+  (def attach-code ((led i64) (e i64) (base i64) (start i64) (n i64) (fe i64) (fh i64) (fn i64) (same bool)) -> i64
+    (cond ((or (not (fx= led e)) (not (fx= fe e))) 0)
+          ((fx= fh e) (if (fx<= fn n) 2 0))
+          ((and (fx= fh base) (if (fx>= base 0) (fx<= fn start) (and (fx= fn start) (or (fx= start 0) same)))) 1)
+          (t 0)))
+
+  ;; What the replica (e, h, n) does with frame (fe, seq, pe, op) of a primary, where pe is the epoch of the log at the entry: 1
+  ;; append the entry, 2 take epoch fe as its history (op 0, sent after the last entry of the old log), 3 nothing, it has done so
+  ;; already, 0 refuse. For op 0 pe is the history that the primary had before (base in attach-code).
+  (def take-code ((known bool) (e i64) (h i64) (n i64) (led i64) (fe i64) (seq i64) (pe i64) (op i64)) -> i64
+    (cond ((or (not known) (fx= led e) (not (fx= fe e))) 0)
+          ((not (fx= op 0)) (if (and (fx>= h 0) (fx= pe h) (fx= seq (fx+ n 1))) 1 0))
+          ((fx= h fe) (if (fx<= seq n) 3 0))
+          ((and (fx= pe h) (fx= seq n)) 2)
+          (t 0)))
+
+  ;; True when an answer "I have everything up to entry n" counts for the primary of epoch e. The follower sends the numbers fe and fh
+  ;; that it had at that moment with it, and it can come later. With another history its n entries can be others.
+  (def counts-p ((known bool) (e i64) (fe i64) (fh i64)) -> bool (and known (fx= fe e) (fx= fh e)))
+
+  ;; True when the first upto entries in the log of primary (led, e, h) are permanent: a majority of the members has them, counted by the
+  ;; followers that are members. start: its length from before the promotion. Before its history is its own epoch, and below start, entries that
+  ;; a majority holds can still be lost. A follower counts when an answer of it that counts (counts-p) reaches upto. For the whole log
+  ;; upto is n. The list is the one at upto (point 8). A follower asks in vain: only the primary knows what is permanent.
+  (def settled-p ((led i64) (e i64) (h i64) (start i64) (upto i64) (followers i64) (members i64) (member bool)) -> bool
+    (and (fx= led e) (fx= h e) (fx>= upto start) (backed-p followers member members)))
+
+  ;; True when primary (led, e, h) may store a request. opened: the epoch in which settled-p has said yes. moving: its log has a
+  ;; MIG_COMMIT that isn't known to be settled.
+  (def store-p ((led i64) (e i64) (h i64) (member bool) (opened i64) (moving bool)) -> bool
+    (and (fx= led e) (fx= h e) member (fx= opened e) (not moving)))
+
+  ;; True for a member of a group that was started with two replicas (launched) and never began a membership change (changes and pending
+  ;; from the durable list). Each acknowledged write is on both. A new directory that has got only the start and the beginning of the log
+  ;; sees the same numbers, but the list doesn't name it.
+  (def pair-p ((member bool) (launched i64) (changes i64) (pending bool)) -> bool
+    (and member (fx= launched 2) (fx= changes 0) (not pending)))
+
+  ;; True when an operator may let the survivor (e, h, n) of a pair go on alone, after the other one has lost its disk for good. It then
+  ;; stores all at once: a NEW id of the group with a first list of only itself, and the next epoch as e and h, and leads it. Its data stays. So
+  ;; the other directory is out for good, speaks-p refuses it. It can only be read still, for example to compare. other: that one has
+  ;; answered, so it isn't lost. Whether it is lost or only silent, the program can't see: the operator says it. If he is wrong, no
+  ;; acknowledged write is lost. If the other one goes on alone too, there are two groups, each with everything from before. An empty
+  ;; directory has nothing to go on with: it isn't the survivor, it has replaced it. At the end of the epochs there is no next one.
+  (def alone-p ((e i64) (h i64) (n i64) (pair bool) (other bool)) -> bool
+    (and pair (not other) (or (fx>= h 0) (fx> n 0)) (fx>= (fence-epoch e 0) 0)))
+
+  ;; True when the replica (e, h, n) may replace its log by a complete copy of the log (fh, fn) that a primary of epoch fe gave.
+  ;; Asked before the copy begins and again at its end, in the transaction that replaces the data: a copy takes long, and in that
+  ;; time the replica can promise a later epoch or get newer entries. A promise never goes back, and neither does a log. known:
+  ;; the copy was offered to this directory in the group that it is in now. An empty one that has taken its place must not take the offer.
+  (def install-p ((known bool) (e i64) (h i64) (n i64) (led i64) (fe i64) (fh i64) (fn i64)) -> bool
+    (and known (not (fx= led e)) (fx>= fe e) (fx>= fh 0) (log-covers-p fh fn h n)))
+
+  ;; True when primary (e, h, n) gives its data to a replica (fe, fh, fn). Never to one that has promised a later epoch or has a
+  ;; better log: it can hold what this primary has missed. A primary that only reads (h below e) gives nothing.
+  (def give-p ((e i64) (h i64) (n i64) (fe i64) (fh i64) (fn i64)) -> bool (and (fx= h e) (install-p t fe fh fn -1 e h n)))
+
+  ;; May the primary announce a change of the members? 1 yes, store the announcement, 0 not now, -1 never. settled: a majority of
+  ;; the group has the whole log (settled-p, so only a primary gets a yes). pending: an announcement in the log isn't made or withdrawn
+  ;; yet. add: the change adds a replica, else it removes one. listed: that replica is a member. self: it is the primary that is asked.
+  ;; Whether the primary is a member itself isn't asked here. One that a change has removed stops leading, that is up to the caller.
+  (def announce-code ((settled bool) (pending bool) (add bool) (listed bool) (self bool)) -> i64
+    (cond (pending 0) ((if add listed (or (not listed) self)) -1) (settled 1) (t 0)))
+
+  ;; What happens to a pending announcement: 2 store the change, 3 withdraw it by storing the present list again, 0 wait. settled: a
+  ;; majority of the present list has the whole log, the announcement included. ready: a majority of the list after the change has
+  ;; it too, and so has the replica to add. Else the group could stop with the next entry. quit: the caller gives up, because the
+  ;; time for the change is over or the operator has said so. Until then it asks again after each answer of a follower.
+  (def change-code ((settled bool) (ready bool) (quit bool)) -> i64 (cond ((not settled) 0) (quit 3) (ready 2) (t 0)))
+
+  ;; True when a primary may take the last change back, by storing the list from before it again: it knows that a majority of
+  ;; that list, or of the present one, has the whole log (settled), and nothing is announced. It doesn't matter whether the change was
+  ;; settled. It may store this list even if the present one doesn't name it.
+  (def undo-p ((settled bool) (pending bool)) -> bool (and settled (not pending))))

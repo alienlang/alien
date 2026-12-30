@@ -1,0 +1,412 @@
+;;; tests/db/distributed/alnr_disk_model_test.aln -- ALNR replica groups of three to six directories: lost disks, copies and members
+;;; Run with: build/alien --strict-types -O2 --lib-dir lib --file tests/db/distributed/alnr_disk_model_test.aln --run xa-cli-main
+;;; alnr_history_model_test.aln searches two and three replicas with everything that can happen to them. Some faults need more of them: a member
+;;; that has lost its disk forgets which epoch it has promised, and with five members that gives an epoch two primaries. Here a group
+;;; has up to six directories, fewer kinds of steps and shorter logs. Every decision is asked from db.replica_rule.
+;;; Two parts. The search goes through every order of the steps within small limits. The replays are the orders by which reviewers and
+;;; earlier searches lost a write under earlier forms of the rule: each one still loses it when the part of the rule is left out that was
+;;; added because of it, and is stopped by the whole rule at the step that is named.
+
+(import db.replica_rule :as rr)
+
+;; ---------------------------------------------------------------------------
+;; 1. A group
+;; ---------------------------------------------------------------------------
+
+;; Limits of a search: directories, highest epoch, writes, lost disks (0 or 1). Only the last replica, V, can lose its disk, be removed or
+;; be added. change: 0 none, 1 V can be removed, 2 and added again, 3 V is empty and no member at first and can be added. back: how often an
+;; announcement can be given up or a change taken back (0 or 1). gone: replica 1 is down from the beginning and stays so. rule: parts of
+;; the rule that are left out.
+(struct Cfg (m i64) (emax i64) (w i64) (disks i64) (change i64) (back i64) (gone bool) (rule i64))
+;; Leave out: a member is a directory. Whoever answers at the port of V is taken for it, and takes a copy that was offered to its forerunner.
+(def- ANY-DIRECTORY () -> i64 1)
+;; Leave out: a primary looks at what the receiver of a copy has promised and stored.
+(def- OPEN-GIVE () -> i64 2)
+;; Leave out: the receiver looks at that again at the end of the copy.
+(def- LATE-COPY () -> i64 4)
+;; Leave out: a replica becomes a member only when it has the whole log.
+(def- NOT-READY () -> i64 8)
+;; Leave out: an epoch is promised once, and only to a log that covers the own one.
+(def- ANY-PROMISE () -> i64 16)
+;; Leave out: the list from before the last change counts only until the next one is announced.
+(def- OLD-LIST-STAYS () -> i64 32)
+;; True when part f is left out.
+(def- off ((c Cfg) (f i64)) -> bool (not (fx= 0 (fxand (cfg-rule c) f))))
+
+;; A group: one number for each replica (see below), a copy on its way, the acknowledged log with its epoch, whether V has lost its disk,
+;; writes so far, and 4 for each change that was given up or taken back, epochs that had a primary (one bit each), and faults: 1 an acknowledged entry is lost, 2 two acknowledged logs, 4 an
+;; epoch had two primaries, 8 a member that never had data has a vote.
+(struct Grp (rs (list i64)) (cop i64) (ack i64) (ackep i64) (d i64) (w i64) (p i64) (bad i64))
+
+;; w bits of x from bit b, and x with v there.
+(def- get ((x i64) (b i64) (w i64)) -> i64 (fxand (fxshr x b) (fx- (fxshl 1 w) 1)))
+(def- fit ((x i64) (b i64) (w i64) (v i64)) -> i64 (fx+ x (fxshl (fx- v (get x b w)) b)))
+;; Fields of a replica: epoch, history (-1 none), role (0 follower, 1 candidate, 2 primary), promises that it has as a candidate from
+;; others than V and from V, the history before its promotion, whether a majority has its whole log, and the log, oldest entry lowest.
+(def- e-of ((x i64)) -> i64 (get x 0 2))
+(def- h-of ((x i64)) -> i64 (fx- (get x 2 2) 1))
+(def- role ((x i64)) -> i64 (get x 4 2))
+(def- votes ((x i64)) -> i64 (fx+ (get x 6 3) (get x 9 1)))
+;; The epoch that x leads, for the functions, -1 for none.
+(def- led-of ((x i64)) -> i64 (if (fx= (role x) 2) (e-of x) -1))
+(def- base ((x i64)) -> i64 (fx- (get x 10 2) 1))
+(def- safe ((x i64)) -> bool (fx= 1 (get x 12 1)))
+(def- log-of ((x i64)) -> i64 (fxshr x 13))
+;; A follower with epoch e, history h and log l, and x as a follower.
+(def- member-of ((e i64) (h i64) (l i64)) -> i64 (fx+ e (fx+ (fxshl (fx+ h 1) 2) (fxshl l 13))))
+(def- calm ((x i64)) -> i64 (member-of (e-of x) (h-of x) (log-of x)))
+
+;; An entry has 5 bits: 3 for its kind and 2 for the epoch it was stored in. Kinds: 1 write, 2 announces the list without V, 3 is that list,
+;; 4 and 5 the same for the list with the first directory of V, 6 and 7 with the one that V has after the loss.
+(def- size ((l i64)) -> i64 (if (fx= l 0) 0 (fx+ 1 (size (fxshr l 5)))))
+(def- entry ((l i64) (i i64)) -> i64 (fxand 31 (fxshr l (fx* 5 (fx- i 1)))))
+(def- first-of ((l i64) (n i64)) -> i64 (fxand l (fx- (fxshl 1 (fx* 5 n)) 1)))
+(def- begins ((x i64) (y i64)) -> bool (fx= x (first-of y (size x))))
+(def- append1 ((l i64) (kd i64) (e i64)) -> i64 (fx+ l (fxshl (fx+ kd (fx* 8 e)) (fx* 5 (size l)))))
+;; Directory of V that the last list in log l names (0 none), when k was named before, and the one that the list before names.
+(def- named ((l i64) (k i64)) -> i64
+  (if (fx= l 0) k (let ((kd (fxand l 7))) (named (fxshr l 5) (if (and (fx> kd 1) (fx= 1 (fxand kd 1))) (fx- (fxshr kd 1) 1) k)))))
+(def- named-before ((l i64) (k i64) (p i64)) -> i64
+  (if (fx= l 0) p (let ((kd (fxand l 7))) (if (and (fx> kd 1) (fx= 1 (fxand kd 1))) (named-before (fxshr l 5) (fx- (fxshr kd 1) 1) k) (named-before (fxshr l 5) k p)))))
+;; Kind of the announcement in l that isn't made or withdrawn, else 0.
+(def- pending ((l i64) (k i64)) -> i64
+  (if (fx= l 0) k (let ((kd (fxand l 7))) (pending (fxshr l 5) (cond ((fx= kd 1) k) ((fx= 0 (fxand kd 1)) kd) (t 0))))))
+;; Entries of l from before epoch e.
+(def- before ((l i64) (e i64)) -> i64 (if (or (fx= l 0) (fx>= (fxand (fxshr l 3) 3) e)) 0 (fx+ 1 (before (fxshr l 5) e))))
+
+;; What settled-p says to primary x about its whole log, for a number of followers and members, and whether the list names x.
+(def- settled ((x i64) (n i64) (m i64) (me bool)) -> bool
+  (rr/settled-p (led-of x) (e-of x) (h-of x) (before (log-of x) (e-of x)) (size (log-of x)) n m me))
+
+;; Replica i, g with replica i replaced, and V.
+(def- of ((g Grp) (i i64)) -> i64 (nth i (grp-rs g)))
+(def- put-at ((xs (list i64)) (i i64) (x i64)) -> (list i64) (if (fx= i 0) (cons x (cdr xs)) (cons (car xs) (put-at (cdr xs) (fx- i 1) x))))
+(def- with-rep ((g Grp) (i i64) (x i64)) -> Grp (grp-with-rs g (put-at (grp-rs g) i x)))
+(def- last-of ((c Cfg)) -> i64 (fx- (cfg-m c) 1))
+;; Directory of j that the list of x names, 0 none, and the list from before the last change. Only that of V can change. An empty directory
+;; at the port of V has got the start of the group just before it is asked for anything: here that is no step of its own.
+(def- lists ((c Cfg) (x i64) (j i64)) -> i64 (if (fx= j (last-of c)) (named (log-of x) (if (fx= (cfg-change c) 3) 0 1)) 1))
+(def- lists-before ((c Cfg) (x i64) (j i64)) -> i64 (let ((k (if (fx= (cfg-change c) 3) 0 1))) (if (fx= j (last-of c)) (named-before (log-of x) k k) 1)))
+;; True when replica j is the directory want of a list.
+(def- speaks ((c Cfg) (g Grp) (want i64) (j i64)) -> bool
+  (and (fx> want 0) (or (off c (ANY-DIRECTORY)) (rr/speaks-p 1 1 want (if (fx= j (last-of c)) (fx+ 1 (grp-d g)) 1)))))
+(def- known ((c Cfg) (g Grp) (i i64) (j i64)) -> bool (speaks c g (lists c (of g i) j) j))
+(def- known-before ((c Cfg) (g Grp) (i i64) (j i64)) -> bool (speaks c g (lists-before c (of g i) j) j))
+;; True when the list from before still counts for i: nothing is announced.
+(def- open-p ((c Cfg) (x i64)) -> bool (and (not (off c (OLD-LIST-STAYS))) (fx> (pending (log-of x) 0) 0)))
+;; True when j is known to i or is the directory that its open announcement adds.
+(def- joins ((c Cfg) (g Grp) (i i64) (j i64)) -> bool
+  (or (known c g i j) (and (not (open-p c (of g i))) (known-before c g i j)) (and (fx= j (last-of c)) (let ((k (pending (log-of (of g i)) 0))) (and (fx> k 2) (speaks c g (fx- (fxshr k 1) 1) j))))))
+(def- members ((c Cfg) (x i64)) -> i64 (if (fx= 0 (lists c x (last-of c))) (last-of c) (cfg-m c)))
+(def- members-before ((c Cfg) (x i64)) -> i64 (if (fx= 0 (lists-before c x (last-of c))) (last-of c) (cfg-m c)))
+
+;; True when j has the whole log of primary i and has said so in its epoch.
+(def- follows ((c Cfg) (g Grp) (i i64) (j i64)) -> bool
+  (let ((x (of g i)) (y (of g j)))
+    (and (not (fx= i j)) (not (and (cfg-gone c) (fx= j 1))) (rr/counts-p (joins c g i j) (e-of x) (e-of y) (h-of y)) (fx= (log-of y) (log-of x)))))
+;; Members that follow i, by its list and by the one before.
+(def- followers ((c Cfg) (g Grp) (i i64) (j i64)) -> i64
+  (if (fx= j (cfg-m c)) 0 (fx+ (if (and (follows c g i j) (known c g i j)) 1 0) (followers c g i (fx+ j 1)))))
+(def- followers-before ((c Cfg) (g Grp) (i i64) (j i64)) -> i64
+  (if (fx= j (cfg-m c)) 0 (fx+ (if (and (follows c g i j) (known-before c g i j)) 1 0) (followers-before c g i (fx+ j 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Steps
+;; ---------------------------------------------------------------------------
+
+;; Every primary that can count a majority now does so: its log is acknowledged. An answer that arrives later finds less.
+(def- count-all ((c Cfg) (g Grp) (i i64)) -> Grp
+  (if (fx= i (cfg-m c)) g
+    (let* ((x (of g i)) (l (log-of x)) (a (grp-ack g)))
+      (count-all c
+        (if (not (and (fx= (role x) 2) (not (safe x)) (settled x (followers c g i 0) (members c x) (known c g i i)))) g
+          (let ((g1 (with-rep g i (fit x 12 1 1))))
+            (cond ((begins a l) (grp-with-ackep (grp-with-ack g1 l) (if (fx> (e-of x) (grp-ackep g)) (e-of x) (grp-ackep g)))) ((begins l a) g1)
+                  (t (grp-with-bad g1 2)))))
+        (fx+ i 1)))))
+;; g with the faults that it shows.
+(def- judge ((c Cfg) (g Grp) (i i64)) -> Grp
+  (if (or (fx= i (cfg-m c)) (fx> (grp-bad g) 0)) g
+    (let* ((x (of g i)) (v (of g (last-of c))))
+      (judge c
+        (cond ((not (fx= (role x) 2)) g) ((and (fx> (e-of x) (grp-ackep g)) (not (begins (grp-ack g) (log-of x)))) (grp-with-bad g 1))
+              ((and (fx= (grp-d g) 0) (fx> (lists c x (last-of c)) 0) (fx< (h-of v) 0) (fx= (log-of v) 0)) (grp-with-bad g 8)) (t g))
+        (fx+ i 1)))))
+;; g after a step.
+(def- after ((c Cfg) (g Grp)) -> (list Grp) (list (judge c (count-all c g 0) 0)))
+;; g after primary i has stored an entry of kind kd. Logs have at most six.
+(def- add-entry ((c Cfg) (g Grp) (i i64) (kd i64)) -> (list Grp)
+  (let ((x (of g i))) (if (fx>= (size (log-of x)) 6) nil (after c (with-rep g i (fit (fx+ (get x 0 13) (fxshl (append1 (log-of x) kd (e-of x)) 13)) 12 1 0))))))
+
+;; Primary i brings follower j forward: by its old log up to the promotion and "take my epoch" at once, or by the next entry.
+(def- forward ((c Cfg) (g Grp) (i i64) (j i64)) -> (list Grp)
+  (let* ((x (of g i)) (y (of g j)) (e (e-of x)) (l (log-of x)) (n (size l)) (st (before l e)) (ny (size (log-of y)))
+         (how (rr/attach-code (led-of x) e (base x) st n (e-of y) (h-of y) ny nil)))
+    (cond ((and (fx= how 1) (fx= 2 (rr/take-code (joins c g i j) (e-of y) (h-of y) st (led-of y) e st (base x) 0))) (after c (with-rep g j (member-of e e (first-of l st)))))
+          ((not (and (fx= how 2) (fx< ny n))) nil)
+          (t (let ((en (entry l (fx+ ny 1))))
+               (if (not (fx= 1 (rr/take-code (joins c g i j) (e-of y) (h-of y) ny (led-of y) e (fx+ ny 1) (fxshr en 3) (fxand en 7)))) nil
+                 (after c (with-rep g j (member-of e e (first-of l (fx+ ny 1)))))))))))
+;; Primary i begins to send its data to j, which promises its epoch at that moment.
+(def- begin-copy ((c Cfg) (g Grp) (i i64) (j i64)) -> (list Grp)
+  (let* ((x (of g i)) (y (of g j)) (e (e-of x)) (h (h-of x)) (l (log-of x)) (n (size l)) (ny (size (log-of y))))
+    (if (and (fx= (grp-cop g) 0) (not (and (fx= (h-of y) h) (fx= (log-of y) l)))
+             (or (off c (OPEN-GIVE)) (and (rr/give-p e h n (e-of y) (h-of y) ny) (rr/install-p (joins c g i j) (e-of y) (h-of y) ny (led-of y) e h n))))
+      (after c (grp-with-cop (with-rep g j (fit (calm y) 0 2 (if (fx> (e-of y) e) (e-of y) e)))
+                 (fx+ 1 (fx+ (fxshl j 1) (fx+ (fxshl (if (fx= j (last-of c)) (grp-d g) 0) 4) (fx+ (fxshl e 5) (fx+ (fxshl (fx+ h 1) 7) (fxshl l 9))))))))
+      nil)))
+;; The copy is complete: it replaces the log of its receiver j.
+(def- end-copy ((c Cfg) (g Grp) (j i64)) -> (list Grp)
+  (let* ((k (grp-cop g)) (y (of g j)) (mine (or (off c (ANY-DIRECTORY)) (fx= (get k 4 1) (if (fx= j (last-of c)) (grp-d g) 0)))) (e (get k 5 2)) (h (fx- (get k 7 2) 1)) (l (fxshr k 9)))
+    (if (and (fx> k 0) (fx= j (get k 1 3)) (or (off c (LATE-COPY)) (rr/install-p mine (e-of y) (h-of y) (size (log-of y)) (led-of y) e h (size l))))
+      (after c (grp-with-cop (with-rep g j (member-of e h l)) 0)) nil)))
+
+;; Replica j promises the epoch of candidate i.
+(def- promised ((c Cfg) (g Grp) (i i64) (j i64)) -> (list Grp)
+  (let* ((x (of g i)) (y (of g j)) (lv (fx= j (last-of c))))
+    (if (or (off c (ANY-PROMISE)) (rr/promise-p (rr/vote-p (or (known c g i j) (known-before c g i j)) (fx+ i 1) (fx+ i 1) (e-of x) (e-of x)) (e-of y) (h-of y) (size (log-of y)) (led-of y) (e-of x) (h-of x) (size (log-of x)) nil))
+      (after c (with-rep (with-rep g j (fit (calm y) 0 2 (e-of x))) i (if lv (fit x 9 1 1) (fit x 6 3 (fx+ 1 (get x 6 3)))))) nil)))
+;; Candidate i becomes primary of its epoch when it has enough promises. That of V counts for a list that names the directory that it has now.
+(def- crown ((c Cfg) (g Grp) (i i64)) -> (list Grp)
+  (let* ((x (of g i)) (e (e-of x)) (h (h-of x)) (n (size (log-of x))) (v (last-of c)) (o (get x 6 3)) (vv (get x 9 1))
+         (won (rr/won-p (fx+ o (if (known c g i v) vv 0)) (members c x) (known c g i i) (open-p c x) (fx+ o (if (known-before c g i v) vv 0)) (members-before c x) (known-before c g i i))))
+    (if (not (fx= 2 (rr/lead-code e h n e h n won nil))) nil
+      (let ((g1 (with-rep g i (fit (fit (member-of e e (log-of x)) 4 2 2) 10 2 (fx+ 1 (h-of x))))))
+        (if (fx= 1 (get (grp-p g) e 1)) (list (grp-with-bad g1 4)) (after c (grp-with-p g1 (fit (grp-p g) e 1 1))))))))
+;; Kind of the entry that is the list with directory k of V, or the one without V for 0.
+(def- list-kind ((k i64)) -> i64 (fx+ 3 (fx* 2 k)))
+;; Primary i makes the announced change, or gives up (quit) and stores its present list again.
+(def- conclude ((c Cfg) (g Grp) (i i64) (quit bool)) -> (list Grp)
+  (let* ((x (of g i)) (k (pending (log-of x) 0)) (v (last-of c)) (to (fx- (fxshr k 1) 1)) (n (followers c g i 0)) (with-v (and (follows c g i v) (fx> k 2) (joins c g i v))))
+    (if (fx= k 0) nil
+      (let* ((others (fx- n (if (and (follows c g i v) (known c g i v)) 1 0)))
+             (ready (or (off c (NOT-READY)) (and (or (fx= to 0) with-v) (settled x (fx+ others (if with-v 1 0)) (if (fx= to 0) v (cfg-m c)) (or (not (fx= i v)) (fx> to 0))))))
+             (how (rr/change-code (safe x) ready quit)))
+        (cond ((fx= how 2) (add-entry c g i (fx+ k 1))) ((fx= how 3) (add-entry c g i (list-kind (lists c x v)))) (t nil))))))
+;; Primary i takes the last change back.
+(def- take-back ((c Cfg) (g Grp) (i i64)) -> (list Grp)
+  (let* ((x (of g i)) (v (last-of c)) (b (lists-before c x v)))
+    (if (or (fx= b (lists c x v)) (not (rr/undo-p (or (safe x) (settled x (followers-before c g i 0) (members-before c x) (known-before c g i i))) (open-p c x)))) nil
+      (add-entry c g i (list-kind b)))))
+
+;; Names of the steps.
+(def- LOSE () -> i64 0)
+(def- STOP () -> i64 1)
+(def- STAND () -> i64 2)
+(def- VOTE () -> i64 3)
+(def- LEAD () -> i64 4)
+(def- BRING () -> i64 5)
+(def- WRITE () -> i64 6)
+(def- REMOVE () -> i64 7)
+(def- ADD () -> i64 8)
+(def- FINISH () -> i64 9)
+(def- COPY () -> i64 10)
+(def- INSTALL () -> i64 11)
+(def- DROP () -> i64 12)
+(def- QUIT () -> i64 13)
+(def- UNDO () -> i64 14)
+;; Group after step op of replica i with j, nil when nothing comes of it. For STAND j is the epoch.
+(def- try-act ((c Cfg) (g Grp) (op i64) (i i64) (j i64)) -> (list Grp)
+  (let* ((x (of g i))
+         (v (last-of c))
+         (l (log-of x))
+         (primary (fx= (role x) 2))
+         (pair-op (or (fx= op (VOTE)) (fx= op (BRING)) (fx= op (COPY)))))
+    (cond
+      ((and (cfg-gone c) (or (fx= i 1) (and pair-op (fx= j 1)))) nil)
+      ((and pair-op (or (fx= i j) (not (if (fx= op (VOTE)) (or (known c g i j) (known-before c g i j)) (joins c g i j))))) nil)
+      ;; V loses its disk. An empty directory takes its place.
+      ((fx= op (LOSE)) (if (and (fx= i v) (fx< (grp-d g) (cfg-disks c))) (after c (grp-with-d (with-rep g v 0) 1)) nil))
+      ;; A primary starts again as a follower.
+      ((fx= op (STOP)) (if primary (after c (with-rep g i (calm x))) nil))
+      ;; A member stands for a later epoch.
+      ((fx= op (STAND)) (if (and (not primary) (or (known c g i i) (known-before c g i i)) (fx= j (rr/next-epoch (e-of x) (fx- j 1))) (fx<= j (cfg-emax c))) (after c (with-rep g i (fit (fit (calm x) 0 2 j) 4 2 1))) nil))
+      ((fx= op (VOTE)) (if (fx= (role x) 1) (promised c g i j) nil))
+      ((fx= op (LEAD)) (if (fx= (role x) 1) (crown c g i) nil))
+      ((fx= op (INSTALL)) (end-copy c g i))
+      ;; The copy breaks off.
+      ((fx= op (DROP)) (if (and (fx> (grp-cop g) 0) (fx= i (get (grp-cop g) 1 3))) (after c (grp-with-cop g 0)) nil))
+      ((not primary) nil)
+      ((fx= op (BRING)) (forward c g i j))
+      ((fx= op (COPY)) (begin-copy c g i j))
+      ;; It may store after a majority has followed it once: its whole log is on one, or it has stored something already.
+      ((fx= op (WRITE))
+       (if (and (fx< (fxand (grp-w g) 3) (cfg-w c)) (rr/store-p (led-of x) (e-of x) (h-of x) (known c g i i) (if (or (safe x) (fx< (before l (e-of x)) (size l))) (e-of x) -1) nil))
+         (add-entry c (grp-with-w g (fx+ 1 (grp-w g))) i 1) nil))
+      ((fx= op (REMOVE)) (if (and (or (fx= (cfg-change c) 1) (fx= (cfg-change c) 2)) (fx= 1 (rr/announce-code (safe x) (fx> (pending l 0) 0) nil (fx> (lists c x v) 0) (fx= i v)))) (add-entry c g i 2) nil))
+      ((fx= op (ADD)) (if (and (fx>= (cfg-change c) 2) (fx= 1 (rr/announce-code (safe x) (fx> (pending l 0) 0) t (fx> (lists c x v) 0) (fx= i v)))) (add-entry c g i (fx+ 4 (fx* 2 (grp-d g)))) nil))
+      ((fx= op (FINISH)) (conclude c g i nil))
+      ((fx>= (fxshr (grp-w g) 2) (cfg-back c)) nil)
+      (t (let ((g1 (grp-with-w g (fx+ 4 (grp-w g))))) (if (fx= op (UNDO)) (take-back c g1 i) (conclude c g1 i t)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Search and replay
+;; ---------------------------------------------------------------------------
+
+;; All members have history 0 and no entry, and replica r leads epoch 0. A replica that is to be added has nothing.
+(def- start ((c Cfg) (r i64)) -> Grp
+  (let ((g (make-grp (starts c 0) 0 0 0 0 0 1 0))) (count-all c (with-rep g r (fit (fit (of g r) 4 2 2) 10 2 1)) 0)))
+(def- starts ((c Cfg) (i i64)) -> (list i64)
+  (if (fx= i (cfg-m c)) nil (cons (if (and (fx= (cfg-change c) 3) (fx= i (last-of c))) 0 (member-of 0 0 0)) (starts c (fx+ i 1)))))
+
+;; Exact key of g. Replicas other than V differ only in what they are, so their order doesn't matter.
+(def- key ((c Cfg) (g Grp)) -> str
+  (let ((k (grp-cop g)))
+    (cat (bytes-u64 (of g (last-of c))) (glue (sorted (marked c g (grp-rs g) 0) nil) "")
+      (bytes-u64 (if (fx= k 0) 0 (if (fx= (get k 1 3) (last-of c)) k (fit k 1 3 0))))
+      (bytes-u64 (fx+ (grp-ack g) (fxshl (fx+ (grp-ackep g) (fx+ (fx* 4 (grp-d g)) (fx+ (fx* 8 (grp-w g)) (fx* 64 (grp-p g))))) 30))))))
+;; Replicas other than V, with a mark for the receiver of the copy and for the one that is gone.
+(def- marked ((c Cfg) (g Grp) (xs (list i64)) (i i64)) -> (list i64)
+  (if (fx= i (last-of c)) nil
+    (cons (fx+ (car xs) (fx+ (if (and (fx> (grp-cop g) 0) (fx= i (get (grp-cop g) 1 3))) (fxshl 1 44) 0) (if (and (cfg-gone c) (fx= i 1)) (fxshl 1 45) 0))) (marked c g (cdr xs) (fx+ i 1)))))
+(def- sorted ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) acc (sorted (cdr xs) (insert (car xs) acc))))
+(def- insert ((x i64) (xs (list i64))) -> (list i64) (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+(def- glue ((xs (list i64)) (acc str)) -> str (if (null xs) acc (glue (cdr xs) (cat acc (bytes-u64 (car xs))))))
+
+;; A step in one number, and all steps that a group of m can try.
+(def- act ((op i64) (i i64) (j i64)) -> i64 (fx+ (fx* 64 op) (fx+ (fx* 8 i) j)))
+(def- all-acts ((c Cfg) (op i64) (i i64) (j i64) (acc (list i64))) -> (list i64)
+  (cond ((fx> op (UNDO)) acc) ((fx= i (cfg-m c)) (all-acts c (fx+ op 1) 0 0 acc)) ((fx= j (cfg-m c)) (all-acts c op (fx+ i 1) 0 acc))
+        ((or (fx= j 0) (fx= op (STAND)) (fx= op (VOTE)) (fx= op (BRING)) (fx= op (COPY))) (all-acts c op i (fx+ j 1) (cons (act op i j) acc))) (t (all-acts c op i (fx+ j 1) acc))))
+(def- take-act ((c Cfg) (g Grp) (a i64)) -> (list Grp) (try-act c g (fxshr a 6) (get a 3 3) (get a 0 3)))
+
+;; A group and the steps to it, newest first. Result of a search: groups seen, the fault or 32 for the end that was looked for, and the steps.
+(type Node (pair Grp (list i64)))
+(struct Found (n i64) (bad i64) (path (list i64)))
+;; True when a primary with a majority leads all members that are not gone, V among them with the directory that it has now, or
+;; removed when that is all that the search allows. After a lost disk when it allows one.
+(def- whole ((c Cfg) (g Grp) (i i64)) -> bool
+  (and (fx< i (cfg-m c))
+    (or (let ((x (of g i)))
+          (and (fx= (role x) 2) (safe x) (fx= (grp-d g) (cfg-disks c)) (fx= 0 (pending (log-of x) 0)) (fx= (lists c x (last-of c)) (if (fx= (cfg-change c) 1) 0 (fx+ 1 (grp-d g))))
+               (fx= (fx+ 1 (followers c g i 0)) (fx- (members c x) (if (cfg-gone c) 1 0)))))
+        (whole c g (fx+ i 1)))))
+;; Try steps as on g, then go on with the rest of the level, then with the next level.
+(def- go ((c Cfg) (aim bool) (acts (list i64)) (as (list i64)) (g Grp) (path (list i64)) (level (list Node)) (next (list Node)) (seen (!map str bool)) (n i64)) -> Found
+  (cond ((not (null as))
+         (let ((r (take-act c g (car as))))
+           (if (null r) (go c aim acts (cdr as) g path level next seen n)
+             (let* ((h (car r)) (k (key c h)) (p1 (cons (car as) path)))
+               (cond ((fx> (grp-bad h) 0) (make-found n (grp-bad h) (reverse p1))) ((has seen k) (go c aim acts (cdr as) g path level next seen n))
+                     ((and aim (whole c h 0)) (make-found n 32 (reverse p1)))
+                     (t (go c aim acts (cdr as) g path level (cons (cons h p1) next) (put seen k t) (fx+ n 1))))))))
+        ((not (null level)) (go c aim acts acts (car (car level)) (cdr (car level)) (cdr level) next seen n))
+        ((null next) (make-found n 0 nil)) (t (go c aim acts nil g path next nil seen n))))
+
+;; Replay steps as on g. Returns the number of the first step that nothing comes of (0 none) and the fault at the end.
+(def- replay ((c Cfg) (g Grp) (as (list i64)) (k i64)) -> (list i64)
+  (cond ((fx> (grp-bad g) 0) (list 0 (grp-bad g))) ((null as) (list 0 0)) (t (let ((r (take-act c g (car as)))) (if (null r) (list k 0) (replay c (car r) (cdr as) (fx+ k 1)))))))
+
+;; Name of a fault, and steps in words.
+(def- fault-name ((f i64)) -> str
+  (cond ((fx= f 0) "nothing") ((fx= f 1) "an acknowledged entry is lost") ((fx= f 2) "two logs were acknowledged") ((fx= f 4) "an epoch has two primaries") ((fx= f 8) "a member without any data has a vote") (t "the group is whole")))
+(def- show ((as (list i64))) -> str
+  (if (null as) "" (cat " " (nth (fxshr (car as) 6) (list "LOSE" "STOP" "STAND" "VOTE" "LEAD" "BRING" "WRITE" "REMOVE" "ADD" "FINISH" "COPY" "INSTALL" "DROP" "QUIT" "UNDO")) (str (get (car as) 3 3)) (str (get (car as) 0 3)) (show (cdr as)))))
+
+;; Search from a group that replica 0 leads. want: the fault that has to be found, 0 none, 32 the group is whole. Returns 0 when it is so.
+(def- run ((what str) (c Cfg) (want i64)) -> i64 !io
+  (let* ((acts (all-acts c 0 0 0 nil)) (f (go c (fx= want 32) acts nil (start c 0) nil (list (cons (start c 0) nil)) nil (map) 1)) (ok (fx= want (found-bad f))))
+    (print (cat (if ok "ok    " "FAIL  ") what ": " (fault-name (found-bad f)) " in " (str (found-n f)) " groups (" (str (cfg-m c)) " directories, epochs to " (str (cfg-emax c)) ", " (str (cfg-w c)) " writes, " (str (cfg-disks c)) " lost disks)"
+             (if ok "" (show (found-path f)))))
+    (if ok 0 1)))
+;; Replay as from a group that replica r leads. Without the parts of c's rule it ends in fault bad, with the whole rule it stops at step
+;; stop. stop 0: the whole rule goes through without a fault.
+(def- order ((what str) (c Cfg) (r i64) (as (list i64)) (bad i64) (stop i64)) -> i64 !io
+  (let* ((c1 (cfg-with-rule c 0)) (a (if (fx= bad 0) (list 0 0) (replay c (start c r) as 1))) (b (replay c1 (start c1 r) as 1)) (ok (and (equal a (list 0 bad)) (equal b (list stop 0)))))
+    (print (cat (if ok "ok    " "FAIL  ") "order: " what (if ok "" (cat ": got " (format-sexp a) " and " (format-sexp b) ", want " (format-sexp (list 0 bad)) " and " (format-sexp (list stop 0))))))
+    (if ok 0 1)))
+;; Sum of xs.
+(def- total ((xs (list i64)) (n i64)) -> i64 (if (null xs) n (total (cdr xs) (fx+ n (car xs)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. The suite
+;; ---------------------------------------------------------------------------
+
+;; Orders that lost an acknowledged write, and what the whole rule does with them. make-cfg: directories, highest epoch, writes, lost
+;; disks, change, back, gone, parts that are left out.
+(def- orders () -> i64 !io
+  (let ((copies (fx+ (OPEN-GIVE) (LATE-COPY))))
+    (total (list
+     (order "an old primary gives its data to two of four that hold a later write" (make-cfg 4 1 2 0 0 0 nil copies) 0
+       (list (act (STAND) 1 1) (act (VOTE) 1 2) (act (VOTE) 1 3) (act (LEAD) 1 0) (act (BRING) 1 2) (act (BRING) 1 3) (act (WRITE) 1 0) (act (BRING) 1 2) (act (BRING) 1 3)
+             (act (COPY) 0 2) (act (INSTALL) 2 0) (act (COPY) 0 3) (act (INSTALL) 3 0) (act (WRITE) 0 0) (act (BRING) 0 2) (act (BRING) 0 3)) 2 10)
+     (order "a replica promises an epoch while an older copy arrives" (make-cfg 3 1 1 0 0 0 nil (LATE-COPY)) 0
+       (list (act (WRITE) 0 0) (act (COPY) 0 1) (act (STAND) 2 1) (act (VOTE) 2 1) (act (INSTALL) 1 0) (act (LEAD) 2 0)) 1 5)
+     (order "a replica gets newer entries while a copy of the same epoch arrives" (make-cfg 3 1 2 0 0 0 nil (LATE-COPY)) 0
+       (list (act (WRITE) 0 0) (act (COPY) 0 1) (act (BRING) 0 1) (act (BRING) 0 2) (act (WRITE) 0 0) (act (BRING) 0 1) (act (INSTALL) 1 0) (act (STAND) 2 1) (act (VOTE) 2 1) (act (LEAD) 2 0)) 1 7)
+     (order "a removed old primary gives its data" (make-cfg 3 1 2 0 1 0 nil copies) 2
+       (list (act (STAND) 0 1) (act (VOTE) 0 1) (act (LEAD) 0 0) (act (BRING) 0 1) (act (REMOVE) 0 0) (act (BRING) 0 1) (act (FINISH) 0 0) (act (BRING) 0 1) (act (WRITE) 0 0) (act (BRING) 0 1)
+             (act (STOP) 0 0) (act (COPY) 2 0) (act (INSTALL) 0 0) (act (COPY) 2 1) (act (INSTALL) 1 0) (act (WRITE) 2 0) (act (BRING) 2 0)) 2 12)
+     (order "a disk is lost while a copy arrives, after a promise" (make-cfg 3 1 1 1 0 0 nil (ANY-DIRECTORY)) 0
+       (list (act (WRITE) 0 0) (act (COPY) 0 2) (act (STAND) 1 1) (act (VOTE) 1 2) (act (LOSE) 2 0) (act (INSTALL) 2 0) (act (LEAD) 1 0)) 1 6)
+     (order "one of five forgets its promise with its disk" (make-cfg 5 1 1 1 0 0 nil (ANY-DIRECTORY)) 0
+       (list (act (WRITE) 0 0) (act (STAND) 1 1) (act (VOTE) 1 4) (act (LOSE) 4 0) (act (COPY) 0 4) (act (INSTALL) 4 0) (act (BRING) 0 2) (act (VOTE) 1 3) (act (LEAD) 1 0)) 1 5)
+     (order "one replica adds a second that never answers" (make-cfg 2 1 0 0 3 0 nil (NOT-READY)) 0 (list (act (ADD) 0 0) (act (FINISH) 0 0)) 8 2)
+     (order "two replicas add a third that never answers" (make-cfg 3 1 0 0 3 0 nil (NOT-READY)) 0 (list (act (ADD) 0 0) (act (BRING) 0 1) (act (FINISH) 0 0)) 8 3)
+     ;; The added one gets the list and loses its disk, or never gets the list. The change is taken back, and the old group goes on.
+     (order "one replica adds a second, which is lost before it has the list" (make-cfg 2 1 1 1 3 1 nil 0) 0
+       (list (act (ADD) 0 0) (act (COPY) 0 1) (act (INSTALL) 1 0) (act (FINISH) 0 0) (act (LOSE) 1 0) (act (STOP) 0 0) (act (STAND) 0 1) (act (LEAD) 0 0) (act (UNDO) 0 0) (act (WRITE) 0 0)) 0 0)
+     (order "three replicas add a fourth and lose it and one more" (make-cfg 4 1 1 1 3 1 t 0) 0
+       (list (act (ADD) 0 0) (act (BRING) 0 2) (act (COPY) 0 3) (act (INSTALL) 3 0) (act (FINISH) 0 0) (act (LOSE) 3 0) (act (BRING) 0 2) (act (UNDO) 0 0) (act (BRING) 0 2) (act (WRITE) 0 0) (act (BRING) 0 2)) 0 0)
+     (order "a removal waits for the majority after it and is given up" (make-cfg 3 1 1 0 1 1 t 0) 0
+       (list (act (REMOVE) 0 0) (act (BRING) 0 2) (act (QUIT) 0 0) (act (BRING) 0 2) (act (WRITE) 0 0) (act (BRING) 0 2)) 0 0)
+     ;; V has missed everything since the last epoch, and is removed. Replica 1 answers and is never heard of again. V is one of the list from before:
+     ;; it needs a copy, and then the change can be taken back.
+     (order "a removed member gets a copy so that the change can be taken back" (make-cfg 3 1 1 0 1 1 nil 0) 0
+       (list (act (STOP) 0 0) (act (STAND) 0 1) (act (VOTE) 0 1) (act (LEAD) 0 0) (act (BRING) 0 1) (act (REMOVE) 0 0) (act (BRING) 0 1) (act (FINISH) 0 0) (act (COPY) 0 2) (act (INSTALL) 2 0)
+             (act (UNDO) 0 0) (act (BRING) 0 2) (act (WRITE) 0 0) (act (BRING) 0 2)) 0 0)
+     (order "a removal is not made while a member of the list after it is down" (make-cfg 3 1 1 0 1 0 t 0) 0 (list (act (REMOVE) 0 0) (act (BRING) 0 2) (act (FINISH) 0 0)) 0 3)
+     ;; The announcement of a removal is on two of five when the primary changes. The next primary finishes it and adds the new directory.
+     (order "the next primary finishes a removal" (make-cfg 5 1 0 1 2 0 nil 0) 0
+       (list (act (LOSE) 4 0) (act (REMOVE) 0 0) (act (BRING) 0 1) (act (STAND) 1 1) (act (VOTE) 1 2) (act (VOTE) 1 3) (act (LEAD) 1 0) (act (BRING) 1 2) (act (BRING) 1 3) (act (FINISH) 1 0)
+             (act (BRING) 1 2) (act (BRING) 1 3) (act (ADD) 1 0) (act (BRING) 1 2) (act (BRING) 1 3) (act (COPY) 1 4) (act (INSTALL) 4 0) (act (FINISH) 1 0) (act (BRING) 1 4) (act (BRING) 1 2)) 0 0)
+     ;; The next primary doesn't have it: then the list still names the lost directory, and the new one gets nothing.
+     (order "the next primary doesn't know of a removal" (make-cfg 5 1 0 1 2 0 nil 0) 0
+       (list (act (LOSE) 4 0) (act (REMOVE) 0 0) (act (STAND) 1 1) (act (VOTE) 1 2) (act (VOTE) 1 3) (act (LEAD) 1 0) (act (BRING) 1 2) (act (BRING) 1 3) (act (COPY) 1 4)) 0 9)
+     ;; The new directory got data because of an announcement that the next primary doesn't have. It has no vote.
+     (order "an announced replica has data but no vote" (make-cfg 4 2 1 1 2 0 nil 0) 0
+       (list (act (LOSE) 3 0) (act (REMOVE) 0 0) (act (BRING) 0 1) (act (BRING) 0 2) (act (FINISH) 0 0) (act (BRING) 0 1) (act (BRING) 0 2) (act (ADD) 0 0) (act (COPY) 0 3) (act (INSTALL) 3 0)
+             (act (STAND) 1 1) (act (VOTE) 1 2) (act (LEAD) 1 0) (act (BRING) 1 2) (act (WRITE) 1 0) (act (BRING) 1 2) (act (STAND) 2 2) (act (VOTE) 2 3)) 0 18)
+     (order "an announced replica can't stand" (make-cfg 4 2 1 1 2 0 nil 0) 0
+       (list (act (LOSE) 3 0) (act (REMOVE) 0 0) (act (BRING) 0 1) (act (BRING) 0 2) (act (FINISH) 0 0) (act (BRING) 0 1) (act (BRING) 0 2) (act (ADD) 0 0) (act (COPY) 0 3) (act (INSTALL) 3 0) (act (STAND) 3 2)) 0 11)) 0)))
+
+;; Searches of every test run. make-cfg as above.
+(def- quick () -> i64 !io
+  (total (list
+   (orders)
+   (run "one of three loses its disk, is removed and added again" (make-cfg 3 1 1 1 2 0 nil 0) 0)
+   (run "one of four loses its disk, is removed and added again" (make-cfg 4 1 0 1 2 0 nil 0) 0)
+   (run "one of five loses its disk" (make-cfg 5 1 1 1 0 0 nil 0) 0)
+   (run "one of five loses its disk and is removed" (make-cfg 5 1 0 1 1 0 nil 0) 0)
+   (run "three replicas add a fourth" (make-cfg 4 1 0 0 3 0 nil 0) 0)
+   (run "three replicas add a fourth and may take that back" (make-cfg 4 1 0 0 3 1 nil 0) 0)
+   (run "one of three is removed, which may be taken back" (make-cfg 3 1 1 0 1 1 nil 0) 0)
+   (run "four replicas, two failovers" (make-cfg 4 2 1 0 0 0 nil 0) 0)
+   (run "after a lost disk" (make-cfg 3 0 0 1 2 0 nil 0) 32)
+   (run "after a lost disk, while another member is down for good" (make-cfg 5 0 0 1 2 0 t 0) 32)
+   (run "after an addition and a failover" (make-cfg 4 1 0 0 3 0 nil 0) 32)
+   (run "without the directory in the list" (make-cfg 3 1 1 1 0 0 nil (ANY-DIRECTORY)) 1)
+   (run "without the directory in the list" (make-cfg 5 1 1 1 0 0 nil (ANY-DIRECTORY)) 1)
+   (run "without a look at the receiver of a copy" (make-cfg 4 1 2 0 0 0 nil (fx+ (OPEN-GIVE) (LATE-COPY))) 1)
+   (run "without a look at the end of a copy" (make-cfg 4 1 1 0 0 0 nil (LATE-COPY)) 1)
+   (run "without the whole log at a new member" (make-cfg 3 1 0 0 3 0 nil (NOT-READY)) 8)
+   (run "without conditions for a promise" (make-cfg 4 1 1 0 0 0 nil (ANY-PROMISE)) 1)) 0))
+;; Larger limits (argument "deep"; minutes and several GB).
+(def- deep () -> i64 !io
+  (total (list
+   (run "one of four loses its disk, is removed and added again" (make-cfg 4 1 1 1 2 0 nil 0) 0)
+   (run "one of five loses its disk, is removed and added again" (make-cfg 5 1 0 1 2 0 nil 0) 0)
+   (run "one of six loses its disk and is removed" (make-cfg 6 1 0 1 1 0 nil 0) 0)
+   (run "one of three loses its disk, is removed and added again" (make-cfg 3 2 1 1 2 0 nil 0) 0)
+   (run "one of five loses its disk, two failovers" (make-cfg 5 2 1 1 0 0 nil 0) 0)
+   (run "three replicas add a fourth" (make-cfg 4 1 1 0 3 0 nil 0) 0)
+   (run "three replicas add a fourth, which may be lost, and may take that back" (make-cfg 4 1 1 1 3 1 nil 0) 0)
+   (run "one of three loses its disk, is removed and added again, one change may be taken back" (make-cfg 3 1 1 1 2 1 nil 0) 0)
+   (run "five replicas, two writes" (make-cfg 5 1 2 0 0 0 nil 0) 0)) 0))
+
+;; Run the quick searches, or the large ones for the argument "deep". Arguments need a program built with --out-elf.
+(def main () -> i64 !io
+  (let* ((args (cli-args)) (bad (if (and args (equal (car args) "deep")) (deep) (quick))))
+    (if (fx= bad 0) (progn (print "PASS alnr_disk_model_test") 0) (error (cat (str bad) " searches or replays ended otherwise than expected")))))
+;; Entry point that tests/db/run_all_db_tests.aln builds with -O2.
+(def xa-cli-main () -> i64 !io (main))
