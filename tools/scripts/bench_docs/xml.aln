@@ -220,14 +220,13 @@
                  (scan-xml-text txt nxt n nxt (cons dec acc2))))))
           (t (scan-xml-text txt (fx+ i 1) n seg acc))))))
 
-  ;; Scans quoted XML attribute text using SIMD quote jump when free of '&' and '<', falling back to entity decoding.
-  (def- scan-xml-attr-val-fast (txt i n q next-amp)
+  ;; Scans quoted XML attribute text using SIMD quote jump and cached '<'/'&' offsets, falling back to entity decoding.
+  (def- scan-xml-attr-val-fast (txt i n q next-amp next-lt)
     (let ((qend (bytes-find-byte txt i q)))
       (if (fx< qend 0)
         (cons 'err "unterminated XML attribute value")
-        (let* ((lt (bytes-find-byte txt i 60))
-               (amp1 (if (or (fx< next-amp 0) (fx>= next-amp i)) next-amp (bytes-find-byte txt i 38))))
-          (if (and (or (fx< lt 0) (fx>= lt qend))
+        (let ((amp1 (if (or (fx< next-amp 0) (fx>= next-amp i)) next-amp (bytes-find-byte txt i 38))))
+          (if (and (or (fx< next-lt 0) (fx>= next-lt qend))
                    (or (fx< amp1 0) (fx>= amp1 qend)))
             (cons 'ok (vec (sub txt i qend) (fx+ qend 1) amp1))
             (let ((vr (scan-xml-attr-val txt i n q i nil)))
@@ -254,8 +253,8 @@
                    (rb2 (if (or (fx< rb1 0) (fx>= rb1 nxt)) rb1 (bytes-find-byte txt nxt 93))))
               (cons 'ok (vec (car (cdr tr)) nxt amp2 rb2))))))))
 
-  ;; Parses zero or more XML attributes up to '>' or '/>', tracking colon presence and cached '&' offset.
-  (def- parse-xml-attrs-loop (txt i n need-ws attrs has-colon next-amp)
+  ;; Parses zero or more XML attributes up to '>' or '/>', tracking colon presence and cached '&'/'<' offsets.
+  (def- parse-xml-attrs-loop (txt i n need-ws attrs has-colon next-amp next-lt)
     (let* ((p0 (bytes-skip-ws txt i))
            (p (if (fx> p0 n) n p0))
            (had-ws (fx> p i)))
@@ -284,7 +283,7 @@
                      (p2 (if (fx> p20 n) n p20)))
                 (if (or (fx>= p2 n) (and (not (fx= (byte txt p2) 34)) (not (fx= (byte txt p2) 39))))
                   (cons 'err (cat "expected quoted value for XML attribute '" aname "' at offset " (str p2)))
-                  (let ((vr (scan-xml-attr-val-fast txt (fx+ p2 1) n (byte txt p2) next-amp)))
+                  (let ((vr (scan-xml-attr-val-fast txt (fx+ p2 1) n (byte txt p2) next-amp next-lt)))
                     (if (not (eq (car vr) 'ok))
                       vr
                       (let* ((vv (cdr vr))
@@ -292,7 +291,7 @@
                              (nxt (at vv 1))
                              (amp2 (at vv 2))
                              (hc2 (or has-colon (fx>= (bytes-find-byte aname 0 58) 0))))
-                        (parse-xml-attrs-loop txt nxt n t (put attrs aname aval) hc2 amp2)))))))))))))
+                        (parse-xml-attrs-loop txt nxt n t (put attrs aname aval) hc2 amp2 next-lt)))))))))))))
 
   ;; Parses and validates an XML processing instruction starting at i, returning (ok . next-i) or (err . msg).
   (def- parse-xml-pi-step (txt i n)
@@ -363,7 +362,8 @@
                 (tname (sub txt tstart tend)))
            (if (not (xml-qname-valid-p tname))
              (cons 'err (cat "invalid XML tag QName <" tname ">"))
-             (let ((ar (parse-xml-attrs-loop txt tend n t (map) nil next-amp)))
+             (let ((ar (parse-xml-attrs-loop txt tend n t (map) nil next-amp
+                         (if (fx< tend n) (bytes-find-byte txt tend 60) -1))))
                (if (not (eq (car ar) 'ok))
                  ar
                  (let* ((av (cdr ar))
@@ -622,54 +622,57 @@
                                 (f64->str vw) "," (f64->str vh) ")")))
                (t (validate-svg-rects (cdr rects) name vx vy vw vh)))))))))
 
-  ;; Decodes one XML/HTML entity at '&' offset i in txt[0..n), returning (decoded . next-i) or nil.
-  (def- svg-decode-entity-at (txt i n)
-    (let ((semi (bytes-find-byte txt (fx+ i 1) 59)))
-      (if (fx<= semi (fx+ i 1))
-        nil
-        (let* ((b0 (fx+ i 1))
-               (blen (fx- semi b0))
-               (nxt (fx+ semi 1)))
-          (cond
-            ((and (fx>= blen 2) (fx= (byte txt b0) 35))
-             (let* ((c1 (byte txt (fx+ b0 1)))
-                    (is-hex (or (fx= c1 120) (fx= c1 88)))
-                    (cp (if is-hex
-                          (if (fx>= blen 3) (parse-hex-cp-loop txt (fx+ b0 2) semi 0) -1)
-                          (parse-dec-cp-loop txt (fx+ b0 1) semi 0))))
-               (if (and (fx>= cp 0) (xml-valid-cp-p cp))
-                 (cons (encode-utf8-cp cp) nxt)
-                 nil)))
-            ((fx<= blen 5)
-             (let ((lbody (ascii-lower-str (sub txt b0 semi))))
-               (cond
-                 ((equal lbody "mdash") (cons (u-mdash) nxt))
-                 ((equal lbody "amp") (cons "&" nxt))
-                 ((equal lbody "lt") (cons "<" nxt))
-                 ((equal lbody "gt") (cons ">" nxt))
-                 ((equal lbody "quot") (cons "\"" nxt))
-                 ((equal lbody "apos") (cons "'" nxt))
-                 (t nil))))
-            (t nil))))))
+  ;; Decodes one XML/HTML entity at '&' offset i using cached next ';' offset semi, returning (decoded . next-i) or nil.
+  (def- svg-decode-entity-at (txt i semi)
+    (if (fx<= semi (fx+ i 1))
+      nil
+      (let* ((b0 (fx+ i 1))
+             (blen (fx- semi b0))
+             (nxt (fx+ semi 1)))
+        (cond
+          ((and (fx>= blen 2) (fx= (byte txt b0) 35))
+           (let* ((c1 (byte txt (fx+ b0 1)))
+                  (is-hex (or (fx= c1 120) (fx= c1 88)))
+                  (cp (if is-hex
+                        (if (fx>= blen 3) (parse-hex-cp-loop txt (fx+ b0 2) semi 0) -1)
+                        (parse-dec-cp-loop txt (fx+ b0 1) semi 0))))
+             (if (and (fx>= cp 0) (xml-valid-cp-p cp))
+               (cons (encode-utf8-cp cp) nxt)
+               nil)))
+          ((fx<= blen 5)
+           (let ((lbody (ascii-lower-str (sub txt b0 semi))))
+             (cond
+               ((equal lbody "mdash") (cons (u-mdash) nxt))
+               ((equal lbody "amp") (cons "&" nxt))
+               ((equal lbody "lt") (cons "<" nxt))
+               ((equal lbody "gt") (cons ">" nxt))
+               ((equal lbody "quot") (cons "\"" nxt))
+               ((equal lbody "apos") (cons "'" nxt))
+               (t nil))))
+          (t nil)))))
 
-  ;; Decodes numeric and standard entities across raw SVG text via SIMD '&' jumping.
-  (def- svg-decode-all-entities-loop (txt i n seg acc)
+  ;; Decodes numeric and standard entities across raw SVG text via SIMD '&' jumping and cached ';' offset.
+  (def- svg-decode-all-entities-loop (txt i n seg next-semi acc)
     (let ((amp (if (fx< i n) (bytes-find-byte txt i 38) -1)))
       (if (fx< amp 0)
         (if (fx= seg 0)
           txt
           (bytes-concat (reverse (if (fx< seg n) (cons (sub txt seg n) acc) acc))))
-        (let ((dec (svg-decode-entity-at txt amp n)))
+        (let* ((semi (cond
+                       ((or (fx< next-semi 0) (fx> next-semi amp)) next-semi)
+                       ((fx< (fx+ amp 1) n) (bytes-find-byte txt (fx+ amp 1) 59))
+                       (t -1)))
+               (dec (svg-decode-entity-at txt amp semi)))
           (if (null dec)
-            (svg-decode-all-entities-loop txt (fx+ amp 1) n seg acc)
+            (svg-decode-all-entities-loop txt (fx+ amp 1) n seg semi acc)
             (let ((acc2 (if (fx> amp seg) (cons (sub txt seg amp) acc) acc)))
-              (svg-decode-all-entities-loop txt (cdr dec) n (cdr dec) (cons (car dec) acc2))))))))
+              (svg-decode-all-entities-loop txt (cdr dec) n (cdr dec) semi (cons (car dec) acc2))))))))
 
   ;; Returns SVG text with all numeric entities and &mdash;/XML entities decoded across elements and attributes.
   (def- svg-decode-all-entities (svg-text)
     (if (fx< (bytes-find-byte svg-text 0 38) 0)
       svg-text
-      (svg-decode-all-entities-loop svg-text 0 (len svg-text) 0 nil)))
+      (svg-decode-all-entities-loop svg-text 0 (len svg-text) 0 0 nil)))
 
   ;; Tests whether any decoded <text> element contains needle.
   (def- texts-contain-p (texts needle)

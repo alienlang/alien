@@ -952,6 +952,10 @@
       (r13-write! sdir
         ("chk.aln"
          "(import bench_docs.xml :as bxml)"
+         "(import str :as s)"
+         "(def- build-attrs ((i i64) (n i64) (acc (list str))) -> str"
+         "  (if (fx>= i n) (string-join (reverse acc) \" \")"
+         "    (build-attrs (fx+ i 1) n (cons (cat \"a\" (str i) \"=\\\"v\\\"\") acc))))"
          "(def- mk-svg ((body str)) -> str"
          "  (cat \"<svg xmlns=\\\"http://www.w3.org/2000/svg\\\" viewBox=\\\"0 0 600 40\\\" width=\\\"600\\\" height=\\\"40\\\">\""
          "       \"<text x=\\\"5\\\" y=\\\"20\\\">\" body \"</text></svg>\"))"
@@ -960,7 +964,7 @@
          "       inner \"</svg>\"))"
          "(def- err-has ((r (pair sym any)) (sub str)) -> bool"
          "  (and (eq (car r) 'err) (fx>= (string-find (cdr r) sub 0) 0)))"
-         "(def main () -> str"
+         "(def main () -> str !io"
          "  (let* ((em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))"
          "         (ok0 (bxml/validate-svg (mk-svg \"Clean\") \"ok.svg\"))"
          (cat "         (ok1 (bxml/validate-svg (mk-svg \"(route "
@@ -982,7 +986,19 @@
          (cat "         (e9 (bxml/validate-svg (mk-svg \"" tl "\") \"ip2.svg\"))")
          (cat "         (e10 (bxml/validate-svg (mk-svg \"" tn "example\") \"ip3.svg\"))")
          (cat "         (e11 (bxml/validate-svg (mk-svg \"" (r13-p-home "jdoe/work/alien") "\") \"h1a.svg\"))")
-         (cat "         (e12 (bxml/validate-svg (mk-svg \"" (r13-p-home "alice_real/secret/x") "\") \"h1b.svg\")))")
+         (cat "         (e12 (bxml/validate-svg (mk-svg \"" (r13-p-home "alice_real/secret/x") "\") \"h1b.svg\"))")
+         "         (e13 (bxml/validate-svg (mk-raw \"<!-- &&&&& &#8212; -->\") \"semi1.svg\"))"
+         "         (e14 (bxml/validate-svg (mk-raw \"<!-- &&&&& &#0000000000008212; -->\") \"semi2.svg\"))"
+         "         (e15 (bxml/validate-svg (mk-raw \"<g a0=\\\"v\\\" a1=\\\"v<x\\\"/>\") \"ltattr.svg\"))"
+         "         (attr-svg (mk-raw (cat \"<g \" (build-attrs 0 12000 nil) \">\" (s/repeat \"z\" 4000000) \"</g>\")))"
+         "         (amp-svg (mk-raw (cat \"<!-- \" (s/repeat \"&\" 800000) \" -->\")))"
+         "         (t0 (sys-time-ns))"
+         "         (pa (bxml/validate-svg attr-svg \"attr.svg\"))"
+         "         (t1 (sys-time-ns))"
+         "         (pb (bxml/validate-svg amp-svg \"amp.svg\"))"
+         "         (t2 (sys-time-ns))"
+         "         (dt-attr (fx/ (fx- t1 t0) 1000000))"
+         "         (dt-amp (fx/ (fx- t2 t1) 1000000)))"
          "    (if (and (eq (car ok0) 'ok) (eq (car ok1) 'ok) (eq (car ok2) 'ok)"
          "             (eq (car ok3) 'ok) (eq (car ok4) 'ok)"
          "             (err-has e1 \"em-dash\") (err-has e2 \"em-dash\") (err-has e3 \"em-dash\")"
@@ -990,9 +1006,15 @@
          (cat "             (err-has e7 \"'" tc "'\") (err-has e8 \"'" ti "'\")")
          (cat "             (err-has e9 \"'" tl "'\") (err-has e10 \"'" tn "'\")")
          (cat "             (err-has e11 \"'" (r13-p-home "") "'\")"
-              " (err-has e12 \"'" (r13-p-home "") "'\"))")
+              " (err-has e12 \"'" (r13-p-home "") "'\")")
+         "             (err-has e13 \"em-dash\") (err-has e14 \"em-dash\")"
+         "             (err-has e15 \"unescaped '<'\")"
+         "             (eq (car pa) 'ok) (eq (car pb) 'ok)"
+         "             (fx< dt-attr 500) (fx< dt-amp 500))"
          "      \"SVG_HYG_OK\""
-         "      (cat \"FAIL:\" (str ok1) \"|\" (str e4) \"|\" (str e5) \"|\" (str e7) \"|\" (str e8) \"|\" (str e11) \"|\" (str e12)))))"))
+         "      (cat \"FAIL:\" (str ok1) \"|\" (str e4) \"|\" (str e5) \"|\" (str e7) \"|\" (str e8)"
+         "           \"|\" (str e11) \"|\" (str e12) \"|\" (str e13) \"|\" (str e14) \"|\" (str e15)"
+         "           \"|attr=\" (str dt-attr) \"ms|amp=\" (str dt-amp) \"ms\"))))"))
       (r13-assert-res
         (r13-exec (list (cat root "/build/alien") "--lib-dir" (cat root "/lib")
                         "--file" (cat sdir "/chk.aln") "--run" "main"))
