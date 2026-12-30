@@ -69,12 +69,29 @@
   ;; "harness" or "probe", which starts the message about a mutation.
   (def- mut-noun ((m ProbeMut)) -> str (if (harness-mut-p m) "harness" "probe"))
 
+  ;; True when a line in `lines` starts with `prefix` followed by a strictly positive base-10 integer (rejecting 0 and
+  ;; negative counts such as -1).
+  (def- has-pos-after-p ((lines (list str)) (prefix str)) -> bool
+    (cond ((null lines) nil)
+          ((s/starts-with (car lines) prefix)
+           (let ((rest (s/trim (sub (car lines) (len prefix) (len (car lines))))))
+             (not (null (s/parse-pos-int rest)))))
+          (t (has-pos-after-p (cdr lines) prefix))))
+
   ;; Require the probe to have rejected `m` cleanly with exit code 1 and the expected failure diagnostic (not a crash or
-  ;; signal).
+  ;; signal). For `mmap_fault`, also require the timed allocation window to have passed (0 calls / 0 Alien heap bytes)
+  ;; and the reported fault count after `got ` to be strictly positive (> 0, never -1 or 0).
   (def- check-mut-run ((m ProbeMut) (r Out)) -> i64
-    (assert-true (and (fx= (at r 0) 1) (s/contains (at r 2) (probemut-want m)))
-                 (cat (mut-noun m) " mutation " (probemut-tag m) " expected rc=1 + '" (probemut-want m) "', got rc=" (str (at r 0)) ":\n"
-                      (at r 1) (at r 2))))
+    (let* ((want (probemut-want m))
+           (base-ok (and (fx= (at r 0) 1) (s/contains (at r 2) want)))
+           (extra-ok (if (equal (probemut-tag m) "mmap_fault")
+                       (and (s/contains (at r 1) "[OK] periodic_probe: 500 periods made 0 wrapped allocator calls and took 0 Alien heap bytes")
+                            (not (s/contains (at r 2) "[FAIL] periodic_probe: window:"))
+                            (has-pos-after-p (s/split-lines (at r 2)) want))
+                       t)))
+      (assert-true (and base-ok extra-ok)
+                   (cat (mut-noun m) " mutation " (probemut-tag m) " expected rc=1 + '" want "', got rc=" (str (at r 0)) ":\n"
+                        (at r 1) (at r 2)))))
 
   ;; Mutations whose probe mostly sleeps through its own time limits, slowest first (about 15, 8, 5 and 4 seconds against
   ;; under 3 for the rest). Their runs start first, so that none of them is left running alone at the end of the pool.
@@ -94,12 +111,12 @@
           ((keep (car ms)) (cons (car ms) (filter-l keep (cdr ms))))
           (t (filter-l keep (cdr ms)))))
 
-  ;; Plant every mutation, build the 36 probes, and confirm that each one is caught. Each stage is one pool over files
+  ;; Plant every mutation, build the 37 probes, and confirm that each one is caught. Each stage is one pool over files
   ;; that belong to a single mutation, and is checked in the order of the list before the next begins. Returns the tags.
   (def- run-mutations ((x MutCtx)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((ms (append (probe-kernel-mutations) (append (harness-output-mutations) (append (harness-wait-mutations) (leaf-mutations)))))
            (leaves (filter-l (lambda ((m ProbeMut)) -> bool (not (harness-mut-p m))) ms)))
-      (assert-true (fx= (len ms) 36) (cat "want 36 probe mutations, got " (str (len ms))))
+      (assert-true (fx= (len ms) 37) (cat "want 37 probe mutations, got " (str (len ms))))
       (each (lambda ((m ProbeMut)) -> bool (write-mutant x m)) ms)
       (pool-check (lambda ((m ProbeMut)) -> SubJob (mut-compile-job x m))
                   (lambda ((m ProbeMut) (r Out)) -> i64 (check-mut-compile x m r))
@@ -208,7 +225,7 @@
                                                  (append (list probe-obj shim-obj periodic-obj cb-obj) flt)
                                                  (append (list probe-obj shim-obj cb-obj ps-obj) flt)
                                                  (append (list shim-obj periodic-obj cb-obj ps-obj) flt)))))
-          (print (cat "[OK] periodic_probe: " (str (len tags)) "/36 planted mutations caught (" (s/join-nonempty tags ", ") ") + dual-target strict MIR verified"
+          (print (cat "[OK] periodic_probe: " (str (len tags)) "/37 planted mutations caught (" (s/join-nonempty tags ", ") ") + dual-target strict MIR verified"
                       (if (and u1 u2) " (0 UND)" " (0-UND check skipped: readelf not found)"))))
         0)))
 

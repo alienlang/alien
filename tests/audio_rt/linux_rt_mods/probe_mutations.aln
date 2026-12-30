@@ -178,10 +178,26 @@
                            (list (cons "(ffi-read-u32 ev (abi/event-when))" "(ffi-read-u32 ev 12)")
                                                                      (cons "(ffi-write-i32 ev (abi/event-when)" "(ffi-write-i32 ev 12"))
                            "[FAIL] periodic_probe: events: the audio callback sees both")
-            ;; Box the 64-bit hash once per period, which is what made the first version of this loop fault.
+            ;; Box the 64-bit hash once per period, which takes 14,912 Alien heap bytes even when the pages are resident.
             (make-probemut "hash_boxed" "harness"
                            (list (cons h-call (cat "(progn " h-call " (ffi-write-u64 h 0 (ffi-read-u64 h 0)))")))
-                           "[FAIL] periodic_probe: faults: want 0 minor page faults"))))
+                           "[FAIL] periodic_probe: window: want 0 wrapped allocator calls and 0 Alien heap bytes")
+            ;; Map a fresh anonymous page (PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS), fault it, and unmap it in
+            ;; the first 16 periods: zero wrapped allocator calls and zero Alien heap bytes, but guaranteed minor page
+            ;; faults on every try regardless of resident pages. Return `i64` so `MAP_FAILED` (`(void*)-1`) stays an
+            ;; unboxed fixnum `-1` instead of boxing `UINT64_MAX` on the Alien heap inside the timed window.
+            (make-probemut "mmap_fault" "harness"
+                           (list (cons "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+                                       (cat "(extern-c c-free \"free\" ((p c-ptr)) -> void)\n"
+                                            "  (extern-c c-mmap \"mmap\" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> i64)\n"
+                                            "  (extern-c c-munmap \"munmap\" ((addr c-ptr) (len u64)) -> i32)"))
+                                 (cons "(let* ((_ (call-hook enter))"
+                                       (cat "(let* ((_ (if (fx< p 16)"
+                                            " (let ((m (c-mmap (ffi-null-ptr) 4096 3 34 -1 0)))"
+                                            " (if (and (not (= m 0)) (not (= m -1)))"
+                                            " (progn (ffi-write-i32 m 0 1) (c-munmap m 4096))))))"
+                                            " (_ (call-hook enter))")))
+                           "[FAIL] periodic_probe: faults: want 0 minor page faults in 500 periods, got "))))
 
   ;; Mutations of the hash leaf in adsp_linux_periodic_leaf_s.aln.
   (def leaf-mutations () -> (list ProbeMut)
