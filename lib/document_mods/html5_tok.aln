@@ -35,10 +35,6 @@
   (def- class-lut () -> str
     (make-class-lut))
 
-  ;; Returns the class bits of byte b.
-  (def- tok-class ((b i64)) -> i64
-    (b-at (class-lut) b))
-
   ;; True for the HTML tokenizer's whitespace bytes (tab, LF, FF, CR, space).
   (def- tok-ws? ((b i64)) -> bool
     (fx= (fxand (b-at (class-lut) b) 1) 1))
@@ -215,7 +211,7 @@
         (if (or (fx< h end) (fx>= end n)) h (data-end-chunks s end n)))))
   (def- tok-data-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
-      (let* ((lim (let ((e (fx+ i 16))) (if (fx< e n) e n))) (h (data-end-short s i lim)))
+      (let* ((lim (let ((e (fx+ i 64))) (if (fx< e n) e n))) (h (data-end-short s i lim)))
         (if (or (fx< h lim) (fx>= lim n)) h (data-end-chunks s lim n)))))
 
   ;; Growing-window helper for `<` (60) or NUL (0) so NUL-dense entity runs keep O(N) sandbox fuel.
@@ -295,7 +291,7 @@
                  ((fx>= p2 n) (values (tk text) pos p2 p2))
                  ((fx= (fxand (byte lut (byte s p2)) 32) 32)
                   (let ((e (class-end s (fx+ p2 1) n lut 2))) (values (tk end) p2 e e)))
-                 ((fx= (byte s p2) 62) (values (tk ignore) pos pos (fx+ pos 3)))
+                 ((fx= (b-at s p2) 62) (values (tk ignore) pos pos (fx+ pos 3)))
                  (t (bogus s p2 n)))))
             ((fx= c 33) (markup-decl s pos n cdata?))
             ((fx= c 63) (bogus s p1 n))
@@ -347,7 +343,7 @@
                    (t (tok-attr-fast s (fx+ j 1) n))))
             (t (let* ((kf (attr-name-end s (if (fx= c 61) (fx+ j 1) j) n lut))
                       (k (fxshr kf 1)) (fix (fx= (fxand kf 1) 1))
-                      (m (skip-ws-l s k n lut)))
+                      (m (if (and (fx< k n) (fx= (b-at s k) 61)) k (skip-ws-l s k n lut))))
                  (cond
                    ((fx>= m n) (values (tk eof) 0 0 0 0 nil nil n))
                    ((fx= (b-at s m) 61)
@@ -355,13 +351,6 @@
                       (if (fx= kind (tk eof)) (values (tk eof) 0 0 0 0 nil nil n)
                         (values (tk attr) j k va vb fix dec nx))))
                    (t (values (tk attr) j k m m fix nil m))))))))))
-
-  ;; Scans the next attribute or tag end from i (13.2.5.32-42), returning (values kind na nb va vb fix next): kind
-  ;; (tk attr) yields name [na, nb) (fix when it needs lowercasing or NUL repair) and raw value [va, vb); (tk gt) and
-  ;; (tk sclose) end the tag before next; (tk eof) means the tag runs into EOF and is dropped.
-  (def- tok-attr ((s str) (i i64) (n i64)) -> (values i64 i64 i64 i64 i64 bool i64)
-    (bind (kind na nb va vb fix _dec nx) (tok-attr-fast s i n)
-      (values kind na nb va vb fix nx)))
 
   ;; Returns the attribute or tag name s[a..b) lowercased with NUL replaced by U+FFFD.
   (def- tok-name-string ((s str) (a i64) (b i64)) -> str

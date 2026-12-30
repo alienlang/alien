@@ -2026,6 +2026,72 @@ vsubnE:10955+65024 yucy:1102")
             (and (not (css/css-matches? d c ":defined")) (css/css-matches? d c "x-foo:not(:defined)")
                  (not (css/css-matches? d isb "button:defined")) (not (css/css-matches? d b7 ":defined")))))))))
 
+;; Standard-parser scan and arena boundaries: one NUL scan per decoded range, word entity keys at and away
+;; from EOF, 64-byte text scans, arena growth with many attributes, and the register writes the parser now skips.
+(def- std-parser-regress ((fails (list str))) -> (list str) !try
+  (let ((z (bytes-byte 0)) (ff (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
+        (cp (lambda ((c i64)) -> str (strbuf-to-str (ent/html-push-utf8 (strbuf-new 8) c)))))
+    (->> fails
+      (probe "entity decoding finds each NUL once across segments"
+        (lambda () -> bool
+          (let ((s (cat "a" z "&amp;b" z z "&#65;c&amp" z)) (a (cat "&amp=1" z "&copy=2" z)))
+            (and (equal (ent/html-decode-refs-i64 s 0 (len s) nil) (cat "a" ff "&b" ff ff "Ac&" ff))
+                 (equal (ent/html-decode-refs-i64 a 0 (len a) t) (cat "&amp=1" ff "&copy=2" ff))
+                 (equal (ent/html-decode-refs-i64 z 0 1 nil) ff)
+                 (equal (ent/html-decode-refs-i64 (cat z z) 0 2 nil) (cat ff ff))
+                 (equal (ent/html-decode-refs (cat "&lt;" z) 0 5 nil) (cat "<" ff))))))
+      (probe "entity name words at EOF and for long names"
+        (lambda () -> bool
+          (and (equal (ent/html-decode-refs-i64 "&lt;" 0 4 nil) "<")
+               (equal (ent/html-decode-refs-i64 "&hellip;" 0 8 nil) (funcall cp 8230))
+               (equal (ent/html-decode-refs-i64 "&hellip;tail" 0 12 nil) (cat (funcall cp 8230) "tail"))
+               (equal (ent/html-decode-refs-i64 "&CounterClockwiseContourIntegral;&Aopf;" 0 40 nil)
+                      (cat (funcall cp 8755) (funcall cp 120120)))
+               (equal (ent/html-decode-refs-i64 "&ampx;&amps;" 0 12 nil) "&x;&s;"))))
+      (probe "text scans across the 64-byte SWAR boundary"
+        (lambda () -> bool
+          (let ((one (lambda ((k i64)) -> bool
+                       (let ((x (rep "x" k)))
+                         (equal (ok-str (h/html-serialize (doc-of (h/html-parse-fragment (cat "<p>" x "&amp;" x z "y</p>")))))
+                                (cat "<p>" x "&amp;" x "y</p>"))))))
+            (and (funcall one 0) (funcall one 15) (funcall one 16) (funcall one 63) (funcall one 64) (funcall one 65) (funcall one 200)))))
+      (probe "fragment arena growth and element order with many attributes"
+        (lambda () -> bool
+          (let* ((d (doc-of (h/html-parse-fragment (rep-big "<div a=1 b=2 c=3 d=4 e=5 f=6 g=7 h=8>x</div>" 4000 (strbuf-new 262144)))))
+                 (xs (ids (css/css-query-all d "div[h=\"8\"]"))))
+            (and (fx= (h/html-node-count d) 8003) (fx= (length (h/html-elements d)) 4000) (fx= (length xs) 4000)
+                 (fx= (length (h/html-attrs d (car xs))) 8)
+                 (equal (h/html-attr-names d (car xs)) (list "a" "b" "c" "d" "e" "f" "g" "h"))))))
+      (probe "attribute copies of every small count and formatting clones"
+        (lambda () -> bool
+          (and (equal (ok-str (h/html-serialize (doc-of (h/html-parse-fragment
+                         "<i a=1></i><i a=1 b=2></i><i a=1 b=2 c=3></i><i a=1 b=2 c=3 d=4 e=5></i>"))))
+                      "<i a=\"1\"></i><i a=\"1\" b=\"2\"></i><i a=\"1\" b=\"2\" c=\"3\"></i><i a=\"1\" b=\"2\" c=\"3\" d=\"4\" e=\"5\"></i>")
+               (equal (ok-str (h/html-serialize (doc-of (h/html-parse-fragment "<b class=x><i id=y>x</b>y</i><a href=/1>1<a href=/2>2</a>"))))
+                      "<b class=\"x\"><i id=\"y\">x</i></b><i id=\"y\">y</i><a href=\"/1\">1</a><a href=\"/2\">2</a>"))))
+      (probe "duplicate attributes and attribute spacing"
+        (lambda () -> bool
+          (and (equal (ok-str (h/html-serialize (doc-of (h/html-parse-fragment "<div a=1 a=2 ab=3 ac=4 b=5  c = 6\td=7\nE=8 e=9>x</div>"))))
+                      "<div a=\"1\" ab=\"3\" ac=\"4\" b=\"5\" c=\"6\" d=\"7\" e=\"8\">x</div>")
+               (equal (ok-str (h/html-serialize (doc-of (h/html-parse-fragment "<div =x a==1 b>x</div>"))))
+                      "<div =x=\"\" a=\"=1\" b=\"\">x</div>"))))
+      (probe "skipped register writes keep frameset, table and raw-text rules"
+        (lambda () -> bool
+          (let ((d (doc-of (h/html-parse-fragment
+                             "<div CLASS=\"a&amp;b c\" ID=\"x&#65;y\">x</div><table> foster <tr><td>c</td></tr> tail </table><x-foo a=1><script>1<2</script><title>a&amp;b</title></x-foo>"))))
+            (and (fx= (length (ids (css/css-query-all d ".c"))) 1) (fx= (length (ids (css/css-query-all d "#xAy"))) 1)
+                 (equal (ok-str (h/html-serialize d))
+                        "<div class=\"a&amp;b c\" id=\"xAy\">x</div> foster  tail <table><tbody><tr><td>c</td></tr></tbody></table><x-foo a=\"1\"><script>1<2</script><title>a&amp;b</title></x-foo>")
+                 (equal (ok-str (h/html-serialize (doc-of (h/html-parse-opts-std "<p><img src=x><frameset>" (h/html-default-limits)))))
+                        "<html><head></head><body><p><img src=\"x\"></p></body></html>")
+                 (equal (ok-str (h/html-serialize (doc-of (h/html-parse-opts-std "<ul><li><frameset>" (h/html-default-limits)))))
+                        "<html><head></head><body><ul><li></li></ul></body></html>")
+                 (equal (ok-str (h/html-serialize (doc-of (h/html-parse-opts-std "<p><input type=hidden><frameset>" (h/html-default-limits)))))
+                        "<html><head></head><frameset></frameset></html>")
+                 (equal (ok-str (h/html-serialize (doc-of (h/html-parse-fragment
+                                  "<ul><li>a<li>b</ul><table><tbody><tr><td>1</td></tr></tbody><tbody><tr><td>2</td></tr></tbody></table>after"))))
+                        "<ul><li>a</li><li>b</li></ul><table><tbody><tr><td>1</td></tr></tbody><tbody><tr><td>2</td></tr></tbody></table>after"))))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (nth-universal) (r361) (m5) (stack-safety)
@@ -2037,6 +2103,6 @@ vsubnE:10955+65024 yucy:1102")
                              (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)
                              (fp-unpacked-regress) (strarr-bigo-regress) (tok-fuel-regress)
                              (ser-escape-regress) (ser-buffer-regress) (svg-case-regress) (ent-names-regress)
-                             (no-doctype-regress) (tag-name-end-regress) (elements-regress) (script-run-regress) (form-state-regress) (defined-regress)))))
+                             (no-doctype-regress) (tag-name-end-regress) (elements-regress) (script-run-regress) (form-state-regress) (defined-regress) (std-parser-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

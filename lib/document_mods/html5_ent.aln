@@ -498,7 +498,9 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; Little-endian word of the r (at most 7) bytes of s[i..), with zero above them.
   (def- name-key ((s str) (i i64) (r i64) (acc i64)) -> i64
-    (if (fx<= r 0) acc (name-key s i (fx- r 1) (fxor (fxshl acc 8) (b-at s (fx+ i (fx- r 1)))))))
+    (cond ((fx<= r 0) acc)
+          ((and (fx= acc 0) (fx<= (fx+ i 7) (len s))) (fxand (bytes-u56-at s i) (fx- (fxshl 1 (fxshl r 3)) 1)))
+          (t (name-key s i (fx- r 1) (fxor (fxshl acc 8) (b-at s (fx+ i (fx- r 1))))))))
 
   ;; Zero-alloc search among the verbatim names of stride `r` in `tb[pos..hi)` for one whose first 7 bytes are `key` under `mask`,
   ;; returning its offset or `-1`. More table follows every name region.
@@ -704,15 +706,12 @@ zscr:1D4CF zwj:200D zwnj:200C")
 
   ;; True when s[a..b) contains `&` or NUL for i64 bounds clamped to s (avoids polymorphic BigInt compare).
   (def- html-ref-needs-decode-i64? ((s str) (a i64) (b i64)) -> bool
-    (let* ((n (len s))
-           (a1 (cond ((fx< a 0) 0) ((fx> a n) n) (t a)))
-           (b1 (cond ((fx< b a1) a1) ((fx> b n) n) (t b))))
+    (let* ((n (len s)) (a1 (cond ((fx< a 0) 0) ((fx> a n) n) (t a))) (b1 (cond ((fx< b a1) a1) ((fx> b n) n) (t b))))
       (fx< (special-end s a1 b1) b1)))
 
   ;; True when s[a..b) contains `&` or NUL, the only bytes the reference decoder rewrites (the range is clamped to s).
   (def- html-ref-needs-decode? ((s str) (a int) (b int)) -> bool
-    (let* ((a1 (clamp-int a 0 (len s))) (b1 (clamp-int b a1 (len s))))
-      (fx< (special-end s a1 b1) b1)))
+    (let ((a1 (clamp-int a 0 (len s)))) (html-ref-needs-decode-i64? s a1 (clamp-int b a1 (len s)))))
 
   ;; Finds the next `&` or NUL in s[i..b), or b via bounded SIMD memchr.
   (def- special-end ((s str) (i i64) (b i64)) -> i64
@@ -732,34 +731,37 @@ zscr:1D4CF zwj:200D zwnj:200C")
       (if (and attr (fx> er 0) (fx< nx b) (not (fx= (b-at s (fx- nx 1)) 59))
                (let ((d (b-at s nx))) (or (fx= d 61) (alnum? d)))) 0 er)))
 
-  ;; Copies s[i..b) into sb decoding references and replacing NUL with U+FFFD.
-  (def- decode-loop ((s str) (i i64) (b i64) (attr bool) (sb !strbuf)) -> !strbuf
+  ;; Copies s[i..b) into sb decoding references and replacing NUL with U+FFFD; z is the next NUL (or b), so each
+  ;; segment needs only its `&` scan and the NUL scans cover the range once in all.
+  (def- decode-loop ((s str) (i i64) (b i64) (attr bool) (z i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i b) sb
-      (let* ((j (special-end s i b)) (p (fx+ j 1)) (c1 (if (fx< p b) (b-at s p) 0))
+      (let* ((ka (bytes-find-byte-in s i z 38)) (j (if (fx< ka 0) z ka)) (p (fx+ j 1)) (c1 (if (fx< p b) (b-at s p) 0))
              ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
         (cond
           ((fx>= j b) sb1)
-          ((fx= (b-at s j) 0) (decode-loop s p b attr (push-utf8 sb1 65533)))
+          ((fx= j z)
+           (let ((kz (bytes-find-byte-in s p b 0)))
+             (decode-loop s p b attr (if (fx< kz 0) b kz) (push-utf8 sb1 65533))))
           ((fx= c1 35)
            (let* ((nr (numeric-ref s (fx+ p 1) b)) (used (fxand nr 4294967295)))
-             (if (fx= used 0) (decode-loop s p b attr (strbuf-push-byte! sb1 38))
-               (decode-loop s (fx+ (fx+ p 1) used) b attr (push-utf8 sb1 (fxshr nr 32))))))
+             (if (fx= used 0) (decode-loop s p b attr z (strbuf-push-byte! sb1 38))
+               (decode-loop s (fx+ (fx+ p 1) used) b attr z (push-utf8 sb1 (fxshr nr 32))))))
           (t (let ((er (name-ref s j b attr)))
-               (if (fx= er 0) (decode-loop s p b attr (strbuf-push-byte! sb1 38))
-                 (decode-loop s (fx+ p (fxshr er 42)) b attr (push-pair sb1 (fxand er 2097151) (fxand (fxshr er 21) 2097151))))))))))
+               (if (fx= er 0) (decode-loop s p b attr z (strbuf-push-byte! sb1 38))
+                 (decode-loop s (fx+ p (fxshr er 42)) b attr z (push-pair sb1 (fxand er 2097151) (fxand (fxshr er 21) 2097151))))))))))
 
   ;; Decodes character references in s[a..b) for i64 bounds clamped to s (avoids polymorphic BigInt compare).
   (def- html-decode-refs-i64 ((s str) (a i64) (b i64) (attr bool)) -> str
     (let* ((n (len s))
            (a1 (cond ((fx< a 0) 0) ((fx> a n) n) (t a)))
-           (b1 (cond ((fx< b a1) a1) ((fx> b n) n) (t b))))
-      (strbuf-to-str (decode-loop s a1 b1 attr (strbuf-new (fx+ (fx- b1 a1) 8))))))
+           (b1 (cond ((fx< b a1) a1) ((fx> b n) n) (t b)))
+           (kz (bytes-find-byte-in s a1 b1 0)))
+      (strbuf-to-str (decode-loop s a1 b1 attr (if (fx< kz 0) b1 kz) (strbuf-new (fx+ (fx- b1 a1) 8))))))
 
   ;; Decodes character references in s[a..b) (attribute rules when attr is true) and replaces NUL with U+FFFD; the
   ;; range is clamped to s.
   (def- html-decode-refs ((s str) (a int) (b int) (attr bool)) -> str
-    (let* ((a1 (clamp-int a 0 (len s))) (b1 (clamp-int b a1 (len s))))
-      (strbuf-to-str (decode-loop s a1 b1 attr (strbuf-new (fx+ (fx- b1 a1) 8))))))
+    (let ((a1 (clamp-int a 0 (len s)))) (html-decode-refs-i64 s a1 (clamp-int b a1 (len s)) attr)))
 
   ;; Fast single-word decoder for the 14 most frequent semicolon-terminated entities at j (just at `&`),
   ;; returning packed (consumed << 24) | cp, or 0 to fall back to name-ref.

@@ -329,11 +329,7 @@
       (if (fx<= (fx+ h w) cap)
         (set-reg (set-reg m heap (fx+ h w)) tmp0 h)
         (let ((lim (reg m lim-heap)))
-          (if (or (fx> (fx+ h w) lim) (fx> w 16))
-            (if (fx> (fx+ h w) lim)
-              (set-reg (set-reg (reset-trash m) err 3) tmp0 (trash))
-              (grow m h w cap lim))
-            (grow m h w cap lim))))))
+          (if (fx> (fx+ h w) lim) (set-reg (set-reg (reset-trash m) err 3) tmp0 (trash)) (grow m h w cap lim))))))
 
   ;; Moves the arena into a larger vector and completes an allocation.
   (def- grow ((m !i64-vec) (h i64) (w i64) (cap i64) (lim i64)) -> !i64-vec
@@ -671,7 +667,7 @@
       ((fx>= n 2)
        (let ((a (bytes-u16be-at x i)) (b (bytes-u16be-at y j)))
          (if (fx= a b) (bytes-less? x (fx+ i 2) y (fx+ j 2) (fx- n 2) shorter?) (fx< a b))))
-      ((fx= n 1) (let ((a (byte x i)) (b (byte y j))) (if (fx= a b) shorter? (fx< a b))))
+      ((fx= n 1) (let ((a (b-at x i)) (b (b-at y j))) (if (fx= a b) shorter? (fx< a b))))
       (t shorter?)))
 
   ;; True when attribute record b's name sorts bytewise before attribute record a's name.
@@ -1007,7 +1003,7 @@
 
   ;; Scans x from i for a non-whitespace byte.
   (def- non-ws-loop ((x str) (i i64) (b i64)) -> i64
-    (if (or (fx>= i b) (not (tok/tok-ws? (byte x i)))) i (non-ws-loop x (fx+ i 1) b)))
+    (if (or (fx>= i b) (not (tok/tok-ws? (b-at x i)))) i (non-ws-loop x (fx+ i 1) b)))
 
   ;; Inserts only the whitespace runs of a character token, for modes that insert whitespace characters and ignore
   ;; every other character one by one (frameset modes, and column groups outside a colgroup element); stops as soon as
@@ -1021,7 +1017,7 @@
 
   ;; Skips the non-whitespace bytes of x from i, returning the next whitespace offset or b.
   (def- skip-non-ws ((x str) (i i64) (b i64)) -> i64
-    (if (or (fx>= i b) (tok/tok-ws? (byte x i))) i (skip-non-ws x (fx+ i 1) b)))
+    (if (or (fx>= i b) (tok/tok-ws? (b-at x i))) i (skip-non-ws x (fx+ i 1) b)))
 
   ;; Alias of insert-chars kept for existing importers.
   (def- insert-chars-fast ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec (insert-chars m src a b))
@@ -1138,7 +1134,11 @@
 
   ;; Copies k words from offset a to offset b inside the arena.
   (def- copy-words ((m !i64-vec) (a i64) (b i64) (k i64)) -> !i64-vec
-    (if (fx<= k 0) m (let ((v (mr m a))) (copy-words (put m b v) (fx+ a 1) (fx+ b 1) (fx- k 1)))))
+    (cond ((fx>= k 3)
+           (let ((v0 (mr m a)) (v1 (mr m (fx+ a 1))) (v2 (mr m (fx+ a 2))))
+             (copy-words (put (put (put m b v0) (fx+ b 1) v1) (fx+ b 2) v2) (fx+ a 3) (fx+ b 3) (fx- k 3))))
+          ((fx<= k 0) m)
+          (t (let ((v (mr m a))) (copy-words (put m b v) (fx+ a 1) (fx+ b 1) (fx- k 1))))))
 
   ;; Fused fast-path HTML element creation, child append, and open-stack push in one bump check (foster == 0, ns == 0).
   (def- insert-html-fast ((m !i64-vec) (t0 i64) (cnt i64) (h i64) (ncnt i64) (sp i64)) -> !i64-vec
@@ -1310,9 +1310,9 @@
 
   ;; Preorder ascent helper for number-nodes and fp-reset-tree.
   (def- fp-next-up ((m &i64-vec) (root i64) (node i64)) -> i64
-    (cond ((fx= node root) -1)
-          ((fx>= (nd-get m node next) 0) (nd-get m node next))
-          (t (let ((p (nd-get m node parent))) (if (or (fx< p 0) (fx= p root)) -1 (fp-next-up m root p))))))
+    (if (fx= node root) -1
+      (let ((nx (nd-get m node next)))
+        (if (fx>= nx 0) nx (let ((p (nd-get m node parent))) (if (or (fx< p 0) (fx= p root)) -1 (fp-next-up m root p)))))))
 
   ;; Resets precomputed idx/esib/nelem/cls/z fields on every node and restores parent `last` pointers (word 7) for bailout.
   (def- fp-reset-tree ((m !i64-vec) (root i64) (cur i64)) -> !i64-vec
