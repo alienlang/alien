@@ -1,0 +1,80 @@
+;;; tests/core/common_util_stack_test.aln -- Stack depth tests for the common_util list helpers.
+;;; prod and strs recurse once per element before the fix, overflowing the stack
+;;; on compact Wasm32 after a few hundred elements. These cases run them over
+;;; 2,000 elements and check exact results, and prod-alloc checks the fold does
+;;; not copy the list. The prod/strs cases fail before the fix on compact Wasm32
+;;; with LispError: Stack overflow (native needs far longer lists to overflow).
+;;; Compile with --caps none --strict-types, e.g.
+;;; `build/alien --lib-dir lib -O2 --caps none --strict-types --file
+;;; tests/core/common_util_stack_test.aln --out-elf /tmp/cu1; /tmp/cu1 --call main`.
+;;; Also compiles for wasm32-wasi (--wasm-compact) and runs under Node WASI.
+
+(import common_util :as cu)
+
+;; Tail-recursive input builder (safe stack).
+(def- build ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc (build (fx+ i 1) n (cons 1 acc))))
+
+;; Order-sensitive hash of the decimal strings of xs, position-weighted.
+(def- digest ((xs (list str)) (i i64) (acc i64)) -> i64
+  (if (null xs) acc
+    (digest (cdr xs) (fx+ i 1) (fx+ acc (fx* (fx+ i 1) (sh (car xs) 0 0))))))
+
+(def- sh ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc (sh s (fx+ i 1) (fx+ acc (fx* (fx+ i 1) (byte s i))))))
+
+;; Tail-recursive builder of distinct values: 949, -949, ... different lengths
+;; and signs, so elementwise order is visible to the digest.
+(def- build-mixed ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc
+    (build-mixed (fx+ i 1) n (cons (fx- (fx* i 3) 949) acc))))
+
+;; Independent reference for the digest (also tail-recursive).
+(def- build-mixed-strs ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc
+    (build-mixed-strs (fx+ i 1) n (cons (str (fx- (fx* i 3) 949)) acc))))
+
+;; Elementwise order check for strs over 2,000 distinct values.
+(def- strs-in-order? ((xs (list i64)) (ys (list str))) -> bool
+  (if (null xs) (null ys)
+    (and (equal (car ys) (str (car xs)))
+      (strs-in-order? (cdr xs) (cdr ys)))))
+
+;; prod over 2,000 ones is 1; fx* wraps modulo 2^61, so check a wrapping
+;; product with its exact expected value plus zeros and negative factors.
+(def- test-prod () -> bool
+  (and (fx= (cu/prod (build 0 2000 nil)) 1)
+    (fx= (cu/prod nil) 1)
+    (fx= (cu/prod (list 2 3 4)) 24)
+    (fx= (cu/prod (list 5 0 7)) 0)
+    (fx= (cu/prod (list -2 3)) -6)
+    (fx= (cu/prod (list 288230376151711744 8)) 0)
+    (fx= (cu/prod (list 1152921504606846975 2)) -2)))
+
+;; strs over 2,000 distinct (including negative) ints is exact element by element.
+(def- test-strs () -> bool
+  (let ((xs (build-mixed 0 2000 nil)))
+    (and (fx= (len (cu/strs xs)) 2000)
+      (fx= (digest (cu/strs xs) 0 0) (digest (build-mixed-strs 0 2000 nil) 0 0))
+      (strs-in-order? xs (cu/strs xs))
+      (equal (cu/strs nil) nil)
+      (equal (cu/strs (list 3 1 2)) (list "3" "1" "2")))))
+
+;; A list build and a product over it, once per call. Called 20 times by
+;; prod-alloc, where the pair allocates ~240KB total; a copying fold over
+;; the same list carries 20 more copies of the list (about 5MB).
+(def- prod-once ((ok bool) (xs (list i64))) -> bool
+  (and ok (fx= (cu/prod xs) 1)))
+
+(def- prod-20 ((k i64) (xs (list i64)) (ok bool)) -> bool
+  (if (fx<= k 0) ok (prod-20 (fx- k 1) xs (prod-once ok xs))))
+
+;; Zero-alloc fold check: product over a 10,000-element list, 20 times.
+(def prod-alloc () -> str
+  (if (prod-20 20 (build 0 10000 nil) t) "ALL_TESTS_PASSED" (error "prod-alloc failed")))
+
+(def main () -> str
+  (cond
+    ((not (test-prod)) (error "common_util_stack_test: prod failed"))
+    ((not (test-strs)) (error "common_util_stack_test: strs failed"))
+    (t "ALL_TESTS_PASSED")))

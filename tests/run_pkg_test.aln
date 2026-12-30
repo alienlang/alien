@@ -8638,6 +8638,13 @@
         "EXP_XLANG_LIB_REGRESSION_OK" all)
       (ra run-modes "xlang 64 MiB output limits and error parity" "tests/core/xlang_limits_test.aln" ("--caps" "try") "EXP_XLANG_LIMITS_OK" all)
       (rat run-xlang-base64-alloc) (ra run-modes "script_raises" "tests/core/script_raises_test.aln" nil "ALL_TESTS_PASSED" all)
+      (ra run-modes "common_util_stack --strict-types --caps none" "tests/core/common_util_stack_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "common_util_stack" "tests/core/common_util_stack_test.aln")
+      (rat run-pure-wasm32-compact "common_util_stack" "tests/core/common_util_stack_test.aln")
+      ;; The fold over a 10,000-element list 20 times allocates the input only
+      ;; (240056 bytes); a copying fold allocates about 5MB and breaks the bound.
+      (rat run-peak-live-cases-rt "common_util_stack prod zero-alloc" "tests/core/common_util_stack_test.aln" strict
+        ("prod-alloc") "ALL_TESTS_PASSED" (mem 1048576 300000 0) (o1 o2))
       (ra run-modes "r24_typed_surface" "tests/core/r24_typed_surface_test.aln" nil "ALL_TESTS_PASSED" all)
       (ra run-modes "r24_typed_surface --check-contracts" "tests/core/r24_typed_surface_test.aln" ("--check-contracts") "ALL_TESTS_PASSED" (o1))
       (ra run-modes "bench_order Williams balance --caps none --verify-ir" "tests/tooling/bench_order_test.aln" ("--caps" "none" "--verify-ir")

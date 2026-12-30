@@ -185,8 +185,10 @@
     (if (fx>= i n) -1 (bytes-find-byte-in s i n ch)))
 
   ;; Pure stdlib helper `prod`.
+  ;; Tail loop over the front of the list (fx* wraps modulo 2^61 and never
+  ;; traps, so fold order does not change the product).
   (def prod ((xs (list i64))) -> i64
-    (if (null xs) 1 (fx* (car xs) (prod (cdr xs)))))
+    (prod-2 xs 1))
 
   ;; Pure helper `hexv`: `((b i64)) -> i64`.
   (def hexv ((b i64)) -> i64 (hex-val b))
@@ -540,8 +542,9 @@
     (sym (cat pre (str k))))
 
   ;; Pure stdlib helper `strs`.
+  ;; Tail via join-ints-loop so Wasm32 compact keeps O(1) stack.
   (def strs ((xs (list i64))) -> (list str)
-    (if (null xs) nil (cons (str (car xs)) (strs (cdr xs)))))
+    (join-ints-loop xs nil))
 
   ;; Pure helper `hex-nibble`: `((v i64)) -> str`.
   (def hex-nibble ((v i64)) -> str
