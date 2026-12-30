@@ -334,7 +334,7 @@
   ;; Other callers of these modules are rejected through their import trails.
   (def- daemon-module? ((name str)) -> bool
     (let ((base (if (s/starts-with name "ml.") (sub name 3 (len name)) name)))
-      (member base '("runtime_build" "runtime" "safetensors" "serve_gpu" "recsys_serve_cli"
+      (member base '("runtime_build" "runtime_build_cache" "runtime" "safetensors" "serve_gpu" "recsys_serve_cli"
                      "runtime_ffi" "rt_ffi_gpu" "data_ffi" "cuda_dist_ffi" "cuda_optim_ffi"
                      "cuda_sm90a_wgmma" "cuda_fp8_lt" "cuda_swish_ln"))))
 

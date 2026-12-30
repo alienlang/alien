@@ -104,7 +104,7 @@
 
 ;; Regressions 1 & 2:
 ;; - Complete transitive lib/ closure: editing lib/ptx_mods/ptx_emit_sm90a.aln, lib/devtools/mod_path.aln, AND
-;;   lib/ml/runtime_build.aln each invalidate compute-rt-src-hash.
+;;   lib/ml/runtime_build.aln, AND lib/ml/runtime_build_cache.aln each invalidate compute-rt-src-hash.
 ;; - Host compiler, ASan candidate, execute-only unreadable tool, and CPATH env invalidation:
 ;;   * Two distinct safe-owned compilers with IDENTICAL bytes produce distinct hashes (path/realpath covered).
 ;;   * Editing bytes at the SAME path produces a distinct hash (bytes covered).
@@ -119,6 +119,7 @@
          (_m1 (check "rt-lib-inputs includes lib/ptx_emit_sm90a.aln" (not (null (member "lib/ptx_emit_sm90a.aln" inputs-all))) t))
          (_m2 (check "rt-lib-inputs always includes lib/devtools/mod_path.aln" (not (null (member "lib/devtools/mod_path.aln" inputs-noptx))) t))
          (_m3 (check "rt-lib-inputs always includes lib/ml/runtime_build.aln" (not (null (member "lib/ml/runtime_build.aln" inputs-noptx))) t))
+         (_m3b (check "rt-lib-inputs always includes lib/ml/runtime_build_cache.aln" (not (null (member "lib/ml/runtime_build_cache.aln" inputs-noptx))) t))
          (_m4 (check "rt-lib-inputs always includes lib/audit_mods/san_probe.aln" (not (null (member "lib/audit_mods/san_probe.aln" inputs-noptx))) t))
          (src (sh/path-join root "ext/ml"))
          (h0 (build/compute-rt-src-hash root src nil t t t))
@@ -131,9 +132,13 @@
          (f-rb (sh/path-join root "lib/ml/runtime_build.aln"))
          (_e3 (write-file f-rb (cat (read-file f-rb) "\n;; probe runtime_build\n")))
          (h3 (build/compute-rt-src-hash root src nil t t t))
+         (f-rbc (sh/path-join root "lib/ml/runtime_build_cache.aln"))
+         (_e3b (write-file f-rbc (cat (read-file f-rbc) "\n;; probe runtime_build_cache\n")))
+         (h3b (build/compute-rt-src-hash root src nil t t t))
          (_c1 (check "editing ptx_emit_sm90a.aln invalidates hash" (equal h0 h1) nil))
          (_c2 (check "editing devtools/mod_path.aln invalidates hash" (equal h1 h2) nil))
          (_c3 (check "editing ml/runtime_build.aln invalidates hash" (equal h2 h3) nil))
+         (_c3b (check "editing ml/runtime_build_cache.aln invalidates hash" (equal h3 h3b) nil))
          (pbin (build-hash-probe dir root src))
          (cc-a (sh/path-join dir "stub-cc-a"))
          (cc-b (sh/path-join dir "stub-cc-b"))

@@ -83,13 +83,14 @@
 (def- launcher-fixtures ((aln str) (als str)) -> (list (list str))
   (add-fixtures
     (lambda ((name str)) -> (list str) (list "daemon-launcher" aln (import-form name) (cat "via " name)))
-    '("ml.runtime_build" "ml.runtime" "ml.safetensors" "ml.serve_gpu" "ml.recsys_serve_cli"
+    '("ml.runtime_build" "ml.runtime_build_cache" "ml.runtime" "ml.safetensors" "ml.serve_gpu" "ml.recsys_serve_cli"
       "ml.runtime_ffi" "ml.rt_ffi_gpu" "ml.data_ffi" "ml.cuda_dist_ffi" "ml.cuda_optim_ffi"
       "ml.cuda_sm90a_wgmma" "ml.cuda_fp8_lt" "ml.cuda_swish_ln")
     (list
       (list "daemon-launcher" aln "(module |ML.SERVE_GPU|)\n" "forbidden module declaration ml.serve_gpu")
       (list "daemon-launcher" aln "(module ml.runtime)\n(import ml.runtime)\n" "forbidden module declaration ml.runtime")
-      (list "daemon-launcher" als (cat (import-form "outer") "(import unresolved)\n") "outer -> bridge.middle -> ml.runtime_build"))))
+      (list "daemon-launcher" als (cat (import-form "outer") "(import unresolved)\n") "outer -> bridge.middle -> ml.runtime_build")
+      (list "daemon-launcher" als (cat (import-form "cache_outer") "(import unresolved)\n") "cache_outer -> bridge.cache_middle -> ml.runtime_build_cache"))))
 
 ;; Each negative names its own rule, so unrelated diagnostics cannot make it pass.
 (def- make-fixtures ((rt str) (tests str)) -> (list (list str))
@@ -417,6 +418,9 @@
     (write-file (cat libs "/outer.aln") "(module outer (import bridge.middle :as bridge))\n")
     (write-file (cat libs "/bridge/helpers_mods/middle.als")
       (cat "(module bridge.middle " (import-form "ml.runtime_build") ")\n"))
+    (write-file (cat libs "/cache_outer.aln") "(module cache_outer (import bridge.cache_middle :as bridge))\n")
+    (write-file (cat libs "/bridge/helpers_mods/cache_middle.als")
+      (cat "(module bridge.cache_middle " (import-form "ml.runtime_build_cache") ")\n"))
     (write-file (cat libs "/broken.aln") "(import unfinished")
     (expect-clean root 8)
     (check-param-lookahead root (cat deep "/params.aln"))
