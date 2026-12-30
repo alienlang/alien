@@ -19,6 +19,7 @@
 (extern-c raw-read "als_linux_read" ((fd i64) (buf c-ptr) (n i64)) -> i64)
 (extern-c raw-write "als_linux_write" ((fd i64) (buf c-ptr) (n i64)) -> i64)
 (extern-c raw-setrlimit "als_linux_setrlimit" ((resource i64) (rlim c-ptr)) -> i64)
+(extern-c raw-renameat2 "als_linux_renameat2" ((olddirfd i64) (oldpath c-str) (newdirfd i64) (newpath c-str) (flags i64)) -> i64)
 
 ;; ---- Helpers ----
 
@@ -29,6 +30,8 @@
 (def- (err-of a) ((v (r/Result a i64))) -> i64 (match v ((r/Ok _x) 0) ((r/Err e) e)))
 ;; A return value that must not be an error.
 (def- good ((what str) (rc i64)) -> i64 (if (fx< rc 0) (error (cat what " gave " (str rc))) rc))
+;; A full-width int return value that must not be an error, such as a 64-bit file offset.
+(def- good-int ((what str) (rc int)) -> int (if (< rc 0) (error (cat what " gave " (str rc))) rc))
 ;; Check that got is want.
 (def- eqv ((name str) (got int) (want int)) -> (pair str bool)
   (h/ck (cat name ": got " (str got) ", want " (str want)) (= got want)))
@@ -44,8 +47,94 @@
 ;; Lowest free descriptor, which shows a leak.
 (def- next-fd () -> i64 !ffi
   (let ((fd (good "open ." (x/sys-openat (x/AT-FDCWD) "." 0 0)))) (x/sys-close fd) fd))
-(def- fd-pair ((type i64)) -> (pair i64 i64) !ffi (must "socketpair" (x/sys-socketpair (fxor type (x/SOCK-CLOEXEC)))))
-(def- close-pair ((p (pair i64 i64))) -> i64 !ffi (fxor (x/sys-close (car p)) (x/sys-close (cdr p))))
+(def- fd-pair ((type i64)) -> (pair i64 i64) !ffi
+  (let ((flag (x/SOCK-CLOEXEC)))
+    (must "socketpair" (x/sys-socketpair (fx+ type (fx- flag (fxand type flag)))))))
+(def- close-pair ((p (pair i64 i64))) -> i64 !ffi
+  (let ((a (x/sys-close (car p))) (b (x/sys-close (cdr p)))) (if (fx< a 0) a b)))
+;; True if fd is closed, by F_GETFD -EBADF. Used to choose a dup3 range that never clobbers inherited FDs.
+(def- fd-free? ((fd i64)) -> bool !ffi
+  (fx= (x/sys-fcntl fd (x/F-GETFD) 0) -9))
+;; Soft RLIMIT_NOFILE bound for the gap search, or 65536 when it cannot be read.
+(def- nofile-soft-limit () -> i64 !ffi
+  (let ((r (x/sys-getrlimit 7)))
+    (match r
+      ((r/Ok p) (let ((s (car p))) (cond ((< s 1) 65536) ((fixnump s) (fx+ s 0)) (t 65536))))
+      ((r/Err _) 65536))))
+;; Accumulates the decimal number in t[i..n), or -1 on a non-digit. Tail loop for a path tail.
+(def- fd-parse-num ((t str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((b (byte t i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (fd-parse-num t (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        -1))))
+;; Numeric descriptor after the last slash in t, or -1 when t has no numeric tail.
+(def- fd-num-from-path ((t str)) -> i64
+  (let ((slash (s/last-index-of t "/")) (n (len t)))
+    (if (or (fx< slash 0) (fx>= (fx+ slash 1) n))
+      -1
+      (fd-parse-num t (fx+ slash 1) n 0))))
+;; Strict numeric descriptors in ts plus acc. A token without a numeric tail, such as the unmatched
+;; glob "/proc/<pid>/fd/*" left by /bin/sh when the listing fails, is an error, never a skip.
+(def- fd-nums ((ts (list str)) (acc (list i64))) -> (list i64)
+  (if (null ts) (reverse acc)
+    (let ((n (fd-num-from-path (car ts))))
+      (if (fx< n 0) (error (cat "fd snapshot: non-numeric token in fd listing: " (car ts)))
+        (fd-nums (cdr ts) (cons n acc))))))
+;; Open descriptors listed in text, one proc fd path per whitespace token, in listing order.
+;; An empty parse is an error, since a live process always holds stdin, stdout and stderr.
+(def- parse-fd-list ((text str)) -> (list i64)
+  (let ((fds (fd-nums (s/split-ws text) nil)))
+    (if (null fds) (error "fd snapshot: empty fd listing") fds)))
+;; Reads a file to EOF, looping until a read returns no bytes, so a large listing is never truncated.
+(def- read-full ((fd i64) (acc str)) -> str !ffi
+  (let ((chunk (must "read fdlist" (x/sys-read fd 4096))))
+    (if (equal chunk "") acc (read-full fd (cat acc chunk)))))
+;; Set of descriptors as a map from fd to t, for order independent comparison.
+(def- fd-set-loop ((fds (list i64)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null fds) m (fd-set-loop (cdr fds) (put m (car fds) t))))
+;; True if every descriptor in fds is in m.
+(def- fd-subset? ((fds (list i64)) (m (map i64 bool))) -> bool
+  (if (null fds) t (and (has m (car fds)) (fd-subset? (cdr fds) m))))
+;; True if a and b hold the same set of descriptors. Builds one map per list and checks length
+;; plus subset in O(N) expected time (N is the open descriptor count), with no sort.
+(def- fd-set-equal? ((a (list i64)) (b (list i64))) -> bool
+  (let ((ma (fd-set-loop a (map))) (mb (fd-set-loop b (map))))
+    (and (fx= (len ma) (len mb)) (fd-subset? b ma) (fd-subset? a mb))))
+;; Full open set via a child that echoes this process fd paths. The child fork and the echo of N
+;; paths each cost O(total listing bytes), the read loop and parse cost O(total bytes), and the
+;; set comparison above costs O(N) expected. The total is O(N) expected in the descriptor count
+;; for fixed width paths, with no scan up to RLIMIT_NOFILE. alienos denies !fs-ro, so the test
+;; cannot list here and instead records the listing in fdlist.txt and parses it. The listing names
+;; every open descriptor, including ones above a lowered soft limit, and costs one fork. The file
+;; is closed before this returns, so no helper descriptor appears in the result. A failed wait is
+;; distinct from exit 0: the wait pid must be positive, the status must show an exited child, and
+;; the exit code must be 0, or this errors.
+(def- fd-snapshot () -> (list i64) (!ffi !try)
+  (let* ((pid (x/sys-getpid))
+         (script (cat "echo /proc/" (str pid) "/fd/* > fdlist.txt"))
+         (child (good "spawn fd snapshot" (x/sys-spawn 0 "/bin/sh" (list "sh" "-c" script "zero" "one two") (list "LT=value" "PATH=/usr/bin:/bin") (lambda () -> i64 0))))
+         (w (x/sys-wait4 child 0))
+         (wpid (x/waitres-pid w))
+         (wstatus (x/waitres-status w))
+         (rc (x/wait-code wstatus)))
+    (if (not (and (fx= wpid child) (fx> wpid 0) (fx= (fxand wstatus 127) 0) (fx= rc 0)))
+      (error (cat "fd snapshot wait failed: pid=" (str wpid) " status=" (str wstatus) " code=" (str rc)))
+      (let* ((fd (good "open fdlist" (x/sys-openat (x/AT-FDCWD) "fdlist.txt" 0 0)))
+             (text (read-full fd "")))
+        (x/sys-close fd)
+        (parse-fd-list text)))))
+;; True if the n descriptors starting at base are all free.
+(def- block-clear? ((base i64) (n i64)) -> bool !ffi
+  (or (fx= n 0) (and (fd-free? base) (block-clear? (fx+ base 1) (fx- n 1)))))
+;; First base in [start, limit) whose 11 descriptors are all free, or -1 when none lies below limit.
+;; The search starts low so inherited high descriptors (for example 63 with ulimit 64) never push it
+;; above the open set or the limit.
+(def- find-gap ((start i64) (limit i64)) -> i64 !ffi
+  (cond ((fx>= start limit) -1)
+        ((fx> start (fx- limit 11)) -1)
+        ((block-clear? start 11) start)
+        (t (find-gap (fx+ start 1) limit))))
 
 ;; ---- Sections ----
 
@@ -73,10 +162,10 @@
            (to (raw-copy-to (+ p 8191) buf 1003)) (seen (ffi-read-str (+ p 8191) 1003)) (after (ffi-read-u8 p 9194))
            (from (raw-copy-from (+ buf 1024) (+ p 8191) 1003)) (back (ffi-read-str (+ buf 1024) 1003))
            (overlap (raw-copy-to (+ buf 8) buf 9)) (touching (raw-copy-to (+ buf 8) buf 8)) (nowhere (raw-copy-to 0 buf 8))
-           (mapped (raw-write (car q) p 8)) (gone (x/sys-munmap p n)) (unmapped (raw-write (car q) p 8)))
-      (close-pair q)
+           (mapped (raw-write (car q) p 8)) (gone (x/sys-munmap p n)) (unmapped (raw-write (car q) p 8)) (closed (close-pair q)))
       (ffi-free-buf buf 2048)
       (list
+        (eqv "close pair" closed 0)
         (eqv "a new mapping is zeroed" zeroed 0)
         (eqv "write_u64" w 0)
         (eqv "read_u64 of an unaligned word" word 81985529216486895)
@@ -97,9 +186,9 @@
         (eqv "munmap of an unaligned address" (x/sys-munmap 4097 4096) -22)))))
 
 (def- file-checks () -> (list (pair str bool)) !ffi
-  (let* ((cwd (x/AT-FDCWD)) (rw (fxor (x/O-RDWR) (fxor (x/O-CREAT) (x/O-CLOEXEC))))
+  (let* ((cwd (x/AT-FDCWD)) (rw (fx+ (x/O-RDWR) (fx+ (x/O-CREAT) (x/O-CLOEXEC))))
          (made (x/sys-mkdirat cwd "dir" 448)) (again (x/sys-mkdirat cwd "dir" 448))
-         (dir (good "open dir" (x/sys-openat cwd "dir" (fxor (x/o-directory) (x/O-CLOEXEC)) 0)))
+         (dir (good "open dir" (x/sys-openat cwd "dir" (fx+ (x/o-directory) (x/O-CLOEXEC)) 0)))
          (fd (good "create" (x/sys-openat dir "file" rw 384)))
          (wrote (x/sys-write fd "hello, mapping")) (synced (x/sys-fsync fd))
          (p (good "mmap file" (x/sys-mmap 0 4096 3 (x/MAP-SHARED) fd 0)))
@@ -128,28 +217,218 @@
       (eqv "a path with a zero byte" (x/sys-openat cwd (cat "dir" (bytes-byte 0) "x") 0 0) -22)
       (eqv "read of too much" (err-of (x/sys-read 0 268435457)) -22))))
 
+;; Creates a rename fixture and leaves its descriptor open across the rename.
+(def- create-rename-file ((dir i64) (name str) (text str)) -> i64 !ffi
+  (let ((fd (good "create rename fixture" (x/sys-openat dir name (fx+ (x/O-RDWR) (x/O-CREAT)) 384))))
+    (if (fx= (x/sys-write fd text) (len text)) fd (error "short write to rename fixture"))))
+
+;; Reopens a name to observe the current directory entry, not a pre-rename descriptor.
+(def- read-rename-file ((dir i64) (name str)) -> str !ffi
+  (let* ((fd (good "open renamed entry" (x/sys-openat dir name (x/O-RDONLY) 0))) (text (must "read renamed entry" (x/sys-read fd 16))))
+    (x/sys-close fd)
+    text))
+
+;; Drop one trailing newline or carriage return so a harness path with a newline still opens.
+(def- shm-trim ((text str)) -> str
+  (let ((n (len text)))
+    (if (or (fx<= n 0) (not (or (fx= (byte text (fx- n 1)) 10) (fx= (byte text (fx- n 1)) 13))))
+      text
+      (shm-trim (sub text 0 (fx- n 1))))))
+;; Path of the private /dev/shm directory from the host harness, or "" when it is not available.
+;; The harness tries to create it without aborting when /dev/shm is missing or read-only, and records
+;; why it failed in shm-failed. RENAME_EXCHANGE success is demanded in at least one of /dev/shm or the work dir.
+(def- shm-dir () -> str !ffi
+  (let ((fd (x/sys-openat (x/AT-FDCWD) "shm-dir" 0 0)))
+    (if (fx< fd 0) ""
+      (let ((text (must "read shm-dir" (x/sys-read fd 512))))
+        (x/sys-close fd)
+        (shm-trim text)))))
+;; Why the host could not create a /dev/shm directory, or "" when it did. Used in loud diagnostics.
+(def- shm-failed-note () -> str !ffi
+  (let ((fd (x/sys-openat (x/AT-FDCWD) "shm-failed" 0 0)))
+    (if (fx< fd 0) ""
+      (let ((text (must "read shm-failed" (x/sys-read fd 512))))
+        (x/sys-close fd)
+        (shm-trim text)))))
+;; Work dir path from the host harness, or "." when it is not available.
+(def- work-dir () -> str !ffi
+  (let ((fd (x/sys-openat (x/AT-FDCWD) "work-dir" 0 0)))
+    (if (fx< fd 0) "."
+      (let ((text (must "read work-dir" (x/sys-read fd 512))))
+        (x/sys-close fd)
+        (let ((t (shm-trim text))) (if (equal t "") "." t))))))
+;; True when the harness file explicitly allows a missing RENAME_EXCHANGE.
+(def- file-allows? () -> bool !ffi
+  (let ((fd (x/sys-openat (x/AT-FDCWD) "allow-no-exchange" 0 0)))
+    (if (fx< fd 0) nil
+      (let ((text (must "read allow-no-exchange" (x/sys-read fd 64))))
+        (x/sys-close fd)
+        (equal (shm-trim text) "1")))))
+;; True when the process environment carries ALIEN_ALLOW_NO_RENAME_EXCHANGE=1.
+(def- environ-allows? () -> bool !ffi
+  (let ((fd (x/sys-openat (x/AT-FDCWD) "/proc/self/environ" 0 0)))
+    (if (fx< fd 0) nil
+      (let ((text (must "read environ" (x/sys-read fd 8192))))
+        (x/sys-close fd)
+        (s/contains text "ALIEN_ALLOW_NO_RENAME_EXCHANGE=1")))))
+;; True when the caller explicitly allows a missing RENAME_EXCHANGE with a named [SKIP] instead of a loud failure.
+(def- allow-no-exchange? () -> bool !ffi
+  (or (file-allows?) (environ-allows?)))
+
+;; Uses names that would otherwise resolve, so truncating a dirfd or a path could rename the wrong file.
+(def- rename-validation-checks ((src i64) (dst i64)) -> (list (pair str bool)) !ffi
+  (let ((nul (cat "x" (bytes-byte 0) "tail")) (long (s/repeat "x" 4096))
+        (nr (x/RENAME-NOREPLACE)) (ex (x/RENAME-EXCHANGE)) (wh (x/RENAME-WHITEOUT)))
+    (list (eqv "old dirfd must fit in 32 bits" (x/sys-renameat2 (fx+ src 4294967296) "x" dst "x" 0) -9)
+          (eqv "new dirfd must fit in 32 bits" (x/sys-renameat2 src "x" (fx+ dst 4294967296) "x" 0) -9)
+          (eqv "old path rejects NUL" (x/sys-renameat2 src nul dst "x" 0) -22)
+          (eqv "new path rejects NUL" (x/sys-renameat2 src "x" dst nul 0) -22)
+          (eqv "old path rejects 4096 bytes" (x/sys-renameat2 src long dst "x" 0) -36)
+          (eqv "new path rejects 4096 bytes" (x/sys-renameat2 src "x" dst long 0) -36)
+          (eqv "rename rejects flags that would truncate to zero" (x/sys-renameat2 src "x" dst "x" 4294967296) -22)
+          (eqv "rename rejects negative flags" (x/sys-renameat2 src "x" dst "x" -1) -22)
+          (eqv "rename rejects unknown flag bits" (x/sys-renameat2 src "x" dst "x" 8) -22)
+          (eqv "RENAME_EXCHANGE excludes RENAME_NOREPLACE" (x/sys-renameat2 src "x" dst "x" (fx+ ex nr)) -22)
+          (eqv "RENAME_EXCHANGE excludes RENAME_WHITEOUT" (x/sys-renameat2 src "x" dst "x" (fx+ ex wh)) -22)
+          (eqv "RENAME_NOREPLACE is bit 0" nr 1)
+          (eqv "RENAME_EXCHANGE is bit 1" ex 2)
+          (eqv "RENAME_WHITEOUT is bit 2" wh 4)
+          (eqv "RENAME_WHITEOUT can combine with RENAME_NOREPLACE" (x/sys-renameat2 src "missing" dst "x" (fx+ wh nr)) -2))))
+
+;; Minimal RENAME_EXCHANGE probe in base. Returns the raw renameat2 result, or the errno of setup, never an error.
+;; Subdirectory names differ from the full checks below so both can live in the same parent.
+(def- probe-exchange ((base str)) -> i64 !ffi
+  (let ((bfd (x/sys-openat (x/AT-FDCWD) base (x/o-directory) 0)))
+    (if (fx< bfd 0)
+      bfd
+      (let ((m1 (x/sys-mkdirat bfd "probe-a" 448)))
+        (if (fx< m1 0)
+          (progn (x/sys-close bfd) m1)
+          (let ((m2 (x/sys-mkdirat bfd "probe-b" 448)))
+            (if (fx< m2 0)
+              (progn (x/sys-close bfd) m2)
+              (let* ((src (x/sys-openat bfd "probe-a" (x/o-directory) 0))
+                     (dst (x/sys-openat bfd "probe-b" (x/o-directory) 0)))
+                (if (or (fx< src 0) (fx< dst 0))
+                  (progn (if (fx>= src 0) (x/sys-close src) 0) (if (fx>= dst 0) (x/sys-close dst) 0)
+                         (x/sys-close bfd) (if (fx< src 0) src dst))
+                  (let* ((f1 (x/sys-openat src "x" (fx+ (x/O-RDWR) (x/O-CREAT)) 384))
+                         (f2 (x/sys-openat dst "x" (fx+ (x/O-RDWR) (x/O-CREAT)) 384))
+                         (rc
+                           (cond
+                             ((and (fx>= f1 0) (fx>= f2 0))
+                              (raw-renameat2 src "x" dst "x" 2))
+                             ((fx< f1 0) f1)
+                             (t f2))))
+                    (if (fx>= f1 0) (x/sys-close f1) 0)
+                    (if (fx>= f2 0) (x/sys-close f2) 0)
+                    (x/sys-close src)
+                    (x/sys-close dst)
+                    (x/sys-close bfd)
+                    rc))))))))))
+;; Full RENAME_EXCHANGE checks in base, named by where for diagnostics.
+(def- exchange-checks-in ((base str) (where str)) -> (list (pair str bool)) (!ffi !io)
+  (let* ((b (good "open exchange dir" (x/sys-openat (x/AT-FDCWD) base (x/o-directory) 0)))
+         (_a (good "mkdir ex-from" (x/sys-mkdirat b "ex-from" 448)))
+         (_b (good "mkdir ex-to" (x/sys-mkdirat b "ex-to" 448)))
+         (src (good "open ex-from" (x/sys-openat b "ex-from" (x/o-directory) 0)))
+         (dst (good "open ex-to" (x/sys-openat b "ex-to" (x/o-directory) 0)))
+         (first (create-rename-file src "x" "source"))
+         (second (create-rename-file dst "x" "target"))
+         (probe1 (raw-renameat2 src "x" dst "x" 2)) (probe2 (raw-renameat2 src "x" dst "x" 2))
+         (probe-back (and (equal (read-rename-file src "x") "source") (equal (read-rename-file dst "x") "target")))
+         (limit (cat (s/repeat "./" 2047) "x"))
+         (ex (x/sys-renameat2 src limit dst limit (x/RENAME-EXCHANGE)))
+         (swapped (and (equal (read-rename-file src "x") "target") (equal (read-rename-file dst "x") "source")))
+         (closed (close-list (list first second src dst b))))
+    (list (eqv (cat "raw RENAME_EXCHANGE probe on " where) probe1 0)
+          (eqv (cat "raw RENAME_EXCHANGE probe again on " where) probe2 0)
+          (h/ck "raw probe restores both entries" probe-back)
+          (eqv "RENAME_EXCHANGE accepts two 4095-byte paths" ex 0)
+          (h/ck "RENAME_EXCHANGE swaps entries across dirfds" swapped)
+          (eqv "close exchange fixture" closed 0))))
+;; Both directories contain the same basename with different data, and neither is the current directory.
+;; RENAME_EXCHANGE is tried in the private /dev/shm subdir when the harness created one and always in the work dir.
+;; Success in at least one is demanded. When neither succeeds the failure names both locations and both errnos,
+;; unless ALIEN_ALLOW_NO_RENAME_EXCHANGE=1 allows a named [SKIP]. Never consult mount files here.
+(def- rename-checks () -> (list (pair str bool)) (!ffi !io)
+  (let* ((cwd (x/AT-FDCWD)) (_a (good "mkdir rename-from" (x/sys-mkdirat cwd "rename-from" 448)))
+         (_b (good "mkdir rename-to" (x/sys-mkdirat cwd "rename-to" 448)))
+         (src (good "open rename-from" (x/sys-openat cwd "rename-from" (x/o-directory) 0)))
+         (dst (good "open rename-to" (x/sys-openat cwd "rename-to" (x/o-directory) 0)))
+         (first (create-rename-file src "x" "source")) (second (create-rename-file dst "x" "old-dst"))
+         (bad (rename-validation-checks src dst))
+         (nr (x/sys-renameat2 src "x" dst "x" (x/RENAME-NOREPLACE)))
+         (unchanged (and (equal (read-rename-file src "x") "source") (equal (read-rename-file dst "x") "old-dst")))
+         (shm (shm-dir))
+         (note (shm-failed-note))
+         (work (work-dir))
+         (shm-rc (if (equal shm "") 0 (probe-exchange shm)))
+         (work-rc (probe-exchange "."))
+         (shm-ok (and (not (equal shm "")) (fx= shm-rc 0)))
+         (work-ok (fx= work-rc 0))
+         (shm-desc (if (equal shm "") (if (equal note "") "not available" note) (cat "errno " (str shm-rc))))
+         (exchange-checks (cond (shm-ok (exchange-checks-in shm "/dev/shm"))
+                                (work-ok (exchange-checks-in "." work))
+                                ((allow-no-exchange?)
+                                 (progn (print "[SKIP] RENAME_EXCHANGE: no exchange support in /dev/shm or work dir (explicitly allowed)")
+                                        nil))
+                                (t (progn (print (cat "[FAIL] RENAME_EXCHANGE failed in both /dev/shm and work dir: /dev/shm " shm-desc " and work dir " work ": errno " (str work-rc)))
+                                        (error (cat "RENAME_EXCHANGE failed in both /dev/shm and work dir: /dev/shm " shm-desc " and work dir " work ": errno " (str work-rc)))))))
+         (replaced (x/sys-renameat2 src "x" dst "x" 0))
+         (absent (x/sys-openat src "x" (x/O-RDONLY) 0))
+         (new-data (read-rename-file dst "x"))
+         (_r (good-int "rewind overwritten entry" (x/sys-lseek second 0 (x/SEEK-SET))))
+         (old-data (must "read overwritten entry" (x/sys-read second 16)))
+         (moved (x/sys-renameat2 dst "x" cwd "renamed" (x/RENAME-NOREPLACE)))
+         (final-data (read-rename-file cwd "renamed"))
+         (want "source")
+         (want-old "old-dst")
+         (closed (close-list (list first second src dst))))
+    (append bad (append (list (eqv "RENAME_NOREPLACE refuses an existing target" nr -17)
+                              (h/ck "RENAME_NOREPLACE leaves both names unchanged" unchanged))
+      (append exchange-checks
+        (list (eqv "flags 0 replaces an existing entry" replaced 0)
+              (eqv "replacement removes the source name" absent -2)
+              (h/ck "the destination name resolves to the replacement" (equal new-data want))
+              (h/ck "the old destination descriptor still reads the old file" (equal old-data want-old))
+              (eqv "RENAME_NOREPLACE can move to a free name under AT_FDCWD" moved 0)
+              (h/ck "the new name under AT_FDCWD has the moved data" (equal final-data want))
+              (eqv "close rename fixture" closed 0)))))))
+
+;; Descriptor checks from an open pair. Fails fast with a check failure, never a blocking read, when
+;; there is no free gap or dup3 fails.
+(def- fd-checks-with-pair ((a i64) (b i64)) -> (list (pair str bool)) !ffi
+  (let ((base (find-gap 10 (nofile-soft-limit))))
+    (if (fx< base 0)
+      (progn (close-pair (cons a b)) (list (h/ck (cat "no 11-FD gap below limit: base " (str base)) nil)))
+      (let ((dup (x/sys-dup3 a base (x/O-CLOEXEC))))
+        (if (not (fx= dup base))
+          (progn (close-pair (cons a b)) (list (eqv "dup3 to a dynamic free FD" dup base)))
+          (let ((sent (x/sys-write base "via dup")))
+            (if (not (fx= sent 7))
+              (progn (x/sys-close-range base (fx+ base 10) 0) (close-pair (cons a b))
+                (list (eqv "dup3 to a dynamic free FD" dup base) (eqv "write to the copy" sent 7)))
+              (let* ((got (must "read" (x/sys-read b 100)))
+                     (wide (x/sys-close (fx+ a 4294967296)))
+                     (alive (x/sys-write a "x"))
+                     (range (x/sys-close-range base (fx+ base 10) 0))
+                     (checks (list
+                       (eqv "dup3 to a dynamic free FD" dup base) (eqv "write to the copy" sent 7) (h/ck "read from the peer" (equal got "via dup"))
+                       (eqv "dup3 to itself" (x/sys-dup3 a a 0) -22)
+                       (eqv "a descriptor beyond 32 bits" wide -9) (eqv "and its low half stays open" alive 1)
+                       (eqv "close_range" range 0) (eqv "close after close_range" (x/sys-close base) -9)
+                       (eqv "close_range backwards" (x/sys-close-range (fx+ base 10) base 0) -22)
+                       (eqv "fstat of a closed descriptor" (x/filestat-rc (x/sys-fstat base)) -9)
+                       (eqv "FIONREAD" (byte (must "ioctl" (x/sys-ioctl-buf b 21531 "\t\t\t\t")) 0) 1)
+                       (eqv "ioctl of no terminal" (err-of (x/sys-ioctl-buf b 21505 (bytes-concat (list (sub (must "getrandom" (x/sys-getrandom 64)) 0 64))))) -25)
+                       (eqv "ioctl on no descriptor" (x/sys-ioctl -1 21531 0) -9)))
+                     (closed (close-pair (cons a b))))
+                (append checks (list (eqv "close pair" closed 0)))))))))))
 (def- fd-checks () -> (list (pair str bool)) !ffi
-  (let* ((p (fd-pair (x/SOCK-STREAM)))
-         (a (car p))
-         (b (cdr p))
-         (dup (x/sys-dup3 a 50 (x/O-CLOEXEC)))
-         (sent (x/sys-write 50 "via dup"))
-         (got (must "read" (x/sys-read b 100)))
-         (wide (x/sys-close (fx+ a 4294967296)))
-         (alive (x/sys-write a "x"))
-         (range (x/sys-close-range 50 60 0))
-         (checks (list
-           (eqv "dup3" dup 50) (eqv "write to the copy" sent 7) (h/ck "read from the peer" (equal got "via dup"))
-           (eqv "dup3 to itself" (x/sys-dup3 a a 0) -22)
-           (eqv "a descriptor beyond 32 bits" wide -9) (eqv "and its low half stays open" alive 1)
-           (eqv "close_range" range 0) (eqv "close after close_range" (x/sys-close 50) -9)
-           (eqv "close_range backwards" (x/sys-close-range 60 50 0) -22)
-           (eqv "fstat of a closed descriptor" (x/filestat-rc (x/sys-fstat 50)) -9)
-           (eqv "FIONREAD" (byte (must "ioctl" (x/sys-ioctl-buf b 21531 "\t\t\t\t")) 0) 1)
-           (eqv "ioctl of no terminal" (err-of (x/sys-ioctl-buf b 21505 (bytes-concat (list (sub (must "getrandom" (x/sys-getrandom 64)) 0 64))))) -25)
-           (eqv "ioctl on no descriptor" (x/sys-ioctl -1 21531 0) -9))))
-    (close-pair p)
-    checks))
+  (match (x/sys-socketpair (fx+ (x/SOCK-STREAM) (x/SOCK-CLOEXEC)))
+    ((r/Ok p) (fd-checks-with-pair (car p) (cdr p)))
+    ((r/Err e) (list (h/ck (cat "socketpair for dup3 range: " (str e)) nil)))))
 
 ;; FIONREAD and PR_GET_NAME copy to user memory, so valid buffers succeed and invalid addresses get kernel EFAULT.
 (def- syscall-word-checks () -> (list (pair str bool)) !ffi
@@ -176,8 +455,247 @@
                  (eqv "PR_GET_NAME preserves the buffer's high tag bits" (x/sys-prctl 16 (+ tag-only p) 0 0 0) -14))
            nil)))
     (ffi-free-buf p 16)
-    (close-pair q)
-    (append checks alias-checks)))
+    (let ((closed (close-pair q)))
+      (append checks (append alias-checks (list (eqv "close pair" closed 0)))))))
+
+;; Adds the nonblocking bit without disturbing any bit already set.
+(def- with-nonblock ((flags i64)) -> i64
+  (if (fx= (fxand flags (x/O-NONBLOCK)) 0) (fx+ flags (x/O-NONBLOCK)) flags))
+
+;; Checks descriptor flags separately from the open file's status flags.
+(def- memfd-flag-checks ((fd i64)) -> (list (pair str bool)) !ffi
+  (let* ((cloexec (x/sys-fcntl fd (x/F-GETFD) 0))
+         (cleared (x/sys-fcntl fd (x/F-SETFD) 0)) (clear-flags (x/sys-fcntl fd (x/F-GETFD) 0))
+         (restored (x/sys-fcntl fd (x/F-SETFD) (x/FD-CLOEXEC)))
+         (fl (good "F_GETFL" (x/sys-fcntl fd (x/F-GETFL) 0)))
+         (nonblock (x/sys-fcntl fd (x/F-SETFL) (with-nonblock fl)))
+         (fl2 (good "F_GETFL after F_SETFL" (x/sys-fcntl fd (x/F-GETFL) 0)))
+         (repeated (x/sys-fcntl fd (x/F-SETFL) (with-nonblock fl2))))
+    (list (eqv "MFD_CLOEXEC sets FD_CLOEXEC" cloexec (x/FD-CLOEXEC))
+          (eqv "F_SETFD clears FD_CLOEXEC" cleared 0) (eqv "F_GETFD sees it cleared" clear-flags 0)
+          (eqv "F_SETFD restores FD_CLOEXEC" restored 0)
+          (eqv "F_GETFL starts without O_NONBLOCK" (fxand fl (x/O-NONBLOCK)) 0)
+          (eqv "F_SETFL adds O_NONBLOCK" nonblock 0) (eqv "F_GETFL sees just the new bit" fl2 (fx+ fl (x/O-NONBLOCK)))
+          (eqv "F_SETFL sets O_NONBLOCK again" repeated 0)
+          (eqv "adding O_NONBLOCK twice keeps the status flags" (x/sys-fcntl fd (x/F-GETFL) 0) fl2))))
+
+;; F_GETLK takes a pointer to a 32-byte flock. With tagging off the 0xb4 tag must fault on both machines, proving
+;; the wrapper keeps all 64 bits; AArch64 accepts the tag after opting in and x86-64 still rejects it.
+;; Bit 55 (0x0080...) is not a TBI tag bit and must fault on both machines, proving high bits are not masked.
+(def- fcntl-arg-checks ((fd i64)) -> (list (pair str bool)) !ffi
+  (let* ((p (ffi-alloc-buf 32)) (arm (fx= (x/sys-arch) 183))
+         (_off (if arm (good "disable tagged addresses" (x/sys-prctl 55 0 0 0 0)) 0))
+         (_w (ffi-write-u16 p 0 1)) (plain (x/sys-fcntl fd 5 p)) (plain-type (ffi-read-u16 p 0))
+         (_r1 (ffi-write-u16 p 0 1)) (tagged-off (x/sys-fcntl fd 5 (+ 12970366926827028480 p))) (tagged-off-type (ffi-read-u16 p 0))
+         (plain-ex (x/sys-fcntl fd (x/F-GETOWN-EX) p))
+         (tagged-off-ex (x/sys-fcntl fd (x/F-GETOWN-EX) (+ 12970366926827028480 p)))
+         (bit55 (x/sys-fcntl fd 5 (+ 36028797018963968 p)))
+         (bit55-ex (x/sys-fcntl fd (x/F-GETOWN-EX) (+ 36028797018963968 p)))
+         (_on (if arm (good "enable tagged addresses" (x/sys-prctl 55 1 0 0 0)) 0))
+         (_r (ffi-write-u16 p 0 1)) (tagged (x/sys-fcntl fd 5 (+ 12970366926827028480 p))) (tagged-type (ffi-read-u16 p 0))
+         (tagged-ex (x/sys-fcntl fd (x/F-GETOWN-EX) (+ 12970366926827028480 p))))
+    (if arm (good "restore tagged address mode" (x/sys-prctl 55 0 0 0 0)) 0)
+    (ffi-free-buf p 32)
+    (list (eqv "F_GETLK accepts a plain address" plain 0)
+          (eqv "F_GETLK reports F_UNLCK" plain-type 2)
+          (eqv "F_GETLK with 0xb4 tag faults while tagging is off" tagged-off -14)
+          (eqv "F_GETLK with tagging off leaves flock alone" tagged-off-type 1)
+          (eqv "F_GETOWN_EX accepts a plain address" plain-ex 0)
+          (eqv "F_GETOWN_EX with 0xb4 tag faults while tagging is off" tagged-off-ex -14)
+          (eqv "F_GETLK keeps the 0xb4 tag in the argument word" tagged (if arm 0 -14))
+          (eqv "only the architecture supporting tags updates flock" tagged-type (if arm 2 1))
+          (eqv "F_GETOWN_EX keeps the 0xb4 tag in the argument word" tagged-ex (if arm 0 -14))
+          (eqv "F_GETLK with bit 55 set faults on both machines" bit55 -14)
+          (eqv "F_GETOWN_EX with bit 55 set faults on both machines" bit55-ex -14)
+          (eqv "F_SETOWN accepts a signed scalar argument" (x/sys-fcntl fd (x/F-SETOWN) -2147483647) -3)
+          (eqv "fcntl rejects arguments above 64 bits" (x/sys-fcntl fd (x/F-GETFD) 18446744073709551616) -22)
+          (eqv "fcntl rejects arguments below signed 64 bits" (x/sys-fcntl fd (x/F-GETFD) -9223372036854775809) -22))))
+
+;; Sets the owner to this process with F_SETOWN_EX and reads type 1 and the pid back with F_GETOWN_EX.
+;; Also pins and exercises raw F-GETOWN (9) and F-SETOWN: mutating 9 to 10 (F_SETSIG) would not return the pid.
+(def- own-checks ((fd i64)) -> (list (pair str bool)) !ffi
+  (let* ((p (ffi-alloc-buf 32)) (pid (x/sys-getpid))
+         (_t (ffi-write-i32 p 0 1)) (_pid (ffi-write-i32 p 4 pid))
+         (setrc (x/sys-fcntl fd (x/F-SETOWN-EX) p))
+         (_z (ffi-write-i32 p 0 0)) (_zp (ffi-write-i32 p 4 0))
+         (getrc (x/sys-fcntl fd (x/F-GETOWN-EX) p))
+         (back-type (ffi-read-i32 p 0)) (back-pid (ffi-read-i32 p 4))
+         (setown (x/sys-fcntl fd (x/F-SETOWN) pid))
+         (getown (x/sys-fcntl fd (x/F-GETOWN) 0)))
+    (ffi-free-buf p 32)
+    (list (eqv "F_SETOWN_EX with the current pid" setrc 0)
+          (eqv "F_GETOWN_EX after F_SETOWN_EX" getrc 0)
+          (eqv "F-GETOWN is 9" (x/F-GETOWN) 9)
+          (eqv "F-SETOWN with the current pid" setown 0)
+          (eqv "F_GETOWN reads back the pid" getown pid)
+          (h/ck "F_GETOWN_EX reads back the exact type and pid"
+            (and (fx= back-type 1) (fx= back-pid pid) (fx> pid 1))))))
+
+;; Sends only a marker and the sealed file descriptor. The sender drops its descriptor before the peer receives it.
+(def- sealed-peer-checks ((fd i64) (payload str) (seals i64)) -> (list (pair str bool)) !ffi
+  (let* ((p (fd-pair (fx+ (x/SOCK-SEQPACKET) (x/SOCK-NONBLOCK))))
+         (sent (x/sys-sendmsg (car p) "m" (list fd) 0)) (closed (x/sys-close fd))
+         (m (x/sys-recvmsg (cdr p) 1 1 0)) (fds (x/recvmsg-fds m)) (peer (if (null fds) -1 (car fds)))
+         (peer-seals (x/sys-fcntl peer (x/F-GET-SEALS) 0))
+         (data (x/sys-read peer (len payload))) (write-rc (x/sys-write peer "x")))
+    (close-list fds)
+    (let ((pc (close-pair p)))
+      (list (eqv "close pair" pc 0) (eqv "sendmsg sends only the marker" sent 1) (eqv "sender closes its memfd" closed 0)
+          (h/ck "peer receives the marker and one descriptor"
+            (and (fx= (x/recvmsg-rc m) 1) (equal (x/recvmsg-data m) "m") (fx= (length fds) 1)))
+          (eqv "peer F_GET_SEALS sees all seals" peer-seals seals)
+          (h/ck "peer reads the exact bytes from the memfd" (equal (r/result-unwrap-or data "") payload))
+          (eqv "peer cannot write the sealed memfd" write-rc (- (x/EPERM)))))))
+
+;; Full 64-bit offsets on a sparse memfd: 2^60 works without i64 overflow, 2^63 and -1 give -EINVAL.
+;; The -1 case pins syscall-word in sys-ftruncate: without it the value is not sent as a full word and the kernel check fails.
+(def- lseek64-checks () -> (list (pair str bool)) !ffi
+  (let* ((flags (fx+ (x/MFD-CLOEXEC) (x/MFD-ALLOW-SEALING)))
+         (fd (good "memfd for 64-bit offsets" (x/sys-memfd-create "huge" flags)))
+         (two60 1152921504606846976) (two63 9223372036854775808)
+         (neg-trunc (x/sys-ftruncate fd -1))
+         (trunc (x/sys-ftruncate fd two60))
+         (end (x/sys-lseek fd 0 (x/SEEK-END)))
+         (set (x/sys-lseek fd (- two60 1) (x/SEEK-SET)))
+         (cur (x/sys-lseek fd 1 (x/SEEK-CUR)))
+         (back (x/sys-lseek fd -1 (x/SEEK-CUR)))
+         (endback (x/sys-lseek fd -5 (x/SEEK-END)))
+         (beyond (x/sys-lseek fd (+ two60 4096) (x/SEEK-SET)))
+         (here (x/sys-lseek fd 0 (x/SEEK-CUR)))
+         (oor-trunc (x/sys-ftruncate fd two63))
+         (oor-seek (x/sys-lseek fd two63 (x/SEEK-SET))))
+    (good "close huge memfd" (x/sys-close fd))
+    (list (eqv "ftruncate of negative length" neg-trunc -22)
+          (eqv "ftruncate to 2^60 succeeds sparsely" trunc 0)
+          (eqv "lseek SEEK_END returns 2^60" end two60)
+          (eqv "lseek SEEK_SET to 2^60 - 1" set (- two60 1))
+          (eqv "lseek SEEK_CUR 1 reaches 2^60" cur two60)
+          (eqv "lseek SEEK_CUR -1 steps back" back (- two60 1))
+          (eqv "lseek SEEK_END -5 steps back" endback (- two60 5))
+          (eqv "lseek sparse beyond 2^60" beyond (+ two60 4096))
+          (eqv "lseek SEEK_CUR 0 there" here (+ two60 4096))
+          (eqv "ftruncate to 2^63 gives -EINVAL not an exception" oor-trunc -22)
+          (eqv "lseek to 2^63 gives -EINVAL not an exception" oor-seek -22))))
+
+;; True if init holds only kernel policy bits (0 or F_SEAL_EXEC 32), never SEAL, SHRINK, GROW, WRITE or FUTURE_WRITE.
+;; A host with vm.memfd_noexec starts every memfd with 32; the checks below compare with fxxor of init and added seals.
+(def- seal-init-ok? ((init i64)) -> bool (or (fx= init 0) (fx= init 32)))
+;; Each seal on its own memfd, proving SHRINK and GROW are not exchanged and WRITE blocks shared mappings.
+;; Every expected mask is fxxor of the initial mask read right after memfd_create, so a memfd_noexec host (32) passes.
+(def- seal-single-checks () -> (list (pair str bool)) !ffi
+  (let* ((flags (fx+ (x/MFD-CLOEXEC) (x/MFD-ALLOW-SEALING)))
+         (fd-s (good "memfd for SHRINK" (x/sys-memfd-create "shrink" flags)))
+         (init-s (good "initial seals SHRINK" (x/sys-fcntl fd-s (x/F-GET-SEALS) 0)))
+         (_ts (good "truncate shrink memfd" (x/sys-ftruncate fd-s 4096)))
+         (_ss (good "add SHRINK" (x/sys-fcntl fd-s (x/F-ADD-SEALS) (x/F-SEAL-SHRINK))))
+         (seals-s (good "F_GET_SEALS SHRINK" (x/sys-fcntl fd-s (x/F-GET-SEALS) 0)))
+         (shrink-rc (x/sys-ftruncate fd-s 4095))
+         (grow-rc (x/sys-ftruncate fd-s 8192))
+         (_cs (good "close SHRINK memfd" (x/sys-close fd-s)))
+         (fd-g (good "memfd for GROW" (x/sys-memfd-create "grow" flags)))
+         (init-g (good "initial seals GROW" (x/sys-fcntl fd-g (x/F-GET-SEALS) 0)))
+         (_tg (good "truncate grow memfd" (x/sys-ftruncate fd-g 4096)))
+         (_sg (good "add GROW" (x/sys-fcntl fd-g (x/F-ADD-SEALS) (x/F-SEAL-GROW))))
+         (seals-g (good "F_GET_SEALS GROW" (x/sys-fcntl fd-g (x/F-GET-SEALS) 0)))
+         (grow-fail (x/sys-ftruncate fd-g 8192))
+         (write-ok (x/sys-write fd-g "x"))
+         (_cg (good "close GROW memfd" (x/sys-close fd-g)))
+         (fd-w (good "memfd for WRITE" (x/sys-memfd-create "write" flags)))
+         (init-w (good "initial seals WRITE" (x/sys-fcntl fd-w (x/F-GET-SEALS) 0)))
+         (_tw (good "truncate write memfd" (x/sys-ftruncate fd-w 4096)))
+         (_sw (good "add WRITE" (x/sys-fcntl fd-w (x/F-ADD-SEALS) (x/F-SEAL-WRITE))))
+         (seals-w (good "F_GET_SEALS WRITE" (x/sys-fcntl fd-w (x/F-GET-SEALS) 0)))
+         (write-fail (x/sys-write fd-w "x"))
+         (mmap-fail (x/sys-mmap 0 4096 (fx+ (x/PROT-READ) (x/PROT-WRITE)) (x/MAP-SHARED) fd-w 0))
+         (_cw (good "close WRITE memfd" (x/sys-close fd-w)))
+         (fd-seal (good "memfd for SEAL" (x/sys-memfd-create "seal" flags)))
+         (init-l (good "initial seals SEAL" (x/sys-fcntl fd-seal (x/F-GET-SEALS) 0)))
+         (_tseal (good "truncate seal memfd" (x/sys-ftruncate fd-seal 4096)))
+         (_sseal (good "add SEAL" (x/sys-fcntl fd-seal (x/F-ADD-SEALS) (x/F-SEAL-SEAL))))
+         (seals-l (good "F_GET_SEALS SEAL" (x/sys-fcntl fd-seal (x/F-GET-SEALS) 0)))
+         (new-seal-rc (x/sys-fcntl fd-seal (x/F-ADD-SEALS) (x/F-SEAL-FUTURE-WRITE)))
+         (_cseal (good "close SEAL memfd" (x/sys-close fd-seal))))
+    (list (h/ck (cat "initial seals SHRINK is policy only: " (str init-s)) (seal-init-ok? init-s))
+          (eqv "F_GET_SEALS is init xor SHRINK" seals-s (fxxor init-s (x/F-SEAL-SHRINK)))
+          (eqv "SHRINK-only forbids shrink" shrink-rc (- (x/EPERM)))
+          (eqv "SHRINK-only still allows grow" grow-rc 0)
+          (h/ck (cat "initial seals GROW is policy only: " (str init-g)) (seal-init-ok? init-g))
+          (eqv "F_GET_SEALS is init xor GROW" seals-g (fxxor init-g (x/F-SEAL-GROW)))
+          (eqv "GROW-only forbids grow" grow-fail (- (x/EPERM)))
+          (eqv "GROW-only still allows in-place write" write-ok 1)
+          (h/ck (cat "initial seals WRITE is policy only: " (str init-w)) (seal-init-ok? init-w))
+          (eqv "F_GET_SEALS is init xor WRITE" seals-w (fxxor init-w (x/F-SEAL-WRITE)))
+          (eqv "WRITE-only forbids in-place write" write-fail (- (x/EPERM)))
+          (eqv "WRITE-only forbids writable MAP_SHARED" mmap-fail (- (x/EPERM)))
+          (h/ck (cat "initial seals SEAL is policy only: " (str init-l)) (seal-init-ok? init-l))
+          (eqv "F_GET_SEALS is init xor SEAL" seals-l (fxxor init-l (x/F-SEAL-SEAL)))
+          (eqv "SEAL forbids adding FUTURE_WRITE" new-seal-rc (- (x/EPERM))))))
+
+;; FUTURE_WRITE added with an existing writable mapping: write(2) and new mappings fail but the old mapping stays.
+;; Expected seals are init xor FUTURE_WRITE, so a memfd_noexec host passes.
+(def- future-write-checks () -> (list (pair str bool)) !ffi
+  (let* ((flags (fx+ (x/MFD-CLOEXEC) (x/MFD-ALLOW-SEALING)))
+         (fd (good "memfd for FUTURE_WRITE" (x/sys-memfd-create "future" flags)))
+         (init (good "initial seals FUTURE_WRITE" (x/sys-fcntl fd (x/F-GET-SEALS) 0)))
+         (_t (good "truncate future memfd" (x/sys-ftruncate fd 4096)))
+         (existing (good "mmap before FUTURE_WRITE" (x/sys-mmap 0 4096 (fx+ (x/PROT-READ) (x/PROT-WRITE)) (x/MAP-SHARED) fd 0)))
+         (_w0 (ffi-write-bytes existing 8 "before!!"))
+         (_add (good "add FUTURE_WRITE" (x/sys-fcntl fd (x/F-ADD-SEALS) (x/F-SEAL-FUTURE-WRITE))))
+         (seals (good "F_GET_SEALS FUTURE_WRITE" (x/sys-fcntl fd (x/F-GET-SEALS) 0)))
+         (write-fail (x/sys-write fd "x"))
+         (mmap-fail (x/sys-mmap 0 4096 (fx+ (x/PROT-READ) (x/PROT-WRITE)) (x/MAP-SHARED) fd 0))
+         (_w1 (ffi-write-bytes existing 8 "after!!!"))
+         (_seek (good-int "rewind future memfd" (x/sys-lseek fd 0 (x/SEEK-SET))))
+         (back (must "read future memfd" (x/sys-read fd 8)))
+         (_unmap (good "munmap FUTURE_WRITE" (x/sys-munmap existing 4096)))
+         (_close (good "close FUTURE_WRITE memfd" (x/sys-close fd))))
+    (list (eqv "F_SEAL_WRITE is 8" (x/F-SEAL-WRITE) 8)
+          (eqv "F_SEAL_FUTURE_WRITE is 16" (x/F-SEAL-FUTURE-WRITE) 16)
+          (h/ck (cat "initial seals FUTURE_WRITE is policy only: " (str init)) (seal-init-ok? init))
+          (eqv "F_GET_SEALS is init xor FUTURE_WRITE" seals (fxxor init (x/F-SEAL-FUTURE-WRITE)))
+          (eqv "FUTURE_WRITE-only forbids in-place write" write-fail (- (x/EPERM)))
+          (eqv "FUTURE_WRITE-only forbids writable MAP_SHARED" mmap-fail (- (x/EPERM)))
+          (h/ck "FUTURE_WRITE keeps the old mapping writable" (equal back "after!!!")))))
+
+;; Size, fill and seal a memfd, then verify that SCM_RIGHTS preserves the contents and seals.
+(def- memfd-checks () -> (list (pair str bool)) !ffi
+  (let* ((free (next-fd)) (flags (fx+ (x/MFD-CLOEXEC) (x/MFD-ALLOW-SEALING)))
+         (fd (good "memfd_create" (x/sys-memfd-create "sealed" flags))) (flag-checks (memfd-flag-checks fd))
+         (arg-checks (fcntl-arg-checks fd)) (own (own-checks fd)) (wide64 (lseek64-checks)) (single (seal-single-checks)) (future (future-write-checks))
+         (payload (bytes-concat (list "sealed" (bytes-byte 0) (bytes-byte 255) "bytes")))
+         (need (fx+ (x/F-SEAL-SEAL) (fx+ (x/F-SEAL-SHRINK) (fx+ (x/F-SEAL-GROW) (x/F-SEAL-WRITE)))))
+         (initial (good "initial F_GET_SEALS" (x/sys-fcntl fd (x/F-GET-SEALS) 0)))
+         (wide-fd (fx+ fd 4294967296))
+         (checks (list
+           (h/ck (cat "initial seals are policy only: " (str initial)) (seal-init-ok? initial))
+           (eqv "sealing is initially allowed" (fxand initial (x/F-SEAL-SEAL)) 0)
+           (eqv "memfd name with a NUL" (x/sys-memfd-create (cat "a" (bytes-byte 0) "b") flags) -22)
+           (eqv "memfd name of 249 bytes succeeds"
+             (let ((fd249 (x/sys-memfd-create (s/repeat "a" 249) flags)))
+               (if (fx< fd249 0) fd249 (progn (x/sys-close fd249) 1))) 1)
+           (eqv "memfd name over 249 bytes" (x/sys-memfd-create (s/repeat "a" 250) flags) -22)
+           (eqv "memfd flags outside 32 bits" (x/sys-memfd-create "wide" (fx+ 4294967296 flags)) -22)
+           (eqv "ftruncate rejects an oversized descriptor" (x/sys-ftruncate wide-fd 0) -9)
+           (eqv "lseek rejects an oversized descriptor" (x/sys-lseek wide-fd 0 (x/SEEK-SET)) -9)
+           (eqv "fcntl rejects an oversized descriptor" (x/sys-fcntl wide-fd (x/F-GETFD) 0) -9)
+           (eqv "lseek rejects oversized whence" (x/sys-lseek fd 0 4294967296) -22)
+           (eqv "fcntl rejects an oversized command" (x/sys-fcntl fd (fx+ 4294967296 (x/F-GETFD)) 0) -22)
+           (eqv "lseek keeps a 64-bit offset" (x/sys-lseek fd 4294967296 (x/SEEK-SET)) 4294967296)
+           (eqv "ftruncate memfd to 4096" (x/sys-ftruncate fd 4096) 0)
+           (eqv "ftruncate does not change the offset" (x/sys-lseek fd 0 (x/SEEK-CUR)) 4294967296)
+           (eqv "lseek SEEK_END sees the size" (x/sys-lseek fd 0 (x/SEEK-END)) 4096)
+           (eqv "seek to the start for writing" (x/sys-lseek fd 0 (x/SEEK-SET)) 0)
+           (eqv "write before sealing" (x/sys-write fd payload) (len payload))
+           (eqv "rewind before sealing" (x/sys-lseek fd 0 (x/SEEK-SET)) 0)
+           (eqv "F_ADD_SEALS" (x/sys-fcntl fd (x/F-ADD-SEALS) need) 0)
+           (eqv "write after sealing" (x/sys-write fd "x") (- (x/EPERM)))
+           (eqv "a sealed memfd cannot shrink" (x/sys-ftruncate fd 4095) (- (x/EPERM)))
+           (eqv "a sealed memfd cannot grow" (x/sys-ftruncate fd 4097) (- (x/EPERM)))
+           (eqv "a sealed seal mask cannot change" (x/sys-fcntl fd (x/F-ADD-SEALS) 0) (- (x/EPERM)))))
+         ;; Expected seals are init xor need, so a memfd_noexec host (32) passes.
+         (seals (fxxor initial need))
+         (peer-checks (sealed-peer-checks fd payload seals)))
+    (append flag-checks (append arg-checks (append own (append wide64 (append single (append future (append checks peer-checks (list (eqv "sealed memfd transfer leaks no descriptor" (next-fd) free)))))))))))
 
 (def- socket-checks () -> (list (pair str bool)) !ffi
   (let* ((free (next-fd)) (p (fd-pair (x/SOCK-SEQPACKET))) (a (car p)) (b (cdr p))
@@ -215,9 +733,8 @@
     (progn (print "[SKIP] surplus descriptors: qemu-user does not report MSG_CTRUNC") nil)
     (let* ((p (fd-pair (x/SOCK-SEQPACKET))) (a (car p)) (b (cdr p)) (open (next-fd))
            (_s1 (good "send 3" (x/sys-sendmsg a "abc" (list a b a) 0))) (few (x/sys-recvmsg b 3 2 0))
-           (_s2 (good "send 1" (x/sys-sendmsg a "abc" (list a) 0))) (none (x/sys-recvmsg b 3 0 0)) (kept (next-fd)))
-      (close-pair p)
-      (list (eqv "too many descriptors" (x/recvmsg-rc few) -90) (eqv "an unexpected descriptor" (x/recvmsg-rc none) -90)
+           (_s2 (good "send 1" (x/sys-sendmsg a "abc" (list a) 0))) (none (x/sys-recvmsg b 3 0 0)) (kept (next-fd)) (closed (close-pair p)))
+      (list (eqv "close pair" closed 0) (eqv "too many descriptors" (x/recvmsg-rc few) -90) (eqv "an unexpected descriptor" (x/recvmsg-rc none) -90)
             (h/ck "refused messages have no descriptors" (and (null (x/recvmsg-fds few)) (null (x/recvmsg-fds none))))
             (eqv "refused messages leak no descriptor" kept open)))))
 (def- close-list ((fds (list i64))) -> i64 !ffi (if (null fds) 0 (progn (good "close" (x/sys-close (car fds))) (close-list (cdr fds)))))
@@ -276,7 +793,7 @@
 
 (def- poll-checks () -> (list (pair str bool)) !ffi
   (let* ((q (fd-pair (x/SOCK-STREAM))) (a (car q)) (b (cdr q)) (in (x/POLLIN)) (p (ffi-alloc-buf 8))
-         (w (list (x/make-pollfd a in 0) (x/make-pollfd b (fxor in (x/POLLOUT)) 0)))
+         (w (list (x/make-pollfd a in 0) (x/make-pollfd b (fx+ in (x/POLLOUT)) 0)))
          (t0 (x/sys-clock-ns 1)) (idle (x/sys-poll (list (x/make-pollfd a in 0)) 20)) (t1 (x/sys-clock-ns 1))
          (_i (ffi-write-i32 p 0 b)) (_j (ffi-write-u16 p 4 in))
          (now (timed-poll p 1 0)) (wait (timed-poll p 1 1030)) (_k (good "write" (x/sys-write a "!")))
@@ -303,7 +820,7 @@
 
 (def- signal-checks () -> (list (pair str bool)) !ffi
   (let* ((me (x/sys-getpid)) (sigs (list (x/SIGTERM) (x/SIGCHLD) 10 13)) (blocked (x/sys-sigprocmask (x/SIG-BLOCK) sigs))
-         (fd (good "signalfd4" (x/sys-signalfd4 -1 (cons 15 sigs) (fxor (x/O-NONBLOCK) (x/O-CLOEXEC)))))
+         (fd (good "signalfd4" (x/sys-signalfd4 -1 (cons 15 sigs) (fx+ (x/O-NONBLOCK) (x/O-CLOEXEC)))))
          (none (err-of (x/sys-read-siginfo fd))) (killed (x/sys-kill me (x/SIGTERM)))
          (polled (x/pollres-rc (x/sys-poll (list (x/make-pollfd fd (x/POLLIN) 0)) 1000)))
          (term (x/sys-read-siginfo fd))
@@ -355,9 +872,9 @@
              (killed (in-child 0 (lambda () -> i64 (progn (x/sys-kill (x/sys-getpid) (x/SIGKILL)) 3))))
              (inherited (cat "test ! -e /proc/self/fd/" (str a) " && exit 9"))
              (closed (shell inherited ready)) (hidden (recv-exec a b 0)) (explicit (recv-exec a b 1073741824))
-             (kept (shell inherited (lambda () -> i64 (progn (x/sys-dup3 a 51 0) (x/sys-dup3 51 a 0) 0)))))
-        (close-pair q)
+             (kept (shell inherited (lambda () -> i64 (progn (x/sys-dup3 a 51 0) (x/sys-dup3 51 a 0) 0)))) (pc2 (close-pair q)))
         (list
+          (eqv "close pair" pc2 0)
           (h/ck "fork gives a child" (fx> pid 0)) (eqv "wait4 with WNOHANG" running 0)
           (h/ck "wait4 returns the child and its code" (and (fx= (x/waitres-pid w) pid) (fx= (x/wait-code (x/waitres-status w)) 5)))
           (eqv "wait4 without children" gone -10) (eqv "a killed child" killed 137)
@@ -455,13 +972,18 @@
 ;; Runs all sections. Returns the number of failed checks.
 (def live () -> i64 (!io !ffi !try)
   (print (cat "machine " (str (x/sys-arch))))
-  (let ((sums (h/sum-sections (list
+  (let* ((before (fd-snapshot))
+         (sums (h/sum-sections (list
           (h/section "clocks and randomness" (clock-checks)) (h/section "memory" (memory-checks)) (h/section "files" (file-checks))
-          (h/section "descriptors" (fd-checks)) (h/section "syscall words" (syscall-word-checks)) (h/section "sockets" (socket-checks)) (h/section "surplus descriptors" (surplus-checks))
+          (h/section "renameat2" (rename-checks)) (h/section "descriptors" (fd-checks)) (h/section "sealed memfd" (memfd-checks))
+          (h/section "syscall words" (syscall-word-checks)) (h/section "sockets" (socket-checks)) (h/section "surplus descriptors" (surplus-checks))
           (h/section "poll" (append (poll-checks) (poll-maps-checks)))
           (h/section "signals" (signal-checks)) (h/section "processes" (process-checks))
-          (h/section "credentials and limits" (credential-checks)) (h/section "mounts and reboot" (mount-checks))))))
-    (print (cat "live: " (str (at sums 0)) " checks, " (str (at sums 1)) " failed"))
-    (at sums 1)))
+          (h/section "credentials and limits" (credential-checks)) (h/section "mounts and reboot" (mount-checks)))))
+         (after (fd-snapshot))
+         (leak (h/section "descriptor snapshot" (list (h/ck "open FD set before equals after" (fd-set-equal? before after)))))
+         (total (fx+ (at sums 0) (at leak 0))) (failed (fx+ (at sums 1) (at leak 1))))
+    (print (cat "live: " (str total) " checks, " (str failed) " failed"))
+    failed))
 
 (export-c "lt_main" live () -> i64 :on-error 89)

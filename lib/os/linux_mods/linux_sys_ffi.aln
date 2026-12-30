@@ -8,6 +8,10 @@
 ;;; misread, and answer with its usual errors: a descriptor beyond 32 bits is -EBADF instead of another descriptor, a
 ;;; string with a zero byte is -EINVAL, and a uid or gid of 2^32 - 1 is -EINVAL instead of "no change", which is -1.
 ;;; Nothing here retries after -EINTR except sys-getrandom.
+;;;
+;;; Linux's raw F_GETOWN (cmd 9) breaks the >= 0 / -errno rule: for process-group ownership it returns -pgid (for
+;;; example -1 for pgid 1, which collides with -EPERM). Callers that need ownership must use F_GETOWN_EX (16) and
+;;; F_SETOWN_EX (15) through sys-fcntl instead, which report the owner in a struct and are unambiguous.
 
 (module os.linux_sys_ffi
   (import result :as r)
@@ -17,14 +21,18 @@
           RecvMsg make-recvmsg recvmsg-rc recvmsg-data recvmsg-fds
           SigInfo make-siginfo siginfo-signo siginfo-pid siginfo-uid siginfo-status
           FileStat make-filestat filestat-rc filestat-mode filestat-size filestat-dev filestat-ino filestat-nlink filestat-uid filestat-gid
-          EINTR EBADF EINVAL EMSGSIZE AT-FDCWD O-RDONLY O-WRONLY O-RDWR O-CREAT O-NONBLOCK O-CLOEXEC o-directory o-nofollow
+          EPERM EINTR EBADF EINVAL EMSGSIZE AT-FDCWD O-RDONLY O-WRONLY O-RDWR O-CREAT O-NONBLOCK O-CLOEXEC o-directory o-nofollow
+          RENAME-NOREPLACE RENAME-EXCHANGE RENAME-WHITEOUT
+          MFD-CLOEXEC MFD-ALLOW-SEALING SEEK-SET SEEK-CUR SEEK-END F-GETFD F-SETFD F-GETFL F-SETFL FD-CLOEXEC
+          F-SETOWN F-GETOWN F-SETOWN-EX F-GETOWN-EX F-ADD-SEALS F-GET-SEALS F-SEAL-SEAL F-SEAL-SHRINK F-SEAL-GROW F-SEAL-WRITE
+          F-SEAL-FUTURE-WRITE
           SOCK-STREAM SOCK-DGRAM SOCK-SEQPACKET SOCK-NONBLOCK SOCK-CLOEXEC POLLIN POLLOUT POLLERR POLLHUP
           SIGKILL SIGTERM SIGCHLD WNOHANG CLONE-NEWIPC CLONE-NEWNET CLOCK-REALTIME CLOCK-MONOTONIC PROT-READ PROT-WRITE
           MAP-SHARED MAP-PRIVATE MAP-ANONYMOUS SIG-BLOCK SIG-UNBLOCK SIG-SETMASK
           sys-arch sys-mount sys-umount2 sys-sync sys-reboot sys-fork sys-execve sys-spawn sys-wait4 wait-code sys-kill
           sys-exit-group sys-getpid sys-sched-yield sys-setgroups sys-setresgid sys-setresuid sys-capset sys-prctl
-          sys-setrlimit sys-getrlimit sys-openat sys-close sys-read sys-write sys-fstat sys-mkdirat sys-fsync sys-dup3
-          sys-close-range sys-ioctl sys-ioctl-buf sys-mmap sys-mmap-anon sys-munmap sys-poll sys-signalfd4
+          sys-setrlimit sys-getrlimit sys-openat sys-renameat2 sys-close sys-read sys-write sys-fstat sys-mkdirat sys-fsync sys-dup3
+          sys-memfd-create sys-ftruncate sys-lseek sys-fcntl sys-close-range sys-ioctl sys-ioctl-buf sys-mmap sys-mmap-anon sys-munmap sys-poll sys-signalfd4
           sys-read-siginfo sys-sigprocmask sys-socketpair sys-sendmsg sys-recvmsg sys-clock-ns sys-nanosleep sys-getrandom)
 
   ;; ---- Leaves ----
@@ -49,9 +57,14 @@
   (extern-c c-prctl "als_linux_prctl" ((opt i64) (a2 u64) (a3 u64) (a4 u64) (a5 u64)) -> i64)
   (extern-c c-prlimit64 "als_linux_prlimit64" ((pid i64) (resource i64) (new c-ptr) (old c-ptr)) -> i64)
   (extern-c c-openat "als_linux_openat" ((dirfd i64) (path c-str) (flags i64) (mode i64)) -> i64)
+  (extern-c c-renameat2 "als_linux_renameat2" ((olddirfd i64) (oldpath c-str) (newdirfd i64) (newpath c-str) (flags i64)) -> i64)
   (extern-c c-close "als_linux_close" ((fd i64)) -> i64)
   (extern-c c-read "als_linux_read" ((fd i64) (buf c-ptr) (n i64)) -> i64)
   (extern-c c-write "als_linux_write" ((fd i64) (buf c-ptr) (n i64)) -> i64)
+  (extern-c c-memfd-create "als_linux_memfd_create" ((name c-str) (flags i64)) -> i64)
+  (extern-c c-ftruncate "als_linux_ftruncate" ((fd i64) (length u64)) -> i64)
+  (extern-c c-lseek "als_linux_lseek" ((fd i64) (offset u64) (whence i64)) -> i64)
+  (extern-c c-fcntl "als_linux_fcntl" ((fd i64) (cmd i64) (arg u64)) -> i64)
   (extern-c c-fstat "als_linux_fstat" ((fd i64) (st c-ptr)) -> i64)
   (extern-c c-mkdirat "als_linux_mkdirat" ((dirfd i64) (path c-str) (mode i64)) -> i64)
   (extern-c c-fsync "als_linux_fsync" ((fd i64)) -> i64)
@@ -72,6 +85,8 @@
 
   ;; ---- Constants with one value on both machines ----
 
+  ;; Permission denied for an operation such as writing to a sealed memfd.
+  (def EPERM () -> i64 1)
   (def EINTR () -> i64 4)
   (def EBADF () -> i64 9)
   (def EINVAL () -> i64 22)
@@ -83,6 +98,55 @@
   (def O-CREAT () -> i64 64)
   (def O-NONBLOCK () -> i64 2048)
   (def O-CLOEXEC () -> i64 524288)
+  ;; Fail with -EEXIST instead of replacing the target.
+  (def RENAME-NOREPLACE () -> i64 1)
+  ;; Swap two existing entries; cannot be combined with other flags.
+  (def RENAME-EXCHANGE () -> i64 2)
+  ;; Leave a whiteout at the old name on a supporting file system.
+  (def RENAME-WHITEOUT () -> i64 4)
+  ;; Create the memfd with close-on-exec set on its descriptor.
+  (def MFD-CLOEXEC () -> i64 1)
+  ;; Create the memfd without F_SEAL_SEAL, so seals can be added later.
+  (def MFD-ALLOW-SEALING () -> i64 2)
+  ;; Seek relative to the start of the file.
+  (def SEEK-SET () -> i64 0)
+  ;; Seek relative to the current file offset.
+  (def SEEK-CUR () -> i64 1)
+  ;; Seek relative to the end of the file.
+  (def SEEK-END () -> i64 2)
+  ;; Read descriptor flags, which are local to this descriptor.
+  (def F-GETFD () -> i64 1)
+  ;; Set descriptor flags, which are local to this descriptor.
+  (def F-SETFD () -> i64 2)
+  ;; Read file status flags from the open file description.
+  (def F-GETFL () -> i64 3)
+  ;; Change mutable file status flags on the open file description.
+  (def F-SETFL () -> i64 4)
+  ;; Close this descriptor on successful execve.
+  (def FD-CLOEXEC () -> i64 1)
+  ;; Set the owner (pid or -pgid) that receives SIGIO/SIGURG. Negative values address a process group.
+  (def F-SETOWN () -> i64 8)
+  ;; Read the owner set by F-SETOWN. For a process group the kernel returns -pgid, which collides with -errno; prefer
+  ;; F-GETOWN-EX.
+  (def F-GETOWN () -> i64 9)
+  ;; Set the owner through a struct f_owner_ex, which distinguishes a process from a group unambiguously.
+  (def F-SETOWN-EX () -> i64 15)
+  ;; Read the owner into a struct f_owner_ex. Unlike raw F-GETOWN this never collides with -errno.
+  (def F-GETOWN-EX () -> i64 16)
+  ;; Add seals to a sealable file. Seals cannot be removed.
+  (def F-ADD-SEALS () -> i64 1033)
+  ;; Read the file's seal mask.
+  (def F-GET-SEALS () -> i64 1034)
+  ;; Prevent further changes to the seal mask.
+  (def F-SEAL-SEAL () -> i64 1)
+  ;; Disallow reducing file size.
+  (def F-SEAL-SHRINK () -> i64 2)
+  ;; Disallow increasing file size.
+  (def F-SEAL-GROW () -> i64 4)
+  ;; Disallow writes and new writable shared mappings.
+  (def F-SEAL-WRITE () -> i64 8)
+  ;; Blocks write(2) and new writable shared mappings, but existing writable mappings stay writable.
+  (def F-SEAL-FUTURE-WRITE () -> i64 16)
   (def SOCK-STREAM () -> i64 1)
   (def SOCK-DGRAM () -> i64 2)
   (def SOCK-SEQPACKET () -> i64 5)
@@ -118,6 +182,8 @@
       v))
   ;; True for a value that the kernel reads as the same 32-bit descriptor.
   (def- fd? ((fd i64)) -> bool (and (fx>= fd -2147483648) (fx<= fd 2147483647)))
+  ;; True if the kernel reads the same value through an unsigned 32-bit argument.
+  (def- u32? ((v i64)) -> bool (and (fx>= v 0) (fx<= v 4294967295)))
   ;; True for a uid or gid, or -1 for no change.
   (def- id? ((v i64)) -> bool (and (fx>= v -1) (fx< v 4294967295)))
   ;; True if all of vs are ids, which excludes -1.
@@ -280,6 +346,13 @@
   ;; openat(2) with flags such as O-RDWR and O-CLOEXEC. mode counts only for a new file.
   (def sys-openat ((dirfd i64) (path str) (flags i64) (mode i64)) -> i64 !ffi
     (let ((e (cstr-err path))) (cond ((not (fd? dirfd)) -9) ((fx< e 0) e) (t (c-openat dirfd path flags mode)))))
+  ;; Atomically rename relative to the given dirfds (or AT-FDCWD). Flags 0 allows replacing the target.
+  (def sys-renameat2 ((olddirfd i64) (oldpath str) (newdirfd i64) (newpath str) (flags i64)) -> i64 !ffi
+    (cond ((not (and (fd? olddirfd) (fd? newdirfd))) -9)
+          ((not (or (fx= flags 0) (fx= flags (RENAME-NOREPLACE)) (fx= flags (RENAME-EXCHANGE))
+                    (fx= flags (RENAME-WHITEOUT)) (fx= flags (fx+ (RENAME-NOREPLACE) (RENAME-WHITEOUT))))) -22)
+          (t (let ((e (cstrs-err (list oldpath newpath))))
+               (if (fx< e 0) e (c-renameat2 olddirfd oldpath newdirfd newpath flags))))))
   ;; mkdirat(2).
   (def sys-mkdirat ((dirfd i64) (path str) (mode i64)) -> i64 !ffi
     (let ((e (cstr-err path))) (cond ((not (fd? dirfd)) -9) ((fx< e 0) e) (t (c-mkdirat dirfd path mode)))))
@@ -303,6 +376,32 @@
           (t (with-buf (room (len data)) (lambda ((p int)) -> i64
                (ffi-write-bytes p (len data) data)
                (c-write fd p (len data)))))))
+  ;; Creates an anonymous RAM-backed file. Linux limits its name to 249 bytes, excluding the terminator.
+  (def sys-memfd-create ((name str) (flags i64)) -> i64 !ffi
+    (cond ((or (not (u32? flags)) (fx> (len name) 249) (fx>= (bytes-find-byte name 0 0) 0)) -22)
+          (t (c-memfd-create name flags))))
+  ;; Resizes the file to length bytes without changing its current offset. length is a full signed 64-bit int; values
+  ;; outside [-2^63, 2^63 - 1] give -EINVAL instead of raising.
+  (def sys-ftruncate ((fd i64) (length int)) -> i64 !ffi
+    (cond ((not (fd? fd)) -9)
+          ((or (< length -9223372036854775808) (> length 9223372036854775807)) -22)
+          (t (c-ftruncate fd (syscall-word length)))))
+  ;; Sets and returns the file offset in bytes as a full signed 64-bit int, so sparse offsets like 2^60 work without
+  ;; i64 overflow. whence is relative to the start, current offset or end, for example. Out-of-range offsets give
+  ;; -EINVAL instead of raising.
+  (def sys-lseek ((fd i64) (offset int) (whence i64)) -> int !ffi
+    (cond ((not (fd? fd)) -9)
+          ((not (u32? whence)) -22)
+          ((or (< offset -9223372036854775808) (> offset 9223372036854775807)) -22)
+          (t (c-lseek fd (syscall-word offset) whence))))
+  ;; Runs a descriptor command with a raw 64-bit argument, including tagged pointers or signed scalar values.
+  ;; Pass 0 for F-GETFD, F-GETFL and F-GET-SEALS. Linux's raw F_GETOWN (9) returns -pgid for process-group ownership
+  ;; (for example -1 for pgid 1 collides with -EPERM), violating the >= 0 / -errno rule; use F_GETOWN_EX (16) and
+  ;; F_SETOWN_EX (15) instead, which are unambiguous and work through sys-fcntl.
+  (def sys-fcntl ((fd i64) (cmd i64) (arg int)) -> i64 !ffi
+    (cond ((not (fd? fd)) -9)
+          ((or (not (u32? cmd)) (< arg -9223372036854775808) (> arg 18446744073709551615)) -22)
+          (t (c-fcntl fd cmd (syscall-word arg)))))
   ;; Return value and the main fields of struct stat, which are 0 after an error.
   (struct FileStat (rc i64) (mode i64) (size int) (dev int) (ino int) (nlink int) (uid i64) (gid i64))
   ;; fstat(2).
