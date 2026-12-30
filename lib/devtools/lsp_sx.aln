@@ -69,12 +69,6 @@
       ((SList _ _ ks) ks)
       (_ nil)))
 
-  ;; True for a list node.
-  (def- sx-list-p ((x Sx)) -> bool
-    (match x
-      ((SList _ _ _) t)
-      (_ nil)))
-
   ;; Head symbol of a list node, or "".
   (def sx-head ((x Sx)) -> str
     (let ((ks (sx-kids x)))
@@ -94,7 +88,7 @@
 
   ;; Adds a datum to a frame, applying and clearing its pending prefixes.
   (def frm-add ((f Frm) (x Sx)) -> Frm
-    (make-frm (frm-kind f) (frm-s f) (cons (wrap-pfx x (frm-pfx f)) (frm-items f)) nil))
+    (make-frm (frm-kind f) (frm-s f) (cons (if (null (frm-pfx f)) x (wrap-pfx x (frm-pfx f))) (frm-items f)) nil))
 
   ;; Pushes a quote prefix onto a frame.
   (def frm-quote ((f Frm) (kind str) (off i64)) -> Frm
@@ -145,12 +139,13 @@
       ((effect-sx-p (car xs)) (header-end (cdr xs) (sx-end (car xs)) (append (reverse (effect-names (car xs))) effs)))
       (t (cons end (reverse effs)))))
 
-  ;; Name node of a definition: the atom itself, or the head of a generic header (name tp ... !e).
+  ;; Name node of a definition or binding spec: the atom itself, or the head of a header such as (x Type ...).
   (def name-node ((x Sx)) -> (r/Option Sx)
-    (cond
-      ((sx-sym-p x) (r/Some x))
-      ((and (sx-list-p x) (not (null (sx-kids x))) (sx-sym-p (car (sx-kids x)))) (r/Some (car (sx-kids x))))
-      (t (r/None))))
+    (match x
+      ((SAtom _ _ _) (r/Some x))
+      ((SBar _ _ _) (r/Some x))
+      ((SList _ _ ks) (if (and (not (null ks)) (sx-sym-p (car ks))) (r/Some (car ks)) (r/None)))
+      (_ (r/None))))
 
   ;; Collapsed source text of a whole form, clipped for display.
   (def form-text ((s str) (x Sx)) -> str
@@ -168,25 +163,28 @@
   (def form-at ((forms (list Sx)) (off i64)) -> (r/Option Sx)
     (cond
       ((null forms) (r/None))
-      ((and (fx<= (sx-start (car forms)) off) (fx<= off (sx-end (car forms)))) (r/Some (car forms)))
+      ((inside-p (car forms) off) (r/Some (car forms)))
       ((fx> (sx-start (car forms)) off) (r/None))
       (t (form-at (cdr forms) off))))
-
-  ;; Binding name node of a parameter or binding spec: x, or the head of (x Type ...).
-  (def- binder-node ((p Sx)) -> (r/Option Sx)
-    (cond
-      ((sx-sym-p p) (r/Some p))
-      ((and (sx-list-p p) (not (null (sx-kids p))) (sx-sym-p (car (sx-kids p))))
-       (r/Some (car (sx-kids p))))
-      (t (r/None))))
 
   ;; No binder found.
   (def lb-none () -> LB
     (make-lb nil -1 -1 -1 -1 ""))
 
-  ;; True when off falls inside node x.
+  ;; True when off falls inside node x, reading its span in one match instead of two accessor calls.
   (def- inside-p ((x Sx) (off i64)) -> bool
-    (and (fx>= off (sx-start x)) (fx<= off (sx-end x))))
+    (match x
+      ((SAtom a e _) (and (fx>= off a) (fx<= off e)))
+      ((SStr a e _) (and (fx>= off a) (fx<= off e)))
+      ((SBar a e _) (and (fx>= off a) (fx<= off e)))
+      ((SList a e _) (and (fx>= off a) (fx<= off e)))
+      ((SVec a e _) (and (fx>= off a) (fx<= off e)))
+      ((SQuote a e _ _) (and (fx>= off a) (fx<= off e)))))
+
+  ;; Child count capped at three, which is all the binder tests below ask for; counting a wide module form in
+  ;; full on every scope walk made hover and references pay for siblings they never look at.
+  (def- n3 ((ks (list Sx))) -> i64
+    (cond ((null ks) 0) ((null (cdr ks)) 1) ((null (cdr (cdr ks))) 2) (t 3)))
 
   ;; True for a lambda-list marker such as &rest (not a binder).
   (def- marker-p ((x Sx)) -> bool
@@ -196,7 +194,7 @@
   (def- params-bind ((ps (list Sx)) (name str) (scope Sx) (what str) (best LB)) -> LB
     (if (null ps)
       best
-      (match (if (marker-p (car ps)) (r/None) (binder-node (car ps)))
+      (match (if (marker-p (car ps)) (r/None) (name-node (car ps)))
         ((r/Some b)
          (if (equal (sx-sym b) name)
            (make-lb t (sx-start b) (sx-end b) (sx-start scope) (sx-end scope) what)
@@ -208,7 +206,7 @@
     (if (null xs)
       best
       (let* ((b (car xs))
-             (bn (if (and (sx-list-p b) (not (null (sx-kids b)))) (binder-node (car (sx-kids b))) (r/None))))
+             (bn (if (not (null (sx-kids b))) (name-node (car (sx-kids b))) (r/None))))
         (let-bind (cdr xs) bend name scope off seq
           (match bn
             ((r/Some nd)
@@ -237,7 +235,7 @@
   (def- match-clause-at ((cls (list Sx)) (off i64)) -> (r/Option Sx)
     (cond
       ((null cls) (r/None))
-      ((and (sx-list-p (car cls)) (not (null (sx-kids (car cls)))) (inside-p (car cls) off)) (r/Some (car cls)))
+      ((and (not (null (sx-kids (car cls)))) (inside-p (car cls) off)) (r/Some (car cls)))
       (t (match-clause-at (cdr cls) off))))
 
   ;; Worklist item for O(1)-stack match-pattern walks on Wasm32 --wasm-no-tail-call.
@@ -322,22 +320,33 @@
       ((inside-p (car ks) off) (car ks))
       (t (first-inside (cdr ks) off))))
 
-  ;; Binder of name introduced by list node x (kids ks, head symbol head, n kids) and visible at off, else best.
-  (def- binder-here ((x Sx) (ks (list Sx)) (head str) (n i64) (cx (fn (str) bool)) (name str) (off i64) (best LB)) -> LB
+  ;; Binding form a head symbol names, shared by the three scope walks: 1 definition, 2 lambda, 3 let or par-let,
+  ;; 4 let*, 5 bind or mv-let, 6 match, and 0 for everything else. The length test rejects most heads at once.
+  (def- binder-kind ((h str)) -> i64
     (cond
-      ((and (fx>= n 3) (or (equal head "def") (equal head "def-") (equal head "defun") (equal head "defun-local")
-                           (equal head "defmacro"))
+      ((fx= (len h) 3) (cond ((equal h "def") 1) ((equal h "let") 3) (t 0)))
+      ((fx= (len h) 4) (cond ((equal h "def-") 1) ((equal h "let*") 4) ((equal h "bind") 5) (t 0)))
+      ((fx= (len h) 5) (cond ((equal h "defun") 1) ((equal h "match") 6) (t 0)))
+      ((fx= (len h) 6) (cond ((equal h "lambda") 2) ((equal h "mv-let") 5) (t 0)))
+      ((or (equal h "defun-local") (equal h "defmacro")) 1)
+      ((equal h "par-let") 3)
+      (t 0)))
+
+  ;; Binder of name introduced by list node x (kids ks, binder kind k, n kids capped at three) and visible at off, else best.
+  (def- binder-here ((x Sx) (ks (list Sx)) (k i64) (n i64) (cx (fn (str) bool)) (name str) (off i64) (best LB)) -> LB
+    (cond
+      ((and (fx>= n 3) (fx= k 1)
             (fx>= off (sx-start (car (cdr (cdr ks))))))
        (params-bind (sx-kids (car (cdr (cdr ks)))) name x "parameter" best))
-      ((and (fx>= n 2) (equal head "lambda") (fx>= off (sx-start (car (cdr ks)))))
+      ((and (fx>= n 2) (fx= k 2) (fx>= off (sx-start (car (cdr ks)))))
        (params-bind (sx-kids (car (cdr ks))) name x "parameter" best))
-      ((and (fx>= n 2) (or (equal head "let") (equal head "let*") (equal head "par-let")))
+      ((and (fx>= n 2) (or (fx= k 3) (fx= k 4)))
        (let ((bs (car (cdr ks))))
-         (let-bind (sx-kids bs) (sx-end bs) name x off (equal head "let*") best)))
-      ((and (fx>= n 3) (or (equal head "bind") (equal head "mv-let"))
+         (let-bind (sx-kids bs) (sx-end bs) name x off (fx= k 4) best)))
+      ((and (fx>= n 3) (fx= k 5)
             (or (fx>= off (sx-end (car (cdr (cdr ks))))) (inside-p (car (cdr ks)) off)))
        (params-bind (sx-kids (car (cdr ks))) name x "multiple-value binding" best))
-      ((and (fx>= n 3) (equal head "match"))
+      ((and (fx>= n 3) (fx= k 6))
        (match (match-clause-at (cdr (cdr ks)) off)
          ((r/Some cl) (pat-bind (car (sx-kids cl)) cx name cl 0 best))
          (_ best)))
@@ -350,7 +359,7 @@
       best
       (match x
         ((SList _ _ ks)
-         (let* ((b1 (binder-here x ks (if (null ks) "" (sx-sym (car ks))) (length ks) cx name off best))
+         (let* ((b1 (binder-here x ks (binder-kind (if (null ks) "" (sx-sym (car ks)))) (n3 ks) cx name off best))
                 (kid (first-inside ks off)))
            (if (null kid) b1 (local-binder kid cx name off (fx+ depth 1) b1))))
         ((SVec _ _ ks)
@@ -408,7 +417,7 @@
              (fb-work rest cx name (rev-onto ps done))
              (match x
                ((SList _ _ ks)
-                (let ((ps1 (fb-here x ks (if (null ks) "" (sx-sym (car ks))) (length ks) cx name ps)))
+                (let ((ps1 (fb-here x ks (binder-kind (if (null ks) "" (sx-sym (car ks)))) (n3 ks) cx name ps)))
                   (fb-work (cons (FbKids ks ps1 depth) rest) cx name done)))
                ((SVec _ _ ks) (fb-work (cons (FbKids ks ps depth) rest) cx name done))
                ((SQuote _ _ _ y)
@@ -433,27 +442,26 @@
   (def- fb-node ((x Sx) (cx (fn (str) bool)) (name str) (ps (list (pair i64 LB))) (depth i64)) -> (list (pair i64 LB))
     (fb-work (list (FbNode x ps depth)) cx name nil))
 
-  ;; The pairs with the binder list node x (kids ks, head symbol head, n kids) introduces at each offset, as binder-here
+  ;; The pairs with the binder list node x (kids ks, binder kind k, n kids) introduces at each offset, as binder-here
   ;; finds it: the parameter, binding or clause list is scanned once per node and merged with the sorted pairs, so a
   ;; wide let, match or parameter list stays linear; the pairs come back unchanged when nothing there binds name.
-  (def- fb-here ((x Sx) (ks (list Sx)) (head str) (n i64) (cx (fn (str) bool)) (name str) (ps (list (pair i64 LB))))
+  (def- fb-here ((x Sx) (ks (list Sx)) (k i64) (n i64) (cx (fn (str) bool)) (name str) (ps (list (pair i64 LB))))
     -> (list (pair i64 LB))
     (cond
-      ((and (fx>= n 3) (or (equal head "def") (equal head "def-") (equal head "defun") (equal head "defun-local")
-                           (equal head "defmacro")))
+      ((and (fx>= n 3) (fx= k 1))
        (let ((pl (car (cdr (cdr ks))))) (fb-set ps (sx-start pl) 0 -1 (params-bind (sx-kids pl) name x "parameter" (lb-none)) nil)))
-      ((and (fx>= n 2) (equal head "lambda"))
+      ((and (fx>= n 2) (fx= k 2))
        (let ((pl (car (cdr ks)))) (fb-set ps (sx-start pl) 0 -1 (params-bind (sx-kids pl) name x "parameter" (lb-none)) nil)))
-      ((and (fx>= n 2) (or (equal head "let") (equal head "let*") (equal head "par-let")))
+      ((and (fx>= n 2) (or (fx= k 3) (fx= k 4)))
        (let* ((bs (car (cdr ks)))
-              (seq (equal head "let*"))
+              (seq (fx= k 4))
               (rms (let-ms (sx-kids bs) name x nil)))
          (if (null rms) ps (fb-let (reverse rms) (sx-end bs) seq (if seq (lb-none) (cdr (car rms))) ps nil))))
-      ((and (fx>= n 3) (or (equal head "bind") (equal head "mv-let")))
+      ((and (fx>= n 3) (fx= k 5))
        (let ((vs (car (cdr ks))))
          (fb-set ps (sx-end (car (cdr (cdr ks)))) (sx-start vs) (sx-end vs)
            (params-bind (sx-kids vs) name x "multiple-value binding" (lb-none)) nil)))
-      ((and (fx>= n 3) (equal head "match")) (fb-match (cdr (cdr ks)) cx name ps nil))
+      ((and (fx>= n 3) (fx= k 6)) (fb-match (cdr (cdr ks)) cx name ps nil))
       (t ps)))
 
   ;; The pairs with binder lb (when found) at the offsets from from on or inside [a, b]; acc is reversed.
@@ -469,7 +477,7 @@
     (if (null xs)
       acc
       (let-ms (cdr xs) name scope
-        (match (if (and (sx-list-p (car xs)) (not (null (sx-kids (car xs))))) (binder-node (car (sx-kids (car xs)))) (r/None))
+        (match (if (not (null (sx-kids (car xs)))) (name-node (car (sx-kids (car xs)))) (r/None))
           ((r/Some nd)
            (if (equal (sx-sym nd) name)
              (cons (cons (sx-end (car xs)) (make-lb t (sx-start nd) (sx-end nd) (sx-start scope) (sx-end scope) "let binding")) acc)
@@ -512,21 +520,20 @@
 
   ;; Names bound by list node x that are visible at off.
   (def- binders-here ((x Sx) (ks (list Sx)) (cx (fn (str) bool)) (off i64) (acc (list str))) -> (list str)
-    (let ((head (if (null ks) "" (sx-sym (car ks))))
-          (n (length ks)))
+    (let ((k (binder-kind (if (null ks) "" (sx-sym (car ks)))))
+          (n (n3 ks)))
       (cond
-        ((and (fx>= n 3) (or (equal head "def") (equal head "def-") (equal head "defun") (equal head "defun-local")
-                             (equal head "defmacro"))
+        ((and (fx>= n 3) (fx= k 1)
               (fx>= off (sx-start (car (cdr (cdr ks))))))
          (binder-names (sx-kids (car (cdr (cdr ks)))) acc))
-        ((and (fx>= n 2) (equal head "lambda") (fx>= off (sx-start (car (cdr ks)))))
+        ((and (fx>= n 2) (fx= k 2) (fx>= off (sx-start (car (cdr ks)))))
          (binder-names (sx-kids (car (cdr ks))) acc))
-        ((and (fx>= n 2) (or (equal head "let") (equal head "let*") (equal head "par-let")))
+        ((and (fx>= n 2) (or (fx= k 3) (fx= k 4)))
          (let ((bs (car (cdr ks))))
-           (let-names (sx-kids bs) (sx-end bs) off (equal head "let*") acc)))
-        ((and (fx>= n 3) (or (equal head "bind") (equal head "mv-let")) (fx>= off (sx-end (car (cdr (cdr ks))))))
+           (let-names (sx-kids bs) (sx-end bs) off (fx= k 4) acc)))
+        ((and (fx>= n 3) (fx= k 5) (fx>= off (sx-end (car (cdr (cdr ks))))))
          (binder-names (sx-kids (car (cdr ks))) acc))
-        ((and (fx>= n 3) (equal head "match"))
+        ((and (fx>= n 3) (fx= k 6))
          (match (match-clause-at (cdr (cdr ks)) off)
            ((r/Some cl) (pat-names (car (sx-kids cl)) cx 0 acc))
            (_ acc)))
@@ -536,7 +543,7 @@
   (def- binder-names ((ps (list Sx)) (acc (list str))) -> (list str)
     (if (null ps)
       acc
-      (binder-names (cdr ps) (match (if (marker-p (car ps)) (r/None) (binder-node (car ps))) ((r/Some b) (cons (sx-sym b) acc)) (_ acc)))))
+      (binder-names (cdr ps) (match (if (marker-p (car ps)) (r/None) (name-node (car ps))) ((r/Some b) (cons (sx-sym b) acc)) (_ acc)))))
 
   ;; Let-bound names visible at off.
   (def- let-names ((xs (list Sx)) (bend i64) (off i64) (seq bool) (acc (list str))) -> (list str)
@@ -545,8 +552,8 @@
       (let* ((b (car xs))
              (vis (if seq (fx>= off (sx-end b)) (fx>= off bend))))
         (let-names (cdr xs) bend off seq
-          (if (and vis (sx-list-p b) (not (null (sx-kids b))))
-            (match (binder-node (car (sx-kids b))) ((r/Some nd) (cons (sx-sym nd) acc)) (_ acc))
+          (if (and vis (not (null (sx-kids b))))
+            (match (name-node (car (sx-kids b))) ((r/Some nd) (cons (sx-sym nd) acc)) (_ acc))
             acc)))))
 
   ;; Every local name visible at off inside x (cx tells constructor names apart from match-pattern binders).

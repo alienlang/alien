@@ -14,7 +14,7 @@
           split-on ls-lf ls-any line-of line-content-end units walk-units pct-loop dot-seg-p pct-enc-loop
           mod-name-loop dot-split delim-end delim-info unescape unescape-at comment-end docblock first-line json-line between dir-of
           safe-caps safe-abs-dir-p splice-bounded completion-kind prefix-start Cand make-cand cand-label cand-kind cand-detail cand-doc cand-group
-          cand-add cands-locals enc-name json-max-depth rev-onto span-pos-step span-poss qual-name-p fn-kind-p
+          cand-add cands-locals ci-prefix-at-p enc-name json-max-depth rev-onto span-pos-step span-poss qual-name-p fn-kind-p
           EditRope er-from-str er-to-str er-pos-to-offset er-splice
           offset-to-pos-u pos-to-offset-u check-argv-u module-rel-path-u uri-to-path-u decode-file-uri path-to-uri-u
           drive-path-p windows-slashes windows-root windows-parent windows-absolute abs-path-u path-key uri-key)
@@ -327,18 +327,18 @@
   (def charset-ok-p ((v str)) -> bool
     (charset-scan v 0 (len v) nil))
 
-  ;; True when lowercase header prefix lit starts at offset k of buf (any case, wrap-free bounds).
-  (def- hdr-at? ((buf str) (k i64) (lit str)) -> bool
+  ;; True when lowercase prefix lit starts at offset k of buf, ignoring ASCII case (wrap-free bounds).
+  (def ci-prefix-at-p ((buf str) (k i64) (lit str)) -> bool
     (let ((n (len buf)) (m (len lit)))
       (and (fx>= k 0) (fx<= k n) (fx<= m (fx- n k)) (ci-eq-lit? buf k lit 0 m t))))
 
   ;; True when "content-length:" (any case) starts at offset k of buf without allocating or 61-bit wraparound.
   (def clen-at-p ((buf str) (k i64)) -> bool
-    (hdr-at? buf k "content-length:"))
+    (ci-prefix-at-p buf k "content-length:"))
 
   ;; True when "content-type:" (any case) starts at offset k of buf without allocating or 61-bit wraparound.
   (def ctype-at-p ((buf str) (k i64)) -> bool
-    (hdr-at? buf k "content-type:"))
+    (ci-prefix-at-p buf k "content-type:"))
 
   ;; Two-cursor scan over the next 'c' (lc) and 'C' (uc) offsets (-1 when none remain), linear in the buffer.
   (def- clen-scan ((buf str) (lc i64) (uc i64)) -> i64
@@ -766,16 +766,13 @@
   ;; One completion candidate: label, kind, detail, documentation and sort group.
   (struct Cand (label str) (kind i64) (detail str) (doc str) (group str))
 
-  ;; Adds a candidate when its label extends the prefix (zero-alloc case-insensitive prefix check) and is new.
-  (def cand-add ((acc (pair (map str bool) (list Cand))) (pfx str) (c Cand)) -> (pair (map str bool) (list Cand))
-    (let ((lbl (cand-label c)))
-      (if (or (not (hdr-at? lbl 0 pfx)) (has (car acc) lbl))
-        acc
-        (cons (put (car acc) lbl t) (cons c (cdr acc))))))
+  ;; Adds a candidate whose label already passed the prefix test, unless that label is already present.
+  (def cand-add ((acc (pair (map str bool) (list Cand))) (c Cand)) -> (pair (map str bool) (list Cand))
+    (let ((lbl (cand-label c))) (if (has (car acc) lbl) acc (cons (put (car acc) lbl t) (cons c (cdr acc))))))
 
   ;; Local names as candidates.
   (def cands-locals ((xs (list str)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
-    (if (null xs) acc (cands-locals (cdr xs) pfx (cand-add acc pfx (make-cand (car xs) 6 "local" "" "0")))))
+    (if (null xs) acc (cands-locals (cdr xs) pfx (if (ci-prefix-at-p (car xs) 0 pfx) (cand-add acc (make-cand (car xs) 6 "local" "" "0")) acc))))
 
   ;; Name of a position encoding.
   (def enc-name ((enc i64)) -> str
@@ -1081,16 +1078,16 @@
     (let ((q (if (fx< (bytes-find-byte p 0 92) 0) p (string-join (split-on p "\\" 0 nil) "/"))))
       (cond
         ((not (starts-with q "//?/")) q)
-        ((hdr-at? q 4 "unc/") (cat "//" (sub q 8 (len q))))
+        ((ci-prefix-at-p q 4 "unc/") (cat "//" (sub q 8 (len q))))
         ((drive-path-p q 4) (sub q 4 (len q)))
         (t q))))
 
-  ;; True when s[i..n) holds only DNS, NetBIOS and WSL host bytes: letters, digits, '-', '.', '_' and '$'.
-  (def- host-chars-p ((s str) (i i64) (n i64)) -> bool
+  ;; True when s[i..n) holds only ASCII letters and digits, plus '-', '.', '_' and '$' when host allows DNS names.
+  (def- host-chars-p ((s str) (i i64) (n i64) (host bool)) -> bool
     (or (fx>= i n)
         (let ((b (byte s i)))
-          (and (or (_cu/ascii-alpha? b) (digit-p b) (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 36))
-               (host-chars-p s (fx+ i 1) n)))))
+          (and (or (_cu/ascii-alpha? b) (digit-p b) (and host (or (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 36))))
+               (host-chars-p s (fx+ i 1) n host)))))
 
   ;; End of the hexadecimal digits of s[i..n).
   (def- hex-end ((s str) (i i64) (n i64)) -> i64
@@ -1113,13 +1110,9 @@
   ;; returns "".
   (def- ipv6-swap ((s str) (sep str) (from str) (alt str) (to str)) -> str
     (let* ((n (len s)) (z (string-find (string-downcase s) from 0)) (e (if (fx< z 0) n z)) (zone (if (fx< z 0) "" (sub s (fx+ z (len from)) n))))
-      (if (and (ipv6-p s 0 e (byte sep 0) 0 nil) (or (fx< z 0) (and (fx> (len zone) 0) (word-chars-p zone 0))))
+      (if (and (ipv6-p s 0 e (byte sep 0) 0 nil) (or (fx< z 0) (and (fx> (len zone) 0) (host-chars-p zone 0 (len zone) nil))))
         (cat (string-join (split-on (sub s 0 e) sep 0 nil) alt) (if (fx< z 0) "" (cat to zone)))
         "")))
-
-  ;; True when s[i..) holds only ASCII letters and digits.
-  (def- word-chars-p ((s str) (i i64)) -> bool
-    (or (fx>= i (len s)) (and (or (_cu/ascii-alpha? (byte s i)) (digit-p (byte s i))) (word-chars-p s (fx+ i 1)))))
 
   ;; False when a component of q[i..n) ends in '.' or ' '. Windows drops those bytes, so `a.` is `a` and `.. ` is `..`.
   ;; `dots` lets whole "." and ".." components pass.
@@ -1137,12 +1130,12 @@
         ((and (fx> n 2) (fx= (byte h 0) 91) (fx= (byte h (fx- n 1)) 93))
          (let ((v6 (ipv6-swap (sub h 1 (fx- n 1)) ":" "%25" "-" "s")))
            (if (equal v6 "") "" (cat v6 ".ipv6-literal.net"))))
-        ((host-chars-p h 0 n) h)
+        ((host-chars-p h 0 n t) h)
         (t ""))))
 
   ;; URI authority of UNC server h, the inverse of unc-server.
   (def- unc-authority ((h str)) -> str
-    (let* ((e (fx- (len h) 17)) (v6 (if (and (fx> e 0) (hdr-at? h e ".ipv6-literal.net")) (ipv6-swap (sub h 0 e) "-" "s" ":" "%25") "")))
+    (let* ((e (fx- (len h) 17)) (v6 (if (and (fx> e 0) (ci-prefix-at-p h e ".ipv6-literal.net")) (ipv6-swap (sub h 0 e) "-" "s" ":" "%25") "")))
       (if (equal v6 "") h (cat "[" v6 "]"))))
 
   ;; URI authority h without percent-escapes, which some editors use for `wsl$`. The one in an IPv6 zone stays.
@@ -1185,7 +1178,7 @@
         ((or (fx= (cdr cr) 0) (starts-with q "//")) "")
         ((starts-with q "/") (windows-join (car cr) q))
         ((fx= lo 2)
-         (if (and (fx= (cdr cr) 2) (hdr-at? c 0 (string-downcase (sub q 0 2))))
+         (if (and (fx= (cdr cr) 2) (ci-prefix-at-p c 0 (string-downcase (sub q 0 2))))
            (windows-join (car cr) (cat in-cwd "/" (sub q 2 n)))
            ""))
         (t (windows-join (car cr) (cat in-cwd "/" q))))))
@@ -1238,7 +1231,7 @@
   ;; segments. Only Windows maps a remote host to a UNC share, and only it decodes the host.
   (def decode-file-uri ((uri str) (windows bool)) -> (r/Result str str)
     (let ((n (len uri)))
-      (if (not (hdr-at? uri 0 "file://"))
+      (if (not (ci-prefix-at-p uri 0 "file://"))
         (r/Err "not a file:// URI")
         (let* ((slash (bytes-find-byte uri 7 47))
                (raw (sub uri 7 (if (fx< slash 0) 7 slash))) (dec (if windows (uri-host raw) raw))

@@ -26,7 +26,7 @@
           index-agree index-nforms index-source index-lookup
           BDoc bdoc-name bdoc-sig bdoc-cap bdoc-desc bdoc-kind core-bdocs parse-api-docs
           Server server-new server-with-windows server-state server-enc server-root server-lib server-lib-opt server-strict server-caps server-doc-text
-          server-doc-count server-with-lib server-with-api-docs server-add-module server-missing-module server-with-dir
+          server-doc-count server-completion-cache server-seed-completion-cache server-with-lib server-with-api-docs server-add-module server-missing-module server-with-dir
           Cmd CCheck CFmt CLoad CExit Out out-srv out-msgs out-cmds
           server-handle server-check-done server-format-done request-id error-response
           check-argv fmt-argv compiler-diag-json session-run oneshot-json)
@@ -78,9 +78,11 @@
   ;; Indexer accumulator: definitions (reversed), flat name table, imports and exports (reversed), module name.
   (struct Ix (defs (list Def)) (names (map str Def)) (imps (list Imp)) (exports (list str)) (mod str))
 
-  ;; Source index with flat tables of all definitions and exported definitions, and export names in source order.
+  ;; Source index with flat tables of all definitions and exported definitions, export names in source order, and
+  ;; the exported definitions plus a name-ordered list the first completion fills (sorting map keys per request dominated it).
   (struct Index (defs (list Def)) (names (map str Def)) (imps (list Imp)) (exports (list str)) (mod str)
-    (toks (vec Tok)) (forms (list Sx)) (err str) (err-at i64) (agree str) (nforms i64) (exported (map str Def)))
+    (toks (vec Tok)) (forms (list Sx)) (err str) (err-at i64) (agree str) (nforms i64) (exported (map str Def))
+    (sorted (list Def)) (exported-defs (list Def)))
 
   ;; Builtin or keyword documentation: name, signature, capability, description and kind (builtin or keyword).
   (struct BDoc (name str) (sig str) (cap str) (desc str) (kind str))
@@ -97,9 +99,11 @@
 
   ;; Server state: lifecycle (0 before initialize, 1 running, 2 after shutdown), position encoding (8, 16 or 32),
   ;; open documents and loaded modules, modules known missing, builtin docs, workspace root, libDir option,
-  ;; resolved library dir, check options (strict types, caps list, check on change), folder of the served document.
+  ;; resolved library dir, check options (strict types, caps list, check on change), folder of the served document,
+  ;; and bdocs-sorted, the name-ordered builtin docs the first completion fills (nil until then).
   (struct Server (st i64) (enc i64) (docs (map str Doc)) (mods (map str Lmod)) (missing (map str bool))
-    (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool) (dir str) (windows bool))
+    (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool) (dir str) (windows bool)
+    (bdocs-sorted (list BDoc)))
 
   ;; Command for the imperative shell: run a compiler check, run alien-fmt for a pending formatting request, load an
   ;; imported module (relative path, importing document directory) or exit with a status.
@@ -367,20 +371,12 @@
       ((r/Some (JBool b)) b)
       (_ fallback)))
 
-  ;; JSON object from a member list.
-  (def- jo ((kvs (list (pair str Json)))) -> Json
-    (JObj kvs))
-
-  ;; Member pair helper.
-  (def- kv ((k str) (v Json)) -> (pair str Json)
-    (cons k v))
-
-  ;; JSON object literal from alternating member names and Json values, expanding to (jo (list (kv k v) ...)) in order.
+  ;; JSON object literal from alternating member names and Json values, keeping their order.
   (defmacro json-obj (&rest kvs)
     (let ((go (lambda (self xs acc)
                 (if (null xs)
-                  (list 'jo (cons 'list (reverse acc)))
-                  (self self (cdr (cdr xs)) (cons (list 'kv (car xs) (car (cdr xs))) acc))))))
+                  (list 'JObj (cons 'list (reverse acc)))
+                  (self self (cdr (cdr xs)) (cons (list 'cons (car xs) (car (cdr xs))) acc))))))
       (go go kvs nil)))
 
   ;; ---------------------------------------------------------------------------
@@ -453,11 +449,10 @@
                    (msg (cat "malformed LSP header line: " (clip line 60))))
                (HsMore (hdr-next st clen used msg used
                          (if (and (fx>= k 0) (not (hdrst-seen st)) (fx= (len (hdrst-err st)) 0)) (fx+ used0 k) -1))))
-             (let ((name (string-downcase (sub line 0 c)))
-                   (val (trim (sub line (fx+ c 1) n))))
+             (let ((val (trim (sub line (fx+ c 1) n))))
                (cond
-                 ((equal name "content-length") (HsMore (hdr-clen st val used)))
-                 ((and (equal name "content-type") (not (charset-ok-p (string-downcase val))))
+                 ((clen-at-p line 0) (HsMore (hdr-clen st val used)))
+                 ((and (ctype-at-p line 0) (not (charset-ok-p (string-downcase val))))
                   (HsMore (hdr-next st clen used (cat "unsupported Content-Type charset: " (clip val 60)) used -1)))
                  (t (HsMore (hdr-next st clen used "" used (hdrst-alt st))))))))))))
 
@@ -749,6 +744,10 @@
   ;; Indexer
   ;; ---------------------------------------------------------------------------
 
+  ;; Definition of a whole form, signed with its collapsed text and carrying no effects.
+  (def- form-def ((s str) (f Sx) (name str) (kind str) (sk i64) (ns i64) (ne i64) (doc str) (cont str) (kids (list Def))) -> Def
+    (make-def name kind sk (sx-start f) (sx-end f) ns ne (form-text s f) "" doc cont kids))
+
   ;; Function-like definition (def, def-, defun, defun-local, defmacro, extern-c) with its signature and effects.
   (def- index-fn ((s str) (f Sx) (kids (list Sx)) (head str) (doc str) (cont str)) -> (r/Option Def)
     (match (name-node (car (cdr kids)))
@@ -770,8 +769,7 @@
         ((r/None) (child-defs s (cdr xs) doc cont ctor acc))
         ((r/Some nm)
          (child-defs s (cdr xs) doc cont ctor
-           (cons (make-def (sx-sym nm) (if ctor "ctor" "field") (if ctor 22 8) (sx-start (car xs)) (sx-end (car xs))
-                           (sx-start nm) (sx-end nm) (form-text s (car xs)) "" doc cont
+           (cons (form-def s (car xs) (sx-sym nm) (if ctor "ctor" "field") (if ctor 22 8) (sx-start nm) (sx-end nm) doc cont
                            (if ctor (child-defs s (cdr (sx-kids (car xs))) doc cont nil nil) nil))
                  acc))))))
 
@@ -779,19 +777,19 @@
   (def- struct-derived ((d Def) (fields (list Def)) (acc (list Def))) -> (list Def)
     (let ((lo (string-downcase (def-name d))))
       (derived-fields lo fields t
-        (cons (derive d (cat "make-" lo) "struct-ctor" 9 (def-ns d) (def-ne d)
+        (cons (derive d (cat "make-" lo) "struct-ctor" 9
                 (cat "(make-" lo (field-params fields nil) ") -> " (def-name d)))
-              (cons (derive d (cat lo "-p") "struct-pred" 12 (def-ns d) (def-ne d) (cat "(" lo "-p v) -> bool")) acc)))))
+              (cons (derive d (cat lo "-p") "struct-pred" 12 (cat "(" lo "-p v) -> bool")) acc)))))
 
   ;; Names a data type generates (T-p, Ctor-p and Ctor-field; constructors have no updaters) as lookup entries.
   (def- data-derived ((d Def) (ctors (list Def)) (acc (list Def))) -> (list Def)
     (if (null ctors)
       (let ((lo (string-downcase (def-name d))))
-        (cons (derive d (cat lo "-p") "data-pred" 12 (def-ns d) (def-ne d) (cat "(" lo "-p v) -> bool")) acc))
+        (cons (derive d (cat lo "-p") "data-pred" 12 (cat "(" lo "-p v) -> bool")) acc))
       (let* ((c (car ctors)) (lo (string-downcase (def-name c))))
         (data-derived d (cdr ctors)
           (derived-fields lo (def-kids c) nil
-            (cons (derive c (cat lo "-p") "ctor-pred" 12 (def-ns c) (def-ne c) (cat "(" lo "-p v) -> bool")) acc))))))
+            (cons (derive c (cat lo "-p") "ctor-pred" 12 (cat "(" lo "-p v) -> bool")) acc))))))
 
   ;; Accessor entries for each field, plus updater entries when upd holds (structs only).
   (def- derived-fields ((lo str) (fields (list Def)) (upd bool) (acc (list Def))) -> (list Def)
@@ -800,10 +798,10 @@
       (let* ((fd (car fields))
              (fname (string-downcase (def-name fd))))
         (derived-fields lo (cdr fields) upd
-          (cons (derive fd (cat lo "-" fname) (if upd "struct-field" "ctor-field") 8 (def-ns fd) (def-ne fd)
+          (cons (derive fd (cat lo "-" fname) (if upd "struct-field" "ctor-field") 8
                   (cat "(" lo "-" fname " v) ; field " (def-sig fd)))
                 (if upd
-                  (cons (derive fd (cat lo "-with-" fname) "struct-update" 6 (def-ns fd) (def-ne fd)
+                  (cons (derive fd (cat lo "-with-" fname) "struct-update" 6
                           (cat "(" lo "-with-" fname " v new) ; field " (def-sig fd)))
                         acc)
                   acc))))))
@@ -812,9 +810,9 @@
   (def- field-params ((fields (list Def)) (acc (list str))) -> str
     (if (null fields) (cat-rev acc) (field-params (cdr fields) (cons (def-name (car fields)) (cons " " acc)))))
 
-  ;; Lookup entry derived from d with a new name, kind, symbol kind, name range and signature.
-  (def- derive ((d Def) (name str) (kind str) (sk i64) (ns i64) (ne i64) (sig str)) -> Def
-    (make-def name kind sk (def-s d) (def-e d) ns ne sig "" (def-doc d) (def-cont d) nil))
+  ;; Lookup entry derived from d with a new name, kind, symbol kind and signature, at d's own ranges.
+  (def- derive ((d Def) (name str) (kind str) (sk i64) (sig str)) -> Def
+    (make-def name kind sk (def-s d) (def-e d) (def-ns d) (def-ne d) sig "" (def-doc d) (def-cont d) nil))
 
   ;; Adds a name to the flat table unless already defined (the first definition wins).
   (def- name-put ((m (map str Def)) (d Def)) -> (map str Def)
@@ -847,29 +845,24 @@
              (match (name-node nmx)
                ((r/None) ix)
                ((r/Some nm)
-                (let* ((d0 (make-def (sx-sym nm) "struct" 23 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm)
-                                     (form-text s f) "" doc cont nil))
-                       (fields (child-defs s (cdr (cdr kids)) doc cont nil nil))
-                       (d (make-def (def-name d0) "struct" 23 (def-s d0) (def-e d0) (def-ns d0) (def-ne d0) (def-sig d0)
-                                    "" doc cont fields)))
+                (let* ((fields (child-defs s (cdr (cdr kids)) doc cont nil nil))
+                       (d (form-def s f (sx-sym nm) "struct" 23 (sx-start nm) (sx-end nm) doc cont fields)))
                   (ix-add ix d (struct-derived d fields nil))))))
             ((equal head "data")
              (match (name-node nmx)
                ((r/None) ix)
                ((r/Some nm)
-                (let* ((ctors (child-defs s (cdr (cdr kids)) doc cont t nil)) (d (make-def (sx-sym nm) "data" 10 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm) (form-text s f) "" doc cont ctors)))
+                (let* ((ctors (child-defs s (cdr (cdr kids)) doc cont t nil)) (d (form-def s f (sx-sym nm) "data" 10 (sx-start nm) (sx-end nm) doc cont ctors)))
                   (ix-add ix d (append ctors (data-derived d ctors nil)))))))
             ((equal head "type")
              (match (name-node nmx)
                ((r/None) ix)
                ((r/Some nm)
-                (ix-add ix (make-def (sx-sym nm) "type" 26 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm)
-                                     (form-text s f) "" doc cont nil)
-                        nil))))
+                (ix-add ix (form-def s f (sx-sym nm) "type" 26 (sx-start nm) (sx-end nm) doc cont nil) nil))))
             ((equal head "export-c")
              (match nmx
                ((SStr ss se cname)
-                (make-ix (cons (make-def cname "export-c" 12 (sx-start f) (sx-end f) ss se (form-text s f) "" doc cont nil)
+                (make-ix (cons (form-def s f cname "export-c" 12 ss se doc cont nil)
                                (ix-defs ix))
                          (ix-names ix) (ix-imps ix) (ix-exports ix) (ix-mod ix)))
                (_ ix)))
@@ -880,8 +873,7 @@
                       (opts (import-opts (cdr (cdr kids)) "" (r/None)))
                       (imp (make-imp m (car opts) (r/option-unwrap-or (cdr opts) nil) (r/some-p (cdr opts))
                                      (sx-start f) (sx-end f) (sx-start nmx) (sx-end nmx)))
-                      (d (make-def m "import" 2 (sx-start f) (sx-end f) (sx-start nmx) (sx-end nmx) (form-text s f) "" doc
-                                   cont nil)))
+                      (d (form-def s f m "import" 2 (sx-start nmx) (sx-end nmx) doc cont nil)))
                  (make-ix (cons d (ix-defs ix)) (ix-names ix) (cons imp (ix-imps ix)) (ix-exports ix) (ix-mod ix)))))
             ((equal head "export")
              (make-ix (ix-defs ix) (ix-names ix) (ix-imps ix) (append (reverse (map-syms (cdr kids) nil)) (ix-exports ix))
@@ -916,11 +908,11 @@
            (tp (tpl-count s))
            (ix (index-seq s ls (rd-forms rd) 0 "" (make-ix nil (map) nil nil "")))
            (err (if (fx< (car tp) 0) (cdr tp) (rd-err rd)))
-           (exports (reverse (ix-exports ix))))
+           (exports (reverse (ix-exports ix)))
+           (ed (names-defs (ix-names ix) exports nil)))
       (make-index (reverse (ix-defs ix)) (ix-names ix) (reverse (ix-imps ix)) exports (ix-mod ix)
                   (rd-toks rd) (rd-forms rd) err (if (fx> (len err) 0) (max-i (rd-err-at rd) 0) -1)
-                  (agreement rd tp) (length (rd-forms rd))
-                  (names-put-all (map) (names-defs (ix-names ix) exports nil)))))
+                  (agreement rd tp) (length (rd-forms rd)) (names-put-all (map) ed) nil ed)))
 
   ;; Indexes Alien source text.
   (def index-source ((s str)) -> Index
@@ -966,7 +958,7 @@
   (def parse-api-docs ((text str)) -> (list BDoc)
     (api-bdocs-loop (api-doc-rows text) nil))
 
-  ;; Adds doc entries to a table; keywords keep their embedded entry.
+  ;; Adds doc entries to a table under their own names; keywords keep their embedded entry.
   (def- bdocs-put ((m (map str BDoc)) (ds (list BDoc))) -> (map str BDoc)
     (cond
       ((null ds) m)
@@ -980,7 +972,7 @@
 
   ;; Fresh server: uninitialized, UTF-16 positions, embedded docs, compiler checks on change.
   (def server-new () -> Server
-    (make-server 0 16 (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t "*" nil))
+    (make-server 0 16 (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t "*" nil nil))
 
   ;; Lifecycle state: 0 before initialize, 1 running, 2 after shutdown.
   (def server-state ((srv Server)) -> i64
@@ -990,15 +982,32 @@
   (def server-doc-count ((srv Server)) -> i64
     (len (server-docs srv)))
 
+  ;; Completion caches for uri: its stored name-ordered definitions (nil when the document is not open) and the
+  ;; stored name-ordered builtin docs. Both start empty and fill on the first completion that needs them.
+  (def server-completion-cache ((srv Server) (uri str)) -> (pair (list Def) (list BDoc))
+    (cons (match (doc-get srv uri) ((r/Some d) (index-sorted (doc-idx d))) (_ nil)) (server-bdocs-sorted srv)))
+
+  ;; Test hook replacing both completion caches with sentinel-only lists, so a warm response can only contain
+  ;; the sentinels when completion actually reads the stored lists instead of rebuilding them.
+  (def server-seed-completion-cache ((srv Server) (uri str)) -> Server
+    (match (doc-get srv uri)
+      ((r/Some d)
+       (server-with-bdocs-sorted
+         (server-with-docs srv (put (server-docs srv) uri
+                                 (doc-with-idx d (index-with-sorted (doc-idx d)
+                                                   (list (make-def "zcache-doc-sentinel" "def" 12 0 0 0 0 "(def zcache-doc-sentinel ())" "" "" "" nil))))))
+         (list (make-bdoc "zcache-bdoc-sentinel" "(zcache-bdoc-sentinel)" "pure" "Sentinel." "builtin"))))
+      (_ srv)))
+
   ;; Text of an open document, or nil.
   (def server-doc-text ((srv Server) (uri str)) -> (? str)
-    (match (r/map-get-opt (server-docs srv) uri)
+    (match (doc-get srv uri)
       ((r/Some d) (doc-text d))
       (_ nil)))
 
   ;; Server whose builtin docs are extended by docs/api-reference.md text.
   (def server-with-api-docs ((srv Server) (text str)) -> Server
-    (server-with-bdocs srv (bdocs-put (server-bdocs srv) (parse-api-docs text))))
+    (server-with-bdocs-sorted (server-with-bdocs srv (bdocs-put (server-bdocs srv) (parse-api-docs text))) nil))
 
   ;; Key of module m for a document of folder dir, which decides the file an import names. Folder "*" stands for every folder.
   (def- mod-key ((srv Server) (dir str) (m str)) -> str (if (equal dir "*") (cat "*\n" m) (cat dir "\n" (server-lib srv) "\n" m)))
@@ -1091,13 +1100,11 @@
   (def- range-json ((text str) (ls (vec i64)) (a i64) (b i64) (enc i64)) -> Json
     (json-obj "start" (pos-json (offset-to-pos text ls a enc)) "end" (pos-json (offset-to-pos text ls b enc))))
 
+  ;; LSP Location of two (line . character) pairs in uri.
+  (def- loc-of ((uri str) (a (pair i64 i64)) (b (pair i64 i64))) -> Json
+    (json-obj "uri" (JStr uri) "range" (json-obj "start" (pos-json a) "end" (pos-json b))))
   ;; LSP Location of bytes [a, b) in the exact source snapshot (uri, text, ls) in O(1).
-  (def- loc-json ((enc i64) (uri str) (text str) (ls (vec i64)) (a i64) (b i64)) -> Json
-    (json-obj "uri" (JStr uri) "range" (range-json text ls a b enc)))
-
-  ;; Markdown content object.
-  (def- markdown ((md str)) -> Json
-    (json-obj "kind" (JStr "markdown") "value" (JStr md)))
+  (def- loc-json ((enc i64) (uri str) (text str) (ls (vec i64)) (a i64) (b i64)) -> Json (loc-of uri (offset-to-pos text ls a enc) (offset-to-pos text ls b enc)))
 
   ;; ---------------------------------------------------------------------------
   ;; Symbol resolution
@@ -1128,9 +1135,9 @@
            ((RDef d _ _ _ _) (equal (def-kind d) "ctor"))
            (_ nil)))))
 
-  ;; Constructor-name predicate of a scope-walk context, as the closure the reader-tree scope walk takes.
-  (def- patctx-fn ((cx PatCtx)) -> (fn (str) bool)
-    (lambda ((nm str)) -> bool (ctor-name-p cx nm)))
+  ;; Constructor-name predicate for idx under srv, as the closure the reader-tree scope walk takes.
+  (def- patctx-of ((srv Server) (idx Index)) -> (fn (str) bool)
+    (let ((cx (make-patctx (index-names idx) srv (index-imps idx)))) (lambda ((nm str)) -> bool (ctor-name-p cx nm))))
 
   ;; First import of a document whose effective qualifier prefix is a and that exposes sym.
   (def- imp-by-alias ((imps (list Imp)) (a str) (sym str)) -> (r/Option Imp)
@@ -1186,7 +1193,7 @@
       (if (and (fx> slash 0) (fx< slash (fx- (len name) 1)))
         (resolve-qualified srv d name slash)
         (let ((lb (match (form-at (index-forms idx) off)
-                    ((r/Some f) (local-binder f (patctx-fn (make-patctx (index-names idx) srv (index-imps idx))) name off 0 (lb-none)))
+                    ((r/Some f) (local-binder f (patctx-of srv idx) name off 0 (lb-none)))
                     (_ (lb-none)))))
           (if (lb-found lb)
             (RLocal lb name)
@@ -1291,10 +1298,11 @@
 
   ;; LSP Diagnostic object.
   (def- diag-json ((text str) (ls (vec i64)) (enc i64) (dg Diag)) -> Json
-    (jo (append (list (kv "range" (range-json text ls (diag-s dg) (diag-e dg) enc)) (kv "severity" (JInt (diag-sev dg)))
-                      (kv "source" (JStr (diag-src dg))))
-                (if (fx> (len (diag-code dg)) 0) (list (kv "code" (JStr (diag-code dg)))) nil)
-                (list (kv "message" (JStr (diag-msg dg)))))))
+    (JObj (cons (cons "range" (range-json text ls (diag-s dg) (diag-e dg) enc))
+            (cons (cons "severity" (JInt (diag-sev dg)))
+              (cons (cons "source" (JStr (diag-src dg)))
+                (let ((msg (list (cons "message" (JStr (diag-msg dg))))))
+                  (if (fx> (len (diag-code dg)) 0) (cons (cons "code" (JStr (diag-code dg))) msg) msg)))))))
 
   ;; LSP Diagnostic objects of a list.
   (def- diags-json ((text str) (ls (vec i64)) (enc i64) (ds (list Diag)) (acc (list Json))) -> (list Json)
@@ -1363,12 +1371,6 @@
     (make-out (step-srv st) (if (fx= (len (step-resp st)) 0) (step-notes st) (cons (step-resp st) (step-notes st)))
               (step-cmds st)))
 
-  ;; True for a JSON string.
-  (def- json-str-p ((o (r/Option Json))) -> bool
-    (match o
-      ((r/Some (JStr _)) t)
-      (_ nil)))
-
   ;; True for a JSON integer.
   (def- json-int-p ((o (r/Option Json))) -> bool
     (match o
@@ -1410,7 +1412,7 @@
            (srv2 (make-server 1 enc (server-docs srv) (server-mods srv) (server-missing srv) (server-bdocs srv) (init-root p (server-windows srv))
                               (abs-path-u (jget-str opts "libDir" "") (server-windows srv))
                               (server-lib srv) (jget-bool opts "strictTypes" nil) (safe-caps (jget-str opts "caps" ""))
-                              (jget-bool opts "checkOnChange" t) (server-dir srv) (server-windows srv)))
+                              (jget-bool opts "checkOnChange" t) (server-dir srv) (server-windows srv) (server-bdocs-sorted srv)))
            ((o0 !strbuf) (strbuf-push-str! (strbuf-push-str! (sb-rp! (strbuf-new 384) id) "{\"capabilities\":{\"positionEncoding\":\"") (enc-name enc)))
            ((o1 !strbuf) (strbuf-push-str! o0 "\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":false}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,"))
            ((o2 !strbuf) (strbuf-push-str! o1 "\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\"/\",\"(\"],\"resolveProvider\":false},"))
@@ -1431,12 +1433,7 @@
 
   ;; True when j is an LSP Position: an object whose line and character are non-negative integers.
   (def- position-ok-p ((j Json)) -> bool
-    (match (jget j "line")
-      ((r/Some (JInt ln))
-       (match (jget j "character")
-         ((r/Some (JInt ch)) (and (fx>= ln 0) (fx>= ch 0)))
-         (_ nil)))
-      (_ nil)))
+    (and (fx>= (jget-int j "line" -1) 0) (fx>= (jget-int j "character" -1) 0)))
 
   ;; Finds the last full-document replacement in xs, returning (base-text . remaining-changes) so earlier edits are skipped.
   (def- changes-tail ((base str) (rem (list Json)) (xs (list Json))) -> (pair str (list Json))
@@ -1445,28 +1442,29 @@
       (let ((c (car xs)))
         (match (jget c "text")
           ((r/Some (JStr nt))
-           (match (jget c "range")
-             ((r/None) (changes-tail nt (cdr xs) (cdr xs)))
-             ((r/Some (JNull)) (changes-tail nt (cdr xs) (cdr xs)))
+           (match (jmember c "range")
+             ((JNull) (changes-tail nt (cdr xs) (cdr xs)))
              (_ (changes-tail base rem (cdr xs)))))
           (_ (changes-tail base rem (cdr xs)))))))
 
-  ;; Applies incremental range changes onto an EditRope in O(K log N), ignoring malformed ranges.
+  ;; Applies incremental range changes onto an EditRope in O(K log N), ignoring malformed ranges. Both ends are
+  ;; validated before either rope lookup, so a malformed edit never pays for a search it then discards.
   (def- apply-rope ((enc i64) (rp EditRope) (xs (list Json))) -> EditRope
     (if (null xs)
       rp
       (let ((c (car xs)))
         (match (jget c "text")
           ((r/Some (JStr nt))
-           (match (jget c "range")
-             ((r/Some (JObj kvs))
-              (let* ((rg (JObj kvs)) (st (jmember rg "start")) (en (jmember rg "end")))
-                (if (and (position-ok-p st) (position-ok-p en))
-                  (let ((a (er-pos-to-offset rp (jget-int st "line" 0) (jget-int st "character" 0) enc))
-                        (b (er-pos-to-offset rp (jget-int en "line" 0) (jget-int en "character" 0) enc)))
-                    (apply-rope enc (er-splice rp (min-i a b) (max-i a b) nt) (cdr xs)))
-                  (apply-rope enc rp (cdr xs)))))
-             (_ (apply-rope enc rp (cdr xs)))))
+           (let ((rg (jmember c "range")))
+             (match rg
+               ((JObj _)
+                (let ((st (jmember rg "start")) (en (jmember rg "end")))
+                  (if (and (position-ok-p st) (position-ok-p en))
+                    (let ((a (er-pos-to-offset rp (jget-int st "line" 0) (jget-int st "character" 0) enc))
+                          (b (er-pos-to-offset rp (jget-int en "line" 0) (jget-int en "character" 0) enc)))
+                      (apply-rope enc (er-splice rp (min-i a b) (max-i a b) nt) (cdr xs)))
+                    (apply-rope enc rp (cdr xs)))))
+               (_ (apply-rope enc rp (cdr xs))))))
           (_ (apply-rope enc rp (cdr xs)))))))
 
   ;; Applies contentChanges in order in O(N + K log N): skips work superseded by a full replacement, then applies
@@ -1490,7 +1488,7 @@
 
   ;; textDocument/didClose: forgets the document and clears its diagnostics.
   (def- on-did-close ((srv Server) (p Json)) -> Step
-    (let ((uri (jget-str (jmember p "textDocument") "uri" "")))
+    (let ((uri (td-uri p)))
       (if (fx= (len uri) 0)
         (st-none srv)
         (make-step (server-with-docs srv (del (server-docs srv) uri)) ""
@@ -1500,7 +1498,7 @@
 
   ;; textDocument/didSave: re-runs the compiler check when the document has no syntax errors.
   (def- on-did-save ((srv Server) (p Json)) -> Step
-    (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
+    (match (doc-get srv (td-uri p))
       ((r/Some d)
        (if (fx= (len (index-err (doc-idx d))) 0)
          (make-step srv "" nil (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d))))
@@ -1511,14 +1509,17 @@
   ;; Requests
   ;; ---------------------------------------------------------------------------
 
+  ;; URI of TextDocument params, or "".
+  (def- td-uri ((p Json)) -> str (jget-str (jmember p "textDocument") "uri" ""))
+  ;; True when params carry textDocument.uri as a string.
+  (def- td-uri-p ((p Json)) -> bool (match (jget (jmember p "textDocument") "uri") ((r/Some (JStr _)) t) (_ nil)))
   ;; True when params carry textDocument.uri and an integer position.
   (def- tdp-ok-p ((p Json)) -> bool
-    (let ((pos (jmember p "position")))
-      (and (json-str-p (jget (jmember p "textDocument") "uri")) (json-int-p (jget pos "line")) (json-int-p (jget pos "character")))))
+    (let ((pos (jmember p "position"))) (and (td-uri-p p) (json-int-p (jget pos "line")) (json-int-p (jget pos "character")))))
 
   ;; Open document and byte offset of TextDocumentPositionParams.
   (def- doc-pos ((srv Server) (p Json)) -> (r/Option (pair Doc i64))
-    (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
+    (match (doc-get srv (td-uri p))
       ((r/Some d) (r/Some (cons d (pos-of (doc-text d) (doc-ls d) (jmember p "position") (server-enc srv)))))
       (_ (r/None))))
 
@@ -1545,7 +1546,7 @@
                     (tk (car tr)))
                 (if (fx= (len md) 0)
                   (st-resp srv id (JNull))
-                  (st-resp srv id (json-obj "contents" (markdown md)
+                  (st-resp srv id (json-obj "contents" (json-obj "kind" (JStr "markdown") "value" (JStr md))
                                             "range" (range-json (doc-text d) (doc-ls d) (tok-s tk) (tok-e tk) (server-enc srv)))))))
              (_ (st-resp srv id (JNull))))))
         (_ (st-resp srv id (JNull))))))
@@ -1558,7 +1559,7 @@
         ((RLocal lb _) (loc-json enc (doc-uri d) (doc-text d) (doc-ls d) (lb-s lb) (lb-e lb)))
         ((RModule _ uri)
          (if (fx> (len uri) 0)
-           (json-obj "uri" (JStr uri) "range" (json-obj "start" (pos-json (cons 0 0)) "end" (pos-json (cons 0 0))))
+           (loc-of uri (cons 0 0) (cons 0 0))
            (JNull)))
         (_ (JNull)))))
 
@@ -1578,22 +1579,22 @@
     (if (null docs)
       acc
       (let* ((d (car docs)) (idx (doc-idx d)) (toks (index-toks idx))
-             (cs (tok-cands toks name lo (if (fx< hi 0) (len (doc-text d)) hi) (tok-bs toks lo 0 (len toks)) nil)))
+             (cs (tok-cands toks name lo (if (fx< hi 0) (len (doc-text d)) hi) (tok-bs toks lo 0 (len toks)) (len toks) (len name) nil)))
         (refs-all srv (cdr docs) key name lo hi
           (if (null cs) acc
             (refs-keep srv d key name (res-key srv (resolve srv d name -1)) cs (span-poss (doc-text d) (doc-ls d) cs tok-s tok-e (server-enc srv))
-              (if (qual-name-p name) nil (forms-binders (index-forms idx) (patctx-fn (make-patctx (index-names idx) (server-for srv d) (index-imps idx))) name cs tok-s)) (map) acc))))))
+              (if (qual-name-p name) nil (forms-binders (index-forms idx) (patctx-of (server-for srv d) idx) name cs tok-s)) (map) acc))))))
 
   ;; Tokens from index i starting within [lo, hi] spelled name or alias/name (no bare "/name"), in order; monomorphic.
-  (def- tok-cands ((toks (vec Tok)) (name str) (lo i64) (hi i64) (i i64) (acc (list Tok))) -> (list Tok)
-    (if (fx>= i (len toks))
+  (def- tok-cands ((toks (vec Tok)) (name str) (lo i64) (hi i64) (i i64) (nt i64) (m i64) (acc (list Tok))) -> (list Tok)
+    (if (fx>= i nt)
       (reverse acc)
-      (let* ((tk (at toks i)) (s (tok-s tk)) (tx (tok-text tk)) (n (len tx)) (m (len name)))
+      (let* ((tk (at toks i)) (s (tok-s tk)) (tx (tok-text tk)) (n (len tx)))
         (cond
           ((fx> s hi) (reverse acc))
           ((and (fx>= s lo) (if (fx= n m) (string-eq-at tx 0 name) (and (fx> n (fx+ m 1)) (fx= (byte tx (fx- (fx- n m) 1)) 47) (string-eq-at tx (fx- n m) name))))
-           (tok-cands toks name lo hi (fx+ i 1) (cons tk acc)))
-          (t (tok-cands toks name lo hi (fx+ i 1) acc))))))
+           (tok-cands toks name lo hi (fx+ i 1) nt m (cons tk acc)))
+          (t (tok-cands toks name lo hi (fx+ i 1) nt m acc))))))
 
   ;; Prepends the candidates resolving to key: a name takes its walked binder or else gk; qualified names memoize res-key.
   (def- refs-keep ((srv Server) (d Doc) (key str) (name str) (gk str) (cs (list Tok)) (ps (list (pair (pair i64 i64) (pair i64 i64))))
@@ -1607,7 +1608,7 @@
                      ((r/Some v) (cons v memo))
                      (_ (let ((v (res-key srv (resolve srv d tx (tok-s tk))))) (cons v (put memo tx v))))))))
         (refs-keep srv d key name gk (cdr cs) (cdr ps) (if (null bs) nil (cdr bs)) (cdr km)
-          (if (equal (car km) key) (cons (json-obj "uri" (JStr (doc-uri d)) "range" (json-obj "start" (pos-json (car (car ps))) "end" (pos-json (cdr (car ps))))) acc) acc)))))
+          (if (equal (car km) key) (cons (loc-of (doc-uri d) (car (car ps)) (cdr (car ps))) acc) acc)))))
 
   ;; Files of the open documents, as a set of path-keys and URIs.
   (def- open-uris ((srv Server) (docs (list Doc)) (acc (map str bool))) -> (map str bool)
@@ -1656,10 +1657,10 @@
               (let* ((x (cdr tr))
                      (key (res-key srv x))
                      (incl (jget-bool (jmember p "context") "includeDeclaration" t))
-                     (ds (match x ((RDef _ _ _ _ _) (doc-list srv (map-keys (server-docs srv)) nil)) ((RBuiltin _) (doc-list srv (map-keys (server-docs srv)) nil)) (_ nil)))
+                     (ds (match x ((RBuiltin _) (doc-list srv (map-keys (server-docs srv)) nil)) (_ nil)))
                      (locs (match x
                              ((RLocal lb nm) (reverse (refs-all srv (list d) key nm (lb-ss lb) (lb-se lb) nil)))
-                             ((RDef df _ _ _ _) (reverse (refs-all srv (append ds (mod-docs srv (map-keys (server-mods srv)) (open-uris srv ds (map)) nil)) key (def-name df) 0 -1 nil)))
+                             ((RDef df _ _ _ _) (reverse (refs-all srv (search-docs srv) key (def-name df) 0 -1 nil)))
                              ((RBuiltin b) (reverse (refs-all srv ds key (bdoc-name b) 0 -1 nil)))
                              (_ nil)))
                      (decl (res-location srv d x)))
@@ -1673,15 +1674,13 @@
   (def- cands-defs ((ds (list Def)) (qual str) (group str) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
     (if (null ds)
       acc
-      (let ((d (car ds)))
+      (let* ((d (car ds)) (lbl (if (fx= (len qual) 0) (def-name d) (cat qual (def-name d)))))
         (cands-defs (cdr ds) qual group pfx
-          (cand-add acc pfx (make-cand (cat qual (def-name d)) (completion-kind (def-sk d)) (clip (def-sig d) 200) (clip (def-doc d) 1024) group))))))
+          (if (ci-prefix-at-p lbl 0 pfx) (cand-add acc (make-cand lbl (completion-kind (def-sk d)) (clip (def-sig d) 200) (clip (def-doc d) 1024) group)) acc)))))
 
-  ;; Definitions of a name table, in name order.
-  (def- names-defs ((m (map str Def)) (ks (list str)) (acc (list Def))) -> (list Def)
-    (if (null ks)
-      (reverse acc)
-      (names-defs m (cdr ks) (match (r/map-get-opt m (car ks)) ((r/Some d) (cons d acc)) (_ acc)))))
+  ;; Values of a name table for the given keys, in key order.
+  (def- (names-defs a) ((m (map str a)) (ks (list str)) (acc (list a))) -> (list a)
+    (if (null ks) (reverse acc) (names-defs m (cdr ks) (match (r/map-get-opt m (car ks)) ((r/Some d) (cons d acc)) (_ acc)))))
 
   ;; Candidates from every import of the document (both unqualified and mod/sym for unaliased imports).
   (def- cands-imports ((srv Server) (imps (list Imp)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
@@ -1692,24 +1691,25 @@
           (match (find-module srv (imp-mod im))
             ((r/Some lm)
              (let* ((idx (lmod-idx lm))
-                    (exports (index-exports idx))
-                    (ds (names-defs (index-exported idx) (if (imp-only-p im) (imp-only im) exports) nil)))
+                    (ds (if (imp-only-p im) (names-defs (index-exported idx) (imp-only im) nil) (index-exported-defs idx))))
                (if (fx> (len (imp-alias im)) 0)
                  (cands-defs ds (cat (imp-alias im) "/") "2" pfx acc)
-                 (cands-defs (names-defs (index-exported idx) exports nil) (cat (imp-mod im) "/") "2" pfx
-                   (cands-defs ds "" "2" pfx acc)))))
+                 (cands-defs (index-exported-defs idx) (cat (imp-mod im) "/") "2" pfx (cands-defs ds "" "2" pfx acc)))))
             (_ acc))))))
 
-  ;; Builtin and keyword docs as candidates.
-  (def- cands-bdocs ((m (map str BDoc)) (ks (list str)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
-    (if (null ks)
-      acc
-      (cands-bdocs m (cdr ks) pfx
-        (match (r/map-get-opt m (car ks))
-          ((r/Some b)
-           (cand-add acc pfx (make-cand (bdoc-name b) (if (equal (bdoc-kind b) "keyword") 14 3) (bdoc-sig b) (bdoc-desc b)
-                                        (if (equal (bdoc-kind b) "keyword") "4" "3"))))
-          (_ acc)))))
+  ;; Server caching the name-ordered definitions of d and builtin docs, with d's list. Maps sort their keys on every
+  ;; map-keys call, so only the first completion pays it; reindexed documents and new API docs start again from nil.
+  (def- completion-lists ((srv Server) (d Doc)) -> (pair Server (list Def))
+    (let* ((idx (doc-idx d)) (sd (index-sorted idx)) (sorted (if (null sd) (names-defs (index-names idx) (map-keys (index-names idx)) nil) sd))
+           (s1 (if (or (not (null sd)) (null sorted)) srv (server-with-docs srv (put (server-docs srv) (doc-uri d) (doc-with-idx d (index-with-sorted idx sorted))))))
+           (bd (server-bdocs-sorted s1)))
+      (cons (if (null bd) (server-with-bdocs-sorted s1 (names-defs (server-bdocs s1) (map-keys (server-bdocs s1)) nil)) s1) sorted)))
+
+  ;; Builtin and keyword docs as candidates, read straight from the stored name-ordered list.
+  (def- cands-bdocs ((ds (list BDoc)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
+    (if (null ds) acc
+      (let ((b (car ds)))
+        (cands-bdocs (cdr ds) pfx (if (ci-prefix-at-p (bdoc-name b) 0 pfx) (let ((kw (equal (bdoc-kind b) "keyword"))) (cand-add acc (make-cand (bdoc-name b) (if kw 14 3) (bdoc-sig b) (bdoc-desc b) (if kw "4" "3")))) acc)))))
 
   ;; Writes CompletionItem objects (at most limit) directly into out, replacing the pre-encoded range string rg.
   (def- sb-ci! ((out !strbuf) (cs (list Cand)) (rg str) (limit i64) (first bool)) -> !strbuf
@@ -1728,16 +1728,16 @@
         (match (doc-pos srv p)
           ((r/Some dp)
            (let* ((d (car dp)) (off (cdr dp)) (text (doc-text d)) (ps (prefix-start text off))
-                  (pfx (string-downcase (sub text ps off))) (idx (doc-idx d))
-                  (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f (patctx-fn (make-patctx (index-names idx) (server-for srv d) (index-imps idx))) off 0 nil)) (_ nil)))
+                  (pfx (string-downcase (sub text ps off))) (idx (doc-idx d)) (cl (completion-lists srv d)) (srv2 (car cl))
+                  (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f (patctx-of (server-for srv2 d) idx) off 0 nil)) (_ nil)))
                   (acc1 (cands-locals locals pfx (cons (map) nil)))
-                  (acc2 (cands-defs (names-defs (index-names idx) (map-keys (index-names idx)) nil) "" "1" pfx acc1))
-                  (acc3 (cands-imports (server-for srv d) (index-imps idx) pfx acc2))
-                  (cs (reverse (cdr (cands-bdocs (server-bdocs srv) (map-keys (server-bdocs srv)) pfx acc3))))
+                  (acc2 (cands-defs (cdr cl) "" "1" pfx acc1))
+                  (acc3 (cands-imports (server-for srv2 d) (index-imps idx) pfx acc2))
+                  (cs (reverse (cdr (cands-bdocs (server-bdocs-sorted srv2) pfx acc3))))
                   (limit 300)
                   (rg (strbuf-to-str (sb-rg! (strbuf-new 64) (offset-to-pos text (doc-ls d) ps (server-enc srv)) (offset-to-pos text (doc-ls d) off (server-enc srv)))))
                   ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! o0 (if (fx> (length cs) limit) "true" "false")) ",\"items\":[")))
-             (make-step srv (strbuf-to-str (strbuf-push-u16! (sb-ci! o1 cs rg limit t) 32125)) nil nil)))
+             (make-step srv2 (strbuf-to-str (strbuf-push-u16! (sb-ci! o1 cs rg limit t) 32125)) nil nil)))
           (_ (make-step srv (strbuf-to-str (strbuf-push-u16! (sb-ci! (strbuf-push-str! (strbuf-push-str! o0 "false") ",\"items\":[") nil "" 0 t) 32125)) nil nil))))))
 
   ;; Helper emitting one DocumentSymbol object body (without closing '}') after its span positions are computed.
@@ -1760,9 +1760,9 @@
 
   ;; textDocument/documentSymbol.
   (def- on-doc-symbol ((srv Server) (id Json) (p Json)) -> Step
-    (if (not (json-str-p (jget (jmember p "textDocument") "uri")))
+    (if (not (td-uri-p p))
       (st-err srv id -32602 "Invalid params: expected textDocument.uri")
-      (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
+      (match (doc-get srv (td-uri p))
         ((r/Some d)
          (let (((o0 !strbuf) (sb-ds! (strbuf-push-byte! (sb-rp! (strbuf-new 256) id) 91) (doc-text d) (doc-ls d) (server-enc srv) (cons 0 (cons 0 0)) (index-defs (doc-idx d)) t)))
            (make-step srv (strbuf-to-str (strbuf-push-u16! o0 32093)) nil nil)))
@@ -1785,8 +1785,7 @@
               (ne (span-pos-step (doc-text d) (doc-ls d) (def-ne x) enc ns)))
          (ws-syms d enc q ne (cdr ds) (fx- limit 1)
            (cons (json-obj "name" (JStr (def-name x)) "kind" (JInt (def-sk x))
-                           "location" (json-obj "uri" (JStr (doc-uri d))
-                                                "range" (json-obj "start" (pos-json (cdr ns)) "end" (pos-json (cdr ne))))
+                           "location" (loc-of (doc-uri d) (cdr ns) (cdr ne))
                            "containerName" (JStr (def-cont x)))
                  acc))))
       (t (ws-syms d enc q st (cdr ds) limit acc))))
@@ -1805,10 +1804,10 @@
   ;; textDocument/formatting: deferred to the shell's alien-fmt run (refused inside a batch).
   (def- on-formatting ((srv Server) (id Json) (p Json) (batch bool)) -> Step
     (cond
-      ((not (json-str-p (jget (jmember p "textDocument") "uri"))) (st-err srv id -32602 "Invalid params: expected textDocument.uri"))
+      ((not (td-uri-p p)) (st-err srv id -32602 "Invalid params: expected textDocument.uri"))
       (batch (st-err srv id -32803 "formatting is not available inside a JSON-RPC batch"))
       (t
-       (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
+       (match (doc-get srv (td-uri p))
          ((r/Some d) (make-step srv "" nil (list (CFmt id (doc-uri d) (doc-ver d) (doc-text d)))))
          (_ (st-resp srv id (JNull)))))))
 

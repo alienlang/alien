@@ -472,6 +472,85 @@
       (check-has "bullet api docs in hover" (ask bsrv (req 2 "textDocument/hover" (tdp "file:///w/b.aln" 0 3))) "CRC32C of `str` slice.")
       (check "core docs present" (> (length (lsp/core-bdocs)) 100)))))
 
+
+;; Completion reuses its name-ordered lists across threaded server states, then refreshes each list when a
+;; document edit renames a definition or new API documentation adds a name that was not in the old list.
+(def- test-completion-cache () -> bool
+  (let* ((u "file:///w/cache.aln")
+         (src "(def zcache-alpha ((x i64)) -> i64 x)\n(def use-a () (zca))\n(def use-b () (zapi))\n(def use-c () (le))\n")
+         (md (cat "- **[`zapi-new`](../src/x.aln#L1):**\n"
+                  "  - **Signature:** `(zapi-new x)`\n"
+                  "  - **Cap:** `pure`\n"
+                  "  - **Description:** Fresh API entry.\n"))
+         (s0 (lsp/out-srv (start-doc u src)))
+         (o1 (lsp/session-run s0 (req 2 "textDocument/completion" (tdp u 1 18))))
+         (o2 (lsp/session-run (lsp/out-srv o1) (req 2 "textDocument/completion" (tdp u 1 18))))
+         (o3 (lsp/session-run (lsp/out-srv o2) (req 3 "textDocument/completion" (tdp u 3 17))))
+         (o4 (lsp/session-run (lsp/out-srv o3)
+               (note "textDocument/didChange"
+                 (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote u) ",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":5},\"end\":{\"line\":0,\"character\":17}},\"text\":\"zcache-beta\"}]}"))))
+         (o5 (lsp/session-run (lsp/out-srv o4) (req 2 "textDocument/completion" (tdp u 1 18))))
+         (o6 (lsp/session-run (lsp/out-srv o5) (req 2 "textDocument/completion" (tdp u 1 18))))
+         (s-api (lsp/server-with-api-docs (lsp/out-srv o6) md))
+         (o7 (lsp/session-run s-api (req 4 "textDocument/completion" (tdp u 2 19))))
+         (o8 (lsp/session-run (lsp/out-srv o7) (req 4 "textDocument/completion" (tdp u 2 19))))
+         (o9 (lsp/session-run (lsp/out-srv o8) (req 2 "textDocument/completion" (tdp u 1 18))))
+         (o10 (lsp/session-run (lsp/out-srv o9)
+                (note "textDocument/didChange"
+                  (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote u) ",\"version\":3},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":5},\"end\":{}},\"text\":\"zcache-broken\"}]}"))))
+         (q1 (lsp/session-run (lsp/server-seed-completion-cache (lsp/out-srv o1) u) (req 5 "textDocument/completion" (tdp u 1 18))))
+         (q2 (lsp/session-run (lsp/out-srv q1)
+               (note "textDocument/didChange"
+                 (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote u) ",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":5},\"end\":{\"line\":0,\"character\":17}},\"text\":\"zcache-beta\"}]}"))))
+         (q3 (lsp/session-run (lsp/out-srv q2) (req 6 "textDocument/completion" (tdp u 1 18))))
+         (q4 (lsp/session-run (lsp/server-with-api-docs (lsp/out-srv q3) md) (req 7 "textDocument/completion" (tdp u 1 18))))
+         (q5 (lsp/session-run (lsp/out-srv q4) (req 8 "textDocument/completion" (tdp u 2 19))))
+         (c (lambda ((srv lsp/Server)) -> (pair (list lsp/Def) (list lsp/BDoc)) (lsp/server-completion-cache srv u)))
+         (m (lambda ((o lsp/Out)) -> str (string-join (lsp/out-msgs o) "\n"))))
+    (and
+      (check-has "cold completion offers the definition" (m o1) "\"label\":\"zcache-alpha\"")
+      (check-eq "warm completion repeats the cold result" (m o1) (m o2))
+      (check-has "warm completion still offers builtins" (m o3) "\"label\":\"len\"")
+      (check-has "edit refreshes the definition list" (m o5) "\"label\":\"zcache-beta\"")
+      (check "edit drops the renamed definition" (not (th/contains? (m o5) "\"label\":\"zcache-alpha\"")))
+      (check-eq "warm completion after the edit repeats it" (m o5) (m o6))
+      (check-has "new API docs refresh the builtin list" (m o7) "\"label\":\"zapi-new\"")
+      (check-has "new API docs keep their description" (m o7) "Fresh API entry.")
+      (check-eq "warm completion after API docs repeats it" (m o7) (m o8))
+      (check-eq "API docs leave the document list intact" (m o5) (m o9))
+      ;; eq is deliberate below: identity, not contents, is what separates reading a stored list from
+      ;; recomputing an equal one, and every list compared here is still live through its server state.
+      (check "caches start empty" (and (null (car (c s0))) (null (cdr (c s0)))))
+      (check "cold completion returns both caches"
+             (and (fx= (length (car (c (lsp/out-srv o1)))) 4) (fx> (length (cdr (c (lsp/out-srv o1)))) 100)))
+      (check "warm completion reads the stored document list" (eq (car (c (lsp/out-srv o1))) (car (c (lsp/out-srv o2)))))
+      (check "warm completion reads the stored builtin list" (eq (cdr (c (lsp/out-srv o1))) (cdr (c (lsp/out-srv o2)))))
+      (check "edit clears only the document cache"
+             (and (null (car (c (lsp/out-srv o4)))) (eq (cdr (c (lsp/out-srv o1))) (cdr (c (lsp/out-srv o4))))))
+      (check "completion refills the document cache with a new list"
+             (and (fx= (length (car (c (lsp/out-srv o5)))) 4)
+                  (not (eq (car (c (lsp/out-srv o1))) (car (c (lsp/out-srv o5)))))
+                  (eq (car (c (lsp/out-srv o5))) (car (c (lsp/out-srv o6))))))
+      (check "API docs clear only the builtin cache"
+             (and (eq (car (c (lsp/out-srv o5))) (car (c s-api))) (null (cdr (c s-api)))))
+      (check "completion refills the builtin cache with a new list"
+             (and (fx= (length (cdr (c (lsp/out-srv o7)))) (fx+ (length (cdr (c (lsp/out-srv o1)))) 1))
+                  (not (eq (cdr (c (lsp/out-srv o1))) (cdr (c (lsp/out-srv o7)))))))
+      (check "warm completion reads both refilled lists"
+             (and (eq (car (c (lsp/out-srv o7))) (car (c (lsp/out-srv o8))))
+                  (eq (cdr (c (lsp/out-srv o7))) (cdr (c (lsp/out-srv o8))))))
+      (check-has "warm completion reads the stored document list" (m q1) "\"label\":\"zcache-doc-sentinel\"")
+      (check-has "warm completion reads the stored builtin list" (m q1) "\"label\":\"zcache-bdoc-sentinel\"")
+      (check "sentinel lists replace the real lists" (not (th/contains? (m q1) "\"label\":\"zcache-alpha\"")))
+      (check "edit drops the document sentinel" (not (th/contains? (m q3) "zcache-doc-sentinel")))
+      (check-has "edit keeps reading the builtin sentinel" (m q3) "\"label\":\"zcache-bdoc-sentinel\"")
+      (check-has "edit recomputes the real document list" (m q3) "\"label\":\"zcache-beta\"")
+      (check "API docs drop the builtin sentinel" (not (th/contains? (m q4) "zcache-bdoc-sentinel")))
+      (check-has "API docs recompute the real builtin list" (m q5) "\"label\":\"zapi-new\"")
+      (check-eq "malformed didChange with an empty end leaves the text alone"
+                (let ((t0 (lsp/server-doc-text (lsp/out-srv o9) u))) (if (null t0) "" t0))
+                (let ((t0 (lsp/server-doc-text (lsp/out-srv o10) u))) (if (null t0) "" t0))))))
+
 ;; Regressions for review round 1: case-insensitive resync (M1), strict header blocks (M2), one error per
 ;; oversized header (H2), &rest and def-name scoping (M4) and the caps option (L1).
 (def- test-review () -> bool
@@ -1820,7 +1899,7 @@
 
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
-           (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
+           (test-diagnostics) (test-formatting) (test-api-docs) (test-completion-cache) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
            (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms) (test-audit-opus-r169b-qual)
            (test-audit-framing-edge) (test-audit-r357-hardening) (test-wasm-stack-and-utf8-overflow)
            (test-o1-stack-and-wrap-guards) (test-linear-struct-and-ws-syms) (test-linear-rope-and-framer)
