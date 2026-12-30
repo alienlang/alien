@@ -59,14 +59,23 @@
         ((j/json-null-p f) (vec 8 (vec) (j/json-null)))
         ((equal name "stat")
          (let* ((sizes (items (get f "sizes") 0)) (size (if (null sizes) (get f "size") (car sizes)))
+                (err (get f "stat_err"))
                 (data (bytes-concat (list (s/repeat (bytes-byte 0) 16) (bytes-byte (get f "kind"))
                                          (s/repeat (bytes-byte 0) 15) (bytes-u64 size) (s/repeat (bytes-byte 0) 24)))))
-           (vec 0 (vec (vec (at a 1) (octets data 0 (vec-make 64 0))))
+           (vec err (vec (vec (at a 1) (octets data 0 (vec-make 64 0))))
                 (map "sizes" (apply vec (cdr sizes)) "size" size))))
         ((equal name "pread")
          (let* ((desc (make-Descriptor (source h (get f "src")) nil (get f "size") (get f "chunk") (get f "kind")))
-                (r (pread-patches desc (at a 1) 0 (at a 2) 0 nil)) (n (bytes-u32 (car r))))
-           (vec 0 (apply vec (append (cdr r) (list (vec (at a 3) (octets n 0 (vec-make 4 0)))))) (j/json-null))))
+                (r (pread-patches desc (at a 1) 0 (at a 2) 0 nil))
+                (n (bytes-u32 (car r)))
+                (err (get f "pread_err"))
+                (patches (cdr r)))
+           (cond
+             ((not (fx= err 0))
+              (vec err (apply vec (append patches (list (vec (at a 3) (octets n 0 (vec-make 4 0)))))) (j/json-null)))
+             ((fx= (get f "no_got") 1) (vec 0 (apply vec patches) (j/json-null)))
+             (t
+              (vec 0 (apply vec (append patches (list (vec (at a 3) (octets n 0 (vec-make 4 0)))))) (j/json-null))))))
         (t (broken (cat "unknown callback " name))))))
 
   ;; Reconcile synchronous Wasm host callbacks before accepting the final loader result.
@@ -121,7 +130,12 @@
         ((equal name "fd")
          (let* ((data (source h (at args 2))) (chunk (if (fx> (len args) 4) (at args 4) -1))
                 (kind (if (fx> (len args) 5) (at args 5) 4))
-                (f (map "src" (at args 2) "sizes" (at args 3) "size" (len data) "chunk" chunk "kind" kind)))
+                (has-faults (fx> (len args) 6)) (faults (if has-faults (at args 6) (map)))
+                (stat_err (if has-faults (get faults "stat_err") 0))
+                (pread_err (if has-faults (get faults "pread_err") 0))
+                (no_got (if has-faults (get faults "no_got") 0))
+                (f (map "src" (at args 2) "sizes" (at args 3) "size" (len data) "chunk" chunk "kind" kind
+                        "stat_err" stat_err "pread_err" pread_err "no_got" no_got)))
            (invoke h (vec "fd" (at args 1) f) 0)))
         ((equal name "sizes") (fixture-sizes (Driver-files h) 0 (vec-make (len (Driver-files h)) 0)))
         ((equal name "tokenBytes")
@@ -633,6 +647,43 @@
           nil)
         (bulk-reads rt g (cdr qs)))))
 
+  ;; Send one request as a single byte and then the rest, so its continuation lands one byte past
+  ;; whatever alignment the destination had. Rounding that destination down to a multiple of eight
+  ;; shifts every later byte and fails META validation on the structural reads.
+  (def- send-split ((rt Session) (g i64) (q Request)) -> bool !exec
+    (chk (fx<= (Request-n q) 8388608) "oversized split fixture")
+    (call (Session-h rt) (vec "stage" 0 (Request-off q) 1))
+    (send rt g (Request-id q) 0 1 0)
+    (if (fx> (Request-n q) 1)
+      (progn
+        (call (Session-h rt) (vec "stage" 0 (fx+ (Request-off q) 1) (fx- (Request-n q) 1)))
+        (send rt g (Request-id q) 1 (fx- (Request-n q) 1) 0))
+      t))
+
+  ;; Send every request of one pass in split form and count what went out.
+  (def- split-reads ((rt Session) (g i64) (qs (list Request)) (structural bool) (count i64)) -> i64 !exec
+    (if (null qs) count
+      (let ((q (car qs)))
+        (if (equal (fx= (Request-kind q) 1) structural)
+          (progn (send-split rt g q) (split-reads rt g (cdr qs) structural (fx+ count 1)))
+          (split-reads rt g (cdr qs) structural count)))))
+
+  ;; Open the whole fixture through unaligned continuations, then prove the model is the real one by
+  ;; matching the native oracle's logit hash. Structural validation alone would catch a shifted META
+  ;; copy, and the hash catches a shifted weight that still validates.
+  (def- unaligned-open ((rt Session) (want str)) -> bool !exec
+    (let* ((h (Session-h rt)) (n (Session-size rt)) (b (Session-ctl rt)))
+      (expect h (vec "_writeOpts" (options)) b)
+      (let* ((g (generation rt)) (p (fx+ b 512)) (count (call h (vec "words" p 2)))
+             (qs (requests rt (fx+ p 8) (at count 0) nil)))
+        (chk (fx= (split-reads rt g qs t 0) (at count 1)) "unaligned structural count")
+        (chk (fx= (split-reads rt g qs nil 0) (fx- (at count 0) (at count 1))) "unaligned bulk count")
+        (expect h (vec "wasm" "wasm_open_finish" g (map "i64" n) (fx+ b 228) (fx+ b 64)) 0)
+        (call h (vec "model" (call h (vec "u32" (fx+ b 228)))))
+        (prefill h (tokens h) want)
+        (call h (vec "close"))
+        t)))
+
   ;; If the host grows after structural validation, finish must still enforce the exact ceiling.
   (def- finish-ceiling ((rt Session)) -> bool !exec
     (let* ((h (Session-h rt)) (n (Session-size rt)) (b (Session-ctl rt))
@@ -684,6 +735,7 @@
       (reject-meta-tail rt)
       (transitions rt))
     (finish-ceiling (start h "both" tier (at sizes 0)))
+    (unaligned-open (start h "both" tier (at sizes 0)) want)
     (start h "both" tier (at sizes 0))
     (let* ((bud (call h (vec "budget" 0 1152 (at sizes 0) (options))))
            (vis (call h (vec "budget" 1 1152 (at sizes 1) (options))))
@@ -783,6 +835,154 @@
         (call h (vec "wasm" "close" m))
         t)))
 
+  ;; Kills stat-size high-byte omission: size 4328719365 (0x1_0203_0405) has non-zero b3 and b4,
+  ;; so zeroing b4-b7 or b3-b7 changes the words and flips --protocol to rc=1.
+  (def- wasi-mutant-stat-size ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt))
+           (fd_p (fx+ b 12800)) (out (fx+ b 12872))
+           (no-faults (map "stat_err" 0 "pread_err" 0 "no_got" 0)))
+      (call h (vec "fd" 36 0 (vec 4328719365) 4096 4 no-faults))
+      (call h (vec "store" fd_p 36))
+      (call h (vec "store" out 0))
+      (call h (vec "store" (fx+ out 4) 0))
+      (expect h (vec "wasm" "wasi_s_size" fd_p out) 0)
+      (expect h (vec "words" out 2) (vec 33752069 1))))
+
+  ;; Kills fd_pread errno ignored: 576 divides 1152 so a swallowed error fails immediately on got.
+  (def- wasi-mutant-pread-errno ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt)) (n 576)
+           (fd_p (fx+ b 10600)) (got (fx+ b 10616)) (dst (fx+ b 10620))
+           (faults (map "stat_err" 0 "pread_err" 8 "no_got" 0)))
+      (call h (vec "fd" 30 0 (vec) -1 4 faults))
+      (call h (vec "store" fd_p 30))
+      (call h (vec "store" got 0))
+      (call h (vec "fill" dst n 170))
+      (expect h (vec "wasm" "wasi_s_read" fd_p (map "i64" 0) dst n got) 8)
+      (expect h (vec "u32" got) 0)))
+
+  ;; Kills fd_filestat_get errno ignored after the host writes filetype 4 and a valid size.
+  (def- wasi-mutant-stat-errno ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt))
+           (fd_p (fx+ b 11200)) (out (fx+ b 11272))
+           (faults (map "stat_err" 8 "pread_err" 0 "no_got" 0)))
+      (call h (vec "fd" 31 0 (vec 1234) 4096 4 faults))
+      (call h (vec "store" fd_p 31))
+      (call h (vec "store" out 165))
+      (call h (vec "store" (fx+ out 4) 90))
+      (expect h (vec "wasm" "wasi_s_size" fd_p out) 1)
+      (expect h (vec "words" out 2) (vec 165 90))))
+
+  ;; Kills 64-bit offset truncation: a read at 2^32 must report EOF, not wrap to zero.
+  (def- wasi-mutant-off-trunc ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt)) (n 576)
+           (fd_p (fx+ b 11360)) (got (fx+ b 11376)) (dst (fx+ b 11380))
+           (no-faults (map "stat_err" 0 "pread_err" 0 "no_got" 0)))
+      (call h (vec "fd" 32 0 (vec) -1 4 no-faults))
+      (call h (vec "store" fd_p 32))
+      (call h (vec "store" got 165))
+      (call h (vec "fill" dst n 170))
+      (expect h (vec "wasm" "wasi_s_read" fd_p (map "i64" 4294967296) dst n got) 0)
+      (expect h (vec "u32" got) 0)
+      (expect h (vec "u32" dst) 2863311530)))
+
+  ;; Kills a missing got clear when the host returns 0 without writing got.
+  (def- wasi-mutant-no-got ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt)) (n 576)
+           (fd_p (fx+ b 12000)) (got (fx+ b 12016)) (dst (fx+ b 12020))
+           (no-faults (map "stat_err" 0 "pread_err" 0 "no_got" 0))
+           (silent (map "stat_err" 0 "pread_err" 0 "no_got" 1)))
+      (call h (vec "fd" 33 0 (vec) -1 4 no-faults))
+      (call h (vec "fd" 34 0 (vec) -1 4 silent))
+      (call h (vec "store" fd_p 33))
+      (expect h (vec "wasm" "wasi_s_read" fd_p (map "i64" 0) dst n got) 0)
+      (expect h (vec "u32" got) n)
+      (call h (vec "store" fd_p 34))
+      (call h (vec "store" got 165))
+      (expect h (vec "wasm" "wasi_s_read" fd_p (map "i64" 0) dst n got) 0)
+      (expect h (vec "u32" got) 0)))
+
+  ;; Kills got publication or clearing on error: the caller's sentinel survives a host-written got.
+  (def- wasi-mutant-got-on-err ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt)) (n 576)
+           (fd_p (fx+ b 12600)) (got (fx+ b 12616)) (dst (fx+ b 12620))
+           (faults (map "stat_err" 0 "pread_err" 8 "no_got" 0)))
+      (call h (vec "fd" 35 0 (vec) -1 4 faults))
+      (call h (vec "store" fd_p 35))
+      (call h (vec "store" got 165))
+      (expect h (vec "wasm" "wasi_s_read" fd_p (map "i64" 0) dst n got) 8)
+      (expect h (vec "u32" got) 165)))
+
+  ;; A hostile host may return a high-bit errno. The read callback must pass it through, and neither
+  ;; callback may publish anything for it.
+  (def- wasi-high-bit-errno ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt)) (n 576)
+           (fd_p (fx+ b 13400)) (out (fx+ b 13408)) (got (fx+ b 13416)) (dst (fx+ b 13420))
+           (faults (map "stat_err" -1 "pread_err" -1 "no_got" 0)))
+      (call h (vec "fd" 37 0 (vec 1234) 4096 4 faults))
+      (call h (vec "store" fd_p 37))
+      (call h (vec "store" out 165))
+      (call h (vec "store" (fx+ out 4) 90))
+      (expect h (vec "wasm" "wasi_s_size" fd_p out) 1)
+      (expect h (vec "words" out 2) (vec 165 90))
+      (call h (vec "store" got 165))
+      (expect h (vec "wasm" "wasi_s_read" fd_p (map "i64" 0) dst n got) -1)
+      (expect h (vec "u32" got) 165)))
+
+  ;; Drive the WASI transport mutants, the high-byte stat fixture and the high-bit errno case. The module
+  ;; under test adds only the two callback exports; test_wasm.aln audits the exact shipping module.
+  (def- wasi-transport ((h Driver) (n i64)) -> bool !exec
+    (let ((rt (start h "wasi" "simd128" n)))
+      (wasi-mutant-stat-size rt)
+      (wasi-mutant-pread-errno rt)
+      (wasi-mutant-stat-errno rt)
+      (wasi-mutant-off-trunc rt)
+      (wasi-mutant-no-got rt)
+      (wasi-mutant-got-on-err rt)
+      (wasi-high-bit-errno rt)
+      t))
+
+  ;; One copy case: sentinel bytes around the destination, real fixture bytes inside it, and the whole
+  ;; region read back. Offsets 1, 3 and 7 keep every stride unaligned.
+  (def- copy-case ((rt Session) (data str) (n i64) (off i64)) -> bool !exec
+    (let* ((h (Session-h rt)) (stage (Session-stage rt)) (dst (fx+ stage 1048576))
+           (want (bytes-concat (list (payload off 170 nil) (sub data off (fx+ off n))
+                                     (payload (fx- 16 off) 170 nil)))))
+      (call h (vec "fill" dst (fx+ n 16) 170))
+      (expect h (vec "wasm" "wasm_s_copy" dst (map "i64" (fx+ n 16)) (map "i64" off)
+                     stage (map "i64" (len data)) (map "i64" off) (map "i64" n))
+              (map "i64" 0))
+      (chk (equal (call h (vec "read" dst (fx+ n 16))) (octets want 0 (vec-make (len want) 0)))
+           (cat "staged copy n=" (str n) " off=" (str off)))))
+
+  ;; Every offset for one length, then the rest of the lengths.
+  (def- copy-lengths ((rt Session) (data str) (ns (list i64)) (offs (list i64))) -> bool !exec
+    (cond ((null ns) t)
+          ((null offs) (copy-lengths rt data (cdr ns) (list 0 1 3 7)))
+          (t (copy-case rt data (car ns) (car offs))
+             (copy-lengths rt data ns (cdr offs)))))
+
+  ;; Bad ranges trap in the subslices, before any byte moves.
+  (def- copy-traps ((rt Session) (cases (list (vec i64)))) -> bool !exec
+    (if (null cases) t
+      (let* ((h (Session-h rt)) (stage (Session-stage rt)) (dst (fx+ stage 1048576)) (c (car cases)))
+        (expect h (vec "wasmTrap" "wasm_s_copy" dst (map "i64" (at c 0)) (map "i64" (at c 1))
+                       stage (map "i64" (at c 2)) (map "i64" (at c 3)) (map "i64" (at c 4))) 1)
+        (copy-traps rt (cdr cases)))))
+
+  ;; The staged copy's length and offset matrix, from empty through the whole fixture scale, plus the
+  ;; bad ranges that must trap without touching the destination.
+  (def- copy-matrix ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (data (at (Driver-files h) 0)) (dst (fx+ (Session-stage rt) 1048576)))
+      (chk (fx>= (len data) 65542) "copy fixture too small")
+      (call h (vec "stage" 0 0 (len data)))
+      (copy-lengths rt data (list 0 1 7 8 15 16 31 32 33 63 64 65 100 511 512 513 3080 65535) (list 0 1 3 7))
+      (call h (vec "fill" dst 1000 170))
+      (copy-traps rt (list (vec 10 0 10 0 11) (vec 10 5 10 0 6) (vec 10 0 10 5 6)
+                           (vec 10 0 10 0 -1) (vec 10 -1 10 0 1) (vec 10 0 10 -1 1)))
+      (chk (equal (call h (vec "read" dst 1000)) (octets (payload 1000 170 nil) 0 (vec-make 1000 0)))
+           "bad copy range wrote bytes")
+      t))
+
   ;; Compare actual decoded tokens across all supported tiers and report unavailable relaxed SIMD explicitly.
   (def- exercise ((h Driver) (ws str) (want str)) -> (pair i64 str) (!exec !fs !fs-ro)
     (pointer-guards h)
@@ -790,6 +990,7 @@
     (eof-guards h)
     (descriptor-guards h)
     (let* ((tier (features h)) (sizes (call h (vec "sizes")))
+           (_copy (copy-matrix (start h ws "simd128" (at sizes 0))))
            (rt (start h ws "simd128" (at sizes 0)))
            (_files (file-open-guards rt))
            (_errors (error-record-guards rt))
@@ -800,8 +1001,9 @@
            (rel (if has-rel (browser h "relaxed" sizes want) "skipped (engine lacks relaxed SIMD)")))
       (chk (or (not has-rel) (equal rel simd)) "relaxed != simd128 E2E mismatch")
       (wasi h (at sizes 0) want)
+      (wasi-transport h (at sizes 0))
       (cons (if has-rel 0 2) (cat "[PASS] wasm_protocol: detected=" tier " simd128(" simd ") relaxed(" rel
-                                  ") wasi(hash=" want " + RGB8 ingress guards) 0-grow"))))
+                                  ") wasi(hash=" want " + RGB8 ingress guards + transport proofs + copy matrix + unaligned open) 0-grow"))))
 
   ;; A clean engine's assertion is a mismatch; abnormal exit, EOF and malformed framing remain engine faults.
   (def- outcome ((tr (vec any)) (rc i64)) -> (pair i64 str)

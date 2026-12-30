@@ -1043,10 +1043,7 @@
          (layout-job (make-job "w32_layout"
                                (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                      "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" layout-out)))
-         (proto-job (make-job "w32_proto"
-                              (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-O1"
-                                    "--verify-ir" "--allow-static-mut" "--allow-wasm-grow"
-                                    "--file" (mwb/protocol-source) "--out-obj" proto-out)))
+         (proto-job (make-job "w32_proto" (mwb/protocol-command (mwb/protocol-source) proto-out)))
          (fp-job (make-job "w32_fp" (e10-leaf-cmd "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "" "wasm32-none" fp-out)))
          (wt (plan-wt-jobs wdir "w32" "wasm32-none" "" (tok-src wdir) (wt-names) nil nil nil))
          (all-comps (append (wasm-components) (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
@@ -1135,7 +1132,8 @@
                            " bytes (stripped .wasm)"))
                (emit-wasm-comps cm lm tsecs (cdr cps)))))))
 
-;; Verify exact import count and return stripped .wasm byte size for each profile in order.
+;; Verify the exact import count and pinned shipping exports of each actual production link, then
+;; return its stripped .wasm byte size in order. A reader callback in a shipping link fails here.
 (def- collect-wasm-prof-sizes ((cm SrMap) (lm SrMap) (tsecs i64) (pps (list ProfPlan)) (acc (list i64)))
   -> (list i64) (!io !fs-ro)
   (if (null pps) (reverse acc)
@@ -1146,12 +1144,20 @@
                  (let ((csz (checked-link-size lm (profplan-link-id pp) out tsecs
                                                (cat "wasm32 link " (profplan-name pp)))))
                    (if (fx<= csz 0) -1
-                     (let* ((bs (read-file out)) (ic (wasm-import-count bs)))
-                       (if (fx= ic (profplan-wimp pp)) (len bs)
-                         (progn (print-err (cat "[FAIL] size_report wasm32 import audit "
-                                                (cat out (cat ": got " (cat (str ic)
-                                                                            (cat " imports, want " (str (profplan-wimp pp))))))))
-                                -1))))))))
+                     (let* ((bs (read-file out)) (ic (wasm-import-count bs))
+                            (got (mwb/wasm-exports-of bs))
+                            (want (mwb/shipping-profile-exports (profplan-prof pp)
+                                                                (s/starts-with (profplan-name pp) "wasi_"))))
+                       (cond ((not (fx= ic (profplan-wimp pp)))
+                              (progn (print-err (cat "[FAIL] size_report wasm32 import audit "
+                                                     (cat out (cat ": got " (cat (str ic)
+                                                                                 (cat " imports, want " (str (profplan-wimp pp))))))))
+                                     -1))
+                             ((not (and (car got) (equal (cdr got) want)))
+                              (progn (print-err (cat "[FAIL] size_report wasm32 export audit " (profplan-name pp)
+                                                     ": got " (str (cdr got)) ", want " (str want)))
+                                     -1))
+                             (t (len bs)))))))))
       (collect-wasm-prof-sizes cm lm tsecs (cdr pps) (cons sz acc)))))
 
 ;; Read unsigned u32 LEB128 from raw Wasm binary bytes at pos; returns (val . next-pos) or (-1 . pos).

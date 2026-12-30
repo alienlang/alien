@@ -1,7 +1,9 @@
-;;; Wasm32 AMPK slab accounting, two-stage open protocol, synchronous open driver and RGB8 ingress.
+;;; Wasm32 AMPK slab accounting, two-stage open protocol, synchronous open driver, RGB8 ingress and WASI transport.
 ;;;
-;;; This module owns the import-free C ABI and storage. ampk_wasm.c retains only linked C validator and indirect
-;;; callback effects, which wasm32-none Alien-S cannot call. tests/ml_mobile/mlm_abi_pins.aln pins every C offset.
+;;; This module owns the C ABI, storage and the WASI preview1 transport (fd_filestat_get, fd_pread), including the
+;;; reader callbacks and their per-call stack buffers. ampk_wasm.c retains only linked C validators and indirect
+;;; reader callbacks. tests/ml_mobile/mlm_abi_pins.aln pins every C offset.
+;;; Browser links export no WASI entry points, so wasm-ld --gc-sections discards the transport and both imports.
 ;;; A verdict is 0 for success or `code | text offset << 4`. Negative values ask the adapter for an effect:
 ;;;   -1 query size, -2 read n bytes at off into buf, -3 probe one byte at off, -4 compute the budget (kind 0) or
 ;;;   begin, -5 write, -6 return the last C status, -7 validate the loaded structure.
@@ -35,6 +37,25 @@
 ;; Share the checked bulk loops. The META prefix and its destination may overlap on reopen.
 (def- move-bytes ((dst (slice u8 mut)) (d i64) (src (slice u8)) (s i64) (n i64)) -> i64
   (slice-memmove! dst d src s n)
+  (return 0))
+
+;; Copy a staged chunk into the slab in 32-byte strides. The stage sits in static storage below the slab,
+;; so these ranges never overlap, and the subslices reject a bad range before any byte moves. -Os outlines
+;; slice-memmove!'s address checks into a call per eight bytes, which this hot path can't afford; the small
+;; and possibly overlapping moves above keep the checked memmove.
+(def ampk_wasm_s_copy ((dst (slice u8 mut)) (d i64) (src (slice u8)) (s i64) (n i64)) -> i64
+  (slice-sub out dst d n)
+  (slice-sub in src s n)
+  (let ((i i64 0))
+    (while (<= (+ i 32) n)
+      (put-u64! out i (load-u64 in i))
+      (put-u64! out (+ i 8) (load-u64 in (+ i 8)))
+      (put-u64! out (+ i 16) (load-u64 in (+ i 16)))
+      (put-u64! out (+ i 24) (load-u64 in (+ i 24)))
+      (set! i (+ i 32)))
+    (while (< i n)
+      (put! out i (at in i))
+      (set! i (+ i 1))))
   (return 0))
 
 (def- fill-bytes ((dst (slice u8 mut)) (d i64) (v i64) (n i64)) -> i64
@@ -419,7 +440,7 @@ PLAN/MEMPLAN validation failed
             (dst i64 (load-u64 ampk_wasm_s_plan (+ 3080 (* 8 request)))))
         (if (or (u> dst limit) (u> offset (- limit dst)) (u> n (- (- limit dst) offset)))
           (return (call-leaf fail-open (offsetof Diagnostic outside_slab))))
-        (call-leaf move-bytes slab (+ dst offset) stage 0 n)))
+        (call-leaf ampk_wasm_s_copy slab (+ dst offset) stage 0 n)))
     (put-u64! cursors (* 8 request) (+ cursor n))
     (if (or (!= kind 1) (!= (+ cursor n) size)) (return 0))
     (static-set! structures (+ done 1))
@@ -602,6 +623,13 @@ PLAN/MEMPLAN validation failed
 
 ;; ---- WASI ----
 
+;; The 64-byte preview1 filestat record at its natural alignment, with filetype at 16 and size at 32.
+(struct-layout WasiFilestat (dev u64) (ino u64) (filetype u8) (nlink u64) (size u64) (atim u64) (mtim u64) (ctim u64))
+
+;; WASI preview1 host imports. Descriptors and errnos keep their signed i32 type, and the :borrowed pointers (which need --allow-extern-c) let each callback own its stack buffers.
+(extern-leaf wasi-fd-filestat-get "fd_filestat_get" ((fd i32) (record (ptr WasiFilestat mut) :borrowed)) -> i32 :module "wasi_snapshot_preview1")
+(extern-leaf wasi-fd-pread "fd_pread" ((fd i32) (iov (ptr u32 mut) :borrowed) (count u32) (off u64) (got (ptr u32 mut) :borrowed)) -> i32 :module "wasi_snapshot_preview1")
+
 ;; Admit an RGB8 load into the open vision model. Clear both results once the arguments are present.
 (def- start-image ((io (slice u8 mut)) (slab (slice u8)) (reader usize)) -> i64
   (let ((w i64 (call-leaf get-32 io (offsetof ampk_wasm_io out_w)))
@@ -658,11 +686,27 @@ PLAN/MEMPLAN validation failed
   (call-leaf put-word (call-leaf get-32 io (offsetof ampk_wasm_io out_h)) (call-leaf get-32 io (offsetof ampk_wasm_io height)))
   (return 0))
 
-;; Read the size from a successful filestat record of a regular file (filetype 4). Returns nonzero on failure.
-(def ampk_wasm_s_stat ((rc usize) (record (slice u8)) (out (ptr u64 mut))) -> isize
-  (if (or (!= rc 0) (!= (at record 16) 4)) (return 1))
-  (ptr-put-u64! out 0 (load-u64 record 32))
-  (return 0))
+;; The ampk_reader size callback for a descriptor, using its own zeroed stack record. It checks errno before
+;; filetype, so a hostile record written alongside an error never publishes a size.
+(def ampk_wasi_s_size ((fd_ptr (ptr i32)) (out (ptr u64 mut))) -> i32
+  (alloca-fixed record WasiFilestat
+    (let ((rc i64 (call-leaf wasi-fd-filestat-get (ptr-load-i32 fd_ptr 0) record)))
+      (if (!= rc 0) (return 1))
+      (if (!= (field-get WasiFilestat filetype record) 4) (return 1))
+      (ptr-put-u64! out 0 (field-get WasiFilestat size record))
+      (return 0))))
+
+;; The ampk_reader read_at callback for a descriptor: one iovec at the full 64-bit offset, with its own stack
+;; iovec and got slot. The slot starts at 0, and got publishes only on success.
+(def ampk_wasi_s_read ((fd_ptr (ptr i32)) (off u64) (dst (ptr u8 mut)) (n u32) (got_out (ptr u32 mut))) -> i32
+  (alloca-fixed iov (array u32 2)
+    (let ((got u32 0))
+      (ptr-put-u32! iov 0 (ptr-addr dst))
+      (ptr-put-u32! iov 1 n)
+      (let ((rc i64 (call-leaf wasi-fd-pread (ptr-load-i32 fd_ptr 0) iov 1 off (slot-addr got))))
+        (if (!= rc 0) (return rc))
+        (ptr-put-u32! got_out 0 got)
+        (return 0)))))
 
 ;; ---- Freestanding libc fallbacks ----
 

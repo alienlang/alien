@@ -1,17 +1,99 @@
 ;;; Shared build of the verified AMPK Wasm32 open protocol leaf.
 (module devtools.mlm_wasm_build
   (import sh :as sh)
-  (export protocol-source compile-protocol protocol-obj)
+  (import str :as s)
+  (import wasm_bin :as wb)
+  (export protocol-source protocol-command compile-protocol protocol-obj wasm-exports-of shipping-exports shipping-profile-exports)
 
+  ;; The one protocol leaf every browser and WASI profile links.
   (def protocol-source () -> str "ext/ml_mobile/runtime/ampk_wasm_s.als")
+
+  ;; The one command that compiles the protocol, shared by the tests and the size report so their flags
+  ;; cannot drift. The leaf is cold open-path code, so -Os fits it once the staged write copies in wide
+  ;; words itself, and the WASI callbacks need --allow-extern-c to lend their stack buffers to the
+  ;; preview1 imports.
+  (def protocol-command ((src str) (obj str)) -> (list str)
+    (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os" "--verify-ir"
+          "--allow-static-mut" "--allow-extern-c" "--allow-wasm-grow" "--allow-wasm-import"
+          "wasi_snapshot_preview1.fd_filestat_get:i32,i32->i32,wasi_snapshot_preview1.fd_pread:i32,i32,i32,i64,i32->i32"
+          "--file" src "--out-obj" obj))
 
   ;; Compile src to obj. Mutation tests pass a scratch source with the same flags and authority.
   (def compile-protocol ((src str) (obj str)) -> (vec any) !exec
-    (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-O1" "--verify-ir"
-                       "--allow-static-mut" "--allow-wasm-grow" "--file" src "--out-obj" obj) ""))
+    (sh/exec-cmd (protocol-command src obj) ""))
 
   ;; Build into dir and return the object path.
   (def protocol-obj ((dir str)) -> str !exec
     (let* ((obj (cat dir "/ampk_wasm_s.o"))
            (r (compile-protocol (protocol-source) obj)))
-      (if (fx= (at r 0) 0) obj (error (cat "AMPK Wasm32 protocol build: " (at r 1) (at r 2)))))))
+      (if (fx= (at r 0) 0) obj (error (cat "AMPK Wasm32 protocol build: " (at r 1) (at r 2))))))
+
+  ;; The kind name of one Wasm export descriptor, or nil for a kind the format does not define.
+  (def- export-kind ((k i64)) -> (? str)
+    (cond ((fx= k 0) "function") ((fx= k 1) "table") ((fx= k 2) "memory") ((fx= k 3) "global") (t nil)))
+
+  ;; Read rem export descriptors, requiring a known kind and exact consumption of the section.
+  (def- export-entries ((bs str) (p i64) (end i64) (rem i64) (acc (list str))) -> (pair bool (list str))
+    (cond
+      ((fx<= rem 0) (cons (fx= p end) acc))
+      (t (bind ((nm str) (p1 i64)) (wb/rd-name bs p end)
+           (if (or (fx< p1 0) (fx>= p1 end) (null (export-kind (byte bs p1))))
+             (cons nil nil)
+             (bind ((_idx i64) (p2 i64)) (wb/rd-u32 bs (fx+ p1 1) end)
+               (if (fx< p2 0)
+                 (cons nil nil)
+                 (export-entries bs p2 end (fx- rem 1)
+                                 (cons (cat nm ":" (or (export-kind (byte bs p1)) "")) acc)))))))))
+
+  ;; Walk the sections of an envelope-valid module and collect its one Export section, if it has one.
+  (def- export-sections ((bs str) (p i64) (n i64) (seen bool) (acc (list str))) -> (pair bool (list str))
+    (if (fx>= p n)
+      (cons t acc)
+      (bind ((slen i64) (p1 i64)) (wb/rd-u32 bs (fx+ p 1) n)
+        (cond
+          ((or (fx< p1 0) (fx> slen (fx- n p1))) (cons nil nil))
+          ((not (fx= (byte bs p) 7)) (export-sections bs (fx+ p1 slen) n seen acc))
+          (seen (cons nil nil))
+          (t (bind ((cnt i64) (p2 i64)) (wb/rd-u32 bs p1 (fx+ p1 slen))
+               (if (fx< p2 0)
+                 (cons nil nil)
+                 (let ((er (export-entries bs p2 (fx+ p1 slen) cnt nil)))
+                   (if (car er) (export-sections bs (fx+ p1 slen) n t (cdr er)) (cons nil nil))))))))))
+
+  ;; The sorted "name:kind" export list of a Wasm module. A malformed envelope or Export section fails
+  ;; closed, and a duplicate export stays in the list so it can never match a pinned set.
+  (def wasm-exports-of ((bs str)) -> (pair bool (list str))
+    (if (not (wb/wasm-envelope-valid? bs nil))
+      (cons nil nil)
+      (let ((er (export-sections bs 8 (len bs) nil nil)))
+        (if (car er) (cons t (s/sort-strings (cdr er))) (cons nil nil)))))
+
+  ;; Tag each name as a function export, in order.
+  (def- function-exports ((names (list str)) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc) (function-exports (cdr names) (cons (cat (car names) ":function") acc))))
+
+  ;; The pinned shipping export set, written out rather than derived from the linker flags so a flag change
+  ;; has to update this list on purpose. wasm-ld also exports the memory, and nothing else.
+  (def shipping-exports ((extra (list str))) -> (list str)
+    (s/sort-strings
+      (cons "memory:memory"
+            (function-exports
+              (append (list "ampk_wasm_open_begin" "ampk_wasm_stage" "ampk_wasm_image_ingress"
+                            "ampk_wasm_open_write" "ampk_wasm_open_finish" "ampk_wasm_open_abort"
+                            "ampk_wasm_initial_extent" "ampk_wasm_retained_bytes" "ampk_wasm_ctl_buf"
+                            "ampk_wasm_budget_prefix" "ampk_budget" "ampk_open_reader" "ampk_close"
+                            "ampk_prefill" "ampk_append" "ampk_sample" "ampk_decode" "ampk_reset"
+                            "ampk_logits" "ampk_tokenize" "ampk_token_bytes" "ampk_verify_hash"
+                            "ampk_metal_active_profile")
+                      extra)
+              nil))))
+  ;; The pinned exports of one shipping profile. The size report audits its actual production links
+  ;; against this list, so adding a reader callback or the staged copy to a link fails the size gate.
+  (def shipping-profile-exports ((prof str) (wasi bool)) -> (list str)
+    (shipping-exports
+      (append (cond ((equal prof "speech") (list "ampk_audio_encode" "ampk_vad_step" "ampk_vad_reset"))
+                    ((equal prof "vision") (list "ampk_image_embed"))
+                    ((equal prof "full") (list "ampk_audio_encode" "ampk_vad_step" "ampk_vad_reset" "ampk_image_embed"))
+                    (t nil))
+              (if wasi (list "ampk_wasi_open_fd" "ampk_wasi_load_image_rgb8") nil))))
+)

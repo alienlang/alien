@@ -4,6 +4,7 @@
 
 (import common.mlm_toolchain :as tc)
 (import devtools.mlm_watchdog :as wd)
+(import devtools.mlm_wasm_build :as mwb)
 (import sh :as sh)
 (import str :as s)
 
@@ -228,16 +229,24 @@
               (vec (fail1 (cat "linux-aarch64 profile ordering/budget/vision-ops invariant failed: " pln)) -1 0))
              (t (vec 0 (car pass-hit) res))))))))
 
-;; Pad only the real, import-audited WASI full profile after linking, leaving all other report inputs untouched.
+;; Pad only the real WASI full profile to the probe size with a valid custom section, because the report
+;; now audits that module's exports and a zero-filled truncation wouldn't parse.
 (def- budget-wrapper-script () -> str
   (cat "#!/bin/sh\n"
        "out= prev=; for arg do [ \"$prev\" != -o ] || out=$arg; prev=$arg; done\n"
        "\"$MLM_REAL_WASM_LD\" \"$@\" || exit $?\n"
        "case $out in */w32_lp_wasi_full/ampk.wasm)\n"
-       "  truncate -s \"$MLM_SIZE_PROBE_BYTES\" \"$out\" || exit $?\n"
+       "  size=$(wc -c <\"$out\"); rem=$((MLM_SIZE_PROBE_BYTES - size))\n"
+       "  [ \"$rem\" -gt 8 ] || exit 91\n"
+       "  n=1; while [ \"$n\" -le 5 ]; do body=$((rem - 1 - n)); v=$body; k=1\n"
+       "    while [ \"$v\" -ge 128 ]; do v=$((v / 128)); k=$((k + 1)); done\n"
+       "    [ \"$k\" = \"$n\" ] && break; n=$((n + 1)); done\n"
+       "  { printf '\\000'; v=$body\n"
+       "    while [ \"$v\" -ge 128 ]; do printf \"\\\\$(printf '%03o' $(((v % 128) + 128)))\"; v=$((v / 128)); done\n"
+       "    printf \"\\\\$(printf '%03o' \"$v\")\"; printf '\\001p' \n"
+       "    dd if=/dev/zero bs=1 count=$((body - 2)) 2>/dev/null; } >>\"$out\" || exit $?\n"
        "  printf '%s\\n' \"$MLM_SIZE_PROBE_BYTES\" >\"$MLM_SIZE_PROBE_MARKER\" ;;\n"
        "esac\n"))
-
 ;; A 199999-byte profile must pass, but 200000 must fail, independently of serial/parallel output parity.
 (def- budget-problem ((wrap str) (real-ld str) (marker str) (bytes str) (want-rc i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (write-file marker "")
@@ -260,8 +269,8 @@
 (def- check-budget-boundaries () -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (let ((real-ld (find-tool "WASM_LD" "wasm-ld"))
         (real-cl (find-tool "MLM_CLANG" "clang")))
-    (if (or (null real-cl) (null real-ld) (null (sh/which "truncate")))
-      (progn (print "[SKIP] size_report budget boundaries: clang, wasm-ld or truncate not found") (cons 0 1))
+    (if (or (null real-cl) (null real-ld) (null (sh/which "dd")))
+      (progn (print "[SKIP] size_report budget boundaries: clang, wasm-ld or dd not found") (cons 0 1))
       (sh/with-temp-dir "mlm-sr-budget"
         (lambda ((dir str)) -> (pair i64 i64)
           (if (null (tc/find-wasm-clang dir))
@@ -361,16 +370,36 @@
 (def- zero-bytes-loop ((n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (zero-bytes-loop (fx- n 1) (strbuf-push-byte! sb 0))))
 
-;; Build a spec-valid WebAssembly v1 binary of exact total-bytes (>= 64) with 0, 1, or 2 declared imports.
-(def- make-wasm-fixture ((total-bytes i64) (imports i64)) -> str
+;; Encode a nonnegative integer as unsigned LEB128.
+(def- wasm-uleb ((v i64)) -> str
+  (if (fx< v 128) (bytes-byte v) (cat (bytes-byte (fxor 128 (fxand v 127))) (wasm-uleb (fxshr v 7)))))
+
+;; Encode pinned "name:kind" exports as one Export section, with every index at zero.
+(def- wasm-export-entries ((exports (list str)) (acc (list str))) -> str
+  (if (null exports) (bytes-concat (reverse acc))
+    (let* ((e (car exports)) (memory (s/ends-with e ":memory"))
+           (nm (sub e 0 (fx- (len e) (if memory 7 9)))))
+      (wasm-export-entries (cdr exports)
+                           (cons (bytes-concat (list (wasm-uleb (len nm)) nm
+                                                     (raw-bytes (list (if memory 2 0) 0)))) acc)))))
+
+;; One complete Export section for a pinned export list, or nothing when the list is empty.
+(def- wasm-export-section ((exports (list str))) -> str
+  (if (null exports) ""
+    (let ((body (cat (wasm-uleb (len exports)) (wasm-export-entries exports nil))))
+      (bytes-concat (list (bytes-byte 7) (wasm-uleb (len body)) body)))))
+
+;; Build a WebAssembly v1 binary of exact total-bytes with 0, 1, or 2 imports and the given exports.
+;; The size gate audits actual production links, so fixtures carry each profile's pinned export set.
+(def- make-wasm-fixture ((total-bytes i64) (imports i64) (exports (list str))) -> str
   (let* ((hdr (raw-bytes (list 0 97 115 109 1 0 0 0)))
          (imp (cond
                 ((fx= imports 1)
-                 (raw-bytes (list 1 4 1 96 0 0 2 7 1 3 101 110 118 1 102 0 0)))
+                 (raw-bytes (list 1 4 1 96 0 0 2 9 1 3 101 110 118 1 102 0 0)))
                 ((fx= imports 2)
-                 (raw-bytes (list 1 4 1 96 0 0 2 13 2 3 101 110 118 1 97 0 0 3 101 110 118 1 98 0 0)))
+                 (raw-bytes (list 1 4 1 96 0 0 2 17 2 3 101 110 118 1 97 0 0 3 101 110 118 1 98 0 0)))
                 (t "")))
-         (pfx (cat hdr imp))
+         (pfx (bytes-concat (list hdr imp (wasm-export-section exports))))
          (rem (fx- total-bytes (len pfx)))
          (plen (fx- rem 4))
          (b0 (fxor 128 (fxand plen 127)))
@@ -460,8 +489,15 @@
        "  over200k_br:0:*w32_lp_full_simd128/*) cp \"$MLM_FIX_DIR/w0_200000.wasm\" \"$out\" ;;\n"
        "  over200k_wasi:1:*w32_lp_wasi_full/*)  cp \"$MLM_FIX_DIR/w2_200000.wasm\" \"$out\" ;;\n"
        "  bad_imp:0:*w32_lp_text_simd128/*)  cp \"$MLM_FIX_DIR/w1_small.wasm\" \"$out\" ;;\n"
-       "  *:1:*) cp \"$MLM_FIX_DIR/w2_small.wasm\" \"$out\" ;;\n"
-       "  *)     cp \"$MLM_FIX_DIR/w0_small.wasm\" \"$out\" ;;\n"
+       "  bad_exp:1:*w32_lp_wasi_text/*)  cp \"$MLM_FIX_DIR/w2_bad_exp.wasm\" \"$out\" ;;\n"
+       "  *:1:*w32_lp_wasi_text/*) cp \"$MLM_FIX_DIR/w2_text.wasm\" \"$out\" ;;\n"
+       "  *:1:*w32_lp_wasi_speech/*) cp \"$MLM_FIX_DIR/w2_speech.wasm\" \"$out\" ;;\n"
+       "  *:1:*w32_lp_wasi_vision/*) cp \"$MLM_FIX_DIR/w2_vision.wasm\" \"$out\" ;;\n"
+       "  *:1:*) cp \"$MLM_FIX_DIR/w2_full.wasm\" \"$out\" ;;\n"
+       "  *:0:*w32_lp_speech_*/*) cp \"$MLM_FIX_DIR/w0_speech.wasm\" \"$out\" ;;\n"
+       "  *:0:*w32_lp_vision_*/*) cp \"$MLM_FIX_DIR/w0_vision.wasm\" \"$out\" ;;\n"
+       "  *:0:*w32_lp_full_*/*) cp \"$MLM_FIX_DIR/w0_full.wasm\" \"$out\" ;;\n"
+       "  *)     cp \"$MLM_FIX_DIR/w0_text.wasm\" \"$out\" ;;\n"
        "esac\n"))
 
 ;; Synthetic ld.lld wrapper copying exact pre-sized AArch64 profile outputs for 193,000 vs 193,001 B budget gate.
@@ -549,13 +585,22 @@
          (_mf (sh/mkdir-p fixd))
          (sz-js (len (read-file "ext/ml_mobile/ampk_wasm_loader.js")))
          (_w0 (write-file (cat fixd "/empty_stub.o") (zero-bytes-loop 64 (strbuf-new 64))))
-         (_w1 (write-file (cat fixd "/w0_small.wasm") (make-wasm-fixture 60000 0)))
-         (_w2 (write-file (cat fixd "/w0_199999.wasm") (make-wasm-fixture (fx- 199999 sz-js) 0)))
-         (_w3 (write-file (cat fixd "/w0_200000.wasm") (make-wasm-fixture (fx- 200000 sz-js) 0)))
-         (_w4 (write-file (cat fixd "/w1_small.wasm") (make-wasm-fixture 60000 1)))
-         (_w5 (write-file (cat fixd "/w2_small.wasm") (make-wasm-fixture 80000 2)))
-         (_w6 (write-file (cat fixd "/w2_199999.wasm") (make-wasm-fixture 199999 2)))
-         (_w7 (write-file (cat fixd "/w2_200000.wasm") (make-wasm-fixture 200000 2)))
+         (_wb0 (write-file (cat fixd "/w0_text.wasm") (make-wasm-fixture 60000 0 (mwb/shipping-profile-exports "text" nil))))
+         (_ww0 (write-file (cat fixd "/w2_text.wasm") (make-wasm-fixture 80000 2 (mwb/shipping-profile-exports "text" t))))
+         (_wb1 (write-file (cat fixd "/w0_speech.wasm") (make-wasm-fixture 60000 0 (mwb/shipping-profile-exports "speech" nil))))
+         (_ww1 (write-file (cat fixd "/w2_speech.wasm") (make-wasm-fixture 80000 2 (mwb/shipping-profile-exports "speech" t))))
+         (_wb2 (write-file (cat fixd "/w0_vision.wasm") (make-wasm-fixture 60000 0 (mwb/shipping-profile-exports "vision" nil))))
+         (_ww2 (write-file (cat fixd "/w2_vision.wasm") (make-wasm-fixture 80000 2 (mwb/shipping-profile-exports "vision" t))))
+         (_wb3 (write-file (cat fixd "/w0_full.wasm") (make-wasm-fixture 60000 0 (mwb/shipping-profile-exports "full" nil))))
+         (_ww3 (write-file (cat fixd "/w2_full.wasm") (make-wasm-fixture 80000 2 (mwb/shipping-profile-exports "full" t))))
+         (_w2 (write-file (cat fixd "/w0_199999.wasm") (make-wasm-fixture (fx- 199999 sz-js) 0 (mwb/shipping-profile-exports "full" nil))))
+         (_w3 (write-file (cat fixd "/w0_200000.wasm") (make-wasm-fixture (fx- 200000 sz-js) 0 (mwb/shipping-profile-exports "full" nil))))
+         (_w4 (write-file (cat fixd "/w1_small.wasm") (make-wasm-fixture 60000 1 (mwb/shipping-profile-exports "text" nil))))
+         (_w6 (write-file (cat fixd "/w2_199999.wasm") (make-wasm-fixture 199999 2 (mwb/shipping-profile-exports "full" t))))
+         (_w7 (write-file (cat fixd "/w2_200000.wasm") (make-wasm-fixture 200000 2 (mwb/shipping-profile-exports "full" t))))
+         ;; A shipping WASI link that also exports a reader callback, which the size gate must reject.
+         (_w8 (write-file (cat fixd "/w2_bad_exp.wasm")
+                          (make-wasm-fixture 80000 2 (mwb/shipping-exports (list "ampk_wasi_open_fd" "ampk_wasi_load_image_rgb8" "ampk_wasi_s_read")))))
          (_s0 (write-file (cat fixd "/so_40000.bin") (zero-bytes-loop 40000 (strbuf-new 40000))))
          (_s1 (write-file (cat fixd "/so_100000.bin") (zero-bytes-loop 100000 (strbuf-new 100000))))
          (_s2 (write-file (cat fixd "/so_110000.bin") (zero-bytes-loop 110000 (strbuf-new 110000))))
@@ -655,6 +700,7 @@
                         (mk-sr-job "wasm_fail_200000_br" "2" (w-env "fast_wasm" "over200k_br"))
                         (mk-sr-job "wasm_fail_200000_wasi" "2" (w-env "fast_wasm" "over200k_wasi"))
                         (mk-sr-job "wasm_fail_bad_imp" "2" (w-env "fast_wasm" "bad_imp"))
+                        (mk-sr-job "wasm_fail_bad_exp" "2" (w-env "fast_wasm" "bad_exp"))
                         (mk-sr-job "and_ok_199999" "2" (n-env "ok199999"))
                         (mk-sr-job "and_fail_200000" "2" (n-env "over200k"))
                         (mk-sr-job "and_fail_align4k" "2" (n-env "align4k"))
@@ -665,6 +711,7 @@
                         (vec "wasm_fail_200000_br" 1 "" "[FAIL] size_report wasm32 profile sizes" "")
                         (vec "wasm_fail_200000_wasi" 1 "" "[FAIL] size_report wasm32 profile sizes" "")
                         (vec "wasm_fail_bad_imp" 1 "" "got 1 imports, want 0" "")
+                        (vec "wasm_fail_bad_exp" 1 "" "export audit wasi_text" "")
                         (vec "and_ok_199999" 0 "full=199999 B (< 200000)" "" "[FAIL]")
                         (vec "and_fail_200000" 1 "" "full=200000" "")
                         (vec "and_fail_align4k" 1 "" "strip/alignment check failed" "")

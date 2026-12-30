@@ -1,8 +1,8 @@
 /* AMPK Wasm32 validator and callback boundary (Sections 7.5, 7.6, 7.9). Cold (-Oz).
- * runtime/ampk_wasm_s.als owns the protocol, control buffer and diagnostics. Wasm32 Alien-S cannot yet
- * call linked C validators or indirect reader callbacks. tests/ml_mobile/mlm_abi_pins.aln pins the shared ABI.
- * The WASI preview1 adapter imports fd_filestat_get and fd_pread. Browser modules must link with
- * --gc-sections and an explicit export list, not --export-all, to discard the adapter and both imports. */
+ * runtime/ampk_wasm_s.als owns the protocol, control buffer, diagnostics and WASI preview1 transport.
+ * Wasm32 Alien-S cannot yet call linked C validators or indirect reader callbacks.
+ * tests/ml_mobile/mlm_abi_pins.aln pins the shared ABI. Browser modules must link with
+ * --gc-sections and an explicit export list, not --export-all, to discard the WASI callbacks and both imports. */
 #include "ampk_rt_internal.h"
 #if defined(__wasm__)
 /* One synchronous transfer, shared with the leaf. */
@@ -22,7 +22,8 @@ AMPK_INTERNAL int64_t ampk_wasm_s_prefix(size_t tier_ok, size_t validate_rc), am
         uint8_t *slab, int64_t slab_len, uint8_t *reads, int64_t reads_len, uint32_t *gen),
     ampk_wasm_s_write(size_t gen, size_t request, size_t offset, size_t n, const uint8_t *stage, int64_t stage_len, uint8_t *slab, int64_t slab_len),
     ampk_wasm_s_bulk(uint8_t *slab, int64_t slab_len), ampk_wasm_s_move(AMPK_RW, AMPK_RO), ampk_wasm_s_fill(AMPK_RW, size_t v), ampk_wasm_s_compare(AMPK_RO, AMPK_RO);
-AMPK_INTERNAL ptrdiff_t ampk_wasm_s_settle(size_t gen, ptrdiff_t rc), ampk_wasm_s_stat(size_t rc, const uint8_t *record, int64_t record_len, uint64_t *out);
+AMPK_INTERNAL ptrdiff_t ampk_wasm_s_settle(size_t gen, ptrdiff_t rc);
+AMPK_INTERNAL int ampk_wasi_s_size(void *fd, uint64_t *out), ampk_wasi_s_read(void *fd, uint64_t off, uint8_t *dst, size_t n, size_t *got);
 AMPK_INTERNAL int32_t ampk_wasm_s_end(ampk_err *err, int64_t verdict);
 int ampk_validate_tensors(const uint8_t *sec, uint64_t len, const ampk_prefix_info *pi, ampk_diag *diag);
 int ampk_validate_plan_full(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len, const uint8_t *tensors, uint64_t tensors_len,
@@ -118,18 +119,8 @@ int ampk_budget(const ampk_reader *r, const ampk_open_opts *o, ampk_budget_info 
 int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
     return ampk_wasm_run(&(ampk_wasm_io){.kind = 1, .buf = (size_t)g_stage}, r, o, out, e, ampk_wasm_s_step);
 }
-#define WASI(n) __attribute__((import_module("wasi_snapshot_preview1"), import_name(n))) extern
-WASI("fd_filestat_get") uint32_t wasi_fd_filestat_get(int32_t fd, uint8_t *record);
-WASI("fd_pread") uint32_t wasi_fd_pread(int32_t fd, const size_t *iov, uint32_t count, uint64_t off, size_t *got);
-static int wasi_size(void *fd, uint64_t *out) {
-    uint8_t record[64] = {0};
-    return ampk_wasm_s_stat(wasi_fd_filestat_get(*(int32_t *)fd, record), record, sizeof(record), out);
-}
-static int wasi_read(void *fd, uint64_t off, uint8_t *dst, size_t n, size_t *got) {
-    return (int)wasi_fd_pread(*(int32_t *)fd, (size_t[2]){(size_t)dst, n}, 1u, off, got);
-}
 /* Present a descriptor as an ampk_reader. */
-#define FD_READER(fd) ((fd) < 0 ? NULL : &(ampk_reader){wasi_read, NULL, wasi_size, &(fd)})
+#define FD_READER(fd) ((fd) < 0 ? NULL : &(ampk_reader){ampk_wasi_s_read, NULL, ampk_wasi_s_size, &(fd)})
 int ampk_wasi_open_fd(int32_t fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
     return ampk_wasm_run(&(ampk_wasm_io){.kind = 2, .buf = (size_t)g_stage}, FD_READER(fd), o, out, e, ampk_wasm_s_step);
 }

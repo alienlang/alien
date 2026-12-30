@@ -79,10 +79,10 @@ included.
 - **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{cpu,fenv,ops_text,run,pool,tok,wasm}.c`, `ampk_tier_{i8mm,wasm}.c`, `ampk_apple.m`; internal headers in `ext/ml_mobile/include/`.
   - `ampk_tier_wasm.c` builds the SIMD128 and Relaxed-SIMD tiers. The ISA flags of each object select its tier.
   - The NEON and DotProd tiers are Typed Alien-S leaves in `ext/ml_mobile/neon/`. `build_scalar.aln` adds them to the portable scalar object and derives the baseline copy of the shared kernels. Only leaves with the `(attrs a64-dotprod)` contract contain SDOT. `ampk_cpu.c` holds both tables.
-  - `ampk_wasm.c` also has the WASI preview1 adapter, which imports `fd_filestat_get` and `fd_pread`. Link a browser module
-    with `--gc-sections` and an explicit export list that leaves out `ampk_wasi_*`. `wasm-ld` then drops the adapter and
-    both imports. With `--export-all` or without section GC, the module keeps them and won't
-    instantiate unless the host supplies both.
+  - The Typed Alien-S protocol leaf `runtime/ampk_wasm_s.als` owns the WASI preview1 transport, including both reader
+    callbacks and the `fd_filestat_get` and `fd_pread` imports. Link a browser module with `--gc-sections` and an explicit
+    export list that leaves out `ampk_wasi_*`. `wasm-ld` then drops the callbacks and both imports. With `--export-all` or
+    without section GC, the module keeps them and won't instantiate unless the host supplies both.
   - Metal is opt-in at link time. `libampk.a` holds no Objective-C or Metal object, and its weak stubs report the
     backend as unsupported. `ext/ml_mobile/metal/build_metal.aln` builds `ampk_metal_s.o`, which holds the Metal qualification
     probes, the STEP scheduler, the bridge that picks every call of the Metal SDK and the shader emitted from

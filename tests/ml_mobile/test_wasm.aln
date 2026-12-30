@@ -234,9 +234,19 @@
         "--export=ampk_decode" "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_tokenize"
         "--export=ampk_token_bytes" "--export=ampk_verify_hash" "--export=ampk_metal_active_profile"))
 
-;; Keep native file-open exports only in a test module; shipping link/import/size audits stay unchanged.
+;; Shipping WASI adds only the two descriptor entry points to the browser exports.
+(def- wasi-exports () -> (list str)
+  (append (wasm-exports) (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
+
+;; The transport test module adds only the two Alien-S reader callbacks, so the protocol suite can drive
+;; them directly. The shipping module never carries them, and the export audit below pins both sets.
+(def- wasi-test-exports () -> (list str)
+  (append (wasi-exports) (list "--export=ampk_wasi_s_size" "--export=ampk_wasi_s_read")))
+
+;; Keep native file-open exports and the staged copy only in a test module, so the protocol suite can
+;; drive the copy matrix directly. Shipping link, import and size audits stay unchanged.
 (def- protocol-exports () -> (list str)
-  (append (wasm-exports) (list "--export=ampk_open_fd" "--export=ampk_open_path")))
+  (append (wasm-exports) (list "--export=ampk_open_fd" "--export=ampk_open_path" "--export=ampk_wasm_s_copy")))
 
 ;; Deterministic positive F32 factors for rope_freqs.weight / norm weights.
 (def- make-f32-pos ((n i64) (seed i64) (acc (list str))) -> str
@@ -339,6 +349,55 @@
       (progn (print "[PASS] wasm import audit (pure Alien): simd128=0, relaxed=0, wasi=2 (fd_filestat_get, fd_pread)")
           0)
       (progn (print-err "[FAIL] wasm import audit failed on shipping modules") 1))))
+
+;; Audit one module against its pinned export set, naming the difference when it does not match.
+(def- check-export-set ((label str) (path str) (want (list str))) -> i64 (!io !fs-ro)
+  (let ((got (mwb/wasm-exports-of (read-file path))))
+    (if (and (car got) (equal (cdr got) want))
+      0
+      (progn (print-err (cat "[FAIL] wasm export audit " label ": got " (str (cdr got))
+                             ", want " (str want))) 1))))
+
+;; Pin the export parser itself: one valid module, plus a bad kind, trailing section bytes, a truncated
+;; name, a duplicate Export section, an out-of-order section and a duplicate export name.
+(def- check-export-canaries () -> i64 !io
+  (let* ((hdr "0061736d01000000")
+         (mem "070a01066d656d6f72790200")
+         (good (mwb/wasm-exports-of (s/hex-to-bytes (cat hdr mem))))
+         (dup (mwb/wasm-exports-of (s/hex-to-bytes (cat hdr "071302066d656d6f72790200066d656d6f72790200"))))
+         (bad (list (cat hdr "070a01066d656d6f72790400")
+                    (cat hdr "070b01066d656d6f7279020000")
+                    (cat hdr "070401066d65")
+                    (cat hdr mem mem)
+                    (cat hdr "0a0100" mem)
+                    (cat "0061736e01000000" mem))))
+    (if (and (car good) (equal (cdr good) (list "memory:memory"))
+             (car dup) (fx= (len (cdr dup)) 2)
+             (not (car (mwb/wasm-exports-of (s/hex-to-bytes (nth 0 bad)))))
+             (not (car (mwb/wasm-exports-of (s/hex-to-bytes (nth 1 bad)))))
+             (not (car (mwb/wasm-exports-of (s/hex-to-bytes (nth 2 bad)))))
+             (not (car (mwb/wasm-exports-of (s/hex-to-bytes (nth 3 bad)))))
+             (not (car (mwb/wasm-exports-of (s/hex-to-bytes (nth 4 bad)))))
+             (not (car (mwb/wasm-exports-of (s/hex-to-bytes (nth 5 bad))))))
+      (progn (print "[PASS] wasm export parser canaries: valid, duplicate kept, 6 malformed modules rejected") 0)
+      (progn (print-err "[FAIL] wasm export parser canary failed") 1))))
+
+;; Pin every export of the exact shipping browser and WASI modules, whose export lists match the size
+;; report text profiles. The transport test module may add the two reader callbacks, and nothing else.
+(def- check-shipping-exports ((ws str) (wr str) (wg str) (ww str)) -> i64 (!io !fs-ro)
+  (let* ((browser (mwb/shipping-exports nil))
+         (wasi (mwb/shipping-exports (list "ampk_wasi_open_fd" "ampk_wasi_load_image_rgb8")))
+         (test (mwb/shipping-exports (list "ampk_wasi_open_fd" "ampk_wasi_load_image_rgb8"
+                                       "ampk_wasi_s_size" "ampk_wasi_s_read")))
+         (fails (fx+ (check-export-canaries)
+                     (fx+ (fx+ (check-export-set "simd128" ws browser) (check-export-set "relaxed" wr browser))
+                          (fx+ (check-export-set "shipping wasi" wg wasi)
+                               (check-export-set "wasi transport test" ww test))))))
+    (if (fx= fails 0)
+      (progn (print (cat "[PASS] wasm export audit (pure Alien): shipping simd128/relaxed=" (str (len browser))
+                         ", shipping wasi=" (str (len wasi)) " (no reader callbacks), transport test="
+                         (str (len test)))) 0)
+      fails)))
 
 ;; Encode non-negative i64 as unsigned LEB128 bytes for synthetic Wasm canaries.
 (def- wr-u32 ((v i64)) -> str
@@ -522,6 +581,9 @@
           (vec leaf "(u<= size (- base addr))" "(u< size (- base addr))")
           (vec leaf "(and (u< a (+ b 4)) (u< b (+ a 3080)))" "(and (u<= a (+ b 4)) (u< b (+ a 3080)))")
           (vec leaf "(and (u< a (+ b 4)) (u< b (+ a 3080)))" "(and (u< a (+ b 4)) (u<= b (+ a 3080)))")
+          ;; Rounding the staged destination down to eight bytes only shows on unaligned continuations.
+          (vec leaf "(call-leaf ampk_wasm_s_copy slab (+ dst offset) stage 0 n)"
+               "(call-leaf ampk_wasm_s_copy slab (bit-and (+ dst offset) -8) stage 0 n)")
           (vec leaf "(if (or (u< size 1152) (u>= size 4294967296))" "(if (or (u< size 1151) (u>= size 4294967296))"))))
 
 ;; Keep the unmutated objects in their original order.
@@ -805,6 +867,7 @@
          (cs (compiled-objects ss (car ready) nil)) (cr (compiled-objects rs (cdr ready) nil))
          (ws (cat dir "/ampk_text_simd128.wasm")) (wf (cat dir "/ampk_protocol_test.wasm"))
          (wr (cat dir "/ampk_text_relaxed.wasm")) (ww (cat dir "/ampk_wasi_text.wasm"))
+         (wg (cat dir "/ampk_wasi_shipping.wasm"))
          (base (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
                        (cons (tc/wasm-fp-obj dir) (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
          (e10 (let ((ce (or (cdr cs) (cdr cr))))
@@ -815,12 +878,15 @@
                (sh/exec-cmd (cons ld (append base (wasm-exports) (list "-o" ws) so)) "") (car e10)))
          (lr (if (fx= (at ls 0) 0)
                (sh/exec-cmd (cons ld (append base (wasm-exports) (list "-o" wr) ro)) "") ls))
-         (lw (if (fx= (at lr 0) 0)
-               (sh/exec-cmd (cons ld (append base (wasm-exports)
-                 (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8" "-o" ww) so)) "") lr))
+         ;; Link the exact shipping WASI module beside the transport test module, which adds the two
+         ;; reader callbacks. The audits run on the shipping one, never on the augmented test link.
+         (lg (if (fx= (at lr 0) 0)
+               (sh/exec-cmd (cons ld (append base (wasi-exports) (list "-o" wg) so)) "") lr))
+         (lw (if (fx= (at lg 0) 0)
+               (sh/exec-cmd (cons ld (append base (wasi-test-exports) (list "-o" ww) so)) "") lg))
          (lf (if (fx= (at lw 0) 0)
                (sh/exec-cmd (cons ld (append base (protocol-exports) (list "-o" wf) so)) "") lw)))
-    (if (and (fx= (at lf 0) 0) (outputs-ready (list ws wf wr ww)))
+    (if (and (fx= (at lf 0) 0) (outputs-ready (list ws wf wr wg ww)))
       (progn (write-file (cat dir "/objects.json") (sj/encode (vec (apply vec base) (apply vec so)))) 0)
       (progn (print-err (cat "[FAIL] wasm build/link: " (at lf 2))) 1))))
 
@@ -935,10 +1001,12 @@
               (ws (cat jobs-dir "/ampk_text_simd128.wasm"))
               (wf (cat jobs-dir "/ampk_protocol_test.wasm"))
               (wr (cat jobs-dir "/ampk_text_relaxed.wasm"))
+              (wg (cat jobs-dir "/ampk_wasi_shipping.wasm"))
               (ww (cat jobs-dir "/ampk_wasi_text.wasm")))
-         (if (not (outputs-ready (list ws wf wr ww)))
+         (if (not (outputs-ready (list ws wf wr wg ww)))
            (progn (print-err "[FAIL] wasm build/link: missing module") 1)
-           (let* ((f-mg (fx+ (check-wasm-imports ws wr ww) (check-single-mem-grow ws wr ww)))
+           (let* ((f-mg (fx+ (check-shipping-exports ws wr wg ww)
+                             (fx+ (check-wasm-imports ws wr wg) (check-single-mem-grow ws wr wg))))
                   (l-res (cons t (cat dir "/oracle/wasm_llama.ampk")))
                   (vp (cat dir "/oracle/wasm_vision.ampk"))
                   (ep (cat dir "/oracle/wasm_extras.ampk"))
