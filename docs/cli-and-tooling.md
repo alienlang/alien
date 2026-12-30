@@ -873,7 +873,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     (`bench/verify/tv/x86/X64{Syntax,Decode,Encode,Sem,Elf,Mir,Bridge,MutantsNeg}.lean`; `336` public /
     `830` total theorems, `0 sorry`, `0` custom axioms), followed unconditionally by the wired `pinned-model`
     differential harness [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) (also runnable
-    directly via `make test-tv-x86`) covering Leg 1B live compiler-vs-model differential (`xa-emit-elf-packed`,
+    directly via `make test-tv-x86`, which then also runs
+    [`check-chaselev-layout.aln`](../bench/verify/acr/check-chaselev-layout.aln) on the ACR runtime) covering Leg 1B live compiler-vs-model differential (`xa-emit-elf-packed`,
     7 `cmpRM64` forms + `ret` + 3 byte-mutation + swapped-operand + equal + nonzero-displacement controls),
     Leg 2 (`alien-ir-verify --check-encoder` + 52 pos / 8 neg edge cases + 7/7 `objdump`), Leg 3 unmodified
     real-ELF (`get42`, `add2`, `fcall`, `loopsum`) non-circular compiler-MIR-dump `checkX64ElfStage3`

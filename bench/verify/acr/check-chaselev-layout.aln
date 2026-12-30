@@ -57,8 +57,10 @@
 ;;;   in its ledger, and an munmap of too few bytes elsewhere;
 ;;; - code that the compiler emits into user functions, and assembly beyond the literal numbers in it. AArch64 assembly builds an
 ;;;   address from small shifted numbers, which do not show;
-;;; - the printer runs as an x86-64 program on every host. It prints all targets, but the check needs a host that can run it.
+;;; - the printer runs as an x86-64 program on every host. It prints all targets, but the check needs a host that can run it,
+;;;   Linux on x86-64. On another it says [SKIP] and compares nothing. It fails there in CI, with --no-skip and with --update.
 
+(import mt_fs_helpers :only (no-skip-strict-mode-p))
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
@@ -1064,9 +1066,20 @@
 (def- print-lines (xs) !io (if (null xs) 0 (progn (print (car xs)) (print-lines (cdr xs)))))
 (def- fail (what xs) !io (progn (print (cat "[FAIL] chaselev-layout: " what)) (print-lines xs) 1))
 
+;; True when this host runs what the compiler makes for x86-64.
+(def- runs-printer-p () -> bool !exec
+  (and (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Linux") (equal (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "x86_64")))
+
+;; A host without it compares nothing. That is a failure where a skip counts as one, and for --update, which has to write.
+(def- no-printer () (!io !exec)
+  (let ((why "its printer is an x86-64 Linux program, which this host cannot run"))
+    (if (or (no-skip-strict-mode-p) (member "--update" (sys-argv)))
+      (fail (cat why ", and this run may not skip it.") nil)
+      (progn (tk/skip! "chaselev-layout" why) 0))))
+
 ;; Check what the printer wrote and the check itself, then compare the runtime with the table. `--update` writes the table, but
 ;; not in CI, where nobody would review it.
-(def xa-cli-main () (!io !fs !exec !try)
+(def- check-runtime () (!io !fs !exec !try)
   (let* ((ds (lean-defs (s/split-lines (read-file "bench/verify/acr/ChaseLevDequeSafety.lean")) nil)) (lean (cons (lean-fields ds nil) (lean-sizes ds (map)))) (update (member "--update" (sys-argv))))
     (if (and update (not (member (sh/getenv "CI") '(nil "")))) (fail "--update does not run in CI: a new table needs a review." nil)
       (let* ((p (print-runtime)) (gone (output-errors p)))
@@ -1081,3 +1094,6 @@
                       (fail (cat "the runtime (+) differs from the reviewed table (-) " (table-path) ". If this is right, review it and run the check with --update.") diff)
                       (progn (print (cat "[PASS] chaselev-layout: " (str (len now)) " rows for " (str (len (all-targets))) " targets match the table, "
                                          (str (fx+ (len (faults)) (len (output-faults p)))) " planted edits judged right")) 0))))))))))))
+
+(def xa-cli-main () (!io !fs !exec !try)
+  (if (runs-printer-p) (check-runtime) (no-printer)))

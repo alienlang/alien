@@ -4635,8 +4635,11 @@ verify-tv-x86: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	@set -eu; PATH="$(TOOL_PATH)" ./tests/tv/tv_x86_model_test.aln
 
 # Run Wave 2A H1 x86-64 differential codec, unmodified real-ELF, runtime-premise, and 44-vector silicon parity tests.
+# The last step, on the lowered ACR runtime, is also the first of verify-acr, which CI runs only once a day. Every full CI run has this target.
+# It runs only after the model test passed, and compares only on Linux x86-64: elsewhere it says [SKIP], and in CI that fails.
 test-tv-x86: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/tv/tv_x86_model_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib bench/verify/acr/check-chaselev-layout.aln
 
 # Alien TV H2 standalone Rideau-Leroy register allocation & CFG reshaping validator Lean 4.36.0 files (referenced by verify-tv-validators and check-test-hygiene).
 TV_VALIDATORS_LEAN_FILES := bench/verify/tv/TvCheckAlloc.lean bench/verify/tv/TvCheckAllocNeg.lean \
