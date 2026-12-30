@@ -45,9 +45,19 @@
   (cat "HTTP/1.1 " (str status) " X\r\nContent-Type: " kind
        "\r\nContent-Length: " (str (len body)) "\r\n\r\n" body))
 
+;; The same answer without its length, so that only the end of the connection ends it.
+(def- open-response ((body str)) -> str
+  (cat "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" body))
+
 ;; The mock is #(port model-dir fault mode).
 (def- state-file ((m any) (what str)) -> str
   (cat (at m 1) "/" what "-" (str (at m 0))))
+
+;; True when the process must end after its first completion. That answer has no length and
+;; its socket stays open, so the end of the process is what completes it: the gate cannot
+;; have the whole answer, and start its 150 ms wait, while this server is still alive.
+(def- dies-p ((m any)) -> bool
+  (or (equal (at m 2) "die_after") (equal (at m 2) "exit0_after")))
 
 ;; True when a state file exists.
 (def- state-p ((m any) (what str)) -> bool !fs-ro
@@ -91,10 +101,10 @@
 (def- trickle ((fd i64) (n i64)) -> bool (!io !actors)
   (if (fx<= n 0) t (progn (nap 250) (send-text fd "x") (trickle fd (fx- n 1)))))
 
-;; A same-group child that ignores SIGTERM, recording its pid.
+;; A same-group child that survives SIGTERM, recording its pid and the uptime of each SIGTERM.
 (def- stubborn-child ((m any)) -> bool !exec
   (progn (proc-spawn (list "/bin/sh" "-c"
-                           "trap \"\" TERM; echo $$ > \"$1\"; while :; do sleep 1; done"
+                           "trap 'read u _ < /proc/uptime; echo $u >> \"$1.term\"' TERM; echo $$ > \"$1\"; while :; do sleep 1; done"
                            "_" (cat (at m 1) "/child.pid"))) t))
 
 ;; A chunked stream whose size line arrives in two writes. An abort client that
@@ -165,9 +175,10 @@
        (send-text fd (cat (if (equal rest "") "" (cat "e\r\n" rest "\r\n")) "0\r\n\r\n"))))
     (t
      (if (equal (at m 2) "slow") (nap 5000))
-     (let* ((r (response 200 "application/json"
-                         (j/encode (map "choices" (vec (map "text"
-                           (if (equal (at m 2) "bad_completion") " Paris." " Tokyo.")))))))
+     (let* ((answer (j/encode (map "choices" (vec (map "text"
+                      (if (equal (at m 2) "bad_completion") " Paris." " Tokyo."))))))
+            (r (if (dies-p m) (open-response answer) (response 200 "application/json" answer)))
+            (_ (write-file (cat (at m 1) "/answer-at") (read-file "/proc/uptime")))
             (sent (send-text fd (if (equal (at m 2) "bad_status")
                                   (cat "NOTHTTP" (sub r 8 (len r))) r))))
        (write-file (cat (at m 1) "/answered") "1")
@@ -192,9 +203,9 @@
              (if (equal (at m 2) "die_after") (write-file (state-file m "exit") "1"))
              (if (equal (at m 2) "exit0_after") (write-file (state-file m "exit0") "1"))))
           (t (send-text fd (response 404 "text/plain" ""))))
-        (if (s/contains req "Connection: keep-alive")
-          (handle m fd (fx+ n 1))
-          (progn (net/acr-tcp-close fd) 0))))))
+        (cond ((s/contains req "Connection: keep-alive") (handle m fd (fx+ n 1)))
+              ((and (dies-p m) (s/starts-with req "POST ")) 0)
+              (t (net/acr-tcp-close fd) 0))))))
 ;; Accept connections until the hang mode asks the process to die.
 (def- serve ((m any) (listener i64)) -> i64 (!io !fs !actors !try)
   (cond ((state-p m "exit0") 0)

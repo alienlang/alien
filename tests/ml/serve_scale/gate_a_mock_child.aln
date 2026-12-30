@@ -82,13 +82,15 @@
                       " threaded=" (env-or "ALIEN_SERVE_TEST_THREADED_GRAPH_LAUNCH")
                       " model=" (nth 3 args) "\n"))
     ;; The real spy is preloaded into this process and its destructor overwrites the
-    ;; counts file with the launches it saw, which is none. A short-lived watcher puts
-    ;; the mock counts back after this process exits; it holds the stderr pipe open, so
-    ;; the caller cannot read the file before the watcher has finished.
+    ;; counts file with the launches it saw, which is none. A watcher waits until this
+    ;; process has ended, however long that takes, and then puts the mock counts back; it
+    ;; holds the stderr pipe open, so the caller cannot read the file before that.
     (if (and (not (equal audit "")) (not (equal fault "audit_no_file")))
       (progn
         (write-file (cat audit ".mock") (cat (j/encode (counts (kernels) fault (map))) "\n"))
-        (proc-spawn (list "/usr/bin/env" "-u" "LD_PRELOAD" "/bin/sh" "-c" "sleep 0.3; cp \"$1\" \"$2\"" "_" (cat audit ".mock") audit))))
+        (proc-spawn (list "/usr/bin/env" "-u" "LD_PRELOAD" "/bin/sh" "-c"
+                          "while [ -e /proc/$3 ] && ! grep -q '^State:.Z' /proc/$3/status 2>/dev/null; do sleep 0.02; done; cp \"$1\" \"$2\""
+                          "_" (cat audit ".mock") audit (or (sys-readlink "/proc/self") (error "needs /proc"))))))
     (cond ((equal (env-or "GATE_MOCK_SUBTEST_EXIT143") name) 143)
           ((equal (env-or "GATE_MOCK_SUBTEST_SIGNAL") name)
            (sh/exec-cmd (list "/bin/sh" "-c" "kill -TERM $PPID") "") 0)

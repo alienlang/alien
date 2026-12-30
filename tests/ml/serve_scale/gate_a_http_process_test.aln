@@ -114,6 +114,11 @@
     ((res/Ok x) x)
     ((res/Err _e) "")))
 
+;; The first uptime a mock recorded, in hundredths of a second.
+(def- uptime-cs ((path str)) -> i64 (!fs-ro !try)
+  (or (s/parse-int-strict (s/replace-all (car (s/split-ws (cat (recorded path) " none"))) "." ""))
+      (error (cat "no uptime in " path))))
+
 ;; True when the recorded child pid is gone or a zombie.
 (def- child-dead-p ((pidfile str)) -> bool (!fs-ro !try)
   (let* ((pid (s/trim (recorded pidfile)))
@@ -160,13 +165,18 @@
     (fails c "smoke_http" (models-for c "smoke-metrics") (fault "bad_metrics") (map)
            "Missing metric" "smoke without a required metric")
     (fails c "smoke_http" (models-for c "smoke-died") (fault "die_after") (map)
-           "Server exited during the checks" "a server that dies after answering")
+           "Server exited during the checks (rc=1)" "a server that dies after answering")
     (fails c "smoke_http" (models-for c "smoke-exit0") (fault "exit0_after") (map)
            "Server exited during the checks (rc=0)" "a clean exit still wasn't requested")
     (let ((models (models-for c "smoke-child")))
       (passes c "smoke_http" models (fault "stubborn_child") (map) "smoke with a stubborn child")
       (require (child-dead-p (cat models "/Qwen3-8B/child.pid"))
-               "teardown killed the child that ignored SIGTERM"))
+               "teardown killed the child that ignored SIGTERM")
+      ;; The gate waits 150 ms after the last answer before it looks and sends SIGTERM. Load can
+      ;; only make this longer, so a lower limit never fails because a process was slow.
+      (require (fx>= (fx- (uptime-cs (cat models "/Qwen3-8B/child.pid.term"))
+                          (uptime-cs (cat models "/Qwen3-8B/answer-at"))) 14)
+               "the gate gave the server time to die after its last answer"))
     (let ((models (models-for c "exit-child")))
       (fails c "smoke_http" models (fault "exit_child") (map)
              "Server exited early" "a dead leader with a live child")
