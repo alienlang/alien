@@ -1,0 +1,268 @@
+;;; Print the metadata, scanner, encoder and diagnostic rows of the netstring wire checker.
+(import netstring_checked :as n)
+(import observe :as o)
+
+;; Bytes after the source that would continue the open frame if the end were ignored.
+(def- tails () -> (list str) (list "a" "0:" "xyz" " " "\t" "zz"))
+
+;; Show ten metadata slots with the two verdicts for one placed source and single-frame budgets.
+(def- single-text ((src str) (max-len i64) (max-payload i64) (flags i64) (tail str)) -> str
+  (let ((b (o/place src tail)))
+    (cat (o/ints (n/netstring-validate-into b 3 (fx+ 3 (len src)) max-len max-payload flags (i64-vec-make 10 77)))
+      " rc=" (str (n/netstring-validate b 3 (fx+ 3 (len src)) max-len max-payload flags))
+      " ok=" (o/flag (n/netstring-valid? b 3 (fx+ 3 (len src)) max-len max-payload flags)))))
+
+;; Print one placed single-frame source with the tail check.
+(def- single ((name str) (src str) (max-len i64) (max-payload i64) (flags i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (single-text src max-len max-payload flags tail)) (tails))))
+
+;; Print one placed single-frame source with budgets that do not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Print one placed source with the largest budgets.
+(def- basic ((name str) (src str) (flags i64)) -> nil !io
+  (single name src (top) (top) flags))
+
+;; Show ten slots for one packed byte list with explicit span and budgets.
+(def- packed-text ((bytes (list i64)) (start i64) (end i64) (max-len i64) (max-payload i64) (flags i64)) -> str
+  (let ((b (o/pack bytes)))
+    (cat (o/ints (n/netstring-validate-into b start end max-len max-payload flags (i64-vec-make 10 77)))
+      " rc=" (str (n/netstring-validate b start end max-len max-payload flags)) " ok=" (o/flag (n/netstring-valid? b start end max-len max-payload flags)))))
+
+;; Print one packed list at offset 3 with the largest budgets.
+(def- packed ((name str) (bytes (list i64)) (n i64) (flags i64)) -> nil !io
+  (o/row name (packed-text bytes 3 (fx+ 3 n) (top) (top) flags)))
+
+;; Show the four scan slots for one packed frame with a payload cap.
+(def- scan-text ((bytes (list i64)) (pos i64) (end i64) (max-payload i64)) -> str
+  (o/ints (n/netstring-next-frame-into (o/pack bytes) pos end max-payload (i64-vec-make 4 77))))
+
+;; Print one scan case from a packed list.
+(def- scanned ((name str) (bytes (list i64)) (pos i64) (end i64) (max-payload i64)) -> nil !io
+  (o/row name (scan-text bytes pos end max-payload)))
+
+;; Show the wire size and the exact hex bytes for one emit case with an explicit length.
+(def- emit-text ((src (list i64)) (sp i64) (plen i64) (wp i64) (blen i64)) -> str
+  (let* ((s (o/pack src))
+         ((out !u8-vec) (n/netstring-emit-into (u8-vec-make blen 46) wp s sp plen)))
+    (cat (str (n/netstring-wire-size plen)) " " (o/text out 0 (u8-vec-len out)))))
+
+;; Print one emit case with an explicit destination length.
+(def- emitted ((name str) (src (list i64)) (sp i64) (plen i64) (wp i64) (blen i64)) -> nil !io
+  (o/row name (emit-text src sp plen wp blen)))
+
+;; Show twelve stream slots with their status for one placed source with frame caps.
+(def- stream-text ((src str) (max-len i64) (max-payload i64) (max-frames i64) (flags i64) (tail str)) -> str
+  (let* ((b (o/place src tail))
+         ((m !i64-vec) (n/netstring-validate-stream-into b 3 (fx+ 3 (len src)) max-len max-payload max-frames flags (i64-vec-make 12 77))))
+    (cat (o/ints m) " rc=" (str (n/netstring-meta-rc m)))))
+
+;; Print one placed stream source with the tail check.
+(def- streamed ((name str) (src str) (max-len i64) (max-payload i64) (max-frames i64) (flags i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (stream-text src max-len max-payload max-frames flags tail)) (tails))))
+
+;; Print one placed stream source with the largest caps.
+(def- stream-basic ((name str) (src str) (flags i64)) -> nil !io
+  (streamed name src (top) (top) (top) flags))
+
+;; Print one packed stream at offset 3 with the largest caps, for sources that hold NUL bytes.
+(def- stream-packed ((name str) (bytes (list i64)) (n i64) (flags i64)) -> nil !io
+  (let (((m !i64-vec) (n/netstring-validate-stream-into (o/pack bytes) 3 (fx+ 3 n) (top) (top) (top) flags (i64-vec-make 12 77))))
+    (o/row name (cat (o/ints m) " rc=" (str (n/netstring-meta-rc m))))))
+
+;; Print one packed SCGI block at offset 3, taking the status from the same call that filled the slots.
+(def- scgied ((name str) (bytes (list i64)) (end i64) (max-hdrs i64)) -> nil !io
+  (let (((m !i64-vec) (n/netstring-validate-scgi-into (o/pack bytes) 3 end 99 99 max-hdrs 4 (n/netstring-scgi-meta-new max-hdrs))))
+    (o/row name (cat (o/ints m) " rc=" (str (n/netstring-meta-rc m))))))
+
+;; Quiet frames with empty, short and longer payloads plus comma and colon bytes, and two complete frames given to the single-frame checker.
+(def- accepted-rows () -> nil !io
+  (basic "zero" "0:," 0)
+  (basic "one" "1:a," 0)
+  (basic "three" "3:abc," 0)
+  (basic "comma-inside" "3:a,b," 0)
+  (basic "colon-inside" "3:a:b," 0)
+  (basic "digit-inside" "3:123," 0)
+  (basic "two-frames-single" "1:a,1:b," 0)
+  (basic "long" "5:hello," 0)
+  (basic "trailing-off" "4:abcd," 0)
+  (basic "trailing-on" "3:abc,xyz" 1)
+  (basic "trailing-on-empty" "0:,x" 1)
+  (basic "trailing-off-bytes" "0:,x" 0))
+
+;; Window edges where the span touches the buffer and the prefix on both sides.
+(def- window-rows () -> nil !io
+  (o/row "window-first" (packed-text (list 48 58 44) 3 6 (top) (top) 0))
+  (o/row "window-last" (packed-text (list 48 58 44) 0 3 (top) (top) 0))
+  (o/row "window-middle" (packed-text (list 48 58 44) 1 4 (top) (top) 0))
+  (o/row "window-empty" (packed-text (list 97) 3 3 (top) (top) 2))
+  (o/row "nonfirst-scan" (scan-text (list 88 51 58 44 89) 4 7 (top))))
+
+;; Bounds and meta edge cases with bad spans, flags and short vectors.
+(def- bounds-rows () -> nil !io
+  (o/row "bounds-start-after-end" (packed-text (list 51 58 44) 4 3 (top) (top) 0))
+  (o/row "bounds-end-past" (packed-text (list 48 58 44) 3 7 (top) (top) 0))
+  (o/row "bounds-negative-start" (packed-text (list 51 58 44) -1 4 (top) (top) 0))
+  (o/row "bounds-negative-end" (packed-text (list 51 58 44) 3 -1 (top) (top) 0))
+  (o/row "bounds-flags-8" (packed-text (list 51 58 44) 3 6 (top) (top) 8))
+  (o/row "bounds-flags-neg1" (packed-text (list 51 58 44) 3 6 (top) (top) -1))
+  (o/row "bounds-max-len-neg" (packed-text (list 51 58 44) 3 6 -1 (top) 0))
+  (o/row "bounds-max-payload-neg" (packed-text (list 51 58 44) 3 6 (top) -1 0))
+  (o/row "meta-short-9" (o/ints (n/netstring-validate-into (o/pack (list 51 58 44)) 3 6 (top) (top) 0 (i64-vec-make 9 77))))
+  (o/row "meta-exact-10" (o/ints (n/netstring-validate-into (o/pack (list 51 58 44)) 3 6 (top) (top) 0 (i64-vec-make 10 77))))
+  (o/row "meta-rc-short" (str (n/netstring-meta-rc (i64-vec-make 9 77))))
+  (o/row "flags-row" (cat (str (n/netstring-flag-allow-trailing-bytes)) "," (str (n/netstring-flag-allow-empty-stream)) "," (str (n/netstring-flag-scgi-headers)) "," (str (n/netstring-err-incomplete))))
+  (o/row "scgi-len-0" (str (n/netstring-scgi-meta-len 0)))
+  (o/row "scgi-len-cap" (str (n/netstring-scgi-meta-len 16777211)))
+  (o/row "scgi-len-over" (str (n/netstring-scgi-meta-len 16777212)))
+  (o/row "scgi-len-neg" (str (n/netstring-scgi-meta-len -1)))
+  (o/row "scgi-new-1" (o/ints (n/netstring-scgi-meta-new 1)))
+  (o/row "scan-new-row" (o/ints (n/netstring-scan-new)))
+  (o/row "meta-new-row" (o/ints (n/netstring-meta-new))))
+
+;; Each flag bit alone plus combined states and empty-stream handling.
+(def- flag-rows () -> nil !io
+  (basic "flag-trailing-alone" "0:,x" 1)
+  (basic "flag-empty-alone" "" 2)
+  (basic "flag-empty-off" "" 0)
+  (basic "flag-scgi-off" "3:xyz," 0)
+  (basic "flag-combo-3" "0:," 3)
+  (basic "flag-combo-6" "" 6))
+
+;; Length-prefix grammar at the digit edges with leading zeros and bad bytes.
+(def- prefix-rows () -> nil !io
+  (basic "prefix-empty" ":" 0)
+  (basic "prefix-empty-comma" ":," 0)
+  (basic "prefix-zero-short" "0" 0)
+  (basic "prefix-five-short" "5" 0)
+  (basic "prefix-zero-colon" "0:" 0)
+  (basic "prefix-zero-ok" "0:," 1)
+  (basic "prefix-double-zero" "00:," 0)
+  (basic "prefix-leading-1" "01:a," 0)
+  (basic "prefix-plus" "+1:a," 0)
+  (basic "prefix-minus" "-1:a," 0)
+  (basic "prefix-letter-after" "1a:b," 0)
+  (basic "prefix-space" " 1:a," 0)
+  (basic "prefix-nondigit" "x" 0)
+  (basic "prefix-overflow" "1152921504606846976:x" 0)
+  (basic "prefix-max-short" "1152921504606846975" 0))
+
+;; Tail budgets where the payload meets the cap and the terminator is missing or wrong.
+(def- tail-rows () -> nil !io
+  (single "payload-at-cap" "3:abc," 99 3 0)
+  (single "payload-over-cap" "3:abc," 99 2 0)
+  (single "payload-zero-cap" "0:," 99 0 0)
+  (single "payload-zero-over" "1:a," 99 0 0)
+  (single "tail-incomplete" "3:abc" 99 99 0)
+  (single "tail-incomplete-short" "3:" 99 99 0)
+  (single "tail-wrong" "3:abcx" 99 99 0)
+  (single "tail-wrong-semi" "3:abc;" 99 99 0)
+  (single "max-len-exact" "1:a," 4 99 0)
+  (single "max-len-over" "1:a," 3 99 0)
+  (single "max-len-zero" "" 0 99 2))
+
+;; Stream caps with one, two and three frames plus trailing bytes after the frame cap, frame limits, and SCGI streams under flag 4 whose good and duplicate cases carry the declared body.
+(def- stream-rows () -> nil !io
+  (stream-basic "stream-zero" "0:," 0)
+  (stream-basic "stream-one" "1:a," 0)
+  (stream-basic "stream-two" "1:a,1:b," 0)
+  (stream-basic "stream-three" "0:,1:a,0:," 0)
+  (stream-basic "stream-trailing" "1:a,x" 0)
+  (streamed "stream-trailing-on" "1:a,xyz" 99 99 1 1)
+  (streamed "stream-frames-exact" "1:a,1:b," 99 99 2 0)
+  (streamed "stream-frames-over" "1:a,1:b,0:," 99 99 2 0)
+  (streamed "stream-frames-one" "1:a," 99 99 1 0)
+  (streamed "stream-frames-zero" "1:a," 99 99 0 0)
+  (streamed "stream-payload-cap" "3:abc,0:," 99 3 5 0)
+  (streamed "stream-max-len" "1:a,1:b," 8 99 5 0)
+  (streamed "stream-max-len-over" "1:a,1:b," 7 99 5 0)
+  (stream-packed "stream-scgi-ok" (list 50 52 58 67 79 78 84 69 78 84 95 76 69 78 71 84 72 0 51 0 83 67 71 73 0 49 0 44 97 98 99) 31 4)
+  (stream-packed "stream-scgi-not-first" (list 52 58 88 0 49 0 44) 7 4)
+  (stream-packed "stream-scgi-dup" (list 51 50 58 67 79 78 84 69 78 84 95 76 69 78 71 84 72 0 51 0 88 0 49 0 88 0 50 0 83 67 71 73 0 49 0 44 97 98 99) 39 4))
+
+;; SCGI header blocks with the required first entry and the SCGI marker.
+(def- scgi-rows () -> nil !io
+  (scgied "scgi-ok" (list 50 52 58 67 79 78 84 69 78 84 95 76 69 78 71 84 72 0 51 0 83 67 71 73 0 49 0 44) 31 2)
+  (scgied "scgi-not-first" (list 52 58 88 0 49 0 44) 10 2)
+  (scgied "scgi-no-scgi" (list 49 55 58 67 79 78 84 69 78 84 95 76 69 78 71 84 72 0 48 0 44) 24 2)
+  (scgied "scgi-dup" (list 51 50 58 67 79 78 84 69 78 84 95 76 69 78 71 84 72 0 51 0 88 0 49 0 88 0 50 0 83 67 71 73 0 49 0 44) 39 4)
+  (scgied "scgi-leading-zero" (list 50 53 58 67 79 78 84 69 78 84 95 76 69 78 71 84 72 0 48 49 0 83 67 71 73 0 49 0 44) 32 2)
+  (scgied "scgi-empty-name" (list 51 58 0 49 0 44) 9 2))
+
+;; Single-frame scanner with exact, incomplete, bad and non-first cases.
+(def- scan-rows () -> nil !io
+  (scanned "scan-zero" (list 48 58 44) 3 6 (top))
+  (scanned "scan-three" (list 51 58 97 98 99 44) 3 9 (top))
+  (scanned "scan-incomplete" (list 51 58 97) 3 6 (top))
+  (scanned "scan-incomplete-prefix" (list 53) 3 4 (top))
+  (scanned "scan-bad-prefix" (list 120) 3 4 (top))
+  (scanned "scan-cap-exact" (list 51 58 97 98 99 44) 3 9 3)
+  (scanned "scan-cap-short" (list 51 58 97 98 99 44) 3 9 2)
+  (scanned "scan-nonfirst" (list 88 51 58 97 98 99 44) 4 10 (top))
+  (scanned "scan-bounds" (list 51 58 44) 3 9 (top))
+  (scanned "scan-cap-neg" (list 51 58 44) 3 6 -1)
+  (o/row "scan-short-3" (o/ints (n/netstring-next-frame-into (o/pack (list 48 58 44)) 3 6 (top) (i64-vec-make 3 77))))
+  (o/row "scan-exact-4" (o/ints (n/netstring-next-frame-into (o/pack (list 48 58 44)) 3 6 (top) (i64-vec-make 4 77)))))
+
+;; Wire sizes at the digit edges plus the largest payload that fits.
+(def- wire-rows () -> nil !io
+  (o/row "wire-0" (str (n/netstring-wire-size 0)))
+  (o/row "wire-1" (str (n/netstring-wire-size 1)))
+  (o/row "wire-9" (str (n/netstring-wire-size 9)))
+  (o/row "wire-10" (str (n/netstring-wire-size 10)))
+  (o/row "wire-99" (str (n/netstring-wire-size 99)))
+  (o/row "wire-100" (str (n/netstring-wire-size 100)))
+  (o/row "wire-max" (str (n/netstring-wire-size 1152921504606846954)))
+  (o/row "wire-over" (str (n/netstring-wire-size 1152921504606846955)))
+  (o/row "wire-neg" (str (n/netstring-wire-size -1)))
+  (o/row "wire-sweep" (o/sweep (lambda ((c i64)) -> str (str (n/netstring-wire-size c))) 0 20)))
+
+;; Encoder sizes with exact fit and one short room at offsets 0, 1 and 2. The span-over row gives the destination
+;; exactly the 8 bytes the wire size needs from offset 2, so only the source span past the buffer can refuse it.
+(def- emit-rows () -> nil !io
+  (emitted "emit-zero-exact" (list 97) 3 0 2 5)
+  (emitted "emit-zero-short" (list 97) 3 0 2 4)
+  (emitted "emit-one-exact" (list 97 98 99) 3 3 2 8)
+  (emitted "emit-one-short" (list 97 98 99) 3 3 2 7)
+  (emitted "emit-ten-exact" (list 48 49 50 51 52 53 54 55 56 57) 3 10 2 16)
+  (emitted "emit-ten-short" (list 48 49 50 51 52 53 54 55 56 57) 3 10 2 15)
+  (emitted "emit-nonfirst" (list 88 97 98 99) 4 3 1 7)
+  (emitted "emit-wp0" (list 97) 3 1 0 6)
+  (emitted "emit-wp-out" (list 97) 3 1 99 6)
+  (emitted "emit-plen-neg" (list 97) 3 -1 2 6)
+  (emitted "emit-plen-over" (list 97) 3 1152921504606846955 2 6)
+  (emitted "emit-span-over" (list 97) 3 5 2 10)
+  (emitted "emit-wp0-exact" (list 97) 3 1 0 4)
+  (emitted "emit-wp0-short" (list 97) 3 1 0 3)
+  (emitted "emit-wp1-exact" (list 97) 3 1 1 5)
+  (emitted "emit-wp1-short" (list 97) 3 1 1 4))
+
+;; Named getters on numbered vectors to show distinct slots.
+(def- numbered ((m !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i (i64-vec-len m)) m (numbered (i64-vec-set m i (fx+ 20 i)) (fx+ i 1))))
+
+;; Show short vectors, the fresh vectors and the messages.
+(def- slot-rows () -> nil !io
+  (let ((m (numbered (i64-vec-make 12 0) 0)))
+    (o/row "getters-12" (cat (str (n/netstring-meta-rc m)) "," (str (n/netstring-meta-err-offset m)) "," (str (n/netstring-meta-frames m)) "," (str (n/netstring-meta-first-start m)) "," (str (n/netstring-meta-first-end m)) "," (str (n/netstring-meta-consumed m)) "," (str (n/netstring-meta-max-payload m)) "," (str (n/netstring-meta-total-payload m)) "," (str (n/netstring-meta-scgi-headers m)) "," (str (n/netstring-meta-flags m)))))
+  (o/row "getters-9" (cat (str (n/netstring-meta-rc (i64-vec-make 9 77))) "," (str (n/netstring-meta-err-offset (i64-vec-make 9 77))) "," (str (n/netstring-meta-frames (i64-vec-make 9 77)))))
+  (o/row "messages" (o/sweep (lambda ((r i64)) -> str (n/netstring-err-msg r)) -15 1))
+  (let ((b (o/place-byte "1:a," 1 200)))
+    (o/row "place-byte-one" (cat (o/ints (n/netstring-validate-into b 3 7 (top) (top) 0 (i64-vec-make 10 77))) " rc=" (str (n/netstring-validate b 3 7 (top) (top) 0))))))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (accepted-rows)
+  (window-rows)
+  (bounds-rows)
+  (flag-rows)
+  (prefix-rows)
+  (tail-rows)
+  (stream-rows)
+  (scgi-rows)
+  (scan-rows)
+  (wire-rows)
+  (emit-rows)
+  (slot-rows)
+  (print "complete")
+  0)

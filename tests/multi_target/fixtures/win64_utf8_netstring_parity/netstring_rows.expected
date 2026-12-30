@@ -1,0 +1,133 @@
+zero=1,5,5,3,0,0,0,0,0,-1 rc=0 ok=1 tails=same
+one=1,5,6,4,1,1,0,0,0,-1 rc=0 ok=1 tails=same
+three=1,5,8,6,3,3,0,0,0,-1 rc=0 ok=1 tails=same
+comma-inside=1,5,8,6,3,3,0,0,0,-1 rc=0 ok=1 tails=same
+colon-inside=1,5,8,6,3,3,0,0,0,-1 rc=0 ok=1 tails=same
+digit-inside=1,5,8,6,3,3,0,0,0,-1 rc=0 ok=1 tails=same
+two-frames-single=-1,-1,-1,-1,-1,-1,-1,-1,-12,7 rc=-12 ok=0 tails=same
+long=1,5,10,8,5,5,0,0,0,-1 rc=0 ok=1 tails=same
+trailing-off=1,5,9,7,4,4,0,0,0,-1 rc=0 ok=1 tails=same
+trailing-on=1,5,8,6,3,3,0,1,0,-1 rc=0 ok=1 tails=same
+trailing-on-empty=1,5,5,3,0,0,0,1,0,-1 rc=0 ok=1 tails=same
+trailing-off-bytes=-1,-1,-1,-1,-1,-1,-1,-1,-12,6 rc=-12 ok=0 tails=same
+window-first=1,5,5,3,0,0,0,0,0,-1 rc=0 ok=1
+window-last=-1,-1,-1,-1,-1,-1,-1,-1,-6,0 rc=-6 ok=0
+window-middle=-1,-1,-1,-1,-1,-1,-1,-1,-6,1 rc=-6 ok=0
+window-empty=0,-1,-1,0,0,0,0,2,0,-1 rc=0 ok=1
+nonfirst-scan=-1,-1,-1,-14
+bounds-start-after-end=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 rc=-1 ok=0
+bounds-end-past=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 rc=-1 ok=0
+bounds-negative-start=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 rc=-1 ok=0
+bounds-negative-end=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 rc=-1 ok=0
+bounds-flags-8=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 rc=-1 ok=0
+bounds-flags-neg1=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 rc=-1 ok=0
+bounds-max-len-neg=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 rc=-1 ok=0
+bounds-max-payload-neg=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 rc=-1 ok=0
+meta-short-9=-1,-1,-1,-1,-1,-1,-1,-1,-1
+meta-exact-10=-1,-1,-1,-1,-1,-1,-1,-1,-14,6
+meta-rc-short=-1
+flags-row=1,2,4,-14
+scgi-len-0=10
+scgi-len-cap=33554432
+scgi-len-over=-1
+scgi-len-neg=-1
+scgi-new-1=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+scan-new-row=-1,-1,-1,-1
+meta-new-row=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+flag-trailing-alone=1,5,5,3,0,0,0,1,0,-1 rc=0 ok=1 tails=same
+flag-empty-alone=0,-1,-1,0,0,0,0,2,0,-1 rc=0 ok=1 tails=same
+flag-empty-off=-1,-1,-1,-1,-1,-1,-1,-1,-3,3 rc=-3 ok=0 tails=same
+flag-scgi-off=1,5,8,6,3,3,0,0,0,-1 rc=0 ok=1 tails=same
+flag-combo-3=1,5,5,3,0,0,0,3,0,-1 rc=0 ok=1 tails=same
+flag-combo-6=0,-1,-1,0,0,0,0,6,0,-1 rc=0 ok=1 tails=same
+prefix-empty=-1,-1,-1,-1,-1,-1,-1,-1,-4,3 rc=-4 ok=0 tails=same
+prefix-empty-comma=-1,-1,-1,-1,-1,-1,-1,-1,-4,3 rc=-4 ok=0 tails=same
+prefix-zero-short=-1,-1,-1,-1,-1,-1,-1,-1,-14,4 rc=-14 ok=0 tails=same
+prefix-five-short=-1,-1,-1,-1,-1,-1,-1,-1,-14,4 rc=-14 ok=0 tails=same
+prefix-zero-colon=-1,-1,-1,-1,-1,-1,-1,-1,-14,5 rc=-14 ok=0 tails=same
+prefix-zero-ok=1,5,5,3,0,0,0,1,0,-1 rc=0 ok=1 tails=same
+prefix-double-zero=-1,-1,-1,-1,-1,-1,-1,-1,-5,3 rc=-5 ok=0 tails=same
+prefix-leading-1=-1,-1,-1,-1,-1,-1,-1,-1,-5,3 rc=-5 ok=0 tails=same
+prefix-plus=-1,-1,-1,-1,-1,-1,-1,-1,-6,3 rc=-6 ok=0 tails=same
+prefix-minus=-1,-1,-1,-1,-1,-1,-1,-1,-6,3 rc=-6 ok=0 tails=same
+prefix-letter-after=-1,-1,-1,-1,-1,-1,-1,-1,-6,4 rc=-6 ok=0 tails=same
+prefix-space=-1,-1,-1,-1,-1,-1,-1,-1,-6,3 rc=-6 ok=0 tails=same
+prefix-nondigit=-1,-1,-1,-1,-1,-1,-1,-1,-6,3 rc=-6 ok=0 tails=same
+prefix-overflow=-1,-1,-1,-1,-1,-1,-1,-1,-7,21 rc=-7 ok=0 tails=same
+prefix-max-short=-1,-1,-1,-1,-1,-1,-1,-1,-14,22 rc=-14 ok=0 tails=same
+payload-at-cap=1,5,8,6,3,3,0,0,0,-1 rc=0 ok=1 tails=same
+payload-over-cap=-1,-1,-1,-1,-1,-1,-1,-1,-8,3 rc=-8 ok=0 tails=same
+payload-zero-cap=1,5,5,3,0,0,0,0,0,-1 rc=0 ok=1 tails=same
+payload-zero-over=-1,-1,-1,-1,-1,-1,-1,-1,-8,3 rc=-8 ok=0 tails=same
+tail-incomplete=-1,-1,-1,-1,-1,-1,-1,-1,-14,8 rc=-14 ok=0 tails=same
+tail-incomplete-short=-1,-1,-1,-1,-1,-1,-1,-1,-14,5 rc=-14 ok=0 tails=same
+tail-wrong=-1,-1,-1,-1,-1,-1,-1,-1,-10,8 rc=-10 ok=0 tails=same
+tail-wrong-semi=-1,-1,-1,-1,-1,-1,-1,-1,-10,8 rc=-10 ok=0 tails=same
+max-len-exact=1,5,6,4,1,1,0,0,0,-1 rc=0 ok=1 tails=same
+max-len-over=-1,-1,-1,-1,-1,-1,-1,-1,-2,6 rc=-2 ok=0 tails=same
+max-len-zero=0,-1,-1,0,0,0,0,2,0,-1 rc=0 ok=1 tails=same
+stream-zero=1,5,5,3,0,0,0,0,0,-1,77,77 rc=0 tails=same
+stream-one=1,5,6,4,1,1,0,0,0,-1,77,77 rc=0 tails=same
+stream-two=2,5,6,8,1,2,0,0,0,-1,77,77 rc=0 tails=same
+stream-three=3,5,5,10,1,1,0,0,0,-1,77,77 rc=0 tails=same
+stream-trailing=-1,-1,-1,-1,-1,-1,-1,-1,-6,7,77,77 rc=-6 tails=same
+stream-trailing-on=1,5,6,4,1,1,0,1,0,-1,77,77 rc=0 tails=same
+stream-frames-exact=2,5,6,8,1,2,0,0,0,-1,77,77 rc=0 tails=same
+stream-frames-over=-1,-1,-1,-1,-1,-1,-1,-1,-11,11,77,77 rc=-11 tails=same
+stream-frames-one=1,5,6,4,1,1,0,0,0,-1,77,77 rc=0 tails=same
+stream-frames-zero=-1,-1,-1,-1,-1,-1,-1,-1,-11,3,77,77 rc=-11 tails=same
+stream-payload-cap=2,5,8,9,3,3,0,0,0,-1,77,77 rc=0 tails=same
+stream-max-len=2,5,6,8,1,2,0,0,0,-1,77,77 rc=0 tails=same
+stream-max-len-over=-1,-1,-1,-1,-1,-1,-1,-1,-2,10,77,77 rc=-2 tails=same
+stream-scgi-ok=1,6,30,31,24,24,2,4,0,-1,77,77 rc=0
+stream-scgi-not-first=-1,-1,-1,-1,-1,-1,-1,-1,-13,5,77,77 rc=-13
+stream-scgi-dup=-1,-1,-1,-1,-1,-1,-1,-1,-13,27,77,77 rc=-13
+scgi-ok=1,6,30,28,24,24,2,4,0,-1,6,20,23,27 rc=0
+scgi-not-first=-1,-1,-1,-1,-1,-1,-1,-1,-13,5,5,6,-1,-1 rc=-13
+scgi-no-scgi=-1,-1,-1,-1,-1,-1,-1,-1,-13,23,6,20,-1,-1 rc=-13
+scgi-dup=-1,-1,-1,-1,-1,-1,-1,-1,-13,27,23,24,27,28,31,35,6,20 rc=-13
+scgi-leading-zero=-1,-1,-1,-1,-1,-1,-1,-1,-13,22,6,20,-1,-1 rc=-13
+scgi-empty-name=-1,-1,-1,-1,-1,-1,-1,-1,-13,5,-1,-1,-1,-1 rc=-13
+scan-zero=5,5,6,0
+scan-three=5,8,9,0
+scan-incomplete=-1,-1,-1,-14
+scan-incomplete-prefix=-1,-1,-1,-14
+scan-bad-prefix=-1,-1,-1,-6
+scan-cap-exact=5,8,9,0
+scan-cap-short=-1,-1,-1,-8
+scan-nonfirst=6,9,10,0
+scan-bounds=-1,-1,-1,-1
+scan-cap-neg=-1,-1,-1,-1
+scan-short-3=-1,-1,-1
+scan-exact-4=5,5,6,0
+wire-0=3
+wire-1=4
+wire-9=12
+wire-10=14
+wire-99=103
+wire-100=105
+wire-max=1152921504606846975
+wire-over=-1
+wire-neg=-1
+wire-sweep=0..0:3 1..1:4 2..2:5 3..3:6 4..4:7 5..5:8 6..6:9 7..7:10 8..8:11 9..9:12 10..10:14 11..11:15 12..12:16 13..13:17 14..14:18 15..15:19 16..16:20 17..17:21 18..18:22 19..19:23 20..20:24
+emit-zero-exact=3 2e2e303a2c
+emit-zero-short=3 2e2e2e2e
+emit-one-exact=6 2e2e333a6162632c
+emit-one-short=6 2e2e2e2e2e2e2e
+emit-ten-exact=14 2e2e31303a303132333435363738392c
+emit-ten-short=14 2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e
+emit-nonfirst=6 2e333a6162632c
+emit-wp0=4 313a612c2e2e
+emit-wp-out=4 2e2e2e2e2e2e
+emit-plen-neg=-1 2e2e2e2e2e2e
+emit-plen-over=-1 2e2e2e2e2e2e
+emit-span-over=8 2e2e2e2e2e2e2e2e2e2e
+emit-wp0-exact=4 313a612c
+emit-wp0-short=4 2e2e2e
+emit-wp1-exact=4 2e313a612c
+emit-wp1-short=4 2e2e2e2e
+getters-12=28,29,20,21,22,23,24,25,26,27
+getters-9=-1,-1,-1
+messages=-15..-15:unknown netstring_checked error -14..-14:incomplete frame (need more bytes) -13..-13:invalid SCGI header block -12..-12:unexpected trailing bytes -11..-11:max-frames budget exceeded -10..-10:missing or invalid trailing comma terminator -9..-9:truncated frame (reserved; see -14 incomplete) -8..-8:max-payload-len budget exceeded -7..-7:length prefix integer overflow -6..-6:invalid byte in length prefix -5..-5:leading zero in length prefix -4..-4:empty length prefix -3..-3:empty input -2..-2:max-len budget exceeded -1..-1:bad arguments, bounds, budgets, flags, or short output buffer 0..0:ok 1..1:unknown netstring_checked error
+place-byte-one=-1,-1,-1,-1,-1,-1,-1,-1,-6,4 rc=-6
+complete

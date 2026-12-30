@@ -1,0 +1,262 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare 172 UTF-8 rows and 132 netstring rows byte-for-byte against
+;;; expected values from an independent Python program at -O1 and -O2 on Linux and Win64.
+;;;
+;;; Rules held by rows:
+;;; - utf8_checked spans: start and end may meet both buffer ends, one step outside gives -1, and a 9-slot meta stays untouched.
+;;; - utf8_checked flags: flags 0 through 15 each run on a, NUL, tab, control 8, a leading BOM with a, U+FDD0 and U+0080, and on NUL and control 8 behind U+00A0 and ab, where an ASCII scan that dropped the policy bits would accept them.
+;;; - utf8_checked syntax: validator lead bytes 127 and 128, 191 and 192, 193 and 194, 223 and 224, 239 and 240 and 244 and 245, plus E0 with 159 and 160, ED with 159 and 160, F0 with 143 and 144 and F4 with 143 and 144.
+;;; - utf8_checked decode-at: the decoder itself gives U+0000 and U+007F with length 1, U+0080 and U+07FF with length 2, U+0800, U+D7FF, U+E000 and U+FFFF with length 3, and U+10000 and U+10FFFF from F4 8F BF BF (codepoint 1114111) with length 4, plus U+10FFFF away from the start and a 0 through 255 single-byte sweep.
+;;; - utf8_checked decode-at failures: a lone continuation and leads 192 and 245, overlong E0 and F0, surrogates D800 and DFFF and a prefix above U+10FFFF, those overlong, surrogate and above-range prefixes cut short, truncated 2-, 3- and 4-byte sequences with a 4-byte sequence also cut by end, and a bad continuation at each continuation position.
+;;; - utf8_checked policy: NUL with and without flag 1, BOM at start and after one byte, controls 8, 9, 31 and 127 with accepted 32 and 126 and C1 128, 159 and 160, and noncharacters FDD0, FDEF, FFFE, FFFF and 1FFFE, 1FFFF with accepted FDCF, FDF0 and FFFD with flag 8.
+;;; - utf8_checked sanitize: wire sizes with room equal to the size and with one byte less, plus strip flag 1 at start and after one byte, flags 2 and -1 and offsets at 0 and 2.
+;;; - netstring_checked single: max length and max payload at the cap and one past, empty with and without flag 2, a second complete frame and trailing bytes with and without flag 1 and prefix overflow past 1152921504606846975.
+;;; - netstring_checked stream and scan: frame counts at the cap and one past, trailing bytes after the frame cap with flag 1, SCGI streams under flag 4 with a good declared body, a wrong first entry and a duplicate name, SCGI first entry, CONTENT_LENGTH digits with leading zero, duplicate names and 4-slot scan room equal to 4 and one short at 3.
+;;; - netstring_checked wire and emit: sizes for 0, 1, 9, 10, 99, 100 and 1152921504606846954 with one past and -1, plus room equal to the wire size and one byte less at offsets 0, 1 and 2, and a source span past the buffer whose destination room is exactly the wire size, which stays untouched.
+;;;
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; Name the suite for the harness and fixture lookup.
+(def- suite-name () -> str "win64_utf8_netstring_parity")
+
+;; Fixture programs with their exact number of data rows.
+(def- programs () -> (list (pair str i64)) (list (cons "utf8_rows" 172) (cons "netstring_rows" 132)))
+
+;; The fixtures print and need no other capability.
+(def- builds ((names (list str)) (opt str) (win bool)) -> (list h/Build)
+  (h/with-more (h/builds names opt win) (h/make-more "" (list "--caps" "io") nil nil 0)))
+
+;; Accept only exit code 0, no error output and the exact golden bytes.
+(def- accepted? ((want str) (r h/Run)) -> bool
+  (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same-bytes? want (at r 1))))
+
+;; Number of data rows: a final newline and `complete` leave two elements more.
+(def- row-count ((text str)) -> i64 (fx- (length (s/split-str text "\n")) 2))
+
+;; The gate must accept the golden and refuse a wrong value, a missing, repeated, swapped or cut row, error output and an exit code.
+(def- controls-hold? ((want str)) -> bool
+  (let* ((p (fx+ (string-find want "\n" 0) 1)) (q (fx+ (string-find want "\n" p) 1))
+         (first (sub want 0 p)) (second (sub want p q)) (rest (sub want q (len want)))
+         (bad? (lambda ((out str)) -> bool (not (accepted? want (vec 0 out ""))))))
+    (and (accepted? want (vec 0 want ""))
+         (bad? (cat first (sub second 0 (fx- (len second) 2)) "x\n" rest))
+         (bad? (cat first rest))
+         (bad? (cat first second second rest))
+         (bad? (cat second first rest))
+         (bad? (sub want 0 q))
+         (bad? "")
+         (not (accepted? want (vec 0 want "noise\n")))
+         (not (accepted? want (vec 1 want ""))))))
+
+;; Load each golden, check its row count and run the negative controls on it.
+(def- check-goldens ((st (list i64)) (dir str) (ps (list (pair str i64))) (acc (map str str)))
+  -> (pair (list i64) (map str str)) (!io !fs-ro !try)
+  (if (null ps) (cons st acc)
+    (let* ((name (car (car ps))) (want (sh/read-file-or (cat dir "/" name ".expected") ""))
+           (counted (and (s/ends-with want "\ncomplete\n") (fx= (row-count want) (cdr (car ps)))))
+           (st1 (tally3-check st (cat name " golden has " (str (cdr (car ps))) " data rows") counted))
+           (st2 (tally3-check st1 (cat name " golden refuses planted changes") (and counted (controls-hold? want) (h/tampered-ok want)))))
+      (check-goldens st2 dir (cdr ps) (put acc name want)))))
+
+;; First line that the compiler must write for the ill-typed call.
+(def- type-error () -> str
+  "LispError: Type error in xa-cli-main: argument to netstring_checked/netstring-wire-size expected i64, got str\n")
+
+;; True when each build of the ill-typed program exits with 1 and that error, and leaves no program or object.
+(def- refused-builds? ((env h/Env) (bs (list h/Build)) (rs (list any))) -> bool (!fs-ro !try)
+  (or (null bs)
+      (and (fx= (at (car rs) 1) 1)
+           (s/starts-with (cat (sh/read-file-or (h/file-of env (car bs) ".cc.out") "") (sh/read-file-or (h/file-of env (car bs) ".cc.err") "")) (type-error))
+           (not (sh/file-p (h/file-of env (car bs) ".exe")))
+           (not (sh/file-p (h/file-of env (car bs) ".obj")))
+           (refused-builds? env (cdr bs) (cdr rs)))))
+
+;; Write a program that passes one argument text to the wire size, and compile it for both targets.
+(def- compile-call ((env h/Env) (name str) (arg str) (bs (list h/Build))) -> (list any) (!io !fs !fs-ro !exec !actors !try)
+  (progn
+    (write-file (cat (h/env-dir env) "/" name ".aln")
+      (cat "(import netstring_checked :as n)\n(def xa-cli-main () -> i64 (fx- (n/netstring-wire-size " arg ") 2))\n"))
+    (h/compile-all env (h/env-dir env) bs)))
+
+;; An integer argument compiles, and a string in its place must be refused with a type error on both targets.
+(def- check-refusal ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((good (append (builds (list "good_call") "-O1" nil) (builds (list "good_call") "-O2" t)))
+         (bad (append (builds (list "bad_call") "-O1" nil) (builds (list "bad_call") "-O2" t)))
+         (st1 (h/check-compiled st env good (compile-call env "good_call" "2" good))))
+    (tally3-check st1 "a string argument gives exit code 1 and a type error on both targets"
+      (refused-builds? env bad (compile-call env "bad_call" "\"2\"" bad)))))
+
+;; Extract imports case-insensitively while preserving duplicates.
+(def- imports ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len dlls)) (s/sort-strings acc)
+    (imports dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Check the exact DLL set before running the linked binaries.
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (imports (pe/pefile-imports f) 0 nil)))
+       (or (equal names (list "kernel32.dll" "ws2_32.dll"))
+           (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Apply the same import check at each Windows optimization level.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok)
+                  env (cdr bs)))))
+
+;; One bounded run for each build, below the Windows runner when there is one.
+(def- jobs ((env h/Env) (vars h/Vars) (runner (list str)) (secs i64) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (cons (vec vars secs (h/file-of env (car bs) ".run") (append runner (list (h/file-of env (car bs) ".exe"))))
+          (jobs env vars runner secs (cdr bs)))))
+
+;; Pass each run through the gate and show the first difference or the failure.
+(def- check-runs ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (wants (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (want (get-or wants (h/title b) "")) (ok (accepted? want r)))
+      (cond (ok nil)
+        ((and (fx= (at r 0) 0) (equal (at r 2) "")) (h/same? want (at r 1)))
+        (t (print (cat "    rc=" (str (at r 0)) " " (at r 2)))))
+      (check-runs (tally3-check st (cat (h/label b) " prints the golden bytes") ok) (cdr bs) (cdr rs) wants))))
+
+;; Notes that Wine may print when it creates or updates a prefix, in both spellings of an update, plus the missing 32-bit
+;; rundll32 that a 64-bit-only Wine names while it sets a prefix up. Only the warm-up below accepts any of them.
+(def- prefix-notes ((prefix str)) -> (list str)
+  (list (cat "wine: created the configuration directory '" prefix "'")
+        (cat "wine: configuration in '" prefix "' has been updated.")
+        (cat "wine: configuration in L\"" prefix "\" has been updated.")
+        "wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135"))
+
+;; True when the parts between newlines are empty, or whole lines that are prefix notes and nothing after the last one.
+(def- only-notes? ((notes (list str)) (parts (list str))) -> bool
+  (cond
+    ((null (cdr parts)) (equal (car parts) ""))
+    ((null (member (car parts) notes)) nil)
+    (t (only-notes? notes (cdr parts)))))
+
+;; True when stderr holds nothing but Wine notes about this exact prefix.
+(def- prefix-init-notes? ((prefix str) (err str)) -> bool
+  (only-notes? (prefix-notes prefix) (s/split-char err "\n")))
+
+;; The warm-up must accept both update spellings and the exact missing-rundll32 line, and refuse other, blank, cut or foreign text.
+(def- init-notes-ok? () -> bool
+  (let ((made "wine: created the configuration directory '/p'\n")
+        (no32 "wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135\n"))
+    (and (prefix-init-notes? "/p" "")
+         (prefix-init-notes? "/p" made)
+         (prefix-init-notes? "/p" (cat made "wine: configuration in '/p' has been updated.\n"))
+         (prefix-init-notes? "/p" (cat made "wine: configuration in L\"/p\" has been updated.\n"))
+         (prefix-init-notes? "/p" (cat made no32 "wine: configuration in L\"/p\" has been updated.\n"))
+         (not (prefix-init-notes? "/p" (cat made "bad\n")))
+         (not (prefix-init-notes? "/p" (cat made (sub no32 0 (fx- (len no32) 2)) "6\n")))
+         (not (prefix-init-notes? "/p" (cat made "\n")))
+         (not (prefix-init-notes? "/p" (sub made 0 (fx- (len made) 1))))
+         (not (prefix-init-notes? "/p" "wine: created the configuration directory '/q'\n")))))
+
+;; Warm the Wine prefix with one dedicated run, but only when system.reg shows that Wine has not set it up yet, because the
+;; directory alone proves nothing. That run needs the exact golden bytes and only prefix notes on stderr; the measured runs
+;; below still refuse any stderr at all.
+(def- initialize-wine ((st (list i64)) (env h/Env) (tools h/Tools) (b h/Build) (wants (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let ((prefix (h/env-prefix env)))
+    (if (or (equal prefix "") (sh/file-p (cat prefix "/system.reg")))
+      (tally3-check st "the Wine prefix is initialized" (not (equal prefix "")))
+      (let* ((job (vec (h/wine-vars env tools) 300 (h/file-of env b ".wine-init")
+                       (list (h/tools-runner tools) (h/file-of env b ".exe"))))
+             (r (car (h/run-files env 1 (list job))))
+             (ok (and (fx= (at r 0) 0) (prefix-init-notes? prefix (at r 2))
+                      (h/same? (get-or wants (h/title b) "") (at r 1)))))
+        (if ok nil (print (cat "    rc=" (str (at r 0)) " " (at r 2))))
+        (tally3-check st "the Wine prefix is initialized" ok)))))
+
+;; Link the Windows builds. A wrapper linker has no import libraries and may run Wine itself, so its first link on a cold
+;; prefix goes alone and the rest follow beside each other only after it succeeds; a native linker links at full width.
+(def- link-builds ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (prefix str))
+  -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (and (null (h/tools-libs tools)) (not (equal prefix ""))
+           (not (sh/file-p (cat prefix "/system.reg"))) (not (null bs)))
+    (let ((first (h/link-all st env (list (car bs)) tools)))
+      (if (and (fx= (nth 1 first) 0) (not (null (cdr bs)))) (h/link-all first env (cdr bs) tools) first))
+    (h/link-all st env bs tools)))
+
+;; Check imports only when every link succeeded, so a failed first link on a cold prefix leaves no import check reporting on
+;; programs that were never linked.
+(def- check-linked ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (fx> (nth 1 st) 0) st (check-dlls st env bs)))
+
+;; Check what is missing before the suite touches the prefix. The supervisor has already made an empty private prefix
+;; directory, which it removes when the suite ends, so that directory stays empty on a private skip; a caller prefix that
+;; does not exist yet is not made on a skip either. A direct native linker, which has import libraries and lacks nothing,
+;; never runs Wine, so it still links when only Wine or its server is missing; a wrapper may start Wine, so its linking
+;; skips too. Else the suite makes a caller prefix if it needs one before linking, then warms it before the measured runs.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (wants (map str str)))
+  -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((missing (h/missing tools)) (prefix (h/env-prefix env))
+         (link-native? (and (equal (h/tools-no-linker tools) "") (not (null (h/tools-libs tools))))))
+    (cond
+      ((and (not (equal missing "")) (not link-native?))
+       (tally3-skip st "linking and running Win64 fixtures" missing))
+      ((not (equal missing ""))
+       (let ((linked (check-linked (h/link-all st env bs tools) env bs)))
+         (if (fx> (nth 1 linked) 0) linked (tally3-skip linked "running Win64 fixtures" missing))))
+      ((not (or (equal prefix "") (sh/mkdir-p prefix)))
+       (progn (print (cat "    cannot create Wine prefix " prefix))
+              (tally3-check st "create the Wine prefix" nil)))
+      (t (let ((linked (check-linked (link-builds st env tools bs prefix) env bs)))
+           (if (fx> (nth 1 linked) 0) linked
+             (let ((ready (initialize-wine linked env tools (car bs) wants))
+                   (runs (jobs env (h/wine-vars env tools) (list (h/tools-runner tools)) 120 bs)))
+               (if (fx> (nth 1 ready) 0) ready
+                 (check-runs ready bs (h/run-files env (h/compilers) runs) wants)))))))))
+
+;; Compile the eight programs and compare each transcript directly with its golden.
+(def- compare ((st (list i64)) (env h/Env) (tools h/Tools) (dir str) (wants (map str str)))
+  -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (list "utf8_rows" "netstring_rows"))
+         (linux (append (builds names "-O1" nil) (builds names "-O2" nil)))
+         (win (append (builds names "-O1" t) (builds names "-O2" t)))
+         (both (append linux win))
+         (built (h/check-compiled st env both (h/compile-all env dir both))))
+    (if (fx> (nth 1 built) 0) built
+      (let ((native (check-runs built linux (h/run-files env (h/compilers) (jobs env nil nil 60 linux)) wants)))
+        (if (fx> (nth 1 native) 0) native (windows native env tools win wants))))))
+
+;; Check the goldens and the refusal first, because the comparisons depend on both.
+(def- suite ((g h/Guard) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (cat "tests/multi_target/fixtures/" (suite-name)))
+         (prefix (h/guard-prefix g))
+         (env (h/make-env "" (h/guard-dir g) (if (equal prefix "") (h/absolute (sh/getenv-or "WINEPREFIX" "")) prefix)
+                (not (equal prefix "")) (fx+ (sys-wall-seconds) 500)))
+         (goldens (check-goldens (list 0 0 0) dir (programs) (map)))
+         (checked (tally3-check (car goldens) "Wine prefix initialization accepts only prefix notes" (init-notes-ok?)))
+         (ready (check-refusal checked env)))
+    (if (fx> (nth 1 ready) 0) ready (compare ready env tools dir (cdr goldens)))))
+
+;; Restore a missing Wine server after the supervisor starts this program again. Its private prefix is in WINEPREFIX then, so
+;; find-tools reads that prefix as the caller's, which needs no server, but the supervisor's own prefix does need one to stop it.
+(def- guarded-tools ((g h/Guard) (tools h/Tools)) -> h/Tools
+  (if (and (not (equal (h/guard-prefix g) "")) (equal (h/tools-server tools) "")
+           (equal (h/tools-no-runner tools) ""))
+    (h/make-tools (h/tools-runner tools) "" (h/tools-linker tools) (h/tools-libs tools)
+                  "wineserver beside the runner or on PATH" (h/tools-no-linker tools))
+    tools))
+
+;; Preflight the tools and let the supervisor own process cleanup, including the empty private prefix directory that it
+;; makes and later removes. A bad argument gives 2 during preflight, before the supervisor makes any directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (tools (h/find-tools)) (strict (h/strict? args))
+         (code (h/refuse (suite-name) args "" tools strict)))
+    (if (fx>= code 0) code
+      (h/guarded-main (suite-name) 520 (h/own-server tools)
+        (lambda ((g h/Guard)) -> i64
+          (h/finish (suite-name) strict (suite g (guarded-tools g tools))))))))

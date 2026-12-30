@@ -1,0 +1,281 @@
+;;; Print the metadata, decoder, sanitizer and diagnostic rows of the UTF-8 wire checker.
+(import utf8_checked :as u)
+(import observe :as o)
+
+;; Bytes after the source that would continue the open sequence if the end were ignored.
+(def- tails () -> (list str) (list "a" "xyz" " " "\t" "A" "zz"))
+
+;; Show ten metadata slots with the two verdicts for one placed source and flags.
+(def- span-text ((src str) (start i64) (end i64) (flags i64) (tail str)) -> str
+  (let ((b (o/place src tail)))
+    (cat (o/ints (u/utf8-validate-into b start end flags (i64-vec-make 10 77)))
+      " rc=" (str (u/utf8-validate b start end flags)) " ok=" (o/flag (u/utf8-valid? b start end flags)))))
+
+;; Print one placed source with its flags and the end tail check.
+(def- span ((name str) (src str) (start i64) (end i64) (flags i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (span-text src start end flags tail)) (tails))))
+
+;; Print one span at offset 3 inside the XYZ prefix.
+(def- at3 ((name str) (src str) (flags i64)) -> nil !io
+  (span name src 3 (fx+ 3 (len src)) flags))
+
+;; Show the ten slots for one packed byte list with explicit start, end and flags.
+(def- packed-text ((bytes (list i64)) (start i64) (end i64) (flags i64)) -> str
+  (let ((b (o/pack bytes)))
+    (cat (o/ints (u/utf8-validate-into b start end flags (i64-vec-make 10 77)))
+      " rc=" (str (u/utf8-validate b start end flags)) " ok=" (o/flag (u/utf8-valid? b start end flags)))))
+
+;; Print one packed list at offset 3.
+(def- packed ((name str) (bytes (list i64)) (n i64) (flags i64)) -> nil !io
+  (o/row name (packed-text bytes 3 (fx+ 3 n) flags)))
+
+;; Show the packed decoder at position p for one packed list.
+(def- decode-text ((bytes (list i64)) (pos i64) (end i64)) -> str
+  (let ((d (u/utf8-decode-at (o/pack bytes) pos end)))
+    (cat (str d) " cp=" (str (u/utf8-decode-cp d)) " len=" (str (u/utf8-decode-len d)))))
+
+;; Print one decoder case from a packed list.
+(def- decoded ((name str) (bytes (list i64)) (pos i64) (end i64)) -> nil !io
+  (o/row name (decode-text bytes pos end)))
+
+;; Show the wire size and the exact hex bytes for one sanitize case with an explicit length.
+(def- sanitize-text ((bytes (list i64)) (sp i64) (end i64) (flags i64) (wp i64) (blen i64)) -> str
+  (let* ((src (o/pack bytes))
+         ((out !u8-vec) (u/utf8-sanitize-into (u8-vec-make blen 46) wp src sp end flags)))
+    (cat (str (u/utf8-sanitize-wire-size src sp end flags)) " " (o/text out 0 (u8-vec-len out)))))
+
+;; Print one sanitize case with an explicit destination length.
+(def- sanitized ((name str) (bytes (list i64)) (sp i64) (end i64) (flags i64) (wp i64) (blen i64)) -> nil !io
+  (o/row name (sanitize-text bytes sp end flags wp blen)))
+
+;; Quiet accepted spans with empty, ASCII and multi-byte sources.
+(def- accepted-rows () -> nil !io
+  (at3 "empty" "" 0)
+  (at3 "ascii-a" "a" 0)
+  (at3 "ascii-hello" "hello" 0)
+  (packed "ascii-127" (list 127) 1 0)
+  (packed "c2-min" (list 194 128) 2 0)
+  (packed "df-max" (list 223 191) 2 0)
+  (packed "e0-min" (list 224 160 128) 3 0)
+  (packed "ef-max" (list 239 191 191) 3 0)
+  (packed "f0-min" (list 240 144 128 128) 4 0)
+  (packed "f4-max" (list 244 143 191 191) 4 0)
+  (packed "euro" (list 226 130 172) 3 0)
+  (packed "musical" (list 240 157 157 158) 4 0)
+  (packed "two-simd" (list 194 128 224 160 128) 5 0)
+  (packed "ascii-mix" (list 97 194 128 98) 4 0))
+
+;; Window edges where the span touches the buffer and the prefix on both sides.
+(def- window-rows () -> nil !io
+  (span "window-first" "ab" 3 5 0)
+  (span "window-last" "ab" 0 2 0)
+  (span "window-middle" "ab" 1 3 0)
+  (span "window-empty-at-3" "" 3 3 1)
+  (span "window-empty-at-0" "" 0 0 0)
+  (packed "nonfirst-ok" (list 97 98 99 100 101) 5 0))
+
+;; Bounds and meta edge cases with bad spans and short vectors.
+(def- bounds-rows () -> nil !io
+  (packed "packed-two" (list 97 98) 2 0)
+  (o/row "bounds-start-after-end" (packed-text (list 97 98) 4 3 0))
+  (o/row "bounds-end-past" (packed-text (list 97 98) 3 6 0))
+  (o/row "bounds-negative-start" (packed-text (list 97 98) -1 4 0))
+  (o/row "bounds-negative-end" (packed-text (list 97 98) 3 -1 0))
+  (o/row "bounds-flags-16" (packed-text (list 97) 3 4 16))
+  (o/row "bounds-flags-neg1" (packed-text (list 97) 3 4 -1))
+  (o/row "meta-short-9" (o/ints (u/utf8-validate-into (o/pack (list 97)) 3 4 0 (i64-vec-make 9 77))))
+  (o/row "meta-exact-10" (o/ints (u/utf8-validate-into (o/pack (list 97)) 3 4 0 (i64-vec-make 10 77))))
+  (o/row "meta-rc-short" (str (u/utf8-meta-rc (i64-vec-make 9 77))))
+  (o/row "meta-rc-exact" (str (u/utf8-meta-rc (i64-vec-make 10 77))))
+  (o/row "flags-row" (cat (str (u/FLAG_NONE)) "," (str (u/FLAG_FORBID_NUL)) "," (str (u/FLAG_FORBID_BOM)) "," (str (u/FLAG_FORBID_CTRL)) "," (str (u/FLAG_FORBID_NONCHAR)) "," (str (u/SAN_FLAG_STRIP_BOM)))))
+
+;; Each policy bit alone plus combined states and non-first BOM positions.
+(def- policy-rows () -> nil !io
+  (packed "nul-off" (list 0) 1 0)
+  (packed "nul-on" (list 0) 1 1)
+  (packed "bom-off" (list 239 187 191 97) 4 0)
+  (packed "bom-on" (list 239 187 191 97) 4 2)
+  (packed "bom-second" (list 97 239 187 191) 4 2)
+  (packed "ctrl-off-tab" (list 9) 1 0)
+  (packed "ctrl-on-tab" (list 9) 1 4)
+  (packed "ctrl-on-8" (list 8) 1 4)
+  (packed "ctrl-on-31" (list 31) 1 4)
+  (packed "ctrl-ok-32" (list 32) 1 4)
+  (packed "ctrl-ok-126" (list 126) 1 4)
+  (packed "ctrl-on-127" (list 127) 1 4)
+  (packed "c1-on-128" (list 194 128) 2 4)
+  (packed "c1-on-159" (list 194 159) 2 4)
+  (packed "c1-off-160" (list 194 160) 2 4)
+  (packed "flags-15" (list 97) 1 15)
+  (packed "flags-3" (list 0) 1 3)
+  (packed "flags-5" (list 9) 1 5)
+  (packed "flags-12" (list 194 128) 2 12))
+
+;; Flags 0 through 15 on inputs that separate each policy bit. The last two put NUL or a control behind U+00A0 and ASCII,
+;; where a scan that skips ASCII without checking the policy bits would accept them.
+(def- flag-matrix-rows () -> nil !io
+  (o/row "flags-0-15-a" (o/sweep (lambda ((f i64)) -> str (packed-text (list 97) 3 4 f)) 0 15))
+  (o/row "flags-0-15-nul" (o/sweep (lambda ((f i64)) -> str (packed-text (list 0) 3 4 f)) 0 15))
+  (o/row "flags-0-15-tab" (o/sweep (lambda ((f i64)) -> str (packed-text (list 9) 3 4 f)) 0 15))
+  (o/row "flags-0-15-ctrl8" (o/sweep (lambda ((f i64)) -> str (packed-text (list 8) 3 4 f)) 0 15))
+  (o/row "flags-0-15-bom-a" (o/sweep (lambda ((f i64)) -> str (packed-text (list 239 187 191 97) 3 7 f)) 0 15))
+  (o/row "flags-0-15-fdd0" (o/sweep (lambda ((f i64)) -> str (packed-text (list 239 183 144) 3 6 f)) 0 15))
+  (o/row "flags-0-15-c1" (o/sweep (lambda ((f i64)) -> str (packed-text (list 194 128) 3 5 f)) 0 15))
+  (o/row "flags-0-15-a0-ab-nul" (o/sweep (lambda ((f i64)) -> str (packed-text (list 194 160 97 98 0) 3 8 f)) 0 15))
+  (o/row "flags-0-15-a0-ab-ctrl8" (o/sweep (lambda ((f i64)) -> str (packed-text (list 194 160 97 98 8) 3 8 f)) 0 15)))
+
+;; Noncharacters around the FDD0 block and the plane ends, with the accepted neighbors on each side.
+(def- nonchar-rows () -> nil !io
+  (packed "nonchar-off-fdd0" (list 239 183 144) 3 0)
+  (packed "nonchar-ok-fdcf" (list 239 183 143) 3 8)
+  (packed "nonchar-on-fdd0" (list 239 183 144) 3 8)
+  (packed "nonchar-on-fdef" (list 239 183 175) 3 8)
+  (packed "nonchar-ok-fdf0" (list 239 183 176) 3 8)
+  (packed "nonchar-ok-fffd" (list 239 191 189) 3 8)
+  (packed "nonchar-on-fffe" (list 239 191 190) 3 8)
+  (packed "nonchar-on-ffff" (list 239 191 191) 3 8)
+  (packed "nonchar-on-1fffe" (list 240 159 191 190) 4 8)
+  (packed "nonchar-on-1ffff" (list 240 159 191 191) 4 8)
+  (packed "nonchar-off-fdce" (list 239 183 142) 3 8))
+
+;; Lead-byte, overlong, surrogate and above-range edges with truncated tails.
+(def- lead-rows () -> nil !io
+  (packed "lead-127" (list 127) 1 0)
+  (packed "lead-128" (list 128) 1 0)
+  (packed "lead-191" (list 191) 1 0)
+  (packed "lead-192" (list 192) 1 0)
+  (packed "lead-193" (list 193) 1 0)
+  (packed "lead-194-trunc" (list 194) 1 0)
+  (packed "lead-223-trunc" (list 223) 1 0)
+  (packed "lead-224-trunc" (list 224) 1 0)
+  (packed "lead-239-trunc" (list 239) 1 0)
+  (packed "lead-240-trunc" (list 240) 1 0)
+  (packed "lead-244-trunc" (list 244) 1 0)
+  (packed "lead-245" (list 245) 1 0)
+  (packed "lead-255" (list 255) 1 0)
+  (packed "overlong-e0-159" (list 224 159 128) 3 0)
+  (packed "overlong-e0-128" (list 224 128 128) 3 0)
+  (packed "overlong-f0-143" (list 240 143 128 128) 4 0)
+  (packed "overlong-f0-128" (list 240 128 128 128) 4 0)
+  (packed "surrogate-159" (list 237 159 191) 3 0)
+  (packed "surrogate-160" (list 237 160 128) 3 0)
+  (packed "above-143" (list 244 143 191 191) 4 0)
+  (packed "above-144" (list 244 144 128 128) 4 0)
+  (packed "above-191" (list 244 191 191 191) 4 0))
+
+;; Truncation and bad continuation at each continuation position.
+(def- cont-rows () -> nil !io
+  (packed "trunc-2" (list 194) 1 0)
+  (packed "trunc-3-first" (list 226) 1 0)
+  (packed "trunc-3-second" (list 226 130) 2 0)
+  (packed "trunc-4-first" (list 240) 1 0)
+  (packed "trunc-4-second" (list 240 144) 2 0)
+  (packed "trunc-4-third" (list 240 144 128) 3 0)
+  (packed "bad-c1" (list 194 97) 2 0)
+  (packed "bad-c1-127" (list 194 127) 2 0)
+  (packed "bad-c2" (list 226 130 97) 3 0)
+  (packed "bad-c3" (list 240 144 128 97) 4 0)
+  (packed "second-scalar-bad" (list 97 194 97) 3 0)
+  (packed "third-scalar-bad" (list 97 98 237 160 128) 5 0))
+
+;; Single-byte sweep and decoder values for the ASCII and lead edges.
+(def- byte-rows () -> nil !io
+  (o/row "decode-sweep" (o/sweep (lambda ((c i64)) -> str (decode-text (list c) 3 4)) 0 255))
+  (o/row "decode-nonfirst" (decode-text (list 97 226 130 172 98) 4 7))
+  (o/row "decode-at-end" (decode-text (list 97) 4 4))
+  (o/row "decode-before" (decode-text (list 97) 2 4))
+  (let ((b (o/place-byte "abc" 1 200)))
+    (o/row "place-byte-one" (cat (o/ints (u/utf8-validate-into b 3 6 0 (i64-vec-make 10 77))) " rc=" (str (u/utf8-validate b 3 6 0))))))
+
+;; The decoder itself at the ends of the 1-, 2-, 3- and 4-byte ranges, plus U+10FFFF away from the start.
+(def- decode-scalar-rows () -> nil !io
+  (decoded "decode-u0000" (list 0) 3 4)
+  (decoded "decode-u007f" (list 127) 3 4)
+  (decoded "decode-u0080" (list 194 128) 3 5)
+  (decoded "decode-u07ff" (list 223 191) 3 5)
+  (decoded "decode-u0800" (list 224 160 128) 3 6)
+  (decoded "decode-ud7ff" (list 237 159 191) 3 6)
+  (decoded "decode-ue000" (list 238 128 128) 3 6)
+  (decoded "decode-uffff" (list 239 191 191) 3 6)
+  (decoded "decode-u10000" (list 240 144 128 128) 3 7)
+  (decoded "decode-u10ffff" (list 244 143 191 191) 3 7)
+  (decoded "decode-nonfirst-u10ffff" (list 97 244 143 191 191 98) 4 8))
+
+;; The decoder itself on a lone continuation, bad leads, overlong and surrogate prefixes, a prefix above the range,
+;; those prefixes cut short, truncation, and a bad continuation at each continuation position.
+(def- decode-failure-rows () -> nil !io
+  (decoded "decode-cont-128" (list 128) 3 4)
+  (decoded "decode-lead-192" (list 192 128) 3 5)
+  (decoded "decode-lead-245" (list 245 128 128 128) 3 7)
+  (decoded "decode-overlong-e0" (list 224 159 191) 3 6)
+  (decoded "decode-overlong-f0" (list 240 143 191 191) 3 7)
+  (decoded "decode-surrogate-d800" (list 237 160 128) 3 6)
+  (decoded "decode-surrogate-dfff" (list 237 191 191) 3 6)
+  (decoded "decode-above-max" (list 244 144 128 128) 3 7)
+  (decoded "decode-overlong-e0-trunc" (list 224 159) 3 5)
+  (decoded "decode-overlong-f0-trunc" (list 240 143) 3 5)
+  (decoded "decode-surrogate-trunc" (list 237 160) 3 5)
+  (decoded "decode-above-trunc" (list 244 144) 3 5)
+  (decoded "decode-trunc-2" (list 194) 3 4)
+  (decoded "decode-trunc-3" (list 224 160) 3 5)
+  (decoded "decode-trunc-4" (list 240 144 128) 3 6)
+  (decoded "decode-trunc-at-end" (list 244 143 191 191 97) 3 6)
+  (decoded "decode-bad-c1-2" (list 194 97) 3 5)
+  (decoded "decode-bad-c1-3" (list 226 97 128) 3 6)
+  (decoded "decode-bad-c2-3" (list 226 130 97) 3 6)
+  (decoded "decode-bad-c1-4" (list 240 97 128 128) 3 7)
+  (decoded "decode-bad-c2-4" (list 240 144 97 128) 3 7)
+  (decoded "decode-bad-c3-4" (list 240 144 128 97) 3 7))
+
+;; Sanitizer sizes with exact fit and one short room at offsets 0 and 2, plus flags and offsets.
+(def- sanitize-rows () -> nil !io
+  (sanitized "sanitize-ascii-exact" (list 97 98 99) 3 6 0 2 5)
+  (sanitized "sanitize-ascii-short" (list 97 98 99) 3 6 0 2 4)
+  (sanitized "sanitize-valid-2-exact" (list 194 128) 3 5 0 2 4)
+  (sanitized "sanitize-valid-2-short" (list 194 128) 3 5 0 2 3)
+  (sanitized "sanitize-valid-4-exact" (list 240 144 128 128) 3 7 0 2 6)
+  (sanitized "sanitize-valid-4-short" (list 240 144 128 128) 3 7 0 2 5)
+  (sanitized "sanitize-bad-1-exact" (list 128) 3 4 0 2 5)
+  (sanitized "sanitize-bad-1-short" (list 128) 3 4 0 2 4)
+  (sanitized "sanitize-bad-2-exact" (list 194 97) 3 5 0 2 6)
+  (sanitized "sanitize-bad-2-short" (list 194 97) 3 5 0 2 5)
+  (sanitized "sanitize-bad-e0-short" (list 224 128) 3 5 0 2 7)
+  (sanitized "sanitize-bad-e0-exact" (list 224 128) 3 5 0 2 8)
+  (sanitized "sanitize-bad-ed-short" (list 237 160) 3 5 0 2 7)
+  (sanitized "sanitize-bad-ed-exact" (list 237 160) 3 5 0 2 8)
+  (sanitized "sanitize-trunc-2-exact" (list 226 130) 3 5 0 2 5)
+  (sanitized "sanitize-trunc-2-short" (list 226 130) 3 5 0 2 4)
+  (sanitized "sanitize-trunc-3-exact" (list 240 144 128) 3 6 0 2 5)
+  (sanitized "sanitize-trunc-3-short" (list 240 144 128) 3 6 0 2 4)
+  (sanitized "sanitize-strip-off" (list 239 187 191 97) 3 7 0 2 6)
+  (sanitized "sanitize-strip-on" (list 239 187 191 97) 3 7 1 2 5)
+  (sanitized "sanitize-strip-nonfirst" (list 97 239 187 191) 3 7 1 2 8)
+  (sanitized "sanitize-flags-2" (list 97) 3 4 2 2 5)
+  (sanitized "sanitize-flags-neg" (list 97) 3 4 -1 2 5)
+  (sanitized "sanitize-wp-out" (list 97) 3 4 0 99 5)
+  (sanitized "sanitize-wp0" (list 97) 3 4 0 0 5)
+  (sanitized "sanitize-empty" (list 97) 3 3 0 2 4)
+  (sanitized "sanitize-wp0-exact" (list 97 98 99) 3 6 0 0 3)
+  (sanitized "sanitize-wp0-short" (list 97 98 99) 3 6 0 0 2))
+
+;; Show each diagnostic for the codes around the edges.
+(def- err-rows () -> nil !io
+  (o/row "messages" (o/sweep (lambda ((r i64)) -> str (u/utf8-err-msg r)) -12 1)))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (accepted-rows)
+  (window-rows)
+  (bounds-rows)
+  (policy-rows)
+  (flag-matrix-rows)
+  (nonchar-rows)
+  (lead-rows)
+  (cont-rows)
+  (byte-rows)
+  (decode-scalar-rows)
+  (decode-failure-rows)
+  (sanitize-rows)
+  (err-rows)
+  (print "complete")
+  0)
