@@ -9,8 +9,18 @@
 ;;; one UND symbol for three bindings.
 
 (import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :as cg)
+(import als_test_helpers :as th)
 (import sh :as sh)
 (import str :as s)
+
+;; True only under --no-skip, ALIEN_NO_SKIP=1, or ALIEN_STRICT_TESTS=1 (plain CI=true/CI=1 stays a skip):
+;; a missing required tool must fail instead of printing [SKIP]. Hardware
+;; the host does not have (an architecture or a CPU feature) stays a skip.
+(def- t-strict-p () -> bool (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv))))
+    (let ((v (sh/getenv "ALIEN_NO_SKIP"))) (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))
+    (let ((v (sh/getenv "ALIEN_STRICT_TESTS"))) (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))))
 
 ;; Prints [PASS] or [FAIL] for one check and returns ok.
 (def- chk ((ok bool) (label str)) -> bool !io
@@ -240,56 +250,110 @@
       (and (chk ok (cat "three extern-c aliases share one UND objc_msgSend on " tgt " " (car opts)))
            (loop-multi-tgt alien tgt (cdr opts) src d)))))
 
-;; Live x86-64 execution of hosted multi-signature extern-c.
-(def- test-live-multi ((alien str) (d str)) -> bool (!io !fs !exec !try)
-  (let* ((cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
-         (host (s/rstrip-nl (run-ok (list "uname" "-m"))))
-         (skip (or (not (pairp cc)) (not (s/contains host "x86_64")))))
-    (if skip
-      (progn (print "[SKIP] live hosted multi-signature execution: x86-64 host or compiler not found") t)
-      (let* ((src (cat d "/multi-live.aln"))
-             (_w (write-file src (hs-multi-src)))
-             (obj (cat d "/multi-live.o"))
-             (r (hs-comp alien "x86-64-linux" "-O2" (list "--lib") src obj))
-             (cpath (cat d "/run-multi.c"))
-             (_w2 (write-file cpath
-                         (cat "#include <stdint.h>\n"
-                         "#include <stdio.h>\n"
-                         "int32_t alien_lib_init(void);\n"
-                         "int64_t aos_run(void *, void *, int64_t, int64_t);\n"
-                         "void aos_do(void *, void *, int64_t);\n"
-                         "double aos_fsum(double, double);\n"
-                         "static unsigned long g = 0, last_a = 0;\n"
-                         "unsigned long objc_msgSend(unsigned long a, unsigned long b, unsigned long c, double d) {\n"
-                         "  g += b == 999UL ? (unsigned long)(int32_t)c : c;\n"
-                         "  unsigned long r = a + b + c + g;\n"
-                         "  if (b == 999UL) {\n"
-                         "    r = (int32_t)c + (unsigned long)(d * 100);\n"
-                         "    r = (a == 10UL) ? r : 0;\n"
-                         "  }\n"
-                         "  last_a = a;\n"
-                         "  return r;\n"
-                         "}\n"
-                         "double c_add_f64(double a, double b) { return a + b; }\n"
-                         "int main(void) {\n"
-                         "  static const int64_t want[3] = {876, 1192, 1508};\n"
-                         "  if (alien_lib_init() != 0)\n"
-                         "    return 1;\n"
-                         "  for (int i = 0; i < 3; i++)\n"
-                         "    if (aos_run((void *)10UL, (void *)20UL, 30, 256) != want[i])\n"
-                         "      return i + 2;\n"
-                         "  aos_do((void *)0xB456789ABCDEF012ULL, (void *)20UL, 7);\n"
-                         "  if (last_a != 0xB456789ABCDEF012ULL || g != 955UL || aos_fsum(1.5, 2.5) != 4.0)\n"
-                         "    return 4;\n"
-                         "  puts(\"OSX_EXTERN_OK\");\n"
-                         "}\n")))
-             (exe (cat d "/multi-live"))
-             (c (sys-exec (append cc (list "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread")) ""))
-             (x (if (fx= (at c 0) 0) (sys-exec (list "timeout" "60" exe) "") (vec 1 "" "link failed"))))
+;; Guards for the live lane: the host calls the plain SUT exports through
+;; guards, and the SUT's own objc_msgSend/c_add_f64 references are defsym'd
+;; to guards that call the peer's real implementations.
+(def- live-guards () -> (list (pair str str))
+  (append (cg/plain-guards (list "alien_lib_init" "aos_run" "aos_do" "aos_fsum" "get_g" "get_last_a"))
+          (list (cons "objc_msgSend" "objc_msgsend_real") (cons "c_add_f64" "c_add_f64_real"))))
 
-        (chk (and (ok-p r) (fx= (at c 0) 0) (fx= (at x 0) 0)
-                   (s/contains (at x 1) "OSX_EXTERN_OK"))
-              "live x86-64 hosted multi-signature extern-c prints OSX_EXTERN_OK (exact 876/1192/1508, selector-999 i32-masked m1 with b=256, first-arg-checked, tagged c-ptr handle via objc_msgSend aos_do)")))))
+;; Linker arguments shared by the good run and every guard-fault run, so
+;; both links get exactly the same flags. -pthread matters on glibc older
+;; than 2.34, where libpthread is still a separate library: the host needs
+;; pthread_getspecific, and either link would fail without it.
+(def- live-link ((host-o str) (obj str) (peer-o str)) -> (list str)
+  (list "-Wl,--defsym=main=h_main" "-Wl,--defsym=objc_msgSend=guard_objc_msgSend" "-Wl,--defsym=c_add_f64=guard_c_add_f64"
+        host-o obj peer-o "-pthread"))
+
+;; The host compiler command, through the shared flag convention in
+;; als_test_helpers.aln, so every call it makes carries
+;; -Wno-unused-command-line-argument and a configured CC that brings a
+;; linker flag along can't warn on the guard assemblies.
+(def- live-cc () -> (list str) (!fs-ro !exec !try)
+  (th/cc-flags (ch/cc-command)))
+
+;; Compile the host driver once per target; the aarch64 object is a
+;; --verify-ir proof build only (the live lane runs on x86-64).
+(def- live-host ((al str) (d str) (tgt str) (obj str)) -> str (!io !fs !exec !try)
+  (if (sh/file-p obj) obj
+    (progn
+      (run-ok (list al "--lib" "--lib-prefix" "h_" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                     "-O2" "--target" tgt "--file" "tests/multi_target/alien_s/hosts/als_osx_extern_host.aln" "--out-obj" obj))
+      obj)))
+
+;; Compile the C-ABI peer once per target (likewise a --verify-ir proof on aarch64).
+(def- live-peer ((al str) (d str) (tgt str) (obj str)) -> str (!io !fs !exec !try)
+  (if (sh/file-p obj) obj
+    (progn
+      (run-ok (list al "--alien-s" "--target" tgt "-O2" "--allow-static-mut" "--allow-fp-simd" "--verify-ir"
+                     "--file" "tests/multi_target/alien_s/hosts/als_osx_extern_peer.als" "--out-obj" obj))
+      obj)))
+
+;; Link the live lane and run it, proving the register guards see every
+;; callee-saved loss. Returns the driver's exit code. The fault round trip
+;; links the same guards but skips the fault matrix: a faulted SUT may stop
+;; before it reaches every guard, and the good run already proved them all.
+(def- live-run ((cc (list str)) (d str) (host-o str) (obj str) (peer-o str) (tag str) (proofs bool)) -> i64 (!io !fs !exec !try)
+  (let* ((guards (live-guards))
+         (gobj (cat d "/live-guards.o"))
+         (exe (cat d "/multi-live")))
+    (if (not (th/guards-obj cc "x86-64-linux" guards gobj))
+      (error (cat tag ": register guards do not assemble")))
+    (let ((l (sys-exec (append cc (cons gobj (append (live-link host-o obj peer-o) (list "-o" exe)))) "")))
+      (if (not (fx= (at l 0) 0))
+        (error (cat tag ": link failed:\n" (cat (at l 1) (at l 2)))) nil))
+    (if proofs
+      (let ((missed (cg/check-guard-faults cc "x86-64-linux" guards (live-link host-o obj peer-o) nil d)))
+        (if (not (equal missed "")) (error (cat tag ": " missed)) nil))
+      nil)
+    (let ((x (sys-exec (list "timeout" "60" exe) "")))
+      (print (cat "[INFO] " tag ": " (s/trim (cat (at x 1) (at x 2)))))
+      (at x 0))))
+
+;; Live x86-64 execution of hosted multi-signature extern-c, driven by a
+;; Pure-Alien host and peer instead of the old C caller: the exact
+;; 876/1192/1508 sequence, the selector-999 i32-masked m1 with b=256, the
+;; first-arg check and the tagged c-ptr handle all run through register
+;; guards, with a planted-fault round trip on the real SUT export. Returns
+;; the number of skips, so the summary cannot claim a clean pass for a
+;; live lane that never ran.
+(def- test-live-multi ((alien str) (d str) (cc (list str))) -> i64 (!io !fs !exec !try)
+  (let ((host (s/rstrip-nl (run-ok (list "uname" "-m")))))
+    (cond
+      ((not (s/contains host "x86_64"))
+       (progn (print "[SKIP] live hosted multi-signature execution: not an x86-64 host") 1))
+      ((not (pairp cc))
+       (if (t-strict-p)
+         (error "[FAIL] live hosted multi-signature execution: compiler required in strict no-skip mode")
+         (progn (print "[SKIP] live hosted multi-signature execution: compiler not found") 1)))
+      (t
+       (let* ((src (cat d "/multi-live.aln"))
+              (_w (write-file src (hs-multi-src)))
+              (obj (cat d "/multi-live.o"))
+              (r (hs-comp alien "x86-64-linux" "-O2" (list "--lib") src obj))
+              (host-o (live-host alien d "x86-64-linux" (cat d "/live-host.o")))
+              (peer-o (live-peer alien d "x86-64-linux" (cat d "/live-peer.o")))
+              (_a64 (live-host alien d "aarch64-linux" (cat d "/live-host-a64.o")))
+              (_p64 (live-peer alien d "aarch64-linux" (cat d "/live-peer-a64.o"))))
+         (if (not (ok-p r)) (error (cat "live SUT did not compile:\n" (cat (at r 1) (at r 2)))) nil)
+         (let ((rc (live-run cc d host-o obj peer-o "live x86-64" t)))
+           (if (not (fx= rc 0)) (error (cat "[FAIL] live x86-64 driver exit " (str rc))) nil)
+          (chk (fx= rc 0)
+             "live x86-64 hosted multi-signature extern-c prints OSX_EXTERN_OK (exact 876/1192/1508, selector-999 i32-masked m1 with b=256, first-arg-checked, tagged c-ptr handle via objc_msgSend aos_do)"))
+         (let* ((fsrc (cat d "/multi-fault.aln"))
+                (_f (write-file fsrc (th/sub1 (hs-multi-src) "(m1 obj 999 b 5.0)" "(m1 obj 998 b 5.0)")))
+                (fobj (cat d "/multi-fault.o"))
+                (fr (hs-comp alien "x86-64-linux" "-O2" (list "--lib") fsrc fobj)))
+           (if (not (ok-p fr)) (error "faulted SUT did not compile") nil)
+           (let ((frc (live-run cc d host-o fobj peer-o "live x86-64 faulty" nil)))
+             (if (fx> frc 0)
+               (print "[PASS] planted fault (selector 998) fails the driver on a value")
+               (error (cat "[FAIL] planted fault (selector 998) did not fail the driver cleanly: exit " (str frc))))))
+         (let ((rrc (live-run cc d host-o obj peer-o "live x86-64 reverted" nil)))
+           (if (fx= rrc 0)
+             (print "[PASS] reverted selector passes the driver again")
+             (error (cat "[FAIL] reverted selector still fails: exit " (str rrc)))))
+         0)))))
 
 ;; Hosted sources for C1, C2 and reversed-declaration checks.
 (def- hs-rev-src () -> str
@@ -458,7 +522,7 @@
          "extern-data `$` and L-prefixed identifiers emit on x86-64-windows")))
 
 ;; Serialize and run every group in isolated scratch storage.
-(def- suite ((d str)) -> i64 (!fs !exec !io !try)
+(def- suite ((d str) (cc (list str))) -> i64 (!fs !exec !io !try)
   (let* ((alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
          (ok (and (test-dollar alien d)
                   (test-dollar-win alien d)
@@ -466,11 +530,14 @@
                   (test-multisig alien d)
                   (test-aliased alien d)
                   (test-c1 alien d)
-                  (test-c2 alien d)
-                  (test-live-multi alien d))))
-    (print (if ok "[PASSED] Alien-S OSX extern (dollar, multi-sig)" "[FAILED] Alien-S OSX extern"))
+                  (test-c2 alien d)))
+         (skips (test-live-multi alien d cc)))
+    (print (cond ((not ok) "[FAILED] Alien-S OSX extern")
+                 ((fx= skips 0) "[PASSED] Alien-S OSX extern (dollar, multi-sig)")
+                 (t (cat "[PASSED-WITH-SKIPS] Alien-S OSX extern (dollar, multi-sig) (" (str skips) ")"))))
     (if ok 0 1)))
 
 ;; Entry for the multi-target test runner.
 (def xa-cli-main () -> i64 (!fs !exec !io !try)
-  (sh/with-temp-dir "als-osx-extern" suite))
+  (let ((cc (live-cc)))
+    (sh/with-temp-dir "als-osx-extern" (lambda ((d str)) -> i64 (suite d cc)))))

@@ -1,0 +1,636 @@
+;;; Pure-Alien live host for als_v512_bf16_test.aln. Repeats the old C
+;;; `k.c` caller with no C compiled: the conversions equal an integer
+;;; round-to-nearest-even reference bit for bit, the dot products equal
+;;; scalar references on exactly representable inputs (every value stays a
+;;; small integer, exact in f32, so the host computes in integers and
+;;; encodes f32 bits exactly), the 32-byte masked store is checked at a
+;;; slice end and an unmapped page (via mmap/mprotect), and the CPU leaves
+;;; are printed for the suite to compare against CPUID. All extern calls
+;;; go through register guards. Without AVX-512 BF16 it prints the scalar
+;;; marker and exits 99 (a skip); otherwise it prints avx512-bf16. Built
+;;; with `build/alien --lib --lib-prefix h_`, linked with the SUT object
+;;; and the guard object, entered at `h_main` via
+;;; `-Wl,--defsym=main=h_main`. No C is compiled.
+
+(extern-c x-cvt "guard_cvt" ((p c-ptr) (o c-ptr)) -> i64)
+(extern-c x-cvt32 "guard_cvt32" ((p c-ptr) (o c-ptr) (n u64) (i i64)) -> i64)
+(extern-c x-dp "guard_dp" ((acc c-ptr) (a c-ptr) (b c-ptr) (o c-ptr)) -> i64)
+(extern-c x-livebf "guard_livebf" ((p c-ptr) (o c-ptr) (n i64)) -> i64)
+(extern-c x-dotbf "guard_dotbf" ((a c-ptr) (b c-ptr) (n i64)) -> f32)
+(extern-c x-dot "guard_dot" ((a c-ptr) (b c-ptr) (n i64)) -> f32)
+(extern-c x-both "guard_both" ((a c-ptr) (o c-ptr) (f c-ptr)) -> i64)
+(extern-c x-bothin "guard_both_inline" ((a c-ptr) (o c-ptr) (f c-ptr)) -> i64)
+(extern-c x-has512 "guard_has512" () -> i64)
+(extern-c x-hasvnni "guard_hasvnni" () -> i64)
+(extern-c x-hasbf "guard_hasbf" () -> i64)
+(extern-c x-many "guard_many" ((a c-ptr) (o c-ptr) (n i64)) -> f32)
+(extern-c x-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c x-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c x-mprot "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+
+(def- check ((label str) (ok bool) (detail str)) -> bool (!io)
+  (if ok
+    (progn (print (cat "[PASS] " label)) t)
+    (progn (print (cat "[FAIL] " label " :: " detail)) nil)))
+
+(def- ck ((label str) (got i64) (want i64)) -> bool (!io)
+  (check label (= got want) (cat "got=" (str got) " want=" (str want))))
+
+;; u16 at byte `o` of `p`.
+(def- rd16 ((p int) (o i64)) -> i64 !ffi
+  (+ (ffi-read-u8 p o) (* 256 (ffi-read-u8 p (+ o 1)))))
+;; Write u16 `v` at byte `o` of `p`.
+(def- wr16 ((p int) (o i64) (v i64)) -> bool !ffi
+  (ffi-write-u8 p o (mod v 256))
+  (ffi-write-u8 p (+ o 1) (fxshr v 8))
+  t)
+;; f32 bits at byte `o` of `p`.
+(def- rd32 ((p int) (o i64)) -> i64 !ffi (ffi-read-i32 p o))
+
+;; LCG state lives in a 4-byte cell: next value, mod 2^32.
+(def- rn ((cell int)) -> i64 !ffi
+  (let* ((r (ffi-read-i32 cell 0))
+         (v (mod (+ (* (if (< r 0) (+ r 4294967296) r) 1664525) 1013904223) 4294967296)))
+    (ffi-write-i32 cell 0 v)
+    v))
+
+;; Exact f32 bits of the small integer `v` (|v| < 2^24, so no rounding).
+(def- i32fbits ((v i64)) -> i64
+  (if (= v 0)
+    0
+    (let ((neg (< v 0)) (a (if (< v 0) (- 0 v) v)))
+      (if (>= a 16777216)
+        (error "i32fbits out of exact range")
+        (let ((e (flog2 a 0)))
+          (+ (if neg 2147483648 0) (+ (* (+ 127 e) 8388608) (fxand (* a (fxshl 1 (- 23 e))) 8388607))))))))
+;; floor(log2(a)) for a > 0.
+(def- flog2 ((a i64) (e i64)) -> i64
+  (if (< a (* 2 (fxshl 1 e))) e (flog2 a (+ e 1))))
+
+;; Bitwise OR of 16-bit `v` with mask `m` (additive iff the bits are clear).
+(def- bfor ((v i64) (m i64)) -> i64
+  (+ v (if (= (fxand v m) m) 0 m)))
+
+;; Integer round-to-nearest-even BF16 conversion of f32 bits `x`.
+(def- refcvt ((x0 i64)) -> i64
+  (refcvt-u (if (< x0 0) (+ x0 4294967296) x0)))
+
+(def- refcvt-u ((x i64)) -> i64
+  (let ((e (fxand (fxshr x 23) 255)) (m (fxand x 8388607)))
+    (cond
+      ((and (= e 255) (not (= m 0))) (bfor (fxshr x 16) 64))
+      ((= e 0) (if (>= x 2147483648) 32768 0))
+      (t (let ((lo (fxand x 65535)))
+           (+ (fxshr x 16) (if (or (> lo 32768) (and (= lo 32768) (= (fxand (fxshr x 16) 1) 1))) 1 0)))))))
+
+;; Exact f32 bits of small(v): the conversion keeps only the top 16 bits.
+(def- smallbits ((v i64)) -> i64 (fxshr (i32fbits v) 16))
+
+;; Check `n` u16 words of `got` against `want`.
+(def- cku16 ((label str) (got int) (want int) (n i64) (i i64)) -> bool (!io !ffi)
+  (cond
+    ((= i n) (check label t ""))
+    ((= (rd16 got (* i 2)) (rd16 want (* i 2)))
+     (cku16 label got want n (+ i 1)))
+    (t
+     (check label nil (cat "word " (str i) " got=" (str (rd16 got (* i 2))) " want=" (str (rd16 want (* i 2))))))))
+
+;; The sixteen conversion edge cases, bit for bit as the old C caller had
+;; them: just below, at, and just above a tie whose kept half is even
+;; (0x3f807fff, 0x3f808000, 0x3f808001), a tie whose kept half is odd
+;; (0x3f818000), both infinities, quiet and signaling NaNs, the smallest
+;; subnormals and the largest one, the largest finite value, both zeros,
+;; a subnormal tie, and -NaN with every bit set. The two ties are what
+;; separate round-to-nearest-even from rounding every tie up or down.
+(def- tie ((i i64)) -> i64
+  (cond
+    ((= i 0) 1065385983)
+    ((= i 1) 1065385984)
+    ((= i 2) 1065451520)
+    ((= i 3) 1065385985)
+    ((= i 4) 2139095040)
+    ((= i 5) 4286578688)
+    ((= i 6) 2143289344)
+    ((= i 7) 2139095041)
+    ((= i 8) 1)
+    ((= i 9) 2147483649)
+    ((= i 10) 8388607)
+    ((= i 11) 2139095039)
+    ((= i 12) 0)
+    ((= i 13) 2147483648)
+    ((= i 14) 98304)
+    ((= i 15) 4294967295)
+    (t 0)))
+
+;; One conversion round: fill p, compute w, run cvt, compare.
+(def- cvt-round ((cell int) (p int) (o int) (w int) (round i64)) -> bool (!io !ffi)
+  (if (not (cvt-fill-p cell p 0 32 round))
+    nil
+    (progn
+      (ffi-memset o 165 192)
+      (cvt-fill-w p w round)
+      (x-cvt p o)
+      (cku16 "cvt" o w 96 0))))
+
+;; Fill p[i] for i in 0..31: ties for the first two rounds, LCG after.
+(def- cvt-fill-p ((cell int) (p int) (i i64) (n i64) (round i64)) -> bool (!io !ffi)
+  (if (= i n)
+    t
+    (progn
+      (ffi-write-i32 p (* i 4) (if (< round 2) (tie (mod (+ i round) 16)) (rn cell)))
+      (cvt-fill-p cell p (+ i 1) n round))))
+
+;; Fill the zero pattern and the expected w[] for round t.
+(def- cvt-fill-w ((p int) (w int) (round i64)) -> bool (!io !ffi)
+  (if (not (cvt-fill-zero w 0 96))
+    nil
+    (cvt-fill-w16 p w round 0)))
+
+;; Zero `n` u16 words of `w`.
+(def- cvt-fill-zero ((w int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (= i n) t (progn (wr16 w (* i 2) 0) (cvt-fill-zero w (+ i 1) n))))
+
+;; Expected conversions of round t into w.
+(def- cvt-fill-w16 ((p int) (w int) (round i64) (i i64)) -> bool (!io !ffi)
+  (if (= i 16)
+    t
+    (let ((a (refcvt (rd32 p (* i 4)))) (b (refcvt (rd32 p (* (+ i 16) 4)))))
+      (progn
+        (wr16 w (* i 2) a)
+        (wr16 w (* (+ i 32) 2) a)
+        (wr16 w (* (+ i 48) 2) b)
+        (wr16 w (* (+ i 64) 2) b)
+        (wr16 w (* (+ i 80) 2) a)
+        (cvt-fill-w16 p w round (+ i 1))))))
+
+;; Conversion lane: ties plus 400 LCG rounds, then the slice-end and page-end masked stores.
+(def- t-cvt ((cell int) (p int) (o int) (w int) (y int) (s int) (round i64)) -> i64 (!io !ffi)
+  (cond
+    ((= round 400) (t-cvt-tail p y s))
+    ((cvt-round cell p o w round) (t-cvt cell p o w y s (+ round 1)))
+    (t 1)))
+
+;; y[i] = -7; s[i] = refcvt(p[i]); masked stores at a slice end and a page end.
+(def- t-cvt-tail ((p int) (y int) (s int)) -> i64 (!io !ffi)
+  (if (not (t-cvt-refs p y s 0))
+    1
+    (progn
+      (x-cvt32 p y 8 0)
+      (if (not (and (t-cvt-cmp y s 0) (t-cvt-untouched y 8)))
+        1
+        (let ((pg (x-mmap 0 8192 3 34 -1 0)))
+          (if (= pg -1)
+            (progn (print "[FAIL] cvt32-page: mmap failed") 1)
+            (let ((dst (ffi-ptr-add pg 4064)))
+              (if (not (= (x-mprot (ffi-ptr-add pg 4096) 4096 0) 0))
+                (progn (print "[FAIL] cvt32-page: mprotect failed") 1)
+                (progn
+                  (x-cvt32 p dst 8 0)
+                  (if (t-cvt-cmp dst s 0)
+                    (progn (print "[PASS] cvt32-page ends at an unmapped page") 0)
+                    1))))))))))
+
+;; The masked store writes eight f32 words, so y[8..16) must still hold
+;; the -7.0f fill. Checking it makes that fill a real sentinel instead of
+;; a constant nothing ever reads.
+(def- t-cvt-untouched ((y int) (i i64)) -> bool (!io !ffi)
+  (cond
+    ((= i 16) (check "cvt32 leaves the rest of the slice at -7.0f" t ""))
+    ((= (u32n (rd32 y (* i 4))) 3235905536) (t-cvt-untouched y (+ i 1)))
+    (t (check "cvt32 leaves the rest of the slice at -7.0f" nil (cat "word " (str i))))))
+
+;; y[i] = -7.0f bits (0xc0e00000); s[i] = refcvt(p[i]).
+(def- t-cvt-refs ((p int) (y int) (s int) (i i64)) -> bool (!io !ffi)
+  (if (= i 16)
+    (check "cvt32 setup" t "")
+    (progn
+      (ffi-write-i32 y (* i 4) 3235905536)
+      (wr16 s (* i 2) (refcvt (rd32 p (* i 4))))
+      (t-cvt-refs p y s (+ i 1)))))
+
+;; Compare 8 f32 words of `got` against 16 u16 refs in `s`.
+(def- t-cvt-cmp ((got int) (s int) (i i64)) -> bool (!io !ffi)
+  (if (= i 8)
+    (check "cvt32-slice ends at the slice end" t "")
+    (let ((e (+ (rd16 s (* i 4)) (* 65536 (rd16 s (+ (* i 4) 2))))))
+      (if (= (u32n (rd32 got (* i 4))) e)
+        (t-cvt-cmp got s (+ i 1))
+        (check "cvt32-slice" nil (cat "word " (str i)))))))
+
+;; Dot-product lane over 200 LCG rounds plus specials. Integer model lists
+;; thread through: ai/bi hold the 32 small inputs each, acci the 16
+;; accumulators; buffers mirror them, so no bit-decoding is ever needed.
+(def- t-dp ((cell int) (a int) (b int) (acc int) (o int) (w int) (round i64)) -> i64 (!io !ffi)
+  (cond
+    ((= round 200) (t-dp-specials a b acc o))
+    ((t-dp-round cell a b acc o w) (t-dp cell a b acc o w (+ round 1)))
+    (t 1)))
+
+;; Draw `n` LCG values in [lo, hi] (inclusive).
+(def- draws ((cell int) (n i64) (lo i64) (span i64) (acc (list i64))) -> (list i64) !ffi
+  (if (= n 0)
+    acc
+    (draws cell (- n 1) lo span (cons (+ lo (mod (rn cell) span)) acc))))
+
+;; Draw `n` operand pairs in index order: the left operand, then its right
+;; operand, then the next pair. Drawing one side first would pair the same
+;; random values differently and drop pairs the original caller checked.
+(def- draw-pairs ((cell int) (n i64) (lo-a i64) (span-a i64) (lo-b i64) (span-b i64) (as (list i64)) (bs (list i64))) -> (pair (list i64) (list i64)) !ffi
+  (if (= n 0)
+    (cons (rev as nil) (rev bs nil))
+    (let* ((a (+ lo-a (mod (rn cell) span-a)))
+           (b (+ lo-b (mod (rn cell) span-b))))
+      (draw-pairs cell (- n 1) lo-a span-a lo-b span-b (cons a as) (cons b bs)))))
+
+;; One dot round; returns falsy on mismatch. Its accumulators are drawn
+;; after all 32 operand pairs, matching the original caller's order.
+(def- t-dp-round ((cell int) (a int) (b int) (acc int) (o int) (w int)) -> bool (!io !ffi)
+  (let* ((ab (draw-pairs cell 32 -32 65 -16 33 nil nil))
+         (ai (car ab))
+         (bi (cdr ab))
+         (acci (rev (draws cell 16 -100 201 nil) nil)))
+    (if (not (and (fill-u16s a ai 0) (fill-u16s b bi 0) (fill-acc acc acci 0)))
+      nil
+      (progn
+        (x-dp acc a b o)
+        (t-dp-cmp o (dp-want ai bi acci) 0)))))
+
+;; Reverse a list.
+(def- rev ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (rev (cdr xs) (cons (car xs) acc))))
+
+;; Fill u16 buffer `buf` with smallbits of `vals` from index `i`.
+(def- fill-u16s ((buf int) (vals (list i64)) (i i64)) -> bool (!io !ffi)
+  (if (null vals)
+    t
+    (progn (wr16 buf (* i 2) (smallbits (car vals))) (fill-u16s buf (cdr vals) (+ i 1)))))
+
+;; Fill f32 buffer `buf` with `vals` from index `i`.
+(def- fill-acc ((buf int) (vals (list i64)) (i i64)) -> bool (!io !ffi)
+  (if (null vals)
+    t
+    (progn (ffi-write-i32 buf (* i 4) (i32fbits (car vals))) (fill-acc buf (cdr vals) (+ i 1)))))
+
+;; Expected dp outputs as integers: acc + pairwise products, then the untouched accumulator copy.
+(def- dp-want ((ai (list i64)) (bi (list i64)) (acci (list i64))) -> (list i64)
+  (append (rev (dp-rows ai bi acci nil) nil) acci))
+
+;; The pairwise dp rows in reverse, built in one pass that steps both
+;; operand lists two cells at a time and the accumulators one cell at a time.
+(def- dp-rows ((ai (list i64)) (bi (list i64)) (acci (list i64)) (acc (list i64))) -> (list i64)
+  (if (null acci)
+    acc
+    (dp-rows (cdr (cdr ai)) (cdr (cdr bi)) (cdr acci)
+      (cons (+ (car acci) (+ (* (car ai) (car bi)) (* (car (cdr ai)) (car (cdr bi))))) acc))))
+
+;; Append two lists.
+(def- append ((a (list i64)) (b (list i64))) -> (list i64)
+  (if (null a) b (cons (car a) (append (cdr a) b))))
+
+;; Compare 32 f32 words of `got` against integer list `want`, which the
+;; comparison consumes one cell at a time instead of indexing from its head.
+(def- t-dp-cmp ((o int) (want (list i64)) (i i64)) -> bool (!io !ffi)
+  (if (= i 32)
+    (check "dpbf16" t "")
+    (let ((e (i32fbits (car want))))
+      (if (= (u32n (rd32 o (* i 4))) e)
+        (t-dp-cmp o (cdr want) (+ i 1))
+        (check "dpbf16" nil (cat "word " (str i)))))))
+
+;; NaN/Inf/zero specials with hardcoded bf16 patterns.
+(def- t-dp-specials ((a int) (b int) (acc int) (o int)) -> i64 (!io !ffi)
+  (if (not (t-dp-special-fill a b acc))
+    1
+    (progn
+      (x-dp acc a b o)
+      (if (and (is-nan (rd32 o 0)) (is-nan (rd32 o 4)) (= (rd32 o 8) 2139095040)
+               (is-nan (rd32 o 12)) (= (rd32 o 16) 0) (= (rd32 o 20) 0))
+        (progn (print "[PASS] dp specials") 0)
+        1))))
+
+;; True for NaN f32 bits.
+(def- is-nan ((bits0 i64)) -> bool
+  (is-nan-u (if (< bits0 0) (+ bits0 4294967296) bits0)))
+
+(def- is-nan-u ((bits i64)) -> bool
+  (and (= (fxand (fxshr bits 23) 255) 255) (not (= (fxand bits 8388607) 0))))
+
+;; Fill the specials: zeros, then the hardcoded patterns and a NaN accumulator.
+(def- t-dp-special-fill ((a int) (b int) (acc int)) -> bool (!io !ffi)
+  (if (not (and (fill-zero-u16 a 0 32) (fill-zero-u16 b 0 32) (fill-zero-f32 acc 0 16)))
+    nil
+    (progn
+      (wr16 a 0 32640)
+      (wr16 a 4 32704)
+      (wr16 b 4 16256)
+      (wr16 a 8 32639)
+      (wr16 b 8 16384)
+      (wr16 a 16 1)
+      (wr16 b 16 1)
+      (wr16 a 20 32768)
+      (wr16 b 20 16256)
+      (ffi-write-i32 acc 12 2143289344)
+      t)))
+
+;; Zero `n` u16 words / f32 words.
+(def- fill-zero-u16 ((buf int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (= i n) t (progn (wr16 buf (* i 2) 0) (fill-zero-u16 buf (+ i 1) n))))
+(def- fill-zero-f32 ((buf int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (= i n) t (progn (ffi-write-i32 buf (* i 4) 0) (fill-zero-f32 buf (+ i 1) n))))
+
+;; Masked-tail dot product with scalar dispatch, spill kernel, cross-call
+;; value, and the combined VNNI+BF16 leaf, over LCG inputs.
+(def- t-dot ((cell int) (a int) (b int) (ab int) (o int) (w int) (p int) (g int) (u int) (oo int) (f int)) -> i64 (!io !ffi)
+  (let* ((wc (ffi-alloc-buf 64))
+         (r (t-dot-inner cell a b ab o w p g u oo f wc)))
+    (ffi-free-buf wc 64)
+    r))
+
+(def- t-dot-inner ((cell int) (a int) (b int) (ab int) (o int) (w int) (p int) (g int) (u int) (oo int) (f int) (wc int)) -> i64 (!io !ffi)
+  (let* ((pairs (draw-pairs cell 512 -8 17 -4 9 nil nil))
+         (ai (car pairs))
+         (bi (cdr pairs)))
+    (cond
+      ((not (and (fill-u16s a ai 0) (fill-u16s b bi 0))) 1)
+      ((not (t-dot-ns a b ai bi (list 0 1 2 3 15 16 17 31 32 33 63 64 65 100 255 256 257 512))) 1)
+      ((not (t-dot-many a b ai bi ab o w)) 1)
+      ((not (t-dot-live p g)) 1)
+      ((t-dot-both u oo f wc) 0)
+      (t 1))))
+
+;; The 18 sizes, consumed one cell at a time: dispatch, vector and scalar
+;; leaves agree with each other and with the exact integer reference sums
+;; (reaching every guard).
+(def- t-dot-ns ((a int) (b int) (ai (list i64)) (bi (list i64)) (ns (list i64))) -> bool (!io !ffi)
+  (if (null ns)
+    (check "dot sizes" t "")
+    (t-dot-n a b ai bi ns (car ns) (i32fbits (dot-sum ai bi (car ns) 0)))))
+
+;; Check the dispatch leaf at one size before the vector leaf.
+(def- t-dot-n ((a int) (b int) (ai (list i64)) (bi (list i64)) (ns (list i64)) (n i64) (e i64)) -> bool (!io !ffi)
+  (t-dot-n2 a b ai bi ns n e (u32n (stf32-bits (x-dot a b n)))))
+
+;; Check the vector leaf at the same size.
+(def- t-dot-n2 ((a int) (b int) (ai (list i64)) (bi (list i64)) (ns (list i64)) (n i64) (e i64) (g i64)) -> bool (!io !ffi)
+  (if (not (ck (cat "dot[" (str n) "]") g e))
+    nil
+    (t-dot-n3 a b ai bi ns n e (u32n (stf32-bits (x-dotbf a b n))))))
+
+;; dot_scalar is a dead fallback stub: nothing calls it (dot returns -1.0
+;; directly off-hardware), so it takes no guard and no value check, exactly
+;; as the C lane never exercised it either.
+(def- t-dot-n3 ((a int) (b int) (ai (list i64)) (bi (list i64)) (ns (list i64)) (n i64) (e i64) (gbf i64)) -> bool (!io !ffi)
+  (if (not (ck (cat "dotbf[" (str n) "]") gbf e))
+    nil
+    (t-dot-ns a b ai bi (cdr ns))))
+
+;; Unsigned view of a bit pattern read as i64.
+(def- u32n ((v i64)) -> i64 !ffi
+  (if (< v 0) (+ v 4294967296) v))
+
+;; Store an f32 and return its bits.
+(def- stf32-bits ((v f64)) -> i64 !ffi
+  (let ((b (ffi-alloc-buf 4)))
+    (ffi-write-f32 b 0 v)
+    (let ((r (ffi-read-i32 b 0)))
+      (ffi-free-buf b 4)
+      r)))
+
+;; Integer reference sum of the first `n` products, in one pass that steps
+;; both operand lists together, so the work grows with `n` rather than `n^2`.
+(def- dot-sum ((ai (list i64)) (bi (list i64)) (n i64) (acc i64)) -> i64
+  (if (= n 0)
+    acc
+    (dot-sum (cdr ai) (cdr bi) (- n 1) (+ acc (* (car ai) (car bi))))))
+
+;; Spill kernel: 20 accumulators over 7 passes, compared word for word.
+(def- t-dot-many ((a int) (b int) (ai (list i64)) (bi (list i64)) (ab int) (o int) (w int)) -> bool (!io !ffi)
+  (if (not (and (copy-u16s a ab 0 32) (copy-u16s b (ffi-ptr-add ab 64) 0 32)))
+    nil
+    (let* ((r (stf32-bits (x-many ab o 7)))
+           (want (many-want (many-row ai bi 0 nil) 20 nil)))
+      (if (not (t-dot-many-cmp o want 0))
+        nil
+        (ck "spill-sum" (u32n r) (i32fbits (many-sum want)))))))
+
+;; Copy `n` u16 words from `src` to `dst`.
+(def- copy-u16s ((src int) (dst int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (= i n) t (progn (wr16 dst (* i 2) (rd16 src (* i 2))) (copy-u16s src dst (+ i 1) n))))
+
+;; Expected many outputs as integers. Every accumulator starts at zero and
+;; takes the same update, so one row built once stands for all `k` rows, and
+;; each append copies only that row, keeping the build linear in its output.
+(def- many-want ((row (list i64)) (k i64) (acc (list i64))) -> (list i64)
+  (if (= k 0)
+    acc
+    (many-want row (- k 1) (append row acc))))
+
+;; One row: 7 passes of pairwise products over the 16 lanes, in a single
+;; pass that steps both operand lists two cells at a time.
+(def- many-row ((ai (list i64)) (bi (list i64)) (i i64) (acc (list i64))) -> (list i64)
+  (if (= i 16)
+    (rev acc nil)
+    (many-row (cdr (cdr ai)) (cdr (cdr bi)) (+ i 1)
+      (cons (* 7 (+ (* (car ai) (car bi)) (* (car (cdr ai)) (car (cdr bi))))) acc))))
+
+;; Sum of the c7 row (words 112 through 127) for the spill-sum check.
+(def- many-sum ((want (list i64))) -> i64
+  (list-sum (drop-cells want 112) 16 0))
+
+;; `xs` after its first `n` cells, reached by stepping forward once.
+(def- drop-cells ((xs (list i64)) (n i64)) -> (list i64)
+  (if (= n 0) xs (drop-cells (cdr xs) (- n 1))))
+
+;; Sum of the first `n` cells of `xs`, consumed one cell at a time.
+(def- list-sum ((xs (list i64)) (n i64) (acc i64)) -> i64
+  (if (= n 0) acc (list-sum (cdr xs) (- n 1) (+ acc (car xs)))))
+
+;; Compare 320 f32 words of `got` against integer list `want`, which the
+;; comparison consumes one cell at a time instead of indexing from its head.
+(def- t-dot-many-cmp ((o int) (want (list i64)) (i i64)) -> bool (!io !ffi)
+  (if (= i 320)
+    (check "spill-many" t "")
+    (let ((e (i32fbits (car want))))
+      (if (= (u32n (rd32 o (* i 4))) e)
+        (t-dot-many-cmp o (cdr want) (+ i 1))
+        (check "spill-many" nil (cat "word " (str i)))))))
+
+;; Cross-call value, then the combined leaf behind its inline guard.
+(def- t-dot-live ((p int) (g int)) -> bool (!io !ffi)
+  (if (not (t-dot-live-fill p 0))
+    nil
+    (progn
+      (fill-zero-f32 g 0 16)
+      (cond
+        ((not (ck "livebf call" (x-livebf p g 9) 28)) nil)
+        ((not (t-dot-live-cmp g 0)) nil)
+        (t t)))))
+
+;; p[i] = (i % 13) - 6 as f32 bits.
+(def- t-dot-live-fill ((p int) (i i64)) -> bool (!io !ffi)
+  (if (= i 32)
+    t
+    (progn (ffi-write-i32 p (* i 4) (i32fbits (- (mod i 13) 6))) (t-dot-live-fill p (+ i 1)))))
+
+;; g[i] must equal p[2i]^2 + p[2i+1]^2 with p[j] = (j % 13) - 6.
+(def- t-dot-live-cmp ((g int) (i i64)) -> bool (!io !ffi)
+  (if (= i 16)
+    (check "livebf" t "")
+    (t-dot-live-cmp-g g i (- (mod (* i 2) 13) 6) (- (mod (+ (* i 2) 1) 13) 6))))
+
+(def- t-dot-live-cmp-g ((g int) (i i64) (v0 i64) (v1 i64)) -> bool (!io !ffi)
+  (t-dot-live-cmp-e g i (i32fbits (+ (* v0 v0) (* v1 v1)))))
+
+(def- t-dot-live-cmp-e ((g int) (i i64) (e i64)) -> bool (!io !ffi)
+  (if (= (u32n (rd32 g (* i 4))) e)
+    (t-dot-live-cmp g (+ i 1))
+    (check "livebf" nil (cat "word " (str i)))))
+
+;; Both lane over patterned inputs with an integer dpbusd reference.
+(def- t-dot-both ((u int) (oo int) (f int) (wc int)) -> bool (!io !ffi)
+  (cond
+    ((= (x-hasvnni) 0) (progn (print "[NOTE] both skipped without VNNI") t))
+    ((not (t-dot-both-fill u 0)) nil)
+    ((not (= (x-bothin u oo f) 0))
+     (check "both dispatch" nil "both_inline != 0"))
+    ((not (t-dot-both-cmp u oo f wc 0)) nil)
+    (t
+     (progn
+       (ffi-memset oo 165 64)
+       (ffi-memset f 165 64)
+       (x-both u oo f)
+       (if (not (t-dot-both-cmp u oo f wc 0))
+         nil
+         (check "both-vnni+bf16" t ""))))))
+
+;; u[2i], u[2i+1] hold smallbits((i % 11) - 5).
+(def- t-dot-both-fill ((u int) (i i64)) -> bool (!io !ffi)
+  (if (= i 32)
+    t
+    (progn (wr16 u (* i 2) (smallbits (- (mod i 11) 5))) (t-dot-both-fill u (+ i 1)))))
+
+;; oo bytes against the integer dpbusd reference, f bits against bf squares.
+(def- t-dot-both-cmp ((u int) (oo int) (f int) (wc int) (i i64)) -> bool (!io !ffi)
+  (if (= i 16)
+    t
+    (t-dot-both-vnni u oo f wc i (rd32 u (* i 4)))))
+
+(def- t-dot-both-vnni ((u int) (oo int) (f int) (wc int) (i i64) (c i64)) -> bool (!io !ffi)
+  (t-dot-both-vnni2 u oo f wc i (u32 c) (dpbusd-sum u (* i 4))))
+
+;; Sum of signed*unsigned byte products at bytes o..o+3 of u.
+(def- dpbusd-sum ((u int) (o i64)) -> i64 !ffi
+  (+ (* (s8 u o) (s8s u o))
+     (+ (* (s8 u (+ o 1)) (s8s u (+ o 1))) (+ (* (s8 u (+ o 2)) (s8s u (+ o 2))) (* (s8 u (+ o 3)) (s8s u (+ o 3)))))))
+
+(def- t-dot-both-vnni2 ((u int) (oo int) (f int) (wc int) (i i64) (v i64) (s i64)) -> bool (!io !ffi)
+  (t-dot-both-vnni3 u oo f wc i (i32wrap (+ v s))))
+
+(def- t-dot-both-vnni3 ((u int) (oo int) (f int) (wc int) (i i64) (e i64)) -> bool (!io !ffi)
+  (if (not (= (rd32 oo (* i 4)) e))
+    (check "both-vnni" nil (cat "word " (str i)))
+    (t-dot-both-bf16 u oo f wc i (- (mod (* i 2) 11) 5) (- (mod (+ (* i 2) 1) 11) 5))))
+
+(def- t-dot-both-bf16 ((u int) (oo int) (f int) (wc int) (i i64) (x0 i64) (x1 i64)) -> bool (!io !ffi)
+  (t-dot-both-bf162 u oo f wc i (i32fbits (+ (* x0 x0) (* x1 x1)))))
+
+(def- t-dot-both-bf162 ((u int) (oo int) (f int) (wc int) (i i64) (fe i64)) -> bool (!io !ffi)
+  (if (= (rd32 f (* i 4)) fe)
+    (t-dot-both-cmp u oo f wc (+ i 1))
+    (check "both-bf16" nil (cat "word " (str i)))))
+
+;; u32 value of possibly-negative i64 (mod 2^32).
+(def- u32 ((v i64)) -> i64 (if (< v 0) (+ v 4294967296) v))
+;; i32 wrap of an integer (mod 2^32 as signed).
+(def- i32wrap ((v i64)) -> i64 (let ((w (mod v 4294967296))) (if (>= w 2147483648) (- w 4294967296) w)))
+;; Unsigned / signed byte at `p+o`.
+(def- s8 ((p int) (o i64)) -> i64 !ffi (ffi-read-u8 p o))
+(def- s8s ((p int) (o i64)) -> i64 !ffi (let ((b (ffi-read-u8 p o))) (if (>= b 128) (- b 256) b)))
+
+;; Scalar path: the dot fallback must read -1.0. Exit 0 under
+;; ALIEN_NO_AVX512=1, or 99 (a skip) on hardware without BF16.
+(def- bf16-scalar ((z int) (cell int)) -> i64 (!io !ffi)
+  (bf16-scalar2 z cell (u32n (stf32-bits (x-dot z z 32)))))
+
+(def- bf16-scalar2 ((z int) (cell int) (g i64)) -> i64 (!io !ffi)
+  (ffi-free-buf z 64)
+  (ffi-free-buf cell 4)
+  (if (not (= g 3212836864))
+    (progn (print "[FAIL] BAD fallback") 1)
+    (progn
+      (print "scalar bad=0")
+      (if (= (x-getenv "ALIEN_NO_AVX512") 0) 99 0))))
+
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let ((h512 (x-has512)) (hvnni (x-hasvnni)) (hbf (x-hasbf)))
+    (print (cat "cpu has512=" (str h512) " hasvnni=" (str hvnni) " hasbf=" (str hbf)))
+    (if (or (and (not (= hbf 0)) (= h512 0)) (and (not (= hvnni 0)) (= h512 0)))
+      (progn (print "[FAIL] BAD feature implication") 1)
+      (let ((z (ffi-alloc-buf 64)) (cell (ffi-alloc-buf 4)))
+        (ffi-memset z 0 64)
+        (if (= hbf 0)
+          (bf16-scalar z cell)
+          (let ((bad (bf16-full cell z)))
+            (ffi-free-buf z 64)
+            (ffi-free-buf cell 4)
+            (print (cat "avx512-bf16 bad=" (str bad)))
+            bad))))))
+
+;; Full lane on a BF16 host; returns the bad count.
+(def- bf16-full ((cell int) (z int)) -> i64 (!io !ffi)
+  (ffi-write-i32 cell 0 2845097249)
+  (let* ((p (ffi-alloc-buf 128))
+         (o (ffi-alloc-buf 192))
+         (w (ffi-alloc-buf 192))
+         (y (ffi-alloc-buf 64))
+         (s (ffi-alloc-buf 64))
+         (r1 (t-cvt cell p o w y s 0)))
+    (ffi-free-buf p 128)
+    (ffi-free-buf o 192)
+    (ffi-free-buf w 192)
+    (ffi-free-buf y 64)
+    (ffi-free-buf s 64)
+    (if (not (= r1 0))
+      1
+      (let* ((a (ffi-alloc-buf 64))
+             (b (ffi-alloc-buf 64))
+             (acc (ffi-alloc-buf 64))
+             (o2 (ffi-alloc-buf 128))
+             (w2 (ffi-alloc-buf 128))
+             (r2 (t-dp cell a b acc o2 w2 0)))
+        (ffi-free-buf a 64)
+        (ffi-free-buf b 64)
+        (ffi-free-buf acc 64)
+        (ffi-free-buf o2 128)
+        (ffi-free-buf w2 128)
+        (if (not (= r2 0))
+          2
+          (t-dot-phase cell))))))
+
+;; Dot/tail/spill/live/both phase with its own buffers.
+(def- t-dot-phase ((cell int)) -> i64 (!io !ffi)
+  (let* ((a (ffi-alloc-buf 1024))
+         (b (ffi-alloc-buf 1024))
+         (ab (ffi-alloc-buf 128))
+         (o (ffi-alloc-buf 1280))
+         (w (ffi-alloc-buf 1280))
+         (p (ffi-alloc-buf 128))
+         (g (ffi-alloc-buf 64))
+         (u (ffi-alloc-buf 64))
+         (oo (ffi-alloc-buf 64))
+         (f (ffi-alloc-buf 64))
+         (wc (ffi-alloc-buf 64))
+         (r (t-dot cell a b ab o w p g u oo f)))
+    (ffi-free-buf a 1024)
+    (ffi-free-buf b 1024)
+    (ffi-free-buf ab 128)
+    (ffi-free-buf o 1280)
+    (ffi-free-buf w 1280)
+    (ffi-free-buf p 128)
+    (ffi-free-buf g 64)
+    (ffi-free-buf u 64)
+    (ffi-free-buf oo 64)
+    (ffi-free-buf f 64)
+    (ffi-free-buf wc 64)
+    r))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

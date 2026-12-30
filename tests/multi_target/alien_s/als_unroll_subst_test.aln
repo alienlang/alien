@@ -18,8 +18,25 @@
 ;;; operand 1 must stay the static identifier while the value/expected/desired/
 ;;; delta/mask operands still substitute the loop variable (SIMD has no case here).
 
+(import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :as cg)
+(import als_test_helpers :as th)
 (import sh :as sh)
 (import str :as s)
+
+;; True only under --no-skip, ALIEN_NO_SKIP=1, or ALIEN_STRICT_TESTS=1 (plain CI=true/CI=1 stays a skip):
+;; a missing required tool must fail instead of printing [SKIP]. Hardware
+;; the host does not have (an architecture or a CPU feature) stays a skip.
+(def- t-strict-p () -> bool (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv))))
+    (let ((v (sh/getenv "ALIEN_NO_SKIP"))) (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))
+    (let ((v (sh/getenv "ALIEN_STRICT_TESTS"))) (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))))
+
+;; Skip (nil), or a loud failure in strict no-skip mode.
+(def- t-skip ((label str) (tool str)) -> any (!io !exec)
+  (if (t-strict-p)
+    (error (cat "[FAIL] " label ": " tool " not found (strict no-skip mode)"))
+    (progn (print (cat "[SKIP] " label ": " tool " not found")) nil)))
 
 (def- run-ok ((argv (list str))) -> str (!exec !io)
   (let ((r (sys-exec argv "")))
@@ -533,20 +550,55 @@
      (if (!= (static-atomic-load-acq u) 240) (return 99))
      (return 0)))
 
-(def- run-aarch64 ((obj str) (exe str) (d str) (host str)) -> bool (!fs-ro !exec !io)
-  (let* ((native (equal host "aarch64"))
-         (as (sh/which (if native "as" "aarch64-linux-gnu-as")))
-         (ld (sh/which (if native "ld" "aarch64-linux-gnu-ld")))
-         (qemu (if native nil (sh/find-qemu-aarch64)))
-         (shim (cat obj ".shim.o")))
-    (if (and as ld (or native qemu))
+;; Link AArch64 without a cross libc: the shim supplies scratch space,
+;; calls `check_all` through its guard, and exits with the status. The
+;; guard-fault matrix runs here too, under qemu where the host needs it.
+(def- run-aarch64 ((obj str) (exe str) (d str) (host str) (cc (list str)) (xcc (list str))) -> bool (!fs !exec !io !try)
+  (let* ((native (equal host "aarch64")) (xc (if native cc xcc))
+         (qemu (if native nil (sh/find-qemu-aarch64))) (shim (cat obj ".shim.o"))
+         (guards (cg/plain-guards (list "check_all"))) (gobj (cat d "/guards-a64.o")))
+    (if (and (pairp xc) (or native qemu))
       (progn
-        (run-ok (list as (cat d "/start-a64.s") "-o" shim))
-        (run-ok (list ld "-o" exe shim obj))
+        (run-ok (append xc (list "-c" (cat d "/start-a64.s") "-o" shim)))
+        (if (not (th/guards-obj xc "aarch64-linux" guards gobj))
+          (error "AArch64 register guards do not assemble"))
+        (run-ok (append xc (list "-nostdlib" "-static" "-o" exe shim gobj obj)))
+        (if (s/contains obj "-O2")
+          (let ((missed (cg/check-guard-faults xc "aarch64-linux" guards (list "-nostdlib" "-static" shim obj) (if qemu (list qemu) nil) d)))
+            (if (not (equal missed "")) (error (cat "AArch64 register guard: " missed)) nil))
+          nil)
         (run-ok (if qemu (list qemu exe) (list exe))) t)
-      (progn (print "[SKIP] AArch64 execution: assembler, linker or runner not found") nil))))
+      (t-skip "AArch64 execution" "a linking AArch64 compiler or runner"))))
 
-(def- run-target ((target str) (obj str) (d str) (host str)) -> bool (!fs-ro !exec !io)
+;; Compile the committed Pure-Alien host for `tgt` (aarch64 is a
+;; --verify-ir proof build only); cached by output path.
+(def- build-host ((al str) (tgt str) (obj str)) -> str (!fs !exec !io !try)
+  (if (sh/file-p obj) obj
+    (progn
+      (run-ok (list al "--lib" "--lib-prefix" "h_" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                     "-O2" "--target" tgt "--file" "tests/multi_target/alien_s/hosts/als_unroll_subst_host.aln" "--out-obj" obj))
+      obj)))
+
+;; Link SUT `obj` with the host driver and its register guard, prove once,
+;; at -O2, that the guard sees every callee-saved loss, and run it; returns
+;; the exit code.
+(def- link-run-host ((d str) (cc (list str)) (host-o str) (obj str) (tag str)) -> i64 (!io !fs !exec !try)
+  (let* ((guards (cg/plain-guards (list "check_all"))) (gobj (cat d "/guards.o")) (exe (cat d "/host")))
+    (if (not (th/guards-obj cc "x86-64-linux" guards gobj))
+      (error (cat tag ": register guards do not assemble")))
+    (run-ok (append cc (list "-Wl,--defsym=main=h_main" gobj host-o obj "-pthread" "-o" exe)))
+    (if (s/contains obj "-O2")
+      (let ((missed (cg/check-guard-faults cc "x86-64-linux" guards (list "-Wl,--defsym=main=h_main" host-o obj "-pthread") nil d)))
+        (if (not (equal missed "")) (error (cat tag ": " missed)) nil))
+      nil)
+    (let ((r (sys-exec (list exe) "")))
+      (print (cat "[INFO] " tag " driver: " (s/trim (cat (at r 1) (at r 2)))))
+      (if (= (at r 0) 0)
+        (if (s/contains (at r 1) "SUBST_ALIEN_OK") 0
+          (error (cat tag ": driver passed without its OK marker")))
+        (at r 0)))))
+
+(def- run-target ((al str) (target str) (obj str) (d str) (host str) (cc (list str)) (xcc (list str))) -> bool (!fs !exec !io !try)
   (let ((exe (cat obj ".exe")))
     (cond
       ((equal target "wasm32-none")
@@ -555,46 +607,81 @@
            (progn
              (run-ok (list ld "--no-entry" "--export=check_all" "--export-memory" "-o" exe obj))
              (run-ok (list node (cat d "/run.cjs") exe)) t)
-           (progn (print "[SKIP] Wasm32 execution: wasm-ld or Node not found") nil))))
-      ((equal target "aarch64-linux") (run-aarch64 obj exe d host))
+           (t-skip "Wasm32 execution" "wasm-ld or Node"))))
+      ((equal target "aarch64-linux") (run-aarch64 obj exe d host cc xcc))
+      ((not (equal host "x86_64"))
+       (progn (print "[SKIP] x86-64 execution: not an x86-64 host") nil))
       (else
-       (let ((cc (sh/which "cc")))
-         (if (and (equal host "x86_64") cc)
-           (progn (run-ok (list cc (cat d "/run.c") obj "-o" exe)) (run-ok (list exe)) t)
-           (progn (print "[SKIP] x86-64 execution: x86-64 host or cc not found") nil)))))))
+       (if (pairp cc)
+         (let* ((host-o (build-host al "x86-64-linux" (cat d "/host.o")))
+                (_a64 (build-host al "aarch64-linux" (cat d "/host-a64.o")))
+                (rc (link-run-host d cc host-o obj (cat "x86-64 " obj))))
+           (if (= rc 0) t (error (cat "[FAIL] x86-64 live run: driver exit " (str rc)))))
+         (t-skip "x86-64 execution" "cc"))))))
 
-(def- matrix-target ((alien str) (src str) (d str) (host str) (target str) (opts (list str)) (ran i64)) -> i64 (!fs-ro !exec !io)
+;; Build one x86-64 object of `src` into `obj`.
+(def- build-x64 ((al str) (d str) (src str) (obj str)) -> str (!exec !io)
+  (run-ok (list al "--target" "x86-64-linux" "-O2" "--allow-extern-c" "--allow-static-mut"
+                "--embed-blob" (cat "i=" d "/i.bin") "--verify-ir" "--file" src "--out-obj" obj)))
+
+;; Planted-fault proof in generated code: the unrolled `ld8-2` leaf starts
+;; its accumulator at 1, so its substituted loads sum to the wrong value
+;; and the driver must fail, then pass again once reverted. Faulting an
+;; expected value in `check_all` would not touch the code under test.
+;; Returns the number of skips.
+(def- fault-proof ((al str) (src str) (d str) (host str) (cc (list str))) -> i64 (!fs !exec !io !try)
+  (cond
+    ((not (equal host "x86_64"))
+     (progn (print "[SKIP] planted-fault proof: not an x86-64 host") 1))
+    ((not (pairp cc)) (progn (t-skip "planted-fault proof" "cc") 1))
+    (t
+     (let* ((fsrc (cat d "/subst-fault.als")) (fobj (cat d "/subst-fault.o"))
+            (host-o (build-host al "x86-64-linux" (cat d "/host.o"))))
+       (write-file fsrc (th/sub1 (read-file src) "(def- ld8-2 ((p (ptr u8))) -> i64 (let ((acc i64 0)" "(def- ld8-2 ((p (ptr u8))) -> i64 (let ((acc i64 1)"))
+       (build-x64 al d fsrc fobj)
+       (let ((rc (link-run-host d cc host-o fobj "x86-64 faulty")))
+         (if (= rc 1)
+           (print "[PASS] planted fault in the ld8-2 leaf fails the driver on a case number")
+           (error (cat "[FAIL] planted fault in the ld8-2 leaf did not fail the driver cleanly: exit " (str rc)))))
+       (build-x64 al d src fobj)
+       (let ((rc (link-run-host d cc host-o fobj "x86-64 reverted")))
+         (if (= rc 0)
+           (print "[PASS] reverted ld8-2 leaf passes the driver again")
+           (error (cat "[FAIL] reverted ld8-2 leaf still fails: exit " (str rc)))))
+       0))))
+
+(def- matrix-target ((alien str) (src str) (d str) (host str) (target str) (opts (list str)) (ran i64) (cc (list str)) (xcc (list str))) -> i64 (!fs !exec !io !try)
   (if (null opts) ran
     (let* ((opt (car opts)) (obj (cat d "/" target opt ".o"))
            (extra (if (equal target "wasm32-none") (list "--allow-wasm-atomics") nil)))
       (run-ok (append (list alien "--target" target opt "--allow-extern-c" "--allow-static-mut")
                       (append extra (list "--embed-blob" (cat "i=" d "/i.bin") "--verify-ir" "--file" src "--out-obj" obj))))
-      (let ((live (run-target target obj d host)))
+      (let ((live (run-target alien target obj d host cc xcc)))
         (print (cat "[PASS] " target " " opt (if live ": subst 2/4/8 + controls" ": verified object only")))
-        (matrix-target alien src d host target (cdr opts) (if live (fx+ ran 1) ran))))))
+        (matrix-target alien src d host target (cdr opts) (if live (fx+ ran 1) ran) cc xcc)))))
 
 (def- source-lines (forms acc) -> (list str)
   (if (null forms) (reverse acc) (source-lines (cdr forms) (cons (format-sexp (car forms)) acc))))
 
-(def- suite ((d str)) -> i64 (!fs !exec !io)
+(def- suite ((d str) (cc (list str)) (xcc (list str))) -> i64 (!fs !exec !io !try)
   (let* ((src (cat d "/subst.als"))
          (forms (append (leaves) (slice-forms) (width-forms) (ptr-forms) (blob-forms) (static-forms) (atomic-forms) (list (shadow-leaf)) (list (driver))))
          (alien (sh/getenv-or "ALIEN_BIN" "build/alien")))
     (write-file (cat d "/i.bin") "ABCD")
     (write-file src (cat (string-join (source-lines forms nil) "\n") "\n"))
-    (write-file (cat d "/run.c")
-      "#include <stdint.h>\n#include <stdio.h>\nextern int64_t check_all(uint8_t *, int32_t *, int64_t *);\nint main(void) { uint64_t buf[8] = {0}; int64_t rc = check_all((uint8_t *)buf, (int32_t *)buf, (int64_t *)buf); if (rc) fprintf(stderr, \"subst case %lld buf=%d %d %d %d\\n\", (long long)rc, ((uint8_t *)buf)[0], ((uint8_t *)buf)[1], ((uint8_t *)buf)[2], ((uint8_t *)buf)[3]); return rc != 0; }\n")
     (write-file (cat d "/start-a64.s")
-      ".text\n.globl _start\n_start:\n sub sp, sp, #64\n mov x0, sp\n mov x1, sp\n mov x2, sp\n bl check_all\n mov x8, #93\n svc #0\n.section .note.GNU-stack,\"\",%progbits\n")
+      ".text\n.globl _start\n_start:\n sub sp, sp, #64\n mov x0, sp\n mov x1, sp\n mov x2, sp\n bl guard_check_all\n mov x8, #93\n svc #0\n.section .note.GNU-stack,\"\",%progbits\n")
     (write-file (cat d "/run.cjs")
       "const bytes = require('node:fs').readFileSync(process.argv[2]);\nconst wasm = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;\nconst rc = wasm.check_all(64, 64, 64);\nif (rc !== 0n) throw Error(`subst case ${rc}`);\n")
     (let* ((host (s/rstrip-nl (run-ok '("uname" "-m"))))
            (opts '("-O1" "-O2" "-Os"))
-           (ran (+ (matrix-target alien src d host "x86-64-linux" opts 0)
-                   (matrix-target alien src d host "aarch64-linux" opts 0)
-                   (matrix-target alien src d host "wasm32-none" opts 0))))
-      (print (if (fx= ran 9) "[PASSED] Alien-S unroll subst" "[PASSED-WITH-SKIPS] Alien-S unroll subst"))
+           (ran (+ (matrix-target alien src d host "x86-64-linux" opts 0 cc xcc)
+                   (matrix-target alien src d host "aarch64-linux" opts 0 cc xcc)
+                   (matrix-target alien src d host "wasm32-none" opts 0 cc xcc)))
+           (skips (fx+ (fx- 9 ran) (fault-proof alien src d host cc))))
+      (print (if (fx= skips 0) "[PASSED] Alien-S unroll subst" (cat "[PASSED-WITH-SKIPS] Alien-S unroll subst (" (str skips) ")")))
       0)))
 
 (def xa-cli-main () -> i64 (!fs !exec !io !try)
-  (sh/with-temp-dir "als-unroll-subst" suite))
+  (let ((cc (th/cc-flags (ch/cc-command))) (xcc (th/a64-cc-command)))
+    (sh/with-temp-dir "als-unroll-subst" (lambda ((d str)) -> i64 (suite d cc xcc)))))

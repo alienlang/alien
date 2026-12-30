@@ -1,0 +1,44 @@
+;;; Pure-Alien trap/once-only driver for als_v128_ml_ops_test.aln. Replaces
+;;; the old C `driver.c` with no C compiled: it maps the suite's 9232-byte
+;;; scratch file MAP_SHARED (4096 input bytes, 5120 output bytes, then the probe status byte), fills
+;;; the output with 170, and calls the probe module's `nv_run` through its
+;;; callee-saved register guard. A trapping probe dies with SIGILL; the
+;;; suite checks the exit code and the untouched file. A clean probe prints
+;;; RETURNED and the output counter for the once-only check. Built with
+;;; `build/alien --lib --lib-prefix h_`, linked with the probe object and
+;;; the guard object, entered at `h_main` via `-Wl,--defsym=main=h_main`.
+
+(extern-c x-open "open" ((path c-str) (flags i32) (mode i32)) -> i32)
+(extern-c x-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c x-close "close" ((fd i32)) -> i32)
+(extern-c x-nvrun "guard_nv_run" ((inp c-ptr) (winp c-ptr) (out c-ptr) (n i64)) -> i64)
+
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (if (< argc 2)
+    ;; No scratch path (register-guard fault runs): anonymous memory is
+    ;; enough for `nv_run` to execute so the guard sees each loss.
+    (let ((p (x-mmap 0 9232 3 34 -1 0)))
+      (if (= p -1)
+        (progn (print "[FAIL] anon mmap failed") 1)
+        (let ((out (ffi-ptr-add p 4096)))
+          (ffi-memset out 170 5120)
+          (let ((rc (x-nvrun p p out 64)))
+            (print "RETURNED")
+            (print (cat "counter=" (str (ffi-read-i32 out 0)) " rc=" (str rc))))
+          0)))
+    (let* ((path (ffi-read-cstr (ffi-read-ptr argv 8) 4096))
+           (fd (x-open path 2 420)))
+      (if (< fd 0)
+        (progn (print "[FAIL] open failed") 1)
+        (let ((p (x-mmap 0 9232 3 1 fd 0)))
+          (x-close fd)
+          (if (= p -1)
+            (progn (print "[FAIL] mmap failed") 1)
+            (let ((out (ffi-ptr-add p 4096)))
+              (ffi-memset out 170 5120)
+              (let ((rc (x-nvrun p p out 64)))
+                (print "RETURNED")
+                (print (cat "counter=" (str (ffi-read-i32 out 0)) " rc=" (str rc))))
+              0)))))))
+
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

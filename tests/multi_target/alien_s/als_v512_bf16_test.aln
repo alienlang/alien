@@ -16,8 +16,95 @@
 ;;;      self-test of `alien-ir-verify`.
 ;;; Live checks print `[SKIP]` on a host without AVX-512 BF16 or a C compiler.
 
+(import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :as cg)
+(import als_test_helpers :as th)
 (import str :as s)
 (import sh :as sh)
+
+;; True only under --no-skip, ALIEN_NO_SKIP=1, or ALIEN_STRICT_TESTS=1 (plain CI=true/CI=1 stays a skip):
+;; a missing required tool must fail instead of printing [SKIP]. Hardware
+;; the host does not have (an architecture or a CPU feature) stays a skip.
+(def- t-strict-p () -> bool (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv))))
+    (let ((v (sh/getenv "ALIEN_NO_SKIP"))) (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))
+    (let ((v (sh/getenv "ALIEN_STRICT_TESTS"))) (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))))
+
+;; Counted skip, or a loud failure in strict no-skip mode.
+(def- t-skip ((what str)) -> i64 (!io !exec)
+  (if (t-strict-p)
+    (error (cat "[FAIL] " what " (strict no-skip mode)"))
+    (progn (print (cat "  [SKIP] " what)) 1)))
+
+;; Counted skip for hardware the host does not have; strict mode demands
+;; tools, not CPU features, so this never fails.
+(def- t-hw-skip ((what str)) -> i64 (!io)
+  (progn (print (cat "  [SKIP] " what)) 1))
+
+;; Guards for the live lane (dot_scalar is a dead fallback stub and takes none).
+(def- bf-guards () -> (list (pair str str))
+  (cg/plain-guards (list "cvt" "cvt32" "dp" "livebf" "dotbf" "dot" "both" "both_inline" "has512" "hasvnni" "hasbf" "many")))
+
+;; Compile a committed Pure-Alien host once per target (aarch64 is a
+;; --verify-ir proof build only); cached by output path.
+(def- bf-host ((tgt str) (src str) (obj str)) -> str (!io !fs !exec !try)
+  (if (sh/file-p obj)
+    obj
+    (bf-host-build tgt src obj)))
+
+(def- bf-host-build ((tgt str) (src str) (obj str)) -> str (!io !fs !exec !try)
+  (bf-host-done obj (run (list (tool "ALIEN_CLI_BIN" "alien") "--lib" "--lib-prefix" "h_" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                               "-O2" "--target" tgt "--file" src "--out-obj" obj)) tgt))
+
+(def- bf-host-done ((obj str) (r (pair i64 str)) (tgt str)) -> str (!io !fs !exec)
+  (chk (cat "host driver compiles for " tgt) (fx= (car r) 0) (cdr r))
+  obj)
+
+;; CPUID feature words after ":" on the ^flags line of /proc/cpuinfo, or "" when unreadable/empty.
+(def- cpu-flags () -> str (!io !fs-ro !exec)
+  (let ((r (sys-exec (list "grep" "-m" "1" "^flags" "/proc/cpuinfo") "")))
+    (if (not (fx= (at r 0) 0))
+      ""
+      (let* ((line (at r 1))
+             (colon (string-find line ":" 0)))
+        (if (fx< colon 0) "" (s/trim (substring line (fx+ colon 1) (len line))))))))
+
+;; True when CPUID carries the exact feature word (never a substring).
+(def- cpu-has ((flags str) (name str)) -> bool
+  (not (null (member name (s/split-ws flags)))))
+
+;; Expected `cpu has512=H hasvnni=V hasbf=B` line for off=0/1.
+(def- cpu-want ((off bool)) -> str (!io !fs-ro !exec)
+  (let* ((flags (cpu-flags))
+         (f (cpu-has flags "avx512f"))
+         (bw (cpu-has flags "avx512bw"))
+         (dq (cpu-has flags "avx512dq"))
+         (vl (cpu-has flags "avx512vl"))
+         (b16 (cpu-has flags "avx512_bf16"))
+         (vn (cpu-has flags "avx512_vnni"))
+         (a2 (cpu-has flags "avx2"))
+         (fma (cpu-has flags "fma"))
+         (p512 (and f bw dq vl a2 fma)))
+    (cat "cpu has512="
+      (if (and p512 (not off)) "1" "0")
+      " hasvnni="
+      (if (and p512 vn (not off))
+        "1"
+        "0")
+      " hasbf="
+      (if (and p512 b16 (not off))
+        "1"
+        "0"))))
+
+;; True when `want` appears as one whole line of `out`, so the expected
+;; hasbf=1 cannot be satisfied by hasbf=10 or any other longer token.
+(def- has-line ((out str) (want str)) -> bool
+  (not (null (member want (s/split-str out "\n")))))
+
+;; True when CPUID reports the full AVX-512 BF16 set for the live values.
+(def- cpu-bf16-p () -> bool (!io !fs-ro !exec)
+  (let ((flags (cpu-flags)))
+    (and (cpu-has flags "avx512_bf16") (cpu-has flags "avx512bw") (cpu-has flags "avx512f"))))
 
 ;; Report check `lbl`, stopping the suite when `ok` is false.
 (def- chk ((lbl str) (ok bool) (why str)) -> bool !io
@@ -29,6 +116,50 @@
 
 ;; Tool under `build/`, or the override in environment variable `var`.
 (def- tool ((var str) (nm str)) -> str !exec (sh/getenv-or var (cat "build/" nm)))
+
+;; Exact normalized text expected in `k.h`: include guard, includes, and every declaration.
+(def- k-expected-norm () -> str
+  (string-join
+    (list "#ifndef ALIEN_S_K_H_H"
+      "#define ALIEN_S_K_H_H"
+      "#include <stdint.h>"
+      "#include <stddef.h>"
+      "#ifdef __cplusplus"
+      "extern \"C\" {"
+      "#endif"
+      "int64_t cvt(const float *p, uint8_t *o);"
+      "int64_t cvt32(const float *p, float *o_base, int64_t o_len, int64_t i);"
+      "int64_t dp(const float *acc, const uint8_t *a, const uint8_t *b, float *o);"
+      "int64_t livebf(const float *p, float *o, int64_t n);"
+      "float dotbf(const uint8_t *a, const uint8_t *b, int64_t n);"
+      "float dot_scalar(const uint8_t *a, const uint8_t *b, int64_t n);"
+      "float dot(const uint8_t *a, const uint8_t *b, int64_t n);"
+      "int64_t both(const uint8_t *a, uint8_t *o, float *f);"
+      "int64_t both_inline(const uint8_t *a, uint8_t *o, float *f);"
+      "int64_t has512(void);"
+      "int64_t hasvnni(void);"
+      "int64_t hasbf(void);"
+      "float many(const uint8_t *a, float *o, int64_t n);"
+      "#ifdef __cplusplus"
+      "}"
+      "#endif"
+      "#endif")
+    "\n"))
+;; Check header `h` exactly after direct C99 compilation: the whole normalized header must equal the
+;; expected text, and `cc` must preprocess it to the same reading as that text.
+(def- hdr-exact ((cc (list str)) (h str) (label str)) -> bool (!io !fs !exec)
+  (let* ((got (th/normalize-header (read-file h)))
+         (want (k-expected-norm))
+         (why (th/header-preprocessed-diagnostic cc h want)))
+    (chk (cat label ": header matches exact normalized text") (equal got want) (cat "got:\n" got "\nwant:\n" want))
+    (chk (cat label ": the compiler reads the header as the expected text") (equal why "") why)
+    t))
+;; Compile the emitted header directly as C99, then check it exactly.
+(def- hdr-prototypes ((cc (list str)) (h str) (label str)) -> bool (!io !fs !exec)
+  (let ((r (run (append cc (list "-x" "c" "-std=c99" "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror" "-fsyntax-only" h)))))
+    (chk (cat label ": C99 header parses") (fx= (car r) 0) (cdr r))
+    (hdr-exact cc h label)
+    t))
 
 ;;; ---- Kernels ----
 
@@ -97,85 +228,6 @@
       (string-join (map-list (lambda ((k str)) -> str (cat "   (v512-storeu-f32! o (* 16 " k ") c" k ")\n")) ks) "")
       "   (return (v512-reduce-add-f32 c7))))\n")))
 
-;;; ---- C caller ----
-
-;; Scalar reference and drivers. Exit 99 without BF16, so a host without it reports a skip rather than a pass.
-(def- c-caller () -> str
-  (cat
-    "#include \"k.h\"\n#include <math.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n"
-    "static int bad;\n#define CK(n,a,b,l) do { if (memcmp(a,b,l)) { bad++; printf(\"BAD %s\\n\", n); } } while (0)\n"
-    "static uint32_t rng = 2845097249u; static uint32_t rn(void) { rng = rng * 1664525u + 1013904223u; return rng; }\n"
-    "static uint16_t refcvt(uint32_t x) { uint32_t e = (x >> 23) & 255, m = x & 0x7fffff;\n"
-    "  if (e == 255 && m) return (uint16_t)((x >> 16) | 0x40); if (!e) return (uint16_t)(x & 0x80000000u ? 0x8000 : 0);\n"
-    "  uint32_t lo = x & 0xffff; return (uint16_t)((x >> 16) + ((lo > 0x8000 || (lo == 0x8000 && ((x >> 16) & 1))) ? 1 : 0)); }\n"
-    "static float bf(uint16_t u) { uint32_t x = (uint32_t)u << 16; float f; memcpy(&f, &x, 4); return f; }\n"
-    "static uint16_t small(int64_t v) { float f = (float)v; uint32_t x; memcpy(&x, &f, 4); return (uint16_t)(x >> 16); }\n"
-    "static int cpu512(void) { __builtin_cpu_init(); return __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512bw\")\n"
-    "  && __builtin_cpu_supports(\"avx512dq\") && __builtin_cpu_supports(\"avx512vl\") && __builtin_cpu_supports(\"avx2\") && __builtin_cpu_supports(\"fma\"); }\n"
-    (c-ops) (c-main)))
-
-;; Conversion and dot-product references. The dot-product operands are small integers in BF16, with integer accumulators,
-;; so every product and sum is exact in f32 whichever order the processor chooses.
-(def- c-ops () -> str
-  (cat
-    "static void t_cvt(void) {\n"
-    "  uint32_t p[32]; uint16_t o[96], w[96];\n"
-    "  uint32_t ties[16] = {0x3f807fff,0x3f808000,0x3f818000,0x3f808001,0x7f800000,0xff800000,0x7fc00000,0x7f800001,\n"
-    "    0x00000001,0x80000001,0x007fffff,0x7f7fffff,0,0x80000000,0x00018000,0xffffffff};\n"
-    "  for (int t = 0; t < 400; t++) { for (int i = 0; i < 32; i++) p[i] = t < 2 ? ties[(i + t) & 15] : rn();\n"
-    "    memset(o, 0xa5, sizeof o); memset(w, 0, sizeof w);\n"
-    "    for (int i = 0; i < 16; i++) w[i] = refcvt(p[i]);\n"
-    "    for (int i = 0; i < 16; i++) { w[32+i] = refcvt(p[i]); w[48+i] = refcvt(p[16+i]); w[64+i] = refcvt(p[16+i]); w[80+i] = refcvt(p[i]); }\n"
-    "    cvt((float *)p, (uint8_t *)o); CK(\"cvt\", o, w, sizeof o); }\n"
-    "  float y[16]; uint16_t s[32]; for (int i = 0; i < 16; i++) { y[i] = -7; s[i] = refcvt(p[i]); }\n"
-    "  cvt32((float *)p, y, 8, 0); CK(\"cvt32-slice\", y, s, 32);\n"
-    "  char *pg = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mprotect(pg + 4096, 4096, PROT_NONE);\n"
-    "  cvt32((float *)p, (float *)(pg + 4096 - 32), 8, 0); CK(\"cvt32-page\", pg + 4096 - 32, s, 32); }\n"
-    "static void t_dp(void) {\n"
-    "  for (int t = 0; t < 200; t++) { uint16_t a[32], b[32]; float acc[16], o[32], w[32];\n"
-    "    for (int i = 0; i < 32; i++) { a[i] = small((int)(rn() % 65) - 32); b[i] = small((int)(rn() % 33) - 16); }\n"
-    "    for (int i = 0; i < 16; i++) { acc[i] = (int)(rn() % 201) - 100;\n"
-    "      w[i] = acc[i] + bf(a[2*i]) * bf(b[2*i]) + bf(a[2*i+1]) * bf(b[2*i+1]);\n"
-    "      w[16+i] = acc[i]; }\n"
-    "    dp(acc, (uint8_t *)a, (uint8_t *)b, o); CK(\"dpbf16\", o, w, sizeof o); }\n"
-    "  uint16_t a[32] = {0}, b[32] = {0}; float acc[16] = {0}, o[32];\n"
-    "  a[0] = 0x7f80; a[2] = 0x7fc0; b[2] = 0x3f80; a[4] = 0x7f7f; b[4] = 0x4000; acc[3] = NAN;\n"
-    "  a[8] = 0x0001; b[8] = 0x0001; a[10] = 0x8000; b[10] = 0x3f80;\n"
-    "  dp(acc, (uint8_t *)a, (uint8_t *)b, o);\n"
-    "  if (!isnan(o[0]) || !isnan(o[1]) || o[2] != INFINITY || !isnan(o[3]) || o[4] != 0 || o[5] != 0) { bad++; puts(\"BAD dp specials\"); } }\n"
-    "static void t_dot(void) {\n"
-    "  uint16_t a[512], b[512]; for (int i = 0; i < 512; i++) { a[i] = small((int)(rn() % 17) - 8); b[i] = small((int)(rn() % 9) - 4); }\n"
-    "  int ns[] = {0,1,2,3,15,16,17,31,32,33,63,64,65,100,255,256,257,512};\n"
-    "  for (int j = 0; j < 18; j++) { int n = ns[j]; float w = 0, g = dot((uint8_t *)a, (uint8_t *)b, n);\n"
-    "    for (int i = 0; i < n; i++) w += bf(a[i]) * bf(b[i]); CK(\"dot\", &g, &w, 4); }\n"
-    "  float o[320], w[320]; uint8_t ab[128]; memcpy(ab, a, 64); memcpy(ab + 64, b, 64);\n"
-    "  float r = many(ab, o, 7); for (int k = 0; k < 20; k++) for (int i = 0; i < 16; i++)\n"
-    "    w[k*16+i] = 7 * (bf(a[2*i]) * bf(b[2*i]) + bf(a[2*i+1]) * bf(b[2*i+1]));\n"
-    "  CK(\"spill-many\", o, w, sizeof o); float s = 0; for (int i = 0; i < 16; i++) s += w[7*16+i]; CK(\"spill-sum\", &r, &s, 4);\n"
-    "  float p[32], g[16]; for (int i = 0; i < 32; i++) p[i] = (int)(i % 13) - 6;\n"
-    "  if (livebf(p, g, 9) != 28) { bad++; puts(\"BAD livebf call\"); }\n"
-    "  for (int i = 0; i < 16; i++) w[i] = p[2*i] * p[2*i] + p[2*i+1] * p[2*i+1]; CK(\"livebf\", g, w, 64);\n"
-    "  if (hasvnni()) { uint8_t u[64], oo[64]; float f[16]; int32_t c[16], wc[16];\n"
-    "    for (int i = 0; i < 32; i++) ((uint16_t *)u)[i] = small((int)(i % 11) - 5);\n"
-    "    if (both_inline(u, oo, f) != 0) { bad++; puts(\"BAD both dispatch\"); }\n"
-    "    memcpy(c, u, 64); for (int i = 0; i < 16; i++) { unsigned v = (unsigned)c[i];\n"
-    "      for (int j = 0; j < 4; j++) v += (unsigned)((int)u[4*i+j] * (int)(int8_t)u[4*i+j]); wc[i] = (int32_t)v;\n"
-    "      uint16_t x[2]; memcpy(x, u + 4*i, 4); w[i] = bf(x[0]) * bf(x[0]) + bf(x[1]) * bf(x[1]); }\n"
-    "    CK(\"both-vnni\", oo, wc, 64); CK(\"both-bf16\", f, w, 64); } }\n"))
-
-;; Entry point: `argv[1]` is 1 when `ALIEN_NO_AVX512=1` must turn every answer off.
-(def- c-main () -> str
-  (cat
-    "int main(int argc, char **argv) { int off = argc > 1 ? atoi(argv[1]) : 0;\n"
-    "  int bf16 = cpu512() && __builtin_cpu_supports(\"avx512bf16\");\n"
-    "  if (has512() != (off ? 0 : cpu512()) || hasvnni() != (off ? 0 : (cpu512() && __builtin_cpu_supports(\"avx512vnni\")))\n"
-    "      || hasbf() != (off ? 0 : bf16) || hasbf() != (off ? 0 : bf16)) { bad++; puts(\"BAD cpu checks\"); }\n"
-    "  if ((hasbf() && !has512()) || (hasvnni() && !has512())) { bad++; puts(\"BAD feature implication\"); }\n"
-    "  uint8_t z[64] = {0}; if (!hasbf() && dot(z, z, 32) != -1.0f) { bad++; puts(\"BAD fallback\"); }\n"
-    "  if (!off && !bf16) { printf(\"scalar bad=%d\\n\", bad); return bad ? 1 : 99; }\n"
-    "  if (hasbf()) { t_cvt(); t_dp(); t_dot(); }\n"
-    "  printf(\"%s bad=%d\\n\", hasbf() ? \"avx512-bf16\" : \"scalar\", bad); return bad != 0; }\n"))
-
 ;;; ---- Live checks ----
 
 ;; Compile the kernels at one optimization level with `--verify-ir`; returns the object path.
@@ -186,15 +238,45 @@
     (chk (cat opt " compiles and alien-ir-verify accepts every leaf") (fx= (car r) 0) (cdr r))
     obj))
 
-;; Link and run the kernels at `opt`; returns 1 when the host cannot run AVX-512 BF16.
-(def- live ((d str) (cc str) (opt str)) -> i64 (!io !exec)
+;; Link `obj` with the Pure-Alien host and its guards into `exe`.
+(def- bf-link ((d str) (cc (list str)) (obj str) (exe str) (host-o str) (label str)) -> bool (!io !fs !exec !try)
+  (let ((gobj (cat d "/bfguards.o")))
+    (if (not (th/guards-obj cc "x86-64-linux" (bf-guards) gobj))
+      (error (cat label ": register guards do not assemble")))
+    (let ((l (run (append cc (list "-Wl,--defsym=main=h_main" gobj host-o obj "-lm" "-pthread" "-o" exe)))))
+      (if (not (fx= (car l) 0)) (error (cat label " host driver does not link:\n" (cdr l))) t))))
+
+;; Link and run the kernels at `opt` with the Pure-Alien host; returns 1
+;; when the host cannot run AVX-512 BF16. The guard-fault matrix runs once,
+;; at -O2, and only where the host has BF16 and VNNI: without them the
+;; driver never reaches most guards, so a matrix there would prove nothing.
+(def- live ((d str) (cc (list str)) (opt str) (proofs bool)) -> i64 (!io !fs !exec !try)
   (let* ((obj (build-obj d opt)) (exe (cat d "/k" opt))
-         (l (run (list cc "-O1" "-ffp-contract=off" "-I" d (cat d "/k.c") obj "-lm" "-o" exe))))
-    (chk (cat opt " links with the C caller") (fx= (car l) 0) (cdr l))
-    (let* ((on (run (list exe "0"))) (off (run (list "env" "ALIEN_NO_AVX512=1" exe "1"))))
-      (chk (cat opt " ALIEN_NO_AVX512=1 runs the scalar path") (and (fx= (car off) 0) (s/contains (cdr off) "scalar bad=0")) (cdr off))
-      (if (fx= (car on) 99) (progn (print (cat "  [SKIP] " opt " BF16 values: host has no AVX-512 BF16")) 1)
-        (progn (chk (cat opt " values equal the scalar reference (" (s/trim (cdr on)) ")") (fx= (car on) 0) (cdr on)) 0)))))
+         (h (run (append cc (list "-x" "c" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" (cat d "/k.h")))))
+         (host-o (bf-host "x86-64-linux" "tests/multi_target/alien_s/hosts/als_v512_bf16_host.aln" (cat d "/bfhost.o")))
+         (flags (cpu-flags))
+         (known (fx> (len flags) 0)))
+    (chk (cat opt " header parses under -Werror") (fx= (car h) 0) (cdr h))
+    (hdr-prototypes cc (cat d "/k.h") opt)
+    (bf-link d cc obj exe host-o opt)
+    (let ((off (run (list "env" "ALIEN_NO_AVX512=1" exe))))
+      (if (not (and (fx= (car off) 0) (s/contains (cdr off) "scalar bad=0") (has-line (cdr off) "cpu has512=0 hasvnni=0 hasbf=0")))
+        (error (cat opt " scalar path failed:\n" (cdr off))))
+      (if (not known)
+        (t-skip (cat opt " live BF16 & CPUID checks: /proc/cpuinfo unavailable"))
+        (let ((on (run (list exe))))
+          (if (not (has-line (cdr on) (cpu-want nil)))
+            (error (cat opt " cpu checks disagree with CPUID:\n" (cdr on))))
+          (if (and proofs (cpu-bf16-p) (cpu-has flags "avx512_vnni"))
+            (let ((missed (cg/check-guard-faults cc "x86-64-linux" (bf-guards) (list "-Wl,--defsym=main=h_main" host-o obj "-lm" "-pthread") nil d)))
+              (if (not (equal missed "")) (error (cat opt " register guards: " missed))
+                (print "[PASS] register guards: every BF16 export reached, every callee-saved loss traps")))
+            nil)
+          (cond
+            ((and (fx= (car on) 0) (s/contains (cdr on) "avx512-bf16 bad=0"))
+             (chk (cat opt " values equal the scalar reference") t "") 0)
+            ((fx= (car on) 99) (t-hw-skip (cat opt " BF16 values: host has no AVX-512 BF16")))
+            (t (error (cat "[FAIL] " opt " values differ from the scalar reference:\n" (cdr on))))))))))
 
 ;;; ---- Refusals ----
 
@@ -307,12 +389,21 @@
     (write-file f src)
     (run (append (list (tool "ALIEN_CLI_BIN" "alien") "--file" f "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--out-obj" (cat d "/" nm ".o")) fl))))
 
-;; Link importer `nm` with the exporting module and the C caller.
-(def- xmod-ln ((d str) (cc str) (nm str)) -> (pair i64 str) !exec (run (list cc (cat d "/xm.c") (cat d "/" nm ".o") (cat d "/bfown.o") "-o" (cat d "/xm"))))
+;; Link importer `nm` with the exporting module and the Alien driver.
+(def- xmod-ln ((d str) (cc (list str)) (nm str) (host-o str)) -> (pair i64 str) (!io !fs !exec)
+  (let ((gobj (cat d "/xm-guards.o")))
+    (if (not (th/guards-obj cc "x86-64-linux" (cg/plain-guards (list "go")) gobj))
+      (cons 1 "register guards do not assemble")
+      (run (append cc (list "-Wl,--defsym=main=h_main" gobj host-o (cat d "/" nm ".o") (cat d "/bfown.o") "-pthread" "-o" (cat d "/xm")))))))
+
+;; True on an x86-64 host, so missing hardware stays a skip, never a
+;; missing-tool failure in strict no-skip mode.
+(def- x86-p () -> bool (!exec)
+  (let ((r (run (list "uname" "-m")))) (equal (s/trim (cdr r)) "x86_64")))
 
 ;; `extern-leaf` contracts: a guarded BF16 or combined import compiles, verifies, links and runs, and an import that
 ;; hides the contract, or states VNNI where the leaf needs BF16, does not link. Returns the number of skips.
-(def- xmod-checks ((d str) (cc any)) -> i64 (!io !fs !exec)
+(def- xmod-checks ((d str) (cc (list str))) -> i64 (!io !fs !exec !try)
   (let* ((own "(def sq ((a (ptr u8)) (o (ptr f32 mut))) -> i64 (attrs avx512-bf16) (let ((v i32x16 (v512-loadu-i512 a 0))) (v512-storeu-f32! o 0 (v512-dpbf16ps (v512-setzero-f32) v v))) (return 0))\n")
          (imp (lambda ((ia str) (ca str)) -> str
                 (cat "(extern-leaf sq ((a (ptr u8)) (o (ptr f32 mut))) -> i64" ia ")\n(def go ((a (ptr u8)) (o (ptr f32 mut))) -> i64" ca " (return (call-leaf sq a o)))\n")))
@@ -328,23 +419,59 @@
     (chk "combined-contract caller of a BF16 import compiles and verifies" (fx= (car both) 0) (cdr both))
     (chk "refused: BF16 import under VNNI" (and (not (fx= (car weak) 0)) (s/contains (cdr weak) "AVX-512 BF16")) (cdr weak))
     (chk "importers that disagree on the contract still compile" (and (fx= (car hide) 0) (fx= (car vn) 0)) (cat (cdr hide) (cdr vn)))
-    (if (null cc) (progn (print "  [SKIP] import link checks: no x86-64 C compiler") 1)
-      (let* ((_w (write-file (cat d "/xm.c") (cat "#include <stdint.h>\n#include <string.h>\nint64_t go(const uint8_t *, float *);\n"
-                                                  "int main(void) { uint16_t a[32]; float o[16]; for (int i = 0; i < 32; i++) a[i] = 0x3f80; __builtin_cpu_init();\n"
-                                                  "  if (!__builtin_cpu_supports(\"avx512bf16\") || !__builtin_cpu_supports(\"avx512bw\")) return 0; go((uint8_t *)a, o); return o[0] != 2.0f || o[15] != 2.0f; }\n")))
-             (h (xmod-ln d (str cc) "bfhide")) (v (xmod-ln d (str cc) "bfvn")) (g (xmod-ln d (str cc) "bfgood"))
-             (r (if (fx= (car g) 0) (run (list (cat d "/xm"))) g)))
+    (if (null cc)
+      (if (x86-p) (t-skip "import link checks: no x86-64 C compiler") (t-hw-skip "import link checks: not an x86-64 host"))
+      (let* ((host-o (bf-host "x86-64-linux" "tests/multi_target/alien_s/hosts/als_v512_bf16_xmod.aln" (cat d "/xm-host.o")))
+             (h (xmod-ln d cc "bfhide" host-o)) (v (xmod-ln d cc "bfvn" host-o)) (g (xmod-ln d cc "bfgood" host-o)))
         (chk "link refused: import without the BF16 contract" (and (not (fx= (car h) 0)) (s/contains (cdr h) "xa_leafsig_sq_")) (cdr h))
         (chk "link refused: import with a VNNI contract" (and (not (fx= (car v) 0)) (s/contains (cdr v) "xa_leafsig_sq_")) (cdr v))
-        (chk "guarded BF16 import links and runs" (fx= (car r) 0) (cdr r))
-        0))))
+        (chk "guarded BF16 import links" (fx= (car g) 0) (cdr g))
+        (cond
+          ((fx= (len (cpu-flags)) 0) (t-skip "import run checks: /proc/cpuinfo unavailable"))
+          ((not (cpu-bf16-p)) (t-hw-skip "import run checks: host has no AVX-512 BF16"))
+          (t
+           (let ((r (if (fx= (car g) 0) (run (list (cat d "/xm"))) g)))
+             (chk "guarded BF16 import links and runs" (and (fx= (car r) 0) (s/contains (cdr r) "XM_OK")) (cdr r))
+             (let ((missed (cg/check-guard-faults cc "x86-64-linux" (cg/plain-guards (list "go"))
+                             (list "-Wl,--defsym=main=h_main" host-o (cat d "/bfgood.o") (cat d "/bfown.o") "-pthread") nil d)))
+               (if (not (equal missed ""))
+                 (error (cat "import register guard: " missed))
+                 (print "[PASS] import register guard: go reached, every callee-saved loss traps")))
+             0)))))))
+
+;; Planted fault in the real SUT export, once: a dotbf that adds 1 to its
+;; reduction must fail the driver's exact sums at every size, cleanly rather
+;; than by crashing, and the reverted module must pass it again.
+(def- bf16-proof ((d str) (cc (list str))) -> i64 (!io !fs !exec !try)
+  (cond
+    ((null cc) (if (x86-p) (t-skip "BF16 planted-fault proof: no x86-64 C compiler") (t-hw-skip "BF16 planted-fault proof: not an x86-64 host")))
+    ((fx= (len (cpu-flags)) 0) (t-skip "BF16 planted-fault proof: /proc/cpuinfo unavailable"))
+    ((not (cpu-bf16-p)) (t-hw-skip "BF16 planted-fault proof: host has no AVX-512 BF16"))
+    (t
+     (let* ((fsrc (cat d "/kf.als")) (fobj (cat d "/kf.o")) (exe (cat d "/kf"))
+            (host-o (bf-host "x86-64-linux" "tests/multi_target/alien_s/hosts/als_v512_bf16_host.aln" (cat d "/bfhost.o"))))
+       (write-file fsrc (th/sub1 (read-file (cat d "/k.als")) "(return (v512-reduce-add-f32 acc))" "(return (f32+ (v512-reduce-add-f32 acc) 1.0))"))
+       (let ((fc (run (list (tool "ALIEN_CLI_BIN" "alien") "--file" fsrc "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" (tool "ALIEN_IR_VERIFY_BIN" "alien-ir-verify") "--out-obj" fobj))))
+         (if (not (fx= (car fc) 0)) (error (cat "[FAIL] faulted module does not compile:\n" (cdr fc)))))
+       (bf-link d cc fobj exe host-o "faulted module")
+       (let ((fr (run (list exe))))
+         (if (and (fx> (car fr) 0) (s/contains (cdr fr) "[FAIL] dot"))
+           (print "[PASS] planted fault in dotbf fails the driver on its exact sums")
+           (error (cat "[FAIL] planted fault in dotbf did not fail the driver cleanly: exit " (str (car fr)) "\n" (cdr fr)))))
+       (let ((c (run (list (tool "ALIEN_CLI_BIN" "alien") "--file" (cat d "/k.als") "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--verify-ir" "--out-obj" (cat d "/kr.o")))))
+         (if (not (fx= (car c) 0)) (error (cat "[FAIL] reverted module does not compile:\n" (cdr c)))))
+       (bf-link d cc (cat d "/kr.o") exe host-o "reverted module")
+       (let ((rr (run (list exe))))
+         (if (and (fx= (car rr) 0) (s/contains (cdr rr) "avx512-bf16 bad=0"))
+           (progn (print "[PASS] reverted dotbf passes the driver") 0)
+           (error (cat "[FAIL] reverted dotbf still fails: exit " (str (car rr)) "\n" (cdr rr)))))))))
 
 ;;; ---- Disassembly ----
 
 ;; Check the disassembly when `objdump` is present; returns the number of skips.
 (def- disasm-checks ((obj str)) -> i64 (!io !fs-ro !exec)
   (let ((od (sh/which "objdump")))
-    (if (null od) (progn (print "  [SKIP] disassembly: objdump not found") 1)
+    (if (null od) (t-skip "disassembly: objdump not found")
       (let* ((all (run (list od "-d" obj))) (sc (run (list od "-d" "--disassemble=dot_scalar" obj))))
         (chk "disassembly has the three BF16 mnemonics and vpdpbusd"
              (and (fx= (car all) 0) (s/contains (cdr all) "vdpbf16ps") (s/contains (cdr all) "vcvtneps2bf16")
@@ -355,16 +482,19 @@
 
 ;; Run every group in one private directory; exit status 0 means all checks passed.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (sh/with-temp-dir "als-bf16-"
+  (let ((cc (th/cc-flags (ch/cc-command))))
+   (sh/with-temp-dir "als-bf16-"
     (lambda ((d str)) -> i64
-      (let ((cc (or (sh/which "gcc") (sh/which "clang"))) (arch (s/trim (cdr (run (list "uname" "-m"))))))
+      (let ((arch (s/trim (cdr (run (list "uname" "-m"))))))
+        (chk "header normalizer: multi-line comments, benign comments, and refused bytes" (th/header-self-check) "")
         (write-file (cat d "/k.als") (cat (src-ops) (src-dispatch) (src-spill)))
-        (write-file (cat d "/k.c") (c-caller))
         (run-refusals d (refusals))
         (verifier-checks d)
         (let* ((sk (disasm-checks (build-obj d "-O2")))
-               (n (if (and (stringp cc) (equal arch "x86_64")) (fx+ (live d cc "-O1") (fx+ (live d cc "-O2") (live d cc "-Os")))
-                    (progn (print "  [SKIP] live BF16 checks: no x86-64 C compiler") 1)))
-               (skips (fx+ (fx+ sk n) (xmod-checks d (if (equal arch "x86_64") cc nil)))))
+               (n (cond ((not (equal arch "x86_64")) (t-hw-skip "live BF16 checks: not an x86-64 host"))
+                        ((pairp cc) (fx+ (live d cc "-O1" nil) (fx+ (live d cc "-O2" t) (live d cc "-Os" nil))))
+                        (t (t-skip "live BF16 checks: no C compiler"))))
+               (lc (if (equal arch "x86_64") cc nil))
+               (skips (fx+ (fx+ sk n) (fx+ (xmod-checks d lc) (bf16-proof d lc)))))
           (print (if (fx= skips 0) "als_v512_bf16_test: PASS" (cat "als_v512_bf16_test: PASSED-WITH-SKIPS (" (str skips) ")")))
-          0)))))
+          0))))))

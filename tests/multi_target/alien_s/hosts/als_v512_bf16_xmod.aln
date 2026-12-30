@@ -1,0 +1,40 @@
+;;; Pure-Alien import-link driver for als_v512_bf16_test.aln's xmod lane.
+;;; Repeats the old C `xm.c`: 32 bf16 one-bits in, `go` through its
+;;; register guard, and both output words must read back 2.0f. Built with
+;;; `build/alien --lib --lib-prefix h_`, linked with the importer and
+;;; exporter objects and the guard object, entered at `h_main` via
+;;; `-Wl,--defsym=main=h_main`. No C is compiled: `cc` only links.
+
+(extern-c x-go "guard_go" ((a c-ptr) (o c-ptr)) -> i64)
+
+(def- check ((label str) (ok bool) (detail str)) -> bool (!io)
+  (if ok
+    (progn (print (cat "[PASS] " label)) t)
+    (progn (print (cat "[FAIL] " label " :: " detail)) nil)))
+
+;; 32 bf16 one-bits (0x3f80, little-endian).
+(def- fill ((a int) (i i64)) -> bool (!io !ffi)
+  (if (= i 32)
+    t
+    (progn (ffi-write-u8 a (* i 2) 128) (ffi-write-u8 a (+ (* i 2) 1) 63) (fill a (+ i 1)))))
+
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let ((a (ffi-alloc-buf 64)) (o (ffi-alloc-buf 64)))
+    (fill a 0)
+    (ffi-memset o 0 64)
+    (let ((rc (x-go a o)))
+      (if (not (= rc 0))
+        (progn
+          (ffi-free-buf a 64)
+          (ffi-free-buf o 64)
+          (print (cat "[FAIL] go rc=" (str rc)))
+          1)
+        (let ((w0 (ffi-read-i32 o 0)) (w15 (ffi-read-i32 o 60)))
+          (ffi-free-buf a 64)
+          (ffi-free-buf o 64)
+          (if (and (check "go o[0]" (= w0 1073741824) (cat "got=" (str w0)))
+                   (check "go o[15]" (= w15 1073741824) (cat "got=" (str w15))))
+            (progn (print "XM_OK") 0)
+            1))))))
+
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

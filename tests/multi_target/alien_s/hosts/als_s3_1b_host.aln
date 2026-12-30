@@ -1,0 +1,209 @@
+;;; Pure-Alien live host for als_s3_1b_interop_test.aln's x86-64 and AArch64
+;;; lanes. It keeps the old C `checks()` values and order against the SUT's
+;;; i32/u32/void leaves, but it poisons the arguments harder than the C
+;;; driver did. Every i32 and u32 argument in `full` carries garbage in its
+;;; undefined upper half, on the stack and in registers alike, and the upper
+;;; half goes against bit 31: 0xdeadbeef when bit 31 is 0, 0x5eadbeef when
+;;; bit 31 is 1, so bit 63 always disagrees with bit 31. A negative i32
+;;; therefore reads as a huge positive value to a callee that skips its
+;;; shift-left/shift-right 32 normalization, while a nonnegative i32 reads
+;;; as negative, and a u32 reads far from its true value either way. One
+;;; fixed upper half couldn't promise that, because 0xdeadbeef alone leaves
+;;; a negative i32 looking negative, which is all that `sarv` and `lt_mix`
+;;; need to pass with their normalization removed. The trap probes below
+;;; keep their exact boundary values, since they test the bounds checks
+;;; themselves and `full` already covers the undefined halves. With no
+;;; arguments it runs every check; with argument 1..7 it performs one trap probe
+;;; (out-of-range narrow, call10 or idx access) and dies with SIGILL.
+;;; Built with `build/alien --lib --lib-prefix h_`, linked with the SUT
+;;; objects (and the register guards on the x86-64 lane), entered at
+;;; `h_main` via `-Wl,--defsym=main=h_main`. No C is compiled.
+
+(extern-c x-condset "guard_cond_set" ((p c-ptr) (v u64)) -> i64)
+(extern-c x-sgn "guard_sgn" ((x u64)) -> i64)
+(extern-c x-lit "guard_lit" () -> i64)
+(extern-c x-negi "guard_negi" ((x u64)) -> i64)
+(extern-c x-addu "guard_addu" ((a u64) (b u64)) -> i64)
+(extern-c x-wide "guard_wide" ((x u64) (y u64)) -> i64)
+(extern-c x-ltmix "guard_lt_mix" ((x u64) (y u64)) -> i64)
+(extern-c x-extneg "guard_ext_neg" ((x u64)) -> i64)
+(extern-c x-narrow "guard_narrow" ((x i64)) -> i64)
+(extern-c x-narrowu "guard_narrowu" ((x i64)) -> i64)
+(extern-c x-idx "guard_idx" ((s c-ptr) (n u64) (i u64)) -> i64)
+(extern-c x-sum10 "guard_sum10" ((a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (h u64) (i u64) (j u64)) -> i64)
+(extern-c x-call10 "guard_call10" ((x i64) (y i64)) -> i64)
+(extern-c x-mix12 "guard_mix12" ((a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (h u64) (i u64) (j u64) (k i64) (l u64)) -> i64)
+(extern-c x-call12 "guard_call12" ((x i64)) -> i64)
+(extern-c x-extaddu "guard_ext_addu" ((x u64)) -> i64)
+(extern-c x-extput "guard_ext_put" ((p c-ptr) (v u64)) -> i64)
+(extern-c x-fill "guard_fill" ((s c-ptr) (n u64) (v u64)) -> i64)
+(extern-c x-recat "guard_rec_at" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (x u64) (y u64) (r c-ptr) (i u64)) -> i64)
+(extern-c x-adda "guard_add_a" ((r c-ptr) (k i64)) -> i64)
+(extern-c x-callf "guard_callf" ((p f32) (x u64) (y u64)) -> i64)
+(extern-c x-calld "guard_calld" ((p f64) (x u64) (y u64)) -> i64)
+(extern-c x-mixf "guard_mixf" ((a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (h u64) (x u64) (p f32) (y u64) (k i64)) -> i64)
+(extern-c x-mixd "guard_mixd" ((a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (h u64) (x u64) (p f64) (q f32) (y u64) (k i64)) -> i64)
+(extern-c x-extfmix "guard_ext_fmix" ((r c-ptr) (p f32) (x u64) (y u64)) -> i64)
+(extern-c x-order "guard_order" ((r c-ptr)) -> i64)
+(extern-c x-vbuf "guard_vbuf" ((n u64)) -> i64)
+(extern-c x-setu32 "guard_set_u32" ((p c-ptr) (v u64)) -> i64)
+(extern-c x-shlv "guard_shlv" ((x i64) (n u64)) -> i64)
+(extern-c x-shrv "guard_shrv" ((x u64) (n u64)) -> i64)
+(extern-c x-sarv "guard_sarv" ((x u64) (n u64)) -> i64)
+(extern-c x-mul10 "guard_mul10" ((x u64)) -> i64)
+(extern-c x-mul6 "guard_mul6" ((x u64) (dummy u64)) -> i64)
+(extern-c x-mul12 "guard_mul12" ((x u64)) -> i64)
+(extern-c x-fbits "guard_fbits" ((x f32)) -> i64)
+(extern-c x-fbitsi "guard_fbitsi" ((x f32)) -> i64)
+(extern-c x-lane "guard_lane" ((x u64)) -> i64)
+(extern-c x-maskloop "guard_maskloop" ((n u64)) -> i64)
+(extern-c x-mulloop "guard_mulloop" ((n u64) (x u64)) -> i64)
+(extern-c x-negloop "guard_negloop" ((n u64)) -> i64)
+(extern-c x-nbuf "guard_nbuf" ((a u64) (b u64) (c u64) (d u64) (e u64) (f u64) (g u64) (h u64) (i u64) (j u64)) -> i64)
+(extern-c x-mk32 "guard_mk32" ((a u64) (b u64) (c i64) (d u64) (e u64) (f u64) (g u64) (h u64) (i u64) (j u64)) -> (c-struct "P32" (x i32) (y u32) (z i64) (w i64)))
+(extern-c x-shrb "guard_shrb" ((x i64) (n u64)) -> i64)
+(extern-c x-zeros "guard_zeros" ((x i64)) -> i64)
+;; The trap probes call these leaves directly. A bounds trap and a
+;; register-guard trap both lower to `ud2`, so a guarded probe could die
+;; in the guard after a body that should have trapped and still look like
+;; a bounds trap; with no guard in the path, SIGILL can only be the bounds
+;; check. The full lane reaches every guard, and its fault matrix proves
+;; the guards themselves.
+(extern-c t-narrow "narrow" ((x i64)) -> i64)
+(extern-c t-narrowu "narrowu" ((x i64)) -> i64)
+(extern-c t-idx "idx" ((s c-ptr) (n u64) (i u64)) -> i64)
+(extern-c t-call10 "call10" ((x i64) (y i64)) -> i64)
+
+(def- check ((label str) (ok bool) (detail str)) -> bool (!io)
+  (if ok
+    (progn (print (cat "[PASS] " label)) t)
+    (progn (print (cat "[FAIL] " label " :: " detail)) nil)))
+
+(def- ck ((label str) (got i64) (want i64)) -> bool (!io)
+  (check label (= got want) (cat "got=" (str got) " want=" (str want))))
+
+;; Constant float argument with the given bits: read back as f64 (an
+;; exact widening) and narrowed to f32 again by the extern call.
+(def- f32of ((fb int) (bits i64)) -> f64 !ffi
+  (ffi-write-i32 fb 0 bits)
+  (ffi-read-f32 fb 0))
+
+;; Every check of the old C driver, in its order; 0 only when all pass.
+(def- full ((u int) (b int) (r int) (o int) (fb int)) -> i64 (!io !ffi)
+  (if (and
+    (progn (x-condset u 6822318948537597949) (ck "cond_set(-3)" (ffi-read-i32 u 0) 0))
+    (progn (x-condset u 16045690981097406505) (ck "cond_set(41)" (ffi-read-i32 u 0) 42))
+    (progn (x-condset u 16045690983244890111) (check "cond_set(max)" (= (ffi-read-i32 u 0) -2147483648) "u != -2147483648"))
+    (ck "sgn(-7)" (x-sgn 6822318948537597945) -1)
+    (ck "sgn(0)" (x-sgn 16045690981097406464) 0)
+    (ck "sgn(9)" (x-sgn 16045690981097406473) 1)
+    (ck "lit" (x-lit) -1)
+    (ck "negi" (x-negi 6822318946390114304) -2147483648)
+    (ck "addu" (x-addu 6822318948537597951 16045690981097406466) 1)
+    (ck "wide" (x-wide 6822318948537597951 6822318948537597951) -1)
+    (ck "lt_mix(-1,0)" (x-ltmix 6822318948537597951 16045690981097406464) 1)
+    (ck "lt_mix(1,max)" (x-ltmix 16045690981097406465 6822318948537597951) 1)
+    (ck "wide-garbage" (x-wide 6822318948537597950 16045690981097406469) -8589934587)
+    (ck "sgn-garbage-neg" (x-sgn 6822318948537597950) -1)
+    (ck "sgn-garbage-pos" (x-sgn 16045690981097406466) 1)
+    (ck "addu-garbage" (x-addu 6822318948537597951 16045690981097406467) 2)
+    (ck "lt_mix-garbage" (x-ltmix 6822318948537597951 16045690981097406465) 1)
+    (ck "ext_neg-garbage" (x-extneg 6822318948537597943) 9)
+    (ck "narrow" (x-narrow -2147483648) -1)
+    (ck "narrowu" (x-narrowu 4294967295) 4294967295)
+    (ck "idx" (x-idx b 6 16045690981097406468) 250)
+    (ck "sum10" (x-sum10 16045690981097406465 16045690981097406466 16045690981097406467 16045690981097406468 16045690981097406469 16045690981097406470 16045690981097406471 16045690981097406472 6822318948537597948 6822318948242630656) 39999996009)
+    (ck "call10" (x-call10 -4 7) -3921)
+    (ck "mix12" (x-mix12 16045690981097406465 16045690981097406466 16045690981097406467 16045690981097406468 16045690981097406469 16045690981097406470 16045690981097406471 16045690981097406472 6822318948537597948 6822318948242630656 7 6822318948537597949) 40000695998)
+    (ck "call12" (x-call12 -4) 696088)
+    (ck "ext_neg" (x-extneg 16045690981097406469) -5)
+    (ck "ext_addu" (x-extaddu 16045690981097406467) 3)
+    (progn (x-extput u 16045690981097406541) (ck "ext_put" (ffi-read-i32 u 0) 77))
+    (progn (x-fill (ffi-ptr-add b 2) 3 16045690981097406471) (and (ck "fill-b1" (ffi-read-u8 b 1) 2) (ck "fill-b2" (ffi-read-u8 b 2) 7) (ck "fill-b4" (ffi-read-u8 b 4) 7) (ck "fill-b5" (ffi-read-u8 b 5) 9)))
+    (ck "rec_at" (x-recat 1 2 3 4 5 6 7 8 6822318948537597948 16045690981097406473 r 16045690981097406466) -28)
+    (ck "add_a" (x-adda r -5) 55)
+    (ck "rec-b0" (ffi-read-i32 r 4) 1)
+    (ck "callf" (x-callf (f32of fb 1077936128) 6822318948537597948 6822318948242630656) 40000696003)
+    (ck "calld" (x-calld 3.0 6822318948242630656 6822318948537597948) 3999999299963)
+    (ck "mixf" (x-mixf 16045690981097406465 16045690981097406466 16045690981097406467 16045690981097406468 16045690981097406469 16045690981097406470 16045690981097406471 16045690981097406472 6822318948537597948 (f32of fb 1077936128) 6822318948242630656 7) 40000696003)
+    (ck "mixd" (x-mixd 16045690981097406465 16045690981097406466 16045690981097406467 16045690981097406468 16045690981097406469 16045690981097406470 16045690981097406471 16045690981097406472 6822318948242630656 3.0 (f32of fb 1056964608) 6822318948537597948 -7) 3999999299963)
+    (ck "ext_fmix" (x-extfmix r (f32of fb 1073741824) 6822318948537597948 16045690981097406473) 696158)
+    (ck "rec-a" (ffi-read-i32 r 0) 9)
+    (progn (ffi-write-i32 r 0 0) (and (ck "order" (x-order r) 401032) (ck "order-a" (ffi-read-i32 r 0) 1234)))
+    (ck "vbuf" (x-vbuf 16045690981097406467) 0)
+    (progn (x-setu32 u 16045690981097406469) (ck "set_u32" (ffi-read-i32 u 0) 5))
+    (ck "set_u32-ret" (x-setu32 u 16045690981097406469) 0)
+    (progn (x-extput u 16045690981097406470) (ck "ext_put-ret" (ffi-read-i32 u 0) 6))
+    (ck "ext_put-retcode" (x-extput u 16045690981097406470) 0)
+    (ck "shlv33" (x-shlv 3 16045690981097406497) 25769803776)
+    (ck "shlv65" (x-shlv 3 16045690981097406529) 6)
+    (ck "shrv" (x-shrv 6822318946390114304 16045690981097406495) 1)
+    (ck "sarv2" (x-sarv 6822318948537597936 16045690981097406466) -4)
+    (ck "sarv63" (x-sarv 6822318948537597936 16045690981097406527) -1)
+    (ck "mul10max" (x-mul10 6822318948537597951) 2684354559)
+    (progn (ck "mul6max" (x-mul6 6822318948537597951 0) 3221225471))
+    (ck "mul12max" (x-mul12 6822318948537597951) 1610612735)
+    (ck "mul10-5" (x-mul10 16045690981097406469) 3)
+    (ck "mul6-garbage" (x-mul6 16045690981097406472 0) 6)
+    (ck "fbits-m2" (x-fbits (f32of fb 3221225472)) 3221225472)
+    (ck "fbits-1" (x-fbits (f32of fb 1065353216)) 1065353216)
+    (ck "fbitsi-m2" (x-fbitsi (f32of fb 3221225472)) -1073741824)
+    (ck "lane-neg" (x-lane 6822318948537597947) -5)
+    (ck "lane-max" (x-lane 16045690983244890111) 2147483647)
+    (ck "lane-garbage" (x-lane 6822318948537597946) -6)
+    (ck "maskloop63" (x-maskloop 16045690981097406527) 32)
+    (ck "maskloop-garbage" (x-maskloop 16045690981097406591) 32)
+    (ck "maskloop0" (x-maskloop 16045690981097406464) 0)
+    (ck "mulloop63" (x-mulloop 16045690981097406527 6822318948242630656) 3607772516)
+    (ck "mulloop64" (x-mulloop 16045690981097406528 6822318948242630656) 4000000000)
+    (ck "negloop63" (x-negloop 16045690981097406527) -1953)
+    (ck "nbuf" (x-nbuf 16045690981097406465 16045690981097406466 16045690981097406467 16045690981097406468 16045690981097406469 16045690981097406470 16045690981097406471 16045690981097406472 6822318948242630656 6822318948537597949) 40000000007)
+    (progn (x-mk32 o 6822318948537597951 6822318948242630656 -7 16045690981097406465 16045690981097406466 16045690981097406467 16045690981097406468 16045690981097406469 6822318948537597943 6822318948537597852) (and (ck "mk32-x" (ffi-read-i32 o 0) -9) (ck "mk32-y" (ffi-read-i32 o 4) -294967296) (ck "mk32-z" (ffi-read-i64 o 8) -7) (ck "mk32-w" (ffi-read-i64 o 16) -86)))
+    (ck "shrb" (x-shrb -1 16045690981097406524) 15)
+    (ck "zeros0" (x-zeros 0) 64)
+    (ck "zeros1" (x-zeros 1) 63)
+    (ck "zeros-1" (x-zeros -1) 0)
+  ) (progn (print "S3_1B_OK") 0) 1))
+
+;; One trap probe by number.
+(def- probe ((n i64) (b int)) -> i64 (!io !ffi)
+  (cond
+    ((= n 1) (t-narrow 2147483648))
+    ((= n 2) (t-narrow -2147483649))
+    ((= n 3) (t-narrowu -1))
+    ((= n 4) (t-narrowu 4294967296))
+    ((= n 5) (t-call10 0 -1))
+    ((= n 6) (t-idx b 4 4))
+    ((= n 7) (t-idx b 0 0))
+    (t (progn (print (cat "[FAIL] bad probe " (str n))) 99)))
+  (print "SURVIVED")
+  0)
+
+;; Decimal value of the digit string `s`.
+(def- parse-dec ((s str) (i i64) (acc i64)) -> i64
+  (if (>= i (len s)) acc (parse-dec s (+ i 1) (+ (* acc 10) (- (at s i) 48)))))
+
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let ((u (ffi-alloc-buf 4)) (b (ffi-alloc-buf 8)) (r (ffi-alloc-buf 20)) (o (ffi-alloc-buf 24)) (fb (ffi-alloc-buf 4)))
+    (ffi-write-u8 b 0 1)
+    (ffi-write-u8 b 1 2)
+    (ffi-write-u8 b 2 3)
+    (ffi-write-u8 b 3 4)
+    (ffi-write-u8 b 4 250)
+    (ffi-write-u8 b 5 9)
+    (ffi-write-i32 r 0 60)
+    (ffi-write-i32 r 4 1)
+    (ffi-write-i32 r 8 2)
+    (ffi-write-i32 r 12 3)
+    (ffi-write-i32 r 16 4)
+    (let ((rc (if (< argc 2)
+                (full u b r o fb)
+                (probe (parse-dec (or (ffi-read-cstr (ffi-read-ptr argv 8) 16) "") 0 0) b))))
+      (ffi-free-buf u 4)
+      (ffi-free-buf b 8)
+      (ffi-free-buf r 20)
+      (ffi-free-buf o 24)
+      (ffi-free-buf fb 4)
+      rc)))
+
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

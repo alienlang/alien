@@ -1,0 +1,64 @@
+;;; Pure-Alien Apple-ABI live host for als_s3_1b_interop_test.aln's Mach-O
+;;; lane. The shim embeds the bound `__text` blob (extracted from the
+;;; aarch64-apple-ios objects by the suite's own byte-level code) in .text
+;;; and names one global symbol at each leaf offset, so this host runs the
+;;; same 10 packed-stack-argument checks the old C `ap.c` ran -- eight
+;;; integer registers whose undefined upper halves go against bit 31
+;;; (0xdeadbeef when bit 31 is 0, 0x5eadbeef for callf and calld's -4),
+;;; d0/s1 around the 4-byte-packed stack words, and the direct cone calls --
+;;; through the callee-saved register guards. Mismatches return 1..10 like the C
+;;; driver; success prints APPLE_OK. Built with `build/alien --lib
+;;; --lib-prefix h_` for aarch64-linux (plus an x86-64 --verify-ir proof
+;;; build), linked static, run under qemu-aarch64. No C is compiled.
+
+(extern-c x-sum10 "guard_apple_sum10" ((a u64) (b u64) (c u64) (d u64) (e u64) (g u64) (h u64) (i u64) (p f64) (q f64) (r f32) (s u64) (u i64) (v u64)) -> i64)
+(extern-c x-mix12 "guard_apple_mix12" ((a u64) (b u64) (c u64) (d u64) (e u64) (g u64) (h u64) (i u64) (p f64) (q f64) (r f32) (s u64) (u i64) (v u64)) -> i64)
+(extern-c x-mixf "guard_apple_mixf" ((a u64) (b u64) (c u64) (d u64) (e u64) (g u64) (h u64) (i u64) (p f64) (q f64) (r f32) (s u64) (u i64) (v u64)) -> i64)
+(extern-c x-mixd "guard_apple_mixd" ((a u64) (b u64) (c u64) (d u64) (e u64) (g u64) (h u64) (i u64) (p f64) (q f32) (s u64) (u i64) (v u64)) -> i64)
+(extern-c x-call10 "guard_apple_call10" ((a i64) (b i64)) -> i64)
+(extern-c x-call12 "guard_apple_call12" ((a i64)) -> i64)
+(extern-c x-callf "guard_apple_callf" ((p f32) (a u64) (b u64)) -> i64)
+(extern-c x-calld "guard_apple_calld" ((p f64) (a u64) (b u64)) -> i64)
+(extern-c x-order "guard_apple_order" ((r c-ptr)) -> i64)
+(extern-c x-vbuf "guard_apple_vbuf" ((a u64)) -> i64)
+
+;; f64 with the given low 32 bits (an f32 bit pattern in d0's low word).
+(def- f64low ((fb int) (bits i64)) -> f64 !ffi
+  (ffi-write-i32 fb 0 bits)
+  (ffi-write-i32 fb 4 0)
+  (ffi-read-f64 fb 0))
+
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let* ((fb (ffi-alloc-buf 8))
+           (r (ffi-alloc-buf 20)))
+      (ffi-memset r 0 20)
+      (ffi-write-i32 fb 0 0)
+      (let ((fb0 (ffi-read-f32 fb 0)))
+        (ffi-write-i32 fb 0 1056964608)
+        (let ((fbh (ffi-read-f32 fb 0)))
+          (ffi-write-i32 fb 0 1077936128)
+          (let* ((fb3 (ffi-read-f32 fb 0))
+                 (rc
+                   (cond
+                     ((not (= (x-sum10 16045690981097406465 16045690981097406466 16045690981097406467 16045690981097406468 16045690981097406469 16045690981097406470 16045690981097406471 16045690981097406472
+                                   0.0 0.0 fb0 17179869188294967292 0 16045690981097406464) 39999996009)) 1)
+                     ((not (= (x-mix12 16045690981097406465 16045690981097406466 16045690981097406467 16045690981097406468 16045690981097406469 16045690981097406470 16045690981097406471 16045690981097406472
+                                   0.0 0.0 fb0 17179869188294967292 7 6822318948537597949) 40000695998)) 2)
+                     ((not (= (x-call10 -4 7) -3921)) 3)
+                     ((not (= (x-call12 -4) 696088)) 4)
+                     ((not (= (x-mixf 16045690981097406465 16045690981097406466 16045690981097406467 16045690981097406468 16045690981097406469 16045690981097406470 16045690981097406471 16045690981097406472
+                                   (f64low fb 1077936128) 0.0 fb0 17179869188294967292 7 16045690981097406563) 40000696003)) 5)
+                     ((not (= (x-mixd 16045690981097406465 16045690981097406466 16045690981097406467 16045690981097406468 16045690981097406469 16045690981097406470 16045690981097406471 16045690981097406472
+                                   3.0 fbh 18446744060529682432 -7 16045690981097406563) 3999999299963)) 6)
+                     ((not (= (x-callf
+                                 fb3 6822318948537597948 6822318948242630656) 40000696003)) 7)
+                     ((not (= (x-calld
+                                 3.0 6822318948242630656 6822318948537597948) 3999999299963)) 8)
+                     ((not (and (= (x-order r) 401032)
+                                (= (ffi-read-i32 r 0) 1234))) 9)
+                     ((not (= (x-vbuf 16045690981097406467) 0)) 10)
+                     (t 0))))
+            (ffi-free-buf fb 8)
+            (ffi-free-buf r 20)
+            (if (= rc 0) (progn (print "APPLE_OK") 0) rc))))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

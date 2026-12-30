@@ -1,0 +1,298 @@
+;;; tests/multi_target/alien_s/als_test_helpers.aln -- Shared helpers for the Typed Alien-S suites in this
+;;; directory: the exact emitted-header check, the AArch64 compiler fallback with a real link probe, and
+;;; cached register-guard objects. The header logic lives only here, so a hole in it cannot hide in one
+;;; copy while the other suites keep passing.
+
+(module als_test_helpers
+  (import ml.cabi_callee_guard :as cg)
+  (import ml.cabi_harness :as ch)
+  (import sh :as sh)
+  (import str :as s)
+  (export sub1 normalize-header header-self-check header-compiler-self-check header-preprocessed-diagnostic cc-flags a64-cc-command guards-obj)
+
+  ;; `src` with its first `old` replaced by `new`. A missing `old`, or a
+  ;; replacement that changes nothing, stops the test, so a mutant or a
+  ;; planted fault can never be a no-op.
+  (def sub1 ((src str) (old str) (new str)) -> str
+    (let ((i (string-find src old 0)))
+      (cond
+        ((fx< i 0) (error (cat "[FAIL] mutant text not found: " old)))
+        ((equal old new) (error (cat "[FAIL] mutant replaces text with itself: " old)))
+        (t (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src)))))))
+
+  ;; ---- Emitted headers ----
+
+  ;; Why bytes `i..n)` are not header bytes, or "" when every byte is printable ASCII, a tab, or a
+  ;; newline, with no backslash. Those are the bytes a C preprocessor could rewrite before comments
+  ;; mean anything: a backslash can splice lines (GCC splices backslash-space too), and a carriage
+  ;; return, another control byte, or a non-ASCII byte can hide a directive from a text check.
+  (def- hdr-byte-reason ((x str) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      ""
+      (let ((b (byte x i)))
+        (cond
+          ((fx= b 92) "a backslash")
+          ((or (fx= b 9) (fx= b 10) (and (fx>= b 32) (fx< b 127))) (hdr-byte-reason x (fx+ i 1) n))
+          (t "a carriage-return, control, or non-ASCII byte")))))
+
+  ;; End of the quoted literal that opens at `i`, or -1 when it does not close on the same line. A raw
+  ;; newline cannot occur inside a C string or character literal.
+  (def- hdr-quote-end ((x str) (i i64) (n i64)) -> i64
+    (let* ((j (if (fx< (fx+ i 1) n) (bytes-find-byte x (fx+ i 1) (byte x i)) -1))
+           (nl (bytes-find-byte x i 10)))
+      (if (or (fx< j 0) (and (fx>= nl 0) (fx< nl j))) -1 (fx+ j 1))))
+
+  ;; Why the comments and quoted literals from `i` on are malformed, or "". The scan moves left to
+  ;; right and jumps over each comment or literal it finds, so a quote inside a comment and a comment
+  ;; opener inside a literal stay inert, as they do for the compiler.
+  (def- hdr-scan-reason ((x str) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      ""
+      (let ((b (byte x i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39))
+           (let ((j (hdr-quote-end x i n)))
+             (if (fx< j 0) "an unterminated quoted literal" (hdr-scan-reason x j n))))
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte x (fx+ i 1)) 42))
+           (let ((j (if (fx< (fx+ i 2) n) (string-find x "*/" (fx+ i 2)) -1)))
+             (if (fx< j 0) "an unterminated block comment" (hdr-scan-reason x (fx+ j 2) n))))
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte x (fx+ i 1)) 47))
+           (let ((j (bytes-find-byte x i 10)))
+             (hdr-scan-reason x (if (fx< j 0) n j) n)))
+          (t (hdr-scan-reason x (fx+ i 1) n))))))
+
+  ;; Why `x` cannot be normalized safely, or "" when it can. A `??` trigraph counts here too, even
+  ;; inside a comment or a literal, because translation phase 1 rewrites it before either exists.
+  (def- hdr-reject-reason ((x str)) -> str
+    (let ((b (hdr-byte-reason x 0 (len x))))
+      (cond
+        ((not (equal b "")) b)
+        ((fx>= (string-find x "??" 0) 0) "a trigraph")
+        (t (hdr-scan-reason x 0 (len x))))))
+
+  ;; `x` with only its comments removed, where each comment becomes one single space. That is what
+  ;; translation phase 3 does, so a block comment that spans lines joins the lines around it -- a
+  ;; `#define` whose value ends with such a comment really does swallow the declaration after it, and
+  ;; keeping the comment's newlines would hide that. A line comment ends before its newline, so that
+  ;; newline stays. Quoted literals copy through verbatim. The caller has already rejected malformed
+  ;; comments and literals, so every search here finds its end.
+  (def- hdr-strip-loop ((x str) (i i64) (n i64) (run i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (string-join (reverse (if (fx< run n) (cons (sub x run n) acc) acc)) "")
+      (let ((b (byte x i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39)) (hdr-strip-loop x (hdr-quote-end x i n) n run acc))
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte x (fx+ i 1)) 42))
+           (let ((j (fx+ (string-find x "*/" (fx+ i 2)) 2)))
+             (hdr-strip-loop x j n j (cons " " (cons (sub x run i) acc)))))
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte x (fx+ i 1)) 47))
+           (let ((j (bytes-find-byte x i 10)))
+             (if (fx< j 0)
+               (hdr-strip-loop x n n n (cons " " (cons (sub x run i) acc)))
+               (hdr-strip-loop x j n j (cons " " (cons (sub x run i) acc))))))
+          (t (hdr-strip-loop x (fx+ i 1) n run acc))))))
+
+  ;; `xs` with `f` applied to every element.
+  (def- map-str ((f (fn (str) str)) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons (funcall f (car xs)) (map-str f (cdr xs)))))
+
+  ;; First index at or after `i` that is not a space or a tab.
+  (def- hdr-skip-ws ((x str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte x i) 32) (fx= (byte x i) 9))) (hdr-skip-ws x (fx+ i 1) n) i))
+
+  ;; End of the token at `i`: whitespace inside a quoted literal belongs to the literal, so folding
+  ;; spaces can never change what it says.
+  (def- hdr-token-end ((x str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte x i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9)) i)
+          ((or (fx= b 34) (fx= b 39)) (hdr-token-end x (hdr-quote-end x i n) n))
+          (t (hdr-token-end x (fx+ i 1) n))))))
+
+  ;; Tokens of `x` from `i` on, joined by single spaces.
+  (def- hdr-norm-loop ((x str) (i i64) (n i64) (acc (list str))) -> str
+    (let ((p (hdr-skip-ws x i n)))
+      (if (fx>= p n)
+        (string-join (reverse acc) " ")
+        (let ((e (hdr-token-end x p n))) (hdr-norm-loop x e n (cons (sub x p e) acc))))))
+
+  ;; One header line with every whitespace run outside quotes folded to one space.
+  (def- norm-line ((ln str)) -> str (hdr-norm-loop ln 0 (len ln) nil))
+
+  ;; `xs` without its empty lines.
+  (def- drop-blank ((xs (list str))) -> (list str)
+    (cond ((null xs) nil)
+          ((equal (car xs) "") (drop-blank (cdr xs)))
+          (t (cons (car xs) (drop-blank (cdr xs))))))
+
+  ;; The whole header with only its comments gone. Every preprocessor directive stays, because a
+  ;; `#pragma pack` or a redirecting `#define` changes the layout the declarations describe. Bytes
+  ;; that could hide a directive inside what looks like a comment fail before any stripping.
+  (def normalize-header ((x str)) -> str
+    (let ((why (hdr-reject-reason x)))
+      (if (not (equal why ""))
+        (error (cat "[FAIL] header has " why))
+        (string-join (drop-blank (map-str norm-line (s/split-lines (hdr-strip-loop x 0 (len x) 0 nil)))) "\n"))))
+
+  ;; The normalizer's own checks, run by every suite that trusts it with a header. The joined-directive case is
+  ;; the one that matters most: a block comment between a `#define` value and the next line must join
+  ;; them into one directive, so the text can't match a header that declares the struct. A harmless
+  ;; comment on lines of its own must stay harmless.
+  (def header-self-check () -> bool
+    (let ((want "#define rec_OFF_b 4\nstruct rec;"))
+      (progn
+        (hdr-self-eq "a harmless multi-line comment stays green"
+          (normalize-header "#define rec_OFF_b 4\n/* benign\n comment */\nstruct rec;\n") want)
+        (hdr-self-eq "a multi-line comment after a #define value joins the next line into the directive"
+          (normalize-header "#define rec_OFF_b 4 /*\n*/ struct rec;\n") "#define rec_OFF_b 4 struct rec;")
+        (hdr-self-ne "that joined directive does not match the expected header"
+          (normalize-header "#define rec_OFF_b 4 /*\n*/ struct rec;\n") want)
+        (hdr-self-eq "a line comment keeps the newline that ends it"
+          (normalize-header "#define rec_OFF_b 4 // note\nstruct rec;\n") want)
+        (hdr-self-eq "a comment opener inside a literal is not a comment"
+          (normalize-header "extern \"/* C */\" {\n}\n") "extern \"/* C */\" {\n}")
+        (hdr-self-eq "a quote inside a comment is not a literal"
+          (normalize-header "/* \" */ struct rec;\n") "struct rec;")
+        (hdr-self-rejects "an unterminated block comment" "struct rec; /* open\n")
+        (hdr-self-rejects "an unterminated quoted literal" "extern \"C {\n")
+        (hdr-self-rejects "a backslash" "#define a 1 \\\nstruct rec;\n")
+        (hdr-self-rejects "a trigraph" "struct rec; ??)\n")
+        (hdr-self-rejects "a carriage return" "struct rec;\r\n")
+        (hdr-self-rejects "a control byte" (cat "struct rec;" (bytes-byte 7) "\n"))
+        (hdr-self-rejects "a non-ASCII byte" (cat "struct rec;" (bytes-byte 200) "\n"))
+        t)))
+
+  ;; Fail unless `got` is `want`.
+  (def- hdr-self-eq ((what str) (got str) (want str)) -> bool
+    (if (equal got want) t (error (cat "[FAIL] header normalizer: " what "\ngot:\n" got "\nwant:\n" want))))
+
+  ;; Fail when `got` is `want`, which it must not be.
+  (def- hdr-self-ne ((what str) (got str) (want str)) -> bool
+    (if (equal got want) (error (cat "[FAIL] header normalizer: " what ", but both are:\n" got)) t))
+
+  ;; Fail unless the normalizer refuses `x`.
+  (def- hdr-self-rejects ((what str) (x str)) -> bool
+    (if (equal (hdr-reject-reason x) "") (error (cat "[FAIL] header normalizer accepts " what)) t))
+
+  ;; `xs` without the compiler's own predefined `#define` lines, which name macros in the reserved
+  ;; underscore namespace. The header's defines stay, and the exact-text check has already refused a
+  ;; header that defines anything else.
+  (def- drop-predefined ((xs (list str))) -> (list str)
+    (cond ((null xs) nil)
+          ((s/starts-with (car xs) "#define _") (drop-predefined (cdr xs)))
+          (t (cons (car xs) (drop-predefined (cdr xs))))))
+
+  ;; One compiler's preprocessed view of `h`, normalized, or a diagnostic when the compiler refuses
+  ;; it. Returns (ok . text). Empty `<stdint.h>` and `<stddef.h>` stubs keep the system headers out:
+  ;; preprocessing needs no types, and the comparison is about the emitted header, not the C library.
+  (def- hdr-preprocess ((cc (list str)) (h str) (stubs str)) -> (pair bool str) !exec
+    (let* ((r (sys-exec (append cc (list "-E" "-P" "-dD" "-std=c99" "-nostdinc" "-I" stubs "-x" "c" h)) ""))
+           (out (at r 1)))
+      (if (fx= (at r 0) 0)
+        (cons t (normalize-header (string-join (drop-predefined (s/split-lines out)) "\n")))
+        (cons nil (cat h " does not preprocess (rc=" (str (at r 0)) "):\n" (cat out (at r 2)))))))
+
+  ;; "" when the compiler in `cc` reads header `h` exactly as it reads the expected text `want`, or
+  ;; what differs. The suites also compile each header as C99 under `-Werror` and compare its whole
+  ;; normalized text, but only the compiler can confirm the reading of its own directives: if a
+  ;; comment ever swallowed a declaration into a `#define`, the two preprocessed views diverge even
+  ;; if a text check missed it. `want` is a valid header, so it can go through the same compiler with
+  ;; the same predefined macros, and no conditional has to be evaluated here. Suites emit the same
+  ;; header at several targets and optimization levels into the same path, so a stamp holding the
+  ;; compiler argv, the exact header bytes, and the expected text lets identical bytes skip two
+  ;; compiler starts; any change to any of the three runs the check again.
+  (def header-preprocessed-diagnostic ((cc (list str)) (h str) (want str)) -> str (!fs !exec)
+    (let* ((stubs (cat h ".stubs")) (expected (cat h ".expected")) (stamp (cat h ".preprocessed-ok"))
+           (key (cat (string-join cc "\n") "\n" (bytes-byte 0) (read-file h) (bytes-byte 0) want)))
+      (if (and (sh/file-p stamp) (equal (read-file stamp) key))
+        ""
+        (progn
+          (sh/mkdir-p stubs)
+          (write-file (cat stubs "/stdint.h") "")
+          (write-file (cat stubs "/stddef.h") "")
+          (write-file expected (cat want "\n"))
+          (let ((got (hdr-preprocess cc h stubs)) (exp (hdr-preprocess cc expected stubs)))
+            (cond
+              ((not (car got)) (cdr got))
+              ((not (car exp)) (cdr exp))
+              ((equal (cdr got) (cdr exp)) (progn (write-file stamp key) ""))
+              (t (cat "the compiler reads the header differently from the expected text\npreprocessed:\n" (cdr got)
+                   "\nexpected, preprocessed:\n" (cdr exp)))))))))
+
+  ;; The compiler half of the normalizer's checks, in scratch directory `d`: the joined-directive
+  ;; header must diverge under the real preprocessor too, and the benign one must agree. This keeps
+  ;; the pure check and the compiler check honest about the same case.
+  (def header-compiler-self-check ((cc (list str)) (d str)) -> bool (!fs !exec)
+    (let* ((want "#define rec_OFF_b 4\nstruct rec;")
+           (bad (cat d "/header-self-bad.txt"))
+           (good (cat d "/header-self-good.txt")))
+      (write-file bad "#define rec_OFF_b 4 /*\n*/ struct rec;\n")
+      (write-file good "#define rec_OFF_b 4\n/* benign\n comment */\nstruct rec;\n")
+      (if (equal (header-preprocessed-diagnostic cc bad want) "")
+        (error "[FAIL] the compiler check accepts a #define that swallows the next declaration")
+        (let ((why (header-preprocessed-diagnostic cc good want)))
+          (if (equal why "") t (error (cat "[FAIL] the compiler check refuses a harmless multi-line comment: " why)))))))
+
+  ;; ---- Compilers and register guards ----
+
+  ;; `cc` with -Wno-unused-command-line-argument appended, or nil when no
+  ;; compiler was found (the suites read nil as their skip). Every suite
+  ;; resolves each C compiler it uses through here -- the host compiler, the
+  ;; clang header probe, and the AArch64 compiler below -- so every compiler
+  ;; call carries the flag: header parses and preprocessing, guard and shim
+  ;; assemblies, link probes, and hosted and freestanding links alike. A
+  ;; configured compiler that brings a linker flag along therefore can't warn
+  ;; on an assembly. GCC and Clang both accept the flag. Linkers the suites
+  ;; invoke directly (ld.lld, wasm-ld, the Mach-O linker) aren't compiler
+  ;; calls and don't get it.
+  ;;
+  ;; Hosted links are the other half of this convention, and they stay
+  ;; explicit at each site: every link of a Pure-Alien host against the host
+  ;; libc carries "-pthread", the ordinary run and each guard-fault run
+  ;; alike, because glibc older than 2.34 keeps libpthread separate and the
+  ;; hosts need pthread_getspecific. Freestanding links don't carry it,
+  ;; because there's no libc to take it from: the -nostdlib -static AArch64
+  ;; runners get stubs or an entry shim instead, and the -nostdlib shared
+  ;; library and the Wasm and Mach-O links have no host runtime at all.
+  (def cc-flags ((cc (list str))) -> (list str)
+    (if (pairp cc) (append cc (list "-Wno-unused-command-line-argument")) cc))
+
+  ;; True when `cc` can assemble and static-link a freestanding AArch64 program, which is all the
+  ;; suites ask of it. The probe reads its assembly from standard input and links to /dev/null, so
+  ;; tool resolution still finishes before any temp directory exists.
+  (def- a64-links-p ((cc (list str))) -> bool !exec
+    (fx= (at (sys-exec (append cc (list "-nostdlib" "-static" "-x" "assembler" "-" "-o" "/dev/null"))
+               ".globl _start\n_start:\n ret\n") 0) 0))
+
+  ;; The first of `ccs` that really links AArch64, or nil.
+  (def- a64-first-linking ((ccs (list (list str)))) -> (list str) !exec
+    (cond ((null ccs) nil)
+          ((a64-links-p (car ccs)) (car ccs))
+          (t (a64-first-linking (cdr ccs)))))
+
+  ;; AArch64 C compiler: the `AARCH64_CC` override, else `aarch64-linux-gnu-gcc`, else clang with
+  ;; `--target=aarch64-linux-gnu` when a link probe proves that clang can finish the job. Clang alone
+  ;; is not enough, because without an AArch64 linker it drives the host linker and the link dies on
+  ;; an unrecognised emulation mode; `-fuse-ld=lld` goes first when `ld.lld` is present. A host where
+  ;; no candidate links gets nil, and the suites skip the AArch64 lanes cleanly.
+  (def a64-cc-command () -> (list str) (!fs-ro !exec !try)
+    (let ((gcc (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc"))))
+      (if (pairp gcc)
+        (cc-flags gcc)
+        (let ((clang (ch/compiler-command "" (list "clang"))))
+          (if (not (pairp clang))
+            nil
+            (let ((plain (cc-flags (cons (car clang) (cons "--target=aarch64-linux-gnu" (cdr clang))))))
+              (a64-first-linking
+                (if (stringp (sh/which "ld.lld"))
+                  (list (append plain (list "-fuse-ld=lld")) plain)
+                  (list plain)))))))))
+
+  ;; Assemble `guards` into `obj` once, cached by path. The assembly depends only on the guard names
+  ;; and the target, so every suite names a path per combination and rebuilds nothing per
+  ;; optimization level or per probe.
+  (def guards-obj ((cc (list str)) (tgt str) (guards (list (pair str str))) (obj str)) -> bool (!io !fs !exec !try)
+    (if (sh/file-p obj) t (cg/build-guards cc tgt guards obj)))
+)

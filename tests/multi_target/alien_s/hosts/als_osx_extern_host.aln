@@ -1,0 +1,43 @@
+;;; Pure-Alien live driver for als_osx_extern_test.aln. Calls the SUT's
+;;; `aos_run`/`aos_do`/`aos_fsum` through their callee-saved register
+;;; guards and repeats the old `run-multi.c` checks bit for bit: three
+;;; `aos_run` results (876/1192/1508), the tagged-handle `aos_do` with its
+;;; `last_a`/`g` state, and `aos_fsum(1.5, 2.5) == 4.0`. The `objc_msgSend`
+;;; and `c_add_f64` callees live in als_osx_extern_peer.als. Built with
+;;; `build/alien --lib --lib-prefix h_`, linked with the SUT object, the
+;;; peer object and the guard objects, entered at `h_main` via
+;;; `-Wl,--defsym=main=h_main`. No C is compiled: `cc` only links.
+
+(extern-c x-init "guard_alien_lib_init" () -> i32)
+(extern-c x-run "guard_aos_run" ((obj u64) (sel u64) (a i64) (b i64)) -> i64)
+(extern-c x-do "guard_aos_do" ((obj u64) (sel u64) (a i64)) -> void)
+(extern-c x-fsum "guard_aos_fsum" ((a f64) (b f64)) -> f64)
+(extern-c x-g "guard_get_g" () -> i64)
+(extern-c x-lasta "guard_get_last_a" () -> i64)
+
+(def- check ((label str) (ok bool) (detail str)) -> bool (!io)
+  (if ok
+    (progn (print (cat "[PASS] " label)) t)
+    (progn (print (cat "[FAIL] " label " :: " detail)) nil)))
+
+(def- check-run ((want i64) (i i64)) -> bool (!io !ffi)
+  (let ((got (x-run 10 20 30 256)))
+    (check (cat "aos_run[" (str i) "]") (= got want) (cat "got=" (str got) " want=" (str want)))))
+
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let ((rc (x-init)))
+    (cond
+      ((not (= rc 0))
+       (progn (print (cat "[FAIL] alien_lib_init rc=" (str rc))) 1))
+      ((not (and (check-run 876 0) (check-run 1192 1) (check-run 1508 2))) 1)
+      (t
+       (progn
+         (x-do 12994706380813168658 20 7)
+         (let ((la (x-lasta)) (g (x-g)) (fs (x-fsum 1.5 2.5)))
+           (if (not (and (check "tagged c-ptr handle via aos_do" (= la -5452037692896382958) (cat "last_a=" (str la)))
+                         (check "accumulated g" (= g 955) (cat "g=" (str g)))
+                         (check "aos_fsum" (f64= fs 4.0) "fsum != 4.0")))
+             1
+             (progn (print "OSX_EXTERN_OK") 0))))))))
+
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

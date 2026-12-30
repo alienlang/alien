@@ -1,0 +1,38 @@
+;;; Pure-Alien live host for als_leaf_visibility_test.aln's dso lane. Opens
+;;; the freshly linked `libv.so` (argv[1]) and repeats the old `host.c`
+;;; checks without C: `dlsym` finds `pub_add` (called through the pointer
+;;; for 4+5==17 through the guarded trampoline in
+;;; als_leaf_visibility_call.als, and through the link for the same value), while
+;;; `hid_sub`, `plain` and `triple` stay invisible. `pub_add` itself runs
+;;; through its callee-saved register guard. Built with `build/alien --lib
+;;; --lib-prefix h_`, linked with `libv.so` and `-ldl`, entered at `h_main`
+;;; via `-Wl,--defsym=main=h_main`. No C is compiled: `cc` only links.
+
+(extern-c x-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c x-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c x-pubadd "guard_pub_add" ((a i64) (b i64)) -> i64)
+(extern-c x-call "guard_call_dlsym" ((f c-ptr) (a i64) (b i64)) -> i64)
+
+(def- check ((label str) (ok bool) (detail str)) -> bool (!io)
+  (if ok
+    (progn (print (cat "[PASS] " label)) t)
+    (progn (print (cat "[FAIL] " label " :: " detail)) nil)))
+
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  ;; Without an argument (the register-guard fault runs) the default
+  ;; handle finds the same linked library, so every guard still runs.
+  (let ((h (if (< argc 2) 0 (x-dlopen (ffi-read-cstr (ffi-read-ptr argv 8) 4096) 2))))
+    (if (and (>= argc 2) (= h 0))
+      (progn (print "[FAIL] dlopen failed") 2)
+      (let ((f (x-dlsym h "pub_add")))
+        (if (= f 0)
+          (progn (print "[FAIL] dlsym(pub_add) failed") 3)
+          (let ((r (x-call f 4 5)))
+            (if (not (and (check "dlsym pub_add(4, 5)" (= r 17) (cat "got=" (str r)))
+                          (check "linked pub_add(1, 1)" (= (x-pubadd 1 1) 4) "keep mismatch")
+                          (check "hid_sub hidden" (= (x-dlsym h "hid_sub") 0) "visible")
+                          (check "plain hidden" (= (x-dlsym h "plain") 0) "visible")
+                          (check "triple local" (= (x-dlsym h "triple") 0) "visible")))
+              4
+              (progn (print "LEAFVIS_DSO_OK") 0))))))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

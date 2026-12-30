@@ -5,6 +5,9 @@
 ;;; (QEMU), x86-64 and Wasm32 (Node) over shared inputs, and each result lane is compared with a scalar integer
 ;;; reference computed here, at -O1, -O2 and -Os with --verify-ir. Win64 is compiled and verified only.
 
+(import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :as cg)
+(import als_test_helpers :as th)
 (import sh :as sh)
 (import str :as s)
 
@@ -15,9 +18,26 @@
 (def- ml-pack ((p0 i64) (p1 i64) (p2 i64) (p3 i64)) -> i64
   (+ p0 (+ (* 10 p1) (+ (* 100 p2) (* 1000 p3)))))
 
+;; True only under --no-skip, ALIEN_NO_SKIP=1, or ALIEN_STRICT_TESTS=1 (plain CI=true/CI=1 stays a skip):
+;; a missing required tool must fail instead of printing [SKIP]. Hardware
+;; the host does not have (an architecture or a CPU feature) stays a skip.
+(def- t-strict-p () -> bool (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv))))
+    (let ((v (sh/getenv "ALIEN_NO_SKIP"))) (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))
+    (let ((v (sh/getenv "ALIEN_STRICT_TESTS"))) (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))))
+
 ;; Path of tool `nm`, or `nm` itself when it is not installed.
 (def- ml-tool ((nm str)) -> str (!io !exec !fs)
   (let ((p (sh/which nm))) (if (stringp p) p nm)))
+
+;; Compile the committed Pure-Alien host once per target (the aarch64
+;; object is a --verify-ir proof build only); cached by output path.
+(def- ml-host ((tgt str) (obj str)) -> str (!fs !io !exec !try)
+  (if (sh/file-p obj) obj
+    (progn
+      (ml-run (list "build/alien" "--lib" "--lib-prefix" "h_" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                     "-O2" "--target" tgt "--file" "tests/multi_target/alien_s/hosts/als_v128_ml_ops_host.aln" "--out-obj" obj))
+      obj)))
 
 ;; Run one command, finding a bare program name on `PATH`, and keep its diagnostic on failure.
 (def- ml-run ((args (list str))) -> str (!io !exec !fs)
@@ -378,23 +398,35 @@
                         "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify") opts)))
 
 ;; Link `obj` with an entry shim holding the inputs, run it, and return the output bytes.
-(def- ml-native ((d str) (obj str) (arch str) (words (list i64)) (n i64) (nops i64) (runner (list str))) -> str (!fs !io !exec)
-  (let* ((shim (cat d "/entry.s")) (o (cat d "/entry.o")) (exe (cat obj ".exe")) (bin (cat obj ".bin"))
-         (size (str (* (+ nops 5) (* 16 n)))) (cs (str n)))
+;; `cc` is the compiler the caller resolved for this architecture, and the link is
+;; freestanding (-nostdlib -static), so it needs no libc or sysroot.
+(def- ml-native ((d str) (obj str) (arch str) (words (list i64)) (n i64) (nops i64) (runner (list str)) (cc (list str))) -> str (!fs !io !exec !try)
+  (let* ((shim (cat d "/entry.s"))
+         (o (cat d "/entry.o"))
+         (exe (cat obj ".exe"))
+         (bin (cat obj ".bin"))
+         (size (str (* (+ nops 5) (* 16 n))))
+         (cs (str n)))
     (write-file shim (cat ".text\n.globl _start\n_start:\n"
       (if (equal arch "aarch64")
-        (cat "adrp x0,inp\nadd x0,x0,:lo12:inp\nmov x1,x0\nadrp x2,out\nadd x2,x2,:lo12:out\nmov x3,#" cs "\nbl nv_run\n"
+        (cat "adrp x0,inp\nadd x0,x0,:lo12:inp\nmov x1,x0\nadrp x2,out\nadd x2,x2,:lo12:out\nmov x3,#" cs "\nbl guard_nv_run\n"
              "mov x0,#1\nadrp x1,out\nadd x1,x1,:lo12:out\nldr x2,=" size "\nmov x8,#64\nsvc #0\nmov x0,#0\nmov x8,#93\nsvc #0\n")
-        (cat "andq $-16,%rsp\nleaq inp(%rip),%rdi\nmovq %rdi,%rsi\nleaq out(%rip),%rdx\nmovq $" cs ",%rcx\ncall nv_run\n"
+        (cat "andq $-16,%rsp\nleaq inp(%rip),%rdi\nmovq %rdi,%rsi\nleaq out(%rip),%rdx\nmovq $" cs ",%rcx\ncall guard_nv_run\n"
              "movl $1,%edi\nleaq out(%rip),%rsi\nmovl $" size ",%edx\nmovl $1,%eax\nsyscall\nxorl %edi,%edi\nmovl $60,%eax\nsyscall\n"))
       ".data\n.balign 16\ninp:\n.long " (ml-csv words nil) "\n.bss\n.balign 16\nout: .skip " size "\n"))
-    ;; With clang+ld.lld: assemble and static-link. Without them, x86-64 falls back to gcc -nostdlib
-    ;; (AArch64 execution still needs clang, ld.lld and qemu, checked by the caller).
-    (if (stringp (sh/which "clang"))
-      (progn (ml-run (list "clang" (cat "--target=" arch "-linux-gnu") "-c" shim "-o" o))
-             (ml-run (list "ld.lld" "-static" o obj "-o" exe)))
-      (progn (ml-run (list "gcc" "-c" shim "-o" o))
-             (ml-run (list "gcc" "-nostdlib" o obj "-o" exe))))
+    ;; The resolved compiler assembles the shim and the register guard and
+    ;; static-links both with the object. The guard is cached per
+    ;; architecture; only the object changes with the optimization level.
+    (let ((guards (cg/plain-guards (list "nv_run"))) (gobj (cat d "/" arch "-nv-guards.o")))
+      (ml-run (append cc (list "-c" shim "-o" o)))
+      (if (not (th/guards-obj cc (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux") guards gobj))
+        (error (cat arch ": register guards do not assemble")))
+      (ml-run (append cc (list "-nostdlib" "-static" o gobj obj "-o" exe)))
+      (if (s/contains obj "-O2")
+        (let ((missed (cg/check-guard-faults cc (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux") guards
+                        (list "-nostdlib" "-static" o obj) runner d)))
+          (if (not (equal missed "")) (error (cat arch " register guard: " missed)) nil))
+        nil))
     (ml-run (list "/bin/sh" "-c" (cat (string-join (append runner (list exe)) " ") " > " bin)))
     (read-file bin)))
 
@@ -409,9 +441,6 @@
       "fs.writeFileSync(process.argv[3],new Uint8Array(x.memory.buffer,o," size "));"))
     (ml-run (list "node" js mod bin))
     (read-file bin)))
-
-
-
 
 ;;; ---- Once-only index and out-of-range trap regressions ----
 
@@ -429,27 +458,40 @@
   (return 0))
 ")
 
-;; Landmine module: `body` must trap at runtime (M2). `winp` is `(ptr f32 mut)` so the pointer store form applies.
+;; Landmine module: `body` must trap at runtime. `winp` is `(ptr f32 mut)` so the pointer store form
+;; applies. The status byte past the output region records how far the probe got -- 1 when it entered
+;; the body, 2 when the body finished -- because a bounds trap and a register-guard trap both lower
+;; to `ud2`. Only a SIGILL that leaves the byte at 1 is the bounds trap; a guard that traps after a
+;; body that should have trapped leaves it at 2, so it can never pass as one.
 (def- ml-trap-src ((body str)) -> str
-  (cat "(def nv_run ((inp (ptr u8)) (winp (ptr f32 mut)) (out (ptr u8 mut)) (n i64)) -> i64\n" body "\n  (return 0))\n"))
+  (cat "(def nv_run ((inp (ptr u8)) (winp (ptr f32 mut)) (out (ptr u8 mut)) (n i64)) -> i64\n  (put-u8! out 5120 1)\n" body
+       "\n  (put-u8! out 5120 2)\n  (return 0))\n"))
 
-;; C driver for trap modules: `inp` is 4096 zero bytes, `out` is 5120 bytes prefilled with 170. A SIGILL
-;; handler (the `trap bounds` lowering is `ud2`) longjmps out and the driver prints "TRAPPED"; a clean
-;; return prints "RETURNED". Either way it then dumps `inp` and `out`, so the host can assert that a
-;; trapping store wrote zero bytes. A SIGSEGV (or any other fault) kills the driver: no marker, and the
-;; exit status is the negative signal number, which the checks below reject explicitly.
-(def- ml-driver-src () -> str
-  "#include <signal.h>\n#include <setjmp.h>\n#include <stdio.h>\n#include <string.h>\nlong nv_run(void*,void*,void*,long);\nstatic sigjmp_buf jb;\nstatic void h(int s){siglongjmp(jb,1);}\nstatic unsigned char inp[4096];\nstatic unsigned char out[5120];\nint main(void){signal(SIGILL,h);memset(out,170,sizeof out);memset(inp,0,sizeof inp);if(sigsetjmp(jb,1)){fputs(\"TRAPPED\\n\",stdout);}else{nv_run(inp,inp,out,64);fputs(\"RETURNED\\n\",stdout);}fwrite(inp,1,sizeof inp,stdout);fwrite(out,1,sizeof out,stdout);return 0;}\n")
+;; Pure-Alien driver for trap modules, replacing the old C `driver.c`: the
+;; host maps a 9232-byte MAP_SHARED scratch file (4096 zero input bytes,
+;; 5120 output bytes prefilled with 170 by the host itself, then the
+;; probe's status byte), calls the probe's `nv_run` through its register
+;; guard, and either dies with SIGILL (the `trap bounds` lowering is
+;; `ud2`) or prints RETURNED. A SIGSEGV (or any other fault) kills the
+;; driver with a different negative status and no marker, which the checks
+;; below reject explicitly, as they reject a guard trap after the body.
 
-;; Compile, link with the C driver and run a small module; return (code, stdout).
-(def- ml-shim-run ((d str) (nick str) (src str)) -> any (!fs !io !exec)
-  (let* ((f (cat d "/" nick ".als")) (o (cat d "/" nick ".o")) (drv (cat d "/driver.c")) (exe (cat o ".exe")))
+;; Fill string of `n` copies of byte `b`, in linear time.
+(def- ml-fill-str ((n i64) (b i64)) -> str (s/repeat (bytes-byte b) n))
+
+;; Compile probe `src`, link it with the host driver and its guard, and run
+;; it against a fresh scratch file; return (code, scratch bytes, output).
+(def- ml-shim-run ((d str) (nick str) (src str) (cc (list str)) (host-o str)) -> any (!fs !io !exec !try)
+  (let* ((f (cat d "/" nick ".als")) (o (cat d "/" nick ".o")) (exe (cat o ".exe")) (sc (cat o ".scratch"))
+         (gobj (cat d "/nv-guards.o")))
     (write-file f src)
     (ml-run (list "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "--file" f "--out-obj" o "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify"))
-    (write-file drv (ml-driver-src))
-    (ml-run (list (if (stringp (sh/which "clang")) "clang" "gcc") drv o "-o" exe))
-    (let* ((r (sys-exec (list exe) "")) (code (car r)))
-      (cons code (cadr r)))))
+    (write-file sc (ml-fill-str 9232 0))
+    (if (not (th/guards-obj cc "x86-64-linux" (cg/plain-guards (list "nv_run")) gobj))
+      (error (cat nick ": register guards do not assemble")))
+    (ml-run (append cc (list "-Wl,--defsym=main=h_main" gobj host-o o "-pthread" "-o" exe)))
+    (let ((r (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; exec \"$@\"" "sh" exe sc) "")))
+      (vec (at r 0) (read-file sc) (cat (at r 1) (at r 2))))))
 
 ;; True when the `n` bytes of `b` from `off` are all `want`.
 (def- ml-all-byte ((b str) (off i64) (n i64) (want i64) (i i64)) -> bool
@@ -457,32 +499,34 @@
         ((= (char-code-at b (+ off i)) want) (ml-all-byte b off n want (+ i 1)))
         (t nil)))
 
-;; Require an exact `trap bounds` (SIGILL): the driver must exit 0 with a "TRAPPED" marker. A SIGSEGV
-;; (exit -11, no marker) or any other outcome fails with the observed code in the message.
-(def- ml-expect-trap ((d str) (nick str) (body str) (what str) (zero-p bool)) -> any (!fs !io !exec)
-  (let* ((r (ml-shim-run d nick (ml-trap-src body))) (code (car r)) (b (cdr r)))
-    (if (and (= code 0) (s/starts-with b "TRAPPED"))
-      (if (or (not zero-p) (and (ml-all-byte b 8 4096 0 0) (ml-all-byte b (+ 8 4096) 5120 170 0)))
-        (print (cat "[PASS] " what " traps (SIGILL), zero bytes written"))
-        (error (cat what ": trap wrote bytes (inp zero=" (str (ml-all-byte b 8 4096 0 0)) ", out=170=" (str (ml-all-byte b (+ 8 4096) 5120 170 0)) ")")))
-      (error (cat what ": expected SIGILL trap, got exit " (str code) " output " (str (len b)) " bytes")))))
+;; Require an exact `trap bounds`: SIGILL while the status byte still says the body never finished.
+;; A SIGSEGV (exit -11), a register guard that traps after a body that should have trapped (status
+;; 2), a probe that never ran (status 0), or any other outcome fails with what was observed.
+(def- ml-expect-trap ((d str) (nick str) (body str) (what str) (zero-p bool) (cc (list str)) (host-o str)) -> any (!fs !io !exec !try)
+  (let* ((r (ml-shim-run d nick (ml-trap-src body) cc host-o)) (code (at r 0)) (sc (at r 1)) (out (at r 2))
+         (status (char-code-at sc 9216)))
+    (if (and (= code -4) (= status 1) (not (s/contains out "RETURNED")))
+      (if (or (not zero-p) (and (ml-all-byte sc 0 4096 0 0) (ml-all-byte sc 4096 5120 170 0)))
+        (print (cat "[PASS] " what " traps in the bounds check (SIGILL, body unfinished), zero bytes written"))
+        (error (cat what ": trap wrote bytes (inp zero=" (str (ml-all-byte sc 0 4096 0 0)) ", out=170=" (str (ml-all-byte sc 4096 5120 170 0)) ")")))
+      (error (cat what ": expected a bounds trap, got exit " (str code) " status " (str status) " output " (s/trim out))))))
 
 ;; Require a clean return ("RETURNED", exit 0) from an in-bounds control.
-(def- ml-expect-ok ((d str) (nick str) (body str) (what str)) -> any (!fs !io !exec)
-  (let* ((r (ml-shim-run d nick (ml-trap-src body))) (code (car r)) (b (cdr r)))
-    (if (and (= code 0) (s/starts-with b "RETURNED"))
+(def- ml-expect-ok ((d str) (nick str) (body str) (what str) (cc (list str)) (host-o str)) -> any (!fs !io !exec !try)
+  (let* ((r (ml-shim-run d nick (ml-trap-src body) cc host-o)) (code (at r 0)) (sc (at r 1)) (out (at r 2)))
+    (if (and (= code 0) (= (char-code-at sc 9216) 2) (s/contains out "RETURNED"))
       (print (cat "[PASS] " what " completes"))
-      (error (cat what ": expected clean return, got exit " (str code))))))
+      (error (cat what ": expected clean return, got exit " (str code) " status " (str (char-code-at sc 9216)) " output " (s/trim out))))))
 
-;; Once-only: three side-effecting index expressions bump the counter exactly three times. The driver dumps
-;; "RETURNED\n" (9 bytes) then `inp` (4096 bytes), so `out` starts at offset 4105.
-(def- ml-once-p ((d str) (v (vec i64))) -> any (!fs !io !exec)
-  (let* ((r (ml-shim-run d "once" (ml-once-src)))
-         (b (cdr r))
-         (cnt (ml-out b 4105 4 0))
-         (lo (ml-out b (+ 4105 16) 8 0)))
-    (if (= cnt 2863311533) (print "[PASS] once-only index expressions evaluated exactly once (3 loads, counter 3)")
-      (error (cat "once-only: counter is " (str cnt) ", want 3")))))
+;; Once-only: three side-effecting index expressions bump the counter exactly three times. The
+;; counter sits at the start of the output region, past the 4096 input bytes of the scratch file.
+(def- ml-once-p ((d str) (cc (list str)) (host-o str)) -> any (!fs !io !exec !try)
+  (let* ((r (ml-shim-run d "once" (ml-once-src) cc host-o))
+         (code (at r 0)) (sc (at r 1))
+         (cnt (ml-out sc 4096 4 0)))
+    (if (and (= code 0) (= cnt 2863311533))
+      (print "[PASS] once-only index expressions evaluated exactly once (3 loads, counter 3)")
+      (error (cat "once-only: exit " (str code) " counter is " (str cnt) ", want 2863311533")))))
 
 ;; Traps: every case must die on the exact `trap bounds` SIGILL (never SIGSEGV, never a clean return),
 ;; and the whole-range guard runs before any store or load destination write (see `xa-s3-store64-rt` and
@@ -491,28 +535,27 @@
 ;; shift-by-2 before the check would wrap them to byte offset 0); on `(ptr u8)` the indices 2^63-1 down
 ;; to 2^63-8 (no upper bound would walk off the mapping). In-bounds controls with the same shapes must
 ;; return cleanly, proving the harness distinguishes a trap from a working access.
-(def- ml-traps-p ((d str)) -> any (!fs !io !exec)
+(def- ml-traps-p ((d str) (cc (list str)) (host-o str)) -> any (!fs !io !exec !try)
   (progn
-    (ml-expect-trap d "trap-su8" "(local-buf b 32) (put-v128-store64-lane! b -4 (v128-splat-u8 0))" "store64 -4 on (slice u8 mut)" t)
-    (ml-expect-trap d "trap-pu8n" "(put-v128-store64-lane! out -4 (v128-splat-u8 0))" "store64 -4 on (ptr u8 mut)" t)
-    (ml-expect-trap d "trap-pu8m" "(put-v128-store64-lane! out 9223372036854775807 (v128-splat-u8 0))" "store64 2^63-1 on (ptr u8 mut)" t)
-    (ml-expect-trap d "trap-pf32" "(put-v128-store64-lane! winp 2305843009213693951 (v128-splat-u8 0))" "store64 huge (ptr f32 mut) index" t)
-    (ml-expect-trap d "trap-sf32" "(let ((s (slice f32) (slice-from-addr (ptr-addr winp) 16))) (put-v128! out 0 (load-v128-zero-64 s -1)))" "load64 -1 on (slice f32)" nil)
-    (ml-expect-trap d "ld-pf32-a" "(put-v128! out 0 (load-v128-zero-64 winp 4611686018427387904))" "load64 2^62 on (ptr f32)" nil)
-    (ml-expect-trap d "ld-pf32-b" "(put-v128! out 0 (load-v128-zero-64 winp 4611686018427387905))" "load64 2^62+1 on (ptr f32)" nil)
-    (ml-expect-trap d "ld-pf32-c" "(put-v128! out 0 (load-v128-zero-64 winp -4611686018427387904))" "load64 -2^62 on (ptr f32)" nil)
-    (ml-expect-trap d "ld-pf32-d" "(put-v128! out 0 (load-v128-zero-64 winp -9223372036854775808))" "load64 -2^63 on (ptr f32)" nil)
-    (ml-expect-trap d "ld-pf32-e" "(put-v128! out 0 (load-v128-zero-64 winp -9223372036854775807))" "load64 -2^63+1 on (ptr f32)" nil)
-    (ml-expect-trap d "ld-pu8-a" "(put-v128! out 0 (load-v128-zero-64 inp 9223372036854775807))" "load64 2^63-1 on (ptr u8)" nil)
-    (ml-expect-trap d "ld-pu8-b" "(put-v128! out 0 (load-v128-zero-64 inp 9223372036854775806))" "load64 2^63-2 on (ptr u8)" nil)
-    (ml-expect-trap d "ld-pu8-c" "(put-v128! out 0 (load-v128-zero-64 inp 9223372036854775800))" "load64 2^63-8 on (ptr u8)" nil)
-    (ml-expect-trap d "ld-pu8-d" "(put-v128! out 0 (load-v128-zero-64 inp 1152921504606846975))" "load64 2^60-1 on (ptr u8)" nil)
-    (ml-expect-ok d "ok-su8" "(local-buf b 32) (put-v128-store64-lane! b 0 (v128-splat-u8 0))" "store64 0 on (slice u8 mut)")
-    (ml-expect-ok d "ok-sf32" "(let ((s (slice f32) (slice-from-addr (ptr-addr winp) 16))) (put-v128! out 0 (load-v128-zero-64 s 0)))" "load64 0 on (slice f32)")
-    (ml-expect-ok d "ok-pf32" "(put-v128-store64-lane! winp 0 (v128-splat-u8 0))" "store64 0 on (ptr f32 mut)")
-    (ml-expect-ok d "ok-lf32" "(put-v128! out 0 (load-v128-zero-64 winp 0))" "load64 0 on (ptr f32)")
-    (ml-expect-ok d "ok-lu8" "(put-v128! out 0 (load-v128-zero-64 inp 0))" "load64 0 on (ptr u8)")))
-
+    (ml-expect-trap d "trap-su8" "(local-buf b 32) (put-v128-store64-lane! b -4 (v128-splat-u8 0))" "store64 -4 on (slice u8 mut)" t cc host-o)
+    (ml-expect-trap d "trap-pu8n" "(put-v128-store64-lane! out -4 (v128-splat-u8 0))" "store64 -4 on (ptr u8 mut)" t cc host-o)
+    (ml-expect-trap d "trap-pu8m" "(put-v128-store64-lane! out 9223372036854775807 (v128-splat-u8 0))" "store64 2^63-1 on (ptr u8 mut)" t cc host-o)
+    (ml-expect-trap d "trap-pf32" "(put-v128-store64-lane! winp 2305843009213693951 (v128-splat-u8 0))" "store64 huge (ptr f32 mut) index" t cc host-o)
+    (ml-expect-trap d "trap-sf32" "(let ((s (slice f32) (slice-from-addr (ptr-addr winp) 16))) (put-v128! out 0 (load-v128-zero-64 s -1)))" "load64 -1 on (slice f32)" nil cc host-o)
+    (ml-expect-trap d "ld-pf32-a" "(put-v128! out 0 (load-v128-zero-64 winp 4611686018427387904))" "load64 2^62 on (ptr f32)" nil cc host-o)
+    (ml-expect-trap d "ld-pf32-b" "(put-v128! out 0 (load-v128-zero-64 winp 4611686018427387905))" "load64 2^62+1 on (ptr f32)" nil cc host-o)
+    (ml-expect-trap d "ld-pf32-c" "(put-v128! out 0 (load-v128-zero-64 winp -4611686018427387904))" "load64 -2^62 on (ptr f32)" nil cc host-o)
+    (ml-expect-trap d "ld-pf32-d" "(put-v128! out 0 (load-v128-zero-64 winp -9223372036854775808))" "load64 -2^63 on (ptr f32)" nil cc host-o)
+    (ml-expect-trap d "ld-pf32-e" "(put-v128! out 0 (load-v128-zero-64 winp -9223372036854775807))" "load64 -2^63+1 on (ptr f32)" nil cc host-o)
+    (ml-expect-trap d "ld-pu8-a" "(put-v128! out 0 (load-v128-zero-64 inp 9223372036854775807))" "load64 2^63-1 on (ptr u8)" nil cc host-o)
+    (ml-expect-trap d "ld-pu8-b" "(put-v128! out 0 (load-v128-zero-64 inp 9223372036854775806))" "load64 2^63-2 on (ptr u8)" nil cc host-o)
+    (ml-expect-trap d "ld-pu8-c" "(put-v128! out 0 (load-v128-zero-64 inp 9223372036854775800))" "load64 2^63-8 on (ptr u8)" nil cc host-o)
+    (ml-expect-trap d "ld-pu8-d" "(put-v128! out 0 (load-v128-zero-64 inp 1152921504606846975))" "load64 2^60-1 on (ptr u8)" nil cc host-o)
+    (ml-expect-ok d "ok-su8" "(local-buf b 32) (put-v128-store64-lane! b 0 (v128-splat-u8 0))" "store64 0 on (slice u8 mut)" cc host-o)
+    (ml-expect-ok d "ok-sf32" "(let ((s (slice f32) (slice-from-addr (ptr-addr winp) 16))) (put-v128! out 0 (load-v128-zero-64 s 0)))" "load64 0 on (slice f32)" cc host-o)
+    (ml-expect-ok d "ok-pf32" "(put-v128-store64-lane! winp 0 (v128-splat-u8 0))" "store64 0 on (ptr f32 mut)" cc host-o)
+    (ml-expect-ok d "ok-lf32" "(put-v128! out 0 (load-v128-zero-64 winp 0))" "load64 0 on (ptr f32)" cc host-o)
+    (ml-expect-ok d "ok-lu8" "(put-v128! out 0 (load-v128-zero-64 inp 0))" "load64 0 on (ptr u8)" cc host-o)))
 
 ;; Count disassembly lines containing `needle`.
 (def- ml-count-needle ((lines (list str)) (needle str) (acc i64)) -> i64
@@ -520,9 +563,9 @@
     (ml-count-needle (cdr lines) needle (if (s/contains (car lines) needle) (+ acc 1) acc))))
 
 ;; M1: the pairwise extadd ops must reach Wasm32 as exactly one SIMD opcode each (126 and 124), not the
-;; portable multi-instruction expansion. Skipped when wasm-objdump is unavailable.
-(def- ml-wasm-extadd-p ((d str)) -> any (!io !exec !fs)
-  (if (ml-skip-p "Wasm32 extadd opcode check" '("wasm-ld" "wasm-objdump")) nil
+;; portable multi-instruction expansion. The opcode names are the ones llvm-objdump prints.
+(def- ml-wasm-extadd-p ((d str)) -> i64 (!io !exec !fs)
+  (if (ml-skip-p "Wasm32 extadd opcode check" '("wasm-ld" "llvm-objdump")) 1
     (let* ((f (cat d "/extadd.als")) (o (cat d "/extadd.o")) (mod (cat d "/extadd.wasm")))
       (write-file f "(def nv_run ((inp (ptr u8)) (winp (ptr f32)) (out (ptr u8 mut)) (n i64)) -> i64
   (let ((a v128 (load-v128 inp 0)))
@@ -532,24 +575,31 @@
 ")
       (ml-run (list "build/alien" "--alien-s" "--target" "wasm32-none" "--allow-fp-simd" "--file" f "--out-obj" o "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify"))
       (ml-run (list "wasm-ld" "--no-entry" "--export=nv_run" o "-o" mod))
-      (let* ((dis (ml-run (list "wasm-objdump" "-d" mod))) (lines (s/split-lines dis))
+      (let* ((dis (ml-run (list "llvm-objdump" "-d" mod))) (lines (s/split-lines dis))
              (cw (ml-count-needle lines "i32x4.extadd_pairwise_i16x8" 0))
              (ch (ml-count-needle lines "i16x8.extadd_pairwise_i8x16" 0)))
         (if (and (= cw 1) (= ch 1))
-          (print "[PASS] Wasm32 pairwise extadd emits exactly one opcode each (126/124)")
+          (progn (print "[PASS] Wasm32 pairwise extadd emits exactly one opcode each (126/124)") 0)
           (error (cat "Wasm32 extadd opcode counts: i32x4=" (str cw) " i16x8=" (str ch) ", want 1/1")))))))
 
 ;; Print a skip and count it when one of `tools` is missing.
 (def- ml-skip-p ((what str) (tools (list str))) -> bool (!io !exec !fs)
   (cond ((null tools) nil)
         ((stringp (sh/which (car tools))) (ml-skip-p what (cdr tools)))
+        ((t-strict-p) (error (cat "[FAIL] " what ": " (car tools) " not found (strict no-skip mode)")))
         (t (progn (print (cat "[SKIP] " what ": " (car tools) " not found")) t))))
 
 ;; Run all operations on every target at one optimization level, returning the number of skipped targets.
-(def- ml-profile ((d str) (opt str) (n i64) (v (vec i64)) (words (list i64))) -> i64 (!fs !io !exec)
-  (let* ((ops (ml-common-ops)) (k (len ops)) (full (append ops (ml-relaxed-ops))) (fk (len full)) (src (cat d "/common.als"))
-         (rsrc (cat d "/relaxed.als")) (wsrc (cat d "/wasm.als"))
-         (x (cat d "/x64" opt ".o")) (w (cat d "/wasm" opt ".o")))
+(def- ml-profile ((d str) (opt str) (n i64) (v (vec i64)) (words (list i64)) (cc (list str)) (xcc (list str)) (x86 bool)) -> i64 (!fs !io !exec !try)
+  (let* ((ops (ml-common-ops))
+         (k (len ops))
+         (full (append ops (ml-relaxed-ops)))
+         (fk (len full))
+         (src (cat d "/common.als"))
+         (rsrc (cat d "/relaxed.als"))
+         (wsrc (cat d "/wasm.als"))
+         (x (cat d "/x64" opt ".o"))
+         (w (cat d "/wasm" opt ".o")))
     (write-file src (ml-source ops nil t))
     (write-file wsrc (ml-source ops nil nil))
     (write-file rsrc (ml-source full t nil))
@@ -564,14 +614,22 @@
     (print (cat "[PASS] Wasm32 " opt " --verify-ir"))
     (ml-compile "wasm32-none" (list opt "--wasm-relaxed-simd") rsrc (cat d "/wasm-rd" opt ".o"))
     (print (cat "[PASS] Wasm32 --wasm-relaxed-simd " opt " --verify-ir"))
-    (+ (if (and (not (stringp (sh/which "clang"))) (not (stringp (sh/which "gcc"))))
-           (progn (print "[SKIP] x86-64 execution: no clang or gcc") 1)
-         (progn (ml-check (cat "x86-64 " opt) ops v (ml-native d x "x86_64" words n k nil) n 2) 0))
-       (if (ml-skip-p "AArch64 execution" '("clang" "ld.lld" "qemu-aarch64")) 1
-         (progn (ml-check (cat "AArch64 " opt) ops v (ml-native d (cat d "/a64" opt ".o") "aarch64" words n k (list (ml-tool "qemu-aarch64") "-cpu" "cortex-a53")) n 2) 0))
-       (if (ml-skip-p "Wasm32 execution" '("wasm-ld" "node")) 1
-         (progn (ml-check (cat "Wasm32 " opt) ops v (ml-wasm d w words n k nil) n 0)
-                (ml-check (cat "Wasm32 relaxed " opt) full v (ml-wasm d (cat d "/wasm-rd" opt ".o") words n fk '("--wasm-feature" "relaxed-simd")) n 0) 0)))))
+    (+
+      (cond
+        ((not x86)
+         (progn (print "[SKIP] x86-64 execution: not an x86-64 host") 1))
+        ((null cc)
+         (if (t-strict-p)
+           (error "[FAIL] x86-64 execution: no C compiler (strict no-skip mode)")
+           (progn (print "[SKIP] x86-64 execution: no C compiler") 1)))
+        (t
+         (progn (ml-check (cat "x86-64 " opt) ops v (ml-native d x "x86_64" words n k nil cc) n 2) 0)))
+      (if (or (null xcc) (ml-skip-p "AArch64 execution" '("qemu-aarch64")))
+          (if (null xcc) (if (t-strict-p) (error "[FAIL] AArch64 execution: no AArch64 compiler that links (strict no-skip mode)") (progn (print "[SKIP] AArch64 execution: no AArch64 compiler that links") 1)) 1)
+        (progn (ml-check (cat "AArch64 " opt) ops v (ml-native d (cat d "/a64" opt ".o") "aarch64" words n k (list (ml-tool "qemu-aarch64") "-cpu" "cortex-a53") xcc) n 2) 0))
+      (if (ml-skip-p "Wasm32 execution" '("wasm-ld" "node")) 1
+        (progn (ml-check (cat "Wasm32 " opt) ops v (ml-wasm d w words n k nil) n 0)
+               (ml-check (cat "Wasm32 relaxed " opt) full v (ml-wasm d (cat d "/wasm-rd" opt ".o") words n fk '("--wasm-feature" "relaxed-simd")) n 0) 0)))))
 
 ;; The relaxed alias must not compile without its feature flag.
 (def- ml-rejects ((d str)) -> any (!io !exec !fs)
@@ -603,14 +661,71 @@
 
 ;;; ---- Main ----
 
-;; 64 cases of 64 bytes: random, edge and boundary patterns, including NaN, infinity and the rounding edges.
-(def- ml-suite ((d str)) -> i64 (!fs !io !exec)
-  (let* ((n 64) (sd (ml-next 123456789)) (words (ml-words 0 n sd (ml-edges) nil)) (v (ml-fill words 0 (vec-make (len words) 0))))
-    (ml-rejects d)
-    (ml-once-p d v)
-    (ml-traps-p d)
-    (ml-wasm-extadd-p d)
-    (+ (ml-profile d "-O1" n v words) (ml-profile d "-O2" n v words) (ml-profile d "-Os" n v words))))
+;; Planted fault in generated code: the probe adds two splats and stores
+;; the vector, so every lane must read 42. Changing one addend in the leaf
+;; itself must change the stored lanes to 43, which the value check below
+;; rejects, and the reverted leaf must store 42 again. An out-of-bounds
+;; probe would only repeat a trap case that already runs above.
+;; True when the four i32 lanes the probe stored all read `want`.
+(def- ml-lanes-p ((sc str) (want i64) (i i64)) -> bool
+  (or (= i 4) (and (= (ml-out sc (+ 4096 (* i 4)) 4 0) want) (ml-lanes-p sc want (+ i 1)))))
 
-(let ((skips (sh/with-temp-dir "als-ml-ops" ml-suite)))
-  (if (= skips 0) (print "[PASSED] v128 ML-mobile completion slice") (print "[PASSED-WITH-SKIPS] v128 ML-mobile completion slice")))
+(def- ml-value-proof ((d str) (cc (list str)) (host-o str)) -> any (!fs !io !exec !try)
+  (let* ((src (ml-trap-src "(put-v128! out 0 (v128-i32x4-add (v128-splat-i32 40) (v128-splat-i32 2)))"))
+         (fr (ml-shim-run d "fault-value" (th/sub1 src "(v128-splat-i32 2)" "(v128-splat-i32 3)") cc host-o))
+         (rr (ml-shim-run d "revert-value" src cc host-o)))
+    (if (and (= (at fr 0) 0) (ml-lanes-p (at fr 1) 43 0))
+      (print "[PASS] planted fault in the vector add changes every stored lane, so the value check rejects it")
+      (error (cat "planted fault did not change the stored lanes: exit " (str (at fr 0)) " lane0=" (str (ml-out (at fr 1) 4096 4 0)))))
+    (if (and (= (at rr 0) 0) (ml-lanes-p (at rr 1) 42 0))
+      (print "[PASS] reverted vector add stores 42 in every lane")
+      (error (cat "reverted vector add is wrong: exit " (str (at rr 0)) " lane0=" (str (ml-out (at rr 1) 4096 4 0)))))))
+
+;; Prove the nv_run register guard sees every callee-saved loss on one live
+;; module; every other probe links the same cached guard object. The caller
+;; only reaches this with an x86-64 host and a C compiler, and counts the
+;; skip itself when either is missing.
+(def- ml-guard-proof ((d str) (cc (list str)) (host-o str)) -> bool (!fs !io !exec !try)
+  (let* ((src (ml-trap-src "(put-v128! out 0 (load-v128-zero-64 inp 0))"))
+         (r (ml-shim-run d "guard-proof" src cc host-o))
+         (missed (cg/check-guard-faults cc "x86-64-linux" (cg/plain-guards (list "nv_run"))
+                   (list "-Wl,--defsym=main=h_main" host-o (cat d "/guard-proof.o") "-pthread") nil d)))
+    (if (and (= (at r 0) 0) (= (char-code-at (at r 1) 9216) 2) (equal missed ""))
+      (progn (print "[PASS] register guard proof: nv_run reached, every callee-saved loss traps") t)
+      (error (cat "register guard proof failed: exit " (str (at r 0)) " " missed)))))
+
+;; 64 cases of 64 bytes: random, edge and boundary patterns, including NaN, infinity and the rounding edges.
+(def- ml-suite ((d str) (cc0 (list str)) (xcc (list str))) -> i64 (!fs !io !exec !try)
+  (let* ((n 64)
+         (sd (ml-next 123456789))
+         (words (ml-words 0 n sd (ml-edges) nil))
+         (v (ml-fill words 0 (vec-make (len words) 0)))
+         (hostm (s/rstrip-nl (car (cdr (sys-exec (list "uname" "-m") "")))))
+         (cc (if (s/contains hostm "x86_64") cc0 nil))
+         (host-o (if (null cc) nil (ml-host "x86-64-linux" (cat d "/trap-host.o"))))
+         (_a64 (ml-host "aarch64-linux" (cat d "/trap-host-a64.o"))))
+    (ml-rejects d)
+    (let ((probes
+            (cond
+              ((not (s/contains hostm "x86_64"))
+               (progn (print "[SKIP] trap and once-only probes: not an x86-64 host") 1))
+              ((null cc)
+               (if (t-strict-p)
+                 (error "[FAIL] trap and once-only probes: C compiler required in strict no-skip mode")
+                 (progn (print "[SKIP] trap and once-only probes: C compiler not found") 1)))
+              (t
+               (progn
+                 (ml-guard-proof d cc host-o)
+                 (ml-once-p d cc host-o)
+                 (ml-traps-p d cc host-o)
+                 (ml-value-proof d cc host-o)
+                 0)))))
+      (+ probes (ml-wasm-extadd-p d)
+         (+ (ml-profile d "-O1" n v words cc xcc (s/contains hostm "x86_64")) (ml-profile d "-O2" n v words cc xcc (s/contains hostm "x86_64")) (ml-profile d "-Os" n v words cc xcc (s/contains hostm "x86_64")))))))
+
+;; Entry point, so --no-skip reaches the suite instead of the runner.
+(def xa-cli-main () -> i64 (!fs !io !exec !try)
+  (let* ((cc (th/cc-flags (ch/cc-command))) (xcc (th/a64-cc-command))
+         (skips (sh/with-temp-dir "als-ml-ops" (lambda ((d str)) -> i64 (ml-suite d cc xcc)))))
+    (if (= skips 0) (print "[PASSED] v128 ML-mobile completion slice") (print (cat "[PASSED-WITH-SKIPS] v128 ML-mobile completion slice (" (str skips) ")")))
+    0))

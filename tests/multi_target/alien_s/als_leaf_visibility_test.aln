@@ -13,6 +13,8 @@
 ;;; Missing optional host tools print `[SKIP]`.
 
 (import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :as cg)
+(import als_test_helpers :as th)
 (import sh :as sh)
 (import str :as s)
 
@@ -33,8 +35,18 @@
     (cond ((fx= (at r 0) 0) (error (cat "[FAIL] " label ": expected a failure\n" out)))
           ((not (s/contains out need)) (error (cat "[FAIL] " label ": expected '" need "', got:\n" out)))
           (t (t-check label t)))))
-;; Report a missing optional tool and return 1.
-(def- t-skip ((label str) (tool str)) -> i64 (!io) (progn (print (cat "[SKIP] " label ": " tool " not found")) 1))
+;; True only under --no-skip, ALIEN_NO_SKIP=1, or ALIEN_STRICT_TESTS=1 (plain CI=true/CI=1 stays a skip):
+;; a missing required tool must fail instead of printing [SKIP]. Hardware
+;; the host does not have (an architecture or a CPU feature) stays a skip.
+(def- t-strict-p () -> bool (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv))))
+    (let ((v (sh/getenv "ALIEN_NO_SKIP"))) (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))
+    (let ((v (sh/getenv "ALIEN_STRICT_TESTS"))) (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))))
+;; Report a missing optional tool and return 1, or fail in strict no-skip mode.
+(def- t-skip ((label str) (tool str)) -> i64 (!io !exec)
+  (if (t-strict-p)
+    (error (cat "[FAIL] " label ": " tool " not found (strict no-skip mode)"))
+    (progn (print (cat "[SKIP] " label ": " tool " not found")) 1)))
 ;; Path of environment override `env`, or `rel`.
 (def- t-bin ((env str) (rel str)) -> str (!fs-ro !exec)
   (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
@@ -44,15 +56,11 @@
     (let ((w (sh/which (car names)))) (if (and (stringp w) (sh/exec-p w)) w (t-tool (cdr names))))))
 ;; Clang if it finds the C headers, or nil: the one that comes with Lean 4 has none of its own.
 (def- t-clang ((d str)) -> (list str) (!io !fs !exec !try)
-  (let* ((cc (ch/compiler-command "" (list "clang"))) (f (cat d "/probe.c")))
+  (let* ((cc (th/cc-flags (ch/compiler-command "" (list "clang")))) (f (cat d "/probe.c")))
     (if (not (pairp cc))
       nil
       (progn (write-file f "#include <stddef.h>\n#include <stdint.h>\n")
         (if (fx= (at (sys-exec (append cc (list "-fsyntax-only" f)) "") 0) 0) cc nil)))))
-;; `src` with its first `old` replaced by `new`; a missing `old` stops the test, so a mutant can never be a no-op.
-(def- t-sub1 ((src str) (old str) (new str)) -> str
-  (let ((i (string-find src old 0)))
-    (if (fx< i 0) (error (cat "[FAIL] mutant text not found: " old)) (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src))))))
 ;; `b` with byte `p` set to `v`.
 (def- poke ((b str) (p i64) (v i64)) -> str (cat (sub b 0 p) (bytes-byte v) (sub b (fx+ p 1) (len b))))
 ;; `b` with the 4 bytes at `p` set to `v`, little-endian.
@@ -146,12 +154,12 @@
         (list "a default leaf made hidden" "leaf pub_add is declared (visibility default)" (forge b "pub_add" "hidden") d)
         (list "a hidden leaf made default" "global symbol hid_sub is not hidden" (forge b "hid_sub" "default") d)
         (list "the other visibility on a leaf without the attribute" (if hid "global symbol plain is not hidden" "leaf plain is declared (visibility default)") (forge b "plain" (if hid "default" "hidden")) d)
-        (list "a hidden row that says default" "leaf hid_sub is declared (visibility default)" b (t-sub1 d hs (funcall row "hid_sub" "default")))
-        (list "a default leaf without its row" "global symbol pub_add is not hidden" b (t-sub1 d pa ""))
-        (list "a row of no function" "names no function of the dump" b (t-sub1 d pa (funcall row "ghost" "default")))
-        (list "a row of a private leaf" "leaf triple has a leaf-vis row but no global symbol" b (t-sub1 d hs (cat hs (funcall row "triple" "hidden"))))
-        (list "a repeated row" "duplicate leaf-vis row" b (t-sub1 d hs pa))
-        (list "an unknown visibility" "malformed leaf-vis row" b (t-sub1 d hs (funcall row "hid_sub" "protected"))))
+        (list "a hidden row that says default" "leaf hid_sub is declared (visibility default)" b (th/sub1 d hs (funcall row "hid_sub" "default")))
+        (list "a default leaf without its row" "global symbol pub_add is not hidden" b (th/sub1 d pa ""))
+        (list "a row of no function" "names no function of the dump" b (th/sub1 d pa (funcall row "ghost" "default")))
+        (list "a row of a private leaf" "leaf triple has a leaf-vis row but no global symbol" b (th/sub1 d hs (cat hs (funcall row "triple" "hidden"))))
+        (list "a repeated row" "duplicate leaf-vis row" b (th/sub1 d hs pa))
+        (list "an unknown visibility" "malformed leaf-vis row" b (th/sub1 d hs (funcall row "hid_sub" "protected"))))
       (if (not (fx= (byte b 0) 127)) nil
         (list
           (list "STV_PROTECTED" "global symbol hid_sub is not hidden" (poke b (fx+ (elf-sym b 2 "hid_sub") 5) 3) d)
@@ -237,12 +245,12 @@
         (list
           (list "a default leaf made hidden" "leaf alien_ml_add is declared (visibility default)" (forge b "alien_ml_add" "hidden") dump)
           (list "a weak leaf" "leaf alien_ml_add is not a strong function symbol" (forge-weak b "alien_ml_add") dump)
-          (list "a row with another symbol" "global symbol alien_ml_add is not hidden" b (t-sub1 dump "\"alien_ml_add\"" "\"alien_ml_ado\""))
-          (list "a row without its symbol" "global symbol alien_ml_add is not hidden" b (t-sub1 dump " \"alien_ml_add\"" ""))
-          (list "a hidden row with another symbol" "leaf Zz_suc has a leaf-vis row but no global symbol" b (t-sub1 dump "\"Zz_sub\"" "\"Zz_suc\""))
-          (list "two rows of one symbol" "two leaf-vis rows name the symbol alien_ml_add" b (t-sub1 dump "\"Zz_sub\"" "\"alien_ml_add\""))
-          (list "a row with an empty symbol" "malformed leaf-vis row" b (t-sub1 dump "\"Zz_sub\"" "\"\""))
-          (list "a row with two symbols" "malformed leaf-vis row" b (t-sub1 dump "\"Zz_sub\"" "\"Zz_sub\" \"Zz_sub\""))))
+          (list "a row with another symbol" "global symbol alien_ml_add is not hidden" b (th/sub1 dump "\"alien_ml_add\"" "\"alien_ml_ado\""))
+          (list "a row without its symbol" "global symbol alien_ml_add is not hidden" b (th/sub1 dump " \"alien_ml_add\"" ""))
+          (list "a hidden row with another symbol" "leaf Zz_suc has a leaf-vis row but no global symbol" b (th/sub1 dump "\"Zz_sub\"" "\"Zz_suc\""))
+          (list "two rows of one symbol" "two leaf-vis rows name the symbol alien_ml_add" b (th/sub1 dump "\"Zz_sub\"" "\"alien_ml_add\""))
+          (list "a row with an empty symbol" "malformed leaf-vis row" b (th/sub1 dump "\"Zz_sub\"" "\"\""))
+          (list "a row with two symbols" "malformed leaf-vis row" b (th/sub1 dump "\"Zz_sub\"" "\"Zz_sub\" \"Zz_sub\""))))
       (link-suite al irv d (cdr tgts)))))
 
 ;; An `--out-elf` image has no dynamic symbols, so its verifier takes the table off the dump, but still reads it: each row must name a
@@ -254,9 +262,9 @@
       (t-ok (cat tgt ": --out-elf") (list al "--alien-s" "--target" tgt "-O2" "--file" f "--out-elf" e "--emit-mir" m))
       (t-ok (cat tgt ": verifier, image") v)
       (let ((dump (read-file m)))
-        (write-file m (t-sub1 dump "pub_add\" \"default\"" "ghost\" \"default\""))
+        (write-file m (th/sub1 dump "pub_add\" \"default\"" "ghost\" \"default\""))
         (t-fail (cat tgt ": verifier refuses a row of no function of an image") "ghost names no function of the dump" v)
-        (write-file m (t-sub1 dump "\"hidden\"" "\"protected\"")))
+        (write-file m (th/sub1 dump "\"hidden\"" "\"protected\"")))
       (t-fail (cat tgt ": verifier refuses a malformed row of an image") "malformed leaf-vis row" v)
       (t-fail (cat tgt ": verifier, --hidden without --obj-file") "--hidden requires --obj-file" (list irv "--strict-unpriv" "--target" tgt "--air-file" m "--hidden"))
       (image-suite al irv comp d (cdr tgts)))))
@@ -264,42 +272,144 @@
 ;;; ============================================================================
 ;;; 3. Header, shared objects, Wasm32 and Win64
 ;;; ============================================================================
-
-;; C caller of the header, with its own functions hidden by `-fvisibility=hidden`; it loads the library named by its argument.
-(def- c-host () -> str
-  (string-join (list "#include <dlfcn.h>" "#include \"v.h\"" "__typeof__(pub_add) *volatile keep = pub_add;"
-    "int main(int n, char **v) {" "  void *h = dlopen(v[n - 1], RTLD_NOW);" "  if (!h) return 2;"
-    "  __typeof__(pub_add) *f = (__typeof__(pub_add) *)dlsym(h, \"pub_add\");"
-    "  if (!f || f(4, 5) != 17 || keep(1, 1) != 4) return 3;" "  return dlsym(h, \"hid_sub\") || dlsym(h, \"plain\") || dlsym(h, \"triple\") ? 4 : 0;" "}\n") "\n"))
-;; The declaration of `nm` with attribute `v` in header text.
-(def- hdr-decl ((nm str) (v str)) -> str
-  (cat "#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)\n__attribute__((visibility(\"" v "\")))\n#endif\nint64_t " nm "("))
-;; Compile the header under `-Werror` with `cc` in both languages. Minimal C11 header smoke.
-(def- hdr-cc ((d str) (cc (list str))) -> bool (!io !fs !exec)
+;; Exact normalized text expected in `v.h`: the include guard and includes, the
+;; visibility pragmas, and one exact attribute per annotated leaf.
+(def- v-expected-norm () -> str
+  (string-join
+    (list "#ifndef ALIEN_S_V_H_H"
+      "#define ALIEN_S_V_H_H"
+      "#include <stdint.h>"
+      "#include <stddef.h>"
+      "#ifdef __cplusplus"
+      "extern \"C\" {"
+      "#endif"
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#pragma GCC visibility push(hidden)"
+      "#endif"
+      "#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)"
+      "__attribute__((visibility(\"default\")))"
+      "#endif"
+      "int64_t pub_add(int64_t a, int64_t b);"
+      "#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)"
+      "__attribute__((visibility(\"hidden\")))"
+      "#endif"
+      "int64_t hid_sub(int64_t a, int64_t b);"
+      "int64_t plain(int64_t a);"
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#pragma GCC visibility pop"
+      "#endif"
+      "#ifdef __cplusplus"
+      "}"
+      "#endif"
+      "#endif")
+    "\n"))
+;; The whole emitted header must equal the expected text once comments are
+;; gone, preprocessor directives included, so an added `#pragma`, a
+;; redirecting `#define`, or a changed attribute can't pass on substrings.
+;; The private leaf also stays out of the raw text, comments and all.
+(def- hdr-text ((x str)) -> bool (!io)
+  (let ((got (th/normalize-header x)))
+    (progn
+      (if (equal got (v-expected-norm))
+        (t-check "header: matches exact normalized text" t)
+        (error (cat "[FAIL] header differs\ngot:\n" got "\nwant:\n" (v-expected-norm))))
+      (t-check "header: private leaf absent" (not (s/contains x "triple")))
+      t)))
+;; The emitted header parses cleanly as C11 and as C++17 under
+;; `-fvisibility=hidden -Werror`, and as C99 with strict prototypes, with
+;; the compiler in `cc`, which must also preprocess it to the same reading
+;; as the expected text. The exact-text check in `hdr-text` runs alongside.
+(def- hdr-syntax ((h str) (cc (list str)) (label str)) -> bool (!io !fs !exec)
   (progn
-    ;; A second declaration must agree with the first, so a wrong attribute is an error.
-    (write-file (cat d "/u.c") "#include \"v.h\"\nextern __attribute__((visibility(\"default\"))) int64_t pub_add(int64_t a, int64_t b);\nint64_t use(void);\nint64_t use(void) { return pub_add(1, 2) + hid_sub(3, 4) + plain(5); }\n")
-    (t-ok (cat (car cc) ": C, -fvisibility=hidden -Werror") (append cc (list "-x" "c" "-std=c11" "-Wall" "-Wextra" "-Wattributes" "-Werror" "-fvisibility=hidden" "-I" d "-c" (cat d "/u.c") "-o" (cat d "/u.o"))))
-    (t-ok (cat (car cc) ": C++, -fvisibility=hidden -Werror") (append cc (list "-x" "c++" "-std=c++17" "-Wall" "-Wextra" "-Wattributes" "-Werror" "-fvisibility=hidden" "-I" d "-c" (cat d "/u.c") "-o" (cat d "/u.o")))) t))
+    (t-ok (cat label ": C, -fvisibility=hidden -Werror") (append cc (list "-x" "c" "-std=c11" "-Wall" "-Wextra" "-Wattributes" "-Werror" "-fvisibility=hidden" "-fsyntax-only" h)))
+    (t-ok (cat label ": C99 header parses") (append cc (list "-x" "c" "-std=c99" "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror" "-fsyntax-only" h)))
+    (t-ok (cat label ": C++, -fvisibility=hidden -Werror") (append cc (list "-x" "c++" "-std=c++17" "-Wall" "-Wextra" "-Wattributes" "-Werror" "-fvisibility=hidden" "-fsyntax-only" h)))
+    (let ((why (th/header-preprocessed-diagnostic cc h (v-expected-norm))))
+      (if (not (equal why ""))
+        (error (cat "[FAIL] " label ": " why))
+        (t-check (cat label ": the compiler reads the header as the expected text") t)))
+    t))
+;; Compile the committed Pure-Alien host once (the aarch64 object is a
+;; --verify-ir proof build only); cached by output path.
+(def- dso-host ((al str) (tgt str) (obj str)) -> str (!io !fs !exec !try)
+  (if (sh/file-p obj) obj
+    (progn
+      (t-ok (cat "host driver compiles for " tgt)
+        (list al "--lib" "--lib-prefix" "h_" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+              "-O2" "--target" tgt "--file" "tests/multi_target/alien_s/hosts/als_leaf_visibility_host.aln" "--out-obj" obj))
+      obj)))
+;; Compile the committed Alien-S dlsym trampoline for `tgt`; cached.
+(def- dso-call ((al str) (tgt str) (obj str)) -> str (!io !fs !exec !try)
+  (if (sh/file-p obj) obj
+    (progn
+      (t-ok (cat "dlsym trampoline compiles for " tgt)
+        (list al "--alien-s" "--target" tgt "-O2" "--allow-extern-c" "--verify-ir"
+              "--file" "tests/multi_target/alien_s/hosts/als_leaf_visibility_call.als" "--out-obj" obj))
+      obj)))
+;; Link the live library with the host driver and its register guard, run
+;; it, and prove the guard sees every callee-saved loss. Returns the exit
+;; code; skips the fault matrix for a faulted library, which may stop
+;; before it reaches the guard.
+(def- dso-run ((cc (list str)) (d str) (host-o str) (call-o str) (so str) (tag str) (proofs bool)) -> i64 (!io !fs !exec !try)
+  (let* ((guards (cg/plain-guards (list "pub_add" "call_dlsym")))
+         (gobj (cat d "/dso-guards.o"))
+         (exe (cat d "/dso-host")))
+    (if (not (th/guards-obj cc "x86-64-linux" guards gobj))
+      (error (cat tag ": register guards do not assemble")))
+    (t-ok (cat tag ": host links")
+      (append cc (list "-Wl,--defsym=main=h_main" gobj host-o call-o so (cat "-Wl,-rpath," d) "-ldl" "-pthread" "-o" exe)))
+    (if proofs
+      (let ((missed (cg/check-guard-faults cc "x86-64-linux" guards (list "-Wl,--defsym=main=h_main" host-o call-o so (cat "-Wl,-rpath," d) "-ldl" "-pthread") nil d)))
+        (if (not (equal missed "")) (error (cat tag ": " missed)) nil))
+      nil)
+    (let* ((r (sys-exec (list exe so) "")) (out (cat (at r 1) (at r 2))))
+      (print (cat "[INFO] " tag ": " (s/trim out)))
+      (if (= (at r 0) 0)
+        (if (s/contains out "LEAFVIS_DSO_OK") 0 (error (cat tag ": driver passed without its OK marker")))
+        (at r 0)))))
 ;; Header text, C compilers, and the live library; returns the number of skips.
-(def- dso-suite ((al str) (d str) (gcc (list str)) (clang (list str)) (lld str)) -> i64 (!io !fs !exec)
+(def- dso-suite ((al str) (d str) (cc (list str)) (clang (list str)) (lld str)) -> i64 (!io !fs !exec !try)
   (let* ((f (cat d "/v.als")) (o (cat d "/v.o")) (h (cat d "/v.h")) (so (cat d "/libv.so")))
     (write-file f (src-mod (at-def) (at-hid) nil))
     (t-ok "x86-64-linux: object and header" (c-argv al "x86-64-linux" nil f o (list "--hidden" "--verify-ir" "--emit-header" h)))
-    (let ((x (read-file h)))
-      (t-check "header: default attribute" (s/contains x (hdr-decl "pub_add" "default")))
-      (t-check "header: hidden attribute" (s/contains x (hdr-decl "hid_sub" "hidden")))
-      (t-check "header: no attribute without the clause" (s/contains x ";\nint64_t plain(int64_t a);")))
-    (write-file (cat d "/host.c") (c-host))
-    (fx+ (if (not (pairp gcc)) (t-skip "C compilers and live dlsym" "gcc")
-           (progn
-             (hdr-cc d gcc)
-             (t-ok "link libv.so" (append gcc (list "-shared" "-nostdlib" "-Wl,-z,defs" "-o" so o)))
-             (t-ok "build host" (append gcc (list "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden" "-I" d (cat d "/host.c") "-o" (cat d "/host") so (cat "-Wl,-rpath," d) "-ldl")))
-             (t-ok "live dlsym: pub_add found, hid_sub, plain and triple not" (list (cat d "/host") so)) 0))
-      (fx+ (if (not (pairp clang)) (t-skip "header under clang" "clang with C headers") (progn (hdr-cc d clang) 0))
-        (if (equal lld "") (t-skip "AArch64 dynamic symbols" "ld.lld")
-          (progn (dyn-suite al d lld '("x86-64-linux" "aarch64-linux" "aarch64-linux-android")) 0))))))
+    (hdr-text (read-file h))
+    ;; The same basename in a subdirectory, so the include guard matches
+    ;; and the AArch64 header faces the same exact text as the x86-64 one.
+    (sh/mkdir-p (cat d "/a64"))
+    (t-ok "aarch64-linux: object and header" (c-argv al "aarch64-linux" nil f (cat d "/v-a64.o") (list "--hidden" "--verify-ir" "--emit-header" (cat d "/a64/v.h"))))
+    (hdr-text (read-file (cat d "/a64/v.h")))
+    (fx+ (if (not (pairp cc)) (t-skip "C compilers and live dlsym" "cc")
+           (let ((cl (if (pairp clang) (progn (hdr-syntax h clang "header under clang") 0) (t-skip "header under clang" "clang"))))
+             (progn
+               (hdr-syntax h cc "header under CC")
+               (hdr-syntax (cat d "/a64/v.h") cc "AArch64 header under CC")
+               (t-ok "link libv.so" (append cc (list "-shared" "-nostdlib" "-Wl,-z,defs" "-o" so o)))
+               (let* ((host-o (dso-host al "x86-64-linux" (cat d "/dso-host.o")))
+                      (_a64 (dso-host al "aarch64-linux" (cat d "/dso-host-a64.o")))
+                      (call-o (dso-call al "x86-64-linux" (cat d "/dso-call.o")))
+                      (_c64 (dso-call al "aarch64-linux" (cat d "/dso-call-a64.o")))
+                      (rc (dso-run cc d host-o call-o so "live dlsym: pub_add found, hid_sub, plain and triple not" t)))
+                 (if (not (= rc 0)) (error (cat "[FAIL] live dlsym driver exit " (str rc))) nil)
+                 ;; A faulted `triple` in the real library export must fail the driver.
+                 (write-file f (th/sub1 (src-mod (at-def) (at-hid) nil) "(* a 3)" "(* a 4)"))
+                 (t-ok "x86-64-linux: faulted object" (c-argv al "x86-64-linux" nil f o (list "--hidden" "--verify-ir")))
+                 (t-ok "link faulted libv.so" (append cc (list "-shared" "-nostdlib" "-Wl,-z,defs" "-o" so o)))
+                 (let ((frc (dso-run cc d host-o call-o so "live dlsym, faulted triple" nil)))
+                   (if (> frc 0)
+                     (print "[PASS] planted fault in triple fails the driver on a value")
+                     (error (cat "[FAIL] planted fault in triple did not fail the driver cleanly: exit " (str frc)))))
+                 ;; Restore the real module and prove it passes again, so the
+                 ;; dynamic-symbol lanes below also read unfaulted code.
+                 (write-file f (src-mod (at-def) (at-hid) nil))
+                 (t-ok "x86-64-linux: reverted object" (c-argv al "x86-64-linux" nil f o (list "--hidden" "--verify-ir")))
+                 (t-ok "link reverted libv.so" (append cc (list "-shared" "-nostdlib" "-Wl,-z,defs" "-o" so o)))
+                 (let ((rrc (dso-run cc d host-o call-o so "live dlsym, reverted triple" nil)))
+                   (if (= rrc 0)
+                     (print "[PASS] reverted triple passes the driver again")
+                     (error (cat "[FAIL] reverted triple still fails: exit " (str rrc)))))
+                 cl))))
+      (if (equal lld "") (t-skip "AArch64 dynamic symbols" "ld.lld")
+        (progn (dyn-suite al d lld '("x86-64-linux" "aarch64-linux" "aarch64-linux-android")) 0)))))
 ;; Dynamic symbols of a linked library for each target.
 (def- dyn-suite ((al str) (d str) (lld str) (tgts (list str))) -> bool (!io !fs !exec)
   (if (null tgts) t
@@ -387,15 +497,19 @@
 
 ;; Run every section and print the totals.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (sh/with-temp-dir "als-leaf-visibility"
+  ;; Resolve the host compiler before the temp directory exists, so a
+  ;; broken CC cannot leak one; clang is probed for headers inside.
+  (let ((cc (th/cc-flags (ch/cc-command))))
+   (sh/with-temp-dir "als-leaf-visibility"
     (lambda ((d str)) -> i64
-      (let* ((al (t-bin "ALIEN" "build/alien")) (irv (t-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify")) (lean (t-bin "ALIEN_LEAN" "build/alien-lean"))
+      (let* ((clang (t-clang d)) (al (t-bin "ALIEN" "build/alien")) (irv (t-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify")) (lean (t-bin "ALIEN_LEAN" "build/alien-lean"))
              (tgts '("x86-64-linux" "x86-64-none" "aarch64-linux" "aarch64-linux-android" "aarch64-none" "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-none"))
              (both (src-mod (at-def) (at-hid) nil)) (none (src-mod "" "" nil)) (isr "(def f ((x i64)) -> i64 (attrs isr) (return x))\n"))
+        (t-check "header normalizer: multi-line comments, benign comments, and refused bytes" (th/header-self-check))
         (obj-suite al irv d tgts) (code-suite al irv d tgts) (link-suite al irv d tgts)
         (name-suite al irv d '("x86-64-linux" "aarch64-linux" "aarch64-apple-ios"))
         (pass-suite al irv d t) (pass-suite al irv d nil)
         (image-suite al irv (t-bin "ALIEN_COMPILER" "build/alien-compiler") d '("x86-64-none" "aarch64-none")) (win-suite al d) (neg-suite al lean d (neg-rows))
-        (lean-suite lean d (list (list both none) (list both none "--roots" "pub_add" "--slice-roots") (list (t-sub1 isr "(attrs isr)" "(attrs (visibility default) isr)") isr)))
-        (let ((n (fx+ (dso-suite al d (ch/compiler-command "CC" (list "gcc" "cc" "clang")) (t-clang d) (t-tool '("ld.lld"))) (wasm-suite al d (t-tool '("wasm-ld")) (t-tool '("node"))))))
-          (print (cat "als_leaf_visibility_test: " (if (fx= n 0) "ALL PASSED" (cat "PASSED-WITH-SKIPS (" (str n) ")")))) 0)))))
+        (lean-suite lean d (list (list both none) (list both none "--roots" "pub_add" "--slice-roots") (list (th/sub1 isr "(attrs isr)" "(attrs (visibility default) isr)") isr)))
+        (let ((n (fx+ (dso-suite al d cc clang (t-tool '("ld.lld"))) (wasm-suite al d (t-tool '("wasm-ld")) (t-tool '("node"))))))
+          (print (cat "als_leaf_visibility_test: " (if (fx= n 0) "ALL PASSED" (cat "PASSED-WITH-SKIPS (" (str n) ")")))) 0))))))

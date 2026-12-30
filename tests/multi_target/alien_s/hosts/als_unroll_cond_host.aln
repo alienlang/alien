@@ -1,0 +1,19 @@
+;;; Pure-Alien x86-64 host for als_unroll_cond_test.aln. Calls the SUT's
+;;; `check_all` through its callee-saved register guard and returns its
+;;; case number (0 means every unrolled, rolled and grid case passed).
+;;; Built with `build/alien --lib --lib-prefix h_`, linked with the SUT
+;;; object and the guard object, entered at `h_main` via
+;;; `-Wl,--defsym=main=h_main`. No C is compiled: `cc` only links.
+
+(extern-c h-check "guard_check_all" ((sc c-ptr) (n i64)) -> i64)
+
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let ((sc (ffi-alloc-buf 64)))
+    (ffi-memset sc 0 64)
+    (let ((rc (h-check sc 64)))
+      (ffi-free-buf sc 64)
+      (if (= rc 0)
+        (progn (print "UNROLL_ALIEN_OK") 0)
+        (progn (print (cat "unroll case " (str rc))) 1)))))
+
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
