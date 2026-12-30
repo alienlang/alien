@@ -402,7 +402,7 @@
       nil
       (let* ((mc (flatveccore-mc idx)) (q (metric-prep mc query)) (sc (query-scale q)) (kk (imin k (flatveccore-n idx)))
              (s (flat-topk idx (f64-zeros (fx+ 524 (fx* 2 kk))) (qform-search mc q (flatveccore-dim idx) (row-width (flatveccore-dim idx)) sc) kk)))
-        (beam-results s 520 idx mc (metric-qc mc (f32-vec-dot q q)) sc 0 kk nil))))
+        (beam-results s 520 idx mc (metric-qc mc (if (fx= mc 0) (f32-vec-dot q q) 0.0)) sc 0 kk nil))))
 
   ;; Batch exact search: nq*k external ids (row-major, -1 padded). Queries run in blocks of 64 that share each
   ;; 512-row slab chunk while it is cache resident (one beam block per query in a single reusable scratch).
@@ -781,7 +781,7 @@
   (def- hnsw-beam ((ix HnswIndex) (query f32-vec) (k i64) (ef i64) (pred (fn (i64) bool))) -> (list (pair i64 f64))
     (let* ((mc (hnswindex-mc ix)) (q (metric-prep mc query)) (sc (query-scale q)) (pl (beam-width ix ef))
            (v (hq-run ix (vec (qform-search mc q (hnswindex-dim ix) (hnswindex-rw ix) sc)) pl pl)))
-      (beam-pairs ix q (metric-qc mc (f32-vec-dot q q)) sc v 520 (fx+ 520 pl) k pred nil)))
+      (beam-pairs ix q (metric-qc mc (if (fx= mc 0) (f32-vec-dot q q) 0.0)) sc v 520 (fx+ 520 pl) k pred nil)))
 
   ;; Search the HNSW index for top-k nearest neighbors (allocates one scratch; returns nil on dim mismatch).
   (def hnsw-search ((idx HnswIndex) (q f32-vec) (k i64) (ef-search i64)) -> (list (pair i64 f64))
@@ -983,7 +983,7 @@
         (if (or (fx= plan 0) (fx< (u8-vec-len bm) need-bm) (not (fx= (f32-vec-len query) (hnswindex-dim idx)))) nil
           (let* ((mc (hnswindex-mc idx)) (q (metric-prep mc query)) (sc (query-scale q))
                  (qf (qform-search mc q (hnswindex-dim idx) (hnswindex-rw idx) sc))
-                 (qc (metric-qc mc (f32-vec-dot q q))))
+                 (qc (metric-qc mc (if (fx= mc 0) (f32-vec-dot q q) 0.0))))
             (cond
               ((fx= plan 1) (hnsw-prefilter-scan idx q qf qc sc k bm))
               ((fx= plan 2) (hnsw-acorn-search idx q qf qc sc k ef bm matched))
@@ -1004,7 +1004,7 @@
              (if (fx> est-pct 30)
                (let* ((mc (hnswindex-mc idx)) (q (metric-prep mc query)) (sc (query-scale q))
                       (qf (qform-search mc q (hnswindex-dim idx) (hnswindex-rw idx) sc))
-                      (qc (metric-qc mc (f32-vec-dot q q)))
+                      (qc (metric-qc mc (if (fx= mc 0) (f32-vec-dot q q) 0.0)))
                       (res (hnsw-highsel-pred idx q qf qc sc k ef est-pct pred)))
                  (if (fx>= (length res) k) res
                    (let* ((bp (hnsw-bitmap-from-pred n pred)))
@@ -1397,7 +1397,7 @@
 
   ;; Nearest centroid of prepared vector v within centroids 0..n-1 (centroid norms cn).
   (def- km-assign-n ((mc i64) (cs (vec f32-vec)) (cn f64-vec) (n i64) (v f32-vec)) -> i64
-    (km-nearest mc cs cn v (metric-qc mc (f32-vec-dot v v)) 0 n 0 1.0e300))
+    (km-nearest mc cs cn v (metric-qc mc (if (fx= mc 0) (f32-vec-dot v v) 0.0)) 0 n 0 1.0e300))
 
   ;; Nearest centroid of prepared vector v across all centroids in cs (centroid norms cn).
   (def- km-assign ((mc i64) (cs (vec f32-vec)) (cn f64-vec) (v f32-vec)) -> i64
@@ -1655,7 +1655,7 @@
              (q (metric-prep mc query))
              (sc (query-scale q))
              (s (ivf-topk idx (f64-zeros (fx+ 528 (fx* 2 (fx+ kk np)))) (qform-search mc q (ivfsq8core-dim idx) (row-width (ivfsq8core-dim idx)) sc) kk np)))
-        (ivf-results idx s (metric-qc mc (f32-vec-dot q q)) sc 0 kk nil))))
+        (ivf-results idx s (metric-qc mc (if (fx= mc 0) (f32-vec-dot q q) 0.0)) sc 0 kk nil))))
 
   ;; Batch IVF search sharing one scratch: nq*k external ids (row-major, -1 padded). At most n results exist per query,
   ;; so the scratch and beams use nk = min(k, n) while rows keep stride k.
@@ -1700,7 +1700,7 @@
         (flat-enc-ocs (cdr ocs) fw
           (cons (bytes-from-tvec (flatchunk-flat ch) 0 (fx* cn fw)) fl)
           (cons (bytes-from-tvec (flatchunk-norms ch) 0 cn) nl)
-          (cons (avec-ids (flatchunk-ids ch) 0 cn (strbuf-new (fx* 8 cn))) il)))))
+          (cons (avec-ids-str (flatchunk-ids ch) cn) il)))))
 
   ;; Encode a flat vector index (header, slab rows, cached norms, external ids) with magic and CRC32C ("" on forged or >64 MiB index).
   (def vec-index-encode ((idx FlatVecIndex)) -> str
@@ -1709,19 +1709,36 @@
         (if (fx> n (fx/ 67108840 (fx+ (fx* 4 fw) 16))) ""
           (let* ((fp0 (if (fx> bn 0) (list (bytes-from-tvec (flatveccore-flat idx) 0 (fx* bn fw))) nil))
                  (np0 (if (fx> bn 0) (list (bytes-from-tvec (flatveccore-norms idx) 0 bn)) nil))
-                 (ip0 (if (fx> bn 0) (list (avec-ids (flatveccore-ids idx) 0 bn (strbuf-new (fx* 8 bn)))) nil))
+                 (ip0 (if (fx> bn 0) (list (avec-ids-str (flatveccore-ids idx) bn)) nil))
                  (parts (flat-enc-ocs (flat-all-chunks idx) fw fp0 np0 ip0))
                  (body (bytes-concat
                          (list "AVEC" (dbt/enc-u32 2) (dbt/enc-u32 (flatveccore-mc idx)) (dbt/enc-u32 (flatveccore-dim idx))
                                (dbt/enc-u32 n) (bytes-concat (at parts 0)) (bytes-concat (at parts 1)) (bytes-concat (at parts 2))))))
-            (cat body (dbt/enc-u32 (dbt/crc32c body))))))))
+            (cat body (dbt/enc-u32 (bytes-crc32c body 0 (len body)))))))))
 
-  ;; External ids of slots i..n-1 as 8-byte two's-complement words (an empty id vector maps each slot to itself).
-  (def- avec-ids ((ids i64-vec) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str sb)
-      (let ((id (if (fx< i (i64-vec-len ids)) (i64-vec-ref ids i) i)))
-        (avec-ids ids (fx+ i 1) n
-          (strbuf-push-str! sb (cat (bytes-u32 (fxand id 4294967295)) (bytes-u32 (fxand (fxshr id 32) 4294967295))))))))
+  ;; Fill dst[0..n) with 0..n-1 (implicit external ids, one affine set per lane, zero string cap).
+  (def- i64-iota ((dst !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) dst (i64-iota (i64-vec-set dst i i) (fx+ i 1) n)))
+
+  ;; True when slots i..n-1 of ids fit the signed 61-bit domain the AVEC reader accepts (each fx
+  ;; comparison traps "Expected integer" on a wider lane, so encoding fails exactly as the old
+  ;; word-at-a-time path did instead of writing a file the decoder must refuse).
+  (def- avec-ids-ok ((ids i64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((id (i64-vec-ref ids i)))
+        (if (and (fx<= -1152921504606846976 id) (fx<= id 1152921504606846975))
+          (avec-ids-ok ids (fx+ i 1) n) nil))))
+
+  ;; 8-byte little-endian words of the first n slots of ids, bulk-copied (an empty id vector maps each slot to itself).
+  ;; @opt-hot
+  (def- avec-ids-str ((ids i64-vec) (n i64)) -> str
+    (cond
+      ((fx<= n 0) "")
+      ((fx= (i64-vec-len ids) 0)
+       (bytes-from-tvec (i64-iota (i64-vec-make n 0) 0 n) 0 n))
+      ;; The empty branch is unreachable (a wider lane traps inside the check above); it keeps the check live.
+      ((avec-ids-ok ids 0 n) (bytes-from-tvec ids 0 n))
+      (t "")))
 
   ;; Decode a flat vector index from binary, fail-closed on corruption.
   (def vec-index-decode ((data str)) -> (res/Result FlatVecIndex dbt/DbErr)
@@ -1729,7 +1746,7 @@
       ((< (len data) 24) (res/Err (dbt/DbErrCorruptCkpt "avec: too short")))
       ((not (equal (sub data 0 4) "AVEC"))
        (res/Err (dbt/DbErrCorruptCkpt "avec: bad magic")))
-      ((not (= (bytes-u32-at data (fx- (len data) 4)) (dbt/crc32c (sub data 0 (fx- (len data) 4)))))
+      ((not (= (bytes-u32-at data (fx- (len data) 4)) (bytes-crc32c data 0 (fx- (len data) 4))))
        (res/Err (dbt/DbErrCorruptCkpt "avec: crc mismatch")))
       (t (vec-decode-body data))))
 
@@ -1758,7 +1775,7 @@
         (t (let ((fl (bytes-to-f32-vec data 20 (fx* n fw)))
                  (norms (bytes-to-f64-vec data no n)))
              (cond
-               ((not (avec-pad-zero fl dim fw 0 (fx* n fw))) (res/Err (dbt/DbErrCorruptCkpt "avec: nonzero slab padding")))
+               ((not (avec-pad-zero fl dim fw 0 n)) (res/Err (dbt/DbErrCorruptCkpt "avec: nonzero slab padding")))
                ((or (not (vec-finite fl (fx* n fw))) (not (avec-norms-finite norms 0 n)))
                 (res/Err (dbt/DbErrCorruptCkpt "avec: non-finite float")))
                (t (try-ok ((ids (avec-read-ids data io 0 n (i64-vec-make n 0))))
@@ -1770,11 +1787,22 @@
       t
       (let ((x (f64-vec-ref norms i))) (and (f64= (f64- x x) 0.0) (avec-norms-finite norms (fx+ i 1) n)))))
 
-  ;; True when every padding lane (past the dim vector lanes and the norm lane of each row) of lanes i..n-1 is zero.
+  ;; True when every padding lane (past the dim vector lanes and the norm lane of each row) of rows 0..n-1 is zero
+  ;; (at most 7 lanes per row, so n rows cost 7n checks instead of one fxmod per slab lane).
   (def- avec-pad-zero ((fl f32-vec) (dim i64) (fw i64) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t)
-          ((and (fx> (fxmod i fw) dim) (not (f64= (f32-vec-ref fl i) 0.0))) nil)
+          ((not (avec-pad-row-zero fl (fx* i fw) dim fw)) nil)
           (t (avec-pad-zero fl dim fw (fx+ i 1) n))))
+
+  ;; True when the padding lanes of the slab row starting at off (dim vector lanes, one norm lane, rest padding) are zero.
+  (def- avec-pad-row-zero ((fl f32-vec) (off i64) (dim i64) (fw i64)) -> bool
+    (avec-pad-lanes-zero fl off (fx+ dim 1) fw))
+
+  ;; True when lanes base..fw-1 of the row at off are zero.
+  (def- avec-pad-lanes-zero ((fl f32-vec) (off i64) (base i64) (fw i64)) -> bool
+    (cond ((fx>= base fw) t)
+          ((not (f64= (f32-vec-ref fl (fx+ off base)) 0.0)) nil)
+          (t (avec-pad-lanes-zero fl off (fx+ base 1) fw))))
 
   ;; Read ids i..n-1 (8-byte two's-complement words at off) into acc, rejecting values outside 61 bits.
   ;; @opt-hot

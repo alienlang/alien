@@ -141,6 +141,73 @@
          (ok-best (if (null res) nil (= (car (car res)) 2))))
     (chk "HNSW filtered: best even-id=2" ok-best)))
 
+;; Exact L2 distances through the filtered HNSW paths (bitmap, adaptive, pred): the query norm
+;; shifts every distance uniformly, so id-only checks miss a dropped norm; these pin the values.
+(def- test-hnsw-filtered-dist () -> bool
+  (let* ((idx (vec/hnsw-new (vec/VecDistL2) 2 4 20))
+         (idx4 (vec/hnsw-insert (vec/hnsw-insert (vec/hnsw-insert (vec/hnsw-insert idx
+           (f32-vec-from-list (list 0.0 0.0))) (f32-vec-from-list (list 1.0 0.0)))
+           (f32-vec-from-list (list 0.0 2.0))) (f32-vec-from-list (list 1.0 1.0))))
+         (q (f32-vec-from-list (list 1.0 1.0)))
+         (allp (vec/hnsw-bitmap-from-pred 4 (lambda ((u i64)) t)))
+         (somep (vec/hnsw-bitmap-from-pred 4 (lambda ((u i64)) (or (fx= u 1) (fx= u 2)))))
+         (some-pred (lambda ((u i64)) (or (fx= u 1) (fx= u 2))))
+         (exp-all (list (cons 3 0.0) (cons 1 1.0) (cons 0 2.0) (cons 2 2.0)))
+         (exp-some (list (cons 1 1.0) (cons 2 2.0)))
+         (r-bm-all (vec/hnsw-search-filtered-bitmap idx4 q 4 20 (car allp) (cdr allp)))
+         (r-bm-some (vec/hnsw-search-filtered-bitmap idx4 q 2 20 (car somep) (cdr somep)))
+         (r-ad-all (vec/hnsw-search-filtered-adaptive idx4 q 4 20 (lambda ((u i64)) t)))
+         (r-ad-some (vec/hnsw-search-filtered-adaptive idx4 q 2 20 some-pred))
+         (r-pred (vec/hnsw-search-filtered idx4 q 2 20 some-pred)))
+    (and (chk "filtered-bitmap all exact" (res-exact-eq r-bm-all exp-all))
+         (chk "filtered-bitmap some exact" (res-exact-eq r-bm-some exp-some))
+         (chk "filtered-adaptive all exact" (res-exact-eq r-ad-all exp-all))
+         (chk "filtered-adaptive some exact" (res-exact-eq r-ad-some exp-some))
+         (chk "filtered pred exact" (res-exact-eq r-pred exp-some)))))
+
+;; Exact-friendly lane: dyadic values in {0, 0.5, 1, 1.5, 2} so f32 dots and f64 naive distances agree bit for bit.
+(def- xlane ((i i64) (d i64)) -> f64
+  (f64/ (f64 (fxmod (fx+ i (fx* d 7)) 5)) 2.0))
+
+;; 2049 2-dim exact-friendly vectors (past the adaptive sampler's 2048-row threshold).
+(def- xdata ((i i64) (acc (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i 2049) acc
+    (xdata (fx+ i 1) (vec-set acc i (f32-vec-from-list (list (xlane i 0) (xlane i 1)))))))
+
+;; Naive L2 squared distance of q to data row u in f64.
+(def- naive-l2sq ((q f32-vec) (vs (vec f32-vec)) (u i64)) -> f64
+  (let* ((v (vec-ref vs u)) (a (f64- (f32-vec-ref q 0) (f32-vec-ref v 0)))
+         (b (f64- (f32-vec-ref q 1) (f32-vec-ref v 1))))
+    (f64+ (f64* a a) (f64* b b))))
+
+;; True when every hit carries its exact naive distance and an even id.
+(def- xhits-ok ((hits (list (pair i64 f64))) (q f32-vec) (vs (vec f32-vec))) -> bool
+  (if (null hits) t
+    (let* ((h (car hits)) (u (car h)))
+      (and (fx= (fxand u 1) 0) (f64= (cdr h) (naive-l2sq q vs u)) (xhits-ok (cdr hits) q vs)))))
+
+;; Exact distances through the broad-filter adaptive path (n > 2048 reaches the high-selectivity beam path).
+(def- test-hnsw-adaptive-dist () -> bool
+  (let* ((vs (xdata 0 (vec-make 2049 (f32-vec-make 2 0.0))))
+         (ix (vec/hnsw-build-batch (vec/VecDistL2) 2 4 20 vs))
+         (q (f32-vec-from-list (list 0.25 1.25)))
+         (q2 (f32-vec-from-list (list 1.75 0.75)))
+         (q3 (f32-vec-from-list (list 1.0 0.5)))
+         (evens (lambda ((u i64)) (fx= (fxand u 1) 0)))
+         (r-ad (vec/hnsw-search-filtered-adaptive ix q 5 100 evens))
+         (r-ad1 (vec/hnsw-search-filtered-adaptive ix q 1 100 evens))
+         (r-ad2 (vec/hnsw-search-filtered-adaptive ix q2 1 100 evens))
+         (r-ad3 (vec/hnsw-search-filtered-adaptive ix q3 1 100 evens))
+         (allp (vec/hnsw-bitmap-from-pred 2049 evens))
+         (r-bm (vec/hnsw-search-filtered-bitmap ix q 5 100 (car allp) (cdr allp))))
+    (and (chk "adaptive broad count" (fx= (length r-ad) 5))
+         (chk "adaptive broad exact distances" (xhits-ok r-ad q vs))
+         (chk "adaptive k=1 exact" (and (fx= (length r-ad1) 1) (xhits-ok r-ad1 q vs)))
+         (chk "adaptive k=1 q2 exact" (and (fx= (length r-ad2) 1) (xhits-ok r-ad2 q2 vs)))
+         (chk "adaptive k=1 q3 exact" (and (fx= (length r-ad3) 1) (xhits-ok r-ad3 q3 vs)))
+         (chk "bitmap broad count" (fx= (length r-bm) 5))
+         (chk "bitmap broad exact distances" (xhits-ok r-bm q vs)))))
+
 ;; ---------------------------------------------------------------------------
 ;; 6. Test HNSW Recall@10 on larger dataset
 ;; ---------------------------------------------------------------------------
@@ -922,6 +989,95 @@
          (chk "hnsw-insert 300 sequential m=2 inserts" hm2-ok)
          (chk "hnsw-insert/build-batch huge ef-con=20000000 clamped safely" ef-ok))))
 
+;; ---------------------------------------------------------------------------
+;; 26. AVEC format pins: exact wire bytes, implicit-id equality, CRC and padding rejection
+;; ---------------------------------------------------------------------------
+
+;; Patch slab lane lane of a sealed AVEC blob to the given f32 bits, resealed with the same oracle CRC.
+(def- avec-patch-slab ((blob str) (lane i64) (bits i64)) -> str
+  (avec-seal (sub (bytes-patch-u32 blob (fx+ 20 (fx* 4 lane)) bits) 0 (fx- (len blob) 4))))
+
+;; False unless decoding blob fails with the given corrupt-ckpt message.
+(def- decode-err-is ((blob str) (msg str)) -> bool
+  (match (vec/vec-index-decode blob)
+    ((res/Ok _) nil)
+    ((res/Err e) (equal (dbt/db-err-msg e) (cat "corrupt-ckpt: " msg)))))
+
+;; True when decoding blob succeeds.
+(def- decode-ok-p ((blob str)) -> bool
+  (match (vec/vec-index-decode blob) ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Pins the exact AVEC v2 wire bytes for a tiny L2 index (dim=2, rows [1,2] id -1 and [3,4] id 5; norms 5 and 25).
+(def- test-avec-exact-bytes () -> bool
+  (let* ((idx (vec/flat-vec-build (vec/VecDistL2) 2 (i64-vec-from-list (list -1 5))
+                (vec (f32-vec-from-list (list 1.0 2.0)) (f32-vec-from-list (list 3.0 4.0)))))
+         (body (bytes-concat
+                 (list "AVEC" (dbt/enc-u32 2) (dbt/enc-u32 0) (dbt/enc-u32 2) (dbt/enc-u32 2)
+                       (bytes-from-tvec (f32-vec-from-list
+                          (list 1.0 2.0 5.0 0.0 0.0 0.0 0.0 0.0 3.0 4.0 25.0 0.0 0.0 0.0 0.0 0.0)) 0 16)
+                       (bytes-from-tvec (f64-vec-from-list (list 5.0 25.0)) 0 2)
+                       (bytes-from-tvec (i64-vec-from-list (list -1 5)) 0 2))))
+         (want (avec-seal body)))
+    (chk "AVEC encode equals the pinned v2 wire bytes" (equal (vec/vec-index-encode idx) want))))
+
+;; Implicit ids (empty vector) encode exactly like explicit 0..n-1 ids; decoded indexes re-encode identically.
+(def- test-avec-implicit-reencode () -> bool
+  (let* ((data (vec (f32-vec-from-list (list 0.5 1.5 2.5)) (f32-vec-from-list (list 1.0 0.0 0.0))
+                    (f32-vec-from-list (list 0.0 0.0 0.0)) (f32-vec-from-list (list 2.0 2.0 2.0))))
+         (impl (vec/flat-vec-build (vec/VecDistL2) 3 (i64-vec-make 0 0) data))
+         (expl (vec/flat-vec-build (vec/VecDistL2) 3 (i64-vec-from-list (list 0 1 2 3)) data))
+         (enc-i (vec/vec-index-encode impl))
+         (enc-e (vec/vec-index-encode expl))
+         (roundtrip (match (vec/vec-index-decode enc-i)
+                      ((res/Ok d) (equal (vec/vec-index-encode d) enc-i))
+                      ((res/Err _) nil))))
+    (and (chk "AVEC implicit ids encode like explicit 0..n-1" (equal enc-i enc-e))
+         (chk "AVEC decode re-encodes identically" roundtrip))))
+
+;; Every slab padding lane is checked (dims 1, 2 and 8, rows 0 and 1); data and norm lanes are not padding; CRC is checked.
+(def- test-avec-padding-and-crc () -> bool
+  (let* ((i2 (vec/flat-vec-build (vec/VecDistL2) 2 (i64-vec-from-list (list 10 20 30))
+                (vec (f32-vec-make 2 1.0) (f32-vec-make 2 2.0) (f32-vec-make 2 3.0))))
+         (e2 (vec/vec-index-encode i2))
+         (pad-msg "avec: nonzero slab padding")
+         (ok-pad3 (decode-err-is (avec-patch-slab e2 3 1065353216) pad-msg))
+         (ok-pad7 (decode-err-is (avec-patch-slab e2 7 1065353216) pad-msg))
+         (ok-pad-row1 (decode-err-is (avec-patch-slab e2 15 1065353216) pad-msg))
+         (ok-pad-row2-last (decode-err-is (avec-patch-slab e2 23 1065353216) pad-msg))
+         (ok-norm-not-pad (decode-ok-p (avec-patch-slab e2 2 1065353216)))
+         (ok-data-not-pad (decode-ok-p (avec-patch-slab e2 0 1065353216)))
+         (bad-crc (bytes-patch-u32 e2 24 1074790400))
+         (ok-crc (decode-err-is (cat (sub bad-crc 0 (fx- (len bad-crc) 4)) (sub e2 (fx- (len e2) 4) 4)) "avec: crc mismatch"))
+         (i8 (vec/flat-vec-build (vec/VecDistIP) 8 (i64-vec-from-list (list 7 8))
+                (vec (f32-vec-make 8 0.5) (f32-vec-make 8 1.0))))
+         (e8 (vec/vec-index-encode i8))
+         (ok-pad8 (decode-err-is (avec-patch-slab e8 9 1065353216) pad-msg))
+         (ok-norm8 (decode-ok-p (avec-patch-slab e8 8 1092616192)))
+         (i1 (vec/flat-vec-build (vec/VecDistL2) 1 (i64-vec-from-list (list 11 12))
+                (vec (f32-vec-make 1 1.0) (f32-vec-make 1 2.0))))
+         (e1 (vec/vec-index-encode i1))
+         (ok-pad1-first (decode-err-is (avec-patch-slab e1 2 1065353216) pad-msg))
+         (ok-pad1-mid (decode-err-is (avec-patch-slab e1 5 1065353216) pad-msg))
+         (ok-pad1-last (decode-err-is (avec-patch-slab e1 7 1065353216) pad-msg))
+         (ok-pad1-row1 (decode-err-is (avec-patch-slab e1 13 1065353216) pad-msg))
+         (ok-norm1 (decode-ok-p (avec-patch-slab e1 1 1065353216)))
+         (ok-data1 (decode-ok-p (avec-patch-slab e1 0 1065353216))))
+    (and (chk "AVEC rejects nonzero pad lane 3" ok-pad3)
+         (chk "AVEC rejects nonzero pad lane 7" ok-pad7)
+         (chk "AVEC rejects nonzero pad lane 15 (row 1)" ok-pad-row1)
+         (chk "AVEC rejects nonzero pad lane 23 (row 2 last)" ok-pad-row2-last)
+         (chk "AVEC accepts nonzero finite norm lane" ok-norm-not-pad)
+         (chk "AVEC accepts nonzero data lane" ok-data-not-pad)
+         (chk "AVEC rejects a mutated body with a stale CRC" ok-crc)
+         (chk "AVEC dim=8 rejects pad lane 9" ok-pad8)
+         (chk "AVEC dim=8 accepts finite norm lane patch" ok-norm8)
+         (chk "AVEC dim=1 rejects first pad lane 2" ok-pad1-first)
+         (chk "AVEC dim=1 rejects middle pad lane 5" ok-pad1-mid)
+         (chk "AVEC dim=1 rejects last pad lane 7" ok-pad1-last)
+         (chk "AVEC dim=1 rejects row 1 pad lane 13" ok-pad1-row1)
+         (chk "AVEC dim=1 accepts finite norm lane patch" ok-norm1)
+         (chk "AVEC dim=1 accepts nonzero data lane" ok-data1))))
+
 ;; Index (1-based) of the first failing group of oks, or 0 when all pass.
 (def- first-fail ((oks (list bool)) (i i64)) -> i64
   (cond ((null oks) 0) ((car oks) (first-fail (cdr oks) (+ i 1))) (t i)))
@@ -930,11 +1086,13 @@
 (def main () -> i64
   (first-fail
     (list (test-distances) (test-flat-index) (test-hnsw-basic) (test-hnsw-delete) (test-hnsw-filtered)
+          (test-hnsw-filtered-dist) (test-hnsw-adaptive-dist)
           (test-recall 500 20 16 10 8 50 32 0.80 "HNSW-500x16d") (test-ivfsq8) (test-avec-codec) (test-determinism)
           (test-batch-build) (test-metrics) (test-simd-dots) (test-simd-beam) (test-simd-select) (test-flat-batch) (test-batch-dist)
           (test-flat-implicit-ids-insert) (test-l2-large-query-no-overflow) (test-l2-large-product-no-overflow)
           (test-l2-prescale-norm-weight) (test-hnsw-batch-dist-rescale) (test-flat-insert-chunked-overlay)
-          (test-high-dim-caps) (test-cap-pins))
+          (test-high-dim-caps) (test-cap-pins) (test-avec-exact-bytes) (test-avec-implicit-reencode)
+          (test-avec-padding-and-crc))
     1))
 
 ;; Runner entry: the VECTOR_SUITE_OK marker when every group passes, else the first failing group.
