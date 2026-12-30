@@ -13,11 +13,12 @@
   ;; TERM goes to the whole group first, then KILL after two seconds. The group is named -PID with no -- before it, since
   ;; dash rejects that. Until setsid has run there is no such group, so the job itself is the fallback. set +m keeps an
   ;; exported SHELLOPTS from making the job a group leader, for which setsid would fork, and stops job notices in stderr.
-  ;; The -- after setsid keeps a program name that begins with a dash from being read as an option.
+  ;; The -- after setsid keeps a program name that begins with a dash from being read as an option. The handler ignores
+  ;; TERM/INT/HUP first so timeout's follow-up group SIGTERM does not kill sleep 2 and print "Terminated" to stderr.
   (def- watchdog-sh () -> str
     (cat "set +m; s=\"$1\"; m=\"$2\"; shift 2; rm -f \"$m\"; p=\"\"; "
          "sig() { kill \"$1\" \"-$p\" 2>/dev/null || kill \"$1\" \"$p\" 2>/dev/null; }; "
-         "trap ': > \"$m\"; if [ -n \"$p\" ]; then sig -TERM; sleep 2; sig -KILL; fi; exit 124' TERM INT HUP; "
+         "trap 'trap \"\" TERM INT HUP; : > \"$m\"; if [ -n \"$p\" ]; then sig -TERM; sleep 2; sig -KILL; fi; exit 124' TERM INT HUP; "
          "if [ -n \"$s\" ]; then \"$s\" -- \"$@\" & p=$!; "
          "else set -m 2>/dev/null; case \"$-\" in *m*) ;; "
          "*) echo \"mlm_watchdog: no setsid, and this shell has no job control\" >&2; exit 97 ;; esac; "
