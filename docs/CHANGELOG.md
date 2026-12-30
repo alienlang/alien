@@ -2,7 +2,7 @@
 
 Daily engineering summaries of `main` since Alien's initial public snapshot (`9e1daddf40`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones. Every community GitHub PR and issue contributor is credited with their public `@handle` and clickable PR/issue link (with no cap on how many contributors are thanked; inline or cleanly grouped on high-volume days).
 
-**Coverage:** `2026-12-02` through `2026-12-28` (`27` complete days, `11,426` first-parent commits on `main`).
+**Coverage:** `2026-12-02` through `2026-12-29` (`28` complete days, `13,166` first-parent commits on `main` after the initial snapshot).
 
 ## Unreleased
 - **A100-80GB Pure-Alien PTX fused RecSys closer (`bench/ml/recsys/recsys_a100_fused_ptx.aln`):** Adds 20 Pure-Alien PTX kernels (0 `src/`/`lib/`/`ext/` edits, 0 C LOC) closing the standalone `fullstack_v2` A100 suite to `5/5` strict wins (`1.2672x` geomean, per-cell `1410 MHz` SM clock locked across both Alien and PyTorch) and raising the 15-cell A100 B2B composed pipeline suite from `9/15` (`1.1067x`) to `14/15` wins (`1.1926x`, `1` tie, `0` Active WIP). Adds full CPU + GPU analytical float64 oracle, 6/6 live CUDA 719 trap coverage, and 4/4 pure-CPU fail-closed `reduce_a100` refusal tests in `tests/ml/recsys/cuda_layers/m47_recsys_a100_fused_ptx_test.aln` (wired into `tests/ml/run_ml_tests.aln`).
@@ -31,6 +31,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **Touch C11 no longer includes the arena header:** Generated apps use the public execution-context record in
   `am_aot_rt.h`, retain inline fuel, depth and scalar comparisons, and preserve the first trap on direct vtable calls.
   Compiler checks cover the remaining runtime helper declarations and fresh/preexisting overflow and division traps.
+- **Linux system calls without C or libc:** Two Typed Alien-S files, [`linux_sys_x64.als`](../lib/os/linux_mods/linux_sys_x64.als) and
   [`linux_sys_a64.als`](../lib/os/linux_mods/linux_sys_a64.als) export 46 system calls under the same `als_linux_*` names.
   The leaves cover calls from `mount`, `clone` and `capset` through `sendmsg` with `SCM_RIGHTS`, `signalfd4` and `mmap`.
   The module [`os.linux_sys_ffi`](../lib/os/linux_mods/linux_sys_ffi.aln) wraps them for Alien programs, also on the `alienos` targets.
@@ -197,14 +198,6 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   servers can know different lists of voters for a while.
   - A write that waits while its leader loses its office was answered like one that is refused, though a later leader can
     commit it. `raft-write-outcome` says `unknown` for it. The functions that return a bool still give nil.
-- **Linux system calls without C or libc:** Two Typed Alien-S files,
-  [`linux_sys_x64.als`](../lib/os/linux_mods/linux_sys_x64.als) and
-  [`linux_sys_a64.als`](../lib/os/linux_mods/linux_sys_a64.als), export 41 system calls under the same `als_linux_*` names,
-  from `mount`, `clone` and `capset` to `sendmsg` with `SCM_RIGHTS`, `signalfd4` and `mmap`. The module
-  [`os.linux_sys_ffi`](../lib/os/linux_mods/linux_sys_ffi.aln) wraps them for Alien programs, also on the `alienos` targets.
-  It refuses arguments that the kernel would silently misread, such as a descriptor beyond 32 bits or a path with a zero
-  byte, and closes the descriptors of a message that arrives cut off. The tests run static programs on x86-64 and in
-  `qemu-aarch64`.
 - Touch's Android JNI bridge asks Typed Alien-S for AMBS gate storage and the chunk header size. `ext/touch/core/am_ambp_stream.h`,
   which only tests included, is gone. The reconcile suite compares the gate's records field for field with those of
   `am_layouts.als` on 64-bit targets and Wasm32, and the layout test pins every offset and size as a number.
@@ -4394,6 +4387,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and checks that the public opcodes and internal checkpoint exclusions cover every valid opcode.
 
 ## Daily Entries (Newest First)
+
+- **[2026-12-29](changelog/2026-12-29.md)** (1,740 commits):
+  - Retired Wasm ML C kernels, `ampk_pool.c`, `ampk_tok.c`, the Apple process shim, AMPK text dispatch, AUv3 lifecycle bodies, and parallel actor `--lib` hosts into [Typed Alien-S](alien-s.md); closed A100 [RecSys](ml/ml-recsys.md) `fullstack_v2` to 5/5 wins (`1.2672x` geomean) and 15-cell B2B to 14/15 wins (`1.1926x`) with 20 Pure-Alien PTX kernels; and landed browser `js_web_apis`, `TypedArrays`/`DataView`, `js_collections`, and a read-only stdio MCP server.
+  - Upgraded fault gates across codecs, ML, vault, Alien-S, [AlienDB](db.md), [AlienDB Mobile](db-mobile.md), media, [AlienTouch](touch.md), and game proofs so Lean's kernel refutes each theorem on a concrete input with a planted source fault while rejecting every counterexample on unedited source; added non-colliding Raft election slots, `unknown` write outcomes, and store `LOCK` hardening; enforced clean public commit hygiene and stale-chart pre-push checks; and landed Genoa ratchets through Wave-53 alongside Opus CELT, regex, Wasm VM, and Win64 parity wins.
+  - Across [`alienlang/*`](https://github.com/alienlang): `mobileos` landed AlienDroid-Lite Step 1 APK/DEX AOT, Obsidian UI/Arcade, TLS/HSTS, and a 1,500-case lock proof; `alien-harness` released `v0.7.0` through `v0.8.0`; `alien-migrate` released `v0.2.0` through `v0.4.0`; and `homebrew-tap` added `alien-migrate` and bumped `alien-harness`.
+  - Thanks to [@tuannx](https://github.com/tuannx) for ten landed PRs ([#48](https://github.com/alienlang/alien/pull/48), [#49](https://github.com/alienlang/alien/pull/49), [#50](https://github.com/alienlang/alien/pull/50), [#52](https://github.com/alienlang/alien/pull/52), [#55](https://github.com/alienlang/alien/pull/55), [#56](https://github.com/alienlang/alien/pull/56), [#70](https://github.com/alienlang/alien/pull/70)-[#73](https://github.com/alienlang/alien/pull/73)) and RFCs [#66](https://github.com/alienlang/alien/issues/66), [#68](https://github.com/alienlang/alien/issues/68); and to [@tony-aikit](https://github.com/tony-aikit) for Win64 issues [#74](https://github.com/alienlang/alien/issues/74)-[#78](https://github.com/alienlang/alien/issues/78) and PRs [#79](https://github.com/alienlang/alien/pull/79)-[#81](https://github.com/alienlang/alien/pull/81). [Full credits](changelog/2026-12-29.md#community-and-project-credits).
 
 - **[2026-12-28](changelog/2026-12-28.md)** (1,595 commits):
   - [Typed Alien-S](alien-s.md) added x86-64 ELF AVX2/FMA3/F16C 256-bit SIMD and `f16`/`bf16`, per-leaf symbol visibility (verified on ELF64/Mach-O64), and over-aligned stack buffers, borrow tables, and typed C callbacks (`--allow-extern-c`) under `--verify-ir` (bringing the compiler to 280 modules). Retired `am_vm.c`, the [AlienTouch](touch.md) C codec and AMBS stream C code, and four C preload/probe files (558 lines) into Typed Alien-S, while preserving explicit module exports and profile-determined return-SROA budgets.
