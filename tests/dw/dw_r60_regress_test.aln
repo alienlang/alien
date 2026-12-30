@@ -1229,6 +1229,167 @@
 (def- fill-desc-f32 ((v !f32-vec) (i i64) (n i64)) -> f32-vec
   (if (fx>= i n) v (fill-desc-f32 (f32-vec-set v i (f64 (fx- n i))) (fx+ i 1) n)))
 
+;; True when top-K entry a ranks before b: total score order descending, then ascending id.
+(def- mbtopk-better ((a (pair i64 f64)) (b (pair i64 f64))) -> bool
+  (let ((c (s/dw-f64-cmp-total (cdr a) (cdr b)))) (or (fx> c 0) (and (fx= c 0) (fx< (car a) (car b))))))
+
+;; Reversed prefix a in front of b, for the naive top-K oracle.
+(def- mbtopk-revapp ((a (list (pair i64 f64))) (b (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (null a) b (mbtopk-revapp (cdr a) (cons (car a) b))))
+
+;; Insert e into the oracle's sorted list, which is the quadratic algorithm the heap replaced.
+(def- mbtopk-ins ((e (pair i64 f64)) (xs (list (pair i64 f64))) (acc (list (pair i64 f64))))
+                 -> (list (pair i64 f64))
+  (cond
+    ((null xs) (reverse (cons e acc)))
+    ((mbtopk-better e (car xs)) (mbtopk-revapp acc (cons e xs)))
+    (t (mbtopk-ins e (cdr xs) (cons (car xs) acc)))))
+
+;; First k entries of xs, in order.
+(def- mbtopk-take ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (mbtopk-take (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Deterministic row score with ties, NaN, both infinities and -0.0 in every trial.
+(def- mbtopk-score ((i i64) (tr i64)) -> f64
+  (let ((m (fxmod (fx+ (fx* i 37) (fx* tr 101)) 23)))
+    (cond
+      ((fx= m 0) (f64/ 0.0 0.0))
+      ((fx= m 1) (f64/ 1.0 0.0))
+      ((fx= m 2) (f64/ -1.0 0.0))
+      ((fx= m 3) -0.0)
+      (t (f64 (fx- (fxmod (fx+ (fx* i 2654435761) tr) 17) 8))))))
+
+;; Fill one oracle trial: duplicate ids, three categories, and the sorted category-1 oracle.
+(def- mbtopk-fill ((ids !i64-vec) (flat !f32-vec) (cats !i32-vec) (i i64) (n i64) (tr i64)
+                   (acc (list (pair i64 f64))))
+                  -> (tuple i64-vec f32-vec i32-vec (list (pair i64 f64)))
+  (if (fx>= i n)
+    (vec ids flat cats acc)
+    (let* ((id (fxmod (fx+ (fx* i 13) (fx* tr 7)) 29)) (sc (mbtopk-score i tr)) (cat (fxmod i 3)))
+      (mbtopk-fill (i64-vec-set ids i id) (f32-vec-set flat i sc) (i32-vec-set cats i cat) (fx+ i 1) n tr
+                   (if (fx= cat 1) (mbtopk-ins (cons id sc) acc nil) acc)))))
+
+;; True when two top-K results agree on every id and on every score under the total order.
+(def- mbtopk-eq ((a (list (pair i64 f64))) (b (list (pair i64 f64)))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (and (fx= (car (car a)) (car (car b)))
+            (fx= (s/dw-f64-cmp-total (cdr (car a)) (cdr (car b))) 0)
+            (mbtopk-eq (cdr a) (cdr b))))))
+
+;; One oracle trial at every K in ks, from K=1 through K far past the filtered row count.
+(def- mbtopk-ks ((x (tuple i64-vec f32-vec i32-vec (list (pair i64 f64)))) (ks (list i64))) -> bool
+  (if (null ks)
+    t
+    (and (mbtopk-eq (mb/dw-ann-exact-simd-topk (vec-ref x 0) (vec-ref x 2) (vec-ref x 1) 1 1 1
+                                               (f32-vec-make 1 1.0) (car ks))
+                    (mbtopk-take (vec-ref x 3) (car ks) nil))
+         (mbtopk-ks x (cdr ks)))))
+
+;; Oracle trials tr..89, each with its own size, duplicate ids and score pattern.
+(def- mbtopk-trials ((tr i64)) -> bool
+  (if (fx>= tr 90)
+    t
+    (let ((n (fx+ 1 (fxmod (fx* tr 31) 90))))
+      (and (mbtopk-ks (mbtopk-fill (i64-vec-make n 0) (f32-vec-make n 0.0) (i32-vec-make n 0) 0 n tr nil)
+                      (list 1 2 3 5 8 13 30 89 90 500))
+           (mbtopk-trials (fx+ tr 1))))))
+
+;; Fill f32-vec with ascending scores 0..n-1, so every row enters a top K that grows with n.
+(def- mbtopk-asc ((v !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v (mbtopk-asc (f32-vec-set v i (f64 i)) (fx+ i 1) n)))
+
+;; Build a 4-d 8-cluster dataset (240 rows, 30/cluster) on cube corners (+/-10)^3 x [-3..3] with ties & dup ids.
+(def- mbivf-fill ((ids !i64-vec) (cats !i32-vec) (flat !f32-vec) (i i64) (n i64)) -> (tuple i64-vec i32-vec f32-vec)
+  (if (fx>= i n)
+    (vec ids cats flat)
+    (let* ((cl (fxmod i 8))
+           (c0 (if (fx= (fxand cl 1) 0) 10.0 -10.0))
+           (c1 (if (fx= (fxand cl 2) 0) 10.0 -10.0))
+           (c2 (if (fx= (fxand cl 4) 0) 10.0 -10.0))
+           (c3 (f64 (fx- (fxmod i 7) 3)))
+           (b (fx* i 4))
+           (id (fxmod (fx* i 17) 53))
+           (cat (fxmod i 3)))
+      (mbivf-fill (i64-vec-set ids i id) (i32-vec-set cats i cat)
+                  (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set flat b c0) (fx+ b 1) c1) (fx+ b 2) c2) (fx+ b 3) c3)
+                  (fx+ i 1) n))))
+
+;; Independent 4D dot product and L2-squared distance.
+(def- mbivf-dot4 ((flat f32-vec) (off i64) (q f32-vec)) -> f64
+  (f64+ (f64+ (f64* (f32-vec-ref flat off) (f32-vec-ref q 0))
+              (f64* (f32-vec-ref flat (fx+ off 1)) (f32-vec-ref q 1)))
+        (f64+ (f64* (f32-vec-ref flat (fx+ off 2)) (f32-vec-ref q 2))
+              (f64* (f32-vec-ref flat (fx+ off 3)) (f32-vec-ref q 3)))))
+
+;; Nearest cluster index of row i (by inner product / L2 against the 8 cube corners: exact match to IVF assignment).
+(def- mbivf-row-best-c ((flat f32-vec) (off i64) (cents f32-vec) (c i64) (nl i64) (best-c i64) (best-d f64)) -> i64
+  (if (fx>= c nl) best-c
+    (let* ((co (fx* c 4))
+           (d0 (f64- (f32-vec-ref flat off) (f32-vec-ref cents co)))
+           (d1 (f64- (f32-vec-ref flat (fx+ off 1)) (f32-vec-ref cents (fx+ co 1))))
+           (d2 (f64- (f32-vec-ref flat (fx+ off 2)) (f32-vec-ref cents (fx+ co 2))))
+           (d3 (f64- (f32-vec-ref flat (fx+ off 3)) (f32-vec-ref cents (fx+ co 3))))
+           (d (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3)))))
+      (mbivf-row-best-c flat off cents (fx+ c 1) nl (if (f64< d best-d) c best-c) (if (f64< d best-d) d best-d)))))
+
+(def- mbivf-in-list ((v i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= v (car xs)) t) (t (mbivf-in-list v (cdr xs)))))
+
+(def- mbivf-rank-c ((cents f32-vec) (q f32-vec) (c i64) (nl i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (fx>= c nl) acc
+    (mbivf-rank-c cents q (fx+ c 1) nl (mbtopk-ins (cons c (mbivf-dot4 cents (fx* c 4) q)) acc nil))))
+
+(def- mbivf-cids ((xs (list (pair i64 f64))) (k i64) (acc (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (mbivf-cids (cdr xs) (fx- k 1) (cons (car (car xs)) acc))))
+
+;; Reference top-K over all rows whose assigned centroid is in cids and whose category is in [cat-lo, cat-hi].
+(def- mbivf-ref-rows ((ids i64-vec) (cats i32-vec) (flat f32-vec) (cents f32-vec) (cids (list i64))
+                      (cat-lo i64) (cat-hi i64) (q f32-vec) (i i64) (n i64) (acc (list (pair i64 f64))))
+                     -> (list (pair i64 f64))
+  (if (fx>= i n) acc
+    (let* ((cat (i32-vec-ref cats i))
+           (cid (mbivf-row-best-c flat (fx* i 4) cents 0 8 0 1.0e300)))
+      (mbivf-ref-rows ids cats flat cents cids cat-lo cat-hi q (fx+ i 1) n
+        (if (and (fx>= cat cat-lo) (fx<= cat cat-hi) (mbivf-in-list cid cids))
+          (mbtopk-ins (cons (i64-vec-ref ids i) (mbivf-dot4 flat (fx* i 4) q)) acc nil)
+          acc)))))
+
+;; Multi-list IVF merge check: 8 non-trivial clusters (30 rows each), partial nprobe=4, K=45 (> 1 list, < total).
+(def- check-ivf-multilist-oracle () -> bool
+  (let* ((d (mbivf-fill (i64-vec-make 240 0) (i32-vec-make 240 0) (f32-vec-make 960 0.0) 0 240))
+         (ids (vec-ref d 0)) (cats (vec-ref d 1)) (flat (vec-ref d 2))
+         (idx (mb/dw-ann-ivf-build ids cats flat 4 8))
+         (cents (mb/dwannivfindex-centroids idx))
+         (q (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 4 1.0) 1 0.5) 2 -0.25) 3 0.75))
+         (cids (mbivf-cids (mbivf-rank-c cents q 0 8 nil) 4 nil))
+         (ref45 (mbtopk-take (mbivf-ref-rows ids cats flat cents cids 0 1 q 0 240 nil) 45 nil))
+         (got45 (mb/dw-ann-ivf-topk-filtered idx 0 1 q 45 4))
+         (ref150 (mbtopk-take (mbivf-ref-rows ids cats flat cents cids 0 2 q 0 240 nil) 150 nil))
+         (got150 (mb/dw-ann-ivf-topk-filtered idx 0 2 q 150 4)))
+    (and (fx= (length got45) 45) (mbtopk-eq got45 ref45)
+         (fx= (length got150) 120) (mbtopk-eq got150 ref150))))
+
+;; Pins exact and IVF top-K scaling (32k rows, K=16k) plus exact match on ties and multi-list IVF.
+(def- check-ml-topk-heap () -> bool !io
+  (let* ((n 32000)
+         (ids (fill-seq-i64 (i64-vec-make n 0) 0 n))
+         (cats (i32-vec-make n 1))
+         (flat (mbtopk-asc (f32-vec-make n 0.0) 0 n))
+         (q (f32-vec-make 1 1.0))
+         (t0 (sys-time-ns))
+         (r (mb/dw-ann-exact-simd-topk ids cats flat 1 0 10 q 16000))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (idx (mb/dw-ann-ivf-build ids cats flat 1 64))
+         (ivf (mb/dw-ann-ivf-topk-filtered idx 0 10 q 16000 64)))
+    (and (mbtopk-trials 0) (check-ivf-multilist-oracle)
+         (fx= (length r) 16000)
+         (fx= (car (car r)) 31999)
+         (fx= (car (car (cdr r))) 31998)
+         (fx< ms 500)
+         (mbtopk-eq ivf r))))
+
 ;; Verify ml_bridge NaN order-independence, 61-bit IVF wrap guard, and O(1)-stack Top-K / stripe export.
 (def- check-ml-bridge-regressions () -> bool
   (let* ((nan (f64/ 0.0 0.0))
@@ -1261,7 +1422,7 @@
 
 ;; Group 12: ml_bridge NaN/61b/O(1)-stack + query_dsl/aql_exec_cd/aql_exec_ext/aql_exec_fast/exec_agg/exec_join O(1)-stack loops.
 (def- test-dw-wasm32-nan-wrap-regressions () -> i64 (!io)
-  (let* ((ok-mb (check-ml-bridge-regressions))
+  (let* ((ok-mb (and (check-ml-bridge-regressions) (check-ml-topk-heap)))
          (nch 2500)
          (sc-qd (th/ok-or-die (s/dw-make-schema "qd"
                                 (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef "k" (s/DwI32) nil))

@@ -279,41 +279,81 @@
     (let ((cs (s/dw-f64-cmp-total sc hsc)))
       (or (fx> cs 0) (and (fx= cs 0) (fx< id hid)))))
 
-  ;; Self-tail bounded Top-K insertion loop (O(1) Wasm32 stack, total NaN-safe ordering).
-  (def- topk-ins-lp ((id i64) (sc f64) (xs (list (pair i64 f64))) (rem i64)
-                     (done bool) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (cond
-      ((fx<= rem 0) (reverse acc))
-      ((null xs) (reverse (if done acc (cons (cons id sc) acc))))
-      ((and (not done) (topk-better-p id sc (car (car xs)) (cdr (car xs))))
-       (topk-ins-lp id sc xs (fx- rem 1) t (cons (cons id sc) acc)))
-      (t (topk-ins-lp id sc (cdr xs) (fx- rem 1) done (cons (car xs) acc)))))
+  ;; Bounded top-K heap in one affine vector: lanes 0..k-1 hold (id . score) entries with the worst entry
+  ;; (lowest score under the total order, highest id on a tie) at the root, and lane k holds the live size,
+  ;; or -1 once a scan meets an id outside the fixnum range that it cannot prune. Keeping the best K in a
+  ;; sorted list instead copied up to K pairs for every accepted row, so a search whose K grew with the
+  ;; matrix was quadratic; the heap accepts a row in O(log K) and still exposes the exact K-th score at
+  ;; its root, which is what decides whether a row is pruned before its id is checked.
+  (def- topk-heap-new ((k i64)) -> (!vec (pair i64 f64)) (vec-make (fx+ k 1) (cons 0 0.0)))
 
-  ;; Insert (id . score) into bounded Top-K descending list (ties broken by ascending id).
-  (def- topk-ins ((id i64) (sc f64) (xs (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
-    (if (fx<= k 0) nil (topk-ins-lp id sc xs k nil nil)))
+  ;; Live size of a top-K heap of capacity k (-1 after an unprunable non-fixnum id).
+  (def- topk-heap-sz ((h (&vec (pair i64 f64))) (k i64)) -> i64 (car (at h k)))
 
-  ;; Return the last element's score from a non-empty list in O(k) constant stack.
-  (def- list-last-score ((xs (list (pair i64 f64)))) -> f64
-    (if (null (cdr xs)) (cdr (car xs)) (list-last-score (cdr xs))))
+  ;; True when entry a ranks strictly below entry b in the descending top-K order.
+  (def- topk-worse-p ((a (pair i64 f64)) (b (pair i64 f64))) -> bool
+    (topk-better-p (car b) (cdr b) (car a) (cdr a)))
+
+  ;; Sift entry up from position i of heap h, moving better parents down.
+  (def- topk-sift-up ((h (!vec (pair i64 f64))) (i i64) (e (pair i64 f64))) -> (!vec (pair i64 f64))
+    (if (fx<= i 0)
+      (put h 0 e)
+      (let* ((p (fxshr (fx- i 1) 1)) (par (at h p)))
+        (if (topk-worse-p e par)
+          (topk-sift-up (put h i par) p e)
+          (put h i e)))))
+
+  ;; Sift entry down from position i of a heap of sz entries, moving the worse child up.
+  (def- topk-sift-down ((h (!vec (pair i64 f64))) (i i64) (sz i64) (e (pair i64 f64)))
+                       -> (!vec (pair i64 f64))
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        (put h i e)
+        (let* ((r (fx+ l 1)) (le (at h l))
+               (ch (if (and (fx< r sz) (topk-worse-p (at h r) le)) r l))
+               (ce (at h ch)))
+          (if (topk-worse-p ce e)
+            (topk-sift-down (put h i ce) ch sz e)
+            (put h i e))))))
+
+  ;; Offer (id . score) to a heap of capacity k: it joins while the heap has room, and afterwards only
+  ;; when it beats the root, so a tie keeps the smaller id exactly as the sorted list did.
+  (def- topk-heap-push ((h (!vec (pair i64 f64))) (k i64) (e (pair i64 f64))) -> (!vec (pair i64 f64))
+    (let ((sz (car (at h k))))
+      (cond
+        ((fx< sz k) (put (topk-sift-up h sz e) k (cons (fx+ sz 1) 0.0)))
+        ((topk-better-p (car e) (cdr e) (car (at h 0)) (cdr (at h 0)))
+         (topk-sift-down h 0 k e))
+        (t h))))
+
+  ;; Drain a heap of capacity k worst first onto acc, which leaves the result in descending order.
+  (def- topk-heap-drain ((h (!vec (pair i64 f64))) (k i64) (acc (list (pair i64 f64))))
+                        -> (list (pair i64 f64))
+    (let ((sz (car (at h k))))
+      (if (fx<= sz 0)
+        acc
+        (let* ((root (at h 0)) (sz1 (fx- sz 1)) (last (at h sz1))
+               ((h1 (!vec (pair i64 f64)))
+                (put (if (fx= sz1 0) h (topk-sift-down h 0 sz1 last)) k (cons sz1 0.0))))
+          (topk-heap-drain h1 k (cons root acc))))))
 
   ;; Maintain top-K across filtered flat [N, D] f32 matrix using AVX2 i32-vec-filter-range on cat first!
+  ;; A row below the root score of a full heap is pruned before its id is read, so an id outside the
+  ;; fixnum range only fails the search (size lane -1) when its score could have entered the top K.
   (def- exact-sel-loop ((ids i64-vec) (flat f32-vec) (sel i32-vec) (q f32-vec) (d i64) (lim4 i64)
-                        (j i64) (ns i64) (k i64) (min-s f64) (len-a i64) (acc (list (pair i64 f64))))
-                        -> (list (pair i64 f64))
+                        (j i64) (ns i64) (k i64) (h (!vec (pair i64 f64))))
+                        -> (!vec (pair i64 f64))
     (if (fx>= j ns)
-      acc
+      h
       (let* ((r (i32-vec-ref sel j))
              (sc (dot-f32-4x flat (fx* r d) q 0 lim4 d 0.0)))
-        (if (and (fx>= len-a k) (fx< (s/dw-f64-cmp-total sc min-s) 0))
-          (exact-sel-loop ids flat sel q d lim4 (fx+ j 1) ns k min-s len-a acc)
+        (if (and (fx>= (car (at h k)) k) (fx< (s/dw-f64-cmp-total sc (cdr (at h 0))) 0))
+          (exact-sel-loop ids flat sel q d lim4 (fx+ j 1) ns k h)
           (let ((rid (i64-vec-ref ids r)))
             (if (not (fixnump rid))
-              nil
-              (let* ((acc2 (topk-ins rid sc acc k))
-                     (nl (if (fx< len-a k) (fx+ len-a 1) k))
-                     (nm (if (fx>= nl k) (list-last-score acc2) min-s)))
-                (exact-sel-loop ids flat sel q d lim4 (fx+ j 1) ns k nm nl acc2))))))))
+              (put h k (cons -1 0.0))
+              (exact-sel-loop ids flat sel q d lim4 (fx+ j 1) ns k
+                              (topk-heap-push h k (cons rid sc)))))))))
 
   ;; Fast filtered exact Top-K inner-product search over dense [N, D] f32-vec + i32 category filter!
   ;; Validates all array shapes fail-closed (returning nil on empty/mismatched shapes) and prunes via AVX2 first!
@@ -325,9 +365,12 @@
               (fx< (f32-vec-len query) d)
               (fx> n (fx/ (f32-vec-len flat) d)))
         nil
-        (let ((sel (i32-vec-filter-range cats 0 n cat-lo cat-hi))
-              (lim4 (fxand d -4)))
-          (exact-sel-loop ids flat sel query d lim4 0 (i32-vec-len sel) k (f64/ -1.0 0.0) 0 nil)))))
+        (let* ((sel (i32-vec-filter-range cats 0 n cat-lo cat-hi))
+               (ns (i32-vec-len sel)) (kk (if (fx< k ns) k ns)))
+          (if (fx<= kk 0)
+            nil
+            (let (((h (!vec (pair i64 f64))) (exact-sel-loop ids flat sel query d (fxand d -4) 0 ns kk (topk-heap-new kk))))
+              (if (fx< (topk-heap-sz h kk) 0) nil (topk-heap-drain h kk nil))))))))
 
   ;; Partitioned IVF-Flat Hybrid ANN Index (centroids + per-cluster compact ids, cats & flat f32 embeddings).
   (struct DwAnnIvfIndex
@@ -425,36 +468,42 @@
                (t3 (build-ivf-lists ids cats flat d assign 0 nl n (pvec-empty) (pvec-empty) (pvec-empty))))
           (make-dwannivfindex d nl cents (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2))))))
 
-  ;; Score all centroids against query and select top nprobe cluster ids.
+  ;; Score all centroids against query and select top nprobe cluster ids, in descending score order.
   (def- score-centroids ((cents f32-vec) (q f32-vec) (d i64) (lim4 i64) (c i64) (nlist i64)
-                         (nprobe i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+                         (nprobe i64) (h (!vec (pair i64 f64)))) -> (list (pair i64 f64))
     (if (fx>= c nlist)
-      acc
+      (topk-heap-drain h nprobe nil)
       (let ((sc (dot-f32-4x cents (fx* c d) q 0 lim4 d 0.0)))
-        (score-centroids cents q d lim4 (fx+ c 1) nlist nprobe (topk-ins c sc acc nprobe)))))
+        (score-centroids cents q d lim4 (fx+ c 1) nlist nprobe (topk-heap-push h nprobe (cons c sc))))))
+
+  ;; Rows held by the probed lists, capped at k so the heap never sizes itself by an unbounded request.
+  (def- probe-rows ((idx DwAnnIvfIndex) (probes (list (pair i64 f64))) (k i64) (acc i64)) -> i64
+    (if (or (null probes) (fx>= acc k))
+      acc
+      (let ((m (i64-vec-len (pvec-ref (dwannivfindex-list-ids idx) (car (car probes))))))
+        (probe-rows idx (cdr probes) k (if (fx>= m (fx- k acc)) k (fx+ acc m))))))
 
   ;; Probe selected IVF inverted lists with AVX2 category filter pushdown & exact Top-K accumulation!
+  ;; One heap spans every list, so the pruning score is the true K-th score across the lists read so far.
   (def- probe-ivf-lists ((idx DwAnnIvfIndex) (probes (list (pair i64 f64))) (cat-lo i64) (cat-hi i64)
-                         (q f32-vec) (d i64) (lim4 i64) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+                         (q f32-vec) (d i64) (lim4 i64) (k i64) (h (!vec (pair i64 f64))))
+                        -> (list (pair i64 f64))
     (if (null probes)
-      acc
+      (topk-heap-drain h k nil)
       (let* ((cid (car (car probes)))
              (lids (pvec-ref (dwannivfindex-list-ids idx) cid))
              (lcats (pvec-ref (dwannivfindex-list-cats idx) cid))
              (lvecs (pvec-ref (dwannivfindex-list-vecs idx) cid))
              (m (i64-vec-len lids)))
         (if (or (fx< (i32-vec-len lcats) m) (fx> m (fx/ (f32-vec-len lvecs) d)))
-          (probe-ivf-lists idx (cdr probes) cat-lo cat-hi q d lim4 k acc)
+          (probe-ivf-lists idx (cdr probes) cat-lo cat-hi q d lim4 k h)
           (let* ((sel (if (fx> m 0) (i32-vec-filter-range lcats 0 m cat-lo cat-hi) (i32-vec-make 0 0)))
                  (ns (i32-vec-len sel))
-                 (cur-len (length acc))
-                 (min-s (if (fx>= cur-len k) (list-last-score acc) (f64/ -1.0 0.0)))
-                 (acc2 (if (fx> ns 0)
-                         (exact-sel-loop lids lvecs sel q d lim4 0 ns k min-s cur-len acc)
-                         acc)))
-            (if (and (fx> ns 0) (null acc2))
+                 ((h1 (!vec (pair i64 f64)))
+                  (if (fx> ns 0) (exact-sel-loop lids lvecs sel q d lim4 0 ns k h) h)))
+            (if (fx< (topk-heap-sz h1 k) 0)
               nil
-              (probe-ivf-lists idx (cdr probes) cat-lo cat-hi q d lim4 k acc2)))))))
+              (probe-ivf-lists idx (cdr probes) cat-lo cat-hi q d lim4 k h1)))))))
 
   ;; Execute Hybrid IVF-Flat Filtered ANN_TOPK (`WHERE cat in [cat-lo..cat-hi] ORDER BY dot(emb, q) DESC LIMIT k`)!
   (def dw-ann-ivf-topk-filtered ((idx DwAnnIvfIndex) (cat-lo i64) (cat-hi i64)
@@ -469,5 +518,6 @@
         nil
         (let* ((lim4 (fxand d -4))
                (np (if (fx> nprobe nl) nl nprobe))
-               (probes (score-centroids (dwannivfindex-centroids idx) query d lim4 0 nl np nil)))
-          (probe-ivf-lists idx probes cat-lo cat-hi query d lim4 k nil))))))
+               (probes (score-centroids (dwannivfindex-centroids idx) query d lim4 0 nl np (topk-heap-new np)))
+               (kk (probe-rows idx probes k 0)))
+          (if (fx<= kk 0) nil (probe-ivf-lists idx probes cat-lo cat-hi query d lim4 kk (topk-heap-new kk))))))))
