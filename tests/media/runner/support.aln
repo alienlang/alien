@@ -1,7 +1,7 @@
 ;;; Shared process, build, record, and step helpers for the media test runner.
 
 (module runner.support
-  (export media-step! clear-media-step! media-jobs media-mutant-jobs print-unit-result run-unit-pool run-unit-stages run-pool-children pool-guard-ok? order-problem timeout-s timeout-path alien-run
+  (export media-step! clear-media-step! media-jobs media-mutant-jobs media-pool-env media-suite-env print-unit-result run-unit-pool run-unit-stages run-pool-children pool-guard-ok? order-problem timeout-s timeout-path alien-run
           words last-byte terminal-record hex64? lines-of show build build-quiet cleared-p
           pass-skips child-skips count-skips native-quiet dir-files with-ext add-results)
   (import runner.support_mods.environment :as env)
@@ -78,6 +78,12 @@
 
   ;; Width of the protected presubmit mutant pool.
   (def media-mutant-jobs ((jobs i64)) -> i64 !exec (env/media-mutant-jobs jobs))
+
+  ;; Environment pairs bounding compiler workers inside a pool of jobs children.
+  (def media-pool-env ((jobs i64)) -> (list (pair str str)) !exec (env/media-pool-env jobs))
+
+  ;; The compiler worker budget a suite child carries for its builds alone.
+  (def media-suite-env ((jobs i64)) -> (list (pair str str)) !exec (env/media-suite-env jobs))
 
   ;; Prints a pool unit's exact terminal record.
   (def print-unit-result ((name str) (r (list i64))) -> i64 !io (pools/print-unit-result name r))

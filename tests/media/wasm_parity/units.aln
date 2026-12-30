@@ -4,7 +4,7 @@
   (import sh :as sh)
   (import wasm_web_sdk_checks :as web)
   (import wasm_parity.probes :only (promoted-probes))
-  (import runner.support :only (print-unit-result))
+  (import runner.support :only (print-unit-result media-pool-env))
   (import wasm_parity.transport :only (step! clear-step! run-one-probe run-neg-selftest))
   (import wasm_parity.checks :only (run-extra))
   (export engine-arg engine-of unit-specs probe-for websdk-marker run-one-unit)
@@ -20,14 +20,14 @@
   ;; One run-parallel spec per unit: this script re-entered with --unit and the already verified engines,
   ;; so children neither re-probe nor re-print the engine verdicts.
   (def unit-specs ((self str) (tmp str) (alien str) (js str) (node-st (pair str str)) (bun-st (pair str str))
-                    (names (list str)) (acc (list (vec any)))) -> (list (vec any))
+                    (jobs i64) (names (list str)) (acc (list (vec any)))) -> (list (vec any)) !exec
     (if (null names)
       (reverse acc)
-      (unit-specs self tmp alien js node-st bun-st (cdr names)
+      (unit-specs self tmp alien js node-st bun-st jobs (cdr names)
                   (cons (vec (car names)
                              (list self "--unit" (car names) tmp alien js (car node-st) (engine-arg (cdr node-st))
                                    (car bun-st) (engine-arg (cdr bun-st)))
-                             (list (cons "ALIEN_MEDIA_WORKER" (car names))) "." 3600)
+                             (append (list (cons "ALIEN_MEDIA_WORKER" (car names))) (media-pool-env jobs)) "." 3600)
                         acc))))
 
   ;; The promoted probe tagged tag, or nil.
@@ -55,6 +55,9 @@
                        (w (web/run-web-sdk-check alien tmp node-st bun-st))
                        (_ (write-file (websdk-marker tmp) (cat (str (nth 1 w)) "\n"))))
                   (list (nth 0 w) 0)))
+               ((equal name "wasm-studio")
+                (progn (step! "media wasm32 studio")
+                       (list (web/run-studio-e2e-check alien tmp node-st bun-st) 0)))
                ((equal name "wasm-neg-selftest")
                 (progn (step! "media wasm32 negative transport self-tests")
                        (run-neg-selftest alien tmp js node-st bun-st)))

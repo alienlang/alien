@@ -3,15 +3,22 @@
 (module wasm_parity.suite
   (import sh :as sh)
   (import wasm_parity.probes :only (promoted-probes filter-probes probe-partition-check))
-  (import runner.support :only (media-jobs run-unit-pool))
+  (import runner.support :only (media-jobs run-unit-stages))
   (import wasm_parity.transport :only (clear-step! js-harness-src))
-  (import wasm_parity.ordering :only (probe-unit-names extra-units extra-order longest-first probe-unit-order))
+  (import wasm_parity.ordering :only (probe-unit-names extra-units longest-first unit-order))
   (import wasm_parity.units :only (unit-specs websdk-marker))
   (export run-parity-suite)
 
-  ;; Builds and runs the selected parity probes after engine preflight succeeds. The probe pool finishes
-  ;; before the focused checks start, because isolation reads finished probe artifacts; a partition failure
-  ;; still stops everything, exactly as the serial runner did.
+  ;; names without the isolation check, which needs every probe artifact finished first.
+  (def- without-isolation ((names (list str)) (acc (list str))) -> (list str)
+    (cond ((null names) (reverse acc))
+          ((equal (car names) "wasm-isolation") (without-isolation (cdr names) acc))
+          (t (without-isolation (cdr names) (cons (car names) acc)))))
+
+  ;; Builds and runs the selected parity probes after engine preflight succeeds. Probes and focused checks
+  ;; share one pool under one inventory, because only isolation reads finished probe artifacts and every
+  ;; other check writes files that carry its own stem, so isolation alone keeps a stage after the pool.
+  ;; A partition failure still stops everything, exactly as the serial runner did.
   (def run-parity-suite ((alien str) (tmp str) (part str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((js (sh/path-join tmp "run_wasm_parity.js"))
            (_ (write-file js (js-harness-src)))
@@ -21,15 +28,16 @@
            (self (car (sys-argv)))
            (probes (probe-unit-names (filter-probes ps 0 part nil)))
            (extras (extra-units part))
+           (names (append probes extras))
+           (merged (without-isolation names nil))
            (pools (if (fx> f-part 0)
                     (list f-part 0)
-                    (let* ((a (run-unit-pool jobs "wasm32 probes" probes
-                                             (unit-specs self tmp alien js node-st bun-st
-                                                         (longest-first probes (probe-unit-order)) nil)))
-                           (b (run-unit-pool jobs "wasm32 checks" extras
-                                             (unit-specs self tmp alien js node-st bun-st
-                                                         (longest-first extras (extra-order)) nil))))
-                      (list (+ (nth 0 a) (nth 0 b)) 0))))
+                    (run-unit-stages "wasm32" names
+                                     (list (vec jobs (unit-specs self tmp alien js node-st bun-st jobs
+                                                                 (longest-first merged (unit-order)) nil))
+                                           (vec 1 (unit-specs self tmp alien js node-st bun-st jobs
+                                                              (if (member "wasm-isolation" names)
+                                                                (list "wasm-isolation") nil) nil))))))
            (rt (if (and (not (equal part "wasm-a")) (sh/file-p (websdk-marker tmp))
                         (string-eq-at (read-file (websdk-marker tmp)) 0 "1"))
                  1

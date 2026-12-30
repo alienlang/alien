@@ -13,9 +13,10 @@
 ;;; modules, so alternating balances compile time), the three probes
 ;;; whose artifacts the decode-only isolation check reads stay together in wasm-a with that check, and the
 ;;; remaining checks split between the parts. Every run verifies the partition before it compiles anything.
-;;; Probes fill one bounded pool longest-first (MEDIA_TEST_JOBS, else min(4, nproc)); the focused checks,
-;;; web SDK and negative self-tests fill a second pool because isolation reads the finished probe artifacts.
-;;; Both pools fail closed on anything but their exact inventory and print in canonical order.
+;;; Probes, the focused checks, the web SDK and the negative self-tests fill one bounded pool longest-first
+;;; (MEDIA_TEST_JOBS, else the media runner's default width), and isolation alone runs after it because it
+;;; reads the finished probe artifacts. The stages fail closed on anything but their exact inventory and
+;;; print in canonical order.
 ;;; The arg, ordering, unit and suite helpers live by topic under tests/media/wasm_parity/; this file
 ;;; keeps the entry point.
 

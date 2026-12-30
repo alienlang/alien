@@ -54,9 +54,11 @@
          "((res/Ok d) (let* ((im (jd/jpegdecoded-image d)) (b (img/image-bytes im))) "
          "(cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b))))))))"))
 
-  ;; Runs all 6 tight 512-page (32 MiB) JPEG decode & encode admission checks: 5 per Wave 10 Addendum Section 5.5, and an
-  ;; 8 megapixel gray picture whose tokens the encoder does not keep.
-  (def run-jpeg-w10-512-checks ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  ;; Runs one half of the 6 tight 512-page (32 MiB) JPEG admission checks: "dec" is the three decode cases
+  ;; and "enc" the three encode ones, including an 8 megapixel gray picture whose tokens the encoder does
+  ;; not keep. The halves write disjoint tags, so the pool runs them beside each other instead of leaving
+  ;; one unit as the part's tail; together they are exactly the Wave 10 Addendum Section 5.5 checks.
+  (def run-jpeg-w10-512-checks ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str)) (part str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((o2 (list "-O2"))
            (dec-imps (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n" (jpeg-synth-prelude)))
            (e-ref (cat "(let* ((o3m (jd/jpeg-opts (img/image-limits 4096 4096 8388608 3145728) nil)) "
@@ -91,10 +93,12 @@
            (e-enc-wide (cat "(match (img/image-make 8192 1024 1 8 (u8-vec-make 8388608 128)) ((res/Err e) (error e)) "
                             "((res/Ok im) (match (je/jpeg-encode-portable im 97 67108864) ((res/Err e) (error e)) "
                             "((res/Ok jpg) (cat (str (len jpg)) \":\" (psha jpg))))))")))
-      (gate-sum 0
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_base_1024x960" dec-imps (jpeg-512-dec-expr "1024 960 17 nil 11520")))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_prog_720x640" dec-imps (jpeg-512-dec-expr "720 640 34 t 1350")))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_dec_refusals" dec-imps e-ref))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_enc_640x480" enc-imps e-enc-ok))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_enc_refusal" enc-imps e-enc-ref))
-        (stage (run-jpeg-512-case alien tmp js node-st bun-st (list "-O1" "--wasm-compact") "jpeg_512_enc_8192x1024" enc-imps e-enc-wide))))))
+      (if (equal part "dec")
+        (gate-sum 0
+          (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_base_1024x960" dec-imps (jpeg-512-dec-expr "1024 960 17 nil 11520")))
+          (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_prog_720x640" dec-imps (jpeg-512-dec-expr "720 640 34 t 1350")))
+          (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_dec_refusals" dec-imps e-ref)))
+        (gate-sum 0
+          (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_enc_640x480" enc-imps e-enc-ok))
+          (stage (run-jpeg-512-case alien tmp js node-st bun-st o2 "jpeg_512_enc_refusal" enc-imps e-enc-ref))
+          (stage (run-jpeg-512-case alien tmp js node-st bun-st (list "-O1" "--wasm-compact") "jpeg_512_enc_8192x1024" enc-imps e-enc-wide)))))))

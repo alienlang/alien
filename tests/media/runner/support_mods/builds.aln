@@ -13,7 +13,9 @@
       (cond ((fx= (len (nth 0 b)) 0) (progn (pass-skips (lines-of (nth 1 b))) (pass-skips (lines-of (nth 2 b))) 0))
             (t (progn (print (cat "[FAIL] " label ": " (nth 0 b))) (show (nth 1 b) (nth 2 b)) 1)))))
 
-  ;; build without printing: (problem stdout stderr), where problem is "" when the build exited 0 and freshly wrote bin.
+  ;; build without printing: (problem stdout stderr), where problem is "" when the build exited 0 and freshly
+  ;; wrote bin. ALIEN_MEDIA_COMPILER_CAP, when a pool set it, bounds this compiler's workers alone, so a
+  ;; suite binary the same child runs afterwards isn't capped with it.
   (def build-quiet ((alien str) (flags (list str)) (file str) (bin str) (secs str)) -> (list str) (!exec !fs-ro !fs)
     (if (not (cleared-p bin))
       (list (cat "could not remove the earlier binary " bin " before rebuilding it") "" "")
@@ -23,7 +25,11 @@
                      ((equal file "tests/media/r5_m1i_jdec_test.aln") "io")
                      ((equal file "tests/media/r5_pool_cap_test.aln") "io,fs,actors")
                      (t "io,fs")))
-             (r (sh/exec-cmd (append (list (timeout-path) secs alien)
+             (w (sh/getenv "ALIEN_MEDIA_COMPILER_CAP"))
+             (cap (if (stringp w)
+                    (list "env" (cat "ALIEN_POOL_MAX_WORKERS=" w) (cat "ALIEN_PAR_WORKERS=" w))
+                    nil))
+             (r (sh/exec-cmd (append (append (list (timeout-path) secs) (append cap (list alien)))
                                      (append flags (list "--strict-types" "--caps" caps "--lib-dir" "lib" "--lib-dir" "tests/media" "--file" file "--bin" bin)))
                              ""))
              (rc (at r 0)))

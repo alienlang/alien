@@ -37,7 +37,7 @@
   (def run-one-suite ((alien str) (tmp str) (file str) (marker str) (full bool)) -> i64 (!io !fs !fs-ro !exec) (native_modes/run-one-suite alien tmp file marker full))
 
   ;; One run-parallel spec per suite: this runner re-entered with --suite.
-  (def suite-specs ((self str) (alien str) (tmp str) (full bool) (ss (list (list str))) (acc (list (vec any)))) -> (list (vec any)) (parallel_suites/suite-specs self alien tmp full ss acc))
+  (def suite-specs ((self str) (alien str) (tmp str) (full bool) (jobs i64) (ss (list (list str))) (acc (list (vec any)))) -> (list (vec any)) !exec (parallel_suites/suite-specs self alien tmp full jobs ss acc))
 
   ;; Prints each suite child's output in the canonical suite order; returns (failures skips).
   (def collect-suites ((rs (list any)) (ss (list (list str))) (tier str) (fails i64) (skips i64)) -> (list i64) (!io) (parallel_suites/collect-suites rs ss tier fails skips)))

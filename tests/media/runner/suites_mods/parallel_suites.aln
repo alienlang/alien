@@ -2,17 +2,18 @@
 (module runner.suites_mods.parallel_suites
   (export suite-specs collect-suites suite-child-ok suite-collect-ok?)
   (import sh :as sh)
-  (import runner.support :only (terminal-record show count-skips))
+  (import runner.support :only (terminal-record show count-skips media-suite-env))
   (import runner.suites_mods.record_fields :only (stem))
 
-  ;; One run-parallel spec per suite: this runner re-entered with --suite.
-  (def suite-specs ((self str) (alien str) (tmp str) (full bool) (ss (list (list str))) (acc (list (vec any))))
-    -> (list (vec any))
+  ;; One run-parallel spec per suite: this runner re-entered with --suite, with the compiler worker
+  ;; budget of the pool that will hold it (a serial mutant pool keeps its four workers).
+  (def suite-specs ((self str) (alien str) (tmp str) (full bool) (jobs i64) (ss (list (list str))) (acc (list (vec any))))
+    -> (list (vec any)) !exec
     (if (null ss)
       (reverse acc)
       (let* ((file (nth 0 (car ss)))
              (argv (list self "--suite" (if full "full" "fast") (sh/path-join tmp (stem file)) file (nth 1 (car ss)) alien)))
-        (suite-specs self alien tmp full (cdr ss) (cons (vec (stem file) argv nil "." 3600) acc)))))
+        (suite-specs self alien tmp full jobs (cdr ss) (cons (vec (stem file) argv (media-suite-env jobs) "." 3600) acc)))))
 
   ;; The suite result named name, or nil when the pool returned none.
   (def- suite-result-for ((rs (list any)) (name str)) -> any

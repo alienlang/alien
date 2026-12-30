@@ -7,8 +7,10 @@
 ;;; selects the same part when --part is absent (a different value in both places is a usage error).
 ;;; Suite children use isolated scratch directories and time and memory caps. The fast mutant suites run
 ;;; first in a pool of their own because their 60 s budget includes builds; every other phase then uses one
-;;; bounded pool of isolated units, longest-first, at MEDIA_TEST_JOBS or min(4, nproc) by default. Output always returns
-;;; to canonical order, and each pool fails closed unless it submitted its inventory exactly once.
+;;; bounded pool of isolated units, longest-first, at MEDIA_TEST_JOBS or min(8, nproc) by default, with a
+;;; compiler worker budget per child so nested compiler parallelism can't oversubscribe the runner.
+;;; Output always returns to canonical order, and each pool fails closed unless it submitted its inventory
+;;; exactly once.
 ;;; Fast runs -O2 and -O2 GC64K with 2,000 mutants per codec. --full or MEDIA_TIER=full adds -O1,
 ;;; -O1 GC64K and AArch64 -O2 under qemu-aarch64, with 100,000 mutants per codec. --fast overrides the environment.
 ;;; A GC64K mode runs the binary of its level with --gc-size at run time; a suite with its own xa-cli-main builds twice.
@@ -28,7 +30,7 @@
 (import runner.wasm :only (run-wasm-parity))
 (import run_media_mods.args :only (first-unknown-flag positional selected-part))
 (import run_media_mods.registry :only (suites-a-stems filter-suites suite-order unique-strs? strs-in? suite-stems suite-column))
-(import run_media_mods.execution :only (run-suites run-sdk-pool run-fresh-pool run-one-unit))
+(import run_media_mods.execution :only (run-suites run-sdk-fresh-pool run-one-unit))
 (import run_media_mods.reporting :only (runner-usage))
 
 ;; Every tests/media suite with its success marker; check-test-hygiene requires each test file to appear here.
@@ -116,13 +118,12 @@
     ((or (equal part "wasm-a") (equal part "wasm-b"))
      (progn (print "=== wasm32 build and runtime parity check ===") (media-step! "main" (cat "media " part ": wasm32 parity")) (run-wasm-parity alien tmp rt-flag part)))
     ((equal part "sdk")
-     (add-results (run-sdk-pool alien tmp full jobs) (run-fresh-pool alien tmp full oracles jobs)))
+     (run-sdk-fresh-pool alien tmp full oracles jobs))
     (t (let* ((fs (run-suites alien tmp full (suites) jobs))
-              (sdk (run-sdk-pool alien tmp full jobs))
+              (sdk (run-sdk-fresh-pool alien tmp full oracles jobs))
               (_ (print "=== wasm32 build and runtime parity check ==="))
-              (wp (run-wasm-parity alien tmp rt-flag ""))
-              (fresh (run-fresh-pool alien tmp full oracles jobs)))
-         (add-results fs (add-results sdk (add-results wp fresh)))))))
+              (wp (run-wasm-parity alien tmp rt-flag "")))
+         (add-results fs (add-results sdk wp))))))
 
 ;; Parent entry: self-check, then the whole suite or one --part slice of it, then the terminal record.
 (def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (rt-flag str) (part str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)

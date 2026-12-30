@@ -9,7 +9,7 @@
   (export run-extra)
 
   ;; Runs one focused check by its unit name. The decode-only isolation check reads the probe artifacts,
-  ;; so the entry point starts this pool only after the probe pool has finished; every other check writes
+  ;; so the entry point runs it in a stage of its own after the merged pool; every other check writes
   ;; only files that carry its own stem. An unknown name fails closed.
   (def run-extra ((name str) (alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str)))
       -> i64 (!io !fs !fs-ro !exec)
@@ -19,7 +19,8 @@
         ((equal name "wasm-isolation") (run-jpeg-dec-isolation-check tmp))
         ((equal name "wasm-deferred-512") (run-deferred-512-check alien tmp js node-st bun-st))
         ((equal name "wasm-w4-mem") (run-w4-mem-checks alien tmp js node-st bun-st))
-        ((equal name "wasm-jpeg-512") (run-jpeg-w10-512-checks alien tmp js node-st bun-st))
+        ((equal name "wasm-jpeg-512-dec") (run-jpeg-w10-512-checks alien tmp js node-st bun-st "dec"))
+        ((equal name "wasm-jpeg-512-enc") (run-jpeg-w10-512-checks alien tmp js node-st bun-st "enc"))
         ((equal name "wasm-jpeg-soak") (run-jpeg-w10-soak20 alien tmp node-st bun-st))
         ((equal name "wasm-h4-demo") (run-h4-demo-check alien tmp node-st bun-st))
         ((equal name "wasm-ffi-cstr") (run-ffi-cstr-oob-check alien tmp node-st bun-st))

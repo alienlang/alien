@@ -1,7 +1,7 @@
 ;;; tests/media/wasm_parity/ordering.aln -- Probe and focused-check unit ordering for the parity entry point.
 
 (module wasm_parity.ordering
-  (export probe-unit-names extra-units extra-order longest-first probe-unit-order)
+  (export probe-unit-names extra-units longest-first probe-unit-order unit-order)
 
   ;; Pool unit names of probes ps, in canonical probe order.
   (def probe-unit-names ((ps (list (list str)))) -> (list str)
@@ -22,16 +22,9 @@
   ;; memory checks; wasm-b carries the rest, the web SDK and the negative transport self-tests.
   (def extra-units ((part str)) -> (list str)
     (let ((a (list "wasm-isolation" "wasm-deferred-512" "wasm-w4-mem"))
-          (b (list "wasm-jpeg-512" "wasm-jpeg-soak" "wasm-h4-demo" "wasm-ffi-cstr" "wasm-pal8"
-                   "wasm-r4-simd" "wasm-r5-simd" "wasm-web-sdk" "wasm-neg-selftest")))
+          (b (list "wasm-jpeg-512-dec" "wasm-jpeg-512-enc" "wasm-jpeg-soak" "wasm-h4-demo" "wasm-ffi-cstr" "wasm-pal8"
+                   "wasm-r4-simd" "wasm-r5-simd" "wasm-web-sdk" "wasm-studio" "wasm-neg-selftest")))
       (cond ((equal part "wasm-a") a) ((equal part "wasm-b") b) (t (append a b)))))
-
-  ;; Every focused-check unit longest-first, from measured times on 4 CPUs; a selection submits the
-  ;; subsequence it owns, and isolation is nearly free once the probes exist.
-  (def extra-order () -> (list str)
-    (list "wasm-jpeg-512" "wasm-web-sdk" "wasm-w4-mem" "wasm-pal8" "wasm-h4-demo" "wasm-jpeg-soak"
-          "wasm-deferred-512" "wasm-r5-simd" "wasm-r4-simd" "wasm-ffi-cstr" "wasm-neg-selftest"
-          "wasm-isolation"))
 
   ;; Names of names that order lists, in order's sequence.
   (def- names-in-order ((names (list str)) (order (list str)) (acc (list str))) -> (list str)
@@ -52,6 +45,17 @@
   ;; Probe unit names in probe-order sequence.
   (def probe-unit-order () -> (list str)
     (probe-unit-names-from (probe-order)))
+
+  ;; Probes and focused checks in one longest-first submission order, from measured unit times. The web
+  ;; SDK, the 512-page JPEG halves and Studio are the longest units, so they lead the merged pool
+  ;; instead of starting only once every probe has finished. The remaining checks follow the probes in
+  ;; their own longest-first order, and isolation isn't here at all, since it reads finished artifacts.
+  (def unit-order () -> (list str)
+    (append (list "wasm-web-sdk" "wasm-jpeg-512-enc" "wasm-jpeg-512-dec" "wasm-studio")
+            (append (probe-unit-order)
+                    (list "wasm-w4-mem" "wasm-pal8" "wasm-h4-demo" "wasm-jpeg-soak"
+                          "wasm-deferred-512" "wasm-r5-simd" "wasm-r4-simd" "wasm-ffi-cstr"
+                          "wasm-neg-selftest"))))
 
   ;; Unit names for probe tags.
   (def- probe-unit-names-from ((tags (list str))) -> (list str)

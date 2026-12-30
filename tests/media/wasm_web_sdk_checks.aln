@@ -9,7 +9,7 @@
   (import str :as s)
   (import wasm_web_sdk_mods.reach_audit :only (run-wasm-reach-audit))
   (import wasm_web_sdk_mods.studio_dist :only (check-studio-dist))
-  (export run-web-sdk-check)
+  (export run-web-sdk-check run-studio-e2e-check)
 
   ;; Checks stripped raw and gzip -9n size ratchets for one Wasm32 SDK module; skips gzip if absent.
   (def- check-wasm-size-ratchet ((label str) (wasm-path str) (max-raw i64) (max-gz i64)) -> i64 (!io !fs-ro !exec)
@@ -40,8 +40,9 @@
                        0)))))))))))
 
   ;; Builds Studio v2 via build_studio.aln (8192-page heap) into tmp, ratchets its core module size, and runs
-  ;; tests/media/studio_suite.aln on it.
-  (def- run-studio-e2e-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str)))
+  ;; tests/media/studio_suite.aln on it. It reads nothing the web SDK unit builds, so the pool runs it as
+  ;; its own unit beside that unit rather than inside it.
+  (def run-studio-e2e-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str)))
     -> i64 (!io !fs !fs-ro !exec)
     (let ((eng (cond ((equal (car node-st) "ok") (cdr node-st)) ((equal (car bun-st) "ok") (cdr bun-st)) (t ""))))
       (if (fx= (len eng) 0)
@@ -94,8 +95,7 @@
                                 (if (and (= (at r 0) 0) (s/contains (at r 1) "AMM_WEB_SDK_ALL_OK")) 0
                                   (progn
                                     (print (cat "[FAIL] web sdk " nm ": " (s/trim (cat (at r 2) (at r 1))))) 1))))))
-                    (f-e2e (run-studio-e2e-check alien tmp node-st bun-st))
-                    (f (if (not (= f-es 0)) f-es (+ (+ (run1 node-st "node") (run1 bun-st "bun")) f-e2e)))
+                    (f (if (not (= f-es 0)) f-es (+ (run1 node-st "node") (run1 bun-st "bun"))))
                     (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
                (if (= f 0)
                  (progn

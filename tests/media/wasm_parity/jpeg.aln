@@ -7,7 +7,7 @@
   (export run-jpeg-w10-512-checks run-jpeg-w10-soak20 run-jpeg-dec-isolation-check)
 
   ;; Runs all 5 tight 512-page (32 MiB) JPEG decode & encode admission checks per Wave 10 Addendum Section 5.5.
-  (def run-jpeg-w10-512-checks ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec) (admission_512/run-jpeg-w10-512-checks alien tmp js node-st bun-st))
+  (def run-jpeg-w10-512-checks ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str)) (part str)) -> i64 (!io !fs !fs-ro !exec) (admission_512/run-jpeg-w10-512-checks alien tmp js node-st bun-st part))
 
   ;; Runs the standard 4096-page 20-call same-instance JPEG decode+encode soak on Node and Bun (Section 5.5).
   (def run-jpeg-w10-soak20 ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec) (soak20/run-jpeg-w10-soak20 alien tmp node-st bun-st))

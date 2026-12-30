@@ -1,7 +1,7 @@
 ;;; tests/media/runner/support_mods/environment.aln -- Worker step files, child process timeout, and executable lookup.
 
 (module runner.support_mods.environment
-  (export media-step! clear-media-step! media-jobs media-mutant-jobs decimal-value timeout-s timeout-path alien-run)
+  (export media-step! clear-media-step! media-jobs media-mutant-jobs media-pool-env media-suite-env decimal-value timeout-s timeout-path alien-run)
   (import sh :as sh)
 
   ;; Records step in worker's own file under the private step directory a parallel parent assigned
@@ -39,17 +39,49 @@
           (t nil)))
 
   ;; Parallel width of the media runner: MEDIA_TEST_JOBS when it is a decimal integer in 1..16 (0 when it
-  ;; is set to anything else, so the entry point can fail closed), else min(4, nproc). A part that the
+  ;; is set to anything else, so the entry point can fail closed), else min(8, nproc). A part that the
   ;; package runner already runs beside other sections (it assigns ALIEN_PKG_STEP_DIR) defaults to at most
-  ;; 2 instead, which keeps the old suites width there rather than multiplying two pools together.
+  ;; 4 instead. That width is wider than the old 2 only because media-pool-env now gives each pool child
+  ;; one compiler worker there, so a section fields 4 compiler threads rather than the 8 it used to, and
+  ;; its measured peak tree RSS fell or held in every part (a single-worker compile holds far less heap).
   (def media-jobs () -> i64 (!fs-ro !exec)
     (let ((v (sh/getenv "MEDIA_TEST_JOBS")))
       (if (and (stringp v) (fx> (len v) 0))
         (let ((n (decimal-value v 0 0))) (if (and (fx>= n 1) (fx<= n 16)) n 0))
         (let* ((d (sh/getenv "ALIEN_PKG_STEP_DIR"))
-               (cap (if (and (stringp d) (fx> (len d) 0)) 2 4))
+               (cap (if (and (stringp d) (fx> (len d) 0)) 4 8))
                (n (sh/nproc)))
           (cond ((fx< n 1) 1) ((fx> n cap) cap) (t n))))))
+
+  ;; Compiler workers for each child of a pool holding jobs children: exactly one per child once the
+  ;; pool has three or more, two each for a pair, and four for a serial pool, whose wall-clock budget
+  ;; has no sibling to share with. It's "" when the caller already chose a worker limit.
+  (def- pool-workers ((jobs i64)) -> str !exec
+    (cond
+      ((or (stringp (sh/getenv "ALIEN_POOL_MAX_WORKERS"))
+           (stringp (sh/getenv "ALIEN_PAR_WORKERS")))
+       "")
+      ((fx<= jobs 1) "4")
+      ((fx= jobs 2) "2")
+      (t "1")))
+
+  ;; Environment pairs giving a pool child its compiler worker budget. Every Alien compile otherwise
+  ;; spawns a worker per CPU, so nesting that inside a pool oversubscribes a 4-CPU runner several
+  ;; times over and burns real CPU on work stealing and heap churn. Measured cold, one compiler worker
+  ;; per child cut total CPU by about a sixth in wasm-b and a quarter in sdk, with the same artifacts.
+  (def media-pool-env ((jobs i64)) -> (list (pair str str)) !exec
+    (let ((w (pool-workers jobs)))
+      (if (fx= (len w) 0)
+        nil
+        (list (cons "ALIEN_POOL_MAX_WORKERS" w) (cons "ALIEN_PAR_WORKERS" w)
+              (cons "ALIEN_MEDIA_COMPILER_CAP" w)))))
+
+  ;; The same budget for a suite child, carried only as ALIEN_MEDIA_COMPILER_CAP. The build helper
+  ;; applies it to the compiler it launches, so the suite binaries that child then runs stay uncapped
+  ;; and keep exercising the parallel runtime they exist to test.
+  (def media-suite-env ((jobs i64)) -> (list (pair str str)) !exec
+    (let ((w (pool-workers jobs)))
+      (if (fx= (len w) 0) nil (list (cons "ALIEN_MEDIA_COMPILER_CAP" w)))))
 
   ;; Width for the 60 s presubmit mutant pool: the three codecs may run together, and nothing else may
   ;; join them, but a part that the package runner already runs beside other sections keeps them serial.
@@ -75,6 +107,4 @@
 
   ;; The alien-run binary used for child scripts.
   (def alien-run () -> str (!exec)
-    (let ((v (sh/getenv "ALIEN_RUN"))) (if (and (stringp v) (fx> (len v) 0)) v "build/alien-run")))
-
-)
+    (let ((v (sh/getenv "ALIEN_RUN"))) (if (and (stringp v) (fx> (len v) 0)) v "build/alien-run"))))

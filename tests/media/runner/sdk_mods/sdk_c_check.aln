@@ -2,9 +2,9 @@
 
 (module runner.sdk_mods.sdk_c_check
   (import sh :as sh)
-  (import runner.support :only (alien-run timeout-path show))
+  (import runner.support :only (alien-run timeout-path show cleared-p))
   (import runner.sdk_mods.c_sdk :only (sdk-c-clang sdk-c-leaf sdk-host-target sdk-c-matrix))
-  (export sdk-c-check)
+  (export sdk-c-object-unit sdk-c-check)
 
   ;; Build the Typed Alien-S atomic context leaf (.als), optionally with --tsan-atomics.
   (def- sdk-c-state-leaf ((alien str) (htgt str) (wdir str) (tsan bool) (name str)) -> (tuple i64 str str) (!fs-ro !exec)
@@ -12,39 +12,110 @@
                          (append (if tsan (list "--tsan-atomics") nil)
                                  (list "--file" "tests/media/sdk_c_state.als" "--out-obj" (sh/path-join wdir name)))) ""))
 
-  ;; Generates the public header, then builds the per-profile Alien --lib objects and native C headers, the Pure-Alien driver + worker, and the Typed Alien-S leaves; returns a failure tag or "".
-  (def- sdk-c-objects ((alien str) (htgt str) (wdir str)) -> str (!io !fs-ro !exec)
-    (let* ((hdr (sh/exec-cmd (list (timeout-path) "120" (alien-run) "ext/media_mobile/core/emit_amm_core.aln" (sh/path-join wdir "amm_core.h")) ""))
-           (lib0 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p0.o") "--lib"
-                                    "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
-                                    "--emit-header" (sh/path-join wdir "p0/amm_native.h")
-                                    "--file" "lib/media_mods/media_ffi_decode_native.aln") ""))
-           (lib1 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p1.o") "--lib"
-                                    "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
-                                    "--emit-header" (sh/path-join wdir "p1/amm_native.h")
-                                    "--file" "lib/media_mods/media_ffi_full_native.aln") ""))
-           (drv (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
-                                   "--target" htgt "--lib-dir" "lib" "--file" "tests/media/sdk_c_driver.aln"
-                                   "--out-obj" (sh/path-join wdir "sdk_c_driver.o")) ""))
-           (wrk (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--lib" "--lib-prefix" "sdkb_" "--strict-types"
-                                   "--verify-ir" "--caps" "ffi" "--target" htgt "--lib-dir" "lib" "--file"
-                                   "tests/media/sdk_c_worker.aln" "--out-obj" (sh/path-join wdir "sdk_c_worker.o")) ""))
-           (st0 (sdk-c-state-leaf alien htgt wdir nil "sdk_c_state.o"))
-           (st1 (sdk-c-state-leaf alien htgt wdir t "sdk_c_state_tsan.o"))
-           (leaf (sdk-c-leaf alien htgt wdir "-O2" "amm_core_leaf_s.o"))
-           (small (sdk-c-leaf alien htgt wdir "-Os" "amm_core_leaf_os.o")))
-      (cond ((not (= (at hdr 0) 0)) (progn (show (at hdr 1) (at hdr 2)) "amm_core.h"))
-            ((not (= (at lib0 0) 0)) (progn (show (at lib0 1) (at lib0 2)) "amm_p0.o"))
-            ((not (= (at lib1 0) 0)) (progn (show (at lib1 1) (at lib1 2)) "amm_p1.o"))
-            ((not (= (at drv 0) 0)) (progn (show (at drv 1) (at drv 2)) "sdk_c_driver.o"))
-            ((not (= (at wrk 0) 0)) (progn (show (at wrk 1) (at wrk 2)) "sdk_c_worker.o"))
-            ((not (= (at st0 0) 0)) (progn (show (at st0 1) (at st0 2)) "sdk_c_state.o"))
-            ((not (= (at st1 0) 0)) (progn (show (at st1 1) (at st1 2)) "sdk_c_state_tsan.o"))
-            ((not (= (at leaf 0) 0)) (progn (show (at leaf 1) (at leaf 2)) "amm_core_leaf_s.o"))
-            ((not (= (at small 0) 0)) (progn (show (at small 1) (at small 2)) "amm_core_leaf_os.o"))
-            (t ""))))
+  ;; "" when build result r succeeded, else its failure tag after showing the diagnostics.
+  (def- object-bad ((r (tuple i64 str str)) (tag str)) -> str !io
+    (if (= (at r 0) 0) "" (progn (show (at r 1) (at r 2)) tag)))
+  ;; The first failure among two object builds, in the order they ran.
+  (def- first-bad ((a str) (b str)) -> str
+    (if (fx> (len a) 0) a b))
 
-  ;; Verifies the native C11 ext/media_mobile SDK through the Pure-Alien sdk_c_driver.aln caller. Returns (failures skips).
+  ;; Builds one disjoint group of C11 objects and returns a failure tag or "": a profile library on its
+  ;; own, because the two profiles are the expensive compiles, or the generated public header, driver, worker and leaves together,
+  ;; since both leaves write the same header. The groups write disjoint files in one directory, so the
+  ;; pool runs them beside each other and the matrix stage links what they finished.
+  (def- sdk-c-objects ((alien str) (htgt str) (wdir str) (group str)) -> str (!io !fs !fs-ro !exec)
+    (cond
+      ((equal group "p0")
+       (progn (sh/mkdir-p (sh/path-join wdir "p0"))
+              (object-bad (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p0.o") "--lib"
+                                             "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
+                                             "--emit-header" (sh/path-join wdir "p0/amm_native.h")
+                                             "--file" "lib/media_mods/media_ffi_decode_native.aln") "")
+                          "amm_p0.o")))
+      ((equal group "p1")
+       (progn (sh/mkdir-p (sh/path-join wdir "p1"))
+              (object-bad (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p1.o") "--lib"
+                                             "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
+                                             "--emit-header" (sh/path-join wdir "p1/amm_native.h")
+                                             "--file" "lib/media_mods/media_ffi_full_native.aln") "")
+                          "amm_p1.o")))
+      (t
+       (let* ((hdr (sh/exec-cmd (list (timeout-path) "120" (alien-run)
+                                      "ext/media_mobile/core/emit_amm_core.aln"
+                                      (sh/path-join wdir "amm_core.h")) ""))
+              (drv (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                                      "--target" htgt "--lib-dir" "lib" "--file" "tests/media/sdk_c_driver.aln"
+                                      "--out-obj" (sh/path-join wdir "sdk_c_driver.o")) ""))
+              (wrk (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--lib" "--lib-prefix" "sdkb_" "--strict-types"
+                                      "--verify-ir" "--caps" "ffi" "--target" htgt "--lib-dir" "lib" "--file"
+                                      "tests/media/sdk_c_worker.aln" "--out-obj" (sh/path-join wdir "sdk_c_worker.o")) ""))
+              (st0 (sdk-c-state-leaf alien htgt wdir nil "sdk_c_state.o"))
+              (st1 (sdk-c-state-leaf alien htgt wdir t "sdk_c_state_tsan.o"))
+              (leaf (sdk-c-leaf alien htgt wdir "-O2" "amm_core_leaf_s.o"))
+              (small (sdk-c-leaf alien htgt wdir "-Os" "amm_core_leaf_os.o")))
+         (first-bad (object-bad hdr "amm_core.h")
+                    (first-bad (object-bad drv "sdk_c_driver.o")
+                    (first-bad (object-bad wrk "sdk_c_worker.o")
+                               (first-bad (object-bad st0 "sdk_c_state.o")
+                                          (first-bad (object-bad st1 "sdk_c_state_tsan.o")
+                                                     (first-bad (object-bad leaf "amm_core_leaf_s.o")
+                                                                (object-bad small "amm_core_leaf_os.o")))))))))))
+
+  ;; Every file the C11 matrix links or includes, so a failed object unit can't leave it to guess.
+  (def- sdk-c-artifacts () -> (list str)
+    (list "amm_p0.o" "amm_p1.o" "sdk_c_driver.o" "sdk_c_worker.o" "sdk_c_state.o" "sdk_c_state_tsan.o"
+          "amm_core_leaf_s.o" "amm_core_leaf_os.o" "amm_leaf_s.h" "amm_core.h" "p0/amm_native.h" "p1/amm_native.h"))
+
+  ;; The first artifact missing under wdir, or "".
+  (def- missing-artifact ((wdir str) (names (list str))) -> str (!fs-ro)
+    (cond ((null names) "")
+          ((sh/file-p (sh/path-join wdir (car names))) (missing-artifact wdir (cdr names)))
+          (t (car names))))
+
+  ;; The fresh per-run C11 directory the parent created with mktemp and will remove, or "". There's no
+  ;; fallback to a shared scratch path, because a persistent directory is how stale objects got in.
+  (def- sdk-c-dir () -> str !exec
+    (let ((d (sh/getenv "ALIEN_MEDIA_SDK_C_DIR"))) (if (stringp d) d "")))
+
+  ;; The verdict file a producer group writes only after its builds finished and its outputs exist.
+  (def- producer-verdict ((group str)) -> str (cat "producer-" group ".ok"))
+
+  ;; One C11 object group as a pool unit. Without gcc or a supported host it builds nothing and stays
+  ;; silent, because the matrix unit owns that one skip verdict. Returns (failures skips).
+  (def sdk-c-object-unit ((alien str) (tmp str) (group str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let ((gcc (sh/which "gcc"))
+          (htgt (sdk-host-target))
+          (wdir (sdk-c-dir)))
+      (cond
+        ((or (null gcc) (equal htgt "")) (list 0 0))
+        ((fx= (len wdir) 0)
+         (progn (print "[FAIL] sdk_c_test: no fresh C11 build directory was assigned") (list 1 0)))
+        (t
+         (let* ((_ (sh/mkdir-p wdir))
+                ;; The directory is fresh for this run, and each group still clears its own outputs
+                ;; first, so nothing but this build can satisfy the verdict below.
+                (outs (cond ((equal group "p0") (list "amm_p0.o" "p0/amm_native.h"))
+                            ((equal group "p1") (list "amm_p1.o" "p1/amm_native.h"))
+                            (t (list "amm_core.h" "sdk_c_driver.o" "sdk_c_worker.o" "sdk_c_state.o" "sdk_c_state_tsan.o"
+                                     "amm_core_leaf_s.o" "amm_core_leaf_os.o" "amm_leaf_s.h"))))
+                (bad (if (clear-outputs wdir outs) (sdk-c-objects alien htgt wdir group) "stale C11 objects"))
+                (missing (if (fx= (len bad) 0) (missing-artifact wdir outs) "")))
+           (cond ((fx> (len bad) 0)
+                  (progn (print (cat "[FAIL] sdk_c_test: " bad " build failed")) (list 1 0)))
+                 ((fx> (len missing) 0)
+                  (progn (print (cat "[FAIL] sdk_c_test: " missing " wasn't written by its producer"))
+                         (list 1 0)))
+                 (t (progn (write-file (sh/path-join wdir (producer-verdict group)) "PASS\n")
+                           (list 0 0)))))))))
+
+  ;; True when nothing is left at any named output under wdir.
+  (def- clear-outputs ((wdir str) (names (list str))) -> bool (!fs !fs-ro !exec)
+    (if (null names) t (and (cleared-p (sh/path-join wdir (car names))) (clear-outputs wdir (cdr names)))))
+
+  ;; Verifies the native C11 ext/media_mobile SDK through the Pure-Alien sdk_c_driver.aln caller, linking
+  ;; the objects the pool built in this run's fresh directory. Every producer's PASS verdict has to be
+  ;; there before the matrix links anything, so a producer that never launched, or died before it could
+  ;; clean up, fails here instead of leaving the matrix a partial or borrowed set. Returns (failures skips).
   (def sdk-c-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
     (let ((gcc (sh/which "gcc"))
           (htgt (sdk-host-target)))
@@ -54,15 +125,20 @@
         ((equal htgt "")
          (progn (print "[SKIP] sdk_c_test: unsupported host target for amm_core_leaf_s.o") (list 0 1)))
         (t
-         (let* ((wdir (sh/path-join tmp "sdk_c"))
-                (_ (sh/mkdir-p (sh/path-join wdir "p0")))
-                (_ (sh/mkdir-p (sh/path-join wdir "p1")))
-                (bad (sdk-c-objects alien htgt wdir)))
-           (if (fx> (len bad) 0)
-             (progn (print (cat "[FAIL] sdk_c_test: " bad " build failed")) (list 1 0))
+         (let* ((wdir (sdk-c-dir))
+                (verdicts (list (producer-verdict "p0") (producer-verdict "p1")
+                                (producer-verdict "driver")))
+                (no-verdict (if (fx> (len wdir) 0) (missing-artifact wdir verdicts) "no fresh C11 build directory"))
+                (missing (if (fx> (len wdir) 0) (missing-artifact wdir (sdk-c-artifacts)) "")))
+           (cond ((fx> (len no-verdict) 0)
+                  (progn (print (cat "[FAIL] sdk_c_test: " no-verdict " is missing, so a C11 producer didn't pass and the matrix won't link"))
+                         (list 1 0)))
+                 ((fx> (len missing) 0)
+                  (progn (print (cat "[FAIL] sdk_c_test: " missing " is missing, so the C11 matrix has nothing complete to link")) (list 1 0)))
+                 (t
              (let ((r (sdk-c-matrix wdir gcc (sdk-c-clang))))
                (if (= (nth 0 r) 0)
                  (print (cat "[PASS] sdk_c_test: Pure-Alien driver, gcc AMM_PROFILE=0/1 (-O2/-Os leaves) + -fshort-enums + prod (all 7 AMM_TESTING"
                              " modes), clang, ASan+UBSan, TSan, valgrind" (if (> (nth 1 r) 0) " (minus the [SKIP] gates above)" "")))
                  nil)
-               r))))))))
+               r)))))))))
