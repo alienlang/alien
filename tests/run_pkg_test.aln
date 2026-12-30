@@ -4768,6 +4768,35 @@
     (print (if ok (cat "[PASS] " note) (cat "[FAIL] " note ", want " (str want) "\n" (s/rstrip-nl (sub out (if (fx> tail 0) tail 0) (len out))))))
     (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
 
+(def- run-claims-trunc-case (cmd label fn marker maxbytes tally) (!io !fs-ro !exec)
+  (let* ((res (sh/exec-timeout 120 (list (cons "ALIEN_POOL_MAX_WORKERS" "1"))
+                 (append cmd (list "--gc-stats" "--call" fn)) ""))
+         (rc (at res 0))
+         (out (cat (at res 1) (at res 2)))
+         (alloc (stat-figure out "ALLOC_BYTES="))
+         (tpeak (stat-figure out "TRUE_PEAK_LIVE="))
+         (ok (and (fx= rc 0) (s/contains out marker) (fx> alloc 0) (fx<= alloc maxbytes)
+                  (fx>= tpeak 0) (fx<= tpeak maxbytes))))
+    (if ok
+      (progn (print (cat "[PASS] " label " " fn " (TRUE_PEAK_LIVE=" (str tpeak) " ALLOC_BYTES=" (str alloc) ")"))
+             (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] " label " " fn ": exit " (str rc) " TRUE_PEAK_LIVE="
+                          (str tpeak) " ALLOC_BYTES=" (str alloc) " (limit " (str maxbytes) ")"))
+             (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+             (cons (car tally) (fx+ (cdr tally) 1))))))
+(def- run-claims-trunc-peak-list (cmd label fns marker maxbytes tally) (!io !fs-ro !exec)
+  (if (null fns)
+    tally
+    (run-claims-trunc-peak-list cmd label (cdr fns) marker maxbytes
+      (run-claims-trunc-case cmd label (car fns) marker maxbytes tally))))
+(def run-claims-trunc-peak (repo-dir alien tmp-dir label file extra fns marker maxbytes tally) (!io !fs-ro !exec !try)
+  (let* ((bin (sh/path-join tmp-dir (cat "peak_claims_trunc.bin")))
+         (built (run-marker-check repo-dir (cat label " build")
+                  (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" file "--bin" bin) nil nil tally)))
+    (if (sh/file-p bin)
+      (run-claims-trunc-peak-list (list bin) label fns marker maxbytes built)
+      built)))
+
 ;; Builds file once per mode (extra CLI flags such as --caps none) and runs each case function of fns in its own process
 ;; under --gc-stats and a timeout, so a case's bounds (mem-limits) never include another case's garbage; a failed
 ;; build skips its cases.
@@ -10570,6 +10599,16 @@
     ;; Section parquet: zero-caps compile checks, the fixture/API suite in every mode and on AArch64, the native scale and
     ;; bomb gates, the mutation harness and the pyarrow oracle.
     (sec "parquet" '((rat run-parquet-shared)
+      (ra run-modes "parquet_claims valid 10M run and nulls --strict-types --caps io" "tests/stdlib/formats/parquet/parquet_claims_test.aln"
+       ("--strict-types" "--caps" "io") "PARQUET_CLAIMS_VALID_OK" all)
+      (r run-marker-check "parquet claims build with a 4194304 byte heap cap"
+       (alien "-O2" "--strict-types" "--caps" "io" "--gc-max-heap" "4194304" "--lib-dir" "lib" "--file"
+         "tests/stdlib/formats/parquet/parquet_claims_test.aln" "--bin" (tmp "parquet_claims_o2")) nil nil)
+      (r run-line-check "parquet claimed counts refuse within a 4194304 byte heap"
+       ((tmp "parquet_claims_o2") "--gc-size" "65536" "--call" "checks-hostile") nil "\"PARQUET_CLAIMS_HOSTILE_OK\"")
+      (rat run-claims-trunc-peak "parquet trunc slab allocs" "tests/stdlib/formats/parquet/parquet_claims_test.aln" ("--strict-types" "--caps" "io") ("trunc-serial-alloc" "trunc-grouped-alloc") "TRUNC_ALLOC_OK" 1048576)
+      (rat run-wasm32-compact-exact-line "parquet_claims_manys" "tests/stdlib/formats/parquet/parquet_claims_wasm_test.aln"
+       ("--strict-types" "--caps" "io" "--wasm-stack-size" "192") "PARQUET_CLAIMS_MANYS_OK")
       (rat run-wasm32-compact-marker "parquet_wasm_zstd" "tests/stdlib/formats/parquet/parquet_wasm_zstd_test.aln" ("--strict-types" "--caps" "io")
         "PARQUET_WASM_ZSTD_OK")
       (rat run-wasm32-compact-exact-line "parquet_decoders" "tests/stdlib/formats/parquet/parquet_decoder_wasm_test.aln"

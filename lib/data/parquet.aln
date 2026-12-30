@@ -647,7 +647,7 @@
            ((r/Err e#) (r/Err e#))
            ((r/Ok x#) (r/Ok x#))))))
 
-  ;; Zero-allocation check for high-ratio dictionary index pages before allocating chunk-wide output vectors.
+  ;; Zero-allocation validation of dictionary index pages before allocating chunk-wide output vectors.
   (def- dict-pages-scan-ok? ((ps (list p/Page)) (dn i64)) -> bool
     (if (null ps) t
       (let* ((pg (car ps)) (k (p/page-n pg)) (s (p/page-buf pg))
@@ -655,8 +655,7 @@
         (cond
           ((fx= k 0) (dict-pages-scan-ok? (cdr ps) dn))
           ((or (fx>= vs ve) (fx<= dn 0) (fx> (byte s vs) 32)) nil)
-          ((and (fx>= k 16384) (fx< (fx- ve vs) (fxshr k 3))
-                (not (b/hybrid-scan-ok? s (fx+ vs 1) ve (byte s vs) (fx- dn 1) k))) nil)
+          ((not (b/hybrid-scan-ok? s (fx+ vs 1) ve (byte s vs) (fx- dn 1) k)) nil)
           (t (dict-pages-scan-ok? (cdr ps) dn))))))
 
   ;; Decodes dense all-dictionary chunks directly in one fused pass (skipping intermediate per-page index vectors),
@@ -1179,7 +1178,9 @@
           ((r/Ok sck)
            (match (p/charge (p/scan-budget sck) (chunk-cost sck leaf))
              ((r/Ok bg1) (let ((ps (p/scan-pages sck)) (dp (p/scan-dict sck)))
-                           (if (or (null dp) (null ps) (not (fx= (p/scan-entries sck) cnt)) (not (pages-all? ps 1))) nil (prep-dict-slab s (cdr cs) bg1 (cons sck acc)))))
+                           (if (or (null dp) (null ps) (not (fx= (p/scan-entries sck) cnt)) (not (pages-all? ps 1))
+                                   (fx< (fx- (p/dictpage-end dp) (p/dictpage-start dp)) (fx* (p/dictpage-count dp) 8))
+                                   (not (dict-pages-scan-ok? ps (p/dictpage-count dp)))) nil (prep-dict-slab s (cdr cs) bg1 (cons sck acc)))))
              (_ nil)))
           (_ nil)))))
 
@@ -1191,11 +1192,10 @@
           (match (v/decode-dict-ex dp ty (m/leaf-width leaf) tab nil)
             ((r/Ok dv)
              (let ((dn (v/vals-count dv)))
-               (if (and (fx>= cnt 16384) (not (dict-pages-scan-ok? ps dn))) nil
-                 (match dv
+               (match dv
                    ((v/Ints dvec) (let (((iv !i64-vec) (fused-dict-ints-in ps dvec dn nil off iout))) (if (fx= (i64-vec-len iv) 0) nil (fill-dict-slab (cdr cs) (cdr scks) ty tab (fx+ off cnt) iv fout))))
                    ((v/Floats fvec ns) (if (fx> (len ns) 0) nil (let (((fv !f64-vec) (fused-dict-floats-in ps fvec dn nil off fout))) (if (fx= (f64-vec-len fv) 0) nil (fill-dict-slab (cdr cs) (cdr scks) ty tab (fx+ off cnt) iout fv)))))
-                   (_ nil)))))
+                   (_ nil))))
             (_ nil))))))
 
   ;; Decodes one pre-planned, pre-charged required PLAIN/SNAPPY/LZ4_RAW INT64/DOUBLE slab reusing ONE scratch !u8-vec across all chunks.

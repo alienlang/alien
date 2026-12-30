@@ -257,7 +257,7 @@
        (r/Err (cat "parquet: compression codec not supported: " (codec-name (m/chunk-codec c)))))
       (t (walk s c (m/chunk-start c) (make-scan nil nil bg 0)))))
 
-  ;; Returns true iff every high-ratio page level stream in ps structurally validates without allocation.
+  ;; Returns true iff every page level stream in ps structurally validates without allocation.
   (def levels-scan-ok? ((ps (list Page)) (rep bool) (mx i64)) -> bool
     (if (null ps) t
       (let* ((pi (car ps)) (n (page-n pi))
@@ -265,8 +265,7 @@
              (st (if rep (page-rep-start pi) (page-def-start pi)))
              (en (if rep (page-rep-end pi) (page-def-end pi)))
              (ok (cond
-                   ((or (fx= n 0) (and (not rep) (fx= (page-nulls pi) 0))
-                        (and (fx>= n 16384) (fx>= (fx- en st) (fxshr n 3)))) t)
+                   ((or (fx= n 0) (and (not rep) (fx= (page-nulls pi) 0))) t)
                    ((fx= kind 1) (b/hybrid-scan-ok? (page-lbuf pi) st en (b/width mx) mx n))
                    ((fx= kind 2) (b/legacy-scan-ok? (page-lbuf pi) st en mx n))
                    (t nil))))
