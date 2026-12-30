@@ -569,6 +569,17 @@
     (print "[PASS] truncation after open")
     t))
 
+;; A shape that names fewer elements than its slot would write a header shorter than the payload behind it.
+(def- test-short-shape! ((e Env)) -> bool (!ffi !dyn !fs-ro)
+  (let* ((path (p e "short.safetensors")) (h (slot! e (rt/DT-U8) (list 6) "abcdef")) (w (ok! e "ST_SAVE_BEGIN" (list path))))
+    (ok! e "ST_SAVE_ADD" (list w "b:5" h))
+    (let ((r (call! e "ST_SAVE_COMMIT" (list w))))
+      (check! (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG")
+                   (s/contains (rt/rterr-msg (cdr r)) "has 5 elements, slot has 6"))
+              "save shape one element short of its slot is refused"))
+    (check-eq! (sys-stat path) nil "a short save shape publishes no file")
+    (free! e h)))
+
 (def open-n! ((e Env) (path str) (n i64)) -> bool (!ffi !dyn)
   (if (fx<= n 0) t (progn (ok! e "ST_OPEN" (list path)) (open-n! e path (fx- n 1)))))
 
@@ -719,6 +730,7 @@
     (test-paths! e)
     (test-full-width! e)
     (test-writers! e)
+    (test-short-shape! e)
     (test-truncation! e)
     (test-sessions! e)
     (check-eq! (fd-count) fd0 "no descriptor leaked by the suite")

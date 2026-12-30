@@ -2305,8 +2305,6 @@
       (pq-bad (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r)))
       (cdr r)))
 
-  ;; Every session the table knows, with an untouched root as no sessions.
-
   ;; The state's Parquet ledger anchor in the reserved IO region.
   ;; Word 376 stays clear of the hybrid accumulator root at 368 and of
   ;; every other anchor in the canonical map in cpu.rt_iface.

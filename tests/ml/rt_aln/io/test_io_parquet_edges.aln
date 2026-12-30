@@ -704,9 +704,55 @@
             (rt/rt-state-destroy! st)
             (fx+ c1 (fx+ c2 c3))))))))
 
-(def main () -> i64 (!io !ffi !fs !try !dyn)
-  (let* ((dir (temp-dir!))
-         (n (sum-checks
+;; Require ERR_INVALID_ARG with a message that names the broken rule.
+(def- refused-as ((r any) (msg str) (what str)) -> i64
+  (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG")
+              (fx>= (string-find (rt/rterr-msg (cdr r)) msg 0) 0))
+         what))
+
+;; A fixed-width PLAIN page must hold exactly its values. Extra bytes in the first of two pages would shift every
+;; value of the second page, and missing ones would leave the column short. Clean up before any check can abort.
+(def- plain-length ((st rt/RtState) (path str) (first str) (what str)) -> i64 (!io !ffi !fs !try)
+  (let ((pages (cat (page 0 5 (data-head 2 0) first (len first))
+                    (page 0 5 (data-head 2 0) (bytes32 (list 3 4) (list)) 8))))
+    (progn
+      (put! path (file1 pages 0 4 0 4 1 0 (tf-i32 1 1) (list) (list)))
+      (let* ((reader (open! st path)) (before (slot-count st))
+             (r (verb st "PARQUET_READ_COL" (list (str reader) "id"))) (after (slot-count st))
+             (closed (verb st "PARQUET_CLOSE" (list (str reader)))))
+        (progn
+          (sys-unlink path)
+          (must-ok closed "plain length close")
+          (fx+ (refused-as r "PLAIN page has the wrong length" (cat "PLAIN page " what " is refused"))
+               (check (fx= after before) (cat "PLAIN page " what " leaves no tensor"))))))))
+
+;; A two-value INT32 page four bytes too long, then four bytes too short.
+(def- plain-lengths ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/length.parquet"))
+         (long (plain-length st path (bytes32 (list 1 2 99) (list)) "with bytes past its last value"))
+         (short (plain-length st path (bytes32 (list 1) (list)) "that ends before its last value")))
+    (progn (rt/rt-state-destroy! st) (fx+ long short))))
+
+;; A BOOL byte of 2 would set the bit of the next row once packed, so the scan must cover every row.
+(def- bool-smear ((dir str) (rows (list i64)) (what str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/smear.parquet"))
+         (h (tensor! st (rt/DT-BOOL) (length rows) (bytes8 rows (list))))
+         (r (verb st "PARQUET_WRITE" (list path "0" "uncompressed" "plain" (cat "b:BOOLEAN:" (str h)))))
+         (wrote (file-exists? path)))
+    (progn
+      (if wrote (sys-unlink path) 0)
+      (rt/rt-state-destroy! st)
+      (fx+ (refused-as r "other than 0 or 1" (cat "BOOLEAN byte 2 in the " what " row is refused before packing"))
+           (check (not wrote) (cat "BOOLEAN byte 2 in the " what " row creates no file"))))))
+
+;; Unlink every file left in a flat fixture directory.
+(def- unlink-all ((dir str) (names (list str))) -> i64 !fs
+  (if (null names) 0
+    (progn (sys-unlink (cat dir "/" (car names))) (unlink-all dir (cdr names)))))
+
+;; Run every case, then print the totals.
+(def- suite ((dir str)) -> i64 (!io !ffi !fs !try !dyn)
+  (let* ((n (sum-checks
               (list (batch-inside dir)
                     (dict-later dir)
                     (dict-second-page dir)
@@ -722,10 +768,11 @@
                     (m5-wide dir)
                     (gap-checks dir)
                     (wave3-parquet-checks dir))
-              0)))
+              0))
+         (k (sum-checks (list (plain-lengths dir) (bool-smear dir (list 2 0 1) "first") (bool-smear dir (list 0 1 2) "last")) 0)))
     (progn
+      (print (cat "[PASS] parquet value lengths and BOOLEAN bytes (" (str k) " checks)"))
       (print (cat "[PASS] parquet edges (" (str n) " checks)"))
-      (c-rmdir dir)
       0)))
 
 ;; One wave-three fixture must refuse with the named code at open or read.
@@ -787,3 +834,9 @@
                                "ERR_INVALID_ARG" nil "wave3 RLE boolean length past page refuses"))
               0)))
     (progn (sys-unlink path) (rt/rt-state-destroy! st) n)))
+
+;; Remove the fixture directory even when a failed check aborts the suite.
+(def main () -> i64 (!io !ffi !fs !fs-ro !try !dyn)
+  (let ((dir (temp-dir!)))
+    (unwind-protect (suite dir)
+      (progn (unlink-all dir (sys-readdir dir)) (c-rmdir dir)))))
