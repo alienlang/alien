@@ -2294,40 +2294,52 @@
         t
         (xav-t2-has-any-call-p arch imap (fx+ i 1) n)))))
 
+;; True when `imap[i..i+4)` is the exact x86-64 overflow scratch scrub `(150 232|240|248|256 0)`.
+(def- xav-t2-x64-clear-mv-extra-p (imap (i i64) (n i64)) -> bool
+  (and (fx<= (fx+ i 4) n)
+       (equal (vec-ref imap i) '(150 232 0))
+       (equal (vec-ref imap (fx+ i 1)) '(150 240 0))
+       (equal (vec-ref imap (fx+ i 2)) '(150 248 0))
+       (equal (vec-ref imap (fx+ i 3)) '(150 256 0))))
+
 ;; Reject any TC `mv-count` (216), `mv-roots` (232..263), non-zero `mv-marker` (224), or zero `mv-marker` clear in a
-;; call-free `raw-mv` function (where no dynamic MV call exists).
+;; call-free `raw-mv` function (where no dynamic MV call exists). On x86-64 with a call, allow the exact contiguous
+;; 4-store overflow scratch scrub `(150 232..256 0)`.
 (def- xav-t2-check-raw-mv-no-tc ((arch str) (fn-name str) imap (i i64) (n i64))
   (let ((has-call (xav-t2-has-any-call-p arch imap 0 n)))
     (xav-t2-check-raw-mv-no-tc-loop arch fn-name imap i n has-call)))
 
 ;; Tail loop of xav-t2-check-raw-mv-no-tc.
 (def- xav-t2-check-raw-mv-no-tc-loop ((arch str) (fn-name str) imap (i i64) (n i64) (has-call bool))
-  (if (fx>= i n)
-    (values t "OK")
-    (let* ((ins (vec-ref imap i))
-           (hit
-             (cond
-               ((not (pairp ins)) nil)
-               ((equal arch "a64")
-                (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
-                  (if (and is-st (fx= base 28) (fx< lo 264) (fx> hi 216))
-                    (not (and has-call (or (eq (car ins) 'str-x) (eq (car ins) 'stur-x))
-                              (equal (nth 1 ins) 31) (fx= lo 224)))
-                    nil)))
-               ((and (equal (car ins) 71) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins))
-                     (fx< (nth 1 ins) 264) (fx> (fx+ (nth 1 ins) 8) 216))
-                (let* ((off (nth 1 ins))
-                       (reg (nth 2 ins))
-                       (prev (if (fx> i 0) (vec-ref imap (fx- i 1)) nil))
-                       (zero-clr (and has-call (fx= off 224) (equal prev (list 163 reg reg)))))
-                  (not zero-clr)))
-               ((and (equal (car ins) 150) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins))
-                     (fx< (nth 1 ins) 264) (fx> (fx+ (nth 1 ins) 8) 216))
-                (not (and has-call (fx= (nth 1 ins) 224) (equal (nth 2 ins) 0))))
-               (t nil))))
-      (if hit
-        (values nil (cat fn-name "@" (str i) ": raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"))
-        (xav-t2-check-raw-mv-no-tc-loop arch fn-name imap (fx+ i 1) n has-call)))))
+  (cond
+    ((fx>= i n) (values t "OK"))
+    ((and has-call (not (equal arch "a64")) (xav-t2-x64-clear-mv-extra-p imap i n))
+     (xav-t2-check-raw-mv-no-tc-loop arch fn-name imap (fx+ i 4) n has-call))
+    (t
+     (let* ((ins (vec-ref imap i))
+            (hit
+              (cond
+                ((not (pairp ins)) nil)
+                ((equal arch "a64")
+                 (bind (is-st base lo hi) (xav-t2-a64-store-span ins)
+                   (if (and is-st (fx= base 28) (fx< lo 264) (fx> hi 216))
+                     (not (and has-call (or (eq (car ins) 'str-x) (eq (car ins) 'stur-x))
+                               (equal (nth 1 ins) 31) (fx= lo 224)))
+                     nil)))
+                ((and (equal (car ins) 71) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins))
+                      (fx< (nth 1 ins) 264) (fx> (fx+ (nth 1 ins) 8) 216))
+                 (let* ((off (nth 1 ins))
+                        (reg (nth 2 ins))
+                        (prev (if (fx> i 0) (vec-ref imap (fx- i 1)) nil))
+                        (zero-clr (and has-call (fx= off 224) (equal prev (list 163 reg reg)))))
+                   (not zero-clr)))
+                ((and (equal (car ins) 150) (fx>= (xav-list-len ins) 3) (fixnump (nth 1 ins))
+                      (fx< (nth 1 ins) 264) (fx> (fx+ (nth 1 ins) 8) 216))
+                 (not (and has-call (fx= (nth 1 ins) 224) (equal (nth 2 ins) 0))))
+                (t nil))))
+       (if hit
+         (values nil (cat fn-name "@" (str i) ": raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"))
+         (xav-t2-check-raw-mv-no-tc-loop arch fn-name imap (fx+ i 1) n has-call))))))
 
 ;; True when AIR-L function `afn` requires Tier-2 or `raw-mv` evidence.
 (def- xav-t2-air-fn-needs-ev-p ((arch str) afn) -> bool
