@@ -600,10 +600,11 @@
 ;;;         inspector, single-codepoint decoder, and canonical WHATWG U+FFFD sanitizer (--strict-types
 ;;;         --caps none, -O2 --fail-on-opt-fallback, --check-contracts at -O1/-O2, AArch64 -O2 under
 ;;;         qemu-aarch64, and Wasm32 compact).
-;;;   json_pointer_checked json_pointer_checked RFC 6901 JSON Pointer validator, token iterator, unescaper, array-index
-;;;         parser and token escaper, with parity against jtools.jsonpatch on every text of up to 5 characters over
-;;;         6 bytes (same modes as ini_checked), --check-contracts at -O1 and -O2, and an exact 0 B allocation gate
-;;;         over 10,000 rounds.
+;;;   json_pointer_checked json_pointer_checked RFC 6901 JSON Pointer validator, token iterator, unescaper, matcher,
+;;;         array-index parser and plain and URI-fragment encoder, with parity against jtools.jsonpatch on every text of
+;;;         up to 5 characters over 6 bytes (same modes as ini_checked, Wasm32 with 5,000 tokens under node
+;;;         --stack-size=200), --check-contracts at -O1 and -O2, 0 fallbacks in both targets' objects, an exact 0 B
+;;;         allocation gate over 10,000 rounds with a planted control at -O1/-O2/-Os, and refusal and scaling limits.
 ;;;   jpeg_checked jpeg_checked ITU-T T.81 JPEG anti-CVE marker/frame/DQT/DHT/SOS/DRI/RST validator and
 ;;;         checked 1x1 baseline encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact; also run under jpeg and all without duplication).
@@ -2319,7 +2320,7 @@
     ((equal name "cidr_checked") '(("0" "gc-probe" "--args" "(1)") ("0" "gc-probe" "--args" "(9999)")))
     ((equal name "utf8_checked") '(("1" "gc-probe" "--args" "(1)") ("9999" "gc-probe" "--args" "(9999)")))
     ((equal name "cron_checked") '(("1" "gc-probe" "--args" "(1)") ("9999" "gc-probe" "--args" "(9999)")))
-    ((equal name "json_pointer_checked") '(("\"JSON_POINTER_CHECKED_ALLOC_OK\"" "gc-probe-0") ("\"JSON_POINTER_CHECKED_ALLOC_OK\"" "gc-probe-10000")))
+    ((equal name "json_pointer_checked") '(("\"JSON_POINTER_CHECKED_ALLOC_OK\"" "gc-probe-0") ("\"JSON_POINTER_CHECKED_ALLOC_OK\"" "gc-probe-10000") ("\"JSON_POINTER_CHECKED_ALLOC_OK\"" "gc-probe-planted")))
     ((equal name "yaml_checked") '(("228" "gc-probe-1") ("4560000" "gc-probe-many") ("228" "gc-probe" "--args" "(1)")))
     ((equal name "base64_checked") '(("\"BASE64_CHECKED_ALLOC_OK\"" "gc-probe-0") ("\"BASE64_CHECKED_ALLOC_OK\"" "gc-probe-10000")))
     (t (let ((row (checked-codec-spec name
@@ -5071,6 +5072,21 @@
                           (fx> a0 0) (fx= an a0))))
             (print (cat (if ok "[PASS] " "[FAIL] ") label " 0 vs 10000 rounds GC64K: alloc0=" (str a0) ", alloc10000=" (str an)))
             (if ok (cons (fx+ (car built) 1) (cdr built)) (cons (car built) (fx+ (cdr built) 1)))))))))
+
+;; Run the gc-probe-planted control in the k binaries that run-checked-codec-zero-alloc left for suite name: it must print
+;; its listed text and allocate more than gc-probe-0, which shows that the exact gate can see an allocation.
+(def- run-planted-alloc ((repo-dir str) (tmp-dir str) (name str) (k i64) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (fx<= k 0) tally
+    (let* ((bin (sh/path-join tmp-dir (cat name "_alloc_" (str k))))
+           (runs (checked-codec-probes name))
+           (a0 (probe-alloc-bytes bin "gc-probe-0" (car (nth 0 runs))))
+           (ap (probe-alloc-bytes bin "gc-probe-planted" (car (nth 2 runs))))
+           (ok (and (fx> a0 0) (fx> ap a0))))
+      (progn
+        (print (cat (if ok "[PASS] " "[FAIL] ") name " planted allocation seen in build " (str k) ": alloc0=" (str a0)
+                    ", planted=" (str ap)))
+        (run-planted-alloc repo-dir tmp-dir name (fx- k 1)
+          (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1))))))))
 
 ;; Verifies logfmt_checked runs 10,000 extra emit+validate+scan iterations with exact 0 B ALLOC_BYTES delta under GC64K.
 (def- run-logfmt-zero-alloc ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -9961,13 +9977,27 @@
       '((rat run-checked-codec "utf8_checked" "tests/stdlib/checked/utf8_checked_test.aln" "UTF8_CHECKED_OK ALL_TESTS_PASSED")
         (ra run-modes "utf8_checked --strict-types --caps none --check-contracts" "tests/stdlib/checked/utf8_checked_test.aln"
           ("--strict-types" "--caps" "none" "--check-contracts") "UTF8_CHECKED_OK ALL_TESTS_PASSED" (o1 o2))))
-    ;; Section json_pointer_checked: RFC 6901 pointer conformance on x86-64, AArch64, and Wasm32 compact, then runtime
-    ;; contract checks, parity with jtools.jsonpatch and the exact zero-allocation gate.
-    (sec "json_pointer_checked" '((rat run-checked-codec "json_pointer_checked" "tests/stdlib/checked/json_pointer_checked_test.aln" "JSON_POINTER_CHECKED_OK ALL_TESTS_PASSED")
+    ;; Section json_pointer_checked: RFC 6901 pointer conformance on x86-64, AArch64, and Wasm32 compact with a small stack,
+    ;; the module's fallback gates, runtime contract checks, parity with jtools.jsonpatch, the exact zero-allocation gate
+    ;; with its planted control, and the time limits.
+    (sec "json_pointer_checked" '((rat run-checked-codec-wasm-stack "json_pointer_checked" "tests/stdlib/checked/json_pointer_checked_test.aln"
+        "JSON_POINTER_CHECKED_OK ALL_TESTS_PASSED" nil t)
+      (ra run-opt-fallback-check "json_pointer_checked module x86-64 check-only" "lib/checked_mods/json_pointer_checked.aln" nil)
+      (ra run-opt-fallback-check "json_pointer_checked module aarch64 check-only" "lib/checked_mods/json_pointer_checked.aln"
+        ("--target" "aarch64-linux"))
+      (r run-marker-check "json_pointer_checked module x86-64 object"
+        (alien "-O2" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+          "--file" "lib/checked_mods/json_pointer_checked.aln" "--out-obj" (tmp "jptr_x64.o")) nil " 0 fallback(s)")
+      (r run-marker-check "json_pointer_checked module aarch64 object"
+        (alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+          "--file" "lib/checked_mods/json_pointer_checked.aln" "--out-obj" (tmp "jptr_a64.o")) nil " 0 fallback(s)")
       (ra run-modes "json_pointer_checked --strict-types --caps none --check-contracts" "tests/stdlib/checked/json_pointer_checked_test.aln"
         ("--strict-types" "--caps" "none" "--check-contracts") "JSON_POINTER_CHECKED_OK ALL_TESTS_PASSED" (o1 o2))
       (rat run-checked-codec "json_pointer_parity" "tests/stdlib/checked/json_pointer_checked_parity_test.aln" "JSON_POINTER_PARITY_OK ALL_TESTS_PASSED")
-      (rat run-checked-codec-alloc "json_pointer_checked" "tests/stdlib/checked/json_pointer_checked_test.aln" "JSON_POINTER_CHECKED_ALLOC_OK")))
+      (rat run-checked-codec-zero-alloc "json_pointer_checked" "tests/stdlib/checked/json_pointer_checked_test.aln" "JSON_POINTER_CHECKED_ALLOC_OK" (o1 o2 os))
+      (rt run-planted-alloc "json_pointer_checked" 3)
+      (ra run-modes "json_pointer_checked 10,000 refusals of 1 MiB <= 25 ms and 4x input < 6x time" "tests/stdlib/checked/data/json_pointer_checked_time_test.aln"
+        ("--strict-types" "--caps" "io") "JSON_POINTER_CHECKED_TIME_OK" (o1 o2))))
     ;; Section base64_checked: strict Base64, Base64url and Base32 conformance on x86-64, AArch64, and Wasm32 compact, then
     ;; runtime contract checks and the exact zero-allocation gate.
     (sec "base64_checked" '((rat run-checked-codec "base64_checked" "tests/stdlib/checked/base64_checked_test.aln" "BASE64_CHECKED_OK ALL_TESTS_PASSED")

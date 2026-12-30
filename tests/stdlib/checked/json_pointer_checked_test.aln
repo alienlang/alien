@@ -1,12 +1,15 @@
 ;;; Tests for lib/checked_mods/json_pointer_checked.aln (--caps none --strict-types).
 ;;; - RFC 6901 section 5 and 6 vectors, and every code with its exact offset at zero and nonzero start
 ;;; - budgets at their edges, max-len before syntax, bad arguments up to the integer limits, buffer reuse
-;;; - iterator, unescaper, array index and escaper, with canaries around every write and on every refusal
+;;; - iterator, unescaper, array index and encoders, with canaries around every write and on every refusal
+;;; - every byte value raw, in a fragment and as %XX under every flag set, and foreign 64-bit words in every slot read
+;;; - the matcher against token lists for all pairs of 156 texts, and a pointer of 5,000 tokens through every function
 ;;; - all 9,331 texts of up to 5 characters over 6 bytes: a plain pointer and its %XX form agree on code, offset and
 ;;;   tokens, and the index grammar matches a reference (json_pointer_checked_parity_test.aln compares the same texts
 ;;;   with jtools.jsonpatch, which does not compile under --check-contracts)
 ;;; - UTF-8 parity with a code point decoder written here, and round trips over all byte values
-;;; `gc-probe-0` and `gc-probe-10000` must report the same ALLOC_BYTES (checked by tests/run_pkg_test.aln).
+;;; `gc-probe-0` and `gc-probe-10000` must report the same ALLOC_BYTES, and `gc-probe-planted` more (checked by
+;;; tests/run_pkg_test.aln).
 (import json_pointer_checked :as jc)
 
 ;; Largest and smallest i64 (a 61-bit integer).
@@ -21,6 +24,10 @@
 ;; Fail loudly unless ok.
 (def- ok! ((name str) (ok bool)) -> i64
   (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail unless got = want, with a cheap label for loops over every byte or pair.
+(def- eq2! ((name str) (a i64) (b i64) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name " " (str a) " " (str b) ": got " (str got) " want " (str want)))))
 
 ;; Fail loudly unless the byte strings are equal.
 (def- str! ((name str) (got str) (want str)) -> i64
@@ -75,6 +82,13 @@
 ;; Fail unless slots i..e of m all equal want.
 (def- slots! ((name str) (m &i64-vec) (i i64) (e i64) (want i64)) -> i64
   (if (>= i e) 0 (progn (eq! (cat name " slot " (str i)) (i64-vec-ref m i) want) (slots! name m (+ i 1) e want))))
+
+;; Copy the listed words into m from slot i.
+(def- put-words ((m !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
+  (if (null xs) m (put-words (i64-vec-set m i (car xs)) (+ i 1) (cdr xs))))
+
+;; Buffer of the listed words.
+(def- vec64 ((xs (list i64))) -> i64-vec (put-words (i64-vec-make (length xs) 0) 0 xs))
 
 ;; Fail unless slots i.. of m equal the listed values.
 (def- list! ((name str) (m &i64-vec) (i i64) (want (list i64))) -> i64
@@ -154,6 +168,7 @@
   (progn
     (good! "slashes" "///" 7 0 0 (list 3 0 0 0 0))
     (good! "longest first" "/abcd/a/bc" 0 0 0 (list 3 7 0 4 0))
+    (good! "longest middle" "/abc/abcd/" 0 0 0 (list 3 7 0 4 0))
     (good! "longest last" "/a/bc/abcd" 0 0 0 (list 3 7 0 4 0))
     (good! "escapes" "/~0~1/~01/~1~1~1" 0 0 0 (list 3 7 6 3 0))
     (good! "dashes" "/-/a/-/--/-a/a-/~0-/-" 0 0 0 (list 8 12 1 2 3))
@@ -202,6 +217,11 @@
     (bad! "hex edges g" "#/%g0" 99 9 9 1 -5 2)
     (bad! "utf8" (raw (list 47 97 255)) 9 9 9 2 -6 2)
     (bad! "utf8 cut" (raw (list 47 226 130)) 9 9 9 2 -6 1)
+    (bad! "utf8 cut 4" (raw (list 47 240 159 152)) 9 9 9 2 -6 1)
+    (bad! "plain %XX is no second byte" (cat "/" (raw (list 226)) "%82%AC") 9 9 9 3 -6 1)
+    (bad! "plain %XX is no third byte" (cat "/" (raw (list 226 130)) "%AC") 9 9 9 3 -6 1)
+    (bad! "plain %XX is no second byte of 4" (cat "/" (raw (list 240)) "%9F%98%80") 99 9 9 3 -6 1)
+    (bad! "plain %XX is no fourth byte" (cat "/" (raw (list 240 159 152)) "%80") 9 9 9 3 -6 1)
     (bad! "utf8 cut by /" (raw (list 47 195 47)) 9 9 9 2 -6 1)
     (bad! "encoded utf8 cut" "#/%E2%82" 99 9 9 3 -6 2)
     (bad! "encoded utf8 bad tail" "#/%C3%2G" 99 9 9 3 -6 2)
@@ -244,6 +264,78 @@
     (eq! "empty tokens" (jc/jptr-validate (vec-of "//") 0 2 2 2 0 0) 0)
     (eq! "largest budgets" (jc/jptr-validate (vec-of "/a") 0 2 (imax) (imax) (imax) 7) 0)))
 
+;; The ASCII, control and strict fragment flags: offsets, and the order of the codes at one offset.
+(def- test-policy () -> i64
+  (progn
+    (good! "ascii" "/a~1" 8 0 0 (list 1 2 1 2 0))
+    (good! "ascii edge" (raw (list 47 127)) 14 0 0 (list 1 1 0 1 0))
+    (good! "ctl edge" (raw (list 47 32 126 48 128 159)) 20 0 0 (list 1 4 1 4 0))
+    (good! "strict fragment" "#/az09-._~0!$&'()*+,;=:@?/AZ" 63 0 1 (list 2 24 1 22 0))
+    (good! "strict fragment encoded" "#/%20%C3%A9%7E1%23" 35 0 1 (list 1 5 1 5 0))
+    (good! "strict is for fragments" "/ #^" 35 0 0 (list 1 3 0 3 0))
+    (good! "strict without fragments" "/ " 32 0 0 (list 1 1 0 1 0))
+    (good! "strict root" "#" 33 1 1 (list 0 0 0 0 0))
+    (bad! "ascii 128" (raw (list 47 97 128)) 9 9 9 8 -11 2)
+    (bad! "ascii beats utf8" (raw (list 47 195 169)) 9 9 9 10 -11 1)
+    (bad! "encoded ascii" "#/%7F%80" 99 9 9 9 -11 5)
+    (bad! "ctl 31" (raw (list 47 97 31)) 9 9 9 16 -12 2)
+    (bad! "ctl 127" (raw (list 47 127)) 9 9 9 16 -12 1)
+    (bad! "encoded ctl" "#/a%0A" 99 9 9 17 -12 3)
+    (bad! "ctl takes nul" (raw (list 47 0)) 9 9 9 16 -12 1)
+    (bad! "nul beats ctl" (raw (list 47 0)) 9 9 9 20 -7 1)
+    (bad! "ctl beats token length" (raw (list 47 10)) 9 9 0 16 -12 1)
+    (bad! "ascii beats token length" (raw (list 47 200)) 9 9 0 8 -11 1)
+    (bad! "raw space" "#/a b" 99 9 9 33 -13 3)
+    (bad! "raw hash" "#/#" 99 9 9 33 -13 2)
+    (bad! "raw lead" "#^/a" 99 9 9 33 -13 1)
+    (bad! "raw beats ascii" (cat "#/" (raw (list 195 169))) 99 9 9 63 -13 2)
+    (bad! "raw beats ctl" (cat "#/" (raw (list 0))) 99 9 9 63 -13 2)
+    (bad! "raw beats token length" "#/ " 99 9 0 33 -13 2)
+    (bad! "raw after tilde" "#/~ " 99 9 9 33 -4 2)
+    (bad! "raw utf8 tail" (cat "#/%C3" (raw (list 169))) 99 9 9 35 -6 2)
+    (bad! "raw tail without utf8" (cat "#/%C3" (raw (list 169))) 99 9 9 33 -13 5)
+    (bad! "hex beats all" "#/%zz" 99 9 0 63 -5 2)))
+
+;; True when b is one of the bytes of s from i.
+(def- in-str? ((s str) (b i64) (i i64)) -> bool
+  (and (< i (len s)) (or (= (byte s i) b) (in-str? s b (+ i 1)))))
+
+;; True when RFC 3986 allows byte b in a fragment, from the list of allowed bytes.
+(def- fragment-byte? ((b i64)) -> bool
+  (in-str? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/?" b 0))
+
+;; Expected code of "/", byte b and "x" under the flags. form is 0 for a plain pointer, 1 for b raw in a fragment and 2
+;; for b as %XX.
+(def- ref-byte ((b i64) (form i64) (fl i64)) -> i64
+  (cond
+    ((and (= form 1) (= b 37)) -5)
+    ((and (= form 1) (= (fxand fl 32) 32) (not (fragment-byte? b))) -13)
+    ((= b 126) -4)
+    ((and (= b 0) (= (fxand fl 4) 4)) -7)
+    ((and (or (< b 32) (= b 127)) (= (fxand fl 16) 16)) -12)
+    ((and (> b 127) (= (fxand fl 8) 8)) -11)
+    ((and (> b 127) (= (fxand fl 2) 2)) -6)
+    (t 0)))
+
+;; Compare one document with the expected code for flags fl..63 in steps of step.
+(def- byte-flags ((v &u8-vec) (b i64) (form i64) (fl i64) (step i64)) -> i64
+  (if (> fl 63)
+    0
+    (progn
+      (eq2! "byte" b fl (jc/jptr-validate v 0 (u8-vec-len v) 9 9 9 fl) (ref-byte b form fl))
+      (byte-flags v b form (+ fl step) step))))
+
+;; Every byte value in every form under every flag set.
+(def- byte-table ((b i64)) -> i64
+  (if (> b 255)
+    0
+    (let ((c (rep b 1)))
+      (progn
+        (byte-flags (vec-of (cat "/" c "x")) b 0 0 1)
+        (byte-flags (vec-of (cat "#/" c "x")) b 1 1 2)
+        (byte-flags (vec-of (cat "#/" (pct-loop c 0 (strbuf-new 4)) "x")) b 2 1 2)
+        (byte-table (+ b 1))))))
+
 ;; Refuse one argument set with -1 in every slot and through the scalar entry points.
 (def- arg! ((name str) (s i64) (e i64) (ml i64) (md i64) (mt i64) (fl i64)) -> i64
   (let* ((v (vec-of "/a/b"))
@@ -274,14 +366,46 @@
     (arg! "max-len min" 0 4 (imin) 9 9 0)
     (arg! "max-depth" 0 4 9 -1 9 0)
     (arg! "max-token-len" 0 4 9 9 -1 0)
-    (arg! "flag 8" 0 4 9 9 9 8)
+    (arg! "flag 64" 0 4 9 9 9 64)
     (arg! "flag max" 0 4 9 9 9 (imax))
     (arg! "flag -1" 0 4 9 9 9 -1)
     (arg! "flag min" 0 4 9 9 9 (imin))
     (short-meta 0)
     (eq! "fresh meta" (jc/jptr-meta-rc (jc/jptr-meta-new)) -1)
     (slots! "fresh meta" (jc/jptr-meta-new) 0 10 -1)
-    (eq! "flags" (+ (jc/FLAG_ALLOW_URI_FRAGMENT) (+ (* 10 (jc/FLAG_STRICT_UTF8)) (* 100 (jc/FLAG_FORBID_NUL)))) 421)))
+    (eq! "fresh meta size" (i64-vec-len (jc/jptr-meta-new)) 10)
+    (list! "flags" (vec64 (list (jc/FLAG_ALLOW_URI_FRAGMENT) (jc/FLAG_STRICT_UTF8) (jc/FLAG_FORBID_NUL)
+                                (jc/FLAG_ASCII_ONLY) (jc/FLAG_FORBID_CTL) (jc/FLAG_STRICT_FRAGMENT)))
+      0 (list 1 2 4 8 16 32))))
+
+;; A slot that holds no code or state, down to words that no i64 can hold, reads as -1; every real one is kept.
+(def- foreign! ((v i64)) -> i64
+  (if (> v 14)
+    0
+    (progn
+      (eq! "raw meta" (jc/jptr-meta-rc (i64-vec-make 10 v)) (if (and (<= v 0) (>= v -13)) v -1))
+      (eq! "raw token" (jc/jptr-token-rc (i64-vec-make 4 v)) (if (and (<= v 1) (>= v -5)) v -1))
+      (foreign! (+ v 1)))))
+
+;; A buffer of n slots that all hold word k: 2^63 - 1, -2^63, 2^60 or -2^60 - 1.
+(def- foreign-vec ((n i64) (k i64)) -> i64-vec
+  (case k
+    (0 (i64-vec-make n 9223372036854775807))
+    (1 (i64-vec-make n -9223372036854775808))
+    (2 (i64-vec-make n 1152921504606846976))
+    (else (i64-vec-make n -1152921504606846977))))
+
+;; Both readers and the span list refuse foreign words, also when only the length slot is foreign.
+(def- foreign-words! ((k i64)) -> i64
+  (if (> k 3)
+    0
+    (let ((v (vec-of "ab")))
+      (progn
+        (eq! "foreign meta" (jc/jptr-meta-rc (foreign-vec 10 k)) -1)
+        (eq! "foreign token" (jc/jptr-token-rc (foreign-vec 4 k)) -1)
+        (eq! "foreign span" (jc/jptr-pointer-size v (foreign-vec 2 k) 1 0) -1)
+        (eq! "foreign length" (jc/jptr-pointer-size v (i64-vec-set (foreign-vec 2 k) 0 0) 1 0) -1)
+        (foreign-words! (+ k 1))))))
 
 ;; One buffer through success, a refusal in mid pointer, root, bad arguments and success again.
 (def- test-reuse () -> i64
@@ -409,6 +533,10 @@
     (next-bad! "/a~" 0 0 -4 2)
     (next-bad! "/a~2/b" 0 0 -4 2)
     (next-bad! "#/~%3" 0 1 -4 2)
+    (next-bad! "/~%30" 0 0 -4 1)
+    (next-bad! "!/a" 0 1 -3 0)
+    (next-bad! "x%2Fa" 1 0 -3 1)
+    (list! "encoded lead" (jc/jptr-next-token-into (vec-of "%2Fab") 0 5 1 (jc/jptr-token-new)) 0 (list 1 3 5 2))
     (next-bad! "/a%2" 0 1 -5 2)
     (next-bad! "#%2" 0 1 -5 1)
     (next-bad! "/a" -1 0 -1 -1)
@@ -419,7 +547,8 @@
     (next-bad! "/a" 0 -1 -1 -1)
     (list! "end > len" (jc/jptr-next-token-into (vec-of "/a") 0 3 0 (jc/jptr-token-new)) 0 (list -1 -1 -1 -1))
     (short-token 0)
-    (eq! "fresh token" (jc/jptr-token-rc (jc/jptr-token-new)) -1)))
+    (eq! "fresh token" (jc/jptr-token-rc (jc/jptr-token-new)) -1)
+    (eq! "fresh token size" (i64-vec-len (jc/jptr-token-new)) 4)))
 
 ;; Unescaping s[sp..sp+n) into cap canary bytes at wp must fail with code rc, or for lack of room when rc >= 0.
 (def- unescape-bad! ((name str) (s str) (sp i64) (n i64) (frag i64) (cap i64) (wp i64) (rc i64)) -> i64
@@ -437,6 +566,7 @@
       (str! "~01" (decode! (vec-of "~01") 0 3 0 2) "~1")
       (str! "~10" (decode! (vec-of "~10") 0 3 0 2) "/0")
       (str! "~00" (decode! (vec-of "~00") 0 3 0 2) "~0")
+      (str! "%7E%30" (decode! (vec-of "%7E%30") 0 6 1 1) "~")
       (str! "%7E01" (decode! (vec-of "%7E01") 0 5 1 2) "~1")
       (str! "%2501" (decode! (vec-of "%257E1") 0 6 1 4) "%7E1")
       (str! "empty" (decode! (vec-of "") 0 0 0 0) "")
@@ -461,9 +591,11 @@
       (unescape-bad! "separator" "ab/c" 0 4 0 9 0 -10)
       (unescape-bad! "encoded separator" "ab%2F" 0 5 1 9 0 -10))))
 
-;; The index result of s must be want, alone and inside other digits.
+;; The index result of s must be want, alone and inside other digits, and as %XX.
 (def- index! ((s str) (want i64)) -> i64
   (progn
+    (eq! (cat "raw index " s) (jc/jptr-token-index (vec-of (cat "1" s "0")) 1 (len s) 0) want)
+    (eq! (cat "encoded index " s) (jc/jptr-token-index (vec-of (cat (pct s) "0")) 1 (* 3 (len s)) 1) want)
     (eq! (cat "index " s) (jc/jptr-parse-array-index (vec-of s) 0 (len s)) want)
     (eq! (cat "index inside " s) (jc/jptr-parse-array-index (vec-of (cat "10" s "99")) 2 (len s)) want)))
 
@@ -486,6 +618,7 @@
     (index! "" -3)
     (index! "00" -3)
     (index! "01" -3)
+    (index! "+" -3)
     (index! "+1" -3)
     (index! "-1" -3)
     (index! "--" -3)
@@ -504,6 +637,18 @@
     (index! "18446744073709551616" -4)
     (index! (rep 57 400) -4)
     (index! (cat (rep 57 30) "x") -3)
+    (eq! "index mixed" (jc/jptr-token-index (vec-of "%312%33") 0 7 1) 123)
+    (eq! "index encoded zero" (jc/jptr-token-index (vec-of "%300") 0 4 1) -3)
+    (eq! "index encoded dash" (jc/jptr-token-index (vec-of "%2D0") 0 4 1) -3)
+    (eq! "index percent is data" (jc/jptr-parse-array-index (vec-of "%31") 0 3) -3)
+    (eq! "index later percent is data" (jc/jptr-token-index (vec-of "1%31") 0 4 0) -3)
+    (eq! "index percent after overflow" (jc/jptr-token-index (vec-of (cat (rep 57 30) "%31")) 0 33 0) -3)
+    (eq! "index dash percent is data" (jc/jptr-token-index (vec-of "%2D") 0 3 0) -3)
+    (eq! "index cut hex" (jc/jptr-token-index (vec-of "1%31") 0 3 1) -3)
+    (eq! "index escape" (jc/jptr-token-index (vec-of "1~0") 0 3 0) -3)
+    (eq! "index mode 2" (jc/jptr-token-index (vec-of "1") 0 1 2) -1)
+    (eq! "index mode -1" (jc/jptr-token-index (vec-of "1") 0 1 -1) -1)
+    (eq! "index raw span" (jc/jptr-token-index (vec-of "12") 1 2 1) -1)
     (eq! "index sp -1" (jc/jptr-parse-array-index (vec-of "12") -1 1) -1)
     (eq! "index n -1" (jc/jptr-parse-array-index (vec-of "12") 0 -1) -1)
     (eq! "index past end" (jc/jptr-parse-array-index (vec-of "12") 1 2) -1)
@@ -572,8 +717,287 @@
   (if (> b 255) (strbuf-to-str sb) (all-bytes (+ b 1) (strbuf-push-byte! sb b))))
 
 ;; ============================================================================
+;; Fragment and whole-pointer encoders
+;; ============================================================================
+
+;; Fragment spelling of data byte b, from the list of allowed bytes.
+(def- ref-fragment ((b i64)) -> str
+  (cond
+    ((= b 126) "~0")
+    ((= b 47) "~1")
+    ((fragment-byte? b) (rep b 1))
+    (t (pct-loop (rep b 1) 0 (strbuf-new 4)))))
+
+;; Fragment spelling of s[i..).
+(def- ref-fragments ((s str) (i i64) (acc str)) -> str
+  (if (>= i (len s)) acc (ref-fragments s (+ i 1) (cat acc (ref-fragment (byte s i))))))
+
+;; Encode s for a fragment with exact room between canaries, compare the text, and read it back under the strict flag.
+(def- fragment! ((s str)) -> i64
+  (let* ((want (cat "/" (ref-fragments s 0 "")))
+         (n (len s))
+         (v (vec-of (cat "x" s "x")))
+         (size (jc/jptr-fragment-token-size v 1 n))
+         (out (jc/jptr-emit-fragment-token-into (u8-vec-make (+ size 2) 35) 1 v 1 n)))
+    (progn
+      (str! "fragment text" (text out 0 (+ size 2)) (cat "#" want "#"))
+      (eq! "fragment valid" (jc/jptr-validate out 0 (+ size 1) (+ size 1) 1 n 33) 0)
+      (ok! "fragment back" (equal (tokens (cat "#" want) 1) (list s))))))
+
+;; Every byte value alone and beside an escape.
+(def- fragment-bytes ((b i64)) -> i64
+  (if (> b 255)
+    0
+    (progn (fragment! (rep b 1)) (fragment! (cat "~" (rep b 2) "/")) (fragment-bytes (+ b 1)))))
+
+;; The fragment writer leaves cap canary bytes alone when the span or the room is wrong.
+(def- fragment-bad! ((name str) (s str) (sp i64) (n i64) (cap i64) (wp i64) (size i64)) -> i64
+  (let* ((v (vec-of s))
+         ((out !u8-vec) (jc/jptr-emit-fragment-token-into (u8-vec-make cap 170) wp v sp n)))
+    (progn
+      (eq! (cat name " size") (jc/jptr-fragment-token-size v sp n) size)
+      (str! (cat name " untouched") (text out 0 (u8-vec-len out)) (rep 170 cap)))))
+
+;; Write the listed spans of s at offset 2 of a canary buffer with exact room, or fail.
+(def- pointer! ((name str) (s str) (spans (list i64)) (frag i64) (want str)) -> i64
+  (let* ((v (vec-of s))
+         (sv (vec64 (append spans (list -1 -1 -1))))
+         (count (/ (length spans) 2))
+         (size (jc/jptr-pointer-size v sv count frag))
+         ((out !u8-vec) (jc/jptr-emit-pointer-into (u8-vec-make (+ size 3) 170) 2 v sv count frag))
+         ((tight !u8-vec) (jc/jptr-emit-pointer-into (u8-vec-make (+ size 1) 170) 2 v sv count frag)))
+    (progn
+      (eq! (cat name " size") size (len want))
+      (str! name (text out 0 (+ size 3)) (cat (rep 170 2) want (rep 170 1)))
+      (str! (cat name " no room") (text tight 0 (+ size 1)) (rep 170 (+ size 1))))))
+
+;; A bad span list is refused before the destination is written.
+(def- pointer-bad! ((name str) (spans (list i64)) (count i64) (frag i64)) -> i64
+  (let* ((v (vec-of "abc"))
+         (sv (vec64 spans))
+         ((out !u8-vec) (jc/jptr-emit-pointer-into (u8-vec-make 20 170) 0 v sv count frag)))
+    (progn
+      (eq! (cat name " size") (jc/jptr-pointer-size v sv count frag) -1)
+      (str! (cat name " untouched") (text out 0 20) (rep 170 20)))))
+
+;; Known spellings and refusals of both encoders.
+(def- test-encoders () -> i64
+  (let ((s (cat "ab~/" (raw (list 195 169)) " ")))
+    (progn
+      (fragment-bytes 0)
+      (fragment! "")
+      (fragment! (all-bytes 0 (strbuf-new 256)))
+      (fragment-bad! "fragment room" " a" 0 2 4 0 5)
+      (fragment-bad! "fragment room at wp" " a" 0 2 9 5 5)
+      (fragment-bad! "fragment wp -1" "a" 0 1 9 -1 2)
+      (fragment-bad! "fragment wp max" "a" 0 1 9 (imax) 2)
+      (fragment-bad! "fragment sp -1" "a" -1 1 9 0 -1)
+      (fragment-bad! "fragment n max" "a" 0 (imax) 9 0 -1)
+      (fragment-bad! "fragment past end" "ab" 1 2 9 0 -1)
+      (pointer! "root" s nil 0 "")
+      (pointer! "fragment root" s nil 1 "#")
+      (pointer! "plain" s (list 0 2 2 2 4 2 6 1 0 0) 0 (cat "/ab/~0~1/" (raw (list 195 169)) "/ /"))
+      (pointer! "fragment" s (list 0 2 2 2 4 2 6 1 7 0) 1 "#/ab/~0~1/%C3%A9/%20/")
+      (pointer! "late start" s (list 5 2) 0 (cat "/" (raw (list 169)) " "))
+      (pointer! "repeated" s (list 0 7 0 7) 1 "#/ab~0~1%C3%A9%20/ab~0~1%C3%A9%20")
+      (pointer-bad! "count -1" (list 0 1) -1 0)
+      (pointer-bad! "count past list" (list 0 1 0) 2 0)
+      (pointer-bad! "count max" (list 0 1) (imax) 0)
+      (pointer-bad! "count min" (list 0 1) (imin) 0)
+      (pointer-bad! "span start" (list 0 1 -1 1) 2 0)
+      (pointer-bad! "span start past end" (list 0 1 4 0) 2 0)
+      (pointer-bad! "span length" (list 0 1 0 -1) 2 0)
+      (pointer-bad! "span end" (list 0 1 2 2) 2 0)
+      (pointer-bad! "span max" (list (imax) (imax)) 1 1)
+      (pointer-bad! "span mode 2" (list 0 1) 1 2)
+      (pointer-bad! "span mode -1" (list 0 1) 1 -1))))
+
+;; ============================================================================
+;; Matching
+;; ============================================================================
+
+;; Compare raw token s[1..) in form frag with key[1..), each behind one more byte and before another.
+(def- token-eq! ((s str) (frag i64) (key str) (want i64)) -> i64
+  (eq! (cat "token " s " is " key)
+    (jc/jptr-token-eq (vec-of (cat "~" s "0")) 1 (len s) frag (vec-of (cat "a" key "a")) 1 (len key)) want))
+
+;; Raw tokens against decoded keys.
+(def- test-token-eq () -> i64
+  (let ((v (vec-of "ab")))
+    (progn
+      (token-eq! "" 0 "" 1)
+      (token-eq! "" 0 "a" 0)
+      (token-eq! "a" 0 "" 0)
+      (token-eq! "abc" 0 "abc" 1)
+      (token-eq! "abc" 0 "abd" 0)
+      (token-eq! "abc" 0 "xbc" 0)
+      (token-eq! "abc" 0 "ab" 0)
+      (token-eq! "ab" 0 "aba" 0)
+      (token-eq! "a~1b~0~01" 0 "a/b~~1" 1)
+      (token-eq! "a~1b" 0 "a~1b" 0)
+      (token-eq! "%41" 0 "%41" 1)
+      (token-eq! "%41%7E1%7e%30" 1 "A/~" 1)
+      (token-eq! "x~2" 0 "abc" -4)
+      (token-eq! "x~" 0 "abc" -4)
+      (token-eq! "x%4" 1 "abc" -5)
+      (token-eq! "x/" 0 "abc" -10)
+      (token-eq! "x%2F" 1 "x/" -10)
+      (eq! "key far away" (jc/jptr-token-eq v 0 2 0 (vec-of (cat (rep 48 2000) "ab")) 2000 2) 1)
+      (eq! "token span" (jc/jptr-token-eq v 1 2 0 v 0 1) -1)
+      (eq! "token start" (jc/jptr-token-eq v -1 1 0 v 0 1) -1)
+      (eq! "key span" (jc/jptr-token-eq v 0 1 0 v 1 2) -1)
+      (eq! "key start" (jc/jptr-token-eq v 0 1 0 v -1 1) -1)
+      (eq! "key max" (jc/jptr-token-eq v 0 1 0 v (imax) (imax)) -1)
+      (eq! "token mode 2" (jc/jptr-token-eq v 0 1 2 v 0 1) -1)
+      (eq! "token mode -1" (jc/jptr-token-eq v 0 1 -1 v 0 1) -1))))
+
+;; Compare pointers a and b in both orders, embedded, and through both predicates.
+(def- match! ((a str) (af i64) (b str) (bf i64) (ab i64) (ba i64)) -> i64
+  (let* ((v (vec-of (cat "/~" a "0/")))
+         (w (vec-of (cat "#" b "/")))
+         (ae (+ 2 (len a)))
+         (be (+ 1 (len b)))
+         (name (cat a " ~ " b)))
+    (progn
+      (eq! (cat "match " name) (jc/jptr-match v 2 ae af w 1 be bf) ab)
+      (eq! (cat "match back " name) (jc/jptr-match w 1 be bf v 2 ae af) ba)
+      (ok! (cat "equal " name) (equal (jc/jptr-equal? v 2 ae af w 1 be bf) (= ab 1)))
+      (ok! (cat "prefix " name) (equal (jc/jptr-prefix? v 2 ae af w 1 be bf) (or (= ab 1) (= ab 2))))
+      (ok! (cat "prefix back " name) (equal (jc/jptr-prefix? w 1 be bf v 2 ae af) (or (= ba 1) (= ba 2)))))))
+
+;; Relations, malformed pointers on either side, and bad spans.
+(def- test-match () -> i64
+  (let ((v (vec-of "/a")))
+    (progn
+      (match! "" 0 "" 0 1 1)
+      (match! "" 0 "#" 1 1 1)
+      (match! "" 0 "/" 0 2 3)
+      (match! "#" 1 "/a" 0 2 3)
+      (match! "/a" 0 "/a/b" 0 2 3)
+      (match! "/a" 0 "/a/" 0 2 3)
+      (match! "/a" 0 "/ab" 0 0 0)
+      (match! "/a" 0 "/a~1b" 0 0 0)
+      (match! "/a/b" 0 "/a~1b" 0 0 0)
+      (match! "/a/b" 0 "#%2Fa%2fb" 1 1 1)
+      (match! "/a~1b/~0" 0 "#/a%7E1b/%7e0" 1 1 1)
+      (match! "/%41" 0 "#/%41" 1 0 0)
+      (match! "#/%2541" 1 "/%41/x" 0 2 3)
+      (match! "/%zz" 0 "/%zz" 0 1 1)
+      (match! "/a" 0 "/a%2Fb" 0 0 0)
+      (eq! "match encoded lead" (jc/jptr-match (vec-of "%2Fa") 0 4 1 v 0 2 0) 1)
+      (match! "a" 0 "/a" 0 -3 -3)
+      (match! "%2Fa" 0 "/a" 0 -3 -3)
+      (match! "/a~" 0 "/b" 0 -4 -4)
+      (match! "/a" 0 "/b~2" 0 -4 -4)
+      (match! "/a" 0 "#/b%2" 1 -5 -5)
+      (match! "/~" 0 "x" 0 -4 -3)
+      (match! "%" 1 "x" 0 -5 -3)
+      (match! "#/a" 0 "/a" 0 -3 -3)
+      (eq! "match a start" (jc/jptr-match v -1 2 0 v 0 2 0) -1)
+      (eq! "match a order" (jc/jptr-match v 2 1 0 v 0 2 0) -1)
+      (eq! "match a end" (jc/jptr-match v 0 3 0 v 0 2 0) -1)
+      (eq! "match a mode" (jc/jptr-match v 0 2 2 v 0 2 0) -1)
+      (eq! "match b start" (jc/jptr-match v 0 2 0 v (imin) 2 0) -1)
+      (eq! "match b end" (jc/jptr-match v 0 2 0 v 0 (imax) 0) -1)
+      (eq! "match b mode" (jc/jptr-match v 0 2 0 v 0 2 -1) -1))))
+
+;; Code of a bad pointer or relation of two token lists.
+(def- ref-match ((a (list str)) (b (list str))) -> i64
+  (cond
+    ((null a) (if (null b) 1 2))
+    ((null b) 3)
+    ((equal (car a) (car b)) (ref-match (cdr a) (cdr b)))
+    (t 0)))
+
+;; Every text of up to n characters over the given bytes that extends s, in reverse onto acc.
+(def- texts ((s str) (all (list i64)) (xs (list i64)) (n i64) (acc (list str))) -> (list str)
+  (if (or (= n 0) (null xs))
+    acc
+    (let ((x (cat s (rep (car xs) 1))))
+      (texts s all (cdr xs) n (texts x all all (- n 1) (cons x acc))))))
+
+;; Compare a in form k mod 2 with every text of bs, whose form changes at every second step.
+(def- match-row ((a str) (ra i64) (ta (list str)) (bs (list str)) (k i64)) -> i64
+  (if (null bs)
+    0
+    (let* ((b (car bs))
+           (af (mod k 2))
+           (bf (mod (/ k 2) 2))
+           (v (vec-of (if (= af 1) (pct a) a)))
+           (w (vec-of (if (= bf 1) (pct b) b)))
+           (rb (jc/jptr-validate (vec-of b) 0 (len b) 9 9 9 0))
+           (want (cond ((< ra 0) ra) ((< rb 0) rb) (t (ref-match ta (tokens b 0))))))
+      (progn
+        (if (= (jc/jptr-match v 0 (u8-vec-len v) af w 0 (u8-vec-len w) bf) want) 0 (error (cat "FAIL pair " a " " b)))
+        (match-row a ra ta (cdr bs) (+ k 1))))))
+
+;; Every pair of the texts, each in four mixes of forms as k moves on; returns the number of rows.
+(def- match-rows ((as (list str)) (bs (list str)) (k i64)) -> i64
+  (if (null as)
+    0
+    (let* ((a (car as))
+           (ra (jc/jptr-validate (vec-of a) 0 (len a) 9 9 9 0)))
+      (progn
+        (match-row a ra (if (< ra 0) nil (tokens a 0)) bs k)
+        (+ 1 (match-rows (cdr as) bs (+ k 1)))))))
+
+;; All pairs of the 156 texts of up to 3 characters over / ~ 0 1 a.
+(def- test-match-pairs () -> i64
+  (let* ((all (list 47 126 48 49 97))
+         (xs (cons "" (texts "" all all 3 nil))))
+    (eq! "match rows" (match-rows xs xs 0) 156)))
+
+;; ============================================================================
+;; 5,000 tokens
+;; ============================================================================
+
+;; Fill spans k..n with spans of a 256-byte source: start k mod 251, length k mod 6.
+(def- stress-spans ((m !i64-vec) (k i64) (n i64)) -> !i64-vec
+  (if (>= k n) m (stress-spans (i64-vec-set (i64-vec-set m (* 2 k) (mod k 251)) (+ (* 2 k) 1) (mod k 6)) (+ k 1) n)))
+
+;; Walk the pointer v and compare token k with its source span in place; returns the number of tokens.
+(def- stress-walk ((v &u8-vec) (pos i64) (frag i64) (src &u8-vec) (k i64) (tok !i64-vec)) -> i64
+  (let* (((x !i64-vec) (jc/jptr-next-token-into v pos (u8-vec-len v) frag tok))
+         (s (i64-vec-ref x 1))
+         (e (i64-vec-ref x 2)))
+    (if (= (jc/jptr-token-rc x) 1)
+      (progn
+        (eq2! "stress token" k frag (jc/jptr-token-eq v s (- e s) frag src (mod k 251) (mod k 6)) 1)
+        (eq2! "stress size" k frag (i64-vec-ref x 3) (mod k 6))
+        (stress-walk v e frag src (+ k 1) x))
+      (progn (eq! "stress end" (jc/jptr-token-rc x) 0) k))))
+
+;; Encode n tokens in both forms, then validate, walk and match them.
+(def- test-stress ((n i64)) -> i64
+  (let* ((src (vec-of (all-bytes 0 (strbuf-new 256))))
+         (spans (stress-spans (i64-vec-make (* 2 n) 0) 0 n))
+         (ps (jc/jptr-pointer-size src spans n 0))
+         (fs (jc/jptr-pointer-size src spans n 1))
+         (p (jc/jptr-emit-pointer-into (u8-vec-make ps 0) 0 src spans n 0))
+         (f (jc/jptr-emit-pointer-into (u8-vec-make fs 0) 0 src spans n 1)))
+    (progn
+      (eq! "stress plain" (jc/jptr-validate p 0 ps ps n 5 0) 0)
+      (eq! "stress depth" (jc/jptr-validate p 0 ps ps (- n 1) 5 0) -8)
+      (eq! "stress fragment" (jc/jptr-validate f 0 fs fs n 5 33) 0)
+      (eq! "stress walk" (stress-walk p 0 0 src 0 (jc/jptr-token-new)) n)
+      (eq! "stress fragment walk" (stress-walk f 0 1 src 0 (jc/jptr-token-new)) n)
+      (eq! "stress match" (jc/jptr-match p 0 ps 0 f 0 fs 1) 1)
+      (eq! "stress prefix" (jc/jptr-match f 0 fs 1 p 0 (- ps 1) 0) (if (= (mod (- n 1) 6) 0) 3 0)))))
+
+;; ============================================================================
 ;; Every short text
 ;; ============================================================================
+
+;; The raw token s equals its own decoded text and nothing next to it, or gives the code of the size function.
+(def- short-eq! ((s str) (v &u8-vec) (n i64)) -> i64
+  (let ((size (jc/jptr-unescape-token-size v 0 n 0)))
+    (if (< size 0)
+      (eq! (cat "short eq code " s) (jc/jptr-token-eq v 0 n 0 v 0 n) size)
+      (let ((d (vec-of (cat (decode! v 0 n 0 size) "a"))))
+        (progn
+          (eq! (cat "short eq " s) (jc/jptr-token-eq v 0 n 0 d 0 size) 1)
+          (eq! (cat "short eq longer " s) (jc/jptr-token-eq v 0 n 0 d 0 (+ size 1)) 0)
+          (if (> size 0) (eq! (cat "short eq shorter " s) (jc/jptr-token-eq v 0 n 0 d 0 (- size 1)) 0) 0))))))
 
 ;; Compare one text with its fully encoded fragment, and its index value with the reference.
 (def- short-text! ((s str)) -> i64
@@ -584,7 +1008,9 @@
          ((k !i64-vec) (jc/jptr-validate-into (vec-of f) 0 (len f) (len f) 9 9 7 (jc/jptr-meta-new)))
          (rc (jc/jptr-meta-rc m)))
     (progn
+      (short-eq! s v n)
       (eq! (cat "short index " s) (jc/jptr-parse-array-index v 0 n) (ref-index s 0 0))
+      (eq! (cat "short encoded index " s) (jc/jptr-token-index (vec-of f) 1 (* 3 n) 1) (ref-index s 0 0))
       (eq! (cat "short code " s) (jc/jptr-meta-rc k) rc)
       (eq! (cat "short offset " s) (i64-vec-ref k 9) (+ 1 (* 3 (i64-vec-ref m 9))))
       (if (= rc 0)
@@ -611,14 +1037,17 @@
 ;; Messages and scale
 ;; ============================================================================
 
-;; Codes n..0 have distinct texts, none of them the fallback.
-(def- msgs ((rc i64)) -> i64
-  (if (> rc 0)
-    0
-    (progn
-      (ok! "message" (not (equal (jc/jptr-err-msg rc) (jc/jptr-err-msg 99))))
-      (ok! "message differs" (not (equal (jc/jptr-err-msg rc) (jc/jptr-err-msg (- rc 1)))))
-      (msgs (+ rc 1)))))
+;; The texts of codes 0, -1 and so on are the listed ones, and the last is the text of an unknown code.
+(def- msgs ((rc i64) (want (list str))) -> i64
+  (if (null want) 0 (progn (str! "message" (jc/jptr-err-msg rc) (car want)) (msgs (- rc 1) (cdr want)))))
+
+;; Every message, word for word.
+(def- test-msgs () -> i64
+  (msgs 0 (list "ok" "bad bounds, budget, flag, mode or buffer" "pointer longer than max-len"
+                "non-empty pointer does not start with /" "~ not followed by 0 or 1" "% not followed by two hex digits"
+                "invalid UTF-8" "NUL byte" "more tokens than max-depth" "token longer than max-token-len"
+                "separator inside one token" "non-ASCII byte" "control byte" "raw byte not allowed in a URI fragment"
+                "unknown json_pointer_checked code")))
 
 ;; A 1 MiB token, 1 MiB of empty tokens and 1 MiB of escapes run in constant stack.
 (def- test-scale () -> i64
@@ -661,21 +1090,49 @@
         (probe-loop v (- n 1) m k out)
         n))))
 
-;; Set up the probe, run it n times and report.
-(def- probe ((n i64)) -> str
-  (let ((r (probe-loop (vec-of "#/42/%7E1x~0~%2") n (jc/jptr-meta-new) (jc/jptr-token-new) (u8-vec-make 16 0))))
-    (if (= r 0) "JSON_POINTER_CHECKED_ALLOC_OK" (error (cat "FAIL probe " (str r))))))
+;; The functions that take no reusable result buffer, on both forms, with foreign words in every slot read; 0 when every
+;; result is right. plant makes one allocation per round for the control.
+(def- probe-more ((v &u8-vec) (spans &i64-vec) (top &i64-vec) (low &i64-vec) (n i64) (plant bool) (out !u8-vec)) -> i64
+  (if (<= n 0)
+    0
+    (let* ((extra (if plant (u8-vec-len (u8-vec-make (+ 8 (fxand n 1)) 0)) 0))
+           (idx (jc/jptr-token-index v 2 2 1))
+           (eq (jc/jptr-token-eq v 5 7 1 v 0 3))
+           (rel (jc/jptr-match v 0 12 1 v 0 4 1))
+           (same (jc/jptr-equal? v 0 12 1 v 0 12 1))
+           (pre (jc/jptr-prefix? v 0 4 1 v 0 12 1))
+           (words (+ (jc/jptr-meta-rc top) (+ (jc/jptr-meta-rc low) (+ (jc/jptr-token-rc top) (jc/jptr-token-rc low)))))
+           (bad (+ (jc/jptr-pointer-size v top 1 0) (jc/jptr-pointer-size v low 1 1)))
+           (ts (jc/jptr-fragment-token-size v 5 4))
+           (ps (jc/jptr-pointer-size v spans 2 1))
+           ((out !u8-vec) (jc/jptr-emit-fragment-token-into out 0 v 5 4))
+           ((out !u8-vec) (jc/jptr-emit-pointer-into out 8 v spans 2 1)))
+      (if (and (< extra 10) (= idx 42) (= eq 0) (= rel 3) same pre (= words -4) (= bad -2) (= ts 7) (= ps 8)
+               (= (u8-vec-ref out 1) 37) (= (u8-vec-ref out 8) 35) (= (u8-vec-ref out 15) 50))
+        (probe-more v spans top low (- n 1) plant out)
+        n))))
+
+;; Set up both probes, run them n times each and report.
+(def- probe ((n i64) (plant bool)) -> str
+  (let* ((v (vec-of "#/42/%7E1x~0~%2"))
+         (a (probe-loop v n (jc/jptr-meta-new) (jc/jptr-token-new) (u8-vec-make 16 0)))
+         (b (probe-more v (vec64 (list 0 1 2 2)) (foreign-vec 10 0) (foreign-vec 10 1) n plant (u8-vec-make 16 0))))
+    (if (= (+ a b) 0) "JSON_POINTER_CHECKED_ALLOC_OK" (error (cat "FAIL probe " (str a) " " (str b))))))
 
 ;; Zero and 10000 rounds: the difference of their ALLOC_BYTES is what the rounds allocate.
-(def gc-probe-0 () -> str (probe 0))
+(def gc-probe-0 () -> str (probe 0 nil))
 ;; The 10000-round side of the allocation comparison.
-(def gc-probe-10000 () -> str (probe 10000))
+(def gc-probe-10000 () -> str (probe 10000 nil))
+;; 10000 rounds with one allocation each, which must show.
+(def gc-probe-planted () -> str (probe 10000 t))
 
 ;; Run every group.
 (def main () -> str
   (progn
-    (test-rfc) (test-counters) (test-syntax-errors) (test-budgets) (test-arguments) (test-reuse) (test-utf8)
+    (test-rfc) (test-counters) (test-syntax-errors) (test-budgets) (test-policy) (byte-table 0)
+    (test-arguments) (foreign! -20) (foreign-words! 0) (test-reuse) (test-utf8)
     (test-iterator) (test-unescape) (test-index) (test-emit) (trip-bytes 0) (trip! "")
-    (trip! (all-bytes 0 (strbuf-new 256))) (test-short-texts) (msgs -10) (test-scale)
+    (trip! (all-bytes 0 (strbuf-new 256))) (test-short-texts) (test-encoders) (test-token-eq)
+    (test-match) (test-match-pairs) (test-stress 5000) (test-msgs) (test-scale)
     (str! "probe" (gc-probe-10000) "JSON_POINTER_CHECKED_ALLOC_OK")
     "JSON_POINTER_CHECKED_OK ALL_TESTS_PASSED"))

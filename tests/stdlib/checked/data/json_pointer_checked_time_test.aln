@@ -1,0 +1,111 @@
+;;; Cost of lib/checked_mods/json_pointer_checked.aln.
+;;; - Early refusals: 10,000 rounds over 1 MiB buffers that are over the length limit or wrong at their first byte must
+;;;   take at most 25 ms together. One scan of such a buffer takes longer than a round may.
+;;; - Scaling: each function that reads or writes a whole pointer runs on six shapes of 64 KiB and 256 KiB. Four times
+;;;   the input must take less than six times as long.
+;;; Both measure again only when over the limit. Runs under `--caps io` for the clock; the pure suite is
+;;; tests/stdlib/checked/json_pointer_checked_test.aln.
+(import json_pointer_checked :as jc)
+(import best_within :only (best-within))
+
+;; Limit for all rounds of early refusals: 25 ms.
+(def- LIMIT-NS () -> i64 25000000)
+
+;; Wrong results in n rounds of refusals over 1 MiB buffers: bad starts with a data byte, tilde with a bad escape and
+;; slash is a valid pointer.
+(def- refuse ((bad &u8-vec) (tilde &u8-vec) (slash &u8-vec) (n i64) (wrong i64) (m !i64-vec) (k !i64-vec)) -> i64
+  (if (<= n 0)
+    wrong
+    (let* ((e 1048576)
+           ((m !i64-vec) (jc/jptr-validate-into bad 0 e e e e 0 m))
+           (a (jc/jptr-meta-rc m))
+           ((m !i64-vec) (jc/jptr-validate-into slash 0 e (- e 1) e e 63 m))
+           (b (jc/jptr-meta-rc m))
+           ((m !i64-vec) (jc/jptr-validate-into slash 0 e e 0 e 63 m))
+           (c (jc/jptr-meta-rc m))
+           ((k !i64-vec) (jc/jptr-next-token-into bad 0 e 0 k))
+           (d (jc/jptr-token-rc k))
+           (f (+ (jc/jptr-match bad 0 e 0 slash 0 e 0) (jc/jptr-match slash 0 0 0 bad 0 e 1)))
+           (g (+ (jc/jptr-unescape-token-size tilde 0 e 0) (jc/jptr-token-eq tilde 0 e 0 slash 0 e)))
+           (h (+ (jc/jptr-token-index bad 0 e 0) (jc/jptr-parse-array-index tilde 0 e)))
+           (ok (and (= a -3) (= b -2) (= c -8) (= d -3) (= f -6) (= g -8) (= h -6))))
+      (refuse bad tilde slash (- n 1) (if ok wrong (+ wrong 1)) m k))))
+
+;; Text of one repeated unit of shape k: long tokens, empty tokens, escapes, encoded UTF-8, raw UTF-8 or a mix.
+(def- unit-of ((k i64)) -> str
+  (case k
+    (0 "abcdefgh") (1 "////////") (2 "~0~1~1~0") (3 "%C3%A9ab") (4 "\xf0\x9f\x98\x80\xc3\xa9ab") (else "/a%20~1/")))
+
+;; Fill out from i with repeats of s.
+(def- fill ((out !u8-vec) (i i64) (s str)) -> !u8-vec
+  (if (>= i (u8-vec-len out)) out (fill (u8-vec-set out i (byte s (mod (- i 8) (len s)))) (+ i 1) s)))
+
+;; Pointer of n + 8 bytes that starts with "/aaaaaaa" and repeats the unit of shape k.
+(def- shape ((k i64) (n i64)) -> u8-vec
+  (fill (u8-vec-set (u8-vec-make (+ n 8) 97) 0 47) 8 (unit-of k)))
+
+;; Number of tokens in v from pos on.
+(def- walk ((v &u8-vec) (pos i64) (frag i64) (n i64) (tok !i64-vec)) -> i64
+  (let* (((x !i64-vec) (jc/jptr-next-token-into v pos (u8-vec-len v) frag tok))
+         (e (i64-vec-ref x 2)))
+    (if (= (jc/jptr-token-rc x) 1) (walk v e frag (+ n 1) x) n)))
+
+;; Run every linear function over v once, as a pointer in form frag and as raw token bytes; true when all agree.
+(def- work? ((v &u8-vec) (frag i64) (spans &i64-vec) (out !u8-vec)) -> bool
+  (let* ((n (u8-vec-len v))
+         ((m !i64-vec) (jc/jptr-validate-into v 0 n n n n 2 (jc/jptr-meta-new)))
+         (depth (i64-vec-ref m 0))
+         (size (jc/jptr-pointer-size v spans 2 1))
+         ((o !u8-vec) (jc/jptr-emit-pointer-into out 0 v spans 2 1))
+         ((k !i64-vec) (jc/jptr-next-token-into o 0 size 1 (jc/jptr-token-new)))
+         (s (i64-vec-ref k 1))
+         (e (- (i64-vec-ref k 2) s)))
+    (and (= (jc/jptr-meta-rc m) 0) (= depth (walk v 0 frag 0 (jc/jptr-token-new)))
+         (= (jc/jptr-match v 0 n frag v 0 n frag) 1) (= (i64-vec-ref k 3) n)
+         (= (jc/jptr-token-eq o s e 1 v 0 n) 1)
+         (= (u8-vec-len (jc/jptr-unescape-token-into (u8-vec-make n 0) 0 o s e 1)) n))))
+
+;; Spans of the whole buffer of n bytes, twice.
+(def- twice ((n i64)) -> i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 n) 3 n))
+
+;; Nanoseconds of one run over shape k with n bytes, or a time over any limit when a result is wrong.
+(def- once ((k i64) (n i64)) -> i64 !io
+  (let* ((v (shape k n))
+         (spans (twice (+ n 8)))
+         (frag (if (or (= k 3) (= k 5)) 1 0))
+         (t0 (sys-time-ns))
+         (ok (work? v frag spans (u8-vec-make (* 6 (+ n 9)) 0)))
+         (ns (- (sys-time-ns) t0)))
+    (if ok ns (error (cat "FAIL shape " (str k) " at " (str n) " bytes")))))
+
+;; Best of left more runs and best.
+(def- best-of ((k i64) (n i64) (left i64) (best i64)) -> i64 !io
+  (if (<= left 0) best (let ((ns (once k n))) (best-of k n (- left 1) (if (< ns best) ns best)))))
+
+;; Largest ratio in percent of 256 KiB to 64 KiB over the shapes from k. A ratio over the limit is measured again.
+(def- ratios ((k i64) (tries i64) (worst i64)) -> i64 !io
+  (if (> k 5)
+    worst
+    (let* ((small (best-of k 65536 5 1000000000000))
+           (large (best-of k 262144 5 1000000000000))
+           (pct (/ (* 100 large) small)))
+      (if (and (>= pct 600) (> tries 0))
+        (ratios k (- tries 1) worst)
+        (ratios (+ k 1) 4 (if (> pct worst) pct worst))))))
+
+;; Time both, and check the inputs of the refusals.
+(def main () -> str !io
+  (let* ((n 1048576)
+         (bad (u8-vec-make n 97)) (tilde (u8-vec-make n 126)) (slash (u8-vec-make n 47))
+         (valid (jc/jptr-valid? slash 0 n n n 0 63))
+         (check (lambda () (= (refuse bad tilde slash 10000 0 (jc/jptr-meta-new) (jc/jptr-token-new)) 0)))
+         (t0 (sys-time-ns)) (ok (funcall check)) (first (- (sys-time-ns) t0)))
+    (if (not (and valid ok))
+      (error "FAIL early refusals: wrong result")
+      (let ((ns (best-within first (LIMIT-NS) check))
+            (pct (ratios 0 4 0)))
+        (cond
+          ((> ns (LIMIT-NS)) (error (cat "FAIL early refusals took " (str ns) " ns, limit " (str (LIMIT-NS)))))
+          ((>= pct 600) (error (cat "FAIL 4 times the input took " (str pct) "% of the time, limit 600%")))
+          (t (cat "JSON_POINTER_CHECKED_TIME_OK refusals " (str ns) " ns, 4x input " (str pct) "%")))))))
