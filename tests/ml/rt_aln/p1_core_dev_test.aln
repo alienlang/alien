@@ -445,6 +445,8 @@
          (n (chk-eq n (cadr (probe-row m (map "name" (cons 'ok (cat "GPU A=1\t" (bytes-byte 200) "z" (bytes-byte 0) "x")))))
                     "GPU_A_1__z" "device name is one INFO word"))
          (n (chk-eq n (cadr (probe-row m (map "name" (cons 'ok (bytes-byte 127))))) "_" "DEL device name byte"))
+         (n (chk-eq n (cadr (probe-row m (map "name" (cons 'ok "!Mock~")))) "!Mock~"
+                    "printable ASCII extremes 33 and 126 stay in a device name"))
          (n (chk-eq n (cadr (probe-row m (map "name" (cons 'ok (cat "A" (s/repeat "b" 125) "Z")))))
                     (cat "A" (s/repeat "b" 125) "Z") "127-char device name"))
          (n (chk-eq n (cadr (probe-row m (map "name" (cons 'ok (cat "A" (s/repeat "b" 125) "ZQ")))))
@@ -463,6 +465,7 @@
   (let* ((n (chk-eq n0 (e/cuda-rc-code 2) (e/ERR-OOM) "cuda rc 2"))
          (n (chk-eq n (e/cuda-rc-code 100) (e/ERR-NO-CUDA) "cuda rc 100"))
          (n (chk-eq n (e/cuda-rc-code 99) (e/ERR-CUDA) "cuda rc below no-device code"))
+         (n (chk-eq n (e/cuda-rc-code 101) (e/ERR-CUDA) "cuda rc 101 is an invalid device, not no device"))
          (n (chk-eq n (e/cuda-rc-code 999) (e/ERR-CUDA) "cuda rc other")))
     n))
 
