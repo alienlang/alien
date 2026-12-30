@@ -82,24 +82,17 @@
 ;;; padding, not value grammar, so callers validate a finished message when
 ;;; they need that guarantee; the XOR and FINGERPRINT writers are exact.
 (module stun_checked
-  (export STUN-FLAG-STRICT-PAD STUN-FLAG-STRICT-ORDER STUN-FLAG-REQUIRE-FINGERPRINT
-          stun-meta-new stun-attr-meta-new stun-meta-rc stun-meta-err-off
-          stun-meta-total stun-meta-msg-len stun-meta-class stun-meta-method
-          stun-meta-attr-count stun-meta-attrs-start stun-meta-attrs-end
-          stun-meta-txn-start stun-meta-txn-end stun-meta-flags-seen
-          stun-meta-type stun-meta-fingerprint-start stun-meta-integrity-start
-          stun-attr-rc stun-attr-next stun-attr-type stun-attr-value-start
-          stun-attr-value-end stun-attr-start stun-attr-end stun-attr-optional
-          stun-attr-pad-len stun-type-class stun-type-method stun-encode-type
-          stun-comprehension-optional? stun-attr-padded-len stun-crc32
-          stun-validate-into stun-frame-next-into stun-validate-range
-          stun-next-frame-range stun-valid? stun-error-offset stun-attr-next-range
-          stun-xor-port stun-xor-address-check stun-xor-address-into
-          stun-emit-header-check stun-emit-header-into stun-emit-attr-check
-          stun-emit-attr-into stun-emit-xor-mapped-check
-          stun-emit-xor-mapped-into stun-emit-fingerprint-check
-          stun-emit-fingerprint-into stun-err-msg)
-
+  (export STUN-FLAG-STRICT-PAD STUN-FLAG-STRICT-ORDER STUN-FLAG-REQUIRE-FINGERPRINT stun-meta-new stun-attr-meta-new
+    stun-meta-rc stun-meta-err-off stun-meta-total stun-meta-msg-len stun-meta-class stun-meta-method
+    stun-meta-attr-count stun-meta-attrs-start stun-meta-attrs-end stun-meta-txn-start stun-meta-txn-end
+    stun-meta-flags-seen stun-meta-type stun-meta-fingerprint-start stun-meta-integrity-start stun-attr-rc
+    stun-attr-next stun-attr-type stun-attr-value-start stun-attr-value-end stun-attr-start stun-attr-end
+    stun-attr-optional stun-attr-pad-len stun-type-class stun-type-method stun-encode-type
+    stun-comprehension-optional? stun-attr-padded-len stun-crc32 stun-validate-into stun-frame-next-into
+    stun-validate-range stun-next-frame-range stun-valid? stun-error-offset stun-attr-next-range stun-xor-port
+    stun-xor-address-check stun-xor-address-into stun-emit-header-check stun-emit-header-into stun-emit-attr-check
+    stun-emit-attr-into stun-emit-xor-mapped-check stun-emit-xor-mapped-into stun-emit-fingerprint-check
+    stun-emit-fingerprint-into stun-err-msg)
   ;; Require zero padding bytes, as RFC 8489 recommends.
   (def STUN-FLAG-STRICT-PAD () -> i64 1)
   ;; Nothing except FINGERPRINT may follow an integrity attribute.
@@ -111,12 +104,10 @@
   ;; Allocate reusable nine-slot attribute storage.
   (def stun-attr-meta-new () -> !i64-vec (i64-vec-make 9 -1))
   ;; Raw guarded slot below lim in an m of at least need slots, else -1.
-  (def- slot ((m &i64-vec) (i i64) (need i64) (lim i64)) -> i64
-    (if (and (fx>= (i64-vec-len m) need) (u64< (i64-vec-ref m i) lim))
-      (i64-vec-ref m i) -1))
+  (def- slot ((m &i64-vec) (i i64) (need i64) (lim i64)) -> i64 (if (and (fx>= (i64-vec-len m) need)
+        (u64< (i64-vec-ref m i) lim)) (i64-vec-ref m i) -1))
   ;; Documented message status without boxing a corrupt slot.
-  (def stun-meta-rc ((m &i64-vec)) -> i64
-    (if (and (fx>= (i64-vec-len m) 15) (u64< (u64+ (i64-vec-ref m 0) 17) 18))
+  (def stun-meta-rc ((m &i64-vec)) -> i64 (if (and (fx>= (i64-vec-len m) 15) (u64< (u64+ (i64-vec-ref m 0) 17) 18))
       (i64-vec-ref m 0) -1))
   ;; Next stream position on success, or the absolute error offset.
   (def stun-meta-err-off ((m &i64-vec)) -> i64 (slot m 1 15 1099511627776))
@@ -147,8 +138,7 @@
   ;; First integrity attribute start, or -1 when absent.
   (def stun-meta-integrity-start ((m &i64-vec)) -> i64 (slot m 14 15 1099511627776))
   ;; Iterator status: 1 item, 0 end, or a documented negative error.
-  (def stun-attr-rc ((m &i64-vec)) -> i64
-    (if (and (fx>= (i64-vec-len m) 9) (u64< (u64+ (i64-vec-ref m 0) 17) 19))
+  (def stun-attr-rc ((m &i64-vec)) -> i64 (if (and (fx>= (i64-vec-len m) 9) (u64< (u64+ (i64-vec-ref m 0) 17) 19))
       (i64-vec-ref m 0) -1))
   ;; Next iterator position, or the absolute error offset.
   (def stun-attr-next ((m &i64-vec)) -> i64 (slot m 1 9 1099511627776))
@@ -166,34 +156,20 @@
   (def stun-attr-optional ((m &i64-vec)) -> i64 (slot m 7 9 2))
   ;; Padding bytes after the value, 0..3.
   (def stun-attr-pad-len ((m &i64-vec)) -> i64 (slot m 8 9 4))
-
   ;; Two-bit class of a fourteen-bit type, or -1 outside that range.
-  (def stun-type-class ((ty int)) -> i64
-    (if (and (fixnump ty) (u64< ty 16384))
-      (fxor (fxand (fxshr ty 4) 1) (fxand (fxshr ty 7) 2))
-      -1))
+  (def stun-type-class ((ty int)) -> i64 (if (and (fixnump ty) (u64< ty 16384))
+      (fxor (fxand (fxshr ty 4) 1) (fxand (fxshr ty 7) 2)) -1))
   ;; Twelve-bit method of a fourteen-bit type, or -1 outside that range.
-  (def stun-type-method ((ty int)) -> i64
-    (if (and (fixnump ty) (u64< ty 16384))
-      (fxor (fxand ty 15) (fxor (fxand (fxshr ty 1) 112) (fxand (fxshr ty 2) 3968)))
-      -1))
+  (def stun-type-method ((ty int)) -> i64 (if (and (fixnump ty) (u64< ty 16384))
+      (fxor (fxand ty 15) (fxor (fxand (fxshr ty 1) 112) (fxand (fxshr ty 2) 3968))) -1))
   ;; Interleave class and method bits exactly as the header defines them.
-  (def stun-encode-type ((c int) (m int)) -> i64
-    (if (and (fixnump c) (fixnump m) (u64< c 4) (u64< m 4096))
-      (fxor (fxand m 15)
-        (fxor (fxshl (fxand m 112) 1)
-          (fxor (fxshl (fxand m 3968) 2)
-            (fxor (fxshl (fxand c 1) 4) (fxshl (fxand c 2) 7)))))
-      -1))
+  (def stun-encode-type ((c int) (m int)) -> i64 (if (and (fixnump c) (fixnump m) (u64< c 4) (u64< m 4096))
+      (fxor (fxand m 15) (fxor (fxshl (fxand m 112) 1)
+          (fxor (fxshl (fxand m 3968) 2) (fxor (fxshl (fxand c 1) 4) (fxshl (fxand c 2) 7))))) -1))
   ;; True only for a sixteen-bit type in the optional range.
-  (def stun-comprehension-optional? ((ty int)) -> bool
-    (if (fixnump ty) (and (u64< ty 65536) (fx>= ty 32768)) nil))
+  (def stun-comprehension-optional? ((ty int)) -> bool (if (fixnump ty) (and (u64< ty 65536) (fx>= ty 32768)) nil))
   ;; Padded attribute size for a sixteen-bit value length, or -1.
-  (def stun-attr-padded-len ((n int)) -> i64
-    (if (and (fixnump n) (u64< n 65536))
-      (fx+ 4 (fxand (fx+ n 3) -4))
-      -1))
-
+  (def stun-attr-padded-len ((n int)) -> i64 (if (and (fixnump n) (u64< n 65536)) (fx+ 4 (fxand (fx+ n 3) -4)) -1))
   ;; Pack a diagnostic into a bounded negative fixnum.
   (def- fail ((rc i64) (p i64)) -> i64 (fx- rc (fx* p 32)))
   ;; Decode the public error from a packed diagnostic.
@@ -201,411 +177,263 @@
   ;; Decode the absolute diagnostic offset; arguments carry -1.
   (def- offset ((r i64)) -> i64 (if (fx= r -1) -1 (fxshr (fx- 0 r) 5)))
   ;; One raw-guarded span check shared by readers and writers.
-  (def- span? ((b &u8-vec) (s i64) (e i64)) -> bool
-    (and (u64< s 1099511627776) (u64< e 1099511627776) (fx<= s e)
-         (fx<= e (u8-vec-len b))))
+  (def- span? ((b &u8-vec) (s i64) (e i64)) -> bool (and (u64< s 1099511627776) (u64< e 1099511627776) (fx<= s e)
+      (fx<= e (u8-vec-len b))))
   ;; Admission before subtraction or byte reads.
-  (def- args? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64)) -> bool
-    (and (span? b s e) (u64< f 8) (u64< ml 1152921504606846976)
-         (u64< ma 1152921504606846976)))
+  (def- args? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64)) -> bool (and (span? b s e) (u64< f 8)
+      (u64< ml 1152921504606846976) (u64< ma 1152921504606846976)))
   ;; Big-endian short, called only where two bytes are already reserved.
-  (def- be16 ((b &u8-vec) (p i64)) -> i64
-    (fxor (fxshl (u8-vec-ref b p) 8) (u8-vec-ref b (fx+ p 1))))
+  (def- be16 ((b &u8-vec) (p i64)) -> i64 (fxor (fxshl (u8-vec-ref b p) 8) (u8-vec-ref b (fx+ p 1))))
   ;; Unsigned big-endian word from four reserved bytes.
-  (def- be32 ((b &u8-vec) (p i64)) -> i64
-    (fxor (fxshl (be16 b p) 16) (be16 b (fx+ p 2))))
+  (def- be32 ((b &u8-vec) (p i64)) -> i64 (fxor (fxshl (be16 b p) 16) (be16 b (fx+ p 2))))
   ;; Cookie byte i of 0x2112A442.
-  (def- cookie-byte ((i i64)) -> i64
-    (cond ((fx= i 0) 33) ((fx= i 1) 18) ((fx= i 2) 164) (t 66)))
+  (def- cookie-byte ((i i64)) -> i64 (cond ((fx= i 0) 33) ((fx= i 1) 18) ((fx= i 2) 164) (t 66)))
   ;; First mismatching cookie offset, or -1 when all four bytes match.
-  (def- cookie-off ((b &u8-vec) (s i64) (i i64)) -> i64
-    (cond ((fx= i 4) -1)
+  (def- cookie-off ((b &u8-vec) (s i64) (i i64)) -> i64 (cond ((fx= i 4) -1)
       ((not (fx= (u8-vec-ref b (fx+ s (fx+ 4 i))) (cookie-byte i))) (fx+ s (fx+ 4 i)))
       (t (cookie-off b s (fx+ i 1)))))
-
   ;; One reflected CRC-32 bit with polynomial 0xEDB88320.
-  (def- crc-bit ((c i64)) -> i64
-    (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)))
+  (def- crc-bit ((c i64)) -> i64 (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)))
   ;; Eight unrolled bits keep the outer loop one tail call per byte.
-  (def- crc-byte ((c i64) (v i64)) -> i64
-    (->> (crc-bit (fxxor c v)) crc-bit crc-bit crc-bit crc-bit crc-bit crc-bit crc-bit))
+  (def- crc-byte ((c i64) (v i64)) -> i64 (->> (crc-bit (fxxor c v)) crc-bit crc-bit crc-bit crc-bit crc-bit crc-bit
+      crc-bit))
   ;; Linear CRC walk over a reserved span.
-  (def- crc-loop ((b &u8-vec) (p i64) (e i64) (c i64)) -> i64
-    (if (fx= p e) c (crc-loop b (fx+ p 1) e (crc-byte c (u8-vec-ref b p)))))
+  (def- crc-loop ((b &u8-vec) (p i64) (e i64) (c i64)) -> i64 (if (fx= p e) c
+      (crc-loop b (fx+ p 1) e (crc-byte c (u8-vec-ref b p)))))
   ;; IEEE CRC-32 of [s,e) as an unsigned 32-bit value, or -1 on a bad span.
-  (def stun-crc32 ((b &u8-vec) (s int) (e int)) -> i64
-    (if (and (fixnump s) (fixnump e) (span? b s e))
-      (fxxor (crc-loop b s e 4294967295) 4294967295)
-      -1))
-
+  (def stun-crc32 ((b &u8-vec) (s int) (e int)) -> i64 (if (and (fixnump s) (fixnump e) (span? b s e))
+      (fxxor (crc-loop b s e 4294967295) 4294967295) -1))
   ;; Continuation bytes of one scalar, or a packed failure at the bad byte.
-  (def- conts ((b &u8-vec) (q i64) (e i64) (cp i64)) -> i64
-    (cond ((fx= q e) cp)
-      ((not (and (fx>= (u8-vec-ref b q) 128) (fx<= (u8-vec-ref b q) 191)))
-       (fail -13 q))
-      (t (conts b (fx+ q 1) e
-           (fxor (fxshl cp 6) (fxand (u8-vec-ref b q) 63))))))
-  ;; Strict UTF-8 scalars with a codepoint cap, one pass and no lookahead
-  ;; out. Multi-byte scalars stay in this function, so the walk is one direct
-  ;; self-tail loop and a long text can't grow the stack.
-  (def- utf8-loop ((b &u8-vec) (p i64) (e i64) (chars i64) (max i64)) -> i64
-    (cond ((fx= p e) 0)
-      ((fx>= chars max) (fail -13 p))
-      (t (let ((c (u8-vec-ref b p)))
-           (cond ((fx< c 128) (utf8-loop b (fx+ p 1) e (fx+ chars 1) max))
-             ((or (and (fx>= c 194) (fx<= c 223)) (and (fx>= c 224) (fx<= c 239))
-                  (and (fx>= c 240) (fx<= c 244)))
-              (let* ((n (cond ((fx<= c 223) 2) ((fx<= c 239) 3) (t 4)))
-                     (cp0 (fxand c (cond ((fx= n 2) 31) ((fx= n 3) 15) (t 7))))
-                     (mn (cond ((fx= n 2) 128) ((fx= n 3) 2048) (t 65536))))
-                (if (fx> (fx+ p n) e) (fail -13 p)
-                  (let ((cp (conts b (fx+ p 1) (fx+ p n) cp0)))
+  (def- conts ((b &u8-vec) (q i64) (e i64) (cp i64)) -> i64 (cond ((fx= q e) cp)
+      ((not (and (fx>= (u8-vec-ref b q) 128) (fx<= (u8-vec-ref b q) 191))) (fail -13 q))
+      (t (conts b (fx+ q 1) e (fxor (fxshl cp 6) (fxand (u8-vec-ref b q) 63))))))
+  ;; Strict UTF-8 scalars with a codepoint cap, one pass and no lookahead out. Multi-byte scalars stay in this
+  ;; function, so the walk is one direct self-tail loop and a long text can't grow the stack.
+  (def- utf8-loop ((b &u8-vec) (p i64) (e i64) (chars i64) (max i64)) -> i64 (cond ((fx= p e) 0)
+      ((fx>= chars max) (fail -13 p)) (t (let ((c (u8-vec-ref b p)))
+          (cond ((fx< c 128) (utf8-loop b (fx+ p 1) e (fx+ chars 1) max)) ((or (and (fx>= c 194) (fx<= c 223))
+                (and (fx>= c 224) (fx<= c 239)) (and (fx>= c 240) (fx<= c 244))) (let* ((n (cond ((fx<= c 223) 2)
+                      ((fx<= c 239) 3) (t 4))) (cp0 (fxand c (cond ((fx= n 2) 31) ((fx= n 3) 15) (t 7))))
+                  (mn (cond ((fx= n 2) 128) ((fx= n 3) 2048) (t 65536))))
+                (if (fx> (fx+ p n) e) (fail -13 p) (let ((cp (conts b (fx+ p 1) (fx+ p n) cp0)))
                     (cond ((fx< cp 0) cp)
-                      ((or (fx< cp mn) (fx> cp 1114111)
-                           (and (fx>= cp 55296) (fx<= cp 57343))) (fail -13 p))
-                      (t (utf8-loop b (fx+ p n) e (fx+ chars 1) max)))))))
-             (t (fail -13 p)))))))
+                      ((or (fx< cp mn) (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343))) (fail -13 p))
+                      (t (utf8-loop b (fx+ p n) e (fx+ chars 1) max))))))) (t (fail -13 p)))))))
   ;; Byte cap first, so an oversized text fails at its first excess byte.
-  (def- text-check ((b &u8-vec) (s i64) (e i64) (bytes i64) (chars i64)) -> i64
-    (if (fx> (fx- e s) bytes) (fail -13 (fx+ s bytes)) (utf8-loop b s e 0 chars)))
-
+  (def- text-check ((b &u8-vec) (s i64) (e i64) (bytes i64) (chars i64)) -> i64 (if (fx> (fx- e s) bytes)
+      (fail -13 (fx+ s bytes)) (utf8-loop b s e 0 chars)))
   ;; Header dispatch returning total length or a packed diagnostic.
-  (def- header ((b &u8-vec) (s i64) (e i64) (ml i64) (exact bool)) -> i64
-    (cond ((fx< (fx- e s) 20) (fail -2 e))
+  (def- header ((b &u8-vec) (s i64) (e i64) (ml i64) (exact bool)) -> i64 (cond ((fx< (fx- e s) 20) (fail -2 e))
       ((not (fx= (fxand (u8-vec-ref b s) 192) 0)) (fail -3 s))
       ((not (fx= (fxand (be16 b (fx+ s 2)) 3) 0)) (fail -4 (fx+ s 2)))
-      ((fx>= (cookie-off b s 0) 0) (fail -5 (cookie-off b s 0)))
-      (t (let ((total (fx+ 20 (be16 b (fx+ s 2)))))
-           (cond ((fx> total ml) (fail -6 (fx+ s 2)))
-             ((fx> total (fx- e s)) (fail -2 e))
-             ((and exact (fx< total (fx- e s))) (fail -7 (fx+ s total)))
-             (t total))))))
+      ((fx>= (cookie-off b s 0) 0) (fail -5 (cookie-off b s 0))) (t (let ((total (fx+ 20 (be16 b (fx+ s 2)))))
+          (cond ((fx> total ml) (fail -6 (fx+ s 2))) ((fx> total (fx- e s)) (fail -2 e))
+            ((and exact (fx< total (fx- e s))) (fail -7 (fx+ s total))) (t total))))))
   ;; First nonzero padding byte under the strict flag, or -1.
-  (def- pad-off ((b &u8-vec) (p i64) (e i64)) -> i64
-    (cond ((fx= p e) -1) ((not (fx= (u8-vec-ref b p) 0)) p)
+  (def- pad-off ((b &u8-vec) (p i64) (e i64)) -> i64 (cond ((fx= p e) -1) ((not (fx= (u8-vec-ref b p) 0)) p)
       (t (pad-off b (fx+ p 1) e))))
   ;; Address grammar checks length before it reads reserved or family bytes.
-  (def- addr-check ((b &u8-vec) (p i64) (n i64)) -> i64
-    (cond ((not (or (fx= n 8) (fx= n 20))) (fail -11 (fx+ p 2)))
+  (def- addr-check ((b &u8-vec) (p i64) (n i64)) -> i64 (cond ((not (or (fx= n 8) (fx= n 20))) (fail -11 (fx+ p 2)))
       ((not (fx= (u8-vec-ref b (fx+ p 4)) 0)) (fail -11 (fx+ p 4)))
-      ((not (or (fx= (u8-vec-ref b (fx+ p 5)) 1) (fx= (u8-vec-ref b (fx+ p 5)) 2)))
-       (fail -11 (fx+ p 5)))
-      ((not (fx= n (if (fx= (u8-vec-ref b (fx+ p 5)) 1) 8 20))) (fail -11 (fx+ p 5)))
-      (t 0)))
+      ((not (or (fx= (u8-vec-ref b (fx+ p 5)) 1) (fx= (u8-vec-ref b (fx+ p 5)) 2))) (fail -11 (fx+ p 5)))
+      ((not (fx= n (if (fx= (u8-vec-ref b (fx+ p 5)) 1) 8 20))) (fail -11 (fx+ p 5))) (t 0)))
   ;; ERROR-CODE reserved bits and ranges precede its UTF-8 reason.
-  (def- error-check ((b &u8-vec) (p i64) (n i64)) -> i64
-    (cond ((fx< n 4) (fail -12 (fx+ p 2)))
+  (def- error-check ((b &u8-vec) (p i64) (n i64)) -> i64 (cond ((fx< n 4) (fail -12 (fx+ p 2)))
       ((not (fx= (u8-vec-ref b (fx+ p 4)) 0)) (fail -12 (fx+ p 4)))
       ((not (fx= (u8-vec-ref b (fx+ p 5)) 0)) (fail -12 (fx+ p 5)))
-      ((not (fx= (fxand (u8-vec-ref b (fx+ p 6)) 248) 0)) (fail -12 (fx+ p 6)))
-      ((not (and (fx>= (fxand (u8-vec-ref b (fx+ p 6)) 7) 3)
-                 (fx<= (fxand (u8-vec-ref b (fx+ p 6)) 7) 6))) (fail -12 (fx+ p 6)))
+      ((not (fx= (fxand (u8-vec-ref b (fx+ p 6)) 248) 0)) (fail -12 (fx+ p 6))) ((not (and (fx>= (fxand
+                (u8-vec-ref b (fx+ p 6)) 7) 3) (fx<= (fxand (u8-vec-ref b (fx+ p 6)) 7) 6))) (fail -12 (fx+ p 6)))
       ((fx> (u8-vec-ref b (fx+ p 7)) 99) (fail -12 (fx+ p 7)))
       (t (text-check b (fx+ p 8) (fx+ p (fx+ 4 n)) 763 127))))
   ;; Fingerprint length precedes the one CRC pass over the message prefix.
-  (def- fp-check ((b &u8-vec) (s i64) (p i64) (n i64)) -> i64
-    (cond ((not (fx= n 4)) (fail -11 (fx+ p 2)))
-      ((not (fx= (be32 b (fx+ p 4))
-                 (fxxor (stun-crc32 b s p) 1398035790))) (fail -15 (fx+ p 4)))
-      (t 0)))
+  (def- fp-check ((b &u8-vec) (s i64) (p i64) (n i64)) -> i64 (cond ((not (fx= n 4)) (fail -11 (fx+ p 2)))
+      ((not (fx= (be32 b (fx+ p 4)) (fxxor (stun-crc32 b s p) 1398035790))) (fail -15 (fx+ p 4))) (t 0)))
   ;; Well-known value grammar; every other type is structurally opaque.
-  (def- grammar ((b &u8-vec) (s i64) (p i64) (ty i64) (n i64)) -> i64
-    (cond ((or (fx= ty 1) (fx= ty 32)) (addr-check b p n))
-      ((fx= ty 6) (text-check b (fx+ p 4) (fx+ p (fx+ 4 n)) 512 512))
-      ((fx= ty 8) (if (fx= n 20) 0 (fail -11 (fx+ p 2))))
-      ((fx= ty 9) (error-check b p n))
+  (def- grammar ((b &u8-vec) (s i64) (p i64) (ty i64) (n i64)) -> i64 (cond ((or (fx= ty 1) (fx= ty 32))
+        (addr-check b p n)) ((fx= ty 6) (text-check b (fx+ p 4) (fx+ p (fx+ 4 n)) 512 512))
+      ((fx= ty 8) (if (fx= n 20) 0 (fail -11 (fx+ p 2)))) ((fx= ty 9) (error-check b p n))
       ((fx= ty 10) (if (fx= (fxand n 1) 0) 0 (fail -11 (fx+ p 2))))
-      ((or (fx= ty 20) (fx= ty 21) (fx= ty 32802))
-       (text-check b (fx+ p 4) (fx+ p (fx+ 4 n)) 763 127))
-      ((fx= ty 28)
-       (if (and (fx>= n 16) (fx<= n 32) (fx= (fxand n 3) 0)) 0 (fail -11 (fx+ p 2))))
-      ((fx= ty 32808) (fp-check b s p n))
-      (t 0)))
+      ((or (fx= ty 20) (fx= ty 21) (fx= ty 32802)) (text-check b (fx+ p 4) (fx+ p (fx+ 4 n)) 763 127))
+      ((fx= ty 28) (if (and (fx>= n 16) (fx<= n 32) (fx= (fxand n 3) 0)) 0 (fail -11 (fx+ p 2))))
+      ((fx= ty 32808) (fp-check b s p n)) (t 0)))
   ;; One attribute: bounds, ordering, padding, grammar; next or diagnostic.
-  (def- attr-check ((b &u8-vec) (s i64) (p i64) (me i64) (f i64)
-                    (after-mi i64)) -> i64
-    (if (fx< (fx- me p) 4) (fail -9 p)
-      (let* ((ty (be16 b p)) (n (be16 b (fx+ p 2)))
-             (ae (fx+ p (stun-attr-padded-len n))))
+  (def- attr-check ((b &u8-vec) (s i64) (p i64) (me i64) (f i64) (after-mi i64)) -> i64 (if (fx< (fx- me p) 4)
+      (fail -9 p) (let* ((ty (be16 b p)) (n (be16 b (fx+ p 2))) (ae (fx+ p (stun-attr-padded-len n))))
         (cond ((fx> ae me) (fail -9 (fx+ p 2)))
-          ((and (fx= after-mi 1) (fx> (fxand f 2) 0) (not (fx= ty 32808)))
-           (fail -14 p))
-          ((and (fx= ty 32808) (not (fx= ae me))) (fail -14 p))
-          ((and (fx> (fxand f 1) 0)
-                (fx>= (pad-off b (fx+ p (fx+ 4 n)) ae) 0))
-           (fail -10 (pad-off b (fx+ p (fx+ 4 n)) ae)))
+          ((and (fx= after-mi 1) (fx> (fxand f 2) 0) (not (fx= ty 32808))) (fail -14 p))
+          ((and (fx= ty 32808) (not (fx= ae me))) (fail -14 p)) ((and (fx> (fxand f 1) 0)
+              (fx>= (pad-off b (fx+ p (fx+ 4 n)) ae) 0)) (fail -10 (pad-off b (fx+ p (fx+ 4 n)) ae)))
           (t (let ((g (grammar b s p ty n))) (if (fx< g 0) g ae)))))))
   ;; Attribute walk carrying only budget, integrity, and fingerprint state.
-  (def- attrs-loop ((b &u8-vec) (s i64) (p i64) (me i64) (f i64) (ma i64)
-                    (n i64) (after-mi i64) (fp i64)) -> i64
-    (cond ((fx= p me)
-           (if (and (fx> (fxand f 4) 0) (fx= fp 0)) (fail -17 me) 0))
-      ((fx>= n ma) (fail -8 p))
+  (def- attrs-loop ((b &u8-vec) (s i64) (p i64) (me i64) (f i64) (ma i64) (n i64) (after-mi i64) (fp i64)) -> i64
+    (cond ((fx= p me) (if (and (fx> (fxand f 4) 0) (fx= fp 0)) (fail -17 me) 0)) ((fx>= n ma) (fail -8 p))
       (t (let ((q (attr-check b s p me f after-mi)))
-           (if (fx< q 0) q
-             (let ((ty (be16 b p)))
-               (attrs-loop b s q me f ma (fx+ n 1)
-                 (if (or (fx= ty 8) (fx= ty 28)) 1 after-mi)
-                 (if (fx= ty 32808) 1 fp))))))))
+          (if (fx< q 0) q (let ((ty (be16 b p)))
+              (attrs-loop b s q me f ma (fx+ n 1) (if (or (fx= ty 8) (fx= ty 28)) 1 after-mi)
+                (if (fx= ty 32808) 1 fp))))))))
   ;; Whole scan returning total length, -1, or a packed diagnostic.
-  (def- scan ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64)
-              (exact bool)) -> i64
-    (if (not (args? b s e f ml ma)) -1
-      (let ((total (header b s e ml exact)))
+  (def- scan ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64) (exact bool)) -> i64 (if (not (args? b s e f ml
+          ma)) -1 (let ((total (header b s e ml exact)))
         (if (fx< total 0) total
-          (let ((r (attrs-loop b s (fx+ s 20) (fx+ s total) f ma 0 0 0)))
-            (if (fx< r 0) r total))))))
-
+          (let ((r (attrs-loop b s (fx+ s 20) (fx+ s total) f ma 0 0 0))) (if (fx< r 0) r total))))))
   ;; Write all fifteen message slots, preserving any tail slots.
-  (def- meta ((m !i64-vec) (rc i64) (off i64) (total i64) (ml i64) (c i64)
-              (meth i64) (n i64) (as i64) (ae i64) (ts i64) (te i64)
-              (seen i64) (ty i64) (fp i64) (mi i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-          m 0 rc) 1 off) 2 total) 3 ml) 4 c) 5 meth) 6 n) 7 as) 8 ae) 9 ts)
-          10 te) 11 seen) 12 ty) 13 fp) 14 mi))
+  (def- meta ((m !i64-vec) (rc i64) (off i64) (total i64) (ml i64) (c i64) (meth i64) (n i64) (as i64) (ae i64)
+      (ts i64) (te i64) (seen i64) (ty i64) (fp i64) (mi i64)) -> !i64-vec (i64-vec-set (i64-vec-set (i64-vec-set
+          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 total) 3 ml) 4 c) 5
+                        meth) 6 n) 7 as) 8 ae) 9 ts) 10 te) 11 seen) 12 ty) 13 fp) 14 mi))
   ;; Deterministic failure with no partially committed summary.
-  (def- fail-into ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
-    (meta m rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+  (def- fail-into ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec (meta m rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+      -1))
   ;; Seen bit for one accepted type, including optional presence.
-  (def- seen-bit ((ty i64)) -> i64
-    (fxor (cond ((fx= ty 1) 1) ((fx= ty 32) 2) ((fx= ty 8) 4) ((fx= ty 28) 8)
-            ((fx= ty 32808) 16) ((fx= ty 9) 32) ((fx= ty 10) 64) (t 0))
-          (if (fx>= ty 32768) 128 0)))
+  (def- seen-bit ((ty i64)) -> i64 (fxor (cond ((fx= ty 1) 1) ((fx= ty 32) 2) ((fx= ty 8) 4) ((fx= ty 28) 8)
+        ((fx= ty 32808) 16) ((fx= ty 9) 32) ((fx= ty 10) 64) (t 0)) (if (fx>= ty 32768) 128 0)))
   ;; Accepted-attribute summary; trusted TLVs need no grammar rescan.
-  (def- summary ((b &u8-vec) (p i64) (me i64) (m !i64-vec)) -> !i64-vec
-    (if (fx= p me) m
-      (let* ((ty (be16 b p)) (q (fx+ p (stun-attr-padded-len (be16 b (fx+ p 2)))))
-             (n (fx+ (i64-vec-ref m 6) 1)) (seen (fxor (i64-vec-ref m 11) (seen-bit ty)))
-             ((m1 !i64-vec) (i64-vec-set (i64-vec-set m 6 n) 11 seen))
-             ((m2 !i64-vec)
-              (cond ((fx= ty 32808) (i64-vec-set m1 13 p))
-                ((and (or (fx= ty 8) (fx= ty 28)) (fx= (i64-vec-ref m1 14) -1))
-                 (i64-vec-set m1 14 p))
-                (t m1))))
+  (def- summary ((b &u8-vec) (p i64) (me i64) (m !i64-vec)) -> !i64-vec (if (fx= p me) m (let* ((ty (be16 b p))
+          (q (fx+ p (stun-attr-padded-len (be16 b (fx+ p 2))))) (n (fx+ (i64-vec-ref m 6) 1))
+          (seen (fxor (i64-vec-ref m 11) (seen-bit ty))) ((m1 !i64-vec) (i64-vec-set (i64-vec-set m 6 n) 11 seen))
+          ((m2 !i64-vec) (cond ((fx= ty 32808) (i64-vec-set m1 13 p))
+              ((and (or (fx= ty 8) (fx= ty 28)) (fx= (i64-vec-ref m1 14) -1)) (i64-vec-set m1 14 p)) (t m1))))
         (summary b q me m2))))
   ;; Shared exact or streaming validation into caller metadata.
-  (def- validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64)
-                       (exact bool) (m !i64-vec)) -> !i64-vec
-    (cond ((fx< (i64-vec-len m) 15) m)
-      (t (let ((r (scan b s e f ml ma exact)))
-           (if (fx< r 0) (fail-into m (status r) (offset r))
-             (let ((ty (be16 b s)))
-               (summary b (fx+ s 20) (fx+ s r)
-                 (meta m 0 (fx+ s r) r (fx- r 20) (stun-type-class ty)
-                       (stun-type-method ty) 0 (fx+ s 20) (fx+ s r) (fx+ s 8)
-                       (fx+ s 20) 0 ty -1 -1))))))))
+  (def- validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64) (exact bool) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 15) m) (t (let ((r (scan b s e f ml ma exact)))
+          (if (fx< r 0) (fail-into m (status r) (offset r)) (let ((ty (be16 b s)))
+              (summary b (fx+ s 20) (fx+ s r) (meta m 0 (fx+ s r) r (fx- r 20) (stun-type-class ty)
+                  (stun-type-method ty) 0 (fx+ s 20) (fx+ s r) (fx+ s 8) (fx+ s 20) 0 ty -1 -1))))))))
   ;; Exact-frame validation; trailing bytes fail with -7.
-  (def stun-validate-into ((b &u8-vec) (s int) (e int) (f int) (ml int)
-                           (ma int) (m !i64-vec)) -> !i64-vec
-    (cond
-      ((and (fixnump s) (fixnump e) (fixnump f) (fixnump ml) (fixnump ma))
-       (validate-into b s e f ml ma t m))
-      ((fx< (i64-vec-len m) 15) m)
-      (t (fail-into m -1 -1))))
+  (def stun-validate-into ((b &u8-vec) (s int) (e int) (f int) (ml int) (ma int) (m !i64-vec)) -> !i64-vec
+    (cond ((and (fixnump s) (fixnump e) (fixnump f) (fixnump ml) (fixnump ma)) (validate-into b s e f ml ma t m))
+      ((fx< (i64-vec-len m) 15) m) (t (fail-into m -1 -1))))
   ;; Streaming validation; slot 1 is the exact next frame position.
-  (def stun-frame-next-into ((b &u8-vec) (s int) (e int) (f int) (ml int)
-                             (ma int) (m !i64-vec)) -> !i64-vec
-    (cond
-      ((and (fixnump s) (fixnump e) (fixnump f) (fixnump ml) (fixnump ma))
-       (validate-into b s e f ml ma nil m))
-      ((fx< (i64-vec-len m) 15) m)
-      (t (fail-into m -1 -1))))
+  (def stun-frame-next-into ((b &u8-vec) (s int) (e int) (f int) (ml int) (ma int) (m !i64-vec)) -> !i64-vec
+    (cond ((and (fixnump s) (fixnump e) (fixnump f) (fixnump ml) (fixnump ma)) (validate-into b s e f ml ma nil m))
+      ((fx< (i64-vec-len m) 15) m) (t (fail-into m -1 -1))))
   ;; Exact scalar status, zero on success.
-  (def stun-validate-range ((b &u8-vec) (s int) (e int) (f int) (ml int)
-                            (ma int)) -> i64
-    (if (and (fixnump s) (fixnump e) (fixnump f) (fixnump ml) (fixnump ma))
+  (def stun-validate-range ((b &u8-vec) (s int) (e int) (f int) (ml int) (ma int)) -> i64 (if (and (fixnump s)
+        (fixnump e) (fixnump f) (fixnump ml) (fixnump ma))
       (let ((r (scan b s e f ml ma t))) (if (fx< r 0) (status r) 0)) -1))
   ;; Streaming consumed length 20+msg-len, or the negative error.
-  (def stun-next-frame-range ((b &u8-vec) (s int) (e int) (f int) (ml int)
-                              (ma int)) -> i64
-    (if (and (fixnump s) (fixnump e) (fixnump f) (fixnump ml) (fixnump ma))
+  (def stun-next-frame-range ((b &u8-vec) (s int) (e int) (f int) (ml int) (ma int)) -> i64 (if (and (fixnump s)
+        (fixnump e) (fixnump f) (fixnump ml) (fixnump ma))
       (let ((r (scan b s e f ml ma nil))) (if (fx< r 0) (status r) r)) -1))
   ;; Exact-frame predicate over the shared scanner.
-  (def stun-valid? ((b &u8-vec) (s int) (e int) (f int) (ml int)
-                    (ma int)) -> bool
-    (if (and (fixnump s) (fixnump e) (fixnump f) (fixnump ml) (fixnump ma))
-      (fx= (stun-validate-range b s e f ml ma) 0) nil))
+  (def stun-valid? ((b &u8-vec) (s int) (e int) (f int) (ml int) (ma int)) -> bool (if (and (fixnump s) (fixnump e)
+        (fixnump f) (fixnump ml) (fixnump ma)) (fx= (stun-validate-range b s e f ml ma) 0) nil))
   ;; Absolute exact error offset, or -1 on success or bad arguments.
-  (def stun-error-offset ((b &u8-vec) (s int) (e int) (f int) (ml int)
-                          (ma int)) -> i64
-    (if (and (fixnump s) (fixnump e) (fixnump f) (fixnump ml) (fixnump ma))
+  (def stun-error-offset ((b &u8-vec) (s int) (e int) (f int) (ml int) (ma int)) -> i64 (if (and (fixnump s)
+        (fixnump e) (fixnump f) (fixnump ml) (fixnump ma))
       (let ((r (scan b s e f ml ma t))) (if (fx< r 0) (offset r) -1)) -1))
-
   ;; Write all nine attribute slots, preserving any tail slots.
-  (def- ameta ((m !i64-vec) (rc i64) (next i64) (ty i64) (vs i64) (ve i64)
-               (as i64) (ae i64) (opt i64) (pad i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-        m 0 rc) 1 next) 2 ty) 3 vs) 4 ve) 5 as) 6 ae) 7 opt) 8 pad))
+  (def- ameta ((m !i64-vec) (rc i64) (next i64) (ty i64) (vs i64) (ve i64) (as i64) (ae i64) (opt i64)
+      (pad i64)) -> !i64-vec (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 next) 2 ty) 3 vs) 4 ve) 5 as) 6 ae) 7 opt) 8 pad))
   ;; One attribute step over admitted fixnum scalars.
-  (def- attr-next-core ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64)
-                        (ml i64) (m !i64-vec)) -> !i64-vec
-    (cond ((or (not (args? b s e f ml 0)) (not (u64< pos 1099511627776)))
-           (ameta m -1 -1 -1 -1 -1 -1 -1 -1 -1))
+  (def- attr-next-core ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (ml i64) (m !i64-vec)) -> !i64-vec
+    (cond ((or (not (args? b s e f ml 0)) (not (u64< pos 1099511627776))) (ameta m -1 -1 -1 -1 -1 -1 -1 -1 -1))
       (t (let ((total (header b s e ml nil)))
-           (cond ((fx< total 0)
-                  (ameta m (status total) (offset total) -1 -1 -1 -1 -1 -1 -1))
-             ((or (fx< pos (fx+ s 20)) (fx> pos (fx+ s total)))
-              (ameta m -1 -1 -1 -1 -1 -1 -1 -1 -1))
-             ((fx= pos (fx+ s total))
-              (ameta m 0 pos -1 -1 -1 -1 -1 -1 -1))
-             (t (let ((q (attr-check b s pos (fx+ s total) f 0)))
-                  (if (fx< q 0)
-                    (ameta m (status q) (offset q) -1 -1 -1 -1 -1 -1 -1)
-                    (let* ((ty (be16 b pos)) (n (be16 b (fx+ pos 2))))
-                      (ameta m 1 q ty (fx+ pos 4) (fx+ pos (fx+ 4 n)) pos q
-                             (if (fx>= ty 32768) 1 0)
-                             (fx- q (fx+ pos (fx+ 4 n)))))))))))))
+          (cond ((fx< total 0) (ameta m (status total) (offset total) -1 -1 -1 -1 -1 -1 -1))
+            ((or (fx< pos (fx+ s 20)) (fx> pos (fx+ s total))) (ameta m -1 -1 -1 -1 -1 -1 -1 -1 -1))
+            ((fx= pos (fx+ s total)) (ameta m 0 pos -1 -1 -1 -1 -1 -1 -1)) (t (let ((q (attr-check b s pos
+                      (fx+ s total) f 0)))
+                (if (fx< q 0) (ameta m (status q) (offset q) -1 -1 -1 -1 -1 -1 -1) (let* ((ty (be16 b pos))
+                      (n (be16 b (fx+ pos 2))))
+                    (ameta m 1 q ty (fx+ pos 4) (fx+ pos (fx+ 4 n)) pos q (if (fx>= ty 32768) 1 0)
+                      (fx- q (fx+ pos (fx+ 4 n)))))))))))))
   ;; One attribute step; the caller follows next and stops on rc at most zero.
-  (def stun-attr-next-range ((b &u8-vec) (s int) (e int) (pos int) (f int)
-                             (ml int) (m !i64-vec)) -> !i64-vec
+  (def stun-attr-next-range ((b &u8-vec) (s int) (e int) (pos int) (f int) (ml int) (m !i64-vec)) -> !i64-vec
     (cond ((fx< (i64-vec-len m) 9) m)
-      ((and (fixnump s) (fixnump e) (fixnump pos) (fixnump f) (fixnump ml))
-       (attr-next-core b s e pos f ml m))
+      ((and (fixnump s) (fixnump e) (fixnump pos) (fixnump f) (fixnump ml)) (attr-next-core b s e pos f ml m))
       (t (ameta m -1 -1 -1 -1 -1 -1 -1 -1 -1))))
-
   ;; Destination scalars guarded before room subtraction.
-  (def- room ((wp i64) (dlen i64) (n i64)) -> i64
-    (cond ((or (not (u64< wp 1099511627776)) (not (u64< dlen 1099511627776))
-               (fx> wp dlen)) -1)
-      ((fx> n (fx- dlen wp)) -16) (t n)))
-  ;; Address length for family 1 or 2, else zero; the raw guard comes first,
-  ;; because a forged-wide family must never reach a fixnum comparison.
-  (def- family-len ((fam i64)) -> i64
-    (cond ((not (u64< fam 3)) 0) ((fx= fam 1) 4) ((fx= fam 2) 16) (t 0)))
+  (def- room ((wp i64) (dlen i64) (n i64)) -> i64 (cond ((or (not (u64< wp 1099511627776))
+          (not (u64< dlen 1099511627776)) (fx> wp dlen)) -1) ((fx> n (fx- dlen wp)) -16) (t n)))
+  ;; Address length for family 1 or 2, else zero; the raw guard comes first, because a forged-wide family must never
+  ;; reach a fixnum comparison.
+  (def- family-len ((fam i64)) -> i64 (cond ((not (u64< fam 3)) 0) ((fx= fam 1) 4) ((fx= fam 2) 16) (t 0)))
   ;; A fixed-size span at p, guarded before p plus n exists.
-  (def- fixed? ((b &u8-vec) (p i64) (n i64)) -> bool
-    (and (u64< p 1099511627776) (fx<= (fx+ p n) (u8-vec-len b))))
+  (def- fixed? ((b &u8-vec) (p i64) (n i64)) -> bool (and (u64< p 1099511627776) (fx<= (fx+ p n) (u8-vec-len b))))
   ;; Port XOR the cookie's top half 0x2112; the transform is its own inverse.
-  (def stun-xor-port ((p int)) -> i64
-    (if (and (fixnump p) (u64< p 65536))
-      (fxxor p 8466)
-      -1))
+  (def stun-xor-port ((p int)) -> i64 (if (and (fixnump p) (u64< p 65536)) (fxxor p 8466) -1))
   ;; Size or error for transforming one address; txn holds 12 reserved bytes.
-  (def stun-xor-address-check ((a &u8-vec) (as int) (fam int) (txn &u8-vec)
-                               (ts int) (wp int) (dlen int)) -> i64
-    (if (and (fixnump as) (fixnump fam) (fixnump ts) (fixnump wp) (fixnump dlen))
-      (let ((n (family-len fam)))
-      (if (or (fx= n 0) (not (fixed? a as n)) (not (fixed? txn ts 12))) -1
-        (room wp dlen n))) -1))
+  (def stun-xor-address-check ((a &u8-vec) (as int) (fam int) (txn &u8-vec) (ts int) (wp int) (dlen int)) -> i64
+    (if (and (fixnump as) (fixnump fam) (fixnump ts) (fixnump wp) (fixnump dlen)) (let ((n (family-len fam)))
+        (if (or (fx= n 0) (not (fixed? a as n)) (not (fixed? txn ts 12))) -1 (room wp dlen n))) -1))
   ;; XOR key byte: cookie alone for IPv4, cookie plus transaction for IPv6.
-  (def- key-byte ((txn &u8-vec) (ts i64) (i i64)) -> i64
-    (if (fx< i 4) (cookie-byte i) (u8-vec-ref txn (fx+ ts (fx- i 4)))))
+  (def- key-byte ((txn &u8-vec) (ts i64) (i i64)) -> i64 (if (fx< i 4) (cookie-byte i)
+      (u8-vec-ref txn (fx+ ts (fx- i 4)))))
   ;; Transform reserved address bytes in one tail loop.
-  (def- xor-loop ((a &u8-vec) (as i64) (txn &u8-vec) (ts i64) (i i64)
-                  (n i64) (d !u8-vec) (wp i64)) -> !u8-vec
-    (if (fx= i n) d
-      (xor-loop a as txn ts (fx+ i 1) n
-        (u8-vec-set d (fx+ wp i)
-          (fxxor (u8-vec-ref a (fx+ as i)) (key-byte txn ts i))) wp)))
+  (def- xor-loop ((a &u8-vec) (as i64) (txn &u8-vec) (ts i64) (i i64) (n i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx= i n) d (xor-loop a as txn ts (fx+ i 1) n
+        (u8-vec-set d (fx+ wp i) (fxxor (u8-vec-ref a (fx+ as i)) (key-byte txn ts i))) wp)))
   ;; Encode or decode one address; dst stays untouched on any error.
-  (def stun-xor-address-into ((a &u8-vec) (as int) (fam int) (txn &u8-vec)
-                              (ts int) (d !u8-vec) (wp int)) -> !u8-vec
-    (if (and (fixnump as) (fixnump fam) (fixnump ts) (fixnump wp))
-      (if (fx< (stun-xor-address-check a as fam txn ts wp (u8-vec-len d)) 0) d
-      (xor-loop a as txn ts 0 (family-len fam) d wp)) d))
+  (def stun-xor-address-into ((a &u8-vec) (as int) (fam int) (txn &u8-vec) (ts int) (d !u8-vec) (wp int)) -> !u8-vec
+    (if (and (fixnump as) (fixnump fam) (fixnump ts) (fixnump wp)) (if (fx< (stun-xor-address-check a as fam txn ts wp
+            (u8-vec-len d)) 0) d (xor-loop a as txn ts 0 (family-len fam) d wp)) d))
   ;; Copy a reserved span in one tail loop.
-  (def- copy ((b &u8-vec) (p i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
-    (if (fx= p e) d
+  (def- copy ((b &u8-vec) (p i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec (if (fx= p e) d
       (copy b (fx+ p 1) e (u8-vec-set d wp (u8-vec-ref b p)) (fx+ wp 1))))
   ;; Zero a reserved destination span, used for canonical padding.
-  (def- zeros ((d !u8-vec) (p i64) (e i64)) -> !u8-vec
-    (if (fx= p e) d (zeros (u8-vec-set d p 0) (fx+ p 1) e)))
+  (def- zeros ((d !u8-vec) (p i64) (e i64)) -> !u8-vec (if (fx= p e) d (zeros (u8-vec-set d p 0) (fx+ p 1) e)))
   ;; Write a big-endian short at a prechecked position.
-  (def- put16 ((d !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (u8-vec-set (u8-vec-set d p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+  (def- put16 ((d !u8-vec) (p i64) (v i64)) -> !u8-vec (u8-vec-set (u8-vec-set d p (fxand (fxshr v 8) 255)) (fx+ p 1)
+      (fxand v 255)))
   ;; Write an unsigned big-endian word at a prechecked position.
-  (def- put32 ((d !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (put16 (put16 d p (fxshr v 16)) (fx+ p 2) (fxand v 65535)))
+  (def- put32 ((d !u8-vec) (p i64) (v i64)) -> !u8-vec (put16 (put16 d p (fxshr v 16)) (fx+ p 2) (fxand v 65535)))
   ;; Write the four cookie bytes at a prechecked position.
-  (def- put-cookie ((d !u8-vec) (p i64) (i i64)) -> !u8-vec
-    (if (fx= i 4) d
+  (def- put-cookie ((d !u8-vec) (p i64) (i i64)) -> !u8-vec (if (fx= i 4) d
       (put-cookie (u8-vec-set d (fx+ p i) (cookie-byte i)) p (fx+ i 1))))
-
   ;; Twenty bytes or an error; msg-len must already be the aligned total tail.
-  (def stun-emit-header-check ((c int) (meth int) (ml int) (txn &u8-vec)
-                               (ts int) (wp int) (dlen int)) -> i64
+  (def stun-emit-header-check ((c int) (meth int) (ml int) (txn &u8-vec) (ts int) (wp int) (dlen int)) -> i64
     (if (and (fixnump c) (fixnump meth) (fixnump ml) (fixnump ts) (fixnump wp) (fixnump dlen))
-      (if (or (fx< (stun-encode-type c meth) 0) (not (u64< ml 65533))
-            (not (fx= (fxand ml 3) 0)) (not (fixed? txn ts 12))) -1
-      (room wp dlen 20)) -1))
+      (if (or (fx< (stun-encode-type c meth) 0) (not (u64< ml 65533)) (not (fx= (fxand ml 3) 0))
+          (not (fixed? txn ts 12))) -1 (room wp dlen 20)) -1))
   ;; Canonical header with cookie and copied transaction ID, or untouched dst.
-  (def stun-emit-header-into ((c int) (meth int) (ml int) (txn &u8-vec)
-                              (ts int) (d !u8-vec) (wp int)) -> !u8-vec
-    (if (and (fixnump c) (fixnump meth) (fixnump ml) (fixnump ts) (fixnump wp))
-      (if (fx< (stun-emit-header-check c meth ml txn ts wp (u8-vec-len d)) 0) d
-      (copy txn ts (fx+ ts 12)
-        (put-cookie (put16 (put16 d wp (stun-encode-type c meth)) (fx+ wp 2) ml)
-          (fx+ wp 4) 0)
-        (fx+ wp 8))) d))
+  (def stun-emit-header-into ((c int) (meth int) (ml int) (txn &u8-vec) (ts int) (d !u8-vec) (wp int)) -> !u8-vec
+    (if (and (fixnump c) (fixnump meth) (fixnump ml) (fixnump ts) (fixnump wp)) (if (fx< (stun-emit-header-check c
+            meth ml txn ts wp (u8-vec-len d)) 0) d (copy txn ts (fx+ ts 12)
+          (put-cookie (put16 (put16 d wp (stun-encode-type c meth)) (fx+ wp 2) ml) (fx+ wp 4) 0) (fx+ wp 8))) d))
   ;; Padded attribute size or an error for any sixteen-bit type and value.
-  (def stun-emit-attr-check ((ty int) (b &u8-vec) (s int) (e int) (wp int)
-                             (dlen int)) -> i64
-    (if (and (fixnump ty) (fixnump s) (fixnump e) (fixnump wp) (fixnump dlen))
-      (if (or (not (u64< ty 65536)) (not (span? b s e)) (fx> (fx- e s) 65535)) -1
-      (room wp dlen (stun-attr-padded-len (fx- e s)))) -1))
+  (def stun-emit-attr-check ((ty int) (b &u8-vec) (s int) (e int) (wp int) (dlen int)) -> i64 (if (and (fixnump ty)
+        (fixnump s) (fixnump e) (fixnump wp) (fixnump dlen)) (if (or (not (u64< ty 65536)) (not (span? b s e))
+          (fx> (fx- e s) 65535)) -1 (room wp dlen (stun-attr-padded-len (fx- e s)))) -1))
   ;; Canonical zero-padded attribute, or untouched dst.
-  (def stun-emit-attr-into ((ty int) (b &u8-vec) (s int) (e int) (d !u8-vec)
-                            (wp int)) -> !u8-vec
-    (if (and (fixnump ty) (fixnump s) (fixnump e) (fixnump wp))
-      (let ((n (stun-emit-attr-check ty b s e wp (u8-vec-len d))))
-      (if (fx< n 0) d
-        (zeros (copy b s e (put16 (put16 d wp ty) (fx+ wp 2) (fx- e s)) (fx+ wp 4))
-          (fx+ wp (fx+ 4 (fx- e s))) (fx+ wp n)))) d))
+  (def stun-emit-attr-into ((ty int) (b &u8-vec) (s int) (e int) (d !u8-vec) (wp int)) -> !u8-vec (if
+      (and (fixnump ty) (fixnump s) (fixnump e) (fixnump wp)) (let ((n (stun-emit-attr-check ty b s e wp
+              (u8-vec-len d))))
+        (if (fx< n 0) d (zeros (copy b s e (put16 (put16 d wp ty) (fx+ wp 2) (fx- e s)) (fx+ wp 4))
+            (fx+ wp (fx+ 4 (fx- e s))) (fx+ wp n)))) d))
   ;; Twelve or 24 bytes or an error for XOR-MAPPED-ADDRESS.
-  (def stun-emit-xor-mapped-check ((fam int) (p int) (a &u8-vec) (as int)
-                                   (txn &u8-vec) (ts int) (wp int)
-                                   (dlen int)) -> i64
-    (if (and (fixnump fam) (fixnump p) (fixnump as) (fixnump ts) (fixnump wp) (fixnump dlen))
+  (def stun-emit-xor-mapped-check ((fam int) (p int) (a &u8-vec) (as int) (txn &u8-vec) (ts int) (wp int)
+      (dlen int)) -> i64 (if (and (fixnump fam) (fixnump p) (fixnump as) (fixnump ts) (fixnump wp) (fixnump dlen))
       (let ((n (family-len fam)))
-      (if (or (fx= n 0) (fx< (stun-xor-port p) 0) (not (fixed? a as n))
-              (not (fixed? txn ts 12))) -1
-        (room wp dlen (fx+ 8 n)))) -1))
+        (if (or (fx= n 0) (fx< (stun-xor-port p) 0) (not (fixed? a as n)) (not (fixed? txn ts 12))) -1
+          (room wp dlen (fx+ 8 n)))) -1))
   ;; Canonical XOR-MAPPED-ADDRESS attribute, or untouched dst.
-  (def stun-emit-xor-mapped-into ((fam int) (p int) (a &u8-vec) (as int)
-                                  (txn &u8-vec) (ts int) (d !u8-vec)
-                                  (wp int)) -> !u8-vec
-    (if (and (fixnump fam) (fixnump p) (fixnump as) (fixnump ts) (fixnump wp))
-      (if (fx< (stun-emit-xor-mapped-check fam p a as txn ts wp (u8-vec-len d)) 0) d
-      (let* ((n (family-len fam))
-             ((d1 !u8-vec)
-              (u8-vec-set (u8-vec-set
-                (put16 (put16 d wp 32) (fx+ wp 2) (fx+ 4 n)) (fx+ wp 4) 0)
-                (fx+ wp 5) fam)))
-        (xor-loop a as txn ts 0 n
-          (put16 d1 (fx+ wp 6) (stun-xor-port p)) (fx+ wp 8)))) d))
+  (def stun-emit-xor-mapped-into ((fam int) (p int) (a &u8-vec) (as int) (txn &u8-vec) (ts int) (d !u8-vec)
+      (wp int)) -> !u8-vec (if (and (fixnump fam) (fixnump p) (fixnump as) (fixnump ts) (fixnump wp))
+      (if (fx< (stun-emit-xor-mapped-check fam p a as txn ts wp (u8-vec-len d)) 0) d (let* ((n (family-len fam))
+            ((d1 !u8-vec)
+              (u8-vec-set (u8-vec-set (put16 (put16 d wp 32) (fx+ wp 2) (fx+ 4 n)) (fx+ wp 4) 0) (fx+ wp 5) fam)))
+          (xor-loop a as txn ts 0 n (put16 d1 (fx+ wp 6) (stun-xor-port p)) (fx+ wp 8)))) d))
   ;; Eight bytes, but only when dst's header declares exactly this ending.
-  (def stun-emit-fingerprint-check ((b &u8-vec) (s int) (wp int)
-                                    (dlen int)) -> i64
-    (if (and (fixnump s) (fixnump wp) (fixnump dlen))
-      (cond ((or (not (span? b s wp)) (not (u64< dlen 1099511627776))
-               (fx> dlen (u8-vec-len b)) (fx< (fx- wp s) 20)) -1)
-      ((or (not (fx= (fxand (u8-vec-ref b s) 192) 0))
-           (not (fx= (fxand (be16 b (fx+ s 2)) 3) 0))
-           (fx>= (cookie-off b s 0) 0)
-           (not (fx= (fx+ 20 (be16 b (fx+ s 2))) (fx+ (fx- wp s) 8)))) -1)
-      (t (room wp dlen 8))) -1))
-  ;; FINGERPRINT over dst's own prefix, or untouched dst. The CRC lives only
-  ;; in the admitted branch, so a refusal never scans the prefix.
-  (def stun-emit-fingerprint-into ((d !u8-vec) (s int) (wp int)) -> !u8-vec
-    (if (and (fixnump s) (fixnump wp))
-      (if (fx< (stun-emit-fingerprint-check d s wp (u8-vec-len d)) 0) d
-      (let ((crc (stun-crc32 d s wp)))
-        (put32 (put16 (put16 d wp 32808) (fx+ wp 2) 4) (fx+ wp 4)
-          (fxxor crc 1398035790)))) d))
-  ;; Static, allocation-free public error messages; a raw guard admits only
-  ;; -17..1 to the case, so a forged-wide status reads as unknown.
-  (def stun-err-msg ((rc int)) -> str
-    (if (fixnump rc) (if (not (u64< (u64+ rc 17) 19)) "unknown stun_checked error"
-      (case rc (0 "ok") (-1 "bad bounds, flags, limits, workspace or scalar")
-        (-2 "truncated message") (-3 "nonzero leading bits")
-        (-4 "message length not a multiple of 4") (-5 "bad magic cookie")
-        (-6 "message over max-len") (-7 "trailing bytes")
-        (-8 "max-attrs exceeded") (-9 "attribute out of bounds")
-        (-10 "nonzero padding") (-11 "attribute length or family")
-        (-12 "bad error code") (-13 "bad or oversized UTF-8 text")
-        (-14 "attribute ordering") (-15 "bad fingerprint CRC")
-        (-16 "insufficient destination room") (-17 "fingerprint missing")
-        (1 "item") (else "unknown stun_checked error"))) "unknown stun_checked error")))
+  (def stun-emit-fingerprint-check ((b &u8-vec) (s int) (wp int) (dlen int)) -> i64 (if (and (fixnump s) (fixnump wp)
+        (fixnump dlen)) (cond ((or (not (span? b s wp)) (not (u64< dlen 1099511627776)) (fx> dlen (u8-vec-len b))
+            (fx< (fx- wp s) 20)) -1) ((or (not (fx= (fxand (u8-vec-ref b s) 192) 0))
+            (not (fx= (fxand (be16 b (fx+ s 2)) 3) 0)) (fx>= (cookie-off b s 0) 0)
+            (not (fx= (fx+ 20 (be16 b (fx+ s 2))) (fx+ (fx- wp s) 8)))) -1) (t (room wp dlen 8))) -1))
+  ;; FINGERPRINT over dst's own prefix, or untouched dst. The CRC lives only in the admitted branch, so a refusal
+  ;; never scans the prefix.
+  (def stun-emit-fingerprint-into ((d !u8-vec) (s int) (wp int)) -> !u8-vec (if (and (fixnump s) (fixnump wp))
+      (if (fx< (stun-emit-fingerprint-check d s wp (u8-vec-len d)) 0) d (let ((crc (stun-crc32 d s wp)))
+          (put32 (put16 (put16 d wp 32808) (fx+ wp 2) 4) (fx+ wp 4) (fxxor crc 1398035790)))) d))
+  ;; Static, allocation-free public error messages; a raw guard admits only -17..1 to the case, so a forged-wide
+  ;; status reads as unknown.
+  (def stun-err-msg ((rc int)) -> str (if (fixnump rc) (if (not (u64< (u64+ rc 17) 19)) "unknown stun_checked error"
+        (case rc (0 "ok") (-1 "bad bounds, flags, limits, workspace or scalar") (-2 "truncated message")
+          (-3 "nonzero leading bits") (-4 "message length not a multiple of 4") (-5 "bad magic cookie")
+          (-6 "message over max-len") (-7 "trailing bytes") (-8 "max-attrs exceeded") (-9 "attribute out of bounds")
+          (-10 "nonzero padding") (-11 "attribute length or family") (-12 "bad error code")
+          (-13 "bad or oversized UTF-8 text") (-14 "attribute ordering") (-15 "bad fingerprint CRC")
+          (-16 "insufficient destination room") (-17 "fingerprint missing") (1 "item")
+          (else "unknown stun_checked error"))) "unknown stun_checked error")))

@@ -37,12 +37,10 @@
 ;;; validation, size/check and emitter preflight allocate one 12-slot meta vector.
 ;;; Emission itself uses only caller-owned output and constant scalar storage.
 (module link_header_checked
-  (export FLAG-NONE FLAG-ALLOW-EMPTY-ELEMENTS FLAG-ALLOW-VALUELESS-PARAM
-          FLAG-REQUIRE-REL FLAG-REJECT-DUPLICATE-SINGLETONS
-          link-meta-new link-meta-rc link-meta-get link-validate-into
-          link-validate link-valid? link-next-entry-into link-next-param-into
-          link-canonical-size link-emit-canonical-check link-emit-canonical-into)
-
+  (export FLAG-NONE FLAG-ALLOW-EMPTY-ELEMENTS FLAG-ALLOW-VALUELESS-PARAM FLAG-REQUIRE-REL
+    FLAG-REJECT-DUPLICATE-SINGLETONS link-meta-new link-meta-rc link-meta-get link-validate-into link-validate
+    link-valid? link-next-entry-into link-next-param-into link-canonical-size link-emit-canonical-check
+    link-emit-canonical-into)
   ;; Policy constants are functions so callers never depend on mutable globals.
   (def FLAG-NONE () -> i64 0)
   ;; Permit empty comma-separated elements, including an empty field.
@@ -57,33 +55,28 @@
   ;; Only nonnegative fixnums can be lengths, cursors or limits.
   (def- bounded? ((n i64)) -> bool (and (fixnump n) (fx>= n 0)))
   ;; Check ordered endpoints without arithmetic on untrusted numbers.
-  (def- bounds? ((n i64) (s i64) (e i64)) -> bool
-    (and (bounded? n) (bounded? s) (bounded? e) (fx<= s e) (fx<= e n)))
+  (def- bounds? ((n i64) (s i64) (e i64)) -> bool (and (bounded? n) (bounded? s) (bounded? e) (fx<= s e) (fx<= e n)))
   ;; All four known policy bits are contiguous; no bit coercion on bad flags.
   (def- flags? ((f i64)) -> bool (and (bounded? f) (fx<= f 15)))
   ;; Complete O(1) configuration preflight, before end-start.
   (def- config? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lk i64) (mp i64)) -> bool
-    (and (bounds? (u8-vec-len b) s e) (flags? f)
-         (bounded? ml) (bounded? lk) (bounded? mp)))
+    (and (bounds? (u8-vec-len b) s e) (flags? f) (bounded? ml) (bounded? lk) (bounded? mp)))
   ;; SP and HTAB are the only OWS/BWS bytes.
   (def- ws? ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
   ;; Fold only ASCII letters, leaving all punctuation and value bytes alone.
   (def- lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
   ;; ASCII letters are the only bytes allowed in a first language subtag.
-  (def- alpha? ((c i64)) -> bool
-    (u64<= (fx- (lower c) 97) 25))
+  (def- alpha? ((c i64)) -> bool (u64<= (fx- (lower c) 97) 25))
   ;; ASCII letters/digits are shared by token, attr-char and language.
   (def- alnum? ((c i64)) -> bool
     (or (and (fx>= c 48) (fx<= c 57))
         (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))
   ;; RFC 9110 tchar excludes separators and all non-ASCII bytes.
-  (def- token? ((c i64)) -> bool
-    (or (alnum? c) (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37)
+  (def- token? ((c i64)) -> bool (or (alnum? c) (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37)
         (fx= c 38) (fx= c 39) (fx= c 42) (fx= c 43) (fx= c 45)
         (fx= c 46) (fx= c 94) (fx= c 95) (fx= c 96) (fx= c 124) (fx= c 126)))
   ;; RFC 8187 attr-char removes percent, apostrophe and star from tchar.
-  (def- attr? ((c i64)) -> bool
-    (and (token? c) (not (or (fx= c 37) (fx= c 39) (fx= c 42)))))
+  (def- attr? ((c i64)) -> bool (and (token? c) (not (or (fx= c 37) (fx= c 39) (fx= c 42)))))
   ;; Hex permits either case without imposing percent canonicalization.
   (def- hex? ((c i64)) -> bool
     (or (and (fx>= c 48) (fx<= c 57))
@@ -93,12 +86,10 @@
     (and (fx>= (fx- e i) 3) (hex? (u8-vec-ref b (fx+ i 1)))
          (hex? (u8-vec-ref b (fx+ i 2)))))
   ;; Skip OWS within an already checked span.
-  (def- skip ((b &u8-vec) (i i64) (e i64)) -> i64
-    (decreases (fx- e i))
+  (def- skip ((b &u8-vec) (i i64) (e i64)) -> i64 (decreases (fx- e i))
     (if (and (fx< i e) (ws? (u8-vec-ref b i))) (skip b (fx+ i 1) e) i))
   ;; Scan a token; an empty token is handled by the grammar caller.
-  (def- tok-end ((b &u8-vec) (i i64) (e i64)) -> i64
-    (decreases (fx- e i))
+  (def- tok-end ((b &u8-vec) (i i64) (e i64)) -> i64 (decreases (fx- e i))
     (if (and (fx< i e) (token? (u8-vec-ref b i))) (tok-end b (fx+ i 1) e) i))
   ;; URI scanner stops at > or the first illegal byte/triple, or end.
   (def- uri-end ((b &u8-vec) (i i64) (e i64)) -> i64
@@ -116,8 +107,7 @@
     (or (ws? c) (fx= c 33) (and (fx>= c 35) (fx<= c 91))
         (and (fx>= c 93) (fx<= c 126)) (fx>= c 128)))
   ;; quoted-pair admits HTAB/SP/VCHAR/obs-text, never DEL or other CTLs.
-  (def- qp? ((c i64)) -> bool
-    (or (ws? c) (and (fx>= c 33) (fx<= c 126)) (fx>= c 128)))
+  (def- qp? ((c i64)) -> bool (or (ws? c) (and (fx>= c 33) (fx<= c 126)) (fx>= c 128)))
   ;; Stop on the closing quote, first invalid quoted byte, or end.
   (def- quote-end ((b &u8-vec) (i i64) (e i64)) -> i64
     (decreases (fx- e i))
@@ -129,33 +119,24 @@
                  (quote-end b (fx+ i 2) e) i))
               ((qd? c) (quote-end b (fx+ i 1) e)) (t i)))))
   ;; Compare a bounded key to a static ASCII spelling in constant-size space.
-  (def- same ((b &u8-vec) (s i64) (e i64) (word str) (i i64)) -> bool
-    (decreases (fx- e s))
+  (def- same ((b &u8-vec) (s i64) (e i64) (word str) (i i64)) -> bool (decreases (fx- e s))
     (if (fx>= s e) (fx= i (len word))
-      (and (fx< i (len word)) (fx= (lower (u8-vec-ref b s)) (byte word i))
-           (same b (fx+ s 1) e word (fx+ i 1)))))
+      (and (fx< i (len word)) (fx= (lower (u8-vec-ref b s)) (byte word i)) (same b (fx+ s 1) e word (fx+ i 1)))))
   ;; Fixed singleton bitset avoids quadratic duplicate searches.
-  (def- key-bit ((b &u8-vec) (s i64) (e i64)) -> i64
-    (case (fx- e s)
-      (3 (if (same b s e "rel" 0) 1 0))
+  (def- key-bit ((b &u8-vec) (s i64) (e i64)) -> i64 (case (fx- e s) (3 (if (same b s e "rel" 0) 1 0))
       (4 (if (same b s e "type" 0) 16 0))
       (5 (cond ((same b s e "media" 0) 2) ((same b s e "title" 0) 4) (t 0)))
       (6 (if (same b s e "title*" 0) 8 0)) (else 0)))
   ;; Find the first apostrophe in the ext-value charset component.
-  (def- charset-end ((b &u8-vec) (i i64) (e i64)) -> i64
-    (decreases (fx- e i))
+  (def- charset-end ((b &u8-vec) (i i64) (e i64)) -> i64 (decreases (fx- e i))
     (if (and (fx< i e) (not (fx= (u8-vec-ref b i) 39)))
       (charset-end b (fx+ i 1) e) i))
   ;; Scan an empty language or 1..8-byte subtags joined by single hyphens.
   ;; Returns the closing apostrophe, or -1 minus the first bad offset.
-  (def- lang-scan ((b &u8-vec) (i i64) (e i64) (n i64) (first bool)) -> i64
-    (decreases (fx- e i))
-    (if (fx>= i e) (fx- -1 i)
-      (let ((c (u8-vec-ref b i)))
-        (cond ((fx= c 39) (if (or first (fx> n 0)) i (fx- -1 i)))
+  (def- lang-scan ((b &u8-vec) (i i64) (e i64) (n i64) (first bool)) -> i64 (decreases (fx- e i))
+    (if (fx>= i e) (fx- -1 i) (let ((c (u8-vec-ref b i))) (cond ((fx= c 39) (if (or first (fx> n 0)) i (fx- -1 i)))
               ((and (fx= c 45) (fx> n 0)) (lang-scan b (fx+ i 1) e 0 nil))
-              ((and (fx< n 8) (if first (alpha? c) (alnum? c)))
-               (lang-scan b (fx+ i 1) e (fx+ n 1) first))
+              ((and (fx< n 8) (if first (alpha? c) (alnum? c))) (lang-scan b (fx+ i 1) e (fx+ n 1) first))
               (t (fx- -1 i))))))
   ;; Percent-encoded ext-value bytes are opaque, not decoded or UTF-8 repaired.
   (def- ext-end ((b &u8-vec) (i i64) (e i64)) -> i64
@@ -165,12 +146,10 @@
         (cond ((fx= c 37) (if (pct? b i e) (ext-end b (fx+ i 3) e) i))
               ((attr? c) (ext-end b (fx+ i 1) e)) (t i)))))
   ;; Return the exact invalid ext-value offset, or -1 on success.
-  (def- ext-error ((b &u8-vec) (s i64) (e i64)) -> i64
-    (let ((a (charset-end b s e)))
+  (def- ext-error ((b &u8-vec) (s i64) (e i64)) -> i64 (let ((a (charset-end b s e)))
       (cond ((not (or (same b s a "utf-8" 0) (same b s a "iso-8859-1" 0))) s)
             ((fx>= a e) a)
-            (t (let ((l (lang-scan b (fx+ a 1) e 0 t)))
-                 (if (fx< l 0) (fx- -1 l)
+            (t (let ((l (lang-scan b (fx+ a 1) e 0 t))) (if (fx< l 0) (fx- -1 l)
                    (let ((v (ext-end b (fx+ l 1) e))) (if (fx= v e) -1 v))))))))
 
   ;; Choose final meta fields; failures never expose partial success counters.
@@ -178,14 +157,12 @@
                      (ext i64) (mu i64) (fu i64) (fl i64) (seen i64) (cl i64)) -> i64
     (if (fx< rc 0)
       (case q (0 rc) (1 off) (11 (fx- 0 rc)) (else -1))
-      (case q (0 0) (1 -1) (2 lc) (3 pc) (4 rel) (5 ext) (6 mu)
-        (7 fu) (8 fl) (9 seen) (10 cl) (11 0) (else -1))))
+      (case q (0 0) (1 -1) (2 lc) (3 pc) (4 rel) (5 ext) (6 mu) (7 fu) (8 fl) (9 seen) (10 cl) (11 0) (else -1))))
   ;; Allocate a reusable metadata vector; not part of the zero-allocation core.
   (def link-meta-new () -> !i64-vec (i64-vec-make 12 -1))
   ;; Raw unsigned sign-extension checks precede scalar materialization; the
   ;; vector load/shift/compare chain stays unboxed for foreign full-width words.
-  (def- meta-ref ((m &i64-vec) (slot i64)) -> i64
-    (let ((hi (u64-shr (i64-vec-ref m slot) 60)))
+  (def- meta-ref ((m &i64-vec) (slot i64)) -> i64 (let ((hi (u64-shr (i64-vec-ref m slot) 60)))
       (if (or (u64= hi 0) (u64= hi 15))
         (let ((v (i64-vec-ref m slot))) (if (fixnump v) v -1)) -1)))
   ;; Reject short, non-fixnum and out-of-contract status slots.
@@ -209,47 +186,36 @@
       (meta-write (i64-vec-set m i (final-field i rc off lc pc rel ext mu fu fl seen cl))
         (fx+ i 1) rc off lc pc rel ext mu fu fl seen cl)))
   ;; Commit the entry result, retaining only next/error position on non-success.
-  (def- entry-done ((m !i64-vec) (rc i64) (next i64) (us i64) (ue i64)
-                    (ps i64) (pe i64) (pc i64)) -> !i64-vec
+  (def- entry-done ((m !i64-vec) (rc i64) (next i64) (us i64) (ue i64) (ps i64) (pe i64) (pc i64)) -> !i64-vec
     (entry-write m 0 rc next us ue ps pe pc))
   ;; Commit the seven scalar entry fields without re-reading the input.
   (def- entry-write ((m !i64-vec) (i i64) (rc i64) (next i64) (us i64) (ue i64)
-                     (ps i64) (pe i64) (pc i64)) -> !i64-vec
-    (decreases (fx- 7 i))
+                     (ps i64) (pe i64) (pc i64)) -> !i64-vec (decreases (fx- 7 i))
     (if (fx>= i 7) m
       (let ((v (cond ((fx= i 6) rc) ((fx= i 5) next) ((not (fx= rc 0)) -1)
                     (t (case i (0 us) (1 (fx- ue us)) (2 ps) (3 pe) (else pc))))))
         (entry-write (i64-vec-set m i v) (fx+ i 1) rc next us ue ps pe pc))))
   ;; Commit the parameter result; value spans exclude surrounding quotes.
   (def- param-done ((m !i64-vec) (rc i64) (next i64) (ks i64) (ke i64)
-                    (vs i64) (ve i64) (qt i64) (ex i64)) -> !i64-vec
-    (param-write m 0 rc next ks ke vs ve qt ex))
+                    (vs i64) (ve i64) (qt i64) (ex i64)) -> !i64-vec (param-write m 0 rc next ks ke vs ve qt ex))
   ;; Commit the eight scalar parameter fields without any projection rescans.
   (def- param-write ((m !i64-vec) (i i64) (rc i64) (next i64) (ks i64) (ke i64)
-                     (vs i64) (ve i64) (qt i64) (ex i64)) -> !i64-vec
-    (decreases (fx- 8 i))
+                     (vs i64) (ve i64) (qt i64) (ex i64)) -> !i64-vec (decreases (fx- 8 i))
     (if (fx>= i 8) m
       (let ((v (cond ((fx= i 7) rc) ((fx= i 6) next) ((not (fx= rc 0)) -1)
-                    (t (case i (0 ks) (1 (fx- ke ks)) (2 vs)
-                         (3 (if (fx< vs 0) 0 (fx- ve vs))) (4 qt) (else ex))))))
+                    (t (case i (0 ks) (1 (fx- ke ks)) (2 vs) (3 (if (fx< vs 0) 0 (fx- ve vs))) (4 qt) (else ex))))))
         (param-write (i64-vec-set m i v) (fx+ i 1) rc next ks ke vs ve qt ex))))
   ;; Reset exactly the caller's API prefix on the first validator error.
-  (def- scan-error ((m !i64-vec) (mode i64) (rc i64) (off i64)) -> !i64-vec
-    (case mode
+  (def- scan-error ((m !i64-vec) (mode i64) (rc i64) (off i64)) -> !i64-vec (case mode
       (0 (meta-done m rc off 0 0 0 0 0 -1 0 0 0))
-      (1 (entry-done m rc off 0 0 0 0 0))
-      (else (param-done m rc off 0 0 -1 -1 0 0))))
+      (1 (entry-done m rc off 0 0 0 0 0)) (else (param-done m rc off 0 0 -1 -1 0 0))))
   ;; One self-tail loop for lists AND parameters: no mutual recursion, even on
   ;; compact Wasm without tail-call opcodes. State 0 starts links; 1/2 scan params.
   (def- scan ((b &u8-vec) (i i64) (e i64) (f i64) (lk i64) (mp i64)
               (m !i64-vec) (mode i64) (state i64) (need bool) (us i64) (ue i64) (ps i64)
               (epc i64) (erel i64) (mask i64) (lc i64) (pc i64) (rel i64) (ext i64)
-              (mu i64) (fu i64) (fl i64) (seen i64) (cl i64)) -> !i64-vec
-    (decreases (fx- e i))
-    (let ((n (skip b i e)))
-      (cond
-        ((fx= state 0)
-         (cond
+              (mu i64) (fu i64) (fl i64) (seen i64) (cl i64)) -> !i64-vec (decreases (fx- e i))
+    (let ((n (skip b i e))) (cond ((fx= state 0) (cond
            ((or (fx>= n e) (fx= (u8-vec-ref b n) 44))
             (cond ((and need (fx= (fxand f 1) 0)) (scan-error m mode -2 n))
                   ((fx>= n e)
@@ -264,16 +230,14 @@
                       ((not (fx= (u8-vec-ref b v) 62))
                        (scan-error m mode (if (fx= (u8-vec-ref b v) 37) -5 -4) v))
                       (t (scan b (fx+ v 1) e f lk mp m mode 1 nil u v (fx+ v 1) 0 0 0
-                           lc pc rel ext mu fu fl seen
-                           (fx+ cl (fx+ (if (fx= lc 0) 0 2) (fx+ (fx- v u) 2))))))))))
+                           lc pc rel ext mu fu fl seen (fx+ cl (fx+ (if (fx= lc 0) 0 2) (fx+ (fx- v u) 2))))))))))
         ((or (fx>= n e) (and (not (fx= mode 2)) (fx= (u8-vec-ref b n) 44)))
          (cond ((fx= mode 2) (param-done m 1 e 0 0 -1 -1 0 0))
                ((and (not (fx= (fxand f 4) 0)) (fx= erel 0)) (scan-error m mode -12 n))
                ((fx= mode 1)
                 (if (and (fx< n e) (fx= (fxand f 1) 0) (fx>= (skip b (fx+ n 1) e) e))
                   (scan-error m mode -2 e)
-                  (entry-done m 0 (if (fx< n e) (fx+ n 1) n) us ue ps n epc)))
-               (t (let ((ul (fx- ue us)))
+                  (entry-done m 0 (if (fx< n e) (fx+ n 1) n) us ue ps n epc))) (t (let ((ul (fx- ue us)))
                     (scan b (if (fx< n e) (fx+ n 1) n) e f lk mp m mode 0 (fx< n e)
                       0 0 0 0 0 0 (fx+ lc 1) pc rel ext (if (fx> ul mu) ul mu)
                       (if (fx= lc 0) us fu) (if (fx= lc 0) ul fl) seen cl)))))
@@ -281,28 +245,22 @@
         ((fx>= pc mp) (scan-error m mode -14 n))
         (t
          (let* ((ks (skip b (fx+ n 1) e))
-                (ke (tok-end b ks e))
-                (bit (if (and (fx>= (fx- ke ks) 3) (fx<= (fx- ke ks) 6)) (key-bit b ks ke) 0)))
+                (ke (tok-end b ks e)) (bit (if (and (fx>= (fx- ke ks) 3) (fx<= (fx- ke ks) 6)) (key-bit b ks ke) 0)))
            (cond
              ((fx= ks ke) (scan-error m mode -8 ks))
              ((and (not (fx= mode 2)) (not (fx= (fxand f 8) 0))
                    (not (fx= (fxand mask bit) 0))) (scan-error m mode -13 ks))
-             (t
-              (let* ((ex (if (fx= (u8-vec-ref b (fx- ke 1)) 42) 1 0))
+             (t (let* ((ex (if (fx= (u8-vec-ref b (fx- ke 1)) 42) 1 0))
                      (eqpos (skip b ke e))
                      (has (and (fx< eqpos e) (fx= (u8-vec-ref b eqpos) 61)))
                      (v (if has (skip b (fx+ eqpos 1) e) eqpos))
                      (qt (if (and has (fx< v e) (fx= (u8-vec-ref b v) 34)) 1 0))
                      (vs (if has (fx+ v qt) -1))
-                     (ve
-                       (cond
-                         ((not has) -1)
-                         ((fx= qt 1) (quote-end b vs e))
-                         (t (tok-end b vs e))))
+                     (ve (cond ((not has) -1)
+                         ((fx= qt 1) (quote-end b vs e)) (t (tok-end b vs e))))
                      (bad (if (and has (fx= ex 1) (fx= qt 0)) (ext-error b vs ve) -1))
                      (next (if (not has) v (skip b (fx+ ve (if (and (fx= qt 1) (fx< ve e)) 1 0)) e)))
-                     (rc (cond
-                           ((not has)
+                     (rc (cond ((not has)
                             (cond ((and (fx< v e) (not (or (fx= (u8-vec-ref b v) 59) (fx= (u8-vec-ref b v) 44)))) -8)
                                   ((fx= (fxand f 2) 0) -9) ((fx= ex 1) -11) (t 0)))
                            ((fx>= v e) -9)
@@ -315,15 +273,13 @@
                      (off (cond ((not has) v) ((fx>= v e) v)
                                 ((and (fx= ex 1) (fx= qt 1)) v)
                                 ((fx= rc -10) (if (and (fx< ve e) (fx= (u8-vec-ref b ve) 34)) next ve))
-                                ((and (fx= qt 0) (fx= ve vs)) v)
-                                ((fx>= bad 0) bad) (t next))))
+                                ((and (fx= qt 0) (fx= ve vs)) v) ((fx>= bad 0) bad) (t next))))
                 (cond ((fx< rc 0) (scan-error m mode rc off))
-                      ((fx= mode 2) (param-done m 0 next ks ke vs ve qt ex))
-                      (t (let ((nr (if (fx= bit 1) 1 0)))
+                      ((fx= mode 2) (param-done m 0 next ks ke vs ve qt ex)) (t (let ((nr (if (fx= bit 1) 1 0)))
                            (scan b next e f lk mp m mode state nil us ue ps (fx+ epc 1) (fx+ erel nr) (fxor mask bit)
                              lc (fx+ pc 1) (fx+ rel nr) (fx+ ext ex) mu fu fl
                              (fxor seen (fxor (if has 0 2) (fxor (if (fx= bit 1) 4 0) (if (fx> bit 0) 8 0))))
-                             (fx+ cl (fx+ 2 (fx+ (fx- ke ks) (if has (fx+ 1 (fx+ (fx- ve vs) (fx* qt 2))) 0))))))))))))))))
+                        (fx+ cl (fx+ 2 (fx+ (fx- ke ks) (if has (fx+ 1 (fx+ (fx- ve vs) (fx* qt 2))) 0))))))))))))))))
   ;; All public scans and scalar size/check use this same O(1) preflight and loop.
   (def- checked-scan ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lk i64) (mp i64)
                       (m !i64-vec) (mode i64)) -> !i64-vec
@@ -332,8 +288,7 @@
           (t (scan b s e f lk mp m mode (if (fx= mode 2) 2 0) t
                0 0 0 0 0 0 0 0 0 0 0 -1 0 0 0))))
   ;; Full single-pass scan; short vectors and caller tails are untouched.
-  (def link-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lk i64) (mp i64)
-                          (m !i64-vec)) -> !i64-vec
+  (def link-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lk i64) (mp i64) (m !i64-vec)) -> !i64-vec
     (if (fx< (i64-vec-len m) 12) m (checked-scan b s e f ml lk mp m 0)))
   ;; Convenience wrapper allocates one metadata vector, including on errors.
   (def link-validate ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lk i64) (mp i64)) -> i64
@@ -343,13 +298,11 @@
     (fx= (link-validate b s e f ml lk mp) 0))
   ;; Call the single main validator once; return its error or exact meta slot 10.
   (def link-canonical-size ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lk i64) (mp i64)) -> i64
-    (let* (((m !i64-vec) (link-validate-into b s e f ml lk mp (link-meta-new)))
-           (rc (link-meta-rc m)))
+    (let* (((m !i64-vec) (link-validate-into b s e f ml lk mp (link-meta-new))) (rc (link-meta-rc m)))
       (if (fx< rc 0) rc (link-meta-get m 10))))
 
   ;; Validate only the next link; never inspect bytes before the supplied start.
-  (def link-next-entry-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64)
-                            (out !i64-vec)) -> !i64-vec
+  (def link-next-entry-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (out !i64-vec)) -> !i64-vec
     (if (fx< (i64-vec-len out) 7) out (checked-scan b s e f ml 1 mp out 1)))
   ;; Cursor is at semicolon or params-end; one parameter uses the same parser.
   (def link-next-param-into ((b &u8-vec) (s i64) (e i64) (f i64) (out !i64-vec)) -> !i64-vec
@@ -360,20 +313,16 @@
   ;; There are no writes until both complete validation and room checks pass.
   (def link-emit-canonical-check ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lk i64) (mp i64)
                                  (size i64) (dlen i64) (wp i64)) -> i64
-    (let ((actual (link-canonical-size b s e f ml lk mp)))
-      (cond ((fx< actual 0) actual)
+    (let ((actual (link-canonical-size b s e f ml lk mp))) (cond ((fx< actual 0) actual)
             ((not (and (bounded? size) (bounded? dlen) (bounded? wp) (fx<= wp dlen))) -1)
             ((or (not (fx= size actual)) (fx> actual (fx- dlen wp))) -14)
             (t actual))))
   ;; Emit trusted bytes exactly once, with no lexical endpoint rescans. State
   ;; 1 copies a URI; 2 folds keys; 3 copies values; 4/5 preserve quotes/escapes.
-  (def- emit ((b &u8-vec) (i i64) (e i64) (out !u8-vec) (wp i64)
-              (first bool) (state i64)) -> !u8-vec
-    (decreases (fx- e i))
-    (let ((n (if (or (fx= state 1) (fx>= state 4)) i (skip b i e))))
+  (def- emit ((b &u8-vec) (i i64) (e i64) (out !u8-vec) (wp i64) (first bool) (state i64)) -> !u8-vec
+    (decreases (fx- e i)) (let ((n (if (or (fx= state 1) (fx>= state 4)) i (skip b i e))))
       (if (fx>= n e) out
-        (let ((c (u8-vec-ref b n)))
-          (cond
+        (let ((c (u8-vec-ref b n))) (cond
             ((or (fx= state 1) (fx>= state 4))
              (emit b (fx+ n 1) e (u8-vec-set out wp c) (fx+ wp 1) first
                (cond ((fx= state 1) (if (fx= c 62) 0 1))
@@ -390,5 +339,4 @@
   ;; Affine destination is entirely unchanged on malformed input, wrong size/room.
   (def link-emit-canonical-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (lk i64) (mp i64)
                                 (size i64) (out !u8-vec) (wp i64)) -> !u8-vec
-    (if (fx< (link-emit-canonical-check b s e f ml lk mp size (u8-vec-len out) wp) 0) out
-      (emit b s e out wp t 0))))
+    (if (fx< (link-emit-canonical-check b s e f ml lk mp size (u8-vec-len out) wp) 0) out (emit b s e out wp t 0))))
