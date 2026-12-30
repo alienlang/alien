@@ -183,6 +183,9 @@
            (f11 (result "CLI replay delivers committed tap bindings to update" r-inc
                         (and (= (at r-inc 0) 0) (= (at r-nop 0) 0) (s/contains (at r-inc 1) "final_patch=")
                              (not (equal (replay-sig (at r-inc 1)) (replay-sig (at r-nop 1)))))))
+           (bound (result "CLI replay bound counter patch matches the 37-byte golden" r-inc
+                          (and (= (at r-inc 0) 0)
+                               (s/contains (at r-inc 1) "final_patch=37 B, sig=7e051234ffef92b5"))))
            (echo-app (cat out "/echo_text.aln"))
            (_ (write-file echo-app
                 (cat "(struct State (txt str))\n(def init () -> State (make-State \"\"))\n"
@@ -215,7 +218,7 @@
            (f13 (result "CLI replay rejects out-of-range u32/i32 tape numbers" r-u32ovf
                         (and (not (= (at r-u32ovf 0) 0)) (not (= (at r-u32neg 0) 0))
                              (not (= (at r-i32ovf 0) 0))))))
-      (+ f11 f12 f13)))
+      (+ f11 bound f12 f13)))
 
   ;; Wave 17C: Verify doctor, multi-backend bench, and deterministic gesture replay (+ fail-closed digest mismatch).
   (def doctor-bench-replay-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
@@ -239,7 +242,8 @@
                        (and (= (at r-rp2 0) 0) (= (len sig-hex) 16))))
            (r-rp3 (sh/exec-cmd (list cli "replay" app tape "--expect-sig" "0000000000000000") ""))
            (f5 (result "CLI replay --expect-sig fail-closed mismatch" r-rp3
-                       (not (= (at r-rp3 0) 0))))
+                       (and (not (= (at r-rp3 0) 0))
+                            (s/contains (cat (at r-rp3 1) (at r-rp3 2)) "replay digest mismatch"))))
            (bad-tape (cat out "/malformed.tape.tsv"))
            (_ (write-file bad-tape "TAP\n"))
            (r-rp4 (sh/exec-cmd (list cli "replay" app bad-tape) ""))

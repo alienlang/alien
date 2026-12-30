@@ -1,0 +1,127 @@
+;;; Native Alien turn driver for the CLI replay and the showcase renderer.
+(module native_turn
+  (import touch.proto_ids :as p)
+  (export with-app step provide patch-bytes commit event-packet measure-reply)
+
+  (extern-c preset "am_native_feed_preset" () -> c-ptr)
+  (extern-c layout "am_native_turn_layout" ((k i64)) -> i64)
+  (extern-c ev-layout "am_native_event_layout" ((k i64)) -> i64)
+  (extern-c event-header "am_amev_write_header" ((buf c-ptr) (size u64) (flags u32) (epoch u32) (frame u32) (n u32)) -> i32)
+  (extern-c event-record "am_amev_write_record" ((buf c-ptr) (size u64) (rec c-ptr)) -> i32)
+  (extern-c reply-header "am_ammr_write_header" ((buf c-ptr) (size u64) (round u32) (token u64) (gen u32) (n u32)) -> i32)
+  (extern-c bytes-for "am_app_required_bytes_for" ((cfg c-ptr)) -> u64)
+  (extern-c app-init "am_app_init_with_config_profile" ((profile u32) (caps u32) (slab c-ptr) (size u64) (cfg c-ptr)) -> c-ptr)
+  (extern-c app-load "am_app_load_bytecode" ((app c-ptr) (bc c-ptr) (size u64)) -> i32)
+  (extern-c app-destroy "am_app_destroy" ((app c-ptr)) -> void)
+  (extern-c app-step "am_app_step" ((app c-ptr) (ev c-ptr) (size u64) (patch c-ptr) (measure c-ptr)) -> i32)
+  (extern-c app-provide "am_app_provide_measures" ((app c-ptr) (token u64) (wire c-ptr) (size u64) (patch c-ptr) (measure c-ptr)) -> i32)
+  (extern-c app-commit "am_app_commit" ((app c-ptr) (token u64)) -> i32)
+  (extern-c calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c free "free" ((p c-ptr)) -> void)
+
+  ;; Allocate an aligned, zeroed slab and envelopes of exactly the shared sizes. The callback borrows them.
+  (def (with-app !e) ((profile i64) (caps i64) (bc str) (run (fn (i64 i64 i64) i64 !e))) -> i64 (!ffi !e)
+    (let* ((cfg (preset))
+           (size (bytes-for cfg))
+           (mem (calloc 1 (+ size 16)))
+           (patch (calloc 1 (layout 0)))
+           (measure (calloc 1 (layout 1)))
+           (bc-ptr (calloc 1 (len bc)))
+           (rc (if (or (ffi-ptr-null? mem) (ffi-ptr-null? patch) (ffi-ptr-null? measure) (ffi-ptr-null? bc-ptr)) 5
+                 (let* ((low (u64-and (u64- 0 mem) 15))
+                        (padding (if (fixnump low) low 0))
+                        (app (app-init profile caps (ffi-ptr-add mem padding) size cfg)))
+                   (if (ffi-ptr-null? app) 6
+                     (let* ((_ (ffi-write-bytes bc-ptr (len bc) bc))
+                            (r (if (= (app-load app bc-ptr (len bc)) (p/AM-OK)) (run app patch measure) 6)))
+                       (app-destroy app) r))))))
+      (free bc-ptr)
+      (free measure)
+      (free patch)
+      (free mem)
+      rc))
+
+  ;; Copy the exact packet into memory outside the GC before giving it to the runtime.
+  (def step ((app i64) (patch i64) (measure i64) (ev str)) -> i64 !ffi
+    (let ((buf (calloc 1 (len ev))))
+      (if (ffi-ptr-null? buf) (p/AM-ERR-OOM)
+        (let* ((_ (ffi-write-bytes buf (len ev) ev)) (rc (app-step app buf (len ev) patch measure))) (free buf) rc))))
+
+  ;; Use the token from the last measure envelope, which is valid until this call.
+  (def provide ((app i64) (patch i64) (measure i64) (response str)) -> i64 !ffi
+    (let ((buf (calloc 1 (len response))))
+      (if (ffi-ptr-null? buf) (p/AM-ERR-OOM)
+        (let* ((_ (ffi-write-bytes buf (len response) response))
+               (rc (app-provide app (ffi-read-u64 measure (layout 5)) buf (len response) patch measure)))
+          (free buf) rc))))
+
+  ;; Copy published bytes before a subsequent call invalidates the envelope.
+  (def- envelope-bytes ((e i64) (ptr-offset i64) (len-offset i64)) -> str !ffi
+    (let ((ptr (ffi-read-ptr e ptr-offset)) (n (ffi-read-u32 e len-offset)))
+      (if (ffi-ptr-null? ptr) "" (ffi-read-str ptr n))))
+
+  ;; Copy the engine's pending patch without translating it.
+  (def patch-bytes ((e i64)) -> str !ffi (envelope-bytes e (layout 3) (layout 4)))
+
+  ;; Commit the patch described by the envelope.
+  (def commit ((app i64) (e i64)) -> i64 !ffi (app-commit app (ffi-read-u64 e (layout 2))))
+
+  ;; Use the shipped encoder for one record, including the exact text length from the tape.
+  (def event-packet ((epoch i64) (frame i64) (kind i64) (target int) (handler int)
+                     (arg0 int) (arg1 int) (arg2 int) (arg3 i64) (sample i64) (text str)) -> str !ffi
+    (let* ((n (len text)) (record-size (ev-layout 0)) (cap 1024)
+           (wire-off (+ record-size (* 8 (/ (+ n 7) 8)))) (work (calloc 1 (+ wire-off cap))))
+      (if (ffi-ptr-null? work) (error "cannot allocate native event workspace"))
+      (let ((source (ffi-ptr-add work record-size)) (wire (ffi-ptr-add work wire-off)))
+        (ffi-write-u8 work (ev-layout 1) kind)
+        (ffi-write-u16 work (ev-layout 2) n)
+        (ffi-write-i32 work (ev-layout 3) target)
+        (ffi-write-i32 work (ev-layout 4) handler)
+        (ffi-write-i64 work (ev-layout 5) arg0)
+        (ffi-write-i32 work (ev-layout 6) arg1)
+        (ffi-write-i32 work (ev-layout 7) arg2)
+        (ffi-write-i32 work (ev-layout 8) arg3)
+        (ffi-write-i32 work (ev-layout 9) sample)
+        (ffi-write-ptr work (ev-layout 10) source)
+        (ffi-write-bytes source n text)
+        (let* ((h (event-header wire cap 0 epoch frame 1))
+               (r (if (or (< h 0) (> h cap)) -1 (event-record (ffi-ptr-add wire h) (- cap h) work)))
+               (out (if (< r 0) "" (ffi-read-str wire (+ h r)))))
+          (free work)
+          (if (< r 0) (error "native event encoding failed") out)))))
+
+  ;; Read a signed little-endian field from a validated AMMQ row.
+  (def- wire-i32 ((q str) (off i64)) -> i64
+    (let ((word (bytes-u32-at q off))) (if (>= word 2147483648) (- word 4294967296) word)))
+
+  ;; Check every variable-length AMMQ row and copy its ID into the reply.
+  (def- reply-rows ((q str) (pos i64) (remaining i64) (size (fn (i64 i64 i64) (pair i64 i64))) (sb !strbuf)) -> (? str)
+    (cond
+      ((= remaining 0) (strbuf-to-str sb))
+      ((> (+ pos 20) (len q)) nil)
+      (t
+       (let* ((text (bytes-u16-at q (+ pos 18))) (next (+ pos 20 text)))
+         (if (> next (len q)) nil
+           (let* ((wh (size text (wire-i32 q (+ pos 12)) (wire-i32 q (+ pos 8))))
+                  ((a !strbuf) (strbuf-push-str! sb (sub q pos (+ pos 4))))
+                  ((b !strbuf) (strbuf-push-str! a (bytes-u32 (car wh))))
+                  ((c !strbuf) (strbuf-push-str! b (bytes-u32 (cdr wh)))))
+             (reply-rows q next (- remaining 1) size c)))))))
+
+  ;; Transfer the envelope's round, token and generation through the shipped AMMR header encoder.
+  (def- ammr-header ((me i64) (n i64)) -> str !ffi
+    (let* ((bytes (p/AM-AMMR-HDR-SIZE)) (buf (calloc 1 bytes)))
+      (if (ffi-ptr-null? buf) (error "cannot allocate native reply header"))
+      (let* ((h (reply-header buf bytes (ffi-read-u16 me (layout 8)) (ffi-read-u64 me (layout 5))
+                             (ffi-read-u32 me (layout 9)) n))
+             (out (if (= h bytes) (ffi-read-str buf h) "")))
+        (free buf)
+        (if (= h bytes) out (error "native reply header encoding failed")))))
+
+  ;; Build a reply for every complete request row without exceeding the original reply buffer.
+  (def measure-reply ((me i64) (size (fn (i64 i64 i64) (pair i64 i64)))) -> (? str) !ffi
+    (let ((q (envelope-bytes me (layout 6) (layout 7))))
+      (if (< (len q) (p/AM-AMMQ-HDR-SIZE)) nil
+        (let* ((n (bytes-u32-at q 20)) (bytes (+ (p/AM-AMMR-HDR-SIZE) (* 12 n))))
+          (if (> bytes 16384) nil
+            (reply-rows q (p/AM-AMMQ-HDR-SIZE) n size (strbuf-push-str! (strbuf-new bytes) (ammr-header me n)))))))))

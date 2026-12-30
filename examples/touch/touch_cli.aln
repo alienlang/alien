@@ -1296,130 +1296,7 @@
                        (print (cat "[PASS] bench " path ": 4/4 backends compiled"))
                        0)))))))))))))
 
-;; Wave 17C: Deterministic TSV gesture-tape replay driver (closes DevTools -> CI regression loop).
-(def- replay-harness-c () -> str
-  (cat "#include <errno.h>\n#include <limits.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <stdint.h>\n#include <string.h>\n"
-       "#include \"am_runtime.h\"\n#include \"am_aot_rt.h\"\n"
-       "static uint64_t fnv1a(const uint8_t *p, size_t n){\n"
-       "  uint64_t h=14695981039346656037ULL;\n"
-       "  for(size_t i=0;i<n;++i){h^=p[i];h*=1099511628211ULL;} return h;\n}\n"
-       "static void skip_ws(const char **pp){while(**pp==' '||**pp=='\\t')(*pp)++;}\n"
-       "static int at_eol(const char *p){return *p=='\\0'||*p=='\\n'||*p=='\\r';}\n"
-       "static int sep_or_eol(char c){return c==' '||c=='\\t'||c=='\\0'||c=='\\n'||c=='\\r';}\n"
-       "static int parse_u32(const char **pp,uint32_t *out){\n"
-       "  skip_ws(pp); const char *p=*pp; if(*p<'0'||*p>'9') return 0;\n"
-       "  errno=0; char *e=NULL; unsigned long long v=strtoull(p,&e,10);\n"
-       "  if(errno!=0||e==p||v>UINT32_MAX||!sep_or_eol(*e)) return 0;\n"
-       "  *out=(uint32_t)v; *pp=e; return 1;\n}\n"
-       "static int parse_i64(const char **pp,int64_t *out){\n"
-       "  skip_ws(pp); const char *p=*pp; const char *d=p; if(*d=='-'||*d=='+') d++;\n"
-       "  if(*d<'0'||*d>'9') return 0;\n"
-       "  errno=0; char *e=NULL; long long v=strtoll(p,&e,10);\n"
-       "  if(errno!=0||e==p||!sep_or_eol(*e)) return 0;\n"
-       "  *out=(int64_t)v; *pp=e; return 1;\n}\n"
-       "static int parse_i32(const char **pp,int32_t *out){\n"
-       "  int64_t v=0; if(!parse_i64(pp,&v)||v<INT32_MIN||v>INT32_MAX) return 0;\n"
-       "  *out=(int32_t)v; return 1;\n}\n"
-       "static int kind_id(const char *s){\n"
-       "  if(!strcmp(s,\"TAP\")) return AM_EV_TAP;\n"
-       "  if(!strcmp(s,\"SCROLL\")) return AM_EV_SCROLL;\n"
-       "  if(!strcmp(s,\"PINCH\")) return AM_EV_PINCH;\n"
-       "  if(!strcmp(s,\"PAN\")) return AM_EV_PAN;\n"
-       "  if(!strcmp(s,\"SWIPE\")) return AM_EV_SWIPE;\n"
-       "  if(!strcmp(s,\"DOUBLE_TAP\")) return AM_EV_DOUBLE_TAP;\n"
-       "  if(!strcmp(s,\"REFRESH\")) return AM_EV_REFRESH;\n"
-       "  if(!strcmp(s,\"TOGGLE\")) return AM_EV_TOGGLE;\n"
-       "  if(!strcmp(s,\"TEXT_CHANGE\")) return AM_EV_TEXT_CHANGE;\n"
-       "  if(!strcmp(s,\"NAV_POP\")) return AM_EV_NAV_POP;\n"
-       "  return -1;\n}\n"
-       "static int step_ev(AmApp *app,const AmEvRec *r,AmPatchEnvelope *pe,AmMeasureEnvelope *me){\n"
-       "  uint8_t eb[1024]; int hl=am_amev_write_header(eb,sizeof(eb),0,am_app_committed_view_epoch(app),am_app_committed_frame_seq(app),1);\n"
-       "  if(hl<0||(size_t)hl>sizeof(eb)) return -1;\n"
-       "  int rl=am_amev_write_record(eb+hl,sizeof(eb)-(size_t)hl,r);\n"
-       "  if(rl<0) return -1;\n"
-       "  int rc=am_app_step(app,eb,(size_t)(hl+rl),pe,me);\n"
-       "  while(rc==AM_STATUS_MEASURE_PENDING){\n"
-       "    uint8_t mb[16384]; const uint8_t *q=me->ammq_bytes;\n"
-       "    if(!q||me->ammq_len<24U) return -1;\n"
-       "    uint32_t n=(uint32_t)q[20]|((uint32_t)q[21]<<8)|((uint32_t)q[22]<<16)|((uint32_t)q[23]<<24);\n"
-       "    int ml=am_ammr_write_header(mb,sizeof(mb),me->round,me->pending_token,me->measure_env_gen,n);\n"
-       "    if(ml<0) return -1;\n"
-       "    uint32_t off=(uint32_t)ml; q+=24;\n"
-       "    for(uint32_t i=0;i<n;++i){\n"
-       "      if((size_t)(q-me->ammq_bytes)+20U>me->ammq_len||off+12U>sizeof(mb)) return -1;\n"
-       "      uint32_t id=(uint32_t)q[0]|((uint32_t)q[1]<<8)|((uint32_t)q[2]<<16)|((uint32_t)q[3]<<24);\n"
-       "      uint16_t sl=(uint16_t)q[18]|((uint16_t)q[19]<<8);\n"
-       "      if((size_t)(q-me->ammq_bytes)+20U+(size_t)sl>me->ammq_len) return -1;\n"
-       "      q+=20U+(size_t)sl;\n"
-       "      uint32_t w=(uint32_t)sl*112U+64U, h=288U;\n"
-       "      memcpy(mb+off,&id,4); off+=4; memcpy(mb+off,&w,4); off+=4; memcpy(mb+off,&h,4); off+=4;\n"
-       "    }\n"
-       "    rc=am_app_provide_measures(app,me->pending_token,mb,off,pe,me);\n"
-       "  }\n  return rc;\n}\n"
-       "int main(int argc,char **argv){\n"
-       "  if(argc<3) return 2;\n"
-       "  FILE *f=fopen(argv[1],\"rb\"); if(!f) return 3;\n"
-       "  fseek(f,0,SEEK_END); long bl=ftell(f); fseek(f,0,SEEK_SET);\n"
-       "  if(bl<=0||bl>(4<<20)){fclose(f);return 3;}\n"
-       "  uint8_t *bc=(uint8_t*)malloc((size_t)bl); if(!bc||fread(bc,1,(size_t)bl,f)!=(size_t)bl){fclose(f);free(bc);return 3;}\n"
-       "  fclose(f);\n"
-       "  AmSlabConfig cfg=AM_SLAB_FEED; size_t sz=am_app_required_bytes_for(&cfg);\n"
-       "  void *mem=calloc(1,sz+16); uintptr_t al=((uintptr_t)mem+15U)&~(uintptr_t)15U;\n"
-       "  AmApp *app=am_app_init_with_config_profile(AM_PROFILE_UI_V1,0xFFFFU,(void*)al,sz,&cfg);\n"
-       "  if(!app||am_app_load_bytecode(app,bc,(size_t)bl)!=AM_OK){free(bc);free(mem);return 4;}\n"
-       "  AmEvRec vp; memset(&vp,0,sizeof(vp)); vp.kind=AM_EV_VIEWPORT; vp.arg0=48; vp.arg1=390*16; vp.arg2=844*16; vp.aux_seq=1;\n"
-       "  AmPatchEnvelope pe; AmMeasureEnvelope me;\n"
-       "  int rc=step_ev(app,&vp,&pe,&me);\n"
-       "  if(rc!=AM_STATUS_PATCH_PENDING){fprintf(stderr,\"boot err %d\\n\",rc);free(bc);free(mem);return 5;}\n"
-       "  uint64_t sig=fnv1a(pe.patch_bytes,pe.patch_len); uint32_t plen=pe.patch_len;\n"
-       "  am_app_commit(app,pe.pending_token);\n"
-       "  FILE *tf=fopen(argv[2],\"r\"); if(!tf){free(bc);free(mem);return 6;}\n"
-       "  char line[512]; int turns=0, lineno=0;\n"
-       "  while(fgets(line,sizeof(line),tf)){\n"
-       "    lineno++;\n"
-       "    if(!strchr(line,'\\n')&&!feof(tf)){fprintf(stderr,\"line %d too long\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
-       "    const char *p=line; skip_ws(&p);\n"
-       "    if(*p=='#'||at_eol(p)) continue;\n"
-       "    char ks[32]={0}, tx[512]={0}; size_t kl=0;\n"
-       "    while(!sep_or_eol(*p)&&kl+1<sizeof(ks)) ks[kl++]=*p++;\n"
-       "    if(kl==0||!sep_or_eol(*p)){fprintf(stderr,\"malformed kind at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
-       "    uint32_t tid=1,hid=0; int64_t a0=0; int32_t a1=0,a2=0; int has_tx=0;\n"
-       "    if(!parse_u32(&p,&tid)||!parse_u32(&p,&hid)){fprintf(stderr,\"malformed tape line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
-       "    skip_ws(&p);\n"
-       "    if(!at_eol(p)){\n"
-       "      if(!parse_i64(&p,&a0)){fprintf(stderr,\"malformed a0 at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
-       "      skip_ws(&p);\n"
-       "      if(!at_eol(p)){\n"
-       "        if(!parse_i32(&p,&a1)){fprintf(stderr,\"malformed a1 at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
-       "        skip_ws(&p);\n"
-       "        if(!at_eol(p)){\n"
-       "          if(!parse_i32(&p,&a2)){fprintf(stderr,\"malformed a2 at line %d\\n\",lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
-       "          skip_ws(&p);\n"
-       "          if(!at_eol(p)){size_t tl=0; while(!at_eol(p)&&tl+1<sizeof(tx)) tx[tl++]=*p++; has_tx=tl>0;}\n"
-       "        }\n"
-       "      }\n"
-       "    }\n"
-       "    int k=kind_id(ks); if(k<0){fprintf(stderr,\"bad kind %s at line %d\\n\",ks,lineno);fclose(tf);free(bc);free(mem);return 7;}\n"
-       "    AmEvRec ev; memset(&ev,0,sizeof(ev)); ev.kind=(uint8_t)k; ev.target_node_id=tid; ev.handler_id=hid;\n"
-       "    ev.arg0=a0; ev.arg1=a1; ev.arg2=a2; ev.arg3_u=am_app_committed_view_epoch(app); ev.arg3=(int32_t)ev.arg3_u;\n"
-       "    if(has_tx){ev.str=(const uint8_t*)tx; ev.str_len=(uint16_t)strlen(tx);}\n"
-       "    rc=step_ev(app,&ev,&pe,&me);\n"
-       "    if(rc<0){fprintf(stderr,\"turn %d err %d\\n\",turns,rc);fclose(tf);free(bc);free(mem);return 8;}\n"
-       "    if(rc==AM_STATUS_PATCH_PENDING){sig=fnv1a(pe.patch_bytes,pe.patch_len);plen=pe.patch_len;am_app_commit(app,pe.pending_token);}\n"
-       "    turns++;\n  }\n"
-       "  if(ferror(tf)){fprintf(stderr,\"tape read error\\n\");fclose(tf);free(bc);free(mem);return 6;}\n"
-       "  fclose(tf);\n"
-       "  char hex[32]; snprintf(hex,sizeof(hex),\"%016llx\",(unsigned long long)sig);\n"
-       "  if(argc>=4&&argv[3][0]&&strcmp(hex,argv[3])!=0){\n"
-       "    fprintf(stderr,\"[FAIL] replay digest mismatch: got=%s want=%s\\n\",hex,argv[3]);\n"
-       "    free(bc);free(mem);return 9;\n  }\n"
-       "  printf(\"[PASS] replay %d turn(s), final_patch=%u B, sig=%s\\n\",turns,plen,hex);\n"
-       "  free(bc);free(mem);return 0;\n}\n"))
-
-;; Return the C core sources compiled into the AlienTouch replay runner.
-(def- replay-core-srcs () -> (list str)
-  (core))
-
+;; Build a native Alien tape runner and link it to the shipped engine.
 (def- replay-run ((app-path str) (tape-path str) (expect str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (cond
     ((not (sh/file-p app-path)) (fail (cat "replay: app not found: " app-path)))
@@ -1432,12 +1309,8 @@
          ((null ambc) 1)
          (t
           (let* ((bc-file (cat dir "/replay.ambc"))
-                 (c-file (cat dir "/replay_main.c"))
+                 (driver (cat dir "/replay_main.o")) (envelopes (cat dir "/replay_layout.o"))
                  (bin-file (cat dir "/replay_bin"))
-                 (core-o (cat dir "/am_core_leaf_s.o"))
-                 (aot-o (cat dir "/am_core_aot_leaf_s.o"))
-                 (anim-o (cat dir "/am_anim_abi.o"))
-                 (layout-o (cat dir "/am_layout_leaf_s.o"))
                  (vm-o (cat dir "/am_vm_leaf_s.o"))
                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
                  (host-os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
@@ -1447,14 +1320,18 @@
                          ((or (equal host-m "aarch64") (equal host-m "arm64")) "aarch64-linux")
                          (t "x86-64-linux"))))
             (write-file bc-file ambc)
-            (write-file c-file (replay-harness-c))
             (cond
               ((not (pack-leaves alien dir ".o" (list "--target" htgt) ""
                                  (append (pack-common-leaves)
                                          (list (vec "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s" nil)))))
                (fail "replay: runtime leaf build failed"))
-              ((not (run (append (list cc "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" c-file)
-                                 (replay-core-srcs)
+              ((not (stages (list (list alien "--target" htgt "-O2" "--lib-dir" "lib" "--lib-dir" "examples/touch/replay_mods"
+                                        "--caps" "io,ffi,fs-ro" "--file" "examples/touch/replay_driver.aln" "--out-obj" driver)
+                                  (layout-build/with-layouts "." (list alien "--alien-s" "--allow-extern-c" "--target" htgt "-O2"
+                                    "--file" "examples/touch/replay_mods/native_turn_layout.als" "--out-obj" envelopes)))))
+               (fail "replay: Alien driver build failed"))
+              ((not (run (append (list cc "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" driver envelopes)
+                                 (core)
                                  (pack-leaf-paths dir ".o" (pack-common-leaves))
                                  (list vm-o "-o" bin-file))))
                (fail "replay: harness build failed"))
