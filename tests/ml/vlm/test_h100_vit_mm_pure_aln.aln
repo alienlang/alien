@@ -7,9 +7,11 @@
 ;;;   - bench/ml/multimodal/cuda_h100_vit_bwd_ptx.aln
 ;;;   - bench/ml/multimodal/cuda_h100_vit_f32_attn_ptx.aln
 ;;;   - bench/ml/multimodal/cuda_h100_mm_wgmma_ptx.aln (sm_90a)
+;;;   - bench/ml/multimodal/cuda_a100_mm_sm80_ptx.aln (sm_80)
 ;;; Features:
-;;;   - Uninitialized output allocations (cg-alloc!) so compute-sanitizer initcheck catches unwritten bytes.
-;;;   - Non-multiple tail shapes: M=1, 17, 197, 257, 513; N=132, 264, 1028; S=133, 196.
+;;;   - Uninitialized output allocations (cg-alloc!) on dense outputs so compute-sanitizer initcheck catches unwritten bytes
+;;;     (strided Flux slice outputs pre-fill out-of-slice sentinel values so both written columns and untouched stride gaps are checked).
+;;;   - Non-multiple tail, single-tile, and exact-multiple shapes: M=1, 17, 197, 257, 513; N=132, 264, 1028; S=47, 128, 133, 196.
 ;;;   - Host readback numerical accuracy assertions: IEEE c-tanhf-ieee GELU (< 1e-6 vs FP64) and nonuniform
 ;;;     analytical Q/K/V/dO checks validating O, Delta, dQ, dK, and dV separately on FP32 FA2 and BF16 WGMMA FA3.
 ;;;   - Fail-closed SET_TF32 0, active_handles==0 leak verification, and rt-stop exit code 0 enforcement.
@@ -20,10 +22,12 @@
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
+(import ml.llama3_serve :as l3)
 (import cuda_h100_vit_ptx :as vptx)
 (import cuda_h100_vit_bwd_ptx :as vbptx)
 (import cuda_h100_vit_f32_attn_ptx :as faptx)
 (import cuda_h100_mm_wgmma_ptx :as mmptx)
+(import cuda_a100_mm_sm80_ptx :as mm80)
 
 ;; Unwraps (ok . v) or aborts with context.
 (def- must ((r (pair sym any)) (ctx str)) -> any !io
@@ -421,6 +425,106 @@
     (must (rt/rt-epoch-pop sess nil) "ep-90-pop")
     (print "[CERT] sm90_wgmma (5 WGMMA FA3 kernels, nonuniform O/dQ/dK/dV + S=133/196): PASS")))
 
+;; Deterministic nonuniform f32-vec fill helper for differential sm_80 Multimodal parity tests.
+(def- fill-mm-seq! ((fv !f32-vec) (n i64) (seed i64) (i i64)) -> !f32-vec
+  (if (fx>= i n) fv
+    (let ((x (fxmod (fx+ (fx* i 73) seed) 97)))
+      (fill-mm-seq! (f32-vec-set fv i (f64* (f64- (f64 x) 48.0) 0.02)) n seed (fx+ i 1)))))
+
+;; Deterministic nonuniform f32-vec fill for Qwen BHSD [H, S, 80] with explicit padding in cols [72..79].
+(def- fill-mm-pad80! ((fv !f32-vec) (n i64) (seed i64) (pad f64) (i i64)) -> !f32-vec
+  (if (fx>= i n) fv
+    (let* ((c (fxmod i 80))
+           (x (fxmod (fx+ (fx* i 73) seed) 97))
+           (val (if (fx>= c 72) pad (f64* (f64- (f64 x) 48.0) 0.02))))
+      (fill-mm-pad80! (f32-vec-set fv i val) n seed pad (fx+ i 1)))))
+
+;; Returns true only when x is finite (not NaN and not +/-Inf).
+(def- finite-f64? ((x f64)) -> bool
+  (and (f64= x x) (f64< x 1.0e300) (f64> x -1.0e300)))
+
+;; Computes max_abs difference between two f32-vecs over [0..n), failing closed (1e30) on any NaN or Inf on either side.
+(def- vec-max-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((xa (f32-vec-ref a i)) (xb (f32-vec-ref b i)))
+      (if (or (not (finite-f64? xa)) (not (finite-f64? xb)))
+        1.0e30
+        (let* ((df (f64- xa xb))
+               (d (if (f64< df 0.0) (f64- 0.0 df) df)))
+          (vec-max-diff a b (fx+ i 1) n (if (f64> d acc) d acc)))))))
+
+;; Runs one nonuniform differential parity check for Flux D=128 sm_80 MMA FA2 vs FX_ATTN_QKV.
+;; Uses uninitialized output when ldo == hf*128 (initcheck coverage) and sentinel-filled 1.25 when strided (out-of-slice preservation).
+(def- check-sm80-flux-case! ((sess rt/RtSession) (ks (map str any)) (sf i64) (hf i64) (lq i64) (lo i64)
+                             (seed i64) (tag str)) -> bool (!io !fs !net !try)
+  (let* ((strided (not (fx= lo (fx* hf 128))))
+         (fqkv (must (rt/rt-upload-bf16 sess (fill-mm-seq! (f32-vec-make (fx* sf lq) 0.0) (fx* sf lq) seed 0)) (cat "u-fx:" tag)))
+         (fout-ref (if strided (fill! sess 'bf16 (fx* sf lo) 1.25) (uninit! sess "bf16" (fx* sf lo))))
+         (fout-new (if strided (fill! sess 'bf16 (fx* sf lo) 1.25) (uninit! sess "bf16" (fx* sf lo)))))
+    (l3/l3-call! sess (cat "FX_ATTN_QKV " (str fqkv) " " (str lq) " " (str fout-ref) " " (str lo)
+                           " " (str hf) " " (str sf) " 0.08838834764831845"))
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_mm_a100_flux_attn_qkv_bf16") (list (cdiv sf 128) hf) '(256) 65536 nil
+            (list (list "r" "bf16" fqkv) (list "w" "bf16" fout-new)
+                  (list "s" "i32" lq) (list "s" "i32" lo) (list "s" "i32" hf) (list "s" "i32" sf))) tag)
+    (must (rt/rt-sync sess) (cat "sync:" tag))
+    (let* ((fr (must (rt/rt-download-bf16 sess fout-ref) (cat "dl-ref:" tag)))
+           (fn (must (rt/rt-download-bf16 sess fout-new) (cat "dl-new:" tag)))
+           (ferr (vec-max-diff fr fn 0 (fx* sf lo) 0.0)))
+      (if (f64> ferr 0.005) (error (cat "CERT_FAIL [" tag "]: max_abs=" (f64->str ferr))) t))))
+
+;; Runs one nonuniform differential parity + dirty-padding invariance check for Qwen D=72/80 sm_80 MMA FA2 vs VLM_FLASH_FWD_D80.
+(def- check-sm80-qwen-case! ((sess rt/RtSession) (ks (map str any)) (sq i64) (hq i64)
+                             (s1 i64) (s2 i64) (s3 i64) (tag str)) -> bool (!io !fs !net !try)
+  (let* ((qn (fx* hq (fx* sq 80))) (qon (fx* sq (fx* hq 72)))
+         (qq (must (rt/rt-upload-bf16 sess (fill-mm-pad80! (f32-vec-make qn 0.0) qn s1 0.0 0)) (cat "u-qq:" tag)))
+         (qk (must (rt/rt-upload-bf16 sess (fill-mm-pad80! (f32-vec-make qn 0.0) qn s2 0.0 0)) (cat "u-qk:" tag)))
+         (qv (must (rt/rt-upload-bf16 sess (fill-mm-pad80! (f32-vec-make qn 0.0) qn s3 0.0 0)) (cat "u-qv:" tag)))
+         (qqd (must (rt/rt-upload-bf16 sess (fill-mm-pad80! (f32-vec-make qn 0.0) qn s1 999.0 0)) (cat "u-qqd:" tag)))
+         (qkd (must (rt/rt-upload-bf16 sess (fill-mm-pad80! (f32-vec-make qn 0.0) qn s2 -999.0 0)) (cat "u-qkd:" tag)))
+         (qvd (must (rt/rt-upload-bf16 sess (fill-mm-pad80! (f32-vec-make qn 0.0) qn s3 777.0 0)) (cat "u-qvd:" tag)))
+         (qo-ref (uninit! sess "bf16" qon))
+         (qo-new (uninit! sess "bf16" qon))
+         (qo-dir (uninit! sess "bf16" qon))
+         (qlse (uninit! sess "f32" (fx* hq sq))))
+    (l3/l3-call! sess (cat "VLM_FLASH_FWD_D80 " (str qq) " " (str qk) " " (str qv) " " (str qo-ref) " " (str qlse)
+                           " 0 1 " (str hq) " " (str hq) " " (str sq) " " (str sq) " 0.11785113019775793 0 tok72"))
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_mm_a100_qwen_vit_attn_bf16") (list (cdiv sq 64) hq) '(128) 40960 nil
+            (list (list "r" "bf16" qq) (list "r" "bf16" qk) (list "r" "bf16" qv) (list "w" "bf16" qo-new)
+                  (list "s" "i32" hq) (list "s" "i32" sq))) tag)
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_mm_a100_qwen_vit_attn_bf16") (list (cdiv sq 64) hq) '(128) 40960 nil
+            (list (list "r" "bf16" qqd) (list "r" "bf16" qkd) (list "r" "bf16" qvd) (list "w" "bf16" qo-dir)
+                  (list "s" "i32" hq) (list "s" "i32" sq))) (cat tag "_dirty"))
+    (must (rt/rt-sync sess) (cat "sync:" tag))
+    (let* ((qr (must (rt/rt-download-bf16 sess qo-ref) (cat "dl-qref:" tag)))
+           (qn-v (must (rt/rt-download-bf16 sess qo-new) (cat "dl-qnew:" tag)))
+           (qd-v (must (rt/rt-download-bf16 sess qo-dir) (cat "dl-qdir:" tag)))
+           (qerr (vec-max-diff qr qn-v 0 qon 0.0))
+           (qdir (vec-max-diff qn-v qd-v 0 qon 0.0)))
+      (if (f64> qerr 0.005) (error (cat "CERT_FAIL [" tag "_diff]: max_abs=" (f64->str qerr))) t)
+      (if (f64> qdir 0.0) (error (cat "CERT_FAIL [" tag "_dirty]: max_abs=" (f64->str qdir))) t))))
+
+;; Exercises Ampere sm_80 Pure-Alien Multimodal MMA FA2 kernels (Flux D=128 + Qwen D=72/80) across all 4 loop-exit regimes:
+;;   S=47 (single-tile initial-staging-only), S=128 (exact 64-multiple no-tail), S=133 (strided multi-tile + tail),
+;;   and S=196 (nonuniform multi-tile + tail), with fail-closed NaN/Inf-rejecting diff parity and exact 0.0 dirty-pad invariance.
+(def- run-sm80-mm-tests! ((sess rt/RtSession) (ks (map str any))) -> any (!io !fs !net !try)
+  (must (rt/rt-epoch-push sess) "ep-80-push")
+  (l3/l3-call! sess "FX_PREPARE")
+  (l3/l3-call! sess "VLM_PREPARE")
+  ;; 1. Single-tile initial-staging-only exit (S=47 <= 64)
+  (check-sm80-flux-case! sess ks 47 4 1536 512 11 "mm_flux_sm80_s47")
+  (check-sm80-qwen-case! sess ks 47 4 19 37 61 "mm_qwen_sm80_s47")
+  ;; 2. Exact multiple of 64 (S=128: skips tail tile, next-K load, and end-of-loop barrier / no-next-tile wait path)
+  (check-sm80-flux-case! sess ks 128 4 1536 512 23 "mm_flux_sm80_s128")
+  (check-sm80-qwen-case! sess ks 128 4 29 43 71 "mm_qwen_sm80_s128")
+  ;; 3. Strided multi-tile + masked tail (S=133, ldqkv=1600, ldo=640 with sentinel=1.25)
+  (check-sm80-flux-case! sess ks 133 4 1600 640 17 "mm_flux_sm80_s133_strided")
+  (check-sm80-qwen-case! sess ks 133 4 31 53 79 "mm_qwen_sm80_s133")
+  ;; 4. Dense nonuniform multi-tile + masked tail (S=196, catches row/head/col permutations + dirty-pad)
+  (check-sm80-flux-case! sess ks 196 4 1536 512 41 "mm_flux_sm80_s196")
+  (check-sm80-qwen-case! sess ks 196 4 47 67 89 "mm_qwen_sm80_s196")
+  (must (rt/rt-epoch-pop sess nil) "ep-80-pop")
+  (print "[CERT] sm80_mm_fa2 (2 MMA FA2 kernels, nonuniform diff parity + dirty-pad=0.0 across S=47/128/133/196): PASS"))
+
 ;; Stops daemon and fails closed on transport error or non-zero daemon exit code.
 (def- stop-checked! ((sess rt/RtSession) (ctx str)) -> bool (!io !net !exec !try)
   (let ((code (must (rt/rt-stop sess) ctx)))
@@ -504,11 +608,39 @@
                  (rt/rt-kernel-launch-smem sess k '(3 4) '(256) 98304 nil
                    (list (list "r" "bf16" qkv) (list "w" "bf16" o)
                          (list "s" "i32" 1536) (list "s" "i32" 512) (list "s" "i32" 4) (list "s" "i32" 133)))))
-              (t
+              ((fx= case-id 7)
                ;; Oversized grid (3, 4) for Qwen S=133 (exact grid (2, 4)) with full SMEM: proves exact-grid PTX trap fires.
                (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_mm_h100_qwen_vit_attn_wgmma_bf16" ptx 256 98304) "ld"))
                       (q (fill! sess 'bf16 (fx* 4 (fx* 133 80)) 0.1)) (o (uninit! sess "bf16" (fx* 133 (fx* 4 72)))))
                  (rt/rt-kernel-launch-smem sess k '(3 4) '(256) 98304 nil
+                   (list (list "r" "bf16" q) (list "r" "bf16" q) (list "r" "bf16" q) (list "w" "bf16" o)
+                         (list "s" "i32" 4) (list "s" "i32" 133)))))
+              ((fx= case-id 8)
+               ;; Undersized SMEM (65535 < 65536) for sm_80 Flux D=128 FA2: proves exact dynamic-SMEM PTX trap fires.
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_mm_a100_flux_attn_qkv_bf16" ptx 256 65536) "ld"))
+                      (qkv (fill! sess 'bf16 (fx* 133 1536) 0.1)) (o (uninit! sess "bf16" (fx* 133 512))))
+                 (rt/rt-kernel-launch-smem sess k '(2 4) '(256) 65535 nil
+                   (list (list "r" "bf16" qkv) (list "w" "bf16" o)
+                         (list "s" "i32" 1536) (list "s" "i32" 512) (list "s" "i32" 4) (list "s" "i32" 133)))))
+              ((fx= case-id 9)
+               ;; Oversized grid (3, 4) for sm_80 Flux S=133 (exact grid (2, 4)) with full SMEM: proves exact-grid PTX trap fires.
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_mm_a100_flux_attn_qkv_bf16" ptx 256 65536) "ld"))
+                      (qkv (fill! sess 'bf16 (fx* 133 1536) 0.1)) (o (uninit! sess "bf16" (fx* 133 512))))
+                 (rt/rt-kernel-launch-smem sess k '(3 4) '(256) 65536 nil
+                   (list (list "r" "bf16" qkv) (list "w" "bf16" o)
+                         (list "s" "i32" 1536) (list "s" "i32" 512) (list "s" "i32" 4) (list "s" "i32" 133)))))
+              ((fx= case-id 10)
+               ;; Undersized SMEM (40959 < 40960) for sm_80 Qwen D=72 FA2: proves exact dynamic-SMEM PTX trap fires.
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_mm_a100_qwen_vit_attn_bf16" ptx 128 40960) "ld"))
+                      (q (fill! sess 'bf16 (fx* 4 (fx* 133 80)) 0.1)) (o (uninit! sess "bf16" (fx* 133 (fx* 4 72)))))
+                 (rt/rt-kernel-launch-smem sess k '(3 4) '(128) 40959 nil
+                   (list (list "r" "bf16" q) (list "r" "bf16" q) (list "r" "bf16" q) (list "w" "bf16" o)
+                         (list "s" "i32" 4) (list "s" "i32" 133)))))
+              (t
+               ;; Oversized grid (4, 4) for sm_80 Qwen S=133 (exact grid (3, 4)) with full SMEM: proves exact-grid PTX trap fires.
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_mm_a100_qwen_vit_attn_bf16" ptx 128 40960) "ld"))
+                      (q (fill! sess 'bf16 (fx* 4 (fx* 133 80)) 0.1)) (o (uninit! sess "bf16" (fx* 133 (fx* 4 72)))))
+                 (rt/rt-kernel-launch-smem sess k '(4 4) '(128) 40960 nil
                    (list (list "r" "bf16" q) (list "r" "bf16" q) (list "r" "bf16" q) (list "w" "bf16" o)
                          (list "s" "i32" 4) (list "s" "i32" 133)))))))
          (sync-r (if (eq (car r) 'ok) (rt/rt-sync sess) r))
@@ -521,8 +653,8 @@
        (error (cat "TRAP_CHECK_FAIL [" label "]: failed without exact CUDA error 719 trap (got: " err-s ")")))
       (t (progn (print (cat "[TRAP-PASS] " label " trapped on device (" err-s ")")) t)))))
 
-;; Runs targeted fail-closed guard checks (--trap-check): 6 probes on A100, 8 probes on H100.
-(def- run-trap-checks! ((rt-path str) (is90 bool)) -> bool (!io !fs !net !exec !try)
+;; Runs targeted fail-closed guard checks (--trap-check): 10 probes on A100 sm_80, 8 probes on H100 sm_90a.
+(def- run-trap-checks! ((rt-path str) (is90 bool) (is80 bool)) -> bool (!io !fs !net !exec !try)
   (let* ((ptx-arch (if is90 'sm_90a 'sm_80))
          (c-ptx (str (must (vptx/vit-h100-emit-core-ptx ptx-arch) "trap-emit-core")))
          (fa-ptx (str (must (faptx/vit-h100-emit-f32-attn-ptx ptx-arch) "trap-emit-fa"))))
@@ -532,12 +664,19 @@
     (run-trap-case! rt-path "attn_bwd_5mm_f32_undersized_smem" 3 fa-ptx)
     (run-trap-case! rt-path "ln_fff_oversized_grid_y" 4 c-ptx)
     (run-trap-case! rt-path "dgelu_bgrad_f32_unaligned_n_130" 5 c-ptx)
-    (if is90
-      (let ((m-ptx (str (must (mmptx/mm-h100-emit-sm90-ptx) "trap-emit-mm"))))
-        (run-trap-case! rt-path "mm_flux_wgmma_oversized_grid_x" 6 m-ptx)
-        (run-trap-case! rt-path "mm_qwen_wgmma_oversized_grid_x" 7 m-ptx))
-      nil)
-    (print (cat "[CERT] trap_check (" (if is90 "8/8" "6/6") " targeted fail-closed device traps): PASS"))
+    (cond
+      (is90
+       (let ((m-ptx (str (must (mmptx/mm-h100-emit-sm90-ptx) "trap-emit-mm"))))
+         (run-trap-case! rt-path "mm_flux_wgmma_oversized_grid_x" 6 m-ptx)
+         (run-trap-case! rt-path "mm_qwen_wgmma_oversized_grid_x" 7 m-ptx)))
+      (is80
+       (let ((m-ptx (str (must (mm80/mm-a100-emit-sm80-ptx) "trap-emit-mm80"))))
+         (run-trap-case! rt-path "mm_flux_sm80_undersized_smem" 8 m-ptx)
+         (run-trap-case! rt-path "mm_flux_sm80_oversized_grid_x" 9 m-ptx)
+         (run-trap-case! rt-path "mm_qwen_sm80_undersized_smem" 10 m-ptx)
+         (run-trap-case! rt-path "mm_qwen_sm80_oversized_grid_x" 11 m-ptx)))
+      (t nil))
+    (print (cat "[CERT] trap_check (" (cond (is90 "8/8") (is80 "10/10") (t "6/6")) " targeted fail-closed device traps): PASS"))
     t))
 
 ;; Entry point.
@@ -548,6 +687,7 @@
          (_tf32 (must (rt/rt-set-tf32 sess nil) "disable-tf32"))
          (arch (rt/rt-session-arch sess))
          (is90 (eq arch 'sm_90))
+         (is80 (eq arch 'sm_80))
          (ptx-arch (if is90 'sm_90a 'sm_80))
          (c-ptx (str (must (vptx/vit-h100-emit-core-ptx ptx-arch) "emit-core")))
          (bc-ptx (str (must (vbptx/vit-h100-emit-bwd-core-ptx ptx-arch) "emit-bwd-core")))
@@ -572,27 +712,33 @@
          (k17 (load-k! sess k16 "k_vit_h100_attn_delta_f32" fa-ptx 128 0))
          (k18 (load-k! sess k17 "k_vit_h100_attn_bwd_5mm_f32" fa-ptx 128 (if is90 104960 70144)))
          (k19 (load-k! sess k18 "k_vit_h100_attn_reduce_dq_f32" fa-ptx 192 0))
-         (ks (if is90
-               (let* ((f-ptx (str (must (vptx/vit-h100-emit-sm90-ptx) "emit-sm90-fwd")))
-                      (b-ptx (str (must (vbptx/vit-h100-emit-bwd-sm90-ptx) "emit-sm90-bwd")))
-                      (m-ptx (str (must (mmptx/mm-h100-emit-sm90-ptx) "emit-mm-sm90")))
-                      (s1 (load-k! sess k19 "k_vit_h100_attn_fwd_wgmma_bf16" f-ptx 128 40960))
-                      (s2 (load-k! sess s1 "k_vit_h100_attn_bwd_dq_wgmma_bf16" b-ptx 128 49152))
-                      (s3 (load-k! sess s2 "k_vit_h100_attn_bwd_dkv_wgmma_bf16" b-ptx 128 65536))
-                      (s4 (load-k! sess s3 "k_mm_h100_flux_attn_qkv_wgmma_bf16" m-ptx 256 98304)))
-                 (load-k! sess s4 "k_mm_h100_qwen_vit_attn_wgmma_bf16" m-ptx 256 98304))
-               k19)))
-    (print (cat "[CERT] arch=" (str arch) " kernels_loaded=" (str (if is90 25 20))))
+         (ks (cond
+               (is90
+                (let* ((f-ptx (str (must (vptx/vit-h100-emit-sm90-ptx) "emit-sm90-fwd")))
+                       (b-ptx (str (must (vbptx/vit-h100-emit-bwd-sm90-ptx) "emit-sm90-bwd")))
+                       (m-ptx (str (must (mmptx/mm-h100-emit-sm90-ptx) "emit-mm-sm90")))
+                       (s1 (load-k! sess k19 "k_vit_h100_attn_fwd_wgmma_bf16" f-ptx 128 40960))
+                       (s2 (load-k! sess s1 "k_vit_h100_attn_bwd_dq_wgmma_bf16" b-ptx 128 49152))
+                       (s3 (load-k! sess s2 "k_vit_h100_attn_bwd_dkv_wgmma_bf16" b-ptx 128 65536))
+                       (s4 (load-k! sess s3 "k_mm_h100_flux_attn_qkv_wgmma_bf16" m-ptx 256 98304)))
+                  (load-k! sess s4 "k_mm_h100_qwen_vit_attn_wgmma_bf16" m-ptx 256 98304)))
+               (is80
+                (let* ((m-ptx (str (must (mm80/mm-a100-emit-sm80-ptx) "emit-mm-sm80")))
+                       (s1 (load-k! sess k19 "k_mm_a100_flux_attn_qkv_bf16" m-ptx 256 65536)))
+                  (load-k! sess s1 "k_mm_a100_qwen_vit_attn_bf16" m-ptx 128 40960)))
+               (t k19))))
+    (print (cat "[CERT] arch=" (str arch) " kernels_loaded=" (str (cond (is90 25) (is80 22) (t 20)))))
     (run-vit-core-tests! sess ks)
     (run-vit-bwd-core-tests! sess ks)
     (run-vit-f32-attn-tests! sess ks)
     (if is90 (run-sm90-wgmma-tests! sess ks) nil)
+    (if is80 (run-sm80-mm-tests! sess ks) nil)
     (let ((ah (read-active-handles! sess)))
       (print (cat "[CERT] ALL_PASSED tf32_enabled=false active_handles=" (str ah)))
       (stop-checked! sess "stop")
       (if (not (fx= ah 0)) 1
         (progn
-          (if trap-p (run-trap-checks! rt-path is90) nil)
+          (if trap-p (run-trap-checks! rt-path is90 is80) nil)
           0)))))
 
 ;; Exposes main for alien-run script execution.

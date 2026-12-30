@@ -6,7 +6,10 @@
 ;;; cuda_h100_mm_wgmma_ptx.aln inside captured CUDA Graphs:
 ;;;   - k_mm_h100_flux_attn_qkv_wgmma_bf16 (256T / 2 WG, 96 KiB SWIZZLE_128B, D=128 packed-QKV -> strided CAT)
 ;;;   - k_mm_h100_qwen_vit_attn_wgmma_bf16 (256T / 2 WG, 96 KiB SWIZZLE_128B, D=72/80 BHSD -> tok72)
-;;; On Ampere A100 (sm_80), falls back cleanly to FX_ATTN_QKV / VLM_FLASH_FWD_D80 (zero regression).
+;;; On Ampere A100 (sm_80), dispatches Pure-Alien (.aln -> PTX) MMA FA2 kernels from
+;;; cuda_a100_mm_sm80_ptx.aln inside captured CUDA Graphs:
+;;;   - k_mm_a100_flux_attn_qkv_bf16 (256T / 8 warps, 64 KiB XOR-swizzled, 2 CTAs/SM, D=128 packed-QKV -> strided CAT)
+;;;   - k_mm_a100_qwen_vit_attn_bf16 (128T / 4 warps, 40 KiB XOR-swizzled double-buffered, 4 CTAs/SM, D=72/80 BHSD -> tok72)
 ;;; Supports --parity-out DIR to save exact Flux & Qwen3-VL ViT outputs for numerical parity verification.
 
 (import str :as s)
@@ -19,6 +22,7 @@
 (import ml.llama3_serve :as l3)
 (import ml.qwen3_vl_serve :as vlm)
 (import cuda_h100_mm_wgmma_ptx :as mmptx)
+(import cuda_a100_mm_sm80_ptx :as mm80)
 
 ;; Unwraps (ok . v) or aborts with context.
 (def- must ((ctx str) (r (pair sym any))) -> any !io
@@ -130,17 +134,30 @@
           ((and (stringp e2) (fx> (len e2) 0)) e2)
           (t (must "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
 
-;; Loads Pure-Alien Hopper sm_90a WGMMA FA3 kernels when arch is sm_90.
-(def- load-mm-kernels! ((sess rt/RtSession)) -> (map str any) (!io !fs !net !try)
-  (let* ((arch (rt/rt-session-arch sess))
-         (is90 (eq arch 'sm_90))
-         (m0 (put (map) "is90" is90)))
-    (if is90
-      (let* ((ptx (str (must "emit-mm-sm90" (mmptx/mm-h100-emit-sm90-ptx))))
-             (kf (must "load-flux-wgmma" (rt/rt-kernel-load-ptx-smem sess "k_mm_h100_flux_attn_qkv_wgmma_bf16" ptx 256 98304)))
-             (kq (must "load-qwen-wgmma" (rt/rt-kernel-load-ptx-smem sess "k_mm_h100_qwen_vit_attn_wgmma_bf16" ptx 256 98304))))
-        (put (put m0 "flux_attn" kf) "qwen_attn" kq))
-      m0)))
+;; Returns true when the raw daemon sm_arch string denotes an Ampere/Ada SM 8x GPU (never pre-Ampere or unknown).
+(def- sm8x-arch-str? ((sm str)) -> bool
+  (or (equal sm "sm_80") (equal sm "sm_86") (equal sm "sm_87") (equal sm "sm_89")))
+
+;; Loads Pure-Alien Hopper sm_90a WGMMA FA3 or Ampere sm_80 MMA FA2 kernels only when Flux or Qwen is requested
+;; and the live GPU sm_arch matches sm_90+ or sm_8x (pre-Ampere / unknown GPUs fall back cleanly to runtime verbs).
+(def- load-mm-kernels! ((sess rt/RtSession) (need-mm bool)) -> (map str any) (!io !fs !net !try)
+  (let* ((info (must "info" (rt/rt-info sess)))
+         (sm-str (map-get-or info "sm_arch" ""))
+         (is90 (and need-mm (eq (rt/rt-session-arch sess) 'sm_90)))
+         (is80 (and need-mm (not is90) (sm8x-arch-str? sm-str)))
+         (m0 (put (put (put (map) "is90" is90) "is80" is80) "sm_arch" sm-str)))
+    (cond
+      (is90
+       (let* ((ptx (str (must "emit-mm-sm90" (mmptx/mm-h100-emit-sm90-ptx))))
+              (kf (must "load-flux-wgmma" (rt/rt-kernel-load-ptx-smem sess "k_mm_h100_flux_attn_qkv_wgmma_bf16" ptx 256 98304)))
+              (kq (must "load-qwen-wgmma" (rt/rt-kernel-load-ptx-smem sess "k_mm_h100_qwen_vit_attn_wgmma_bf16" ptx 256 98304))))
+         (put (put m0 "flux_attn" kf) "qwen_attn" kq)))
+      (is80
+       (let* ((ptx (str (must "emit-mm-sm80" (mm80/mm-a100-emit-sm80-ptx))))
+              (kf (must "load-flux-sm80" (rt/rt-kernel-load-ptx-smem sess "k_mm_a100_flux_attn_qkv_bf16" ptx 256 65536)))
+              (kq (must "load-qwen-sm80" (rt/rt-kernel-load-ptx-smem sess "k_mm_a100_qwen_vit_attn_bf16" ptx 128 40960))))
+         (put (put m0 "flux_attn" kf) "qwen_attn" kq)))
+      (t m0))))
 
 ;; ---- 1. Whisper Large-v3 (1.55B) ----
 
@@ -263,18 +280,26 @@
                          (fx/fxconfig-heads c) (fx/fxengine-seq e) s0 0.000001))
     t))
 
-;; Flux joint attention: Pure-Alien Hopper WGMMA D=128 FA3 on sm_90a, FX_ATTN_QKV on sm_80.
+;; Flux joint attention: Pure-Alien Hopper WGMMA D=128 FA3 on sm_90a, Pure-Alien Ampere MMA FA2 on sm_80, fallback FX_ATTN_QKV.
 (def- fx-attn-fast! ((sess rt/RtSession) (ks (map str any)) (e fx/FxEngine) (ldo i64)) -> bool (!io !net !try)
   (let* ((c (fx/fxengine-cfg e)) (H (fx/fxconfig-heads c)) (S (fx/fxengine-seq e))
          (ldqkv (fx* 3 (fx/fxconfig-dim c))))
-    (if (get ks "is90")
-      (must "launch:flux_attn_wgmma"
-            (rt/rt-kernel-launch-smem sess (get ks "flux_attn") (list (cdiv S 128) H) '(256) 98304 nil
-              (list (list "r" "bf16" (fx/fxengine-buf e "QKV"))
-                    (list "w" "bf16" (fx/fxengine-buf e "CAT"))
-                    (list "s" "i32" ldqkv) (list "s" "i32" ldo) (list "s" "i32" H) (list "s" "i32" S))))
-      (fx-call! sess (list "FX_ATTN_QKV" (fx/fxengine-buf e "QKV") ldqkv
-                           (fx/fxengine-buf e "CAT") ldo H S "0.08838834764831845")))
+    (cond
+      ((get ks "is90")
+       (must "launch:flux_attn_wgmma"
+             (rt/rt-kernel-launch-smem sess (get ks "flux_attn") (list (cdiv S 128) H) '(256) 98304 nil
+               (list (list "r" "bf16" (fx/fxengine-buf e "QKV"))
+                     (list "w" "bf16" (fx/fxengine-buf e "CAT"))
+                     (list "s" "i32" ldqkv) (list "s" "i32" ldo) (list "s" "i32" H) (list "s" "i32" S)))))
+      ((get ks "is80")
+       (must "launch:flux_attn_sm80"
+             (rt/rt-kernel-launch-smem sess (get ks "flux_attn") (list (cdiv S 128) H) '(256) 65536 nil
+               (list (list "r" "bf16" (fx/fxengine-buf e "QKV"))
+                     (list "w" "bf16" (fx/fxengine-buf e "CAT"))
+                     (list "s" "i32" ldqkv) (list "s" "i32" ldo) (list "s" "i32" H) (list "s" "i32" S)))))
+      (t
+       (fx-call! sess (list "FX_ATTN_QKV" (fx/fxengine-buf e "QKV") ldqkv
+                            (fx/fxengine-buf e "CAT") ldo H S "0.08838834764831845"))))
     t))
 
 ;; Flux double-stream block d at step k using fx-attn-fast!.
@@ -337,7 +362,7 @@
       (if single (fx-single-fast! sess ks e k i) (fx-double-fast! sess ks e k i))
       (fx-blocks-fast! sess ks e k (fx+ i 1) n single))))
 
-;; One Flux denoising step k using Pure-Alien Hopper WGMMA D=128 FA3 on sm_90a.
+;; One Flux denoising step k using Hopper sm_90a WGMMA FA3, Ampere sm_80 MMA FA2, or runtime FX_ATTN_QKV fallback.
 (def- fx-step-fast! ((sess rt/RtSession) (ks (map str any)) (e fx/FxEngine) (k i64)) -> bool (!io !net !try)
   (let* ((c (fx/fxengine-cfg e)) (dm (fx/fxconfig-dim c)) (nt (fx/fxconfig-ntxt c)) (ni (fx/fxengine-nimg e))
          (X (fx/fxengine-buf e "X")) (LAT (fx/fxengine-buf e "LAT")) (VEL (fx/fxengine-buf e "VEL")))
@@ -461,7 +486,7 @@
     (l3/l3-call! sess (join-sp (list "LT_GEMM" "bias" mh (get mg "fc2w") dst nv 4096 4608 0 1 (get mg "fc2b") 0)))
     t))
 
-;; Emits all 27 Qwen3-VL ViT blocks using Pure-Alien Hopper WGMMA D=72/80 FA3 on sm_90a.
+;; Emits all 27 Qwen3-VL ViT blocks using Hopper sm_90a WGMMA FA3, Ampere sm_80 MMA FA2, or VLM_FLASH_FWD_D80 fallback.
 (def- qw-vit-blks! ((sess rt/RtSession) (ks (map str any)) (qw (map str any)) (bu (map str any))
                     (bs (list any)) (l i64)) -> bool (!io !net !try)
   (if (null bs) t
@@ -475,13 +500,20 @@
         nil)
       (l3/l3-call! sess (join-sp (list "VIT_GEMM" xn (get b "qkvw") qkv (get b "qkvb") 0 ws np 3456 1152 0 1 "bias")))
       (l3/l3-call! sess (join-sp (list "VLM_VIT_QKV_ROPE_PAD_BF16" qkv (get bu "vcos") (get bu "vsin") qp kp vp np 16 72 80)))
-      (if (get ks "is90")
-        (must "launch:qwen_vit_wgmma"
-              (rt/rt-kernel-launch-smem sess (get ks "qwen_attn") (list (cdiv np 128) 16) '(256) 98304 nil
-                (list (list "r" "bf16" qp) (list "r" "bf16" kp) (list "r" "bf16" vp) (list "w" "bf16" att)
-                      (list "s" "i32" 16) (list "s" "i32" np))))
-        (l3/l3-call! sess (join-sp (list "VLM_FLASH_FWD_D80" qp kp vp att (get bu "lse") 0 1 16 16 np np
-                                         0.11785113019775793 0 "tok72"))))
+      (cond
+        ((get ks "is90")
+         (must "launch:qwen_vit_wgmma"
+               (rt/rt-kernel-launch-smem sess (get ks "qwen_attn") (list (cdiv np 128) 16) '(256) 98304 nil
+                 (list (list "r" "bf16" qp) (list "r" "bf16" kp) (list "r" "bf16" vp) (list "w" "bf16" att)
+                       (list "s" "i32" 16) (list "s" "i32" np)))))
+        ((get ks "is80")
+         (must "launch:qwen_vit_sm80"
+               (rt/rt-kernel-launch-smem sess (get ks "qwen_attn") (list (cdiv np 64) 16) '(128) 40960 nil
+                 (list (list "r" "bf16" qp) (list "r" "bf16" kp) (list "r" "bf16" vp) (list "w" "bf16" att)
+                       (list "s" "i32" 16) (list "s" "i32" np)))))
+        (t
+         (l3/l3-call! sess (join-sp (list "VLM_FLASH_FWD_D80" qp kp vp att (get bu "lse") 0 1 16 16 np np
+                                          0.11785113019775793 0 "tok72")))))
       (l3/l3-call! sess (join-sp (list "VIT_GEMM" att (get b "projw") proj (get b "projb") 0 ws np 1152 1152 0 1 "bias")))
       (l3/l3-call! sess (join-sp (list "XFORM_LAYERNORM_FWD" x proj 0 (get b "n2w") (get b "n2b") x xn np 1152 0.000001)))
       (l3/l3-call! sess (join-sp (list "VIT_GEMM" xn (get b "fc1w") mlph (get b "fc1b") 0 ws np 4304 1152 0 1 "gelu_bias")))
@@ -625,8 +657,10 @@
          (_tf32 (must "disable-tf32" (rt/rt-set-tf32 sess nil)))
          (_fi (rt/rt-enable-fast-ipc! sess))
          (gpu (map-get-or (must "info" (rt/rt-info sess)) "device_name" "unknown"))
-         (ks (load-mm-kernels! sess))
-         (_g (print (cat "[MM-H100] GPU=" gpu " wgmma=" (if (get ks "is90") "sm_90a" "sm_80") " tf32=false iters=" (str iters))))
+         (need-mm (or (and has-fx-ckpt has-fx-cond) (fx> (len qw-ckpt) 0)))
+         (ks (load-mm-kernels! sess need-mm))
+         (fa-mode (cond ((get ks "is90") "sm_90a") ((get ks "is80") "sm_80") (t "fallback")))
+         (_g (print (cat "[MM-H100] GPU=" gpu " sm_arch=" (get ks "sm_arch") " fa=" fa-mode " tf32=false iters=" (str iters))))
          (frags nil)
          (frags (if (fx> (len wh-ckpt) 0) (cons (run-whisper! sess wh-ckpt iters in-dir par-dir) frags) frags))
          (frags (if (and (fx> (len fx-ckpt) 0) (fx> (len fx-cond) 0))
