@@ -101,7 +101,7 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   drives the workstream, Neon decides the review/escalation outcome directly without asking the maintainer
   and records the decision in the doc; otherwise escalate a concise tradeoff to the maintainer.
 
-## 5. private review tracking (never include review trailers in public commits) Commit Trailers & Mechanical Git Hooks
+## 5. Public Commit Hygiene & Mechanical Git Hooks
 
 - **Commit Trailer Format:** Every commit touching Tier 1, Tier 2 or Tier 3 paths MUST include a private review tracking (never include review trailers in public commits) trailer naming its independent reviewer(s) from the strict 4-family allowlist and passing verdict, for example:
   - private review tracking (never include review trailers in public commits) (Tier 3: 3 distinct designated panel families)

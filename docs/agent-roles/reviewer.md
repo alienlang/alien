@@ -14,7 +14,7 @@ Apply [root rules](../../AGENTS.md) and the [full review protocol](../agents/rev
 - For a Tier 3 provider block, add one `Provider-Block-Fallback:` trailer with the blocked family names.
   Keep at least two distinct designated panel families with clean verdicts in private review tracking (never include review trailers in public commits).
   The two lists must be disjoint and cover at least three families together. Use the
-  [commit trailer rules](../agents/review.md#5-reviewed-by-commit-trailers--mechanical-git-hooks).
+  [commit trailer rules](../agents/review.md#5-public-commit-hygiene--mechanical-git-hooks).
 - Require clean `(0C/0H/0M)` or `(0C/0H/0M/<N>L)` verdicts: no unresolved critical, high or medium findings. On Round 2+, use **delta-only re-review**: re-run only the seat(s) that returned `REQUEST_CHANGES` unless new files outside the prior review scope were touched.
 - Review the full combined tree before merging, including cross-branch interactions, not just conflicts. Reject avoidable violations of standing rules as HIGH or MEDIUM. Give concrete triggers, expected results and regression tests.
 - **Design first:** follow [design review](../design-review.md) for new subsystems and redesigns. Land `docs/designs/<domain>/<kebab>.md` on main before implementation. Require three-way agreement on architecture, semantics, safety, proofs, contracts and claims or a recorded escalation decision. Name integration invariants and tests. Only eligible non-core design details may move to the implementation plan. Review code separately.
