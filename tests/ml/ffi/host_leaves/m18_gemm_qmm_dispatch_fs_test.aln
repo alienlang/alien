@@ -67,17 +67,27 @@
     (let ((more (present macros (cdr rows))))
       (if (s/contains macros (cat "#define __" (car (car rows)) "__ 1")) (cons (nth 1 (car rows)) more) more))))
 
-;; Flags that keep every private function with the calling convention of the C ABI, and private variables open to writes by the program,
-;; which GCC would otherwise take for constants. Clang does that only without optimization, via the shared AMX/AVX10.1 live probe.
+;; Flags that keep private variables open to writes by the program, which GCC would otherwise take for constants, and that describe
+;; types without a use in the debug information. build_tool.aln keeps the private functions that the program calls. On macOS the flags
+;; have to keep all of them, which Clang does only without optimization, via the shared AMX/AVX10.1 live probe.
 (def- keep-flags ((cc str) (extra (list str))) -> (list str) !exec
-  (if (clang? cc)
-    (ch/clang-emit-all-decls-flags (list cc) (append (list "-Wall" "-Wextra" "-Werror") extra))
-    (list "-O2" "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-ipa-reference-addressable")))
+  (let ((mac (s/ends-with (ch/host-target) "-darwin")) (clang (clang? cc)))
+    (cond ((and mac clang) (ch/clang-emit-all-decls-flags (list cc) (append (list "-Wall" "-Wextra" "-Werror") extra)))
+          (clang (list "-O0" "-fno-eliminate-unused-debug-types"))
+          (t (append (list "-O2" "-fno-ipa-reference-addressable" "-fno-eliminate-unused-debug-types")
+                     (if mac (list "-fkeep-static-functions" "-fkeep-inline-functions") nil))))))
 ;; Floating-point exception flags that a refused request must leave alone, for the program: all of them where GCC and glibc keep their
 ;; promise, and none after Clang, which makes none.
 (def- exception-flags ((cc str)) -> str !exec
   (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
     (cond ((clang? cc) "0") ((equal host "Linux x86_64") "61") ((equal host "Linux aarch64") "31") (t "0"))))
+
+;; The engines that the program calls and that the runtime only has with these flags for AVX-512. Without them the program skips the
+;; checks of the engines. With them a missing name fails the build.
+(def- lacking ((flags (list str))) -> (list str)
+  (let ((f32 (member "-mavx512f" flags)) (bf16 (member "-mavx512bf16" flags)))
+    (append (if f32 nil (list "rt_wp_f32_gemm_epi"))
+            (if (and f32 bf16) nil (list "rt_bf16_acquire_gemm_scratch" "rt_cpu_bf16_gemm_prepacked" "rt_cpu_bf16_gemm_tile")))))
 
 ;; Builds the program with a runtime that cc compiles with flags. ov has the compiler and linker flags of the leaves. Returns the
 ;; command that runs it.
@@ -88,7 +98,7 @@
                      "tests/ml/c_runtime/build_tool.aln")))
     (step! (cat "compile " name)
       (append tool
-        (append (list "runtime" obj program cc "-std=gnu11" "-g" "-gdwarf-4" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+        (append (list "runtime-lacking" (string-join (lacking flags) ",") obj program cc "-std=gnu11" "-g" "-gdwarf-4" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
                       "-Wno-unused-function" "-Dmain=rt_daemon_main" "-I." "-Iext/ml")
           (append (keep-flags cc flags) (append flags (append (link-inputs ov t) (list "-c" "ext/ml/alien_ml_rt.c")))))))
     (let ((link (s/split-lines (s/trim (step! (cat "build " name) (append tool (append (list "program" home program cc obj) objs)))))))
