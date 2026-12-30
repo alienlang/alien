@@ -35,7 +35,7 @@ These declarations cannot be replaced with native-only wrappers: emitted Wasm C1
 
 The header no longer defines `am_memcmp`, `am_wr_u16`, `am_utf8_codepoints`, `am_mob_add`, `am_mob_sub`, `am_rd_i64`, `am_wr_i64` or `am_hmac_sha256`. The HMAC-only `am_reload_s_hmac_pad` and `am_reload_s_hmac_wipe` prototypes are also gone. No general HMAC implementation was added to the reload leaf.
 
-- `tests/touch/abi_s/phase0.als` adapts checked add/subtract and signed wire reads/writes to the shipped VM and codec leaves. Phase 0 contract tests retain their boundary and output-preservation assertions.
+- `tests/touch/abi_s/phase0.als` adapts checked add/subtract and signed wire reads/writes to the shipped VM and codec leaves. The tests of the core contracts retain their boundary and output-preservation assertions.
 - `tests/touch/abi_s/core_codec.als` checks the original bytewise UTF-8 count semantics, distinct from execution-context string operations that charge work.
 - `tests/touch/abi_s/phase0_dev.als` supplies the development test HMAC using the shipped SHA-256 entry. Reload authentication stays in `ext/touch/core/am_reload_auth_s.als`.
 - The historical VM and reconciler oracles in `test_runtime_leaf_s.aln` retain their pinned compatibility inputs rather than restoring unused helpers to the shipped header.
