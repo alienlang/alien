@@ -5,7 +5,8 @@
 ;;; dw.exec_scan/dw-stripe-pruned-p about every comparison, BETWEEN and NULL predicate, and evaluates the same
 ;;; predicate on every row with dw-eval-pred-row. A pruned stripe must hold no matching row. Exact totals pin the
 ;;; decisions, so a check that stops pruning fails too. The floating-point steps the proof cannot model (rank values
-;;; and the total order of doubles) are covered only here.
+;;; and the total order of doubles) are covered only here. The float zones themselves are rebuilt from a list reference
+;;; for every F64 and F32 block of up to four boundary lanes.
 ;;;   build/alien --lib-dir lib --lib-dir tests/dw --strict-types --caps none -O2 \
 ;;;     --file tests/dw/dw_zone_prune_boundary_test.aln --run main
 (import result :as res)
@@ -157,6 +158,81 @@
 ;; Sum of xs.
 (def- sum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
 
+;; ---------------------------------------------------------------------------
+;; Float zone contents against a list reference
+;; ---------------------------------------------------------------------------
+
+;; Float lanes for the zone contents: NULL, NaN, the infinities, the largest doubles, signed zeros and a plain pair.
+(def- zone-cells () -> (list (? f64))
+  (list nil (s/dw-f64-nan) (s/dw-f64-ninf) -1.7976931348623157e308 -0.5 (s/dw-f64-neg-zero) 0.0 0.5 1.7976931348623157e308
+        (s/dw-f64-inf)))
+
+;; The cells of xs that are not NULL, in order.
+(def- present ((xs (list (? f64)))) -> (list f64)
+  (if (null xs) nil (let ((x (car xs))) (if (null x) (present (cdr xs)) (cons x (present (cdr xs)))))))
+
+;; Count the values of xs that satisfy p.
+(def- count-if ((p (fn (f64) bool)) (xs (list f64)) (n i64)) -> i64
+  (if (null xs) n (count-if p (cdr xs) (if (funcall p (car xs)) (fx+ n 1) n))))
+
+;; Every neighbour pair of xs compares <= 0 (dir 1) or >= 0 (dir -1) in the total order.
+(def- sorted-p ((xs (list f64)) (dir i64)) -> bool
+  (or (null xs) (null (cdr xs))
+      (and (fx<= (fx* dir (s/dw-f64-cmp-total (car xs) (cadr xs))) 0) (sorted-p (cdr xs) dir))))
+
+;; Smallest (dir 1) or largest (dir -1) finite value of xs with -0.0 read as 0.0, or 0.0 when has stays nil.
+(def- extreme ((xs (list f64)) (dir i64) (has bool) (best f64)) -> f64
+  (cond ((null xs) best)
+        ((and (s/dw-f64-finite-p (car xs)) (or (not has) (fx< (fx* dir (s/dw-f64-cmp-total (car xs) best)) 0)))
+         (extreme (cdr xs) dir t (s/dw-f64-canon (car xs))))
+        (t (extreme (cdr xs) dir has best))))
+
+;; flag when some value of xs satisfies p, else 0.
+(def- flag-if ((p (fn (f64) bool)) (xs (list f64)) (flag i64)) -> i64 (if (fx> (count-if p xs 0) 0) flag 0))
+
+;; The zone of xs, read straight from the definition of each field.
+(def- ref-zone ((xs (list (? f64)))) -> c/DwZoneMap
+  (let* ((ys (present xs)) (nc (fx- (len xs) (len ys))) (nn (fx= nc 0)))
+    (c/FltZone (extreme ys 1 nil 0.0) (extreme ys -1 nil 0.0) (count-if (lambda ((x f64)) -> bool (s/dw-f64-finite-p x)) ys 0)
+      nc (count-if (lambda ((x f64)) -> bool (s/dw-f64-nan-p x)) ys 0)
+      (sum (list (if (and nn (sorted-p ys 1)) (c/ZM-FLAG-SORTED-ASC) 0) (if (and nn (sorted-p ys -1)) (c/ZM-FLAG-SORTED-DESC) 0)
+                 (if nn (c/ZM-FLAG-ALL-NOT-NULL) 0)
+                 (flag-if (lambda ((x f64)) -> bool (s/dw-f64-neg-zero-p x)) ys (c/ZM-FLAG-HAS-NEG-ZERO))
+                 (flag-if (lambda ((x f64)) -> bool (f64= x (s/dw-f64-inf))) ys (c/ZM-FLAG-HAS-POS-INF))
+                 (flag-if (lambda ((x f64)) -> bool (f64= x (s/dw-f64-ninf))) ys (c/ZM-FLAG-HAS-NEG-INF))
+                 (flag-if (lambda ((x f64)) -> bool (s/dw-f64-nan-p x)) ys (c/ZM-FLAG-HAS-NAN))) 0))))
+
+;; Same zone, comparing the bounds bit for bit so that a -0.0 bound differs from 0.0.
+(def- zone-eq ((a c/DwZoneMap) (b c/DwZoneMap)) -> bool
+  (match a
+    ((c/FltZone n1 x1 f1 c1 q1 g1)
+     (match b
+       ((c/FltZone n2 x2 f2 c2 q2 g2)
+        (and (u64= (f64->bits n1) (f64->bits n2)) (u64= (f64->bits x1) (f64->bits x2)) (fx= f1 f2) (fx= c1 c2) (fx= q1 q2) (fx= g1 g2)))
+       (_ nil)))
+    (_ nil)))
+
+;; Validity bitmap of xs over n rows, nil when no cell is NULL.
+(def- cells-valid ((xs (list (? f64))) (i i64) (n i64) (bm !i64-vec)) -> (? i64-vec)
+  (if (null xs) (c/dw-validity bm)
+    (cells-valid (cdr xs) (fx+ i 1) n (if (null (car xs)) (c/dw-valid-clear bm i n) bm))))
+
+;; Cell x as stored: a NULL lane holds -2e30, below every F32 value here, so a scan that reads it moves a bound.
+(def- stored ((x (? f64))) -> f64 (if (null x) -2e30 x))
+
+;; Cells of xs as an F32 column reads them back.
+(def- as-f32 ((x (? f64))) -> (? f64) (if (null x) nil (f32-vec-ref (f32-vec-make 1 x) 0)))
+
+;; Check the F64 and the F32 zone of the block xs, then of every block that puts up to depth more cells in front of it.
+(def- zone-blocks ((xs (list (? f64))) (depth i64) (acc i64)) -> i64
+  (let* ((n (len xs)) (bm (cells-valid xs 0 n (i64-vec-make 0 0))) (ys (map-list stored xs)))
+    (progn
+      (direct (cat "f64 zone of " (str xs)) (zone-eq (c/dw-zone-build-col (c/ChunkF64 (f64-vec-from-list ys) bm)) (ref-zone xs)))
+      (direct (cat "f32 zone of " (str xs))
+        (zone-eq (c/dw-zone-build-col (c/ChunkF32 (f32-vec-from-list ys) bm)) (ref-zone (map-list as-f32 xs))))
+      (if (fx= depth 0) (fx+ acc 1)
+        (fold-list (lambda ((x (? f64)) (a i64)) -> i64 (zone-blocks (cons x xs) (fx- depth 1) a)) (zone-cells) (fx+ acc 1))))))
+
 ;; Entry point: throws on the first unsound decision and pins the number of decisions of each kind.
 (def main () -> str
   (let* ((tbl (s/dw-sbbf-make-table))
@@ -187,5 +263,6 @@
                    (column tbl "str dict merged" (s/DwStrDict) strs3 2048 (make-tally 55770 13770 0))) 0))
          (sp (fold-list (lambda ((l i64) (a i64)) -> i64 (span-lim l a)) (list 1 2 4096 131072 524288 576460752303423488) 0)))
     (progn
+      (direct "float zone blocks" (fx= (zone-blocks nil 4 0) 11111))
       (chk "wide group" (equal (wide-group) "[-1152921504606846976,2][0,1][1152921504606846975,1]"))
       (cat "PASS dw_zone_prune_boundary_test " (str n) " predicates, " (str sp) " spans"))))

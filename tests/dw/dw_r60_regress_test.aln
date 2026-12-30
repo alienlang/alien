@@ -1728,6 +1728,18 @@
          (csv-big-text "x,\n" 17 "y,\n" bad) (csv-big-text "" 17 "x,b\n" bad) (csv-big-text "" 17 fill cap)
          (csv-big-text "" 17 (cat fill "x,b\n") bad) (csv-big-text "" 17 (cat fill "2\n") "corrupt: CSV column count mismatch"))))
 
+;; Finite lanes in the zone of an F32 column of n ones, or the error it raises.
+(def- f32-zone-count ((n i64)) -> str !try
+  (match (res/from-try (xa-try (lambda () -> c/DwZoneMap (c/dw-zone-build-col (c/ChunkF32 (f32-vec-make n 1.0) nil)))))
+    ((res/Ok z) (match z ((c/FltZone _ _ fc _ _ _) (str fc)) (_ "other")))
+    ((res/Err e) e)))
+
+;; An F32 column is widened into an f64-vec for its zone. The largest f64-vec must still work, and one lane more must raise
+;; instead of leaving lanes out of the zone.
+(def- test-f32-zone-cap () -> bool !try
+  (and (th/expect-got "f32-zone-cap" "33554432 lanes" (f32-zone-count 33554432) "33554432")
+       (th/expect-got "f32-zone-cap" "33554433 lanes" (f32-zone-count 33554433) "Index out of bounds\n")))
+
 ;; Column loops without and with a check, whose parameters share the names that the loop binds for itself.
 (c/dw-def-col-loop col-loop-names ((n i64) (out i64) (bm i64)) (n out bm) !i64-vec i64-vec-len i64-vec-set c/ChunkI64 n (fx= out i) (fx+ x (fx- out bm)) t)
 (c/dw-def-col-loop col-loop-names-ok ((n i64) (out i64) (bm i64)) (n out bm) !i64-vec i64-vec-len i64-vec-set c/ChunkI64 n (fx= out i)
@@ -1759,7 +1771,7 @@
              (p4 (test-stream-q1-and-topn wdir))
              (p4b (test-stream-stale-zonemap wdir))
              (p5 (test-htap-cdc-regressions wdir))
-             (p6 (if (and (test-column-macros wdir) (test-bridge-kernels) (test-merge-watermark) (test-csv-text-cap)) (test-m1c-simd-edges) 0))
+             (p6 (if (and (test-column-macros wdir) (test-bridge-kernels) (test-merge-watermark) (test-csv-text-cap) (test-f32-zone-cap)) (test-m1c-simd-edges) 0))
              (p7 (test-r67-fifo-nonblocking wdir))
              (p8 (test-r67-htap-unique-token wdir))
              (p9 (test-r67-dense-worker-error-lease wdir))

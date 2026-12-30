@@ -419,46 +419,34 @@
   (def dw-zone-build-i32 ((d i32-vec) (val (? i64-vec))) -> DwZoneMap
     (zm-i32 d val 0 (i32-vec-len d) 0 0 0 t t))
 
-  ;; Scan f64-vec [i..n) computing total-order FltZone (tracking -0.0, +/-Inf, NaN).
+  ;; Scan f64-vec [i..n) computing total-order FltZone (tracking -0.0, +/-Inf, NaN). prev is lane i-1, or NaN at first so
+  ;; that it orders with any lane. NaN sorts last: a NaN before this lane ends asc, and NaN after another value ends desc.
   (def- zm-f64-loop ((d f64-vec) (val (? i64-vec)) (i i64) (n i64)
                      (mn f64) (mx f64) (fc i64) (nc i64) (nanc i64)
-                     (flags i64) (seen bool) (prev f64) (asc bool) (desc bool)) -> DwZoneMap
+                     (flags i64) (prev f64) (asc bool) (desc bool)) -> DwZoneMap
     (cond
       ((fx>= i n)
        (FltZone mn mx fc nc nanc (fxor flags (zm-flg nc asc desc))))
       ((not (dw-valid-get val i))
-       (zm-f64-loop d val (fx+ i 1) n mn mx fc (fx+ nc 1) nanc flags seen prev nil nil))
+       (zm-f64-loop d val (fx+ i 1) n mn mx fc (fx+ nc 1) nanc flags prev nil nil))
       (t
-       (let* ((raw (f64-vec-ref d i))
-              (nz (if (s/dw-f64-neg-zero-p raw) 8 0))
-              (cx (s/dw-f64-canon raw))
-              (asc2 (if seen (and asc (fx<= (s/dw-f64-cmp-total prev cx) 0)) asc))
-              (desc2 (if seen (and desc (fx>= (s/dw-f64-cmp-total prev cx) 0)) desc)))
-         (cond
-           ((s/dw-f64-nan-p cx)
-            (zm-f64-loop d val (fx+ i 1) n mn mx fc nc (fx+ nanc 1)
-                         (fxor flags 64) t cx asc2 desc2))
-           ((not (s/dw-f64-finite-p cx))
-            (let ((inf-f (if (f64> cx 0.0) 16 32)))
-              (zm-f64-loop d val (fx+ i 1) n mn mx fc nc nanc
-                           (fxor flags inf-f) t cx asc2 desc2)))
-           (t
-            (let ((mn2
-                    (cond
-                      ((fx= fc 0) cx)
-                      ((f64< cx mn) cx)
-                      (t mn)))
-                  (mx2
-                    (cond
-                      ((fx= fc 0) cx)
-                      ((f64> cx mx) cx)
-                      (t mx))))
-              (zm-f64-loop d val (fx+ i 1) n mn2 mx2 (fx+ fc 1) nc nanc
-                           (fxor flags nz) t cx asc2 desc2))))))))
+       (let ((x (f64-vec-ref d i)))
+         (if (f64= (f64- x x) 0.0)
+           ;; Finite lane: x + 0.0 turns -0.0 into 0.0, and only -0.0 has the sign bit alone.
+           (let ((cx (f64+ x 0.0)))
+             (zm-f64-loop d val (fx+ i 1) n
+                          (if (or (fx= fc 0) (f64< cx mn)) cx mn) (if (or (fx= fc 0) (f64> cx mx)) cx mx)
+                          (fx+ fc 1) nc nanc (if (u64= (f64->bits x) 9223372036854775808) (fxor flags 8) flags)
+                          x (and asc (fx= nanc 0) (not (f64> prev x))) (and desc (not (f64< prev x)))))
+           (let ((nan (not (f64= x x))))
+             (zm-f64-loop d val (fx+ i 1) n mn mx fc nc (if nan (fx+ nanc 1) nanc)
+                          (fxor flags (cond (nan 64) ((f64> x 0.0) 16) (t 32)))
+                          x (and asc (or nan (fx= nanc 0)) (not (f64> prev x)))
+                          (and desc (if nan (fx= i nanc) (not (f64< prev x)))))))))))
 
   ;; Build a total-order FltZone over an f64-vec column chunk.
   (def dw-zone-build-f64 ((d f64-vec) (val (? i64-vec))) -> DwZoneMap
-    (zm-f64-loop d val 0 (f64-vec-len d) 0.0 0.0 0 0 0 0 nil 0.0 t t))
+    (zm-f64-loop d val 0 (f64-vec-len d) 0.0 0.0 0 0 0 0 (f64/ 0.0 0.0) t t))
 
   ;; Find rightmost index < pos in s where byte != 0xFF, or -1 if all bytes are 0xFF.
   (def- find-non-ff-loop ((s str) (pos i64)) -> i64
@@ -608,9 +596,9 @@
       ((ChunkI32 d v) (dw-zone-build-i32 d v))
       ((ChunkF64 d v) (dw-zone-build-f64 d v))
       ((ChunkF32 d v)
-       (let* ((n (f32-vec-len d))
-              (fv (f64-vec-from-list (f32-to-f64-list d (fx- n 1) nil))))
-         (dw-zone-build-f64 fv v)))
+       ;; A column past the f64-vec lane cap gets no lanes, so its first write fails with "Index out of bounds".
+       (let ((n (f32-vec-len d)))
+         (dw-zone-build-f64 (f32-to-f64-vec d (f64-vec-make (if (fx> n 33554432) 0 n) 0.0) 0 n) v)))
       ((ChunkBool d v)
        (let* ((n (u8-vec-len d))
               (iv (u8-to-i64-vec d (i64-vec-make n 0) 0 n)))
@@ -620,9 +608,9 @@
       ((ChunkBytes _ _ _) (dw-zone-build-str col))
       (_ (IntZone 0 0 0 0 0))))
 
-  ;; Convert f32-vec[i..0] into a list of widened f64 values.
-  (def- f32-to-f64-list ((d f32-vec) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc (f32-to-f64-list d (fx- i 1) (cons (f32-vec-ref d i) acc))))
+  ;; Widen f32-vec[i..n) into affine !f64-vec out.
+  (def- f32-to-f64-vec ((d f32-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out (f32-to-f64-vec d (f64-vec-set out i (f32-vec-ref d i)) (fx+ i 1) n)))
 
   ;; Copy u8-vec[i..n) into affine !i64-vec out.
   ;; @opt-hot
