@@ -653,6 +653,53 @@
                                             border (fx* (fx- y ybase) ow) x ow dst)))
         (warp-affine-strip src sw sh ow (fx+ y 1) yend ybase 0 ia ib itx ic id ity border d1))))
 
+  ;; Absolute value and maximum for the finite affine entries below. Macros, because the cross-module
+  ;; calls cost far more at -Os than either comparison does.
+  (defmacro warp-abs (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64- 0.0 x#) x#)))
+  (defmacro warp-max (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+
+  ;; One linear entry of a scaled affine inverse. Dividing by sdet always comes first, whatever sc is:
+  ;; x lies in [-1, 1] and |sdet| beats the singularity bound, so that quotient stays within 1e12 and
+  ;; can't overflow, whereas x / sc can land in the subnormals when sc is huge and throw away the low
+  ;; bits the final entry needed. The second division then overflows only if the true entry does.
+  (def- affine-inv-entry ((x f64) (sc f64) (sdet f64)) -> f64
+    (f64/ (f64/ x sdet) sc))
+
+  ;; One translation entry of an affine inverse, from the inverse's own linear entries. Scaling the
+  ;; translation first would lose it whenever the linear part is tiny, so this divides tx and ty down
+  ;; only when their products overflowed with opposite signs and then cancelled.
+  (def- affine-inv-trans ((u f64) (v f64) (tx f64) (ty f64)) -> f64
+    (let ((tx1 (f64- 0.0 (f64+ (f64* u tx) (f64* v ty)))))
+      (if (f64= (f64- tx1 tx1) 0.0)
+        tx1
+        (let ((tsc (warp-max (warp-abs tx) (warp-abs ty))))
+          (f64- 0.0 (f64* (f64+ (f64* u (f64/ tx tsc)) (f64* v (f64/ ty tsc))) tsc))))))
+
+  ;; Inverts a forward affine matrix [a b tx c d ty], or says why it won't. Scaling the 2x2 linear part
+  ;; by its largest entry puts the determinant and norm in a fixed small range whatever the original
+  ;; scale was, which is why this one path judges huge, tiny and ordinary matrices alike: a
+  ;; well-conditioned scale isn't singular just because its plain determinant overflowed or underflowed.
+  ;; The translation never joins that scaling, because tx / sc doesn't fit when sc is tiny.
+  (def- affine-inverse ((m f64-vec)) -> (res/Result f64-vec str)
+    (if (not (all-finite? m 0 6))
+      (res/Err "vision: affine matrix contains non-finite value")
+      (let* ((a (f64-vec-ref m 0)) (b (f64-vec-ref m 1)) (tx (f64-vec-ref m 2))
+             (c1 (f64-vec-ref m 3)) (d (f64-vec-ref m 4)) (ty (f64-vec-ref m 5))
+             (sc (warp-max (warp-max (warp-abs a) (warp-abs b)) (warp-max (warp-abs c1) (warp-abs d)))))
+        (if (not (f64> sc 0.0))
+          (res/Err "vision: singular affine matrix")
+          (let* ((sa (f64/ a sc)) (sb (f64/ b sc)) (sc1 (f64/ c1 sc)) (sd (f64/ d sc))
+                 (sdet (f64- (f64* sa sd) (f64* sb sc1)))
+                 (sn2 (f64+ (f64+ (f64* sa sa) (f64* sb sb)) (f64+ (f64* sc1 sc1) (f64* sd sd)))))
+            (if (not (f64> (warp-abs sdet) (f64* 1.0e-12 sn2)))
+              (res/Err "vision: singular affine matrix")
+              (let* ((ia (affine-inv-entry sd sc sdet)) (ib (affine-inv-entry (f64- 0.0 sb) sc sdet))
+                     (ic (affine-inv-entry (f64- 0.0 sc1) sc sdet)) (id (affine-inv-entry sa sc sdet))
+                     (r (f64-vec-from-list
+                          (list ia ib (affine-inv-trans ia ib tx ty) ic id (affine-inv-trans ic id tx ty)))))
+                ;; The one finiteness test the inverse needs: callers can trust every entry of an Ok.
+                (if (all-finite? r 0 6) (res/Ok r) (res/Err "vision: affine matrix inverse overflow")))))))))
+
   ;; Shared validated affine warp: inverts forward 2x3 matrix [a b tx c d ty], rejecting singular matrices.
   (def- warp-affine-impl ((g GrayImg) (m f64-vec) (ow i64) (oh i64) (border BorderMode)
                           (lim VisionLimits) (par-p bool)) -> (res/Result GrayImg str)
@@ -664,22 +711,12 @@
          ((res/Ok opx)
           (cond
             ((not (fx= (f64-vec-len m) 6)) (res/Err "vision: affine matrix must have 6 elements [a b tx c d ty]"))
-            ((not (all-finite? m 0 6)) (res/Err "vision: affine matrix contains non-finite value"))
-            (t (let* ((a (f64-vec-ref m 0)) (b (f64-vec-ref m 1)) (tx (f64-vec-ref m 2))
-                      (c1 (f64-vec-ref m 3)) (d (f64-vec-ref m 4)) (ty (f64-vec-ref m 5))
-                      (det (f64- (f64* a d) (f64* b c1)))
-                      (n2 (f64+ (f64+ (f64* a a) (f64* b b)) (f64+ (f64* c1 c1) (f64* d d)))))
-                 (if (or (not (c/f64-finite? det)) (c/f64-le n2 0.0) (c/f64-le (c/f64-abs det) (f64* 1.0e-12 n2)))
-                   (res/Err "vision: singular affine matrix")
-                   (let* ((inv (f64/ 1.0 det))
-                          (ia (f64* d inv)) (ib (f64* (f64- 0.0 b) inv))
-                          (itx (f64* (f64- (f64* b ty) (f64* d tx)) inv))
-                          (ic (f64* (f64- 0.0 c1) inv)) (id (f64* a inv))
-                          (ity (f64* (f64- (f64* c1 tx) (f64* a ty)) inv)))
-                     (if (not (and (c/f64-finite? ia) (c/f64-finite? ib) (c/f64-finite? itx)
-                                   (c/f64-finite? ic) (c/f64-finite? id) (c/f64-finite? ity)))
-                       (res/Err "vision: affine matrix inverse overflow")
-                       (let ((sw (c/grayimg-w g)) (sh (c/grayimg-h g)) (src (c/grayimg-data g)))
+            (t (match (affine-inverse m)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok inv)
+                  (let* ((ia (f64-vec-ref inv 0)) (ib (f64-vec-ref inv 1)) (itx (f64-vec-ref inv 2))
+                         (ic (f64-vec-ref inv 3)) (id (f64-vec-ref inv 4)) (ity (f64-vec-ref inv 5)))
+                    (let ((sw (c/grayimg-w g)) (sh (c/grayimg-h g)) (src (c/grayimg-data g)))
                          (res/Ok (c/make-grayimg ow oh
                            (if (and par-p (fx>= oh 32) (fx>= opx 32768))
                              (let* ((nb (c/choose-par-strips oh opx 16 524288))
@@ -691,7 +728,7 @@
                                                       ranges)))
                                (c/concat-u8-strips strips opx))
                              (warp-affine-strip src sw sh ow 0 oh 0 0
-                               ia ib itx ic id ity border (u8-vec-make opx 0)))))))))))))))))
+                               ia ib itx ic id ity border (u8-vec-make opx 0))))))))))))))))
 
   ;; Affine warp under explicit VisionLimits (m is forward 2x3 [a b tx c d ty]).
   (def vision-warp-affine-opts ((g GrayImg) (m f64-vec) (ow i64) (oh i64) (border BorderMode)

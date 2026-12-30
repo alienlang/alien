@@ -11,7 +11,11 @@
   (import media_stdlib_helpers :only (f64v-eq? is-err? lcg))
   (import vision_regress.common :only (assert! ok-g ok-fv ok-cs fill-lcg draw-rect cs-eq-loop cs-eq?))
 
-  ;; Runs LOW regressions: chunked image interop, validated internal helpers, 1e-6 affine, and Canny low=high=0 on flat image.
+  ;; True when a 2x2 clamp warp accepts the forward affine matrix m.
+  (def- affine-ok? ((g vis/GrayImg) (m (list f64))) -> bool
+    (match (vis/vision-warp-affine g (f64-vec-from-list m) 2 2 'clamp) ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; Runs LOW regressions: chunked image interop, validated internal helpers, extreme-scale affine, and Canny low=high=0 on flat image.
   (def test-lows () -> bool
     (let* ((chk-g (match (img/image-make-chunked 8 8 1 8 'gray (vec (u8-vec-make 32 7) (u8-vec-make 32 9)) 4)
                     ((res/Ok v) v) ((res/Err e) (error e))))
@@ -23,13 +27,59 @@
            (bad-cols (vc/vision-gauss-cols-to-rows-f64 (vec) 10 0 5 (f64-vec-make 3 0.0) 2 'clamp))
            (g16 (vis/make-grayimg 16 16 (u8-vec-make 256 120)))
            (sc-a (f64-vec-from-list (list 1.0e-6 0.0 0.0 0.0 1.0e-6 0.0)))
-           (flat-canny (ok-g (vis/vision-canny g16 1.0 0.0 0.0) "flat-canny")))
+           (flat-canny (ok-g (vis/vision-canny g16 1.0 0.0 0.0) "flat-canny"))
+           (g2 (vis/make-grayimg 2 2 (u8-vec-from-list (list 10 20 30 40))))
+           (a-hi (ok-g (vis/vision-warp-affine g2 (f64-vec-from-list (list 1.0e308 0.0 0.0 0.0 1.0e308 0.0)) 2 2 'clamp) "affine-1e308"))
+           (a-lo (ok-g (vis/vision-warp-affine g2 (f64-vec-from-list (list 1.0e-308 0.0 0.0 0.0 1.0e-308 0.0)) 2 2 'clamp) "affine-1e-308"))
+           (a-tr (ok-g (vis/vision-warp-affine g2 (f64-vec-from-list (list 1.0e308 0.0 -1.0e308 0.0 1.0e308 0.0)) 2 2 'clamp) "affine-huge-translate"))
+           (a-tp (ok-g (vis/vision-warp-affine g2 (f64-vec-from-list (list 1.0e150 0.0 -1.0e200 0.0 1.0e150 0.0)) 2 2 'clamp) "affine-translate-product"))
+           (a-rot (ok-g (vis/vision-warp-affine g2 (f64-vec-from-list (list 1.0e-308 1.0e-308 1.8 -1.0e-308 1.0e-308 0.0)) 2 2 'clamp) "affine-tiny-rot-translate"))
+           (g11 (vis/make-grayimg 2 2 (u8-vec-from-list (list 10 11 30 40))))
+           (a-sub (ok-g (vis/vision-warp-affine g11 (f64-vec-from-list (list 1.0e308 0.0 -5.0e307 0.0 1.0e297 0.0)) 2 2 'clamp) "affine-huge-aniso")))
       (assert! (and (fx= (vis/vision-gray-at g-from 0 0) 7) (fx= (vis/vision-gray-at g-from 0 4) 9)) "LOW chunked gray interop")
       (assert! (and (fx= (vis/vision-rgba-at r-from 0 0 0) 11) (fx= (vis/vision-rgba-at r-from 0 2 0) 22)) "LOW chunked rgba interop")
       (assert! (fx= (vec-len ranges) 1024) "LOW make-strip-ranges capped at 1024 strips")
       (assert! (is-err? bad-cols) "LOW vision-gauss-cols-to-rows-f64 rejects invalid args cleanly")
       (assert! (match (vis/vision-warp-affine g16 sc-a 8 8 'clamp) ((res/Ok _) t) ((res/Err _) nil))
                "LOW 1e-6 uniform scale affine accepted")
+      (assert! (vis/vision-gray-equal? a-hi (vis/make-grayimg 2 2 (u8-vec-make 4 10)))
+               "LOW affine 1e308 scale samples the first pixel")
+      (assert! (vis/vision-gray-equal? a-lo g2) "LOW affine 1e-308 scale clamps to the corresponding corners")
+      (assert! (vis/vision-gray-equal? a-tr (vis/make-grayimg 2 2 (u8-vec-make 4 20)))
+               "LOW affine huge scale keeps its huge translation")
+      (assert! (vis/vision-gray-equal? a-tp (vis/make-grayimg 2 2 (u8-vec-make 4 20)))
+               "LOW affine overflowing translation product uses the scaled inverse")
+      (assert! (is-err? (vis/vision-warp-affine g2 (f64-vec-from-list (list 1.0e308 1.0e308 0.0 1.0e308 1.0e308 0.0)) 2 2 'clamp))
+               "LOW affine huge singular matrix still rejected")
+      (assert! (is-err? (vis/vision-warp-affine g2 (f64-vec-from-list (list 1.0e-308 1.0e-308 0.0 1.0e-308 1.0e-308 0.0)) 2 2 'clamp))
+               "LOW affine tiny singular matrix still rejected")
+      ;; Each of these is well conditioned, but a plain determinant underflows to zero for all of them,
+      ;; so an unscaled singularity test calls every one singular.
+      (assert! (affine-ok? g2 (list 2.0e-162 0.0 0.0 0.0 1.0e-162 0.0))
+               "LOW affine 2e-162/1e-162 scale accepted")
+      (assert! (affine-ok? g2 (list 1.0e-160 0.0 0.0 0.0 1.0e-165 0.0))
+               "LOW affine anisotropic 1e-160/1e-165 scale accepted")
+      (assert! (affine-ok? g2 (list 1.0e-158 0.0 0.0 0.0 1.0e-167 0.0))
+               "LOW affine anisotropic 1e-158/1e-167 scale accepted")
+      (assert! (affine-ok? g2 (list 1.0e-160 1.0e-160 0.0 1.0e-160 (f64* 1.0e-160 1.00001) 0.0))
+               "LOW affine near-singular but well-conditioned 1e-160 matrix accepted")
+      (assert! (vis/vision-gray-equal? a-rot (vis/make-grayimg 2 2 (u8-vec-from-list (list 10 10 10 30))))
+               "LOW affine tiny rotation keeps its ordinary translation")
+      ;; Dividing a scaled entry by sc before sdet puts this one near 1e-319, where the subnormals have
+      ;; too few bits left to keep source x at 0.5, and every pixel flips from 11 back to 10.
+      (assert! (vis/vision-gray-equal? a-sub (vis/make-grayimg 2 2 (u8-vec-make 4 11)))
+               "LOW affine huge anisotropic scale keeps its low bits")
+      (assert! (affine-ok? g2 (list 5.0000000005e-299 4.9999999995e-299 7.071067811865475
+                                    4.9999999995e-299 5.0000000005e-299 7.071067811865475))
+               "LOW affine cancelling overflowed translation products accepted")
+      (assert! (not (affine-ok? g2 (list 0.0 0.0 1.0 0.0 0.0 1.0)))
+               "LOW affine zero linear part still rejected")
+      (assert! (not (affine-ok? g2 (list 1.0 2.0 0.0 2.0 4.0 0.0)))
+               "LOW affine ordinary singular matrix still rejected")
+      (assert! (not (affine-ok? g2 (list 1.0e-320 0.0 0.0 0.0 1.0e-320 0.0)))
+               "LOW affine inverse beyond the float maximum rejected cleanly")
+      (assert! (not (affine-ok? g2 (list 1.0 0.0 0.0 0.0 1.0 (f64 "inf"))))
+               "LOW affine non-finite entry still rejected")
       (assert! (fx= (u8-vec-sum (vis/grayimg-data flat-canny)) 0) "LOW Canny low=high=0 on flat image emits 0 edges")
       t))
 
