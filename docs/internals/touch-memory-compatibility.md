@@ -2,7 +2,7 @@
 
 ## At a Glance
 
-- The memory header retains the C adapters, emitted C11 dependencies and helpers exercised by the hosted and freestanding C contracts.
+- The memory, arena and AOT runtime headers retain only the C adapters, the emitted C11 dependencies, the records and declarations live hosts use, and the helpers exercised by the hosted and freestanding C contracts.
 - `am_memmove` remains an outlined Wasm import. Native source references alone do not establish whether a helper can be removed.
 - Shared object records remain in `ext/touch/core/am_layouts.als`, checked against the live C headers by `tests/touch/unit/test_layout_offsets.aln`.
 
@@ -25,17 +25,28 @@ These declarations cannot be replaced with native-only wrappers: emitted Wasm C1
 
 - `am_memcpy` and `am_memset` support allocation, staging, publication and JNI copies.
 - `am_memmove` is imported by `am_wasm_bridge_s.als`, even though native C consumers do not call it.
-- `am_rd_u16`, `am_rd_u32`, `am_rd_u64` and `am_rd_i32` support bytecode and measurement decoding. `am_u32_to_i32` belongs to the portable `am_rd_i32` closure.
-- The C contract tests compare `am_wr_u32`, `am_wr_u64`, `am_wr_i32`, `am_arena_init`, `am_arena_alloc_obj`, `am_arena_alloc_obj_uninit` and `am_ptr_valid` against the Typed Alien-S adapters.
+- `am_rd_u16`, `am_rd_u32`, `am_rd_u64` and `am_rd_i32` support bytecode and measurement decoding. The portable signed load now spells its conversion inline.
+- `am_arena_alloc_raw`, `am_arena_contains`, `am_arena_reset`, `am_val_obj`, `am_val_get_str` and `am_val_get_vec` remain because the runtime calls them. `am_priv_am_val_obj` keeps its private size-build link name.
 - `am_ct_memeq`, `am_sha256`, `am_codec_s_sha256`, `am_utf8_valid` and `am_codec_s_utf8` support the bytecode verifier. The digest and UTF-8 implementations are already Typed Alien-S.
 - `AM_OUT_LINK`, `AM_SHARED` and `AM_MEM_BULK` govern the supported outlined, size-build and bulk-memory linkage paths. Included protocol and arena helpers also consume them.
 - The include guard, standard integer/size/boolean types and C++ linkage guard remain necessary for repeated inclusion and supported language modes.
 
 ## Retired implementations and staying coverage
 
-The header no longer defines `am_memcmp`, `am_utf8_codepoints`, `am_mob_add`, `am_mob_sub`, `am_rd_i64`, `am_wr_i64`, or `am_hmac_sha256`. The HMAC-only `am_reload_s_hmac_pad` and `am_reload_s_hmac_wipe` prototypes are also gone. No general HMAC implementation was added to the reload leaf.
+The headers no longer define `am_memcmp`, `am_utf8_codepoints`, `am_mob_add`, `am_mob_sub`, `am_rd_i64`, `am_wr_i64`, or `am_hmac_sha256`. The HMAC-only `am_reload_s_hmac_pad` and `am_reload_s_hmac_wipe` prototypes are also gone. No general HMAC implementation was added to the reload leaf.
 
-- `tests/touch/abi_s/phase0.als` adapts checked add/subtract and signed wire reads/writes to the shipped VM and codec leaves. The tests of the core contracts retain their boundary and output-preservation assertions.
+A later pass retired the helpers that no C, Objective-C, C++ or emitted C11 caller used:
+
+- `am_wr_u32`, `am_wr_u64` and `am_wr_i32`. Write wire words with your own little-endian byte stores, low byte first, or let the codec leaf write the record.
+- `am_arena_init`, `am_arena_alloc_obj_header`, `am_arena_alloc_obj` and `am_arena_alloc_obj_uninit`. Assign the four `AmArena` fields directly when you own a raw arena, and build objects through the `am_rt_mk_*` constructors instead of forging headers.
+- `am_ptr_valid`. Resolve the tagged value with `am_val_obj`, which masks the tag bits off and searches every arena the context lends, then checks the header tag and the payload shape. That makes it wider than the old helper, so a caller holding a raw pointer rather than a tagged value still has to preserve the alignment test and the single-arena restriction itself.
+- `am_ctx_charge_work`. Emitted C11 already charges `ctx->work` inline, and other C should do the same, clamping a negative charge to zero and recording `AM_ERR_FUEL` through `am_ctx_fail` after setting the remaining work to zero.
+- `am_val_is_fixnum`, `am_val_to_i59` and `am_val_get_i64`. Test `am_val_tag(v) == AM_TAG_FIXNUM`, then decode a checked fixnum as `am_u64_to_i64(v) / 8` and admit it with `am_i_mob_in_range` when the value may sit past the admitted range.
+- `am_align8`, `am_u32_to_i32`, `am_val_raw_ptr`, `am_vec_elems`, `am_vec_count` and `am_i64_to_u64`. Each had at most one caller inside the headers, which now spells the expression itself, so use `(n + 7U) & ~(size_t)7U`, `am_rd_i32`, `v & ~AM_TAG_MASK`, `am_val_get_vec`, or a plain `(uint64_t)` cast as appropriate.
+
+- `tests/touch/abi_s/phase0.als` adapts checked add/subtract, signed wire reads/writes, `am_wr_u32` and the arena object allocators to the shipped VM, value runtime and codec leaves. Its `am_val_is_fixnum`, `am_val_to_i59` and `am_val_get_i64` are standalone adapter witnesses for the core contracts instead, since no shipped leaf exports fixnum decoding to call; they spell the tag word the VM evaluator consumes, and the hosted lookup in `core_lookup.als` keeps its own private copy because the two links stay separate. The core contract tests retain their boundary and output-preservation assertions on that side, and the ABI check reads all eleven retired rows back from the compiler-emitted adapter header rather than dropping them.
+- Direct cases keep the freestanding byte loops covered now that no C arena object allocator reaches them. `am_memset` runs every offset from 0 through 7 at every length in 0 through 8, 16 and 24, once with zero and once with `0x5a`, and each case checks the poison on both sides of the fill. That matrix contains every fill the retired C arena padding cases reached, while `am_memcpy` and `am_memmove` keep their odd lengths and both overlap directions. The provenance cases run through `am_val_obj`, and the Typed Alien-S test helper keeps the unaligned-header case.
+- Don't read the padding cases as two spellings of one allocator. The uninitialized `phase0.als` adapter calls the shipped allocator, which clears the whole last word whenever the payload ends inside one, so that word's payload bytes don't survive; a word-aligned payload stays untouched. The native AArch64 test helper instead keeps the retired C helper's behavior and clears only the padding, so every payload byte keeps its poison. Both satisfy the contract, because an uninitialized caller has to write every payload byte, and each test pins the allocator it actually links.
 - `tests/touch/abi_s/core_codec.als` checks the original bytewise UTF-8 count semantics, distinct from execution-context string operations that charge work.
 - `tests/touch/abi_s/phase0_dev.als` supplies the development test HMAC using the shipped SHA-256 entry. Reload authentication stays in `ext/touch/core/am_reload_auth_s.als`.
 - The historical VM and reconciler oracles in `test_runtime_leaf_s.aln` compile each C source against headers from its own pinned revision.

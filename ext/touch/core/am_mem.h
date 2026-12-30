@@ -125,28 +125,18 @@ static inline bool am_ct_memeq(const uint8_t *a, const uint8_t *b, size_t n) {
     return diff == 0;
 }
 
-/* Little-endian wire loads and stores without unaligned struct casts. */
-
-/* Two's complement without implementation-defined casts. */
+/* Little-endian wire loads, and two's complement without implementation-defined casts. */
 static inline int64_t am_u64_to_i64(uint64_t u) {
     if (u <= (uint64_t)INT64_MAX) return (int64_t)u;
     return -(int64_t)(~u) - 1;
 }
 
-static inline int32_t am_u32_to_i32(uint32_t u) {
-    if (u <= 0x7FFFFFFFU) return (int32_t)u;
-    return -(int32_t)(~u) - 1;
-}
-
 #if (defined(AM_WASM_AOT_ONLY) && defined(__wasm32__)) || (!defined(__wasm__) && defined(__OPTIMIZE_SIZE__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && (defined(__clang__) || defined(__GNUC__)))
-/* Little-endian unaligned loads/stores via __builtin_memcpy (zero UB/aliasing issues). */
+/* Little-endian unaligned loads via __builtin_memcpy (zero UB/aliasing issues). */
 static inline uint16_t am_rd_u16(const uint8_t *p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }
 static inline uint32_t am_rd_u32(const uint8_t *p) { uint32_t v; __builtin_memcpy(&v, p, 4); return v; }
 static inline uint64_t am_rd_u64(const uint8_t *p) { uint64_t v; __builtin_memcpy(&v, p, 8); return v; }
 static inline int32_t  am_rd_i32(const uint8_t *p) { int32_t  v; __builtin_memcpy(&v, p, 4); return v; }
-static inline void am_wr_u32(uint8_t *p, uint32_t v) { __builtin_memcpy(p, &v, 4); }
-static inline void am_wr_u64(uint8_t *p, uint64_t v) { __builtin_memcpy(p, &v, 8); }
-static inline void am_wr_i32(uint8_t *p, int32_t v) { __builtin_memcpy(p, &v, 4); }
 #else
 static inline uint16_t am_rd_u16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -164,29 +154,12 @@ static inline uint64_t am_rd_u64(const uint8_t *p) {
 }
 
 static inline int32_t am_rd_i32(const uint8_t *p) {
-    return am_u32_to_i32(am_rd_u32(p));
+    uint32_t u = am_rd_u32(p);
+    return u <= 0x7FFFFFFFU ? (int32_t)u : -(int32_t)(~u) - 1;
 }
-
-static inline void am_wr_u32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xFFU);
-    p[1] = (uint8_t)((v >> 8) & 0xFFU);
-    p[2] = (uint8_t)((v >> 16) & 0xFFU);
-    p[3] = (uint8_t)((v >> 24) & 0xFFU);
-}
-
-static inline void am_wr_u64(uint8_t *p, uint64_t v) {
-    am_wr_u32(p, (uint32_t)(v & 0xFFFFFFFFULL));
-    am_wr_u32(p + 4, (uint32_t)(v >> 32));
-}
-
-static inline void am_wr_i32(uint8_t *p, int32_t v) {
-    am_wr_u32(p, (uint32_t)v);
-}
-
 #endif
 
 /* Length-delimited RFC 3629 UTF-8 (allows embedded U+0000). */
-
 #pragma GCC visibility push(hidden)
 int64_t am_codec_s_utf8(const uint8_t *s_base, int64_t s_len);
 #pragma GCC visibility pop
@@ -195,13 +168,10 @@ static inline bool am_utf8_valid(const uint8_t *s, size_t len) {
 }
 
 /* Checked signed 59-bit I_MOB arithmetic. */
-
 #define AM_I_MOB_MIN (-INT64_C(288230376151711744)) /* -2^58 */
 #define AM_I_MOB_MAX ( INT64_C(288230376151711743)) /*  2^58 - 1 */
 
-static inline bool am_i_mob_in_range(int64_t x) {
-    return x >= AM_I_MOB_MIN && x <= AM_I_MOB_MAX;
-}
+static inline bool am_i_mob_in_range(int64_t x) { return x >= AM_I_MOB_MIN && x <= AM_I_MOB_MAX; }
 
 static inline uint64_t am_abs_u64(int64_t x) {
     return (x >= 0) ? (uint64_t)x : ((uint64_t)(-(x + 1)) + 1ULL);

@@ -28,6 +28,19 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   has the name once it holds the lock, or is refused as locked (`PG-ERR-LOCKED`). It opens `pager.wal` only then. Where the
   system has no `flock`, nothing keeps a second opener away, as before.
   - On a file system without file numbers (some Windows ones) a vacuum now changes nothing and returns `PV-ERR-IDENT`.
+- **Touch headers drop their unused C helpers:** `am_mem.h`, `am_arena.h` and `am_aot_rt.h` lose 132 of their
+  828 lines (16%), and the release, dev and AOT-core Wasm modules stay byte-identical. Every `am_rt_*` and
+  `am_app_*` declaration, record and emitted C11 dependency remains, because live hosts or generated apps use
+  them, so this breaks only C code that called the retired inline helpers directly:
+  - Wire stores and arena objects: replace `am_wr_u32`, `am_wr_u64` and `am_wr_i32` with your own little-endian
+    byte stores, and replace `am_arena_init`, `am_arena_alloc_obj_header`, `am_arena_alloc_obj` and
+    `am_arena_alloc_obj_uninit` by assigning the `AmArena` fields and building objects through `am_rt_mk_*`.
+  - Values and budgets: replace `am_ptr_valid` with `am_val_obj`; replace `am_val_is_fixnum`, `am_val_to_i59`
+    and `am_val_get_i64` with an `am_val_tag` test, `am_u64_to_i64(v) / 8` and `am_i_mob_in_range`; and charge
+    `ctx->work` inline with `am_ctx_fail` instead of calling `am_ctx_charge_work`, as emitted C11 already does.
+  - Sole-caller closures: `am_align8`, `am_u32_to_i32`, `am_val_raw_ptr`, `am_vec_elems`, `am_vec_count` and
+    `am_i64_to_u64` are gone too. See [Touch memory compatibility](internals/touch-memory-compatibility.md)
+    for the exact replacement for each name and for the coverage that stayed.
 - **Touch C11 no longer includes the arena header:** Generated apps use the public execution-context record in
   `am_aot_rt.h`, retain inline fuel, depth and scalar comparisons, and preserve the first trap on direct vtable calls.
   Compiler checks cover the remaining runtime helper declarations and fresh/preexisting overflow and division traps.

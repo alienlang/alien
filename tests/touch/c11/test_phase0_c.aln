@@ -22,8 +22,8 @@
 ;; Real C helpers built from the shipped headers alone: the driver compiles
 ;; them with -Dstatic= -Dinline= and prefixes every symbol with c_, so one
 ;; link carries both sides and each case below checks both. Helpers that later
-;; header cleanups remove (add, sub, i64 wire words, u16 writer, memcmp,
-;; codepoint count, HMAC) have no C side and keep adapter-only coverage.
+;; header cleanups remove (add, sub, wire stores, memcmp, codepoint count, HMAC,
+;; arena objects, fixnum decoding) have no C side and keep adapter-only coverage.
 (extern-c c-in-range "c_am_i_mob_in_range" ((x i64)) -> bool)
 (extern-c c-mob-mul "c_am_mob_mul" ((a i64) (b i64) (out c-ptr)) -> bool)
 (extern-c c-mob-div "c_am_mob_div_trunc" ((a i64) (b i64) (out c-ptr)) -> i32)
@@ -33,26 +33,20 @@
 (extern-c c-mob-shrl "c_am_mob_shr_log" ((a i64) (b i64) (out c-ptr)) -> i32)
 (extern-c c-clamp "c_am_clamp_i64" ((x i64) (lo i64) (hi i64)) -> i64)
 (extern-c c-val-from "c_am_val_from_i59" ((x i64)) -> u64)
-(extern-c c-val-to "c_am_val_to_i59" ((v u64)) -> i64)
-(extern-c c-val-fix "c_am_val_is_fixnum" ((v u64)) -> bool)
 (extern-c c-val-truthy "c_am_val_truthy" ((v u64)) -> bool)
 (extern-c c-val-from-bool "c_am_val_from_bool" ((b i32)) -> u64)
 (extern-c c-rd-u16 "c_am_rd_u16" ((p c-ptr)) -> u32)
 (extern-c c-rd-u32 "c_am_rd_u32" ((p c-ptr)) -> u32)
 (extern-c c-rd-u64 "c_am_rd_u64" ((p c-ptr)) -> u64)
 (extern-c c-rd-i32 "c_am_rd_i32" ((p c-ptr)) -> i32)
-(extern-c c-wr-u32 "c_am_wr_u32" ((p c-ptr) (v u32)) -> void)
-(extern-c c-wr-u64 "c_am_wr_u64" ((p c-ptr) (v u64)) -> void)
-(extern-c c-wr-i32 "c_am_wr_i32" ((p c-ptr) (v i32)) -> void)
 (extern-c c-u64-to-i64 "c_am_u64_to_i64" ((u u64)) -> i64)
-(extern-c c-u32-to-i32 "c_am_u32_to_i32" ((u u32)) -> i32)
 (extern-c c-ct-memeq "c_am_ct_memeq" ((a c-ptr) (b c-ptr) (n u64)) -> bool)
 (extern-c c-utf8-valid "c_am_utf8_valid" ((s c-ptr) (n u64)) -> bool)
 (extern-c c-sha256 "c_am_sha256" ((d c-ptr) (n u64) (out c-ptr)) -> void)
-(extern-c c-arena-init "c_am_arena_init" ((a c-ptr) (base c-ptr) (cap u64) (id u32)) -> void)
 (extern-c c-arena-raw "c_am_arena_alloc_raw" ((a c-ptr) (n u64)) -> c-ptr)
-(extern-c c-arena-obj "c_am_arena_alloc_obj" ((a c-ptr) (tag u32) (n u32)) -> c-ptr)
-(extern-c c-arena-obj-u "c_am_arena_alloc_obj_uninit" ((a c-ptr) (tag u32) (n u32)) -> c-ptr)
+(extern-c c-hdr-memcpy "c_am_memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-hdr-memmove "c_am_memmove" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-hdr-memset "c_am_memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
 (extern-c c-prof-valid "c_am_profile_valid" ((p u32)) -> bool)
 (extern-c c-prof-views "c_am_profile_view_count" ((p u32)) -> u32)
 (extern-c c-prof-view-ok "c_am_profile_view_admitted" ((p u32) (k u32)) -> bool)
@@ -65,11 +59,9 @@
 (extern-c c-prop-def "c_am_prop_i32_default" ((id u32)) -> i32)
 (extern-c c-prop-valid "c_am_prop_i32_valid" ((id u32) (v i32)) -> bool)
 (extern-c c-arena-contains "c_am_arena_contains" ((ar c-ptr) (p c-ptr) (n u64)) -> bool)
-(extern-c c-ptr-valid "c_am_ptr_valid" ((ar c-ptr) (p c-ptr) (tag u32)) -> bool)
 (extern-c c-val-obj "c_am_val_obj" ((c c-ptr) (v u64) (tag i32)) -> c-ptr)
 (extern-c c-val-get-str "c_am_val_get_str" ((c c-ptr) (v u64) (bytes c-ptr) (n c-ptr)) -> bool)
 (extern-c c-val-get-vec "c_am_val_get_vec" ((c c-ptr) (v u64) (elems c-ptr) (n c-ptr)) -> bool)
-(extern-c c-val-get-i64 "c_am_val_get_i64" ((v u64) (out c-ptr)) -> bool)
 
 ;; Fail-closed assertion.
 (def- need! ((ok bool) (msg str)) -> i64 !io
@@ -103,7 +95,6 @@
     0
     (let* ((x (car xs)) (v (p0 "am_val_from_i59" x)) (cv (c-val-from x)))
       (need! (and (p0 "am_val_is_fixnum" v) (fx= (p0 "am_val_to_i59" v) x)) (cat "amval " (str x)))
-      (need! (and (c-val-fix cv) (fx= (c-val-to cv) x)) (cat "amval C " (str x)))
       (need! (= v cv) (cat "amval agree " (str x)))
       (check-amval-cases (cdr xs)))))
 
@@ -173,6 +164,8 @@
       (list 0 1 -1 42 -42 32767 -32768 -536870912 536870911 imin imax (fx+ imin 1) (fx- imax 1)))
     (need! (and (not (p0 "am_val_truthy" 1)) (not (p0 "am_val_truthy" 9))
                 (p0 "am_val_truthy" 17) (p0 "am_val_truthy" (p0 "am_val_from_i59" 0))) "truthy")
+    (need! (and (p0 "am_val_is_fixnum" (p0 "am_val_from_i59" 7)) (not (p0 "am_val_is_fixnum" 9))
+                (not (p0 "am_val_is_fixnum" 17))) "fixnum")
     (c-free rp)
     (c-free cp)
     0))
@@ -211,10 +204,7 @@
       (need! (and (fx= (ffi-read-u8 buf 0) 65) (fx= (ffi-read-u8 buf 1) 77)
                   (fx= (ffi-read-u8 buf 2) 66) (fx= (ffi-read-u8 buf 3) 80)
                   (fx= (p0 "am_rd_u32" buf) m-ambp)) "wire u32")
-      (c-wr-u32 buf m-ambp)
-      (need! (and (fx= (ffi-read-u8 buf 0) 65) (fx= (ffi-read-u8 buf 1) 77)
-                  (fx= (ffi-read-u8 buf 2) 66) (fx= (ffi-read-u8 buf 3) 80)
-                  (fx= (c-rd-u32 buf) m-ambp)) "wire u32 C")
+      (need! (fx= (c-rd-u32 buf) m-ambp) "wire u32 C")
       (p0 "am_wr_i64" buf imin)
       (need! (fx= (p0 "am_rd_i64" buf) imin) "wire i64"))
     (let ((abuf (xalloc 64)) (bad-base (xalloc 32)) (bad-used (xalloc 32)) (ok-ar (xalloc 32)))
@@ -232,21 +222,12 @@
                   (= (p0 "am_arena_alloc_raw" bad-used 8) 0) (= (p0 "am_arena_alloc_obj" bad-used 2 8) 0)
                   (= (p0 "am_arena_alloc_obj_uninit" bad-used 2 8) 0))
              "bad arenas")
-      (need! (and (= (c-arena-raw 0 8) 0) (= (c-arena-obj 0 2 8) 0)
-                  (= (c-arena-obj-u 0 2 8) 0)
-                  (= (c-arena-raw bad-base 8) 0) (= (c-arena-obj bad-base 2 8) 0)
-                  (= (c-arena-obj-u bad-base 2 8) 0)
-                  (= (c-arena-raw bad-used 8) 0) (= (c-arena-obj bad-used 2 8) 0)
-                  (= (c-arena-obj-u bad-used 2 8) 0))
+      (need! (and (= (c-arena-raw 0 8) 0) (= (c-arena-raw bad-base 8) 0) (= (c-arena-raw bad-used 8) 0))
              "bad arenas C")
       (need! (and (= (p0 "am_arena_alloc_obj" ok-ar 2 4294967295) 0) (= (p0 "am_arena_alloc_obj_uninit" ok-ar 2 4294967295) 0)
                   (= (p0 "am_arena_alloc_obj" ok-ar 2 4294967289) 0) (= (p0 "am_arena_alloc_obj_uninit" ok-ar 2 4294967289) 0)
                   (= (ffi-read-u64 ok-ar 16) 0))
              "arena wrap")
-      (need! (and (= (c-arena-obj ok-ar 2 4294967295) 0) (= (c-arena-obj-u ok-ar 2 4294967295) 0)
-                  (= (c-arena-obj ok-ar 2 4294967289) 0) (= (c-arena-obj-u ok-ar 2 4294967289) 0)
-                  (= (ffi-read-u64 ok-ar 16) 0))
-             "arena wrap C")
       ;; Test successful allocation too: uninitialized payload, canonical header, zero-filled object, and raw alignment.
       (ffi-write-u64 abuf 8 11936128518282651045)
       (p0 "am_arena_init" ok-ar abuf 64 5)
@@ -263,25 +244,16 @@
       (need! (and (= (p0 "am_arena_alloc_raw" ok-ar 3) (+ abuf 40)) (= (ffi-read-u64 ok-ar 16) 48)) "raw alignment")
       (need! (and (= (p0 "am_arena_alloc_raw" ok-ar 18446744073709551615) 0)
                   (= (ffi-read-u64 ok-ar 16) 48)) "raw alignment wrap")
-      ;; The same successful sequence through the real C helpers, on a fresh
-      ;; arena so adapter writes cannot mask a C zeroing fault.
+      ;; The real C raw allocator on a fresh arena, whose fields the test writes directly.
       (let ((cbuf (xalloc 64)) (car (xalloc 32)))
         (ffi-memset cbuf 165 64)
-        (ffi-write-u64 cbuf 8 11936128518282651045)
-        (c-arena-init car cbuf 64 5)
-        (need! (and (= (ffi-read-ptr car 0) cbuf) (= (ffi-read-u64 car 8) 64)
-                    (= (ffi-read-u64 car 16) 0) (= (ffi-read-u8 car 24) 5)) "arena init C")
-        (let ((obj (c-arena-obj-u car 2 9)))
-          (need! (and (= obj cbuf) (= (ffi-read-u8 obj 0) 2) (= (ffi-read-u8 obj 1) 5)
-                      (= (ffi-read-u32 obj 4) 9) (= (ffi-read-u8 obj 8) 165)
-                      (= (ffi-read-u64 car 16) 24)) "uninitialized object header and payload C"))
-        (ffi-write-u64 cbuf 32 11936128518282651045)
-        (let ((obj (c-arena-obj car 4 8)))
-          (need! (and (= obj (+ cbuf 24)) (= (ffi-read-u8 obj 0) 4) (= (ffi-read-u8 obj 1) 5)
-                      (= (ffi-read-u64 obj 8) 0) (= (ffi-read-u64 car 16) 40)) "zero-filled object C"))
-        (need! (and (= (c-arena-raw car 3) (+ cbuf 40)) (= (ffi-read-u64 car 16) 48)) "raw alignment C")
+        (ffi-write-ptr car 0 cbuf) (ffi-write-u64 car 8 64) (ffi-write-u64 car 16 40) (ffi-write-u8 car 24 5)
+        (need! (and (= (c-arena-raw car 3) (+ cbuf 40)) (= (ffi-read-u64 car 16) 48)
+                    (fx= (ffi-read-u8 cbuf 40) 165)) "raw alignment C")
+        (need! (and (= (c-arena-raw car 17) 0) (= (ffi-read-u64 car 16) 48)) "raw past capacity C")
         (need! (and (= (c-arena-raw car 18446744073709551615) 0)
                     (= (ffi-read-u64 car 16) 48)) "raw alignment wrap C")
+        (need! (and (= (c-arena-raw car 16) (+ cbuf 48)) (= (ffi-read-u64 car 16) 64)) "raw exact fit C")
         (c-free car) (c-free cbuf))
       (c-free ok-ar) (c-free bad-used) (c-free bad-base) (c-free abuf))
     (c-free wdyw) (c-free jefe) (c-free abz) (c-free abc) (c-free exp-hmac) (c-free exp-sha)
@@ -292,19 +264,18 @@
 (def- filled? ((p int) (n i64) (v i64)) -> bool !ffi
   (or (fx= n 0) (and (fx= (ffi-read-u8 p 0) v) (ffi-memeq p 0 p 1 (fx- n 1)))))
 
-;; One of the two C arena allocators, for a string object of n payload bytes.
+;; One of the two Typed Alien-S adapter arena allocators, for a string object of n payload bytes.
 (def- reserve ((a int) (zero bool) (n i64)) -> int !ffi
   (if zero (p0 "am_arena_alloc_obj" a 2 n) (p0 "am_arena_alloc_obj_uninit" a 2 n)))
 
-;; The same choice through the real C helpers.
-(def- c-reserve ((a int) (zero bool) (n i64)) -> int !ffi
-  (if zero (c-arena-obj a 2 n) (c-arena-obj-u a 2 n)))
-
 ;; Cases k and on, where k counts both allocators at each payload length. An object fits its arena exactly and no
-;; better, and only the padding, or all of it for the zeroing allocator, is cleared. The Typed Alien-S port clears
-;; the whole last word for an uninit sub-word tail (its caller must init every payload byte, so clearing more is
-;; allowed); the real C helpers clear only the pad bytes and keep their exact cases in check-c-arena-padding.
-;; The AArch64 differential program in r80_m4_mods now links Typed Alien-S allocators of its own.
+;; better. The zeroing allocator clears the payload and its padding. The uninitialized Phase 0 adapter calls the
+;; shipped allocator, which clears the whole last word whenever the payload ends inside one, so the payload bytes
+;; in that word don't keep their poison; a word-aligned payload stays untouched. Clearing more than the padding is
+;; allowed because the caller has to initialize every payload byte.
+;; The native AArch64 helper in r80_m4_mods isn't the same implementation, and it doesn't claim the same bytes. It
+;; keeps the retired C helper's behavior, where the uninitialized allocator clears only the padding and every
+;; payload byte keeps its poison. Each test therefore pins the allocator it actually links.
 (def- check-arena-padding ((m int) (a int) (k i64)) -> i64 (!io !ffi)
   (if (fx>= k 36)
     0
@@ -333,28 +304,6 @@
                   (fx= (ffi-read-u8 m total) 165))
              (cat "arena allocator, bytes and zeroing " (str (list n (if full 1 0)))))
       (check-arena-padding m a (fx+ k 1)))))
-
-;; The same padding cases through the real C helpers. The freestanding
-;; leg links the byte-loop build, so a skip planted in the am_mem.h loop
-;; fails here while the hosted builtin build stays green.
-(def- check-c-arena-padding ((m int) (a int) (k i64)) -> i64 (!io !ffi)
-  (if (fx>= k 36) 0
-    (let* ((n (fxshr k 1)) (full (fx= (fxand k 1) 1)) (total (fx+ 8 (fxand (fx+ n 7) -8))) (kept (if full 0 n)))
-      (ffi-memset a 165 32)
-      (c-arena-init a m (fx- total 1) 240)
-      (ffi-memset m 165 (fx+ total 1))
-      (need! (and (= (ffi-read-ptr a 0) m) (= (ffi-read-u64 a 8) (fx- total 1)) (= (ffi-read-u64 a 16) 0)
-                  (fx= (ffi-read-u8 a 24) 240))
-             (cat "arena init C " (str n)))
-      (need! (and (= (c-reserve a full n) 0) (= (ffi-read-u64 a 16) 0) (fx= (ffi-read-u8 m 0) 165)
-                  (filled? m (fx+ total 1) 165)
-                  (progn (ffi-write-u64 a 8 total) t) (= (c-reserve a full n) m) (= (ffi-read-u64 a 16) total)
-                  (fx= (ffi-read-u32 m 0) (fxor 2 (fxshl 240 8))) (fx= (ffi-read-u32 m 4) n)
-                  (filled? (+ m 8) kept 165)
-                  (filled? (+ m (fx+ 8 kept)) (fx- (fx- total 8) kept) 0)
-                  (fx= (ffi-read-u8 m total) 165))
-             (cat "arena allocator, bytes and zeroing C " (str (list n (if full 1 0)))))
-      (check-c-arena-padding m a (fx+ k 1)))))
 
 ;; One arena bound row against the real C helper.
 (def- check-c-arena-rows ((ar int) (rows (list (vec int)))) -> i64 (!io !ffi)
@@ -392,15 +341,14 @@
     (ffi-write-u8 mem 0 6)
     (ffi-write-u8 mem 1 7)
     (ffi-write-u8 mem 4 16)
-    (need! (c-ptr-valid ar mem 6) "C valid pair header")
     (need! (= (c-val-obj ctx (+ mem 6) 6) mem) "C pair length 16")
     (ffi-write-u8 mem 4 8)
     (need! (= (c-val-obj ctx (+ mem 6) 6) 0) "C pair length 8 rejected")
+    (ffi-write-u8 mem 4 16)
     (ffi-write-u8 mem 1 8)
-    (need! (not (c-ptr-valid ar mem 6)) "C wrong arena id")
+    (need! (= (c-val-obj ctx (+ mem 6) 6) 0) "C wrong arena id")
     (ffi-write-u8 mem 1 7)
-    (need! (not (c-ptr-valid ar (+ mem 1) 6)) "C unaligned header")
-    (need! (not (c-ptr-valid ar mem 2)) "C wrong tag")
+    (need! (= (c-val-obj ctx (+ mem 2) 2) 0) "C wrong header tag")
     ;; Vector, struct and vnode shapes.
     (ffi-write-u8 mem 0 3)
     (ffi-write-u8 mem 4 7)
@@ -446,9 +394,11 @@
       (c-free np) (c-free bp))
     (let ((rp (xalloc 8)))
       (ffi-write-u64 rp 0 12345)
-      (need! (and (c-val-get-i64 (c-val-from 42) rp) (fx= (ffi-read-i64-fx rp 0) 42)) "C integer reader")
+      (need! (and (p0 "am_val_get_i64" (c-val-from 42) rp) (fx= (ffi-read-i64-fx rp 0) 42)) "integer reader")
       (ffi-write-u64 rp 0 12345)
-      (need! (and (not (c-val-get-i64 9 rp)) (fx= (ffi-read-i64-fx rp 0) 12345)) "C integer reader refuses bool")
+      (need! (and (not (p0 "am_val_get_i64" 9 rp)) (fx= (ffi-read-i64-fx rp 0) 12345)) "integer reader refuses bool")
+      (need! (and (not (p0 "am_val_get_i64" 2305843009213693952 rp)) (fx= (ffi-read-i64-fx rp 0) 12345))
+             "integer reader refuses a fixnum past the admitted range")
       (c-free rp))
     (c-free ctx) (c-free vmem) (c-free mem) (c-free ar)
     0))
@@ -462,7 +412,7 @@
 (def- lend-spaces! ((ctx int) (ars int) (mem int) (i i64)) -> i64 !ffi
   (if (fx= i 8) 0
     (let ((ar (+ ars (* i 32))) (base (+ mem (* i 80))))
-      (c-arena-init ar base 64 (fx+ 10 i))
+      (p0 "am_arena_init" ar base 64 (fx+ 10 i))
       (ffi-write-u64 ar 16 48)
       (string-at! base (fx+ 10 i) 0)
       (string-at! (+ base 40) (fx+ 10 i) 0)
@@ -511,11 +461,10 @@
       (need! (= (found ctx far) 0) (cat "C lookup outside all " (str (car ns)) " arenas"))
       (check-lent ctx mem far (cdr ns)))))
 
-;; The C arena initializer and allocators over poisoned memory, both sides.
+;; The adapter arena initializer and allocators over poisoned memory.
 (def- test-arena-allocators () -> i64 (!io !ffi)
   (let ((m (xalloc 64)) (a (xalloc 32)))
     (check-arena-padding m a 0)
-    (check-c-arena-padding m a 0)
     (c-free a) (c-free m)
     0))
 
@@ -617,24 +566,67 @@
       (c-free status)
       (check-traps (cdr calls)))))
 
-;; Clamp, the remaining wire words, the two-complement converters, bool
-;; construction, truthiness and fixnum tests: every C helper in this group
-;; still ships, so each case checks the C side as well as the adapter.
+;; A superset of every fill the retired C arena padding matrix reached. That matrix
+;; asked the zeroing allocator for word-aligned zero fills of 0, 8, 16 and 24 bytes, and
+;; asked the uninitialized allocator for the zero pad that finishes the word from each
+;; nonzero offset within it. This one takes every offset from 0 through 7 at every
+;; length in 0 through 8, 16 and 24, once with zero and once with 0x5a. Each case starts
+;; from poison and then checks the whole buffer, so a fill that runs short, starts late
+;; or writes past either end fails. Case k counts offsets within lengths within fills.
+(def- check-c-memset-fills ((buf int) (k i64)) -> i64 (!io !ffi)
+  (if (fx>= k 176) 0
+    (let* ((j (fx- k (fx* 88 (fx/ k 88)))) (v (fx* 90 (fx/ k 88))) (off (fxand j 7))
+           (n (nth (fxshr j 3) (list 0 1 2 3 4 5 6 7 8 16 24))))
+      (ffi-memset buf 165 64)
+      (need! (and (= (c-hdr-memset (+ buf off) v n) (+ buf off)) (filled? buf off 165)
+                  (filled? (+ buf off) n v) (filled? (+ buf (fx+ off n)) (fx- 64 (fx+ off n)) 165))
+             (cat "memset length " (str n) " at offset " (str off) " with " (str v) " C"))
+      (check-c-memset-fills buf (fx+ k 1)))))
+
+;; The real C memory helpers, including the full fill matrix above and both overlap
+;; directions. The freestanding leg links the byte loops, so a skip planted in an
+;; am_mem.h loop fails here while the hosted builtin build stays green.
+(def- test-c-memory () -> i64 (!io !ffi)
+  (let* ((buf (xalloc 64)) (src (mk-bytes (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19)))
+         (fwd (mk-bytes (list 1 2 1 2 3 4 5 6 7 8 9 10 13 14 15 16 17 18 19))))
+    (ffi-memset buf 165 64)
+    (need! (and (= (c-hdr-memset buf 90 13) buf) (filled? buf 13 90) (fx= (ffi-read-u8 buf 13) 165)) "memset C")
+    (need! (and (= (c-hdr-memset buf 7 0) buf) (fx= (ffi-read-u8 buf 0) 90)) "memset empty C")
+    (check-c-memset-fills buf 0)
+    (ffi-memset buf 165 64)
+    (need! (and (= (c-hdr-memcpy (+ buf 3) src 19) (+ buf 3)) (ffi-memeq buf 3 src 0 19)
+                (fx= (ffi-read-u8 buf 2) 165) (fx= (ffi-read-u8 buf 22) 165)) "memcpy C")
+    (need! (and (= (c-hdr-memcpy buf src 0) buf) (fx= (ffi-read-u8 buf 0) 165)) "memcpy empty C")
+    (c-hdr-memcpy buf src 19)
+    (need! (and (= (c-hdr-memmove (+ buf 2) buf 10) (+ buf 2)) (ffi-memeq buf 0 fwd 0 19)) "memmove overlap up C")
+    (c-hdr-memcpy buf src 19)
+    (need! (and (= (c-hdr-memmove buf (+ buf 2) 10) buf) (ffi-memeq buf 0 src 2 10)
+                (fx= (ffi-read-u8 buf 10) 11)) "memmove overlap down C")
+    (need! (and (= (c-hdr-memmove buf buf 19) buf) (= (c-hdr-memmove buf src 0) buf)) "memmove same and empty C")
+    (c-free fwd) (c-free src) (c-free buf)
+    0))
+
+;; Clamp, the wire loads over adapter stores, conversion, bool construction and
+;; truthiness. The signed load also covers the conversion its portable branch inlines.
 (def- test-clamp-wire-vals () -> i64 (!io !ffi)
   (let ((buf (xalloc 16)))
     (need! (and (not (c-val-truthy 1)) (not (c-val-truthy 9))
                 (c-val-truthy 17) (c-val-truthy (c-val-from 0))) "truthy C")
-    (need! (and (c-val-fix (c-val-from 7)) (not (c-val-fix 9)) (not (c-val-fix 17))) "fixnum C")
     (need! (and (fx= (c-clamp 5 0 10) 5) (fx= (c-clamp -3 0 10) 0) (fx= (c-clamp 30 0 10) 10)
                 (fx= (c-clamp -5 -10 -1) -5) (fx= (c-clamp -20 -10 -1) -10) (fx= (c-clamp 0 -10 -1) -1)) "clamp C")
-    (c-wr-u64 buf 578437695752307201)
+    (p0 "am_wr_i64" buf 578437695752307201)
     (need! (and (fx= (ffi-read-u8 buf 0) 1) (fx= (ffi-read-u8 buf 7) 8) (= (c-rd-u64 buf) 578437695752307201)) "wire u64 C")
-    (c-wr-u32 buf 305419896)
+    (p0 "am_wr_u32" buf 305419896)
     (need! (and (fx= (c-rd-u16 buf) 22136) (fx= (c-rd-u32 buf) 305419896)) "wire u16 u32 C")
-    (c-wr-i32 buf -123456)
+    (p0 "am_wr_u32" buf 4294843840)
     (need! (fx= (c-rd-i32 buf) -123456) "wire i32 C")
-    (need! (and (fx= (c-u64-to-i64 5) 5) (fx= (c-u64-to-i64 18446744073709551615) -1)
-                (fx= (c-u32-to-i32 5) 5) (fx= (c-u32-to-i32 4294967295) -1)) "convert C")
+    (p0 "am_wr_u32" buf 4294967295)
+    (need! (fx= (c-rd-i32 buf) -1) "wire i32 all ones C")
+    (p0 "am_wr_u32" buf 2147483648)
+    (need! (fx= (c-rd-i32 buf) -2147483648) "wire i32 minimum C")
+    (p0 "am_wr_u32" buf 5)
+    (need! (and (fx= (c-rd-i32 buf) 5) (fx= (c-u64-to-i64 5) 5)
+                (fx= (c-u64-to-i64 18446744073709551615) -1)) "convert C")
     (need! (and (= (c-val-from-bool 1) 17) (= (c-val-from-bool 0) 9)) "from bool C")
     (c-free buf)
     0))
@@ -757,6 +749,7 @@
         "AM_BP_SCROLL_RESTORE" "AM_PROP_SCROLL_CONTENT_H" "AM_PROP_TEST_ID"
         "AM_MAX_PRESENT_DEPTH")
       (progn
+        (test-c-memory)
         (test-clamp-wire-vals)
         (test-c-provenance)
         (test-c-spaces)

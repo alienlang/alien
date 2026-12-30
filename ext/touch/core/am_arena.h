@@ -9,20 +9,7 @@
 extern "C" {
 #endif
 
-static inline size_t am_align8(size_t n) {
-    return (n + 7U) & ~(size_t)7U;
-}
-
-static inline void am_arena_init(AmArena *a, uint8_t *base, size_t cap, uint8_t arena_id) {
-    a->base = base;
-    a->cap = cap;
-    a->used = 0;
-    a->arena_id = arena_id;
-}
-
-static inline void am_arena_reset(AmArena *a) {
-    a->used = 0;
-}
+static inline void am_arena_reset(AmArena *a) { a->used = 0; }
 
 /* True iff [p, p + n) lies inside the used region [base, base + used).
  * Single unsigned range subtraction catches p < base via wraparound. */
@@ -35,7 +22,7 @@ AM_OUT_LINK bool am_arena_contains(const AmArena *a, const void *p, size_t n) {
 }
 #endif
 
-/* Allocates an 8-byte aligned raw block (no header). Returns NULL on OOM. */
+/* Allocates an 8-byte aligned raw block (no header; objects come from the value runtime). NULL on OOM. */
 #if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
 void *am_arena_alloc_raw(AmArena *a, size_t bytes);
 #else
@@ -43,7 +30,7 @@ AM_OUT_LINK void *am_arena_alloc_raw(AmArena *a, size_t bytes) {
     if (a == NULL || a->base == NULL || a->used > a->cap) {
         return NULL;
     }
-    size_t need = am_align8(bytes);
+    size_t need = (bytes + 7U) & ~(size_t)7U;
     if (need < bytes || need > a->cap - a->used) {
         return NULL;
     }
@@ -52,49 +39,6 @@ AM_OUT_LINK void *am_arena_alloc_raw(AmArena *a, size_t bytes) {
     return p;
 }
 #endif
-
-/* Reserve a header and aligned payload without touching payload bytes. */
-static inline AmObjHdr *am_arena_alloc_obj_header(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
-    size_t total = 8U + (size_t)payload_len;
-    if (total < (size_t)payload_len) return NULL;
-    AmObjHdr *h = (AmObjHdr *)am_arena_alloc_raw(a, total);
-    if (h != NULL) {
-        AmObjHdr hdr = {kind_tag, a->arena_id, 0, payload_len};
-        *h = hdr;
-    }
-    return h;
-}
-
-/* Allocates a headered object with payload_len payload bytes (zero-filled). */
-static inline AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
-    AmObjHdr *h = am_arena_alloc_obj_header(a, kind_tag, payload_len);
-    if (h != NULL) am_memset((uint8_t *)h + 8U, 0, am_align8((size_t)payload_len));
-    return h;
-}
-
-/* The caller initializes the payload; only the trailing alignment pad is cleared. */
-static inline AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
-    AmObjHdr *h = am_arena_alloc_obj_header(a, kind_tag, payload_len);
-    if (h != NULL) {
-        size_t pad = am_align8((size_t)payload_len) - (size_t)payload_len;
-        if (pad != 0U) am_memset((uint8_t *)h + 8U + payload_len, 0, pad);
-    }
-    return h;
-}
-
-/* Check alignment, arena provenance, tag and bounds before admitting an object. */
-static inline bool am_ptr_valid(const AmArena *a, const void *p, uint8_t kind_tag) {
-    if (((uintptr_t)p & 7U) != 0U) return false;
-    if (!am_arena_contains(a, p, 8U)) return false;
-    const AmObjHdr *h = (const AmObjHdr *)p;
-    if (h->kind_tag != kind_tag) return false;
-    if (h->arena_id != a->arena_id) return false;
-    return am_arena_contains(a, p, 8U + (size_t)h->payload_len);
-}
-
-/* ========================================================================= */
-/* Execution context and provenance-checked AmVal access                     */
-/* ========================================================================= */
 
 static inline int am_ctx_fail(AmExecCtx *ctx, int err) {
     if (ctx != NULL && ctx->trap == 0) ctx->trap = err;
@@ -113,32 +57,18 @@ static inline const AmArena *am_ctx_space_of(const AmExecCtx *ctx, const void *p
     return NULL;
 }
 
-static inline AmVal *am_vec_elems(AmObjHdr *h) { return (AmVal *)(void *)((uint8_t *)h + 8); }
-static inline uint32_t am_vec_count(const AmObjHdr *h) { return h->payload_len / 8U; }
 static inline AmVal *am_struct_fields(AmStructObj *s) { return (AmVal *)(void *)(s + 1); }
 
 /* am_val_obj resolves v to its checked header or NULL; the typed accessors return false instead. */
 #if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
-int am_ctx_charge_work(AmExecCtx *ctx, int64_t units);
 AmObjHdr *am_val_obj(const AmExecCtx *ctx, AmVal v, AmValTag tag);
 bool am_val_get_str(const AmExecCtx *ctx, AmVal v, const uint8_t **bytes, uint32_t *len);
 bool am_val_get_vec(const AmExecCtx *ctx, AmVal v, AmVal **elems, uint32_t *count);
-bool am_val_get_i64(AmVal v, int64_t *out);
 #else
-AM_OUT_LINK int am_ctx_charge_work(AmExecCtx *ctx, int64_t units) {
-    if (units < 0) units = 0;
-    if (ctx->work < units) {
-        ctx->work = 0;
-        return am_ctx_fail(ctx, AM_ERR_FUEL);
-    }
-    ctx->work -= units;
-    return AM_OK;
-}
-
 /* Fuses space lookup with header/payload bounds using one unsigned offset. */
 AM_SHARED(AM_OUT_LINK, AmObjHdr *, am_val_obj, (const AmExecCtx *ctx, AmVal v, AmValTag tag)) {
     if (am_val_tag(v) != tag) return NULL;
-    void *p = am_val_raw_ptr(v); /* & ~7U guarantees 8-byte alignment */
+    void *p = (void *)(uintptr_t)(v & ~AM_TAG_MASK); /* masking guarantees 8-byte alignment */
     const AmArena *s = am_ctx_space_of(ctx, p);
     if (s == NULL) return NULL;
     size_t off = (size_t)((uintptr_t)p - (uintptr_t)s->base);
@@ -167,22 +97,11 @@ AM_OUT_LINK bool am_val_get_str(const AmExecCtx *ctx, AmVal v, const uint8_t **b
 AM_OUT_LINK bool am_val_get_vec(const AmExecCtx *ctx, AmVal v, AmVal **elems, uint32_t *count) {
     AmObjHdr *h = am_val_obj(ctx, v, AM_TAG_VEC);
     if (h == NULL) return false;
-    *elems = am_vec_elems(h);
-    *count = am_vec_count(h);
-    return true;
-}
-
-AM_OUT_LINK bool am_val_get_i64(AmVal v, int64_t *out) {
-    if (!am_val_is_fixnum(v)) return false;
-    int64_t x = am_val_to_i59(v);
-    if (!am_i_mob_in_range(x)) return false;
-    *out = x;
+    *elems = (AmVal *)(void *)((uint8_t *)h + 8);
+    *count = h->payload_len / 8U;
     return true;
 }
 #endif
-
-/* The two's-complement bits of an I_MOB value. */
-static inline uint64_t am_i64_to_u64(int64_t x) { return (uint64_t)x; }
 
 #ifdef __cplusplus
 }

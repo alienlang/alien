@@ -104,14 +104,13 @@
 (def- anim-record? ((name str)) -> bool
   (member name '("AmAnimEngine" "AmAnimOut" "AmAnimHandle" "AmSpringConfig" "AmHeroRect")))
 
-;; Only these Phase 0 helpers lack a shipped C declaration.
+;; Only these helpers lack a shipped C declaration. Their Typed Alien-S adapters keep every
+;; row checked against the compiler-emitted header in check-adapters, so the live C inventory
+;; and the adapter inventory together still cover the whole table.
 (def- retired-helper? ((name str)) -> bool
-  (member name '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64")))
-
-;; Check these adapter declarations independently of the live C declaration inventory.
-(def- adapter-helper? ((name str)) -> bool
-  (or (retired-helper? name)
-      (member name '("am_wr_u32" "am_arena_init" "am_arena_alloc_obj" "am_arena_alloc_obj_uninit"))))
+  (member name '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64" "am_wr_u32" "am_arena_init"
+                 "am_arena_alloc_obj" "am_arena_alloc_obj_uninit" "am_val_to_i59" "am_val_is_fixnum"
+                 "am_val_get_i64")))
 
 ;; Exact emitted declarations. Whole-register lengths and tags are separate from the narrow driver projection.
 (def- codec-fns () -> (list any)
@@ -235,9 +234,9 @@
 
 ;; Exact baseline counts from preprocessing the former assertions, per active build.
 (def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
-  (cond ((eq phase 'phase0) '(2 7 42 28))
+  (cond ((eq phase 'phase0) '(2 7 42 22))
         ((eq phase 'anim) (if wasm '(5 24 0 6) '(5 26 0 6)))
-        (t (nth bits '((43 334 56 74) (39 324 54 57) (43 334 56 65) (39 324 54 56))))))
+        (t (nth bits '((43 334 56 73) (39 324 54 56) (43 334 56 64) (39 324 54 55))))))
 
 ;; Each header is forced into the compiler's input in dependency order.
 (def- includes ((names (list str))) -> (list str)
@@ -400,9 +399,9 @@
 ;; Project the Phase 0 fixture signatures to the types used by the Alien-S adapters.
 (def- adapter-rows ((rows (list any))) -> (list any)
   (cond ((null rows) nil)
-        ((adapter-helper? (car (car rows)))
+        ((retired-helper? (car (car rows)))
          (let* ((r (car rows)) (name (car r))
-                (types (cond ((member name '("am_mob_add" "am_mob_sub")) (cons 'i32 (cdr (cddr r))))
+                (types (cond ((member name '("am_mob_add" "am_mob_sub" "am_val_is_fixnum" "am_val_get_i64")) (cons 'i32 (cdr (cddr r))))
                              ((equal name "am_arena_init") '(void (* u8) (* u8) size u32))
                              ((member name '("am_arena_alloc_obj" "am_arena_alloc_obj_uninit")) '((* void) (* void) u32 u32))
                              (t (cddr r)))))
@@ -421,13 +420,15 @@
     (let* ((flags (list "-include" hdr)) (stem (cat dir "/adapter-info"))
            (text (h/compile-info cc flags stem (not (h/compiler-clang cc)))) (full (not (null text)))
            (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
-           (bad (+ (same "Phase 0 adapter prototype count" 8 (len rows))
+           (bad (+ (same "Phase 0 adapter prototype count" 11 (len rows))
                    (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) rows 0))))
       (+ bad (if (and full (= bad 0))
                (drift-controls "Phase 0 adapter" info 8 nil (map) decls
                  '((fn "am_mob_add" i64 i64 i64 (* i64)) (fn "am_mob_sub" void i64 i64 (* i64))
                    (fn "am_wr_i64" void (* u8) i32) (fn "am_rd_i64" i32 (*c u8))
-                   (fn "am_arena_init" void (* u8) (* u8) size u8))) 0)))))
+                   (fn "am_arena_init" void (* u8) (* u8) size u8) (fn "am_wr_u32" void (* u8) u16)
+                   (fn "am_arena_alloc_obj" (* void) (* void) u8 u32) (fn "am_val_to_i59" i32 u64)
+                   (fn "am_val_is_fixnum" i64 u64) (fn "am_val_get_i64" i32 u64 (* i32)))) 0)))))
 
 ;; The driver inventory stays independent of the emitted prototype facts.
 (def- codec-fn-names ((rows (list any))) -> (list str)

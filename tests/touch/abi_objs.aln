@@ -297,7 +297,7 @@
   (def- phase-address-names () -> (list str)
     '("am_i_mob_in_range" "am_mob_add" "am_mob_sub" "am_mob_mul" "am_mob_div_trunc" "am_mob_mod_trunc"
       "am_mob_shl" "am_mob_shr_arith" "am_mob_shr_log" "am_val_from_i59" "am_val_to_i59" "am_val_is_fixnum"
-      "am_val_is_bool" "am_val_truthy" "am_wr_u32" "am_rd_u32" "am_wr_i64" "am_rd_i64" "am_arena_init"
+      "am_val_is_bool" "am_val_truthy" "am_val_get_i64" "am_wr_u32" "am_rd_u32" "am_wr_i64" "am_rd_i64" "am_arena_init"
       "am_arena_alloc_raw" "am_arena_alloc_obj" "am_arena_alloc_obj_uninit" "am_prop_i32_valid"))
 
   (def- privatize ((names (list str)) (src str)) -> str

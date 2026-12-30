@@ -144,7 +144,7 @@
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
 ;; when it is missing, so the gate does not report a compilation FAIL on a
-;; host where no C compiler is installed (Neon R2 L-2).
+;; host where no C compiler is installed.
 (def- phase0 ((dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((alien-bin (cat dir "/phase0-alien"))
          (c-bin (cat dir "/phase0-c"))
@@ -178,10 +178,10 @@
                ((not c?) 0)
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
                (t 1)))
-         ;; Run the same cases with the bridge compiled freestanding (-ffreestanding makes __STDC_HOSTED__ 0, and
-         ;; -fno-builtin keeps the loop): the hosted build above takes the am_mem.h compiler-builtin path, so only
-         ;; this leg exercises the real freestanding byte loop behind am_arena_alloc_obj and
-         ;; am_arena_alloc_obj_uninit.
+         ;; Run the same cases with the C helpers compiled freestanding (-ffreestanding makes __STDC_HOSTED__ 0,
+         ;; and -fno-builtin keeps the loops): the hosted build above takes the am_mem.h compiler-builtin path, so
+         ;; only this leg exercises the real freestanding byte loops. The direct am_memset, am_memcpy and
+         ;; am_memmove cases reach them, because the arena cases call the Typed Alien-S adapters in both legs.
          (free-bin (cat dir "/phase0-c-free"))
          (f8 (cond
                ((not c?) 0)
@@ -396,7 +396,7 @@
 ;; with and without `-DALIEN_TOUCH_RELEASE`), compiles the Java host side,
 ;; and runs both Java smoke suites under `-Xcheck:jni`. Verifies
 ;; `<jdk>/include/jni.h` exists before invoking clang; transparently
-;; [SKIP]s with a clear message if not (Neon R2 H-1).
+;; [SKIP]s with a clear message if not.
 (def- android-suite-with ((dir str) (assets str) (clang str) (javac str) (java str))
   -> i64 (!io !exec !fs !fs-ro)
   (let* (
@@ -686,7 +686,7 @@
 
 ;; List every mobile-adjacent .aln and .als source file under lib/touch,
 ;; examples/touch, tests/touch, bench/touch, and bench/touch/workloads
-;; so alien-fmt --check enforces formatting on the full surface (Neon L1).
+;; so alien-fmt --check enforces formatting on the full surface.
 (def- all-mobile-aln-files () -> (list str) !fs-ro
   (append (module-paths (pure-touch-modules)) (aot-parity-files) (cli-wave1a-files)
           (mobile-unit-files) (mobile-leaf-files) (mobile-host-files) (mobile-c11-files) (mobile-bench-files)))

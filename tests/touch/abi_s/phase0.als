@@ -39,6 +39,13 @@
 (def am_val_is_bool ((v u64)) -> i32 (return (if (or (= v 9) (= v 17)) 1 0)))
 (def am_val_truthy ((v u64)) -> i32 (return (if (or (= v 1) (= v 9)) 0 1)))
 
+;; Decode only I_MOB fixnums, as the hosted lookup does. A rejected value does not change the output.
+(def am_val_get_i64 ((v u64) (out (ptr i64 mut))) -> i32
+  (let ((x i64 (sar v 3)))
+    (if (or (!= (bit-and v 7) 0) (!= (sar (shl x 5) 5) x)) (return 0))
+    (ptr-put-i64! out 0 x)
+    (return 1)))
+
 ;; Wire access uses the unaligned readers and writers of the shipped codec.
 (def am_wr_u32 ((p (ptr u8 mut)) (v u32)) -> void (call-leaf wr32 (ptr-addr p) v) (return))
 (def am_rd_u32 ((p (ptr u8))) -> u32 (return (call-leaf rd32 (ptr-addr p))))

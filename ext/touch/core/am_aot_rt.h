@@ -25,14 +25,10 @@ typedef enum {
 #define AM_FALSE        UINT64_C(9)   /* (1 << 3) | 1 */
 #define AM_TRUE         UINT64_C(17)  /* (2 << 3) | 1 */
 
-static inline AmValTag am_val_tag(AmVal v) {
-    return (AmValTag)(v & AM_TAG_MASK);
-}
-
-static inline bool am_val_is_fixnum(AmVal v) { return am_val_tag(v) == AM_TAG_FIXNUM; }
+static inline AmValTag am_val_tag(AmVal v) { return (AmValTag)(v & AM_TAG_MASK); }
 static inline bool am_val_truthy(AmVal v)    { return v != AM_NIL && v != AM_FALSE; }
 
-/* ISO C11 portable 61-bit two's-complement fixnum encode/decode (zero UB). */
+/* ISO C11 portable 61-bit two's-complement fixnum encoding (zero UB). */
 static inline AmVal am_val_from_i59(int64_t x) {
     uint64_t u = (x >= 0)
         ? (uint64_t)x
@@ -40,22 +36,7 @@ static inline AmVal am_val_from_i59(int64_t x) {
     return u << 3;
 }
 
-static inline int64_t am_val_to_i59(AmVal v) {
-    uint64_t u = (v >> 3) & ((UINT64_C(1) << 61) - UINT64_C(1));
-    if (u < (UINT64_C(1) << 60)) {
-        return (int64_t)u;
-    }
-    uint64_t mag = (UINT64_C(1) << 61) - u;
-    return -(int64_t)(mag - UINT64_C(1)) - 1;
-}
-
-static inline AmVal am_val_from_bool(bool b) {
-    return b ? AM_TRUE : AM_FALSE;
-}
-
-static inline void *am_val_raw_ptr(AmVal v) {
-    return (void *)(uintptr_t)(v & ~AM_TAG_MASK);
-}
+static inline AmVal am_val_from_bool(bool b) { return b ? AM_TRUE : AM_FALSE; }
 
 enum {
     AM_ARENA_FRAME   = 0,
@@ -246,7 +227,6 @@ typedef struct {
 } AmAotVTable;
 
 /* Runtime helpers called by emitted C11. */
-
 AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
                       const uint8_t *utf8, uint32_t byte_len, int *err);
 int   am_rt_const_str_reserve(AmExecCtx *ctx, uint32_t str_count, uint64_t str_arena_bytes);
@@ -290,7 +270,6 @@ AmVal am_rt_i59_clamp(AmExecCtx *ctx, AmVal x, AmVal lo, AmVal hi, int *err);
 AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t type_tag, int *err);
 
 /* Host API (am_runtime.c). */
-
 AmApp *am_app_create(uint32_t host_policy_mask);
 void   am_app_destroy(AmApp *app);
 
