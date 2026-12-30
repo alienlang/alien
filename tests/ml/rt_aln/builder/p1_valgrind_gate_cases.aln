@@ -494,7 +494,8 @@
            (text (sh/read-file-or started "")) (ids (s/split-str (s/trim text) " ")))
       (if (sh/exists-p started) (sys-unlink started) nil)
       (+ ran (check (cat label ": started " text) (and (fx= (len ids) n) (all-gone ids)))
-         (check (cat label ": the gate left a file") (null (sys-readdir temp)))))))
+         (let ((left (sys-readdir temp)))
+           (check (cat label ": the gate left a file: " (string-join left ", ")) (null left)))))))
 
 ;; Shell command that starts the gate, waits until the file $0 is there, and sends the gate a signal.
 (def- signalled ((signal str)) -> str
@@ -691,14 +692,28 @@
        (expect "no fault with other tools first in PATH" dir nil (append vars (list gate valgrind exe "clean")) 0 -1 (list "[PASS]" "1 process(es)"))
        (check "the gate ran a tool from PATH" (fx= (len (sys-readdir bin)) (len names))))))
 
-;; A real process under Memcheck that leaves its parent and its session is gone after a signal and after the time limit. The
-;; signal comes when the process runs, but the time limit has to leave enough time to start it, so it is not at every setting.
+;; A real process under Memcheck that leaves its parent and its session is gone after a signal and after the time limit.
+;; Valgrind creates and unlinks $TMPDIR/valgrind_proc_* files whenever a program starts. The shell in its own session
+;; writes its PID after the last start and execs nothing more. The wrapper polls for the PID file before sending the
+;; signal, but sends it anyway if none of the 600 polls sees a nonempty file (about 30 s). Seeing the PID before the
+;; signal keeps the signal out of Valgrind's startup file window. The 8 s time-limit case runs at one setting and
+;; does not wait for the PID before stopping the run. Both cases require the recorded process to be gone and TMPDIR
+;; to be empty after the gate exits. The shell reads from a FIFO that only this test keeps open for writing, so it
+;; ends with the test even if the gate fails to kill it. It opens the FIFO for both first, because opening for
+;; reading alone waits for a writer.
 (def- live-stop-checks ((dir str) (gate str) (valgrind str) (all bool)) -> i64 (!fs !fs-ro !exec !try)
-  (let* ((started (sh/path-join dir "live.started"))
-         (command (list gate valgrind "--allow-exec" "/bin/sh" "-c" "setsid sleep 600 & echo $! >\"$0\"; exit 0" started)))
-    (+ (stopped "SIGTERM under Memcheck" dir "120" started 1 (append (list "/bin/sh" "-c" (signalled "TERM") started) command)
-                (list "[FAIL]" "stopped by signal 15"))
-       (if all (stopped "time limit under Memcheck" dir "8" started 1 command (list "[FAIL]" "time limit exceeded")) 0))))
+  (let* ((started (sh/path-join dir "live.started")) (fifo (sh/path-join dir "live.fifo"))
+         (made (sh/exec-cmd (list "mkfifo" fifo) ""))
+         (fd (if (fx= (at made 0) 0) (fd-open fifo 2 0) (error (cat "p1_valgrind_gate: mkfifo failed: " (at made 2)))))
+         (command (list gate valgrind "--allow-exec" "/bin/sh" "-c"
+                        "setsid /bin/sh -c 'exec 3<>\"$1\" 4<\"$1\" 3>&-; echo $$ >\"$0\"; read _ <&4' \"$0\" \"$1\" & exit 0" started fifo)))
+    (if (fx< fd 0) (error "p1_valgrind_gate: cannot open the FIFO") nil)
+    (let ((n (+ (stopped "SIGTERM under Memcheck" dir "120" started 1 (append (list "/bin/sh" "-c" (signalled "TERM") started) command)
+                         (list "[FAIL]" "stopped by signal 15"))
+                (if all (stopped "time limit under Memcheck" dir "8" started 1 command (list "[FAIL]" "time limit exceeded")) 0))))
+      (fd-close fd)
+      (sys-unlink fifo)
+      n)))
 
 ;; The numbers from 1 to n, before those in acc.
 (def- up-to ((n i64) (acc (list i64))) -> (list i64) (if (fx= n 0) acc (up-to (fx- n 1) (cons n acc))))
