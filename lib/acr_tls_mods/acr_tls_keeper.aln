@@ -1,0 +1,149 @@
+;;; lib/acr_tls_mods/acr_tls_keeper.aln -- Wipe the SecretSlots of a TLS connection whose actor has ended
+;;;
+;;; An actor that serves a TLS connection wipes its keys itself, in cleanups. Some deaths skip those: a kill while it is
+;;; blocked in `force`, one whose earlier cleanups use up the runtime's bound, or one that finds the newest TLS state on
+;;; its way between two functions or actors. A keeper is an actor beside them that knows the slot handles of every connection
+;;; actor, and wipes them once that actor has ended, for whatever reason. The reaper of an HTTPS server can be the keeper
+;;; (lib/acr_tls_mods/acr_tls.aln, lib/acr_web_mods/acr_http.aln), or an actor of its own (lib/web/tls_split.aln).
+;;;   - Register only a connection whose socket cannot outlive the actor. One that hands its keys on must not register.
+;;;   - Messages carry handles, never keys. A handle includes the generation of its slot, so wiping it late or twice does
+;;;     nothing, also when its place belongs to another connection by then.
+;;;   - A read or write that has made new keys watches a receipt until the keeper has stored them: a slot with one public byte,
+;;;     which the keeper then wipes. So a connection never has more than two messages in its mailbox, the first keys and one
+;;;     later change, however many key updates its client sends. The keeper never sends the connection anything.
+;;;   - That wait, also for room in a full mailbox, ends with the time of the read or write, which then fails and wipes the
+;;;     keys itself.
+;;;   - A connection goes on when its keeper has ended. Then only its own cleanups are left.
+
+(module acr_tls_keeper
+  (export TlsKeeperMsg TlsHeld tls-held-note tls-held-end tls-keeper-start tls-keeper-watch tls-keeper-yield tls-actor-alive tls-keep tls-post)
+  (import acr_tls_pqc :as pqc)
+
+  ;; (list 'tls-keep who s1 s2 s3 s4 receipt): the slots that the connection of actor who uses from now on, instead of those
+  ;; told before, and the receipt; 0 stands for none. An actor of tls-keeper-start also takes (list 'tls-yield receipt).
+  (type TlsKeeperMsg (list (or sym i64 (pid sym))))
+
+  ;; What a keeper remembers: slots by connection actor.
+  (type TlsHeld (map (pid sym) (tuple i64 i64 i64 i64)))
+
+  ;; held after the message msg, a list 'tls-keep of any mailbox. This wipes the receipt. alive: the keeper still waits for the
+  ;; end of the connection's actor. Otherwise nobody can use the slots any more, and they are wiped at once: a stream gate can
+  ;; tell of new keys after that end. A message without slots (tls-keeper-watch) never replaces any: its sender is not the
+  ;; connection's actor, so it can come after the first slots.
+  (def (tls-held-note m) ((held TlsHeld) (msg m) (alive bool)) -> TlsHeld
+    (let* ((x (if (fx= 0 1) 'msg msg)) (s (vec (nth 2 x) (nth 3 x) (nth 4 x) (nth 5 x))) (old (get held (nth 1 x)))
+           (next (if (and alive (or (has-slots s) (null old) (not (has-slots old)))) (put held (nth 1 x) s) held)))
+      (if alive nil (pqc/tls-slot-wipe-all! (at s 0) (at s 1) (at s 2) (at s 3)))
+      (pqc/tls-slot-wipe-all! (nth 6 x) 0 0 0)
+      next))
+
+  ;; Whether s holds any slot.
+  (def- has-slots ((s (tuple i64 i64 i64 i64))) -> bool
+    (or (fx> (at s 0) 0) (fx> (at s 1) 0) (fx> (at s 2) 0) (fx> (at s 3) 0)))
+
+  ;; held after the end of actor who. This wipes its slots.
+  (def (tls-held-end w) ((held TlsHeld) (who w)) -> TlsHeld
+    (let* (((p (pid sym)) (nth 0 (list who 'who))) (s (get held p)))
+      (if (null s) held
+        (progn (pqc/tls-slot-wipe-all! (at s 0) (at s 1) (at s 2) (at s 3)) (del held p)))))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_try_send) p m), which returns nil for a full
+  ;; mailbox instead of raising.
+  (def- (__acr_rt_try_send m) ((p (pid m)) (msg m)) -> bool !actors
+    (let ((_s (self))) (send p msg) t))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self))) (if (eq p _s) t (pidp p))))
+
+  ;; Send m to keeper k and wait until k has wiped its receipt (0: until m is in the mailbox), before deadline (monotonic ns,
+  ;; below 0 for never). True then, and when k has ended. A receipt counts only if deadline has not come after this has seen
+  ;; it. sent: m is in the mailbox; n: rounds so far.
+  (def- (posted w) ((k (pid w)) (m w) (receipt i64) (deadline i64) (sent bool) (n i64)) -> bool (!io !actors)
+    (let* ((in (or sent (__acr_rt_try_send k m)))
+           (done (and in (not (and (fx> receipt 0) (secret-slot-live-p receipt)))))
+           (left (if (fx< deadline 0) 1000000000 (fx- deadline (sys-time-ns)))))
+      (cond
+        ((not (__acr_rt_pid_alive k)) t)
+        ((fx<= left 0) nil)
+        (done t)
+        (t (rest-a-while n (fx+ (fx/ left 1000000) 1)) (posted k m receipt deadline in (fx+ n 1))))))
+
+  ;; Between two looks at a receipt: nothing at first, for more than one time slice, since a keeper needs some microseconds
+  ;; to wake up; then sleep for 1, 2, 4 .. 32 ms, at most left. A sleep walks the caller's mailbox, so there must not be many.
+  (def- rest-a-while ((n i64) (left i64)) -> bool !actors
+    (if (fx< n 4000) t
+      (let ((ms (if (fx< n 4005) (fxshl 1 (fx- n 4000)) 32)))
+        (recv-match ((:after (if (fx< ms left) ms left)) t)))))
+
+  ;; The actor k as one that takes the messages above. The mixed list drops the type of what else it takes.
+  (def- (as-keeper p) ((k p)) -> (pid TlsKeeperMsg) (nth 0 (list k 'keeper)))
+
+  ;; Send m to k, which can be a keeper, when its mailbox has room. A plain send would raise while messages about keys fill it.
+  ;; Nil when there was no room within ms (below 0: wait for ever). Not for an actor's own mailbox, which only it can empty.
+  (def (tls-post k m) ((to k) (msg m) (ms i64)) -> bool (!io !actors)
+    (posted (taking to msg) msg 0 (if (fx< ms 0) -1 (fx+ (sys-time-ns) (fx* ms 1000000))) nil 0))
+
+  ;; The actor to as one that takes messages like msg. The mixed list drops its type, which can be one of several.
+  (def- (taking k m) ((to k) (_msg m)) -> (pid m) (nth 0 (list to 'to)))
+
+  ;; Tell keeper k, if there is one, the slots of who, and wait until it knows them. The caller must still be able to wipe
+  ;; them itself. Nil when deadline comes first: the caller must do so then, and the connection must end. first: these are
+  ;; the first slots of who, so no client can repeat this. Then the message only has to be in the mailbox. The receipt takes
+  ;; a slot, and this raises when all are taken, like the key change before it. That one has just given back the two old
+  ;; slots, so it needs other actors that take both at this moment.
+  (def (tls-keep m) ((k (? (pid m))) (who (pid sym)) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (deadline i64) (first bool)) -> bool (!io !actors)
+    (cond
+      ((or (null k) (not (__acr_rt_pid_alive k))) t)
+      (first (posted (as-keeper k) (list 'tls-keep who s1 s2 s3 s4 0) 0 deadline nil 0))
+      (t (let ((receipt (secret-slot-from-bytes "r")))
+           (unwind-protect (posted (as-keeper k) (list 'tls-keep who s1 s2 s3 s4 receipt) receipt deadline nil 0)
+             (secret-slot-wipe! receipt))))))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_try_spawn) f args), which returns nil instead of
+  ;; raising at ALIEN_ACR_MAX_LIVE. Without the (self) call it would be inlined as nil.
+  (def- (__acr_rt_try_spawn m r !e) ((f (fn () r !e)) (args (list i64))) -> (? (pid m)) (!actors !e)
+    (let ((_s (self))) nil))
+
+  ;; Start an actor that is a keeper only, or return nil at ALIEN_ACR_MAX_LIVE.
+  (def tls-keeper-start () -> (? (pid TlsKeeperMsg)) !actors
+    (let (((me (pid sym)) (self))) (__acr_rt_try_spawn (lambda () (progn (monitor me) (keeper-loop (map)))) nil)))
+
+  ;; Tell keeper k of who, an actor that has no slots yet: k then stays as long as who lives. This needs no receipt. idle:
+  ;; who is no connection, but belongs to the server, and does not start a connection at the moment. Nil when k's mailbox had
+  ;; no room within ms.
+  (def (tls-keeper-watch m w) ((k (? (pid m))) (who (pid w)) (idle bool) (ms i64)) -> bool (!io !actors)
+    (or (null k)
+        (let (((p (pid sym)) (nth 0 (list who 'who))))
+          (posted (as-keeper k) (list 'tls-keep p (if idle -1 0) 0 0 0 0) 0 (fx+ (sys-time-ns) (fx* ms 1000000)) nil 0))))
+
+  ;; Ask keeper k to end, because its place among the live actors is needed. It does so only if no connection is left that it
+  ;; watches. True when it has ended, before deadline. Raises when all slots are taken.
+  (def tls-keeper-yield ((k (pid TlsKeeperMsg)) (deadline i64)) -> bool (!io !actors)
+    (let ((receipt (secret-slot-from-bytes "r")))
+      (unwind-protect (posted k (list 'tls-yield receipt) receipt deadline nil 0) (secret-slot-wipe! receipt))
+      (not (__acr_rt_pid_alive k))))
+
+  ;; Whether actor p has not ended.
+  (def (tls-actor-alive m) ((p (pid m))) -> bool !actors (__acr_rt_pid_alive p))
+
+  ;; Whether all of who are idle in the sense of tls-keeper-watch.
+  (def- all-idle ((held TlsHeld) (who (list (pid sym)))) -> bool
+    (or (null who) (let ((s (get held (car who)))) (and (not (null s)) (fx< (at s 0) 0) (all-idle held (cdr who))))))
+
+  ;; An actor that is a keeper only. It ends when an actor has ended and none is left of those that it was told, so tell it of
+  ;; the server at once. Watching an actor that has ended already brings its notice, so slots told too late are wiped as well.
+  (def- keeper-loop ((held TlsHeld)) -> bool !actors
+    (let ((msg (recv)))
+      (cond
+        ((not (pairp msg)) (keeper-loop held))
+        ((eq (car msg) 'tls-keep)
+         (if (has held (nth 1 msg)) nil (monitor (nth 1 msg)))
+         (keeper-loop (tls-held-note held msg t)))
+        ((eq (car msg) 'down)
+         (let ((next (tls-held-end held (nth 1 msg)))) (if (fx= (len next) 0) t (keeper-loop next))))
+        ((and (eq (car msg) 'tls-yield) (not (all-idle held (map-keys held))))
+         (pqc/tls-slot-wipe-all! (nth 1 msg) 0 0 0)
+         (keeper-loop held))
+        ((eq (car msg) 'tls-yield) t)
+        (t (keeper-loop held))))))

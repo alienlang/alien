@@ -4,7 +4,8 @@
 ;;; Internal sub-module: import lib/acr_http.aln (which keeps the public API) rather than this file.
 
 (module acr_http_tls_buf
-  (export tls-deadline-from tls-chunk-deadline tls-read-chunk tls-read-chunk-dl tls-tail first-bytes tls-gather-delim)
+  (export tls-deadline-from tls-chunk-deadline tls-read-chunk tls-read-chunk-noted tls-read-chunk-dl tls-tail first-bytes
+    tls-gather-delim tls-gather-delim-noted no-note)
   (import acr_tls :as tls)
 
   ;; Saturating monotonic deadline from an arbitrary now-ns and timeout-ms (negative waits indefinitely).
@@ -30,26 +31,36 @@
         (if (fx<= left 0) 0 (fx+ (fx/ left 1000000) 1)))))
 
   ;; Skip legal empty application records under one deadline. TLS reports every terminal failure as nil,
-  ;; so classify expiry by the clock and never read again from a state whose read returned nil.
-  (def- tls-read-chunk-loop ((conn tls/TLSConnection) (deadline-ns i64) (rem-empty i64) (poll bool))
-    -> (tuple sym tls/TLSConnection str) !io
+  ;; so classify expiry by the clock and never read again from a state whose read returned nil. note learns each state
+  ;; with new keys and can end the read (tls/acr-tls-read-noted), also in all the readers below.
+  (def- (tls-read-chunk-loop !e) ((conn tls/TLSConnection) (deadline-ns i64) (rem-empty i64) (poll bool)
+                                  (note (fn (tls/TLSConnection i64) bool !e)))
+    -> (tuple sym tls/TLSConnection str) (!io !e)
     (let* ((ms (tls-chunk-ms-left deadline-ns))
-           (rd (if (and (fx= ms 0) (not poll)) nil (tls/acr-tls-read conn ms))))
+           (rd (if (and (fx= ms 0) (not poll)) nil (tls/acr-tls-read-noted conn ms note))))
       (cond
         ((null rd) (vec (if (fx= (tls-chunk-ms-left deadline-ns) 0) 'timeout 'err) conn ""))
         ((eq (cdr rd) 'eof) (vec 'ok (car rd) ""))
         ((not (stringp (cdr rd))) (vec 'err (car rd) ""))
         ((fx> (len (cdr rd)) 0) (vec 'ok (car rd) (cdr rd)))
-        ((fx> rem-empty 0) (tls-read-chunk-loop (car rd) deadline-ns (fx- rem-empty 1) poll))
+        ((fx> rem-empty 0) (tls-read-chunk-loop (car rd) deadline-ns (fx- rem-empty 1) poll note))
         (t (let ((_ (tls/acr-tls-close (car rd)))) (vec 'err (car rd) ""))))))
+
+  ;; A note for readers whose connection no keeper knows.
+  (def no-note ((_c tls/TLSConnection) (_deadline i64)) -> bool t)
 
   ;; Read one TLS chunk under an absolute deadline; negative deadlines are already expired, not infinite.
   (def tls-read-chunk-dl ((conn tls/TLSConnection) (deadline-ns i64)) -> (tuple sym tls/TLSConnection str) !io
-    (if (fx< deadline-ns 0) (vec 'timeout conn "") (tls-read-chunk-loop conn deadline-ns 16 nil)))
+    (if (fx< deadline-ns 0) (vec 'timeout conn "") (tls-read-chunk-loop conn deadline-ns 16 nil no-note)))
 
   ;; Legacy chunk result collapsing timeout and error to nil; zero timeout permits a nonblocking read.
   (def tls-read-chunk ((conn tls/TLSConnection) (timeout-ms i64)) -> (? (pair tls/TLSConnection str)) !io
-    (let ((r (tls-read-chunk-loop conn (tls-chunk-deadline timeout-ms) 16 (fx= timeout-ms 0))))
+    (tls-read-chunk-noted conn timeout-ms no-note))
+
+  ;; tls-read-chunk with a note.
+  (def (tls-read-chunk-noted !e) ((conn tls/TLSConnection) (timeout-ms i64) (note (fn (tls/TLSConnection i64) bool !e)))
+    -> (? (pair tls/TLSConnection str)) (!io !e)
+    (let ((r (tls-read-chunk-loop conn (tls-chunk-deadline timeout-ms) 16 (fx= timeout-ms 0) note)))
       (if (eq (at r 0) 'ok) (cons (at r 1) (at r 2)) nil)))
 
   ;; The last n bytes of s ("" when n <= 0, all of s when shorter): where a delimiter split across records can start.
@@ -71,9 +82,10 @@
   ;; Bounded delimiter gatherer under one overall monotonic deadline so 1-byte drips cannot extend timeouts.
   ;; Accumulates chunks in O(1) via cons and performs one linear O(n) join only when the delimiter is found
   ;; within cap; past cap only the first 8 bytes come back.
-  (def- tls-gather-delim-loop ((conn tls/TLSConnection) (pieces (list str)) (total i64) (tail str) (delim str)
-                               (cap i64) (deadline-ns i64) (poll bool)) -> (tuple sym tls/TLSConnection str i64) !io
-    (let ((r (tls-read-chunk-loop conn deadline-ns 16 poll)))
+  (def- (tls-gather-delim-loop !e) ((conn tls/TLSConnection) (pieces (list str)) (total i64) (tail str) (delim str)
+                                    (cap i64) (deadline-ns i64) (poll bool) (note (fn (tls/TLSConnection i64) bool !e)))
+    -> (tuple sym tls/TLSConnection str i64) (!io !e)
+    (let ((r (tls-read-chunk-loop conn deadline-ns 16 poll note)))
       (cond
         ((not (eq (at r 0) 'ok)) (vec 'timeout (at r 1) "" total))
         ((fx= (len (at r 2)) 0) (vec 'eof (at r 1) "" total))
@@ -92,7 +104,7 @@
              ((fx>= dlen (fx- cap total)) (vec 'cap c1 (first-bytes (cons data pieces) 8) (fx+ total dlen)))
              (t
               (tls-gather-delim-loop c1 (cons data pieces) (fx+ total dlen)
-                (tls-tail probe (fx- (len delim) 1)) delim cap deadline-ns poll))))))))
+                (tls-tail probe (fx- (len delim) 1)) delim cap deadline-ns poll note))))))))
 
   ;; Gathers decrypted records after the total bytes held in pieces until delim appears, searching only each new record
   ;; and the tail before it, so a peer sending 1-byte records costs neither quadratic copying nor a heap object per
@@ -101,6 +113,12 @@
   ;; a clean EOF).
   (def tls-gather-delim ((conn tls/TLSConnection) (pieces (list str)) (total i64) (tail str) (delim str)
                          (cap i64) (timeout-ms i64)) -> (tuple sym tls/TLSConnection str i64) !io
+    (tls-gather-delim-noted conn pieces total tail delim cap timeout-ms no-note))
+
+  ;; tls-gather-delim with a note.
+  (def (tls-gather-delim-noted !e) ((conn tls/TLSConnection) (pieces (list str)) (total i64) (tail str) (delim str)
+                                    (cap i64) (timeout-ms i64) (note (fn (tls/TLSConnection i64) bool !e)))
+    -> (tuple sym tls/TLSConnection str i64) (!io !e)
     (if (or (fx< total 0) (fx<= cap 0) (fx>= total cap) (fx= (len delim) 0) (fx> (len tail) total))
       (vec 'cap conn "" total)
-      (tls-gather-delim-loop conn pieces total tail delim cap (tls-chunk-deadline timeout-ms) (fx= timeout-ms 0)))))
+      (tls-gather-delim-loop conn pieces total tail delim cap (tls-chunk-deadline timeout-ms) (fx= timeout-ms 0) note))))

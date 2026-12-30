@@ -9,7 +9,7 @@
     tlsmeta-peer-cert TLSClientCfg make-tlsclientcfg tlsclientcfg-sni tlsclientcfg-pin tlsclientcfg-ca-pem
     tlsclientcfg-require-ca tlsclientcfg-ciphers tlsclientcfg-alpn tlsclientcfg-cert-chain tlsclientcfg-key
     tlsclientcfg-key-kind tlsclientcfg-groups tlsclientcfg-insecure tlsclientcfg-with-insecure TLSHello TLSHandshake tls-header tls-plain-record tls-write-record tls-seq-ok tls-seq-next
-    tls-seq-zero tls-nonce tls-deadline tls-ms-left tls-record-header-ok tls-plain-record-checked-ok tls-read-record tls-strip-inner
+    tls-seq-zero tls-nonce tls-deadline tls-ms-left tls-record-header-ok tls-plain-record-checked-ok tls-read-record tls-buf-record tls-strip-inner
     tls-dummy-ccs tls-hs-type-ok tls-chunk-end tls-frame-server-plain tls-abort TLSBufHs tls-misfit-p tls-alert-ms tls-end-hs
     tls-alpn-csv-ok tls-alpn-csv tls-alpn-wire
     tls-alpn-parse tls-alpn-select tls-build-client-hello tls-build-server-hello tls-build-server-hello-psk
@@ -866,6 +866,45 @@
                (if (and (fx= (byte m 0) 24) (fx< (fx+ off take) n)) (vec nil nil -1 -1)
                  (tls-ph-split body (fx+ off take) nil 0 -1 (cons m msgs) client)))))))))
 
+  ;; Join socket reads (newest first in acc) until have reaches need, sharing one deadline; nil on EOF, error or
+  ;; timeout (acr-tls-read's nil is terminal, so bytes read before it are dropped as the exact reader dropped them).
+  ;; A read asks for 4 KiB, the runtime's stack-buffer size, or for the missing bytes plus 4 KiB.
+  (def- tls-fill-loop ((fd i64) (have i64) (need i64) (deadline i64) (acc (list str))) -> (? str) !io
+    (if (fx>= have need) (if (null (cdr acc)) (car acc) (bytes-concat (reverse acc)))
+      (let* ((miss (fx- need have))
+             (c (acr-tcp-read-opt fd (if (fx> miss 4096) (fx+ miss 4096) 4096) (tls-ms-left deadline))))
+        (if (or (null c) (fx= (len c) 0)) nil (tls-fill-loop fd (fx+ have (len c)) need deadline (cons c acc))))))
+
+  ;; Read-ahead buffer buf extended to at least need bytes.
+  (def- tls-fill ((fd i64) (buf str) (need i64) (deadline i64)) -> (? str) !io
+    (cond ((fx>= (len buf) need) buf)
+          ((fx= (len buf) 0) (tls-fill-loop fd 0 need deadline nil))
+          (t (tls-fill-loop fd (len buf) need deadline (list buf)))))
+
+  ;; The read-ahead bytes buf[off..] extended to at least need bytes (from offset 0 once anything is read).
+  (def- tls-fill-at ((fd i64) (buf str) (off i64) (need i64) (deadline i64)) -> (? str) !io
+    (tls-fill fd (if (fx= off 0) buf (sub buf off (len buf))) need deadline))
+
+  ;; Slice one bounded record out of the read-ahead bytes buf[off..], reading only what is missing, and return it with
+  ;; the buffer and offset of the bytes after it: queued small records cost one socket read between them instead of
+  ;; two per record, and slicing never copies the unread tail. The caller judges the value of a ChangeCipherSpec.
+  ;; Decrypted content is acted on only after authentication; an illegal cleartext header may be answered at once. Type 0
+  ;; with an empty body stands for such a header, which RFC 8446 Section 5 answers with unexpected_message: an unknown
+  ;; record type, or a ChangeCipherSpec that is not one byte long.
+  (def tls-buf-record ((fd i64) (buf str) (off i64) (deadline i64)) -> (? (tuple TLSRecord str i64)) !io
+    (let* ((ok5 (fx>= (fx- (len buf) off) 5))
+           (b0 (if ok5 buf (tls-fill-at fd buf off 5 deadline)))
+           ((b str) (if (null b0) "" b0)) (o (if ok5 off 0)) (hdr (if (null b0) "" (sub b o (fx+ o 5)))))
+      (if (not (tls-record-header-ok hdr))
+        (if (or (equal hdr "") (and (fx> (byte hdr 0) 20) (fx< (byte hdr 0) 24))) nil (vec (vec 0 hdr "") "" 0))
+        (let* ((n (fx+ 5 (u16-be-at hdr 3))) (okb (fx>= (fx- (len b) o) n))
+               (all (if okb b (tls-fill-at fd b o n deadline))) (o2 (if okb o 0)) (end (fx+ o2 n)))
+          (if (null all) nil
+            (let ((ct (byte hdr 0)) (body (sub all (fx+ o2 5) end)))
+              (cond ((and (not (fx= ct 23)) (not (fx= ct 20)) (not (tls-plain-record-checked-ok hdr body))) nil)
+                    ((fx= end (len all)) (vec (vec ct hdr body) "" 0))
+                    (t (vec (vec ct hdr body) all end)))))))))
+
   ;; ============================================================
   ;; 2. HTTPS request and response wire helpers
   ;; ============================================================
@@ -880,14 +919,23 @@
   ;; Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid).
   (type TlsHttpsReaperMsg (or sym (list (or sym i64 (pid HttpsWorkerMsg)))))
 
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_try_send) p m), which returns nil for a full
+  ;; mailbox instead of raising.
+  (def- (__acr_rt_try_send m) ((p (pid m)) (msg m)) -> bool !actors
+    (let ((_s (self))) (send p msg) t))
+
+  ;; Send m to the reaper once its mailbox has room. The workers tell it their keys there too, so it can be full for a moment.
+  (def- reaper-send ((reaper (pid TlsHttpsReaperMsg)) (m TlsHttpsReaperMsg)) -> bool !actors
+    (or (__acr_rt_try_send reaper m) (progn (recv-match ((:after 1) nil)) (reaper-send reaper m))))
+
   ;; Accept until acr-https-stop closes the listener. A zero-byte read reports whether the listener handle is
   ;; still open, so transient accept failures (EMFILE, a full handle table) back off and retry instead of
   ;; silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
   (def acr-https-accept-loop ((lfd i64) (reaper (pid TlsHttpsReaperMsg))) -> bool (!io !actors)
     (let ((fd (acr-tcp-accept lfd -1)))
       (cond
-        ((not (null fd)) (progn (send reaper (cons 'accept (cons fd nil))) (acr-https-accept-loop lfd reaper)))
-        ((null (acr-tcp-read lfd 0 0)) (progn (send reaper 'stop) t))
+        ((not (null fd)) (progn (reaper-send reaper (cons 'accept (cons fd nil))) (acr-https-accept-loop lfd reaper)))
+        ((null (acr-tcp-read lfd 0 0)) (reaper-send reaper 'stop))
         (t (progn (recv-match ((:after 20) nil)) (acr-https-accept-loop lfd reaper))))))
 
   ;; Incremental HTTP message reader: reversed chunks, byte count, last three bytes, header end (-1 until

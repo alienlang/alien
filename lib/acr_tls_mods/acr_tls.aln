@@ -36,9 +36,9 @@
     acr-tls-self-signed-cert acr-tls-cert-pubkey
     acr-tls-connect acr-tls-connect-pinned acr-tls-connect-ca acr-tls-connect-opts acr-tls-connect-insecure
     acr-tls-handoff acr-tls-handoff-duplex acr-tls-read-duplex acr-tls-read-ahead acr-tls-record-limit
-    acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-write acr-tls-write-deadline
-    acr-tls-write-and-close-notify acr-tls-close acr-tls-close-notify
-    acr-tls-scrub acr-tls-close-scrub acr-tls-release-unspent acr-tls-session-secrets acr-tls-dir-slots
+    acr-tls-accept acr-tls-accept-opts acr-tls-accept-fd acr-tls-read acr-tls-read-noted acr-tls-write acr-tls-write-noted
+    acr-tls-write-deadline acr-tls-write-and-close-notify acr-tls-close acr-tls-close-notify
+    acr-tls-scrub acr-tls-close-scrub acr-tls-release-unspent acr-tls-session-secrets acr-tls-dir-slots acr-tls-keep
     acr-tls-abort! acr-tls-duplex-abort!
     TLSServerCfg acr-tls-server-cfg-opts acr-tls-accept-fd-opts
     acr-tls-key-update acr-tls-update-owed acr-tls-cipher acr-tls-alpn acr-tls-peer-cert
@@ -54,6 +54,7 @@
   (import acr_tls_msg)
   (import acr_tls_psk)
   (import acr_tls_pqc)
+  (import acr_tls_keeper)
   (import acr_tls_poly1305)
 
   ;; Match a host against SAN identities, falling back to CN only when SAN is absent.
@@ -681,8 +682,7 @@
   ;; Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
   ;; Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
   (def acr-tls-connect-pinned ((host str) (port i64) (expected-pub str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
-    (if (not (fx= (len expected-pub) 32))
-      nil
+    (if (not (fx= (len expected-pub) 32)) nil
       (tls-connect-impl host port (tls-client-cfg host expected-pub "" nil) timeout-ms)))
 
   ;; Establish TLS 1.3 authenticated by the system CA bundle (acr-tls-load-system-ca paths) with RFC 6125 host
@@ -699,8 +699,7 @@
   ;; Establish TLS 1.3 with a PEM trust bundle and RFC 6125 SNI hostname validation.
   ;; Always fails closed when the CA bundle is empty or contains no usable trust anchors.
   (def acr-tls-connect-ca ((host str) (port i64) (sni str) (ca-pem-or-path str)) -> (? TLSConnection) (!io !fs-ro)
-    (if (not (https-wire-atom-p sni))
-      nil
+    (if (not (https-wire-atom-p sni)) nil
       (let ((pem (x509-load-ca-argument ca-pem-or-path)))
         (tls-connect-impl host port (tls-client-cfg sni "" pem t) 15000))))
 
@@ -1420,6 +1419,12 @@
     (let ((c (tls-claim conn 1 nil)))
       (if (null c) nil (unwind-protect (tls-write-loop c data 0 -1) (tls-unwind! c)))))
 
+  ;; acr-tls-write that calls note with new keys and a deadline (tls-key-update-noted). A write that has to change keys sends its KeyUpdate alone, before the data.
+  (def (acr-tls-write-noted !e) ((conn TLSConnection) (data str) (note (fn (TLSConnection i64) bool !e))) -> (? TLSConnection) (!io !e)
+    (let* ((left (fx- (tls-record-limit (tls-dir-klen conn (tlsconnection-client conn)) nil) (tls-seq-count (tls-write-seq conn))))
+           (due (or (tls-update-owed conn) (fx<= left (fx+ (fxshr (len data) 14) 2)))) (c (if due (tls-key-update-noted conn nil note) conn)))
+      (if (null c) nil (acr-tls-write c data))))
+
   ;; Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
   ;; deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
   ;; nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
@@ -1433,13 +1438,17 @@
   ;; Send a TLS 1.3 KeyUpdate and move to the next sending keys; request-peer asks the peer to update too.
   ;; Use only the returned state; nil as for acr-tls-write.
   (def acr-tls-key-update ((conn TLSConnection) (request-peer bool)) -> (? TLSConnection) !io
-    (let ((c (tls-claim conn 1 nil)))
+    (tls-key-update-noted conn request-peer (lambda ((_c TLSConnection) (_d i64)) -> bool t)))
+
+  ;; acr-tls-key-update that calls note with the new state and its deadline (10 s, monotonic ns), while this can still wipe it. Nil from note ends the connection.
+  (def- (tls-key-update-noted !e) ((conn TLSConnection) (request-peer bool) (note (fn (TLSConnection i64) bool !e))) -> (? TLSConnection) (!io !e)
+    (let ((c (tls-claim conn 1 nil)) (by (tls-deadline 10000)))
       (if (null c) nil
         (unwind-protect
           (let ((ku (tls-seal-ku c request-peer)))
             (if (null ku) (tls-abort-conn! c)
               (let ((next (car ku)))
-                (unwind-protect (if (tls-flush next (list (cdr ku)) -1) (tls-finish next) (tls-abort-conn! next))
+                (unwind-protect (if (and (note next by) (tls-flush next (list (cdr ku)) by)) (tls-finish next) (tls-abort-conn! next))
                   (tls-unwind! next)))))
           (tls-unwind! c)))))
 
@@ -1536,9 +1545,10 @@
 
   ;; Consume application records, authenticated warning close_notify, NewSessionTicket and KeyUpdate;
   ;; reject invalid alert levels and other alerts. One call shares a single deadline and accepts at most
-  ;; budget post-handshake records, so ticket or KeyUpdate floods cannot pin it.
+  ;; budget post-handshake records, so ticket or KeyUpdate floods cannot pin it. updated is told (signal t) that a duplex
+  ;; reader's peer wants a KeyUpdate, and once the state that this is about to return, while a cleanup can still wipe its keys. Nil from it ends the read.
   (def- (tls-read-loop r !e) ((conn TLSConnection) (deadline i64) (pend (list str)) (have i64) (want i64)
-                              (budget i64) (notify (fn () bool !e))) -> (? (pair TLSConnection r)) (!io !e)
+                              (budget i64) (updated (fn (TLSConnection bool i64) bool !e))) -> (? (pair TLSConnection r)) (!io !e)
     (let* ((client (tlsconnection-client conn))
            (m (tlsconnection-meta conn))
            (seq (if client (tlsconnection-s-seq conn) (tlsconnection-c-seq conn)))
@@ -1571,53 +1581,14 @@
                                 (signal (and (fx= (tlsconnmeta-lane m2) 2) (tlsconnmeta-update-owed m2)))
                                 (ready (if signal (tlsconnection-with-meta c2 (tlsconnmeta-with-update-owed m2 nil)) c2)))
                            (unwind-protect
-                             (if (and signal (not (funcall notify))) nil
-                               (tls-read-loop ready deadline (at sp 1) (at sp 2) (at sp 3) (fx- budget 1) notify))
+                             (if (and signal (not (updated ready t deadline))) nil
+                               (tls-read-loop ready deadline (at sp 1) (at sp 2) (at sp 3) (fx- budget 1) updated))
                              (tls-unwind! ready))))))))
                 ((and (fx= have 0) (or (fx= ct 23) (and (fx= ct 21) (equal body (bytes-u16-be 256)))))
                  (let ((eof (fx= ct 21)) (nm (tlsconnection-meta next)))
                    (if (and eof (fx= (tlsconnmeta-lane nm) 2)) (tls-wipe-conn-slots! next) nil)
-                   (cons (tls-finish (if eof (tlsconnection-with-meta next (tlsconnmeta-with-rx-eof nm t)) next)) (if eof 'eof body))))
+                   (if (not (updated next nil deadline)) nil (cons (tls-finish (if eof (tlsconnection-with-meta next (tlsconnmeta-with-rx-eof nm t)) next)) (if eof 'eof body)))))
                 (t (if (fx= ct 21) nil (tls-ph-refuse next deadline))))))))))
-
-  ;; Join socket reads (newest first in acc) until have reaches need, sharing one deadline; nil on EOF, error or
-  ;; timeout (acr-tls-read's nil is terminal, so bytes read before it are dropped as the exact reader dropped them).
-  ;; A read asks for 4 KiB, the runtime's stack-buffer size, or for the missing bytes plus 4 KiB.
-  (def- tls-fill-loop ((fd i64) (have i64) (need i64) (deadline i64) (acc (list str))) -> (? str) !io
-    (if (fx>= have need) (if (null (cdr acc)) (car acc) (bytes-concat (reverse acc)))
-      (let* ((miss (fx- need have))
-             (c (acr-tcp-read-opt fd (if (fx> miss 4096) (fx+ miss 4096) 4096) (tls-ms-left deadline))))
-        (if (or (null c) (fx= (len c) 0)) nil (tls-fill-loop fd (fx+ have (len c)) need deadline (cons c acc))))))
-
-  ;; Read-ahead buffer buf extended to at least need bytes.
-  (def- tls-fill ((fd i64) (buf str) (need i64) (deadline i64)) -> (? str) !io
-    (cond ((fx>= (len buf) need) buf)
-          ((fx= (len buf) 0) (tls-fill-loop fd 0 need deadline nil))
-          (t (tls-fill-loop fd (len buf) need deadline (list buf)))))
-
-  ;; The read-ahead bytes buf[off..] extended to at least need bytes (from offset 0 once anything is read).
-  (def- tls-fill-at ((fd i64) (buf str) (off i64) (need i64) (deadline i64)) -> (? str) !io
-    (tls-fill fd (if (fx= off 0) buf (sub buf off (len buf))) need deadline))
-
-  ;; Slice one bounded record out of the read-ahead bytes buf[off..], reading only what is missing, and return it with
-  ;; the buffer and offset of the bytes after it: queued small records cost one socket read between them instead of
-  ;; two per record, and slicing never copies the unread tail. The caller judges the value of a ChangeCipherSpec.
-  ;; Decrypted content is acted on only after authentication; an illegal cleartext header may be answered at once. Type 0
-  ;; with an empty body stands for such a header, which RFC 8446 Section 5 answers with unexpected_message: an unknown
-  ;; record type, or a ChangeCipherSpec that is not one byte long.
-  (def- tls-buf-record ((fd i64) (buf str) (off i64) (deadline i64)) -> (? (tuple TLSRecord str i64)) !io
-    (let* ((ok5 (fx>= (fx- (len buf) off) 5))
-           (b0 (if ok5 buf (tls-fill-at fd buf off 5 deadline)))
-           ((b str) (if (null b0) "" b0)) (o (if ok5 off 0)) (hdr (if (null b0) "" (sub b o (fx+ o 5)))))
-      (if (not (tls-record-header-ok hdr))
-        (if (or (equal hdr "") (and (fx> (byte hdr 0) 20) (fx< (byte hdr 0) 24))) nil (vec (vec 0 hdr "") "" 0))
-        (let* ((n (fx+ 5 (u16-be-at hdr 3))) (okb (fx>= (fx- (len b) o) n))
-               (all (if okb b (tls-fill-at fd b o n deadline))) (o2 (if okb o 0)) (end (fx+ o2 n)))
-          (if (null all) nil
-            (let ((ct (byte hdr 0)) (body (sub all (fx+ o2 5) end)))
-              (cond ((and (not (fx= ct 23)) (not (fx= ct 20)) (not (tls-plain-record-checked-ok hdr body))) nil)
-                    ((fx= end (len all)) (vec (vec ct hdr body) "" 0))
-                    (t (vec (vec ct hdr body) all end)))))))))
 
   ;; Coalesced and fragmented NewSessionTicket/KeyUpdate records reassemble; a KeyUpdate that is not last in
   ;; its record, an unknown request value, a server-bound ticket or an unexpected type are all rejected.
@@ -1662,7 +1633,7 @@
 
   ;; Spend the RX state before opening records. Failed claimed reads wipe slots & close, also for the writer half of a duplex
   ;; handoff, whose next use of its state then wipes its keys. Rejected claims leave the socket alone.
-  (def- (tls-read-owned r !e) ((conn TLSConnection) (timeout-ms i64) (notify (fn () bool !e)))
+  (def- (tls-read-owned r !e) ((conn TLSConnection) (timeout-ms i64) (updated (fn (TLSConnection bool i64) bool !e)))
       -> (? (pair TLSConnection r)) (!io !e)
     (let ((c (tls-claim conn 2 nil)) (eof (tlsconnmeta-rx-eof (tlsconnection-meta conn))))
       (cond
@@ -1670,7 +1641,7 @@
         ;; RFC 8446 Section 6.1: whatever follows the closure alert is ignored. Our write side stays open.
         (eof (cons c (if eof 'eof "")))
         (t (unwind-protect
-             (let ((result (tls-read-loop c (tls-deadline timeout-ms) nil 0 -1 32 notify)))
+             (let ((result (tls-read-loop c (tls-deadline timeout-ms) nil 0 -1 32 updated)))
                (if (null result) (tls-abort-conn! c) result))
              (tls-unwind! c))))))
 
@@ -1678,12 +1649,18 @@
   ;; Unsplittable or stale state leaves the socket untouched; a claimed failed read closes it.
   (def (acr-tls-read r) ((conn TLSConnection) (timeout-ms i64)) -> (? (pair TLSConnection r)) !io
     (if (fx= (tlsconnmeta-lane (tlsconnection-meta conn)) 0)
-      (tls-read-owned conn timeout-ms (lambda () t)) nil))
+      (tls-read-owned conn timeout-ms (lambda ((_c TLSConnection) (_s bool) (_d i64)) -> bool t)) nil))
+
+  ;; acr-tls-read that calls note before it returns a state with new keys, with its deadline, while it can still wipe them. Nil ends it, also when data has come.
+  (def (acr-tls-read-noted r !e) ((conn TLSConnection) (timeout-ms i64) (note (fn (TLSConnection i64) bool !e))) -> (? (pair TLSConnection r)) (!io !e)
+    (if (fx= (tlsconnmeta-lane (tlsconnection-meta conn)) 0)
+      (tls-read-owned conn timeout-ms (lambda ((c TLSConnection) (_s bool) (d i64)) -> bool (or (tls-same-slots c conn) (note c d)))) nil))
 
   ;; Read only from a duplex RX owner, notifying the writer as soon as an authenticated update is requested.
   (def (acr-tls-read-duplex r !e) ((conn TLSConnection) (timeout-ms i64) (notify (fn () bool !e)))
       -> (? (pair TLSConnection r)) (!io !e)
-    (if (fx= (tlsconnmeta-lane (tlsconnection-meta conn)) 2) (tls-read-owned conn timeout-ms notify) nil))
+    (if (fx= (tlsconnmeta-lane (tlsconnection-meta conn)) 2)
+      (tls-read-owned conn timeout-ms (lambda ((_c TLSConnection) (signal bool) (_d i64)) -> bool (or (not signal) (notify)))) nil))
 
   ;; Fail a read on a misplaced message or record with the fatal unexpected_message alert (RFC 8446 Sections 4 and 5),
   ;; within the read's deadline. After a duplex handoff the write direction has another owner, so the reader sends nothing.
@@ -1707,6 +1684,11 @@
     (let ((m (tlsconnection-meta conn)))
       (vec (tlsconnmeta-cipher m) (tlsconnmeta-c-key-slot m) (tlsconnmeta-s-key-slot m)
            (tlsconnmeta-c-sec-slot m) (tlsconnmeta-s-sec-slot m))))
+
+  ;; Tell keeper k (lib/acr_tls_mods/acr_tls_keeper.aln), if there is one, the slots of actor who's connection (first: see tls-keep). Nil when deadline comes first: end it then.
+  (def (acr-tls-keep m) ((k (? (pid m))) (who (pid sym)) (c TLSConnection) (deadline i64) (first bool)) -> bool (!io !actors)
+    (let ((m (tlsconnection-meta c)))
+      (tls-keep k who (tlsconnmeta-c-key-slot m) (tlsconnmeta-s-key-slot m) (tlsconnmeta-c-sec-slot m) (tlsconnmeta-s-sec-slot m) deadline first)))
 
   ;; Seal and write data batches, coalescing close_notify into the final socket write, then wipe all live SecretSlots.
   (def- tls-write-close-loop ((c TLSConnection) (data str) (off i64)) -> bool !io
@@ -1823,15 +1805,14 @@
   ;; Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
   (def- (https-conn-actor r !e) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r) !e))
                                  (reaper (pid TlsHttpsReaperMsg))) -> bool (!io !fs-ro !actors !e)
-    (acr-https-handle-conn fd cert-der priv-seed handler)
-    (let (((me (pid HttpsWorkerMsg)) (self)))
-      (send reaper (cons 'closed (cons me nil))))
-    t)
+    (let (((who (pid sym)) (self)))
+      (acr-https-handle-conn fd cert-der priv-seed handler reaper who (lambda ((c TLSConnection) (d i64)) -> bool (acr-tls-keep reaper who c d nil)))
+      (tls-post reaper (list 'closed who) 0)) t)
 
   ;; Spawn and monitor one worker per accepted socket, closing the socket of any worker that crashes or is killed (a stale handle close is a no-op), so handler failures
-  ;; never leak descriptors or hang clients. After 'stop it exits once every worker has finished.
+  ;; never leak descriptors or hang clients. It is the workers' keeper too: held has their slots (acr_tls_keeper). After 'stop it exits once every worker has finished.
   (def- (https-reaper r !e) ((cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r) !e))
-                             (active (map (pid HttpsWorkerMsg) i64)) (stopping bool)) -> bool (!io !fs-ro !actors !e)
+                             (active (map (pid HttpsWorkerMsg) i64)) (stopping bool) (held TlsHeld)) -> bool (!io !fs-ro !actors !e)
     (if (and stopping (fx= (len active) 0)) t
       (let ((msg (recv)))
         (cond
@@ -1839,22 +1820,21 @@
            (let* ((fd (nth 1 msg)) ((me (pid TlsHttpsReaperMsg)) (self))
                   ((w (pid HttpsWorkerMsg)) (spawn (lambda () (https-conn-actor fd cert-der priv-seed handler me)) nil)))
              (monitor w)
-             (https-reaper cert-der priv-seed handler (put active w fd) stopping)))
+             (https-reaper cert-der priv-seed handler (put active w fd) stopping held)))
           ((and (pairp msg) (or (eq (car msg) 'closed) (eq (car msg) 'down)) (has active (nth 1 msg)))
            (progn
              (if (eq (car msg) 'down) (acr-tcp-close (get active (nth 1 msg))) nil)
-             (https-reaper cert-der priv-seed handler (del active (nth 1 msg)) stopping)))
-          ((eq msg 'stop) (https-reaper cert-der priv-seed handler active t))
-          (t (https-reaper cert-der priv-seed handler active stopping))))))
+             (https-reaper cert-der priv-seed handler (del active (nth 1 msg)) stopping (tls-held-end held (nth 1 msg)))))
+          ((and (pairp msg) (eq (car msg) 'tls-keep)) (https-reaper cert-der priv-seed handler active stopping (tls-held-note held msg (has active (nth 1 msg)))))
+          ((eq msg 'stop) (https-reaper cert-der priv-seed handler active t held))
+          (t (https-reaper cert-der priv-seed handler active stopping held))))))
 
   ;; Start HTTPS with a handler receiving :method, :path, :query and :body strings. The returned listener handle supplies the bound port and supports stop.
   (def (acr-https-start r !e) ((port i64) (handler (fn ((map sym str)) (map sym r) !e)) (cert-der str) (priv-seed str)) -> (map sym i64) (!io !fs-ro !actors !e)
     (let ((lr (acr-tcp-listen port)))
       (if (null lr) (error "acr-https-start: cannot listen")
-        (let* ((lfd (car lr))
-               (actual-port (cdr lr))
-               (parent (self))
-               (reaper (spawn (lambda () (https-reaper cert-der priv-seed handler (map) nil)) nil))
+        (let* ((lfd (car lr)) (actual-port (cdr lr)) (parent (self))
+               (reaper (spawn (lambda () (https-reaper cert-der priv-seed handler (map) nil (map))) nil))
                (srv-pid (spawn (lambda ()
                          (send parent (list 'ready actual-port))
                          (acr-https-accept-loop lfd reaper))
@@ -1863,46 +1843,50 @@
                       ((:after 5000) (error "acr-https-start timeout")))))))
 
   ;; Get HTTPS server port.
-  (def acr-https-port ((handle (map sym i64))) -> i64
-    (get handle 'port))
+  (def acr-https-port ((handle (map sym i64))) -> i64 (get handle 'port))
 
   ;; Stop HTTPS server: closing the listener wakes the accept loop, which then retires the reaper.
   (def acr-https-stop ((handle (map sym i64))) -> bool (!io !actors)
-    (acr-tcp-close (get handle 'lfd))
-    t)
+    (acr-tcp-close (get handle 'lfd)) t)
 
   ;; Read one complete HTTP request over TLS before dispatch, under one deadline for the whole request. Without Content-Length the request ends at its
-  ;; header block. At most rem-empty consecutive zero-length Application Data records are tolerated, so an empty-record peer fails fast.
-  (def- acr-https-read-req-loop ((conn TLSConnection) (deadline i64) (acc HttpAcc) (max-len i64) (rem-empty i64))
-                                -> (? (pair TLSConnection str)) !io
+  ;; header block. At most rem-empty consecutive zero-length Application Data records are tolerated, so an empty-record peer fails fast. note learns new keys.
+  (def- (acr-https-read-req-loop !e) ((conn TLSConnection) (deadline i64) (acc HttpAcc) (max-len i64) (rem-empty i64) (note (fn (TLSConnection i64) bool !e)))
+                                     -> (? (pair TLSConnection str)) (!io !e)
     (cond
       ((fx= (httpacc-want acc) -2) (cons conn (http-acc-bytes acc)))
       ((and (fx>= (httpacc-want acc) 0) (fx>= (httpacc-total acc) (httpacc-want acc)))
        (cons conn (sub (http-acc-bytes acc) 0 (httpacc-want acc))))
       (t
-       (let ((rd (acr-tls-read conn (tls-ms-left deadline))))
+       (let ((rd (acr-tls-read-noted conn (tls-ms-left deadline) note)))
          (cond
            ((null rd) nil)
            ((eq (cdr rd) 'eof) (https-drop (car rd)))
            ((fx= (len (cdr rd)) 0)
-            (if (fx<= rem-empty 0) (https-drop (car rd)) (acr-https-read-req-loop (car rd) deadline acc max-len (fx- rem-empty 1))))
+            (if (fx<= rem-empty 0) (https-drop (car rd)) (acr-https-read-req-loop (car rd) deadline acc max-len (fx- rem-empty 1) note)))
            (t
             (let ((next (http-acc-push acc (cdr rd) max-len)))
-              (if (null next) (https-drop (car rd)) (acr-https-read-req-loop (car rd) deadline next max-len 16)))))))))
+              (if (null next) (https-drop (car rd)) (acr-https-read-req-loop (car rd) deadline next max-len 16 note)))))))))
 
   ;; Give up on a live connection: close it with its latest state, which wipes its keys, and return nil.
   (def- (https-drop a) ((c TLSConnection)) -> (? a) !io (progn (acr-tls-close c) nil))
 
-  ;; Handle one HTTPS connection: a 10 s handshake and 30 s request budget, then one response.
-  (def- (acr-https-handle-conn r !e) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r) !e))) -> bool (!io !fs-ro !actors !e)
-    (let* ((conn (acr-tls-accept-fd fd cert-der priv-seed 10000))
-           (rd (if (null conn) nil (acr-https-read-req-loop conn (tls-deadline 30000) (http-acc-new) 4194304 16))))
-      (if (null rd) nil
+  ;; Handle one HTTPS connection: a 10 s handshake and 30 s request budget, then one response. note learns all later keys while a cleanup can still wipe them.
+  (def- (acr-https-handle-conn r !e) ((fd i64) (cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r) !e))
+                                      (reaper (pid TlsHttpsReaperMsg)) (who (pid sym)) (note (fn (TLSConnection i64) bool (!io !actors)))) -> bool (!io !fs-ro !actors !e)
+    (let* ((deadline (tls-deadline 10000)) (conn (acr-tls-accept-fd fd cert-der priv-seed 10000)))
+      (if (null conn) nil
         (unwind-protect
-          (let ((conn2 (acr-tls-write (car rd) (build-http-resp (call-http-handler handler (cdr rd))))))
-            (if (null conn2) nil (acr-tls-close conn2)))
-          ;; Only a handler that raised leaves this state unspent. As in lib/acr_http.aln, no record follows then.
-          (acr-tls-release-unspent (car rd))))))
+          (if (acr-tls-keep reaper who conn deadline t) (https-answer (acr-https-read-req-loop conn (tls-deadline 30000) (http-acc-new) 4194304 16 note) handler note) nil)
+          (acr-tls-release-unspent conn)))))
+
+  ;; Answer the request rd, if one was read, and close its connection.
+  (def- (https-answer r !e) ((rd (? (pair TLSConnection str))) (handler (fn ((map sym str)) (map sym r) !e)) (note (fn (TLSConnection i64) bool (!io !actors)))) -> bool (!io !actors !e)
+    (if (null rd) nil
+      (unwind-protect
+        (let ((conn2 (acr-tls-write-noted (car rd) (build-http-resp (call-http-handler handler (cdr rd))) note))) (if (null conn2) nil (acr-tls-close conn2)))
+        ;; Only a handler that raised leaves this state unspent. As in lib/acr_http.aln, no record follows then.
+        (acr-tls-release-unspent (car rd)))))
 
   ;; Make an HTTPS GET request authenticated by the system CA bundle and the host identity (see acr-tls-connect).
   (def acr-https-get ((host str) (port i64) (path str)) -> (? str) (!io !fs-ro)
@@ -1910,8 +1894,7 @@
 
   ;; Make HTTPS GET request pinned to an expected 32-byte Ed25519 server public key (rejects non-32B pins).
   (def acr-https-get-pinned ((host str) (port i64) (path str) (expected-pub str)) -> (? str) (!io !fs-ro)
-    (if (not (fx= (len expected-pub) 32))
-      nil
+    (if (not (fx= (len expected-pub) 32)) nil
       (acr-https-request-impl host port "GET" path "" expected-pub 10000)))
 
   ;; Make a CA-verified HTTPS GET request using host as both HTTP authority and SNI identity.
@@ -1956,16 +1939,14 @@
                          "Content-Length: " (number-to-string (len body)) "\r\n"
                          "Connection: close\r\n\r\n" body))
                (conn2 (acr-tls-write conn req)))
-          (if (null conn2)
-            nil
+          (if (null conn2) nil
             (let ((rd-result (acr-https-read-loop conn2 deadline (http-acc-new) 4194304 16)))
               (if (null rd-result) nil
                 (let* ((conn3 (car rd-result))
                        (resp (cdr rd-result)))
                   (acr-tls-close conn3)
                   (let ((bs (find-http-body-start resp 0)))
-                    (if (fx< bs 0)
-                      nil
+                    (if (fx< bs 0) nil
                       (let ((cl (parse-http-content-length resp 0 bs -2))
                             (got-body (sub resp bs (len resp))))
                         (cond
@@ -1980,8 +1961,7 @@
 
   ;; Make HTTPS request pinned to an expected 32-byte Ed25519 server public key (rejects non-32B pins).
   (def acr-https-request-pinned ((host str) (port i64) (method str) (path str) (body str) (expected-pub str) (timeout-ms i64)) -> (? str) (!io !fs-ro)
-    (if (not (fx= (len expected-pub) 32))
-      nil
+    (if (not (fx= (len expected-pub) 32)) nil
       (acr-https-request-impl host port method path body expected-pub timeout-ms)))
 
   ;; Make a CA-verified HTTPS request with an explicit SNI/hostname identity; timeout-ms bounds the whole exchange.

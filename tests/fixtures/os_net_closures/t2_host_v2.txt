@@ -8,6 +8,7 @@ acr_supervisor
 acr_tls
 acr_tls_asn1
 acr_tls_crypto
+acr_tls_keeper
 acr_tls_msg
 acr_tls_poly1305
 acr_tls_pqc
