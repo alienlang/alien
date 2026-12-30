@@ -214,7 +214,7 @@
     (bytes-concat (reverse acc))
     (let ((b (at raw i)))
       (xac-macro-hex-loop raw (fx+ i 1)
-        (cons (xac-hex-nibble (fxand b 15)) (cons (xac-hex-nibble (fxshr b 4)) acc))))))
+        (cons (xadj-hex-nibble (fxand b 15)) (cons (xadj-hex-nibble (fxshr b 4)) acc))))))
 
 ;; Format the SHA-256 of source bytes without delegating to a subprocess.
 (def xac-macro-digest ((src str)) -> str
