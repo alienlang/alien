@@ -2,7 +2,6 @@
 #ifndef AM_PRIMITIVES_H
 #define AM_PRIMITIVES_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -30,11 +29,5 @@ _Static_assert(AM_PRIM_DRAG == 0 && AM_PRIM_RELEASE == 1 && AM_PRIM_CANCEL == 2 
                AM_PRIM_SETTLED == 4 && AM_PRIM_OPEN == 5 && AM_PRIM_INSETS == 6 && AM_PRIM_RESET == 7,
                "AmPrimEvent codes");
 #undef AM_PRIM_PIN
-#endif
-
-#ifdef __wasm__
-AmPrimGesture am_prim_pull_step(AmPrimGesture, AmPrimEvent, int64_t);
-AmPrimGesture am_prim_sheet_step(AmPrimGesture, AmPrimEvent, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool);
-AmPrimGesture am_prim_swipe_step(AmPrimGesture, AmPrimEvent, int64_t, int64_t, int64_t);
 #endif
 #endif
