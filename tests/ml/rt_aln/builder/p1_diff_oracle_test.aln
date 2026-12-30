@@ -628,6 +628,19 @@
 (def- boundary-hidden-profile ((hidden-us i64) (extra-us i64)) -> str
   (cat "OK 9 total_ms=" (diff-fmt-ms3 (fx+ 12045 extra-us)) " n_ops=33 by_kind=A:2:1.100,B:2:1.040,C:2:0.980,D:2:0.920,E:2:0.860,F:2:0.800,G:2:0.740,H:2:0.680,I:2:0.640,J:2:0.630,K:2:0.620,L:2:0.616,M:2:0.610,N:2:0.606,O:2:0.602,P:2:0.601 other_kinds=1:1:" (diff-fmt-ms3 extra-us) " top_ops=#0:A:1.000,#1:B:0.950,#2:C:0.900,#3:D:0.850,#4:E:0.800,#5:F:0.750,#6:G:0.700,#7:H:0.650,#8:I:0.620,#9:HIDDEN:" (diff-fmt-ms3 hidden-us)))
 
+;; Ten top ops of one kind, nine at `each` and the last at `last`, for the huge-profile rows.
+(def- ten-tops ((each str) (last str) (i i64)) -> str
+  (if (fx>= i 10) ""
+    (cat (if (fx= i 0) "" ",") "#" (str i) ":EW_UNARY:" (if (fx= i 9) last each)
+         (ten-tops each last (fx+ i 1)))))
+
+;; One-kind profile at a scale where the hidden-op bound needs exact integers. Ten shown ops took the
+;; whole total here and the other two billion took nothing, which ranking allows, yet the bound itself
+;; is 2e18 microseconds before slack and fixed-width multiplication wraps it negative.
+(def- huge-profile ((total str) (nops str) (each str) (last str)) -> str
+  (cat "OK 9 total_ms=" total " n_ops=" nops " by_kind=EW_UNARY:" nops ":" total
+       " top_ops=" (ten-tops each last 0)))
+
 ;; Reply cases, with prof as the honest six-op profile most profile rows bend one rule away from.
 ;; Split so every def stays short; the wrapper keeps the run order identical.
 (def- cases-values ((prof str)) -> (list Case)
@@ -769,8 +782,13 @@
 
 ;; Overflow and hidden-kind rules, with honest hidden tops and the M2 limits.
 (def- cases-hidden ((prof str)) -> (list Case)
-  (let ((over (overflow-profile 160 3))
-        (fill (honest-hidden-profile "FILL")))
+  (let* ((over (overflow-profile 160 3))
+         (fill (honest-hidden-profile "FILL"))
+         (huge (huge-profile "10000000.000" "2000000010" "1000000.000" "1000000.000"))
+         (edge (huge-profile "11000000.001" "2000000000" "1000000.000" "0.000"))
+         (past (huge-profile "11000000.002" "2000000000" "1000000.000" "0.000"))
+         (widest (huge-profile "4000000000.000" "10" "400000000.000" "400000000.000"))
+         (too-wide (huge-profile "4000000001.000" "10" "400000000.000" "400000000.000")))
     (list
       (make-case "category totals include other_kinds" "PLAN_PROFILE" over
                  (s/replace-all over "other_kinds=2:3" "other_kinds=3:3") "category totals")
@@ -829,7 +847,18 @@
       (make-case "two distinct hidden ops of 0.150 sum above hidden total 0.280" "PLAN_PROFILE"
                  "OK 9 total_ms=3.480 n_ops=34 by_kind=A:2:0.200,B:2:0.200,C:2:0.200,D:2:0.200,E:2:0.200,F:2:0.200,G:2:0.200,H:2:0.200,I:2:0.200,J:2:0.200,K:2:0.200,L:2:0.200,M:2:0.200,N:2:0.200,O:2:0.200,P:2:0.200 other_kinds=2:2:0.280 top_ops=#0:X:0.150,#1:Y:0.150,#2:A:0.100,#3:B:0.100,#4:C:0.100,#5:D:0.100,#6:E:0.100,#7:F:0.100,#8:G:0.100,#9:H:0.100"
                  "OK 9 total_ms=3.480 n_ops=34 by_kind=A:2:0.200,B:2:0.200,C:2:0.200,D:2:0.200,E:2:0.200,F:2:0.200,G:2:0.200,H:2:0.200,I:2:0.200,J:2:0.200,K:2:0.200,L:2:0.200,M:2:0.200,N:2:0.200,O:2:0.200,P:2:0.200 other_kinds=2:2:0.280 top_ops=#0:X:0.150,#1:Y:0.150,#2:A:0.100,#3:B:0.100,#4:C:0.100,#5:D:0.100,#6:E:0.100,#7:F:0.100,#8:G:0.100,#9:H:0.100"
-                 "us remain hidden"))))
+                 "us remain hidden")
+      ;; The hidden bound outgrows a fixnum here, so exact arithmetic is the only thing
+      ;; keeping an honest two-billion-op profile from reading as a divergence.
+      (make-case "huge honest profile passes" "PLAN_PROFILE" huge huge "")
+      ;; A zero smallest top leaves only the rounding slack, which is itself two billion
+      ;; microseconds at this scale: the total may reach it exactly, and no further.
+      (make-case "huge profile at the exact slack passes" "PLAN_PROFILE" edge edge "")
+      (make-case "huge profile one microsecond past the slack fails" "PLAN_PROFILE" past past
+                 "can't reach total_ms")
+      (make-case "the widest timing the parser accepts passes" "PLAN_PROFILE" widest widest "")
+      (make-case "a timing past the parser's width fails" "PLAN_PROFILE" too-wide too-wide
+                 "total_ms isn't"))))
 
 ;; One-op profile with the total, the category timing, the top index and the top timing spelled out.
 ;; A single op keeps every rounding slack small enough to sit exactly on it, and then one microsecond past it.

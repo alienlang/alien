@@ -118,8 +118,9 @@
                           'box (list 64 1 box-s 1) 'estr (list 1 1 1 1)
                           'interleave 0 'swizzle 3 'l2 l2 'oob 0)))))))
 
-  ;; Chooses CG2, B256, B128, or backward geometry for a validated FA4 request.
-  ;; The map carries mode, shape, scale bits, pointer alignment, flags, and SM count.
+  ;; Chooses CG2, B256, B128, or backward geometry for a validated FA4 request. The map carries mode, shape, scale
+  ;; bits, pointer alignment, flags, and SM count. Sequence lengths must fit the kernels' i32 arguments, since the
+  ;; work-tile cap bounds only one of them, and only in tiles, so anything wider declines to another path.
   (def hopper-blackwell-fa4-plan-launch (r)
     (let* ((mode (get r 'mode))
            (b (get r 'b))
@@ -145,6 +146,7 @@
              (not (= (mod (get r 'ptr-or16) 16) 0))
              (not (= (mod (get r 'ptr-or4) 4) 0))
              (< sc 34086122) (> sc 2133946903)
+             (> sq 2147483647) (> sk 2147483647)
              (and (= mode 0) (or (< sq 128) (< sk 1)))
              (and (= mode 1) (or (< sq 1) (< sk 16)
                                  (>= (mod vsc 2147483648) 2139095040)))

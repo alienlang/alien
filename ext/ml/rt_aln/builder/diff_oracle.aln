@@ -798,16 +798,17 @@
            bad-label-smallest)
           (t "")))))
 
-  ;; First hidden-top timing bound broken, or "". The hidden ops each took at most the
-  ;; smallest shown timing, so the total must be reachable from the shown tops.
+  ;; First hidden-top timing bound broken, or "". The hidden ops each took at most the smallest shown timing, so
+  ;; the total must be reachable from the shown tops. This product alone can pass the 61-bit fixnum range even
+  ;; though each parsed field fits it, so the bound uses exact integers.
   (def- hidden-time-why ((p Profile)) -> str
     (let ((n (len (profile-tops p)))
           (k (profile-nops p)))
       (cond
         ((or (fx= (profile-total p) 0) (fx= k 0) (fx>= n k) (fx= n 0)) "")
-        ((fx< (fx+ (top-us-sum (profile-tops p))
-                    (fx+ (fx* (fx- k n) (min-top-us (profile-tops p))) (fx+ k 1)))
-              (profile-total p))
+        ((< (+ (top-us-sum (profile-tops p))
+               (+ (* (- k n) (min-top-us (profile-tops p))) (+ k 1)))
+            (profile-total p))
          "PLAN_PROFILE hidden ops can't reach total_ms")
         (t ""))))
 

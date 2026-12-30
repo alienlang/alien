@@ -746,12 +746,14 @@
   ;; Byte offset of Metal slot i.
   (def- m-slot ((i i64)) -> i64 (fx+ 8192 (fx* 64 i)))
 
-  ;; Sends selector name to obj with up to three integer or pointer arguments. Extra argument registers are ignored by
-  ;; a method that takes fewer.
+  ;; Sends selector name to obj with up to three integer or pointer arguments. Every send uses the widest frame this
+  ;; driver ever passes (the two by-value MTLSize arguments of launch-grid) and zeroes the words a method doesn't take,
+  ;; so no callee that reads the whole frame can see uninitialized registers or stack.
   (def- msg ((m MtlCtx) (obj int) (name str) (a int) (b int) (c int)) -> int !ffi
     (let ((s (get (mtlctx-sels m) name)))
       (if (null s) (error (cat "Objective-C selector not registered: " name))
-        (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64) -> u64) (objc-send (mtlctx-rt m)) obj s a b c))))
+        (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64 u64 u64 u64 u64 u64 u64 u64) -> u64)
+                   (objc-send (mtlctx-rt m)) obj s a b c 0 0 0 0 0 0 0))))
 
   ;; Sends a message without arguments.
   (def- msg0 ((m MtlCtx) (obj int) (name str)) -> int !ffi (msg m obj name 0 0 0))

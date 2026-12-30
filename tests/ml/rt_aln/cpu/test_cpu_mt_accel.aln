@@ -752,38 +752,54 @@
 (def- fill-strides ((x rt/TensorSlot) (i i64) (n i64) (per i64)) -> i64 !ffi
   (if (fx> i n) 0 (progn (put-index x i (fx* i per)) (fill-strides x (fx+ i 1) n per))))
 
-;; Run every group; a failed check raises and exits nonzero.
-(def- run-all () -> i64 (!actors !exec !ffi !try !dyn !io)
-  (let* ((p1 (tp/cpu-pool-create 1)) (p3 (tp/cpu-pool-create 3)) (p8 (tp/cpu-pool-create 8))
-         (pools (list p1 p3 p8)))
-    (check-eq "pool width" 8 (tp/cpu-pool-threads p8))
+;; Every kernel group on the given pools, with `wide` as the widest of them. The groups that
+;; need parked workers of their own (the small-heap child, the default pool and a closed pool)
+;; run only when `parked` holds, so a serial run creates no thread at all.
+(def- check-all ((pools (list tp/CpuPool)) (wide tp/CpuPool) (parked bool)) -> i64 (!actors !exec !ffi !try !dyn !io)
+  (let ((p1 (car pools)))
     (print (cat "  f32 GEMM bit-exact cases: " (str (test-gemm pools 0))))
     (print (cat "  bf16 GEMM bit-exact cases: " (str (test-bf16 pools 0))))
     (test-specials pools)
     (print "  zero alpha and beta ignore NaN and infinity")
     (if (under-valgrind?) (print "[SKIP] IEEE exception flags: Valgrind does not model them")
       (progn (test-flags p1) (print "  no padding raises an IEEE exception")))
-    (test-small-heap)
-    (print "  GEMM matches under ALIEN_MAX_HEAP=1048576")
+    (if parked
+      (progn (test-small-heap) (print "  GEMM matches under ALIEN_MAX_HEAP=1048576"))
+      nil)
     (print (cat "  elementwise bit-exact cases: " (str (test-ew pools 0))))
     (print (cat "  TBE bit-exact cases: " (str (test-tbe pools 0))))
     (test-bounds pools)
     (print "  impossible dimensions refused at every width")
-    (test-verbs p8)
+    (test-verbs wide)
     (test-huge p1)
-    (test-huge p8)
+    (if parked (test-huge wide) nil)
     (test-poisoned (mt/register-mt-accel-verbs-on! (rt/verb-registry-new) p1))
-    (test-default-pool)
-    (test-closed)
+    (if parked (progn (test-default-pool) (test-closed)) nil)
+    0))
+
+;; The checks on pools of 1, 3 and 8 threads, then those that need a parked pool, then the timings.
+(def- run-parallel () -> i64 (!actors !exec !ffi !try !dyn !io)
+  (let* ((p1 (tp/cpu-pool-create 1)) (p3 (tp/cpu-pool-create 3)) (p8 (tp/cpu-pool-create 8)))
+    (check-eq "pool width" 8 (tp/cpu-pool-threads p8))
+    (check-all (list p1 p3 p8) p8 t)
     (print "  best-of-N wall clock on an unpinned host:")
     (speed-gemm p1 p8)
     (speed-rest p1 p8)
     (check-eq "workers joined" '(0 2 7) (list (tp/cpu-pool-destroy! p1) (tp/cpu-pool-destroy! p3) (tp/cpu-pool-destroy! p8)))
     (check-eq "pool state released" '(0 1 1)
       (list (tp/cpu-pool-release! p1) (tp/cpu-pool-release! p3) (tp/cpu-pool-release! p8)))
-    (print "CPU_MT_ACCEL_ALL_PASSED")
     0))
 
-;; The whole suite, or the part that test-small-heap runs in a process of its own.
+;; The whole suite, or the part that test-small-heap runs in a process of its own. With --serial, run
+;; the checks on one thread only, as test_cpu_mt_accel_ml does. A memory checker then sees just the
+;; kernels, whose jobs and workspaces must all come back: a destroyed parked pool keeps its state
+;; words on purpose, so that using one stays a clean error, and exited threads keep their TLS.
 (def main () -> i64 (!actors !exec !ffi !try !dyn !io)
-  (if (equal (cdr (sys-argv)) '("small-heap")) (small-heap-child) (run-all)))
+  (if (equal (cdr (sys-argv)) '("small-heap"))
+    (small-heap-child)
+    (progn
+      (if (member "--serial" (sys-argv))
+        (let ((p1 (tp/cpu-pool-create 1))) (check-all (list p1) p1 nil))
+        (run-parallel))
+      (print "CPU_MT_ACCEL_ALL_PASSED")
+      0)))

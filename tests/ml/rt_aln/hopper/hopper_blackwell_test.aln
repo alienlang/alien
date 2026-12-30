@@ -632,12 +632,12 @@
               (list (hb/hopper-blackwell-fa4-cg2-enabled (mock-ctx cell) 512 8)
                     (hb/hopper-blackwell-fa4-cg2-enabled (mock-ctx cell) 1048576 4096))))
   (let* ((cell (new-cell)) (ctx (mock-ctx cell)))
-    (check-eq "three-dimensional stride, one fp8 row under the cap and on it"
+    (check-eq "fp8 sequence length on the i32 cap and one past it"
               (list (cons 'ok 1) (cons 'ok 0))
               (list (hb/hopper-blackwell-fa4-try-fp8-fwd
-                      ctx (fa4-ptrs 5) (list 1 1 1 8589934591 16 128) 0.125 2.0 0)
+                      ctx (fa4-ptrs 5) (list 1 1 1 2147483647 16 128) 0.125 2.0 0)
                     (hb/hopper-blackwell-fa4-try-fp8-fwd
-                      ctx (fa4-ptrs 5) (list 1 1 1 8589934592 16 128) 0.125 2.0 0)))
+                      ctx (fa4-ptrs 5) (list 1 1 1 2147483648 16 128) 0.125 2.0 0)))
     (check-eq "four-dimensional stride, one bf16 row under the cap and on it"
               (list (cons 'ok 1) (cons 'ok 0))
               (list (hb/hopper-blackwell-fa4-try-bf16-fwd
@@ -652,10 +652,12 @@
                     (hb/hopper-blackwell-fa4-try-bf16-bwd
                       ctx (fa4-ptrs 9) (list 1 2 2 1073741824 128 128) 0.125 0 1))))
   (let ((ctx (mock-ctx (new-cell))))
-    (check-eq "half-width batch-head cap and four-dimensional stride cap"
-              (list 'ok nil 'ok nil)
+    (check-eq "half-width batch-head cap, three-dimensional stride cap, and four-dimensional stride cap"
+              (list 'ok nil 'ok nil 'ok nil)
               (list (car (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 2147483647 1 1 0 64 2))
                     (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1073741824 2 1 0 64 2)
+                    (car (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1 1 4294967295 0 64 2))
+                    (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1 1 4294967296 0 64 2)
                     (car (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1 2 2147483647 1 64 2))
                     (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1 2 2147483648 1 64 2)))
     (check-eq "half-width box: zero tokens decline, one token encodes" (list nil 'ok)
@@ -1427,13 +1429,40 @@
               (list (hb/hopper-blackwell-fa4-cg2-enabled ctx 511 8)
                     (hb/hopper-blackwell-fa4-cg2-enabled ctx 512 7)
                     (hb/hopper-blackwell-fa4-cg2-enabled ctx 512 8)))
-    ;; Real launch-path stride caps in fa4-plan-tmap: 3D (bshd=0) at 2^32-1 vs 2^32
-    ;; and 4D (bshd=1, 2 heads) at 2^31-1 vs 2^31, where the planner admits both.
-    (check-eq "launch path 3D stride cap" (list (cons 'ok 1) (cons 'ok 0))
+    ;; Sequence lengths reach every FA4 kernel as i32 arguments. The work-tile cap bounds
+    ;; only one length, and only in tiles, so each mode must decline either length past
+    ;; 2^31-1 while still planning the edge itself. One batch and one head keep the edge
+    ;; inside the tile cap, which a wider request would trip for an unrelated reason.
+    (let ((one (map 'mode 0 'd 128 'b 1 'hq 1 'hkv 1 'sq 128 'sk 128 'flags 8
+                    'scale-bits 1040187392 'vscale-bits 1073741824 'num-sms 152
+                    'ptr-req-nz 1 'ptr-or16 0 'ptr-or4 0)))
+      (check-eq "sequence lengths at the i32 edge still plan in every mode"
+                '((2 152 1) (3 1 1) (2 152 1) (3 1 1) (4 1 1) (4 16777216 1))
+                (list (fa4-geom (put one 'sq 2147483647))
+                      (fa4-geom (put one 'sk 2147483647))
+                      (fa4-geom (put (put one 'mode 1) 'sq 2147483647))
+                      (fa4-geom (put (put one 'mode 1) 'sk 2147483647))
+                      (fa4-geom (put (put one 'mode 2) 'sq 2147483647))
+                      (fa4-geom (put (put one 'mode 2) 'sk 2147483647))))
+      (check-eq "no plan for a sequence length past i32 in any mode"
+                '(nil nil nil nil nil nil nil nil)
+                (list (fa4-geom (put one 'sq 2147483648))
+                      (fa4-geom (put one 'sk 2147483648))
+                      (fa4-geom (put (put one 'mode 1) 'sq 2147483648))
+                      (fa4-geom (put (put one 'mode 1) 'sk 2147483648))
+                      (fa4-geom (put (put one 'mode 2) 'sq 2147483648))
+                      (fa4-geom (put (put one 'mode 2) 'sk 2147483648))
+                      (fa4-geom (put one 'sq 1152921504606846976))
+                      (fa4-geom (put one 'sk 1152921504606846976)))))
+    ;; The same edge on the real launch path, where a decline is what lets dispatch take
+    ;; another path, plus the 4D tensor-map stride in fa4-plan-tmap (2 heads).
+    (check-eq "launch path 3D sequence cap" (list (cons 'ok 1) (cons 'ok 0) (cons 'ok 0))
               (list (hb/hopper-blackwell-fa4-try-bf16-fwd
-                      ctx (fa4-ptrs 6) (list 1 1 1 4294967295 128 128) 0.125 0 0)
+                      ctx (fa4-ptrs 6) (list 1 1 1 2147483647 128 128) 0.125 0 0)
                     (hb/hopper-blackwell-fa4-try-bf16-fwd
-                      ctx (fa4-ptrs 6) (list 1 1 1 4294967296 128 128) 0.125 0 0)))
+                      ctx (fa4-ptrs 6) (list 1 1 1 2147483648 128 128) 0.125 0 0)
+                    (hb/hopper-blackwell-fa4-try-bf16-fwd
+                      ctx (fa4-ptrs 6) (list 1 1 1 128 4294967296 128) 0.125 0 0)))
     (check-eq "launch path 4D stride cap" (list (cons 'ok 1) (cons 'ok 0))
               (list (hb/hopper-blackwell-fa4-try-bf16-fwd
                       ctx (fa4-ptrs 6) (list 1 2 2 2147483647 128 128) 0.125 0 1)
