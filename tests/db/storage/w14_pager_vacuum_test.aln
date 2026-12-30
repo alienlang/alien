@@ -599,7 +599,9 @@
          (rc0 (thousand dir))
          (out (blanked self (cat "-P '" dir "/pager.db'") "--w14-race-child" dir))
          (rows (rows-left dir)))
-    (chk (cat "an open where no file has a number: " out "rows " (str rows)) (and (fx= rc0 0) (fx= rows 1500) (fx>= (string-find out "err=0 rc=0 left=0" 0) 0) (traced dir "poke\\|INJECTED" 2)))))
+    (chk (cat "an open where no file has a number: " out "rows " (str rows)) (and (fx= rc0 0) (fx= rows 1500) (fx>= (string-find out "err=0 rc=0 left=0" 0) 0)
+      ;; fstat and the look at the name at least; an open looks more often when it asks for the rights of the files first.
+      (fx= (race-sh "[ $(grep -c INJECTED \"$0.log\") -ge 2 ]" (list dir)) 0)))))
 ;; A vacuum is refused, whether neither file has a number or only one: pager.db stays the same file, and there is no new one.
 (def- ident-vac ((root str) (self str) (id str) (files str)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((dir (cat root "/ident-" id))
