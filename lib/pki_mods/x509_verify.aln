@@ -384,11 +384,9 @@
       ((xext/PkRsa n e bits) (check-leaf-rsa-key n e bits min-rsa-bits "RSA"))
       ((xext/PkRsaPss n e bits _pp) (check-leaf-rsa-key n e bits min-rsa-bits "RSA-PSS"))
       ((xext/PkEcdsa _coid curve pt)
-       (if (or (eq curve 'p256) (eq curve 'p384) (eq curve 'p521))
-         (match (xcrypto/ecdsa-validate-public-key curve pt)
-           ((r/Err e) (r/Err (cat "x509: invalid leaf ECDSA public key: " e)))
-           ((r/Ok _) (r/Ok t)))
-         (r/Err "x509: unsupported ECDSA curve")))
+       (match (xcrypto/ecdsa-validate-public-key curve pt)
+         ((r/Err e) (r/Err (cat "x509: invalid leaf ECDSA public key: " e)))
+         ((r/Ok _) (r/Ok t))))
       ((xext/PkEd25519 pk)
        (cond
          ((not (fx= (len pk) 32)) (r/Err "x509: invalid leaf Ed25519 public key length"))
@@ -399,7 +397,7 @@
          (if (and (fx> want 0) (fx= (len pk) want))
            (r/Ok t)
            (r/Err "x509: invalid leaf ML-DSA public key"))))
-      (_ (r/Ok t))))
+      (_ (r/Err "x509: unsupported or unvalidated leaf public key algorithm"))))
 
   ;; Try verifying cur directly under any candidate trusted root in roots, charging signature and NC work.
   (def- try-roots ((cur xext/X509Cert) (leaf xext/X509Cert) (roots (list xext/X509Cert))
