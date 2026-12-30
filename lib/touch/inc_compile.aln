@@ -32,13 +32,9 @@
     (if (fx>= i n) n
       (let ((b (byte src i)))
         (cond
-          ((fx= b 32) (skip-trivia src (fx+ i 1) n))
-          ((fx> b 32)
-           (if (fx= b 59)
-             (let ((end (bytes-find-byte src (fx+ i 1) 10)))
-               (if (fx< end 0) n (skip-trivia src (fx+ end 1) n)))
-             i))
-          ((or (fx= b 10) (fx= b 9) (fx= b 13)) (skip-trivia src (fx+ i 1) n))
+          ((and (fx> b 32) (not (fx= b 59))) i)
+          ((fx= b 59) (let ((end (bytes-find-byte src (fx+ i 1) 10))) (if (fx< end 0) n (skip-trivia src (fx+ end 1) n))))
+          ((or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13)) (skip-trivia src (fx+ i 1) n))
           (t i)))))
 
   ;; Scan inside a "..." or |...| quoted token to the byte right after its closing delimiter, or -1 on EOF.
@@ -85,11 +81,8 @@
               (t (scan-form-fast src next n depth))))))))
 
   ;; Scan one list to its matching close without computing FNV-1a-64 (falls back to scan-form only on unquoted '|').
-  (def- scan-form-end ((src str) (i i64) (n i64) (depth i64) (state i64) (_quote-byte i64)) -> i64
-    (if (and (fx= depth 0) (fx= state 0))
-      (let ((r (scan-form-fast src i n 0)))
-        (if (fx= r -2) (car (scan-form src i n 0 0 0 2216829733 3421674724)) r))
-      (car (scan-form src i n depth state 0 2216829733 3421674724))))
+  (def- scan-form-end ((src str) (i i64) (n i64)) -> i64
+    (let ((r (scan-form-fast src i n 0))) (if (fx= r -2) (car (scan-form src i n 0 0 0 2216829733 3421674724)) r)))
 
   ;; FNV-1a multiplies by 0x100000001b3. Split at bit 32 to keep
   ;; every intermediate a fixnum rather than allocating a BigInt per byte.
@@ -129,28 +122,17 @@
              (if (or (_cu/ws? b) (fx= b 39) (fx= b 44) (fx= b 96)) 0 1) 0 lo1 hi1))))))
 
   ;; Split only list forms accepted at the profile's top level. A non-list
-  ;; or incomplete form leaves diagnostics to the full frontend.
-  (def- split-loop ((src str) (i i64) (n i64) (acc (list TopForm))) -> (list TopForm)
-    (let ((start (skip-trivia src i n)))
-      (cond
-        ((fx= start n) (reverse acc))
-        ((not (fx= (byte src start) 40)) nil)
-        (t
-         (let* ((scanned (scan-form src start n 0 0 0 2216829733 3421674724))
-                (end (car scanned)))
-           (if (fx< end 0) nil
-             (split-loop src end n (cons (make-topform start end (sub src start end) (cdr scanned)) acc))))))))
-
-  ;; Fast SWAR splitter skipping FNV-1a-64 for internal paths that compare source chunks directly.
-  (def- split-loop-fast ((src str) (i i64) (n i64) (acc (list TopForm))) -> (list TopForm)
+  ;; or incomplete form leaves diagnostics to the full frontend. Internal paths
+  ;; that compare source chunks directly skip the FNV-1a-64 hash.
+  (def- split-loop ((src str) (i i64) (n i64) (hashed bool) (acc (list TopForm))) -> (list TopForm)
     (let ((start (skip-trivia src i n)))
       (cond
         ((fx= start n) (rev-topforms acc nil))
-        ((not (string-eq-at src start "(")) nil)
-        (t
-         (let ((end (scan-form-end src start n 0 0 0)))
-           (if (fx< end 0) nil
-             (split-loop-fast src end n (cons (make-topform start end (sub src start end) "") acc))))))))
+        ((not (fx= (byte src start) 40)) nil)
+        (t (let* ((scanned (if hashed (scan-form src start n 0 0 0 2216829733 3421674724) (cons (scan-form-end src start n) "")))
+                  (end (car scanned)))
+             (if (fx< end 0) nil
+               (split-loop src end n hashed (cons (make-topform start end (sub src start end) (cdr scanned)) acc))))))))
 
   ;; Private list-reverse for TopForm slices (avoids importer-shadowable reverse builtin).
   (def- rev-topforms ((xs (list TopForm)) (acc (list TopForm))) -> (list TopForm)
@@ -159,7 +141,7 @@
   ;; Offset just past a line-0 `#!` shebang, else 0. parse-lisp skips that line of a whole program,
   ;; so only a single source or the first module of a join can carry one.
   (def- shebang-end ((src str)) -> i64
-    (if (and (fx>= (len src) 2) (string-eq-at src 0 "#!"))
+    (if (and (fx>= (len src) 2) (fx= (byte src 0) 35) (fx= (byte src 1) 33))
       (let ((nl (bytes-find-byte src 2 10)))
         (if (fx< nl 0) (len src) (fx+ nl 1)))
       0))
@@ -167,7 +149,7 @@
   ;; Return top-level list slices in source order, or nil for empty or unsplittable input.
   ;; Like parse-lisp on a whole program, the reader skips a line-0 `#!` shebang.
   (def inc-split-forms ((src str)) -> (list TopForm)
-    (split-loop src (shebang-end src) (len src) nil))
+    (split-loop src (shebang-end src) (len src) t nil))
 
   ;; Cache source identity separately from the function chunk indexed by fn-idx (`hdr` caches `(def[-] name params -> ret-ty`).
   (struct CachedForm (form TopForm) (fn-idx i64) (fn-name str) (hdr str))
@@ -230,35 +212,28 @@
             (put out i (make-cachedform tf idx (fe/mirfn-name (car fns)) (cached-hdr (topform-raw tf)))))))))
 
   ;; Pair raw forms with the frontend's actual declaration positions into an O(1)-indexed flat vector.
-  (def- cache-forms ((forms (list TopForm)) (env fe/FeEnv) (fns (list fe/MirFn))) -> (vec CachedForm)
-    (if (null forms)
+  (defmacro cache-forms (forms env fns) `(let ((cf--forms ,forms)) (if (null cf--forms)
       (vec-make 0 (make-cachedform (make-topform 0 0 "" "") -1 "" ""))
-      (fill-cached-forms forms env fns 0 (vec-make (len forms) (make-cachedform (car forms) -1 "" "")))))
+      (fill-cached-forms cf--forms ,env ,fns 0 (vec-make (len cf--forms) (make-cachedform (car cf--forms) -1 "" ""))))))
 
   ;; Keep checked module metadata, not the cold MIR bodies already represented by code chunks.
-  (def- mod-meta ((m fe/MirMod)) -> fe/MirMod
-    (fe/make-mirmod (fe/mirmod-cap-mask m) (fe/mirmod-types m) (fe/mirmod-state-type m)
-      (fe/mirmod-schema-desc m) (fe/mirmod-schema-hash-bytes m) nil
-      (fe/mirmod-entry-init m) (fe/mirmod-entry-update m) (fe/mirmod-entry-view m)
-      (fe/mirmod-entry-migrate m) (fe/mirmod-entry-render-row m)))
+  (defmacro mod-meta (m) `(let ((mm--m ,m)) (fe/make-mirmod (fe/mirmod-cap-mask mm--m) (fe/mirmod-types mm--m) (fe/mirmod-state-type mm--m)
+      (fe/mirmod-schema-desc mm--m) (fe/mirmod-schema-hash-bytes mm--m) nil
+      (fe/mirmod-entry-init mm--m) (fe/mirmod-entry-update mm--m) (fe/mirmod-entry-view mm--m)
+      (fe/mirmod-entry-migrate mm--m) (fe/mirmod-entry-render-row mm--m))))
 
-  ;; Read the digest already sealed by the shared bytecode assembler.
-  (def- digest ((ambc str)) -> str
-    (sub ambc (fx- (len ambc) 32) (len ambc)))
-
-  ;; Build coarse 8-form verbatim source chunks for single-source sessions (halves unchanged-prefix compares & skip-trivia calls!).
+  ;; Build coarse 8-form verbatim source chunks for single-source sessions, including trailing trivia. A trivia-only edit misses the chunk and still matches form by form, so only its speed changes.
   (def- build-chunks-loop ((src str) (forms (vec CachedForm)) (ci i64) (nc i64) (out (!vec str))) -> (vec str)
     (if (fx>= ci nc)
       out
       (let* ((f0 (fxshl ci 3))
              (s0 (topform-start (cachedform-form (vec-ref forms f0))))
-             (e0 (topform-end (cachedform-form (vec-ref forms (fx+ f0 7))))))
+             (e0 (if (fx< (fx+ f0 8) (vec-len forms)) (topform-start (cachedform-form (vec-ref forms (fx+ f0 8)))) (topform-end (cachedform-form (vec-ref forms (fx+ f0 7)))))))
         (build-chunks-loop src forms (fx+ ci 1) nc (put out ci (sub src s0 e0))))))
 
   ;; Build coarse 8-form chunks vector (empty for multi-file sessions or < 8 forms).
-  (def- build-chunks ((src str) (forms (vec CachedForm)) (is-single bool)) -> (vec str)
-    (let ((nc (if is-single (fxshr (vec-len forms) 3) 0)))
-      (if (fx<= nc 0) (vec-make 0 "") (build-chunks-loop src forms 0 nc (vec-make nc "")))))
+  (defmacro build-chunks (src forms is-single) `(let* ((bc--forms ,forms) (bc--nc (if ,is-single (fxshr (vec-len bc--forms) 3) 0)))
+      (if (fx<= bc--nc 0) (vec-make 0 "") (build-chunks-loop ,src bc--forms 0 bc--nc (vec-make bc--nc "")))))
 
   ;; Compile from scratch for initialization, schema changes and incompatible edits.
   ;; `split` holds the reader slices of `src` in order, so module caches line up with fn slots.
@@ -279,7 +254,7 @@
                  (let* ((forms (cache-forms split env (fe/mirmod-fns mir)))
                         (chunks (build-chunks src forms (fx= (pvec-len mods) 0)))
                         (sess (make-incsession env (mod-meta mir) forms fns (bc/bc-pool-checkpoint pools)
-                                packed ambc (digest ambc) (bc/bcpools-const-count pools) (bc/bcpools-str-count pools)
+                                packed ambc (sub ambc (fx- (len ambc) 32) (len ambc)) (bc/bcpools-const-count pools) (bc/bcpools-str-count pools)
                                 mods chunks))
                         (mode (if (and (not (equal old-schema ""))
                                         (not (equal old-schema (fe/mirmod-schema-hash-bytes mir))))
@@ -288,7 +263,7 @@
 
   ;; Cold-compile one source file with a fresh single-file form cache (SWAR split, no unused FNV-1a-64).
   (def- cold-one ((src str) (schema str)) -> IncResult
-    (compile-cold src (split-loop-fast src (shebang-end src) (len src) nil) (pvec-empty) schema))
+    (compile-cold src (split-loop src (shebang-end src) (len src) nil nil) (pvec-empty) schema))
 
   ;; Initialize an edit session and return its full image (no delta).
   (def inc-init ((src str)) -> IncResult
@@ -332,7 +307,7 @@
     (if (null mods) (make-modplan (if (null bad) (reverse acc) nil) out bad)
       (let* ((src (cdr (car mods)))
              (from (mod-start src (pvec-len out)))
-             (forms (split-loop-fast src from (len src) nil))
+             (forms (split-loop src from (len src) nil nil))
              (n (len forms))
              (split (or (fx> n 0) (fx= (skip-trivia src from (len src)) (len src)))))
         (plan-mods (cdr mods) (fx+ pos n) (push-forms forms acc)
@@ -340,11 +315,10 @@
           (if (or split (not (null bad))) bad (car mods))))))
 
   ;; A module that does not end on a top-level form boundary, with its own reader diagnostic.
-  (def- boundary-err ((name str) (src str)) -> IncResult
-    (IncErr (p/AM-ERR-INVALID)
-            (cat "parse error: " name ": "
-                 (match (sx/parse-source-forms src)
-                   ((res/Err e) e)
+  (defmacro boundary-err (name src) `(IncErr (p/AM-ERR-INVALID)
+            (cat "parse error: " ,name ": "
+                 (match (sx/parse-source-forms ,src)
+                   ((res/Err be--e) be--e)
                    ((res/Ok _) "a top-level form crosses the module boundary")))))
 
   ;; Cold-compile the joined program and seed a module-aware session. The frontend
@@ -373,9 +347,6 @@
     (match in
       ((ColdOne src) (cold-one src schema))
       ((ColdMods mods) (cold-mods mods schema))))
-
-  ;; Replace only the module hashes; a no-op edit keeps every compiled byte.
-  (def- with-mods ((s IncSession) (mods (pvec CachedMod))) -> IncSession (incsession-with-mods s mods))
 
   ;; Stage the edit, deferring flat CachedForm and CompiledFn vector patching to publish (zero copy on NOOP).
   (struct StagedEdit (form-patches (list (pair i64 CachedForm))) (fn-patches (list (pair i64 bc/CompiledFn)))
@@ -421,39 +392,35 @@
         ((or (null (cdr ps)) (null (cdr (cdr ps)))) (inv-chunks-set old ps nc))
         (t (invalidate-chunks (vec-clone-loop (vec-make nc "") old 0 nc) ps nc)))))
 
-  ;; Single shared path staging one changed function at src[start..n): tries direct cached-header parse first
+  ;; Stage one changed function at its only call site in stage-edits; the macro keeps that path out of a separate frame. It tries direct cached-header parse first
   ;; (parse-body-from-no-pipe rejects `|` and `->>` in one pass, skipping scan-form-fast, string-find, and bytes-find-byte!).
-  (def- stage-changed ((sess IncSession) (src str) (start i64) (n i64) (old CachedForm) (pos i64)
-                       (edit StagedEdit)) -> (? (pair i64 StagedEdit))
-    (let* ((idx (cachedform-fn-idx old)) (nm (cachedform-fn-name old)) (hdr (cachedform-hdr old))
-           (hl (len hdr)) (hp (fx+ start hl))
-           (po (if (and (fx> hl 0) (fx< hp n) (string-eq-at src start hdr)
-                        (let ((c (byte src hp))) (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13))))
-                 (sx/parse-body-from-no-pipe src hp) nil))
-           (end1 (if (null po) -1 (sx/parseout-next po)))
-           (fast-ok (fx> end1 0))
-           (end (if fast-ok end1 (scan-form-end src start n 0 0 0))))
-      (if (fx< end 0) nil
-        (let* ((raw (sub src start end))
-               (fn (if (and fast-ok (not (null po)))
-                     (fe/fe-lower-parsed-body (sx/parseout-expr po) nm (incsession-env sess) idx)
-                     (match (fe/fe-lower-single-def raw (incsession-env sess) idx) ((res/Ok f) f) ((res/Err _) nil)))))
-          (if (or (null fn) (not (fe/fe-init-schema-stable? (incsession-meta sess) fn))) nil
-            (match (bc/bc-compile-one-fn-fast fn (stagededit-pools edit))
+  (defmacro stage-changed (sess src start n old pos edit) `(let* ((sc--idx (cachedform-fn-idx ,old)) (sc--nm (cachedform-fn-name ,old)) (sc--hdr (cachedform-hdr ,old))
+           (sc--hl (len sc--hdr)) (sc--hp (fx+ ,start sc--hl))
+           (sc--po (if (and (fx> sc--hl 0) (fx< sc--hp ,n) (string-eq-at ,src ,start sc--hdr)
+                        (let ((sc--c (byte ,src sc--hp))) (or (fx= sc--c 32) (fx= sc--c 10) (fx= sc--c 9) (fx= sc--c 13))))
+                 (sx/parse-body-from-no-pipe ,src sc--hp) nil))
+           (sc--end (if (null sc--po) (scan-form-end ,src ,start ,n) (sx/parseout-next sc--po))))
+      (if (fx< sc--end 0) nil
+        (let* ((sc--raw (sub ,src ,start sc--end))
+               (sc--fn (if (not (null sc--po))
+                     (fe/fe-lower-parsed-body (sx/parseout-expr sc--po) sc--nm (incsession-env ,sess) sc--idx)
+                     (match (fe/fe-lower-single-def sc--raw (incsession-env ,sess) sc--idx) ((res/Ok sc--f) sc--f) ((res/Err _) nil)))))
+          (if (or (null sc--fn) (and (fx= sc--idx (fe/mirmod-entry-init (incsession-meta ,sess))) (not (fe/fe-init-schema-stable? (incsession-meta ,sess) sc--fn)))) nil
+            (match (bc/bc-compile-one-fn-fast sc--fn (stagededit-pools ,edit))
               ((res/Err _) nil)
-              ((res/Ok fp)
-               (let ((nhdr (if (or fast-ok (and (fx> hl 0) (string-eq-at raw 0 hdr))) hdr (cached-hdr raw))))
-                 (cons end (make-stagededit
-                             (cons (cons pos (make-cachedform (make-topform start end raw "") idx nm nhdr)) (stagededit-form-patches edit))
-                             (cons (cons idx (car fp)) (stagededit-fn-patches edit)) (cdr fp)
-                             (cons idx (stagededit-changed edit))))))))))))
+              ((res/Ok sc--fp)
+               (let ((sc--nhdr (if (or (not (null sc--po)) (and (fx> sc--hl 0) (string-eq-at sc--raw 0 sc--hdr))) sc--hdr (cached-hdr sc--raw))))
+                 (cons sc--end (make-stagededit
+                             (cons (cons ,pos (make-cachedform (make-topform ,start sc--end sc--raw "") sc--idx sc--nm sc--nhdr)) (stagededit-form-patches ,edit))
+                             (cons (cons sc--idx (car sc--fp)) (stagededit-fn-patches ,edit)) (cdr sc--fp)
+                             (cons sc--idx (stagededit-changed ,edit))))))))))))
 
   ;; Recognize unchanged forms by coarse 8-form AVX2 chunk compare, falling back to per-form string-eq-at.
   ;; Byte equality proves both hash and closing offset of all skipped forms without scanning trivia or parens.
   (def- stage-edits ((sess IncSession) (forms (vec CachedForm)) (chunks (vec str)) (nc i64)
                      (src str) (pos i64) (n i64) (i i64) (nf i64)
                      (edit StagedEdit)) -> (res/Option StagedEdit)
-    (let ((start (skip-trivia src pos n)))
+    (let ((start (if (and (fx< pos n) (fx= (byte src pos) 40)) pos (skip-trivia src pos n))))
       (cond
         ((fx= start n) (if (fx= i nf) (res/Some edit) (res/None)))
         ((fx= i nf) (res/None))
@@ -463,7 +430,10 @@
                             (if (and (fx> (len cstr) 0) (string-eq-at src start cstr)) (len cstr) 0))
                           0)))
            (if (fx> hit-len 0)
-             (stage-edits sess forms chunks nc src (fx+ start hit-len) n (fx+ i 8) nf edit)
+             (let* ((p1 (fx+ start hit-len)) (i1 (fx+ i 8)) (c1 (if (fx< (fxshr i1 3) nc) (vec-ref chunks (fxshr i1 3)) "")))
+               (if (and (fx> (len c1) 0) (string-eq-at src p1 c1))
+                 (stage-edits sess forms chunks nc src (fx+ p1 (len c1)) n (fx+ i1 8) nf edit)
+                 (stage-edits sess forms chunks nc src p1 n i1 nf edit)))
              (let* ((old (vec-ref forms i)) (raw (topform-raw (cachedform-form old))))
                (cond
                  ((string-eq-at src start raw)
@@ -529,37 +499,28 @@
       (delta-fns (delta-strings! s8 (bc/bcpoolbytes-str-offs packed) raw old-sc (bc/bcpools-str-count pools))
         ids fns)))
 
-  ;; Rebuild instead of retaining indefinitely the literals removed by source edits.
-  (def- compact? ((sess IncSession) (pools bc/BcPools)) -> bool
-    (or (fx> (bc/bcpools-const-count pools) (fx+ (fx* 2 (incsession-base-const-count sess)) 1024))
-        (fx> (bc/bcpools-str-count pools) (fx+ (fx* 2 (incsession-base-str-count sess)) 1024))))
-
-  ;; Return minimum function index in non-empty changed-id list for prefix-reusing incremental assembly.
-  (def- min-changed-id ((ids (list i64)) (best i64)) -> i64
-    (if (null ids) best
-      (let ((x (car ids))) (min-changed-id (cdr ids) (if (fx< x best) x best)))))
-
-  ;; Seal the new image and delta atomically, falling back if old pool baggage will not fit.
+  ;; Seal the new image and delta atomically, falling back if old pool baggage will not fit. Staging visits forms and modules in declaration order, so reversing the changed ids makes them ascending in fn index.
   (def- publish ((sess IncSession) (edit StagedEdit) (in ColdInput) (schema str)
                  (mods (pvec CachedMod))) -> IncResult
     (let* ((ids (reverse (stagededit-changed edit)))
-           (pools (stagededit-pools edit))
-           (meta (incsession-meta sess)))
+           (pools (stagededit-pools edit)) (meta (incsession-meta sess))
+           (bcc (incsession-base-const-count sess)) (bsc (incsession-base-str-count sess)) (fps (stagededit-form-patches edit)))
       (cond
-        ((null ids) (IncOk (with-mods sess mods) (incsession-ambc sess) "" (make-incstats (INC-MODE-NOOP) 0)))
-        ((compact? sess pools) (recompile in schema))
+        ((null ids) (IncOk (incsession-with-mods sess mods) (incsession-ambc sess) "" (make-incstats (INC-MODE-NOOP) 0)))
+        ((or (fx> (bc/bcpools-const-count pools) (fx+ (fx* 2 bcc) 1024))
+             (fx> (bc/bcpools-str-count pools) (fx+ (fx* 2 bsc) 1024))) (recompile in schema))
         (t
          (let* ((fns (vec-clone-patch (incsession-fns sess) (stagededit-fn-patches edit)))
-                (packed (bc/bc-pack-pools (incsession-pool-bytes sess) pools)))
-           (match (bc/bc-assemble-inc meta packed fns (incsession-ambc sess) (incsession-pool-bytes sess)
-                                      (min-changed-id ids (vec-len fns)))
+                (old-packed (incsession-pool-bytes sess)) (packed (bc/bc-pack-pools old-packed pools)))
+           (match (bc/bc-assemble-inc meta packed fns (incsession-ambc sess) old-packed
+                                      (car ids))
              ((bc/BcErr _ _) (recompile in schema))
              ((bc/BcOk ambc)
-              (let* ((new-forms (vec-clone-patch (incsession-forms sess) (stagededit-form-patches edit)))
+              (let* ((new-forms (vec-clone-patch (incsession-forms sess) fps))
                      (next (make-incsession (incsession-env sess) meta new-forms fns
-                            (bc/bc-pool-checkpoint pools) packed ambc (digest ambc)
-                            (incsession-base-const-count sess) (incsession-base-str-count sess) mods
-                            (update-chunks (incsession-chunks sess) (stagededit-form-patches edit)))))
+                            (bc/bc-pool-checkpoint pools) packed ambc (sub ambc (fx- (len ambc) 32) (len ambc))
+                            bcc bsc mods
+                            (update-chunks (incsession-chunks sess) fps))))
                 (IncOk next ambc (make-delta sess next ids) (make-incstats (INC-MODE-FAST) (len ids)))))))))))
 
   ;; Compile an edit against a reusable snapshot; full fallback preserves cold diagnostics.
