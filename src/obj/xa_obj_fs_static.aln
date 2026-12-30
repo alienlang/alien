@@ -144,10 +144,13 @@
     (let ((r (car rs)))
       (xa-fs-s3-data-rel-members (cdr rs) off (cons (list (+ off (car r)) (nth 1 r)) acc)))))
 
-;; Index every named definition for absolute data relocations.
+;; Index every named symbol for absolute data relocations, keeping the first entry for a name. The
+;; caller lists locals, then globals, then undefined symbols, so a local definition wins over an
+;; undefined reference of the same name, such as the CPU probe's weak `environ`.
 (def- xa-fs-s3-all-sym-index (syms i m)
   (if (null syms) m
-    (xa-fs-s3-all-sym-index (cdr syms) (fx+ i 1) (put m (at (car syms) 0) i))))
+    (let ((nm (at (car syms) 0)))
+      (xa-fs-s3-all-sym-index (cdr syms) (fx+ i 1) (if (has m nm) m (put m nm i))))))
 
 ;; Resolve pointer slots to absolute ELF64 or Mach-O64 relocations with no addend.
 (def- xa-fs-s3-abs-rels (rs kind typ ix acc)
@@ -1446,10 +1449,6 @@
 ;; Claim every declared data import, used or not, so an unused declaration can't hide a collision.
 (def- xa-fs-ec-claim-data (eds m)
   (if (null eds) m (xa-fs-ec-claim-data (cdr eds) (xa-fs-ec-claim-sym m (cdr (car eds)) "an extern-data import"))))
-;; True when a data import already names `nm`, as the Linux CPU probe allows for `environ`.
-(def- xa-fs-ec-data-has-p (eds nm)
-  (cond ((null eds) nil) ((equal (cdr (car eds)) nm) t) (t (xa-fs-ec-data-has-p (cdr eds) nm))))
-
 ;; The Wasm32 internal addresses on their own: constants, statics, tables, the heap base a leaf reads,
 ;; one hidden label per data import, and the raw name of every defined leaf and host import. Nothing
 ;; outside the module can see these names, so they reserve no symbol, but `l.sym.addr` carries only the
@@ -1520,12 +1519,13 @@
                         (if (fx> (xa-list-len ro-pack) 4) (vec-ref (vec-ref sctx 19) 0) (xa-fs-structs-to-stbl structs (map))) m2)
                       m2)))))
          (m4 (if (eq trap-mode 'inline) m3 (xa-fs-ec-claim-sym m3 trap-sym "the trap import")))
-         ;; The Linux CPU probe references `environ` weakly unless the module declares that data symbol
-         ;; itself, in which case the declaration below is the one claim.
-         (m5 (if (and (eq (xa-fs-s3-probe-mode sctx) 'env) (not (xa-fs-ec-data-has-p eds "environ")))
-               (xa-fs-ec-claim-sym m4 "environ" "the Linux CPU probe") m4))
+         ;; The Linux CPU probe's weak `environ` reference stays out of this map on purpose. A local
+         ;; leaf, static or table of that name is a local symbol beside the undefined one, and its own
+         ;; uses resolve by offset, section or the definition-first symbol index, while `xa-fs-s3-chk-probe-environ` refuses every global
+         ;; or imported spelling and the writer refuses a trap it really emits. Claiming the name here
+         ;; would also refuse a trap symbol no trap uses.
          (m6 (xa-fs-ec-claim-data eds
-               (xa-fs-ec-claim-ext-leaves ext-leaves okind (xa-fs-ec-claim-extc ext-recs m5))))
+               (xa-fs-ec-claim-ext-leaves ext-leaves okind (xa-fs-ec-claim-extc ext-recs m4))))
          (_lbls (if wasm-p (xa-fs-ec-wasm-lbls leaves ext-leaves ro rs pts eds (vec-ref sctx 9)) nil))
          (_imps (if wasm-p (xa-fs-ec-wasm-imps ext-recs ext-leaves trap-mode trap-sym) nil)))
     m6))

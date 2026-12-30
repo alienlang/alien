@@ -643,18 +643,21 @@
        "(def env_addr () -> i64 (return (extern-addr env)))\n(def tag_len () -> i64 (return (+ (len tag) (static-get calls))))\n"))
 
 ;; Compile `src-host` at `opt`, link and run it, require an undefined `environ` to stop the link, and refuse non-`extern-data`
-;; uses of `environ` (`def`, `link-name`, `extern-leaf`) when the Linux CPU probe is active. Returns the number of skips.
+;; uses of `environ` (`def`, `link-name`, `extern-c`, `extern-leaf`, an emitted trap) when the Linux CPU probe is active. Returns the number of skips.
 (def- host-checks ((d str) (cc any) (opt str)) -> i64 (!io !fs !exec)
   (let* ((b (xmod-build d "host" (src-host) (list opt "--allow-static-mut" "--allow-extern-c")))
          (c1 (xmod-build d "env_def" "(def environ () -> i64 (return 7))\n(def chk () -> i64 (return (if (cpu-has-avx512) 1 0)))\n" (list opt)))
          (c2 (xmod-build d "env_ln" "(def other () -> i64 (attrs (link-name \"environ\")) (return 7))\n(def chk () -> i64 (return (if (cpu-has-avx512) 1 0)))\n" (list opt "--allow-extern-c")))
          (c3 (xmod-build d "env_el" "(extern-leaf environ () -> i64)\n(def chk () -> i64 (return (if (cpu-has-avx512) (call-leaf environ) 0)))\n" (list opt "--allow-extern-leaf" "environ:0:gpr:0")))
          (c4 (xmod-build d "env_el2" "(extern-leaf env_fn \"environ\" () -> i64)\n(def chk () -> i64 (return (if (cpu-has-avx512) (call-leaf env_fn) 0)))\n" (list opt "--allow-extern-leaf" "environ:0:gpr:0")))
+         (c6 (xmod-build d "env_ec" "(extern-c env_fn ((x i64)) -> i64 \"environ\")\n(def chk () -> i64 (return (if (cpu-has-avx512) 1 0)))\n" (list opt "--allow-extern-c")))
          (c5 (xmod-build d "env_trp_oob" "(def chk ((s (slice u8))) -> i64 (return (+ (at s 0) (if (cpu-has-avx512) 1 0))))\n" (list opt "--trap-mode" "sym:environ")))
          (ok1 (xmod-build d "env_priv" "(def- environ () -> i64 (return 7))\n(def chk () -> i64 (return (+ (call-leaf environ) (if (cpu-has-avx512) 1 0))))\n" (list opt "--verify-ir")))
          (ok2 (xmod-build d "env_loc_st" "(static-i64 environ 5)\n(def chk () -> i64 (return (+ (static-get environ) (if (cpu-has-avx512) 1 0))))\n" (list opt "--allow-static-mut" "--verify-ir")))
          (ok3 (xmod-build d "env_loc_pt" "(def f () -> i64 (return 1))\n(const-ptr-table environ ((leaf-addr f)))\n(def chk () -> i64 (return (+ (at environ 0) (if (cpu-has-avx512) 1 0))))\n" (list opt "--verify-ir")))
          (ok4 (xmod-build d "env_trp_no" "(def chk () -> i64 (return (if (cpu-has-avx512) 1 0)))\n" (list opt "--trap-mode" "sym:environ" "--verify-ir")))
+         (ok6 (xmod-build d "env_loc_leaf_tbl" "(def- environ () -> i64 (return 7))\n(static-data tbl (array u64 1) ((leaf-addr environ)) :ro)\n(def chk () -> i64 (return (if (cpu-has-avx512) 1 0)))\n" (list opt "--verify-ir")))
+         (ok7 (xmod-build d "env_loc_st_tbl" "(static-i64 environ 5)\n(static-data tbl (array u64 1) ((static-addr environ)) :ro)\n(def chk () -> i64 (return (if (cpu-has-avx512) 1 0)))\n" (list opt "--allow-static-mut" "--verify-ir")))
          (ok5 (xmod-build d "env_param" "(def environ ((cpu-has-avx512 i64)) -> i64 (return cpu-has-avx512))\n" (list opt "--verify-ir"))))
     (chk (cat opt " CPU check with extern-data and link-name compiles") (fx= (car b) 0) (cdr b))
     (chk (cat opt " refused: def environ next to Linux CPU probe") (and (not (fx= (car c1) 0)) (s/contains (cdr c1) "environ")) (cdr c1))
@@ -662,11 +665,14 @@
     (chk (cat opt " refused: extern-leaf environ next to Linux CPU probe") (and (not (fx= (car c3) 0)) (s/contains (cdr c3) "environ")) (cdr c3))
     (chk (cat opt " refused: extern-leaf aliased to environ next to Linux CPU probe") (and (not (fx= (car c4) 0)) (s/contains (cdr c4) "environ")) (cdr c4))
     (chk (cat opt " refused: emitted --trap-mode sym:environ next to Linux CPU probe") (and (not (fx= (car c5) 0)) (s/contains (cdr c5) "environ")) (cdr c5))
+    (chk (cat opt " refused: unused extern-c environ next to Linux CPU probe") (and (not (fx= (car c6) 0)) (s/contains (cdr c6) "via extern-c")) (cdr c6))
     (chk (cat opt " accepted: local def- environ next to Linux CPU probe") (fx= (car ok1) 0) (cdr ok1))
     (chk (cat opt " accepted: local static-i64 environ next to Linux CPU probe") (fx= (car ok2) 0) (cdr ok2))
     (chk (cat opt " accepted: local const-ptr-table environ next to Linux CPU probe") (fx= (car ok3) 0) (cdr ok3))
     (chk (cat opt " accepted: --trap-mode sym:environ with no emitted trap") (fx= (car ok4) 0) (cdr ok4))
     (chk (cat opt " accepted: parameter named cpu-has-avx512 does not enable probe") (fx= (car ok5) 0) (cdr ok5))
+    (chk (cat opt " accepted: :ro leaf-addr of local environ next to Linux CPU probe") (fx= (car ok6) 0) (cdr ok6))
+    (chk (cat opt " accepted: :ro static-addr of local environ next to Linux CPU probe") (fx= (car ok7) 0) (cdr ok7))
     (if (null cc) (progn (print "  [SKIP] host symbol link checks: no x86-64 C compiler") 1)
       (let* ((_w (write-file (cat d "/hm.c")
                    (cat "#include <stdint.h>\nextern char **environ; long host_magic_val;\nint64_t SumExact512(const float *), PickExact(const float *), env_addr(void), tag_len(void);\n"

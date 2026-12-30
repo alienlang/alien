@@ -623,66 +623,39 @@
          (vec stbl hosted-p emit-sigs-p structs forms) has-prof ec pmode)))
 (def xa-fs-s3-prepare (forms cfg leaves) (xa-fs-s3-prepare-ex forms cfg leaves nil nil))
 
-;; True when `sctx` carries static storage, relocated pointer tables, or external objects requiring the S3 object writer.
-(def xa-fs-s3-needs-obj-p (sctx)
-  (and (vecp sctx)
-       (or (vec-ref sctx 4)
-           (and (fx> (vec-len sctx) 16) (or (pairp (vec-ref sctx 14)) (pairp (vec-ref sctx 16)))))))
-
 ;; Environment mode of the module's CPU probe in static context `sctx`, or nil without one.
 (def xa-fs-s3-probe-mode (sctx) (if (and (vecp sctx) (fx> (vec-len sctx) 22)) (vec-ref sctx 22) nil))
 
-;; True when any exported (global) leaf in `leaves` emits object symbol `nm` (`def-` local symbols stay local).
-(def- xa-fs-s3-glob-leaf-emits-p (leaves nm)
-  (cond
-    ((null leaves) nil)
-    ((and (not (nth 5 (car leaves))) (equal (nth 1 (car leaves)) nm)) t)
-    (t (xa-fs-s3-glob-leaf-emits-p (cdr leaves) nm))))
-
-;; True when any exported (global) static record in `rs` emits object symbol `nm`.
-(def- xa-fs-s3-rs-emits-p (rs nm)
-  (cond
-    ((null rs) nil)
-    ((and (eq (at (car rs) 9) 'export) (equal (at (car rs) 13) nm)) t)
-    (t (xa-fs-s3-rs-emits-p (cdr rs) nm))))
-
-;; True when any exported (global) `const-ptr-table` in `pts` emits object symbol `nm`.
-(def- xa-fs-s3-pts-emits-p (pts nm)
-  (cond
-    ((null pts) nil)
-    ((and (eq (at (car pts) 3) 'export) (equal (at (car pts) 2) nm)) t)
-    (t (xa-fs-s3-pts-emits-p (cdr pts) nm))))
-
-;; True when any `extern-object` in `eos` links against symbol `nm`.
-(def- xa-fs-s3-eos-links-p (eos nm)
-  (cond
-    ((null eos) nil)
-    ((equal (at (car eos) 1) nm) t)
-    (t (xa-fs-s3-eos-links-p (cdr eos) nm))))
+;; True when any record in `xs` has `want` at `fi` and object symbol `nm` at `ni`. Leaves, statics and
+;; pointer tables pass a nil or `'export` visibility slot, while imports name the symbol slot twice.
+(def- xa-fs-s3-emits-p (xs fi want ni nm)
+  (cond ((null xs) nil)
+        ((and (equal (at (car xs) fi) want) (equal (at (car xs) ni) nm)) t)
+        (t (xa-fs-s3-emits-p (cdr xs) fi want ni nm))))
 
 ;; When the Linux CPU probe is active (`pmode == 'env`), refuse any global non-`extern-data` definition or import of
-;; `environ` (exported `def`, `link-name`, `extern-leaf`, exported static/table, or `extern-object`) so the probe
-;; cannot read code or another symbol as the environment pointer. Local (`def-`, non-exported static/table) symbols stay
-;; local in the object and do not shadow libc's `environ`. Active trap-symbol collision is checked in `xa-fs-s3-static-obj-ex`.
-(def xa-fs-s3-chk-probe-environ (sctx leaves ext-set trap-mode trap-sym)
+;; `environ` (exported `def`, `link-name`, `extern-c`, `extern-leaf`, exported static/table, or `extern-object`) so the
+;; probe cannot read code or another symbol as the environment pointer. Local (`def-`, non-exported static/table) symbols
+;; stay local in the object and do not shadow libc's `environ`, because their own uses resolve by offset, section or
+;; the definition-first symbol index, while the probe's relocation still names the undefined symbol. An emitted trap is checked in `xa-fs-s3-static-obj-ex`, where the
+;; compiler knows whether a trap exists at all.
+(def xa-fs-s3-chk-probe-environ (sctx leaves ext-recs ext-set)
   (if (not (eq (xa-fs-s3-probe-mode sctx) 'env))
     t
     (let* ((rs (vec-ref sctx 0))
-           (pts (if (fx> (vec-len sctx) 14) (vec-ref sctx 14) nil))
-           (eos (if (fx> (vec-len sctx) 16) (vec-ref sctx 16) nil))
+           (pts (vec-ref sctx 14))
+           (eos (vec-ref sctx 16))
            (ex (if (mapp ext-set) (get ext-set "environ") nil)))
       (cond
-        ((xa-fs-s3-glob-leaf-emits-p leaves "environ")
+        ((xa-fs-s3-emits-p leaves 5 nil 1 "environ")
          (error "Alien-S: module using Linux CPU probe cannot define or link-name a global leaf as 'environ' (only extern-data 'environ' is allowed)"))
-        ((and (not (null ex)) (not (eq ex 'ext-d)))
-         (error "Alien-S: module using Linux CPU probe cannot import 'environ' via extern-leaf (only extern-data 'environ' is allowed)"))
-        ((or (xa-fs-s3-rs-emits-p rs "environ") (xa-fs-s3-pts-emits-p pts "environ") (xa-fs-s3-eos-links-p eos "environ"))
+        ((or (xa-fs-s3-emits-p ext-recs 1 "environ" 1 "environ") (and ex (not (eq ex 'ext-d))))
+         (error "Alien-S: module using Linux CPU probe cannot import 'environ' via extern-c or extern-leaf (only extern-data 'environ' is allowed)"))
+        ((or (xa-fs-s3-emits-p rs 9 'export 13 "environ") (xa-fs-s3-emits-p pts 3 'export 2 "environ") (xa-fs-s3-emits-p eos 1 "environ" 1 "environ"))
          (error "Alien-S: module using Linux CPU probe cannot export or import 'environ' as a static, table, or extern-object (only extern-data 'environ' is allowed)"))
         (t t)))))
 
 
-;; True when the wasm32-none source mentions `(wasm-heap-base)`, so the backend must scan for `__heap_base` uses.
-(def xa-fs-s3-wasm-hb-src-p (sctx) (and (vecp sctx) (vec-ref sctx 9)))
 
 ;; True when static context `sctx` carries at least one static declaration.
 (def xa-fs-s3-has-p (sctx) (and (vecp sctx) (vec-ref sctx 4)))
@@ -1127,7 +1100,7 @@
   (let ((rp1
           (cond
             ((null sctx) ro-pack)
-            ((not (xa-fs-s3-needs-obj-p sctx))
+            ((not (and (vecp sctx) (or (vec-ref sctx 4) (and (fx> (vec-len sctx) 16) (or (pairp (vec-ref sctx 14)) (pairp (vec-ref sctx 16)))))))
              (if (vec-ref sctx 2) (list (nth 0 ro-pack) (nth 1 ro-pack) (nth 2 ro-pack) (xa-fs-s3-wasm-set (nth 3 ro-pack))) ro-pack))
             (t
              (let* ((rs (vec-ref sctx 0))

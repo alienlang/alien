@@ -2531,7 +2531,7 @@
          (_exst (cond ((not (and (xa-w64-td-p td) (xa-fs-s3-has-p sctx))) t) ((pairp ext-recs) (xa-fs-s3-w64-reject "static storage in a module with extern-c (split the host bridge from the module that owns the statics)")) ((pairp ext-leaves) (xa-fs-s3-w64-reject "static storage in a module with extern-leaf")) (t t)))
          (ro-pack (xa-fs-s3-ro-pack (xa-fs-pack-rodata ro-raw) sctx))
          (ext-set (xa-fs-ec-merge-ext-set (xa-fs-validate-ext-syms ext-leaves leaves (nth 3 ro-pack) trap-mode trap-sym) sctx))
-         (_penv (xa-fs-s3-chk-probe-environ sctx leaves ext-set trap-mode trap-sym))
+         (_penv (xa-fs-s3-chk-probe-environ sctx leaves ext-recs ext-set))
          (_fsyms (xa-fs-ec-check-final-syms leaves ext-recs ext-leaves sctx ro-pack trap-mode trap-sym cfg structs))
          (allow-br (vec-ref cfg 35)) (max-stk (vec-ref cfg 36)) (check-stk (or allow-br (vec-ref cfg 37)))
          (_weak (xa-fs-check-weak forms leaves check-stk))
@@ -2554,7 +2554,7 @@
          (priv-m (xa-fs-audit-lmod lmod0 isa (xa-fs-tsan-seed-set (xa-fs-add-ext-leaf-set ext-leaves (xa-air-sroa-defs-dsts leaves (map))) (vec-ref cfg 42)) (nth 3 ro-pack)
                    (xa-fs-s3-hw-isr-set leaves (map)) allow-priv allow-fp hw (vec allow-extc ext-m (vec-ref cfg 31)) (xa-tgt-apple-p td)))
          (cr (xa-fs-p3-compile-with-inline lmodr lmod0 leaves priv-m cfg (if is-wasm (xa-fs-s3-wasm-ro-raw ro-raw sctx) ro-raw) ro-pack
-               is-wasm o2-p opt-size allow-fp trap-mode trap-sym (xa-fs-p3-collect-leaf-addrs forms) (if is-wasm (xa-fs-s3-wasm-hb-src-p sctx) nil)
+               is-wasm o2-p opt-size allow-fp trap-mode trap-sym (xa-fs-p3-collect-leaf-addrs forms) (if is-wasm (and (vecp sctx) (vec-ref sctx 9)) nil)
                ext-recs ext-cfg ext-leaves ext-set))
          (lmod (nth 0 cr)) (leaves-f (nth 1 cr)) (cres (nth 2 cr))
          (_stk

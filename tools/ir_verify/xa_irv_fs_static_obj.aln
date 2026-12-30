@@ -666,8 +666,17 @@
     (let* ((v (car ks)) (hi (get starts v)))
       (xav-sdo-elf-fn-entries (cdr ks) starts (if (> hi end) hi end) (put m v (>= v end))))))
 
+;; Defined symbol indices by name, built in one pass and capped at two a name, since the relocation
+;; check only needs to tell none from one from several. Resolving a name for each relocation instead
+;; would make the check quadratic when many slots share a target with many undefined references.
+(def- xav-sdo-elf-def-map ((syms vec) (i i64) (m map)) -> map
+  (if (fx>= i (vec-len syms)) m
+    (let* ((sym (at syms i)) (nm (at sym 0)) (old (get-or m nm nil)))
+      (xav-sdo-elf-def-map syms (fx+ i 1)
+        (if (or (= (at sym 3) 0) (fx>= (len old) 2)) m (put m nm (cons i old)))))))
+
 ;; Bind every absolute ELF relocation to its declared offset, zero slot, exact type and defined symbol.
-(def- xav-sdo-elf-data-rels ((s str) (h vec) (rh vec) (syms vec) (slots map) (ci i64) (code-size i64) (sm map) (dsyms map) (entries map) (x64 bool) (i i64) (seen map)) -> str
+(def- xav-sdo-elf-data-rels ((s str) (h vec) (rh vec) (syms vec) (slots map) (ci i64) (code-size i64) (defs map) (dsyms map) (entries map) (x64 bool) (i i64) (seen map)) -> str
   (if (fx>= i (at rh 4))
     (if (fx= (map-len seen) (map-len slots)) "" "missing ELF static address relocation")
     (let* ((p (+ (at rh 3) i)) (off (xav-sdo-le s p 8))
@@ -676,7 +685,8 @@
            (want (get-or slots off nil)))
       (cond
         ((or (null want) (has seen off) (null sym) (not (equal (at sym 0) want))
-             (not (equal (get-or sm want nil) (list si)))
+             (let ((dh (get-or defs want nil)))
+               (not (or (null dh) (equal dh (list si)))))
              (not (= typ (if x64 1 257))) (not (= (xav-sdo-le s (+ p 16) 8) 0))
              (not (= (xav-sdo-le s (+ (at h 3) off) 8) 0)))
          "ELF static address relocation differs from the verified slots")
@@ -685,7 +695,7 @@
                        (get-or entries (at sym 4) nil) (<= (+ (at sym 4) (at sym 5)) code-size))
                   (and (= (fxand (at sym 1) 15) 1) (has dsyms want))))
          "ELF static address relocation does not target a defined function or non-TLS static (not a function entry)")
-        (t (xav-sdo-elf-data-rels s h rh syms slots ci code-size sm dsyms entries x64 (fx+ i 24) (put seen off t)))))))
+        (t (xav-sdo-elf-data-rels s h rh syms slots ci code-size defs dsyms entries x64 (fx+ i 24) (put seen off t)))))))
 
 ;; Check RELRO relocations separately from the instruction relocation stream.
 (def- xav-sdo-elf-data ((s str) (secs vec) (nm map) (syms vec) (rows list) (ci i64) (sm map) (dsyms map) (x64 bool)) -> str
@@ -701,7 +711,7 @@
              (if (not (equal e "")) e
                (let* ((starts (xav-sdo-elf-fn-starts syms ci code-size))
                       (entries (xav-sdo-elf-fn-entries (map-keys starts) starts 0 (map))))
-                 (xav-sdo-elf-data-rels s (at secs di) rh syms slots ci code-size sm dsyms entries x64 0 (map)))))
+                 (xav-sdo-elf-data-rels s (at secs di) rh syms slots ci code-size (xav-sdo-elf-def-map syms 0 (map)) dsyms entries x64 0 (map)))))
            "invalid ELF static address relocation section"))))))
 
 ;; Verify ELF64 symbols, rows, section policy, undeclared static symbols, relocations, and S3-8a A4/A5 invariants.
