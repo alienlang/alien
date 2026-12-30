@@ -4,7 +4,8 @@
 ;;; Ten jobs of .github/workflows/multi-target.yml, all four of lean-verify.yml and all of nightly.yml carry the same shell
 ;;; functions around `apt_install`. The test checks that each copy is the reviewed text, by its digest, that no step may end before it but the
 ;;; cold one after the reviewed probe and lean-summary in its reviewed checks, that its call can fail the step, and that no
-;;; other job calls apt itself. The cases then show that the text does what it should, with a stand-in for sudo that plays apt-get against the
+;;; other job calls apt itself, and that lean-verify installs qemu-user and proves qemu-aarch64 is there, because the plan may put
+;;; verify-alienboot on any shard. The cases then show that the text does what it should, with a stand-in for sudo that plays apt-get against the
 ;;; regional mirror and the main archive and counts seconds instead of waiting. What it knows about apt was measured with the
 ;;; real one: apt asks a silent archive again until it answers, a plain `update` that gets no answer ends with 0 and one
 ;;; that gets errors with 100, and an `update` drops the index of an archive that the sources no longer name.
@@ -265,6 +266,34 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
     ((res/Some (yaml/YStr v)) (equal (s/trim v) "true"))
     (_ nil)))
 
+;; True when x from i on holds only the characters of a plain package name.
+(def- package-chars-p ((x str) (i i64)) -> bool
+  (or (fx>= i (len x)) (and (s/contains "abcdefghijklmnopqrstuvwxyz0123456789+.-" (sub x i (fx+ i 1))) (package-chars-p x (fx+ i 1)))))
+
+;; True when x is a plain package name and nothing else. An option starts with a dash, a remove or purge suffix ends with
+;; one or with an underscore, and a version or an architecture needs a character that no name has, so none of them pass.
+(def- package-name-p ((x str)) -> bool
+  (and (fx> (len x) 0) (s/contains "abcdefghijklmnopqrstuvwxyz0123456789" (sub x 0 1))
+       (not (s/contains "-." (sub x (fx- (len x) 1) (len x)))) (package-chars-p x 0)))
+
+;; True when every word of xs is a plain package name.
+(def- package-names-p ((xs (list str))) -> bool (or (null xs) (and (package-name-p (car xs)) (package-names-p (cdr xs)))))
+
+;; Why the call of lean-verify does not install qemu-user and then prove qemu-aarch64 is there, or nil when it does and for
+;; every other job. Provenance still accepts the older prefixes of this job beside the new one, so this is what holds the
+;; current file to the package: the plan may put verify-alienboot on any shard, and its boot-blob test runs with --no-skip.
+;; The call has to sit on one line, because take-call joins a continuation with the indentation of the next line in it,
+;; while the shell joins the two halves with nothing between them, and it may hold plain package names only.
+(def- lean-qemu-problem ((job str) (call str) (rest (list str)) (continued bool)) -> (? str)
+  (let ((words (s/split-ws call)))
+    (cond
+      ((not (equal job "lean-verify")) nil)
+      (continued "its apt_install call goes on over a second line, where the shell would join words that this test reads apart")
+      ((or (null words) (not (package-names-p (cdr words)))) "its apt_install call holds more than plain package names, so an option or a remove suffix could drop qemu-user")
+      ((null (member "qemu-user" words)) "its apt_install call does not install qemu-user, which verify-alienboot needs on whichever shard the plan puts it on")
+      ((or (null rest) (not (equal (s/trim (car rest)) "command -v qemu-aarch64"))) "`command -v qemu-aarch64` does not follow its apt_install call at once")
+      (t nil))))
+
 ;; Scan lines of a single parsed step's `run` script, returning (remaining-jobs . bad-list).
 (def- step-problems ((lines (list str)) (job str) (jobs (list str)) (tail str) (bad (list str))) -> (pair (list str) (list str))
   (if (null lines)
@@ -277,10 +306,12 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
         ((pairp skip) (step-problems (cdr skip) job jobs tail (if (equal (car skip) "") bad (cons (cat job ": " (car skip)) bad))))
         ((s/starts-with x "# Same text in every job.")
          (let* ((r (take-copy lines (fx- (len l) (len (s/trim-left l))) nil)) (c (take-call (cdr r) "")) (h (crypto/sha256-hex (car r)))
+                (qemu (lean-qemu-problem job (car c) (cdr c) (and (pairp (cdr r)) (s/ends-with (car (cdr r)) "\\"))))
                 (why (cond ((not (equal h (helper-pin))) (cat "the functions changed; review them, then set helper-pin to " h))
                            ((not (plain-words-p (car c) 0)) (cat "more than package names in: " (s/trim (car c))))
                            ((equal tail "soft") "the step may ignore a failure") ((equal tail "quit") "the step may end before the functions")
-                           ((or (null jobs) (not (equal job (car jobs)))) "a copy that the list of jobs for this workflow does not name here"))))
+                           ((or (null jobs) (not (equal job (car jobs)))) "a copy that the list of jobs for this workflow does not name here")
+                           ((not (null qemu)) qemu))))
            (step-problems (cdr c) job (if (null jobs) nil (cdr jobs)) "copy" (if (null why) bad (cons (cat job ": " why) bad)))))
         ((or (equal x "") (s/starts-with x "#")) (step-problems rest job jobs tail bad))
         ((and (not (member job (plain-jobs))) (calls-apt-p x (list ";" "|" "&" "(" ")" "{" "}" "\"" "'" "`" "$")))
@@ -663,6 +694,19 @@ echo \"$a $early $b $end$said\"
             (list "checks in a condition" (s/replace-all yml checks (cat "          if (\n" checks "          ); then\n")) t)
             (list "a step with checks that may fail" (s/replace-all yml "      - name: Verify bootstrap, all 30" "      - continue-on-error: true\n        name: Verify bootstrap, all 30") t)
             (list "a comment behind the last job" (cat yml "\n# end\n") nil)
+            (list "lean-verify without qemu-user" (s/replace-all yml " lld qemu-user\n" " lld\n") t)
+            (list "lean-verify with another qemu package" (s/replace-all yml " lld qemu-user\n" " lld qemu-user-static\n") t)
+            (list "lean-verify without the qemu-aarch64 check" (s/replace-all yml "          command -v qemu-aarch64\n" "") t)
+            (list "lean-verify with a qemu-aarch64 check that may fail" (s/replace-all yml "          command -v qemu-aarch64\n" "          command -v qemu-aarch64 || true\n") t)
+            (list "another qemu package joined over two lines" (s/replace-all yml " lld qemu-user\n" " lld qemu-user\\\n          -static\n") t)
+            (list "a remove suffix joined over two lines" (s/replace-all yml " lld qemu-user\n" " lld qemu-user\\\n          -\n") t)
+            (list "a comment joined to qemu-user over two lines" (s/replace-all yml " lld qemu-user\n" " lld qemu-user\\\n          # comment\n") t)
+            (list "the lean-verify call over two lines" (s/replace-all yml " lld qemu-user\n" " lld \\\n          qemu-user\n") t)
+            (list "qemu-user with a remove suffix beside it" (s/replace-all yml " lld qemu-user\n" " lld qemu-user qemu-user-\n") t)
+            (list "qemu-user with a purge suffix beside it" (s/replace-all yml " lld qemu-user\n" " lld qemu-user qemu-user_\n") t)
+            (list "a simulated lean-verify install" (s/replace-all yml "apt_install build-essential zstd" "apt_install -s build-essential zstd") t)
+            (list "a lean-verify dry run" (s/replace-all yml "apt_install build-essential zstd" "apt_install --dry-run build-essential zstd") t)
+            (list "simulation by apt setting" (s/replace-all yml "apt_install build-essential zstd" "apt_install -o APT::Get::Simulate=true build-essential zstd") t)
             (list "apt-get after a column-0 colon inside a quoted step name"
                   (cat yml "\n      - name: \"Lean\nSummary: Install zstd\"\n        run: sudo apt-get install -y zstd\n") t))
       (exit-rows yml "lean-summary" end (hidden-exits)))))

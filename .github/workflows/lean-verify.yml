@@ -341,7 +341,9 @@ jobs:
             fi
             sudo apt-get $o install -y -qq "$@"
           }
-          apt_install build-essential zstd iproute2 clang lld
+          apt_install build-essential zstd iproute2 clang lld qemu-user
+          command -v qemu-aarch64
+          # Every shard installs qemu-aarch64: the plan may put verify-alienboot on any of them, and its boot-blob test runs with --no-skip.
           echo 'MLM_REQUIRE_NATIVE=1' >> "$GITHUB_ENV"
           # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor by default,
           # blocking `unshare -Urn` in `verify-aliennet` (`run_aliennet_flow_exec_test`).
