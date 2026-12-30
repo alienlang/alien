@@ -7508,7 +7508,11 @@ static bool s0_reap_worker(int w, pid_t *pids) {
     pid_t pid = pids[w];
     if (pid <= 0) return true;
     siginfo_t si; memset(&si, 0, sizeof(si)); int wr, st = 0;
+#if defined(__CYGWIN__) || defined(__MSYS__)
+    (void)si; wr = 0;
+#else
     while ((wr = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT)) < 0 && errno == EINTR) {}
+#endif
     sigset_t oset; s0_sigmask_ctl(SIG_BLOCK, &oset);
     __atomic_store_n(&g_pmap_pids[w], 0, __ATOMIC_RELAXED); pids[w] = 0;
     pid_t wp; while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
@@ -12494,7 +12498,11 @@ static int s0_selftest_worker_heap(void) {
         /* Look before reaping: while the leader is a zombie its process group number can not be reused, so
            this kill reaches only workers that have outlived it. */
         siginfo_t si; memset(&si, 0, sizeof(si));
+#if defined(__CYGWIN__) || defined(__MSYS__)
+        (void)si;
+#else
         while (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) < 0 && errno == EINTR) {}
+#endif
         kill(-pid, SIGKILL);
         pid_t wp; while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
         if (wp == pid && WIFEXITED(st)) rc = WEXITSTATUS(st);
