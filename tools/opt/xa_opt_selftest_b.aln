@@ -2137,7 +2137,24 @@
                             (not (xao-str-contains-p (format-sexp (car of)) "fx+")))))))
          (ok6 (let ((lm (xao-build-law-map laws)))
                 (null (xao-vstep-match 'match '(match x (0 a)) '(match x (0 (fx+ a 0))) 'fxadd-zero-r 'fwd lm nil (map) (map) nil))))
-         (ok (and ok1 ok2 ok3 ok4 ok5 ok6)))
+         ;; A 600-deep left-nested fx+ chain sits between the 512-level structural equal trap and
+         ;; the node hard cap, so the proof explanation used to crash on it even though 20k-deep
+         ;; input above succeeded. It must stay verbatim, while a 200-deep chain still optimizes.
+         (ok7 (let ((r (xao-parse-program-raw
+                         (cat "(def f ((x i64)) -> i64 "
+                              (xao-st-nest-src "(fx+ " "x" " 0)" 600 nil) ")\n"))))
+                (and (car r)
+                     (bind (of sv _cr) (xao-optimize-program-cert-with-shadow-ex-tl (cdr r) laws 4 250 nil (map) (map) (map) t)
+                       (and (pairp of) (fx= (at sv 1) 0)
+                            (xao-str-contains-p (format-sexp (car of)) "fx+"))))))
+         (ok8 (let ((r (xao-parse-program-raw
+                         (cat "(def f ((x i64)) -> i64 "
+                              (xao-st-nest-src "(fx+ " "x" " 0)" 200 nil) ")\n"))))
+                (and (car r)
+                     (bind (of sv _cr) (xao-optimize-program-cert-with-shadow-ex-tl (cdr r) laws 4 250 nil (map) (map) (map) t)
+                       (and (pairp of) (fx= (at sv 1) 1) (fx= (at sv 2) 1)
+                            (not (xao-str-contains-p (format-sexp (car of)) "fx+")))))))
+         (ok (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)))
     (progn
       (print (cat "  [" (if ok "PASS" "FAIL") "] hostile-deep-20k-and-wide-100k-no-stack-overflow"))
       ok)))

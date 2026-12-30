@@ -126,6 +126,39 @@
       (values best eg)
       (xao-extract-best cid (xao-compute-costs eg) eg (map) impure-fns shadow))))
 
+;; Pushes vector elements `v[0..i]` onto the depth worklist at depth `d`.
+(def- xao-depth-push-vec ((v vec) (i i64) (d i64) stk)
+  (if (fx< i 0)
+    stk
+    (xao-depth-push-vec v (fx- i 1) d (cons (cons (at v i) d) stk))))
+
+;; True when any pair or vector in the worklist nests at least 448 levels deep, counting depth
+;; the way structural `equal` does: a `car` or vector element adds a level, a `cdr` doesn't.
+(def- xao-expr-too-deep-work (stk) -> bool
+  (if (null stk)
+    nil
+    (let* ((it (car stk))
+           (e (car it))
+           (d (cdr it))
+           (rest (cdr stk)))
+      (cond
+        ((pairp e)
+         (or (fx>= d 448)
+             (xao-expr-too-deep-work
+               (cons (cons (car e) (fx+ d 1)) (cons (cons (cdr e) d) rest)))))
+        ((vecp e)
+         (or (fx>= d 448)
+             (xao-expr-too-deep-work (xao-depth-push-vec e (fx- (len e) 1) (fx+ d 1) rest))))
+        (t (xao-expr-too-deep-work rest))))))
+
+;; The e-graph, its proof explanation and the chain verifier all compare whole expressions
+;; with structural `equal`, which traps once container nesting reaches 512. An expression in
+;; the window between that trap and the node hard cap therefore crashed the optimizer, even
+;; though both shallower and much deeper inputs succeeded. Expressions nesting 448 levels
+;; or more stay verbatim, which leaves margin for the levels a rewrite itself can add.
+(def- xao-expr-too-deep-p (expr) -> bool
+  (xao-expr-too-deep-work (list (cons expr 0))))
+
 ;; E-graph optimization under root class `k` and effect/alias context `tctx`.
 (def xao-egraph-optimize-single-k-ctx (expr laws max-iters node-cap impure-fns shadow int-vars k tctx)
   (if (or (fx<= max-iters 0) (fx<= node-cap 0)
@@ -133,7 +166,8 @@
           (not (symbolp (car expr)))
           (not (xao-proper-list-p expr))
           (xao-special-opaque-head-p (car expr))
-          (has shadow (car expr)))
+          (has shadow (car expr))
+          (xao-expr-too-deep-p expr))
     (values expr nil t nil)
     (let* ((law-idx (xao-ensure-law-index laws))
            (lit-rules (at law-idx 2))
