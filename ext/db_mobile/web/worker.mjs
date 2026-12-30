@@ -3,39 +3,40 @@ import * as C from './admp_codec.mjs';
 import { OpfsAdapter } from './opfs_adapter.mjs';
 import { WasmBridge, WasmSealBridge, profileLevelFromName } from './wasm_bridge.mjs';
 
-export const DEFAULT_MAX_SLOTS = 4, DEFAULT_WORKER_MEMORY_BUDGET = 256 * 1024 * 1024;
-export const DEFAULT_DB_HEAP_BUDGET = 16 * 1024 * 1024, DEFAULT_GC_HEADROOM = 1024 * 1024;
-export const STATIC_QUARANTINE_OVERHEAD = 8192, BOOTSTRAP_ALLOWANCE = 262144;
-export const DESTROY_ALLOWANCE = BOOTSTRAP_ALLOWANCE, BASE_WASM_RUNTIME_OVERHEAD = 2 * 1024 * 1024;
-const WEB_CHUNK_BYTES = 1048576;
+const MiB = 1024 * 1024, CHUNK = MiB, U8 = Uint8Array;
+export const DEFAULT_MAX_SLOTS = 4, DEFAULT_WORKER_MEMORY_BUDGET = 256 * MiB, DEFAULT_DB_HEAP_BUDGET = 16 * MiB;
+export const DEFAULT_GC_HEADROOM = MiB, STATIC_QUARANTINE_OVERHEAD = 8192, BOOTSTRAP_ALLOWANCE = 262144;
+export const DESTROY_ALLOWANCE = BOOTSTRAP_ALLOWANCE, BASE_WASM_RUNTIME_OVERHEAD = 2 * MiB;
 const { OP, dbErr, need, mapCap, assertI61: i61, assertU60: u60, toOwnedBytes, snapSealCfg, wipeSealCfg, defaultRng,
-  errStr } = C;
+  errStr, wcCtl, wcCtlIn } = C;
 const randomU60 = (rng) => (C.readU64LE(rng(8), 0) & C.U60_MAX) || 1n;
-const wipe = (x) => { if (x instanceof Uint8Array) x.fill(0); };
+const wipe = (x) => { if (x instanceof U8) x.fill(0); };
 const execOk = (br, op, body) => br.exec(op, body, { throwOnError: true }).body;
 const yieldTick = () => new Promise((r) => setTimeout(r, 0));
 const snapWasm = (s) => (!s ? null : (s instanceof WebAssembly.Module ? s : toOwnedBytes(s)));
 const toWasmMod = (s) => (s instanceof WebAssembly.Module ? s : new WebAssembly.Module(toOwnedBytes(s)));
-const snapB = (x) => (x instanceof Uint8Array ? toOwnedBytes(x) : x);
+const snapB = (x) => (x instanceof U8 ? toOwnedBytes(x) : x);
 const valSc = (v) => (typeof v === 'bigint' ? i61(v, 'val') : snapB(v));
 const mapPairs = (xs, k = 'score') => xs.map(([pk, v]) => ({ pk, [k]: v }));
 const mapI61 = (xs, l) => mapCap(xs, (x) => i61(x, l));
 export const checkWorkerSyncHandleSupport = (env = globalThis) => C.hasSyncAccessHandle(env);
-const needList = (v, msg) => need(Array.isArray(v) ? v : null, 'bad-argument', msg);
+const { isArray } = Array, CORRUPT = 'database-corrupt', PERSIST = 'persist-failed', PLATFORM = 'unsupported-platform';
+const PROFILE = 'unsupported-profile', CAPACITY = 'capacity-exceeded', PROTOCOL = 'protocol-error';
+const ARGUMENT = 'bad-argument', needList = (v, msg) => need(isArray(v) ? v : null, ARGUMENT, msg);
 const guard = (ok, c, m) => need(ok || null, c, m), quietly = (fn) => { try { fn(); } catch {} };
+const ctlList = (op, args, msg) => needList(wcCtlIn(op, args), msg);
+const closeSeal = (sb, kr) => (sb?.closeKeyring(kr), sb?.dispose());
 const flushes = (db) => db.durMode !== C.DUR_MODE_NONE;
 const optCol = (v) => (v === undefined ? null : (v ?? 0n));
 const encodeTableSchema = (t) => {
   const cm = mapCap(t?.columns, null, 256, 'invalid table schema');
-  return needList(C.wcCtlIn(30, [
-    t.id ?? null, t.name ?? null, t.version ?? null, t.pkColumn ?? null, t.syncGranularity ?? 'local',
+  return ctlList(30, [t.id ?? null, t.name ?? null, t.version ?? null, t.pkColumn ?? null, t.syncGranularity ?? 'local',
     t.extraLocalStructs ?? 0n, cm((c) => [c?.id ?? null, c?.name ?? null, c?.type ?? null, !!c?.nullable,
-      c?.maxBytes ?? null, optCol(c?.min), optCol(c?.max)]),
-  ]), 'invalid table schema');
+      c?.maxBytes ?? null, optCol(c?.min), optCol(c?.max)])], 'invalid table schema');
 };
 function encodeWriteOp(op) {
-  guard(op && typeof op === 'object', 'bad-argument', 'write op');
-  const k = C.rpcEnum(2, op.kind); guard(k >= 1, 'bad-argument', 'invalid write op kind');
+  guard(op && typeof op === 'object', ARGUMENT, 'write op');
+  const k = C.rpcEnum(2, op.kind); guard(k >= 1, ARGUMENT, 'invalid write op kind');
   const tid = i61(op.tableId, 'tableId');
   if (k <= 2) return [BigInt(k), tid, [i61(op.row.pk, 'pk'), mapCap(op.row.values, valSc)]];
   const out = [BigInt(k), tid, i61(op.pk, 'pk')];
@@ -46,35 +47,32 @@ function encodeQuerySpec(spec) {
   const { access: a, page: p, tableId, predicate, sorts, projection, budget, aggMode: amO, aggOps, groupCol } = spec;
   const ak = a ? (a.kind ?? '') : null, pk = p ? (p.kind ?? '') : null, am = amO ?? 0n;
   const sm = sorts == null ? null : mapCap(sorts, null, 256, 'invalid query spec');
-  const out = needList(C.wcCtlIn(32, [
-    tableId, ak, !a ? null : ak === 'pk' ? [a.pk] : ak === 'pk-range' ? [a.lo, a.hi] : [], null,
+  const out = ctlList(32, [tableId, ak, !a ? null : ak === 'pk' ? [a.pk] : ak === 'pk-range' ? [a.lo, a.hi] : [], null,
     sm && sm((s) => [s.col, !!s.desc, !!s.nullsLast]), pk,
     !p ? null : pk === 'all' ? [p.limit] : pk === 'pk-cursor' ? [!!p.hasAfter, p.afterPk, p.limit]
       : pk === 'offset' ? [p.handleId, p.lsn, p.offset, p.limit] : [],
     projection || null, budget ? [budget.maxWork, budget.maxHeap, budget.maxRows] : null, am, null,
-    am === 2n ? groupCol : 0n,
-  ]), 'invalid query spec');
+    am === 2n ? groupCol : 0n], 'invalid query spec');
   if (predicate != null) out[2] = C.snapshotMv(predicate);
   if (am === 1n || am === 2n) out[8] = aggOps ? C.snapshotMv(aggOps) : [];
   return out;
 }
 function decodeQueryBody(b) {
-  guard(Array.isArray(b), 'protocol-error', 'bad query body');
+  guard(isArray(b), PROTOCOL, 'bad query body');
   const [handleId, lsn, rs, hasMore, nextPk, workCharged, heapCharged] = b.length === 7 ? b
     : [b[0], b[1], null, false, 0n, b[3] ?? 0n, b[4] ?? 0n];
-  const rows = Array.isArray(rs) ? mapPairs(rs, 'values') : [];
+  const rows = isArray(rs) ? mapPairs(rs, 'values') : [];
   return { handleId, lsn, hasMore, nextPk, rawBody: b, rows, workCharged, heapCharged };
 }
 // OPEN_DEFS body budget b: 5 B/list + 34 B/def + 23 B/field, so shared fields fail before expansion.
 const encodeSearchDefs = (defs, b = { r: C.ADMQ_MAX_BYTES - 20 }) => mapCap(defs, (sd) => {
-  const mf = (f) => (Array.isArray(f) ? [BigInt(f[0]), Number(f[1])] : [BigInt(f.colIdx), Number(f.weight)]);
+  const mf = (f) => (isArray(f) ? [BigInt(f[0]), Number(f[1])] : [BigInt(f.colIdx), Number(f.weight)]);
   const fs = (v) => mapCap(v || [], mf, C.ADMP_MAX_LIST_ITEMS, '', b, 23);
-  return Array.isArray(sd)
+  return isArray(sd)
     ? [BigInt(sd[0]), BigInt(sd[1]), fs(sd[2]), Boolean(sd[3]), BigInt(sd[4]), Boolean(sd[5])]
     : [BigInt(sd.tableId ?? sd.tid), BigInt(sd.defVersion ?? sd.def_version ?? 1), fs(sd.fields),
       Boolean(sd.hasRank ?? sd.rankHasCol ?? false), BigInt(sd.rankCol ?? sd.rankColIdx ?? 0), !!sd.rankDesc];
 }, C.ADMP_MAX_LIST_ITEMS, '', b, 34);
-
 export class WorkerAdmission {
   constructor(o = {}) {
     this._staticOverhead = this._reservedBytes = o.staticOverhead ?? STATIC_QUARANTINE_OVERHEAD;
@@ -83,17 +81,19 @@ export class WorkerAdmission {
     this._usedSlots = 0;
   }
   get remainingBytes() { return Math.max(0, this._totalBudget - this._reservedBytes); }
-  _fits(n, s2) { return C.checkAdmission(this._usedSlots, this._maxSlots, this._reservedBytes, this._totalBudget, n, s2); }
+  _fits(n, s) {
+    return C.checkAdmission(this._usedSlots, this._maxSlots, this._reservedBytes, this._totalBudget, n, s);
+  }
   reserve(initB) {
     const rc = this._fits(initB, false);
-    guard(rc === 0, 'capacity-exceeded', rc === -1 ? `slots (${this._maxSlots})` : `mem (${initB})`);
+    guard(rc === 0, CAPACITY, rc === -1 ? `slots (${this._maxSlots})` : `mem (${initB})`);
     this._usedSlots++; this._reservedBytes += initB;
     let cur = initB, rel = false; const self = this;
     return {
       get bytes() { return cur; }, get released() { return rel; },
       addBytes(ex) {
         guard(!rel, 'handle-poisoned', 'released');
-        guard(self._fits(ex, true) === 0, 'capacity-exceeded', 'stage 2 budget');
+        guard(self._fits(ex, true) === 0, CAPACITY, 'stage 2 budget');
         self._reservedBytes += ex; cur += ex;
       },
       release() {
@@ -104,14 +104,12 @@ export class WorkerAdmission {
   }
 }
 C.roProps(WorkerAdmission, 'maxSlots usedSlots reservedBytes');
-
 export class AlienDBWorkerHost {
   constructor(options = {}) {
     const o = options ?? {}, rb = o.randomBytes ?? defaultRng;
     if (o.codecWasmBytes) C.initWebCodec(o.codecWasmBytes);
     const reqB = o.reqBufBytes ?? C.ADMQ_MAX_BYTES, respB = o.respBufBytes ?? C.ADMR_MAX_BYTES;
-    Object.assign(this, {
-      _randomBytes: rb, _reqBufBytes: reqB, _respBufBytes: respB,
+    Object.assign(this, { _randomBytes: rb, _reqBufBytes: reqB, _respBufBytes: respB,
       _runtimeOverhead: BASE_WASM_RUNTIME_OVERHEAD + reqB + respB,
       adapter: o.adapter ?? new OpfsAdapter({ storage: o.storage, locks: o.locks, randomBytes: rb, nowMs: o.nowMs,
         durabilityClass: o.durabilityClass, keepaliveMs: o.keepaliveMs }),
@@ -120,9 +118,8 @@ export class AlienDBWorkerHost {
       _compiledModules: new Map(), _fetchedModules: new Map(), _persisted: !!o.persisted,
       _workerEnv: o.workerEnv ?? globalThis,
       _enforceSyncHandleProbe: o.enforceSyncHandleProbe ?? !(o.storage || o.adapter),
-      _nextDbHandle: 1, _nextIncarnation: 1n, _openDbs: new Map(), _droppedLateReports: 0,
-      _classProbeCount: 0, _codecInitPromise: null, _codecFetchTried: false,
-    });
+      _nextDbHandle: 1, _nextIncarnation: 1n, _openDbs: new Map(), _droppedLateReports: 0, _classProbeCount: 0,
+      _codecInitPromise: null, _codecFetchTried: false });
     if (o.wasmModules) for (const k of Object.keys(o.wasmModules)) this.registerWasmModule(k, o.wasmModules[k]);
   }
   get openDbCount() { return this._openDbs.size; }
@@ -133,7 +130,7 @@ export class AlienDBWorkerHost {
   registerWasmModule(p, src) { this._compiledModules.set(p, toWasmMod(src)); }
   checkCapabilities() {
     guard(!this._enforceSyncHandleProbe || checkWorkerSyncHandleSupport(this._workerEnv),
-      'unsupported-platform', 'OPFS sync handle unavailable');
+      PLATFORM, 'OPFS sync handle unavailable');
     return { opfsSyncHandle: true };
   }
   async _fetchBytes(url, errCode, label) {
@@ -154,9 +151,9 @@ export class AlienDBWorkerHost {
     });
     if (!url) { this._codecFetchTried = true; return false; }
     return await (this._codecInitPromise = (async () => {
-      try { C.initWebCodec(await this._fetchBytes(url, 'unsupported-platform', 'web_codec.wasm')); return true; }
+      try { C.initWebCodec(await this._fetchBytes(url, PLATFORM, 'web_codec.wasm')); return true; }
       catch (e) {
-        if (exp) throw e instanceof C.AlienDBError ? e : dbErr('unsupported-platform', `codec: ${errStr(e)}`);
+        if (exp) throw e instanceof C.AlienDBError ? e : dbErr(PLATFORM, `codec: ${errStr(e)}`);
         this._codecFetchTried = true; return false;
       } finally { this._codecInitPromise = null; }
     })());
@@ -164,7 +161,7 @@ export class AlienDBWorkerHost {
   _createBridge(mod, expLvl) {
     const o = { reqBufBytes: this._reqBufBytes, respBufBytes: this._respBufBytes, expectedProfileLevel: expLvl };
     const br = this._bridgeFactory(mod, o);
-    if (br.profileLevel !== expLvl) { br.dispose(); throw dbErr('unsupported-profile', `lvl ${br.profileLevel}`); }
+    if (br.profileLevel !== expLvl) { br.dispose(); throw dbErr(PROFILE, `lvl ${br.profileLevel}`); }
     return br;
   }
   async _resolveMod(key, bytes, url, errCode, label, miss, cache = true, store = this._compiledModules) {
@@ -177,17 +174,17 @@ export class AlienDBWorkerHost {
   async _resolveWasm(p = 'core', bytes, urlOpt) {
     if (bytes || this._compiledModules.has(p)) return await this._resolveMod(p, bytes);
     const u = urlOpt ?? (typeof fetch === 'function' ? new URL(`./dist/profile_${p}.wasm`, import.meta.url).href : '');
-    return await this._resolveMod(String(u), null, u, 'unsupported-platform', `profile_${p}.wasm`, `no wasm for ${p}`,
+    return await this._resolveMod(String(u), null, u, PLATFORM, `profile_${p}.wasm`, `no wasm for ${p}`,
       true, this._fetchedModules);
   }
   async _resolveSealBridge(bytes, urlOpt) {
     const key = !bytes && urlOpt ? `seal:${String(urlOpt)}` : 'seal';
-    const mod = await this._resolveMod(key, bytes, urlOpt, 'unsupported-profile', 'profile_seal.wasm',
+    const mod = await this._resolveMod(key, bytes, urlOpt, PROFILE, 'profile_seal.wasm',
       'seal wasm not provided', false);
     const b = new WasmSealBridge(mod); this._compiledModules.set(key, mod); return b;
   }
   _withSalts(n, fn) {
-    guard(typeof globalThis.crypto?.getRandomValues === 'function', 'unsupported-platform', 'crypto rng');
+    guard(typeof globalThis.crypto?.getRandomValues === 'function', PLATFORM, 'crypto rng');
     const xs = Object.create(null);
     try {
       for (let i = 0; i < n; i++) {
@@ -199,14 +196,13 @@ export class AlienDBWorkerHost {
     } finally { for (let i = 0; i < n; i++) wipe(xs[i]); }
   }
   _requireSeal(db, msg = 'database not opened with ADME v1 seal') {
-    guard(db.sealed && db.sealBridge && db.sealKr >= 1n, 'unsupported-profile', msg);
+    guard(db.sealed && db.sealBridge && db.sealKr >= 1n, PROFILE, msg);
   }
   _teardownSeal(db) {
     if (!db) return;
     wipe(db.activeLogSalt);
     db.sealLogs?.forEach((l) => wipe(l?.salt));
-    db.sealBridge?.closeKeyring(db.sealKr);
-    db.sealBridge?.dispose();
+    closeSeal(db.sealBridge, db.sealKr);
     Object.assign(db, { sealKr: 0n, sealBridge: null, sealLogs: [], sealed: false });
   }
   _sealLogAndMan(sb, kr, seq, hdrB, manB, logs = []) {
@@ -235,13 +231,12 @@ export class AlienDBWorkerHost {
   }
   create(options) {
     return this._withSetup(options, async (o, wasmSrc, sealSrc, sealSnap) => {
-      const {
-        name, tables, schemaVersion: sv = 1n, durabilityMode: dm = 'normal',
+      const { name, tables, schemaVersion: sv = 1n, durabilityMode: dm = 'normal',
         heapBudget: hb = BigInt(DEFAULT_DB_HEAP_BUDGET), gcHeadroom: gc = BigInt(DEFAULT_GC_HEADROOM),
         replicaId: rid = randomU60(this._randomBytes), structs, profile = 'core', wasmUrl, sealWasmUrl } = o;
       i61(sv, 'sv');
       const expLvl = profileLevelFromName(profile);
-      const cr = needList(C.wcCtlIn(33, [profile, dm, hb, gc, rid]), 'invalid create options');
+      const cr = ctlList(33, [profile, dm, hb, gc, rid], 'invalid create options');
       const mode = Number(cr[1]), cls = this._probeCls(mode);
       const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE + Number(hb));
       let br = null, sb = null, kr = 0n;
@@ -260,11 +255,11 @@ export class AlienDBWorkerHost {
           const lm = this._sealLogAndMan(sb, kr, 1n, log1B, man0B);
           log1B = lm.hdrW; man0B = lm.manW; wipe(lm.next.activeLogSalt);
         }
-        const { edId } = await this.adapter.createEdition(
-          name, { genesisBytes: genB, log1HeaderBytes: log1B, manifest0Bytes: man0B }, { mode, cls, heapBudget: hb });
+        const { edId } = await this.adapter.createEdition(name,
+          { genesisBytes: genB, log1HeaderBytes: log1B, manifest0Bytes: man0B }, { mode, cls, heapBudget: hb });
         return { created: true, editionId: edId, manifestGeneration: 1n, persisted: this._persisted };
       } finally {
-        sb?.closeKeyring(kr); sb?.dispose();
+        closeSeal(sb, kr);
         br?.dispose(); rsv.release();
       }
     });
@@ -311,18 +306,19 @@ export class AlienDBWorkerHost {
   }
   async _openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl, state = {}, verify) {
     const slots = [ctx.slot0Bytes, ctx.slot1Bytes];
-    guard(C.slotsMatchProfile(slots, !!sealSnap), 'unsupported-profile', 'only a sealed db has a seal key');
+    guard(C.slotsMatchProfile(slots, !!sealSnap), PROFILE, 'only a sealed db has a seal key');
     if (!sealSnap) return { slots };
     const sb = (state.sealBridge = await this._resolveSealBridge(sealSrc, sealWasmUrl));
     state.sealKr = sb.openKeyring(sealSnap);
     const pk = sb.selectAndOpenManifest(state.sealKr, sealSnap.minGeneration ?? 0n, slots[0], slots[1]);
     state.sealLogs = pk.logs;
-    const tails = C.wcCtl(39, [pk.cutLsn, pk.durableFrontier, pk.logs.map((l) => [l.firstLsn, l.replayEndLsn]), verify === 3n]);
-    guard(Array.isArray(tails) && tails.length === pk.logs.length, 'database-corrupt', 'seal ring');
+    const tails = wcCtl(39, [pk.cutLsn, pk.durableFrontier, pk.logs.map((l) => [l.firstLsn, l.replayEndLsn]),
+      verify === 3n]);
+    guard(isArray(tails) && tails.length === pk.logs.length, CORRUPT, 'seal ring');
     const windows = new Map();
     // First entry wins on duplicate seqs.
     pk.logs.forEach(({ seq, salt }, i) => windows.has(seq) || windows.set(seq, [seq, salt].concat(tails[i])));
-    const empty = new Uint8Array(0);
+    const empty = new U8(0);
     return { slots: pk.selectedSlot ? [empty, pk.unsealedSlot] : [pk.unsealedSlot, empty], windows };
   }
   open(options) {
@@ -332,11 +328,10 @@ export class AlienDBWorkerHost {
       } = o;
       i61(sv, 'sv'); u60(gc, 'gc');
       const expLvl = profileLevelFromName(profile);
-      const obTail = C.wcCtlIn(34, [profile, openVerify ?? null, segFormat ?? null, !!sealSnap, gc]);
-      guard(Array.isArray(obTail), 'bad-arg', 'invalid open options');
+      const obTail = wcCtlIn(34, [profile, openVerify ?? null, segFormat ?? null, !!sealSnap, gc]);
+      guard(isArray(obTail), 'bad-arg', 'invalid open options');
       const sds = encodeSearchDefs(o.searchDefs ?? []);
-      const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE);
-      const sealSt = sealSnap ? {} : null;
+      const rsv = this.admission.reserve(this._runtimeOverhead + BOOTSTRAP_ALLOWANCE), sealSt = sealSnap ? {} : null;
       let ctx, br, sess, ok = false;
       try {
         ctx = await this.adapter.openPrepare(name);
@@ -351,7 +346,7 @@ export class AlienDBWorkerHost {
           br = this._createBridge(mod, expLvl);
           const sel = execOk(br, OP.OPEN_SELECT, slots), [, , m, c, budget] = sel[0];
           guard(C.planOpenPolicy(4, dm, dc, aCls, Number(m), Number(c), hb, budget) !== -1,
-            'database-corrupt', 'manifest mismatch');
+            CORRUPT, 'manifest mismatch');
           if (!retry) {
             rsv.addBytes(Number(hb));
             freeBytes = await this.adapter.sampleFreeSpace(true);
@@ -362,7 +357,7 @@ export class AlienDBWorkerHost {
             adapterWritable: !retry && pol0 === 1, requireWritable: !retry && Boolean(reqWr || ctx.isUnstable) });
         };
         const out = await replay(false), [wr, deg, , , , , , needFence] = out.endBody;
-        guard(wr || !ctx.isUnstable, 'capacity-exceeded', 'refused writable for unstable');
+        guard(wr || !ctx.isUnstable, CAPACITY, 'refused writable for unstable');
         const pub = wr && await this._publishWritableOpen(br, ctx, out, sealSt, dm, dc, hb, reqWr, () => replay(true));
         const { finalLsn, durLsn, activeLogSeq, selGen } = pub?.live ?? out;
         sess = pub?.session ?? ctx.createSession(dm, dc, hb);
@@ -371,16 +366,13 @@ export class AlienDBWorkerHost {
         const seq = C.parseLogSeq(log) ?? 0n;
         const meta = { dbId, name, profile, readOnly: !pub?.session, durabilityDegraded: !!(pub?.fallbackRo || deg),
           manifestGeneration: pub?.finalManifestGen ?? selGen, persisted: this._persisted };
-        const rec = {
-          ...meta, incarnation: inc, durMode: dm, durClass: dc, heapBudget: hb, bridge: br, session: sess,
-          reservation: rsv, activeLogName: log, nextCkptId: (out.maxCkptId ?? 0n) + 1n,
-          logLedger: ledger, inFlightStorageOps: new Set(),
-          pendingQueue: [], pendingHead: 0, pendingCancelTokens: new Map(), running: false, subscriptions: new Map(),
-          trapped: false, draining: false, drainPromise: null, closing: false, closePromise: null, closed: false,
-          sealed: !!sealSt, sealBridge: null, sealKr: 0n, sealLogs: [], ...sealSt,
-          activeLogSeq: seq, lastSeq: seq, walDeferred: C.walDeferred(),
-          activeLogSalt: sealSt?.activeLogSalt ?? new Uint8Array(sealSt ? 24 : 0), activeLogOffset: sealSt ? 100n : 0n,
-        };
+        const rec = { ...meta, incarnation: inc, durMode: dm, durClass: dc, heapBudget: hb, bridge: br, session: sess,
+          reservation: rsv, activeLogName: log, nextCkptId: (out.maxCkptId ?? 0n) + 1n, logLedger: ledger,
+          inFlightStorageOps: new Set(), pendingQueue: [], pendingHead: 0, pendingCancelTokens: new Map(),
+          running: false, subscriptions: new Map(), trapped: false, draining: false, drainPromise: null,
+          closing: false, closePromise: null, closed: false, sealed: !!sealSt, sealBridge: null, sealKr: 0n,
+          sealLogs: [], ...sealSt, activeLogSeq: seq, lastSeq: seq, walDeferred: C.walDeferred(),
+          activeLogSalt: sealSt?.activeLogSalt ?? new U8(sealSt ? 24 : 0), activeLogOffset: sealSt ? 100n : 0n };
         this._openDbs.set(dbId, rec);
         if (!meta.readOnly && needFence) {
           try { await this.maintainCheckpoint(dbId); meta.manifestGeneration = rec.manifestGeneration; }
@@ -397,15 +389,15 @@ export class AlienDBWorkerHost {
     });
   }
   _readReq(r, f) {
-    return need(r.kind === 'ok' ? r : null, r.kind === 'absent' ? 'database-corrupt' : 'persist-failed', `load ${f}`);
+    return need(r.kind === 'ok' ? r : null, r.kind === 'absent' ? CORRUPT : PERSIST, `load ${f}`);
   }
   // LOAD_CHUNK consumes bytes synchronously. Reuse buffers within this read only.
   _load(br, op, kind, name, bytes, size = bytes?.length, sh) {
     if (op === OP.LOAD) return void execOk(br, op, [kind, name, bytes, false]);
     for (let off = 0, buf; off < size; off += buf.length) {
-      const len = Math.min(WEB_CHUNK_BYTES, size - off);
+      const len = Math.min(CHUNK, size - off);
       buf = sh ? this.adapter._readSh(sh, off, len, buf) : bytes.subarray(off, off + len);
-      guard(buf?.length === len, 'persist-failed', `chunk ${name}`);
+      guard(buf?.length === len, PERSIST, `chunk ${name}`);
       execOk(br, op, [name, BigInt(off), BigInt(size), buf, false]);
     }
   }
@@ -414,15 +406,15 @@ export class AlienDBWorkerHost {
     const { sh } = this._readReq(await a._openRead(edDir, nm), nm);
     let sb, size;
     try {
-      try { size = sh.getSize(); } catch { throw dbErr('persist-failed', `size ${nm}`); }
-      const n = C.wcCtlIn(38, [!!sealSt, exp ?? 0n, size]);
+      try { size = sh.getSize(); } catch { throw dbErr(PERSIST, `size ${nm}`); }
+      const n = wcCtlIn(38, [!!sealSt, exp ?? 0n, size]);
       if (n === -2n) return this._load(br, OP.LOAD_CHUNK, 0n, nm, null, size, sh);
-      guard(n != null && n >= 0n, 'database-corrupt', `${nm} size`);
-      sb = need(a._readSh(sh, 0, Number(n)), 'persist-failed', `load ${nm}`);
+      guard(n != null && n >= 0n, CORRUPT, `${nm} size`);
+      sb = need(a._readSh(sh, 0, Number(n)), PERSIST, `load ${nm}`);
     } finally { a._closeRead(sh); }
     if (sealSt) sb = sealSt.sealBridge.openSegment(sealSt.sealKr, Number(kind), nm, sb);
     const op = sealSt ? C.innerSegmentLoadOp(sb) : OP.LOAD;
-    this._load(br, need(op < 0 ? null : op, 'database-corrupt', `${nm} inner ADMS`), 0n, nm, sb);
+    this._load(br, need(op < 0 ? null : op, CORRUPT, `${nm} inner ADMS`), 0n, nm, sb);
   }
   async _continueOpen(br, edDir, selBody, {
     expectedSchemaVersion, requireWritable, adapterWritable, adapterClass, freeBytes, gcHeadroom,
@@ -436,8 +428,8 @@ export class AlienDBWorkerHost {
     let [maxSeq, maxCk, obs, , suspects, more] = execOk(br, OP.INSPECT, [engFiles, [], 64n]);
     while (suspects?.length) {
       const samps = []; for (const sn of suspects) {
-        const seq = need(C.parseLogSeq(sn), 'database-corrupt', `suspect ${sn}`);
-        let raw = need((await a._readFileVal(edDir, sn)).bytes, 'persist-failed', `read ${sn}`);
+        const seq = need(C.parseLogSeq(sn), CORRUPT, `suspect ${sn}`);
+        let raw = need((await a._readFileVal(edDir, sn)).bytes, PERSIST, `read ${sn}`);
         if (sb) raw = sb.checkHigherUnlistedLog(kr, seq, raw);
         samps.push([seq, raw]); obs.push(sn);
       }
@@ -448,10 +440,10 @@ export class AlienDBWorkerHost {
     for (const [, ln] of logs) {
       let lb = this._readReq(await a._readFileVal(edDir, ln), ln).bytes;
       if (sealState) lb = sb.unsealLog.apply(sb,
-        [kr].concat(need(windows.get(C.parseLogSeq(ln) ?? 0n), 'database-corrupt', `sealed log ${ln}`), lb));
-      this._load(br, lb.length > WEB_CHUNK_BYTES ? OP.LOAD_CHUNK : OP.LOAD, 1n, ln, lb);
+        [kr].concat(need(windows.get(C.parseLogSeq(ln) ?? 0n), CORRUPT, `sealed log ${ln}`), lb));
+      this._load(br, lb.length > CHUNK ? OP.LOAD_CHUNK : OP.LOAD, 1n, ln, lb);
     }
-    const [finalLsn] = execOk(br, OP.LOAD, [0n, '', new Uint8Array(0), true]);
+    const [finalLsn] = execOk(br, OP.LOAD, [0n, '', new U8(0), true]);
     const endBody = execOk(br, OP.OPEN_END, [maxSeq + 1n, this._randomBytes(8)]);
     if (endBody[0]) obs.forEach((f) => endBody[6].push(f));
     return { selGen, activeLogSeq: actSeq, logs, durLsn: hdr[7], maxCkptId: maxCk, finalLsn, endBody, more };
@@ -473,7 +465,7 @@ export class AlienDBWorkerHost {
     return [5n, await this._deleteObsoleteFiles(s, log, [...s.left, ...obs]), s.more || !!s.left.size];
   }
   _emitDurLost(db, ln, fL, tL) {
-    const l = db.logLedger.get(ln), ev = C.wcCtl(24, [l?.lostReportedLsn ?? 0n, fL, tL, ln]);
+    const l = db.logLedger.get(ln), ev = wcCtl(24, [l?.lostReportedLsn ?? 0n, fL, tL, ln]);
     if (!ev) return;
     if (l) l.lostReportedLsn = ev.toLsn;
     db.subscriptions.forEach((sub) => quietly(() => sub.emit(ev)));
@@ -499,7 +491,8 @@ export class AlienDBWorkerHost {
     return new Promise((resolve, reject) => {
       const it = { taskFn, resolve, reject, cancelToken, cancelled: false }; db.pendingQueue.push(it);
       if (cancelToken != null) {
-        const ts = db.pendingCancelTokens; (ts.get(cancelToken) ?? ts.set(cancelToken, new Set()).get(cancelToken)).add(it);
+        const ts = db.pendingCancelTokens;
+        (ts.get(cancelToken) ?? ts.set(cancelToken, new Set()).get(cancelToken)).add(it);
       }
       if (!db.running) this._pumpQueue(db);
     });
@@ -590,8 +583,7 @@ export class AlienDBWorkerHost {
   async _publish(db, slot, gen, man, log, hdr) {
     const { dbId: id, session: s, logLedger: ledger } = db;
     try {
-      await this.trackStorageOp(id, this._writeSlot(s, flushes(db), db.sealed && db,
-        slot, man, log, hdr));
+      await this.trackStorageOp(id, this._writeSlot(s, flushes(db), db.sealed && db, slot, man, log, hdr));
       if (log) await s.setActiveLog(log);
       const pub = this._deliver(db, OP.MANIFEST_PUBLISHED, [gen]);
       if (log) {
@@ -606,8 +598,8 @@ export class AlienDBWorkerHost {
     const act = C.walAction(db.activeLogOffset, op, db.walDeferred);
     const sampled = async () => (typeof args === 'function' ? args(await this.adapter.sampleFreeSpace()) : args);
     if (act) {
-      guard(act === 1 || act === 2, 'unsupported-platform', 'WAL planner');
-      const plan = need(C.wcCtl(55, [BigInt(act), db.lastSeq]), 'capacity-exceeded', 'WAL sequence');
+      guard(act === 1 || act === 2, PLATFORM, 'WAL planner');
+      const plan = need(wcCtl(55, [BigInt(act), db.lastSeq]), CAPACITY, 'WAL sequence');
       if (act === 2) await this._flushActive(db);
       const req = plan.concat([this._randomBytes(8)]);
       const out = this._execEngine(db, OP.MAINTAIN, act === 1 ? (await sampled()).concat(req) : req, act);
@@ -630,8 +622,7 @@ export class AlienDBWorkerHost {
     } catch (e) {
       this.deliverStorageReport(id, db.incarnation, OP.PERSIST_FAILED, null);
       const l = db.logLedger.get(ln);
-      if (flushes(db) && l && l.flushedLsn < l.appendedLsn)
-        this._emitDurLost(db, ln, l.flushedLsn + 1n, l.appendedLsn);
+      if (flushes(db) && l && l.flushedLsn < l.appendedLsn) this._emitDurLost(db, ln, l.flushedLsn + 1n, l.appendedLsn);
       throw e;
     }
     const pub = this._deliver(db, OP.PERSISTED, [lsn]);
@@ -678,9 +669,8 @@ export class AlienDBWorkerHost {
     (res) => mapPairs(res[0]));
   }
   async maintain(id, args) {
-    const s = C.snapshotArgs(args);
-    const hd = Array.isArray(s) ? s[0] : null, n = typeof hd === 'bigint' ? Number(hd) : hd;
-    guard(!(Number.isInteger(n) && n >= -0x80000000 && n <= 0x7fffffff && C.wcCtlIn(37, [hd]) === true),
+    const s = C.snapshotArgs(args), hd = isArray(s) ? s[0] : null, n = typeof hd === 'bigint' ? Number(hd) : hd;
+    guard(!(Number.isInteger(n) && n >= -0x80000000 && n <= 0x7fffffff && wcCtlIn(37, [hd]) === true),
       'bad-arg', 'raw checkpoint/rotate/set-seg-format disallowed');
     return await this._qExec(id, OP.MAINTAIN, s);
   }
@@ -698,9 +688,9 @@ export class AlienDBWorkerHost {
     while (!done) {
       await yieldTick();
       guard(!db.activeCancelObserved, 'aborted', `cancelled ${name}`);
-      const [ch, tB, cD] = this._execEngine(db, OP.CHECKPOINT_READ_CHUNK, [name, BigInt(off), BigInt(WEB_CHUNK_BYTES)]);
+      const [ch, tB, cD] = this._execEngine(db, OP.CHECKPOINT_READ_CHUNK, [name, BigInt(off), BigInt(CHUNK)]);
       const tot = Number(tB); done = !!cD;
-      guard(C.checkCkptChunk(off, ch.length, tot, expT, maxB, done) === 0, 'protocol-error', `bad ${name}`);
+      guard(C.checkCkptChunk(off, ch.length, tot, expT, maxB, done) === 0, PROTOCOL, `bad ${name}`);
       if (expT < 0) expT = tot;
       if (ch.length > 0) { await onCh(ch, off, expT); off += ch.length; }
     }
@@ -715,13 +705,11 @@ export class AlienDBWorkerHost {
     if (!db.sealed) {
       for (const [n, inl, mt, k, fmt] of items) {
         if (inl.length > 0) await put(n, inl);
-        else await this._streamChunks(db, n, C.ADMS_V2_MAX_FILE_BYTES,
-          (c, o) => track(sess.writeFileChunk(n, o, c)));
+        else await this._streamChunks(db, n, C.ADMS_V2_MAX_FILE_BYTES, (c, o) => track(sess.writeFileChunk(n, o, c)));
         await fin(n, false);
         const sh = (await sess._acquireHandle(n)).handle;
-        guard(sh.getSize() === mt.length
-          && C.verifySegReader((o, d) => sh.read(d, { at: o }), mt.length, mt.crc32c >>> 0, k, fmt),
-          'persist-failed', `readback ${n}`);
+        guard(sh.getSize() === mt.length && C.verifySegReader((o, d) => sh.read(d, { at: o }), mt.length,
+          mt.crc32c >>> 0, k, fmt), PERSIST, `readback ${n}`);
       }
       return manB;
     }
@@ -732,11 +720,11 @@ export class AlienDBWorkerHost {
         if (!pt.length) {
           pt = curPt = null;
           await this._streamChunks(db, n, C.ADMS_MAX_FILE_BYTES, (c, o, t) => {
-            if (!pt) curPt = pt = new Uint8Array(t); pt.set(c, o);
+            if (!pt) curPt = pt = new U8(t); pt.set(c, o);
           });
         }
         pts.push([n, pt, mt, C.segKindFromAdms(pt, C.segKindFromName(n))]); curPt = null;
-        guard(C.verifySealedInnerV1(pt, mt.length, mt.crc32c, k), 'database-corrupt', `inner ${n}`);
+        guard(C.verifySealedInnerV1(pt, mt.length, mt.crc32c, k), CORRUPT, `inner ${n}`);
       }
       let manW;
       this._withSalts(pts.length + 1, (ss) => {
@@ -750,7 +738,7 @@ export class AlienDBWorkerHost {
         try {
           ok = bk.byteLength === ct.byteLength && C.verifySealedInnerV1(pt, mt.length, mt.crc32c, k === 3 ? 3 : 2);
         } finally { wipe(pt); }
-        guard(ok, 'database-corrupt', `sealed readback ${n}`);
+        guard(ok, CORRUPT, `sealed readback ${n}`);
       }
       return manW;
     } finally { wipe(curPt); pts.forEach((p) => wipe(p[1])); items.forEach((x) => wipe(x[1])); }
@@ -764,8 +752,7 @@ export class AlienDBWorkerHost {
       const [segN, segB, tgtS, manGen, manB, regN, regB, log, hdr] =
         await this._stageRequest(db, OP.MAINTAIN, (fb) => [1n, ckId, fb]);
       db.nextCkptId = ckId + 1n;
-      const regOpt = typeof regN === 'string' && regN ? regN : null;
-      const cp = C.wcCtl(16, [manB, segN, regOpt, db.sealed]);
+      const regOpt = typeof regN === 'string' && regN ? regN : null, cp = wcCtl(16, [manB, segN, regOpt, db.sealed]);
       // The engine takes back all n bytes that it charged. The flag says if a file waits.
       const drop = async () => {
         const s = db.session, n = BigInt(cp?.seg.length ?? 0);
@@ -773,7 +760,7 @@ export class AlienDBWorkerHost {
         for (const b of [[3n], [4n, n], [5n, n, s.more || !!s.left.size]]) this._deliver(db, OP.MAINTAIN, b, true);
       };
       if (!cp || (regOpt && !cp.reg)) {
-        await drop(); throw dbErr('protocol-error', `missing ${segN}`);
+        await drop(); throw dbErr(PROTOCOL, `missing ${segN}`);
       }
       const items = [[segN, segB, cp.seg, 2, cp.fmt]]; if (regOpt) items.push([regN, regB, cp.reg, 3, 1]);
       let manW;
@@ -810,12 +797,12 @@ export class AlienDBWorkerHost {
     });
   }
   async syncStep(id, r) {
-    const role = i61(r.role, 'role'); guard(role === 0n || role === 1n, 'bad-argument', `role ${role}`);
+    const role = i61(r.role, 'role'); guard(role === 0n || role === 1n, ARGUMENT, `role ${role}`);
     const pt = u60(r.physicalTimeMs ?? 0n, 'pt'), mr = i61(r.maxRespRows ?? 256n, 'maxResp'), ws = snapB(r.wire);
     const { peerId, sealed: reqS, inDirection: inD, outDirection: outD } = r;
     return await this._enqueue(id, async (db) => {
       const pol = C.checkSyncPolicy(db.sealed, reqS, role, inD, outD);
-      guard(pol.ok, pol.rc === -1 ? 'bad-argument' : 'unsupported-profile', 'sync policy');
+      guard(pol.ok, pol.rc === -1 ? ARGUMENT : PROFILE, 'sync policy');
       const inW = !db.sealed ? ws : (this._requireSeal(db, 'sealed sync requires keyring'),
         db.sealBridge.openSync(db.sealKr, pol.inDir, ws));
       const [e0, e1, skew, lsn] = await this._syncStage(db, OP.SYNC_STEP, (fb) => [role, peerId, inW, pt, mr, fb], 3);
@@ -833,7 +820,7 @@ export class AlienDBWorkerHost {
   syncSeal(id, d, a) { return this._syncCry(id, d, a, false); }
   syncOpen(id, d, e) { return this._syncCry(id, d, e, true); }
   stats(id) {
-    return this._qExec(id, OP.STATS, null, (b) => need(C.wcCtl(44, b), 'protocol-error', 'stats'));
+    return this._qExec(id, OP.STATS, null, (b) => need(wcCtl(44, b), PROTOCOL, 'stats'));
   }
   poll(id) {
     return this._qExec(id, OP.POLL, null,
@@ -850,10 +837,10 @@ export class AlienDBWorkerHost {
     const sid = i61(subId, 'subId'), db = this._openDbs.get(id); if (!db || db.closed || db.trapped) return;
     const obs = db.subscriptions.get(sid); db.subscriptions.delete(sid);
     quietly(() => obs?.end('unsubscribed'));
-    await this._qExec(id, OP.UNSUBSCRIBE, [sid]).catch(() => {});
+    try { await this._qExec(id, OP.UNSUBSCRIBE, [sid]); } catch {}
   }
   async _notifyDirty(db, dirtyIds) {
-    if (!Array.isArray(dirtyIds)) return;
+    if (!isArray(dirtyIds)) return;
     for (let i = 0; i < dirtyIds.length; i++) {
       const sid = dirtyIds[i], obs = db.subscriptions.get(sid); if (!obs) continue;
       try {
@@ -889,9 +876,9 @@ export class AlienDBWorkerHost {
   }
   attachPort(port) {
     const pid = (this._nextPortId = (this._nextPortId ?? 0) + 1), scTok = (t) => (t == null ? null : `${pid}:${t}`);
-    const ok = (p) => p.then(() => true), post = (a, type, k, v) => port.postMessage({ type, streamId: a.streamId, [k]: v });
-    const handlers = C.buildRpcDispatch(this, {
-      destroy: (a) => ok(this.destroy(a.name, a)),
+    const ok = (p) => p.then(() => true);
+    const post = (a, type, k, v) => port.postMessage({ type, streamId: a.streamId, [k]: v });
+    const handlers = C.buildRpcDispatch(this, { destroy: (a) => ok(this.destroy(a.name, a)),
       maintainCheckpoint: (a) => this.maintainCheckpoint(a.dbId, { cancelToken: scTok(a.cancelToken) }),
       subscribe: (a) => this.subscribe(a.dbId, a.spec, {
         emit: (e) => post(a, 'stream-event', 'event', e), end: (r) => post(a, 'stream-end', 'reason', r) }),
@@ -904,11 +891,11 @@ export class AlienDBWorkerHost {
       const { id, cmd, args } = msg;
       try {
         if (typeof cmd !== 'string' || !Object.hasOwn(handlers, cmd) || (C.hasWebCodec() && C.rpcEnum(8, cmd) < 1))
-          throw dbErr('bad-argument', `unknown: ${cmd}`);
+          throw dbErr(ARGUMENT, `unknown: ${cmd}`);
         port.postMessage({ id, ok: true, result: await handlers[cmd](args) });
       } catch (e) {
         const isE = e instanceof C.AlienDBError;
-        port.postMessage({ id, ok: false, error: { code: isE ? e.code : 'protocol-error', message: errStr(e),
+        port.postMessage({ id, ok: false, error: { code: isE ? e.code : PROTOCOL, message: errStr(e),
           status: isE ? e.status : 0 } });
       }
     };
