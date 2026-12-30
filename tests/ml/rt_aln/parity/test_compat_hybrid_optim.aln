@@ -710,6 +710,69 @@
     (err f "PLAN_DECODE_GREEDY" (list "2" "1" "2" (h meta) "0" "0") "ERR_INTERNAL")
     (expect c "invalid plan output shape retires transient probe" (ffi-read-i64-fx raw 8) live)))
 
+;; Put n copies of a token group in front of the rest.
+(def- prepend ((group (list str)) (n i64) (rest (list str))) -> (list str)
+  (if (fx= n 0) rest (prepend group (fx- n 1) (append group rest))))
+
+;; Send a request that is one step past a limit, and name the limit when it gets through.
+(def- past-limit ((f Fixture) (label str) (verb str) (a (list str)) (code str)) -> i64 (!ffi !dyn)
+  (expect-error f label (rt/verb-dispatch (fixture-reg f) (fixture-st f) verb a) code))
+
+;; The largest literal step and the largest tuple count update the weight, and one more leaves it alone.
+;; With zero betas, g=1 and eps=1, each update subtracts 1/(sqrt(1)+1).
+(def- test-optim-limits ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (w (tensor f 0 1)) (g (tensor f 0 1)) (m (tensor f 0 1)) (v (tensor f 0 1))
+         (flag (tensor f 2 1)) (e (h (tensor f 0 0))) (id (str (call f "OPTIM_STATE_NEW" '("1" "2" "0.5" "1"))))
+         (one (list (h w) (h g) (h m) (h v))) (controls '("1" "0" "0" "1" "0"))
+         (guarded (append one (cons (h flag) controls)))
+         (multi (lambda ((n i64)) -> (list str)
+                  (append (cons id controls) (cons "0" (cons (str n) (prepend (list e e e e) (fx- n 1) one)))))))
+    (ffi-write-f32 (p w) 0 8.0) (ffi-write-f32 (p g) 0 1.0)
+    (call f "ADAMW_STEP_GUARDED" (append guarded '("10000000")))
+    (expect c "guarded AdamW applies literal step 10000000" (ffi-read-f32 (p w) 0) 7.5)
+    (past-limit f "guarded AdamW literal step 10000001" "ADAMW_STEP_GUARDED" (append guarded '("10000001")) "BAD_ARG")
+    (expect c "refused literal step leaves weight and moments"
+      (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p m) 0) (ffi-read-f32 (p v) 0)) '(7.5 1.0 1.0))
+    (call f "ADAMW_MULTI_STEP" (multi 512))
+    (expect c "multi-step updates the last of 512 tuples" (ffi-read-f32 (p w) 0) 7.0)
+    (past-limit f "multi-step with 513 tuples" "ADAMW_MULTI_STEP" (multi 513) "ERR_PARSE")
+    (expect c "refused tuple count leaves the weight" (ffi-read-f32 (p w) 0) 7.0)))
+
+;; The first n i32 lanes of a tensor, from lane i on.
+(def- i32-lanes ((x rt/TensorSlot) (i i64) (n i64)) -> (list i64) !ffi
+  (if (fx>= i n) nil (cons (ffi-read-i32 (p x) (fx* i 4)) (i32-lanes x (fx+ i 1) n))))
+
+;; A decode takes 64 stop ids and advances to position 2^31-1, the last one that fits its i32 metadata lane.
+;; Metadata lanes: 0 token, 1 position, 2 page, 3 offset in the page, then the page table from lane 4 on.
+(def- test-decode-limits ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (meta (tensor f 2 6)) (verb "PLAN_DECODE_GREEDY") (raw (rt/rtstate-raw (fixture-st f)))
+         (far (list "1" "2" "2147483647" (h meta) "0" "0"))
+         (stops (lambda ((n i64)) -> (list str)
+                  (append (list "1" "1" "2" (h meta) "0" (str n)) (prepend '("9") (fx- n 1) '("1"))))))
+    (expect c "decode honors the last of 64 stop ids" (call f verb (stops 64)) "1 1 1")
+    (past-limit f "decode with 65 stop ids" verb (stops 65) "ERR_PARSE")
+    (ffi-write-i32 (p meta) 4 2147483646) (ffi-write-i32 (p meta) 16 7) (ffi-write-i32 (p meta) 20 9)
+    (expect c "decode advances to position 2147483647" (call f verb far) "0 2 1 2")
+    (expect c "metadata at position 2147483647" (i32-lanes meta 0 6) '(1 2147483647 9 0 7 9))
+    (let ((live (ffi-read-i64-fx raw 8)))
+      (ffi-write-i32 (p meta) 12 5)
+      (expect c "decode past position 2147483647 reports a full context" (call f verb far) "3 1 2")
+      (expect c "full context leaves every metadata lane" (i32-lanes meta 0 6) '(1 2147483647 9 5 7 9))
+      (expect c "full context retires its transient outputs" (ffi-read-i64-fx raw 8) live))))
+
+;; One bag pools 2^20 ids, the most a batch can hold. Every id adds the same weight of 1.
+(def- test-hybrid-limits ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (w (tensor f 0 1)) (o (tensor f 4 2)) (over (tensor f 2 1048577))
+         (most (borrowed f 2 1048576 (p over))) (verb "HYBRID_TBE_FWD"))
+    (ffi-write-f32 (p w) 0 1.0) (ffi-write-i64 (p o) 8 1048576)
+    (let ((id (str (call f "HYBRID_TBE_CREATE" (list "1" "1" "1" (h w))))))
+      (expect c "hybrid forward pools 1048576 ids"
+        (ffi-read-f32 (p (slot f (call f verb (list id (h most) (h o) "0")))) 0) 1048576.0)
+      (ffi-write-i64 (p o) 8 1048577)
+      (past-limit f "hybrid forward with 1048577 ids" verb (list id (h over) (h o) "0") "ERR_INVALID_ARG")
+      (call f "HYBRID_TBE_FREE" (list id))
+      0)))
+
 ;; Poison wins before argument parsing or dispatch, including direct calls.
 (def- test-poison ((f Fixture)) -> i64 (!ffi !dyn)
   (let ((st (fixture-st f)) (c (fixture-n f)))
@@ -738,7 +801,7 @@
     (test-guard-wide-row f)
     (test-guard f) (test-borrowed f) (test-aliases f) (test-state f) (test-multi f) (test-multi-controls f)
     (test-hybrid f) (test-hybrid-history f) (test-hybrid-scalars f) (test-hybrid-zero-lane f) (test-optimizer-gaps f)
-    (test-decode f) (test-poison f)
+    (test-decode f) (test-optim-limits f) (test-decode-limits f) (test-hybrid-limits f) (test-poison f)
     (ho/compat-ho-close-all! st)
     (ho/compat-ho-close-all! st)
     (expect c "neighboring session anchors unchanged" (list (ffi-read-i64-fx raw 192) (ffi-read-i64-fx raw 296)

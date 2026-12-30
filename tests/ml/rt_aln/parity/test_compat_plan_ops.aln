@@ -1265,6 +1265,58 @@
     (rt/rt-state-destroy! st)
     0))
 
+;; ---- Limits ----
+
+;; Instructions [i, n), each of which adds the input to the one before it, so instruction i holds (i + 1) * input.
+(def- multiples ((i i64) (n i64)) -> str
+  (if (fx= i n) "" (cat " add:" (str (fx- i 1)) ":0:1" (multiples (fx+ i 1) n))))
+
+;; Requires that a line is refused with this code, and that it leaves every tensor as it was.
+(def- past-limit ((n i64) (st rt/RtState) (xs (list (pair str rt/TensorSlot))) (label str) (line str) (code str)) -> i64 !ffi
+  (let* ((h (hash-all xs 0)) (count (live st)) (r (run st xs line)))
+    (check n (equal (code-of r) code) (cat label ": want " code ", got " (if (eq (car r) 'ok) "a tensor" (code-of r))))
+    (check n (and (fx= (hash-all xs 0) h) (fx= (live st) count)) (cat label ": no side effects"))))
+
+;; The largest instruction, row, token, gradient and table counts of a plan line, each with its result, and the next
+;; count, which is refused. Token blocks are powers of two, so 128 follows 64.
+(def- test-limits ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (ones (lambda (k) (repeat 1.0 k nil)))
+         ;; Every key but the one being appended. With q = 2 and the new key 0.5 all scores are 1.
+         (keys (append (repeat 0.5 63 nil) (list 0.0)))
+         (xs (build st (list (vals "x" 0 (list 2) (list 3.0 -4.0)) (vals "m15" 0 (list 15 16) (ones 240)) (vals "m16" 0 (list 16 16) (ones 256))
+                             (vals "v15" 0 (list 15) nil) (vals "v16" 0 (list 16) nil) (vals "one" 0 (list 1) (list 64.0))
+                             (vals "p64" 0 (list 64) keys) (vals "r64" 0 (list 64) nil) (vals "p128" 0 (list 128) keys) (vals "r128" 0 (list 128) nil)
+                             (vals "q" 0 (list 1) (list 2.0)) (vals "k" 0 (list 1) (list 0.5)) (vals "page" 2 (list 1) (list 0)) (vals "n64" 2 (list 1) (list 64)) (vals "n128" 2 (list 1) (list 128))
+                             (vals "s64" 2 (list 2) (list 0 63)) (vals "s128" 2 (list 2) (list 0 127)) (vals "g" 0 (list 2) (ones 2)) (vals "ga" 0 (list 2) (list 2.0 0.0))
+                             (vals "gz" 0 (list 2) (list 16.0 4.0)) (state nil)
+                             (vals "e" 0 (list 0) nil) (vals "u" 0 (list 1) nil) (vals "i" 2 (list 1) (list 0)) (vals "o" 2 (list 2) (list 0 1))) nil))
+         (fused (lambda ((k i64)) -> str (cat "CPU_FUSED 1 2 input:0:1" (multiples 1 k) " -- %x")))
+         (tall (lambda ((rows str)) -> str
+                 (cat "CPU_FUSED " rows " 16 input:0:3 input:1:2 sigmoid:1:2 add:0:2:3 -- %m" rows " %v" rows)))
+         (paged (lambda ((bs str)) -> str (cat "PAGED_ATTN_APPEND %q %k %one %p" bs " %r" bs " %page %n" bs " %s" bs " 1 1 1 " bs " 1 1")))
+         (norm (lambda ((k i64)) -> str (cat "GRAD_NORM_MULTI %st 0 0 " (str k) " %ga" (s/repeat " %g" (fx- k 2)) " %gz")))
+         (bags (lambda ((k i64)) -> str
+                 (cat "EMB_BAG_MULTI " (str k) (s/repeat " sum %one %i %o none %e 1 1 1 0" (fx- k 1)) " sum %one %i %o none %u 1 1 1 1"))))
+    (let ((y (run-ok st xs (fused 32))))
+      (check n (and (f64= (peek y 0) 96.0) (f64= (peek y 1) -128.0)) "32 instructions end in 32 times the input"))
+    (past-limit n st xs "33 instructions" (fused 33) "ERR_PARSE")
+    (let ((y (run-ok st xs (tall "15"))))
+      (check n (and (f64= (peek y 0) 1.5) (f64= (peek y 239) 1.5)) "activation of 15 row values"))
+    (past-limit n st xs "activation of 16 row values" (tall "16") "ERR_PARSE")
+    (let* ((y (run-ok st xs (paged "64"))) (kp (slot xs "p64")))
+      (check n (and (f64= (peek kp 63) 0.5) (f64= (peek kp 62) 0.5) (f64= (peek kp 0) 0.5) (f64= (peek (slot xs "r64") 63) 64.0))
+             "a block of 64 tokens stores the key and value of the last one")
+      (check n (f64= (peek y 0) 1.0) "a block of 64 tokens weighs all its keys alike and averages all"))
+    (past-limit n st xs "a block of 128 tokens" (paged "128") "ERR_PARSE")
+    (run-ok st xs (norm 512))
+    (check n (f64= (lane xs 4) 36.0) "norm over 512 gradients: 4 + 510 * 2 + 272 = 36^2")
+    (past-limit n st xs "513 gradients" (norm 513) "ERR_PARSE")
+    (run-ok st xs (bags 192))
+    (check n (f64= (peek (slot xs "u") 0) 64.0) "the last of 192 bag tables is pooled")
+    (past-limit n st xs "193 bag tables" (bags 193) "ERR_PARSE")
+    (rt/rt-state-destroy! st)
+    0))
+
 ;; ---- Registry ----
 
 ;; Sends one line to a registry and names its output, which must be a live tensor.
@@ -1341,9 +1393,10 @@
                    (section n i "overlapping and empty operands")))
          (k (progn (test-bound-results n) (section n k "operands at their exact bounds")))
          (l (progn (test-locale n (list "en_DK.UTF-8" "en_DK.utf8" "de_DE.UTF-8" "de_DE.utf8" "fr_FR.UTF-8" "fr_FR.utf8")) (section n k "decimal comma")))
-         (o (progn (test-rejected n) (section n l "rejected lines")))
-         (j (progn (test-bounds n) (section n o "operand bounds"))))
+         (j (progn (test-rejected n) (section n l "rejected lines")))
+         (m (progn (test-bounds n) (section n j "operand bounds")))
+         (o (progn (test-limits n) (section n m "limits"))))
     (test-registry n)
-    (print (cat "COMPAT_PLAN_OPS_ALL_TESTS_PASSED: " (str (section n j "registry and dispatch")) " checks, 10 plan verbs"))
+    (print (cat "COMPAT_PLAN_OPS_ALL_TESTS_PASSED: " (str (section n o "registry and dispatch")) " checks, 10 plan verbs"))
     (ffi-handle-free n)
     0))
