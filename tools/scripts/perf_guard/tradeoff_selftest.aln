@@ -1308,6 +1308,8 @@
                            "lib/os/net_radio_mods/net_wpa3.aln" "tools/alienkey.aln" ".githooks/pre-push" ".github/workflows/ci.yml"
                            "tools/ci/run.aln" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln"
                            "tools/scripts/check-test-hygiene.aln" "tools/scripts/test_hygiene/wired.aln" "tools/scripts/test_hygiene/other.aln"
+                           "tools/scripts/test_tree.aln" "tools/scripts/make_cache_macros.aln" "tests/acr/acr_fixture_registry.aln"
+                           "tools/scripts/x_mods/test_tree.aln"
                            "tools/scripts/history/bench_history_debt.aln" "tools/scripts/check-pure-aln-gpu.aln" "tools/scripts/ml_guard/ptx_scan.aln"
                            "tools/scripts/deploy_oss_playground.aln" "bench/perf_guard/budgets.json" "bench/history/perf_guard.jsonl"
                            "bench/verify/lean_gate.aln" "bench/verify/header_guard_mutants.sexp" "bench/verify/foo.pins"
@@ -1322,7 +1324,9 @@
                            "tools/xao_linker/xa_xao_helper.aln" "tools/xao_linker/xa_xao_self_test.aln" "tests/foo_test.aln" "bench/verify/P.lean"
                            "bench/verify/README.md" "bench/verify/os/OsBootCtlSafety.lean" "bench/verify/acr/TreeShakePoolSafety.lean"
                            "bench/verify/ml/FlashAttnLaunchExtracted.lean" "proofs/foo.lean" "bench/foo/golden.svg"
-                           "lib/audio_rt/nodes_mods/nodes_rnnoise.aln" "unclassified_dir/file.txt"))))
+                           "lib/audio_rt/nodes_mods/nodes_rnnoise.aln" "unclassified_dir/file.txt" "tools/scripts/test_trees.aln"
+                           "tools/scripts/test_tree.aln.bak" "tools/scripts/make_cache_macro.aln" "tests/acr/acr_fixture_registrys.aln"
+                           "tests/acr/run-acr-tests.aln"))))
            (t1-ok (and (fx= (pgt/review-tier-for-path "docs/guide.md") 1)
                        (fx= (pgt/review-tier-for-path "docs/diagram.svg") 1)
                        (fx= (pgt/review-tier-for-path "bench/sysid/results.json") 0)))

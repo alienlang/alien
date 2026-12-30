@@ -71,17 +71,27 @@
   (def- diag-line ((label str) (d str)) -> str
     (cat "[FAIL] " (tt/printable label) ": " (tt/printable d)))
 
-  ;; Print every diagnostic as "[FAIL] label: d" in sorted order (only the report is sorted); returns their count.
+  ;; Print every diagnostic as "[FAIL] label: d" in sorted order (only the report is sorted); returns their count. The
+  ;; in-memory self-check covers the lines and that count, and a gate case covers what this returns after printing them.
   (def report-diags ((label str) (ds (list str))) -> i64 !io
-    (report-sorted label (s/sort-strings ds) 0))
+    (let ((r (report-of label ds)))
+      (progn (print-diag-lines (car r)) (cdr r))))
 
-  ;; Print each sorted diagnostic of ds under label; returns n plus their count.
-  (def- report-sorted ((label str) (ds (list str)) (n i64)) -> i64 !io
+  ;; The diagnostics ds under label as (lines . count), sorted. Keeping the count beside the lines lets the self-check
+  ;; check both together without printing [FAIL] lines into a clean run.
+  (def- report-of ((label str) (ds (list str))) -> (pair (list str) i64)
+    (report-sorted label (s/sort-strings ds) nil 0))
+
+  ;; The report of sorted ds under label, where lines holds the lines so far in reverse and n counts them. A diagnostic
+  ;; that is not counted here still prints, so the checker would end with [PASS] below its own [FAIL] line.
+  (def- report-sorted ((label str) (ds (list str)) (lines (list str)) (n i64)) -> (pair (list str) i64)
     (if (null ds)
-      n
-      (progn
-        (print-err (diag-line label (car ds)))
-        (report-sorted label (cdr ds) (fx+ n 1)))))
+      (cons (reverse lines) n)
+      (report-sorted label (cdr ds) (cons (diag-line label (car ds)) lines) (fx+ n 1))))
+
+  ;; Print diagnostic lines to standard error, in order; returns 0.
+  (def- print-diag-lines ((lines (list str))) -> i64 !io
+    (if (null lines) 0 (progn (print-err (car lines)) (print-diag-lines (cdr lines)))))
 
   ;; True when haystack has prefixed followed by one of tails.
   (def- names-word-tail-p ((haystack str) (prefixed str) (tails (list str))) -> bool
@@ -145,7 +155,9 @@
 
   ;; In-memory check of names-test-p: every accepted spelling, then longer names, bare tails and messages that must not
   ;; count; the diagnostics of both walks, with a named test, unnamed tests in folders and deeper (one whose bare name
-  ;; and folder appear only apart), a helper, a walk error and a flat copy; and a diagnostic line whose name holds line breaks.
+  ;; and folder appear only apart), a helper, a walk error and a flat copy; a diagnostic line whose name holds line breaks;
+  ;; and reports with their counts, an empty one and an unordered one with a repeat, so a report whose count misses
+  ;; a line fails here.
   (def names-self-check () -> i64 !io
     (let ((ok (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.aln"))))
       (if (and (ok "(\"x/a_test.aln\")") (ok "(job \"x/a_test\")") (ok "'tests/w/x/a_test.aln'") (ok "run tests/w/x/a_test.aln; fi")
@@ -164,6 +176,11 @@
                (equal (wired-tree-diags (cons (list "x/a_test.aln" "x/test_b.aln") (list "z: empty directory")) "tests/w" "")
                       (list "z: empty directory" "unwired file 'x/a_test.aln'"))
                (equal (flat-copy-diags (list "a_test.aln" "x/a_test.aln")) (list "'a_test.aln' is a flat copy of 'x/a_test.aln'"))
-               (equal (diag-line "tests/w\nx" "bad\r\n[FAIL] forged") "[FAIL] tests/w\\nx: bad\\r\\n[FAIL] forged"))
+               (equal (diag-line "tests/w\nx" "bad\r\n[FAIL] forged") "[FAIL] tests/w\\nx: bad\\r\\n[FAIL] forged")
+               (equal (report-of "tests/w" nil) (cons nil 0))
+               (equal (report-of "tests/w" (list "unwired file 'x/b_test.aln'" "a: empty directory" "unwired file 'x/b_test.aln'"))
+                      (cons (list "[FAIL] tests/w: a: empty directory" "[FAIL] tests/w: unwired file 'x/b_test.aln'"
+                                  "[FAIL] tests/w: unwired file 'x/b_test.aln'")
+                            3)))
         0
-        (progn (print-err "[FAIL] check-test-hygiene: internal test-name matching self-check failed") 1)))))
+        (progn (print-err "[FAIL] check-test-hygiene: internal wired-test self-check failed") 1)))))

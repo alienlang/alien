@@ -174,8 +174,11 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   - Only stale charts and tables make a complete report of the chart check. A broken generator, or data that it cannot read, fails every push
     until main is repaired. The check stops at its first stale part, so an old stale chart can hide a new one behind it, and an old one
     that comes to light when the one before it is repaired counts as new.
-  - The copy of the trusted ref judges. When a push changes the check itself or a chart generator, the pushed copy does, in an empty environment.
-    A push that changes only a module of `lib/` that draws charts is judged with the module of the trusted ref, so only CI sees what it changes.
+  - The copy of the trusted ref judges. When a push changes a file or folder of the check itself, or a named chart generator, the pushed copy
+    does, in an empty environment. Files match exactly, in a topic folder or not, so a name that merely begins like one of them doesn't count,
+    and wiring in a new generator means naming it in the check. A push that changes only a module of `lib/` that draws charts is judged with
+    the module of the trusted ref, so only CI sees what it changes. A tree that holds a file which would shadow an import of the hygiene check
+    from `tools/scripts/` fails, because imports resolve from the entry folder before any library root.
   - With `--pr` nothing of the branch is compiled or run, so the trusted copy judges in any case. A pull request that changes the check
     together with what it pins can fail for that, and has to land as a push.
 - **What the hooks are for:** they catch mistakes in the public tree and message. They can't catch an unreviewed push, because the review record stays private, so that check belongs to the private process. They are not a defense against someone who controls their own machine, since

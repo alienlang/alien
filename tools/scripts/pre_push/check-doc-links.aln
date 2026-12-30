@@ -14,7 +14,8 @@
 ;;; such as gh-pages, has nothing to check.
 ;;; For a push it runs check-test-hygiene.aln and update-bench-docs.aln --check on the same tree. Findings that the base has too only warn,
 ;;; but without a complete report every push fails, also when main is the cause. The trusted copy judges, except that a push which changes
-;;; the check itself is judged by its own copy, with an empty environment. With --pr nothing of the branch ever runs.
+;;; a file or folder of the check itself, exactly and in a topic folder or not, is judged by its own copy, with an empty environment. A tree
+;;; that holds a file which would shadow an import of a check from its entry folder fails too. With --pr nothing of the branch ever runs.
 ;;; Usage: tools/scripts/pre_push/check-doc-links.aln --runner ALIEN_RUN (--staged | [--pr] --base REV --head REV) | --self-test
 ;;; It shares the rule for benchmark data with the gate, so run it with `--lib-dir lib --lib-dir tools/scripts`.
 (import sh :as sh)
@@ -139,16 +140,40 @@
 (def- either-p ((a str) (b str) (path str)) -> bool !exec (or (holds-path-p a path) (holds-path-p b path)))
 
 ;; A check of a whole tree that runs beside the links: its name, script and options, which end before the tree, a second library folder, a path that a tree must have
-;; to need it, the text of a pass, how the last line of a report begins and ends, and how the paths of its own files begin.
-(struct Check (name str) (script str) (opts (list str)) (libs str) (needs str) (pass str) (sum str) (end str) (own (list str)))
+;; to need it, the text of a pass, how the last line of a report begins and ends, its own files and folders, and the paths, without an extension, that would shadow
+;; an import of it from its entry folder. A new generator is not one of its files until it is named here, so wiring one in means naming it.
+(struct Check (name str) (script str) (opts (list str)) (libs str) (needs str) (pass str) (sum str) (end str) (own (list str)) (shadows (list str)))
 (def- checks () -> (list Check)
   (list (make-check "test-hygiene" "tools/scripts/check-test-hygiene.aln" nil "/tests/acr" "tests/compiler" "[PASS] check-test-hygiene: " "[FAIL] check-test-hygiene: " " violation(s)"
-          (list "tools/scripts/check-test-hygiene.aln" "tools/scripts/make_cache_macros.aln" "tools/scripts/test_tree.aln" "tools/scripts/test_hygiene/" "tests/acr/acr_fixture_registry.aln"))
+          (list "tools/scripts/check-test-hygiene.aln" "tools/scripts/make_cache_macros.aln" "tools/scripts/test_tree.aln" "tools/scripts/test_hygiene/" "tests/acr/acr_fixture_registry.aln")
+          (list "tools/scripts/acr_fixture_registry" "tools/scripts/crypto" "tools/scripts/crypto_ecc_vm" "tools/scripts/crypto_field25519"
+                "tools/scripts/crypto_hash" "tools/scripts/crypto_scalar25519" "tools/scripts/result" "tools/scripts/sh" "tools/scripts/str"))
     (make-check "bench-docs" "tools/scripts/update-bench-docs.aln" (list "--check" "--root") "/tools/scripts" "docs/assets/bench" "[OK] All " "[FAIL] " " Run `./tools/scripts/update-bench-docs.aln` (or `make update-bench-docs`)."
-      (list "tools/scripts/update-bench-docs.aln" "tools/scripts/bench_docs/" "tools/scripts/gen-recsys-svgs.aln" "bench/gen_stdlib_verif_charts.aln" "bench/awfy/gen_" "bench/audio_rt/adsp_fetch.aln"
-            "bench/audio_rt/gen_" "bench/embedded/gen_" "bench/ml/train/gen_" "bench/otel/gen_" "bench/rattle/gen_" "bench/touch/gen_"))))
-(def- begins-p ((p str) (xs (list str))) -> bool (and (pairp xs) (or (s/starts-with p (car xs)) (begins-p p (cdr xs)))))
-(def- own-p ((cs (list any)) (c Check)) -> bool (and (pairp cs) (or (begins-p (at (car cs) 5) (check-own c)) (own-p (cdr cs) c))))
+      (list "tools/scripts/update-bench-docs.aln" "tools/scripts/bench_docs/" "tools/scripts/gen-recsys-svgs.aln" "bench/gen_stdlib_verif_charts.aln"
+            "bench/awfy/gen_charts.aln" "bench/audio_rt/adsp_fetch.aln" "bench/audio_rt/gen_charts.aln" "bench/embedded/gen_charts.aln"
+            "bench/ml/train/gen_charts.aln" "bench/otel/gen_charts.aln" "bench/rattle/gen_charts.aln" "bench/touch/gen_bench_charts.aln"
+            "bench/touch/gen_clean_aot_chart.aln")
+      nil)))
+;; True when `p` is one of `xs`. Only an entry that ends in "/" is a folder and matches by prefix, because a file whose name
+;; merely begins like a module of the check must not make the pushed copy, and the library beside it, judge the push.
+(def- own-path-p ((p str) (xs (list str))) -> bool
+  (and (pairp xs) (or (if (s/ends-with (car xs) "/") (s/starts-with p (car xs)) (equal p (car xs))) (own-path-p p (cdr xs)))))
+;; True when the change `cs` touches a file of `c`, in a topic folder or not.
+(def- own-p ((cs (list any)) (c Check)) -> bool (and (pairp cs) (or (own-path-p (pgt/flatten-topic-path (at (car cs) 5)) (check-own c)) (own-p (cdr cs) c))))
+;; True when anything is there at `p`, a link that leads nowhere included.
+(def- entry-p ((p str)) -> bool !fs-ro (or (sh/exists-p p) (sh/symlink-p p)))
+;; One line for each extension of `x` that is there below `dir`. Imports resolve from the entry folder, by exact path and in
+;; either extension, before any library root, so such a file replaces a module the check imports as soon as it lands.
+(def- shadow-exts ((c Check) (dir str) (x str) (exts (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null exts) acc
+    (shadow-exts c dir x (cdr exts)
+      (if (entry-p (cat dir "/" x (car exts))) (cons (cat "[FAIL] " (check-name c) ": " x (car exts) " would shadow an import of the check") acc) acc))))
+;; The shadows that the tree in `dir` holds for each check in `cs`, in order.
+(def- shadow-lines ((cs (list Check)) (dir str)) -> (list str) !fs-ro
+  (if (null cs) nil (append (shadow-check (car cs) dir (check-shadows (car cs)) nil) (shadow-lines (cdr cs) dir))))
+;; The shadows of `c` among `xs`, where `acc` holds the lines so far in reverse.
+(def- shadow-check ((c Check) (dir str) (xs (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null xs) (reverse acc) (shadow-check c dir (cdr xs) (shadow-exts c dir (car xs) (list ".aln" ".als") acc))))
 ;; What a run over the tree in `dir` says, as #(state findings): "clean" for exit code 0 with the text of a pass, "report" for exit code 1
 ;; with findings and the check's own last line, which has their number. Anything else is "broken" and says nothing about the tree.
 (def- read-run ((c Check) (dir str) (rc i64) (out str) (err str)) -> (vec any)
@@ -220,8 +245,9 @@
                     ((equal (at r 0) "clean") (print "[PASS] check-doc-links: every documentation link resolves") 0)
                     ((or (equal (at r 0) "broken") (docs-p (at ch 1))) (fail (if (null (at r 1)) (list "the checker failed without a report") (at r 1))))
                     (t (judge-change run td base (at ch 1) (at r 1)))))
-              (rt (if (pairp rs) (judge-checks cs (if links (cdr rs) rs) run td base dir) 0)) (_rm (sh/rm-rf td)))
-         (fx+ rc rt))))))
+              (rt (if (pairp rs) (judge-checks cs (if links (cdr rs) rs) run td base dir) 0))
+              (shadows (if (and (pairp cs) (equal e "")) (shadow-lines cs dir) nil)) (_s (print-all "" shadows 0)) (_rm (sh/rm-rf td)))
+         (fx+ (fx+ rc rt) (if (null shadows) 0 1)))))))
 
 ;; Tree that a mode judges, as #(ok tree-or-reason): the index, the merge of a pull request, or the tree of `head`.
 (def- tree-of ((mode str) (base str) (head str)) -> (vec any) !exec
@@ -241,6 +267,9 @@
 (def- st-names ((ln str) (p str)) -> bool (names-touched-p ln (str-set (list p) (make-map))))
 (def- st-find ((rc i64) (out str) (err str)) -> (vec any) (read-run (car (checks)) "/t" rc out err))
 (def- st-change ((p str)) -> any (vec "M" "100644" "100644" "1" "2" p))
+(def- st-own ((i i64) (p str)) -> bool (own-p (list (st-change p)) (nth i (checks))))
+(def- st-owns ((i i64) (ps (list str)) (want bool)) -> bool
+  (or (null ps) (and (if want (st-own i (car ps)) (not (st-own i (car ps)))) (st-owns i (cdr ps) want))))
 ;; Check the pure rules. gate-test.aln covers the whole path through the gate.
 (def- run-self-test () -> bool
   (let* ((d "[DRIFT] docs/x/a.md:4: [`f`](../../lib/m/a.aln#L3) -> ../../lib/m/a.aln#L4") (e "[ERROR] docs/b.md:9: missing target 'src/gone.aln' in [g](../src/gone.aln)")
@@ -249,9 +278,27 @@
     (and (equal (st-find 0 "[PASS] check-test-hygiene: x\n" "") (vec "clean" nil)) (equal (at (st-find 0 "" "") 0) "broken") (equal (st-find 1 "" "[FAIL] a in /t/b\n[FAIL] check-test-hygiene: 1 violation(s)\n") (vec "report" (list "[FAIL] a in /b")))
          (equal (at (st-find 1 "" "[FAIL] check-test-hygiene: 1 violation(s)\n") 0) "broken") (equal (at (st-find 1 "" "[FAIL] a\n[FAIL] check-test-hygiene: x violation(s)\n") 0) "broken") (equal (at (st-find 139 "" "[FAIL] a\n[FAIL] check-test-hygiene: 1 violation(s)\n") 0) "broken")
          (equal (settle (list "a" "b" "a") (tally (list "a" "c") (make-map)) nil nil) (vec (list "b" "a") (list "a")))
-         ;; The module of the hygiene check is part of the check, so changing it alone means the pushed copy judges.
-         (own-p (list (st-change "tools/scripts/test_hygiene/wired.aln")) (car (checks)))
-         (not (own-p (list (st-change "tools/scripts/test_hygiene2/wired.aln")) (car (checks))))
+         ;; Every file and folder of each check, in a topic folder or not, so changing any one alone means the pushed copy
+         ;; judges. The chart files are every tracked file the old name prefixes covered, named one by one.
+         (st-owns 0 (list "tools/scripts/check-test-hygiene.aln" "tools/scripts/test_hygiene/wired.aln" "tools/scripts/test_hygiene/other.aln"
+                          "tools/scripts/test_tree.aln" "tools/scripts/make_cache_macros.aln" "tests/acr/acr_fixture_registry.aln"
+                          "tools/scripts/x_mods/test_tree.aln" "tools/scripts/x_mods/make_cache_macros.aln" "tests/acr/x_mods/acr_fixture_registry.aln"
+                          "tools/scripts/test_hygiene/x_mods/wired.aln") t)
+         (st-owns 1 (list "tools/scripts/update-bench-docs.aln" "tools/scripts/bench_docs/common.aln" "tools/scripts/bench_docs/x_mods/common.aln"
+                          "tools/scripts/gen-recsys-svgs.aln" "bench/gen_stdlib_verif_charts.aln" "bench/awfy/gen_charts.aln"
+                          "bench/audio_rt/adsp_fetch.aln" "bench/audio_rt/gen_charts.aln" "bench/embedded/gen_charts.aln"
+                          "bench/ml/train/gen_charts.aln" "bench/otel/gen_charts.aln" "bench/rattle/gen_charts.aln"
+                          "bench/touch/gen_bench_charts.aln" "bench/touch/gen_clean_aot_chart.aln" "bench/awfy/x_mods/gen_charts.aln"
+                          "bench/audio_rt/x_mods/adsp_fetch.aln") t)
+         ;; A name that merely begins like one of those, a generator nobody runs, and a module of lib/ leave the trusted
+         ;; copy in charge.
+         (st-owns 0 (list "tools/scripts/test_hygiene2/wired.aln" "tools/scripts/test_tree.aln_neighbor.aln" "tools/scripts/test_tree.aln.bak"
+                          "tools/scripts/check-test-hygiene.aln_neighbor.aln" "tools/scripts/make_cache_macros.aln_neighbor.aln"
+                          "tests/acr/acr_fixture_registry.aln_neighbor.aln" "tools/scripts/X_mods/test_tree.aln"
+                          "tools/scripts/x_mods/test_tree.aln_neighbor.aln" "lib/sh.aln" "lib/str.aln") nil)
+         (st-owns 1 (list "tools/scripts/bench_docs2/common.aln" "bench/awfy/gen_charts.aln_neighbor.aln" "bench/awfy/gen_other.aln"
+                          "bench/touch/gen_other.aln" "bench/audio_rt/adsp_fetch.aln_neighbor.aln"
+                          "tools/scripts/update-bench-docs.aln_neighbor.aln" "lib/sh.aln") nil)
          (equal (at rep 0) "report") (equal (at rep 1) (list d e)) (equal (at (read-report 0 (cat ok "\n")) 0) "clean")
          ;; Silence, other text, a problem before the summary's exit code, a trap, a usage error and a lost summary are no result.
          (equal (at (read-report 0 "") 0) "broken") (equal (at (read-report 0 "[OK]") 0) "broken") (equal (at (read-report 0 (cat d "\n" sum)) 0) "broken") (equal (at (read-report 1 ok) 0) "broken")

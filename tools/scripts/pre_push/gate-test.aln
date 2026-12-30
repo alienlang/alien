@@ -951,15 +951,56 @@
       (vec "but never for a pull request" (cat h "new hy; check 'own rule'; ci a") (to-pr "hy" (skip)) 0 "0 violations")
       (vec "where a finding of main's copy counts, whatever the branch changed" (cat h "new hy; echo '[FAIL] orphan b' > hyg.txt; sed -i 's/hyg.txt/other.txt/' $H; ci a") (to-pr "hy" (skip)) 1 "[FAIL] test-hygiene: [FAIL] orphan b")
       (vec "no pushed library runs when the check is unchanged" "new hy; echo '(module sh)' > lib/sh.aln; ci a" (topic "hy") 0 "0 violations")
+      ;; The pushed library hides the finding, and a file whose name merely begins like a module of the check sits
+      ;; beside it. No module of the check changed, so the trusted copy and its library have to find the orphan.
+      (vec "a look-alike file does not make the pushed library judge a push"
+           (cat "new hy; echo '[FAIL] orphan b' > hyg.txt; "
+                "sed -i 's|(if (null txt) (gradual fallback) (gradual txt))|(if t (gradual fallback) (gradual txt))|' lib/sh.aln; "
+                "grep -q '(if t (gradual fallback)' lib/sh.aln; echo '(def neighbor () -> i64 0)' > tools/scripts/test_tree.aln_neighbor.aln; "
+                "\"$ALIEN_TRUSTED_FMT\" -i lib/sh.aln tools/scripts/test_tree.aln_neighbor.aln; ci a")
+           (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
+      ;; Imports resolve from the entry folder before any library root, so this file would replace the str module
+      ;; the check imports once it lands, although the trusted copy still judges the push that adds it.
+      (vec "a file that would shadow an import of the check fails"
+           "new hy; echo '(module str)' > tools/scripts/str.aln; \"$ALIEN_TRUSTED_FMT\" -i tools/scripts/str.aln; ci a"
+           (topic "hy") 1 "[FAIL] test-hygiene: tools/scripts/str.aln would shadow an import of the check")
+      (vec "and one in the other extension, for an import below the check"
+           "new hy; echo '(module result)' > tools/scripts/result.als; \"$ALIEN_TRUSTED_FMT\" -i tools/scripts/result.als; ci a"
+           (topic "hy") 1 "[FAIL] test-hygiene: tools/scripts/result.als would shadow an import of the check")
       (vec "a check that ends without a report fails" (cat h "new hy; echo '(def xa-cli-main () -> i64 0)' > $H; ci a") (topic "hy") 1 "[FAIL] test-hygiene: no complete report, exit code 0")
-      ;; A base whose checker imports the module, then a push that only breaks that module. The copy of main still
-      ;; passes, and the broken file is formatted, so only judging by the pushed copy can refuse it.
+      ;; A base whose checker imports every module the real one imports from outside lib/, the tree walk below wired
+      ;; included, then pushes that only break one of them. The copy of main still passes each time, and the broken
+      ;; file is formatted, so only judging by the pushed copy can refuse it.
       (vec "a push that only breaks a module of the check fails"
-           (cat h "new hy; W=tools/scripts/test_hygiene/wired.aln; mkdir -p tools/scripts/test_hygiene; "
-                "printf '(module test_hygiene.wired\n  (export wired-ok)\n  (def wired-ok () -> i64 0))\n' > $W; "
-                "printf '(import test_hygiene.wired :only (wired-ok))\n(def xa-cli-main () -> i64 !io (progn (wired-ok) (print \"[PASS] check-test-hygiene: ok\") 0))\n' > $H; "
-                "\"$ALIEN_TRUSTED_FMT\" -i $H $W; ci b; g tag -f hw; sed -i 's/-> i64 0/-> i64 (error \"wired is broken\")/' $W; ci a")
+           (cat h "new hy; W=tools/scripts/test_hygiene/wired.aln; T=tools/scripts/test_tree.aln; C=tools/scripts/make_cache_macros.aln; "
+                "A=tests/acr/acr_fixture_registry.aln; mkdir -p tools/scripts/test_hygiene; "
+                "printf '(module test_tree\n  (export tree-ok)\n  (def tree-ok () -> i64 0))\n' > $T; "
+                "printf '(module test_hygiene.wired\n  (import test_tree :as tt)\n  (export wired-ok)\n  (def wired-ok () -> i64 (tt/tree-ok)))\n' > $W; "
+                "printf '(module make_cache_macros\n  (export macros-ok)\n  (def macros-ok () -> i64 0))\n' > $C; "
+                "printf '(module acr_fixture_registry\n  (export registry-ok)\n  (def registry-ok () -> i64 0))\n' > $A; "
+                "printf '(import acr_fixture_registry :only (registry-ok))\n(import make_cache_macros :only (macros-ok))\n(import test_hygiene.wired :only (wired-ok))\n"
+                "(def xa-cli-main () -> i64 !io (progn (registry-ok) (macros-ok) (wired-ok) (print \"[PASS] check-test-hygiene: ok\") 0))\n' > $H; "
+                "\"$ALIEN_TRUSTED_FMT\" -i $H $W $T $C $A; ci b; g tag -f hw; sed -i 's|(tt/tree-ok)|(error \"wired is broken\")|' $W; ci a")
            (topic "hw") 1 "[FAIL] test-hygiene: no complete report, exit code 1")
+      (vec "a push that only breaks the tree walk of the check fails"
+           "new hw; sed -i 's/-> i64 0/-> i64 (error \"tree is broken\")/' tools/scripts/test_tree.aln; ci a"
+           (topic "hw") 1 "[FAIL] test-hygiene: no complete report, exit code 1")
+      (vec "a push that only breaks the cache macros of the check fails"
+           "new hw; sed -i 's/-> i64 0/-> i64 (error \"macros are broken\")/' tools/scripts/make_cache_macros.aln; ci a"
+           (topic "hw") 1 "[FAIL] test-hygiene: no complete report, exit code 1")
+      (vec "a push that only breaks the ACR registry of the check fails"
+           "new hw; sed -i 's/-> i64 0/-> i64 (error \"registry is broken\")/' tests/acr/acr_fixture_registry.aln; ci a"
+           (topic "hw") 1 "[FAIL] test-hygiene: no complete report, exit code 1")
+      ;; The real wired module, behind a checker that lets the count report-diags returns decide its verdict, as the
+      ;; real one does. A wrapper that prints the line but returns 0 passes the in-memory self-check and fails here.
+      (vec "the count the real report returns fails a push"
+           (cat h "new hy; mkdir -p tools/scripts/test_hygiene; cp '" root "/tools/scripts/test_tree.aln' tools/scripts/; "
+                "cp '" root "/tools/scripts/test_hygiene/wired.aln' tools/scripts/test_hygiene/; "
+                "printf '(import sh :as sh)\n(import str :as s)\n(import test_hygiene.wired :only (report-diags))\n"
+                "(def xa-cli-main () -> i64 (!io !fs-ro !try)\n  (let* ((x (s/trim (sh/read-file-or \"hyg.txt\" \"\"))) (n (if (equal x \"\") 0 (report-diags \"tests/w\" (list x)))))\n"
+                "    (if (fx= n 0) (progn (print \"[PASS] check-test-hygiene: ok\") 0) (progn (print-err (cat \"[FAIL] check-test-hygiene: \" (str n) \" violation(s)\")) 1))))\n' > $H; "
+                "\"$ALIEN_TRUSTED_FMT\" -i $H; ci b; g tag -f hp; echo \"unwired file 'x/a_test.aln'\" > hyg.txt; ci a")
+           (topic "hp") 1 "[FAIL] test-hygiene: [FAIL] tests/w: unwired file 'x/a_test.aln'")
       (vec "removing the tests does not avoid it" "new hy; g rm -rq tests/compiler; echo '[FAIL] orphan b' > hyg.txt; ci a" (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
       (vec "a broken link and a finding are both named" (cat h "new hy; lower lib; echo '[FAIL] orphan b' > hyg.txt; ci a") (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
       (vec "a chart that gets stale fails" "new hy; echo '[STALE] b.svg' > charts.txt; ci a" (topic "hy") 1 "[FAIL] bench-docs: [STALE] b.svg")
@@ -1401,7 +1442,7 @@ $why\"" (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
     (vec "tradeoff" 4 (tradeoff-cases))
     (vec "make-test" 11 (make-test-cases))
     (vec "ci-gate" 17 (gate-cases))
-    (vec "tree-checks" 27 (hygiene-cases root))
+    (vec "tree-checks" 34 (hygiene-cases root))
     (vec "os-audit" 72 (os-audit-cases))
     (vec "transport" 11 (transport-cases))
     (vec "launcher" 3 (launch-cases))))

@@ -16,7 +16,7 @@
           check-review-tier check-commit-review-tier eval-commit-reviews validated-trailer-lines
           lower-ascii has-ctl-ws-p raw-review-ctl-err raw-log-has-modify-p
           move-bag-key
-          release-path-p template-hook-p bench-data-doc-p review-tier-for-path classify-review-paths
+          release-path-p template-hook-p bench-data-doc-p flatten-topic-path review-tier-for-path classify-review-paths
           tier1-list-path parse-tier1-list listed-review-tier tier1-self-test
           parse-perf-policy-changes parse-maint-approvals parse-budget-reconciles path-base-tf starts-any-p contains-any-p ends-any-p split-byte-tf)
   (import str :as s)
@@ -986,8 +986,9 @@
     (let ((n (len e)))
       (and (fx> n 5) (s/ends-with e "_mods")
            (fx>= (at e 0) 97) (fx<= (at e 0) 122) (topic-word-p e 0 n))))
-  ;; Strips a `<topic>_mods` segment immediately preceding basename: `lib/a/t_mods/b.aln -> lib/a/b.aln`.
-  (def- flatten-topic-path ((p str)) -> str
+  ;; Strips a `<topic>_mods` segment immediately preceding basename: `lib/a/t_mods/b.aln -> lib/a/b.aln`. The gate
+  ;; shares this with the tier classifier, so a module keeps its tier and its check in a topic folder.
+  (def flatten-topic-path ((p str)) -> str
     (let* ((i (s/last-index-of p "/"))
            (j (if (fx< i 0) -1 (s/last-index-of (sub p 0 i) "/"))))
       (if (and (fx>= i 0) (topic-dir-p (sub p (fx+ j 1) i)))
@@ -1221,7 +1222,9 @@
   (def- tier3-test-ext-p ((lo str)) -> bool
     (or (starts-any-p lo (list "tests/crypto" "tests/security" "tests/ci/"))
         (and (s/starts-with lo "ext/") (contains-any-p lo (list "crypt" "security")))))
-  ;; True when repo path `p` requires Tier 3 review (3 distinct designated panel families).
+  ;; True when repo path `p` requires Tier 3 review (3 distinct designated panel families). Its test-hygiene entries
+  ;; cover test_hygiene/ and, exactly, the other modules that check imports from outside lib/, because a push that
+  ;; changes any of them is judged by the pushed copy of that check.
   (def- tier3-path-at-p ((p str)) -> bool
     (let ((lo (string-downcase p)))
       (or (release-path-p lo) (template-hook-p lo) (tier3-security-lib-p p lo) (tier3-verify-tooling-p lo)
@@ -1244,6 +1247,7 @@
                   "tools/xao_linker/xa_xao_cli.aln" "tools/common/xa_diag_json_escape.aln"
                   "tools/scripts/check_pre_push.aln" "tools/scripts/bisect_perf_guard.aln"
                   "tools/scripts/check-lean-extraction.aln" "tools/scripts/check-test-hygiene.aln"
+                  "tools/scripts/test_tree.aln" "tools/scripts/make_cache_macros.aln" "tests/acr/acr_fixture_registry.aln"
                   "tools/scripts/check-ml-rt-size.aln" "tools/scripts/check-oss-hygiene.aln"
                   "tools/scripts/check-pure-aln-gpu.aln" "tools/scripts/deploy_oss_playground.aln"
                   "tools/scripts/sync-doc-links.aln"))))))
