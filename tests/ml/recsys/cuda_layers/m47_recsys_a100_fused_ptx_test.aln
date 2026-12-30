@@ -828,7 +828,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((_cpu (test-cpu-contracts!))
          (_red (test-reduce-a100-refusals!))
-         (rt-bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (rt-bin (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
          (cpu-only (equal (sh/getenv-or "M47_CPU_ONLY" "0") "1"))
          (req-gpu (or (equal (sh/getenv-or "ALIEN_ML_REQUIRE_GPU" "0") "1")
                       (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1"))))
@@ -840,6 +840,13 @@
          (print "[SKIP] m47 GPU section skipped (M47_CPU_ONLY=1)")
          (print "M47_RECSYS_A100_FUSED_PTX_CPU_ONLY_PASS")
          0))
+      ((equal rt-bin "")
+       (if req-gpu
+         (error "M47_FAIL: ALIEN_ML_REQUIRE_GPU/CUDA=1 but ALIEN_ML_RT_BIN is not set")
+         (progn
+           (print "[SKIP] m47 GPU section skipped (ALIEN_ML_RT_BIN not set)")
+           (print "M47_RECSYS_A100_FUSED_PTX_CPU_ONLY_PASS")
+           0)))
       (t
        (let ((probe (rt/rt-start rt-bin "cuda")))
          (cond
