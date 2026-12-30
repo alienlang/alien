@@ -197,20 +197,25 @@
     ((fx= (len v) 0) "empty --allow-extern-c value (pass none for an empty allowlist)")
     (t (xwf-extc-loop (xwf-merge-segs (xwf-split v 44 0 0 nil) nil ":") (map)))))
 ;; Parse non-negative decimal integer in `[lo, hi]`, returning `-1` on invalid syntax or overflow.
-(def- xwf-parse-range ((s str) (i i64) (acc i64) (lo i64) (hi i64)) -> i64 (cond
-    ((fx= (len s) 0) -1)
+(def- xwf-parse-range ((s str) (i i64) (acc i64) (lo i64) (hi i64)) -> i64
+  (cond
+    ((or (fx= (len s) 0) (fx< hi 0)) -1)
     ((fx>= i (len s)) (if (and (fx>= acc lo) (fx<= acc hi)) acc -1))
-    ((or (fx< (at s i) 48) (fx> (at s i) 57)) -1)
-    ((fx> acc hi) -1)
-    (t (xwf-parse-range s (fx+ i 1) (fx+ (fx* acc 10) (fx- (at s i) 48)) lo hi))))
+    (t (let ((d (fx- (at s i) 48)))
+         (if (or (fx< d 0) (fx> d 9) (fx> d hi) (fx> acc (fx/ (fx- hi d) 10))) -1
+           (xwf-parse-range s (fx+ i 1) (fx+ (fx* acc 10) d) lo hi))))))
 ;; Parse non-negative hexadecimal digits `s[i..len)` in `[lo, hi]`, returning `-1` on invalid syntax or overflow.
-(def- xwf-parse-hex-range ((s str) (i i64) (acc i64) (lo i64) (hi i64)) -> i64 (cond
+(def- xwf-parse-hex-range ((s str) (i i64) (acc i64) (lo i64) (hi i64)) -> i64
+  (cond
+    ((fx< hi 0) -1)
     ((fx>= i (len s)) (if (and (fx>= acc lo) (fx<= acc hi)) acc -1))
-    ((fx> acc hi) -1)
-    (t (let* ((c (at s i)) (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-                     ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-                     ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-                     (t -1)))) (if (fx< d 0) -1 (xwf-parse-hex-range s (fx+ i 1) (fx+ (fx* acc 16) d) lo hi))))))
+    (t (let* ((c (at s i))
+              (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                       ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                       ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                       (t -1))))
+         (if (or (fx< d 0) (fx> d hi) (fx> acc (fx/ (fx- hi d) 16))) -1
+           (xwf-parse-hex-range s (fx+ i 1) (fx+ (fx* acc 16) d) lo hi))))))
 ;; Parse decimal or `0x`/`0X` hexadecimal unsigned integer in `[lo, hi]`, returning `-1` on invalid syntax or
 ;; overflow.
 (def xwf-parse-u64-range ((s str) (lo i64) (hi i64)) -> i64
