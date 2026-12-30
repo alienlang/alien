@@ -292,16 +292,18 @@
   (def- l-t2 ((st WFnSt)) -> i64 (fx+ (fx+ 2 (sp-slots st)) (wfnst-nparams st)))
 
   (def- push-acc-bytes! ((sb !strbuf) (w i64) (n i64)) -> !strbuf
-    (if (fx<= n 0)
-      sb
-      (push-acc-bytes! (strbuf-push-byte! sb (fxand w 255)) (fxshr w 8) (fx- n 1))))
+    (cond ((fx= n 7) (strbuf-push-u56! sb w))
+          ((fx>= n 4) (push-acc-bytes! (strbuf-push-u32! sb w) (fxshr w 32) (fx- n 4)))
+          ((fx>= n 2) (push-acc-bytes! (strbuf-push-u16! sb w) (fxshr w 16) (fx- n 2)))
+          ((fx= n 1) (strbuf-push-byte! sb (fxand w 255)))
+          (t sb)))
 
   (def- flush-acc ((st WFnSt)) -> WFnSt
     (let ((a (wfnst-acc st)))
       (if (fx= a 0)
         st
         (let* ((n (fxshr a 56))
-               (bs (strbuf-to-str (push-acc-bytes! (strbuf-new n) a n))))
+               (bs (strbuf-to-str (push-acc-bytes! (strbuf-new 8) a n))))
           (make-wfnst (cons bs (wfnst-code-rev st)) 0 (wfnst-cfg st) (wfnst-curs st) (wfnst-pool st))))))
 
   (def- emit ((st WFnSt) (bs str)) -> WFnSt
