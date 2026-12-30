@@ -105,7 +105,8 @@
   (struct UnitsRes
     (rows (list DwarfLineEntry))
     (starts (list i64))
-    (units i64))
+    (units i64)
+    (rcnt i64))
 
   ;; Budgeted string readers and path pre-resolution with interning
 
@@ -837,21 +838,26 @@
       (t nil)))
 
   ;; Emit ranges for adjacent rows (i - 1, i), last pair first so consing keeps row order. Skips pairs that
-  ;; cross a sequence boundary or a unit boundary (i in starts, which is newest first and ends in 0).
-  (def- build-ranges ((rows (vec DwarfLineEntry)) (i i64) (starts (list i64)) (acc (list DwarfLineRange)))
-    -> (list DwarfLineRange)
+  ;; cross a sequence boundary or a unit boundary (i in starts, which is newest first and ends in 0). The flag
+  ;; stays true while each range sorts at or before the one after it, which lets the caller skip the sort.
+  (def- build-ranges ((rows (vec DwarfLineEntry)) (i i64) (starts (list i64)) (acc (list DwarfLineRange)) (ord bool))
+    -> (pair (list DwarfLineRange) bool)
     (cond
-      ((fx<= i 0) acc)
-      ((fx< i (car starts)) (build-ranges rows i (cdr starts) acc))
+      ((fx<= i 0) (cons acc ord))
+      ((fx< i (car starts)) (build-ranges rows i (cdr starts) acc ord))
       (t
        (let* ((cur (vec-ref rows (fx- i 1)))
               (lo (dwarflineentry-addr cur))
               (hi (dwarflineentry-addr (vec-ref rows i))))
-         (build-ranges rows (fx- i 1) starts
-           (if (and (not (fx= i (car starts))) (not (dwarflineentry-end-seq cur)) (< lo hi))
+         (if (and (not (fx= i (car starts))) (not (dwarflineentry-end-seq cur)) (< lo hi))
+           (build-ranges rows (fx- i 1) starts
              (cons (make-dwarflinerange lo hi (dwarflineentry-file cur) (dwarflineentry-line cur)
                      (dwarflineentry-column cur) (dwarflineentry-is-stmt cur)) acc)
-             acc))))))
+             (and ord (or (null acc)
+                          (let ((nxt (car acc)))
+                            (or (< lo (dwarflinerange-start nxt))
+                                (and (= lo (dwarflinerange-start nxt)) (<= hi (dwarflinerange-end nxt))))))))
+           (build-ranges rows (fx- i 1) starts acc ord))))))
 
   ;; Parse all contiguous .debug_line CU units starting at off, tolerating trailing zero padding after >= 1 CU.
   (def- parse-units ((ctx LineCtx) (off i64) (units i64) (rows (list DwarfLineEntry))
@@ -859,9 +865,9 @@
     (let* ((dl (linectx-dl ctx))
            (n (len dl)))
       (cond
-        ((fx>= off n) (r/Ok (make-unitsres rows starts units)))
+        ((fx>= off n) (r/Ok (make-unitsres rows starts units rcnt)))
         ((and (fx> units 0) (fx= (byte dl off) 0) (all-zeros? dl off n))
-         (r/Ok (make-unitsres rows starts units)))
+         (r/Ok (make-unitsres rows starts units rcnt)))
         ((fx>= units (w/binfmtlimits-max-shdrs (linectx-lim ctx)))
          (r/Err "dwarf: compilation unit count exceeds limit"))
         (t
@@ -885,28 +891,26 @@
           (sb (dwarflinerange-start b)))
       (or (< sa sb) (and (= sa sb) (<= (dwarflinerange-end a) (dwarflinerange-end b))))))
 
-  ;; Collects range ends as segment-tree leaves, padded with -1 up to cap entries (padding is never queried).
-  (def- seg-leaves ((ranges (vec DwarfLineRange)) (i i64) (cap i64) (acc (list int))) -> (list int)
-    (if (fx<= cap 0)
-      acc
-      (seg-leaves ranges (fx- i 1) (fx- cap 1)
-        (cons (if (and (fx>= i 0) (fx< i (len ranges))) (dwarflinerange-end (at ranges i)) -1) acc))))
-
-  ;; Pairs one tree level into its parent level (the max of each sibling pair), in order.
-  (def- seg-parent-level ((xs (list int)) (acc (list int))) -> (list int)
-    (if (null xs)
-      (reverse acc)
-      (let ((a (car xs)) (b (car (cdr xs))))
-        (seg-parent-level (cdr (cdr xs)) (cons (if (> a b) a b) acc)))))
-
-  ;; Builds tree levels from the leaves up, returning them root-first.
-  (def- seg-levels ((level (list int)) (acc (list (list int)))) -> (list (list int))
-    (if (null (cdr level)) (cons level acc) (seg-levels (seg-parent-level level nil) (cons level acc))))
+  ;; Fill tree slots i..1 from the last leaf down, so both children are ready before their parent. Slots past the
+  ;; last leaf and slot 0 keep the -1 the vector was made with.
+  (def- seg-fill ((ranges (vec DwarfLineRange)) (i i64) (cap i64) (out (!vec int))) -> (vec int)
+    (if (fx< i 1)
+      out
+      (seg-fill ranges (fx- i 1) cap
+        (vec-set out i
+          (if (fx>= i cap)
+            (dwarflinerange-end (vec-ref ranges (fx- i cap)))
+            (let ((a (vec-ref out (fx* 2 i))) (b (vec-ref out (fx+ (fx* 2 i) 1))))
+              (if (> a b) a b)))))))
 
   ;; Builds a max segment tree over the sorted ranges' ends in heap order (root at 1, leaves at [cap, 2 cap)), so a lookup finds the rightmost covering range in O(log N) even when one wide range spans many short ones.
   (def- build-range-seg-tree ((ranges (vec DwarfLineRange))) -> (vec int)
     (let ((cap (_cu/next-pow2-3 (len ranges) 1)))
-      (w/list-to-vec (cons -1 (apply append (seg-levels (seg-leaves ranges (fx- cap 1) cap nil) nil))))))
+      (seg-fill ranges (fx- (fx+ cap (len ranges)) 1) cap (vec-make (fx* 2 cap) -1))))
+
+  ;; Place newest-first rows into their vector from the last slot down, instead of reversing the list first.
+  (def- rows-fill ((xs (list DwarfLineEntry)) (i i64) (out (!vec DwarfLineEntry))) -> (vec DwarfLineEntry)
+    (if (null xs) out (rows-fill (cdr xs) (fx- i 1) (vec-set out i (car xs)))))
 
   ;; Parse a .debug_line section with optional .debug_line_str and .debug_str sections (DWARF 2/3/4/5).
   (def dwarf-line-parse-with-strs ((debug-line str) (debug-line-str str) (debug-str str)
@@ -921,9 +925,12 @@
           (match (parse-units ctx 0 0 nil nil 0 bud)
             ((r/Err e) (r/Err e))
             ((r/Ok ures)
-             (let* ((rows (w/list-to-vec (reverse (unitsres-rows ures))))
-                    (ranges (build-ranges rows (fx- (vec-len rows) 1) (unitsres-starts ures) nil))
-                    (ranges-vec (w/list-to-vec (w/sort-list ranges range-le?)))
+             (let* ((rows-list (unitsres-rows ures))
+                    (rows (if (null rows-list) (vec)
+                            (rows-fill rows-list (fx- (unitsres-rcnt ures) 1)
+                              (vec-make (unitsres-rcnt ures) (car rows-list)))))
+                    (ranges (build-ranges rows (fx- (vec-len rows) 1) (unitsres-starts ures) nil t))
+                    (ranges-vec (w/list-to-vec (if (cdr ranges) (car ranges) (w/sort-list (car ranges) range-le?))))
                     (max-ends (if (fx= (len ranges-vec) 0) (vec) (build-range-seg-tree ranges-vec))))
                (r/Ok (make-dwarflinetable rows ranges-vec max-ends
                        (unitsres-units ures))))))))))
