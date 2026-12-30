@@ -1,10 +1,11 @@
 ;;; tests/ml/runtime_leaves/w11_pure_drivers/io_build.aln -- Builds the I/O step driver and the C runtime that it drives.
 ;;;
 ;;; The driver is one Typed Alien-S module joined from the parts io_*.als. It calls static functions of
-;;; ext/ml/alien_ml_rt.c and has to answer that file's calls of its own rt_cuda_sync. The file is therefore compiled to
-;;; assembly at -O0, which keeps every static function whole, and a second assembly file includes it, adds a global alias
-;;; io_<name> for each symbol that the driver uses and makes rt_cuda_sync weak. Exposing the statics of a finished object
-;;; with objcopy isn't enough, because the assembler has bound those calls to the function by then.
+;;; ext/ml/alien_ml_rt.c and has to answer that file's calls of its own rt_cuda_sync. A small C file (named-source of
+;;; ml.cabi_harness) therefore includes it and gives each symbol that the driver uses the global name io_<name>. It is
+;;; compiled to assembly at -O0, which keeps the functions that these names reach whole and drops the others, and a second
+;;; assembly file includes that and makes rt_cuda_sync weak. Doing that to a finished object with objcopy isn't enough,
+;;; because the assembler has bound those calls to the function by then.
 
 (module w11_pure_drivers.io_build
   (import sh :as sh)
@@ -51,10 +52,6 @@
       (step! "state cell build" (list al "--target" (host-target) "--file" (here "io_cell.als") "-O2" "--allow-static-mut" "--verify-ir" "--out-obj" cell))
       (list obj cell)))
 
-  ;; Clang needs its own flags to emit unused functions and types.
-  (def- clang? ((cc (list str))) -> bool !exec
-    (s/contains (step! "compiler version" (append cc (list "--version"))) "clang"))
-
   ;; Names in quotes that start with io_rt_ or io_RT_, each once: the runtime's symbols that the driver uses.
   (def- runtime-names ((quoted (list str)) (acc (list str))) -> (list str)
     (if (null quoted) acc
@@ -62,25 +59,20 @@
         (runtime-names (cdr quoted)
                        (if (and (or (s/starts-with q "io_rt_") (s/starts-with q "io_RT_")) (null (member q acc))) (cons q acc) acc)))))
 
-  ;; Assembly that gives each of these names the address of the runtime's symbol without the prefix io_.
-  (def- aliases ((names (list str)) (acc str)) -> str
-    (if (null names) acc
-      (let ((n (car names)))
-        (aliases (cdr names) (cat acc ".globl " n "\n.set " n ", " (sub n 3 (len n)) "\n")))))
+  ;; "io_X=X" for each of these names io_X.
+  (def- second-names ((names (list str))) -> (list str)
+    (if (null names) nil (let ((n (car names))) (cons (cat n "=" (sub n 3 (len n))) (second-names (cdr names))))))
 
   ;; Compiles the runtime to the object out. The flags select the sanitizer or stack protector that instruments it.
   (def build-runtime! ((cc (list str)) (flags (list str)) (out str)) -> str (!fs !fs-ro !exec)
-    (let ((asm (cat out ".s")) (with-names (cat out ".names.s")))
+    (let ((c (cat out ".c")) (asm (cat out ".s")) (with-weak (cat out ".weak.s")))
+      (write-file c (ch/named-source "ext/ml/alien_ml_rt.c" (second-names (runtime-names (s/split-char (driver-src) 34) nil))))
       (step! "runtime build"
              (append cc (append (list "-std=c11" "-O0" "-S" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-ffp-contract=off"
                                       "-DALIEN_ML_RT_LIBRARY=1" "-Iext/ml/build" "-Iext/ml")
-                                (append (if (clang? cc)
-                                          (ch/clang-emit-all-decls-flags cc (append (list "-Wall" "-Wextra" "-Werror") flags))
-                                          nil)
-                                        (append flags (append (rb/cpu-leaf-defs) (list "ext/ml/alien_ml_rt.c" "-o" asm)))))))
-      (write-file with-names
-                  (cat ".include \"" asm "\"\n" (aliases (runtime-names (s/split-char (driver-src) 34) nil) "") ".weak rt_cuda_sync\n"))
-      (step! "runtime assembly" (append cc (list "-c" with-names "-o" out)))
+                                (append flags (append (rb/cpu-leaf-defs) (list c "-o" asm))))))
+      (write-file with-weak (cat ".include \"" asm "\"\n.weak rt_cuda_sync\n"))
+      (step! "runtime assembly" (append cc (list "-c" with-weak "-o" out)))
       (sys-unlink asm)
       out))
 
