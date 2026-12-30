@@ -1,0 +1,61 @@
+(import dw_gpu_ptx_rel_agg :as ragg)
+(import observe :as obs)
+
+;; Build one key=value line.
+(def- row ((k str) (v str)) -> i64 !io
+  (print (cat k "=" v)) 0)
+
+;; Count line-feed bytes in raw text.
+(def- count-newlines ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (count-newlines txt (fx+ i 1) n (if (fx= (byte txt i) 10) (fx+ acc 1) acc))))
+
+;; Print snapshot digest rows (line count, byte length, FNV-1a-32, djb2-32, raw CRC-32)
+;; over the exact raw emitted string.
+(def- emit-snap ((tag str) (txt str)) -> i64 !io
+  (let* ((n (len txt))
+         (lines (count-newlines txt 0 n 0))
+         (fnv (obs/fnv1a32-range txt 0 n 2166136261))
+         (djb (obs/djb2-range txt 0 n 5381))
+         (crc (obs/crc32-range txt 0 n 4294967295)))
+    (row (cat tag "_lines") (str lines))
+    (row (cat tag "_bytes") (str n))
+    (row (cat tag "_fnv1a") (obs/hex-u32 fnv))
+    (row (cat tag "_djb2") (obs/hex-u32 djb))
+    (row (cat tag "_crc32") (obs/hex-u32 crc))))
+
+;; Emit snapshot plus active PTX header directive checks for one kernel.
+(def- emit-kernel ((tag str) (txt str) (want-target str) (other-target str) (want-mincta bool)) -> i64 !io
+  (progn
+    (emit-snap (cat tag "_snap") txt)
+    (row (cat tag "_version_ok") (obs/flag (obs/has-directive txt ".version 8.0")))
+    (row (cat tag "_target_ok") (obs/flag (obs/has-directive txt want-target)))
+    (row (cat tag "_other_absent") (obs/flag (not (obs/has-directive txt other-target))))
+    (row (cat tag "_addr_ok") (obs/flag (obs/has-directive txt ".address_size 64")))
+    (row (cat tag "_entry_ok") (obs/flag (obs/has-directive txt ".visible .entry")))
+    (row (cat tag "_maxntid_ok") (obs/flag (obs/has-directive txt ".maxntid")))
+    (row (cat tag "_minncta_ok")
+      (obs/flag (and (equal (obs/has-directive txt ".minnctapersm") want-mincta)
+                     (equal (obs/has-directive txt ".minnctapersm 2") want-mincta) t)))
+    0))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit-kernel "agg_sm80_dedup" (ragg/dw-ptx-r3-build-dedup 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "agg_sm90_dedup" (ragg/dw-ptx-r3-build-dedup 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "agg_sm80_csr" (ragg/dw-ptx-r3-build-csr 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "agg_sm90_csr" (ragg/dw-ptx-r3-build-csr 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "agg_sm80_probe" (ragg/dw-ptx-r3-probe-count 'sm_80 'inner) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "agg_sm90_probe" (ragg/dw-ptx-r3-probe-count 'sm_90 'inner) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "agg_sm80_scan" (ragg/dw-ptx-r3-scan-u64 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "agg_sm90_scan" (ragg/dw-ptx-r3-scan-u64 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "agg_sm80_phist" (ragg/dw-ptx-r3-part-hist 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "agg_sm90_phist" (ragg/dw-ptx-r3-part-hist 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "agg_sm80_pscat" (ragg/dw-ptx-r3-part-scatter 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "agg_sm90_pscat" (ragg/dw-ptx-r3-part-scatter 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "agg_sm80_lowcard" (ragg/dw-ptx-r4a-lowcard-f64 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "agg_sm90_lowcard" (ragg/dw-ptx-r4a-lowcard-f64 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "agg_sm80_q6" (ragg/dw-ptx-r5a-tpch-q6 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "agg_sm90_q6" (ragg/dw-ptx-r5a-tpch-q6 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (print "complete")
+    0))

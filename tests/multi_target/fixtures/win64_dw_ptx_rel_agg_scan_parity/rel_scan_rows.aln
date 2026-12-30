@@ -1,0 +1,81 @@
+(import dw_gpu_ptx_rel_scan :as rscan)
+(import observe :as obs)
+
+;; Build one key=value line.
+(def- row ((k str) (v str)) -> i64 !io
+  (print (cat k "=" v)) 0)
+
+;; Count line-feed bytes in raw text.
+(def- count-newlines ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (count-newlines txt (fx+ i 1) n (if (fx= (byte txt i) 10) (fx+ acc 1) acc))))
+
+;; Print snapshot digest rows (line count, byte length, FNV-1a-32, djb2-32, raw CRC-32)
+;; over the exact raw emitted string.
+(def- emit-snap ((tag str) (txt str)) -> i64 !io
+  (let* ((n (len txt))
+         (lines (count-newlines txt 0 n 0))
+         (fnv (obs/fnv1a32-range txt 0 n 2166136261))
+         (djb (obs/djb2-range txt 0 n 5381))
+         (crc (obs/crc32-range txt 0 n 4294967295)))
+    (row (cat tag "_lines") (str lines))
+    (row (cat tag "_bytes") (str n))
+    (row (cat tag "_fnv1a") (obs/hex-u32 fnv))
+    (row (cat tag "_djb2") (obs/hex-u32 djb))
+    (row (cat tag "_crc32") (obs/hex-u32 crc))))
+
+;; Emit snapshot plus active PTX header directive checks for one kernel.
+(def- emit-kernel ((tag str) (txt str) (want-target str) (other-target str) (want-mincta bool)) -> i64 !io
+  (progn
+    (emit-snap (cat tag "_snap") txt)
+    (row (cat tag "_version_ok") (obs/flag (obs/has-directive txt ".version 8.0")))
+    (row (cat tag "_target_ok") (obs/flag (obs/has-directive txt want-target)))
+    (row (cat tag "_other_absent") (obs/flag (not (obs/has-directive txt other-target))))
+    (row (cat tag "_addr_ok") (obs/flag (obs/has-directive txt ".address_size 64")))
+    (row (cat tag "_entry_ok") (obs/flag (obs/has-directive txt ".visible .entry")))
+    (row (cat tag "_maxntid_ok") (obs/flag (obs/has-directive txt ".maxntid")))
+    (row (cat tag "_minncta_ok")
+      (obs/flag (and (equal (obs/has-directive txt ".minnctapersm") want-mincta)
+                     (equal (obs/has-directive txt ".minnctapersm 2") want-mincta) t)))
+    0))
+
+;; Check the jagged module's six named entries and their exact thread limit.
+;; The emitter takes the architecture alone, so these rows inspect emitted text
+;; and do not launch a kernel or supply a jagged input shape.
+(def- emit-jagged ((tag str) (txt str) (want-target str) (other-target str)) -> i64 !io
+  (progn
+    (emit-kernel tag txt want-target other-target nil)
+    (row (cat tag "_entry_count") (str (obs/count-directive txt ".visible .entry")))
+    (row (cat tag "_maxntid256_count") (str (obs/count-directive txt ".maxntid 256, 1, 1")))
+    (row (cat tag "_pipe_ok") (obs/flag (obs/has-directive txt ".visible .entry dw_ptx_r5d_jagged_pipe")))
+    (row (cat tag "_rle_ok") (obs/flag (obs/has-directive txt ".visible .entry dw_ptx_r5d_rle_delta_decode_i32")))
+    (row (cat tag "_dense_f32_ok") (obs/flag (obs/has-directive txt ".visible .entry dw_ptx_r5d_dense_preproc_f32")))
+    (row (cat tag "_dense_bf16_ok") (obs/flag (obs/has-directive txt ".visible .entry dw_ptx_r5d_dense_preproc_bf16")))
+    (row (cat tag "_hash_ok") (obs/flag (obs/has-directive txt ".visible .entry dw_ptx_r5d_jagged_hash_mod_i64")))
+    (row (cat tag "_trunc_ok") (obs/flag (obs/has-directive txt ".visible .entry dw_ptx_r5d_jagged_trunc_pad_i64")))
+    0))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit-kernel "scan_sm80_mask_i32" (rscan/dw-ptx-r1-mask-count 'sm_80 'i32 nil) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "scan_sm90_mask_i32" (rscan/dw-ptx-r1-mask-count 'sm_90 'i32 nil) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "scan_sm80_tiles" (rscan/dw-ptx-r1-scan-tiles 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "scan_sm90_tiles" (rscan/dw-ptx-r1-scan-tiles 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "scan_sm80_scatter" (rscan/dw-ptx-r1-scatter-mask 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "scan_sm90_scatter" (rscan/dw-ptx-r1-scatter-mask 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "scan_sm80_hist" (rscan/dw-ptx-r2-hist-all 'sm_80 'u32) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "scan_sm90_hist" (rscan/dw-ptx-r2-hist-all 'sm_90 'u32) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "scan_sm80_hscan" (rscan/dw-ptx-r2-hist-scan 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "scan_sm90_hscan" (rscan/dw-ptx-r2-hist-scan 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "scan_sm80_os_u32" (rscan/dw-ptx-r2-onesweep 'sm_80 'u32) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "scan_sm90_os_u32" (rscan/dw-ptx-r2-onesweep 'sm_90 'u32) ".target sm_90" ".target sm_80" t)
+    (emit-kernel "scan_sm80_topk_s" (rscan/dw-ptx-r2d-topk-split 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "scan_sm90_topk_s" (rscan/dw-ptx-r2d-topk-split 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "scan_sm80_topk_m" (rscan/dw-ptx-r2d-topk-merge 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "scan_sm90_topk_m" (rscan/dw-ptx-r2d-topk-merge 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-kernel "scan_sm80_valoff" (rscan/dw-ptx-r5d-validate-offsets 'sm_80) ".target sm_80" ".target sm_90" nil)
+    (emit-kernel "scan_sm90_valoff" (rscan/dw-ptx-r5d-validate-offsets 'sm_90) ".target sm_90" ".target sm_80" nil)
+    (emit-jagged "scan_sm80_jagged" (rscan/dw-ptx-r5d-jagged-pipe 'sm_80) ".target sm_80" ".target sm_90")
+    (emit-jagged "scan_sm90_jagged" (rscan/dw-ptx-r5d-jagged-pipe 'sm_90) ".target sm_90" ".target sm_80")
+    (print "complete")
+    0))

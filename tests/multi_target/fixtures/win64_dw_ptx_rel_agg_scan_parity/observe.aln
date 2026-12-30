@@ -1,0 +1,123 @@
+(module observe
+  (export flag hex-u32 fnv1a32-range djb2-range crc32-range join-lines list-to-vec strip-comments has-directive count-directive)
+
+  ;; Encode booleans as a single stable ASCII digit.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Render one hex nibble 0..15 in lowercase.
+  (def- hex-digit ((n i64)) -> str
+    (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Render an unsigned 32-bit value as 8 lowercase hex digits.
+  (def- hex-u32-loop ((v i64) (digits i64) (acc str)) -> str
+    (if (fx= digits 0) acc
+      (hex-u32-loop (fx/ v 16) (fx- digits 1) (cat (hex-digit (fxand v 15)) acc))))
+
+  ;; Render the low 32 bits of v as 8 lowercase hex digits.
+  (def hex-u32 ((v i64)) -> str (hex-u32-loop (fxand v 4294967295) 8 ""))
+
+  ;; Accumulate 32-bit FNV-1a over bytes [lo, hi) of text.
+  (def fnv1a32-range ((text str) (lo i64) (hi i64) (h i64)) -> i64
+    (if (fx>= lo hi) h
+      (let ((x (fxxor h (byte text lo))))
+        (fnv1a32-range text (fx+ lo 1) hi (fxand (fx* x 16777619) 4294967295)))))
+
+  ;; Accumulate 32-bit djb2 over bytes [lo, hi) of text.
+  (def djb2-range ((text str) (lo i64) (hi i64) (h i64)) -> i64
+    (if (fx>= lo hi) h
+      (djb2-range text (fx+ lo 1) hi (fxand (fx+ (fx* h 33) (byte text lo)) 4294967295))))
+
+  ;; Apply 8 bitwise IEEE 802.3 CRC-32 steps (polynomial 0xEDB88320).
+  (def- crc32-byte-steps ((crc i64) (bits i64)) -> i64
+    (if (fx= bits 0) crc
+      (let ((next (if (fx= (fxand crc 1) 1)
+                      (fxxor (fx/ crc 2) 3988292384)
+                      (fx/ crc 2))))
+        (crc32-byte-steps next (fx- bits 1)))))
+
+  ;; Accumulate raw (unfinalized) IEEE 802.3 CRC-32 state over bytes [lo, hi) of text.
+  (def crc32-range ((text str) (lo i64) (hi i64) (crc i64)) -> i64
+    (if (fx>= lo hi) crc
+      (crc32-range text (fx+ lo 1) hi (crc32-byte-steps (fxxor crc (byte text lo)) 8))))
+
+  ;; Join lines with a trailing newline.
+  (def join-lines ((lines (list str))) -> str
+    (if (null lines) "" (cat (string-join lines "\n") "\n")))
+
+  ;; Convert a list of strings to a vector in O(N) tail-recursive order.
+  (def- list-to-vec-go ((xs (list str)) (acc (vec str))) -> (vec str)
+    (if (null xs) acc
+      (list-to-vec-go (cdr xs) (vec-push acc (car xs)))))
+
+  ;; Return a vector holding elements of xs in order.
+  (def list-to-vec ((xs (list str))) -> (vec str)
+    (list-to-vec-go xs (vec)))
+
+  ;; True when byte b is a PTX identifier byte (letters, digits, dot, underscore, percent).
+  (def- ident-byte? ((b i64)) -> bool
+    (and (or (and (fx>= b 48) (fx<= b 57))
+             (and (fx>= b 65) (fx<= b 90))
+             (and (fx>= b 97) (fx<= b 122))
+             (fx= b 95) (fx= b 46) (fx= b 37))
+         t))
+
+  ;; Remove // line comments and /* ... */ block comments, keeping active text only.
+  ;; A // comment runs to the next line feed (kept); a /* ... */ block is replaced by
+  ;; a single space so ".maxn/* c */tid" never glues into ".maxntid".
+  (def- strip-comments-go ((text str) (i i64) (n i64) (st i64) (buf !strbuf)) -> str
+    (cond
+      ((fx>= i n) (strbuf-to-str buf))
+      ((fx= st 1)
+        (if (fx= (byte text i) 10)
+          (strip-comments-go text (fx+ i 1) n 0 (strbuf-push-byte! buf 10))
+          (strip-comments-go text (fx+ i 1) n 1 buf)))
+      ((fx= st 2)
+        (if (and (fx< (fx+ i 1) n) (fx= (byte text i) 42) (fx= (byte text (fx+ i 1)) 47))
+          (strip-comments-go text (fx+ i 2) n 0 buf)
+          (strip-comments-go text (fx+ i 1) n 2 buf)))
+      (t
+        (let* ((b0 (byte text i))
+               (b1 (if (fx< (fx+ i 1) n) (byte text (fx+ i 1)) -1)))
+          (cond
+            ((and (fx= b0 47) (fx= b1 47))
+              (strip-comments-go text (fx+ i 2) n 1 buf))
+            ((and (fx= b0 47) (fx= b1 42))
+              (strip-comments-go text (fx+ i 2) n 2 (strbuf-push-byte! buf 32)))
+            (t (strip-comments-go text (fx+ i 1) n 0 (strbuf-push-byte! buf b0))))))))
+
+  ;; Return text with all // and /* ... */ comments stripped, active PTX only.
+  (def strip-comments ((text str)) -> str
+    (strip-comments-go text 0 (len text) 0 (strbuf-new 1024)))
+
+  ;; True when the match of dir at hit has token boundaries (not inside a longer token).
+  (def- occurrence-ok? ((text str) (hit i64) (dl i64) (n i64)) -> bool
+    (let* ((before-ok (if (fx<= hit 0) t (not (ident-byte? (byte text (fx- hit 1))))))
+           (after (fx+ hit dl))
+           (after-ok (if (fx>= after n) t (not (ident-byte? (byte text after))))))
+      (and before-ok after-ok t)))
+
+  ;; True when dir occurs in stripped text with token boundaries at or after pos.
+  (def- find-directive-go ((text str) (pos i64) (dir str) (dl i64) (n i64)) -> bool
+    (let ((hit (string-find text dir pos)))
+      (cond
+        ((fx< hit 0) nil)
+        ((occurrence-ok? text hit dl n) t)
+        (t (find-directive-go text (fx+ hit 1) dir dl n)))))
+
+  ;; True when dir appears as an active PTX directive (outside any comment) with
+  ;; token boundaries, so a commented-out directive never matches.
+  (def has-directive ((text str) (dir str)) -> bool
+    (let ((stripped (strip-comments text)))
+      (find-directive-go stripped 0 dir (len dir) (len stripped))))
+  ;; Count occurrences of dir in stripped text with token boundaries at or after pos.
+  (def- count-directive-go ((text str) (pos i64) (dir str) (dl i64) (n i64) (acc i64)) -> i64
+    (let ((hit (string-find text dir pos)))
+      (cond
+        ((fx< hit 0) acc)
+        ((occurrence-ok? text hit dl n) (count-directive-go text (fx+ hit dl) dir dl n (fx+ acc 1)))
+        (t (count-directive-go text (fx+ hit 1) dir dl n acc)))))
+
+  ;; Count active occurrences of dir, using the same comment and boundary rules as has-directive.
+  (def count-directive ((text str) (dir str)) -> i64
+    (let ((stripped (strip-comments text)))
+      (count-directive-go stripped 0 dir (len dir) (len stripped) 0))))
