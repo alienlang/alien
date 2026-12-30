@@ -20,7 +20,7 @@
   (import verify_mutants :as vm)
   (import lean_source_manifest :as m)
   (export Suite make-Suite Target make-Target Target-tag Target-ext Target-ns Case make-Case Case-target Case-def-name Case-expect Row cases controls-of
-          run-suite GateOpts parse-gate-opts GateOpts-run GateOpts-required run-owned with-owned-temp
+          run-suite run-targets target-errors GateOpts parse-gate-opts GateOpts-run GateOpts-required run-owned with-owned-temp
           ;; Stages and judgements that lean_extract_mutants reuses for proof files outside the extraction checker.
           Run make-Run Run-c Run-dir Run-status Run-detail Ctx make-Ctx Ctx-tmp Ctx-jobs Ctx-lean Result JobSpec
           case-id case-thm case-edit settle live? stage judge-ok judge-frozen judge-refuted judge-holds failed-in? first-bad-claim first-failure
@@ -980,18 +980,28 @@
         (t (let ((why (or (control ctx sjobs) (control-claims ctx (sealed-claim-specs ctx cs sdirs (make-map) nil)))))
              (if why (cat "clean control depends on exhausted fuel (failed on sealed extraction): " why) nil))))))
 
-  ;; The committed proofs of each target that has a case, as a whole. Their text may switch nothing off, the kernel checks
-  ;; every declaration again, and no theorem may rest on anything but the standard axioms, also one that no case selects.
-  (def- control-proofs ((ctx Ctx) (tgs (list Target)) (cs (list Case))) -> (? str) (!io !fs !fs-ro !exec !actors !try)
-    (if (null tgs) nil
+  ;; Write one whole-proof job per target that has a case, paired with the names whose axioms it must report. Their text may
+  ;; switch nothing off, the kernel checks every declaration again, and no theorem may rest on anything but the standard
+  ;; axioms, also one that no case selects. Refuses with the reason when a proof file may not run at all.
+  (def- proof-specs ((ctx Ctx) (tgs (list Target)) (cs (list Case)) (acc (list (pair str JobSpec))))
+      -> (values (? str) (list (pair str JobSpec))) (!fs !fs-ro !try)
+    (if (null tgs) (values nil (reverse acc))
       (let* ((tg (car tgs)) (names (thms-of tg cs nil)) (dir (sh/path-join (Ctx-tmp ctx) (cat "clean/" (Target-tag tg)))) (file (cat dir "/proof/Proof.lean"))
              (e (cond ((null names) "") ((sh/mkdir-p (cat dir "/proof")) (lr/write-proof file (proof-text ctx tg) names)) (t "no folder for the proofs"))))
-        (cond ((not (equal e "")) (cat "proofs of " (Target-tag tg) ": " e))
-              ((null names) (control-proofs ctx (cdr tgs) cs))
-              (t (or (control-claims ctx (list (cons (string-join names " ")
-                       (vec (cat "proofs of " (Target-tag tg)) (lr/replay-file (Ctx-lean ctx) (list "--threads=1") file)
-                            (list (cons "LEAN_PATH" (cat dir ":" (sh/path-join (Ctx-tmp ctx) "olean"))) (tmp-env ctx)) nil 900))))
-                     (control-proofs ctx (cdr tgs) cs)))))))
+        (cond ((not (equal e "")) (values (cat "proofs of " (Target-tag tg) ": " e) nil))
+              ((null names) (proof-specs ctx (cdr tgs) cs acc))
+              (t (proof-specs ctx (cdr tgs) cs
+                   (cons (cons (string-join names " ")
+                           (vec (cat "proofs of " (Target-tag tg)) (lr/replay-file (Ctx-lean ctx) (list "--threads=1") file)
+                                (list (cons "LEAN_PATH" (cat dir ":" (sh/path-join (Ctx-tmp ctx) "olean"))) (tmp-env ctx)) nil 900))
+                         acc)))))))
+
+  ;; The whole committed proofs and the targeted proof slices in one pool, the long proof files first. They read the same
+  ;; clean extractions and write only their own folders, so running the proofs one after another would leave the other
+  ;; workers idle for as long as every proof file together takes.
+  (def- control-clean-proofs ((ctx Ctx) (tgs (list Target)) (cs (list Case))) -> (? str) (!io !fs !fs-ro !exec !actors !try)
+    (bind ((err (? str)) (proofs (list (pair str JobSpec)))) (proof-specs ctx tgs cs nil)
+      (or err (control-claims ctx (append proofs (claim-specs ctx cs (make-map) nil))))))
   ;; Full names of the theorems of `tg` that the cases name.
   (def- thms-of ((tg Target) (cs (list Case)) (acc (list str))) -> (list str)
     (if (null cs) acc
@@ -1016,8 +1026,7 @@
           (clean-drift ctx tgs)
           (build-preludes ctx (Suite-preludes suite))
           (control ctx (target-specs tgs compile nil))
-          (control-claims ctx (claim-specs ctx cs (make-map) nil))
-          (control-proofs ctx tgs cs)
+          (control-clean-proofs ctx tgs cs)
           (sealed-clean-control ctx tgs cs)
           (replay-control ctx))))
 
@@ -1194,13 +1203,33 @@
       (all-proofs suite (cdr tgs) (name-set (proof-rels suite (s/split-ws (Target-proof (car tgs))) nil) acc))))
   (def- case-thms ((cs (list Case)) (acc (list str))) -> (list str) (if (null cs) acc (case-thms (cdr cs) (cons (case-thm (car cs)) acc))))
 
+  ;; Targets named twice, and cases whose target the suite does not register. A case of the second kind would count
+  ;; toward the theorems a fault refutes while no part of a split suite could ever select it, so the whole suite
+  ;; refuses it before anything runs, in every part and in an unsplit run alike.
+  (def target-errors ((tgs (list Target)) (cs (list Case))) -> (list str)
+    (append (repeated-tags tgs (make-map) nil) (unregistered-cases cs (name-set (target-tags tgs nil) (make-map)) nil)))
+  (def- target-tags ((tgs (list Target)) (acc (list str))) -> (list str)
+    (if (null tgs) acc (target-tags (cdr tgs) (cons (Target-tag (car tgs)) acc))))
+  (def- repeated-tags ((tgs (list Target)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null tgs) (reverse acc)
+      (let ((tag (Target-tag (car tgs))))
+        (repeated-tags (cdr tgs) (put seen tag t)
+          (if (has seen tag) (cons (cat tag ": INVALID, two targets carry this tag") acc) acc)))))
+  (def- unregistered-cases ((cs (list Case)) (tags (map str bool)) (acc (list str))) -> (list str)
+    (if (null cs) (reverse acc)
+      (let ((tag (Target-tag (Case-target (car cs)))))
+        (unregistered-cases (cdr cs) tags
+          (if (has tags tag) acc
+            (cons (cat (case-id (car cs)) ": INVALID, its target " tag " is not a target of the suite") acc))))))
+
   ;; Problems found before anything runs: the case tables, then the source manifest.
   (def- static-errors ((root str) (suite Suite)) -> (list str) (!fs-ro !try)
-    (append (text-errors root (committed-text root suite (Suite-targets suite)) (Suite-targets suite)
-              (append (Suite-cases suite) (Suite-controls suite)))
+    (append (target-errors (Suite-targets suite) (append (Suite-cases suite) (Suite-controls suite)))
+      (append (text-errors root (committed-text root suite (Suite-targets suite)) (Suite-targets suite)
+                (append (Suite-cases suite) (Suite-controls suite)))
       (append (target-rebinds root suite (Suite-targets suite) nil)
         (append (theorem-gaps root (all-proofs suite (Suite-targets suite) (make-map)) (case-thms (Suite-cases suite) nil) nil)
-                (manifest-errors root suite (Suite-targets suite) nil)))))
+                (manifest-errors root suite (Suite-targets suite) nil))))))
   ;; Extractions and proof files of the targets.
   (def- committed-text ((root str) (suite Suite) (tgs (list Target))) -> str (!fs-ro !try)
     (if (null tgs) ""
@@ -1217,8 +1246,41 @@
   (def- read-rels ((root str) (rels (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
     (if (null rels) acc (read-rels root (cdr rels) (cons (sh/read-file-or (sh/path-join root (car rels)) "") acc))))
 
-  ;; Run the selected cases once the manifest holds and Lean is found.
-  (def- run-checked ((suite Suite) (root str) (o GateOpts) (t0 i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  ;; Targets whose tag is in `tags`, in suite order, and the cases of those targets.
+  (def- targets-of ((tgs (list Target)) (tags (list str)) (acc (list Target))) -> (list Target)
+    (if (null tgs) (reverse acc)
+      (targets-of (cdr tgs) tags (if (member (Target-tag (car tgs)) tags) (cons (car tgs) acc) acc))))
+  (def- cases-of ((cs (list Case)) (tags (list str)) (acc (list Case))) -> (list Case)
+    (if (null cs) (reverse acc)
+      (cases-of (cdr cs) tags (if (member (Target-tag (Case-target (car cs))) tags) (cons (car cs) acc) acc))))
+  ;; First tag of `tags` that names no target of the suite, or "".
+  (def- unknown-tag ((tags (list str)) (tgs (list Target))) -> str
+    (cond ((null tags) "")
+          ((null (targets-of tgs (list (car tags)) nil)) (car tags))
+          (t (unknown-tag (cdr tags) tgs))))
+
+  ;; The part of a suite that `tags` names, or the suite itself when no tags are given. A part keeps the name, folders,
+  ;; preludes, marks, trees and family of the suite, so its cases run exactly as they do in a whole run.
+  (def- suite-part ((suite Suite) (tags (list str))) -> Suite
+    (if (null tags) suite
+      (make-Suite (Suite-name suite) (Suite-dir suite) (Suite-preludes suite) (Suite-marks suite) (Suite-trees suite)
+        (Suite-family suite) (targets-of (Suite-targets suite) tags nil) (cases-of (Suite-cases suite) tags nil)
+        (cases-of (Suite-controls suite) tags nil))))
+
+  ;; Ids of `only` that no case of `part` carries. A selection that names a case of another part must fail where it
+  ;; was asked for, because running the rest of it and passing would say the whole selection ran.
+  (def- ids-outside ((only (list str)) (part Suite) (acc (list str))) -> (list str)
+    (let ((have (name-set (case-ids (append (Suite-cases part) (Suite-controls part)) nil) (make-map))))
+      (ids-outside-loop only have acc)))
+  (def- ids-outside-loop ((only (list str)) (have (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null only) (reverse acc))
+          ((has have (car only)) (ids-outside-loop (cdr only) have acc))
+          (t (ids-outside-loop (cdr only) have (cons (car only) acc)))))
+
+  ;; Run the selected cases of `part` once the manifest of the whole suite holds and Lean is found. The case tables, the
+  ;; family of watched sources and the theorems without a fault stay checks of the whole suite in every part, because a
+  ;; part alone could not see a source or a theorem that another part was meant to cover and no longer does.
+  (def- run-checked ((suite Suite) (part Suite) (root str) (o GateOpts) (t0 i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((opts (GateOpts-run o)) (only (vm/RunOpts-only-ids opts)) (asked (vm/RunOpts-lean-bin opts)) (name (Suite-name suite))
            (errs (static-errors root suite)))
       (bind ((found bool) (lean str) (ver str)) (vm/discover-lean asked "4.36.0")
@@ -1229,20 +1291,31 @@
               (t (print (cat "[PASS] " name " source manifest: " (str (count-roots (Suite-targets suite) 0)) " reviewed roots"))
                  (with-owned-temp "lean-mutant-gate"
                    (lambda ((tmp str)) -> i64
-                     (run-in (make-Ctx suite (sh/abs-path root) tmp lean (vm/RunOpts-jobs opts))
-                       (select (Suite-cases suite) only nil) (select (Suite-controls suite) only nil) (null only) t0))))))))
+                     (run-in (make-Ctx part (sh/abs-path root) tmp lean (vm/RunOpts-jobs opts))
+                       (select (Suite-cases part) only nil) (select (Suite-controls part) only nil) (null only) t0))))))))
 
   ;; Run a suite. Exit codes: 0 pass (or skip when Lean 4.36.0 is absent and optional), 1 failure, 2 bad arguments,
   ;; including a selection without any mutant.
-  (def run-suite ((suite Suite) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((t0 (sys-time-ns)) (script (sh/getenv "ALIEN_SCRIPT_PATH")) (name (Suite-name suite))
+  (def run-suite ((suite Suite) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try) (run-targets suite nil args))
+
+  ;; Run the targets of a suite that `tags` names, as a full run of those targets: without `--only` it still attempts a
+  ;; mutant and a control of each one and kills a mutant of every reviewed root of theirs, and the manifest behind it is
+  ;; the manifest of the whole suite. Parts that a caller defines to cover every target therefore run every case between
+  ;; them, which is how a suite too long for one gate is split without losing a case or a coverage check.
+  (def run-targets ((suite Suite) (tags (list str)) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((t0 (sys-time-ns)) (script (sh/getenv "ALIEN_SCRIPT_PATH")) (name (Suite-name suite)) (part (suite-part suite tags))
+           (bad-tag (unknown-tag tags (Suite-targets suite)))
            (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
       (bind ((ok bool) (o GateOpts) (err str)) (parse-gate-opts args)
         (bind ((known bool) (_kept (list vm/MutantSpec)) (miss str))
             (vm/filter-mutants (case-muts (append (Suite-cases suite) (Suite-controls suite)) nil) (vm/RunOpts-only-ids (GateOpts-run o)))
           (cond ((not ok) (print-err (cat "[FAIL] " name ": " err)) 2)
                 ((not known) (print-err (cat "[FAIL] " name ": " miss)) 2)
-                ((null (select (Suite-cases suite) (vm/RunOpts-only-ids (GateOpts-run o)) nil))
+                ((not (equal bad-tag "")) (print-err (cat "[FAIL] " name ": no target is called " bad-tag)) 2)
+                ((pairp (ids-outside (vm/RunOpts-only-ids (GateOpts-run o)) part nil))
+                 (print-err (cat "[FAIL] " name ": --only names cases outside this part: "
+                                 (string-join (ids-outside (vm/RunOpts-only-ids (GateOpts-run o)) part nil) ", "))) 2)
+                ((null (select (Suite-cases part) (vm/RunOpts-only-ids (GateOpts-run o)) nil))
                  (print-err (cat "[FAIL] " name ": --only selects no mutant (attempted=0); add at least one")) 2)
                 ((null root) (print-err (cat "[FAIL] " name ": run from an Alien checkout")) 1)
-                (t (run-checked suite root o t0))))))))
+                (t (run-checked suite part root o t0))))))))

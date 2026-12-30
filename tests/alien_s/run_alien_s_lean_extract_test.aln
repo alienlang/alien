@@ -13,8 +13,10 @@
 ;;;      Typed Alien-S fixtures (bounds, struct-layout, MMIO, atomics, ISR, sysreg, variable-capture)
 ;;;      plus documented Track B v1 exclusions (mixed RAM+MMIO slices and excluded ISA ops).
 ;;;   7. Linear extraction scaling of division chains.
-;;;   8. Live semantic mutants of all five extracted modules (alien_s_lean_mutants_test.aln), always the full set.
-;;; Usage: run_alien_s_lean_extract_test.aln [--lean FILE] [--jobs N] [--require-lean]
+;;;   8. Live semantic mutants of all five extracted modules (alien_s_lean_mutants_test.aln), always the full set of the
+;;;      part asked for. The nightly runs this suite with `--part 2` and the mutant suite on its own with `--part 1`,
+;;;      because every mutant together takes far longer than one gate may; the parts cover every target between them.
+;;; Usage: run_alien_s_lean_extract_test.aln [--lean FILE] [--jobs N] [--part 1|2] [--require-lean]
 ;;; With `--require-lean` or `ALIEN_REQUIRE_LEAN=1` a missing Lean fails; an unusable `--lean FILE` always fails.
 
 (import sh :as sh)
@@ -512,11 +514,24 @@
           (div-verify-check alien d "dynamic-divisor" "dyn128" 'dyn "VDyn128")
           (div-verify-check alien d "distinct-divisor / & mod" "dist128" 'dist "VDist128"))))
 
-;; Test 8: Every live mutant of the four extracted modules is refuted by the Lean kernel. Command of the full suite.
-(def- mutant-suite-argv ((o g/GateOpts) (lean-bin (? str))) -> (list str)
+;; Test 8: Every live mutant of the extracted modules is refuted by the Lean kernel. Command of the whole suite, or of
+;; the one part of it that this run carries.
+(def- mutant-suite-argv ((o g/GateOpts) (lean-bin (? str)) (part i64)) -> (list str)
   (append (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify" "tests/alien_s/alien_s_lean_mutants_test.aln"
                 "--jobs" (str (vm/RunOpts-jobs (g/GateOpts-run o))))
-          (append (if (null lean-bin) nil (list "--lean" lean-bin)) (if (g/GateOpts-required o) (list "--require-lean") nil))))
+          (append (if (fx= part 0) nil (list "--part" (str part)))
+                  (append (if (null lean-bin) nil (list "--lean" lean-bin)) (if (g/GateOpts-required o) (list "--require-lean") nil)))))
+
+;; Take `--part N` out of the arguments, returning the part (0 when none was asked for, -1 for a bad or repeated one)
+;; and the arguments the shared gate should see. The mutant runner reads the same flag the same way.
+(def- split-part ((args (list str))) -> (values i64 (list str)) (split-part-walk args 0 nil))
+(def- split-part-walk ((args (list str)) (part i64) (acc (list str))) -> (values i64 (list str))
+  (cond
+    ((null args) (values part (reverse acc)))
+    ((equal (car args) "--part")
+     (let ((n (cond ((null (cdr args)) -1) ((equal (nth 1 args) "1") 1) ((equal (nth 1 args) "2") 2) (t -1))))
+       (split-part-walk (if (null (cdr args)) nil (cdr (cdr args))) (if (fx= part 0) n -1) acc)))
+    (t (split-part-walk (cdr args) part (cons (car args) acc)))))
 
 ;; One hanging-mutant-only invocation, with the exit code and diagnostic the shared gate would give it.
 ;; The hanging mutant runs outside the gate, so the runner has to make the gate's argument and Lean
@@ -555,6 +570,19 @@
     (runner-arg-row d "hanging-only --jobs 0 is a bad argument" 2 "invalid --jobs value" (list "--jobs" "0") "")
     (runner-arg-row d "hanging-only --unknown-option is a bad argument" 2 "unknown argument"
       (list "--unknown-option") "")
+    (runner-arg-row d "hanging-only --part 3 is a bad argument" 2 "--part takes 1 or 2" (list "--part" "3") "")
+    (runner-arg-row d "the hanging mutant is not in part 1" 2 "is not in part 1" (list "--part" "1") "")
+    (runner-arg-row d "a --only list naming another part fails instead of dropping it" 2
+      "cases outside this part: rt.rt_w1d_find_byte_raw_loop_0"
+      (list "--part" "2" "--only" "isr.isr_counter_read,rt.rt_w1d_find_byte_raw_loop_0") "")
+    (let* ((tg (lambda ((tag str)) -> g/Target (g/make-Target tag "Ext" "Proofs" "Ns" "check" nil "" "" nil nil "")))
+           (known (funcall tg "isr")) (ghost (funcall tg "isr-extra"))
+           (row (list (vec "isr_counter_read" "thm" "a" "b" "h"))))
+      (aslt-check "a case whose target the suite does not register is refused by name"
+        (and (null (g/target-errors (list known) (g/cases known "src.aln" row)))
+             (equal (g/target-errors (list known) (g/cases ghost "src.aln" row))
+                    (list "isr-extra.isr_counter_read: INVALID, its target isr-extra is not a target of the suite"))
+             (equal (g/target-errors (list known known) nil) (list "isr: INVALID, two targets carry this tag")))))
     t))
 
 ;; Bounded child specs of the queued Lean checks.
@@ -578,7 +606,7 @@
 
 ;; Run every test inside `dir`; returns the exit code. The fast tests run first; the Lean checks they queue then run
 ;; beside the mutant suite.
-(def- run-tests ((o g/GateOpts) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-tests ((o g/GateOpts) (lean-bin (? str)) (part i64) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((alien (aslt-bin "ALIEN_CLI" "./build/alien"))
          (c1 (test-prelude-passthrough alien dir))
          (c2 (test-a64-hal-passthrough alien dir))
@@ -590,8 +618,9 @@
          (_a (test-mutant-runner-args dir))
          (c7 (test-div-linear-scaling alien dir))
          (checks (append c1 (append c2 (append c3 (append c3b (append c5 c7))))))
-         (label "live Lean mutants of all five extracted modules")
-         (suite (vec label (mutant-suite-argv o lean-bin) nil nil 900)))
+         (label (if (fx= part 0) "live Lean mutants of all five extracted modules"
+                      (cat "live Lean mutants of part " (str part) " of the five extracted modules")))
+         (suite (vec label (mutant-suite-argv o lean-bin part) nil nil 900)))
     (if (null lean-bin)
       (progn (print-skips (append checks (list (cons label nil))))
              (print (cat "[PASSED-WITH-SKIPS] Alien-S Lean extract CLI & conformance suite (" (str (fx+ (len checks) 1))
@@ -606,13 +635,14 @@
 
 ;; Run the complete Alien-S Lean extraction CLI passthrough & conformance test suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (bind ((ok bool) (o g/GateOpts) (err str)) (g/parse-gate-opts (cdr (sys-argv)))
-    (let ((asked (vm/RunOpts-lean-bin (g/GateOpts-run o))))
-      (bind ((found bool) (lean str) (ver str)) (vm/discover-lean asked "4.36.0")
-        (cond ((or (not ok) (pairp (vm/RunOpts-only-ids (g/GateOpts-run o))))
-               (print-err (cat "[FAIL] usage: [--lean FILE] [--jobs N] [--require-lean] " err)) 2)
-              ((and (not found) (or (g/GateOpts-required o) (not (equal asked ""))))
-               (print (cat "[FAIL] Lean 4.36.0 is required (" ver ")")) 1)
-              (t (g/run-owned "alien-s-lean-extract" 1200
-                   (lambda () -> i64
-                     (sh/with-temp-dir "tests" (lambda ((dir str)) -> i64 (run-tests o (if found lean nil) dir)))))))))))
+  (bind ((part i64) (args (list str))) (split-part (cdr (sys-argv)))
+    (bind ((ok bool) (o g/GateOpts) (err str)) (g/parse-gate-opts args)
+      (let ((asked (vm/RunOpts-lean-bin (g/GateOpts-run o))))
+        (bind ((found bool) (lean str) (ver str)) (vm/discover-lean asked "4.36.0")
+          (cond ((or (fx< part 0) (not ok) (pairp (vm/RunOpts-only-ids (g/GateOpts-run o))))
+                 (print-err (cat "[FAIL] usage: [--lean FILE] [--jobs N] [--part 1|2] [--require-lean] " err)) 2)
+                ((and (not found) (or (g/GateOpts-required o) (not (equal asked ""))))
+                 (print (cat "[FAIL] Lean 4.36.0 is required (" ver ")")) 1)
+                (t (g/run-owned "alien-s-lean-extract" 1200
+                     (lambda () -> i64
+                       (sh/with-temp-dir "tests" (lambda ((dir str)) -> i64 (run-tests o (if found lean nil) part dir))))))))))))

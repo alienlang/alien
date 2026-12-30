@@ -22,7 +22,7 @@
 (def- expected () -> (list Job)
   (list
     (vec "nightly-toolchain" 45 0 0 nil nil)
-    (vec "nightly-compiler" 45 2 2340
+    (vec "nightly-compiler" 45 3 2340
       (list)
       (list
         "air-m3@700: aln tests/air/run_air_m3_selftest.aln \"$TMPDIR\""
@@ -43,19 +43,20 @@
         "actors-auth-a64@100: actors tests/act_auth_check.aln aarch64"
         "air-fuzz@90: aln tests/air/fuzz_opt_parity.aln --per-area 2 --batch 2"
         "actors-oom-x64@40: TARGET=x86-64 aln tests/act2_oom_check.aln \"$TMPDIR\""
-        "actors-oom-a64@40: TARGET=aarch64 aln tests/act2_oom_check.aln \"$TMPDIR\""))
+        "actors-oom-a64@40: TARGET=aarch64 aln tests/act2_oom_check.aln \"$TMPDIR\""
+        "alien-s-lean@800: ALIEN_REQUIRE_LEAN=1 aln --lib-dir bench/verify tests/alien_s/run_alien_s_lean_extract_test.aln --jobs 4 --part 2"))
     (vec "nightly-lean-and-tools" 45 3 2100
       (list
         "Live Apple Metal GPU probe: non-Apple host"
         "EXP-1 alien-run 0775 shared-group PATH rejection: shared primary group not found"
         "m3_statx_fallback seccomp ~statx check: systemd-run --user not available")
       (list
-        "neon-valgrind@1430: QEMU_CPU=max aln tests/ml/m13_aarch64_neon_metal_test.aln"
-        "lean-extraction-gate@1430: aln tests/tooling/test_lean_extraction_gate.aln"
+        "neon-valgrind@1250: QEMU_CPU=max aln tests/ml/m13_aarch64_neon_metal_test.aln"
+        "lean-extraction-gate@1250: aln tests/tooling/test_lean_extraction_gate.aln"
         "air-m4b@800: aln tests/run_air_m4b_selftest.aln \"$TMPDIR\""
-        "alien-s-lean@800: aln --lib-dir bench/verify tests/alien_s/run_alien_s_lean_extract_test.aln --jobs 2"
         "phases-12-17-18-22@650: build/alien-test --phases 12,17,18,22"
-        "cli-flags@500: aln tests/tooling/t2_cli_flags.aln"))))
+        "cli-flags@500: aln tests/tooling/t2_cli_flags.aln"
+        "alien-s-lean-leaves@800: aln --lib-dir bench/verify tests/alien_s/alien_s_lean_mutants_test.aln --jobs 4 --part 1"))))
 
 ;; Seconds of a job that its gates may not plan with: they are for the checkout, the packages and the toolchain.
 (def- set-up-secs () -> i64 300)
@@ -181,7 +182,7 @@
 
 ;; Changes of the workflow that leave its scripts sound, each of which must be found: (from to).
 (def- fact-faults () -> (list (list str))
-  (let ((job "\n  nightly-compiler:\n") (step "      - name: Install host tools\n") (gates "      - name: Compiler phases, AIR, Alien-S, actors and zstd\n"))
+  (let ((job "\n  nightly-compiler:\n") (step "      - name: Install host tools and the pinned Lean 4.36.0\n") (gates "      - name: Compiler phases, AIR, Alien-S, actors and zstd\n"))
     (list (list job (cat job "    if: false\n")) (list job (cat job "    container: x\n")) (list job (cat job "    env: {BASH_ENV: x}\n")) (list job (cat job "    strategy: {matrix: {x: []}}\n")) (list job (cat job "    continue-on-error: true\n"))
       (list "needs: [nightly-toolchain]" "needs: []") (list "needs: [nightly-toolchain]" "needs: nightly-toolchain") (list "    runs-on: ubuntu-24.04\n" "    runs-on: ubuntu-24.04\n    needs: ghost-job\n") (list "== 'alienlang/alien'" "== 'other/alien'") (list step (cat step "        if : false\n")) (list step (cat step "        \"continue-on-error\": true\n")) (list step (cat step "        'if': false\n"))
       (list gates (cat gates "        env: {BASH_ENV: x}\n")) (list (cat gates "        shell: bash\n") (cat gates "        shell: bash -c true {0}\n")) (list "persist-credentials: false\n" "persist-credentials: false\n        if: false\n")

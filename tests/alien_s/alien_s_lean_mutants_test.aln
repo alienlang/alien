@@ -7,7 +7,7 @@
 ;;; covers the standalone freestanding fixture bench/verify/alien_s/isr_atomics_fixture.aln. That fixture exercises the atomic and ISR
 ;;; semantics of the extractor; no kernel or driver calls it, so its kills say nothing about a shipped spinlock.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/alien_s/alien_s_lean_mutants_test.aln [--lean FILE] [--jobs N]
-;;;        [--only ID,...] [--require-lean]
+;;;        [--only ID,...] [--part 1|2] [--require-lean]
 ;;; Every extracted leaf has at least one fault, planted only in a disposable copy of its source. The gate
 ;;; (tests/alien_s/lean_mutant_gate.aln) counts it as killed only when the kernel refutes the committed theorem statement
 ;;; over the re-extracted definitions. Runs from tests/alien_s/run_alien_s_lean_extract_test.aln.
@@ -509,7 +509,7 @@
     (list "bench/verify/alien_s" "bench/verify/verif_targets.aln")
     (m/make-Family "src" "xa_air_rt_w1_"
       (list (cons "xa_air_rt_w1_sys.aln" "AIR routines for closures, GC, files and sockets; it defines no Typed Alien-S leaf")))
-    (list (rt) (hal) (isr) (fs) (mobile))
+    (all-targets)
     (append (g/cases (rt) "src/xa_air_rt_w1_data_hamt_a.aln" (append (rt-hamt-rows) (mc/hamt-rows)))
     (append (g/cases (rt) "src/xa_air_rt_w1_data_pvec.aln" (append (rt-find-rows) (mc/pvec-rows)))
     (append (g/cases (rt) "src/xa_air_rt_w1_num.aln" (append (rt-scan-rows) (mc/num-rows)))
@@ -520,17 +520,54 @@
             (g/cases (mobile) "lib/touch/am_ios_leaf_s.aln" (mobile-grow-rows)))))))))
     (controls)))
 
+;; The targets of the suite, in suite order.
+(def- all-targets () -> (list g/Target) (list (rt) (hal) (isr) (fs) (mobile)))
+;; Their tags.
+(def- tags-of ((tgs (list g/Target)) (acc (list str))) -> (list str)
+  (if (null tgs) (reverse acc) (tags-of (cdr tgs) (cons (g/Target-tag (car tgs)) acc))))
+;; Tags that are not in `taken`, in the order given.
+(def- rest-tags ((tags (list str)) (taken (list str)) (acc (list str))) -> (list str)
+  (if (null tags) (reverse acc)
+    (rest-tags (cdr tags) taken (if (member (car tags) taken) acc (cons (car tags) acc)))))
+
+;; Targets of one part of the suite. The whole suite takes far longer than a nightly gate may, so the nightly runs its two
+;; parts as two gates: part 1 is the runtime and HAL leaves, and part 2 is every target part 1 does not name. Taking the
+;; second part by subtraction is what keeps a target added later in exactly one of them, and the shared gate checks the
+;; manifest of the whole suite in each part. The hanging mutant belongs to the part that holds the mobile leaves.
+(def- part-tags ((part i64)) -> (list str)
+  (let ((first (list "rt" "hal")))
+    (cond ((fx= part 1) first)
+          ((fx= part 2) (rest-tags (tags-of (all-targets) nil) first nil))
+          (t nil))))
+
+;; Take `--part N` out of the arguments, returning the part (0 when none was asked for, -1 for a bad or repeated one)
+;; and the arguments the shared gate should see.
+(def- split-part ((args (list str))) -> (values i64 (list str)) (split-part-walk args 0 nil))
+(def- split-part-walk ((args (list str)) (part i64) (acc (list str))) -> (values i64 (list str))
+  (cond
+    ((null args) (values part (reverse acc)))
+    ((equal (car args) "--part")
+     (let ((n (cond ((null (cdr args)) -1) ((equal (nth 1 args) "1") 1) ((equal (nth 1 args) "2") 2) (t -1))))
+       (split-part-walk (if (null (cdr args)) nil (cdr (cdr args))) (if (fx= part 0) n -1) acc)))
+    (t (split-part-walk (cdr args) part (cons (car args) acc)))))
+
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((args (cdr (sys-argv))))
-    (if (equal args (list "--help"))
-      (progn (print "Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/alien_s/alien_s_lean_mutants_test.aln [--lean FILE] [--jobs N] [--only ID,...] [--require-lean]") 0)
-      (bind ((stop i64) (lean str)) (preflight args)
-        (if (fx>= stop 0)
-          stop
-          (bind ((asked bool) (rest bool) (gate-args (list str))) (split-hanging args)
-            (let ((full (and (not asked) (not (pairp (member "--only" args))))))
-              (cond
-                ((and asked (not rest)) (hanging-run lean))
-                (t (let ((rc (g/run-suite (alien-s-suite) gate-args)))
-                     (if (and (fx= rc 0) (or asked full)) (hanging-run lean) rc)))))))))))
+  (bind ((part i64) (args (list str))) (split-part (cdr (sys-argv)))
+    (cond
+      ((equal (cdr (sys-argv)) (list "--help"))
+       (print "Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/alien_s/alien_s_lean_mutants_test.aln [--lean FILE] [--jobs N] [--only ID,...] [--part 1|2] [--require-lean]") 0)
+      ((fx< part 0) (print-err "[FAIL] Alien-S Lean mutants: --part takes 1 or 2, once") 2)
+      (t (bind ((stop i64) (lean str)) (preflight args)
+           (if (fx>= stop 0)
+             stop
+             (bind ((asked bool) (rest bool) (gate-args (list str))) (split-hanging args)
+               (let* ((tags (part-tags part))
+                      (mine (or (null tags) (pairp (member "mobile" tags))))
+                      (full (and (not asked) (not (pairp (member "--only" args))))))
+                 (cond
+                   ((and asked (not mine))
+                    (print-err (cat "[FAIL] Alien-S Lean mutants: " (hanging-id) " is not in part " (str part))) 2)
+                   ((and asked (not rest)) (hanging-run lean))
+                   (t (let ((rc (g/run-targets (alien-s-suite) tags gate-args)))
+                        (if (and (fx= rc 0) mine (or asked full)) (hanging-run lean) rc))))))))))))

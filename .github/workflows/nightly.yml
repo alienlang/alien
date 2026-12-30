@@ -106,8 +106,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install host tools
+      - name: Install host tools and the pinned Lean 4.36.0
         shell: bash
+        env:
+          ALIEN_LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
         run: |
           set -euo pipefail
           # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
@@ -136,7 +138,13 @@ jobs:
             fi
             sudo apt-get $o install -y -qq "$@"
           }
-          apt_install build-essential clang lld llvm qemu-user strace time zstd gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          apt_install build-essential clang lld llvm qemu-user strace time unzip zstd gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          ./tools/scripts/setup-deps.sh --core
+          "$HOME/.elan/bin/elan" default leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version | tee lean-ver.txt
+          grep -Fq 'version 4.36.0' lean-ver.txt
+          grep -Fq '611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9' lean-ver.txt
 
       - name: Download the toolchain
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -178,9 +186,12 @@ jobs:
           # Runs the script $1 with the rest of the arguments.
           aln() { build/alien-run --lib-dir lib "$@"; }
           export -f actors aln
-          # Two at once: most of the long ones use two to three cores, and three at once took as long. The limits are one and a half
-          # times to twice what the gates took in this order on four CPUs, or more.
-          aln tools/ci/run_gates.aln --jobs 2 --budget 2340 --no-skips \
+          # Three at once, which took as long as two for these gates, because the budget has to hold the Alien-S Lean gate
+          # at the end as well. The limits are one and a half times to twice what the gates took in this order on four
+          # CPUs, or more. That last gate starts when the small ones are finishing, so its four workers mostly have the
+          # machine: it took 489 seconds here on four CPUs, against its 800. The whole mutant suite needs about 2,900
+          # seconds of CPU time and could never finish in one gate, so its other part ends the Lean job below.
+          aln tools/ci/run_gates.aln --jobs 3 --budget 2340 --no-skips \
             'air-m3@700: aln tests/air/run_air_m3_selftest.aln "$TMPDIR"' \
             'phase-6@450: build/alien-test --only 6' \
             'air-m6-selfhost@420: aln tests/air/air_m6_selfhost.aln "$TMPDIR"' \
@@ -199,7 +210,8 @@ jobs:
             'actors-auth-a64@100: actors tests/act_auth_check.aln aarch64' \
             'air-fuzz@90: aln tests/air/fuzz_opt_parity.aln --per-area 2 --batch 2' \
             'actors-oom-x64@40: TARGET=x86-64 aln tests/act2_oom_check.aln "$TMPDIR"' \
-            'actors-oom-a64@40: TARGET=aarch64 aln tests/act2_oom_check.aln "$TMPDIR"'
+            'actors-oom-a64@40: TARGET=aarch64 aln tests/act2_oom_check.aln "$TMPDIR"' \
+            'alien-s-lean@800: ALIEN_REQUIRE_LEAN=1 aln --lib-dir bench/verify tests/alien_s/run_alien_s_lean_extract_test.aln --jobs 4 --part 2'
 
   nightly-lean-and-tools:
     name: Checks that need Lean, command line flags and NEON under Valgrind
@@ -290,14 +302,18 @@ jobs:
           aln() { build/alien-run --lib-dir lib "$@"; }
           export -f aln
           # NEON under Valgrind takes the longest and one core. Beside it run two of the others, which use about two cores each. The
-          # Lean extraction starts 16 workers of its own; two take as long and need a third less CPU time.
+          # Lean extraction starts 16 workers of its own; two take as long and need a third less CPU time. The Alien-S
+          # runtime and HAL mutants come last, when only the phases and the command line flags are still running: that
+          # tail took 527 seconds on four CPUs. NEON and the extraction gate took 569 and 583 seconds on the hosted
+          # runner, so 1250 still leaves them over twice what they need and lets the budget hold the last gate at 800.
           aln tools/ci/run_gates.aln --jobs 3 --budget 2100 --no-skips \
             --skip-ok 'Live Apple Metal GPU probe: non-Apple host' \
             --skip-ok 'EXP-1 alien-run 0775 shared-group PATH rejection: shared primary group not found' \
             --skip-ok 'm3_statx_fallback seccomp ~statx check: systemd-run --user not available' \
-            'neon-valgrind@1430: QEMU_CPU=max aln tests/ml/m13_aarch64_neon_metal_test.aln' \
-            'lean-extraction-gate@1430: aln tests/tooling/test_lean_extraction_gate.aln' \
+            'neon-valgrind@1250: QEMU_CPU=max aln tests/ml/m13_aarch64_neon_metal_test.aln' \
+            'lean-extraction-gate@1250: aln tests/tooling/test_lean_extraction_gate.aln' \
             'air-m4b@800: aln tests/run_air_m4b_selftest.aln "$TMPDIR"' \
-            'alien-s-lean@800: aln --lib-dir bench/verify tests/alien_s/run_alien_s_lean_extract_test.aln --jobs 2' \
             'phases-12-17-18-22@650: build/alien-test --phases 12,17,18,22' \
-            'cli-flags@500: aln tests/tooling/t2_cli_flags.aln'
+            'cli-flags@500: aln tests/tooling/t2_cli_flags.aln' \
+            'alien-s-lean-leaves@800: aln --lib-dir bench/verify tests/alien_s/alien_s_lean_mutants_test.aln --jobs 4 --part 1'
+
