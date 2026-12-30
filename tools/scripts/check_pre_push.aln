@@ -59,28 +59,10 @@
 (import pre_push.fn_size :as fz)
 (import pre_push.playground :as pg)
 (import pre_push.workload_pins :as wp)
-;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
-(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str (if (fx>= i n) (strbuf-to-str sb) (let ((b (at s i))) (ascii-lower-loop s (fx+ i 1) n
-        (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-;; Returns an ASCII-lowercased copy of s in O(N).
-(def- ascii-lower ((s str)) -> str (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
-;; True when string p ends with any suffix in sfxs.
-(def- ends-with-any-p ((p str) (sfxs (list str))) -> bool (cond ((null sfxs) nil) ((s/ends-with p (car sfxs)) t) (t (ends-with-any-p p (cdr sfxs)))))
-;; True when string p starts with any prefix in pfxs.
-(def- starts-with-any-p ((p str) (pfxs (list str))) -> bool (cond ((null pfxs) nil) ((s/starts-with p (car pfxs)) t) (t (starts-with-any-p p (cdr pfxs)))))
-;; True when string p contains any substring in subs.
-(def- contains-any-p ((p str) (subs (list str))) -> bool (cond ((null subs) nil) ((s/contains p (car subs)) t) (t (contains-any-p p (cdr subs)))))
-;; Splits raw byte string s on delimiter byte sep in strictly O(N) time.
-(def- split-byte-loop ((s str) (sep i64) (i i64) (n i64) (acc (list str))) -> (list str) (if (fx>= i n) (reverse acc)
-    (let ((z (bytes-find-byte-in s i n sep))) (if (fx< z 0) (reverse (cons (sub s i n) acc)) (split-byte-loop s sep (fx+ z 1) n (cons (sub s i z) acc))))))
 ;; Splits NUL-delimited git output into a list of exact raw entries.
-(def- split-nul ((s str)) -> (list str) (split-byte-loop s 0 0 (len s) nil))
-;; Returns the basename component of slash-separated repo path p.
-(def- path-base-loop ((p str) (i i64)) -> str (cond ((fx< i 0) p) ((fx= (at p i) 47) (sub p (fx+ i 1) (len p))) (t (path-base-loop p (fx- i 1)))))
-;; Returns the basename of repo path p.
-(def- path-base ((p str)) -> str (path-base-loop p (fx- (len p) 1)))
+(def- split-nul ((s str)) -> (list str) (pgt/split-byte-tf s 0 0 (len s) nil))
 ;; True when path p is a forbidden compiled binary blob (case-insensitive, incl. .so.N and non-docs .wasm).
-(def- binary-blob-p ((p str)) -> bool (let ((lo (ascii-lower p))) (or (ends-with-any-p lo (list ".a" ".o" ".so" ".dylib" ".dll" ".exe")) (s/contains lo ".so.")
+(def- binary-blob-p ((p str)) -> bool (let ((lo (string-downcase p))) (or (pgt/ends-any-p lo (list ".a" ".o" ".so" ".dylib" ".dll" ".exe")) (s/contains lo ".so.")
         (and (s/ends-with lo ".wasm") (not (s/starts-with lo "docs/"))))))
 ;; Exact 7 generator-owned x86-64 template shard paths at flat `src/` layout.
 (def- tmpl-shards-flat () -> (list str)
@@ -181,25 +163,25 @@
 ;; True when path p is a non-.aln source/script/assembly/shader/html file subject to Pure-Alien dogfooding rules (shared 1:1 with bloat.aln via lib/non_aln_scope.aln).
 (def- non-aln-code-p ((p str)) -> bool (nas/non-aln-code-ext-p p))
 ;; True when path p is a CUDA source/header extension (.cu / .cuh, case-insensitive).
-(def- cuda-ext-p ((p str)) -> bool (ends-with-any-p (ascii-lower p) (list ".cu" ".cuh")))
+(def- cuda-ext-p ((p str)) -> bool (pgt/ends-any-p (string-downcase p) (list ".cu" ".cuh")))
 ;; Distribution entrypoints and metadata (delegated to unified `perf_guard_tradeoff` policy).
 (def- release-path-p ((p str)) -> bool (pgt/release-path-p p))
 ;; Canonical template Git hooks (delegated to unified `perf_guard_tradeoff` policy).
 (def- template-hook-p ((p str)) -> bool (pgt/template-hook-p p))
 ;; True for Markdown paths. Their bytes are judged directly, because attributes and file size can hide binary data from Git.
-(def- md-path-p ((p str)) -> bool (s/ends-with (ascii-lower p) ".md"))
+(def- md-path-p ((p str)) -> bool (s/ends-with (string-downcase p) ".md"))
 ;; True when path p is a tracked text source/doc/proof file that must never carry a binary diff (`-\t-`).
-(def- text-source-p ((p str)) -> bool (or (release-path-p p) (template-hook-p p) (ends-with-any-p (ascii-lower p) (list ".aln" ".als" ".md" ".lean"))))
+(def- text-source-p ((p str)) -> bool (or (release-path-p p) (template-hook-p p) (pgt/ends-any-p (string-downcase p) (list ".aln" ".als" ".md" ".lean"))))
 ;; True when lowercased path lo has a compiled/VM rival benchmark language extension (excludes .py/.sh/.cu/.cuh).
-(def- rival-compiled-lang-p ((lo str)) -> bool (ends-with-any-p lo (list ".c" ".h" ".hpp" ".cpp" ".cc" ".rs" ".go" ".js" ".mjs" ".cjs" ".ts"
+(def- rival-compiled-lang-p ((lo str)) -> bool (pgt/ends-any-p lo (list ".c" ".h" ".hpp" ".cpp" ".cc" ".rs" ".go" ".js" ".mjs" ".cjs" ".ts"
           ".java" ".swift" ".kt" ".erl" ".lua" ".rb")))
 ;; True when bench/ path p is a genuine rival-language benchmark baseline per AGENTS.md: - Rejects bench/perf_guard/, bench/verify/, bench/playground/, ALL .sh/.cu/.cuh, and ALL report/helper/check/ tool/harness/runner/run_/wasm scripts (e.g., bench/playground/run_bench.mjs, bench/audio_rt/bench_wasm.mjs, bench/awfy/report.go, bench/awfy/report.py) - Allows rival-language implementations (C/C++/Rust/Go/Node/Java/Swift/Kotlin/etc., incl. tls_baseline_openssl.c, sat/cdcl.{c,go,rs}, ml/llamacpp_greedy.c, new rival suites) - Allows genuine Python rival baselines (mini_alien.py, /py/|/python/|/rivals/, baseline/reference/oracle/_ref/ _rival/_py./bench_/_bench./bench.py/arm.py/scene.py/workload.py/cdcl.py/dlx.py/quant.py), rejecting .py tooling.
 (def- bench-rival-baseline-p ((p str) (lo str)) -> bool (if (or (not (s/starts-with p "bench/"))
-          (starts-with-any-p p (list "bench/perf_guard/" "bench/verify/" "bench/playground/")) (ends-with-any-p lo (list ".sh" ".cu" ".cuh"))) nil
-    (let ((base (ascii-lower (path-base p)))) (cond ((contains-any-p base (list "report" "helper" "check" "audit" "hygiene" "tool" "script"
+          (pgt/starts-any-p p (list "bench/perf_guard/" "bench/verify/" "bench/playground/")) (pgt/ends-any-p lo (list ".sh" ".cu" ".cuh"))) nil
+    (let ((base (string-downcase (pgt/path-base-tf p)))) (cond ((pgt/contains-any-p base (list "report" "helper" "check" "audit" "hygiene" "tool" "script"
                  "plot" "chart" "summary" "gen_" "emit" "runner" "harness" "wasm" "run_")) nil)
-        ((rival-compiled-lang-p lo) t) ((s/ends-with lo ".py") (or (equal lo "bench/mini_alien.py") (contains-any-p lo (list "/py/" "/python/" "/rivals/"))
-             (contains-any-p base (list "baseline" "reference" "oracle" "_ref" "_rival" "_py." "bench_" "_bench."))
+        ((rival-compiled-lang-p lo) t) ((s/ends-with lo ".py") (or (equal lo "bench/mini_alien.py") (pgt/contains-any-p lo (list "/py/" "/python/" "/rivals/"))
+             (pgt/contains-any-p base (list "baseline" "reference" "oracle" "_ref" "_rival" "_py." "bench_" "_bench."))
              (pairp (member base (list "bench.py" "arm.py" "scene.py" "workload.py" "cdcl.py" "dlx.py" "quant.py"))))) (t nil)))))
 ;; True when non-.aln path p falls inside the strictly narrow exemptions per AGENTS.md:
 ;; 1. Genuine rival-language benchmark baselines under bench/* (rejects report/helper/tool/run_/wasm/shell scripts)
@@ -208,7 +190,7 @@
 ;; 4. Exact fixed bootstrap/setup scripts, including pre-toolchain installers and the npm bin adapter only.
 ;; All ext/*, examples/*, lib/, tools/, src/, and remaining tests/* non-.aln files (including tests/ml/*_ref.py) are frozen.
 (def- exempt-non-aln-p ((p str)) -> bool
-  (let ((lo (ascii-lower p)))
+  (let ((lo (string-downcase p)))
     (or (bench-rival-baseline-p p lo)
         (s/starts-with p "docs/rendered/")
         (s/starts-with p ".githooks/") (template-hook-p p)
@@ -260,7 +242,7 @@
   (cond ((fx>= i n) nil)
     ((and (fx= (at lo i) 60) (html-tag-at-p lo i n "<table")) t)
     (t (html-table-raw-loop lo (fx+ i 1) n))))
-(def- md-table-line-p ((ln str) (is-readme bool)) -> bool (let* ((t0 (s/trim ln)) (lo (ascii-lower t0)))
+(def- md-table-line-p ((ln str) (is-readme bool)) -> bool (let* ((t0 (s/trim ln)) (lo (string-downcase t0)))
     (or (and (not is-readme) (html-table-raw-loop lo 0 (len lo))) (md-table-sep-loop t0 0 (len t0) 0 0))))
 ;; True when byte `b` is an ASCII letter ('a'..'z' or 'A'..'Z').
 (def- ascii-alpha-p ((b i64)) -> bool (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))
@@ -324,7 +306,7 @@
 (def- check-readme-tables-loop ((ls (list str)) (in-icon bool) (seen-blk bool) (tbl-depth i64) (tbl-cnt i64) (in-tr bool) (td-cnt i64) (tag-state i64)
                                 (line-no i64) (errs (list str))) -> (list str) (if (null ls) (if in-icon
       (cons "unclosed <!-- README-ICON-TABLE:START --> block (missing exact END marker) in README.md" errs) errs)
-    (let* ((t0 (s/trim (car ls))) (lo (ascii-lower t0)) (is-start (equal t0 "<!-- README-ICON-TABLE:START -->"))
+    (let* ((t0 (s/trim (car ls))) (lo (string-downcase t0)) (is-start (equal t0 "<!-- README-ICON-TABLE:START -->"))
            (is-end (equal t0 "<!-- README-ICON-TABLE:END -->")) (is-lookalike (and (not is-start) (not is-end) (s/contains lo "readme-icon-table")))
            (e0 (cond (is-lookalike (cons (cat "malformed lookalike README-ICON-TABLE marker at README.md:" (str line-no)) errs)) ((and is-start in-icon)
                   (cons (cat "nested <!-- README-ICON-TABLE:START --> in README.md:" (str line-no)) errs)) ((and is-start seen-blk)
@@ -344,7 +326,7 @@
 ;; Entry wrapper for README.md contextual table validation.
 (def- check-readme-tables ((ls (list str)) (errs (list str))) -> (list str) (check-readme-tables-loop ls nil nil 0 0 nil 0 0 1 errs))
 ;; Splits comma/newline-separated non-empty lowercase tokens from an optional env var string.
-(def- parse-extra-tokens-loop ((xs (list str)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (let ((t0 (ascii-lower (s/trim (car xs)))))
+(def- parse-extra-tokens-loop ((xs (list str)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (let ((t0 (string-downcase (s/trim (car xs)))))
       (parse-extra-tokens-loop (cdr xs) (if (fx> (len t0) 0) (cons t0 acc) acc)))))
 ;; Parses a comma/newline-separated env var into lowercased trimmed non-empty tokens.
 (def- parse-env-list ((raw str)) -> (list str)
@@ -396,8 +378,8 @@
     (t (or (fx= fb 45) (fx= fb 64) (fx= fb 43)))))
 ;; True when index p in s begins a standalone filesystem path token (never mid-path like /v1/users/ or https://x/home/, while catching punctuation boundaries, file://[localhost]/, and flag-glued -I/path).
 (def- standalone-path-start-p ((s str) (p i64)) -> bool (cond ((fx<= p 0) t)
-    ((and (fx>= p 7) (equal (ascii-lower (sub s (fx- p 7) p)) "file://")) t)
-    ((and (fx>= p 16) (equal (ascii-lower (sub s (fx- p 16) p)) "file://localhost")) t)
+    ((and (fx>= p 7) (equal (string-downcase (sub s (fx- p 7) p)) "file://")) t)
+    ((and (fx>= p 16) (equal (string-downcase (sub s (fx- p 16) p)) "file://localhost")) t)
     ((not (path-cont-char-p (at s (fx- p 1)))) t) (t (flag-path-prefix-p s (fx- p 1) 0))))
 ;; Scans identifier bytes starting at i; returns the end of a real username that a '/' follows (or anything, when `open`), else -1.
 (def- scan-user-seg ((s str) (i i64) (n i64) (cnt i64) (open bool)) -> i64 (cond ((and (fx< i n) (user-char-p (at s i))) (scan-user-seg s (fx+ i 1) n (fx+ cnt 1) open))
@@ -418,12 +400,12 @@
     (let ((p (string-find s pfx i))) (if (fx< p 0) nil (let ((abs-u (fx+ p plen)))
           (if (or (not (standalone-path-start-p s p)) (and (fx> (len raw) 0) (or (users-route-p s raw p abs-u) (url-route-p s p)))) (has-home-leak-loop s pfx plen abs-u n raw)
             (let ((sl (scan-user-seg s abs-u n 0 (fx> (len raw) 0)))) (if (fx< sl 0) (has-home-leak-loop s pfx plen abs-u n raw)
-                (let ((u (ascii-lower (sub s abs-u (if (fx> (len raw) 0) (skip-trail-dom-dot s abs-u sl) sl))))) (if (placeholder-user-p u)
+                (let ((u (string-downcase (sub s abs-u (if (fx> (len raw) 0) (skip-trail-dom-dot s abs-u sl) sl))))) (if (placeholder-user-p u)
                     (has-home-leak-loop s pfx plen (fx+ sl 1) n raw) t))))))))))
 ;; True when repo path cur-path is an explicitly approved synthetic leak-detector test fixture path where the `alien-ip-allow` inline marker may waive synthetic `/home/<user>/` test strings (never internal domains).
 (def- approved-home-fixture-path-p ((cur-path str)) -> bool (pairp (member cur-path (list "tests/regress/neon_r13_scripts_test.aln" "tools/scripts/check_pre_push.aln"))))
 ;; Returns a leak description if added line ln contains a generic internal domain, ALIEN_EXTRA_IP_TOKENS entry, or standalone local workstation path (`/home/<user>/`, case-sensitive `/Users/<user>/`, `/data/repos/<repo>/`, or `/data/users/<user>/`).
-(def- ip-hit-reason ((cur-path str) (ln str) (pats (list str))) -> str (let* ((lo (ascii-lower ln)) (m (match-any-sub lo pats))
+(def- ip-hit-reason ((cur-path str) (ln str) (pats (list str))) -> str (let* ((lo (string-downcase ln)) (m (match-any-sub lo pats))
          (allow-home (and (approved-home-fixture-path-p cur-path) (s/contains lo "alien-ip-allow")))) (cond ((fx> (len m) 0) m) (allow-home "")
       ((has-home-leak-loop lo (cat "/" "home/") 6 0 (len lo) "") (cat "/" "home/<user>/"))
       ((has-home-leak-loop ln (cat "/" "Users/") 7 0 (len ln) "") (cat "/" "Users/<user>/"))
@@ -439,7 +421,7 @@
                  (let* ((u (slashes-end s b n)) (e (scan-user-seg s u n 0 t))) (and (fx> u b) (fx>= e 0) (not (placeholder-user-p (sub s u (skip-trail-dom-dot s u e))))))))
           (win-home-p s (fx+ c 1) n)))))
 ;; True when commit message m holds a pattern of `pats` or a home path. No waiver applies here, and `lo` is the lowercase copy of m.
-(def- message-leak-p ((m str) (pats (list str))) -> bool (let* ((lo (ascii-lower m)) (n (len m)) (hit (lambda ((d str)) -> bool (has-home-leak-loop lo (cat "/" d) (fx+ (len d) 1) 0 n m))))
+(def- message-leak-p ((m str) (pats (list str))) -> bool (let* ((lo (string-downcase m)) (n (len m)) (hit (lambda ((d str)) -> bool (has-home-leak-loop lo (cat "/" d) (fx+ (len d) 1) 0 n m))))
     (or (fx> (len (match-any-sub lo pats)) 0) (hit "home/") (hit "users/") (hit "data/repos/") (hit (cat "data/" "users/")) (win-home-p lo 0 n))))
 ;; True when byte b is an RFC 5322 dot-atom `atext` character (lowercased: [a-z0-9!#$%&'*+/=?^_`{|}~-]).
 (def- email-atext-p ((b i64)) -> bool
@@ -482,7 +464,7 @@
 (def- email-hit-reason ((em str) (pats (list str)) (em-cfg (vec any))) -> str
   (if (fx= (len em) 0)
     "empty email"
-    (let* ((lo (ascii-lower em)) (dom (email-domain-only lo)))
+    (let* ((lo (string-downcase em)) (dom (email-domain-only lo)))
       (cond
         ((fx= (len dom) 0) "malformed email")
         ((fx> (len (match-any-sub lo pats)) 0) "forbidden OSS leak pattern")
@@ -528,7 +510,7 @@
 (def- file-loc-cap ((p str) (layout sym)) -> i64 (cond
     ((equal p "packaging/npm/cli/bin/alien.js") 64)
     ((or (equal p "install.sh") (equal p "install.ps1") (template-hook-p p)) 200)
-    ((or (not (ends-with-any-p (ascii-lower p) (list ".aln" ".als"))) (generated-aln-p p layout)) 0)
+    ((or (not (pgt/ends-any-p (string-downcase p) (list ".aln" ".als"))) (generated-aln-p p layout)) 0)
     ((s/starts-with p "src/") 3000) ((s/starts-with p "tools/") 3000) ((s/starts-with p "lib/") 2000) (t 0)))
 ;; Compatibility wrapper delegating to unified `pgt/check-review-tier`.
 (def- check-review-trailer ((sha str) (trailer-raw str) (any-code bool) (need-3 bool)) -> str
@@ -679,7 +661,7 @@
           (scan-raw-freeze-loop (cdr raws) oid-sz xf new-xf ret-xf laundered bm1 del1 ad1 add1 e2))))))
 ;; True when path p is a `.c`/`.h` candidate under `tests/` (for C-ABI stub eligibility & blob preloading).
 (def- tests-cabi-ext-p ((p str)) -> bool
-  (and (s/starts-with p "tests/") (let ((lo (ascii-lower p))) (or (s/ends-with lo ".c") (s/ends-with lo ".h")))))
+  (and (s/starts-with p "tests/") (let ((lo (string-downcase p))) (or (s/ends-with lo ".c") (s/ends-with lo ".h")))))
 ;; True when blob b begins with a `#!` shebang prefix.
 (def- blob-has-shebang-p ((b str)) -> bool
   (and (fx>= (len b) 2) (fx= (at b 0) 35) (fx= (at b 1) 33)))
@@ -767,9 +749,9 @@
 (def- scan-unified-diff ((ls (list str)) (cur-path str) (is-md bool) (is-aln bool) (is-readme bool)
                          (in-hunk bool) (ip-only bool) (pats (list str)) (errs (list str))) -> (list str)
   (if (null ls) errs (let ((ln (car ls))) (cond ((s/starts-with ln "diff --git ") (scan-unified-diff (cdr ls) "" nil nil nil nil ip-only pats errs))
-        ((and (not in-hunk) (s/starts-with ln "+++ ")) (let* ((p (parse-plus-header-path ln)) (lo (if ip-only "" (ascii-lower p))))
+        ((and (not in-hunk) (s/starts-with ln "+++ ")) (let* ((p (parse-plus-header-path ln)) (lo (if ip-only "" (string-downcase p))))
            (scan-unified-diff (cdr ls) p (and (not ip-only) (s/ends-with lo ".md"))
-             (and (not ip-only) (ends-with-any-p lo (list ".aln" ".als"))) (and (not ip-only) (equal p "README.md")) nil ip-only pats errs)))
+             (and (not ip-only) (pgt/ends-any-p lo (list ".aln" ".als"))) (and (not ip-only) (equal p "README.md")) nil ip-only pats errs)))
         ((s/starts-with ln "@@ ") (scan-unified-diff (cdr ls) cur-path is-md is-aln is-readme t ip-only pats errs))
         ((and in-hunk (fx> (len ln) 0) (fx= (at ln 0) 43)) (let* ((body (sub ln 1 (len ln))) (ip (ip-hit-reason cur-path body pats))
                 (e1 (if (fx> (len ip) 0) (cons (cat "STRICT_IP_HITS violation (" ip ") in " cur-path) errs) errs))
@@ -786,7 +768,7 @@
          (t (parse-name-status-z rest (cons path live) (if (s/starts-with st "A") (cons path added) added) del (cons path all))))))))
 ;; Filters paths to non-generated .aln/.als files eligible for alien-fmt --check under active template layout.
 (def- filter-fmt-aln ((paths (list str)) (layout sym) (acc (list str))) -> (list str) (if (null paths) (reverse acc) (let ((p (car paths))) (filter-fmt-aln (cdr paths) layout
-        (if (and (ends-with-any-p (ascii-lower p) (list ".aln" ".als")) (not (generated-aln-p p layout))) (cons p acc) acc)))))
+        (if (and (pgt/ends-any-p (string-downcase p) (list ".aln" ".als")) (not (generated-aln-p p layout))) (cons p acc) acc)))))
 ;; True when byte b is a valid UTF-8 continuation byte (0x80..0xBF).
 (def- utf8-cont-p ((b i64)) -> bool (and (fx>= b 128) (fx<= b 191)))
 ;; Strict O(N) RFC 3629 UTF-8 + printable-text validator: rejects NUL bytes, non-printing ASCII control chars (other than \t, \n, \r), DEL (0x7F), lone continuations, overlongs, UTF-16 surrogates, >U+10FFFF, & truncated UTF-8.
@@ -802,9 +784,9 @@
 ;; True when blob s is strictly valid printable UTF-8 text (zero NULs, zero control/DEL bytes, zero invalid UTF-8).
 (def- valid-utf8-text-p ((s str)) -> bool (valid-utf8-text-loop s 0 (len s)))
 ;; True when path p can affect any Lean extraction-drift check or manifest audit.
-(def- lean-extract-trigger-p ((p0 str)) -> bool (let* ((p (if (s/ends-with p0 ".als") (cat (sub p0 0 (fx- (len p0) 4)) ".aln") p0)) (lo (ascii-lower p)))
+(def- lean-extract-trigger-p ((p0 str)) -> bool (let* ((p (if (s/ends-with p0 ".als") (cat (sub p0 0 (fx- (len p0) 4)) ".aln") p0)) (lo (string-downcase p)))
     (or (s/ends-with lo ".lean") (and (s/contains lo "check") (s/ends-with lo "extraction.aln"))
-        (starts-with-any-p p (list "lib/" "bench/verify/" "bench/u64/" "bench/alien_os/" "tools/lean/" "tools/t9c/"
+        (pgt/starts-any-p p (list "lib/" "bench/verify/" "bench/u64/" "bench/alien_os/" "tools/lean/" "tools/t9c/"
                                    "examples/alien_browser/" "examples/wasm_embedded/" "examples/alien_os/" "examples/alienpic/mvc/" "tests/web/"))
         (pairp (member p (list "tools/xa_lean.aln" "tools/verify/xa_verify_t21.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
                              "tools/scripts/gen-w7-vectors.aln" "tools/scripts/gen-w8-vectors.aln" "tools/os_lean_extract.aln"
@@ -849,7 +831,7 @@
            (ok-hdr (and (fx>= ml 15) (fx= (at meta 0) 58))) (old-m (if ok-hdr (sub meta 1 7) ""))
            (new-m (if ok-hdr (sub meta 8 14) "")) (is-del (equal new-m "000000"))
            (mode-ok (and ok-hdr (regular-data-mode-p old-m new-m))) (is-bd (bench-data-doc-p p))
-           (is-ev (and (s/starts-with (ascii-lower p) "bench/verify/") (or (equal old-m "100755") (equal new-m "100755"))))
+           (is-ev (and (s/starts-with (string-downcase p) "bench/verify/") (or (equal old-m "100755") (equal new-m "100755"))))
            (p-tier (let ((bt (pgt/listed-review-tier p listed mode-ok))) (cond (is-ev 3) ((and is-bd (not mode-ok) (fx< bt 2)) 2) (t bt))))
            (mt1 (if (fx> p-tier max-t) p-tier max-t)) (tr1 (if (fx> p-tier max-t) p trig))
            (sp3 (if ok-hdr (bytes-find-byte-in meta 15 ml 32) -1))
@@ -922,7 +904,7 @@
     (let* ((p (car paths)) (mode (if (has modes p) (get modes p) ""))
            (is-reg (reg-mode-p mode))
            (need (and is-reg (has shas p)
-                      (or (fx> (file-loc-cap p layout) 0) (and (ends-with-any-p (ascii-lower p) (list ".aln" ".als")) (not (generated-aln-p p layout)))
+                      (or (fx> (file-loc-cap p layout) 0) (and (pgt/ends-any-p (string-downcase p) (list ".aln" ".als")) (not (generated-aln-p p layout)))
                           (bench-data-doc-p p) (release-path-p p) (template-hook-p p) (md-path-p p) (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
       (collect-needed-blob-pairs (cdr paths) modes shas layout (if need (cons (cons p (get shas p)) acc) acc)))))
 ;; Reads ALL needed blobs in ONE SHA-verified `git cat-file --batch` call (safe for ALL Git-valid filenames!).
@@ -930,9 +912,9 @@
     (let* ((stdin-s (build-sha-batch-stdin pairs nil)) (r (sh/exec-cmd (list "git" "cat-file" "--batch") stdin-s)))
       (if (fx= (at r 0) 0) (parse-sha-batch-loop pairs (at r 1) 0 (len (at r 1)) (map)) (map)))))
 ;; True when path p must be a regular Git file (never a symlink `120000`): ANY path under ext/, examples/, tests/, lib/, tools/, src/, bench/verify/, bench/perf_guard/, plus .aln/.lean/.md/frozen non-.aln/bench data!
-(def- symlink-forbidden-p ((p str)) -> bool (let ((lo (ascii-lower p)))
-    (or (release-path-p lo) (starts-with-any-p lo (list "ext/" "examples/" "tests/" "lib/" "tools/" "src/" "bench/verify/" "bench/perf_guard/"))
-        (ends-with-any-p lo (list ".aln" ".als" ".lean" ".md"))
+(def- symlink-forbidden-p ((p str)) -> bool (let ((lo (string-downcase p)))
+    (or (release-path-p lo) (pgt/starts-any-p lo (list "ext/" "examples/" "tests/" "lib/" "tools/" "src/" "bench/verify/" "bench/perf_guard/"))
+        (pgt/ends-any-p lo (list ".aln" ".als" ".lean" ".md"))
         (frozen-convertible-non-aln-p p) (bench-data-doc-p p))))
 ;; Checks committed/staged live paths using preloaded `modes` and `blobs` maps (fails closed on missing mode!): binary blobs, symlinks on tracked source/doc/perf_guard paths (incl. budgets.json!), LOC caps, & README layout.
 (def- check-blob-paths-loop ((head-sha str) (paths (list str)) (modes any) (blobs any) (layout sym) (errs (list str))) -> (list str)
@@ -1041,10 +1023,10 @@
 ;; Parses `Key: Value` trailer lines (separated by RS 0x1e) into lowercase-keyed `(map str (list str))` in O(n).
 (def- parse-kv-trailers-loop ((recs (list str)) (acc (map str (list str)))) -> (map str (list str))
   (if (null recs) (rev-tmap-vals acc) (let* ((ln (s/trim (car recs))) (cp (string-find ln ":" 0))) (if (fx<= cp 0) (parse-kv-trailers-loop (cdr recs) acc)
-        (let* ((k (ascii-lower (s/trim (sub ln 0 cp)))) (v (s/trim (sub ln (fx+ cp 1) (len ln)))) (prev (if (has acc k) (get acc k) nil)))
+        (let* ((k (string-downcase (s/trim (sub ln 0 cp)))) (v (s/trim (sub ln (fx+ cp 1) (len ln)))) (prev (if (has acc k) (get acc k) nil)))
           (parse-kv-trailers-loop (cdr recs) (put acc k (cons v prev))))))))
 ;; Splits whitespace-separated parent commit SHAs from `git show -s --format=%P`.
-(def- split-parent-shas ((t0 str)) -> (list str) (let ((ts (s/trim t0))) (if (fx= (len ts) 0) nil (split-byte-loop ts 32 0 (len ts) nil))))
+(def- split-parent-shas ((t0 str)) -> (list str) (let ((ts (s/trim t0))) (if (fx= (len ts) 0) nil (pgt/split-byte-tf ts 32 0 (len ts) nil))))
 ;; Checks whether path `p` exists in git tree `rev`; returns `"present"`, `"absent"`, or `"error"` (distinguishing verified absence from git read errors!).
 (def- git-tree-path-state ((rev str) (p str)) -> str (!io !fs-ro !exec !try) (let ((r (sh/exec-cmd (list "git" "ls-tree" "--" rev p) "")))
     (cond ((not (fx= (at r 0) 0)) "error") ((fx> (len (s/trim (at r 1))) 0) "present") (t "absent"))))
@@ -1577,7 +1559,7 @@
 ;; The only reader of commit trailers: #(ok map) of commit -> its `Key: value` lines, empty values included. It reads the raw messages as UTF-8 and lets Git parse them outside the repository without any configuration, so local settings can neither add, rename nor hide a trailer. With a nonempty `key`, only commits whose message contains it are parsed.
 (def- parse-messages ((recs (list str)) (key str) (m (map str (list str)))) -> (vec any) (!fs-ro !exec)
   (if (null recs) (vec t m) (let* ((r (car recs)) (nl (bytes-find-byte-in r 0 (len r) 10)) (msg (if (fx< nl 0) "" (sub r (fx+ nl 1) (len r)))))
-      (if (not (s/contains (ascii-lower msg) key)) (parse-messages (cdr recs) key m)
+      (if (not (s/contains (string-downcase msg) key)) (parse-messages (cdr recs) key m)
         (let ((p (sh/exec-in-dir "/" (list (cons "GIT_DIR" nil) (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_GLOBAL" "/dev/null"))
                    (list "git" "-c" "core.commentChar=#" "-c" "trailer.separators=:" "interpret-trailers" "--parse" "--no-divider") msg)))
           (if (fx= (at p 0) 0)
@@ -1630,7 +1612,7 @@
                    (e2a (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b))
                    (has-3llm (and (at rev-ev 0) (fx>= (pgt/family-mask-count (at rev-ev 3)) 3)))
                    (has-rev (and (at rev-ev 0) (fx> (at rev-ev 2) 0)))
-                   (cm (parse-commit-meta-lines (split-byte-loop (at r2b 1) 10 0 (len (at r2b 1)) nil)))
+                   (cm (parse-commit-meta-lines (pgt/split-byte-tf (at r2b 1) 10 0 (len (at r2b 1)) nil)))
                    (parents (at cm 0)) (tree-s (at cm 1)) (ae-s (at cm 2)) (ce-s (at cm 3))
                    (e2 (check-commit-emails (cat "commit " sha) ae-s ce-s pats em-cfg e2a))
                    (tmap (parse-kv-trailers-loop tls (make-map)))
@@ -1834,7 +1816,7 @@
                             (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt))) (_rm (sh/rm-rf td))) e1))))))))))))
 ;; True iff any path in `paths` has a case-insensitive `.lean` suffix.
 (def- any-lean-path-p ((paths (list str))) -> bool
-  (cond ((null paths) nil) ((s/ends-with (ascii-lower (car paths)) ".lean") t) (t (any-lean-path-p (cdr paths)))))
+  (cond ((null paths) nil) ((s/ends-with (string-downcase (car paths)) ".lean") t) (t (any-lean-path-p (cdr paths)))))
 ;; Extracts strictly `lib` and `bench/verify` from pinned `trusted-sha` for provenance ratchet execution.
 (def- extract-trusted-provenance ((env-pfx (list str)) (trusted-sha str) (dst str)) -> bool (!io !fs-ro !fs !exec !try)
   (let* ((_mk (sh/mkdir-p dst)) (tar-file (cat dst "/prov.tar"))
@@ -2827,10 +2809,10 @@
          (em-open (build-email-guard-cfg "" "")) (em-blk (build-email-guard-cfg "@blocked.example., .sub.org" ""))
          (em-all (build-email-guard-cfg "@blocked.example., .sub.org" "@noreply.example, dev@open.example"))
          (em-bad-al (build-email-guard-cfg "" "@., @@open.example, @open.example."))
-         (cm-root (parse-commit-meta-lines (split-byte-loop "\ntree1\ndev@open.example\n123+alice@noreply.example\n" 10 0 49 nil)))
+         (cm-root (parse-commit-meta-lines (pgt/split-byte-tf "\ntree1\ndev@open.example\n123+alice@noreply.example\n" 10 0 49 nil)))
          (cm-cr-raw (cat "p1\ntree4\ndev@open.example" (s/hex-to-bytes "0d") "\ndev@open.example\n"))
-         (cm-cr (parse-commit-meta-lines (split-byte-loop cm-cr-raw 10 0 (len cm-cr-raw) nil)))
-         (cm-tr (parse-commit-meta-lines (split-byte-loop "p1 p2\ntree2\ndev@open.example\n\nReviewed-By: neon (0C/0H/0M)\nTradeoff: ok" 10 0 71 nil)))
+         (cm-cr (parse-commit-meta-lines (pgt/split-byte-tf cm-cr-raw 10 0 (len cm-cr-raw) nil)))
+         (cm-tr (parse-commit-meta-lines (pgt/split-byte-tf "p1 p2\ntree2\ndev@open.example\n\nReviewed-By: neon (0C/0H/0M)\nTradeoff: ok" 10 0 71 nil)))
          (cm-trunc (parse-commit-meta-lines (list "p1" "tree3" "dev@open.example")))
          (em-err1 (check-commit-emails "c" "1+dev@users.noreply.github.com" "bad@blocked.example" pats em-blk nil))
          (f4b (st-chk (and (fx> (len (email-hit-reason "alice@eng.internal" pats em-open)) 0)

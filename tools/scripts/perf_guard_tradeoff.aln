@@ -18,7 +18,7 @@
           move-bag-key
           release-path-p template-hook-p bench-data-doc-p review-tier-for-path classify-review-paths
           tier1-list-path parse-tier1-list listed-review-tier tier1-self-test
-          parse-perf-policy-changes parse-maint-approvals parse-budget-reconciles)
+          parse-perf-policy-changes parse-maint-approvals parse-budget-reconciles path-base-tf starts-any-p contains-any-p ends-any-p split-byte-tf)
   (import str :as s)
   (import sjson :as js)
   ;; Pure IEEE-754 log/exp/formatting/parsing primitives (tail-recursive, O(1) stack)
@@ -399,7 +399,7 @@
          (val-str-match-p (at de 2) (at spec 1)) (val-str-match-p (at de 3) (at spec 2))))
   ;; Exhaustive metric-ID Rule 1..6 Semantic Classifier
   ;; True when string s ends with any suffix in sfxs.
-  (def- ends-any-p ((t0 str) (sfxs (list str))) -> bool (cond ((null sfxs) nil) ((s/ends-with t0 (car sfxs)) t) (t (ends-any-p t0 (cdr sfxs)))))
+  (def ends-any-p ((t0 str) (sfxs (list str))) -> bool (cond ((null sfxs) nil) ((s/ends-with t0 (car sfxs)) t) (t (ends-any-p t0 (cdr sfxs)))))
   ;; Extracts the middle component `<w>` from `<pfx>.<w>.<sfx>` (returns "" if malformed).
   (def- metric-mid ((m str) (pfx str)) -> str (let* ((pl (len pfx)) (n (len m)) (ldot (s/last-index-of m ".")))
       (if (or (not (s/starts-with m pfx)) (fx<= ldot pl) (fx>= ldot n)) "" (sub m pl ldot))))
@@ -911,35 +911,23 @@
                  (cons "Tradeoff: Tier B obligation requires unanimous 3-LLM Reviewed-By: (0C/0H/0M)" e0) e0))
            (e2 (if (and req-b (not (rationale-matches-p rationales subj)))
                  (cons (cat "Tradeoff: Tier B obligation requires Tradeoff-Rationale: referencing subject=" subj) e1) e1))) (reverse e2)))
-  ;; Lowercases ASCII uppercase bytes in `s0` in O(N).
-  (def- ascii-lower-tf ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((b (at s0 i)))
-        (ascii-lower-tf s0 (fx+ i 1) n
-          (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-  ;; Returns an ASCII-lowercased copy of string `s0` in O(N).
-  (def- lower-ascii ((s0 str)) -> str (ascii-lower-tf s0 0 (len s0) (strbuf-new (len s0))))
   ;; True when string `p` starts with any prefix in `pfxs`.
-  (def- starts-any-p ((p str) (pfxs (list str))) -> bool
+  (def starts-any-p ((p str) (pfxs (list str))) -> bool
     (cond ((null pfxs) nil) ((s/starts-with p (car pfxs)) t) (t (starts-any-p p (cdr pfxs)))))
   ;; True when string `p` contains any substring in `subs`.
-  (def- contains-any-p ((p str) (subs (list str))) -> bool
+  (def contains-any-p ((p str) (subs (list str))) -> bool
     (cond ((null subs) nil) ((s/contains p (car subs)) t) (t (contains-any-p p (cdr subs)))))
   ;; Splits raw byte string `s0` on single delimiter byte `sep` in O(N).
-  (def- split-byte-tf ((s0 str) (sep i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (def split-byte-tf ((s0 str) (sep i64) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= i n)
       (reverse acc)
       (let ((z (bytes-find-byte-in s0 i n sep)))
         (if (fx< z 0)
           (reverse (cons (sub s0 i n) acc))
           (split-byte-tf s0 sep (fx+ z 1) n (cons (sub s0 i z) acc))))))
-  ;; Returns last index of '/' in `p[0..i]`, or -1 when absent.
-  (def- cut-slash ((p str) (i i64)) -> i64
-    (cond ((fx< i 0) -1) ((fx= (at p i) 47) i) (t (cut-slash p (fx- i 1)))))
   ;; Returns the basename component of slash-separated repo path `p`.
-  (def- path-base-tf ((p str)) -> str
-    (let ((i (cut-slash p (fx- (len p) 1)))) (if (fx< i 0) p (sub p (fx+ i 1) (len p)))))
+  (def path-base-tf ((p str)) -> str
+    (let ((i (s/last-index-of p "/"))) (if (fx< i 0) p (sub p (fx+ i 1) (len p)))))
   ;; True when `e[i..n)` consists strictly of `[a-z0-9_]`.
   (def- topic-word-p ((e str) (i i64) (n i64)) -> bool
     (or (fx>= i n)
@@ -953,8 +941,8 @@
            (fx>= (at e 0) 97) (fx<= (at e 0) 122) (topic-word-p e 0 n))))
   ;; Strips a `<topic>_mods` segment immediately preceding basename: `lib/a/t_mods/b.aln -> lib/a/b.aln`.
   (def- flatten-topic-path ((p str)) -> str
-    (let* ((i (cut-slash p (fx- (len p) 1)))
-           (j (if (fx< i 0) -1 (cut-slash p (fx- i 1)))))
+    (let* ((i (s/last-index-of p "/"))
+           (j (if (fx< i 0) -1 (s/last-index-of (sub p 0 i) "/"))))
       (if (and (fx>= i 0) (topic-dir-p (sub p (fx+ j 1) i)))
         (cat (sub p 0 (fx+ j 1)) (sub p (fx+ i 1) (len p)))
         p)))
@@ -1053,17 +1041,17 @@
   ;; and fail-closed Tiered 3 / 2 / 1 path classifier (single source of truth)
   ;; Distribution entrypoints and packaging metadata stay Tier 3, text-only, and symlink-free.
   (def release-path-p ((p str)) -> bool
-    (let ((lo (lower-ascii p)))
+    (let ((lo (string-downcase p)))
       (or (equal lo "install.sh") (equal lo "install.ps1") (s/starts-with lo "packaging/"))))
   ;; Canonical template Git hooks under `tools/repo-template/.githooks/`.
   (def template-hook-p ((p str)) -> bool
-    (let ((lo (lower-ascii p)))
+    (let ((lo (string-downcase p)))
       (or (equal lo "tools/repo-template/.githooks/pre-commit")
           (equal lo "tools/repo-template/.githooks/pre-push"))))
   ;; True when `p` is a generated benchmark result/summary/chart/README output under `bench/`
   ;; (outside `bench/perf_guard/` and `bench/verify/`), excluding fixtures/goldens/oracles/pins/configs/specs/schemas and audited ML scorecards.
   (def bench-data-doc-p ((p str)) -> bool
-    (let* ((lo (lower-ascii p)) (base (path-base-tf lo)))
+    (let* ((lo (string-downcase p)) (base (path-base-tf lo)))
       (and (s/starts-with lo "bench/") (not (s/starts-with lo "bench/perf_guard/"))
            (not (s/starts-with lo "bench/verify/")) (not (s/contains lo "fixture"))
            (not (s/contains lo "golden")) (not (s/contains lo "oracle"))
@@ -1188,7 +1176,7 @@
         (and (s/starts-with lo "ext/") (contains-any-p lo (list "crypt" "security")))))
   ;; True when repo path `p` requires Tier 3 review (3 distinct designated panel families).
   (def- tier3-path-at-p ((p str)) -> bool
-    (let ((lo (lower-ascii p)))
+    (let ((lo (string-downcase p)))
       (or (release-path-p lo) (template-hook-p lo) (tier3-security-lib-p p lo) (tier3-verify-tooling-p lo)
           (tier3-test-ext-p lo)
           (starts-any-p lo
@@ -1214,7 +1202,7 @@
                   "tools/scripts/sync-doc-links.aln"))))))
   ;; Classifies a single unflattened path into Tier 3, 2, 1, or 0 (fail-closed default: Tier 2).
   (def- review-tier-at ((p str)) -> i64
-    (let ((lo (lower-ascii p)))
+    (let ((lo (string-downcase p)))
       (cond
         ((fx= (len lo) 0) 2)
         ((tier3-path-at-p p) 3)
@@ -1333,7 +1321,7 @@
   (def designated-panel-bit ((r str)) -> i64
     (if (equal r "muse")
       8
-      (let ((tk (lower-ascii r)))
+      (let ((tk (string-downcase r)))
         (cond
           ((member tk (list "gemini-4-neon" "neon" "gemini-4-carbon" "gemini-helium")) 1)
           ((member tk (list "claude-opus-5-6" "opus" "claude-opus-5-5")) 2)
@@ -1345,7 +1333,7 @@
     (let ((pb (designated-panel-bit tok)))
       (if (fx> pb 0)
         (vec pb pb)
-        (let ((tk (lower-ascii tok)))
+        (let ((tk (string-downcase tok)))
           (cond
             ((member tk (list "gemini-4-argon" "gemini-3.8-flash")) (vec 1 0))
             ((member tk (list "claude-opus-5" "claude-opus-4-8" "claude-opus-4-7"
@@ -1363,7 +1351,7 @@
     (let ((tr (s/trim r)))
       (if (equal tr "muse")
         "muse"
-        (let ((tk (lower-ascii tr)))
+        (let ((tk (string-downcase tr)))
           (cond
             ((equal tk "muse") "")
             ((equal tk "neon") "gemini-4-neon")
@@ -1396,9 +1384,9 @@
     (if (null ls)
       ""
       (let* ((ln (car ls)) (rest (cdr ls)) (co (bytes-find-byte-in ln 0 (len ln) 58)))
-        (if (and (fx>= co 0) (equal (lower-ascii (trim-sp-tab (sub ln 0 co))) "reviewed-by"))
+        (if (and (fx>= co 0) (equal (string-downcase (trim-sp-tab (sub ln 0 co))) "reviewed-by"))
           (cond
-            ((not (equal (lower-ascii (sub ln 0 co)) "reviewed-by"))
+            ((not (equal (string-downcase (sub ln 0 co)) "reviewed-by"))
              "Reviewed-By: whitespace before ':' forbidden in raw trailer line")
             ((has-ctl-ws-p ln 0 (len ln))
              "Reviewed-By: control whitespace forbidden in raw trailer line")
@@ -1427,7 +1415,7 @@
   ;; Locates the fallback key even if Git would normalize the spaces around it.
   (def- fallback-colon ((line str)) -> i64
     (let ((colon (bytes-find-byte-in line 0 (len line) 58)))
-      (if (and (fx>= colon 0) (equal (lower-ascii (trim-sp-tab (sub line 0 colon))) "provider-block-fallback"))
+      (if (and (fx>= colon 0) (equal (string-downcase (trim-sp-tab (sub line 0 colon))) "provider-block-fallback"))
         colon -1)))
   ;; Returns zero when absent, a family mask for one valid record, or -1 on any syntax error.
   (def- fallback-mask ((lines (list str)) (mask i64)) -> i64
@@ -1455,7 +1443,7 @@
   ;; Validates exact outcome token inside `(...)` without trimming: strictly `0C/0H/0M` or
   ;; `0C/0H/0M/<N>L` (case-insensitive) with bounded 61-bit non-negative integer `N`.
   (def- valid-pass-outcome-p ((inside str)) -> bool
-    (let ((lo (lower-ascii inside)))
+    (let ((lo (string-downcase inside)))
       (cond
         ((equal lo "0c/0h/0m") t)
         ((and (s/starts-with lo "0c/0h/0m/") (s/ends-with lo "l"))
@@ -1499,7 +1487,7 @@
       (t (let* ((t0 (s/trim rec)) (co (bytes-find-byte-in t0 0 (len t0) 58)))
            (cond
              ((fx= (len t0) 0) (vec nil ""))
-             ((and (fx>= co 0) (equal (lower-ascii (s/trim (sub t0 0 co))) "reviewed-by"))
+             ((and (fx>= co 0) (equal (string-downcase (s/trim (sub t0 0 co))) "reviewed-by"))
               (vec t (s/trim (sub t0 (fx+ co 1) (len t0)))))
              (t (vec t t0)))))))
   ;; Tail-recursively evaluates all `Reviewed-By:` trailer records, rejecting failing verdicts,
@@ -1521,7 +1509,7 @@
     (if (null lines)
       (reverse acc)
       (let* ((line (car lines))
-             (keep (if git (s/starts-with (lower-ascii line) "reviewed-by:") (fx< (fallback-colon line) 0))))
+             (keep (if git (s/starts-with (string-downcase line) "reviewed-by:") (fx< (fallback-colon line) 0))))
         (select-review-records (cdr lines) git (if keep (cons line acc) acc)))))
   ;; Evaluates actual review records independently of the optional fallback.
   (def eval-commit-reviews ((lines (list str))) -> (vec any)

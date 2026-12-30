@@ -1,5 +1,5 @@
 (module perf_guard.report
-  (export fmt-ratio-2 fmt-bp row-line format-o2-pareto-lines print-rows print-msgs count-verdict count-ratchetable unit-of jstr emit-str-vec
+  (export fmt-ratio-2 fmt-bp row-line format-o2-pareto-lines print-rows print-msgs count-verdict count-ratchetable unit-of emit-str-vec
           collect-provenance report-json-v2 write-error-report compare-reports-diff compare-reports
           build-workload-sha-index lookup-workload-sha row-workload-sha)
   (import sh :as sh)
@@ -27,11 +27,9 @@
       ((s/ends-with id ".cg_d1m") " D1m") ((s/ends-with id "_us") " us") ((or (s/ends-with id ".ps_per_call") (s/ends-with id "_ps")) " ps/call")
       ((or (s/ends-with id ".loc") (s/ends-with id "_loc")) " lines") ((s/ends-with id "_kb") " KiB") ((s/ends-with id ".dirty_pages") " pages")
       ((or (s/ends-with id ".gc_count") (s/ends-with id ".x100") (s/starts-with id "invariant.") (equal id "info.elf_missing_gnu_stack")) "") ((or (s/ends-with id "_shard_cost") (s/ends-with id "_mins")) " min") ((s/ends-with id "secs") " s") ((s/starts-with id "ci.workflow.") " jobs") (t " B")))
-  ;; Quotes and escapes a string as a JSON string literal.
-  (def jstr ((x str)) -> str (cat "\"" (js/json-escape x) "\""))
   ;; Emits a JSON string array on one line.
   (def emit-str-vec ((xs (list any)) (acc str)) -> str (if (null xs) (cat "[" acc "]")
-      (emit-str-vec (cdr xs) (cat acc (if (equal acc "") "" ", ") (jstr (str (car xs)))))))
+      (emit-str-vec (cdr xs) (cat acc (if (equal acc "") "" ", ") (pgv/jstr (str (car xs)))))))
   ;; Default classifier identifying real-world application and library rows when no callback is passed.
   (def- default-app-row-p ((id str)) -> bool (or (s/contains id ".app_") (s/contains id "browser_web") (s/contains id "alienpic")
         (s/contains id "media_os_a64") (s/contains id "codec_") (s/contains id "stage2") (s/starts-with id "size.compiler.")))
@@ -146,10 +144,10 @@
       (map "run_id" run-id "git_sha" gsha "git_dirty" dirty "compiler_sha256" csha "host_toolchain_sha" tcsha
            "tool_versions" tvers "host" host "flags" flags "expected_count" expected-n "measured_count" measured-n)))
   ;; Emits tool_versions object in fixed key order.
-  (def- emit-tool-versions ((tv any)) -> str (let ((m (if (mapp tv) tv (make-map)))) (cat "{\"cc\":" (jstr (js/jget-str m "cc" "unavailable"))
-           ",\"gzip\":" (jstr (js/jget-str m "gzip" "unavailable")) ",\"kernel\":" (jstr (js/jget-str m "kernel" "unavailable"))
-           ",\"ld\":" (jstr (js/jget-str m "ld" "unavailable")) ",\"microcode\":" (jstr (js/jget-str m "microcode" "unavailable"))
-           ",\"perf\":" (jstr (js/jget-str m "perf" "unavailable")) ",\"valgrind\":" (jstr (js/jget-str m "valgrind" "unavailable")) "}")))
+  (def- emit-tool-versions ((tv any)) -> str (let ((m (if (mapp tv) tv (make-map)))) (cat "{\"cc\":" (pgv/jstr (js/jget-str m "cc" "unavailable"))
+           ",\"gzip\":" (pgv/jstr (js/jget-str m "gzip" "unavailable")) ",\"kernel\":" (pgv/jstr (js/jget-str m "kernel" "unavailable"))
+           ",\"ld\":" (pgv/jstr (js/jget-str m "ld" "unavailable")) ",\"microcode\":" (pgv/jstr (js/jget-str m "microcode" "unavailable"))
+           ",\"perf\":" (pgv/jstr (js/jget-str m "perf" "unavailable")) ",\"valgrind\":" (pgv/jstr (js/jget-str m "valgrind" "unavailable")) "}")))
   ;; Combines sorted pinned workload paths in `ps` into a single 64-hex SHA-256 (returns the direct pin for 1 path, or SHA-256 of sorted `path=sha\n` lines for multi-input workloads; `""` if any path is unpinned in `wls`).
   (def- combine-wl-pins ((wls any) (ps (list str)) (acc (list str))) -> str
     (cond ((null ps) (let ((rs (reverse acc))) (cond ((null rs) "") ((null (cdr rs)) (let* ((s0 (car rs)) (eqp (string-find s0 "=" 0)))
@@ -197,19 +195,17 @@
              (a5 (if (fx> (len p-trim) 0) (put a4 "rss_lib_trim" p-trim) a4))
              (a6 (if (fx> (len p-jpeg) 0) (put a5 "rss_jpeg_12mp" p-jpeg) a5)))
         (if (fx> (len p-copy) 0) (put (put a6 "copy_concat" p-copy) "copy_slice" p-copy) a6))))
-  ;; Finds index of last `.` in string `s0` scanning backwards from `i`, or `-1`.
-  (def- rfind-dot ((s0 str) (i i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (byte s0 i) 46) i) (t (rfind-dot s0 (fx- i 1)))))
   ;; O(1) canonical lookup of pinned `workload_sha` for metric `id` against prebuilt catalog index `idx` (extracting middle stem between first `.` and last `.`).
-  (def lookup-workload-sha ((idx (map str str)) (id str)) -> str (let* ((d1 (string-find id "." 0)) (d2 (rfind-dot id (fx- (len id) 1))))
+  (def lookup-workload-sha ((idx (map str str)) (id str)) -> str (let* ((d1 (string-find id "." 0)) (d2 (s/last-index-of id ".")))
       (if (or (fx< d1 0) (fx<= d2 d1)) "" (let ((stem (sub id (fx+ d1 1) d2))) (if (has idx stem) (get idx stem) "")))))
   ;; Convenience single-row lookup of canonical `workload_sha` for metric `id` from `wls`.
   (def row-workload-sha ((id str) (wls any)) -> str (lookup-workload-sha (build-workload-sha-index wls) id))
   ;; Emits JSON array body of report rows (O(rows) using prebuilt `wl-idx` so every pinned workload row carries its canonical `workload_sha`).
   (def- rows-json ((rows (list any)) (wl-idx (map str str)) (acc str)) -> str (if (null rows) acc (let* ((r (car rows))
            (ws (lookup-workload-sha wl-idx (at r 0)))) (rows-json (cdr rows) wl-idx
-                   (cat acc (if (equal acc "") "" ",") "{\"id\":" (jstr (at r 0)) ",\"cat\":" (jstr (at r 1)) ",\"value\":" (str (at r 2))
-                        ",\"budget\":" (str (at r 3)) ",\"limit\":" (str (at r 4)) ",\"verdict\":" (jstr (at r 5)) ",\"delta_bp\":" (str (at r 6))
-                        ",\"samples\":" (str (at r 7)) (if (fx> (len ws) 0) (cat ",\"workload_sha\":" (jstr ws)) "") "}")))))
+                   (cat acc (if (equal acc "") "" ",") "{\"id\":" (pgv/jstr (at r 0)) ",\"cat\":" (pgv/jstr (at r 1)) ",\"value\":" (str (at r 2))
+                        ",\"budget\":" (str (at r 3)) ",\"limit\":" (str (at r 4)) ",\"verdict\":" (pgv/jstr (at r 5)) ",\"delta_bp\":" (str (at r 6))
+                        ",\"samples\":" (str (at r 7)) (if (fx> (len ws) 0) (cat ",\"workload_sha\":" (pgv/jstr ws)) "") "}")))))
   ;; Emits an alien-perf-guard-report/v2 JSON string with full provenance, status, errors and ordered rows.
   (def report-json-v2 ((prov any) (mode str) (perf-ok bool) (status str) (errs (list str)) (rows (list any)) (app-row-fn any)) -> str
     (let* ((p (if (mapp prov) prov (make-map))) (fl (if (has p "flags") (get p "flags") nil)) (s2m (js/jget-str p "stage2_rss_mode" ""))
@@ -221,27 +217,23 @@
            (wls (if (and (or (not has-wlv) wlv-ok) (has p "workloads") (mapp (get p "workloads"))) (get p "workloads") (make-map)))
            (wl-idx (build-workload-sha-index wls))
            (ordered (append (filter-rows rows t app-row-fn nil) (filter-rows rows nil app-row-fn nil))))
-      (cat "{\"schema\":\"alien-perf-guard-report/v2\"" ",\"run_id\":" (jstr (js/jget-str p "run_id" ""))
-           ",\"git_sha\":" (jstr (js/jget-str p "git_sha" "unknown"))
+      (cat "{\"schema\":\"alien-perf-guard-report/v2\"" ",\"run_id\":" (pgv/jstr (js/jget-str p "run_id" ""))
+           ",\"git_sha\":" (pgv/jstr (js/jget-str p "git_sha" "unknown"))
            ",\"git_dirty\":" (if (and (has p "git_dirty") (not (null (get p "git_dirty")))) "true" "false")
-           ",\"compiler_sha256\":" (jstr (js/jget-str p "compiler_sha256" "missing")) (if (equal htsha "") "" (cat ",\"host_toolchain_sha\":" (jstr htsha)))
-           ",\"tool_versions\":" (emit-tool-versions (get p "tool_versions")) ",\"mode\":" (jstr mode) ",\"host\":" (jstr (js/jget-str p "host" ""))
+           ",\"compiler_sha256\":" (pgv/jstr (js/jget-str p "compiler_sha256" "missing")) (if (equal htsha "") "" (cat ",\"host_toolchain_sha\":" (pgv/jstr htsha)))
+           ",\"tool_versions\":" (emit-tool-versions (get p "tool_versions")) ",\"mode\":" (pgv/jstr mode) ",\"host\":" (pgv/jstr (js/jget-str p "host" ""))
            ",\"perf\":" (if perf-ok "true" "false") (if has-wlv (cat ",\"workloads_verified\":" (if wlv-ok "true" "false")) "")
-           (if (equal s2m "") "" (cat ",\"stage2_rss_mode\":" (jstr s2m)))
+           (if (equal s2m "") "" (cat ",\"stage2_rss_mode\":" (pgv/jstr s2m)))
            (if has-s2r (cat ",\"stage2_rss_ratchet_ok\":" s2r) "") (if has-pcs (cat ",\"pc_lib_os_rss_solo\":" pcs) "")
-           (if (equal tls "") "" (cat ",\"tools_loc_scope\":" (jstr tls)))
-           (if (equal els "") "" (cat ",\"examples_loc_scope\":" (jstr els)))
-           (if (equal exs "") "" (cat ",\"ext_loc_scope\":" (jstr exs))) ",\"flags\":" (emit-str-vec (if (pairp fl) fl nil) "")
+           (if (equal tls "") "" (cat ",\"tools_loc_scope\":" (pgv/jstr tls)))
+           (if (equal els "") "" (cat ",\"examples_loc_scope\":" (pgv/jstr els)))
+           (if (equal exs "") "" (cat ",\"ext_loc_scope\":" (pgv/jstr exs))) ",\"flags\":" (emit-str-vec (if (pairp fl) fl nil) "")
            ",\"expected_count\":" (str (js/jget-int p "expected_count" 0)) ",\"measured_count\":" (str (js/jget-int p "measured_count" (len rows)))
-           ",\"status\":" (jstr status) ",\"errors\":" (emit-str-vec errs "") ",\"rows\":[" (rows-json ordered wl-idx "") "]}\n")))
+           ",\"status\":" (pgv/jstr status) ",\"errors\":" (emit-str-vec errs "") ",\"rows\":[" (rows-json ordered wl-idx "") "]}\n")))
   ;; Atomically writes an ERROR v2 JSON report to json-out so exit 2 never leaves a stale PASS report.
   (def write-error-report ((json-out str) (prov any) (mode str) (perf-ok bool) (errs (list str)) (rows (list any)) (app-row-fn any)) -> bool (!fs-ro !fs !try)
     (if (equal json-out "") t (sh/write-atomic json-out (report-json-v2 prov mode perf-ok "ERROR" errs rows app-row-fn) nil)))
   ;; Report comparison (--compare <base.json> <head.json>)
-  ;; Converts a vector to a list preserving element order.
-  (def- vec-to-list ((v any)) -> (list any) (vec-to-list-at v (fx- (len v) 1) nil))
-  ;; Backward index loop of vec-to-list.
-  (def- vec-to-list-at ((v any) (i i64) (acc (list any))) -> (list any) (if (fx< i 0) acc (vec-to-list-at v (fx- i 1) (cons (at v i) acc))))
   ;; Loads a v1 or v2 report JSON into a map {"vals": id -> #(value samples), "perf": bool}, or a map with "error". Rejects non-PASS/FAIL status, non-empty errors, empty row arrays, and INFO-only reports.
   (def- load-report-vals ((path str)) -> any (!fs-ro !try) (if (not (sh/file-p path)) (map "error" (cat "report not found: " path))
       (let ((tr (xa-try (lambda () -> str (read-file path))))) (if (not (eq (at tr 0) 'ok)) (map "error" (cat "could not read " path ": " (str (at tr 1))))
@@ -266,7 +258,7 @@
                (map "error" (cat path ": cannot compare report with non-empty or malformed errors")))
               ((not (vecp (get (cdr d) "rows"))) (map "error" (cat path ": missing rows array")))
               ((fx= (len (get (cdr d) "rows")) 0) (map "error" (cat path ": report has zero rows")))
-              (t (let ((m (fold-report-rows path (vec-to-list (get (cdr d) "rows")) (make-map) (make-map)))) (cond ((has m "error") m)
+              (t (let ((m (fold-report-rows path (pgv/vec-to-list (get (cdr d) "rows")) (make-map) (make-map)))) (cond ((has m "error") m)
                      ((fx= (map-len m) 0) (map "error" (cat path ": report has zero non-INFO comparable rows")))
                      (t (map "vals" m "perf" (js/jget-bool (cdr d) "perf" nil)
                              "stage2-mode" (if (has (cdr d) "stage2_rss_mode") (get (cdr d) "stage2_rss_mode") "")
