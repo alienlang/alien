@@ -16,7 +16,7 @@
       (t (has-forbidden-sym-p nm-out (cdr forb)))))
 
 
-  ;; Audit the undefined symbols of the compiled `adsp_auv3_render_c.c` (`nm -u`).
+  ;; Audit the undefined symbols of the Typed Alien-S render bridge (`nm -u`).
   (def audit-auv3-render-symbols ((obj str)) -> i64 (!io !exec)
     (if-some (nm (find-tool "nm"))
       (let* ((nr (sh/exec-cmd (list nm "-u" obj) ""))
@@ -26,8 +26,8 @@
         (cond
           ((not (fx= (at nr 0) 0)) (progn (print-err (cat "[FAIL] nm -u:\n" (at nr 2))) 1))
           ((not (null hit))
-           (progn (print-err (cat "[FAIL] adsp_auv3_render_c.o contains forbidden symbol: " hit "\n" (at nr 1))) 1))
-          (t (progn (print "[OK] plugin_shim_test (adsp_auv3_render_c.o symbol audit: zero ObjC/ARC/Swift/heap/lock/__atomic_*)") 0))))
+           (progn (print-err (cat "[FAIL] adsp_auv3_render_leaf_s.o contains forbidden symbol: " hit "\n" (at nr 1))) 1))
+          (t (progn (print "[OK] plugin_shim_test (adsp_auv3_render_leaf_s.o symbol audit: zero ObjC/ARC/Swift/heap/lock/__atomic_*)") 0))))
       (progn (print "[SKIP] plugin_shim_test (auv3 symbol audit): nm not found") 0)))
 
 

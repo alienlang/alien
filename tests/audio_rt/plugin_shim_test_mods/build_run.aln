@@ -72,7 +72,7 @@
                            (if (null node) nil (web/web-r2-jobs node root tmp))) nil))
            (r-native
              (if (or (not built) (null bundle)) 1
-               (let* ((r-sym (audit-auv3-render-symbols (sh/path-join tmp "adsp_auv3_render_c.o")))
+               (let* ((r-sym (audit-auv3-render-symbols (sh/path-join tmp "adsp_auv3_render_leaf_s.o")))
                       (r-int (check-mode done tmp "rt_interpose"))
                       (r-ub (check-mode done tmp "ubsan_trap"))
                       (r-hdr (headers/check-headers clang root tmp target (sh/path-join tmp "plugin_headers_ubsan_trap.o") (car bundle)))

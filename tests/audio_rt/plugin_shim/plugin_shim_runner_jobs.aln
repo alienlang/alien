@@ -49,8 +49,10 @@
                            (sh/path-join tmp "adsp_clap_adapter_s.h")))
         (alien-job "compile plugin_fp_leaf_driver" root tmp target "tests/audio_rt/bridges/plugin_fp_leaf_driver.aln" "plg_fp_leaf.o" driver)
         (alien-job "compile AUv3 render leaf" root tmp target "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als" "adsp_auv3_render_leaf_s.o"
-                   (list "--alien-s" "--hidden" "--allow-fp-simd" "--emit-struct-defs"
+                   (list "--alien-s" "--hidden" "--allow-extern-c" "--allow-fp-simd" "--emit-struct-defs"
                          "--emit-header" (sh/path-join tmp "adsp_auv3_render_leaf_s.h")))
+        (alien-job "compile AUv3 callback scope" root tmp target "tests/audio_rt/plugin_shim/auv3_scope_s.als" "auv3_scope_s.o"
+                   (list "--alien-s" "--hidden" "--allow-extern-c"))
         (alien-job "compile WASAPI leaf" root tmp target "ext/audio_rt/windows/adsp_wasapi_leaf_s.als" "adsp_wasapi_leaf_s.o"
                    (list "--hidden" "--emit-header" (sh/path-join tmp "adsp_wasapi_leaf_s.h")))
         (alien-job "compile bridge atomics" root tmp target "tests/audio_rt/bridges/audio_bridge_atomic_s.aln" "audio_bridge_atomic.o"
@@ -97,22 +99,28 @@
                       (append cc
                               (list header (obj "plugin_shim_driver.o") (obj "psb_bridge.o") (obj "audio_bridge_atomic.o") (obj "plg_leaf_win32.i")
                                     (obj "adsp_auv3_render_leaf_s.o") (obj "adsp_wasapi_leaf_s.o") (src "native/adsp_fifo.c")
-                                    (src "apple/adsp_auv3_render_c.c") (src "windows/adsp_wasapi.c"))
-                              shared probe (list "-ldl" "-pthread" "-lm" "-o" (driver-bin tmp tag))))
+                                    (src "windows/adsp_wasapi.c"))
+                              shared probe
+                              ;; The bridge has no interposer build variant, so this mode wraps its render
+                              ;; entry points in the callback scope at link time, as the rack suite does.
+                              (if (equal tag "rt_interpose")
+                                (list (obj "auv3_scope_s.o")
+                                      "-Wl,--wrap=adsp_auv3_render_c" "-Wl,--defsym=__wrap_adsp_auv3_render_c=adsp_test_auv3_render_in_scope"
+                                      "-Wl,--wrap=adsp_auv3_render_c_locked" "-Wl,--defsym=__wrap_adsp_auv3_render_c_locked=adsp_test_auv3_locked_in_scope"
+                                      "-Wl,--wrap=adsp_auv3_render_ctx_c" "-Wl,--defsym=__wrap_adsp_auv3_render_ctx_c=adsp_test_auv3_ctx_in_scope")
+                                nil)
+                              (list "-ldl" "-pthread" "-lm" "-o" (driver-bin tmp tag))))
                 (cons (cat "compile CLAP .so (" tag ")")
                       (append cc (list "-shared" "-fPIC") shared (list "-pthread" "-lm" "-o" (clap-so tmp tag)))))
           (link-jobs clang root tmp both probe (cdr tags))))))
 
-  ;; Compile `adsp_auv3_render_c.c` for its symbol audit, and link the plugin FP leaf driver.
+  ;; Link the plugin FP leaf driver. The AUv3 symbol audit reads the render leaf object the source stage built.
   (def small-link-jobs ((clang str) (root str) (tmp str) (probe (list str))) -> (list Job)
     (let ((obj (lambda ((name str)) -> str (sh/path-join tmp name))))
       (list (cons "link plugin_fp_leaf"
                   (append (list clang "-std=c11" "-O2" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined" "-Wall" "-Wextra" "-Werror"
                                 (obj "adsp_plugin_leaf_s.o") (obj "plg_fp_leaf.o") (obj "plg_leaf_win32.i") "-lm" "-o" (obj "plg_fp_leaf_unit_ubsan"))
-                          probe))
-            (cons "compile adsp_auv3_render_c.c"
-                  (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
-                        "-c" (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c") "-o" (obj "adsp_auv3_render_c.o"))))))
+                          probe)))))
 
   ;; Every run of the linked binaries, with the Valgrind ones when `vg` is available.
   (def run-jobs ((tmp str) (target str) (vg (? str)) (supp str)) -> (list Job) (!fs-ro !exec)

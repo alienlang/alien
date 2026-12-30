@@ -2,7 +2,7 @@
 ;;; bench/verify/app_bind/check-native-plan-extraction.aln -- Extraction and fault gate for NativePlanProofs.lean
 ;;; The proof file holds a generated block: three Alien-S functions of the native audio shims, sliced from the shipped leaf
 ;;; sources and extracted by alien-lean --alien-s.
-;;;   --check    fail unless the block is byte-identical to a fresh extraction and the C shims still call the functions
+;;;   --check    fail unless the block is byte-identical to a fresh extraction and the shims still call the functions
 ;;;   --update   rewrite the block
 ;;;   --mutants  plant each fault of native_plan_mutants.sexp in a private copy of the shipped source.
 ;;;              app_bind/bind_gate.aln decides whether Lean refutes the claims, and tests/audio_rt/native_plan_ref_test.aln
@@ -29,8 +29,15 @@
 ;; The calls that make these functions live, each exactly once in its file, with everything that the answer flows into.
 (def- calls () -> (list (pair str str))
   (list
-    (cons "ext/audio_rt/apple/adsp_auv3_render_c.c" "return (uint32_t)adsp_s_plg_au_clamp_time(base_sample_time, (int64_t)off, (int64_t)chunk, ev_t);")
-    (cons "ext/audio_rt/apple/adsp_auv3_render_c.c" "int64_t chunk_end = adsp_s_plg_au_chunk_end(base_sample_time, (int64_t)off, (int64_t)chunk);")
+    (cons "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als"
+          "(extern-c plg-clamp ((base i64) (off i64) (chunk i64) (ev_t i64)) -> i64 \"adsp_s_plg_au_clamp_time\")")
+    (cons "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als" "(let ((rc i64 (plg-clamp base off chunk ev_t))) (return rc)))")
+    (cons "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als"
+          "(extern-c plg-chunk-end ((base i64) (off i64) (chunk i64)) -> i64 \"adsp_s_plg_au_chunk_end\")")
+    (cons "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als"
+          (cat "(field-put! Auv3Machine chunk_end s 0\n"
+               "             (plg-chunk-end base (bit-and (field-get Auv3Machine off s 0) 4294967295)\n"
+               "                            (bit-and (field-get Auv3Machine chunk s 0) 4294967295)))))"))
     (cons "ext/audio_rt/android/adsp_aaudio_duplex.c"
           (cat "int64_t plan = adsp_s_sh_aa_dup_plan((int64_t)((uint64_t)ctx->fifo_low_water | ((uint64_t)ctx->fifo_high_water << 32)),\n"
                "                                         (int64_t)adsp_fifo_avail_read(ctx->cap_fifo), (int64_t)frames, (int64_t)ctx->has_last_cap_fr);"))))
