@@ -287,6 +287,47 @@
          (check "ols huge coef" (f64* (f64-vec-ref (s/linearmodel-coefficients m-huge) 0) 1.0e308) 1.0 1e-12)
          (check "nm huge coords" (o/solution-value nm-sol) 0.0 1e-12))))
 
+;; Fills a deterministic sample whose spread stays below 1000 at any chosen offset.
+(def- offset-sample ((v !f64-vec) (i i64) (size i64) (base f64)) -> f64-vec
+  (if (fx= i size) v
+    (offset-sample (f64-vec-set v i (f64+ base (f64 (fx* 2 (fxmod (fx+ (fx* i 7919) 123) 500)))))
+      (fx+ i 1) size base)))
+
+;; Verifies that central moments don't depend on a large offset, including the short variance scan.
+(def- offset-moments-regress? () -> bool
+  (let* ((x (offset-sample (f64-vec-make 2000 0.0) 0 2000 1e16))
+         (y (offset-sample (f64-vec-make 2000 0.0) 0 2000 0.0))
+         (x15 (offset-sample (f64-vec-make 15 0.0) 0 15 1e16))
+         (y15 (offset-sample (f64-vec-make 15 0.0) 0 15 0.0))
+         (mx (unwrap (s/summarize x)))
+         (my (unwrap (s/summarize y)))
+         (wide (f64-vec-from-list (list -1.0e308 0.0 1.0e308)))
+         (canc1 (f64-vec-from-list (list 1.0e16 -1.0e16 1.0 1.0 1.0 1.0)))
+         (canc2 (f64-vec-from-list (list 1.0e150 -1.0e150 3.0 4.0 5.0)))
+         (late (f64-vec-from-list (list 1.0e16 1.0e16 -2.0e16 1.0 1.0 1.0 1.0)))
+         (nx (f64-vec-from-list (list -1.0000000000000000e16 -1.0000000000000002e16 -1.0000000000000004e16 -1.0000000000000006e16)))
+         (mnx (unwrap (s/summarize nx)))
+         (mc1 (unwrap (s/summarize canc1)))
+         (mm2 (unwrap (samp/mean-m2 canc2)))
+         (mlate (unwrap (s/summarize late)))
+         (mlm2 (unwrap (samp/mean-m2 late)))
+         (mz (unwrap (s/summarize (f64-vec-from-list (list -0.0))))))
+    (and (check "offset mean" (s/moments-mean mx) (f64+ 1e16 (s/moments-mean my)) 3.0)
+         (check "neg offset M2" (s/moments-m2 mnx) 20.0 1e-9)
+         (check "cancel summarize mean" (s/moments-mean mc1) (f64/ 4.0 6.0) 1e-14)
+         (check "cancel mean-m2 mean" (car mm2) 2.4 1e-14)
+         (check "late OOB summarize mean" (s/moments-mean mlate) (f64/ 4.0 7.0) 1e-14)
+         (check "late OOB mean-m2 mean" (car mlm2) (f64/ 4.0 7.0) 1e-14)
+         (f64= (f64/ 1.0 (s/moments-mean mz)) (f64/ -1.0 0.0))
+         (check "offset M2" (s/moments-m2 mx) (s/moments-m2 my) 1e-6)
+         (check "offset M3" (s/moments-m3 mx) (s/moments-m3 my) 1e-6)
+         (check "offset M4" (s/moments-m4 mx) (s/moments-m4 my) 1.0)
+         (check "offset skewness" (unwrap (s/skewness x)) (unwrap (s/skewness y)) 1e-12)
+         (check "offset kurtosis" (unwrap (s/kurtosis x)) (unwrap (s/kurtosis y)) 1e-12)
+         (check "offset short variance" (unwrap (s/variance x15 0)) (unwrap (s/variance y15 0)) 1e-9)
+         (res/err-p (s/summarize wide))
+         (res/err-p (s/variance wide 0)))))
+
 ;; Forges one slot of a struct via an erased vector view under --strict-types.
 (def- (forge-put a b) ((x a) (i i64) (v b)) -> a
   (let ((z (if (eq 0 1) (vec) x))) (put z i v)))
@@ -796,6 +837,7 @@
       ((not (pearson-constant-regress?)) (error "pearson constant regressions"))
       ((not (dist-accuracy-regress?)) (error "distribution accuracy regressions"))
       ((not (extreme-scale-regress?)) (error "extreme scale regressions"))
+      ((not (offset-moments-regress?)) (error "offset moments regressions"))
       ((not (forged-moments-regress?)) (error "forged moments regressions"))
       ((not (par-core-suite?)) (error "parallel stats.core suite"))
       ((not (par-core-deep?)) (error "parallel stats.core deep parity suite"))

@@ -9,17 +9,31 @@
   ;; Stores a count, mean, and unnormalized second through fourth central moments.
   (struct Moments (count i64) (mean f64) (m2 f64) (m3 f64) (m4 f64))
 
-  ;; Computes the Welford/Pebay moment update using only the previous state. k is i + 1 carried as a
-  ;; float, exact at any sample size a vector can hold, so no lane pays for a conversion.
-  (def- collect ((xs &f64-vec) (i i64) (end i64) (k f64) (mu f64) (s2 f64) (s3 f64) (s4 f64)) -> Moments
-    (if (fx>= i end) (make-moments end mu s2 s3 s4)
-      (let* ((x (f64-vec-ref xs i))
+  ;; True iff every lane in xs[i..end) lies in [lo, hi], guaranteeing exact Sterbenz subtraction x - base.
+  (def- in-sterbenz? ((xs &f64-vec) (i i64) (end i64) (lo f64) (hi f64)) -> bool
+    (cond ((fx>= i end) t)
+          ((let ((x (f64-vec-ref xs i))) (and (f64= x x) (not (f64< x lo)) (not (f64> x hi))))
+           (in-sterbenz? xs (fx+ i 1) end lo hi))
+          (t nil)))
+
+  ;; Returns x0 as shift origin iff all lanes lie within (1 +/- 2^-8)*x0 (Sterbenz-exact large offset), else 0.0.
+  (def- shift-origin ((xs &f64-vec) (size i64)) -> f64
+    (let ((x0 (f64-vec-ref xs 0)))
+      (if (not (and (n/fin x0) (not (f64= x0 0.0)) (fx> size 1))) 0.0
+        (let ((d (f64* 0.00390625 (if (f64< x0 0.0) (f64- 0.0 x0) x0))))
+          (if (in-sterbenz? xs 1 size (f64- x0 d) (f64+ x0 d)) x0 0.0)))))
+
+  ;; Computes the Welford/Pebay moment update; subtracts base only when non-zero (Sterbenz-exact).
+  (def- collect ((xs &f64-vec) (i i64) (end i64) (k f64) (base f64) (mu f64) (s2 f64) (s3 f64) (s4 f64)) -> Moments
+    (if (fx>= i end) (make-moments end (if (f64= base 0.0) mu (f64+ base mu)) s2 s3 s4)
+      (let* ((raw (f64-vec-ref xs i))
+             (x (if (f64= base 0.0) raw (f64- raw base)))
              (d (f64- x mu)) (u (f64/ d k)) (u2 (n/sq u))
              (w (f64* (f64* d u) (f64- k 1.0)))
              (s4n (f64+ s4 (f64+ (f64* (f64* w u2) (f64+ (f64* k (f64- k 3.0)) 3.0))
                                  (f64- (f64* 6.0 (f64* u2 s2)) (f64* 4.0 (f64* u s3))))))
              (s3n (f64+ s3 (f64* u (f64- (f64* w (f64- k 2.0)) (f64* 3.0 s2))))))
-        (collect xs (fx+ i 1) end (f64+ k 1.0) (f64+ mu u) (f64+ s2 w) s3n s4n))))
+        (collect xs (fx+ i 1) end (f64+ k 1.0) base (f64+ mu u) (f64+ s2 w) s3n s4n))))
 
   ;; Rejects overflow or invalid user data before exposing accumulated moments.
   (def- checked-moments ((v Moments)) -> (res/Result Moments str)
@@ -31,7 +45,9 @@
   (def summarize ((xs f64-vec)) -> (res/Result Moments str)
     (let ((size (f64-vec-len xs)))
       (if (fx= size 0) (res/Err "moments: empty sample")
-        (checked-moments (collect xs 1 size 2.0 (f64-vec-ref xs 0) 0.0 0.0 0.0)))))
+        (let ((base (shift-origin xs size)))
+          (checked-moments
+            (collect xs 1 size 2.0 base (if (f64= base 0.0) (f64-vec-ref xs 0) 0.0) 0.0 0.0 0.0))))))
 
   ;; Verifies positive count, finite moments, and nonnegative even central moments to reject forged accumulators.
   (def- valid-moments? ((v Moments)) -> bool
@@ -76,12 +92,13 @@
     (if (fx= (f64-vec-len xs) 0) (res/Err "mean: empty sample")
       (n/finite-result (mean-loop xs 1 (f64-vec-len xs) 2.0 (f64-vec-ref xs 0)))))
 
-  ;; Accumulates Welford M2 without requiring higher moments to fit in f64.
-  (def- collect-m2 ((xs &f64-vec) (i i64) (size i64) (mu f64) (m2 f64)) -> (pair f64 f64)
-    (if (fx>= i size) (cons mu m2)
-      (let* ((x (f64-vec-ref xs i)) (d (f64- x mu))
-             (u (f64+ mu (f64/ d (f64 (fx+ i 1))))))
-        (collect-m2 xs (fx+ i 1) size u (f64+ m2 (f64* d (f64- x u)))))))
+  ;; Accumulates Welford M2 without requiring higher moments to fit in f64; subtracts base only when non-zero.
+  (def- collect-m2 ((xs &f64-vec) (i i64) (size i64) (base f64) (mu f64) (m2 f64)) -> (pair f64 f64)
+    (if (fx>= i size) (cons (if (f64= base 0.0) mu (f64+ base mu)) m2)
+      (let* ((raw (f64-vec-ref xs i))
+             (x (if (f64= base 0.0) raw (f64- raw base)))
+             (d (f64- x mu)) (u (f64+ mu (f64/ d (f64 (fx+ i 1))))))
+        (collect-m2 xs (fx+ i 1) size base u (f64+ m2 (f64* d (f64- x u)))))))
 
   ;; Computes compensated two-pass sum of squared deviations 4-wide with zero divisions.
   (def- sum-sq-dev ((xs &f64-vec) (mu f64) (i i64) (size i64) (m2 f64) (corr f64)) -> (pair f64 f64)
@@ -127,7 +144,8 @@
         (match (mean-m2-fast xs nil)
           ((res/Ok v) (res/Ok v))
           ((res/Err _)
-           (let ((v (collect-m2 xs 1 size (f64-vec-ref xs 0) 0.0)))
+           (let* ((base (shift-origin xs size))
+                  (v (collect-m2 xs 1 size base (if (f64= base 0.0) (f64-vec-ref xs 0) 0.0) 0.0)))
              (if (and (n/fin (car v)) (n/fin (cdr v))) (res/Ok v)
                (res/Err "moments: non-finite input or variance overflow"))))))))
 
