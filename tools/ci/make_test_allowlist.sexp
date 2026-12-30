@@ -2291,6 +2291,7 @@
       "tests/multi_target/win64_parity_ext3/win64_webp_vp8_pred_trees_bins_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_x509_dn_bech32_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_accept_checked_parity_test.aln"
+      "tests/multi_target/win64_parity_ext4/win64_asn1_der_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_rrule_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_tnetstring_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_vary_header_checked_parity_test.aln")

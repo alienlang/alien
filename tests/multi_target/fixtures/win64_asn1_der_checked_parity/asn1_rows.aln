@@ -1,0 +1,960 @@
+;;; Print asn1_der_checked validator, cursor and encoder rows.
+;;; Placed spans start at byte 3, and the span-checked rows also check the prefixes and
+;;; tails in observe. Some explicit-span rows put a completing byte just past the span.
+;;; The writers run into destinations filled with 170 and with 85, bytes that differ
+;;; from the sampled output, and work and cursor buffers start at -777.
+(import asn1_der_checked :as l)
+(import observe :as o)
+
+;; Hold n buffer slots at -777, a value the sampled output does not use.
+(def- fresh ((n i64)) -> !i64-vec (i64-vec-make n -777))
+
+;; Show a truth value as one digit.
+(def- bit ((b bool)) -> str (if b "1" "0"))
+
+;; Fill a vector with one word from slot i on, wide words included.
+(def- fill-from ((out !i64-vec) (i i64) (v int)) -> !i64-vec
+  (if (fx>= i (i64-vec-len out)) out (fill-from (i64-vec-set out i v) (fx+ i 1) v)))
+
+;; Hold n slots of one word.
+(def- filled ((n i64) (v int)) -> !i64-vec (fill-from (i64-vec-make n 0) 0 v))
+
+;; Show the documented work output: counts, the root end on a success, the
+;; code and the error offset. A short buffer shows whole, since a call
+;; leaves it as it is, and header scratch and frames stay out either way.
+(def- meta ((w &i64-vec)) -> str
+  (if (fx< (i64-vec-len w) 19) (o/ints w)
+    (cat (str (i64-vec-len w)) ":"
+         (o/join "," (list (str (i64-vec-ref w 0)) (str (i64-vec-ref w 1))
+                            (str (i64-vec-ref w 2)) (str (i64-vec-ref w 3))
+                            (str (i64-vec-ref w 4)) (str (i64-vec-ref w 5))
+                            (str (i64-vec-ref w 6)) (str (i64-vec-ref w 7))
+                            (if (fx= (i64-vec-ref w 17) 0) (str (i64-vec-ref w 9)) "x")
+                            (str (i64-vec-ref w 17)) (str (i64-vec-ref w 18)))))))
+
+;; Show the three slots past the room the sampled depth needs.
+(def- spare ((w &i64-vec)) -> str
+  (let ((n (i64-vec-len w)))
+    (cat " spare=" (str (i64-vec-ref w (fx- n 3))) "," (str (i64-vec-ref w (fx- n 2)))
+         "," (str (i64-vec-ref w (fx- n 1))))))
+
+;; Show a validation through its work buffer, then through the result-code
+;; accessor and the allocating calls, since any one alone could hide a fault.
+(def- v-text ((b &u8-vec) (s1 i64) (e i64) (f i64) (ml i64) (md i64) (mi i64) (w !i64-vec) (show-spare bool)) -> str
+  (let (((w2 !i64-vec) (l/asn1-validate-into b s1 e ml md mi f w)))
+    (cat (meta w2) (if show-spare (spare w2) "") " rc=" (str (l/asn1-meta-rc w2))
+         " w=" (str (l/asn1-validate b s1 e ml md mi f))
+         "," (bit (l/asn1-valid? b s1 e ml md mi f)))))
+
+;; Print one placed document under the given flags and budgets. The work
+;; buffer has the room its depth needs and three slots more.
+(def- vb ((name str) (src str) (f i64) (ml i64) (md i64) (mi i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (v-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f ml md mi
+                                 (fresh (fx+ 22 (fx* 5 md))) t)))))
+
+;; Print one placed document whose budgets sit far from the sampled input.
+(def- v ((name str) (src str) (f i64)) -> nil !io (vb name src f 100000 16 1000))
+
+;; Print one explicit span of an exact buffer into a work buffer of n slots,
+;; so edges can meet either end of the buffer.
+(def- xspan ((name str) (buf str) (s1 i64) (e i64) (f i64) (ml i64) (md i64) (mi i64) (n i64)) -> nil !io
+  (o/row name (cat (v-text (o/vec-of buf) s1 e f ml md mi (fresh n) nil) " len=" (str (len buf)))))
+
+;; Validate two placed documents into one reused work buffer.
+(def- vseq ((name str) (a str) (fa i64) (b str) (fb i64)) -> nil !io
+  (let* (((w1 !i64-vec) (l/asn1-validate-into (o/vec-of (cat "XYZ" a)) 3 (fx+ 3 (len a)) 100000 16 1000 fa (fresh 102)))
+         (first (meta w1)))
+    (o/row name (cat first " then="
+                     (v-text (o/vec-of (cat "XYZ" b)) 3 (fx+ 3 (len b)) fb 100000 16 1000 w1 t)))))
+
+;; Validate one placed document into work of n slots full of a wide word.
+(def- vwide ((name str) (src str) (md i64) (n i64) (fill int)) -> nil !io
+  (o/row name (v-text (o/vec-of (cat "XYZ" src)) 3 (fx+ 3 (len src)) 0 100000 md 1000 (filled n fill) nil)))
+
+;; Print one placed cursor step, with the span check.
+(def- cu ((name str) (src str)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (o/ints (l/asn1-next-tlv-into (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) (fresh 12)))))))
+
+;; Print one explicit cursor step into a record of n slots.
+(def- cx ((name str) (buf str) (pos i64) (e i64) (n i64)) -> nil !io
+  (o/row name (cat (o/ints (l/asn1-next-tlv-into (o/vec-of buf) pos e (fresh n))) " len=" (str (len buf)))))
+
+;; Follow the cursor through one reused record until it reports an ending
+;; or an error, or the step cap runs out, showing each whole record.
+(def- cchain ((b &u8-vec) (pos i64) (e i64) (n i64) (w !i64-vec) (acc str)) -> str
+  (if (fx<= n 0) (cat acc "cap")
+    (let* (((out !i64-vec) (l/asn1-next-tlv-into b pos e w)) (text (cat acc (o/ints out))))
+      (if (fx< (i64-vec-ref out 7) 0) text
+        (cchain b (i64-vec-ref out 1) e (fx- n 1) out (cat text ";"))))))
+
+;; Print one placed sibling chain, with the span check.
+(def- cc ((name str) (src str)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (cchain (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 30 (fresh 12) "")))))
+
+;; Walk items and, inside brackets, each constructed item's children. An
+;; empty span adds nothing, and a step cap bounds the sampled nesting.
+(def- wchain ((b &u8-vec) (pos i64) (e i64) (n i64)) -> str
+  (cond ((fx>= pos e) "")
+        ((fx<= n 0) "cap")
+        (t (let (((out !i64-vec) (l/asn1-next-tlv-into b pos e (fresh 12))))
+             (if (fx< (i64-vec-ref out 7) 0) (o/ints out)
+               (cat (o/ints out)
+                    (if (fx= (i64-vec-ref out 5) 1)
+                      (cat "[" (wchain b (i64-vec-ref out 2) (i64-vec-ref out 3) (fx- n 1)) "]") "")
+                    (if (fx< (i64-vec-ref out 1) e)
+                      (cat ";" (wchain b (i64-vec-ref out 1) e (fx- n 1))) "")))))))
+
+;; Print one placed document through the integrated walk, with the span check.
+(def- wk ((name str) (src str)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (wchain (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 100)))))
+
+;; Read two placed headers into one reused cursor record.
+(def- cseq ((name str) (a str) (b str)) -> nil !io
+  (let* (((o1 !i64-vec) (l/asn1-next-tlv-into (o/vec-of (cat "XYZ" a)) 3 (fx+ 3 (len a)) (fresh 12)))
+         (first (o/ints o1)))
+    (o/row name (cat first " then="
+                     (o/ints (l/asn1-next-tlv-into (o/vec-of (cat "XYZ" b)) 3 (fx+ 3 (len b)) o1))))))
+
+;; Read one placed header into a cursor record full of a wide word.
+(def- cwide ((name str) (src str) (fill int)) -> nil !io
+  (o/row name (o/ints (l/asn1-next-tlv-into (o/vec-of (cat "XYZ" src)) 3 (fx+ 3 (len src)) (filled 9 fill)))))
+
+;; Show the size and the whole destination at both fills for a TLV writer
+;; result the caller built twice.
+(def- shown ((size i64) (a !u8-vec) (b !u8-vec) (n i64)) -> str
+  (cat "size=" (str size) " dst-a=" (o/hex a 0 n) " dst-b=" (o/hex b 0 n)))
+
+;; Print one general TLV write.
+(def- etlv ((name str) (cls i64) (ctor i64) (num i64) (src str) (sp i64) (clen i64) (wp i64) (n i64)) -> nil !io
+  (let ((s1 (o/vec-of src)))
+    (o/row name (shown (l/asn1-tlv-wire-size cls ctor num clen)
+                       (l/asn1-emit-tlv-into (u8-vec-make n 170) wp cls ctor num s1 sp clen)
+                       (l/asn1-emit-tlv-into (u8-vec-make n 85) wp cls ctor num s1 sp clen) n))))
+
+;; Print one boolean write.
+(def- ebool ((name str) (v1 bool) (wp i64) (n i64)) -> nil !io
+  (o/row name (shown (l/asn1-bool-wire-size) (l/asn1-emit-bool-into (u8-vec-make n 170) wp v1)
+                     (l/asn1-emit-bool-into (u8-vec-make n 85) wp v1) n)))
+
+;; Print one integer write, wide values included.
+(def- eint ((name str) (v1 int) (wp i64) (n i64)) -> nil !io
+  (o/row name (shown (l/asn1-int-wire-size v1) (l/asn1-emit-int-into (u8-vec-make n 170) wp v1)
+                     (l/asn1-emit-int-into (u8-vec-make n 85) wp v1) n)))
+
+;; Print one null write.
+(def- enull ((name str) (wp i64) (n i64)) -> nil !io
+  (o/row name (shown (l/asn1-null-wire-size) (l/asn1-emit-null-into (u8-vec-make n 170) wp)
+                     (l/asn1-emit-null-into (u8-vec-make n 85) wp) n)))
+
+;; Print one octet string write.
+(def- eoct ((name str) (src str) (sp i64) (clen i64) (wp i64) (n i64)) -> nil !io
+  (let ((s1 (o/vec-of src)))
+    (o/row name (shown (l/asn1-octet-wire-size clen)
+                       (l/asn1-emit-octet-into (u8-vec-make n 170) wp s1 sp clen)
+                       (l/asn1-emit-octet-into (u8-vec-make n 85) wp s1 sp clen) n))))
+
+;; Print one UTF-8 string write.
+(def- eutf ((name str) (src str) (sp i64) (clen i64) (wp i64) (n i64)) -> nil !io
+  (let ((s1 (o/vec-of src)))
+    (o/row name (shown (l/asn1-utf8-wire-size clen)
+                       (l/asn1-emit-utf8-into (u8-vec-make n 170) wp s1 sp clen)
+                       (l/asn1-emit-utf8-into (u8-vec-make n 85) wp s1 sp clen) n))))
+
+;; Print one bit string write.
+(def- ebit ((name str) (src str) (sp i64) (clen i64) (unused i64) (wp i64) (n i64)) -> nil !io
+  (let ((s1 (o/vec-of src)))
+    (o/row name (shown (l/asn1-bitstr-wire-size clen unused)
+                       (l/asn1-emit-bitstr-into (u8-vec-make n 170) wp s1 sp clen unused)
+                       (l/asn1-emit-bitstr-into (u8-vec-make n 85) wp s1 sp clen unused) n))))
+
+;; Fill a vector from a list of slot values, wide words included.
+(def- ivec-from ((xs (list int)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null xs) out (ivec-from (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Print one object identifier write from its arcs.
+(def- eoid ((name str) (arcs (list int)) (wp i64) (n i64)) -> nil !io
+  (let ((a (ivec-from arcs 0 (i64-vec-make (length arcs) 0))))
+    (o/row name (shown (l/asn1-oid-wire-size a) (l/asn1-emit-oid-into (u8-vec-make n 170) wp a)
+                       (l/asn1-emit-oid-into (u8-vec-make n 85) wp a) n))))
+
+;; Show numbers newest first as text.
+(def- strs-from ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) acc (strs-from (cdr xs) (cons (str (car xs)) acc))))
+
+;; Print a count and a list of numbers in order.
+(def- nrow ((name str) (xs (list i64))) -> nil !io
+  (o/row name (cat (str (length xs)) ":" (o/join "," (reverse (strs-from xs nil))))))
+
+;; Collect f over the bytes from i on, newest first.
+(def- sweep-from ((f (fn (i64) i64)) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 256) (reverse acc) (sweep-from f (fx+ i 1) (cons (funcall f i) acc))))
+
+;; Print f for every byte value.
+(def- sweep ((name str) (f (fn (i64) i64))) -> nil !io (nrow name (sweep-from f 0 nil)))
+
+;; Hold two exact bytes.
+(def- bytes2 ((a i64) (b i64)) -> !u8-vec (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 a) 1 b))
+
+;; Hold three exact bytes.
+(def- bytes3 ((a i64) (b i64) (c i64)) -> !u8-vec (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 3 0) 0 a) 1 b) 2 c))
+
+;; Result code of a whole small buffer under the sampled budgets.
+(def- vrc ((b &u8-vec) (f i64)) -> i64 (l/asn1-validate b 0 (u8-vec-len b) 100 4 10 f))
+
+;; Print a fresh buffer whole.
+(def- crow ((name str) (w !i64-vec)) -> nil !io (o/row name (o/ints w)))
+
+;; Result code of a work buffer whose code slot holds one forged word.
+(def- mr ((v1 int)) -> i64 (l/asn1-meta-rc (i64-vec-set (i64-vec-make 19 -1) 17 v1)))
+
+;; Print one error message as its exact bytes.
+(def- erow ((name str) (rc i64)) -> nil !io (o/row name (o/shex (l/asn1-err-msg rc))))
+
+
+;; Exported constants, work lengths beside their sampled edges, fresh work
+;; and cursor buffers, result codes forged with wide and extreme words, the
+;; sampled error text, and every byte through sampled one-byte values, an
+;; empty tag under two flag sets, and an octet length byte.
+(def- ctor-rows () -> nil !io
+  (nrow "consts" (list (l/flag-allow-trailing-bytes) (l/flag-allow-unsorted-set) (l/flag-allow-any-universal) (l/asn1-bool-wire-size) (l/asn1-null-wire-size)))
+  (nrow "work-lens" (list (l/asn1-work-len -1152921504606846976) (l/asn1-work-len -2) (l/asn1-work-len -1) (l/asn1-work-len 0) (l/asn1-work-len 1) (l/asn1-work-len 2) (l/asn1-work-len 16) (l/asn1-work-len 64) (l/asn1-work-len 6710882) (l/asn1-work-len 6710883) (l/asn1-work-len 6710884) (l/asn1-work-len 1152921504606846975)))
+  (crow "work-new-neg" (l/asn1-work-new -5))
+  (crow "work-new-zero" (l/asn1-work-new 0))
+  (crow "work-new-one" (l/asn1-work-new 1))
+  (crow "work-new-over" (l/asn1-work-new 6710883))
+  (crow "work-new-fixmin" (l/asn1-work-new -1152921504606846976))
+  (crow "tlv-new" (l/asn1-tlv-new))
+  (nrow "meta-rc-forged" (list (mr 0) (mr -1) (mr -21) (mr -22) (mr 1) (mr 21) (mr -20) (mr -2) (mr 1152921504606846975) (mr -1152921504606846976) (mr 1152921504606846976) (mr 9223372036854775807) (mr -9223372036854775808) (mr -1152921504606846977)))
+  (nrow "meta-rc-short" (list (l/asn1-meta-rc (i64-vec-make 0 -1)) (l/asn1-meta-rc (i64-vec-set (i64-vec-make 18 -1) 17 0)) (l/asn1-meta-rc (i64-vec-set (i64-vec-make 19 -1) 17 -7)) (l/asn1-meta-rc (i64-vec-set (i64-vec-make 25 777) 17 -21)) (l/asn1-meta-rc (l/asn1-work-new 0))))
+  (erow "err-0" 0)
+  (erow "err-1" -1)
+  (erow "err-2" -2)
+  (erow "err-3" -3)
+  (erow "err-4" -4)
+  (erow "err-5" -5)
+  (erow "err-6" -6)
+  (erow "err-7" -7)
+  (erow "err-8" -8)
+  (erow "err-9" -9)
+  (erow "err-10" -10)
+  (erow "err-11" -11)
+  (erow "err-12" -12)
+  (erow "err-13" -13)
+  (erow "err-14" -14)
+  (erow "err-15" -15)
+  (erow "err-16" -16)
+  (erow "err-17" -17)
+  (erow "err-18" -18)
+  (erow "err-19" -19)
+  (erow "err-20" -20)
+  (erow "err-21" -21)
+  (erow "err-pos" 1)
+  (erow "err-under" -22)
+  (erow "err-fixmax" 1152921504606846975)
+  (erow "err-fixmin" -1152921504606846976)
+  (sweep "sweep-bool" (lambda ((b i64)) -> i64 (vrc (bytes3 1 1 b) 0)))
+  (sweep "sweep-printable" (lambda ((b i64)) -> i64 (vrc (bytes3 19 1 b) 0)))
+  (sweep "sweep-ia5" (lambda ((b i64)) -> i64 (vrc (bytes3 22 1 b) 0)))
+  (sweep "sweep-utf8-one" (lambda ((b i64)) -> i64 (vrc (bytes3 12 1 b) 0)))
+  (sweep "sweep-tag-empty" (lambda ((b i64)) -> i64 (vrc (bytes2 b 0) 0)))
+  (sweep "sweep-tag-any" (lambda ((b i64)) -> i64 (vrc (bytes2 b 0) 4)))
+  (sweep "sweep-length" (lambda ((b i64)) -> i64 (vrc (bytes2 4 b) 0)))
+  )
+
+;; Empty and cut headers, low and high tags in each sampled class beside
+;; their digit and value edges, short and long lengths at and past the
+;; sampled content sizes, non-shortest, indefinite, reserved and oversized
+;; lengths, and children whose headers end at or run past a container.
+(def- header-rows () -> nil !io
+  (v "empty" "" 0)
+  (v "tag-alone" (o/unhex "30") 0)
+  (v "null" (o/unhex "0500") 0)
+  (v "seq-empty" (o/unhex "3000") 0)
+  (v "set-empty" (o/unhex "3100") 0)
+  (v "ctx-0" (o/unhex "8000") 0)
+  (v "ctx-30" (o/unhex "9e0161") 0)
+  (v "ctx-31" (o/unhex "9f1f00") 0)
+  (v "ctx-127" (o/unhex "9f7f026162") 0)
+  (v "ctx-128" (o/unhex "9f810000") 0)
+  (v "ctx-16383" (o/unhex "9fff7f00") 0)
+  (v "ctx-16384" (o/unhex "9f8180000178") 0)
+  (v "ctx-big" (o/unhex "9f8fffffffffffff7f00") 0)
+  (v "ctx-max-1" (o/unhex "9f8fffffffffffffff7e00") 0)
+  (v "ctx-max" (o/unhex "9f8fffffffffffffff7f00") 0)
+  (v "ctx-max-ctor" (o/unhex "bf8fffffffffffffff7f00") 0)
+  (v "app-high" (o/unhex "5f1f0161") 0)
+  (v "app-ctor" (o/unhex "62020500") 0)
+  (v "priv-high" (o/unhex "df810001ff") 0)
+  (v "priv-ctor" (o/unhex "e003020101") 0)
+  (v "app-prim-high-bytes" (o/unhex "43030080ff") 0)
+  (v "univ-high-any" (o/unhex "1f1f0161") 4)
+  (v "univ-max-any" (o/unhex "1f8fffffffffffffff7f00") 4)
+  (v "tag-high-30" (o/unhex "9f1e00") 0)
+  (v "tag-high-0" (o/unhex "9f0000") 0)
+  (v "tag-leading-zero" (o/unhex "9f801f00") 0)
+  (v "tag-over-max" (o/unhex "9f90808080808080800000") 0)
+  (v "tag-nine-wide" (o/unhex "9fffffffffffffffff7f00") 0)
+  (v "tag-ten-digits" (o/unhex "9f8180808080808080800000") 0)
+  (v "tag-cut-1" (o/unhex "9f") 0)
+  (v "tag-cut-2" (o/unhex "9f81") 0)
+  (v "tag-cut-3" (o/unhex "9f8180") 0)
+  (v "tag-cut-max" (o/unhex "9f8fffffffffffffff") 0)
+  (v "tag-no-length" (o/unhex "9f1f") 0)
+  (v "len-cut-81" (o/unhex "0481") 0)
+  (v "len-cut-82" (o/unhex "048201") 0)
+  (v "len-cut-88" (o/unhex "0488010203") 0)
+  (v "len-indefinite" (o/unhex "04800000") 0)
+  (v "len-indefinite-seq" (o/unhex "308005000000") 0)
+  (v "len-reserved" (o/unhex "04ff") 0)
+  (v "len-nine-bytes" (o/unhex "0489010000000000000000") 0)
+  (v "len-88-max" (o/unhex "04880fffffffffffffff") 0)
+  (v "len-88-over" (o/unhex "04881000000000000000") 0)
+  (v "len-88-wide" (o/unhex "0488ffffffffffffffff") 0)
+  (v "len-82-past" (o/unhex "04820100616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0)
+  (v "len-81-127" (o/unhex "04817f61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0)
+  (v "len-81-small" (o/unhex "0481026162") 0)
+  (v "len-82-leading" (o/unhex "048200806161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0)
+  (v "len-82-small" (o/unhex "0482007f61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0)
+  (v "len-short-past-1" (o/unhex "04036162") 0)
+  (v "len-long-past-1" (o/unhex "04818061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0)
+  (v "octet-0" (o/unhex "0400") 0)
+  (v "octet-127" (o/unhex "047f61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0)
+  (v "octet-128" (o/unhex "0481806161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0)
+  (v "octet-255" (o/unhex "0481ff616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0)
+  (v "octet-256" (o/unhex "0482010061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0)
+  (v "octet-high" (o/unhex "040600017f80c8ff") 0)
+  (v "seq-content-127" (o/unhex "307f047d6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0)
+  (v "seq-content-128" (o/unhex "3081800500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500") 0)
+  (v "seq-content-256" (o/unhex "308201000481fd62626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262") 0)
+  (v "child-tag-at-end" (o/unhex "300102") 0)
+  (v "child-cut-last" (o/unhex "3003050002") 0)
+  (v "child-indefinite-first" (o/unhex "300404800500") 0)
+  (v "child-indefinite-middle" (o/unhex "3006050004800500") 0)
+  (v "child-indefinite-last" (o/unhex "3006050005000480") 0)
+  (v "child-past-container" (o/unhex "3009300304056105000500") 0)
+  (v "child-long-past-container" (o/unhex "30323006048180616263042864646464646464646464646464646464646464646464646464646464646464646464646464646464") 0)
+  (v "child-past-root" (o/unhex "300404056162") 0)
+  (v "eoc" (o/unhex "0000") 0)
+  )
+
+;; Booleans, integers, bit strings, null and object identifiers at their
+;; sampled widths and value edges, with damaged forms at the first, middle
+;; and last positions of a value or of the children around it.
+(def- value-rows () -> nil !io
+  (v "bool-false" (o/unhex "010100") 0)
+  (v "bool-true" (o/unhex "0101ff") 0)
+  (v "bool-1" (o/unhex "010101") 0)
+  (v "bool-254" (o/unhex "0101fe") 0)
+  (v "bool-empty" (o/unhex "0100") 0)
+  (v "bool-two" (o/unhex "01020000") 0)
+  (v "null-value" (o/unhex "050100") 0)
+  (v "int-empty" (o/unhex "0200") 0)
+  (v "int-0" (o/unhex "020100") 0)
+  (v "int-127" (o/unhex "02017f") 0)
+  (v "int-128" (o/unhex "02020080") 0)
+  (v "int-neg1" (o/unhex "0201ff") 0)
+  (v "int-neg128" (o/unhex "020180") 0)
+  (v "int-neg129" (o/unhex "0202ff7f") 0)
+  (v "int-large" (o/unhex "02087fffffffffffffff") 0)
+  (v "int-small" (o/unhex "02088000000000000000") 0)
+  (v "int-wide-neg" (o/unhex "0215800101010101010101010101010101010101010101") 0)
+  (v "int-lead-00-7f" (o/unhex "0202007f") 0)
+  (v "int-lead-00-81" (o/unhex "02020081") 0)
+  (v "int-lead-ff-80" (o/unhex "0202ff80") 0)
+  (v "int-lead-ff-7e" (o/unhex "0202ff7e") 0)
+  (v "int-01-00" (o/unhex "02020100") 0)
+  (v "bit-empty-content" (o/unhex "0300") 0)
+  (v "bit-empty" (o/unhex "030100") 0)
+  (v "bit-unused-1-alone" (o/unhex "030101") 0)
+  (v "bit-unused-7-alone" (o/unhex "030107") 0)
+  (v "bit-unused-8" (o/unhex "03020800") 0)
+  (v "bit-last-bad-many" (o/unhex "03050311223341") 0)
+  (v "bit-unused-1-ok" (o/unhex "03020102") 0)
+  (v "bit-unused-1-bad" (o/unhex "03020103") 0)
+  (v "bit-unused-2-ok" (o/unhex "03020204") 0)
+  (v "bit-unused-2-bad" (o/unhex "03020206") 0)
+  (v "bit-unused-3-ok" (o/unhex "03020308") 0)
+  (v "bit-unused-3-bad" (o/unhex "0302030c") 0)
+  (v "bit-unused-4-ok" (o/unhex "03020410") 0)
+  (v "bit-unused-4-bad" (o/unhex "03020418") 0)
+  (v "bit-unused-5-ok" (o/unhex "03020520") 0)
+  (v "bit-unused-5-bad" (o/unhex "03020530") 0)
+  (v "bit-unused-6-ok" (o/unhex "03020640") 0)
+  (v "bit-unused-6-bad" (o/unhex "03020660") 0)
+  (v "bit-unused-7-ok" (o/unhex "03020780") 0)
+  (v "bit-unused-7-bad" (o/unhex "030207c0") 0)
+  (v "oid-empty" (o/unhex "0600") 0)
+  (v "oid-39" (o/unhex "060127") 0)
+  (v "oid-40" (o/unhex "060128") 0)
+  (v "oid-80" (o/unhex "060150") 0)
+  (v "oid-127" (o/unhex "06017f") 0)
+  (v "oid-128" (o/unhex "06028100") 0)
+  (v "oid-arcs-127-128" (o/unhex "06042a7f8100") 0)
+  (v "oid-arcs-16383" (o/unhex "06032aff7f") 0)
+  (v "oid-arcs-16384" (o/unhex "06042a818000") 0)
+  (v "oid-max-first" (o/unhex "06098fffffffffffffff7f") 0)
+  (v "oid-max-middle" (o/unhex "060b2a8fffffffffffffff7f03") 0)
+  (v "oid-max-last" (o/unhex "060b2a038fffffffffffffff7f") 0)
+  (v "oid-over-first" (o/unhex "0609908080808080808000") 0)
+  (v "oid-over-middle" (o/unhex "060b2a90808080808080800003") 0)
+  (v "oid-over-last" (o/unhex "060b2a03908080808080808000") 0)
+  (v "oid-leading-first" (o/unhex "06028001") 0)
+  (v "oid-leading-middle" (o/unhex "06042a800103") 0)
+  (v "oid-leading-last" (o/unhex "06042a038001") 0)
+  (v "oid-cut-first" (o/unhex "060181") 0)
+  (v "oid-cut-later" (o/unhex "06022a81") 0)
+  (v "oid-many" (o/unhex "061e2a0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d") 0)
+  (v "bad-value-first" (o/unhex "30080101010500020101") 0)
+  (v "bad-value-middle" (o/unhex "30080500010101020101") 0)
+  (v "bad-value-last" (o/unhex "30080500020101010101") 0)
+  (v "bad-deep" (o/unhex "300c050030060201010501780500") 0)
+  )
+
+;; UTF-8, printable and IA5 strings: sampled sequence widths beside the
+;; code point edges, overlong, surrogate and cut sequences at sampled
+;; positions, and high or control bytes just inside the value.
+(def- string-rows () -> nil !io
+  (v "utf8-empty" (o/unhex "0c00") 0)
+  (v "utf8-ascii" (o/unhex "0c8180000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f") 0)
+  (v "utf8-2-min" (o/unhex "0c02c280") 0)
+  (v "utf8-2-max" (o/unhex "0c02dfbf") 0)
+  (v "utf8-3-min" (o/unhex "0c03e0a080") 0)
+  (v "utf8-3-d7ff" (o/unhex "0c03ed9fbf") 0)
+  (v "utf8-3-e000" (o/unhex "0c03ee8080") 0)
+  (v "utf8-4-min" (o/unhex "0c04f0908080") 0)
+  (v "utf8-4-max" (o/unhex "0c04f48fbfbf") 0)
+  (v "utf8-overlong-2" (o/unhex "0c02c080") 0)
+  (v "utf8-overlong-c1" (o/unhex "0c02c1bf") 0)
+  (v "utf8-overlong-3" (o/unhex "0c03e09fbf") 0)
+  (v "utf8-overlong-4" (o/unhex "0c04f08fbfbf") 0)
+  (v "utf8-surrogate-lo" (o/unhex "0c03eda080") 0)
+  (v "utf8-surrogate-hi" (o/unhex "0c03edbfbf") 0)
+  (v "utf8-past-max" (o/unhex "0c04f4908080") 0)
+  (v "utf8-f5" (o/unhex "0c04f5808080") 0)
+  (v "utf8-ff" (o/unhex "0c01ff") 0)
+  (v "utf8-cont-80" (o/unhex "0c0180") 0)
+  (v "utf8-cut-2" (o/unhex "0c01c2") 0)
+  (v "utf8-cut-3" (o/unhex "0c02e180") 0)
+  (v "utf8-cut-4" (o/unhex "0c03f09080") 0)
+  (v "utf8-bad-cont-2" (o/unhex "0c02c27f") 0)
+  (v "utf8-bad-cont-2-hi" (o/unhex "0c02c2c0") 0)
+  (v "utf8-bad-cont-3b" (o/unhex "0c03e18041") 0)
+  (v "utf8-bad-cont-4c" (o/unhex "0c04f0908041") 0)
+  (v "utf8-bad-first" (o/unhex "0c04ff616263") 0)
+  (v "utf8-bad-middle" (o/unhex "0c046162ff63") 0)
+  (v "utf8-bad-last" (o/unhex "0c04616263ff") 0)
+  (v "utf8-bad-in-seq-last" (o/unhex "3007050005000c01c2") 0)
+  (v "printable-all" (o/unhex "134a202728292b2c2d2e2f303132333435363738393a3d3f4142434445464748494a4b4c4d4e4f505152535455565758595a6162636465666768696a6b6c6d6e6f707172737475767778797a") 0)
+  (v "printable-empty" (o/unhex "1300") 0)
+  (v "printable-bad-first" (o/unhex "130440616263") 0)
+  (v "printable-bad-middle" (o/unhex "130461624063") 0)
+  (v "printable-bad-last" (o/unhex "130461626340") 0)
+  (v "printable-high" (o/unhex "1303618062") 0)
+  (v "ia5-all" (o/unhex "168180000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f") 0)
+  (v "ia5-empty" (o/unhex "1600") 0)
+  (v "ia5-bad-first" (o/unhex "1603ff6162") 0)
+  (v "ia5-bad-middle" (o/unhex "1603618062") 0)
+  (v "ia5-bad-last" (o/unhex "16036162ff") 0)
+  )
+
+;; UTC and generalized times around sampled calendar boundaries, field
+;; edges and non-digits in sampled positions, the closing letter, and
+;; fractions with sampled digits and endings.
+(def- time-rows () -> nil !io
+  (v "utc-ok-260101000000Z" (o/unhex "170d3236303130313030303030305a") 0)
+  (v "utc-ok-491231235959Z" (o/unhex "170d3439313233313233353935395a") 0)
+  (v "utc-ok-500101000000Z" (o/unhex "170d3530303130313030303030305a") 0)
+  (v "utc-ok-991231235959Z" (o/unhex "170d3939313233313233353935395a") 0)
+  (v "utc-ok-000229120000Z" (o/unhex "170d3030303232393132303030305a") 0)
+  (v "utc-ok-040229000000Z" (o/unhex "170d3034303232393030303030305a") 0)
+  (v "utc-ok-260131000000Z" (o/unhex "170d3236303133313030303030305a") 0)
+  (v "utc-ok-260101235959Z" (o/unhex "170d3236303130313233353935395a") 0)
+  (v "utc-nonleap" (o/unhex "170d3031303232393030303030305a") 0)
+  (v "utc-1950-feb29" (o/unhex "170d3530303232393030303030305a") 0)
+  (v "utc-1999-feb29" (o/unhex "170d3939303232393030303030305a") 0)
+  (v "utc-feb30" (o/unhex "170d3230303233303030303030305a") 0)
+  (v "utc-apr31" (o/unhex "170d3236303433313030303030305a") 0)
+  (v "utc-jan32" (o/unhex "170d3236303133323030303030305a") 0)
+  (v "utc-month-00" (o/unhex "170d3236303030313030303030305a") 0)
+  (v "utc-month-13" (o/unhex "170d3236313330313030303030305a") 0)
+  (v "utc-day-00" (o/unhex "170d3236303130303030303030305a") 0)
+  (v "utc-hour-24" (o/unhex "170d3236303130313234303030305a") 0)
+  (v "utc-min-60" (o/unhex "170d3236303130313030363030305a") 0)
+  (v "utc-sec-60" (o/unhex "170d3236303130313030303036305a") 0)
+  (v "utc-lower-z" (o/unhex "170d3236303130313030303030307a") 0)
+  (v "utc-short" (o/unhex "170c323630313031303030303030") 0)
+  (v "utc-long" (o/unhex "170e323630313031303030303030305a") 0)
+  (v "utc-digit-y0" (o/unhex "170d6136303130313030303030305a") 0)
+  (v "utc-digit-m" (o/unhex "170d3236613130313030303030305a") 0)
+  (v "utc-digit-d" (o/unhex "170d3236303161313030303030305a") 0)
+  (v "utc-digit-h" (o/unhex "170d3236303130316130303030305a") 0)
+  (v "utc-digit-s" (o/unhex "170d3236303130313030303061305a") 0)
+  (v "gen-ok-20260101000000Z" (o/unhex "180f32303236303130313030303030305a") 0)
+  (v "gen-ok-00010101000000Z" (o/unhex "180f30303031303130313030303030305a") 0)
+  (v "gen-ok-99991231235959Z" (o/unhex "180f39393939313233313233353935395a") 0)
+  (v "gen-ok-20000229000000Z" (o/unhex "180f32303030303232393030303030305a") 0)
+  (v "gen-ok-24000229000000Z" (o/unhex "180f32343030303232393030303030305a") 0)
+  (v "gen-ok-20240229000000Z" (o/unhex "180f32303234303232393030303030305a") 0)
+  (v "gen-ok-19000228000000Z" (o/unhex "180f31393030303232383030303030305a") 0)
+  (v "gen-ok-21000228000000Z" (o/unhex "180f32313030303232383030303030305a") 0)
+  (v "gen-ok-20260430000000Z" (o/unhex "180f32303236303433303030303030305a") 0)
+  (v "gen-ok-20260101000000p1Z" (o/unhex "181132303236303130313030303030302e315a") 0)
+  (v "gen-ok-20260101000000p123Z" (o/unhex "181332303236303130313030303030302e3132335a") 0)
+  (v "gen-ok-20260101000000p01Z" (o/unhex "181232303236303130313030303030302e30315a") 0)
+  (v "gen-ok-20260101000000p101Z" (o/unhex "181332303236303130313030303030302e3130315a") 0)
+  (v "gen-ok-20260101000000p123456789Z" (o/unhex "181932303236303130313030303030302e3132333435363738395a") 0)
+  (v "gen-1900-feb29" (o/unhex "180f31393030303232393030303030305a") 0)
+  (v "gen-2100-feb29" (o/unhex "180f32313030303232393030303030305a") 0)
+  (v "gen-nonleap" (o/unhex "180f32303233303232393030303030305a") 0)
+  (v "gen-feb30" (o/unhex "180f32303234303233303030303030305a") 0)
+  (v "gen-apr31" (o/unhex "180f32303236303433313030303030305a") 0)
+  (v "gen-month-00" (o/unhex "180f32303236303030313030303030305a") 0)
+  (v "gen-month-13" (o/unhex "180f32303236313330313030303030305a") 0)
+  (v "gen-day-00" (o/unhex "180f32303236303130303030303030305a") 0)
+  (v "gen-day-32" (o/unhex "180f32303236303133323030303030305a") 0)
+  (v "gen-hour-24" (o/unhex "180f32303236303130313234303030305a") 0)
+  (v "gen-min-60" (o/unhex "180f32303236303130313030363030305a") 0)
+  (v "gen-sec-60" (o/unhex "180f32303236303130313030303036305a") 0)
+  (v "gen-short" (o/unhex "180e323032363031303130303030305a") 0)
+  (v "gen-lower-z" (o/unhex "180f32303236303130313030303030307a") 0)
+  (v "gen-offset" (o/unhex "181332303236303130313030303030302b30303030") 0)
+  (v "gen-z-extra" (o/unhex "181032303236303130313030303030305a58") 0)
+  (v "gen-frac-trailing-zero" (o/unhex "181332303236303130313030303030302e3132305a") 0)
+  (v "gen-frac-zero" (o/unhex "181132303236303130313030303030302e305a") 0)
+  (v "gen-frac-empty" (o/unhex "181032303236303130313030303030302e5a") 0)
+  (v "gen-frac-no-z" (o/unhex "181032303236303130313030303030302e31") 0)
+  (v "gen-frac-bad-end" (o/unhex "181132303236303130313030303030302e3158") 0)
+  (v "gen-frac-letter" (o/unhex "181132303236303130313030303030302e615a") 0)
+  (v "gen-digit-y0" (o/unhex "180f61303236303130313030303030305a") 0)
+  (v "gen-digit-y3" (o/unhex "180f32303261303130313030303030305a") 0)
+  (v "gen-digit-y2-low" (o/unhex "180f32302f36303130313030303030305a") 0)
+  (v "gen-digit-s2" (o/unhex "180f32303236303130313030303030615a") 0)
+  (v "times-in-seq" (o/unhex "3022170d3230303232393030303030305a181132303236303130313030303030302e355a") 0)
+  )
+
+;; Known types with the sampled constructed bit, unknown universal types,
+;; application, context and private items holding children or unchecked
+;; bytes, repeated and empty children, and nesting at sampled depths.
+(def- structure-rows () -> nil !io
+  (v "known-1-ctor" (o/unhex "2100") 0)
+  (v "known-24-ctor" (o/unhex "3800") 0)
+  (v "seq-primitive" (o/unhex "1000") 0)
+  (v "set-primitive" (o/unhex "1100") 0)
+  (v "unknown-0" (o/unhex "000161") 0)
+  (v "unknown-7" (o/unhex "070161") 0)
+  (v "unknown-7-any" (o/unhex "0702ff80") 4)
+  (v "unknown-30" (o/unhex "1e0161") 0)
+  (v "unknown-30-any" (o/unhex "1e02ff80") 4)
+  (v "unknown-ctor" (o/unhex "27020500") 0)
+  (v "unknown-ctor-any" (o/unhex "27050500020102") 4)
+  (v "unknown-ctor-bad-child" (o/unhex "2703010101") 4)
+  (v "unknown-high-ctor-any" (o/unhex "3f8768020500") 4)
+  (v "ctx-ctor-children" (o/unhex "a3080500020101040178") 0)
+  (v "ctx-ctor-bad-middle" (o/unhex "a30705000101020500") 0)
+  (v "priv-ctor-nested" (o/unhex "e1083106020100020101") 0)
+  (v "seq-repeated" (o/unhex "301b020107020107020107020107020107020107020107020107020107") 0)
+  (v "seq-empty-first" (o/unhex "3006300005000500") 0)
+  (v "seq-empty-middle" (o/unhex "3006050030000500") 0)
+  (v "seq-empty-last" (o/unhex "3006050005003000") 0)
+  (v "cert-like" (o/unhex "305c3050a003020102020301e240300d06092a864886f70d01010b05003110300e06035504030c076578616d706c65301e170d3236303130313030303030305a170d3330303130313030303030305a0303008001300406022a03030200ff") 0)
+  (v "deep-context" (o/unhex "a00da00ba009a007a005a003020101") 0)
+  (v "deep-mixed" (o/unhex "300da0093107020100300205000500") 0)
+  (v "many-100" (o/unhex "3081c80500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500") 0)
+  (v "trailing-null" (o/unhex "05000500") 0)
+  (v "trailing-high" (o/unhex "020101ff80") 0)
+  )
+
+;; Sets whose children repeat, ascend or descend at the first, middle and
+;; last pairs, constructed neighbours beside primitive ones, nested sets,
+;; and the same sampled shapes under the other flag settings.
+(def- set-rows () -> nil !io
+  (v "set-sorted" (o/unhex "31100101ff02010002010104016105003000") 0)
+  (v "set-equal-first" (o/unhex "31080201000201000500") 0)
+  (v "set-equal-middle" (o/unhex "310b0101ff0201000201000500") 0)
+  (v "set-equal-last" (o/unhex "310a0101ff02010005000500") 0)
+  (v "set-equal-ctor" (o/unhex "31083002050030020500") 0)
+  (v "set-down-first" (o/unhex "31080201010201000500") 0)
+  (v "set-down-middle" (o/unhex "310b0101ff0201020201010500") 0)
+  (v "set-down-last" (o/unhex "310c0101ff020100020102020101") 0)
+  (v "set-down-ctor-child" (o/unhex "310480003000") 0)
+  (v "set-ctor-then-prim" (o/unhex "31053000020100") 0)
+  (v "set-prim-then-ctor" (o/unhex "31050201003000") 0)
+  (v "set-ctor-sorted" (o/unhex "3108300030020500a000") 0)
+  (v "set-length-down" (o/unhex "31070402616104017a") 0)
+  (v "set-content-down-high" (o/unhex "31060401ff040161") 0)
+  (v "set-nested-sorted" (o/unhex "300f310602010002010131050101ff0500") 0)
+  (v "set-nested-down-first" (o/unhex "300a31060201010201000500") 0)
+  (v "set-nested-down-last" (o/unhex "300a05003106020101020100") 0)
+  (v "set-in-set-down" (o/unhex "31083106020101020100") 0)
+  (v "set-unsorted-flag" (o/unhex "31080500020101020100") 2)
+  (v "seq-unsorted" (o/unhex "300a05000201010201003000") 0)
+  (v "set-high-tags-down" (o/unhex "31079f8100009f1f00") 0)
+  (v "flags-a-0" (o/unhex "310507000201000500") 0)
+  (v "flags-a-1" (o/unhex "310507000201000500") 1)
+  (v "flags-a-2" (o/unhex "310507000201000500") 2)
+  (v "flags-a-3" (o/unhex "310507000201000500") 3)
+  (v "flags-a-4" (o/unhex "310507000201000500") 4)
+  (v "flags-a-5" (o/unhex "310507000201000500") 5)
+  (v "flags-a-6" (o/unhex "310507000201000500") 6)
+  (v "flags-a-7" (o/unhex "310507000201000500") 7)
+  (v "flags-b-0" (o/unhex "31080201010201000700ff") 0)
+  (v "flags-b-1" (o/unhex "31080201010201000700ff") 1)
+  (v "flags-b-2" (o/unhex "31080201010201000700ff") 2)
+  (v "flags-b-3" (o/unhex "31080201010201000700ff") 3)
+  (v "flags-b-4" (o/unhex "31080201010201000700ff") 4)
+  (v "flags-b-5" (o/unhex "31080201010201000700ff") 5)
+  (v "flags-b-6" (o/unhex "31080201010201000700ff") 6)
+  (v "flags-b-7" (o/unhex "31080201010201000700ff") 7)
+  (v "trailing-allowed" (o/unhex "05000500") 1)
+  (v "trailing-allowed-junk" (o/unhex "020101ff8000") 1)
+  (v "trailing-allowed-seq" (o/unhex "30020500040378797a") 1)
+  (v "any-and-trailing" (o/unhex "0701610500") 5)
+  (v "all-flags-clean" (o/unhex "30020500") 7)
+  )
+
+;; Length, depth and item budgets below, at and above the sampled inputs,
+;; including a zero budget, breadth that resets depth, nesting past the
+;; allocating call's first buffer, and faults beside a budget.
+(def- budget-rows () -> nil !io
+  (vb "budget-ml-under" (o/unhex "3009050002010130020500") 0 10 16 1000)
+  (vb "budget-ml-exact" (o/unhex "3009050002010130020500") 0 11 16 1000)
+  (vb "budget-ml-over" (o/unhex "3009050002010130020500") 0 12 16 1000)
+  (vb "budget-ml-zero" (o/unhex "3009050002010130020500") 0 0 16 1000)
+  (vb "budget-mi-0" (o/unhex "3009050002010130020500") 0 100000 16 0)
+  (vb "budget-mi-1" (o/unhex "3009050002010130020500") 0 100000 16 1)
+  (vb "budget-mi-4" (o/unhex "3009050002010130020500") 0 100000 16 4)
+  (vb "budget-mi-5" (o/unhex "3009050002010130020500") 0 100000 16 5)
+  (vb "budget-md-0" (o/unhex "3009050002010130020500") 0 100000 0 1000)
+  (vb "budget-md-1" (o/unhex "3009050002010130020500") 0 100000 1 1000)
+  (vb "budget-md-2" (o/unhex "3009050002010130020500") 0 100000 2 1000)
+  (vb "budget-md0-prim" (o/unhex "020101") 0 100000 0 1000)
+  (vb "budget-md0-empty-ctor" (o/unhex "3000") 0 100000 0 1000)
+  (vb "budget-md0-ctx-ctor" (o/unhex "a000") 0 100000 0 1000)
+  (vb "budget-ml0-empty" "" 0 0 16 1000)
+  (vb "budget-ml-bad-first" (o/unhex "30050101010500") 0 3 16 1000)
+  (vb "budget-breadth-md2" (o/unhex "3012300430020500300430020500300430020500") 0 100000 2 1000)
+  (vb "budget-breadth-md3" (o/unhex "3012300430020500300430020500300430020500") 0 100000 3 1000)
+  (vb "budget-breadth-mi10" (o/unhex "3012300430020500300430020500300430020500") 0 100000 16 10)
+  (vb "budget-items-64-64" (o/unhex "3081800500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500") 0 100000 16 64)
+  (vb "budget-items-64-65" (o/unhex "3081800500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500050005000500") 0 100000 16 65)
+  (vb "budget-fault-at-item" (o/unhex "30050101010500") 0 100000 16 1)
+  (vb "budget-fault-after-item" (o/unhex "30050101010500") 0 100000 16 2)
+  (vb "budget-fault-late-mi3" (o/unhex "300705000500010101") 0 100000 16 3)
+  (vb "budget-fault-late-mi4" (o/unhex "300705000500010101") 0 100000 16 4)
+  (vb "budget-fault-depth-1" (o/unhex "30053003010101") 0 100000 1 1000)
+  (vb "budget-fault-depth-2" (o/unhex "30053003010101") 0 100000 2 1000)
+  (vb "budget-order-mi2" (o/unhex "3106020101020100") 0 100000 16 2)
+  (vb "budget-deep-64-md63" (o/unhex "308180307e307c307a30783076307430723070306e306c306a30683066306430623060305e305c305a30583056305430523050304e304c304a30483046304430423040303e303c303a30383036303430323030302e302c302a30283026302430223020301e301c301a30183016301430123010300e300c300a30083006300430020500") 0 100000 63 1000)
+  (vb "budget-deep-64-md64" (o/unhex "308180307e307c307a30783076307430723070306e306c306a30683066306430623060305e305c305a30583056305430523050304e304c304a30483046304430423040303e303c303a30383036303430323030302e302c302a30283026302430223020301e301c301a30183016301430123010300e300c300a30083006300430020500") 0 100000 64 1000)
+  (vb "budget-deep-65-md64" (o/unhex "308183308180307e307c307a30783076307430723070306e306c306a30683066306430623060305e305c305a30583056305430523050304e304c304a30483046304430423040303e303c303a30383036303430323030302e302c302a30283026302430223020301e301c301a30183016301430123010300e300c300a30083006300430020500") 0 100000 64 1000)
+  (vb "budget-deep-65-md65" (o/unhex "308183308180307e307c307a30783076307430723070306e306c306a30683066306430623060305e305c305a30583056305430523050304e304c304a30483046304430423040303e303c303a30383036303430323030302e302c302a30283026302430223020301e301c301a30183016301430123010300e300c300a30083006300430020500") 0 100000 65 1000)
+  (vb "budget-deep-65-md70" (o/unhex "308183308180307e307c307a30783076307430723070306e306c306a30683066306430623060305e305c305a30583056305430523050304e304c304a30483046304430423040303e303c303a30383036303430323030302e302c302a30283026302430223020301e301c301a30183016301430123010300e300c300a30083006300430020500") 0 100000 70 1000)
+  (vb "budget-deep-65-mi65" (o/unhex "308183308180307e307c307a30783076307430723070306e306c306a30683066306430623060305e305c305a30583056305430523050304e304c304a30483046304430423040303e303c303a30383036303430323030302e302c302a30283026302430223020301e301c301a30183016301430123010300e300c300a30083006300430020500") 0 100000 65 65)
+  (vb "budget-deep-65-mi66" (o/unhex "308183308180307e307c307a30783076307430723070306e306c306a30683066306430623060305e305c305a30583056305430523050304e304c304a30483046304430423040303e303c303a30383036303430323030302e302c302a30283026302430223020301e301c301a30183016301430123010300e300c300a30083006300430020500") 0 100000 65 66)
+  (vb "budget-deep-65-any" (o/unhex "308183308180307e307c307a30783076307430723070306e306c306a30683066306430623060305e305c305a30583056305430523050304e304c304a30483046304430423040303e303c303a30383036303430323030302e302c302a30283026302430223020301e301c301a30183016301430123010300e300c300a30083006300430020700") 4 100000 65 1000)
+  (vb "budget-huge-mi" (o/unhex "3009050002010130020500") 0 100000 16 1152921504606846975)
+  )
+
+;; Explicit spans whose completing byte sits just past the end, high bytes
+;; just past and just inside a span, spans meeting either end of the buffer,
+;; bad bounds, budgets and flags with wide scalars, short and reused work.
+(def- span-rows () -> nil !io
+  (xspan "span-content-past" (o/unhex "58595a0403616263") 3 7 0 100000 16 1000 102)
+  (xspan "span-content-exact" (o/unhex "58595a0403616263") 3 8 0 100000 16 1000 102)
+  (xspan "span-tag-past" (o/unhex "58595a9f1f00") 3 4 0 100000 16 1000 102)
+  (xspan "span-tag-digit-past" (o/unhex "58595a9f810000") 3 5 0 100000 16 1000 102)
+  (xspan "span-length-past" (o/unhex "58595a0400") 3 4 0 100000 16 1000 102)
+  (xspan "span-longlen-past" (o/unhex "58595a0481806161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 3 5 0 100000 16 1000 102)
+  (xspan "span-utf8-high-past" (o/unhex "58595a0c01c3a9") 3 6 0 100000 16 1000 102)
+  (xspan "span-utf8-high-inside" (o/unhex "58595a0c02c3a9ff") 3 7 0 100000 16 1000 102)
+  (xspan "span-oid-cont-past" (o/unhex "58595a06018101") 3 6 0 100000 16 1000 102)
+  (xspan "span-time-z-past" (o/unhex "58595a170d3236303130313030303030305a") 3 17 0 100000 16 1000 102)
+  (xspan "span-ia5-high-past" (o/unhex "58595a160161ff") 3 6 0 100000 16 1000 102)
+  (xspan "span-ia5-high-inside" (o/unhex "58595a160261ff") 3 7 0 100000 16 1000 102)
+  (xspan "span-child-past" (o/unhex "58595a300305000500") 3 8 0 100000 16 1000 102)
+  (xspan "span-trailing-past" (o/unhex "58595a05000500") 3 5 0 100000 16 1000 102)
+  (xspan "span-at-end" (o/unhex "58595a0500") 3 5 0 100000 16 1000 102)
+  (xspan "span-empty-start" (o/unhex "0500") 0 0 0 100000 16 1000 102)
+  (xspan "span-empty-end" (o/unhex "0500") 2 2 0 100000 16 1000 102)
+  (xspan "span-high-prefix" (o/unhex "ff8000020101ff") 3 6 0 100000 16 1000 102)
+  (xspan "bounds-neg-start" (o/unhex "58595a3002050051") -1 7 0 100000 16 1000 102)
+  (xspan "bounds-neg-end" (o/unhex "58595a3002050051") 3 -1 0 100000 16 1000 102)
+  (xspan "bounds-reversed" (o/unhex "58595a3002050051") 7 3 0 100000 16 1000 102)
+  (xspan "bounds-past-end" (o/unhex "58595a3002050051") 3 9 0 100000 16 1000 102)
+  (xspan "bounds-fixmax-start" (o/unhex "58595a3002050051") 1152921504606846975 1152921504606846975 0 100000 16 1000 102)
+  (xspan "bounds-fixmin-end" (o/unhex "58595a3002050051") 3 -1152921504606846976 0 100000 16 1000 102)
+  (xspan "bounds-fixmin-start" (o/unhex "58595a3002050051") -1152921504606846976 7 0 100000 16 1000 102)
+  (xspan "args-ml-neg" (o/unhex "58595a3002050051") 3 7 0 -1 16 1000 102)
+  (xspan "args-md-neg" (o/unhex "58595a3002050051") 3 7 0 100000 -1 1000 102)
+  (xspan "args-mi-neg" (o/unhex "58595a3002050051") 3 7 0 100000 16 -1 102)
+  (xspan "args-flags-neg" (o/unhex "58595a3002050051") 3 7 -1 100000 16 1000 102)
+  (xspan "args-flags-8" (o/unhex "58595a3002050051") 3 7 8 100000 16 1000 102)
+  (xspan "args-flags-fixmax" (o/unhex "58595a3002050051") 3 7 1152921504606846975 100000 16 1000 102)
+  (xspan "args-md-huge" (o/unhex "58595a3002050051") 3 7 0 100000 1152921504606846975 1000 102)
+  (xspan "args-md-workmax" (o/unhex "58595a3002050051") 3 7 0 100000 6710882 1000 102)
+  (xspan "args-md-over-work" (o/unhex "58595a3002050051") 3 7 0 100000 100 1000 102)
+  (xspan "args-ml-fixmax" (o/unhex "58595a3002050051") 3 7 0 1152921504606846975 16 1000 102)
+  (xspan "args-mi-fixmax" (o/unhex "58595a3002050051") 3 7 0 100000 16 1152921504606846975 102)
+  (xspan "work-18" (o/unhex "58595a3002050051") 3 7 0 100000 16 1000 18)
+  (xspan "work-0" (o/unhex "58595a3002050051") 3 7 0 100000 16 1000 0)
+  (xspan "work-18-bad-args" (o/unhex "58595a3002050051") -1 7 0 100000 16 1000 18)
+  (xspan "work-19-md0-seq" (o/unhex "58595a3002050051") 3 7 0 100000 0 1000 19)
+  (xspan "work-23-md1" (o/unhex "58595a3002050051") 3 7 0 100000 1 1000 23)
+  (xspan "work-24-md1" (o/unhex "58595a3002050051") 3 7 0 100000 1 1000 24)
+  (xspan "work-19-md0-prim" (o/unhex "58595a020101") 3 6 0 100000 0 1000 19)
+  (xspan "work-28-md2" (o/unhex "58595a300430020500") 3 9 0 100000 2 1000 28)
+  (xspan "work-29-md2" (o/unhex "58595a300430020500") 3 9 0 100000 2 1000 29)
+  (vseq "reuse-ok-bad" (o/unhex "30020500") 0 (o/unhex "010101") 0)
+  (vseq "reuse-bad-ok" (o/unhex "010101") 0 (o/unhex "300405000500") 0)
+  (vseq "reuse-deep-shallow" (o/unhex "301430123010300e300c300a30083006300430020500") 0 (o/unhex "0500") 0)
+  (vwide "work-wide-pos" (o/unhex "30050500020101") 1 24 9223372036854775807)
+  (vwide "work-wide-neg" (o/unhex "300430020500") 2 29 -9223372036854775808)
+  (vwide "work-wide-bad" (o/unhex "010101") 0 19 1152921504606846976)
+  )
+
+;; Single cursor steps over good and damaged headers and unchecked values,
+;; cursor bounds and record sizes, chains of siblings that run to an ending
+;; or an error at sampled positions, and integrated walks through nesting.
+(def- cursor-rows () -> nil !io
+  (cu "cur-null" (o/unhex "0500"))
+  (cu "cur-seq" (o/unhex "30050500020101"))
+  (cu "cur-bad-value" (o/unhex "010101"))
+  (cu "cur-high-tag" (o/unhex "9f81000178"))
+  (cu "cur-max-tag" (o/unhex "9f8fffffffffffffff7f00"))
+  (cu "cur-long-128" (o/unhex "0481806161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"))
+  (cu "cur-indefinite" (o/unhex "30800500"))
+  (cu "cur-nonminimal" (o/unhex "0481026162"))
+  (cu "cur-leading-tag" (o/unhex "9f801f00"))
+  (cu "cur-tag-over" (o/unhex "9f90808080808080800000"))
+  (cu "cur-past" (o/unhex "04056162"))
+  (cx "curx-end" (o/unhex "58595a3005050002010151") 3 3 12)
+  (cx "curx-at-len" (o/unhex "58595a3005050002010151") 11 11 12)
+  (cx "curx-neg-pos" (o/unhex "58595a3005050002010151") -1 10 12)
+  (cx "curx-neg-end" (o/unhex "58595a3005050002010151") 3 -1 12)
+  (cx "curx-reversed" (o/unhex "58595a3005050002010151") 10 3 12)
+  (cx "curx-past-end" (o/unhex "58595a3005050002010151") 3 12 12)
+  (cx "curx-fixmax" (o/unhex "58595a3005050002010151") 1152921504606846975 1152921504606846975 12)
+  (cx "curx-fixmin" (o/unhex "58595a3005050002010151") -1152921504606846976 10 12)
+  (cx "curx-exact-9" (o/unhex "58595a3005050002010151") 3 10 9)
+  (cx "curx-short-8" (o/unhex "58595a3005050002010151") 3 10 8)
+  (cx "curx-short-8-bad" (o/unhex "58595a3005050002010151") -1 10 8)
+  (cx "curx-child" (o/unhex "58595a3005050002010151") 5 10 12)
+  (cx "curx-child-2" (o/unhex "58595a3005050002010151") 7 10 12)
+  (cx "curx-content-past" (o/unhex "58595a0403616263") 3 7 12)
+  (cx "curx-tag-past" (o/unhex "58595a9f1f00") 3 4 12)
+  (cx "curx-length-past" (o/unhex "58595a0400") 3 4 12)
+  (cx "curx-longlen-past" (o/unhex "58595a0481806161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 3 5 12)
+  (cx "curx-high-inside" (o/unhex "58595a0401ff") 3 6 12)
+  (cc "chain-empty" "")
+  (cc "chain-siblings" (o/unhex "0500020101040261620101ff"))
+  (cc "chain-bad-values" (o/unhex "010101020200010500"))
+  (cc "chain-fault-first" (o/unhex "048005000500"))
+  (cc "chain-fault-middle" (o/unhex "050004800500"))
+  (cc "chain-fault-last" (o/unhex "050005000480"))
+  (cc "chain-cut-last" (o/unhex "0500020101040561"))
+  (wk "walk-seq" (o/unhex "30080500020101040178"))
+  (wk "walk-nested" (o/unhex "301330020500a00302010231060201000201013000"))
+  (wk "walk-fault-inside" (o/unhex "30080500300204800500"))
+  (wk "walk-fault-first-child" (o/unhex "30069f801f000500"))
+  (cseq "cur-reuse-ok-bad" (o/unhex "30020500") (o/unhex "0480"))
+  (cseq "cur-reuse-bad-ok" (o/unhex "0480") (o/unhex "020101"))
+  (cseq "cur-reuse-ok-ok" (o/unhex "0403616263") (o/unhex "0500"))
+  (cwide "cur-wide-pos" (o/unhex "30020500") 9223372036854775807)
+  (cwide "cur-wide-neg" (o/unhex "0480") -9223372036854775808)
+  )
+
+;; Wire sizes beside the sampled tag, length and total-size edges, and
+;; arguments outside the sampled ranges, wide scalars included.
+(def- size-rows () -> nil !io
+  (nrow "sz-tlv-tags" (list (l/asn1-tlv-wire-size 0 0 0 0) (l/asn1-tlv-wire-size 0 0 30 0) (l/asn1-tlv-wire-size 0 0 31 0) (l/asn1-tlv-wire-size 2 1 127 0) (l/asn1-tlv-wire-size 2 1 128 0) (l/asn1-tlv-wire-size 3 0 16383 0) (l/asn1-tlv-wire-size 3 0 16384 0) (l/asn1-tlv-wire-size 1 0 9007199254740991 0) (l/asn1-tlv-wire-size 1 0 1152921504606846974 0) (l/asn1-tlv-wire-size 1 0 1152921504606846975 0) (l/asn1-tlv-wire-size 3 1 1152921504606846975 0)))
+  (nrow "sz-tlv-lengths" (list (l/asn1-tlv-wire-size 0 0 4 0) (l/asn1-tlv-wire-size 0 0 4 1) (l/asn1-tlv-wire-size 0 0 4 126) (l/asn1-tlv-wire-size 0 0 4 127) (l/asn1-tlv-wire-size 0 0 4 128) (l/asn1-tlv-wire-size 0 0 4 129) (l/asn1-tlv-wire-size 0 0 4 254) (l/asn1-tlv-wire-size 0 0 4 255) (l/asn1-tlv-wire-size 0 0 4 256) (l/asn1-tlv-wire-size 0 0 4 65535) (l/asn1-tlv-wire-size 0 0 4 65536) (l/asn1-tlv-wire-size 0 0 4 16777215) (l/asn1-tlv-wire-size 0 0 4 16777216)))
+  (nrow "sz-tlv-limits" (list (l/asn1-tlv-wire-size 0 0 4 1152921504606846965) (l/asn1-tlv-wire-size 0 0 4 1152921504606846966) (l/asn1-tlv-wire-size 0 0 4 1152921504606846975) (l/asn1-tlv-wire-size 0 0 1152921504606846975 1152921504606846956) (l/asn1-tlv-wire-size 0 0 1152921504606846975 1152921504606846957) (l/asn1-tlv-wire-size 2 1 31 1152921504606846964) (l/asn1-tlv-wire-size 2 1 31 1152921504606846965)))
+  (nrow "sz-tlv-bad" (list (l/asn1-tlv-wire-size -1 0 4 0) (l/asn1-tlv-wire-size 4 0 4 0) (l/asn1-tlv-wire-size 1152921504606846975 0 4 0) (l/asn1-tlv-wire-size -1152921504606846976 0 4 0) (l/asn1-tlv-wire-size 0 -1 4 0) (l/asn1-tlv-wire-size 0 2 4 0) (l/asn1-tlv-wire-size 0 1152921504606846975 4 0) (l/asn1-tlv-wire-size 0 0 -1 0) (l/asn1-tlv-wire-size 0 0 -1152921504606846976 0) (l/asn1-tlv-wire-size 0 0 4 -1) (l/asn1-tlv-wire-size 0 0 4 -1152921504606846976) (l/asn1-tlv-wire-size -1 -1 -1 -1)))
+  (nrow "sz-octet" (list (l/asn1-octet-wire-size -1152921504606846976) (l/asn1-octet-wire-size -1) (l/asn1-octet-wire-size 0) (l/asn1-octet-wire-size 1) (l/asn1-octet-wire-size 127) (l/asn1-octet-wire-size 128) (l/asn1-octet-wire-size 255) (l/asn1-octet-wire-size 256) (l/asn1-octet-wire-size 1152921504606846965) (l/asn1-octet-wire-size 1152921504606846966) (l/asn1-octet-wire-size 1152921504606846975)))
+  (nrow "sz-utf8" (list (l/asn1-utf8-wire-size -1152921504606846976) (l/asn1-utf8-wire-size -1) (l/asn1-utf8-wire-size 0) (l/asn1-utf8-wire-size 1) (l/asn1-utf8-wire-size 127) (l/asn1-utf8-wire-size 128) (l/asn1-utf8-wire-size 255) (l/asn1-utf8-wire-size 256) (l/asn1-utf8-wire-size 1152921504606846965) (l/asn1-utf8-wire-size 1152921504606846966) (l/asn1-utf8-wire-size 1152921504606846975)))
+  (nrow "sz-bitstr" (list (l/asn1-bitstr-wire-size 0 0) (l/asn1-bitstr-wire-size 0 1) (l/asn1-bitstr-wire-size 0 7) (l/asn1-bitstr-wire-size 0 8) (l/asn1-bitstr-wire-size 1 0) (l/asn1-bitstr-wire-size 1 7) (l/asn1-bitstr-wire-size 1 8) (l/asn1-bitstr-wire-size 1 -1) (l/asn1-bitstr-wire-size -1 0) (l/asn1-bitstr-wire-size 126 0) (l/asn1-bitstr-wire-size 127 0) (l/asn1-bitstr-wire-size 128 0) (l/asn1-bitstr-wire-size 1152921504606846964 0) (l/asn1-bitstr-wire-size 1152921504606846965 0) (l/asn1-bitstr-wire-size 1152921504606846974 0) (l/asn1-bitstr-wire-size 1152921504606846975 0) (l/asn1-bitstr-wire-size -1152921504606846976 0) (l/asn1-bitstr-wire-size 1 1152921504606846975) (l/asn1-bitstr-wire-size 1 -1152921504606846976)))
+  (nrow "sz-int" (list (l/asn1-int-wire-size 0) (l/asn1-int-wire-size 1) (l/asn1-int-wire-size 127) (l/asn1-int-wire-size 128) (l/asn1-int-wire-size 255) (l/asn1-int-wire-size 256) (l/asn1-int-wire-size -1) (l/asn1-int-wire-size -128) (l/asn1-int-wire-size -129) (l/asn1-int-wire-size 32767) (l/asn1-int-wire-size 32768) (l/asn1-int-wire-size -32768) (l/asn1-int-wire-size -32769) (l/asn1-int-wire-size 1152921504606846975) (l/asn1-int-wire-size 1152921504606846976) (l/asn1-int-wire-size -1152921504606846976) (l/asn1-int-wire-size -1152921504606846977) (l/asn1-int-wire-size 9223372036854775807) (l/asn1-int-wire-size -9223372036854775808) (l/asn1-int-wire-size 9223372036854775808) (l/asn1-int-wire-size -9223372036854775809) (l/asn1-int-wire-size 1267650600228229401496703205376) (l/asn1-int-wire-size -1267650600228229401496703205376)))
+  )
+
+;; Each writer at exact room and one byte less, at zero and nonzero
+;; offsets, with sampled classes, tags and length forms, source spans
+;; beside their buffers, and refused windows or arguments.
+(def- emit-rows () -> nil !io
+  (etlv "emit-tlv-exact" 2 1 3 (o/unhex "0500020101") 0 5 0 7)
+  (etlv "emit-tlv-one-less" 2 1 3 (o/unhex "0500020101") 0 5 0 6)
+  (etlv "emit-tlv-offset-exact" 2 1 3 (o/unhex "0500020101") 0 5 3 10)
+  (etlv "emit-tlv-offset-one-less" 2 1 3 (o/unhex "0500020101") 0 5 3 9)
+  (ebool "emit-bool-exact" t 0 3)
+  (ebool "emit-bool-one-less" t 0 2)
+  (ebool "emit-bool-offset-exact" t 3 6)
+  (ebool "emit-bool-offset-one-less" t 3 5)
+  (enull "emit-null-exact" 0 2)
+  (enull "emit-null-one-less" 0 1)
+  (enull "emit-null-offset-exact" 3 5)
+  (enull "emit-null-offset-one-less" 3 4)
+  (eint "emit-int-exact" 32768 0 5)
+  (eint "emit-int-one-less" 32768 0 4)
+  (eint "emit-int-offset-exact" 32768 3 8)
+  (eint "emit-int-offset-one-less" 32768 3 7)
+  (eoct "emit-octet-exact" (o/unhex "58595a61626351") 3 3 0 5)
+  (eoct "emit-octet-one-less" (o/unhex "58595a61626351") 3 3 0 4)
+  (eoct "emit-octet-offset-exact" (o/unhex "58595a61626351") 3 3 3 8)
+  (eoct "emit-octet-offset-one-less" (o/unhex "58595a61626351") 3 3 3 7)
+  (eutf "emit-utf8-exact" (o/unhex "58595a61c3a951") 3 3 0 5)
+  (eutf "emit-utf8-one-less" (o/unhex "58595a61c3a951") 3 3 0 4)
+  (eutf "emit-utf8-offset-exact" (o/unhex "58595a61c3a951") 3 3 3 8)
+  (eutf "emit-utf8-offset-one-less" (o/unhex "58595a61c3a951") 3 3 3 7)
+  (ebit "emit-bit-exact" (o/unhex "8040") 0 2 4 0 5)
+  (ebit "emit-bit-one-less" (o/unhex "8040") 0 2 4 0 4)
+  (ebit "emit-bit-offset-exact" (o/unhex "8040") 0 2 4 3 8)
+  (ebit "emit-bit-offset-one-less" (o/unhex "8040") 0 2 4 3 7)
+  (eoid "emit-oid-exact" (list 1 2 840 113549) 0 8)
+  (eoid "emit-oid-one-less" (list 1 2 840 113549) 0 7)
+  (eoid "emit-oid-offset-exact" (list 1 2 840 113549) 3 11)
+  (eoid "emit-oid-offset-one-less" (list 1 2 840 113549) 3 10)
+  (ebool "emit-bool-false" nil 2 8)
+  (etlv "tlv-ctx-0" 2 0 0 "" 0 0 2 6)
+  (etlv "tlv-ctx-30" 2 0 30 (o/unhex "61") 0 1 2 7)
+  (etlv "tlv-ctx-31" 2 0 31 "" 0 0 2 7)
+  (etlv "tlv-ctx-128" 2 0 128 "" 0 0 2 8)
+  (etlv "tlv-ctx-16384" 2 0 16384 (o/unhex "78") 0 1 2 10)
+  (etlv "tlv-max-tag" 3 1 1152921504606846975 "" 0 0 2 15)
+  (etlv "tlv-src-middle" 2 0 1 (o/unhex "58586162635959") 2 3 2 9)
+  (etlv "tlv-len-127" 2 0 1 (o/unhex "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0 127 0 129)
+  (etlv "tlv-len-128" 2 0 1 (o/unhex "6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0 128 0 131)
+  (etlv "tlv-len-255" 2 0 1 (o/unhex "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0 255 0 258)
+  (etlv "tlv-len-256" 2 0 1 (o/unhex "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161") 0 256 0 260)
+  (eoct "emit-octet-high" (o/unhex "0080ff01") 0 4 2 10)
+  (etlv "tlv-cls-neg" -1 0 1 (o/unhex "61") 0 1 2 12)
+  (etlv "tlv-cls-4" 4 0 1 (o/unhex "61") 0 1 2 12)
+  (etlv "tlv-ctor-2" 2 2 1 (o/unhex "61") 0 1 2 12)
+  (etlv "tlv-num-neg" 2 0 -1 (o/unhex "61") 0 1 2 12)
+  (etlv "tlv-clen-neg" 2 0 1 (o/unhex "61") 0 -1 2 12)
+  (etlv "tlv-sp-neg" 2 0 1 (o/unhex "616263") -1 1 2 12)
+  (etlv "tlv-sp-past" 2 0 1 (o/unhex "616263") 3 1 2 12)
+  (etlv "tlv-src-over" 2 0 1 (o/unhex "616263") 2 2 2 12)
+  (etlv "tlv-sp-fixmax" 2 0 1 (o/unhex "616263") 1152921504606846975 0 2 12)
+  (etlv "tlv-wp-neg" 2 0 1 (o/unhex "61") 0 1 -1 12)
+  (etlv "tlv-wp-end" 2 0 1 (o/unhex "61") 0 1 12 12)
+  (etlv "tlv-wp-fixmax" 2 0 1 (o/unhex "61") 0 1 1152921504606846975 12)
+  (etlv "tlv-wp-fixmin" 2 0 1 (o/unhex "61") 0 1 -1152921504606846976 12)
+  (ebool "bool-wp-neg" t -1 8)
+  (enull "null-wp-neg" -1 8)
+  (enull "null-wp-fixmin" -1152921504606846976 8)
+  (eoct "octet-wp-fixmax" (o/unhex "616263") 0 1 1152921504606846975 12)
+  )
+
+;; Integer widths at the sampled signed boundaries, UTF-8 and bit-string
+;; content checks at sampled positions, and object identifier arcs beside
+;; their limits, with forged and refused arcs in sampled positions.
+(def- emit-value-rows () -> nil !io
+  (eint "int-emit-0" 0 2 7)
+  (eint "int-emit-127" 127 2 7)
+  (eint "int-emit-128" 128 2 8)
+  (eint "int-emit-32767" 32767 2 8)
+  (eint "int-emit-32768" 32768 2 9)
+  (eint "int-emit-8388607" 8388607 2 9)
+  (eint "int-emit-8388608" 8388608 2 10)
+  (eint "int-emit-2147483647" 2147483647 2 10)
+  (eint "int-emit-2147483648" 2147483648 2 11)
+  (eint "int-emit-1152921504606846975" 1152921504606846975 2 14)
+  (eint "int-emit-1152921504606846976" 1152921504606846976 2 14)
+  (eint "int-emit-m128" -128 2 7)
+  (eint "int-emit-m129" -129 2 8)
+  (eint "int-emit-m32768" -32768 2 8)
+  (eint "int-emit-m32769" -32769 2 9)
+  (eint "int-emit-m8388608" -8388608 2 9)
+  (eint "int-emit-m8388609" -8388609 2 10)
+  (eint "int-emit-m2147483648" -2147483648 2 10)
+  (eint "int-emit-m2147483649" -2147483649 2 11)
+  (eint "int-emit-m1152921504606846976" -1152921504606846976 2 14)
+  (eint "int-emit-m1152921504606846977" -1152921504606846977 2 14)
+  (eint "int-emit-9223372036854775807" 9223372036854775807 2 14)
+  (eint "int-emit-m9223372036854775808" -9223372036854775808 2 14)
+  (eint "int-emit-over" 9223372036854775808 2 16)
+  (eint "int-emit-under" -9223372036854775809 2 16)
+  (eint "int-emit-huge" 1267650600228229401496703205376 2 16)
+  (eint "int-emit-huge-neg" -1267650600228229401496703205376 2 16)
+  (eint "int-wp-fixmax" 1 1152921504606846975 10)
+  (eutf "utf8-emit-mixed" (o/unhex "61c3a9e282acf09f9880") 0 10 2 16)
+  (eutf "utf8-emit-d7ff" (o/unhex "ed9fbf") 0 3 2 9)
+  (eutf "utf8-emit-max" (o/unhex "f48fbfbf") 0 4 2 10)
+  (eutf "utf8-emit-bad-before" (o/unhex "ff616263") 1 3 2 9)
+  (eutf "utf8-emit-bad-after" (o/unhex "616263ff") 0 3 2 9)
+  (eutf "utf8-emit-overlong" (o/unhex "c080") 0 2 2 14)
+  (eutf "utf8-emit-surrogate" (o/unhex "eda080") 0 3 2 14)
+  (eutf "utf8-emit-past-max" (o/unhex "f4908080") 0 4 2 14)
+  (eutf "utf8-emit-cut" (o/unhex "e180") 0 2 2 14)
+  (eutf "utf8-emit-bad-first" (o/unhex "ff6162") 0 3 2 14)
+  (eutf "utf8-emit-bad-middle" (o/unhex "61ff62") 0 3 2 14)
+  (eutf "utf8-emit-bad-last" (o/unhex "6162ff") 0 3 2 14)
+  (eutf "utf8-emit-src-over" (o/unhex "616263") 2 2 2 12)
+  (ebit "bit-emit-unused-0" (o/unhex "ff") 0 1 0 2 9)
+  (ebit "bit-emit-unused-1" (o/unhex "80") 0 1 1 2 9)
+  (ebit "bit-emit-unused-3" (o/unhex "80") 0 1 3 2 9)
+  (ebit "bit-emit-unused-4" (o/unhex "80") 0 1 4 2 9)
+  (ebit "bit-emit-unused-6" (o/unhex "80") 0 1 6 2 9)
+  (ebit "bit-emit-unused-7" (o/unhex "80") 0 1 7 2 9)
+  (ebit "bit-emit-empty" "" 0 0 0 2 8)
+  (ebit "bit-emit-src-middle" (o/unhex "5858804059") 2 2 4 2 11)
+  (ebit "bit-emit-bad-low" (o/unhex "01") 0 1 1 2 10)
+  (ebit "bit-emit-bad-last" (o/unhex "112241") 0 3 3 2 12)
+  (ebit "bit-emit-empty-unused" "" 0 0 1 2 10)
+  (ebit "bit-emit-unused-8" (o/unhex "00") 0 1 8 2 10)
+  (ebit "bit-emit-unused-neg" (o/unhex "00") 0 1 -1 2 10)
+  (ebit "bit-emit-unused-fixmax" (o/unhex "00") 0 1 1152921504606846975 2 10)
+  (ebit "bit-emit-src-over" (o/unhex "6162") 1 2 0 2 10)
+  (ebit "bit-emit-wp-fixmin" (o/unhex "80") 0 1 0 -1152921504606846976 10)
+  (eoid "emit-oid-0-0" (list 0 0) 2 7)
+  (eoid "emit-oid-0-39" (list 0 39) 2 7)
+  (eoid "emit-oid-2-0" (list 2 0) 2 7)
+  (eoid "emit-oid-2-47" (list 2 47) 2 7)
+  (eoid "emit-oid-2-48" (list 2 48) 2 8)
+  (eoid "emit-oid-2-999" (list 2 999) 2 8)
+  (eoid "emit-oid-arcs-127-128" (list 1 2 127 128) 2 10)
+  (eoid "emit-oid-arcs-16383-16384" (list 1 2 16383 16384) 2 12)
+  (eoid "emit-oid-max-first" (list 2 1152921504606846895) 2 15)
+  (eoid "emit-oid-max-first-0" (list 0 0 1152921504606846975) 2 16)
+  (eoid "emit-oid-max-middle" (list 1 2 1152921504606846975 3) 2 17)
+  (eoid "emit-oid-max-last" (list 1 2 3 1152921504606846975) 2 17)
+  (eoid "emit-oid-many" (list 2 6 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19) 2 26)
+  (eoid "emit-oid-none" (list ) 2 16)
+  (eoid "emit-oid-one" (list 1) 2 16)
+  (eoid "emit-oid-a0-3" (list 3 0) 2 16)
+  (eoid "emit-oid-a0-neg" (list -1 0) 2 16)
+  (eoid "emit-oid-a1-40-0" (list 0 40) 2 16)
+  (eoid "emit-oid-a1-neg" (list 2 -1) 2 16)
+  (eoid "emit-oid-a1-over" (list 2 1152921504606846896) 2 16)
+  (eoid "emit-oid-neg-middle" (list 1 2 -1 3) 2 16)
+  (eoid "emit-oid-neg-last" (list 1 2 3 -1) 2 16)
+  (eoid "emit-oid-wide-first" (list 1152921504606846976 2) 2 16)
+  (eoid "emit-oid-wide-second" (list 1 1152921504606846976) 2 16)
+  (eoid "emit-oid-wide-middle" (list 1 2 9223372036854775807 3) 2 16)
+  (eoid "emit-oid-wide-last" (list 1 2 3 -9223372036854775808) 2 16)
+  (eoid "emit-oid-wide-neg" (list 1 2 -1152921504606846977) 2 16)
+  (eoid "emit-oid-wp-neg" (list 1 2) -1 10)
+  (eoid "emit-oid-wp-fixmax" (list 1 2) 1152921504606846975 10)
+  )
+
+;; Entry point that prints each data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (ctor-rows)
+    (header-rows)
+    (value-rows)
+    (string-rows)
+    (time-rows)
+    (structure-rows)
+    (set-rows)
+    (budget-rows)
+    (span-rows)
+    (cursor-rows)
+    (size-rows)
+    (emit-rows)
+    (emit-value-rows)
+    (print "complete")
+    0))
