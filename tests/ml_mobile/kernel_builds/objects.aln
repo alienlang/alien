@@ -188,7 +188,7 @@
           (cons t1 (nonblank (cdr ls)))))))
 
   ;; The archive holds the shared leaves, the hosted FFI state, and one member per C unit.
-  (def- expected-members () -> (list str)
+  (def- expected-members () -> (list str) (!io !exec)
     (s/sort-strings (append (tc/fs-member-names) (list "ampk_ffi_state_s.o") (member-names (units)))))
 
   ;; Each unit's object name (ampk_x.c -> ampk_x.o).

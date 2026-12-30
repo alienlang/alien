@@ -1,119 +1,30 @@
-;;; tests/ml_mobile/harness/rt_attn_stack.aln -- Measures the stack of the full attention callback, from its caller's stack
-;;; pointer to the lowest byte that fa_worker, the leaf and the leaf's own calls write, against AMPK_FA_STACK_BOUND. It
-;;; builds the callback's records, and kernel_builds/attn_probe.als paints the stack, calls fa_worker and scans what is left.
-;;; With --map-shadow it first maps the AddressSanitizer shadow that a build without a sanitizer runtime needs.
+;;; tests/ml_mobile/harness/rt_attn_stack.aln -- Measures the stack of the full attention callback, from its caller's
+;;; frame to the lowest byte that fa_worker, the leaf and the leaf's own calls write, against the stack bound that
+;;; fa_worker reports to the pool. It links kernel_builds/attn_probe.als.
 
-(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
-(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
-(extern-c c-auxval "getauxval" ((type u64)) -> u64)
-(extern-c x-depth "attn_depth" ((ctx c-ptr) (end i64) (bound i64) (shift i64)) -> i64)
-(extern-c x-recorder "attn_recorder" () -> u64)
-(extern-c x-reported "attn_reported" () -> u64)
+(extern-c depth "hx_attn_depth" ((rows u32) (head-dim u32) (keys u32) (shift u32)) -> i32)
+(extern-c alignment "hx_attn_alignment" () -> i32)
 
-;; AMPK_FA_STACK_BOUND and the scratch in fa_worker's frame, which no run can stay below. mlm_abi_pins.aln pins the bound,
-;; the sizes of ampk_model, fa_ctx and ampk_span, and every offset written below.
+;; The bound in ampk_run_encoder_s.als and the scratch in fa_worker's frame, which no run can stay below.
 (def- bound () -> i64 12288)
 (def- scratch () -> i64 9296)
-(def- model-bytes () -> i64 3792)
-(def- ctx-bytes () -> i64 104)
-(def- span-bytes () -> i64 32)
-;; An fa_ctx and the four spans that it points to.
-(def- record-bytes () -> i64 (fx+ (ctx-bytes) (fx* 4 (span-bytes))))
 
-;; Bytes of the rows that each span covers: 16 rows of 4 heads of 256 floats.
-(def- view-bytes () -> i64 65536)
-
-;; Point the four spans behind the context at 64 KiB each and give each operand the same row stride.
-(def- set-views ((ctx int) (rows int) (stride i64) (i i64)) -> i64 !ffi
-  (if (fx= i 4) 0
-    (progn
-      (ffi-write-ptr ctx (fx+ (ctx-bytes) (fx* (span-bytes) i)) (ffi-ptr-add rows (fx* i (view-bytes))))
-      (ffi-write-i64 ctx (fx+ (ctx-bytes) (fx+ 8 (fx* (span-bytes) i))) (view-bytes))
-      (ffi-write-i64 ctx (fx+ 16 (fx* 8 i)) stride)
-      (set-views ctx rows stride (fx+ i 1)))))
-
-;; An fa_ctx for 4 heads and 2 KV heads, whose model has a pool and the recorder, so that worker 1 reports its stack.
-(def- set-ctx ((ctx int) (model int) (rows int) (n i64) (head-dim i64) (keys i64)) -> i64 !ffi
-  (ffi-write-ptr model 2408 model)
-  (ffi-write-ptr model 2432 (x-recorder))
-  (ffi-write-ptr ctx 0 model)
-  (ffi-write-ptr ctx 8 (ffi-ptr-add ctx (ctx-bytes)))
-  (set-views ctx rows (fx* 16 head-dim) 0)
-  (ffi-write-i64 ctx 48 n)
-  (ffi-write-i64 ctx 56 4)
-  (ffi-write-i64 ctx 64 2)
-  (ffi-write-i64 ctx 72 head-dim)
-  (ffi-write-i64 ctx 80 keys)
-  (ffi-write-f32 ctx 88 1.0)
-  0)
-
-;; The deepest run over (rows head_dim keys shift) lists and the stack alignments that they saw, 1 for a caller's stack
-;; pointer at a multiple of 32 and 2 for one that is 16 off. The depth is -1 when a call fails.
-(def- deepest ((runs (list (list i64))) (ctx int) (model int) (rows int) (acc i64) (seen i64)) -> (pair i64 i64) !ffi
+;; The deepest run over (rows head_dim keys shift) lists and the stack alignments that they saw, as hx_attn_alignment
+;; numbers them. The depth is -1 when a call fails.
+(def- deepest ((runs (list (list i64))) (acc i64) (seen i64)) -> (pair i64 i64) !ffi
   (if (null runs) (cons acc seen)
-    (let* ((r (car runs)) (n (car r)))
-      (set-ctx ctx model rows n (nth 1 r) (nth 2 r))
-      (let ((d (x-depth ctx (fx* 2 (fx/ (fx+ n 3) 4)) (bound) (nth 3 r))))
-        (if (fx< d (scratch)) (cons -1 seen)
-          (deepest (cdr runs) ctx model rows (if (fx> d acc) d acc)
-                   (fxor seen (if (= (u64-and (x-reported) 31) 0) 1 2))))))))
+    (let* ((r (car runs)) (d (depth (car r) (nth 1 r) (nth 2 r) (nth 3 r))))
+      (if (fx< d (scratch)) (cons -1 seen)
+        (deepest (cdr runs) (if (fx> d acc) d acc) (fxor seen (alignment)))))))
 
 ;; Full and single query rows, the 64-key tile cap and its 65-key spill, 128 keys, an odd key, the smallest and the
-;; largest head, and both stack alignments. The 65-key runs cross the packed 64-key tile cap under sanitizers, on
-;; AArch64 under qemu-aarch64 -cpu max as an untagged AArch64 stack-depth check (stack storage, not tagged heap addresses).
-(def- cases () -> (list (list i64))
-  (list (list 4 16 1 0) (list 4 16 64 0) (list 4 16 65 0) (list 4 16 65 1) (list 4 16 128 0) (list 1 64 8 1)
-        (list 5 96 7 0) (list 16 256 16 0) (list 16 256 16 1)))
-
-;; Measure every case and report the deepest.
-(def- measure ((ctx int) (model int) (rows int)) -> i64 (!io !ffi)
-  (let* ((r (deepest (cases) ctx model rows 0 0)) (d (car r)))
+;; largest head, and both stack alignments. The 65-key runs cross the packed 64-key tile cap. Its operands are static and stack
+;; storage, so a qemu-aarch64 run has no tagged heap addresses.
+(def main () -> i64 (!io !ffi)
+  (let* ((r (deepest (list (list 4 16 1 0) (list 4 16 64 0) (list 4 16 65 0) (list 4 16 65 1) (list 4 16 128 0) (list 1 64 8 1)
+                           (list 5 96 7 0) (list 16 256 16 0) (list 16 256 16 1)) 0 0))
+         (d (car r)))
     (cond ((fx< d 0) (print-err "[FAIL] attention stack: a call failed or left its scratch untouched") 1)
           ((not (fx= (cdr r) 3)) (print-err "[FAIL] attention stack: only one stack alignment was measured") 1)
           ((fx>= d (bound)) (print-err (cat "[FAIL] attention stack: " (str d) " B reach the bound of " (str (bound)) " B")) 1)
           (t (print (cat "[PASS] attention stack: " (str d) " B below the caller, under the bound of " (str (bound)) " B")) 0))))
-
-;; The shadow of the bytes [from, to), as whole pages: (address . length). Linux AArch64 puts the shadow at 1 << 36.
-(def- shadow-of ((from int) (to int)) -> (pair int int)
-  (let ((a (* (/ (+ (/ from 8) 68719476736) 4096) 4096)) (b (+ (/ to 8) 68719476737)))
-    (cons a (- b a))))
-
-;; The end of the image: the highest PT_LOAD segment of the n program headers at p, from number i on.
-(def- image-end ((p int) (n i64) (i i64) (acc int)) -> int !ffi
-  (if (fx= i n) acc
-    (let* ((h (ffi-ptr-add p (fx* 56 i))) (end (+ (ffi-read-u64 h 16) (ffi-read-u64 h 40))))
-      (image-end p n (fx+ i 1) (if (and (fx= (ffi-read-u32 h 0) 1) (> end acc)) end acc)))))
-
-;; What instrumented code may touch: the image, 1 MiB of stack below AT_RANDOM, which is at its top, and the two records.
-(def- shadows ((ctx int) (model int)) -> (list (pair int int)) !ffi
-  (let ((phdr (c-auxval 3)) (top (c-auxval 25)))
-    (list (shadow-of phdr (image-end phdr (c-auxval 5) 0 0)) (shadow-of (- top 1048576) (+ top 4096))
-          (shadow-of ctx (+ ctx (record-bytes))) (shadow-of model (+ model (model-bytes))))))
-
-;; Map each range at its fixed address, readable, writable and zero. nil when one is refused.
-(def- map-all ((ranges (list (pair int int)))) -> bool !ffi
-  (or (null ranges)
-      (and (= (c-mmap (caar ranges) (cdar ranges) 3 50 -1 0) (caar ranges)) (map-all (cdr ranges)))))
-(def- unmap-all ((ranges (list (pair int int)))) -> bool !ffi
-  (or (null ranges) (and (fx= (c-munmap (caar ranges) (cdar ranges)) 0) (unmap-all (cdr ranges)))))
-
-;; measure between mapping the shadow and releasing it.
-(def- measure-shadowed ((ctx int) (model int) (rows int)) -> i64 (!io !ffi)
-  (let ((ranges (shadows ctx model)))
-    (if (not (map-all ranges)) (progn (print-err "[FAIL] attention stack: cannot map the shadow") 1)
-      (let ((rc (measure ctx model rows)))
-        (if (unmap-all ranges) rc (progn (print-err "[FAIL] attention stack: cannot release the shadow") 1))))))
-
-;; Allocate the records and rows, measure and release them.
-(def main () -> i64 (!io !ffi)
-  (let ((ctx (c-calloc 1 (record-bytes))) (model (c-calloc 1 (model-bytes))) (rows (c-calloc 4 (view-bytes))))
-    (if (or (= ctx 0) (= model 0) (= rows 0))
-      (progn (print-err "[FAIL] attention stack: out of memory") 1)
-      (let ((rc (if (equal (cdr (sys-argv)) (list "--map-shadow"))
-                  (measure-shadowed ctx model rows) (measure ctx model rows))))
-        (c-free rows)
-        (c-free model)
-        (c-free ctx)
-        rc))))

@@ -355,25 +355,22 @@
           (cons "(bit-or (bit-and reason 4294967295) (shl created 32))" "(bit-or reason (shl created 32))")
           (cons "(= (bit-and wmode 4294967295) 1)" "(= wmode 1)")
           (cons "(!= (bit-and (bit-or ios-on-mac (ptr-load-u64 env 3)) 4294967295) 0)"
-                "(!= (bit-or ios-on-mac (ptr-load-u64 env 3)) 0)")
-          ;; The reason report and the hook state: the other error bits, the one-shot flag and the live device mock.
-          (cons "(return (if (= reason 0) 1 0))" "(return 1)")
-          (cons "(bit-and cmd (bit-xor -1 a))" "0")
-          (cons "(and (!= hit 0) (!= (shr cmd 32) 0))" "(!= hit 0)")
-          (cons "(bit-or (bit-and (ptr-load-u64 s 5) 4294967295) 4294967296)" "(bit-and (ptr-load-u64 s 5) 4294967295)")))
+                "(!= (bit-or ios-on-mac (ptr-load-u64 env 3)) 0)")))
 
-  ;; Mutants of the callers: the model fields behind the gates, the admission order, the hooks, and the init sequence.
-  (def- c-mutations () -> (list (list str))
-    (let ((o "ext/ml_mobile/open/ampk_open_host_s.als") (r "ext/ml_mobile/ampk_run.c") (a "ext/ml_mobile/open/ampk_open_s.als")
-          (u "ext/ml_mobile/runtime/ampk_run_s.als"))
-      (list (list r "step_first_op), 32, a[2]" "step_first_op), 31, a[2]")
-            (list u "(put-u64! args 8 (load-u64 m (+ (+ pi 32)" "(put-u64! args 8 (load-u32 m (+ (+ pi 20)")
-            (list r "32, a[2])) bad" "32, a[2] + 1)) bad")
-            (list r "if (oc) *oc = 1;" "")
-            (list r "mtl_hook(13, 0, 0, &io);" "")
-            (list r "mtl_hook(14, 0, 0, &io);" "")
-            (list r "== AMPK_MTL_REJ_FOOTPRINT ? AMPK_ERR_MEMORY" "== AMPK_MTL_REJ_FOOTPRINT ? AMPK_ERR_UNSUPPORTED")
-            (list r "ctrl && !ampk_metal_test_consume_cmd_err(target)" "ctrl")
+  ;; Mutants of the callers: the model fields behind the gates, the admission order, the hooks, and the init sequence. run
+  ;; and boundary are the sources that build_run.aln generated for the passing build.
+  (def- c-mutations ((run str) (boundary str)) -> (list (list str))
+    (let ((o "ext/ml_mobile/open/ampk_open_host_s.als") (a "ext/ml_mobile/open/ampk_open_s.als"))
+      (list (list run "32 (run-meta m 0))" "31 (run-meta m 0))")
+            (list run "(run-section m 4)" "(bit-and (run-section m 4) 0)")
+            (list run "32 (run-meta m 0))" "32 (+ (run-meta m 0) 1))")
+            (list boundary "(return (if (= reason 0) 1 0))" "(return 1)")
+            (list boundary "(bit-xor mask hit)" "0")
+            (list boundary "(if (!= (field-get RunHooks err_oneshot hooks 0) 0) (field-put!" "(if (= 0 0) (field-put!")
+            (list boundary "(if (not (ptr-null? made)) (ptr-put-u32! made 0 1))" "")
+            (list boundary "(bit-or 0x100000000 (field-get RunHooks live_gpu_family hooks 0))" "(field-get RunHooks live_gpu_family hooks 0)")
+            (list boundary "(+ (bit-and rc 255) 86)" "(+ (bit-and rc 255) 87)")
+            (list boundary "(or (= ctrl 0) (!= (call-leaf ampk_metal_test_consume_cmd_err target) 0))" "(= ctrl 0)")
             (list a "(+ (+ at 2280) (* 88 metal))" "(+ at 2280)")
             (list o "(field-put! Host f s 0 64)" "(field-put! Host f s 0 0)")
             (list a "(!= metal 0) (!= (field-get Run backend s 0) 3)" "(!= metal 0)")
@@ -401,18 +398,23 @@
     (checked (cons cc (append (swap objs suffix obj) (append (tc/host-link-libs) (list "-o" base)))))
     (must-die-report what (sh/exec-cmd (cons base args) "") "[FAIL] rt_metal_host"))
 
-  ;; Kill each caller mutant with the metal host suites; objs and flags come from the passing build.
-  (def- kill-c ((cc str) (dir str) (flags (list str)) (objs (list str)) (args (list str)) (ms (list (list str)))
-                (n i64)) -> i64 (!io !fs !fs-ro !exec)
+  ;; The source next to the object of objs that suffix names.
+  (def- source-of ((objs (list str)) (suffix str)) -> str
+    (cond ((null objs) (error (cat "metal gate: no object " suffix)))
+          ((s/ends-with (car objs) suffix) (cat (sub (car objs) 0 (fx- (len (car objs)) 2)) ".als"))
+          (t (source-of (cdr objs) suffix))))
+
+  ;; Kill each caller mutant with the metal host suites; objs come from the passing build.
+  (def- kill-c ((cc str) (dir str) (objs (list str)) (args (list str)) (ms (list (list str))) (n i64)) -> i64 (!io !fs !fs-ro !exec)
     (if (null ms) n
-      (let* ((m (car ms)) (als (s/ends-with (nth 0 m) ".als")) (base (cat dir "/c_mut" (str n)))
-             (src (cat base (if als ".als" ".c"))) (obj (cat base ".o"))
-             (_ (write-file src (mutate (nth 0 m) (cons (nth 1 m) (nth 2 m)))))
-             (calls (s/ends-with (nth 0 m) "/ampk_open_host_s.als")) (file (sh/basename (nth 0 m)))
-             (_ (if als (if calls (host-calls src obj) (host-leaf src "" obj))
-                  (checked (cons cc (append flags (list "-w" "-c" src "-o" obj)))))))
-        (kill-linked cc (nth 1 m) base objs (if als (cat "/" (sub file 0 (fx- (len file) 4)) ".o") (cat "_" file ".o")) obj args)
-        (kill-c cc dir flags objs args (cdr ms) (fx+ n 1)))))
+      (let* ((m (car ms)) (base (cat dir "/c_mut" (str n))) (src (cat base ".als")) (obj (cat base ".o"))
+             (name (cat "/" (s/replace-all (sh/basename (nth 0 m)) ".als" ".o"))))
+        (write-file src (mutate (nth 0 m) (cons (nth 1 m) (nth 2 m))))
+        (cond ((equal name "/ampk_open_host_s.o") (host-calls src obj))
+              ((equal name "/ampk_open_s.o") (host-leaf src "" obj))
+              (t (let ((r (tc/rebuild-run src (tc/host-alien-target) obj))) (if (fx= (at r 0) 0) obj (error (at r 2))))))
+        (kill-linked cc (nth 1 m) base objs name obj args)
+        (kill-c cc dir objs args (cdr ms) (fx+ n 1)))))
 
   ;; Kill each mutant of the shipped metadata source the same way, compiled with the shipping flags.
   (def- kill-metadata ((cc str) (dir str) (src str) (objs (list str)) (args (list str)) (ms (list (pair str str)))
@@ -424,11 +426,11 @@
         (kill-metadata cc dir src objs args (cdr ms) (fx+ n 1)))))
 
   ;; Run the metadata and C caller mutants against a passing rt_metal_host link.
-  (def c-mutants ((cc str) (dir str) (src str) (flags (list str)) (objs (list str)) (args (list str)))
+  (def c-mutants ((cc str) (dir str) (src str) (objs (list str)) (args (list str)))
     -> i64 (!io !fs !fs-ro !exec)
     (let ((n (kill-metadata cc dir src objs args (metadata-mutations) 0)))
       (print (cat "[PASS] metal gate metadata: " (str n) " ampk_metal_meta_s.als mutants killed by rt_metal_host"))
-      (print (cat "[PASS] metal gate callers: " (str (kill-c cc dir flags objs args (c-mutations) 0))
+      (print (cat "[PASS] metal gate callers: " (str (kill-c cc dir objs args (c-mutations (source-of objs "/ampk_run.o") (source-of objs "/ampk_run_static.o")) 0))
                   " mutants killed by rt_metal_host"))
       0))
 
@@ -444,9 +446,10 @@
     (let ((real (or (sh/realpath ld) ld)))
       (if (equal (sh/basename real) "lld") (list real "-flavor" "gnu") (list ld))))
 
-  ;; Every Metal leaf that ampk_run.c calls on a host without Apple Metal. The leaves behind them stay inside the object.
+  ;; Every Metal leaf that the runtime core calls on a host without Apple Metal. The leaves behind them stay inside the object.
   (def- caller-imports () -> (list str)
-    (list "ampk_mtl_begin_cmd" "ampk_mtl_hook" "ampk_mtl_init_next" "ampk_mtl_prefix_report" "ampk_mtl_sample_argmax"))
+    (list "ampk_mtl_begin_cmd" "ampk_mtl_close" "ampk_mtl_init_next" "ampk_mtl_plan_reason" "ampk_mtl_prefix_eligible"
+          "ampk_mtl_sample_argmax"))
 
   ;; The Metal names among the words of an nm listing, sorted.
   (def- metal-names ((words (list str)) (acc (list str))) -> (list str)
@@ -459,20 +462,18 @@
   (def- defines-p ((syms str) (names (list str))) -> bool
     (or (null names) (and (s/contains syms (cat " T " (car names) "\n")) (defines-p syms (cdr names)))))
 
-  ;; The C caller must import exactly those leaves, each defined by the gate object, which leads leaves. A shared image
+  ;; The runtime core must import exactly those leaves, each defined by the gate object, which leads leaves. A shared image
   ;; of the leaves must not export them.
-  (def- shared-ok ((cc str) (ld str) (nm str) (triple str) (leaves (list str)) (base str)) -> bool !exec
-    (checked (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-fPIC" "-Oz" "-Wall" "-Wextra" "-Werror"
-                   "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" "ext/ml_mobile/ampk_run.c" "-o" (cat base ".caller.o")))
+  (def- shared-ok ((ld str) (nm str) (triple str) (leaves (list str)) (base str)) -> bool !exec
     (checked (append (elf-driver ld) (append (list "-shared" "-z" "defs" "-o" (cat base ".so")) leaves)))
-    (let ((dyn (checked (list nm "-D" (cat base ".so")))) (und (checked (list nm "-u" (cat base ".caller.o")))))
-      (if (equal (metal-names (s/split-ws und) nil) (caller-imports)) nil
-        (error (cat "metal gate imports " triple ": " (string-join (metal-names (s/split-ws und) nil) " "))))
+    (let* ((core (cadr (tc/run-objs "text" (if (s/starts-with triple "x86_64") "x86-64-linux" "aarch64-linux") base)))
+           (dyn (checked (list nm "-D" (cat base ".so")))) (names (metal-names (s/split-ws (checked (list nm "-u" core))) nil)))
+      (if (equal names (caller-imports)) nil (error (cat "metal gate imports " triple ": " (string-join names " "))))
       (and (defines-p (checked (list nm (car leaves))) (caller-imports)) (not (s/contains dyn "ampk_m")))))
 
-  ;; Audit the leaf objects behind both C callers on one target. triple is "" for Mach-O, which the builds suite
+  ;; Audit the leaf objects behind the callers on one target. triple is "" for Mach-O, which the builds suite
   ;; links with -dead_strip.
-  (def- target-ok ((srcs Sources) (cc str) (ld str) (nm str) (od str) (dir str) (name str) (arch str)
+  (def- target-ok ((srcs Sources) (ld str) (nm str) (od str) (dir str) (name str) (arch str)
                    (fmt (list str)) (triple str)) -> bool !exec
     (let* ((base (cat dir "/" name))
            (gate (leaf (sources-gate srcs)
@@ -482,23 +483,20 @@
       (and (equal (s/trim (checked (list nm "-u" gate))) "") (equal (s/trim (checked (list nm "-u" ledger))) "")
            (equal (s/trim (checked (list nm "-u" e3))) "")
            (s/contains (checked (list nm gate)) "ampk_mtl_plan_gate")
-           (s/contains (checked (list nm gate)) "ampk_metal_plan_eligible")
-           (s/contains (checked (list nm gate)) "ampk_mtl_hook")
-           (s/contains (checked (list nm gate)) "ampk_mtl_prefix_report")
            (s/contains (checked (list nm ledger)) "ampk_open_admit")
            (s/contains (checked (list nm ledger)) "ampk_open_layout")
            (s/contains (checked (list nm ledger)) "ampk_open_programs")
            (or (equal arch "x86-64-none") (and (regs-ok od gate) (regs-ok od ledger) (regs-ok od e3)))
-           (or (equal triple "") (shared-ok cc ld nm triple (list gate e3) base)))))
+           (or (equal triple "") (shared-ok ld nm triple (list gate e3) base)))))
 
   ;; All seven native targets.
-  (def- matrix ((srcs Sources) (cc str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (def- matrix ((srcs Sources) (dir str)) -> i64 (!io !fs-ro !exec)
     (let ((ld (tc/find-lld)) (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm"))
           (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump")) (elf (list "--format" "elf64")))
       (if (or (null ld) (null nm) (null od)) (tc/skip "metal gate targets: ld.lld, llvm-nm or llvm-objdump not found")
         (let* ((mach (lambda ((p str) (v str)) -> (list str) (list "--format" "macho64" "--platform" p "--minos" v)))
                (ok (lambda ((name str) (arch str) (fmt (list str)) (triple str)) -> bool
-                     (target-ok srcs cc (str ld) (str nm) (str od) dir name arch fmt triple))))
+                     (target-ok srcs (str ld) (str nm) (str od) dir name arch fmt triple))))
           (if (and (ok "linux-x64" "x86-64-none" elf "x86_64-linux-gnu")
                    (ok "linux-a64" "aarch64-none" elf "aarch64-linux-gnu")
                    (ok "android-x64" "x86-64-none" elf "x86_64-linux-android29")
@@ -595,4 +593,4 @@
                           (str n3) " Alien mutants killed"))
               (print (cat "[PASS] metal gate mutants (ampk_open_wasm_s.als): " (str (fx- nw no))
                           " layout, program, read and budget mutants killed"))
-              (fx+ (matrix srcs (str cc) dir) (valgrind bin)))))))))
+              (fx+ (matrix srcs dir) (valgrind bin)))))))))

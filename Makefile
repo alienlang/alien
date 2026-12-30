@@ -2869,7 +2869,7 @@ MLM_ABI_SRC := $(MLM_DIR)/ampk_validate_plan_s.als
 MLM_VALIDATORS := $(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_ABI_SRC)
 MLM_UNITS := ampk_tier_wasm
 # The cold scalar/dispatch, state and sampler units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_cpu ampk_run ampk_wasm
+MLM_COLD_UNITS := ampk_cpu ampk_wasm
 # Match the freestanding leaves: cold C adapters return status codes and do not need asynchronous stack traces.
 MLM_COLD_FLAGS := -Oz -fno-asynchronous-unwind-tables
 MLM_TEST_JOBS ?= 4
@@ -2946,7 +2946,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) \
 	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) $(addprefix $(MLM_OPEN_DIR)/,ampk_open_layout_s.als ampk_open_s.als ampk_host_s.als) \
 	$(addprefix $(MLM_OPEN_DIR)/,build_open_host.aln ampk_open_api_s.als ampk_open_host_s.als ampk_open_linux_s.als ampk_open_macos_s.als) \
-	$(MLM_BUILD)/ampk_validate_plan_s.o $(MLM_DIR)/runtime/ampk_run_s.als $(MLM_BUILD)/ampk_scalar_s.o \
+	$(MLM_BUILD)/ampk_validate_plan_s.o $(wildcard $(MLM_DIR)/runtime/ampk_run_*.als) $(MLM_DIR)/runtime/build_run.aln $(MLM_BUILD)/ampk_scalar_s.o \
 	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(wildcard $(MLM_DIR)/text/*) \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln $(MLM_DIR)/ampk_tok_api_s.als $(MLM_DIR)/build_tok_api.aln \
 	$(MLM_DIR)/runtime/ampk_cpu_tiers_s.als $(MLM_DIR)/runtime/ampk_cpu_s.als $(MLM_DIR)/runtime/build_cpu.aln \
@@ -2957,7 +2957,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
 	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
-	COLD_F="$(MLM_COLD_FLAGS)"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1 -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
+	COLD_F="$(MLM_COLD_FLAGS)"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_FENV_SRC) --out-obj $(MLM_BUILD)/ampk_fenv_s.o
@@ -3009,14 +3009,15 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 			$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file "$$src" \
 			--out-obj $(MLM_BUILD)/$${u%_*}_native.o || exit 1; \
 	done
-	build/alien --target $(MLM_WT_TARGET) --hidden -Os --verify-ir $(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) \
-		--file $(MLM_DIR)/runtime/ampk_run_s.als --out-obj $(MLM_BUILD)/ampk_run_s.o
+	build/alien-run --lib-dir lib $(MLM_DIR)/runtime/build_run.aln $(MLM_WT_TARGET) full $(MLM_BUILD) \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	rm -f $@
 	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) \
 		$(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv_s.o $(MLM_BUILD)/ampk_fenv_call_s.o \
 		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
 		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_validate_plan_s.o \
-		$(MLM_BUILD)/ampk_run_s.o $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o $(MLM_BUILD)/ampk_ops_vision_s.o $(MLM_BUILD)/ampk_ops_text_s.o \
+		$(MLM_BUILD)/ampk_run.o $(MLM_BUILD)/ampk_run_static.o $(MLM_BUILD)/ampk_run_hash.o $(MLM_BUILD)/ampk_run_s.o \
+		$(if $(DARWIN_HOST),$(MLM_BUILD)/ampk_run_no_metal.o) $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o $(MLM_BUILD)/ampk_ops_vision_s.o $(MLM_BUILD)/ampk_ops_text_s.o \
 		$(MLM_BUILD)/ampk_text_call_s.o $(MLM_BUILD)/ampk_text_host_s.o \
 		$(MLM_BUILD)/ampk_ffi_state_s.o $(MLM_BUILD)/ampk_open_s.o \
 		$(MLM_BUILD)/ampk_open_api_s.o $(MLM_BUILD)/ampk_open_host_s.o $(MLM_BUILD)/ampk_open_os_s.o \

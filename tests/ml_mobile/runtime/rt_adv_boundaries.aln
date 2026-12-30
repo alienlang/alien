@@ -1,6 +1,6 @@
 ;;; tests/ml_mobile/runtime/rt_adv_boundaries.aln -- Tier-2 adversarial boundary probe for
-;;; ext/ml_mobile/ampk_sample_s.als, ext/ml_mobile/ampk_xxh64_e11_s.als and
-;;; ext/ml_mobile/runtime/ampk_run_s.als. Each family checks a boundary where a one-token
+;;; ext/ml_mobile/ampk_sample_s.als, ext/ml_mobile/ampk_xxh64_e11_s.als,
+;;; ext/ml_mobile/runtime/ampk_run_s.als and the ampk_err report of the runtime core. Each family checks a boundary where a one-token
 ;;; regression in the shipping leaf silently survives the oracle vectors, golden sweeps and
 ;;; state-machine legs. Genuinely new pins: the heap-root equal-logit top-k tie, the unchecked
 ;;; short-mask refusal, the vocab-9 scratch-need formula value (110 bytes), corrupt/short
@@ -8,21 +8,21 @@
 ;;; coverage (defense in depth, also pinned by the older ffi leg): the inclusive top-p prefix
 ;;; cut, the cutoff-scan NaN refusal, and the scratch need-1 refusal itself, where only the
 ;;; vocab-9 value above is new.
-;;; Compiled natively and linked against the three shipping leaves by test_runtime.aln. It runs every
+;;; Compiled natively and linked against the three shipping leaves and the runtime core by test_runtime.aln. It runs every
 ;;; family twice over exact-size rt_io.aln mappings, once ending flush against a trailing PROT_NONE page
 ;;; and once starting flush after a leading one, so a one-byte overrun or an offset -1 underrun by
 ;;; uninstrumented compiled leaf code faults at once. No compiler sanitizer could see inside those
 ;;; objects. At least one accepted call in each pass hands over the full declared slice for the sampler
 ;;; logits, mask, history, scratch and parameters, the xxh64 state and update data, and the run prefix,
-;;; sizes, layout and model; the raw output, error, text and meta pointers get exact mappings too. The one
+;;; sizes, layout and model; the raw output, meta and 16-byte ampk_err pointers get exact mappings too. The one
 ;;; exception is the xxh64 update layout, whose lanes and body are interior slices of the state. Their
 ;;; trailing guard therefore covers the full 80-byte state, not the interior lanes or body slice end.
 
 (import rt_io :only (x-guarded x-guarded-lead x-guarded-free))
 
-(extern-c c-sample-abi "ampk_sample_core"
+(extern-c c-sample-e10 "ampk_sample_e10_core"
   ((logits c-ptr) (vocab i64) (mask c-ptr) (mask-sz i64) (hist c-ptr) (hist-sz i64) (scratch c-ptr) (scratch-sz i64)
-   (s c-ptr) (s-sz i64) (pos u64) (out-tok c-ptr) (err c-ptr) (texts c-ptr)) -> u64)
+   (s c-ptr) (s-sz i64) (pos u64)) -> i64)
 (extern-c c-xxh-init "ampk_xxh64_e11_init" ((s c-ptr) (slen i64)) -> i64)
 (extern-c c-xxh-update "ampk_xxh64_e11_update"
   ((lanes c-ptr) (llen i64) (body c-ptr) (blen i64) (data c-ptr) (dlen i64)) -> i64)
@@ -32,6 +32,14 @@
   ((pi c-ptr) (pi-len i64) (out c-ptr) (out-len i64) (lay c-ptr) (lay-len i64) (region0 i64) (stack i64)
    (scratch i64) (work i64)) -> i64)
 (extern-c c-run-reset "ampk_run_reset" ((m c-ptr) (m-len i64) (keep i64)) -> i64)
+(extern-c c-reset "ampk_reset" ((m c-ptr) (keep i32) (e c-ptr)) -> u32)
+(extern-c c-sample "ampk_sample" ((m c-ptr) (s c-ptr) (out c-ptr) (e c-ptr)) -> u32)
+(extern-c c-init-roles "ampk_init_roles" ((m c-ptr) (e c-ptr)) -> u32)
+(extern-c c-kv-hash "ampk_test_model_kv_hash" ((m c-ptr)) -> u64)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limit c-ptr)) -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
 
 ;; Exact zeroed bytes from rt_io.aln: flush before a trailing guard page (lead 0), or flush after a
 ;; leading guard page (lead 1), so the same families catch a one-byte overrun and an offset -1 read.
@@ -66,11 +74,6 @@
 (def- adv-zero-p ((p int) (n i64) (i i64)) -> bool !ffi
   (or (fx>= i n) (and (fx= (ffi-read-u8 p i) 0) (adv-zero-p p n (fx+ i 1)))))
 
-;; The order of sample_texts in ampk_run.c.
-(def- adv-texts () -> str
-  (string-join (list "invalid sampling arguments" "sampler scratch too small" "non-finite logit in sampler"
-                     "all tokens masked" "") (bytes-byte 0)))
-
 ;; Populate the 48-byte ampk_sampling with one case.
 (def- write-adv-params ((buf int) (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64)
                         (s-lo i64) (s-hi i64)) -> i64 (!ffi)
@@ -84,81 +87,84 @@
   (ffi-write-i32 buf 44 s-hi)
   0)
 
-;; Call the sampler as ampk_run.c does, with the 16-byte ampk_err and the text pool in their own exact
-;; mappings, so neither raw pointer hides inside the other's allocation.
+;; Call the sampler as ampk_run_api_s.als does: store a token and return 0, or return the ampk_err code of its status.
+(def- c-sample-abi ((logits int) (v i64) (mask int) (mask-sz i64) (hist int) (hist-sz i64) (scratch int) (sc-sz i64) (s int) (s-sz i64)
+                    (pos i64) (out int)) -> i64 (!ffi)
+  (let ((r (c-sample-e10 logits v mask mask-sz hist hist-sz scratch sc-sz s s-sz pos)))
+    (cond ((>= r 0) (ffi-write-i32 out 0 r) 0) ((or (= r -5) (= r -9)) (- 0 r)) (t 1))))
 (def- adv-sample-core ((logits int) (v i64) (mask int) (mask-sz i64) (scratch int) (sc-sz i64) (s int) (pos i64)
-                      (out int) (err int) (txt int)) -> i64 (!ffi)
-  (c-sample-abi logits v mask mask-sz (ffi-null-ptr) 0 scratch sc-sz s 48 pos out err txt))
+                      (out int)) -> i64 (!ffi)
+  (c-sample-abi logits v mask mask-sz (ffi-null-ptr) 0 scratch sc-sz s 48 pos out))
 
 ;; Fill lg[0..v) with one binary32 value.
 (def- adv-fill ((lg int) (k i64) (v i64) (x f64)) -> i64 (!ffi)
   (if (fx>= k v) 0 (progn (ffi-write-f32 lg (fx* k 4) x) (adv-fill lg (fx+ k 1) v x))))
 
 ;; One no-history sampler case with exact scratch; returns (rc . token).
-(def- adv-draw ((lg int) (v i64) (msk int) (msz i64) (sc int) (s int) (pos i64) (out int) (err int) (txt int)) -> (pair i64 i64) (!ffi)
-  (cons (adv-sample-core lg v msk msz sc (fx+ (fx* 12 v) (fxshr (fx+ v 7) 3)) s pos out err txt) (ffi-read-i32 out 0)))
+(def- adv-draw ((lg int) (v i64) (msk int) (msz i64) (sc int) (s int) (pos i64) (out int)) -> (pair i64 i64) (!ffi)
+  (cons (adv-sample-core lg v msk msz sc (fx+ (fx* 12 v) (fxshr (fx+ v 7) 3)) s pos out) (ffi-read-i32 out 0)))
 
 ;; Top-k with equal logits keeps the lowest ids: 32 masked draws of vocab 8 with top_k 3 all land below
 ;; id 3, and the draws vary, so the check is not a constant-token accident.
-(def- fam-ties ((lg int) (msk int) (sc int) (s int) (out int) (err int) (txt int) (k i64) (lo i64) (hi i64)) -> bool (!io !ffi)
+(def- fam-ties ((lg int) (msk int) (sc int) (s int) (out int) (k i64) (lo i64) (hi i64)) -> bool (!io !ffi)
   (if (fx>= k 32)
     (fx> hi lo)
-    (let ((r (adv-draw lg 8 msk 1 sc s k out err txt)))
+    (let ((r (adv-draw lg 8 msk 1 sc s k out)))
       (if (or (not (fx= (car r) 0)) (fx>= (cdr r) 3))
         (progn (print-err (cat "[FAIL] adv sampler ties: draw " (cat (str k) (cat " tok=" (str (cdr r)))))) nil)
-        (fam-ties lg msk sc s out err txt (fx+ k 1) (if (fx< (cdr r) lo) (cdr r) lo) (if (fx> (cdr r) hi) (cdr r) hi))))))
+        (fam-ties lg msk sc s out (fx+ k 1) (if (fx< (cdr r) lo) (cdr r) lo) (if (fx> (cdr r) hi) (cdr r) hi))))))
 
 ;; The inclusive top-p cut: two equal logits with top_p 0.5 keep one candidate, so all 32 draws pick id 0.
-(def- fam-filter ((lg int) (sc int) (s int) (out int) (err int) (txt int) (k i64)) -> bool (!io !ffi)
+(def- fam-filter ((lg int) (sc int) (s int) (out int) (k i64)) -> bool (!io !ffi)
   (if (fx>= k 32)
     t
-    (let ((r (adv-draw lg 2 (ffi-null-ptr) 0 sc s k out err txt)))
+    (let ((r (adv-draw lg 2 (ffi-null-ptr) 0 sc s k out)))
       (if (or (not (fx= (car r) 0)) (not (fx= (cdr r) 0)))
         (progn (print-err (cat "[FAIL] adv sampler filter cutoffs: draw " (cat (str k) (cat " tok=" (str (cdr r)))))) nil)
-        (fam-filter lg sc s out err txt (fx+ k 1))))))
+        (fam-filter lg sc s out (fx+ k 1))))))
 
 ;; A short (nonzero) mask is refused: the bitmap must cover the whole vocabulary.
-(def- fam-args ((lg int) (msk int) (sc int) (s int) (out int) (err int) (txt int)) -> bool (!io !ffi)
+(def- fam-args ((lg int) (msk int) (sc int) (s int) (out int)) -> bool (!io !ffi)
   (adv-start "sampler short mask")
   (ffi-write-u8 msk 0 255)
   (adv-fill lg 0 9 1.0)
-  (let ((r (adv-draw lg 9 msk 1 sc s 3 out err txt)))
+  (let ((r (adv-draw lg 9 msk 1 sc s 3 out)))
     (if (not (fx= (car r) 1))
       (progn (print-err (cat "[FAIL] adv sampler args: rc=" (cat (str (car r)) (cat " tok=" (str (cdr r)))))) nil)
       t)))
 
 ;; A single-token history still earns the repetition penalty, so the penalized maximum
 ;; loses to the unpenalized field under greedy decoding.
-(def- fam-single-hist ((lg int) (hist int) (sc int) (s int) (out int) (err int) (txt int)) -> bool (!io !ffi)
+(def- fam-single-hist ((lg int) (hist int) (sc int) (s int) (out int)) -> bool (!io !ffi)
   (adv-start "sampler single-token history")
   (ffi-write-i32 hist 0 1)
   (adv-fill lg 0 8 2.0)
   (ffi-write-f32 lg 4 3.0)
   (write-adv-params s 0.0 0 1.0 0.0 2.0 305419896 2596069104)
-  (let ((rc (c-sample-abi lg 8 (ffi-null-ptr) 0 hist 4 sc (fx+ (fx* 12 8) 1) s 48 0 out err txt)))
+  (let ((rc (c-sample-abi lg 8 (ffi-null-ptr) 0 hist 4 sc (fx+ (fx* 12 8) 1) s 48 0 out)))
     (if (or (not (fx= rc 0)) (not (fx= (ffi-read-i32 out 0) 0)))
       (progn (print-err (cat "[FAIL] adv sampler single hist: rc=" (cat (str rc) (cat " tok=" (str (ffi-read-i32 out 0)))))) nil)
       t)))
 
 ;; A NaN behind the cutoff tie refuses with the non-finite error 5: nine equal logits with top_k 3
 ;; fill the heap from ids 0..2, so id 8 is only ever visited by the cutoff scan, which must catch it.
-(def- fam-nan ((lg int) (sc int) (s int) (out int) (err int) (txt int)) -> bool (!io !ffi)
+(def- fam-nan ((lg int) (sc int) (s int) (out int)) -> bool (!io !ffi)
   (adv-start "sampler NaN behind cutoff tie")
   (adv-fill lg 0 9 1.0)
   (ffi-write-i32 lg 32 2143289344)
   (write-adv-params s 1.0 3 1.0 0.0 1.0 305419896 2596069104)
-  (let ((r (adv-draw lg 9 (ffi-null-ptr) 0 sc s 3 out err txt)))
+  (let ((r (adv-draw lg 9 (ffi-null-ptr) 0 sc s 3 out)))
     (if (not (fx= (car r) 5))
       (progn (print-err (cat "[FAIL] adv sampler args: nan-behind-tie rc=" (cat (str (car r)) (cat " tok=" (str (cdr r)))))) nil)
       t)))
 
 ;; One byte short of the exact scratch need refuses: vocab 9 needs 12*9+ceil(9/8) = 110 bytes,
 ;; and the short scratch maps to code 1 with the scratch message, like the short mask maps to code 1.
-(def- fam-need1 ((lg int) (sc int) (s int) (out int) (err int) (txt int)) -> bool (!io !ffi)
+(def- fam-need1 ((lg int) (sc int) (s int) (out int)) -> bool (!io !ffi)
   (adv-start "sampler scratch need-1")
   (adv-fill lg 0 9 1.0)
   (write-adv-params s 1.0 0 1.0 0.0 1.0 305419896 2596069104)
-  (let ((rc (adv-sample-core lg 9 (ffi-null-ptr) 0 sc 109 s 3 out err txt)))
+  (let ((rc (adv-sample-core lg 9 (ffi-null-ptr) 0 sc 109 s 3 out)))
     (if (not (fx= rc 1))
       (progn (print-err (cat "[FAIL] adv sampler args: need-1 rc=" (str rc))) nil)
       t)))
@@ -173,13 +179,13 @@
 ;; one byte past the scratch, therefore faults in the trailing pass instead of landing in spare
 ;; capacity. The penalty halves id 8's logit to tie all nine at 1.0, and the seeded draw lands on
 ;; sorted index 4, so the exact token check below fails when the penalty on id 8 is ignored.
-(def- fam-flush9 ((lg int) (hist int) (sc int) (s int) (out int) (err int) (txt int)) -> bool (!io !ffi)
+(def- fam-flush9 ((lg int) (hist int) (sc int) (s int) (out int)) -> bool (!io !ffi)
   (adv-start "sampler accepted vocab-9 flush logits and scratch")
   (adv-fill lg 0 9 1.0)
   (ffi-write-f32 lg 32 2.0)
   (ffi-write-i32 hist 0 8)
   (write-adv-params s 1.0 0 1.0 0.0 2.0 305419896 2596069104)
-  (let ((rc (c-sample-abi lg 9 (ffi-null-ptr) 0 hist 4 sc (adv-scratch-bytes) s 48 3 out err txt)))
+  (let ((rc (c-sample-abi lg 9 (ffi-null-ptr) 0 hist 4 sc (adv-scratch-bytes) s 48 3 out)))
     (if (or (not (fx= rc 0)) (not (fx= (ffi-read-i32 out 0) 4)))
       (progn (print-err (cat "[FAIL] adv sampler args: accepted vocab-9 rc=" (str rc)
                              " tok=" (str (ffi-read-i32 out 0)))) nil)
@@ -300,30 +306,30 @@
 
 ;; Step 1: equal-logit top-k draws select only the lowest ids. The accepted vocabulary-8 draw also
 ;; hands the leaf the whole 1-byte mask, so the mask end is flush in this pass.
-(def- adv-step1 ((lg int) (msk int) (sc int) (s int) (out int) (err int) (txt int) (show i64)) -> i64 (!io !ffi)
+(def- adv-step1 ((lg int) (msk int) (sc int) (s int) (out int) (show i64)) -> i64 (!io !ffi)
   (adv-start "sampler ties")
   (ffi-write-u8 msk 0 255)
   (adv-fill lg 0 8 1.0)
   (write-adv-params s 1.0 3 1.0 0.0 1.0 305419896 2596069104)
-  (adv-result (fam-ties lg msk sc s out err txt 0 8 0) show "[PASS] adv sampler ties: top-k heap keeps lowest ids"))
+  (adv-result (fam-ties lg msk sc s out 0 8 0) show "[PASS] adv sampler ties: top-k heap keeps lowest ids"))
 
 ;; Step 2: the inclusive top-p prefix cut: two equal logits with top_p 0.5 keep one candidate.
-(def- adv-step2 ((lg int) (sc int) (s int) (out int) (err int) (txt int) (show i64)) -> i64 (!io !ffi)
+(def- adv-step2 ((lg int) (sc int) (s int) (out int) (show i64)) -> i64 (!io !ffi)
   (adv-start "sampler filter cutoffs")
   (adv-fill lg 0 2 1.0)
   (write-adv-params s 1.0 0 0.5 0.0 1.0 305419896 2596069104)
-  (adv-result (fam-filter lg sc s out err txt 0) show
+  (adv-result (fam-filter lg sc s out 0) show
               "[PASS] adv sampler filter cutoffs: inclusive top-p prefix"))
 
 ;; Step 3: short masks and need-1 scratch must refuse, a NaN behind the cutoff tie must refuse with
 ;; the non-finite error, a single-token history still earns the penalty, and the full-size finite
 ;; vocabulary-9 draw is accepted with its logits and scratch flush against the guard.
-(def- adv-step3 ((lg int) (msk int) (hist int) (sc int) (s int) (out int) (err int) (txt int) (show i64))
+(def- adv-step3 ((lg int) (msk int) (hist int) (sc int) (s int) (out int) (show i64))
   -> i64 (!io !ffi)
   (write-adv-params s 1.0 3 1.0 0.0 1.0 305419896 2596069104)
-  (adv-result (and (fam-args lg msk sc s out err txt) (fam-single-hist lg hist sc s out err txt)
-                   (fam-nan lg sc s out err txt) (fam-need1 lg sc s out err txt)
-                   (fam-flush9 lg hist sc s out err txt))
+  (adv-result (and (fam-args lg msk sc s out) (fam-single-hist lg hist sc s out)
+                   (fam-nan lg sc s out) (fam-need1 lg sc s out)
+                   (fam-flush9 lg hist sc s out))
               show
               (cat "[PASS] adv sampler args: short masks refused, single-token history penalized, "
                    "need-1 refused, NaN behind tie is error 5, full vocab-9 draw accepted")))
@@ -372,31 +378,74 @@
 (def- adv-step6 ((m int) (meta int) (show i64)) -> i64 (!io !ffi)
   (adv-result (fam-reset m meta) show "[PASS] adv run reset: grammar reset words cleared under nonzero sentinels"))
 
+;; The signal that kills a child which stores one byte at err + off, 0 when it lives, or -1 when there is no child.
+(def- store-signal ((err int) (off i64) (status int)) -> i64 !ffi
+  (let ((pid (c-fork)))
+    ;; The child zeroes its copy of err for use as an rlimit, so RLIMIT_CORE (4) is 0 and the fault leaves no core file.
+    (if (fx= pid 0) (progn (ffi-memset err 0 16) (c-setrlimit 4 err) (ffi-write-u8 err off 0) (c-exit 0)) nil)
+    (if (and (fx> pid 0) (fx= (c-waitpid pid status 0) pid)) (fxand (ffi-read-i32 status 0) 127) -1)))
+
+;; Whether the 16 bytes at err now hold code and the address of text.
+(def- err-holds ((err int) (code i64) (text str)) -> bool !ffi
+  (and (fx= (ffi-read-i32 err 0) code) (equal (ffi-read-cstr (ffi-read-ptr err 8) 64) text)))
+
+;; A null or zeroed model: init_roles reports it, and the KV hash is 0 without reading META.
+(def- fam-no-model ((model int) (err int)) -> bool !ffi
+  (ffi-memset model 0 3792)
+  (ffi-memset err 0 16)
+  (and (fx= (c-init-roles (ffi-null-ptr) err) 1) (err-holds err 1 "null model")
+       (= (c-kv-hash (ffi-null-ptr)) 0) (= (c-kv-hash model) 0)))
+
+;; Step 7: the public reset and sampler report into an exact 16-byte ampk_err, so a store past the record would fault. A
+;; READY model without sampler scratch reaches the sampler's own message. A child then shows that the first byte past the
+;; record, or before it in the leading pass, is a guard page: SIGSEGV (11), or SIGBUS (7 on Linux, 10 on Darwin).
+(def- adv-step7 ((model int) (meta int) (err int) (out int) (s int) (status int) (lead i64) (show i64)) -> i64 (!io !ffi)
+  (adv-start "ampk_err guard")
+  (let ((none-ok (fam-no-model model err)))
+  (ffi-memset model 0 3792)
+  (ffi-memset meta 0 (adv-meta-bytes))
+  (ffi-write-i32 model 0 1)
+  (ffi-write-ptr model 672 meta)
+  (ffi-write-i32 model 2444 1)
+  (ffi-write-i32 meta 0 1)
+  (ffi-memset err 0 16)
+  (let* ((null-ok (and (fx= (c-reset (ffi-null-ptr) 0 err) 1) (err-holds err 1 "null model")))
+         (rc (progn (ffi-memset err 0 16) (c-sample model s out err)))
+         (draw-ok (and (fx= rc 1) (err-holds err 1 "invalid sampling arguments")))
+         (inside (store-signal err (if (fx= lead 0) 15 0) status))
+         (past (store-signal err (if (fx= lead 0) 16 -1) status))
+         (faulted (or (fx= past 11) (fx= past 7) (fx= past 10)))
+         (ok (and none-ok null-ok draw-ok (fx= inside 0) faulted)))
+    (if ok nil
+      (print-err (cat "[FAIL] adv ampk_err guard: no-model=" (str none-ok) " null=" (str null-ok) " sample rc=" (str rc) " ok=" (str draw-ok)
+                      " inside signal=" (str inside) " past signal=" (str past))))
+    (adv-result ok show "[PASS] adv ampk_err guard: public reports fill an exact 16-byte record at a guard page"))))
+
 ;; Every family over one set of guard-backed buffers. Fresh exact mappings for each pass keep the
 ;; sentinels and stream states honest, and they also mean the leading pass can't inherit a trailing
 ;; pass write. Returns the failure count, or 100 when a mapping failed and no guard claim can be made.
 (def- run-mode ((lead i64) (show i64)) -> i64 (!io !ffi)
   (print-err (if (fx= lead 0) "adv-mode trailing guard" "adv-mode leading guard"))
-  (let* ((txt-n (len (adv-texts)))
-         (lg (adv-alloc (adv-logit-bytes) lead)) (msk (adv-alloc 1 lead)) (hist (adv-alloc 4 lead))
+  (let* ((lg (adv-alloc (adv-logit-bytes) lead)) (msk (adv-alloc 1 lead)) (hist (adv-alloc 4 lead))
          (sc (adv-alloc (adv-scratch-bytes) lead)) (s (adv-alloc 48 lead)) (out (adv-alloc 4 lead))
-         (err (adv-alloc 16 lead)) (txt (adv-alloc txt-n lead)) (xxh (adv-alloc 80 lead))
+         (xxh (adv-alloc 80 lead))
          (d5 (adv-alloc 5 lead)) (d8 (adv-alloc 8 lead)) (hb (adv-alloc 8 lead))
          (pi (adv-alloc 576 lead)) (meta (adv-alloc (adv-meta-bytes) lead))
          (sizes (adv-alloc 104 lead)) (model (adv-alloc 3792 lead)) (lay (adv-alloc (adv-layout-bytes) lead))
+         (err (adv-alloc 16 lead)) (status (adv-alloc 8 lead))
          (ps (list (cons lg (adv-logit-bytes)) (cons msk 1) (cons hist 4) (cons sc (adv-scratch-bytes))
-                   (cons s 48) (cons out 4) (cons err 16) (cons txt txt-n) (cons xxh 80) (cons d5 5)
+                   (cons s 48) (cons out 4) (cons xxh 80) (cons d5 5)
                    (cons d8 8) (cons hb 8) (cons pi 576) (cons meta (adv-meta-bytes)) (cons sizes 104)
-                   (cons model 3792) (cons lay (adv-layout-bytes)))))
+                   (cons model 3792) (cons lay (adv-layout-bytes)) (cons err 16) (cons status 8))))
     (if (not (adv-alloc-ok ps))
       (progn (adv-free-all ps lead) (print-err "[FAIL] adv alloc: guard-page mapping failed") 100)
       (progn
-        (ffi-write-bytes txt txt-n (adv-texts))
-        (let* ((f1 (adv-step1 lg msk sc s out err txt show)) (f2 (adv-step2 lg sc s out err txt show))
-               (f3 (adv-step3 lg msk hist sc s out err txt show)) (f4 (adv-step4 xxh d5 d8 hb show))
-               (f5 (adv-step5 pi meta sizes lay show)) (f6 (adv-step6 model meta show)))
+        (let* ((f1 (adv-step1 lg msk sc s out show)) (f2 (adv-step2 lg sc s out show))
+               (f3 (adv-step3 lg msk hist sc s out show)) (f4 (adv-step4 xxh d5 d8 hb show))
+               (f5 (adv-step5 pi meta sizes lay show)) (f6 (adv-step6 model meta show))
+               (f7 (adv-step7 model meta err out s status lead show)))
           (adv-free-all ps lead)
-          (fx+ (fx+ f1 f2) (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))))
+          (fx+ (fx+ f1 f2) (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7))))))))))
 
 ;; Both guard passes. Reaching the guard line is itself the evidence, because a leaf that touched one
 ;; byte past an accepted full-size slice, or one byte before its start, would have taken SIGSEGV first.

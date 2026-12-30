@@ -80,18 +80,17 @@
                                             "--file" (tc/input-from "a64-aln" inputs) "--out-obj" alno) "")
                          c2))
                   (srcs (list "ext/ml_mobile/ampk_cpu.c"
-                              "ext/ml_mobile/ampk_run.c"
                               (cp/probe "math" dir)))
                   (e10r (if (fx= (at c2b 0) 0)
                           (tc/build-e10-leaves-pfx "aarch64-none" "speech" dir "spa64_") (cons c2b nil)))
                   (c3 (if (fx= (at (car e10r) 0) 0)
                         (let ((tail (append (cdr e10r) (tc/nolibc-objs-with-clang cl (tc/input-from "mem" inputs) (tc/input-from "io" inputs) dir)
                                             (tc/runtime-leaves (tc/input-from "open-native" inputs) "aarch64-linux" dir t)
+                                            (tc/run-objs "speech" "aarch64-linux" dir)
                                             (tc/metal-objs (tc/input-from "metal-native" inputs) "aarch64-linux" dir)
                                             (list (tc/fenv-obj (tc/input-from "fenv" inputs) "aarch64-linux" dir) alno i8 "-o" bin))))
                           (sh/exec-cmd (cons cl (append (tc/prod-flags)
-                                                        (append tgt (list "-DAMPK_SPEECH_STRONG=1"
-                                                                          "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                        (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld))
                                                                 (append srcs tail)))) ""))
                         (car e10r))))
              (if (not (fx= (at c3 0) 0))
@@ -148,7 +147,6 @@
       (let* ((src (car (car us))) (opt (cdr (car us)))
              (o (cat dir (cat "/wsp_" (cat (sh/basename src) ".o"))))
              (c (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                              (if (s/ends-with src "/ampk_run.c") (list "-DAMPK_SPEECH_STRONG=1") nil)
                                               (list "--target=wasm32-unknown-unknown" "-ffreestanding"
                                                     "-ffunction-sections" "-fdata-sections" opt "-msimd128"
                                                     "-I" dir "-c" src "-o" o))) "")))
@@ -169,13 +167,14 @@
         ((and (null nd) (null bn)) (skip-wasm-speech "neither node nor bun found"))
         (t (let* ((us (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
                             (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
-                            (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
+                            (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
                   (protocol (mwb/protocol-obj dir))
                   (co (wasm-speech-objs cl us dir nil))
                   (cerr (cdr co))
                   (wasm-p (cat dir "/ampk_speech_simd128.wasm"))
+                  (core (tc/run-objs "speech" "wasm32-none" dir))
                   (exps (append (tc/tok-objs "wasm32-none" dir) (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
-                              protocol (tc/wasm-fp-obj dir) (tc/validators-obj "wasm32-none" dir)
+                              (car core) (cadr core) protocol (tc/wasm-fp-obj dir) (tc/validators-obj "wasm32-none" dir)
                               (tc/layout-obj (tc/input-from "open-native" inputs) "wasm32-none" dir)
                               (tc/wt-obj "whisper" "wasm32-none" dir)
                               (tc/wt-obj "xxh64" "wasm32-none" dir) (tc/wt-obj "run" "wasm32-none" dir)
@@ -214,7 +213,7 @@
                       (_ (write-file drv (wasm-speech-driver-js)))
                       (args (list drv (tc/input-from "loader" inputs) wasm-p wasm-r wasm-w (cat fixtures "/whisper_en_f16kv.ampk")
                                   (cat fixtures "/whisper_multi_q8kv.ampk") (cat fixtures "/vad_biased.ampk")
-                                  en-fnv en-dec mu-fnv mu-dec vad-fnv)))
+                                  en-fnv en-dec mu-fnv mu-dec vad-fnv (cat fixtures "/whisper_enc_fault.ampk"))))
                  (fx+ (fx+ (check-speech-wasm-grow wasm-p) (fx+ (check-speech-wasm-grow wasm-r) (check-speech-wasm-grow
                      wasm-w)))
                       (fx+ (run-wasm-js "node" nd args) (run-wasm-js "bun" bn args))))))))))
@@ -227,10 +226,7 @@
       (cons (reverse acc) nil)
       (let* ((src (car (car us))) (opt (cdr (car us)))
              (o (cat dir "/wspr" (str (len us)) "_" (sh/basename src) ".o"))
-             (xfl (cond ((s/ends-with src "/ampk_run.c") (list "-DAMPK_SPEECH_STRONG=1"))
-                        ((s/contains src "ampk_cpu") (list
-                            "-DAMPK_WASM_RELAXED_BUILD"))
-                        (t nil)))
+             (xfl (if (s/contains src "ampk_cpu") (list "-DAMPK_WASM_RELAXED_BUILD") nil))
              (c (sh/exec-cmd (cons cl (append (tc/base-flags)
                                               (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
                                                             "-ffunction-sections" "-fdata-sections" "-msimd128")
@@ -262,7 +258,7 @@
     (bytes-concat
       (list "import fs from 'node:fs'; import path from 'node:path'; import { createRequire } from 'node:module';\n"
             "const req = createRequire(import.meta.url);\n"
-            "let [ld, wm, wmr, wmw, wen, wmu, vbp, enFnv, enDec, muFnv, muDec, vadFnv] = process.argv.slice(2);\n"
+            "let [ld, wm, wmr, wmw, wen, wmu, vbp, enFnv, enDec, muFnv, muDec, vadFnv, wflt] = process.argv.slice(2);\n"
             "const AmpkWasm = req(path.resolve(ld));\n"
             "function pcm(n, seed) { const f = new Float32Array(n); let s = seed >>> 0;\n"
             (cat "  for (let i = 0; i < n; i++) { s = (Math.imul(s, 1664525) + 1013904223)"
@@ -275,6 +271,13 @@
             "  const wBytes = new Uint8Array(fs.readFileSync(wPath));\n"
             (cat "  const rt = await AmpkWasm.instantiate({ [tier]: wBytes, simd128: wBytes"
                  " }, { forceModule: tier, memoryCeiling: 128 * 1024 * 1024 });\n")
+            ;; A MEL_LOG that fails must not poison the next program of the instance: it fails the same way again, and the
+            ;; Whisper and VAD programs below still match their references.
+            "  await rt.open(new Uint8Array(fs.readFileSync(wflt)), { memoryCeiling: 128 * 1024 * 1024 });\n"
+            "  const codes = [0, 1].map(() => { try { rt.audioEncode(pcm(1600, 0x13579BDF)); return 0; }\n"
+            "    catch (e) { return e.code; } });\n"
+            "  if (!codes[0] || codes[1] !== codes[0]) fail(tier + ' faulted MEL_LOG: codes ' + codes);\n"
+            "  rt.close();\n"
             (cat "  for (const [tag, p, hdr, wFnv, wDec] of [['en', wen, [191], enFnv,"
                  " enDec], ['mu', wmu, [187, 188, 191], muFnv, muDec]]) {\n")
             "    await rt.open(new Uint8Array(fs.readFileSync(p)), { memoryCeiling: 128 * 1024 * 1024 });\n"

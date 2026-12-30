@@ -9,7 +9,7 @@
   (import test_kernel_asm :as ka)
   (import str :as s)
   (import mlm_test_common :as tc)
-  (import mlm_test_common :only (find-clang run-defs))
+  (import mlm_test_common :only (find-clang))
   (import kernel_builds.common :only (units unit-name base-flags mk-flags fails-of skip))
   (import kernel_builds.objects :only (decode-insn ref-names scan-objs find-a64-objdump reassemblable))
 
@@ -143,9 +143,8 @@
             "-Wframe-larger-than=7600"))))
         ((s/contains path "ampk_tier_") (append su (if (equal opt "-O0") (list "-Wcast-align") (list "-Wcast-align"
             "-Wframe-larger-than=768"))))
-        ((s/contains path "ampk_run") (append su (run-defs path "full")))
         ((and (s/contains path "ampk_ops_text") (not (equal opt "-O0"))) (list "-Wframe-larger-than=3072"))
-        (t (a64/run-defines path)))))
+        (t nil))))
 
   ;; Parse decimal non-negative integer from s, returning -1 on empty or non-digit input.
   (def- parse-su-int ((s str) (i i64) (acc i64)) -> i64
@@ -199,16 +198,6 @@
          (print-err (cat "[FAIL] stack-usage " (cat label (cat ": tier total stack " (cat (str chain) " > 4096"))))) 1)
         (t 0))))
 
-  ;; Find the attention callback's frame in an optimized build. AMPK_FA_STACK_BOUND holds it with 1,024 bytes more, which
-  ;; cover the leaf's 768. kernel_builds/attn_stack.aln measures the whole chain at -O0 with sanitizers.
-  (def- check-attn-frame ((lines (list str)) (label str)) -> i64 !io
-    (cond
-      ((null lines) (print-err (cat "[FAIL] " label ": missing full attention worker frame")) 1)
-      ((not (s/contains (car lines) ":fa_worker\t")) (check-attn-frame (cdr lines) label))
-      (t (let* ((fs (s/split-char (car lines) "\t")) (size (if (pairp (cdr fs)) (parse-su-int (car (cdr fs)) 0 0) -1)))
-           (if (and (fx> size 0) (fx<= size 11264) (equal (cdr (cdr fs)) (list "static"))) 0
-             (progn (print-err (cat "[FAIL] " label ": full attention worker frame " (car lines))) 1))))))
-
   ;; Strip only the trailing C suffix; an embedded .c remains part of the filename.
   (def- source-stem ((name str)) -> str
     (if (s/ends-with name ".c") (sub name 0 (fx- (len name) 2)) name))
@@ -239,8 +228,6 @@
                          ((and (s/contains (car u) "ampk_tier_") (not (s/contains (car u) "wasm")))
                           (check-su-file su-path (s/contains (car u) "i8mm")
                                          (if (calls-zero-leaf-p lines) (zero-leaf-stack) 0) label))
-                         ((s/contains (car u) "ampk_run")
-                          (check-attn-frame (s/split-lines (if (sh/file-p su-path) (read-file su-path) "")) label))
                          (t 0)))
                (asm-bad (count-inline-asm-bad lines nil)))
           (cond
@@ -552,7 +539,7 @@
           ".s")))))))
              (src (car (car us)))
              (tgt (if (s/contains (sh/basename cc) "clang") (list "--target=x86_64-linux-gnu" "-nostdlibinc") nil))
-             (c (a64/to-asm cc (append (base-flags) tgt (list "-march=x86-64-v3" opt) (run-defs src "full")) src s-path))
+             (c (a64/to-asm cc (append (base-flags) tgt (list "-march=x86-64-v3" opt)) src s-path))
              (n (if (fx= (at c 0) 0) (ka/count-x64-fma (s/split-lines (read-file s-path))) 0))
              (bad (or (not (fx= (at c 0) 0)) (fx> n 0))))
         (if bad

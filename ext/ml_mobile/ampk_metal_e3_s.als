@@ -3,7 +3,7 @@
 (struct-layout M3U16 (v u16))
 (struct-layout M3U32 (v u32))
 (struct-layout M3U64 (v u64))
-;; ext/ml_mobile/ampk_run.c ampk_metal_qual_entry (120 B, LP64) - fields consumed by the probes.
+;; ampk_metal_qual_entry of runtime/ampk_run_metal_s.als (120 B, LP64) - fields consumed by the probes.
 (struct-layout M3QualEnt
   (p0 u64) (p1 u64) (p2 u64) (msl_hash u64) (p4 u64) (allowance u64)
   (profile u32) (fam u32) (p7 u64)

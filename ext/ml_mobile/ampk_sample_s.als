@@ -331,30 +331,3 @@
             (if (= greedy 1) (return g_id))
             (call-leaf samp_sort_cands scratch id_off count)
             (return (call-leaf samp_select_tail scratch id_off count temp top_p min_p philox_pos seed))))))))
-
-;; The C boundary of ampk_run.c. Each input is a pointer followed by its length, so the slices need no
-;; conversion. A null mask or history means none. The caller passes no logits as length zero.
-
-(struct-layout SampErr (code i32) (message c-ptr))
-
-;; Report rc in the caller's ampk_err. texts holds the four messages of sample_texts there, separated by NULs.
-(def- samp_fail ((err (ptr u32 mut)) (texts (ptr u8)) (rc i64)) -> i64
-  (let ((code i64 (if (= rc -5) 5 (if (= rc -9) 9 1))) (at i64 (shr (offsetof SampErr message) 2)))
-    (if (ptr-null? err) (return code))
-    (let ((i i64 (+ (ptr-addr texts) (if (= rc -2) 27 (if (= rc -5) 53 (if (= rc -9) 81 0))))))
-      (ptr-put-u32! err 0 code)
-      (ptr-put-u32! err at (bit-and i 4294967295))
-      (if (= at 2) (ptr-put-u32! err 3 (shr i 32))))
-    (return code)))
-
-(def ampk_sample_core ((logits (slice f32)) (mask (slice u8)) (hist (slice u8)) (scratch (slice u8 mut))
-                       (params (slice u8)) (philox_pos u64) (out (ptr u32 mut)) (err (ptr u32 mut))
-                       (texts (ptr u8))) -> usize
-  (if (or (slice-null? scratch) (slice-null? params) (ptr-null? out))
-    (return (call-leaf samp_fail err texts -1)))
-  (slice-sub m mask 0 (if (slice-null? mask) 0 (len mask)))
-  (slice-sub h hist 0 (if (slice-null? hist) 0 (len hist)))
-  (let ((rc i64 (call-leaf ampk_sample_e10_core logits m h scratch params philox_pos)))
-    (if (< rc 0) (return (call-leaf samp_fail err texts rc)))
-    (ptr-put-u32! out 0 (bit-and rc 4294967295))
-    (return 0)))

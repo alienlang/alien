@@ -153,7 +153,7 @@
 
 ;; Expected ordered component labels for Section 7.11 component lines.
 (def- expected-comp-prefixes ((plat str)) -> (list str)
-  (let ((note "; excludes the shared encoder dispatch and full attention pool adapter in ampk_run.c): "))
+  (let ((note "; excludes the shared encoder dispatch and full attention pool adapter in ampk_run_encoder_s.als): "))
     (list (cat "[INFO] component " plat " text-kernels: ")
           (cat "[INFO] component " plat " attn-norms-ops: ")
           (cat "[INFO] component " plat " core-validators-state: ")
@@ -193,7 +193,7 @@
   (let* ((cb (parse-comp-block lines (expected-comp-prefixes "linux-aarch64") " bytes (stripped .so)" -1 nil))
          (f-comp (verify-comp-sizes "linux-aarch64" (cdr cb)))
          (i0 (car cb))
-         (enc-pfx "[INFO] component linux-aarch64 encoder-share (shared encoder dispatch and full attention pool adapter in ampk_run.c): ")
+         (enc-pfx "[INFO] component linux-aarch64 encoder-share (shared encoder dispatch and full attention pool adapter in ampk_run_encoder_s.als): ")
          (enc-hit (if (fx>= i0 0) (find-line-from (drop-lines lines (fx+ i0 1)) enc-pfx (fx+ i0 1)) (cons -1 "")))
          (enc-b (if (fx>= (car enc-hit) 0) (uint-between (cdr enc-hit) enc-pfx " bytes (function symbols)") -1))
          (fsn-pfx "[INFO] component linux-aarch64 fs-native (open+metal+host+validators+tok+xxh64+run+whisper): ")
@@ -457,17 +457,11 @@
        "      *-ast-dump*) exec \"$MLM_REAL_CLANG\" \"$@\" ;;\n"
        "      *) echo \"error: unknown target triple\" >&2; exit 1 ;;\n"
        "    esac ;;\n"
-       "  fast_a64|a64_bad_enc)\n"
+       "  fast_a64)\n"
        "    case \"$*\" in\n"
        "      *-ast-dump*) exec \"$MLM_REAL_CLANG\" \"$@\" ;;\n"
        "      *--target=wasm32*) echo \"error: unknown target triple 'wasm32'\" >&2; exit 1 ;;\n"
        "      *a64_pool_h/pool_h.o*) exec \"$MLM_REAL_CLANG\" \"$@\" ;;\n"
-       "      *a64_enc/enc_run.o*)\n"
-       "        if [ \"$MLM_SR_MODE\" = \"a64_bad_enc\" ]; then\n"
-       "          out=\"\"; prev=\"\"; for a in \"$@\"; do [ \"$prev\" = \"-o\" ] && out=\"$a\"; prev=\"$a\"; done\n"
-       "          cp \"$MLM_FIX_DIR/empty_a64.o\" \"$out\"; exit 0\n"
-       "        fi\n"
-       "        exec \"$MLM_REAL_CLANG\" \"$@\" ;;\n"
        "      *) out=\"\"; prev=\"\"; for a in \"$@\"; do [ \"$prev\" = \"-o\" ] && out=\"$a\"; prev=\"$a\"; done\n"
        "         [ -n \"$out\" ] && cp \"$MLM_FIX_DIR/empty_a64.o\" \"$out\"; exit 0 ;;\n"
        "    esac ;;\n"
@@ -499,6 +493,9 @@
        "  *:0:*w32_lp_full_*/*) cp \"$MLM_FIX_DIR/w0_full.wasm\" \"$out\" ;;\n"
        "  *)     cp \"$MLM_FIX_DIR/w0_text.wasm\" \"$out\" ;;\n"
        "esac\n"))
+
+;; An nm that lists one symbol of the runtime core with a line that does not parse.
+(def- nm-adv-script () -> str "#!/bin/sh\necho 'ampk_full_attn t 0'\n")
 
 ;; Synthetic ld.lld wrapper copying exact pre-sized AArch64 profile outputs for 193,000 vs 193,001 B budget gate.
 (def- lld-adv-script () -> str
@@ -619,11 +616,12 @@
          (cl-w (cat dir "/clang_wrap.sh"))
          (wld-w (cat dir "/wld_wrap.sh"))
          (lld-w (cat dir "/lld_wrap.sh"))
+         (nm-w (cat dir "/nm_wrap.sh"))
          (setup-rc (fx+ (if (fx= (at e64 0) 0) 0 1)
                         (fx+ (if is-linux (setup-mock-ndk ndk) 0)
                              (fx+ (write-exe cl-w (clang-adv-script))
                                   (fx+ (write-exe wld-w (wld-adv-script))
-                                       (write-exe lld-w (lld-adv-script)))))))
+                                       (fx+ (write-exe lld-w (lld-adv-script)) (write-exe nm-w (nm-adv-script))))))))
          (f-nocl (if (not (null (sh/sys-which "clang"))) 0
                    (let* ((env0 (list (ev-set "HOME" dir) (ev-set "PATH" "/usr/bin:/bin")
                                       (ev-clr "MLM_CLANG") (ev-clr "LLD") (ev-clr "WASM_LD")
@@ -638,7 +636,7 @@
          (print "[SKIP] size_report boundary probes: clang not found")
          (cons f-nocl 1)))
       (t
-       (let* ((cl-res (run-clang-probe-batch dir fixd ndk real-cl cl-w wld-w lld-w has-tmo (fx> a64-res-bytes 0) is-linux))
+       (let* ((cl-res (run-clang-probe-batch dir fixd ndk real-cl cl-w wld-w lld-w nm-w has-tmo (fx> a64-res-bytes 0) is-linux))
               (sk-os (if is-linux 0
                        (progn
                          (print (cat "[SKIP] size_report linux-only boundary probes (a64 193k/nm, wasm32 stub 200k/import, android NDK 200k/16KiB, probe skip, watchdog): requires Linux host (uname -s = "
@@ -651,7 +649,7 @@
          (cons (fx+ f-nocl cl-res) (fx+ sk-os (fx+ sk-tmo sk-a64))))))))
 
 ;; Execute host-independent AST/probe-fatal probes on all OSes, plus Linux-only mock-toolchain probes on Linux.
-(def- run-clang-probe-batch ((dir str) (fixd str) (ndk str) (real-cl str) (cl-w str) (wld-w str) (lld-w str)
+(def- run-clang-probe-batch ((dir str) (fixd str) (ndk str) (real-cl str) (cl-w str) (wld-w str) (lld-w str) (nm-w str)
                              (has-tmo bool) (has-a64 bool) (is-linux bool))
   -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((common (list (ev-set "HOME" dir)
@@ -689,7 +687,7 @@
          (ajobs (if (or (not is-linux) (not has-a64)) nil
                   (list (mk-sr-job "a64_ok_193000" "2" (a-env "fast_a64" "ok193k"))
                         (mk-sr-job "a64_fail_193001" "2" (a-env "fast_a64" "over193k"))
-                        (mk-sr-job "a64_fail_nm" "2" (a-env "a64_bad_enc" "ok193k")))))
+                        (mk-sr-job "a64_fail_nm" "2" (cons (ev-set "LLVM_NM" nm-w) (a-env "fast_a64" "ok193k"))))))
          (aexps (if (or (not is-linux) (not has-a64)) nil
                   (list (vec "a64_ok_193000" 0 "full=193000 B" "" "[FAIL]")
                         (vec "a64_fail_193001" 1 "" "full=193001" "")

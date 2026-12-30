@@ -38,7 +38,7 @@
 (def- wasm-text-spec () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
         (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
-        (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
+        (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
 
 ;; Feed synthetic results to the real harness in a child so expected failure diagnostics stay captured.
 (def- harness-case ((kind str) (dir str)) -> i64 (!io !fs !fs-ro !try)
@@ -467,8 +467,7 @@
 ;; Native C units compiled fresh in scratch dir for the isolated scalar oracle (no dependency on
 ;; build/ml_mobile/libampk.a).
 (def- native-oracle-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_run.c"))
+  (list "ext/ml_mobile/ampk_cpu.c"))
 
 ;; Compile each fresh oracle unit with its original ISA flags, including the I8MM tier.
 ;; Result binding and nonempty object checks are shared with the shipping compiler pool.
@@ -854,7 +853,8 @@
          (wr (cat dir "/ampk_text_relaxed.wasm")) (ww (cat dir "/ampk_wasi_text.wasm"))
          (wg (cat dir "/ampk_wasi_shipping.wasm"))
          (base (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
-                       (cons (tc/wasm-fp-obj dir) (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
+                       (cons (tc/wasm-fp-obj dir) (append (tc/run-objs "text" "wasm32-none" dir)
+                                                       (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))))
          (e10 (let ((ce (or (cdr cs) (cdr cr))))
                 (if ce (cons ce nil) (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_"))))
          (so (append (car cs) (cons protocol (cdr e10))))

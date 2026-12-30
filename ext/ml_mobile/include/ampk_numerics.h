@@ -48,8 +48,8 @@ static inline uint32_t ampk_f32_bits(float f) { uint32_t u; AMPK_MEMCPY(&u, &f, 
 static inline float ampk_bits_f32(uint32_t u) { float f; AMPK_MEMCPY(&f, &u, 4); return f; }
 static inline uint16_t ampk_load_u16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
 static inline uint32_t ampk_load_u32(const uint8_t *p) { return (uint32_t)ampk_load_u16(p) | ((uint32_t)ampk_load_u16(p + 2) << 16); }
-/* Leaves of ampk_scalar_s.als and ampk_ops_speech_s.als, the second of which only the speech
- * worker calls. The loads and bit casts above stay inline, being one instruction each. */
+/* Leaves of ampk_scalar_s.als and ampk_ops_speech_s.als, the second of which only the kernel
+ * tests call. The loads and bit casts above stay inline, being one instruction each. */
 AMPK_INTERNAL float ampk_f16_to_f32(uint16_t h);
 AMPK_INTERNAL float ampk_fmax(float a, float b);
 #endif /* AMPK_NUMERICS_H */

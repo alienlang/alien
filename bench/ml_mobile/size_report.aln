@@ -329,7 +329,7 @@
                 (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")))
     (cons "attn-norms-ops" nil)
     (cons "core-validators-state"
-          (list (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")))
+          (list (list (run-core) "" "")))
     (cons "sampler-tok-decode" nil)))
 
 ;; Freestanding wasm32 browser/WASI component specs (Section 7.11: SIMD128 & Relaxed-SIMD modules + WASI glue).
@@ -341,7 +341,7 @@
                 (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")))
     (cons "attn-norms-ops" nil)
     (cons "core-validators-state"
-          (list (cons "ext/ml_mobile/ampk_run.c" "-Oz")
+          (list (cons (run-core) "")
                 (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
     (cons "sampler-tok-decode" nil)))
 
@@ -382,12 +382,30 @@
                   ((equal platform "android") (list "-mcpu=generic" isa opt "-fPIC" "-mno-outline-atomics"
                       "-ffunction-sections" "-fdata-sections" "-c"))
                   (t (append sdk (list isa opt "-c") (if (equal isa "-march=armv8-a") (list "-mcpu=generic") nil)))))
-         (defines (append (if (and metal (s/contains src "ampk_run.c")) (list "-DAMPK_METAL_APPLE_STRONG=1") nil)
-                          (if (and speech (s/contains src "ampk_run.c")) (list "-DAMPK_SPEECH_STRONG=1") nil)
-                          (if (and vision (s/contains src "ampk_run.c")) (list "-DAMPK_VISION_STRONG=1") nil)))
+         (ios (member "-miphoneos-version-min=15.0" sdk))
          ;; Match MLM_COLD_FLAGS, including the non-throwing adapters in the shipping archive.
          (cold (if (equal opt "-Oz") (list "-fno-asynchronous-unwind-tables") nil)))
-    (cons cl (append (base-flags) flags cold defines (list src "-o" obj)))))
+    (if (equal src (run-core))
+      (run-core-cmd (cond ((equal platform "a64") "aarch64-none") ((equal platform "android") "aarch64-linux-android")
+                          (t (if ios "aarch64-apple-ios" "aarch64-apple-darwin")))
+        speech vision obj
+        (cond ((equal platform "a64") (list "--freestanding")) ((equal platform "android") nil)
+              (t (list "--minos" (if ios "15.0" "14.0")))))
+      (cons cl (append (base-flags) flags cold (list src "-o" obj))))))
+
+;; The runtime core stands for one unit in the lists, but its script writes several objects next to each other. The Metal
+;; host brings the entry points that ampk_run_no_metal.o replaces and calls the hash functions of ampk_run_hash.o. Only
+;; Apple profiles take the latter: the AArch64 Linux link keeps every section, and nothing there calls them.
+(def- run-core () -> str "ext/ml_mobile/runtime/build_run.aln")
+(def- run-core-cmd ((target str) (speech bool) (vision bool) (obj str) (flags (list str))) -> (list str)
+  (append (list "build/alien-run" "--lib-dir" "lib" (run-core) target
+                (cond ((and speech vision) "full") (speech "speech") (vision "vision") (t "text")) (sh/dirname obj)) flags))
+(def- unit-jobs ((id str) (src str) (obj str) (apple bool) (metal bool)) -> (list UnitJob)
+  (if (not (equal src (run-core))) (list (make-unitjob id src obj))
+    (let ((dir (sh/dirname obj)))
+      (append (list (make-unitjob id src (cat dir "/ampk_run.o")) (make-unitjob id src (cat dir "/ampk_run_static.o")))
+              (if apple (list (make-unitjob id src (cat dir "/ampk_run_hash.o"))) nil)
+              (if (and apple (not metal)) (list (make-unitjob id src (cat dir "/ampk_run_no_metal.o"))) nil)))))
 
 ;; Build argv for linking one AArch64 stripped shared object (GNU hash only).
 (def- a64-so-cmd ((lld str) (objs (list str)) (out str)) -> (list str)
@@ -415,7 +433,7 @@
 
 ;; What the speech and vision component lines say about the code they share outside the attention leaf.
 (def- encoder-share-note () -> str
-  "; excludes the shared encoder dispatch and full attention pool adapter in ampk_run.c)")
+  "; excludes the shared encoder dispatch and full attention pool adapter in ampk_run_encoder_s.als)")
 
 ;; The speech and vision links both hold the full attention leaf, so their sizes do not add up.
 (def- component-label ((name str)) -> str
@@ -494,9 +512,9 @@
          (ffi-job (make-job "a64_ffi"
                             (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
                                   "aarch64-none" ffi-out)))
-         (enc-out (cat (mk-job-dir adir "a64_enc") "/enc_run.o"))
+         (enc-out (cat (mk-job-dir adir "a64_enc") "/ampk_run.o"))
          (enc-job (make-job "a64_enc"
-                            (native-compile-cmd cl "a64" nil (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
+                            (native-compile-cmd cl "a64" nil (list (run-core) "" "")
                                                 nil nil t enc-out)))
          (open-h (plan-open-host "aarch64-none" adir "a64_open_h" nil))
          (pool-hs-out (cat (mk-job-dir adir "a64_pool_hs") "/pool_h_s.o"))
@@ -514,7 +532,7 @@
          (fs-so-out (cat (mk-job-dir adir "a64_fs_so") "/a64_fs_native.so"))
          (plan (make-a64plan adir (at fs 1) (at fs 2) (at e10 1) (at e10 2) (at wt 1) (at wt 2)
                              "a64_tail" tail-out "a64_ffi" ffi-out
-                             "a64_enc" enc-out "a64_enc_nm" (sh/sys-which "nm")
+                             "a64_enc" enc-out "a64_enc_nm" (or (sh/getenv "LLVM_NM") (sh/sys-which "nm"))
                              "a64_open_h" (cdr open-h) "a64_pool_hs" pool-hs-out
                              "a64_pool_bridge" pool-bridge-out "a64_size_c" "a64_size_a" (sh/sys-which "size")
                              "a64_fs_so" fs-so-out (cdr cp-pair) (cdr pp-pair)))
@@ -663,7 +681,7 @@
                 (bytes (if (fx= (at nr 1) 0) (encoder-symbol-bytes (s/split-lines (at nr 2)) names 0 0) -1)))
            (if (fx> bytes 0)
              (progn (print (cat "[INFO] component linux-aarch64 encoder-share (shared encoder dispatch and full "
-                                "attention pool adapter in ampk_run.c): " (str bytes) " bytes (function symbols)")) 0)
+                                "attention pool adapter in ampk_run_encoder_s.als): " (str bytes) " bytes (function symbols)")) 0)
              (progn (print-err (cat "[FAIL] size_report a64 component encoder-share: "
                                     (if (fx= (at nr 1) 0) "failed to parse nm output" (job-fail-reason nr tsecs)))) 1)))))))
 
@@ -954,7 +972,8 @@
            (obj (cat (mk-job-dir dir id) "/u.o"))
            (job (make-job id (native-compile-cmd cl platform sdk unit metal speech vision obj))))
       (plan-native-units cl platform pfx sdk (cdr us) metal speech vision dir (fx+ idx 1)
-                         (cons job jobs) (cons (make-unitjob id (car unit) obj) ujs)))))
+                         (cons job jobs)
+                         (append (reverse (unit-jobs id (car unit) obj (equal platform "apple") metal)) ujs)))))
 
 ;; Build argv for compiling one wasm32 freestanding C unit.
 (def- wasm-compile-cmd ((cl str) (u (pair str str)) (relaxed bool) (speech bool) (vision bool)
@@ -962,16 +981,13 @@
   (let* ((src (car u)) (opt (cdr u))
          (xfl (cond
                 ((and relaxed (s/contains src "ampk_cpu")) (list "-msimd128" "-DAMPK_WASM_RELAXED_BUILD"))
-                ((s/contains src "ampk_run.c")
-                 (append (list "-msimd128")
-                         (if speech (list "-DAMPK_SPEECH_STRONG=1") nil)
-                         (if vision (list "-DAMPK_VISION_STRONG=1") nil)))
                 (t (list "-msimd128")))))
+    (if (equal src (run-core)) (run-core-cmd "wasm32-none" speech vision obj nil)
     (cons cl (append (base-flags)
                      (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
                                    "-ffunction-sections" "-fdata-sections" "-I" idir)
                              (s/split-ws opt)
-                             (append xfl (list "-c" src "-o" obj)))))))
+                             (append xfl (list "-c" src "-o" obj))))))))
 
 ;; Plan isolated jobs for an ordered list of wasm32 C units.
 (def- plan-wasm-units ((cl str) (pfx str) (us (list (pair str str))) (relaxed bool) (speech bool)
@@ -982,7 +998,7 @@
            (obj (cat (mk-job-dir dir id) "/u.o"))
            (job (make-job id (wasm-compile-cmd cl u relaxed speech vision idir obj))))
       (plan-wasm-units cl pfx (cdr us) relaxed speech vision idir dir (fx+ idx 1)
-                       (cons job jobs) (cons (make-unitjob id (car u) obj) ujs)))))
+                       (cons job jobs) (append (reverse (unit-jobs id (car u) obj nil nil)) ujs)))))
 
 ;; Build argv for linking one stripped wasm32 component module (--export-all --allow-undefined).
 (def- wasm-comp-cmd ((wld str) (objs (list str)) (out str)) -> (list str)
@@ -1275,11 +1291,11 @@
 (def- map-str ((xs (list i64)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str (car xs)) acc))))
 
-;; All C11 runtime source files linked into Apple & Android profiles (speech/vision differ by leaves and defines).
+;; The C units and the runtime core linked into Apple & Android profiles (speech/vision differ by leaves and the core).
 (def- shipping-c-units () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
         (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")))
+        (list (run-core) "" "")))
 
 ;; Parse Apple `size -m` output: sum all `Section ...: <bytes>` values; returns bytes or -1.
 (def- parse-apple-size-m ((lines (list str)) (acc i64) (seen i64)) -> i64

@@ -13,7 +13,8 @@
     ((out c-ptr) (on i64) (sizes c-ptr) (sn i64) (meta c-ptr) (mn i64)
      (opts c-ptr) (opn i64) (budget c-ptr) (bn i64)) -> i64)
   (extern-c pool-record "ampk_pool_record_s" ((pool c-ptr) (n i64) (tid i64) (leaf i64)) -> i64)
-  (extern-c profile "ampk_run_profile" ((model c-ptr) (n i64)) -> i64)
+  (extern-c profile "ampk_metal_active_profile" ((model c-ptr)) -> u32)
+  (extern-c run-reset "ampk_run_reset" ((model c-ptr) (n i64) (keep i64)) -> i64)
 
   ;; Every mismatch names the boundary and prints both values, including unsigned endpoints.
   (def- want ((name str) (got int) (expected int)) -> bool !io
@@ -145,18 +146,20 @@
     (let ((m (fc/xalloc 3792)))
       (if (= m 0) (want "profile allocation" 0 1)
         (let* ((_ (ffi-memset m 0 3792)) (_ (ffi-write-i32 m 3664 1)) (_ (ffi-write-i32 m 3676 2))
-               (a (want "last valid runtime profile" (profile m 3792) 2))
+               (a (want "last valid runtime profile" (profile m) 2))
                (_ (ffi-write-i32 m 3676 3))
-               (b (want "invalid runtime profile" (profile m 3792) 0))
+               (b (want "invalid runtime profile" (profile m) 0))
                (_ (ffi-write-i32 m 3676 2)) (_ (ffi-write-i32 m 3664 0))
-               (c (want "inactive runtime profile" (profile m 3792) 0))
-               ;; RunModel mirrors 3776 bytes, excluding the C host's two trailing callback pointers.
-               ;; Keep the profile active: 3791 is valid for this leaf, while 3775 must fail only on length.
-               (_ (ffi-write-i32 m 3664 1))
-               (d (want "exact runtime profile prefix" (profile m 3776) 2))
-               (e (want "runtime profile without host callback tail" (profile m 3791) 2))
-               (f (want "short runtime profile" (profile m 3775) 0)))
-          (fc/xfree m) (and a b c d e f)))))
+               (c (want "inactive runtime profile" (profile m) 0))
+               (d (want "runtime profile of no model" (profile (ffi-null-ptr)) 0))
+               ;; The leaves behind the public functions take the whole model, META kind 1 with one STEP operator here.
+               (meta (fc/xalloc 512)) (_ (if (= meta 0) 0 (ffi-write-i32 meta 0 1)))
+               (_ (ffi-write-ptr m 672 meta)) (_ (ffi-write-i32 m 2444 1))
+               (e (want "exact runtime model" (if (= meta 0) -1 (run-reset m 3792 0)) 3707648))
+               (f (want "short runtime model" (run-reset m 3791 0) 7))
+               (g (want "runtime leaf without a model" (run-reset (ffi-null-ptr) 3792 0) 7))
+               (_ (fc/xfree meta)))
+          (fc/xfree m) (and a b c d e f g)))))
 
   ;; Evaluate all families on normal returns; a saturation fault can trap before later checks.
   (def check-runtime-boundaries () -> bool (!io !ffi)

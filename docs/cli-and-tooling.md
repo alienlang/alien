@@ -200,8 +200,10 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `ALIEN_ML_NO_GEN_MSL=1`) compiles without `rt_metal_msl_gen.h` (empty MSL source). Toggling any of these
     flags rebuilds both binaries.
 - **`make ml-mobile-runtime`:** Builds the [on-device ML runtime](designs/ml/alien-ml-mobile-design.md)'s executor archive
-  (`build/ml_mobile/libampk.a`, the `full` profile: C11 text and speech units with the vision driver of `ampk_run.c`,
-  with `-DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1` on the cold units, plus freestanding Typed Alien-S
+  (`build/ml_mobile/libampk.a`, the `full` profile: C11 text units, the runtime core that
+  [`build_run.aln`](../ext/ml_mobile/runtime/build_run.aln) builds for a target and profile
+  (`ampk_run.o`, `ampk_run_static.o`, `ampk_run_hash.o` and `ampk_run_s.o`, and on Darwin also `ampk_run_no_metal.o`,
+  which reports Metal as unsupported), plus freestanding Typed Alien-S
   `open_native_fits.o` and `open_native_proc.o` ([`ext/ml_mobile/open/ampk_open_layout_s.als`](../ext/ml_mobile/open/ampk_open_layout_s.als)),
   `ampk_open_s.o` ([`ext/ml_mobile/open/ampk_open_s.als`](../ext/ml_mobile/open/ampk_open_s.als), the native open sequence),
   `ampk_open_{api,host,os}_s.o` ([`build_open_host.aln`](../ext/ml_mobile/open/build_open_host.aln), the native open API, its calls

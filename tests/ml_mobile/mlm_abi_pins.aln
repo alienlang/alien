@@ -8,8 +8,8 @@
   (import common.mlm_abi_facts :as fact)
   (import str :as s)
   (import ml_mobile.ampk_defs :as ad)
-  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-headers probe-defines probe-rows step-facts
-          shader-records pool-facts leaf-facts pool-wasm-facts)
+  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-headers probe-rows step-facts
+          shader-records pool-facts leaf-facts pool-wasm-facts core-facts)
 
   ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". The status
   ;; codes are defined only in ampk.h and ampk_numerics.h includes ../ampk.h, so order names which header is first:
@@ -131,10 +131,6 @@
           "AMPK_WASM_MAX_READS 128 AMPK_WASM_STAGE_BYTES 8388608 AMPK_WASM_MAX_REQ_BYTES 67108864 AMPK_WASM_STAGE_STRUCT 1"
           "AMPK_WASM_STAGE_GAP 2 AMPK_WASM_STAGE_OPTIONAL 3 AMPK_WASM_STAGE_WEIGHTS 4"))
 
-  ;; Constants private to a C file: META offsets, the vision kind, operators, roles and limits.
-  (def- file-consts () -> (list str)
-    (list "AMPK_FA_STACK_BOUND 12288"))
-
   ;; Layouts with no pointer or size_t, equal on every target.
   (def- fixed-structs () -> (list (pair str str))
     (list (cons "ampk_diag" "16 check 0 4 where 8 8") (cons "ampk_section" "32 kind 0 4 flags 4 4 offset 8 8 size 16 8 align 24 4")
@@ -168,43 +164,6 @@
                      "dt 120 4 layout 124 4 kv_row_bytes 128 4 f0 132 4"))
           (cons "ampk_mtl_probe_args"
                 "32 mode 0 4 count 4 4 base 8 4 fault_tg 12 4 fault_lane 16 4 fault_code 20 4 pad0 24 4 pad1 28 4")))
-
-  ;; The private records of the C files with no pointer.
-  (def- file-structs () -> (list (pair str str))
-    (list (cons "ampk_xxh64_state" "80 v 0 32 total 32 8 memsize 40 4 mem 44 32")))
-
-  ;; The geometry that ampk_run.c passes to the full attention leaf: AmpkFullAttn in ampk_ops_full_attn_s.als, whose four
-  ;; stride fields are an array here. It holds only int64_t, so every target has the same layout. bridge-structs pins the
-  ;; callback's record around it, which rt_attn_stack.aln fills on 64-bit hosts.
-  (def- attn-structs () -> (list (pair str str))
-    (list (cons "fa_geom"
-                (cat "72 stride 0 32 stride[0] 0 8 stride[1] 8 8 stride[2] 16 8 stride[3] 24 8 rows 32 8 heads 40 8 "
-                     "kv_heads 48 8 head_dim 56 8 t_src 64 8"))))
-
-  ;; The private records of ampk_run.c that ampk_ops_speech_s.als reads and writes: Op with its six Views, then Tile with
-  ;; its 66 pointers of w bytes. The leaf rejects any other size. Then an operand as ampk_enc_spans writes it: four 64-bit
-  ;; words on every target.
-  (def- bridge-structs ((w i64)) -> (list (pair str str))
-    (list (cons "ampk_speech_op"
-                (cat "184 op 0 4 flags 4 4 mode 8 4 phase 12 4 items 16 4 floor 20 4 kv 24 8 kv_size 32 8 ints 40 48 "
-                     "views 88 96"))
-          (cons "ampk_tile"
-                (cat (str (fx+ 56 (fx* 66 w))) " base 0 32 kind 32 4 rows 36 4 outs 40 4 dim 44 4 floor 48 4 w 56 " (str w)
-                     " bias " (str (fx+ 56 w)) " " (str w) " x " (str (fx+ 56 (fx* 2 w))) " " (str (fx* 32 w))
-                     " y " (str (fx+ 56 (fx* 34 w))) " " (str (fx* 32 w))))
-          (cons "ampk_span" (cat "32 at 0 " (str w) " room 8 8 stride 16 8 rows 24 8"))
-          (cons "speech_ctx"
-                (cat (str (fx+ 248 (fx* 2 w))) " op 0 184 m 184 " (str w) " arena " (str (fx+ 184 w)) " " (str w)
-                     " an " (str (fx+ 184 (fx* 2 w))) " 8 weights " (str (fx+ 192 (fx* 2 w))) " " (str w)
-                     " wn " (str (fx+ 200 (fx* 2 w))) " 8 i " (str (fx+ 208 (fx* 2 w))) " 8 index " (str (fx+ 240 (fx* 2 w))) " 8"))
-          (cons "fa_ctx"
-                (cat (str (fx+ 88 (fx* 2 w))) " m 0 " (str w) " v " (str w) " " (str w) " g " (str (fx* 2 w)) " 72 g.stride[0] "
-                     (str (fx* 2 w)) " 8 g.rows " (str (fx+ 32 (fx* 2 w))) " 8 scale " (str (fx+ 72 (fx* 2 w))) " 4 n "
-                     (str (fx+ 80 (fx* 2 w))) " 8"))
-          (cons "run_ctx"
-                (cat (str (fx+ 184 (fx* 4 w))) " kind 0 8 phase 8 8 n 16 8 rc 24 8 status 32 8 pos 40 8 done 48 8 k 56 8 last 64 8 "
-                     "args 72 80 m 152 " (str w) " a " (str (fx+ 152 w)) " " (str w) " b " (str (fx+ 152 (fx* 2 w))) " " (str w)
-                     " d " (str (fx+ 152 (fx* 3 w))) " " (str w) " e " (str (fx+ 152 (fx* 4 w))) " " (str w)))))
 
   ;; Runtime layouts of the 64-bit hosts.
   (def- lp64-structs () -> (list (pair str str))
@@ -242,21 +201,6 @@
                      "lay.r0_gpu_off 696 8 lay.r4_size 760 8 role_ptr[4] 2208 8 role_size[4] 2320 8 "
                      "metal_ctx 3656 8 metal_active 3664 4 metal_obj_created 3668 4 metal_stats 3672 104 metal_stats.fallback_reason 3680 4 "
                      "metal_exec_step 3776 8 metal_sample_argmax 3784 8"))))
-
-  ;; Metal constants that ampk_metal_meta_s.als and ampk_metal_s.als spell as numbers.
-  (def- metal-consts () -> (list str)
-    (list "AMPK_MTL_OK 0 AMPK_MTL_REJ_FOOTPRINT 27 AMPK_MTL_CMD_ERR_STEP 1 AMPK_MTL_CMD_ERR_SAMPLE 2"))
-
-  ;; Qualification and test-override layouts of the 64-bit hosts, which are private to ampk_run.c.
-  (def- metal-file-structs () -> (list (pair str str))
-    (list (cons "ampk_metal_qual_entry"
-                (cat "120 device_model_prefix 0 8 gpu_family 8 8 os_build 16 8 msl_hash 24 8 compile_opts_tag 32 8 "
-                     "allowance_bytes 40 8 profile 48 4 highest_apple_gpu_family 52 4 mtl_device_name 56 8 ftz 64 8 "
-                     "env 72 48"))
-          (cons "ampk_metal_test_env"
-                (cat "192 active 0 4 device_model 8 8 os_build 16 8 is_ios_on_mac 24 4 has_override_entry 28 4 "
-                     "skip_msl_hash_check 32 4 has_live_device_mock 36 4 live_gpu_family 40 4 live_device_name 48 8 override_entry 56 120 "
-                     "custom_table 176 8 custom_table_count 184 8"))))
 
   ;; The stats of the model and the shader records of the 64-bit hosts.
   (def- metal-structs () -> (list (pair str str))
@@ -449,35 +393,18 @@
           (FnTypes (list "ampk_exec_logit_rules") "int (*)(ampk_model *, uint32_t)")
           (FnTypes (list "ampk_run_par") "int (*)(const ampk_model *, uint32_t, ampk_par_task_fn, void *, int)")
           ;; Exact types of the floating-point-environment bracket and the shared reader and error helpers that
-          ;; ampk_run.c and ampk_wasm.c call by name. ampk_fenv_call is defined in runtime/ampk_fenv_call_s.als; the
+          ;; ampk_wasm.c call by name, or that the runtime core calls with plain words. ampk_fenv_call is defined in
+          ;; runtime/ampk_fenv_call_s.als; the
           ;; fenv leaves define ampk_fenv_enter, ampk_fenv_leave and ampk_fenv_read, and the reader and error
           ;; helpers are static inline in ampk_rt_internal.h. A changed word width would otherwise link cleanly.
           (FnTypes (list "ampk_fenv_call") "int (*)(int (*)(void *), void *)")
           (FnTypes (list "ampk_fenv_read") "void (*)(uint64_t *, uint64_t *)")
+          (FnTypes (list "ampk_fenv_enter") "void (*)(ampk_fenv_saved *)")
+          (FnTypes (list "ampk_fenv_leave") "void (*)(const ampk_fenv_saved *)")
           (FnTypes (list "ampk_read_once") "int (*)(const ampk_reader *, uint64_t, uint8_t *, size_t, size_t *)")
           (FnTypes (list "ampk_set_err") "int (*)(ampk_err *, int, const char *)")
           (FnTypes (list "ampk_le32") "uint32_t (*)(const uint8_t *)")
           (FnTypes (list "ampk_meta32") "uint32_t (*)(const ampk_prefix_info *, uint32_t)")))
-
-  ;; The same for the Metal functions of ampk_run.c, and for others that ampk_metal_host_s.als calls.
-  (def- metal-rows () -> (list Row)
-    (list (FnTypes (list "ampk_metal_prefix_eligible")
-                   (cat "int (*)(const ampk_prefix_info *, uint32_t, int, const ampk_budget_info *, const ampk_open_opts *, "
-                        "ampk_metal_qual_entry *, ampk_budget_info *, uint32_t *)"))
-          (FnTypes (list "ampk_metal_init") "int (*)(ampk_model *, const ampk_metal_qual_entry *, int *, ampk_err *)")
-          (FnTypes (list "ampk_metal_exec_step") "int (*)(ampk_model *, uint32_t, uint32_t, int)")
-          (FnTypes (list "ampk_metal_sample_argmax") "int (*)(ampk_model *, int32_t *)")
-          (FnTypes (list "ampk_metal_open_lock" "ampk_metal_open_unlock" "ampk_metal_test_notify_create") "void (*)(void)")
-          (FnTypes (list "ampk_metal_test_skip_msl_hash" "ampk_metal_test_has_footprint_hook") "int (*)(void)")
-          (FnTypes (list "ampk_metal_test_get_max_buf_hook") "uint64_t (*)(void)")
-          (FnTypes (list "ampk_metal_test_consume_cmd_err") "int (*)(uint32_t)")
-          (FnTypes (list "ampk_metal_test_measure_footprint") "int (*)(uint64_t *)")
-          (FnTypes (list "ampk_metal_test_get_live_device_mock") "int (*)(uint32_t *, const char **)")
-          (FnTypes (list "ampk_xxh64_init") "void (*)(ampk_xxh64_state *)")
-          (FnTypes (list "ampk_xxh64_update") "void (*)(ampk_xxh64_state *, const uint8_t *, size_t)")
-          (FnTypes (list "ampk_xxh64_final") "uint64_t (*)(const ampk_xxh64_state *)")
-          (FnTypes (list "ampk_fenv_enter") "void (*)(ampk_fenv_saved *)")
-          (FnTypes (list "ampk_fenv_leave") "void (*)(const ampk_fenv_saved *)")))
 
   ;; The messages that ampk_metal_host_s.als sends, whose selectors are only text there: a receiver, the message and the
   ;; type of its result. An argument of the wrong type stops the probe.
@@ -602,22 +529,16 @@
                (Const "(offsetof(struct stat, st_mode) - (sizeof(struct stat) == 144 ? 8 : 0))" 16))))))
 
   ;; Exact types of functions with a float, a size_t or a struct among their arguments and results that Alien imports,
-  ;; spelling them by register class, or that a probe of mlm_c_probes.aln calls for it. Only ampk_run.c declares the F32 tiles
-  ;; and the logarithm.
-  (def- fn-rows ((lang str)) -> (list Row)
-    (let ((rows (list
-            (FnTypes (list "ampk_cpu_detect") "ampk_cpu_features (*)(void)")
-            (FnTypes (list "ampk_cpu_from_hwcap") "ampk_cpu_features (*)(unsigned long, unsigned long)")
-            (FnTypes (list "ampk_select_tier") "const ampk_tier *(*)(ampk_cpu_features)")
-            (FnTypes (list "ampk_tier_supported") "int (*)(const ampk_tier *, ampk_cpu_features)")
-            (FnTypes (list "ampk_f16_to_f32") "float (*)(uint16_t)")
-            (FnTypes (list "ampk_fmax") "float (*)(float, float)")
-            (FnTypes (list "ampk_store_kv_row") "int (*)(const ampk_model *, const float *, uint8_t *, uint32_t, uint32_t)")
-            (FnTypes (list "ampk_exec_ops") "int (*)(const ampk_model *, const ampk_op_rec *, uint32_t, uint32_t, int)"))))
-      (if (equal lang "c++") rows
-        (cons (FnTypes (list "ampk_gemm_tile")
-                "int64_t (*)(const ampk_tile *, int64_t, int64_t)")
-              rows))))
+  ;; spelling them by register class, or that a probe of mlm_c_probes.aln calls for it.
+  (def- fn-rows () -> (list Row)
+    (list (FnTypes (list "ampk_cpu_detect") "ampk_cpu_features (*)(void)")
+          (FnTypes (list "ampk_cpu_from_hwcap") "ampk_cpu_features (*)(unsigned long, unsigned long)")
+          (FnTypes (list "ampk_select_tier") "const ampk_tier *(*)(ampk_cpu_features)")
+          (FnTypes (list "ampk_tier_supported") "int (*)(const ampk_tier *, ampk_cpu_features)")
+          (FnTypes (list "ampk_f16_to_f32") "float (*)(uint16_t)")
+          (FnTypes (list "ampk_fmax") "float (*)(float, float)")
+          (FnTypes (list "ampk_store_kv_row") "int (*)(const ampk_model *, const float *, uint8_t *, uint32_t, uint32_t)")
+          (FnTypes (list "ampk_exec_ops") "int (*)(const ampk_model *, const ampk_op_rec *, uint32_t, uint32_t, int)")))
 
   ;; Storage that Alien sizes by an upper bound, and the three largest sections.
   (def- bound-rows () -> (list Row)
@@ -665,16 +586,15 @@
         ((equal (probe-order p) "sdk") (sdk-rows))
         (t
         (let* ((c (equal (probe-lang p) "c"))
-               (words (append (format-consts) (runtime-consts) (if c (append (file-consts) (if (fx= w 8) (metal-consts) nil)) nil)))
+               (words (append (format-consts) (runtime-consts)))
                (consts (const-rows (s/split-ws (string-join words " "))
                          (append (if (equal (probe-target p) "host") (posix-rows) nil) (wire-rows) (type-rows) (open-rows) (leaf-rows) (api-rows) (adapter-rows)
-                                 (fn-rows (probe-lang p)) (bound-rows) (if wasm (wasm-rows) nil)
-                                 (if c (cons (MaxAlign "ampk_xxh64_state" 8) (if wasm nil (metal-rows))) nil) status)))
-               (common (struct-rows (append (if c (append (attn-structs) (bridge-structs w) (file-structs)) nil) (fixed-structs))
+                                 (fn-rows) (bound-rows) (if wasm (wasm-rows) nil) status)))
+               (common (struct-rows (fixed-structs)
                                     (tier-rows (s/split-ws (tier-slots)) 0 w
                                                (cons (PointerBits (fx* 8 w)) (cons (Size "uintptr_t" w) consts)))))
                (wide (if (fx= w 4) (struct-rows (append (if wasm (wasm-structs) nil) (ilp32-structs)) common)
-                       (struct-rows (append (if c (metal-file-structs) nil) (lp64-structs)) (struct-rows (metal-structs) common)))))
+                       (struct-rows (lp64-structs) (struct-rows (metal-structs) common)))))
           (if (probe-jni p) (struct-rows (jni-structs) (cons (Const "FE_INVALID" 1) wide)) wide))))))
 
   ;; Every row of a probe as facts.
@@ -682,6 +602,103 @@
 
   ;; The step functions of the native open as facts.
   (def step-facts () -> (list str) (render (step-rows) nil))
+
+  ;; Records that two Alien-S modules of the runtime core share by layout alone, in the header of each: `core` of ampk_run.o,
+  ;; `static` of ampk_run_static.o, `emu` for the Metal emulator that the same object has on a non-Apple target, `speech` of
+  ;; ampk_ops_speech_s.als and `attn` of ampk_ops_full_attn_s.als. A C pointer has w bytes. The operand records and the
+  ;; geometry are 64-bit words on every target. The `hash` unit, ampk_run_hash.o, and the `backend` of the Metal entry points
+  ;; share none.
+  (def- core-structs ((unit str) (w i64)) -> (list (pair str str))
+    (let ((op "op 0 4 flags 4 4 mode 8 4 phase 12 4 items 16 4 floor 20 4 kv 24 8 kv_size 32 8")
+          (tile "kind 32 4 rows 36 4 outs 40 4 dim 44 4 floor 48 4"))
+      (cond
+        ((equal unit "core")
+         (list (cons "runprefixbytes" "576")
+               (cons "runmodel" (if (fx= w 8) "3792 state 0 4 committed_pos 4 4 pi 104 576 lay 680 296" "3656 state 0 4 committed_pos 4 4 pi 104 576 lay 680 296"))
+               (cons "encspan" "32 at 0 8 room 8 8 stride 16 8 rows 24 8")
+               (cons "encop" (cat "336 spans 0 192 op 192 4 flags 196 4 n_ops 200 4 v 204 24 i0 228 4 i1 232 4 rest 236 16 f0 252 4 "
+                                  "geom 256 72 model 328 8"))
+               (cons "speechop" (cat "240 " op " rest 40 144 model 184 8 arena 192 8 an 200 8 weights 208 8 wn 216 8 scratch 224 8 "
+                                     "scratch_size 232 8"))
+               (cons "speechtile" (cat (str (fx+ 56 (fx* 2 w))) " base 0 32 " tile " w 56 " (str w) " bias " (str (fx+ 56 w)) " " (str w)))))
+        ((and (equal unit "static") (fx= w 4)) nil)
+        ((equal unit "static")
+         (list (cons "ampk_metal_qual_entry"
+                     (cat "120 device_model_prefix 0 8 gpu_family 8 8 os_build 16 8 msl_hash 24 8 compile_opts_tag 32 8 "
+                          "allowance_bytes 40 8 profile 48 4 highest_apple_gpu_family 52 4 mtl_device_name 56 8 ftz 64 8 env 72 48"))
+               (cons "runhooks"
+                     (cat "240 active 0 4 device_model 8 8 os_build 16 8 is_ios_on_mac 24 4 has_override_entry 28 4 "
+                          "skip_msl_hash_check 32 4 has_live_device_mock 36 4 live_gpu_family 40 4 live_device_name 48 8 "
+                          "override_entry 56 120 custom_table 176 8 custom_table_count 184 8"))))
+        ;; ampk_mtl_init_next indexes the state of the emulated Metal init as words 0 to 9.
+        ((equal unit "emu")
+         (list (cons "runmetalinit"
+                     (cat "80 step 0 8 bytes 8 8 before 16 8 limits 24 16 max_buf 40 8 name 48 8 family 56 4 mock 60 4 "
+                          "ok 64 4 fp 68 4 skip 72 4"))))
+        ((member unit (list "hash" "backend")) nil)
+        ((equal unit "speech")
+         (list (cons "leafop" (cat "88 " op)) (cons "view" "16") (cons "tile" (cat "56 arena 0 8 weights 8 8 scratch 16 8 work 24 8 " tile))))
+        (t (list (cons "ampkfullattn" (cat "72 q_stride 0 8 k_stride 8 8 v_stride 16 8 o_stride 24 8 rows 32 8 heads 40 8 "
+                                           "kv_heads 48 8 head_dim 56 8 t_src 64 8")))))))
+
+  ;; The functions of the core that C calls, whose word widths have to be those of the C prototypes: an int or a uint32_t is 32
+  ;; bits and a pointer or a size_t is a word. The rows above pin the C side.
+  (def- core-fns ((word str)) -> (list Row)
+    (let ((f (lambda ((name str) (args str)) -> Row (FnTypes (list name) (s/replace-all (cat "uint32_t (*)(" args ")") "word" word))))
+          (m "struct runmodelbytes *") (e "struct runerrbytes *"))
+      (list (f "ampk_verify_hash" (cat "const struct runreaderbytes *, " e))
+            (f "ampk_compute_layout" (cat "const struct runprefixbytes *, word, uint64_t, uint64_t, word, word, " e))
+            (f "ampk_init_roles" (cat m ", " e)) (f "ampk_prefill" (cat m ", word, int32_t, " e)) (f "ampk_append" (cat m ", int32_t, " e))
+            (f "ampk_sample" (cat m ", word, word, " e)) (f "ampk_decode" (cat m ", word, word, " e)) (f "ampk_reset" (cat m ", int32_t, " e))
+            (f "ampk_audio_encode" (cat m ", word, int32_t, " e)) (f "ampk_vad_step" (cat m ", word, word, " e)) (f "ampk_vad_reset" (cat m ", " e))
+            (f "ampk_whisper_parse_meta" (cat "const " m ", word, uint64_t, " e))
+            (f "ampk_image_embed" (cat "const " m ", word, word, int32_t, int32_t, int32_t, word, word, " e))
+            (FnTypes (list "ampk_logits")
+                     (s/replace-all (if (equal word "uint32_t") "void *(*)(word, word)" "word (*)(word, word)") "word" word))
+            (FnTypes (list "ampk_metal_active_profile") (s/replace-all "uint32_t (*)(word)" "word" word)))))
+
+  ;; The report that every object of the core calls, then the Metal boundary of ampk_run_static.o on 64-bit targets.
+  (def- static-fns ((wasm bool)) -> (list Row)
+    (cons (FnTypes (list "ampk_run_report") "int64_t (*)(uint32_t *, int64_t, int64_t)")
+          (if wasm nil (metal-boundary-fns))))
+  (def- metal-boundary-fns () -> (list Row)
+    (list (FnTypes (list "ampk_metal_qual_table") "int64_t (*)(uint64_t *)")
+          (FnTypes (list "ampk_metal_test_set_create_cb" "ampk_metal_test_set_footprint_hook") "void (*)(int64_t, int64_t)")
+          (FnTypes (list "ampk_metal_test_set_cmd_err_hook") "void (*)(uint32_t, uint32_t)")
+          (FnTypes (list "ampk_metal_test_set_max_buf_hook") "void (*)(uint64_t)")
+          (FnTypes (list "ampk_metal_test_set_env_hook") "void (*)(const uint32_t *)")
+          (FnTypes (list "ampk_metal_test_get_max_buf_hook") "uint64_t (*)(void)")
+          (FnTypes (list "ampk_metal_test_has_footprint_hook" "ampk_metal_test_skip_msl_hash") "int32_t (*)(void)")
+          (FnTypes (list "ampk_metal_test_consume_cmd_err" "ampk_metal_test_measure_footprint") "int32_t (*)(int64_t)")
+          (FnTypes (list "ampk_metal_test_get_live_device_mock") "int32_t (*)(uint32_t *, uint64_t *)")
+          (FnTypes (list "ampk_metal_test_notify_create" "ampk_metal_open_lock" "ampk_metal_open_unlock") "void (*)(void)")
+          (FnTypes (list "ampk_metal_plan_eligible") "int32_t (*)(int64_t, int64_t, int64_t, uint32_t *)")
+          (FnTypes (list "ampk_metal_prefix_eligible")
+                   "int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint32_t *)")))
+
+  ;; The Metal entry points: in ampk_run_static.o with the emulator, or in ampk_run_no_metal.o of an Apple target. Both have
+  ;; to have these types, and the Metal host replaces the second.
+  (def- backend-fns () -> (list Row)
+    (list (FnTypes (list "ampk_metal_init") "int32_t (*)(int64_t, int64_t, uint32_t *, uint32_t *)")
+          (FnTypes (list "ampk_metal_exec_step") "int32_t (*)(int64_t, int64_t, int64_t, int64_t)")
+          (FnTypes (list "ampk_metal_sample_argmax") "int32_t (*)(int64_t, int64_t)")
+          (FnTypes (list "ampk_metal_close") "void (*)(int64_t)")))
+
+  ;; The hash functions of ampk_run_hash.o.
+  (def- hash-fns ((word str)) -> (list Row)
+    (list (FnTypes (list "ampk_xxh64_init") (s/replace-all "void (*)(word)" "word" word))
+          (FnTypes (list "ampk_xxh64_update") (s/replace-all "void (*)(word, word, word)" "word" word))
+          (FnTypes (list "ampk_xxh64_final") (s/replace-all "uint64_t (*)(word)" "word" word))
+          (FnTypes (list "ampk_test_model_kv_hash") "uint64_t (*)(const struct runmodelbytes *)")))
+
+  (def- unit-fns ((unit str) (wasm bool)) -> (list Row)
+    (let ((word (if wasm "uint32_t" "int64_t")))
+      (cond ((equal unit "core") (core-fns word)) ((equal unit "static") (static-fns wasm)) ((equal unit "backend") (backend-fns))
+            ((equal unit "hash") (hash-fns word)) (t nil))))
+
+  ;; The rows of one unit, judged against the header that the compiler wrote for it.
+  (def core-facts ((unit str) (wasm bool)) -> (list str)
+    (render (struct-rows (core-structs unit (if wasm 4 8)) (unit-fns unit wasm)) nil))
 
   ;; The table sizes as C expressions, with counts from Alien or the runtime headers.
   (def- table-terms ((ts (list (pair i64 str)))) -> str
@@ -726,8 +743,7 @@
                      ((equal (probe-target p) "Darwin") (list "sys/resource.h" "libproc.h"))
                      (t nil))))
       ((equal (probe-lang p) "c++") nil)
-      (t (append (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_rt_internal.h"
-                       "ampk_run.c")
+      (t (append (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_rt_internal.h")
                  (if (equal (probe-target p) "wasm32") (list "ampk_wasm.c") nil)))))
 
   ;; The C types of the shader's scalar types.
@@ -769,8 +785,4 @@
   (def leaf-facts () -> (list str) (render (scalar-leaf-rows) nil))
 
   ;; The Wasm32 pool as facts, against the header that the compiler writes from its definitions.
-  (def pool-wasm-facts () -> (list str) (render (pool-wasm-rows) nil))
-
-  ;; The build option under which ampk_run.c ships with its speech driver, for the probes that include it.
-  (def probe-defines ((p Probe)) -> (list str)
-    (if (member "ampk_run.c" (order-headers p)) (list "-DAMPK_SPEECH_STRONG=1") nil)))
+  (def pool-wasm-facts () -> (list str) (render (pool-wasm-rows) nil)))

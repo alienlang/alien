@@ -164,7 +164,7 @@
 (def- math_floats ((a i64)) -> (values (ptr f32 mut) i64) (return (values a 0)))
 
 ;; Raise every result of a Tile to its floor and take log10, when the floor is positive. An unordered comparison
-;; keeps the result, so a NaN stays a NaN instead of becoming the floor. The Tile header of ampk_run.c holds
+;; keeps the result, so a NaN stays a NaN instead of becoming the floor. The Tile header of ampk_ops_speech_s.als holds
 ;; the rows, outputs and floor, and its output pointers follow the inputs.
 (def ampk_math_e10_log10_tile ((head (ptr u32 mut))) -> i64
   (let ((tile i64 (ptr-addr head)))

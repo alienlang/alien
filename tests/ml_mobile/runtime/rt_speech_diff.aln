@@ -6,8 +6,7 @@
   (import rt_mini_diff :as md)
   (export cmd-diff-ops whisper-meta)
 
-  (extern-c c-exec-audio "ampk_exec_audio_encode" ((m c-ptr)) -> i32)
-  (extern-c c-exec-vad "ampk_exec_vad_step" ((m c-ptr)) -> i32)
+  (extern-c c-exec-speech "ampk_exec_speech" ((m c-ptr) (vad i64)) -> i32)
   (extern-c c-exec-ops "ampk_exec_ops" ((m c-ptr) (r c-ptr) (pos u32) (n u32) (terminal i32)) -> i32)
   (extern-c c-exec-logit-rules "ampk_exec_logit_rules" ((m c-ptr) (hlen u32)) -> i32)
   (extern-c c-grammar-state "ampk_whisper_grammar_state"
@@ -32,7 +31,7 @@
                       (vs int) (ints int) (f0-bits i64)) -> i64 (!ffi)
     (if (not (fx= (md/mini-write-op e op fl n-ops vs ints f0-bits) 0))
       (let* ((vad (fx= is-audio 0)) (m (md/mini-program e (if vad 1 0))))
-        (cond ((= m 0) (md/k-err-arg)) (vad (c-exec-vad m)) (t (c-exec-audio m))))
+        (if (= m 0) (md/k-err-arg) (c-exec-speech m (if vad 1 0))))
       (md/k-err-arg)))
 
   ;; Mirrored speech diff-ops opcodes, flags, META offsets, and role ids (pinned in mlm_abi_pins.aln).

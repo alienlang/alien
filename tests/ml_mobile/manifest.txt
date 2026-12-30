@@ -12,7 +12,6 @@
 # source-checks: tests/ml_mobile/harness/w7_wasm_timers.als fmt,size
 # source-checks: tests/ml_mobile/runtime/hosts_w114/jni_threads.als fmt,size
 # source-checks: tests/ml_mobile/kernel_builds/attn_probe.als fmt,size
-# source-checks: tests/ml_mobile/kernel_builds/attn_asan.als fmt,size
 # source-checks: tests/ml_mobile/kernel_builds/rt_pool_wasm.als fmt,size
 # source-checks: examples/ml_mobile/android/ampk_jni_s.als fmt,size
 # source-checks: examples/ml_mobile/ios/ampk_timing_host_s.als fmt,size
@@ -37,6 +36,22 @@
 # source-checks: ext/ml_mobile/ampk_ops_vision_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_pool_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_run_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_api_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_apple_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_bytes_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_encoder_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_hash_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_lock_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_metal_emu_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_metal_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_native_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_no_metal_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_no_speech_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_no_vision_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_speech_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_text_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_vision_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_run_wasm_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_sample_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_scalar_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_tier_scalar_s.als fmt,size
@@ -129,9 +144,8 @@ tests/ml_mobile/kernels_bitexact/quant_vectors.aln kernels,w7_kernels,fmt,size
 tests/ml_mobile/kernels_bitexact/scalar_boundaries.aln w7_kernels,fmt,size
 tests/ml_mobile/test_kernel_builds.aln builds,fmt,size
 tests/ml_mobile/harness/mlm_a64_audit.aln builds,fmt,size
-tests/ml_mobile/kernel_builds/attn_stack.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/attn_probe.als builds
-tests/ml_mobile/kernel_builds/attn_asan.als builds
+tests/ml_mobile/kernel_builds/attn_stack.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/common.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/footprint.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/isa.aln builds,fmt,size

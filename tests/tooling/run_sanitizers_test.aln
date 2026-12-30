@@ -177,22 +177,25 @@
 
 ;; The ml_mobile text, speech and vision runtime units shared by rt_runtime_alien, rt_speech_e2e and rt_vision_e2e
 ;; (Section 10.2).
-(def- mlm-rt-common-srcs ((wd str)) -> (list str)
+(def- mlm-rt-common-srcs ((wd str)) -> (list str) !exec
   (append (mlm-validator-srcs wd)
-    (list "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_run.c")))
+    (list "ext/ml_mobile/ampk_cpu.c")
+    (list (sh/path-join wd "mlm_run/ampk_run.o") (sh/path-join wd "mlm_run/ampk_run_static.o")
+          (sh/path-join wd "mlm_run/ampk_run_hash.o") (sh/path-join wd "mlm_run/ampk_run_s.o"))
+    ;; Without the Metal host, an Apple link takes the Metal entry points from the runtime core.
+    (if (equal (dbm-host-target) "aarch64-apple-darwin") (list (sh/path-join wd "mlm_run/ampk_run_no_metal.o")) nil)))
 
 ;; The ml_mobile rt_runtime_state inputs, with the pool-audit callbacks and the C entries that give them a checked type.
-(def- mlm-rt-state-srcs ((wd str)) -> (list str)
+(def- mlm-rt-state-srcs ((wd str)) -> (list str) !exec
   (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_probe_pool.c") (sh/path-join wd "mlm_rt_pool_callbacks.o")
                                           (sh/path-join wd "mlm_fenv_hostile.o"))))
 
 ;; The ml_mobile speech runtime units and Wave 5 speech harness (Section 10.2).
-(def- mlm-speech-srcs ((wd str)) -> (list str)
+(def- mlm-speech-srcs ((wd str)) -> (list str) !exec
   (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_rt_interpose.o") (sh/path-join wd "mlm_fenv_hostile.o"))))
 
 ;; The ml_mobile vision runtime units and Wave 6 vision harness (Section 10.2).
-(def- mlm-vision-srcs ((wd str)) -> (list str)
+(def- mlm-vision-srcs ((wd str)) -> (list str) !exec
   (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_rt_interpose.o") (sh/path-join wd "mlm_fenv_hostile.o"))))
 
 ;; The ml_mobile tokenizer unit, its C ABI and the allocation counters (Section 7.8 & Section 10.2).
@@ -1147,34 +1150,32 @@
 
 ;; Link each runtime harness with the core, WT, and FP/SIMD leaves shared across sanitizer tiers,
 ;; mlm_<stem>.o and the tier's FP-environment, DotProd and I8MM objects.
-(def- mlm-native-link-job ((wd str) (t0 Tier) (stem str) (defs (list str)) (srcs (list str))) -> any (!io !exec)
+(def- mlm-native-link-job ((wd str) (t0 Tier) (stem str) (srcs (list str))) -> any (!io !exec)
   (vec (cat (tier-name t0) " ml_mobile " stem " build")
        (append (tier-base t0)
                (append (mlm-flags)
-                       (append defs
-                               (append (mlm-isa "")
-                                       (append srcs (mlm-fp-objs wd (mlm-fp-names))
-                                               (list (sh/path-join wd "mlm_open_native_fits.o")
-                                                     (sh/path-join wd "mlm_open_native_proc.o")
-                                                     (sh/path-join wd "mlm_ampk_open_s.o")
-                                                     (sh/path-join wd "mlm_ampk_open_api_s.o")
-                                                     (sh/path-join wd "mlm_ampk_open_host_s.o")
-                                                     (sh/path-join wd "mlm_ampk_open_os_s.o")
-                                                     (sh/path-join wd "mlm_metal_meta_native.o")
-                                                     (sh/path-join wd "mlm_metal_e3_native.o")
-                                                     (sh/path-join wd "mlm_host_e3_native.o")
-                                                     (sh/path-join wd "mlm_ampk_ffi_state_s.o")
-                                                     (sh/path-join wd "mlm_cpu_tiers.o")
-                                                     (sh/path-join wd "mlm_pool.o")
-                                                     (sh/path-join wd "mlm_pool_host.o")
-                                                     (sh/path-join wd "mlm_tok_native.o")
-                                                     (sh/path-join wd "mlm_tok_api.o")
-                                                     (sh/path-join wd "mlm_ampk_whisper_s.o")
-                                                     (sh/path-join wd "mlm_xxh64_native.o")
-                                                     (sh/path-join wd "mlm_ampk_run_s.o")
-                                                     (sh/path-join wd (cat "mlm_" stem ".o"))
-                                                     (art wd t0 "ampk_tier_i8mm.o")
-                                                     "-pthread" "-lm" "-o" (art wd t0 (cat "ampk_" stem))))))))
+                       (append (mlm-isa "")
+                               (append srcs (mlm-fp-objs wd (mlm-fp-names))
+                                       (list (sh/path-join wd "mlm_open_native_fits.o")
+                                             (sh/path-join wd "mlm_open_native_proc.o")
+                                             (sh/path-join wd "mlm_ampk_open_s.o")
+                                             (sh/path-join wd "mlm_ampk_open_api_s.o")
+                                             (sh/path-join wd "mlm_ampk_open_host_s.o")
+                                             (sh/path-join wd "mlm_ampk_open_os_s.o")
+                                             (sh/path-join wd "mlm_metal_meta_native.o")
+                                             (sh/path-join wd "mlm_metal_e3_native.o")
+                                             (sh/path-join wd "mlm_host_e3_native.o")
+                                             (sh/path-join wd "mlm_ampk_ffi_state_s.o")
+                                             (sh/path-join wd "mlm_cpu_tiers.o")
+                                             (sh/path-join wd "mlm_pool.o")
+                                             (sh/path-join wd "mlm_pool_host.o")
+                                             (sh/path-join wd "mlm_tok_native.o")
+                                              (sh/path-join wd "mlm_tok_api.o")
+                                             (sh/path-join wd "mlm_ampk_whisper_s.o")
+                                             (sh/path-join wd "mlm_xxh64_native.o")
+                                             (sh/path-join wd (cat "mlm_" stem ".o"))
+                                             (art wd t0 "ampk_tier_i8mm.o")
+                                             "-pthread" "-lm" "-o" (art wd t0 (cat "ampk_" stem)))))))
        nil nil 300))
 
 ;; Concatenate the compile, link, or run jobs of every tier selected by `kind`.
@@ -1211,19 +1212,13 @@
                                   (list (sh/path-join wd "mlm_rt_tok_harness.o") "-pthread" "-lm" "-o" (art wd t0
                                   "ampk_tok_harness"))))))
                               nil nil 300)
-                   (cons (mlm-native-link-job wd t0 "rt_ffi_guard" (list "-DAMPK_SPEECH_STRONG=1"
-                       "-DAMPK_VISION_STRONG=1") (cons (sh/path-join wd "mlm_rt_interpose.o") (mlm-rt-common-srcs wd)))
-                   (cons (mlm-native-link-job wd t0 "rt_ffi_e2e" (list "-DAMPK_SPEECH_STRONG=1"
-                       "-DAMPK_VISION_STRONG=1") (mlm-rt-common-srcs wd))
-                   (cons (mlm-native-link-job wd t0 "rt_kernel_unit" (list "-DAMPK_SPEECH_STRONG=1"
-                       "-DAMPK_VISION_STRONG=1") (mlm-rt-common-srcs wd))
-                   (cons (mlm-native-link-job wd t0 "rt_runtime_alien" (list "-DAMPK_SPEECH_STRONG=1")
-                       (mlm-rt-common-srcs wd))
-                   (cons (mlm-native-link-job wd t0 "rt_runtime_state" (list "-DAMPK_SPEECH_STRONG=1")
-                       (mlm-rt-state-srcs wd))
-                   (cons (mlm-native-link-job wd t0 "rt_speech_e2e" (list "-DAMPK_SPEECH_STRONG=1") (mlm-speech-srcs wd))
-                   (cons (mlm-native-link-job wd t0 "rt_vision_e2e" (list "-DAMPK_SPEECH_STRONG=1"
-                       "-DAMPK_VISION_STRONG=1") (mlm-vision-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_ffi_guard" (cons (sh/path-join wd "mlm_rt_interpose.o") (mlm-rt-common-srcs wd)))
+                   (cons (mlm-native-link-job wd t0 "rt_ffi_e2e" (mlm-rt-common-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_kernel_unit" (mlm-rt-common-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_runtime_alien" (mlm-rt-common-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_runtime_state" (mlm-rt-state-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_speech_e2e" (mlm-speech-srcs wd))
+                   (cons (mlm-native-link-job wd t0 "rt_vision_e2e" (mlm-vision-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs wd)
                                   (mlm-fp-objs wd (list "scalar" "math" "fenv" "fenv_call"))
@@ -1402,8 +1397,11 @@
                                              (alien-s-leaf-job "ml_mobile rt_pool_callbacks.o build"
                                                "tests/ml_mobile/runtime/rt_pool_callbacks.aln"
                                                (sh/path-join wd "mlm_rt_pool_callbacks.o"))
-                                             (alien-s-leaf-job "ml_mobile ampk_run_s.o build" "ext/ml_mobile/runtime/ampk_run_s.als"
-                                               (sh/path-join wd "mlm_ampk_run_s.o"))
+                                             (vec "ml_mobile runtime core build"
+                                                  (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_run.aln"
+                                                                (dbm-host-target) "full" (sh/path-join wd "mlm_run"))
+                                                          (if (equal (dbm-host-target) "aarch64-apple-darwin") (list "--minos" "14.0") nil))
+                                                  nil nil 300)
                                              (mlm-fs-leaf-spec wd "ml_mobile xxh64_native.o build"
                                                "ext/ml_mobile/ampk_xxh64_e11_s.als" ""
                                                "mlm_xxh64_native.o")

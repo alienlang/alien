@@ -309,7 +309,7 @@
 
 ;; Check the grammar of a Whisper model: n > 0 admits toks[0..n) and leaves their state in m->wpg_tent, 0 admits
 ;; sampling and -1 decoding. m->wpg follows the committed history and is replayed after a rollback left it behind.
-;; Without a history buffer the cache is invalid and nothing is admitted. Returns 0 or a message number of ampk_run.c.
+;; Without a history buffer the cache is invalid and nothing is admitted. Returns 0 or a message of ampk_run_text_s.als.
 (def ampk_whisper_admit ((m (ptr u32)) (toks (ptr u32)) (n i64)) -> i64
   (let ((pos i64 (ptr-load-u32 m 1)) (ca i64 (+ (ptr-addr m) (call-leaf wh_at 3572 3456))))
     (let-mv ((c (ptr u32 mut)) (z i64)) (call-leaf wh_p32 ca)

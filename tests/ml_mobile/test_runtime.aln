@@ -129,7 +129,7 @@
 ;; line per check from drifting away from the list the parent counts against.
 (def- adv-check-names () -> (list str)
   (list "adv sampler ties:" "adv sampler filter cutoffs:" "adv sampler args:" "adv xxh64 guards:"
-        "adv run vis-ws:" "adv run reset:" "adv guard pages:"))
+        "adv run vis-ws:" "adv run reset:" "adv ampk_err guard:" "adv guard pages:"))
 
 ;; One adv check per name, passing or skipped for a missing compiler or host target.
 (def- adv-checks-of ((names (list str))) -> (list Check)
@@ -399,12 +399,6 @@
                      (cat inputs "/norm_ovf.ampk") (cat inputs "/gelu_ovf.ampk")
                      (cat inputs "/bad_tail_wkey.ampk") (cat inputs "/sampler_vectors.txt")))
 
-;; The sampler object among the e10 leaves the text build produced, or "".
-(def- adv-find-sample ((xs (list str))) -> str
-  (cond ((null xs) "")
-        ((s/contains (car xs) "sample_e10_native") (car xs))
-        (t (adv-find-sample (cdr xs)))))
-
 ;; One [SKIP] per adv check, walked from the same names the parent counts. A missing compiler and an
 ;; unsupported host target therefore report exactly as many results as a clean run does.
 (def- print-adv-skips ((names (list str))) -> i64 !io
@@ -431,7 +425,8 @@
 ;; line already names the last one, so a clean run shouldn't replay two passes of progress noise.
 (def- adv-diagnostics ((lines (list str))) -> str (string-join (adv-keep-lines lines) "\n"))
 
-;; Build and run the adversarial boundary probe against the three shipping leaves. The probe backs its
+;; Build and run the adversarial boundary probe against the three shipping leaves and the runtime core; tc/core-rest
+;; settles the core's other calls. The probe backs its
 ;; exact-size buffers with PROT_NONE pages from rt_io.aln in trailing and leading passes, since a
 ;; sanitizer link would add no instrumentation to objects the Alien compiler already produced.
 (def- run-adv-probe ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -445,17 +440,16 @@
                                     "--caps" "ffi,io,fs" "--target" tgt
                                     "--file" (input-of "adv") "--out-obj" po) ""))
              (er (tc/build-e10-leaves-pfx tgt "text" dir "adv-"))
-             (sample (adv-find-sample (cdr er)))
-             (have (and (fx= (at bp 0) 0) (fx= (at (car er) 0) 0) (not (equal sample ""))))
+             (have (and (fx= (at bp 0) 0) (fx= (at (car er) 0) 0)))
              (bin (cat dir "/rt-adv-boundaries"))
              (bl (if (not have)
                    (vec 1 (cat (cat (at bp 1) (at bp 2))
                                (cat (at (car er) 1) (at (car er) 2)))
                         "")
                    (sh/exec-cmd (append (list cl "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
-                                              "-O2" "-ffunction-sections" "-fdata-sections" gc
-                                              po sample (tc/wt-obj "run" tgt dir) (tc/wt-obj "xxh64" tgt dir)
-                                              "-o" bin)
+                                              "-O2" "-ffunction-sections" "-fdata-sections" gc po)
+                                         (cdr er) (tc/run-objs "text" tgt dir) (tc/core-rest tgt dir)
+                                         (list (tc/wt-obj "run" tgt dir) (tc/wt-obj "xxh64" tgt dir) "-o" bin)
                                          (tc/host-link-libs) (list "-lm")) "")))
              (r (if (fx= (at bl 0) 0) (sh/exec-cmd (list bin) "") bl))
              (err-lines (s/split-lines (at r 2))) (diag (s/trim-right (adv-diagnostics err-lines)))

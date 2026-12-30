@@ -1,6 +1,6 @@
 ;;; Checked-in deterministic XXH64 golden vectors (Quality 09:20Z anti-gaming ruling).
 ;;; Verifies BOTH Pure Alien bytes-xxh64 (all 260 golden vectors) AND the actual compiled
-;;; shipping ext/ml_mobile/ampk_xxh64_e11_s.als leaf + ampk_run.c C ABI across host native,
+;;; shipping ext/ml_mobile/ampk_xxh64_e11_s.als leaf + ampk_verify_hash across host native,
 ;;; ASan+UBSan, freestanding AArch64 (QEMU), and Wasm32 (Node), including every mid-stream
 ;;; prefix digest against Pure Alien's golden table, exact pending-state shadow checks,
 ;;; odd-address Wasm buffers, and ampk_verify_hash with 13-byte short reads + tamper checks. Zero history lookup, zero
@@ -504,9 +504,9 @@
            (c (if pe pe
                 (sh/exec-cmd
                   (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
-                                "-O2" "-ffunction-sections" "-fdata-sections" gc)
-                          flags
-                          (list "ext/ml_mobile/ampk_run.c" (car po)
+                                "-O2" gc)
+                          flags (tc/run-objs "text" tgt dir) (tc/core-rest tgt dir)
+                          (list (car po)
                                 (tc/validators-obj tgt dir) (tc/wt-obj "xxh64" tgt dir) (tc/wt-obj "run" tgt dir))
                           tail
                           (list "-o" bin)) "")))
@@ -594,7 +594,8 @@
 
   ;; Minimal Node boundary: copy records (buffer p at an odd unaligned address), verify every mid-stream
   ;; digest against Pure Alien's prefix golden table and pending-state shadow, and call ampk_verify_hash
-  ;; with 13-byte short reads plus last-byte and header-hash tamper checks.
+  ;; with 13-byte short reads plus last-byte and header-hash tamper checks. On the first package a read also
+  ;; verifies it again from inside the call, and then a size callback that stores nothing must leave size 0.
   (def- wasm-transport () -> str
     (bytes-concat
       (list "const fs=require('fs'),raw=fs.readFileSync(process.argv[2]);\n"
@@ -640,16 +641,19 @@
             "const tr=new Uint8Array([0,97,115,109,1,0,0,0,...sec(1,[2,96,5,127,126,127,127,127,1,127,96,2,127,127,1,127]),\n"
             "...sec(2,[3,3,101,110,118,1,114,0,0,3,101,110,118,1,115,0,1,3,101,110,118,1,116,1,112,0,0]),\n"
             "...sec(9,[1,0,65,...fo,11,2,0,1])]);\n"
-            "let curSz=0,saw0=false,totRd=0;\n"
+            "let curSz=0,saw0=false,totRd=0,nest=false,inner=-1,mute=false;\n"
             "new WebAssembly.Instance(new WebAssembly.Module(tr),{env:{t:tbl,\n"
-            "r:(c,o0,d,n,g)=>{const o=Number(o0);if(o>=curSz){dv.setUint32(g,0,true);return 0}if(n>curSz-o)return 1;\n"
+            "r:(c,o0,d,n,g)=>{const o=Number(o0);if(nest&&o>0){nest=false;inner=e.ampk_verify_hash(rd,og)}\n"
+            "if(o>=curSz){dv.setUint32(g,0,true);return 0}if(n>curSz-o)return 1;\n"
             "const got=n>13?13:n;if(o===0)saw0=true;totRd+=got;u.copyWithin(d,pkgPtr+o,pkgPtr+o+got);dv.setUint32(g,got,true);return 0},\n"
-            "s:(c,o)=>{dv.setBigUint64(o,BigInt(curSz),true);return 0}}});\n"
+            "s:(c,o)=>{if(!mute)dv.setBigUint64(o,BigInt(curSz),true);return 0}}});\n"
             "dv.setUint32(rd,fb,true);dv.setUint32(rd+4,0,true);dv.setUint32(rd+8,fb+1,true);dv.setUint32(rd+12,0,true);\n"
             "let po=0,pi=0;while(po<pkgsRaw.length){if(po+8>pkgsRaw.length)throw Error('pkg frame');\n"
             "curSz=pkgsRaw.readUInt32LE(po);po+=8;if(po+curSz>pkgsRaw.length||curSz<64)throw Error('pkg bounds');\n"
             "u.set(pkgsRaw.subarray(po,po+curSz),pkgPtr);saw0=false;totRd=0;dv.setUint32(err,0,true);dv.setUint32(err+4,0,true);\n"
             "if(e.ampk_verify_hash(rd,err)!==0||!saw0||totRd<curSz)throw Error('verify_hash rejected valid pkg '+pi);\n"
+            "if(pi===0){nest=true;if(e.ampk_verify_hash(rd,err)!==0||inner!==0)throw Error('reentrant verify_hash '+inner);\n"
+            "mute=true;totRd=0;if(e.ampk_verify_hash(rd,err)!==2||totRd!==0)throw Error('unwritten size was not 0');mute=false}\n"
             "u[pkgPtr+curSz-1]^=1;dv.setUint32(err,0,true);dv.setUint32(err+4,0,true);\n"
             "if(e.ampk_verify_hash(rd,err)!==2)throw Error('verify_hash accepted tampered last byte pkg '+pi);\n"
             "u[pkgPtr+curSz-1]^=1;u[pkgPtr+56]^=1;dv.setUint32(err,0,true);dv.setUint32(err+4,0,true);\n"
@@ -657,24 +661,18 @@
             "pi++;po+=(curSz+7)&~7;}\n"
             "if(pi!==9)throw Error('pkg count '+pi);console.log(out.join('\\n'));\n")))
 
-  ;; Link the shipping ampk_xxh64_e11_s.als leaf + ampk_run.c into Wasm32 and run under Node.
+  ;; Link the shipping ampk_xxh64_e11_s.als leaf + runtime core into Wasm32 and run under Node.
   (def- replay-wasm ((dir str) (cl str) (ld str) (node str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((run-o (cat dir "/xxh-ampk-run-wasm32.o"))
-           (wasm (cat dir "/xxh-leaf.wasm"))
-           (c1 (sh/exec-cmd (list cl "--target=wasm32" "-ffreestanding" "-nostdlib" "-mbulk-memory"
-                                  "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-O2"
-                                  "-ffunction-sections" "-fdata-sections" "-c"
-                                  "ext/ml_mobile/ampk_run.c" "-o" run-o) ""))
-           (c2 (if (fx= (at c1 0) 0)
-                 (sh/exec-cmd (list ld "--no-entry" "--gc-sections" "--export-table" "--growable-table"
-                                    "-z" "stack-size=131072"
+    (let* ((wasm (cat dir "/xxh-leaf.wasm"))
+           (c2 (sh/exec-cmd (append (list ld "--no-entry" "--gc-sections" "--export-table" "--growable-table"
+                                    "--unresolved-symbols=ignore-all" "-z" "stack-size=131072"
                                     "--export=ampk_xxh64_e11_init" "--export=ampk_xxh64_e11_update"
                                     "--export=ampk_xxh64_e11_final" "--export=ampk_xxh64_init"
                                     "--export=ampk_xxh64_update" "--export=ampk_xxh64_final"
                                     "--export=ampk_verify_hash" "--export=__heap_base"
-                                    "-o" wasm run-o (tc/validators-obj "wasm32-none" dir)
-                                    (tc/wt-obj "xxh64" "wasm32-none" dir) (tc/wt-obj "run" "wasm32-none" dir)) "")
-                 c1))
+                                    "-o" wasm (tc/validators-obj "wasm32-none" dir)
+                                    (tc/wt-obj "xxh64" "wasm32-none" dir) (tc/wt-obj "run" "wasm32-none" dir))
+                                    (tc/run-objs "text" "wasm32-none" dir)) ""))
            (cases (write-wasm-cases dir)))
       (tc/compare-verdicts "XXH64 leaf" "wasm32 shipping object (Node)"
                           c2 (list node "-e" (wasm-transport) wasm

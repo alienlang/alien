@@ -179,7 +179,7 @@
          (let* ((odir (cat dir "/mlw_objs"))
                 (_ (sh/mkdir-p odir))
                 (hot (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_cpu.c"))
-                (cold (list "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_wasm.c"))
+                (cold (list "ext/ml_mobile/ampk_wasm.c"))
                 (protocol (mwb/protocol-obj odir))
                 (r1 (compile-ml-wasm-objs clang "-O2" hot odir nil))
                 (r2 (if (= (car r1) 0) (compile-ml-wasm-objs clang "-Os" cold odir nil) (cons 1 nil)))
@@ -222,12 +222,11 @@
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
                             "--file" "ext/ml_mobile/ampk_xxh64_e11_s.als"
                             "--out-obj" xxh)))
-                (state (cat odir "/ampk_run_s.o"))
-                (sr (build-mlm-run-leaves "wasm32-none" state))
+                (sr (build-mlm-run-core "wasm32-none" odir))
                 (lrc (if (= (+ vr lr tr ar xr sr (car r1) (car r2) r3) 0)
                        (run "Link ml_mobile Wave 3 ampk_text_simd128.wasm"
                          (append (list wld "--no-entry" "--gc-sections" "--initial-memory=10485760"
-                                       protocol view layout tok api xxh state
+                                       protocol view layout tok api xxh
                                        "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
                                        "--export=ampk_wasm_image_ingress" "--export=ampk_wasm_open_write"
                                        "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
@@ -238,7 +237,7 @@
                                        "--export=ampk_decode" "--export=ampk_reset" "--export=ampk_logits"
                                        "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
                                        "-o" out-w)
-                                 (append (cdr r1) (append (cdr r2) e10w-objs))))
+                                 (append (cdr r1) (cdr r2) e10w-objs (mlm-run-core "wasm32-none" odir))))
                        1))
                 (nrc (if (= lrc 0)
                        (run "AlienPic Studio v9 ml_mobile Wave 3 Wasm32 SIMD128 vs C11 parity (Pure Alien + Node)"
@@ -416,12 +415,17 @@
                  (append args (if (equal tgt "aarch64-apple-darwin") (list "--minos" "14.0") nil)))))
       (if (= rc 0) (build-mlm-e10-leaves tgt (cdr specs)) rc))))
 
-;; Build the model state machines that ampk_run.c calls.
-(def- build-mlm-run-leaves ((tgt str) (out str)) -> i64 (!io !exec)
-  (run "Build ml_mobile model state"
-    (append (list "build/alien" "--target" tgt "--hidden" "-Os" "--verify-ir" "--file" "ext/ml_mobile/runtime/ampk_run_s.als"
-                  "--out-obj" out)
+;; Build the runtime core of the text profile and its model state machines into dir.
+(def- build-mlm-run-core ((tgt str) (dir str)) -> i64 (!io !exec)
+  (run "Build ml_mobile runtime core"
+    (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_run.aln" tgt "text" dir)
             (if (equal tgt "aarch64-apple-darwin") (list "--minos" "14.0") nil))))
+
+;; The objects that build-mlm-run-core writes.
+(def- mlm-run-core ((tgt str) (dir str)) -> (list str)
+  (append (list (cat dir "/ampk_run.o") (cat dir "/ampk_run_static.o") (cat dir "/ampk_run_hash.o") (cat dir "/ampk_run_s.o"))
+          ;; The studio does not link the Metal host, so an Apple link takes the Metal entry points from the runtime core.
+          (if (equal tgt "aarch64-apple-darwin") (list (cat dir "/ampk_run_no_metal.o")) nil)))
 
 ;; Detect host Wave E10 Alien-S target string.
 (def- host-e10-target () -> str (!exec)
@@ -576,7 +580,7 @@
              (e10-sm (cat dir "/mlm_e10_sample.o")) (e10-tx (cat dir "/ampk_ops_text_s.o")) (fenv (cat dir "/ampk_fenv_s.o"))
              (text-call (cat dir "/ampk_text_call_s.o")) (text-host (cat dir "/ampk_text_host_s.o"))
              (fenv-call (cat dir "/ampk_fenv_call_s.o")) (tok (cat dir "/tok_native.o")) (tok-api (cat dir "/tok_api.o"))
-             (xxh (cat dir "/xxh64_native.o")) (state (cat dir "/ampk_run_s.o"))
+             (xxh (cat dir "/xxh64_native.o"))
              (emit (run "Emit AlienPic Studio app AMBC"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                            "examples/touch/emit_bytecode.aln"
@@ -610,16 +614,15 @@
                        (+ (+ (run "Build ml_mobile native open API"
                                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/open/build_open_host.aln"
                                      (host-e10-target) op-api op-host op-os))
-                             (build-mlm-run-leaves (host-e10-target) state))
+                             (build-mlm-run-core (host-e10-target) dir))
                           (+ (studio-abi-gate clang) (build-studio-ml-host (cat dir "/studio_ml_host.o"))))))
              (ffi-rc (+ (build-tok-api (host-e10-target) tok-api)
                         (run "Build ml_mobile FFI state"
                           (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" (host-e10-target) ffi-state))))
-             (srcs (append (touch-core-srcs)
+             (srcs (append (touch-core-srcs) (mlm-run-core (host-e10-target) dir)
                            (append (ios-adapter dir)
                                    (list "ext/ml_mobile/ampk_cpu.c"
-                                         "ext/ml_mobile/ampk_run.c"
-                                         op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok tok-api xxh state
+                                         op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok tok-api xxh
                                          packed e10-ma e10-sm e10-tx text-call text-host fenv fenv-call cpu pool pool-host
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_host.o")))))

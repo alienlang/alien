@@ -141,17 +141,11 @@
       (if (fx= (at r 0) 0) (at r 1)
         (error (cat (string-join args " ") ": " (at r 1) (at r 2))))))
 
-  ;; Compile the run adapter with warnings as errors.
-  (def- wrapper ((cc str) (flags (list str)) (prefix str)) -> str (!io !exec)
-    (checked (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-O2" "-Wall" "-Wextra" "-Werror"
-                           "-ffp-contract=off" "-c") flags (list "ext/ml_mobile/ampk_run.c" "-o" (cat prefix "-run.o")))))
-
   ;; Export the shipping C ABI of the tokenizer from the dead-strip link, with the hidden Whisper entry points as extra
   ;; roots; on arm64 also link the stacked E10 math leaf. The runtime has no Intel macOS build, so x86_64 has no C ABI and
   ;; roots the tokenizer leaves instead.
-  (def- macho ((cc str) (ld str) (nm str) (dir str) (arch str)) -> i64 (!io !exec !fs-ro)
+  (def- macho ((ld str) (nm str) (dir str) (arch str)) -> i64 (!io !exec !fs-ro)
     (let* ((x (equal arch "x86_64")) (prefix (cat dir "/" arch)) (out (cat prefix ".dylib"))
-           (_ (wrapper cc (list (cat "--target=" arch "-apple-macos14") "-ffreestanding" "-fno-stack-protector") prefix))
            (api (if x nil (list (tc/wt-obj "tok_api" "aarch64-apple-none" dir))))
            (roots (if x (list "-u" "_ampk_tok_s_encode" "-u" "_ampk_tok_e9_token_span" "-u" "_ampk_view_tokenize_args")
                     (list "-exported_symbol" "_ampk_tokenize" "-exported_symbol" "_ampk_token_bytes")))
@@ -203,7 +197,8 @@
       (cond
         ((equal tag "run")
          (cons (cat (if apple "_" "") "ampk_open_vis_ws")
-               (map-prefix p (list "hash" "init" "kv" "profile" "reset" "sizes" "step" "vad_reset" "vocab"))))
+               (map-prefix p (list "at" "attn" "audio_end" "commit" "copy" "greedy" "init" "meta" "pcm" "prefill" "profile"
+                                   "ready" "reset" "section" "sizes" "task" "vad_end" "vad_reset" "vocab"))))
         ((equal tag "xxh64") (list (cat p "final") (cat p "init") (cat p "update")))
         ((equal tag "tok")
          (append (map-prefix p (list "e9_build_vocab_idx" "e9_token_span" "e9_validate" "s_encode"))
@@ -305,7 +300,8 @@
       (let ((ln (s/trim (car ls))))
         (and (or (not (s/starts-with ln "0x"))
                  (and (equal tgt "aarch64-apple-none")
-                      (or (s/contains ln "ARM64_RELOC_BRANCH26 0 l_xa_") (s/ends-with ln "ARM64_RELOC_BRANCH26 0 _ampk_view_piece")))
+                      (or (s/contains ln "ARM64_RELOC_BRANCH26 0 l_xa_") (s/ends-with ln "ARM64_RELOC_BRANCH26 0 _ampk_view_piece")
+                          (s/ends-with ln "ARM64_RELOC_BRANCH26 0 _ampk_run_meta")))
                  (and (equal tgt "wasm32-none") (s/contains ln "R_WASM_FUNCTION_INDEX_LEB "))
                  (and stack (s/ends-with ln " R_WASM_GLOBAL_INDEX_LEB __stack_pointer")))
              (relocs-ok (cdr ls) tgt stack)))))
@@ -667,8 +663,11 @@
     (let* ((out (cat dir "/" mode (if ref "-base" "-shipping"))) (input (cat dir "/requests"))
            (ref-cmd (cons (car cmd) (cons (cat "-I" ref-inc) (cdr cmd))))
            (legacy (if ref (c-objs (append ref-cmd (reference-defs)) old (cat out "-reference") 0) nil))
-           (srcs (if ref nil (list "ext/ml_mobile/ampk_run.c")))
-           (objs (append legacy (append shared leaves))))
+           ;; The core is one section, so it also calls into the rest of the runtime, which the replay never runs. Its error
+           ;; report does run, and takes addresses from the leaves of ampk_run_s.als.
+           (core-tgt (if (equal mode "wasm32") "wasm32-none" (tc/host-alien-target)))
+           (core (if ref nil (append (tc/run-objs "speech" core-tgt dir) (list (tc/wt-obj "run" core-tgt dir)))))
+           (objs (append legacy shared leaves core)))
       (if (equal mode "wasm32")
         (let ((flags (list ld "--no-entry" "--import-memory" "--global-base=67108864" "--gc-sections"
                            "--strip-all" "-z" "stack-size=1048576" "-o" out
@@ -676,10 +675,10 @@
                            "--export=ampk_token_bytes" "--export=ampk_tokenize" "--export=ampk_whisper_parse_meta"
                            "--export=ampk_whisper_grammar_step" "--export=ampk_whisper_grammar_state"
                            "--export=ampk_whisper_grammar_accept" "--export=ampk_exec_logit_rules")))
-          (checked (append flags (c-objs (if ref cmd (cons (car cmd) (cons "-DAMPK_SPEECH_STRONG=1" (cdr cmd)))) srcs out 0) objs))
+          (checked (append flags (if ref nil (list "--unresolved-symbols=ignore-all")) objs))
           (wasm-replay node out bridge input))
         (let ((gc (if (apple-os-p (car (tc/host-os-arch))) "-Wl,-dead_strip" "-Wl,--gc-sections")))
-          (checked (append cmd (if ref nil (list "-DAMPK_SPEECH_STRONG=1")) srcs (cons bridge objs) (list gc "-lm" "-o" out)))
+          (checked (append cmd (if ref nil (tc/core-rest (tc/host-alien-target) dir)) (cons bridge objs) (list gc "-lm" "-o" out)))
           (checked (list out input (cat out ".bin")))))
       (read-file (cat out ".bin"))))
 
@@ -783,11 +782,16 @@
 
   ;; Keep all audits on the builds path and reserve the more expensive replays for --full.
   (def run ((root str) (full bool) (fixtures str) (host-src str) (wasm-inputs (list str))) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((dir (cat root "/wt")) (_ (sh/mkdir-p dir)) (cc (tc/find-llvm-bin "WASM_CC" "clang"))
-           (gcc (sh/which "gcc")) (ld (tc/find-wasm-ld)) (node (sh/which "node"))
-           (mac (llvm "LD64_LLD" "ld64.lld")) (nm (llvm "LLVM_NM" "llvm-nm"))
+    (let* ((dir (cat root "/wt"))
+           (_ (sh/mkdir-p dir))
+           (cc (tc/find-llvm-bin "WASM_CC" "clang"))
+           (ld (tc/find-wasm-ld))
+           (node (sh/which "node"))
+           (mac (llvm "LD64_LLD" "ld64.lld"))
+           (nm (llvm "LLVM_NM" "llvm-nm"))
            (ar (let ((a (llvm "LLVM_AR" "llvm-ar"))) (if a a (sh/which "ar"))))
-           (od (llvm "LLVM_OBJDUMP" "llvm-objdump")) (ro (llvm "LLVM_READOBJ" "llvm-readobj"))
+           (od (llvm "LLVM_OBJDUMP" "llvm-objdump"))
+           (ro (llvm "LLVM_READOBJ" "llvm-readobj"))
            (sz (llvm "LLVM_SIZE" "llvm-size")))
       (if (not (and cc nm od ro sz))
         (skip "Whisper + tokenizer audits: need clang, llvm-nm, llvm-objdump, llvm-readobj and llvm-size")
@@ -804,19 +808,14 @@
                        (macho-vis-canary cc nm dir)))
                (traps (fx+ (shipped-trap-canaries od dir (planted-traps))
                            (wasm-trap-canary od dir)))
-               (minos (ios-minos ro dir '(("aarch64-apple-ios" . "ios") ("aarch64-apple-ios-sim" . "iossimulator")))))
-          (wrapper cc nil (cat dir "/host"))
-          (wrapper cc (list "--target=aarch64-none-elf" "-ffreestanding") (cat dir "/a64"))
-          (wrapper cc (list "--target=wasm32" "-ffreestanding" "-msimd128") (cat dir "/wasm"))
-          (let* ((g (if gcc (progn (wrapper gcc nil (cat dir "/gcc")) (pass "Whisper + XXH64 run adapter C11 matrix"))
-                      (skip "Whisper + tokenizer: gcc not found")))
-                 (m (if mac (fx+ (macho cc mac nm dir "arm64") (macho cc mac nm dir "x86_64"))
-                      (skip "Whisper + tokenizer Mach-O: ld64.lld not found")))
-                 (w (if (and ld node) (fx+ (wasm-link ld node dir "xxh64")
-                                           (fx+ (wasm-link ld node dir "tok") (wasm-link ld node dir "whisper")))
-                      (skip "Whisper + tokenizer Wasm32 link: wasm-ld or node not found")))
-                 (d (if full
-                      (progn
-                        (checked (list "build/alien-run" "--lib-dir" "lib" fixtures "--emit" dir))
-                        (differential cc ld node dir bridge wasm-inputs)) 0)))
-            (fx+ (fx+ traps minos) (fx+ (fx+ a b) (fx+ (fx+ c g) (fx+ m (fx+ w d)))))))))))
+               (minos (ios-minos ro dir '(("aarch64-apple-ios" . "ios") ("aarch64-apple-ios-sim" . "iossimulator"))))
+               (m (if mac (fx+ (macho mac nm dir "arm64") (macho mac nm dir "x86_64"))
+                    (skip "Whisper + tokenizer Mach-O: ld64.lld not found")))
+               (w (if (and ld node) (fx+ (wasm-link ld node dir "xxh64")
+                                         (fx+ (wasm-link ld node dir "tok") (wasm-link ld node dir "whisper")))
+                    (skip "Whisper + tokenizer Wasm32 link: wasm-ld or node not found")))
+               (d (if full
+                    (progn
+                      (checked (list "build/alien-run" "--lib-dir" "lib" fixtures "--emit" dir))
+                      (differential cc ld node dir bridge wasm-inputs)) 0)))
+          (fx+ (fx+ traps minos) (fx+ (fx+ a b) (fx+ c (fx+ m (fx+ w d))))))))))

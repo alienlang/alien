@@ -1,34 +1,40 @@
-;;; Stack of the full attention callback in the build that needs the most: -O0 with ASan and UBSan.
+;;; Stack of the full attention callback of the runtime core, with the shipping leaf below it.
 (module kernel_builds.attn_stack
   (export run-attn-stack)
 
-  (import san_probe :as sp)
   (import valgrind_support :as vgs)
   (import sh :as sh)
   (import str :as s)
   (import mlm_test_common :as tc)
   (import kernel_builds.common :only (base-flags skip compile-alien-kobj))
 
-  ;; ASan allocates the frame that holds fa_worker's scratch at run time, so -fstack-usage calls it dynamic and leaves
-  ;; most of it out. Hence the callback runs, with the shipping leaf below it. Clang 21.1 gives
-  ;; fa_worker + ampk_full_attn_rows + fa_mix, the deepest of the leaf's functions:
-  ;;   x86-64   11,152 B: 10,400 in fa_worker and 752 in the leaf
-  ;;   AArch64  11,680 B (11,648 with 21.1.0): 11,168 in fa_worker and 512 in the leaf
-  ;; Both stay below AMPK_FA_STACK_BOUND, 12,288 B, and that leaves 4,096 of the 16,384 B that a worker touches.
-  (def- plain-flags () -> (list str) !fs-ro
-    (append (base-flags) (tc/run-defs "ampk_run.c" "full") (list "-O0" "-ffunction-sections" "-Wno-frame-larger-than")))
-  (def- san-flags () -> (list str) !fs-ro (append (plain-flags) (list "-fsanitize=address,undefined")))
+  ;; build_run.aln limits the callback's own frame, and this measures the whole chain: fa_worker + ampk_full_attn_rows +
+  ;; fa_mix, the deepest of the leaf's functions. It stays below the 12,288 B that the callback reports to the pool, and
+  ;; that leaves 4,096 of the 16,384 B that a worker touches. The callback has no C, so no compiler or sanitizer changes it.
+  (def- link-flags () -> (list str) !fs-ro
+    (append (base-flags) (list "-O2" "-Wl,--gc-sections" "-Wl,--unresolved-symbols=ignore-all")))
 
-  ;; The assembly of ampk_run.c with fa_worker global, because attn_probe.als calls that static function. A canary's copy has
-  ;; 1,600 more bytes of scratch, which only the whole chain at this level takes past the bound. Returns the compile result
-  ;; and the path.
-  (def- worker-asm ((cc str) (flags (list str)) (base str) (canary bool)) -> (pair (vec any) str) (!fs !fs-ro !exec)
-    (let* ((src "ext/ml_mobile/ampk_run.c") (c (if canary (cat base "-run.c") src)) (asm (cat base "-run.s"))
-           (_ (if canary (write-file c (or (tc/mutate-source (read-file src) "float packed[1300]" "float packed[1700]")
-                                          (error "attention stack canary: ampk_run.c has no packed[1300]"))) nil))
-           (r (sh/exec-cmd (cons cc (append flags (list "-S" c "-o" asm))) "")))
-      (if (fx= (at r 0) 0) (write-file asm (cat (read-file asm) "\n\t.globl\tfa_worker\n")) nil)
-      (cons r asm)))
+  ;; The probe of attn_probe.als behind the layouts of the records that it fills, written below dir.
+  (def- probe-source ((probe-src str) (dir str)) -> str (!fs !fs-ro)
+    (let* ((model (read-file "ext/ml_mobile/runtime/ampk_run_s.als")) (enc (read-file "ext/ml_mobile/runtime/ampk_run_encoder_s.als"))
+           (from (s/index-of enc "(struct-layout EncSpan")) (out (cat dir "/attn_probe.als")))
+      (write-file out (cat (sub model 0 (s/index-of model ";; Vision workspace for a square edge"))
+                           (sub enc from (s/index-of enc "(extern-c task-at")) (read-file probe-src)))
+      out))
+
+  ;; Its object for tgt.
+  (def- probe ((tgt str) (dir str) (src str)) -> str !exec
+    (let* ((obj (cat dir "/attn-probe-" tgt ".o")) (r (tc/rebuild-run src tgt obj)))
+      (if (fx= (at r 0) 0) obj (error (cat "attention stack probe " tgt ": " (at r 2))))))
+
+  ;; The core for tgt. The canary's has 2,304 more bytes of scratch, which only the whole chain takes past the bound.
+  (def- core ((tgt str) (dir str) (canary bool)) -> (list str) (!io !fs !fs-ro !exec)
+    (let* ((objs (append (tc/run-objs "speech" tgt dir) (list (tc/wt-obj "run" tgt dir)))) (src (cat dir "/run-speech-" tgt "/ampk_run.als")))
+      (if (not canary) objs
+        (let* ((m (tc/mutate-source (read-file src) "(local-buf attn-space 9296)" "(local-buf attn-space 11600)"))
+               (mut (cat dir "/canary-" tgt)) (_ (write-file (cat mut ".als") (or m (error "attention stack canary: no attn-space"))))
+               (r (tc/rebuild-run (cat mut ".als") tgt (cat mut ".o"))))
+          (if (fx= (at r 0) 0) (cons (cat mut ".o") (cdr objs)) (error (cat "attention stack canary: " (at r 2))))))))
 
   ;; The attention leaf for tgt, built as shipping builds do.
   (def- leaf ((tgt str) (dir str)) -> str (!io !fs-ro !exec)
@@ -40,44 +46,31 @@
     (cond ((null objs) (error "no full attention leaf")) ((s/contains (car objs) "full_attn") (car objs))
           (t (attn-obj (cdr objs)))))
 
-  ;; Run argv with env once built. The real source must pass and the canary must reach the bound.
-  (def- report ((label str) (canary bool) (c (vec any)) (env (list (pair str str))) (argv (list str))) -> i64 (!io !exec)
-    (let* ((r (if (fx= (at c 0) 0) (sh/exec-env env argv "") c)) (out (s/trim (cat (at r 1) (at r 2))))
+  ;; Run argv once built. The real source must pass and the canary must reach the bound.
+  (def- report ((label str) (canary bool) (c (vec any)) (argv (list str))) -> i64 (!io !exec)
+    (let* ((r (if (fx= (at c 0) 0) (sh/exec-cmd argv "") c)) (out (s/trim (cat (at r 1) (at r 2))))
            (want (if canary "[FAIL] attention stack: 1" "[PASS] attention stack: ")))
       (if (and (fx= (at c 0) 0) (fx= (at r 0) (if canary 1 0)) (s/starts-with out want))
-        (progn (print (cat "[PASS] full attention stack " label (if canary " canary: 1,600 more bytes fail" (cat ": " out)))) 0)
+        (progn (print (cat "[PASS] full attention stack " label (if canary " canary: 2,304 more bytes fail" (cat ": " out)))) 0)
         (progn (print-err (cat "[FAIL] full attention stack " label (if canary " canary" "") " (rc=" (str (at r 0)) "): " out)) 1))))
 
-  ;; attn_probe.als for tgt, and the link option that accepts the C function it imports.
-  (def- probe-objs ((src str) (tgt str) (dir str)) -> (list str) !exec
-    (list (tc/leaf-obj src tgt dir (list "--allow-static-mut" "--allow-extern-leaf" "fa_worker:4"))
-          "-Wl,--defsym=xa_leafsig_fa_worker_7f3d3e3979ccb235=fa_worker"))
+  ;; Build and run on this host.
+  (def- run-host ((cc str) (tgt str) (dir str) (src str) (obj str) (canary bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((bin (cat dir "/attn-stack-host" (if canary "-canary" "")))
+           (c (sh/exec-cmd (cons cc (append (link-flags) (tc/host-isa nil) (list (probe tgt dir src) obj (leaf tgt dir)) (core tgt dir canary)
+                                            (list "-lm" "-o" bin) (tc/host-link-libs))) "")))
+      (report tgt canary c (list bin))))
 
-  ;; ASAN_OPTIONS for the host run. A fake stack would take the scratch off the real one.
-  (def- asan-env () -> (list (pair str str)) !exec
-    (list (cons "ASAN_OPTIONS" (cat (sh/getenv-or "ASAN_OPTIONS" "") ":detect_stack_use_after_return=0"))))
-
-  ;; Build and run on this host with the real sanitizer runtimes. objs are the driver and the probe.
-  (def- run-host ((cc str) (tgt str) (dir str) (objs (list str)) (canary bool)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((bin (cat dir "/attn-stack-host" (if canary "-canary" ""))) (w (worker-asm cc (append (san-flags) (tc/host-isa nil)) bin canary))
-           (c (if (fx= (at (car w) 0) 0)
-                (sh/exec-cmd (append (list cc "-fsanitize=address,undefined" (cdr w)) objs
-                                     (list (leaf tgt dir) "-Wl,--gc-sections" "-lm" "-o" bin) (tc/host-link-libs)) "")
-                (car w))))
-      (report (cat tgt " -O0 ASan+UBSan") canary c (asan-env) (list bin))))
-
-  ;; attn_probe.als reads the painted stack below its stack pointer, which Memcheck reports. This rule covers that one leaf.
+  ;; The probe reads the painted stack below its stack pointer, which Memcheck reports. This rule covers that one function.
   (def- scan-rule () -> str "attention_stack_scan")
-  (def- scan-supp () -> str (cat "{\n   " (scan-rule) "\n   Memcheck:Addr1\n   fun:painted\n}\n"))
+  (def- scan-supp () -> str (cat "{\n   " (scan-rule) "\n   Memcheck:Addr1\n   fun:lowest\n}\n"))
 
-  ;; Run the driver under Memcheck around a callback without sanitizers. Nothing else may be reported or leak, and the rule
-  ;; has to be used: after a rename of the leaf it would only hide something else.
-  (def- run-memcheck ((vg str) (cc str) (tgt str) (dir str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  ;; Run the host build under Memcheck. Nothing else may be reported or leak, and the rule has to be used: after a rename of
+  ;; the function it would only hide something else.
+  (def- run-memcheck ((vg str) (cc str) (tgt str) (dir str) (src str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((bin (cat dir "/attn-stack-memcheck")) (supp (cat dir "/attn-stack.supp")) (_ (write-file supp (scan-supp)))
-           (w (worker-asm cc (append (plain-flags) (tc/host-isa nil)) bin nil))
-           (c (if (fx= (at (car w) 0) 0)
-                (sh/exec-cmd (append (list cc (cdr w)) objs (list (leaf tgt dir) "-Wl,--gc-sections" "-lm" "-o" bin) (tc/host-link-libs)) "")
-                (car w)))
+           (c (sh/exec-cmd (cons cc (append (link-flags) (tc/host-isa nil) (list (probe tgt dir src) obj (leaf tgt dir)) (core tgt dir nil)
+                                            (list "-lm" "-o" bin) (tc/host-link-libs))) ""))
            (r (if (fx= (at c 0) 0)
                 (sh/exec-cmd (vgs/valgrind-argv vg dir (list "-v" (cat "--suppressions=" supp) "--leak-check=full" "--show-leak-kinds=all"
                                                              "--errors-for-leak-kinds=all" "--error-exitcode=99" bin)) "") c))
@@ -92,54 +85,39 @@
     (and (pairp lines) (or (and (s/contains (car lines) "used_suppression:") (s/contains (car lines) (cat " " (scan-rule) " ")))
                            (rule-used-p (cdr lines)))))
 
-  ;; Bind each sanitizer symbol that the instrumented callback and its unused neighbours name to a leaf of attn_asan.als.
-  (def- stand-ins ((names (list str)) (leaf str)) -> (list str)
-    (if (null names) nil (cons (cat "-Wl,--defsym=__" (car names) "=" leaf) (stand-ins (cdr names) leaf))))
-  (def- asan-binds () -> (list str)
-    (append (stand-ins (list "asan_option_detect_stack_use_after_return") "asan_fake_stack")
-            (stand-ins (list "asan_set_shadow_00") "asan_shadow_00") (stand-ins (list "asan_set_shadow_f8") "asan_shadow_f8")
-            (stand-ins (s/split-ws (cat "asan_init asan_version_mismatch_check_v8 asan_register_elf_globals"
-                                        " asan_unregister_elf_globals asan_stack_malloc_8 asan_stack_free_8 asan_report_load4"
-                                        " asan_report_load8 ubsan_handle_function_type_mismatch ubsan_handle_out_of_bounds"
-                                        " ubsan_handle_pointer_overflow ubsan_handle_type_mismatch_v1")) "asan_report")))
+  ;; Build without a libc and run under qemu-aarch64.
+  (def- run-a64 ((cl str) (lld str) (qemu str) (dir str) (src str) (obj str) (libc (list str)) (canary bool)) -> i64
+    (!io !fs !fs-ro !exec)
+    (let* ((bin (cat dir "/attn-stack-a64" (if canary "-canary" ""))) (tgt "aarch64-linux")
+           (c (sh/exec-cmd (cons cl (append (link-flags)
+                (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-nostdlib" "-static"
+                      (cat "--ld-path=" lld) (probe tgt dir src) obj (leaf "aarch64-none" dir)) (core tgt dir canary) libc
+                (list "-o" bin))) "")))
+      (report "aarch64" canary c (list qemu "-cpu" "max" bin))))
 
-  ;; Build without a libc or a sanitizer runtime and run under qemu-aarch64. objs are the driver, the probe, the sanitizer
-  ;; stand-ins and the libc subset.
-  (def- run-a64 ((cl str) (lld str) (qemu str) (dir str) (objs (list str)) (canary bool)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((bin (cat dir "/attn-stack-a64" (if canary "-canary" ""))) (triple "--target=aarch64-linux-gnu")
-           (w (worker-asm cl (append (san-flags) (list triple "-march=armv8-a" "-ffreestanding" "-nostdlibinc" "-fno-stack-protector")) bin canary))
-           (l (if (fx= (at (car w) 0) 0)
-                (sh/exec-cmd (append (list cl triple "-nostdlib" "-static" (cat "--ld-path=" lld) "-Wl,--gc-sections" (cdr w)
-                                           (leaf "aarch64-none" dir)) objs (asan-binds) (list "-o" bin)) "") (car w))))
-      (report "aarch64 -O0 ASan+UBSan" canary l nil (list qemu "-cpu" "max" bin "--map-shadow"))))
-
-  ;; Measure on a Linux host, there also under Memcheck, and on AArch64, each target with its canary. stack-src is the driver, probe-src and asan-src the leaves
-  ;; beside it, and mem-src and io-src stand in for the libc. Returns failures and skip marks.
-  (def run-attn-stack ((dir0 str) (stack-src str) (probe-src str) (asan-src str) (mem-src str) (io-src str)) -> i64
-    (!io !fs !fs-ro !exec !try)
-    (let* ((dir (cat dir0 "/attn-stack")) (_ (sh/mkdir-p dir)) (tgt (tc/host-alien-target))
-           (san (sp/probe-sanitizer-cc 'asan-ubsan nil)) (cl (tc/find-clang)) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64))
-           (vg (sh/which "valgrind")) (cc (tc/host-cc dir)))
+  ;; Measure on a Linux host, there also under Memcheck, and on AArch64, each target with its canary. stack-src is the
+  ;; harness, probe-src its pool, and mem-src and io-src stand in for the libc. Returns failures and skip marks.
+  (def run-attn-stack ((dir0 str) (stack-src str) (probe-src str) (mem-src str) (io-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((dir (cat dir0 "/attn-stack")) (_ (sh/mkdir-p dir)) (src (probe-source probe-src dir)) (tgt (tc/host-alien-target))
+           (cl (tc/find-clang)) (cc (or cl (sh/sys-which "gcc"))) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64))
+           (vg (sh/which "valgrind")))
       (fx+
         (cond
           ((not (s/ends-with tgt "-linux")) (skip "full attention stack Memcheck: runs on Linux only"))
           ((or (null vg) (null cc)) (skip "full attention stack Memcheck: valgrind or a C compiler not found"))
           (t (let* ((obj (cat dir "/memcheck.o")) (a (compile-alien-kobj tgt stack-src obj)))
-               (if (not (fx= (at a 0) 0)) (report (cat tgt " Memcheck") nil a nil nil)
-                 (run-memcheck vg cc tgt dir (cons obj (probe-objs probe-src tgt dir)))))))
+               (if (not (fx= (at a 0) 0)) (report (cat tgt " Memcheck") nil a nil)
+                 (run-memcheck vg cc tgt dir src obj)))))
         (fx+
-          (cond
-            ((not (s/ends-with tgt "-linux")) (skip "full attention stack host: measured on Linux only"))
-            ((not (eq (car san) 'ok)) (skip (cat "full attention stack host: " (str (cdr san)))))
-            (t (let* ((obj (cat dir "/host.o")) (a (compile-alien-kobj tgt stack-src obj)))
-                 (if (not (fx= (at a 0) 0)) (report tgt nil a nil nil)
-                   (let ((objs (cons obj (probe-objs probe-src tgt dir))))
-                     (fx+ (run-host (cdr san) tgt dir objs nil) (run-host (cdr san) tgt dir objs t)))))))
-          (cond
-            ((or (null cl) (null lld) (null qemu)) (skip "full attention stack AArch64: clang, ld.lld or qemu-aarch64 not found"))
-            (t (let* ((obj (cat dir "/a64.o")) (a (compile-alien-kobj "aarch64-linux" stack-src obj)))
-                 (if (not (fx= (at a 0) 0)) (report "aarch64" nil a nil nil)
-                   (let ((objs (append (cons obj (probe-objs probe-src "aarch64-linux" dir))
-                                       (list (tc/leaf-obj asan-src "aarch64-linux" dir (list "--allow-static-mut" "--allow-syscall")))
-                                       (tc/nolibc-objs mem-src io-src dir))))
-                     (fx+ (run-a64 cl lld qemu dir objs nil) (run-a64 cl lld qemu dir objs t))))))))))))
+        (cond
+          ((not (s/ends-with tgt "-linux")) (skip "full attention stack host: measured on Linux only"))
+          ((null cc) (skip "full attention stack host: no C compiler found"))
+          (t (let* ((obj (cat dir "/host.o")) (a (compile-alien-kobj tgt stack-src obj)))
+               (if (not (fx= (at a 0) 0)) (report tgt nil a nil)
+                 (fx+ (run-host cc tgt dir src obj nil) (run-host cc tgt dir src obj t))))))
+        (cond
+          ((or (null cl) (null lld) (null qemu)) (skip "full attention stack AArch64: clang, ld.lld or qemu-aarch64 not found"))
+          (t (let* ((obj (cat dir "/a64.o")) (a (compile-alien-kobj "aarch64-linux" stack-src obj)))
+               (if (not (fx= (at a 0) 0)) (report "aarch64" nil a nil)
+                 (let ((libc (tc/nolibc-objs mem-src io-src dir)))
+                   (fx+ (run-a64 cl lld qemu dir src obj libc nil) (run-a64 cl lld qemu dir src obj libc t))))))))))))

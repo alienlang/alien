@@ -755,8 +755,7 @@
 
 ;; Hosted runtime C sources (text + speech + vision).
 (def- hosted-c-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_cpu.c"
-            "ext/ml_mobile/ampk_run.c"))
+  (list "ext/ml_mobile/ampk_cpu.c"))
 
 ;; The I8MM object every hosted build links, compiled with cc, opt and extra flags:
 ;; (i8) or nil after printing the compiler error.
@@ -812,11 +811,10 @@
   (let* ((ebin (cat dir (cat "/vision_e2e_" tag)))
          (aux (aux-objs cc opt extra dir (sh/dirname rt-obj) tag))
          (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
-         (defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))
          (wsrc (if with-wrap (ip/wrap-inputs (input-of "interpose") dir) nil))
          (lflags (append (tc/host-link-libs) (list "-lm")))
          (c-e (if (null aux) (vec 1 "" "auxiliary objects")
-                (sh/exec-cmd (cons cc (append base defs (list rt-obj) wsrc (hosted-c-srcs)
+                (sh/exec-cmd (cons cc (append base (list rt-obj) wsrc (hosted-c-srcs)
                                               aux lflags (list "-o" ebin))) ""))))
     (if (and (fx= (at c-e 0) 0) (fx> (or (sh/file-size ebin) 0) 0))
       (cons t ebin)
@@ -826,13 +824,13 @@
 (def- build-hosted-e2e ((cc str) (opt str) (rt-obj str) (dir str) (tag str)) -> (pair bool str) (!io !fs-ro !exec)
   (build-hosted cc opt nil nil rt-obj dir tag))
 
-;; Compile each source to an object with precomputed `flags` and -DAMPK_VISION_STRONG=1 alone: objects or nil.
+;; Compile each source to an object with precomputed `flags`: objects or nil.
 (def- vision-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str))) -> (? (list str))
     (!io !fs-ro !exec)
   (if (null srcs)
     (reverse acc)
     (let* ((o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename (car srcs)) ".o"))))))
-           (c (sh/exec-cmd (cons cc (append flags (list "-DAMPK_VISION_STRONG=1" "-c" (car srcs) "-o" o))) "")))
+           (c (sh/exec-cmd (cons cc (append flags (list "-c" (car srcs) "-o" o))) "")))
       (if (fx= (at c 0) 0) (vision-objs cc flags (cdr srcs) dir tag (cons o acc)) (progn (print-err (cat
           "[FAIL] vision archive compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
 
@@ -842,9 +840,11 @@
   (let* ((lib (cat dir (cat "/libampk_" (cat tag ".a"))))
          (bin (cat dir (cat "/vision_" tag)))
          (flags (append (tc/base-flags) (cons "-O2" (tc/host-isa nil))))
-         (objs (vision-objs cc (if with-speech (cons "-DAMPK_SPEECH_STRONG=1" flags) flags)
-                            (hosted-c-srcs) dir tag nil))
-         (aux (if (null objs) nil (aux-objs cc "-O2" nil dir (sh/dirname rt-obj) tag)))
+         (objs (vision-objs cc flags (hosted-c-srcs) dir tag nil))
+         (core (cat dir "/run-" tag))
+         (c (if with-speech (vec 0 "" "") (tc/build-run "vision" (tc/host-alien-target) core nil)))
+         (aux0 (if (or (null objs) (not (fx= (at c 0) 0))) nil (aux-objs cc "-O2" nil dir (sh/dirname rt-obj) tag)))
+         (aux (if (or with-speech (null aux0)) aux0 (tc/with-run-core aux0 (tc/run-core core (tc/host-alien-target)))))
          (a (if (or (null objs) (null aux))
               (vec 1 "" "compile failed")
               (sh/exec-cmd (cons arb (cons "rcs" (cons lib (append objs aux)))) "")))
@@ -879,8 +879,7 @@
       ((car (run-pass label (list out "--vision-ffi" pkg other))) 0)
       (t 1))))
 
-;; Run pure-Alien --vision-ffi against the make-independent both-strong runtime (AMPK_VISION_STRONG +
-;; AMPK_SPEECH_STRONG)
+;; Run pure-Alien --vision-ffi against the make-independent full runtime
 ;; and, when `ar` is present, against both the vision-only archive and the whole-runtime vision-strong archive.
 (def- run-vision-profile ((cc str) (rt-obj str) (dir str) (fixtures str) (ssig str) (csig str))
     -> i64 (!io !fs-ro !exec)
@@ -893,14 +892,12 @@
                    ((not (fx= (car ob) 0)) (car ob))
                    ((null aux-both) 1)
                    (t (fx+ (link-and-run-vffi cc (cdr ob)
-                             (append flags (append (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1")
-                                                   (append (hosted-c-srcs) aux-both)))
+                             (append flags (hosted-c-srcs) aux-both)
                              (cat dir "/rt_ffi_vboth") "vision-ffi both-strong" (fx fixtures "clip_q8l1")
                              (fx fixtures "vad"))
                            (link-and-run-vffi cc (cdr ob)
                              (append (append flags ub-flags)
-                                     (append (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1")
-                                             (append (hosted-c-srcs) aux-both)))
+                                     (append (hosted-c-srcs) aux-both))
                              (cat dir "/rt_ffi_vubsan") "vision-ffi trapping-ubsan" (fx fixtures "clip_q8l1")
                              (fx fixtures "vad")))))))
     (if (null arb)
@@ -1152,20 +1149,18 @@
                                           "--file" (input-of "a64-aln") "--out-obj" alno) "")
                        c2))
                 (srcs (list "ext/ml_mobile/ampk_cpu.c"
-                            "ext/ml_mobile/ampk_run.c"
                             (cp/probe "math" dir)))
                 (e10r (if (fx= (at c2b 0) 0)
                         (tc/build-e10-leaves-pfx "aarch64-none" "shipping" dir "via64_") (cons c2b nil)))
                 (c3 (if (fx= (at (car e10r) 0) 0)
                       (let ((tail (append (cdr e10r) (tc/nolibc-objs (input-of "mem") (input-of "io") dir)
                                           (tc/runtime-leaves (input-of "open-native") "aarch64-linux" dir t)
+                                          (tc/run-objs "full" "aarch64-linux" dir)
                                           (tc/metal-objs (input-of "metal-native") "aarch64-linux" dir)
                                           (list (tc/fenv-obj (input-of "fenv") "aarch64-linux" dir)
                                                 alno i8 "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
-                                                      (append tgt (list "-DAMPK_SPEECH_STRONG=1"
-                                                                        "-DAMPK_VISION_STRONG=1"
-                                                                        "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                      (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld))
                                                               (append srcs tail)))) ""))
                       (car e10r))))
            (if (not (fx= (at c3 0) 0))
@@ -1209,7 +1204,7 @@
 (def- wasm-text-units ((defs (list str))) -> (list (pair str (list str)))
   (list (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os"))
         (cons "ext/ml_mobile/ampk_cpu.c" (cons "-Oz" defs))
-        (cons "ext/ml_mobile/ampk_run.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_wasm.c" (list "-Oz"))))
+        (cons "ext/ml_mobile/ampk_wasm.c" (list "-Oz"))))
 
 ;; Exports of a wasm module: the text set, plus the speech entry points when speech is linked and image embedding
 ;; when vision is.
@@ -1235,16 +1230,11 @@
     (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) (progn (print-err (cat "[FAIL] vision wasm link "
         (cat out (cat ": " (at l 2))))) -1))))
 
-;; Compile the wasm objects (wasm-objs results): text units, the three ampk_run.c builds (text, full, standalone
-;; vision) and the relaxed tier; nil when one fails.
+;; Compile the wasm objects (wasm-objs results): text units, then those of the relaxed tier; nil when one fails.
 (def- wasm-obj-sets ((cl str) (dir str)) -> (? (list (list str))) (!io !fs-ro !exec)
   (let ((rs (list (wasm-objs cl (wasm-text-units nil) dir "wt_" nil)
                   (wasm-objs cl (cons (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os" "-mrelaxed-simd"))
-                                      (wasm-text-units (list "-DAMPK_WASM_RELAXED_BUILD"))) dir "wr_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Oz" "-DAMPK_SPEECH_STRONG=1"
-                      "-DAMPK_VISION_STRONG=1"))) dir "wf_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Oz" "-DAMPK_VISION_STRONG=1"))) dir "wv_"
-                      nil))))
+                                      (wasm-text-units (list "-DAMPK_WASM_RELAXED_BUILD"))) dir "wr_" nil))))
     (if (all-objs-p rs) (car-objs rs nil) nil)))
 
 ;; Every wasm-objs result compiled.
@@ -1270,16 +1260,17 @@
                (cons (tc/wasm-fp-obj dir)
                      (cons protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
              (e-t (tc/e10-prof-objs e10 "text"))
-             (bo (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
-             (run-f (car (at-l os 2))) (run-v (car (at-l os 3)))
+             (bu (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
+             (bo (append bu (tc/run-objs "text" "wasm32-none" dir)))
+             (run-f (tc/run-objs "full" "wasm32-none" dir)) (run-v (tc/run-objs "vision" "wasm32-none" dir))
              (ao (list (nth 7 e10)))
              (so (list (tc/wt-obj "whisper" "wasm32-none" dir) (nth 4 e10)))
              (vo (list (nth 3 e10)))
-             (bo-f (tc/with-run-obj bo run-f)) (bo-v (tc/with-run-obj bo run-v))
+             (bo-f (append bu run-f)) (bo-v (append bu run-v))
              (full (append bo-f ao so vo))
-             (rel-full (append (tc/with-run-obj ro run-f) ao so vo))
+             (rel-full (append ro run-f ao so vo))
              (vis-s (append bo-v ao vo))
-             (vis-r (append (tc/with-run-obj ro run-v) ao vo))
+             (vis-r (append ro run-v ao vo))
              (wasi-ex (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8"))
              (p-s (cat dir "/ampk_full_simd128.wasm")) (p-r (cat dir "/ampk_full_relaxed.wasm"))
              (p-w (cat dir "/ampk_full_wasi.wasm")) (p-t (cat dir "/ampk_text_simd128.wasm"))

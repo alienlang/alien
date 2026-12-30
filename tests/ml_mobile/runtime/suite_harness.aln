@@ -39,13 +39,11 @@
 
   ;; Runtime C sources for native builds.
   (def- runtime-c-units () -> (list str)
-    (list "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_run.c"))
+    (list "ext/ml_mobile/ampk_cpu.c"))
 
   ;; Freestanding C units for AArch64 static E2E build.
   (def- a64-c-units () -> (list str)
-    (list "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_run.c"))
+    (list "ext/ml_mobile/ampk_cpu.c"))
 
   ;; Compile one pure-Alien harness file to a host target object file; returns path or "".
   (def- compile-alien-obj ((label str) (caps str) (src str) (obj str) (tgt str)) -> str (!io !fs-ro !exec)
@@ -638,6 +636,7 @@
                       (let ((tail (append (cons (text-test-obj "aarch64-none" e10d) (drop-obj (cdr e10r) "/ampk_ops_text_s.o"))
                                           (tc/nolibc-objs mem-src io-src dir)
                                           (tc/runtime-leaves open-native-src "aarch64-linux" dir nil)
+                                          (tc/run-objs "text" "aarch64-linux" dir)
                                           (list (cp/probe "math" dir) (tc/fenv-obj fenv-src "aarch64-linux" dir)
                                                 alno mobj m3obj i8 "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)

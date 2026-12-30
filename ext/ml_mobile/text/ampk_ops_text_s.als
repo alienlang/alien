@@ -9,7 +9,7 @@
 ;;; Nor can a leaf test its target. text/build_text.aln appends half_dots and half_sums, the binary16 kernels of one
 ;;; target, to this file.
 ;;; Addresses are plain i64 values taken from the C records below. Validation has already bounded every view.
-;;; Operation numbers, META offsets and tensor types are those of lib/ml_mobile/ampk_defs.aln and ampk_run.c,
+;;; Operation numbers, META offsets and tensor types are those of lib/ml_mobile/ampk_defs.aln,
 ;;; and kernel numbers in ampk_text_call_s.als. Results below 16 are AMPK_ERR_ codes: 5 is a value that is not finite.
 ;;;
 ;;; Three habits keep both targets small and fast. A leaf proves its record lengths once on entry, because one field
@@ -134,6 +134,19 @@
 (def- param_at ((c (slice u8)) (vid i64)) -> i64
   (let ((v i64 (call-leaf view_rec (field-get Tx plan c 0) vid)))
     (return (call-leaf ten_data (call-leaf ten_rec (field-get Tx tensors c 0) v) v (field-get Tx weights c 0)))))
+
+;; Decode a 64-byte operation record into an ampk_op_rec for the encoders and the direct tests. The views, the integers and
+;; f0 move up by one word. Every word goes through an f32 lane, which keeps its bits.
+(def ampk_decode_op_rec ((o (ptr f32)) (r (ptr f32 mut))) -> usize
+  (let ((head i64 (f32->bits (load-f32 o 0))))
+    (put-f32! r 0 (bits->f32 (bit-and head 0xffff)))
+    (put-f32! r 1 (bits->f32 (shr head 16)))
+    (put-f32! r 2 (bits->f32 (bit-and (f32->bits (load-f32 o 1)) 255)))
+    (put-v128-f32! r 3 (load-v128-f32 o 2))
+    (put-v128-f32! r 7 (load-v128-f32 o 6))
+    (put-v128-f32! r 11 (load-v128-f32 o 10))
+    (put-f32! r 15 (load-f32 o 14))
+    (return 0)))
 
 ;; ---- Binary32 exponential ----
 
@@ -593,7 +606,7 @@
       (return 0))))
 
 ;; GEMM of weight rows o to end with m activation rows of n lanes: ys[i][o] = w[o] . xs[i], plus bias[o] unless bias is
-;; null. The speech and vision encoders call it from ampk_run.c. Returns 5 when a result is not finite.
+;; null. The speech and vision encoders call it from their pool callbacks. Returns 5 when a result is not finite.
 (def ampk_gemm_f32_rows ((w (ptr f32)) (bias (ptr f32)) (xs (ptr u8)) (ys (ptr u8)) (m i64) (n i64) (o i64)
                          (end i64)) -> i64
   (let ((at i64 (shl o 2)) (rc i64 0))
@@ -1508,16 +1521,3 @@
     (if (or (= op 6) (= op 21)) (return (call-leaf mat_work c j ya)))
     (if (>= op 20) (return (call-leaf attn_work c j ya)))
     (return (call-leaf row_work c j ya))))
-
-;; Run one Tile of ampk_run.c: output rows begin to end in groups of four, or every row when end is negative.
-;; The Tile header is 56 bytes, and its weight, bias, input and output pointers follow in that order.
-(def ampk_gemm_tile ((tile_ptr (ptr u8)) (begin i64) (end i64)) -> i64
-  (let* ((tile i64 (ptr-addr tile_ptr)) (outs i64 (call-leaf u32_at tile 10)) (at i64 (+ tile 56)) (w i64 (sizeof Cell)))
-    (let-mv ((weights (ptr f32 mut)) (bias (ptr f32 mut)))
-        (call-leaf run_ptrs (call-leaf cell_at at 0) (call-leaf cell_at at 1))
-        (let-mv ((xs (ptr u8 mut)) (_x i64)) (call-leaf u8_ptr (+ at (* 2 w)))
-          (let-mv ((ys (ptr u8 mut)) (_y i64)) (call-leaf u8_ptr (+ at (* 34 w)))
-            (return (call-leaf ampk_gemm_f32_rows weights bias xs ys
-                      (call-leaf u32_at tile 9) (call-leaf u32_at tile 11)
-                      (if (< end 0) 0 (* begin 4))
-                      (if (or (< end 0) (> (* end 4) outs)) outs (* end 4)))))))))

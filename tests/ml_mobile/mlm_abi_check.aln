@@ -124,7 +124,7 @@
 
   ;; Compile one probe without output.
   (def- compile-probe ((cc str) (flags (list str)) (p ap/Probe) (negate bool) (dir str)) -> (vec any) (!fs !fs-ro !exec)
-    (fact/judge (compiler-argv cc (ap/probe-target p)) (ap/probe-lang p) (append flags (ap/probe-defines p))
+    (fact/judge (compiler-argv cc (ap/probe-target p)) (ap/probe-lang p) flags
                 (ap/probe-headers p (shader-header dir) (cp/probe "arch" dir)) (ap/probe-rows p) negate (cat dir "/abi_probe")))
 
   ;; Judge the rows of a leaf's records with Clang: "" when all of them match and all of them fail negated, else what went
@@ -139,33 +139,24 @@
         (let ((n (fact/refused (fact/judge cc "c" (append flags (list "-ferror-limit=0")) headers rows t stem))))
           (if (fx= n (len rows)) "" (cat "the negated rows fail " (str n) " of " (str (len rows))))))))
 
-  ;; How many diagnostics are errors that contain what.
-  (def- count-errors ((lines (list str)) (what str) (n i64)) -> i64
-    (if (null lines) n
-      (count-errors (cdr lines) what
-                    (if (and (s/contains (car lines) "error: ") (s/contains (car lines) what)) (fx+ n 1) n))))
-
   ;; Name the compiler, target and include order in the probe verdict.
   (def- probe-label ((j Job)) -> str
     (let ((p (job-probe j)))
       (cat "abi pins " (ap/probe-target p) " " (job-name j) ", " (ap/probe-order p) " first:")))
 
   ;; Every row must match, and the negated probe must fail on each of its lines: a row the compiler never judged, or a
-  ;; compiler that judges nothing, would pass both ways. ampk_metal_meta_s.als reads its records as LP64, so on 32-bit ARM
-  ;; the assertion of ampk_run.c must be the one error. With strict, report each run and each missing compiler. A missing
+  ;; compiler that judges nothing, would pass both ways. With strict, report each run and each missing compiler. A missing
   ;; Apple check is reported even without it, because no harness runs on an Apple device to notice a wrong layout.
   (def- check ((j Job) (dir str) (jni-dir str) (strict bool)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((cc (job-cc j)) (p (job-probe j)) (n (len (ap/probe-rows p))) (guards (if (equal (ap/probe-target p) "armv7") 1 0))
+    (let* ((cc (job-cc j)) (p (job-probe j)) (n (len (ap/probe-rows p)))
            (label (probe-label j)))
       (if (null cc)
         (if (or strict (not (null (apple-triple (ap/probe-target p))))) (tc/skip (cat label " compiler not found")) 0)
         (let* ((limit (if (s/starts-with (job-name j) "clang") "-ferror-limit=0" "-fmax-errors=0"))
                (flags (append (probe-flags p jni-dir) (list limit))) (r (compile-probe cc flags p nil dir))
-               (errs (s/split-lines (at r 2)))
-               (good (if (fx= guards 0) (fx= (at r 0) 0)
-                       (and (fx= (count-errors errs "" 0) 1) (fx= (count-errors errs "reads LP64 records" 0) 1))))
+               (good (fx= (at r 0) 0))
                (failed (if good
-                         (fx- (fact/refused (compile-probe cc flags p t dir)) guards)
+                         (fact/refused (compile-probe cc flags p t dir))
                          n)))
           (cond
             ((not good) (print-err (cat "[FAIL] " label " a harness literal differs from its header: " (at r 2))) 1)
@@ -323,7 +314,7 @@
             (progn (print-err (cat "[FAIL] " label ": " (at b 1) (at b 2))) 1)
             (let* ((probe (ap/make-probe c-target "c" "ampk.h" nil))
                    (r (sh/exec-cmd (append (compiler-argv cc c-target) (append (probe-flags probe "")
-                         (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "ext/ml_mobile/ampk_run.c"))) ""))
+                         (list "-include" "ampk_rt_internal.h" "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "-x" "c" "/dev/null"))) ""))
                    (types (judge-facts (compiler-argv cc c-target) (probe-flags probe "") (list "ampk_rt_internal.h" abi) (run-facts) stem))
                    (ptr (if (equal c-target "wasm32") 4 8)))
               (cond
@@ -602,6 +593,43 @@
             (progn (print (cat "[PASS] " label ": the Alien-S definitions have the pinned types")) 0)
             (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))))
 
+  ;; Write the layouts of an encoder leaf's source to stem.h. Its record Op gets another name, because one of its fields has
+  ;; the same in lower case, which C++ can't declare.
+  (def- leaf-layouts ((src str) (tgt str) (stem str)) -> (vec any) (!fs !fs-ro !exec)
+    (write-file (cat stem ".als")
+      (cat (s/replace-all (string-join (layout-forms (read-file src) 0) "\n") "(struct-layout Op\n" "(struct-layout LeafOp\n")
+           "\n(def encoder_layouts () -> i64 (return 0))\n"))
+    (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" tgt "--file" (cat stem ".als")
+                       "--emit-header" (cat stem ".h") "--emit-struct-defs" "--out-obj" (cat stem ".o")) ""))
+
+  ;; Compare the units of the runtime core with their pins, up to the first that differs. "" when all of them match.
+  (def- core-errors ((argv (list str)) (flags (list str)) (units (list (pair str str))) (wasm bool) (dir str)) -> str
+    (!fs !exec)
+    (if (null units) ""
+      (let* ((unit (car (car units)))
+             (bad (judge-facts argv flags (list (cdr (car units))) (ap/core-facts unit wasm) (cat dir "/facts_" unit))))
+        (if (equal bad "") (core-errors argv flags (cdr units) wasm dir) (cat unit ": " bad)))))
+
+  ;; The records that the runtime core shares with the encoder leaves and with tests, and the functions that C calls, for one
+  ;; target. Both sides come from headers that the compiler derives from the sources of the production objects.
+  (def- check-core ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((label (cat "abi pins runtime core " c-target)) (wasm (equal c-target "wasm32")) (d (cat dir "/core-" c-target)))
+      (if (null cc) (tc/skip (cat label ": clang not found"))
+        (let* ((b (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_run.aln" tgt "full" d "--headers")
+                                       (if (equal c-target "ios") (list "--minos" "15.0") nil)) ""))
+               (b2 (if (fx= (at b 0) 0) (leaf-layouts "ext/ml_mobile/ampk_ops_speech_s.als" tgt (cat d "/speech")) b))
+               (b3 (if (fx= (at b2 0) 0) (leaf-layouts "ext/ml_mobile/leaves/ampk_ops_full_attn_s.als" tgt (cat d "/attn")) b2))
+               (argv (compiler-argv cc c-target)) (flags (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) ""))
+               (entries (cat d (if (equal c-target "ios") "/ampk_run_no_metal.h" "/ampk_run_static.h")))
+               (units (append (list (cons "core" (cat d "/ampk_run.h")) (cons "speech" (cat d "/speech.h")) (cons "attn" (cat d "/attn.h"))
+                                    (cons "hash" (cat d "/ampk_run_hash.h")) (cons "static" (cat d "/ampk_run_static.h")))
+                              (if wasm nil (list (cons "backend" entries)))
+                              (if (or wasm (s/contains tgt "-apple-")) nil (list (cons "emu" (cat d "/ampk_run_static.h"))))))
+               (errs (if (fx= (at b3 0) 0) (core-errors argv flags units wasm d) (cat (at b3 1) (at b3 2)))))
+          (if (equal errs "")
+            (progn (print (cat "[PASS] " label ": the shared records and the functions that C calls have the pinned layouts and widths")) 0)
+            (progn (print-err (cat "[FAIL] " label ": " errs)) 1))))))
+
   ;; The source text of the top-level form that starts at i.
   (def- form-text ((src str) (i i64) (j i64) (depth i64)) -> str
     (let ((c (byte src j)))
@@ -652,7 +680,7 @@
     (if (null records)
       (list (fact/expr "sizeof(metalhost) == 1288") (fact/expr "offsetof(hostwork, x) == sizeof(metalpacket) + 280")
             (fact/expr "sizeof(MEMBER(hostwork, env)) == sizeof(ampk_fenv_saved)")
-            (fact/expr "sizeof(MEMBER(hostwork, hash)) == sizeof(ampk_xxh64_state)")
+            (fact/expr "sizeof(MEMBER(hostwork, hash)) == 80")
             (fact/expr "sizeof(MEMBER(hostwork, shader)) == 19986")
             (fact/expr "offsetof(hostcall, grid) == 192 && sizeof(hostcall) == 272 && sizeof(hostcall) + sizeof(hostrun) == 576")
             (fact/expr "576 + sizeof(hostwork) <= 22272"))
@@ -668,14 +696,15 @@
         (tc/skip (cat label ": clang not found"))
         (let* ((forms (append (layout-forms (read-file "ext/ml_mobile/metal/ampk_metal_helpers.als") 0)
                               (layout-forms (read-file "ext/ml_mobile/metal/ampk_metal_s.als") 0)
-                              (layout-forms (read-file "ext/ml_mobile/metal/ampk_metal_host_s.als") 0)))
+                              (layout-forms (read-file "ext/ml_mobile/metal/ampk_metal_host_s.als") 0)
+                              (layout-forms (read-file "ext/ml_mobile/runtime/ampk_run_metal_s.als") 0)))
                (rows (bridge-rows (bridge-structs)))
                (_ (write-file (cat stem ".als") (cat (string-join forms "\n") "\n(def metal_bridge_layouts () -> i64 (return 0))\n")))
                (b (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" tgt "--file" (cat stem ".als")
                                      "--emit-header" (cat stem ".h") "--emit-struct-defs" "--out-obj" (cat stem ".o")) ""))
                (flags (append (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) "") (list "-ferror-limit=0")))
                (judged (lambda ((negate bool))
-                         (fact/judge (compiler-argv cc c-target) "c" flags (list "stdint.h" (shader-header dir) "ampk_run.c" (cat stem ".h")) rows negate stem)))
+                         (fact/judge (compiler-argv cc c-target) "c" flags (list "stdint.h" (shader-header dir) "ampk_rt_internal.h" (cat stem ".h")) rows negate stem)))
                (r (if (fx= (at b 0) 0) (judged nil) b))
                (failed (if (fx= (at r 0) 0) (fact/refused (judged t)) 0)))
           (cond
@@ -746,6 +775,9 @@
               (h/worker-job exe root "tok-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins tokenizer leaf wasm32:")
               (h/worker-job exe root "open-steps" (list (or cl "")) 1 1 "abi pins native open steps:")
               (h/worker-job exe root "pool-host" (list (or cl "")) 1 1 "abi pins pool host source:")
+              (h/worker-job exe root "core-host" (list (or cl "") "x86-64-none" "host") 1 1 "abi pins runtime core host:")
+              (h/worker-job exe root "core-ios" (list (or cl "") "aarch64-apple-ios" "ios") 1 1 "abi pins runtime core ios:")
+              (h/worker-job exe root "core-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins runtime core wasm32:")
               (h/worker-job exe root "pool-wasm" (list (or wcl "")) 1 1 "abi pins pool wasm32:")
               (h/worker-job exe root "scalar-host" (list (or cl "") "x86-64-none" "host") 1 1 "abi pins scalar leaf host:")
               (h/worker-job exe root "scalar-ios" (list (or cl "") "aarch64-apple-ios" "ios") 1 1 "abi pins scalar leaf ios:")
@@ -766,6 +798,8 @@
                 (check-text-leaf dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (member id (list "tok-host" "tok-wasm32")) (fx= (len args) 3))
                 (check-tok-leaf dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
+               ((and (member id (list "core-host" "core-ios" "core-wasm32")) (fx= (len args) 3))
+                (check-core (absolute dir) (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (member id (list "scalar-host" "scalar-ios" "scalar-wasm32")) (fx= (len args) 3))
                 (check-scalar-leaf (absolute dir) (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (equal id "open-steps") (fx= (len args) 1))

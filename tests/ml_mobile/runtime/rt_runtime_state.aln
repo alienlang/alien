@@ -378,7 +378,7 @@
               (progn (print-err "[FAIL] READY null out_token decode/sample mutated state or returned wrong rc")
                      nil))))))))
 
-;; Statuses of ampk_run_s.als select messages of ampk_run.c by position. Pin one from each entry point of an EMPTY model.
+;; Statuses of ampk_run_s.als select messages of ampk_run_text_s.als by position. Pin one from each entry point of an EMPTY model.
 (def- check-messages ((m int) (bad-tok int) (sp int) (out-tok int) (err int)) -> bool (!io !ffi)
   (and (fc/err-is (c-prefill m (ffi-null-ptr) 1 err) err (err-arg) "invalid prefill state or token count")
        (fc/err-is (c-prefill m bad-tok 0 err) err (err-arg) "invalid prefill state or token count")

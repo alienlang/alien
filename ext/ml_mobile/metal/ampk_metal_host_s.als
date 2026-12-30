@@ -529,7 +529,7 @@ plan outside Metal eligibility or envelope")
                    (load-u64 s 88) (load-u64 s 96) (load-u64 s 104) (load-u64 s 112) (load-u64 s 120))))))
   (return (field-get HostCall fn s 0)))
 
-;; The Metal entry points, whose emulated and weak versions are in ampk_run.c. A command (40) and a close (27) name the step at which the bridge starts them.
+;; The Metal entry points, whose emulated and missing versions are in ampk_run_metal_emu_s.als and ampk_run_no_metal_s.als. A command (40) and a close (27) name the step at which the bridge starts them.
 (def ampk_metal_init ((m i64) (qe i64) (made i64) (err i64)) -> i64
   (local-buf s 22272)
   (field-put! HostCall err s 0 err)

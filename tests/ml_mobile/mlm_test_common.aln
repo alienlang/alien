@@ -15,7 +15,7 @@
           wasm-ld-no-stack-first-flags wasm-compile-objs wasm-replay wasm-exec wasm-harness-argv-p wasm-relaxed-p
           build-open-host build-open-native-pair build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx e10-target
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm archive-symbols-ok
-          run-defs with-run-obj
+          build-run run-core with-run-core run-objs rebuild-run core-rest
           metal-objs build-metal-native-obj build-metal-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj
           validators-obj compile-validators ship-validators validator-parts validator-defs tok-parts tok-src scanner-obj layout-obj build-whisper
@@ -173,18 +173,30 @@
   (def archive-symbols-ok ((lines (list str)) (apple bool)) -> bool
     (native/archive-symbols-ok lines apple))
 
-  (def fs-member-names () -> (list str)
+  (def fs-member-names () -> (list str) (!io !exec)
     (native/fs-member-names))
 
   (def fp-link-a64 ((lld str) (out str) (fsc (list str)) (e10 (list str)) (prof str) (objs (list str)))
     -> (vec any) (!io !fs-ro !exec)
     (native/fp-link-a64 lld out fsc e10 prof objs))
 
-  (def run-defs ((path str) (prof str)) -> (list str)
-    (native/run-defs path prof))
+  (def run-core ((dir str) (tgt str)) -> (list str)
+    (native/run-core dir tgt))
 
-  (def with-run-obj ((objs (list str)) (obj str)) -> (list str)
-    (native/with-run-obj objs obj))
+  (def build-run ((prof str) (tgt str) (dir str) (free bool)) -> (vec any) !exec
+    (native/build-run prof tgt dir free))
+
+  (def with-run-core ((objs (list str)) (core (list str))) -> (list str)
+    (native/with-run-core objs core))
+
+  (def run-objs ((prof str) (tgt str) (dir str)) -> (list str) !exec
+    (native/run-objs prof tgt dir))
+
+  (def rebuild-run ((src str) (tgt str) (obj str)) -> (vec any) !exec
+    (native/rebuild-run src tgt obj))
+
+  (def core-rest ((tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (native/core-rest tgt dir))
 
   (def fp-link-wasm ((wbase (list str)) (exps (list str)) (out str) (objs (list str))
                      (e10 (list str)) (prof str)) -> (vec any) (!io !fs-ro !exec)
@@ -199,7 +211,7 @@
   (def build-metal-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (native/build-metal-e3-obj tgt out))
 
-  (def open-native-objs ((dir str)) -> (list str)
+  (def open-native-objs ((dir str)) -> (list str) (!io !exec)
     (native/open-native-objs dir))
 
   (def audit-freestanding-targets ((src str) (msrc str) (vectors str) (tgts (list str)) (dir str))

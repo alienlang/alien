@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/runtime/rt_kernel_unit.aln -- Native Alien FFI unit-test harness for scalar Layout-1/Layout-2
-;;; quantization parity (--layout1, --l2-pad) and ampk_sample_core oracle/greedy-fast-path checks (--sample).
+;;; quantization parity (--layout1, --l2-pad) and ampk_sample_e10_core oracle/greedy-fast-path checks (--sample).
 ;;; Compiled natively and linked against ext/ml_mobile/*.o by tests/ml_mobile/test_runtime.aln and
 ;;; tests/tooling/run_sanitizers_test.aln (ASan/UBSan-trap/Valgrind). All C-facing buffers use exact-size libc
 ;;; calloc/free so ASan, LeakSanitizer, and Valgrind catch every 1-byte out-of-bounds read or write.
@@ -22,19 +22,17 @@
   ((wq c-ptr) (ws c-ptr) (a c-ptr) (nb u64) (out c-ptr)) -> u64)
 (extern-c c-dot-q4-0-l2 "ampk_dot_q4_0_l2_a8_32_scalar"
   ((wq c-ptr) (ws c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> u64)
-(extern-c c-sample-abi "ampk_sample_core"
+(extern-c c-sample-e10 "ampk_sample_e10_core"
   ((logits c-ptr) (vocab i64) (mask c-ptr) (mask-sz i64) (hist c-ptr) (hist-sz i64) (scratch c-ptr) (scratch-sz i64)
-   (s c-ptr) (s-sz i64) (pos u64) (out-tok c-ptr) (err c-ptr) (texts c-ptr)) -> u64)
+   (s c-ptr) (s-sz i64) (pos u64)) -> i64)
+(extern-c c-sample "ampk_sample" ((m c-ptr) (s c-ptr) (out c-ptr) (err c-ptr)) -> i32)
 
-;; Call the sampler as ampk_run.c does. The text pool follows the 16-byte ampk_err in the same buffer.
+;; Call the sampler as ampk_run_api_s.als does: store a token and return 0, or return the ampk_err code of its status.
+;; check-sample-errors covers the codes and texts of the runtime itself.
 (def- c-sample-core ((logits int) (v i64) (mask int) (hist int) (hl i64) (pos int) (scratch int) (sc-sz i64)
-                     (s int) (out int) (err int)) -> i64 (!ffi)
-  (c-sample-abi logits v mask (fxshr (fx+ v 7) 3) hist (fx* 4 hl) scratch sc-sz s 48 pos out err (ffi-ptr-add err 16)))
-
-;; The order of sample_texts in ampk_run.c.
-(def- sample-texts () -> str
-  (string-join (list "invalid sampling arguments" "sampler scratch too small" "non-finite logit in sampler"
-                     "all tokens masked" "") (bytes-byte 0)))
+                     (s int) (out int)) -> i64 (!ffi)
+  (let ((r (c-sample-e10 logits v mask (if (= mask 0) 0 (fxshr (fx+ v 7) 3)) hist (fx* 4 hl) scratch sc-sz s 48 pos)))
+    (cond ((>= r 0) (ffi-write-i32 out 0 r) 0) ((or (= r -5) (= r -9)) (- 0 r)) (t 1))))
 
 ;; Allocate an exact-size zeroed libc heap buffer for ASan/Valgrind boundary checking.
 (def- xalloc ((n i64)) -> int (!ffi)
@@ -479,7 +477,7 @@
                  (let* ((_ (ffi-write-i32 out-tok 0 -1))
                         (mptr (if (fx= hm 0) (ffi-null-ptr) mask))
                         (hptr (if (fx= hl 0) (ffi-null-ptr) hist))
-                        (rc (c-sample-core logits v mptr hptr hl p64 scratch sc-sz s-buf out-tok err-buf))
+                        (rc (c-sample-core logits v mptr hptr hl p64 scratch sc-sz s-buf out-tok))
                         (got-tok (ffi-read-i32 out-tok 0)))
                    (if (or (not (fx= rc exp-rc)) (and (fx= rc 0) (not (fx= got-tok exp-tok))))
                      (progn
@@ -589,19 +587,19 @@
              (progn
                (write-f32-list tie9 0 (list -2.0 -1.0 0.5 1.0 2.0 5.5 5.5 3.0 5.5))
                (let* ((z (ffi-null-ptr))
-                      (rc1 (c-sample-core tie9 9 z z 0 0 sc 207 s-buf out-tok err-buf))
+                      (rc1 (c-sample-core tie9 9 z z 0 0 sc 207 s-buf out-tok))
                       (t1 (ffi-read-i32 out-tok 0)))
                  (if (or (not (fx= rc1 0)) (not (fx= t1 5)))
                    (progn (print-err (cat "[FAIL] greedy vector tie at 5/6/8 got tok=" (str t1))) nil)
                    (let* ((_ (ffi-write-f32 tie9 32 6.25))
-                          (rc2 (c-sample-core tie9 9 z z 0 0 sc 207 s-buf out-tok err-buf))
+                          (rc2 (c-sample-core tie9 9 z z 0 0 sc 207 s-buf out-tok))
                           (t2 (ffi-read-i32 out-tok 0)))
                      (if (or (not (fx= rc2 0)) (not (fx= t2 8)))
                        (progn (print-err (cat "[FAIL] greedy tail winner at id=8 got tok=" (str t2))) nil)
                        (let* ((_ (ffi-write-u8 msk 0 255))
                               (_ (ffi-write-u8 msk 1 0))
                               (_ (ffi-write-i32 tie9 32 2143289345))
-                              (rc3 (c-sample-core tie9 9 msk z 0 0 sc 207 s-buf out-tok err-buf))
+                              (rc3 (c-sample-core tie9 9 msk z 0 0 sc 207 s-buf out-tok))
                               (t3 (ffi-read-i32 out-tok 0)))
                          (if (and (fx= rc3 0) (fx= t3 5))
                            t
@@ -621,7 +619,7 @@
          (fill-ramp-logits lg 0 v)
          (ffi-write-i32 lg (fx* pos 4) (car bs))
          (let* ((z (ffi-null-ptr))
-                (rc (c-sample-core lg v z z 0 0 sc 6221 s-buf out-tok err-buf)))
+                (rc (c-sample-core lg v z z 0 0 sc 6221 s-buf out-tok)))
            (if (not (fx= rc 5))
              (progn
                (print-err (cat "[FAIL] greedy missed non-finite v="
@@ -633,9 +631,9 @@
 (def- check-greedy-winner ((v i64) (pos i64) (lg int) (sc int) (params int) (out int) (err int)) -> bool (!io !ffi)
   (if (fx>= pos v) t
     (let* ((z (ffi-null-ptr))
-           (once (progn (fill-f32 lg 0 v -1.0) (ffi-write-f32 lg (fx* pos 4) 2.0) (c-sample-core lg v z z 0 0 sc 6221 params out err)))
+           (once (progn (fill-f32 lg 0 v -1.0) (ffi-write-f32 lg (fx* pos 4) 2.0) (c-sample-core lg v z z 0 0 sc 6221 params out)))
            (at1 (ffi-read-i32 out 0))
-           (tied (progn (fill-f32 lg pos v 2.0) (c-sample-core lg v z z 0 0 sc 6221 params out err))))
+           (tied (progn (fill-f32 lg pos v 2.0) (c-sample-core lg v z z 0 0 sc 6221 params out))))
       (if (and (= once 0) (= at1 pos) (= tied 0) (= (ffi-read-i32 out 0) pos))
         (check-greedy-winner v (fx+ pos 1) lg sc params out err)
         (progn (print-err (cat "[FAIL] greedy winner v=" (str v) " pos=" (str pos) " got tok=" (str at1))) nil)))))
@@ -643,10 +641,10 @@
 ;; Finite logits whose sum overflows are still sampled: every sign of the largest magnitude, and a cancelling pair.
 (def- check-greedy-overflow ((v i64) (lg int) (sc int) (params int) (out int) (err int)) -> bool (!io !ffi)
   (let* ((z (ffi-null-ptr)) (big (f32-bits->f64 2139095039))
-         (hi (progn (fill-f32 lg 0 v big) (c-sample-core lg v z z 0 0 sc 6221 params out err)))
+         (hi (progn (fill-f32 lg 0 v big) (c-sample-core lg v z z 0 0 sc 6221 params out)))
          (hi-tok (ffi-read-i32 out 0))
          (lo (progn (fill-f32 lg 0 v (f64- 0.0 big)) (ffi-write-f32 lg (fx* (fx- v 1) 4) big)
-                    (c-sample-core lg v z z 0 0 sc 6221 params out err))))
+                    (c-sample-core lg v z z 0 0 sc 6221 params out))))
     (or (and (= hi 0) (= hi-tok 0) (= lo 0) (= (ffi-read-i32 out 0) (fx- v 1)))
         (progn (print-err (cat "[FAIL] greedy finite overflow v=" (str v))) nil))))
 
@@ -656,12 +654,12 @@
     (ffi-write-f32 lg 1020 8.0)
     (ffi-write-f32 lg 1024 8.0)
     (ffi-write-f32 lg 2048 8.0)
-    (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out err) 0) (= (ffi-read-i32 out 0) 255)
+    (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out) 0) (= (ffi-read-i32 out 0) 255)
          (progn (ffi-write-f32 lg 2044 9.0)
-           (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out err) 0) (= (ffi-read-i32 out 0) 511)))
+           (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out) 0) (= (ffi-read-i32 out 0) 511)))
          (progn (ffi-write-f32 lg 2048 10.0)
-           (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out err) 0) (= (ffi-read-i32 out 0) 512)))
-         (= (c-sample-core lg 134217729 z z 0 0 sc 1627389970 params out err) 1))))
+           (and (= (c-sample-core lg 513 z z 0 0 sc 6221 params out) 0) (= (ffi-read-i32 out 0) 512)))
+         (= (c-sample-core lg 134217729 z z 0 0 sc 1627389970 params out) 1))))
 
 ;; Verify zero-write greedy sampling with exact v*4 byte logits, including two full blocks and a tail.
 (def- check-greedy-vs ((vs (list i64)) (sc int) (s-buf int) (out-tok int) (err-buf int)) -> bool (!io !ffi)
@@ -676,7 +674,7 @@
                       (_ (fill-tie-logits lg 0 v))
                       (_ (ffi-memset sc 165 6221))
                       (_ (ffi-write-i32 out-tok 0 -1))
-                      (rc (c-sample-core lg v z z 0 0 sc 6221 s-buf out-tok err-buf))
+                      (rc (c-sample-core lg v z z 0 0 sc 6221 s-buf out-tok))
                       (tok (ffi-read-i32 out-tok 0)))
                  (cond
                    ((or (not (fx= rc 0)) (not (fx= tok 0)))
@@ -739,7 +737,7 @@
            (_ (ffi-write-i32 params off (nth 2 r)))
            (_ (if (fx= off 8) 0 (ffi-write-i32 params (fx+ off 4) (nth 1 r))))
            (_ (ffi-write-i32 out 0 -1))
-           (rc (c-sample-core lg 2 z z 0 0 sc 25 params out err)))
+           (rc (c-sample-core lg 2 z z 0 0 sc 25 params out)))
       (if (and (= rc (nth 3 r)) (= (ffi-read-i32 out 0) (if (= rc 0) 1 -1)))
         (check-greedy-bounds (cdr rows) top1 lg sc params out err)
         (progn (print-err (cat "[FAIL] greedy bound at offset " (str off) " bits " (hex32 (nth 1 r)) (hex32 (nth 2 r))
@@ -755,22 +753,41 @@
       (xfree lg)
       ok)))
 
-;; Each core status selects its own code and text, and a null ampk_err only loses the report.
+;; Sample from a hand-made READY model with the sampler's roles. LP64 offsets of ampk_model: state 0, pi.meta 672, the roles
+;; LOGITS_OUT 2208, SAMPLER_SCRATCH 2264 and LOGIT_MASK 2280, the scratch size 2376 and step_op_count 2444. META holds the
+;; model kind at 0 and the vocabulary at 64.
+(def- sample-model ((lg int) (v i64) (mask int) (sc int) (sc-sz i64) (params int) (out int) (err int)) -> i64 (!ffi)
+  (let ((m (xalloc 3792)) (meta (xalloc 512)))
+    (if (or (= m 0) (= meta 0)) -1
+      (progn
+        (ffi-write-i32 meta 0 1) (ffi-write-i32 meta 64 v)
+        (ffi-write-i32 m 0 1) (ffi-write-i32 m 8 8) (ffi-write-i32 m 2444 1)
+        (put-ptrs m (list (cons 672 meta) (cons 2208 lg) (cons 2264 sc) (cons 2280 mask)))
+        (ffi-write-i64 m 2376 sc-sz)
+        (let ((rc (c-sample m params out err)))
+          (xfree meta)
+          (xfree m)
+          rc)))))
+
+;; Each sampler status selects its own code and text, and a null ampk_err only loses the report.
 (def- check-sample-errors ((sc int) (params int) (out int) (err int)) -> bool (!io !ffi)
   (let ((z (ffi-null-ptr)) (lg (xalloc 4)) (mask (xalloc 1)))
     (ffi-write-i32 out 0 -1)
-    (let ((ok (and (failed-as (c-sample-core lg 0 z z 0 0 sc 13 params out err) 1 "invalid sampling arguments" out err)
-                   (failed-as (c-sample-core lg 1 z z 0 0 z 13 params out err) 1 "invalid sampling arguments" out err)
-                   (failed-as (c-sample-core lg 1 z z 0 0 sc 12 params out err) 1 "sampler scratch too small" out err)
-                   (failed-as (c-sample-abi lg 1 z 0 z 0 sc 13 params 47 0 out err (ffi-ptr-add err 16)) 1
-                              "invalid sampling arguments" out err)
-                   (failed-as (c-sample-core lg -1 z z 0 0 sc 13 params out err) 1 "invalid sampling arguments" out err)
-                   (failed-as (c-sample-core lg 1 z z 0 0 sc -1 params out err) 1 "sampler scratch too small" out err)
-                   (= (c-sample-core lg 1 z z 0 0 sc 13 params z err) 1)
-                   (failed-as (c-sample-core lg 1 mask z 0 0 sc 13 params out err) 9 "all tokens masked" out err)
+    (let ((ok (and (failed-as (sample-model lg 0 z sc 13 params out err) 1 "invalid sampling arguments" out err)
+                   (failed-as (sample-model lg 1 z z 13 params out err) 1 "invalid sampling arguments" out err)
+                   (failed-as (sample-model z 1 z sc 13 params out err) 1 "invalid sampling arguments" out err)
+                   (failed-as (sample-model lg 1 z sc 12 params out err) 1 "sampler scratch too small" out err)
+                   (failed-as (sample-model lg 1 z sc -1 params out err) 1 "sampler scratch too small" out err)
+                   (= (c-sample-e10 lg 1 z 0 z 0 sc 13 params 47 0) -1)
+                   (= (c-sample-e10 lg -1 z 0 z 0 sc 13 params 48 0) -1)
+                   (= (sample-model lg 1 z sc 13 params z err) 1)
+                   (failed-as (sample-model lg 1 mask sc 13 params out err) 9 "all tokens masked" out err)
                    (progn (ffi-write-i32 lg 0 2139095040)
-                     (failed-as (c-sample-core lg 1 z z 0 0 sc 13 params out err) 5 "non-finite logit in sampler" out err))
-                   (= (c-sample-abi lg 1 z 0 z 0 sc 13 params 48 0 out z z) 5))))
+                     (failed-as (sample-model lg 1 z sc 13 params out err) 5 "non-finite logit in sampler" out err))
+                   (= (sample-model lg 1 z sc 13 params out z) 5)
+                   (= (ffi-read-i32 out 0) -1)
+                   (progn (ffi-write-i32 lg 0 0) (= (sample-model lg 1 z sc 13 params out err) 0))
+                   (= (ffi-read-i32 out 0) 0))))
       (xfree mask)
       (xfree lg)
       (if ok t (progn (print-err "[FAIL] sampler C ABI errors") nil)))))
@@ -789,12 +806,11 @@
         (let* ((sc (xalloc 6221))
                (s-buf (xalloc 48))
                (out-tok (xalloc 4))
-               (err-buf (xalloc (fx+ 16 (len (sample-texts)))))
+               (err-buf (xalloc 16))
                (ok
                  (if (or (= sc 0) (= s-buf 0) (= out-tok 0) (= err-buf 0))
                    nil
-                   (let* ((_ (ffi-write-bytes (ffi-ptr-add err-buf 16) (len (sample-texts)) (sample-texts)))
-                          (ok0 (and (check-sample-fail-closed s-buf out-tok err-buf)
+                   (let* ((ok0 (and (check-sample-fail-closed s-buf out-tok err-buf)
                                     (check-sample-errors sc s-buf out-tok err-buf)
                                     (check-greedy-params sc s-buf out-tok err-buf)))
                           (ok1 (if ok0 (run-sample-cases 0 (cdr cnt) raw (cdr t1) n s-buf out-tok err-buf) nil))
@@ -1057,8 +1073,8 @@
   (or (fx>= i n) (and (fx= (ffi-read-u32 p (fx* i 4)) u) (all-words p (fx+ i 1) n u))))
 
 ;; Cross attention without an encoder cache is AMPK_ERR_BACKEND, as one record and in a STEP program, and writes
-;; nothing. The text cache is there, and reading that instead would succeed. This holds in the runtime suite, whose
-;; ampk_run.c has no speech unit, and in the sanitizer build, whose ampk_run.c does.
+;; nothing. The text cache is there, and reading that instead would succeed. The runtime core has the
+;; speech encoder in the runtime suite and in the sanitizer build.
 (def- no-encoder-ok ((t TextModel) (fmt i64)) -> bool (!ffi)
   (let ((out (ffi-ptr-add (TextModel-r2 t) 8192)))
     (put-words (TextModel-meta t) (list (cons 52 6) (cons 56 2) (cons 60 64) (cons 76 fmt) (cons 88 5)))

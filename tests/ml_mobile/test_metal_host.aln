@@ -282,8 +282,7 @@
 
 ;; Runtime C sources linked with rt_metal_host.
 (def- runtime-c-units () -> (list str)
-  (list "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_run.c"))
+  (list "ext/ml_mobile/ampk_cpu.c"))
 
 ;; Compile a list of C source files into per-tier .o files linked into rt_metal_host.
 (def- compile-c-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str)))
@@ -336,12 +335,11 @@
     ((equal (s/trim (car lines)) needle) t)
     (t (has-exact-line-loop (cdr lines) needle))))
 
-;; Check exact tokens in the public C header, in ampk_run.c and in the Alien host ABI definitions.
+;; Check exact tokens in the public C header, in the Metal boundary of the runtime core and in the Alien host ABI definitions.
 (def- check-metal-header-constants () -> i64 (!io !fs-ro)
-  (let* ((h-mtl (read-file "ext/ml_mobile/ampk_run.c"))
+  (let* ((boundary (cat (read-file "ext/ml_mobile/runtime/ampk_run_metal_s.als") "\n" (read-file "ext/ml_mobile/runtime/ampk_run_metal_emu_s.als")))
          (h-pub (read-file "ext/ml_mobile/ampk.h"))
          (aln-abi (read-file (input-of "rt-metal-abi")))
-         (c-hdr (cat h-pub "\n" h-mtl))
          (c-consts
            (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_FORMAT" 2)
                  (cons "AMPK_ERR_MEMORY" 3) (cons "AMPK_ERR_UNSUPPORTED" 4) (cons "AMPK_ERR_BACKEND" 8)
@@ -349,9 +347,7 @@
                  (cons "AMPK_BACKEND_AUTO" 0) (cons "AMPK_BACKEND_CPU" 1)
                  (cons "AMPK_BACKEND_METAL_PREFERRED" 2) (cons "AMPK_BACKEND_METAL_REQUIRED" 3)
                  (cons "AMPK_METAL_POLICY_ANY" 0) (cons "AMPK_METAL_POLICY_STRICT_ONLY" 1)
-                 (cons "AMPK_MTL_PROF_NONE" 0) (cons "AMPK_MTL_PROF_STRICT" 1) (cons "AMPK_MTL_PROF_FTZ_V1" 2)
-                 (cons "AMPK_MTL_OK" 0) (cons "AMPK_MTL_REJ_FOOTPRINT" 27)
-                 (cons "AMPK_MTL_CMD_ERR_STEP" 1) (cons "AMPK_MTL_CMD_ERR_SAMPLE" 2)))
+                 (cons "AMPK_MTL_PROF_NONE" 0) (cons "AMPK_MTL_PROF_STRICT" 1) (cons "AMPK_MTL_PROF_FTZ_V1" 2)))
          (aln-consts
            (list (cons "k-ok" 0) (cons "k-err-arg" 1) (cons "k-err-format" 2) (cons "k-err-memory" 3)
                  (cons "k-err-unsup" 4) (cons "k-err-backend" 8) (cons "k-w-copy" 0) (cons "k-w-map" 1)
@@ -368,13 +364,15 @@
                  (cons "k-rej-env-p" 11) (cons "k-rej-max-buf" 21) (cons "k-rej-probe" 26)
                  (cons "k-rej-footprint" 27) (cons "k-rej-policy" 28) (cons "k-rej-bad-profile" 29)
                  (cons "k-rej-dev-bind" 30)))
-         (r-c (tc/check-header-constants "metal host C-headers" c-hdr c-consts nil))
+         (r-c (tc/check-header-constants "metal host C-headers" h-pub c-consts nil))
          (r-a (check-aln-consts aln-abi aln-consts))
-         (ok-str (and (has-exact-line-p h-mtl "#define AMPK_METAL_MSL_XXH64 0xfe531c1c59f8b074ULL")
-                      (has-exact-line-p h-mtl "#define AMPK_MTL_COMPILE_TAG \"safe-precise-nocontract\"")
+         (ok-str (and (has-exact-line-p boundary "(def- msl-xxh64 () -> i64 (return 0xfe531c1c59f8b074))")
+                      (has-exact-line-p boundary "(const-cstr compile-tag \"safe-precise-nocontract\")")
+                      (s/contains boundary "(if (= (call-leaf begin m 1) 0) 8 (exec-step m pos n last))")
+                      (s/contains boundary "(if (= out 0) 0 (call-leaf begin m 2))")
                       (s/contains aln-abi "(fc/xalloc-cstr \"safe-precise-nocontract\")"))))
     (if (and (fx= r-c 0) (fx= r-a 0) ok-str)
-      (progn (print "[PASS] metal host constants: all 22 C-header constants, MSL XXH64 and compile tag match rt_metal_host_abi.aln") 0)
+      (progn (print "[PASS] metal host constants: all 17 C-header constants, MSL XXH64, compile tag and command errors match rt_metal_host_abi.aln") 0)
       (progn (print-err "[FAIL] metal host constants: header/Alien constant drift detected") 1))))
 
 ;; Run Valgrind Memcheck on the unified pure-Alien rt_metal_host binary (all suites incl. white-box).
@@ -397,6 +395,12 @@
              0)
            (progn (print-err (cat "[FAIL] metal host valgrind: " (at ra 2))) 1)))))))
 
+;; A harness links the Metal host, whose entry points replace those of ampk_run_no_metal.o.
+(def- without-no-metal ((objs (list str))) -> (list str)
+  (cond ((null objs) nil)
+        ((s/ends-with (car objs) "/ampk_run_no_metal.o") (cdr objs))
+        (t (cons (car objs) (without-no-metal (cdr objs))))))
+
 ;; Compile the runtime with one compiler and list the objects of a harness link, or return nil and the diagnostics.
 (def- runtime-objs ((cc str) (opt str) (extra (list str)) (dir str) (tag str) (shared-dir str))
   -> (pair bool (list str)) (!io !fs !fs-ro !exec)
@@ -414,7 +418,8 @@
                            "-framework" "Foundation" "-framework" "Metal") nil))
          (ro (if (fx= (at c3 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c3 2))))))
     (if (car ro)
-      (cons t (append (cdr ro) (shader/with-cpu-objects tgt "" dir (tc/open-native-objs shared-dir) (cat shared-dir "/math_e10_native.o")
+      (cons t (append (cdr ro) (shader/with-cpu-objects tgt "" dir (without-no-metal (tc/open-native-objs shared-dir))
+                                                        (cat shared-dir "/math_e10_native.o")
                                                         (cat shared-dir "/ampk_scalar_s.o"))
                       (list mtl-native i8-o) mac-objs))
       ro)))
@@ -575,7 +580,7 @@
           (if (and (fx= (at ra 0) 0) (s/contains (at ra 1) "[PASS]") (not (s/contains (at ra 1) "[FAIL]")))
             (progn
               (print (cat "[PASS] " (cat label (cat ": " (s/trim (at ra 1))))))
-              (if mutants (mg/c-mutants cc dir (input-of "metal-native") base (cons rt-obj shared) (list pq pf16 pf32 pvad)) 0))
+              (if mutants (mg/c-mutants cc dir (input-of "metal-native") (cons rt-obj shared) (list pq pf16 pf32 pvad)) 0))
             (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat (at ra 1) (at ra 2)))))) 1)))))))
 
 ;; Link the shipped metal_{meta,e3}_native.o with -nostdlib and no undefined symbols: zero libc references.
@@ -605,13 +610,31 @@
     ((or (s/starts-with (car args) "-") (not (null scratch))) (vec nil tier scratch))
     (t (parse-args (cdr args) tier (car args)))))
 
-;; Require a single matching declaration per leaf in the generated header and in its C caller.
-(def- check-protos ((lines (list str)) (c str) (n i64)) -> bool
+;; The parameters of a C prototype, then its result: p for a pointer and i for an integer.
+(def- proto-shape ((params (list str))) -> str
+  (if (null params) "i" (cat (if (s/contains (car params) "*") "p" "i") (proto-shape (cdr params)))))
+
+;; The same for the words of an extern-c form, whose addresses and sizes have type word.
+(def- extern-shape ((words (list str))) -> str
+  (cond ((null words) "") ((s/starts-with (car words) "word)") (cat "p" (extern-shape (cdr words))))
+        ((s/starts-with (car words) "i64") (cat "i" (extern-shape (cdr words)))) (t (extern-shape (cdr words)))))
+
+;; Whether an extern-c line of the runtime core declares name as the prototype proto does.
+(def- extern-ok ((lines (list str)) (name str) (proto str)) -> bool
+  (cond ((null lines) nil)
+        ((and (s/starts-with (car lines) "(extern-c ") (s/ends-with (car lines) (cat " \"" name "\")")))
+         (equal (extern-shape (s/split-ws (car lines))) (proto-shape (s/split-char proto ","))))
+        (t (extern-ok (cdr lines) name proto))))
+
+;; Require a single matching declaration per leaf in the generated header and in its caller, C or the runtime core.
+(def- check-protos ((lines (list str)) (c str) (core (list str)) (n i64)) -> bool
   (cond ((null lines) (fx= n 3))
         ((not (or (s/starts-with (car lines) "int64_t ampk_open_layout(")
                   (s/starts-with (car lines) "int64_t ampk_open_programs(")
-                  (s/starts-with (car lines) "int64_t ampk_open_reads("))) (check-protos (cdr lines) c n))
-        (t (and (s/contains c (cat "AMPK_INTERNAL " (car lines))) (check-protos (cdr lines) c (fx+ n 1))))))
+                  (s/starts-with (car lines) "int64_t ampk_open_reads("))) (check-protos (cdr lines) c core n))
+        (t (and (if (s/starts-with (car lines) "int64_t ampk_open_reads(") (s/contains c (cat "AMPK_INTERNAL " (car lines)))
+                  (extern-ok core (sub (car lines) 8 (string-find (car lines) "(" 0)) (car lines)))
+                (check-protos (cdr lines) c core (fx+ n 1))))))
 
 ;; The Wasm module includes both portable leaves and the read planner. Join wrapped C prototypes only.
 (def- check-layout-abi ((dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -619,9 +642,9 @@
          (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" "x86-64-none"
                                "--file" "ext/ml_mobile/ampk_open_wasm_s.als"
                                "--emit-header" h "--out-obj" (cat dir "/layout_abi.o")) ""))
-         (src (cat (read-file "ext/ml_mobile/ampk_run.c") "\n" (read-file "ext/ml_mobile/ampk_wasm.c")))
-         (c (s/replace-all src ",\n    " ", ")))
-    (if (and (fx= (at r 0) 0) (check-protos (s/split-lines (read-file h)) c 0)) 0
+         (core (s/split-lines (read-file "ext/ml_mobile/runtime/ampk_run_api_s.als")))
+         (c (s/replace-all (read-file "ext/ml_mobile/ampk_wasm.c") ",\n    " ", ")))
+    (if (and (fx= (at r 0) 0) (check-protos (s/split-lines (read-file h)) c core 0)) 0
       (progn (print-err (cat "[FAIL] metal host: open leaf ABI drift " (at r 2))) 1))))
 
 ;; The shared parser permits repeated overrides; this suite deliberately accepts only one.

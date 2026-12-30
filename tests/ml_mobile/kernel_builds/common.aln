@@ -13,7 +13,6 @@
     (list (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
           (cons "ext/ml_mobile/ampk_tier_wasm.c" "")
           (cons "ext/ml_mobile/ampk_cpu.c" "")
-          (cons "ext/ml_mobile/ampk_run.c" "")
           (cons "ext/ml_mobile/ampk_wasm.c" "")))
 
   ;; The units of a wasm32 module. A relaxed one adds the second object of the wasm source, with -mrelaxed-simd.
@@ -101,17 +100,17 @@
 
   ;; The cold units must be exactly the Makefile's cold units, disjoint from hot MLM_UNITS, built by
   ;; the audited cold rule, and the I8MM unit must use MLM_ISA_I8MM (Section 7.1). The scalar object must keep the
-  ;; 768-byte stack limit that the I8MM tier counts for a DotProd leaf it calls.
+  ;; 768-byte stack limit that the I8MM tier counts for a DotProd leaf it calls, and the runtime core the one that its
+  ;; workers report to the pool.
   (def- check-cold-units () -> i64 (!io !fs-ro)
     (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
           (hot (mk-flags "" "MLM_UNITS"))
           (mk (read-file "Makefile"))
-          (want (list "ampk_cpu" "ampk_run" "ampk_wasm"))
+          (want (list "ampk_cpu" "ampk_wasm"))
           (rule
               (cat "COLD_F=\"$(MLM_COLD_FLAGS)\"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o"
                    " /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do"
-                   " $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -DAMPK_SPEECH_STRONG=1"
-                   " -DAMPK_VISION_STRONG=1 -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c"))
+                   " $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c"))
           (wt-rule (cat "\tfor src in $(MLM_WT_SRCS); do \\\n"
                          "\t\tu=$${src##*/ampk_}; u=$${u%_s.als}; \\\n"
                          "\t\tbuild/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \\\n"
@@ -141,6 +140,8 @@
         ((not (s/contains mk fenv-call-rule)) (print-err "[FAIL] unit lists: Makefile lacks audited ampk_fenv_call_s rule") 1)
         ((not (s/contains (read-file "ext/ml_mobile/build_scalar.aln") "\"--max-stack-bytes\" \"768\""))
          (print-err "[FAIL] unit lists: build_scalar.aln does not limit its call chains to 768 stack bytes") 1)
+        ((not (s/contains (read-file "ext/ml_mobile/runtime/build_run.aln") "\"--max-stack-bytes\" \"11264\""))
+         (print-err "[FAIL] unit lists: build_run.aln does not limit its call chains to 11264 stack bytes") 1)
         ((lists-overlap-p hot cold) (print-err "[FAIL] unit lists: MLM_UNITS and MLM_COLD_UNITS overlap") 1)
         (t 0))))
 

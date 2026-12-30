@@ -2,7 +2,7 @@
 ;;; emulated command leaves of the AMPK Metal backend (Section 8.4, Steps 4, 9 and 10).
 ;;; ext/ml/kernels/build_fs_leaf_obj.aln compiles this one file with --strict-unpriv --verify-ir --visibility hidden
 ;;; into metal_meta_native.o: 0 OOB traps, 0 relocs, 0 UND, 0 data/rodata/bss and 0 FP/SIMD across 7 targets.
-;;; ampk_run.c holds the locks, the test hooks and the host probe, and calls these leaves with snapshots.
+;;; runtime/ampk_run_metal_s.als has the test hooks and the host probe, and calls these leaves with snapshots.
 ;;; tests/ml_mobile/mlm_abi_pins.aln pins every layout that is read here by word index, for Linux and, cross-compiled, for
 ;;; iOS and macOS. A (pointer, byte length) pair is one C slice argument; optional demand and limit outputs may be null with length 0.
 ;;; Leaves reject null pointers instead of trapping, and loops repeat the test so that no null trap is emitted.
@@ -380,77 +380,7 @@
           (ptr-put-u64! m 457 0)
           (if (not (ptr-null? active)) (ptr-put-u32! active 0 0))
           (ptr-put-u64! m 459 0)))
-      (return 0))
-
-    ;; The test hooks over the state C keeps under its hook mutex: the 192-byte environment, the buffer limit,
-    ;; the command-error mask and its one-shot flag, and the create and footprint callbacks with their contexts.
-    ;; Operations 0 to 4 set them, 5 to 8 read or consume them, 9 copies callback a into out, 10 writes the
-    ;; live device mock through a and b, 11 snapshots the environment into out and says whether the host
-    ;; needs probing, 12 finishes a snapshot with that identity and the built-in table c, and 13 and 14 fill the
-    ;; initialization record before and after creation.
-    (def ampk_mtl_hook ((s (ptr u64 mut)) (op i64) (a i64) (b i64) (c i64) (out (ptr u64 mut))) -> i64
-      (if (ptr-null? s) (return 0))
-      (cond
-        ((= op 0)
-         (let ((i i64 0))
-           (let-mv ((e (ptr u64)) (unused i64)) (call-leaf mtl-word-ptr a)
-             (while (< i 24)
-               (if (ptr-null? s) (break))
-               (ptr-put-u64! s i (if (and (not (ptr-null? e)) (!= (bit-and (ptr-load-u64 e 0) 4294967295) 0)) (ptr-load-u64 e i) 0))
-               (set! i (+ i 1))))))
-        ((and (>= op 1) (<= op 4))
-         (let ((at i64 (bit-and (if (>= op 3) (+ 20 (* 2 op)) (+ op 23)) 31)))
-           (ptr-put-u64! s at (if (= op 2) (bit-or (bit-and a 4294967295) (shl b 32)) a))
-           (if (>= op 3) (ptr-put-u64! s (+ at 1) b))))
-        ((= op 5) (return (ptr-load-u64 s 24)))
-        ((= op 6) (return (if (= (ptr-load-u64 s 28) 0) 0 1)))
-        ((= op 7) (return (if (= (bit-and (ptr-load-u64 s 0) 4294967295) 0) 0 (bit-and (ptr-load-u64 s 4) 4294967295))))
-        ((= op 8)
-         (let* ((cmd i64 (ptr-load-u64 s 25)) (hit i64 (if (= (bit-and cmd a) 0) 0 1)))
-           (if (and (!= hit 0) (!= (shr cmd 32) 0)) (ptr-put-u64! s 25 (bit-and cmd (bit-xor -1 a))))
-           (return hit)))
-        ((= op 9) (if (or (ptr-null? out) (and (!= a 26) (!= a 28))) (return 0)) (ptr-put-u64! out 0 (ptr-load-u64 s (bit-and a 31))) (ptr-put-u64! out 1 (ptr-load-u64 s (+ (bit-and a 31) 1))))
-        ((= op 10)
-         (if (or (= (bit-and (ptr-load-u64 s 0) 4294967295) 0) (= (shr (ptr-load-u64 s 4) 32) 0)) (return 0))
-         (let-mv ((fam (ptr u32 mut)) (unused i64)) (call-leaf mtl-mut-u32-ptr a)
-           (if (not (ptr-null? fam)) (ptr-put-u32! fam 0 (bit-and (ptr-load-u64 s 5) 4294967295))))
-         (let-mv ((name (ptr u64 mut)) (unused-n i64)) (call-leaf mtl-mut-word-ptr b)
-           (if (not (ptr-null? name)) (ptr-put-u64! name 0 (ptr-load-u64 s 6))))
-         (return 1))
-        ((= op 11)
-         (if (ptr-null? out) (return 0))
-         (let ((i i64 0))
-           (while (< i 24)
-             (if (or (ptr-null? s) (ptr-null? out)) (break))
-             (ptr-put-u64! out i (ptr-load-u64 s i))
-             (set! i (+ i 1))))
-         (return (if (and (= (shr (ptr-load-u64 out 3) 32) 0) (= (ptr-load-u64 out 1) 0) (= (ptr-load-u64 out 2) 0)) 1 0)))
-        ((= op 13)
-         (if (ptr-null? out) (return 0))
-         ;; mtl_init_io: the footprint and hash hooks at word 8 and 9, then the buffer limit and device mock.
-         (ptr-put-u64! out 8 (shl (if (= (ptr-load-u64 s 28) 0) 0 1) 32))
-         (ptr-put-u64! out 9 (if (= (bit-and (ptr-load-u64 s 0) 4294967295) 0) 0 (bit-and (ptr-load-u64 s 4) 4294967295))))
-        ((= op 14)
-         (if (ptr-null? out) (return 0))
-         (ptr-put-u64! out 5 (ptr-load-u64 s 24))
-         (if (and (!= (bit-and (ptr-load-u64 s 0) 4294967295) 0) (!= (shr (ptr-load-u64 s 4) 32) 0))
-           (progn (ptr-put-u64! out 6 (ptr-load-u64 s 6))
-                  (ptr-put-u64! out 7 (bit-or (bit-and (ptr-load-u64 s 5) 4294967295) 4294967296)))))
-        (t
-         (if (ptr-null? out) (return 0))
-         (if (!= a 0) (progn (ptr-put-u64! out 1 a) (ptr-put-u64! out 2 b)))
-         (if (= (ptr-load-u64 out 22) 0) (progn (ptr-put-u64! out 22 c) (ptr-put-u64! out 23 0)))))
-      (return 0))
-
-    ;; Report a reason through out, and say whether the model is eligible.
-    (def- mtl-report ((out (ptr u32 mut)) (reason i64)) -> i64
-      (if (not (ptr-null? out)) (ptr-put-u32! out 0 (bit-and reason 4294967295)))
-      (return (if (= reason 0) 1 0)))
-    (def ampk_metal_plan_eligible ((m (ptr u64)) (env (ptr u64)) (dem (ptr u64 mut)) (out (ptr u32 mut))) -> i64
-      (return (call-leaf mtl-report out (call-leaf ampk_mtl_plan_reason m env dem))))
-    (def ampk_mtl_prefix_report ((pi (ptr u64)) (w i64) (ios i64) (cpu (ptr u64)) (o (ptr u64)) (qe (ptr u64 mut))
-                                 (b (ptr u64 mut)) (hash i64) (tag (ptr u8)) (env (ptr u64)) (out (ptr u32 mut))) -> i64
-      (return (call-leaf mtl-report out (call-leaf ampk_mtl_prefix_eligible pi w ios cpu o qe b hash tag env))))))
+      (return 0))))
 
 ;; Command dispatch and the checked parts of the initialization that emulate the Metal backend on non-Apple hosts.
 (def- xa-mlm-metal-emulated-src ()
@@ -493,7 +423,7 @@
       (return 0))
 
     ;; Check the row, plan and compile identity before any object exists.
-    ;; The init checks and steps return 0, or the AMPK_MTL_REJ reason in bits 8.. with the ampk_run.c message number below it.
+    ;; The init checks and steps return 0, or the AMPK_MTL_REJ reason in bits 8.. with a message number below it, which counts from 86.
     (def ampk_mtl_init_check ((m (ptr u64)) (qe (ptr u64)) (hash i64) (tag (ptr u8)) (skip-hash i64)) -> i64
       (if (or (= (call-leaf ampk_metal_qual_entry_valid qe) 0) (ptr-null? qe)) (return 7425))
       (let-mv ((env (ptr u64)) (unused i64)) (call-leaf mtl-word-ptr (+ (ptr-addr qe) 72))
@@ -524,8 +454,8 @@
             (if (= rc 21) (return 5384))
             (return (if (= rc 0) 0 5383))))))
 
-    ;; Advance the init of m on the row qe. Returns -1 to have C measure the footprint, -2 to have it create the object,
-    ;; and otherwise the result, with the model's stats and context set. io is mtl_init_io of ampk_run.c: the step, the
+    ;; Advance the init of m on the row qe. Returns -1 to have the caller measure the footprint, -2 to have it create the object,
+    ;; and otherwise the result, with the model's stats and context set. io is RunMetalInit of the caller: the step, the
     ;; measured bytes, those before the object existed, the two limits, the buffer limit hook, the device name, then the
     ;; int words family, mock, ok (the last measurement succeeded), fp (there is a footprint hook) and skip.
     (def ampk_mtl_init_next ((m (ptr u64 mut)) (qe (ptr u64)) (io (ptr u64 mut)) (hash i64) (tag (ptr u8))) -> i64
@@ -551,10 +481,7 @@
         (if (= rc 0) (ptr-put-u64! m 457 1))
         (let-mv ((stats (ptr u64 mut)) (unused i64)) (call-leaf mtl-mut-word-ptr (+ (ptr-addr m) 3672))
           (call-leaf ampk_metal_fill_stats stats (if (= rc 0) 1 0) (shr rc 8) (if (>= step 2) 1 0) 0 qe))
-        (return rc)))
-
-    ;; The emulated backend has no object to release.
-    (def ampk_metal_close ((m (ptr u64 mut))) -> i64 (return (call-leaf ampk_mtl_close m)))))
+        (return rc)))))
 
 ;; metal_meta_native.o of an Apple image: ampk_metal_host_s.als brings the real commands.
 (def xa-mlm-metal-apple-src ()

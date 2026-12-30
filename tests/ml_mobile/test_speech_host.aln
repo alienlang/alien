@@ -15,8 +15,7 @@
 
   ;; Hosted runtime C sources including Wave 5 speech + Whisper units.
   (def- hosted-c-srcs () -> (list str)
-    (list "ext/ml_mobile/ampk_cpu.c"
-          "ext/ml_mobile/ampk_run.c"))
+    (list "ext/ml_mobile/ampk_cpu.c"))
 
   ;; Skip horizontal spaces/tabs in s starting at i.
   (def- skip-hws ((txt str) (i i64)) -> i64
@@ -237,7 +236,7 @@
                             (rt-obj str) (dir str) (tag str) (jobs i64))
     -> (pair bool str) (!io !fs-ro !fs !exec !actors !try)
     (let* ((aux (aux-objs cc opt extra dir (sh/dirname rt-obj) tag))
-           (flags (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra (list "-DAMPK_SPEECH_STRONG=1")))))
+           (flags (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
            (srcs (hosted-c-srcs)))
       (if (null aux) (cons nil "")
         (let* ((workers (hosted-compile-workers srcs cc flags dir tag 0))
@@ -630,11 +629,10 @@
                (cm (sh/exec-cmd cmd ""))
                (aux (swap-object (aux-objs cl "-O0" nil dir dir (cat "p_" tag)) (cat dir "/" obj) mobj))
                (base (append (tc/base-flags) (cons "-O0" (tc/host-isa nil))))
-               (defs (list "-DAMPK_SPEECH_STRONG=1"))
                (lflags (append (tc/host-link-libs) (list "-lm")))
                (srcs (hosted-c-srcs))
                (cb (if (or (null aux) (not (fx= (at cm 0) 0))) (vec 1 "" (cat "aux " (at cm 2)))
-                     (sh/exec-cmd (cons cl (append base (append defs (cons rt-obj (append srcs (append aux (append lflags (list "-o" pbin)))))))) ""))))
+                     (sh/exec-cmd (cons cl (append base (list rt-obj) srcs aux lflags (list "-o" pbin))) ""))))
           (if (not (fx= (at cb 0) 0))
             (progn (print-err (cat "[FAIL] speech 0xA5 poison canary build " (cat tag (cat ": " (at cb 2))))) 1)
             (let ((rp (sh/exec-cmd (list pbin "diff-ops" (cat dir "/diff_vectors.txt")) "")))

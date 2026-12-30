@@ -11,7 +11,7 @@
           audit-gap e10-target wasm-mem-objs fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj tok-objs runtime-leaves fs-core-objs
           text-native-objs open-native-objs metal-objs build-metal-native-obj build-metal-e3-obj
-          build-metal-test-helpers build-fs-core-pair build-open-host build-open-native-pair run-defs with-run-obj)
+          build-metal-test-helpers build-fs-core-pair build-open-host build-open-native-pair run-core build-run with-run-core run-objs rebuild-run core-rest)
 
   ;; Map an Alien target triple to (fs-target fmt plat minos) for build_fs_leaf_obj.aln, or nil if unsupported.
   (def- open-leaf-spec ((tgt str)) -> (list str)
@@ -230,9 +230,11 @@
              (archive-symbols-ok (cdr lines) apple)))))
 
   ;; Return the freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
-  (def fs-member-names () -> (list str)
-    (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
-                  "metal_e3_native.o" "host_e3_native.o" "ampk_validate_plan_s.o" "ampk_run_s.o" "ampk_open_s.o"
+  (def fs-member-names () -> (list str) (!io !exec)
+    (append (no-metal-objs "" (tc/host-alien-target))
+            (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
+                  "metal_e3_native.o" "host_e3_native.o" "ampk_validate_plan_s.o"
+                  "ampk_run.o" "ampk_run_static.o" "ampk_run_hash.o" "ampk_run_s.o" "ampk_open_s.o"
                   "ampk_open_api_s.o" "ampk_open_host_s.o" "ampk_open_os_s.o"
                   "tok_native.o" "tok_api.o" "ampk_whisper_s.o" "xxh64_native.o" "pool.o" "pool_host.o")
             (e10-member-names)))
@@ -356,17 +358,52 @@
     (let ((all (append fsc (append (e10-prof-objs e10 prof) objs))))
       (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "--hash-style=gnu" "-o" out) all)) "")))
 
-  ;; The defines that make ampk_run.c the core of a profile: "full", "speech", "vision" or "text". They select its weak
-  ;; stubs, the pool adapter of full attention and the shared encoder dispatch. The audits compile the full one.
-  (def run-defs ((path str) (prof str)) -> (list str)
-    (if (not (s/contains path "ampk_run")) nil
-      (append (if (or (equal prof "full") (equal prof "speech")) (list "-DAMPK_SPEECH_STRONG=1") nil)
-              (if (or (equal prof "full") (equal prof "vision")) (list "-DAMPK_VISION_STRONG=1") nil))))
+  ;; The runtime core that build_run.aln writes to a directory for tgt, without its verified leaves ampk_run_s.o, which
+  ;; every link lists with the other leaves. A link that has the Metal host must leave out ampk_run_no_metal.o.
+  (def run-core ((dir str) (tgt str)) -> (list str)
+    (append (list (cat dir "/ampk_run.o") (cat dir "/ampk_run_static.o") (cat dir "/ampk_run_hash.o"))
+            (no-metal-objs dir tgt)))
 
-  ;; The objects with obj in place of ampk_run.c.o.
-  (def with-run-obj ((objs (list str)) (obj str)) -> (list str)
-    (cond ((null objs) nil) ((s/ends-with (car objs) "ampk_run.c.o") (cons obj (cdr objs)))
-          (t (cons (car objs) (with-run-obj (cdr objs) obj)))))
+  ;; The Metal entry points of a runtime without the Metal host, which only an Apple target has.
+  (def- no-metal-objs ((dir str) (tgt str)) -> (list str)
+    (if (s/contains tgt "-apple-") (list (sh/path-join dir "ampk_run_no_metal.o")) nil))
+
+  ;; Build the core of a profile, "full", "speech", "vision" or "text", into dir. free leaves out the pthread locks.
+  (def build-run ((prof str) (tgt str) (dir str) (free bool)) -> (vec any) !exec
+    (let* ((sp (open-leaf-spec tgt)) (elf (and (pairp sp) (equal (cadr sp) "elf64"))))
+      (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_run.aln" (if elf (car sp) tgt) prof dir)
+                           (if free (list "--freestanding") nil)
+                           (if (and (pairp sp) (not elf)) (list "--minos" (nth 3 sp)) nil)) "")))
+
+  ;; objs with core in place of the full one. A core without speech has its own ampk_exec_logit_rules, so the Whisper leaves
+  ;; go as well.
+  (def with-run-core ((objs (list str)) (core (list str))) -> (list str)
+    (append (drop-names objs (list "/ampk_run.o" "/ampk_run_static.o" "/ampk_run_hash.o" "/ampk_run_no_metal.o"
+                                   "/ampk_whisper_s.o"))
+            core))
+  (def- drop-names ((objs (list str)) (names (list str))) -> (list str)
+    (cond ((null objs) nil) ((ends-with-any (car objs) names) (drop-names (cdr objs) names))
+          (t (cons (car objs) (drop-names (cdr objs) names)))))
+  (def- ends-with-any ((x str) (names (list str))) -> bool
+    (and (pairp names) (or (s/ends-with x (car names)) (ends-with-any x (cdr names)))))
+
+  ;; The same for a cross or Wasm32 link, below dir.
+  (def run-objs ((prof str) (tgt str) (dir str)) -> (list str) !exec
+    (let* ((out (cat dir "/run-" prof "-" tgt)) (r (build-run prof tgt out t)))
+      (if (fx= (at r 0) 0) (run-core out tgt) (error (cat "runtime core " prof " " tgt ": " (at r 1) (at r 2))))))
+
+  ;; Compile an edited copy of a source that build_run.aln wrote, without its stack limit.
+  (def rebuild-run ((src str) (tgt str) (obj str)) -> (vec any) !exec
+    (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--allow-extern-c" "--allow-static-mut"
+                       "--target" tgt "--file" src "--out-obj" obj) ""))
+
+  ;; What else a native test of a few functions links with the core, which is one section and so also calls code that the
+  ;; test never runs. ELF leaves those calls unresolved. Mach-O would turn them into flat lookups that dyld resolves before
+  ;; main, so an Apple link takes the objects that define them: the Metal metadata leaves and the slab layout.
+  (def core-rest ((tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (if (s/contains tgt "apple")
+      (append (metal-objs "ext/ml_mobile/ampk_metal_meta_s.als" tgt dir) (list (layout-obj "" tgt dir)))
+      (list "-Wl,--unresolved-symbols=ignore-all")))
 
   ;; Link one stripped Wasm32 footprint .wasm with exports, C objs, and Wave E10 profile objs.
   (def fp-link-wasm ((wbase (list str)) (exps (list str)) (out str) (objs (list str))
@@ -424,8 +461,8 @@
           (cat dir "/ampk_run_s.o")))
 
   ;; Hosted integration tests link all the same native objects as the archive.
-  (def open-native-objs ((dir str)) -> (list str)
-    (append (fs-core-objs dir) (list (cat dir "/ampk_ffi_state_s.o") (cat dir "/pool.o") (cat dir "/pool_host.o"))
+  (def open-native-objs ((dir str)) -> (list str) (!io !exec)
+    (append (fs-core-objs dir) (run-core dir (tc/host-alien-target)) (list (cat dir "/ampk_ffi_state_s.o") (cat dir "/pool.o") (cat dir "/pool_host.o"))
       (open-host-objs dir)
       (e10-paths dir (append (e10-specs-for "all") (fenv-specs "x86-64-none")))))
 
@@ -437,7 +474,7 @@
   (def build-metal-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (build-open-leaf-one "ext/ml_mobile/ampk_metal_e3_s.als" "" tgt out))
 
-  ;; The two Metal objects behind ampk_run.c, for links that list their own C units and leaves.
+  ;; The two Metal objects behind the runtime core, for links that list their own C units and leaves.
   (def metal-objs ((src str) (tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
     (let* ((meta (cat dir "/metal_meta-" tgt ".o")) (e3 (cat dir "/metal_e3-" tgt ".o"))
            (r (build-metal-native-obj src tgt meta)) (r2 (if (fx= (at r 0) 0) (build-metal-e3-obj tgt e3) r)))
@@ -482,10 +519,11 @@
   ;; Compile the freestanding runtime, dispatch and FP/SIMD objects into dir for target tgt.
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((r (build-fs-core-pair src msrc tgt dir))
-           (ffi (if (fx= (at r 0) 0)
+           (run (if (fx= (at r 0) 0) (build-run "full" tgt dir nil) r))
+           (ffi (if (fx= (at run 0) 0)
                     (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
                                       tgt (cat dir "/ampk_ffi_state_s.o")) "")
-                    r))
+                    run))
            (open (if (fx= (at ffi 0) 0) (build-open-host tgt (open-host-objs dir)) ffi))
            (sp (open-leaf-spec tgt))
            (target (if (equal (nth 1 sp) "elf64") (car sp) tgt))

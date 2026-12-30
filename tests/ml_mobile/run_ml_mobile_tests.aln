@@ -42,6 +42,7 @@
            (list "abi pins a64 clang, ampk.h first:") (list "abi pins a64 clang, ampk_numerics.h first:")
            (list "abi pins ios clang, ampk.h first:") (list "abi pins ios clang, ampk_numerics.h first:")
            (list "abi pins macos clang, ampk.h first:") (list "abi pins macos clang, ampk_numerics.h first:")
+           (list "abi pins runtime core host:") (list "abi pins runtime core ios:") (list "abi pins runtime core wasm32:")
            (list "abi pins scalar leaf host:") (list "abi pins scalar leaf ios:") (list "abi pins scalar leaf wasm32:")
            (list "abi pins pool host source:") (list "abi pins pool wasm32:")
            (list "abi pins ios sdkroot:") (list "abi pins metal bridge host:")

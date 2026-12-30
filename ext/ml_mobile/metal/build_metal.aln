@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Build the Typed Alien-S process probes and Metal objects for an Apple app.
-;;; libampk.a itself stays free of Metal: without these objects its weak stubs report the backend as unsupported.
+;;; libampk.a itself stays free of Metal: without these objects its ampk_run_no_metal.o reports the backend as unsupported.
+;;; The linker leaves that member out when these objects come first.
 ;;; Usage: build_metal.aln TARGET MINOS DIR, for example aarch64-apple-ios 15.0 build/metal. It writes ampk_metal_s.o,
 ;;; scalar_linked.o, math_linked.o, ampk_metal_host_s.o and ampk_apple_s.o. Link all five ahead of libampk.a,
 ;;; with -framework Metal -framework Foundation.

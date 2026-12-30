@@ -1,0 +1,147 @@
+#!/usr/bin/env alien-run
+;;; Build the runtime core around the leaves of ampk_run_s.als:
+;;; TARGET PROFILE DIR [--freestanding] [--headers] [compiler flags], where PROFILE is text, speech, vision or full.
+;;;
+;;; It writes four objects to DIR, or five for an Apple target:
+;;;   ampk_run.o         the public functions and the encoders of the profile
+;;;   ampk_run_static.o  the error texts and, on 64-bit targets, the Metal boundary with its test hooks
+;;;   ampk_run_hash.o    hash functions that only the Metal host and tests call
+;;;   ampk_run_s.o       the verified leaves
+;;;   ampk_run_no_metal.o  the Metal entry points of an app without Metal, which only an archive may offer
+;;; The compiler verifies the IR of everything for Wasm32, and of ampk_run_s.o, ampk_run_hash.o and ampk_run_no_metal.o for each
+;;; target. The verifier of a native target rejects a frame address that leaves its function, and the other objects pass
+;;; buffers to C that way.
+;;;
+;;; A freestanding build has no pthread locks. Every native call chain in ampk_run.o fits 11264 stack bytes, which leaves 1024
+;;; of the 12288 that ampk_run_encoder_s.als reports to the pool for the 768 of the attention leaf below it. --headers writes the layouts and prototypes of each object next to it.
+
+(import sh :as sh)
+(import str :as s)
+
+(def- part ((name str)) -> str !fs-ro (read-file (cat "ext/ml_mobile/runtime/ampk_run_" name "_s.als")))
+(def- parts ((names (list str))) -> str !fs-ro
+  (if (null names) "" (cat (part (car names)) "\n" (parts (cdr names)))))
+
+;; The struct layouts at the head of ampk_run_s.als, which mirror ampk_model.
+(def- model-types () -> str !fs-ro
+  (let ((src (read-file "ext/ml_mobile/runtime/ampk_run_s.als")))
+    (sub src 0 (s/index-of src ";; Vision workspace for a square edge"))))
+
+;; Keep the lines whose marker, "; @" and a tag at the end, names one of tags, and every line without a marker.
+(def- select ((lines (list str)) (tags (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let* ((line (car lines)) (cut (s/index-of line " ; @")))
+      (select (cdr lines) tags
+        (cond ((< cut 0) (cons line acc))
+              ((member (sub line (+ cut 4) (len line)) tags) (cons (sub line 0 cut) acc))
+              (t acc))))))
+
+;; Every (address name) as the target's expression for the address of a buffer.
+(def- addresses ((chunks (list str)) (pre str) (post str)) -> str
+  (if (null chunks) ""
+    (let ((end (s/index-of (car chunks) ")")))
+      (cat pre (sub (car chunks) 0 end) post (sub (car chunks) (+ end 1) (len (car chunks))) (addresses (cdr chunks) pre post)))))
+
+;; Replace pairs of texts in order.
+(def- rewrite ((text str) (pairs (list (pair str str)))) -> str
+  (if (null pairs) text (rewrite (s/replace-all text (car (car pairs)) (cdr (car pairs))) (cdr pairs))))
+
+;; Give the shared source the C types of a target. A word is an address or a size and an int a C status. A Wasm32 result is
+;; a c-ptr, the i32 that needs no extension.
+(def- typed ((text str) (wasm bool)) -> str
+  (let ((chunks (s/split-str text "(address ")))
+    (rewrite (cat (car chunks) (if wasm (addresses (cdr chunks) "(static-addr " ")") (addresses (cdr chunks) "(run-at " " 0)")))
+      (if wasm
+        (list (cons " word-mask)" " 4294967295)") (cons "-> word" "-> c-ptr") (cons "-> int " "-> c-ptr ") (cons " word)" " u32)"))
+        (list (cons " word-mask)" " -1)") (cons "-> word" "-> i64") (cons "-> int " "-> u32 ") (cons " word)" " i64)"))))))
+
+(def- locked ((text str) (hosted bool)) -> str
+  (rewrite text
+    (if hosted
+      (list (cons "(hook-lock)" "(call-leaf lock 64)") (cons "(hook-unlock)" "(call-leaf unlock 64)")
+            (cons "(open-lock)" "(call-leaf lock 0)") (cons "(open-unlock)" "(call-leaf unlock 0)"))
+      (list (cons "(hook-lock)" "") (cons "(hook-unlock)" "") (cons "(open-lock)" "") (cons "(open-unlock)" "")))))
+
+;; The lines of the text block that opens with head, and the source around it.
+(def- block ((src str) (head str)) -> (tuple str (list str) str)
+  (let* ((at (+ (s/index-of src head) (len head))) (rest (sub src at (len src))) (end (s/index-of rest "\")")))
+    (vec (sub src 0 (- at (len head))) (s/split-lines (sub rest 0 end)) (sub rest (+ end 2) (len rest)))))
+
+;; Whether message k can come up. Only a runtime without speech reports 40, only one without vision 41, and only one with
+;; speech the ones of Whisper models.
+(def- reported-p ((k i64) (wasm bool) (apple bool) (speech bool) (vision bool)) -> bool
+  (cond ((or (= k 3) (= k 6)) wasm)
+        ((member k (list 9 12 16 17 20 21 22 23 32)) speech)
+        ((= k 40) (not speech))
+        ((= k 41) (not vision))
+        ((or (= k 42) (= k 43)) (not wasm))
+        ((and (>= k 48) (<= k 54)) vision)
+        ((and (>= k 55) (<= k 85)) speech)
+        ((and (>= k 86) (<= k 95)) (not (or wasm apple)))
+        ((= k 96) apple)
+        (t t)))
+
+;; Empty the lines that are never reported, and drop those at the end.
+(def- reported ((lines (list str)) (k i64) (keep (fn (i64) bool)) (acc (list str))) -> (list str)
+  (cond ((pairp lines) (reported (cdr lines) (+ k 1) keep (cons (if (keep k) (car lines) "") acc)))
+        ((equal (car acc) "") (reported nil k keep (cdr acc)))
+        (t (reverse acc))))
+
+;; Every byte of text as a number, with a NUL for each newline.
+(def- byte-list ((text str) (i i64) (acc (list str))) -> (list str)
+  (if (< i 0) acc (byte-list text (- i 1) (cons (if (= (byte text i) 10) "0" (str (byte text i))) acc))))
+
+;; The error texts of a profile as one table of NUL-terminated strings, in place of the source's list. Wasm32 has no
+;; read-only memory, and its verifier lets no constant's address out, so the table is static data there.
+(def- texts ((keep (fn (i64) bool)) (wasm bool)) -> str !fs-ro
+  (let* ((m (block (part "text") "(const-cstr messages \""))
+         (text (cat (string-join (reported (at m 1) 1 keep nil) "\n") "\n")))
+    (cat (at m 0) (if wasm "(static-data" "(const-table") " messages (array u8 " (str (len text)) ") ("
+         (string-join (byte-list text (- (len text) 1) nil) " ") "))" (at m 2))))
+
+(def- without ((x str) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) x) (without x (cdr xs))) (t (cons (car xs) (without x (cdr xs))))))
+
+;; Compile one unit from a source next to its object.
+(def- compile ((dir str) (name str) (src str) (target str) (flags (list str))) -> i64 (!io !fs !exec)
+  (let ((unit (cat dir "/" name ".als")))
+    (write-file unit src)
+    (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--target" target "--file" unit
+                                        "--out-obj" (cat dir "/" name ".o"))
+                                  (if (member "--headers" flags)
+                                    (append (list "--emit-header" (cat dir "/" name ".h") "--emit-struct-defs") (without "--headers" flags))
+                                    flags)) "")))
+      (if (not (= (at r 0) 0)) (print-err (cat "build_run " name ": " (at r 1) (at r 2))))
+      (at r 0))))
+
+(def- compile-all ((dir str) (target str) (units (list (tuple str str (list str))))) -> i64 (!io !fs !exec)
+  (if (null units) 0
+    (let ((rc (compile dir (at (car units) 0) (at (car units) 1) target (at (car units) 2))))
+      (if (= rc 0) (compile-all dir target (cdr units)) rc))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv))) (target (car args)) (profile (cadr args)) (dir (nth 2 args)) (opts (cdr (cddr args)))
+         (free (and (pairp opts) (equal (car opts) "--freestanding"))) (flags (if free (cdr opts) opts))
+         (wasm (equal target "wasm32-none")) (apple (s/contains target "-apple-"))
+         (ios (s/contains target "-ios")) (speech (or (equal profile "speech") (equal profile "full")))
+         (vision (or (equal profile "vision") (equal profile "full"))) (hosted (not (or wasm free)))
+         (tags (append (cond (wasm (list "wasm32")) (apple (list "native" "apple" (if ios "ios" "macos"))) (t (list "native" "linux")))
+                       (if speech (list "speech") nil)))
+         (shape (lambda ((text str)) -> str (locked (typed (string-join (select (s/split-lines text) tags nil) "\n") wasm) hosted)))
+         (keep (lambda ((k i64)) -> bool (reported-p k wasm apple speech vision)))
+         (types (cat (model-types) (part "bytes")))
+         (checked (append (list "--allow-extern-c" "--allow-static-mut" "--verify-ir") flags))
+         (extc (if wasm checked (append (list "--allow-extern-c" "--allow-static-mut") flags))))
+    (if (not (member profile (list "text" "speech" "vision" "full"))) (error (cat "build_run: unknown profile " profile)))
+    (sh/mkdir-p dir)
+    (compile-all dir target
+      (append
+        (list (vec "ampk_run_s" (read-file "ext/ml_mobile/runtime/ampk_run_s.als") (cons "--verify-ir" flags))
+              (vec "ampk_run" (shape (cat types (part (if wasm "wasm" "native")) (part "api")
+                                (parts (append (list (if speech "speech" "no_speech") (if vision "vision" "no_vision"))
+                                               (if (or speech vision) (list "encoder") nil)))))
+                   (if wasm extc (append (list "--max-stack-bytes" "11264") extc)))
+              (vec "ampk_run_static" (shape (cat (texts keep wasm) (if wasm "" (cat (part "metal") (if hosted (part "lock") "")
+                                                                             (part (if apple "apple" "metal_emu")))))) extc)
+              (vec "ampk_run_hash" (shape (cat types (part "hash"))) checked))
+        (if apple (list (vec "ampk_run_no_metal" (shape (part "no_metal")) checked)) nil)))))
