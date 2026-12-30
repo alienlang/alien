@@ -1047,7 +1047,12 @@ via `jobs?filter=all` -- inspecting cancelled runs whose gate job passed, skippi
 runs with 0 `/jobs` calls, validating `total_count` and job schemas, capped at 200 post-split job lookups on
 finished failed gate runs / 400 non-skipped / 650 docs-only skipped / 700 total job lookups -- or, during the initial <= 50-commit bootstrap window
 with zero green runs and no post-split removal, each parent of the earliest introduction commit before
-`lean-provenance-gate` existed, never failing open to `BEFORE`; if `> 50` commits past the split have zero
+`lean-provenance-gate` existed, never failing open to `BEFORE`; since `main` was rewritten on 2026-12-30, while no run on the
+new history is green the gate instead starts at the pinned commit `35bfe4b6d73a5dcdb69c6c1f624509303f8830d4`
+(same tree as the last commit of the old history that passed the gate), compares it with the parent of the
+commit that brought that pin into the workflow and then that parent with `HEAD`, for at most 200 commits after
+that commit; a truncated run list is then accepted only if it reaches a run created before
+2026-12-30T04:36:00Z, since it is listed newest first; if `> 50` commits past the split have zero
 green gate runs ever, re-run an existing `Multi-Target CI` run (`gh run rerun`) on a good `main` commit
 within <= 50 commits of the split first; if `> 200` failed runs, `>= 400` non-skipped/cancelled runs, or `> 650` docs-only runs or runs cancelled before any job started (`conclusion == "success"` with a skipped gate job, or zero gate jobs) sit
 between `HEAD` and the last green anchor, delete redundant docs-only, cancelled, or failed runs via

@@ -1,0 +1,306 @@
+;;; The baseline search of the `lean-provenance-gate` step, run as the workflow holds it, on a small repository with a
+;;; stand-in `gh`, ratchet and `make`. Each case gives the runs GitHub would list, the exit status and message that must
+;;; follow, and the exact comparisons the step may make. A refusal must come before any comparison.
+(module lean_provenance.anchor_cases
+  (export test-anchor-search)
+  (import str :as s)
+  (import sh :as sh)
+  (import lean_provenance_helpers)
+
+  ;; The two lines of the step that pin where the search starts over after main was rewritten.
+  (def- pin-line () -> str "rewrite_anchor=35bfe4b6d73a5dcdb69c6c1f624509303f8830d4\n")
+  (def- cut-line () -> str "rewrite_cutoff=2026-12-30T04:36:00Z\n")
+
+  ;; A creation time before the cutoff, the cutoff itself, and one after it.
+  (def- t-old () -> str "2026-12-30T04:35:59Z")
+  (def- t-cut () -> str "2026-12-30T04:36:00Z")
+  (def- t-new () -> str "2026-12-30T07:00:00Z")
+
+  ;; A SHA that no commit of the fixture has.
+  (def- no-sha () -> str "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+
+  ;; The script of the pinned step: the block after `run: |` of the step, without its indent.
+  (def- step-script ((root str)) -> str !exec
+    (at (sh/exec-in-dir root nil
+          (list "awk" (cat "/^      - name: Pin newest green main ancestor/ { in_step = 1; next } "
+                           "in_step && /^        run: \\|$/ { body = 1; next } "
+                           "body && /^ {0,9}[^ ]/ { exit } "
+                           "body { print substr($0, 11) }")
+                ".github/workflows/multi-target.yml")
+          "")
+        1))
+
+  ;; History of the fixture. Lines of output are `name sha`.
+  (def- repo-script () -> str
+    (cat "set -eu\n"
+         "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid\n"
+         "export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid\n"
+         "git init -q .\n"
+         "w=.github/workflows/multi-target.yml\n"
+         "mkdir -p .github/workflows bench/verify lib\n"
+         "echo '; pv' > bench/verify/rv_proof_value.aln\n"
+         "echo '; lib' > lib/a.aln\n"
+         "c() { git add -A; git commit -q --allow-empty -m \"$1\"; echo \"$1 $(git rev-parse HEAD)\"; }\n"
+         "at() { git checkout -q --detach \"$1\"; }\n"
+         "gate() { printf 'jobs:\\n  lean-provenance-gate:\\n' > $w; }\n"
+         "pin() { printf '  # rewrite_anchor=%s\\n' \"$1\" >> $w; }\n"
+         ;; main: root, the commit that brought the gate in, the anchor, a commit, the first step, the fix, one more
+         "printf 'jobs:\\n' > $w; c root\n"
+         "gate; c split; split=$(git rev-parse HEAD)\n"
+         "c anchor; anchor=$(git rev-parse HEAD)\n"
+         "c main1; main1=$(git rev-parse HEAD)\n"
+         "c step1; step1=$(git rev-parse HEAD)\n"
+         "pin $anchor; c fix; fix=$(git rev-parse HEAD)\n"
+         "c head; top=$(git rev-parse HEAD)\n"
+         ;; 200 and 201 commits after the fix
+         "p=$top; tree=$(git rev-parse \"$top^{tree}\"); i=2\n"
+         "while [ $i -le 201 ]; do p=$(git commit-tree \"$tree\" -p \"$p\" -m more); [ $i -ne 200 ] || echo \"at200 $p\"; i=$((i + 1)); done\n"
+         "echo \"at201 $p\"\n"
+         ;; the fix comes from a branch that left main before the anchor
+         "at $split; pin $anchor; c sidefix; side=$(git rev-parse HEAD)\n"
+         "at $step1; git merge -q --no-ff -m sidemerge $side >/dev/null; echo \"sidemerge $(git rev-parse HEAD)\"\n"
+         ;; the fix is itself a merge commit
+         "at $main1; c other; other=$(git rev-parse HEAD)\n"
+         "at $step1; git merge -q --no-ff --no-commit $other >/dev/null 2>&1; pin $anchor; c mergefix\n"
+         ;; an anchor without the auditor
+         "at $main1; git rm -q bench/verify/rv_proof_value.aln; git commit -q -m bare; bare=$(git rev-parse HEAD); echo \"bare $bare\"\n"
+         "c barestep; pin $bare; c barefix\n"
+         ;; histories as before any rewrite: the gate comes in once
+         "fresh() { git checkout -q --orphan \"$1\"; git rm -q -rf --cached .; rm -rf .github bench lib; mkdir -p .github/workflows bench/verify lib\n"
+         "  echo '; pv' > bench/verify/rv_proof_value.aln; echo '; lib' > lib/a.aln; }\n"
+         "fresh plain; printf 'jobs:\\n' > $w; c proot; gate; c pintro; c phead\n"
+         "tree=$(git rev-parse 'HEAD^{tree}'); p=$(git rev-parse HEAD); i=2\n"
+         "while [ $i -le 51 ]; do p=$(git commit-tree \"$tree\" -p \"$p\" -m more); i=$((i + 1)); done; echo \"p51 $p\"\n"
+         "fresh nogate; printf 'jobs:\\n' > $w; c nogate\n"
+         "fresh removed; printf 'jobs:\\n' > $w; c rroot; gate; c rintro; printf 'jobs:\\n' > $w; c rgone; gate; c rhead\n"
+         "fresh born; gate; c born\n"))
+
+  (def- once-p ((text str) (part str)) -> bool
+    (fx= (fx- (len text) (len (s/replace-all text part ""))) (len part)))
+
+  ;; The SHA of the fixture commit `name`, or `name` itself for a word that names none.
+  (def- sha-of ((shas (map str str)) (name str)) -> str
+    (let ((v (get shas name))) (if (null v) name v)))
+
+  ;; Name to SHA of the fixture commits.
+  (def- read-shas ((lines (list str)) (acc (map str str))) -> (map str str)
+    (if (null lines)
+      acc
+      (let ((f (s/split-char (car lines) 32)))
+        (read-shas (cdr lines) (if (fx= (length f) 2) (put acc (car f) (cadr f)) acc)))))
+
+  ;; Stand-in for the ratchet: note which tools compare what, and fail the link named by FAIL_LINK.
+  (def- ratchet-stub () -> str
+    (cat "#!/bin/sh\n"
+         "case \"$3\" in bench/verify/run_verify.aln) k=candidate ;; *) k=trusted ;; esac\n"
+         "echo \"$k $5 $7\" >> \"$RATCHET_LOG\"\n"
+         "[ \"$k $5\" != \"$FAIL_LINK\" ] || exit 7\n"))
+
+  ;; Stand-in for `gh`. The millions digit of a run id says what its jobs look like.
+  (def- gh-stub () -> str
+    (cat "#!/bin/sh\n"
+         "url=''\n"
+         "for a in \"$@\"; do case \"$a\" in repos/*) url=$a ;; esac; done\n"
+         "case \"$url\" in\n"
+         "  */workflows/multi-target.yml/runs*) exec cat \"$GH_DIR/runs.json\" ;;\n"
+         "  */actions/runs/*/jobs*) rid=${url#*actions/runs/}; rid=${rid%%/jobs*} ;;\n"
+         "  *) echo \"unexpected endpoint $url\" >&2; exit 1 ;;\n"
+         "esac\n"
+         "g='{\"name\":\"Lean Provenance Ratchet & Extraction Gate\",\"status\":\"completed\",\"run_attempt\":1,\"conclusion\":'\n"
+         "case $((rid / 1000000)) in\n"
+         "  1) printf '[{\"total_count\":1,\"jobs\":[%s\"success\"}]}]\\n' \"$g\" ;;\n"
+         "  2) printf '[{\"total_count\":1,\"jobs\":[%s\"failure\"}]}]\\n' \"$g\" ;;\n"
+         "  3) echo '[{\"total_count\":0,\"jobs\":[]}]' ;;\n"
+         "  4) printf '[{\"total_count\":1,\"jobs\":[%s\"cancelled\"}]}]\\n' \"$g\" ;;\n"
+         "  5) printf '[{\"total_count\":2,\"jobs\":[%s\"success\"}]}]\\n' \"$g\" ;;\n"
+         "  6) printf '[{\"total_count\":1,\"jobs\":[%snull}]}]\\n' \"$g\" ;;\n"
+         "  *) echo '[{\"total_count\":1,\"jobs\":7}]' ;;\n"
+         "esac\n"))
+
+  ;; `n` listed runs of one kind on one commit, newest first within the list they are part of.
+  (def- runs ((kind i64) (n i64) (sha str) (created str)) -> str
+    (cat "{\"kind\":" (str kind) ",\"n\":" (str n) ",\"sha\":\"" sha "\",\"created\":\"" created "\"}"))
+
+  ;; `n` runs of a fork. They fill a list at no cost: the step drops them before it looks at a commit.
+  (def- fork-runs ((n i64) (created str)) -> str
+    (cat "{\"kind\":1,\"n\":" (str n) ",\"sha\":\"" (no-sha) "\",\"created\":\"" created "\",\"repo\":\"someone/alien\"}"))
+
+  ;; Turn run groups into the pages `gh api --paginate --slurp` returns.
+  (def- pages-filter () -> str
+    (cat "[$specs[] | . as $s | range($s.n) | $s] | to_entries | map(.value + {i: .key}) "
+         "| map({id: (.kind * 1000000 + 100000 - .i), run_number: (100000 - .i), created_at: .created, head_sha: .sha, "
+         "event: \"push\", conclusion: \"failure\", run_attempt: 1, head_branch: \"main\", "
+         "repository: {full_name: \"o/r\"}, head_repository: {full_name: (.repo // \"o/r\")}}) "
+         "| . as $all | [range(0; ($all | length); 100) as $o | {total_count: $total, workflow_runs: $all[$o:$o + 100]}]"))
+
+  (def- must ((dir str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-in-dir dir nil argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "anchor fixture: " (car argv) " failed: " (at r 2))))))
+
+  ;; The `runs.json` of one case. A list that starts with `[` is used as it is.
+  (def- run-list ((dir str) (specs (list str)) (total i64)) -> str !exec
+    (if (and (pairp specs) (s/starts-with (car specs) "["))
+      (car specs)
+      (must dir (list "jq" "-nc" "--argjson" "total" (str total) "--argjson" "specs"
+                      (cat "[" (string-join specs ",") "]") (pages-filter)))))
+
+  ;; Words with the fixture names replaced by their SHAs.
+  (def- named ((shas (map str str)) (words (list str)) (acc (list str))) -> (list str)
+    (if (null words) (reverse acc) (named shas (cdr words) (cons (sha-of shas (car words)) acc))))
+
+  ;; `tools base head` with its fixture names replaced.
+  (def- link-text ((shas (map str str)) (w str)) -> str
+    (if (equal w "") "" (string-join (named shas (s/split-char w 32) nil) " ")))
+
+  (def- links-text ((shas (map str str)) (ws (list str)) (acc (list str))) -> (list str)
+    (if (null ws) (reverse acc) (links-text shas (cdr ws) (cons (link-text shas (car ws)) acc))))
+
+  ;; The trimmed text of a file that a case may have left, else "".
+  (def- noted ((path str)) -> str !fs-ro
+    (if (sh/file-p path) (s/trim (read-file path)) ""))
+
+  ;; Run the step at commit `head` and judge it. `want` holds the comparisons as `tools base head` with fixture names.
+  (def- run-case ((tmp str) (script str) (shas (map str str)) (label str) (head str) (anchor str) (specs (list str)) (total i64)
+                  (fail-link str) (rc i64) (msg str) (want (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((repo (sh/path-join tmp "repo"))
+           (_co (must repo (list "git" "checkout" "-q" "-f" "--detach" (sha-of shas head))))
+           (_st (write-file (sh/path-join tmp "step.sh") (s/replace-all script (pin-line) (cat "rewrite_anchor=" anchor "\n"))))
+           (_rl (write-file (sh/path-join tmp "runs.json") (run-list tmp specs total)))
+           (_rm (must tmp (list "rm" "-f" (sh/path-join tmp "ratchet.log") (sh/path-join tmp "github.env"))))
+           (env (list (cons "PATH" (cat (sh/path-join tmp "bin") ":/usr/bin:/bin:/usr/local/bin")) (cons "GH_DIR" tmp)
+                      (cons "RATCHET_LOG" (sh/path-join tmp "ratchet.log")) (cons "GITHUB_ENV" (sh/path-join tmp "github.env"))
+                      (cons "GITHUB_REPOSITORY" "o/r") (cons "GITHUB_SHA" (sha-of shas head)) (cons "EVENT_NAME" "push")
+                      (cons "PR_BASE" "") (cons "GH_TOKEN" "x") (cons "FAIL_LINK" (link-text shas fail-link))
+                      (cons "GIT_CONFIG_GLOBAL" "/dev/null")))
+           (r (sh/exec-in-dir repo env (list "bash" (sh/path-join tmp "step.sh")) ""))
+           (got (noted (sh/path-join tmp "ratchet.log")))
+           (exp (string-join (links-text shas want nil) "\n"))
+           (out (cat (at r 1) "\n" (at r 2))))
+      (check (cat "anchor search: " label)
+             (and (fx= (at r 0) rc) (s/contains out msg) (equal got exp))
+             (cat "rc=" (str (at r 0)) " compared=[" got "] want=[" exp "] output=" (s/trim-right out)))))
+
+  ;; The two links from the anchor `a` over `p` to `h`, then the extraction check.
+  (def- chain ((a str) (p str) (h str)) -> (list str)
+    (list (cat "trusted " a " " p) (cat "candidate " a " " p) (cat "trusted " p " " h) (cat "candidate " p " " h) "make"))
+
+  ;; Cases for a history that has been rewritten.
+  (def- rewrite-cases ((tmp str) (script str) (shas (map str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((anchor (sha-of shas "anchor"))
+           (main1 (sha-of shas "main1"))
+           (step1 (sha-of shas "step1"))
+           ;; 40 runs since the rewrite, none green, then runs of the old history: the newest 1000 of 2500
+           (live (list (runs 3 30 step1 (t-new)) (runs 2 10 main1 (t-new)) (fork-runs 957 (t-new)) (runs 1 3 (no-sha) (t-old))))
+           (go (lambda ((label str) (head str) (specs (list str)) (total i64) (rc i64) (msg str) (want (list str))) -> i64
+                 (run-case tmp script shas label head anchor specs total "" rc msg want)))
+           (f (go "no green run since the rewrite: two links from the anchor" "head" live 2500 0 "" (chain "anchor" "step1" "head")))
+           (f (fx+ f (check "anchor search: the pinned step starts PRE_PUSH_BASE at the newest compared parent"
+                            (equal (noted (sh/path-join tmp "github.env")) (cat "PRE_PUSH_BASE=" step1)) step1)))
+           (f (fx+ f (go "a full list of runs since the rewrite only is still truncated" "head"
+                         (list (runs 3 1 step1 (t-new)) (fork-runs 998 (t-new)) (runs 3 1 (no-sha) (t-new))) 2500 1 "truncated runs (1000/2500)" nil)))
+           (f (fx+ f (go "a run created at the cutoff is not from before it" "head"
+                         (list (runs 3 1 step1 (t-new)) (fork-runs 998 (t-new)) (runs 1 1 (no-sha) (t-cut))) 2500 1 "truncated runs" nil)))
+           (f (fx+ f (go "a fork's old run says nothing about the list" "head"
+                         (list (runs 3 1 step1 (t-new)) (fork-runs 998 (t-new)) (fork-runs 1 (t-old))) 2500 1 "truncated runs" nil)))
+           (f (fx+ f (go "a whole list without old runs needs no old run" "head"
+                         (list (runs 3 5 step1 (t-new))) 5 0 "" (chain "anchor" "step1" "head"))))
+           (f (fx+ f (go "a green run since the rewrite replaces the anchor" "at200"
+                         (list (runs 3 5 (sha-of shas "head") (t-new)) (runs 1 1 (sha-of shas "fix") (t-new)) (fork-runs 993 (t-new)) (runs 1 1 (no-sha) (t-old))) 2500 0 ""
+                         (list "trusted fix at200" "candidate fix at200" "make"))))
+           (f (fx+ f (go "700 runs without the fix cost no lookup" "head"
+                         (list (runs 3 700 step1 (t-new)) (runs 1 1 main1 (t-new))) 701 0 "" (chain "anchor" "step1" "head"))))
+           (f (fx+ f (go "a green run of the old history is no anchor" "head"
+                         (list (runs 1 3 (no-sha) (t-old))) 3 0 "" (chain "anchor" "step1" "head"))))
+           (f (fx+ f (go "a list shorter than its count is refused" "head"
+                         (list (fork-runs 999 (t-new))) 2500 1 "during each of 5 reads" nil)))
+           (dup (cat "{\"id\":3,\"run_number\":1,\"created_at\":\"" (t-new) "\",\"head_sha\":\"" step1 "\",\"event\":\"push\","
+                     "\"head_branch\":\"main\",\"repository\":{\"full_name\":\"o/r\"},\"head_repository\":{\"full_name\":\"o/r\"}}"))
+           (f (fx+ f (go "a list that repeats a run is refused" "head"
+                         (list (cat "[{\"total_count\":2,\"workflow_runs\":[" dup "," dup "]}]")) 2 1 "during each of 5 reads" nil)))
+           (f (fx+ f (go "a run without a creation time is refused" "head"
+                         (list (cat "[{\"total_count\":1,\"workflow_runs\":[" (s/replace-all dup "created_at" "made_at") "]}]")) 1 5
+                         "malformed workflow_run item" nil)))
+           (f (fx+ f (go "a creation time that is no timestamp is refused" "head"
+                         (list (cat "[{\"total_count\":1,\"workflow_runs\":[" (s/replace-all dup (t-new) "yesterday") "]}]")) 1 5
+                         "malformed workflow_run item" nil)))
+           (f (fx+ f (go "200 commits after the fix still start from the anchor" "at200" live 2500 0 "" (chain "anchor" "step1" "at200"))))
+           (f (fx+ f (go "201 commits after the fix do not" "at201" live 2500 1 "> 200" nil)))
+           (f (fx+ f (go "no commit brought the anchor into the workflow" "step1" live 2500 1 "cannot locate the commit that brought" nil)))
+           (f (fx+ f (go "a fix from a branch older than the anchor is refused" "sidemerge" live 2500 1 "is not an ancestor of" nil)))
+           (f (fx+ f (go "a merge commit as the fix is refused" "mergefix" live 2500 1 "exactly one parent" nil)))
+           (f (fx+ f (run-case tmp script shas "an anchor that is not on main does not excuse a truncated list" "head" (no-sha) live 2500 ""
+                               1 "truncated runs" nil)))
+           (f (fx+ f (run-case tmp script shas "an anchor without the proof auditor is refused" "barefix" (sha-of shas "bare")
+                               (list (runs 3 3 main1 (t-new))) 3 "" 1 "trusted proof auditor bench/verify/rv_proof_value.aln missing" nil)))
+           (f (fx+ f (run-case tmp script shas "a failed first link stops the step" "head" anchor live 2500 "trusted anchor" 7 ""
+                               (list "trusted anchor step1"))))
+           (f (fx+ f (run-case tmp script shas "the newer tools judge the first link too" "head" anchor live 2500 "candidate anchor" 7 ""
+                               (list "trusted anchor step1" "candidate anchor step1"))))
+           (f (fx+ f (run-case tmp script shas "a failed second link fails the step" "head" anchor live 2500 "trusted step1" 7 ""
+                               (list "trusted anchor step1" "candidate anchor step1" "trusted step1 head")))))
+      f))
+
+  ;; The refusals of the job lookups, on the rewritten history.
+  (def- lookup-cases ((tmp str) (script str) (shas (map str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((sha (sha-of shas "head"))
+           (go (lambda ((label str) (specs (list str)) (n i64) (rc i64) (msg str)) -> i64
+                 (run-case tmp script shas label "at200" (sha-of shas "anchor") specs n "" rc msg nil)))
+           (f (go "an incomplete jobs response is refused" (list (runs 5 1 sha (t-new))) 1 5 "incomplete jobs response"))
+           (f (fx+ f (go "a finished gate job without a conclusion is refused" (list (runs 6 1 sha (t-new))) 1 5 "malformed job item")))
+           (f (fx+ f (go "a jobs response of the wrong shape is refused" (list (runs 7 1 sha (t-new))) 1 5 "invalid jobs response")))
+           (f (fx+ f (go "201 failed gate runs are refused" (list (runs 2 201 sha (t-new))) 201 1 "exceeded 200 post-split")))
+           (f (fx+ f (go "401 runs that did not finish are refused" (list (runs 4 401 sha (t-new))) 401 1 "exceeded 400 non-skipped")))
+           (f (fx+ f (go "651 runs without a gate job are refused" (list (runs 3 651 sha (t-new))) 651 1 "exceeded 650 post-split")))
+           (f (fx+ f (go "701 lookups are refused" (list (runs 2 200 sha (t-new)) (runs 4 199 sha (t-new)) (runs 3 302 sha (t-new)))
+                         701 1 "exceeded 700 total"))))
+      f))
+
+  ;; Cases for a history without the anchor, where the search is as it was.
+  (def- plain-cases ((tmp str) (script str) (shas (map str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((head (sha-of shas "phead"))
+           (go (lambda ((label str) (at-rev str) (specs (list str)) (total i64) (rc i64) (msg str) (want (list str))) -> i64
+                 (run-case tmp script shas label at-rev (no-sha) specs total "" rc msg want)))
+           (full (lambda ((oldest str)) -> (list str) (list (runs 3 2 head (t-new)) (fork-runs 997 (t-new)) (runs 3 1 oldest (t-old)))))
+           (f (go "no green run: compare from the parent of the commit that brought the gate in" "phead"
+                  (list (runs 3 2 head (t-new))) 2 0 "" (list "trusted proot phead" "candidate proot phead" "make")))
+           (f (fx+ f (go "a truncated list whose oldest run predates the gate is enough" "phead" (full (sha-of shas "proot")) 2500 0 ""
+                         (list "trusted proot phead" "candidate proot phead" "make"))))
+           (f (fx+ f (go "a truncated list whose oldest run is not on main is refused" "phead" (full (no-sha)) 2500 1 "truncated runs" nil)))
+           (f (fx+ f (go "a truncated list whose oldest run has the gate is refused" "phead" (full (sha-of shas "pintro")) 2500 1
+                         "truncated runs" nil)))
+           (f (fx+ f (go "51 commits after the gate came in are refused" "p51" (list (runs 3 2 head (t-new))) 2 1 "> 50" nil)))
+           (f (fx+ f (go "a history that never had the gate is refused" "nogate" (list (runs 3 1 head (t-new))) 1 1
+                         "cannot locate lean-provenance-gate introduction" nil)))
+           (f (fx+ f (go "a gate job that was removed for a while is refused" "rhead" (list (runs 3 1 head (t-new))) 1 1
+                         "was removed after" nil)))
+           (f (fx+ f (go "a gate born in the first commit has nothing to start from" "born" (list (runs 3 1 head (t-new))) 1 1
+                         "has no parent" nil))))
+      f))
+
+  ;; Build the fixture in `tmp` and run every case on the script of the workflow under `root`.
+  (def- anchor-cases ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((script (step-script root))
+           (repo (sh/path-join tmp "repo"))
+           (bin (sh/path-join tmp "bin"))
+           (_d (and (sh/mkdir-p repo) (sh/mkdir-p bin)))
+           (shas (read-shas (s/split-char (must repo (list "bash" "-c" (repo-script))) 10) (map)))
+           (_b (sh/mkdir-p (sh/path-join repo "build")))
+           (_r (write-file (sh/path-join repo "build/alien-run") (ratchet-stub)))
+           (_g (write-file (sh/path-join bin "gh") (gh-stub)))
+           (_m (write-file (sh/path-join bin "make") "#!/bin/sh\necho make >> \"$RATCHET_LOG\"\n"))
+           (_x (must tmp (list "chmod" "+x" (sh/path-join repo "build/alien-run") (sh/path-join bin "gh") (sh/path-join bin "make"))))
+           (f (check "anchor search: the workflow pins the anchor and the cutoff once each"
+                     (and (once-p script (pin-line)) (once-p script (cut-line)))
+                     "rewrite_anchor or rewrite_cutoff is missing, repeated or changed"))
+           (f (fx+ f (rewrite-cases tmp script shas)))
+           (f (fx+ f (lookup-cases tmp script shas))))
+      (fx+ f (plain-cases tmp script shas))))
+
+  ;; Run the baseline search of the live workflow against made-up run lists. The step needs bash, git and jq: without jq the group fails.
+  (def test-anchor-search ((root str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null (sh/which "jq"))
+      (progn (print "  [FAIL] anchor search: jq not found; install jq") (fail-unit))
+      (let ((tmp (sh/mktemp-dir "lp_anchor")))
+        (if (null tmp)
+          (fail-unit)
+          (let ((f (anchor-cases root tmp))) (sh/rm-rf tmp) f))))))

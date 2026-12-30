@@ -10,6 +10,7 @@
 (import crypto :as crypto)
 (import lean_provenance_helpers)
 (import lean_provenance_pin_cases)
+(import lean_provenance.anchor_cases)
 
 ;; Run Round-3/5 git-ratchet regression checks (rename, deleted harness, deleted *Extracted*, Makefile unwiring).
 (def- test-ratchet-extra ((root str) (tmp str)) -> i64 (!io !fs !exec)
@@ -2919,7 +2920,7 @@
 ;; Groups that run side by side, each as a process of its own with its own fixture. The slowest ones start first.
 (def- group-names () -> (list str)
   (list "links" "moves" "range:wiring" "range:proof" "range:printed" "range:declared" "range:origin" "range:rename" "range:role" "range:move" "range:context"
-        "range:tier" "range:round3" "range:r3hard" "pins" "cli" "audit" "layout" "migration"))
+        "range:tier" "range:round3" "range:r3hard" "pins" "cli" "audit" "layout" "migration" "anchor"))
 
 ;; Packed tally of one group.
 (def- run-group ((root str) (g str)) -> i64 (!io !fs !exec)
@@ -2932,6 +2933,7 @@
     ((equal g "audit") (fx+ (fx+ (test-audit-symlink-case-build root) (test-proof-value-migrations root)) (fx+ (fx+ (test-audit-ml-build root) (test-run-verify-users root)) (test-import-closure root))))
     ((equal g "layout") (fx+ (test-toolchain-pin root) (test-pin-layout-commits root)))
     ((equal g "migration") (test-pin-migration-commits root))
+    ((equal g "anchor") (test-anchor-search root))
     (t (check (cat "group " g " exists") nil ""))))
 
 ;; Mark of the line that ends the output of a group and carries its tally.

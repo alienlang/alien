@@ -1618,7 +1618,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   non-PR runs check every maximal green post-split ancestor across the full git DAG via `jobs?filter=all`,
   inspecting cancelled runs whose gate passed, skipping single-attempt `skipped` runs with 0 `/jobs` calls,
   and capping lookups at 200 failed / 400 non-skipped / 650 docs-only skipped / 700 total lookups, or within the <= 50-commit
-  bootstrap window each parent of the earliest introduction commit, never failing open to `BEFORE`;
+  bootstrap window each parent of the earliest introduction commit, never failing open to `BEFORE`; after the
+  2026-12-30 rewrite of `main`, a pinned commit stands in until a run on the new history is green (see
+  [verification-and-security.md](verification-and-security.md));
   recover gaps by deleting redundant docs-only/cancelled/failed runs via `gh run delete` (do not delete the first Commit 2 workflow run on `main`) (re-running a docs-only run does not help) or re-running an existing
   `Multi-Target CI` run with `gh run rerun` on a good intermediate `main` commit -- in
   [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) / `.github/workflows/multi-target.yml`,
