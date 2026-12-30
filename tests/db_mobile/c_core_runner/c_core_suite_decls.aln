@@ -1,0 +1,864 @@
+;;; tests/db_mobile/c_core_runner/c_core_suite_decls.aln -- Type check of every entry point that adm_store_posix_s.als declares
+;;; or defines, for each of its targets, where no C compiler reads the adapter.
+;;;
+;;; Parameter names say nothing here. Each parameter and result has one ABI type on the Alien side (the adapter's declaration, or
+;;; the header it emits for a definition) and one on the C side. The two must be the same type: pointer, or a signed or unsigned
+;;; integer of one width, bool, or void. Each other pair is a conversion that a table below lists for that function:
+;;;   @         a C pointer that the adapter carries in an i64
+;;;   @u8 ...   the same in a call of a leaf, with the type that the leaf's header points to
+;;;   X*>Y*     in a call of a leaf, a pointer to Y that the leaf's header takes as a pointer to X
+;;;   X>Y       C type X carried in Alien type Y
+;;; A table may use only the conversions listed beside it.
+;;;
+;;; - Calls of other leaves: each declaration becomes a C prototype, which the C compiler compares with the headers that the leaves
+;;;   emit. Parameter count, order, pointee and result must be the same. Only const is left out.
+;;; - Calls of the C library: compared with the headers of this host when it is of the target's family, Linux or Apple, and with
+;;;   the prototypes below for what those headers lack. A target of the other family is compared with the prototypes of its own
+;;;   family first, so the check passes on Linux and macOS hosts alike.
+;;; - Definitions: the header that the adapter emits against adm_store.h and the Apple hooks of posix_cases/wb_adapter.aln.
+;;; - Test hooks, which only a build with "inject" or "hooks" defines: the header that such a build emits against adm_core.h and
+;;;   posix_cases/wb_adapter.aln.
+;;; - C callbacks that the adapter calls: each c-fn signature against the C typedef of the callback.
+;;; All of this runs on every checked build of every target: the product build, the one with the test hooks and, on Linux and
+;;; Android, the portable one with "readdir" and "no-fadvise". Each conditional part of the adapter must be in one of them. The
+;;; test hooks and the callbacks are closed lists: a public definition or a c-fn signature that no list covers is refused, and
+;;; so is a type that can't be read.
+
+(module c_core_runner.c_core_suite_decls
+  (import sh :as sh)
+  (import str :as s)
+  (import adm_posix_kit :as px)
+  (import posix_cases.wb_adapter :as wa)
+  (export run-adapter-decl-check)
+
+  ;; The targets of the adapter.
+  (def- targets () -> (list str)
+    (list "x86-64-linux" "aarch64-linux" "x86-64-linux-android" "aarch64-linux-android" "aarch64-apple-ios" "aarch64-apple-ios-sim"
+          "aarch64-apple-darwin"))
+
+  ;; A declaration or definition: its name in C, the parameters as (name type) and the result.
+  (struct Sig (name str) (params (list any)) (ret any) (variadic (? i64)))
+
+  ;; The extern-c declarations among the forms of an adapter.
+  (def- externs ((forms (list any))) -> (list Sig)
+    (if (null forms) nil
+      (let ((f (car forms)))
+        (if (and (pairp f) (eq (car f) 'extern-c))
+          (cons (make-Sig (nth 5 f) (nth 2 f) (nth 4 f) (if (fx> (len f) 7) (nth 7 f) nil)) (externs (cdr forms)))
+          (externs (cdr forms))))))
+  (def- declared ((src str)) -> (list Sig) (externs (parse-lisp src)))
+  ;; "extern-c" unless cs has one entry for each declaration in the text, so that no reader can skip one.
+  (def- unread ((src str) (cs (list Sig))) -> (list str)
+    (if (fx= (len cs) (fx- (len (s/split-str src "(extern-c ")) 1)) nil (list "extern-c")))
+  (def- ours? ((c Sig)) -> bool (s/starts-with (Sig-name c) "adm_"))
+
+  ;; ---- Conversions ----
+
+  ;; A table row: the conversions of the parameters from the first on, "-" for none, that of the result, and the functions.
+  (def- row-of ((nm str) (tab (list (vec any)))) -> (vec any)
+    (cond ((null tab) (vec "" "-" nil)) ((member nm (at (car tab) 2)) (car tab)) (t (row-of nm (cdr tab)))))
+  (def- arg-convs ((nm str) (tab (list (vec any)))) -> (list str) (s/split-ws (at (row-of nm tab) 0)))
+  (def- ret-conv ((nm str) (tab (list (vec any)))) -> str (at (row-of nm tab) 1))
+  (def- conv-of ((convs (list str))) -> str (if (null convs) "-" (car convs)))
+  (def- rest-of ((convs (list str))) -> (list str) (if (null convs) nil (cdr convs)))
+
+  ;; The functions of table tab that text x doesn't name, between pre and post.
+  (def- stale ((x str) (tab (list (vec any))) (pre str) (post str)) -> (list str)
+    (if (null tab) nil (append (unnamed x (at (car tab) 2) pre post) (stale x (cdr tab) pre post))))
+  (def- unnamed ((x str) (nms (list str)) (pre str) (post str)) -> (list str)
+    (cond ((null nms) nil) ((s/contains x (cat pre (car nms) post)) (unnamed x (cdr nms) pre post))
+          (t (cons (car nms) (unnamed x (cdr nms) pre post)))))
+
+  ;; ---- Leaves and codec: exact C types ----
+
+  ;; Calls of leaves that are not the same type on both sides. "i64>i32" and "i64>u32" are the results that adm_types.h narrows: a
+  ;; status, a bool or a 32-bit word of a leaf that returns 64 bits.
+  (def- leaf-convs () -> (list (vec any))
+    (list (vec "" "i64>i32" (list "adm_durability_valid"))
+          (vec "@u8 @u8" "i64>i32" (list "adm_encode_name"))
+          (vec "@u8 @u8 - @u8" "i64>i32" (list "adm_admk_encode" "adm_admt_encode" "adm_admd_encode" "adm_admf_encode"))
+          (vec "@u8 - @u8 @u8 @u8" "i64>i32" (list "adm_admk_decode" "adm_admt_decode" "adm_admd_decode" "adm_admf_decode"))
+          (vec "@u8 - @u8" "i64>i32" (list "adm_admn_slot_header"))
+          (vec "@u8" "i64>u32" (list "adm_hc_crc32c_hw" "adm_hc_parse_mountinfo_class"))
+          (vec "@u8" "-" (list "adm_s_adme_log_hdr_valid" "adm_s_create_check_editions" "adm_s_log_ledger_op"
+                               "adm_s_path_split_parent" "adm_s_prepare_plan" "adm_sp_s_ascend" "adm_sp_s_delete" "adm_sp_s_cstr_class"
+                               "adm_sp_s_ed_verdict" "adm_sp_s_eff_boot" "adm_sp_s_fd_count" "adm_sp_s_handle_state" "adm_sp_s_identity_matches"
+                               "adm_sp_s_log_step" "adm_sp_s_man_plan" "adm_sp_s_man_stat" "adm_sp_s_pinned_fd" "adm_sp_s_record" "adm_apple_s_path_status" "adm_apple_s_boot_id"))
+          (vec "@u8 - @u8" "-" (list "adm_s_admn_fast_pair_decide" "adm_s_boot_id_op" "adm_s_early_flush_op" "adm_s_hex16_encode"
+                                     "adm_s_inproc_lock_op" "adm_s_lru_cache_op" "adm_s_open_adopt" "adm_s_root_dir_plan" "adm_sp_s_boot_take"
+                                     "adm_sp_s_comp_next" "adm_sp_s_intent_name" "adm_sp_s_retire" "adm_sp_s_rows_copy"))
+          (vec "@u8 - @u8 - @u8" "-" (list "adm_s_quar_has" "adm_s_quar_mark" "adm_sp_s_visit_intent" "adm_sp_s_visit_list"
+                                           "adm_sp_s_visit_scan" "adm_sp_s_visit_use"))
+          (vec "- @u8" "-" (list "adm_s_fmt_log_name"))
+          (vec "- @u8 - @u8" "-" (list "adm_s_store_handle_guard"))
+          (vec "- - @u8" "-" (list "adm_sp_s_errno_status"))
+          (vec "- - @i64" "-" (list "adm_s_store_policy"))
+          (vec "@u8 - - @i64" "-" (list "adm_s_open_ed_eval"))
+          (vec "@u8 - - @u64" "-" (list "adm_s_adrs_prefetch_targets"))
+          (vec "@u8 - - @u8" "-" (list "adm_s_path_norm_and_contain"))
+          (vec "@u8 - - - @u8" "-" (list "adm_s_store_fmt_name"))
+          (vec "@u8 - - - - @u8" "-" (list "adm_s_destroy_plan_editions"))
+          (vec "@u8 - - @u8 - @u8" "-" (list "adm_sp_s_ancestry_step"))
+          (vec "@u8 - - @u8 - @u8" "-" (list "adm_sp_s_destroy_actions"))
+          (vec "@u8 - - @u8 @u32" "-" (list "adm_sp_s_fault"))
+          ;; Byte-slice leaves over the adapter's word arrays, and one leaf that writes int64_t words which the adapter reads as
+          ;; unsigned ones.
+          (vec "@u8 - u8*>i64*" "-" (list "adm_sp_s_io_seed" "adm_sp_s_open_pins"))
+          (vec "@u8 - @u8 - u8*>i64*" "-" (list "adm_s_file_step"))
+          (vec "@u8 - - i64*>u64*" "-" (list "adm_s_getdents64_next"))
+          (vec "@u8 - - - - - @u8 - @u8" "-" (list "adm_sp_s_marker_rec"))
+          (vec "- - - - @u64 @u8" "-" (list "adm_sp_s_read_bound"))))
+
+  (def- c-scalar ((ty any)) -> str
+    (cond ((eq ty 'i64) "int64_t") ((eq ty 'u64) "uint64_t") ((eq ty 'i32) "int32_t") ((eq ty 'u32) "uint32_t") ((eq ty 'u8) "uint8_t")
+          ((eq ty 'void) "void") (t (cat "unknown_" (str ty)))))
+  ;; A type that no leaf has, so that a declaration that doesn't fit its row conflicts with the header.
+  (def- unfit () -> str "char *****")
+  ;; C type of Alien type ty under conversion conv.
+  (def- c-type ((ty any) (conv str)) -> str
+    (cond ((equal conv "-") (if (pairp ty) (cat (c-scalar (cadr ty)) " *") (c-scalar ty)))
+          ((or (equal conv "i64>i32") (equal conv "i64>u32")) (if (equal (str ty) (sub conv 4 7)) "int64_t" (unfit)))
+          ((equal conv "u8*>i64*") (if (equal (str ty) "(ptr i64 mut)") "uint8_t *" (unfit)))
+          ((equal conv "i64*>u64*") (if (equal (str ty) "(ptr u64 mut)") "int64_t *" (unfit)))
+          ((not (eq ty 'i64)) (unfit))
+          ((equal conv "@u8") "uint8_t *") ((equal conv "@u32") "uint32_t *") ((equal conv "@u64") "uint64_t *")
+          ((equal conv "@i64") "int64_t *") (t (unfit))))
+  ;; A row with more conversions than the declaration has parameters gives one unfit parameter more.
+  (def- c-params ((ps (list any)) (convs (list str))) -> (list str)
+    (cond ((null ps) (if (null convs) nil (list (unfit))))
+          (t (cons (c-type (cadr (car ps)) (conv-of convs)) (c-params (cdr ps) (rest-of convs))))))
+
+  ;; The prototype of declaration c.
+  (def- prototype ((c Sig)) -> str
+    (let ((ps (c-params (Sig-params c) (arg-convs (Sig-name c) (leaf-convs)))))
+      (cat (c-type (Sig-ret c) (ret-conv (Sig-name c) (leaf-convs))) " " (Sig-name c) "("
+           (if (null ps) "void" (string-join ps ", ")) ");\n")))
+  (def- prototypes ((cs (list Sig))) -> (list str)
+    (cond
+      ((null cs) nil)
+      ((ours? (car cs)) (cons (prototype (car cs)) (prototypes (cdr cs))))
+      (t (prototypes (cdr cs)))))
+
+  ;; The emitted headers hdrs without const, as -include options; their copies are in wd.
+  (def- plain-copies ((wd str) (hdrs (list str)) (i i64)) -> (list str) (!fs !fs-ro)
+    (if (null hdrs) nil
+      (let ((p (sh/path-join wd (cat "decl" (str i) ".h"))))
+        (write-file p (s/replace-all (read-file (car hdrs)) "const " ""))
+        (cons "-include" (cons p (plain-copies wd (cdr hdrs) (fx+ i 1)))))))
+
+  ;; End of the C name that starts at i.
+  (def- word-byte? ((x str) (i i64)) -> bool
+    (and (fx>= i 0) (fx< i (len x))
+         (let ((c (byte x i)))
+           (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))))
+  (def- word-end ((x str) (i i64)) -> i64 (if (word-byte? x i) (word-end x (fx+ i 1)) i))
+
+  ;; The names that the lines of err call conflicting types.
+  (def- conflicting ((lines (list str))) -> (list str)
+    (if (null lines) nil
+      (let ((i (s/index-of (car lines) "conflicting types for ")))
+        (if (fx< i 0) (conflicting (cdr lines))
+          (let ((from (string-find (car lines) "adm_" i)))
+            (cons (sub (car lines) from (word-end (car lines) from)) (conflicting (cdr lines))))))))
+
+  ;; The declarations of adapter text src that differ from the emitted headers, whose -include options are inc.
+  (def- leaf-drift ((wd str) (cc str) (inc (list str)) (src str)) -> (list str) (!fs !exec)
+    (let ((tu (sh/path-join wd "decl_tu.c")))
+      (write-file tu (string-join (prototypes (declared src)) ""))
+      (let* ((r (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Werror" "-include" "stdint.h") (append inc (list tu))) ""))
+             (bad (conflicting (s/split-lines (at r 2)))))
+        (if (and (null bad) (not (fx= (at r 0) 0))) (list (cat "the compiler failed: " (at r 2))) bad))))
+
+  ;; The names of cs, of our own project, that no header of texts declares.
+  (def- undeclared ((cs (list Sig)) (texts str)) -> (list str)
+    (cond ((null cs) nil)
+          ((and (ours? (car cs)) (not (s/contains texts (cat " " (Sig-name (car cs)) "("))))
+           (cons (Sig-name (car cs)) (undeclared (cdr cs) texts)))
+          (t (undeclared (cdr cs) texts))))
+
+  ;; The lines xs of header text without the preprocessor's own, which would read as part of the next declaration's result.
+  (def- no-directives ((xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((s/starts-with (s/trim (car xs)) "#") (no-directives (cdr xs))) (t (cons (car xs) (no-directives (cdr xs))))))
+
+  ;; ---- C prototypes by ABI type ----
+
+  ;; A prototype: the ABI type of each parameter and of the result: "ptr", "bool", "void", or "i" or "u" and the number of bits.
+  (struct Proto (params (list str)) (ret str) (variadic bool))
+
+  ;; Offset of the first "name (" at or after i that starts a word, or -1.
+  (def- find-call ((x str) (nm str) (i i64)) -> i64
+    (let ((k (string-find x nm i)))
+      (if (fx< k 0) -1
+        (let ((e (fx+ k (len nm))))
+          (if (and (not (word-byte? x (fx- k 1))) (or (string-eq-at x e "(") (string-eq-at x e " ("))) k
+            (find-call x nm e))))))
+  ;; Offset of the bracket that closes the one before i, with d more open.
+  (def- close-at ((x str) (i i64) (d i64)) -> i64
+    (cond ((fx>= i (len x)) i)
+          ((fx= (byte x i) 40) (close-at x (fx+ i 1) (fx+ d 1)))
+          ((fx= (byte x i) 41) (if (fx= d 0) i (close-at x (fx+ i 1) (fx- d 1))))
+          (t (close-at x (fx+ i 1) d))))
+  ;; The parts of x between the commas outside of brackets.
+  (def- split-params ((x str) (i i64) (from i64) (d i64) (acc (list str))) -> (list str)
+    (cond ((fx>= i (len x)) (reverse (cons (s/trim (sub x from i)) acc)))
+          ((fx= (byte x i) 40) (split-params x (fx+ i 1) from (fx+ d 1) acc))
+          ((fx= (byte x i) 41) (split-params x (fx+ i 1) from (fx- d 1) acc))
+          ((and (fx= (byte x i) 44) (fx= d 0)) (split-params x (fx+ i 1) (fx+ i 1) d (cons (s/trim (sub x from i)) acc)))
+          (t (split-params x (fx+ i 1) from d acc))))
+  ;; Offset after the last ";", "{" or "}" before i.
+  (def- decl-start ((x str) (i i64)) -> i64
+    (cond ((fx<= i 0) 0) ((not (null (member (sub x (fx- i 1) i) '(";" "{" "}")))) i) (t (decl-start x (fx- i 1)))))
+  ;; x without each attribute and its brackets.
+  (def- bare ((x str)) -> str
+    (let ((i (s/index-of x "__attribute__")))
+      (if (fx< i 0) x (bare (cat (sub x 0 i) (sub x (fx+ (close-at x (fx+ (string-find x "(" i) 1) 0) 1) (len x)))))))
+  (def- drop-words ((x str)) -> str
+    (string-join (kept (s/split-ws x)) " "))
+  (def- kept ((ws (list str))) -> (list str)
+    (cond ((null ws) nil)
+          ((member (car ws) '("extern" "__extension__" "static" "_Noreturn" "__restrict" "__restrict__" "const" "volatile")) (kept (cdr ws)))
+          (t (cons (car ws) (kept (cdr ws))))))
+  (def- arith-words () -> (list str) (list "void" "char" "short" "int" "long" "signed" "unsigned" "_Bool" "__signed__"))
+  ;; Words of types that no Alien type stands for. Without this list one of them would read as the name of a parameter.
+  (def- foreign-words () -> (list str)
+    (list "float" "double" "__int128" "__int128_t" "__uint128_t" "_Float16" "_Float32" "_Float64" "_Float128" "_Float32x" "_Float64x"
+          "__float80" "__float128" "__fp16" "__bf16" "_Complex" "__complex__" "_Imaginary" "_Decimal32" "_Decimal64" "_Decimal128" "_BitInt"))
+  (def- foreign? ((ws (list str))) -> bool (and (not (null ws)) (or (not (null (member (car ws) (foreign-words)))) (foreign? (cdr ws)))))
+  ;; The words of ws behind the arithmetic ones at its start.
+  (def- behind-arith ((ws (list str))) -> (list str)
+    (if (and (not (null ws)) (not (null (member (car ws) (arith-words))))) (behind-arith (cdr ws)) ws))
+  (def- arith-class ((ws (list str))) -> str
+    (cond ((member "void" ws) "void") ((member "_Bool" ws) "bool")
+          (t (cat (if (member "unsigned" ws) "u" "i")
+                  (cond ((member "char" ws) "8") ((member "short" ws) "16") ((member "long" ws) "64") (t "32"))))))
+  ;; ABI type of parameter or result text p, whose typedefs preprocessed text x declares. Text p is a type, in a parameter with or
+  ;; without a name behind it: arithmetic words, or one name of a typedef. A name that x doesn't declare, a foreign word and any
+  ;; further word give "?", which no Alien type and no conversion matches.
+  (def- abi-class ((x str) (p str)) -> str
+    (let* ((ws (s/split-ws (drop-words p))) (more (behind-arith ws)))
+      (cond ((or (s/contains p "*") (s/contains p "[")) "ptr")
+            ((or (null ws) (foreign? ws)) "?")
+            ((not (eq more ws)) (if (fx> (len more) 1) "?" (arith-class ws)))
+            ((fx> (len ws) 2) "?")
+            (t (typedef-class x (car ws) 0)))))
+  ;; ABI type of the typedef nm, from offset i of x. The enums of adm_types.h that reach a prototype have negative values: int.
+  (def- typedef-class ((x str) (nm str) (i i64)) -> str
+    (let ((k (string-find x (cat " " nm ";") i)))
+      (if (fx< k 0) (if (s/contains x (cat "typedef enum " nm " ")) "i32" "?")
+        (let ((d (drop-words (bare (sub x (decl-start x k) k)))))
+          (if (s/starts-with d "typedef ") (abi-class x (sub d 8 (len d))) (typedef-class x nm (fx+ k 1)))))))
+  (def- classes ((x str) (ps (list str))) -> (list str)
+    (cond ((null ps) nil)
+          ((or (equal (car ps) "...") (equal (car ps) "void")) (classes x (cdr ps)))
+          (t (cons (abi-class x (car ps)) (classes x (cdr ps))))))
+  ;; The prototype of C function nm in preprocessed text x, whose typedefs text types declares, or nil.
+  (def- proto-of ((x str) (types str) (nm str)) -> (? Proto)
+    (let ((k (find-call x nm 0)))
+      (if (fx< k 0) nil
+        (let* ((open (string-find x "(" k)) (close (close-at x (fx+ open 1) 0))
+               (ps (split-params (bare (sub x (fx+ open 1) close)) 0 0 0 nil)))
+          (make-Proto (classes types ps) (abi-class types (drop-words (bare (sub x (decl-start x k) k)))) (not (null (member "..." ps))))))))
+
+  ;; ABI type of Alien type ty.
+  (def- alien-class ((ty any)) -> str (cond ((not (pairp ty)) (str ty)) ((eq (car ty) 'ptr) "ptr") (t "?")))
+  (def- alien-classes ((ps (list any))) -> (list str)
+    (if (null ps) nil (cons (alien-class (cadr (car ps))) (alien-classes (cdr ps)))))
+
+  ;; True when Alien type a may stand for C type c under conversion conv, one of allowed. "?", a type that can't be read, fits
+  ;; nothing.
+  (def- conv-fits ((c str) (a str) (conv str) (allowed (list str))) -> bool
+    (cond ((or (equal c "?") (equal a "?")) nil)
+          ((equal conv "-") (equal a c))
+          ((not (member conv allowed)) nil)
+          ((equal conv "@") (and (equal c "ptr") (equal a "i64")))
+          (t (equal conv (cat c ">" a)))))
+
+  ;; True when parameters of Alien types as fit C parameters cs under convs. Past the fixed ones of a variadic function every
+  ;; argument is an integer.
+  (def- args-fit ((as (list str)) (cs (list str)) (convs (list str)) (allowed (list str)) (variadic bool)) -> bool
+    (cond ((and (null cs) (null as)) (null convs))
+          ((null as) nil)
+          ((null cs) (and variadic (not (null (member (car as) (list "i32" "u32" "i64" "u64"))))
+                          (args-fit (cdr as) nil convs allowed variadic)))
+          (t (and (conv-fits (car cs) (car as) (conv-of convs) allowed)
+                  (args-fit (cdr as) (cdr cs) (rest-of convs) allowed variadic)))))
+
+  ;; ---- Calls of the C library ----
+
+  ;; Calls of the C library that are not the same type on both sides.
+  (def- libc-convs () -> (list (vec any))
+    (list (vec "" "@" (list "__errno_location" "__errno" "__error" "malloc" "calloc"))
+          (vec "" "u64>i64" (list "os_proc_available_memory"))
+          (vec "i32>i64" "-" (list "close" "read" "pread" "fsync" "ftruncate" "fstat" "fstatvfs" "fdatasync" "dup"))
+          (vec "i32>i64" "@" (list "fdopendir"))
+          (vec "i32>i64 i32>i64" "-" (list "flock" "fcntl"))
+          (vec "i32>i64 u32>i64" "-" (list "fchmod"))
+          (vec "i32>i64 - i32>i64" "-" (list "lseek"))
+          (vec "i32>i64 - - i32>i64" "-" (list "posix_fadvise"))
+          (vec "i32>i64 @" "-" (list "pwrite"))
+          (vec "i32>i64 @ i32>i64" "-" (list "openat" "unlinkat"))
+          (vec "i32>i64 @ u32>i64" "-" (list "mkdirat"))
+          (vec "i32>i64 @ - i32>i64" "-" (list "fstatat"))
+          (vec "i32>i64 @ i32>i64 @" "-" (list "renameat"))
+          (vec "- - u32>i64" "-" (list "getrandom"))
+          (vec "@" "-" (list "stat" "munmap" "mincore" "free" "pthread_mutex_destroy" "pthread_mutex_lock" "pthread_mutex_unlock"
+                             "arc4random_buf" "rewinddir" "closedir"))
+          (vec "@" "@" (list "readdir"))
+          (vec "@" "u64>i64" (list "strlen" "strnlen"))
+          (vec "@" "@" (list "strndup"))
+          (vec "@ @" "-" (list "strcmp" "pthread_mutex_init"))
+          (vec "@ @" "@" (list "memcpy"))
+          (vec "@ i32>i64" "@" (list "memset" "strchr"))
+          (vec "@ i32>i64" "-" (list "open"))
+          (vec "@ - i32>i64" "-" (list "madvise"))
+          (vec "@ - i32>i64 i32>i64 i32>i64" "@" (list "mmap"))
+          (vec "@ @ - - u32>i64 i32>i64" "-" (list "setxattr"))
+          (vec "@ - - @" "-" (list "sysctlbyname"))))
+  ;; An int or a 32-bit unsigned C parameter takes the low half of an i64. A size_t result is a length of memory, below 2^63.
+  (def- libc-arg-convs () -> (list str) (list "@" "i32>i64" "u32>i64"))
+  (def- libc-ret-convs () -> (list str) (list "@" "u64>i64"))
+
+  ;; Apple's mode_t has 16 bits, which every mode that the adapter passes fits.
+  (def- family-convs ((apple bool)) -> (list (vec any))
+    (if apple
+      (cons (vec "i32>i64 u16>i64" "-" (list "fchmod")) (cons (vec "i32>i64 @ u16>i64" "-" (list "mkdirat")) (libc-convs)))
+      (libc-convs)))
+  (def- family-arg-convs ((apple bool)) -> (list str) (if apple (cons "u16>i64" (libc-arg-convs)) (libc-arg-convs)))
+
+  (def- call-fits ((c Sig) (p Proto) (apple bool)) -> bool
+    (and (args-fit (alien-classes (Sig-params c)) (Proto-params p) (arg-convs (Sig-name c) (family-convs apple)) (family-arg-convs apple)
+                   (Proto-variadic p))
+         (conv-fits (Proto-ret p) (alien-class (Sig-ret c)) (ret-conv (Sig-name c) (family-convs apple)) (libc-ret-convs))
+         (if (Proto-variadic p) (equal (Sig-variadic c) (len (Proto-params p))) (null (Sig-variadic c)))))
+
+  ;; Prototypes of the calls of one family that a host of the other family lacks or declares with other types, from the
+  ;; documentation of Linux, Bionic and Apple's systems. They use arithmetic words only, so they need no header.
+  (def- stand-ins ((apple bool)) -> str
+    (if apple
+      (cat "int *__error(void); int setxattr(const char *p, const char *n, const void *v, unsigned long s, unsigned int at, int o);"
+           " int sysctlbyname(const char *n, void *o, unsigned long *s, void *i, unsigned long is);"
+           " unsigned long os_proc_available_memory(void); void arc4random_buf(void *p, unsigned long n);"
+           " int fchmod(int fd, unsigned short mode); int mkdirat(int fd, const char *p, unsigned short mode);")
+      (cat "int *__errno_location(void); int *__errno(void); void arc4random_buf(void *p, unsigned long n); int fdatasync(int fd);"
+           " long getrandom(void *b, unsigned long n, unsigned int flags); int posix_fadvise(int fd, long off, long n, int advice);"
+           " long syscall(long nr, ...); int fchmod(int fd, unsigned int mode); int mkdirat(int fd, const char *p, unsigned int mode);")))
+
+  ;; The prototype of C library call nm for a target of family apple on a host of family host, whose headers are text x.
+  (def- library-proto ((x str) (host bool) (apple bool) (nm str)) -> (? Proto)
+    (if (equal host apple)
+      (or (proto-of x x nm) (proto-of (stand-ins apple) x nm))
+      (or (proto-of (stand-ins apple) x nm) (proto-of x x nm))))
+
+  ;; The C library calls of cs that don't fit their prototypes.
+  (def- library-drift ((x str) (host bool) (apple bool) (cs (list Sig))) -> (list str)
+    (cond ((null cs) nil)
+          ((ours? (car cs)) (library-drift x host apple (cdr cs)))
+          (t (let* ((nm (Sig-name (car cs))) (p (library-proto x host apple nm)) (rest (library-drift x host apple (cdr cs))))
+               (if (and p (call-fits (car cs) p apple)) rest (cons nm rest))))))
+
+  ;; ---- Definitions ----
+
+  ;; Definitions that are not the same type on both sides.
+  (def- def-convs () -> (list (vec any))
+    (list (vec "" "u8>i64" (list "adm_store_strongest_root_class"))
+          (vec "" "-" (list "adm_apple_proc_available_memory"))
+          (vec "@" "-" (list "adm_store_destroy" "adm_store_reset_faults" "adm_store_handle_discard_premmap" "adm_store_handle_close"))
+          (vec "@" "u8>i64" (list "adm_store_parse_mountinfo_class" "adm_store_detect_class"))
+          (vec "@" "u32>i64" (list "adm_store_handle_open_fd_count"))
+          (vec "@" "-" (list "adm_store_free_space" "adm_store_handle_free_space"))
+          (vec "@" "@" (list "adm_store_borrow_slot_buf"))
+          (vec "@" "i32>i64" (list "adm_store_handle_prepare_mutation" "adm_apple_exclude_backup" "adm_apple_set_protection"))
+          (vec "@ @" "-" (list "adm_store_release_slot_buf" "adm_store_vec_unlink_staged"))
+          (vec "@ @" "i32>i64" (list "adm_store_destroy_name" "adm_store_handle_flush_file" "adm_store_handle_close_file" "adm_store_handle_delete_file"))
+          (vec "@ u64>i64" "-" (list "adm_store_handle_set_active_log"))
+          (vec "@ u64>i64" "bool>i64" (list "adm_apple_read_boot_id"))
+          (vec "@ u64>i64" "i32>i64" (list "adm_store_random_bytes"))
+          (vec "@ @ @" "-" (list "adm_store_mark_data_quarantine" "adm_store_mark_intent_quarantine" "adm_store_mark_unmap_quarantine"))
+          (vec "@ @ @" "bool>i64" (list "adm_store_is_data_quarantined" "adm_store_is_intent_quarantined" "adm_store_is_unmap_quarantined"))
+          (vec "@ @ @" "i32>i64" (list "adm_store_init" "adm_store_handle_file_size"))
+          (vec "@ @ u64>i64" "bool>i64" (list "adm_store_boot_id"))
+          (vec "@ u64>i64 @" "i32>i64" (list "adm_store_handle_flush_log"))
+          (vec "@ bool>i32 @ @" "bool>i64" (list "adm_store_quar_has"))
+          (vec "@ @ @ @" "-" (list "adm_store_quar_mark"))
+          (vec "@ @ @ @" "i32>i64" (list "adm_store_open_edition" "adm_store_vec_export_preflight"))
+          (vec "- @ @" "i32>i64" (list "adm_store_vec_export_commit"))
+          (vec "@ - @ @ @" "i32>i64" (list "adm_store_classify_edition"))
+          (vec "@ - @ u64>i64" "i32>i64" (list "adm_store_handle_write_manifest_slot"))
+          (vec "@ @ - @" "i32>i64" (list "adm_store_handle_list_engine_files"))
+          (vec "@ @ @ bool>i32 @" "i32>i64" (list "adm_store_open_edition_v2"))
+          (vec "@ u64>i64 u64>i64 @ u64>i64" "i32>i64" (list "adm_store_handle_append_log"))
+          (vec "@ @ u64>i64 @ - @" "i32>i64" (list "adm_store_handle_read_file"))
+          (vec "@ @ u64>i64 @ - bool>i32" "i32>i64" (list "adm_store_handle_write_file"))
+          (vec "@ @ u64>i64 - @ @" "i32>i64" (list "adm_store_handle_mmap_segment"))
+          (vec "@ @ u64>i64 - @ @ @" "i32>i64" (list "adm_store_handle_take_premmap"))
+          (vec "@ @ - @ - @ @" "i32>i64" (list "adm_store_handle_read_small_ro"))
+          (vec "@ @ u8>u32 u8>u32 u64>i64 @ @" "i32>i64" (list "adm_store_create_edition"))
+          (vec "@ @ bool>i32 - @ @" "i32>i64" (list "adm_store_vec_split_and_check_parent"))
+          (vec "@ @ bool>i32 u64>i64 - @ @ @ u64>i64" "i32>i64" (list "adm_store_vec_open_and_stage"))))
+  ;; The adapter reads only the low bits of a narrow parameter, and reads a 64-bit unsigned one as signed, so that a number of 2^63
+  ;; or more is negative to it. C reads the low bits of a narrow result.
+  (def- def-arg-convs () -> (list str) (list "@" "u64>i64" "u8>u32" "bool>i32"))
+  (def- def-ret-convs () -> (list str) (list "@" "bool>i64" "u8>i64" "i32>i64" "u32>i64"))
+
+  ;; The names of adm_store.h and of the Apple hooks that begin at or after i of text x.
+  (def- public-names ((x str) (i i64) (acc (list str))) -> (list str)
+    (let ((k (string-find x "adm_" i)))
+      (if (fx< k 0) (reverse acc)
+        (let* ((e (word-end x k)) (nm (sub x k e)))
+          (if (and (not (word-byte? x (fx- k 1))) (or (string-eq-at x e "(") (string-eq-at x e " (")) (not (member nm acc))
+                   (or (s/starts-with nm "adm_store_") (s/starts-with nm "adm_apple_")))
+            (public-names x e (cons nm acc))
+            (public-names x e acc))))))
+
+  ;; The functions of names that the emitted header hdr doesn't define with types that fit those of C text pub under table tab.
+  (def- export-drift ((pub str) (hdr str) (names (list str)) (tab (list (vec any)))) -> (list str)
+    (if (null names) nil
+      ;; The emitted header uses only the integer types of stdint.h, which the public headers include.
+      (let* ((nm (car names)) (c (proto-of pub pub nm)) (a (proto-of hdr pub nm)) (rest (export-drift pub hdr (cdr names) tab)))
+        (if (and c a (args-fit (Proto-params a) (Proto-params c) (arg-convs nm tab) (def-arg-convs) nil)
+                 (conv-fits (Proto-ret c) (Proto-ret a) (ret-conv nm tab) (def-ret-convs)))
+          rest (cons nm rest)))))
+
+  ;; ---- Test hooks and callbacks ----
+
+  ;; The options of adm_posix_kit.aln under which the adapter has its test hooks.
+  (def- hook-opts () -> (list str) (list "inject" "hooks"))
+
+  ;; The closed list of test hooks, each with its conversions from those of definitions.
+  (def- hook-convs () -> (list (vec any))
+    (list (vec "" "@" (list "adm_test_pwrite_hook"))
+          (vec "" "-" (list "adm_test_reset_madv_counts"))
+          (vec "@ @ @" "-" (list "adm_test_get_madv_counts"))))
+  (def- hook-names ((tab (list (vec any)))) -> (list str) (if (null tab) nil (append (at (car tab) 2) (hook-names (cdr tab)))))
+
+  ;; The closed list of C callbacks: the record of the adapter with the c-fn signature (in lower case, as the reader gives names),
+  ;; the C typedef, and the conversions of the
+  ;; parameters and of the result. "@", a pointer that the adapter carries in an i64, is the only one.
+  (def- callbacks () -> (list (vec str))
+    (list (vec "writehook" "AdmPwriteHookFn" "- @ @" "-") (vec "stephook" "AdmStepHookFn" "@ @ @ @" "-")))
+  (def- callback-row ((nm str) (tab (list (vec str)))) -> (? (vec str))
+    (cond ((null tab) nil) ((equal (at (car tab) 0) nm) (car tab)) (t (callback-row nm (cdr tab)))))
+  (def- callback-names ((tab (list (vec str)))) -> (list str) (if (null tab) nil (cons (at (car tab) 0) (callback-names (cdr tab)))))
+
+  ;; The names of the public definitions among forms.
+  (def- definitions ((forms (list any))) -> (list str)
+    (if (null forms) nil
+      (let ((f (car forms)))
+        (if (and (pairp f) (eq (car f) 'def)) (cons (str (cadr f)) (definitions (cdr forms))) (definitions (cdr forms))))))
+
+  ;; The (record signature) of each field of record nm that is a C function.
+  (def- c-fns ((nm str) (fields (list any))) -> (list (pair str any))
+    (if (null fields) nil
+      (let ((f (car fields)))
+        (if (and (pairp f) (pairp (cadr f)) (eq (car (cadr f)) 'c-fn))
+          (cons (cons nm (cadr f)) (c-fns nm (cdr fields)))
+          (c-fns nm (cdr fields))))))
+  (def- signatures ((forms (list any))) -> (list (pair str any))
+    (if (null forms) nil
+      (let ((f (car forms)))
+        (if (and (pairp f) (eq (car f) 'struct-layout))
+          (append (c-fns (str (cadr f)) (cddr f)) (signatures (cdr forms)))
+          (signatures (cdr forms))))))
+
+  ;; The prototype of the C function pointer typedef nm in preprocessed text x, or nil.
+  (def- callback-proto ((x str) (nm str)) -> (? Proto)
+    (let* ((mark (cat "(*" nm ")")) (k (string-find x mark 0)))
+      (if (fx< k 0) nil
+        (let* ((open (string-find x "(" (fx+ k (len mark)))) (close (close-at x (fx+ open 1) 0))
+               (ps (split-params (bare (sub x (fx+ open 1) close)) 0 0 0 nil))
+               (head (drop-words (bare (sub x (decl-start x k) k)))))
+          (if (s/starts-with head "typedef ")
+            (make-Proto (classes x ps) (abi-class x (sub head 8 (len head))) (not (null (member "..." ps))))
+            nil)))))
+
+  ;; True when c-fn signature sig, (c-fn params -> result), fits its row and the typedef in C text x.
+  (def- callback-fits ((x str) (row (? (vec str))) (sig any)) -> bool
+    (let ((p (if row (callback-proto x (at row 1)) nil)))
+      (if (and row p)
+        (and (not (Proto-variadic p))
+             (args-fit (alien-classes (cadr sig)) (Proto-params p) (s/split-ws (at row 2)) (list "@") nil)
+             (conv-fits (Proto-ret p) (alien-class (nth 3 sig)) (at row 3) (list "@")))
+        nil)))
+  ;; The records of sigs whose signature isn't listed or doesn't fit.
+  (def- callback-drift ((x str) (sigs (list (pair str any)))) -> (list str)
+    (cond ((null sigs) nil)
+          ((callback-fits x (callback-row (car (car sigs)) (callbacks)) (cdr (car sigs))) (callback-drift x (cdr sigs)))
+          (t (cons (car (car sigs)) (callback-drift x (cdr sigs))))))
+
+  (def- firsts ((xs (list (pair str any)))) -> (list str) (if (null xs) nil (cons (car (car xs)) (firsts (cdr xs)))))
+
+  ;; The names of xs that ys lacks.
+  (def- lacking ((xs (list str)) (ys (list str))) -> (list str)
+    (cond ((null xs) nil) ((member (car xs) ys) (lacking (cdr xs) ys)) (t (cons (car xs) (lacking (cdr xs) ys)))))
+
+  ;; The callbacks of adapter source src whose signature isn't listed or doesn't fit the typedef in C text x, and "c-fn" when a
+  ;; signature of the text was not read.
+  (def- callbacks-drift ((x str) (src str)) -> (list str)
+    (let ((sigs (signatures (parse-lisp src))))
+      (append (if (fx= (len sigs) (fx- (len (s/split-str src "(c-fn ")) 1)) nil (list "c-fn")) (callback-drift x sigs))))
+
+  ;; What is wrong with the definitions of adapter source src, which emits header hdr: a build without test hooks defines public
+  ;; functions only, and one with them also defines every hook of the list, as the C text x of the hooks declares it.
+  (def- definitions-drift ((pub str) (x str) (src str) (hdr str) (hooked bool)) -> (list str)
+    (let* ((public (public-names pub 0 nil)) (hooks (if hooked (hook-names (hook-convs)) nil))
+           (defs (definitions (parse-lisp src))))
+      (append (lacking defs (append public hooks))
+        (append (lacking hooks defs)
+                (export-drift x (string-join (no-directives (s/split-lines hdr)) " ") hooks (hook-convs))))))
+  ;; Both of the above for a build with the test hooks.
+  (def- hook-drift ((pub str) (x str) (src str) (hdr str)) -> (list str)
+    (append (definitions-drift pub x src hdr t) (callbacks-drift x src)))
+
+  ;; ---- Builds and parts ----
+
+  (def- apple? ((tgt str)) -> bool (s/starts-with tgt "aarch64-apple-"))
+  ;; The options of the checked builds of target tgt. Apple's systems are portable already.
+  (def- builds-of ((tgt str)) -> (list (list str))
+    (cons nil (cons (hook-opts) (if (apple? tgt) nil (list (list "readdir" "no-fadvise"))))))
+  (def- hooked? ((opts (list str))) -> bool (not (null (member "inject" opts))))
+
+  ;; The flags of each checked build.
+  (def- target-builds ((tgt str) (builds (list (list str)))) -> (list (list str))
+    (if (null builds) nil (cons (px/flags-of tgt (car builds)) (target-builds tgt (cdr builds)))))
+  (def- build-flags ((tgts (list str))) -> (list (list str))
+    (if (null tgts) nil (append (target-builds (car tgts) (builds-of (car tgts))) (build-flags (cdr tgts)))))
+  ;; For each part among lines ls, the flags of all the parts that it is in, itself last.
+  (def- part-conditions ((ls (list str)) (open (list str))) -> (list (list str))
+    (if (null ls) nil
+      (let ((b (s/trim (car ls))))
+        (cond ((s/starts-with b ";; [if ")
+               (let ((now (cons (sub b 7 (fx- (len b) 1)) open))) (cons (reverse now) (part-conditions (cdr ls) now))))
+              ((equal b ";; [end]") (part-conditions (cdr ls) (if (null open) nil (cdr open))))
+              (t (part-conditions (cdr ls) open))))))
+  (def- among? ((need (list str)) (builds (list (list str)))) -> bool
+    (and (not (null builds)) (or (null (lacking need (car builds))) (among? need (cdr builds)))))
+  (def- outside ((parts (list (list str))) (builds (list (list str)))) -> (list str)
+    (cond ((null parts) nil) ((among? (car parts) builds) (outside (cdr parts) builds))
+          (t (cons (string-join (car parts) "+") (outside (cdr parts) builds)))))
+  ;; The parts of adapter text that no checked build has, each as its flags joined with "+".
+  (def- unwitnessed ((text str)) -> (list str) (outside (part-conditions (s/split-lines text) nil) (build-flags (targets))))
+
+  ;; The records of the adapter text's callbacks in any checked build of targets tgts.
+  (def- seen-in ((text str) (tgt str) (builds (list (list str)))) -> (list str)
+    (if (null builds) nil
+      (append (firsts (signatures (parse-lisp (px/source-of text tgt (car builds))))) (seen-in text tgt (cdr builds)))))
+  (def- seen-callbacks ((text str) (tgts (list str))) -> (list str)
+    (if (null tgts) nil (append (seen-in text (car tgts) (builds-of (car tgts))) (seen-callbacks text (cdr tgts)))))
+
+  ;; ---- Negative controls ----
+
+  ;; Planted faults of a declaration: what it changes in the adapter's text, and the function that must be refused.
+  (def- decl-faults () -> (list (vec str))
+    (list (vec "(extern-c adm_s_fmt_log_name ((seq i64) (d_p8 i64) (n i64))" "(extern-c adm_s_fmt_log_name ((seq i64) (d_p8 i64))" "adm_s_fmt_log_name")
+          (vec "(extern-c adm_s_ed_flow ((q i64) (rc i64))" "(extern-c adm_s_ed_flow ((q i64) (rc i32))" "adm_s_ed_flow")
+          (vec "(extern-c adm_s_ed_flow ((q i64) (rc i64)) -> i64" "(extern-c adm_s_ed_flow ((q i64) (rc i64)) -> i32" "adm_s_ed_flow")
+          (vec "(size i64) (out_pu64 i64))" "(size i64) (out_pu64 (ptr u8 mut)))" "adm_s_adrs_prefetch_targets")
+          (vec "(out (ptr u64 mut))) -> i64 \"adm_sp_s_eff_boot\")" "(out (ptr i64 mut))) -> i64 \"adm_sp_s_eff_boot\")" "adm_sp_s_eff_boot")
+          (vec "(extern-c adm_s_check_io_span ((off i64)" "(extern-c adm_s_check_io_span ((off u64)" "adm_s_check_io_span")
+          (vec "(out_pi64 i64)) -> i64 \"adm_s_store_policy\")" "(out_pi64 i64)) -> i32 \"adm_s_store_policy\")" "adm_s_store_policy")
+          (vec "(extern-c c_pwrite ((fd i64) (p_p8 i64) (n u64)" "(extern-c c_pwrite ((fd i64) (p_p8 i64) (n u32)" "pwrite")
+          (vec "(extern-c c_pwrite ((fd i64) (p_p8 i64) (n u64)" "(extern-c c_pwrite ((fd i64) (p_p8 i64) (n i64)" "pwrite")
+          (vec "(extern-c c_open ((path_p8 i64)" "(extern-c c_open ((path_p8 u64)" "open")
+          (vec "(extern-c c_close ((fd i64))" "(extern-c c_close ((fd (ptr u8 mut)))" "close")
+          (vec "(extern-c c_fstatvfs ((fd i64) (v (ptr u64 mut)))" "(extern-c c_fstatvfs ((fd i64) (v i32))" "fstatvfs")
+          (vec "(extern-c c_getpid () -> i32" "(extern-c c_getpid () -> u32" "getpid")
+          (vec "((s_p8 i64)) -> i64 \"strlen\")" "((s_p8 i64)) -> i32 \"strlen\")" "strlen")
+          (vec "(off i64)) -> i64 \"mmap\")" "(off i64)) -> i32 \"mmap\")" "mmap")
+          (vec "((m_ps i64)) -> i32 \"pthread_mutex_destroy\")" "((m_ps i64) (x i64)) -> i32 \"pthread_mutex_destroy\")" "pthread_mutex_destroy")))
+  ;; Changes of parameter names alone, which the check must accept: names decide nothing.
+  (def- renames () -> (list (vec str))
+    (list (vec "((p_p8 i64) (n i64) (crc i64))" "((n i64) (p_pu64 i64) (crc_ps i64))" "")
+          (vec "(extern-c c_pwrite ((fd i64) (p_p8 i64)" "(extern-c c_pwrite ((p_p8 i64) (fd i64)" "")
+          (vec "(extern-c c_open ((path_p8 i64)" "(extern-c c_open ((path i64)" "")))
+  ;; Planted faults of declarations that only the Apple sources have.
+  (def- apple-decl-faults () -> (list (vec str))
+    (list (vec "(extern-c adm_codec_s_cpu ((hw i64))" "(extern-c adm_codec_s_cpu ((hw i32))" "adm_codec_s_cpu")))
+  ;; Planted faults of the adapter's emitted header.
+  (def- export-faults () -> (list (vec str))
+    (list (vec "int64_t buf, uint64_t n, int64_t got)" "int64_t buf, uint32_t n, int64_t got)" "adm_store_handle_read_file")
+          (vec "int64_t buf, uint64_t n, int64_t got)" "int64_t buf, int64_t n, int64_t got)" "adm_store_handle_read_file")
+          (vec "int64_t buf, uint64_t n, int64_t got)" "uint64_t buf, uint64_t n, int64_t got)" "adm_store_handle_read_file")
+          (vec "adm_store_destroy_name(int64_t s, int64_t raw)" "adm_store_destroy_name(int64_t s)" "adm_store_destroy_name")
+          (vec "int64_t adm_store_detect_class(int64_t s)" "void adm_store_detect_class(int64_t s)" "adm_store_detect_class")
+          (vec "int32_t name_fd" "int64_t name_fd" "adm_store_classify_edition")
+          (vec "adm_apple_exclude_backup(int64_t path)" "adm_apple_exclude_backup(int32_t path)" "adm_apple_exclude_backup")
+          (vec "int64_t adm_apple_set_protection(int64_t path)" "void adm_apple_set_protection(int64_t path)" "adm_apple_set_protection")
+          (vec "uint64_t adm_apple_proc_available_memory(void)" "int64_t adm_apple_proc_available_memory(void)" "adm_apple_proc_available_memory")
+          (vec "adm_apple_read_boot_id(int64_t out, int64_t cap)" "adm_apple_read_boot_id(int64_t out, int32_t cap)" "adm_apple_read_boot_id")))
+  ;; Planted faults of the public headers: a change of signedness, and a number that becomes a pointer.
+  (def- public-faults () -> (list (vec str))
+    (list (vec "const char *fname, uint64_t max_bytes" "const char *fname, int64_t max_bytes" "adm_store_handle_read_small_ro")
+          (vec "uint64_t log_seq, uint64_t lsn" "const char *log_seq, uint64_t lsn" "adm_store_handle_append_log")))
+
+  ;; Planted faults of the test hooks' emitted header, of their C declarations, and of the callbacks' signatures. Each list
+  ;; names what must be refused.
+  (def- hook-header-faults () -> (list (vec str))
+    (list (vec "int64_t adm_test_pwrite_hook(void)" "int32_t adm_test_pwrite_hook(void)" "adm_test_pwrite_hook")
+          (vec "void adm_test_reset_madv_counts(void)" "void adm_test_reset_madv_counts(int64_t n)" "adm_test_reset_madv_counts")
+          (vec "int64_t random, int64_t willneed)" "int64_t random, int32_t willneed)" "adm_test_get_madv_counts")))
+  (def- hook-c-faults () -> (list (vec str))
+    (list (vec "uint64_t *willneed_out" "uint64_t willneed_out" "adm_test_get_madv_counts")
+          (vec "uint64_t *willneed_out" "struct unlisted willneed_out" "adm_test_get_madv_counts")
+          (vec "(*AdmPwriteHookFn)(int, const char *, const uint8_t *, size_t," "(*AdmPwriteHookFn)(int, const char *, const uint8_t *, unlisted_t,"
+               "writehook")))
+  (def- hook-source-faults () -> (list (vec str))
+    (list (vec "(n u64) (off u64) (err (ptr i32 mut)" "(n u32) (off u64) (err (ptr i32 mut)" "writehook")
+          (vec "(err (ptr i32 mut) :borrowed)) -> i64" "(err (ptr i32 mut) :borrowed)) -> i32" "writehook")
+          (vec "(c-fn ((ctx i64) (tag i64)" "(c-fn ((ctx i64) (tag u64)" "stephook")
+          (vec "(struct-layout StepHook " "(struct-layout Unlisted (fn (c-fn () -> void)))\n(struct-layout StepHook " "unlisted")
+          (vec "(def adm_store_destroy " "(def adm_test_unlisted () -> i64 (return 0))\n(def adm_store_destroy "
+               "adm_test_unlisted")))
+
+  ;; A block of the adapter's own text, ahead of a section that every build has.
+  (def- block ((flags (list str)) (body str) (refusal str)) -> (vec str)
+    (let ((mark ";; ---- Reads, writes and flushes ----"))
+      (vec mark (cat (opens flags) body "\n" (closes flags) mark) refusal)))
+  (def- opens ((flags (list str))) -> str (if (null flags) "" (cat ";; [if " (car flags) "]\n" (opens (cdr flags)))))
+  (def- closes ((flags (list str))) -> str (if (null flags) "" (cat ";; [end]\n" (closes (cdr flags)))))
+  ;; Faults that only one kind of build has, each refused only if that build is checked for its kind of declaration.
+  (def- build-faults () -> (list (vec str))
+    (list (block (list "inject") "(extern-c c_planted ((fd (ptr u8 mut))) -> i32 \"close\")" "close")
+          (block (list "noinject") "(struct-layout Unlisted (fn (c-fn () -> void)))" "unlisted")
+          (block (list "linux" "readdir") "(extern-c c_planted ((fd i64)) -> i64 \"dup\")" "dup")))
+  ;; Prototypes with types that can't be read, put in front of the host's. Each would fit its call if the words that aren't
+  ;; arithmetic ones were dropped.
+  (def- type-faults () -> (list (vec str))
+    (list (vec "" "long double getrandom(void *b, unsigned long n, unsigned int flags); " "getrandom")
+          (vec "" "int ftruncate(int fd, long double n); " "ftruncate")
+          (vec "" "typedef long double planted_t; int ftruncate(int fd, planted_t n); " "ftruncate")
+          (vec "" "int fchmod(int fd, unsigned __int128 mode); " "fchmod")
+          (vec "" "int fchmod(int fd, unsigned int planted mode); " "fchmod")))
+  ;; The declarations among cs that call nm.
+  (def- calls-of ((nm str) (cs (list Sig))) -> (list Sig)
+    (cond ((null cs) nil) ((equal (Sig-name (car cs)) nm) (cons (car cs) (calls-of nm (cdr cs)))) (t (calls-of nm (cdr cs)))))
+
+  ;; What macOS declares of the adapter's calls, as far as it differs from the stand-ins: a stand-in for a host of the Apple
+  ;; family, in which mode_t has 16 bits, syscall returns int and several Linux calls don't exist.
+  (def- darwin-like () -> str
+    (cat "typedef unsigned long size_t; typedef long ssize_t; typedef long long off_t; typedef unsigned short mode_t; typedef int pid_t;"
+         " int *__error(void); int open(const char *, int, ...); int openat(int, const char *, int, ...); int fcntl(int, int, ...);"
+         " int close(int); ssize_t read(int, void *, size_t); ssize_t pread(int, void *, size_t, off_t);"
+         " ssize_t pwrite(int, const void *, size_t, off_t); int fsync(int); int ftruncate(int, off_t); off_t lseek(int, off_t, int);"
+         " int dup(int); pid_t getpid(void); int syscall(int, ...); int fchmod(int, mode_t); int mkdirat(int, const char *, mode_t);"
+         " int unlinkat(int, const char *, int); int renameat(int, const char *, int, const char *); int flock(int, int);"
+         " int stat(const char *, struct stat *); int fstat(int, struct stat *); int fstatat(int, const char *, struct stat *, int);"
+         " int fstatvfs(int, struct statvfs *); void *mmap(void *, size_t, int, int, int, off_t); int munmap(void *, size_t);"
+         " int madvise(void *, size_t, int); int mincore(const void *, size_t, char *); void *malloc(size_t);"
+         " void *calloc(size_t, size_t); void free(void *); void *memcpy(void *, const void *, size_t);"
+         " void *memset(void *, int, size_t); size_t strlen(const char *); size_t strnlen(const char *, size_t);"
+         " char *strndup(const char *, size_t); char *strchr(const char *, int); int strcmp(const char *, const char *);"
+         " int pthread_mutex_init(pthread_mutex_t *, const pthread_mutexattr_t *); int pthread_mutex_destroy(pthread_mutex_t *);"
+         " int pthread_mutex_lock(pthread_mutex_t *); int pthread_mutex_unlock(pthread_mutex_t *); DIR *fdopendir(int);"
+         " void rewinddir(DIR *); struct dirent *readdir(DIR *); int closedir(DIR *); void arc4random_buf(void *, size_t);"))
+  ;; The C library calls of every checked build of targets tgts that don't fit on a host of the Apple family with headers x.
+  (def- apple-host-drift ((root str) (x str) (tgts (list str))) -> (list str) !fs-ro
+    (if (null tgts) nil
+      (append (apple-host-builds root x (car tgts) (builds-of (car tgts))) (apple-host-drift root x (cdr tgts)))))
+  (def- apple-host-builds ((root str) (x str) (tgt str) (builds (list (list str)))) -> (list str) !fs-ro
+    (if (null builds) nil
+      (append (library-drift x t (apple? tgt) (declared (px/source root tgt (car builds))))
+              (apple-host-builds root x tgt (cdr builds)))))
+
+  ;; Text x with fault f planted in the only place that has its old text, or nil.
+  (def- planted ((x str) (f (vec str))) -> (? str)
+    (let ((parts (s/split-str x (at f 0)))) (if (fx= (len parts) 2) (cat (car parts) (at f 1) (cadr parts)) nil)))
+  ;; True iff got names exactly the function of fault f.
+  (def- refused ((f (vec str)) (got (list str))) -> bool !io
+    (or (equal got (list (at f 2)))
+        (progn (print-err (cat "[FAIL] adapter declaration fault " (at f 1) ": refused \"" (string-join got " ") "\", want " (at f 2))) nil)))
+
+  ;; ---- The check ----
+
+  ;; The headers includes of this host and of core after the preprocessor, with the further macros defs, or "" after a failure.
+  (def- expanded ((cc str) (core str) (defs (list str)) (includes (list str))) -> str (!io !exec)
+    (let ((r (sh/exec-cmd (append (append (list cc "-std=c11" "-D_GNU_SOURCE" "-E" "-P" (cat "-I" core)) defs)
+                                  (append (dash-include includes) (list "-x" "c" "/dev/null"))) "")))
+      (if (fx= (at r 0) 0) (string-join (no-directives (s/split-lines (at r 1))) " ") (progn (print-err (at r 2)) ""))))
+  (def- dash-include ((xs (list str))) -> (list str) (if (null xs) nil (cons "-include" (cons (car xs) (dash-include (cdr xs))))))
+
+  ;; The header that the adapter of target tgt with options opts emits, or "".
+  (def- adapter-header ((root str) (wd str) (tgt str) (opts (list str))) -> str (!io !fs !fs-ro !exec)
+    (let* ((obj (sh/path-join wd (cat (string-join (cons "decl" (cons tgt opts)) "-") ".o"))) (hdr (cat obj ".h"))
+           (r (sh/exec-cmd (px/step root tgt opts (list "--emit-header" hdr) obj) "")))
+      (if (fx= (at r 0) 0) (read-file hdr) (progn (print-err (cat "[FAIL] adapter for " tgt ": " (at r 1) (at r 2))) ""))))
+
+  ;; What one target's check needs: the headers in front of the prototypes, the C library's, the public ones and those of the test
+  ;; hooks and callbacks, and whether the host is of the Apple family.
+  (struct Env (inc (list str)) (texts str) (library str) (public str) (hooks str) (apple-host bool))
+
+  ;; The public functions that the emitted header hdr doesn't match in the public headers pub.
+  (def- def-drift ((pub str) (hdr str)) -> (list str)
+    (export-drift pub (string-join (no-directives (s/split-lines hdr)) " ") (public-names pub 0 nil) (def-convs)))
+
+  ;; The declarations and callbacks of adapter source src for target tgt that don't match.
+  (def- decl-drift ((wd str) (cc str) (e Env) (tgt str) (src str)) -> (list str) (!fs !exec)
+    (let ((cs (declared src)))
+      (append (unread src cs)
+        (append (undeclared cs (Env-texts e))
+          (append (leaf-drift wd cc (Env-inc e) src)
+            (append (library-drift (Env-library e) (Env-apple-host e) (apple? tgt) cs) (callbacks-drift (Env-hooks e) src)))))))
+
+  ;; Everything that is wrong with the build of target tgt with options opts, and the number of declarations, definitions and
+  ;; callbacks in it.
+  (def- check-build ((root str) (wd str) (cc str) (e Env) (tgt str) (opts (list str))) -> (pair (list str) i64)
+        (!io !fs !fs-ro !exec)
+    (let* ((src (px/source root tgt opts)) (hdr (adapter-header root wd tgt opts)) (hooked (hooked? opts))
+           (drift (append (decl-drift wd cc e tgt src)
+                    (append (def-drift (Env-public e) hdr) (definitions-drift (Env-public e) (Env-hooks e) src hdr hooked)))))
+      (cons drift (fx+ (len (declared src))
+                       (fx+ (len (definitions (parse-lisp src))) (len (signatures (parse-lisp src))))))))
+
+  ;; Number of builds of target tgt that don't match, and the number of entries in all of them.
+  (def- check-builds ((root str) (wd str) (cc str) (e Env) (tgt str) (builds (list (list str))) (bad i64) (seen i64)) -> (pair i64 i64)
+        (!io !fs !fs-ro !exec)
+    (if (null builds) (cons bad seen)
+      (let* ((r (check-build root wd cc e tgt (car builds))) (drift (car r)))
+        (if (null drift) nil
+          (print-err (cat "[FAIL] adm_store_posix_s.als entry points of " (string-join (cons tgt (car builds)) " ") ": "
+                          (string-join drift " "))))
+        (check-builds root wd cc e tgt (cdr builds) (if (null drift) bad (fx+ bad 1)) (fx+ seen (cdr r))))))
+  (def- check-targets ((root str) (wd str) (cc str) (e Env) (tgts (list str)) (bad i64) (seen i64)) -> (pair i64 i64)
+        (!io !fs !fs-ro !exec)
+    (if (null tgts) (cons bad seen)
+      (let ((r (check-builds root wd cc e (car tgts) (builds-of (car tgts)) bad seen)))
+        (check-targets root wd cc e (cdr tgts) (car r) (cdr r)))))
+
+  ;; The names of xs, each once.
+  (def- once ((xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((member (car xs) (cdr xs)) (once (cdr xs))) (t (cons (car xs) (once (cdr xs))))))
+  ;; What the checked builds of the host's own target refuse in adapter text.
+  (def- text-drift ((wd str) (cc str) (e Env) (text str) (builds (list (list str)))) -> (list str) (!fs !exec)
+    (if (null builds) nil
+      (append (decl-drift wd cc e "x86-64-linux" (px/source-of text "x86-64-linux" (car builds)))
+              (text-drift wd cc e text (cdr builds)))))
+  (def- build-faults-refused ((wd str) (cc str) (e Env) (text str) (fs (list (vec str)))) -> bool (!io !fs !exec)
+    (or (null fs)
+        (let ((x (planted text (car fs))))
+          (and (refused (car fs) (if (null x) (list "its site is missing or ambiguous")
+                                  (once (text-drift wd cc e x (builds-of "x86-64-linux")))))
+               (build-faults-refused wd cc e text (cdr fs))))))
+  (def- type-faults-refused ((x str) (cs (list Sig)) (fs (list (vec str)))) -> bool !io
+    (or (null fs)
+        (and (refused (car fs) (library-drift (cat (at (car fs) 1) x) nil nil (calls-of (at (car fs) 2) cs)))
+             (type-faults-refused x cs (cdr fs)))))
+
+  (def- decl-faults-refused ((wd str) (cc str) (e Env) (tgt str) (src str) (fs (list (vec str)))) -> bool (!io !fs !exec)
+    (or (null fs)
+        (let ((x (planted src (car fs))))
+          (and (refused (car fs) (if (null x) (list "its site is missing or ambiguous") (decl-drift wd cc e tgt x)))
+               (decl-faults-refused wd cc e tgt src (cdr fs))))))
+  (def- renames-accepted ((wd str) (cc str) (e Env) (src str) (fs (list (vec str)))) -> bool (!io !fs !exec)
+    (or (null fs)
+        (let* ((x (planted src (car fs)))
+               (got (if (null x) (list "its site is missing or ambiguous") (decl-drift wd cc e "x86-64-linux" x))))
+          (if (null got) (renames-accepted wd cc e src (cdr fs))
+            (progn (print-err (cat "[FAIL] adapter parameter rename " (at (car fs) 1) ": refused \"" (string-join got " ") "\"")) nil)))))
+  (def- export-faults-refused ((pub str) (hdr str) (fs (list (vec str)))) -> bool !io
+    (or (null fs)
+        (let ((x (planted hdr (car fs))))
+          (and (refused (car fs) (if (null x) (list "its site is missing or ambiguous") (def-drift pub x)))
+               (export-faults-refused pub hdr (cdr fs))))))
+  (def- public-faults-refused ((pub str) (hdr str) (fs (list (vec str)))) -> bool !io
+    (or (null fs)
+        (let ((x (planted pub (car fs))))
+          (and (refused (car fs) (if (null x) (list "its site is missing or ambiguous") (def-drift x hdr)))
+               (public-faults-refused pub hdr (cdr fs))))))
+
+  (def- hook-header-faults-refused ((x str) (hooked str) (pub str) (hdr str) (fs (list (vec str)))) -> bool !io
+    (or (null fs)
+        (let ((y (planted hdr (car fs))))
+          (and (refused (car fs) (if (null y) (list "its site is missing or ambiguous") (hook-drift pub x hooked y)))
+               (hook-header-faults-refused x hooked pub hdr (cdr fs))))))
+  (def- hook-c-faults-refused ((x str) (hooked str) (pub str) (hdr str) (fs (list (vec str)))) -> bool !io
+    (or (null fs)
+        (let ((y (planted x (car fs))))
+          (and (refused (car fs) (if (null y) (list "its site is missing or ambiguous") (hook-drift pub y hooked hdr)))
+               (hook-c-faults-refused x hooked pub hdr (cdr fs))))))
+  (def- hook-source-faults-refused ((x str) (hooked str) (pub str) (hdr str) (fs (list (vec str)))) -> bool !io
+    (or (null fs)
+        (let ((y (planted hooked (car fs))))
+          (and (refused (car fs) (if (null y) (list "its site is missing or ambiguous") (hook-drift pub x y hdr)))
+               (hook-source-faults-refused x hooked pub hdr (cdr fs))))))
+  ;; A build without options must define no test hook, and a part that no checked build has must be refused: under a new flag,
+  ;; and under two flags that only different builds have.
+  (def- closed-faults-refused ((x str) (src str) (pub str) (hdr str) (text str)) -> bool !io
+    (let ((leaked (cat src "(def adm_test_reset_madv_counts () -> void (return))\n")))
+      (and (not (conv-fits "?" "?" "-" nil))
+           (refused (vec "" "a test hook in a product build" "adm_test_reset_madv_counts")
+                    (definitions-drift pub x leaked hdr nil))
+           (refused (vec "" "a part under a new flag" "unlisted") (unwitnessed (cat text ";; [if unlisted]\n;; [end]\n")))
+           (refused (vec "" "a part that no one build has" "apple+getdents")
+                    (unwitnessed (cat text ";; [if apple]\n;; [if getdents]\n;; [end]\n;; [end]\n"))))))
+
+  ;; The functions of the conversion tables that no target's source declares or defines.
+  (def- stale-rows ((root str)) -> (list str) !fs-ro
+    (let ((x (all-sources root (targets))))
+      (append (stale x (leaf-convs) "\"" "\"") (append (stale x (libc-convs) "\"" "\"") (stale x (def-convs) "(def " " ")))))
+  (def- all-sources ((root str) (tgts (list str))) -> str !fs-ro
+    (if (null tgts) "" (cat (px/source root (car tgts) nil) (all-sources root (cdr tgts)))))
+
+  ;; Check every entry point of the adapter for every target against hdrs, the headers that the leaves and the codec emit, and
+  ;; show that planted faults are refused. 0 when all of it holds.
+  (def run-adapter-decl-check ((root str) (wd str) (cc str) (hdrs (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((core (sh/path-join root "ext/db_mobile/core"))
+           (hooks-h (sh/path-join wd "decl_apple_hooks.h"))
+           (hooks (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--verify-ir" "--allow-extern-leaf" "adm_sp_s_boot_take:4"
+                                     "--target" "aarch64-apple-ios" "--file" (sh/path-join core "adm_apple_hooks_s.als")
+                                     "--emit-header" hooks-h "--out-obj" (sh/path-join wd "decl_apple_hooks.o")) ""))
+           (library (expanded cc core nil (list "errno.h" "fcntl.h" "unistd.h" "stdio.h" "stdlib.h" "string.h" "dirent.h" "pthread.h" "sys/file.h"
+                                            "sys/mman.h" "sys/random.h" "sys/stat.h" "sys/statvfs.h" "sys/syscall.h" "stdint.h")))
+           (hooks-decl (sh/path-join wd "decl_hooks_c.h"))
+           (_w (write-file hooks-decl (wa/hooks)))
+           (public (expanded cc core nil (list "adm_store.h" hooks-decl)))
+           (test-decl (sh/path-join wd "decl_test_hooks_c.h"))
+           (_w2 (write-file test-decl (wa/test-hooks)))
+           (test (expanded cc core (list "-DADM_ENABLE_TEST_HOOKS")
+                           (list "stdint.h" "stddef.h" "sys/types.h" "adm_store.h" "adm_core.h" test-decl))))
+      (if (or (not (fx= (at hooks 0) 0)) (equal library "") (equal public "") (equal test ""))
+        (progn (print-err (cat "[FAIL] adapter declarations: no headers " (at hooks 2))) 1)
+        (let* ((all (append hdrs (list hooks-h)))
+               (host (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
+               (e (make-Env (plain-copies wd all 0) (read-all all) library public test host))
+               (r (check-targets root wd cc e (targets) 0 0))
+               (old (stale-rows root))
+               (text (read-file (px/source-path root)))
+               (flags (unwitnessed text))
+               (unseen (lacking (callback-names (callbacks)) (seen-callbacks text (targets))))
+               (apple (once (apple-host-drift root (darwin-like) (targets)))))
+          (cond
+            ((not (null old)) (progn (print-err (cat "[FAIL] adapter conversion tables name no function: " (string-join old " "))) 1))
+            ((not (null flags))
+             (progn (print-err (cat "[FAIL] adapter parts that no checked build has: " (string-join flags " "))) 1))
+            ((not (null unseen))
+             (progn (print-err (cat "[FAIL] adapter callbacks that no checked build has: " (string-join unseen " "))) 1))
+            ((not (null apple))
+             (progn (print-err (cat "[FAIL] adapter calls on an Apple host: " (string-join apple " "))) 1))
+            ((not (fx= (car r) 0)) 1)
+            (t
+              (let ((plain (px/source root "x86-64-linux" nil)) (hdr (adapter-header root wd "x86-64-linux" nil))
+                    (hooked (px/source root "x86-64-linux" (hook-opts))) (hooked-hdr (adapter-header root wd "x86-64-linux" (hook-opts))))
+                (if (not (and (decl-faults-refused wd cc e "x86-64-linux" plain (decl-faults))
+                              (renames-accepted wd cc e plain (renames))
+                              (decl-faults-refused wd cc e "aarch64-apple-ios" (px/source root "aarch64-apple-ios" nil) (apple-decl-faults))
+                              (export-faults-refused public hdr (export-faults))
+                              (public-faults-refused public hdr (public-faults))
+                              (hook-header-faults-refused test hooked public hooked-hdr (hook-header-faults))
+                              (hook-c-faults-refused test hooked public hooked-hdr (hook-c-faults))
+                              (hook-source-faults-refused test hooked public hooked-hdr (hook-source-faults))
+                              (closed-faults-refused test plain public hdr text)
+                              (build-faults-refused wd cc e text (build-faults))
+                              (type-faults-refused library (declared plain) (type-faults)))) 1
+                  (progn
+                    (print (cat "[PASS] adm_store_posix_s.als entry points: " (str (cdr r))
+                                " declarations, definitions and callbacks match over " (str (len (targets))) " targets and "
+                                (str (len (build-flags (targets)))) " builds, "
+                                (str (fx+ (len (decl-faults)) (len (apple-decl-faults)))) "+"
+                                (str (fx+ (len (export-faults)) (len (public-faults)))) " planted faults are refused and "
+                                (str (len (renames))) " renames accepted; " (str (len (hook-names (hook-convs)))) " test hooks and "
+                                (str (len (callbacks))) " C callbacks match, "
+                                (str (fx+ 3 (fx+ (len (hook-header-faults)) (fx+ (len (hook-c-faults)) (len (hook-source-faults))))))
+                                " planted hook and part faults, " (str (len (build-faults))) " build faults and "
+                                (str (len (type-faults))) " type faults are refused"))
+                    0)))))))))
+
+  (def- read-all ((paths (list str))) -> str !fs-ro (if (null paths) "" (cat (read-file (car paths)) (read-all (cdr paths))))))

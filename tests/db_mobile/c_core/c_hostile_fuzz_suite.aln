@@ -1,5 +1,5 @@
 ;;; tests/db_mobile/c_core/c_hostile_fuzz_suite.aln -- Pure-Alien Hostile-Input & Storage Parser Fuzz Harness.
-;;; Exercises host_codec_native.aln and adm_store_posix.c over 3,000+ structured and random hostile mutations
+;;; Exercises host_codec_native.aln and adm_store_posix_s.als over 3,000+ structured and random hostile mutations
 ;;; (CRC32C HW-vs-SW parity across alignments/chunks, ADMN 64 KiB slots including 65537 B oversize,
 ;;; ADMK/ADMT/ADMD/ADMF markers, path-traversal validators, mountinfo parser, and POSIX edition open paths).
 

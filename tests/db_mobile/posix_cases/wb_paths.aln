@@ -10,7 +10,8 @@
   (import posix_pure_drivers.bridge_l :as retired)
   (export run-errnos run-walks run-opens run-barriers)
 
-  (extern-c paths-errno-status "errno_status" ((site i64) (e i32)) -> i32)
+  (extern-c paths-errno-status "errno_status" ((site i64) (e i64)) -> i32)
+  (extern-c paths-errnos "wb_errnos" () -> c-ptr)
   (extern-c paths-dup "dup" ((fd i32)) -> i32)
   (extern-c paths-walk "walk_components_nofollow" ((fd i32) (rel c-str) (create bool) (out c-ptr)) -> i32)
   (extern-c paths-file-size "adm_store_handle_file_size" ((h c-ptr) (nm c-str) (size c-ptr)) -> i32)
@@ -49,7 +50,7 @@
 
   ;; The adapter's errno table names this host's values, and each site maps every errno as before.
   (def run-errnos () -> i64 (!io !ffi)
-    (let ((n (abi-const (sizeof (named "k_errnos")))) (table (tf/c-symbol "k_errnos")))
+    (let ((n 68) (table (paths-errnos)))
       (with-blocks ((p own (store-errnos! (k/dirty 68) (named-errnos) 0)))
         (steps (expect (130 (fx= n 68) (not (= table 0)) (tf/mem-eq table p 68)) (131 (distinct? p 0 1)))
                (check-sites p -1 -2)))))

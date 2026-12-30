@@ -360,7 +360,7 @@
                                               (append san
                                                       (append (list (sh/path-join wd (cat nm ".o")) (sh/path-join wd (cat "wb_core_" variant ".o"))
                                                                     (sh/path-join wd "wb_hooks.o") (sh/path-join wd "wb_words.o")
-                                                                    (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                                                                    (co/adapter-obj root wd tgt nil)
                                                                     (sh/path-join wd "adm_test_state.o")
                                                                     (sh/path-join wd "profile_full_native.o"))
                                                               (append (if (sealed-p variant) (list (sh/path-join wd "profile_seal_native.o")) nil)

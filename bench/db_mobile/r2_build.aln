@@ -84,10 +84,12 @@
                  (list (sh/path-join root "build/alien") "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O2" "--lib"
                        "--lib-dir" (sh/path-join root "lib") "--file" (sh/path-join root (cat "lib/db_mobile/" engine ".aln"))
                        "--out-obj" (sh/path-join wd (cat engine ".o"))))
+           (step "compile adm_store_posix_s" (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") (sh/path-join root "ext/db_mobile/core/build_adm_posix.aln") "x86-64-linux" (sh/path-join wd "adm_store_posix_s.o"))
+                                                           (if (null (member "-DADM_ENABLE_TEST_HOOKS" cflags)) nil (list "--opt" "hooks"))))
            (step (cat "link " exe)
                  (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-I" core "-I" wd)
                          (append (append cflags extra)
-                                 (append (list (sh/path-join core "adm_store_posix.c") (sh/path-join core "adm_core.c")
+                                 (append (list (sh/path-join wd "adm_store_posix_s.o") (sh/path-join core "adm_core.c")
                                                (sh/path-join wd (cat name ".o")) (sh/path-join wd (cat engine ".o"))
                                                (sh/path-join wd "r2_leaf_s.o"))
                                          (append (outputs (adm-leaf-argvs "" root wd))

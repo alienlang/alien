@@ -380,7 +380,7 @@
 
 ;; The db_mobile native C11 core & POSIX conformance suite sources (linked with Pure-Alien suite + leaf_s objs).
 (def- dbm-core-srcs ((wd str)) -> (list str)
-  (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c"
+  (list (sh/path-join wd "adm_store_posix_s.o") "ext/db_mobile/core/adm_core.c"
         (sh/path-join wd "adm_test_state.o")
         (sh/path-join wd "c_store_conformance_engine.o")
         (sh/path-join wd "dbm_c_store_conformance.o")
@@ -1337,6 +1337,9 @@
                                (cons (dbm-alien-s-spec wd "adm_store_posix_leaf_s"
                                    "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
                                (cons (dbm-alien-s-spec wd "adm_core_s" "ext/db_mobile/core/adm_core_s.aln")
+                               (cons (vec "db_mobile adm_store_posix_s.o build"
+                                          (list "build/alien-run" "--lib-dir" "lib" "ext/db_mobile/core/build_adm_posix.aln" (dbm-host-target)
+                                                (sh/path-join wd "adm_store_posix_s.o")) nil nil 300)
                                (cons (dbm-state-spec wd)
                                (cons (dbm-engine-spec wd)
                                (cons (dbm-conf-spec wd)
@@ -1412,7 +1415,7 @@
                                        (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)
                                (touch-aln-specs wd (touch-harnesses)
-                                     (tier-jobs wd tiers 'compile nil nil nil nil)))))))))))))))))))))))
+                                     (tier-jobs wd tiers 'compile nil nil nil nil))))))))))))))))))))))))
          (emits (mlm-emit-checks wd))
          (cres (run-ranked jobs (append (specs-checks compiles) emits)))
          (built (report (first-n cres (length compiles)) (no-wants compiles nil) (cons 0 0)))

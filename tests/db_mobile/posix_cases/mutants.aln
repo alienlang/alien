@@ -1,4 +1,4 @@
-;;; Direct POSIX leaf and slim C adapter mutant builds and exact kill checks.
+;;; Direct POSIX leaf and slim adapter mutant builds and exact kill checks.
 (module posix_cases.mutants
   (export check-mutants check-zmutants catalog-sizes)
   (import sh :as sh)
@@ -11,6 +11,8 @@
   (import host.posix_leaf_s_state :as ps)
   (import posix_cases.support :as support)
   (import posix_cases.whitebox :as whitebox)
+  (import posix_cases.wb_adapter :as wa)
+  (import adm_posix_kit :as px)
 
   ;; Wave 12F/12L/12S leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
   ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
@@ -139,7 +141,7 @@
                (es (all (lambda ((i i64)) -> (list str) (bridge-args tgt (lm-file wd i ""))))))
           (lmutant-verdicts xs cs ls es (car sl) step 0)))))
 
-  ;; Every leaf mutant, and every C adapter mutant, in catalog order.
+  ;; Every leaf mutant, and every adapter mutant, in catalog order.
   (def- leaf-catalog () -> (list (vec any))
     (append (w-mutants) (plf/scan-mutants) (pm/pick-mutants) (pm/path-mutants) (plf/z-leaf-mutants) (plf/q-leaf-mutants)
             (pm/h-leaf-mutants) (pm/n-leaf-mutants) (pm/f-leaf-mutants) (pm/io-leaf-mutants) (pst/vec-stat-mutants)
@@ -178,17 +180,9 @@
                       0)
                1))))))
 
-  ;; Plain -O0 compile command of the C fixtures wd/zwb.c to obj against the adm_store_posix.c found first in dir, then in the
-  ;; real core dir.
-  (def- z-argv ((root str) (wd str) (cc str) (dir str) (obj str)) -> (list str)
-    (whitebox/tu-argv wd (list cc "-std=c11" "-O0") (list dir (sh/path-join root "ext/db_mobile/core") wd) "wb_slim" (sh/path-join wd "zwb.c") obj))
-
-  ;; The steps from adapter to program for the paths (obj . exe) in turn: compile, expose, link. Each step gets every path.
-  (def- z-build ((wd str) (cc str) (compiles (list (list str))) (paths (list (pair str str)))) -> (list any) (!io !fs-ro !exec !actors !try)
-    (let* ((cs (support/batch wd compiles)) (oc (or (objs/find-objcopy) "objcopy")) (hooks (whitebox/hook-flags wd))
-           (xs (support/batch wd (support/each (lambda ((p (pair str str))) -> (list str) (whitebox/expose-argv oc (car p))) paths)))
-           (ls (support/batch wd (support/each (lambda ((p (pair str str))) -> (list str) (whitebox/slim-link wd cc hooks (car p) (cdr p))) paths))))
-      (first-failures cs xs ls)))
+  ;; Compile command of the C fixtures wd/zwb.c to obj. They don't change with a mutant, so one object serves them all.
+  (def- z-argv ((root str) (wd str) (cc str) (obj str)) -> (list str)
+    (whitebox/tu-argv root wd (list cc "-std=c11" "-O0") "wb_slim" (sh/path-join wd "zwb.c") obj))
 
   ;; For each path the result of its first step that failed, or of its link.
   (def- first-failures ((cs (list any)) (xs (list any)) (ls (list any))) -> (list any)
@@ -196,9 +190,14 @@
       (cons (cond ((not (fx= (car (car cs)) 0)) (car cs)) ((not (fx= (car (car xs)) 0)) (car xs)) (t (car ls)))
             (first-failures (cdr cs) (cdr xs) (cdr ls)))))
 
-  ;; Build the unmodified adapter with cc into exe; returns (status stdout stderr).
+  ;; Result of the one command argv.
+  (def- one ((wd str) (argv (list str))) -> any (!io !fs-ro !exec !actors !try) (car (support/batch wd (list argv))))
+
+  ;; Build the fixtures and link them with the unmodified adapter into exe; returns (status stdout stderr).
   (def- z-build-base ((root str) (wd str) (cc str) (exe str)) -> any (!io !fs-ro !exec !actors !try)
-    (car (z-build wd cc (list (z-argv root wd cc (sh/path-join root "ext/db_mobile/core") (cat exe ".o"))) (list (cons (cat exe ".o") exe)))))
+    (let* ((obj (cat exe ".o")) (oc (or (objs/find-objcopy) "objcopy"))
+           (c (one wd (z-argv root wd cc obj))) (x (if (fx= (car c) 0) (one wd (whitebox/expose-argv oc obj)) c)))
+      (if (fx= (car x) 0) (one wd (whitebox/slim-link wd cc (whitebox/hook-flags wd) obj (sh/path-join wd "wb_adapter.o") exe)) x)))
 
   ;; The first stdout line starting with "[FAIL] posix_leaf_s w12z" (untrimmed), or "" when there is none.
   (def- first-zfail ((out str)) -> str
@@ -208,19 +207,21 @@
         (let* ((rest (sub out i (len out))) (nl (s/index-of rest "\n")))
           (if (fx< nl 0) rest (sub rest 0 nl))))))
 
-  ;; Directory of C adapter mutant i, and its failure label.
+  ;; Directory of adapter mutant i, and its failure label.
   (def- zm-dir ((wd str) (i i64)) -> str (sh/path-join wd (cat "zm" (str i))))
-  (def- zm-label ((m (vec any)) (i i64)) -> str (cat "[FAIL] posix_leaf_s C adapter mutant " (str i) " (" (at m 0) ")"))
+  (def- zm-label ((m (vec any)) (i i64)) -> str (cat "[FAIL] posix_leaf_s adapter mutant " (str i) " (" (at m 0) ")"))
   (def- zleaf-label ((m (vec any)) (i i64)) -> str (cat "[FAIL] posix_leaf_s POSIX leaf mutant " (str i) " (" (at m 0) ")"))
 
-  ;; Write the C adapter mutants xs, numbered i, i+step, ..., each into its own directory; returns
-  ;; the number that could not be written.
-  (def- write-zmutants ((wd str) (src str) (xs (list (vec any))) (i i64) (step i64) (bad i64)) -> i64 (!io !fs !exec)
+  ;; Commands that compile the adapter mutants xs, numbered i, i+step, ..., each in its own directory; bad for one whose fragment is
+  ;; not in the source exactly once.
+  (def- zmutant-cmds ((root str) (wd str) (tgt str) (src str) (xs (list (vec any))) (i i64) (step i64)) -> (list any) (!io !fs !fs-ro !exec)
     (if (null xs)
-      bad
-      (let* ((dir (zm-dir wd i)) (_m (sh/mkdir-p dir))
-             (ok (support/write-mutant src (car xs) (sh/path-join dir "adm_store_posix.c") (zm-label (car xs) i))))
-        (write-zmutants wd src (cdr xs) (fx+ i step) step (if ok bad (fx+ bad 1))))))
+      nil
+      (let* ((m (car xs)) (dir (zm-dir wd i)) (_m (sh/mkdir-p dir)) (parts (s/split-str src (at m 1))))
+        (cons (if (fx= (len parts) 2)
+                (wa/mutant-argv root tgt (wa/opts t nil) (cat (car parts) (at m 2) (cadr parts)) (sh/path-join dir "adapter.o"))
+                (progn (print-err (cat (zm-label m i) ": fragment not unique")) 'bad))
+              (zmutant-cmds root wd tgt src (cdr xs) (fx+ i step) step)))))
 
   ;; Require a successful build and raw exit 1 on a fresh tree with the exact first failure and no pass.
   (def- zmutant-verdict ((m (vec any)) (i i64) (rb any) (ex any)) -> i64 !io
@@ -233,7 +234,7 @@
                            " first=\"" got "\" " (cadr ex) (nth 2 ex)))
            1))))
 
-  ;; Number of C adapter mutants whose build rs or run es is not the expected kill.
+  ;; Number of adapter mutants whose build rs or run es is not the expected kill.
   (def- zmutant-verdicts ((xs (list (vec any))) (rs (list any)) (es (list any)) (i i64) (step i64) (bad i64)) -> i64 !io
     (if (null xs)
       bad
@@ -258,19 +259,21 @@
       (zleaf-verdicts (cdr xs) (cdr rs) (cdr es) (fx+ i step) step
                       (fx+ bad (zleaf-verdict (car xs) i (car rs) (car es))))))
 
-  ;; Build and run the C adapter mutants of slice sl of the catalog; returns the number not killed.
-  (def- run-zmutants ((root str) (wd str) (cc str) (src str) (sl (pair i64 i64))) -> i64
+  ;; Build and run the adapter mutants of slice sl of the catalog; returns the number not killed.
+  (def- run-zmutants ((root str) (wd str) (cc str) (tgt str) (src str) (sl (pair i64 i64))) -> i64
         (!io !fs !fs-ro !exec !actors !try)
-    (let* ((xs (shard/slice-items (adapter-catalog) (car sl) (cdr sl))) (n (len (adapter-catalog)))
-           (k (car sl)) (step (cdr sl)) (bad (write-zmutants wd src xs k step 0))
+    (let* ((xs (shard/slice-items (adapter-catalog) (car sl) (cdr sl))) (n (len (adapter-catalog))) (hooks (whitebox/hook-flags wd))
+           (k (car sl)) (step (cdr sl)) (cmds (zmutant-cmds root wd tgt src xs k step)) (bad (count-bad cmds 0))
            (exe (lambda ((i i64)) -> str (sh/path-join (zm-dir wd i) "zwb"))))
       (if (fx> bad 0)
         bad
-        (let* ((rs (z-build wd cc (support/commands k n step (lambda ((i i64)) -> (list str) (z-argv root wd cc (zm-dir wd i) (cat (exe i) ".o"))))
-                            (z-paths exe k n step)))
+        (let* ((cs (support/batch wd cmds))
+               (ls (support/batch wd (support/commands k n step (lambda ((i i64)) -> (list str)
+                     (whitebox/slim-link wd cc hooks (sh/path-join wd "zwb_base.o") (sh/path-join (zm-dir wd i) "adapter.o") (exe i))))))
                (es (support/batch wd (support/commands k n step (lambda ((i i64)) -> (list str)
                                             (list (exe i) (sh/path-join (zm-dir wd i) "tree")))))))
-          (zmutant-verdicts xs rs es k step 0)))))
+          (zmutant-verdicts xs (first-failures cs cs ls) es k step 0)))))
+  (def- count-bad ((xs (list any)) (n i64)) -> i64 (if (null xs) n (count-bad (cdr xs) (if (eq (car xs) 'bad) (fx+ n 1) n))))
 
   ;; Write each POSIX mutant before queuing any of the compiler subprocesses.
   (def- write-zleaf-mutants ((wd str) (src str) (xs (list (vec any))) (i i64) (step i64)) -> i64 (!io !fs)
@@ -298,7 +301,7 @@
                (links (support/batch wd (support/commands k n step
                  (lambda ((i i64)) -> (list str)
                    (let* ((path (sh/path-join wd (cat "zleaf" (str i))))
-                          (argv (whitebox/slim-link wd cc hooks (cat base ".o") path)))
+                          (argv (whitebox/slim-link wd cc hooks (cat base ".o") (sh/path-join wd "wb_adapter.o") path)))
                      (support/each (lambda ((arg str)) -> str (if (equal arg old) (cat path ".o") arg)) argv))))))
                (runs (support/batch wd (support/commands k n step
                  (lambda ((i i64)) -> (list str)
@@ -306,34 +309,13 @@
                      (list path (cat path "_tree"))))))))
           (zleaf-verdicts slice (first-failures compiles links links) runs k step 0)))))
 
-  ;; (obj . exe) of every step-th mutant in [i, n).
-  (def- z-paths ((exe (fn (i64) str)) (i i64) (n i64) (step i64)) -> (list (pair str str))
-    (if (fx>= i n) nil (cons (cons (cat (exe i) ".o") (exe i)) (z-paths exe (fx+ i step) n step))))
-
-  ;; Compiler for the C adapter mutants: Clang, whose -O0 build of the driver is about three times faster than GCC's,
-  ;; when it is present and the unmutated driver passes under it; otherwise cc.
-  (def- zmutant-cc ((root str) (wd str) (cc str)) -> str (!io !fs !fs-ro !exec !actors !try)
-    (let ((clang (sh/sys-which "clang")))
-      (if (null clang)
-        cc
-        (let* ((exe (sh/path-join wd "zwb_clang"))
-               (tree (sh/path-join wd "ztree_clang"))
-               (rb (z-build-base root wd clang exe))
-               (ex (if (fx= (car rb) 0) (sys-exec (list exe tree) "") (list -999 "" (nth 2 rb))))
-               (_rm (sh/rm-rf tree)))
-          (if (and (fx= (car ex) 0) (s/contains (cadr ex) "[PASS] posix_leaf_s w12z..w16x whitebox"))
-            clang
-            (progn (print (cat "posix_leaf_s: C adapter mutants use " cc "; the Clang baseline failed: "
-                               (cadr ex) (nth 2 ex)))
-                   cc))))))
-
-  ;; Check (6): W12Z C adapter mutant-kill gate for slice sl of the catalog. wd/zcore.o (adm_core.c)
-  ;; and the whitebox leaf objects build once; the slim driver over the unmodified adm_store_posix.c
+  ;; Check (6): W12Z adapter mutant-kill gate for slice sl of the catalog. wd/zcore.o (adm_core.c)
+  ;; and the whitebox leaf objects build once; the slim driver over the unmodified adapter
   ;; must exit raw 0 with its [PASS] line before any mutant counts.
   (def check-zmutants ((root str) (wd str) (cc str) (tgt str) (sl (pair i64 i64))) -> i64
         (!io !fs !fs-ro !exec !actors !try)
     (if (null (objs/find-objcopy))
-      (progn (print "[SKIP] posix_leaf_s C adapter mutants: objcopy or llvm-objcopy not found") 0)
+      (progn (print "[SKIP] posix_leaf_s adapter mutants: objcopy or llvm-objcopy not found") 0)
       (run-zgate root wd cc tgt sl)))
 
   ;; The gate itself, on a host with objcopy.
@@ -359,15 +341,15 @@
                                "[PASS] posix_leaf_s w12z..w16x whitebox")))
          (progn (print-err (cat "[FAIL] posix_leaf_s W12Z slim baseline raw=" (str (car ex)) ": " (cadr ex) (nth 2 ex)))
                 1))
-        (t (let* ((src (read-file (sh/path-join core-dir "adm_store_posix.c")))
+        (t (let* ((src (read-file (px/source-path root)))
                   (n (str (len (shard/slice-items (adapter-catalog) (car sl) (cdr sl)))))
                   (m (str (len (shard/slice-items (pm/open-posix-mutants) (car sl) (cdr sl)))))
-                  (bad (fx+ (run-zmutants root wd (zmutant-cc root wd cc) src sl)
+                  (bad (fx+ (run-zmutants root wd cc tgt src sl)
                             (run-zleaf-mutants root wd cc tgt sl))))
              (if (fx= bad 0)
-               (progn (print (cat "[PASS] posix_leaf_s W12Z to W16X C adapter mutants: slim whitebox baseline raw "
+               (progn (print (cat "[PASS] posix_leaf_s W12Z to W16X adapter mutants: slim whitebox baseline raw "
                                   "exit 0 + [PASS]; " n "/" n " killed" (support/slice-note sl) " (each mutated "
-                                  "adm_store_posix.c rebuilt, raw exit 1, exact untrimmed first [FAIL] line, no [PASS])"))
+                                  "adm_store_posix_s.als rebuilt, raw exit 1, exact untrimmed first [FAIL] line, no [PASS])"))
                       (print (cat "[PASS] POSIX leaf mutations in slim whitebox: "
                                   m "/" m " killed" (support/slice-note sl) " (each mutated adm_store_posix_leaf_s.aln rebuilt, "
                                   "raw exit 1, exact untrimmed first [FAIL] line, no [PASS])"))

@@ -79,19 +79,32 @@
 
   ;; Verify the import, staged reopen and preflight call sites and their descriptor ownership transitions.
   (def vec-stat-c-mutants () -> (list (vec any))
-    (list (vec "export uses import policy" "adm_sp_s_vec_stat(3," "adm_sp_s_vec_stat(0," "852")
-          (vec "export stat ignored" "!!S_ISREG(lst.st_mode), 0, 0" "1, 0, 0" "851")
-          (vec "export leaf not cleared" "if (st) out_leaf[0]" "if (st) out_leaf[1]" "851")
-          (vec "import bypass" "copy_to_staging, kind, fsz" "3, kind, fsz" "854")
-          (vec "copy bypass" "copy_to_staging, kind, fsz" "0, kind, fsz" "858")
-          (vec "write permission ignored" "h->writable && h->ed_fd >= 0" "h->ed_fd >= 0" "858")
-          (vec "store ignored" "h->store && out_stage_name" "out_stage_name" "859")
-          (vec "staging capacity ignored" "kind, fsz, cap" "kind, fsz, 64" "858")
-          (vec "unverified reopen" "adm_sp_s_vec_stat(2," "adm_sp_s_vec_stat(3," "862")
-          (vec "self comparison" "sb.st_size, fsz)" "sb.st_size, sb.st_size)" "862")
-          (vec "orphan after short copy" "if (st) unlinkat(dir, leaf, 0);" "" "864")
-          (vec "reopen fd leaked" "if (st) return close_result(sfd, st);" "if (st) return st;" "862")
-          (vec "staging remains writable" "fchmod(dst, 0400)" "fchmod(dst, 0600)" "865")))
+    (list (vec "export uses import policy" "(set! st (adm_sp_s_vec_stat 3 kind 0 0))"
+       "(set! st (adm_sp_s_vec_stat (if (< kind 0) 0 3) kind 0 0))" "852")
+      (vec "export stat ignored" "(set! st (adm_sp_s_vec_stat 3 kind 0 0))"
+       "(set! st (adm_sp_s_vec_stat 3 (if (< kind 0) kind 1) 0 0))" "851")
+      (vec "export leaf not cleared" "      (call-leaf st8 out_leaf 0)\n"
+       "      (call-leaf st8 (+ out_leaf 1) 0)\n" "851")
+      (vec "import bypass" "(adm_sp_s_vec_stat op kind size may)"
+       "(adm_sp_s_vec_stat 3 kind size may)" "854")
+      (vec "copy bypass" "(adm_sp_s_vec_stat op kind size may)"
+       "(adm_sp_s_vec_stat 0 kind size may)" "858")
+      (vec "write permission ignored" "(and (!= (call-leaf ld8 (+ h $H_WRITABLE)) 0) (and (>="
+       "(and (= 0 0) (and (>=" "858")
+      (vec "store ignored" "(and (!= (call-leaf ld64 h) 0) (!= out_name 0))"
+       "(!= out_name 0)" "859")
+      (vec "staging capacity ignored" "(adm_sp_s_vec_stat op kind size may)"
+       "(adm_sp_s_vec_stat op kind size 64)" "858")
+      (vec "unverified reopen" "(adm_sp_s_vec_stat 2 kind now size)"
+       "(adm_sp_s_vec_stat 3 kind now size)" "862")
+      (vec "self comparison" "(adm_sp_s_vec_stat 2 kind now size)"
+       "(adm_sp_s_vec_stat 2 kind now now)" "862")
+      (vec "orphan after short copy" "(progn (c_unlinkat dir name 0) (set! fd (call-leaf close_result fd st)))"
+       "(set! fd (call-leaf close_result fd st))" "864")
+      (vec "reopen fd leaked" "(progn (c_unlinkat dir name 0) (set! fd (call-leaf close_result fd st)))"
+       "(progn (c_unlinkat dir name 0) (set! fd st))" "862")
+      (vec "staging remains writable" "(c_fchmod dst 256)"
+       "(c_fchmod dst 384)" "865")))
 
   ;; Fault the descriptor stat after creation. Check dirty latching, close ownership and raw size at both APIs.
   (def reg-wb () -> str
@@ -172,22 +185,31 @@
 
   ;; The real adapter must forward the site, file kind, size and optional output on each path.
   (def reg-c-mutants () -> (list (vec any))
-    (list (vec "skip stable flag" "RW_BYTES(*ed), k, rs, n, rc == ADM_OK" "RW_BYTES(*ed), k == 2 ? 1 : k, rs, n, rc == ADM_OK" "621")
-          (vec "drop unreadable slot" "RW_BYTES(*ed), k, rs, n, rc == ADM_OK" "RW_BYTES(*ed), k, k == 3 ? 0 : rs, n, rc == ADM_OK" "592")
-          (vec "discard readable short slot" "if (slot && h && plan)" "if (slot && h && plan == 1)" "628")
-          (vec "speculative winner always zero" "if (p) k = slot ? fast_slot(p, b) : -1;"
-               "if (p) k = slot && fast_slot(p, b) >= 0 ? 5 : -1;" "621")
-          (vec "publish wrong slot length" "&h->cached_m1_len) = n;" "&h->cached_m1_len) = n + 1;" "885")
-          (vec "lose creation on stat failure" "    return rc ? close_result(fd, rc) : fd;"
-               "    if (rc && missed) *dirty = false;\n    return rc ? close_result(fd, rc) : fd;" "871")
-          (vec "IO on cache stat failure" "adm_sp_s_reg_stat(site, -1," "adm_sp_s_reg_stat(7, -1," "871")
-          (vec "map stat as nonregular" "adm_sp_s_reg_stat(site, -1," "adm_sp_s_reg_stat(site, 0," "872")
-          (vec "raw log accepts directory" "site, !!S_ISREG(st.st_mode)" "site, site == PIN_LOG || S_ISREG(st.st_mode)"
-               "873")
-          (vec "file_size ignores type" "17, !!S_ISREG(st.st_mode)" "17, 1" "874")
-          (vec "file_size loses output" "st.st_size, out_size);" "st.st_size, NULL);" "875")
-          (vec "file_size clamps" "adm_sp_s_reg_stat(17," "adm_sp_s_reg_stat(7," "876")
-          (vec "map keeps negative size" "site, !!S_ISREG(st.st_mode)" "site == 7 ? 17 : site, !!S_ISREG(st.st_mode)"
-               "877")
-          (vec "log pin clamps" "site, !!S_ISREG(st.st_mode)" "site == PIN_LOG ? 10 : site, !!S_ISREG(st.st_mode)"
-               "878"))))
+    (list (vec "skip stable flag" "(adm_sp_s_record ed $E_SIZE k rs n (call"
+       "(adm_sp_s_record ed $E_SIZE (if (= k 2) 1 k) rs n (call" "621")
+      (vec "drop unreadable slot" "(adm_sp_s_record ed $E_SIZE k rs n (call"
+       "(adm_sp_s_record ed $E_SIZE k (if (= k 3) 0 rs) n (call" "592")
+      (vec "discard readable short slot" "(!= h 0) (!= plan 0))"
+       "(!= h 0) (= plan 1))" "628")
+      (vec "speculative winner always zero" "(call-leaf fast_slot p b)"
+       "(if (>= (call-leaf fast_slot p b) 0) 5 -1)" "621")
+      (vec "publish wrong slot length" "(call-leaf st64 (+ c 8) n)"
+       "(call-leaf st64 (+ c 8) (+ n 1))" "885")
+      (vec "lose creation on stat failure" "        (return (values (if (= rc 0) fd (call-leaf close_result fd rc)) n))"
+       "        (if (and (!= rc 0) (!= missed 0)) (call-leaf st8 dirty 0))\n        (return (values (if (= rc 0) fd (call-leaf close_result fd rc)) n))" "871")
+      (vec "IO on cache stat failure" "(adm_sp_s_reg_stat site kind"
+       "(adm_sp_s_reg_stat (if (= kind -1) 7 site) kind" "871")
+      (vec "map stat as nonregular" "(adm_sp_s_reg_stat site kind"
+       "(adm_sp_s_reg_stat site (if (= kind -1) 0 kind)" "872")
+      (vec "raw log accepts directory" "(adm_sp_s_reg_stat site kind"
+       "(adm_sp_s_reg_stat site (if (and (= site -2) (>= kind 0)) 1 kind)" "873")
+      (vec "file_size ignores type" "(adm_sp_s_reg_stat site kind"
+       "(adm_sp_s_reg_stat site (if (= site 17) 1 kind)" "874")
+      (vec "file_size loses output" "(if (= rc 0) (call-leaf st64 out size))"
+       "(if (= rc 1) (call-leaf st64 out size))" "875")
+      (vec "file_size clamps" "(adm_sp_s_reg_stat site kind"
+       "(adm_sp_s_reg_stat (if (= site 17) 7 site) kind" "876")
+      (vec "map keeps negative size" "(adm_sp_s_reg_stat site kind"
+       "(adm_sp_s_reg_stat (if (and (= site 7) (= kind 1)) 17 site) kind" "877")
+      (vec "log pin clamps" "(adm_sp_s_reg_stat site kind"
+       "(adm_sp_s_reg_stat (if (= site -2) 10 site) kind" "878"))))

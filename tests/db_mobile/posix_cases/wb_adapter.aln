@@ -1,0 +1,110 @@
+;;; The POSIX storage adapter as the whitebox sees it: an object with its private leaves exposed and its calls redirected, and the
+;;; C declarations through which the C fixtures reach them. The text holds no function body; wb_bridge.als and wb_inside.als do.
+(module posix_cases.wb_adapter
+  (export header hooks test-hooks opts mutant-argv host-argv)
+  (import adm_posix_kit :as px)
+
+  ;; Private leaves that the fixtures and the Alien parts call.
+  (def- exposed () -> (list str)
+    '("fault" "errno_status" "open_nf" "open_dir_nf" "open_ro_nf" "close_result" "close_fd_p" "write_all" "pread_n" "flush_named"
+      "open_reg" "read_boot_id" "find_nearest_existing_dir" "inproc_lock_op" "read_bounded" "read_file_bounded" "read_disk_wf_boot_cmp"
+      "record_data_quarantine" "record_intent_quarantine" "disk_write_failed" "check_active_intent_quarantine"
+      "walk_dir_entries" "open_manifest_pref_fd" "ed_prefetch_manifest_and_seg" "inspect_record" "ed_settle_state" "classify_edition_internal" "ancestry_flush"
+      "delete_edition_contents_except_depth" "list_editions" "walk_from" "run_flow" "open_and_run" "name_dir_scope_close"
+      "store_open_locked_name_dir" "handle_drop_products" "open_select_ed" "early_flush" "file_op" "vec_check_parent_outside_managed" "vec_copy_fd_exact"))
+  (def- each-opt ((pre str) (xs (list str)) (post str)) -> (list str)
+    (if (null xs) nil (cons (cat pre (car xs) (if (equal post "") "" (cat "=" post (car xs)))) (each-opt pre (cdr xs) post))))
+  ;; Codec entries whose pending trap each call reports, and libc calls that wb_hooks.als stands before.
+  (def- codecs () -> (list str)
+    '("adm_encode_name" "adm_admd_decode" "adm_admd_encode" "adm_admf_decode" "adm_admf_encode" "adm_admk_decode" "adm_admk_encode" "adm_admn_slot_header"
+      "adm_admt_decode" "adm_admt_encode" "adm_durability_valid" "adm_hc_parse_mountinfo_class" "adm_hc_crc32c_hw"))
+  (def- libc-calls () -> (list str) '("close" "fstat" "fstatat" "fstatvfs" "fdatasync" "fsync" "pread" "calloc"))
+
+  ;; Options of adm_posix_kit.aln for the whitebox object; for the delete program without the codec and the libc hooks.
+  (def opts ((whole bool) (more (list str))) -> (list str)
+    (append more (append (if whole (cons "inject" (append (each-opt "call:" (libc-calls) "wb_") (each-opt "call:" (codecs) "q_"))) nil) (each-opt "expose:" (exposed) ""))))
+  ;; Writes the leaf of adapter text src with options os beside obj, followed by wb_inside.als of checkout root when tail is true,
+  ;; and returns the command that compiles it with the further flags.
+  (def- leaf-argv ((root str) (tgt str) (os (list str)) (src str) (tail bool) (flags (list str)) (obj str)) -> (list str) (!fs !fs-ro)
+    (let ((file (cat obj ".als"))
+          (more (if tail (read-file (cat root "/tests/db_mobile/posix_cases/wb_inside.als")) "")))
+      (write-file file (cat (px/source-of src tgt os) more))
+      (append (list (cat root "/build/alien") "--alien-s" "--hidden" "--allow-extern-c" "--allow-static-mut" "--target" tgt "-Os")
+              (append flags (list "--file" file "--out-obj" obj)))))
+  ;; Command that builds that object for target tgt.
+  (def host-argv ((root str) (tgt str) (whole bool) (more (list str)) (obj str)) -> (list str) (!fs !fs-ro)
+    (leaf-argv root tgt (opts whole more) (read-file (px/source-path root)) whole (list "--verify-ir") obj))
+  ;; The same for a mutant src of the adapter's text, with options os.
+  (def mutant-argv ((root str) (tgt str) (os (list str)) (src str) (obj str)) -> (list str) (!fs !fs-ro)
+    (leaf-argv root tgt os src (not (null (member "inject" os))) nil obj))
+
+  ;; The private Apple hooks, which no public header declares. The ABI table compares its rows with these declarations, and
+  ;; c_core_runner/c_core_suite_decls.aln compares the adapter's definitions with them.
+  (def hooks () -> str
+    (cat "AdmStatus adm_apple_exclude_backup(const char *path);\nAdmStatus adm_apple_set_protection(const char *path);\n"
+         "uint64_t adm_apple_proc_available_memory(void);\nbool adm_apple_read_boot_id(char *out, size_t cap);\n"))
+
+  ;; The test hook that only an "inject" build defines: a function that returns the address of the word for a pwrite callback.
+  ;; Fixtures call it through these declarations, and c_core_suite_decls.aln compares the adapter with them. adm_core.h declares the
+  ;; hooks of a "hooks" build.
+  (def test-hooks () -> str
+    (cat "typedef ssize_t (*AdmPwriteHookFn)(int, const char *, const uint8_t *, size_t, uint64_t, int *);\n"
+         "void **adm_test_pwrite_hook(void);\n"))
+
+  ;; Prototypes of those leaves, the records that they share, and the forms of the C adapter that the fixtures still use.
+  (def- records () -> str
+    (cat "#include <dirent.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <limits.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+         "#include <sys/file.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <sys/statvfs.h>\n#include <unistd.h>\n#include \"adm_store.h\"\n"
+         "#include \"adm_store_posix_leaf_s.h\"\n#include \"adm_store_leaf_s.h\"\n" (hooks) (test-hooks)
+         "#define RO_BYTES(obj) (const uint8_t *)&(obj), (int64_t)sizeof(obj)\n" "#define RW_BYTES(obj) (uint8_t *)&(obj), (int64_t)sizeof(obj)\n" "#define RO_CSTR(s) (const uint8_t *)(s), (int64_t)strlen(s)\n"
+         "typedef struct EdFlow { AdmStore *s; const char *name, *dir; int fd[3]; uint8_t mode, cls; uint64_t budget; const AdmCreateFiles *files; } EdFlow;\n"
+         "typedef struct EdManPref { int fd[2], idx_sfd; int64_t m[2][5], plan; } EdManPref;\n"
+         "typedef struct { AdmStore *store; char *enc_name; int root_fd, name_fd; bool lock_held; } AdmNameDirScope;\n"
+         "typedef struct { int64_t v0, v1; } WbPair;\n"
+         "typedef enum ReadState { READ_ABSENT = 0, READ_OK = 1, READ_UNREADABLE = 2 } ReadState;\n"
+         "enum { FLOW_CHECK, FLOW_INTENT, FLOW_DESTROY = 3, FLOW_PREPARE, FLOW_CREATE, FLOW_PREFLIGHT = 8 };\n"
+         "enum { IO_GET, IO_WRITE, IO_CREATE, IO_FLUSH, IO_CLOSE, IO_ADMIT, IO_SLOT0, IO_SYNC_CLOSE = 9, IO_UNPIN = 11, IO_PIN };\n"
+         "enum { PIN_MANIFEST = -1, PIN_LOG = -2 };\n"
+         "#define k_off_cur UINT64_MAX\n"))
+  (def- pin ((record str) (field str) (nm str)) -> str (cat "_Static_assert(offsetof(" record ", " field ") == " (px/value "x86-64-linux" nm) ", \"" nm "\");\n"))
+  (def- pins () -> str
+    (cat (pin "EdFlow" "name" "W_NAME") (pin "EdFlow" "dir" "W_DIR") (pin "EdFlow" "fd" "W_FD") (pin "EdFlow" "mode" "W_MODE") (pin "EdFlow" "cls" "W_CLS")
+         (pin "EdFlow" "budget" "W_BUDGET") (pin "EdFlow" "files" "W_FILES") (pin "EdManPref" "idx_sfd" "P_SEG_FD") (pin "EdManPref" "m" "P_ROWS")
+         (pin "EdManPref" "plan" "P_PLAN") (pin "AdmNameDirScope" "root_fd" "N_ROOT_FD") (pin "AdmNameDirScope" "name_fd" "N_NAME_FD") (pin "AdmNameDirScope" "lock_held" "N_HELD")))
+  (def- prototypes () -> str
+    (cat "int64_t adm_s_boot_id_op(uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t);\n"
+         "int64_t adm_s_store_policy(int64_t, const int64_t *, int64_t *);\nint64_t adm_s_adme_log_hdr_valid(const uint8_t *, int64_t, int64_t);\n"
+         "int64_t adm_s_log_ledger_op(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);\n"
+         "#define g_adm_test_pwrite_hook (*(AdmPwriteHookFn *)adm_test_pwrite_hook())\n"
+         ;; Private leaves take and return 64-bit words, so a prototype with int would leave the upper half of an argument undefined.
+         "int64_t fault(AdmStore *, int64_t, const char *);\nint64_t errno_status(int64_t, int64_t);\nint64_t open_nf(int64_t, const char *, int64_t);\nint64_t open_dir_nf(int64_t, const char *);\n"
+         "int64_t open_ro_nf(int64_t, const char *);\nint64_t close_result(int64_t, int64_t);\nint64_t close_fd_p(int *);\n"
+         "int64_t pread_n(int64_t, void *, int64_t, int64_t);\nint64_t flush_named(AdmStore *, int64_t, const char *, int64_t);\n"
+         "WbPair open_reg(int64_t, const char *, int64_t, int64_t, int64_t, bool *);\nint64_t read_boot_id(char *, int64_t);\n"
+         "int64_t inproc_lock_op(AdmStore *, const char *, int64_t);\nint64_t read_file_bounded(AdmStore *, int64_t, const char *, uint8_t *, int64_t, size_t *);\n"
+         "int64_t read_disk_wf_boot_cmp(AdmStore *, int64_t, const char *, const char *);\nint64_t record_data_quarantine(AdmStore *, int64_t, const char *, const char *);\n"
+         "int64_t record_intent_quarantine(AdmStore *, int64_t, const char *, const char *);\nint64_t disk_write_failed(AdmStore *, int64_t, const char *, const char *);\n"
+         "int64_t check_active_intent_quarantine(AdmStore *, int64_t, const char *, const char *);\nint64_t walk_dir_entries(int64_t, int64_t, uint8_t *, int64_t, void *, int64_t);\n"
+         "int64_t ed_prefetch_manifest_and_seg(int64_t, int64_t, int64_t, const char *, AdmStoreHandle *, EdManPref *);\n"
+         "int64_t inspect_record(AdmStore *, int64_t, const char *, AdmEdClass *, int64_t, AdmStoreHandle *, const EdManPref *);\n"
+         "int64_t ed_settle_state(AdmStore *, int64_t, const char *, int64_t, int64_t, AdmEdClass *);\n"
+         "int64_t classify_edition_internal(AdmStore *, int64_t, const char *, const char *, AdmEdClass *, int *, int64_t, AdmStoreHandle *, uint32_t *);\n"
+         "int64_t delete_edition_contents_except_depth(AdmStore *, int64_t, const char *, int64_t);\nWbPair list_editions(AdmStore *, int64_t, int64_t, char *, int64_t);\n"
+         "int64_t walk_from(int64_t, const char *, int64_t);\nint64_t run_flow(EdFlow *, int64_t, int64_t);\n"
+         "int64_t name_dir_scope_close(AdmNameDirScope *);\nint64_t handle_drop_products(AdmStoreHandle *);\nint64_t open_select_ed(AdmStoreHandle *, int64_t, uint8_t *);\n"
+         "int64_t early_flush(AdmStoreHandle *, const char *, int64_t);\nWbPair file_op(AdmStoreHandle *, const char *, int64_t, int64_t, const uint8_t *, int64_t, int64_t);\n"
+         "int64_t vec_check_parent_outside_managed(const AdmStoreHandle *, int64_t);\n"))
+  ;; The names of wb_bridge.als and wb_inside.als, as the fixtures call them.
+  (def- adapters () -> str
+    (cat "int *wb_stub_words(void);\n"
+         "bool fault_should_fail(AdmStore *, int, const char *, int *);\nbool read_linux_boot_id(char *, size_t);\n"
+         "int pread_all(int, void *, size_t, uint64_t, size_t *, int *);\nbool check_disk_write_failed(AdmStore *, int, const char *, const char *, bool *);\n"
+         "int open_reg_in_ed(int, const char *, int, int, uint64_t *, bool *);\nint run_io(AdmStoreHandle *, const char *, int64_t[7], const uint8_t *, size_t, uint64_t);\n"
+         "AdmStatus list_edition_dirs_opt(AdmStore *, int, bool, char[][ADM_EDITION_DIR_BYTES + 1], size_t, size_t *);\n"
+         "AdmStatus walk_components_nofollow(int, const char *, bool, int *);\n"
+         "int wb_open_select_ed(AdmStoreHandle *, bool, bool, char[][ADM_EDITION_DIR_BYTES + 1], size_t *, AdmEdClass *, uint32_t *);\n"
+         "AdmStatus wb_classify(AdmStore *, int, const char *, const char *, AdmEdClass *, int *, bool, bool, AdmStoreHandle *, uint32_t *);\n"
+         ;; The adapter names a visitor of walk_dir_entries by a number, and the walk starts at the first entry when bit 2 is set.
+         "enum { WALK_INTENT, WALK_USE, WALK_LIST, WALK_SCAN, WALK_REWIND = 4 };\n"
+         "#define classify_edition_internal wb_classify\n#define open_select_ed wb_open_select_ed\n"))
+  (def header () -> str (cat (records) (pins) (prototypes) (adapters))))

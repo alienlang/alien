@@ -159,7 +159,7 @@
                   37 "visit_intent" "cimimi" 38 "visit_use" "cimimi" 39 "visit_list" "cimimi"
                   40 "visit_scan" "cimimi")))
 
-  ;; Check (1): the emitted header that adm_store_posix.c includes has all 41 uncommented adm_sp_s_* prototypes, with the types
+  ;; Check (1): the header that --emit-header writes for the leaf has all 41 uncommented adm_sp_s_* prototypes, with the types
   ;; pinned above under strict C11.
   (def check-header-types ((wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((hdr (sh/path-join wd "adm_store_posix_leaf_s.h"))

@@ -1,7 +1,7 @@
 ;;; Wave 13C: the /proc boot id intake table (each expectation from an Alien model of the legacy trailing LF / CR /
 ;;; space trim plus the real GC lib/db_mobile/store.aln boot-id-valid-p) and its overlapping-buffer rows for
 ;;; the pure driver, the
-;;; adm_store_posix.c whitebox for the reworked adapter paths, and both W13C mutant lists.
+;;; adm_store_posix_s.als whitebox for the reworked adapter paths, and both W13C mutant lists.
 (module posix_fixtures.boot_take
   (import str :as s)
   (import db_mobile.store :as st)
@@ -186,23 +186,15 @@
          "  adm_store_reset_faults(st);\n"
          "  return rc;\n}\n"))
 
-  ;; Each Alien codec export adm_store_posix.c calls latches alien_last_error on return: the next export clears it, so
+  ;; Each Alien codec export adm_store_posix_s.als calls latches alien_last_error on return: the next export clears it, so
   ;; a trap mapped to an :on-error status would otherwise pass as an ordinary result. q_stub_encode stops destroy at
-  ;; its name encode for the C frame-budget probe, whose stack is too small for the codec. q_crc_trap makes the
-  ;; export under adm_crc32c trap once, with the CRC unchanged.
+  ;; its name encode for the frame-budget probe, whose stack is too small for the codec.
   (def q-trap-hooks () -> str
     (cat "#include \"adm_store.h\"\n#include <stdio.h>\n"
-         "extern uint32_t adm_hc_crc32c_hw(const uint8_t *data, int64_t len);\n"
-         "static int q_crc_trap;\n"
-         "uint32_t q_crc32c(const uint8_t *data, size_t len) {\n"
-         "  uint32_t crc = adm_crc32c(data, len);\n"
-         "  if (q_crc_trap) {\n"
-         "    q_crc_trap = 0;\n"
-         "    (void)adm_hc_crc32c_hw(data, -1); /* a real bounds trap stays pending for the latch */\n"
-         "  }\n"
-         "  return crc;\n}\n"
          "extern const char *adm_hc_alien_last_error(void);\n"
-         "static int q_trapped, q_stub_encode, q_stub_hits;\n"
+         "static int q_trapped;\n"
+         "/* wb_bridge.als encodes the adapter's names, and fails while the first word is set, counting in the second. */\n"
+         "#define q_stub_encode (wb_stub_words()[0])\n#define q_stub_hits (wb_stub_words()[1])\n"
          "static void q_latch(void) {\n"
          "  const char *e = adm_hc_alien_last_error();\n"
          "  if (e == NULL) return;\n"
@@ -221,13 +213,13 @@
          "#define adm_admt_decode(...) Q_L(adm_admt_decode(__VA_ARGS__))\n"
          "#define adm_admt_encode(...) Q_L(adm_admt_encode(__VA_ARGS__))\n"
          "#define adm_durability_valid(...) Q_L(adm_durability_valid(__VA_ARGS__))\n"
-         "#define adm_crc32c(...) Q_L(q_crc32c(__VA_ARGS__))\n"
+         "#define adm_crc32c(...) Q_L(adm_crc32c(__VA_ARGS__))\n"
          "#define adm_hc_parse_mountinfo_class(...) Q_L(adm_hc_parse_mountinfo_class(__VA_ARGS__))\n"))
 
   ;; W13C whitebox part 3b, on guarded pthreads in forked children (a SIGSEGV stays observable):
-  ;; (1) C frame budget, 72 KiB stack: S4 create and S9 destroy refuse without overflowing their frames or leaking an
-  ;; fd. Uninstrumented builds trim the thread to a fixed 65 KiB budget, so the check holds the parent-sized frames
-  ;; independent of TLS and glibc overhead (a 4,736-byte AdmStoreHandle back on either frame faults). Destroy stops at
+  ;; (1) Adapter frame budget, 72 KiB stack: S4 create and S9 destroy refuse without overflowing their frames or leaking an
+  ;; fd. Uninstrumented builds trim the thread to a fixed 16 KiB budget, so the check holds small frames independent of TLS
+  ;; and glibc overhead: large records live in heap frames, and a 16 KiB buffer on either stack frame faults. Destroy stops at
   ;; a stubbed name encode here: the codec traps with Stack overflow on this stack.
   ;; (2) Full Alien codec, 192 KiB stack (wb_w15d_destroy, run last by both mains): destroy refuses an empty name and
   ;; destroys a real edition, with no trap.
@@ -257,7 +249,7 @@
          "  q_latch();\n"
          "  q->d = adm_store_destroy_name(q->st, q->name);\n"
          "  q_latch();\n}\n"
-         "/* Bytes to skip so that 65 KiB of this thread's stack stays below the call (0 under ASan or if short). */\n"
+         "/* Bytes to skip so that 16 KiB of this thread's stack stays below the call (0 under ASan or if short). */\n"
          "static size_t q_stk_pad(const char *here) {\n"
          "  pthread_attr_t a;\n"
          "  void *lo = NULL;\n"
@@ -266,7 +258,7 @@
          "  int rc = pthread_attr_getstack(&a, &lo, &sz);\n"
          "  (void)pthread_attr_destroy(&a);\n"
          "  size_t avail = (rc == 0) ? (size_t)((uintptr_t)here - (uintptr_t)lo) : 0u;\n"
-         "  return (avail > 65u * 1024u) ? avail - 65u * 1024u : 0u;\n}\n"
+         "  return (avail > 16u * 1024u) ? avail - 16u * 1024u : 0u;\n}\n"
          "static void *q_stk_run(void *p) {\n"
          "  QStk *q = p;\n"
          "  char here = 0;\n"
@@ -513,39 +505,42 @@
           (vec "untrimmed id validated" "(slice-sub raw 0 n)" "(slice-sub raw 0 (len raw))"
                "w13c overlap boot_take case 0 got -1 want 1")))
 
-  ;; Mutant prefix that puts a full 4,736-byte AdmStoreHandle back on an S4 create or S9 destroy frame.
-  (def- q-big () -> str "    AdmStoreHandle big;\n    (void)adm_sp_s_handle_state(RW_BYTES(big), 1);\n")
-
-  ;; The S9 destroy name-dir scope open (mode 2), unique in adm_store_posix.c.
-  (def- q-dscope () -> str "    AdmStatus st = store_open_locked_name_dir(&nd, raw_name, 2")
-
-  ;; Wave 13C C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
+  ;; Wave 13C adapter mutants of adm_store_posix_s.als (label, fragment occurring exactly once, replacement, and the
   ;; exact first failure code the slim whitebox driver must print for it).
   (def q-c-mutants () -> (list (vec any))
-    (list (vec "a created cache entry leaves the dir clean" "acc & O_EXCL ? NULL : &h->dir_dirty" "NULL" "417")
-          (vec "create keeps its name-dir scope" "fail_unlock:\n    name_dir_scope_close(&nd);"
-               "fail_unlock:\n    (void)nd;" "422")
-          (vec "destroy keeps its name-dir scope" "&batch, false);\n    name_dir_scope_close(&nd);"
-               "&batch, false);" "426")
-          (vec "create holds a 4,736-byte handle on its frame" "    AdmStatus st = adm_encode_name(raw_name, enc_name"
-               (cat (q-big) "    AdmStatus st = adm_encode_name(raw_name, enc_name") "483")
-          (vec "destroy holds a 4,736-byte handle on its frame" (q-dscope) (cat (q-big) (q-dscope)) "483")
-          (vec "destroy never plans with the probed class" "pass < 2 && dplan == 1" "pass < 1 && dplan == 1" "425")
-          (vec "a missing component maps through the write policy" "(next_fd == -2) ?" "(next_fd < 0) ?" "431")
-          (vec "a missing component is never created" "(mkdirat(cur_fd, comp, 0700) == 0 || errno == EEXIST)"
-               "(errno == EEXIST)" "432")
-          (vec "the listing cache stays valid" "    h->cached_eng_valid = false;\n    int64_t c[4]" "    int64_t c[4]"
-               "441")
-          (vec "a cached listing reports no rows" "(cr > 0) ? cr : 0," "0," "441")
-          (vec "a short destination keeps the cache copy" "(cr >= 0) ? 0 : walk_dir_entries"
-               "(cr >= -3) ? 0 : walk_dir_entries" "442")
-          (vec "manifest.1 prefetched from manifest.0" "k ? \"manifest.1\" : \"manifest.0\";\n    int fd = want_rw"
-               "\"manifest.0\";\n    int fd = want_rw" "452")
-          (vec "prefetch ignores the manifest.1 scan bit" "(sm & (32u << k))" "(sm & 32u)" "451")
-          (vec "a bare vec leaf opens /" "(pv[0] == 0) ? \".\" : \"/\"" "\"/\"" "461")
-          (vec "a nested vec parent opens the whole path" "strndup(path, (size_t)pv[1])" "strdup(path)" "462")
-          (vec "a missing ledger starts at 0" "off, h->active_log_seq, w[5], 1)" "off, h->active_log_seq, 0, 1)" "323")
-          (vec "a CORRUPT read reports the file size" "if (plan <= 0) return (AdmStatus)plan;\n    if (plan == READ_EXACT)"
-               "if (plan == ADM_ERR_CORRUPT && size) *size = st.st_size;\n    if (plan <= 0) return (AdmStatus)plan;\n    if (plan == READ_EXACT)" "481")
-          (vec "a trap under adm_crc32c goes unnoticed" "adm_crc32c(lhdr, 96u)"
-               "adm_crc32c((q_crc_trap = 1, lhdr), 96u)" "484"))))
+    (list (vec "a created cache entry leaves the dir clean" "(if (= (bit-and w4 4) 0) (+ h $H_DIR_DIRTY) 0)"
+       "0" "417")
+      (vec "create keeps its name-dir scope" "        (break))\n      (call-leaf name_dir_scope_close nd))\n"
+       "        (break)))\n" "422")
+      (vec "destroy keeps its name-dir scope" "      (call-leaf name_dir_scope_close nd)\n      (c_free nd)\n"
+       "      (c_free nd)\n" "426")
+      (vec "create holds a 16 KiB buffer on its frame" "  (let ((mode i64 (bit-and mode0 255))"
+       "  (alloca-fixed big (array u8 16384) (c_mincore 0 0 big))\n  (let ((mode i64 (bit-and mode0 255))" "483")
+      (vec "destroy holds a 16 KiB buffer on its frame" "  (let ((nd i64 (c_malloc 280)))"
+       "  (alloca-fixed big (array u8 16384) (c_mincore 0 0 big))\n  (let ((nd i64 (c_malloc 280)))" "483")
+      (vec "destroy never plans with the probed class" "(< pass 2) (= plan 1)"
+       "(< pass 1) (= plan 1)" "425")
+      (vec "a missing component maps through the write policy" "(site i64 (+ 12 create))"
+       "(site i64 3)" "431")
+      (vec "a missing component is never created" "(if (= (c_mkdirat cur comp 448) 0) $EEXIST (call-leaf errno))"
+       "(call-leaf errno)" "432")
+      (vec "the listing cache stays valid" "    (call-leaf st8 (+ h $H_ENG_VALID) 0)\n"
+       "" "441")
+      (vec "a cached listing reports no rows" "(call-leaf st64 out n) (return 0)"
+       "(call-leaf st64 out 0) (return 0)" "441")
+      (vec "a short destination keeps the cache copy" "(if (>= n 0) (progn (call-leaf st64 out n)"
+       "(if (>= n -3) (progn (call-leaf st64 out n)" "442")
+      (vec "manifest.1 prefetched from manifest.0" "(if (= k 0) ($ \"manifest.0\") ($ \"manifest.1\"))"
+       "($ \"manifest.0\")" "452")
+      (vec "prefetch ignores the manifest.1 scan bit" "(!= (bit-and sm 64) 0)"
+       "(!= (bit-and sm 32) 0)" "451")
+      (vec "a bare vec leaf opens /" "((= kind 0) ($ \".\"))"
+       "((= kind 0) ($ \"/\"))" "461")
+      (vec "a nested vec parent opens the whole path" "(c_strndup path (shr head 8))"
+       "(c_strndup path 4096)" "462")
+      (vec "a missing ledger starts at 0" "(call-leaf admit_log h off w5)"
+       "(call-leaf admit_log h off 0)" "323")
+      (vec "a CORRUPT read reports the file size" "      (if (<= plan 0) (return plan))\n      (let ((n i64 (call-leaf pread_n fd buf (if (= plan 1)"
+       "      (if (and (= plan -6) (!= size 0)) (call-leaf st64 size now))\n      (if (<= plan 0) (return plan))\n      (let ((n i64 (call-leaf pread_n fd buf (if (= plan 1)" "481")
+      (vec "a trap under adm_crc32c goes unnoticed" "(adm_hc_crc32c_hw (+ fr 8) 96)"
+       "(adm_hc_crc32c_hw (+ fr 8) -1)" "484"))))

@@ -120,7 +120,7 @@
          (objs (paths-in tmp (list "w3_durable.o" "w3_leaf_s.o" "profile_core_native_o2.o" "host_codec_native.o" "adm_core_leaf_s.o" "adm_core_api_s.o" "adm_core_open_vec_s.o" "adm_core_vec_s.o" "adm_core_bridge_s.o"
                           "adm_store_leaf_s.o" "adm_store_posix_leaf_s.o" "adm_core_s.o")))
          (link (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core) (cat "-I" tmp)
-                             (sh/path-join core "adm_store_posix.c") (sh/path-join core "adm_core.c")
+                             (sh/path-join tmp "adm_store_posix_s.o") (sh/path-join core "adm_core.c")
                              (sh/path-join bench "bench_w3_durable.c"))
                        (append objs (list "-lsqlite3" "-pthread" "-lm"))))
          (exe (sh/path-join tmp "w3_durable"))
@@ -128,7 +128,7 @@
     (compile-w3 alien-bin (sh/path-join lib-dir "db_mobile/profile_core_native.aln")
                 (sh/path-join tmp "profile_core_native_o2.o")
                 (list "--strict-types" "--strict-c-abi" "--lib" "--lib-dir" lib-dir))
-    (must-exec-all (adm-leaf-argvs alien-bin root tmp))
+    (must-exec-all (cons (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") (sh/path-join root "ext/db_mobile/core/build_adm_posix.aln") "x86-64-linux" (sh/path-join tmp "adm_store_posix_s.o")) (adm-leaf-argvs alien-bin root tmp)))
     (compile-w3 alien-bin (sh/path-join bench "w3_leaf_s.als") (sh/path-join tmp "w3_leaf_s.o")
                 (list "--hidden" "--verify-ir" "--emit-header" (sh/path-join tmp "w3_leaf_s.h") "--emit-struct-defs"))
     (compile-w3 alien-bin (sh/path-join bench "w3_durable.aln") (sh/path-join tmp "w3_durable.o")

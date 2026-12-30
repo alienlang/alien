@@ -42,7 +42,7 @@ Three parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` W
    [`bench_w4_sync.aln`](../bench/db_mobile/bench_w4_sync.aln) ->
    [`bench/db_mobile/results_w3w4.json`](../bench/db_mobile/results_w3w4.json)): runs AlienDB Mobile through
    the full `adm_db_write_raw` / `adm_db_maintain_checkpoint` +
-   [`adm_store_posix.c`](../ext/db_mobile/core/adm_store_posix.c) WAL `fdatasync` path (`durability=full`)
+   [`adm_store_posix_s.als`](../ext/db_mobile/core/adm_store_posix_s.als) WAL `fdatasync` path (`durability=full`)
    directly against SQLite3 WAL (`synchronous=FULL`, `wal_autocheckpoint=0`), verifying order-sensitive
    64-bit FNV-1a parity over every PK, integer value, and body byte.
 3. **ADME v1 Authenticated Encryption Harness** ([`bench/db_mobile/bench_seal.aln`](../bench/db_mobile/bench_seal.aln) -> [`bench/db_mobile/results_seal.json`](../bench/db_mobile/results_seal.json)): measures sealed 10k-row `ADMC` sync overhead across 516 rounds, 100x manifest seal/open, 1 MiB `ADMS` segment seal/open, and 64 KiB random-access chunk decryption.
@@ -245,7 +245,10 @@ Reproduce exact per-module size attribution with the same `objcopy` prerequisite
    The host shell's database operations are not part of that engine: they are Typed Alien-S modules in
    [`ext/db_mobile/core/adm_s/`](../ext/db_mobile/core/adm_s/) that work over the C core's mutexes and are linked with
    `adm_core.c`: `adm_core_api_s.aln` (operations), `adm_core_open_vec_s.aln` (recovery), `adm_core_vec_s.aln` (host
-   vectors) and `adm_core_bridge_s.aln` (mapped segments and trap drain).
+   vectors) and `adm_core_bridge_s.aln` (mapped segments and trap drain). On POSIX the storage layer is the Typed
+   Alien-S adapter [`adm_store_posix_s.als`](../ext/db_mobile/core/adm_store_posix_s.als). The C left in
+   `ext/db_mobile/core/` is one source file, `adm_core.c`, and the headers `adm_core.h`, `adm_store.h` and
+   `adm_types.h`.
 2. **Crash-safe storage (S1-S10) and full typed SDK pumps**: Dual 64 KiB `ADMN` manifest slots with CRC32C,
    `ADML` append-only framed logs, 6-state edition classification (`EdStable`, `EdUnstable`, `EdDestroying`,
    `EdUnreadableMeta`, `EdCorrupt`, `EdGarbage`), component-by-component `O_NOFOLLOW` descriptor traversal
@@ -400,7 +403,7 @@ had gives no event, so do not wait for one after every commit.
 
 Package root: [`ext/db_mobile/Package.swift`](../ext/db_mobile/Package.swift) (targets `iOS 17+`, zero dependency on `AlienTouchUIKit`, zero `unsafeFlags`, Swift 6 concurrency clean).
 
-Build the self-contained iOS device + iOS Simulator + macOS `ios/build/AlienDBMobileCore.xcframework` (combining the C11 POSIX core, Typed Alien-S Apple hook helpers, and compiled `profile_*_native.o` engine) on macOS:
+Build the self-contained iOS device + iOS Simulator + macOS `ios/build/AlienDBMobileCore.xcframework` (combining the C11 core, the Typed Alien-S POSIX storage adapter, Typed Alien-S Apple hook helpers, and compiled `profile_*_native.o` engine) on macOS:
 
 ```bash
 ./ext/db_mobile/ios/build_xcframework.aln --profile search
@@ -441,7 +444,7 @@ Storage lives strictly inside the app's private container at `Library/Applicatio
 
 `adm_crc32c`, `adm_crc32c_update` and `adm_seal_wipe_bytes` are now functions of the linked codec object instead of header inlines, so a C host must link the library to use them.
 
-**Not all ABI constant checks are automatic in an SDK build.** A plain SDK build does not check these ABI constants automatically. Run [`adm_abi_check.aln`](../tests/db_mobile/c_core/adm_abi_check.aln) explicitly to check the table in [`adm_abi.aln`](../tests/db_mobile/c_core/adm_abi.aln). Give it `ext/db_mobile/core`, a directory with the C headers that `build/alien --alien-s --emit-header` writes for the three leaf modules, and the compilers. The check covers the host compiler and target only, and does not verify an Apple or Android cross-target build that might carry different values.
+**Not all ABI constant checks are automatic in an SDK build.** A plain SDK build does not check these ABI constants automatically. Run [`adm_abi_check.aln`](../tests/db_mobile/c_core/adm_abi_check.aln) explicitly to check the table in [`adm_abi.aln`](../tests/db_mobile/c_core/adm_abi.aln). Run it with `--lib-dir ext/db_mobile/core` added, and give it `ext/db_mobile/core`, a directory with the C headers that `build/alien --alien-s --emit-header` writes for the three leaf modules, and the compilers. The check covers the host compiler and target only, and does not verify an Apple or Android cross-target build that might carry different values. The storage adapter is the exception: both packagers compare the ABI table in [`adm_posix_kit.aln`](../ext/db_mobile/core/adm_posix_kit.aln) with the headers of the target and refuse to link when one number differs. [`c_layout.aln`](../ext/db_mobile/core/c_layout.aln) computes the record layouts, so no C is written for it.
 
 ### 3.3 Android (Kotlin + JNI)
 

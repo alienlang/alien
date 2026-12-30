@@ -1,5 +1,5 @@
 ;;; Wave 12Z: the .intent-failed-* marker name table (every expectation from the real GC lib/db_mobile/store.aln
-;;; intent-failed-filename at generation time) for the pure driver, the adm_store_posix.c whitebox
+;;; intent-failed-filename at generation time) for the pure driver, the adm_store_posix_s.als whitebox
 ;;; (effective boot, marker records, manifest/log pins, vec ancestry, named flushes, cache eviction, log ledger, delete
 ;;; batches), and both mutant lists.
 (module posix_fixtures.intent_name
@@ -391,7 +391,7 @@
          "  if (adm_store_vec_export_commit(fd, \"pass\", &b, 1) != ADM_OK) return 842;\n"
          "  uint8_t row[256];\n"
          "  int64_t c[4] = {0, sizeof(row)};\n"
-         "  if (walk_dir_entries(fd, true, adm_sp_s_visit_list, RW_BYTES(row), c, sizeof(c)) || c[0] != 1 || z_nfds() != nf) return 843;\n"
+         "  if (walk_dir_entries(fd, WALK_LIST | WALK_REWIND, RW_BYTES(row), c, sizeof(c)) || c[0] != 1 || z_nfds() != nf) return 843;\n"
          "  int out = open_ro_nf(fd, \"pass\");\n"
          "  if (out < 0 || read(out, &got, 1) != 1 || got != b) return 844;\n"
          "  close(out);\n"
@@ -410,7 +410,7 @@
          "  for (int lazy = 0; lazy < 2; lazy++) {\n"
          "    int64_t c[13] = { [4] = lazy };\n"
          "    const char *best = (const char *)&c[5];\n"
-         "    if (walk_dir_entries(fd, true, adm_sp_s_visit_scan, RW_BYTES(h.cached_eng_files), c, sizeof(c)) || c[0] != 66)\n"
+         "    if (walk_dir_entries(fd, WALK_SCAN | WALK_REWIND, RW_BYTES(h.cached_eng_files), c, sizeof(c)) || c[0] != 66)\n"
          "      return 832;\n"
          "    if (c[1] != 5 || c[2]) return 833;\n"
          "    if (c[3] != 12 * lazy || strcmp(best, lazy ? \"seg-12-0.adms\" : \"\")) return 834 + lazy;\n"
@@ -452,18 +452,28 @@
 
   ;; Exercise scan wiring and transient close ownership in the slim real-directory driver.
   (def scan-c-mutants () -> (list (vec any))
-    (list (vec "wrong entry length" "dbuf + ge[0], ge[1], tab" "dbuf + ge[0], ge[1] - 1, tab" "382")
-          (vec "transient not closed" "if (fd >= 0) close(fd);\n    return result;" "return result;" "327")
-          (vec "lost transient result" "    return result;" "    return 0;" "322")
-          (vec "ignore write failure" "== 0 && fsync(tfd)" "<= 0 && fsync(tfd)" "840")
-          (vec "rename failure misclassified" "ok ? errno_status(6, errno)" "ok ? ADM_ERR_IO" "841")
-          (vec "rename partial export" "if (ok && renameat" "if (!ok && renameat" "840")
-          (vec "orphaned export" "(void)unlinkat(parent_fd, tmp_leaf, 0);" "" "843")
-          (vec "export descriptor leak" "close(tfd);\n    if (ok" "if (ok" "843")
-          (vec "invert sync result" "fsync(tfd) == 0" "fsync(tfd) != 0" "841")
-          (vec "report commit failure" "fsync(parent_fd) < 0 ? errno_status(19, errno) : ADM_OK;"
-               "fsync(parent_fd) < 0 ? errno_status(19, errno) : ADM_ERR_IO;" "842")
-          (vec "wrong getdents length" "dbuf + ge[0], ge[1], tab" "dbuf + ge[0], 0, tab" "382")))
+    (list (vec "wrong entry length" "(ptr-load-u64 e 1) tab tn st sn"
+               "(- (ptr-load-u64 e 1) 1) tab tn st sn" "382")
+          (vec "transient not closed" "(if (>= fd 0) (c_close fd)) (return result)"
+               "(return result)" "327")
+          (vec "lost transient result" "(if (>= fd 0) (c_close fd)) (return result)"
+               "(if (>= fd 0) (c_close fd)) (return 0)" "322")
+          (vec "ignore write failure" "(= (call-leaf write_all 0 0 fd tmp data n 0) 0)"
+               "(<= (call-leaf write_all 0 0 fd tmp data n 0) 0)" "840")
+          (vec "rename failure misclassified" "(set! st (call-leaf failed 6))"
+               "(set! st -16)" "841")
+          (vec "rename partial export" "(if (= st 0) (if (!= (c_renameat dir tmp dir leaf) 0) (set! st (call-leaf failed 6)) (set! fd -1)))"
+       "(if (!= st 0) (if (!= (c_renameat dir tmp dir leaf) 0) (set! st (call-leaf failed 6)) (progn (set! st 0) (set! fd -1))))" "840")
+          (vec "orphaned export" "(if (>= fd 0) (c_unlinkat dir tmp 0) (if"
+               "(if (>= fd 0) (c_getpid) (if" "843")
+          (vec "export descriptor leak" "        (c_close fd)\n        (if (= st 0) (if (!= (c_renameat"
+               "        (if (= st 0) (if (!= (c_renameat" "843")
+          (vec "invert sync result" "(= (c_fsync fd) 0)) (set! st 0))"
+               "(!= (c_fsync fd) 0)) (set! st 0))" "841")
+          (vec "report commit failure" "(if (< (c_fsync dir) 0) (set! st (call-leaf failed 19)))"
+               "(set! st (if (< (c_fsync dir) 0) (call-leaf failed 19) -16))" "842")
+          (vec "wrong getdents length" "(ptr-load-u64 e 1) tab tn st sn"
+               "0 tab tn st sn" "382")))
 
   ;; All W12Z whitebox C (needs the whitebox prelude helpers) and its wb_w12z runner.
   (def z-wb () -> str
@@ -501,20 +511,22 @@
           (vec "bad errno table read as untabled" "(if (= k -2) (return -1))" "(if (= k -3) (return -1))"
                "w12l errno_status case 8556 got -7 want -1")))
 
-  ;; Wave 12Z C adapter mutants of adm_store_posix.c (label, fragment occurring exactly once, replacement, and the
+  ;; Wave 12Z adapter mutants of adm_store_posix_s.als (label, fragment occurring exactly once, replacement, and the
   ;; exact first failure line the slim whitebox driver must print for it).
   (def z-c-mutants () -> (list (vec any))
-    (list (vec "known boot named as unknown" "RW_BYTES(fname), b, bl) > 0)"
-               "RW_BYTES(fname), NULL, bl) > 0)" "306")
-          (vec ".write-failed records an unknown boot"
-               "rec.boot_known = adm_store_boot_id(store, rec.boot_id, sizeof(rec.boot_id));" "rec.boot_known = false;"
-               "310")
-          (vec "vec probe pair misplaced" "stage, d, st.st_dev, st.st_ino" "stage, d, st.st_ino, st.st_dev" "331")
-          (vec "vec edition identity misplaced" "cached ? h->ed_ino : st.st_ino" "cached ? h->ed_ino : 0" "331")
-          (vec "flush_named skips the regular-file check" "open_reg_in_ed(dirfd, name, O_RDONLY, 7, NULL, NULL)"
-               "open_ro_nf(dirfd, name)" "343")
-          (vec "flush_named opens files as dirs" "open_reg_in_ed(dirfd, name, O_RDONLY, 7, NULL, NULL)"
-               "open_dir_nf(dirfd, name)" "341")
-          (vec "vec_staging unlinked as a file" "batch[i], sfd >= 0)" "batch[i], false)" "382")
-          (vec "a missing ledger is never started" "AdmStatus st = idx < 0 ? run_io" "AdmStatus st = idx < -1 ? run_io"
-               "372"))))
+    (list (vec "known boot named as unknown" "(adm_sp_s_intent_name name 160 b bl)"
+               "(adm_sp_s_intent_name name 160 0 bl)" "306")
+          (vec ".write-failed records an unknown boot" "    (call-leaf st8 fr (call-leaf adm_store_boot_id s (+ fr 1) 129))\n"
+               "" "310")
+          (vec "vec probe pair misplaced" "(call-leaf ld64 (+ ids 48)) (call-leaf ld64 (+ ids 56))"
+               "(call-leaf ld64 (+ ids 56)) (call-leaf ld64 (+ ids 48))" "331")
+          (vec "vec edition identity misplaced" "(call-leaf stat_id ed_fd 0 ids)"
+               "(call-leaf stat_id ed_fd 0 (+ ids 8))" "331")
+          (vec "flush_named skips the regular-file check" "(let-mv ((f i64) (_z i64)) (call-leaf open_reg dir name $O_RDONLY 7 0 0) (set! fd f))"
+               "(set! fd (call-leaf open_ro_nf dir name))" "343")
+          (vec "flush_named opens files as dirs" "(let-mv ((f i64) (_z i64)) (call-leaf open_reg dir name $O_RDONLY 7 0 0) (set! fd f))"
+               "(set! fd (call-leaf open_dir_nf dir name))" "341")
+          (vec "vec_staging unlinked as a file" "(call-leaf safe_unlinkat s dir name nested)"
+               "(call-leaf safe_unlinkat s dir name 0)" "382")
+          (vec "a missing ledger is never started" "    (if (< idx 0)\n      (let-mv ((rc"
+               "    (if (< idx -1)\n      (let-mv ((rc" "372"))))

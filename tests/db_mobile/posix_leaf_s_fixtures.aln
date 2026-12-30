@@ -1,6 +1,6 @@
 ;;; Compatibility facade for the POSIX leaf suite's whitebox and mutant fixtures.
 ;;; The direct leaf cases and drivers live in posix_fixtures/ and posix_pure_drivers/, which the drivers
-;;; import directly. What remains here are the C fixtures that share a translation unit with adm_store_posix.c in the
+;;; import directly. What remains here are the C fixtures that share a translation unit with adm_store_posix_s.als in the
 ;;; adapter whitebox (posix_cases/whitebox.aln), plus the mutant lists and the shared generator helpers.
 (module posix_leaf_s_fixtures
   (import posix_fixtures.common :as fixture)
@@ -22,7 +22,7 @@
   ;; Provide the W12Z leaf mutant cases.
   (def z-leaf-mutants () -> (list (vec any)) (marker/z-leaf-mutants))
 
-  ;; Provide the W12Z C adapter mutant cases.
+  ;; Provide the W12Z adapter mutant cases.
   (def z-c-mutants () -> (list (vec any)) (marker/z-c-mutants))
 
   ;; Emit the W13C adapter trap hooks.
@@ -34,7 +34,7 @@
   ;; Provide the W13C leaf mutant cases.
   (def q-leaf-mutants () -> (list (vec any)) (take/q-leaf-mutants))
 
-  ;; Provide the W13C C adapter mutant cases.
+  ;; Provide the W13C adapter mutant cases.
   (def q-c-mutants () -> (list (vec any)) (take/q-c-mutants))
 
   ;; Advance the deterministic fixture generator one step.
@@ -43,5 +43,5 @@
   ;; Provide the directory scan leaf mutant cases.
   (def scan-mutants () -> (list (vec any)) (marker/scan-mutants))
 
-  ;; Provide the directory scan C adapter mutant cases.
+  ;; Provide the directory scan adapter mutant cases.
   (def scan-c-mutants () -> (list (vec any)) (marker/scan-c-mutants)))

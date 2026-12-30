@@ -12,15 +12,15 @@
   (def run-wave5a-store-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((sroot (sh/path-join wd "wave5a_store_root")))
       (sh/mkdir-p sroot)
-      (run-aln-drv root wd cc "abi_destroy_name_suite" t (list "ext/db_mobile/core/adm_store_posix.c")
-                   (pure-objs wd) (list sroot) "[PASS] wave5a_store_drv")))
+      (run-aln-drv root wd cc "abi_destroy_name_suite" t nil
+                   (cons (car (core-srcs root wd nil)) (pure-objs wd)) (list sroot) "[PASS] wave5a_store_drv")))
 
   ;; A failed open frees the scratch buffer and the pending reply (c_core_wb/abi_fence_suite.aln).
   (def run-wave5a-fence-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((froot (sh/path-join wd "wave5a_fence_root")))
       (sh/mkdir-p froot)
-      (run-aln-drv root wd cc "abi_fence_suite" t (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c")
-                   (cons (sh/path-join wd "profile_core_native.o") (host-objs wd)) (list froot) "[PASS] wave5a_fence_drv")))
+      (run-aln-drv root wd cc "abi_fence_suite" t (list "ext/db_mobile/core/adm_core.c")
+                   (cons (car (core-srcs root wd nil)) (cons (sh/path-join wd "profile_core_native.o") (host-objs wd))) (list froot) "[PASS] wave5a_fence_drv")))
 
   ;; Prove that a sealed handle wipes plaintext before each free (c_core_wb/wb_wipe_suite.aln).
   (def run-wave5a-wipe-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)

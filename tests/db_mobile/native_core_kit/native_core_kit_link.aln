@@ -3,6 +3,7 @@
 (module native_core_kit_link
   (import native_build_kit :as nb)
   (import result :as r)
+  (import adm_posix_kit :as px)
   (import sh :as sh)
   (import native_core_kit_base)
   (import native_core_kit_text_b)
@@ -10,37 +11,26 @@
 
   ;; ---- 5. The storage adapter and a real link, on an x86-64 Linux host with a C compiler. ----
 
-  ;; The kit's command that writes the POSIX leaf and the header that the adapter includes, or false without a kit.
-  (def- leaf-argv ((k (? nb/Kit))) -> (list str) (if (null k) (list "false") (leaf-step (nb/engine-steps k))))
-  (def- leaf-step ((steps (list nb/Step))) -> (list str)
-    (cond ((null steps) (list "false"))
-          ((equal (nb/step-name (car steps)) "adm_store_posix_leaf_s") (nb/step-argv (car steps)))
-          (t (leaf-step (cdr steps)))))
-
-  ;; Compiles the adapter against that header, compares what it defines with its declarations, and links the libraries.
+  ;; Compiles the adapter, compares what it defines with its declarations, and links the libraries.
   (def check-link ((e Env) (cc str)) -> i64 (!io !fs !fs-ro !exec !try)
-    (let* ((tgt "x86-64-linux") (obj (sh/path-join (env-wd e) "adm_store_posix.o"))
-           (h (sh/exec-cmd (leaf-argv (nb/kit-for (env-root e) (env-native e) (env-wd e) tgt "core" nil)) ""))
-           (c (if (fx= (at h 0) 0)
-                (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" (cat "-I" (env-wd e)) "-c"
-                                   (sh/path-join (env-root e) "ext/db_mobile/core/adm_store_posix.c") "-o" obj) "")
-                h)))
+    (let* ((tgt "x86-64-linux") (obj (sh/path-join (env-wd e) "adm_store_posix_s.o"))
+           (c (sh/exec-cmd (px/build-argv (env-root e) tgt nil nil obj) "")))
       (if (not (fx= (at c 0) 0))
-        (verdict nil (cat "compile adm_store_posix.c: " (at c 2)))
-        (match (nb/read-object "adm_store_posix" tgt (or (sh/read-file-or obj "") ""))
+        (verdict nil (cat "compile adm_store_posix_s.als: " (at c 2)))
+        (match (nb/read-object "adm_store_posix_s" tgt (or (sh/read-file-or obj "") ""))
           ((r/Err x) (verdict nil x))
           ((r/Ok o)
            (let ((want (append (private-hooks) (names-in e tgt (env-store-h e)))))
              (fx+ (clean (missing want (nb/functions (list o)) nil) (cat "the storage adapter defines all " (str (len want)) " functions of its headers"))
-                  (if (env-has-core e) (fx+ (link-one e cc obj "core" nil) (link-one e cc obj "full" t)) 0))))))))
+                  (if (env-has-core e) (fx+ (link-one e cc "core" nil) (link-one e cc "full" t)) 0))))))))
 
-  ;; Links the x86-64 library of one build with the storage adapter obj.
-  (def- link-one ((e Env) (cc str) (obj str) (profile str) (seal bool)) -> i64 (!io !exec)
+  ;; Links the x86-64 library of one build.
+  (def- link-one ((e Env) (cc str) (profile str) (seal bool)) -> i64 (!io !exec)
     (let* ((out (sh/path-join (env-wd e) (cat "x86-64-linux-" profile))) (k (nb/kit-for (env-root e) (env-native e) out "x86-64-linux" profile seal))
            (what (cat "x86-64-linux " profile (if seal " sealed" "") ": links with -z defs")))
       (if (null k)
         (verdict nil what)
-        (let ((l (sh/exec-cmd (nb/link-argv k cc "" (list obj) (sh/path-join out "libadm.so")) "")))
+        (let ((l (sh/exec-cmd (nb/link-argv k cc "" nil (sh/path-join out "libadm.so")) "")))
           (verdict (fx= (at l 0) 0) (if (fx= (at l 0) 0) what (cat what ": " (at l 2))))))))
 
   ;; Reports the targets whose library this suite does not link, all but x86-64 Linux if x86 is set; their number.

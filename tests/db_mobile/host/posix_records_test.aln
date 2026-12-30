@@ -3,6 +3,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import adm_posix_kit :as px)
 
 ;; Replace exactly one statement. A missing or ambiguous source fragment cannot count as a kill.
 (def- plant ((src str) (before str) (after str)) -> (? str)
@@ -26,23 +27,22 @@
 
 ;; Faults in the caller change real request routing, error propagation, or cache ownership.
 (def- adapter-faults () -> (list (vec str))
-  (list (vec "bounded read" "pread_all(fd, buf, cap, 0, &n, &err)" "pread_all(fd, buf, cap, 1, &n, &err)")
-        (vec "bounded read" "READ_SHORT_PROBE, n, 0, 0, size," "READ_SHORT_PROBE, n, 0, 0, NULL,")
-        (vec "bounded read" "cap >= 64 && max >= cap" "cap >= 65 && max >= cap")
-        (vec "bounded read" "cap >= 64 && max >= cap" "cap >= 64 && max > cap")
-        (vec "bounded read" "if (rc && n) return adm_sp_s_read_bound" "if (rc) return adm_sp_s_read_bound")
-        (vec "bounded read" "if (fstat(fd, &st)) return ADM_ERR_IO;" "if (fstat(fd, &st)) return ADM_ERR_CORRUPT;")
-        (vec "bounded read" "pread_all(fd, buf, *size, 0, got, NULL)" "pread_all(fd, buf, cap, 0, got, NULL)")
-        (vec "bounded read" "&extra, 1, cap, &more" "&extra, 1, cap - 1, &more")
-        (vec "record wrapper" "if (p) k = slot ? fast_slot(p, b) : -1;"
-             "if (p) k = slot && fast_slot(p, b) >= 0 ? 5 : -1;")
-        (vec "record wrapper" "bool first = k == 3 || k == 5;" "bool first = k == 4 || k == 6;")
-        (vec "record wrapper" "k, rs, n, rc == ADM_OK);" "k, rs, n, rc != ADM_OK);")
-        (vec "record wrapper" "else if (dec == 2) rc = adm_admt_decode" "else if (dec == 2) rc = adm_admk_decode")))
+  (list (vec "bounded read" "(n i64 (call-leaf pread_n fd buf cap 0))" "(n i64 (call-leaf pread_n fd buf cap 1))")
+        (vec "bounded read" "(adm_sp_s_read_bound -1 n 0 0 size got 8)" "(adm_sp_s_read_bound -1 n 0 0 0 got 8)")
+        (vec "bounded read" "(and (u>= cap 64) (u>= max cap))" "(and (u>= cap 65) (u>= max cap))")
+        (vec "bounded read" "(and (u>= cap 64) (u>= max cap))" "(and (u>= cap 64) (u> max cap))")
+        (vec "bounded read" "(and (> n 0) (< n cap))" "(< n cap)")
+        (vec "bounded read" "(if (< kind 0) (return -16))\n    (let ((plan" "(if (< kind 0) (return -6))\n    (let ((plan")
+        (vec "bounded read" "(if (= plan 1) (call-leaf ld64 size) cap)" "cap")
+        (vec "bounded read" "(call-leaf pread_n fd buf 1 cap)" "(call-leaf pread_n fd buf 1 (- cap 1))")
+        (vec "record wrapper" "(call-leaf fast_slot p b)" "(if (>= (call-leaf fast_slot p b) 0) 5 -1)")
+        (vec "record wrapper" "(or (= k 3) (= k 5))" "(or (= k 4) (= k 6))")
+        (vec "record wrapper" "(call-leaf decode_record dec b n enc ed)" "(bit-xor (call-leaf decode_record dec b n enc ed) 1)")
+        (vec "record wrapper" "(adm_admt_decode b n id enc" "(adm_admk_decode b n id enc")))
 
 ;; The script is called from the repository and from isolated test working directories.
 (def- checkout ((dir str)) -> str !fs-ro
-  (cond ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_store_posix.c")) dir)
+  (cond ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_store_posix_s.als")) dir)
         ((or (equal dir "") (equal dir "/")) "")
         (t (checkout (sh/dirname dir)))))
 
@@ -58,24 +58,12 @@
   (command (append (list alien "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" target "--file" src "--out-obj" obj)
                    (append extra (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))))
 
-;; Compile production at -O0 and expose just the private functions used by the differential driver.
-;; -O0 is required because the driver calls static functions directly: higher optimization lets Clang
-;; change their ABIs. The hook header reads libc's declarations before it renames pread and fstat: a
-;; fortified inline or a 64-bit offset alias declared under the hook name would still call libc.
-(def- compile-adapter ((cc str) (objcopy str) (wd str) (core str) (src str)) -> bool (!io !fs !exec)
-  (let ((raw (sh/path-join wd "adapter-local.o")) (out (sh/path-join wd "adapter.o"))
-        (hook (sh/path-join wd "hook.h")))
-    (write-file hook (cat "#include <sys/stat.h>\n#include <unistd.h>\n"
-                          "extern ssize_t records_pread(int fd, void *buf, size_t n, off_t off);\n"
-                          "extern int records_fstat(int fd, struct stat *st);\n"
-                          "#undef pread\n#define pread records_pread\n"
-                          "#undef fstat\n#define fstat records_fstat\n"))
-    (and (command (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-D_GNU_SOURCE"
-                        "-ffunction-sections" "-fdata-sections" "-include" hook
-                        (cat "-I" core) (cat "-I" wd) "-c" src "-o" raw))
-         (command (list objcopy "--globalize-symbol=read_bounded" "--globalize-symbol=pread_all"
-                        "--globalize-symbol=errno_status" "--globalize-symbol=close_result"
-                        "--globalize-symbol=inspect_record" raw out)))))
+;; Compile adapter text src with the leaves that the differential driver calls exposed, and its pread and fstat sent to the driver.
+(def- compile-adapter ((alien str) (target str) (wd str) (src str)) -> bool (!io !fs !exec)
+  (let ((file (sh/path-join wd "adapter.als")))
+    (write-file file (px/source-of src target (list "expose:read_bounded" "expose:pread_n" "expose:errno_status" "expose:close_result" "expose:inspect_record"
+                                                    "call:pread=records_pread" "call:fstat=records_fstat")))
+    (command (list alien "--alien-s" "--hidden" "--allow-extern-c" "--allow-static-mut" "-Os" "--target" target "--file" file "--out-obj" (sh/path-join wd "adapter.o")))))
 
 ;; Relink the unchanged Alien driver with the selected production objects.
 (def- link-case ((cc str) (wd str) (obj str)) -> bool (!io !exec)
@@ -97,37 +85,36 @@
     ok))
 
 ;; Every mutant gets a fresh build from a single independent replacement.
-(def- mutations ((cc str) (objcopy str) (alien str) (target str) (wd str) (core str) (src str) (faults (list (vec str)))
+(def- mutations ((cc str) (alien str) (target str) (wd str) (src str) (faults (list (vec str)))
                 (is-leaf bool) (n i64)) -> i64 (!io !fs !exec)
   (if (null faults) n
     (let* ((fault (car faults)) (m (plant src (at fault 1) (at fault 2)))
-           (adapter (sh/path-join wd "adm_store_posix.c")) (leaf-src (sh/path-join wd "mutant.aln"))
+           (leaf-src (sh/path-join wd "mutant.aln"))
            (obj (sh/path-join wd (if is-leaf "mutant.o" "posix.o"))))
       (if (and m
                (if is-leaf
                  (progn (write-file leaf-src m) (leaf alien target leaf-src obj nil))
-                 (progn (write-file adapter m) (compile-adapter cc objcopy wd core adapter)))
+                 (compile-adapter alien target wd m))
                (link-case cc wd obj) (observe wd target (at fault 0)))
-        (mutations cc objcopy alien target wd core src (cdr faults) is-leaf (fx+ 1 n))
+        (mutations cc alien target wd src (cdr faults) is-leaf (fx+ 1 n))
         (progn (print-err (cat "[FAIL] POSIX record mutant survived or was invalid: " (at fault 2))) -1)))))
 
 ;; The unmodified production build must pass before any planted fault can be credited.
-(def- run ((root str) (wd str) (cc str) (objcopy str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((core (sh/path-join root "ext/db_mobile/core")) (alien (sh/path-join root "build/alien"))
          (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
          (target (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
-         (prior (sh/path-join core "adm_store_posix.c")) (source (sh/path-join core "adm_store_posix_leaf_s.aln"))
+         (adapter (read-file (px/source-path root))) (source (sh/path-join core "adm_store_posix_leaf_s.aln"))
          (obj (sh/path-join wd "posix.o")) (_d (sh/mkdir-p (sh/path-join wd "files"))))
     (cond
-      ;; The adapter includes the header of the shipped leaf.
-      ((not (and (leaf alien target source obj (list "--emit-header" (sh/path-join wd "adm_store_posix_leaf_s.h")))
+      ((not (and (leaf alien target source obj nil)
                  (leaf alien target (sh/path-join core "adm_codec_s.als") (sh/path-join wd "codec.o")
                        (list "--allow-static-mut" "--allow-crc32"))
                  (leaf alien target (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
                        (sh/path-join wd "core.o") nil)
                  (leaf alien target (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                        (sh/path-join wd "store.o") nil)
-                 (compile-adapter cc objcopy wd core prior)
+                 (compile-adapter alien target wd adapter)
                  (leaf alien target (sh/path-join root "tests/db_mobile/c_core/adm_test_state.als")
                        (sh/path-join wd "state.o") (list "--allow-static-mut" "--allow-syscall"))
                  (command (list alien "-O2" "--strict-types" "--verify-ir" "--target" target "--caps" "ffi,io,try"
@@ -136,8 +123,8 @@
                                 "--out-obj" (sh/path-join wd "driver.o")))
                  (link-case cc wd obj) (observe wd target "")))
        (print-err "[FAIL] POSIX records differential baseline") 1)
-      (t (let* ((l (mutations cc objcopy alien target wd core (read-file source) (leaf-faults) t 0))
-                (a (mutations cc objcopy alien target wd core (read-file prior) (adapter-faults) nil 0)))
+      (t (let* ((l (mutations cc alien target wd (read-file source) (leaf-faults) t 0))
+                (a (mutations cc alien target wd adapter (adapter-faults) nil 0)))
            (if (and (fx= l (len (leaf-faults))) (fx= a (len (adapter-faults))))
              (progn (print (cat "[PASS] POSIX records: " (str l) " leaf and " (str a) " adapter faults caught")) 0)
              1))))))
@@ -148,12 +135,10 @@
          (root (checkout (or (if script (sh/dirname script) (sh/cwd)) "")))
          (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
          (cc (sh/sys-which "cc"))
-         (objcopy (or (sh/sys-which "objcopy") (sh/sys-which "llvm-objcopy")))
          (rc (cond
                ((equal root "") (print-err "[FAIL] POSIX records: checkout not found") 1)
                ((not (equal os "Linux")) (print "[SKIP] POSIX records: Linux required") 0)
                ((null cc) (print "[SKIP] POSIX records: C compiler required") 0)
-               ((null objcopy) (print "[SKIP] POSIX records: objcopy or llvm-objcopy required") 0)
-               (t (sh/with-temp-dir "db-mobile-posix-records" (lambda ((wd str)) (run root wd cc objcopy)))))))
+               (t (sh/with-temp-dir "db-mobile-posix-records" (lambda ((wd str)) (run root wd cc)))))))
     (print rc)
     rc))

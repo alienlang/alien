@@ -105,11 +105,10 @@
 
   ;; The objects a host links beside the core and the leaves: its own checks, the process-wide words and the
   ;; POSIX store, all compiled once and reused across every case. The error text, or nil.
-  (def- build-host ((root str) (wd str) (cc str) (tag str) (exe str)) -> (? str) (!fs-ro !exec)
+  (def- build-host ((root str) (cc str) (tag str) (exe str)) -> (? str) (!fs-ro !exec)
     (let* ((dir (sh/path-join root "ext/db_mobile/core")) (tgt (host-alien-target))
            (r (run-commands
-                (list (list cc "-std=c11" (cat "-I" dir) (cat "-I" wd) "-c" (sh/path-join dir "adm_store_posix.c")
-                            "-o" (cat exe "_posix.o"))
+                (list (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") (sh/path-join root "ext/db_mobile/core/build_adm_posix.aln") tgt (cat exe "_posix.o"))
                       (cobj/helper-argv root tgt "adm_test_state" (cat exe "_state.o"))
                       (list (sh/path-join root "build/alien") "--target" tgt "--strict-types" "-O2"
                             "--lib-dir" (sh/path-join root "lib")
@@ -162,7 +161,7 @@
                                    (sh/path-join wd "adm_codec_s.o"))
                              (append dyn (list "-pthread" "-lm" "-ldl" "-o" exe))))
                (objs (cons api-o (cons ov-o (cons vec-o rest))))
-               (err (build-host root wd cc tag exe))
+               (err (build-host root cc tag exe))
                (n (str (+ (len cm) (len sm) (len store-ms) (len api-ms) (len ov-ms) (len vec-ms) (len bridge-ms))))
                (normal (cons cc (cons core-o (cons store-o objs)))))
           (cond

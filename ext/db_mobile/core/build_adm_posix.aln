@@ -1,0 +1,49 @@
+#!/usr/bin/env alien-run
+;;; ext/db_mobile/core/build_adm_posix.aln -- Builds the POSIX storage adapter, or compares its ABI numbers with the headers of a C compiler.
+;;; Usage: build_adm_posix.aln <target> <object> [--opt NAME]... [options of build/alien]...
+;;;        build_adm_posix.aln --check <target> <C compiler> [its options]...
+;;;        build_adm_posix.aln --require <target> <C compiler> [its options]...   like --check, but unreadable headers fail too
+;;;        build_adm_posix.aln --describe <target> <object> [--opt NAME]... [options]...   prints the compile command and the source
+;;; adm_posix_kit.aln beside this file explains them, and lists the names for --opt.
+
+(import adm_posix_kit :as px)
+(import sh :as sh)
+(import str :as s)
+
+;; Runs argv, relays what it says after a failure and returns its status.
+(def- run ((argv (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) 0 (progn (print-err (cat (at r 1) (at r 2))) (at r 0)))))
+
+;; The names behind --opt in xs, and the other arguments.
+(def- split-opts ((xs (list str)) (opts (list str)) (more (list str))) -> (pair (list str) (list str))
+  (cond ((null xs) (cons (reverse opts) (reverse more)))
+        ((and (equal (car xs) "--opt") (not (null (cdr xs)))) (split-opts (cddr xs) (cons (cadr xs) opts) more))
+        (t (split-opts (cdr xs) opts (cons (car xs) more)))))
+
+;; Prints what a build of the object would run and compile, for callers that cache the object.
+(def- describe ((root str) (tgt str) (p (pair (list str) (list str))) (obj str)) -> i64 (!io !fs-ro)
+  (print (cat (string-join (px/compile-argv root tgt (cdr p) obj) "\n") "\n" (px/source root tgt (car p))))
+  0)
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH")) (av (cdr (sys-argv)))
+         (root (if (null script) "." (sh/dirname (sh/dirname (sh/dirname (sh/dirname script)))))))
+    (cond
+      ((or (null av) (null (cdr av))) (print-err "usage: build_adm_posix.aln <target> <object> [options], or --check <target> <cc> [options]") 2)
+      ((equal (car av) "--check")
+       (if (null (cddr av)) (progn (print-err "build_adm_posix: --check needs a target and a C compiler") 2)
+         (let ((err (px/check-headers root (cadr av) (cddr av) nil)))
+           (cond ((null err) 0)
+                 ;; Without the headers of the target nothing was compared, which says nothing about the table.
+                 ((s/contains err ".h: No such file or directory")
+                  (print (cat "[SKIP] ABI table of " (cadr av) " is NOT verified: " (nth 0 (cddr av)) " has no C library headers")) 0)
+                 (t (print-err (cat "[FAIL] " err)) 1)))))
+      ((equal (car av) "--require")
+       (if (null (cddr av)) (progn (print-err "build_adm_posix: --require needs a target and a C compiler") 2)
+         (let ((err (px/check-headers root (cadr av) (cddr av) nil)))
+           (if (null err) 0 (progn (print-err err) 1)))))
+      ((equal (car av) "--describe")
+       (if (null (cddr av)) (progn (print-err "build_adm_posix: --describe needs a target and an object") 2)
+         (let ((p (split-opts (cdr (cddr av)) nil nil))) (describe root (cadr av) p (car (cddr av))))))
+      (t (let ((p (split-opts (cddr av) nil nil))) (run (px/step root (car av) (car p) (cdr p) (cadr av))))))))

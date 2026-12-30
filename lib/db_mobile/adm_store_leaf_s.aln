@@ -1218,7 +1218,7 @@
 ;; Ops: 1 step hook, 2 ancestry flush, 3 file flush, 4 / 5 / 6 edition / name / root dir flush, 7 unlink, 8 delete all
 ;;   but the argument, 9 close and remove the edition dir, 10 new data file, 11 new marker, 12 class probe,
 ;;   16 inherited intent check. Quarantine ops: 13 intent in memory, 14 data, 15 intent. Op 0 ends a protocol.
-;; Arguments index k_flow_names in adm_store_posix.c.
+;; Arguments index flow_names in adm_store_posix_s.als.
 ;; Flags: 1 durable mode, 2 creation barrier due, 4 .stable missing, 8 preflight due, 64 .stable valid, 128 the last
 ;;   unlink found an entry.
 ;; Failure rules: 0 a negative status passes through, 1 nonzero is PERSIST_FAILED, 2 a negative status passes through
@@ -1322,7 +1322,7 @@
 ;; Section 7: File Operations on an Open Handle (Descriptor Cache, Pins, Log Admission & Flush Policy)
 ;; ---------------------------------------------------------------------------
 
-;; adm_s_file_step runs one operation of run_io in adm_store_posix.c. It owns the order of evictions, opens, writes,
+;; adm_s_file_step runs one operation of file_op in adm_store_posix_s.als. It owns the order of evictions, opens, writes,
 ;; flushes and closes, the cache slots and manifest pins of the AdmStoreHandle h, and the failure policy. C performs
 ;; one request per step and passes its result back.
 ;; Kinds: 0 get a readable descriptor, 1 write, 2 write or create, 3 flush, 4 close, 5 admit an append, 6 / 7 write

@@ -85,7 +85,7 @@
     (append (cons (if (at v 4) (car san) cc)
                   (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core) (cat "-I" wd)))
             (if (at v 3) (list "-DADM_HAS_SEAL") nil) (if (at v 4) (cdr san) nil) (if so (list "-fPIC" "-shared") nil)
-            (paths core (list "adm_store_posix" "adm_core") ".c") (if so nil (paths wd (list "state" "suite") ".o"))
+            (list (sh/path-join core "adm_core.c") (sh/path-join wd "adapter.o")) (if so nil (paths wd (list "state" "suite") ".o"))
             objs (list "-pthread" "-lm" "-ldl" "-o" (sh/path-join wd (cat (at v 0) (if so ".so" "")))))))
 
 ;; The link jobs of vs. A program under ASan loads no library.
@@ -114,7 +114,8 @@
          (p (sp/probe-sanitizer-flags fl nil)) (san-ok (eq (car p) 'ok)) (san (cons (if san-ok (cdr p) cc) fl))
          (vs (if san-ok (variants) (without-asan (variants))))
          (_ (if san-ok nil (print "[SKIP] c_core_reopen_test seal_asan: AddressSanitizer not found")))
-         (ok (and (run-all "compile" nil (compile-jobs root wd (alien-objs)))
+         (ok (and (run-all "compile" nil (cons (vec "adapter" nil (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") (sh/path-join root "ext/db_mobile/core/build_adm_posix.aln") "x86-64-linux" (sh/path-join wd "adapter.o")))
+                                                (compile-jobs root wd (alien-objs))))
                   (run-all "link" nil (link-jobs root wd cc san vs))
                   (run-all "run" t (run-jobs wd vs)))))
     (sh/rm-rf wd)

@@ -9,7 +9,7 @@
   (import c_core_test_native_policy :as native)
   (import c_core.c_core_objs :as objs)
   (import c_core_wb.wb_build :as wb)
-  (export try-cmd run-steps any-mask-eq alien-s-modules extern-c-p op-module-p opt-tier map-root-paths leaf-objs host-objs pure-objs c11-cmd probe-san find-root build-host-codec-obj c11-link-run run-aln-drv shared-c-objs run-c-unit ensure-profile run-r2-whitebox run-fault-crash-matrix run-integration ensure-helper resolve-unit-srcs store-wraps)
+  (export try-cmd run-steps any-mask-eq alien-s-modules core-srcs extern-c-p op-module-p opt-tier map-root-paths leaf-objs host-objs pure-objs c11-cmd probe-san find-root build-host-codec-obj c11-link-run run-aln-drv shared-c-objs run-c-unit ensure-profile run-r2-whitebox run-fault-crash-matrix run-integration ensure-helper resolve-unit-srcs store-wraps)
 
   ;;; ============================================================================
   ;;; Section 0: Hygienic Compile-Time Macros
@@ -94,6 +94,10 @@
     (cond ((null ms) nil)
           ((op-module-p (at (car ms) 0)) (pure-modules (cdr ms)))
           (t (cons (car ms) (pure-modules (cdr ms))))))
+
+  ;; The storage adapter as an object, with options opts of adm_posix_kit.aln, and the C source of the core.
+  (def core-srcs ((root str) (wd str) (opts (list str))) -> (list str) (!io !fs-ro !exec)
+    (list (objs/adapter-obj root wd (native/host-alien-target) opts) (sh/path-join root "ext/db_mobile/core/adm_core.c")))
 
   ;; Standard strict C11 compiler command prefix with caller-provided opt/extra flags. wd is the work directory, which holds
   ;; the generated leaf headers.
@@ -243,8 +247,7 @@
                (use-cc (at san 0)) (san-fl (at san 1)) (env (at san 2))
                (init-fl (probe-cc-flag wd use-cc "-ftrivial-auto-var-init=pattern"))
                (exe (sh/path-join wd name))
-               (inputs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
-                                                          "ext/db_mobile/core/adm_core.c") nil)
+               (inputs (append (core-srcs root wd (if (null (member "-DADM_TEST_FAULT_INJECT" extra-defs)) nil (list "inject")))
                                (append unit-srcs (cons hc-obj (leaf-objs wd)))))
                (base-fl (c11-cmd use-cc core-dir wd (list "-O1" "-g")
                                  (cons "-DADM_NO_NATIVE_ENGINE" (append init-fl (append extra-defs san-fl)))))
@@ -285,9 +288,7 @@
         ;; The core, search and full binaries differ only in the profile object: build the C sources once.
         (let* ((c-objs (shared-c-objs wd "c_int"
                                       (c11-cmd cc core-dir wd (list "-O1" "-g") (list "-DADM_ENABLE_TEST_HOOKS"))
-                                      (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
-                                                                 "ext/db_mobile/core/adm_core.c")
-                                                      nil)
+                                      (core-srcs root wd (list "hooks"))
                                       nil))
                (inputs (append (list int-obj state obj hc-obj) (append (leaf-objs wd) (objs/ext-bytes-flags)))))
           (if (null c-objs)
@@ -304,7 +305,7 @@
       (if (or (null wb-objs) (not (null err)))
         (progn (print-err (cat "[FAIL] r2_mmap_whitebox_test objects: " (or err "see above"))) 1)
         (let* ((exe (sh/path-join wd "r2_mmap_whitebox_test"))
-               (srcs (cons (sh/path-join core-dir "adm_store_posix.c")
+               (srcs (cons (objs/adapter-obj root wd (native/host-alien-target) nil)
                            (cons core-obj
                                  (append wb-objs (append (list (sh/path-join wd "profile_core_native.o") hc-obj) (leaf-objs wd)))))))
           (c11-link-run (append (c11-cmd cc core-dir wd (list "-O1" "-g") nil)
@@ -328,8 +329,7 @@
         1
         (progn
           (if (null ubsan-fl) (print "[SKIP] posix_fault_crash_matrix trapping UBSan: compiler support not found") nil)
-          (let* ((srcs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
-                                                          "ext/db_mobile/core/adm_core.c") nil)
+          (let* ((srcs (append (core-srcs root wd (list "inject"))
                                (append suite-objs (append (list (sh/path-join wd "profile_core_native.o") seal-obj hc-obj)
                                                           (leaf-objs wd)))))
                  (defs (append (list "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL") ubsan-fl))

@@ -1,0 +1,69 @@
+;;; tests/db_mobile/native_aux/posix_headers.aln -- What a device compiler would print for the headers of the storage adapter.
+;;;
+;;; Android and Apple headers are not on a test host, so the packager stand-in and the ABI table test take the declarations of
+;;; the system from here, in the form that a compiler prints them, and those of ext/db_mobile/core from the host's own compiler. The
+;;; records follow the published arm64 layouts of Bionic and Darwin, and the x86-64 one of Bionic, whose struct stat and two
+;;; open flags differ from arm64's. This text is only read by ext/db_mobile/core/c_layout.aln.
+
+(module native_aux.posix_headers
+  (import sh :as sh)
+  (import str :as s)
+  (import adm_posix_kit :as px)
+  (export device-headers android-x86-headers host-headers)
+
+  ;; #define lines for the pairs NAME VALUE in xs.
+  (def- defines ((xs (list str))) -> str (if (null xs) "" (cat "#define " (car xs) "\n" (defines (cdr xs)))))
+
+  ;; Constants that both have, and the errnos that they share.
+  (def- common () -> (list str)
+    '("O_RDONLY 0" "O_WRONLY 1" "O_RDWR 2" "SEEK_SET 0" "S_IFREG 0100000" "S_IFDIR 0040000" "S_IFMT 0170000" "PROT_READ 0x1" "MAP_PRIVATE 0x02" "MADV_RANDOM 1"
+      "ENOENT 2" "EINTR 4" "EIO 5" "ENXIO 6" "EBADF 9" "ENOMEM 12" "EACCES 13" "EEXIST 17" "ENOTDIR 20" "EISDIR 21" "EINVAL 22" "ENOTTY 25" "ENOSPC 28" "ESPIPE 29" "EROFS 30"
+      "LOCK_EX 2" "LOCK_NB 4"))
+  (def- android-values () -> (list str)
+    '("O_CREAT 00000100" "O_EXCL 00000200" "O_NONBLOCK 00004000" "O_NOFOLLOW 0100000" "O_DIRECTORY 040000" "O_CLOEXEC 02000000" "O_PATH 010000000" "AT_FDCWD -100"
+      "AT_SYMLINK_NOFOLLOW 0x100" "AT_REMOVEDIR 0x200" "POSIX_FADV_WILLNEED 3" "__NR_getdents64 61" "SYS_getdents64 __NR_getdents64" "EAGAIN 11" "EWOULDBLOCK EAGAIN"
+      "ELOOP 40" "ENOLCK 37" "EDQUOT 122" "EOVERFLOW 75" "EOPNOTSUPP 95" "ENOTSUP EOPNOTSUPP"))
+  (def- apple-values () -> (list str)
+    '("O_CREAT 0x00000200" "O_EXCL 0x00000800" "O_NONBLOCK 0x00000004" "O_NOFOLLOW 0x00000100" "O_DIRECTORY 0x00100000" "O_CLOEXEC 0x01000000" "AT_FDCWD -2"
+      "AT_SYMLINK_NOFOLLOW 0x0020" "AT_REMOVEDIR 0x0080" "PATH_MAX 1024" "F_GETPATH 50" "F_SETPROTECTIONCLASS 64" "EAGAIN 35" "EWOULDBLOCK EAGAIN" "ELOOP 62" "ENOLCK 77"
+      "EDQUOT 69" "EOVERFLOW 84" "EOPNOTSUPP 102" "ENOTSUP 45"))
+
+  ;; The mutex, which AdmStore holds, and the records of the system, as the compiler prints them.
+  (def- android-mutex () -> str "typedef struct { int32_t __private[10]; } pthread_mutex_t;\n")
+  (def- apple-mutex () -> str
+    "struct _opaque_pthread_mutex_t { long __sig; char __opaque[56]; };\ntypedef struct _opaque_pthread_mutex_t pthread_mutex_t;\n")
+  (def- android-records () -> str
+    (cat "typedef long __kernel_time_t;\nstruct timespec { __kernel_time_t tv_sec; long tv_nsec; };\n"
+         "struct stat { unsigned long st_dev; unsigned long st_ino; unsigned int st_mode; unsigned int st_nlink; unsigned int st_uid; unsigned int st_gid; unsigned long st_rdev; unsigned long __pad1;"
+         " long st_size; int st_blksize; int __pad2; long st_blocks; struct timespec st_atim; struct timespec st_mtim; struct timespec st_ctim; unsigned int __unused4; unsigned int __unused5; };\n"
+         "struct statvfs { unsigned long f_bsize; unsigned long f_frsize; unsigned long f_blocks; unsigned long f_bfree; unsigned long f_bavail; unsigned long f_files; unsigned long f_ffree;"
+         " unsigned long f_favail; unsigned long f_fsid; unsigned long f_flag; unsigned long f_namemax; unsigned int __f_reserved[6]; };\n"
+         "struct dirent { unsigned long d_ino; long d_off; unsigned short d_reclen; unsigned char d_type; char d_name[256]; };\ntypedef long off_t;\n"))
+  (def- apple-records () -> str
+    (cat "typedef int dev_t; typedef unsigned short mode_t;\nstruct timespec { long tv_sec; long tv_nsec; };\n"
+         "struct stat { dev_t st_dev; mode_t st_mode; unsigned short st_nlink; unsigned long long st_ino; unsigned int st_uid; unsigned int st_gid; dev_t st_rdev; struct timespec st_atimespec;"
+         " struct timespec st_mtimespec; struct timespec st_ctimespec; struct timespec st_birthtimespec; long long st_size; long long st_blocks; int st_blksize; unsigned int st_flags;"
+         " unsigned int st_gen; int st_lspare; long long st_qspare[2]; };\n"
+         "struct statvfs { unsigned long f_bsize; unsigned long f_frsize; unsigned int f_blocks; unsigned int f_bfree; unsigned int f_bavail; unsigned int f_files; unsigned int f_ffree;"
+         " unsigned int f_favail; unsigned long f_fsid; unsigned long f_flag; unsigned long f_namemax; };\n"
+         "struct dirent { unsigned long long d_ino; unsigned long long d_seekoff; unsigned short d_reclen; unsigned short d_namlen; unsigned char d_type; char d_name[1024]; };\ntypedef long long off_t;\n"))
+
+  ;; What cc prints for our own headers and those of this Linux host, or "" after an error.
+  (def host-headers ((root str) (cc str)) -> str !exec
+    (let ((r (sh/exec-cmd (px/headers-argv root "x86-64-linux" (list cc) nil) ""))) (if (fx= (at r 0) 0) (at r 1) "")))
+  ;; The same for a device: the host's mutex gives way to the device's before AdmStore uses it, and later definitions replace earlier ones.
+  (def device-headers ((root str) (cc str) (apple bool)) -> str !exec
+    (let ((own (s/replace-all (host-headers root cc) "} pthread_mutex_t;" "} host_mutex_t;")))
+      (if (equal own "") ""
+        (cat "typedef int int32_t;\n" (if apple (apple-mutex) (android-mutex)) own "\n" (if apple (apple-records) (android-records))
+             (defines (common)) (defines (if apple (apple-values) (android-values)))))))
+
+  ;; Bionic's x86-64 struct stat, which keeps the order of the kernel's x86-64 one: nlink is a word before mode.
+  (def- android-x86-stat () -> str
+    (cat "struct stat { unsigned long st_dev; unsigned long st_ino; unsigned long st_nlink; unsigned int st_mode; unsigned int st_uid; unsigned int st_gid; unsigned int __pad0;"
+         " unsigned long st_rdev; long st_size; long st_blksize; long st_blocks; struct timespec st_atim; struct timespec st_mtim; struct timespec st_ctim; long __pad3[3]; };\n"))
+  ;; The same as device-headers for x86-64 Android. A later line replaces an earlier one, and the reader takes the last struct stat.
+  (def android-x86-headers ((root str) (cc str)) -> str !exec
+    (let ((arm (device-headers root cc nil)))
+      (if (equal arm "") ""
+        (cat arm (android-x86-stat) (defines (list "O_NOFOLLOW 0400000" "O_DIRECTORY 0200000" "__NR_getdents64 217")))))))

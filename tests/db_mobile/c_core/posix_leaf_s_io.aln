@@ -1,5 +1,5 @@
 ;;; File operations of an open handle: adm_s_file_step in adm_store_leaf_s.aln and its executor
-;;; run_io in adm_store_posix.c, driven through the public C entry points on a real tree. Every
+;;; file_op in adm_store_posix_s.als, driven through the public C entry points on a real tree. Every
 ;;; scenario runs once undisturbed, then with each traced system call failing in turn, each fault
 ;;; hook firing in turn and each close reporting an error. The traces were recorded from the retired
 ;;; C sequences with one deliberate change: a poisoned handle closes a dirty victim without flushing

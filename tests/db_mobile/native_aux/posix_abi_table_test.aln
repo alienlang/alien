@@ -1,0 +1,18 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/native_aux/posix_abi_table_test.aln -- Runs posix_abi_table_suite.aln, which shares posix_headers.aln with the
+;;; packager stand-ins and so needs tests/db_mobile on its library path. A runner gives a script only its own folder and lib.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Entry point: the output and the status of the suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((script (sh/getenv "ALIEN_SCRIPT_PATH")))
+    (if (null script) (progn (print-err "[FAIL] posix_abi_table: ALIEN_SCRIPT_PATH is unset") 1)
+      (let* ((dir (sh/dirname script)) (dbm (sh/dirname dir)) (root (sh/dirname (sh/dirname dbm)))
+             (r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") "--lib-dir" dbm "--lib-dir" (sh/path-join root "ext/db_mobile/core") (sh/path-join dir "posix_abi_table_suite.aln")) "")))
+        (print (s/rstrip-nl (at r 1)))
+        (if (equal (at r 2) "") nil (print-err (s/rstrip-nl (at r 2))))
+        ;; The runner reads the last line.
+        (print (at r 0))
+        (at r 0)))))

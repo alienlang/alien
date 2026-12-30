@@ -1,0 +1,49 @@
+;;; tests/db_mobile/posix_cases/wb_quarantine.aln -- The adapter replaces a .write-failed marker only after its replacement is
+;;; ready: when the frame for it can't be allocated, the old marker stays on disk. Codes 900 to 912.
+
+(module posix_cases.wb_quarantine
+  (import posix_cases.wb_kit :as k)
+  (import posix_cases.wb_kit :only (expect steps with-blocks hook hook!))
+  (export run)
+
+  ;; The bytes of the marker in edition dir fd, or "(absent)".
+  (def- marker ((st int) (fd i64)) -> str !ffi
+    (with-blocks ((p 512) (got 8))
+      (if (fx= (k/read-bounded st fd ".write-failed" p 512 got) 1) (ffi-read-str p (ffi-read-i64 got 0)) "(absent)")))
+
+  ;; Records the quarantine of edition id of name enc while the first calloc fails. True iff that calloc was made and failed.
+  (def- record-without-memory ((st int) (fd i64) (enc str)) -> bool !ffi
+    (hook! fail-calloc 1)
+    (k/record-quarantine st fd enc (k/zero-id))
+    (let ((spent (= (hook fail-calloc) 0))) (hook! fail-calloc 0) spent))
+
+  ;; Whether the data of edition id of name enc is quarantined in memory.
+  (extern-c quarantined? "adm_store_is_data_quarantined" ((st c-ptr) (enc c-str) (id c-str)) -> bool)
+
+  ;; A marker of another boot, one of an unknown boot and an unreadable one each survive a replacement that has no memory, and
+  ;; the next one with memory replaces the first.
+  (def- checks ((st int) (fd i64)) -> i64 (!io !ffi)
+    (k/boot! st 1 "bootQ")
+    (k/record-quarantine st fd "wbq" (k/zero-id))
+    (let ((old (marker st fd)))
+      (steps
+        (expect (901 (not (equal old "(absent)"))))
+        (progn (k/boot! st 1 "bootR") (expect (902 (record-without-memory st fd "wbq")) (903 (equal (marker st fd) old))))
+        ;; An unknown boot can't tell the marker stale either.
+        (progn (k/boot! st 2 "") (expect (904 (record-without-memory st fd "wbq")) (905 (equal (marker st fd) old))))
+        (progn (k/boot! st 1 "bootR") (k/record-quarantine st fd "wbq" (k/zero-id))
+               (expect (906 (not (equal (marker st fd) old))) (907 (not (equal (marker st fd) "(absent)")))))
+        ;; The replacement holds the boot in force, so it is not written again.
+        (let ((new (marker st fd)))
+          (expect (908 (not (record-without-memory st fd "wbq"))) (909 (equal (marker st fd) new))))
+        ;; The quarantine in memory needs no frame.
+        (expect (910 (k/put-at fd ".write-failed" "torn"))
+                (911 (and (record-without-memory st fd "wbo") (equal (marker st fd) "torn")))
+                (912 (quarantined? st "wbo" (k/zero-id)))))))
+
+  (def run ((st int) (tree str)) -> i64 (!io !ffi)
+    (k/reset-faults st)
+    (let* ((fd (k/make-dir tree "quar")) (rc (if (fx< fd 0) 900 (checks st fd))))
+      (k/reset-faults st)
+      (k/close-fd fd)
+      rc)))

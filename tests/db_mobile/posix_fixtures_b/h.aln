@@ -7,7 +7,7 @@
   ;; ---------------------------------------------------------------------------
   ;; Wave 13H: the edition evidence and verdict cases (each expectation from an Alien model of the retired
   ;; adm_s_store_policy mode 0 evidence, unreadable fold, and adm_s_ed_classify_state ladder) for the pure
-  ;; driver, plus the adm_store_posix.c whitebox for the reworked adapter paths (each
+  ;; driver, plus the adm_store_posix_s.als whitebox for the reworked adapter paths (each
   ;; against a verbatim copy of the retired C where one exists).
   ;; ---------------------------------------------------------------------------
 
@@ -94,9 +94,11 @@
 
   ;; W13H whitebox part 1a: verbatim copies of the retired evidence-of-use check and classify tail.
   (def- h-wb-legacy () -> str
-    (cat "/* The retired (Wave 13C) ed_check_evidence_of_use, verbatim but for the split declaration and the\n"
-         "   wrapped tail. */\n"
-         "static bool h_legacy_ev(AdmStore *store, int ed_fd, const char *ed_dir, bool saw_log1, bool need_ev_scan,\n"
+    (cat "/* What the engine-file scan must find in dir variant k of h_mkvar: 1 a file that creation does not write (a later\n"
+         "   log), 0 none, and -1 a directory that can't be listed. The table is the expectation; no listing runs here. */\n"
+         "static const signed char h_scan[10] = { 0, 0, 0, 0, 0, 1, 1, 0, 0, -1 };\n"
+         "/* The retired (Wave 13C) ed_check_evidence_of_use, with that table in place of its directory scan. */\n"
+         "static bool h_legacy_ev(AdmStore *store, int ed_fd, const char *ed_dir, bool saw_log1, bool need_ev_scan, int k,\n"
          "                        AdmEdClass *out) {\n"
          "  struct stat lst;\n"
          "  bool ev_unr = fault_should_fail(store, ADM_FAULT_STAT, \"log-1.adml\", NULL);\n"
@@ -117,16 +119,17 @@
          "             adm_s_adme_log_hdr_valid(lhdr, (int64_t)hlen, (int64_t)adm_crc32c(lhdr, 96u)) == 0)\n"
          "      out->evidence_of_use = true;\n"
          "  }\n"
-         "  if (fault_should_fail(store, ADM_FAULT_READDIR, ed_dir, NULL) ||\n"
-         "      (need_ev_scan && walk_dir_entries(ed_fd, true, adm_sp_s_visit_use, RW_BYTES(*out), NULL, 0) < 0))\n"
+         "  if (fault_should_fail(store, ADM_FAULT_READDIR, ed_dir, NULL) || (need_ev_scan && h_scan[k] < 0))\n"
          "    ev_unr = true;\n"
+         "  else if (need_ev_scan && h_scan[k] > 0)\n"
+         "    out->evidence_of_use = true;\n"
          "  return ev_unr;\n"
          "}\n"
          "/* The retired classify_edition_internal tail: unreadable fold + adm_s_ed_classify_state 10-value\n"
          "   vector. */\n"
-         "static void h_legacy_settle(AdmStore *store, int ed_fd, const char *ed_dir, uint32_t sm, bool scan,\n"
+         "static void h_legacy_settle(AdmStore *store, int ed_fd, const char *ed_dir, uint32_t sm, bool scan, int k,\n"
          "                            AdmEdClass *out) {\n"
-         "  bool ev_unr = h_legacy_ev(store, ed_fd, ed_dir, (sm & 128u) != 0u, scan, out);\n"
+         "  bool ev_unr = h_legacy_ev(store, ed_fd, ed_dir, (sm & 128u) != 0u, scan, k, out);\n"
          "  bool any_unr = out->destroying_unreadable || out->created_unreadable || out->stable_unreadable ||\n"
          "                 out->slot0_unreadable || out->slot1_unreadable || ev_unr;\n"
          "  int64_t cv[10] = { any_unr, out->has_created, out->created_rec.mode, out->created_rec.cls,\n"
@@ -159,9 +162,9 @@
          "/* One differential run: the reworked ed_settle_state against the retired tail on the same dir,\n"
          "   input, and fault; returns the settled state, or -1 when the two classes or the post-run fault\n"
          "   state differ. */\n"
-         "static int h_settle_one(AdmStore *st, int efd, int t, uint32_t sm, bool scan, int f) {\n"
+         "static int h_settle_one(AdmStore *st, int efd, int k, int t, uint32_t sm, bool scan, int f) {\n"
          "  AdmEdClass a, b;\n  h_tmpl(&a, t); h_tmpl(&b, t);\n"
-         "  h_arm(st, f); h_legacy_settle(st, efd, \"ed-0123456789abcdef\", sm, scan, &a);\n"
+         "  h_arm(st, f); h_legacy_settle(st, efd, \"ed-0123456789abcdef\", sm, scan, k, &a);\n"
          "  AdmFaultOp fa = st->faults.fail_op;\n"
          "  h_arm(st, f); ed_settle_state(st, efd, \"ed-0123456789abcdef\", sm, scan, &b);\n"
          "  bool same = memcmp(&a, &b, sizeof(a)) == 0 && fa == st->faults.fail_op;\n"
@@ -203,7 +206,7 @@
          "    int efd = h_mkvar(dfd, k); if (efd < 0) rc = 502;\n"
          "    for (int i = 0; rc == 0 && i < 108; i++) {\n"
          "      int f = (i / 4) % 3; if (k == 7 && f == 0) f = 3;\n"
-         "      int s = h_settle_one(st, efd, i / 12, (i % 2 != 0) ? 0x7Fu : 0xFFu, (i / 2) % 2 != 0, f);\n"
+         "      int s = h_settle_one(st, efd, k, i / 12, (i % 2 != 0) ? 0x7Fu : 0xFFu, (i / 2) % 2 != 0, f);\n"
          "      if (s < 0) rc = 510 + k; else seen |= 1u << s;\n    }\n"
          "    if (efd >= 0) close(efd);\n  }\n"
          "  adm_store_reset_faults(st); close(dfd);\n"

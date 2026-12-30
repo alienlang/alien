@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/c_core/adm_abi_check.aln -- Compile-only check of adm_abi.aln against the C headers and adm_core.c, run by c_core_suite.aln.
 ;;;
-;;;   build/alien-run --lib-dir lib tests/db_mobile/c_core/adm_abi_check.aln <core-dir> <header-dir> <cc> ...
+;;;   build/alien-run --lib-dir lib --lib-dir tests/db_mobile --lib-dir ext/db_mobile/core tests/db_mobile/c_core/adm_abi_check.aln <core-dir> <header-dir> <cc> ...
 ;;;
 ;;; <header-dir> holds the headers that build/alien --emit-header writes for the leaves: adm_core_leaf_s.h, adm_store_leaf_s.h and
 ;;; adm_store_posix_leaf_s.h.
@@ -13,6 +13,7 @@
 (import sh :as sh)
 (import str :as s)
 (import adm_abi :only (abi-table))
+(import posix_cases.wb_adapter :as wa)
 
 ;; The hosts of a triple, in its order.
 (def- hosts () -> (list str)
@@ -140,9 +141,10 @@
       (cat (fn-line (cat (fn-name (car r)) " result") (car r) (drift-type (nth 1 r)) (nth 2 r)) (drift-params r 0) (drift-fns (cdr rs))))))
 
 ;; The translation unit of table tb after the product file inc, which comes first, so it must also compile on its own. fns are the
-;; assertions of its function and member type rows.
+;; assertions of its function and member type rows. For the storage adapter it is the whitebox's declarations of the adapter's
+;; private records, which assert every offset that adm_store_posix_s.als takes from adm_posix_kit.aln.
 (def- source ((inc str) (tb any) (fns str)) -> str
-  (cat "#include \"" inc "\"\n#include <dirent.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <poll.h>\n#include <signal.h>\n#include <stdlib.h>\n"
+  (cat (if (equal inc "the storage adapter") (wa/header) (cat "#include \"" inc "\"\n")) "#include <dirent.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <poll.h>\n#include <signal.h>\n#include <stdlib.h>\n"
        "#include <sys/file.h>\n#include <sys/stat.h>\n#include <sys/syscall.h>\n#include <sys/utsname.h>\n#include <sys/wait.h>\n#include <time.h>\n#include <unistd.h>\n"
        (struct-lines (nth 0 tb)) (const-lines (nth 1 tb)) fns))
 
@@ -187,7 +189,8 @@
       (cond
         ((s/starts-with l "#if ") (missed (cdr lines) err host (not (s/contains l host)) n))
         ((equal l "#endif") (missed (cdr lines) err host nil n))
-        ((or skip (not (s/starts-with l "_Static_assert("))) (missed (cdr lines) err host skip n))
+        ;; The assertions of wa/header that tie the adapter's records to its numbers name no row, and no control changes them.
+        ((or skip (not (s/starts-with l "_Static_assert(")) (not (s/contains l "\"row "))) (missed (cdr lines) err host skip n))
         (t
          (let* ((k (string-find l "\"row " 0)) (tag (sub l (fx+ k 1) (fx- (len l) 3))) (hit (or (s/contains err (cat tag "\n")) (s/contains err (cat tag "\"")))))
            (if hit nil (print (cat "[FAIL] a changed " tag " is accepted")))
@@ -220,7 +223,7 @@
     (cond
       ((fx< (len av) 3) (print-err "usage: adm_abi_check.aln <core-dir> <header-dir> <cc> ...") 2)
       ((fx= (check-files (list (car av) (cadr av)) (cddr av)
-                         (list "adm_core.h" "adm_core.c" "adm_store_posix.c" "adm_core_leaf_s.h" "adm_store_leaf_s.h") (abi-table) 0)
+                         (list "adm_core.h" "adm_core.c" "the storage adapter" "adm_core_leaf_s.h" "adm_store_leaf_s.h") (abi-table) 0)
             0)
        0)
       (t 1))))

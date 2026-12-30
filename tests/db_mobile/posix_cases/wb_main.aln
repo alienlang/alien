@@ -1,6 +1,6 @@
 ;;; tests/db_mobile/posix_cases/wb_main.aln -- What the two main programs of the POSIX adapter whitebox share, wb_full.aln and
 ;;; wb_slim.aln: a fresh store, and the parts that both run, among them the C fixtures that share a translation unit with
-;;; adm_store_posix.c.
+;;; adm_store_posix_s.als.
 
 (module posix_cases.wb_main
   (import adm_test_ffi :as tf)
@@ -8,6 +8,7 @@
   (import posix_cases.wb_kit :as k)
   (import posix_cases.wb_kit :only (expect steps with-blocks))
   (import posix_fixtures_b.n_wb :as manifests)
+  (import posix_cases.wb_quarantine :as quarantine)
   (export run-shared with-store)
 
   (extern-c fixture-w12z "wb_w12z" ((st c-ptr) (tree c-str)) -> i32)
@@ -21,7 +22,7 @@
   ;; The shared parts in order. The real destroy codec runs last, and a trap in the host codec anywhere fails the run too.
   (def run-shared ((st int) (tree str)) -> i64 (!io !ffi)
     (steps (fixture-w12z st tree) (fixture-w13c st tree) (fixture-w13h st tree) (manifests/run-all st tree)
-           (fixture-w16e tree) (fixture-w16k st tree) (fixture-w16r tree) (fixture-destroy-on-thread st)
+           (fixture-w16e tree) (fixture-w16k st tree) (fixture-w16r tree) (quarantine/run st tree) (fixture-destroy-on-thread st)
            (expect (490 (fx= (ffi-read-i32 (tf/c-symbol "q_trapped") 0) 0)))))
 
   ;; Runs parts over a fresh store at root inside container, or returns code when it does not initialize. Process-wide word 2 holds the

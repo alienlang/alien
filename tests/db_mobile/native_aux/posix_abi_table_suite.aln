@@ -1,0 +1,102 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/native_aux/posix_abi_table_suite.aln -- The ABI table of ext/db_mobile/core/adm_posix_kit.aln against C headers, and the
+;;; header reader c_layout.aln that computes the layouts for it, both without a C file.
+;;;
+;;; The table must agree with the headers of this Linux host, and its two Android columns and the Apple one with the declarations in
+;;; posix_headers.aln. Each planted change of a header must be refused by exactly the rows that it breaks. The compiler only prints
+;;; the headers; without one the test prints [SKIP]. posix_abi_table_test.aln runs it with tests/db_mobile on the library path.
+
+(import adm_posix_kit :as px)
+(import c_layout :as cl)
+(import native_aux.posix_headers :as ph)
+(import sh :as sh)
+(import str :as s)
+
+;; 0 after a pass line for what, else 1 with why.
+(def- verdict ((ok bool) (what str) (why str)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] posix_abi_table " what)) 0) (progn (print-err (cat "[FAIL] posix_abi_table " what ": " why)) 1)))
+
+;; A header with the shapes that decide a layout: padding, arrays, a union without a name, pointers to functions and arrays, enums.
+(def- sample () -> str
+  (cat "typedef unsigned char u8;\n#define N 3\n#define M (N + 1) * 2\n#define F(x) x\n#undef Q\nenum Color { RED, GREEN = 5, BLUE, LAST = BLUE + N };\n"
+       "typedef struct A { char c; short s; u8 b[2][3]; union { long l; int i[3]; }; void (*f)(int, const char *); const char *const n; int (*row)[4]; } A;\n"
+       "extern int g(A *p, char x[4]) __attribute__((nonnull(1)));\nstatic inline int h(void) { if (1) { return '}'; } return 0; }\n"
+       "struct B { A a[2]; enum Color e; struct { char x; long y; } in; _Bool z; };\nstruct C { _Alignas(16) char a; char b; };\n"
+       "struct D { int bits : 3; int after; };\nstruct __attribute__((packed)) E { char a; long b; };\ntypedef struct { int x; } __attribute__((aligned(32))) G;\ntypedef int T, *P;\n"))
+
+;; Offset, size and pointer type of a member, or "none".
+(def- where ((h cl/Headers) (ty str) (nm str)) -> str
+  (let ((m (cl/member h ty nm))) (if (null m) "none" (cat (str (cl/member-at m)) " " (str (cl/member-size m)) " " (cl/member-type m)))))
+
+;; What the reader says about the sample beside what the C ABI says.
+(def- reader-cases () -> (list (vec str))
+  (let* ((h (cl/read-headers (sample))) (size (lambda ((x str)) -> str (str (cl/size-of h x)))) (value (lambda ((x str)) -> str (str (cl/constant h x)))))
+    (list (vec "sizes" (string-join (list (size "A") (size "struct A") (size "struct B") (size "struct C") (size "G") (size "P") (size "T") (size "char *") (size "unsigned long")) " ")
+               "56 56 144 16 32 8 4 8 8")
+          (vec "unknown sizes" (string-join (list (size "struct D") (size "struct E") (size "struct Z") (size "Z")) " ") "nil nil nil nil")
+          (vec "short" (where h "A" "s") "2 2 short *") (vec "array of arrays" (where h "A" "b") "4 6 u8 (*)[2][3]")
+          (vec "member of a union without a name" (where h "A" "i") "16 12 int (*)[3]") (vec "function pointer" (where h "A" "f") "32 8 void (function) **")
+          (vec "const pointer to const" (where h "A" "n") "40 8 const char * const*") (vec "pointer to an array" (where h "A" "row") "48 8 int (function) **")
+          (vec "array of records" (where h "struct B" "a") "0 112 A (*)[2]") (vec "enum member" (where h "struct B" "e") "112 4 enum Color *")
+          (vec "record without a name" (where h "struct B" "in") "120 16 #2 *") (vec "bool" (where h "struct B" "z") "136 1 bool *")
+          (vec "behind an aligned member" (where h "struct C" "b") "1 1 char *") (vec "behind a bit field" (where h "struct D" "after") "none")
+          (vec "constants" (string-join (list (value "RED") (value "LAST") (value "M") (value "N << 4 | 1") (value "0x1fUL") (value "010") (value "-N") (value "~0 & 5")) " ") "0 9 8 49 31 8 -3 nil")
+          (vec "conditions" (string-join (list (value "N == 3 && M > 7") (value "N ? 7 : 8") (value "!N") (value "(int)N % 2") (value "sizeof(A) == 56")) " ") "1 7 0 1 1")
+          (vec "no value" (string-join (list (value "F") (value "Q") (value "N +") (value "1 / 0") (value "08")) " ") "nil nil nil nil nil")
+          (vec "member queries" (string-join (list (value "offsetof(A, b)") (value "width(struct B, in) * 2") (value "offsetof(A, zz)")) " ") "4 32 nil"))))
+(def- check-reader ((cs (list (vec str)))) -> i64 !io
+  (if (null cs) 0 (let ((c (car cs))) (fx+ (verdict (equal (at c 1) (at c 2)) (cat "reader, " (at c 0)) (cat "got " (at c 1) ", want " (at c 2))) (check-reader (cdr cs))))))
+
+;; The rows that the table's comparison with text names, in table order.
+(def- rows ((tgt str) (text str)) -> str (string-join (firsts (px/abi-drift tgt text)) " "))
+(def- firsts ((xs (list str))) -> (list str) (if (null xs) nil (cons (car (s/split-ws (car xs))) (firsts (cdr xs)))))
+
+;; Changes of a header: target, old text, new text, and the rows that must refuse it.
+(def- changes () -> (list (vec str))
+  (list (vec "aarch64-linux-android" "#define O_DIRECTORY 040000" "#define O_DIRECTORY 0200000" "O_DIRECTORY")
+        (vec "aarch64-linux-android" "unsigned int st_mode; unsigned int st_nlink;" "unsigned int st_nlink; unsigned int st_mode;" "ST_MODE_S ST_NLINK_S")
+        (vec "aarch64-linux-android" "int32_t __private[10];" "long __private[5];"
+             "S_SIZE S_MU S_QUAR S_QUAR_OVER S_QUAR1 S_QUAR2 S_LOCKS S_SCRATCH S_SCRATCH_USED S_FAULTS")
+        (vec "aarch64-linux-android" "#define EAGAIN 11\n" "" "EAGAIN EWOULDBLOCK")
+        (vec "aarch64-apple-ios" "dev_t st_dev; mode_t st_mode;" "long st_dev; mode_t st_mode;" "ST_BYTES ST_DEV_S ST_INO ST_MODE_W ST_MODE_S ST_NLINK_W ST_NLINK_S ST_SIZE_W ST_MTIM_W")
+        (vec "aarch64-apple-ios" "unsigned int f_bavail;" "unsigned long f_bavail;" "VFS_BAVAIL_M")
+        (vec "x86-64-linux-android" "unsigned long st_nlink; unsigned int st_mode;" "unsigned int st_mode; unsigned int st_nlink;" "ST_MODE_W ST_NLINK_S ST_NLINK_M")
+        (vec "x86-64-linux-android" "#define O_NOFOLLOW 0400000" "#define O_NOFOLLOW 0100000" "O_NOFOLLOW")
+        ;; Fields that are loaded as words: each change keeps the word that the offset divides to.
+        (vec "aarch64-linux-android" "__kernel_time_t tv_sec; long tv_nsec;" "__kernel_time_t tv_sec; int tv_nsec;" "ST_MTIM_W")
+        (vec "aarch64-linux-android" "typedef long __kernel_time_t;" "typedef int __kernel_time_t;" "ST_MTIM_W")
+        (vec "aarch64-linux-android" "__kernel_time_t tv_sec; long tv_nsec;" "long tv_nsec; __kernel_time_t tv_sec;" "ST_MTIM_W ST_MTIM_NSEC")
+        (vec "aarch64-apple-ios" "struct timespec st_mtimespec; struct timespec st_ctimespec;"
+             "int st_pad1; struct { int w[4]; } st_mtimespec; struct { int w[3]; } st_ctimespec;" "ST_MTIM_W")
+        (vec "aarch64-apple-ios" "long long st_size; long long st_blocks; int st_blksize; unsigned int st_flags; unsigned int st_gen; int st_lspare; long long st_qspare[2];"
+             "int st_pad2; struct { int w[2]; } st_size; long long st_blocks; int st_blksize; unsigned int st_flags; unsigned int st_gen; int st_lspare; long long st_qspare[1];" "ST_SIZE_W")))
+(def- check-changes ((cs (list (vec str))) (android str) (android-x86 str) (apple str)) -> i64 !io
+  (if (null cs) 0
+    (let* ((c (car cs)) (text (cond ((s/contains (at c 0) "apple") apple) ((s/starts-with (at c 0) "x86-64") android-x86) (t android))) (changed (s/replace-all text (at c 1) (at c 2))) (got (rows (at c 0) changed)))
+      (fx+ (verdict (and (not (equal changed text)) (equal got (at c 3))) (cat (at c 0) " refuses \"" (at c 2) "\" for \"" (s/trim (at c 1)) "\"") (cat "refused by \"" got "\", want \"" (at c 3) "\""))
+           (check-changes (cdr cs) android android-x86 apple)))))
+
+(def- agrees ((tgt str) (text str)) -> i64 !io (let ((bad (px/abi-drift tgt text))) (verdict (null bad) (cat tgt " agrees with its headers") (string-join bad "; "))))
+
+;; Checkout root above dir, or nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond ((or (null dir) (equal dir "") (equal dir "/")) nil) ((sh/file-p (sh/path-join dir "ext/db_mobile/core/c_layout.aln")) dir) (t (find-root (sh/dirname dir)))))
+
+;; Entry point: 0 when every check passes.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((root (or (find-root (sh/getenv "ALIEN_SCRIPT_PATH")) (find-root (sh/cwd)) ".")) (cc (sh/sys-which "cc")) (host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
+         (tgt (cond ((equal host "Linux x86_64") "x86-64-linux") ((equal host "Linux aarch64") "aarch64-linux") (t ""))) (bad (check-reader (reader-cases))))
+    (if (or (null cc) (equal tgt ""))
+      (progn (print "[SKIP] posix_abi_table headers: needs Linux and a C compiler") (if (fx= bad 0) 0 1))
+      (let* ((own (ph/host-headers root cc)) (android (ph/device-headers root cc nil)) (android-x86 (ph/android-x86-headers root cc))
+             (apple (ph/device-headers root cc t))
+             (n (fx+ (verdict (not (equal own "")) "headers of the host" "the compiler printed none")
+                  (fx+ (agrees tgt own)
+                   (fx+ (agrees "aarch64-linux-android" android)
+                    (fx+ (agrees "x86-64-linux-android" android-x86)
+                     (fx+ (agrees "aarch64-apple-ios" apple)
+                      (fx+ (agrees "aarch64-apple-darwin" apple)
+                       (fx+ (verdict (not (null (px/abi-drift "aarch64-apple-ios" android))) "a table for another system is refused" "accepted")
+                        (fx+ (verdict (not (null (px/abi-drift "x86-64-linux-android" android))) "the arm64 layout is refused for x86-64 Android" "accepted")
+                             (check-changes (changes) android android-x86 apple)))))))))))
+        (if (fx= (fx+ bad n) 0) 0 1)))))

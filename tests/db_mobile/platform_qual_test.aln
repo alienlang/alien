@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/platform_qual_test.aln -- Host runner for AlienDB Mobile Storage Design section 12 checks.
-;;; Compiles tests/db_mobile/c_core/platform_qual_suite.aln (--out-obj) and links against adm_{store_posix,core}.c with
+;;; Compiles tests/db_mobile/c_core/platform_qual_suite.aln (--out-obj) and links against adm_core.c and adm_store_posix_s.als with
 ;;; strict C11 warnings and best available sanitizer on Linux, macOS, or Android hosts; skips Apple-only assertions cleanly.
 
 (import sh :as sh)
@@ -69,7 +69,7 @@
                         ((eq (car p-trap) 'ok) (cons (cdr p-trap) trap-flags))
                         (t (cons cc nil))))
              (exe (sh/path-join wd "platform_qual_checks")) (core-dir (sh/path-join root "ext/db_mobile/core"))
-             (srcs (append (paths core-dir (list "adm_store_posix.c" "adm_core.c"))
+             (srcs (append (list (objs/adapter-obj root wd (host-alien-target is-darwin) nil) (sh/path-join core-dir "adm_core.c"))
                            (paths wd (list "adm_test_state.o" "platform_qual_suite.o" "adm_codec_s.o" "adm_core_leaf_s.o" "adm_core_api_s.o" "adm_core_open_vec_s.o" "adm_core_vec_s.o" "adm_core_bridge_s.o"
                                            "adm_store_leaf_s.o" "adm_store_posix_leaf_s.o" "adm_core_s.o" "adm_apple_hooks_s.o"))))
              (cmd (append (list (car san) "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"

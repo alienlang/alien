@@ -112,7 +112,8 @@
   (ensure c name (objs/helper-argv (Ctx-root c) "x86-64-linux" name (o c name)) name))
 (def- ensure-store-objs ((c Ctx)) -> bool (!io !fs-ro !exec)
   (and (ensure c "adm_store_posix"
-         (append (cc-cmd c) (list "-c" (r c "ext/db_mobile/core/adm_store_posix.c") "-o" (o c "adm_store_posix"))) "C11")
+         (list (r c "build/alien-run") "--lib-dir" (r c "lib") (r c "ext/db_mobile/core/build_adm_posix.aln") "x86-64-linux"
+               (o c "adm_store_posix") "--opt" "hooks") "adapter")
        (helper c "adm_test_state")))
 ;; Link inputs and the engine objects, in link order, into exe, with extra linker flags between them.
 (def- link-argv ((c Ctx) (inputs (list str)) (extra (list str)) (exe str)) -> (list str)

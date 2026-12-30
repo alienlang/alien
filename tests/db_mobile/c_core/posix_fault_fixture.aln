@@ -8,6 +8,7 @@
           fixture-dir fixture-root fixture-edition store-close store-destroy write-slot FaultFixture)
 
   (extern-c c-abort "abort" () -> void)
+  (extern-c c-pwrite-hook "adm_test_pwrite_hook" () -> c-ptr)
   (extern-c c-init "adm_store_init" ((st c-ptr) (root c-str) (container c-str)) -> i32)
   (extern-c c-destroy "adm_store_destroy" ((st c-ptr)) -> void)
   (extern-c c-open "adm_store_open_edition" ((st c-ptr) (name c-str) (opts c-ptr) (h c-ptr)) -> i32)
@@ -51,7 +52,7 @@
   ;; Sends every store pwrite to hook, a callback that finds state with hook-state, until unhook-writes!.
   ;; The store has the variable for it only in ADM_TEST_FAULT_INJECT builds.
   (def hook-writes! ((hook int) (state int)) -> i64 !ffi
-    (tf/set-word! 3 state) (ffi-write-ptr (tf/c-symbol "g_adm_test_pwrite_hook") 0 hook) 0)
+    (tf/set-word! 3 state) (ffi-write-ptr (c-pwrite-hook) 0 hook) 0)
 
   ;; Gives store writes back to pwrite(2).
   (def unhook-writes! () -> i64 !ffi (hook-writes! 0 0))

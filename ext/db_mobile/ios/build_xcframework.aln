@@ -99,6 +99,17 @@
         (print-err (cat "[FAIL] build_xcframework: " label ": " (cat (at r 1) (at r 2))))
         nil))))
 
+;; The command that runs build_adm_posix.aln, which owns the storage adapter's ABI table and compile flags.
+(def- adapter-tool ((root str) (args (list str))) -> (list str)
+  (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                (sh/path-join root "ext/db_mobile/core/build_adm_posix.aln"))
+          args))
+
+;; Compare the ABI table of the storage adapter with the headers of the target. Any failure refuses the build, missing headers included.
+(def- check-step ((label str) (root str) (tgt str) (cc (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (adapter-tool root (append (list "--require" tgt) cc)) "")))
+    (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] build_xcframework: " label ": " (at r 1) (at r 2))) 1))))
+
 ;; Run a build command, reporting stderr on failure.
 (def- run-step ((label str) (argv (list str))) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd argv "")))
@@ -193,8 +204,7 @@
          (r2d (if (fx= r2c 0)
                 (run-step (cat "compile adm_store_posix_leaf_s " slice-name)
                   (list alien-bin "--alien-s" "--hidden" "--target" alien-target "--minos" slice-minos
-                        "-O2" "--verify-ir" "--emit-leaf-sigs" "--emit-header" (sh/path-join sdir "adm_store_posix_leaf_s.h")
-                        "--file" pleaf-aln "--out-obj" pleaf-obj))
+                        "-O2" "--verify-ir" "--emit-leaf-sigs" "--file" pleaf-aln "--out-obj" pleaf-obj))
                 r2c))
          (r2e (if (fx= r2d 0)
                 (run-step (cat "compile adm_core_s " slice-name)
@@ -225,10 +235,14 @@
         (if (or (null cc-bin) (null sdk-path))
           1
           (let* ((base-cf (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-arch" "arm64"
-                                "-isysroot" sdk-path min-flag (cat "-I" core-dir) (cat "-I" sdir)))
+                                "-isysroot" sdk-path min-flag (cat "-I" core-dir)))
                  (cflags (if with-seal (append base-cf (list "-DADM_HAS_SEAL")) base-cf))
-                 (r4 (run-step (cat "compile adm_store_posix.c " slice-name)
-                       (append cflags (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-obj))))
+                 ;; The leaf's ABI numbers must be those of this SDK before anything links it.
+                 (r4a (check-step (cat "ABI table of adm_store_posix_s.als " slice-name) root alien-target cflags))
+                 (r4 (if (fx= r4a 0)
+                       (run-step (cat "compile adm_store_posix_s " slice-name)
+                         (adapter-tool root (list alien-target sp-obj "--minos" slice-minos)))
+                       r4a))
                  (r5 (if (fx= r4 0)
                        (run-step (cat "compile adm_core.c " slice-name)
                          (append cflags (list "-c" (sh/path-join core-dir "adm_core.c") "-o" core-obj)))

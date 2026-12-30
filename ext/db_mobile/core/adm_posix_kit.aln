@@ -1,0 +1,301 @@
+;;; ext/db_mobile/core/adm_posix_kit.aln -- Makes the source of the POSIX storage adapter for one target.
+;;; Usage: (import adm_posix_kit :as px)   ; with --lib-dir ext/db_mobile/core
+;;;        Code that only builds the adapter runs build_adm_posix.aln instead and needs no import.
+;;;
+;;; ext/db_mobile/core/adm_store_posix_s.als is one leaf for Linux, Android, iOS and macOS. A leaf can't ask which target it is
+;;; compiled for, so this module fills in the ABI numbers of the target, keeps the parts that apply to it and lays out the
+;;; constant strings. The header of that file describes the notation.
+;;;
+;;; The table below is the only place for those numbers. abi-drift compares each with the headers of ext/db_mobile/core and of the
+;;; system: have the C compiler of the target print them with headers-argv before you link the object, because the numbers of a target
+;;; that nobody checked may be wrong. The compiler only expands the headers. c_layout.aln computes the layouts, and no C is written.
+;;;
+;;; Options: "inject" is the pwrite hook of the fault tests, "hooks" the mapping counts of ADM_ENABLE_TEST_HOOKS, "readdir" lists
+;;; directories with readdir where the system call exists, and "no-fadvise" builds without posix_fadvise. For white-box tests,
+;;; "expose:NAME" exports a private leaf and "call:NAME=OTHER" sends the calls of a C function to another one.
+
+(module adm_posix_kit
+  (import sh :as sh)
+  (import str :as s)
+  (import c_layout :as cl)
+  (export source source-of flags-of abi-drift value source-path compile-argv step build-argv headers-argv check-headers)
+
+  ;; Column of a target: 0 Linux x86-64, 1 Linux AArch64, 2 Android x86-64, 3 Android AArch64, 4 Apple.
+  (def- column ((tgt str)) -> i64
+    (cond ((equal tgt "x86-64-linux") 0) ((equal tgt "aarch64-linux") 1) ((equal tgt "x86-64-linux-android") 2)
+          ((equal tgt "aarch64-linux-android") 3) ((s/starts-with tgt "aarch64-apple-") 4)
+          (t (error (cat "adm_posix_kit: no POSIX adapter for target " tgt)))))
+
+  ;; Number of a row for column c. A row gives one number for all, one per column, a triple x86-64, AArch64, Apple whose Linux
+  ;; numbers are the same for both processors, or a list x86-64 Linux, AArch64 Linux, both Androids, Apple. Where the processors
+  ;; differ, a row must give one per column, so no target gets another's number unsaid.
+  (def- pick ((v any) (c i64)) -> any
+    (cond ((not (pairp v)) v)
+          ((fx= (len v) 5) (nth c v))
+          ((fx= (len v) 4) (nth (at (vec 0 1 2 2 3) c) v))
+          ((equal (nth 0 v) (nth 1 v)) (nth (at (vec 0 1 0 1 2) c) v))
+          (t (error (cat "adm_posix_kit: a row without a number per column: " (str v))))))
+
+  ;; Rows (NAME expression number) of system constants, whose expressions c_layout.aln evaluates. nil: the target does not have it.
+  (def- system-rows () -> (list any)
+    '(("O_RDONLY" "O_RDONLY" 0) ("O_WRONLY" "O_WRONLY" 1) ("O_RDWR" "O_RDWR" 2) ("O_CREAT" "O_CREAT" (64 64 512)) ("O_EXCL" "O_EXCL" (128 128 2048))
+      ("O_NONBLOCK" "O_NONBLOCK" (2048 2048 4)) ("O_NOFOLLOW" "O_NOFOLLOW" (131072 32768 131072 32768 256)) ("O_DIRECTORY" "O_DIRECTORY" (65536 16384 65536 16384 1048576))
+      ("O_CLOEXEC" "O_CLOEXEC" (524288 524288 16777216)) ("O_PATH" "O_PATH" (2097152 2097152 nil))
+      ("AT_FDCWD" "AT_FDCWD" (-100 -100 -2)) ("AT_SYMLINK_NOFOLLOW" "AT_SYMLINK_NOFOLLOW" (256 256 32)) ("AT_REMOVEDIR" "AT_REMOVEDIR" (512 512 128))
+      ("LOCK_EX_NB" "LOCK_EX | LOCK_NB" 6) ("SEEK_SET" "SEEK_SET" 0) ("S_IFREG" "S_IFREG" 32768) ("S_IFDIR" "S_IFDIR" 16384) ("S_IFMT" "S_IFMT" 61440)
+      ("PROT_READ" "PROT_READ" 1) ("MAP_PRIVATE" "MAP_PRIVATE" 2) ("MADV_RANDOM" "MADV_RANDOM" 1) ("POSIX_FADV_WILLNEED" "POSIX_FADV_WILLNEED" (3 3 nil))
+      ("SYS_GETDENTS64" "SYS_getdents64" (217 61 217 61 nil)) ("DIRENT_NAME" "offsetof(struct dirent, d_name)" (19 19 21))
+      ("PATH_MAX" "PATH_MAX" (nil nil 1024)) ("F_GETPATH" "F_GETPATH" (nil nil 50)) ("F_SETPROTECTIONCLASS" "F_SETPROTECTIONCLASS" (nil nil 64))
+      ("ENOENT" "ENOENT" 2) ("EINTR" "EINTR" 4) ("EIO" "EIO" 5) ("ENXIO" "ENXIO" 6) ("EBADF" "EBADF" 9) ("ENOMEM" "ENOMEM" 12) ("EACCES" "EACCES" 13)
+      ("EEXIST" "EEXIST" 17) ("ENOTDIR" "ENOTDIR" 20) ("EISDIR" "EISDIR" 21) ("EINVAL" "EINVAL" 22) ("ENOTTY" "ENOTTY" 25) ("ENOSPC" "ENOSPC" 28)
+      ("ESPIPE" "ESPIPE" 29) ("EROFS" "EROFS" 30) ("EAGAIN" "EAGAIN" (11 11 35)) ("EWOULDBLOCK" "EWOULDBLOCK" (11 11 35)) ("ELOOP" "ELOOP" (40 40 62))
+      ("ENOLCK" "ENOLCK" (37 37 77)) ("EDQUOT" "EDQUOT" (122 122 69)) ("EOVERFLOW" "EOVERFLOW" (75 75 84)) ("EOPNOTSUPP" "EOPNOTSUPP" (95 95 102))
+      ("ENOTSUP" "ENOTSUP" (95 95 45))
+      ;; struct stat and struct statvfs, read as 64-bit words: the word (W), the shift in it (S) and a mask (M). A field that is
+      ;; loaded as a whole word must start on one and be as wide, else its row is -1.
+      ("ST_BYTES" "sizeof(struct stat) <= 144 && sizeof(struct statvfs) <= 144" 1) ("ST_DEV" "offsetof(struct stat, st_dev)" 0)
+      ("ST_DEV_S" "64 - 8 * width(struct stat, st_dev)" (0 0 32)) ("ST_INO" "offsetof(struct stat, st_ino)" 8) ("ST_INO_SIZE" "width(struct stat, st_ino)" 8)
+      ("ST_MODE_W" "offsetof(struct stat, st_mode) / 8" (3 2 3 2 0)) ("ST_MODE_S" "offsetof(struct stat, st_mode) % 8 * 8" (0 0 32))
+      ("ST_NLINK_W" "offsetof(struct stat, st_nlink) / 8" (2 2 0)) ("ST_NLINK_S" "offsetof(struct stat, st_nlink) % 8 * 8" (0 32 0 32 48))
+      ("ST_NLINK_M" "width(struct stat, st_nlink) == 8 ? -1 : (1LL << (8 * width(struct stat, st_nlink) % 64)) - 1" (-1 4294967295 -1 4294967295 65535))
+      ("ST_SIZE_W" "offsetof(struct stat, st_size) % 8 == 0 && width(struct stat, st_size) == 8 ? offsetof(struct stat, st_size) / 8 : -1" (6 6 12))
+      ;; tv_sec is loaded from word ST_MTIM_W and tv_nsec from the next one.
+      ("ST_MTIM_W" "offsetof(struct stat, ADM_MTIM) % 8 == 0 && width(struct stat, ADM_MTIM) == 16 && offsetof(struct timespec, tv_sec) == 0 && width(struct timespec, tv_sec) == 8 && width(struct timespec, tv_nsec) == 8 ? offsetof(struct stat, ADM_MTIM) / 8 : -1" (11 11 6))
+      ("ST_MTIM_NSEC" "offsetof(struct timespec, tv_nsec)" 8)
+      ("VFS_FRSIZE" "width(struct statvfs, f_frsize) == 8 ? offsetof(struct statvfs, f_frsize) : 0" 8)
+      ("VFS_BAVAIL_W" "offsetof(struct statvfs, f_bavail) % 8 == 0 ? offsetof(struct statvfs, f_bavail) / 8 : -1" (4 4 3)) ("VFS_BAVAIL_M" "width(struct statvfs, f_bavail) == 8 ? -1 : 4294967295LL" (-1 -1 4294967295))
+      ("OFF_T" "sizeof(off_t)" 8) ("MUTEX_ROOM" "sizeof(pthread_mutex_t) <= 64" 1)
+      ("ADM_FAULT_NONE" "ADM_FAULT_NONE" 0) ("ADM_FAULT_FILE_WRITE" "ADM_FAULT_FILE_WRITE" 1) ("ADM_FAULT_FILE_FLUSH" "ADM_FAULT_FILE_FLUSH" 2)
+      ("ADM_FAULT_DIR_FLUSH" "ADM_FAULT_DIR_FLUSH" 3) ("ADM_FAULT_REC_READ" "ADM_FAULT_REC_READ" 4) ("ADM_FAULT_STAT" "ADM_FAULT_STAT" 5)
+      ("ADM_FAULT_READDIR" "ADM_FAULT_READDIR" 6) ("ADM_FAULT_UNLINK" "ADM_FAULT_UNLINK" 7) ("ADM_FAULT_CREATE" "ADM_FAULT_CREATE" 8)
+      ("ADM_FAULT_BACKUP_EXCLUDE" "ADM_FAULT_BACKUP_EXCLUDE" 9) ("ADM_DUR_CLASS_NONE" "ADM_DUR_CLASS_NONE" 0) ("ADM_DUR_CLASS_TERM" "ADM_DUR_CLASS_TERM" 1)
+      ("ADM_DUR_CLASS_POWER" "ADM_DUR_CLASS_POWER" 2) ("ADM_DUR_MODE_NONE" "ADM_DUR_MODE_NONE" 0) ("ADM_MMAP_FLAG_RANDOM" "ADM_MMAP_FLAG_RANDOM" 512)
+      ("ADM_ED_DESTROYING" "ADM_ED_DESTROYING" 1) ("ADM_ED_UNREADABLE_META" "ADM_ED_UNREADABLE_META" 2) ("ADM_ED_STABLE" "ADM_ED_STABLE" 3)
+      ("ADM_ED_UNSTABLE" "ADM_ED_UNSTABLE" 4) ("ADM_ED_CORRUPT" "ADM_ED_CORRUPT" 5) ("ADM_ED_GARBAGE" "ADM_ED_GARBAGE" 6)
+      ;; Statuses and sizes that the adapter spells as plain numbers.
+      ("STATUSES" "ADM_OK == 0 && ADM_ERR_BAD_ARG == -1 && ADM_ERR_NOT_FOUND == -3 && ADM_ERR_CORRUPT == -6 && ADM_ERR_PERSIST_FAILED == -7 && ADM_ERR_DURABILITY_UNAVAILABLE == -8 && ADM_ERR_QUOTA_FULL == -10 && ADM_ERR_CAPACITY_EXCEEDED == -11 && ADM_ERR_IO == -16 && ADM_ERR_BUSY == -20" 1)
+      ("SLOT" "ADM_ADMN_SLOT_BYTES" 65536) ("SLOT_HEAD" "ADM_SLOT_FRAME_HEAD" 32) ("SLOT_TAIL" "ADM_SLOT_FRAME_TAIL" 16) ("LOG_HEADER" "ADM_ADME_LOG_HEADER_BYTES" 100)
+      ("SEG_MIN" "ADM_ADMS_V2_MIN_BYTES" 100) ("SEG_MAX" "ADM_ADMS_V2_MAX_FILE_BYTES" 67113060) ("NAMES" "ADM_MAX_BOOT_BYTES == 128 && ADM_MAX_ENC_NAME_BYTES == 240 && ADM_EDITION_ID_BYTES == 16 && ADM_EDITION_DIR_BYTES == 19" 1)
+      ("QUAR_TAB" "ADM_QUAR_CAP * sizeof(AdmQuarEntry)" 16576) ("LOCK_TAB" "ADM_MAX_INPROC_LOCKS * sizeof(AdmLockEntry)" 30976)
+      ("EARLY_CAP" "ADM_EARLY_FLUSH_CAP" 448) ("EARLY_ROW" "sizeof(AdmEarlyFlushEntry)" 80) ("CACHE_CAP" "ADM_HANDLE_CACHE_CAP" 16) ("CACHE_ROW" "sizeof(AdmCacheSlot)" 88)
+      ("LOGS_TAB" "ADM_MAX_LOGS * sizeof(AdmLogLedger)" 640) ("CREATION_REC" "sizeof(AdmCreationRec)" 280) ("DESTROY_REC" "sizeof(AdmDestroyRec)" 260)
+      ("WF_REC" "sizeof(AdmWriteFailedRec)" 388) ("LP64" "sizeof(void *) == 8 && sizeof(long) == 8 && sizeof(size_t) == 8 && sizeof(int) == 4 && sizeof(bool) == 1 && sizeof(AdmStatus) == 4" 1)
+      ("S_SIZE" "sizeof(AdmStore)" (83192 83200 83184 83216)) ("F_SIZE" "sizeof(AdmFaultHooks)" 240) ("H_SIZE" "sizeof(AdmStoreHandle)" 4736) ("E_SIZE" "sizeof(AdmEdClass)" 944)))
+
+  ;; Rows (NAME struct field C-type offset): the field starts there, and a pointer to it has that type and no other. The two
+  ;; policy leaves use many of these offsets as plain numbers.
+  (def- field-rows () -> (list any)
+    '(("S_ROOT" "AdmStore" "root_path" "char (*)[1024]" 0) ("S_CONTAINER" "AdmStore" "container_path" "char (*)[1024]" 1024) ("S_BOOT_KNOWN" "AdmStore" "boot_known" "bool *" 2048)
+      ("S_BOOT_ID" "AdmStore" "boot_id" "char (*)[129]" 2049) ("S_FLUSHED" "AdmStore" "ancestry_flushed_class" "uint8_t *" 2178)
+      ("S_MU" "AdmStore" "mu" "pthread_mutex_t *" (2184 2184 2180 2184)) ("S_QUAR" "AdmStore" "data_quar" "AdmQuarEntry (*)[64]" (2224 2232 2220 2248))
+      ("S_QUAR_OVER" "AdmStore" "data_quar_overflow" "bool *" (18800 18808 18796 18824)) ("S_QUAR1" "AdmStore" "intent_quar" "AdmQuarEntry (*)[64]" (18801 18809 18797 18825))
+      ("S_QUAR2" "AdmStore" "unmap_quar" "AdmQuarEntry (*)[64]" (35378 35386 35374 35402)) ("S_LOCKS" "AdmStore" "locks" "AdmLockEntry (*)[128]" (51955 51963 51951 51979))
+      ("S_SCRATCH" "AdmStore" "slot_scratch" "uint8_t **" (82936 82944 82928 82960)) ("S_SCRATCH_USED" "AdmStore" "slot_scratch_in_use" "bool *" (82944 82952 82936 82968))
+      ("S_FAULTS" "AdmStore" "faults" "AdmFaultHooks *" (82952 82960 82944 82976))
+      ("F_CLASS" "AdmFaultHooks" "override_class" "int *" 0) ("F_SPACE" "AdmFaultHooks" "override_free_space" "int64_t *" 8) ("F_BOOT_MODE" "AdmFaultHooks" "override_boot_mode" "int *" 16)
+      ("F_BOOT_ID" "AdmFaultHooks" "override_boot_id" "char (*)[129]" 20) ("F_MOUNTINFO" "AdmFaultHooks" "override_mountinfo" "const char **" 152)
+      ("F_OP" "AdmFaultHooks" "fail_op" "AdmFaultOp *" 160) ("F_MATCH" "AdmFaultHooks" "fail_match_name" "const char **" 168) ("F_ERRNO" "AdmFaultHooks" "fail_errno" "int *" 176)
+      ("F_COUNTDOWN" "AdmFaultHooks" "fail_countdown" "int *" 180) ("F_ONCE" "AdmFaultHooks" "fail_once" "bool *" 184) ("F_STEP_HOOK" "AdmFaultHooks" "step_hook" "AdmStepHookFn *" 192)
+      ("F_STEP_CTX" "AdmFaultHooks" "step_hook_ctx" "void **" 200) ("F_FILE_FLUSHES" "AdmFaultHooks" "flush_file_count" "uint64_t *" 208)
+      ("F_DIR_FLUSHES" "AdmFaultHooks" "flush_dir_count" "uint64_t *" 216) ("F_PROBES" "AdmFaultHooks" "class_probe_count" "uint64_t *" 224)
+      ("F_BACKUPS" "AdmFaultHooks" "backup_exclude_count" "uint64_t *" 232)
+      ("Q_USED" "AdmQuarEntry" "used" "bool *" 0) ("Q_NAME" "AdmQuarEntry" "enc_name" "char (*)[241]" 1) ("Q_ID" "AdmQuarEntry" "ed_id" "char (*)[17]" 242) ("L_NAME" "AdmLockEntry" "enc_name" "char (*)[241]" 1)
+      ("H_STORE" "AdmStoreHandle" "store" "AdmStore **" 0) ("H_RAW_NAME" "AdmStoreHandle" "raw_name" "char (*)[121]" 8) ("H_ENC_NAME" "AdmStoreHandle" "enc_name" "char (*)[241]" 129)
+      ("H_ED_ID" "AdmStoreHandle" "ed_id" "char (*)[17]" 370) ("H_MODE" "AdmStoreHandle" "dur_mode" "uint8_t *" 387) ("H_CLS" "AdmStoreHandle" "dur_class" "uint8_t *" 388)
+      ("H_BUDGET" "AdmStoreHandle" "heap_budget" "uint64_t *" 392) ("H_WRITABLE" "AdmStoreHandle" "writable" "bool *" 400) ("H_DEGRADED" "AdmStoreHandle" "dur_degraded" "bool *" 401)
+      ("H_WAS_UNSTABLE" "AdmStoreHandle" "was_unstable" "bool *" 402) ("H_STABLE" "AdmStoreHandle" "stable_valid" "bool *" 403) ("H_GEN" "AdmStoreHandle" "selected_manifest_gen" "uint64_t *" 408)
+      ("H_PREPARED" "AdmStoreHandle" "mutation_prepared" "bool *" 416) ("H_POISONED" "AdmStoreHandle" "poisoned" "bool *" 417) ("H_DIR_DIRTY" "AdmStoreHandle" "dir_dirty" "bool *" 418)
+      ("H_LOCK_HELD" "AdmStoreHandle" "lock_held" "bool *" 419) ("H_ROOT_FD" "AdmStoreHandle" "root_fd" "int *" 420) ("H_NAME_FD" "AdmStoreHandle" "name_fd" "int *" 424)
+      ("H_ED_FD" "AdmStoreHandle" "ed_fd" "int *" 428) ("H_M0_FD" "AdmStoreHandle" "m0_fd" "int *" 432) ("H_M1_FD" "AdmStoreHandle" "m1_fd" "int *" 436) ("H_LOG_FD" "AdmStoreHandle" "active_log_fd" "int *" 440)
+      ("H_LOG_SEQ" "AdmStoreHandle" "active_log_seq" "uint64_t *" 448) ("H_STAT_VALID" "AdmStoreHandle" "ed_stat_valid" "bool *" 456) ("H_DEV" "AdmStoreHandle" "ed_dev" "uint64_t *" 464)
+      ("H_INO" "AdmStoreHandle" "ed_ino" "uint64_t *" 472) ("H_CACHE" "AdmStoreHandle" "cache" "AdmCacheSlot (*)[16]" 480) ("H_CLOCK" "AdmStoreHandle" "lru_clock" "uint64_t *" 1888)
+      ("H_EARLY" "AdmStoreHandle" "early_flushed" "AdmEarlyFlushEntry **" 1896) ("H_EARLY_SEQ" "AdmStoreHandle" "early_seq" "uint64_t *" 1904) ("H_LOGS" "AdmStoreHandle" "logs" "AdmLogLedger (*)[16]" 1912)
+      ("H_CACHED_M0" "AdmStoreHandle" "cached_m0" "uint8_t **" 2552) ("H_CACHED_M0_LEN" "AdmStoreHandle" "cached_m0_len" "size_t *" 2560) ("H_CACHED_M1" "AdmStoreHandle" "cached_m1" "uint8_t **" 2568)
+      ("H_CACHED_M1_LEN" "AdmStoreHandle" "cached_m1_len" "size_t *" 2576) ("H_OTHER_BOOT" "AdmStoreHandle" "had_diff_boot_wf" "bool *" 2584) ("H_HAD_GARBAGE" "AdmStoreHandle" "had_garbage_eds" "bool *" 2585)
+      ("H_ENG_VALID" "AdmStoreHandle" "cached_eng_valid" "bool *" 2586) ("H_ENG_CNT" "AdmStoreHandle" "cached_eng_cnt" "size_t *" 2592) ("H_ENG_FILES" "AdmStoreHandle" "cached_eng_files" "char (*)[32][64]" 2600)
+      ("H_PREMAP_NAME" "AdmStoreHandle" "premmap_name" "char (*)[64]" 4648) ("H_PREMAP" "AdmStoreHandle" "premmap_base" "void **" 4712) ("H_PREMAP_LEN" "AdmStoreHandle" "premmap_len" "size_t *" 4720)
+      ("H_PREMAP_RANDOM" "AdmStoreHandle" "premmap_adaptive_random" "bool *" 4728)
+      ("C_USED" "AdmCacheSlot" "used" "bool *" 0) ("C_FD" "AdmCacheSlot" "fd" "int *" 4) ("C_WRITABLE" "AdmCacheSlot" "writable" "bool *" 8) ("C_DIRTY" "AdmCacheSlot" "dirty" "bool *" 9)
+      ("C_TICK" "AdmCacheSlot" "lru_tick" "uint64_t *" 16) ("C_NAME" "AdmCacheSlot" "name" "char (*)[64]" 24) ("EARLY_SEQ" "AdmEarlyFlushEntry" "seq" "uint64_t *" 8) ("EARLY_NAME" "AdmEarlyFlushEntry" "name" "char (*)[64]" 16)
+      ("G_ACTIVE" "AdmLogLedger" "active" "bool *" 0) ("G_SEQ" "AdmLogLedger" "log_seq" "uint64_t *" 8) ("G_END" "AdmLogLedger" "end_offset" "uint64_t *" 16)
+      ("G_APPENDED" "AdmLogLedger" "appended_lsn" "uint64_t *" 24) ("G_FLUSHED" "AdmLogLedger" "flushed_lsn" "uint64_t *" 32)
+      ("E_STATE" "AdmEdClass" "state" "AdmEdStateKind *" 0) ("E_ID" "AdmEdClass" "ed_id" "char (*)[17]" 4) ("E_HAS_DESTROY" "AdmEdClass" "has_destroying" "bool *" 21)
+      ("E_DESTROY_UNREADABLE" "AdmEdClass" "destroying_unreadable" "bool *" 22) ("E_DESTROY" "AdmEdClass" "destroy_rec" "AdmDestroyRec *" 23) ("E_HAS_CREATED" "AdmEdClass" "has_created" "bool *" 283)
+      ("E_CREATED_UNREADABLE" "AdmEdClass" "created_unreadable" "bool *" 284) ("E_CREATED" "AdmEdClass" "created_rec" "AdmCreationRec *" 288) ("E_HAS_STABLE" "AdmEdClass" "has_stable" "bool *" 568)
+      ("E_STABLE_UNREADABLE" "AdmEdClass" "stable_unreadable" "bool *" 569) ("E_STABLE" "AdmEdClass" "stable_rec" "AdmCreationRec *" 576) ("E_EVIDENCE" "AdmEdClass" "evidence_of_use" "bool *" 856)
+      ("E_SLOT0_VALID" "AdmEdClass" "slot0_valid" "bool *" 857) ("E_SLOT0_UNREADABLE" "AdmEdClass" "slot0_unreadable" "bool *" 858) ("E_SLOT0" "AdmEdClass" "slot0_hdr" "AdmSlotHeader *" 864)
+      ("E_SLOT1_VALID" "AdmEdClass" "slot1_valid" "bool *" 888) ("E_SLOT1_UNREADABLE" "AdmEdClass" "slot1_unreadable" "bool *" 889) ("E_SLOT1" "AdmEdClass" "slot1_hdr" "AdmSlotHeader *" 896)
+      ("E_STAT_VALID" "AdmEdClass" "ed_stat_valid" "bool *" 920) ("E_DEV" "AdmEdClass" "ed_dev" "uint64_t *" 928) ("E_INO" "AdmEdClass" "ed_ino" "uint64_t *" 936)
+      ("R_MODE" "AdmCreationRec" "mode" "uint8_t *" 0) ("R_CLS" "AdmCreationRec" "cls" "uint8_t *" 1) ("R_BUDGET" "AdmCreationRec" "heap_budget" "uint64_t *" 8) ("R_ID" "AdmCreationRec" "ed_id" "char (*)[17]" 16)
+      ("R_NAME" "AdmCreationRec" "enc_name" "char (*)[241]" 33) ("D_MODE" "AdmDestroyRec" "mode" "uint8_t *" 0) ("D_CLS" "AdmDestroyRec" "cls" "uint8_t *" 1) ("D_ID" "AdmDestroyRec" "ed_id" "char (*)[17]" 2)
+      ("D_NAME" "AdmDestroyRec" "enc_name" "char (*)[241]" 19) ("WF_KNOWN" "AdmWriteFailedRec" "boot_known" "bool *" 0) ("WF_BOOT" "AdmWriteFailedRec" "boot_id" "char (*)[129]" 1)
+      ("WF_ED_ID" "AdmWriteFailedRec" "ed_id" "char (*)[17]" 130) ("WF_ENC_NAME" "AdmWriteFailedRec" "enc_name" "char (*)[241]" 147)
+      ("X_GEN" "AdmSlotHeader" "generation" "uint64_t *" 0) ("X_MODE" "AdmSlotHeader" "dur_mode" "uint8_t *" 8) ("X_CLS" "AdmSlotHeader" "dur_class" "uint8_t *" 9) ("X_BUDGET" "AdmSlotHeader" "heap_budget" "int64_t *" 16)
+      ("N_GENESIS" "AdmCreateFiles" "genesis" "const uint8_t **" 0) ("N_GENESIS_LEN" "AdmCreateFiles" "genesis_len" "size_t *" 8) ("N_LOG" "AdmCreateFiles" "log1_hdr" "const uint8_t **" 16)
+      ("N_LOG_LEN" "AdmCreateFiles" "log1_hdr_len" "size_t *" 24) ("N_MANIFEST" "AdmCreateFiles" "manifest0" "const uint8_t **" 32) ("N_MANIFEST_LEN" "AdmCreateFiles" "manifest0_len" "size_t *" 40)
+      ("O_WRITE" "AdmStoreOpenOpts" "require_writable" "bool *" 0) ("O_READ_ONLY" "AdmStoreOpenOpts" "read_only_requested" "bool *" 1)))
+
+  ;; Records that only the adapter has: a protocol (W), the scope of a name (N) and the manifest pair of an open (P).
+  (def- own-rows () -> (list any)
+    '(("W_NAME" 8) ("W_DIR" 16) ("W_FD" 24) ("W_MODE" 36) ("W_CLS" 37) ("W_BUDGET" 40) ("W_FILES" 48)
+      ("N_ROOT_FD" 16) ("N_NAME_FD" 20) ("N_HELD" 24) ("P_SEG_FD" 8) ("P_ROWS" 16) ("P_PLAN" 96)))
+
+  ;; True when o is an option of this module.
+  (def- option? ((o str)) -> bool
+    (or (not (null (member o '("inject" "hooks" "readdir" "no-fadvise"))))
+        (s/starts-with o "expose:") (and (s/starts-with o "call:") (s/contains o "="))))
+  ;; opts, or an error for one that isn't an option, so that a misspelled one can't give a build without it.
+  (def- known-options ((opts (list str))) -> (list str)
+    (cond ((null opts) nil) ((option? (car opts)) (cons (car opts) (known-options (cdr opts))))
+          (t (error (cat "adm_posix_kit: unknown option " (car opts))))))
+
+  ;; The flags of target tgt with options opts.
+  (def flags-of ((tgt str) (opts (list str))) -> (list str)
+    (let* ((_known (known-options opts)) (c (column tgt)) (apple (fx= c 4)) (android (or (fx= c 2) (fx= c 3))) (sim (equal tgt "aarch64-apple-ios-sim")) (device (equal tgt "aarch64-apple-ios"))
+           (has (lambda ((o str)) -> bool (not (null (member o opts))))) (one (lambda ((b bool) (yes str) (no str)) -> str (if b yes no))))
+      (list (one apple "apple" "linux") (one apple "" "datasync") (one (or apple android) "arc4" "getrandom")
+            (one (or apple (has "no-fadvise")) "nofadvise" "fadvise") (one (or apple (has "readdir")) "readdir" "getdents")
+            (one (or sim device) "ios" "") (one sim "sim" "") (one device "device" "nodevice")
+            (one (has "inject") "inject" "noinject") (one (has "hooks") "hooks" "nohooks"))))
+
+  ;; The values of the names for target tgt with the flags fl.
+  (def- values-for ((tgt str) (fl (list str))) -> (map str str)
+    (let* ((c (column tgt)) (yes (lambda ((f str)) -> str (if (null (member f fl)) "0" "1"))))
+      (put (put (put (put (add-rows (own-rows) 1 c (add-rows (field-rows) 4 c (add-rows (system-rows) 2 c (map))))
+                     "INJECT" (funcall yes "inject"))
+                 "FAST_SCAN" (funcall yes "getdents"))
+                "HAS_FADVISE" (funcall yes "fadvise"))
+           "ERRNO_FN" (at (vec "__errno_location" "__errno_location" "__errno" "__errno" "__error") c))))
+  (def- add-rows ((rs (list any)) (i i64) (c i64) (acc (map str str))) -> (map str str)
+    (if (null rs)
+      acc
+      (let* ((r (car rs)) (v (pick (nth i r) c)) (nm (car r)))
+        (cond ((null v) (add-rows (cdr rs) i c acc))
+              ((has acc nm) (error (cat "adm_posix_kit: two rows named " nm)))
+              (t (add-rows (cdr rs) i c (put acc nm (str v))))))))
+  ;; Number of name nm for target tgt.
+  (def value ((tgt str) (nm str)) -> str
+    (let ((m (values-for tgt (flags-of tgt nil)))) (if (has m nm) (get m nm) (error (cat "adm_posix_kit: no value " nm " for " tgt)))))
+
+  ;; ---- Parts and names ----
+
+  ;; Lines ls that belong to the target; open holds for each part around the current line whether it applies.
+  (def- keep-lines ((ls (list str)) (fl (list str)) (open (list bool)) (acc (list str))) -> (list str)
+    (if (null ls)
+      (if (null open) (reverse acc) (error "adm_posix_kit: a part has no ;; [end]"))
+      (let* ((l (car ls)) (b (s/trim l)))
+        (cond
+          ((s/starts-with b ";; [if ")
+           (keep-lines (cdr ls) fl (cons (and (or (null open) (car open)) (not (null (member (sub b 7 (fx- (len b) 1)) fl)))) open) acc))
+          ((equal b ";; [end]") (if (null open) (error "adm_posix_kit: ;; [end] without a part") (keep-lines (cdr ls) fl (cdr open) acc)))
+          ((and (not (null open)) (not (car open))) (keep-lines (cdr ls) fl open acc))
+          ((s/starts-with b ";") (keep-lines (cdr ls) fl open acc))
+          (t (keep-lines (cdr ls) fl open (cons l acc)))))))
+
+  ;; End of the name that starts at i.
+  (def- name-end ((x str) (i i64)) -> i64
+    (if (fx>= i (len x))
+      i
+      (let ((c (byte x i)))
+        (if (or (and (fx>= c 65) (fx<= c 90))
+              (and (fx>= c 48) (fx<= c 57))
+              (fx= c 95))
+          (name-end x (fx+ i 1))
+          i))))
+
+  ;; The strings seen so far: offset of each, the texts from the last to the first, and their total size.
+  (struct Pool (at (map str i64)) (texts (list str)) (size i64))
+  (def- pool-add ((p Pool) (x str)) -> Pool
+    (if (has (pool-at p) x) p (make-pool (put (pool-at p) x (pool-size p)) (cons x (pool-texts p)) (fx+ (pool-size p) (fx+ (len x) 1)))))
+
+  ;; Text x from i on with each name, address and offset replaced; done holds the finished pieces from the last to the first.
+  (def- fill ((x str) (i i64) (vals (map str str)) (p Pool) (done (list str))) -> (pair str Pool)
+    (let ((k (string-find x "$" i)))
+      (if (fx< k 0)
+        (cons (string-join (reverse (cons (sub x i (len x)) done)) "") p)
+        (let* ((addr (string-eq-at x k "$ \"")) (off (string-eq-at x k "$off \"")) (paren (fx- k 1)))
+          (if (or addr off)
+            (let* ((from (fx+ k (if addr 3 6))) (to (string-find x "\"" from)) (txt (sub x from to)) (q (pool-add p txt)) (o (str (get (pool-at q) txt))))
+              (fill x (fx+ to 2) vals q (cons (if addr (cat "(call-leaf str_at " o ")") o) (cons (sub x i paren) done))))
+            (let* ((e (name-end x (fx+ k 1))) (nm (sub x (fx+ k 1) e)))
+              (if (has vals nm)
+                (fill x e vals p (cons (get vals nm) (cons (sub x i k) done)))
+                (error (cat "adm_posix_kit: unknown name $" nm)))))))))
+
+  ;; The bytes of the pooled strings as a constant.
+  (def- pool-form ((p Pool)) -> str
+    (cat "(static-data p_strings (array u8 " (str (pool-size p)) ") (" (string-join (pool-bytes (reverse (pool-texts p)) nil) " ") ") :ro)\n"))
+  (def- pool-bytes ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (pool-bytes (cdr xs) (cons (string-join (text-bytes (car xs) 0) " ") acc))))
+  (def- text-bytes ((x str) (i i64)) -> (list str) (if (fx>= i (len x)) (list "0") (cons (str (byte x i)) (text-bytes x (fx+ i 1)))))
+
+  ;; Text x with its only occurrence of old replaced by new.
+  (def- swap ((x str) (old str) (new str)) -> str
+    (let ((i (s/index-of x old)))
+      (if (or (fx< i 0) (fx>= (string-find x old (fx+ i 1)) 0)) (error (cat "adm_posix_kit: not exactly one " old))
+        (cat (sub x 0 i) new (sub x (fx+ i (len old)) (len x))))))
+  ;; Applies the options of white-box tests.
+  (def- open-up ((x str) (opts (list str))) -> str
+    (if (null opts) x
+      (let* ((o (car opts)) (eq-at (s/index-of o "=")))
+        (open-up
+          (cond ((s/starts-with o "expose:") (swap x (cat "(def- " (sub o 7 (len o)) " ") (cat "(def " (sub o 7 (len o)) " ")))
+                ((s/starts-with o "call:") (swap x (cat "\"" (sub o 5 eq-at) "\"") (cat "\"" (sub o (fx+ eq-at 1) (len o)) "\"")))
+                (t x))
+          (cdr opts)))))
+  ;; The complete leaf for target tgt with options opts from the adapter's text.
+  (def source-of ((text str) (tgt str) (opts (list str))) -> str
+    (let* ((fl (flags-of tgt opts)) (r (fill (cat (string-join (keep-lines (s/split-lines text) fl nil nil) "\n") "\n") 0 (values-for tgt fl) (make-pool (map) nil 0) nil)))
+      (cat (open-up (car r) opts) (pool-form (cdr r)))))
+  ;; Path of the adapter in checkout root.
+  (def source-path ((root str)) -> str (sh/path-join root "ext/db_mobile/core/adm_store_posix_s.als"))
+  (def source ((root str) (tgt str) (opts (list str))) -> str !fs-ro (source-of (read-file (source-path root)) tgt opts))
+
+  ;; ---- Commands ----
+
+  ;; The command that compiles the leaf beside obj, for size: system calls dominate its time. more holds options of build/alien, such as --minos.
+  (def compile-argv ((root str) (tgt str) (more (list str)) (obj str)) -> (list str)
+    (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-extern-c" "--allow-static-mut" "--verify-ir" "--target" tgt "-Os")
+            (append more (list "--file" (cat obj ".als") "--out-obj" obj))))
+
+  ;; Writes the leaf beside obj and returns the command that compiles it there.
+  (def step ((root str) (tgt str) (opts (list str)) (more (list str)) (obj str)) -> (list str) (!fs !fs-ro)
+    (write-file (cat obj ".als") (source root tgt opts))
+    (compile-argv root tgt more obj))
+
+  ;; The same as one command, for a build that runs a list of them.
+  (def build-argv ((root str) (tgt str) (opts (list str)) (more (list str)) (obj str)) -> (list str)
+    (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") (sh/path-join root "ext/db_mobile/core/build_adm_posix.aln") tgt obj)
+            (append (opt-args opts) more)))
+  (def- opt-args ((opts (list str))) -> (list str) (if (null opts) nil (cons "--opt" (cons (car opts) (opt-args (cdr opts))))))
+
+  ;; ---- Comparison with the headers of a target ----
+
+  ;; Row nm with number v and what the headers say instead, or "" when they agree.
+  (def- drift ((nm str) (v any) (got any)) -> str (if (equal v got) "" (cat nm " is " (if (null got) "unreadable" (str got)) " and not " (str v))))
+  (def- system-drift ((h cl/Headers) (rs (list any)) (c i64)) -> (list str)
+    (if (null rs) nil
+      (let* ((r (car rs)) (v (pick (nth 2 r) c)) (mtim (if (fx= c 4) "st_mtimespec" "st_mtim"))
+             (d (if (null v) "" (drift (car r) v (cl/constant h (s/replace-all (nth 1 r) "ADM_MTIM" mtim))))))
+        (if (equal d "") (system-drift h (cdr rs) c) (cons d (system-drift h (cdr rs) c))))))
+  (def- field-drift ((h cl/Headers) (rs (list any)) (c i64)) -> (list str)
+    (if (null rs) nil
+      (let* ((r (car rs)) (m (cl/member h (nth 1 r) (nth 2 r)))
+             (d (drift (car r) (list (pick (nth 4 r) c) (nth 3 r)) (if (null m) nil (list (cl/member-at m) (cl/member-type m))))))
+        (if (equal d "") (field-drift h (cdr rs) c) (cons d (field-drift h (cdr rs) c))))))
+  ;; Every number above that is wrong for tgt by what headers-argv printed; nil when the table is right.
+  (def abi-drift ((tgt str) (headers str)) -> (list str)
+    (let ((c (column tgt)) (h (cl/read-headers headers))) (append (system-drift h (system-rows) c) (field-drift h (field-rows) c))))
+  ;; Command that prints the declarations and macros of ext/db_mobile/core and of the system, for abi-drift, with cc, a C compiler and
+  ;; its target flags. It reads headers only: there is no C source. dirs come before ext/db_mobile/core in the search.
+  (def headers-argv ((root str) (tgt str) (cc (list str)) (dirs (list str))) -> (list str)
+    (append cc (append (list "-std=c11" "-D_GNU_SOURCE") (append (pairs "-I" (append dirs (list (sh/path-join root "ext/db_mobile/core"))))
+      (append (pairs "-include" (append '("adm_store.h" "dirent.h" "errno.h" "fcntl.h" "limits.h" "stdio.h" "sys/file.h" "sys/mman.h" "sys/stat.h" "sys/statvfs.h" "time.h" "unistd.h")
+                                        (if (fx= (column tgt) 4) nil (list "sys/syscall.h"))))
+              (list "-E" "-dD" "-P" "-x" "c" "/dev/null"))))))
+  ;; What is wrong with the table for tgt by the headers that cc finds, or nil. Headers that can't be read are an error too.
+  (def check-headers ((root str) (tgt str) (cc (list str)) (dirs (list str))) -> (? str) !exec
+    (let ((r (sh/exec-cmd (headers-argv root tgt cc dirs) "")))
+      (if (not (fx= (at r 0) 0)) (cat "the headers can't be read: " (at r 2))
+        (let ((bad (abi-drift tgt (at r 1)))) (if (null bad) nil (cat "the ABI table of ext/db_mobile/core/adm_posix_kit.aln is wrong for " tgt ": " (string-join bad "; ") "\n"))))))
+  (def- pairs ((flag str) (xs (list str))) -> (list str) (if (null xs) nil (cons flag (cons (car xs) (pairs flag (cdr xs)))))))

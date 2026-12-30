@@ -8,31 +8,23 @@
   (import c_core.c_core_objs :as objs)
   (import posix_cases.support :as support)
   (import posix_cases.whitebox :as whitebox)
+  (import posix_cases.wb_adapter :as wa)
+  (import adm_posix_kit :as px)
 
-  ;; Compile the replay suites, the state of the suites and the adapter to objects in wd, keep the store leaf header and
-  ;; prove under strict C11 that its prototypes match the -include'd adapter. Nil on success.
-  (def- build-flow ((root str) (wd str) (cc str) (tgt str)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (alien (sh/path-join root "build/alien"))
+  ;; Compile the replay suites, their state, the store leaf and the adapter with the traced calls to objects in wd. Nil on success.
+  (def- build-flow ((root str) (wd str) (tgt str)) -> (? str) (!io !fs-ro !exec !actors !try)
+    (let* ((alien (sh/path-join root "build/alien"))
            (cdir (sh/path-join root "tests/db_mobile/c_core"))
            (suite (lambda ((k str)) -> (list (list str))
                     (list (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
                                 "--lib-dir" cdir "--file" (sh/path-join cdir (cat "posix_leaf_s_" k ".aln"))
                                 "--out-obj" (sh/path-join wd (cat k ".o")))
-                          (append (replay-cc root wd k cc (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-c"))
-                                  (list (sh/path-join core-dir "adm_store_posix.c") "-o"
-                                        (sh/path-join wd (cat k "_posix.o")))))))
+                          (px/build-argv root tgt (renames k) nil (sh/path-join wd (cat k "_posix.o"))))))
            (cmds (list (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                             "--emit-header" (sh/path-join wd "flow_leaf.h")
                              "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                              "--out-obj" (sh/path-join wd "flow_leaf.o"))
                        (objs/helper-argv root tgt "adm_test_state" (sh/path-join wd "flow_state.o")))))
-      (write-file (sh/path-join wd "flow_hook.h") (hook-header "flow"))
-      (write-file (sh/path-join wd "io_hook.h") (hook-header "io"))
-      (or (support/first-bad (support/batch wd (append (suite "flow") (append (suite "io") cmds))))
-          ;; This one reads the header that the store leaf compile writes.
-          (first-failure (list (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
-                                     "-I" core-dir "-I" wd "-D_GNU_SOURCE" (cat "-include" (sh/path-join wd "flow_leaf.h"))
-                                     (sh/path-join core-dir "adm_store_posix.c")))))))
+      (support/first-bad (support/batch wd (append (suite "flow") (append (suite "io") cmds))))))
 
   ;; Run cmds in order; the output of the first that fails, or nil.
   (def- first-failure ((cmds (list (list str)))) -> (? str) !exec
@@ -41,44 +33,23 @@
       (let ((rc (sh/exec-cmd (car cmds) "")))
         (if (fx= (at rc 0) 0) (first-failure (cdr cmds)) (cat (at rc 1) (at rc 2))))))
 
-  ;; System calls of the adapter that replay suite k traces, as [result, name, parameters] in C: "flow" for the edition
-  ;; protocols, "io" for the file operations of an open handle.
-  (def- hooks ((k str)) -> (list (vec str))
-    (append (list (vec "int" "fsync" "int fd") (vec "int" "fdatasync" "int fd")
-                  (vec "ssize_t" "pwrite" "int fd, const void *buf, size_t n, off_t off")
-                  (vec "int" "unlinkat" "int dfd, const char *name, int flags")
-                  (vec "ssize_t" "getrandom" "void *buf, size_t n, unsigned flags"))
-            (if (equal k "flow")
-              (list (vec "int" "mkdirat" "int dfd, const char *name, mode_t mode")
-                    (vec "off_t" "lseek" "int fd, off_t off, int whence"))
-              (list (vec "int" "openat" "int dfd, const char *name, int flags, ...") (vec "int" "close" "int fd")
-                    (vec "int" "fstat" "int fd, struct stat *st")
-                    (vec "int" "fstatat" "int dfd, const char *name, struct stat *st, int flags")
-                    (vec "int" "ftruncate" "int fd, off_t n")))))
+  ;; System calls of the adapter that replay suite k traces: "flow" for the edition protocols, "io" for the file operations of an
+  ;; open handle.
+  (def- hooks ((k str)) -> (list str)
+    (append (list "fsync" "fdatasync" "pwrite" "unlinkat" "getrandom")
+            (if (equal k "flow") (list "mkdirat" "lseek") (list "openat" "close" "fstat" "fstatat" "ftruncate"))))
+  ;; The options of adm_posix_kit.aln that send those calls to the exports of suite k.
+  (def- renames ((k str)) -> (list str) (support/each (lambda ((h str)) -> str (cat "call:" h "=" k "_" h)) (hooks k)))
 
-  ;; Header that renames those calls to the exports of suite k. It reads libc's declarations first: a fortified inline
-  ;; or a 64-bit offset alias declared under the hook name would still call libc.
-  (def- hook-header ((k str)) -> str
-    (cat "#include <fcntl.h>\n#include <sys/random.h>\n#include <sys/stat.h>\n#include <unistd.h>\n"
-         (string-join (support/each (lambda ((h (vec str))) -> str
-                                      (cat "extern " (at h 0) " " k "_" (at h 1) "(" (at h 2) ");\n#undef " (at h 1)
-                                           "\n#define " (at h 1) " " k "_" (at h 1) "\n")) (hooks k)) "")))
-
-  ;; Compiler prefix that builds the adapter with the renamed calls of replay suite k.
-  (def- replay-cc ((root str) (wd str) (k str) (cc str) (flags (list str))) -> (list str)
-    (append (list cc "-std=c11" "-O0" "-D_GNU_SOURCE" "-include" (sh/path-join wd (cat k "_hook.h"))
-                  (cat "-I" (sh/path-join root "ext/db_mobile/core")) (cat "-I" wd))
-            flags))
-
-  ;; Link command of replay suite k with adapter src (C source or object) and store leaf object leaf.
-  (def- replay-link ((root str) (wd str) (k str) (cc str) (flags (list str)) (src str) (leaf str) (exe str)) -> (list str)
-    (append (replay-cc root wd k cc flags)
+  ;; Link command of replay suite k with adapter object src and store leaf object leaf.
+  (def- replay-link ((wd str) (k str) (cc str) (flags (list str)) (src str) (leaf str) (exe str)) -> (list str)
+    (append (cons cc flags)
             (append (list src leaf)
                     (append (support/each (lambda ((f str)) -> str (sh/path-join wd f))
                                   (list (cat k ".o") "flow_state.o" "cleaf.o" "pleaf_host.o" "core_s.o" "hc.o"))
                             (list "-lpthread" "-lm" "-ldl" "-o" exe)))))
 
-  ;; File of mutant i of suite k: ext "c" or "aln" is its source, "o" the leaf object, "" the program.
+  ;; File of mutant i of suite k: ext "aln" is the source of a leaf, "o" the object, "" the program.
   (def- fm-file ((wd str) (k str) (leaf-p bool) (i i64) (ext str)) -> str
     (sh/path-join wd (cat k (if leaf-p "_leaf_m" "_c_m") (str i) (if (equal ext "") "" ".") ext)))
 
@@ -86,14 +57,24 @@
   (def- fm-label ((k str) (leaf-p bool) (m (vec any)) (i i64)) -> str
     (cat "[FAIL] posix_leaf_s " k (if leaf-p " leaf" " adapter") " mutant " (str i) " (" (at m 0) ")"))
 
-  ;; Write the mutants xs of src, numbered i, i+step, ...; returns the number that could not be
+  ;; Write the leaf mutants xs of src, numbered i, i+step, ...; returns the number that could not be
   ;; written.
-  (def- write-fmutants ((wd str) (k str) (src str) (leaf-p bool) (xs (list (vec any))) (i i64) (step i64) (bad i64)) -> i64
+  (def- write-fmutants ((wd str) (k str) (src str) (xs (list (vec any))) (i i64) (step i64) (bad i64)) -> i64
         (!io !fs)
     (if (null xs)
       bad
-      (let ((ok (support/write-mutant src (car xs) (fm-file wd k leaf-p i (if leaf-p "aln" "c")) (fm-label k leaf-p (car xs) i))))
-        (write-fmutants wd k src leaf-p (cdr xs) (fx+ i step) step (if ok bad (fx+ bad 1))))))
+      (let ((ok (support/write-mutant src (car xs) (fm-file wd k t i "aln") (fm-label k t (car xs) i))))
+        (write-fmutants wd k src (cdr xs) (fx+ i step) step (if ok bad (fx+ bad 1))))))
+
+  ;; Commands that compile the adapter mutants xs of src, and nil for one whose fragment is not there exactly once.
+  (def- adapter-cmds ((root str) (wd str) (k str) (tag str) (tgt str) (src str) (xs (list (vec any))) (i i64) (step i64)) -> (list (list str)) (!io !fs !fs-ro)
+    (if (null xs)
+      nil
+      (let* ((m (car xs)) (parts (s/split-str src (at m 1))))
+        (cons (if (fx= (len parts) 2)
+                (wa/mutant-argv root tgt (renames k) (cat (car parts) (at m 2) (cadr parts)) (fm-file wd tag nil i "o"))
+                (progn (print-err (cat (fm-label k nil m i) ": fragment not unique")) (list "false")))
+              (adapter-cmds root wd k tag tgt src (cdr xs) (fx+ i step) step)))))
 
   ;; Number of mutants without a clean leaf compile (cs) and link (rs) and the exact kill in run es.
   (def- fmutant-verdicts ((k str) (leaf-p bool) (xs (list (vec any))) (cs (list any)) (rs (list any)) (es (list any)) (i i64)
@@ -116,20 +97,21 @@
     (let* ((i0 (car sl)) (step (cdr sl)) (n (len ls)) (m (len cs))
            (xs (shard/slice-items ls i0 step)) (ys (shard/slice-items cs i0 step)) (nx (len xs))
            (tag (if posix-p (cat k "_posix") k))
-           (bad (fx+ (write-fmutants wd tag leaf-src t xs i0 step 0) (write-fmutants wd tag posix-src nil ys i0 step 0))))
+           (bad (write-fmutants wd tag leaf-src xs i0 step 0)))
       (if (fx> bad 0)
         bad
-        (let* ((builds (support/batch wd (support/commands i0 n step (lambda ((i i64)) -> (list str)
+        (let* ((adapters (support/batch wd (adapter-cmds root wd k tag tgt posix-src ys i0 step)))
+               (builds (support/batch wd (support/commands i0 n step (lambda ((i i64)) -> (list str)
                          (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--file"
                                (fm-file wd tag t i "aln") "--out-obj" (fm-file wd tag t i "o"))))))
                (links (support/batch wd
                         (append (support/commands i0 n step (lambda ((i i64)) -> (list str)
-                                  (let ((base (replay-link root wd k cc nil (sh/path-join wd (cat k "_posix.o"))
+                                  (let ((base (replay-link wd k cc nil (sh/path-join wd (cat k "_posix.o"))
                                                             (sh/path-join wd "flow_leaf.o") (fm-file wd tag t i "")))
                                         (old (sh/path-join wd (if posix-p "pleaf_host.o" "flow_leaf.o"))))
                                     (support/each (lambda ((arg str)) -> str (if (equal arg old) (fm-file wd tag t i "o") arg)) base))))
                                 (support/commands i0 m step (lambda ((i i64)) -> (list str)
-                                  (replay-link root wd k cc nil (fm-file wd tag nil i "c") (sh/path-join wd "flow_leaf.o")
+                                  (replay-link wd k cc nil (fm-file wd tag nil i "o") (sh/path-join wd "flow_leaf.o")
                                                (fm-file wd tag nil i "")))))))
                (runs (support/batch wd
                        (append (support/commands i0 n step
@@ -137,7 +119,7 @@
                                (support/commands i0 m step
                                  (lambda ((i i64)) -> (list str) (list (fm-file wd tag nil i ""))))))))
           (fx+ (fmutant-verdicts k t xs builds links runs i0 step 0)
-               (fmutant-verdicts k nil ys nil (support/drop-n links nx) (support/drop-n runs nx) i0 step 0))))))
+               (fmutant-verdicts k nil ys adapters (support/drop-n links nx) (support/drop-n runs nx) i0 step 0))))))
 
   ;; Path of exactly n bytes below dir p, in components of at most 200 bytes.
   (def- long-path ((p str) (n i64)) -> str
@@ -174,13 +156,13 @@
                1))))
 
   ;; What both parts of a replay check need in wd; nil on success.
-  (def- replay-deps ((root str) (wd str) (cc str) (tgt str)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
+  (def- replay-deps ((root str) (wd str) (tgt str)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
     (or (if (sh/file-p (sh/path-join wd "hc.o")) nil (whitebox/build-wb-deps root wd tgt))
-        (if (sh/file-p (sh/path-join wd "flow_state.o")) nil (build-flow root wd cc tgt))))
+        (if (sh/file-p (sh/path-join wd "flow_state.o")) nil (build-flow root wd tgt))))
 
   ;; Link command of suite k on the real sources, into exe.
-  (def- base-link ((root str) (wd str) (k str) (cc str) (exe str)) -> (list str)
-    (replay-link root wd k cc nil (sh/path-join wd (cat k "_posix.o")) (sh/path-join wd "flow_leaf.o") exe))
+  (def- base-link ((wd str) (k str) (cc str) (exe str)) -> (list str)
+    (replay-link wd k cc nil (sh/path-join wd (cat k "_posix.o")) (sh/path-join wd "flow_leaf.o") exe))
 
   ;; Run the suites of cmds, unless bad says that they did not build.
   (def- replay-runs ((wd str) (bad (? str)) (cmds (list (list str)))) -> (list any) (!io !fs-ro !exec !actors !try)
@@ -189,13 +171,13 @@
   ;; First part of checks (8) and (9): replay suite k must pass on the real sources, plain and under
   ;; Clang ASan/UBSan.
   (def check-replay ((root str) (wd str) (k str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((posix (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")) (leaf (sh/path-join wd "flow_leaf.o"))
-           (err (replay-deps root wd cc tgt))
+    (let* ((posix (sh/path-join wd (cat k "_posix.o"))) (leaf (sh/path-join wd "flow_leaf.o"))
+           (err (replay-deps root wd tgt))
            (san (sp/san-cc-or-skip! 'asan-ubsan nil (cat "posix_leaf_s " k " suite ASan/UBSan")))
            (fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
            (base (sh/path-join wd (cat k "_base"))) (sexe (sh/path-join wd (cat k "_san")))
-           (links (cons (base-link root wd k cc base)
-                        (if (null san) nil (list (replay-link root wd k san fl posix leaf sexe)))))
+           (links (cons (base-link wd k cc base)
+                        (if (null san) nil (list (replay-link wd k san fl posix leaf sexe)))))
            (bad (or err (support/first-bad (support/batch wd links))))
            (rs (replay-runs wd bad (cons (list base)
                                          ;; A trailing slash in TMPDIR must not change the traces.
@@ -210,10 +192,10 @@
   ;; may run in another process.
   (def check-replay-mutants ((root str) (wd str) (k str) (cc str) (tgt str) (ls (list (vec any))) (cs (list (vec any)))
                              (ps (list (vec any))) (sl (pair i64 i64))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((posix (read-file (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")))
+    (let* ((posix (read-file (px/source-path root)))
            (leaf (read-file (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")))
-           (base (sh/path-join wd (cat k "_mbase"))) (err (replay-deps root wd cc tgt))
-           (bad (or err (support/first-bad (support/batch wd (list (base-link root wd k cc base)))))))
+           (base (sh/path-join wd (cat k "_mbase"))) (err (replay-deps root wd tgt))
+           (bad (or err (support/first-bad (support/batch wd (list (base-link wd k cc base)))))))
       (cond
         ((not (all-pass k (replay-runs wd bad (list (list base))))) 1)
         ((not (fx= (run-fmutants root wd k cc tgt leaf ls posix cs sl nil) 0)) 1)

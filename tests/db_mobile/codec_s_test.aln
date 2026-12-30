@@ -10,6 +10,7 @@
 
 (import elf :as elf)
 (import macho :as mo)
+(import native_aux.posix_headers :as ph)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -67,12 +68,13 @@
              (leaf root tgt "-Os" nil obj) (closed-object (car tgt) obj)
              (check-targets root obj (cdr tgts))))))
 
-;; Stand in for the Apple tools. The SDK source builds are no-ops. Capture the real codec from the archive inputs.
+;; Stand in for the Apple tools. The SDK source builds are no-ops, and asked for its headers the compiler prints headers.txt. Capture
+;; the real codec from the archive inputs.
 (def- apple-tool () -> str
   (cat "#!/bin/sh\ncase ${0##*/} in\n"
        "  uname) echo Darwin ;;\n"
        "  xcrun) case \"$*\" in *--find*) echo \"${0%/*}/clang\" ;; *) echo / ;; esac ;;\n"
-       "  clang) ;;\n"
+       "  clang) case \" $* \" in *\" -E \"*) cat \"${0%/*}/headers.txt\" ;; esac ;;\n"
        "  libtool) for a in \"$@\"; do case $a in */adm_codec_s.o) cp \"$a\" \"${0%/*}/codec.o\" ;; esac; done; exit 1 ;;\n"
        "esac\n"))
 
@@ -118,6 +120,7 @@
 ;; The real iOS build must require the verifier, export the public codec functions, and keep every helper local.
 (def- check-ios ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
   (and (install-apple wd (list "uname" "xcrun" "clang" "libtool"))
+       (progn (write-file (sh/path-join wd "headers.txt") (ph/device-headers root "cc" t)) t)
        (let* ((missing (ios-build root wd wd (list (cons "root \"build/alien-ir-verify\"" "root \"build/no-verifier\""))))
               (built (ios-build root wd wd nil)) (obj (sh/path-join wd "codec.o")))
          (or (and (fx= (at missing 0) 1) (s/contains (at missing 2) "build/no-verifier not found (run make build/alien-ir-verify first")
@@ -130,6 +133,9 @@
                                                   (format-sexp counts))) nil))))
                     ((res/Err e) (progn (print-err e) nil))))
              (progn (print-err (cat "[FAIL] codec_s iOS build script:\n" (at missing 1) (at missing 2) (at built 1) (at built 2))) nil)))))
+;; The same where a C compiler can print our own headers for the stand-in.
+(def- check-ios-build ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (if (null (sh/sys-which "cc")) (progn (print "[SKIP] codec_s iOS build script: C compiler not found") t) (check-ios root wd)))
 
 ;; Locate the host CRT startup objects together in a conventional library directory.
 (def- startup-dir ((dirs (list str))) -> (? str) !fs-ro
@@ -270,9 +276,9 @@
            (lambda ((wd str))
              (if (and (check-targets root (sh/path-join wd "target.o")
                          (list (list "aarch64-linux-android" "--android-api" "26")
-                               (list "aarch64-apple-ios" "--minos" "15.0") (list "aarch64-apple-ios-sim")
-                               (list "aarch64-apple-darwin") (list "x86-64-linux")))
-                      (check-ios root wd) (check-host root wd arch))
+                               (list "aarch64-apple-ios" "--minos" "17.0") (list "aarch64-apple-ios-sim" "--minos" "17.0")
+                               (list "aarch64-apple-darwin" "--minos" "14.0") (list "x86-64-linux")))
+                      (check-ios-build root wd) (check-host root wd arch))
                0 1)))))))
 
 ;; Entry point; the runner reads the printed result.

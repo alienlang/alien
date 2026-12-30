@@ -1,0 +1,311 @@
+;;; ext/db_mobile/core/c_layout.aln -- Reads record layouts and integer constants out of preprocessed C headers for an LP64 target.
+;;; Usage: (import c_layout :as cl)   ; with --lib-dir ext/db_mobile/core
+;;;
+;;; The storage adapter is compiled from numbers: flags, errnos, and offsets in records that C also uses. This module computes the
+;;; same numbers from the headers, so a build can compare them without a C file. Its input is what a C compiler prints for
+;;; -E -dD -P: the declarations of all included headers and their #define lines. The compiler only expands macros and conditions; the
+;;; layout rules are here.
+;;;
+;;; Scope: what headers of glibc, Bionic and the Apple SDKs declare on x86-64 and AArch64. An expression or a record that isn't
+;;; understood (a bit field, a vector) has no value, and asking for it gives nil, so a caller that needs it fails.
+
+(module c_layout
+  (import str :as s)
+  (export Headers Member member-at member-size member-type read-headers size-of member constant)
+
+  (type Words (list str))
+  ;; A type: its size (-1 unknown), alignment, name, the pointer stars behind the name and the array dimensions, and the key of its
+  ;; record or "".
+  (struct Ty (size int) (align int) (base str) (stars str) (dims str) (rec str))
+  ;; A member of a record: offset, size and the C spelling of a pointer to it.
+  (struct Member (at int) (size int) (type str))
+  ;; A record: size (-1 unknown), alignment and members.
+  (struct Rec (size int) (align int) (members (map str Member)))
+  ;; What the headers say: records by key ("struct x" or "#n"), typedefs, constants of enums, and tokens of object-like macros.
+  (struct Headers (recs (map str Rec)) (types (map str Ty)) (enums (map str int)) (macros (map str Words)))
+
+  ;; ---- Tokens ----
+
+  (def- word-byte? ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 36) (fx>= c 128)))
+  (def- word-end ((x str) (i i64)) -> i64 (if (and (fx< i (len x)) (word-byte? (byte x i))) (word-end x (fx+ i 1)) i))
+  ;; Offset after the literal with quote q that goes on at i.
+  (def- quote-end ((x str) (i i64) (q i64)) -> i64
+    (cond ((fx>= i (len x)) i) ((fx= (byte x i) 92) (quote-end x (fx+ i 2) q)) ((fx= (byte x i) q) (fx+ i 1)) (t (quote-end x (fx+ i 1) q))))
+  ;; Length of the operator at i: the two-character ones of constant expressions, else 1.
+  (def- op-len ((x str) (i i64)) -> i64
+    (if (and (fx< (fx+ i 1) (len x)) (not (null (member? (sub x i (fx+ i 2)) '("<<" ">>" "<=" ">=" "==" "!=" "&&" "||"))))) 2 1))
+  (def- member? ((x str) (xs Words)) -> Words (cond ((null xs) nil) ((equal (car xs) x) xs) (t (member? x (cdr xs)))))
+  ;; Words, literals (as "\"") and operators of x from i on.
+  (def- lex ((x str) (i i64) (acc Words)) -> Words
+    (if (fx>= i (len x)) (reverse acc)
+      (let ((c (byte x i)))
+        (cond ((fx<= c 32) (lex x (fx+ i 1) acc))
+              ((or (fx= c 34) (fx= c 39)) (lex x (quote-end x (fx+ i 1) c) (cons "\"" acc)))
+              (t (let ((e (if (word-byte? c) (word-end x i) (fx+ i (op-len x i))))) (lex x e (cons (sub x i e) acc))))))))
+  ;; Splits lines into declarations, joined later, and the object-like macros.
+  (def- sort-lines ((ls Words) (code Words) (ms (map str Words))) -> (pair Words (map str Words))
+    (if (null ls) (cons (reverse code) ms)
+      (let ((l (car ls)))
+        (cond
+          ((s/starts-with l "#define ")
+           (let ((e (word-end l 8)))
+             (sort-lines (cdr ls) code (if (string-eq-at l e "(") ms (put ms (sub l 8 e) (lex l e nil))))))
+          ((s/starts-with l "#undef ") (sort-lines (cdr ls) code (del ms (s/trim (sub l 7 (len l))))))
+          ((s/starts-with l "#") (sort-lines (cdr ls) code ms))
+          (t (sort-lines (cdr ls) (cons l code) ms))))))
+
+  (def- first ((ts Words)) -> str (if (null ts) "" (car ts)))
+  (def- rest ((ts Words)) -> Words (if (null ts) nil (cdr ts)))
+  (def- at-word? ((ts Words) (w str)) -> bool (equal (first ts) w))
+  ;; Tokens after the bracket that closes the d ones that are open.
+  (def- after-close ((ts Words) (d i64)) -> Words
+    (cond ((or (null ts) (fx= d 0)) ts)
+          ((not (null (member? (car ts) '("(" "{" "[")))) (after-close (cdr ts) (fx+ d 1)))
+          ((not (null (member? (car ts) '(")" "}" "]")))) (after-close (cdr ts) (fx- d 1)))
+          (t (after-close (cdr ts) d))))
+
+  ;; ---- Constant expressions. A value is an int, or nil when it can't be told. ----
+
+  (struct Val (n (? int)) (ts Words))
+  ;; Number w in base b from i on, before a suffix of U and L.
+  (def- digits ((w str) (i i64) (b i64) (acc int)) -> (? int)
+    (if (fx>= i (len w)) acc
+      (let* ((c (byte w i)) (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx= b 16) (fx>= c 97) (fx<= c 102)) (fx- c 87)) ((and (fx= b 16) (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t 99))))
+        (cond ((fx< d b) (digits w (fx+ i 1) b (+ (* acc b) d)))
+              ((not (null (member? (string-downcase (sub w i (len w))) '("u" "l" "ul" "ll" "ull" "lu" "llu")))) acc)
+              (t nil)))))
+  (def- number ((w str)) -> (? int)
+    (cond ((or (s/starts-with w "0x") (s/starts-with w "0X")) (digits w 2 16 0)) ((s/starts-with w "0") (digits w 0 8 0)) (t (digits w 0 10 0))))
+  (def- bool-int ((b bool)) -> int (if b 1 0))
+  (def- shift ((a int) (n int)) -> int (if (<= n 0) a (shift (* a 2) (- n 1))))
+  (def- unshift ((a int) (n int)) -> int (if (<= n 0) a (unshift (floor-half a) (- n 1))))
+  (def- floor-half ((a int)) -> int (/ (- a (mod a 2)) 2))
+  ;; Bitwise operation on nonnegative numbers, where one says which pairs of bits give 1.
+  (def- bits ((a int) (b int) (one (fn (i64 i64) bool))) -> int
+    (if (and (= a 0) (= b 0)) 0 (+ (bool-int (funcall one (mod a 2) (mod b 2))) (* 2 (bits (floor-half a) (floor-half b) one)))))
+  ;; Applies operator op, which the caller knows.
+  (def- apply-op ((op str) (a int) (b int)) -> (? int)
+    (cond ((equal op "+") (+ a b)) ((equal op "-") (- a b)) ((equal op "*") (* a b))
+          ((equal op "/") (if (or (<= b 0) (< a 0)) nil (/ (- a (mod a b)) b))) ((equal op "%") (if (or (<= b 0) (< a 0)) nil (mod a b)))
+          ((equal op "<<") (if (or (< b 0) (> b 63)) nil (shift a b))) ((equal op ">>") (if (or (< b 0) (< a 0)) nil (unshift a b)))
+          ((equal op "<") (bool-int (< a b))) ((equal op ">") (bool-int (> a b))) ((equal op "<=") (bool-int (<= a b))) ((equal op ">=") (bool-int (>= a b)))
+          ((equal op "==") (bool-int (= a b))) ((equal op "!=") (bool-int (not (= a b))))
+          ((equal op "&&") (bool-int (and (not (= a 0)) (not (= b 0))))) ((equal op "||") (bool-int (or (not (= a 0)) (not (= b 0)))))
+          ((or (< a 0) (< b 0)) nil)
+          ((equal op "&") (bits a b (lambda ((x i64) (y i64)) -> bool (fx= (fx+ x y) 2))))
+          ((equal op "|") (bits a b (lambda ((x i64) (y i64)) -> bool (fx> (fx+ x y) 0))))
+          (t (bits a b (lambda ((x i64) (y i64)) -> bool (fx= (fx+ x y) 1))))))
+  ;; Precedence of a binary operator, or 0.
+  (def- level ((op str)) -> i64
+    (cond ((not (null (member? op '("*" "/" "%")))) 10) ((not (null (member? op '("+" "-")))) 9) ((not (null (member? op '("<<" ">>")))) 8)
+          ((not (null (member? op '("<" ">" "<=" ">=")))) 7) ((not (null (member? op '("==" "!=")))) 6)
+          ((equal op "&") 5) ((equal op "^") 4) ((equal op "|") 3) ((equal op "&&") 2) ((equal op "||") 1) (t 0)))
+  ;; An expression of operators from level lo up, and the tokens after it. depth bounds macros that name each other.
+  (def- expr ((h Headers) (ts Words) (lo i64) (depth i64)) -> Val (expr-more h (unary h ts depth) lo depth))
+  (def- expr-more ((h Headers) (v Val) (lo i64) (depth i64)) -> Val
+    (let* ((op (first (val-ts v))) (k (level op)) (a (val-n v)))
+      (cond
+        ((and (fx> k 0) (fx>= k lo))
+         (let* ((r (expr h (rest (val-ts v)) (fx+ k 1) depth)) (b (val-n r)))
+           (expr-more h (make-val (if (or (null a) (null b)) nil (apply-op op a b)) (val-ts r)) lo depth)))
+        ((and (equal op "?") (fx<= lo 0))
+         (let* ((x (expr h (rest (val-ts v)) 0 depth)) (y (expr h (rest (val-ts x)) 0 depth)))
+           (make-val (cond ((null a) nil) ((= a 0) (val-n y)) (t (val-n x))) (val-ts y))))
+        (t v))))
+  (def- unary ((h Headers) (ts Words) (depth i64)) -> Val
+    (let ((w (first ts)))
+      (cond
+        ((not (null (member? w '("-" "~" "!"))))
+         (let* ((v (unary h (rest ts) depth)) (a (val-n v)))
+           (make-val (cond ((null a) nil) ((equal w "-") (- 0 a)) ((equal w "~") (- -1 a)) (t (bool-int (= a 0)))) (val-ts v))))
+        ((and (not (null (member? w '("sizeof" "_Alignof" "__alignof__")))) (at-word? (rest ts) "("))
+         (let ((ty (type-name h (rest (rest ts)))))
+           (make-val (if (null ty) nil (known (if (equal w "sizeof") (ty-size ty) (ty-align ty)))) (after-close (rest (rest ts)) 1))))
+        ((and (or (equal w "offsetof") (equal w "width")) (at-word? (rest ts) "("))
+         (let* ((in (rest (rest ts))) (m (member-in h (type-name h in) (first (rest (member? "," in)))))) (make-val (if (null m) nil (if (equal w "width") (member-size m) (member-at m))) (after-close in 1))))
+        ((equal w "(")
+         (if (null (type-name h (rest ts)))
+           (let ((v (expr h (rest ts) 0 depth))) (if (at-word? (val-ts v) ")") (make-val (val-n v) (rest (val-ts v))) (make-val nil (after-close (rest ts) 1))))
+           ;; A cast of a constant that fits keeps it.
+           (unary h (after-close (rest ts) 1) depth)))
+        ((equal w "") (make-val nil nil))
+        ((and (fx>= (byte w 0) 48) (fx<= (byte w 0) 57)) (make-val (number w) (rest ts)))
+        (t (make-val (name-value h w depth) (rest ts))))))
+  (def- known ((n int)) -> (? int) (if (< n 0) nil n))
+  (def- name-value ((h Headers) (w str) (depth i64)) -> (? int)
+    (cond ((fx> depth 20) nil)
+          ((has (headers-macros h) w) (let ((v (expr h (get (headers-macros h) w) 0 (fx+ depth 1)))) (if (null (val-ts v)) (val-n v) nil)))
+          ((has (headers-enums h) w) (get (headers-enums h) w))
+          (t nil)))
+
+  ;; ---- Types ----
+
+  ;; Words of a declaration that don't change its type or layout.
+  (def- noise () -> Words
+    '("extern" "static" "inline" "__inline" "__inline__" "register" "auto" "restrict" "__restrict" "__restrict__" "__extension__" "_Noreturn" "_Thread_local" "__thread"
+      "_Nullable" "_Nonnull" "_Null_unspecified" "__unused" "__signed" "__const"))
+  ;; Words with an argument in parentheses that are read only for "packed" and "aligned".
+  (def- attribute-words () -> Words '("__attribute__" "__attribute" "__asm__" "__asm" "asm" "__declspec" "_Alignas" "_Static_assert" "__typeof__"))
+  (def- arith-words () -> Words
+    '("void" "char" "short" "int" "long" "signed" "unsigned" "float" "double" "_Bool" "bool" "__signed__" "__int128" "_Float16" "_Float32" "_Float64" "_Float128" "_Float32x" "_Float64x" "_Complex"))
+  (def- plain ((n int) (base str)) -> Ty (make-ty n (if (< n 1) 1 n) base "" "" ""))
+  (def- arith-type ((ws Words)) -> Ty
+    (let ((nm (string-join ws " ")) (has? (lambda ((w str)) -> bool (not (null (member? w ws))))))
+      (plain (cond ((or (funcall has? "_Bool") (funcall has? "bool") (funcall has? "char")) 1) ((funcall has? "short") 2) ((funcall has? "__int128") 16)
+                   ((funcall has? "float") 4) ((and (funcall has? "double") (not (funcall has? "long"))) 8) ((funcall has? "double") -1)
+                   ((funcall has? "long") 8) ((or (funcall has? "int") (funcall has? "signed") (funcall has? "unsigned") (funcall has? "__signed__")) 4) (t -1))
+             (if (equal nm "_Bool") "bool" nm))))
+  ;; Type in front of a declarator: the headers with what it declares, the type or nil, "typedef" or "", the alignment that the
+  ;; declaration asks for, and the tokens behind it.
+  (struct Spec (h Headers) (ty (? Ty)) (typedef bool) (align int) (ts Words))
+  (def- spec ((h Headers) (ts Words)) -> Spec (spec-from h ts nil nil nil 0 ""))
+  (def- spec-from ((h Headers) (ts Words) (ws Words) (ty (? Ty)) (td bool) (al int) (quals str)) -> Spec
+    (let ((w (first ts)))
+      (cond
+        ((not (null (member? w (noise)))) (spec-from h (rest ts) ws ty td al quals))
+        ((equal w "typedef") (spec-from h (rest ts) ws ty t al quals))
+        ((or (equal w "const") (equal w "volatile")) (spec-from h (rest ts) ws ty td al (cat quals w " ")))
+        ((and (not (null (member? w (attribute-words)))) (at-word? (rest ts) "("))
+         (spec-from h (after-close (rest (rest ts)) 1) ws ty td (max-int al (asked-align h w (rest ts))) quals))
+        ((and (null ty) (null ws) (not (null (member? w '("struct" "union" "enum"))))) (let ((r (tagged h w (rest ts)))) (spec-from (at r 0) (at r 2) nil (at r 1) td al quals)))
+        ((and (null ty) (not (null (member? w (arith-words))))) (spec-from h (rest ts) (cons w ws) nil td al quals))
+        ((and (null ty) (null ws) (has (headers-types h) w)) (let ((k (get (headers-types h) w))) (spec-from h (rest ts) nil (renamed k w) td al quals)))
+        (t (let ((b (cond ((not (null ty)) ty) ((null ws) nil) (t (arith-type (reverse ws))))))
+             (make-spec h (if (null b) nil (qualified b quals)) td al ts))))))
+  (def- max-int ((a int) (b int)) -> int (if (> a b) a b))
+  (def- renamed ((k Ty) (nm str)) -> Ty (make-ty (ty-size k) (ty-align k) nm "" "" (ty-rec k)))
+  (def- qualified ((k Ty) (quals str)) -> Ty (make-ty (ty-size k) (ty-align k) (cat quals (ty-base k)) (ty-stars k) (ty-dims k) (ty-rec k)))
+  ;; Alignment that _Alignas(n) or aligned(n) asks for in the tokens ts from its "(" on, or 0.
+  (def- asked-align ((h Headers) (w str) (ts Words)) -> int
+    (let ((from (if (equal w "_Alignas") ts (rest (or (member? "aligned" (args ts)) (member? "__aligned__" (args ts)))))))
+      (if (at-word? from "(") (or (val-n (expr h (rest from) 0 0)) 0) 0)))
+  ;; Tokens of the bracket that starts ts.
+  (def- args ((ts Words)) -> Words (take-until ts (after-close (rest ts) 1)))
+  (def- take-until ((ts Words) (end Words)) -> Words (if (or (null ts) (eq ts end)) nil (cons (car ts) (take-until (cdr ts) end))))
+  ;; Type at the start of ts as in a cast or sizeof, or nil when no type stands there.
+  (def- type-name ((h Headers) (ts Words)) -> (? Ty)
+    (let* ((sp (spec h ts)) (ty (spec-ty sp))) (if (or (null ty) (eq (spec-ts sp) ts)) nil (decl-ty (declarator h ty (spec-ts sp))))))
+  (def- pointer ((k Ty) (q str)) -> Ty (make-ty 8 8 (ty-base k) (cat (ty-stars k) "*" q) "" ""))
+
+  ;; A declarator: name, type, whether it is a bit field and the tokens after it.
+  (struct Decl (name str) (ty Ty) (bits bool) (ts Words))
+  (def- declarator ((h Headers) (k Ty) (ts Words)) -> Decl
+    (let ((w (first ts)))
+      (cond
+        ((equal w "*") (declarator h (pointer k "") (rest ts)))
+        ((or (equal w "const") (equal w "volatile")) (declarator h (if (equal (ty-stars k) "") (qualified k (cat w " ")) (starred k w)) (rest ts)))
+        ((not (null (member? w (noise)))) (declarator h k (rest ts)))
+        ((and (not (null (member? w (attribute-words)))) (at-word? (rest ts) "(")) (declarator h k (after-close (rest (rest ts)) 1)))
+        ;; A pointer to a function or an array, which only its result type and "(function)" tell apart, or a name in parentheses.
+        ((equal w "(")
+         (let* ((ptr (or (at-word? (rest ts) "*") (at-word? (rest ts) "^"))) (in (declarator h (plain -1 "(function)") (if ptr (rest (rest ts)) (rest ts)))) (d (suffixes h (decl-name in) k (after-close (rest ts) 1))))
+           (if ptr (make-decl (decl-name in) (array-of (make-ty 8 8 (cat (ty-base k) " (function)") "*" "" "") (ty-dims (decl-ty in)) (ty-size (decl-ty in))) nil (decl-ts d)) d)))
+        ((or (equal w "") (not (word-byte? (byte w 0)))) (suffixes h "" k ts))
+        (t (suffixes h w k (rest ts))))))
+  (def- starred ((k Ty) (q str)) -> Ty (make-ty (ty-size k) (ty-align k) (ty-base k) (cat (ty-stars k) " " q) (ty-dims k) ""))
+  ;; Type k with the dimensions of an inner declarator, whose size is -1 without any and else minus their product.
+  (def- array-of ((k Ty) (dims str) (n int)) -> Ty (if (equal dims "") k (make-ty (* 8 (- 0 n)) 8 (ty-base k) (ty-stars k) dims "")))
+  ;; Dimensions, parameters and a bit width behind a name.
+  (def- suffixes ((h Headers) (nm str) (k Ty) (ts Words)) -> Decl
+    (let ((w (first ts)))
+      (cond
+        ((equal w "[")
+         (let* ((n (if (at-word? (rest ts) "]") 0 (val-n (expr h (rest ts) 0 0)))) (d (suffixes h nm k (after-close (rest ts) 1))) (e (decl-ty d)))
+           (make-decl nm (make-ty (if (or (null n) (= (ty-size e) -1)) (if (and (not (null n)) (equal (ty-base e) "(function)")) (- 0 n) -1) (* n (ty-size e))) (ty-align e) (ty-base e) (ty-stars e)
+                                  (cat "[" (if (null n) "?" (str n)) "]" (ty-dims e)) (ty-rec e)) (decl-bits d) (decl-ts d))))
+        ((equal w "(") (suffixes h nm (plain -1 "(function)") (after-close (rest ts) 1)))
+        ((equal w ":") (make-decl nm k t (val-ts (expr h (rest ts) 1 0))))
+        ((and (not (null (member? w (attribute-words)))) (at-word? (rest ts) "(")) (suffixes h nm k (after-close (rest (rest ts)) 1)))
+        ((not (null (member? w (noise)))) (suffixes h nm k (rest ts)))
+        (t (make-decl nm k nil ts)))))
+
+  ;; ---- Records and enums ----
+
+  ;; What follows struct, union or enum: #(headers type tokens).
+  (def- tagged ((h Headers) (kind str) (ts0 Words)) -> (vec any)
+    (let* ((ts (skip-attributes ts0)) (tag (if (at-word? ts "{") "" (first ts))) (body (skip-attributes (if (equal tag "") ts (rest ts)))) (key (cat kind " " tag))
+           ;; Clang writes the underlying type of an enum behind a colon.
+           (open (if (and (equal kind "enum") (at-word? body ":")) (or (member? "{" body) nil) body)))
+      (cond
+        ((and (equal kind "enum") (at-word? open "{"))
+         (let ((r (enum-body h (rest open) 0))) (vec (car r) (plain 4 key) (cdr r))))
+        ((equal kind "enum") (vec h (plain 4 key) body))
+        ((at-word? body "{")
+         (let* ((id (if (equal tag "") (cat "#" (str (map-len (headers-recs h)))) key)) (r (record-body h (rest body) (equal kind "union") 0 0 1 (map))) (h2 (at r 0)) (after (at r 2)) (pack (or (packed? after) (packed? ts0)))
+                (rec (at r 1)) (asked (max-int (record-align h after) (record-align h ts0))) (al (max-int asked (if pack 1 (rec-align rec)))) (sz (if (or pack (< (rec-size rec) 0)) (if pack -1 (rec-size rec)) (round-up (rec-size rec) al))))
+           (vec (with-rec h2 id (make-rec sz al (rec-members rec))) (make-ty sz al (if (equal tag "") id key) "" "" id) after)))
+        ((has (headers-recs h) key) (let ((r (get (headers-recs h) key))) (vec h (make-ty (rec-size r) (rec-align r) key "" "" key) body)))
+        (t (vec h (make-ty -1 1 key "" "" key) body)))))
+  (def- skip-attributes ((ts Words)) -> Words
+    (if (and (not (null (member? (first ts) (attribute-words)))) (at-word? (rest ts) "(")) (skip-attributes (after-close (rest (rest ts)) 1)) ts))
+  ;; Whether an attribute directly behind a record or its keyword packs it. No record that is asked for is packed, so it only loses its size.
+  (def- packed? ((ts Words)) -> bool
+    (and (not (null (member? (first ts) (attribute-words)))) (at-word? (rest ts) "(")
+         (or (not (null (member? "packed" (args (rest ts))))) (not (null (member? "__packed__" (args (rest ts))))) (packed? (after-close (rest (rest ts)) 1)))))
+  (def- record-align ((h Headers) (ts Words)) -> int
+    (if (and (not (null (member? (first ts) (attribute-words)))) (at-word? (rest ts) "("))
+      (max-int (asked-align h (first ts) (rest ts)) (record-align h (after-close (rest (rest ts)) 1))) 0))
+  (def- with-rec ((h Headers) (key str) (r Rec)) -> Headers (make-headers (put (headers-recs h) key r) (headers-types h) (headers-enums h) (headers-macros h)))
+  (def- round-up ((n int) (a int)) -> int (let ((m (mod n a))) (if (= m 0) n (+ n (- a m)))))
+  ;; Tokens from the comma or bracket behind an enumerator on.
+  (def- enum-end ((ts Words)) -> Words (if (or (null ts) (at-word? ts ",") (at-word? ts "}")) ts (enum-end (cdr ts))))
+  (def- enum-body ((h Headers) (ts Words) (next int)) -> (pair Headers Words)
+    (cond
+      ((or (null ts) (at-word? ts "}")) (cons h (rest ts)))
+      ((at-word? ts ",") (enum-body h (rest ts) next))
+      (t (let* ((nm (first ts)) (ts2 (skip-attributes (rest ts))) (v (if (at-word? ts2 "=") (expr h (rest ts2) 0 0) (make-val next ts2))) (n (val-n v)) (es (headers-enums h)))
+           (enum-body (make-headers (headers-recs h) (headers-types h) (if (null n) es (put es nm n)) (headers-macros h)) (enum-end (val-ts v)) (+ (or n next) 1))))))
+  ;; Members up to the "}": #(headers record tokens). end is the size so far, or -1 behind a member of unknown size.
+  (def- record-body ((h Headers) (ts Words) (union bool) (start int) (end int) (al int) (ms (map str Member))) -> (vec any)
+    (cond
+      ((or (null ts) (at-word? ts "}")) (vec h (make-rec end al ms) (rest ts)))
+      ((at-word? ts ";") (record-body h (rest ts) union start end al ms))
+      (t (let* ((sp (spec h ts)) (ty (spec-ty sp)))
+           (if (null ty) (record-body h (rest (skip-to-semicolon ts)) union start -1 al ms)
+             (record-members (spec-h sp) ty (spec-align sp) (spec-ts sp) union end al ms))))))
+  (def- skip-to-semicolon ((ts Words)) -> Words
+    (cond ((or (null ts) (at-word? ts ";")) ts) ((not (null (member? (car ts) '("(" "{" "[")))) (skip-to-semicolon (after-close (cdr ts) 1))) (t (skip-to-semicolon (cdr ts)))))
+  (def- record-members ((h Headers) (ty Ty) (asked int) (ts Words) (union bool) (end int) (al int) (ms (map str Member))) -> (vec any)
+    (let* ((d (declarator h ty ts)) (k (decl-ty d)) (a (max-int asked (ty-align k))) (from (if (or union (< end 0)) (if union 0 end) (round-up end a)))
+           (bad (or (decl-bits d) (< (ty-size k) 0) (< end 0))) (to (if bad -1 (max-int end (+ from (ty-size k))))) (nm (decl-name d))
+           (new (cond (bad ms)
+                      ;; The members of a record without a name belong to the one around it.
+                      ((and (equal nm "") (has (headers-recs h) (ty-rec k))) (hoisted (map-keys (rec-members (get (headers-recs h) (ty-rec k)))) (rec-members (get (headers-recs h) (ty-rec k))) from ms))
+                      (t (put ms nm (make-member from (ty-size k) (pointer-to k)))))))
+      (if (at-word? (decl-ts d) ",")
+        (record-members h ty asked (rest (decl-ts d)) union to (max-int al a) new)
+        (record-body h (rest (skip-to-semicolon (decl-ts d))) union 0 to (max-int al a) new))))
+  (def- hoisted ((ks Words) (from (map str Member)) (at0 int) (acc (map str Member))) -> (map str Member)
+    (if (null ks) acc (let ((m (get from (car ks)))) (hoisted (cdr ks) from at0 (put acc (car ks) (make-member (+ at0 (member-at m)) (member-size m) (member-type m)))))))
+  (def- pointer-to ((k Ty)) -> str (cat (ty-base k) " " (ty-stars k) (if (equal (ty-dims k) "") "*" (cat "(*)" (ty-dims k)))))
+
+  ;; ---- Declarations at file scope ----
+
+  (def- declarations ((h Headers) (ts Words)) -> Headers
+    (cond
+      ((null ts) h)
+      ((at-word? ts ";") (declarations h (rest ts)))
+      (t (let* ((sp (spec h ts)) (ty (spec-ty sp)) (h2 (spec-h sp)))
+           (if (and (spec-typedef sp) (not (null ty)))
+             (typedefs h2 ty (spec-ts sp))
+             (declarations h2 (after-declaration (spec-ts sp) ts)))))))
+  ;; Tokens after a declaration that defines no type: behind its ";" or the body of a function. Always fewer than from.
+  (def- after-declaration ((ts Words) (from Words)) -> Words
+    (cond ((null ts) nil) ((at-word? ts ";") (rest ts)) ((at-word? ts "{") (after-close (rest ts) 1))
+          ((or (at-word? ts "(") (at-word? ts "[")) (after-declaration (after-close (rest ts) 1) from)) (t (after-declaration (rest ts) from))))
+  (def- typedefs ((h Headers) (ty Ty) (ts Words)) -> Headers
+    (let* ((d (declarator h ty ts)) (h2 (make-headers (headers-recs h) (put (headers-types h) (decl-name d) (decl-ty d)) (headers-enums h) (headers-macros h))))
+      (if (at-word? (decl-ts d) ",") (typedefs h2 ty (rest (decl-ts d))) (declarations h2 (rest (skip-to-semicolon (decl-ts d)))))))
+
+  ;; Everything that preprocessed text x declares.
+  (def read-headers ((x str)) -> Headers
+    (let ((r (sort-lines (s/split-lines x) nil (map)))) (declarations (make-headers (map) (map) (map) (cdr r)) (lex (string-join (car r) "\n") 0 nil))))
+  ;; Size of the type that C text x names, such as "struct stat" or "AdmStore".
+  (def size-of ((h Headers) (x str)) -> (? int) (let ((ty (type-name h (lex x 0 nil)))) (if (null ty) nil (known (ty-size ty)))))
+  ;; Member nm of record type x.
+  (def member ((h Headers) (x str) (nm str)) -> (? Member) (member-in h (type-name h (lex x 0 nil)) nm))
+  (def- member-in ((h Headers) (ty (? Ty)) (nm str)) -> (? Member)
+    (if (or (null ty) (not (has (headers-recs h) (ty-rec ty)))) nil (let ((ms (rec-members (get (headers-recs h) (ty-rec ty))))) (if (has ms nm) (get ms nm) nil))))
+  ;; Value of constant expression x, in which offsetof(type, member) and width(type, member) are the offset and the size of a member.
+  (def constant ((h Headers) (x str)) -> (? int) (let ((v (expr h (lex x 0 nil) 0 0))) (if (null (val-ts v)) (val-n v) nil))))

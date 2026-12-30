@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/native_aux/storage_audit_test.aln -- Adversarial storage-core regressions on Linux.
 ;;;
-;;; The suite compiles the production Typed Alien-S leaves and the pre-existing POSIX adapter, then links
+;;; The suite compiles the production Typed Alien-S leaves and the storage adapter, then links
 ;;; storage_audit_driver.aln against them. That matters here because two of the bugs only show up where a leaf
 ;;; answer meets a real directory: a staged name that climbs out of vec_staging, and an export name that climbs
 ;;; back into the edition its preflight had just ruled out.
@@ -13,7 +13,7 @@
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
   (cond
     ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_store_posix.c")) dir)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_store_posix_s.als")) dir)
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
@@ -33,12 +33,10 @@
   (let ((tree (sh/path-join wd "tree")))
     (and (leaf root wd tgt "lib/db_mobile/adm_core_leaf_s.aln" "core.o" nil)
          (leaf root wd tgt "lib/db_mobile/adm_store_leaf_s.aln" "store.o" nil)
-         (leaf root wd tgt "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "posix.o" (list "--emit-header" (sh/path-join wd "adm_store_posix_leaf_s.h")))
+         (leaf root wd tgt "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "posix.o" nil)
          (leaf root wd tgt "ext/db_mobile/core/adm_codec_s.als" "codec.o"
                (list "--allow-static-mut" "--allow-crc32"))
-         (ok "adapter" (list cc "-c" (cat "-I" wd) (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                         "-o" (sh/path-join wd "adapter.o")
-                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")))
+         (ok "adapter" (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") (sh/path-join root "ext/db_mobile/core/build_adm_posix.aln") tgt (sh/path-join wd "adapter.o")))
          (ok "driver" (list (sh/path-join root "build/alien") "--strict-types" "--lib-dir"
                         (sh/path-join root "lib") "--file"
                         (sh/path-join root "tests/db_mobile/native_aux/storage_audit_driver.aln")

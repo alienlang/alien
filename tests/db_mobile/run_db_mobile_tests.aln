@@ -241,10 +241,15 @@
          (p (s/rstrip-nl (at r 1))))
     (if (and (fx= (at r 0) 0) (s/starts-with p "/")) p nil)))
 
+;; The library folders of every suite. The storage adapter's kit lives beside the adapter, in a checkout that has it.
+(def- lib-dirs ((root str)) -> (list str) !fs-ro
+  (let ((core (sh/path-join root "ext/db_mobile/core")))
+    (cons "--lib-dir" (cons (sh/path-join root "lib") (if (sh/dir-p core) (list "--lib-dir" core) nil)))))
+
 ;; The sh/run-parallel job of one suite: a private directory named by its index as cwd and TMPDIR, absolute paths, and a
 ;; 300-second limit. A script suite runs with build/alien-run, any other one runs its main with build/alien.
 (def- native-job ((p Pool) (idx i64) (path str)) -> any (!fs !fs-ro !try)
-  (let* ((root (Pool-root p)) (dir (sh/path-join (Pool-tmp p) (str idx))) (lib (list "--lib-dir" (sh/path-join root "lib")))
+  (let* ((root (Pool-root p)) (dir (sh/path-join (Pool-tmp p) (str idx))) (lib (lib-dirs root))
          (file (sh/path-join root (cat "tests/db_mobile/" path)))
          (argv (if (sr/suite-script-p (sh/read-file-or file ""))
                  (cons (sh/path-join root "build/alien-run") (append lib (list file)))

@@ -1,5 +1,5 @@
 ;;; POSIX adapter whitebox, field layout and guarded deletion checks. The whitebox is an Alien program: wb_full.aln and the
-;;; parts it lists call the static functions of adm_store_posix.c, and wb_hooks.als stands between that file and libc.
+;;; parts it lists call the private leaves of adm_store_posix_s.als, and wb_hooks.als stands between them and libc.
 (module posix_cases.whitebox
   (export build-wb-deps build-slim-deps fixture-source tu-argv expose-argv hook-flags slim-link whitebox-programs check-layout delete-programs)
   (import sh :as sh)
@@ -12,6 +12,8 @@
   (import posix_leaf_s_stat :as pst)
   (import host.posix_leaf_s_state :as ps)
   (import posix_cases.support :as support)
+  (import posix_cases.wb_adapter :as wa)
+  (import adm_posix_kit :as px)
 
   ;; ---- Objects ----
 
@@ -39,7 +41,7 @@
 
   ;; Libc functions that wb_hooks.als imports, with their argument counts, and the static delete that its thread body calls.
   (def- hook-imports () -> str
-    (cat "close:1,pread:4,fstat:2,fstatat:4,fstatvfs:2,fdatasync:1,fsync:1,readdir:1,fcntl:2,errno_cell:0,"
+    (cat "close:1,pread:4,fstat:2,fstatat:4,fstatvfs:2,fdatasync:1,fsync:1,readdir:1,calloc:2,fcntl:2,errno_cell:0,"
          "delete_edition_contents_except_depth:4"))
 
   ;; Command that compiles main program name of this folder to wd/<name>.o, and the C header of what it exports to the fixtures.
@@ -49,7 +51,7 @@
           "--file" (sh/path-join root (cat "tests/db_mobile/posix_cases/" name ".aln"))
           "--emit-header" (sh/path-join wd (cat name ".h")) "--out-obj" (sh/path-join wd (cat name ".o"))))
 
-  ;; Compile wd/wb_full.o, wb_slim.o, wb_delete.o, wb_hooks.o and wb_state.o unless they are there; nil on success.
+  ;; Compile wd/wb_full.o, wb_slim.o, wb_delete.o, wb_hooks.o, wb_bridge.o and wb_state.o unless they are there; nil on success.
   (def- build-mains ((root str) (wd str) (tgt str)) -> (? str) (!io !fs-ro !exec !actors !try)
     (if (sh/file-p (sh/path-join wd "wb_hooks.o")) nil
       (let ((raw (sh/path-join wd "wb_hooks_raw.o")))
@@ -59,35 +61,27 @@
                       (objs/helper-argv root tgt "adm_test_state" (sh/path-join wd "wb_state.o"))
                       (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-static-mut" "--verify-ir" "--target" tgt "-O2"
                             "--allow-extern-leaf" (hook-imports) "--file" (sh/path-join root "tests/db_mobile/posix_cases/wb_hooks.als")
-                            "--out-obj" raw))))
+                            "--out-obj" raw)
+                      (list (sh/path-join root "build/alien") "--alien-s" "--allow-extern-c" "--allow-static-mut" "--verify-ir" "--target" tgt "-O2"
+                            "--file" (sh/path-join root "tests/db_mobile/posix_cases/wb_bridge.als") "--out-obj" (sh/path-join wd "wb_bridge.o")))))
             ;; A leaf cannot spell the name of the function that finds errno.
             (support/first-bad
               (support/batch wd (list (list (or (objs/find-objcopy) "objcopy") "--redefine-sym" "errno_cell=__errno_location" raw
                                             (sh/path-join wd "wb_hooks.o")))))))))
 
-  ;; System calls of the adapter that go to wb_hooks.als, as [result, name, parameters] in C.
-  (def- hook-calls () -> (list (vec str))
-    (list (vec "int" "close" "int fd") (vec "int" "fstat" "int fd, struct stat *st")
-          (vec "int" "fstatat" "int dfd, const char *name, struct stat *st, int flags")
-          (vec "int" "fstatvfs" "int fd, struct statvfs *v") (vec "int" "fdatasync" "int fd") (vec "int" "fsync" "int fd")
-          (vec "ssize_t" "pread" "int fd, void *buf, size_t n, off_t off")))
-
-  ;; C text that renames the calls hs after libc's declarations: a fortified inline or a 64-bit offset alias declared under
-  ;; the hook name would still call libc.
-  (def- redirect ((hs (list (vec str)))) -> str
-    (string-join (support/each (lambda ((h (vec str))) -> str
-                                 (cat "extern " (at h 0) " wb_" (at h 1) "(" (at h 2) ");\n#undef " (at h 1)
-                                      "\n#define " (at h 1) " wb_" (at h 1) "\n")) hs) ""))
-
-  ;; Header that every whitebox build of the adapter includes first: the W13C trap hooks and the renamed calls.
+  ;; Header that every whitebox build of the fixtures includes first: the W13C trap hooks and the adapter's private side.
   (def- write-trap-header ((wd str)) -> any !fs
-    (write-file (sh/path-join wd "wb_trap.h")
-      (cat (plf/q-trap-hooks) "#include <sys/stat.h>\n#include <sys/statvfs.h>\n#include <unistd.h>\n" (redirect (hook-calls)))))
+    (write-file (sh/path-join wd "wb_trap.h") (cat (plf/q-trap-hooks) (wa/header))))
+
+  ;; The whitebox object of the adapter in wd; nil on success.
+  (def- build-adapter ((root str) (wd str) (tgt str)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
+    (let ((obj (sh/path-join wd "wb_adapter.o")))
+      (if (sh/file-p obj) nil (support/first-bad (support/batch wd (list (wa/host-argv root tgt t nil obj)))))))
 
   ;; What the slim program needs beside the adapter's unit, unless the full program built it already; nil on success.
   (def build-slim-deps ((root str) (wd str) (tgt str)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
     (write-trap-header wd)
-    (or (if (sh/file-p (sh/path-join wd "hc.o")) nil (build-wb-deps root wd tgt)) (build-mains root wd tgt)))
+    (or (if (sh/file-p (sh/path-join wd "hc.o")) nil (build-wb-deps root wd tgt)) (build-mains root wd tgt) (build-adapter root wd tgt)))
 
   ;; Linker flags that satisfy the signature companion of every C function that wd/wb_hooks.o imports. Only Alien-S objects have them.
   (def hook-flags ((wd str)) -> (list str) !exec
@@ -108,24 +102,16 @@
 
   ;; Static functions and variables of that unit which the Alien programs use.
   (def- exposed () -> (list str)
-    '("ancestry_flush" "delete_edition_contents_except_depth" "list_edition_dirs_opt" "handle_drop_products" "run_flow"
-      "open_and_run" "classify_edition_internal" "record_data_quarantine" "check_disk_write_failed" "open_reg_in_ed" "pread_all"
-      "read_file_bounded" "run_io" "store_open_locked_name_dir" "name_dir_scope_close" "errno_status" "vec_copy_fd_exact"
-      "open_manifest_pref_fd" "walk_components_nofollow" "find_nearest_existing_dir" "vec_check_parent_outside_managed" "k_errnos"
-      "q_latch" "q_trapped" "wb_fault_and_close" "wb_w12s" "wb_w12z" "wb_w13c" "wb_w13h" "wb_w16e" "wb_w16k" "wb_w16r" "wb_w15d_destroy"))
+    '("q_latch" "q_trapped" "wb_fault_and_close" "wb_w12s" "wb_w12z" "wb_w13c" "wb_w13h" "wb_w16e" "wb_w16k" "wb_w16r" "wb_w15d_destroy"))
 
-  ;; Command that compiles the adapter found first in dirs, followed by fixture file src, with the compiler command cc to obj. used
-  ;; makes the compiler keep each static function whole with the C calling convention, even where it also inlines it. The adapter's
-  ;; system calls go to the hooks, and two words of the hooks are plain variables to the fixtures. main is wb_full or wb_slim, whose
-  ;; header declares the helpers of wb_kit.aln.
-  (def tu-argv ((wd str) (cc (list str)) (dirs (list str)) (main str) (src str) (obj str)) -> (list str)
+  ;; Command that compiles fixture file src with the compiler command cc to obj. used makes the compiler keep each static function
+  ;; whole with the C calling convention, even where it also inlines it. Two words of the hooks are plain variables to the fixtures.
+  ;; main is wb_full or wb_slim, whose header declares the helpers of wb_kit.aln.
+  (def tu-argv ((root str) (wd str) (cc (list str)) (main str) (src str) (obj str)) -> (list str)
     (append cc
-      (append (list "-D_GNU_SOURCE" "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" "-Dstatic=static __attribute__((used))"
-                    "-Dfail_stat=(*(int *)wb_hook(2))" "-Dnegative_size=(*(int *)wb_hook(10))")
-        (append (support/each (lambda ((d str)) -> str (cat "-I" d)) dirs)
-                (list "-include" (sh/path-join wd "wb_trap.h") "-include" "adm_store_posix.c"
-                      "-include" (sh/path-join wd "adm_store_leaf_s.h") "-include" (sh/path-join wd (cat main ".h"))
-                      "-c" src "-o" obj)))))
+            (list "-D_GNU_SOURCE" "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" "-Dstatic=static __attribute__((used))"
+                  "-Dfail_stat=(*(int *)wb_hook(2))" "-Dnegative_size=(*(int *)wb_hook(10))" (cat "-I" (sh/path-join root "ext/db_mobile/core")) (cat "-I" wd)
+                  "-include" (sh/path-join wd "wb_trap.h") "-include" (sh/path-join wd (cat main ".h")) "-c" src "-o" obj)))
 
   ;; Command that makes the exposed names of object obj global, in place, with the tool oc.
   (def expose-argv ((oc str) (obj str)) -> (list str)
@@ -135,12 +121,12 @@
   ;; -rdynamic lets the program find variables of the unit by name.
   (def- link-tail ((wd str) (main str) (flags (list str)) (exe str)) -> (list str)
     (append (support/each (lambda ((o str)) -> str (sh/path-join wd o))
-                          (list (cat main ".o") "wb_hooks.o" "wb_state.o" "hc.o" "cleaf.o" "capi.o" "cov.o" "cbridge.o" "sleaf.o" "pleaf_host.o" "core_s.o"))
+                          (list (cat main ".o") "wb_hooks.o" "wb_bridge.o" "wb_state.o" "hc.o" "cleaf.o" "capi.o" "cov.o" "cbridge.o" "sleaf.o" "pleaf_host.o" "core_s.o"))
             (append flags (list "-rdynamic" "-lpthread" "-lm" "-ldl" "-o" exe))))
 
-  ;; Command that links the slim program from adapter unit obj into exe.
-  (def slim-link ((wd str) (cc str) (flags (list str)) (obj str) (exe str)) -> (list str)
-    (append (list cc obj (sh/path-join wd "zcore.o")) (link-tail wd "wb_slim" flags exe)))
+  ;; Command that links the slim program from fixture unit obj and the adapter object adapter into exe.
+  (def slim-link ((wd str) (cc str) (flags (list str)) (obj str) (adapter str) (exe str)) -> (list str)
+    (append (list cc obj adapter (sh/path-join wd "zcore.o")) (link-tail wd "wb_slim" flags exe)))
 
   ;; Probe system Clang separately: trap instrumentation needs neither an ASan nor a UBSan runtime. The probe links an empty library.
   (def- trap-cc ((wd str) (flags (list str))) -> (? str) (!io !fs-ro !exec)
@@ -168,7 +154,7 @@
            (tree (sh/path-join wd (cat "tree" tag))))
       (vec (cat "posix_leaf_s whitebox " tag)
            (append (strict-cc b)
-                   (append (list "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" (cat "-I" core-dir) (unit-obj wd tag)
+                   (append (list "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" (cat "-I" core-dir) (unit-obj wd tag) (sh/path-join wd "wb_adapter.o")
                                  (sh/path-join core-dir "adm_core.c"))
                            (link-tail wd "wb_full" hooks exe)))
            (list exe tree)
@@ -188,10 +174,10 @@
   ;; Builds the unit of every build bs and makes its names global; nil on success.
   (def- build-units ((root str) (wd str) (bs (list Build))) -> (? str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((src (sh/path-join wd "pleaf_wb.c")) (_w (write-file src (fixture-source nil))) (_t (write-trap-header wd))
-           (dirs (list (sh/path-join root "ext/db_mobile/core") wd)) (oc (or (objs/find-objcopy) "objcopy")))
+           (oc (or (objs/find-objcopy) "objcopy")))
       (or (support/first-bad
             (support/batch wd (support/each (lambda ((b Build)) -> (list str)
-                                              (tu-argv wd (strict-cc b) dirs "wb_full" src (unit-obj wd (build-tag b)))) bs)))
+                                              (tu-argv root wd (strict-cc b) "wb_full" src (unit-obj wd (build-tag b)))) bs)))
           (support/first-bad (support/batch wd (support/each (lambda ((b Build)) -> (list str) (expose-argv oc (unit-obj wd (build-tag b)))) bs))))))
 
   ;; Check (4): cc always runs the plain build, each supported sanitizer runs independently. The plain Clang 23 build holds the 65 KiB C frame budget
@@ -213,124 +199,109 @@
              (err
                (or (build-wb-deps root wd tgt)
                  (build-mains root wd tgt)
+                 (build-adapter root wd tgt)
                  (build-units root wd bs))))
         (if err
           (cons (cat "whitebox compile: " err) nil)
           (let ((hooks (hook-flags wd)))
             (cons nil (append (support/each (lambda ((b Build)) -> (vec any) (wb-program root wd hooks b)) bs) (memcheck-programs wd))))))))
 
-  ;; Check (10): change fields addressed by the file, fault and handle leaves and pin the exact assertion that rejects
-  ;; each change. Padding holds offsets and aggregate sizes constant for the narrowed handle fields. The two cached slots,
-  ;; and their two lengths, change together: the adapter picks between them, so C already refuses a change to one alone.
+  ;; Check (10): change fields addressed by the file, fault and handle leaves and pin the rows of the ABI table of
+  ;; adm_posix_kit.aln that reject each change. Padding holds offsets and aggregate sizes constant for the narrowed
+  ;; handle fields.
   (def- layout-faults () -> (list (vec any))
-    (list (vec "slot used" "bool used;\n    int fd;" "uint8_t used;\n    int fd;" "AT(AdmCacheSlot, used, 0, bool *)")
-          (vec "slot fd" "bool used;\n    int fd;" "bool used;\n    unsigned fd;" "AT(AdmCacheSlot, fd, 4, int *)")
-          (vec "slot writable" "bool writable;\n    bool dirty;" "uint8_t writable;\n    bool dirty;" "AT(AdmCacheSlot, writable, 8, bool *)")
-          (vec "slot dirty" "    bool dirty;" "    uint8_t dirty;" "AT(AdmCacheSlot, dirty, 9, bool *)")
-          (vec "slot lru_tick" "uint64_t lru_tick;" "int64_t lru_tick;" "AT(AdmCacheSlot, lru_tick, 16, uint64_t *)")
-          (vec "slot name" "char name[64];\n} AdmCacheSlot;" "char name[63];\n} AdmCacheSlot;" "AT(AdmCacheSlot, name, 24, char (*)[64])")
-          (vec "poisoned" "    bool poisoned;" "    uint8_t poisoned;" "H_AT(poisoned, 417, bool *)")
-          (vec "dir_dirty" "    bool dir_dirty;" "    uint8_t dir_dirty;" "H_AT(dir_dirty, 418, bool *)")
-          (vec "ed_fd" "    int ed_fd;" "    unsigned ed_fd;" "H_AT(ed_fd, 428, int *)")
-          (vec "m0_fd" "    int m0_fd;" "    volatile int m0_fd;" "H_AT(m0_fd, 432, int *)")
-          (vec "m1_fd" "    int m1_fd;" "    volatile int m1_fd;" "H_AT(m1_fd, 436, int *)")
-          (vec "active_log_fd" "    int active_log_fd;" "    unsigned active_log_fd;" "H_AT(active_log_fd, 440, int *)")
-          (vec "cache" "AdmCacheSlot cache[ADM_HANDLE_CACHE_CAP];" "AdmCacheSlot cache[15]; AdmCacheSlot spare;" "H_AT(cache, 480, AdmCacheSlot (*)[16])")
-          (vec "lru_clock" "uint64_t lru_clock;" "int64_t lru_clock;" "H_AT(lru_clock, 1888, uint64_t *)")
-          (vec "fault countdown unsigned" "int fail_countdown;" "unsigned fail_countdown;" "AT(AdmFaultHooks, fail_countdown, 180, int *)")
-          (vec "fault countdown narrowed" "int fail_countdown;" "int16_t fail_countdown; int16_t extra_field;" "AT(AdmFaultHooks, fail_countdown, 180, int *)")
-          (vec "fault mode" "int override_boot_mode;" "unsigned override_boot_mode;" "AT(AdmFaultHooks, override_boot_mode, 16, int *)")
-          (vec "fault boot id" "char override_boot_id[ADM_MAX_BOOT_BYTES + 1];" "signed char override_boot_id[ADM_MAX_BOOT_BYTES + 1];" "AT(AdmFaultHooks, override_boot_id, 20, char (*)[129])")
-          (vec "fault op" "AdmFaultOp fail_op;" "int fail_op;" "AT(AdmFaultHooks, fail_op, 160, AdmFaultOp *)")
-          (vec "fault selector" "const char *fail_match_name;" "char *fail_match_name;" "AT(AdmFaultHooks, fail_match_name, 168, const char **)")
-          (vec "fault errno" "int fail_errno;" "unsigned fail_errno;" "AT(AdmFaultHooks, fail_errno, 176, int *)")
-          (vec "fault one-shot" "bool fail_once;" "uint8_t fail_once;" "AT(AdmFaultHooks, fail_once, 184, bool *)")
-          (vec "store boot flag" "bool boot_known;\n    char boot_id" "uint8_t boot_known;\n    char boot_id" "AT(AdmStore, boot_known, 2048, bool *)")
-          (vec "store boot id" "    char boot_id[ADM_MAX_BOOT_BYTES + 1];" "    signed char boot_id[ADM_MAX_BOOT_BYTES + 1];" "AT(AdmStore, boot_id, 2049, char (*)[129])")
-          (vec "store tail" "AdmFaultHooks faults;\n} AdmStore;" "AdmFaultHooks faults;\n    uint64_t tail;\n} AdmStore;" "sizeof(AdmStore) - offsetof(AdmStore, faults) == 240")
-          (vec "active_log_seq narrowed" "uint64_t active_log_seq;" "_Alignas(8) uint32_t active_log_seq; uint32_t extra_after_seq;" "H_AT(active_log_seq, 448, uint64_t *)")
-          (vec "cached lengths narrowed" "size_t cached_m0_len;\n    uint8_t *cached_m1;\n    size_t cached_m1_len;" "uint32_t cached_m0_len, extra_m0;\n    uint8_t *cached_m1;\n    uint32_t cached_m1_len, extra_m1;" "H_AT(cached_m0_len, 2560, size_t *) && H_AT(cached_m1_len, 2576, size_t *)")
-          (vec "cached slots" "uint8_t *cached_m0;\n    size_t cached_m0_len;\n    uint8_t *cached_m1;" "void *cached_m0;\n    size_t cached_m0_len;\n    void *cached_m1;" "H_AT(cached_m0, 2552, uint8_t **) && H_AT(cached_m1, 2568, uint8_t **)")
-          (vec "writable" "bool writable;\n    bool dur_degraded;" "uint8_t writable;\n    bool dur_degraded;" "H_AT(writable, 400, bool *)")
-          (vec "dur_degraded" "bool dur_degraded;" "uint8_t dur_degraded;" "H_AT(dur_degraded, 401, bool *)")
-          (vec "was_unstable" "bool was_unstable;" "uint8_t was_unstable;" "H_AT(was_unstable, 402, bool *)")
-          (vec "stable_valid" "bool stable_valid;" "uint8_t stable_valid;" "H_AT(stable_valid, 403, bool *)")
-          (vec "lock_held" "bool lock_held;" "uint8_t lock_held;" "H_AT(lock_held, 419, bool *)")
-          (vec "cached_eng_valid" "bool cached_eng_valid;" "uint8_t cached_eng_valid;" "H_AT(cached_eng_valid, 2586, bool *)")
-          (vec "root_fd" "int root_fd;" "int16_t root_fd; int16_t extra_after_root_fd;" "H_AT(root_fd, 420, int *)")
-          (vec "name_fd" "int name_fd;" "int16_t name_fd; int16_t extra_after_name_fd;" "H_AT(name_fd, 424, int *)")
-          (vec "early_flushed" "AdmEarlyFlushEntry *early_flushed;" "volatile AdmEarlyFlushEntry *early_flushed;" "H_AT(early_flushed, 1896, AdmEarlyFlushEntry **)")
-          (vec "logs" "AdmLogLedger logs[ADM_MAX_LOGS];" "AdmLogLedger logs[15]; AdmLogLedger spare_log;" "H_AT(logs, 1912, AdmLogLedger (*)[16])")
-          (vec "log active" "bool active;\n    uint64_t log_seq;" "uint8_t active;\n    uint64_t log_seq;" "AT(AdmLogLedger, active, 0, bool *)")
-          (vec "log sequence signed" "bool active;\n    uint64_t log_seq;" "bool active;\n    int64_t log_seq;" "AT(AdmLogLedger, log_seq, 8, uint64_t *)")
-          (vec "swapped pins" "    int m1_fd;\n    int active_log_fd;" "    int active_log_fd;\n    int m1_fd;" "offsetof(t, field) == (byte)")
-          (vec "swapped slot flags" "    bool writable;\n    bool dirty;" "    bool dirty;\n    bool writable;" "offsetof(t, field) == (byte)")))
+    (list (vec "slot used" "bool used;\n    int fd;" "uint8_t used;\n    int fd;" "C_USED")
+          (vec "slot fd" "bool used;\n    int fd;" "bool used;\n    unsigned fd;" "C_FD")
+          (vec "slot writable" "bool writable;\n    bool dirty;" "uint8_t writable;\n    bool dirty;" "C_WRITABLE")
+          (vec "slot dirty" "    bool dirty;" "    uint8_t dirty;" "C_DIRTY")
+          (vec "slot lru_tick" "uint64_t lru_tick;" "int64_t lru_tick;" "C_TICK")
+          (vec "slot name" "char name[64];\n} AdmCacheSlot;" "char name[63];\n} AdmCacheSlot;" "C_NAME")
+          (vec "poisoned" "    bool poisoned;" "    uint8_t poisoned;" "H_POISONED")
+          (vec "dir_dirty" "    bool dir_dirty;" "    uint8_t dir_dirty;" "H_DIR_DIRTY")
+          (vec "ed_fd" "    int ed_fd;" "    unsigned ed_fd;" "H_ED_FD")
+          (vec "m0_fd" "    int m0_fd;" "    volatile int m0_fd;" "H_M0_FD")
+          (vec "m1_fd" "    int m1_fd;" "    volatile int m1_fd;" "H_M1_FD")
+          (vec "active_log_fd" "    int active_log_fd;" "    unsigned active_log_fd;" "H_LOG_FD")
+          (vec "cache" "AdmCacheSlot cache[ADM_HANDLE_CACHE_CAP];" "AdmCacheSlot cache[15]; AdmCacheSlot spare;" "H_CACHE")
+          (vec "lru_clock" "uint64_t lru_clock;" "int64_t lru_clock;" "H_CLOCK")
+          (vec "fault countdown widened" "int fail_countdown;" "int64_t fail_countdown;"
+               "S_SIZE F_SIZE F_COUNTDOWN F_ONCE F_STEP_HOOK F_STEP_CTX F_FILE_FLUSHES F_DIR_FLUSHES F_PROBES F_BACKUPS")
+          (vec "fault countdown narrowed" "int fail_countdown;" "int16_t fail_countdown; int16_t extra_field;" "F_COUNTDOWN")
+          (vec "fault countdown unsigned" "int fail_countdown;" "unsigned fail_countdown;" "F_COUNTDOWN")
+          (vec "fault mode" "int override_boot_mode;" "unsigned override_boot_mode;" "F_BOOT_MODE")
+          (vec "fault boot id" "char override_boot_id[ADM_MAX_BOOT_BYTES + 1];" "signed char override_boot_id[ADM_MAX_BOOT_BYTES + 1];" "F_BOOT_ID")
+          (vec "fault op" "AdmFaultOp fail_op;" "int fail_op;" "F_OP")
+          (vec "fault selector" "const char *fail_match_name;" "char *fail_match_name;" "F_MATCH")
+          (vec "fault errno" "int fail_errno;" "unsigned fail_errno;" "F_ERRNO")
+          (vec "fault one-shot" "bool fail_once;" "uint8_t fail_once;" "F_ONCE")
+          (vec "store boot flag" "bool boot_known;\n    char boot_id" "uint8_t boot_known;\n    char boot_id" "S_BOOT_KNOWN")
+          (vec "store boot id" "    char boot_id[ADM_MAX_BOOT_BYTES + 1];" "    signed char boot_id[ADM_MAX_BOOT_BYTES + 1];" "S_BOOT_ID")
+          (vec "store tail" "AdmFaultHooks faults;\n} AdmStore;" "AdmFaultHooks faults;\n    uint64_t tail;\n} AdmStore;" "S_SIZE")
+          (vec "active_log_seq narrowed" "uint64_t active_log_seq;" "_Alignas(8) uint32_t active_log_seq; uint32_t extra_after_seq;" "H_LOG_SEQ")
+          (vec "cached lengths narrowed" "size_t cached_m0_len;\n    uint8_t *cached_m1;\n    size_t cached_m1_len;" "uint32_t cached_m0_len, extra_m0;\n    uint8_t *cached_m1;\n    uint32_t cached_m1_len, extra_m1;" "H_CACHED_M0_LEN H_CACHED_M1_LEN")
+          (vec "cached slots" "uint8_t *cached_m0;\n    size_t cached_m0_len;\n    uint8_t *cached_m1;" "void *cached_m0;\n    size_t cached_m0_len;\n    void *cached_m1;" "H_CACHED_M0 H_CACHED_M1")
+          (vec "writable" "bool writable;\n    bool dur_degraded;" "uint8_t writable;\n    bool dur_degraded;" "H_WRITABLE")
+          (vec "dur_degraded" "bool dur_degraded;" "uint8_t dur_degraded;" "H_DEGRADED")
+          (vec "was_unstable" "bool was_unstable;" "uint8_t was_unstable;" "H_WAS_UNSTABLE")
+          (vec "stable_valid" "bool stable_valid;" "uint8_t stable_valid;" "H_STABLE")
+          (vec "lock_held" "bool lock_held;" "uint8_t lock_held;" "H_LOCK_HELD")
+          (vec "cached_eng_valid" "bool cached_eng_valid;" "uint8_t cached_eng_valid;" "H_ENG_VALID")
+          (vec "root_fd" "int root_fd;" "int16_t root_fd; int16_t extra_after_root_fd;" "H_ROOT_FD")
+          (vec "name_fd" "int name_fd;" "int16_t name_fd; int16_t extra_after_name_fd;" "H_NAME_FD")
+          (vec "early_flushed" "AdmEarlyFlushEntry *early_flushed;" "volatile AdmEarlyFlushEntry *early_flushed;" "H_EARLY")
+          (vec "logs" "AdmLogLedger logs[ADM_MAX_LOGS];" "AdmLogLedger logs[15]; AdmLogLedger spare_log;" "H_LOGS")
+          (vec "log active" "bool active;\n    uint64_t log_seq;" "uint8_t active;\n    uint64_t log_seq;" "G_ACTIVE")
+          (vec "log sequence signed" "bool active;\n    uint64_t log_seq;" "bool active;\n    int64_t log_seq;" "G_SEQ")
+          (vec "swapped pins" "    int m1_fd;\n    int active_log_fd;" "    int active_log_fd;\n    int m1_fd;" "H_M1_FD H_LOG_FD")
+          (vec "swapped slot flags" "    bool writable;\n    bool dirty;" "    bool dirty;\n    bool writable;" "C_WRITABLE C_DIRTY")))
 
-  ;; Write adapter source src and adm_store.h text hdr to wd/<name>/; returns the command that compiles them. Only errors
-  ;; count, and a changed field may reach a pointer parameter of its old type.
-  (def- layout-argv ((root str) (wd str) (cc str) (name str) (hdr str) (src str)) -> (list str) (!io !fs !exec)
-    (let* ((dir (sh/path-join wd name)) (_m (sh/mkdir-p dir)) (c (sh/path-join dir "adm_store_posix.c"))
-           (_h (write-file (sh/path-join dir "adm_store.h") hdr)) (_c (write-file c src)))
-      (list cc "-std=c11" "-fsyntax-only" "-w" "-Wno-incompatible-pointer-types" (cat "-I" dir)
-            (cat "-I" (sh/path-join root "ext/db_mobile/core")) (cat "-I" wd) c)))
+  ;; Write adm_store.h text hdr to wd/<name>/; returns the command that prints the headers with that one in front of ours.
+  (def- layout-argv ((root str) (wd str) (cc str) (tgt str) (name str) (hdr str)) -> (list str) (!io !fs !exec)
+    (let* ((dir (sh/path-join wd name)) (_m (sh/mkdir-p dir)) (_h (write-file (sh/path-join dir "adm_store.h") hdr)))
+      (px/headers-argv root tgt (list cc) (list dir))))
 
   ;; src with its only occurrence of old replaced by new, or "" when there is not exactly one.
   (def- replace-only ((src str) (old str) (new str)) -> str
     (let ((i (s/index-of src old)))
       (if (or (fx< i 0) (not (fx= i (s/last-index-of src old)))) "" (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src))))))
 
-  ;; The two commands of each fault from the i-th on: with its own assertion, and with that term replaced by 1.
-  (def- layout-cmds ((root str) (wd str) (cc str) (hdr str) (src str) (xs (list (vec any))) (i i64)) -> (list (list str))
-        (!io !fs !exec)
-    (if (null xs)
-      nil
-      (let* ((m (car xs)) (h (replace-only hdr (at m 1) (at m 2))) (dir (cat "layout" (str i))))
-        (cons (layout-argv root wd cc (cat dir "a") h src)
-              (cons (layout-argv root wd cc (cat dir "b") h (replace-only src (at m 3) "1"))
-                    (layout-cmds root wd cc hdr src (cdr xs) (fx+ i 1)))))))
+  ;; The command of each fault from the i-th on.
+  (def- layout-cmds ((root str) (wd str) (cc str) (tgt str) (hdr str) (xs (list (vec any))) (i i64)) -> (list (list str)) (!io !fs !exec)
+    (if (null xs) nil
+      (let ((m (car xs)))
+        (cons (layout-argv root wd cc tgt (cat "layout" (str i)) (replace-only hdr (at m 1) (at m 2)))
+              (layout-cmds root wd cc tgt hdr (cdr xs) (fx+ i 1))))))
 
-  ;; Number of faults that compile, or that still do not compile without their own term: then the term is not needed. rs
-  ;; holds the results of layout-cmds, and report asks for a line on each survivor. Only the compiler's own diagnostic
-  ;; exit 1 refuses a fault, because a compiler that times out (124) or is killed (137) may already have printed it.
-  (def- layout-survivors ((hdr str) (src str) (xs (list (vec any))) (rs (list any)) (bad i64) (report bool)) -> i64 !io
-    (if (null xs)
-      bad
-      (let* ((m (car xs)) (h (replace-only hdr (at m 1) (at m 2))) (weak (replace-only src (at m 3) "1"))
-             (r (car rs)) (q (cadr rs))
-             (ok (and (not (equal h "")) (not (equal weak "")) (fx= (car r) 1)
-                      (s/contains (nth 2 r) "static assertion failed") (fx= (car q) 0))))
-        (if (or ok (not report)) nil (print-err (cat "[FAIL] posix_leaf_s layout " (at m 0) ": with its assertion rc=" (str (car r))
-                                                     ", without rc=" (str (car q)) " " (nth 2 q))))
-        (layout-survivors hdr src (cdr xs) (cdr (cdr rs)) (if ok bad (fx+ bad 1)) report))))
+  ;; The rows that the table's comparison with result r of a command names, in table order, or "" when the headers were not read to
+  ;; their end: a compiler that times out or is killed may have printed most of them.
+  (def- refused-rows ((tgt str) (r any)) -> str
+    (if (not (fx= (car r) 0)) "" (string-join (support/each (lambda ((d str)) -> str (car (s/split-ws d))) (px/abi-drift tgt (cadr r))) " ")))
 
-  ;; Regression for the exact status above, through layout-survivors itself: a synthetic fault whose weakened build passes
-  ;; must survive at 124 and 137 even though the diagnostic is present. Exit 1 is the control, so a broken probe fails too.
-  (def- check-layout-status () -> i64 !io
-    (let* ((xs (list (vec "status probe" "a field" "a changed field" "a term")))
-           (good (layout-survivors "a field\n" "a term\n" xs
-                                   (list (list 1 "" "error: static assertion failed") (list 0 "" "")) 0 nil))
-           (timeout (layout-survivors "a field\n" "a term\n" xs
-                                      (list (list 124 "" "error: static assertion failed") (list 0 "" "")) 0 nil))
-           (killed (layout-survivors "a field\n" "a term\n" xs
-                                     (list (list 137 "" "error: static assertion failed") (list 0 "" "")) 0 nil)))
-      (if (and (fx= good 0) (fx= timeout 1) (fx= killed 1))
-        (progn (print "[PASS] posix_leaf_s layout status: exit 1 refuses, 124 and 137 survive despite the diagnostic") 0)
-        (progn (print-err "[FAIL] posix_leaf_s layout status: only exit 1 may refuse a fault") 1))))
+  ;; Number of faults that no row refuses, or that other rows than their own refuse.
+  (def- layout-survivors ((tgt str) (hdr str) (xs (list (vec any))) (rs (list any)) (bad i64) (report bool)) -> i64 !io
+    (if (null xs) bad
+      (let* ((m (car xs)) (rows (refused-rows tgt (car rs))) (ok (and (not (equal (replace-only hdr (at m 1) (at m 2)) "")) (equal rows (at m 3)))))
+        (if (or ok (not report)) nil
+          (print-err (cat "[FAIL] posix_leaf_s layout " (at m 0) ": rc=" (str (car (car rs))) " refused by \"" rows "\", want \"" (at m 3) "\" " (nth 2 (car rs)))))
+        (layout-survivors tgt hdr (cdr xs) (cdr rs) (if ok bad (fx+ bad 1)) report))))
 
-  ;; The unchanged adapter must compile before a refused fault counts.
-  (def check-layout ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((core (sh/path-join root "ext/db_mobile/core")) (hdr (read-file (sh/path-join core "adm_store.h")))
-           (src (read-file (sh/path-join core "adm_store_posix.c"))) (base (sh/exec-cmd (layout-argv root wd cc "layout" hdr src) ""))
-           (n (len (layout-faults))))
+  ;; Regression for the status above: headers with a changed field count only when the compiler finished.
+  (def- check-layout-status ((tgt str) (hdr str) (out str)) -> i64 !io
+    (let* ((xs (list (vec "status probe" "    int ed_fd;" "    unsigned ed_fd;" "H_ED_FD"))) (changed (replace-only out "    int ed_fd;" "    unsigned ed_fd;"))
+           (run (lambda ((rc i64)) -> i64 (layout-survivors tgt hdr xs (list (list rc changed "")) 0 nil))))
+      (if (and (fx= (run 0) 0) (fx= (run 1) 1) (fx= (run 124) 1) (fx= (run 137) 1))
+        (progn (print "[PASS] posix_leaf_s layout status: exit 0 compares, and 1, 124 and 137 survive with the same text") 0)
+        (progn (print-err "[FAIL] posix_leaf_s layout status: only exit 0 may refuse a fault") 1))))
+
+  ;; The table must agree with the unchanged headers before a refused fault counts.
+  (def check-layout ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((hdr (read-file (sh/path-join root "ext/db_mobile/core/adm_store.h"))) (base (sh/exec-cmd (layout-argv root wd cc tgt "layout" hdr) ""))
+           (n (len (layout-faults))) (drift (if (fx= (at base 0) 0) (px/abi-drift tgt (at base 1)) (list (at base 2)))))
       (cond
-        ((not (fx= (check-layout-status) 0)) 1)
-        ((not (fx= (at base 0) 0)) (print-err (cat "[FAIL] posix_leaf_s layout baseline: " (at base 2))) 1)
-        ((not (fx= (layout-survivors hdr src (layout-faults) (support/batch wd (layout-cmds root wd cc hdr src (layout-faults) 0)) 0 t) 0)) 1)
-        (t (print (cat "[PASS] posix_leaf_s layout: " (str n) " changed fields refused, each by its own assertion")) 0))))
-
-  ;; The adapter without getdents64: its directory walk falls back to readdir. Whatever else changes, that line must be there once.
-  (def- portable-source ((src str)) -> str
-    (replace-only src "#if defined(__linux__) && defined(SYS_getdents64)" "#if 0"))
+        ((not (null drift)) (print-err (cat "[FAIL] posix_leaf_s layout baseline: " (string-join drift "; "))) 1)
+        ((not (fx= (check-layout-status tgt hdr (at base 1)) 0)) 1)
+        ((not (fx= (layout-survivors tgt hdr (layout-faults) (support/batch wd (layout-cmds root wd cc tgt hdr (layout-faults) 0)) 0 t) 0)) 1)
+        (t (print (cat "[PASS] posix_leaf_s layout: " (str n) " changed fields refused, each by its own rows of the ABI table")) 0))))
 
   ;; Names that object obj must not import, or nil: the native build must list directories by system call, and the portable one with
   ;; readdir and without posix_fadvise.
@@ -340,44 +311,32 @@
         nil
         (cat obj " imports the wrong directory calls:\n" names))))
 
-  ;; One build of the delete program: label, file name, compiler, adapter source, more compile flags, and program arguments.
-  (struct Delete (label str) (name str) (cc str) (src str) (flags (list str)) (args (list str)))
+  ;; One build of the delete program: label, file name, options of the adapter, and program arguments.
+  (struct Delete (label str) (name str) (opts (list str)) (args (list str)))
 
-  ;; Real native and simulated portable builds without sanitizer stack inflation. Link only the delete dependencies. The result is
+  ;; Command that builds the adapter of delete program b to obj.
+  (def- delete-argv ((root str) (tgt str) (b Delete) (obj str)) -> (list str) (!fs !fs-ro) (wa/host-argv root tgt nil (delete-opts b) obj))
+
+  ;; The build that lists with getdents64, and the one for hosts without it. Link only the delete dependencies. The result is
   ;; (error-or-nil . programs).
   (def delete-programs ((root str) (wd str) (cc str) (tgt str)) -> (pair (? str) (list (vec any))) (!io !fs !fs-ro !exec !actors !try)
     (if (null (objs/find-objcopy))
       (progn (print "[SKIP] posix_leaf_s guarded delete: objcopy or llvm-objcopy not found") (cons nil nil))
-      (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
-             (native (sh/path-join core-dir "adm_store_posix.c"))
-             (portable (sh/path-join wd "adm_store_portable.c"))
-             (_w (write-file portable (portable-source (read-file native))))
-             (hook (sh/path-join wd "wb_readdir.h"))
-             (_h (write-file hook (cat "#include <dirent.h>\n" (redirect (list (vec "struct dirent *" "readdir" "DIR *d"))))))
-             (oc (or (objs/find-objcopy) "objcopy"))
-             (cc23 (sh/sys-which "clang-23"))
-             (_s (if cc23 nil (print "[SKIP] posix_leaf_s 24 KiB plain: clang-23 not found")))
-             (obj (lambda ((b Delete)) -> str (sh/path-join wd (cat (delete-name b) ".o"))))
-             (bs (append (list (make-delete "Linux getdents64" "delete_native" cc native nil nil)
-                               (make-delete "portable no-fadvise + readdir EIO" "delete_portable" cc portable
-                                    (list "-D_GNU_SOURCE" "-include" hook "-DADM_NO_POSIX_FADVISE") (list "portable")))
-                         (if cc23 (list (make-delete "Clang 23 plain" "delete_23" cc23 native nil nil)) nil)))
-             (compile (lambda ((b Delete)) -> (list str)
-                        (append (list (delete-cc b) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DADM_NO_NATIVE_ENGINE" "-pthread" "-ffunction-sections"
-                                      "-fno-jump-tables" "-Dstatic=static __attribute__((used))" (cat "-I" core-dir) (cat "-I" wd))
-                                (append (delete-flags b) (list "-c" (delete-src b) "-o" (obj b))))))
+      (let* ((obj (lambda ((b Delete)) -> str (sh/path-join wd (cat (delete-name b) ".o"))))
+             (bs (list (make-delete "Linux getdents64" "delete_native" nil nil)
+                       (make-delete "portable no-fadvise + readdir EIO" "delete_portable" (list "readdir" "no-fadvise" "call:readdir=wb_readdir") (list "portable"))))
              (program (lambda ((hooks (list str)) (b Delete)) -> (vec any)
                         (vec (delete-label b)
-                             (append (list (delete-cc b) "-pthread" "-Wl,--gc-sections" (obj b) (sh/path-join wd "wb_delete.o")
-                                           (sh/path-join wd "wb_hooks.o") (sh/path-join wd "wb_state.o") (sh/path-join wd "pleaf_host.o"))
+                             (append (list cc "-pthread" (obj b) (sh/path-join wd "wb_delete.o") (sh/path-join wd "wb_hooks.o") (sh/path-join wd "wb_state.o")
+                                           (sh/path-join wd "pleaf_host.o") (sh/path-join wd "hc.o"))
                                      (append (support/oracle-objs wd "host")
-                                             (append hooks (list "-ldl" "-o" (sh/path-join wd (delete-name b))))))
+                                             (append hooks (list "-lm" "-ldl" "-o" (sh/path-join wd (delete-name b))))))
                              (append (list (sh/path-join wd (delete-name b)) (sh/path-join wd (cat (delete-name b) "_tree"))) (delete-args b))
                              "[PASS] posix_leaf_s guarded 24 KiB pthread delete")))
              (err
-               (or (build-mains root wd tgt)
-                 (support/first-bad (support/batch wd (support/each compile bs)))
-                 (support/first-bad (support/batch wd (support/each (lambda ((b Delete)) -> (list str) (expose-argv oc (obj b))) bs))))))
+               (or (if (sh/file-p (sh/path-join wd "hc.o")) nil (build-wb-deps root wd tgt))
+                 (build-mains root wd tgt)
+                 (support/first-bad (support/batch wd (list (delete-argv root tgt (car bs) (obj (car bs))) (delete-argv root tgt (cadr bs) (obj (cadr bs)))))))))
         (cond (err (cons (cat "delete compile: " err) nil))
               ((wrong-imports (obj (car bs)) nil) (cons (wrong-imports (obj (car bs)) nil) nil))
               ((wrong-imports (obj (cadr bs)) t) (cons (wrong-imports (obj (cadr bs)) t) nil))

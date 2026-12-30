@@ -25,7 +25,7 @@
 
 ## 1. Goals, Non-Goals, and Compatibility Contract
 
-- **Motivation & baselines:** R2 Wave 1 cut `rows_100k_evicted` `open_anon_kib` by `23.9x` (`22,108 -> 924 KiB`, [`results_r2_mmap.json`](../../../bench/db_mobile/results_r2_mmap.json) ), leaving two bottlenecks: (1) eager whole-file CRC + `MADV_RANDOM` single-page faults ([`adm_store_posix.c`](../../../ext/db_mobile/core/adm_store_posix.c)) + `O(nrows)` scans (`81.834 ms` evicted vs SQLite `1.827-2.620 ms` ), and (2) heap-materialized
+- **Motivation & baselines:** R2 Wave 1 cut `rows_100k_evicted` `open_anon_kib` by `23.9x` (`22,108 -> 924 KiB`, [`results_r2_mmap.json`](../../../bench/db_mobile/results_r2_mmap.json) ), leaving two bottlenecks: (1) eager whole-file CRC + `MADV_RANDOM` single-page faults ([`adm_store_posix_s.als`](../../../ext/db_mobile/core/adm_store_posix_s.als)) + `O(nrows)` scans (`81.834 ms` evicted vs SQLite `1.827-2.620 ms` ), and (2) heap-materialized
   `ADMH v1` snapshots (`15.82 MiB` 10k x 384-dim takes `43.2 MiB` `VmHWM` in [`results_w7_vector.json`](../../../bench/db_mobile/results_w7_vector.json) / [`bench_w7_vector.aln`](../../../bench/db_mobile/bench_w7_vector.aln) ).
 - **Performance & parity hypotheses:**
   - `VectorSegView` (10k x 384-dim `15.82 MiB`): retained heap metadata `~42.5 KiB`, `RssAnon < 4 MiB`, warm reopen `< 3 ms` under `ADM_VEC_IMPORT_INPLACE_IMMUTABLE`, exact `vc/vec-scalar-dist` `f64` parity on shared PKs & `exact = true`, `recall_at_10 >= 0.9900`, ANN p50/p99 `<= 0.14 / 0.22 ms` (optional Wave P2-1b `lanes-certified == true`).
@@ -64,7 +64,7 @@
   `vv.owner-id == vcache.owner-id`, entry presence, AND O(1) identity-only `(equal entry-raw vv.raw)` ([`docs/api-reference.md`](../../api-reference.md)) catching forked-cache reuse. Pure `vcache` threaded across all row readers (eliminating lossy `en/tablesnap-rows`, preserving `ffi-handle-get` fast path on warm hits); field-preserving `R2ExtState` helpers + `verified-blocks` root eviction before `may_unmap`.
 - **Unified status contract & degraded read-only quarantine:** Freezes `STATUS-CORRUPT = 914 -> ADM_ERR_CORRUPT (-6)` (`ADM-ABI-ERR-CORRUPT = -14`), `913 -> ADM_ERR_BUSY (-20)`, `110 -> ADM_ERR_QUOTA_FULL (-10)`, `1 -> ADM_ERR_CAPACITY_EXCEEDED (-11)` across C, Web, Swift, and Kotlin. Runtime corruption in `PHASE-READY` latches `corrupt-segs`, rejecting all subsequent writes, checkpoints, and reads touching quarantined segments (`914`).
 - **Staged lazy open, exact lazy P5 bisect & `madvise` :** `row-seg-open-view-ext-lazy` verifies `[0, 24)` then `[24, rows_off)` (`~68 KiB` I/O on 100k-row table). `bsearch-exact-lazy` (`[lo, hi]`) and `bsearch-lower-lazy` (`[lo, hi)`) track tightest visited pivots `(lo-pk, hi-pk)` and verify immediate neighbors (`<= Nat.log2 nrows + 1` pivots + `<= 2` neighbor reads); checkpoints run mandatory `vv-verify-all-blocks`. Sealed
-  ingress/egress forbids inner `ADMS v2`; `adm_store_posix.c` switches eager `ADMS v1` /`v2` to `MADV_NORMAL` and isolates lazy `madvise` hints strictly to `ADM_OPEN_VERIFY_LAZY_BLOCK`.
+  ingress/egress forbids inner `ADMS v2`; `adm_store_posix_s.als` switches eager `ADMS v1` /`v2` to `MADV_NORMAL` and isolates lazy `madvise` hints strictly to `ADM_OPEN_VERIFY_LAZY_BLOCK`.
 
 ## 4. Formal Verification Plan (Lean 4)
 

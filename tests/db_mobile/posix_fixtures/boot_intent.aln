@@ -72,7 +72,7 @@
     (append (s-int-fixed) (reverse (s-int-loop (fixture/s-boots) 0 4711 nil))))
 
   ;; The same cases as C tables for the adapter whitebox, which still calls static functions inside
-  ;; adm_store_posix.c and so can't run in the pure driver yet. One generator feeds both, so they can't drift.
+  ;; adm_store_posix_s.als and so can't run in the pure driver yet. One generator feeds both, so they can't drift.
   (def s-tables () -> str
     (cat "typedef struct SBoot { const char *s; int64_t n, want; } SBoot;\n"
          (fixture/w-join (cons "static const SBoot k_sboot[] = {\n" (append (s-boot-c (s-boot-cases) nil) (list "};\n")))

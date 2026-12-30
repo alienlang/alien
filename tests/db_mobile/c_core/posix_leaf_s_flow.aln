@@ -1,5 +1,5 @@
 ;;; Edition protocol suite: the adm_store_leaf_s.aln walker, prepare plan and S7 admission against
-;;; independent models, then every fault position of the real adm_store_posix.c protocols against
+;;; independent models, then every fault position of the real adm_store_posix_s.als protocols against
 ;;; the traces of the retired C sequences. posix_leaf_s_suite.aln compiles the adapter with fsync,
 ;;; fdatasync, pwrite, unlinkat, mkdirat, lseek and getrandom renamed to the flow_* exports below,
 ;;; links both, runs the result, and requires it to reject every listed mutant. The flag --record

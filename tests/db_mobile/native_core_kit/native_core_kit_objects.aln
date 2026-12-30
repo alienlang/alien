@@ -26,7 +26,8 @@
              (engine (objects k (step-names (build-engine b)))) (unread (append (cdr core) (cdr engine)))
              ;; Without all objects, the other checks would only repeat the fault.
              (bad (if (null unread)
-                    (fx+ (check-objects e (nb/kit-target k) what (car core) (car engine)) (check-renamed e k what (append (car core) (car engine))))
+                    (fx+ (check-objects e (nb/kit-target k) what (car core) (car engine))
+                         (fx+ (check-renamed e k what (append (car core) (car engine))) (check-adapter e k what (car engine))))
                     (clean unread (cat what ": readable")))))
         (fx+ bad (check-builds e (cdr bs))))))
 
@@ -43,29 +44,58 @@
                                   (list (cat nm ": defined by nothing, expected adm_codec_s")))
                            (cat what ": a codec without " nm " is refused"))))))
 
+  ;; The names that the storage adapter object of target tgt must define itself: every function of adm_store.h, and the Apple hooks.
+  (def- adapter-names ((e Env) (tgt str)) -> (list str)
+    (append (private-hooks) (names-in e tgt (env-store-h e))))
+  ;; What the storage adapter object among objs lacks of want, or that there is no such object.
+  (def- adapter-gaps ((objs (list nb/Obj)) (want (list str))) -> (list str)
+    (cond ((null objs) (list "no adm_store_posix_s object"))
+          ((equal (nb/obj-name (car objs)) "adm_store_posix_s") (missing want (nb/functions (list (car objs))) nil))
+          (t (adapter-gaps (cdr objs) want))))
+  ;; The real object of each target must define them, and one with another name for one of them must be refused.
+  (def- check-adapter ((e Env) (k nb/Kit) (what str) (objs (list nb/Obj))) -> i64 (!io !fs-ro !try)
+    (let* ((tgt (nb/kit-target k)) (want (adapter-names e tgt)) (nm "adm_store_classify_edition")
+           (bytes (or (sh/read-file-or (nb/object-path k "adm_store_posix_s") "") "")))
+      (fx+ (fx+ (clean (adapter-gaps objs want) (cat what ": the storage adapter object defines all " (str (len want)) " functions of adm_store.h and its hooks"))
+                (check-exact-hooks what objs))
+           (match (nb/read-object "adm_store_posix_s" tgt (s/replace-all bytes nm "adm_store_classify_editioX"))
+             ((r/Err x) (verdict nil x))
+             ((r/Ok o) (verdict (equal (adapter-gaps (list o) want) (list nm)) (cat what ": a storage adapter without " nm " is refused")))))))
+
+  ;; The storage adapter object defines the four private Apple hooks and no other, and a fifth one is refused.
+  (def- check-exact-hooks ((what str) (objs (list nb/Obj))) -> i64 !io
+    (let ((fns (adapter-functions objs)))
+      (verdict (and (null (extra-hooks fns)) (equal (extra-hooks (cons "adm_apple_extra" fns)) (list "adm_apple_extra")))
+               (cat what ": the storage adapter object has no Apple hook beside the four"
+                    (if (null (extra-hooks fns)) "" (cat ", but also " (string-join (extra-hooks fns) ", ")))))))
+  (def- adapter-functions ((objs (list nb/Obj))) -> (list str)
+    (cond ((null objs) nil)
+          ((equal (nb/obj-name (car objs)) "adm_store_posix_s") (map-keys (nb/functions (list (car objs)))))
+          (t (adapter-functions (cdr objs)))))
+  (def- extra-hooks ((fns (list str))) -> (list str) (others (hook-names fns nil) (private-hooks)))
+  (def- others ((xs (list str)) (known (list str))) -> (list str)
+    (cond ((null xs) nil) ((null (member (car xs) known)) (cons (car xs) (others (cdr xs) known))) (t (others (cdr xs) known))))
+
   ;; Verdict on the gaps that apple-gaps found, with what a check of C text can say about the constructor.
   (def- check-gaps ((gaps (list str)) (what str)) -> i64 !io
-    (clean gaps (cat what (if (null gaps) "; a constructor with the call was found; that it runs is not verified here" ""))))
+    (clean gaps (cat what (if (null gaps) "; the call of adm_codec_s_cpu was found; that it runs is not verified here" ""))))
 
   ;; Checks the objects cos of the core, which may be missing, and eos of the engine, whose first one is the engine itself.
   (def- check-objects ((e Env) (tgt str) (what str) (cos (list nb/Obj)) (eos (list nb/Obj))) -> i64 !io
     (let* ((apple (nb/apple-p tgt)) (objs (append cos eos)) (hooks (private-hooks)) (gaps (if apple (nb/apple-gaps tgt hooks objs (env-c-texts e) (env-shared e)) nil))
-           (c-core (env-c-core e))
-           ;; What C provides: the adapter and the hooks, which are in adm_store_posix.c unless an object has them.
-           (c (nb/by-contract "the C sources" tgt (append (missing hooks (nb/functions objs) nil) (names-in e tgt (env-store-h e)))))
-           (all (append objs (list c))) (names (len (map-keys (nb/defined all)))))
+           (c-core (env-c-core e)) (names (len (map-keys (nb/defined objs)))))
       (if (not (or (null c-core) (null gaps)))
         (print (cat "[INFO] " what ": only adm_core.c has these, so it can't go yet: " (string-join gaps ", ")))
         nil)
-      (fx+ (clean (nb/duplicates all) (cat what ": " (str names) " names, no two definitions clash"))
+      (fx+ (clean (nb/duplicates objs) (cat what ": " (str names) " names, no two definitions clash"))
         (fx+ (cond ((not apple) 0)
                    ((null c-core) (check-gaps gaps (cat what ": the Apple hooks have a home without adm_core.c")))
                    (t (check-gaps (nb/apple-gaps tgt hooks objs (cons c-core (env-c-texts e)) (env-shared e)) (cat what ": the Apple hooks have a home"))))
-         (fx+ (clean (nb/provider-errors (names-in e tgt (env-types-h e)) (not (null cos)) all) (cat what ": the functions of adm_types.h have their one provider"))
+         (fx+ (clean (nb/provider-errors (names-in e tgt (env-types-h e)) (not (null cos)) objs) (cat what ": the functions of adm_types.h have their one provider"))
           (if (null cos)
             (verdict (has (nb/functions eos) "alien_lib_init") (cat what ": the engine has its runtime"))
-            (fx+ (clean (nb/unresolved all) (cat what ": no other name of this project is missing" (if (null gaps) "" " apart from those of adm_core.c")))
-              (fx+ (clean (nb/contract-errors (nb/host-contract (names-in e tgt (env-core-h e)) (names-in e tgt (env-types-h e)) (car eos) (cons c (cdr eos))) (car cos))
+            (fx+ (clean (nb/unresolved objs) (cat what ": no other name of this project is missing" (if (null gaps) "" " apart from those of adm_core.c")))
+              (fx+ (clean (nb/contract-errors (nb/host-contract (names-in e tgt (env-core-h e)) (names-in e tgt (env-types-h e)) (car eos) (cdr eos)) (car cos))
                           (cat what ": the core defines exactly its " (str (len (nb/obj-defs (car cos)))) " functions"))
                    (clean (hidden-errors tgt cos nil) (cat what ": visibility of the core"))))))))))
 

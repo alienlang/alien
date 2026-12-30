@@ -286,6 +286,7 @@
          (bridge-obj (cat db-dir "/adm_core_bridge_s.o"))
          (sleaf-obj (cat db-dir "/adm_store_leaf_s.o"))
          (pleaf-obj (cat db-dir "/adm_store_posix_leaf_s.o"))
+         (adapter-obj (cat db-dir "/adm_store_posix_s.o"))
          (cs-obj (cat db-dir "/adm_core_s.o"))
          (wops-obj (cat db-dir "/studio_db_v10_ops_s.o"))
          (worker-obj (cat db-dir "/studio_db_v10_worker.o"))
@@ -331,7 +332,6 @@
                     (c0p (if (= c0c 0)
                            (run "Compile db_mobile Typed Alien-S adm_store_posix_leaf_s.o"
                              (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
-                                   "--emit-header" (cat db-dir "/adm_store_posix_leaf_s.h")
                                    "--file" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "--out-obj" pleaf-obj))
                            1))
                     (c0s (if (= c0p 0)
@@ -339,7 +339,10 @@
                              (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
                                    "--file" "ext/db_mobile/core/adm_core_s.aln" "--out-obj" cs-obj))
                            1))
-                    (c0w (if (= c0s 0)
+                    (c0a (if (= c0s 0)
+                           (run "Compile db_mobile Typed Alien-S adm_store_posix_s.o" (list "build/alien-run" "--lib-dir" "lib" "ext/db_mobile/core/build_adm_posix.aln" tgt adapter-obj))
+                           1))
+                    (c0w (if (= c0a 0)
                            (run "Compile Typed Alien-S studio_db_v10_ops_s.o (--hidden)"
                              (list "build/alien" "--alien-s" "--hidden" "--allow-static-mut" "--verify-ir" "--target" tgt "-O2"
                                    "--file" "examples/alienpic/studio/studio_db_v10_ops_s.aln" "--out-obj" wops-obj))
@@ -359,9 +362,9 @@
                           (run "Link AlienPic Studio v10 db_mobile Native shell smoke (UBSan-trap)"
                             (list clang "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
                                   "-fsanitize=undefined" "-fsanitize-trap=undefined" "-pthread"
-                                  "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core" (cat "-I" db-dir)
+                                  "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core"
                                   par-obj worker-obj wops-obj "ext/db_mobile/core/adm_core.c"
-                                  "ext/db_mobile/core/adm_store_posix.c"
+                                  adapter-obj
                                   hc-obj leaf-obj api-obj ov-obj vec-obj bridge-obj sleaf-obj pleaf-obj cs-obj "-o" bin))
                           1))
                     (r1 (if (= c1 0)

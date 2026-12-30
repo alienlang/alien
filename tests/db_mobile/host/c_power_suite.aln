@@ -1,4 +1,4 @@
-;;; Process crashes and power cuts of the real C core on real files. The file system calls of adm_store_posix.c and
+;;; Process crashes and power cuts of the real C core on real files. The file system calls of adm_store_posix_s.als and
 ;;; adm_core.c go through the pw_* exports below (c_power_test.aln renames them), which perform them and write a
 ;;; journal; a flush is only recorded. From the journal the suite rebuilds, for every point of a session, what a killed
 ;;; process leaves (everything written) and what a power cut leaves (only what was flushed, or that plus some unflushed

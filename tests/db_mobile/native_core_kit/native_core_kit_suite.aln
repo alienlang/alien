@@ -4,14 +4,14 @@
 ;;;
 ;;; 1. The commands of the kit follow its rules, and its checks see planted faults in small ELF and Mach-O objects and C texts.
 ;;; The function-like macro names are collected once from all headers of ext/db_mobile/core and handed to each read, so
-;;; a macro of adm_store.h is refused in adm_types.h and is no call in adm_store_posix.c.
+;;; a macro of adm_store.h is refused in adm_types.h and is no call in a C source.
 ;;; 2. For every target, the objects that the commands build fit together: no name has two definitions that clash, and each
 ;;;    name of this project that one object needs is defined by another. This compares symbol tables; it is no link.
 ;;; 3. The object of the core defines exactly the functions of adm_core.h and adm_types.h that adm_core.c has, adm_host_unload
 ;;;    and its own runtime, with the right visibility. Each other function of adm_types.h has its one definition in the codec,
 ;;;    which is also checked without the core.
-;;; 4. On Apple, adm_store_posix.c holds the platform hooks and the constructor that turns on the CRC32C instructions, so they
-;;;    don't go with adm_core.c. The suite only finds the constructor and its call in the text. adm_core.c may go only after
+;;; 4. On Apple, adm_store_posix_s.als holds the platform hooks and the call that turns on the CRC32C instructions, so they
+;;;    don't go with adm_core.c. The suite only finds the call in the object. adm_core.c may go only after
 ;;;    a real Apple build and start test confirms that the instructions are switched on.
 ;;; 5. With a C compiler, the storage adapter defines what adm_store.h declares, and the x86-64 Linux libraries link with
 ;;;    -z defs. No other target is linked, which the suite reports as skipped.

@@ -97,7 +97,7 @@
                    "persist wipe state compile" 1
             (try-cmd (sh/exec-cmd (append (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") wd (list "-O1" "-g") flags)
                                 (append (list obj state (cat base ".o")
-                                              (sh/path-join root "ext/db_mobile/core/adm_store_posix.c"))
+                                              (co/adapter-obj root wd tgt nil))
                                         (append (or (spied-objs wd (or (co/find-objcopy) "objcopy")) nil) (list "-pthread" "-lm" "-o" exe)))) "")
                      "persist wipe link" 1
               (run-exe (at san 2) (list exe (cat base ".txt")) "[PASS] adm_core_api_s ckpt persist heap wipe"))))))))

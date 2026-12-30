@@ -23,6 +23,7 @@
          (let* ((root (sh/dirname (sh/dirname (sh/dirname (sh/dirname script)))))
                 (r (sh/exec-cmd (list (sh/path-join root "build/alien-run")
                                       "--lib-dir" (sh/path-join root "lib")
+                                      "--lib-dir" (sh/path-join root "ext/db_mobile/core")
                                       (sh/path-join root (cat "tests/db_mobile/" suite "_suite.aln"))
                                       "--shard" shard)
                                 nil)))

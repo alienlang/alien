@@ -4,7 +4,7 @@
 (module c_core.c_core_objs
   (import sh :as sh)
   (import str :as s)
-  (export helper-argv fuzz-entry-argv fuzz-entry-flags wrap-flags ext-bytes-flags find-objcopy expose-statics)
+  (export helper-argv fuzz-entry-argv fuzz-entry-flags wrap-flags ext-bytes-flags find-objcopy expose-statics adapter-obj adapter-key check-adapter-cache)
 
   ;; The --lib objects with a prefix for their lifecycle symbols. They run on threads of the engine.
   (def- lib-prefixes () -> (list (pair str str))
@@ -46,6 +46,205 @@
   (def ext-bytes-flags () -> (list str)
     (list "-Wl,--defsym=int_ext_reg=alien_ext_bytes_register" "-Wl,--defsym=int_ext_unpin=alien_ext_bytes_unpin"
           "-Wl,--defsym=int_ext_revoke=alien_ext_bytes_revoke" "-Wl,--defsym=int_ext_set_va_cap=alien_ext_bytes_set_va_cap"))
+
+  ;; Whether object bytes b have the file format and the processor of target tgt: Mach-O 64 for arm64, else ELF for x86-64 or AArch64.
+  (def- machine-fits ((b str) (tgt str)) -> bool
+    (cond ((fx< (len b) 20) nil)
+          ((s/contains tgt "apple") (and (fx= (byte b 0) 207) (fx= (byte b 1) 250) (fx= (byte b 2) 237) (fx= (byte b 3) 254)
+                                         (fx= (byte b 4) 12) (fx= (byte b 7) 1)))
+          (t (and (fx= (byte b 0) 127) (fx= (byte b 1) 69) (fx= (byte b 2) 76) (fx= (byte b 3) 70)
+                  (fx= (byte b 18) (if (s/starts-with tgt "x86-64-") 62 183)) (fx= (byte b 19) 0)))))
+
+  ;; The command of build_adm_posix.aln in checkout root with arguments args.
+  (def- adapter-tool ((root str) (args (list str))) -> (list str)
+    (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                  (sh/path-join root "ext/db_mobile/core/build_adm_posix.aln"))
+            args))
+  (def- opt-args ((opts (list str))) -> (list str) (if (null opts) nil (cons "--opt" (cons (car opts) (opt-args (cdr opts))))))
+
+  ;; The programs that decide the bytes of the adapter object, each by its resolved path: the driver build/alien, and the backend
+  ;; compiler and verifier that it runs.
+  (struct Tools (driver str) (compiler str) (verifier str))
+
+  ;; The file that path names behind its symlinks, or "" when there is none.
+  (def- resolved ((path str)) -> str (!fs-ro !exec)
+    (let ((p (sh/realpath path))) (if (and p (sh/file-p p)) p "")))
+
+  ;; The tools of checkout root, or nil when one is missing. The backend is what the driver finds beside its own real file. A build
+  ;; names it with flags, so it can't fall back to another one.
+  (def- adapter-tools ((root str)) -> (? Tools) (!fs-ro !exec)
+    (let* ((driver (resolved (sh/path-join root "build/alien"))) (dir (sh/dirname driver))
+           (compiler (resolved (sh/path-join dir "alien-compiler"))) (verifier (resolved (sh/path-join dir "alien-ir-verify"))))
+      (if (or (equal driver "") (equal compiler "") (equal verifier "")) nil (make-Tools driver compiler verifier))))
+
+  ;; The flags of build/alien that pin the backend of t.
+  (def- pins ((t Tools)) -> (list str) (list "--compiler" (Tools-compiler t) "--ir-verify-bin" (Tools-verifier t)))
+
+  (def- tool-line ((role str) (path str)) -> str !fs-ro (cat role " " path " " (sha256 (read-file path)) "\n"))
+
+  ;; What a cached object was built from: the path and bytes of each tool of t, and desc, the exact compile command (target, level,
+  ;; pinned backend and every other flag) with the generated source.
+  (def adapter-key ((t Tools) (desc str)) -> str !fs-ro
+    (cat (tool-line "driver" (Tools-driver t)) (tool-line "compiler" (Tools-compiler t)) (tool-line "ir-verify" (Tools-verifier t)) desc))
+
+  ;; The key that the adapter object obj for target tgt with opts would get from tools t today, or "" without tools or when the
+  ;; build tool fails.
+  (def- wanted-key ((root str) (tgt str) (opts (list str)) (t (? Tools)) (obj str)) -> str (!io !fs-ro !exec)
+    (if (null t) ""
+      (let ((r (sh/exec-cmd (adapter-tool root (append (list "--describe" tgt obj) (append (opt-args opts) (pins t)))) "")))
+        (if (fx= (at r 0) 0)
+          (adapter-key t (at r 1))
+          (progn (print-err (cat "[FAIL] build_adm_posix.aln --describe: " (at r 1) (at r 2))) "")))))
+
+  ;; Writes text to path through a command, so that the callers of adapter-obj need no capability to write files themselves.
+  (def- put-file ((path str) (text str)) -> bool !exec (fx= (at (sh/exec-cmd (list "tee" "--" path) text) 0) 0))
+
+  ;; What is written beside object obj after its build: key and the hash of the object itself.
+  (def- sealed ((key str) (obj str)) -> str !fs-ro (cat key "object " (sha256 (read-file obj)) "\n"))
+
+  ;; Whether obj fits the processor of tgt and the file beside it, written after its build, has key and the hash of obj as it is now.
+  (def- cached ((tgt str) (key str) (obj str)) -> bool !fs-ro
+    (and (not (equal key "")) (sh/file-p obj) (sh/file-p (cat obj ".key")) (equal (read-file (cat obj ".key")) (sealed key obj))
+         (machine-fits (read-file obj) tgt)))
+
+  ;; The object obj, built with tools t unless it has today's key. After a failed build, or without tools, which is reported,
+  ;; there is no such file.
+  (def- build-cached ((root str) (tgt str) (opts (list str)) (t (? Tools)) (obj str)) -> str (!io !fs-ro !exec)
+    (let ((key (wanted-key root tgt opts t obj)))
+      (if (not (cached tgt key obj))
+        (let ((_rm (sh/exec-cmd (list "rm" "-f" "--" obj (cat obj ".key")) "")))
+          (if (null t)
+            (print-err (cat "[FAIL] adm_store_posix_s.als: no alien, alien-compiler and alien-ir-verify under " root "/build"))
+            (let ((r (sh/exec-cmd (adapter-tool root (append (list tgt obj) (append (opt-args opts) (pins t)))) "")))
+              (if (fx= (at r 0) 0)
+                (put-file (cat obj ".key") (sealed key obj))
+                (print-err (cat "[FAIL] adm_store_posix_s.als compile: " (at r 1) (at r 2))))))))
+      obj))
+
+  ;; Path of the POSIX storage adapter in wd for target tgt with options opts of adm_posix_kit.aln, built unless the one there has
+  ;; today's key. After a failed build, which is reported, there is no such file, and the link that needs it fails.
+  (def adapter-obj ((root str) (wd str) (tgt str) (opts (list str))) -> str (!io !fs-ro !exec)
+    (build-cached root tgt opts (adapter-tools root)
+                  (sh/path-join wd (cat (string-join (cons "adm_store_posix_s" (cons tgt opts)) "-") ".o"))))
+
+  ;; True when adapter-obj in the shared directory d gives an object with today's key for x86-64.
+  (def- current ((root str) (d str)) -> bool (!io !fs-ro !exec)
+    (let ((obj (adapter-obj root d "x86-64-linux" nil)))
+      (cached "x86-64-linux" (wanted-key root "x86-64-linux" nil (adapter-tools root) obj) obj)))
+
+  ;; True when adapter-obj gives the right object for x86-64 after from was copied over to.
+  (def- rebuilds ((root str) (d str) (from str) (to str)) -> bool (!io !fs-ro !exec)
+    (sh/exec-cmd (list "cp" "--" from to) "")
+    (current root d))
+
+  (def- file-hash ((path str)) -> str !fs-ro (if (sh/file-p path) (sha256 (read-file path)) ""))
+
+  ;; True when an object cut to its first 20 bytes, which still look like its processor's, is built again as it was.
+  (def- heals ((root str) (d str) (obj str)) -> bool (!io !fs-ro !exec)
+    (let ((cut (cat obj ".cut")) (first-bytes (file-hash obj)))
+      (and (fx= (at (sh/exec-cmd (list "dd" (cat "if=" obj) (cat "of=" cut) "bs=1" "count=20") "") 0) 0)
+           (fx= (at (sh/exec-cmd (list "cp" "--" cut obj) "") 0) 0)
+           (machine-fits (read-file obj) "x86-64-linux")
+           (not (equal (file-hash obj) first-bytes))
+           (current root d)
+           (equal (file-hash obj) first-bytes))))
+
+  ;; True when the build tool with arguments args, among them the option "readir", fails and says so.
+  (def- option-refused ((root str) (args (list str))) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-cmd (adapter-tool root args) "")))
+      (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "unknown option readir"))))
+  ;; True when a build and --describe refuse a misspelled option and leave no object.
+  (def- refuses-option ((root str) (d str)) -> bool (!io !fs-ro !exec)
+    (let* ((obj (sh/path-join d "misspelled.o")) (args (list "x86-64-linux" obj "--opt" "readir")))
+      (and (option-refused root args) (option-refused root (cons "--describe" args)) (not (sh/file-p obj)))))
+
+  ;; True when the key beside obj records old, a build with new in its place is not reused, and new differs from old.
+  (def- rejects ((root str) (d str) (obj str) (old str) (new str)) -> bool (!io !fs-ro !exec)
+    (let ((key (read-file (cat obj ".key"))))
+      (and (s/contains key old)
+           (put-file (cat obj ".key") (s/replace-all key old new))
+           (current root d))))
+
+  ;; True when tools t give another key for command desc than the tools that are all file a.
+  (def- differs ((a str) (desc str) (t Tools)) -> bool !fs-ro
+    (not (equal (adapter-key (make-Tools a a a) desc) (adapter-key t desc))))
+
+  ;; True when two tool files that differ in one byte give different keys for the same command, in each of the three roles. The
+  ;; copies are under d.
+  (def- tools-differ ((d str) (desc str)) -> bool (!fs-ro !exec)
+    (let ((a (sh/path-join d "tool_a")) (b (sh/path-join d "tool_b")))
+      (and (put-file a "tool 1") (put-file b "tool 2")
+           (differs a desc (make-Tools b a a)) (differs a desc (make-Tools a b a)) (differs a desc (make-Tools a a b))
+           (not (differs a desc (make-Tools a a a))))))
+
+  ;; The two parts of a key of object obj: the tools and the compile command, which ends in obj, and the generated source.
+  (def- key-parts ((key str) (obj str)) -> (pair str str)
+    (let* ((end (cat "\n--out-obj\n" obj "\n")) (i (s/index-of key end)) (n (if (fx< i 0) 0 (fx+ i (len end)))))
+      (cons (sub key 0 n) (sub key n (len key)))))
+
+  ;; True when a change of the generated source alone rebuilds the object. The "hooks" option adds code to the source that the kit
+  ;; generates; the tools, the compile command, the hand-written files and the object path stay the same.
+  (def- source-rebuilds ((root str) (d str) (t Tools)) -> bool (!io !fs-ro !exec)
+    (let* ((tgt "x86-64-linux") (obj (build-cached root tgt nil t (sh/path-join d "source_only.o")))
+           (plain (wanted-key root tgt nil t obj)) (hooked (wanted-key root tgt (list "hooks") t obj))
+           (first-bytes (file-hash obj))
+           (a (key-parts plain obj)) (b (key-parts hooked obj)))
+      (and (cached tgt plain obj)
+           (not (equal (car a) "")) (equal (car a) (car b)) (not (equal (cdr a) (cdr b))) (not (cached tgt hooked obj))
+           (progn (build-cached root tgt (list "hooks") t obj)
+                  (and (cached tgt hooked obj) (not (equal (file-hash obj) first-bytes))))
+           (progn (build-cached root tgt nil t obj)
+                  (and (cached tgt plain obj) (equal (file-hash obj) first-bytes))))))
+
+  ;; Writes to path a program that notes each run in path.log and then runs tool; mark makes its bytes differ.
+  (def- stand-in ((path str) (tool str) (mark str)) -> bool !exec
+    (and (put-file path (cat "#!/bin/sh\n# " mark "\necho run >>\"$0.log\"\nexec '" tool "' \"$@\"\n"))
+         (fx= (at (sh/exec-cmd (list "chmod" "u+x" "--" path) "") 0) 0)))
+  (def- runs ((path str)) -> i64 !fs-ro
+    (if (sh/file-p (cat path ".log")) (len (s/split-lines (read-file (cat path ".log")))) 0))
+
+  ;; True when the object obj of tools t is stale, and building it runs both programs cc and irv and gives it that key.
+  (def- rebuilt-by ((root str) (t Tools) (obj str) (cc str) (irv str)) -> bool (!io !fs-ro !exec)
+    (let ((key (wanted-key root "x86-64-linux" nil t obj)) (c (runs cc)) (v (runs irv)))
+      (and (not (cached "x86-64-linux" key obj))
+           (progn (build-cached root "x86-64-linux" nil t obj)
+                  (and (cached "x86-64-linux" key obj) (fx> (runs cc) c) (fx> (runs irv) v))))))
+
+  ;; True when another backend, or other bytes at the path of the same backend, rebuild the object, and each build runs the
+  ;; compiler and verifier that its key names. real are the tools of the checkout.
+  (def- backend-rebuilds ((root str) (d str) (real Tools)) -> bool (!io !fs-ro !exec)
+    (let* ((obj (sh/path-join d "backend.o")) (cc (sh/path-join d "stand_in_compiler")) (irv (sh/path-join d "stand_in_verifier"))
+           (other (make-Tools (Tools-driver real) cc irv))
+           (_rm (sh/exec-cmd (list "rm" "-f" "--" (cat cc ".log") (cat irv ".log")) "")))
+      (build-cached root "x86-64-linux" nil real obj)
+      (and (cached "x86-64-linux" (wanted-key root "x86-64-linux" nil real obj) obj)
+           (stand-in cc (Tools-compiler real) "first") (stand-in irv (Tools-verifier real) "first")
+           (rebuilt-by root other obj cc irv)
+           (stand-in cc (Tools-compiler real) "second") (rebuilt-by root other obj cc irv)
+           (stand-in irv (Tools-verifier real) "second") (rebuilt-by root other obj cc irv))))
+
+  ;; 0 when a directory that two targets share keeps an object for each; an object or a key of the other target in place of
+  ;; one of them, or a cut object, makes adapter-obj build it again; a misspelled option is refused; and so does a key that records another driver, backend compiler, verifier,
+  ;; optimization level or flag, a change of the generated source alone, and another backend. The directory is under wd.
+  (def check-adapter-cache ((root str) (wd str)) -> i64 (!io !fs-ro !exec)
+    (let* ((d (sh/path-join wd "adapter_cache")) (_mk (sh/exec-cmd (list "mkdir" "-p" "--" d) ""))
+           (x86 (adapter-obj root d "x86-64-linux" nil)) (arm (adapter-obj root d "aarch64-linux" nil))
+           (t (adapter-tools root)))
+      (if (and t (not (equal x86 arm)) (current root d)
+               (rebuilds root d arm x86) (rebuilds root d (cat arm ".key") (cat x86 ".key"))
+               (rejects root d x86 "driver " "driver stale ")
+               (rejects root d x86 "\ncompiler " "\ncompiler stale ")
+               (rejects root d x86 "\nir-verify " "\nir-verify stale ")
+               (rejects root d x86 "\n-Os\n" "\n-O2\n")
+               (rejects root d x86 "\n--verify-ir\n" "\n")
+               (rejects root d x86 "\nx86-64-linux\n" "\nx86-64-linux-android\n")
+               (heals root d x86)
+               (refuses-option root d)
+               (tools-differ d "-Os")
+               (source-rebuilds root d t)
+               (backend-rebuilds root d t))
+        (progn (print "[PASS] adapter object cache: another target, tool, backend, optimization level, flag or generated source and a cut object are rebuilt, and a misspelled option is refused") 0)
+        (progn (print-err "[FAIL] adapter object cache: a stale or foreign object was reused") 1))))
 
   ;; The tool that expose-statics needs, or nil. A runner looks for it before it compiles anything.
   (def find-objcopy () -> (? str) (!fs-ro !exec) (or (sh/sys-which "objcopy") (sh/sys-which "llvm-objcopy")))

@@ -1,0 +1,74 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/native_aux/posix_leaf_guard_test.aln -- The two calls of the storage adapter that take the name of a vector file
+;;; from outside stay in their directory. posix_leaf_guard_driver.aln has the names and the tree.
+;;;
+;;; The adapter runs as it ships, and then once for each planted fault: a guard that is gone, or that looks at less of the name. Each
+;;; fault must break exactly its pinned check on the real tree, so a build failure doesn't count as a kill. Needs a Linux host with a
+;;; C linker; prints [SKIP] without them.
+
+(import adm_posix_kit :as px)
+(import sh :as sh)
+(import str :as s)
+
+;; Checkout root above dir, or nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond ((or (null dir) (equal dir "") (equal dir "/")) nil) ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_posix_kit.aln")) dir) (t (find-root (sh/dirname dir)))))
+
+;; Run argv; print a failure under label and return whether it succeeded.
+(def- ok ((label str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] posix_leaf_guard " label ":\n" (at r 1) (at r 2))) nil))))
+
+;; One planted fault per row: the site, what stands there instead, and the first check it must break.
+(def- faults () -> (list (vec str))
+  (list (vec "(if (or (= h 0) (= (call-leaf one_name name) 0)) (return))" "(if (or (= h 0) (= name 0)) (return))" "3")
+        (vec "(= (call-leaf one_name leaf) 0))" "(= leaf 0))" "5")
+        (vec "(if (or (= head -1) (!= (shr tail 32) 0)) 0 1)" "(if (= head -1) 0 1)" "3")
+        (vec "(if (or (= head -1) (!= (shr tail 32) 0)) 0 1)" "(if (!= (shr tail 32) 0) 0 1)" "5")
+        (vec "(call-leaf split_path path 256)" "(call-leaf split_path path 255)" "8")
+        (vec "(if (= path 0) (return 0))" "(if (= path 0) (return 1))" "6")))
+
+;; Build adapter text src as wd/<tag>, and run it on a new tree: the run result, or the first build step that failed.
+(def- run-adapter ((root str) (wd str) (cc str) (tgt str) (tag str) (src str)) -> (tuple i64 str str) (!fs !exec)
+  (let* ((als (sh/path-join wd (cat tag ".als"))) (obj (sh/path-join wd (cat tag ".o"))) (exe (sh/path-join wd tag)) (tree (sh/path-join wd (cat tag "-tree")))
+         (_w (write-file als (px/source-of src tgt nil))) (_m (sh/mkdir-p tree))
+         (a (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-extern-c" "--allow-static-mut" "--verify-ir" "--target" tgt "-Os" "--file" als "--out-obj" obj) ""))
+         (b (if (fx= (at a 0) 0) (sh/exec-cmd (append (cons cc (cons obj (parts wd))) (list "-pthread" "-lm" "-o" exe)) "") a)))
+    (if (fx= (at b 0) 0) (sh/exec-cmd (list exe tree) "") b)))
+(def- parts ((wd str)) -> (list str) (map-path wd (list "driver.o" "core.o" "store.o" "posix.o" "codec.o")))
+(def- map-path ((wd str) (xs (list str))) -> (list str) (if (null xs) nil (cons (sh/path-join wd (car xs)) (map-path wd (cdr xs)))))
+
+;; Every fault from i on breaks its pinned check. A site that isn't unique would plant more than one fault.
+(def- run-faults ((root str) (wd str) (cc str) (tgt str) (src str) (ms (list (vec str))) (i i64)) -> bool (!io !fs !exec)
+  (if (null ms) t
+    (let* ((m (car ms)) (once (fx= (len (s/split-str src (at m 0))) 2))
+           (r (if once (run-adapter root wd cc tgt (cat "fault" (str i)) (s/replace-all src (at m 0) (at m 1))) (list -1 "" "its site is missing or ambiguous"))))
+      (if (and (fx= (at r 0) 1) (equal (at r 1) (cat "guard " (at m 2) "\n")))
+        (run-faults root wd cc tgt src (cdr ms) (fx+ i 1))
+        (progn (print-err (cat "[FAIL] posix_leaf_guard fault " (str i) " (" (at m 0) ") wanted guard " (at m 2) ", got exit " (str (at r 0)) ": " (at r 1) (at r 2))) nil)))))
+
+;; Build what the adapter needs once, then run it as it ships and with each fault.
+(def- run ((root str) (wd str) (cc str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((tgt (if (equal (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "aarch64") "aarch64-linux" "x86-64-linux")) (alien (sh/path-join root "build/alien"))
+         (leaf (lambda ((name str) (src str)) -> bool
+                 (ok name (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--file" (sh/path-join root src) "--out-obj" (sh/path-join wd (cat name ".o")))
+                                  (cond ((equal name "core") (list "--allow-extern-c")) ((equal name "codec") (list "--allow-static-mut" "--allow-crc32")) (t nil))))))
+         (src (read-file (px/source-path root))))
+    (and (ok "driver" (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
+                            "--file" (sh/path-join root "tests/db_mobile/native_aux/posix_leaf_guard_driver.aln") "--out-obj" (sh/path-join wd "driver.o")))
+         (leaf "core" "lib/db_mobile/adm_core_leaf_s.aln") (leaf "store" "lib/db_mobile/adm_store_leaf_s.aln")
+         (leaf "posix" "ext/db_mobile/core/adm_store_posix_leaf_s.aln") (leaf "codec" "ext/db_mobile/core/adm_codec_s.als")
+         (let ((r (run-adapter root wd cc tgt "base" src)))
+           (or (and (fx= (at r 0) 0) (equal (at r 1) "guard 0\n")) (progn (print-err (cat "[FAIL] posix_leaf_guard: exit " (str (at r 0)) ": " (at r 1) (at r 2))) nil)))
+         (run-faults root wd cc tgt src (faults) 0)
+         (progn (print (cat "[PASS] posix_leaf_guard: 12 names stay in their directory in both calls, " (str (len (faults))) "/" (str (len (faults))) " planted faults caught")) t))))
+
+;; Entry point; the runner reads the printed result.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (or (find-root (sh/getenv "ALIEN_SCRIPT_PATH")) (find-root (sh/cwd)))) (cc (sh/sys-which "cc")) (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (rc (cond ((null root) (print-err "[FAIL] posix_leaf_guard: run from the Alien checkout") 1)
+                   ((not (equal os "Linux")) (print (cat "[SKIP] posix_leaf_guard: Linux required (detected " os ")")) 0)
+                   ((null cc) (print "[SKIP] posix_leaf_guard: C linker not found") 0)
+                   (t (sh/with-temp-dir "adm-posix-guard" (lambda ((wd str)) (if (run root wd cc) 0 1)))))))
+    (print rc)
+    rc))

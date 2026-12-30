@@ -13,6 +13,9 @@
         (vec "ssize_t" "pwrite" "int fd, const void *buf, size_t n, off_t off")
         (vec "int" "ftruncate" "int fd, off_t n") (vec "int" "fsync" "int fd") (vec "int" "fdatasync" "int fd")
         (vec "int" "unlinkat" "int dfd, const char *name, int flags") (vec "int" "mkdirat" "int dfd, const char *name, mode_t mode")))
+;; The same renames for the storage adapter, as options of adm_posix_kit.aln.
+(def- call-opts ((xs (list (vec str)))) -> (list str)
+  (if (null xs) nil (cons (cat "call:" (at (car xs) 1) "=pw_" (at (car xs) 1)) (call-opts (cdr xs)))))
 ;; Alien-S modules of the core.
 (def- leaves () -> (list str)
   (list "lib/db_mobile/adm_core_leaf_s.aln" "ext/db_mobile/core/adm_s/adm_core_api_s.aln" "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln" "ext/db_mobile/core/adm_s/adm_core_vec_s.aln" "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln"
@@ -68,13 +71,18 @@
     (let ((f (at (car xs) 1)))
       (cat "extern " (at (car xs) 0) " pw_" f "(" (at (car xs) 2) ");\n#undef " f "\n#define " f " pw_" f "\n" (renames (cdr xs))))))
 
+;; Each name in opts behind the --opt of build_adm_posix.aln.
+(def- opt-args ((opts (list str))) -> (list str) (if (null opts) nil (cons "--opt" (cons (car opts) (opt-args (cdr opts))))))
+
 ;; Every other object that the four programs share. The C sources need hook.h and the headers of the leaves in wd.
 (def- shared-objs ((root str) (wd str) (cc str)) -> (list Job)
   (list (alien-obj root wd "tests/db_mobile/host/c_power_suite.aln" "suite.o"
           (list "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/db_mobile/c_core")))
         (c-obj root wd cc "ext/db_mobile/core/adm_core.c")
         (alien-obj root wd "lib/db_mobile/profile_seal_native.aln" "seal.o" (lib-flags root (list "-O1" "--lib-prefix" "adm_seal_")))
-        (c-obj root wd cc "ext/db_mobile/core/adm_store_posix.c")
+        (job "adm_store_posix_s.als compile"
+          (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") (sh/path-join root "ext/db_mobile/core/build_adm_posix.aln") "x86-64-linux" (sh/path-join wd "adapter.o"))
+                  (opt-args (cons "inject" (call-opts (calls))))))
         (alien-obj root wd "ext/db_mobile/core/adm_codec_s.als" "codec.o" (list "--hidden" "-O2" "--allow-static-mut" "--allow-crc32"))
         (alien-obj root wd "tests/db_mobile/c_core/adm_test_state.als" "adm_test_state.o"
           (list "--alien-s" "--hidden" "-O2" "--allow-static-mut" "--allow-syscall" "--verify-ir"))))
@@ -89,7 +97,7 @@
 (def- links ((wd str) (cc str) (ps (list str))) -> (list Job)
   (if (null ps) nil
     (cons (job (cat (car ps) " link")
-            (append (cons cc (in-dir wd (list "adm_store_posix.c.o" "adm_core.c.o" "adm_test_state.o" "suite.o" (cat "profile_" (car ps) ".o") "seal.o"
+            (append (cons cc (in-dir wd (list "adapter.o" "adm_core.c.o" "adm_test_state.o" "suite.o" (cat "profile_" (car ps) ".o") "seal.o"
                                               "codec.o" "adm_core_leaf_s.aln.o" "adm_core_api_s.aln.o" "adm_core_open_vec_s.aln.o" "adm_core_vec_s.aln.o" "adm_core_bridge_s.aln.o" "adm_store_leaf_s.aln.o" "adm_store_posix_leaf_s.aln.o" "adm_core_s.aln.o")))
                     (list "-pthread" "-lm" "-ldl" "-o" (sh/path-join wd (cat "c_power_" (car ps))))))
           (links wd cc (cdr ps)))))

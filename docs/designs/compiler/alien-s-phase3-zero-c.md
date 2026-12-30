@@ -48,7 +48,7 @@ paranoid IST NMI/`#MC`/`#DB` stubs, context-switch/rewritten-frame exception ven
 `syscall_entry` trampolines).
 
 Illustrative domain blockers addressed by each wave (many multi-concern files, such as
-[`ext/db_mobile/core/adm_store_posix.c`](../../../ext/db_mobile/core/adm_store_posix.c), depend on
+[`ext/db_mobile/core/adm_store_posix_s.als`](../../../ext/db_mobile/core/adm_store_posix_s.als), depend on
 multiple waves; exact per-file conversion ledgers live in each domain's burn-down wave):
 
 - `S3-1`: `alloca-fixed`, `slot-addr`, bounded opaque borrow tables, FP `call-fn-ptr`, `leaf-addr`, Wasm32 `call_indirect` and `commit-sp`, over-aligned frames, and pointer ordering/difference (`ext/ml/`, `ext/audio_rt/`).

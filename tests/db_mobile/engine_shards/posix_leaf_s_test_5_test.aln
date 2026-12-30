@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/engine_shards/posix_leaf_s_test_5_test.aln -- Shard 5 of 10 of
-;;; posix_leaf_s_suite.aln: slice 1 of 2 of the C adapter mutants, and the field layout.
+;;; posix_leaf_s_suite.aln: slice 1 of 2 of the adapter mutants, and the field layout.
 ;;; Running posix_leaf_s_suite.aln without --shard still does the whole suite in order.
 
 (import engine_shard_wrapper :as w)

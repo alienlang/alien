@@ -3,12 +3,12 @@
 (import adm_abi :only (abi-const abi-off abi-size))
 (import adm_test_ffi :as tf)
 
-(extern-c read-bounded "read_bounded" ((fd i32) (buf c-ptr) (cap u64) (max u64) (size c-ptr) (got c-ptr)) -> i32)
-(extern-c pread-all "pread_all" ((fd i32) (buf c-ptr) (size u64) (off u64) (got c-ptr) (err c-ptr)) -> i32)
-(extern-c errno-status "errno_status" ((site i64) (errno i32)) -> i32)
-(extern-c close-result "close_result" ((fd i32) (rc i32)) -> i32)
+(extern-c read-bounded "read_bounded" ((fd i64) (buf c-ptr) (cap u64) (max u64) (size c-ptr) (got c-ptr)) -> i32)
+(extern-c pread-n "pread_n" ((fd i64) (buf c-ptr) (size u64) (off u64)) -> i64)
+(extern-c errno-status "errno_status" ((site i64) (errno i64)) -> i32)
+(extern-c close-result "close_result" ((fd i64) (rc i64)) -> i32)
 (extern-c inspect-record "inspect_record"
-  ((st c-ptr) (fd i32) (name c-str) (ed c-ptr) (kind i32) (handle c-ptr) (pref c-ptr)) -> bool)
+  ((st c-ptr) (fd i64) (name c-str) (ed c-ptr) (kind i64) (handle c-ptr) (pref c-ptr)) -> bool)
 (extern-c pread-real "pread" ((fd i32) (buf c-ptr) (size u64) (off i64)) -> i64)
 (extern-c fstat-real "fstat" ((fd i32) (st c-ptr)) -> i32)
 (extern-c errno-address "__errno_location" () -> c-ptr)
@@ -100,6 +100,12 @@
 (def- records-fstat ((fd i64) (st int)) -> i64 (!ffi !io !try)
   (callback-guard (lambda () -> i64 (observed-fstat fd st))))
 (export-c "records_fstat" records-fstat ((fd i32) (st c-ptr)) -> i32 :on-error -2)
+
+;; The adapter's read loop in the shape that the retired sequences expect: 0 full, 1 short, -1 failed with errno at err.
+(def- pread-all ((fd i64) (buf int) (size int) (off int) (got int) (err int)) -> i64 !ffi
+  (let ((n (pread-n fd buf size off)))
+    (cond ((fx< n 0) (if (= err 0) nil (ffi-write-i32 err 0 (fx- 0 n))) -1)
+          (t (if (= got 0) nil (ffi-write-u64 got 0 n)) (if (= n size) 0 1)))))
 
 ;; Independent model of the retired stat policy. A marker read (no size) reports only overflow. Sizes compare unsigned.
 (def- read-plan ((marker bool) (reg i64) (size int) (max int) (cap int)) -> i64

@@ -11,7 +11,7 @@
 - **Status**: Approved (v15 under [`docs/design-review.md`](../../design-review.md), `0 CRITICAL`).
 - **Scope**: Runtime Request R2 from [`alien-db-mobile-design.md`](../db/alien-db-mobile-design.md) (Section 6, segment-backed rows & runtime request `R2`, gate `G-R2`), covering:
   - General-purpose `ext-bytes` heap value & privileged runtime leaves across x86-64, AArch64, and `wasm32`.
-  - Per-thread (`TC+73728..73759`) host mapping table, process-wide VA reservation & footprint exclusion, R1 direct-handle `adm_core.c` migration, POSIX `mmap` (`adm_store_posix.c`), and `<= 1 MiB` chunked fallback (native + Web OPFS).
+  - Per-thread (`TC+73728..73759`) host mapping table, process-wide VA reservation & footprint exclusion, R1 direct-handle `adm_core.c` migration, POSIX `mmap` (`adm_store_posix_s.als`), and `<= 1 MiB` chunked fallback (native + Web OPFS).
   - Zero-copy in-place `ADMS v1` CRC32C verification, `RowSegView`/`SearchSegView` wiring, paired `ADMF`+`ADMD` search recovery, and Lean 4 proofs in [`DbMobileProofs.lean`](../../../bench/verify/db_mobile/DbMobileProofs.lean).
 
 ## Contents
@@ -83,7 +83,7 @@
 ## 5. OS and POSIX `mmap` Safety Contract
 
 - **Immutability precondition:** Only finalized, write-closed, directory-locked plaintext `ADRS` (`SEG-KIND-ROWS`) and `ADMF` (`SEG-KIND-SEARCH`) segments listed in the active manifest or meeting the active durability barrier are mapped. `ADRG`, `ADMD`, logs, manifests, `genesis.adms`, and sealed `ADME v1` are never mapped.
-- **Safe mapping sequence ([`adm_store_posix.c`](../../../ext/db_mobile/core/adm_store_posix.c)):** (1) Compile-time `O_NOFOLLOW != 0`, (2) transient 23-fd slot + `openat(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)`, (3) `fstat` verifying `S_ISREG` and exact `SegEntry.length` (`84..67,108,948 B`), (4) pre-`mmap` `va_reserve`, (5) `mmap(PROT_READ, MAP_PRIVATE)` + immediate `close(fd)` (0 retained fds) +
+- **Safe mapping sequence ([`adm_store_posix_s.als`](../../../ext/db_mobile/core/adm_store_posix_s.als)):** (1) Compile-time `O_NOFOLLOW != 0`, (2) transient 23-fd slot + `openat(O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)`, (3) `fstat` verifying `S_ISREG` and exact `SegEntry.length` (`84..67,108,948 B`), (4) pre-`mmap` `va_reserve`, (5) `mmap(PROT_READ, MAP_PRIVATE)` + immediate `close(fd)` (0 retained fds) +
   `madvise(MADV_RANDOM / MADV_NORMAL)`, (6) DB-thread `register` consuming `res_id`, (7) `munmap` + `va_release` or `va_quarantine_raw` + edition quarantine on rejected registration.
 - **Admission ledger & unified `<= 1 MiB` chunked fallback:** Separate plaintext (`67,108,948 B`) vs sealed `ADME` (`67,371,192 B`) caps; mapped segments charge `va_charged` against `va_cap` and descriptor-only bytes against `manifest-heap-budget`. Fallback (`mmap_enabled = false`, VA/table cap, `ADME`, `adm_serve_loop`, Web [`opfs_adapter.mjs`](../../../ext/db_mobile/web/opfs_adapter.mjs) /
   [`worker.mjs`](../../../ext/db_mobile/web/worker.mjs) ) streams `<= 1 MiB` chunks via `OP-LOAD-CHUNK` / `adm_load_chunk_r1`; WAL logs stream frame-by-frame via `adml-scan-chunk`.

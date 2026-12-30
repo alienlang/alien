@@ -9,8 +9,8 @@
   (import posix_cases.wb_kit :only (expect steps with-blocks hget hset!))
   (export run-flushes run-ancestry run-batches run-lists run-destroy)
 
-  (extern-c dirs-ancestry "ancestry_flush" ((st c-ptr) (cls u32)) -> i32)
-  (extern-c dirs-delete-contents "delete_edition_contents_except_depth" ((st c-ptr) (fd i32) (keep c-ptr) (staging bool)) -> i32)
+  (extern-c dirs-ancestry "ancestry_flush" ((st c-ptr) (cls i64)) -> i32)
+  (extern-c dirs-delete-contents "delete_edition_contents_except_depth" ((st c-ptr) (fd i64) (keep c-ptr) (staging bool)) -> i32)
   (extern-c dirs-list-editions "list_edition_dirs_opt" ((st c-ptr) (fd i32) (fresh bool) (dirs c-ptr) (cap u64) (count c-ptr)) -> i32)
   (extern-c dirs-read-file "adm_store_handle_read_file" ((h c-ptr) (nm c-str) (off u64) (p c-ptr) (n u64) (got c-ptr)) -> i32)
   (extern-c dirs-delete-file "adm_store_handle_delete_file" ((h c-ptr) (nm c-str)) -> i32)

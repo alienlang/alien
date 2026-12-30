@@ -1,6 +1,6 @@
 ;;; tests/db_mobile/native_aux/storage_audit_driver.aln -- Adversarial regressions for the native storage core.
 ;;;
-;;; The driver links the production Typed Alien-S leaves and adm_store_posix.c. Each refusal sits beside a valid
+;;; The driver links the production Typed Alien-S leaves and storage adapter. Each refusal sits beside a valid
 ;;; control, so a leaf that starts refusing everything can't pass. The vector checks run on a real tree under the
 ;;; work directory named by the first argument, because the bug they pin deleted a manifest and wrote into an
 ;;; edition through names that weren't leaves at all.
@@ -113,7 +113,7 @@
     (c-mkdir outside 448)
     (put-file m (cat ed "/manifest.0") "SECRET")
     (put-file m (cat staging "/imp-1-1.admh") "x")
-    ;; AdmStoreHandle.ed_fd sits at byte 428, which adm_store_posix.c pins with a static assertion.
+    ;; AdmStoreHandle.ed_fd sits at byte 428, which ext/db_mobile/core/adm_posix_kit.aln holds as H_ED_FD.
     (ffi-write-i32 h 428 (c-openat -100 ed 0 0))
     (c-unlink-staged h "../manifest.0")
     (want "staged unlink can't climb out" (exists (cat ed "/manifest.0")))

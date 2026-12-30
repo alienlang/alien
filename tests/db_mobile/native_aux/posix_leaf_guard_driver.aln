@@ -1,0 +1,77 @@
+;;; tests/db_mobile/native_aux/posix_leaf_guard_driver.aln -- Names that try to leave the directory of a vector call, on real files.
+;;;
+;;; adm_store_vec_unlink_staged deletes a name in the edition's vec_staging, and adm_store_vec_export_commit writes one in the folder
+;;; that the caller chose. The tree under the first argument is <root>/ed with a manifest and vec_staging, and <root>/out. No name
+;;; with a "/", "." or ".." may change a file outside of that one directory, or inside of a directory below it. The program prints
+;;; "guard N", where N is the first check that failed, or 0. posix_leaf_guard_test.aln builds and runs it.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-strdup "strdup" ((s c-str)) -> c-ptr)
+(extern-c c-mkdir "mkdir" ((p c-str) (mode u32)) -> i32)
+(extern-c c-open-dir "open" ((p c-str) (flags i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-state "adm_sp_s_handle_state" ((h c-ptr) (n i64) (op i64)) -> i64)
+(extern-c c-unlink-staged "adm_store_vec_unlink_staged" ((h c-ptr) (name c-ptr)) -> void)
+(extern-c c-commit "adm_store_vec_export_commit" ((dir i32) (leaf c-ptr) (data c-ptr) (n u64)) -> i32)
+
+;; Size and field offset of AdmStoreHandle: the descriptor of the edition.
+(def- handle-bytes () -> i64 4736)
+(def- ed-fd-at () -> i64 428)
+
+;; A copy of x with its NUL. The driver keeps its blocks until the process ends.
+(def- cstr ((x str)) -> int !ffi (c-strdup x))
+(def- file-at ((path str)) -> str (!fs-ro !try) (let ((r (xa-try (lambda () (read-file path))))) (if (eq (at r 0) 'ok) (at r 1) "(absent)")))
+(def- names-in ((dir str)) -> i64 !fs-ro (len (sys-readdir dir)))
+
+;; Names that aren't one entry of a directory, for a root whose absolute path is root.
+(def- hostile ((root str)) -> (list str)
+  (list "../manifest.0" "../ed/evil" "../../out/kept" "./kept" "sub/kept" "sub/" "/" (cat root "/ed/manifest.0") "." ".." "" (many "x" 256)))
+(def- many ((x str) (n i64)) -> str (if (fx= n 0) "" (cat x (many x (fx- n 1)))))
+
+;; Whether every file that a call may not touch is as it was, and no other one came.
+(def- intact ((root str)) -> bool (!fs-ro !try)
+  (and (equal (file-at (cat root "/ed/manifest.0")) "manifest") (equal (file-at (cat root "/ed/vec_staging/sub/kept")) "kept below")
+       (equal (file-at (cat root "/ed/vec_staging/kept")) "kept") (equal (file-at (cat root "/out/kept")) "kept out")
+       (equal (file-at (cat root "/out/sub/kept")) "kept below out") (fx= (names-in (cat root "/ed")) 2) (fx= (names-in (cat root "/ed/vec_staging")) 2)
+       (fx= (names-in (cat root "/out")) 2) (fx= (names-in (cat root "/out/sub")) 1)))
+
+;; Every name of xs through unlink_staged leaves the tree alone.
+(def- unlinks ((h int) (root str) (xs (list str))) -> bool (!ffi !fs-ro !try)
+  (or (null xs) (progn (c-unlink-staged h (cstr (car xs))) (and (intact root) (unlinks h root (cdr xs))))))
+;; Every name of xs through export_commit in the folder dir is a bad argument and leaves the tree alone.
+(def- commits ((dir i64) (root str) (xs (list str))) -> bool (!ffi !fs-ro !try)
+  (or (null xs) (let ((rc (c-commit dir (cstr (car xs)) (cstr "evil") 4))) (and (fx= rc -1) (intact root) (commits dir root (cdr xs))))))
+
+;; Makes the tree.
+(def- plant ((root str)) -> bool (!ffi !fs)
+  (let ((dirs (list "/ed" "/ed/vec_staging" "/ed/vec_staging/sub" "/out" "/out/sub")))
+    (and (made root dirs)
+         (progn (write-file (cat root "/ed/manifest.0") "manifest") (write-file (cat root "/ed/vec_staging/kept") "kept") (write-file (cat root "/ed/vec_staging/sub/kept") "kept below")
+                (write-file (cat root "/out/kept") "kept out") (write-file (cat root "/out/sub/kept") "kept below out") t))))
+(def- made ((root str) (ds (list str))) -> bool !ffi (or (null ds) (and (fx= (c-mkdir (cat root (car ds)) 448) 0) (made root (cdr ds)))))
+
+;; The first check that fails, or 0.
+(def- checks ((root str)) -> i64 (!ffi !fs !fs-ro !try)
+  (if (not (plant root)) 1
+    (let ((h (c-calloc (handle-bytes) 1)) (ed (c-open-dir (cat root "/ed") 0)) (out (c-open-dir (cat root "/out") 0)))
+      (c-state h (handle-bytes) 1)
+      (ffi-write-i32 h (ed-fd-at) ed)
+      (cond
+        ((not (and (intact root) (fx>= ed 0) (fx>= out 0))) 2)
+        ((not (unlinks h root (hostile root))) 3)
+        ((not (progn (c-unlink-staged h 0) (c-unlink-staged 0 (cstr "kept")) (intact root))) 4)
+        ((not (commits out root (hostile root))) 5)
+        ((not (and (fx= (c-commit out 0 (cstr "evil") 4) -1) (fx= (c-commit -1 (cstr "new") (cstr "evil") 4) -1) (intact root))) 6)
+        ;; A plain name still works in both, also one that only looks like a path, and one of the longest length.
+        ((not (and (fx= (c-commit out (cstr "..new") (cstr "data") 4) 0) (equal (file-at (cat root "/out/..new")) "data") (fx= (names-in (cat root "/out")) 3))) 7)
+        ((not (and (fx= (c-commit out (cstr (many "x" 255)) (cstr "long") 4) 0) (equal (file-at (cat root "/out/" (many "x" 255))) "long"))) 8)
+        ((not (progn (write-file (cat root "/ed/vec_staging/..new") "staged") (c-unlink-staged h (cstr "..new")) (intact-staging root))) 9)
+        ((not (progn (c-unlink-staged h (cstr "kept")) (equal (file-at (cat root "/ed/vec_staging/kept")) "(absent)"))) 10)
+        ((not (and (fx= (c-close ed) 0) (fx= (c-close out) 0))) 11)
+        (t 0)))))
+(def- intact-staging ((root str)) -> bool (!fs-ro !try)
+  (and (fx= (names-in (cat root "/ed/vec_staging")) 2) (equal (file-at (cat root "/ed/vec_staging/kept")) "kept")))
+
+;; Entry point: an empty folder for the tree.
+(def main () -> i64 (!io !ffi !fs !fs-ro !try)
+  (let ((r (checks (cadr (sys-argv))))) (print (cat "guard " (str r))) (if (fx= r 0) 0 1)))

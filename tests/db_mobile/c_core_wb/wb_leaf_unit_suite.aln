@@ -1,7 +1,7 @@
 ;;; tests/db_mobile/c_core_wb/wb_leaf_unit_suite.aln -- Unit and edge cases of adm_{core,store}_leaf_s through their C ABI:
 ;;; the store, open, recovery and sealing waves, and the entry point. Run by c_core_suite.aln with a scratch directory.
 ;;;
-;;; Offsets of AdmEdClass, AdmCacheSlot and AdmLogLedger are those that adm_store_posix.c, which is linked, asserts statically.
+;;; Offsets of AdmEdClass, AdmCacheSlot and AdmLogLedger are those that adm_store_posix_s.als, which is linked, asserts statically.
 ;;; The checks live in c_core_wb/wb_leaf_unit_*.aln.
 
 (import wb_base :only (arena-open arena-reset arena-close steps))

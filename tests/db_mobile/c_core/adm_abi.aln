@@ -1,7 +1,7 @@
 ;;; tests/db_mobile/c_core/adm_abi.aln -- The C ABI facts that the native db_mobile suites rely on, as one table.
 ;;;
 ;;; The table is Alien data: a C name is a string, and everything else is a symbol, a number or a list. adm_abi_check.aln spells
-;;; every row as C11 static assertions against ext/db_mobile/core/adm_core.h, the two core sources and the system headers, so a
+;;; every row as C11 static assertions against ext/db_mobile/core/adm_core.h, adm_core.c and the system headers, so a
 ;;; row that no longer matches its header fails to compile. The rows of the leaves are compared with the headers that the compiler writes. The suites also use some of these offsets as plain numbers.
 ;;; The macros below turn a function row into the callback, the import or the call of a suite, so what Alien passes is the
 ;;; signature that the C compiler has compared with the declaration.
@@ -108,8 +108,9 @@
       ("ADM_CMD_SEAL_CALL" 20) ("ADM_CMD_EXT_CALL" 21) ("ADM_DB_LIVE" 0) ("ADM_DB_CLOSING" 1) ("ADM_DB_DRAINING" 2)
       ("ADM_DB_DRAINED" 3) ("ADM_DB_CLOSED" 4) ("ADM_DB_POISONED" 5) ("ADM_MAX_LIVE_DBS" 64)))
 
-  ;; Rows of the structs that adm_store_posix.c keeps private, and of the system struct that only it uses, for the suite that
-  ;; calls its static functions. adm_abi_check.aln compiles these rows against that file.
+  ;; Rows of the records that adm_store_posix_s.als keeps private, and of the system struct that only it uses, for the suite that
+  ;; calls its private leaves. adm_abi_check.aln compiles these rows against posix_cases/wb_adapter.aln, whose C text for the
+  ;; fixtures pins the same records to the offsets that the leaf uses.
   (def- store-rows () -> (list any)
     '(("EdFlow" 56 ("s" 0 8) ("name" 8 8) ("dir" 16 8) ("fd" 24 12) ("mode" 36 1) ("cls" 37 1) ("budget" 40 8) ("files" 48 8))
       ("EdManPref" 104 ("fd" 0 8) ("idx_sfd" 8 4) ("m" 16 80))
@@ -125,7 +126,7 @@
       ((ior "PROT_READ" "PROT_WRITE") 3) ((ior "MAP_PRIVATE" "MAP_ANONYMOUS") (34 34 4098))
       ("EACCES" 13) ("EOVERFLOW" (75 75 84)) ("EDQUOT" (122 122 69)) ("ELOOP" (40 40 62)) ("ENOTDIR" 20) ("EISDIR" 21) ("ENXIO" 6)
       ("EINVAL" 22) ("ENOMEM" 12) ("EOPNOTSUPP" (95 95 102)) ("ENOLCK" (37 37 77)) ("EEXIST" 17) ("ESPIPE" 29) ("EBADF" 9)
-      ("EROFS" 30) ((sizeof (named "k_errnos")) 68) ("_SC_PAGESIZE" (30 30 29)) ((sizeof "pthread_attr_t") (56 64 64))))
+      ("EROFS" 30) ("_SC_PAGESIZE" (30 30 29)) ((sizeof "pthread_attr_t") (56 64 64))))
 
   ;; Rows (constant value). In a row that ends in <= the expression may be smaller: it is the size of a part of a buffer.
   (def- const-rows () -> (list any)
@@ -233,7 +234,7 @@
        ((ptr const i64) (ptr const u8) i64 i64 i64 (ptr const u8) i64))
       ("adm_s_seal_pack_req" i64 ((ptr u8) i64 i64 (ptr const i64) (ptr const u8) i64))))
 
-  ;; The private Apple hooks. adm_store_posix.c defines all four and adm_core.c declares the one that it calls.
+  ;; The private Apple hooks. adm_store_posix_s.als defines all four and adm_core.c declares the one that it calls.
   (def- memory-hook () -> (list any) '(("adm_apple_proc_available_memory" u64 ())))
   (def- hook-fns () -> (list any)
     (append (memory-hook)
@@ -271,7 +272,7 @@
   (def- num ((v any)) -> any (if (pairp v) (cons 'vec v) v))
 
   ;; (abi-table): the struct, constant, function and member type rows of adm_core.h, then those of adm_core.c, of
-  ;; adm_store_posix.c, of adm_core_leaf_s.h and of adm_store_leaf_s.h, as quoted data.
+  ;; the storage adapter, of adm_core_leaf_s.h and of adm_store_leaf_s.h, as quoted data.
   (defmacro abi-table ()
     `'((,(struct-rows) ,(const-rows) ,(fn-rows) ,(member-types))
        (,(private-rows) ,(private-consts) ,(append (memory-hook) (private-fns)) nil)

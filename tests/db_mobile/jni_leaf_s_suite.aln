@@ -14,11 +14,13 @@
 (import elf :as elf)
 (import linker_args :as la)
 (import result :as res)
+(import adm_posix_kit :as px)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
 (import jni_leaf_s_fixtures :as jf)
 (import host.jni_bridge :as bridge)
+(import native_aux.posix_headers :as ph)
 (import jni_mutants :as mutants)
 
 ;; Which shard this process is, as (k . n). Shard 0 of 1 means the whole suite, which is what
@@ -331,7 +333,8 @@
 ;; One run of tree's build_android_so.aln with the stand-in NDK under wd, whose linker's result is a copy of so.
 (def- stand-in-build ((root str) (tree str) (wd str) (so str) (map-p str) (log-p str) (objs str)) -> (tuple i64 str str) !exec
   (sh/exec-env (list (cons "ANDROID_NDK_HOME" (sh/path-join wd "stub-ndk")) (cons "ADM_MAP_CAPTURE" map-p)
-                     (cons "ADM_LOG_CAPTURE" log-p) (cons "ADM_OBJ_CAPTURE" objs) (cons "ADM_SO" so))
+                     (cons "ADM_LOG_CAPTURE" log-p) (cons "ADM_OBJ_CAPTURE" objs) (cons "ADM_SO" so)
+                     (cons "ADM_HEADERS" (sh/path-join wd "stand-in-headers.txt")))
                (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                      (sh/path-join tree "ext/db_mobile/android/build_android_so.aln")
                      "--api" "99" "--out" (sh/path-join wd "stub/libaliendb_mobile.so")) ""))
@@ -345,8 +348,20 @@
     (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && cp -R --parents ext/db_mobile lib/db_mobile \"$2\"" "_" root tree) "")
     (sh/exec-cmd (list "ln" "-s" (sh/path-join root "build/alien-ir-verify") bin) "")
     (write-file cc "#!/bin/sh\nprev=\nfor a in \"$@\"; do\n  if [ \"$prev\" = --out-obj ]; then : > \"$a\" || exit 1; fi\n  prev=$a\ndone\n")
-    (sh/exec-cmd (list "chmod" "+x" cc) "")
+    ;; The packager builds the storage adapter through alien-run, which here is the checkout's, with its library.
+    (write-file (sh/path-join bin "alien-run")
+                (cat "#!/bin/sh\nexec '" (sh/path-join root "build/alien-run") "' --lib-dir '" (sh/path-join root "lib") "' \"$@\"\n"))
+    (sh/exec-cmd (list "chmod" "+x" cc (sh/path-join bin "alien-run")) "")
     tree))
+
+;; The packager must not link a storage adapter whose ABI table differs from the headers of the device in one flag.
+(def- refuses-headers ((root str) (tree str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path (sh/path-join wd "stand-in-headers.txt")) (good (read-file path)) (out (sh/path-join wd "stub/libaliendb_mobile.so")) (old (read-file out))
+         (_ (write-file path (s/replace-all good "#define O_DIRECTORY 040000" "#define O_DIRECTORY 0200000")))
+         (r (stand-in-build root tree wd (sh/path-join wd "stand-in.so") (sh/path-join wd "refused.map") (sh/path-join wd "refused.log") (sh/path-join wd "refused_objs"))))
+    (write-file path good)
+    (or (and (fx= (at r 0) 1) (s/contains (at r 2) "is wrong for aarch64-linux-android: O_DIRECTORY is 65536 and not 16384") (equal old (read-file out)))
+        (progn (print-err (cat "[FAIL] build_android_so.aln with other headers: rc=" (str (at r 0)) " " (at r 1) (at r 2))) nil))))
 
 ;; Full JNI names of the exports that bridge/jni-exports describes, without their types.
 (def- export-names ((xs (list str))) -> (list str)
@@ -451,7 +466,8 @@
 ;; real, because build/alien compiled them before the stand-in saw them, so a test can look at their sections
 ;; one by one rather than trusting a flag to appear somewhere in the script. API 99 matches no real NDK, so
 ;; the stand-in is always the compiler found. For the library it writes a small good one that exports exactly
-;; the methods adm_jni.aln declares and carries DF_1_NOW with DF_1_NODELETE, which the packager reads.
+;; the methods adm_jni.aln declares and carries DF_1_NOW with DF_1_NODELETE, which the packager reads. Asked for
+;; the headers with -E, it prints those of posix_headers.aln.
 ;; Returns nil on failure.
 (def- capture-version-script ((root str) (wd str)) -> (? str) (!io !fs !fs-ro !exec)
   (let* ((ndk (sh/path-join wd "stub-ndk"))
@@ -464,7 +480,8 @@
          (_ (write-file so (asi/so-with-flags (bridge-names root) 9)))
          (_ (sh/mkdir-p bin))
          (_ (sh/mkdir-p objs))
-         (_ (write-file cc (cat "#!/bin/sh\n{ echo ==CALL==; echo \"$0\"; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } >> \"$ADM_LOG_CAPTURE\"\nprev=\nfor a in \"$@\"; do\n"
+         (_ (write-file (sh/path-join wd "stand-in-headers.txt") (ph/device-headers root "cc" nil)))
+         (_ (write-file cc (cat "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -E ] && { cat \"$ADM_HEADERS\"; exit; }; done\n{ echo ==CALL==; echo \"$0\"; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } >> \"$ADM_LOG_CAPTURE\"\nprev=\nfor a in \"$@\"; do\n"
                                 "  case $a in -Wl,--version-script=*) "
                                 "cp \"${a#*=}\" \"$ADM_MAP_CAPTURE\" || exit 1 ;; "
                                 "*.o) [ -f \"$a\" ] && [ -s \"$a\" ] && cp \"$a\" \"$ADM_OBJ_CAPTURE/\" ;; esac\n"
@@ -568,11 +585,11 @@
       ((not (check-captured-build wd))
        (progn (print-err "[FAIL] build_android_so.aln captured objects or link line lost section collection") -1))
       ((not (let ((tree (quick-tree root wd)))
-              (and (refuses-extra-export root tree wd) (refuses-finished-lib root tree wd)
+              (and (refuses-headers root tree wd) (refuses-extra-export root tree wd) (refuses-finished-lib root tree wd)
                    (refuses-unreadable root tree wd))))
        -1)
       (t
-       (print "[OK] jni_leaf_s_test (captured Android build: sections, one runtime, collected link line; bad exports refused)")
+       (print "[OK] jni_leaf_s_test (captured Android build: sections, one runtime, collected link line; other headers and bad exports refused)")
        (link-version-script wd map-p objs)))))
 
 ;; adm_db_vec_reopen_file is a C API that the JNI surface never calls. Its module has default visibility, so only the version
@@ -654,8 +671,7 @@
                (r4c (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file"
                                        (sh/path-join core-dir "adm_core_s.aln") "--out-obj" cs-o)
                                  ""))
-               (r5 (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_store_posix.c")
-                                                 "-o" sp-o)) ""))
+               (r5 (sh/exec-cmd (px/build-argv root htgt nil nil sp-o) ""))
                (r6 (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_core.c")
                                                  "-o" co-o)) ""))
                (r7 (sh/exec-cmd (bridge/state-argv root htgt st-o) ""))

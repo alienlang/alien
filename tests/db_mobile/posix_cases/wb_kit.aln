@@ -1,6 +1,6 @@
 ;;; tests/db_mobile/posix_cases/wb_kit.aln -- What every part of the POSIX adapter whitebox shares: test rows, blocks, files, the
 ;;; words of wb_hooks.als, and stores, handles, editions and codecs of ext/db_mobile/core. The parts call the static functions
-;;; of adm_store_posix.c, which the runner makes global. A part returns 0, or the code of its first check that fails.
+;;; of adm_store_posix_s.als, which the runner makes global. A part returns 0, or the code of its first check that fails.
 ;;;
 ;;; The end of this module exports the few helpers that the C fixtures in the same program still call.
 
@@ -35,6 +35,7 @@
   (extern-c kit-rewinddir "rewinddir" ((dir c-ptr)) -> void)
   (extern-c kit-readdir "readdir" ((dir c-ptr)) -> c-ptr)
   (extern-c kit-closedir "closedir" ((dir c-ptr)) -> i32)
+  (extern-c kit-pwrite-hook "adm_test_pwrite_hook" () -> c-ptr)
   (extern-c kit-hook-word "wb_word" ((i i64)) -> c-ptr)
 
   (extern-c kit-store-init "adm_store_init" ((st c-ptr) (root c-ptr) (container c-ptr)) -> i32)
@@ -46,12 +47,12 @@
   (extern-c kit-run-flow "run_flow" ((f c-ptr) (kind i64) (flags i64)) -> i32)
   (extern-c kit-open-and-run "open_and_run" ((f c-ptr) (kind i64) (flags i64)) -> i32)
   (extern-c kit-classify "classify_edition_internal"
-            ((st c-ptr) (dir i32) (enc c-str) (ed c-str) (out c-ptr) (out-fd c-ptr) (lazy bool) (rw bool) (h c-ptr) (saw c-ptr)) -> i32)
-  (extern-c kit-record-quarantine "record_data_quarantine" ((st c-ptr) (fd i32) (enc c-str) (id c-str)) -> void)
+            ((st c-ptr) (dir i64) (enc c-str) (ed c-str) (out c-ptr) (out-fd c-ptr) (hints i64) (h c-ptr) (saw c-ptr)) -> i32)
+  (extern-c kit-record-quarantine "record_data_quarantine" ((st c-ptr) (fd i64) (enc c-str) (id c-str)) -> void)
   (extern-c kit-write-failed "check_disk_write_failed" ((st c-ptr) (fd i32) (enc c-str) (id c-str) (diff c-ptr)) -> bool)
   (extern-c kit-open-reg "open_reg_in_ed" ((dir i32) (nm c-str) (acc i32) (site i32) (size c-ptr) (dirty c-ptr)) -> i32)
   (extern-c kit-pread-all "pread_all" ((fd i32) (p c-ptr) (n u64) (off u64) (got c-ptr) (err c-ptr)) -> i32)
-  (extern-c kit-read-bounded "read_file_bounded" ((st c-ptr) (dir i32) (nm c-str) (p c-ptr) (cap u64) (got c-ptr)) -> i32)
+  (extern-c kit-read-bounded "read_file_bounded" ((st c-ptr) (dir i64) (nm c-str) (p c-ptr) (cap u64) (got c-ptr)) -> i32)
   (extern-c kit-engine-files "adm_store_handle_list_engine_files" ((h c-ptr) (names c-ptr) (cap u64) (count c-ptr)) -> i32)
   (extern-c kit-read-small "adm_store_handle_read_small_ro"
             ((h c-ptr) (nm c-str) (max u64) (p c-ptr) (cap u64) (size c-ptr) (got c-ptr)) -> i32)
@@ -210,7 +211,7 @@
   ;; Names of the words in wb_hooks.als, in the order of its table.
   (def- hook-names () -> (list any)
     '(n-stats bad-closes fail-stat fail-read fail-close space-calls space-fail pick-ino pick-fault pick-stats negative-size track
-      sync-count sync-kinds sync-mode sync-fd sync-closed sync-file sync-dir fail-readdir delete-thread))
+      sync-count sync-kinds sync-mode sync-fd sync-closed sync-file sync-dir fail-readdir delete-thread fail-calloc))
   ;; Position of name n in xs.
   (def- hook-index ((n any) (xs (list any)) (i i64)) -> i64
     (cond ((null xs) (error (cat "no hook word " (str n)))) ((eq (car xs) n) i) (t (hook-index n (cdr xs) (fx+ i 1)))))
@@ -221,7 +222,7 @@
   (defmacro hook! (n v) (list 'ffi-write-i64 (list 'posix_cases.wb_kit/hook-word (hook-index n (hook-names) 0)) 0 v))
 
   ;; Sends every store write to callback p, or with 0 to pwrite(2) again.
-  (def pwrite-hook! ((p int)) -> i64 !ffi (ffi-write-ptr (tf/c-symbol "g_adm_test_pwrite_hook") 0 p) 0)
+  (def pwrite-hook! ((p int)) -> i64 !ffi (ffi-write-ptr (kit-pwrite-hook) 0 p) 0)
 
   ;; ---- Stores and faults ----
 
@@ -312,7 +313,7 @@
 
   ;; classify_edition_internal without the lazy hint.
   (def classify ((st int) (dir i64) (enc str) (ed str) (out int) (out-fd int) (rw bool) (h int) (saw int)) -> i64 !ffi
-    (kit-classify st dir enc ed out out-fd nil rw h saw))
+    (kit-classify st dir enc ed out out-fd (if rw 2 0) h saw))
   ;; record_data_quarantine.
   (def record-quarantine ((st int) (fd i64) (enc str) (id str)) -> i64 !ffi (kit-record-quarantine st fd enc id) 0)
   ;; check_disk_write_failed as (quarantined . from another boot).

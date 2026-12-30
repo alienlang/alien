@@ -8,7 +8,7 @@
 
 #include "adm_core.h"
 
-uint64_t adm_apple_proc_available_memory(void); /* Private Apple hook, defined in adm_store_posix.c. */
+uint64_t adm_apple_proc_available_memory(void); /* Private Apple hook, defined in adm_store_posix_s.als. */
 
 /* Typed Alien-S leaf forward declarations (hidden, verbatim --emit-header lines). */
 #if defined(__GNUC__) || defined(__clang__)
@@ -1011,7 +1011,7 @@ static int32_t adm_db_create_impl(AdmShell *shell, const char *db_name, int32_t 
     if (!shell_check_direct_owner(shell)) return ADM_ERR_LOCKED;
     if (!shell->thread_started) return ADM_ERR_UNSUPPORTED_PLATFORM;
     if (seal_cfg != NULL && !shell->has_seal_ops) return ADM_ERR_UNSUPPORTED_PROFILE;
-    /* The leaf reads the config itself. adm_leaf_s.h pins its eight words. */
+    /* The leaf reads the config itself. adm_abi.aln pins its eight words. */
     if (seal_cfg != NULL && adm_s_seal_key_cfg_check((const int64_t *)(const void *)seal_cfg) != 0) return ADM_ERR_BAD_ARG;
 
     int64_t ch_in[4] = { (int64_t)heap_budget, (int64_t)shell->default_heap_budget,

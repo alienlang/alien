@@ -7,7 +7,7 @@
 (import posix_cases.wb_kit :only (expect steps with-blocks hook!))
 (import posix_cases.wb_kit :as k)
 
-(extern-c delete-edition "delete_edition_contents_except_depth" ((st c-ptr) (fd i32) (keep c-ptr) (staging bool)) -> i32)
+(extern-c delete-edition "delete_edition_contents_except_depth" ((st c-ptr) (fd i64) (keep c-ptr) (staging bool)) -> i32)
 (extern-c delete-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c delete-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
 (extern-c delete-munmap "munmap" ((p c-ptr) (n u64)) -> i32)

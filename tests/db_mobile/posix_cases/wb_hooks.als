@@ -1,5 +1,5 @@
-;;; tests/db_mobile/posix_cases/wb_hooks.als -- What stands between adm_store_posix.c and libc in the POSIX adapter whitebox.
-;;; The runner sends the adapter's own calls of close, pread, fstat, fstatat, fstatvfs, fdatasync, fsync and readdir here. Each
+;;; tests/db_mobile/posix_cases/wb_hooks.als -- What stands between adm_store_posix_s.als and libc in the POSIX adapter whitebox.
+;;; The runner sends the adapter's own calls of close, pread, fstat, fstatat, fstatvfs, fdatasync, fsync, readdir and calloc here. Each
 ;;; hook fails, changes or records a call as the words below say, and otherwise forwards it. These are leaves because some calls
 ;;; come from small threads that an Alien runtime does not know. The suite reads and writes the words through wb_word.
 ;;;
@@ -14,6 +14,7 @@
 (extern-leaf c-fdatasync "fdatasync" ((fd i32)) -> i32)
 (extern-leaf c-fsync "fsync" ((fd i32)) -> i32)
 (extern-leaf c-readdir "readdir" ((dir i64)) -> i64)
+(extern-leaf c-calloc "calloc" ((k u64) (n u64)) -> i64)
 (extern-leaf c-fcntl "fcntl" ((fd i32) (cmd i32)) -> i32)
 (extern-leaf c-errno "errno_cell" () -> i64)
 (extern-leaf delete-contents "delete_edition_contents_except_depth" ((st i64) (fd i32) (keep i64) (staging i32)) -> i32)
@@ -45,14 +46,16 @@
 (static-buf sync_dir 144 :align 8)
 ;; Makes readdir fail with EIO.
 (static-i64 fail_readdir 0)
+;; Position of the calloc that returns NULL, counting from 1; 0 is none.
+(static-i64 fail_calloc 0)
 
 ;; Addresses of the words, in the order of hook-names in wb_kit.aln, and last that of the thread body below.
-(static-data words (array u64 21)
+(static-data words (array u64 22)
   ((static-addr n_stats) (static-addr bad_closes) (static-addr fail_stat) (static-addr fail_read) (static-addr fail_close)
    (static-addr space_calls) (static-addr space_fail) (static-addr pick_ino) (static-addr pick_fault) (static-addr pick_stats)
    (static-addr negative_size) (static-addr track) (static-addr sync_count) (static-addr sync_kinds) (static-addr sync_mode)
    (static-addr sync_fd) (static-addr sync_closed) (static-addr sync_file) (static-addr sync_dir) (static-addr fail_readdir)
-   (leaf-addr wb_delete_thread))
+   (leaf-addr wb_delete_thread) (static-addr fail_calloc))
   :ro)
 
 ;; Address i of the table.
@@ -153,6 +156,14 @@
 ;; fdatasync(2) and fsync(2).
 (def wb_fdatasync ((fd i32)) -> i32 (call-leaf note fd 1) (return (call-leaf c-fdatasync fd)))
 (def wb_fsync ((fd i32)) -> i32 (call-leaf note fd 2) (return (call-leaf c-fsync fd)))
+
+;; calloc(3).
+(def wb_calloc ((k u64) (n u64)) -> i64
+  (if (!= (static-get fail_calloc) 0)
+    (progn
+      (static-set! fail_calloc (- (static-get fail_calloc) 1))
+      (if (= (static-get fail_calloc) 0) (return 0))))
+  (return (call-leaf c-calloc k n)))
 
 ;; readdir(3). It also fails when errno is set before the call, and sets errno after a success, so the adapter must clear it.
 (def wb_readdir ((dir i64)) -> i64
