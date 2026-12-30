@@ -1,0 +1,206 @@
+;;; Exact-limit adversarial checks for pure Alien lib/ml_mobile parsers and packers.
+;;; Each case sits on a documented boundary that the broader fixtures only approach from one side,
+;;; and each failure keeps its own name so a single-token fault cannot hide behind a sibling check.
+(module runtime.lib_mlm_adv
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ggml_stream :as gm)
+  (import ml_mobile.gguf_stream :as gs)
+  (import ml_mobile.packer_plan :as pp)
+  (import ml_mobile.packer_vision :as pv)
+  (import ml_mobile.ref_tok :as rt)
+  (import ml_mobile.ref_vision :as rv)
+  (import ml_mobile.safetensors_stream :as st)
+  (import str :as s)
+  (export run)
+
+  ;; Report one integer mismatch and return 1 so the independent checks keep running.
+  (def- expect-i64 ((label str) (got i64) (want i64)) -> i64 !io
+    (if (fx= got want) 0
+      (progn (print-err (cat "[FAIL] lib_mlm adv2 " label ": expected " (str want) ", got " (str got))) 1)))
+
+  ;; Report one string mismatch and return 1.
+  (def- expect-str ((label str) (got str) (want str)) -> i64 !io
+    (if (equal got want) 0
+      (progn (print-err (cat "[FAIL] lib_mlm adv2 " label ": expected '" want "', got '" got "'")) 1)))
+
+  ;; Report one optional-string mismatch, where nil is the accepted verdict.
+  (def- expect-opt ((label str) (got (? str)) (want (? str))) -> i64 !io
+    (if (equal got want) 0
+      (progn (print-err (cat "[FAIL] lib_mlm adv2 " label ": expected " (str want) ", got " (str got))) 1)))
+
+  ;; Report one integer-list mismatch and return 1.
+  (def- expect-list ((label str) (got (list i64)) (want (list i64))) -> i64 !io
+    (if (equal got want) 0
+      (progn (print-err (cat "[FAIL] lib_mlm adv2 " label ": expected " (str want) ", got " (str got))) 1)))
+
+  ;; A minimal valid package specification carrying the given optional sections, so pack-error reaches them.
+  (def- spec-with ((extras (list af/AmpkExtra))) -> af/AmpkSpec
+    (af/make-ampkspec "g" (ad/zeros 512)
+                      (list (af/make-ampktensor 0 0 (list 1) 0 (ad/zeros 4) "")) "" "" "" extras))
+
+  ;; The u64 mapping threshold, the last META field, the widest optional alignment, and a 2^40 stream.
+  (def- check-format () -> i64 !io
+    (let* ((wide (cat (ad/le32 7) (ad/le32 134217727)))
+           (stream (af/build-stream-prefix "g" "" nil (ad/zeros 512) "" (ad/zeros 16) (ad/zeros 16)
+                                           (ad/zeros 16) 1099511562240)))
+      (fx+ (expect-i64 "u64-at hi just below the 2^59 mapping threshold keeps its exact value"
+                       (ad/u64-at wide 0) 576460748008456199)
+        (fx+ (expect-opt "META field at offset 508 is writable" (af/meta-error (list (cons 508 1)) 0) nil)
+          (fx+ (expect-opt "optional section alignment exponent 16 is accepted"
+                           (af/pack-error (spec-with (list (af/make-ampkextra 7 16 "x" nil)))) nil)
+               (expect-str "streaming file size of exactly 2^40 is refused by the size rule"
+                           (car (cdr stream)) "output AMPK file size reaches 2^40 bytes"))))))
+
+  ;; A GGUF length-prefixed string.
+  (def- gstr ((v str)) -> str (cat (ad/le64 (len v)) v))
+
+  ;; A GGUF header prefix with the given tensor and KV counts, followed by body.
+  (def- gguf ((nt i64) (nk i64) (body str)) -> str
+    (bytes-concat (list "GGUF" (ad/le32 3) (ad/le64 nt) (ad/le64 nk) body)))
+
+  ;; One GGUF KV entry with a raw payload.
+  (def- gguf-kv ((key str) (vt i64) (payload str)) -> str
+    (bytes-concat (list (gstr key) (ad/le32 vt) payload)))
+
+  ;; One one-dimensional F32 tensor descriptor named t at the given relative offset.
+  (def- gguf-tensor ((dim i64) (roff i64)) -> str
+    (bytes-concat (list (gstr "t") (ad/le32 1) (ad/le64 dim) (ad/le32 0) (ad/le64 roff))))
+
+  ;; The parser's error text, or "" when it accepted the header.
+  (def- gguf-err ((b str)) -> str (car (cdr (gs/gguf-parse-header b))))
+
+  ;; Whether the first KV of an accepted header carries a usable integer (1), does not (0), or is absent (-1).
+  (def- gguf-first-ival-ok ((b str)) -> i64
+    (let* ((r (gs/gguf-parse-header b))
+           (h (cdr (cdr r))))
+      (cond
+        ((or (not (car r)) (null h) (null (gs/ggufheader-kvs h))) -1)
+        ((gs/ggufkv-ival-ok (car (gs/ggufheader-kvs h))) 1)
+        (t 0))))
+
+  ;; The alignment and data offset of an accepted header, or a sentinel pair when the parser refused it.
+  (def- gguf-align-info ((b str)) -> (list i64)
+    (let* ((r (gs/gguf-parse-header b)) (h (cdr (cdr r))))
+      (if (or (not (car r)) (null h)) (list -1 -1)
+        (list (gs/ggufheader-alignment h) (gs/ggufheader-data-offset h)))))
+
+  ;; GGUF signed-integer range, alignment, count, dimension, and tensor-end limits at their exact values.
+  (def- check-gguf () -> i64 !io
+    (fx+ (expect-i64 "GGUF i64 KV at exactly 2^47 carries no usable integer"
+                     (gguf-first-ival-ok (gguf 0 1 (gguf-kv "k" 11 (cat (ad/le32 0) (ad/le32 32768))))) 0)
+      (fx+ (expect-list "GGUF general.alignment 65536 places data at 65536"
+                        (gguf-align-info (gguf 0 1 (gguf-kv "general.alignment" 4 (ad/le32 65536))))
+                        (list 65536 65536))
+        (fx+ (expect-str "GGUF tensor count 65536 is truncation, not a count refusal"
+                         (gguf-err (gguf 65536 0 "")) "need-more-bytes")
+          (fx+ (expect-str "GGUF dimension 2^31 is a malformed tensor directory"
+                           (gguf-err (gguf 1 0 (gguf-tensor 2147483648 0)))
+                           "malformed GGUF tensor directory")
+               (expect-str "GGUF tensor ending at exactly 2^48 exceeds the offset range"
+                           (gguf-err (gguf 1 0 (gguf-tensor 8 281474976710560)))
+                           "GGUF tensor offset/size exceeds 2^48 on 't'"))))))
+
+  ;; A safetensors file whose header JSON is js, length-prefixed exactly, followed by n zero data bytes.
+  (def- st-raw ((js str) (n i64)) -> str (cat (ad/le64 (len js)) (cat js (ad/zeros n))))
+
+  ;; The safetensors verdict: "" when accepted, else the error text.
+  (def- st-err ((b str)) -> str
+    (let ((r (st/st-parse-header b))) (if (car r) "" (car (cdr r)))))
+
+  ;; Safetensors header-length, rank, surrogate, and binary16-subnormal limits.
+  (def- check-safetensors () -> i64 !io
+    (let ((narrow (st/f32-bytes-to-f16 (ad/le32 855638017))))
+      (fx+ (expect-str "safetensors header length 100000000 is truncated, not out of range"
+                       (st-err (cat (ad/le64 100000000) "{}")) "truncated safetensors header")
+        (fx+ (expect-str "safetensors rank 8 tensor tiles its data section"
+                         (st-err (st-raw "{\"x\":{\"dtype\":\"F32\",\"shape\":[1,1,1,1,1,1,1,1],\"data_offsets\":[0,4]}}" 4)) "")
+          (fx+ (expect-str "safetensors lone low surrogate U+DFFF is a malformed header key"
+                           (st-err (st-raw "{\"\\udfff\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" 4))
+                           "malformed safetensors header key")
+                 (expect-i64 "binary32 exponent 102 just above the half tie narrows to the smallest binary16 subnormal"
+                             (if (car narrow) (ad/u16 (cdr narrow) 0) -1) 1))))))
+
+  ;; The dims of the only tensor in an accepted VAD file, or a sentinel when the parser refused it.
+  (def- vad-dims ((ts (list gm/GgmlWriteTensor))) -> (list i64)
+    (let* ((r (gm/ggml-parse-vad (gm/ggml-write-vad (gm/ggml-vad-hparams-for 16 16 16 16 16 16) ts)))
+           (m (cdr (cdr r))))
+      (if (or (not (car r)) (null m) (null (gm/ggmlvadmodel-tensors m))) (list -1)
+        (gm/ggmltensor-dims (car (gm/ggmlvadmodel-tensors m))))))
+
+  ;; The name length of the only tensor in an accepted VAD file, or -1 when the parser refused it.
+  (def- vad-name-len ((ts (list gm/GgmlWriteTensor))) -> i64
+    (let* ((r (gm/ggml-parse-vad (gm/ggml-write-vad (gm/ggml-vad-hparams-for 16 16 16 16 16 16) ts)))
+           (m (cdr (cdr r))))
+      (if (or (not (car r)) (null m) (null (gm/ggmlvadmodel-tensors m))) -1
+        (len (gm/ggmltensor-name (car (gm/ggmlvadmodel-tensors m)))))))
+
+  ;; A Whisper ggml header at the widest audio context, with no mel filterbank after it.
+  (def- whisper-ctx-header () -> str
+    (bytes-concat (list (ad/le32 (gm/ggml-magic)) (ad/le32 256) (ad/le32 4096) (ad/le32 64) (ad/le32 2)
+                        (ad/le32 1) (ad/le32 32) (ad/le32 64) (ad/le32 2) (ad/le32 1) (ad/le32 8) (ad/le32 1))))
+
+  ;; GGML tensor rank, tensor name, and Whisper audio-context limits.
+  (def- check-ggml () -> i64 !io
+    (fx+ (expect-list "ggml rank 4 tensor keeps all four dimensions"
+                      (vad-dims (list (gm/make-ggmlwritetensor "t" (list 1 1 1 1) 0 (ad/zeros 4))))
+                      (list 1 1 1 1))
+      (fx+ (expect-i64 "ggml tensor name of 256 bytes is accepted"
+                       (vad-name-len (list (gm/make-ggmlwritetensor (s/repeat "x" 256) (list 1) 0 (ad/zeros 4)))) 256)
+           (expect-str "Whisper audio context 4096 reaches the truncated mel header"
+                       (car (cdr (gm/ggml-parse-whisper (whisper-ctx-header))))
+                       "truncated Whisper mel filter header"))))
+
+  ;; A safetensors descriptor with only the shape the vision inference reads.
+  (def- st-desc ((name str) (shape (list i64))) -> st/StTensor
+    (st/make-sttensor name "F32" shape 0 0))
+
+  ;; The MLP size inferred for a tower at the FFN cap, or -1 when inference refused the shapes.
+  (def- inferred-ffn () -> i64
+    (let* ((h (st/make-stheader
+                (list (st-desc "vision_model.embeddings.patch_embedding.weight" (list 32 3 1 1))
+                      (st-desc "vision_model.embeddings.position_embedding.weight" (list 1 32))
+                      (st-desc "vision_model.encoder.layers.0.mlp.fc1.weight" (list 65536 32)))
+                nil 0 0))
+           (r (pv/vision-infer-config 7 h 1)) (c (cdr (cdr r))))
+      (if (or (not (car r)) (null c)) -1 (pv/viscfg-ffn c))))
+
+  ;; A GGUF string KV.
+  (def- kv-str ((key str) (v str)) -> gs/GgufKv (gs/make-ggufkv key 8 0 0 nil v 0 nil nil))
+
+  ;; A GGUF u32 KV.
+  (def- kv-int ((key str) (v i64)) -> gs/GgufKv (gs/make-ggufkv key 4 0 v t "" 0 nil nil))
+
+  ;; The planner verdict for a text header whose norm epsilon is exactly 2^-40. A sound epsilon lets
+  ;; planning reach the missing output norm, which names the stage that refused the header.
+  (def- epsilon-plan-err () -> str
+    (let* ((kvs (list (kv-str "general.architecture" "llama") (kv-int "llama.block_count" 1)
+                      (kv-int "llama.embedding_length" 32) (kv-int "llama.feed_forward_length" 32)
+                      (kv-int "llama.attention.head_count" 1)
+                      (gs/make-ggufkv "llama.attention.layer_norm_rms_epsilon" 6 0 0 nil "" 729808896 nil nil)))
+           (hdr (gs/make-ggufheader 3 kvs
+                                    (list (gs/make-gguftensor "token_embd.weight" (list 32 256) 0 0 32768))
+                                    0 32)))
+      (car (cdr (pp/text-plan-tasks hdr 0 1 8 1 0)))))
+
+  ;; Vision axis and FFN limits, a 256-byte whole token, and the text planner's epsilon floor.
+  (def- check-references () -> i64 !io
+    (let* ((axis (rv/vis-axis-coefs 268435456 268435456 0 5))
+           (piece (s/repeat "a" 256))
+           (tok (rt/init-reftok 1 (list (cons piece nil)) (list (list 0 0 0 0)) (vec) 0)))
+      (fx+ (expect-list "vision axis at 2^28 samples keeps its first tap window"
+                        (cons (car axis) (cdr axis)) (list 0 4194304 0 0))
+        (fx+ (expect-i64 "vision inference accepts an FFN size of 65536" (inferred-ffn) 65536)
+          (fx+ (expect-list "Llama whole-token hit covers a 256-byte piece"
+                            (rt/ref-bpe-piece tok piece) (list 0))
+               (expect-str "text planner epsilon 2^-40 reaches the tensor inventory"
+                           (epsilon-plan-err) "missing required GGUF tensor: output_norm.weight"))))))
+
+  ;; Run every exact-limit check without short-circuiting, then print the family marker on success.
+  (def run () -> i64 !io
+    (let ((fails (fx+ (check-format) (fx+ (check-gguf)
+                                        (fx+ (check-safetensors) (fx+ (check-ggml) (check-references)))))))
+      (if (fx= fails 0)
+        (print "[PASS] lib_mlm adv2: exact u64/META/stream, GGUF, safetensors, ggml, vision, tokenizer and planner limits")
+        nil)
+      fails)))
