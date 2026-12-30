@@ -237,6 +237,63 @@
                             (cat "rc-sw=" (str rc-sw2) " rc-kt=" (str rc-kt2) " errs=" err-sw2 err-kt2))))
               (fx+ f1 (fx+ f2 f3)))))))))
 
+;; Verify Swift/Kotlin classify nested `and`/`or` over bool fns and bool params as Bool, so
+;; deciding-value `or` and `null`/`eq`-nil checks stay faithful (no `false` for `"dflt"`).
+(def ws5a-test-render-sk-boolnest ((td str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat "(def is-ok ((x i64)) -> bool (fx> x 0))\n"
+                   "(def m-or-and-dflt ((a bool) (b bool)) (or (and a b) \"dflt\"))\n"
+                   "(def m-or-andcall ((x i64)) (or (and (is-ok x) (fx< x 10)) \"dflt\"))\n"
+                   "(def m-null-and ((a bool) (b bool)) (null (and a b)))\n"
+                   "(def m-null-orcall ((x i64)) (null (or (is-ok x) (fx< x 10))))\n"
+                   "(def m-eq-and-nil ((x i64)) (eq (and (is-ok x) (fx< x 10)) nil))\n"
+                   "(def main () (m-or-andcall 5))\n"))
+         (p (cat td "/render_sk_boolnest.aln")))
+    (bytes-write-file src p 420)
+    (bind (rc-sw out-sw err-sw) (ws5a-exec (list "./build/alien-render" "--lang" "swift" p))
+      (bind (rc-kt out-kt err-kt) (ws5a-exec (list "./build/alien-render" "--lang" "kotlin" p))
+        (let ((f1 (chk-indented "alien-render swift nested and/or over Bool fns and params"
+                        (and (fx= rc-sw 0)
+                             (has-substr-p out-sw "((a && b) ? true : \"dflt\")")
+                             (has-substr-p out-sw "((isOk(x) && x < 10) ? true : \"dflt\")")
+                             (has-substr-p out-sw "(a && b) != true")
+                             (has-substr-p out-sw "(isOk(x) || x < 10) != true")
+                             (has-substr-p out-sw "(isOk(x) && x < 10) != true")
+                             (not (has-substr-p out-sw "let __al_or"))
+                             (not (has-substr-p out-sw "== nil")))
+                        (cat "rc=" (str rc-sw) " err=" err-sw)))
+                  (f2 (chk-indented "alien-render kotlin nested and/or over Bool fns and params"
+                        (and (fx= rc-kt 0)
+                             (has-substr-p out-kt "(if ((a && b)) true else \"dflt\")")
+                             (has-substr-p out-kt "(if ((isOk(x) && x < 10L)) true else \"dflt\")")
+                             (has-substr-p out-kt "(a && b) != true")
+                             (has-substr-p out-kt "(isOk(x) || x < 10L) != true")
+                             (has-substr-p out-kt "(isOk(x) && x < 10L) != true")
+                             (not (has-substr-p out-kt "let { __al_or"))
+                             (not (has-substr-p out-kt "== null")))
+                        (cat "rc=" (str rc-kt) " err=" err-kt))))
+          (fx+ f1 f2))))))
+
+;; Build `n` effectful `or` defs (`m-or-0..`) plus a `main` entry for or-temp scaling checks.
+(def ws5a-orperf-src-loop ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    (cat acc "(def main () (m-or-0 1))\n")
+    (ws5a-orperf-src-loop (fx+ i 1) n
+      (cat acc "(def m-or-" (str i) " ((x i64)) (or (get-maybe x) \"dflt\"))\n"))))
+
+;; Verify Swift `or` temp allocation scales linearly: 2000 effectful ors render in <300ms
+;; (R2 quadratic allocation takes ~690ms on the same host).
+(def ws5a-test-render-sk-orperf ((td str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat "(def get-maybe ((x i64)) (if (fx> x 0) x nil))\n"
+                   (ws5a-orperf-src-loop 0 2000 "")))
+         (p (cat td "/render_sk_orperf.aln")))
+    (bytes-write-file src p 420)
+    (let ((t0 (sys-time-ns)))
+      (bind (rc out err) (ws5a-exec (list "./build/alien-render" "--lang" "swift" p))
+        (let* ((ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+               (ok (and (fx= rc 0) (fx< ms 300))))
+          (chk-indented "alien-render swift or-temp linear scaling (2000 ors <300ms)" ok
+            (cat "rc=" (str rc) " ms=" (str ms) " err=" err)))))))
+
 ;; Verify alien-lean and alien-verify preserve pure export-c proofs and reject pure calls to extern-c / ffi-*.
 (def ws5a-test-lean-verify ((td str)) -> i64 (!io !fs !exec)
   (let* ((good-src (cat "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n"
@@ -396,9 +453,11 @@
                            (fx+ (ws5a-test-render-sk-bool td)
                                 (fx+ (ws5a-test-render-sk-bidi td)
                                      (fx+ (ws5a-test-render-sk-orhyg td)
-                                          (fx+ (ws5a-test-lean-verify td)
-                                               (fx+ (ws5a-test-eval td)
-                                                    (ws5a-test-air td))))))))))
+                                          (fx+ (ws5a-test-render-sk-boolnest td)
+                                               (fx+ (ws5a-test-render-sk-orperf td)
+                                                    (fx+ (ws5a-test-lean-verify td)
+                                                         (fx+ (ws5a-test-eval td)
+                                                              (ws5a-test-air td))))))))))))
       (if (fx= fails 0)
         (progn
           (print "=== WS-5A Tools Parity: ALL PASSED ===")

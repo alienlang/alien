@@ -636,6 +636,9 @@
            ((and (equal hn "if") (fx>= (xar-proper-list-len args) 3))
             (and (xar-sw-bool-expr-p (cadr args) env stbl)
                  (xar-sw-bool-expr-p (car (cddr args)) env stbl)))
+           ((and (xar-str-eq2 hn "and" "or")
+                 (null (get (xar-env-rmap env) hn)))
+            (xar-sw-all-bool-args-p args env stbl))
            ((and (fx= (xar-proper-list-len args) 1)
                  (not (null (xar-sw-prescan-lookup (if kt "__kt_preds" "__sw_preds") hn env
                               stbl))))
@@ -1038,23 +1041,20 @@
     (if kt
       (cat "(if (" ca ") " rv " else " nil-s ")")
       (cat "(" ca " ? " rv " : " nil-s ")"))))
-;; True when rendered name `cand` is already claimed by a seeded top-level `def`/`defvar` in `rmap`.
-(def- xar-sw-rmap-rendered-p ((cand str) ks rmap) -> bool
-  (cond
-    ((null ks) nil)
-    ((equal (get rmap (car ks)) cand) t)
-    (t (xar-sw-rmap-rendered-p cand (cdr ks) rmap))))
-;; Pick the lowest unused `base_N` suffix avoiding locals, seeded top-level rendered names, and
-;; program-wide mangled names.
+;; Pick the lowest unused `base_N` suffix avoiding locals, seeded top-level names, and
+;; program-wide mangled names. All three checks are O(1) hash lookups: `used` holds locals,
+;; `rmap` holds seeded raws (direct collisions), and `kw` holds every program-wide rendered
+;; name under `out: ` (mangled collisions). No linear scan, so temp allocation stays O(1).
 (def- xar-sw-or-fresh-loop ((base str) (k i64) used rmap kw) -> str
   (let ((cand (cat base "_" (str k))))
     (if (or (has used cand)
-            (xar-sw-rmap-rendered-p cand (map-keys rmap) rmap)
+            (not (null (get rmap cand)))
             (and (not (null kw)) (has kw (cat "out: " cand))))
       (xar-sw-or-fresh-loop base (fx+ k 1) used rmap kw)
       cand)))
 ;; Allocate a hygienic `or` temp: unlike `xar-sw-env-alloc` (locals/imports only), the temp also
-;; avoids seeded top-level `def`/`defvar` rendered names and program-wide mangled names. The
+;; avoids seeded top-level `def`/`defvar` names and program-wide mangled names via O(1) hash
+;; lookups (no linear scan). The
 ;; returned env extends only `used`, so nested scopes keep resolving user references via `rmap`.
 (def- xar-sw-or-temp-alloc (env)
   (let* ((kw (xar-env-kw env))
@@ -1062,7 +1062,7 @@
          (rmap (xar-env-rmap env))
          (used (xar-env-used env))
          (taken (or (has used base)
-                    (xar-sw-rmap-rendered-p base (map-keys rmap) rmap)
+                    (not (null (get rmap base)))
                     (and (not (null kw)) (has kw (cat "out: " base)))))
          (tmp (if taken
                 (xar-sw-or-fresh-loop (xar-sw-unquote-ident base) 2 used rmap kw)
