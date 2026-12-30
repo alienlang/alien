@@ -273,18 +273,23 @@
   (def- denan-select-p ((ty ir/Ty) (op ir/FCmp) (cty ir/Ty) (ca ir/Expr) (cb ir/Expr) (a ir/Expr)) -> bool
     (and (if-match (ir/FEq) op t nil) (equal cty ty) (ec/expr-bit-eq-p ca cb) (ec/expr-bit-eq-p ca a)))
 
-  ;; Conservative `XSelect ty m a _` depth from operand depths: `dm` of the mask, `dca` and `dcb` of the operands it compares,
-  ;; and `da` and `db` of the arms.
-  (def- select-depth ((ty ir/Ty) (m ir/Expr) (dca i64) (dcb i64) (dm i64) (a ir/Expr) (da i64) (db i64)) -> i64
-    (let ((fused (lambda () -> i64 (if (fx> db da) (depth4 db dca dcb da) (depth4 dca dcb da db)))))
-      (match m
-        ((ir/XFCmp op cty ca cb)
-         (cond
-           ((denan-select-p ty op cty ca cb a) (depth2 da db))
-           ((and (not (ir/ty-vector-p ty)) (or (equal cty (ir/TF32)) (equal cty (ir/TF64)))) (funcall fused))
-           (t (plain-select-depth dm da db))))
-        ((ir/XICmp _ _ _ _) (if (ir/ty-vector-p ty) (plain-select-depth dm da db) (funcall fused)))
-        (_ (plain-select-depth dm da db)))))
+  ;; Conservative `XSelect ty m a b` depth from operand depths: `dm` of the mask, `dca` and `dcb` of the operands it compares,
+  ;; and `da` and `db` of the arms. A scalar mask select with a false `b` or a true `a` lowers to `and` / `orr`, which
+  ;; evaluates `m` first and the other arm one level deeper, whichever of the two is deeper.
+  (def- select-depth ((ty ir/Ty) (m ir/Expr) (dca i64) (dcb i64) (dm i64) (a ir/Expr) (b ir/Expr) (da i64) (db i64))
+      -> i64
+    (let* ((fused (lambda () -> i64 (if (fx> db da) (depth4 db dca dcb da) (depth4 dca dcb da db))))
+           (d (match m
+              ((ir/XFCmp op cty ca cb)
+               (cond
+                 ((denan-select-p ty op cty ca cb a) (depth2 da db))
+                 ((and (not (ir/ty-vector-p ty)) (or (equal cty (ir/TF32)) (equal cty (ir/TF64)))) (funcall fused))
+                 (t (plain-select-depth dm da db))))
+              ((ir/XICmp _ _ _ _) (if (ir/ty-vector-p ty) (plain-select-depth dm da db) (funcall fused)))
+              (_ (plain-select-depth dm da db)))))
+      (cond ((fx= (es/const-icmp-val b) 0) (imax d (depth2 dm da)))
+            ((fx= (es/const-icmp-val a) 1) (imax d (depth2 dm db)))
+            (t d))))
 
   ;; Guarded value `x` of `safe32`, `XFUn FFlush _ (XGuard _ x 0.0)`, which is evaluated without its guard, or `nil`.
   (def- safe32-inner ((op ir/FUn) (a ir/Expr)) -> (? ir/Expr)
@@ -305,7 +310,8 @@
        (let ((ta (build-dtree a))) (make-DTree (dt-d (if (null (safe32-inner op a)) ta (dt-kid ta 0))) ta nil nil)))
       ((ir/XSelect ty m a b)
        (let ((tm (build-dtree m)) (ta (build-dtree a)) (tb (build-dtree b)))
-         (make-DTree (select-depth ty m (dt-d (dt-kid tm 0)) (dt-d (dt-kid tm 1)) (dt-d tm) a (dt-d ta) (dt-d tb)) tm ta tb)))
+         (make-DTree (select-depth ty m (dt-d (dt-kid tm 0)) (dt-d (dt-kid tm 1)) (dt-d tm) a b (dt-d ta) (dt-d tb))
+           tm ta tb)))
       ((or (ir/XFCmp _ _ a b) (ir/XIBin _ _ a b) (ir/XICmp _ _ a b) (ir/XGuard _ a b) (ir/XInsert _ _ a b))
        (let ((ta (build-dtree a)) (tb (build-dtree b))) (make-DTree (depth2 (dt-d ta) (dt-d tb)) ta tb nil)))
       ((or (ir/XDelayRead _ a) (ir/XIUn _ _ a) (ir/XCvt _ _ _ a) (ir/XSplat _ a) (ir/XExtract _ _ a) (ir/XHadd _ a))
@@ -323,8 +329,8 @@
        (let ((da (expr-depth a)) (db (expr-depth b)))
          (match m
            ((or (ir/XFCmp _ _ ca cb) (ir/XICmp _ _ ca cb))
-            (let ((dca (expr-depth ca)) (dcb (expr-depth cb))) (select-depth ty m dca dcb (depth2 dca dcb) a da db)))
-           (_ (select-depth ty m 0 0 (expr-depth m) a da db)))))
+            (let ((dca (expr-depth ca)) (dcb (expr-depth cb))) (select-depth ty m dca dcb (depth2 dca dcb) a b da db)))
+           (_ (select-depth ty m 0 0 (expr-depth m) a b da db)))))
       ((or (ir/XFCmp _ _ a b) (ir/XIBin _ _ a b) (ir/XICmp _ _ a b) (ir/XGuard _ a b) (ir/XInsert _ _ a b))
        (depth2 (expr-depth a) (expr-depth b)))
       ((or (ir/XDelayRead _ a) (ir/XIUn _ _ a) (ir/XCvt _ _ _ a) (ir/XSplat _ a) (ir/XExtract _ _ a) (ir/XHadd _ a))
@@ -1156,7 +1162,7 @@
               (ma (mat-op (car pa) ctx ty (car (cdr pa)) 5)))
          (ops/emit-iun (car ma) op ty dst (cdr ma))))
       ((ir/XICmp op ty a rhs)
-       (let ((cv (ops/const-icmp-val e)))
+       (let ((cv (es/const-icmp-val e)))
          (if (fx>= cv 0)
            (buf/b-mov-u32 b 0 dst cv)
            (let* ((pa (eval-op b ctx env wrote a (dt-kid dt 0) depth))
@@ -1166,12 +1172,12 @@
              (ops/emit-icmp (car mb) op ty dst (cdr ma) (cdr mb))))))
       ((ir/XSelect ty m a rhs)
        (let ((tm (dt-kid dt 0)) (ta (dt-kid dt 1)) (tb (dt-kid dt 2))
-             (cm (ops/const-icmp-val m)))
+             (cm (es/const-icmp-val m)))
          (cond
            ((fx= cm 1) (eval-expr-dt b ctx env wrote a ta dst depth))
            ((fx= cm 0) (eval-expr-dt b ctx env wrote rhs tb dst depth))
            ((equal ty (ir/TMask))
-            (let ((ca (ops/const-icmp-val a)) (cb (ops/const-icmp-val rhs)))
+            (let ((ca (es/const-icmp-val a)) (cb (es/const-icmp-val rhs)))
               (cond
                 ((and (fx= ca 1) (fx= cb 0)) (eval-expr-dt b ctx env wrote m tm dst depth))
                 ((and (fx= ca 0) (fx= cb 1))

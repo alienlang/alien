@@ -5,6 +5,7 @@
 ;;;   - `XSelect`, `XGuard`/`FFlush`, `XCvt` (`CvtF32F64`/`CvtF64F32`/`CvtFI32`/`CvtS`),
 ;;;   - `KState` recurrences, `SFor` + `IMask`/`IClamp` table sums, floor + clamped index +
 ;;;     shadowed trailing locals, `XDelayRead`/`SDelayWrite`, `KParam`, `KConst`,
+;;;   - fixed regression kernels for reused local names and mask-select register pressure (`fuzz_regress.aln`),
 ;;;   - adversarial signals (`NaN`, `+Inf`, `-Inf`, subnormals `1e-42`, `+/-FLT_MAX`, square, rational ramp),
 ;;;     equal-time parameter events, and split-call invariance (`13 + 19 == 32` frames).
 ;;; Emits and audits the direct x86-64 and AArch64 objects plus `wasm_audit` unconditionally,

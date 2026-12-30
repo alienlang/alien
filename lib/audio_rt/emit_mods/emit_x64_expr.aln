@@ -14,7 +14,7 @@
     stepctx-with-accum stepctx-with-nn stepctx-with-twos stepctx-with-ymm stepctx-with-stride stepctx-with-accum-v4s
     stepctx-with-ib stepctx-with-kregs stepctx-with-r15 stepctx-vcap stepctx-gcap emit-pin-vconsts-for
     emit-store-slot emit-load-slot emit-loop-cmp emit-loop-inc
-    stmts-eval-depth step-outs-non-nan stmts-collect-nn stmts-collect-twos stmts-collect-ib
+    step-outs-non-nan stmts-collect-nn stmts-collect-twos stmts-collect-ib
     emit-hoist-stmts-for emit-hoist-stmts-cap emit-hoist-stmts-env
     emit-stmts emit-step-body emit-wire-to-xmm)
 
@@ -253,9 +253,6 @@
         ((wide-ty-p ctx ty) (enc/x-vmov256-rm b 16 dst (enc/RSP) off))
         ((ir/ty-vreg-p ty) (enc/x-vmov-rm b (ops/ty-vmov-kind ty t) dst (enc/RSP) off))
         (t (enc/x-mov-rm b (if (equal ty (ir/TI32)) 0 1) dst (enc/RSP) off)))))
-
-  ;; Re-export `stmts-eval-depth` from `emit_x64_ops`.
-  (def stmts-eval-depth ((ss (list ir/Stmt)) (acc i64)) -> i64 (ops/stmts-eval-depth ss acc))
 
   ;; ---- Direct-register & Wire helpers ----
 
@@ -790,7 +787,7 @@
   ;; Fast 1-instruction bitwise lowering for `TMask` `XSelect` with constant `ktrue`/`kfalse` arms (`and-m`/`or-m`/`not-m`).
   (def- eval-mask-select-to ((b enc/X64Buf) (ev Ev) (m ir/Expr) (a ir/Expr) (rhs ir/Expr) (dst i64) (depth i64))
       -> enc/X64Buf
-    (let* ((ca (ops/const-icmp-val a)) (cb (ops/const-icmp-val rhs))
+    (let* ((ca (es/const-icmp-val a)) (cb (es/const-icmp-val rhs))
            (bitop (lambda ((op ir/IBin) (x ir/Expr)) -> enc/X64Buf
                     (bind (b1 rm rx) (eval-bin-ops b ev m x (ir/TMask) (ir/TMask) depth)
                       (ops/emit-ibin b1 op (ir/TI64) dst rm rx)))))
@@ -950,12 +947,12 @@
         ((ir/XIBin op ty a rhs) (eval-ibin-to b ev op ty a rhs dst depth))
         ((ir/XIUn op ty a) (bind (b1 ra) (in-reg b ev a (tmp0-of ty) depth) (ops/emit-iun b1 op ty dst ra)))
         ((ir/XICmp op ty a rhs)
-         (case (ops/const-icmp-val e)
+         (case (es/const-icmp-val e)
            (0 (enc/x-alu-rr b 6 1 dst dst))
            (1 (enc/x-mov-ri32 b 1 dst -1))
            (else (bind (b1 ra rb) (eval-bin-ops b ev a rhs ty ty depth) (ops/emit-icmp b1 op ty dst ra rb)))))
         ((ir/XSelect ty m a rhs)
-         (case (ops/const-icmp-val m)
+         (case (es/const-icmp-val m)
            (1 (eval-expr-to b ev a dst depth))
            (0 (eval-expr-to b ev rhs dst depth))
            (else (if (equal ty (ir/TMask)) (eval-mask-select-to b ev m a rhs dst depth)
@@ -1352,7 +1349,7 @@
            (fx= (len (StepFix-reg-remap (cfix ctx))) 0) (fx>= n 4) (fx= (fxand n 1) 0)
            (when-some (wp (gemv/try-widen-sfor-vec8 vn n body (ev-env ev) splats))
              (and (fx>= (ra/lp-free-vregs-cap (ev-lp ev) (stepctx-vcap ctx)) (car (ra/stmts-peak-regs (cdr wp))))
-                  (fx<= (stmts-eval-depth (cdr wp) 1) 12) wp)))))
+                  (fx<= (ops/stmts-eval-depth (cdr wp) 1) 12) wp)))))
 
   ;; Emit `SLoopExit vn n test body`: a top-tested loop that leaves when the counter reaches `n` or `test` holds.
   (def- emit-sloop-exit ((b enc/X64Buf) (ev Ev) (gowners (map i64 (pair str ra/LocSlot))) (splats (map str bool))

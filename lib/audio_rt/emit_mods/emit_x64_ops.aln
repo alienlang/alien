@@ -26,7 +26,7 @@
     pow2-sh iexpr-g0-safe-p emit-iadd32 expr-ty simple-leaf-p ivar-reg
     ix-nonneg-p emit-clamp-gpr
     reserved-ib-name-p fits-i32-p sum-ib-key iexpr-bounds expr-i32-bounds stmts-collect-ib simplify-iexpr iexpr-var-tok iexpr-key ix-peel-const match-pack4-load collect-for-cse
-    const-icmp-val stmts-has-for-p prune-ixc peel-sib-scale stmts-uses-xvar-p
+    stmts-has-for-p prune-ixc peel-sib-scale stmts-uses-xvar-p
     ty-slot-bytes ty-vmov-kind emit-load-memsrc-w delay-after-c-p sched-free emit-hoist-kconsts filter-evict-regs
     expr-safe-in-p)
 
@@ -732,7 +732,9 @@
       ((or (ir/XFUn _ _ a) (ir/XIUn _ _ a) (ir/XCvt _ _ _ a) (ir/XSplat _ a) (ir/XExtract _ _ a) (ir/XHadd _ a))
        (expr-depth a))
       ((ir/XFma _ a b c) (dmax (expr-depth a) (dmax (fx+ 1 (expr-depth b)) (fx+ 2 (expr-depth c)))))
-      ((ir/XSelect _ m a b) (dmax (expr-depth a) (dmax (fx+ 1 (expr-depth b)) (fx+ 2 (expr-depth m)))))
+      ((ir/XSelect _ m a b)
+       ;; A false `b` lowers to `and`, which evaluates `m` first and `a` one level deeper.
+       (dmax (fx+ (if (fx= (es/const-icmp-val b) 0) 1 0) (expr-depth a)) (dmax (fx+ 1 (expr-depth b)) (fx+ 2 (expr-depth m)))))
       ((ir/XGuard _ a r) (dmax (expr-depth a) (fx+ 1 (expr-depth r))))
       ((ir/XInsert _ _ a v) (dmax (expr-depth a) (fx+ 1 (expr-depth v))))))
 
@@ -942,9 +944,6 @@
   ;; Match contiguous 4-float `XInsert` chain loading `rn[ix0..ix0+3]` -> `(rn . ix0)`, or `nil`.
   (def match-pack4-load ((ib (map str (pair i64 i64))) (e ir/Expr)) -> (? (pair str ir/IExpr))
     (es/match-pack4-load-with simplify-iexpr ib e))
-
-  ;; Constant-fold `(XICmp op (TI32|TI64) (XInt _ a) (XInt _ b))` -> `1` (true), `0` (false), or `-1` (dynamic).
-  (def const-icmp-val ((e ir/Expr)) -> i64 (es/const-icmp-val e))
 
   ;; True when evaluating `e` directly into `dst` never clobbers eval temps (`XMM0/XMM1`, `RSI/RDI`).
   (def simple-leaf-p ((env (map str ra/LocSlot)) (e ir/Expr)) -> bool

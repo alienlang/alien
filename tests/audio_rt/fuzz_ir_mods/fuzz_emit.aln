@@ -10,6 +10,7 @@
   (import audio_rt.emit_a64 :as ea)
   (import audio_rt.emit_x64 :as ex64)
   (import fuzz_ir_mods.fuzz_program :only (adv-in-ch0 adv-in-ch1 eval-fuzz-line fuzz-events gen-fuzz-program))
+  (import fuzz_ir_mods.fuzz_regress :only (gen-regress-program regress-count))
   (import fuzz_ir_mods.fuzz_contracts :only (check-c11-contract check-wasm-channels))
   (export FuzzGen fuzzgen-a64 fuzzgen-x64 fuzzgen-c11 fuzzgen-wf fuzzgen-wu gen-all-loop stimuli
           boundary-source compile-driver fuzz-js-drv)
@@ -18,16 +19,18 @@
   ;; while the direct x86-64 objects are paths, since the host linker takes files.
   (struct FuzzGen (a64 (list str)) (x64 (list str)) (c11 (list str)) (wf (list str)) (wu (list str)))
 
-  ;; Generate N=24 fuzzed programs (`fused` & `unfused`), verify audits + golden hex lines, emit objects.
+  ;; Generate N programs (`fused` & `unfused`), the last `regress-count` being fixed regression kernels, verify audits and
+  ;; golden hex lines, and emit objects.
   (def gen-all-loop ((i i64) (n i64) (rng i64) (tdir str)
                       (a64-objs (list str)) (x64-objs (list str)) (c-files (list str))
                       (wf (list str)) (wu (list str)))
       -> FuzzGen !fs
     (if (fx>= i n)
       (make-fuzzgen (reverse a64-objs) (reverse x64-objs) (reverse c-files) (reverse wf) (reverse wu))
-      (let* ((pfp (gen-fuzz-program i t rng))
+      (let* ((reg (fx- i (fx- n (regress-count))))
+             (pfp (if (fx< reg 0) (gen-fuzz-program i t rng) (cons (gen-regress-program reg i t) rng)))
              (pf (car pfp))
-             (pup (gen-fuzz-program i nil rng))
+             (pup (if (fx< reg 0) (gen-fuzz-program i nil rng) (cons (gen-regress-program reg i nil) rng)))
              (pu (car pup))
              (_ (if (not (null (sc/program-violations pf))) (error (cat "fuzz viol f " (str i) ": " (car (sc/program-violations pf)))) 0))
              (_ (if (not (null (sc/program-violations pu))) (error (cat "fuzz viol u " (str i) ": " (car (sc/program-violations pu)))) 0))

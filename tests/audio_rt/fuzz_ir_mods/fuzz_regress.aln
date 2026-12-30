@@ -1,0 +1,133 @@
+;;; tests/audio_rt/fuzz_ir_mods/fuzz_regress.aln -- fixed regression kernels run by fuzz_ir_test.aln in every lane.
+;;; Kernels 0 to 2 bind a non-finite local `x` in a sibling scope and later a top-level constant `x`: no control-flow
+;;; entry, exit or join may give the live local the constant's finite / non-NaN facts. LICM refuses to hoist such a name,
+;;; and both direct emitters also drop rebound names at the step-body boundary, so neither relies on the other alone.
+;;; Kernels 3 and 4 keep 24 `f32` locals live across five nested scalar mask selects with a constant arm (`and`, then
+;;; `orr`), so an underestimated eval depth would let expression temps overwrite live locals.
+(module fuzz_ir_mods.fuzz_regress
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import bridges.leaf_suite_helpers :only (map-l))
+  (import audio_rt.emit_a64_expr :as ex)
+  (import audio_rt.emit_x64_ops :as x64)
+  (export check-depth-contract regress-count gen-regress-program)
+
+  ;; Number of regression kernels.
+  (def regress-count () -> i64 5)
+
+  ;; Exact f32 constant.
+  (def- k32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; `v = v + u`.
+  (def- add-to ((v str) (u ir/Expr)) -> ir/Stmt (ir/SSet v (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar v) u)))
+
+  ;; `-(in0 + in0)`: NaN, -Inf or +Inf on the first stimulus frames, with the NaN sign bit set.
+  (def- hostile () -> ir/Expr
+    (ir/XFUn (ir/FNeg) (ir/TF32) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XIn 0))))
+
+  ;; A loop that only forces a loop entry and exit.
+  (def- spin () -> ir/Stmt (ir/SFor "k" 2 (list (add-to "acc" (k32 0.0)))))
+
+  ;; `if` join: the guard after it must still see that `x` may be non-finite.
+  (def- if-join () -> (list ir/Stmt)
+    (list (ir/SIf (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XInt (ir/TI32) 0) (ir/XInt (ir/TI32) 0))
+            (list (ir/SLet "x" (ir/TF32) (hostile))
+                  (ir/SIf (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 1) (k32 0.0)) (list (add-to "acc" (k32 1.0))) nil)
+                  (add-to "acc" (ir/XGuard (ir/TF32) (ir/XVar "x") (k32 0.25))))
+            nil)))
+
+  ;; Loop exit: `FCanon` after it must still canonicalize the negative NaN.
+  (def- for-exit () -> (list ir/Stmt)
+    (list (ir/SFor "o" 2
+            (list (ir/SLet "x" (ir/TF32) (hostile))
+                  (spin)
+                  (add-to "acc" (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32)
+                                  (ir/XCvt (ir/BitsFI) (ir/TF32) (ir/TI32)
+                                    (ir/XFUn (ir/FCanon) (ir/TF32) (ir/XVar "x")))))))))
+
+  ;; Loop entry (`SLoopExit`, vector): the guard inside the body must stay.
+  (def- exit-entry () -> (list ir/Stmt)
+    (let ((v4 (ir/TF32x4)))
+      (list (ir/SFor "o" 1
+              (list (ir/SLet "x" v4 (ir/XSplat v4 (hostile)))
+                    (ir/SLoopExit "k" 3 (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XIdx (ir/IVar "k")) (ir/XInt (ir/TI32) 0))
+                      (list (add-to "acc" (ir/XHadd v4 (ir/XGuard v4 (ir/XVar "x") (ir/XSplat v4 (k32 0.25))))))))))))
+
+  ;; Name of pressure local `i`.
+  (def- local-name ((i i64)) -> str (cat "a" (str i)))
+
+  ;; `x + y` on `f32`.
+  (def- add ((x ir/Expr) (y ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32) x y))
+
+  ;; `(in0 + in1) + (in0 + in1)`: every leaf takes its own eval slot, unlike a local already in a register.
+  (def- quad () -> ir/Expr (add (add (ir/XIn 0) (ir/XIn 1)) (add (ir/XIn 0) (ir/XIn 1))))
+
+  ;; Bind the pressure locals `i .. 23`, all frame-variant so none is hoisted.
+  (def- locals ((i i64)) -> (list ir/Stmt)
+    (if (fx>= i 24) nil
+      (cons (ir/SLet (local-name i) (ir/TF32) (add (ir/XIn 1) (k32 (f64 i)))) (locals (fx+ i 1)))))
+
+  ;; `sum + a_i + ... + a_23`.
+  (def- sum-locals ((i i64) (sum ir/Expr)) -> ir/Expr
+    (if (fx>= i 24) sum (sum-locals (fx+ i 1) (add sum (ir/XVar (local-name i))))))
+
+  ;; `n` nested scalar mask selects of the mask `m` around `x`, each with the constant arm `const`: the true arm when
+  ;; `or-p`, else the false arm.
+  (def- nest ((n i64) (or-p bool) (m ir/Expr) (const ir/Expr) (x ir/Expr)) -> ir/Expr
+    (if (fx= n 0) x
+      (let ((in (nest (fx- n 1) or-p m const x)))
+        (if or-p (ir/XSelect (ir/TMask) m const in) (ir/XSelect (ir/TMask) m in const)))))
+
+  ;; Five nested mask selects of a depth-1 mask, a constant arm and a depth-3 comparison, lowered to `and` (`or-p` nil)
+  ;; or `orr`, then the sum of every local.
+  (def- mask-select ((or-p bool)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (zero (ir/XInt (ir/TI32) 0))
+           (m (ir/XExtract (ir/TMask4) 0 (ir/XFCmp (ir/FLt) v4 (ir/XSplat v4 (ir/XVar "a0")) (ir/XSplat v4 (ir/XIn 0)))))
+           (deep (ir/XFCmp (ir/FLt) f32 (quad) (quad)))
+           (const (ir/XICmp (ir/IEqI) (ir/TI32) zero (ir/XInt (ir/TI32) (if or-p 0 1))))
+           (sel (nest 5 or-p m const deep)))
+      (append (locals 0)
+        (list (ir/SLet "p" (ir/TMask) sel)
+              (ir/SOut 0 (sum-locals 1 (ir/XVar "a0")))
+              (ir/SOut 1 (ir/XSelect f32 (ir/XVar "p") (k32 1.0) (k32 2.0)))))))
+
+  ;; Only an `and` / `orr` lowering needs an extra eval slot, on the arm that the other estimate rules leave short (on
+  ;; x86-64 just the `and` one). A mask select with two computed arms keeps the depth, and so the register pool and
+  ;; frame layout, of the plain select it lowers to.
+  (def check-depth-contract () -> bool
+    (let* ((m (ir/XVar "m"))
+           (deep (ir/XFCmp (ir/FLt) (ir/TF32) (quad) (quad)))
+           (flat (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XIn 1)))
+           (zero (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XInt (ir/TI32) 0) (ir/XInt (ir/TI32) 1)))
+           (bind (lambda ((a ir/Expr) (b ir/Expr)) -> (list ir/Stmt)
+                   (list (ir/SLet "p" (ir/TMask) (ir/XSelect (ir/TMask) m a b)))))
+           (ss (list (funcall bind deep flat) (funcall bind flat deep) (funcall bind deep zero)))
+           (got (append (map-l (lambda ((s (list ir/Stmt))) -> i64 (ex/stmts-eval-depth s 0)) ss)
+                        (map-l (lambda ((s (list ir/Stmt))) -> i64 (x64/stmts-eval-depth s 0)) ss))))
+      (if (equal got (list 3 3 4 4 5 5)) t
+        (error (cat "mask select eval depth expected (3 3 4 4 5 5), got " (str got))))))
+
+  ;; The body of shadowing kernel `i`, then the hoisted constant `x`.
+  (def- shadow-body ((i i64)) -> (list ir/Stmt)
+    (let ((xty (if (fx= i 2) (ir/TF32x4) (ir/TF32))))
+      (append (list (ir/SLet "acc" (ir/TF32) (k32 0.0)))
+        (append (case i (0 (if-join)) (1 (for-exit)) (else (exit-entry)))
+          (list (ir/SLet "x" xty (if (fx= i 2) (ir/XSplat xty (k32 1.5)) (k32 1.5)))
+                (ir/SOut 0 (ir/XVar "acc"))
+                (ir/SOut 1 (if (fx= i 2) (ir/XHadd xty (ir/XVar "x")) (ir/XVar "x"))))))))
+
+  ;; The body of regression kernel `i`.
+  (def- body-of ((i i64)) -> (list ir/Stmt)
+    (if (fx>= i 3) (mask-select (fx= i 4)) (shadow-body i)))
+
+  ;; Regression kernel `i`, named `adsp_fz_<idx>` like the random ones.
+  (def gen-regress-program ((i i64) (idx i64) (fused bool)) -> sc/Program
+    (let* ((st (ir/make-step "fz" (ir/SKFrame) 2 2 (body-of i)))
+           (kern (ir/make-kernel (cat "adsp_fz_" (str idx)) 64 2 2 (list 48000) 6 8 4 fused 65536
+                                 (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")) (list st)))
+           (ps (list (sc/make-paramspec 0 "p0" "g_params" 0 -2.0 2.0 0.5 t 0.0)
+                     (sc/make-paramspec 1 "p1" "g_params" 1 -2.0 2.0 0.5 t 0.0))))
+      (sc/program-build kern 0 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                        (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+)

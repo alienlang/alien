@@ -11,7 +11,7 @@
     emit-safe-f32 emit-safe-fsub-v4 emit-flush-f32-z emit-fbin emit-fma emit-fmsub emit-fun emit-guard emit-fcmp
     emit-pmax-denan emit-pmin-denan
     emit-ibin emit-iun emit-icmp emit-select emit-select-fcmp emit-select-icmp emit-denan emit-cvt
-    emit-splat emit-extract emit-insert emit-hadd const-icmp-val)
+    emit-splat emit-extract emit-insert emit-hadd)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.emit_shared :as es)
@@ -350,9 +350,6 @@
                 (b3 (buf/b-mov-u32 b2 0 g1 32767))
                 (b4 (buf/buf-emit b3 (enc/enc-subs-reg 0 (enc/REG-ZR) g0 g1))))
            (buf/buf-emit b4 (enc/enc-csel 0 dst g1 g0 (enc/CC-GT))))))))
-
-  ;; Constant-fold `(XICmp op (TI32|TI64) (XInt _ a) (XInt _ b))` -> `1` (true), `0` (false), or `-1` (dynamic).
-  (def const-icmp-val ((e ir/Expr)) -> i64 (es/const-icmp-val e))
 
   ;; Emit integer comparison `op` on `ra` and `rb` -> `w[dst]`.
   (def emit-icmp ((b buf/A64Buf) (op ir/ICmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
