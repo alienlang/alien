@@ -14,6 +14,7 @@
 (import mvc.sync :as sy)
 (import mvc.sync_broker :as sb)
 (import mvc.sync_server :as ss)
+(import mvc.repo_fast :as rf)
 
 (def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
 (def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
@@ -143,6 +144,25 @@
          (_4 (notes-to s 4 6 "x")) (o (come (client nil) s (NOW))) (_5 (stop s)) (_6 (copy k d)) (_7 (write-file f "2\n")) (s (start d f (NOW))) (_8 (notes-to s 4 6 "y")) (o2 (come o s (NOW))))
     (progn (chk "by hand: old clients are told" (same o2 s)) (stop s))))
 
+;; Whether a client without marks with this place gets no grant.
+(def- refused ((s ss/SyncServer) (g i64) (n i64) (now i64)) -> bool (!io !actors !fs-ro)
+  (match (ss/sync-server-grant s (ss/make-syncclientplace g n nil 0) (cat "grant-0123456789-" (str (ss/sync-mark-new))) 7 1 "sid-a" "feed" 4000000000 4000000000 now)
+    ((res/Ok _) nil) ((res/Err e) (fx>= (string-find e "ahead of the database" 0) 0))))
+;; The raise can't be written: the client that is ahead is refused, and told once the file can be written again.
+(def- t-unwritable ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
+  (let* ((d (cat r "/ro")) (dir (cat r "/ro.d")) (f (cat dir "/gen")) (_m (sh "mkdir \"$1\"" dir "")) (_ (create d)) (s (start d f (NOW))) (_1 (notes-to s 1 3 "a"))
+         (_2 (sh "chmod a-w \"$1\"" dir "")) (no (refused s 1 999 (NOW))) (kept (fx= (gen s) 1)) (_3 (sh "chmod u+w \"$1\"" dir "")) (yes (not (refused s 1 999 (NOW)))))
+    (progn (chk "unwritable: a client that is ahead is refused, and the db-gen stays" (and no kept))
+      (chk "unwritable: when the file can be written it is raised and the client gets its grant" (and yes (fx> (gen s) 1)))
+      (stop s))))
+
+;; A number's mark counts for that number only, however many changes without a mark came after it.
+(def- t-mark-row () -> bool
+  (let* ((packed (fx+ (fxshl 5 30) 77)) (at5 (rf/sync-place-pub 5 packed)) (at6 (rf/sync-place-pub 6 packed)) (far (rf/sync-place-pub (fx+ 5 65536) packed)) (farther (rf/sync-place-pub (fx+ 5 (fxshl 1 24)) packed)))
+    (progn (chk "mark row: the mark of its own number" (fx= (cdr at5) 77))
+      (chk "mark row: none for the next, nor 65,536 or 16 million changes later" (and (fx= (cdr at6) 0) (fx= (cdr far) 0) (fx= (cdr farther) 0)))
+      (chk "mark row: a mark has 30 bits" (fx= (rf/SYNC-MARK-MAX) 1073741823)))))
+
 ;; An old client that is ahead raises the db-gen once for each start. That also reaches the old ones that come later, and leaves those with marks alone.
 (def- t-ahead ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
   (let* ((d (cat r "/ahead")) (k (cat r "/ahead.kept")) (f (cat r "/ahead.gen")) (_ (create d)) (s (start d f (NOW))) (_1 (notes-to s 1 3 "a")) (_2 (stop s)) (_3 (copy d k))
@@ -155,8 +175,11 @@
       (sb/sync-detach (ss/syncserver-broker s) (cdr nr))
       (notes-to s 4 6 "y")
       (let ((l2 (come late s (NOW)))) (chk "ahead: an old one that comes later is told" (same l2 s)))
-      (ss/sync-server-grant s (ss/make-syncclientplace (gen s) 999 nil 0) "grant-0123456789-again" 7 1 "sid-a" "feed" 4000000000 4000000000 (fx+ (NOW) 50))
-      (chk "ahead: only once for each start" (fx= (gen s) g))
+      (let ((again (refused s (gen s) 999 (fx+ (NOW) 50))))
+        (progn (chk "ahead: only once for each start" (fx= (gen s) g))
+          ;; The one raise is used up, so nothing could tell this client: it gets no subscription.
+          (chk "ahead: an old client that can't be told any more is refused" again)))
+      (chk "ahead: and one that claims a db-gen far ahead" (refused s (fx+ g 9000000) 1 (fx+ (NOW) 50)))
       (stop s)
       ;; The database goes back once more, now to a db-gen that is lower than the one in the file.
       (copy k d)
@@ -252,6 +275,13 @@
 (def- t-refused ((r str)) -> bool (!fs !fs-ro !io !actors !try !exec)
   (let* ((d (cat r "/ref")) (f (cat r "/ref.gen")))
     (progn (create d) (chk "refused: file inside the database" (has-text (start-err d (cat d "/gen")) "outside"))
+      (sh "mkdir -p \"$1\" && ln -s \"$2\" \"$1/into\" && ln -s ../ref.gen \"$2/out\" && ln -s \"$2/target\" \"$1/to-a-file\"" (cat r "/ref.d") d)
+      (chk "refused: inside, with a slash at the end of the directory" (has-text (start-err (cat d "/") (cat d "/gen")) "outside"))
+      (chk "refused: inside, by way of .." (has-text (start-err d (cat r "/ref.d/../ref/gen")) "outside"))
+      (chk "refused: inside, by way of a link from outside" (has-text (start-err d (cat r "/ref.d/into/gen")) "outside"))
+      (chk "refused: inside, when the directory is named by a link" (has-text (start-err (cat r "/ref.d/into") (cat d "/gen")) "outside"))
+      (chk "refused: a link outside that points to a file inside" (has-text (start-err d (cat r "/ref.d/to-a-file")) "outside"))
+      (chk "refused: a link inside that points outside, since a restore replaces the link" (has-text (start-err d (cat d "/out")) "outside"))
       (write-file f "12x\n") (chk "refused: damaged file" (has-text (start-err d f) "doesn't hold a db-gen")) (chk "refused: it stays as it was" (equal (read-file f) "12x\n"))
       (write-file f "") (chk "refused: empty file" (has-text (start-err d f) "doesn't hold a db-gen"))
       (write-file f "41\n") (chk "refused: a good one is taken" (equal (start-err d f) "")) (chk "refused: above the file" (equal (read-file f) (cat (str (NOW)) "\n"))))))
@@ -260,4 +290,4 @@
   (let* ((r (at (sys-exec (list "/bin/sh" "-c" "d=$(mktemp -d -t mvc_sync_marks.XXXXXXXX) && printf %s \"$d\"") "") 1))) (if (fx> (len r) 4) r (error "no scratch directory"))))
 (def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
   (let ((r (scratch)))
-    (progn (t-plain r) (t-copy r) (t-by-hand r) (t-lag r) (t-ahead r) (t-uuid r) (t-unmarked r) (t-unknown r) (t-by-old r) (t-origin r) (t-broker) (t-random r 1 6) (t-refused r) (sh "rm -rf \"$1\"" r "") (print "MVC SYNC MARKS TESTS PASSED") 42)))
+    (progn (t-plain r) (t-copy r) (t-by-hand r) (t-lag r) (t-mark-row) (t-ahead r) (t-unwritable r) (t-uuid r) (t-unmarked r) (t-unknown r) (t-by-old r) (t-origin r) (t-broker) (t-random r 1 6) (t-refused r) (sh "rm -rf \"$1\"" r "") (print "MVC SYNC MARKS TESTS PASSED") 42)))

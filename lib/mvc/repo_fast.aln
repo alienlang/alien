@@ -825,8 +825,8 @@
 
   ;; -- The place of a live-sync channel: its number and a random mark, so that the same number after a restore isn't taken for the same change --
 
-  ;; Largest mark: 44 random bits. 0 stands for an unknown one.
-  (def SYNC-MARK-MAX () -> i64 17592186044415)
+  ;; Largest mark: 30 random bits. 0 stands for an unknown one.
+  (def SYNC-MARK-MAX () -> i64 1073741823)
   ;; Key of the mark of the watermark key "v1/sync/<channel>". No channel of a stream has a '/'.
   (def sync-mark-key ((wm-key str)) -> str (cat "v1/mark/" wm-key))
   ;; The row of key in the watermark table, or nil.
@@ -842,8 +842,9 @@
           (lambda ((pr (pair st/DbTxn i64))) -> (res/Result st/DbTxn dbt/DbErr)
             (st/db-txn-put (car pr) wm-tid (dbt/make-dbrow (cdr pr) (vec (dbt/DbInt (cdr pr)) (dbt/DbText key) (dbt/DbInt value)))))))))
 
-  ;; Bump the watermark key wm-key and give the new number its mark, in the same commit. The mark row also holds the last 16 bits of the
-  ;; number. So after a bump that writes no mark, as an earlier version does it, the two don't fit, and the mark counts as unknown.
+  ;; Bump the watermark key wm-key and give the new number its mark, in the same commit. The mark row also holds the last 30 bits of the
+  ;; number. So after bumps that write no mark, as an earlier version does them, the two don't fit, and the mark counts as unknown, unless there were
+  ;; exactly a multiple of 1,073,741,824 of them.
   (def txn-bump-sync-pub ((tx st/DbTxn) (seq-tid i64) (wm-tid i64) (wm-key str) (mark i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
     (if (or (fx< mark 1) (fx> mark (SYNC-MARK-MAX)))
       (res/Err (dbt/DbErrConstraint "sync mark out of range; use sync-bump-op"))
@@ -851,10 +852,10 @@
         (lambda ((pr (pair st/DbTxn i64))) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
           (res/result-map (put-wm (car pr) seq-tid wm-tid (sync-mark-key wm-key) (packed-mark (cdr pr) mark))
             (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 (cdr pr))))))))
-  (def- packed-mark ((seq i64) (mark i64)) -> i64 (fx+ (fxshl (fxand seq 65535) 44) mark))
+  (def- packed-mark ((seq i64) (mark i64)) -> i64 (fx+ (fxshl (fxand seq 1073741823) 30) mark))
   ;; (number . mark) from the values of the two rows, 0 for a row that isn't there.
   (def sync-place-pub ((seq i64) (packed i64)) -> (pair i64 i64)
-    (cons seq (if (and (fx> packed 0) (fx= (fxshr packed 44) (fxand seq 65535))) (fxand packed (SYNC-MARK-MAX)) 0)))
+    (cons seq (if (and (fx> packed 0) (fx= (fxshr packed 30) (fxand seq 1073741823))) (fxand packed (SYNC-MARK-MAX)) 0)))
 
   ;; Give the number of each live-sync channel a mark that has none, up to limit of them, and return how many got one. An earlier version writes none, and a
   ;; client that loads everything at such a number couldn't tell it from the same one after a restore.

@@ -426,9 +426,9 @@
          (n (cat "since_seq=" (str mid))) (plain (cat n "&limit=5")))
     (and (equal (ask plain) (resp-body-str (sh/sync-http-handle-pull plain ds last "")))
          (has (cat n "&since_mark=12") ",\"next_mark\":13}") (not (has (cat n "&since_mark=12") "reset"))
-         (has (cat "?since_mark=0&" n) ",\"next_mark\":13}") (has "since_mark=0" ",\"next_mark\":13}") (has "since_mark=0&limit=2" ",\"next_mark\":12}")
+         (has (cat "?since_mark=0&" n) "\"deltas\":[],\"reset\":true}") (has "since_mark=0" ",\"next_mark\":13}") (has "since_mark=0&limit=2" ",\"next_mark\":12}")
          (has (cat n "&since_mark=99") "\"deltas\":[],\"reset\":true}") (has (cat "since_seq=" (str (fx+ last 1)) "&since_mark=0") "\"reset\":true}")
-         (has "since_seq=1&since_mark=5" "\"reset\":true}")
+         (has "since_seq=1&since_mark=5" "\"reset\":true}") (has "since_seq=1&since_mark=0" "\"reset\":true}")
          (bad "since_mark") (bad "since_mark=") (bad "since_mark=x") (bad "since_mark=1&since_mark=1") (not (bad "since_marks=x")))))
 
 (def main () -> i64

@@ -2156,6 +2156,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/mvc/mvc_warehouse_os_test.aln`
 - `tests/mvc/mvc_write_gate_acr_test.aln`
 - `tests/mvc/privacy_r63_regress_test.aln`
+- `tests/mvc/sync/mvc_sync_marks_test.aln`
 - `tests/mvc/sync/mvc_sync_outbox_prop_test.aln`
 - `tests/mvc/sync/mvc_sync_outbox_test.aln`
 - `tests/mvc/sync_http_test.aln`

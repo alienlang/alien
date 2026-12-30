@@ -405,7 +405,8 @@
           (t (since-mark-loop q (fx+ end 1) n v))))))
   ;; GET /sync/pull for a server that keeps the mark of each delta (mvc.sync_server). mark-at gives the mark of a number of the present history, 0 when it
   ;; isn't known. A client that sends since_mark (0 when it has none yet) gets "next_mark", the mark of next_seq, with each page, and saves both. When its
-  ;; place isn't one of this history it gets "reset":true and no deltas: it loads everything and replaces its rows and its place in one step. A client that
+  ;; place isn't one of this history it gets "reset":true and no deltas: it loads everything and replaces its rows and its place in one step. So does one
+  ;; that has a number but no mark, as after an update from a version without marks, since nothing tells which history its rows are from. A client that
   ;; sends no since_mark gets the answer of sync-http-handle-pull.
   (def sync-http-handle-pull-marked ((raw-query str) (all-deltas (pvec SyncPullDelta)) (server-seq i64) (mark-at (fn (i64) i64)) (extra-fields-json str)) -> wt/WebResp
     (match (let-result ((q (sync-http-parse-pull-query raw-query)) (m (since-mark-loop raw-query (if (string-eq-at raw-query 0 "?") 1 0) (len raw-query) -1))) (res/Ok (cons q m)))
@@ -414,7 +415,7 @@
        (let* ((q (car pr)) (m (cdr pr)) (since (syncpullquery-since-seq q)))
          (cond
            ((fx< m 0) (sync-http-handle-pull raw-query all-deltas server-seq extra-fields-json))
-           ((and (fx> since 0) (or (fx> since server-seq) (and (fx> m 0) (not (fx= (funcall mark-at since) m)))))
+           ((and (fx> since 0) (or (fx> since server-seq) (fx= m 0) (not (fx= (funcall mark-at since) m))))
             (wt/resp-json 200 (sync-http-pull-resp-json (make-syncpullpage server-seq nil nil since) (cat ",\"reset\":true" extra-fields-json))))
            (t
             ;; 27 bytes: the field with the largest mark.
