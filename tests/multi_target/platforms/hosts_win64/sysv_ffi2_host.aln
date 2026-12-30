@@ -1,0 +1,32 @@
+;;; tests/multi_target/platforms/hosts_win64/sysv_ffi2_host.aln -- Pure Alien host for the
+;;; SysV FFI v2 live check of win64_coff_test.aln.
+;;; The library under test forwards its 14 mixed arguments to c_sum14 and recurses through
+;;; c_reenter_hook. Those two callees stay hand-written assembly in the suite, since the
+;;; point of the check is that an independent side reads the System V registers; an
+;;; Alien-compiled callee could share a wrong classification with the caller and still
+;;; agree. This host only drives the lifecycle, through guard_* entries that fail the run
+;;; if a library export loses a callee-saved register or the stack pointer.
+
+(extern-c lib-init "guard_alien_lib_init" () -> i32)
+(extern-c lib-detach "guard_alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "guard_alien_lib_shutdown" () -> i32)
+(extern-c sum14 "guard_alien_sum14"
+  ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)
+   (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64)) -> i64)
+(extern-c reenter "guard_alien_reenter" ((depth i64)) -> i64)
+
+;; One 14-argument call and the 5-deep reentrant GC recursion, inside a full lifecycle.
+;; c_sum14 weights each argument by its position inside its class, so s14 is
+;; (1+4+9+16+25+36) + (10+40+90+160+250+360+490+640) = 2131 and a swapped pair of
+;; registers in either direction changes it. re is sum(1..500) at five depths.
+(def main () -> i64 (!io !ffi)
+  (if (not (fx= (lib-init) 0))
+    1
+    (let* ((s14 (sum14 1 2 3 4 5 6 10.0 20.0 30.0 40.0 50.0 60.0 70.0 80.0))
+           (re (reenter 4)))
+      (print (cat "s14=" (str s14) " re=" (str re)))
+      (cond
+        ((not (fx= (lib-detach) 0)) 2)
+        ((not (fx= (lib-shutdown) 0)) 3)
+        ((and (fx= s14 2131) (fx= re 626250)) 0)
+        (t 4)))))
