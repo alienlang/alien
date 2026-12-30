@@ -1,0 +1,55 @@
+(import game.site_gen :as sg)
+(import observe :as o)
+
+;; Print length, line count, and three 32-bit digests for one generated string.
+(def- drow ((name str) (text str)) -> any !io
+  (let* ((n (len text))
+         (ln (o/line-count text))
+         (fnv (o/fnv1a32-range text 0 n 2166136261))
+         (djb (o/djb2-range text 0 n 5381))
+         (crc (fxxor (o/crc32-range text 0 n 4294967295) 4294967295)))
+    (print (cat name "=" (str n) ":" (str ln) ":" (o/hex-u32 fnv) ":" (o/hex-u32 djb) ":" (o/hex-u32 crc)))))
+
+;; Emit 2048-byte chunk digests across a generated document.
+(def- chunk-loop ((prefix str) (text str) (off i64) (idx i64)) -> any !io
+  (let ((n (len text)))
+    (if (fx>= off n) 0
+      (let* ((hi (if (fx< (fx+ off 2048) n) (fx+ off 2048) n))
+             (fnv (o/fnv1a32-range text off hi 2166136261))
+             (crc (fxxor (o/crc32-range text off hi 4294967295) 4294967295)))
+        (progn
+          (print (cat prefix "_" (str idx) "=" (str off) ":" (str (fx- hi off)) ":" (o/hex-u32 fnv) ":" (o/hex-u32 crc)))
+          (chunk-loop prefix text hi (fx+ idx 1)))))))
+
+;; Emit a full digest and 2048-byte chunk digests for one generated artifact.
+(def- doc-rows ((name str) (text str)) -> any !io
+  (progn
+    (drow name text)
+    (chunk-loop (cat name "_c") text 0 0)))
+
+;; Exercise site-cat macro folding with literal-only and mixed runtime inputs.
+(def- run-site-cat ((x str) (y str)) -> any !io
+  (progn
+    (drow "cat_lit1" (sg/site-cat "alpha"))
+    (drow "cat_lit2" (sg/site-cat "alpha" "-beta"))
+    (drow "cat_lit3" (sg/site-cat "a" "b" "c"))
+    (drow "cat_empty_lit" (sg/site-cat ""))
+    (drow "cat_dyn1" (sg/site-cat x))
+    (drow "cat_mix_lrl" (sg/site-cat "pre-" x "-post"))
+    (drow "cat_mix_llrl" (sg/site-cat "a" "b:" x ":c"))
+    (drow "cat_mix_rll" (sg/site-cat x ":" "tail" "!"))
+    (drow "cat_mix_rr" (sg/site-cat x ":" y))
+    (drow "cat_mix_empty" (sg/site-cat "" x "" y ""))))
+
+;; Run all site generator rows and terminate with complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (run-site-cat "alien" "games")
+    (doc-rows "manifest" (sg/gen-manifest-webmanifest))
+    (doc-rows "sw_js" (sg/gen-sw-js))
+    (doc-rows "hub_html" (sg/gen-hub-html))
+    (doc-rows "rollback_html" (sg/gen-rollback-lab-html))
+    (doc-rows "aether_html" (sg/gen-aether-drift-html))
+    (doc-rows "void_html" (sg/gen-void-sentinel-html))
+    (print "complete")
+    0))
