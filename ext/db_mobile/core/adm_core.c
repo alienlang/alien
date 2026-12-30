@@ -9,8 +9,6 @@
 
 #include "adm_core.h"
 
-uint64_t adm_apple_proc_available_memory(void); /* Private Apple hook, defined in adm_store_posix_s.als. */
-
 /* Typed Alien-S leaf forward declarations (hidden, verbatim --emit-header lines). */
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility push(hidden)

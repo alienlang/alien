@@ -87,9 +87,10 @@
 ;; The same with a result.
 (def- noted ((s str) (rc i64)) -> i64 !ffi (note s) rc)
 
-;; State of the wipe checks, in the second half of the log block: 0 whether the allocator hooks watch, 1 whether the next
-;; allocation fails, 2 key rings opened less those closed, 3 whether the engine answers a creation, 4 the length its
-;; sealed log header claims (0: the exact 100), 5 how many allocations the hooks have recorded, then {pointer, size} pairs
+;; State of the wipe checks, in the second half of the log block: 0 whether the allocator hooks watch, 1 which
+;; allocation fails (1: the next one, more: the next one of that many bytes), 2 key rings opened less those
+;; closed, 3 whether the engine answers a creation, 4 the length its sealed log header claims (0: the exact 100),
+;; 5 how many allocations the hooks have recorded, then {pointer, size} pairs
 ;; from word 16. setup clears it, so a check that doesn't watch sees the real allocator alone.
 (def- sw-base () -> int !ffi (ffi-ptr-add (w 0) 4096))
 (def- sw ((i i64)) -> i64 !ffi (ffi-read-i64 (sw-base) (fx* i 8)))
@@ -111,7 +112,7 @@
 ;; The module's allocator while a check watches: a scripted failure, else a block filled with a nonzero pattern and
 ;; recorded, so the free hook can say whether the key material in it was still there when the block went back.
 (def- on-malloc ((n i64)) -> int !ffi
-  (if (and (fx= (sw 0) 1) (fx= (sw 1) 1))
+  (if (and (fx= (sw 0) 1) (or (fx= (sw 1) 1) (fx= (sw 1) n)))
     (progn (sw! 1 0) 0)
     (let ((p (c-malloc-real n)))
       (if (and (fx= (sw 0) 1) (not (= p 0)))
@@ -761,7 +762,7 @@
 
 ;; Creation refuses before it reserves, gives the reservation back when the temporary handle won't open or its reply isn't
 ;; a creation, and closes that handle either way. Readback opens no link, reads the header before any chunk, and closes
-;; its descriptor; a read that gives short pieces still has to end exactly.
+;; its descriptor, no memory for its 512-byte walker block included; a read that gives short pieces still has to end exactly.
 (def- check-create-readback () -> bool (!io !ffi)
   (let* ((h (setup 0)) (s (w 3)) (req (c-calloc 1 64)) (out (c-calloc 1 64)))
     (p8! s (off "AdmShell" "process_mem_budget") 100000000) (p4! s (off "AdmShell" "max_open_slots") 8)
@@ -780,6 +781,8 @@
          (progn (w! 28 1) (did (c-readback (ffi-ptr-add h 8) "seg" 3 1 184 0) -6 "rb-open:seg "))
          (progn (w! 28 2) (did (c-readback (ffi-ptr-add h 8) "seg" 3 1 184 0) -6 "rb-open:seg close-fd:9 "))
          (progn (w! 28 0) (did (c-readback (ffi-ptr-add h 8) "seg" 3 1 184 0) -6 "rb-open:seg read:9.80.0 close-fd:9 "))
+         ;; No walker block is the capacity status, after the fresh descriptor closes and before anything is read.
+         (progn (sw! 0 1) (sw! 1 512) (did (c-readback (ffi-ptr-add h 8) "seg" 3 1 184 0) -11 "rb-open:seg close-fd:9 "))
          (fx= (c-readback 0 "seg" 3 1 184 0) -6)
          (progn (w! 27 3) (did (c-read-all 9 out 9) 1 "read:9.9.-1 read:9.6.-1 read:9.3.-1 read:9.1.-1 "))
          (progn (w! 27 0) (fx= (c-read-all 9 out 10) 0)))))
@@ -834,11 +837,12 @@
 (def- key-cfg () -> int !ffi
   (let ((c (c-calloc 1 64))) (p8! c 0 c) (p8! c 8 32) (p8! c 16 c) (p8! c 24 32) c))
 
-;; Sealed creation closes the key ring it opened whatever happens, wipes the log salt and its pair before the block
-;; that held them goes back, and publishes nothing unless the sealed log header is exactly a hundred bytes. Another
-;; thread creating in a direct shell is refused before anything is reserved.
+;; Sealed creation closes the key ring it opened whatever happens, no memory for its 196-byte block included, and
+;; wipes the log salt and its pair before that block goes back. It publishes nothing unless the sealed log header is
+;; exactly a hundred bytes. Another thread creating in a direct shell is refused before anything is reserved.
 (def- check-sealed-creation () -> bool (!io !ffi)
-  (let ((up-to-seal "+adm avail -adm call:1.0.0 exec:7.21.4096 call:3.7.65622 call:4.7.0 seal-rpc kr-open:0 random:24 random:24 seal-rpc seg-seal:9.1.54 wipe:24.1 wipe:54.1 free:54.clean seal-rpc log-hdr:9.1.5 "))
+  (let* ((up-to-kr "+adm avail -adm call:1.0.0 exec:7.21.4096 call:3.7.65622 call:4.7.0 seal-rpc kr-open:0 ")
+         (up-to-seal (cat up-to-kr "random:24 random:24 seal-rpc seg-seal:9.1.54 wipe:24.1 wipe:54.1 free:54.clean seal-rpc log-hdr:9.1.5 ")))
     (and (let* ((h (creating 0 0)) (s (w 3)) (req (c-calloc 1 64)) (out (c-calloc 1 64)))
            (and (did (c-create-sealed s "db" 1 0 (key-cfg) req 21 0 0 out) 0
                      (cat up-to-seal
@@ -849,6 +853,12 @@
            (and (did (c-create-sealed s "db" 1 0 (key-cfg) req 21 0 0 out) -6
                      (cat up-to-seal "wipe:24.1 seal-rpc kr-close:9 free:263278.dirty free:196.dirty +adm -adm "))
                 (fx= (sw 2) 0) (= (ffi-read-u64 s (off "AdmShell" "reserved_bytes")) 0)))
+         ;; No 196-byte block is the capacity status: the key ring closes before any salt is drawn or file is
+         ;; sealed, the reservation goes back, and nothing is published.
+         (let* ((h (creating 0 0)) (s (w 3)) (req (c-calloc 1 64)) (out (c-calloc 1 64)))
+           (sw! 1 196) (p8! out 0 77)
+           (and (did (c-create-sealed s "db" 1 0 (key-cfg) req 21 0 0 out) -11 (cat up-to-kr "seal-rpc kr-close:9 +adm -adm "))
+                (fx= (sw 2) 0) (= (ffi-read-u64 out 0) 0) (= (ffi-read-u64 s (off "AdmShell" "reserved_bytes")) 0)))
          (let* ((h (creating 1 0)) (s (w 3)) (req (c-calloc 1 64)) (out (c-calloc 1 64)))
            (p8! s (off "AdmShell" "owner_tid") 1) (p8! out 0 77)
            (and (did (c-create s "db" 1 0 req 21 0 0 out) -5 "") (= (ffi-read-u64 out 0) 0))))))

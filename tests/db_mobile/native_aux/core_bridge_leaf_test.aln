@@ -85,6 +85,7 @@
         (vec "(if (!= any 0) (return -5))" "" "18")
         (vec "(c-call (ptr-addr s) 4 tmp 0 0 rc)" "" "19")
         (vec "(put-u64! meta 0 res)\n    (c-close fd)" "(put-u64! meta 0 res)" "19")
+        (vec "(if (= ws 0) (progn (c-close fd) (return -11)))" "(if (= ws 0) (return -11))" "19")
         ;; Key material: each salt, request and salt-pair wipe on its own, plus the key ring, exact header and
         ;; owner thread a sealed creation needs. The free hook also sees the unwiped request come back dirty.
         (vec "        (c-wipe salt 24)\n        (call-leaf wipe-at req (load-u64 o 0))\n        (c-free req)\n        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))\n        (return (values dst 0))))))" "        (call-leaf wipe-at req (load-u64 o 0))\n        (c-free req)\n        (if (!= st 0) (progn (c-free dst) (return (values 0 st))))\n        (return (values dst 0))))))" "20")
@@ -100,6 +101,7 @@
         (vec "(call-leaf wipe-at (+ x 48) 32)" "" "21")
         (vec "(call-leaf wipe-at (+ x 24) 24)" "" "21")
         (vec "(let ((cst i64 (call-leaf kr-close s kr)))" "(let ((cst i64 0))" "21")
+        (vec "(if (= x 0) (progn (call-leaf kr-close s kr) (return (values 0 -11))))" "(if (= x 0) (progn (call-leaf kr-close s 0) (return (values 0 -11))))" "21")
         (vec "(if (and (= st 0) (!= rc 100)) (set! st -6))" "" "21")
         (vec "(call-leaf p64 out 0)\n  (if (= (call-leaf owner-p s) 0) (return -5))" "(call-leaf p64 out 0)" "21")))
 

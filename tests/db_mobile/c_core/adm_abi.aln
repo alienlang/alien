@@ -238,12 +238,12 @@
       ("adm_s_vec_bind_check" i64
        ((ptr const i64) (ptr const u8) i64 i64 i64 (ptr const u8) i64))))
 
-  ;; The private Apple hooks. adm_store_posix_s.als defines all four and adm_core.c declares the one that it calls.
-  (def- memory-hook () -> (list any) '(("adm_apple_proc_available_memory" u64 ())))
+  ;; The private Apple hooks. adm_store_posix_s.als defines all four, and the storage whitebox declares them for this
+  ;; table. adm_core.c calls none of them: adm_core_bridge_s.aln imports the available-memory hook itself.
   (def- hook-fns () -> (list any)
-    (append (memory-hook)
-            '(("adm_apple_exclude_backup" status ((ptr const char))) ("adm_apple_set_protection" status ((ptr const char)))
-              ("adm_apple_read_boot_id" bool ((ptr char) size)))))
+    '(("adm_apple_proc_available_memory" u64 ())
+      ("adm_apple_exclude_backup" status ((ptr const char))) ("adm_apple_set_protection" status ((ptr const char)))
+      ("adm_apple_read_boot_id" bool ((ptr char) size))))
 
   ;; Leaves with no production C caller, which only suites call: those of lib/db_mobile/adm_core_leaf_s.aln, then those of
   ;; adm_store_leaf_s.aln beside it.
@@ -281,7 +281,7 @@
   ;; the storage adapter, of adm_core_leaf_s.h and of adm_store_leaf_s.h, as quoted data.
   (defmacro abi-table ()
     `'((,(struct-rows) ,(const-rows) ,(fn-rows) ,(member-types))
-       (,(private-rows) ,(private-consts) ,(append (memory-hook) (private-fns)) nil)
+       (,(private-rows) ,(private-consts) ,(private-fns) nil)
        (,(store-rows) ,(store-consts) ,(hook-fns) nil) (nil nil ,(core-leaf-fns) nil) (nil nil ,(store-leaf-fns) nil)))
 
   ;; (abi-off "struct" "member"): the offset of the member.
