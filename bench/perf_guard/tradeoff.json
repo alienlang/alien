@@ -5,7 +5,8 @@
     "compile_insns": 10,
     "runtime_insns": 10,
     "size": 0,
-    "mem": 50
+    "mem": 50,
+    "ci_insns": 10
   },
   "epsilon_gain_bp": 10,
   "section_transfer_max_bytes": 256,
@@ -30,7 +31,8 @@
       "compiler_size",
       "o2_emitted_size",
       "peak_rss",
-      "gc_alloc"
+      "gc_alloc",
+      "ci_perf"
     ]
   },
   "scopes": {
@@ -48,7 +50,8 @@
         "compiler_size": 0.5,
         "peak_rss": 2.0,
         "gc_alloc": 2.0,
-        "runtime_tail": 2.0
+        "runtime_tail": 2.0,
+        "ci_perf": 3.0
       },
       "caps_pct": {
         "o2_compile_time": 3.0,
@@ -56,7 +59,8 @@
         "compiler_size": 2.0,
         "peak_rss": 3.0,
         "gc_alloc": 5.0,
-        "runtime_tail": 2.0
+        "runtime_tail": 2.0,
+        "ci_perf": 2.0
       },
       "borderline_caps_pct": {
         "o2_compile_time": 4.0,
@@ -72,7 +76,8 @@
         "compiler_size": 0.5,
         "peak_rss": 2.0,
         "gc_alloc": 2.0,
-        "runtime_tail": 4.0
+        "runtime_tail": 4.0,
+        "ci_perf": 4.0
       },
       "caps_pct": {
         "o2_compile_time": 0.0,
@@ -80,7 +85,8 @@
         "compiler_size": 2.0,
         "peak_rss": 3.0,
         "gc_alloc": 5.0,
-        "runtime_tail": 1.0
+        "runtime_tail": 1.0,
+        "ci_perf": 1.0
       },
       "borderline_caps_pct": {}
     },
@@ -93,7 +99,8 @@
         "compiler_size": 0.5,
         "peak_rss": 2.0,
         "gc_alloc": 2.0,
-        "runtime_tail": 5.0
+        "runtime_tail": 5.0,
+        "ci_perf": 4.0
       },
       "caps_pct": {
         "o2_compile_time": 0.0,
@@ -101,7 +108,8 @@
         "compiler_size": 2.0,
         "peak_rss": 3.0,
         "gc_alloc": 5.0,
-        "runtime_tail": 3.0
+        "runtime_tail": 3.0,
+        "ci_perf": 2.0
       },
       "borderline_caps_pct": {}
     },
@@ -114,7 +122,8 @@
         "compiler_size": 0.5,
         "peak_rss": 4.0,
         "gc_alloc": 4.0,
-        "runtime_tail": 4.0
+        "runtime_tail": 4.0,
+        "ci_perf": 4.0
       },
       "caps_pct": {
         "o2_compile_time": 0.0,
@@ -122,7 +131,31 @@
         "compiler_size": 2.0,
         "peak_rss": 2.0,
         "gc_alloc": 3.0,
-        "runtime_tail": 5.0
+        "runtime_tail": 5.0,
+        "ci_perf": 2.0
+      },
+      "borderline_caps_pct": {}
+    },
+    "ci-perf": {
+      "gain_aggregate": "ci.geomean.insns",
+      "tier_a_allowed": false,
+      "hurdles": {
+        "o2_compile_time": -1.0,
+        "o2_emitted_size": -1.0,
+        "compiler_size": -1.0,
+        "peak_rss": -1.0,
+        "gc_alloc": -1.0,
+        "runtime_tail": -1.0,
+        "ci_perf": 2.0
+      },
+      "caps_pct": {
+        "o2_compile_time": 0.0,
+        "o2_emitted_size": 0.0,
+        "compiler_size": 0.0,
+        "peak_rss": 0.0,
+        "gc_alloc": 0.0,
+        "runtime_tail": 0.0,
+        "ci_perf": 4.0
       },
       "borderline_caps_pct": {}
     }

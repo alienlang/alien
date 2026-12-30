@@ -785,6 +785,12 @@
                (bh-ends-with? k ".peak_live_bytes")))
       (and (bh-starts-with? k "alloc.") (bh-ends-with? k ".bytes"))))
 
+;; Merges every entry of src into acc (src wins on duplicate keys).
+(def- (merge-maps-loop a) ((src (map str a)) (keys (list str)) (acc (map str a))) -> (map str a)
+  (if (null keys)
+    acc
+    (merge-maps-loop src (cdr keys) (put acc (car keys) (get src (car keys))))))
+
 ;; Copies all integer keys from src matching predicate pred into acc (preserving 0 values).
 (def- (copy-matching-ints v) ((src v) (keys (list str)) (pred (fn (str) bool)) (acc (map str i64))) -> (map str i64)
   (if (null keys)
@@ -794,6 +800,13 @@
         (let ((val (jint src k)))
           (copy-matching-ints src (cdr keys) pred (if (fixnump val) (put acc k val) acc)))
         (copy-matching-ints src (cdr keys) pred acc)))))
+
+;; copy-matching-ints for priced ci_perf keys, with no predicate closure: the caller's closure clone budget is spent.
+(def- (copy-ci-ints v) ((src v) (keys (list str)) (acc (map str i64))) -> (map str i64)
+  (if (null keys)
+    acc
+    (let ((val (if (equal (bhd/classify-debt-bucket (car keys)) "ci_perf") (jint src (car keys)) nil)))
+      (copy-ci-ints src (cdr keys) (if (fixnump val) (put acc (car keys) val) acc)))))
 
 ;; Extracts id -> i64 metric map from alien-perf-guard-report/v2 rows[] array.
 (def- (extract-pg-v2-rows-loop v) ((rows (vec v)) (i i64) (n i64) (acc (map str i64))) -> (map str i64)
@@ -840,7 +853,10 @@
              (let ((v3 (jnum (j/jget-map rec "runtime_insns" (map)) mid)))
                (if (not (null v3))
                  v3
-                 (jnum (j/jget-map rec "alloc_bytes" (map)) mid))))))))))
+                 (let ((v4 (jnum (j/jget-map rec "alloc_bytes" (map)) mid)))
+                   (if (not (null v4))
+                     v4
+                     (jnum (j/jget-map rec "ci_metrics" (map)) mid))))))))))))
 
 ;; Collects the set of canonical per-entry signatures from a budgets.json raises[] vector.
 (def- (extract-budgets-raises-loop v) ((rv (vec v)) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
@@ -963,6 +979,14 @@
       (collect-debt-mids-loop m (cdr ks)
                              (if (fx> (len (bhd/classify-debt-bucket k)) 0) (cons k acc) acc)))))
 
+;; Puts the pinned identity of every CI metric of ids into rec's workload_shas, whatever the report's top-level
+;; workload_sha or workload_shas say.
+(def- (pin-ci-workload-shas v) ((budgets-doc v) (ids (list str)) (rec (map str v))) -> (map str v)
+  (if (or (null ids) (not (mapp budgets-doc)))
+    rec
+    (let ((pins (bhd/compute-metric-workload-shas budgets-doc ids)))
+      (tput "workload_shas" (merge-maps-loop pins ids (j/jget-map rec "workload_shas" (map))) rec))))
+
 ;; Extracts one perf_guard.jsonl record (schema 1 for budgets_backfill, schema 2 for live_run/cohort_bridge).
 (def- (extract-pg-record-src v) ((full-sha str) (ts-utc str) (source str) (doc v) (budgets-doc v)) -> (? (map str v))
   (if (not (mapp doc))
@@ -1006,9 +1030,10 @@
                (mem (copy-matching-ints metrics mkeys pg-mem-key-p (map)))
                (rt-insns (copy-matching-ints metrics mkeys pg-runtime-key-p (map)))
                (alloc-b (copy-matching-ints metrics mkeys pg-alloc-key-p (map)))
+               (ci-metrics (copy-ci-ints metrics mkeys (copy-ci-ints smap skeys (map))))
                (sha (if (fx>= (len full-sha) 10) (sub full-sha 0 10) full-sha)))
           (if (and (fx= (len c-insns) 0) (fx= (len c-wall) 0) (fx= (len sizes) 0)
-                   (fx= (len mem) 0) (fx= (len rt-insns) 0) (fx= (len alloc-b) 0))
+                   (fx= (len mem) 0) (fx= (len rt-insns) 0) (fx= (len alloc-b) 0) (fx= (len ci-metrics) 0))
             nil
             (let* ((base (->> (map)
                            (tput "schema" (if is-live 2 1))
@@ -1027,12 +1052,16 @@
                            (tput "mem" mem)
                            (tput "runtime_insns" rt-insns)
                            (tput "alloc_bytes" alloc-b)))
+                   (base0 (if (fx> (len ci-metrics) 0) (tput "ci_metrics" ci-metrics base) base))
                    (base1 (if (and is-live (not has-ex-wsha) (not has-ex-wshas) (mapp budgets-doc))
                             (let* ((db-mids (collect-debt-mids-loop v2-flat mkeys nil))
                                    (pm-ws (if (pairp db-mids) (bhd/compute-metric-workload-shas budgets-doc db-mids) (map))))
-                              (if (fx> (len pm-ws) 0) (tput "workload_shas" pm-ws base) base))
-                            base)))
-              (if is-live (attach-v2-debt-meta doc base1 (equal source "cohort_bridge")) base1))))))))
+                              (if (fx> (len pm-ws) 0) (tput "workload_shas" pm-ws base0) base0))
+                            base0)))
+              (if is-live
+                (pin-ci-workload-shas budgets-doc (map-keys ci-metrics)
+                                      (attach-v2-debt-meta doc base1 (equal source "cohort_bridge")))
+                base1))))))))
 
 ;; Concrete strict-typed record tuples
 
@@ -1363,7 +1392,9 @@
           (pg-specs-for-keys "mem" "" (map-keys (j/jget-map rec "mem" (map))) 'strict-size nil nil)
           (append
             (pg-specs-for-keys "runtime_insns" "" (map-keys (j/jget-map rec "runtime_insns" (map))) 'perf nil nil)
-            (pg-specs-for-keys "alloc_bytes" "" (map-keys (j/jget-map rec "alloc_bytes" (map))) 'strict-size nil nil)))))))
+            (append
+              (pg-specs-for-keys "alloc_bytes" "" (map-keys (j/jget-map rec "alloc_bytes" (map))) 'strict-size nil nil)
+              (pg-specs-for-keys "ci_metrics" "" (map-keys (j/jget-map rec "ci_metrics" (map))) 'perf nil nil))))))))
 
 ;; Returns metric specs for ONLY the keys present in one record of series-kind in O(|keys(rec)|).
 (def- (record-metric-specs v) ((series-kind str) (rec (map str v))) -> (list MetricSpec)
@@ -1533,6 +1564,20 @@
     ((null (cdr xs)) (car xs))
     (t (list-last-rec (cdr xs)))))
 
+;; Adds the findings of the ci_metrics specs, each over the rows of its own metric (bhd/ci-metric-rows).
+(def- (eval-ci-specs v) ((series str) (recs (list (map str v))) (specs (list MetricSpec)) (step (list (map str v)))
+                         (best (list (map str v)))) -> (pair (list (map str v)) (list (map str v)))
+  (if (null specs)
+    (cons step best)
+    (let* ((rows (bhd/ci-metric-rows recs (at (car specs) 0) nil))
+           (latest (list-last-rec rows)))
+      (if (null latest)
+        (eval-ci-specs series recs (cdr specs) step best)
+        (let* ((p (collect-priors-loop rows (rec-cohort-key latest) "perf_guard" nil nil (map) (map)))
+               (res (eval-latest-specs series latest (rec-policy-reset-set latest) (at p 0) (at p 1) (at p 2) (at p 3)
+                                       (list (car specs)) nil nil)))
+          (eval-ci-specs series recs (cdr specs) (append step (car res)) (append best (cdr res))))))))
+
 ;; Evaluates the latest record of one series in O(sum |keys(row)|), returning #(step-findings best-findings host-notes).
 (def- (check-series v) ((series str) (series-kind str) (recs (list (map str v))))
   -> (tuple (list (map str v)) (list (map str v)) (list (map str v)))
@@ -1546,9 +1591,11 @@
              (prev-any (at priors 1))
              (best-same (at priors 2))
              (best-any (at priors 3))
-             (l-specs (record-metric-specs series-kind latest))
+             (l-specs (record-metric-specs series-kind (tput "ci_metrics" (map) latest)))
              (l-pr (rec-policy-reset-set latest))
-             (res (eval-latest-specs series latest l-pr prev-same prev-any best-same best-any l-specs nil nil))
+             (res0 (eval-latest-specs series latest l-pr prev-same prev-any best-same best-any l-specs nil nil))
+             (ci-specs (pg-specs-for-keys "ci_metrics" "" (map-keys (j/jget-map latest "ci_metrics" (map))) 'perf nil nil))
+             (res (eval-ci-specs series recs ci-specs (car res0) (cdr res0)))
              (prev-host (if (mapp prev-any) (j/jget-str prev-any "host_profile" "unknown") lhost))
              (notes (if (not (equal prev-host lhost))
                       (list (->> (map)
@@ -1780,7 +1827,8 @@
                    (null (bhd/validate-pg-record-fields rec))
                    (or (mapp (get rec "compile_insns")) (mapp (get rec "compile_wall_us"))
                        (mapp (get rec "sizes")) (mapp (get rec "mem"))
-                       (mapp (get rec "runtime_insns")) (mapp (get rec "alloc_bytes"))))))
+                       (mapp (get rec "runtime_insns")) (mapp (get rec "alloc_bytes"))
+                       (mapp (get rec "ci_metrics"))))))
            (t nil)))))
 
 ;; Validates every record in recs against Schema v1 AND non-decreasing ts_utc, returning nil or an error string.
@@ -1790,7 +1838,9 @@
     (let ((r (car recs)))
       (if (not (valid-schema-v1-rec-p r expected-kind))
         (cat "schema v1 violation in " expected-kind " at record " (str idx) " "
-             (a64/row-problem r) (mc/row-problem r) (w64/row-problem r))
+             (a64/row-problem r) (mc/row-problem r) (w64/row-problem r)
+             (let ((pe (if (equal expected-kind "perf_guard") (bhd/validate-pg-record-fields r) nil)))
+               (if (stringp pe) pe "")))
         (let ((ts (j/jget-str r "ts_utc" "")))
           (if (and (fx> (len prev-ts) 0) (not (str-le prev-ts ts)))
             (cat "non-monotonic ts_utc in " expected-kind " at record " (str idx) ": " ts " < " prev-ts)
@@ -2428,8 +2478,9 @@
               (let* ((git-ps (if (and use-live-pg (not pg-only)) (git-head-parents root) (vec)))
                      (rec-set (if (and use-live-pg (not pg-only)) (collect-s2-commit-set-loop ex-pg (map)) (map)))
                      (pg-dirty (or is-dirty (and use-live-pg (mapp pg-doc) (j/jget-bool pg-doc "git_dirty" nil))))
-                     (v2-err (if use-live-pg (bhd/validate-v2-record-opts pg-doc sha git-ps pg-dirty cohort-bridge new-series) nil))
                      (pg-budgets (if use-live-pg (read-live-json root "bench/perf_guard/budgets.json") nil))
+                     (opts-err (if use-live-pg (bhd/validate-v2-record-opts pg-doc sha git-ps pg-dirty cohort-bridge new-series) nil))
+                     (v2-err (if (or (not use-live-pg) (stringp opts-err)) opts-err (bhd/validate-v2-ci-workloads pg-doc pg-budgets)))
                      (p-rec0 (if (stringp v2-err) nil (extract-pg-record-src sha ts pg-source pg-doc pg-budgets)))
                      (auto-ps (if (and use-live-pg (not pg-only)) (resolve-record-parents root git-ps rec-set) (vec)))
                      (cap-waived (or allow-over-cap

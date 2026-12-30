@@ -1042,10 +1042,10 @@
 (def- ps2 ((p1 str) (p2 str)) -> str
   (cat "\"parent_shas\":[\"" (s40 p1) "\",\"" (s40 p2) "\"]"))
 
-;; Builds a complete 5-bucket reconciled pay_down_mode JSON object with o2_compile_time set to o2c-pd.
+;; Builds a complete 6-bucket reconciled pay_down_mode JSON object with o2_compile_time set to o2c-pd.
 (def- mk-pd5 ((o2c-pd bool)) -> str
   (cat "{\"o2_compile_time\":" (if o2c-pd "true" "false")
-       ",\"compiler_size\":false,\"o2_emitted_size\":false,\"peak_rss\":false,\"gc_alloc\":false}"))
+       ",\"compiler_size\":false,\"o2_emitted_size\":false,\"peak_rss\":false,\"gc_alloc\":false,\"ci_perf\":false}"))
 
 ;; Builds one synthetic schema-2 perf_guard JSONL line with explicit parent_shas from prev-sha ("" for root).
 (def- mk-db-row-p ((prev str) (ts str) (sha str) (src str) (host str) (wsha str) (dirty bool)
@@ -1117,6 +1117,17 @@
   (let ((_c (commit-pg-file repo dir (cat tag ".txt") (cat tag "\n") (norm-ts "2026-10" day) tag)))
     (rec-v2-o2 repo dir bin tmp tag extra val)))
 
+;; Writes a single-row ci.phase0_quick.insns v2 report and executes --record against dir.
+(def- rec-v2-ci ((repo str) (dir str) (bin str) (tmp str) (tag str) (extra str) (val str))
+  -> (tuple i64 str str) (!fs !exec !try)
+  (rec-v2-at repo dir bin (sh/path-join tmp (cat tag ".json")) extra (v2-row1 "ci.phase0_quick.insns" val)))
+
+;; Commits tag.txt on 2026-10-day inside dir and records a single-row ci v2 report.
+(def- commit-rec-ci ((repo str) (dir str) (bin str) (tmp str) (day str) (tag str) (extra str) (val str))
+  -> (tuple i64 str str) (!fs !exec !try)
+  (let ((_c (commit-pg-file repo dir (cat tag ".txt") (cat tag "\n") (norm-ts "2026-10" day) tag)))
+    (rec-v2-ci repo dir bin tmp tag extra val)))
+
 ;; Builds the 3-row dual-rebase base DAG: root=100, P1(+10% ra=110), P2(+20% rb=120) for mini_o2_x64.
 (def- dual-rb-o2 ((ra str) (rb str)) -> (list str)
   (list (db-o2 "" "01" "1" "wA" "" "100")
@@ -1137,12 +1148,12 @@
     (map)
     (j/jget-map (j/jget-map (j/jget-map obj "debt_bank" (map)) "buckets" (map)) bname (map))))
 
-;; Tests Wave 3 R2 Debt-Bank: exact 5 buckets, exclusions, o2_emitted_size .bytes breach,
+;; Tests Wave 3 R2 Debt-Bank: exact 6 buckets, exclusions, o2_emitted_size .bytes breach,
 ;; gc_alloc zero_locked + peak_live_bytes, fallback source, and 1e-200->1e200 overflow-safe ln.
 (bh-deftest test-debt-bank-buckets-and-math
   (let* ((w1 "a1b2c3d4e5f6")
          (coh "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc01\"")
-         ;; 1) All 5 buckets + exclusions (-O0/-O1, .loc, .gc_count, par RSS) + steady_rss_kb/peak_live_bytes + o2_emitted_size .bytes
+         ;; 1) All 6 buckets + exclusions (-O0/-O1, .loc, .gc_count, par RSS) + steady_rss_kb/peak_live_bytes + o2_emitted_size .bytes
          (r1 (mk-db-row-ex 2 (norm-ts "2026-10" "01") "1" "live_run" "" w1 nil (jcat (ps1 "") coh)
                "{\"mini_o2_x64\":1000000,\"mini_o1_x64\":500000,\"stage2_self\":5000000}"
                "{\"size.compiler.text\":1000000,\"size.compiler.bytes\":2000000,\"size.rt_templates.bytes\":500000,\"size.src.loc\":500000,\"size.deltablue_o2_x64.text\":100000,\"size.mini_o2_x64.bytes\":50000,\"size.hello_o1_x64.bytes\":10000}"
@@ -1172,7 +1183,7 @@
                   (db-o2 "" "01" "1" w1 "" "1e-200") (db-o2 "1" "02" "2" w1 "" "1e200")))
          (b-ov (get-db-bucket (at sc-ov 1) "o2_compile_time")))
     (bh-checks fails
-      ("W3-1: debt_bank schema=1 envelope, 4-tuple cohort, metrics map, and exact 5 bucket names match spec"
+      ("W3-1: debt_bank schema=1 envelope, 4-tuple cohort, metrics map, and exact 6 bucket names match spec"
        (and (jint= db "schema" 1) (jstr= db "debt_source" "history_jsonl")
             (jstr= db "host_profile" (H-EPYC)) (jstr= db "stage2_rss_mode" "solo")
             (jtrue db "pc_lib_os_rss_solo") (jstr= db "host_toolchain_sha" "tc01")
@@ -1729,6 +1740,333 @@
          ("w3_r8_tmc" "" sl tb sr (db-mrg "2" "3" "03" "5" "wA" nil (mk-rec1 (M-O2) "120.0" nil "wA" nil "\"ra\",\"rb\"") (ci-o2 "120") "{}"))
          ("w3_r8_tmd" "" sl tb sr (db-mrg "2" "3" "03" "5" "wA" t "" "{}" "{}")))))))
 
+;; Tests CI record escalation: priced ci values land via --record and escalate ci_perf, and all 6 flags survive a skipped dirty merge.
+(bh-deftest test-debt-bank-ci-record-escalation
+  (let* (;; Linear 6-commit --record chain rising ci.phase0_quick.insns 930000 -> 1021500 (+9.8%).
+         (cdir (init-pg-at repo tmp "ci_rec"))
+         (r1 (commit-rec-ci repo cdir bin tmp "01" "ci_c1" "" "930000"))
+         (r2 (commit-rec-ci repo cdir bin tmp "02" "ci_c2" "" "948000"))
+         (r3 (commit-rec-ci repo cdir bin tmp "03" "ci_c3" "" "966000"))
+         (r4 (commit-rec-ci repo cdir bin tmp "04" "ci_c4" "" "984000"))
+         (r5 (commit-rec-ci repo cdir bin tmp "05" "ci_c5" "" "1002000"))
+         (r6-blocked (commit-rec-ci repo cdir bin tmp "06" "ci_c6" "" "1021500"))
+         (chk0 (bh-chk repo bin cdir "--report-only"))
+         (b0 (get-db-bucket (decode-stdout chk0) "ci_perf"))
+         (r6-waived (run-in repo cdir (list bin "--record" "--root" cdir "--perf-guard-json" (sh/path-join tmp "ci_c6.json") "--allow-over-cap")))
+         (chk1 (bh-chk repo bin cdir "--report-only"))
+         (b1 (get-db-bucket (decode-stdout chk1) "ci_perf"))
+         (db1 (j/jget-map (decode-stdout chk1) "debt_bank" (map)))
+         ;; Hand-built 6-row history with a skipped dirty 2-parent merge and a clean child (no Index OOB).
+         (cim (lambda ((v str)) -> str (cat "\"ci_metrics\":{\"ci.phase0_quick.insns\":" v "}")))
+         (s1 (db-o2 "" "01" "1" "wA" "" "100"))
+         (s2 (db-o2 "1" "02" "2" "wA" "" "100"))
+         (s3 (db-o2 "1" "02T12:00:00Z" "3" "wA" "" "100"))
+         (sm (db-mrg "2" "3" "03" "4" "wA" t "" "{}" "{}"))
+         (se (db-o2 "4" "04" "5" "wA" "" "100"))
+         (sc-ci (pg-sc repo bin tmp "ci_skip" "--report-only" s1 s2 s3 sm se))
+         ;; ci_metrics-only rows: 930000 -> 948000 -> 966000 -> dirty merge 984000 -> child 1021500.
+         (lh1 (mk-db-row-ex 2 (norm-ts "2026-10" "01") "1" "live_run" "H" "wA" nil (jcat (ps1 "") (cim "930000")) "{}" "{}" "{}" "{}"))
+         (lh2 (mk-db-row-ex 2 (norm-ts "2026-10" "02") "2" "live_run" "H" "wA" nil (jcat (ps1 "1") (cim "948000")) "{}" "{}" "{}" "{}"))
+         (lh3 (mk-db-row-ex 2 (norm-ts "2026-10" "02T12:00:00Z") "3" "live_run" "H" "wA" nil (jcat (ps1 "1") (cim "966000")) "{}" "{}" "{}" "{}"))
+         (lhm (mk-db-row-ex 2 (norm-ts "2026-10" "03") "4" "live_run" "H" "wA" t (jcat (ps2 "2" "3") (cim "984000")) "{}" "{}" "{}" "{}"))
+         (lhe (mk-db-row-ex 2 (norm-ts "2026-10" "04") "5" "live_run" "H" "wA" nil (jcat (ps1 "4") (cim "1021500")) "{}" "{}" "{}" "{}"))
+         (sc-ci2 (pg-sc repo bin tmp "ci_merge" "--report-only" lh1 lh2 lh3 lhm lhe)))
+    (bh-checks fails
+      ("CI record H1: --record lands ci_perf drift 930000->1021500 and escalates ESCALATE_DEBT_CAP"
+       (and (all-rc= 0 r1 r2 r3 r4 r5 r6-waived)
+            (rc= r6-blocked 2)
+            (str-contains (at r6-blocked 2) "ESCALATE_DEBT_CAP")
+            (str-contains (at r6-blocked 2) "ci.phase0_quick.insns")
+            (jstr= b0 "worst_metric" "ci.phase0_quick.insns")
+            (jfalse b0 "cap_breached")
+            (jstr= b1 "worst_metric" "ci.phase0_quick.insns")
+            (jnear b1 "eff_best" 930000.0 1e-6)
+            (jnear b1 "drift_pct" 9.8387096 1e-4)
+            (jtrue b1 "cap_breached") (jtrue db1 "cap_breached")))
+      ("CI merge H2: skipped dirty 2-parent merge survives with all 6 flags (no Index bounds, child replays)"
+       (and (rc= sc-ci 0) (rc= sc-ci2 0)
+            (jtrue (get-db-bucket (at sc-ci2 1) "ci_perf") "cap_breached"))))))
+
+;; A ci_metrics property with the given object body.
+(def- cim ((body str)) -> str (cat "\"ci_metrics\":{" body "}"))
+
+;; One "id":value member of a ci_metrics or sizes object.
+(def- kv ((id str) (v str)) -> str (cat "\"" id "\":" v))
+
+;; A schema-1 budgets row, which takes no part in the Debt Bank, with sizes sz and extra JSON.
+(def- ci-s1-row ((day str) (sha str) (extra str) (sz str)) -> str
+  (mk-db-row-ex 1 (norm-ts "2026-10" day) sha "budgets_backfill" "H" "wA" nil extra "{}" sz "{}" "{}"))
+
+;; The merge snapshot of before the ci_perf bucket: five pay_down_mode flags.
+(def- rec5-legacy () -> str
+  (cat "\"reconciled\":{\"eff_best\":{\"" (M-O2) "\":100.0},\"zero_locked\":{\"" (M-O2) "\":false},\"workload_shas\":{\"" (M-O2)
+       "\":\"wA\"},\"pay_down_mode\":{\"o2_compile_time\":false,\"compiler_size\":false,\"o2_emitted_size\":false,\"peak_rss\":false,\"gc_alloc\":false},\"applied_rebase_ids\":[]}"))
+
+;; Tests that strict --check gates ci_metrics, that bad ci_metrics sections fail closed, and that legacy 5-flag merges replay.
+(bh-deftest test-ci-metrics-schema-and-gates
+  (let* ((insns "ci.phase0_quick.insns")
+         (shard "ci.workflow.max_shard_cost")
+         (step (pg-sc repo bin tmp "ci_step" "--strict"
+                 (ci-s1-row "01" "1" (cim (kv insns "100")) "{}")
+                 (ci-s1-row "02" "2" (cim (kv insns "200")) "{}")))
+         (flat (pg-sc repo bin tmp "ci_flat" "--strict"
+                 (ci-s1-row "01" "1" (cim (kv insns "100")) "{}")
+                 (ci-s1-row "02" "2" (cim (kv insns "100")) "{}")))
+         (ok (pg-sc repo bin tmp "ci_ok" "" (ci-s1-row "01" "1" (cim (kv insns "100")) "{}")))
+         (s1 (db-o2 "" "01" "1" "wA" "" "100"))
+         (s2 (db-o2 "1" "02" "2" "wA" "" "100"))
+         (s3 (db-o2 "1" "02T12:00:00Z" "3" "wA" "" "100"))
+         (legacy (pg-sc repo bin tmp "pd5_legacy" "" s1 s2 s3 (db-mrg "2" "3" "03" "4" "wA" nil (rec5-legacy) (ci-o2 "100") "{}")))
+         (active (pg-sc repo bin tmp "pd5_ci_active" "" (db-o2 "" "01" "1" "wA" (cim (kv insns "100")) "100") s2 s3
+                   (db-mrg "2" "3" "03" "4" "wA" nil (rec5-legacy) (ci-o2 "100") "{}"))))
+    (bh-checks fails
+      ("CI H3: strict --check exits 1 on a ci.phase0_quick.insns step 100 -> 200"
+       (and (rc= step 1) (rc= flat 0) (step-has (at step 1) "ci.phase0_quick.insns" "P1" "step_regression_ge_5pct")))
+      ("CI M8: ci_metrics that is not an object, or holds an unknown, fractional, negative or duplicated metric, exits 2"
+       (and (rc= ok 0)
+            (all-sc-rc pg-sc repo bin tmp 2
+              ("ci_bad_str" "" (ci-s1-row "01" "1" "\"ci_metrics\":\"x\"" "{}"))
+              ("ci_bad_null" "" (ci-s1-row "01" "1" "\"ci_metrics\":null" "{}"))
+              ("ci_bad_arr" "" (ci-s1-row "01" "1" "\"ci_metrics\":[1]" "{}"))
+              ("ci_bad_num" "" (ci-s1-row "01" "1" "\"ci_metrics\":5" "{}"))
+              ("ci_bad_unk" "" (ci-s1-row "01" "1" (cim (kv "ci.bogus.insns" "1")) "{}"))
+              ("ci_bad_frac" "" (ci-s1-row "01" "1" (cim (kv insns "1.5")) "{}"))
+              ("ci_bad_neg" "" (ci-s1-row "01" "1" (cim (kv insns "-1")) "{}"))
+              ("ci_bad_dup" "" (ci-s1-row "01" "1" (cim (kv shard "60")) (cat "{" (kv shard "60") "}"))))))
+      ("CI M2: a legacy 4-commit DAG with a 5-flag merge replays, unless ci_perf state is active"
+       (and (rc= legacy 0) (rc= active 2))))))
+
+;; A schema-2 live_run row on host "H" under top-level workload_sha wsha whose only metrics are the ci_metrics body.
+(def- ci-s2 ((prev str) (day str) (sha str) (wsha str) (body str) (extra str)) -> str
+  (mk-db-row-ex 2 (norm-ts "2026-10" day) sha "live_run" "H" wsha nil (jcat (ps1 prev) (jcat (cim body) extra))
+                "{}" "{}" "{}" "{}"))
+
+;; Tests that --check compares CI metrics by their own workload identity, never by the top-level workload_sha.
+(bh-deftest test-ci-cohort-identity
+  (let* ((id "ci.test_lib_sample.insns")
+         (key "ci.phase0_quick.insns")
+         (pin (lambda ((v str)) -> str (cat "\"workload_shas\":{\"" id "\":\"" v "\"}")))
+         (row (lambda ((prev str) (day str) (sha str) (wsha str) (v str) (d str)) -> str
+                (ci-s2 prev day sha wsha (kv id v) (pin d))))
+         (r1 (row "" "01" "1" "wA" "1000" "d1"))
+         (split (pg-sc repo bin tmp "cic_split" "" r1 (row "1" "02" "2" "wB" "1060" "d1")))
+         (flat (pg-sc repo bin tmp "cic_flat" "" r1 (row "1" "02" "2" "wB" "1000" "d1")))
+         (keyed (pg-sc repo bin tmp "cic_keyed" ""
+                  (ci-s2 "" "01" "1" "wA" (kv key "1000") "") (ci-s2 "1" "02" "2" "wB" (kv key "1060") "")))
+         ;; A moved CI workload starts its own cohort, also when the top-level hash stays. Without op: migrate it fails.
+         (mig (cat (pin "d2") "," (mk-trs (tr-migrate id "1000" "1060"))))
+         (moved (pg-sc repo bin tmp "cic_moved" "" r1 (ci-s2 "1" "02" "2" "wA" (kv id "1060") mig)))
+         (unmig (pg-sc repo bin tmp "cic_unmig" "" r1 (row "1" "02" "2" "wA" "1060" "d2")))
+         ;; A row without the metric does not hide the step, and the all-time best spans top-level hashes too.
+         (gap (pg-sc repo bin tmp "cic_gap" "" r1 (ci-s2 "1" "02" "2" "wA" (kv key "5") "")
+                (row "2" "03" "3" "wB" "1060" "d1")))
+         (best (pg-sc repo bin tmp "cic_best" "--report-only" r1 (row "1" "02" "2" "wB" "1045" "d1")
+                 (row "2" "03" "3" "wC" "1090" "d1")))
+         ;; cohort_bridge: the new host is compared with the bridge row, not with the old host.
+         (base (db-o2 "" "01" "1" "wA" (cim (kv key "1000")) "100"))
+         (br (db-cb "02T12:00:00Z" "1" "HostB" "H" "wA" (cim (kv key "2000")) (ci-o2 "100") "{}"))
+         (hostb (lambda ((v str)) -> str
+                  (mk-db-row-ex 2 (norm-ts "2026-10" "03") "2" "live_run" "HostB" "wB" nil (jcat (ps1 "1") (cim (kv key v)))
+                                "{}" "{}" "{}" "{}")))
+         (bridged (pg-sc repo bin tmp "cic_bridged" "" base br (hostb "2000")))
+         (regressed (pg-sc repo bin tmp "cic_bridge_step" "" base br (hostb "2120"))))
+    (bh-checks fails
+      ("CI M1: a CI step regression fails --check although the top-level workload_sha changed"
+       (and (rc= split 1) (step-has (at split 1) id "P1" "step_regression_ge_5pct")
+            (rc= keyed 1) (step-has (at keyed 1) key "P1" "step_regression_ge_5pct")
+            (rc= flat 0) (jint= (at flat 1) "new_step_p1" 0)))
+      ("CI M1: a migrated CI workload is not compared with the old one, and an unmigrated one fails closed"
+       (and (rc= moved 0) (jint= (at moved 1) "new_step_p1" 0) (jint= (at moved 1) "open_best_p1" 0) (rc= unmig 2)))
+      ("CI M1: a row without the CI metric hides no step, and the all-time best spans top-level hashes"
+       (and (rc= gap 1) (step-has (at gap 1) id "P1" "step_regression_ge_5pct")
+            (best-has (at best 1) id "P1" "all_time_best_drift_ge_8pct") (jint= (at best 1) "new_step_p1" 0)))
+      ("CI M1: after a cohort_bridge the CI step gate compares with the bridged host"
+       (and (rc= bridged 0) (rc= regressed 1) (step-has (at regressed 1) key "P1" "step_regression_ge_5pct"))))))
+
+;; Tests that a nonzero or malformed ci.invariant.* entry in a ledger row fails --check closed.
+(bh-deftest test-ci-ledger-invariants
+  (let* ((inv "ci.invariant.bad")
+         (cm (lambda ((v str)) -> str (ci-s1-row "01" "1" (cim (kv inv v)) "{}")))
+         (sz (lambda ((v str)) -> str (ci-s1-row "01" "1" "" (cat "{" (kv inv v) "}"))))
+         (one (pg-sc repo bin tmp "cii_cm" "" (cm "1")))
+         (zero (pg-sc repo bin tmp "cii_zero" "" (sz "0"))))
+    (bh-checks fails
+      ("CI M2: a ledger row with a nonzero, negative or non-integer ci.invariant.* entry exits 2, and 0 passes"
+       (and (rc= zero 0) (rc= one 2)
+            (all-sc-rc pg-sc repo bin tmp 2
+              ("cii_sz" "" (sz "1"))
+              ("cii_neg" "--report-only" (sz "-1"))
+              ("cii_frac" "" (sz "0.5"))
+              ("cii_str" "" (sz "\"0\""))))))))
+
+;; Tests that a cohort_bridge may omit hosted times only, and that their debt state carries to the child.
+(bh-deftest test-ci-hosted-bridge
+  (let* ((host-id "ci.hosted.critical_path_secs")
+         (insns "ci.phase0_quick.insns")
+         (both (lambda ((h str) (v str)) -> str (cim (cat (kv host-id h) "," (kv insns v)))))
+         (r1 (db-o2 "" "01" "1" "wA" (both "100" "1000") "100"))
+         (r2 (db-o2 "1" "02" "2" "wA" (both "103" "1000") "100"))
+         (br (db-cb "02T12:00:00Z" "2" "HostB" "H" "wA" (cim (kv insns "1000")) (ci-o2 "100") "{}"))
+         (child (mk-db-row-ex 2 (norm-ts "2026-10" "03") "3" "live_run" "HostB" "wA" nil (jcat (ps1 "2") (both "104" "1000"))
+                  (ci-o2 "100") "{}" "{}" "{}"))
+         (sc (pg-sc repo bin tmp "ci_bridge" "" r1 r2 br child))
+         (m (get-db-metric (at sc 1) host-id))
+         (bad (pg-sc repo bin tmp "ci_bridge_bad" "" r1 r2
+                (db-cb "02T12:00:00Z" "2" "HostB" "H" "wA" (cim (kv host-id "103")) (ci-o2 "100") "{}"))))
+    (bh-checks fails
+      ("CI M1: a cohort_bridge omitting only the hosted time replays, and the child keeps its eff_best"
+       (and (rc= sc 0) (jnear m "eff_best" 100.0 1e-9) (jnear m "current" 104.0 1e-9) (rc= bad 2))))))
+
+;; A budgets.json of the record repo with pin as the elf_checked CI workload pin.
+(def- ci-pin-budgets ((pin str)) -> str
+  (cat "{\"workloads\":{\"tests/stdlib/codec/elf_checked_test.aln\":\"" pin "\"},\"profiles\":[]}"))
+
+;; Commits budgets with pin, then records one ci.test_lib_sample.insns row with extra report and row JSON.
+(def- rec-ci-pin ((repo str) (dir str) (bin str) (tmp str) (day str) (tag str) (pin str) (extra str) (row str))
+  -> (tuple i64 str str) (!fs !exec !try)
+  (let ((_c (commit-pg-file repo dir "notes.txt" (cat tag "\n") (norm-ts "2026-10" day) tag))
+        (_b (commit-bg repo dir (ci-pin-budgets pin) (norm-ts "2026-10" day) (cat tag " budgets"))))
+    (rec-v2-at repo dir bin (sh/path-join tmp (cat "cipin_" tag ".json")) extra
+               (cat "[{\"id\":\"ci.test_lib_sample.insns\",\"value\":1000" row "}]"))))
+
+;; Tests that CI debt metrics carry the pinned workload identity of their sample.
+(bh-deftest test-ci-workload-identity
+  (let* ((pa "1111111111111111111111111111111111111111111111111111111111111111")
+         (pb "2222222222222222222222222222222222222222222222222222222222222222")
+         (dir (init-pg-at repo tmp "ci_pin"))
+         (hash (lambda ((p str)) -> str (cat ",\"workload_sha\":\"" p "\"")))
+         (first (rec-ci-pin repo dir bin tmp "01" "p1" pa "" (hash pa)))
+         (same (rec-ci-pin repo dir bin tmp "02" "p2" pa "\"workloads_verified\":true" (hash pa)))
+         (lied (rec-ci-pin repo dir bin tmp "03" "p3" pa "" (hash pb)))
+         (bare (rec-ci-pin repo dir bin tmp "04" "p4" pa "\"workloads_verified\":true" ""))
+         (moved (rec-ci-pin repo dir bin tmp "05" "p5" pb "" (hash pb)))
+         (migr (rec-ci-pin repo dir bin tmp "06" "p6" pb
+                 "\"transitions\":{\"ci.test_lib_sample.insns\":{\"op\":\"migrate\",\"old_base\":1000,\"new_base\":1000}}" (hash pb)))
+         (ledger (read-hist dir "perf_guard.jsonl")))
+    (bh-checks fails
+      ("CI M4: a changed CI workload pin needs op: migrate, and per-row hashes must match the pins"
+       (and (all-rc= 0 first same migr)
+            (rc= lied 2) (str-contains (at lied 2) "does not match the pinned workload")
+            (rc= bare 2) (str-contains (at bare 2) "lacks the pinned CI workload_sha")
+            (rc= moved 2) (str-contains (at moved 2) "unauthenticated workload_sha change on metric ci.test_lib_sample.insns")
+            (not (str-contains ledger "\"ci.test_lib_sample.insns\":\"product\"")))))))
+
+;; Tests that a top-level workload_sha or workload_shas never replaces the pinned identity of a CI sample metric.
+(bh-deftest test-ci-toplevel-workload-sha
+  (let* ((pa "1111111111111111111111111111111111111111111111111111111111111111")
+         (pb "2222222222222222222222222222222222222222222222222222222222222222")
+         (id "ci.test_lib_sample.insns")
+         (dir (init-pg-at repo tmp "ci_top"))
+         (hash (lambda ((p str)) -> str (cat ",\"workload_sha\":\"" p "\"")))
+         (top "\"workload_sha\":\"wA\"")
+         (wshas (lambda ((m str) (v str)) -> str (cat "\"workload_shas\":{\"" m "\":\"" v "\"}")))
+         ;; A row without its own hash: the pin still names the workload, also beside other workload_shas entries.
+         (first (rec-ci-pin repo dir bin tmp "01" "t1" pa top ""))
+         (other (rec-ci-pin repo dir bin tmp "02" "t2" pa (wshas (M-O2) "wA") ""))
+         (exact (rec-ci-pin repo dir bin tmp "03" "t3" pa (cat "\"workload_sha\":\"" pa "\"") (hash pa)))
+         (clash (rec-ci-pin repo dir bin tmp "04" "t4" pa top (hash pa)))
+         (claim (rec-ci-pin repo dir bin tmp "05" "t5" pa (wshas id "wA") ""))
+         (before-move (read-hist dir "perf_guard.jsonl"))
+         ;; The pin moves but the top-level hash stays.
+         (masked (rec-ci-pin repo dir bin tmp "06" "t6" pb top ""))
+         (partial (rec-ci-pin repo dir bin tmp "07" "t7" pb (wshas (M-O2) "wA") ""))
+         (ledger (read-hist dir "perf_guard.jsonl"))
+         ;; Hand-built rows: a row without its own CI entry does not inherit the top-level hash as the CI identity.
+         (cimr (lambda ((day str) (sha str) (prev str) (extra str)) -> str
+                 (mk-db-row-ex 2 (norm-ts "2026-10" day) sha "live_run" "H" "d1" nil
+                               (jcat (ps1 prev) (jcat (cim (kv id "1000")) extra)) "{}" "{}" "{}" "{}")))
+         (r1 (cimr "01" "1" "" (wshas id "d1")))
+         (kept (pg-sc repo bin tmp "ci_top_kept" "--report-only" r1 (cimr "02" "2" "1" (wshas id "d1"))))
+         (lost (pg-sc repo bin tmp "ci_top_lost" "--report-only" r1 (cimr "02" "2" "1" "")))
+         (host-row (lambda ((day str) (sha str) (prev str) (wsha str)) -> str
+                     (mk-db-row-ex 2 (norm-ts "2026-10" day) sha "live_run" "H" wsha nil
+                                   (jcat (ps1 prev) (cim (kv "ci.hosted.critical_path_secs" "100"))) "{}" "{}" "{}" "{}")))
+         ;; A hosted time has no pinned files, so its identity stays when only the top-level hash changes.
+         (hosted (pg-sc repo bin tmp "ci_top_hosted" "--report-only" (host-row "01" "1" "" "wA") (host-row "02" "2" "1" "wB"))))
+    (bh-checks fails
+      ("CI M1: --record rejects a top-level workload_sha or a workload_shas entry that conflicts with a CI row or pin"
+       (and (all-rc= 0 first other exact)
+            (rc= clash 2) (str-contains (at clash 2) "top-level workload_sha conflicts with the workload_sha of ci.test_lib_sample.insns")
+            (rc= claim 2) (str-contains (at claim 2) "workload_shas of ci.test_lib_sample.insns does not match the pinned workload")
+            (not (str-contains before-move "\"ci.test_lib_sample.insns\":\"wA\""))
+            (str-contains before-move "\"ci.test_lib_sample.insns\":\"")))
+      ("CI M1: an unchanged top-level workload_sha can not hide a moved CI workload pin"
+       (and (rc= masked 2) (str-contains (at masked 2) "unauthenticated workload_sha change on metric ci.test_lib_sample.insns")
+            (rc= partial 2) (str-contains (at partial 2) "unauthenticated workload_sha change on metric ci.test_lib_sample.insns")
+            (equal ledger before-move)))
+      ("CI M1: a ledger row lacking the CI workload_shas entry does not borrow the top-level workload_sha"
+       (and (rc= kept 0) (rc= lost 2) (rc= hosted 0))))))
+
+;; The names in cases whose --record did not exit 2 with their message. Each case is (tag row message) and also has a
+;; valid compile row, so a silently dropped CI row would exit 0.
+(def- ci-bad-rows ((repo str) (dir str) (bin str) (tmp str) (cases (list (vec str)))) -> (list str) (!fs !exec !try)
+  (if (null cases)
+    nil
+    (let* ((c (car cases))
+           (r (rec-v2-at repo dir bin (sh/path-join tmp (cat "cirow_" (at c 0) ".json")) ""
+                         (cat "[{\"id\":\"" (M-O2) "\",\"value\":100}," (at c 1) "]")))
+           (ok (and (rc= r 2) (str-contains (at r 2) (at c 2))))
+           (rest (ci-bad-rows repo dir bin tmp (cdr cases))))
+      (if ok rest (cons (cat (at c 0) " rc=" (str (at r 0)) " " (at r 2)) rest)))))
+
+;; A report row of id with value v written as JSON, then extra members.
+(def- ci-row ((id str) (v str) (extra str)) -> str (cat "{\"id\":\"" id "\",\"value\":" v extra "}"))
+
+;; Tests that --record rejects every malformed, unknown or repeated CI row instead of dropping it.
+(bh-deftest test-ci-record-row-validation
+  (let* ((insns "ci.phase0_quick.insns")
+         (secs "ci.phase0_quick.secs")
+         (jobs "ci.workflow.nightly.total_jobs")
+         (inv "ci.invariant.bad")
+         (dir (init-pg-at repo tmp "ci_rows"))
+         (_c (commit-pg-file repo dir "notes.txt" "rows\n" (norm-ts "2026-10" "01") "rows"))
+         (value "invalid CI row value")
+         (samples "invalid CI row sample count")
+         (unknown "unknown CI row in report: ")
+         (twice "duplicate CI row in report: ")
+         (violated "CI invariant violated (value must be 0): ci.invariant.bad")
+         (row (lambda ((id str) (v str)) -> str (ci-row id v "")))
+         (bad (ci-bad-rows repo dir bin tmp
+                (list (vec "frac" (row insns "1.5") value)
+                      (vec "float" (row insns "1000.0") value)
+                      (vec "exp" (row insns "1e3") value)
+                      (vec "str" (row insns "\"1000\"") value)
+                      (vec "null" (row insns "null") value)
+                      (vec "bool" (row insns "true") value)
+                      (vec "arr" (row insns "[1000]") value)
+                      (vec "missing" (cat "{\"id\":\"" insns "\"}") value)
+                      (vec "zero" (row insns "0") value)
+                      (vec "neg" (row insns "-1") value)
+                      (vec "huge" (row insns "9007199254740992") value)
+                      (vec "secs_frac" (row secs "1.5") value)
+                      (vec "secs_zero" (row secs "0") value)
+                      (vec "jobs_neg" (row jobs "-1") value)
+                      (vec "inv_frac" (row inv "0.5") value)
+                      (vec "inv_neg" (row inv "-1") value)
+                      (vec "inv_str" (row inv "\"0\"") value)
+                      (vec "inv_one" (row inv "1") violated)
+                      (vec "inv_info" (ci-row inv "7" ",\"verdict\":\"INFO\",\"cat\":\"info\"") violated)
+                      (vec "info_frac" (ci-row insns "1.5" ",\"verdict\":\"INFO\",\"cat\":\"info\"") value)
+                      (vec "samples_zero" (ci-row insns "1000" ",\"samples\":0") samples)
+                      (vec "samples_str" (ci-row insns "1000" ",\"samples\":\"3\"") samples)
+                      (vec "samples_frac" (ci-row insns "1000" ",\"samples\":1.5") samples)
+                      (vec "unk" (row "ci.bogus.insns" "1000") (cat unknown "ci.bogus.insns"))
+                      (vec "unk_hosted" (row "ci.hosted.bogus" "5") (cat unknown "ci.hosted.bogus"))
+                      (vec "unk_secs" (row "ci.bogus.secs" "5") (cat unknown "ci.bogus.secs"))
+                      (vec "unk_bare" (row "ci." "5") (cat unknown "ci."))
+                      (vec "dup" (cat (row insns "1000") "," (row insns "2000")) (cat twice insns))
+                      (vec "dup_same" (cat (row insns "1000") "," (row insns "1000")) (cat twice insns))
+                      (vec "dup_secs" (cat (row secs "1") "," (row secs "1")) (cat twice secs)))))
+         (ledger (read-hist dir "perf_guard.jsonl"))
+         (good (rec-v2-at repo dir bin (sh/path-join tmp "cirow_good.json") ""
+                 (cat "[" (ci-row insns "9007199254740991" ",\"samples\":1") "," (row secs "1") "," (row jobs "0") "," (row inv "0") "]"))))
+    (bh-checks fails
+      ((cat "CI M2: --record exits 2 on a non-integer, out-of-range, unknown or repeated CI row and writes nothing "
+            (join-semi-loop bad t (strbuf-new 256)))
+       (and (null bad) (equal ledger "")))
+      ("CI M2: --record accepts the largest exact count, zero jobs and invariants, and one-second samples"
+       (and (rc= good 0) (str-contains (read-hist dir "perf_guard.jsonl") "\"ci.phase0_quick.insns\":9007199254740991"))))))
+
 ;; Builds one synthetic schema-2 perf_guard JSONL line with configurable compile_wall_us and runtime_insns.
 (def- mk-pg-w32-row ((prev str) (ts str) (sha str) (src str) (host str) (extra str)
                      (ci str) (cw str) (sz str) (mm str) (rt str) (ab str)) -> str
@@ -2178,6 +2516,14 @@
       test-debt-bank-r5-seal
       test-debt-bank-r6-seal
       test-debt-bank-r7-seal
+      test-debt-bank-ci-record-escalation
+      test-ci-metrics-schema-and-gates
+      test-ci-hosted-bridge
+      test-ci-workload-identity
+      test-ci-toplevel-workload-sha
+      test-ci-record-row-validation
+      test-ci-cohort-identity
+      test-ci-ledger-invariants
       test-w32-volatile-filter
       test-w32-r2-seal
       test-debt-bank-coverage-and-parity
@@ -2198,7 +2544,7 @@
                     (run-all-checks repo tmp)))))
     (if (null fails)
       (progn
-        (print "BENCH_HISTORY_TESTS_PASSED 153 checks")
+        (print "BENCH_HISTORY_TESTS_PASSED 170 checks")
         "BENCH_HISTORY_TESTS_PASSED")
       (progn
         (print-err (cat "BENCH_HISTORY_TESTS_FAILED: " (join-semi-loop (reverse fails) t (strbuf-new 256))))

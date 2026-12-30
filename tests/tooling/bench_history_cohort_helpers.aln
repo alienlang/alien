@@ -188,7 +188,8 @@
            (c-o2s (count-db-bucket-loop cov-mm cov-ks "o2_emitted_size" 0))
            (c-rss (count-db-bucket-loop cov-mm cov-ks "peak_rss" 0))
            (c-gca (count-db-bucket-loop cov-mm cov-ks "gc_alloc" 0))
-           (c-sum (fx+ c-o2c (fx+ c-csz (fx+ c-o2s (fx+ c-rss c-gca)))))
+           (c-cip (count-db-bucket-loop cov-mm cov-ks "ci_perf" 0))
+           (c-sum (fx+ c-o2c (fx+ c-csz (fx+ c-o2s (fx+ c-rss (fx+ c-gca c-cip))))))
            ;; 2) Real workload_sha emission on --backfill (legacy vs workloads) and --record --perf-guard-json (schema 2)
            (w-dir (sh/path-join tmp "w3_wsha_git"))
            (_w0 (init-pg-repo repo w-dir))
@@ -223,9 +224,9 @@
            (live-sc (j/jget-int live-db "schema" -1))
            (live-ds (j/jget-str live-db "debt_source" "")))
       (->> fails
-        (chk "W3-16: live budgets.json 5-bucket partition satisfies exact invariants (>=57/3/>=37/>=21/>=8, zero overlap, exact sum)"
+        (chk "W3-16: live budgets.json 6-bucket partition satisfies exact invariants (>=57/3/>=37/>=21/>=8/>=2, zero overlap, exact sum)"
              (and (fx= (at rec-bg 0) 0) (fx= (at sc-cov 0) 0)
-                  (fx>= c-o2c 57) (fx= c-csz 3) (fx>= c-o2s 37) (fx>= c-rss 21) (fx>= c-gca 8)
+                  (fx>= c-o2c 57) (fx= c-csz 3) (fx>= c-o2s 37) (fx>= c-rss 21) (fx>= c-gca 8) (fx>= c-cip 2)
                   (fx= (len cov-mm) c-sum)))
         (chk "W3-17: --backfill and --record emit exact SHA-256 workload_sha and schema 2 live_run rows"
              (and (fx= (at bf-w 0) 0) (fx= (at rec-fb 0) 0) (fx= (at rec-ex 0) 0)

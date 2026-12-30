@@ -17,7 +17,7 @@ Use `make score-tradeoff` and the [Rational Tradeoff Framework](../tradeoff-fram
 1. Exhaust Pareto wins. Separate profiles, gate expensive passes and eliminate redundant work before pricing a cost.
 2. Preserve correctness, verification, determinism, Big-O, protected ceilings and existing leads. Never buy `-O2` speed with `-O0`/`-O1` compile time or `-Os`, mobile, Wasm32 or `hello_*` footprint.
 3. Score additive log ratios against each profile's hurdles and caps. Require normalized return of at least 1.00 after weighting scope and debt. Quantify `-O2` speed versus size against `-Os`.
-4. Track cumulative drift from effective best across all five debt buckets. At 6% double hurdles until below 2%. Escalate worsening drift reaching 8%.
+4. Track cumulative drift from effective best across all six debt buckets. At 6% double hurdles until below 2%. Escalate worsening drift reaching 8%.
 5. Tier A automatic acceptance requires at least 1.50 normalized return and low debt. Tier B requires three reviewers and `Tradeoff-Rationale:`. Tier C requires scoped `Maintainer-Approval:`. Never waive absolute limits. Include the required `Tradeoff:` and applicable policy, exemption or reconciliation trailers. Scoring never replaces code review.
 
 Compiler self-size ranks below compile and runtime speed. Its [narrow rebaseline policy](compiler.md) never covers emitted user binaries. Enforce strict `+0` budget raises for size-sensitive profiles. Report code, runtime, UI chrome and icons only. Separate demo photos, media and seed data from APK, IPA, Wasm and OS sizes. Compare native binaries to native binaries, not VM bytecode.

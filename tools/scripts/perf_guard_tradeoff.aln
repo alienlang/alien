@@ -4,7 +4,7 @@
   (export f64-ok-p f64-ge f64-le f64-abs f64-max f64-min f64-ln f64-log-ratio f64-exp vec->list
           fmt-f64-2 fmt-f64-3 fmt-f64-exact parse-nonneg-i64 parse-dec-f64 format-subject
           policy-from-text policy-valid-p diff-tradeoff-policies policy-change-matches-p
-          classify-metric metric-rule metric-bucket metric-domain metric-in-debt-bank-p
+          classify-metric metric-rule metric-bucket metric-domain metric-in-debt-bank-p ci-known-p ci-perf-metric-names ci-perf-declared-p
           metric-eps-bp policy-sticky-zero-p companion-primary-id
           profile-hurdle profile-cap-pct profile-borderline-cap-pct profile-gain-metric profile-tier-a-allowed-p scope-multiplier debt-bank-buckets
           rival-entries-for-metric rival-entry-for-id rival-margin-for-host
@@ -230,6 +230,7 @@
            (e0 (if (equal (js/jget-str p "schema" "") "alien-tradeoff-policy/v1") e00 (cons "tradeoff.json: schema must be \"alien-tradeoff-policy/v1\"" e00)))
            (eps (if (and (has p "epsilon_bp") (mapp (get p "epsilon_bp"))) (get p "epsilon_bp") nil)) (e1 (if (and (mapp eps) (all-int-map-p eps t)
                         (has-int-keys-p eps (list "compile_insns" "runtime_insns" "size" "mem") t)
+                        (or (not (has eps "ci_insns")) (and (fixnump (get eps "ci_insns")) (fx>= (get eps "ci_insns") 0)))
                         (or (not (has p "epsilon_gain_bp")) (and (fixnump (get p "epsilon_gain_bp")) (fx>= (get p "epsilon_gain_bp") 0)))
                         (or (not (has p "section_transfer_max_bytes")) (and (fixnump (get p "section_transfer_max_bytes")) (fx>= (get p "section_transfer_max_bytes") 0))))
                  e0 (cons "tradeoff.json: missing or invalid integer epsilon_bp / epsilon_gain_bp / section_transfer_max_bytes" e0)))
@@ -251,7 +252,8 @@
                  e3 (cons "tradeoff.json: missing or invalid scopes multipliers" e3)))
            (pr (if (and (has p "profiles") (mapp (get p "profiles"))) (get p "profiles") nil))
            (e5 (if (and (mapp pr) (valid-profile-obj-p pr "o2") (valid-profile-obj-p pr "o2-paydown")
-                        (valid-profile-obj-p pr "fast-dev") (valid-profile-obj-p pr "footprint"))
+                        (valid-profile-obj-p pr "fast-dev") (valid-profile-obj-p pr "footprint")
+                        (or (not (has pr "ci-perf")) (valid-profile-obj-p pr "ci-perf")))
                  e4 (cons "tradeoff.json: missing or malformed canonical profiles" e4)))
            (cl (if (and (has p "classification") (mapp (get p "classification"))) (get p "classification") nil))
            (e6 (if (and (mapp cl) (has cl "rule2a_abs_limits") (all-safe-nonneg-int-map-p (get cl "rule2a_abs_limits"))
@@ -345,9 +347,9 @@
                                             (cons (vec "loosen" (cat fk ".rival") oriv nriv) c3)))) (diff-rival-margins fk oe ne c4))))) acc om))
            (a2 (map-fold (lambda ((cur (list any)) (id str) (ne any)) -> (list any) (if (has om id) cur (cons (vec "promote" (cat "rival_roster." id) "absent"
                                         (cat "rank" (str (js/jget-int ne "incumbent_rank" 1)))) cur))) a1 nm))) a2))
-  ;; Diffs profile gain_aggregate, hurdle/cap tables, and tier_a_allowed for profile `pn`.
+  ;; Diffs profile gain_aggregate, hurdle/cap tables, and tier_a_allowed for profile `pn` (missing gain emits "none" so both old and new gates match `none->`).
   (def- diff-one-profile ((pn str) (op any) (np any) (acc (list any))) -> (list any) (let* ((pfx (cat "profiles." pn))
-           (oga (js/jget-str op "gain_aggregate" "")) (nga (js/jget-str np "gain_aggregate" ""))
+           (oga (js/jget-str op "gain_aggregate" "none")) (nga (js/jget-str np "gain_aggregate" "none"))
            (a0 (if (equal oga nga) acc (cons (vec "loosen" (cat pfx ".gain_aggregate") oga nga) acc)))
            (a1 (diff-num-map (cat pfx ".hurdles") (js/jget-map op "hurdles" (make-map)) (js/jget-map np "hurdles" (make-map)) nil t a0))
            (a2 (diff-num-map (cat pfx ".caps_pct") (js/jget-map op "caps_pct" (make-map)) (js/jget-map np "caps_pct" (make-map)) t nil a1))
@@ -381,7 +383,7 @@
            (a15 (diff-num-field "debt_bank.pay_down_multiplier" (js/jget-f64 odb "pay_down_multiplier" 2.0) (js/jget-f64 ndb "pay_down_multiplier" 2.0) nil a14))
            (a16 (diff-str-set "debt_bank.buckets" (get old-p "_db_set") (get new-p "_db_set") t a15))
            (a17 (diff-num-map "scopes" (js/jget-map old-p "scopes" (make-map)) (js/jget-map new-p "scopes" (make-map)) t nil a16))
-           (a18 (diff-profiles-loop (list "o2" "o2-paydown" "fast-dev" "footprint")
+           (a18 (diff-profiles-loop (list "o2" "o2-paydown" "fast-dev" "footprint" "ci-perf")
                                     (js/jget-map old-p "profiles" (make-map)) (js/jget-map new-p "profiles" (make-map)) a17))
            (a19 (diff-str-set "sticky_zero_metrics" (get old-p "_sticky_set") (get new-p "_sticky_set") t a18))
            (ocl (js/jget-map old-p "classification" (make-map))) (ncl (js/jget-map new-p "classification" (make-map)))
@@ -394,9 +396,14 @@
   ;; True when two policy change value strings match identically or represent the exact same IEEE-754 f64 value (zero epsilon tolerance).
   (def- val-str-match-p ((want str) (got str)) -> bool (if (equal want got) t
       (let ((w (parse-signed-f64 want)) (g (parse-signed-f64 got))) (and (car w) (car g) (f64= (cdr w) (cdr g))))))
+  ;; True when a policy-change old value matches: "absent"/"none" match ONLY genuinely missing/empty ("") of a newly added entry or the identical new-key marker, never a literal mismatch.
+  (def- old-val-match-p ((diff-old str) (spec-old str)) -> bool (cond
+      ((or (equal spec-old "absent") (equal spec-old "none")) (or (equal diff-old "") (equal diff-old spec-old)))
+      (t (val-str-match-p diff-old spec-old))))
   ;; True when a parsed `Perf-Policy-Change:` spec `(vec dir old new)` matches a `diff-tradeoff-policies` entry `(vec dir field old new)`.
+  ;; A new value of "absent" or "none" matches only the same marker, which the diff emits for a removed set member or rival metric.
   (def policy-change-matches-p ((spec any) (de any)) -> bool (and (vecp spec) (vecp de) (equal (at spec 0) (at de 0))
-         (val-str-match-p (at de 2) (at spec 1)) (val-str-match-p (at de 3) (at spec 2))))
+         (old-val-match-p (at de 2) (at spec 1)) (val-str-match-p (at de 3) (at spec 2))))
   ;; Exhaustive metric-ID Rule 1..6 Semantic Classifier
   ;; True when string s ends with any suffix in sfxs.
   (def ends-any-p ((t0 str) (sfxs (list str))) -> bool (cond ((null sfxs) nil) ((s/ends-with t0 (car sfxs)) t) (t (ends-any-p t0 (cdr sfxs)))))
@@ -420,12 +427,36 @@
   (def- tracked-o2-text-p ((m str)) -> bool (if (not (and (s/starts-with m "size.") (s/ends-with m ".text"))) nil
       (let ((mid (metric-mid m "size."))) (or (equal mid "deltablue_o2_x64") (equal mid "symbolic_lisp_o2_x64")
             (and (s/starts-with mid "app_") (s/ends-with mid "_x64") (not (equal mid "app_media_full_x64")))))))
+  ;; The priced ci_perf rows. Inline, so that the minimal hook archive needs no perf_guard/ module. The strict-typed
+  ;; history module repeats the list, and perf_guard_tradeoff_test checks that both agree with the catalog.
+  (def ci-perf-metric-names () -> (list str)
+    (list "ci.geomean.insns" "ci.workflow.max_shard_cost" "ci.workflow.lean_max_shard_cost"
+          "ci.phase0_quick.insns" "ci.test_lib_sample.insns" "ci.test_media_sample.insns" "ci.test_ml_cpu_sample.insns"
+          "ci.test_touch_sample.insns" "ci.lean_verify_sample.insns"
+          "ci.hosted.critical_path_secs" "ci.hosted.lean_critical_path_secs" "ci.hosted.macos_arm64_secs"
+          "ci.hosted.total_runner_mins"))
+  ;; True when `m` is a priced CI performance row in the ci_perf Debt-Bank bucket.
+  (def- ci-perf-p ((m str)) -> bool (member m (ci-perf-metric-names)))
+  ;; True when policy `pol` enrolls the ci_perf Debt-Bank bucket (new policies); older policies without it classify ci.* exactly as before.
+  (def- policy-has-ci-perf-p ((pol any)) -> bool (let ((s (get pol "_db_set"))) (or (not (mapp s)) (has s "ci_perf"))))
+  ;; True when policy `pol` can price a ci-perf tradeoff: it declares profiles.ci-perf and enrolls the ci_perf bucket.
+  (def ci-perf-declared-p ((pol any)) -> bool
+    (and (has (js/jget-map pol "profiles" (make-map)) "ci-perf") (policy-has-ci-perf-p pol)))
+  ;; True when `m` is a known Rule 4 excluded ci.* row (exact catalog advisory jobs or sample .secs companions); unknown ci.* names are unmapped fail-closed.
+  (def- ci-known-excluded-p ((m str)) -> bool (or (equal m "ci.workflow.linux_jobs") (equal m "ci.workflow.total_jobs") (equal m "ci.workflow.nightly.linux_jobs") (equal m "ci.workflow.nightly.total_jobs")
+        (member m (list "ci.phase0_quick.secs" "ci.test_lib_sample.secs" "ci.test_media_sample.secs" "ci.test_ml_cpu_sample.secs" "ci.test_touch_sample.secs" "ci.lean_verify_sample.secs"))))
+  ;; True when `m` is an exact catalog ci.* ID (priced, Rule 4 excluded, or ci.invariant.*); unknown ci.* names are not known.
+  (def ci-known-p ((m str)) -> bool (or (s/starts-with m "ci.invariant.") (ci-perf-p m) (ci-known-excluded-p m)))
   ;; Classifies canonical metric id `m` under policy `pol` via strictly ordered Rules 1..6. Returns `#(rule bucket domain in_debt_bank)`.
   (def classify-metric ((pol any) (m str)) -> (vec any) (let* ((cl (js/jget-map pol "classification" (make-map)))
            (r2a-m (js/jget-map cl "rule2a_abs_limits" (make-map))) (r2b-s (get pol "_r2b_set")) (r3-s (get pol "_r3_set"))) (cond
         ((s/starts-with m "info.") (vec "rule4" "info_only" "nonneg_int_ceiling" nil))
         ((s/starts-with m "invariant.") (vec "rule1" "invariant" "exact_zero" nil))
-        ((s/starts-with m "ci.") (vec "rule4" "excluded" (if (s/ends-with m "_jobs") "nonneg_int_ceiling" "pos_num") nil))
+        ((and (s/starts-with m "ci.invariant.") (policy-has-ci-perf-p pol)) (vec "rule1" "invariant" "exact_zero" nil))
+        ((and (ci-perf-p m) (policy-has-ci-perf-p pol)) (vec "rule5" "ci_perf" "pos_num" t))
+        ((and (s/starts-with m "ci.") (not (policy-has-ci-perf-p pol))) (vec "rule4" "excluded" (if (s/ends-with m "_jobs") "nonneg_int_ceiling" "pos_num") nil))
+        ((and (s/starts-with m "ci.") (ci-known-excluded-p m)) (vec "rule4" "excluded" (if (s/ends-with m "_jobs") "nonneg_int_ceiling" "pos_num") nil))
+        ((s/starts-with m "ci.") (vec "rule6" "unmapped" "err" nil))
         ((has r2a-m m) (vec "rule2a" "frozen_redline" (if (s/ends-with m ".loc") "nonneg_int_ceiling" "pos_num") nil)) ((and (mapp r2b-s) (has r2b-s m))
          (vec "rule2b" "target_size_redline" (if (s/ends-with m ".loc") "nonneg_int_ceiling" "pos_num") nil))
         ((and (s/starts-with m "size.") (ends-any-p m (whole-suffixes)) (rule2b-whole-mid-p (metric-mid m "size.")))
@@ -458,14 +489,15 @@
   (def metric-bucket ((pol any) (m str)) -> str (at (classify-metric pol m) 1))
   ;; Returns domain type for metric id m.
   (def metric-domain ((pol any) (m str)) -> str (at (classify-metric pol m) 2))
-  ;; True when metric id m is enrolled in the 5-bucket cumulative Debt Bank.
+  ;; True when metric id m is enrolled in the 6-bucket cumulative Debt Bank.
   (def metric-in-debt-bank-p ((pol any) (m str)) -> bool (at (classify-metric pol m) 3))
   ;; True when metric id m is marked sticky_zero in policy `pol`.
   (def policy-sticky-zero-p ((pol any) (m str)) -> bool (let ((ss (get pol "_sticky_set"))) (and (mapp ss) (has ss m))))
   ;; Returns cost-side deadband epsilon_bp for metric id m under policy `pol`.
   (def metric-eps-bp ((pol any) (m str)) -> i64 (let ((eps (js/jget-map pol "epsilon_bp" (make-map)))) (cond
         ((s/starts-with m "compile.") (js/jget-int eps "compile_insns" 10)) ((s/starts-with m "runtime.") (js/jget-int eps "runtime_insns" 10))
-        ((s/starts-with m "size.") (js/jget-int eps "size" 0)) ((s/starts-with m "mem.") (js/jget-int eps "mem" 50)) (t 0))))
+        ((s/starts-with m "size.") (js/jget-int eps "size" 0)) ((s/starts-with m "mem.") (js/jget-int eps "mem" 50))
+        ((and (s/starts-with m "ci.") (s/ends-with m ".insns")) (js/jget-int eps "ci_insns" 10)) ((s/starts-with m "ci.") 0) (t 0))))
   ;; Returns the primary priced metric ID for a Rule 4 companion metric `m`, or `""` if none.
   (def companion-primary-id ((pol any) (m str)) -> str (cond
       ((and (s/starts-with m "compile.") (ends-any-p m (list ".branches" ".cycles" ".branch_misses" ".wall_us")))
@@ -473,6 +505,8 @@
          (if (equal (metric-rule pol prim) "rule5") prim ""))) ((and (s/starts-with m "runtime.")
             (ends-any-p m (list ".branches" ".cycles" ".branch_misses" ".median_us" ".cg_ir" ".cg_d1m" ".alien_insns" ".add1_ps" ".mix_ps" ".ps_per_call")))
        (let* ((w (metric-mid m "runtime.")) (prim (cat "runtime." w ".insns"))) (if (equal (metric-rule pol prim) "rule5") prim "")))
+      ((and (s/starts-with m "ci.") (s/ends-with m ".secs") (ci-known-excluded-p m))
+       (let* ((w (metric-mid m "ci.")) (prim (cat "ci." w ".insns"))) (if (equal (metric-rule pol prim) "rule5") prim "")))
       ((and (s/starts-with m "size.") (ends-any-p m (sec-suffixes)) (not (equal (metric-rule pol m) "rule5")))
        (let* ((w (metric-mid m "size.")) (pb (cat "size." w ".bytes")) (pt (cat "size." w ".text")))
          (cond ((equal (metric-rule pol pb) "rule5") pb) ((equal (metric-rule pol pt) "rule5") pt) (t "")))) (t "")))
@@ -549,7 +583,7 @@
   (def- parse-dmult-loop ((items (list str)) (dm (map str i64))) -> (vec any) (if (null items) (vec t dm "")
       (let* ((it (car items)) (cp (string-find it ":" 0))) (if (fx<= cp 0) (vec nil dm (cat "malformed dmult entry: " it))
           (let ((bkt (sub it 0 cp)) (mv (sub it (fx+ cp 1) (len it)))) (cond ((not (member bkt (list "o2_compile_time" "compiler_size" "o2_emitted_size"
-                                         "peak_rss" "gc_alloc" "runtime_tail"))) (vec nil dm (cat "unknown bucket in dmult: " bkt)))
+                                         "peak_rss" "gc_alloc" "runtime_tail" "ci_perf"))) (vec nil dm (cat "unknown bucket in dmult: " bkt)))
               ((has dm bkt) (vec nil dm (cat "duplicate bucket in dmult: " bkt))) ((equal mv "1") (parse-dmult-loop (cdr items) (put dm bkt 1)))
               ((equal mv "2") (parse-dmult-loop (cdr items) (put dm bkt 2))) (t (vec nil dm (cat "dmult value must be 1 or 2: " it)))))))))
   ;; Parses a debt magnitude (`<P.PPP>%` with 3 decimals OR exact `<proj>/<best>` integer/decimal ratio).
@@ -815,8 +849,10 @@
                (prof (if (has fm "profile") (get fm "profile") "")) (gain-s (if (has fm "gain") (get fm "gain") ""))
                (cost-s (if (has fm "cost") (get fm "cost") "")) (roi-s (if (has fm "roi") (get fm "roi") ""))
                (scope (if (has fm "scope") (get fm "scope") "")) (subj (if (has fm "subject") (get fm "subject") ""))
-               (tier (if (has fm "tier") (get fm "tier") "A"))) (cond ((not (member prof (list "o2" "o2-paydown" "fast-dev" "footprint" "override")))
+               (tier (if (has fm "tier") (get fm "tier") "A"))) (cond ((not (member prof (list "o2" "o2-paydown" "fast-dev" "footprint" "ci-perf" "override")))
                  (list (cat "Tradeoff: invalid profile=" prof))) ((not (member tier (list "A" "B" "C"))) (list (cat "Tradeoff: invalid tier=" tier)))
+                ((and (equal prof "ci-perf") (not (ci-perf-declared-p pol)))
+                 (list "Tradeoff: profile=ci-perf is not declared by this policy (needs profiles.ci-perf and the ci_perf bucket)"))
                 ((and has-bud-raise (equal tier "A"))
                  (list "Tradeoff: budget-raising commit cannot use tier=A (requires tier=B or tier=C with Tier B obligations)"))
                 ((or (fx= (len gain-s) 0) (fx= (len cost-s) 0) (fx= (len roi-s) 0) (fx= (len scope) 0) (fx= (len subj) 0))
@@ -826,8 +862,9 @@
                      (let ((gp (parse-delta-item gain-s t))) (if (not (at gp 0)) (list (cat "Tradeoff: gain= " (at gp 6)))
                          (let* ((gm (at gp 1)) (glo (at gp 2)) (ghi (at gp 3)) (gpct-hi (at gp 5))
                                 (want-gm (if (equal prof "override") "" (profile-gain-metric pol prof)))
-                                (valid-ov-gm (member gm (list "runtime.o2_geomean.insns" "compile.o2_geomean.insns"
-                                                                 "compile.o1_geomean.insns" "size.os_geomean.bytes"))))
+                                (valid-ov-gm (and (member gm (list "runtime.o2_geomean.insns" "compile.o2_geomean.insns"
+                                                                   "compile.o1_geomean.insns" "size.os_geomean.bytes" "ci.geomean.insns"))
+                                                  (or (not (equal gm "ci.geomean.insns")) (ci-perf-declared-p pol)))))
                            (cond ((and (not (equal prof "override")) (not (equal gm want-gm)))
                                   (list (cat "Tradeoff: profile=" prof " requires gain metric " want-gm ", got " gm)))
                                  ((and (equal prof "override") (not valid-ov-gm))
@@ -836,7 +873,8 @@
                                   (list "Tradeoff: profile=override requires roi=override and tier=C"))
                                  ((and (equal roi-s "override") (not (equal prof "override")))
                                   (list "Tradeoff: roi=override is allowed only with profile=override")) ((and (equal prof "o2-paydown") (equal tier "A"))
-                                  (list "Tradeoff: profile=o2-paydown is always Tier B or C (never tier=A)"))
+                                  (list "Tradeoff: profile=o2-paydown is always Tier B or C (never tier=A)")) ((and (equal prof "ci-perf") (equal tier "A"))
+                                  (list "Tradeoff: profile=ci-perf is always Tier B or C (never tier=A)"))
                                  (t (validate-tf-body pol fm prof gm scope tier subj glo ghi gpct-hi cost-s roi-s
                                                       waived valid-ids has-3llm rationales has-bud-raise))))))))))))))
   ;; Second half of `validate-tradeoff-trailer`: validates dmult, debt, bonus, band, rounding-interval ROI, and tier gates (preserving Tier B on ALL budget-raising commits and `o2-paydown` overrides!).
@@ -868,7 +906,7 @@
                             (list "Tradeoff: zero unwaived priced costs must use profile=override (if waived) or cost=none | roi=inf"))
                            ((equal prof "override") (let* ((ex-dm (check-no-extra-dmult (at dmult-r 1) (make-map)))
                                    (bt (if (has fm "base_tier") (get fm "base_tier") ""))
-                                   (need-b (or has-bud-raise (equal gm "compile.o2_geomean.insns") (equal bt "B"))))
+                                   (need-b (or has-bud-raise (equal gm "compile.o2_geomean.insns") (equal gm "ci.geomean.insns") (equal bt "B"))))
                               (cond ((and (fx> (len bt) 0) (not (or (equal bt "A") (equal bt "B"))))
                                      (list (cat "Tradeoff: invalid base_tier=" bt " (expected A or B)"))) ((fx> (len ex-dm) 0) (list (cat "Tradeoff: " ex-dm)))
                                     (t (check-tf-tier-obligations tier subj has-3llm rationales nil nil need-b t prof)))))
@@ -899,7 +937,7 @@
                         (list (cat "Tradeoff: tier=A requires roi >= " (fmt-f64-2 ta-min) "n, dmult=1, no budget raises, and no waivers")))
                        ((and saw-w (not (equal tier "C"))) (list "Tradeoff: waived Red-Line metric requires tier=C"))
                        (t (let ((need-b (or has-bud-raise (equal tier "B") (f64< r-cl ta-min) (and saw-w (f64< r-lo ta-min))
-                                            any-d2 has-flip (pairp bands) (equal prof "o2-paydown"))))
+                                            any-d2 has-flip (pairp bands) (equal prof "o2-paydown") (equal prof "ci-perf"))))
                             (check-tf-tier-obligations tier subj has-3llm rationales has-flip bands need-b saw-w prof)))))))))))
   ;; True when any `Tradeoff-Rationale:` line references `subj`.
   (def- rationale-matches-p ((rs (list str)) (subj str)) -> bool (cond ((null rs) nil) ((s/contains (car rs) subj) t) (t (rationale-matches-p (cdr rs) subj))))
@@ -907,7 +945,7 @@
   (def- check-tf-tier-obligations ((tier str) (subj str) (has-3llm bool) (rationales (list str))
                                    (has-flip bool) (bands (list str)) (need-b bool) (saw-w bool) (prof str)) -> (list str)
     (let* ((e0 (if (and (equal tier "C") (not saw-w)) (list "Tradeoff: tier=C requires a matching scoped Maintainer-Approval: trailer") nil))
-           (req-b (or need-b (equal tier "B") has-flip (pairp bands) (equal prof "o2-paydown"))) (e1 (if (and req-b (not has-3llm))
+           (req-b (or need-b (equal tier "B") has-flip (pairp bands) (equal prof "o2-paydown") (equal prof "ci-perf"))) (e1 (if (and req-b (not has-3llm))
                  (cons "Tradeoff: Tier B obligation requires private independent review" e0) e0))
            (e2 (if (and req-b (not (rationale-matches-p rationales subj)))
                  (cons (cat "Tradeoff: Tier B obligation requires Tradeoff-Rationale: referencing subject=" subj) e1) e1))) (reverse e2)))
@@ -1540,7 +1578,7 @@
               (let* ((tgt (car toks)) (catg (nth 1 toks))
                      (is-bkt (member tgt (list "o2_compile_time" "compiler_size"
                                                   "o2_emitted_size" "peak_rss"
-                                                  "gc_alloc" "runtime_tail")))
+                                                  "gc_alloc" "runtime_tail" "ci_perf")))
                      (ok-cat (member catg (list "section-transfer" "redefinition"
                                                    "feature" "correctness" "baseline-sync")))
                      (rule (if is-bkt "" (metric-rule pol tgt)))
@@ -1623,7 +1661,7 @@
             ((not (fx= mask 7)) (cat "protected host profile lacks required amendment rows: " (csa-missing-cats mask)))
             (t (let* ((e1 (csa-sweep-err pol prof t before after)) (e2 (if (fx> (len e1) 0) e1 (csa-sweep-err pol before nil before after))))
                  (if (fx> (len e2) 0) e2 (csa-sweep-err pol after nil before after)))))))
-  ;; Single shared priced-raise evidence rule across `check_pre_push.aln` and `check_perf_guard.aln`: true when raising Rule 5 metric `k` (`ov -> nv`, reason `rsn`) requires a `Tradeoff:` trailer or qualifying `Perf-Exempt:` (honors `compiler-size-policy:` on compiler self-size, `o2_compile_time <= +0.10%` noise band, and Layer 3 `o2` normal cap on the other 5 priced buckets!).
+  ;; Single shared priced-raise evidence rule across `check_pre_push.aln` and `check_perf_guard.aln`: true when raising Rule 5 metric `k` (`ov -> nv`, reason `rsn`) requires a `Tradeoff:` trailer or qualifying `Perf-Exempt:` (honors `compiler-size-policy:` on compiler self-size, `o2_compile_time <= +0.10%` noise band, and Layer 3 `o2` normal cap on the other 6 priced buckets!).
   (def priced-raise-needs-tf-p ((pol any) (k str) (ov i64) (nv i64) (rsn str) (has-tf bool) (ex-idx (map str bool))) -> bool
     (if (or (not (policy-valid-p pol)) has-tf) nil (let* ((cl (classify-metric pol k)) (rule (at cl 0)) (bkt (at cl 1)))
         (cond ((not (equal rule "rule5")) nil) ((or (has ex-idx k) (and (fx> (len bkt) 0) (has ex-idx bkt))) nil)
@@ -1668,7 +1706,7 @@
              (toks (split-str (s/trim (sub ln 0 cp)) " ")) (tgt (car toks)) (catg (nth 1 toks)))
         (cond ((or (equal catg "redefinition") (equal catg "section-transfer"))
                (vec nil g1 bkt (cat "Perf-Exempt: category " catg " cannot waive a matched-workload Gate 1 regression on " tgt) reb has-3llm))
-              ((member tgt (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc" "runtime_tail"))
+              ((member tgt (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc" "runtime_tail" "ci_perf"))
                (collect-cli-exempt-maps pol (cdr ls) g1 (put bkt tgt t) reb has-3llm)) (t (let* ((rule (metric-rule pol tgt))
                         (ok-reb (and (equal rule "rule5") (or (equal catg "feature") (equal catg "correctness")))))
                    (collect-cli-exempt-maps pol (cdr ls) (put g1 tgt t) bkt (if ok-reb (put reb tgt t) reb) has-3llm)))))))

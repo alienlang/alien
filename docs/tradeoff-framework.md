@@ -9,7 +9,7 @@ Most strong compiler and runtime changes are **strictly Pareto**: they improve a
 - **Layer 1 (Pareto First):** Remove avoidable compiler overhead (`O(N^2)` walks, redundant CFG/HAMT rebuilds, ungated prescans) before pricing any regression.
 - **Layer 2 (Hard Red Lines):** Never break correctness, determinism, Rule 2a invariants, authoritative `#1` leads, fast-dev (`-O0`/`-O1`) compile speed, or strict footprint (`-Os`, mobile, Wasm32, `hello_*`).
 - **Layer 3 (Log-Ratio ROI):** Score genuine positive-ratio tradeoffs on an additive log-ratio scale against profile hurdles; passing requires `ROI_norm >= 1.00n` (`>= 1.50n` for Tier A).
-- **Layer 4 (Debt Bank):** Track cumulative drift against each metric's effective best across 5 buckets; `>= +6.0%` triggers `2x` Pay-Down Mode until paid under `< +2.0%`, and worsening a metric to `>= +8.0%` hits the hard Debt Cap (`ESCALATE_DEBT_CAP`).
+- **Layer 4 (Debt Bank):** Track cumulative drift against each metric's effective best across 6 buckets; `>= +6.0%` triggers `2x` Pay-Down Mode until paid under `< +2.0%`, and worsening a metric to `>= +8.0%` hits the hard Debt Cap (`ESCALATE_DEBT_CAP`).
 - **Layer 5 (3-Tier Governance):** Route accepted tradeoffs to Tier A (Auto-Approve), Tier B (3-LLM Review + `Tradeoff-Rationale:`), or Tier C (Scoped `Maintainer-Approval:`).
 
 ## Layer 1: Exhaust Pareto Wins First
@@ -30,13 +30,13 @@ Most strong compiler and runtime changes are **strictly Pareto**: they improve a
 - **Cross-profile red lines (waivable only via Tier C scoped `Maintainer-Approval:`):**
   - All `-O0`/`-O1` fast-dev compile guards (`Rule 3`, 23 metrics in `tradeoff.json`).
   - Strict downward-only footprint targets (`-Os`, mobile `*_a64`, Wasm32 `*_wasm32`, `hello_*`, `size.pc_lib_os.bytes`, `size.app_media_full_x64.bytes`, `size.ext_*.loc`).
+  - CI-performance accounting (`ci-perf` is strictly CI-only and cannot buy `-O2` compile time or runtime): the hosted-time rule is in Layer 4 (CI classification). Sharding that shortens the critical path (`ci.workflow.linux_jobs` / `total_jobs`) incurs zero cost penalty, so Gate 2 ceilings still hold while the Debt Bank does not charge job-count growth.
 
 ## Layer 3: Profiles, Log-Ratio ROI & Hurdle Rates
 
 Changes on positive ratio metrics are scored with exact additive log ratios (`g = ln(before / after)` for
 gains, `c = ln(after / before)` for positive unwaived effective costs; zero effective cost takes `roi=inf`).
-Effective cost ignores noise inside `epsilon_bp` (`0.10%` compile/runtime insns, `0.50%` memory, `0%` exact
-bytes), aggregate gain requires a strict `> 0.10%` (`epsilon_gain_bp = 10`) threshold, and raw drift still
+Effective cost ignores noise inside `epsilon_bp` (`0.10%` compile/runtime insns including `0.10%` (`10` bp) `ci_insns`, `0.50%` memory, `0%` exact bytes), aggregate gain requires a strict `> 0.10%` (`epsilon_gain_bp = 10`) threshold, and raw drift still
 counts toward Debt-Bank replay. Wave 3 isolated CI additionally requires wall-time confirmation.
 
 - **Formula:** `ROI_norm = (M * g_primary) / sum_B(H_B * dmult_B * max_cost_in_bucket_B)`
@@ -56,24 +56,35 @@ counts toward Debt-Bank replay. Wave 3 isolated CI additionally requires wall-ti
     - `peak_rss`: `2.0x` hurdle, `3.0%` cap
     - `gc_alloc`: `2.0x` hurdle, `5.0%` cap
     - `runtime_tail`: `2.0x` hurdle, `2.0%` cap (`4.0%` borderline only when `M * g >= 3 * c_worst` and zero `#1` surrender)
+    - `ci_perf`: `3.0x` hurdle, `2.0%` cap
   - **`fast-dev` (gain: `compile.o1_geomean.insns`, Tier A allowed):**
     - `o2_compile_time`: disallowed (`0%` cap)
     - `o2_emitted_size`: `2.0x` hurdle, `4.0%` cap
     - `compiler_size`: `0.5x` hurdle, `2.0%` cap
     - `peak_rss` / `gc_alloc`: `2.0x` hurdle, `3.0%` / `5.0%` caps
     - `runtime_tail`: `5.0x` hurdle, `3.0%` cap
+    - `ci_perf`: `4.0x` hurdle, `2.0%` cap
   - **`footprint` (gain: `size.os_geomean.bytes`, Tier A allowed):**
     - `o2_compile_time`: disallowed (`0%` cap)
     - `o2_emitted_size`: `2.0x` hurdle, `4.0%` cap
     - `compiler_size`: `0.5x` hurdle, `2.0%` cap
     - `peak_rss` / `gc_alloc`: `4.0x` hurdle, `2.0%` / `3.0%` caps
     - `runtime_tail`: `4.0x` hurdle, `5.0%` cap
+    - `ci_perf`: `4.0x` hurdle, `2.0%` cap
   - **`o2-paydown` (gain: `compile.o2_geomean.insns`, Tier B minimum):**
     - `o2_compile_time`: disallowed (`0%` cap)
     - `o2_emitted_size`: `2.0x` hurdle, `4.0%` cap
     - `compiler_size`: `0.5x` hurdle, `2.0%` cap
     - `peak_rss` / `gc_alloc`: `2.0x` hurdle, `3.0%` / `5.0%` caps
     - `runtime_tail`: `4.0x` hurdle, `1.0%` cap
+    - `ci_perf`: `4.0x` hurdle, `1.0%` cap
+  - **`ci-perf` (gain: `ci.geomean.insns`, Tier B minimum, strictly CI-only):**
+    - `o2_compile_time`: disallowed (`0%` cap)
+    - `o2_emitted_size`: disallowed (`0%` cap)
+    - `compiler_size`: disallowed (`0%` cap)
+    - `peak_rss` / `gc_alloc`: disallowed (`0%` caps)
+    - `runtime_tail`: disallowed (`0%` cap)
+    - `ci_perf`: `2.0x` hurdle, `4.0%` cap
 - **Worked example (`o2` profile, `general` scope `M = 1.0`):**
   - Gain: `runtime.o2_geomean.insns` improves `-8.40%` (`g = ln(1 / 0.916) = 0.08774`).
   - Cost: `compile.mini_o2_x64.insns` grows `+1.20%` (`c = ln(1.012) = 0.01193`, hurdle `H = 4.0`, `dmult = 1`).
@@ -91,16 +102,17 @@ counts toward Debt-Bank replay. Wave 3 isolated CI additionally requires wall-ti
 
 ## Layer 4: Cumulative Debt Bank (Anti-Boiling-Frog)
 
-Small individually rational regressions cannot silently compound forever. `bench_history.aln` replays cumulative drift against each metric's effective best (`eff_best`) across 5 buckets (`o2_compile_time`, `compiler_size`, `o2_emitted_size`, `peak_rss`, `gc_alloc`):
+Small individually rational regressions cannot silently compound forever. `bench_history.aln` replays cumulative drift against each metric's effective best (`eff_best`) across 6 buckets (`o2_compile_time`, `compiler_size`, `o2_emitted_size`, `peak_rss`, `gc_alloc`, `ci_perf`):
 
 - **Normal (`dmult = 1`):** No parent in Pay-Down Mode for that bucket and projected bucket drift stays `< +6.0%`.
 - **Pay-Down Mode (`dmult = 2`, hysteretic `6% / 2%`):** Applies whenever any parent was already in Pay-Down Mode (stays active until dropping `< +2.0%`, including on the exit commit itself) OR any metric in the bucket projects `>= +6.0%`. Only buckets with **positive priced cost** (`c_B > 0`) trigger `dmult = 2` and block Tier A; a cost-free paying-down bucket never downgrades Tier A.
 - **Hard Debt Cap (`>= +8.0%`, `ESCALATE_DEBT_CAP`):** Rejects any metric whose projected drift is `>= +8.0%` AND strictly worse than `max(parent_drifts)` (flat or improving over-cap rows may still pass). The live scorer stops at `ESCALATE_DEBT_CAP` before Step 3; pay down debt before adding cost (do not expect a Tier C `Tradeoff:` trailer to bypass `ESCALATE_DEBT_CAP`).
+- **CI classification:** `ci.*` sample `.insns`, `ci.geomean.insns`, `ci.workflow.max_shard_cost` (and `lean_max_shard_cost`), and `ci.hosted.*` classify as Rule 5 `ci_perf` (`pos_num`, Debt Bank); sample `.secs` rows are Rule 4 companions to their `.insns` primary; `ci.invariant.*` is Rule 1 (`exact_zero`); `ci.workflow.linux_jobs` / `total_jobs` and known `.secs` companions are Rule 4 `excluded`; unknown `ci.*` names are Rule 6 `unmapped` fail-closed. Hosted times are scored only once `budgets.json` holds budgets for them, and it holds none today. A budgeted `ci.hosted.*` row may be absent from both reports (fewer than five green hosted runs give no value). Present in only one report, it is a Step 0 `ERROR`. A null, zero, negative, non-integer or above `2^53 - 1` value, a non-positive sample count, an unknown `ci.*` name and a nonzero `ci.invariant.*` value are errors too, for budgeted and unbudgeted rows, also when a row is marked `INFO`. `ci.workflow.linux_jobs` and `ci.workflow.total_jobs` are weighed conservatively/advisory outside the 8% Debt Bank (zero cost penalty), so sharding that shortens critical path incurs zero cost while Gate 2 ceilings still hold. `ci-perf` fires only when `ci.geomean.insns` has a protected budget; without it the row is unscored and `ci-perf` has zero gain. A policy that lacks `profiles.ci-perf` or the `ci_perf` bucket forms no `ci-perf` candidate and rejects a `profile=ci-perf` trailer.
 
 ## Layer 5: 3-Tier Governance
 
 - **Tier A (`AUTO_APPROVE`):** `ROI_norm >= 1.50n`, within standard caps, zero budget raises, zero red-line waivers, no priced bucket with `dmult = 2`, and final Gate 1 + Gate 2 checks pass. Standard commit review applies.
-- **Tier B (`REVIEW_BORDERLINE`):** `1.00n <= ROI_norm < 1.50n`, or raising a budget, using borderline caps, relying on a verified `#1`-flip (for the material-win floor, reduced `3.0x` hurdle, or compile borderline), using `o2-paydown`, or touching a priced bucket with `dmult = 2`. Requires unanimous 3-LLM private review tracking (never include review trailers in public commits) **and** a `Tradeoff-Rationale:` trailer tied to `subject=`.
+- **Tier B (`REVIEW_BORDERLINE`):** `1.00n <= ROI_norm < 1.50n`, or raising a budget, using borderline caps, relying on a verified `#1`-flip (for the material-win floor, reduced `3.0x` hurdle, or compile borderline), using `o2-paydown` or `ci-perf`, or touching a priced bucket with `dmult = 2`. Requires unanimous 3-LLM private review tracking (never include review trailers in public commits) **and** a `Tradeoff-Rationale:` trailer tied to `subject=`.
 - **Tier C (`MAINTAINER_OVERRIDE`):** Waiving a cross-profile red line (requires scoped `Maintainer-Approval:` plus any applicable Tier B obligations without forcing Tier B on waiver-only overrides). Policy loosening in `tradeoff.json`, widening `budgets.json` `tolerance_bp` (within hard code ceilings), or deleting protected `abs_limit_bytes` entries separately requires `Perf-Policy-Change: loosen`, 3-LLM private review tracking (never include review trailers in public commits), and scoped `Maintainer-Approval:`.
 
 ## Compiler Code-Size Re-Baselining Policy (`compiler-size-policy`)
@@ -181,5 +193,5 @@ make check-pre-push
 
 ## Full Normative Specification & Implementation
 
-- **Complete formal specification (exact formulas, 1056-metric partitioning, zero transitions, DAG ledger replay, and full trailer grammar):** [`docs/designs/compiler/tradeoff-framework-spec.md`](designs/compiler/tradeoff-framework-spec.md)
+- **Complete formal specification (exact formulas, 1071-metric partitioning, zero transitions, DAG ledger replay, and full trailer grammar):** [`docs/designs/compiler/tradeoff-framework-spec.md`](designs/compiler/tradeoff-framework-spec.md)
 - **Live implementation & tests:** [`bench/perf_guard/tradeoff.json`](../bench/perf_guard/tradeoff.json) | [`tools/scripts/perf_guard_tradeoff.aln`](../tools/scripts/perf_guard_tradeoff.aln) | [`tools/scripts/perf_guard/tradeoff_score.aln`](../tools/scripts/perf_guard/tradeoff_score.aln) | [`tools/scripts/perf_guard/tradeoff_selftest.aln`](../tools/scripts/perf_guard/tradeoff_selftest.aln) | [`tools/scripts/history/bench_history_debt.aln`](../tools/scripts/history/bench_history_debt.aln)

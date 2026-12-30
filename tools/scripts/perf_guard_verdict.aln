@@ -36,7 +36,7 @@
   ;; True when category `c` is one of the three size tiers (`size`, `size_loc`, `size_non_aln`).
   (def- size-cat-p ((c str)) -> bool (or (equal c "size") (equal c "size_loc") (equal c "size_non_aln")))
   ;; Classifies a metric id into its budget or reporting category. `invariant.*` is checked first so suffix categories can never override zero-tolerance invariants. `size.tests.loc` is non-blocking informational (`info`) so legitimate Pure-Alien (`.aln`/`.als`) test coverage in `tests/` can grow freely; `size.ext_*` and `size.*_non_aln*` classify into tight `size_non_aln` (+2% / abs_limit_bytes); Alien `.aln`/`.als` `size.*.loc` classifies into `size_loc` (+10% default); remaining compiled `size.*` metrics classify into `size` (+5% default).
-  (def metric-cat ((id str)) -> str (cond ((s/starts-with id "invariant.") "invariant")
+  (def metric-cat ((id str)) -> str (cond ((s/starts-with id "ci.invariant.") "invariant") ((s/starts-with id "invariant.") "invariant")
       ((or (s/starts-with id "info.") (mt-spin-pmu-p id) (equal id "size.tests.loc")) "info")
       ((s/starts-with id "ci.workflow.") "ci_static") ((s/starts-with id "ci.hosted.") "ci_hosted")
       ((and (s/starts-with id "ci.") (s/ends-with id ".insns")) "ci_insns")
@@ -47,8 +47,7 @@
       ((and (s/starts-with id "mem.") (s/ends-with id ".max_rss_kb")) "rss") ((s/starts-with id "mem.") "mem")
       ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns")) (if (s/starts-with id "compile.") "compile_insns" "runtime_insns"))
       ((s/ends-with id ".x100") "scale") (t "wall")))
-  ;; True for hosted CI times, which come and go with the ledger. They only warn: no strict mode, baseline, tradeoff or
-  ;; ratchet rule may depend on such a row or on its absence.
+  ;; True for hosted CI times skipped by Gate 1/2 readers only. Tradeoff scoring prices them as ci_perf (Debt Bank) and fails closed on budgeted no-data; fewer than five ledger runs give no value and skip the cohort gate.
   (def advisory-p ((id str)) -> bool (equal (metric-cat id) "ci_hosted"))
   ;; True when r is a report row of such a metric. Readers of reports drop these rows before they look at anything else in them.
   (def advisory-row-p ((r any)) -> bool (and (mapp r) (stringp (get r "id")) (advisory-p (get r "id"))))
@@ -200,7 +199,7 @@
       (if (and (mapp am) (has am id) (fixnump (get am id)) (fx>= (get am id) 0)) (get am id) -1)))
   ;; Effective Gate 2 upper limit for metric id: invariants are strictly 0 (bypassing all noise floors); other metrics apply abs_limit_bytes cap (incl. 0 = strict freeze) and small-count noise floors.
   (def row-limit ((b any) (id str) (bud i64) (tol i64)) -> i64
-    (if (s/starts-with id "invariant.") 0
+    (if (or (s/starts-with id "invariant.") (s/starts-with id "ci.invariant.")) 0
       (let* ((l0 (limit-of bud tol)) (cap (abs-cap b id))
              (l (if (fx>= cap 0) (min-i64 l0 (fx+ bud cap)) l0))) (cond ((s/ends-with id ".gc_count") (max-i64 l (fx+ bud 1)))
           ((s/ends-with id ".branch_misses") (max-i64 l (fx+ bud 50000))) ((and (s/starts-with id "mem.") (s/ends-with id "_kb") (not (s/ends-with id ".max_rss_kb")))
@@ -252,7 +251,7 @@
   (def- check-invariant-zero ((m any) (acc (list str))) -> (list str) (if (not (mapp m)) acc (inv-zero-loop (map-keys m) m acc)))
   ;; Key loop of check-invariant-zero.
   (def- inv-zero-loop ((ks (list any)) (m any) (acc (list str))) -> (list str) (cond ((null ks) acc)
-      ((and (s/starts-with (str (car ks)) "invariant.") (not (equal (get m (car ks)) 0)))
+      ((and (or (s/starts-with (str (car ks)) "invariant.") (s/starts-with (str (car ks)) "ci.invariant.")) (not (equal (get m (car ks)) 0)))
        (inv-zero-loop (cdr ks) m (cons (cat "sizes." (str (car ks)) " must be 0 (invariants allow no violation)") acc))) (t (inv-zero-loop (cdr ks) m acc))))
   ;; Validates an optional integer map with bounds lo..hi and optional allowed key list.
   (def- check-int-map ((m any) (name str) (allowed (list str)) (lo i64) (hi i64) (acc (list str))) -> (list str) (cond ((null m) acc)

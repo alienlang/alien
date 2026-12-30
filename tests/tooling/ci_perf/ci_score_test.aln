@@ -1,6 +1,7 @@
 ;;; tests/tooling/ci_perf/ci_score_test.aln -- CI rows in --score-tradeoff: new, hosted, missing and raised budgets.
-;;; Hosted times and rows without a protected budget take no part. Budgeted rows keep both limits, and an approved raise
-;;; covers them.
+;;; Rows without a protected budget take no part, but every ci.* row is checked: unknown names, bad values and bad sample counts
+;;; are errors, also on INFO-marked rows. A budgeted hosted time is priced ci_perf and may be absent from both reports only.
+;;; Budgeted rows keep both limits, and an approved raise covers them.
 (import sh :as sh)
 (import str :as s)
 (import perf_guard_tradeoff :as pgt)
@@ -17,6 +18,7 @@
 (def- night-id () -> str "ci.workflow.nightly.total_jobs")
 (def- ins-id () -> str "ci.phase0_quick.insns")
 (def- slow-id () -> str "ci.hosted.critical_path_secs")
+(def- inv-id () -> str "ci.invariant.bad")
 
 ;; Metrics without any CI row.
 (def- base-m () -> any (map "runtime.awfy_deltablue.insns" 1000000 "runtime.leaf_cabi.insns" 10 "compile.hello_o0_x64.insns" 1000 "compile.mini_o2_x64.insns" 1000))
@@ -35,6 +37,18 @@
               (map "host" (host) "require-registered" t "head-budgets" hb "approved-budget-raises" ok "any-budget-raised" (fx> (map-len ok) 0)))))
     (cat (get r "verdict") " " (str (get r "errors")))))
 
+;; True when a row of each map in xs, in the base report only or in the head report only, is an ERROR under budgets b.
+(def- all-error ((pol any) (b any) (xs (list any))) -> bool
+  (or (null xs) (and (s/starts-with (score pol b b (car xs) (make-map) nil (make-map)) "ERROR")
+                     (s/starts-with (score pol b b (make-map) (car xs) nil (make-map)) "ERROR")
+                     (all-error pol b (cdr xs)))))
+
+;; True when an unscored hosted row with base samples bs and head samples hs is a sample-count ERROR under budgets b.
+(def- samples-error ((pol any) (b any) (bs any) (hs any)) -> bool
+  (let* ((m (merge (map (slow-id) 100) (base-m)))
+         (r (pgts/score-tradeoff pol b m m (make-map) (map "host" (host) "before-samples" bs "after-samples" hs))))
+    (s/contains (str (get r "errors")) "non-positive sample count")))
+
 ;; Scoring as a function.
 (def- test-score ((pol any) (f (list str))) -> (list str)
   (let* ((no (make-map)) (b0 (budgets no no)) (bj (budgets (map (jobs-id) 77) no)) (bj2 (budgets (map (jobs-id) 78) no)) (bi (budgets no (map (ins-id) 10000))) (bi2 (budgets no (map (ins-id) 11000)))
@@ -42,8 +56,9 @@
     (->> f
       (chk "new rows on both sides" (and (equal (score pol b0 b0 (map (ins-id) 5) (map (ins-id) 9000) nil no) ok) (equal (score pol b0 b0 (map (ins-id) 5) (map (ins-id) 6) t no) "PARETO nil")))
       (chk "new row only in the head" (equal (score pol b0 bj no (map (jobs-id) 77) nil no) ok)) (chk "new row only in the base" (equal (score pol b0 b0 (map (ins-id) 5) no nil no) ok))
-      (chk "hosted twice as slow" (and (equal (score pol bh bh (map (slow-id) 100) (map (slow-id) 200) nil no) ok) (equal (score pol bh bh (map (slow-id) 100) (map (slow-id) 200) t no) "PARETO nil")))
-      (chk "hosted appears, disappears or is zero" (and (equal (score pol bh bh no (map (slow-id) 90) nil no) ok) (equal (score pol bh bh (map (slow-id) 90) no nil no) ok) (equal (score pol bh bh (map (slow-id) 0) (map (slow-id) 0) nil no) ok)))
+      (chk "hosted twice as slow" (and (s/starts-with (score pol bh bh (map (slow-id) 100) (map (slow-id) 200) nil no) "ESCALATE") (s/starts-with (score pol bh bh (map (slow-id) 100) (map (slow-id) 200) t no) "ESCALATE")))
+      (chk "budgeted hosted appears, disappears or is zero" (and (s/starts-with (score pol bh bh no (map (slow-id) 90) nil no) "ERROR") (s/starts-with (score pol bh bh (map (slow-id) 90) no nil no) "ERROR")
+                                                             (s/starts-with (score pol bh bh (map (slow-id) 0) (map (slow-id) 0) nil no) "ERROR")))
       (chk "unknown other metric still stops" (s/starts-with (score pol b0 b0 (map "compile.zzz.insns" 5) (map "compile.zzz.insns" 5) nil no) "ERROR"))
       (chk "budgeted row missing in the head" (s/starts-with (score pol bj bj (map (jobs-id) 77) no nil no) "ERROR"))
       (chk "job count on budget" (equal (score pol bj bj (map (jobs-id) 77) (map (jobs-id) 77) nil no) ok))
@@ -57,10 +72,33 @@
                                   (equal (score pol bo bz o z nil no) ok))))
       (chk "a time limit of 0 stays an error" (let* ((z (map "ci.workflow.max_shard_cost" 0)) (bz (budgets z no))) (s/starts-with (score pol bz bz z z nil no) "ERROR")))
       (chk "raise of another metric" (s/starts-with (score pol bj bj2 (map (jobs-id) 77) (map (jobs-id) 78) nil (map (ins-id) t)) "REJECT"))
-      (chk "sample inside its limit per commit" (equal (score pol bi bi (map (ins-id) 10000) (map (ins-id) 10250) nil no) ok))
+      (chk "sample inside priced cap per commit" (equal (score pol bi bi (map (ins-id) 10000) (map (ins-id) 10150) nil no) ok))
+      (chk "sample over priced cap per commit (+2.5% > 2% cap)" (s/starts-with (score pol bi bi (map (ins-id) 10000) (map (ins-id) 10250) nil no) "REJECT"))
       (chk "sample over its limit per commit" (s/starts-with (score pol bi bi (map (ins-id) 10000) (map (ins-id) 10251) t no) "REJECT"))
-      (chk "approved raise of a sample" (equal (score pol bi bi2 (map (ins-id) 10000) (map (ins-id) 10900) nil (map (ins-id) t)) ok))
-      (chk "ids" (equal (pgts/unscored-ids bj (host) (map (jobs-id) 1 (ins-id) 1 "x" 1) (map (slow-id) 1)) (list (slow-id) (ins-id)))))))
+      (chk "approved raise of a sample" (s/starts-with (score pol bi bi2 (map (ins-id) 10000) (map (ins-id) 10900) nil (map (ins-id) t)) "ESCALATE"))
+      (chk "approved raise within caps passes" (equal (score pol bi (budgets no (map (ins-id) 10200)) (map (ins-id) 10000) (map (ins-id) 10100) nil (map (ins-id) t)) ok))
+      (chk "ids" (equal (pgts/unscored-ids bj (host) (map (jobs-id) 1 (ins-id) 1 "x" 1) (map (slow-id) 1)) (list (slow-id) (ins-id))))
+      (chk "hosted absent from both reports passes" (equal (score pol bh bh no no nil no) ok))
+      (chk "unbudgeted hosted in one report passes" (and (equal (score pol b0 b0 (map (slow-id) 100) no nil no) ok) (equal (score pol b0 b0 no (map (slow-id) 100) nil no) ok)))
+      (chk "budgeted hosted in one report names the rule" (s/contains (score pol bh bh (map (slow-id) 100) no nil no) "budgeted ci.hosted.* row in only one report"))
+      (chk "bad hosted values fail, budgeted or not"
+           (and (all-error pol bh (list (map (slow-id) -1) (map (slow-id) 0) (map (slow-id) -5) (map (slow-id) nil) (map (slow-id) "abc") (map (slow-id) 9007199254740992)))
+                (all-error pol b0 (list (map (slow-id) -1) (map (slow-id) 0) (map (slow-id) -5) (map (slow-id) nil) (map (slow-id) "abc") (map (slow-id) 9007199254740992)))))
+      (chk "bad unbudgeted sample values fail" (all-error pol b0 (list (map (ins-id) 0) (map (ins-id) -5) (map (ins-id) 9007199254740992))))
+      (chk "unknown hosted name in one report only" (all-error pol b0 (list (map "ci.hosted.bogus" 5))))
+      (chk "largest exact integer passes" (equal (score pol b0 b0 (map (slow-id) 9007199254740991) no nil no) ok))
+      (chk "non-positive sample count of an unscored hosted row" (and (samples-error pol b0 (map (slow-id) 0) (make-map)) (samples-error pol b0 (make-map) (map (slow-id) -1))))
+      (chk "a missing base value can not hide a debt cap breach"
+           (equal (get (pgts/score-tradeoff pol bh (make-map) (map (slow-id) 200) (make-map) (map "host" (host))) "verdict") "ESCALATE_DEBT_CAP"))
+      (chk "unknown ci names error even mixed with valid rows" (and (s/starts-with (score pol bj bj (map (jobs-id) 77 "ci.bogus_xyz" 5) (map (jobs-id) 77 "ci.bogus_xyz" 5) nil no) "ERROR")
+                                                                  (s/starts-with (score pol b0 b0 (map "runtime.awfy_deltablue.insns" 1000000 "ci.unknown.insns" 5) (map "runtime.awfy_deltablue.insns" 1000000 "ci.unknown.insns" 5) nil no) "ERROR")
+                                                                  (equal (at (pgt/classify-metric pol "ci.unknown.secs") 0) "rule6")
+                                                                  (equal (pgt/companion-primary-id pol "ci.unknown.secs") "")
+                                                                  (equal (at (pgt/classify-metric pol "ci.hosted.unknown") 0) "rule6")))
+      (chk "ci invariant limit is zero and non-zero budget rejects" (and (fx= (pgv/row-limit (map) "ci.invariant.foo.secs" 0 0) 0)
+                                                                        (fx= (pgv/row-limit (map) "ci.invariant.bad" 5 0) 0)
+                                                                        (pairp (pgv/validate-budgets (map "schema" "alien-perf-guard/v3" "sizes" (map "ci.invariant.bad" 5)) nil nil))
+                                                                        (null (pgv/validate-budgets (map "schema" "alien-perf-guard/v3" "sizes" (map "ci.invariant.bad" 0)) nil nil)))))))
 
 ;; Report rows for metrics m. A row without a budget is NEW.
 (def- rows ((m any) (new (list str))) -> str
@@ -78,6 +116,36 @@
 (def- lines ((ks (list str)) (after str) (sep str) (acc str)) -> str
   (if (null ks) acc (lines (cdr ks) after sep (cat (if (equal acc "") (if (s/ends-with sep "\"") "\"" "") (cat acc sep)) (car ks) after))))
 
+;; A report row marked INFO, with value v written as JSON.
+(def- info-row ((id str) (v str)) -> str
+  (cat "{\"id\":\"" id "\",\"cat\":\"info\",\"value\":" v ",\"budget\":-1,\"verdict\":\"INFO\",\"samples\":3}"))
+;; Report rep with its PASS row of id (value old) replaced by an INFO row with value v.
+(def- as-info ((rep str) (id str) (old i64) (v str)) -> str (s/replace-all rep (rows (map id old) nil) (info-row id v)))
+;; Report rep with an extra INFO row of id beside its other rows.
+(def- add-info ((rep str) (id str) (v str)) -> str (s/replace-all rep "]}" (cat "," (info-row id v) "]}")))
+;; True when command result r has status rc and prints want.
+(def- cli-is ((r (pair i64 str)) (rc i64) (want str)) -> bool (and (fx= (car r) rc) (s/contains (cdr r) want)))
+
+;; Marked rows are read like any other ci.* row.
+(def- test-cli-info ((d str) (f (list str))) -> (list str) (!fs-ro !fs !exec !try)
+  (let* ((no (make-map)) (b0 (budgets no no)) (bh (budgets (map (slow-id) 100) no))
+         (ok-rep (report (put (base-m) (slow-id) 100) nil)) (slow-rep (report (put (base-m) (slow-id) 200) nil))
+         (i1 (cli d ok-rep (as-info slow-rep (slow-id) 200 "200") bh bh nil))
+         (i2 (cli d ok-rep (as-info ok-rep (slow-id) 100 "0") bh bh nil))
+         (i3 (cli d ok-rep (as-info ok-rep (slow-id) 100 "\"broken_text\"") bh bh nil))
+         (i4 (cli d (report (put (base-m) (inv-id) 0) nil) (as-info (report (put (base-m) (inv-id) 1) nil) (inv-id) 1 "1") b0 b0 nil))
+         (i5 (cli d ok-rep (add-info ok-rep (slow-id) "200") bh bh nil))
+         (i6 (cli d (report (base-m) nil) (add-info (report (base-m) nil) (slow-id) "0") b0 b0 nil))
+         (i7 (cli d (report (base-m) nil) (add-info (report (base-m) nil) "ci.hosted.bogus" "5") b0 b0 nil)))
+    (->> f
+      (chk (cat "INFO hosted time doubled: " (cdr i1)) (cli-is i1 1 "ESCALATE_DEBT_CAP"))
+      (chk (cat "INFO hosted zero: " (cdr i2)) (cli-is i2 2 "bad ci.* value"))
+      (chk (cat "INFO hosted text: " (cdr i3)) (cli-is i3 2 "non-integer value"))
+      (chk (cat "INFO invariant violated: " (cdr i4)) (cli-is i4 2 "CI invariant violated"))
+      (chk (cat "INFO duplicate beside PASS: " (cdr i5)) (cli-is i5 2 "duplicate metric id"))
+      (chk (cat "INFO unbudgeted hosted zero: " (cdr i6)) (cli-is i6 2 "bad ci.* value"))
+      (chk (cat "INFO unknown hosted name: " (cdr i7)) (cli-is i7 2 "unknown ci.* metric ID")))))
+
 ;; Runs the real command on reports a and b with protected budgets pb and head budgets hb, as (status . output).
 (def- cli ((d str) (a str) (b str) (pb any) (hb any) (extra (list str))) -> (pair i64 str) (!fs-ro !fs !exec !try)
   (let* ((put1 (lambda ((n str) (x str)) -> str (let ((p (cat d "/" n))) (progn (sh/write-atomic p x nil) p))))
@@ -89,20 +157,28 @@
 (def- test-cli ((d str) (f (list str))) -> (list str) (!fs-ro !fs !exec !try)
   (let* ((no (make-map)) (b0 (budgets no no)) (bh (budgets (map (slow-id) 100) no)) (bj (budgets (map (jobs-id) 77) no)) (bj2 (budgets (map (jobs-id) 78) no)) (bm (base-m)) (new (list (ins-id)))
          (r1 (cli d (report bm nil) (report (put bm (ins-id) 7) new) b0 b0 nil)) (r2 (cli d (report (put bm (slow-id) 100) nil) (report bm nil) bh bh nil))
+         (r2a (cli d (report (put bm (slow-id) 100) nil) (report bm nil) bh bh (list "--advisory")))
+         (r2b (cli d (report bm nil) (report (put bm (slow-id) 100) nil) bh bh nil))
+         (r2c (cli d (report bm nil) (report (put bm (slow-id) 100) nil) bh bh (list "--advisory")))
+         (r2d (cli d (report (put bm (slow-id) 0) nil) (report bm nil) bh bh nil))
+         (r2e (cli d (as-info (report (put bm (slow-id) 100) nil) (slow-id) 100 "0") (report (put bm (slow-id) 100) nil) bh bh nil))
          (r3 (cli d (report (put bm (jobs-id) 77) nil) (report bm nil) bj bj nil)) (a (report (put bm (jobs-id) 77) nil)) (b (report (put bm (jobs-id) 78) nil))
          (r4 (cli d a b bj bj2 (list "--budget-raise" (cat (jobs-id) " 77->78 one more shard") "--reviewed-by" "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)"))) (r5 (cli d a b bj bj2 nil))
          (night (lambda ((v i64)) -> any (budgets (map (night-id) v) no))) (z (report (put bm (night-id) 0) nil)) (o (report (put bm (night-id) 1) nil))
          (r7 (cli d z z (night 0) (night 0) nil)) (r8 (cli d z o (night 0) (night 1) (list "--budget-raise" (cat (night-id) " 0->1 the first job at night") "--reviewed-by" "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)")))
          (r9 (cli d z o (night 0) (night 1) nil)))
     (->> f
-      (chk "broken hosted rows stop no reader of reports"
+      (chk "broken hosted rows do not stop report readers"
            (let* ((x (s/replace-all (report (put bm (slow-id) 100) nil) "\"value\":100," "\"value\":\"slow\",\"workload_sha\":\"x\",")) (y (s/replace-all (report (put bm (slow-id) 100) nil) "\"value\":100,\"budget\":100,\"verdict\":\"PASS\",\"samples\":3" "\"value\":-1,\"budget\":100,\"verdict\":\"FAIL\",\"samples\":0"))
                   (r6 (cli d (report bm nil) x bh bh nil)) (px (cat d "/x.json")) (pb (cat d "/ok.json")) (_w (and (sh/write-atomic px x nil) (sh/write-atomic pb (report bm nil) nil))) (m (pgv/load-baseline-map px)) (c (pgr/compare-reports-diff pb px)))
-             (and (s/contains x "slow") (s/contains y "\"value\":-1") (fx= (car r6) 0) (not (has m "error")) (has m "runtime.awfy_deltablue.insns") (not (has m (slow-id))) (fx= (at c 0) 0)
+             (and (s/contains x "slow") (s/contains y "\"value\":-1") (fx= (car r6) 2) (not (has m "error")) (has m "runtime.awfy_deltablue.insns") (not (has m (slow-id))) (fx= (at c 0) 0)
                   (pgv/advisory-row-p (map "id" (slow-id) "value" "x")) (not (pgv/advisory-row-p (map "id" (jobs-id)))) (not (pgv/advisory-row-p "x")) (not (has (let ((p (cat d "/y.json"))) (progn (sh/write-atomic p y nil) (pgv/load-baseline-map p))) "error")))))
       (chk "a broken row of another metric still stops" (has (let ((p (cat d "/z.json"))) (progn (sh/write-atomic p (s/replace-all (report (put bm (jobs-id) 77) nil) "\"value\":77," "\"value\":\"x\",") nil) (pgv/load-baseline-map p))) "error"))
       (chk (cat "new sample row: " (cdr r1)) (and (fx= (car r1) 0) (s/contains (cdr r1) "NON_TRADEOFF_OK") (s/contains (cdr r1) (cat "budget: " (ins-id)))))
-      (chk (cat "hosted row gone: " (cdr r2)) (and (fx= (car r2) 0) (s/contains (cdr r2) "NON_TRADEOFF_OK")))
+      (chk (cat "hosted one-sided fails closed, hard and advisory: " (cdr r2) (cdr r2a) (cdr r2b) (cdr r2c))
+           (and (cli-is r2 2 (cat "head report missing required cohort metric: " (slow-id))) (cli-is r2a 2 "in only one report")
+                (cli-is r2b 2 (cat "base report missing required cohort metric: " (slow-id))) (cli-is r2c 2 "in only one report")))
+      (chk (cat "hosted bad-before-omitted-after and INFO-zero base fail closed: " (cdr r2d) (cdr r2e)) (and (fx= (car r2d) 2) (cli-is r2e 2 "bad ci.* value")))
       (chk (cat "budgeted row gone: " (cdr r3)) (and (fx= (car r3) 2) (s/contains (cdr r3) (cat "missing required cohort metric: " (jobs-id)))))
       (chk (cat "approved raise: " (cdr r4)) (and (fx= (car r4) 0) (s/contains (cdr r4) "NON_TRADEOFF_OK"))) (chk (cat "raise without approval: " (cdr r5)) (fx= (car r5) 1))
       (chk (cat "no job at night on both sides: " (cdr r7)) (and (fx= (car r7) 0) (s/contains (cdr r7) "NON_TRADEOFF_OK")))
@@ -116,5 +192,5 @@
 ;; Runs every check from the repository root.
 (def main () -> str (!io !fs-ro !fs !exec !try)
   (let* ((pol (pgt/policy-from-text (read-file "bench/perf_guard/tradeoff.json")))
-         (fails (sh/with-temp-dir "alien_ci_score" (lambda ((tmp str)) -> (list str) (test-cli tmp (test-score pol nil))))))
+         (fails (sh/with-temp-dir "alien_ci_score" (lambda ((tmp str)) -> (list str) (test-cli-info tmp (test-cli tmp (test-score pol nil)))))))
     (if (null fails) "CI_SCORE_TESTS_PASSED" (error (cat "ci_score_test failed: " (join (reverse fails) ""))))))

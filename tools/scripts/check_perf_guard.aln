@@ -937,14 +937,15 @@
 ;; Tail-recursive character scan for `sha256-hex-p`.
 (def- sha256-hex-loop ((s0 str) (i i64) (n i64)) -> bool (if (fx>= i n) t
     (let ((b (at s0 i))) (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (sha256-hex-loop s0 (fx+ i 1) n) nil))))
-;; Extracts non-INFO `(id -> integer value)`, `(id -> samples)`, and `(id -> workload_sha)` maps, plus every multicore row, INFO medians included, as `(id -> #(value verdict limit))`, from an `alien-perf-guard-report/v2` `rows` array, skipping `verdict == "INFO"` / `cat == "info"` informational rows and rejecting duplicate IDs or malformed `workload_sha`.
+;; Extracts `(id -> integer value)`, `(id -> samples)`, and `(id -> workload_sha)` maps, plus every multicore row, INFO medians included, as `(id -> #(value verdict limit))`, from an `alien-perf-guard-report/v2` `rows` array, rejecting duplicate IDs or malformed `workload_sha`. It skips `verdict == "INFO"` / `cat == "info"` informational rows, but never a `ci.*` row: a report must not hide one by marking it.
 (def- extract-report-metrics-vec ((v any) (i i64) (n i64) (acc (map str any)) (smp (map str i64)) (wsh (map str str)) (mcr (map str any))) -> (vec any)
   (if (fx>= i n) (vec t acc smp wsh "" mcr) (let* ((e (at v i)) (id (js/jget-str e "id" "")) (vd (js/jget-str e "verdict" "")) (ct (js/jget-str e "cat" ""))
-           (is-scale (equal (pgv/metric-cat id) "scale")) (is-mc (or is-scale (s/starts-with id "runtime.mc_")))
-           (is-info (or (equal vd "INFO") (equal ct "info") (s/starts-with id "info.")))
+           (is-ci (s/starts-with id "ci.")) (is-scale (and (not is-ci) (equal (pgv/metric-cat id) "scale")))
+           (is-mc (or is-scale (s/starts-with id "runtime.mc_")))
+           (is-info (and (not is-ci) (or (equal vd "INFO") (equal ct "info") (s/starts-with id "info."))))
            (val (if (and (mapp e) (has e "value")) (get e "value") nil)) (has-s (and (mapp e) (has e "samples")))
            (s0 (if has-s (js/jget-int e "samples" -1) 3)) (ws0 (js/jget-str e "workload_sha" "")))
-      (cond ((fx= (len id) 0) (vec nil acc smp wsh "report row missing id")) ((pgv/advisory-row-p e) (extract-report-metrics-vec v (fx+ i 1) n acc smp wsh mcr)) ((and is-info (not is-mc)) (extract-report-metrics-vec v (fx+ i 1) n acc smp wsh mcr))
+      (cond ((fx= (len id) 0) (vec nil acc smp wsh "report row missing id")) ((and is-info (not is-mc)) (extract-report-metrics-vec v (fx+ i 1) n acc smp wsh mcr))
             ((or (has acc id) (has mcr id)) (vec nil acc smp wsh (cat "duplicate metric id in report: " id)))
             ((not (fixnump val)) (vec nil acc smp wsh (cat "non-integer value for report row (counts are JSON integer tokens, no fraction or exponent): " id)))
             ((and (fx> (len ws0) 0) (not (sha256-hex-p ws0))) (vec nil acc smp wsh (cat "malformed non-sha256 workload_sha for report row: " id)))
@@ -1124,13 +1125,15 @@
               (and (not (equal ht "x86-64-linux")) (s/contains ln "compiler-size-policy:")))
         m
         (first-foreign-raise (cdr ls) ht)))))
-;; Returns first missing required non-INFO metric ID from protected `budgets.json` (sizes + host profile, skipping INFO-category rows such as `size.tests.loc` and foreign-host compiler size keys keyed strictly to the report's registered `host` string) absent from `mmap`, or `""` when complete.
-(def- first-missing-cohort-id ((bud any) (host str) (mmap any)) -> str (let* ((szm (js/jget-map bud "sizes" (make-map))) (pm (pgv/profile-metrics bud host))
+;; Returns first missing required non-INFO metric ID from protected `budgets.json` (sizes + host profile, skipping INFO-category rows such as `size.tests.loc` and foreign-host compiler size keys keyed strictly to the report's registered `host` string) absent from `mmap`, or `""` when complete. A `ci.hosted.*` row is optional only when `other`, the second report, lacks it too.
+(def- first-missing-cohort-id ((bud any) (host str) (mmap any) (other any)) -> str (let* ((szm (js/jget-map bud "sizes" (make-map))) (pm (pgv/profile-metrics bud host))
          (ht (pgc/host-target-for-id host))
          (m1 (map-fold (lambda ((cur str) (k str) (_v any)) -> str
-                         (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info") (pgv/advisory-p k) (pgc/foreign-compiler-size-p k ht)) cur (if (has mmap k) "" k))) "" szm)))
+                         (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info") (pgc/foreign-compiler-size-p k ht)
+                                 (and (s/starts-with k "ci.hosted.") (not (has other k)))) cur (if (has mmap k) "" k))) "" szm)))
     (if (fx> (len m1) 0) m1 (map-fold (lambda ((cur str) (k str) (_v any)) -> str
-                  (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info")) cur (if (has mmap k) "" k))) "" pm))))
+                  (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info")
+                          (and (s/starts-with k "ci.hosted.") (not (has other k)))) cur (if (has mmap k) "" k))) "" pm))))
 ;; Sums verified byte-range vector entries (`{section, start, end}` or `{section, offset, bytes}`) returning `(cons ok total-bytes)`.
 (def- sum-sec-xfer-ranges ((rv any) (i i64) (n i64) (tot i64)) -> (pair bool i64) (if (fx>= i n) (cons (fx> n 0) tot)
     (let ((r (at rv i))) (if (not (mapp r)) (cons nil 0) (let* ((sec (js/jget-str r "section" ""))
@@ -1253,12 +1256,12 @@
                                (pgv/baseline-ext-scope-err (put (at br 2) "__ext_loc_scope__" (at br 19)) (at hr 2) (at hr 19)))) 2))
            ((fx> (len na-err) 0)
             (progn (print (cat "[ERROR] --score-tradeoff: non-advisory precondition failed: " na-err " (pass --advisory for non-accepting preview)")) 2))
-           ((and (not adv-mode) (fx> (len (first-missing-cohort-id bud (at hr 1) (at br 2))) 0))
+           ((and (not adv-mode) (fx> (len (first-missing-cohort-id bud (at hr 1) (at br 2) (at hr 2))) 0))
             (progn (print (cat "[ERROR] --score-tradeoff: base report missing required cohort metric: "
-                               (first-missing-cohort-id bud (at hr 1) (at br 2)) " (pass --advisory for partial preview)")) 2))
-           ((and (not adv-mode) (fx> (len (first-missing-cohort-id bud (at hr 1) (at hr 2))) 0))
+                               (first-missing-cohort-id bud (at hr 1) (at br 2) (at hr 2)) " (pass --advisory for partial preview)")) 2))
+           ((and (not adv-mode) (fx> (len (first-missing-cohort-id bud (at hr 1) (at hr 2) (at br 2))) 0))
             (progn (print (cat "[ERROR] --score-tradeoff: head report missing required cohort metric: "
-                               (first-missing-cohort-id bud (at hr 1) (at hr 2)) " (pass --advisory for partial preview)")) 2))
+                               (first-missing-cohort-id bud (at hr 1) (at hr 2) (at br 2)) " (pass --advisory for partial preview)")) 2))
            ((and (not adv-mode) (fx> (len (first-missing-mc (at hr 20) (at br 20) bud (at hr 1))) 0))
             (progn (print (cat "[ERROR] --score-tradeoff: head report missing required cohort metric: "
                                (first-missing-mc (at hr 20) (at br 20) bud (at hr 1)) " (pass --advisory for partial preview)")) 2)) (t (let* ((w-eff w-eff0)
@@ -1277,9 +1280,9 @@
                               "approved-budget-raises" (if adv-mode (get o "has-budget-raise") (at vbr-r 1))
                               "any-budget-raised" any-br
                               "rebase-map" reb-m "require-registered" t "debt-supplied" (not (equal dp ""))
-                              "flip-row" (get o "flip-row") "before-samples" (at br 12) "after-samples" (at hr 12)
+                              "flip-row" (get o "flip-row") "before-samples" (at br0 12) "after-samples" (at hr0 12)
                               "waived" w-eff "sec-xfer" (cdr sx-r) "bkt-exempt" bkt-eff "g1-exempt" g1-eff))
-                   (res-s (pgts/score-tradeoff pol bud (at br 2) (at hr 2) (cdr dj-r) opts)) (sc-errs (mc-gate-errs (at hr 20) bud hbud floors (at hr 1)))
+                   (res-s (pgts/score-tradeoff pol bud (at br0 2) (at hr0 2) (cdr dj-r) opts)) (sc-errs (mc-gate-errs (at hr 20) bud hbud floors (at hr 1)))
                    (res0 (if (or (null sc-errs) (equal (get res-s "verdict") "ERROR")) res-s
                            (map "verdict" "REJECT_RED_LINE" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" ""
                                 "advisory" (get res-s "advisory") "errors" (append sc-errs (get res-s "errors"))))) (is-adv-acc (and adv-mode (not (equal (get res0 "verdict") "ERROR"))

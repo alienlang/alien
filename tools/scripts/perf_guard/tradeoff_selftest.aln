@@ -1,7 +1,7 @@
 ;;; Verifies 100% metric-ID coverage & catalog parity, canonical Tier A + companion bypass, waiver-only Gate 2
 ;;; rejection & round-trip, 0->1 .loc transitions, monotonicity, Step 1/2/3 routing, and fail-closed trailer parsing.
 (module perf_guard.tradeoff_selftest
-  (export self-test)
+  (export self-test pre-ci-perf-policy-text)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as js)
@@ -20,8 +20,8 @@
          "profiles" (vec (map "host" h "metrics" hm))))
   ;; Number of metric IDs of the catalog for each rule and bucket. A ratchet adds budgets for known metrics at any time, so budgets.json is not counted.
   (def- want-counts () -> (map str i64)
-    (map "rule1:invariant" 11 "rule2a:frozen_redline" 11 "rule2b:target_size_redline" 94 "rule3:fast_dev_compile_redline" 23 "rule4:excluded" 823 "rule5:o2_compile_time" 62
-         "rule5:compiler_size" 21 "rule5:o2_emitted_size" 37 "rule5:peak_rss" 21 "rule5:gc_alloc" 12 "rule5:runtime_tail" 27))
+    (map "rule1:invariant" 11 "rule2a:frozen_redline" 11 "rule2b:target_size_redline" 94 "rule3:fast_dev_compile_redline" 23 "rule4:excluded" 810 "rule5:o2_compile_time" 62
+         "rule5:compiler_size" 21 "rule5:o2_emitted_size" 37 "rule5:peak_rss" 21 "rule5:gc_alloc" 12 "rule5:runtime_tail" 27 "rule5:ci_perf" 13))
   ;; Counts `ids`, each of them once, and lists those that come again: #(counts doubled).
   (def- rule-counts ((pol any) (ids (list str)) (seen (map str bool)) (acc (map str i64)) (twice (list str))) -> (vec any)
     (cond ((null ids) (vec acc (reverse twice))) ((has seen (car ids)) (rule-counts pol (cdr ids) seen acc (cons (car ids) twice)))
@@ -485,6 +485,114 @@
                          (s/contains (get r-pd-ret "trailer") "102000000/100000000:pd")
                          (not (s/contains (get r-pd-ext "trailer") ":pd")))
                     "R8 Sol M1 exact 6.000% Pay-Down entry / 2.000% retention / <2% exit :pd marker failed" f2))) f3))
+  ;; The tradeoff.json of before the ci_perf bucket, reduced: five Debt-Bank buckets, four profiles and no ci_insns. It is
+  ;; embedded so that shallow clones need no git history for the old-policy checks.
+  (def pre-ci-perf-policy-text () -> str
+    (cat
+         "{\"schema\":\"alien-tradeoff-policy/v1\",\"epsilon_bp\":{\"compile_insns\":10,\"runtime_insns\":10,\"size\":0,\"mem\":50},\"epsilon_gain_bp\":10,\"section_transfer_max_bytes\":256,"
+         "\"roi_thresholds\":{\"pass_min\":1.0,\"tier_a_min\":1.5,\"material_runtime_geomean_pct\":1.0,\"flip_row_reduction_pct\":10.0,\"flip_max_compile_cost_pct\":1.5,\"flip_o2_compile_hurdle\":3.0,\"borderline_o2_compile_geomean_pct\":15.0,\"borderline_runtime_tail_mult\":3.0,\"rival_tie_band_pct\":1.0},"
+         "\"debt_bank\":{\"cap_pct\":8.0,\"pay_down_enter_pct\":6.0,\"pay_down_exit_pct\":2.0,\"pay_down_multiplier\":2.0,\"buckets\":[\"o2_compile_time\",\"compiler_size\",\"o2_emitted_size\",\"peak_rss\",\"gc_alloc\"]},"
+         "\"scopes\":{\"general\":1.0,\"single-target\":0.5,\"narrow\":0.2},\"profiles\":{"
+         "\"o2\":{\"gain_aggregate\":\"runtime.o2_geomean.insns\",\"tier_a_allowed\":true,\"hurdles\":{\"o2_compile_time\":4.0,\"o2_emitted_size\":2.0,\"compiler_size\":0.5,\"peak_rss\":2.0,\"gc_alloc\":2.0,\"runtime_tail\":2.0},\"caps_pct\":{\"o2_compile_time\":3.0,\"o2_emitted_size\":8.0,\"compiler_size\":2.0,\"peak_rss\":3.0,\"gc_alloc\":5.0,\"runtime_tail\":2.0},\"borderline_caps_pct\":{\"o2_compile_time\":4.0,\"runtime_tail\":4.0}},"
+         "\"o2-paydown\":{\"gain_aggregate\":\"compile.o2_geomean.insns\",\"tier_a_allowed\":false,\"hurdles\":{\"o2_compile_time\":-1.0,\"o2_emitted_size\":2.0,\"compiler_size\":0.5,\"peak_rss\":2.0,\"gc_alloc\":2.0,\"runtime_tail\":4.0},\"caps_pct\":{\"o2_compile_time\":0.0,\"o2_emitted_size\":4.0,\"compiler_size\":2.0,\"peak_rss\":3.0,\"gc_alloc\":5.0,\"runtime_tail\":1.0},\"borderline_caps_pct\":{}},"
+         "\"fast-dev\":{\"gain_aggregate\":\"compile.o1_geomean.insns\",\"tier_a_allowed\":true,\"hurdles\":{\"o2_compile_time\":-1.0,\"o2_emitted_size\":2.0,\"compiler_size\":0.5,\"peak_rss\":2.0,\"gc_alloc\":2.0,\"runtime_tail\":5.0},\"caps_pct\":{\"o2_compile_time\":0.0,\"o2_emitted_size\":4.0,\"compiler_size\":2.0,\"peak_rss\":3.0,\"gc_alloc\":5.0,\"runtime_tail\":3.0},\"borderline_caps_pct\":{}},"
+         "\"footprint\":{\"gain_aggregate\":\"size.os_geomean.bytes\",\"tier_a_allowed\":true,\"hurdles\":{\"o2_compile_time\":-1.0,\"o2_emitted_size\":2.0,\"compiler_size\":0.5,\"peak_rss\":4.0,\"gc_alloc\":4.0,\"runtime_tail\":4.0},\"caps_pct\":{\"o2_compile_time\":0.0,\"o2_emitted_size\":4.0,\"compiler_size\":2.0,\"peak_rss\":2.0,\"gc_alloc\":3.0,\"runtime_tail\":5.0},\"borderline_caps_pct\":{}}},"
+         "\"sticky_zero_metrics\":[],\"classification\":{\"rule2a_abs_limits\":{},\"rule2b_exact\":[],\"rule3_fast_dev_compile\":[\"compile.mini_o1_x64.insns\"]},"
+         "\"rival_roster\":[{\"id\":\"awfy_richards\",\"suite\":\"bench/awfy\",\"metric\":\"runtime.awfy_richards.insns\",\"rival\":\"clang 23.1.3 (-O3)\",\"incumbent_rank\":1,\"sole_lead\":true,\"pinned_margin_pct\":1.67,\"shared_metric_group\":\"awfy_richards\"}]}"))
+  ;; PR-B ci-perf hardening: exact verdicts, deadband scope, unknown ci.*, invariant, shard costs, debt cap, trailer round-trip.
+  (def- test-ci-perf-hardening ((pol any) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+    (let* ((h "test-host") (p1 "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa") (t1 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb") (subj "111111111111:222222222222")
+           (c1 (pgt/classify-metric pol "ci.phase0_quick.insns")) (c2 (pgt/classify-metric pol "ci.geomean.insns"))
+           (c3 (pgt/classify-metric pol "ci.workflow.max_shard_cost")) (c4 (pgt/classify-metric pol "ci.hosted.critical_path_secs"))
+           (c5 (pgt/classify-metric pol "ci.phase0_quick.secs")) (c6 (pgt/classify-metric pol "ci.invariant.bad"))
+           (c7 (pgt/classify-metric pol "ci.workflow.linux_jobs")) (c8 (pgt/classify-metric pol "ci.workflow.total_jobs"))
+           (c9 (pgt/classify-metric pol "ci.bogus_xyz")) (eps-ci (pgt/metric-eps-bp pol "ci.phase0_quick.insns"))
+           (eps-shard (pgt/metric-eps-bp pol "ci.workflow.max_shard_cost")) (eps-host (pgt/metric-eps-bp pol "ci.hosted.critical_path_secs"))
+           (gain-m (pgt/profile-gain-metric pol "ci-perf"))
+           (bud-ci (mk-budgets h (make-map) (map "ci.geomean.insns" 1000000 "ci.phase0_quick.insns" 1000000 "ci.hosted.critical_path_secs" 100 "ci.workflow.linux_jobs" 10 "runtime.awfy_deltablue.insns" 1000000)))
+           (bef-ok (map "ci.geomean.insns" 1000000 "ci.phase0_quick.insns" 1000000 "ci.hosted.critical_path_secs" 100 "ci.workflow.linux_jobs" 10 "runtime.awfy_deltablue.insns" 1000000))
+           (aft-ok (map "ci.geomean.insns" 920000 "ci.phase0_quick.insns" 1012000 "ci.hosted.critical_path_secs" 105 "ci.workflow.linux_jobs" 12 "runtime.awfy_deltablue.insns" 1000000))
+           (r-ok (pgts/score-tradeoff pol bud-ci bef-ok aft-ok (make-map) (map "host" h "subject" subj)))
+           (r-miss (pgts/score-tradeoff pol bud-ci bef-ok (map "ci.geomean.insns" 920000 "ci.phase0_quick.insns" 1012000 "ci.workflow.linux_jobs" 12 "runtime.awfy_deltablue.insns" 1000000) (make-map) (map "host" h "require-registered" t)))
+           (r-zero (pgts/score-tradeoff pol bud-ci bef-ok (map "ci.geomean.insns" 920000 "ci.phase0_quick.insns" 1012000 "ci.hosted.critical_path_secs" 0) (make-map) (map "host" h "require-registered" t)))
+           (r-neg (pgts/score-tradeoff pol bud-ci bef-ok (map "ci.geomean.insns" 920000 "ci.phase0_quick.insns" 1012000 "ci.hosted.critical_path_secs" -5) (make-map) (map "host" h "require-registered" t)))
+           (r-null (pgts/score-tradeoff pol bud-ci bef-ok (map "ci.geomean.insns" 920000 "ci.phase0_quick.insns" 1012000 "ci.hosted.critical_path_secs" nil) (make-map) (map "host" h "require-registered" t)))
+           (r-advisory (pgts/score-tradeoff pol bud-ci (map "runtime.awfy_deltablue.insns" 1000000 "ci.workflow.linux_jobs" 10) (map "runtime.awfy_deltablue.insns" 1000000 "ci.workflow.linux_jobs" 12) (make-map) (map "host" h)))
+           (bud-v (mk-budgets h (map "ci.hosted.critical_path_secs" 100) (map "ci.geomean.insns" 1000000 "ci.phase0_quick.insns" 1000000 "runtime.awfy_deltablue.insns" 1000000)))
+           (r-valid (pgts/score-tradeoff pol bud-v (map "ci.geomean.insns" 1000000 "ci.phase0_quick.insns" 1000000 "ci.hosted.critical_path_secs" 100)
+                       (map "ci.geomean.insns" 920000 "ci.phase0_quick.insns" 1010000 "ci.hosted.critical_path_secs" 100) (make-map) (map "host" h "subject" subj "has-tradeoff-trailer" t)))
+           (r-runtime (pgts/score-tradeoff pol bud-v (map "ci.geomean.insns" 1000000 "ci.phase0_quick.insns" 1000000 "runtime.awfy_deltablue.insns" 1000000)
+                         (map "ci.geomean.insns" 920000 "ci.phase0_quick.insns" 1010000 "runtime.awfy_deltablue.insns" 1010000) (make-map) (map "host" h "subject" subj "has-tradeoff-trailer" t)))
+           (r-host2 (pgts/score-tradeoff pol bud-ci bef-ok (map "ci.geomean.insns" 1000000 "ci.phase0_quick.insns" 1010000 "ci.hosted.critical_path_secs" 200 "ci.workflow.linux_jobs" 10 "runtime.awfy_deltablue.insns" 1000000) (make-map) (map "host" h "subject" subj)))
+           (r-macos (pgts/score-tradeoff pol (mk-budgets h (make-map) (map "ci.geomean.insns" 1000000 "ci.hosted.macos_arm64_secs" 100)) (map "ci.geomean.insns" 1000000 "ci.hosted.macos_arm64_secs" 100) (map "ci.geomean.insns" 920000 "ci.hosted.macos_arm64_secs" 200) (make-map) (map "host" h "subject" subj)))
+           (r-inv0 (pgts/score-tradeoff pol bud-ci (map "ci.invariant.bad" 0 "ci.hosted.critical_path_secs" 100) (map "ci.invariant.bad" 0 "ci.hosted.critical_path_secs" 100) (make-map) (map "host" h "require-registered" t)))
+           (r-inv1 (pgts/score-tradeoff pol bud-ci (map "ci.invariant.bad" 0 "ci.hosted.critical_path_secs" 100) (map "ci.invariant.bad" 1 "ci.hosted.critical_path_secs" 100) (make-map) (map "host" h "require-registered" t)))
+           (r-unk (pgts/score-tradeoff pol bud-ci (map "ci.bogus_xyz" 5) (map "ci.bogus_xyz" 5) (make-map) (map "host" h "require-registered" t)))
+           (r-shard (pgts/score-tradeoff pol (mk-budgets h (map "ci.workflow.max_shard_cost" 60) (map "ci.geomean.insns" 1000000)) (map "ci.geomean.insns" 1000000 "ci.workflow.max_shard_cost" 60) (map "ci.geomean.insns" 920000 "ci.workflow.max_shard_cost" 61) (make-map) (map "host" h "subject" subj)))
+           (r-cap (pgts/score-tradeoff pol (mk-budgets h (make-map) (map "ci.geomean.insns" 1000000 "ci.phase0_quick.insns" 1000000)) (map "ci.geomean.insns" 1000000 "ci.phase0_quick.insns" 1090000) (map "ci.geomean.insns" 920000 "ci.phase0_quick.insns" 1098000) (make-map) (map "host" h "subject" subj)))
+           (old-pol (pgt/policy-from-text (pre-ci-perf-policy-text)))
+           (old-cl (if (pgt/policy-valid-p old-pol) (pgt/classify-metric old-pol "ci.phase0_quick.insns") (vec "" "" "" nil)))
+           (old-raise (if (pgt/policy-valid-p old-pol) (pgt/priced-raise-needs-tf-p old-pol "compile.mini_o2_x64.insns" 1000 1100 "" nil (make-map)) nil))
+           (tf-ci-a "profile=ci-perf | gain=ci.geomean.insns:-8.00% | cost=ci.phase0_quick.insns:+1.00% | roi=1.50n | scope=general | subject=111111111111:222222222222 | tier=A")
+           (e-ci-a (pgt/validate-commit-perf-trailers-bud pol "abcdef01" (list p1) t1 (map "tradeoff" (list tf-ci-a)) t t nil (make-map) t))
+           (tf-dm "profile=ci-perf | gain=ci.geomean.insns:-8.00% | cost=ci.phase0_quick.insns:1000000->1010000 | roi=4.19n | scope=general | dmult=ci_perf:1 | debt=ci_perf:1.000% | subject=111111111111:222222222222 | tier=B")
+           (e-dm (pgt/validate-commit-perf-trailers-bud pol "abcdef01" (list p1) t1 (map "tradeoff" (list tf-dm) "tradeoff-rationale" (list (cat "subject=" subj))) t t nil (make-map) nil))
+           (e-rt (pgt/validate-tradeoff-trailer pol (sub (get r-valid "trailer") 10 (len (get r-valid "trailer"))) (list p1) t1 (make-map) t (list (cat "subject=" subj))))
+           (bud-pd (mk-budgets h (make-map) (map "compile.mini_o2_x64.insns" 1000000 "ci.phase0_quick.insns" 1000000 "ci.geomean.insns" 1000000)))
+           (r-pd (pgts/score-tradeoff pol bud-pd (map "compile.mini_o2_x64.insns" 1000000 "ci.phase0_quick.insns" 1000000) (map "compile.mini_o2_x64.insns" 920000 "ci.phase0_quick.insns" 1015000) (make-map) (map "host" h "subject" subj "has-tradeoff-trailer" t)))
+           (bud-o2 (mk-budgets h (make-map) (map "runtime.awfy_deltablue.insns" 1000000 "ci.phase0_quick.insns" 1000000)))
+           (r-o2 (pgts/score-tradeoff pol bud-o2 (map "runtime.awfy_deltablue.insns" 1000000 "ci.phase0_quick.insns" 1000000) (map "runtime.awfy_deltablue.insns" 920000 "ci.phase0_quick.insns" 1015000) (make-map) (map "host" h "subject" subj "has-tradeoff-trailer" t)))
+           (r-pdpar (pgts/score-tradeoff pol bud-v (map "ci.geomean.insns" 1000000 "ci.phase0_quick.insns" 1000000 "ci.hosted.critical_path_secs" 100) (map "ci.geomean.insns" 920000 "ci.phase0_quick.insns" 1010000 "ci.hosted.critical_path_secs" 100) (map "buckets" (map "ci_perf" (map "pay_down_mode" t))) (map "host" h "subject" subj "has-tradeoff-trailer" t)))
+           (r-tie (pgts/score-tradeoff pol (mk-budgets h (make-map) (map "compile.mini_o2_x64.insns" 1000000 "ci.geomean.insns" 1000000)) (map "compile.mini_o2_x64.insns" 1000000 "ci.geomean.insns" 1000000) (map "compile.mini_o2_x64.insns" 920000 "ci.geomean.insns" 920000) (make-map) (map "host" h "subject" subj "has-tradeoff-trailer" t)))
+           (r-oc (pgts/score-tradeoff pol (mk-budgets h (make-map) (map "compile.mini_o2_x64.insns" 1000000 "ci.geomean.insns" 1000000)) (map "compile.mini_o2_x64.insns" 1000000 "ci.geomean.insns" 1000000) (map "compile.mini_o2_x64.insns" 1010000 "ci.geomean.insns" 920000) (make-map) (map "host" h "subject" subj "has-tradeoff-trailer" t)))
+           (r-flat (pgts/score-tradeoff pol bud-v (map "ci.geomean.insns" 1000000 "ci.phase0_quick.insns" 1000000 "ci.hosted.critical_path_secs" 200) (map "ci.geomean.insns" 920000 "ci.phase0_quick.insns" 1000000 "ci.hosted.critical_path_secs" 200) (make-map) (map "host" h "subject" subj "has-tradeoff-trailer" t)))
+           (e-ov (pgt/validate-commit-perf-trailers-bud pol "abcdef01" (list p1) t1 (map "tradeoff" (list "profile=override | gain=ci.geomean.insns:-8.00% | cost=size.hello_o1_x64.bytes:+1.00% | roi=override | scope=general | subject=111111111111:222222222222 | tier=C") "maintainer-approval" (list "@maintainer scope=size.hello_o1_x64.bytes:rule2b subject=111111111111:222222222222 ref=D123")) nil nil nil (map "size.hello_o1_x64.bytes" t) nil))
+           (ex-r (pgt/validate-perf-exempts-cli pol (list "ci_perf correctness: ci test") (list "ci_perf seat-a") (list "seat-a (0C/0H/0M)") (make-map)))
+           (f1 (chk (and (equal (at c1 0) "rule5") (equal (at c1 1) "ci_perf") (equal (at c1 2) "pos_num") (at c1 3)
+                         (equal (at c2 0) "rule5") (equal (at c2 1) "ci_perf") (equal (at c3 1) "ci_perf") (equal (at c4 1) "ci_perf")
+                         (equal (at c5 0) "rule4") (equal (pgt/companion-primary-id pol "ci.phase0_quick.secs") "ci.phase0_quick.insns")
+                         (equal (pgt/companion-primary-id pol "ci.hosted.foo.secs") "")
+                         (equal (at c6 0) "rule1") (equal (at c6 2) "exact_zero") (equal (at c9 0) "rule6")
+                         (equal (at c7 0) "rule4") (equal (at c8 0) "rule4") (fx= eps-ci 10) (fx= eps-shard 0) (fx= eps-host 0) (equal gain-m "ci.geomean.insns")
+                         (equal (pgv/metric-cat "ci.invariant.bad") "invariant"))
+                    "PR-B ci_insns/classification/companion/invariant/unknown/deadband/gain-metric failed" fails))
+           (f2 (chk (and (equal (get r-miss "verdict") "ERROR") (pgc/member-str "Step 0: budgeted ci.hosted.* row in only one report: ci.hosted.critical_path_secs" (get r-miss "errors")) (equal (get r-zero "verdict") "ERROR") (equal (get r-neg "verdict") "ERROR") (equal (get r-null "verdict") "ERROR"))
+                    "PR-B hosted missing/null/zero/negative fail-closed failed" f1))
+           (f3 (chk (and (equal (get r-ok "verdict") "REJECT_LOW_ROI") (equal (get r-advisory "verdict") "REJECT_LOW_ROI") (equal (get r-valid "verdict") "REVIEW_BORDERLINE") (equal (get r-valid "tier") "B") (equal (get r-valid "profile") "ci-perf")
+                         (equal (get r-runtime "verdict") "REJECT_LOW_ROI") (equal (get r-inv0 "verdict") "NON_TRADEOFF_OK") (equal (get r-inv1 "verdict") "ERROR") (equal (get r-unk "verdict") "ERROR"))
+                    "PR-B exact verdicts (ok/advisory/valid/runtime/invariant/unknown) failed" f2))
+           (f4 (chk (and (equal (get r-host2 "verdict") "ESCALATE_DEBT_CAP") (equal (get r-macos "verdict") "ESCALATE_DEBT_CAP") (equal (get r-cap "verdict") "ESCALATE_DEBT_CAP") (equal (get r-shard "verdict") "REJECT_LOW_ROI"))
+                    "PR-B hosted/shard/debt-cap gates failed (host2/macos/cap/shard)" f3))
+           (f5 (chk (and (pairp e-ci-a) (null e-dm) (null e-rt) (pgt/policy-valid-p old-pol) (equal (at old-cl 0) "rule4") old-raise)
+                    "PR-B trailer/dmult/round-trip/H1 old-policy failed" f4))
+           (f6 (chk (and (equal (get r-pd "verdict") "REJECT_LOW_ROI") (equal (get r-o2 "verdict") "AUTO_APPROVE") (equal (get r-o2 "tier") "A")
+                         (equal (get (get r-pdpar "dmult") "ci_perf") 2) (equal (get r-tie "profile") "o2-paydown")
+                         (equal (get r-oc "verdict") "REJECT_LOW_ROI") (equal (get r-flat "verdict") "REJECT_LOW_ROI")
+                         (pairp e-ov) (at ex-r 0) (has (at ex-r 2) "ci_perf"))
+                    "PR-B F04/F05/F06/F08/F09/F11/F13/F14 gates failed" f5))) f6))
+  ;; A ci-perf candidate scored under the pre-ci_perf policy errors or rejects cleanly: no ci-perf profile, Pareto claim
+  ;; or trailer, with and without a claimed trailer, and no other profile takes over its gain.
+  (def- test-ci-perf-old-policy ((pol any) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+    (let* ((h "test-host") (subj "111111111111:222222222222") (old (pgt/policy-from-text (pre-ci-perf-policy-text)))
+           (bef (map "ci.geomean.insns" 1000000 "compile.mini_o2_x64.insns" 1000000))
+           (bud (mk-budgets h (make-map) bef)) (op (map "host" h "subject" subj)) (tf (put op "has-tradeoff-trailer" t))
+           (gain (map "ci.geomean.insns" 920000 "compile.mini_o2_x64.insns" 1000000))
+           (mixed (map "ci.geomean.insns" 920000 "compile.mini_o2_x64.insns" 1005000))
+           (r-new (pgts/score-tradeoff pol bud bef gain (make-map) tf))
+           (r-gain (pgts/score-tradeoff old bud bef gain (make-map) op))
+           (r-claim (pgts/score-tradeoff old bud bef gain (make-map) tf))
+           (r-mixed (pgts/score-tradeoff old bud bef mixed (make-map) tf))
+           (r-drop (pgts/score-tradeoff old bud bef (map "compile.mini_o2_x64.insns" 1000000) (make-map) tf))
+           (f1 (chk (and (not (pgt/ci-perf-declared-p old)) (pgt/ci-perf-declared-p pol)
+                         (equal (get r-new "profile") "ci-perf") (equal (get r-gain "verdict") "NON_TRADEOFF_OK")
+                         (equal (get r-claim "verdict") "REJECT_LOW_ROI") (equal (get r-mixed "verdict") "REJECT_LOW_ROI")
+                         (equal (get r-drop "verdict") "ERROR"))
+                    "ci-perf on the pre-ci_perf policy: wrong verdict" fails)))
+      (chk (and (equal (get r-gain "profile") "") (equal (get r-gain "trailer") "") (equal (get r-claim "profile") "")
+                (equal (get r-claim "trailer") "") (equal (get r-mixed "profile") "") (equal (get r-mixed "trailer") "")
+                (pgc/member-str "Step 3: the policy declares no ci-perf profile, so the ci.geomean.insns gain can not carry a tradeoff"
+                                (get r-claim "errors")))
+        "ci-perf on the pre-ci_perf policy: claimed a profile or trailer, or did not name the rule" f1)))
   ;; Prints and counts one named compiler-size amendment gate case.
   (def- csa-case ((ok bool) (msg str) (fails i64)) -> i64 !io (progn (print (cat (if ok "  [PASS] csa-gate: " "[FAIL] tradeoff_selftest: csa-gate: ") msg))
       (if ok fails (fx+ fails 1))))
@@ -1392,6 +1500,41 @@
       (csa-case (and (null ex-ok) (pairp ex-bad))
                 "Perf-Exempt-Confirmed: accepts bare muse as 3rd panel family and rejects muse-foo" f4)))
   ;; Runs all Wave 2 Tradeoff Framework self-tests; returns 0 on PASS, non-zero on failure.
+  ;; True when the diff entries `es` hold one for `field` that a trailer "loosen `from`->`to`" matches.
+  (def- removal-matches-p ((es (list any)) (field str) (from str) (to str)) -> bool
+    (and (pairp es) (or (and (equal (at (car es) 1) field) (pgt/policy-change-matches-p (vec "loosen" from to) (car es)))
+                        (removal-matches-p (cdr es) field from to))))
+  ;; True when every name in `want` is a member of `ids`.
+  (def- all-ci-ids-present ((want (list str)) (ids (list str))) -> bool
+    (if (null want) t (and (pgc/member-str (car want) ids) (all-ci-ids-present (cdr want) ids))))
+  ;; True when every metric in `xs` classifies into the ci_perf Debt-Bank bucket under `pol`.
+  (def- all-ci-perf-bucket-p ((pol any) (xs (list str))) -> bool
+    (if (null xs) t (and (equal (at (pgt/classify-metric pol (car xs)) 1) "ci_perf") (all-ci-perf-bucket-p pol (cdr xs)))))
+  ;; CI perf seal: the 13-name ci_perf list and absent/none policy matching, removals included.
+  (def- test-ci-perf-seal ((pol any) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+    (let* ((ids (pgt/ci-perf-metric-names))
+           (want (list "ci.geomean.insns" "ci.workflow.max_shard_cost" "ci.workflow.lean_max_shard_cost"
+                       "ci.phase0_quick.insns" "ci.test_lib_sample.insns" "ci.test_media_sample.insns"
+                       "ci.test_ml_cpu_sample.insns" "ci.test_touch_sample.insns" "ci.lean_verify_sample.insns"
+                       "ci.hosted.critical_path_secs" "ci.hosted.lean_critical_path_secs"
+                       "ci.hosted.macos_arm64_secs" "ci.hosted.total_runner_mins"))
+           (f1 (chk (and (fx= (len ids) 13) (all-ci-ids-present want ids) (all-ci-perf-bucket-p pol ids)
+                         (not (pgc/member-str "ci.test_touch_sample.secs" ids))
+                         (pgc/member-str "ci.workflow.lean_max_shard_cost" ids))
+                    "CI perf 13-name ci_perf list failed" fails))
+           (f2 (chk (and (not (pgt/policy-change-matches-p (vec "loosen" "2" "none") (vec "loosen" "f" "2" "deleted")))
+                         (not (pgt/policy-change-matches-p (vec "loosen" "2" "absent") (vec "loosen" "f" "2" "3")))
+                         (not (pgt/policy-change-matches-p (vec "loosen" "present" "absent") (vec "loosen" "f" "present" "none")))
+                         (not (pgt/policy-change-matches-p (vec "loosen" "absent" "gcc") (vec "loosen" "f" "none" "gcc")))
+                         (not (pgt/policy-change-matches-p (vec "loosen" "present" "none") (vec "loosen" "f" "present" "absent")))
+                         (removal-matches-p (pgt/diff-tradeoff-policies (put pol "_sticky_set" (map "k" t)) (put pol "_sticky_set" (make-map)))
+                                            "sticky_zero_metrics.k" "present" "absent")
+                         (removal-matches-p (pgt/diff-tradeoff-policies pol (put pol "rival_roster" (vec (put (at (get pol "rival_roster") 0) "metric" ""))))
+                                            (cat "rival_roster." (get (at (get pol "rival_roster") 0) "id") ".metric")
+                                            (get (at (get pol "rival_roster") 0) "metric") "none")
+                         (pgt/policy-change-matches-p (vec "loosen" "absent" "10") (vec "loosen" "epsilon_bp.ci_insns" "absent" "10"))
+                         (pgt/policy-change-matches-p (vec "loosen" "none" "ci.geomean.insns") (vec "loosen" "profiles.ci-perf.gain_aggregate" "" "ci.geomean.insns")))
+                    "CI perf absent/none policy matching and removals failed" f1))) f2))
   (def self-test () -> i64 (!io !fs-ro !fs !exec !try) (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json") (read-file "bench/perf_guard/tradeoff.json") ""))
            (pol (pgt/policy-from-text pt))) (if (not (pgt/policy-valid-p pol))
         (progn (print (cat "[FAIL] tradeoff_selftest: cannot load bench/perf_guard/tradeoff.json: " (if (has pol "error") (get pol "error") "missing"))) 1)
@@ -1400,7 +1543,7 @@
                (f5 (test-monotonicity-and-steps pol f4)) (f6 (test-trailers-and-policy-diff pol f5))
                (f7 (test-r2-hardening pol f6)) (f8 (test-r3-hardening pol f7))
                (f9 (test-r4-hardening pol f8)) (f10 (test-r5-hardening pol f9)) (f11 (test-r6-hardening pol f10))
-               (f12 (test-r7-hardening pol f11)) (f13 (test-r8-hardening pol f12)) (f14 (test-csa-gate pol f13))
+               (f12 (test-r7-hardening pol f11)) (f13 (test-r8-hardening pol f12)) (f130 (test-ci-perf-hardening pol f13)) (f131 (test-ci-perf-seal pol f130)) (f132 (test-ci-perf-old-policy pol f131)) (f14 (test-csa-gate pol f132))
                (f15 (test-csa-edge pol f14)) (f16 (test-score-zero-eps pol f15)) (f17 (test-csa-wire pol f16))
                (f18 (test-csa-diff pol f17)) (f19 (test-zero-rise-exempt pol f18)) (f20 (test-csa-floor pol f19))
                (f21 (test-designated-panel pol f20))

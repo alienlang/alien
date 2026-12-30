@@ -13,6 +13,8 @@
 (import perf_guard_verdict :as pgv)
 (import perf_guard.report :as pgr)
 (import devtools.perf_guard_verdict :as pgshim)
+(import perf_guard.tradeoff_selftest :as pgst)
+(import perf_guard.tradeoff_score :as pgts)
 
 ;; Record one assertion failure and print diagnostic message when ok is false.
 (def- chk ((ok bool) (msg str) (fails i64)) -> i64 !io
@@ -1236,6 +1238,116 @@
            (cat "large budgets and report emission is linear (" (str ms) " ms)"))
       (chk (and (equal (pgr/emit-str-vec nil "") "[]") (equal (pgr/emit-str-vec (list "x") "pre") "[pre, \"x\"]"))
            "emit-str-vec keeps a non-empty prefix chunk"))))
+;; PR-B ci-perf: ci_insns deadband, ci_perf classifier, hosted no-data, advisory jobs, ci-perf profile, old policy.
+(def- test-ci-perf ((pol any) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((c-insns (pgt/classify-metric pol "ci.phase0_quick.insns")) (c-geo (pgt/classify-metric pol "ci.geomean.insns"))
+         (c-shard (pgt/classify-metric pol "ci.workflow.max_shard_cost")) (c-host (pgt/classify-metric pol "ci.hosted.total_runner_mins"))
+         (c-secs (pgt/classify-metric pol "ci.phase0_quick.secs")) (c-inv (pgt/classify-metric pol "ci.invariant.bad"))
+         (c-advis (pgt/classify-metric pol "ci.workflow.linux_jobs")) (eps (pgt/metric-eps-bp pol "ci.phase0_quick.insns"))
+         (eps-shard (pgt/metric-eps-bp pol "ci.workflow.max_shard_cost")) (gm (pgt/profile-gain-metric pol "ci-perf"))
+         (tf-a "profile=ci-perf | gain=ci.geomean.insns:-8.00% | cost=ci.phase0_quick.insns:+1.00% | roi=1.50n | scope=general | subject=111111111111:222222222222 | tier=A")
+         (tf-dm "profile=ci-perf | gain=ci.geomean.insns:-8.00% | cost=ci.phase0_quick.insns:1000000->1010000 | roi=4.19n | scope=general | dmult=ci_perf:1 | debt=ci_perf:1.000% | subject=111111111111:222222222222 | tier=B")
+         (p1 "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa") (t1 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+         (e-ci-a (pgt/validate-commit-perf-trailers-bud pol "abcdef01" (list p1) t1 (map "tradeoff" (list tf-a)) t t nil (make-map) t))
+         (e-dm (pgt/validate-commit-perf-trailers-bud pol "abcdef01" (list p1) t1 (map "tradeoff" (list tf-dm) "tradeoff-rationale" (list "subject=111111111111:222222222222")) t t nil (make-map) nil))
+         (old-pol (pgt/policy-from-text (pgst/pre-ci-perf-policy-text))))
+    (->> fails
+      (chk (and (equal (at c-insns 0) "rule5") (equal (at c-insns 1) "ci_perf") (at c-insns 3)
+                (equal (at c-geo 1) "ci_perf") (equal (at c-shard 1) "ci_perf") (equal (at c-host 1) "ci_perf")
+                (equal (pgt/companion-primary-id pol "ci.phase0_quick.secs") "ci.phase0_quick.insns")
+                (equal (at c-inv 0) "rule1") (equal (at c-advis 0) "rule4") (fx= eps 10) (fx= eps-shard 0) (equal gm "ci.geomean.insns")
+                (equal (at (pgt/classify-metric pol "ci.bogus_xyz") 0) "rule6"))
+        "PR-B classifier/deadband/companion/invariant/advisory/gain/unknown failed")
+      (chk (and (pairp e-ci-a) (null e-dm) (pgt/policy-valid-p old-pol)
+                (equal (pgt/metric-rule old-pol "ci.phase0_quick.insns") "rule4")
+                (pgt/priced-raise-needs-tf-p old-pol "compile.mini_o2_x64.insns" 1000 1100 "" nil (make-map)))
+        "PR-B Tier A refusal/dmult/old-policy failed"))))
+
+;; Scores the baseline {ci.geomean, mini_o2} = {1000000, 1000000} against head aft under p, claiming a trailer when tf.
+(def- ci-gain-score ((p any) (tf bool) (aft any)) -> any
+  (let* ((h "h") (bef (map "ci.geomean.insns" 1000000 "compile.mini_o2_x64.insns" 1000000))
+         (bud (map "schema" "alien-perf-guard/v3" "sizes" (make-map) "profiles" (vec (map "host" h "metrics" bef)))))
+    (pgts/score-tradeoff p bud bef aft (make-map) (map "host" h "subject" "111111111111:222222222222" "has-tradeoff-trailer" tf))))
+
+;; True when result r is verdict v with no profile and no trailer.
+(def- unclaimed-p ((r any) (v str)) -> bool
+  (and (equal (get r "verdict") v) (equal (get r "profile") "") (equal (get r "trailer") "")))
+
+;; True when trailer val is rejected under p with an error that contains want.
+(def- trailer-rejected-p ((p any) (val str) (want str)) -> bool
+  (s/contains (str (pgt/validate-tradeoff-trailer p val (list "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                                                  "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb" (make-map) t nil))
+              want))
+
+;; True when policy p, which does not declare ci-perf, forms no ci-perf candidate and accepts no ci-perf claim.
+(def- ci-perf-closed-p ((p any)) -> bool
+  (let* ((gain (map "ci.geomean.insns" 920000 "compile.mini_o2_x64.insns" 1000000))
+         (mixed (map "ci.geomean.insns" 920000 "compile.mini_o2_x64.insns" 1005000))
+         (claim (ci-gain-score p t gain))
+         (tail " | scope=general | subject=111111111111:222222222222")
+         (tf (cat "profile=ci-perf | gain=ci.geomean.insns:-8.00% | cost=none | roi=inf" tail " | tier=B"))
+         (ov (cat "profile=override | gain=ci.geomean.insns:-8.00% | cost=none | roi=override" tail " | tier=C")))
+    (and (f64= (get (pgts/compute-profile-gains p (map "ci.geomean.insns" 1000000) gain) "ci-perf") 0.0)
+         (unclaimed-p (ci-gain-score p nil gain) "NON_TRADEOFF_OK")
+         (unclaimed-p claim "REJECT_LOW_ROI") (s/contains (str (get claim "errors")) "declares no ci-perf profile")
+         (unclaimed-p (ci-gain-score p nil mixed) "REJECT_LOW_ROI")
+         (trailer-rejected-p p tf "profile=ci-perf is not declared by this policy")
+         (trailer-rejected-p p ov "requires a canonical profile gain aggregate, got ci.geomean.insns"))))
+
+;; A ci-perf candidate fails closed unless the policy has both the ci-perf profile and the ci_perf bucket.
+(def- test-ci-perf-undeclared ((pol any) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((pr (get pol "profiles"))
+         (no-profile (put pol "profiles" (map "o2" (get pr "o2") "o2-paydown" (get pr "o2-paydown")
+                                              "fast-dev" (get pr "fast-dev") "footprint" (get pr "footprint"))))
+         (no-bucket (put pol "_db_set" (map "o2_compile_time" t "compiler_size" t "o2_emitted_size" t "peak_rss" t
+                                            "gc_alloc" t "runtime_tail" t)))
+         (old-pol (pgt/policy-from-text (pgst/pre-ci-perf-policy-text)))
+         (new-r (ci-gain-score pol t (map "ci.geomean.insns" 920000 "compile.mini_o2_x64.insns" 1000000))))
+    (->> fails
+      (chk (and (equal (get new-r "profile") "ci-perf") (not (equal (get new-r "trailer") "")))
+        "ci-perf control: the current policy must still form a ci-perf candidate")
+      (chk (ci-perf-closed-p old-pol) "pre-ci_perf policy did not fail closed on a ci-perf candidate")
+      (chk (ci-perf-closed-p no-profile) "policy without profiles.ci-perf did not fail closed")
+      (chk (ci-perf-closed-p no-bucket) "policy without the ci_perf bucket did not fail closed"))))
+
+;; The three copies of the CI tables agree: the policy list, the strict-typed debt module's known rows, bucket and workload files,
+;; and the catalog. A probe imports all three, because the debt module lives in tools/scripts/history.
+(def- ci-parity-probe () -> str
+  (cat
+     "(import perf_guard_tradeoff :as pgt)\n"
+     "(import perf_guard.catalog :as pgc)\n"
+     "(import bench_history_debt :as bhd)\n"
+     "(def- bucket-bad ((ids (list str)) (names (list str))) -> (list str) (if (null ids) nil (let ((id (car ids)))\n"
+     "  (if (equal (equal (bhd/classify-debt-bucket id) \"ci_perf\") (pgc/member-str id names)) (bucket-bad (cdr ids) names)\n"
+     "    (cons id (bucket-bad (cdr ids) names))))))\n"
+     "(def- absent ((names (list str)) (ids (list str))) -> (list str) (if (null names) nil\n"
+     "  (if (pgc/member-str (car names) ids) (absent (cdr names) ids) (cons (car names) (absent (cdr names) ids)))))\n"
+     "(def- files-bad ((ss (list any))) -> (list str) (if (null ss) nil (let ((n (at (car ss) 0)) (f (at (car ss) 2)))\n"
+     "  (if (and (equal (bhd/ci-workload-files (cat n \".insns\")) f) (equal (bhd/ci-workload-files (cat n \".secs\")) f))\n"
+     "    (files-bad (cdr ss)) (cons n (files-bad (cdr ss)))))))\n"
+     "(def- known-bad ((ids (list str))) -> (list str) (if (null ids) nil (let ((id (car ids)))\n"
+     "  (if (= (if (pgt/ci-known-p id) 1 0) (if (bhd/ci-known-id-p id) 1 0)) (known-bad (cdr ids)) (cons id (known-bad (cdr ids)))))))\n"
+     "(def- catalog-ci-unknown ((ids (list str))) -> (list str) (if (null ids) nil (let ((id (car ids)))\n"
+     "  (if (and (equal (sub id 0 (if (fx< (len id) 3) (len id) 3)) \"ci.\") (not (bhd/ci-known-id-p id)))\n"
+     "    (cons id (catalog-ci-unknown (cdr ids))) (catalog-ci-unknown (cdr ids))))))\n"
+     "(def xa-cli-main () -> i64 (!io)\n"
+     "  (let* ((ids (append (pgc/all-size-ids) (pgc/all-host-ids))) (names (pgt/ci-perf-metric-names))\n"
+     "         (missing (absent names ids))\n"
+     "         (odd (append (known-bad (append ids (list \"ci.\" \"ci.invariant.x\" \"ci.bogus.secs\" \"ci.hosted.bogus\" \"ci.geomean.secs\" \"ci.workflow.x_jobs\"))) (catalog-ci-unknown ids)))\n"
+     "         (geo (equal (bhd/ci-workload-files \"ci.geomean.insns\") (pgc/ci-sample-files (pgc/ci-samples)))))\n"
+     "    (print (if (and (fx= (len names) 13) (null missing) (null (bucket-bad ids names)) (null (files-bad (pgc/ci-samples))) geo (null odd))\n"
+     "             \"CI_PARITY_OK\"\n"
+     "             (cat \"CI_PARITY_FAIL missing=\" (str missing) \" bucket=\" (str (bucket-bad ids names)) \" files=\" (str (files-bad (pgc/ci-samples))) \" geo=\" (str geo) \" known=\" (str odd)))) 0))\n"))
+
+(def- test-ci-parity ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((out (sh/with-temp-dir "alien_ci_parity"
+               (lambda ((d str)) -> (vec any)
+                 (let ((p (cat d "/ci_parity.aln")))
+                   (progn (sh/write-atomic p (ci-parity-probe) 420)
+                          (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tools/scripts"
+                                             "--lib-dir" "tools/scripts/history" p) "")))))))
+    (chk (and (fx= (at out 0) 0) (s/contains (at out 1) "CI_PARITY_OK"))
+         (cat "CI list, known-row, bucket and workload-file parity failed: " (at out 1) (at out 2)) fails)))
 
 ;; Run all perf_guard_tradeoff regression checks and return failure count.
 (def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !fs !exec !try)
@@ -1261,6 +1373,9 @@
         test-invalid-log-ratio
         (test-compiler-self-size-policy pol)
         test-size-tier-split
+        (test-ci-perf pol)
+        (test-ci-perf-undeclared pol)
+        test-ci-parity
         test-r3-crypto-move-and-trailer-hardening
         test-provider-fallback
         test-emit-keeps-fields

@@ -22,12 +22,12 @@
               (idset0 (map-fold (lambda ((acc (map str bool)) (k str) (_v any)) -> (map str bool) (put acc k t))
                                 (make-map) szm)) (pm (pgv/profile-metrics budgets host))) (if (mapp pm)
            (map-fold (lambda ((acc (map str bool)) (k str) (_v any)) -> (map str bool) (put acc k t)) idset0 pm) idset0)))))
-  ;; CI metrics of reports `before` and `after` that must not take part in scoring: hosted times, and any `ci.*` row without a budget in `budgets`
-  ;; for `host`, which is new. A row with a protected budget always takes part.
+  ;; CI metrics of reports `before` and `after` that must not take part in scoring: any known `ci.*` row without a budget in `budgets`
+  ;; for `host`, which is new (`ci.invariant.*` always takes part as Rule 1). Budgeted rows always take part, `ci.hosted.*` included.
   (def unscored-ids ((budgets any) (host str) (before any) (after any)) -> (list str)
     (let* ((reg (registered-host-budget-ids budgets host))
            (add (lambda ((acc (map str bool)) (k str) (_v any)) -> (map str bool)
-                  (if (and (s/starts-with k "ci.") (or (pgv/advisory-p k) (not (has reg k)))) (put acc k t) acc))))
+                  (if (and (s/starts-with k "ci.") (not (s/starts-with k "ci.invariant.")) (pgt/ci-known-p k) (not (has reg k))) (put acc k t) acc))))
       (s/sort-strings (map-keys (map-fold add (map-fold add (make-map) (if (mapp before) before (make-map))) (if (mapp after) after (make-map)))))))
   ;; Metric map `m` without `ids`.
   (def- without-ids ((m any) (ids (list str))) -> any
@@ -177,7 +177,15 @@
   ;; Tail-recursively filters string list `ks` by predicate `pred`.
   (def- filter-ks-loop ((ks (list str)) (pred any) (acc (list str))) -> (list str) (if (null ks) (reverse acc)
       (filter-ks-loop (cdr ks) pred (if (pred (car ks)) (cons (car ks) acc) acc))))
-  ;; Computes the 4 reserved profile aggregate log-gains `{o2, o2-paydown, fast-dev, footprint}` over `(before, after)`.
+  ;; Log-gain of the ci.geomean.insns aggregate from `before` to `after`.
+  (def- ci-geomean-gain ((before any) (after any)) -> f64 (cdr (geomean-gain-loop (list "ci.geomean.insns") before after 0.0 0)))
+  ;; Step 3 error when no profile aggregate improved: names a ci gain that the policy has no ci-perf profile to price.
+  (def- no-profile-gain-err ((pol any) (before any) (after any)) -> str
+    (if (and (not (pgt/ci-perf-declared-p pol)) (f64> (ci-geomean-gain before after) 0.0))
+      "Step 3: the policy declares no ci-perf profile, so the ci.geomean.insns gain can not carry a tradeoff"
+      "Step 3: no canonical profile aggregate improved above epsilon_gain_bp"))
+  ;; Computes the 5 reserved profile aggregate log-gains `{o2, o2-paydown, fast-dev, footprint, ci-perf}` over `(before, after)`.
+  ;; The ci-perf gain is 0 under a policy that does not declare ci-perf, so no such candidate, Pareto claim or trailer exists.
   (def compute-profile-gains ((pol any) (before any) (after any)) -> (map str f64)
     (let* ((ks (map-fold (lambda ((acc (list str)) (k str) (_v any)) -> (list str) (if (has before k) (cons k acc) acc)) nil after))
            (rt-ks (filter-ks-loop ks (lambda ((k str)) -> bool (and (s/starts-with k "runtime.") (s/ends-with k ".insns"))) nil))
@@ -185,7 +193,7 @@
            (o1c-ks (filter-ks-loop ks (lambda ((k str)) -> bool (equal (pgt/metric-rule pol k) "rule3")) nil))
            (os-ks (filter-ks-loop ks (lambda ((k str)) -> bool (footprint-agg-p pol k)) nil)) (g-o2 (cdr (geomean-gain-loop rt-ks before after 0.0 0)))
            (g-pd (cdr (geomean-gain-loop o2c-ks before after 0.0 0))) (g-fd (cdr (geomean-gain-loop o1c-ks before after 0.0 0)))
-           (g-fp (cdr (geomean-gain-loop os-ks before after 0.0 0)))) (map "o2" g-o2 "o2-paydown" g-pd "fast-dev" g-fd "footprint" g-fp)))
+           (g-fp (cdr (geomean-gain-loop os-ks before after 0.0 0))) (g-cp (if (pgt/ci-perf-declared-p pol) (ci-geomean-gain before after) 0.0))) (map "o2" g-o2 "o2-paydown" g-pd "fast-dev" g-fd "footprint" g-fp "ci-perf" g-cp)))
   ;; Computes effective single-commit log cost `c_eff` honoring `epsilon_bp` (`0.0` inside the exact inclusive deadband) using safe `f64-log-ratio`.
   (def- eff-cost-log ((bv f64) (av f64) (eps-bp i64)) -> f64
     (cond
@@ -202,14 +210,45 @@
       (if (fx< bv 0) -1 (pgv/row-limit budgets k bv (pgv/tol-of budgets (pgv/metric-cat k))))))
   ;; Returns Gate 1 parent-delta upper bound for metric `k` from `bv` (`verdict.aln` `gate1-limit` semantics).
   (def- gate1-limit-for ((budgets any) (k str) (bv i64)) -> i64 (pgv/gate1-limit budgets k (pgv/metric-cat k) bv t))
-  ;; True when `verdict.aln` treats metric `k` as non-blocking WARN/INFO (wall_us, cycles, branch_misses, size.tests.loc, info.*, mt-par-rss).
+  ;; True when `verdict.aln` treats metric `k` as non-blocking WARN/INFO (wall_us, cycles, branch_misses, size.tests.loc, info.*, mt-par-rss). `ci_perf` bucket rows stay blocking.
   (def- non-blocking-cat-p ((k str)) -> bool (let ((c (pgv/metric-cat k))) (or (s/starts-with k "info.") (equal c "info") (equal c "wall") (equal c "cycles")
-          (equal c "branch_misses") (pgv/advisory-p k) (pgv/mt-par-rss-p k))))
+          (equal c "branch_misses") (pgv/mt-par-rss-p k))))
+  ;; ===========================================================================
   ;; Step 0, Step 1, Universal Final Gate Check, Step 2, and Step 3
+  ;; ===========================================================================
   ;; Checks that no non-info key in `before` is silently dropped from `after`.
   (def- step0-check-missing ((before any) (after any) (errs (list str))) -> (list str) (if (not (mapp before)) errs
       (map-fold (lambda ((cur (list str)) (k str) (_v any)) -> (list str) (if (or (s/starts-with k "info.") (has after k)) cur
                     (cons (cat "Step 0: baseline metric missing from head report: " k) cur))) errs before)))
+  ;; True when report `m` holds `k` with anything but an exact integer up to 2^53 - 1, positive except for job counts and invariants.
+  (def- ci-value-bad-p ((m any) (k str)) -> bool (and (mapp m) (has m k)
+      (let ((v (get m k))) (or (not (fixnump v)) (fx< v (if (or (s/ends-with k "_jobs") (s/starts-with k "ci.invariant.")) 0 1))
+                               (fx> v 9007199254740991)))))
+  ;; True when report `m` holds the invariant `k` with a nonzero value.
+  (def- ci-invariant-bad-p ((m any) (k str)) -> bool (and (s/starts-with k "ci.invariant.") (mapp m) (has m k) (not (equal (get m k) 0))))
+  ;; True when samples map `smp` gives `k` a sample count that is not positive.
+  (def- ci-samples-bad-p ((smp any) (k str)) -> bool (and (mapp smp) (has smp k) (or (not (numberp (get smp k))) (fx<= (get smp k) 0))))
+  ;; True when a budgeted hosted time is in exactly one of two reports. Absent from both is fine (fewer than five green hosted runs).
+  (def- ci-hosted-one-sided-p ((before any) (after any) (reg (map str bool)) (k str)) -> bool
+    (and (s/starts-with k "ci.hosted.") (has reg k) (mapp before) (fx> (map-len before) 0) (mapp after)
+         (if (has before k) (not (has after k)) (has after k))))
+  ;; Every ci.* id of both reports, sorted.
+  (def- ci-row-ids ((before any) (after any)) -> (list str)
+    (let ((add (lambda ((acc (map str bool)) (k str) (_v any)) -> (map str bool) (if (s/starts-with k "ci.") (put acc k t) acc))))
+      (s/sort-strings (map-keys (map-fold add (map-fold add (make-map) (if (mapp before) before (make-map))) (if (mapp after) after (make-map)))))))
+  ;; Step 0 errors of every ci.* row of both reports. It runs before unscored rows are dropped, so that an unbudgeted or
+  ;; INFO-marked row can not hide an unknown name, a bad value or sample count, or a one-sided budgeted hosted time.
+  (def- ci-row-errs ((ids (list str)) (before any) (after any) (bsmp any) (asmp any) (reg (map str bool)) (errs (list str))) -> (list str)
+    (if (null ids) (reverse errs) (let* ((k (car ids))
+           (e1 (cond ((not (pgt/ci-known-p k)) (cons (cat "Step 0: unknown ci.* metric ID: " k) errs))
+                     ((or (ci-value-bad-p before k) (ci-value-bad-p after k))
+                      (cons (cat "Step 0: bad ci.* value (null, zero, negative, non-integer or above 2^53 - 1): " k) errs))
+                     ((or (ci-invariant-bad-p before k) (ci-invariant-bad-p after k))
+                      (cons (cat "Step 0: CI invariant violated (value must be 0): " k) errs))
+                     ((or (ci-samples-bad-p bsmp k) (ci-samples-bad-p asmp k)) (cons (cat "Step 0: non-positive sample count for " k) errs))
+                     ((ci-hosted-one-sided-p before after reg k) (cons (cat "Step 0: budgeted ci.hosted.* row in only one report: " k) errs))
+                     (t errs))))
+        (ci-row-errs (cdr ids) before after bsmp asmp reg e1))))
   ;; Step 0 domain, integer-count, catalog-membership, sample-positivity, and Rule 6 validation symmetrically over BOTH `before` and `after`.
   (def- step0-validate ((pol any) (ks (list str)) (before any) (after any) (bsmp any) (asmp any)
                         (reg-ids (map str bool)) (req-reg bool) (errs (list str))) -> (list str) (if (null ks) (reverse (step0-check-missing before after errs))
@@ -219,7 +258,8 @@
              (bad-bsmp (and (mapp bsmp) (has bsmp k) (or (not (numberp (get bsmp k))) (fx<= (get bsmp k) 0)))) (e1 (cond ((equal bkt "info_only")
                     (if (or (not (car av)) (f64< (cdr av) 0.0) (and (car bv) (f64< (cdr bv) 0.0)))
                       (cons (cat "Step 0: invalid negative/non-finite info metric: " k) errs) errs))
-                   ((equal rule "rule6") (cons (cat "Step 0: unmapped metric ID: " k) errs)) ((and req-reg (fx> (map-len reg-ids) 0) (not (has reg-ids k)))
+                   ((equal rule "rule6") (cons (cat "Step 0: unmapped metric ID: " k) errs))
+                   ((and req-reg (fx> (map-len reg-ids) 0) (not (has reg-ids k)) (not (s/starts-with k "ci.invariant.")))
                     (cons (cat "Step 0: unregistered metric ID absent from protected budgets.json: " k) errs))
                    ((or bad-asmp bad-bsmp) (cons (cat "Step 0: non-positive sample count for " k) errs))
                    ((not (car av)) (cons (cat "Step 0: non-finite/missing after value for " k) errs))
@@ -278,10 +318,11 @@
                  (rv-r (check-rival-entries rivs k host dpct tie-pct re1 advs)) (re2 (car rv-r)) (adv1 (cdr rv-r))
                  ;; Debt-Bank projection: missing eff_best seeds from min(protected_base_budget, measured_parent)
                  (eb0 (let ((e (js/jget-f64 ment "eff_best" -1.0))) (cond ((f64> e 0.0) e)
-                              ((and (fx> pb 0) (f64> bv 0.0)) (pgt/f64-min (f64 pb) bv)) ((f64> bv 0.0) bv)
+                              ((and (fx> pb 0) (car bv-p) (f64> bv 0.0)) (pgt/f64-min (f64 pb) bv)) ((and (car bv-p) (f64> bv 0.0)) bv)
                               ((fx> pb 0) (f64 pb)) (t -1.0)))) (rfac (if (has rebase-map k) (get rebase-map k) 1.0))
                  (eb (if (f64> eb0 0.0) (f64* eb0 rfac) -1.0)) (proj-d (if (and in-db (f64> eb 0.0) (f64> av 0.0)) (pgt/f64-log-ratio av eb) 0.0))
-                 (worsened (and (f64> eb0 0.0) (f64> (f64* av eb0) (f64* bv eb))))
+                 ;; Without a parent value the row can not be shown flat or improving, so it counts as worse.
+                 (worsened (and (f64> eb0 0.0) (or (not (car bv-p)) (f64> (f64* av eb0) (f64* bv eb)))))
                  (de1 (if (and in-db (f64> eb 0.0) (f64> av 0.0) (ratio-ge-pct-p eb av cap-pct) worsened)
                         (cons (cat "Step 1 Debt Cap (+" (pgt/fmt-f64-2 cap-pct) "%) breached on " k " (" bkt "): projected "
                                    (pgt/fmt-f64-3 (f64* 100.0 (f64- (f64/ av eb) 1.0))) "%") debt-errs) debt-errs))
@@ -324,8 +365,8 @@
                        ((and (fx>= g2-lim 0) (fx> av-i g2-lim)) (cons (cat "Gate 2 ceiling exceeded: " k " = " (str av-i) " > " (str g2-lim)) errs))
                        (t errs))) (g1-lim (if (and (car bv-p) (fx>= bv-i 0)) (gate1-limit-for g1-bud k bv-i) -1))
              (g1-hit (and (not g1-nonblk) (car bv-p) (fx>= g1-lim 0) (fx> av-i g1-lim))) (e2 (cond ((not g1-hit) e1)
-                       ;; An approved raise of a CI budget covers the step from the parent as well. These rows have no price.
-                       ((and (s/starts-with k "ci.") (br-allows-k-p pol br-spec k)) e1)
+                       ;; An approved raise covers unpriced advisory CI rows only. Priced ci_perf rows (shard costs, hosted, samples) keep priced gates.
+                       ((and (s/starts-with k "ci.") (not (equal (pgt/metric-rule pol k) "rule5")) (br-allows-k-p pol br-spec k)) e1)
                        ((gate1-bypassed-p pol k bv-f av-f after g1-exempt sec-xfer waived win-prof bands) e1)
                        (t (cons (cat "Gate 1 parent-delta limit exceeded: " k " = " (str av-i) " > " (str g1-lim)) e1)))))
         (universal-final-gate pol g1-bud base-prof g2-bud g2-prof br-spec (cdr ks) before after bsamples asamples g1-exempt sec-xfer waived win-prof bands e2))))
@@ -433,7 +474,7 @@
              (t (fx< (cand-rank (at a 5) (at a 6)) (cand-rank (at b 5) (at b 6))))))))))
   ;; Deterministic canonical profile tie-break rank.
   (def- cand-rank ((prof str) (is-flip bool)) -> i64 (cond ((and (equal prof "o2") (not is-flip)) 0)
-      ((and (equal prof "o2") is-flip) 1) ((equal prof "footprint") 2) ((equal prof "fast-dev") 3) (t 4)))
+      ((and (equal prof "o2") is-flip) 1) ((equal prof "footprint") 2) ((equal prof "fast-dev") 3) ((equal prof "o2-paydown") 4) (t 5)))
   ;; Picks winning candidate from list `cs` (`nil` if none pass).
   (def- pick-best-cand ((cs (list (vec any))) (best any)) -> any (if (null cs) best (let ((c (car cs))) (if (not (at c 0)) (pick-best-cand (cdr cs) best)
           (pick-best-cand (cdr cs) (if (or (null best) (cand-better-p c best)) c best))))))
@@ -545,13 +586,14 @@
            (reg-ids (if req-reg (registered-host-budget-ids budgets host) (make-map)))
            (ks (map-fold (lambda ((acc (list str)) (k str) (_v any)) -> (list str) (cons k acc)) nil after))
            (dl-r (validate-debt-ledger debt-in host debt-sup opts))
+           (s0-ci (ci-row-errs (ci-row-ids before0 after0) before0 after0 bsamples asamples (registered-host-budget-ids budgets host) nil))
            (s0-errs (cond ((f64< mult 0.0) (list (cat "Step 0: invalid scope=" scope)))
 ((not (car dl-r)) (list (cdr dl-r))) ((null ks) (list "Step 0: empty metric set in head report"))
-(t (step0-validate pol ks before after bsamples asamples reg-ids req-reg nil)))))
+(t (append s0-ci (step0-validate pol ks before after bsamples asamples reg-ids req-reg nil))))))
       (if (pairp s0-errs)
 (map "verdict" "ERROR" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" "" "advisory" nil "errors" s0-errs) (let* ((dn (cdr dl-r))
 (gains (compute-profile-gains pol before after)) (eg-bp (js/jget-int pol "epsilon_gain_bp" 10))
-(eg-log (f64- 0.0 (pgt/f64-ln (f64- 1.0 (f64/ (f64 eg-bp) 10000.0))))) (s-profs (filter-ks-loop (list "o2" "footprint" "fast-dev" "o2-paydown")
+(eg-log (f64- 0.0 (pgt/f64-ln (f64- 1.0 (f64/ (f64 eg-bp) 10000.0))))) (s-profs (filter-ks-loop (list "o2" "footprint" "fast-dev" "o2-paydown" "ci-perf")
 (lambda ((p str)) -> bool (f64> (get gains p) eg-log)) nil))
 (s1 (step1-check pol budgets prof-m host ks before after dn reb-m)) (s1-v (at s1 0)) (adv0 (at s1 3)) (bkt-proj (at s1 4)) (dmult (at s1 5)))
 (cond ((equal s1-v "REJECT_RED_LINE") (map "verdict" "REJECT_RED_LINE" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" ""
@@ -580,7 +622,7 @@ bkt-proj dmult sec-xf waived has-br any-br flip-row adv0 (at s2 1) (at s2 2)))))
              (map "verdict" "REJECT_RED_LINE" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" "" "advisory" adv0 "errors" r-errs)) ((pairp l-errs)
              (map "verdict" "REJECT_LOW_ROI" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" "" "advisory" adv0 "errors" l-errs)) ((null s-profs)
              (map "verdict" "REJECT_LOW_ROI" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" "" "advisory" adv0
-                  "errors" (list "Step 3: no canonical profile aggregate improved above epsilon_gain_bp")))
+                  "errors" (list (no-profile-gain-err pol before after))))
             (t (let* ((rt (js/jget-map pol "roi_thresholds" (make-map))) (ta-min (js/jget-f64 rt "tier_a_min" 1.5))
                       (min-red (js/jget-f64 rt "flip_row_reduction_pct" 10.0))
                       (fv (verify-flip-evidence pol host flip-row before after min-red)) (has-vflip (car fv))

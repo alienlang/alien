@@ -1,3 +1,4 @@
+;;; tools/scripts/history/bench_history_debt.aln -- Shared 6-bucket hysteretic Debt-Bank (schema: 1).
 ;;; Pure-Alien module implementing Layer 4 Debt-Bank accounting from docs/TRADEOFF-FRAMEWORK.md:
 ;;; per-metric workload_sha scoping, 4-tuple cohort keys (host_profile, stage2_rss_mode,
 ;;; pc_lib_os_rss_solo, host_toolchain_sha), schema: 2 live_run/transitions/cohort_bridge/
@@ -8,7 +9,7 @@
   (export compute-workload-sha compute-metric-workload-shas
           compute-debt-bank compute-debt-bank-ex validate-append-debt-bank
           synthesize-merge-reconciled build-superseded-cohort find-recorded-frontier format-debt-bank-lines
-          classify-debt-bucket norm-host-tag cohort-key-of active-cohort-map
+          classify-debt-bucket ci-workload-files ci-known-id-p validate-v2-ci-workloads ci-metric-rows norm-host-tag cohort-key-of active-cohort-map
           validate-pg-record-fields validate-v2-report-fields validate-v2-record-opts validate-cb-provenance
           pg-strict-size-key-p pg-o01-stem-p pg-volatile-metric-p
           pg-metric-kind classify-finding-sev)
@@ -363,12 +364,161 @@
   (def- drop-unused-c ((ps (list str))) -> (list str)
     (if (any-ends-with? ps ".als") (drop-ends-with ps ".c") ps))
 
+  ;; Pinned files of the media CI sample, in catalog order.
+  (def- ci-media-workload-files () -> (list str)
+    (list "tests/media/gif_bmp_hardening_test.aln"
+          "tests/media/gif_bmp_hardening_mods/bmp_cases.aln"
+          "tests/media/gif_bmp_hardening_mods/bmp_cases_geom.aln"
+          "tests/media/gif_bmp_hardening_mods/bmp_cases_malformed.aln"
+          "tests/media/gif_bmp_hardening_mods/bmp_cases_valid.aln"
+          "tests/media/gif_bmp_hardening_mods/fuzz_cases.aln"
+          "tests/media/gif_bmp_hardening_mods/gif_cases.aln"
+          "tests/media/gif_bmp_hardening_mods/gif_cases_geom.aln"
+          "tests/media/gif_bmp_hardening_mods/gif_cases_malformed.aln"
+          "tests/media/gif_bmp_hardening_mods/gif_cases_scan.aln"
+          "tests/media/gif_bmp_hardening_mods/gif_cases_valid.aln"
+          "tests/media/gif_bmp_hardening_mods/helpers.aln"))
+
+  ;; Pinned files of the touch CI sample, in catalog order.
+  (def- ci-touch-workload-files () -> (list str)
+    (list "tests/touch/unit/test_touch_layout_v2.aln"
+          "tests/touch/unit/test_ambp_stream.aln"
+          "tests/touch/unit/test_desktop_host.aln"
+          "tests/touch/unit/desktop_host_mods/caps_goldens.aln"
+          "tests/touch/unit/desktop_host_mods/dynamic.aln"
+          "tests/touch/unit/desktop_host_mods/hardening.aln"
+          "tests/touch/unit/desktop_host_mods/live.aln"
+          "tests/touch/unit/desktop_host_mods/pins.aln"
+          "tests/touch/unit/desktop_host_mods/support.aln"))
+
+  ;; CI workload key of a ci.* metric: its id without the last part ("ci.test_lib_sample", "ci.hosted").
+  (def- ci-workload-key ((mid str)) -> str
+    (cond
+      ((starts-with? mid "ci.workflow.") "ci.workflow")
+      ((starts-with? mid "ci.hosted.") "ci.hosted")
+      ((ends-with? mid ".insns") (sub mid 0 (fx- (len mid) 6)))
+      ((ends-with? mid ".secs") (sub mid 0 (fx- (len mid) 5)))
+      (t mid)))
+
+  ;; Pinned workload files of CI metric mid, as in the catalog's ci-samples (nil for a sample without pins, the workflow
+  ;; rows and the hosted times). The geometric mean covers all of them. perf_guard_tradeoff_test checks the parity.
+  (def ci-workload-files ((mid str)) -> (list str)
+    (let ((key (ci-workload-key mid)))
+      (cond
+        ((equal key "ci.test_lib_sample") (list "tests/stdlib/codec/elf_checked_test.aln"))
+        ((equal key "ci.test_media_sample") (ci-media-workload-files))
+        ((equal key "ci.test_ml_cpu_sample") (list "tests/ml/cpu/m68_hstu_aliens_test.aln"))
+        ((equal key "ci.test_touch_sample") (ci-touch-workload-files))
+        ((equal key "ci.lean_verify_sample") (list "bench/verify/moe/MoeWorkspaceProofs.lean"))
+        ((equal key "ci.geomean")
+         (append (ci-workload-files "ci.test_lib_sample.insns")
+                 (append (ci-media-workload-files)
+                         (append (ci-workload-files "ci.test_ml_cpu_sample.insns")
+                                 (append (ci-touch-workload-files) (ci-workload-files "ci.lean_verify_sample.insns"))))))
+        (t nil))))
+
+  ;; workload_sha of a ci.* metric: the digest of its pinned files, or its workload key when it has none.
+  (def- (ci-workload-sha v) ((wmap (map str v)) (mid str) (fallback str)) -> str
+    (let* ((cand (ci-workload-files mid))
+           (found (filter-present-wfiles wmap cand nil)))
+      (cond
+        ((null cand) (ci-workload-key mid))
+        ((null found) fallback)
+        (t (let* ((sorted (sort-strs found))
+                  (payload (build-workload-payload wmap sorted (strbuf-new (fx* (length sorted) 96)))))
+             (hex-prefix-loop (sha256 payload) 0 6 (strbuf-new 12)))))))
+
+  ;; "path=pin" lines of files ps joined by LF in order, or "" when one of them has no pin.
+  (def- (ci-pin-lines v) ((wmap (map str v)) (ps (list str)) (sb !strbuf) (n i64)) -> str
+    (if (null ps)
+      (strbuf-to-str sb)
+      (let ((pin (j/jget-str wmap (car ps) "")))
+        (if (fx= (len pin) 0)
+          ""
+          (let (((sb1 !strbuf) (if (fx= n 0) sb (strbuf-push-byte! sb 10))))
+            (ci-pin-lines wmap (cdr ps)
+                          (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb1 (car ps)) 61) pin) (fx+ n 1)))))))
+
+  ;; The per-row workload_sha that a report with pins wmap carries for CI sample metric mid (the pin itself for one file,
+  ;; else the digest of its "path=pin" lines, as perf_guard/report.aln writes it), or "" when mid has no complete pin.
+  (def- (ci-row-pin v) ((wmap (map str v)) (mid str)) -> str
+    (let ((files (ci-workload-files mid)))
+      (cond
+        ((null files) "")
+        ((null (cdr files)) (j/jget-str wmap (car files) ""))
+        (t (let ((joined (ci-pin-lines wmap files (strbuf-new 1024) 0)))
+             (if (fx= (len joined) 0) "" (hex-prefix-loop (sha256 joined) 0 32 (strbuf-new 64))))))))
+
+  ;; Row loop of validate-v2-ci-workloads.
+  (def- (ci-rows-pin-loop v) ((rows (vec v)) (i i64) (n i64) (wmap (map str v)) (verified bool)) -> (? str)
+    (if (fx>= i n)
+      nil
+      (let ((ent (at rows i)))
+        (if (not (mapp ent))
+          (ci-rows-pin-loop rows (fx+ i 1) n wmap verified)
+          (let* ((id0 (get ent "id"))
+                 (id (if (stringp id0) id0 ""))
+                 (want (if (starts-with? id "ci.") (ci-row-pin wmap id) ""))
+                 (got (get ent "workload_sha")))
+            (cond
+              ((fx= (len want) 0) (ci-rows-pin-loop rows (fx+ i 1) n wmap verified))
+              ((and (not (null got)) (not (and (stringp got) (equal got want))))
+               (cat "CI workload_sha of " id " does not match the pinned workload in budgets.json"))
+              ((and verified (null got))
+               (cat "verified report lacks the pinned CI workload_sha of " id))
+              (t (ci-rows-pin-loop rows (fx+ i 1) n wmap verified))))))))
+
+  ;; An error naming the first row whose workload_sha differs from the report's top-level hash top, or nil.
+  (def- (top-wsha-clash v) ((rows (vec v)) (i i64) (n i64) (top str)) -> (? str)
+    (if (fx>= i n)
+      nil
+      (let* ((ent (at rows i))
+             (got (if (mapp ent) (get ent "workload_sha") nil)))
+        (if (or (null got) (and (stringp got) (equal got top)))
+          (top-wsha-clash rows (fx+ i 1) n top)
+          (cat "top-level workload_sha conflicts with the workload_sha of " (j/jget-str ent "id" ""))))))
+
+  ;; The ci.* names of ks.
+  (def- ci-ids-of ((ks (list str))) -> (list str)
+    (cond
+      ((null ks) nil)
+      ((starts-with? (car ks) "ci.") (cons (car ks) (ci-ids-of (cdr ks))))
+      (t (ci-ids-of (cdr ks)))))
+
+  ;; An error naming the first metric of ks whose claimed workload identity is not the canonical one, or nil.
+  (def- (ci-claim-loop v) ((claimed (map str v)) (canon (map str v)) (ks (list str))) -> (? str)
+    (cond
+      ((null ks) nil)
+      ((equal (trim-ws (j/jget-str claimed (car ks) "")) (j/jget-str canon (car ks) "")) (ci-claim-loop claimed canon (cdr ks)))
+      (t (cat "workload_shas of " (car ks) " does not match the pinned workload in budgets.json"))))
+
+  ;; Checks the workload identities of report doc before --record: a top-level workload_sha must equal every row's own,
+  ;; a claimed CI workload_shas entry must be the canonical one, and each CI sample row hash must match
+  ;; budgets-doc.workloads.
+  (def (validate-v2-ci-workloads v) ((doc v) (budgets-doc v)) -> (? str)
+    (if (not (and (mapp doc) (vecp (get doc "rows"))))
+      nil
+      (let* ((rows (j/jget-vec doc "rows" (vec)))
+             (top (if (has doc "workload_sha")
+                    (top-wsha-clash rows 0 (len rows) (trim-ws (j/jget-str doc "workload_sha" "")))
+                    nil))
+             (claimed (j/jget-map doc "workload_shas" (map)))
+             (ids (ci-ids-of (map-keys claimed)))
+             (claim (if (null ids) nil (ci-claim-loop claimed (compute-metric-workload-shas budgets-doc ids) ids))))
+        (cond
+          ((stringp top) top)
+          ((stringp claim) claim)
+          ((not (mapp budgets-doc)) nil)
+          (t (ci-rows-pin-loop rows 0 (len rows) (j/jget-map budgets-doc "workloads" (map))
+                               (j/jget-bool doc "workloads_verified" nil)))))))
+
   ;; Computes per-metric workload_sha for one canonical metric ID from budgets.json workloads map.
   (def- (metric-wsha-one v) ((wmap (map str v)) (mid str) (fallback str)) -> str
     (let ((b (classify-debt-bucket mid))
           (stem (metric-workload-stem mid)))
       (cond
         ((or (equal b "compiler_size") (equal stem "stage2_self")) "self")
+        ((starts-with? mid "ci.") (ci-workload-sha wmap mid fallback))
         (t
          (let* ((cand (stem-workload-files stem))
                 (found (drop-unused-c (filter-present-wfiles wmap cand nil))))
@@ -396,7 +546,9 @@
            (fb (compute-workload-sha budgets-doc)))
       (metric-wsha-map-loop wmap mids fb (map))))
 
-  ;; Frozen v1 5-Bucket Metric Classification (docs/TRADEOFF-FRAMEWORK.md)
+  ;; ===========================================================================
+  ;; Frozen v1 6-Bucket Metric Classification (docs/TRADEOFF-FRAMEWORK.md)
+  ;; ===========================================================================
 
   ;; True iff compile stem belongs to Rule 3 fast-dev -O0/-O1 compile red lines (23 IDs).
   (def- rule3-fast-dev-stem-p ((stem str)) -> bool
@@ -450,7 +602,17 @@
                 (not (equal k "size.app_media_full_x64.text")))))
       (t nil)))
 
-  ;; Classifies canonical metric ID mid into one of the 5 frozen Debt-Bank bucket names, or "" if excluded.
+  ;; True when mid is a priced ci_perf metric. Repeats pgt/ci-perf-metric-names, because this strict-typed module can
+  ;; import neither it nor the catalog (both need lib/str). perf_guard_tradeoff_test checks the three lists.
+  (def- ci-perf-id-p ((mid str)) -> bool
+    (cond
+      ((or (equal mid "ci.geomean.insns") (equal mid "ci.workflow.max_shard_cost") (equal mid "ci.workflow.lean_max_shard_cost")) t)
+      ((or (equal mid "ci.phase0_quick.insns") (equal mid "ci.test_lib_sample.insns") (equal mid "ci.test_media_sample.insns")) t)
+      ((or (equal mid "ci.test_ml_cpu_sample.insns") (equal mid "ci.test_touch_sample.insns") (equal mid "ci.lean_verify_sample.insns")) t)
+      (t (or (equal mid "ci.hosted.critical_path_secs") (equal mid "ci.hosted.lean_critical_path_secs")
+             (equal mid "ci.hosted.macos_arm64_secs") (equal mid "ci.hosted.total_runner_mins")))))
+
+  ;; Classifies canonical metric ID mid into one of the 6 frozen Debt-Bank bucket names, or "" if excluded.
   (def classify-debt-bucket ((mid str)) -> str
     (cond
       ((and (starts-with? mid "compile.") (ends-with? mid ".insns") (fx> (len mid) 14))
@@ -464,9 +626,11 @@
       ((and (starts-with? mid "mem.")
             (or (ends-with? mid ".alloc_bytes") (ends-with? mid ".peak_live_bytes")))
        "gc_alloc")
+      ((ci-perf-id-p mid)
+       "ci_perf")
       (t "")))
 
-  ;; Maps canonical bucket name to its index 0..4 (or -1 if unknown).
+  ;; Maps canonical bucket name to its index 0..5 (or -1 if unknown).
   (def- bucket-index ((b str)) -> i64
     (cond
       ((equal b "o2_compile_time") 0)
@@ -474,6 +638,7 @@
       ((equal b "o2_emitted_size") 2)
       ((equal b "peak_rss") 3)
       ((equal b "gc_alloc") 4)
+      ((equal b "ci_perf") 5)
       (t -1)))
 
   ;; Schema & field validation for perf_guard records and v2 reports (fail-closed)
@@ -565,11 +730,96 @@
        "invalid superseded_cohort (missing required field)")
       (t (validate-superseded-keys-loop sc (map-keys sc)))))
 
+  ;; True when metric k is a key of one of the sections secs.
+  (def- (in-any-section-p v) ((secs (list (map str v))) (k str)) -> bool
+    (and (pairp secs) (or (has (car secs) k) (in-any-section-p (cdr secs) k))))
+
+  ;; Fail-closed key check of a ci_metrics section cm against the other metric sections secs of its record.
+  (def- (ci-metrics-err v) ((cm (map str v)) (secs (list (map str v))) (ks (list str))) -> (? str)
+    (if (null ks)
+      nil
+      (let* ((k (car ks))
+             (val (get cm k)))
+        (cond
+          ((not (ci-perf-id-p k)) (cat "unknown metric in ci_metrics: " k))
+          ((not (and (fixnump val) (fx>= val 0))) (cat "invalid ci_metrics value (expected non-negative integer): " k))
+          ((in-any-section-p secs k) (cat "metric duplicated in ci_metrics and another section: " k))
+          (t (ci-metrics-err cm secs (cdr ks)))))))
+
+  ;; The metric sections of record rec that ci_metrics must not repeat.
+  (def- (metric-sections v) ((rec v)) -> (list (map str v))
+    (list (j/jget-map rec "sizes" (map)) (j/jget-map rec "compile_insns" (map)) (j/jget-map rec "compile_wall_us" (map))
+          (j/jget-map rec "runtime_insns" (map)) (j/jget-map rec "mem" (map)) (j/jget-map rec "alloc_bytes" (map))))
+
+  ;; Unpriced catalog ci.* rows: the job counts and the wall-time companion of each sample. With ci-perf-id-p this
+  ;; repeats pgt/ci-known-p, and perf_guard_tradeoff_test checks that both agree.
+  (def- ci-unpriced-id-p ((mid str)) -> bool
+    (cond
+      ((or (equal mid "ci.workflow.linux_jobs") (equal mid "ci.workflow.total_jobs")) t)
+      ((or (equal mid "ci.workflow.nightly.linux_jobs") (equal mid "ci.workflow.nightly.total_jobs")) t)
+      ((or (equal mid "ci.phase0_quick.secs") (equal mid "ci.test_lib_sample.secs") (equal mid "ci.test_media_sample.secs")) t)
+      (t (or (equal mid "ci.test_ml_cpu_sample.secs") (equal mid "ci.test_touch_sample.secs")
+             (equal mid "ci.lean_verify_sample.secs")))))
+
+  ;; True when mid is a known ci.* row: priced, unpriced or an invariant.
+  (def ci-known-id-p ((mid str)) -> bool
+    (or (starts-with? mid "ci.invariant.") (ci-perf-id-p mid) (ci-unpriced-id-p mid)))
+
+  ;; First ci.invariant.* entry among keys ks of metric section m that is not exactly 0, as an error, or nil.
+  (def- (ci-invariant-loop v) ((m (map str v)) (ks (list str))) -> (? str)
+    (cond
+      ((null ks) nil)
+      ((and (starts-with? (car ks) "ci.invariant.") (not (let ((x (get m (car ks)))) (and (fixnump x) (fx= x 0)))))
+       (cat "CI invariant violated (value must be 0): " (car ks)))
+      (t (ci-invariant-loop m (cdr ks)))))
+
+  ;; The same over every metric section of secs: an invariant is never priced, so a nonzero one must not be dropped.
+  (def- (ci-invariant-err v) ((secs (list (map str v)))) -> (? str)
+    (if (null secs)
+      nil
+      (let ((e (ci-invariant-loop (car secs) (map-keys (car secs)))))
+        (if (stringp e) e (ci-invariant-err (cdr secs))))))
+
+  ;; Error of CI report row ent named id, or nil: the name must be known, the value an exact JSON integer up to 2^53 - 1
+  ;; (at least 1, 0 for job counts, exactly 0 for invariants) and a sample count, when given, a positive integer.
+  (def- (ci-row-err v) ((ent v) (id str)) -> (? str)
+    (if (not (mapp ent))
+      nil
+      (let ((val (get ent "value"))
+            (lo (if (or (ends-with? id "_jobs") (starts-with? id "ci.invariant.")) 0 1)))
+        (cond
+          ((not (ci-known-id-p id)) (cat "unknown CI row in report: " id))
+          ((not (and (fixnump val) (fx>= val lo) (fx<= val 9007199254740991)))
+           (cat "invalid CI row value (expected an exact integer from " (str lo) " to 2^53 - 1): " id))
+          ((and (starts-with? id "ci.invariant.") (fx> val 0)) (cat "CI invariant violated (value must be 0): " id))
+          ((and (has ent "samples") (not (let ((n (get ent "samples"))) (and (fixnump n) (fx> n 0)))))
+           (cat "invalid CI row sample count (expected a positive integer): " id))
+          (t nil)))))
+
+  ;; First error among the ci.* rows of a report, a repeated name included, or nil. INFO-marked rows are checked too.
+  (def- (ci-rows-err v) ((rows (vec v)) (i i64) (n i64) (seen (map str bool))) -> (? str)
+    (if (fx>= i n)
+      nil
+      (let* ((ent (at rows i))
+             (id (if (mapp ent) (j/jget-str ent "id" "") "")))
+        (if (not (starts-with? id "ci."))
+          (ci-rows-err rows (fx+ i 1) n seen)
+          (let ((err (if (get seen id) (cat "duplicate CI row in report: " id) (ci-row-err ent id))))
+            (if (stringp err) err (ci-rows-err rows (fx+ i 1) n (put seen id t))))))))
+
   ;; Validates optional Debt-Bank cohort/workload/schema-2 fields on a perf_guard JSONL record.
   ;; Returns nil when valid, or an error string on any violation.
   (def (validate-pg-record-fields v) ((rec v)) -> (? str)
     (cond
       ((not (mapp rec)) "record must be a JSON object")
+      ((and (has rec "ci_metrics") (not (mapp (get rec "ci_metrics")))) "invalid ci_metrics (expected JSON object)")
+      ((stringp (ci-invariant-err (cons (j/jget-map rec "ci_metrics" (map)) (metric-sections rec))))
+       (ci-invariant-err (cons (j/jget-map rec "ci_metrics" (map)) (metric-sections rec))))
+      ((and (has rec "ci_metrics")
+            (let ((cm (j/jget-map rec "ci_metrics" (map))))
+              (stringp (ci-metrics-err cm (metric-sections rec) (map-keys cm)))))
+       (let ((cm (j/jget-map rec "ci_metrics" (map))))
+         (ci-metrics-err cm (metric-sections rec) (map-keys cm))))
       ((and (has rec "host_profile")
             (let ((hp (get rec "host_profile")))
               (or (not (stringp hp)) (fx= (len hp) 0) (not (equal hp (trim-ws hp))))))
@@ -692,9 +942,10 @@
            "v2 perf_guard report cannot declare non-measured values_kind")
           ((not (vecp (get doc "rows"))) "missing rows array")
           (t
-           (let ((rows (j/jget-vec doc "rows" (vec)))
-                 (s2-ok (j/jget-bool doc "stage2_rss_ratchet_ok" t)))
-             (validate-v2-rows-loop rows 0 (len rows) s2-ok)))))))
+           (let* ((rows (j/jget-vec doc "rows" (vec)))
+                  (s2-ok (j/jget-bool doc "stage2_rss_ratchet_ok" t))
+                  (ci-err (ci-rows-err rows 0 (len rows) (map))))
+             (if (stringp ci-err) ci-err (validate-v2-rows-loop rows 0 (len rows) s2-ok))))))))
 
   ;; Compares a decoded JSON vector of parent_shas against exact git parent strings element-by-element.
   (def- (vec-strs-eq-loop v) ((jv (vec v)) (sv (vec str)) (i i64) (n i64)) -> bool
@@ -876,6 +1127,7 @@
            (sz (j/jget-map rec "sizes" (map)))
            (mm (j/jget-map rec "mem" (map)))
            (ab (j/jget-map rec "alloc_bytes" (map)))
+           (cm (j/jget-map rec "ci_metrics" (map)))
            (s2-ok (j/jget-bool rec "stage2_rss_ratchet_ok" t))
            (r1 (extract-compile-items ci (map-keys ci) nil)))
       (if (stringp (car r1))
@@ -886,7 +1138,10 @@
             (let ((r3 (extract-alloc-items ab (map-keys ab) (map) (cdr r2))))
               (if (stringp (car r3))
                 (cons (car r3) nil)
-                (extract-mem-items mm (map-keys mm) s2-ok (car (cdr r3)) (cdr (cdr r3))))))))))
+                (let ((r4 (extract-size-items cm (map-keys cm) (cdr (cdr r3)))))
+                  (if (stringp (car r4))
+                    (cons (car r4) nil)
+                    (extract-mem-items mm (map-keys mm) s2-ok (car (cdr r3)) (cdr r4)))))))))))
 
   ;; Cohort keys, per-metric workload_sha, transitions, snapshots, and hysteresis
 
@@ -917,24 +1172,43 @@
 
   ;; Returns an empty initial CohortState for cohort key ck.
   (def- empty-cohort-state ((ck str)) -> CohortState
-    (vec (map) (vec nil nil nil nil nil) (map) (map) (map) nil 0 ck 0 (map)))
+    (vec (map) (vec nil nil nil nil nil nil) (map) (map) (map) nil 0 ck 0 (map)))
 
-  ;; Resolves per-metric workload_sha (explicit workload_shas[m], else "self" for compiler_size, else default-wsha).
+  ;; Resolves per-metric workload_sha: explicit workload_shas[m], else "self" for compiler_size, else the workload key
+  ;; for a ci.* metric (a top-level hash never names a CI workload), else default-wsha.
   (def- (resolve-metric-wsha v) ((rec (map str v)) (m str) (b str) (default-wsha str)) -> str
     (let* ((wsmap (j/jget-map rec "workload_shas" (map)))
            (ex (get wsmap m)))
       (cond
         ((stringp ex) (trim-ws ex))
         ((equal b "compiler_size") "self")
+        ((starts-with? m "ci.") (ci-workload-key m))
         (t default-wsha))))
 
-  ;; Updates one element of a 5-bool pay_down vector functionally.
+  ;; The rows of recs that hold CI metric mid, each narrowed to it, with that metric's own workload identity as
+  ;; workload_sha: --check splits CI cohorts on it, because the top-level hash names no CI workload.
+  (def (ci-metric-rows v) ((recs (list (map str v))) (mid str) (acc (list (map str v)))) -> (list (map str v))
+    (if (null recs)
+      (reverse acc)
+      (let* ((r (car recs))
+             (val (get (j/jget-map r "ci_metrics" (map)) mid)))
+        (ci-metric-rows
+         (cdr recs) mid
+         (if (null val)
+           acc
+           (cons (->> r (tput "ci_metrics" (put (map) mid val)) (tput "workload_sha" (resolve-metric-wsha r mid "ci_perf" ""))
+                      (tput "sizes" (map)) (tput "compile_insns" (map)) (tput "compile_wall_us" (map))
+                      (tput "runtime_insns" (map)) (tput "mem" (map)) (tput "alloc_bytes" (map)))
+                 acc))))))
+
+  ;; Updates one element of a 6-bool pay_down vector functionally.
   (def- set-pd-idx ((pv (vec bool)) (idx i64) (val bool)) -> (vec bool)
     (vec (if (fx= idx 0) val (at pv 0))
          (if (fx= idx 1) val (at pv 1))
          (if (fx= idx 2) val (at pv 2))
          (if (fx= idx 3) val (at pv 3))
-         (if (fx= idx 4) val (at pv 4))))
+         (if (fx= idx 4) val (at pv 4))
+         (if (fx= idx 5) val (at pv 5))))
 
   ;; Advances hysteretic pay_down_mode given prior state pd0 and current bucket max log_drift.
   (def- next-pay-down ((pd0 bool) (has-any bool) (max-ld f64) (log-enter f64) (log-exit f64)) -> bool
@@ -964,7 +1238,7 @@
               (scan-bucket-loop mstate (cdr keys) bname t m eb cur ld)
               (scan-bucket-loop mstate (cdr keys) bname has-any wm wb wc mld)))))))
 
-  ;; Recomputes 5-bucket pay_down vector from current retained mstate (preserving partial-row hysteresis).
+  ;; Recomputes 6-bucket pay_down vector from current retained mstate (preserving partial-row hysteresis).
   (def- step-all-pay-down ((mstate (map str MetricState)) (pd0 (vec bool))
                            (log-enter f64) (log-exit f64)) -> (vec bool)
     (let* ((ks (map-keys mstate))
@@ -972,12 +1246,14 @@
            (w1 (scan-bucket-loop mstate ks "compiler_size" nil "" 0.0 0.0 0.0))
            (w2 (scan-bucket-loop mstate ks "o2_emitted_size" nil "" 0.0 0.0 0.0))
            (w3 (scan-bucket-loop mstate ks "peak_rss" nil "" 0.0 0.0 0.0))
-           (w4 (scan-bucket-loop mstate ks "gc_alloc" nil "" 0.0 0.0 0.0)))
+           (w4 (scan-bucket-loop mstate ks "gc_alloc" nil "" 0.0 0.0 0.0))
+           (w5 (scan-bucket-loop mstate ks "ci_perf" nil "" 0.0 0.0 0.0)))
       (vec (next-pay-down (at pd0 0) (at w0 0) (at w0 4) log-enter log-exit)
            (next-pay-down (at pd0 1) (at w1 0) (at w1 4) log-enter log-exit)
            (next-pay-down (at pd0 2) (at w2 0) (at w2 4) log-enter log-exit)
            (next-pay-down (at pd0 3) (at w3 0) (at w3 4) log-enter log-exit)
-           (next-pay-down (at pd0 4) (at w4 0) (at w4 4) log-enter log-exit))))
+           (next-pay-down (at pd0 4) (at w4 0) (at w4 4) log-enter log-exit)
+           (next-pay-down (at pd0 5) (at w5 0) (at w5 4) log-enter log-exit))))
 
   ;; Returns |x| for finite f64 x.
   (def- f64-abs ((x f64)) -> f64
@@ -1146,9 +1422,16 @@
                (validate-transitions-keys-loop tr (cdr ks) item-set)
                (cat "unknown transition op '" op "' on metric " m))))))))
 
-  ;; Validates that reconciled.pay_down_mode covers all 5 canonical buckets and never clears active pay_down_mode.
-  (def- (validate-merge-pd-complete v) ((pm (map str v)) (req-pd (vec bool))) -> (pair (? str) (vec bool))
-    (let* ((bks (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc"))
+  ;; True when any id in ks is in the ci_perf bucket.
+  (def- any-ci-perf-id-p ((ks (list str))) -> bool
+    (and (pairp ks) (or (ci-perf-id-p (car ks)) (any-ci-perf-id-p (cdr ks)))))
+
+  ;; Validates that reconciled.pay_down_mode covers all 6 canonical buckets and never clears active pay_down_mode.
+  ;; A merge row written before the ci_perf bucket has 5 flags: ci_perf may be omitted only when ci-active is nil.
+  (def- (validate-merge-pd-complete v) ((pm (map str v)) (req-pd (vec bool)) (ci-active bool)) -> (pair (? str) (vec bool))
+    (let* ((bks (if (or ci-active (has pm "ci_perf"))
+                  (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc" "ci_perf")
+                  (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc")))
            (chk-extra (validate-merge-pd-extra-loop pm (map-keys pm))))
       (if (stringp chk-extra)
         (cons chk-extra req-pd)
@@ -1450,9 +1733,13 @@
                                      (or (at pd1 1) (at pd2 1))
                                      (or (at pd1 2) (at pd2 2))
                                      (or (at pd1 3) (at pd2 3))
-                                     (or (at pd1 4) (at pd2 4))))
+                                     (or (at pd1 4) (at pd2 4))
+                                     (or (at pd1 5) (at pd2 5))))
                         (pdm (j/jget-map snap "pay_down_mode" (map)))
-                        (r-pd (validate-merge-pd-complete pdm req-pd)))
+                        (ci-active (or (at req-pd 5) (any-ci-perf-id-p (map-keys item-set))
+                                       (any-ci-perf-id-p (map-keys (at p1 0))) (any-ci-perf-id-p (map-keys (at p2 0)))
+                                       (any-ci-perf-id-p (map-keys (j/jget-map snap "eff_best" (map))))))
+                        (r-pd (validate-merge-pd-complete pdm req-pd ci-active)))
                    (if (stringp (car r-pd))
                      (vec (car r-pd) p1 (map))
                      (let* ((ebm (j/jget-map snap "eff_best" (map)))
@@ -1658,7 +1945,17 @@
           (step-live-items-loop (cdr items) rec default-wsha transitions pre-rb norm-migs allow-rl (cdr r))
           r))))
 
-  ;; Verifies that a cohort_bridge record covered 100% of tracked metrics from old-mstate.
+  ;; Carries the state of every tracked ci.hosted.* metric that a cohort_bridge did not measure. Hosted times come from
+  ;; CI runners, not from the cohort's host, so their debt stays as it is until a later row measures them again.
+  (def- carry-hosted-loop ((old-ks (list str)) (old-mstate (map str MetricState)) (new-mstate (map str MetricState)))
+    -> (map str MetricState)
+    (cond
+      ((null old-ks) new-mstate)
+      ((and (starts-with? (car old-ks) "ci.hosted.") (null (get new-mstate (car old-ks))))
+       (carry-hosted-loop (cdr old-ks) old-mstate (put new-mstate (car old-ks) (get old-mstate (car old-ks)))))
+      (t (carry-hosted-loop (cdr old-ks) old-mstate new-mstate))))
+
+  ;; Verifies that a cohort_bridge record, with carried hosted state, covers 100% of tracked metrics from old-mstate.
   (def- check-bridge-complete-loop ((old-ks (list str)) (new-mstate (map str MetricState))) -> (? str)
     (cond
       ((null old-ks) nil)
@@ -1769,7 +2066,7 @@
                (t (reconcile-merge-snapshot rec default-wsha p1 p2 item-set ck)))))
           (t (vec "invalid parent_shas count (octopus merge >2 parents forbidden)" (empty-cohort-state ck) (map)))))))
 
-  ;; Evaluates #(any-pay-down any-cap-breached max-drift-pct) across all 5 buckets of CohortState st.
+  ;; Evaluates #(any-pay-down any-cap-breached max-drift-pct) across all 6 buckets of CohortState st.
   (def- eval-cohort-summary ((st CohortState) (log-cap f64)) -> (tuple bool bool f64)
     (let* ((ms (at st 0))
            (pdv (at st 1))
@@ -1779,16 +2076,19 @@
            (w2 (scan-bucket-loop ms mks "o2_emitted_size" nil "" 0.0 0.0 0.0))
            (w3 (scan-bucket-loop ms mks "peak_rss" nil "" 0.0 0.0 0.0))
            (w4 (scan-bucket-loop ms mks "gc_alloc" nil "" 0.0 0.0 0.0))
-           (any-pd (or (at pdv 0) (at pdv 1) (at pdv 2) (at pdv 3) (at pdv 4)))
+           (w5 (scan-bucket-loop ms mks "ci_perf" nil "" 0.0 0.0 0.0))
+           (any-pd (or (at pdv 0) (at pdv 1) (at pdv 2) (at pdv 3) (at pdv 4) (at pdv 5)))
            (any-br (or (and (at w0 0) (f64-ge (at w0 4) log-cap))
                        (and (at w1 0) (f64-ge (at w1 4) log-cap))
                        (and (at w2 0) (f64-ge (at w2 4) log-cap))
                        (and (at w3 0) (f64-ge (at w3 4) log-cap))
-                       (and (at w4 0) (f64-ge (at w4 4) log-cap))))
+                       (and (at w4 0) (f64-ge (at w4 4) log-cap))
+                       (and (at w5 0) (f64-ge (at w5 4) log-cap))))
            (max-dp (f64-max (log-drift->pct (at w0 4))
                      (f64-max (log-drift->pct (at w1 4))
                        (f64-max (log-drift->pct (at w2 4))
-                         (f64-max (log-drift->pct (at w3 4)) (log-drift->pct (at w4 4))))))))
+                         (f64-max (log-drift->pct (at w3 4))
+                           (f64-max (log-drift->pct (at w4 4)) (log-drift->pct (at w5 4)))))))))
       (vec any-pd any-br max-dp)))
 
   ;; Verifies that rec's superseded_cohort matches the outgoing active cohort state (or is absent on empty ledger).
@@ -1884,7 +2184,7 @@
                            (let ((rb (step-bridge-items-loop items rec default-wsha (at old-st 0) allow-rl (map) rl-err)))
                              (if (stringp (at rb 0))
                                (funcall fail (at rb 0))
-                               (let* ((nm (at rb 1))
+                               (let* ((nm (carry-hosted-loop (map-keys (at old-st 0)) (at old-st 0) (at rb 1)))
                                       (cerr (check-bridge-complete-loop (map-keys (at old-st 0)) nm)))
                                  (if (stringp cerr)
                                    (funcall fail cerr)
@@ -2026,7 +2326,7 @@
                    (pd2 (at p2 1))
                    (pd (vec (or (at pd1 0) (at pd2 0)) (or (at pd1 1) (at pd2 1))
                             (or (at pd1 2) (at pd2 2)) (or (at pd1 3) (at pd2 3))
-                            (or (at pd1 4) (at pd2 4))))
+                            (or (at pd1 4) (at pd2 4)) (or (at pd1 5) (at pd2 5))))
                    (abs1 (merge-absorbed-sids (at p1 9) (at p2 9) (at p1 8) (at p2 8) nsid)))
               (cons nil (vec (cdr rms) pd (at md 3) (at md 4) (at md 5) (at md 6) (at md 7) (at p1 7) nsid abs1))))))))
 
@@ -2224,7 +2524,8 @@
                    (tput "compiler_size" eb)
                    (tput "o2_emitted_size" eb)
                    (tput "peak_rss" eb)
-                   (tput "gc_alloc" eb))))
+                   (tput "gc_alloc" eb)
+                   (tput "ci_perf" eb))))
       (->> (map)
         (tput "schema" 1)
         (tput "debt_source" "fallback")
@@ -2263,7 +2564,7 @@
                 (tput "pay_down_mode" (j/json-bool (at sm 0)))
                 (tput "cap_breached" (j/json-bool (at sm 1))))))))))
 
-  ;; Computes the shared 5-bucket hysteretic Debt-Bank (schema: 1) object over perf_guard.jsonl
+  ;; Computes the shared 6-bucket hysteretic Debt-Bank (schema: 1) object over perf_guard.jsonl
   ;; records in O(N) time. When allow-rl-report is true (--report-only), historical zero_locked
   ;; red-line violations are surfaced inside .debt_bank rather than returning (err . msg);
   ;; all strict integrity/tampering errors still fail closed with (err . msg).
@@ -2293,19 +2594,22 @@
                    (e2 (eval-final-bucket mstate mks "o2_emitted_size" (at pdv 2) log-cap))
                    (e3 (eval-final-bucket mstate mks "peak_rss" (at pdv 3) log-cap))
                    (e4 (eval-final-bucket mstate mks "gc_alloc" (at pdv 4) log-cap))
+                   (e5 (eval-final-bucket mstate mks "ci_perf" (at pdv 5) log-cap))
                    (has-rl (stringp rl-err))
-                   (any-pd (or has-rl (at e0 4) (at e1 4) (at e2 4) (at e3 4) (at e4 4)))
-                   (any-br (or has-rl (at e0 5) (at e1 5) (at e2 5) (at e3 5) (at e4 5)))
+                   (any-pd (or has-rl (at e0 4) (at e1 4) (at e2 4) (at e3 4) (at e4 4) (at e5 4)))
+                   (any-br (or has-rl (at e0 5) (at e1 5) (at e2 5) (at e3 5) (at e4 5) (at e5 5)))
                    (max-dp (f64-max (log-drift->pct (at e0 3))
                              (f64-max (log-drift->pct (at e1 3))
                                (f64-max (log-drift->pct (at e2 3))
-                                 (f64-max (log-drift->pct (at e3 3)) (log-drift->pct (at e4 3)))))))
+                                 (f64-max (log-drift->pct (at e3 3))
+                                   (f64-max (log-drift->pct (at e4 3)) (log-drift->pct (at e5 3))))))))
                    (bmap (->> (map)
                            (tput "o2_compile_time" (encode-bucket-map e0 log-cap))
                            (tput "compiler_size" (encode-bucket-map e1 log-cap))
                            (tput "o2_emitted_size" (encode-bucket-map e2 log-cap))
                            (tput "peak_rss" (encode-bucket-map e3 log-cap))
-                           (tput "gc_alloc" (encode-bucket-map e4 log-cap))))
+                           (tput "gc_alloc" (encode-bucket-map e4 log-cap))
+                           (tput "ci_perf" (encode-bucket-map e5 log-cap))))
                    (mmap (encode-metrics-loop mstate mks (map)))
                    (base0 (->> (map)
                             (tput "schema" 1)
@@ -2329,7 +2633,7 @@
                             base)))
               (cons 'ok (jnode final))))))))
 
-  ;; Computes the shared 5-bucket hysteretic Debt-Bank (schema: 1) object strictly fail-closed
+  ;; Computes the shared 6-bucket hysteretic Debt-Bank (schema: 1) object strictly fail-closed
   ;; (including zero_locked red-line breaches).
   (def (compute-debt-bank v) ((recs (list (map str v)))) -> (pair sym v)
     (compute-debt-bank-ex recs nil))
@@ -2438,7 +2742,8 @@
                                (tput "compiler_size" (j/json-bool (at pd 1)))
                                (tput "o2_emitted_size" (j/json-bool (at pd 2)))
                                (tput "peak_rss" (j/json-bool (at pd 3)))
-                               (tput "gc_alloc" (j/json-bool (at pd 4)))))
+                               (tput "gc_alloc" (j/json-bool (at pd 4)))
+                               (tput "ci_perf" (j/json-bool (at pd 5)))))
                         (rbv (str-list->jvec-loop (sort-strs (map-keys (at st 2))) (vec)))
                         (snap (->> (map)
                                 (tput "eff_best" (at enc 0))
@@ -2594,7 +2899,8 @@
             (format-one-bucket "compiler_size" bm)
             (format-one-bucket "o2_emitted_size" bm)
             (format-one-bucket "peak_rss" bm)
-            (format-one-bucket "gc_alloc" bm))))
+            (format-one-bucket "gc_alloc" bm)
+            (format-one-bucket "ci_perf" bm))))
 
   ;; Perf-Guard deterministic vs volatile regression classification helpers
 

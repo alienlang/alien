@@ -1524,7 +1524,12 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - A run is usable only when it is a first attempt on main and every job of
     the workflow file succeeded, with `docs-fast` skipped. Fewer than five
     give no value.
-  - Hosted times only warn, also in strict modes and in `--score-tradeoff`.
+  - Hosted times only warn in report readers. `--score-tradeoff` prices them as
+    `ci_perf` once `budgets.json` holds budgets for them, and it holds none
+    today. A budgeted row may be absent from both reports (fewer than five
+    usable runs). Present in only one report, it is an error. A null, zero,
+    negative, non-integer or too large value, a non-positive sample count and
+    an unknown `ci.*` name are errors too, budgeted or not.
     A ledger line that the guard cannot read gives a warning with its number,
     and then no hosted metric has a value. `--ingest` refuses such a ledger.
     `--strict-hosted` makes slow or unbudgeted hosted values exit 1. An empty
