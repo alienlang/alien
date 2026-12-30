@@ -1,0 +1,1044 @@
+;;; tests/os/svc/test_os_bg_job_engine.aln -- Test suite for lib/os/svc_mods/bg_job_engine.aln.
+;;;
+;;; Directed suites cover enqueue, capacity limits, dispatch, runtime timeout,
+;;; charging, backoff via os-ba-backoff-ms, retry cap, teardown confirmation,
+;;; bad, regressed and MAX-TS-MS+1 clock poison (user jobs and daemons), quota
+;;; exhaustion and monotonic id non-rewind. Suite 10 walks 6,000 deterministic
+;;; random steps and compares the engine after every step with a second model
+;;; written from the rules only: it uses literal numbers, keeps the full
+;;; history of runs and works out status, limits and quota from it. The
+;;; digests of the walk are pinned below. Every check prints [PASS] or [FAIL].
+;;; main prints ALL_TESTS_PASSED and returns 0 only when every check passes;
+;;; otherwise main prints the failed-check count, returns 1 from main, and
+;;; never prints ALL_TESTS_PASSED, so a security or invariant mutant (open
+;;; gate, free quota, skipped backoff, daemon-spared poison, rewound ids)
+;;; fails the suite. The shell exit status alone is not the verdict.
+;;;
+;;; Run from the repository root:
+;;;   build/alien --file tests/os/svc/test_os_bg_job_engine.aln --lib-dir lib --caps io --run main
+
+(import os.bg_job_engine :as b)
+(import os.boot_access :as ba)
+(import str :as s)
+
+;; Number of random steps in the walk.
+(def- STEPS () -> i64 6000)
+
+;; Seed of the walk.
+(def- SEED () -> i64 20261230)
+
+;; ---------------------------------------------------------------------------
+;; Reference model
+;; ---------------------------------------------------------------------------
+
+;; A job in the model. It may run delay ms after base. kills counts timeouts in a row, and run is 0 when it is not
+;; running. Status and limit are not stored. While td is true the job awaits teardown: tdst is the status on
+;; confirmation, tdrm drops it then, tdout, tdkills and tddelay are the pending outcome, retries and wait.
+(struct RJob
+  (id i64) (owner str) (sys bool) (per bool) (ivl i64)
+  (base i64) (delay i64) (kills i64) (run i64) (start i64) (out i64)
+  (td bool) (tdst i64) (tdrm bool) (tdout i64) (tdkills i64) (tddelay i64))
+
+;; One ended run of a user owner.
+(struct RRun
+  (owner str) (end i64) (ms i64))
+
+;; The model: clock, epoch, next id, clock latch, adapter gate codes for user and system jobs,
+;; jobs newest first, every run ever ended, newest first.
+(struct Ref
+  (now i64) (ep i64) (nid i64) (ok i64) (ud i64) (sd i64)
+  (jobs (list RJob)) (log (list RRun)))
+
+;; What one operation should do: next model, code and value.
+(struct RRes
+  (r Ref) (code i64) (val i64))
+
+;; Model at boot: no clock reported.
+(def- ref-init () -> Ref
+  (make-Ref 0 1 1 0 0 0 nil nil))
+
+;; 1 for true and 0 for false.
+(def- b2i ((x bool)) -> i64
+  (if x 1 0))
+
+;; Run time of owner in the hour before at.
+(def- ref-used ((owner str) (at-ms i64) (xs (list RRun))) -> i64
+  (if (null xs)
+    0
+    (fx+ (if (and (equal owner (rrun-owner (car xs))) (fx< (fx- at-ms (rrun-end (car xs))) 3600000)) (rrun-ms (car xs)) 0)
+         (ref-used owner at-ms (cdr xs)))))
+
+;; Pending run time of owner in r, from every teardown job start to now, capped as a charge will be.
+(def- ref-pending ((r Ref) (owner str) (xs (list RJob))) -> i64
+  (if (null xs)
+    0
+    (fx+ (if (and (rjob-td (car xs)) (equal owner (rjob-owner (car xs))) (not (rjob-sys (car xs))))
+              (let ((el (fx- (ref-now r) (rjob-start (car xs)))))
+                (cond ((fx< el 1) 1) ((fx> el 30000) 30000) (t el)))
+              0)
+         (ref-pending r owner (cdr xs)))))
+
+;; How long running job j may run: 10 s, or what its owner had left when it started.
+(def- ref-limit ((r Ref) (j RJob)) -> i64
+  (let ((left (fx- 30000 (ref-used (rjob-owner j) (rjob-start j) (ref-log r)))))
+    (if (and (not (rjob-sys j)) (fx< left 10000)) left 10000)))
+
+;; Job j stopped, to run again delay ms from now, or a dead letter when the next run could not be seen. A horizon
+;; dead letter keeps kills unchanged, exactly as end-run preserves retries; the dead verdict comes from the next
+;; stamp in ref-jobs-text and ref-gate, so cancel and canon agree with the engine near MAX-TS-MS.
+(def- ref-stop ((r Ref) (j RJob) (delay i64) (kills i64) (out i64)) -> RJob
+  (make-RJob (rjob-id j) (rjob-owner j) (rjob-sys j) (rjob-per j) (rjob-ivl j)
+             (ref-now r) delay kills 0 0 out nil 0 nil out kills delay))
+
+;; True when j is a dead letter for the clock horizon: its next stamp leaves no room for a full run before MAX-TS-MS.
+;; No queued job can satisfy this, because scheduling refuses a first stamp with next + 10000 at or past the bound.
+(def- ref-horizon-dead? ((j RJob)) -> bool
+  (fx>= (fx+ (fx+ (rjob-base j) (rjob-delay j)) 10000) 1125899906842623))
+
+;; Job j ended, awaiting teardown. Run and start stay, so the pending charge keeps counting until confirmation.
+(def- ref-teardown ((r Ref) (j RJob) (delay i64) (kills i64) (out i64) (rm bool) (st i64)) -> RJob
+  (make-RJob (rjob-id j) (rjob-owner j) (rjob-sys j) (rjob-per j) (rjob-ivl j)
+             (ref-now r) delay kills (rjob-run j) (rjob-start j) out t st rm out kills delay))
+
+;; Apply fin to every job that satisfies pick, oldest first, and log its run. fin returns nil to remove the job, or
+;; a teardown job, whose run is logged only at confirmation.
+(def- ref-sweep ((r Ref) (xs (list RJob)) (pick (fn (RJob) bool)) (fin (fn (RJob) (? RJob)))) -> Ref
+  (if (null xs)
+    (ref-with-jobs r nil)
+    (let ((r1 (ref-sweep r (cdr xs) pick fin)) (j (car xs)))
+      (if (not (pick j))
+        (ref-with-jobs r1 (cons j (ref-jobs r1)))
+        (let* ((k (fin j)) (el (fx- (ref-now r) (rjob-start j)))
+               (ms (cond ((fx< el 1) 1) ((fx> el 30000) 30000) (t el)))
+               (log-it (and (not (rjob-sys j)) (fx> (rjob-run j) 0) (or (null k) (not (rjob-td k)))))
+               (r2 (if log-it (ref-with-log r1 (cons (make-RRun (rjob-owner j) (ref-now r) ms) (ref-log r1))) r1)))
+          (if (null k) r2 (ref-with-jobs r2 (cons k (ref-jobs r2)))))))))
+
+;; Delay after timeout number n: os.boot_access os-ba-backoff-ms with base 60000 and cap 480000.
+(def- ref-backoff ((n i64)) -> i64
+  (ba/os-ba-backoff-ms (fx- n 1) 60000 480000))
+
+;; Move the model's clock forward and kill what ran too long. A run whose limit is below 10000 is always a quota
+;; kill, even when this tick observes it after 10000: the quota deadline came first. Only a full-limit run is a
+;; timeout. Callers check the clock first, so this never clamps.
+(def- ref-adv ((r0 Ref) (now i64)) -> Ref
+  (ref-sweep (ref-with-now r0 now) (ref-jobs r0)
+    (lambda ((j RJob)) -> bool (and (fx> (rjob-run j) 0) (not (rjob-td j)) (fx> (fx- now (rjob-start j)) (ref-limit (ref-with-now r0 now) j))))
+    (lambda ((j RJob)) -> (? RJob)
+      (if (fx< (ref-limit (ref-with-now r0 now) j) 10000)
+        (ref-teardown (ref-with-now r0 now) j 60000 (rjob-kills j) 3 nil 0)
+        (ref-teardown (ref-with-now r0 now) j (ref-backoff (fx+ (rjob-kills j) 1)) (fx+ (rjob-kills j) 1) 2 nil (if (fx> (fx+ (rjob-kills j) 1) 3) 2 0))))))
+
+;; Start an epoch and cancel every running job.
+(def- ref-fence-all ((r Ref)) -> Ref
+  (ref-sweep (ref-with-ep r (fx+ (ref-ep r) 1)) (ref-jobs r)
+             (lambda ((j RJob)) -> bool (and (fx> (rjob-run j) 0) (not (rjob-td j))))
+             (lambda ((j RJob)) -> (? RJob) (ref-teardown r j 60000 (rjob-kills j) 4 nil 0))))
+
+;; Count the jobs in xs that satisfy f.
+(def- ref-count ((f (fn (RJob) bool)) (xs (list RJob))) -> i64
+  (if (null xs) 0 (fx+ (b2i (f (car xs))) (ref-count f (cdr xs)))))
+
+;; Adapter gate code for j: the stored code for its class.
+(def- ref-env ((r Ref) (j RJob)) -> i64
+  (if (rjob-sys j) (ref-sd r) (ref-ud r)))
+
+;; True when j may start now. Busy counts running and teardown jobs; user jobs get one busy slot, system jobs two.
+;; A kill stamp at or past MAX-TS-MS also blocks the start.
+(def- ref-may-start ((r Ref) (j RJob)) -> bool
+  (let ((live (lambda ((x RJob)) -> bool (fx> (rjob-run x) 0))) (now (ref-now r)))
+    (and (fx= (ref-ok r) 1) (fx= (rjob-run j) 0) (not (rjob-td j)) (fx< (rjob-kills j) 4) (not (ref-horizon-dead? j)) (fx<= (fx+ (rjob-base j) (rjob-delay j)) now)
+         (fx= (ref-env r j) 0)
+         (fx< (ref-count live (ref-jobs r)) 2)
+         (fx< (ref-count (lambda ((x RJob)) -> bool (and (live x) (not (rjob-sys x)))) (ref-jobs r)) (if (rjob-sys j) 2 1))
+         (fx= 0 (ref-count (lambda ((x RJob)) -> bool (and (live x) (equal (rjob-owner x) (rjob-owner j)))) (ref-jobs r)))
+         (fx< (fx+ now (ref-limit r j)) 1125899906842623)
+         (or (rjob-sys j) (fx< (fx+ (ref-used (rjob-owner j) now (ref-log r)) (ref-pending r (rjob-owner j) (ref-jobs r))) 30000)))))
+
+;; Gate code for j, or 0 when it may start. A poisoned or unreported clock is 12 before any job check, matching
+;; the engine. Overflow is 11 when this job's kill stamp would pass the bound. This spells out the same priority
+;; as the engine, so the walk checks the gate answer directly, not only whether the job started.
+(def- ref-gate ((r Ref) (j RJob)) -> i64
+  (let ((live (lambda ((x RJob)) -> bool (fx> (rjob-run x) 0))) (now (ref-now r)))
+    (cond
+      ((fx= (ref-ok r) 0) 12)
+      ((rjob-td j) 36)
+      ((fx> (rjob-run j) 0) 29)
+      ((or (fx> (rjob-kills j) 3) (ref-horizon-dead? j)) 28)
+      ((not (fx= (ref-env r j) 0)) (ref-env r j))
+      ((fx> (fx+ (rjob-base j) (rjob-delay j)) now) 30)
+      ((fx> (ref-count (lambda ((x RJob)) -> bool (and (live x) (equal (rjob-owner x) (rjob-owner j)))) (ref-jobs r)) 0) 31)
+      ((fx>= (ref-count (lambda ((x RJob)) -> bool (and (live x) (not (rjob-sys x)))) (ref-jobs r)) (if (rjob-sys j) 2 1)) 32)
+      ((fx>= (ref-count live (ref-jobs r)) 2) 32)
+      ((and (not (rjob-sys j)) (fx>= (fx+ (ref-used (rjob-owner j) now (ref-log r)) (ref-pending r (rjob-owner j) (ref-jobs r))) 30000)) 33)
+      ((fx>= (fx+ now (ref-limit r j)) 1125899906842623) 11)
+      (t 0))))
+
+;; Job of xs that starts next: the one that was due first, then the oldest. xs is newest first.
+(def- ref-first ((r Ref) (xs (list RJob)) (best (? RJob))) -> (? RJob)
+  (if (null xs)
+    best
+    (let ((j (car xs)))
+      (ref-first r (cdr xs)
+                 (if (and (ref-may-start r j)
+                          (or (null best) (fx<= (fx+ (rjob-base j) (rjob-delay j)) (fx+ (rjob-base best) (rjob-delay best)))))
+                   j best)))))
+
+;; Replace the job with j's id.
+(def- ref-put ((j RJob) (xs (list RJob))) -> (list RJob)
+  (if (null xs) nil (cons (if (fx= (rjob-id j) (rjob-id (car xs))) j (car xs)) (ref-put j (cdr xs)))))
+
+;; True when some job in xs is blocked only by the upper bound.
+(def- ref-any-overflow ((r Ref) (xs (list RJob))) -> bool
+  (cond
+    ((null xs) nil)
+    ((fx= (ref-gate r (car xs)) 11) t)
+    (t (ref-any-overflow r (cdr xs)))))
+
+;; Start jobs until none may start. n counts them. A bound-blocked job makes the tick report 11.
+(def- ref-start ((r Ref) (n i64)) -> RRes
+  (let ((j (ref-first r (ref-jobs r) nil)))
+    (if (null j)
+      (if (ref-any-overflow r (ref-jobs r)) (make-RRes r 11 n) (make-RRes r 0 n))
+      (ref-start (ref-with-nid
+                   (ref-with-jobs r (ref-put (rjob-with-start (rjob-with-run j (ref-nid r)) (ref-now r)) (ref-jobs r)))
+                   (fx+ (ref-nid r) 1))
+                 (fx+ n 1)))))
+
+;; Expected result of scheduling a job for a well-formed owner id.
+(def- ref-schedule ((r Ref) (owner str) (sys bool) (per bool) (ivl i64)) -> RRes
+  (cond
+    ((or (fx< ivl 60000) (fx> ivl 2592000000)) (make-RRes r 2 0))
+    ((fx>= (fx+ (fx+ (ref-now r) ivl) 10000) 1125899906842623) (make-RRes r 11 0))
+    ((fx> (ref-count (lambda ((x RJob)) -> bool (equal owner (rjob-owner x))) (ref-jobs r)) 3) (make-RRes r 3 0))
+    ((and (not sys) (fx> (ref-count (lambda ((x RJob)) -> bool (not (rjob-sys x))) (ref-jobs r)) 19)) (make-RRes r 4 0))
+    ((fx> (len (ref-jobs r)) 23) (make-RRes r 4 0))
+    (t (make-RRes (ref-with-nid
+                    (ref-with-jobs r (cons (make-RJob (ref-nid r) owner sys per ivl (ref-now r) ivl 0 0 0 0 nil 0 nil 0 0 0) (ref-jobs r)))
+                    (fx+ (ref-nid r) 1))
+                  0 (ref-nid r)))))
+
+;; Job id of owner in xs, or nil.
+(def- ref-find ((owner str) (id i64) (xs (list RJob))) -> (? RJob)
+  (cond
+    ((null xs) nil)
+    ((and (fx= id (rjob-id (car xs))) (equal owner (rjob-owner (car xs)))) (car xs))
+    (t (ref-find owner id (cdr xs)))))
+
+;; Expected result of completing run run of job id. A running job moves to teardown; a stale one is refused.
+(def- ref-complete ((r Ref) (owner str) (id i64) (run i64)) -> RRes
+  (let ((j (ref-find owner id (ref-jobs r))))
+    (cond
+      ((null j) (make-RRes r 5 0))
+      ((or (fx= (rjob-run j) 0) (rjob-td j) (not (fx= run (rjob-run j)))) (make-RRes r 6 0))
+      (t (make-RRes (ref-sweep r (ref-jobs r) (lambda ((x RJob)) -> bool (fx= id (rjob-id x)))
+                               (lambda ((x RJob)) -> (? RJob)
+                                 (if (rjob-per x) (ref-teardown r x (rjob-ivl x) 0 1 nil 0) (ref-teardown r x 0 0 1 t 0))))
+                    0 0)))))
+
+;; Expected result of confirming teardown of run run of job id.
+(def- ref-teardown-confirm ((r Ref) (owner str) (id i64) (run i64)) -> RRes
+  (let ((j (ref-find owner id (ref-jobs r))))
+    (cond
+      ((null j) (make-RRes r 5 0))
+      ((or (not (rjob-td j)) (not (fx= run (rjob-run j)))) (make-RRes r 6 0))
+      ((rjob-tdrm j)
+       (make-RRes (ref-sweep r (ref-jobs r) (lambda ((x RJob)) -> bool (fx= id (rjob-id x)))
+                                      (lambda ((_x RJob)) -> (? RJob) nil))
+                  0 0))
+      (t (make-RRes (ref-sweep r (ref-jobs r) (lambda ((x RJob)) -> bool (fx= id (rjob-id x)))
+                               (lambda ((x RJob)) -> (? RJob) (ref-stop r x (rjob-tddelay x) (rjob-tdkills x) (rjob-tdout x))))
+                    0 0)))))
+
+;; Expected result of cancelling job id. A teardown job that carries timeout retries keeps its penalty: it is 7, not
+;; a removal, exactly as the engine refuses it.
+(def- ref-cancel ((r Ref) (owner str) (id i64)) -> RRes
+  (let ((j (ref-find owner id (ref-jobs r))))
+    (cond
+      ((null j) (make-RRes r 5 0))
+      ((and (rjob-td j) (fx> (rjob-kills j) 0)) (make-RRes r 7 0))
+      ((rjob-td j)
+       (make-RRes (ref-sweep r (ref-jobs r) (lambda ((x RJob)) -> bool (fx= id (rjob-id x)))
+                               (lambda ((x RJob)) -> (? RJob) (ref-teardown r x (rjob-tddelay x) (rjob-tdkills x) (rjob-tdout x) t (rjob-tdst x))))
+                    0 0))
+      ((and (fx= (rjob-run j) 0) (fx> (rjob-kills j) 0) (fx> (fx+ (rjob-base j) (rjob-delay j)) (ref-now r))) (make-RRes r 7 0))
+      ((fx> (rjob-run j) 0)
+       (make-RRes (ref-sweep r (ref-jobs r) (lambda ((x RJob)) -> bool (fx= id (rjob-id x)))
+                               (lambda ((x RJob)) -> (? RJob) (ref-teardown r x 0 (rjob-kills x) 4 t 0)))
+                    0 0))
+      (t (make-RRes (ref-sweep r (ref-jobs r) (lambda ((x RJob)) -> bool (fx= id (rjob-id x))) (lambda ((_x RJob)) -> (? RJob) nil))
+                    0 0)))))
+
+;; Expected result of removing owner.
+(def- ref-remove ((r Ref) (owner str)) -> RRes
+  (let ((mine (lambda ((x RJob)) -> bool (equal owner (rjob-owner x)))))
+    (make-RRes (ref-sweep r (ref-jobs r) mine
+                           (lambda ((x RJob)) -> (? RJob)
+                             (cond ((rjob-td x) (ref-teardown r x (rjob-tddelay x) (rjob-tdkills x) (rjob-tdout x) t (rjob-tdst x)))
+                                   ((fx> (rjob-run x) 0) (ref-teardown r x 0 (rjob-kills x) 4 t 0))
+                                   (t nil))))
+                  0 (ref-count mine (ref-jobs r)))))
+
+;; Expected result of reporting the clock. A good report advances; a bad or regressing report poisons the clock and
+;; cancels every running job on entry.
+(def- ref-clock ((r Ref) (ok bool) (now i64)) -> RRes
+  (let ((fresh (and (fx>= now 0) (fx<= now 1125899906842623) (fx>= now (ref-now r)))))
+    (if (and ok fresh)
+      (make-RRes (ref-with-ok (ref-adv r now) 1) 0 0)
+      (make-RRes (if (and (fx= (ref-ok r) 1) (not (and ok fresh))) (ref-with-ok (ref-fence-all r) 0) (ref-with-ok r 0))
+                 (if (not ok) 12 11) 0))))
+
+;; Text of an owner id with its length.
+(def- ref-id ((owner str)) -> str
+  (cat (str (len owner)) ":" owner))
+
+;; Text of the jobs in xs, oldest first.
+(def- ref-jobs-text ((r Ref) (xs (list RJob))) -> str
+  (if (null xs)
+    ""
+    (let* ((j (car xs)) (on (fx> (rjob-run j) 0)))
+      (cat (ref-jobs-text r (cdr xs))
+           (str (rjob-id j)) "," (ref-id (rjob-owner j)) "," (str (b2i (rjob-sys j))) (str (b2i (rjob-per j))) ","
+           (str (rjob-ivl j)) ","
+           (cond ((rjob-td j) "3") (on "1") ((or (fx> (rjob-kills j) 3) (ref-horizon-dead? j)) "2") (t "0")) ","
+           (str (if (rjob-td j) (rjob-tddelay j) (fx+ (rjob-base j) (rjob-delay j)))) ","
+           (str (rjob-kills j)) "," (str (rjob-run j)) "," (str (rjob-start j)) ","
+           (str (if on (ref-limit r j) 0)) "," (str (rjob-out j)) ","
+           (str (if (rjob-td j) (rjob-tdst j) 0)) (str (b2i (rjob-tdrm j))) ";"))))
+
+;; Text of the runs in xs that still count, newest first. The log is in time order, so the first old run ends it.
+(def- ref-log-text ((now i64) (xs (list RRun)) (acc (list str))) -> str
+  (if (or (null xs) (fx>= (fx- now (rrun-end (car xs))) 3600000))
+    (string-join (reverse acc) "")
+    (ref-log-text now (cdr xs)
+                  (cons (cat (ref-id (rrun-owner (car xs))) "," (str (rrun-end (car xs))) "," (str (rrun-ms (car xs))) ";") acc))))
+
+;; What bge-canon must return for the state that the model describes.
+(def- ref-text ((r Ref)) -> str
+  (cat "OS-BGJE-V1|" (str (ref-now r)) "|" (str (ref-ep r)) "|" (str (ref-nid r)) "," (str (ref-ok r)) "|"
+       (ref-jobs-text r (ref-jobs r)) "|" (ref-log-text (ref-now r) (ref-log r) nil)))
+
+;; ---------------------------------------------------------------------------
+;; Random walk
+;; ---------------------------------------------------------------------------
+
+;; Next number of the MINSTD generator, 1 to 2^31 - 2.
+(def- rnd ((x i64)) -> i64
+  (mod (fx* x 48271) 2147483647))
+
+;; Both results of one operation and its name.
+(struct StepRes
+  (got b/BgResult) (want RRes) (name str))
+
+;; The walk: both states, generator, number of the first step where they differed (0 for none), how often each event
+;; was seen, and the running digest.
+(struct Walk
+  (st b/BgState) (rf Ref) (seed i64) (bad i64) (seen (map str i64)) (dig str))
+
+;; The engine's answer beside the model's.
+(def- both ((name str) (got b/BgResult) (want RRes)) -> StepRes
+  (make-StepRes got want name))
+
+;; Item n of xs, counted round and round.
+(def- pick ((xs (list str)) (n i64)) -> str
+  (nth (mod n (len xs)) xs))
+
+;; Owner for a random number: one of eight user owners, mail first.
+(def- owner-of ((n i64)) -> str
+  (if (fx< (mod n 10) 2) "mail" (pick '("mail" "news" "photos" "podcast" "maps" "notes.sync" "backup" "a|1:b;") n)))
+
+;; Milliseconds until the next step: mostly within a run, often on the edge of one, at times a long sleep.
+(def- dt-of ((x i64) (y i64)) -> i64
+  (let ((k (mod x 100)))
+    (cond
+      ((fx< k 66) (mod y 2500))
+      ((fx< k 74) (fx+ 4000 (mod y 8000)))
+      ((fx< k 80) (nth (mod y 5) '(10000 10001 59999 60000 60001)))
+      ((fx< k 90) (fx+ 20000 (mod y 50000)))
+      (t (fx+ 200000 (mod y 900000))))))
+
+;; Adapter gate closure for the walk: deny codes for user and system jobs.
+(def- mk-gate ((ud i64) (sd i64)) -> (fn (b/BgJob) i64)
+  (lambda ((j b/BgJob)) -> i64 (if (b/bgjob-system j) sd ud)))
+
+;; Random job for complete and cancel: the running job number n, or the oldest one when none is running.
+(def- target ((st b/BgState) (n i64)) -> (? b/BgJob)
+  (let ((run (b/bge-running st)) (allj (b/bgstate-jobs st)))
+    (cond
+      ((pairp run) (nth (mod n (len run)) run))
+      ((pairp allj) (nth (mod n (len allj)) allj))
+      (t nil))))
+
+;; True when now is a clock the engine must refuse before anything moves.
+(def- bad-clock? ((r Ref) (now i64)) -> bool
+  (or (fx< now 0) (fx> now 1125899906842623) (fx< now (ref-now r))))
+
+;; True when the stored clock is poisoned, so every gated operation is refused.
+(def- stored-bad? ((r Ref)) -> bool
+  (fx= (ref-ok r) 0))
+
+;; The code a clock-gated operation must return at now: 12 for a poisoned clock, 11 for an unusable stamp, else 0.
+(def- clock-code ((r Ref) (now i64)) -> i64
+  (cond
+    ((stored-bad? r) 12)
+    ((bad-clock? r now) 11)
+    (t 0)))
+
+;; True when the clock refuses this operation before anything moves.
+(def- clock-blocked? ((r Ref) (now i64)) -> bool
+  (fx> (clock-code r now) 0))
+
+;; Jobs awaiting teardown, in id order.
+(def- td-jobs ((xs (list b/BgJob))) -> (list b/BgJob)
+  (cond
+    ((null xs) nil)
+    ((fx= (b/bgjob-status (car xs)) 3) (cons (car xs) (td-jobs (cdr xs))))
+    (t (td-jobs (cdr xs)))))
+
+;; Complete a random run. Jobs whose id is divisible by 3 hang and never complete. Some reports name a wrong run or owner.
+(def- step-complete ((st b/BgState) (r Ref) (now i64) (y i64) (z i64)) -> StepRes
+  (let ((j (target st y)))
+    (cond
+      ((clock-blocked? r now) (both "complete" (b/bge-complete st "x" 0 0 now) (make-RRes r (clock-code r now) 0)))
+      ((or (null j) (fx= (mod (b/bgjob-job-id j) 3) 0))
+       (both "tick" (b/bge-tick st now (mk-gate (ref-ud r) (ref-sd r))) (ref-start (ref-adv r now) 0)))
+      (t (let ((id (b/bgjob-job-id j))
+               (owner (if (fx= (mod z 11) 0) "other" (b/bgjob-owner j)))
+               (run (if (fx= (mod z 7) 0) (fx- (b/bgjob-run-id j) 1) (b/bgjob-run-id j))))
+           (both "complete" (b/bge-complete st owner id run now) (ref-complete (ref-adv r now) owner id run)))))))
+
+;; Confirm teardown of a random awaiting job, or tick when none awaits.
+(def- step-teardown ((st b/BgState) (r Ref) (now i64) (y i64) (z i64)) -> StepRes
+  (let ((tds (td-jobs (b/bgstate-jobs st))))
+    (cond
+      ((clock-blocked? r now) (both "teardown" (b/bge-confirm-teardown st "x" 0 0 now) (make-RRes r (clock-code r now) 0)))
+      ((null tds) (both "tick" (b/bge-tick st now (mk-gate (ref-ud r) (ref-sd r))) (ref-start (ref-adv r now) 0)))
+      (t (let* ((j (nth (mod y (len tds)) tds)) (id (b/bgjob-job-id j))
+                (owner (if (fx= (mod z 11) 0) "other" (b/bgjob-owner j)))
+                (run (if (fx= (mod z 7) 0) (fx- (b/bgjob-run-id j) 1) (b/bgjob-run-id j))))
+           (both "teardown" (b/bge-confirm-teardown st owner id run now) (ref-teardown-confirm (ref-adv r now) owner id run)))))))
+
+;; Cancel a random job, sometimes for the wrong owner.
+(def- step-cancel ((st b/BgState) (r Ref) (now i64) (y i64) (z i64)) -> StepRes
+  (if (clock-blocked? r now)
+    (both "cancel" (b/bge-cancel st "x" 0 now) (make-RRes r (clock-code r now) 0))
+    (let* ((allj (b/bgstate-jobs st)) (j (if (pairp allj) (nth (mod y (len allj)) allj) nil))
+           (id (if (null j) 0 (b/bgjob-job-id j))) (owner (if (or (null j) (fx= (mod z 9) 0)) "other" (b/bgjob-owner j))))
+      (both "cancel" (b/bge-cancel st owner id now) (ref-cancel (ref-adv r now) owner id)))))
+
+;; Schedule a job with random settings, for a daemon when sys.
+(def- step-schedule ((st b/BgState) (r Ref) (now i64) (sys bool) (y i64) (z i64)) -> StepRes
+  (if (clock-blocked? r now)
+    (both "schedule" (b/bge-schedule st "mail" t 60000 now) (make-RRes r (clock-code r now) 0))
+    (let ((owner (if sys (pick '("sys.power" "sys.alarm") y) (owner-of y))) (per (not (fx= (mod z 5) 0)))
+          (ivl (nth (mod (fxshr z 4) 8) '(60000 60001 90000 120000 300000 60000 59999 1000))))
+      (both "schedule"
+            (if sys (b/bge-schedule-system st owner per ivl now) (b/bge-schedule st owner per ivl now))
+            (ref-schedule (ref-adv r now) owner sys per ivl)))))
+
+;; Set the adapter gate codes, or report the clock. Gate turns are more likely, so that jobs get to run.
+(def- step-gate-clock ((st b/BgState) (r Ref) (now i64) (k i64) (y i64) (z i64)) -> StepRes
+  (cond
+    ((clock-blocked? r now)
+     (cond
+       ((fx< k 6)
+        (let* ((ud (nth (mod y 7) '(0 0 0 0 41 42 43))) (sd (nth (mod z 7) '(0 0 0 0 41 42 43))))
+          (both "gate" (b/bge-tick st now (mk-gate ud sd)) (make-RRes (ref-with-sd (ref-with-ud r ud) sd) (clock-code r now) 0))))
+       ((fx< k 20)
+        (let* ((ok (not (fx< (mod y 5) 2))) (n2 (if (fx< (mod y 3) 1) (fx- (ref-now r) 1) now)) (want (ref-clock r ok n2)))
+          (both "clock" (b/bge-report-clock st (if ok t nil) n2) want)))
+       ((fx< k 26) (both "remove" (b/bge-remove-owner st (owner-of y) now) (make-RRes r (clock-code r now) 0)))
+       (t (let* ((allj (b/bgstate-jobs st)) (j (if (pairp allj) (nth (mod y (len allj)) allj) nil))
+                (id (if (null j) 0 (b/bgjob-job-id j))) (owner (if (null j) "other" (b/bgjob-owner j))))
+            (both "cancel" (b/bge-cancel st owner id now) (make-RRes r (clock-code r now) 0))))))
+    (t (let ((r1 (ref-adv r now)))
+         (cond
+           ((fx< k 6)
+            (let* ((ud (nth (mod y 7) '(0 0 0 0 41 42 43))) (sd (nth (mod z 7) '(0 0 0 0 41 42 43))))
+              (both "gate" (b/bge-tick st now (mk-gate ud sd)) (ref-start (ref-with-sd (ref-with-ud r1 ud) sd) 0))))
+           ((fx< k 20)
+            (let* ((ok (not (fx< (mod y 5) 2))) (n2 (if (fx< (mod y 3) 1) (fx- (ref-now r) 1) now)) (want (ref-clock r ok n2)))
+              (both "clock" (b/bge-report-clock st (if ok t nil) n2) want)))
+           ((fx< k 26) (both "remove" (b/bge-remove-owner st (owner-of y) now) (ref-remove r1 (owner-of y))))
+           (t (let* ((allj (b/bgstate-jobs st)) (j (if (pairp allj) (nth (mod y (len allj)) allj) nil))
+                    (id (if (null j) 0 (b/bgjob-job-id j))) (owner (if (null j) "other" (b/bgjob-owner j))))
+                (both "cancel" (b/bge-cancel st owner id now) (ref-cancel r1 owner id)))))))))
+
+;; One random operation on both.
+(def- step-any ((st b/BgState) (r Ref) (now i64) (x i64) (y i64) (z i64)) -> StepRes
+  (let ((k (mod x 200)))
+    (cond
+      ((fx< k 40) (step-schedule st r now nil y z))
+      ((fx< k 43) (step-schedule st r now t y z))
+      ((fx< k 96) (both "tick" (b/bge-tick st now (mk-gate (ref-ud r) (ref-sd r))) (if (clock-blocked? r now) (make-RRes r (clock-code r now) 0) (ref-start (ref-adv r now) 0))))
+      ((fx< k 120) (step-complete st r (if (fx= (mod z 5) 0) now (fx+ (ref-now r) (mod z 6000))) y z))
+      ((fx< k 142) (step-teardown st r now y z))
+      ((fx< k 150) (step-cancel st r now y z))
+      (t (step-gate-clock st r now (fx- k 150) y z)))))
+
+;; Count event k in m.
+(def- tick-of ((m (map str i64)) (k str)) -> (map str i64)
+  (put m k (fx+ 1 (if (has m k) (get m k) 0))))
+
+;; Count the outcome of every run in xs that has ended in st, and the current gate of every job.
+(def- see-runs ((xs (list b/BgJob)) (st b/BgState) (m (map str i64))) -> (map str i64)
+  (if (null xs)
+    m
+    (let* ((j (car xs)) (k (b/bge-find-job st (b/bgjob-job-id j))))
+      (see-runs (cdr xs) st
+                (cond
+                  ((and (not (fx= (b/bgjob-status j) 1)) (not (fx= (b/bgjob-status j) 3))) m)
+                  ((null k) (tick-of m "ended:gone"))
+                  ((and (fx= (b/bgjob-status j) 3) (fx= (b/bgjob-run-id j) (b/bgjob-run-id k))) m)
+                  ((and (fx= (b/bgjob-run-id j) (b/bgjob-run-id k)) (fx= (b/bgjob-status k) 1)) m)
+                  ((or (fx= (b/bgjob-status k) 2)
+                       (and (fx= (b/bgjob-status k) 3) (fx= (b/bgjob-td-status k) 2)))
+                   (tick-of m "ended:dead-letter"))
+                  (t (tick-of m (cat "ended:" (str (b/bgjob-outcome k))))))))))
+
+;; Count the gate of every job, and check that it opens exactly when the model lets the job start: returns nil if not.
+(def- see-gates ((xs (list b/BgJob)) (st b/BgState) (r Ref) (m (map str i64))) -> (? (map str i64))
+  (if (null xs)
+    m
+    (let* ((id (b/bgjob-job-id (car xs))) (g (b/bge-gate st id (mk-gate (ref-ud r) (ref-sd r))))
+           (j (ref-find (b/bgjob-owner (car xs)) id (ref-jobs r))))
+      (if (or (null j) (not (fx= g (ref-gate r j))))
+        nil
+        (see-gates (cdr xs) st r (tick-of m (cat "gate:" (str g))))))))
+
+;; Take step i of the walk and compare the engine with the model.
+(def- walk-step ((w Walk) (i i64)) -> Walk
+  (let* ((x1 (rnd (walk-seed w))) (x2 (rnd x1)) (x3 (rnd x2)) (x4 (rnd x3)) (x5 (rnd x4))
+         (st (walk-st w)) (now (fx+ (ref-now (walk-rf w)) (dt-of (fxshr x1 5) (fxshr x2 3))))
+         (p (step-any st (walk-rf w) now (fxshr x3 5) (fxshr x4 5) (fxshr x5 5)))
+         (got (stepres-got p)) (want (stepres-want p)) (st2 (b/bgresult-state got)) (r2 (rres-r want))
+         (text (b/bge-canon st2)) (code (b/bgresult-code got)) (val (b/bgresult-value got))
+         (m1 (see-runs (b/bgstate-jobs st) st2 (tick-of (walk-seen w) (cat (stepres-name p) ":" (str code)))))
+         (m2 (see-gates (b/bgstate-jobs st2) st2 r2 m1))
+         (ok (and (equal text (ref-text r2)) (fx= code (rres-code want)) (fx= val (rres-val want)) (not (null m2)))))
+    (make-Walk st2 r2 x5 (if (or ok (fx> (walk-bad w) 0)) (walk-bad w) i) (if (null m2) m1 m2)
+               (sha256 (cat (walk-dig w) text "#" (str code) "," (str val))))))
+
+;; Take steps i to n.
+(def- walk-to ((w Walk) (i i64) (n i64)) -> Walk
+  (if (fx> i n) w (walk-to (walk-step w i) (fx+ i 1) n)))
+
+;; One report line per event in ks.
+(def- seen-lines ((ks (list str)) (m (map str i64)) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc) (seen-lines (cdr ks) m (cons (cat (car ks) "=" (str (get m (car ks)))) acc))))
+
+;; Digest of the walk after each quarter of its steps, from step i, then the event counts and the model's verdict.
+(def- walk-lines ((w Walk) (i i64) (acc (list str))) -> (list str)
+  (if (fx> i (STEPS))
+    (append (reverse acc)
+            (list (string-join (seen-lines (map-keys (walk-seen w)) (walk-seen w) nil) " ")
+                  (if (fx= (walk-bad w) 0) "model agrees" (cat "model differs first at step " (str (walk-bad w))))))
+    (let* ((n (fx+ i (fx- (fxshr (STEPS) 2) 1))) (w2 (walk-to w i n)))
+      (walk-lines w2 (fx+ n 1) (cons (cat (str n) " " (sha256-hex (walk-dig w2))) acc)))))
+
+;; Hex digit for n in 0 to 15.
+(def- hex-nibble ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Append the hex text of the bytes of s to sb.
+(def- bytes-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           ((s1 !strbuf) (strbuf-push-byte! sb (hex-nibble (fxshr b 4))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nibble (fxand b 15)))))
+      (bytes-hex-loop s (fx+ i 1) n s2))))
+
+;; Lowercase hex SHA-256 of s.
+(def- sha256-hex ((s str)) -> str (let ((d (sha256 s))) (bytes-hex-loop d 0 (len d) (strbuf-new 64))))
+
+;; Result of the whole walk as text lines.
+(def- report () -> (list str)
+  (walk-lines (make-Walk (b/bge-init) (ref-init) (SEED) 0 (make-map) "") 1 nil))
+
+;; ---------------------------------------------------------------------------
+;; Pinned results
+;; ---------------------------------------------------------------------------
+
+;; Walk digests after 1,500, 3,000, 4,500 and 6,000 steps, the same on every target.
+(def- GOLDEN-WALK () -> (list str)
+  '("1500 069deefe392249b74e1768038699394dc2e76e8e31b3d2b59e457a4c3eceaf21"
+    "3000 c80da9635d2114b6a9cae286c965e86875d2b6ec90d53b2a6e61b01989213b48"
+    "4500 b066c6621536b631ae2f522a8f68e07fe59aa39c05820f32315393faaac20ded"
+    "6000 fa1bb31e8830914f230eef71ee9ccd41295d1f21b345aabee44e6743519b0dfe"))
+
+;; SHA-256 of the whole report of the walk.
+(def- GOLDEN-REPORT () -> str
+  "8ff8076d0d07298d2ea19acf38e859a4f18ca878c493ab9da63f904a3c5a530b")
+
+;; Events that the walk must reach: every gate, every way a run ends that random calls can cause, and every code that
+;; random calls can cause. Quota-killed runs are covered by suite 5, which drives a single owner to its exact limit;
+;; bad-owner, global-full and id-exhausted refusals are covered by suites 3, 8 and 12, which drive them directly, so
+;; they are not here. Gate 12 pins the poisoned-clock gate reply.
+(def- MUST-SEE () -> (list str)
+  '("gate:0" "gate:12" "gate:28" "gate:29" "gate:30" "gate:31" "gate:32" "gate:33"
+    "gate:36" "gate:41" "gate:42" "gate:43" "ended:1" "ended:2" "ended:4" "ended:gone"
+    "ended:dead-letter" "schedule:0" "schedule:2" "schedule:3" "complete:0"
+    "complete:5" "complete:6" "cancel:0" "cancel:5" "cancel:7" "clock:0" "clock:11" "clock:12"
+    "remove:0" "teardown:0" "teardown:5" "teardown:6"))
+
+;; ---------------------------------------------------------------------------
+;; Helpers for the rule suites
+;; ---------------------------------------------------------------------------
+
+;; Print one result and return 0 for a pass or 1 for a failure.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name))
+    (if ok 0 1)))
+
+;; State of a result.
+(def- st-of ((r b/BgResult)) -> b/BgState
+  (b/bgresult-state r))
+
+;; Code of a result.
+(def- code-of ((r b/BgResult)) -> i64
+  (b/bgresult-code r))
+
+;; Value of a result.
+(def- val-of ((r b/BgResult)) -> i64
+  (b/bgresult-value r))
+
+;; Gate that allows every job.
+(def- allow-gate () -> (fn (b/BgJob) i64)
+  (lambda ((j b/BgJob)) -> i64 0))
+
+;; Live clock at time 0.
+(def- ready () -> b/BgState
+  (st-of (b/bge-report-clock (b/bge-init) t 0)))
+
+;; Add a periodic user job without adapter denial, first due 60 s after now.
+(def- add ((st b/BgState) (owner str) (now i64)) -> b/BgState
+  (st-of (b/bge-schedule st owner t 60000 now)))
+
+;; Add one such job for each owner in owners.
+(def- add-all ((st b/BgState) (owners (list str)) (now i64)) -> b/BgState
+  (if (null owners) st (add-all (add st (car owners) now) (cdr owners) now)))
+
+;; State after a tick under the allow gate.
+(def- tick ((st b/BgState) (now i64)) -> b/BgState
+  (st-of (b/bge-tick st now (allow-gate))))
+
+;; Job id, which must exist.
+(def- job ((st b/BgState) (id i64)) -> b/BgJob
+  (let ((j (b/bge-find-job st id))) (if (null j) (error (cat "no job " (str id))) j)))
+
+;; Complete the current run of job id and confirm its teardown at the same time.
+(def- finish ((st b/BgState) (id i64) (now i64)) -> b/BgResult
+  (let* ((j (job st id)) (r (b/bge-complete st (b/bgjob-owner j) id (b/bgjob-run-id j) now)))
+    (b/bge-confirm-teardown (b/bgresult-state r) (b/bgjob-owner j) id (b/bgjob-run-id j) now)))
+
+;; Confirm teardown of the current run of job id.
+(def- confirm ((st b/BgState) (id i64) (now i64)) -> b/BgResult
+  (let ((j (job st id))) (b/bge-confirm-teardown st (b/bgjob-owner j) id (b/bgjob-run-id j) now)))
+
+;; True when job id has this status, next time, number of retries and outcome.
+(def- job-is ((st b/BgState) (id i64) (status i64) (next i64) (retries i64) (outcome i64)) -> bool
+  (let ((j (job st id)))
+    (and (fx= (b/bgjob-status j) status) (fx= (b/bgjob-next-ms j) next) (fx= (b/bgjob-retries j) retries)
+         (fx= (b/bgjob-outcome j) outcome))))
+
+;; Ids of running jobs.
+(def- ids-of ((xs (list b/BgJob))) -> (list i64)
+  (if (null xs) nil (cons (b/bgjob-job-id (car xs)) (ids-of (cdr xs)))))
+
+;; True when exactly the jobs ids are running.
+(def- runs? ((st b/BgState) (ids (list i64))) -> bool
+  (equal (ids-of (b/bge-running st)) ids))
+
+;; ---------------------------------------------------------------------------
+;; Rule suites
+;; ---------------------------------------------------------------------------
+
+;; Suite 1: schedule, dispatch and complete.
+(def- test-lifecycle () -> i64 !io
+  (let* ((r1 (b/bge-schedule (ready) "mail" t 90000 1000)) (s1 (st-of r1))
+         (early (b/bge-tick s1 90999 (allow-gate))) (r2 (b/bge-tick (st-of early) 91000 (allow-gate))) (s2 (st-of r2)) (j2 (job s2 1))
+         (r3 (finish s2 1 95000)) (s3 (st-of r3))
+         (o1 (st-of (b/bge-schedule (ready) "mail" nil 60000 0))) (o2 (tick o1 60000)) (o3 (st-of (finish o2 1 60000)))
+         (boot (b/bge-init)))
+    (fx+ (fx+ (check "a job gets an id and first runs one interval later, not a millisecond sooner"
+                     (and (fx= (code-of r1) 0) (fx= (val-of r1) 1) (job-is s1 1 0 91000 0 0)
+                          (fx= (val-of early) 0) (runs? (st-of early) nil)
+                          (fx= (val-of r2) 1) (runs? s2 '(1)) (fx= (b/bgjob-run-id j2) 2)
+                          (fx= (b/bgjob-start-ms j2) 91000) (fx= (b/bgjob-limit-ms j2) 10000)))
+              (check "a completed run is charged and a periodic job waits a full interval from its end"
+                     (and (fx= (code-of r3) 0) (runs? s3 nil) (job-is s3 1 0 185000 0 1) (fx= (b/bge-owner-used-ms s3 "mail") 4000))))
+         (fx+ (check "a one-shot job disappears after its run, which costs at least 1 ms"
+                     (and (runs? o2 '(1)) (null (b/bgstate-jobs o3)) (fx= (b/bge-owner-used-ms o3 "mail") 1)))
+              (fx+ (check "only the owner's current run can complete"
+                          (and (fx= (code-of (b/bge-complete s2 "news" 1 2 92000)) 5) (fx= (code-of (b/bge-complete s2 "mail" 9 2 92000)) 5)
+                               (fx= (code-of (b/bge-complete s2 "mail" 1 1 92000)) 6) (fx= (code-of (b/bge-complete s3 "mail" 1 2 96000)) 6)))
+                   (check "the boot state has no clock reported, so nothing is admitted or started"
+                          (and (not (b/bgstate-clock-ok boot))
+                               (fx= (code-of (b/bge-schedule boot "mail" t 60000 0)) 12)
+                               (fx= (code-of (b/bge-tick boot 60000 (allow-gate))) 12)
+                               (runs? (tick (add boot "mail" 0) 60000) nil))))))))
+
+;; True when job 1 is refused with want, or runs when want is 0, after a tick of the gate in g at 60 s.
+(def- gated ((st b/BgState) (g (fn (b/BgJob) i64)) (want i64)) -> bool
+  (let* ((s1 (st-of (b/bge-report-clock st t 60000))) (r (b/bge-tick s1 60000 g)))
+    (and (fx= (b/bge-gate s1 1 g) want) (runs? (st-of r) (if (fx= want 0) '(1) nil)))))
+
+;; Suite 2: the adapter gate decides, at its exact code, and engine gates still apply.
+(def- test-gate () -> i64 !io
+  (let* ((s0 (st-of (b/bge-schedule (ready) "mail" t 60000 0)))
+         (deny (lambda ((code i64)) -> (fn (b/BgJob) i64) (lambda ((j b/BgJob)) -> i64 code)))
+         (deny-user (lambda ((j b/BgJob)) -> i64 (if (b/bgjob-system j) 0 41))))
+    (fx+ (check "the allow gate opens and an adapter deny code passes through unchanged"
+                (and (gated s0 (allow-gate) 0) (gated s0 (deny 41) 41) (gated s0 (deny 42) 42) (gated s0 (deny 99) 99)))
+         (fx+ (check "the adapter must not exempt a queued teardown or running job"
+                     (let ((t (tick s0 60000)) (u (tick s0 59999)))
+                       (and (fx= (b/bge-gate t 1 (deny 41)) 29) (fx= (b/bge-gate u 1 (deny 41)) 41)
+                            (fx= (b/bge-gate u 1 (allow-gate)) 30) (runs? t '(1)))))
+              (fx+ (check "a daemon gate lets daemons run while user jobs wait"
+                          (let* ((sys (st-of (b/bge-schedule-system (ready) "sys.power" t 60000 0)))
+                                 (both (add sys "mail" 0)) (r (b/bge-tick both 60000 deny-user)))
+                            (and (runs? (st-of r) '(1)) (fx= (b/bge-gate both 2 deny-user) 41))))
+                   (check "a missing job reports not-found"
+                          (fx= (b/bge-gate s0 9 (allow-gate)) 5)))))))
+
+;; Suite 3: job and concurrency caps, with system capacity reserved.
+(def- test-caps () -> i64 !io
+  (let* ((four (add-all (ready) '("a" "a" "a" "a") 0)) (fifth (b/bge-schedule four "a" t 60000 0))
+         (full (add-all four '("b" "b" "b" "b" "c" "c" "c" "c" "d" "d" "d" "d" "e" "e" "e" "e") 0))
+         (over (b/bge-schedule full "g" t 60000 0)) (sys1 (b/bge-schedule-system full "sys.alarm" t 60000 0))
+         (sys4 (st-of (b/bge-schedule-system (st-of (b/bge-schedule-system (st-of (b/bge-schedule-system (st-of sys1) "sys.alarm" t 60000 0)) "sys.alarm" t 60000 0)) "sys.alarm" t 60000 0))) (sys-over (b/bge-schedule-system sys4 "sys.power" t 60000 0))
+         (freed (st-of (b/bge-cancel full "a" 2 0)))
+         (r1 (b/bge-tick full 60000 (allow-gate))) (s1 (st-of r1)) (s2 (tick (st-of (finish s1 1 61000)) 61000))
+         (mix0 (tick (add-all (st-of (b/bge-schedule-system (ready) "sys.power" t 60000 0)) '("mail" "news") 0) 60000))
+         (slow (add-all (st-of (b/bge-schedule (ready) "x" t 120000 0)) '("y" "z") 0)))
+    (fx+ (fx+ (check "an owner gets 4 jobs and no fifth"
+                     (and (fx= (len (b/bgstate-jobs four)) 4) (fx= (code-of fifth) 3) (fx= (len (b/bgstate-jobs (st-of fifth))) 4)))
+              (check "user owners get 20 jobs, daemons keep 4 reserved slots, and 24 is the hard cap"
+                     (and (fx= (len (b/bgstate-jobs full)) 20) (fx= (code-of over) 4) (fx= (code-of sys1) 0)
+                          (fx= (len (b/bgstate-jobs sys4)) 24) (fx= (code-of sys-over) 4)
+                          (fx= (code-of (b/bge-schedule freed "g" t 60000 0)) 0))))
+         (fx+ (check "one job runs per owner and one user job in all; the second slot is reserved for daemons"
+                     (and (fx= (val-of r1) 1) (runs? s1 '(1)) (fx= (b/bge-gate s1 2 (allow-gate)) 31) (fx= (b/bge-gate s1 9 (allow-gate)) 32)
+                          (fx= (b/bge-gate s1 1 (allow-gate)) 29) (runs? mix0 '(1 2))))
+              (check "the job that has waited longest starts next, then the older one"
+                     (and (runs? s2 '(2)) (runs? (tick slow 130000) '(2))))))))
+
+;; Tick once per second from now to end and complete every run in the same second. n counts the runs.
+(def- storm ((st b/BgState) (now i64) (end i64) (n i64)) -> i64
+  (if (fx> now end)
+    n
+    (let ((r (b/bge-tick st now (allow-gate))))
+      (storm (if (fx= (val-of r) 1) (st-of (finish (st-of r) 1 now)) (st-of r)) (fx+ now 1000) end (fx+ n (val-of r))))))
+
+;; Suite 4: the shortest and longest interval, and a job that tries to wake the system every second.
+(def- test-intervals () -> i64 !io
+  (let ((code (lambda ((ms i64)) -> i64 (code-of (b/bge-schedule (ready) "mail" t ms 0)))))
+    (fx+ (check "intervals below 60,000 ms are refused"
+                (and (fx= (code 59999) 2) (fx= (code 1000) 2) (fx= (code 0) 2) (fx= (code -60000) 2) (fx= (code 60000) 0)
+                     (fx= (code-of (b/bge-schedule-system (ready) "sys.power" t 59999 0)) 2)))
+         (fx+ (check "intervals above 30 days are refused" (and (fx= (code 2592000000) 0) (fx= (code 2592000001) 2)))
+              (check "an hour of ticks each second runs a job 60 times" (fx= (storm (add (ready) "mail" 0) 0 3600000 0) 60))))))
+
+;; Run the oldest job of st n times for ms each, 100 s apart, starting at now.
+(def- use-up ((st b/BgState) (id i64) (n i64) (ms i64) (now i64)) -> b/BgState
+  (if (fx= n 0) st (use-up (st-of (finish (tick st now) id (fx+ now ms))) id (fx- n 1) ms (fx+ now 100000))))
+
+;; Suite 5: 30 s of run time per owner and sliding hour.
+(def- test-quota () -> i64 !io
+  (let* ((s1 (use-up (add (ready) "mail" 0) 1 3 10000 100000)) (s2 (tick s1 400000))
+         (before (tick s1 3709999)) (after (tick s1 3710000)) (other (tick (add s2 "news" 400000) 460000))
+         (p1 (use-up (add (ready) "mail" 0) 1 2 12 100000)) (p2 (tick (use-up p1 1 2 9988 300000) 500000))
+         (p3 (tick (use-up (use-up (add (ready) "mail" 0) 1 2 10000 100000) 1 1 4000 300000) 500000))
+         (at-limit (tick p3 506000)) (past (tick p3 506001))
+         (back (tick (add (st-of (b/bge-remove-owner s1 "mail" 400000)) "mail" 400000) 460000))
+         (sys0 (st-of (b/bge-schedule-system (ready) "sys.power" t 60000 0))) (sys1 (use-up sys0 1 5 10000 100000)))
+    (fx+ (fx+ (check "three full runs use up the hour, and other owners are not affected"
+                     (and (fx= (b/bge-owner-used-ms s1 "mail") 30000) (fx= (b/bge-gate s2 1 (allow-gate)) 33) (runs? s2 nil) (runs? other '(5))))
+              (check "a charge counts until exactly an hour after the run ended"
+                     (and (runs? before nil) (fx= (b/bge-gate before 1 (allow-gate)) 33) (runs? after '(1)) (fx= (b/bge-owner-used-ms after "mail") 20000))))
+         (fx+ (fx+ (fx+ (check "a run may last only as long as the quota that is left"
+                                (and (fx= (b/bgjob-limit-ms (job p2 1)) 10000) (fx= (b/bgjob-limit-ms (job p3 1)) 6000)
+                                     (runs? at-limit '(1)) (runs? past nil)
+                                     (job-is (st-of (confirm past 1 506001)) 1 0 566001 0 3)
+                                     (fx= (b/bge-owner-used-ms past "mail") 30001)))
+                         (check "a late reconcile still counts a short quota limit as a quota kill, not a timeout"
+                                (job-is (st-of (confirm (tick p3 510001) 1 510001)) 1 0 570001 0 3)))
+                  (check "removing and reinstalling an owner does not reset its quota"
+                         (and (fx= (len (b/bgstate-jobs back)) 1) (runs? back nil) (fx= (b/bge-owner-used-ms back "mail") 30000))))
+              (check "system jobs have no quota" (and (fx= (b/bge-owner-used-ms sys1 "sys.power") 0) (null (b/bgstate-charges sys1))
+                                                      (runs? (tick sys1 700000) '(1))))))))
+
+;; Suite 6: timeouts, backoff and dead letters. A killed run awaits teardown; confirming it queues the backoff.
+(def- test-timeouts () -> i64 !io
+  (let* ((s1 (tick (add (ready) "mail" 0) 60000)) (at-limit (tick s1 70000)) (k1t (tick s1 70001))
+         (k1 (st-of (confirm k1t 1 70001))) (late (b/bge-complete s1 "mail" 1 (b/bgjob-run-id (job s1 1)) 70001))
+         (k2t (tick (tick k1 130001) 140002)) (k2 (st-of (confirm k2t 1 140002))) (k2-early (tick k1 130000))
+         (k3t (tick (tick k2 3800000) 3810001)) (k3 (st-of (confirm k3t 1 3810001)))
+         (k4t (tick (tick k3 7500000) 7510001)) (k4 (st-of (confirm k4t 1 7510001)))
+         (dead (tick k4 99999999)) (good (st-of (finish (tick k1 130001) 1 130002)))
+         (held (b/bge-cancel k4 "mail" 1 7990000)) (freed (b/bge-cancel k4 "mail" 1 7990001))
+         (sys0 (tick (st-of (b/bge-schedule-system (ready) "sys.power" t 60000 0)) 60000))
+         (sys (st-of (confirm (tick sys0 70001) 1 70001))))
+    (fx+ (fx+ (check "a run of 10,000 ms lives and one of 10,001 ms is killed, charged on teardown and backed off"
+                     (and (runs? at-limit '(1)) (runs? k1t nil) (fx= (b/bgjob-status (job k1t 1)) 3)
+                          (job-is k1 1 0 130001 1 2) (fx= (b/bge-owner-used-ms k1 "mail") 10001)
+                          (job-is sys 1 0 130001 1 2)))
+              (check "a report that comes after the timeout is refused"
+                     (and (fx= (code-of late) 6) (job-is (st-of (confirm (st-of late) 1 70001)) 1 0 130001 1 2))))
+         (fx+ (fx+ (check "each further timeout doubles the backoff: 60, 120 and 240 s"
+                          (and (runs? k2-early nil) (job-is k2 1 0 260002 2 2) (job-is k3 1 0 4050001 3 2)))
+                   (check "the third retry's timeout makes a dead letter that never runs again"
+                          (and (job-is k4 1 2 7990001 4 2) (runs? dead nil) (fx= (b/bge-gate dead 1 (allow-gate)) 28))))
+              (fx+ (check "a completed run ends the backoff" (job-is good 1 0 190002 0 1))
+                   (fx+ (check "an owner cannot cancel its way out of a backoff or, for 480 s, a dead letter"
+                                (and (fx= (code-of (b/bge-cancel k1 "mail" 1 130000)) 7) (fx= (code-of (b/bge-cancel k1 "mail" 1 130001)) 0)
+                                     (fx= (code-of held) 7) (fx= (code-of freed) 0) (null (b/bgstate-jobs (st-of freed)))))
+                        (check "cancelling during teardown cannot escape the dead-letter retention either"
+                               (let ((cx (b/bge-cancel k4t "mail" 1 7510001)))
+                                 (and (fx= (code-of cx) 7) (not (b/bgjob-td-remove (job (st-of cx) 1)))
+                                      (fx= (b/bgjob-status (job (st-of cx) 1)) 3)
+                                      (job-is (st-of (confirm (st-of cx) 1 7510001)) 1 2 7990001 4 2)
+                                      (fx= (len (b/bgstate-jobs (st-of (confirm (st-of cx) 1 7510001)))) 1))))))))))
+
+;; Suite 7: teardown confirmation holds the slot and the charge.
+(def- test-teardown () -> i64 !io
+  (let* ((s1 (tick (add (ready) "mail" 0) 60000)) (c (b/bge-complete s1 "mail" 1 (b/bgjob-run-id (job s1 1)) 65000))
+         (td (st-of c)) (again (b/bge-complete td "mail" 1 (b/bgjob-run-id (job td 1)) 65000))
+         (bad (b/bge-confirm-teardown td "mail" 1 999 65000)) (good (b/bge-confirm-teardown td "mail" 1 (b/bgjob-run-id (job td 1)) 70000))
+         (second (b/bge-confirm-teardown (st-of good) "mail" 1 (b/bgjob-run-id (job td 1)) 70000))
+         (full (add-all (st-of (b/bge-schedule (ready) "a" nil 60000 0)) '("a" "a" "a" "b" "b" "b" "b" "c" "c" "c" "c" "d" "d" "d" "d" "e" "e" "e" "e") 0))
+         (onet (tick full 60000)) (one-c (b/bge-complete onet "a" 1 (b/bgjob-run-id (job onet 1)) 65000)))
+    (fx+ (fx+ (check "a completed run stays in its slot, counting pending time, until teardown is confirmed"
+                     (and (fx= (code-of c) 0) (fx= (b/bgjob-status (job td 1)) 3) (fx= (len (b/bgstate-jobs td)) 1)
+                          (fx= (b/bge-owner-used-ms td "mail") 5000) (fx= (b/bge-gate td 1 (allow-gate)) 36) (runs? td nil)
+                          (fx= (code-of again) 6) (fx= (code-of bad) 6)))
+              (check "confirming teardown closes the charge at the confirmation time and queues the job"
+                     (and (fx= (code-of good) 0) (job-is (st-of good) 1 0 130000 0 1)
+                          (fx= (b/bge-owner-used-ms (st-of good) "mail") 10000) (fx= (code-of second) 6))))
+         (fx+ (check "a full table stays full while a run awaits teardown; confirming frees the slot"
+                     (and (fx= (len (b/bgstate-jobs (st-of one-c))) 20) (fx= (code-of (b/bge-schedule (st-of one-c) "g" t 60000 65000)) 4)
+                          (fx= (code-of (b/bge-schedule (st-of (confirm (st-of one-c) 1 65000)) "g" t 60000 65000)) 0)))
+              (check "cancelling a teardown job marks it for removal on confirmation"
+                     (let* ((cx (b/bge-cancel td "mail" 1 65000)) (cf (st-of (confirm (st-of cx) 1 65000))))
+                       (and (fx= (code-of cx) 0) (null (b/bgstate-jobs cf)) (fx= (b/bge-owner-used-ms cf "mail") 5000))))))))
+
+;; Suite 8: owner ids and the system entry point.
+(def- test-ids () -> i64 !io
+  (let* ((user (lambda ((owner str)) -> i64 (code-of (b/bge-schedule (ready) owner t 60000 0))))
+         (sys (lambda ((owner str)) -> i64 (code-of (b/bge-schedule-system (ready) owner t 60000 0))))
+         (a64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    (fx+ (check "malformed owner ids are refused"
+                (and (fx= (user a64) 0) (fx= (user (cat a64 "a")) 1) (fx= (user "") 1) (fx= (user "a b") 1) (fx= (user "a\n") 1)
+                     (fx= (user "~!") 0)
+                     (fx= (user (cat "a" (strbuf-to-str (strbuf-push-byte! (strbuf-new 2) 127)))) 1)))
+         (fx+ (fx+ (check "a user owner cannot take a system name" (and (fx= (user "sys.power") 1) (fx= (user "SyS.x") 1) (fx= (user "SYS.power") 1) (fx= (user "system") 0)))
+                  (check "only a daemon name can schedule a system job"
+                         (and (fx= (sys "sys.power") 0) (fx= (sys "mail") 1) (fx= (sys "sys.mail") 0))))
+              (check "a daemon owner also gets at most 4 jobs"
+                     (let* ((s1 (st-of (b/bge-schedule-system (ready) "sys.power" t 60000 0)))
+                            (s2 (st-of (b/bge-schedule-system s1 "sys.power" t 60000 0)))
+                            (s3 (st-of (b/bge-schedule-system s2 "sys.power" t 60000 0)))
+                            (s4 (st-of (b/bge-schedule-system s3 "sys.power" t 60000 0))))
+                       (and (fx= (len (b/bgstate-jobs s4)) 4)
+                            (fx= (code-of (b/bge-schedule-system s4 "sys.power" t 60000 0)) 3))))))))
+
+;; Suite 9: bge-canon spells out the state, and both hashes are known answers.
+(def- test-canon () -> i64 !io
+  (let* ((s0 (tick (add (ready) "mail" 0) 60000)) (s1 (tick s0 60001)))
+    (fx+ (check "the text of a running state is exact"
+                (equal (b/bge-canon s0) "OS-BGJE-V1|60000|1|3,1|1,4:mail,01,60000,1,60000,0,2,60000,10000,0,00;|"))
+         (fx+ (check "bge-state-hash and bge-state-sha256 are pinned known answers"
+                     (and (fx= (b/bge-state-hash s0) 60597423816191413)
+                          (equal (b/bge-state-sha256 s0) "380559c5308cc788336b80357e4a6831840b2513e5739a4e663359fffa74bfaa")
+                          (fx= (len (b/bge-state-sha256 s0)) 64)))
+              (check "both digests change with the state and are deterministic"
+                     (and (fx= (b/bge-state-hash s0) 60597423816191413)
+                          (equal (b/bge-state-sha256 s0) "380559c5308cc788336b80357e4a6831840b2513e5739a4e663359fffa74bfaa")
+                          (fx= (b/bge-state-hash s1) 21791677907536844)
+                          (equal (b/bge-state-sha256 s1) "c380f34077ac8cc1df7ea913e554878165e37e01ea02219b3e73c61a6be3ccb5")
+                          (not (fx= (b/bge-state-hash s0) (b/bge-state-hash s1)))
+                          (not (equal (b/bge-state-sha256 s0) (b/bge-state-sha256 s1)))))))))
+
+;; Suite 11: a bad, regressed or out-of-range clock poisons the clock and cancels user jobs and daemons.
+(def- test-clock-poison () -> i64 !io
+  (let* ((both (tick (add (st-of (b/bge-schedule-system (ready) "sys.power" t 60000 0)) "mail" 0) 60000))
+         (bad (b/bge-report-clock both nil 61000))
+         (bad-st (st-of bad))
+         (back (b/bge-report-clock both t 59999))
+         (over (b/bge-report-clock both t 1125899906842624))
+         (rec (b/bge-report-clock bad-st t 61000))
+         (rec-st (st-of rec)))
+    (let ((n1 (check "a bad report cancels user and daemon runs and poisons the clock"
+                     (and (fx= (code-of bad) 12) (runs? bad-st nil)
+                          (fx= (b/bgjob-status (job bad-st 1)) 3)
+                          (fx= (b/bgjob-status (job bad-st 2)) 3)
+                          (fx= (b/bgjob-outcome (job bad-st 1)) 4)
+                          (fx= (b/bgjob-outcome (job bad-st 2)) 4)
+                          (fx= (b/bgstate-sched-epoch bad-st) 2)
+                          (fx= (code-of (b/bge-tick bad-st 61000 (allow-gate))) 12)
+                          (fx= (code-of (b/bge-schedule bad-st "news" t 60000 61000)) 12)
+                          (fx= (code-of (b/bge-schedule-system bad-st "sys.alarm" t 60000 61000)) 12)
+                          (fx= (code-of (b/bge-complete bad-st "sys.power" 1 (b/bgjob-run-id (job bad-st 1)) 61000)) 12)
+                          (fx= (code-of (b/bge-confirm-teardown bad-st "sys.power" 1 (b/bgjob-run-id (job bad-st 1)) 61000)) 12)
+                          (fx= (code-of (b/bge-cancel bad-st "sys.power" 1 61000)) 12)
+                          (fx= (code-of (b/bge-remove-owner bad-st "mail" 61000)) 12))))
+          (n2 (check "a regressing good report and MAX-TS-MS+1 poison the clock the same way"
+                     (and (fx= (code-of back) 11) (runs? (st-of back) nil)
+                          (fx= (code-of over) 11) (runs? (st-of over) nil)
+                          (not (b/bgstate-clock-ok (st-of over)))
+                          (fx= (b/bgstate-now-ms (st-of over)) 60000))))
+          (n3 (check "a fresh good report recovers the clock and fenced runs requeue and run again"
+                     (and (fx= (code-of rec) 0) (b/bgstate-clock-ok rec-st)
+                          (runs? (tick (st-of (confirm (st-of (confirm rec-st 2 65000)) 1 65000)) 125000) '(1 2)))))
+          (n4 (check "a second poison after recovery bumps the epoch again"
+                     (and (fx= (b/bgstate-sched-epoch rec-st) 2)
+                          (fx= (b/bgstate-sched-epoch (st-of (b/bge-report-clock rec-st nil 61000))) 3))))
+          (n5 (check "bge-gate is 12 on a poisoned or unreported clock, never 0 or the adapter deny code"
+                     (let* ((due (st-of (b/bge-report-clock (add (ready) "mail" 0) t 60000)))
+                            (due-bad (b/bge-report-clock due nil 60000))
+                            (deny (lambda ((j b/BgJob)) -> i64 41)))
+                       (and (fx= (b/bge-gate (st-of due-bad) 1 (allow-gate)) 12)
+                            (fx= (b/bge-gate (st-of due-bad) 1 deny) 12)
+                            (fx= (b/bge-gate bad-st 1 (allow-gate)) 12)
+                            (fx= (b/bge-gate bad-st 2 (allow-gate)) 12)
+                            (fx= (b/bge-gate bad-st 9 (allow-gate)) 12)
+                            (fx= (b/bge-gate (b/bge-init) 1 (allow-gate)) 12)
+                            (fx= (b/bge-gate due 1 (allow-gate)) 0)))))
+          (n6 (check "every clock-gated operation refuses a regressing, negative or over-MAX stamp, never rewinding"
+                     (and (fx= (code-of (b/bge-tick both 59999 (allow-gate))) 11)
+                          (fx= (b/bgstate-now-ms (st-of (b/bge-tick both 1 (allow-gate)))) 60000)
+                          (fx= (code-of (b/bge-tick both 1125899906842624 (allow-gate))) 11)
+                          (fx= (code-of (b/bge-schedule both "news" t 60000 59999)) 11)
+                          (fx= (code-of (b/bge-schedule both "news" t 60000 1125899906842624)) 11)
+                          (fx= (code-of (b/bge-schedule-system both "sys.alarm" t 60000 59999)) 11)
+                          (fx= (code-of (b/bge-schedule-system both "sys.alarm" t 60000 1125899906842624)) 11)
+                          (fx= (code-of (b/bge-complete both "mail" 2 (b/bgjob-run-id (job both 2)) 59999)) 11)
+                          (fx= (code-of (b/bge-complete both "mail" 2 (b/bgjob-run-id (job both 2)) 1125899906842624)) 11)
+                          (fx= (code-of (b/bge-confirm-teardown both "sys.power" 1 (b/bgjob-run-id (job both 1)) 59999)) 11)
+                          (fx= (code-of (b/bge-confirm-teardown both "sys.power" 1 (b/bgjob-run-id (job both 1)) 1125899906842624)) 11)
+                          (fx= (code-of (b/bge-cancel both "mail" 2 59999)) 11)
+                          (fx= (code-of (b/bge-cancel both "mail" 2 1125899906842624)) 11)
+                          (fx= (code-of (b/bge-remove-owner both "mail" 59999)) 11)
+                          (fx= (code-of (b/bge-remove-owner both "mail" 1125899906842624)) 11)
+                          (fx= (code-of (b/bge-tick both -1 (allow-gate))) 11)
+                          (fx= (code-of (b/bge-schedule both "news" t 60000 -1)) 11)
+                          (fx= (b/bgstate-now-ms (st-of (b/bge-schedule both "news" t 60000 1))) 60000))))
+          (n7 (check "scheduling refuses a first run whose kill stamp would pass MAX-TS-MS"
+                     (let* ((mx 1125899906842623)
+                            (edge-ok (st-of (b/bge-report-clock (ready) t (fx- mx 70001))))
+                            (edge-bad (st-of (b/bge-report-clock (ready) t (fx- mx 70000)))))
+                       (and (fx= (code-of (b/bge-schedule (ready) "mail" t 60000 mx)) 11)
+                            (fx= (code-of (b/bge-schedule-system (ready) "sys.power" t 60000 mx)) 11)
+                            (fx= (code-of (b/bge-schedule (st-of (b/bge-report-clock (ready) t (fx- mx 60000))) "mail" t 60000 (fx- mx 60000))) 11)
+                            (fx= (code-of (b/bge-schedule edge-bad "mail" t 60000 (fx- mx 70000))) 11)
+                            (fx= (code-of (b/bge-schedule edge-ok "mail" t 60000 (fx- mx 70001))) 0))))))
+      (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) n7)))))
+
+;; Suite 12: the timeout retry ladder is os.boot_access, and the id counter never goes backwards.
+(def- test-backoff-and-ids () -> i64 !io
+  (let* ((max-id 1125899906842623))
+    (fx+ (check "os-ba-backoff-ms yields 60000 120000 240000 480000 for attempts 0 to 3"
+                 (and (fx= (ba/os-ba-backoff-ms 0 60000 480000) 60000)
+                      (fx= (ba/os-ba-backoff-ms 1 60000 480000) 120000)
+                      (fx= (ba/os-ba-backoff-ms 2 60000 480000) 240000)
+                      (fx= (ba/os-ba-backoff-ms 3 60000 480000) 480000)
+                      (fx= (ref-backoff 1) 60000) (fx= (ref-backoff 4) 480000)))
+         (fx+ (check "the test helper never rewinds next-id, so no id is ever reused"
+                     (and (fx= (b/bgstate-next-id (b/bge-test-next-id-at-least (tick (add (ready) "mail" 0) 60000) 1)) 3)
+                          (fx= (val-of (b/bge-schedule (b/bge-test-next-id-at-least (tick (add (ready) "mail" 0) 60000) 1) "news" t 60000 70000)) 3)
+                          (equal (b/bgjob-owner (job (st-of (b/bge-schedule (b/bge-test-next-id-at-least (tick (add (ready) "mail" 0) 60000) 1) "news" t 60000 70000)) 1)) "mail")
+                          (equal (b/bgjob-owner (job (st-of (b/bge-schedule (b/bge-test-next-id-at-least (tick (add (ready) "mail" 0) 60000) 1) "news" t 60000 70000)) 3)) "news")))
+              (check "a saturated next-id admits nothing and starts nothing, while the last id works"
+                     (and (fx= (code-of (b/bge-schedule (b/bge-test-next-id-at-least (ready) max-id) "mail" t 60000 0)) 14)
+                          (fx= (code-of (b/bge-schedule (b/bge-test-next-id-at-least (ready) (fx- max-id 1)) "mail" t 60000 0)) 0)
+                          (fx= (code-of (b/bge-tick (b/bge-test-next-id-at-least (add (ready) "mail" 0) max-id) 60000 (allow-gate))) 14)
+                          (fx= (b/bge-gate (st-of (b/bge-report-clock (b/bge-test-next-id-at-least (add (ready) "mail" 0) max-id) t 60000)) 1 (allow-gate)) 14)
+                          (fx= (b/bge-gate (st-of (b/bge-report-clock (b/bge-test-next-id-at-least (add (ready) "mail" 0) (fx- max-id 1)) t 60000)) 1 (allow-gate)) 0)
+                          (runs? (st-of (b/bge-tick (b/bge-test-next-id-at-least (add (ready) "mail" 0) max-id) 60000 (allow-gate))) nil)
+                          (runs? (st-of (b/bge-tick (b/bge-test-next-id-at-least (add (ready) "mail" 0) (fx- max-id 1)) 60000 (allow-gate))) '(1))))))))
+
+;; Suite 13: the MAX-TS-MS horizon blocks, starves nobody, and dead-letters unreachable work.
+(def- test-horizon () -> i64 !io
+  (let* ((mx 1125899906842623)
+         (edge (st-of (b/bge-report-clock (ready) t (fx- mx 70001))))
+         (edge-st (st-of (b/bge-schedule edge "mail" t 60000 (fx- mx 70001))))
+         (due (st-of (b/bge-report-clock edge-st t (fx- mx 10000))))
+         (tick-due (b/bge-tick due (fx- mx 10000) (allow-gate)))
+         (t0 (fx- mx 1000000))
+         (s0 (st-of (b/bge-report-clock (ready) t t0)))
+         (s1 (st-of (b/bge-schedule s0 "b" t 60000 t0)))
+         (u1 (tick s1 (fx+ t0 60000)))
+         (v1 (st-of (finish u1 1 (fx+ t0 70000))))
+         (u2 (tick v1 (fx+ t0 130000)))
+         (v2 (st-of (finish u2 1 (fx+ t0 140000))))
+         (u3 (tick v2 (fx+ t0 200000)))
+         (a1 (st-of (b/bge-schedule-system u3 "sys.power" t 60000 (fx+ t0 200000))))
+         (v3 (st-of (finish a1 1 (fx+ t0 205000))))
+         (hz (st-of (b/bge-report-clock v3 t (fx- mx 8000))))
+         (tick-hz (b/bge-tick hz (fx- mx 8000) (allow-gate)))
+         (run-at (fx- mx 10001))
+         (run-st (st-of (finish (tick edge-st run-at) 1 run-at))))
+    (fx+ (check "bge-gate is 11 for a due job whose kill stamp would pass MAX-TS-MS"
+                (and (fx= (b/bge-gate due 1 (allow-gate)) 11)
+                     (fx= (code-of tick-due) 11) (fx= (val-of tick-due) 0)
+                     (runs? (st-of tick-due) nil)
+                     (fx= (b/bgstate-now-ms (st-of tick-due)) (fx- mx 10000))))
+         (fx+ (check "a horizon-blocked due job never starves a runnable shorter-limit job"
+                     (and (fx= (b/bge-owner-used-ms v3 "b") 25000)
+                          (fx= (b/bge-gate hz 5 (allow-gate)) 11)
+                          (fx= (b/bge-gate hz 1 (allow-gate)) 0)
+                          (fx= (code-of tick-hz) 11) (fx= (val-of tick-hz) 1)
+                          (runs? (st-of tick-hz) '(1))
+                          (fx= (b/bgjob-limit-ms (job (st-of tick-hz) 1)) 5000)
+                          (fx= (b/bgstate-now-ms (st-of tick-hz)) (fx- mx 8000))))
+              (fx+ (check "confirming teardown near the bound dead-letters when the next run could not be seen"
+                           (and (job-is run-st 1 2 (fx+ mx 49999) 0 1)
+                                (fx= (b/bge-gate run-st 1 (allow-gate)) 28)))
+                   (check "ref-stop keeps retries at the bound and cancel agrees with the engine"
+                          (let* ((rj (make-RJob 1 "mail" nil t 60000 (fx- mx 70001) 60000 0 0 0 0 nil 0 nil 0 0 0))
+                                 (rr (ref-with-now (ref-init) run-at))
+                                 (stopped (ref-stop rr rj 60000 0 1))
+                                 (model (make-Ref run-at 1 3 1 0 0 (list stopped) (list (make-RRun "mail" run-at 1))))
+                                 (cx (b/bge-cancel run-st "mail" 1 run-at))
+                                 (mx-cancel (ref-cancel model "mail" 1)))
+                            (and (fx= (rjob-kills stopped) 0) (ref-horizon-dead? stopped)
+                                 (equal (b/bge-canon run-st) (ref-text model))
+                                 (fx= (code-of cx) (rres-code mx-cancel)) (fx= (code-of cx) 0)
+                                 (null (b/bgstate-jobs (st-of cx)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Walk gate
+;; ---------------------------------------------------------------------------
+
+;; Events of want that no line of the report counts.
+(def- unseen ((want (list str)) (line str)) -> (list str)
+  (cond
+    ((null want) nil)
+    ((s/contains (cat " " line) (cat " " (car want) "=")) (unseen (cdr want) line))
+    (t (cons (car want) (unseen (cdr want) line)))))
+
+;; First n items of xs.
+(def- take-n ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx= n 0)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+;; Suite 10: the walk agrees with the model, reaches every listed event and has the pinned digests.
+(def- test-walk ((lines (list str))) -> i64 !io
+  (let ((missing (unseen (MUST-SEE) (nth 4 lines))) (dig (sha256-hex (string-join lines "\n"))))
+    (progn
+      (print (cat "  " (string-join lines "\n  ")))
+      (print (cat "  report " dig))
+      (fx+ (check "6,000 random steps agree with the reference model" (equal (nth 5 lines) "model agrees"))
+           (fx+ (check (cat "the walk reaches every listed gate, ending and refusal" (if (null missing) "" (cat ", missing " (string-join missing " "))))
+                       (null missing))
+                (check "the walk has the pinned digests" (and (equal (take-n lines 4) (GOLDEN-WALK)) (equal dig (GOLDEN-REPORT)))))))))
+
+;; Run all suites and return 0 only when every check passes.
+(def main () -> i64 !io
+  (let* ((f1 (test-lifecycle)) (f2 (test-gate)) (f3 (test-caps)) (f4 (test-intervals)) (f5 (test-quota))
+         (f6 (test-timeouts)) (f7 (test-teardown)) (f8 (test-ids)) (f9 (test-canon))
+         (f11 (test-clock-poison)) (f12 (test-backoff-and-ids)) (f13 (test-horizon))
+         (lines (report)) (f10 (test-walk lines))
+         (bad (fx+ (fx+ (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8))) (fx+ (fx+ f9 f11) (fx+ f12 f10))) f13)))
+    (if (fx= bad 0)
+      (progn (print "[PASS] test_os_bg_job_engine") (print "ALL_TESTS_PASSED") 0)
+      (progn (print (cat "[FAIL] test_os_bg_job_engine: " (str bad) " failed checks")) 1))))

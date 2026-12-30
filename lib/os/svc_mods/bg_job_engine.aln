@@ -1,0 +1,752 @@
+;;; lib/os/svc_mods/bg_job_engine.aln -- Pure general background-job queue, capacity,
+;;; runtime-quota, charging and teardown engine for any OS host.
+;;;
+;;; This module owns only generic OS mechanics: bounded job and run ids, bounded
+;;; queue tables with slots reserved for system jobs, per-owner runtime quota
+;;; with charging, retry backoff, runtime timeout enforcement, teardown-pending
+;;; tracking with explicit confirmation, fail-closed clock-poison cancellation
+;;; and a canonical deterministic state hash. It knows nothing about any phone,
+;;; radio, display, authority, battery, thermal, doze or network state.
+;;;
+;;; The host starts nothing itself and owns all environment facts. It calls
+;;; bge-tick with a gate predicate (fn (BgJob) i64): 0 means the environment
+;;; allows the job to start, any other value is the adapter's own deny code and
+;;; is reported unchanged by bge-gate. Authority, thermal, battery, doze,
+;;; network, quarantine and similar decisions stay in the adapter and arrive
+;;; only through that gate, so any OS adapter (for example a MobileOS thin
+;;; scheduler) supplies admissibility while delegating every queue, capacity,
+;;; quota, charging, retry, timeout and teardown transition to this engine.
+;;;
+;;; Scheduling only enqueues: it checks the clock, id validity, the interval
+;;; range and the table caps, but never the gate. Dispatch (bge-tick) checks
+;;; the gate for every candidate, so an adapter must not enqueue work it would
+;;; never allow, and a job enqueued before its environment changed is checked
+;;; again at every later tick.
+;;;
+;;; The host timer for start-ms + limit-ms + 1 stops a run the engine cannot
+;;; see: wall time counts as run time. A charge is wall time from start-ms to
+;;; the teardown confirmation, at least 1 ms and at most the whole quota, and
+;;; it counts until QUOTA-WINDOW-MS after the confirmation. System jobs are
+;;; never charged and have no quota. Pending teardown time counts toward the
+;;; quota from the moment the run ends, before the charge record is written.
+;;;
+;;; The clock is reported by the host with bge-report-clock. The state starts
+;;; with an unreported clock (clock-ok nil), so nothing is admitted or started
+;;; until the host reports a live clock. A bad or regressing report poisons the
+;;; clock: the clock-ok latch is cleared, every running job (user and system)
+;;; moves to teardown-pending with OUT-CANCELLED, the epoch bumps, and every
+;;; gated operation returns BG-ERR-BAD-CLOCK until a fresh good report with a
+;;; non-regressing stamp inside 0..MAX-TS-MS recovers the clock. Timestamps
+;;; outside 0..MAX-TS-MS are refused as BG-ERR-REGRESSIVE-TS, never clamped.
+;;;
+;;; Ownership: ids and owners come from the host. User owners may not take a
+;;; system name (case-insensitive sys. prefix); only bge-schedule-system takes
+;;; daemon owners, and the host must call it only for daemons it trusts. One
+;;; host serializer owns the BgState: every call returns the next state, the
+;;; host keeps only that state, and stale copies cannot complete a run because
+;;; run ids and the clock checks reject them.
+;;;
+;;; 100% pure (--caps none). Imports only os.boot_access ba/os-ba-backoff-ms
+;;; for the timeout retry ladder. Compiles to a native binary and to
+;;; zero-import Wasm32 with identical results.
+
+(module os.bg_job_engine
+  (export
+    MAX-JOBS-GLOBAL MAX-JOBS-PER-OWNER MAX-RUNNING MAX-OWNER-ID-LEN
+    RESERVED-SYS-JOBS MAX-JOBS-USER RESERVED-SYS-RUNNING MAX-RUNNING-USER
+    MIN-INTERVAL-MS MAX-INTERVAL-MS MAX-RUN-MS QUOTA-MS QUOTA-WINDOW-MS
+    BACKOFF-BASE-MS BACKOFF-CAP-MS MAX-RETRIES MAX-TS-MS MAX-ID
+    JOB-QUEUED JOB-RUNNING JOB-DEAD-LETTERED JOB-TEARDOWN
+    OUT-NONE OUT-COMPLETED OUT-TIMEOUT-KILLED OUT-QUOTA-KILLED OUT-CANCELLED
+    BG-OK BG-ERR-BAD-OWNER BG-ERR-BAD-INTERVAL BG-ERR-OWNER-FULL BG-ERR-GLOBAL-FULL
+    BG-ERR-NOT-FOUND BG-ERR-STALE-RUN BG-ERR-BACKOFF BG-ERR-REGRESSIVE-TS
+    BG-ERR-BAD-CLOCK BG-ERR-ID-EXHAUSTED
+    BG-DENY-DEAD BG-DENY-RUNNING BG-DENY-NOT-DUE BG-DENY-OWNER-BUSY
+    BG-DENY-GLOBAL-BUSY BG-DENY-QUOTA BG-DENY-TEARDOWN
+    BgJob bgjob-p bgjob-job-id bgjob-owner bgjob-system bgjob-periodic
+    bgjob-interval-ms bgjob-status bgjob-next-ms bgjob-retries bgjob-run-id
+    bgjob-start-ms bgjob-limit-ms bgjob-outcome bgjob-td-status bgjob-td-remove
+    BgCharge bgcharge-p bgcharge-owner bgcharge-end-ms bgcharge-ms
+    BgState bgstate-p bgstate-now-ms bgstate-sched-epoch bgstate-next-id
+    bgstate-clock-ok bgstate-jobs bgstate-charges
+    BgResult bgresult-p bgresult-state bgresult-code bgresult-value
+    bge-init bge-schedule bge-schedule-system bge-tick bge-complete
+    bge-confirm-teardown bge-cancel bge-remove-owner bge-report-clock
+    bge-find-job bge-running bge-owner-used-ms bge-gate bge-canon
+    bge-state-hash bge-state-sha256 bge-test-next-id-at-least)
+
+  (import os.boot_access :as ba)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Most jobs all owners together may have, dead letters included.
+  (def MAX-JOBS-GLOBAL () -> i64 24)
+  ;; Most jobs one owner may have, dead letters included.
+  (def MAX-JOBS-PER-OWNER () -> i64 4)
+  ;; Most jobs running or awaiting teardown at the same time.
+  (def MAX-RUNNING () -> i64 2)
+  ;; Job slots strictly reserved for system jobs. User owners get the rest.
+  (def RESERVED-SYS-JOBS () -> i64 4)
+  ;; Most jobs all user owners together may have (MAX-JOBS-GLOBAL - RESERVED-SYS-JOBS).
+  (def MAX-JOBS-USER () -> i64 20)
+  ;; Running slots strictly reserved for system jobs. User owners get the rest.
+  (def RESERVED-SYS-RUNNING () -> i64 1)
+  ;; Most user jobs running or awaiting teardown at the same time (MAX-RUNNING - RESERVED-SYS-RUNNING).
+  (def MAX-RUNNING-USER () -> i64 1)
+  ;; Longest owner id in bytes.
+  (def MAX-OWNER-ID-LEN () -> i64 64)
+  ;; Shortest interval of a job, and the shortest wait between any two runs of it.
+  (def MIN-INTERVAL-MS () -> i64 60000)
+  ;; Longest interval of a job (30 days).
+  (def MAX-INTERVAL-MS () -> i64 2592000000)
+  ;; Longest run. One millisecond more is a timeout.
+  (def MAX-RUN-MS () -> i64 10000)
+  ;; Run time a user owner gets per window.
+  (def QUOTA-MS () -> i64 30000)
+  ;; Length of the sliding quota window (1 hour).
+  (def QUOTA-WINDOW-MS () -> i64 3600000)
+  ;; Wait after the first timeout. Each further timeout doubles it (os-ba-backoff-ms).
+  (def BACKOFF-BASE-MS () -> i64 60000)
+  ;; Cap of the retry wait: yields 60000, 120000, 240000 and 480000 for attempts 0 to 3.
+  (def BACKOFF-CAP-MS () -> i64 480000)
+  ;; Retries after the first timeout. A timeout of the last retry makes the job a dead letter.
+  (def MAX-RETRIES () -> i64 3)
+  ;; Largest representable timestamp and id: 2^50 - 1, matching os.power_thermal MAX-TS-MS.
+  (def MAX-TS-MS () -> i64 1125899906842623)
+  ;; Largest job or run id: 2^50 - 1, matching os.power_thermal MAX-ID.
+  (def MAX-ID () -> i64 1125899906842623)
+
+  ;; Job status 0: waiting for next-ms and the gate.
+  (def JOB-QUEUED () -> i64 0)
+  ;; Job status 1: has a worker.
+  (def JOB-RUNNING () -> i64 1)
+  ;; Job status 2: timed out too often and never runs again.
+  (def JOB-DEAD-LETTERED () -> i64 2)
+  ;; Job status 3: run ended, host teardown not yet confirmed. Slot and pending charge stay accounted.
+  (def JOB-TEARDOWN () -> i64 3)
+
+  ;; Outcome 0: no run has ended yet.
+  (def OUT-NONE () -> i64 0)
+  ;; Outcome 1: the last run completed.
+  (def OUT-COMPLETED () -> i64 1)
+  ;; Outcome 2: the last run was killed after MAX-RUN-MS.
+  (def OUT-TIMEOUT-KILLED () -> i64 2)
+  ;; Outcome 3: the last run used up the owner's quota and was killed.
+  (def OUT-QUOTA-KILLED () -> i64 3)
+  ;; Outcome 4: the last run was cancelled by clock poison.
+  (def OUT-CANCELLED () -> i64 4)
+
+  ;; Code 0: done, or free to run.
+  (def BG-OK () -> i64 0)
+  ;; Code 1: owner id malformed, reserved, or not a daemon where one is required.
+  (def BG-ERR-BAD-OWNER () -> i64 1)
+  ;; Code 2: interval below MIN-INTERVAL-MS or above MAX-INTERVAL-MS.
+  (def BG-ERR-BAD-INTERVAL () -> i64 2)
+  ;; Code 3: the owner has MAX-JOBS-PER-OWNER jobs.
+  (def BG-ERR-OWNER-FULL () -> i64 3)
+  ;; Code 4: there are MAX-JOBS-GLOBAL jobs.
+  (def BG-ERR-GLOBAL-FULL () -> i64 4)
+  ;; Code 5: the owner has no job with this id.
+  (def BG-ERR-NOT-FOUND () -> i64 5)
+  ;; Code 6: this run has already ended.
+  (def BG-ERR-STALE-RUN () -> i64 6)
+  ;; Code 7: an owner may not drop a job to escape its backoff.
+  (def BG-ERR-BACKOFF () -> i64 7)
+  ;; Code 11: a negative, out-of-range or regressing timestamp refused before the clock moves,
+  ;; or a due job whose kill stamp would pass MAX-TS-MS. The horizon report comes after a valid
+  ;; clock advance, so its state keeps the moved clock and every start that advance allows.
+  (def BG-ERR-REGRESSIVE-TS () -> i64 11)
+  ;; Code 12: the stored clock is poisoned or was never reported.
+  (def BG-ERR-BAD-CLOCK () -> i64 12)
+  ;; Code 14: the next job or run id reached MAX-ID. Unreachable in practice.
+  (def BG-ERR-ID-EXHAUSTED () -> i64 14)
+
+  ;; Gate 28: dead letter.
+  (def BG-DENY-DEAD () -> i64 28)
+  ;; Gate 29: already running.
+  (def BG-DENY-RUNNING () -> i64 29)
+  ;; Gate 30: next-ms has not come yet.
+  (def BG-DENY-NOT-DUE () -> i64 30)
+  ;; Gate 31: the owner is running another job.
+  (def BG-DENY-OWNER-BUSY () -> i64 31)
+  ;; Gate 32: MAX-RUNNING jobs are running.
+  (def BG-DENY-GLOBAL-BUSY () -> i64 32)
+  ;; Gate 33: the owner has used its quota.
+  (def BG-DENY-QUOTA () -> i64 33)
+  ;; Gate 36: the job awaits teardown confirmation.
+  (def BG-DENY-TEARDOWN () -> i64 36)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Records
+  ;; ---------------------------------------------------------------------------
+
+  ;; One scheduled job. run-id, start-ms and limit-ms are 0 unless it is running or awaiting teardown. retries counts
+  ;; timeouts in a row. While awaiting teardown, td-status is the status to take on confirmation, td-remove drops the
+  ;; job then, and next-ms holds the wait in milliseconds, not an absolute time.
+  (struct BgJob
+    (job-id i64)
+    (owner str)
+    (system bool)
+    (periodic bool)
+    (interval-ms i64)
+    (status i64)
+    (next-ms i64)
+    (retries i64)
+    (run-id i64)
+    (start-ms i64)
+    (limit-ms i64)
+    (outcome i64)
+    (td-status i64)
+    (td-remove bool))
+
+  ;; Run time charged to a user owner. It counts until QUOTA-WINDOW-MS after end-ms.
+  (struct BgCharge
+    (owner str)
+    (end-ms i64)
+    (ms i64))
+
+  ;; The whole queue. next-id numbers both jobs and runs, so no id is ever used twice. jobs are in id order.
+  ;; clock-ok comes only from bge-report-clock: nil until a good report arrives, and cleared again on any bad
+  ;; or regressing report. Every run follows at least 60 s of waiting in one of 24 job slots, so charges never
+  ;; hold more than 1464 records.
+  (struct BgState
+    (now-ms i64)
+    (sched-epoch i64)
+    (next-id i64)
+    (clock-ok bool)
+    (jobs (list BgJob))
+    (charges (list BgCharge)))
+
+  ;; Next state, result code, and a value: a new job id, or the number of jobs started or removed.
+  (struct BgResult
+    (state BgState)
+    (code i64)
+    (value i64))
+
+  ;; Boot state: no clock reported. Nothing is admitted or started until the host reports a live clock.
+  (def bge-init () -> BgState
+    (make-BgState 0 1 1 nil nil nil))
+
+  ;; Test-only: move next-id forward to n, never backwards. The raw bgstate-with-next-id setter stays private so no
+  ;; caller can rewind the counter and reuse an id; only the test suite calls this to reach the exhausted boundary.
+  ;; The production host must never call it.
+  (def bge-test-next-id-at-least ((st BgState) (n i64)) -> BgState
+    (if (fx>= n (bgstate-next-id st)) (bgstate-with-next-id st n) st))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Queries
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when bytes i and up of s are printable ASCII without spaces.
+  (def- printable-from? ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (and (fx> (byte s i) 32) (fx< (byte s i) 127) (printable-from? s (fx+ i 1)))))
+
+  ;; True for an id of 1 to MAX-OWNER-ID-LEN printable bytes, the only ids that jobs can hold.
+  (def- valid-owner? ((owner str)) -> bool
+    (and (fx> (len owner) 0) (fx<= (len owner) (MAX-OWNER-ID-LEN)) (printable-from? owner 0)))
+
+  ;; True when owner starts with sys. in any letter case.
+  (def- sys-prefix? ((owner str)) -> bool
+    (and (fx>= (len owner) 4)
+         (or (fx= (byte owner 0) 115) (fx= (byte owner 0) 83))
+         (or (fx= (byte owner 1) 121) (fx= (byte owner 1) 89))
+         (or (fx= (byte owner 2) 115) (fx= (byte owner 2) 83))
+         (fx= (byte owner 3) 46)))
+
+  ;; True when j is running.
+  (def- running? ((j BgJob)) -> bool
+    (fx= (bgjob-status j) (JOB-RUNNING)))
+
+  ;; True when j is awaiting teardown confirmation.
+  (def- teardown? ((j BgJob)) -> bool
+    (fx= (bgjob-status j) (JOB-TEARDOWN)))
+
+  ;; True when j holds a running slot: running, or ended but not yet torn down.
+  (def- busy? ((j BgJob)) -> bool
+    (or (running? j) (teardown? j)))
+
+  ;; Count the jobs in xs that satisfy f.
+  (def- count-jobs ((f (fn (BgJob) bool)) (xs (list BgJob)) (n i64)) -> i64
+    (if (null xs) n (count-jobs f (cdr xs) (if (f (car xs)) (fx+ n 1) n))))
+
+  ;; Job job-id in xs, or nil.
+  (def- find-in ((job-id i64) (xs (list BgJob))) -> (? BgJob)
+    (cond
+      ((null xs) nil)
+      ((fx= job-id (bgjob-job-id (car xs))) (car xs))
+      (t (find-in job-id (cdr xs)))))
+
+  ;; Job job-id, or nil.
+  (def bge-find-job ((st BgState) (job-id i64)) -> (? BgJob)
+    (find-in job-id (bgstate-jobs st)))
+
+  ;; Running jobs of xs in the same order.
+  (def- running-in ((xs (list BgJob)) (acc (list BgJob))) -> (list BgJob)
+    (cond
+      ((null xs) (reverse acc))
+      ((running? (car xs)) (running-in (cdr xs) (cons (car xs) acc)))
+      (t (running-in (cdr xs) acc))))
+
+  ;; Jobs that should have a worker now, in id order.
+  (def bge-running ((st BgState)) -> (list BgJob)
+    (running-in (bgstate-jobs st) nil))
+
+  ;; Sum the charges of owner in xs.
+  (def- sum-charges ((owner str) (xs (list BgCharge)) (n i64)) -> i64
+    (cond
+      ((null xs) n)
+      ((equal owner (bgcharge-owner (car xs))) (sum-charges owner (cdr xs) (fx+ n (bgcharge-ms (car xs)))))
+      (t (sum-charges owner (cdr xs) n))))
+
+  ;; Pending run time of owner in xs: each teardown job counts from its start to now, at least 1 ms and at most the
+  ;; whole quota, exactly as its charge will when teardown is confirmed.
+  (def- sum-pending ((st BgState) (owner str) (xs (list BgJob)) (n i64)) -> i64
+    (cond
+      ((null xs) n)
+      ((and (teardown? (car xs)) (equal owner (bgjob-owner (car xs))) (not (bgjob-system (car xs))))
+       (let ((ms (fx- (bgstate-now-ms st) (bgjob-start-ms (car xs)))))
+         (sum-pending st owner (cdr xs)
+                      (fx+ n (cond ((fx< ms 1) 1) ((fx> ms (QUOTA-MS)) (QUOTA-MS)) (t ms))))))
+      (t (sum-pending st owner (cdr xs) n))))
+
+  ;; Run time charged to owner in the current window, plus every run awaiting teardown.
+  (def bge-owner-used-ms ((st BgState) (owner str)) -> i64
+    (fx+ (sum-charges owner (bgstate-charges st) 0)
+         (sum-pending st owner (bgstate-jobs st) 0)))
+
+  ;; How long j may run: MAX-RUN-MS, or what is left of its owner quota.
+  (def- limit-for ((st BgState) (j BgJob)) -> i64
+    (let ((left (fx- (QUOTA-MS) (bge-owner-used-ms st (bgjob-owner j)))))
+      (if (or (bgjob-system j) (fx> left (MAX-RUN-MS))) (MAX-RUN-MS) left)))
+
+  ;; True when starting j now would need a stamp beyond MAX-TS-MS to see its kill.
+  (def- would-overflow? ((st BgState) (j BgJob)) -> bool
+    (fx>= (fx+ (bgstate-now-ms st) (limit-for st j)) (MAX-TS-MS)))
+
+  ;; Why j may not start, or BG-OK. The job's own status comes first, then the adapter gate, then time and
+  ;; capacity. Busy counts running and teardown jobs, so a reserved slot is never reused before teardown is
+  ;; confirmed. A system job takes MAX-RUNNING as its user-slot limit, so it can use the reserved daemon slot;
+  ;; the global limit still applies to every job.
+  (def- job-gate ((st BgState) (j BgJob) (gate (fn (BgJob) i64))) -> i64
+    (let ((env (gate j)) (owner (bgjob-owner j)) (jobs (bgstate-jobs st)) (sys (bgjob-system j)))
+      (cond
+        ((teardown? j) (BG-DENY-TEARDOWN))
+        ((running? j) (BG-DENY-RUNNING))
+        ((fx= (bgjob-status j) (JOB-DEAD-LETTERED)) (BG-DENY-DEAD))
+        ((not (fx= env (BG-OK))) env)
+        ((fx> (bgjob-next-ms j) (bgstate-now-ms st)) (BG-DENY-NOT-DUE))
+        ((fx> (count-jobs (lambda ((x BgJob)) -> bool (and (busy? x) (equal owner (bgjob-owner x)))) jobs 0) 0)
+         (BG-DENY-OWNER-BUSY))
+        ((fx>= (count-jobs (lambda ((x BgJob)) -> bool (and (busy? x) (not (bgjob-system x)))) jobs 0)
+             (if sys (MAX-RUNNING) (MAX-RUNNING-USER)))
+         (BG-DENY-GLOBAL-BUSY))
+        ((fx>= (count-jobs (lambda ((x BgJob)) -> bool (busy? x)) jobs 0) (MAX-RUNNING)) (BG-DENY-GLOBAL-BUSY))
+        ((and (not sys) (fx>= (bge-owner-used-ms st owner) (QUOTA-MS))) (BG-DENY-QUOTA))
+        (t (BG-OK)))))
+
+  ;; Why job job-id would not start at the current clock, or BG-OK. A poisoned or unreported clock reports
+  ;; BG-ERR-BAD-CLOCK before any job lookup, so no adapter wakeup sees BG-OK on a bad clock. A missing job
+  ;; reports BG-ERR-NOT-FOUND. A job that would otherwise start reports BG-ERR-ID-EXHAUSTED when the next id
+  ;; is saturated and BG-ERR-REGRESSIVE-TS when its kill stamp would exceed MAX-TS-MS, matching bge-tick.
+  (def bge-gate ((st BgState) (job-id i64) (gate (fn (BgJob) i64))) -> i64
+    (if (not (bgstate-clock-ok st))
+      (BG-ERR-BAD-CLOCK)
+      (let ((j (bge-find-job st job-id)))
+        (if (null j)
+          (BG-ERR-NOT-FOUND)
+          (let ((g (job-gate st j gate)))
+            (cond
+              ((not (fx= g (BG-OK))) g)
+              ((fx>= (bgstate-next-id st) (MAX-ID)) (BG-ERR-ID-EXHAUSTED))
+              ((would-overflow? st j) (BG-ERR-REGRESSIVE-TS))
+              (t (BG-OK))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Ending runs and moving the clock
+  ;; ---------------------------------------------------------------------------
+
+  ;; Replace the job with j's id by j.
+  (def- put-in ((j BgJob) (xs (list BgJob)) (acc (list BgJob))) -> (list BgJob)
+    (if (null xs)
+      (reverse acc)
+      (put-in j (cdr xs) (cons (if (fx= (bgjob-job-id j) (bgjob-job-id (car xs))) j (car xs)) acc))))
+
+  ;; State with job j replaced.
+  (def- put-job ((st BgState) (j BgJob)) -> BgState
+    (bgstate-with-jobs st (put-in j (bgstate-jobs st) nil)))
+
+  ;; Copy xs without job job-id.
+  (def- drop-in ((job-id i64) (xs (list BgJob)) (acc (list BgJob))) -> (list BgJob)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= job-id (bgjob-job-id (car xs))) (drop-in job-id (cdr xs) acc))
+      (t (drop-in job-id (cdr xs) (cons (car xs) acc)))))
+
+  ;; State without job job-id.
+  (def- drop-job ((st BgState) (job-id i64)) -> BgState
+    (bgstate-with-jobs st (drop-in job-id (bgstate-jobs st) nil)))
+
+  ;; Milliseconds that j has been running.
+  (def- elapsed-ms ((st BgState) (j BgJob)) -> i64
+    (fx- (bgstate-now-ms st) (bgjob-start-ms j)))
+
+  ;; Charge a teardown job at confirmation time: at least 1 ms and at most the whole quota, end at now.
+  (def- charge-teardown ((st BgState) (j BgJob)) -> BgState
+    (let ((ms (elapsed-ms st j)))
+      (if (bgjob-system j)
+        st
+        (bgstate-with-charges st
+                              (cons (make-BgCharge (bgjob-owner j) (bgstate-now-ms st)
+                                                   (cond ((fx< ms 1) 1) ((fx> ms (QUOTA-MS)) (QUOTA-MS)) (t ms)))
+                                    (bgstate-charges st))))))
+
+  ;; Job j with its run ended, awaiting teardown. next-ms holds wait-ms, not an absolute time. The run id, start and
+  ;; limit stay, so the pending charge and the stale-run check keep working until confirmation.
+  (def- begin-teardown ((st BgState) (j BgJob) (status i64) (wait-ms i64) (retries i64) (outcome i64) (remove bool)) -> BgJob
+    (make-BgJob (bgjob-job-id j) (bgjob-owner j) (bgjob-system j) (bgjob-periodic j) (bgjob-interval-ms j)
+                (JOB-TEARDOWN) wait-ms retries (bgjob-run-id j) (bgjob-start-ms j) (bgjob-limit-ms j) outcome
+                status remove))
+
+  ;; Job j queued or dead-lettered after a confirmed teardown, wait-ms from the confirmation time. A next run whose
+  ;; whole run could not be seen before MAX-TS-MS becomes a dead letter instead of queueing unreachable work.
+  (def- end-run ((st BgState) (j BgJob) (status i64) (wait-ms i64) (retries i64) (outcome i64)) -> BgJob
+    (let ((next-ms (fx+ (bgstate-now-ms st) wait-ms)))
+      (if (fx>= (fx+ next-ms (MAX-RUN-MS)) (MAX-TS-MS))
+        (make-BgJob (bgjob-job-id j) (bgjob-owner j) (bgjob-system j) (bgjob-periodic j) (bgjob-interval-ms j)
+                    (JOB-DEAD-LETTERED) next-ms retries 0 0 0 outcome (JOB-QUEUED) nil)
+        (make-BgJob (bgjob-job-id j) (bgjob-owner j) (bgjob-system j) (bgjob-periodic j) (bgjob-interval-ms j)
+                    status next-ms retries 0 0 0 outcome (JOB-QUEUED) nil))))
+
+  ;; Job j killed after it ran past its limit. A run whose limit is below MAX-RUN-MS is a quota kill even when this
+  ;; tick observes it after MAX-RUN-MS: the quota deadline came first, so a late reconcile never turns due quota
+  ;; into a timeout retry. Only a run with the full MAX-RUN-MS limit counts as a timeout. The retry wait is
+  ;; os.boot_access os-ba-backoff-ms with attempt n - 1, base 60000 and cap 480000, which yields 60000, 120000,
+  ;; 240000 and 480000 for timeouts 1 to 4.
+  (def- kill-run ((st BgState) (j BgJob)) -> BgJob
+    (if (fx< (bgjob-limit-ms j) (MAX-RUN-MS))
+      (begin-teardown st j (JOB-QUEUED) (MIN-INTERVAL-MS) (bgjob-retries j) (OUT-QUOTA-KILLED) nil)
+      (let ((n (fx+ (bgjob-retries j) 1)))
+        (begin-teardown st j (if (fx> n (MAX-RETRIES)) (JOB-DEAD-LETTERED) (JOB-QUEUED))
+                        (ba/os-ba-backoff-ms (fx- n 1) (BACKOFF-BASE-MS) (BACKOFF-CAP-MS)) n (OUT-TIMEOUT-KILLED) nil))))
+
+  ;; Kill every job in xs that ran past its limit. Killed jobs await teardown; no charge is written yet.
+  (def- kill-overruns ((st BgState) (xs (list BgJob))) -> BgState
+    (cond
+      ((null xs) st)
+      ((and (running? (car xs)) (fx> (elapsed-ms st (car xs)) (bgjob-limit-ms (car xs))))
+       (kill-overruns (put-job st (kill-run st (car xs))) (cdr xs)))
+      (t (kill-overruns st (cdr xs)))))
+
+  ;; Copy the charges of xs that end after since-ms.
+  (def- charges-after ((since-ms i64) (xs (list BgCharge)) (acc (list BgCharge))) -> (list BgCharge)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx> (bgcharge-end-ms (car xs)) since-ms) (charges-after since-ms (cdr xs) (cons (car xs) acc)))
+      (t (charges-after since-ms (cdr xs) acc))))
+
+  ;; A timestamp the clock may move to: in range and not behind the current clock.
+  (def- clock-check ((st BgState) (now-ms i64)) -> i64
+    (cond
+      ((not (bgstate-clock-ok st)) (BG-ERR-BAD-CLOCK))
+      ((or (fx< now-ms 0) (fx> now-ms (MAX-TS-MS)) (fx< now-ms (bgstate-now-ms st))) (BG-ERR-REGRESSIVE-TS))
+      (t (BG-OK))))
+
+  ;; Move the clock to now-ms, forget old charges and kill overruns. Callers check clock-check first, so this never
+  ;; clamps, hides an overrun or moves backwards. Every operation reconciles in this order after the clock check.
+  (def- advance ((st BgState) (now-ms i64)) -> BgState
+    (let* ((st1 (bgstate-with-now-ms st now-ms))
+           (st2 (bgstate-with-charges st1 (charges-after (fx- now-ms (QUOTA-WINDOW-MS)) (bgstate-charges st1) nil))))
+      (kill-overruns st2 (bgstate-jobs st2))))
+
+  ;; Cancel the running jobs in xs that satisfy f. Each awaits teardown, then may run again after MIN-INTERVAL-MS.
+  (def- cancel-in ((st BgState) (f (fn (BgJob) bool)) (xs (list BgJob))) -> BgState
+    (cond
+      ((null xs) st)
+      ((and (running? (car xs)) (f (car xs)))
+       (cancel-in (put-job st
+                           (begin-teardown st (car xs) (JOB-QUEUED) (MIN-INTERVAL-MS) (bgjob-retries (car xs)) (OUT-CANCELLED) nil))
+                  f (cdr xs)))
+      (t (cancel-in st f (cdr xs)))))
+
+  ;; Cancel the running jobs that satisfy f and start a new epoch, even when none was running.
+  (def- cancel-runs ((st BgState) (f (fn (BgJob) bool))) -> BgState
+    (cancel-in (bgstate-with-sched-epoch st (fx+ (bgstate-sched-epoch st) 1)) f (bgstate-jobs st)))
+
+  ;; Cancel every running job, user and system, and start a new epoch. Clock poison uses this: no job may run
+  ;; unboundedly on an unverified clock.
+  (def- cancel-all-runs ((st BgState)) -> BgState
+    (cancel-runs st (lambda ((j BgJob)) -> bool t)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Jobs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Result with code and no value.
+  (def- done ((st BgState) (code i64)) -> BgResult
+    (make-BgResult st code 0))
+
+  ;; Add a job for an owner id that was already checked, or refuse it. User owners stop at MAX-JOBS-USER, so the
+  ;; reserved system slots stay free; system jobs stop only at MAX-JOBS-GLOBAL. A job whose first run and its kill
+  ;; stamp could not both be seen before MAX-TS-MS is refused as BG-ERR-REGRESSIVE-TS, so no unreachable work is
+  ;; ever queued.
+  (def- add-job ((st BgState) (owner str) (system bool) (periodic bool) (interval-ms i64)) -> BgResult
+    (let ((jobs (bgstate-jobs st)) (id (bgstate-next-id st)))
+      (cond
+        ((fx>= id (MAX-ID)) (done st (BG-ERR-ID-EXHAUSTED)))
+        ((or (fx< interval-ms (MIN-INTERVAL-MS)) (fx> interval-ms (MAX-INTERVAL-MS))) (done st (BG-ERR-BAD-INTERVAL)))
+        ((fx>= (fx+ (fx+ (bgstate-now-ms st) interval-ms) (MAX-RUN-MS)) (MAX-TS-MS)) (done st (BG-ERR-REGRESSIVE-TS)))
+        ((fx>= (count-jobs (lambda ((j BgJob)) -> bool (equal owner (bgjob-owner j))) jobs 0) (MAX-JOBS-PER-OWNER))
+         (done st (BG-ERR-OWNER-FULL)))
+        ((and (not system)
+              (fx>= (count-jobs (lambda ((j BgJob)) -> bool (not (bgjob-system j))) jobs 0) (MAX-JOBS-USER)))
+         (done st (BG-ERR-GLOBAL-FULL)))
+        ((fx>= (len jobs) (MAX-JOBS-GLOBAL)) (done st (BG-ERR-GLOBAL-FULL)))
+        (t (make-BgResult
+             (bgstate-with-next-id
+               (bgstate-with-jobs st
+                                  (append jobs
+                                          (list (make-BgJob id owner system periodic interval-ms
+                                                            (JOB-QUEUED) (fx+ (bgstate-now-ms st) interval-ms) 0 0 0 0
+                                                            (OUT-NONE) (JOB-QUEUED) nil))))
+               (fx+ id 1))
+             (BG-OK) id)))))
+
+  ;; Schedule a job for a user owner, whose id may not take a system name. It first runs interval-ms from now. A
+  ;; periodic job runs again interval-ms after each run. The value is the job id.
+  (def bge-schedule ((st BgState) (owner str) (periodic bool) (interval-ms i64) (now-ms i64)) -> BgResult
+    (let ((cc (clock-check st now-ms)))
+      (if (not (fx= cc (BG-OK)))
+        (done st cc)
+        (let ((st1 (advance st now-ms)))
+          (if (and (valid-owner? owner) (not (sys-prefix? owner)))
+            (add-job st1 owner nil periodic interval-ms)
+            (done st1 (BG-ERR-BAD-OWNER)))))))
+
+  ;; Schedule a job for a system daemon. User hosts must not be able to call this; the host must call it only for
+  ;; daemons it trusts, and a daemon owner must take a system name.
+  (def bge-schedule-system ((st BgState) (daemon str) (periodic bool) (interval-ms i64) (now-ms i64)) -> BgResult
+    (let ((cc (clock-check st now-ms)))
+      (if (not (fx= cc (BG-OK)))
+        (done st cc)
+        (let ((st1 (advance st now-ms)))
+          (if (and (valid-owner? daemon) (sys-prefix? daemon))
+            (add-job st1 daemon t periodic interval-ms)
+            (done st1 (BG-ERR-BAD-OWNER)))))))
+
+  ;; Job in xs that may start and has waited longest, or best. Equal waits go to the older job.
+  ;; A job whose kill stamp would pass MAX-TS-MS is skipped, so a horizon-blocked due job never
+  ;; starves a runnable job with a shorter limit that still fits before MAX-TS-MS.
+  (def- next-startable ((st BgState) (xs (list BgJob)) (best (? BgJob)) (gate (fn (BgJob) i64))) -> (? BgJob)
+    (cond
+      ((null xs) best)
+      ((and (or (null best) (fx< (bgjob-next-ms (car xs)) (bgjob-next-ms best)))
+            (fx= (job-gate st (car xs) gate) (BG-OK))
+            (not (would-overflow? st (car xs))))
+       (next-startable st (cdr xs) (car xs) gate))
+      (t (next-startable st (cdr xs) best gate))))
+
+  ;; True when some job in xs passes job-gate but is blocked only by the upper bound.
+  (def- any-overflow ((st BgState) (xs (list BgJob)) (gate (fn (BgJob) i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (fx= (job-gate st (car xs) gate) (BG-OK)) (would-overflow? st (car xs))) t)
+      (t (any-overflow st (cdr xs) gate))))
+
+  ;; Start job j now. Its limit is limit-for. Callers refuse to start when that limit would reach MAX-TS-MS.
+  (def- start-job ((st BgState) (j BgJob)) -> BgState
+    (let ((limit (limit-for st j)) (id (bgstate-next-id st)))
+      (bgstate-with-next-id
+        (put-job st
+                 (make-BgJob (bgjob-job-id j) (bgjob-owner j) (bgjob-system j) (bgjob-periodic j) (bgjob-interval-ms j)
+                             (JOB-RUNNING) (bgjob-next-ms j) (bgjob-retries j) id (bgstate-now-ms st) limit
+                             (bgjob-outcome j) (JOB-QUEUED) nil))
+        (fx+ id 1))))
+
+  ;; Start jobs until no more may start. n counts them. A saturated next-id reports that code when a startable
+  ;; job is waiting for an id. A kill stamp beyond MAX-TS-MS never starts the blocked job, but every runnable
+  ;; shorter-limit job still starts first; only then does a still-blocked due job report 11, matching bge-gate.
+  (def- start-jobs ((st BgState) (n i64) (gate (fn (BgJob) i64))) -> BgResult
+    (let ((j (next-startable st (bgstate-jobs st) nil gate)))
+      (cond
+        ((null j) (if (any-overflow st (bgstate-jobs st) gate)
+                      (make-BgResult st (BG-ERR-REGRESSIVE-TS) n)
+                      (make-BgResult st (BG-OK) n)))
+        ((fx>= (bgstate-next-id st) (MAX-ID)) (make-BgResult st (BG-ERR-ID-EXHAUSTED) n))
+        (t (start-jobs (start-job st j) (fx+ n 1) gate)))))
+
+  ;; Kill overruns and start every job that may run at now-ms under gate. The value is the number of jobs started.
+  ;; The clock is checked before the clock moves, so a bad clock starts nothing. A 11 from a horizon-blocked due
+  ;; job reports it after the valid advance, so the clock and every start that advance allows stay in the state.
+  (def bge-tick ((st BgState) (now-ms i64) (gate (fn (BgJob) i64))) -> BgResult
+    (let ((cc (clock-check st now-ms)))
+      (if (not (fx= cc (BG-OK))) (done st cc) (start-jobs (advance st now-ms) 0 gate))))
+
+  ;; Report that run run-id of the owner's job finished its work. A run that was killed or cancelled first is
+  ;; refused. The run moves to teardown-pending; its slot and pending charge stay accounted until
+  ;; bge-confirm-teardown.
+  (def bge-complete ((st BgState) (owner str) (job-id i64) (run-id i64) (now-ms i64)) -> BgResult
+    (let ((cc (clock-check st now-ms)))
+      (if (not (fx= cc (BG-OK)))
+        (done st cc)
+        (let* ((st1 (advance st now-ms)) (j (bge-find-job st1 job-id)))
+             (cond
+               ((or (null j) (not (equal owner (bgjob-owner j)))) (done st1 (BG-ERR-NOT-FOUND)))
+               ((or (not (running? j)) (not (fx= run-id (bgjob-run-id j)))) (done st1 (BG-ERR-STALE-RUN)))
+               ((bgjob-periodic j)
+                (done (put-job st1 (begin-teardown st1 j (JOB-QUEUED) (bgjob-interval-ms j) 0 (OUT-COMPLETED) nil)) (BG-OK)))
+               (t (done (put-job st1 (begin-teardown st1 j (JOB-QUEUED) 0 0 (OUT-COMPLETED) t)) (BG-OK))))))))
+
+  ;; Confirm that the host stopped the worker for run run-id. This closes the charge at now-ms and then queues the
+  ;; job for its pending wait, or drops it when the run ended as a removal. A second confirmation is stale.
+  (def bge-confirm-teardown ((st BgState) (owner str) (job-id i64) (run-id i64) (now-ms i64)) -> BgResult
+    (let ((cc (clock-check st now-ms)))
+      (if (not (fx= cc (BG-OK)))
+        (done st cc)
+        (let* ((st1 (advance st now-ms)) (j (bge-find-job st1 job-id)))
+             (cond
+               ((or (null j) (not (equal owner (bgjob-owner j)))) (done st1 (BG-ERR-NOT-FOUND)))
+               ((or (not (teardown? j)) (not (fx= run-id (bgjob-run-id j)))) (done st1 (BG-ERR-STALE-RUN)))
+               ((bgjob-td-remove j) (done (drop-job (charge-teardown st1 j) job-id) (BG-OK)))
+               (t (done (put-job (charge-teardown st1 j)
+                                  (end-run st1 j (bgjob-td-status j) (bgjob-next-ms j) (bgjob-retries j) (bgjob-outcome j)))
+                        (BG-OK))))))))
+
+  ;; Remove a job at its owner's request. After a timeout this has to wait for next-ms, so that an owner cannot
+  ;; cancel and reschedule its way out of a backoff or a dead letter. A running job moves to teardown-pending and
+  ;; drops on confirmation; a job already awaiting teardown is marked for removal then, unless it carries retries:
+  ;; a timed-out or dead-lettered job in teardown keeps its backoff or retention, and cancelling it before
+  ;; confirmation is refused the same way, so teardown is not a backdoor around the penalty.
+  (def bge-cancel ((st BgState) (owner str) (job-id i64) (now-ms i64)) -> BgResult
+    (let ((cc (clock-check st now-ms)))
+      (if (not (fx= cc (BG-OK)))
+        (done st cc)
+        (let* ((st1 (advance st now-ms)) (j (bge-find-job st1 job-id)))
+          (cond
+            ((or (null j) (not (equal owner (bgjob-owner j)))) (done st1 (BG-ERR-NOT-FOUND)))
+            ((and (teardown? j) (fx> (bgjob-retries j) 0)) (done st1 (BG-ERR-BACKOFF)))
+            ((teardown? j)
+             (done (put-job st1 (begin-teardown st1 j (bgjob-td-status j) (bgjob-next-ms j) (bgjob-retries j)
+                                              (bgjob-outcome j) t))
+                   (BG-OK)))
+            ((and (not (running? j)) (fx> (bgjob-retries j) 0) (fx> (bgjob-next-ms j) (bgstate-now-ms st1)))
+             (done st1 (BG-ERR-BACKOFF)))
+            ((running? j)
+             (done (put-job st1 (begin-teardown st1 j (JOB-QUEUED) 0 (bgjob-retries j) (OUT-CANCELLED) t)) (BG-OK)))
+            (t (done (drop-job st1 job-id) (BG-OK))))))))
+
+  ;; Remove the jobs of owner in xs. Running and teardown jobs move to, or stay in, teardown-pending marked for
+  ;; removal; queued and dead jobs drop at once. n counts every job that will be gone after teardown.
+  (def- remove-in ((st BgState) (owner str) (xs (list BgJob)) (n i64)) -> BgResult
+    (cond
+      ((null xs) (make-BgResult st (BG-OK) n))
+      ((not (equal owner (bgjob-owner (car xs)))) (remove-in st owner (cdr xs) n))
+      ((running? (car xs))
+       (remove-in (put-job st (begin-teardown st (car xs) (JOB-QUEUED) 0 (bgjob-retries (car xs)) (OUT-CANCELLED) t))
+                  owner (cdr xs) (fx+ n 1)))
+      ((teardown? (car xs))
+       (remove-in (put-job st (begin-teardown st (car xs) (bgjob-td-status (car xs)) (bgjob-next-ms (car xs))
+                                            (bgjob-retries (car xs)) (bgjob-outcome (car xs)) t))
+                  owner (cdr xs) (fx+ n 1)))
+      (t (remove-in (drop-job st (bgjob-job-id (car xs))) owner (cdr xs) (fx+ n 1)))))
+
+  ;; Remove every job of an uninstalled owner. Its charges stay, so reinstalling a job starts fresh (no retries,
+  ;; no backoff, no dead letter) but still carries the old quota charge. The value is the number of jobs removed,
+  ;; counting teardown-pending jobs that drop on confirmation.
+  (def bge-remove-owner ((st BgState) (owner str) (now-ms i64)) -> BgResult
+    (let ((cc (clock-check st now-ms)))
+      (if (not (fx= cc (BG-OK))) (done st cc) (let ((st1 (advance st now-ms))) (remove-in st1 owner (bgstate-jobs st1) 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The clock
+  ;; ---------------------------------------------------------------------------
+
+  ;; Report the host clock. A good report (ok true with a stamp in 0..MAX-TS-MS that does not go backwards) moves
+  ;; the clock, kills overruns and clears the poison latch. Any other report poisons the clock: the latch is
+  ;; cleared and every running job (user and system) moves to teardown-pending with OUT-CANCELLED, so no job
+  ;; runs unboundedly on an unverified clock. A poisoned report returns BG-ERR-BAD-CLOCK, and a regressing
+  ;; good report returns BG-ERR-REGRESSIVE-TS; the poisoned state is kept either way.
+  (def bge-report-clock ((st BgState) (ok bool) (now-ms i64)) -> BgResult
+    (let* ((fresh (and (fx>= now-ms 0) (fx<= now-ms (MAX-TS-MS)) (fx>= now-ms (bgstate-now-ms st))))
+           (good (and ok fresh)))
+      (if good
+        (done (bgstate-with-clock-ok (advance st now-ms) t) (BG-OK))
+        (let* ((poison-entry (and (bgstate-clock-ok st) (not good)))
+               (st1 (bgstate-with-clock-ok st nil))
+               (st2 (if poison-entry (cancel-all-runs st1) st1)))
+          (done st2 (if (not ok) (BG-ERR-BAD-CLOCK) (BG-ERR-REGRESSIVE-TS)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical text and hashing
+  ;; ---------------------------------------------------------------------------
+
+  ;; "1" for true and "0" for false.
+  (def- b01 ((b bool)) -> str
+    (if b "1" "0"))
+
+  ;; A length-prefixed owner id, so no id can imitate a separator.
+  (def- canon-id ((s str)) -> str
+    (cat (str (len s)) ":" s))
+
+  ;; Append the canonical text of every job in xs to sb.
+  (def- canon-jobs ((xs (list BgJob)) (sb !strbuf)) -> !strbuf
+    (if (null xs)
+      sb
+      (let ((j (car xs)))
+        (canon-jobs (cdr xs)
+                    (strbuf-push-str! sb
+                      (cat (str (bgjob-job-id j)) "," (canon-id (bgjob-owner j)) "," (b01 (bgjob-system j))
+                           (b01 (bgjob-periodic j)) "," (str (bgjob-interval-ms j)) "," (str (bgjob-status j)) ","
+                           (str (bgjob-next-ms j)) "," (str (bgjob-retries j)) "," (str (bgjob-run-id j)) ","
+                           (str (bgjob-start-ms j)) "," (str (bgjob-limit-ms j)) "," (str (bgjob-outcome j)) ","
+                           (str (bgjob-td-status j)) (b01 (bgjob-td-remove j)) ";"))))))
+
+  ;; Append the canonical text of every charge in xs to sb.
+  (def- canon-charges ((xs (list BgCharge)) (sb !strbuf)) -> !strbuf
+    (if (null xs)
+      sb
+      (let ((c (car xs)))
+        (canon-charges (cdr xs)
+                       (strbuf-push-str! sb
+                         (cat (canon-id (bgcharge-owner c)) "," (str (bgcharge-end-ms c)) "," (str (bgcharge-ms c)) ";"))))))
+
+  ;; Text that holds every field of st, equal only for equal states. Tests compare it with the reference model.
+  (def bge-canon ((st BgState)) -> str
+    (let* ((head (cat "OS-BGJE-V1|" (str (bgstate-now-ms st)) "|" (str (bgstate-sched-epoch st)) "|"
+                      (str (bgstate-next-id st)) "," (b01 (bgstate-clock-ok st)) "|"))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 512) head))
+           ((s1 !strbuf) (strbuf-push-str! (canon-jobs (bgstate-jobs st) s0) "|")))
+      (strbuf-to-str (canon-charges (bgstate-charges st) s1))))
+
+  ;; Hex digit for n in 0 to 15.
+  (def- hex-nibble ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; Append the hex text of the bytes of s to sb.
+  (def- bytes-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nibble (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nibble (fxand b 15)))))
+        (bytes-hex-loop s (fx+ i 1) n s2))))
+
+  ;; Lowercase hex SHA-256 of s.
+  (def- sha256-hex ((s str)) -> str (let ((d (sha256 s))) (bytes-hex-loop d 0 (len d) (strbuf-new 64))))
+
+  ;; Fold the bytes of s with dual-lane 56-bit FNV-1a.
+  (def- str-fnv56-loop ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64
+    (if (fx>= i n) (fxor (fxshl (fxand h2 16777215) 32) (fxand h1 4294967295))
+      (let* ((b (byte s i))
+             (x1 (fxand (fx* (fxxor h1 b) 16777619) 4294967295))
+             (x2 (fxand (fx* (fxxor h2 (fx+ b 17)) 16777619) 4294967295)))
+        (str-fnv56-loop s (fx+ i 1) n x1 x2))))
+
+  ;; Dual-lane 56-bit FNV-1a of s.
+  (def- str-fnv1a-56 ((s str)) -> i64 (str-fnv56-loop s 0 (len s) 2166136261 2463534242))
+
+  ;; 56-bit FNV-1a hash of the canonical state.
+  (def bge-state-hash ((st BgState)) -> i64 (str-fnv1a-56 (bge-canon st)))
+
+  ;; 64-char hex SHA-256 of the canonical state.
+  (def bge-state-sha256 ((st BgState)) -> str (sha256-hex (bge-canon st))))

@@ -2265,6 +2265,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/os/run_os_whole_proof_test.aln`
 - `tests/os/svc/run_os_svc_wasm_test.aln`
 - `tests/os/svc/test_os_a11y.aln`
+- `tests/os/svc/test_os_bg_job_engine.aln`
 - `tests/os/svc/test_os_calendar.aln`
 - `tests/os/svc/test_os_comms_store.aln`
 - `tests/os/svc/test_os_keychain.aln`

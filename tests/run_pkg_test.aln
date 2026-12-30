@@ -12226,6 +12226,7 @@
       (ra run-modes "os.vfs_cap headless suite" "tests/os/svc/test_os_vfs_cap.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
       (ra run-modes "os.pkg_sandbox headless suite" "tests/os/svc/test_os_pkg_sandbox.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
       (ra run-modes "os.comms_store headless suite" "tests/os/svc/test_os_comms_store.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
+      (ra run-modes "os.bg_job_engine headless suite" "tests/os/svc/test_os_bg_job_engine.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
       (r run-marker-check "os.svc zero-import wasm32 -O2 + --caps none gate"
         ("build/alien-run" "--lib-dir" "lib" "tests/os/svc/run_os_svc_wasm_test.aln") nil "OS_SVC_WASM_TESTS_PASSED")))
     (sec "os_ui" '((ra run-modes "os.raster_2d headless suite" "tests/os/ui/test_os_raster_2d.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)

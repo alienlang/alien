@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/svc/run_os_svc_wasm_test.aln -- Zero-import Wasm32 (-O2) live execution, native-vs-Wasm32
-;;; hash parity, and --caps none verification for all 10 Wave U1 + U2 headless OS libraries:
-;;;   Wave U1 (lib/os/svc_mods/): os.calendar, os.a11y, os.notifications, os.power_thermal, os.vt100
+;;; hash parity, and --caps none verification for all 11 Wave U1 + U2 headless OS libraries:
+;;;   Wave U1 (lib/os/svc_mods/): os.calendar, os.a11y, os.notifications, os.power_thermal, os.bg_job_engine, os.vt100
 ;;;   Wave U2 (lib/os/net_mods/, lib/os/svc_mods/): os.net_policy, os.keychain, os.vfs_cap,
 ;;;     os.pkg_sandbox, os.comms_store.
 ;;;
@@ -243,6 +243,19 @@
           "    (fx+ (pt/pt-fps-cap st) (len (pt/power-thermal-sha256 st)))))\n"
           "(def u1-hash () -> i64 (pt/power-thermal-hash (run-state)))\n"
           "(def u1-sha56 () -> i64 (mix56 (pt/power-thermal-sha256 (run-state))))\n"))
+    ((equal name "bg_job_engine")
+     (cat "(import os.bg_job_engine :as b)\n"
+          (digest-mix-src)
+          "(def- allow-gate () -> (fn (b/BgJob) i64) (lambda ((j b/BgJob)) -> i64 0))\n"
+          "(def- run-state () -> b/BgState\n"
+          "  (let* ((s0 (b/bgresult-state (b/bge-report-clock (b/bge-init) t 0)))\n"
+          "         (s1 (b/bgresult-state (b/bge-schedule s0 \"mail\" t 60000 0))))\n"
+          "    (b/bgresult-state (b/bge-tick s1 60000 (allow-gate)))))\n"
+          "(def u1-smoke () -> i64\n"
+          "  (let ((st (run-state)))\n"
+          "    (fx+ (len (b/bge-running st)) (len (b/bge-state-sha256 st)))))\n"
+          "(def u1-hash () -> i64 (b/bge-state-hash (run-state)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (b/bge-state-sha256 (run-state))))\n"))
     (t
      (cat "(import os.vt100 :as vt)\n"
           (digest-mix-src)
@@ -264,12 +277,20 @@
     ((equal name "a11y") 64)
     ((equal name "notifications") 65)
     ((equal name "power_thermal") 109)
+    ((equal name "bg_job_engine") 65)
     ((equal name "vt100") 66)
     ((equal name "net_policy") 65)
     ((equal name "keychain") 64)
     ((equal name "vfs_cap") 64)
     ((equal name "pkg_sandbox") 65)
     (t 65)))
+
+;; Expected full parity line for bg_job_engine: smoke, 56-bit hash and mix56 of the SHA-256.
+;; This pins digest correctness on both targets, so a constant SHA-256 fails on native and Wasm alike.
+(def- expected-parity ((name str)) -> (? str)
+  (if (equal name "bg_job_engine")
+    "PARITY:65:60597423816191413:69922905497001438"
+    nil))
 
 ;; Pure --caps none Wasm32 export-c driver source for module name.
 (def- wasm-driver-src ((name str)) -> str
@@ -361,7 +382,10 @@
          (exp-pfx (cat "PARITY:" (str (expected-smoke name)) ":"))
          (_8 (need (and (fx>= (len nat-par) (len exp-pfx))
                         (equal (sub nat-par 0 (len exp-pfx)) exp-pfx))
-                   (cat name ": unexpected native parity line: " nat-par))))
+                   (cat name ": unexpected native parity line: " nat-par)))
+         (_8b (need (let ((exp-full (expected-parity name)))
+                      (or (null exp-full) (equal nat-par exp-full)))
+                    (cat name ": native parity is not the pinned known answer: " nat-par))))
     (if (null node-bin)
       (progn
         (print (cat "[SKIP] os." name " live wasm32 execution: node not found"))
@@ -376,7 +400,7 @@
                       (str lib-sz) " B, live=" (str drv-sz) " B (imports=0); Node.js " wasm-par))
           t)))))
 
-;; Run all ten module checks inside an isolated temporary directory and clean up.
+;; Run all eleven module checks inside an isolated temporary directory and clean up.
 (def- run-all ((alien str) (node-bin (? str)) (runner-js str) (td str)
                (mods (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (if (null mods)
@@ -385,7 +409,7 @@
       (check-one-module alien node-bin runner-js td (car mods))
       (run-all alien node-bin runner-js td (cdr mods)))))
 
-;; CLI entrypoint for zero-import Wasm32 compilation + live Node.js parity verification of all ten modules.
+;; CLI entrypoint for zero-import Wasm32 compilation + live Node.js parity verification of all eleven modules.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
          (node-bin (find-node))
@@ -393,7 +417,7 @@
          (_ (need (stringp td) "mktemp-dir failed"))
          (runner-js (cat td "/run_wasm.js"))
          (_js (need (sh/write-atomic runner-js (node-runner-js) nil) "write runner js failed"))
-         (mods (list "calendar" "a11y" "notifications" "power_thermal" "vt100"
+         (mods (list "calendar" "a11y" "notifications" "power_thermal" "bg_job_engine" "vt100"
                      "net_policy" "keychain" "vfs_cap" "pkg_sandbox" "comms_store"))
          (r (xa-try (lambda () (run-all alien node-bin runner-js td mods))))
          (_rm (sh/rm-rf td)))
