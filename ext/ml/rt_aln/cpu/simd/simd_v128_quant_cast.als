@@ -1,5 +1,13 @@
 ;;; Freestanding four-lane SSE2 / ARMv8 NEON-v2 row quantization.
-;;; Build with --allow-fp-simd --verify-ir, without --allow-static-mut.
+;;; Build with --allow-fp-simd --verify-ir, without --allow-static-mut, and
+;;; exactly one address selector:
+;;;
+;;;   --quoted-def v128-qcast-x64 for --target x86-64-linux and x86-64-none
+;;;   --quoted-def v128-qcast-a64 for --target aarch64-linux and aarch64-none
+;;;
+;;; Typed Alien-S has no arch-id query, so the caller picks address validation
+;;; at compile time and the selector must match --target. Omitting the
+;;; selector fails closed, because the file then contains no leaves.
 ;;; Destination first; non-null pointers are required even for n=0. No alignment
 ;;; required. Dimensions are [0,2^30); all declared endpoints and overlaps are
 ;;; checked before any empty return or write. Decode src and scale may overlap.
@@ -19,7 +27,46 @@
 ;;; by selecting scalar entry points. The Pure-Alien harness builds that scalar
 ;;; mirror from this source by replacing only the vector call sites, without
 ;;; changing arithmetic or adding state. This module cannot remember off.
+;;;
+;;; The exported pair checker is the only pointer validation in the file.
+;;; Every kernel submits each operand's full byte span to qc_pair_bad, which
+;;; reaches that checker, and that path tests null and both endpoints before
+;;; it treats any range as empty. No second wrap helper remains to drift from
+;;; the checker's rule. These exports take no capacities, so each span follows
+;;; n alone: absmax's destination and every scale span four bytes even for
+;;; n=0, while the row spans shrink to nothing.
+;;;
+;;; The x86-64 selector keeps the landed full 64-bit behavior unchanged. Null
+;;; means the address itself is zero and the kernels refuse it, no range may
+;;; reach 2^64, and different top bytes are different memory. Its exported
+;;; overlap checker still treats an empty range as overlapping nothing, even
+;;; at null, because only the kernels owe callers the null refusal.
+;;;
+;;; The AArch64 selector applies Top Byte Ignore (TBI), where the hardware
+;;; ignores bits[63:56]. Android MTE and HWASan tags such as 0xb4 and 0xb5
+;;; live in that byte, so validation untags every address copy with AND
+;;; 0x00ffffffffffffff before the null, range and overlap tests below.
+;;; Untagged zero counts as null and is refused even for empty work or an
+;;; empty range. A span may end exactly at 2^56, but one byte past that limit
+;;; is refused. The same low 56 bits under 0xb4 versus 0xb5, or 0xb4 versus
+;;; untagged, are the same memory. Loads and stores keep the caller's original
+;;; tagged pointer, because only the validation copies are untagged.
+;;;
+;;; A wrong selector is unsafe, not merely strict. The x64 definitions on
+;;; AArch64 would accept a tagged null, treat differently tagged aliases as
+;;; disjoint and then write codes or a scale over an unread input, and accept
+;;; a span crossing 2^56 whose accesses wrap in the low 56 bits. The a64
+;;; definitions on x86-64 would strip meaningful high bits, reject valid high
+;;; ranges, and conflate distinct addresses. Only the test suite builds the
+;;; a64 definitions for an x86-64 host, and only for checker cases plus
+;;; synthetic refused or empty calls that never dereference a tagged pointer.
+;;; Inner quoted forms start at column zero so the test fault mutator still works.
 
+;; Shared kernels. The matching address group below supplies qc_pair_bad and
+;; the exported checker, so this group is extracted only as part of
+;; v128-qcast-x64 or v128-qcast-a64.
+(def v128-qcast-common ()
+  '(
 ;; Return the stateless host dispatch decision, with no private writable cache.
 (def v128_quant_cast_init ((off i64)) -> i64
   (return (if (= off 0) 1 0)))
@@ -27,16 +74,6 @@
 ;; Both supported 64-bit architectures guarantee the SIMD baseline used here.
 (def v128_quant_cast_has_simd () -> i64
   (return 1))
-
-;; Reject either unsigned endpoint wrap before treating any range as empty.
-(def v128_quant_cast_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
-  (if (or (u> an (- -1 a)) (u> bn (- -1 b))) (return 1))
-  (if (or (= an 0) (= bn 0)) (return 0))
-  (return (if (and (u< a (+ b bn)) (u< b (+ a an))) 1 0)))
-
-;; Check an element count against remaining address space before multiplying it.
-(def- qc_wrap ((p u64) (n u64) (shift i64)) -> i64
-  (return (if (u> n (shr (- -1 p) shift)) 1 0)))
 
 ;; Raw magnitude order is exact IEEE order; preserve the first NaN unchanged.
 (def- qc_abs_scalar ((x (ptr f32)) (off i64) (n i64)) -> f32
@@ -204,21 +241,17 @@
 
 ;; Validate full declared ranges before empty output or integer-bit reduction.
 (def v128_row_absmax_f32 ((dst (ptr f32 mut)) (x (ptr f32)) (n i64)) -> i64
-  (if (or (ptr-null? dst) (ptr-null? x) (< n 0) (>= n 1073741824)) (return -1))
-  (if (or (= (call-leaf qc_wrap (ptr-addr dst) 1 2) 1)
-          (= (call-leaf qc_wrap (ptr-addr x) n 2) 1)) (return -1))
-  (if (= (call-leaf v128_quant_cast_check_overlap (ptr-addr dst) 4 (ptr-addr x) (* n 4)) 1) (return -1))
+  (if (or (< n 0) (>= n 1073741824)) (return -1))
+  (if (= (call-leaf qc_pair_bad (ptr-addr dst) 4 (ptr-addr x) (* n 4)) 1) (return -1))
   (ptr-put-f32! dst 0 (call-leaf qc_abs_vector x 0 n))
   (return 0))
 
 ;; Preflight all three ranges and nonfinite input before any scale or code write.
 (def v128_quantize_row_i8 ((dst (ptr u8 mut)) (scale (ptr f32 mut)) (x (ptr f32)) (n i64)) -> i64
-  (if (or (ptr-null? dst) (ptr-null? scale) (ptr-null? x) (< n 0) (>= n 1073741824)) (return -1))
-  (if (or (= (call-leaf qc_wrap (ptr-addr x) n 2) 1)
-          (= (call-leaf qc_wrap (ptr-addr scale) 1 2) 1)) (return -1))
-  (if (or (= (call-leaf v128_quant_cast_check_overlap (ptr-addr dst) n (ptr-addr x) (* n 4)) 1)
-          (= (call-leaf v128_quant_cast_check_overlap (ptr-addr scale) 4 (ptr-addr x) (* n 4)) 1)
-          (= (call-leaf v128_quant_cast_check_overlap (ptr-addr scale) 4 (ptr-addr dst) n) 1)) (return -1))
+  (if (or (< n 0) (>= n 1073741824)) (return -1))
+  (if (or (= (call-leaf qc_pair_bad (ptr-addr dst) n (ptr-addr x) (* n 4)) 1)
+          (= (call-leaf qc_pair_bad (ptr-addr scale) 4 (ptr-addr x) (* n 4)) 1)
+          (= (call-leaf qc_pair_bad (ptr-addr scale) 4 (ptr-addr dst) n) 1)) (return -1))
   (let* ((a f32 (call-leaf qc_abs_vector x 0 n)) (s f32 0.0))
     (if (>= (bit-and (f32->bits a) 2147483647) 2139095040) (return -1))
     (set! s (call-leaf qc_scale a 127.0))
@@ -228,12 +261,10 @@
 
 ;; Decode validates full output, input and scale spans; read-only alias is legal.
 (def- qc_decode ((dst (ptr f32 mut)) (src (ptr u8)) (scale (ptr f32)) (n i64) (i4 i64)) -> i64
-  (if (or (ptr-null? dst) (ptr-null? src) (ptr-null? scale) (< n 0) (>= n 1073741824)) (return -1))
-  (if (or (= (call-leaf qc_wrap (ptr-addr dst) n 2) 1)
-          (= (call-leaf qc_wrap (ptr-addr scale) 1 2) 1)) (return -1))
+  (if (or (< n 0) (>= n 1073741824)) (return -1))
   (let ((bytes i64 (if (= i4 1) (shr (+ n 1) 1) n)))
-    (if (or (= (call-leaf v128_quant_cast_check_overlap (ptr-addr dst) (* n 4) (ptr-addr src) bytes) 1)
-            (= (call-leaf v128_quant_cast_check_overlap (ptr-addr dst) (* n 4) (ptr-addr scale) 4) 1)) (return -1)))
+    (if (or (= (call-leaf qc_pair_bad (ptr-addr dst) (* n 4) (ptr-addr src) bytes) 1)
+            (= (call-leaf qc_pair_bad (ptr-addr dst) (* n 4) (ptr-addr scale) 4) 1)) (return -1)))
   (let* ((s f32 (ptr-load-f32 scale 0)) (u i64 (f32->bits s)) (a i64 (bit-and u 2147483647)))
     (if (or (>= a 2139095040) (and (not (= a 0)) (not (= (bit-and u 2147483648) 0)))) (return -1))
     (if (= n 0) (return 0))
@@ -262,10 +293,8 @@
 
 ;; Preflight the entire Q8_0 input before writing even the first block.
 (def v128_pack_q8_0_blocks ((dst (ptr u8 mut)) (x (ptr f32)) (n i64)) -> i64
-  (if (or (ptr-null? dst) (ptr-null? x) (< n 0) (>= n 1073741824) (not (= (bit-and n 31) 0))) (return -1))
-  (if (or (= (call-leaf qc_wrap (ptr-addr x) n 2) 1)
-          (u> (shr n 5) (udiv (- -1 (ptr-addr dst)) 34))) (return -1))
-  (if (= (call-leaf v128_quant_cast_check_overlap (ptr-addr dst) (* (shr n 5) 34) (ptr-addr x) (* n 4)) 1) (return -1))
+  (if (or (< n 0) (>= n 1073741824) (not (= (bit-and n 31) 0))) (return -1))
+  (if (= (call-leaf qc_pair_bad (ptr-addr dst) (* (shr n 5) 34) (ptr-addr x) (* n 4)) 1) (return -1))
   (if (= n 0) (return 0))
   (let ((a f32 (call-leaf qc_abs_vector x 0 n)))
     (if (>= (bit-and (f32->bits a) 2147483647) 2139095040) (return -1)))
@@ -282,16 +311,59 @@
 
 ;; Pack symmetric INT4 after full-range and integer nonfinite preflights.
 (def v128_pack_i4_sym ((dst (ptr u8 mut)) (scale (ptr f32 mut)) (x (ptr f32)) (n i64)) -> i64
-  (if (or (ptr-null? dst) (ptr-null? scale) (ptr-null? x) (< n 0) (>= n 1073741824)) (return -1))
-  (if (or (= (call-leaf qc_wrap (ptr-addr x) n 2) 1)
-          (= (call-leaf qc_wrap (ptr-addr scale) 1 2) 1)) (return -1))
+  (if (or (< n 0) (>= n 1073741824)) (return -1))
   (let ((bytes i64 (shr (+ n 1) 1)))
-    (if (or (= (call-leaf v128_quant_cast_check_overlap (ptr-addr dst) bytes (ptr-addr x) (* n 4)) 1)
-            (= (call-leaf v128_quant_cast_check_overlap (ptr-addr scale) 4 (ptr-addr x) (* n 4)) 1)
-            (= (call-leaf v128_quant_cast_check_overlap (ptr-addr scale) 4 (ptr-addr dst) bytes) 1)) (return -1)))
+    (if (or (= (call-leaf qc_pair_bad (ptr-addr dst) bytes (ptr-addr x) (* n 4)) 1)
+            (= (call-leaf qc_pair_bad (ptr-addr scale) 4 (ptr-addr x) (* n 4)) 1)
+            (= (call-leaf qc_pair_bad (ptr-addr scale) 4 (ptr-addr dst) bytes) 1)) (return -1)))
   (let* ((a f32 (call-leaf qc_abs_vector x 0 n)) (s f32 0.0))
     (if (>= (bit-and (f32->bits a) 2147483647) 2139095040) (return -1))
     (set! s (call-leaf qc_scale a 7.0))
     (call-leaf qc_encode4_vector dst x 0 n s)
     (ptr-put-f32! scale 0 s)
     (return 0)))
+))
+
+;; Full 64-bit address validation for x86-64 targets, unchanged in behavior
+;; from the landed definitions.
+(def v128-qcast-x64-addr ()
+  '(
+;; Reject either unsigned endpoint wrap before treating any range as empty.
+(def v128_quant_cast_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
+  (if (or (u> an (- -1 a)) (u> bn (- -1 b))) (return 1))
+  (if (or (= an 0) (= bn 0)) (return 0))
+  (return (if (and (u< a (+ b bn)) (u< b (+ a an))) 1 0)))
+
+;; Kernels refuse a null operand on either side, even for empty work, although
+;; the exported checker above keeps its landed empty-at-null answer.
+(def- qc_pair_bad ((a u64) (an u64) (b u64) (bn u64)) -> i64
+  (if (or (= a 0) (= b 0)) (return 1))
+  (return (call-leaf v128_quant_cast_check_overlap a an b bn)))
+))
+
+;; Top Byte Ignore address validation for AArch64 targets.
+(def v128-qcast-a64-addr ()
+  '(
+;; Untag both bases before any test, because the hardware ignores the top byte.
+;; Untagged zero is null even for an empty range, and comparing each length
+;; with the room below 2^56 allows an end exactly there while refusing one
+;; byte more, without ever forming a wrapping end address.
+(def v128_quant_cast_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
+  (let ((ua u64 (bit-and a 0x00ffffffffffffff)) (ub u64 (bit-and b 0x00ffffffffffffff)))
+    (if (or (= ua 0) (= ub 0)
+            (u> an (- 0x0100000000000000 ua))
+            (u> bn (- 0x0100000000000000 ub))) (return 1))
+    (if (or (= an 0) (= bn 0)) (return 0))
+    (return (if (and (u< ua (+ ub bn)) (u< ub (+ ua an))) 1 0))))
+
+;; The checker already refuses an untagged null, so the kernels need no second
+;; null rule that could drift from it.
+(def- qc_pair_bad ((a u64) (an u64) (b u64) (bn u64)) -> i64
+  (return (call-leaf v128_quant_cast_check_overlap a an b bn)))
+))
+
+;; Full x86-64 module: shared kernels plus 64-bit address validation.
+(def v128-qcast-x64 () (append (v128-qcast-common) (v128-qcast-x64-addr)))
+
+;; Full AArch64 module: the same kernels plus Top Byte Ignore validation.
+(def v128-qcast-a64 () (append (v128-qcast-common) (v128-qcast-a64-addr)))
