@@ -173,43 +173,51 @@
 (def- direct-body ((p i64) (tid i64) (pk i64)) -> (res/Result str i64)
   (if (fx= tid 2) (res/Err -10) (res/Ok (if (fx= tid 0) "" "xy"))))
 
-;; Stateful reads commit the same payload on both the arena and fallback paths.
-(def- direct-v2 ((p i64) (tid i64) (pk i64)) -> (pair (? i64) (res/Result str i64))
+;; A key of 0 leaves the payload alone, while a key of 1 hands back a payload to commit.
+(def- direct-stateful ((p i64) (tid i64) (pk i64)) -> (pair (? i64) (res/Result str i64))
   (cons (if (fx= pk 0) nil p) (direct-body p tid pk)))
 
-;; Range callbacks share the point-read oracle without changing the output contract.
-(def- direct-range ((p i64) (tid i64) (lo i64) (hi i64) (lim i64)) -> (res/Result str i64)
-  (direct-body p tid lo))
+;; Range reads share the point-read oracle, with lo deciding whether they update the payload.
+(def- direct-range ((p i64) (tid i64) (lo i64) (hi i64) (lim i64)) -> (pair (? i64) (res/Result str i64))
+  (direct-stateful p tid lo))
 
-;; Updated payloads force the non-arena branch of the stateful range emitter.
-(def- direct-range-v2 ((p i64) (tid i64) (lo i64) (hi i64) (lim i64)) -> (pair (? i64) (res/Result str i64))
-  (direct-v2 p tid lo))
-
-;; Preparation admits the arena point emitter; it has no storage failure to recover from.
+;; Preparation admits the arena point emitter at status 0, and it changes no payload.
 (def- direct-prep ((p i64) (tid i64) (pk i64)) -> (values (? i64) i64 i64 i64)
   (values nil 0 0 0))
 
-;; The point arena emitter has the same body oracle as ordinary point reads.
+;; Preparation can also commit a payload before the emitter runs at a nonzero status.
+(def- direct-prep-update ((p i64) (tid i64) (pk i64)) -> (values (? i64) i64 i64 i64)
+  (values p 1 0 0))
+
+;; The point arena emitter has the same body oracle as the other direct reads.
 (def- direct-emit ((p i64) (tid i64) (pk i64) (status i64) (o0 i64) (o1 i64)) -> (res/Result str i64)
   (direct-body p tid pk))
 
-;; Even table ids choose the stateless range arena; odd ids force the stateful fallback.
-(def- direct-stateless ((p i64) (tid i64)) -> bool (fx= (fxand tid 1) 0))
+;; A corrupt arena emit at status 0 makes the point read run its fallback instead.
+(def- direct-emit-corrupt ((p i64) (tid i64) (pk i64) (status i64) (o0 i64) (o1 i64)) -> (res/Result str i64)
+  (res/Err (sl/ADM-ABI-ERR-CORRUPT)))
+
+;; Stateless tables stay in the arena and discard any payload the scan hands back.
+(def- direct-stateless ((p i64) (tid i64)) -> bool t)
+
+;; Other tables rerun a payload-changing scan outside the arena so the change can commit.
+(def- direct-not-stateless ((p i64) (tid i64)) -> bool nil)
 
 ;; Vector exports carry the selector as their sid rather than a point key.
 (def- direct-export ((p i64) (sid i64)) -> (pair (? i64) (res/Result str i64))
-  (direct-v2 p sid 1))
+  (direct-stateful p sid 1))
 
-;; Invoke every public direct-read entry and both stateful range branches.
+;; Every kind runs a live direct-read entry: the point read plain, committing or falling back after a corrupt emit,
+;; and the range scan stateless or stateful, each with and without a payload change.
 (def- direct-call ((kind i64) (h i64) (tid i64) (dst int) (cap i64)) -> i64 !ffi
   (cond
-    ((fx= kind 0) (fl/r1-adm-get-pk h tid 0 dst cap direct-body))
-    ((fx= kind 1) (fl/r1-adm-range-pk h tid 0 9 9 dst cap direct-range))
-    ((fx= kind 2) (fl/r1-adm-get-pk-v2 h tid 1 dst cap direct-v2))
-    ((fx= kind 3) (fl/r1-adm-range-pk-v2 h tid 0 9 9 dst cap direct-range-v2))
-    ((fx= kind 4) (fl/r1-adm-range-pk-v2 h tid 1 9 9 dst cap direct-range-v2))
-    ((fx= kind 5) (fl/r1-adm-get-pk-arena h tid 0 dst cap direct-prep direct-emit direct-v2))
-    ((fx= kind 6) (fl/r1-adm-range-pk-arena h tid 0 9 9 dst cap direct-stateless direct-range-v2))
+    ((fx= kind 0) (fl/r1-adm-get-pk-arena h tid 0 dst cap direct-prep direct-emit direct-stateful))
+    ((fx= kind 1) (fl/r1-adm-range-pk-arena h tid 0 9 9 dst cap direct-stateless direct-range))
+    ((fx= kind 2) (fl/r1-adm-get-pk-arena h tid 1 dst cap direct-prep-update direct-emit direct-stateful))
+    ((fx= kind 3) (fl/r1-adm-range-pk-arena h tid 0 9 9 dst cap direct-not-stateless direct-range))
+    ((fx= kind 4) (fl/r1-adm-range-pk-arena h tid 1 9 9 dst cap direct-not-stateless direct-range))
+    ((fx= kind 5) (fl/r1-adm-get-pk-arena h tid 1 dst cap direct-prep direct-emit-corrupt direct-stateful))
+    ((fx= kind 6) (fl/r1-adm-range-pk-arena h tid 1 9 9 dst cap direct-stateless direct-range))
     (t (fe/r1-adm-vec-export h tid dst cap direct-export))))
 
 ;; NULL+0 empty success must never reach ffi-write-bytes, which rejects NULL even for zero bytes.
