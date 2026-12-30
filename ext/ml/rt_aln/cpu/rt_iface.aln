@@ -890,8 +890,9 @@
                  ((= hp 0)
                   (release-slot-idx! raw idx)
                   (err-val "ERR_OOM" "tensor host allocation failed"))
-                 ;; TensorSlot could not carry this address, and raising after the commit would strand the tensor.
-                 ((> hp (MAX-I64))
+                 ;; TensorSlot could not carry this range, and raising after the commit would strand the tensor.
+                 ;; Kernels form ptr + nbytes in fixnums, so the end has to fit as well as the start.
+                 ((> hp (- (MAX-I64) alloc-nb))
                   (release-slot-idx! raw idx)
                   (pool-put! raw hp alloc-nb)
                   (err-val "ERR_OOM" "tensor host address exceeds 60 bits"))
@@ -931,8 +932,9 @@
   ;; Atomically creates a tensor slot backed by an externally-owned host pointer (e.g.,
   ;; DLPack import or mmap view) with the borrowed flag set in the same commit step so no
   ;; window exists where rt-tensor-free! or rt-state-destroy! could free foreign memory.
-  ;; A negative pointer is refused before anything changes, also for an empty tensor. Pointers
-  ;; above MAX-I64 (>= 2^60) are refused with ERR_OOM instead of trapping on entry.
+  ;; A negative pointer is refused before anything changes, also for an empty tensor. A range
+  ;; whose end passes MAX-I64 is refused with ERR_OOM instead of trapping on entry, because
+  ;; kernels form ptr + nbytes in 61-bit fixnums.
   (def rt-tensor-alloc-borrowed! ((st RtState) (dtype i64) (shape (list int)) (host-ptr int))
       -> (pair sym any) !ffi
     (let* ((raw (rtstate-raw st))
@@ -948,7 +950,7 @@
          (err-val "ERR_INVALID_ARG" "null pointer for non-empty borrowed tensor"))
         ((< host-ptr 0)
          (err-val "ERR_INVALID_ARG" "negative borrowed pointer"))
-        ((> host-ptr (MAX-I64))
+        ((> host-ptr (- (MAX-I64) (* ne esz)))
          (err-val "ERR_OOM" "borrowed tensor address exceeds 60 bits"))
         (t
          ;; The handle comes first, so running out of handles leaves nothing to undo.

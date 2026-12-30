@@ -1008,8 +1008,12 @@
       (alias (args (shifted "i32" 3 300) "0" "0" "0"))
       (alias (args (shifted "i32" 3 16) "0" "0" "0"))
       (alias (args "0" (shifted "f32" 128 0) vn sm))
-      ;; Addresses no user mapping can have must not wrap around into an accepted range.
-      (alias (args "0" (borrowed e "f32" 6 1152921504606846960) vn sm))
+      ;; Addresses no user mapping can have must not wrap around into an accepted range. Six floats at
+      ;; 2^60 - 16 run past the fixnum range, so the borrowed allocator refuses that range now. The
+      ;; slot moves there directly instead, and KV_POOL_APPLY still has to refuse it on its own.
+      (let ((far (borrowed e "f32" 6 buf)))
+        (move! e far 1152921504606846960)
+        (alias (args "0" far vn sm)))
       (move! e v (fx+ buf 212))
       (alias (args "0" kn vn sm))
       (alias (args "0" "0" "0" "0"))
