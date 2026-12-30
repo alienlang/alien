@@ -60,7 +60,8 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
         it keeps the rights of the old one, so files with mode `0600` stay private. One that replaces none gets what
         `wal.bin` and `snap.bin` both allow, and `0600` when neither is there or a link is in its place. The group of a
         file can't be seen, so it gets no more rights than everybody has, unless the directory of the node is setgid
-        (`chmod g+s`). To protect a node altogether, protect the data directory (`chmod 700`). A new file that its owner
+        (`chmod g+s`). To protect a node altogether, protect the data directory (`chmod 700`). Whoever may write to it
+        can exchange the files at any time; a node only notices that while it writes one. A new file that its owner
         can't open, because of the umask and a failed `fchmod`, replaces none: the snapshot is refused, and the old
         files stay.
       - A node takes a snapshot by itself after 256 entries or 64 MiB of them. That shortens `wal.bin`, and holds up writes for

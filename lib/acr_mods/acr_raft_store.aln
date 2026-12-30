@@ -425,8 +425,8 @@
   ;; far as they are there: these two hold the keys and values. meta.bin holds none and doesn't count. When there is
   ;; neither, or when nobody can say, it is 0600.
   ;; The owner can always read and write a file. It belongs to whoever writes it, and to a group that can't be seen here.
-  ;; Only in a directory whose files get its group (setgid, 02000) can that be the group of the old one. Elsewhere the
-  ;; group gets no more than everybody has.
+  ;; So the group gets no more than everybody has. Only in a directory that is setgid (02000), whose group all new files get,
+  ;; are the rights of the group kept; whether the old file had that group isn't looked at.
   (def- mode-of ((dir str) (name str) (new bool)) -> i64 !fs
     (let* ((own (if new 0 (rights-of (cat dir "/" name)))) (d (fd-fstatat -100 dir 0))
            (r (if (fx= own -2) (both-allow dir (list "wal.bin" "snap.bin") -1) own)) (m (fxor (fxand (if (fx< r 0) 0 r) 127) 384)))
@@ -445,14 +445,21 @@
            (_ (if (or (fx< fd 0) (fx< mode 0)) 0 (fd-fchmod fd mode))))
       (if (and (fx= fd -17) (fx< u 0) (not (fx= u -2))) u fd)))
 
-  ;; True when path is a file that its owner may read and write, and that opens. A new one that got no rights in the end
-  ;; (fchmod failed) has what the umask left of 0600, which can be nothing. It must not take the place of a file that opens.
-  ;; For root every file opens, so the rights are looked at, too.
-  (def- opens-p ((path str)) -> bool !fs
-    (let* ((fd (fd-open path 66 0)) (m (rights-of path)) (_ (if (fx< fd 0) 0 (fd-close fd)))) (and (fx>= fd 0) (fx>= m 0) (fx= (fxand m 384) 384))))
+  ;; True when path is still a name of the open file fd.
+  (def- same-file-p ((fd i64) (path str)) -> bool !fs
+    (let ((a (fd-fstat fd)) (b (fd-fstatat -100 path 1)))
+      (and (vecp a) (vecp b) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)))))
+  ;; True when path leads to the new file fd, and its owner may read and write it and can open it. One that got no rights in
+  ;; the end (fchmod failed) has what the umask left of 0600, which can be nothing. It must not take the place of a file that
+  ;; opens. For root every file opens, so the rights are looked at, too.
+  (def- opens-p ((path str) (fd i64)) -> bool !fs
+    (let* ((g (fd-open path 66 0)) (a (fd-fstat fd)) (b (if (fx< g 0) -1 (fd-fstat g))) (_ (if (fx< g 0) 0 (fd-close g))))
+      (and (vecp a) (vecp b) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)) (fx= (fxand (at b 3) 384) 384))))
 
   ;; Atomically write data to the file name in dir via temp file -> append -> fdatasync -> rename -> fsync-dir, and return
-  ;; the descriptor that made it, which is at its end. After an error the temporary file is gone.
+  ;; the descriptor that made it, which is at its end. After an error the temporary file is gone. When somebody has put
+  ;; another file at one of the two names meanwhile, that is an error. Later nobody looks: whoever may write to the
+  ;; directory can always exchange its files.
   (def- write-kept ((dir str) (name str) (data str) (new bool)) -> (Result i64 str) (!fs !try)
     (let* ((path (cat dir "/" name))
            (tmp (cat path ".tmp"))
@@ -463,12 +470,13 @@
                 (cond
                   ((not (and (pwrite-all fd data 0) (fx>= (fd-fdatasync fd) 0)))
                    (cat "write/fsync failed: " tmp))
-                  ((not (opens-p tmp)) (cat "can't be opened: " tmp))
+                  ((not (opens-p tmp fd)) (cat "can't be opened, or was exchanged: " tmp))
                   (t
                    (let ((rn (xa-try (lambda () -> bool (sys-rename tmp path)))))
                      (cond ((not (and (vecp rn) (eq (at rn 0) 'ok) (at rn 1))) (cat "rename failed: " tmp " -> " path))
+                           ((not (same-file-p fd path)) (cat "was exchanged while it was written: " path))
                            ((fx>= (fd-fsync-dir dir) 0) "") (t (cat "fsync-dir failed: " dir))))))))
-          (if (equal why "") (Ok fd) (let ((_ (fd-close fd)) (_u (fd-unlinkat -100 tmp 0))) (Err why)))))))
+          (if (equal why "") (Ok fd) (let ((_u (if (same-file-p fd tmp) (fd-unlinkat -100 tmp 0) 0)) (_ (fd-close fd))) (Err why)))))))
   ;; The same for a file that nobody writes to afterwards.
   (def- write-atomic ((dir str) (name str) (data str) (new bool)) -> (Result bool str) (!fs !try)
     (match (write-kept dir name data new) ((Ok fd) (let ((_ (fd-close fd))) (Ok t))) ((Err e) (Err e))))
@@ -961,12 +969,8 @@
   ;; goes again, under its lock: it would keep out every later start.
   (def- new-lock ((p str)) -> i64 !fs
     (let ((fd (fd-open p 78 420)))
-      (if (or (fx< fd 0) (opens-p p)) fd
-        (progn (if (fx= (fd-flock fd 6) 0) (fd-unlinkat -100 p 0) 0) (fd-close fd) -13))))
-  ;; True when path is still a name of the open file fd.
-  (def- same-file-p ((fd i64) (path str)) -> bool !fs
-    (let ((a (fd-fstat fd)) (b (fd-fstatat -100 path 1)))
-      (and (vecp a) (vecp b) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)))))
+      (if (or (fx< fd 0) (opens-p p fd)) fd
+        (progn (if (and (fx= (fd-flock fd 6) 0) (same-file-p fd p)) (fd-unlinkat -100 p 0) 0) (fd-close fd) -13))))
 
   ;; Replay snapshot + metadata + WAL from dir and reject damage. An unfinished append at the end is cut off, unless a store
   ;; has the directory open or it can't be locked: then no file is changed.
