@@ -81,8 +81,8 @@
 
 ;; C names of the double's data symbols. `unused` is the one entry point that the other kind of run calls.
 (def- names ((unused str)) -> str
-  (cat "-Wl,--defsym=_dispatch_main_q=double_main_queue,--defsym=AM_SLAB_FEED=double_slab_feed,--defsym=AM_SLAB_COMPACT="
-       "double_slab_compact,--defsym=am_uikit_host_start=double_get,--defsym=AM_SLAB_MAX=double_slab_max,--defsym=UIContentSizeCategoryDidChangeNotification="
+  (cat "-Wl,--defsym=_dispatch_main_q=double_main_queue,--defsym=am_slab_feed=double_slab_feed,--defsym=am_slab_compact="
+       "double_slab_compact,--defsym=am_uikit_host_start=double_get,--defsym=am_slab_max=double_slab_max,--defsym=UIContentSizeCategoryDidChangeNotification="
        "double_size_category,--defsym=" unused "=double_get"))
 
 ;; Compiles of the objects that every run shares.
@@ -760,9 +760,11 @@
 ;; Builds and exercises the compiled constructor and the shipped SDK reader in the same Linux process.
 (def- check-layout ((cc (list str)) (tmp str)) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((exe (cat tmp "/host-layout")) (out (cat exe ".o")) (host (cat exe "-host.o")) (target (list "--target" "x86-64-linux"))
-         (object (lambda ((src str)) -> str (cat tmp "/layout-" (sh/basename src) ".o"))))
+         (object (lambda ((src str)) -> str (cat tmp "/layout-" (sh/basename src) ".o"))) (runtime (cat tmp "/am_runtime.o")))
     (build (append
       (list (job "real host" 120 (ib/host-argv "build/alien" "ext/touch/ios/am_ios_host.als" target host))
+            (job "runtime" 120 (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln"
+                                     "build/alien" "aot-release" "x86-64-linux" runtime))
             (alien "host layout probe" (append target (list "--strict-types" "--strict-c-abi" "--caps" "ffi,io" "--lib-dir" "lib"
                     "--lib-dir" (sdk-dir) "-O2" "--file" "tests/touch/ios_sdk/host_layout_probe.aln" "--out-obj" out))))
       (map-layout (lambda ((src str)) -> Job
@@ -770,7 +772,7 @@
                                      (if (s/ends-with src "/am_anim_abi.als") (list "--allow-fp-simd") nil)
                                      (list "--file" src "--out-obj" (object src)))))) (layout-leaves))))
     (build (list (job "real host layout link" 60 (append cc
-      (list "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "ext/touch/core/am_runtime.c" out host)
+      (list "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" runtime out host)
       (map-layout object (layout-leaves))
       (list "-Wl,--defsym=sel_registerName=layout_select_host,--defsym=am_sdk_s_msg_send=layout_msg_send" "-lpthread" "-lm" "-o" exe)))))
     (let* ((r (car (build (list (job "real host layout run" 30 (list exe))))))

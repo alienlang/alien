@@ -1,5 +1,5 @@
 ;;; C ABI records of the engine, for the Typed Alien-S files that reach them by offset. compile_layout.aln puts this file
-;;; before one of those. Keep field names and order as in am_runtime.h, am_runtime.c and the headers they include.
+;;; before one of those. Keep field names and order as in am_runtime.h and the headers it includes.
 ;;; test_layout_offsets.aln checks the full field inventory, field offsets and field sizes on each supported ABI, against C
 ;;; or, for a record that C does not declare, against fixed numbers. C bool is u8, the busy atomic has u32 layout (not atomic
 ;;; access), and the forward AmApp pointer in AmExecCtx is opaque to Alien-S.
@@ -190,7 +190,7 @@
 
 (struct-layout AmPrimPinned (id i64) (y i64))
 
-;; Trees, layout input, view nodes and the private NodeIdx of am_runtime.c.
+;; Trees, layout input, view nodes and the private NodeIdx of the runtime.
 (struct-layout AmWave3EnvBlock (safe_left i32) (safe_right i32) (keyboard_bot i32) (reserved u32))
 
 (struct-layout AmTreeHdr (magic u32) (node_count u32) (next_node_id u32) (main_root u32)
@@ -245,3 +245,11 @@
 
 (struct-layout NodeIdx (built u8) (ht (ptr u32 mut)) (cap u32) (tb (ptr u8 mut))
   (ev_ht (array (ptr u32 mut) 3)) (ev_cap u32))
+
+;; The words of one reconcile run, in the order of Rec in am_reconcile_leaf_s.als: what the runtime fills in,
+;; mostly byte offsets into the slab, then what it also reads back. The rest is the leaf's own. The reconcile
+;; suite compares every field of the two records.
+(struct-layout AmRec
+  (base u32) (old u32) (fresh u32) (mem u32) (mem_end u32) (patch u32) (cap u32) (scrolls u32) (scrolls_end u32) (views u32) (views_end u32) (edits u32) (edits_end u32) (staged u32) (ui u32)
+  (work u32) (epoch u32) (next_epoch u32) (seq u32) (full u32) (ops u32)
+  (inverse u32) (table u32) (mask u32) (matched u32) (moved u32) (scrolling u32) (order u32) (list u32) (listed u32) (at u32) (end u32) (sink u32))

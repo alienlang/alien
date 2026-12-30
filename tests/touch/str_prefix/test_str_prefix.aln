@@ -84,9 +84,10 @@
   (list "build/alien" "--target" tgt "--lib-dir" "lib" "--lib-dir" "tests/touch/c11" "--lib-dir" "tests/touch/str_prefix"
         "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2" "--file" (cat "tests/touch/str_prefix/" name ".aln") "--out-obj" obj))
 
-;; The core C sources.
-(def- core-names () -> (list str) (list "am_runtime"))
-(def- paths ((pre str) (xs (list str)) (post str)) -> (list str) (if (null xs) nil (cons (cat pre (car xs) post) (paths pre (cdr xs) post))))
+;; The runtime object of one mode and target. Trapping UBSan now covers the generated C11 app alone,
+;; because the runtime has no C left to instrument; Valgrind still runs the whole program.
+(def- runtime-cmd ((mode str) (tgt str) (obj str)) -> (list str)
+  (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" "build/alien" mode tgt obj))
 (def- cc-base ((clang str)) -> (list str)
   (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"))
 
@@ -138,7 +139,7 @@
       (write-file src (swap text (at f 1) (at f 2)))
       (+ (if (all-ok (at f 0)
                (list (leaf-cmd htgt "-Os" src obj)
-                     (link-host clang (list "-O2") dir (cat dir "/app_c11.o") obj (paths (cat dir "/") (core-names) ".o") (cdr objs) bridge bin)))
+                     (link-host clang (list "-O2") dir (cat dir "/app_c11.o") obj (list (cat dir "/am_runtime.o")) (cdr objs) bridge bin)))
            (must-fail (at f 0) "VM" (list bin (cat dir "/app.ambc") "1000")) 1)
          (run-faults clang dir htgt text (cdr fs) objs bridge)))))
 
@@ -161,7 +162,7 @@
     (write-file src (old-verifier (read-file "ext/touch/core/am_vm_leaf_s.als")))
     (if (all-ok "older verifier"
           (list (leaf-cmd htgt "-O2" src obj)
-                (link-host clang (list "-O2") dir (cat dir "/app_c11.o") (car objs) (paths (cat dir "/") (core-names) ".o")
+                (link-host clang (list "-O2") dir (cat dir "/app_c11.o") (car objs) (list (cat dir "/am_runtime.o"))
                            (cons (cadr objs) (cons (nth 2 objs) (cons obj (cdr (cddr (cdr objs)))))) bridge bin)))
       (+ (must-pass "older VM refuses the app" (list bin (cat dir "/app.ambc") "refuse"))
          (must-fail "current VM does not refuse the app" "load of" (list (cat dir "/host") (cat dir "/app.ambc") "refuse")))
@@ -170,8 +171,7 @@
 ;; VM and C11 AOT on the host.
 (def- check-host ((clang str) (dir str) (htgt str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((all (leaf-objs dir (leaves))) (rt (car all)) (objs (cdr all)) (app (cat dir "/app_c11.o")) (bc (cat dir "/app.ambc")) (bin (cat dir "/host"))
-         (rest (paths (cat dir "/") (core-names) ".o")) (srcs (paths "ext/touch/core/" (core-names) ".c"))
-         (compile (lambda ((n str)) -> (list str) (append (cc-base clang) (list "-O2" "-c" (cat "ext/touch/core/" n ".c") "-o" (cat dir "/" n ".o")))))
+         (rest (list (cat dir "/am_runtime.o")))
          (bridge (abi/objects (list "vtables" "vtable:adv_c11") htgt dir))
          (san (cat dir "/host_ubsan")) (vg (sh/which "valgrind")))
     (if (not (and (emit-c11 clang (list "-O2") dir "text prefix" "(str-slice-floor text start end)" "app_c11.o")
@@ -180,9 +180,9 @@
                   (emit-c11 clang (list "-O2") (cat dir "/strict") "text prefix" "(str-slice-bytes text start end)" "app_c11.o")
                   (all-ok "hosted build"
                (append (cons (driver-cmd htgt "str_prefix_host" (cat dir "/drv.o")) (leaf-cmds dir htgt (leaves)))
-                 (append (map-list compile (core-names))
+                 (append (list (runtime-cmd "dev" htgt (car rest)))
                    (list (link-host clang (list "-O2") dir app rt rest objs bridge bin)
-                         (link-host clang (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir (cat dir "/app_san.o") rt srcs objs bridge san)
+                         (link-host clang (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir (cat dir "/app_san.o") rt rest objs bridge san)
                          (link-host clang (list "-O2") dir (cat dir "/swapped/app_c11.o") rt rest objs bridge (cat bin "_swapped"))
                          (link-host clang (list "-O2") dir (cat dir "/strict/app_c11.o") rt rest objs bridge (cat bin "_strict"))))))))
       1
@@ -198,26 +198,18 @@
          (check-old-vm clang dir htgt all bridge)
          (check-header-and-flags clang)))))
 
-(def- map-list ((f (fn (str) (list str))) (xs (list str))) -> (list (list str))
-  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
-
 ;; Direct ARM64 and C11 AOT under qemu-aarch64, linked without a libc.
 (def- check-a64 ((clang str) (lld str) (qemu str) (dir str)) -> i64 (!io !fs !exec)
-  (let* ((d (cat dir "/a64")) (tgt "aarch64-linux") (five (list (car (leaves)) (cadr (leaves)) (nth 2 (leaves)) (nth 4 (leaves)) (nth 9 (leaves))))
-         (cc (lambda ((src str)) -> (list str)
-               (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-mno-outline-atomics" "-fno-builtin"
-                     "-Wall" "-Wextra" "-Werror" "-ffunction-sections" "-fdata-sections" "-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY"
-                     "-Iext/touch/core" "-c" src "-o" (cat d "/" (s/replace-all (s/replace-all src "/" "_") dir "") ".o"))))
-         (srcs (list "ext/touch/core/am_runtime.c"))
+  (let* ((d (cat dir "/a64")) (tgt "aarch64-linux") (five (list (car (leaves)) (cadr (leaves)) (nth 2 (leaves)) (nth 4 (leaves)) (nth 5 (leaves)) (nth 6 (leaves)) (nth 9 (leaves))))
          (kernel (list (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11" "--lib-dir" "tests/touch"
                              "tests/touch/c11/touch_abi_check.aln" clang)
                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                              "tests/touch/a64_parity_entry.aln" (cat d "/entry.o"))
                        (list "build/alien" "--alien-s" "--target" tgt "-O2" "--allow-static-mut" "--allow-extern-c"
                              "--file" "tests/touch/a64_parity_kernel.als" "--out-obj" (cat d "/kernel.o"))))
-         (cc-cmds (map-list cc srcs)) (cmds (append kernel cc-cmds))
+         (cmds (append kernel (list (runtime-cmd "free-aot-dev" tgt (cat d "/am_runtime.o")))))
          (objs (append (list (cat d "/drv.o") (cat d "/entry.o") (cat d "/kernel.o") (cat d "/app_c11.o"))
-                       (append (last-args cc-cmds) (leaf-objs d five))))
+                       (append (list (cat d "/am_runtime.o")) (leaf-objs d five))))
          (link (lambda ((app str)) -> (list str)
                  (append (list lld "-static" "--gc-sections" "-e" "_start" app) (append objs (list "-o" (cat d "/run")))))))
     (sh/mkdir-p d)
@@ -232,9 +224,6 @@
            (must-fail "exchanged arguments in the ARM64 app" "direct ARM64" (list qemu (cat d "/run"))) 1)
          (if (all-ok "AArch64 control" (list (funcall link (cat dir "/strict/app.o"))))
            (must-fail "strict slice in the ARM64 app" "direct ARM64 slice" (list qemu (cat d "/run"))) 1)))))
-(def- last-args ((cmds (list (list str)))) -> (list str)
-  (if (null cmds) nil (cons (car (reverse (car cmds))) (last-args (cdr cmds)))))
-
 (def- host-target () -> str !exec
   (let ((u (s/trim (cdr (exec (list "uname" "-sm"))))))
     (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux") (t ""))))

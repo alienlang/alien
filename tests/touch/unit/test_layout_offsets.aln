@@ -21,7 +21,7 @@
         "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth"
         "amvarlist" "amvarlistwindow" "amanimengine" "amanimout" "amspringconfig" "amprimsection" "amprimpinned"
         "amwave3envblock" "amtreehdr" "amtprop" "amtbind" "amtpresent" "ambcview"
-        "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj" "nodeidx"
+        "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj"
         "amherorect"))
 
 ;; The native handle and iOS host records are not part of the Wasm bridge.
@@ -32,11 +32,11 @@
 (def- native-headers () -> (list str)
   '("-include" "ext/touch/ios/am_ios_reconciler.h"))
 
-;; Records without a C declaration: heap headers, host and stream records, decay config, codec/layout scratch records,
-;; the AMBP op, and the measurement-cache slot that C keeps opaque.
+;; Records without a C declaration: heap headers, host and stream records, decay config, codec/layout scratch
+;; records, the AMBP op, the measurement-cache slot, and the runtime's own node index and reconcile run.
 (def- alien-records () -> (list str)
   '("amstrobj" "amvecobj" "amiosindexentry" "amnativeserviceargs" "amambpstreamreader" "amambshostgate"
-    "amdecayconfig" "ampw" "ammkey" "amflexitem" "amlazyin" "amlazyout" "ammentry" "ambpop"))
+    "amdecayconfig" "ampw" "ammkey" "amflexitem" "amlazyin" "amlazyout" "ammentry" "ambpop" "nodeidx" "amrec"))
 
 ;; Exact size and direct field inventory of the retired C codec and layout records.
 (def- scratch-rows ((w i64)) -> (list (tuple str i64 i64))
@@ -95,7 +95,15 @@
         (vec "ambpop.item_h" (+ 68 (* 2 w)) 4) (vec "ambpop.content_h" (+ 72 (* 2 w)) 8)
         (vec "ambpop.origin" (+ 80 (* 2 w)) 8) (vec "ambpop.restore" (+ 88 (* 2 w)) 8)
         (vec "ambpop.target" (+ 96 (* 2 w)) 8) (vec "ambpop.payload" (+ 104 (* 2 w)) w)
-        (vec "ambpop.payload_len" (+ 104 (* 3 w)) 4)))
+        (vec "ambpop.payload_len" (+ 104 (* 3 w)) 4)
+        (vec "nodeidx" -1 (* 8 w)) (vec "nodeidx.built" 0 1) (vec "nodeidx.ht" w w)
+        (vec "nodeidx.cap" (* 2 w) 4) (vec "nodeidx.tb" (* 3 w) w)
+        (vec "nodeidx.ev_ht" (* 4 w) (* 3 w)) (vec "nodeidx.ev_cap" (* 7 w) 4)))
+
+;; One reconcile run is 33 words in Rec's order; the reconcile suite compares the two records field by field,
+;; and these rows keep either one from drifting on its own.
+(def- rec-rows ((names (list str)) (i i64)) -> (list (tuple str i64 i64))
+  (if (null names) nil (cons (vec (cat "amrec." (car names)) (* 4 i) 4) (rec-rows (cdr names) (+ i 1)))))
 
 ;; The same rows as the bit facts that `layout` reads from debug info.
 (def- alien-facts ((rows (list (tuple str i64 i64))) (m (map str i64))) -> (map str i64)
@@ -169,12 +177,12 @@
         (progn (print (cat "[FAIL] " key ": " kind " reports " (str x) " bits, other layout reports " (str y)))
                (compare kind (cdr keys) a b (+ bad 1)))))))
 
-;; Capture Clang's record/member metadata, including otherwise unused types. am_runtime.c has the engine's private records
-;; and includes every header that declares the others.
+;; Capture Clang's record/member metadata, including otherwise unused types. The public header includes every
+;; header that declares a shared record; the runtime's private ones are pinned above.
 (def- clang-dump ((clang str) (target str) (header str) (flags (list str))) -> str (!exec !io)
   (let ((r (sh/exec-cmd (append (list clang (cat "--target=" target) "-ffreestanding" "-x" "c" "-g"
                                      "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-S" "-emit-llvm"
-                                     "-o" "-") flags (list header)) "")))
+                                     "-o" "-") flags (list "-include" header "/dev/null")) "")))
     (if (= (at r 0) 0) (at r 1) (progn (print-err (at r 2)) ""))))
 
 ;; These declarations are absent from the C headers in both release variants.
@@ -283,13 +291,17 @@
   (let* ((header (emit-layouts dir atgt)) (web (equal atgt "wasm32-none"))
          (all (append (records) (if web nil (native-records))))
          (c-flags (append flags (web-headers) (if web nil (native-headers))))
-         (dump (clang-dump clang ct "ext/touch/core/am_runtime.c" c-flags))
+         (dump (clang-dump clang ct "ext/touch/core/am_runtime.h" c-flags))
          (release (member "-DALIEN_TOUCH_RELEASE" flags))
          (wanted (if release (release-records all) all))
          (c (read-dump dump all)) (alien-dump (clang-dump clang ct header nil))
          (alien (read-dump alien-dump wanted)) (own (read-dump alien-dump (alien-records)))
          (word (if web 4 8))
-         (pinned (alien-facts (append (alien-rows word) (scratch-rows word)) (map))))
+         (pinned (alien-facts (append (alien-rows word) (scratch-rows word) (list (vec "amrec" -1 132))
+                                     (rec-rows (list "base" "old" "fresh" "mem" "mem_end" "patch" "cap" "scrolls" "scrolls_end"
+                                                     "views" "views_end" "edits" "edits_end" "staged" "ui" "work" "epoch"
+                                                     "next_epoch" "seq" "full" "ops" "inverse" "table" "mask" "matched"
+                                                     "moved" "scrolling" "order" "list" "listed" "at" "end" "sink") 0)) (map))))
         (if (not (and (complete? wanted c) (complete? wanted alien)))
           (progn (print (cat "[FAIL] " label ": a dump is empty or missing an engine record")) 1)
           (let ((bad (+ (compare "C" (map-keys c) c alien 0) (compare "Alien-S" (map-keys alien) alien c 0)

@@ -109,7 +109,7 @@ Acyclic, no umbrella module:
 
 ### 3.2.3 `MIR-Mob` String ISA, Fuel, Work-Unit, and Tier Arena Discipline
 
-- **Tier and fuel:** full kit apps target **`AM_SLAB_FEED`** (`256 KiB` frame arena, `am_runtime.c:206-218`; small fixtures fit `AM_SLAB_COMPACT` `128 KiB`) within `AM_MAX_FUEL_INSTR = 500,000` and `AM_MAX_WORK_UNITS = 1,000,000`. The single `500,000` per-turn fuel covers BOTH `update` and `view`, so max-cap `MIR-Mob` device builds (`64 B` title, `256 B` text, `256 B` URL) use lightweight views or stay well below caps (`AUD-OPUS-R5-2`).
+- **Tier and fuel:** full kit apps target **`AM_SLAB_FEED`** (`256 KiB` frame arena, `am_runtime_impl_s.als`, the slab tiers; small fixtures fit `AM_SLAB_COMPACT` `128 KiB`) within `AM_MAX_FUEL_INSTR = 500,000` and `AM_MAX_WORK_UNITS = 1,000,000`. The single `500,000` per-turn fuel covers BOTH `update` and `view`, so max-cap `MIR-Mob` device builds (`64 B` title, `256 B` text, `256 B` URL) use lightweight views or stay well below caps (`AUD-OPUS-R5-2`).
 - **Length-first ASCII guard:** `(<= (str-byte-len s) cap)` FIRST (`O(1)`), then `(= (str-byte-len s) (str-codepoints s))`.
 - **Routes:** `MIR-Mob` deep-link paths `<= 512 B` (single `/` split). `tk-compile-routes` enforces `<= 32` patterns, `<= 512 B`/pattern, and an `O(m)` pre-scan total ceiling `tk-max-route-table-bytes = 640 B` (used directly by `tk-nv-bytes-ok?`) BEFORE scanning pattern characters.
   - Every legal `<= 640 B` table with any legal `<= 512 B` path fits under `500,000` fuel even in raw `tk-match-routes` on 0%-cache worst cases: `640 B` `"X+Z*"` + `512 B` `"X+Z*"` path `455,400` fuel, `640 B` `"X+QZJ*"` + `512 B` `"X+QZJ*"` path `449,087` fuel (both `< 460,000`); `32 x 20 B = 640 B` nonperiodic LCG compile `149,644`; precompiled `tk-route-table-match` `10,649`.
@@ -121,12 +121,12 @@ Acyclic, no umbrella module:
 ### 3.2.4 Split Parity Matrices
 
 1. **`tests/touch_kit/test_parity.aln`:** Standard `lib/touch_kit/*.aln` vs `MIR-Mob` `lib/touch_kit/mob/*.aln` (and the Mode 2 JS mirror of `collapse-step`) on the pure/validated substrate + Swift/Kotlin reducer oracle fixtures.
-2. **`tests/touch_kit/test_device_caps.aln` + Wave 4 host suites:** real C11 `am_runtime.c` `-23` cap denial and host `-25` per-service denial on Web, iOS, Android.
+2. **`tests/touch_kit/test_device_caps.aln` + Wave 4 host suites:** real runtime `-23` cap denial and host `-25` per-service denial on Web, iOS, Android.
 
 ### 3.3 `AMST v1` State Preservation, Runtime-Instance Isolation, and Epoch-Keyed Reload Recovery
 
 - Maxima `AM_AMST_MAX_DEPTH = 64`, `AM_AMST_MAX_NODES = 100,000`, `AM_AMST_MAX_BYTES = 4 MiB` (subject to tier limits); snapshot overflow rejects the swap and falls back to a clean host cold restart.
-- **Runtime-instance binding:** a fresh runtime restarts at `code_epoch = 1`, `effect_id = 1` (`app_init_in` in `am_runtime.c`), so every adapter assigns a monotonic **`host_runtime_instance_id`** (`1, 2, 3, ...`).
+- **Runtime-instance binding:** a fresh runtime restarts at `code_epoch = 1`, `effect_id = 1` (`am_runtime_impl_s.als`), so every adapter assigns a monotonic **`host_runtime_instance_id`** (`1, 2, 3, ...`).
   - It invalidates the old instance (`active_instance_id` incremented) BEFORE cold restart, and binds every pending timer/native callback to `(origin_instance_id, origin_code_epoch, kind, effect_id)`; callbacks with `origin_instance_id !== active_instance_id` are dropped (Wave 4 tests a delayed callback after a restart reissued effect ID `1`).
 - **Probe-first epoch commit via `touch_kit.caps`:** `AM_EV_LIFECYCLE(FOREGROUND)` never triggers recovery. Dev hosts step `"touch_kit.caps"` `AM_EV_NATIVE_EVENT(arg0 = host_native_views_mask, arg1_u = committed_code_epoch)` on initial mount and on EVERY `code_epoch` commit (`FULL_RESET` and differential reloads keeping the probe node) BEFORE draining queued input.
   - Boot (`last_caps_epoch == 0`) records mask and epoch without recovery; a reload (`ev_epoch > last_caps_epoch`) updates `last_caps_epoch` and runs `toast-recover-after-reload` and `list-recover-after-reload` ONCE before any new-epoch input.
@@ -200,7 +200,7 @@ Every non-core host item has a stated invariant and a named Wave 4 test (`settle
 
 ### 5.1 Three-Layer Capability Model (Symbolic Constants)
 
-- **Layer 1 (core gate, `am_runtime.c:693-721`):** `p/AM-CAP-TIMER (1)`, `p/AM-CAP-HAPTIC (4)`, `p/AM-CAP-NATIVE (32)`; denial `p/AM-ERR-CAP-DENIED (-23)`.
+- **Layer 1 (core gate, `am_runtime_impl_s.als`):** `p/AM-CAP-TIMER (1)`, `p/AM-CAP-HAPTIC (4)`, `p/AM-CAP-NATIVE (32)`; denial `p/AM-ERR-CAP-DENIED (-23)`.
 - **Layer 2 (per-service host allowlist):** default-deny, enforced by the sole dispatcher in `ext/touch_kit/{web,ios,android}` (raw `make-effect 6 ...` -> `p/AM-ERR-POLICY-DENIED (-25)`; queued revocation -> zero side effects + single `-25`; post-restart callbacks dropped via `active_instance_id`).
 - **Layer 3 (advisory `KitCapSet`):** `KIT_CAP_NONE = 0`, `KIT_CAP_HAPTIC = 1` [req `4`], `KIT_CAP_SHARE = 2`, `KIT_CAP_CLIPBOARD = 4`, `KIT_CAP_OPEN_URL = 8`, `KIT_CAP_SECURE_STORE = 16`, `KIT_CAP_NOTIFY = 32` [all req `32`], `KIT_CAP_DEEP_LINK = 128` [req `0`].
 
@@ -271,7 +271,7 @@ Every `device-*` builder checks post-escape JSON `<= AM_NATIVE_EFF_BODY_MAX (8,1
 - **Wave 2:** `lib/touch_kit/{nav,sheet,forms,list,media,bundle}.aln`, `lib/touch_kit/mob/tk_{nav,sheet,forms,list,media}.aln` (`--caps none`).
   - Tests: `test_nav_collapse.aln` (`I_MOB_MIN`, `2^40` rebase, z-order, `SHEET -> ALERT`, `pop-to-root == 0`, push-then-stale-pop, allocator exhaustion); `test_forms_list.aln` (`vnode-shape-bad?` on `kit-text-field`, 1,000-item 2-col grid, one-shot pagination, Mode A + Mode B `tk-ticker` reload + queued-tap-before-probe); `test_bundle_admission.aln` (`CAPS`, `#!`, `<Ctor>`/`<Ctor>-p`/`make-<T>` re-checked on app edit).
 - **Wave 3:** `lib/touch_kit/{device,data}.aln` (`--caps none`), `lib/touch_kit/mob/tk_device.aln`, `examples/touch_kit_showcase/data_demo.aln` (`--caps fs,try`).
-  - Tests: `test_device_caps.aln` (shared raw-effect corpus, real `am_runtime.c` `-23`, `AM_SLAB_FEED` `< 256 KiB` composed-turn fuel/work/arena); `test_data_outbox.aln` (pure transitions vs `--caps fs,try` `DurableTier2Sync` `DiskTxnOk` + sync-failure-after-WAL-write, `n = 100/1000/5000` `O(1)` scaling, retry after 1,024-eviction); `test_parity.aln` (incl. the 24 shared host-policy URIs).
+  - Tests: `test_device_caps.aln` (shared raw-effect corpus, real runtime `-23`, `AM_SLAB_FEED` `< 256 KiB` composed-turn fuel/work/arena); `test_data_outbox.aln` (pure transitions vs `--caps fs,try` `DurableTier2Sync` `DiskTxnOk` + sync-failure-after-WAL-write, `n = 100/1000/5000` `O(1)` scaling, retry after 1,024-eviction); `test_parity.aln` (incl. the 24 shared host-policy URIs).
 - **Wave 4:** `ext/touch_kit/{web,ios,android}/`, `examples/touch_kit_showcase/` (AOT Web, Dev `AMDP v1` Web, `render_showcase_gif.aln`), `tests/touch_kit/test_zero_bloat.aln`, `tests/touch_kit/run_touch_kit_tests.aln` in `Makefile` (`test-touch-kit` + `test-touch`).
   - Run all Section 4.2 Wave 4 tests, Mode 2 JS mirror parity, `xcrun simctl` Mobile Safari verification, `render_showcase_gif.aln --check`, `docs/touch-kit.md` and dual `README.md` embeds.
   - Gates: `alien-fmt --check`, `sync-doc-links --check`, `check-test-hygiene`, `make check-perf-guard`, `examples/web/starter_api.aln --acr`, `STRICT_IP_HITS=0`, unanimous 3-LLM code audit (`0C/0H/0M`), land on `origin/main`.

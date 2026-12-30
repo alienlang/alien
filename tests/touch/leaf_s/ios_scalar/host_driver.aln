@@ -37,7 +37,7 @@
            (ios (sh/path-join root "ext/touch/ios"))
            (objects (append (abi/objects (list "ios") (host-target) wd) (host-objs root wd t)
                             (list obj (mock-lib-obj root wd)) (ensure-core-leaves root wd t)))
-           (sources (prefix-paths root (mock-host-srcs)))
+           (sources (list (abi/runtime "dev" (host-target) wd)))
            (driver (cat bin ".aln")) (drv (cat bin ".o")))
       (write-file driver (cat "(import ios_receipt_cases :as rc)\n"
         (if oom "(import ios_oom :as oom)\n(def main () -> i64 (!io !ffi) (if (= (len (sys-argv)) 1) (rc/run) (oom/run)))\n"

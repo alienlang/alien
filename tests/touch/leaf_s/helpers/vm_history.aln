@@ -27,7 +27,10 @@
   ;; this one am_rt_leaf_s.als and the reload objects, which call the C runtime.
   (def- present ((src str) (names (list (vec str)))) -> (list (vec str)) !fs-ro
     (cond ((null names) nil)
-          ((sh/file-p (sh/path-join src (at (car names) 0))) (cons (car names) (present src (cdr names))))
+          ((and (sh/file-p (sh/path-join src (at (car names) 0)))
+                (not (and (equal (at (car names) 0) "ext/touch/core/am_runtime.c")
+                          (sh/file-p (sh/path-join src "ext/touch/core/build_runtime.aln")))))
+           (cons (car names) (present src (cdr names))))
           (t (present src (cdr names)))))
   (def- sources () -> (list (vec str))
     (list (vec "ext/touch/core/am_vm.c" "") (vec "ext/touch/core/am_codec.c" "") (vec "ext/touch/core/am_reload.c" "")
@@ -43,7 +46,8 @@
   ;; Compile the core in tree `src` with the compiler of `root` into dir: its objects, or nil after a report. cc is the C
   ;; compiler with its flags.
   (def build-core ((root str) (src str) (dir str) (cc (list str)) (target str)) -> (list str) (!io !exec !fs !fs-ro)
-    (let* ((srcs (present src (sources))) (obj-of (lambda ((x (vec str))) -> str (sh/path-join dir (cat (sh/basename (at x 0)) ".o"))))
+    (let* ((srcs (present src (sources)))
+           (obj-of (lambda ((x (vec str))) -> str (sh/path-join dir (cat (sh/basename (at x 0)) ".o"))))
            (has-layouts (sh/file-p (sh/path-join src "ext/touch/core/am_layouts.als")))
            (bad (progn (sh/mkdir-p dir)
                   (first-failing
@@ -56,6 +60,13 @@
                                                            "--file" (sh/path-join src (at x 0)) "--out-obj" (funcall obj-of x))
                                                      (if (equal target "wasm32-none") nil (list "--emit-leaf-sigs")))))
                                     (if has-layouts (layout-build/args src cmd) cmd)))) srcs)))))
-      (if (null bad) (map-list obj-of srcs)
-        (progn (fail (cat "core of " src " for " target ":\n" (at bad 1))) nil))))
-)
+      (cond
+        ((and (null bad) (sh/file-p (sh/path-join src "ext/touch/core/build_runtime.aln")))
+         (let* ((rt-obj (sh/path-join dir "am_runtime.o"))
+               (r (first-failing (list (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                             (sh/path-join src "ext/touch/core/build_runtime.aln") (sh/path-join root "build/alien")
+                                             (if (equal target "wasm32-none") "wasm-dev" "dev") target rt-obj)))))
+           (if (null r) (cons rt-obj (map-list obj-of srcs)) (progn (fail (at r 1)) nil))))
+        ((null bad) (map-list obj-of srcs))
+        (t
+         (progn (fail (cat "core of " src " for " target ":\n" (at bad 1))) nil))))))

@@ -22,7 +22,6 @@ targets:
       - path: AlienPicApp
         excludes:
           - "*.als"
-      - path: ../../../ext/touch/core/am_runtime.c
       - path: ../../../ext/touch/ios/AMUIKitHost.m
       - path: ../../../ext/touch/ios/swiftui/AMSwiftUIBridge.swift
       - path: GeneratedResources
@@ -50,6 +49,7 @@ targets:
           - "$(ALIENPIC_AOT_OBJECT)"
           - "$(SRCROOT)/build/am_sdk_symbols_ios_arm64.o"
           - "$(SRCROOT)/build/am_ios_host_ios_arm64.o"
+          - "$(SRCROOT)/build/am_runtime_ios_arm64.o"
           - "$(SRCROOT)/build/am_ios_leaf_s_ios_arm64.o"
           - "$(SRCROOT)/build/am_ios_arm64_uikit_host.o"
           - "$(SRCROOT)/build/am_ios_arm64_uikit_host_symbols.o"
@@ -73,6 +73,7 @@ targets:
           - "$(ALIENPIC_AOT_OBJECT)"
           - "$(SRCROOT)/build/am_sdk_symbols_sim_arm64.o"
           - "$(SRCROOT)/build/am_ios_host_sim_arm64.o"
+          - "$(SRCROOT)/build/am_runtime_sim_arm64.o"
           - "$(SRCROOT)/build/am_ios_leaf_s_sim_arm64.o"
           - "$(SRCROOT)/build/am_sim_arm64_uikit_host.o"
           - "$(SRCROOT)/build/am_sim_arm64_uikit_host_symbols.o"

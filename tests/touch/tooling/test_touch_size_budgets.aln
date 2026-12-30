@@ -5,7 +5,7 @@
 ;;; Verifies:
 ;;;   1. Zero companion-pillar imports in lib/touch/*.aln (no db_mobile, ml_mobile,
 ;;;      audio_rt, mobile_media, or desktop db.store).
-;;;   2. Zero companion-pillar #include references in ext/touch/core/*.{c,h}.
+;;;   2. No C in ext/touch/core at all, and zero companion-pillar references in its headers and leaves.
 ;;;   3. Direct ARM64 AlienPic 2.2 objects within stripped size ceilings
 ;;;      (ios-arm64.o <= 44 KiB, android-arm64.o <= 45 KiB).
 ;;;   4. Bundled AlienPic 2.2 static Web cold shell (build_web.aln) enforces:
@@ -64,8 +64,7 @@
          (n3 (check-files-clean core-dir core-files ".h" nil banned-c 0))
          ;; The C files are becoming Typed Alien-S.
          (n4 (check-files-clean core-dir core-files ".als" nil (append banned-aln banned-c) 0)))
-    ;; The headers are going away, so none has to be left.
-    (need (and (> n1 10) (>= n2 1) (> n4 5) (> (+ n2 n4) 10)) "unexpected empty lib/touch or ext/touch/core scan")
+    (need (and (> n1 10) (= n2 0) (> (+ n3 n4) 10)) "ext/touch/core has C again, or a lib/touch or core scan came up empty")
     (+ n1 n2 n3 n4)))
 
 (def- audit-arm64-sizes ((root str)) -> (pair i64 i64) (!fs-ro !try)

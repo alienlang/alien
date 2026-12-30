@@ -167,13 +167,15 @@
 (def- source-paths ((dir str) (names (vec str)) (i i64)) -> (list str)
   (if (= i (len names)) nil (cons (cat dir (at names i)) (source-paths dir names (+ i 1)))))
 
-;; Stage the files that faults can affect, the core among them, since the builder refuses a linked core and the
-;; layout-pins faults retire headers in it. The rest stays shared by symlink.
+;; Stage the files that faults can affect, the core among them, since the builder refuses a linked core, runs
+;; build_runtime.aln inside it, and the layout-pins faults retire headers in it. The library is a real
+;; copy: alien-run refuses symlinked module paths, and hardlinks would let the temporary directory's
+;; cleanup chmod reach back into this checkout.
 (def- mutation-tree ((root str) (dir str)) -> str !exec
   (let ((web (cat dir "/ext/touch/web")))
-    (command (list "mkdir" "-p" web (cat dir "/lib")))
+    (command (list "mkdir" "-p" web))
     (command (list "cp" "-a" (cat root "/ext/touch/core") (cat dir "/ext/touch/core")))
-    (command (list "ln" "-s" (cat root "/lib/touch") (cat dir "/lib/touch")))
+    (command (list "cp" "-a" (cat root "/lib") (cat dir "/lib")))
     (command (list "ln" "-s" (cat root "/build") (cat dir "/build")))
     (command (append (cons "cp" (source-paths (cat root "/ext/touch/web/") (sources) 0)) (list web)))
     web))

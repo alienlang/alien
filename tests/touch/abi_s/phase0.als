@@ -72,7 +72,7 @@
         (while (< i end) (call-leaf wr64 (+ (ptr-addr o) i) 0) (set! i (+ i 8)))))
     (return (ptr-addr o))))
 
-;; The shipped arena and object leaves of am_rt_leaf_s.als, which am_runtime.c calls. The builder joins their bodies
+;; The shipped arena and object leaves of am_rt_leaf_s.als, which the runtime calls. The builder joins their bodies
 ;; and the bodies below them, so these names carry no second implementation.
 (def am_t_rt_arena_contains ((a c-ptr) (p c-ptr) (n u64)) -> i32
   (let-mv ((inside i64) (left i64)) (call-leaf arena-contains a p n) (return inside)))

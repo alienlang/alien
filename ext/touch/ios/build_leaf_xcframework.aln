@@ -29,7 +29,7 @@
 (def- has-tool? ((name str)) -> bool (!exec !fs-ro)
   (not (null (sh/which name))))
 
-;; True for a reload source that calls the C runtime. am_runtime.h declares its public functions, not the emitted header.
+;; True for a reload source that calls the runtime. am_runtime.h declares its public functions, not the emitted header.
 (def- host-src? ((src str)) -> bool
   (or (s/ends-with src "/am_reload_s.als") (s/ends-with src "/am_reload_auth_s.als")))
 

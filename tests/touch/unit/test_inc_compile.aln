@@ -469,7 +469,7 @@
          (_ (require (at oracle 2) (= (at oracle 0) 0)))
          (compile (sh/exec-cmd
                     (append cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" (cat dir "/oracle.o"))
-                                    (append bridge (append (list "ext/touch/core/am_runtime.c" "-o" bin)
+                                    (append bridge (append (list (abi/runtime "dev" htgt dir) "-o" bin)
                                     objs)))) ""))
          (_ (require (at compile 2) (= (at compile 0) 0)))
          (run (sh/exec-cmd (cons bin pairs) "")))

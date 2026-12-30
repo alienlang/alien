@@ -108,7 +108,7 @@
     (let* ((od (subdir dir "tree")) (drv (tree-driver "layout_tree_cases.aln" target (cat od "/cases.o")))
            (forged (tree-driver "layout_cases/forged_cases.aln" target (cat od "/forged.o")))
            (os (cat od "/os.o")) (o2 (cat od "/o2.o")) (core (cat od "/core.o"))
-           (inputs (cons "ext/touch/core/am_runtime.c" (abi/objects nil target od)))
+           (inputs (cons (abi/runtime "dev" target od) (abi/objects nil target od)))
            (args (list cc "-std=c11" "-O2" "-Iext/touch/core" "-pthread"))
            (san (append args (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")))
            (leaves (append (reload-hosts (list "am_reload_s" "am_reload_auth_s") target od) (core-leaves
@@ -120,7 +120,7 @@
       (compile-leaf (source) target "-O2" o2 (cat od "/o2.h"))
       (tree-run san (append inputs (cons drv (cons os leaves))) (cat od "/san") 0)
       (tree-run san (append inputs (cons forged (cons os leaves))) (cat od "/forged-san") 0)
-      ;; One relocatable object of the unchanged C core and test ABI keeps each mutant's link short.
+      ;; One relocatable object of the unchanged runtime and test ABI keeps each mutant's link short.
       (build-output (append args (list "-r" "-nostdlib") inputs) core)
       (tree-run args (cons drv (cons core (cons o2 leaves))) (cat od "/o2") 0)
       (tree-run args (cons forged (cons core (cons o2 leaves))) (cat od "/forged-o2") 0)
@@ -139,8 +139,8 @@
            (obj (cat od "/am_layout_leaf_s_" target ".o"))
            (hdr (cat od "/am_layout_leaf_s_" target ".h")) (vg (sh/which "valgrind")))
       (need-written (list obj hdr))
-      ;; The C caller's own prototypes must match the emitted ones.
-      (build-output (append (c-flags cc opt) (list "-Iext/touch/core" "-include" hdr "-c" "ext/touch/core/am_runtime.c"))
+      ;; The public header must agree with the emitted prototypes, as the C caller once had to.
+      (build-output (append (c-flags cc opt) (list "-Iext/touch/core" "-include" hdr "-include" "ext/touch/core/am_runtime.h" "-x" "c" "-c" "/dev/null"))
                     (cat od "/runtime.o"))
       (build-output (list cc driver cases obj) bin)
       (need-run (list bin) 0)

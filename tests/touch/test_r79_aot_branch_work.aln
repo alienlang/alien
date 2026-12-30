@@ -123,7 +123,7 @@
                                              (append (list obj core-o aot-o rl-o lay-o rec-o
                                                            delta-o codec-o rt-o runtime-o vm-o)
                                                      (append (tp/reload-host-objs delta-o) (aot-paths dir (fixtures))
-                                                             (append (tp/core-srcs) (list "-o" bin))))))))
+                                                             (append (tp/core-srcs dir "dev") (list "-o" bin))))))))
          (rc (if (= rc0 0) (tp/run-labeled (cat label " build") argv) 1)))
     (if (= rc 0) (tp/run-labeled (cat label " run") (append wrap (list bin dir))) 1)))
 

@@ -328,7 +328,7 @@
       (check-arena-rows ar (cdr rows)))))
 
 ;; The 18-row bound table, provenance and shape cases against the shipped leaves of am_rt_leaf_s.als, plus the
-;; reset, the sticky trap and the struct fields that am_runtime.c reads. An object ending exactly at used counts as inside.
+;; reset, the sticky trap and the struct fields that the runtime reads. An object ending exactly at used counts as inside.
 (def- test-provenance () -> i64 (!io !ffi)
   (let ((ar (xalloc 32)) (mem (xalloc 64)) (vmem (xalloc 160)) (ctx (xalloc 120)))
     (need! (= (s-arena-contains 0 mem 1) 0) "null arena")

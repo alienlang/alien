@@ -216,7 +216,7 @@
                                    (out (ptr u8 mut)) (cap usize) (out_len (ptr RlWord mut))) -> isize
   (return (call-leaf am_bc_rebuild_delta base base_len patch patch_len out cap out_len 0)))
 
-;;; The app, whose turn functions are in am_runtime.c.
+;;; The app, whose turn functions are in am_runtime_impl_s.als.
 
 (extern-c c_enter ((app (ptr u8 mut))) -> i32 "am_app_enter")
 (extern-c c_leave ((app (ptr u8 mut))) -> void "am_app_leave")

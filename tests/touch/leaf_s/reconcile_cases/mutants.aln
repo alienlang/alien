@@ -7,7 +7,7 @@
   (import reconcile_cases.mutant_table :as mt)
   (import reconcile_cases.abi :only (layouts drift stream-drift))
   (import core_layout_header :as layout)
-  (import reconcile_cases.support :only (source stream-source run triple records host-path host-header stream-records codec gc-flag skip))
+  (import reconcile_cases.support :only (source stream-source run triple host-path host-header stream-records codec gc-flag skip))
   (export fixtures mutants faults)
 
   ;; Minimal little-endian field of `n` bytes for the synthetic audit fixtures.
@@ -136,27 +136,24 @@
                   "[PASS] reconcile exact-exit mutants: 194/194 reconciler"))
          (if clang 0 (skip "reconcile AMBS mutants" "clang"))))))
 
-  ;; Plant a fault in one copy only, then dump both sides. The legacy C runtime has assertions of its own, so its
-  ;; diagnostic dump can exit 1; the emitted-layout dump must still succeed and name the changed field.
+  ;; Plant a fault in one copy only, then dump both sides. The engine side is the header the compiler
+  ;; emits for am_layouts.als, faulted or not, and the leaf side is its own emitted header.
   (def- fault-job ((clang (list str)) (dir str) (tgt str) (f (tuple str str str str)) (idx i64))
     -> (tuple str (list str) (list (pair str str)) str i64) (!fs !fs-ro !exec)
-    (let* ((file (at f 0)) (core "ext/touch/core/") (c-fault (equal file "am_runtime.c"))
-           (text (read-file (cat core file))) (src (if c-fault (layout/c-live text) text)) (d (cat dir "/fault-" tgt "-" (str idx)))
+    (let* ((file (at f 0)) (core "ext/touch/core/")
+           (src (read-file (cat core file))) (d (cat dir "/fault-" tgt "-" (str idx)))
            (leaf (equal (cat core file) (source))) (h (fault-header dir tgt f idx))
            (engine-fault (equal file "am_layouts.als")) (mutated (cat d "/" file)))
       (if (not (and (sh/mkdir-p d) (= (len (s/split-str src (at f 1))) 2))) (error (cat "fault anchor: " (at f 1))))
-      (if c-fault (run (list "sh" "-c" (cat "cp " core "*.h " d)) 0))
       (write-file mutated (s/replace-all src (at f 1) (at f 2)))
-      (let* ((host (if engine-fault (host-header d d tgt) (host-path dir tgt)))
-             (old (s/join-nonempty (records clang tgt (if c-fault d core) h) " ")))
+      (let ((host (if engine-fault (host-header d d tgt) (host-path dir tgt))))
         (vec (at f 3)
              (list "sh" "-c"
                    (cat (if (not leaf) ""
                           (cat "build/alien --alien-s --hidden --target " tgt " -O2 --emit-struct-defs --emit-header " h
                                " --file " mutated " --out-obj " d "/leaf.o || exit 90; "))
-                        old " > " d "/layouts 2> " d "/log; test $? -le 1 || { cat " d "/log; exit 91; }; "
                         (s/join-nonempty (stream-records (append clang (list "-include" h)) tgt host (stream-header dir tgt)) " ")
-                        " >> " d "/layouts"))
+                        " > " d "/layouts"))
              nil (or (sh/cwd) ".") 30))))
 
   ;; The header of the leaf that a fault job uses: its own if the fault is in the leaf.

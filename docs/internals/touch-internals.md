@@ -25,7 +25,7 @@ Modern React Native (Fabric) solves edit-loop speed with Fast Refresh and moves 
      - App logic runs in the Typed Alien-S interpreter [`am_vm_leaf_s.als`](../../ext/touch/core/am_vm_leaf_s.als), over
        the value runtime [`am_rt_leaf_s.als`](../../ext/touch/core/am_rt_leaf_s.als) that AOT code also calls and the
        shared native kernels (`am_layout_leaf_s.als`, `am_reconcile_leaf_s.als`, `am_codec_leaf_s.als`, `am_runtime_leaf_s.als`).
-     - The loader in `am_runtime.c` checks the digest, schema, and UTF-8. The interpreter leaf checks section
+     - The loader in `am_vm_host_s.als` checks the digest, schema, and UTF-8. The interpreter leaf checks section
        bounds, constants, entry arities, frames, and instruction operands before any code runs. AOT-only builds
        omit the leaf.
    - **Release Native AOT (`aot_c11.aln` -> freestanding C11)**: Lowers `MIR-Mob` to freestanding C11 (including only `am_aot_rt.h`, zero libc stdio/malloc inside frame loops, with mandatory function-entry + loop-backedge fuel/depth metering).
@@ -45,10 +45,10 @@ Verification gates are split across four distinct tiers:
 1. **Linux Host Execution & Cross-Object Checks (Running in `tests/touch/run_touch_tests.aln`)**:
    - Native Alien x86-64 and AArch64 (`qemu-aarch64`) execution, kernel differential fuzzing, and 3-way app parity (`native_alien == am_vm == aot_c11`).
    - Direct native ARM64 AOT codegen and Mach-O/ELF64 object emission (`lib/touch/aot_arm64.aln`, `examples/touch/emit_arm64.aln`, `bench/touch/bench_aot_arm64.aln`).
-   - C11 core + iOS host (`am_ios_host.als` driving the `AMUIKitOps` vtable over the mock UIKit) under `-Wall -Wextra -Werror -fsanitize=address,undefined`.
+   - The Typed Alien-S runtime object + iOS host (`am_ios_host.als` driving the `AMUIKitOps` vtable over the mock UIKit), linked into `-Wall -Wextra -Werror -fsanitize=address,undefined` hosts; no C compiler sees the engine, so ASan checks the heap it runs on rather than instrumenting it.
    - Mock UIKit in Alien: [`touch.ios_mock`](../../lib/touch/ios_mock.aln) is an immutable value with its own unit tests, and [`touch.ios_mock_ffi`](../../lib/touch/host_mods/ios_mock_ffi.aln) serves it to the reconciler as `AMUIKitOps` callbacks. C programs link [`ios_mock_lib.aln`](../../ext/touch/ios/ios_mock_lib.aln). The smoke, browser, Studio and benchmark programs all run on it, so end-to-end benchmark times include about 0.1 to 0.3 us for each host call.
-   - Cross-object compilation of `am_rt_leaf_s.als`, `am_vm_leaf_s.als`, `am_runtime.c`, `am_ios_host.als`, `AMUIKitHost.m` (`-DALIEN_TOUCH_IOS_SHIM -fobjc-arc`), and generated AOT C11 to `Mach-O 64-bit arm64` `.o` files, using Clang for C and Objective-C and Alien for the leaves.
-   - Cross-object compilation of `am_rt_leaf_s.als`, `am_vm_leaf_s.als`, `am_runtime.c`, the Typed Alien-S bridge modules (`am_jni_*_s.als`), and generated AOT C11 with `clang --target=aarch64-linux-android29 -fPIC` to `ELF 64-bit ARM aarch64` `.o` files.
+   - Cross-object compilation of `am_rt_leaf_s.als`, `am_vm_leaf_s.als`, the runtime object, `am_ios_host.als`, `AMUIKitHost.m` (`-DALIEN_TOUCH_IOS_SHIM -fobjc-arc`), and generated AOT C11 to `Mach-O 64-bit arm64` `.o` files, using Clang for Objective-C and Alien for the engine.
+   - Cross-object compilation of `am_rt_leaf_s.als`, `am_vm_leaf_s.als`, the runtime object, the Typed Alien-S bridge modules (`am_jni_*_s.als`), and generated AOT C11 with `clang --target=aarch64-linux-android29 -fPIC` to `ELF 64-bit ARM aarch64` `.o` files.
    - Live Linux JVM (`javac` + `java -Xcheck:jni`) execution of `AlienTouchHost.java` + `AlienViewReconciler.java` + `HeadlessAndroidBackend.java` (including `AndroidWave3Test.java`) calling real compiled Linux `libalien_touch_jni.so`.
      - `AndroidPlatformBackend.java` requires `android.jar` and reports `[SKIP]` when absent.
    - Mechanized Lean 4 (`4.36.0`, `0 sorry` inside Lean) and `build/alien --verify-native` proofs on `verify_touch.aln` with named-theorem audits and negative mutation tests.
@@ -998,7 +998,7 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - Tree & LIS coverage: root replacement, dismiss-sheet + destroy-root, main/presentation swap, and exhaustive LIS permutations `0..5` (including `[A,B,C]->[C,B,A]`, `[C,D,A,B]->[A,B,D,C]`, and `[A,B]->[N0,B,N1,A]`).
   - Wire, limit & verifier coverage: two-record `AMEV` with nonzero `arg4`, embedded-NUL UTF-8, `u32 > INT32_MAX`, numeric shift/mul boundaries, high-offset and over-cap `LazyList` frames, oversized-incremental-to-`FULL_RESET` promotion at 65,537 ops, always-resettable boundaries, and AMBC verifier rejection cases.
 - **Reference Engines & Formal Proofs**:
-  - Pure Alien reference engine (`lib/touch/runtime_mods/{ui,layout,codec,app}.aln`, `lib/touch/reconcile_mods/reconcile.aln`), freestanding C11 core (`ext/touch/core/{am_layout_leaf_s.als,am_reconcile_leaf_s.als,am_codec_leaf_s.als,am_rt_leaf_s.als,am_vm_leaf_s.als,am_runtime_leaf_s.als,am_reload_s.als,am_reload_auth_s.als,am_runtime.h,am_runtime.c}`), and formal proofs (`lib/touch/runtime_mods/verify_touch.aln`, `lib/touch/verify_touch_theorems.lean`).
+  - Pure Alien reference engine (`lib/touch/runtime_mods/{ui,layout,codec,app}.aln`, `lib/touch/reconcile_mods/reconcile.aln`), freestanding Typed Alien-S core (`ext/touch/core/{am_layout_leaf_s.als,am_reconcile_leaf_s.als,am_codec_leaf_s.als,am_rt_leaf_s.als,am_vm_leaf_s.als,am_runtime_leaf_s.als,am_reload_s.als,am_reload_auth_s.als,am_runtime.h,am_runtime_impl_s.als}`), and formal proofs (`lib/touch/runtime_mods/verify_touch.aln`, `lib/touch/verify_touch_theorems.lean`).
   - Verified by kernel differential fuzzing (`layout.aln == am_layout_leaf_s.als`, `reconcile.aln == am_reconcile_leaf_s.als`), nested-reference old-gen compaction + abort/OOM-mid-compaction tests, direct snapshot recovery, ASan/UBSan, `--verify-native`, and Lean 4 machine-checked proofs with negative mutation tests.
 - **Shared Frontend, Dual Compilers & Platform Hosts**:
   - Checked frontend, dual compilers, and dev server (`lib/touch/{fe,fe_emit,bc_emit,aot_c11}.aln`, `lib/touch/host_mods/dev_server.aln`).
@@ -1046,7 +1046,7 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
     transitions on nav-bar tab hosts. See
     [Native SwiftUI & Compose Codegen Guide](../designs/touch/touch-native-codegen.md).
   - [Clean AOT benchmarks](../../bench/touch/README.md) separate source generation, object emission, whole builds, and stripped sizes. On a virtualized Apple M4 Pro, `AlienPic` takes **6.26 ms** to emit the ARM64 object and **109.8 ms** to emit and link with a prebuilt UIKit engine. The stripped executable is **409.6 KiB**, excluding demo assets.
-- **Zero-VM Release AOT Packaging & `AMBS v2` Streaming (`am_runtime.c`, `ext/touch/core/am_ambp_stream.als`,
+- **Zero-VM Release AOT Packaging & `AMBS v2` Streaming (`aot-release` runtime, `ext/touch/core/am_ambp_stream.als`,
   `ext/touch/core/am_reconcile_leaf_s.als`, `lib/touch/runtime_mods/ambp_stream.aln`)**:
   - Under `-DALIEN_TOUCH_AOT_ONLY` (`629 KB` widget slab trim, `touch_cli.aln build --release --aot-only`), the bytecode verifier, VM dispatch, reload, and tape paths dead-strip completely (`0` VM/reload/tape symbols).
   - Ships compact 16 B/site `O(log N)` AOT source line maps (`app.linemap.tsv`) and `touch_cli.aln symbolicate`.

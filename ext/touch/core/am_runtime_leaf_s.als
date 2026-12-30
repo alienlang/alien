@@ -1,7 +1,7 @@
-;;; Pure kernels of the AlienTouch runtime (am_runtime.c): the slab plan, the copying GC and the index tables.
+;;; Pure kernels of the AlienTouch runtime: the slab plan, the copying GC and the index tables.
 ;;;
 ;;; The planner and the GC see one slab. s is that slab, AmApp first and every buffer behind it, and base is its address,
-;;; so a pointer is an offset into s once base is taken off, and every access is checked against the slab. am_runtime.c
+;;; so a pointer is an offset into s once base is taken off, and every access is checked against the slab. am_layouts.als
 ;;; pins the layout. An offset is k + n*w for a pointer of w bytes. All ones in a usize, shifted right by 32, are 0 only on
 ;;; Wasm32, which makes w a constant to the compiler.
 

@@ -113,9 +113,16 @@
                (r-hf (sh/exec-cmd (list "build/alien" "--strict-types" "--lib-dir" "lib" "--target" htgt "-O2"
                                         "--file" "tests/web/native_parity/counter_host.aln" "--out-obj" host-o) ""))
                (_ (chk-eq-i (at r-hf 0) 0 (cat "counter_host compile failed: " (at r-hf 2))))
+               (engine-o (cat tmp "/am_runtime.o"))
+               (slab-o (cat tmp "/core_slabs.o"))
+               (r-slab (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-extern-c" "--hidden" "--target" htgt "-O2" "--file" "tests/touch/abi_s/core_slabs.als" "--out-obj" slab-o) ""))
+               (_ (chk-eq-i (at r-slab 0) 0 (cat "slab leaf: " (at r-slab 2))))
+               (r-eng (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln"
+                                         "build/alien" "free-release" htgt engine-o) ""))
+               (_ (chk-eq-i (at r-eng 0) 0 (cat "runtime compile failed: " (at r-eng 2))))
                (r-cc (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-rdynamic"
                                         "-DALIEN_TOUCH_RELEASE" "-DAM_NO_HOST_ALLOC" "-I" "ext/touch/core" host-o
-                                        "ext/touch/core/am_runtime.c"
+                                        engine-o slab-o
                                         core-o aot-o lay-o rec-o codec-o rt-o runtime-o vm-o "-lm" "-lpthread" "-ldl" "-o" exe)) ""))
                (_ (chk-eq-i (at r-cc 0) 0 (cat "native-counter compile failed: " (at r-cc 2))))
                (_ (chk (lp64-program-p (read-file exe)) "native-counter is not a 64-bit program"))

@@ -3,9 +3,9 @@
 
 (extern-data msg-send "objc_msgSend")
 (extern-data main-queue "_dispatch_main_q")
-(extern-data slab-feed "AM_SLAB_FEED")
-(extern-data slab-compact "AM_SLAB_COMPACT")
-(extern-data slab-max "AM_SLAB_MAX")
+(extern-data slab-feed "am_slab_feed")
+(extern-data slab-compact "am_slab_compact")
+(extern-data slab-max "am_slab_max")
 (extern-data uikit-host "am_uikit_host_start")
 
 ;; objc_msgSend itself, so that one symbol can be called with several signatures.

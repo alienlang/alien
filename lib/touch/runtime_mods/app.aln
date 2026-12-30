@@ -391,7 +391,7 @@
     (put-staged-host-rev-loop revs nid rev nil))
 
   ;; Remove async pair (kind . id) from pending-async list: returns (values found? rest) with O(1) rev-append so
-  ;; callers drop forged or duplicate completions (R15 H-8; mirrors bool-returning async_remove in am_runtime.c).
+  ;; callers drop forged or duplicate completions (R15 H-8; mirrors bool-returning async_remove in am_runtime_impl_s.als).
   (def- remove-async ((k i64) (id i64) (xs (list (pair i64 i64)))
                       (acc (list (pair i64 i64)))) -> (values bool (list (pair i64 i64)))
     (if (not (pairp xs))
@@ -417,7 +417,7 @@
       (staged-counts (cdr acc) (fx+ (fx+ n 1073741832) (len (cod/amefrecord-payload (car acc)))))))
 
   ;; Register emitted effects into pending-async table (enforcing 256-slot cap and ID rollover); cnt packs AMEF bytes
-  ;; (bits 0..19), live async count (bits 20..29), and record count (bits 30+). Precedence matches am_runtime.c
+  ;; (bits 0..19), live async count (bits 20..29), and record count (bits 30+). Precedence matches am_runtime_impl_s.als
   ;; add_effect: kind/size and AM_EFF_NATIVE framing precede rollover/slot caps, then UI_V1 OOM and count/space caps.
   (def- register-effects ((profile i64) (effs (list ui/Effect)) (pend (list (pair i64 i64)))
                           (next-id i64) (acc (list cod/AmefRecord)) (cnt i64))
@@ -571,7 +571,7 @@
              (apply-update com ev acc1))
             (t (res/Ok acc1)))))))
 
-  ;; Process one AMEV event record against committed payload and BatchAcc; like am_runtime.c process_event, drops a
+  ;; Process one AMEV event record against committed payload and BatchAcc; like am_runtime_impl_s.als process_event, drops a
   ;; TEXT_CHANGE whose revision is odd, stale, or in the reserved rollover range (the host must reset first).
   (def- (process-one-event s) ((com (RtCommitted s)) (ev cod/AmevRecord)
                                (allow-ui bool) (acc (BatchAcc s))) -> (res/Result (BatchAcc s) i64)
@@ -1101,7 +1101,7 @@
       (cons upd-mn nil)
       (rev-append (rev-scrollables (cons nroot nil) nil nil) nil)))
 
-  ;; Pure-Alien 120 Hz intra-frame AM_VIEW_SCROLL_VIEW scroll fast path mirroring C11 am_runtime.c.
+  ;; Pure-Alien 120 Hz intra-frame AM_VIEW_SCROLL_VIEW scroll fast path mirroring am_runtime_impl_s.als.
   (def- (try-fast-scroll-view s) ((rt (AppRuntime s)) (b1 (BatchAcc s)) (root-mn rec/MountedNode)
                                   (ls0 (list ListRtState)) (ns (list rec/MountedNode)))
     -> (? (res/Result (pair (AppRuntime s) PatchEnvelope) i64))
@@ -1130,7 +1130,7 @@
                      (stage-shallow rt b1 (res/Some nroot) nil
                                     (cons ls0 (cons ss1 (refresh-scroll-nodes ns nroot upd-mn))))))))))))))
 
-  ;; Pure-Alien intra-window single-LazyList scroll fast path mirroring C11 am_runtime.c.
+  ;; Pure-Alien intra-window single-LazyList scroll fast path mirroring am_runtime_impl_s.als.
   (def- (try-fast-intra-scroll s) ((rt (AppRuntime s)) (b1 (BatchAcc s)) (root-mn rec/MountedNode)
                                    (ols (list ListRtState)) (ns (list rec/MountedNode)))
     -> (? (res/Result (pair (AppRuntime s) PatchEnvelope) i64))

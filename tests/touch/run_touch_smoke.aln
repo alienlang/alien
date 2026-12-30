@@ -14,10 +14,6 @@
       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
       (t "x86-64-linux"))))
 
-;; Explicit source list avoids linking any incidental files added under core/.
-(def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_runtime.c"))
-
 ;; Echo each stage's diagnostic; carry the first failure back to the caller.
 (def- run ((argv (list str))) -> i64 (!io !exec)
   (let* ((r (sh/exec-cmd argv ""))
@@ -43,7 +39,7 @@
 ;; Link a Pure-Alien FFI object and the selected test ABI against the freestanding core.
 (def- aln-link ((cc str) (obj str) (leaves (list str)) (bridge (list str)) (bin str)) -> (list str)
   (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" obj "-pthread" "-o" bin)
-          bridge leaves (core-srcs)))
+          bridge leaves))
 
 ;; Capture the replay output in binary-safe form without dumping its full byte stream.
 (def- replay ((bin str) (input str) (output str)) -> i64 (!exec !io !fs)
@@ -85,7 +81,7 @@
          (codec-o (cat dir "/am_codec_leaf_s.o"))
          (rt-o (cat dir "/am_rt_leaf_s.o"))
          (runtime-o (cat dir "/am_runtime_leaf_s.o"))
-         (leaves (list core-o aot-o rl-o lay-o rec-o stream-o delta-o reload-o auth-o vm-o codec-o rt-o runtime-o))
+         (leaves (list (abi/runtime "dev" (host-target) dir) core-o aot-o rl-o lay-o rec-o stream-o delta-o reload-o auth-o vm-o codec-o rt-o runtime-o))
          (bridge (abi/objects nil (host-target) dir))
          (threaded (abi/objects (list "pthread") (host-target) dir))
          (rc (run-stages

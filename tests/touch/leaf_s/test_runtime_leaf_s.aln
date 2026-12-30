@@ -27,7 +27,7 @@
 (def- common-objs ((cc str) (dir str) (defs (list str)) (paths (list str))) -> (list str) (!exec !fs-ro)
   (cond
     ((null paths) nil)
-    ((or (s/ends-with (car paths) "/am_runtime.c") (s/ends-with (car paths) "/am_core_leaf_s.o")
+    ((or (s/ends-with (car paths) "/am_runtime_dev.o") (s/ends-with (car paths) "/am_runtime_aot-dev.o") (s/ends-with (car paths) "/am_core_leaf_s.o")
          (s/ends-with (car paths) "/am_runtime_leaf_s.o"))
      (common-objs cc dir defs (cdr paths)))
     ((s/ends-with (car paths) ".o") (cons (car paths) (common-objs cc dir defs (cdr paths))))
@@ -48,7 +48,7 @@
             (list "--file" (cat (drivers) "/" name ".aln") "--out-obj" obj)))
   obj)
 
-;; The runtime functions that the observation program calls although am_runtime.c keeps them static.
+;; The runtime functions that the observation program calls although the C kept them static.
 (def- internals () -> (list str)
   (list "async_committed" "async_remove" "nidx_build" "nidx_find" "tnode_binding" "measures_validate"
         "try_fast_intra_window_scroll" "process_ui_event"))
@@ -78,7 +78,7 @@
         (list "build/alien" "--alien-s" "--hidden" "--target" host "-O2" "--verify-ir"
               "--file" (cat (drivers) "/runtime_probe.als") "--out-obj" support
               "--emit-header" (cat dir "/probe_support.h") "--allow-static-mut" "--allow-extern-object"
-              "AM_SLAB_WIDGET:1:1:linker,AM_SLAB_COMPACT:1:1:linker,am_app_ack_effects:1:1:linker")))
+              "am_slab_widget:1:1:linker,am_slab_compact:1:1:linker,am_app_ack_effects:1:1:linker")))
     (append (list (build-driver "runtime_probe" "native" (list "--target" host) (cat dir "/probe.o")) support)
             (tag-handlers dir host))))
 
@@ -96,9 +96,17 @@
 (def- build-probe ((cc str) (opt str) (dir str) (defs (list str)) (common (list str)) (runtime str) (leaves (list str)) (current bool))
   -> (list str) (!fs !exec)
   (let ((src (cat dir "/runtime_under_test.c")) (obj (cat dir "/runtime_under_test.o")) (bin (cat dir "/probe")))
-    (write-file src (expose runtime))
-    (run-ok "compile the runtime"
-      (append (list cc opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread") defs (list "-Iext/touch/core" "-c" src "-o" obj)))
+    (if current
+      (progn
+        (write-file (cat dir "/impl.als") (sub runtime 0 (s/index-of runtime "\n;;;THREAD\n")))
+        (write-file (cat dir "/thread.als") (sub runtime (+ (s/index-of runtime "\n;;;THREAD\n") 11) (len runtime)))
+        (let ((r (sh/exec-env (list (cons "RUNTIME_PROBE" "1") (cons "RUNTIME_IMPL" (cat dir "/impl.als")) (cons "RUNTIME_THREAD" (cat dir "/thread.als")))
+                              (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" "build/alien"
+                                    (if (null defs) "dev" "aot-dev") (native/dbm-host-alien-target) obj) "")))
+          (if (= (at r 0) 0) (at r 1) (error (cat "compile the runtime\n" (at r 1) (at r 2))))))
+      (progn (write-file src (expose runtime))
+             (run-ok "compile the runtime"
+               (append (list cc opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread") defs (list "-Iext/touch/core" "-c" src "-o" obj)))))
     (run-ok "link the runtime probe" (append (list cc "-pthread" "-rdynamic" obj) leaves common (list "-ldl" "-o" bin)))
     (if current (list bin "current") (list bin))))
 
@@ -232,61 +240,58 @@
 ;; its replacement. A crash or an invalid build does not count as detection.
 (def- adapter-faults () -> (list (tuple str bool i64 str str))
   (list
-    (vec "look up a completion without retiring it" nil 0 "t->pending_async_count, kind, id, 1)" "t->pending_async_count, kind, id, 0)")
-    (vec "drop the committed viewport" nil 0 "    am_memcpy(AM_APP_ENV(app), AM_TURN_ENV(t), AM_ENV_BYTES);\n" "")
-    (vec "keep the old completion queue on commit" nil 0 "am_memcpy(app->pending_async, t->pending_async," "am_memcpy(t->pending_async, app->pending_async,")
-    (vec "leave a replaced code slot loaded" nil 0 "app->code[old_slot].loaded = false;" "app->code[old_slot].loaded = true;")
-    (vec "allow a code slot change in an AOT-only commit" t 0 "enum { AM_RT_AOT = 1 };" "enum { AM_RT_AOT = 0 };")
-    (vec "pass an incorrect measurement request extent" nil 2 "(size_t)count * sizeof(AmMReq), ammr, len" "(size_t)count * sizeof(AmMReq) + 1U, ammr, len")
-    (vec "put a different scroll generation in the patch" nil 3 "clamped, next_gen);" "clamped, next_gen ^ 1U);")
-    (vec "stage the generation as the sample" nil 3 "ss->sample_seq = (uint32_t)scroll[2];" "ss->sample_seq = (uint32_t)scroll[1];")
-    (vec "bypass paired resize dispatch" nil 5 "if (route & PAIR)" "if (route & (PAIR << 6))")
-    (vec "ignore a requested reset" nil 6 "if (route & RESET) t->want_full_reset = true;" "")
-    (vec "swap the measured width and height" nil 6 "am_rd_i32(p + 4), am_rd_i32(p + 8));" "am_rd_i32(p + 8), am_rd_i32(p + 4));")
-    (vec "accept measures for a pending patch" nil 6 "turn_guard(app, AM_GUARD_MEASURE, token, 0)" "turn_guard(app, AM_GUARD_ABORT, token, 1)")
-    (vec "allow UI events in a stale batch" nil 6 "AM_EVENT_VIEW(r), allow_ui)" "AM_EVENT_VIEW(r), allow_ui || app->has_tree)")
-    (vec "drop a viewport event" nil 6 "case VIEWPORT: return am_viewport_admit(app, r);" "case VIEWPORT: return AM_OK;")
-    (vec "drop a navigation event" nil 6 "case UPDATE: return run_update(app, r, state);" "case UPDATE: return AM_OK;")
-    (vec "complete an effect of the same batch" nil 6 "if (!async_committed(app, r->kind, r->arg1_u) || !async_remove(&app->turn," "if (!async_remove(&app->turn,")
-    (vec "lose the ID of a completion receipt" nil 6 ".kind = r->kind, .id = r->arg1_u" ".kind = r->kind, .id = 0")
-    (vec "fire an event for another handler" nil 6 "bound != 0U && bound == r->handler_id, state)" "bound != 0U, state)")
-    (vec "stage a scroll sample that is not newer" nil 4 "if (r->aux_seq <= (*sp" "if (r->aux_seq < (*sp")
-    (vec "keep the first of two staged scroll views" nil 4 "(AmStagedSv){ n->node_id, r->arg0 }" "(AmStagedSv){ n->node_id, 0 }")
+    (vec "look up a completion without retiring it" nil 0 "(call-leaf get32 turn (offsetof AmTurn pending_async_count)) kind id 1)" "(call-leaf get32 turn (offsetof AmTurn pending_async_count)) kind id 0)")
+    (vec "drop the committed viewport" nil 0 "      (call-leaf copy-at (+ a (offsetof AmApp committed_measure_env_gen)) (+ turn (offsetof AmTurn measure_env_gen)) (+ 4 (sizeof AmViewport)))\n" "")
+    (vec "keep the old completion queue on commit" nil 0 "(call-leaf copy-at (+ a (offsetof AmApp pending_async)) (+ turn (offsetof AmTurn pending_async))" "(call-leaf copy-at (+ turn (offsetof AmTurn pending_async)) (+ a (offsetof AmApp pending_async))")
+    (vec "leave a replaced code slot loaded" nil 0 "(call-leaf put8 (call-leaf code a old-slot) (offsetof AmCodeSlot loaded) 0)" "(call-leaf put8 (call-leaf code a old-slot) (offsetof AmCodeSlot loaded) 1)")
+    (vec "allow a code slot change in an AOT-only commit" t 0 "(call-leaf guard a 2 token @AM_RT_AOT@)" "(call-leaf guard a 2 token 0)")
+    (vec "pass an incorrect measurement request extent" nil 2 "(* count (sizeof AmMReq)) (bit-and (ptr-addr ammr) @AM_RT_ADDR_MASK@) n" "(+ (* count (sizeof AmMReq)) 1) (bit-and (ptr-addr ammr) @AM_RT_ADDR_MASK@) n")
+    (vec "put a different scroll generation in the patch" nil 3 "clamped (call-leaf get32 scroll 8))))" "clamped (bit-xor (call-leaf get32 scroll 8) 1))))")
+    (vec "stage the generation as the sample" nil 3 "(call-leaf put32 ss (offsetof AmStagedScroll sample_seq) (call-leaf get64 scroll 16))" "(call-leaf put32 ss (offsetof AmStagedScroll sample_seq) (call-leaf get64 scroll 8))")
+    (vec "bypass paired resize dispatch" nil 5 "(if (!= (bit-and route 1) 0)" "(if (!= (bit-and route 64) 0)")
+    (vec "ignore a requested reset" nil 6 "        (if (!= (bit-and route 16) 0) (call-leaf put8 turn (offsetof AmTurn want_full_reset) 1))\n" "")
+    (vec "swap the measured width and height" nil 6 "(sar (shl (call-leaf get32 mr (+ p 4)) 32) 32) (sar (shl (call-leaf get32 mr (+ p 8)) 32) 32)" "(sar (shl (call-leaf get32 mr (+ p 8)) 32) 32) (sar (shl (call-leaf get32 mr (+ p 4)) 32) 32)")
+    (vec "accept measures for a pending patch" nil 6 "(call-leaf guard a 1 token 0)" "(call-leaf guard a 3 token 1)")
+    (vec "allow UI events in a stale batch" nil 6 "(offsetof AmEvRec str) ui)))" "(offsetof AmEvRec str) (if (!= (call-leaf c8 app (- (offsetof AmApp has_tree) (offsetof AmApp code_active))) 0) 1 ui))))")
+    (vec "drop a viewport event" nil 6 "((= route 1) (return (values (call-leaf vp app r-addr 0) state)))" "((= route 1) (return (values 0 state)))")
+    (vec "drop a navigation event" nil 6 "((= route 2) (let-mv ((a i64) (b i64)) (call-leaf update app r-addr state) (return (values a b))))" "((= route 2) (return (values 0 state)))")
+    (vec "complete an effect of the same batch" nil 6 "(if (or (= (call-leaf async-ok app (call-leaf get8 r (offsetof AmEvRec kind))\n                                     (call-leaf get32 r (offsetof AmEvRec arg1_u))) 0)" "(if (or (and (= 0 1) (= (call-leaf async-ok app (call-leaf get8 r (offsetof AmEvRec kind))\n                                     (call-leaf get32 r (offsetof AmEvRec arg1_u))) 0))")
+    (vec "lose the ID of a completion receipt" nil 6 "(call-leaf copy32 at (offsetof AmAsyncReceipt id) r (offsetof AmEvRec arg1_u))" "(call-leaf put32 at (offsetof AmAsyncReceipt id) 0)")
+    (vec "fire an event for another handler" nil 6 "(if (and (!= bound 0) (= bound (call-leaf get32 r (offsetof AmEvRec handler_id)))) 1 0)" "(if (!= bound 0) 1 0)")
+    (vec "stage a scroll sample that is not newer" nil 4 "(if (<= (call-leaf get32 r (offsetof AmEvRec aux_seq))" "(if (< (call-leaf get32 r (offsetof AmEvRec aux_seq))")
+    (vec "keep the first of two staged scroll views" nil 4 "(call-leaf copy64 at (offsetof AmStagedSv scroll_y) r (offsetof AmEvRec arg0))" "(call-leaf put64 at (offsetof AmStagedSv scroll_y) 0)")
     ;; Target lookup.
-    (vec "look up the node behind the target" nil 6 "AmTNode, node_id), node_id) - 1U;" "AmTNode, node_id), node_id);")
-    (vec "search for a lone event's target by another ID" nil 6 "nodes[v].node_id != node_id" "nodes[v].node_id == node_id")
-    (vec "take the binding of another event kind" nil 1 "if (b[i].ev_kind == kind)" "if (b[i].ev_kind != kind)")
-    (vec "find the last of two nodes with one ID" nil 13 "n, n, 1, NULL);" "n, n, -1, NULL);")
-    (vec "find the first of two staged records" nil 1 "n, n, -1, NULL);" "n, n, 1, NULL);")
-    (vec "index the lists by another column" nil 6 "AM_KEYS(on, AmTNode, kind), n" "AM_KEYS(on, AmTNode, list_id), n")
-    (vec "take the first slot of a full table" nil 12 "    }\n    return NULL;\n}\n\n/* The number" "    }\n    return ht;\n}\n\n/* The number")
+    (vec "look up the node behind the target" nil 6 "(+ nodes (offsetof AmTNode node_id)) (sizeof AmTNode) id) 1)" "(+ nodes (offsetof AmTNode node_id)) (sizeof AmTNode) id) 0)")
+    (vec "search for a lone event's target by another ID" nil 6 "(!= (call-leaf get32 nodes (+ (* v (sizeof AmTNode)) (offsetof AmTNode node_id))) id)" "(= (call-leaf get32 nodes (+ (* v (sizeof AmTNode)) (offsetof AmTNode node_id))) id)")
+    (vec "take the binding of another event kind" nil 1 "(if (= (call-leaf get8 b (+ (* i (sizeof AmTBind)) (offsetof AmTBind ev_kind))) kind)" "(if (!= (call-leaf get8 b (+ (* i (sizeof AmTBind)) (offsetof AmTBind ev_kind))) kind)")
+    (vec "find the last of two nodes with one ID" nil 13 "(sizeof AmTNode) n 1))" "(sizeof AmTNode) n -1))")
+    (vec "find the first of two staged records" nil 1 "(call-leaf stride kind) n -1)" "(call-leaf stride kind) n 1)")
+    (vec "index the lists by another column" nil 6 "(+ nodes (offsetof AmTNode kind))" "(+ nodes (offsetof AmTNode list_id))")
+    (vec "take the first slot of a full table" nil 12 "      (set! s (+ s 1)))\n    (return 0)))" "      (set! s (+ s 1)))\n    (return ht-addr)))")
     ;; Locks and engine admission.
-    (vec "let a callback back in" nil 10
-      "if (!atomic_compare_exchange_strong(&app->busy, &expect, 1U)) return AM_ERR_BUSY;" "(void)atomic_compare_exchange_strong(&app->busy, &expect, 1U);")
-    (vec "let another thread in" nil 11 "    if (app->owner_tid != am_current_tid()) return AM_ERR_WRONG_THREAD;\n" "")
-    (vec "stay locked after an acknowledgement" nil 0 "    app->effect_len = 0;\n    am_app_leave(app);" "    app->effect_len = 0;")
-    (vec "destroy an app that is in use" nil 11 "    if (am_app_enter(app) != AM_OK) return;\n    app->magic" "    if (app == NULL) return;\n    app->magic")
-    (vec "enter an app that is gone" nil 11 "    app->magic = 0;\n" "")
-    (vec "load a second engine" nil 11 "((*slot)->loaded || code == NULL)" "(code == NULL)")
-    (vec "step over a pending patch" nil 10
-      "    int rc = am_app_guard_turn(app);\n    if (rc != AM_OK) return rc;\n    if (!app->code" "    int rc = AM_OK;\n    if (!app->code")
-    (vec "accept a positive status" nil 10 "return rc > 0 ? AM_ERR_INVALID : rc;" "return rc > 0 ? AM_OK : rc;")
-    (vec "miss a trap" nil 10 "if (rc == AM_OK) return ctx->trap;" "if (rc == AM_OK) return AM_OK;")
+    (vec "let a callback back in" nil 10 "(return (if (= (atomic-cas-u32! busy 0 0 1 :seq-cst) 0) 0 -21))" "(progn (atomic-cas-u32! busy 0 0 1 :seq-cst) (return 0))")
+    (vec "let another thread in" nil 11 "  (if (!= (call-leaf getw (ptr-addr app) (offsetof AmApp owner_tid)) (call-leaf am_current_tid)) (return -20))\n" "")
+    (vec "stay locked after an acknowledgement" nil 0 "    (call-leaf pc32 (ptr-addr app) (- (offsetof AmApp effect_len) (offsetof AmApp code_active)) 0)\n    (progn (call-leaf am_app_leave app) (return 0))" "    (call-leaf pc32 (ptr-addr app) (- (offsetof AmApp effect_len) (offsetof AmApp code_active)) 0)\n    (progn (return 0))")
+    (vec "destroy an app that is in use" nil 11 "  (if (= (call-leaf am_app_enter app) 0)\n    (progn\n      (call-leaf put32 (ptr-addr app) (offsetof AmApp magic) 0)" "  (if (not (ptr-null? app))\n    (progn\n      (call-leaf put32 (ptr-addr app) (offsetof AmApp magic) 0)")
+    (vec "enter an app that is gone" nil 11 "      (call-leaf put32 (ptr-addr app) (offsetof AmApp magic) 0)\n" "")
+    (vec "load a second engine" nil 11 "(or (!= (call-leaf get8 (call-leaf active app) (offsetof AmCodeSlot loaded)) 0) (ptr-null? code))" "(ptr-null? code)")
+    (vec "step over a pending patch" nil 10 "  (let ((rc i64 (call-leaf guard app 0 0 0)))\n    (if (!= rc 0) (return rc))\n    (if (or (= (call-leaf get8 (call-leaf active app)" "  (let ((rc i64 0))\n    (if (!= rc 0) (return rc))\n    (if (or (= (call-leaf get8 (call-leaf active app)")
+    (vec "accept a positive status" nil 10 "((> rc 0) -1)" "((> rc 0) 0)")
+    (vec "miss a trap" nil 10 "((= rc 0) (call-leaf gi32 ctx (offsetof AmExecCtx trap)))" "((= rc 0) 0)")
     ;; Epochs.
-    (vec "retire a completion of another code epoch" nil 5 "        r->arg3_u != app->committed_code_epoch ||\n" "")
-    (vec "record another epoch for a mismatch" nil 6 "t->mismatch_epoch = me;" "t->mismatch_epoch = me + 1U;")
-    (vec "answer a quarantined batch with the next epoch" nil 5
-      "patch_header(app, app->committed_view_epoch," "patch_header(app, app->committed_view_epoch + 1U,")
+    (vec "retire a completion of another code epoch" nil 5 "            (!= (call-leaf get32 r (offsetof AmEvRec arg3_u)) (call-leaf c32 app (- (offsetof AmApp committed_code_epoch) (offsetof AmApp code_active))))\n" "")
+    (vec "record another epoch for a mismatch" nil 6 "(call-leaf pt32 turn (- (offsetof AmTurn mismatch_epoch) (offsetof AmTurn consumed_count)) me)" "(call-leaf pt32 turn (- (offsetof AmTurn mismatch_epoch) (offsetof AmTurn consumed_count)) (+ me 1))")
+    (vec "answer a quarantined batch with the next epoch" nil 5 "(call-leaf header app (call-leaf c32 app (- (offsetof AmApp committed_view_epoch) (offsetof AmApp code_active)))" "(call-leaf header app (+ (call-leaf c32 app (- (offsetof AmApp committed_view_epoch) (offsetof AmApp code_active))) 1)")
     ;; Roots that move.
-    (vec "commit the root from before the first collection" t 10 "app->committed_state = t->staged_state;" "app->committed_state = st;")
-    (vec "leave the first state in the inactive nursery" t 10 "    app->state_active ^= 1U;\n" "")
-    (vec "render the root from before the collection" nil 10 "t->staged_state, &t->view_root" "new_state, &t->view_root")
-    (vec "render from the old nursery" nil 10 "app->state_active ^ (uint32_t)t->state_changed" "app->state_active")
-    (vec "render from the old space of before a compaction" nil 10 "app->old_active ^ (uint32_t)t->compacted" "app->old_active")
-    (vec "keep stale forwarding words of the nursery" nil 10 "        am_memset(app->fwd_nursery, 0, app->nursery[app->state_active].used);\n" "")
-    (vec "keep stale forwarding words of the old space" nil 10 "        if (t->compacted) am_memset(app->fwd_old, 0, src->used / 2U);\n" "")
-    (vec "keep what an aborted turn promoted" nil 10 "    app->old_gen[app->old_active].used = t->old_watermark;\n" "")
-    (vec "never compact" nil 10 "(rc != AM_ERR_OOM || t->compacted)" "(true)")))
+    (vec "commit the root from before the first collection" t 10 "(call-leaf copy64 app (offsetof AmApp committed_state) turn (offsetof AmTurn staged_state))" "(call-leaf put64 app (offsetof AmApp committed_state) st)")
+    (vec "leave the first state in the inactive nursery" t 10 "    (call-leaf pc32 app (- (offsetof AmApp state_active) (offsetof AmApp code_active))\n               (bit-xor (call-leaf c32 app (- (offsetof AmApp state_active) (offsetof AmApp code_active))) 1))\n" "")
+    (vec "render the root from before the collection" nil 10 "(call-leaf get64 turn (offsetof AmTurn staged_state)) 0 0) (set! rc rc2)" "new-state 0 0) (set! rc rc2)")
+    (vec "render from the old nursery" nil 10 "(bit-xor (call-leaf c32 app (- (offsetof AmApp state_active) (offsetof AmApp code_active)))\n                                (if (= (call-leaf get8 turn (offsetof AmTurn state_changed)) 0) 0 1))" "(call-leaf c32 app (- (offsetof AmApp state_active) (offsetof AmApp code_active)))")
+    (vec "render from the old space of before a compaction" nil 10 "(bit-xor (call-leaf c32 app (- (offsetof AmApp old_active) (offsetof AmApp code_active)))\n                                (if (= (call-leaf get8 turn (offsetof AmTurn compacted)) 0) 0 1))" "(call-leaf c32 app (- (offsetof AmApp old_active) (offsetof AmApp code_active)))")
+    (vec "keep stale forwarding words of the nursery" nil 10 "  (call-leaf clear (call-leaf getw app (offsetof AmApp fwd_nursery))\n             (call-leaf a-used (call-leaf arena app (offsetof AmApp nursery)\n                                                      (call-leaf c32 app (- (offsetof AmApp state_active) (offsetof AmApp code_active))))))\n" "")
+    (vec "keep stale forwarding words of the old space" nil 10 "  (if (= compacted 1)\n    (call-leaf clear (call-leaf getw app (offsetof AmApp fwd_old)) (shr (call-leaf a-used src-addr) 1)))\n" "")
+    (vec "keep what an aborted turn promoted" nil 10 "    (call-leaf copyw (call-leaf arena app (offsetof AmApp old_gen) (call-leaf c32 app (- (offsetof AmApp old_active) (offsetof AmApp code_active)))) (offsetof AmArena used) turn (offsetof AmTurn old_watermark))\n" "")
+    (vec "never compact" nil 10 "(if (or (!= rc -7) (= compacted 1))" "(if (= 1 1)")))
 
 ;; Faults in the leaves, each with the number of the leaf family that must reject it.
 (def- leaf-faults () -> (list (tuple str i64 str str))
@@ -459,7 +464,7 @@
 
 ;; Compare the original and current C entry points on the same inputs in one build, then plant its adapter faults.
 (def- check-build ((cc str) (dir str) (aot bool) (isolated bool) (probe (list str))) -> i64 (!fs !fs-ro !exec !io)
-  (let* ((source (read-file "ext/touch/core/am_runtime.c")) (core (cat dir "/am_core_leaf_s.o"))
+  (let* ((source (cat (read-file "ext/touch/core/am_runtime_impl_s.als") "\n;;;THREAD\n" (read-file "ext/touch/core/am_thread_host_s.als"))) (core (cat dir "/am_core_leaf_s.o"))
          (leaves (list core (cat dir "/am_runtime_leaf_s.o")))
          (defs (if aot (list "-DALIEN_TOUCH_AOT_ONLY") nil))
          (deps (native/core-link dir))
@@ -498,7 +503,7 @@
   (sub text (+ (s/last-index-of text " ") 1) (len text)))
 
 ;; Check each layout macro of the emitted header against that set, and return how many matched. clang lays out only the
-;; structs that am_runtime.c uses. test_layout_offsets.aln checks all of them on every target, including the fields of
+;; structs that the public header declares. test_layout_offsets.aln checks all of them on every target, including the fields of
 ;; the measurement-cache slot that C keeps opaque; here only its size can match.
 (def- match-layouts ((lines (list str)) (known (map str bool)) (n i64)) -> i64
   (if (null lines) n
@@ -520,11 +525,13 @@
   (let ((clang (sh/which "clang")))
     (if (null clang)
       (progn (print "[SKIP] Runtime struct layouts: clang not found") 1)
-      (let* ((dump (run-ok "C record layouts"
-                     (list clang "-std=c11" "-fsyntax-only" "-Iext/touch/core" "-Xclang" "-fdump-record-layouts"
-                           "ext/touch/core/am_runtime.c")))
+      (let* ((dump (at (sh/exec-cmd (list clang "-std=c11" "-fsyntax-only" "-Iext/touch/core"
+                                          "-Xclang" "-fdump-record-layouts" "-include" "ext/touch/core/am_runtime.h"
+                                          "-include" "ext/touch/core/am_anim.h" "-include" "ext/touch/core/am_layout_v2.h"
+                                          "-include" "ext/touch/core/am_primitives.h" "-x" "c" "-")
+                                    "AmAnimEngine am_t_0; AmAnimOut am_t_1; AmAnimHandle am_t_2; AmAotVTable am_t_3; AmApp am_t_4; AmAppStats am_t_5; AmArena am_t_6; AmAsyncReceipt am_t_7; AmAsyncSlot am_t_8; AmBcHeader am_t_9; AmBcView am_t_10; AmBindEntry am_t_11; AmCodeSlot am_t_12; AmDevTape am_t_13; AmEfWriter am_t_14; AmEvHdr am_t_15; AmEvRec am_t_16; AmExecCtx am_t_17; AmHeroRect am_t_18; AmLayoutStyle am_t_19; AmLiveReloadReport am_t_20; AmMeasureEnvelope am_t_21; AmMReq am_t_22; AmObjHdr am_t_23; AmPairObj am_t_24; AmPatchEnvelope am_t_25; AmPrimPinned am_t_26; AmPrimSection am_t_27; AmPropEntry am_t_28; AmReloadAuth am_t_29; AmScrollAckReceipt am_t_30; AmSlabConfig am_t_31; AmSpringConfig am_t_32; AmStagedEdit am_t_33; AmStagedScroll am_t_34; AmStagedSv am_t_35; AmStructObj am_t_36; AmTapeReplayReport am_t_37; AmTBind am_t_38; AmTextRevReceipt am_t_39; AmTNode am_t_40; AmTPresent am_t_41; AmTProp am_t_42; AmTreeHdr am_t_43; AmTurn am_t_44; AmVarList am_t_45; AmVarListWindow am_t_46; AmViewport am_t_47; AmVNodeObj am_t_48; AmWave3EnvBlock am_t_49;\n") 1))
              (n (match-layouts (s/split-lines (read-file (cat dir "/probe_support.h"))) (c-layouts (s/split-lines dump) "" (map)) 0)))
-        (if (< n 308) (error (cat "only " (str n) " struct layout macros")) nil)
+        (if (< n 213) (error (cat "only " (str n) " struct layout macros")) nil)
         (print (cat "[PASS] " (str n) " struct sizes and field offsets of the observation program match am_runtime.h"))
         0))))
 
@@ -598,14 +605,14 @@
   (check-leaves dir target suite
     (list cc (build-driver (at suite 2) "native" (list "--target" target) (cat dir "/leaves_host.o"))) nil cases))
 
-;; Compile am_runtime.c after the header that the compiler emits for its leaf, so both declare the same functions.
+;; Compile the public header after the header that the compiler emits for its leaf, so both declare the same functions.
 (def- check-protos ((dir str) (clang str) (specs (list (pair str str)))) -> i64 !exec
   (if (null specs) 0
     (progn
       (run-ok (cat "leaf prototypes for " (car (car specs)))
         (list clang (cat "--target=" (cdr (car specs))) "-std=c11" "-ffreestanding" "-DAM_NO_HOST_ALLOC" "-Wall" "-Wextra" "-Werror"
               "-fsyntax-only" "-Iext/touch/core" "-include" (cat dir "/am_runtime_leaf_s_" (car (car specs)) ".h")
-              "ext/touch/core/am_runtime.c"))
+              "-include" "ext/touch/core/am_runtime.h" "-x" "c" "/dev/null"))
       (check-protos dir clang (cdr specs)))))
 
 ;; The leaf object of each shipped target: only the five hidden leaves, nothing undefined and no reserved register.

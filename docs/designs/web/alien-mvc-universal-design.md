@@ -63,7 +63,7 @@ Additive modules (target LOC, cap `2,000` each):
 
 - `AppCapSet` is a policy filter, not an unforgeable token; authoritative enforcement is ALWAYS at the host boundary:
   - Web: authenticated `MvcCtx` principal, CSRF/Origin/Bearer gates, `MvcRepo` write preconditions.
-  - AlienTouch / Web PWA: `am_runtime.c` `slot->cap_mask & app->host_policy_mask`, per-instance native service allowlist (`am_web_native.mjs` / iOS / Android), trusted-provenance `activationPermit`.
+  - AlienTouch / Web PWA: the runtime's slot cap mask intersected with the app host policy mask, per-instance native service allowlist (`am_web_native.mjs` / iOS / Android), trusted-provenance `activationPermit`.
   - AlienOS: kernel `CapTable` ownership/rights/epoch for `DirCap`, `FileCap`, `TxCap`, `RxCap`; SDK launcher grant policy for `ClockCap`, `ConsoleCap` (SDK tokens, not `CapTable` slots).
 - **`mvc-caps->touch-mask`** (ZERO raw bitmask pass-through) maps each bit to `touch.proto_ids` (`AM-CAP-TIMER=1`, `AM-CAP-LOG=2`, `AM-CAP-HAPTIC=4`, `AM-CAP-NET=8`, `AM-CAP-STORAGE=16`, `AM-CAP-NATIVE=32`), then `fxand`s with the trusted `host-policy-mask`:
   - `CAP-TIMER` -> `AM-CAP-TIMER`, `CAP-CONSOLE` -> `AM-CAP-LOG`, `CAP-HAPTIC` -> `AM-CAP-HAPTIC`, `CAP-NET-SYNC` -> `AM-CAP-NET`.

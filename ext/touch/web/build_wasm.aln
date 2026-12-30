@@ -274,11 +274,11 @@
     (at x 0)))
 
 ;; Skip the widening of pointer and size parameters that an Alien-S leaf does before it takes its frame: any number of
-;; local.get, i64.extend_i32_u, local.set.
+;; local.get, i64.extend_i32_u or i64.extend_i32_s, local.set.
 (def- skip-widening ((b str) (p i64)) -> i64
   (if (not (= (byte b p) 32)) p
     (let ((wide (at (instruction b p) 3)))
-      (if (not (= (byte b wide) 173)) p
+      (if (not (includes (byte b wide) '(172 173))) p
         (let ((store (at (instruction b wide) 3)))
           (if (= (byte b store) 33) (skip-widening b (at (instruction b store) 3)) p))))))
 
@@ -333,7 +333,7 @@
                   (need (and (= 0 (at x 2)) (< arg (len types)))
                         "unknown indirect call type/table")
                   (indirect-edges id (at types arg) types ft table edges))
-                 ((= op 35) (error "wasm audit: unexpected global read"))
+                 ((= op 35) (error (cat "wasm audit: unexpected global read in function " (str id))))
                  ((= op 36)
                   (need (and (= arg 0) adjusted (= rst 0) (restore-p b prev local size))
                         "unknown stack-pointer write")
@@ -572,13 +572,11 @@
     (if (= (at r 0) 0) (at r 1)
       (error (cat "build_wasm: " (car argv) " failed\n" (at r 1) (at r 2))))))
 
-;; Compile with shared freestanding flags. The runtime also emits the shared memory helpers.
-(def- compile-files ((sources (list str)) (flags (list str)) (tmp str) (out (list str))) -> (list str) !exec
-  (if (null sources) (reverse out)
-    (let* ((src (car sources)) (stem (sh/basename src)) (obj (cat tmp "/" stem ".o"))
-           (extra (if (equal stem "am_runtime.c") (list "-DAM_WASM_OUTLINE_IMPL") nil)))
-      (command (append flags extra (list "-c" src "-o" obj)))
-      (compile-files (cdr sources) flags tmp (cons obj out)))))
+;; Compile the Pure Typed Alien-S runtime for one Wasm mode. It also emits the shared memory helpers.
+(def- runtime-object ((alien str) (core str) (tmp str) (mode str)) -> str !exec
+  (command (list (cat (sh/dirname (sh/dirname (sh/dirname core))) "/build/alien-run") "--lib-dir"
+                 (cat (sh/dirname (sh/dirname (sh/dirname core))) "/lib") (cat core "/build_runtime.aln")
+                 alien mode "wasm32-none" (cat tmp "/am_runtime.o") "--hidden")))
 
 ;; Drop non-semantic Wasm custom metadata sections after the static stack audit
 ;; succeeds so published .wasm binaries carry zero compiler/host provenance
@@ -754,10 +752,10 @@
 ;; nothing when no pins are live, and it adds at least one assertion per leaf field when a complete block is. Any
 ;; other change is a truncated block, which stops the build instead of quietly taking the fallback.
 (def- pins-state ((flags (list str)) (hdr str) (fields i64) (path str)) -> i64 !exec
-  (let* ((plain (marked-asserts (s/split-lines (command (append flags (list "-E" "-include" hdr "-x" "c" path)))) path "" 0))
+  (let* ((plain (marked-asserts (s/split-lines (command (append flags (list "-E" "-include" hdr "-include" path "-x" "c" "/dev/null")))) path "" 0))
          (pinned (marked-asserts (s/split-lines (command (append flags (list "-DAM_LAYOUT_PINS"
                                                                                  (cat "-DAM_LAYOUT_FIELDS=" (str fields))
-                                                                                 "-E" "-include" hdr "-x" "c" path))))
+                                                                                 "-E" "-include" hdr "-include" path "-x" "c" "/dev/null"))))
                                  path "" 0))
          (delta (- pinned plain)))
     (cond ((= delta 0) 0)
@@ -1101,7 +1099,7 @@
 ;; still appears once its assertions are gone.
 (def- record-dump ((flags (list str)) (path str)) -> (map str (tuple i64 i64 str)) !exec
   (record-layouts (s/split-lines (command (append flags (list "-O0" "-fno-lto" "-Wno-unused-function" "-Xclang"
-                                                               "-fdump-record-layouts-complete" "-fsyntax-only" "-x" "c" path))))
+                                                               "-fdump-record-layouts-complete" "-fsyntax-only" "-include" path "-x" "c" "/dev/null"))))
                   "" (map)))
 
 ;; The type kinds in one typedef's type tree, in the order Clang nested them. Declaration objects inside the
@@ -1191,7 +1189,7 @@
     (let ((path (car headers)))
       (if (s/contains (read-file path) "AmVarList")
         (let* ((ast (command (append flags (list "-O0" "-fno-lto" "-Wno-unused-function" "-Xclang" "-ast-dump=json"
-                                                 "-Xclang" "-ast-dump-filter=AmVarList" "-fsyntax-only" "-x" "c" path))))
+                                                 "-Xclang" "-ast-dump-filter=AmVarList" "-fsyntax-only" "-include" path "-x" "c" "/dev/null"))))
                (chunks (s/split-str ast "\n{\n"))
                (xs (if (equal ast "") (map) (record-dump flags path))))
           (check-c-record chunks xs path "amvarlist" "AmVarList" 16 4)
@@ -1212,7 +1210,7 @@
 ;; since neither may decide which declarations the dump can still show.
 (def- layout-dump ((flags (list str)) (path str)) -> str !exec
   (command (append flags (list "-O0" "-fno-lto" "-Wno-unused-function" "-g" "-fstandalone-debug"
-                               "-fno-eliminate-unused-debug-types" "-S" "-emit-llvm" "-o" "-" "-x" "c" path))))
+                               "-fno-eliminate-unused-debug-types" "-S" "-emit-llvm" "-o" "-" "-include" path "-x" "c" "/dev/null"))))
 
 ;; Full coverage whatever a C header still holds: the leaf's emitted records against the engine the build compiles,
 ;; the varlist in both the leaf and the shared layouts, the fixed rows and constants the C assertions named, and the
@@ -1227,7 +1225,7 @@
          (leaf (dump-map (layout-dump flags hdr) leaf-records))
          (engine (engine-shape (dump-map engine-text engine-records)))
          (all (map-merge leaf engine))
-         (macros (dump-macros (s/split-lines (command (append flags (list "-E" "-dM" "-x" "c" runtime)))) (map))))
+         (macros (dump-macros (s/split-lines (command (append flags (list "-E" "-dM" "-include" runtime "-x" "c" "/dev/null")))) (map))))
     (check-records leaf-records leaf)
     (check-records engine-records engine)
     (need (= (- (map-len leaf) (len leaf-records)) fields) "layout pins: a field of the leaf has no pin")
@@ -1254,7 +1252,7 @@
       (error (cat "build_wasm: the layout pins live in " (str (len pins)) " core headers, not one")) nil)
     (if (= (len pins) 1)
       (command (append flags (list "-fsyntax-only" "-DAM_LAYOUT_PINS" (cat "-DAM_LAYOUT_FIELDS=" (str fields)) "-include" hdr
-                                   "-x" "c" (car pins))))
+                                   "-include" (car pins) "-x" "c" "/dev/null")))
       nil)
     (check-layout-dump flags core tmp alien hdr fields headers)))
 
@@ -1275,9 +1273,9 @@
 ;; headers and runs the predicates from Clang's IR, so no C test code carries the pins. The offset count goes
 ;; along, the way AM_VM_FIELDS always did, so a field without a pin is still an error. Symlinks are resolved
 ;; first, because a private tree that links the core in is still building that core, and the module loader
-;; refuses a symlinked search root. The outline define goes along too, because am_runtime.c is the one C unit
-;; every Wasm build compiles and compile-files always builds it with AM_WASM_OUTLINE_IMPL, so the predicates
-;; checked here are the outlined ones that actually ship rather than their declarations.
+;; refuses a symlinked search root. The outline define goes along too, because no C unit ships any more and
+;; AM_WASM_OUTLINE_HELPERS alone would leave the header holding declarations, so the predicates checked here
+;; are the outlined bodies C callers get rather than nothing at all.
 (def- check-vm-pins ((alien str) (flags (list str)) (core str) (tmp str)) -> str (!exec !fs-ro)
   (let* ((core (or (sh/realpath core) core)) (root (sh/dirname (sh/dirname (sh/dirname core))))
          (lib (pin-lib core alien)) (hdr (cat tmp "/am_rt_leaf_s.h"))
@@ -1352,8 +1350,8 @@
 (def- slab-tier-object ((tmp str)) -> str !fs
   (let* ((path (cat tmp "/am_wasm_slab_tier.o"))
          (symtab (cat (opbytes '(4 0 4 0)) (item "am_wasm_b_slab_config")
-                      (opbytes '(1 16)) (item "AM_SLAB_WIDGET") (opbytes '(1 16)) (item "AM_SLAB_COMPACT")
-                      (opbytes '(1 16)) (item "AM_SLAB_FEED")))
+                      (opbytes '(1 16)) (item "am_slab_widget") (opbytes '(1 16)) (item "am_slab_compact")
+                      (opbytes '(1 16)) (item "am_slab_feed")))
          (addr (opbytes '(65 128 128 128 128 0))) ;; i32.const with a relocatable five-byte immediate.
          (body (cat (bytes-byte 0) addr addr addr
                     (opbytes '(32 0 65 1 70 27 32 0 69 27 11)))) ;; tier == 0 ? widget : tier == 1 ? compact : feed
@@ -1369,9 +1367,6 @@
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool) (search bool) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
-         ;; Without inlining, release C is smaller, as in the AOT core.
-         (outline (if dev nil (list "-mllvm" "-inline-threshold=0")))
-         (core-src (list (cat core "/am_runtime.c")))
          (base-flags (append (list cc "--target=wasm32" "-std=c11" "-ffreestanding" "-fno-builtin"
                                    "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
                                    "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
@@ -1387,18 +1382,15 @@
     (if dev (reload-leaves alien core tmp) nil)
     (check-layout-pins flags core tmp alien)
     (check-vm-pins alien flags core tmp)
-    (compile-files core-src (append flags outline) tmp nil)
+    (runtime-object alien core tmp (if dev "wasm-dev" "wasm-release"))
     ;; Each order of the objects puts similar code of its VM within reach of gzip.
     (let ((objects (prefix-names (cat tmp "/")
                      (if dev
                        (list "am_vm_leaf_s.o" "am_runtime_leaf_s.o" "am_reconcile_leaf_s.o" "am_core_leaf_s.o" "am_ambp_stream.o"
                              "am_layout_leaf_s.o" "am_wasm_exports_s.o" "am_anim_abi.o" "am_wasm_memory_s.o" "am_reload_leaf_s.o"
                              "am_core_reload_leaf_s.o" "am_rt_leaf_s.o" "am_codec_leaf_s.o" "am_reload_s.o" "am_wasm_vm_s.o"
-                             "am_wasm_dev_s.o" "am_wasm_bridge_s.o" "am_wasm_slab_tier.o" "am_runtime.c.o")
-                       (list "am_codec_leaf_s.o" "am_vm_leaf_s.o" "am_rt_leaf_s.o"
-                             "am_reconcile_leaf_s.o" "am_runtime.c.o" "am_runtime_leaf_s.o" "am_core_leaf_s.o" "am_layout_leaf_s.o" "am_anim_abi.o"
-                             "am_wasm_memory_s.o" "am_wasm_vm_s.o" "am_wasm_bridge_s.o" "am_wasm_release_s.o"
-                             "am_wasm_slab_tier.o" "am_ambp_stream.o" "am_wasm_exports_s.o")))))
+                             "am_wasm_dev_s.o" "am_wasm_bridge_s.o" "am_wasm_slab_tier.o" "am_runtime.o")
+                       (list "am_runtime.o" "am_codec_leaf_s.o" "am_vm_leaf_s.o" "am_rt_leaf_s.o" "am_reconcile_leaf_s.o" "am_runtime_leaf_s.o" "am_core_leaf_s.o" "am_layout_leaf_s.o" "am_anim_abi.o" "am_wasm_memory_s.o" "am_wasm_vm_s.o" "am_wasm_bridge_s.o" "am_wasm_release_s.o" "am_wasm_slab_tier.o" "am_ambp_stream.o" "am_wasm_exports_s.o")))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--compress-relocations" "--merge-data-segments"
                             "--lto-O3" "--fatal-warnings" "-o" wasm)
@@ -1416,9 +1408,9 @@
          (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped Wasm"))
          (raw (len bytes))
          (gz (len (command (list gzip "-6nc" stripped)))))
-    (need (<= raw (* 1024 (if dev 145 96))) "raw size budget exceeded")
+    (need (<= raw (* 1024 (if dev 145 96))) (cat "raw size budget exceeded: " (str raw) " bytes, gzip " (str gz)))
     ;; A test build without the size search is larger and never ships, so it need not fit.
-    (if search (need (<= gz (* 1024 (if dev 60 44))) "gzip size budget exceeded") nil)
+    (if search (need (<= gz (* 1024 (if dev 60 44))) (cat "gzip size budget exceeded: " (str gz) " bytes, raw " (str raw))) nil)
     (need (sh/mkdir-p out-dir) "cannot create output directory")
     (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish Wasm")
     (print (cat file ": raw=" (str raw) " gzip=" (str gz) " stack=" (str stack) " bytes"))
@@ -1450,11 +1442,10 @@
     (need (includes "am_core_s_vp_admit" symbols) "AOT core linker map has no core leaf in it")
     (need (not (any-prefix "am_prim_" symbols)) "AOT core links a gesture leaf")))
 
-;; Stage the AOT-only core build (am_vm bytecode verifier/interpreter dead-stripped via -DAM_WASM_AOT_ONLY).
+;; Stage the AOT-only core build. Its runtime joins no bytecode verifier or interpreter at all.
 (def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (search bool) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
-         (src (list (cat core "/am_runtime.c")))
          (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-mbulk-memory" "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
                       "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
@@ -1466,12 +1457,10 @@
     (slab-tier-object tmp)
     (check-layout-pins flags core tmp alien)
     (check-vm-pins alien flags core tmp)
-    (compile-files src (append flags (list "-mllvm" "-inline-threshold=0")) tmp nil)
+    (runtime-object alien core tmp "wasm-aot")
     (let ((objects (prefix-names (cat tmp "/")
-                     (list "am_rt_leaf_s.o" "am_runtime.c.o" "am_runtime_leaf_s.o" "am_reconcile_leaf_s.o" "am_wasm_aot_s.o"
-                           "am_wasm_bridge_s.o" "am_wasm_slab_tier.o" "am_wasm_exports_s.o" "am_core_leaf_s.o"
-                           "am_codec_leaf_s.o" "am_wasm_memory_s.o" "am_layout_leaf_s.o"))))
-      ;; Remove padded LEB slots from the mixed C/Alien-S AOT module. Both kinds of loop invariant motion add bytes
+                     (list "am_runtime.o" "am_rt_leaf_s.o" "am_runtime_leaf_s.o" "am_reconcile_leaf_s.o" "am_wasm_aot_s.o" "am_wasm_bridge_s.o" "am_wasm_slab_tier.o" "am_wasm_exports_s.o" "am_core_leaf_s.o" "am_codec_leaf_s.o" "am_wasm_memory_s.o" "am_layout_leaf_s.o"))))
+      ;; Remove padded LEB slots from the AOT module. Both kinds of loop invariant motion add bytes
       ;; to it, so they are off or limited. So does strength reduction, but without it loops over long texts take 14
       ;; to 46% more time.
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
@@ -1492,8 +1481,8 @@
            (_ (need (sh/write-atomic stripped bytes 420) "could not stage stripped AOT core Wasm"))
            (raw (len bytes))
            (gz (len (command (list gzip "-6nc" stripped)))))
-      (need (<= raw (* 1024 69)) "AOT core raw size budget exceeded")
-      (need (<= gz (* 1024 32)) "AOT core gzip size budget exceeded")
+      (need (<= raw (* 1024 69)) (cat "AOT core raw size budget exceeded: " (str raw) " bytes, gzip " (str gz)))
+      (need (<= gz (* 1024 32)) (cat "AOT core gzip size budget exceeded: " (str gz) " bytes, raw " (str raw)))
       (need (sh/mkdir-p out-dir) "cannot create output directory")
       (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish AOT core Wasm")
       (print (cat file ": raw=" (str raw) " gzip=" (str gz) " bytes"))

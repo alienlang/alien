@@ -1,6 +1,6 @@
 # AlienTouch UIKit SDK App
 
-This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alien-S, over the C11 engine, with native UIKit widgets. It loads `pulse_feed.ambc` from the app bundle by default, falls back to `counter.ambc`, or registers an embedded AOT module when you build `app_aot.als`. The app and scene delegates are Typed Alien-S: `app_scene.als` creates their Objective-C classes at launch. The app target needs neither Objective-C source of its own nor an Alien runtime. It runs on arm64 devices and simulators only.
+This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alien-S, over the Typed Alien-S engine, with native UIKit widgets. The core has no C file: `build_runtime.aln` builds the runtime object for the mode a configuration needs, and `am_runtime.h` stays as the header C and Objective-C callers read. It loads `pulse_feed.ambc` from the app bundle by default, falls back to `counter.ambc`, or registers an embedded AOT module when you build `app_aot.als`. The app and scene delegates are Typed Alien-S: `app_scene.als` creates their Objective-C classes at launch. The app target needs neither Objective-C source of its own nor an Alien runtime. It runs on arm64 devices and simulators only.
 
 ## Build in Xcode
 
@@ -52,16 +52,28 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
      use `-Os`, which is faster for it, and put
      `build/alien-run --lib-dir lib ext/touch/core/compile_layout.aln ext/touch/core/am_layouts.als` before that
      command, because it uses the records of `am_layouts.als`. Build `am_rt_leaf_s.als` at `-Os` as well.
-   - Link `am_layout_leaf_s.o` whenever you compile `am_runtime.c` or call `am_layout_v2.h`. Use the same target and
+   - `am_runtime.o`, the runtime itself. A debug build takes the `dev` mode and a release build takes `release`,
+     because the mode decides whether the development half the reload leaves call into is in the object at all:
+
+     ```sh
+     build/alien-run --lib-dir lib ext/touch/core/build_runtime.aln build/alien \
+       dev aarch64-apple-ios /tmp/am_runtime.o --minos 17.0
+     ```
+
+     Use `aot-dev` or `aot-release` for an app that registers an embedded AOT module and defines
+     `ALIEN_TOUCH_AOT_ONLY`: those modes join no bytecode verifier or interpreter, so the object carries no
+     `am_vm_*` or `am_bc_*` symbol. As with the leaves, the simulator takes `--target`'s counterpart here,
+     `aarch64-apple-ios-sim`, in place of `aarch64-apple-ios`.
+   - Link `am_layout_leaf_s.o` whenever you link `am_runtime.o` or call `am_layout_v2.h`. Use the same target and
      flags as above with `--file ext/touch/core/am_layout_leaf_s.als --out-obj /tmp/am_layout_leaf_s.o`.
-   - Link `am_reconcile_leaf_s.o` with `am_runtime.c` and the exact-ABI `am_ambp_stream.o` compiled from `am_ambp_stream.als`. Use the same integer flags with
+   - Link `am_reconcile_leaf_s.o` with `am_runtime.o` and the exact-ABI `am_ambp_stream.o` compiled from `am_ambp_stream.als`. Use the same integer flags with
      `--file ext/touch/core/am_reconcile_leaf_s.als --out-obj /tmp/am_reconcile_leaf_s.o`.
-   - Link `am_runtime_leaf_s.o` with `am_runtime.c`. Use the same integer flags with
+   - Link `am_runtime_leaf_s.o` with `am_runtime.o`. Use the same integer flags with
      `--file ext/touch/core/am_runtime_leaf_s.als --out-obj /tmp/am_runtime_leaf_s.o`.
    - `am_reload_leaf_s.o` for dev builds only. Use the same target with
      `-Os --file ext/touch/core/am_reload_leaf_s.als --out-obj /tmp/am_reload_leaf_s.o`.
    - `am_reload_s.o` and `am_reload_auth_s.o` for dev builds only. They use the layouts in `am_layouts.als` and call
-     the C runtime, so put `build/alien-run --lib-dir lib ext/touch/core/compile_layout.aln ext/touch/core/am_layouts.als`
+     the runtime, so put `build/alien-run --lib-dir lib ext/touch/core/compile_layout.aln ext/touch/core/am_layouts.als`
      in front of the command above, use `-Os` in place of `-O2`, and add
      `--allow-extern-c --file ext/touch/core/am_reload_s.als --out-obj /tmp/am_reload_s.o`. Do the same for
      `am_reload_auth_s`. Like `am_reload_leaf_s.o`, both build at `-Os`.
@@ -69,11 +81,11 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
      `--allow-fp-simd` and using `--file ext/touch/ios/am_uikit_leaf_s.aln --out-obj /tmp/am_uikit_leaf_s.o`.
    - `am_uikit_node_index.o` and `am_native_service.o`, from `ext/touch/ios/am_uikit_node_index.als` and
      `ext/touch/core/am_native_service.als`. Both use the same integer flags as the reconciler leaf.
-   - the C sources and headers under `ext/touch/core/`
+   - the headers under `ext/touch/core/`, which is all that directory still holds for a C compiler
    - one or both emitted `.ambc` files as Copy Bundle Resources
 3. Enable ARC, target iOS 17, and add `ext/touch/core` and `ext/touch/ios` to Header Search Paths. If the target mixes `#import "AMUIKitHost.h"` with the `AlienTouchUIKit` module, define `ALIEN_TOUCH_RELEASE=1` in Release: that is the define `AMUIKitHost.m` reads to leave the dev code out. In Debug leave it undefined, and define `DEBUG=1` (or `ALIEN_TOUCH_DEBUG=1`) so the headers give the debug-only methods; `DEBUG=0` counts as no debug build. Without a define, Xcode 16 stops with `'AMUIKitViewController' has different definitions in different modules`.
 
-Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework` and `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCoreLeafS` and `AlienTouchIosLeafS` transitively.
+Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` and `build/alien-run --lib-dir lib ext/touch/core/build_runtime_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework`, `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework` and a runtime XCFramework per configuration under `ext/touch/build/`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and the engine in the app target. The package links `AlienTouchCoreLeafS`, `AlienTouchIosLeafS` and the runtime for the configuration transitively. The runtime needs its own framework per configuration, because a single archive can't hold both modes: the linker would take the first member that defines the engine, whichever mode that happened to be.
 `AlienTouchIosLeafS` contains the UIKit host too, and one archive serves every configuration: the package defines `ALIEN_TOUCH_RELEASE` in Release,
 and the linker then leaves reload, gesture tapes and the error label out. The separate `am_ios_host_dev.o` member is also
 left out. Do not use `-all_load` or `-force_load` on this shared archive in Release: they force dev members and their dev-only

@@ -1,4 +1,4 @@
-;; Freestanding Typed Alien-S AOT core arithmetic leaves for ext/touch/core/am_runtime.c.
+;; Freestanding Typed Alien-S AOT core arithmetic leaves for the AlienTouch runtime.
 ;; Isolated from codec/reload/layout leaves so AOT-only release ELFs never retain dev/codec symbols.
 
 ;; Private unsigned 64-bit restoring divmod helper (STB_LOCAL; den==0 -> 0).

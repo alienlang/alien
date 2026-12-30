@@ -9,7 +9,7 @@
   ;; Faults in the layout of one side: the file under ext/touch/core, a text that occurs once, its replacement, and the
   ;; pin that must fail.
   (def record-faults () -> (list (tuple str str str str))
-    (let ((leaf "am_reconcile_leaf_s.als") (engine "am_layouts.als") (c "am_runtime.c"))
+    (let ((leaf "am_reconcile_leaf_s.als") (engine "am_layouts.als"))
       (list (vec leaf "(env_at u32) (pad u32)" "(pad u32) (env_at u32)" "AmTreeHdr.env_off is not tree.env_at")
             (vec leaf "(scale i32)" "(scale u32)" "AmTreeHdr.display_scale is not tree.scale")
             (vec leaf "(over u32) (from u32)" "(from u32) (over u32)" "AmTNode.base_ov is not node.over")
@@ -21,8 +21,9 @@
             (vec engine "(item_h i32) (base_ov u16) (max_ov u16)" "(item_h i32) (max_ov u16) (base_ov u16)"
                  "AmTNode.max_ov is not node.over")
             (vec engine "(match u32))" "(match u16))" "AmTNode.match is not node.link")
-            (vec c "order, list, listed, at" "list, order, listed, at" "AmRec.order is not rec.order")
-            (vec c "listed, at, end, sink;" "listed, at, end, sink, more;" "AmRec")
+            (vec engine "(order u32) (list u32) (listed u32) (at u32)" "(list u32) (order u32) (listed u32) (at u32)"
+                 "AmRec.order is not rec.order")
+            (vec engine "(listed u32) (at u32) (end u32) (sink u32))" "(listed u32) (at u32) (end u32) (sink u32) (more u32))" "AmRec")
             (vec engine "(dst_cap u32) (dst_used u32) (view_epoch u32)" "(view_epoch u32) (dst_used u32) (dst_cap u32)"
                  "AmAmbpStreamReader.dst_cap is not ambsreader.dst_cap")
             (vec engine "(aborted u8) (full_reset u8))\n\n(struct-layout AmAmbsHostGate"

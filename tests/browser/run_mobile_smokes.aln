@@ -61,7 +61,7 @@
          (hosts (ib/build-host "./build/alien" "." (list "--target" target) dir ".o" t))
          (common (append flags objects
                    (list (cat app "/aot/app.c")
-                         "ext/touch/core/am_runtime.c" (car hosts)
+                         (car hosts)
                          (leaf dir target opt "am_ios_leaf_s") (leaf dir target opt "am_native_service")
                          (leaf dir target opt "am_core_leaf_s") (leaf dir target opt "am_core_aot_leaf_s")
                          (leaf dir target opt "am_layout_leaf_s") (leaf dir target opt "am_reconcile_leaf_s")
@@ -69,14 +69,14 @@
                          (leaf dir target opt "am_runtime_leaf_s") (leaf dir target opt "am_ambp_stream")))))
     ;; The shared ABI provides release and counter vtables. Audit the runtime
     ;; under AOT_ONLY alone so RELEASE cannot mask a missing AOT_ONLY guard.
-    (run (append common only aot-bridge (list "-lm" "-lpthread" "-o" aot)))
+    (run (append common only (list (abi/runtime "aot-dev" target dir)) aot-bridge (list "-lm" "-lpthread" "-o" aot)))
     (let ((syms (run (list nm "-g" aot))))
       (if (or (fx< (string-find syms "am_aot_vtable" 0) 0)
               (fx>= (string-find syms "am_vm_" 0) 0) (fx>= (string-find syms "am_reload_" 0) 0)
               (fx>= (string-find syms "am_dev_tape_" 0) 0) (fx>= (string-find syms "am_app_hot_reload" 0) 0))
         (error "AOT-only symbol audit failed: missing vtable or forbidden VM/reload/tape symbol") nil))
     (expect (list aot) "[PASS] C11 AOT-ONLY native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")
-    (run (append common ambc-bridge (list (cadr hosts) (leaf dir target (layout-build/opt-flag "ext/touch/core/am_reload_s.als") "am_reload_s") (leaf dir target (layout-build/opt-flag "ext/touch/core/am_reload_auth_s.als") "am_reload_auth_s")
+    (run (append common (list (abi/runtime "dev" target dir)) ambc-bridge (list (cadr hosts) (leaf dir target (layout-build/opt-flag "ext/touch/core/am_reload_s.als") "am_reload_s") (leaf dir target (layout-build/opt-flag "ext/touch/core/am_reload_auth_s.als") "am_reload_auth_s")
                               (leaf dir target opt "am_core_reload_leaf_s")
                               (leaf dir target (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "am_reload_leaf_s") (leaf dir target opt "am_vm_leaf_s")
                               "-lm" "-lpthread" "-o" vm)))

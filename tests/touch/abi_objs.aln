@@ -6,7 +6,7 @@
   (import sjson :as json)
   (import touch.layout_build :as layout)
   (import touch.proto_ids :as pid)
-  (export objects objects-opt sha256-objects host-target phase0-object phase-source anim-source cli-main in-root start-at-root)
+  (export objects objects-opt sha256-objects host-target runtime runtime-flags phase0-object phase-source anim-source cli-main in-root start-at-root)
 
   ;; The nearest folder at or above dir that holds this file, or an empty string.
   (def- root-above ((dir str)) -> str !fs-ro
@@ -418,6 +418,27 @@
   ;; Return the single adapter object for drivers that already build the codec.
   (def sha256-objects ((target str) (dir str)) -> (list str) (!exec !fs !fs-ro)
     (in-child dir (lambda ((build str)) -> (list str) (list (sha256 target "-O2" build)))))
+
+  ;; The platform flags a runtime object needs beside its target, as the shipped builders pass them.
+  (def- runtime-target-flags ((target str)) -> (list str)
+    (cond ((member target '("aarch64-apple-ios" "aarch64-apple-ios-sim")) (list "--minos" "17.0"))
+          ((s/ends-with target "-android") (list "--android-api" "29"))
+          (t nil)))
+
+  ;; The Typed Alien-S runtime for one mode and target, in the caller's directory. The target is part of the
+  ;; name, because one directory may hold cross objects of the same mode, and `tag` separates a build with
+  ;; extra compiler flags (a shared library wants --hidden, as its C had -fvisibility=hidden).
+  (def runtime-flags ((mode str) (target str) (dir str) (extra (list str)) (tag str)) -> str (!exec !fs-ro)
+    (let* ((target (canonical-target target))
+           (o (sh/path-join dir (cat "am_runtime_" mode "_" target tag ".o"))))
+      (if (sh/file-p o) o
+        (checked (append (list (in-root "build/alien-run") "--lib-dir" (in-root "lib") (in-root "ext/touch/core/build_runtime.aln")
+                               (in-root "build/alien") mode target o)
+                         (runtime-target-flags target) extra) o))))
+
+  ;; The runtime with no flags beyond its platform's.
+  (def runtime ((mode str) (target str) (dir str)) -> str (!exec !fs-ro)
+    (runtime-flags mode target dir nil ""))
 
   ;; The caller links the usual engine and test leaves, and owns the entire existing parent directory.
   (def objects ((modes (list str)) (target str) (dir str)) -> (list str) (!exec !fs !fs-ro)

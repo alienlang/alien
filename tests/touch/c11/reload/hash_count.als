@@ -19,6 +19,12 @@
   (c_image_sha256 msg n out)
   (return))
 
+;; The codec's own digest, which the bytecode loader hashes an image through.
+(extern-c c_digest ((msg i64) (n i64) (prefix i64) (out i64) (out-len i64) (wipe i64)) -> i64 "am_codec_s_digest")
+(def am_test_digest ((msg i64) (n i64) (prefix i64) (out i64) (out-len i64) (wipe i64)) -> i64
+  (static-set! hash_bytes (+ (static-get hash_bytes) n))
+  (return (c_digest msg n prefix out out-len wipe)))
+
 ;; The bytes counted so far.
 (def am_test_hash_count () -> i64 (return (static-get hash_bytes)))
 

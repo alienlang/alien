@@ -1,8 +1,8 @@
 ;;; Preset identity is observable: return the actual engine objects, not copies.
-(extern-data widget "AM_SLAB_WIDGET")
-(extern-data compact "AM_SLAB_COMPACT")
-(extern-data feed "AM_SLAB_FEED")
-(extern-data maximal "AM_SLAB_MAX")
+(extern-data widget "am_slab_widget")
+(extern-data compact "am_slab_compact")
+(extern-data feed "am_slab_feed")
+(extern-data maximal "am_slab_max")
 
 ;; Every unrecognized index selects the max preset, including negative IDs.
 (def am_t_slab_preset ((id i32)) -> c-ptr

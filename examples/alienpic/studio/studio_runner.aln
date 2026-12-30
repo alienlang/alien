@@ -49,7 +49,7 @@
 
 ;; Return explicit C11 AlienTouch core source files.
 (def- touch-core-srcs () -> (list str)
-  (list "ext/touch/core/am_runtime.c"))
+  nil)
 
 ;; Compile a reload object that calls the C runtime, once per scratch directory.
 (def- reload-host-build ((stem str) (obj str)) -> i64 (!io !exec !fs-ro)
@@ -97,6 +97,10 @@
       (run "Compile AMDP Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "--verify-ir"
               "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta)))
+    (if (sh/file-p (cat dir "/am_runtime.o")) nil
+      (run "Compile Typed Alien-S runtime" (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" "build/alien" "dev" (host-alien-target) (cat dir "/am_runtime.o"))))
+    (if (sh/file-p (cat dir "/studio_slab.o")) nil
+      (run "Compile studio slab leaf" (list "build/alien" "--alien-s" "--allow-extern-c" "--hidden" "--target" (host-alien-target) "-O2" "--file" "examples/alienpic/studio/studio_slab.als" "--out-obj" (cat dir "/studio_slab.o"))))
     (reload-host-build "am_reload_s" host)
     (reload-host-build "am_reload_auth_s" auth)
     (if (sh/file-p rec) nil
@@ -628,7 +632,7 @@
              (ffi-rc (+ (build-tok-api (host-e10-target) tok-api)
                         (run "Build ml_mobile FFI state"
                           (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" (host-e10-target) ffi-state))))
-             (srcs (append (touch-core-srcs) (mlm-run-core (host-e10-target) dir)
+             (srcs (append (list (cat dir "/am_runtime.o") (cat dir "/studio_slab.o")) (mlm-run-core (host-e10-target) dir)
                            (append (ios-adapter dir)
                                    (list op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok tok-api xxh
                                          packed e10-ma e10-sm e10-tx text-call text-host fenv fenv-call cpu pool pool-host

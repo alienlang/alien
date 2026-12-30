@@ -1027,7 +1027,7 @@
 (def- tier1-held-files () -> (list str)
   (list "ext/touch/core/am_rt_leaf_s.als" "ext/touch/core/am_vm_leaf_s.als" "ext/touch/core/am_runtime_leaf_s.als"
         "ext/touch/core/am_mem.h" "ext/touch/core/am_ambp_stream.als" "ext/touch/core/am_reconcile_leaf_s.als"
-        "ext/touch/core/am_runtime.c" "ext/touch/core/am_runtime.h" "ext/touch/core/am_reload_s.als" "ext/touch/core/am_reload_leaf_s.als" "ext/touch/core/am_layouts.als"
+        "ext/touch/core/am_runtime_impl_s.als" "ext/touch/core/am_vm_host_s.als" "ext/touch/core/am_thread_host_s.als" "ext/touch/core/am_alloc_host_s.als" "ext/touch/core/build_runtime.aln" "ext/touch/core/am_runtime.h" "ext/touch/core/am_reload_s.als" "ext/touch/core/am_reload_leaf_s.als" "ext/touch/core/am_layouts.als"
         "ext/touch/core/am_codec_leaf_s.als" "ext/touch/core/am_native_service_val.h" "ext/touch/web/am_wasm_memory_s.als" "ext/touch/web/am_wasm_bridge_s.als"
         "ext/touch/web/am_wasm_aot_s.als" "ext/touch/web/am_wasm_exports_s.als" "ext/touch/android/am_jni_core_s.als"
         "ext/touch/android/am_jni_jni_s.als" "ext/touch/android/am_jni_finish_s.als" "ext/touch/android/am_jni_plan_s.als" "ext/touch/android/am_jni_bridge_s.als"

@@ -6,12 +6,12 @@
 ;;; compact tier and requires exit 2.
 ;;;
 ;;; Compile with --alien-s --allow-extern-c -O2 --verify-ir and
-;;; --allow-extern-object "AM_SLAB_WIDGET:1:1:linker,..." for the four constants.
+;;; --allow-extern-object "am_slab_widget:1:1:linker,..." for the four constants.
 
-(extern-object slab-widget "AM_SLAB_WIDGET" u8 :linker)
-(extern-object slab-compact "AM_SLAB_COMPACT" u8 :linker)
-(extern-object slab-feed "AM_SLAB_FEED" u8 :linker)
-(extern-object slab-max "AM_SLAB_MAX" u8 :linker)
+(extern-object slab-widget "am_slab_widget" u8 :linker)
+(extern-object slab-compact "am_slab_compact" u8 :linker)
+(extern-object slab-feed "am_slab_feed" u8 :linker)
+(extern-object slab-max "am_slab_max" u8 :linker)
 (extern-c b_widget "am_jni_slab_widget" () -> i64)
 (extern-c b_compact "am_jni_slab_compact" () -> i64)
 (extern-c b_feed "am_jni_slab_feed" () -> i64)

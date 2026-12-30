@@ -41,7 +41,7 @@
                                          "\"-ffunction-sections\"" "\"-fvisibility=hidden\"" "\"-Wl,--gc-sections\""
                                          "(android-jni-map t)" "(strip-release-lib cc lib dir)"))
                          (cons (def-body cli "build-apk") (list "aarch64-linux-android29-clang"))
-                         (cons link (list "\"pulse_feed\"" "(if (null bobjs) nil bobjs)" "(list bridge" " sdk-o host-o " " anim-o "))
+                         (cons link (list "\"pulse_feed\"" "(if (null bobjs) nil bobjs)" "(list (cat dir \"/am_runtime.o\") bridge" " sdk-o host-o " " anim-o "))
                          (cons studio (list "lib/touch/am_jni_leaf_s.aln" "(android-host-leaf alien host-o bridge-o nil)"
                                             "/alien_touch_runtime/am_android_leaf_s_android_arm64.o \""
                                             "/alien_touch_runtime/am_touch_jni_host_android_arm64.o \""
@@ -309,9 +309,16 @@
       (if (< i 0) acc (count-needle hay needle (+ i (len needle)) (+ acc 1)))))
   (def- compile-commands ((build str)) -> str !fs-ro
     (let ((p (sh/path-join build "compile_commands.json"))) (if (sh/file-p p) (read-file p) "")))
-  (def- flagged-commands-p ((build str)) -> bool !fs-ro
+  ;; The recorded link line of a target, from either generator's build files.
+  (def- link-commands ((build str) (target str)) -> str !fs-ro
+    (let ((mk (cat build "/CMakeFiles/" target ".dir/link.txt")) (ninja (sh/path-join build "build.ninja")))
+      (cond ((sh/file-p mk) (read-file mk)) ((sh/file-p ninja) (read-file ninja)) (t ""))))
+
+  ;; The link line carries -mno-outline-atomics, and so does every compile the target still has. The
+  ;; runtime arrives as an Alien object, so an object-only target records no compile command at all.
+  (def- flagged-commands-p ((build str) (target str)) -> bool !fs-ro
     (let ((cc (compile-commands build)))
-      (and (> (count-needle cc "\"command\":" 0 0) 0)
+      (and (s/contains (link-commands build target) "-mno-outline-atomics")
            (= (count-needle cc " -mno-outline-atomics " 0 0) (count-needle cc "\"command\":" 0 0)))))
 
   ;; Compile examples/touch/touch_cli.aln once per packaging run, naming every checkout path through the
@@ -347,7 +354,7 @@
   (def- unlinked ((link str) (xs (list str))) -> (list str)
     (cond ((null xs) nil) ((s/contains link (cat "/" (car xs) " ")) (unlinked link (cdr xs))) (t (cons (car xs) (unlinked link (cdr xs))))))
 
-  ;; `touch_cli pack --target android` (Android Studio export): the arm64-only CMake compiles
+  ;; `touch_cli pack --target android` (Android Studio export): the arm64-only CMake links
   ;; the hosted JNI object with the hidden leaf. Link them without an NDK and accept only the hosted pthread imports.
   (def- check-studio-export ((bin str) (root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((out (sh/path-join wd "studio"))
@@ -363,15 +370,15 @@
                                      (read-file (sh/path-join out "android/build.gradle")) "")
                                    "ndk { abiFilters 'arm64-v8a' }")
                        (s/contains (line-with cm "target_link_libraries(alientouch ") "/am_touch_jni_host_android_arm64.o ")
-                       (s/contains (line-with cm "target_compile_options(alientouch ") " -mno-outline-atomics")
+                       (s/contains (line-with cm "target_link_options(alientouch ") " -mno-outline-atomics ")
+                       (s/contains (line-with cm "add_library(alientouch ") "/Artifacts/leafwire_android_arm64.o)")
+                       (equal (line-with cm "target_compile_options(alientouch ") "")
                        (s/contains (line-with cm "target_link_libraries(alientouch ")
                                    "/am_android_leaf_s_android_arm64.o ")
                        (null (unlinked (line-with cm "target_link_libraries(alientouch ") (staged (sh/path-join main "jni/alien_touch_runtime"))))
-                       ;; Without the embed define the bridge holds no reference to the packed app, so
+                       ;; Without the embed-on bridge object nothing references the packed app, so
                        ;; --gc-sections dropped it and the AAR shipped a library with no app in it.
-                       (s/contains (line-with cm "target_compile_definitions(alientouch ")
-                                   " ALIEN_TOUCH_ANDROID_EMBED_AOT)")
-                       (s/contains (line-with cm "target_compile_options(alientouch ") " -fvisibility=hidden ")
+                       (s/contains (line-with cm "target_link_libraries(alientouch ") "/am_jni_embed_on.o ")
                        (s/contains (line-with cm "target_link_options(alientouch ")
                                    "-Wl,--gc-sections -Wl,--as-needed -Wl,--build-id=sha1 ")
                        (s/contains (line-with cm "target_link_options(alientouch ")
@@ -488,7 +495,8 @@
                  (cat "test_android_leaf_s " what " link options under the real linker: " bad))))))
 
   ;; Configure the generated Studio CMake itself, both the Gradle way and through CMake's built-in Android
-  ;; support: arm64-v8a flags every compile command, and x86_64 is refused before the flag or objects are used.
+  ;; support: arm64-v8a links the prebuilt objects with -mno-outline-atomics and compiles nothing, and
+  ;; x86_64 is refused before the flag or objects are used.
   (def- check-studio-cmake-abi ((wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cm (alh/find-tool "cmake")))
       (if (null cm) (log-skip "(generated Studio CMake ABI configure): cmake not found")
@@ -499,15 +507,15 @@
                (rb (if (equal tc "") ra (cmake-abi base "arm64-v8a" barm tc)))
                (rbx (if (equal tc "") rx (cmake-abi base "x86_64" (sh/path-join wd "studio-builtin-x86") tc))))
           (cond
-            ((not (and (= (at ra 0) 0) (flagged-commands-p arm) (not (= (at rx 0) 0))
+            ((not (and (= (at ra 0) 0) (flagged-commands-p arm "alientouch") (not (= (at rx 0) 0))
                        (s/contains (cat (at rx 1) (at rx 2)) "alientouch requires arm64-v8a")))
              (log-fail (cat "test_android_leaf_s generated Studio CMake ABI:\n" (at ra 1) (at ra 2) (at rx 1) (at rx 2))))
             ((equal tc "") (log-skip "(generated Studio CMake built-in Android ABI): clang or make not found"))
-            ((not (and (= (at rb 0) 0) (flagged-commands-p barm) (not (= (at rbx 0) 0))
+            ((not (and (= (at rb 0) 0) (flagged-commands-p barm "alientouch") (not (= (at rbx 0) 0))
                        (s/contains (cat (at rbx 1) (at rbx 2)) "alientouch requires arm64-v8a")))
              (log-fail (cat "test_android_leaf_s generated Studio CMake built-in Android ABI:\n"
                             (at rb 1) (at rb 2) (at rbx 1) (at rbx 2))))
-            (t (log-ok* (cat "generated Studio CMake: arm64-v8a flags every compile and x86_64 is refused, "
+            (t (log-ok* (cat "generated Studio CMake: arm64-v8a links prebuilt objects only and x86_64 is refused, "
                              "by ANDROID_ABI and by CMAKE_ANDROID_ARCH_ABI"))))))))
 
   ;; With a real SDK 35/NDK/JDK, build a debug `android-apk` and audit its libalien_touch_jni.so in APK mode.
@@ -994,6 +1002,10 @@
                     (progn (write-file p (case/symbol-object machine (hosted-names root) 1 18 0 6 0 16))
                            (cat "-DALIEN_TOUCH_JNI_BRIDGE_OBJ=" p)))
                   (prebuilt-arg pd machine "ALIEN_TOUCH_RT_LEAF_OBJ" "am_rt_leaf_s.o")
+                  (prebuilt-arg pd machine "ALIEN_TOUCH_RUNTIME_DEV_OBJ" "am_runtime_dev.o")
+                  (prebuilt-arg pd machine "ALIEN_TOUCH_RUNTIME_RELEASE_OBJ" "am_runtime_release.o")
+                  (prebuilt-arg pd machine "ALIEN_TOUCH_RUNTIME_AOT_DEV_OBJ" "am_runtime_aot-dev.o")
+                  (prebuilt-arg pd machine "ALIEN_TOUCH_RUNTIME_AOT_RELEASE_OBJ" "am_runtime_aot-release.o")
                   (prebuilt-arg pd machine "ALIEN_TOUCH_AMBS_STREAM_OBJ" "am_ambp_stream.o")
                   (prebuilt-arg pd machine "ALIEN_TOUCH_ANIM_ABI_OBJ" "am_anim_abi.o")
                   (prebuilt-arg pd machine "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")
@@ -1456,8 +1468,8 @@
              (log-fail (cat "test_android_leaf_s CMake without am_rt_leaf_s.o needs a compiler:\n" (at rt-no 1) (at rt-no 2))))
             ((not (and (= (at rt-made 0) 0) (sh/file-p (sh/path-join rt-dir "am_rt_leaf_s.o")) (s/contains (at rt-made 1) " -Os --verify-ir ")))
              (log-fail (cat "test_android_leaf_s CMake must build only am_rt_leaf_s, at -Os:\n" (at rt-made 1) (at rt-made 2))))
-            ((not (and (= (at ra 0) 0) (flagged-commands-p arm) (= (at rx 0) 0)
-                       (not (s/contains (compile-commands x86) " -mno-outline-atomics "))))
+            ((not (and (= (at ra 0) 0) (flagged-commands-p arm "alien_touch_jni") (= (at rx 0) 0)
+                       (not (s/contains (cat (compile-commands x86) (link-commands x86 "alien_touch_jni")) "-mno-outline-atomics"))))
              (log-fail (cat "test_android_leaf_s SDK CMake -mno-outline-atomics must be Android arm64 only:\n"
                             (at ra 1) (at ra 2) (at rx 1) (at rx 2))))
             ((not (and (= (at deps-conf 0) 0)
@@ -1469,8 +1481,8 @@
              (log-fail (cat "test_android_leaf_s SDK CMake dependencies aren't explicit:\n" (at deps-conf 1) (at deps-conf 2))))
             ((< (check-cmake-variants root wd cm full host) 0) -1)
             ((equal tc "") (log-skip "(SDK CMake built-in Android ABI): clang or make not found"))
-            ((not (and (= (at rb 0) 0) (flagged-commands-p barm) (= (at rbx 0) 0)
-                       (not (s/contains (compile-commands bx86) " -mno-outline-atomics "))))
+            ((not (and (= (at rb 0) 0) (flagged-commands-p barm "alien_touch_jni") (= (at rbx 0) 0)
+                       (not (s/contains (cat (compile-commands bx86) (link-commands bx86 "alien_touch_jni")) "-mno-outline-atomics"))))
              (log-fail (cat "test_android_leaf_s SDK CMake built-in Android ABI:\n"
                             (at rb 1) (at rb 2) (at rbx 1) (at rbx 2))))
             (t (chain-ok!

@@ -221,6 +221,8 @@
              (h (+ (ok! (list "env" (cat "CLANG=" cc) "build/alien-run" "--no-cache"
                               "--lib-dir" "lib" "--lib-dir" "bench/touch"
                               "bench/touch/bench_abi.aln" "--fast") "pure ABI fast checks")
+                   (ok! (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" "build/alien"
+                              "dev" tgt (cat dir "/am_runtime.o")) "compile runtime")
                    (build-boundary dir abi tgt cc)
                    (ok! (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" tgt "-O2"
                               "--verify-ir" "--file" "bench/touch/app_first_frame.aln" "--out-obj" host)
@@ -228,7 +230,7 @@
              (c (if (and (= e 0) (= h 0) (= (cdr ls) 0))
                   (ok! (append (list cc "-std=c11" "-O2" "-Iext/touch/core" "-Wall" "-Wextra" "-Werror"
                                      host abi app
-                                     "ext/touch/core/am_runtime.c")
+                                     (cat dir "/am_runtime.o"))
                                (car ls) (list "-o" bin))
                        "link frame test")
                   1))

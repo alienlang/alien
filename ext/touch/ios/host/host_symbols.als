@@ -29,7 +29,7 @@
 (extern-data keyboard-frame-end-user-info-key "UIKeyboardFrameEndUserInfoKey")
 (extern-data sheet-presentation-controller-detent-identifier-medium "UISheetPresentationControllerDetentIdentifierMedium")
 (extern-data run-loop-common-modes "NSRunLoopCommonModes")
-(extern-data slab-max "AM_SLAB_MAX")
+(extern-data slab-max "am_slab_max")
 
 ;; Word i of the table: 0 and 1 objc_msgSend (a test gives calls that return a double their own entry), 2 the main queue, 3 the class of
 ;; stack blocks.
@@ -39,7 +39,7 @@
                 ((= i 2) (extern-addr main-queue))
                 (t (extern-addr stack-block)))))
 
-;; Address of a UIKit variable, in the order of the fields of Host from weights to common_modes, then 24, AM_SLAB_MAX.
+;; Address of a UIKit variable, in the order of the fields of Host from weights to common_modes, then 24, the largest slab (am_slab_max).
 (def am_host_s_const ((i i64)) -> i64
   (return (cond ((= i 0) (extern-addr font-weight-light))
                 ((= i 1) (extern-addr font-weight-regular))

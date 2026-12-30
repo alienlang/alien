@@ -57,7 +57,7 @@
 ;; ---- Trees ----
 ;;
 ;; `m` spans the slab of one app and every position is a byte offset into it, so a wrong one traps. The app itself
-;; starts at 0, which hence also stands for "none" and for a failed allocation. am_runtime.c fills a Rec, and pins these
+;; starts at 0, which hence also stands for "none" and for a failed allocation. The runtime fills a Rec, and pins these
 ;; records and constants. Out-of-line accesses keep the code of rare paths small.
 
 ;; The start of a tree, whose nodes follow at 64. `main` is the number of the main root, or 0.

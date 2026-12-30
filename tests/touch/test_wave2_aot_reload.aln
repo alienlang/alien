@@ -281,7 +281,7 @@
                        (append bridge
                                (append aot-cs-full
                                        (append rel-flag
-                                               (append (tp/core-srcs)
+                                               (append (tp/core-srcs dir (if release "release" "dev"))
                                                        (append leaf-os (list "-o" bin)))))))))
     (if (= rc0 0) (tp/shell argv) rc0)))
 

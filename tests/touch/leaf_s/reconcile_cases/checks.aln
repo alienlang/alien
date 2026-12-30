@@ -8,7 +8,7 @@
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import core_layout_header :as layout)
-  (import reconcile_cases.support :only (source stream-source run flags triple records host-header stream-records codec gc-flag stream skip linker))
+  (import reconcile_cases.support :only (source stream-source run flags triple host-header stream-records codec gc-flag stream skip linker))
   (import reconcile_cases.abi :only (layouts drift fixture-abi))
   (export suite abi-only)
 
@@ -27,8 +27,7 @@
   (def- target-abi ((clang (list str)) (dir str) (tgt str)) -> (map str (tuple i64 str)) (!exec !fs !fs-ro)
     (let* ((h (cat dir "/am_reconcile_leaf_s_" tgt ".h")) (stream-h (cat dir "/am_ambp_stream_" tgt ".h"))
            (core "ext/touch/core") (host (host-header core dir tgt))
-           (abi (layouts (cat (run (records clang tgt core h) 0) "\n"
-                             (run (stream-records (append clang (list "-include" h)) tgt host stream-h) 0))))
+           (abi (layouts (run (stream-records (append clang (list "-include" h)) tgt host stream-h) 0)))
            (bad (drift abi (layout/checked-header clang (triple tgt) (cat (read-file h) "\n" (read-file stream-h))) tgt)))
       (if (null bad) abi (error (cat "reconcile records on " tgt ": " (s/join-nonempty bad ", "))))))
 

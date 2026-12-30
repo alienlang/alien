@@ -21,7 +21,7 @@ UIKit app and the Wasm32 web PWA.
 2. Build `libalien_touch_jni.so` with the Android NDK for `arm64-v8a` / `x86_64` using the
    [SDK CMake project](../../../ext/touch/android/sdk/README.md). It links the required Typed Alien-S objects,
    including `am_codec_leaf_s.o` (the whole wire codec), `am_layout_leaf_s.o` and `am_runtime_leaf_s.o` for
-   `am_runtime.c`, `am_reconcile_leaf_s.o`, `am_ambp_stream.o` (`ext/touch/core/am_ambp_stream.als`), and the value
+   the runtime object the CMake project builds with `ext/touch/core/build_runtime.aln`, `am_reconcile_leaf_s.o`, `am_ambp_stream.o` (`ext/touch/core/am_ambp_stream.als`), and the value
    runtime `am_rt_leaf_s.o` (`ext/touch/core/am_rt_leaf_s.als`). Builds without `ALIEN_TOUCH_AOT_ONLY` also link the
    bytecode VM `am_vm_leaf_s.o` (`ext/touch/core/am_vm_leaf_s.als`). Bundle `/tmp/alienpic-android/alienpic.ambc` and
    `examples/alienpic/assets/{photos/*,avatars}/*.jpg` flat into `assets/`, and compile Java sources under

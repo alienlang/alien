@@ -6,7 +6,7 @@
 ;;;        screens, as the hosts already did (AlienViewReconciler, am_ambp_next_op), but reconcile-trees still
 ;;;        reconciled up to 255 and encode-ambp/decode-ambp still accepted a PRESENT_STACK depth up to 255, so a
 ;;;        native Alien app emitted a 9-screen patch that every host rejects.
-;;; R75-2: am_runtime.c now drops an EV_TEXT_CHANGE whose revision is in the reserved rollover range
+;;; R75-2: am_runtime_impl_s.als now drops an EV_TEXT_CHANGE whose revision is in the reserved rollover range
 ;;;        (rev >= AM_ROLLOVER_LIMIT, hosts must reset first), but the Alien runtime still ran update() and committed
 ;;;        a text-rev receipt for it.
 ;;; R77-1: app-step laid out the main root and every presentation screen before the depth check, so a 9-screen view
@@ -164,12 +164,12 @@
          (pr (step rt (amev (cod/make-amevpacket 0 1 1 (list ev))) (cat "text rev " (str rev)))))
     (len (app/patchenvelope-committed-text-revs (cdr pr)))))
 
-;; R75-2: revisions in [AM_ROLLOVER_LIMIT, 2^32) are dropped like am_runtime.c; the last legal even one commits.
+;; R75-2: revisions in [AM_ROLLOVER_LIMIT, 2^32) are dropped like am_runtime_impl_s.als; the last legal even one commits.
 (def- test-text-rev-rollover () -> i64
   (let ((lim (p/AM-ROLLOVER-LIMIT)))
     (check (= (receipts-for 2) 1) "rev 2 commits a receipt")
     (check (= (receipts-for (- lim 2)) 1) "rev AM_ROLLOVER_LIMIT-2 commits a receipt")
-    (check (= (receipts-for lim) 0) "rev AM_ROLLOVER_LIMIT is dropped (am_runtime.c process_event)")
+    (check (= (receipts-for lim) 0) "rev AM_ROLLOVER_LIMIT is dropped (am_runtime_impl_s.als process_event)")
     (check (= (receipts-for 4294967294) 0) "rev 2^32-2 is dropped")
     0))
 

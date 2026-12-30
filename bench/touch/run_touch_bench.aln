@@ -240,9 +240,17 @@
                  (list "am_rt" "ext/touch/core" "-Os") (list "am_runtime" "ext/touch/core" "-O2") (list "am_ambp_stream" "ext/touch/core" "-Os"))))
       (progn (ib/build-host (host-alien) "." (list "--target" tgt) out-dir ".o" t) (cat out-dir "/am_ios_leaf_s.o")) nil)))
 
-;; Helper `core-c-srcs`.
-(def- core-c-srcs ((leaf-o str)) -> (list str)
-  (list "ext/touch/core/am_runtime.c"
+;; The runtime of one mode beside the leaves, built once. A failure leaves no object, so the link
+;; that needs it reports it.
+(def- runtime-obj ((dir str) (mode str)) -> str (!io !exec !fs-ro)
+  (let ((o (cat dir "/am_runtime_" mode ".o")))
+    (if (sh/file-p o) o
+      (let ((r (sh/exec-cmd (abi/runtime-argv mode (host-target) o nil) nil)))
+        (if (= (at r 0) 0) o (progn (print (cat "[engine] FAILED runtime " mode ": " (at r 2))) o))))))
+
+;; The runtime of `mode` and the leaf objects beside `leaf-o`.
+(def- core-c-srcs ((leaf-o str) (mode str)) -> (list str) (!io !exec !fs-ro)
+  (list (runtime-obj (sh/dirname leaf-o) mode)
         (cat (sh/dirname leaf-o) "/am_ios_host.o")
         leaf-o
         (cat (sh/dirname leaf-o) "/am_layout_leaf_s.o")
@@ -255,12 +263,12 @@
         (cat (sh/dirname leaf-o) "/am_runtime_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_ambp_stream_leaf_s.o")))
 
-;; Core C sources plus the hot-reload objects (NOT linked in release builds).
-(def- core-c-srcs-dev ((leaf-o str)) -> (list str)
+;; The development engine plus the hot-reload objects (NOT linked in release builds).
+(def- core-c-srcs-dev ((leaf-o str)) -> (list str) (!io !exec !fs-ro)
   (append (list (cat (sh/dirname leaf-o) "/am_reload_s.o") (cat (sh/dirname leaf-o) "/am_reload_auth_s.o")
                 (cat (sh/dirname leaf-o) "/am_ios_host_dev.o") (cat (sh/dirname leaf-o) "/am_core_reload_leaf_s.o")
                 (cat (sh/dirname leaf-o) "/am_reload_leaf_s.o"))
-          (core-c-srcs leaf-o)))
+          (core-c-srcs leaf-o "dev")))
 
 ;; Clang flags of the engine and its drivers.
 (def- engine-cflags () -> (list str)
@@ -292,7 +300,7 @@
              (defs (if release '("-DALIEN_TOUCH_RELEASE") nil)))
         (if (null leaf-o) nil
           (compile-srcs clang-bin out-dir (if release "rel" "dev") defs
-            (if release (core-c-srcs leaf-o) (core-c-srcs-dev leaf-o)) nil))))))
+            (if release (core-c-srcs leaf-o "release") (core-c-srcs-dev leaf-o)) nil))))))
 
 ;; Link a driver with the engine and the real AOT getter or the explicit VM-only fallback.
 (def- link-driver ((p Pre) (out-dir str) (src-dir str) (name str) (bin str) (extra (list str)) (engine (list str)) (aot bool))

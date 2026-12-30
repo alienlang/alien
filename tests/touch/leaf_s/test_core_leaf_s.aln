@@ -37,7 +37,7 @@
          (r-cc (if (fx= (at r-or 0) 0)
                  (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
                                             "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                                            (cat "-I" inc-core) app-c oracle-o (cat root "/ext/touch/core/am_runtime.c"))
+                                            (cat "-I" inc-core) app-c oracle-o (abi/runtime "aot-release" (host-target) wd))
                                       (abi/objects (list "release" "aot-only" "oracle-aot") (host-target) wd)
                                       leaves (list "-pthread" "-o" bin)) "")
                  r-or))

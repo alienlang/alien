@@ -70,7 +70,7 @@
            (cc-res (if (= (+ f1 f2 f3) 0)
                      (sys-exec (append (list (find-cc) "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
                                      drv-o)
-                                     (append bridge (list "ext/touch/core/am_runtime.c"
+                                     (append bridge (list (abi/runtime "dev" tgt dir)
                                      core-o aot-o rl-o lay-o rec-o delta-o host-o auth-o codec-o rt-o runtime-o vm-o
                                      "-lm" "-lpthread" "-o" bin-path))) "")
                      (list 1 "" "skip")))

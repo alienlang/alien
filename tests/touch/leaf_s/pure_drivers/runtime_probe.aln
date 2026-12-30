@@ -1,7 +1,7 @@
-;;; Traces the C entry points of am_runtime.c around its Typed Alien-S leaves: 4,096 cases in each of six families, then
+;;; Traces the C entry points of the runtime around its Typed Alien-S leaves: 4,096 cases in each of six families, then
 ;;; 6,000 whole turns of a small app. The same program links to the current runtime and to the one from before the port.
-;;; Each family prints the digest of everything it saw. test_runtime_leaf_s.aln makes the functions that am_runtime.c
-;;; keeps static visible to it. runtime_probe.als writes the inputs, and knows every offset.
+;;; Each family prints the digest of everything it saw. test_runtime_leaf_s.aln makes the functions that the original C
+;;; kept static visible to it. runtime_probe.als writes the inputs, and knows every offset.
 ;;; Then an app whose state is made of strings runs in a slab that this program allocates, with its last bytes in use. Its
 ;;; lines spell out what they saw.
 ;;; Usage: runtime_probe [current | tagged]. Table counts that wrapped in the original C, and full tables, where it did not

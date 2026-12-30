@@ -54,7 +54,7 @@
                               (sh/path-join root "tests/touch/leaf_s/helpers/vm_value_cases.aln") "--out-obj" drv)
                         (funcall leaf "leaf_s/pure_drivers/native/a64_process.als" "process.o" (list "--allow-syscall" "--verify-ir"))
                         (funcall leaf "leaf_s/helpers/vm_a64_memory.als" "memory.o"
-                                 (list "--allow-syscall" "--allow-static-mut" "--allow-extern-object" "AM_SLAB_COMPACT:1:1:linker" "--verify-ir"))))))
+                                 (list "--allow-syscall" "--allow-static-mut" "--allow-extern-object" "am_slab_compact:1:1:linker" "--verify-ir"))))))
       (if (null bad)
         (append (list drv (sh/path-join dir "process.o") (sh/path-join dir "memory.o")) (abi/sha256-objects "aarch64-linux" dir))
         (progn (fail (cat "tagged driver:\n" (at bad 1))) nil))))

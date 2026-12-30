@@ -4,7 +4,7 @@
 ;;; that follow stay exact: lengths on both sides, limits, null slices and calls that must store nothing. Before
 ;;; the pins were recorded, a transcription of the C references this file replaced matched the leaves on every
 ;;; case here, on all three targets. Capacities still run the C doubling loop directly. The field offsets, record
-;;; sizes and constants are the ones am_runtime.c pins with _Static_assert against the C structs, so a layout
+;;; sizes and constants are the ones test_layout_offsets.aln pins against the C structs, so a layout
 ;;; change fails that build instead of silently agreeing with these cases.
 ;;;
 ;;; x holds the committed view, copies at 4096 and 8192, records at 16384, and the generator at 81920.

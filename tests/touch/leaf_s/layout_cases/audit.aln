@@ -71,7 +71,7 @@
       (if (> bad 0) (error (cat "layout leaf object audit failed at " opt)))
       (if (not (and (= (len specs) 8) (= (distinct-targets specs nil) 8)))
         (error "layout leaf audit needs 8 distinct targets"))
-      ;; am_runtime.c is compiled against the x86-64 header, and the test drivers check the signatures when they link.
+      ;; The public header is compiled against the x86-64 header, and the test drivers check the signatures when they link.
       (let* ((want (oa/c-protos "am_layout_s_" (cat od "/am_layout_leaf_s_x86-64-linux.h")))
              (drift (oa/header-drift (job opt "am_layout_s_") od specs want)))
         (if (not (= (len want) 14)) (error "layout leaf prototype count drift"))

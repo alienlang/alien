@@ -59,15 +59,14 @@
 
 ;; Eight targets, exact hidden headers, Wasm32 zero shadow stack and the AArch64 reserved register policy.
 (def- audit ((dir str) (opt str)) -> i64 (!fs !fs-ro !exec !io !dyn)
-  (let* ((specs (oa/target-specs)) (c (oa/c-protos "am_vm_s_" (core "am_runtime.c")))
+  (let* ((specs (oa/target-specs)) (c nil)
          (job (vec (core "am_vm_leaf_s.als") "am_vm_leaf_s" (vec "am_vm_s_" (names)) (list opt))))
     (sh/mkdir-p dir)
-    (if (or (not (= (len specs) 8)) (not (= (len c) 3)) (not (= (len (names)) 5))
+    (if (or (not (= (len specs) 8)) (not (= (len (names)) 5))
             (not (= (oa/run-targets "build/alien" job dir specs 0) 0)))
       (error (cat "object/header audit: " opt)))
     (let ((got (oa/protos "am_vm_s_" (read-file (leaf dir (at (car specs) 0) ".h")))))
-      (if (or (not (= (len got) 5)) (not (equal (cddr got) c))
-              (not (s/contains (at got 0) (cat (at (names) 0) "(")))
+      (if (or (not (= (len got) 5)) (not (s/contains (at got 0) (cat (at (names) 0) "(")))
               (not (s/contains (at got 1) (cat (at (names) 1) "(")))
               (oa/header-drift job dir specs got))
         (error (cat "object/header audit: " opt))))
@@ -87,7 +86,7 @@
   (let ((flags (list cc "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-fsyntax-only")))
     (each (lambda ((std str)) (run (append flags (list std "-x" "c" hdr)) 0)) (list "-std=c99" "-std=c11"))
     (each (lambda ((target (list str)))
-            (run (append flags (append target (list "-std=c11" "-Iext/touch/core" "-include" hdr (core "am_runtime.c")))) 0)) platforms)
+            (run (append flags (append target (list "-std=c11" "-Iext/touch/core" "-include" hdr "-x" "c" "/dev/null"))) 0)) platforms)
     (print (cat "[PASS] VM C99/C11 header and caller ABI: " (sh/basename cc))) 0))
 
 ;; Compile an Alien object (only audited production leaves require strict IR validation).
@@ -307,8 +306,8 @@
 
 ;; Compile the unchanged C loader once per instrumentation variant, not once per guard mutant.
 (def- loader-runtime ((cc str) (obj str) (flags (list str))) -> str (!exec !io)
-  (run (append (list cc "-std=c11" "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
-                     "-c" (core "am_runtime.c") "-o" obj) flags) 0) obj)
+  (run (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" "build/alien" "dev"
+             (if (s/contains (s/trim (run (list "uname" "-m") 0)) "aarch64") "aarch64-linux" "x86-64-linux") obj) 0) obj)
 
 ;; Link only the reachable loader functions; objs includes the separately instrumented C loader.
 (def- link-loader ((cc str) (bin str) (objs (list str)) (flags (list str))) -> str (!exec !io)
@@ -475,10 +474,10 @@
             ((s/starts-with (s/trim ln) (cat die ":")) (dwarf-die-size (cdr ls) die t))
             (t (dwarf-die-size (cdr ls) die in))))))
 
-;; Pin the emitted loader layout and the allocation guarantee of the live C consumer, not a header path.
+;; Pin the emitted loader layout and the allocation guarantee of the public header.
 (def- check-loader-abi ((wd str) (target str) (cc str) (clang (? str))) -> i64 (!fs !fs-ro !exec !io !dyn)
   (let* ((header (layout/emit (core "am_layouts.als") target (cat wd "/loader-layout")))
-         (defs (c-parse-defs (s/split-lines (run (list cc "-std=c11" "-Iext/touch/core" "-dM" "-E" (core "am_runtime.c")) 0)) (map)))
+         (defs (c-parse-defs (s/split-lines (run (list cc "-std=c11" "-Iext/touch/core" "-dM" "-E" "-include" "ext/touch/core/am_runtime.h" "-x" "c" "/dev/null") 0)) (map)))
          (scratch (c-eval-macro defs "AM_BC_VERIFY_SCRATCH" 0)))
     (if (not (layout/c-pin? (layout/checked-header (list cc) "" (read-file header)) "#define ambcview_SIZEOF " "#define ambcview_SIZEOF 112"))
       (error "emitted AmBcView is not 112 bytes"))
@@ -486,13 +485,13 @@
       (error (cat "AM_BC_VERIFY_SCRATCH drifted: expected 262144, got " (str scratch))))
     (cond ((not (null clang))
            (let ((sz (layout-sizeof (s/split-lines (run (list clang "-std=c11" "-Iext/touch/core" "-Xclang"
-                                                              "-fdump-record-layouts" "-fsyntax-only" (core "am_runtime.c")) 0))
-                                    "AmBcView" nil)))
+                                                              "-fdump-record-layouts-complete" "-fsyntax-only" "-include" "ext/touch/core/am_runtime.h" "-x" "c" "/dev/null") 0))
+                                    "struct AmBcView" nil)))
              (if (not (= sz 112)) (error (cat "sizeof(AmBcView) drifted: expected 112, got " (str sz)))) 0))
           (t (let ((dd (oa/find-tool "llvm-dwarfdump")) (obj (cat wd "/vm_abi.o")))
                (if (null dd) (skip "AmBcView layout check: needs clang or llvm-dwarfdump")
                  (progn
-                   (run (list cc "-std=c11" "-Iext/touch/core" "-g" "-c" "-o" obj (core "am_runtime.c")) 0)
+                   (run (list cc "-std=c11" "-Iext/touch/core" "-g" "-fstandalone-debug" "-c" "-o" obj "-include" "ext/touch/core/am_runtime.h" "-x" "c" "/dev/null") 0)
                    (let* ((ls (s/split-lines (run (list dd "--debug-info" obj) 0)))
                           (sz (dwarf-die-size ls (dwarf-type-die ls "AmBcView" 0 "") nil)))
                      (if (not (= sz 112)) (error (cat "sizeof(AmBcView) drifted: expected 112, got " (str sz)))) 0))))))))
@@ -501,10 +500,13 @@
 (def- loader ((wd str) (tgt str) (cc str) (clang (? str)) (san (pair sym str))) -> i64 (!fs !fs-ro !io !exec !dyn)
   (let* ((ambc (cat wd "/counter.ambc")) (extra (cat wd "/core.o")) (codec (cat wd "/codec.o")) (bin (cat wd "/loader"))
          (drv (build-host "loader" (cat wd "/loader.o") tgt "io,fs-ro,ffi"))
-         (runtime (loader-runtime cc (cat wd "/loader-runtime.o") (list "-O2")))
-         (rest (list runtime drv extra codec (cat (tier wd "-Os") "/am_rt_leaf_s_" tgt ".o"))) (objs (cons (leaf (tier wd "-O2") tgt ".o") rest)))
+         (rest (list (loader-runtime cc (cat wd "/loader-runtime.o") (list "-O2")) drv extra codec (cat wd "/runtime-leaf.o") (cat wd "/reconcile.o") (cat wd "/layout.o") (cat wd "/core-aot.o") (cat (tier wd "-Os") "/am_rt_leaf_s_" tgt ".o"))) (objs (cons (leaf (tier wd "-O2") tgt ".o") rest)))
     (build "lib/touch/am_core_leaf_s.aln" extra tgt (list "--alien-s" "--hidden" "--verify-ir" "-O2"))
     (build "ext/touch/core/am_codec_leaf_s.als" codec tgt (list "--alien-s" "--hidden" "--verify-ir" "-Os"))
+    (build "ext/touch/core/am_runtime_leaf_s.als" (cat wd "/runtime-leaf.o") tgt (list "--alien-s" "--hidden" "--verify-ir" "-O2"))
+    (build "ext/touch/core/am_reconcile_leaf_s.als" (cat wd "/reconcile.o") tgt (list "--alien-s" "--hidden" "--verify-ir" "-O2"))
+    (build "ext/touch/core/am_layout_leaf_s.als" (cat wd "/layout.o") tgt (list "--alien-s" "--hidden" "--verify-ir" "-O2"))
+    (build "lib/touch/am_core_aot_leaf_s.aln" (cat wd "/core-aot.o") tgt (list "--alien-s" "--hidden" "--verify-ir" "-O2"))
     (run (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" "examples/touch/counter.aln" ambc) 0)
     ;; Pin AmBcView and AM_BC_VERIFY_SCRATCH against the production headers: the Alien driver allocates
     ;; exact-size buffers, so growth would cause a write past the end under ASan rather than a silent clamp.

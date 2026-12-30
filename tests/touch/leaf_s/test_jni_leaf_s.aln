@@ -96,9 +96,17 @@
         ((s/ends-with (car ps) suffix) (drop-suffix (cdr ps) suffix))
         (t (cons (car ps) (drop-suffix (cdr ps) suffix)))))
 
-;; Paths of the C sources `ps` of the touch core.
-(def- core-srcs ((root str) (ps (list str))) -> (list str)
-  (if (null ps) nil (cons (cat root "/ext/touch/core/" (car ps) ".c") (core-srcs root (cdr ps)))))
+;; The runtime of one JNI mode, built once into `wd`. A link that hides its C hides the runtime too, and
+;; AOT-only here carries no release define, so its mode is aot-dev.
+(def- runtime! ((root str) (wd str) (kind i64) (extra (list str))) -> str (!io !exec !fs-ro)
+  (let* ((mode (cond ((= kind 0) "dev") ((= kind 2) "aot-dev") (t "release")))
+         (hidden (member "-fvisibility=hidden" extra))
+         (o (cat wd "/am_runtime_" mode (if hidden "_hidden" "") ".o")))
+    (if (sh/file-p o) o
+      (progn (run (append (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                                (cat root "/ext/touch/core/build_runtime.aln") (cat root "/build/alien")
+                                mode (host-target) o)
+                          (if hidden (list "--hidden") nil)) 0) o))))
 
 ;; Fail if a readelf listing of `so` names `tok`.
 (def- absent ((re str) (flags (list str)) (so str) (tok str)) -> i64 (!io !exec)
@@ -111,7 +119,7 @@
 ;; The version script stands in for the retired header's hidden leaf declarations: it binds every
 ;; non-JNI symbol locally, so even a non-hidden leaf object stays out of the relocations and exports.
 (def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str) (leaves (list str)) (label str) (kind i64)
-                    (extra (list str)) (bobjs (list str)) (reg bool)) -> i64 (!io !exec !fs)
+                    (extra (list str)) (bobjs (list str)) (reg bool)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((so (cat wd "/libam_jni_" label ".so"))
          (map-p (cat wd "/libam_jni_" label ".map"))
          (_ (write-file map-p (cat "{\n  global:\n    Java_com_alien_touch_*;\n"
@@ -119,7 +127,7 @@
                                        "  local:\n    *;\n};\n")))
          (rel (if (= kind 0) leaves
                 (drop-suffix (drop-suffix (drop-suffix leaves "_reload_leaf_s_host.o") "/am_reload_s_host.o") "/am_reload_auth_s_host.o")))
-         (srcs (core-srcs root (list "am_runtime"))))
+         (srcs (list (runtime! root wd kind extra))))
     (run (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-pthread" "-Wl,-z,nodelete"
                        (cat "-Wl,--version-script=" map-p)
                        (cat "-I" root "/ext/touch/core")
@@ -154,7 +162,7 @@
 ;; Link the real dev bridge under the Typed Alien-S fault program (wrapped malloc, free
 ;; and pthread_setspecific, plus the 0xb4 tagged-pointer act), then compare every slab
 ;; preset with the real runtime. A doubled compact tier must fail that guard. Both
-;; programs are .als; the only C the linker driver sees is the existing runtime.
+;; programs are .als, and the slab guard links the shipped runtime object.
 (def- check-faults ((cc str) (root str) (wd str) (obj str) (leaves (list str))) -> i64 (!io !exec !fs !fs-ro)
   (let* ((dir (cat wd "/fault")) (_ (sh/mkdir-p dir))
          (bobjs (jb/bridge-objs root dir (host-target) "dev" nil))
@@ -186,11 +194,11 @@
       (if (not (equal (run (list sync "k") 0) "JNI_SYNC_OK\n")) (error "JNI sync harness output")))
     (let* ((slab-o (leaf! root (cat helpers "jni_slab.als")
                           (list "--allow-extern-c" "-O2" "--allow-extern-object"
-                                "AM_SLAB_WIDGET:1:1:linker,AM_SLAB_COMPACT:1:1:linker,AM_SLAB_FEED:1:1:linker,AM_SLAB_MAX:1:1:linker")
+                                "am_slab_widget:1:1:linker,am_slab_compact:1:1:linker,am_slab_feed:1:1:linker,am_slab_max:1:1:linker")
                           (cat dir "/slab_main.o")))
            (link (append (list cc "-O2" "-pthread" "-Wl,--defsym=main=jni_slab_main"
                                (cat "-I" root "/ext/touch/core") slab-o
-                               (cat root "/ext/touch/core/am_runtime.c"))
+                               (runtime! root wd 0 nil))
                          (cdr leaves)))
            (slab (cat dir "/am_jni_slab_s.o")))
       (run (append link (list slab obj "-lm" "-o" (cat dir "/slab"))) 0)

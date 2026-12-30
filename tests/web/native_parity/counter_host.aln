@@ -23,9 +23,7 @@
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-aligned "aligned_alloc" ((align u64) (n u64)) -> c-ptr)
 (extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
-(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
-(extern-c c-dlsym "dlsym" ((scope c-ptr) (name c-str)) -> c-ptr)
-(extern-c c-dlclose "dlclose" ((scope c-ptr)) -> i32)
+(extern-c c-slab "am_t_slab_preset" ((id i32)) -> c-ptr)
 
 ;; Engine statuses AM_STATUS_MEASURE_PENDING and AM_STATUS_PATCH_PENDING.
 (def- MEASURE-PENDING () -> i64 1)
@@ -42,11 +40,9 @@
 (def- PATCH-BYTES () -> i64 72)
 (def- MEASURE-BYTES () -> i64 32)
 
-;; Address of the engine's smallest slab configuration, or 0. The program exports its symbols.
-(def- widget-config () -> int !ffi
-  (let* ((self (c-dlopen 0 2)) (p (if (= self 0) 0 (c-dlsym self "AM_SLAB_WIDGET"))))
-    (if (= self 0) nil (c-dlclose self))
-    p))
+;; Address of the engine's smallest slab configuration. An exported Alien-S static is hidden,
+;; so a test leaf hands the address over instead of a lookup by name at run time.
+(def- widget-config () -> int !ffi (c-slab 0))
 
 ;; Fills ev with one VIEWPORT event (kind 1): 1x scale, 5000 by 10000 units and measure environment 1.
 (def- viewport-event! ((ev int)) -> bool !ffi

@@ -22,7 +22,7 @@ All commands below run from the repository root after building the Alien toolcha
   ```sh
   ./build/alien-run --lib-dir lib examples/touch/touch_cli.aln a11y-lint --strict /tmp/my_touch_app/app.aln
   ```
-- **Replay a deterministic gesture tape against the freestanding C11 engine:**
+- **Replay a deterministic gesture tape against the freestanding Typed Alien-S engine:**
   ```sh
   ./build/alien-run --lib-dir lib examples/touch/touch_cli.aln replay /tmp/my_touch_app/app.aln /tmp/my_touch_app/smoke.tape
   ```
@@ -139,7 +139,7 @@ Every AlienTouch app declares one root `(struct State ...)` and three pure funct
 
 - **Android (Views & Jetpack Compose via Gradle/AAR `android/`):**
   - Include the generated `android/` module in `settings.gradle`; `build.gradle` enables `com.android.library`, `org.jetbrains.kotlin.android`, Jetpack Compose, `minSdk 29`, `compileSdk 35`, and `arm64-v8a` with 16 KB ELF page-size alignment (`-Wl,-z,max-page-size=16384`).
-  - `src/main/cpp/CMakeLists.txt` compiles the freestanding C11 core and links the prebuilt Typed Alien-S bridge objects ([`am_jni_bridge_s.als`](../ext/touch/android/am_jni_bridge_s.als) and its `am_jni_*_s.als` siblings, compiled to `am_jni_*_s.o`) against `Artifacts/<slug>_android_arm64.o`, whose linked embedded-AOT object references the packed app vtable. A version script beside it exports only the JNI names, which is what lets section garbage collection drop the core code those names never reach.
+  - `src/main/cpp/CMakeLists.txt` compiles nothing: it links `Artifacts/<slug>_android_arm64.o` with the prebuilt Typed Alien-S runtime and bridge objects ([`am_jni_bridge_s.als`](../ext/touch/android/am_jni_bridge_s.als) and its `am_jni_*_s.als` siblings, compiled to `am_jni_*_s.o`), and the embed-on bridge object references the packed app vtable. A version script beside it exports only the JNI names, which is what lets section garbage collection drop the core code those names never reach.
   - Mount `AlienTouchHost`, call `bindEmbeddedAot()` to attach the app the module was packed from, and register optional native Composable views via `AlienComposeBridge.register(...)`. The AOT-only library has no bytecode loader and no `am_jni_register_aot_vtable`, so `bindEmbeddedAot()` is the way in; the APK the CLI builds itself keeps that registry entry point exported.
 - **Web / PWA (`web/`):**
   - Deploy `web/` directly to any static HTTPS host (`index.html`, `boot.mjs`, `alien_touch_web.mjs`, `alien_touch_core.wasm`, `app.aot.wasm`, `manifest.webmanifest`, `sw.js`, `sri-manifest.json`).

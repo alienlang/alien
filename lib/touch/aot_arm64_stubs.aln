@@ -18,7 +18,7 @@
 ;;; and leaves with RET x21, so callers never test a status. x0..x17 are free, and a stub that
 ;;; pushed a frame pops it before either return.
 ;;;
-;;; Struct field offsets are pinned by _Static_assert in ext/touch/core/am_runtime.c.
+;;; Struct field offsets are pinned by tests/touch/unit/test_layout_offsets.aln.
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_arm64_stubs

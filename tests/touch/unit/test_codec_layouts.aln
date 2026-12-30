@@ -114,9 +114,9 @@
          (dump (dump-layouts clang target (list "-include" hdr "-x" "c" "/dev/null"))))
     (missing (list (patch-op-layout)) wasm (struct-layouts dump "ambpop"))))
 
-;; Check the C-owned records separately from the emitted leaf layouts.
+;; Check the records the public header owns separately from the emitted leaf layouts.
 (def- check ((clang str) (target str) (wasm bool) (dir str)) -> i64 (!io !exec)
-  (let ((dump (dump-layouts clang target (list "-Iext/touch/core" "ext/touch/core/am_runtime.c"))))
+  (let ((dump (dump-layouts clang target (list "-Iext/touch/core" "-include" "ext/touch/core/am_runtime.h" "-x" "c" "/dev/null"))))
     (+ (missing (layouts) wasm (dumped (s/split-lines dump) "" (map))) (check-writer clang target wasm dir)
        (check-reader clang target wasm dir))))
 

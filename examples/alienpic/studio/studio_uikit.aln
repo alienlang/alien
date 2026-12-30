@@ -13,14 +13,10 @@
 
   (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
-  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
-  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-slab "studio_slab_widget" () -> c-ptr)
   (extern-c c-host-create "am_ios_host_create_with_config_profile"
     ((profile u32) (policy u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
   (extern-c c-host-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
-
-  ;; Address of a symbol of this executable, which must be linked with -rdynamic, or 0.
-  (def- symbol ((name str)) -> int !ffi (let ((self (c-dlopen 0 2))) (if (= self 0) 0 (c-dlsym self name))))
 
   ;; An empty mock, its current runtime, and a filled AMUIKitOps for the C reconciler. The caller frees the table and
   ;; closes the mock, in that order once no host can call back.
@@ -32,7 +28,7 @@
   ;; An empty mock and an iOS host over it, as (mock . host), or (0 . 0) on failure. The host has the full UI profile
   ;; (AM_PROFILE_UI_V1), may call native bridges (AM_CAP_NATIVE), and runs in the smallest slab tier.
   (def uikit-create () -> (pair int int) !ffi
-    (let* ((m (mock-create)) (ops (mock-ops)) (slab (symbol "AM_SLAB_WIDGET"))
+    (let* ((m (mock-create)) (ops (mock-ops)) (slab (c-slab))
            (h (if (or (= m 0) (= ops 0) (= slab 0)) 0 (c-host-create 2 32 ops m slab))))
       (c-free ops)
       (if (= h 0) (progn (mf/mock-close m) (cons 0 0)) (cons m h))))

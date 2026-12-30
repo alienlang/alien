@@ -6,6 +6,7 @@
   (import common_util :as cu)
   (import leaf_obj_audit :as oa)
   (import core_layout_header :as layout)
+  (import abi_objs :as abi)
   (export host-target probe-san check-readers check-reader-storage join-paths layout-obj rec-obj stream-obj build-layout-leaf host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr check-primitive-header need-run build-output)
 
   ;; Preserve diagnostics and reject failed commands before returning output.
@@ -82,7 +83,7 @@
   ;; Build -shared -fPIC .so in one core build mode (plus the anim, codec and layout leaves, and the VM verifier leaf
   ;; outside AOT-only) and verify 0 JUMP_SLOT & 0 exported hidden leaf symbols (see mentions-leaf-sym).
   (def- check-one-so ((cc str) (re str) (nm str) (root str) (wd str) (leaf-os (list str))
-                      (label str) (with-reload bool) (extra (list str))) -> i64 (!io !exec)
+                      (label str) (with-reload bool) (extra (list str))) -> i64 (!io !exec !fs-ro)
     (let* ((so (sh/path-join wd (cat "libam_core_" label ".so")))
            (anim-o (sh/path-join wd (cat "am_anim_abi_so_" label ".o")))
            (vm-o (sh/path-join wd (cat "am_vm_leaf_s_so_" label ".o")))
@@ -90,8 +91,8 @@
            (ar (sh/exec-cmd (host-leaf-cmd root "am_anim_abi.als" anim-o) ""))
            (vr (if (and with-vm (fx= (at ar 0) 0)) (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s.als" vm-o) "") ar))
            (ext-os (if with-vm (list anim-o vm-o) (list anim-o)))
-           (core (list "ext/touch/core/am_runtime.c"))
-           (cpaths (append (join-paths root core)
+           (mode (cond ((equal label "dev") "dev") ((equal label "aot") "aot-release") (t "release")))
+           (cpaths (append (list (abi/runtime-flags mode (host-target) wd (list "--hidden") "_hidden"))
                            (if with-reload (join-paths wd (list "am_reload_s.o" "am_reload_auth_s.o")) nil)))
            (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
                               "-Wall" "-Wextra" "-Werror"
@@ -130,7 +131,11 @@
               0)
             -1)))))
 
-  ;; Verify AOT-only release ELF dead-code isolation for the minimal i59-only ELF. The entry file runs the real
+  ;; Verify AOT-only isolation in the runtime object and the minimal i59-only ELF. Alien-S has no
+  ;; function sections, so the runtime is one text section and a caller of any of it links the
+  ;; engine leaves the runtime calls, gesture symbols included; the -y trace above and the Wasm
+  ;; linker map below prove the engine never calls one. What it must never carry is the VM, the
+  ;; bytecode verifier, gesture leaves or reload, and both links are held to that. The entry file runs the real
   ;; PulseFeed oracle ELF, because check-test-hygiene only sees test paths reachable from an entry definition.
   (def check-aot-only-isolation ((cc str) (root str) (wd str) (leaves (list str)) (rl-obj str))
     -> i64 (!io !fs !fs-ro !exec)
@@ -152,11 +157,12 @@
                                           "-Wl,-y,am_prim_pull_step" "-Wl,-y,am_prim_sheet_anchor"
                                           "-Wl,-y,am_prim_sheet_step" "-Wl,-y,am_prim_swipe_step"
                                           "-Wall" "-Wextra" "-Werror" (cat "-I" inc-core)
-                                          caller (sh/path-join root "ext/touch/core/am_runtime.c")
+                                          caller (abi/runtime "aot-release" (host-target) wd)
                                           lib-a "-o" bin) "")
                        r-ar))
                (r-run (if (fx= (at r-cc 0) 0) (sh/exec-cmd (list bin) "") r-cc))
                (r-nm (if (fx= (at r-run 0) 0) (sh/exec-cmd (list nm bin) "") r-run))
+               (rt-nm (if (fx= (at r-nm 0) 0) (at (sh/exec-cmd (list nm (abi/runtime "aot-release" (host-target) wd)) "") 1) ""))
                (syms (at r-nm 1)))
           (cond
             ((not (fx= (at r-nm 0) 0))
@@ -166,12 +172,11 @@
              (progn (print-err (cat "[FAIL] AOT-only engine calls gesture leaves:\n" (at r-cc 1) (at r-cc 2))) -1))
             ((not (s/contains syms "am_core_s_i59_op"))
              (progn (print-err "[FAIL] AOT-only ELF missing expected am_core_s_i59_op") -1))
-            ((or (s/contains syms "am_reload_s_")
-                 (s/contains syms "am_core_s_ambp_next_op")
-                 (s/contains syms "am_core_s_wire_op") (s/contains syms "am_prim_")
-                 (s/contains syms "am_codec_s_") (s/contains syms "am_layout_s_") (s/contains syms "am_rec_s_"))
-             (progn (print-err "[FAIL] AOT-only ELF retained codec/reload/layout/primitives leaves") -1))
-            (t (progn (print "[OK] test_core_leaf_s (AOT-only release ELF: am_core_s_i59_op present, 0 codec/reload leaves retained, op18/shr-l verified)")
+            ((or (s/contains syms "am_reload_s_") (s/contains syms "am_vm_") (s/contains syms "am_bc_")
+                 (s/contains syms "hmac") (s/contains rt-nm "am_prim_") (s/contains rt-nm "am_vm_")
+                 (s/contains rt-nm "am_bc_") (s/contains rt-nm "am_reload"))
+             (progn (print-err "[FAIL] AOT-only runtime or ELF carries a VM, gesture or reload symbol") -1))
+            (t (progn (print "[OK] test_core_leaf_s (AOT-only release: am_core_s_i59_op present, 0 am_vm_*/am_bc_*/reload symbols, 0 gesture references, op18/shr-l verified)")
                       0)))))))
 
   ;; The child build's own skip line, because clang, gzip and build/alien can each be the missing piece.
@@ -336,16 +341,16 @@
            "int32_t am_ambp_next_op_profile(uint32_t profile, const uint8_t *buf, size_t len, uint32_t *pos, uint32_t *op);")))
 
   ;; No C header declares the readers, so the emitted header, not a second handwritten declaration, supplies the ABI.
-  ;; It must also coexist with the production C consumer, on Wasm32 as well as native targets. The callers already
-  ;; compile that consumer with the emitted header first, so this puts am_runtime.h first instead.
+  ;; It must also coexist with the public header, on Wasm32 as well as native targets. The callers already
+  ;; compile the emitted header first, so this puts am_runtime.h first instead.
   (def check-readers ((flags (list str)) (root str) (hdr str)) -> str (!io !exec !fs-ro)
     (let* ((text (layout/checked-header (preprocess-flags flags) "" (read-file hdr)))
-           (consumer (cat root "/ext/touch/core/am_runtime.c")))
+           (consumer (cat root "/ext/touch/core/am_runtime.h")))
       (if (not (reader-prototypes? text))
         (error (cat "AMBP reader prototype drift in " hdr)))
       (need-run (append flags (list "-x" "c" hdr)))
       (if (sh/file-p consumer)
-        (need-run (append flags (list "-include" (cat root "/ext/touch/core/am_runtime.h") "-include" hdr "-x" "c" consumer)))
+        (need-run (append flags (list "-include" consumer "-include" hdr "-x" "c" "/dev/null")))
         "")))
 
   ;; True when one emitted header supports the migration guide's declarations exactly as written. Its prototypes
@@ -391,7 +396,7 @@
           (print "[OK] test_core_leaf_s (AMBP readers: documented uint32_t cursor and ambpop union, 136/120 bytes at align=8)")
           0))))
 
-  ;; Compile the combined header alone and check it against the production C consumer.
+  ;; Compile the combined header alone and check it against the public runtime header.
   (def check-standalone-xcf-hdr ((cc str) (root str) (wd str) (hdr-core str) (hdr-aot str) (hdr-rl str))
     -> i64 (!io !fs !fs-ro !exec)
     (let* ((hdr (cat wd "/xcf_am_core_leaf_s.h"))
@@ -403,7 +408,7 @@
         (error "missing declaration in standalone XCFramework header"))
       (write-file hdr text)
       (need-run (append args (list "-Wpedantic" "-x" "c" hdr)))
-      (need-run (append args (list "-include" hdr (cat root "/ext/touch/core/am_runtime.c"))))
+      (need-run (append args (list "-include" hdr "-include" (cat root "/ext/touch/core/am_runtime.h") "-x" "c" "/dev/null")))
       (check-readers args root hdr)
       (print "[OK] test_core_leaf_s (standalone XCFramework header compiles with the pinned reader ABI)")
       0)))

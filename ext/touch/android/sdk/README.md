@@ -18,9 +18,9 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   needs the layout, reconciliation, value runtime, runtime and AMBS stream objects (`--alien-s --hidden --verify-ir` for
   the target ABI, with `-Os` for the value runtime and the stream and `-O2` for the other three). The codec is compiled at
   `-Os`, which is faster for it. It and the reload are compiled through `ext/touch/core/compile_layout.aln`, which joins
-  them to `am_layouts.als` and needs `ALIEN_RUNNER`.
+  them to `am_layouts.als` and needs `ALIEN_RUNNER`. The runtime itself comes from `ext/touch/core/build_runtime.aln`, which picks the mode the options name (`dev`, `release`, `aot-dev` or `aot-release`).
   Dev builds also compile `lib/touch/am_core_reload_leaf_s.aln`, `ext/touch/core/am_reload_leaf_s.als` and
-  `ext/touch/core/am_reload_s.als` (with `--allow-extern-c`, because it calls the C runtime). For Android Studio / Gradle
+  `ext/touch/core/am_reload_s.als` (with `--allow-extern-c`, because it calls the runtime by its C symbols). For Android Studio / Gradle
   builds without a host compiler, precompile objects for the target ABI and pass
   `-DALIEN_TOUCH_JNI_LEAF_OBJ=/path/to/am_jni_leaf_s.o`, `-DALIEN_TOUCH_SDK_LEAF_OBJ=/path/to/am_sdk_leaf_s.o`,
   `-DALIEN_TOUCH_CORE_LEAF_OBJ=/path/to/am_core_leaf_s.o`,
@@ -30,7 +30,8 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   `-DALIEN_TOUCH_LAYOUT_LEAF_OBJ=/path/to/am_layout_leaf_s.o`,
   `-DALIEN_TOUCH_RECONCILE_LEAF_OBJ=/path/to/am_reconcile_leaf_s.o`,
   `-DALIEN_TOUCH_RT_LEAF_OBJ=/path/to/am_rt_leaf_s.o`,
-  `-DALIEN_TOUCH_RUNTIME_LEAF_OBJ=/path/to/am_runtime_leaf_s.o`, and
+  `-DALIEN_TOUCH_RUNTIME_LEAF_OBJ=/path/to/am_runtime_leaf_s.o`,
+  `-DALIEN_TOUCH_RUNTIME_DEV_OBJ=/path/to/am_runtime.o` (or the `RELEASE`, `AOT_DEV` or `AOT_RELEASE` key the options name), and
   `-DALIEN_TOUCH_AMBS_STREAM_OBJ=/path/to/am_ambp_stream.o` (plus
   `-DALIEN_TOUCH_VM_LEAF_OBJ=/path/to/am_vm_leaf_s.o` when `ALIEN_TOUCH_AOT_ONLY` is `OFF`, and
   `-DALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ=/path/to/am_core_reload_leaf_s.o`,

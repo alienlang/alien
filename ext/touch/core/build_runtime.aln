@@ -1,0 +1,96 @@
+#!/usr/bin/env alien-run
+;;; Join and compile the Pure Typed Alien-S Touch runtime for one mode and target.
+;;;
+;;; Usage: build_runtime.aln ALIEN MODE TARGET OUT [ALIEN-FLAG ...]
+;;; MODE is dev or release, with any of aot- and free- in front of it, or wasm-dev,
+;;; wasm-release or wasm-aot. The script, not callers, owns which variant files a mode
+;;; joins. In particular an AOT object never joins am_vm_host_s.als, a freestanding
+;;; object never joins the hosted allocator, and only Wasm joins its memory helpers.
+;;; RUNTIME_DIR replaces the directory of the sources, for planted faults. RUNTIME_PROBE=1
+;;; adds the internal entrypoints the runtime trace calls; no shipping mode carries them.
+
+(import sh :as sh)
+(import str :as s)
+(import touch.layout_build :only (reload-size-abi))
+
+;; Whether a mode names one part of the build.
+(def- names ((mode str) (part str)) -> bool (s/contains mode part))
+
+;; The files of one mode, in the order the joined module declares them.
+(def- files ((mode str) (target str)) -> (list str) !exec
+  (let* ((wasm (equal target "wasm32-none")) (aot (names mode "aot")) (free (or wasm (names mode "free-"))))
+    (append (list "am_layouts.als" "am_runtime_impl_s.als")
+            (append (if (equal mode "wasm-aot") (list "am_wasm_app_s.als")
+                      (list "am_engine_vtable_s.als" (if aot "am_vm_stub_s.als" "am_vm_host_s.als")))
+                    (append (list (if free "am_alloc_free_s.als" "am_alloc_host_s.als")
+                                  (if wasm "am_thread_wasm_s.als" "am_thread_host_s.als"))
+                            (if (and (not wasm) (equal (sh/getenv-or "RUNTIME_PROBE" "") "1")) (list "am_runtime_probe_s.als") nil))))))
+
+;; Read the joined sources from one directory. RUNTIME_IMPL, RUNTIME_THREAD, RUNTIME_VM and
+;; RUNTIME_ALLOC replace one file each, for planted faults and counted frees.
+(def- read-all ((dir str) (paths (list str)) (acc (list str))) -> str (!fs-ro !exec)
+  (if (null paths) (bytes-concat (reverse acc))
+    (let ((given (cond ((equal (car paths) "am_runtime_impl_s.als") (sh/getenv-or "RUNTIME_IMPL" ""))
+                       ((s/starts-with (car paths) "am_thread_") (sh/getenv-or "RUNTIME_THREAD" ""))
+                       ((equal (car paths) "am_vm_host_s.als") (sh/getenv-or "RUNTIME_VM" ""))
+                       ((s/starts-with (car paths) "am_alloc_") (sh/getenv-or "RUNTIME_ALLOC" ""))
+                       (t ""))))
+      (read-all dir (cdr paths)
+                (cons "\n" (cons (read-file (if (equal given "") (cat dir "/" (car paths)) given)) acc))))))
+
+;; Fill the mode facts the implementation takes as constants. A constant folds inside a
+;; function, while a private leaf nothing calls would still ship.
+(def- filled ((src str) (mode str) (target str)) -> str
+  (let ((wasm (equal target "wasm32-none")))
+    (s/replace-all
+      (s/replace-all
+      (s/replace-all
+        (s/replace-all
+          (s/replace-all (reload-size-abi src target) "@AM_RT_DEV@" (if (names mode "dev") "1" "0"))
+          "@AM_RT_AOT@" (if (names mode "aot") "1" "0"))
+        "@AM_RT_WASM_AOT@" (if (equal mode "wasm-aot") "1" "0"))
+      "@AM_RT_RO@" (if wasm "" ":ro"))
+      "@AM_RT_ADDR_MASK@" (if wasm "4294967295" "-1"))))
+
+;; The imports only the Wasm AOT core may make, by name and type. IR verification is
+;; part of authorizing them, and the Wasm object passes it.
+(def- wasm-flags ((mode str) (target str)) -> (list str)
+  (cond ((equal mode "wasm-aot")
+         (list "--verify-ir"
+               "--allow-wasm-import" "app.init:i32,i32->i32"
+               "--allow-wasm-import" "app.update:i32,i64,i64,i32->i32"
+               "--allow-wasm-import" "app.view:i32,i64,i32->i32"
+               "--allow-wasm-import" "app.render_row:i32,i64,i64,i64,i32->i32"))
+        ((equal target "wasm32-none") (list "--verify-ir"))
+        (t nil)))
+
+;; Compile in a private directory so modes and targets can build in parallel.
+(def- compile ((alien str) (mode str) (target str) (out str) (extra (list str)) (dir str))
+  -> i64 (!io !exec !fs !fs-ro)
+  (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (core (sh/getenv-or "RUNTIME_DIR" (if (equal script "") "ext/touch/core" (sh/dirname script))))
+         (joined (cat dir "/am_runtime.als"))
+         (_ (write-file joined (filled (read-all core (files mode target) nil) mode target)))
+         (r (sh/exec-cmd (append (append (list alien "--alien-s" "--target" target "-Os"
+                                               "--allow-static-mut" "--allow-extern-c")
+                                         (wasm-flags mode target))
+                                 (append extra (list "--file" joined "--out-obj" out))) "")))
+    (progn
+      (if (not (equal (at r 1) "")) (print (at r 1)) nil)
+      (if (not (equal (at r 2) "")) (print-err (at r 2)) nil)
+      (at r 0))))
+
+;; A mode this script knows, so a typo cannot quietly build the dev VM.
+(def- known ((mode str)) -> bool
+  (or (equal mode "dev") (equal mode "release") (equal mode "aot-dev") (equal mode "aot-release")
+      (equal mode "free-dev") (equal mode "free-release") (equal mode "free-aot-dev")
+      (equal mode "free-aot-release") (equal mode "wasm-dev") (equal mode "wasm-release")
+      (equal mode "wasm-aot")))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (or (< (len args) 4) (not (known (at args 1))))
+      (progn (print-err "usage: build_runtime.aln ALIEN MODE TARGET OUT [ALIEN-FLAG ...]") 2)
+      (sh/with-temp-dir "touch-runtime-src"
+        (lambda ((dir str)) -> i64
+          (compile (at args 0) (at args 1) (at args 2) (at args 3) (cdr (cdr (cdr (cdr args)))) dir))))))

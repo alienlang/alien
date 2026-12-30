@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-/* AM_WASM_OUTLINE_IMPL marks the one Wasm32 unit that emits the outlined copy, fill, arena and protocol helpers. */
+/* Wasm32 memory helpers come once from the runtime object, whose thread leaf defines them. */
 #if defined(AM_WASM_OUTLINE_HELPERS) && defined(AM_NATIVE_OUTLINE_HELPERS)
 #  error "Define only one of AM_WASM_OUTLINE_HELPERS or AM_NATIVE_OUTLINE_HELPERS"
 #endif

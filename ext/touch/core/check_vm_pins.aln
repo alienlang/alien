@@ -163,9 +163,10 @@
 (def- decimal ((text str)) -> i64 (or (s/parse-uint text) (error (cat "vm pins: not a layout number: " text))))
 
 ;; Run one Clang inspection of a header that already exists. The caller's command carries the target and every
-;; flag its own build uses, so the layout checked here is the layout that build compiles.
+;; flag its own build uses, so the layout checked here is the one that build compiles. The header is
+;; included into an empty unit, never compiled as a source file of its own.
 (def- inspect ((argv (list str)) (opts (list str)) (path str)) -> str !exec
-  (let ((r (sh/exec-cmd (append argv (list "-fno-color-diagnostics" "-Wno-unused-function") opts (list "-x" "c" path)) "")))
+  (let ((r (sh/exec-cmd (append argv (list "-fno-color-diagnostics" "-Wno-unused-function") opts (list "-include" path "-x" "c" "/dev/null")) "")))
     (if (= (at r 0) 0) (at r 1) (error (cat "vm pins: Clang could not inspect " path "\n" (at r 2))))))
 
 ;; Split one layout row into its field, since Clang spells the type first and the field name last. A bit-field

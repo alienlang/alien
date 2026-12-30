@@ -773,8 +773,42 @@ endfunction()
 
 set(core "${AM_ROOT}/core")
 set(touch "${ALIEN_REPO_ROOT}/lib/touch")
-add_library(alien_touch_jni SHARED
-    "${core}/am_runtime.c")
+# The runtime builder owns which Typed Alien-S variant files a mode joins. One cache
+# key per mode, because a shared key would let a cached dev object survive a toggle.
+if(ALIEN_TOUCH_AOT_ONLY AND ALIEN_TOUCH_RELEASE)
+    set(am_runtime_mode aot-release)
+    set(am_runtime_key AOT_RELEASE)
+elseif(ALIEN_TOUCH_AOT_ONLY)
+    set(am_runtime_mode aot-dev)
+    set(am_runtime_key AOT_DEV)
+elseif(ALIEN_TOUCH_RELEASE)
+    set(am_runtime_mode release)
+    set(am_runtime_key RELEASE)
+else()
+    set(am_runtime_mode dev)
+    set(am_runtime_key DEV)
+endif()
+set(ALIEN_TOUCH_RUNTIME_${am_runtime_key}_OBJ "" CACHE FILEPATH "Optional prebuilt ${am_runtime_mode} am_runtime.o")
+set(am_runtime_obj "${ALIEN_TOUCH_RUNTIME_${am_runtime_key}_OBJ}")
+if(NOT am_runtime_obj)
+    if(NOT EXISTS "${ALIEN_COMPILER}" OR NOT EXISTS "${ALIEN_RUNNER}")
+        message(FATAL_ERROR "ALIEN_COMPILER not found at '${ALIEN_COMPILER}' or ALIEN_RUNNER at '${ALIEN_RUNNER}'; build Alien or pass -DALIEN_TOUCH_RUNTIME_${am_runtime_key}_OBJ=<path>.")
+    endif()
+    set(am_runtime_obj "${CMAKE_CURRENT_BINARY_DIR}/am_runtime_${am_runtime_mode}.o")
+    file(GLOB am_runtime_deps CONFIGURE_DEPENDS "${core}/am_runtime*_s.als" "${core}/am_vm_*_s.als" "${core}/am_alloc_*_s.als"
+         "${core}/am_thread_*_s.als" "${core}/am_engine_vtable_s.als" "${core}/am_layouts.als"
+         "${ALIEN_REPO_ROOT}/lib/touch/layout_build.aln")
+    list(REMOVE_ITEM am_runtime_deps "${core}/am_runtime_probe_s.als")
+    add_custom_command(OUTPUT "${am_runtime_obj}"
+        COMMAND "${ALIEN_RUNNER}" --lib-dir "${ALIEN_REPO_ROOT}/lib" "${core}/build_runtime.aln"
+                "${ALIEN_COMPILER}" "${am_runtime_mode}" "${AM_TARGET}" "${am_runtime_obj}" ${AM_TARGET_FLAGS}
+        DEPENDS ${am_runtime_deps} "${core}/build_runtime.aln" "${ALIEN_COMPILER}" "${ALIEN_RUNNER}" VERBATIM)
+else()
+    am_check_prebuilt(RUNTIME_${am_runtime_key} "${am_runtime_obj}")
+endif()
+add_library(alien_touch_jni SHARED "${am_runtime_obj}")
+# Every input is an object the Alien compiler made, so CMake can't infer a language from a source name.
+set_target_properties(alien_touch_jni PROPERTIES LINKER_LANGUAGE C)
 
 set(AM_JNI_JAVA_EXPORTS "")
 # Bridge scope follows the retired C bridge exactly: bytecode loading needs a VM, the mutable
@@ -893,7 +927,10 @@ if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 if(ANDROID)
     if(AM_ANDROID_ABI STREQUAL "arm64-v8a")
+        # The compile flag covers an optional generated app module; the runtime and leaves
+        # arrive as Alien objects, and the driver gets the same flag at link time.
         target_compile_options(alien_touch_jni PRIVATE -mno-outline-atomics)
+        target_link_options(alien_touch_jni PRIVATE -mno-outline-atomics)
     endif()
     target_link_options(alien_touch_jni PRIVATE "-Wl,-z,max-page-size=16384")
 else()

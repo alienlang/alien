@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/tooling/run_sanitizers_test.aln -- Sanitizer gate for the shipped C sources: the Stage-0 bootstrap VM, the
-;;; standalone AlienTouch C11 core harnesses and the ml_mobile executor units (driven by their FP-environment
+;;; standalone AlienTouch runtime harnesses and the ml_mobile executor units (driven by their FP-environment
 ;;; test, and the structural validator by the container fixtures), built with -Wall -Wextra -Werror and run under
 ;;; ASan+UBSan and runtime-free trapping UBSan (plus Valgrind on Stage-0 and ml_mobile FFI harnesses if installed).
 ;;; Usage (from the repo root): ./tests/tooling/run_sanitizers_test.aln [--strict] [--jobs N]
@@ -44,12 +44,13 @@
   (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
         (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1")))
 
-;; AlienTouch C11 core translation units linked into every Touch harness.
+;; The AlienTouch runtime object linked into every Touch harness. ASan still checks the heap it runs on,
+;; but no tier can instrument it, because no C compiler sees it.
 (def- touch-core () -> (list str)
   (list "am_runtime"))
 
-;; Build through the test-only module root. The ABI objects are unsanitized; the engine
-;; am_runtime.o below keeps its tier's sanitizer flags.
+;; Build through the test-only module root. Neither the ABI objects nor the runtime carries sanitizer
+;; instrumentation; the generated C11 modules and the heap do.
 (def- touch-bridge ((wd str) (modes (list str))) -> (list str) (!exec !fs-ro)
   (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" "tests/touch/abi_objs.aln"
                             "--run" "abi_objs/cli-main" "--raw" "--args" (str (list (dbm-host-target) wd modes))) "")))
@@ -571,17 +572,17 @@
 (def- tier-base ((t0 Tier)) -> (list str)
   (cons (tier-cc t0) (append (strict-flags) (tier-flags t0))))
 
-;; Compile jobs for the Touch core objects of one tier, prepended to acc in order.
-(def- core-obj-specs ((wd str) (t0 Tier) (us (list str)) (acc (list any))) -> (list any)
+;; The runtime job of one tier, prepended to acc. Every tier links the same development object, built
+;; under its own name so the tiers can run beside each other.
+(def- core-obj-specs ((wd str) (t0 Tier) (us (list str)) (acc (list any))) -> (list any) !exec
   (if (null us)
     acc
     (let ((u (car us)))
       (core-obj-specs wd t0 (cdr us)
         (append acc
                 (list (vec (cat (tier-name t0) " touch " u ".o")
-                           (append (tier-base t0)
-                                   (list "-Iext/touch/core" "-pthread" "-c" (cat "ext/touch/core/" u ".c")
-                                         "-o" (art wd t0 (cat u ".o"))))
+                           (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln"
+                                 "build/alien" "dev" (dbm-host-target) (art wd t0 (cat u ".o")))
                            nil nil 300)))))))
 
 ;; Compile the hidden integer leaves used by every Touch link.
@@ -663,7 +664,7 @@
        nil nil 300))
 
 ;; Link job for one tier's test_r79_aot_str_pool_c binary against generated AOT C modules, the shared
-;; vtable ABI objects and prebuilt Touch core. The engine keeps its tier sanitizer flags.
+;; vtable ABI objects and prebuilt Touch core. The runtime is the tier's own copy.
 (def- touch-str-pool-link-spec ((wd str) (t0 Tier) (bridge (list str))) -> any
   (let ((sdir (cat wd "/touch-str-pool")))
     (vec (cat (tier-name t0) " touch test_r79_aot_str_pool_c build")
@@ -683,7 +684,7 @@
          nil nil 300)))
 
 ;; Link jobs of one tier: each Pure-Alien Touch harness against the shared ABI objects and the tier's
-;; prebuilt core objects. The engine keeps its tier sanitizer flags; the ABI objects have none.
+;; prebuilt core objects. Neither it nor the ABI objects has sanitizer instrumentation.
 (def- link-specs ((wd str) (t0 Tier) (hs (list (list str))) (default (list str)) (threaded (list str)) (acc (list any))) -> (list any)
   (if (null hs)
     (reverse acc)

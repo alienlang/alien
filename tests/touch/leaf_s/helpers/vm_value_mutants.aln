@@ -1,4 +1,4 @@
-;;; One-site mutants of the VM leaf, the value runtime leaf and am_runtime.c that vm_value_cases.aln kills, for
+;;; One-site mutants of the VM leaf, the value runtime leaf and the VM host that vm_value_cases.aln kills, for
 ;;; test_vm_leaf_s: (label exit-id old new).
 
 (module helpers.vm_value_mutants
@@ -331,25 +331,25 @@
       (vec "struct tag query" "15" "(if (= k 255) (shl (call-leaf am_rt_struct_tag_of c x err) 3)" "(if (= k 254) (shl (call-leaf am_rt_struct_tag_of c x err) 3)")
       (vec "strict and floor slices" "15" "(shr (- id 40) 1)" "0")
       (vec "operand of an access" "15" "((< id 32) (call-leaf peek (+ r (shl k 3))))" "((< id 0) (call-leaf peek (+ r (shl k 3))))")
-      (vec "range of an integer operand" "15" "(!= (sar (shl v 2) 2) v)" "(= 0 1)")))
+      (vec "range of an integer operand" "15" "(!= (sar (shl v 2) 2) v)" "          (= 0 1)")))
 
-  ;; am_runtime.c mutants around the leaves.
+  ;; VM host mutants around the leaves.
   (def core-value-mutants () -> (list (vec str))
     (list
-      (vec "digest" "16" "!am_ct_memeq" "0 && am_ct_memeq")
-      (vec "text of a string" "16" "!am_utf8_valid(out" "0 && am_utf8_valid(out")
-      (vec "schema" "16" "out->desc_len) == AM_OK" "out->desc_len) != 99")
-      (vec "locals of the first call" "15" ": AM_NIL;" ": AM_FALSE;")
-      (vec "level limit of a call" "15" "32 + 16 *" "16 + 16 *")
-      (vec "depth after a call" "15" "ctx->depth -= 1U;" "")
-      (vec "recorded failure" "15" "am_rt_s_ctx_fail(ctx, (int)w)" "(int)w")
-      (vec "number of arguments" "15" "argc != am_rd_u16(f + 8U)" "0")
-      (vec "function after the last one" "19" "fn_idx >=" "fn_idx >")
-      (vec "unloaded slot" "19" "!slot->loaded || slot->is_aot" "slot->is_aot")
-      (vec "slot of direct code" "19" "slot->is_aot || fn_idx" "fn_idx")))
+      (vec "digest" "16" "(if (= (call-leaf same-digest (call-leaf ptr-of digest) (+ buf (- n 32))) 0) (return -22))" "")
+      (vec "text of a string" "16" "        (if (= (c-utf8 (bit-and (+ bytes (call-leaf get32 entries off)) @AM_RT_ADDR_MASK@) (call-leaf get32 entries (+ off 4))) 0)
+          (return -22))" "")
+      (vec "schema" "16" "                0 -22)))))" "                0 0)))))")
+      (vec "locals of the first call" "15" "(if (< i argc) (call-leaf get64 args (* i 8)) 1)" "(if (< i argc) (call-leaf get64 args (* i 8)) 9)")
+      (vec "level limit of a call" "15" "(+ 32 (* 16 (- 256" "(+ 16 (* 16 (- 256")
+      (vec "depth after a call" "15" "      (call-leaf put32 ctx (offsetof AmExecCtx depth) (- (call-leaf get32 ctx (offsetof AmExecCtx depth)) 1))\n" "")
+      (vec "recorded failure" "15" "(return (values (call-leaf fail ctx rc) (if (= rc 0) (call-leaf get64 regs 0) outv)))" "(return (values rc (if (= rc 0) (call-leaf get64 regs 0) outv)))")
+      (vec "number of arguments" "15" "(if (!= argc (call-leaf get16 body (+ f 8))) (return (values -1 outv)))" "")
+      (vec "function after the last one" "19" "(>= fn (call-leaf get16 slot" "(> fn (call-leaf get16 slot")
+      (vec "unloaded slot" "19" "(if (or (= (call-leaf get8 slot (offsetof AmCodeSlot loaded)) 0)" "(if (or (and (= 0 1) (= (call-leaf get8 slot (offsetof AmCodeSlot loaded)) 0))")
+      (vec "slot of direct code" "19" "          (!= (call-leaf get8 slot-addr (offsetof AmCodeSlot is_aot)) 0)" "          (= 0 1)")))
 
-  ;; An am_runtime.c mutant that only UBSan sees: the offset into the function table before the checks of the slot.
+  ;; A VM host mutant that only a fault sees: the offset into the function table before the checks of the slot.
   (def offset-mutant () -> (vec str)
-    (vec "offset from a missing table" "" "!slot->loaded || slot->is_aot"
-         "((void)(slot->fn_table + fn_idx), !slot->loaded) || slot->is_aot"))
-)
+    (vec "offset from a missing table" "" "(if (or (= (call-leaf get8 slot (offsetof AmCodeSlot loaded)) 0)" "(if (or (= (call-leaf get8 (call-leaf getw slot (offsetof AmCodeSlot fn_table)) fn) 99) (= (call-leaf get8 slot (offsetof AmCodeSlot loaded)) 0)")
+))

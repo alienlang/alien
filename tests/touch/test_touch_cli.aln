@@ -95,7 +95,7 @@
                             bridge
                             (list core-o aot-o rl-o lay-o rec-o delta-o reload-o
                                   auth-o codec-o rt-o runtime-o vm-o)
-                            (core-sources) (list "-o" out)) "")))))
+                            (list (abi/runtime "dev" tgt (sh/dirname out))) (list "-o" out)) "")))))
 
 ;; The web dev client's keyed AMDV v2 path end to end against the reference peer's push hub. The driver relays
 ;; between the two over ACR sockets, so it is a compiled --acr program like the peer.

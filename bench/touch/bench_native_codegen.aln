@@ -253,9 +253,12 @@
     ;; The app-only driver drops the last object to supply its own main.
     (list core aot reload layout rec delta host auth vm codec rt runtime stream oracle)))
 
-;; Core C11 sources for oracle compilation.
-(def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_runtime.c"))
+;; The development runtime an oracle links, built once into its directory. The timed C11 row builds
+;; its own copy inside the timer, as it used to compile the C there.
+(def- runtime! ((dir str)) -> (list str) (!exec !io !fs-ro)
+  (let ((o (cat dir "/am_runtime.o")))
+    (if (sh/file-p o) (list o)
+      (progn (time-cmd-us (abi/runtime-argv "dev" "x86-64-linux" o nil) "runtime") (list o)))))
 
 ;; Format (p50 p95 iqr) JSON object for one engine.
 (def- fmt-stat-json ((st (list i64))) -> str
@@ -299,16 +302,18 @@
          ;; parity main build separately, untimed, and verify Stage 3. Kotlin keeps
          ;; its parity driver in the timer, so its rows aren't comparable. The C11 driver is
          ;; app_turns.aln and the slab-address object are prebuilt; c11_cc_o2 compiles the generated C and engine and links them.
-         (c11-cc-us (time-cmd-us
-                      (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core"
-                                    (cat work-dir "/app_turns.o") (cat work-dir "/app_abi.o") (cat d "/app.c"))
-                              (append (core-srcs) (reverse (cdr (reverse leaves)))
-                                      (list "-o" (cat d "/app_c11"))))
-                      (cat label " cc")))
+         (c11-cc-us (+ (time-cmd-us (abi/runtime-argv "dev" "x86-64-linux" (cat d "/am_runtime.o") nil)
+                                    (cat label " runtime"))
+                       (time-cmd-us
+                        (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core"
+                                      (cat work-dir "/app_turns.o") (cat work-dir "/app_abi.o") (cat d "/app.c"))
+                                (append (list (cat d "/am_runtime.o")) (reverse (cdr (reverse leaves)))
+                                        (list "-o" (cat d "/app_c11"))))
+                        (cat label " cc"))))
          (_ (time-cmd-us
               (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" (cat d "/app.c"))
                       (append (test-abi/objects (list "oracle-aot") "x86-64-linux" d)
-                              (append (core-srcs) leaves (list "-pthread" "-o" (cat d "/oracle_c11")))))
+                              (append (runtime! d) leaves (list "-pthread" "-o" (cat d "/oracle_c11")))))
               (cat label " oracle cc")))
          (sw-cc-us (time-cmd-us
                      (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-O"
@@ -465,7 +470,7 @@
          (_ (time-cmd-us
               (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core")
                       (append (test-abi/objects (list "oracle-ambc") "x86-64-linux" work-dir)
-                              (append (core-srcs) leaves (list "-pthread" "-o" oracle-ambc))))
+                              (append (runtime! work-dir) leaves (list "-pthread" "-o" oracle-ambc))))
               "build oracle_ambc"))
          ;; The Alien turn driver of the bytecode and C11 rows, compiled once outside every timer.
          (_ (if (abi/check-app clang nil) nil (error "app host ABI check failed")))
@@ -478,7 +483,7 @@
                          "build app_turns"))
          (_ (time-cmd-us
               (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" (cat work-dir "/app_turns.o") (cat work-dir "/app_abi.o") fallback)
-                      (append (core-srcs) (reverse (cdr (reverse leaves))) (list "-o" driver-ambc)))
+                      (append (runtime! work-dir) (reverse (cdr (reverse leaves))) (list "-o" driver-ambc)))
               "build driver_ambc"))
          (home (sh/getenv-or "HOME" ""))
          (swiftc (let ((ev (sh/getenv-or "SWIFTC" "")))
@@ -548,10 +553,10 @@
     (write-file atsc script)
     (time-cmd-us (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core")
                          (append (test-abi/objects (list "oracle-ambc") "x86-64-linux" dir)
-                                 (append (core-srcs) leaves (list "-pthread" "-o" vm)))) "self-check VM link")
+                                 (append (runtime! dir) leaves (list "-pthread" "-o" vm)))) "self-check VM link")
     (time-cmd-us (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" c-file)
                          (append (test-abi/objects (list "oracle-aot") "x86-64-linux" dir)
-                                 (append (core-srcs) leaves (list "-pthread" "-o" aot)))) "self-check AOT link")
+                                 (append (runtime! dir) leaves (list "-pthread" "-o" aot)))) "self-check AOT link")
     (time-cmd-us (list vm "--profile" "2" "--policy-mask" "63" "--ambc" ambc "--in" atsc "--out" (cat dir "/vm.atob"))
                  "self-check VM run")
     (time-cmd-us (list aot "--profile" "2" "--policy-mask" "63" "--in" atsc "--out" (cat dir "/aot.atob"))

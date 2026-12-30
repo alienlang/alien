@@ -72,12 +72,16 @@
       (judge-all ms built ran 0)))
 
   ;; Compile the C text `c` straight from memory, link it with `rest` and run it: (status output).
-  (def- run-c-text ((root str) (wd str) (cc str) (c str) (fl (list str)) (rest (list str))) -> (tuple i64 str) !exec
-    (let* ((obj (sh/path-join wd "value_mutant_c.o"))
-           (r (sh/exec-cmd (cons cc (append fl (list "-std=c11" (cat "-I" (sh/path-join root "ext/touch/core")) "-x" "c" "-c" "-" "-o" obj))) c)))
+  (def- run-c-text ((root str) (wd str) (cc str) (c str) (fl (list str)) (rest (list str))) -> (tuple i64 str) (!exec !fs)
+    (let* ((obj (sh/path-join wd "value_mutant_c.o")) (src (sh/path-join wd "value_mutant_vm.als"))
+           (_ (write-file src c))
+           (r (sh/exec-env (list (cons "RUNTIME_VM" src))
+                           (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                 (sh/path-join root "ext/touch/core/build_runtime.aln") (sh/path-join root "build/alien")
+                                 "dev" (if (s/contains (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "aarch64") "aarch64-linux" "x86-64-linux") obj) "")))
       (if (= (at r 0) 0) (run-values wd cc fl (cons obj rest) (sh/path-join wd "value_mutant")) (vec -1 (at r 2)))))
 
-  ;; Kill each mutant of am_runtime.c.
+  ;; Kill each mutant of the VM host.
   (def- core-mutant-loop ((root str) (wd str) (cc str) (src str) (rest (list str)) (ms (list (vec str))) (bad i64)) -> i64
     (!io !fs !exec)
     (if (null ms) bad
@@ -86,12 +90,13 @@
                   (run-c-text root wd cc text (list "-O2") rest))))
         (core-mutant-loop root wd cc src rest (cdr ms) (judge m (at r 0) (at r 1) bad)))))
 
-  ;; Whether UBSan reports the mutant that takes an offset from a missing function table.
+  ;; Whether the mutant that takes an offset from a missing function table faults. The Alien-S
+  ;; accessor traps on the null table, so a signal counts as the UBSan report did for C.
   (def- offset-killed ((root str) (wd str) (cc str) (src str) (fl (list str)) (objs (list str))) -> bool (!io !fs !exec)
     (let* ((m (offset-mutant)) (text (mutate src (at m 2) (at m 3)))
            (r (if (equal text "") (vec -1 "needle must match exactly one source site") (run-c-text root wd cc text fl objs))))
-      (or (and (> (at r 0) 0) (s/contains (at r 1) "runtime error"))
-          (progn (fail (cat "mutant '" (at m 0) "' wants a UBSan report, got " (str (at r 0)) ": " (at r 1))) nil))))
+      (or (and (> (at r 0) 0) (s/contains (at r 1) "runtime error")) (< (at r 0) -1)
+          (progn (fail (cat "mutant '" (at m 0) "' wants a fault, got " (str (at r 0)) ": " (at r 1))) nil))))
 
   ;; The same cases with the last am_vm.c: its core and headers from Git, and nothing else changed.
   (def- run-old ((root str) (old str) (wd str) (cc str) (htgt str) (drv str)) -> (tuple i64 str) (!io !exec !fs !fs-ro)
@@ -100,14 +105,14 @@
         (run-values wd cc (list "-O2") (append (list drv) (abi/objects nil htgt wd) objs) (sh/path-join wd "values_old_bin")))))
 
   ;; Every run and mutant; returns the skip count or -1. `sanitizer` is what san_probe found. build-core returns the
-  ;; objects of am_runtime.c, then the VM leaf, the runtime leaf and the others.
+  ;; runtime object, then the VM leaf, the runtime leaf and the others.
   (def check-values ((root str) (wd str) (cc str) (htgt str) (sanitizer (pair sym str))) -> i64
     (!io !fs !fs-ro !exec !actors !try)
     (let* ((all (build-core root root (sh/path-join wd "values_new") (list cc "-O2") htgt))
            (leaves (if (null all) nil (cdr all))) (has-san (eq (car sanitizer) 'ok)) (san-cc (if has-san (cdr sanitizer) cc))
            (san (append (list "-O1" "-g") (sp/sanitizer-flags 'asan-ubsan)))
            (drv (sh/path-join wd "values.o")) (bridge (abi/objects nil htgt wd))
-           (core (sh/path-join root "ext/touch/core")) (rt (sh/path-join core "am_runtime.c"))
+           (core (sh/path-join root "ext/touch/core")) (rt (sh/path-join core "am_vm_host_s.als"))
            (cflags (list "-std=c11" (cat "-I" core)))
            (bad (first-failing
                   (list (list (sh/path-join root "build/alien") "--target" htgt "--lib-dir" (sh/path-join root "lib")
@@ -116,7 +121,7 @@
            (base (cons drv bridge)) (plain (if (null all) base (cons (car all) base)))
            (r1 (if (null bad) (run-values wd cc (list "-O2") (append plain leaves) (sh/path-join wd "values")) (vec -1 (at bad 1))))
            (r2 (if (and (= (at r1 0) 0) has-san)
-                 (run-values wd san-cc (append san cflags) (cons rt (append base leaves)) (sh/path-join wd "values_san")) r1))
+                 (run-values wd san-cc (append san cflags) (append plain leaves) (sh/path-join wd "values_san")) r1))
            (vg (sh/which "valgrind"))
            ;; The heap of Valgrind lies so low that small numbers pass for addresses, which changes the digests. They are only
            ;; printed there, and the single calls at limits still check their results.

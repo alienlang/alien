@@ -45,6 +45,16 @@
       (ic/run-cmd (cat "emit am_ios_host (" target ")")
         (ib/host-argv alien-bin (sh/path-join root "ext/touch/ios/am_ios_host.als") (list "--target" target "--minos" "17.0") out)))))
 
+;; Emit the release runtime. project.yml builds every configuration with ALIEN_TOUCH_RELEASE and links
+;; the VM leaf, so the mode keeps the bytecode host and drops only the development half.
+(def- emit-ios-runtime ((alien-bin str) (root str) (leaf-dir str) (out-name str) (target str)) -> i64 (!io !exec !fs-ro)
+  (let ((out (sh/path-join leaf-dir out-name)))
+    (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out))
+      (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
+      (ic/run-cmd (cat "emit am_runtime (" target ")")
+        (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+              (sh/path-join root "ext/touch/core/build_runtime.aln") alien-bin "release" target out "--minos" "17.0")))))
+
 ;; Emit the app-specific vtable for the native host's UI_V1 surface profile.
 (def- emit-ios-aot ((root str) (src str) (out str) (target str)) -> i64 (!io !exec)
   (ic/run-cmd (cat "emit AlienPic AOT module (" target ")")
@@ -249,7 +259,11 @@
                 (rc1h (cond ((not (fx= rc1 0)) rc1)
                             ((not (fx= (emit-ios-reconciler alien-bin root leaf-dir "am_ios_host_ios_arm64.o" "aarch64-apple-ios") 0)) 1)
                             (t (emit-ios-reconciler alien-bin root leaf-dir "am_ios_host_sim_arm64.o" "aarch64-apple-ios-sim"))))
-                (rc1k (if (not (fx= rc1h 0)) rc1h (emit-ios-leaves alien-bin root leaf-dir leaf-specs)))
+                (rc1r (if (not (fx= rc1h 0)) rc1h
+                        (let ((r (emit-ios-runtime alien-bin root leaf-dir "am_runtime_ios_arm64.o" "aarch64-apple-ios")))
+                          (if (not (fx= r 0)) r
+                            (emit-ios-runtime alien-bin root leaf-dir "am_runtime_sim_arm64.o" "aarch64-apple-ios-sim")))))
+                (rc1k (if (not (fx= rc1r 0)) rc1r (emit-ios-leaves alien-bin root leaf-dir leaf-specs)))
                 (rc1s (if (not (fx= rc1k 0)) rc1k
                         (let ((r (emit-ios-symbols alien-bin root leaf-dir "am_sdk_symbols_ios_arm64.o" "aarch64-apple-ios")))
                           (if (not (fx= r 0)) r

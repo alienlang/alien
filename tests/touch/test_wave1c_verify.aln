@@ -255,7 +255,7 @@
                                         "--file" "ext/touch/core/am_ambp_stream.als" "--out-obj" stream-o) ""))
          (_ (check (= (at stream-build 0) 0) (cat "Wave 1C AMBS stream compile failed: " (at stream-build 2))))
          (common (append bridge (list stream-o
-                       "ext/touch/core/am_runtime.c"
+                       (abi/runtime "dev" tgt dir)
                        core-o aot-o rl-o lay-o rec-o delta-o codec-o rt-o runtime-o vm-o auth-o)))
          (pf (sh/exec-cmd (list "build/alien" "--target" tgt "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                                 "--strict-types" "--caps" "ffi,io,fs-ro" "-O2" "--verify-ir"

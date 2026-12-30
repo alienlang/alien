@@ -1,4 +1,4 @@
-;;; The records that the runtime in C shares with the reconcile leaf, and those that am_layouts.als shares with the stream
+;;; The records that am_layouts.als shares with the reconcile leaf, and those it shares with the stream
 ;;; leaf, as Clang lays out both sides for a target: a comparison of every field, and the constants that the AMBS fixtures
 ;;; use. Nothing here compiles C test code.
 (module reconcile_cases.abi

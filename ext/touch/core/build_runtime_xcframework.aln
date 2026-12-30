@@ -1,0 +1,46 @@
+#!/usr/bin/env alien-run
+;;; Build the runtime XCFrameworks ext/touch/Package.swift links: one per configuration,
+;;; because a debug app needs the dev runtime and a release app must not carry it. Each
+;;; framework holds device and simulator slices of build_runtime.aln's object alone; the
+;;; leaves stay in AlienTouchCoreLeafS, whose archive a release app already prunes.
+;;; Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.
+;;; Usage: build/alien-run --lib-dir lib ext/touch/core/build_runtime_xcframework.aln [OUT]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Run one command, or report it and answer nil.
+(def- ok ((argv (list str))) -> bool (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) t (progn (print-err (cat "build_runtime_xcframework: " (s/join-nonempty argv " ") "\n" (at r 1) (at r 2))) nil))))
+
+;; One slice: the runtime object of one mode and target, archived on its own.
+(def- slice ((out str) (mode str) (target str) (name str) (lib str)) -> (? str) (!exec !fs !io)
+  (let* ((dir (cat out "/" name)) (_ (sh/mkdir-p dir)) (obj (cat dir "/am_runtime.o")) (a (cat dir "/" lib))
+         (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+         (runner (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run")))
+    (if (and (ok (list runner "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" alien mode target obj "--minos" "17.0"))
+             (ok (list "libtool" "-static" "-o" a obj)))
+      a nil)))
+
+;; One framework of one mode, with both slices and no headers of its own: am_runtime.h
+;; reaches a client through AlienTouchUIKit, and a second copy could only drift.
+(def- framework ((out str) (mode str) (fw str)) -> bool (!exec !fs !io)
+  (let* ((lib (cat "lib" fw ".a")) (dev (slice out mode "aarch64-apple-ios" (cat fw "_ios") lib))
+         (sim (if dev (slice out mode "aarch64-apple-ios-sim" (cat fw "_sim") lib) nil))
+         (xcf (cat out "/" fw ".xcframework")))
+    (and sim (progn (sh/rm-rf xcf)
+                    (ok (list "xcodebuild" "-create-xcframework" "-library" dev "-library" sim "-output" xcf))))))
+
+;; Build both configurations into OUT, which defaults where Package.swift looks.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io)
+  (let ((args (cdr (sys-argv))) (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))))
+    (cond
+      ((> (len args) 1) (progn (print-err "usage: build_runtime_xcframework.aln [OUT]") 2))
+      ((or (not (equal os "Darwin")) (null (sh/which "xcodebuild")) (null (sh/which "libtool")))
+       (progn (print "[SKIP] runtime XCFrameworks: needs macOS with Xcode") 0))
+      (t (let ((out (if (null args) "ext/touch/build" (car args))))
+           (sh/mkdir-p out)
+           (if (and (framework out "dev" "AlienTouchRuntimeDebug")
+                    (framework out "release" "AlienTouchRuntimeRelease"))
+             (progn (print (cat "[PASS] runtime XCFrameworks in " out)) 0) 1))))))

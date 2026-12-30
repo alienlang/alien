@@ -306,8 +306,8 @@
       (set! i (+ i 1)))
     (return (values 0 -1))))
 
-;; ---- Arenas for the C runtime ----
-;; am_runtime.c is the only C caller. Every build that links it also links this leaf, because it already calls the
+;; ---- Arenas for the runtime ----
+;; The runtime is the only caller. Every build that links it also links this leaf, because it already calls the
 ;; am_rt_* constructors above, so these names stay hidden and an app that owns a like-named helper cannot replace one.
 ;; An arena is three words of the pointer's width (base, capacity, used) and its id, and spaces[0] does not need a
 ;; case of its own: object visits the spaces in order, so the frame arena that holds most values still comes first.
@@ -338,7 +338,7 @@
     (let-mv ((at i64) (id i64)) (call-leaf bump a need) (return at))))
 
 ;; Record the first error of a turn and return it. A missing context records nothing, which the arithmetic entry
-;; points of am_runtime.c rely on.
+;; points of the runtime rely on.
 (def am_rt_s_ctx_fail ((c c-ptr) (err i32)) -> i32
   (if (= c 0) (return err))
   (let-mv ((q (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views c) (return (call-leaf fail q err))))

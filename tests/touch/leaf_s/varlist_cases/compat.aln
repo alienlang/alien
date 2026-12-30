@@ -395,7 +395,7 @@
     -> (list (tuple str (list str) (list (pair str str)) str i64)) (!io !exec !fs !fs-ro)
     (let* ((d (subdir dir "tamper"))
            (table (need-run (list cc "--target=x86_64-linux-gnu" "-std=c11" "-ffreestanding" "-Iext/touch/core"
-                                  "-dM" "-E" "-x" "c" (header)) 0))
+                                  "-dM" "-E" "-include" (header) "-x" "c" "/dev/null") 0))
            (anchor "#include \"am_runtime.h\"\n"))
       (copy-core d (core-headers))
       (write-file (cat d "/leaf.h") (read-file leaf))

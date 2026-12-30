@@ -31,7 +31,7 @@
                                       (cat root "/tests/touch/leaf_s/codec_cases.als")) "--out-obj" (cat wd "/codec_cases.o")))
            (bridge (abi/objects nil htgt wd))
            (args (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" root "/ext/touch/core")
-                               (cat root "/ext/touch/core/am_runtime.c"))
+                               (abi/runtime "dev" htgt wd))
                          bridge objects (list driver cases "-pthread")))
            (bin (build-output (cons cc args) "-o" (cat wd "/core_unit")))
            (out (need-run (list bin)))
@@ -43,7 +43,7 @@
       (if san
         (let ((checked (build-output (cons san (append flags args)) "-o" (cat wd "/core_unit_san"))))
           (need-run (list checked))
-          (print "[OK] test_core_leaf_s (C boundaries ASan+UBSan: 0 errors)"))
+          (print "[OK] test_core_leaf_s (native boundaries under ASan+UBSan: 0 errors)"))
         (print "[SKIP] test_core_leaf_s (ASan+UBSan): sanitizer runtime unavailable"))
       (if vg
         (progn (need-run (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "--leak-check=full" "-q" bin)))
@@ -89,31 +89,31 @@
                 (if (< wasm 0) -1 (+ storage so iso wasm (host-unit root wd htgt cc (append leaves (list rl vm delta reload auth))))))))
           (progn (print "[SKIP] test_core_leaf_s (host C11 checks): no clang/gcc found") 1)))))
 
-  ;; Compile one C boundary with GCC array-bound and string-overread diagnostics as errors.
-  (def- gcc-overread-source ((gcc str) (root str) (wd str) (opt str) (stem str)) -> bool (!io !exec)
-    (let ((r (sh/exec-cmd (list gcc "-std=c11" opt "-Wall" "-Wextra" "-Werror" "-c"
-                                (sh/path-join root (cat "ext/touch/core/" stem ".c"))
-                                "-o" (sh/path-join wd (cat stem "_gcc.o"))) "")))
+  ;; Compile the public header with GCC array-bound and string-overread diagnostics as errors. Its inline
+  ;; helpers are the only C the core still ships, so they are what a C compiler can still bound-check; the
+  ;; runtime itself is covered by the leaf audits and the native runs.
+  (def- gcc-header ((gcc str) (root str) (wd str) (opt str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (list gcc "-std=c11" opt "-Wall" "-Wextra" "-Werror" "-DAM_NO_HOST_ALLOC" "-c"
+                                "-include" (sh/path-join root "ext/touch/core/am_runtime.h") "-x" "c" "/dev/null"
+                                "-o" (sh/path-join wd "am_runtime_h_gcc.o")) "")))
       (if (fx= (at r 0) 0) t
-        (progn (print-err (cat "[FAIL] GCC bounds " stem " " opt ":\n" (at r 2))) nil))))
+        (progn (print-err (cat "[FAIL] GCC bounds am_runtime.h " opt ":\n" (at r 2))) nil))))
 
-  ;; The C caller of the digest, schema and byte leaves must compile cleanly at every profile.
+  ;; The public header must compile cleanly at every profile.
   (def check-gcc-overread ((gcc (? str)) (root str) (wd str) (opts (list str))) -> i64 (!io !exec)
     (cond
-      ((null gcc) (progn (print "[SKIP] test_core_leaf_s (GCC runtime bounds): gcc not found") 1))
-      ((null opts) (progn (print "[OK] test_core_leaf_s (GCC runtime bounds: -O1/-O2/-Os/-O3 -Werror)") 0))
-      ((gcc-overread-source gcc root wd (car opts) "am_runtime")
-       (check-gcc-overread gcc root wd (cdr opts)))
+      ((null gcc) (progn (print "[SKIP] test_core_leaf_s (GCC header bounds): gcc not found") 1))
+      ((null opts) (progn (print "[OK] test_core_leaf_s (GCC header bounds: -O1/-O2/-Os/-O3 -Werror)") 0))
+      ((gcc-header gcc root wd (car opts)) (check-gcc-overread gcc root wd (cdr opts)))
       (t -1)))
 
-  ;; Check the emitted declarations against the C adapter and the primitive leaf ABI.
+  ;; Check the emitted declarations against the public header and the primitive leaf ABI.
   (def- check-core-headers ((cc str) (root str) (wd str) (triples (list (pair str str)))) -> i64 (!io !exec !fs !fs-ro)
     (if (null triples) 0
       (let* ((triple (car triples)) (hdr (cat wd "/am_core_leaf_s_" (car triple) ".h"))
              (flags (list cc (cat "--target=" (cdr triple)) "-ffreestanding" "-std=c11" "-DAM_NO_HOST_ALLOC"
                           "-Wall" "-Wextra" "-Werror" "-fsyntax-only"))
-             (r (sh/exec-cmd (append flags (list "-include" hdr)
-                                     (join-paths root (list "ext/touch/core/am_runtime.c"))) "")))
+             (r (sh/exec-cmd (append flags (list "-include" hdr "-include" (sh/path-join root "ext/touch/core/am_runtime.h") "-x" "c" "/dev/null")) "")))
         (if (= (at r 0) 0)
           (progn (check-primitive-header flags hdr) (check-readers flags root hdr)
                  (check-core-headers cc root wd (cdr triples)))

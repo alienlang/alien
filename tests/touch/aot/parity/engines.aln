@@ -113,7 +113,7 @@
 
   ;; Core C11 runtime source files linked into every oracle binary.
   (def oracle-core-srcs () -> (list str)
-    (list "ext/touch/core/am_runtime.c"))
+    nil)
 
   ;; Typed Alien-S leaf specs compiled once per target triple.
   (def- leaf-obj-specs () -> (list (vec str))
@@ -167,7 +167,7 @@
            (cc-strict (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"))
            (ambc (abi/objects (list "oracle-ambc") tgt dir))
            (aot (abi/objects (list "oracle-aot") tgt dir))
-           (core-cs (core-c-compile-jobs dir tgt cc-strict (oracle-core-srcs) 0 nil nil))
+           (core-cs (cons nil (list (abi/runtime "dev" tgt dir))))
            (_ (run-pool-ok (cons oracle-j (append (car core-cs) (car leaves)))))
            (oracle-ambc (cat dir "/oracle_ambc"))
            (common-tail (append (cdr core-cs) (cdr leaves)))
@@ -186,7 +186,7 @@
                              "--file" "tests/touch/c11/test_native_codegen_oracle.aln" "--out-obj" oracle-o)))
            (cc-base (list acc "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"))
            (bridge (abi/objects (list "oracle-aot") tgt dir))
-           (core-cs (core-c-compile-jobs dir tgt cc-base (oracle-core-srcs) 0 nil nil)))
+           (core-cs (cons nil (list (abi/runtime "dev" tgt dir)))))
       (run-pool-ok (cons oracle-j (append (car core-cs) (car leaves))))
       (cons oracle-o (append bridge (cdr core-cs) (cdr leaves)))))
 

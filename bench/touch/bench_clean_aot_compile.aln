@@ -114,22 +114,11 @@
       (error (cat "bench_clean_aot_compile: unknown --workload filter: " flt))
       res)))
 
-;; Core C11 sources of the debug app link, which also takes the reload objects.
-(def- core-app-dbg-srcs () -> (list str)
-  (list "ext/touch/core/am_runtime.c"))
-
-;; Core C11 sources of the AOT-only release app link (no reload object, and am_rt_leaf_s.als without
-;; am_vm_leaf_s.als, so it has 0 VM symbols).
-(def- core-app-aot-srcs () -> (list str)
-  (list "ext/touch/core/am_runtime.c"))
-
-;; Core C11 sources under the iOS UIKit host for debug iphoneos ARM64 builds, which also take the reload objects.
-(def- core-ios-uikit-dbg-srcs () -> (list str)
-  (list "ext/touch/core/am_runtime.c"))
-
-;; Core C11 sources under the iOS UIKit host for AOT-only release iphoneos ARM64 builds.
-(def- core-ios-uikit-aot-srcs () -> (list str)
-  (list "ext/touch/core/am_runtime.c"))
+;; The runtime mode of one configuration. Debug takes the development runtime and the reload objects;
+;; release takes the AOT-only runtime, which joins no VM host, so the link has 0 VM symbols. The builder
+;; owns the optimization, so the debug and release rows no longer differ in how the engine itself was
+;; compiled, only in the generated module and the host.
+(def- runtime-mode ((release bool)) -> str (if release "aot-release" "dev"))
 
 ;; Handwritten Jetpack Compose build.gradle.kts (matched BOM/minSdk/AGP/Kotlin/deps).
 (def- hw-compose-build-gradle ((pkg str)) -> str
@@ -756,28 +745,6 @@
                  "compile emit_kotlin")
       bdir)))
 
-;; Build prebuilt C11 static libraries for Linux app linking (-O0 debug and -O2 AOT-only release).
-(def- build-linux-c11-dbg-objs ((srcs (list str)) (d0 str) (clang str) (idx i64)) -> i64 (!exec !io)
-  (if (null srcs)
-    0
-    (let ((s (car srcs)))
-      (must-exec (list clang "-std=c11" "-O0" "-Iext/touch/core"
-                       "-c" s "-o" (cat d0 "/obj_" (str idx) ".o"))
-                 (cat "cc -O0 " s))
-      (build-linux-c11-dbg-objs (cdr srcs) d0 clang (+ idx 1)))))
-
-;; Compile production runtime objects used by the Linux release linker trials.
-(def- build-linux-c11-rel-objs ((srcs (list str)) (d2 str) (clang str) (idx i64)) -> i64 (!exec !io)
-  (if (null srcs)
-    0
-    (let ((s (car srcs)))
-      (must-exec (list clang "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
-                       "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                       "-Iext/touch/core"
-                       "-c" s "-o" (cat d2 "/obj_" (str idx) ".o"))
-                 (cat "cc -O2 AOT-only " s))
-      (build-linux-c11-rel-objs (cdr srcs) d2 clang (+ idx 1)))))
-
 ;; Enumerate the exact object set, excluding stale files from earlier runs.
 (def- object-paths ((dir str) (prefix str) (n i64) (tail (list str))) -> (list str)
   (if (<= n 0) tail
@@ -834,7 +801,7 @@
 
 ;; Leaf objects of a from-scratch build in `d`.
 (def- full-leaf-objs ((d str) (release bool)) -> (list str)
-  (append (list (cat d "/fs_am_core_leaf_s.o") (cat d "/fs_am_core_aot_leaf_s.o") (cat d "/fs_am_layout_leaf_s.o")
+  (append (list (cat d "/fs_am_runtime_" (runtime-mode release) ".o") (cat d "/fs_am_core_leaf_s.o") (cat d "/fs_am_core_aot_leaf_s.o") (cat d "/fs_am_layout_leaf_s.o")
                 (cat d "/fs_am_reconcile_leaf_s.o") (cat d "/fs_am_codec_leaf_s.o")
                 (cat d "/fs_am_rt_leaf_s.o") (cat d "/fs_am_runtime_leaf_s.o") (cat d "/fs_am_ambp_stream_leaf_s.o"))
           (if release nil
@@ -844,7 +811,7 @@
 ;; Compile the generated C and the whole engine, and link them with the leaf objects.
 (def- linux-full-link ((clang str) (work-dir str) (d str) (c-file str) (bin str) (release bool) (hosted bool)) -> (list str)
   (append (list clang "-std=c11") (c11-flags release) (list "-Iext/touch/core") (host-args work-dir hosted)
-          (cons c-file (if release (core-app-aot-srcs) (core-app-dbg-srcs)))
+          (list c-file)
           (full-leaf-objs d release) (list "-o" bin)))
 
 ;; Share the exact clean outputs and compile/link sequence across wall-time and instruction trials.
@@ -854,6 +821,7 @@
         (kernel (lambda ((stem str)) -> (list str) (kernel-cmd tgt stem (cat d "/fs_am_" stem "_leaf_s.o")))))
     (vec (append (list c-file) (full-leaf-objs d release) (list bin))
          (append (list (list emit src c-file "app")
+                       (abi/runtime-argv (runtime-mode release) tgt (cat d "/fs_am_runtime_" (runtime-mode release) ".o") nil)
                        (funcall leaf "lib/touch/am_core_leaf_s.aln" "am_core")
                        (funcall leaf "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot")
                        (funcall kernel "layout") (funcall kernel "reconcile") (funcall kernel "rt")
@@ -921,14 +889,13 @@
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_runtime_leaf_s.als" runtime) "alien-s am_runtime_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_reload_leaf_s.als" o4) "alien-s AMDP leaf linux"))
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_vm_leaf_s.als" o5) "alien-s am_vm_leaf_s linux"))
-         (dbg-srcs (core-app-dbg-srcs))
-         (rel-srcs (core-app-aot-srcs)))
+         )
     (build-app-host work-dir clang)
-    (build-linux-c11-dbg-objs dbg-srcs d0 clang 0)
-    (build-linux-c11-rel-objs rel-srcs d2 clang 0)
-    (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" (len dbg-srcs)
+    (must-exec (abi/runtime-argv "dev" tgt (cat d0 "/obj_0.o") nil) "runtime debug")
+    (must-exec (abi/runtime-argv "aot-release" tgt (cat d2 "/obj_0.o") nil) "runtime AOT-only release")
+    (archive-objects (list "ar") (cat work-dir "/libtouch_o0.a") d0 "obj_" 1
                      (list o1 o2 layout-o rec-o o3 o4 o6 o7 o5 codec rt runtime stream))
-    (archive-objects (list "ar") (cat work-dir "/libtouch_o2.a") d2 "obj_" (len rel-srcs)
+    (archive-objects (list "ar") (cat work-dir "/libtouch_o2.a") d2 "obj_" 1
                      (list o1 o2 layout-o rec-o codec rt runtime stream))
     0))
 
@@ -1425,7 +1392,7 @@
        "  \"platform\": \"linux-x86_64\",\n"
        "  \"quick\": " (if quick "true" "false") ",\n"
        "  \"c11_aot_only\": true,\n"
-       "  \"c11_core_source_count\": " (str (len (core-app-aot-srcs))) ",\n"
+       "  \"c11_core_source_count\": " "0" ",\n"
        "  \"strip_outside_timing\": true,\n"
        "  \"linux_host_scope\": \"c11-rooted-swift-app-only-kotlin-parity\",\n"
        "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
@@ -1451,7 +1418,7 @@
        "  \"platform\": \"linux-x86_64\",\n"
        "  \"quick\": " (if quick "true" "false") ",\n"
        "  \"c11_aot_only\": true,\n"
-       "  \"c11_core_source_count\": " (str (len (core-app-aot-srcs))) ",\n"
+       "  \"c11_core_source_count\": " "0" ",\n"
        "  \"strip_outside_timing\": true,\n"
        "  \"linux_host_scope\": \"c11-rooted-swift-app-only-kotlin-parity\",\n"
        "  \"dexdump_available\": " (if dexdump-ok "true" "false") ",\n"
@@ -1474,7 +1441,7 @@
        "  \"platform\": \"macos-arm64-iphoneos\",\n"
        "  \"quick\": " (if quick "true" "false") ",\n"
        "  \"c11_aot_only\": true,\n"
-       "  \"c11_core_source_count\": " (str (len (core-ios-uikit-aot-srcs))) ",\n"
+       "  \"c11_core_source_count\": " "0" ",\n"
        "  \"strip_outside_timing\": true,\n"
        "  \"zero_vm_symbols_audit_scope\": \"final-timed-release-links-before-strip\",\n"
        "  \"cpu\": " (json-str cpu-brand) ",\n"
@@ -1589,32 +1556,9 @@
     (print (cat "[PASS] wrote " (cliopts-out-path opts)))
     0))
 
-;; Build prebuilt iPhoneOS ARM64 UIKit host static libraries (-O1 debug and -Oz AOT-only release).
-(def- build-macos-ios-dbg-c-objs ((srcs (list str)) (d-dbg str) (idx i64)) -> i64 (!exec !io)
-  (if (null srcs)
-    0
-    (let ((s (car srcs)))
-      (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
-                       "-std=c11" "-O1" "-Iext/touch/core" "-Iext/touch/ios"
-                       "-c" s "-o" (cat d-dbg "/c_" (str idx) ".o"))
-                 (cat "ios clang -O1 " s))
-      (build-macos-ios-dbg-c-objs (cdr srcs) d-dbg (+ idx 1)))))
-
 ;; Favor total Mach-O size: on ARM64, outlined thunks trade text for relocations and unwind records.
 (def- ios-size-flags () -> (list str)
   (list "-Oz" "-mno-outline"))
-
-;; Compile the VM-free iOS runtime objects used by AOT-only release links.
-(def- build-macos-ios-rel-c-objs ((srcs (list str)) (d-rel str) (idx i64)) -> i64 (!exec !io)
-  (if (null srcs)
-    0
-    (let ((s (car srcs)))
-      (must-exec (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
-                              "-std=c11" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")
-                         (ios-size-flags)
-                         (list "-Iext/touch/core" "-Iext/touch/ios" "-c" s "-o" (cat d-rel "/c_" (str idx) ".o")))
-                 (cat "ios clang -Oz AOT-only " s))
-      (build-macos-ios-rel-c-objs (cdr srcs) d-rel (+ idx 1)))))
 
 ;; Files produced by the two Alien entry-point compiles, for clean trials and archives alike.
 (def- ios-entry-objs ((dir str)) -> (list str)
@@ -1636,8 +1580,8 @@
   (let* ((d-dbg (cat work-dir "/ios_rt_dbg"))
          (d-rel (cat work-dir "/ios_rt_rel"))
          (_ (must-exec (list "mkdir" "-p" d-dbg d-rel) "mkdir ios rt libs")))
-    (build-macos-ios-dbg-c-objs (core-ios-uikit-dbg-srcs) d-dbg 0)
-    (build-macos-ios-rel-c-objs (core-ios-uikit-aot-srcs) d-rel 0)
+    (must-exec (abi/runtime-argv "dev" "aarch64-apple-ios" (cat d-dbg "/c_0.o") (list "--minos" "17.0")) "ios runtime debug")
+    (must-exec (abi/runtime-argv "aot-release" "aarch64-apple-ios" (cat d-rel "/c_0.o") (list "--minos" "17.0")) "ios runtime AOT-only release")
     (run-steps (ios-entry-cmds d-dbg "-O1") "ios Alien debug entry")
     (run-steps (ios-entry-cmds d-rel "-Os") "ios Alien release entry")
     (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
@@ -1708,12 +1652,12 @@
       (must-exec (ios-scalar-leaf "ext/touch/core/am_runtime_leaf_s.als" runtime-o) "alien-s am_runtime_leaf_s ios arm64")
       (must-exec (ios-scalar-leaf "ext/touch/core/am_ambp_stream.als" stream-o) "alien-s AMBS stream ios arm64")
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
-        d-dbg "c_" (len (core-ios-uikit-dbg-srcs))
+        d-dbg "c_" 1
         (append (uikit-dev-objs (cat d-dbg "/"))
           (append (ios-entry-objs d-dbg) host-os (list (cat d-dbg "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
                                            rl-o delta-o reload-o auth-o codec-o rt-o runtime-o vm-o stream-o))))
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
-        d-rel "c_" (len (core-ios-uikit-aot-srcs))
+        d-rel "c_" 1
         (append (uikit-host-objs (cat d-rel "/"))
           (append (ios-entry-objs d-rel) (list (car host-os) (cat d-rel "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
                                            codec-o rt-o runtime-o stream-o)))))
@@ -1745,14 +1689,12 @@
         "-framework" "UIKit" "-framework" "Foundation"
         "-framework" "CoreGraphics" "-framework" "QuartzCore" "-framework" "ImageIO"))
 
-;; Compile the C/Objective-C engine and link it with the Alien entry and app in one Clang invocation.
+;; Compile the Objective-C shell and link it with the Alien entry, app and engine in one Clang invocation.
 (def- ios-full-link ((opt str) (input str) (out str) (release bool) (objs (list str))) -> (list str)
   (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0" "-fobjc-arc")
     (if (equal opt "-Os") (ios-size-flags) (list opt))
     (list "-Iext/touch/core" "-Iext/touch/ios" input)
-    (if release
-      (append (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-Wl,-dead_strip") (core-ios-uikit-aot-srcs))
-      (core-ios-uikit-dbg-srcs))
+    (if release (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-Wl,-dead_strip") nil)
     objs (list "ext/touch/ios/AMUIKitHost.m") (ios-uikit-link-flags) (list "-o" out)))
 
 ;; Benchmark full from-scratch engine + app build on Apple Silicon macOS (AlienPic & PulseFeed).
@@ -1782,7 +1724,7 @@
          (runtime-o (cat d "/am_runtime_leaf_s.o"))
          (stream-o (cat d "/am_ambp_stream.o"))
          (rt-o (cat d "/am_rt_leaf_s.o"))
-         (leaf-objs (append (ios-entry-objs d) (list (car host-os) leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o codec-o rt-o runtime-o stream-o)))
+         (leaf-objs (append (ios-entry-objs d) (list (cat d "/am_runtime.o") (car host-os) leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o codec-o rt-o runtime-o stream-o)))
          (rel-objs (append (uikit-host-objs (cat d "/rel_")) leaf-objs))
          (dbg-objs (append (uikit-dev-objs (cat d "/dbg_")) (append leaf-objs (list (cadr host-os) rl-o delta-o reload-o auth-o vm-o))))
          (leaf-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
@@ -1810,11 +1752,11 @@
                          (ios-scalar-leaf "ext/touch/core/am_runtime_leaf_s.als" runtime-o)
                          core-cmd aot-cmd an-cmd layout-cmd rec-cmd codec-cmd rt-cmd
                          (ios-scalar-leaf "ext/touch/core/am_ambp_stream.als" stream-o)))
-         (rel-cmds (cons (ios-uikit-host (cat d "/rel_")) leaf-cmds))
-         (dbg-cmds (cons (ios-uikit-host (cat d "/dbg_")) (cons (ios-uikit-dev (cat d "/dbg_")) (append leaf-cmds (list (cadr host-cmds) rl-cmd delta-cmd
+         (rel-cmds (cons (abi/runtime-argv "aot-release" "aarch64-apple-ios" (cat d "/am_runtime.o") (list "--minos" "17.0")) (cons (ios-uikit-host (cat d "/rel_")) leaf-cmds)))
+         (dbg-cmds (cons (abi/runtime-argv "dev" "aarch64-apple-ios" (cat d "/am_runtime.o") (list "--minos" "17.0")) (cons (ios-uikit-host (cat d "/dbg_")) (cons (ios-uikit-dev (cat d "/dbg_")) (append leaf-cmds (list (cadr host-cmds) rl-cmd delta-cmd
                                            (reload-host-cmd (list "--target" "aarch64-apple-ios" "--minos" "17.0") "am_reload_s" reload-o)
                                            (reload-host-cmd (list "--target" "aarch64-apple-ios" "--minos" "17.0") "am_reload_auth_s" auth-o)
-                                           vm-cmd)))))
+                                           vm-cmd))))))
          (c-file (cat d "/fs_app.c"))
          (b-arm-o1 (cat d "/fs_arm_o1"))
          (b-arm-os (cat d "/fs_arm_os"))

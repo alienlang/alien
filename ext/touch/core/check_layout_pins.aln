@@ -105,7 +105,7 @@
         (vec "AM_VARLIST_MAX_ITEMS" 65536) (vec "AM_VARLIST_COORD_MAX" 70368744177664)
         (vec "AM_PRIM_MAX_EXTENT_Q4" 1000000000)))
 
-;; The codes the leaf repeats as enumeration constants. build_wasm.aln also runs AM_VM_PINS, which covers styles,
+;; The codes the leaf repeats as enumeration constants. build_wasm.aln also runs check_vm_pins.aln, which covers styles,
 ;; node entries, property ids, tags and view kinds.
 (def- enum-pins () -> (list (tuple str i64))
   (list (vec "AM_OK" 0) (vec "AM_ERR_INVALID" -1) (vec "AM_ERR_OOM" -7) (vec "AM_ERR_FRAME_LIMIT" -8) (vec "AM_ERR_NO_ROW_RENDERER" -12) (vec "AM_ERR_DUP_KEY" -13)
@@ -119,9 +119,10 @@
 (def- decimal ((text str)) -> i64 (or (s/parse-uint text) (error (cat "layout pins: not a layout number: " text))))
 
 ;; Run one Clang inspection of a header that already exists. The caller's command carries the target and every
-;; flag its own build uses, so the layout checked here is the layout that build compiles.
+;; flag its own build uses, so the layout checked here is the one that build compiles. The header is
+;; included into an empty unit, never compiled as a source file of its own.
 (def- inspect ((argv (list str)) (opts (list str)) (path str)) -> str !exec
-  (let ((r (sh/exec-cmd (append argv (list "-fno-color-diagnostics") opts (list "-x" "c" path)) "")))
+  (let ((r (sh/exec-cmd (append argv (list "-fno-color-diagnostics") opts (list "-include" path "-x" "c" "/dev/null")) "")))
     (if (= (at r 0) 0) (at r 1) (error (cat "layout pins: Clang could not inspect " path "\n" (at r 2))))))
 
 ;; Split one layout row into its field, since Clang spells the type first and the field name last. A bit-field

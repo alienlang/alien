@@ -7,18 +7,14 @@
   (import str :as s :only (starts-with ends-with contains trim split-char join-nonempty))
   (import san_probe :as sp)
   (import touch.ios_build :as ib)
-  (export core-srcs java-srcs run run-to-line valgrind audit-no-reload audit-object cross-loop find-clang ios-asan ios-asan-to-line
-          layout-leaf-build core-leaf-objs anim-obj core-link core-rel-link release-srcs aot-only-srcs
+  (export java-srcs run run-to-line valgrind audit-no-reload audit-object runtime-cross find-clang ios-asan ios-asan-to-line
+          layout-leaf-build core-leaf-objs anim-obj core-link core-rel-link runtime-obj release-srcs aot-only-srcs
           ensure-emit-bin emit-w13b-fixtures ensure-touch-cli-bin with-timeout-120
           jni-core-link jni-core-rel-link jni-bridge-objs ios-adapter find-java-bin parent-dir c11-warning-gate ubsan-valgrind
           build-aln-obj find-clang-tool dbm-host-alien-target
           resolve-host-cc resolve-clang resolve-llvm-tool resolve-lld
           resolve-host-cc-with resolve-clang-with resolve-llvm-tool-with
           compiler-search-dirs compiler-child-path find-clang-with pid-namespace find-objcopy)
-
-  ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
-  (def core-srcs () -> (list str)
-    (list "ext/touch/core/am_runtime.c"))
 
   ;; Return the Java host sources in deterministic compiler order.
   (def java-srcs () -> (list str)
@@ -103,31 +99,13 @@
         (progn (print (cat "[PASS] " label ": " out)) 0)
         (progn (print-err (cat "[FAIL] " label ": " out)) 1))))
 
-  ;; Discover Clang's freestanding builtin-header directory.
-  (def- clang-resource-include ((clang str)) -> str !exec
-    (let* ((r (sh/exec-cmd (list clang "-print-resource-dir") ""))
-           (raw (s/trim (at r 1))))
-      (if (= (at r 0) 0) (cat raw "/include") "/usr/include")))
-
-  ;; Compile every source to a separate freestanding object for one mobile target.
-  (def cross-loop ((label str) (target str) (define str) (pic bool)
-                    (sources (list str)) (dir str) (index i64) (fails i64))
-    -> i64 (!io !exec !fs-ro)
-    (if (null sources)
-      fails
-      (let* ((src (car sources))
-             (obj (cat dir "/obj-" (str index) ".o"))
-             (clang (or (find-clang) "clang"))
-             (flags (append
-                      (list clang (cat "--target=" target) "-ffreestanding"
-                            "-nostdinc" "-isystem" (clang-resource-include clang)
-                            "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                            define "-Iext/touch/core" "-Iext/touch/ios" "-Iext/touch/android")
-                      (append (if pic (list "-fPIC") nil)
-                              (if (s/starts-with target "aarch64") (list "-mno-outline-atomics") nil))))
-             (f (+ fails (run (cat label ": " src)
-                           (append flags (list "-c" src "-o" obj))))))
-        (cross-loop label target define pic (cdr sources) dir (+ index 1) f))))
+  ;; Build the Typed Alien-S runtime for one target and mode, and audit the object it made.
+  (def runtime-cross ((label str) (mode str) (target str) (extra (list str)) (obj str) (fmt str) (cpu str))
+    -> i64 (!io !exec)
+    (let ((f (run label
+               (append (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln"
+                             "build/alien" mode target obj) extra))))
+      (if (= f 0) (audit-object (cat label " object format") obj fmt cpu) 1)))
 
   ;; Keep only absolute, non-traversing search directories; empty PATH entries never mean CWD.
   (def- compiler-dirs ((dirs (list str))) -> (list str)
@@ -530,13 +508,20 @@
                   "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" o))
           o))))
 
-  ;; Core C11 sources plus all dev host Typed Alien-S core and VM leaf objects (includes reload leaf).
+  ;; Compile the runtime for one mode once per scratch dir. AOT modes join no VM host.
+  (def runtime-obj ((dir str) (mode str)) -> str (!io !exec !fs-ro)
+    (let ((o (cat dir "/am_runtime_" mode ".o")))
+      (if (sh/file-p o) o
+        (progn (run (cat "Compile Typed Alien-S runtime " mode)
+                 (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" "build/alien" mode (dbm-host-alien-target) o)) o))))
+
+  ;; Dev host Typed Alien-S runtime, core and VM leaf objects (includes reload leaf).
   (def core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-    (append (core-srcs) (cons (vm-leaf-obj dir) (append (core-reload-leaf-objs dir) (core-leaf-objs dir)))))
+    (runtime-obj dir "aot-dev") (cons (runtime-obj dir "dev") (cons (vm-leaf-obj dir) (append (core-reload-leaf-objs dir) (core-leaf-objs dir)))))
 
   ;; Release C11 core sources plus release-only Typed Alien-S core and VM leaf objects (omits reload leaf).
   (def core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-    (append (core-srcs) (cons (vm-leaf-obj dir) (core-leaf-objs dir))))
+    (runtime-obj dir "aot-release") (cons (runtime-obj dir "release") (cons (vm-leaf-obj dir) (core-leaf-objs dir))))
 
   ;; True for a dev-only reload object of core-reload-leaf-objs.
   (def- reload-obj-p ((path str)) -> bool
@@ -553,16 +538,21 @@
     (cond ((null srcs) nil)
           ((or (reload-obj-p (car srcs)) (s/ends-with (car srcs) "/am_vm_leaf_s.o"))
            (aot-only-srcs (cdr srcs)))
+          ((s/ends-with (car srcs) "/am_runtime_dev.o")
+           (cons (cat (sub (car srcs) 0 (- (len (car srcs)) 5)) "aot-dev.o") (aot-only-srcs (cdr srcs))))
+          ((s/ends-with (car srcs) "/am_runtime_release.o")
+           (cons (cat (sub (car srcs) 0 (- (len (car srcs)) 9)) "aot-release.o") (aot-only-srcs (cdr srcs))))
           (t (cons (car srcs) (aot-only-srcs (cdr srcs))))))
 
   ;; Android JNI C11 core sources plus dev host Typed Alien-S core and VM leaf objects.
   (def jni-core-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-    (append (core-srcs) (list (vm-leaf-obj dir) (anim-obj dir))
+    (runtime-obj dir "aot-dev")
+    (append (list (runtime-obj dir "dev") (vm-leaf-obj dir) (anim-obj dir))
             (core-reload-leaf-objs dir) (core-leaf-objs dir)))
 
   ;; Android JNI C11 core sources plus release-only Typed Alien-S leaf objects (omits reload leaf).
   (def jni-core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
-    (append (core-srcs) (cons (vm-leaf-obj dir) (cons (anim-obj dir) (core-leaf-objs dir)))))
+    (runtime-obj dir "aot-release") (cons (runtime-obj dir "release") (cons (vm-leaf-obj dir) (cons (anim-obj dir) (core-leaf-objs dir)))))
 
 
   ;; Compile the Typed Alien-S JNI bridge modules for target into dir and return their .o paths.
@@ -635,7 +625,7 @@
   ;; the addon are Typed Alien-S: the bridge modules compile with --verify-ir in the DSO legs,
   ;; and napi_addon_test.aln builds and checks that separate boundary.
   (def- warning-units () -> (list (list str))
-    (list (list "ext/touch/core/am_runtime.c")))
+    nil)
 
   ;; Compile every warning unit with one compiler in one build mode; returns failures.
   (def- warning-loop ((cc str) (mode (list str)) (units (list (list str)))

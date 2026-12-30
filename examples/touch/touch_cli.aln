@@ -72,7 +72,12 @@
 
 ;; Share the exact freestanding runtime source list between the host and APK.
 (def- core () -> (list str)
-  (list "ext/touch/core/am_runtime.c"))
+  nil)
+
+;; Build the Typed Alien-S runtime for one mode, target and platform flags.
+(def- runtime-obj ((alien str) (mode str) (target str) (out str) (extra (list str))) -> bool (!io !exec !fs-ro)
+  (run (append (list (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run") "--lib-dir" "lib"
+                     "ext/touch/core/build_runtime.aln" alien mode target out) extra)))
 
 ;; Keep warning and release settings identical across native targets.
 (def- cflags ((release bool)) -> (list str)
@@ -480,6 +485,7 @@
                            "--android-api" "29" "-O2" "--verify-ir" "--allow-fp-simd"
                            "--file" "ext/touch/android/sdk/am_sdk_leaf_s.aln" "--out-obj" sdk-o))
                 (android-host-leaf alien host-o bridge t)
+                (runtime-obj alien (if release "release" "dev") "aarch64-linux-android" (cat dir "/am_runtime.o") (list "--android-api" "29"))
                 (pack-leaves alien dir ".o" (list "--target" "aarch64-linux-android" "--android-api" "29") ""
                              (append (pack-common-leaves)
                                      (list (vec "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s" nil))))
@@ -499,7 +505,7 @@
                          "-Wl,--build-id=sha1" "-Wl,-z,nodelete" "-Wl,-soname,libalien_touch_jni.so"
                          (cat "-Wl,--version-script=" jni-map) (cat "-I" dir))
                    (cflags release) (pack-core-sources) (if (null bobjs) nil bobjs)
-                   (list bridge
+                   (list (cat dir "/am_runtime.o") bridge
                          leaf-o sdk-o host-o core-o aot-o anim-o layout-o rec-o codec-o rt-o runtime-o vm-o
                          (cat dir "/am_ambp_stream.o") "-o" lib))))
     (cond
@@ -1246,7 +1252,7 @@
          (e4 (doctor-probe "javac (Android JVM)" javac nil))
          (e5 (doctor-probe "node (Web E2E)" node nil))
          (e6 (doctor-probe "lean (Lean 4 proofs)" lean nil))
-         (e7 (doctor-file "core runtime" "ext/touch/core/am_runtime.c"))
+         (e7 (doctor-file "core runtime" "ext/touch/core/am_runtime_impl_s.als"))
          (e8 (doctor-file "Lean 4 theorems" "lib/touch/verify_touch_theorems.lean"))
          (e9 (doctor-file "Wasm32 builder" "ext/touch/web/build_wasm.aln"))
          (errs (+ e1 e7 e8 e9)))
@@ -1330,11 +1336,12 @@
                (fail "replay: runtime leaf build failed"))
               ((not (stages (list (list alien "--target" htgt "-O2" "--lib-dir" "lib" "--lib-dir" "examples/touch/replay_mods"
                                         "--caps" "io,ffi,fs-ro" "--file" "examples/touch/replay_driver.aln" "--out-obj" driver)
+                                  (list (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run") "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" alien "release" htgt (cat dir "/am_runtime.o"))
                                   (layout-build/with-layouts "." (list alien "--alien-s" "--allow-extern-c" "--target" htgt "-O2"
                                     "--file" "examples/touch/replay_mods/native_turn_layout.als" "--out-obj" envelopes)))))
                (fail "replay: Alien driver build failed"))
               ((not (run (append (list cc "-std=c11" "-O2" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" driver envelopes)
-                                 (core)
+                                 (list (cat dir "/am_runtime.o"))
                                  (pack-leaf-paths dir ".o" (pack-common-leaves))
                                  (list vm-o "-o" bin-file))))
                (fail "replay: harness build failed"))
@@ -2021,6 +2028,7 @@
                              "unless the app registers native SwiftUI views. Xcode links a package product directly rather than as an "
                              "archive, so an unused `AlienTouchSwiftUI` bridge and the Swift runtime references it brings stay in the app.\n"
                              "2. Link `Artifacts/" slug "_ios_arm64.o` (zero-VM Direct ARM64 Mach-O), "
+                             "`Artifacts/alien_touch_runtime/am_runtime_ios_arm64.o`, "
                              "`Artifacts/alien_touch_runtime/am_ios_host_ios_arm64.o` (the functions of `am_ios_reconciler.h`), "
                              "`Artifacts/alien_touch_runtime/am_ios_leaf_s_ios_arm64.o`, "
                              "`Artifacts/alien_touch_runtime/ios_arm64_uikit_host.o`, "
@@ -2075,6 +2083,7 @@
                                (leaf-outputs-safe? rt-dir suffix specs)
                                (pack-leaves alien rt-dir suffix platform (cat art-dir "/am_layout_leaf_s.h") specs)
                                (run (ib/host-argv alien "ext/touch/ios/am_ios_host.als" platform host-o))
+                               (runtime-obj alien "aot-release" "aarch64-apple-ios" (cat rt-dir "/am_runtime" suffix) (list "--minos" "17.0"))
                                (pack-uikit-host alien (cat rt-dir "/ios_arm64_"))
                                (pack-ios-kit alien (cat rt-dir "/touch_kit_ios_arm64"))))
                  (final-o (cat art-dir "/" slug "_ios_arm64.o")))
@@ -2089,16 +2098,6 @@
                (t
                 (let ((lm (write-linemap source-path src art-dir)))
                   (if (= lm 0) (progn (print (cat "[PASS] pack ios: SwiftPM package written to " ios-dir)) 0) lm)))))))))))
-
-;; Extract space-separated basenames of `.c` files so CMakeLists.txt stays mechanically derived from copied sources.
-(def- cmake-c-basenames ((files (list str)) (acc (list str))) -> str
-  (if (null files)
-    (s/join-nonempty (reverse acc) " ")
-    (let* ((f (car files))
-           (base (car (reverse (s/split-char f 47)))))
-      (if (s/ends-with base ".c")
-        (cmake-c-basenames (cdr files) (cons base acc))
-        (cmake-c-basenames (cdr files) acc)))))
 
 ;; The extra include directories the Android target gets, which is none of them, each relative to the staged
 ;; cpp directory. The scanner and CMakeLists.txt both resolve this one list from that same base.
@@ -2181,7 +2180,6 @@
                               "  implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.8.4'\n"
                               "  implementation 'androidx.savedstate:savedstate-ktx:1.2.1'\n}\n"))
                   (mf "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n")
-                  (c-srcs (cmake-c-basenames c-files nil))
                   (host-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o"))
                   (bridge-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_touch_jni_host_android_arm64.o"))
                   (leaf-o (cat and-dir "/src/main/jni/alien_touch_runtime/am_jni_leaf_s_android_arm64.o"))
@@ -2197,6 +2195,7 @@
                       (not (sh/symlink-p bridge-o))
                       (not (sh/dir-p bridge-o))
                       (android-host-leaf alien host-o bridge-o nil)
+                      (runtime-obj alien "aot-release" "aarch64-linux-android" (cat rt-dir "/am_runtime_android_arm64.o") (list "--android-api" "29"))
                       (pack-leaves alien rt-dir "_android_arm64.o" platform (cat art-dir "/am_layout_leaf_s.h")
                                    (pack-common-leaves))))
                   (cm (cat "cmake_minimum_required(VERSION 3.22)\nproject(alientouch_" slug " C)\n"
@@ -2206,17 +2205,18 @@
                            "if(NOT ALIENTOUCH_ABI STREQUAL \"arm64-v8a\")\n"
                            "  message(FATAL_ERROR \"alientouch requires arm64-v8a (its objects are arm64); got '${ALIENTOUCH_ABI}'\")\n"
                            "endif()\n"
-                           "add_library(alientouch SHARED " c-srcs ")\n" (cmake-include-dirs (android-include-dirs))
-                           "target_compile_definitions(alientouch PRIVATE ALIEN_TOUCH_RELEASE ALIEN_TOUCH_AOT_ONLY "
-                           "ALIEN_TOUCH_ANDROID_EMBED_AOT)\n"
-                           "target_compile_options(alientouch PRIVATE -Os -ffunction-sections -fdata-sections "
-                           "-mno-outline-atomics -fvisibility=hidden -fno-ident)\n"
-                           "target_link_options(alientouch PRIVATE -Wl,--gc-sections -Wl,--as-needed "
+                           ;; Every input is a prebuilt Alien object, so the app object is the target's
+                           ;; source and CMake only links; the bridge was already built embed-on.
+                           "add_library(alientouch SHARED ${CMAKE_CURRENT_SOURCE_DIR}/../../../Artifacts/" slug
+                           "_android_arm64.o)\n"
+                           "set_target_properties(alientouch PROPERTIES LINKER_LANGUAGE C)\n"
+                           "target_link_options(alientouch PRIVATE -mno-outline-atomics -Wl,--gc-sections -Wl,--as-needed "
                            "-Wl,--build-id=sha1 -Wl,-z,max-page-size=16384 -Wl,-z,nodelete "
                            "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/alientouch.map)\n"
                            "set_target_properties(alientouch PROPERTIES LINK_DEPENDS "
                            "${CMAKE_CURRENT_SOURCE_DIR}/alientouch.map)\n"
-                           "target_link_libraries(alientouch ${CMAKE_CURRENT_SOURCE_DIR}/../../../Artifacts/" slug "_android_arm64.o "
+                           "target_link_libraries(alientouch "
+                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_runtime_android_arm64.o "
                            "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_jni_leaf_s_android_arm64.o "
                            "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o "
                            "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_touch_jni_host_android_arm64.o "

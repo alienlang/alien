@@ -98,7 +98,7 @@
   (extern-c r-val-get-str "am_t_val_get_str" ((ctx c-ptr) (v u64) (ob c-ptr) (on c-ptr)) -> i32)
   (extern-c r-val-get-vec "am_t_val_get_vec" ((ctx c-ptr) (v u64) (oe c-ptr) (on c-ptr)) -> i32)
 
-  ;; Public core runtime C API (ext/touch/core/am_runtime.c)
+  ;; Public core runtime C API (ext/touch/core/am_runtime.h)
   (extern-c r-am-req-bytes "am_app_required_bytes" () -> u64)
   (extern-c r-am-req-bytes-for "am_app_required_bytes_for" ((cfg c-ptr)) -> u64)
   (extern-c r-am-slab-valid "am_slab_config_valid" ((cfg c-ptr)) -> bool)
@@ -399,7 +399,7 @@
   (def c-val-get-str ((ctx int) (v int) (ob int) (on int)) -> i64 !ffi (r-val-get-str ctx v ob on))
   (def c-val-get-vec ((ctx int) (v int) (oe int) (on int)) -> i64 !ffi (r-val-get-vec ctx v oe on))
 
-  ;; Exported thin wrappers around ext/touch/core/am_runtime.c & codecs.
+  ;; Exported thin wrappers around the runtime object and the codecs.
   (def c-am-req-bytes () -> int !ffi (r-am-req-bytes))
   (def c-am-req-bytes-for ((cfg int)) -> int !ffi (r-am-req-bytes-for cfg))
   (def c-am-slab-valid ((cfg int)) -> i64 !ffi (if (r-am-slab-valid cfg) 1 0))

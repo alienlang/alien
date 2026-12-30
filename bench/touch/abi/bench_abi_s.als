@@ -1,7 +1,7 @@
 ;;; bench/touch/abi/bench_abi_s.als -- Host data and function symbol addresses for Pure-Alien Touch bench drivers.
 
-(extern-data slab-max "AM_SLAB_MAX")
-(extern-data slab-feed "AM_SLAB_FEED")
+(extern-data slab-max "am_slab_max")
+(extern-data slab-feed "am_slab_feed")
 (extern-data amev-header "am_amev_write_header")
 (extern-data ammr-header "am_ammr_write_header")
 

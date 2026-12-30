@@ -71,6 +71,13 @@
   (let ((n (len s)))
     (and (fx>= n 1) (fx<= n 128) (babi-valid-sym-loop s 0 n))))
 
+;; Command argv building the runtime of one mode and target. Extra compiler flags follow, such as
+;; --minos for a device object. The builder owns the optimization, so a benchmark row that used to
+;; compile the C at its own level now measures the shipped object instead.
+(def- babi-runtime-argv ((mode str) (target str) (obj str) (extra (list str))) -> (list str)
+  (append (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" "build/alien"
+                mode target obj) extra))
+
 ;; Command argv compiling bench/touch/abi/bench_abi_s.als into relocatable object obj.
 (def- babi-slab-argv ((alien str) (target str) (obj str)) -> (list str)
   (list alien "--alien-s" "--allow-extern-c" "--hidden" "--target" target "-O2"
@@ -371,11 +378,15 @@
   (hdr/compiler cc))
 
 (module bench_abi
-  (export check-app check-engine check-anim check-edit slab-argv clock-id clock-obj no-aot-obj)
+  (export check-app check-engine check-anim check-edit slab-argv runtime-argv clock-id clock-obj no-aot-obj)
 
   ;; Resolve POSIX CLOCK_MONOTONIC id for target, or -1 for unsupported targets.
   (def clock-id ((target str)) -> i64
     (babi-clock-id target))
+
+  ;; Command argv building the runtime of one mode and target, with extra compiler flags.
+  (def runtime-argv ((mode str) (target str) (obj str) (extra (list str))) -> (list str)
+    (babi-runtime-argv mode target obj extra))
 
   ;; Command argv compiling bench/touch/abi/bench_abi_s.als into relocatable object obj.
   (def slab-argv ((alien str) (target str) (obj str)) -> (list str)
@@ -871,9 +882,11 @@
          (bytes-byte 1) (babi-le32 (len m)) m (babi-le32 0)
          (bytes-byte 1) (babi-le32 (len tap)) tap (babi-le32 0))))
 
-;; Core C sources for linking app hosts and engine drivers.
-(def- babi-core-c () -> (list str)
-  (list "ext/touch/core/am_runtime.c"))
+;; The development runtime of a suite directory, built once and shared by its links.
+(def- babi-runtime ((dir str) (tgt str)) -> str (!io !exec !fs-ro)
+  (let ((o (cat dir "/am_runtime.o")))
+    (if (sh/file-p o) o
+      (progn (babi-run-ok? (babi-runtime-argv "dev" tgt o nil) "am_runtime.o") o))))
 
 ;; Build and verify app_first_frame and app_turns (AOT + VM fallback) end-to-end plus Valgrind 0xb4.
 (def- babi-test-app-e2e ((cc str) (tgt str) (dir str) (core-leaves (list str)) (w5-c str) (w5-ambc str) (vg (? str)))
@@ -901,11 +914,11 @@
                                       "--caps" "ffi,io,fs-ro" "--target" tgt "-O2" "--verify-ir"
                                       "--file" "bench/touch/app_turns.aln" "--out-obj" turns-o)
                                 "app_turns.aln")
-                  (babi-run-ok? (append cflags (list ff-o slab-o w5-c) (babi-core-c) core-leaves (list "-o" ff-bin))
+                  (babi-run-ok? (append cflags (list ff-o slab-o w5-c) (list (babi-runtime dir tgt)) core-leaves (list "-o" ff-bin))
                                 "link app-first-frame")
-                  (babi-run-ok? (append cflags (list turns-o slab-o w5-c) (babi-core-c) core-leaves (list "-o" turns-aot))
+                  (babi-run-ok? (append cflags (list turns-o slab-o w5-c) (list (babi-runtime dir tgt)) core-leaves (list "-o" turns-aot))
                                 "link app-turns-aot")
-                  (babi-run-ok? (append cflags (list turns-o slab-o no-aot) (babi-core-c) core-leaves (list "-o" turns-vm))
+                  (babi-run-ok? (append cflags (list turns-o slab-o no-aot) (list (babi-runtime dir tgt)) core-leaves (list "-o" turns-vm))
                                 "link app-turns-vm"))))
     (if (not ok)
       (babi-expect nil "build app-first-frame and app-turns")
@@ -933,7 +946,7 @@
          (eng-bin (cat dir "/bench-engine"))
          (rel-bin (cat dir "/bench-reload-iter"))
          (cflags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios"))
-         (csrcs (append (ib/build-host "build/alien" "." (list "--target" tgt) dir ".o" t) (babi-core-c)))
+         (csrcs (append (ib/build-host "build/alien" "." (list "--target" tgt) dir ".o" t) (list (babi-runtime dir tgt))))
          (ok (and (babi-clock-obj "build/alien" tgt clk)
                   (babi-no-aot-obj "build/alien" tgt no-aot "am_bench_aot_get_vtable")
                   (babi-run-ok? (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"

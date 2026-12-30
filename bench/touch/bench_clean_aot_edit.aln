@@ -427,9 +427,10 @@
                       (list "am_reconcile" "ext/touch/core" "-O2")
                       (list "am_vm" "ext/touch/core" "-O2") (list "am_rt" "ext/touch/core" "-Os") (list "am_codec" "ext/touch/core" "-Os")
                       (list "am_runtime" "ext/touch/core" "-O2") (list "am_ambp_stream" "ext/touch/core" "-Os")) nil)))
+      (must-exec-to 30 (abi/runtime-argv "dev" tgt (cat work-dir "/am_runtime.o") nil) "compile runtime")
       (must-exec-to 30
         (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core" host-o slab-o clock-o
-                      "ext/touch/core/am_runtime.c")
+                      (cat work-dir "/am_runtime.o"))
                 leaves (list "-o" bin-p))
         "link verify_amdp_reload"))
     bin-p))

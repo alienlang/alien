@@ -44,7 +44,7 @@ Every screenshot below renders the exact same single-source pure-Alien
 
 <p align="center">
   <img src="assets/touch-kit-showcase.gif" alt="AlienTouch Kit Showcase: Live-Executed Feed, Collapsing Header, Widget Gallery, Sheets, Icons, and AMDP v1 Live Reload" width="640"><br>
-  <em>Live-executed 640x480 capture of <a href="../examples/touch_kit_showcase/app.aln"><code>examples/touch_kit_showcase/app.aln</code></a> running on <a href="../ext/touch/core/"><code>ext/touch/core/</code></a> (<code>AM_PROFILE_UI_V1</code>, <code>AM_SLAB_FEED</code>): Light, Dark, and High-Contrast themes, 1,000-item 2-column virtual grid, widget gallery, sheets/alerts/toasts, 27-icon catalog, and digest-verified <code>AMDP v1</code> live reload (247,036 B, 12 frames).</em>
+  <em>Live-executed 640x480 capture of <a href="../examples/touch_kit_showcase/app.aln"><code>examples/touch_kit_showcase/app.aln</code></a> running on <a href="../ext/touch/core/"><code>ext/touch/core/</code></a> (<code>AM_PROFILE_UI_V1</code>, <code>AM_SLAB_FEED</code>): Light, Dark, and High-Contrast themes, 1,000-item 2-column virtual grid, widget gallery, sheets/alerts/toasts, 27-icon catalog, and digest-verified <code>AMDP v1</code> live reload (247,084 B, 12 frames).</em>
 </p>
 
 ---

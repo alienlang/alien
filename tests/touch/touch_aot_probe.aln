@@ -4,12 +4,13 @@
 (module touch_aot_probe
   (import touch.layout_build :as layout-build)
   (import sh :as sh)
+  (import abi_objs :as abi)
   (import valgrind_support :as vgs)
   (export core-srcs shell run-labeled run-valgrind compile-probe-and-leaves reload-host-objs)
 
   ;; Core C11 sources linked into every VM/AOT parity probe (with the am_rt_leaf_s and am_vm_leaf_s objects built below).
-  (def core-srcs () -> (list str)
-    (list "ext/touch/core/am_runtime.c"))
+  (def core-srcs ((dir str) (mode str)) -> (list str) (!exec !fs-ro)
+    (list (abi/runtime mode (abi/host-target) dir)))
 
   ;; The reload objects that call the C runtime, which compile-probe-and-leaves puts beside delta-o.
   (def reload-host-objs ((delta-o str)) -> (list str)

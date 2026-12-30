@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Android 11 and later give every heap address on arm64 the top byte 0xb4, so an address is negative as a signed number. A
 ;;; leaf that takes a negative address or value for an error, or an address parameter that must fit a checked i64, breaks
-;;; only there. This test links tagged_driver.aln with every leaf and C file of ext/touch/core and every leaf of the Android
+;;; only there. This test links tagged_driver.aln with the runtime and every leaf of ext/touch/core and every leaf of the Android
 ;;; hosts on such a heap and runs it:
 ;;; - on the host, on Linux x86-64 or arm64 with a C compiler (macOS and other hosts print a named [SKIP]). x86-64 has no
 ;;;   Top Byte Ignore for these addresses, so tests/game/android_tbi_s.aln emulates it.
@@ -17,7 +17,7 @@
 (import touch.layout_build :as layout-build)
 (import sh)
 (import str :as s)
-(import tagged_inventory :only (leaves c-files check-inventory! check-calls! functions))
+(import tagged_inventory :only (leaves check-inventory! check-calls! functions))
 (import tagged_faults :only (faults driver-faults))
 (import tagged_probe :only (probe-source probe-allow probe-wraps probe-names rows-of gaps check-coverage! check-judge!))
 
@@ -75,10 +75,11 @@
 (def- leaf-cmds ((dir str) (l leg) (srcs (list str))) -> (list (list str))
   (if (null srcs) nil (cons (leaf-cmd (car srcs) (car srcs) (obj-of dir (car srcs)) l) (leaf-cmds dir l (cdr srcs)))))
 
-;; The C compiler of this leg on each source.
-(def- c-cmds ((dir str) (l leg) (srcs (list str))) -> (list (list str))
-  (if (null srcs) nil
-    (cons (append (at l 3) (list (at l 2) "-c" (car srcs) "-o" (obj-of dir (car srcs)))) (c-cmds dir l (cdr srcs)))))
+;; The shipped builder's development runtime for this leg. Its optimization doesn't follow the leg,
+;; because the builder owns it; the leaves around it still build at both levels.
+(def- runtime-cmd ((dir str) (l leg)) -> (list str)
+  (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" "build/alien"
+        "dev" (cat (at l 1) "-linux") (cat dir "/am_runtime.o")))
 
 ;; The compiler of the driver in dir. Its imports come from that folder first, then from here.
 (def- driver-cmd ((dir str) (obj str) (arch str)) -> (list str)
@@ -243,13 +244,13 @@
 
 ;; Build and run the driver one way, then plant and run all driver and leaf faults in parallel.
 (def- run-leg ((root str) (l leg)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((dir (cat root "/" (at l 1) (at l 2))) (srcs (leaves)) (cs (c-files))
+  (let ((dir (cat root "/" (at l 1) (at l 2))) (srcs (leaves))
         (app-bytes (read-file (cat root "/tagged_app.ambc")))
         (dfs (driver-faults)) (lfs (faults)))
     (prep-run-dir dir app-bytes (cases))
-    (built! (cons (probe-cmd dir (at l 1)) (append (driver-cmds dir (at l 1)) (append (leaf-cmds dir l srcs) (c-cmds dir l cs)))))
+    (built! (cons (probe-cmd dir (at l 1)) (append (driver-cmds dir (at l 1)) (append (leaf-cmds dir l srcs) (list (runtime-cmd dir l))))))
     (let* ((own (cons (probed l (obj-of dir (car (driver-srcs)))) (objs-of dir (cons "probe" (cdr (driver-srcs))))))
-           (objs (append own (abi/sha256-objects (cat (at l 1) "-linux") dir) (at l 6) (objs-of dir srcs) (objs-of dir cs)))
+           (objs (append own (abi/sha256-objects (cat (at l 1) "-linux") dir) (at l 6) (objs-of dir srcs) (list (cat dir "/am_runtime.o"))))
            (r (run-linked dir "driver" l objs (cases))))
       (if (not (passed? r))
         (error (cat (at l 0) " exited " (str (at r 0)) "\n" (at r 1) (at r 2))) nil)
@@ -309,8 +310,8 @@ void free(void *);
                   (leaf "tests/ml_mobile/harness/rt_freestanding_mem.aln" mem "aarch64" "-O2" (list "--verify-ir"))))
     (list aux-dir inc proc cal mem)))
 
-;; The AArch64 leg without a C library. am_runtime.c includes stdlib.h for calloc and free only, and passes free by address,
-;; so a file with just those two declarations replaces it. The driver looks up the x86-64 signal handlers with dlsym, and getenv of
+;; The AArch64 leg without a C library. The runtime calls calloc and free only, and the aux objects supply
+;; them. The driver looks up the x86-64 signal handlers with dlsym, and getenv of
 ;; a64_process.als, which gives null, says that there are none.
 (def- a64-leg ((opt str) (clang (list str)) (ld str) (qemu str) (aux-info (list str))) -> leg !fs-ro
   (let ((inc (nth 1 aux-info)) (aobjs (cddr aux-info)))

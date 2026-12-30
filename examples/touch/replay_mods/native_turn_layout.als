@@ -1,7 +1,7 @@
 ;;; Layout facts and preset addresses for the native Alien reference drivers.
 ;;; Compile with the shared engine layouts. The linker resolves the shipped presets.
 
-(extern-data feed "AM_SLAB_FEED")
+(extern-data feed "am_slab_feed")
 
 ;; Return the address of the selected slab configuration.
 (def am_native_feed_preset () -> c-ptr

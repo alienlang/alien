@@ -21,7 +21,7 @@
 (def- objects ((xs (list str))) -> (list str)
   (cond ((null xs) nil) ((s/ends-with (car xs) ".o") (cons (car xs) (objects (cdr xs)))) (t (objects (cdr xs)))))
 
-;; The iOS host with its frees counted by the probe, as the C core is. Link inputs use the name of the shipped object.
+;; The iOS host with its frees counted by the probe, as the runtime is. Link inputs use the name of the shipped object.
 (def- counted-host ((dir str)) -> str (!io !exec !fs !fs-ro)
   (let* ((d (cat dir "/counted")) (src (cat d "/am_ios_host.als")) (obj (cat d "/am_ios_host.o")))
     (sh/mkdir-p d)
@@ -37,14 +37,22 @@
 ;; still exit with 0. host_replay.aln requires the same line.
 (def- last-line () -> str "[PASS] UIKit native boundary: every case ran")
 
-;; Interpose free only in these two C translation units, never in the ABI or sanitizer runtime.
-(def- count-free-object ((cc str) (dir str) (tag str) (src str) (flags (list str))) -> str (!io !fs-ro !exec)
-  (let ((obj (sh/path-join dir (cat tag ".o"))))
-    (if (not (= (run "Build the counted-free object"
-                    (append (list cc "-std=c11" "-O2" "-pthread" "-Iext/touch/core" "-Iext/touch/ios"
-                                  "-Dfree=am_test_count_free")
-                            flags (list "-c" src "-o" obj))) 0)) (error "iOS counted-free compile failed") nil)
-    obj))
+;; The runtime with its allocator's free counted, through the shipped builder. No tier can instrument
+;; it with a sanitizer, because no C compiler sees it, so the ASan link takes this same object and
+;; checks the heap it runs on. The interposition stays out of the ABI and the sanitizer runtime.
+(def- counted-runtime ((dir str)) -> str (!io !exec !fs !fs-ro)
+  (let* ((d (cat dir "/counted")) (src (cat d "/am_alloc_host_s.als")) (obj (cat dir "/core.o")))
+    (sh/mkdir-p d)
+    (write-file src (s/replace-all (read-file "ext/touch/core/am_alloc_host_s.als") "\"free\"" "\"am_test_count_free\""))
+    (let ((r (sh/exec-env (list (cons "RUNTIME_ALLOC" src))
+                         (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln" "build/alien"
+                               "dev" (dbm-host-alien-target) obj) "")))
+      (if (= (at r 0) 0) obj (error (cat "iOS counted runtime compile:\n" (at r 1) (at r 2)))))))
+
+;; Drop the plain runtime from a link list, since the counted one takes its place.
+(def- without-runtime ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((s/ends-with (car xs) "/am_runtime_dev.o") (without-runtime (cdr xs)))
+        (t (cons (car xs) (without-runtime (cdr xs))))))
 
 ;; Link the ABI probes with the real core objects and the separate Alien-S owner thread.
 (def- boundary ((dir str) (cc str) (mutate bool)) -> i64 (!io !fs !fs-ro !exec)
@@ -52,16 +60,14 @@
          (cases (cat dir "/cases.o")) (core (cat dir "/core.o")) (bin (cat dir "/probe"))
          (common (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/touch/core" "-Iext/touch/ios"))
          (bridge (abi/objects (list "ios") (dbm-host-alien-target) dir))
-         (san-flags (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer" "-fno-sanitize-recover=all"))
-         (san-core (count-free-object cc dir "counted_core_asan" (car (core-srcs)) san-flags))
          (wrap "-Wl,--wrap=am_app_step,--defsym=__wrap_am_app_step=am_test_capture_step")
-         (adapter (cons (counted-host dir) (cdr (ios-adapter dir)))) (core-os (objects (core-link dir)))
+         (adapter (cons (counted-host dir) (cdr (ios-adapter dir)))) (core-os (without-runtime (objects (core-link dir))))
          (inputs (append bridge (list core leaf) core-os (objects adapter)))
          (built (+ (leaf-object "ext/touch/ios/am_uikit_leaf_s.aln" leaf (list "--allow-fp-simd" "--hidden" "--verify-ir"))
                    (probe-object "tests/touch/c11/uikit/ios_uikit_boundary.aln" obj)
                    (run "UIKit owner thread" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/c11/threads/build.aln" "owner" owner))
                    (run "UIKit cases object" (uikit-command (list "--cases-object" (dbm-host-alien-target) cases)))
-                   (progn (count-free-object cc dir "core" (car (core-srcs)) nil) 0)))
+                   (progn (counted-runtime dir) 0)))
          (probe (append (list wrap obj owner cases "-lm") inputs))
          (linked (if (= built 0) (run "UIKit ABI link" (append common probe (list "-lm" "-o" bin))) 1)))
     (if (not (= linked 0)) 1
@@ -73,7 +79,7 @@
              (last-line))
            (progn (print "[SKIP] UIKit native Memcheck: valgrind not found") 0))
          (ios-asan-to-line "UIKit native" (cat dir "/asan")
-           (append (list wrap obj owner cases leaf san-core) bridge core-os (objects adapter) (list "-lm")) nil (last-line))
+           (append (list wrap obj owner cases leaf core) bridge core-os (objects adapter) (list "-lm")) nil (last-line))
          (if mutate (run "UIKit native faults" (uikit-command (append (list "--host-faults" cc (dbm-host-alien-target)) probe))) 0)
          ;; That suite needs Clang, and this one also runs with GCC alone.
          (if (null (find-clang)) (progn (print "[SKIP] iOS ABI probes: clang not found") 0)

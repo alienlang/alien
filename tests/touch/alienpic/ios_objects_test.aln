@@ -138,7 +138,7 @@
   (let* ((objs (linked (read-file (cat (app) "/project.yml")))) (readme (read-file (cat (app) "/README.md")))
          (one (cat tmp "/bytecode")) (two (cat tmp "/aot")) (_ (+ (checkout one) (checkout two)))
          (rs (sh/run-parallel 2 (list (job one "0") (job two "1")))))
-    (+ (check one "bytecode" (nth 0 rs) (without-aot objs) 38) (check two "AOT" (nth 1 rs) objs 40)
+    (+ (check one "bytecode" (nth 0 rs) (without-aot objs) 40) (check two "AOT" (nth 1 rs) objs 42)
        (need (and (s/contains readme (cat "`build/" (aot-object 2) "`")) (s/contains readme (cat "`build/" (aot-object 7) "`")))
              "README.md does not name both modules for ALIENPIC_AOT_OBJECT"))))
 

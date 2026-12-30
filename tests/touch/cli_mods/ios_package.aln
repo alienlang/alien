@@ -31,11 +31,17 @@
                                    (layout-build/opt-flag (at (car specs) 0)) "--verify-ir" "--file" (at (car specs) 0) "--out-obj" o)) "")))
         (ios-test-leaves dir (cdr specs) (if (= (at r 0) 0) (cons o acc) acc)))))
 
-  ;; Repository paths for the C sources among manifest entries.
-  (def- manifest-c-srcs ((xs (list str))) -> (list str)
-    (cond ((null xs) nil)
-          ((s/ends-with (car xs) ".c") (cons (cat "ext/touch/" (car xs)) (manifest-c-srcs (cdr xs))))
-          (t (manifest-c-srcs (cdr xs)))))
+  ;; The runtime object the manifest's Release binary target carries, built for this host.
+  ;; A manifest that stops naming that target, or stops tying it to Release, gets nothing.
+  (def- manifest-runtime ((dir str) (mf str)) -> (list str) (!io !exec)
+    (if (not (and (s/contains mf ".binaryTarget(name: \"AlienTouchRuntimeRelease\"")
+                  (s/contains mf ".byName(name: \"AlienTouchRuntimeRelease\", condition: .when(configuration: .release))")
+                  (s/contains mf ".byName(name: \"AlienTouchRuntimeDebug\", condition: .when(configuration: .debug))")))
+      nil
+      (let* ((o (cat dir "/am_runtime.o"))
+             (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/build_runtime.aln"
+                                   "build/alien" "release" (dbm-host-alien-target) o) "")))
+        (if (= (at r 0) 0) (list o) nil))))
 
   ;; Clang arguments that print each declaration with "_" in its name, imported modules included. That takes
   ;; in every am_* entry and the C integer types.
@@ -278,14 +284,14 @@
       (if (equal diff "") (vec (at r 0) "" (at r 2))
         (vec 1 "" (cat "public declarations differ from the published types:\n" diff (at r 2))))))
 
-  ;; Link an AMBC consumer from the repository manifest's own C sources and its Release define, so
-  ;; dropping a source from the manifest breaks this check rather than only a user's Xcode build.
+  ;; Link an AMBC consumer from the runtime the repository manifest's Release target carries and
+  ;; its Release define, so dropping that target breaks this check rather than only a user's build.
   (def- ios-ambc-link-check ((out str) (published str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((cc0 (sh/which "clang")) (nm0 (sh/which "nm")) (cc (if (null cc0) "" cc0)) (nm (if (null nm0) "" nm0)))
       (if (or (equal cc "") (equal nm ""))
         (progn (print "[SKIP] CLI iOS manifest AMBC link: clang/nm not found") 0)
         (let* ((dir (cat out "/ios_pkg_ambc")) (_ (sh/mkdir-p dir))
-               (srcs (manifest-c-srcs (manifest-sources published)))
+               (srcs (manifest-runtime dir published))
                (consumer (cat dir "/consumer.o"))
                (driver (cat dir "/driver.o"))
                (defs (list (if (s/contains published ".when(configuration: .release)") "-DALIEN_TOUCH_RELEASE" "-DAM_MANIFEST_NO_RELEASE")))
@@ -485,9 +491,9 @@
                            (not (s/contains published "publicHeadersPath: \".\""))
                            (s/contains published "publicHeadersPath: \"ios/include\"")
                            (s/contains published ".headerSearchPath(\"core\")")
-                           (s/contains published "dependencies: [\"AlienTouchCoreLeafS\", \"AlienTouchIosLeafS\"]")
+                           (s/contains published "dependencies: [\"AlienTouchCoreLeafS\", \"AlienTouchIosLeafS\",")
                            (equal (manifest-sources published)
-                                  (list "core/am_runtime.c" "ios/AMUIKitHost.m"))
+                                  (list "ios/AMUIKitHost.m"))
                            (not (s/contains published "Security"))
                            (s/contains (read-file "ext/touch/ios/build_leaf_xcframework.aln") "\"ext/touch_kit/ios/join_touch_kit.aln\" \"object\"")
                            (s/contains (read-file "ext/touch/ios/am_ios_reconciler.h") "__building_module(AlienTouchUIKit)"))

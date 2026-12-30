@@ -30,8 +30,8 @@
            (dev (equal label "dev"))
            (leaves (ensure-core-leaves root wd (not aot-only)))
            (core-os (if dev leaves (drop-reload-leaf leaves)))
-           (core (list "ext/touch/core/am_runtime.c"))
-           (cpaths (prefix-paths root core))
+           (mode (cond (dev "dev") (aot-only "aot-release") (t "release")))
+           (cpaths (list (abi/runtime-flags mode (host-target) wd (list "--hidden") "_hidden")))
            (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
                               "-Wall" "-Wextra" "-Werror"
                               (cat "-I" (sh/path-join root "ext/touch/core"))
@@ -75,7 +75,7 @@
   (def- run-mock-check ((cc str) (root str) (wd str) (objs (list str)) (san (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((bin (sh/path-join wd "am_ios_mock_test"))
            (abi-objs (abi/objects (list "ios") (host-target) wd))
-           (srcs (append (host-objs root wd t) (prefix-paths root (mock-host-srcs))))
+           (srcs (append (host-objs root wd t) (list (abi/runtime "dev" (host-target) wd))))
            (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                          (cat "-I" (sh/path-join root "ext/touch/core"))
                                          (cat "-I" (sh/path-join root "ext/touch/ios"))
@@ -170,7 +170,7 @@
                                ((null objs) (unit-gate "mock and gesture driver build" pc))
                                (t (run-mock-check cc root wd objs (if (= r-san 0) san-fl nil)))))
                  (r-wire (if (and (fx>= r-mock 0) (fx>= (mutant-matcher-selftest) 0))
-                           (gesture/gesture-wire-check cc root wd (prefix-paths root (mock-host-srcs)) objs (fx= r-san 0))
+                           (gesture/gesture-wire-check cc root wd (list (abi/runtime "dev" (host-target) wd)) objs (fx= r-san 0))
                            -1))
                  (r-wrap (if (fx>= r-wire 0) (pubwrap/wrapper-check cc root wd obj) -1))
                  (r-a64 (if (fx>= r-wrap 0) (run-a64-cross-check root wd) -1)))

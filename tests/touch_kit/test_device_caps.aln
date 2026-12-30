@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch_kit/test_device_caps.aln -- Exact native-service wire corpus,
-;;; KitCapSet attenuation, real C11 am_runtime.c -23 cap denial, and AM_SLAB_FEED
+;;; KitCapSet attenuation, real runtime -23 cap denial, and AM_SLAB_FEED
 ;;; composed-turn stress test (512 B route across 32 patterns + collapse-step + max tk-device-* JSON),
 ;;; plus boundary pins for the kit scanners that share its byte-level fast paths (icons, int ranges, routes).
 

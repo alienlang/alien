@@ -115,8 +115,19 @@ typedef struct {
     uint32_t bc_verify_scratch_bytes;  /* verifier scratch */
 } AmSlabConfig;
 
-/* Preset tiers. AM_SLAB_MAX is identical to the historical worst-case. */
-extern const AmSlabConfig AM_SLAB_WIDGET, AM_SLAB_COMPACT, AM_SLAB_FEED, AM_SLAB_MAX;
+/* Preset tiers. AM_SLAB_MAX is identical to the historical worst-case. The Typed
+ * Alien-S runtime names its objects in lower case, so the declarations carry those
+ * linker names; Apple objects prefix a C symbol with an underscore. */
+#if defined(__APPLE__)
+#define AM_SLAB_SYM(name) __asm__("_" name)
+#else
+#define AM_SLAB_SYM(name) __asm__(name)
+#endif
+extern const AmSlabConfig AM_SLAB_WIDGET AM_SLAB_SYM("am_slab_widget");
+extern const AmSlabConfig AM_SLAB_COMPACT AM_SLAB_SYM("am_slab_compact");
+extern const AmSlabConfig AM_SLAB_FEED AM_SLAB_SYM("am_slab_feed");
+extern const AmSlabConfig AM_SLAB_MAX AM_SLAB_SYM("am_slab_max");
+#undef AM_SLAB_SYM
 
 /* True iff cfg has valid buffer sizes within protocol worst-case ceilings,
  * tree_snapshot_bytes is 8-byte aligned, mmq_buf_bytes fits at least one
@@ -300,7 +311,7 @@ typedef struct {
 } AmCodeSlot;
 
 /* Parsed (but not yet materialized) view of a verified AMBC module. */
-typedef struct {
+typedef struct AmBcView {
     AmBcHeader     hdr;
     const uint8_t *consts;
     uint32_t       str_pool_bytes;
@@ -441,7 +452,7 @@ int  am_layout_run(AmApp *app);
 int am_reconcile_emit(AmApp *app);
 int am_reconcile_recovery(AmApp *app);
 
-/* Runtime internals (am_runtime.c / am_reload_s.als). */
+/* Runtime internals (am_runtime_impl_s.als / am_reload_s.als). */
 void am_ctx_setup(AmApp *app, AmExecCtx *ctx, AmCodeSlot *slot);
 int  am_engine_init(AmApp *app, AmCodeSlot *slot, AmVal *out);
 int  am_engine_update(AmApp *app, AmCodeSlot *slot, AmVal state, AmVal ev, AmVal *out);

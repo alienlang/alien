@@ -76,9 +76,9 @@
            ((s4 !strbuf) (strbuf-push-byte! s3 0)))
       (join-frag-srcs (cdr frags) s4))))
 
-;; Single canonical manifest of compiled C11 core runtime sources under ext/touch/core/ (shared by cc build & freshness hash).
-(def- core-c-sources () -> (list str)
-  (list "am_runtime.c"))
+;; The Typed Alien-S files build_runtime.aln joins for the development runtime, for the freshness hash.
+(def- core-runtime-sources () -> (list str)
+  (list "am_runtime_impl_s.als" "am_vm_host_s.als" "am_engine_vtable_s.als" "am_alloc_host_s.als" "am_thread_host_s.als" "build_runtime.aln"))
 
 ;; The core headers and Typed Alien-S leaves that exist under dir, in sorted order. Discovering them
 ;; keeps the freshness signature honest when helpers move between headers or a header goes away: the
@@ -90,7 +90,7 @@
         (if (and (or (s/ends-with nm ".h") (s/ends-with nm ".als")) (sh/file-p (cat dir "/" nm)))
           (cons nm acc) acc)))))
 
-;; C build inputs remain in the freshness signature; Alien values come from the transitive touch.proto_ids import.
+;; Core build inputs remain in the freshness signature; Alien values come from the transitive touch.proto_ids import.
 ;; The runtime header must be among them, so a wrong or empty directory fails closed instead of hashing less.
 (def- core-extra-files ((root str)) -> (list str) !fs-ro
   (let* ((dir (cat root "/ext/touch/core"))
@@ -191,11 +191,6 @@
                 (st (push-unseen deps (cdr stack) seen acc)))
            (discover-lib-dfs root (car st) (car (cdr st)) (cdr (cdr st)))))))))
 
-;; Prefix each filename in names with dir + "/" for building the C11 compile command from the single manifest.
-(def- prefix-dir-paths ((dir str) (names (list str)) (acc (list str))) -> (list str)
-  (if (null names) (reverse acc)
-    (prefix-dir-paths dir (cdr names) (cons (cat dir "/" (car names)) acc))))
-
 ;; Concatenate a list of required files under dir deterministically with name + NUL framing for hashing.
 (def- join-dir-files ((dir str) (names (list str)) (sb !strbuf)) -> str (!fs-ro !try)
   (if (null names) (strbuf-to-str sb)
@@ -208,7 +203,7 @@
       (join-dir-files dir (cdr names) s4))))
 
 ;; Compute the freshness signature over app.aln, the tk_*.aln fragments, renderer, fonts, transitive lib imports, and
-;; ext/touch/core C/H sources plus their hashed Typed Alien-S leaves.
+;; ext/touch/core headers and Typed Alien-S leaves.
 (def- expected-sig ((root str)) -> str (!fs-ro !try)
   (let* ((app-bytes (read-req-file root "examples/touch_kit_showcase/app.aln"))
          (frags (load-mob-frags root (mob-frag-names) nil))
@@ -219,7 +214,7 @@
          (lib-paths (discover-lib-dfs root (list ren-rel) (map) nil))
          (_lp (need (fx>= (len lib-paths) 10) "transitive lib import discovery returned too few files"))
          (lib-bytes (join-dir-files root lib-paths (strbuf-new 1048576)))
-         (core-all (append (core-c-sources) (core-extra-files root)))
+         (core-all (append (core-runtime-sources) (core-extra-files root)))
          (core-bytes (cat (join-dir-files (cat root "/ext/touch/core") core-all (strbuf-new 524288))
                           (join-dir-files root (list "lib/touch/am_core_leaf_s.aln") (strbuf-new 32768))))
          (ah12 (sub (s/bytes-to-hex (sha256 app-bytes)) 0 12))
@@ -933,8 +928,11 @@
                                       "-O2" "--verify-ir" "--file" (cat core "/am_runtime_leaf_s.als")
                                       "--out-obj" runtime-o) ""))
              (_tfok (need (= (at tf-r 0) 0) (cat "am_runtime_leaf_s compile failed:\n" (at tf-r 2))))
+             (runtime-impl-o (cat tmp "/am_runtime.o"))
+             (ri-r (sh/exec-cmd (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") (cat core "/build_runtime.aln") (cat root "/build/alien") "dev" htgt runtime-impl-o) ""))
+             (_riok (need (= (at ri-r 0) 0) (cat "runtime compile failed:\n" (at ri-r 2))))
              (cc-argv (append (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" core) c-p)
-                              (append (prefix-dir-paths core (core-c-sources) nil)
+                              (append (list runtime-impl-o)
                                       (list core-o aot-o rl-o layout-o rec-o delta-o reload-o codec-o rt-o runtime-o vm-o stream-o "-o" bin-p))))
              (cc-r (sh/exec-cmd cc-argv ""))
              (_ccok (need (= (at cc-r 0) 0) (cat "C11 live runner compile failed:\n" (at cc-r 2))))

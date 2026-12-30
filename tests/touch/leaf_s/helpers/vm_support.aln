@@ -446,7 +446,7 @@
   ;; all, so the live drift below has to tamper with whichever one is really there.
   (def- width-helper ((cc str) (core str) (c str)) -> str !exec
     (let* ((r (sh/exec-cmd (list cc "--target=x86_64-linux-gnu" "-std=c11" "-ffreestanding" "-w"
-                                 (cat "-I" core) "-dM" "-E" "-x" "c" c) ""))
+                                 (cat "-I" core) "-dM" "-E" "-include" c "-x" "c" "/dev/null") ""))
            (line (width-line (s/split-lines (at r 1)))))
       (cond ((not (= (at r 0) 0)) (error (cat "could not read Clang's macro list:\n" (at r 2))))
             ((s/contains line "__INT64_C") "-D__INT64_C(c)=7L")

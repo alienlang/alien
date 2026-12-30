@@ -269,7 +269,7 @@ AmVal am_rt_i59_clamp(AmExecCtx *ctx, AmVal x, AmVal lo, AmVal hi, int *err);
 #endif
 AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t type_tag, int *err);
 
-/* Host API (am_runtime.c). */
+/* Host API (the runtime build_runtime.aln builds). */
 AmApp *am_app_create(uint32_t host_policy_mask);
 void   am_app_destroy(AmApp *app);
 

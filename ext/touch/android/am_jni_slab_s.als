@@ -2,7 +2,7 @@
 ;;;
 ;;; The engine copies *cfg at create (app->cfg = *cfg), so the bridge may pass its own copy
 ;;; of each preset. The four rows below are byte-exact copies of AM_SLAB_WIDGET/COMPACT/FEED/
-;;; MAX from ext/touch/core/am_runtime.c ("Frozen: hosts and their recorded patches depend on
+;;; MAX from the runtime ("Frozen: hosts and their recorded patches depend on
 ;;; every tier"). Validation alone wouldn't catch a plausible wrong tier, so the JNI leaf
 ;;; suite links the real runtime and compares all four rows byte for byte.
 ;;;

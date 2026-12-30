@@ -30,7 +30,7 @@
 
 ;; Core C11 sources linked into the probe.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_runtime.c"))
+  nil)
 
 ;; Compile a dev-only reload object that calls the C runtime.
 (def- build-reload-host ((stem str) (obj str)) -> i64 (!io !exec)
@@ -157,14 +157,14 @@
                              (run "R79 const-str intern UBSan-trap compile"
                                (append (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                              "-Iext/touch/core"))
-                                       (append (abi/objects modes (host-alien-target) dir) (append srcs (list delta-o reload-o auth-o "-o" ubsan-bin)))))
+                                       (append (abi/objects modes (host-alien-target) dir) (append srcs (list (abi/runtime "dev" (host-alien-target) dir) delta-o reload-o auth-o "-o" ubsan-bin)))))
                              1))
                        (f2 (if (= f1 0) (run "R79 const-str intern UBSan-trap run" (list ubsan-bin dir)) 1))
                        (f3 (if (= (+ f0 fc frt) 0)
                              (run "R79 const-str intern release compile"
                                (append (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                              "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"))
-                                       (append (abi/objects (cons "release" modes) (host-alien-target) dir) (append srcs (list "-o" rel-bin)))))
+                                       (append (abi/objects (cons "release" modes) (host-alien-target) dir) (append srcs (list (abi/runtime "release" (host-alien-target) dir) "-o" rel-bin)))))
                              1))
                        (f4 (if (= f3 0) (run "R79 const-str intern release run" (list rel-bin dir)) 1))
                        (vg (sh/which "valgrind"))

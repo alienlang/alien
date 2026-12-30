@@ -2,7 +2,7 @@
 ;;; This program links without libc and gets SHA-256 from the shared codec adapter.
 
 (static-i64 slots 0)
-(extern-object slab-compact "AM_SLAB_COMPACT" u8 :linker)
+(extern-object slab-compact "am_slab_compact" u8 :linker)
 
 ;; A typed pointer to an address.
 (def- bytes-at ((a i64)) -> (values (ptr u8 mut) i64) (return (values a 0)))
