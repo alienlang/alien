@@ -1,0 +1,502 @@
+;;; Print proxy_status_checked rows for comparison with the fixed transcript.
+;;; Spans start at offset 3 between token bytes, records carry canaries past
+;;; their slots, and emitter destinations start at 255 throughout.
+(import proxy_status_checked :as ps)
+(import observe :as o)
+
+;; Check one field and show the record beside the status, predicate and size.
+(def- show ((tag str) (src str) (b &u8-vec) (sp i64) (ep i64) (f i64)
+            (ml i64) (mh i64) (mp i64) (n i64)) -> nil !io
+  (let (((m !i64-vec) (ps/ps-validate-into b sp ep f ml mh mp (i64-vec-make n 707))))
+    (print (cat tag "=" (str (len src)) "|" (o/slots m)
+             "|" (str (ps/ps-check b sp ep f ml mh mp))
+             ":" (str (ps/ps-validate b sp ep f ml mh mp))
+             ":" (o/flag (ps/ps-valid? b sp ep f ml mh mp))
+             ":" (str (ps/ps-canonical-size b sp ep f ml mh mp))))))
+
+;; Check one field over an explicit span.
+(def- vspan ((tag str) (src str) (sp i64) (ep i64) (f i64) (ml i64) (mh i64) (mp i64)) -> nil !io
+  (show tag src (o/wire src) sp ep f ml mh mp 14))
+
+;; Check one field with chosen caps and a record of n slots.
+(def- vallen ((tag str) (src str) (f i64) (ml i64) (mh i64) (mp i64) (n i64)) -> nil !io
+  (show tag src (o/wire src) 3 (fx+ 3 (len src)) f ml mh mp n))
+
+;; Check one field with chosen caps.
+(def- vlim ((tag str) (src str) (f i64) (ml i64) (mh i64) (mp i64)) -> nil !io
+  (vallen tag src f ml mh mp 14))
+
+;; Check one field with caps that do not bind.
+(def- val ((tag str) (src str) (f i64)) -> nil !io (vlim tag src f 1000 8 32))
+
+;; Follow hop next positions until the iterator stops, fragments in reverse.
+(def- hops-loop ((src &u8-vec) (pos i64) (ep i64) (f i64) (mp i64) (fuel i64)
+                 (n i64) (acc (list str))) -> str
+  (if (fx= fuel 0) (cat (str n) (string-join (reverse acc) ""))
+    (let* (((m !i64-vec) (ps/ps-next-hop-into src pos ep f mp (i64-vec-make 18 707)))
+           (next (cons (cat "|" (o/slots m)) acc)))
+      (if (fx= (i64-vec-ref m 15) 0)
+        (hops-loop src (ps/ps-hop-next m) ep f mp (fx- fuel 1) (fx+ n 1) next)
+        (cat (str (fx+ n 1)) (string-join (reverse next) ""))))))
+
+;; Walk a field hop by hop, with the stopping step included.
+(def- hops ((tag str) (src str) (f i64) (mp i64)) -> nil !io
+  (print (cat tag "=" (hops-loop (o/wire src) 3 (fx+ 3 (len src)) f mp 8 0 nil))))
+
+;; Read one hop step over an explicit span into n slots.
+(def- hopone ((tag str) (src str) (sp i64) (ep i64) (f i64) (mp i64) (n i64)) -> nil !io
+  (let (((m !i64-vec) (ps/ps-next-hop-into (o/wire src) sp ep f mp (i64-vec-make n 707))))
+    (print (cat tag "=" (o/slots m)))))
+
+;; Name the registry id of one span between the token neighbours.
+(def- errid ((tag str) (src str)) -> nil !io
+  (print (cat tag "=" (str (ps/ps-error-id (o/wire src) 3 (fx+ 3 (len src)))))))
+
+;; Name the registry id of an explicit span, refused or not.
+(def- erridspan ((tag str) (src str) (sp i64) (ep i64)) -> nil !io
+  (print (cat tag "=" (str (ps/ps-error-id (o/wire src) sp ep)))))
+
+;; Emit at the exact size one row names. Exact, roomy and one-byte-short
+;; destinations all start at 255, so a missing write or a write on refusal
+;; shows in the hex beside the room checks.
+(def- emit ((tag str) (src str) (f i64) (n i64)) -> nil !io
+  (let* ((b (o/wire src)) (ep (fx+ 3 (len src)))
+         ((exact !u8-vec) (ps/ps-emit-canonical-into b 3 ep f 1000 8 32 n (u8-vec-make (fx+ n 2) 255) 2))
+         ((roomy !u8-vec) (ps/ps-emit-canonical-into b 3 ep f 1000 8 32 n (u8-vec-make (fx+ n 5) 255) 2))
+         ((short !u8-vec) (ps/ps-emit-canonical-into b 3 ep f 1000 8 32 n (u8-vec-make (fx+ n 1) 255) 2)))
+    (print (cat tag "=" (str (ps/ps-canonical-size b 3 ep f 1000 8 32))
+             ":" (str (ps/ps-emit-check b 3 ep f 1000 8 32 n (fx+ n 2) 2))
+             ":" (str (ps/ps-emit-check b 3 ep f 1000 8 32 n (fx+ n 1) 2))
+             "|" (o/buffer-hex exact) "|" (o/buffer-hex roomy) "|" (o/buffer-hex short)))))
+
+;; One emitter call over an explicit size and window, refused or not.
+(def- emitx ((tag str) (src str) (f i64) (ml i64) (mh i64) (mp i64)
+             (size i64) (dlen i64) (wp i64) (cap i64)) -> nil !io
+  (let* ((b (o/wire src)) (ep (fx+ 3 (len src)))
+         ((out !u8-vec) (ps/ps-emit-canonical-into b 3 ep f ml mh mp size (u8-vec-make cap 255) wp)))
+    (print (cat tag "=" (str (ps/ps-canonical-size b 3 ep f ml mh mp))
+             ":" (str (ps/ps-emit-check b 3 ep f ml mh mp size dlen wp))
+             "|" (o/buffer-hex out)))))
+
+;; Read one forged metadata slot.
+(def- metaref ((tag str) (n i64) (i i64) (v i64)) -> nil !io
+  (print (cat tag "=" (str (ps/ps-meta-ref (o/set-if (i64-vec-make n 707) i v) i)))))
+
+;; Read one forged hop slot.
+(def- hopref ((tag str) (n i64) (i i64) (v i64)) -> nil !io
+  (print (cat tag "=" (str (ps/ps-hop-ref (o/set-if (i64-vec-make n 707) i v) i)))))
+
+;; Read slot 0 of a forged record through the reader a kind names, with the
+;; raw words in the code itself as the other fixture does.
+(def- refkind ((tag str) (m &i64-vec) (kind i64)) -> nil !io
+  (print (cat tag "=" (str (if (fx= kind 0) (ps/ps-meta-ref m 0) (ps/ps-hop-ref m 0))))))
+
+;; A slot holding 2^60, one past the fixnum range.
+(def- refpast ((tag str) (n i64) (kind i64)) -> nil !io
+  (refkind tag (i64-vec-set (i64-vec-make n 707) 0 1152921504606846976) kind))
+
+;; A slot one below the fixnum range.
+(def- refbelow ((tag str) (n i64) (kind i64)) -> nil !io
+  (refkind tag (i64-vec-set (i64-vec-make n 707) 0 -1152921504606846977) kind))
+
+;; Put 20 onward into the record slots a vector holds.
+(def- distinct ((m !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx= i n) m (distinct (o/set-if m i (fx+ 20 i)) (fx+ i 1) n)))
+
+;; Show each metadata accessor over a forged record, then the record itself.
+(def- metaacc ((tag str) (n i64) (rc i64)) -> nil !io
+  (show-metaacc tag (o/set-if (distinct (i64-vec-make n 707) 0 12) 0 rc)))
+
+;; The same accessors over a status slot holding 2^60.
+(def- metaaccpast ((tag str) (n i64)) -> nil !io
+  (show-metaacc tag (i64-vec-set (distinct (i64-vec-make n 707) 0 12) 0 1152921504606846976)))
+
+;; Print the metadata accessors and the record.
+(def- show-metaacc ((tag str) (m &i64-vec)) -> nil !io
+  (print (cat tag "=" (str (ps/ps-meta-rc m)) ":" (str (ps/ps-meta-err-off m))
+             ":" (str (ps/ps-meta-hop-count m)) ":" (str (ps/ps-meta-param-count m))
+             ":" (str (ps/ps-meta-with-error m)) ":" (str (ps/ps-meta-with-next-hop m))
+             ":" (str (ps/ps-meta-with-next-proto m)) ":" (str (ps/ps-meta-with-recv-status m))
+             ":" (str (ps/ps-meta-with-details m)) ":" (str (ps/ps-meta-canon-len m))
+             ":" (str (ps/ps-meta-first-name-off m)) ":" (str (ps/ps-meta-first-name-len m))
+           (o/slots m))))
+
+;; Show each hop accessor over a forged record, then the record itself.
+(def- hopacc ((tag str) (n i64) (rc i64)) -> nil !io
+  (let (((m !i64-vec) (o/set-if (distinct (i64-vec-make n 707) 0 16) 15 rc)))
+    (print (cat tag "=" (str (ps/ps-hop-rc m)) ":" (str (ps/ps-hop-next m))
+             ":" (str (ps/ps-hop-name-off m)) ":" (str (ps/ps-hop-name-len m))
+             ":" (str (ps/ps-hop-name-str m)) ":" (str (ps/ps-hop-error-id m))
+             ":" (str (ps/ps-hop-error-off m)) ":" (str (ps/ps-hop-error-len m))
+             ":" (str (ps/ps-hop-recv-status m)) ":" (str (ps/ps-hop-next-hop-off m))
+             ":" (str (ps/ps-hop-next-hop-len m)) ":" (str (ps/ps-hop-next-proto-off m))
+             ":" (str (ps/ps-hop-next-proto-len m)) ":" (str (ps/ps-hop-details-off m))
+             ":" (str (ps/ps-hop-details-len m)) ":" (str (ps/ps-hop-param-count m))
+             (o/slots m)))))
+
+;; One diagnostic, counted and in lowercase hex.
+(def- errrow ((tag str) (rc i64)) -> nil !io
+  (print (cat tag "=" (o/text-hex (ps/ps-err-msg rc)))))
+
+;; Policy flags, the parameter bound and fresh records with their lengths.
+(def- consts ((tag str)) -> nil !io
+  (print (cat tag "=" (str (ps/FLAG-NONE)) ":" (str (ps/FLAG-STRICT-KNOWN-ERROR))
+           ":" (str (ps/FLAG-NO-DUPLICATES)) ":" (str (ps/FLAG-NO-UNKNOWN-PARAMS))
+           ":" (str (ps/ps-default-max-params)) ":" (str (ps/ps-meta-len))
+           ":" (str (ps/ps-hop-len)) "|" (o/slots (ps/ps-meta-new))
+           "|" (o/slots (ps/ps-hop-new)))))
+
+
+;; Row group 1 of 7, in transcript order.
+(def- rows-1 () -> nil !io
+  (val "p-one" "proxy1" 0)
+  (val "p-quoted" "\"proxy.example\"" 0)
+  (val "p-star" "*" 0)
+  (val "p-slash" "a/b:c" 0)
+  (val "p-token-punct" "a!#$%&'*+-.^_`|~" 0)
+  (val "p-ows" " \ta \t,\t b\t " 0)
+  (val "p-empty" "" 0)
+  (val "p-ows-only" " \t" 0)
+  (val "p-lead-comma" ",a" 0)
+  (val "p-trail-comma" "a," 0)
+  (val "p-double" "a,,b" 0)
+  (val "p-trail-ows-comma" "a, \t" 0)
+  (val "p-digit-name" "123" 0)
+  (val "p-inner" "(a)" 0)
+  (val "p-at-name" "@a" 0)
+  (val "p-quoted-escapes" "\"a\\\"b\\\\c\"" 0)
+  (val "p-quoted-bad-esc" "\"\\a\"" 0)
+  (val "p-quoted-open" "\"a" 0)
+  (val "p-quoted-tab" "\".\t\"" 0)
+  (val "p-sp-after-semi" "a;   x=1" 0)
+  (val "p-tab-after-semi" "a;\tx=1" 0)
+  (val "p-sp-before-semi" "a ;x=1" 0)
+  (val "p-sp-eq" "a;x =1" 0)
+  (val "p-sp-after-eq" "a;x= 1" 0)
+  (val "p-semi-only" "a;" 0)
+  (val "p-junk" "a b" 0)
+  (val "p-error" "a;error=dns_timeout" 0)
+  (val "p-error-unknown" "a;error=mystery" 0)
+  (val "p-error-string" "a;error=\"dns_timeout\"" 0)
+  (val "p-error-bare" "a;error" 0)
+  (val "p-error-int" "a;error=1" 0)
+  (val "p-error-case" "a;error=DNS_TIMEOUT" 0)
+  (val "p-next-hop-token" "a;next-hop=b" 0)
+  (val "p-next-hop-string" "a;next-hop=\"b c\"" 0)
+  (val "p-next-hop-int" "a;next-hop=1" 0)
+  (val "p-next-hop-bare" "a;next-hop" 0)
+  (val "p-next-proto-token" "a;next-protocol=h2" 0)
+  (val "p-next-proto-bin" "a;next-protocol=:aDI=:" 0)
+  (val "p-next-proto-string" "a;next-protocol=\"h2\"" 0)
+  (val "p-next-proto-bare" "a;next-protocol" 0)
+  (val "p-recv-100" "a;received-status=100" 0)
+  (val "p-recv-599" "a;received-status=599" 0)
+  (val "p-recv-99" "a;received-status=99" 0)
+  (val "p-recv-600" "a;received-status=600" 0)
+  (val "p-recv-neg" "a;received-status=-200" 0)
+  (val "p-recv-dec" "a;received-status=200.0" 0)
+  (val "p-recv-leading" "a;received-status=0200" 0)
+  (val "p-recv-bare" "a;received-status" 0))
+
+;; Row group 2 of 7, in transcript order.
+(def- rows-2 () -> nil !io
+  (val "p-recv-15d" "a;received-status=999999999999999" 0)
+  (val "p-details" "a;details=\"why\"" 0)
+  (val "p-details-token" "a;details=why" 0)
+  (val "p-details-bare" "a;details" 0)
+  (val "p-all-known" "a;error=dns_error;next-hop=b;next-protocol=h2;received-status=502;details=\"d\"" 0)
+  (val "p-near-keys" "a;errors=1;next=1;detail=1;received=1" 0)
+  (val "p-ext-bare" "a;x" 0)
+  (val "p-key-star" "a;*=1" 0)
+  (val "p-key-mix" "a;a-b_c.d*e=1" 0)
+  (val "p-key-upper" "a;X=1" 0)
+  (val "p-key-upper-rest" "a;xY=1" 0)
+  (val "p-key-digit" "a;9x=1" 0)
+  (val "p-key-under" "a;_x=1" 0)
+  (val "p-key-dot" "a;.x=1" 0)
+  (val "p-dup-ext" "a;x=1;x=2" 0)
+  (val "p-dup-other-hop" "a;x=1,b;x=2" 0)
+  (val "p-dup-known-twice" "a;error=dns_error;error=dns_timeout" 0)
+  (val "p-dup-known-thrice" "a;error=dns_error;error=dns_error;error=dns_timeout" 0)
+  (val "p-dup-recv-twice" "a;received-status=200;received-status=502" 0)
+  (val "p-dup-invalid-earlier" "a;received-status=9999;received-status=200" 0)
+  (val "p-comma-string" "a;details=\"x,y\",b" 0)
+  (val "p-strict-unknown" "a;error=mystery" 1)
+  (val "p-strict-known" "a;error=dns_error" 1)
+  (val "p-strict-case" "a;error=DNS_ERROR" 1)
+  (val "p-dup-flag2" "a;x=1;x=2" 2)
+  (val "p-dup-before-bad" "a;x=1;x=@" 2)
+  (val "p-dup-before-unknown" "a;x=1;x=2" 6)
+  (val "p-unknown-flag4" "a;x=1" 4)
+  (val "p-unknown-bare-flag4" "a;x" 4)
+  (val "p-known-flag4" "a;error=dns_error" 4)
+  (val "p-flags7" "a;error=dns_error;details=\"d\"" 7)
+  (val "p-flags7-unknown" "a;x=1" 7)
+  (val "p-flags3-dup" "a;error=dns_error;error=dns_error" 3)
+  (val "p-unknown-before-bad" "a;x=@" 4)
+  (val "p-strict-second" "a,b;error=nope" 1)
+  (val "p-int" "a;x=-42" 0)
+  (val "p-int-15d" "a;x=999999999999999" 0)
+  (val "p-int-16d" "a;x=9999999999999999" 0)
+  (val "p-dec" "a;x=1.5" 0)
+  (val "p-dec-12-3" "a;x=123456789012.123" 0)
+  (val "p-dec-13" "a;x=1234567890123.1" 0)
+  (val "p-dec-4frac" "a;x=1.1234" 0)
+  (val "p-dec-nofrac" "a;x=1." 0)
+  (val "p-dec-lead" "a;x=.5" 0)
+  (val "p-dec-neg-lead" "a;x=-.5" 0)
+  (val "p-dec-negzero" "a;x=-0.0" 0)
+  (val "p-minus" "a;x=-" 0)
+  (val "p-minus-semi" "a;x=-;y=1" 0))
+
+;; Row group 3 of 7, in transcript order.
+(def- rows-3 () -> nil !io
+  (val "p-str-escapes" "a;x=\"a\\\"\\\\b\"" 0)
+  (val "p-str-bad-esc" "a;x=\"\\a\"" 0)
+  (val "p-str-tab" "a;x=\"\t\"" 0)
+  (val "p-str-open" "a;x=\"a" 0)
+  (val "p-bool-t" "a;x=?1" 0)
+  (val "p-bool-f" "a;x=?0" 0)
+  (val "p-bool-2" "a;x=?2" 0)
+  (val "p-bool-empty" "a;x=?" 0)
+  (val "p-bool-junk" "a;x=?1x" 0)
+  (val "p-b64-empty" "a;x=::" 0)
+  (val "p-b64-unpad2" "a;x=:YQ:" 0)
+  (val "p-b64-pad2" "a;x=:YQ==:" 0)
+  (val "p-b64-unpad3" "a;x=:YWI:" 0)
+  (val "p-b64-pad1" "a;x=:YWI=:" 0)
+  (val "p-b64-full" "a;x=:aGtp:" 0)
+  (val "p-b64-padbits2" "a;x=:YR==:" 0)
+  (val "p-b64-padbits2-unpad" "a;x=:YR:" 0)
+  (val "p-b64-padbits3" "a;x=:YWJ:" 0)
+  (val "p-b64-padbits3-pad" "a;x=:YWJ=:" 0)
+  (val "p-b64-lone" "a;x=:Y:" 0)
+  (val "p-b64-lone5" "a;x=:YQJjY:" 0)
+  (val "p-b64-eq-only" "a;x=:=:" 0)
+  (val "p-b64-eq3" "a;x=:YQ===:" 0)
+  (val "p-b64-short-pad" "a;x=:YQ=:" 0)
+  (val "p-b64-mid-eq" "a;x=:Y=Q:" 0)
+  (val "p-b64-bad" "a;x=:Y*:" 0)
+  (val "p-b64-open" "a;x=:YQ" 0)
+  (val "p-b64-plus-slash" "a;x=:+/8:" 0)
+  (val "p-date-not-rfc8941" "a;x=@5" 0)
+  (val "p-display-not-rfc8941" "a;x=%\"h\"" 0)
+  (val "p-token-star" "a;x=*" 0)
+  (val "p-token-slash" "a;x=a/b:c" 0)
+  (val "p-value-empty" "a;x=" 0)
+  (val "p-value-semi" "a;x=;y=1" 0)
+  (val "p-value-close" "a;x=)" 0)
+  (val "p-value-plus" "a;x=+1" 0)
+  (val "p-junk-after-int" "a;x=1z" 0)
+  (val "p-junk-after-string" "a;x=\"a\"z" 0)
+  (vlim "p-len-exact" "a;x=1" 0 5 8 32)
+  (vlim "p-len-short" "a;x=1" 0 4 8 32)
+  (vlim "p-len-zero" "a" 0 0 8 32)
+  (vlim "p-args-before-len" "@" 8 0 8 32)
+  (val "p-flags8" "a" 8)
+  (val "p-flags-neg" "a" -1)
+  (vlim "p-mp33" "a" 0 1000 8 33)
+  (vlim "p-mp-neg" "a" 0 1000 8 -1)
+  (vlim "p-ml-maxfix" "a" 0 1152921504606846975 8 32)
+  (vlim "p-mh-maxfix" "a" 0 1000 1152921504606846975 32))
+
+;; Row group 4 of 7, in transcript order.
+(def- rows-4 () -> nil !io
+  (vlim "p-mh0" " @" 0 1000 0 32)
+  (vlim "p-mh1" "a,b" 0 1000 1 32)
+  (vlim "p-mh1-bad-second" "a, @" 0 1000 1 32)
+  (vlim "p-mh-exact" "a,b" 0 1000 2 32)
+  (vlim "p-mp0" "a;@" 0 1000 8 0)
+  (vlim "p-mp0-noparams" "a,b" 0 1000 8 0)
+  (vlim "p-mp1" "a;x=1;!" 0 1000 8 1)
+  (vlim "p-mp2-exact" "a;x=1;y=2" 0 1000 8 2)
+  (val "p-params32" "a;a0=0;a1=1;a2=2;a3=3;a4=4;a5=5;a6=6;a7=7;a8=8;a9=9;a10=10;a11=11;a12=12;a13=13;a14=14;a15=15;a16=16;a17=17;a18=18;a19=19;a20=20;a21=21;a22=22;a23=23;a24=24;a25=25;a26=26;a27=27;a28=28;a29=29;a30=30;a31=31" 2)
+  (val "p-params33" "a;a0=0;a1=1;a2=2;a3=3;a4=4;a5=5;a6=6;a7=7;a8=8;a9=9;a10=10;a11=11;a12=12;a13=13;a14=14;a15=15;a16=16;a17=17;a18=18;a19=19;a20=20;a21=21;a22=22;a23=23;a24=24;a25=25;a26=26;a27=27;a28=28;a29=29;a30=30;a31=31;a32=32" 0)
+  (vlim "p-len-ows" " a;x=1 " 0 7 8 32)
+  (vlim "p-empty-mh0" "" 0 1000 0 32)
+  (val "p-byte127-name" (cat "a" (bytes-byte 127)) 0)
+  (val "p-byte255" (bytes-byte 255) 0)
+  (val "p-byte0" (cat "a" (bytes-byte 0)) 0)
+  (val "p-byte127-string" (cat "a;x=\"" (bytes-byte 127) "\"") 0)
+  (val "p-byte31-string" (cat "a;x=\"" (bytes-byte 31) "\"") 0)
+  (val "p-byte10" "a\n,b" 0)
+  (val "p-byte13" (cat "a" (bytes-byte 13)) 0)
+  (val "p-byte127-key" (cat "a;" (bytes-byte 127) "=1") 0)
+  (vspan "p-span-inverted" "a;x=1" 8 3 0 1000 8 32)
+  (vspan "p-span-neg" "a;x=1" -1 8 0 1000 8 32)
+  (vspan "p-span-past" "a;x=1" 3 999 0 1000 8 32)
+  (vspan "p-span-empty-mid" "a;x=1" 5 5 0 1000 8 32)
+  (vspan "p-span-inner" "xa;x=1,b" 4 9 0 1000 8 32)
+  (vspan "p-span-inner-hop" "zq;error=dns_error;b" 4 21 0 1000 8 32)
+  (vallen "p-short-meta" "a;x=1" 0 1000 8 32 11)
+  (vallen "p-exact-meta" "a;x=1" 0 1000 8 32 12)
+  (vallen "p-zero-meta" "a;x=1" 0 1000 8 32 0)
+  (hops "p-hop-rfc" "\"proxy.example\"; error=dns_timeout, edge; received-status=502; details=\"late\"" 0 32)
+  (hops "p-hop-one" "a" 0 32)
+  (hops "p-hop-empty" "" 0 32)
+  (hops "p-hop-ows" " \t" 0 32)
+  (hops "p-hop-trail-comma" "a," 0 32)
+  (hops "p-hop-trail-comma-ows" "a, \t" 0 32)
+  (hops "p-hop-double" "a,,b" 0 32)
+  (hops "p-hop-lead-comma" ",a" 0 32)
+  (hops "p-hop-err-second" "a,@" 0 32)
+  (hops "p-hop-err-second-param" "a,b;error=1" 0 32)
+  (hops "p-hop-last-known" "a;error=dns_error;error=dns_timeout;received-status=200;received-status=502;details=\"x\";details=\"y\"" 0 32)
+  (hops "p-hop-unknown-error" "a;error=mystery" 0 32)
+  (hops "p-hop-quoted-name" "\"a,b\";x=1,c" 0 32)
+  (hops "p-hop-ows-hops" " \ta;x=1\t , \tb;y=2 " 0 32)
+  (hops "p-hop-next-bin" "a;next-protocol=:aDI=:;next-hop=\"b c\"" 0 32)
+  (hops "p-hop-dup-flag2" "a;x=1;x=2" 2 32)
+  (hops "p-hop-strict" "a;error=nope" 1 32)
+  (hops "p-hop-unknown-flag4" "a;x=1" 4 32)
+  (hops "p-hop-bare-ext" "a;x;y;error=dns_error" 0 32))
+
+;; Row group 5 of 7, in transcript order.
+(def- rows-5 () -> nil !io
+  (hops "p-hop-name-spaces" "\"a b\";details=\"d e\"" 0 32)
+  (hops "p-hop-three" "a,b,c;error=proxy_loop_detected" 0 32)
+  (hops "p-hop-recv-only" "a;received-status=599" 0 32)
+  (hops "p-hop-ext-shapes" "a;i=-1;d=1.5;s=\"x\";t=tok;b=:YQ==:;f=?0" 0 32)
+  (hops "p-hop-escapes" "\"a\\\"b\";details=\"c\\\\d\"" 0 32)
+  (hops "p-hop-mp1" "a;x=1;y=2" 0 1)
+  (hops "p-hop-mp0" "a,b" 0 0)
+  (hopone "p-hop-exhausted" "a;x=1" 9 8 0 32 18)
+  (hopone "p-hop-past-exhausted" "a;x=1" 10 8 0 32 18)
+  (hopone "p-hop-exhausted-badflags" "a;x=1" 9 8 8 32 18)
+  (hopone "p-hop-bad-mp" "a;x=1" 3 8 0 33 18)
+  (hopone "p-hop-neg-pos" "a;x=1" -1 8 0 32 18)
+  (hopone "p-hop-end-past" "a;x=1" 3 999 0 32 18)
+  (hopone "p-hop-short" "a;x=1" 3 8 0 32 15)
+  (hopone "p-hop-exact-slots" "a;x=1" 3 8 0 32 16)
+  (errid "p-id-dns-timeout" "dns_timeout")
+  (errid "p-id-dns-error" "dns_error")
+  (errid "p-id-destination-not-found" "destination_not_found")
+  (errid "p-id-destination-unavailable" "destination_unavailable")
+  (errid "p-id-destination-ip-prohibited" "destination_ip_prohibited")
+  (errid "p-id-destination-ip-unroutable" "destination_ip_unroutable")
+  (errid "p-id-connection-refused" "connection_refused")
+  (errid "p-id-connection-terminated" "connection_terminated")
+  (errid "p-id-connection-timeout" "connection_timeout")
+  (errid "p-id-connection-read-timeout" "connection_read_timeout")
+  (errid "p-id-connection-write-timeout" "connection_write_timeout")
+  (errid "p-id-connection-limit-reached" "connection_limit_reached")
+  (errid "p-id-tls-protocol-error" "tls_protocol_error")
+  (errid "p-id-tls-certificate-error" "tls_certificate_error")
+  (errid "p-id-tls-alert-received" "tls_alert_received")
+  (errid "p-id-http-request-error" "http_request_error")
+  (errid "p-id-http-request-denied" "http_request_denied")
+  (errid "p-id-http-response-incomplete" "http_response_incomplete")
+  (errid "p-id-http-response-header-section-size" "http_response_header_section_size")
+  (errid "p-id-http-response-header-size" "http_response_header_size")
+  (errid "p-id-http-response-body-size" "http_response_body_size")
+  (errid "p-id-http-response-trailer-section-size" "http_response_trailer_section_size")
+  (errid "p-id-http-response-trailer-size" "http_response_trailer_size")
+  (errid "p-id-http-response-transfer-coding" "http_response_transfer_coding")
+  (errid "p-id-http-response-content-coding" "http_response_content_coding")
+  (errid "p-id-http-response-timeout" "http_response_timeout")
+  (errid "p-id-http-upgrade-failed" "http_upgrade_failed")
+  (errid "p-id-http-protocol-error" "http_protocol_error")
+  (errid "p-id-proxy-internal-response" "proxy_internal_response")
+  (errid "p-id-proxy-internal-error" "proxy_internal_error")
+  (errid "p-id-proxy-configuration-error" "proxy_configuration_error")
+  (errid "p-id-proxy-loop-detected" "proxy_loop_detected")
+  (errid "p-id-empty" ""))
+
+;; Row group 6 of 7, in transcript order.
+(def- rows-6 () -> nil !io
+  (errid "p-id-unknown" "mystery")
+  (errid "p-id-case" "DNS_ERROR")
+  (errid "p-id-suffix" "dns_errorx")
+  (errid "p-id-prefix" "xdns_error")
+  (errid "p-id-near" "dns_erro")
+  (errid "p-id-star" "*")
+  (errid "p-id-digits" "123")
+  (erridspan "p-idspan-inverted" "dns_error" 8 3)
+  (erridspan "p-idspan-neg" "dns_error" -1 8)
+  (erridspan "p-idspan-past" "dns_error" 3 999)
+  (erridspan "p-idspan-empty-mid" "dns_error" 5 5)
+  (erridspan "p-idspan-inner" "xdns_timeouty" 4 15)
+  (emit "p-emit-plain" "a;x=1" 0 5)
+  (emit "p-emit-ows" " \tproxy;  error=dns_timeout \t,\t edge;   x=1 " 0 33)
+  (emit "p-emit-quoted" "\"A B\";details=\"x;y\"" 0 19)
+  (emit "p-emit-order" "a;z=1;error=dns_error;a=2" 0 25)
+  (emit "p-emit-dup" "a;x=1;x=2" 0 9)
+  (emit "p-emit-unpad-b64" "a;x=:YQ:;y=:YWI:" 0 16)
+  (emit "p-emit-negzero" "a;x=-0.0;y=-0" 0 13)
+  (emit "p-emit-leading" "a;received-status=0200" 0 22)
+  (emit "p-emit-bare-ext" "a;x;y" 0 5)
+  (emit "p-emit-escapes" "\"a\\\"b\";details=\"c\\\\d\"" 0 21)
+  (emit "p-emit-three" "a,b,c" 0 7)
+  (emit "p-emit-no-params" "  a/b:c\t" 0 5)
+  (emit "p-emit-known" "a;error=dns_error;next-hop=b;next-protocol=:aDI=:;received-status=502;details=\"d\"" 7 81)
+  (emit "p-emit-bool" "a;x=?1;y=?0" 0 11)
+  (emit "p-emit-star" "a;*=*" 0 5)
+  (emitx "p-ebad-wrong-size" "a;x=1" 0 1000 8 32 6 12 2 12)
+  (emitx "p-ebad-small-size" "a;x=1" 0 1000 8 32 4 12 2 12)
+  (emitx "p-ebad-zero-size" "a;x=1" 0 1000 8 32 0 12 2 12)
+  (emitx "p-ebad-neg-size" "a;x=1" 0 1000 8 32 -1 12 2 12)
+  (emitx "p-ebad-neg-wp" "a;x=1" 0 1000 8 32 5 12 -1 12)
+  (emitx "p-ebad-inverted" "a;x=1" 0 1000 8 32 5 4 9 12)
+  (emitx "p-ebad-syntax" "a;error=1" 0 1000 8 32 5 12 2 12)
+  (emitx "p-ebad-room-before-syntax" "a;error=1" 0 1000 8 32 99 12 2 12)
+  (emitx "p-ebad-len" "a;x=1" 0 4 8 32 5 12 2 12)
+  (emitx "p-ebad-args" "a;x=1" 8 1000 8 32 5 12 2 12)
+  (emitx "p-ebad-hops" "a,b" 0 1000 1 32 4 12 2 12)
+  (emitx "p-ebad-window-before-len" "a;x=1" 0 4 8 32 -1 12 2 12)
+  (emitx "p-ebad-empty" "" 0 1000 8 32 0 12 2 12)
+  (emitx "p-ebad-dst-short" "a;x=1" 0 1000 8 32 5 7 2 6)
+  (metaref "p-metaref-first" 14 0 41)
+  (metaref "p-metaref-last" 14 11 42)
+  (metaref "p-metaref-past" 14 12 43)
+  (metaref "p-metaref-neg" 14 -1 44)
+  (metaref "p-metaref-short" 11 0 45)
+  (metaref "p-metaref-maxfix" 12 0 1152921504606846975)
+  (refpast "p-metaref-pastfix" 12 0))
+
+;; Row group 7 of 7, in transcript order.
+(def- rows-7 () -> nil !io
+  (refbelow "p-metaref-belowfix" 12 0)
+  (hopref "p-hopref-first" 18 0 41)
+  (hopref "p-hopref-last" 18 15 42)
+  (hopref "p-hopref-past" 18 16 43)
+  (hopref "p-hopref-neg" 18 -1 44)
+  (hopref "p-hopref-short" 15 0 45)
+  (hopref "p-hopref-maxfix" 16 0 1152921504606846975)
+  (refpast "p-hopref-pastfix" 16 1)
+  (refbelow "p-hopref-belowfix" 16 1)
+  (metaacc "p-macc-ok" 14 0)
+  (metaacc "p-macc-err" 14 -14)
+  (metaacc "p-macc-pos" 14 1)
+  (metaacc "p-macc-past" 14 -15)
+  (metaacc "p-macc-short" 11 0)
+  (metaacc "p-macc-exact" 12 -1)
+  (metaaccpast "p-macc-pastfix" 12)
+  (hopacc "p-hacc-hop" 18 0)
+  (hopacc "p-hacc-done" 18 1)
+  (hopacc "p-hacc-err" 18 -14)
+  (hopacc "p-hacc-pos2" 18 2)
+  (hopacc "p-hacc-past" 18 -15)
+  (hopacc "p-hacc-short" 15 0)
+  (hopacc "p-hacc-exact" 16 -1)
+  (errrow "p-err-0" 0)
+  (errrow "p-err-m1" -1)
+  (errrow "p-err-m2" -2)
+  (errrow "p-err-m3" -3)
+  (errrow "p-err-m4" -4)
+  (errrow "p-err-m5" -5)
+  (errrow "p-err-m6" -6)
+  (errrow "p-err-m7" -7)
+  (errrow "p-err-m8" -8)
+  (errrow "p-err-m9" -9)
+  (errrow "p-err-m10" -10)
+  (errrow "p-err-m11" -11)
+  (errrow "p-err-m12" -12)
+  (errrow "p-err-m13" -13)
+  (errrow "p-err-m14" -14)
+  (errrow "p-err-m15" -15)
+  (errrow "p-err-1" 1)
+  (errrow "p-err-999" 999)
+  (consts "p-consts"))
+
+;; Print the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io (progn (rows-1) (rows-2) (rows-3) (rows-4) (rows-5) (rows-6) (rows-7) (print "complete") 0))

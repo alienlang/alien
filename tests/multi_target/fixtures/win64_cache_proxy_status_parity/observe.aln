@@ -1,0 +1,46 @@
+;;; Shared row serialization for the Cache-Status and Proxy-Status fixtures.
+;;; Every span sits between token bytes a one-byte overread would swallow, and
+;;; records and buffers print whole, with counts, so canaries stay visible.
+(module observe
+  (export wire flag slots buffer-hex text-hex set-if)
+
+  (import str :as s)
+
+  ;; Copy the string bytes without interpreting them as Unicode characters.
+  (def- fill ((text str) (i i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx= i (len text)) buf
+      (fill text (fx+ i 1) (u8-vec-set buf i (byte text i)))))
+
+  ;; Place a source at offset 3: a token letter touches its start, and a
+  ;; digit, quote and further hop touch its end, so a scan that reads one
+  ;; byte past either bound changes its answer.
+  (def wire ((src str)) -> !u8-vec
+    (let ((all (cat "abZ" src "9\",z;ttl=9"))) (fill all 0 (u8-vec-make (len all) 0))))
+
+  ;; Give boolean results a fixed byte representation.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Fragments for each slot, reversed once below.
+  (def- frags ((buf &i64-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx= i (i64-vec-len buf)) acc
+      (frags buf (fx+ i 1) (cons (cat ":" (str (i64-vec-ref buf i))) acc))))
+
+  ;; Show the slot count and the entire vector, canaries past the record included.
+  (def slots ((buf &i64-vec)) -> str
+    (cat ":" (str (i64-vec-len buf)) (string-join (reverse (frags buf 0 nil)) "")))
+
+  ;; Collect the bytes of a vector from one index.
+  (def- collect ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (u8-vec-len buf)) (strbuf-to-str out)
+      (collect buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+  ;; Show the byte count and entire buffer in lowercase hex.
+  (def buffer-hex ((buf &u8-vec)) -> str
+    (cat (str (u8-vec-len buf)) ":" (s/bytes-to-hex (collect buf 0 (strbuf-new 64)))))
+
+  ;; Show a string with its byte count, in lowercase hex.
+  (def text-hex ((text str)) -> str (cat (str (len text)) ":" (s/bytes-to-hex text)))
+
+  ;; Set a slot only when the record holds it.
+  (def set-if ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m)))
