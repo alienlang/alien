@@ -2,7 +2,8 @@
 ;;; tests/multi_target/alien_s/als_osx_extern_test.aln
 ;;; `$` in extern-data symbols and multi-signature extern-c aliases for
 ;;; one C symbol. Covers x86-64-linux, aarch64-linux and
-;;; aarch64-apple-darwin at -O1, -O2 and -Os. Extern-data needs
+;;; aarch64-apple-darwin at -O1, -O2 and -Os, and the same symbols on
+;;; wasm32-none. Extern-data needs
 ;;; --allow-extern-c, which the compiler rejects together with
 ;;; --verify-ir, so its matrix uses --allow-extern-c alone. Hosted
 ;;; multi-signature extern-c compiles with --lib --out-obj and proves
@@ -37,6 +38,14 @@
   (let ((hit (string-find hay needle pos)))
     (if (fx< hit 0) acc
       (count-occ hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; True when Wasm object `b` holds `name` as an undefined data symbol: kind 1, flags 16, then the
+;; length-prefixed name. The prefix matters here, because one plain name sits inside another and a
+;; substring check would stay true after the shorter symbol was dropped. Names here are short, so the
+;; length is one ULEB byte.
+(def- wasm-und-data-p ((b str) (name str)) -> bool
+  (and (fx< (len name) 128)
+       (s/contains b (cat (bytes-byte 1) (bytes-byte 16) (bytes-byte (len name)) name))))
 
 ;; Returns true when the executed compile result succeeded.
 (def- ok-p ((r any)) -> bool
@@ -173,11 +182,14 @@
          (ok3 (loop-link-neg alien d))
          (wsrc (cat d "/dollar-wasm.als"))
          (_w2 (write-file wsrc (fs-dollar-src)))
-         (rw (fs-comp alien "wasm32-none" "-O2" (list "--allow-extern-c") wsrc (cat d "/dollar-wasm.o"))))
+         (rw (fs-comp alien "wasm32-none" "-O2" (list "--allow-extern-c") wsrc (cat d "/dollar-wasm.o")))
+         (wobj (if (ok-p rw) (read-file (cat d "/dollar-wasm.o")) "")))
     (and (chk ok1 "extern-data `$` OBJECT_CLASS/METACLASS symbols emit on x86-64-linux, aarch64-linux, aarch64-apple-darwin at -O1, -O2, -Os")
          (chk ok2 "invalid extern-data symbols are rejected (space, empty, leading digit, semicolon, section, dot, local)")
          (chk ok3 "link-name with `.` or `$` is rejected for exported leaves")
-         (chk (not (ok-p rw)) "extern-data with --allow-extern-c is rejected on wasm32-none"))))
+         (chk (and (ok-p rw) (wasm-und-data-p wobj "OBJC_CLASS_$_NSObject")
+                   (wasm-und-data-p wobj "OBJC_METACLASS_$_NSView") (wasm-und-data-p wobj "_OBJC_CLASS_$_NSObject"))
+              "extern-data `$` symbols emit as undefined data on wasm32-none"))))
 
 (def- loop-dollar ((alien str) (tgts (list str)) (opts (list str)) (src str) (d str) (acc i64)) -> bool (!io !fs-ro !exec !try)
   (if (null tgts) (fx= acc 9)
