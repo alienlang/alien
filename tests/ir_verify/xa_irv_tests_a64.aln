@@ -2459,7 +2459,9 @@
 ;; Each case must be REFUSED; reverting its fix lets it PASS (except C1 priority variants that still refuse).
 ;; The raw jump-table rows carry a valid bounded table, so MIR, Tier-2 and GC checks all accept the dispatch
 ;; and only raw policy refuses the `br`: restoring the old raw jump-table exception, or dropping the late
-;; `--allow-extern-c` refusal, lets the matching row through.
+;; `--allow-extern-c` refusal, lets the matching row through. The exact `blr 9` pair pins reachability alone:
+;; the live call reaches the inner frame check with no raw-policy prefix, while the dead call passes every
+;; inner check and only raw policy refuses it, so dropping `live` lets the dead row through.
 (def xav-a64-neg-c4-c1-h2-cases () -> list
   (let ((raw-jtbl '(xa-air-a64-mir-dump "a64-alien-s" nil nil
                      (("xfn_rawjt" 0 32 t
@@ -2480,5 +2482,7 @@
       (list "a64-neg-raw-jtbl" t raw-jtbl "[a64-alien-s A64-MIR] xfn_rawjt@4: raw Alien-S forbids instruction (br 16)")
       (list "a64-neg-allowext-br" 'ec raw-jtbl "[a64-alien-s A64-MIR] xfn_rawjt@4: raw Alien-S forbids instruction (br 16)")
       (list "a64-neg-allowext-blr" 'ec (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_ae_blr" 0 32 t '((lbl "xfn_ae_blr") (blr 3))))) "raw Alien-S forbids instruction")
+      (list "a64-neg-allowext-blr9-live" 'ec (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_ae_blr9_live" 0 32 t '((lbl "xfn_ae_blr9_live") (blr 9) (movz 0 7 0) (ret))))) "[a64-alien-s A64-MIR] xfn_ae_blr9_live@1: extern-c/callback call requires framed 16-byte-aligned sp" 'exact)
+      (list "a64-neg-allowext-blr9-dead" 'ec (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_ae_blr9_dead" 0 32 t '((lbl "xfn_ae_blr9_dead") (movz 0 7 0) (ret) (blr 9))))) "[a64-alien-s A64-MIR] xfn_ae_blr9_dead@3: raw Alien-S forbids instruction (blr 9) (indirect call)" 'exact)
       (list "a64-neg-allowext-gcroot" 'ec (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_ae_gc" 1 32 t '((lbl "xfn_ae_gc") (movz 0 7 0) (ret))))) "raw Alien-S forbids GC roots")
       ))));
