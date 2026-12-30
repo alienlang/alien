@@ -1006,6 +1006,98 @@
        (ok (= (byte resp 0) 255) "toolarge err byte")
        (ok (text/contains resp "ERR_TOO_LARGE") "toolarge text")
        (ok (text/contains resp "SHM response buffer") "toolarge names buffer"))))
+(def- session-limit-cases () -> int
+  ;; The first poison cause wins, and a failed free keeps its handle
+  ;; owned so cleanup, not the refusal, does the freeing.
+  (let* ((f (fixture (map)))
+         (up (run-serve f 1 (up-frame 0 "ABCD")))
+         (h (parse-handle (s/step-value up)))
+         (st1 (s/step-state up))
+         (once (s/poison st1 700))
+         (twice (s/poison once 713))
+         (bad (at (configure-mock (replace-state f st1) 'faults
+                    (map 'tensor-free 713)) 0))
+         (refused (s/call! (make-Mock t) bad 'tensor-free (vec h)))
+         (freed (s/call! (make-Mock t) st1 'tensor-free (vec h))))
+    (+ (ok (= (get once 'cause) 700) "first poison cause sets")
+       (ok (= (get twice 'cause) 700) "later poison keeps first cause")
+       (ok (has (get twice 'owned) h) "later poison keeps owned")
+       (ok (= (s/step-status refused) 713) "failed free exact status")
+       (ok (has (get (s/step-state refused) 'owned) h)
+           "failed free keeps owned")
+       (ok (has (get (cookie refused) 'tensors) h) "failed free keeps tensor")
+       (ok (= (s/step-status freed) 0) "live free status")
+       (ok (not (has (get (s/step-state freed) 'owned) h))
+           "live free drops owned"))))
+(def- exec-limit-cases () -> int
+  ;; A truncated mapping names the SIGBUS, and a text reply that fits
+  ;; the response cap exactly still runs.
+  (let* ((f (fixture (map)))
+         (up (run-serve f 1 (up-frame 0 "ABCD")))
+         (h (parse-handle (s/step-value up)))
+         (st1 (s/step-state up))
+         (head (dl-head h))
+         (good (x/download! (make-Mock t) st1 head head))
+         (cut (at (configure-mock (replace-state f st1) 'mmap-truncated
+                    (put (map) h t)) 0))
+         (bus (x/download! (make-Mock t) cut head head))
+         (resp (s/step-value bus))
+         (exact (x/text-step! (make-Mock t) (put st1 'resp-cap 9) "ECHO abcde"))
+         (tight (x/text-step! (make-Mock t) (put st1 'resp-cap 8) "ECHO abcde")))
+    (+ (ok (= (s/step-status good) 0) "live download status")
+       (ok (equal (sub (s/step-value good) 12 16) "ABCD") "live download bytes")
+       (ok (= (s/step-status bus) -5) "sigbus exact status")
+       (ok (= (byte resp 0) 255) "sigbus err byte")
+       (ok (equal (sub resp 1 (len resp))
+             "ERR_IO binary download mmap I/O error (SIGBUS: backing file truncated)")
+           "sigbus exact text")
+       (ok (has (get (s/step-state bus) 'owned) h) "sigbus keeps owned")
+       (ok (= (get (s/step-state bus) 'cause) 0) "sigbus never poisons")
+       (ok (= (s/step-status exact) 0) "text exact cap status")
+       (ok (equal (s/step-value exact) "OK abcde\n") "text exact cap bytes")
+       (ok (= (s/step-status tight) (s/malformed)) "text over cap malformed")
+       (ok (equal (s/step-value tight) "ERR 0 0 ") "text over cap clipped")
+       (ok (has (get (s/step-state tight) 'owned) h) "text over cap keeps owned"))))
+(def- serve-limit-cases () -> int
+  ;; The top 31-bit sequence still publishes, a sequence past it
+  ;; leaves nonzero bookkeeping untouched, and only an exact
+  ;; SHUTDOWN token closes. The pure suite already covers 2147483647
+  ;; at a codec guard (fd top valid), so what is new here is the
+  ;; full serve path around that value: the reply echo and last-seq
+  ;; at the top, plus the owned set and the missing driver call when
+  ;; a sequence past it is refused. A tab ends the verb token just
+  ;; like a space, as the C header parser does, so a tab after
+  ;; SHUTDOWN closes while SHUTDOWNX stays open.
+  (let* ((f (fixture (map)))
+         (up (run-serve f 5 (up-frame 0 "ABCD")))
+         (h (parse-handle (s/step-value up)))
+         (st1 (s/step-state up))
+         (f1 (replace-state f st1))
+         (top (run-serve f1 2147483647 "PING"))
+         (over (run-serve f1 2147483648 "PING"))
+         (neg (run-serve f1 -1 "PING"))
+         (long (run-serve f1 6 "V1 7 SHUTDOWNX"))
+         (tab (run-serve f1 7 "V1 7 SHUTDOWN\t"))
+         (done (run-serve f1 8 "V1 7 SHUTDOWN now")))
+    (+ (ok (= (s/step-status top) 0) "seq top status")
+       (ok (= (get (s/step-state top) 'last-seq) 2147483647) "seq top publishes")
+       (ok (= (get (s/step-state top) 'resp-seq) 2147483647) "seq top echo")
+       (ok (equal (s/step-value top) "OK PONG\n") "seq top bytes")
+       (ok (= (s/step-status over) (s/invalid)) "seq over invalid")
+       (ok (null (s/step-value over)) "seq over no reply")
+       (ok (= (get (s/step-state over) 'last-seq) 5) "seq over keeps last seq")
+       (ok (has (get (s/step-state over) 'owned) h) "seq over keeps owned")
+       (ok (= (total-calls (cookie over)) (total-calls (get st1 'cookie)))
+           "seq over no driver call")
+       (ok (= (s/step-status neg) (s/invalid)) "seq negative invalid")
+       (ok (equal (s/step-value long) "ERR 0 0 ERR_UNKNOWN_VERB unknown\n")
+           "shutdownx unknown verb")
+       (ok (not (get (s/step-state long) 'closed)) "shutdownx stays open")
+       (ok (equal (s/step-value tab) "OK 7 BYE\n") "shutdown tab exact")
+       (ok (get (s/step-state tab) 'closed) "shutdown tab closes")
+       (ok (has (get (s/step-state long) 'owned) h) "shutdownx keeps owned")
+       (ok (equal (s/step-value done) "OK 7 BYE\n") "shutdown args exact")
+       (ok (get (s/step-state done) 'closed) "shutdown args closes"))))
 ;; Real ring helpers
 (def- t-cstr ((s str)) -> i64 !ffi
   (let ((p (t-malloc (fx+ (len s) 1))))
@@ -1622,5 +1714,6 @@
            (point1-bulk-parse-cases) (point2-bulk-update-stop-cases)
            (point4-chain-parse-cases) (point5-expected-cases) (point6-invalid-cases)
            (point7-stamped-cases) (request-id-u64-cases) (download-toolarge-cases)
+           (session-limit-cases) (exec-limit-cases) (serve-limit-cases)
            (xfail-wrong-magic-note))))
     (progn (print (cat "[PASS] dist_shm_bin pure: " (str n) " checks")) 0)))

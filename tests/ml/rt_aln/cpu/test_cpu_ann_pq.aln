@@ -1123,6 +1123,36 @@
                 (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO")
     0))
 
+;; Tombstones shrink the live bound on k without shrinking the stored
+;; positions a mask must cover, and a mask past those positions is as
+;; wrong as a short one.
+(def- test-live-limit ((c Ctx)) -> i64 !ffi
+  (let* ((ix (create c "live limit index" (list "flat" "l2" "2")))
+         (x (f32-tensor c (list 1.0 0.0 0.0 2.0 3.0 4.0)))
+         (_a (ok c "live limit add"
+                 (call c "ANN_PQ_ADD" (list ix x "3" (i64-tensor c (list 10 20 30))))))
+         (q (f32-tensor c (list 0.0 0.0))))
+    (check c "delete leaves two live"
+           (equal (ok c "live limit delete" (call c "ANN_PQ_DELETE" (list ix "20"))) "2"))
+    (expect-err c "k past live after delete"
+                (call c "ANN_PQ_SEARCH" (list ix q "1" "3")) "ERR_INVALID_ARG")
+    (check c "k at live searches live rows"
+           (equal (labels c (ok c "live limit search" (call c "ANN_PQ_SEARCH" (list ix q "1" "2"))))
+                  (list 10 30)))
+    (expect-err c "mask past stored positions"
+                (call c "ANN_PQ_SEARCH_FILTERED"
+                      (list ix q "1" "2" (cat "mask=" (u8-tensor c (list 1 1 1 1)))))
+                "ERR_INVALID_ARG")
+    (check c "exact mask covers the tombstone too"
+           (equal (labels c (ok c "live limit mask search"
+                                (call c "ANN_PQ_SEARCH_FILTERED"
+                                      (list ix q "1" "2"
+                                            (cat "mask=" (u8-tensor c (list 1 1 1)))))))
+                  (list 10 30)))
+    (check c "refused searches keep the live count"
+           (equal (ok c "live limit count call" (call c "ANN_PQ_COUNT" (list ix))) "2"))
+    0))
+
 ;; --- Teardown and the suite ---
 
 ;; Frees every tracked index; ones a case already deleted answer stale and that's fine.
@@ -1165,6 +1195,7 @@
     (test-hostile c)
     (test-review c)
     (test-load-shape c)
+    (test-live-limit c)
     (teardown c)
     (let* ((s (ffi-handle-get (ctx-log c)))
            (fails (reverse (cdr s))))
