@@ -1,5 +1,5 @@
 ;;; Launch geometry and argument checks of the CUDA RecSys operations in the unmodified runtime, for tensors of up to several
-;;; terabytes that nobody allocates, and the 64-bit loops of the kernels it embeds. recsys/m9_recsys_r13_test.aln builds and
+;;; terabytes that nobody allocates, and the 64-bit loops of the kernels it embeds. recsys/m9_recsys_launch_legacy_test.aln builds and
 ;;; runs this and pins the number of checks. With the argument --print-ptx it prints the kernels instead.
 
 (import str :as s)

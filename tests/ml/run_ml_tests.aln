@@ -936,6 +936,15 @@
       (run-marker-check repo-dir "m9_cudagraph_r12_test"
         (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/gpu/m9_cudagraph_r12_test.aln" "--run" "xa-cli-main")
         nil "M9_CUDAGRAPH_R12_PASSED")
+      (run-marker-check repo-dir "m9_cudagraph_engine_legacy_test"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/gpu/graph/m9_cudagraph_engine_legacy_test.aln" "--run" "xa-cli-main")
+        nil "M9_CUDAGRAPH_ENGINE_LEGACY_PASSED")
+      (run-marker-check repo-dir "m9_recsys_r13_test"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/recsys/m9_recsys_r13_test.aln" "--run" "main")
+        nil "M9_RECSYS_R13_OK")
+      (run-marker-check repo-dir "m9_recsys_launch_legacy_test"
+        (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/recsys/m9_recsys_launch_legacy_test.aln" "--run" "xa-cli-main")
+        nil "M9_RECSYS_LAUNCH_LEGACY_OK")
       (run-marker-check repo-dir "m9 example (examples/ml/train_dlrm.aln)"
         (list alien "-O1" "--lib-dir" "lib" "--file" "examples/ml/train_dlrm.aln" "--run" "main")
         nil "TRAIN_DLRM_OK")
@@ -1095,7 +1104,7 @@
   (list "tests/ml/" "tests/ml/core/" "tests/ml/cpu/" "tests/ml/ffi/" "tests/ml/gpu/" "tests/ml/llm/" "tests/ml/recsys/"
         "tests/ml/recsys_perf/" "tests/ml/core/regressions/" "tests/ml/cpu/hot_kernels/" "tests/ml/ffi/cuda_leaves/"
         "tests/ml/ffi/gir/" "tests/ml/ffi/host_leaves/" "tests/ml/ffi/inproc/" "tests/ml/ffi/shared_callers/"
-        "tests/ml/ffi/training/" "tests/ml/framework_parity/" "tests/ml/gpu/hopper/" "tests/ml/gpu/plan/"
+        "tests/ml/ffi/training/" "tests/ml/framework_parity/" "tests/ml/gpu/graph/" "tests/ml/gpu/hopper/" "tests/ml/gpu/plan/"
         "tests/ml/llm/multi_gpu/" "tests/ml/llm/multimodal/" "tests/ml/llm/serving/" "tests/ml/models/"
         "tests/ml/recsys/cuda_layers/" "tests/ml/recsys/embedding_tables/" "tests/ml/recsys/regressions/"
         "tests/ml/recsys_perf/dcn_dlrm/" "tests/ml/recsys_perf/embedding_tables/" "tests/ml/recsys_perf/host_io/"
@@ -3047,7 +3056,7 @@
 ;; time (runs 52338741275 & 52356146122): cpu_a..cpu_d hold the first 70 of the 76 workers. cpu_e and cpu_f share the last
 ;; six, which outgrew one part: four and two of them, because a part runs two side by side, and a third one would leave a slot
 ;; idle at the end. With two workers on 4 CPUs both take about 20 min, cpu_f with ML_TEST_TAIL=1 included.
-;; pure_gpu splits the 93 jobs into 32 parts (a..z, aa..af), with the m9 legacy companion in the part that already held m9 alone, breaking the
+;; pure_gpu splits the 94 jobs into 32 parts (a..z, aa..af), breaking the
 ;; former pure_gpu_t (1166s -> 3 parts <= 498s) and pure_gpu_z (>1500s timeout -> 5 parts <= 472s) well below the 1500s
 ;; worker limit. The table is data rather than a cond, so check-part-cuts catches a merge keeping two entries.
 ;; Each split suite keeps both halves in the part the original suite occupied, and the cuts after it shift
@@ -3055,8 +3064,8 @@
 (def- part-cut-table () -> (list (pair str (list i64)))
   (list (cons "cpu" '(0 28 47 61 70 74))
         (cons "pure_gpu"
-              '(0 3 23 27 30 32 40 42 43 46 47 48 50 52 53 54 55 56 58
-                60 62 64 66 67 69 70 72 75 80 82 86 88))))
+              '(0 4 24 28 31 33 41 43 44 47 48 49 51 53 54 55 56 57 59
+                61 63 65 67 68 70 71 73 76 81 83 87 89))))
 
 ;; Sections split into parts named <base>_a.._z, <base>_aa.._zz: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
@@ -3312,7 +3321,8 @@
   (let* ((specs
            (ml-pgpu-specs
              ("CUDA PTX catalog, mock driver parity, faults and collectives (m6_cuda_cert_test)" "gpu" "m6_cuda_cert_test" "M6_ALL_TESTS_PASSED")
-             ("CUDA graph lifetimes, launch geometry and daemon RPC on a fake driver (m9_cudagraph_r12_test)" "gpu" "m9_cudagraph_r12_test" passed)
+             ("CUDA launch geometry and daemon RPC (m9_cudagraph_r12_test)" "gpu" "m9_cudagraph_r12_test" passed)
+             ("CUDA Graph engine on a fake driver, legacy C (m9_cudagraph_engine_legacy_test)" "gpu/graph" "m9_cudagraph_engine_legacy_test" passed)
              ("Distributed capture refusal, checkpoints and autograd regressions (m12_bh3_dist_ckpt_ag_test)" "core/regressions" "m12_bh3_dist_ckpt_ag_test" "M12_BH3_ALL_TESTS_PASSED")
              ("Pure-Alien GPU lint gate (m31_pure_aln_gpu_lint_test)" "gpu" "m31_pure_aln_gpu_lint_test" ok)
              ("Pure-Alien C-ABI GIR compiler suite (ptx_emit_cabi_test)" "ffi/gir" "ptx_emit_cabi_test" "PTX_EMIT_CABI_TEST_ALL_PASSED")

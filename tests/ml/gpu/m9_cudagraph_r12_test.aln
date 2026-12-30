@@ -3,8 +3,6 @@
 (import ml.cuda_graph :as cg)
 (import ml.cuda_ops :as ops)
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
-(import sh :as sh)
 (import str :as s)
 (import ml_gpu_test_helpers :only (expect-ok))
 
@@ -103,34 +101,16 @@
     (expect-ok "stop CPU daemon" (rt/rt-stop sess))
     (check (cat "CPU RPC checks: " (format-sexp r)) (eq 'ok (at r 0)))))
 
-;; Builds and runs a driver of tests/ml/session_drivers and returns one line for each run (run_driver.aln has the arguments).
-(def- run-driver! ((dir str) (args (list str))) -> str (!fs-ro !exec)
-  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") (error "alien-run not found"))))
-         (r (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir"
-                                       "tests/ml/w31_pure_drivers" "tests/ml/session_drivers/run_driver.aln" dir) args) "")))
-    (check (cat (car args) ": " (at r 1) (at r 2)) (fx= 0 (at r 0)))
-    (at r 1)))
-
-;; Runs the engine checks of graph_engine.aln, then the RPC checks on the daemon that is linked from the same runtime object.
-(def- run-host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((bin (sh/path-join dir "alien-ml-rt"))
-         (w2r (rb/emit-ptx-overlays-into "." dir "w2+w4"))
-         (_w2 (check (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
-         (runs (run-driver! dir (append (list "graph_engine" "GRAPH_ENGINE_OK checks=361" cc "" bin) (cdr w2r)))))
-    (if (s/contains runs "memcheck") nil (print "[SKIP] CUDA Graph engine under Valgrind: valgrind not found"))
-    (rpc! bin)))
-
-;; Runs geometry in all environments and host tests when a C compiler is present.
+;; Runs geometry in all environments, then the RPC checks on the daemon that ml.runtime builds. That facade owns
+;; the choice of builder, so this suite names no legacy source and it keeps running when the cutover switches the
+;; facade to the Pure-Alien runtime. The fake-driver engine checks live in the legacy split beside this suite.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (geometry!)
-  (let ((cc (sh/which "cc")))
-    (if (null cc)
-      (print "[SKIP] CUDA Graph fake-driver and daemon RPC: cc not found")
-      (let* ((dir (sh/mktemp-dir "m9-cudagraph-r12"))
-             (_dir (check "temporary directory" (stringp dir)))
-             (r (xa-try (lambda () (run-host! dir cc)))))
-        (sh/rm-rf dir)
-        (check (cat "host checks: " (format-sexp r)) (eq 'ok (at r 0))))))
+  (let ((built (rt/rt-build-daemon "." nil)))
+    (cond
+      ((eq (car built) 'no-cc) (print "[SKIP] CUDA Graph daemon RPC: cc not found"))
+      ((eq (car built) 'ok) (rpc! (str (cdr built))))
+      (t (error (cat "M9 CUDA graph: build daemon: " (str (cdr built)))))))
   (print "M9_CUDAGRAPH_R12_PASSED")
   0)
 

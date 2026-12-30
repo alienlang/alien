@@ -14,10 +14,35 @@
 ;;; The driver is Alien (w52_pure_drivers/quant_driver.aln). The only C besides the runtime is in c_boundary.aln there.
 
 (import sh :as sh)
+(import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (check!))
 (import w52_pure_drivers.c_boundary :as boundary)
 (import w52_pure_drivers.trace_build :as tb)
+
+;; The legacy inputs this suite links: the C runtime that holds the five dispatchers and the leaf source of each
+;; verb table. Naming them here keeps a missing input a clear failure instead of an obscure link error, and it
+;; records that the cutover deletes this suite with them.
+(def- legacy-inputs () -> (list (pair str str))
+  (list (cons "ext/ml/alien_ml_rt.c" "")
+        (cons "ext/ml/kernels/rt_tail_mods/rt_w4c_omni_mamba2_leaves.aln" "rt_w4c_omni_mamba2_leaves.o")
+        (cons "ext/ml/kernels/rt_core_mods/rt_cuda_mxfp4_leaves.aln" "rt_cuda_mxfp4_leaves.o")
+        (cons "ext/ml/kernels/rt_cuda_mods/rt_quant_suite_leaves.aln" "rt_quant_suite_leaves.o")
+        (cons "ext/ml/kernels/rt_wave_mods/rt_w8a8_leaves.aln" "rt_w8a8_leaves.o")
+        (cons "ext/ml/kernels/rt_wave_mods/rt_w4d_vlm_vit_rl_leaves.aln" "rt_w4d_vlm_vit_rl_leaves.o")))
+
+;; True when one flag of flags names the object obj.
+(def- links-object-p ((flags (list str)) (obj str)) -> bool
+  (and (pairp flags) (or (s/ends-with (car flags) (cat "/" obj)) (links-object-p (cdr flags) obj))))
+
+;; Fails unless every legacy input exists and the overlay flags really link each leaf object under test.
+(def- check-legacy-inputs! ((flags (list str)) (inputs (list (pair str str)))) -> bool (!io !fs-ro)
+  (if (null inputs)
+    t
+    (let ((src (car (car inputs))) (obj (cdr (car inputs))))
+      (check! (cat "legacy input exists: " src) (sh/file-p src))
+      (if (equal obj "") t (check! (cat "the overlay flags link " obj) (links-object-p flags obj)))
+      (check-legacy-inputs! flags (cdr inputs)))))
 
 ;; Trace digest and base case. $f8:4 moves the tensor 4 bytes on, @2 is the second tensor of the case. $f, $b, $h, $i, $w and $u
 ;; allocate an f32, bf16, f16, i32, u32 or u8 tensor of n elements. A request before ; sets up the traced one. A digest depends
@@ -208,6 +233,7 @@
   (let* ((pdir (sh/realpath dir))
          (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
          (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (_legacy (check-legacy-inputs! (cdr ov) (legacy-inputs)))
          (su (suite (cdr ov)))
          (built (tb/build-driver! su cc pdir))
          (clang (sh/which "clang"))

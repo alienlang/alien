@@ -7,7 +7,7 @@
 
 (import str :as s)
 (import sh :as sh)
-(import ml.runtime_build :as rtb)
+(import ml.cabi_harness :only (host-target))
 (import ml_llm_pure_helpers :only (count-sub))
 
 ;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
@@ -152,27 +152,47 @@
           t
           (error "MSL CPU emulator did not report M13_MSL_CPU_EMU_PASSED"))))))
 
+;; Emits the generated MSL header with the retained shader emitter and builds the retained Typed Alien-S Metal
+;; helpers that rt_metal_ops.h calls, as the SDK Makefile does. The emulator needs those two inputs and no legacy
+;; leaf object, so this returns (dir . flags) for its C++ compile and link steps.
+(def- emit-msl! () -> (pair str (list str)) (!fs !fs-ro !exec)
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") (error "alien-run not found"))))
+         (al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (raw (sh/mktemp-dir "alien_m13_msl_"))
+         (_d (if (stringp raw) t (error "mktemp-dir failed for the MSL header")))
+         (dir (or (sh/realpath raw) raw))
+         (helpers (sh/path-join dir "metal_as_helpers.o"))
+         (emit (sh/exec-env (list (cons "TMPDIR" dir))
+                            (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                                  "ext/ml/kernels/emit_shaders_cli.aln" "--out-dir" dir "--only" "metal-msl") ""))
+         (built (if (fx= (at emit 0) 0)
+                  (sh/exec-cmd (list al "--alien-s" "--hidden" "--verify-ir" "--target" (host-target)
+                                     "--file" "ext/ml/rt_aln/core/metal_as_helpers.als" "--out-obj" helpers) "")
+                  emit)))
+    (if (fx= (at built 0) 0)
+      (cons dir (list "-DALIEN_ML_HAVE_GENERATED_MSL" "-DALIEN_ML_HAVE_W5A_LEAVES" (cat "-I" dir) helpers))
+      (progn (sh/rm-rf dir)
+             (error (cat "MSL header or Metal helpers failed: " (at built 1) (at built 2)))))))
+
 ;; Entrypoint: static geometry and coverage pins, then the emulator build and run when a C++ compiler is present.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((cxx (find-cxx (list "c++" "g++" "clang++")))
          (timer (let ((t1 (sh/which "timeout"))) (if (null t1) (sh/which "gtimeout") t1)))
-         (ov (rtb/emit-ptx-overlays "." "metal-msl")))
-    (if (not (eq (car ov) 'ok))
-      (error (cat "emit-ptx-overlays metal-msl failed: " (str (cdr ov))))
-      (let* ((msl-dir (car (cdr ov)))
-             (msl-flags (cdr (cdr ov)))
-             (tr (xa-try
-                   (lambda ()
-                     (check-dispatch-geometry!)
-                     (check-kernel-coverage! (sh/path-join msl-dir "rt_metal_msl_gen.h"))
-                     (cond
-                       ((null timer) (print "[SKIP] MSL CPU emulator: timeout not found"))
-                       ((null cxx) (print "[SKIP] MSL CPU emulator: c++ / g++ / clang++ not found"))
-                       (t
-                        (sh/with-temp-dir "m13-msl-emu"
-                          (lambda ((dir str)) (run-emulator! dir (str cxx) (str timer) msl-flags)))
-                        (print "[PASS] MSL CPU emulator: 18 kernels vs FP64 / bit-exact references, IEEE and flush-to-zero")
-                        (print "M13_METAL_MSL_EMU_PASSED")))
-                     0))))
-        (sh/rm-rf msl-dir)
-        (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))
+         (ov (emit-msl!))
+         (msl-dir (car ov))
+         (msl-flags (cdr ov))
+         (tr (xa-try
+               (lambda ()
+                 (check-dispatch-geometry!)
+                 (check-kernel-coverage! (sh/path-join msl-dir "rt_metal_msl_gen.h"))
+                 (cond
+                   ((null timer) (print "[SKIP] MSL CPU emulator: timeout not found"))
+                   ((null cxx) (print "[SKIP] MSL CPU emulator: c++ / g++ / clang++ not found"))
+                   (t
+                    (sh/with-temp-dir "m13-msl-emu"
+                      (lambda ((dir str)) (run-emulator! dir (str cxx) (str timer) msl-flags)))
+                    (print "[PASS] MSL CPU emulator: 18 kernels vs FP64 / bit-exact references, IEEE and flush-to-zero")
+                    (print "M13_METAL_MSL_EMU_PASSED")))
+                 0))))
+    (sh/rm-rf msl-dir)
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))

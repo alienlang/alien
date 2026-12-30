@@ -1,0 +1,102 @@
+#!/usr/bin/env alien-run
+;;; Legacy CUDA RecSys launch checks against the static functions of the C runtime and its leaf objects.
+;;;
+;;; The retained pure edge cases and the live two-rank TCP collectives stay in
+;;; tests/ml/recsys/m9_recsys_r13_test.aln, which reaches the daemon through ml.runtime. This suite holds only the
+;;; fake-driver launch driver and the assembly of the kernels it prints, so the cutover deletes it with the C
+;;; runtime and the leaves it links.
+(import ml.runtime_build :as rb)
+(import ml.triton_autotune :as cuda-tools)
+(import sh :as sh)
+(import str :as s)
+
+;; Raises a labeled failure rather than letting a child silently succeed.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "M9 R13 launch: " label))))
+
+;; The legacy inputs this suite links: the C runtime that holds the RecSys operations and the leaf source that
+;; holds their fast launch helpers. Naming them here keeps a missing input a clear failure instead of an obscure
+;; link error.
+(def- legacy-inputs () -> (list (pair str str))
+  (list (cons "ext/ml/alien_ml_rt.c" "")
+        (cons "ext/ml/kernels/rt_core_mods/rt_cuda_recsys_fast_leaves.aln" "rt_cuda_recsys_fast_leaves.o")))
+
+;; True when one flag of flags names the object obj.
+(def- links-object-p ((flags (list str)) (obj str)) -> bool
+  (and (pairp flags) (or (s/ends-with (car flags) (cat "/" obj)) (links-object-p (cdr flags) obj))))
+
+;; Fails unless every legacy input exists and the overlay flags really link the RecSys leaf object under test.
+(def- check-legacy-inputs! ((flags (list str)) (inputs (list (pair str str)))) -> bool !fs-ro
+  (if (null inputs)
+    t
+    (let ((src (car (car inputs))) (obj (cdr (car inputs))))
+      (check (cat "legacy input exists: " src) (sh/file-p src))
+      (if (equal obj "") t (check (cat "the overlay flags link " obj) (links-object-p flags obj)))
+      (check-legacy-inputs! flags (cdr inputs)))))
+
+;; Check that every ptxas resource record reports zero spills, not just the exit status.
+(def- spill-count ((lines (list str)) (count i64)) -> i64
+  (cond
+    ((null lines) count)
+    ((s/contains (car lines) "spill stores")
+     (if (s/contains (car lines) ", 0 bytes spill stores, 0 bytes spill loads")
+       (spill-count (cdr lines) (fx+ count 1))
+       (error (cat "ptxas reported spills: " (car lines)))))
+    (t (spill-count (cdr lines) count))))
+
+;; Assemble the actual sm_80 PTX (also valid as input to a Hopper cubin build).
+(def- assemble-recsys! ((dir str) (bin str) (ptxas str)) -> bool (!io !fs !exec !try)
+  (let* ((ptx (sh/path-join dir "recsys.ptx"))
+         (cubin (sh/path-join dir "recsys.cubin"))
+         (emit (sh/exec-cmd (list bin "--print-ptx") "")))
+    (check "extract production PTX" (fx= (at emit 0) 0))
+    (check "write production PTX" (sh/write-atomic ptx (at emit 1) 384))
+    (let ((a (sh/exec-cmd (list ptxas "-v" "-arch=sm_80" ptx "-o" cubin) ""))
+          (b (sh/exec-cmd (list ptxas "-v" "-arch=sm_90" ptx "-o" cubin) "")))
+      (check (cat "ptxas sm_80: " (at a 2)) (fx= (at a 0) 0))
+      (check (cat "ptxas sm_90: " (at b 2)) (fx= (at b 0) 0))
+      (check "ptxas: all 22 RecSys kernels, zero spills on both targets"
+        (and (fx= (spill-count (s/split-lines (at a 2)) 0) 22)
+             (fx= (spill-count (s/split-lines (at b 2)) 0) 22))))))
+
+;; Builds and runs a driver of tests/ml/session_drivers and returns one line for each run (run_driver.aln has the arguments).
+(def- run-driver! ((dir str) (args (list str))) -> str (!fs-ro !exec)
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") (error "alien-run not found"))))
+         (r (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir"
+                                       "tests/ml/w31_pure_drivers" "tests/ml/session_drivers/run_driver.aln" dir) args) "")))
+    (check (cat (car args) ": " (at r 1) (at r 2)) (fx= 0 (at r 0)))
+    (at r 1)))
+
+;; Runs the launch checks of recsys_launch.aln and assembles the kernels that it prints.
+(def- host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pdir (sh/realpath dir))
+         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (_legacy (check-legacy-inputs! (cdr ov) (legacy-inputs)))
+         (runs (run-driver! pdir (append (list "recsys_launch" "RECSYS_LAUNCH_OK checks=194" cc "" "") (cdr ov))))
+         (ptxas (cuda-tools/resolve-cuda-tool "ptxas")))
+    (if (s/contains runs "memcheck")
+      (print "[OK] CUDA RecSys launch: 194 fake-driver checks, native and under Memcheck")
+      (print "[SKIP] CUDA launch geometry under Valgrind: valgrind not found"))
+    (if (null ptxas)
+      (print "[SKIP] RecSys PTX assembly: ptxas not found")
+      (progn
+        (assemble-recsys! dir (sh/path-join pdir "recsys_launch.aln.native") ptxas)
+        (print "[OK] 22 RecSys PTX kernels assembled for sm_80 and sm_90 with zero spills")))))
+
+;; Runs the launch checks when a C compiler is present.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (print "[SKIP] CUDA RecSys launch geometry: cc not found")
+      (let* ((dir (sh/mktemp-dir "m9-recsys-launch"))
+             (_ (check "created private test directory" (stringp dir)))
+             (r (xa-try (lambda () (host! dir cc)))))
+        (sh/rm-rf dir)
+        (check (cat "host tests: " (format-sexp r)) (eq 'ok (at r 0))))))
+  (print "M9_RECSYS_LAUNCH_LEGACY_OK")
+  0)
+
+;; Provides the same checks through the standalone Alien script runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (main))

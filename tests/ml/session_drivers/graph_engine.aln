@@ -1,6 +1,6 @@
 ;;; CUDA Graph capture, replay and teardown, and the launch and alias checks of the CUDA operations, in the unmodified runtime
 ;;; against a fake driver. Each callback checks the handles it gets. A wrong one, or a call that the runtime must not make,
-;;; ends the process. gpu/m9_cudagraph_r12_test.aln builds and runs this and pins the number of checks.
+;;; ends the process. gpu/graph/m9_cudagraph_engine_legacy_test.aln builds and runs this and pins the number of checks.
 
 (import w18_pure_drivers.driver_kit :as k)
 (import cuda_leaves.w50_pure_drivers.c_struct :as c)

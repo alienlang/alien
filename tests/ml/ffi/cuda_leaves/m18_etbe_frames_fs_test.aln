@@ -23,6 +23,23 @@
 (import pure_drivers.c_object :as co)
 (import pure_drivers.driver_build :as db)
 
+;; The legacy inputs this suite links: the C runtime that holds the dispatcher and the leaf source that holds its
+;; verb table. Naming them here keeps a missing input a clear failure instead of an obscure link error, and it
+;; records that the cutover deletes this suite with them.
+(def- legacy-inputs () -> (list str)
+  (list "ext/ml/alien_ml_rt.c" "ext/ml/kernels/rt_wave_mods/rt_w7_etbe_leaves.aln"))
+
+;; True when one flag of flags names the object obj.
+(def- links-object-p ((flags (list str)) (obj str)) -> bool
+  (and (pairp flags) (or (s/ends-with (car flags) (cat "/" obj)) (links-object-p (cdr flags) obj))))
+
+;; Fails unless every legacy input exists and the overlay flags really link the ETBE leaf object under test.
+(def- check-legacy-inputs! ((flags (list str)) (inputs (list str))) -> bool (!io !fs-ro)
+  (if (null inputs)
+    (check! "the overlay flags link rt_w7_etbe_leaves.o" (links-object-p flags "rt_w7_etbe_leaves.o"))
+    (progn (check! (cat "legacy input exists: " (car inputs)) (sh/file-p (car inputs)))
+           (check-legacy-inputs! flags (cdr inputs)))))
+
 ;; Calls of the runtime that the driver takes over.
 (def- renames () -> (list str)
   (list "-Dclock_gettime(c,t)=h_clock(c,t)" "-Dmalloc(n)=h_malloc(n)" "-Dcalloc(k,n)=h_calloc(k,n)" "-Drealloc(p,n)=h_realloc(p,n)"
@@ -224,6 +241,7 @@
          (cs (cases))
          (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
          (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (_legacy (check-legacy-inputs! (cdr ov) (legacy-inputs)))
          (reqs (sh/path-join pdir "etbe-cases.txt"))
          (_w (write-file reqs (case-lines cs nil)))
          (bin (build! cc pdir "etbe-frames" (co/static-flags cc "-O2") (cdr ov)))

@@ -14,6 +14,12 @@
       (progn (print (cat "  [PASS] " label)) t)
       (error (cat "FAIL [" label "]: " detail))))
 
+  ;; The object under audit comes from this legacy leaf source alone, so naming it here keeps a missing input a
+  ;; clear failure instead of an obscure audit error, and it records that the cutover deletes this helper with it.
+  (def- check-leaf-source! () -> bool (!io !fs-ro)
+    (expect-true "the W1C leaf source exists" (sh/file-p "ext/ml/kernels/rt_ops_plan_leaves.aln")
+                 "ext/ml/kernels/rt_ops_plan_leaves.aln is missing"))
+
   ;; The original eight C differentials plus four direct Pure Alien C-ABI tests.
   (def- leaf-exports () -> (list str)
     (list "mlops_copy_strided_plan" "mlops_csr_validate" "mlops_kv_slot_hash" "mlops_kv_validate_copies"
@@ -35,7 +41,8 @@
           (t nil)))))
 
   ;; A private text export changed to an ABS symbol must invalidate the same name census.
-  (def verify-elf-text! ((obj str)) -> bool (!io !exec)
+  (def verify-elf-text! ((obj str)) -> bool (!io !fs-ro !exec)
+    (check-leaf-source!)
     (let* ((nm (sh/exec-cmd (list "nm" "-g" "--defined-only" obj) ""))
            (lines (s/split-lines (s/trim (at nm 1))))
            (names (elf-text-names lines nil)))
@@ -236,6 +243,7 @@
 
   ;; Audit the clean object and all in-process mutations before any host-dependent live Make checks.
   (def verify-macho-leaf! ((dir str) (tgt str) (b str)) -> bool (!io !fs !fs-ro !exec)
+    (check-leaf-source!)
     (let* ((mf (parse-leaf b))
            (stats (macho-audit mf)))
       (expect-true (cat "rt_ops_plan_leaves " tgt ": 0 undefined, all 12 mlops_ globals N_PEXT (hidden) N_SECT in __TEXT,__text")

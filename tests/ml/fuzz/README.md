@@ -82,3 +82,21 @@ the session dir and `%T` the sandbox. `W3IPC_DEBUG=1` prints every line and repl
 a poisoned session into a crash.
 
 Use at most 12 libFuzzer workers in total on a shared host, and cap memory (`systemd-run --user --scope -p MemoryMax=...`).
+
+## Cutover status
+
+Only `w3_json_fuzz` builds without the legacy runtime, because its target is the Pure-Alien strict parser in
+`w3_json_strict.aln`. The other harnesses call static functions of the C daemon through `w3_ipc_line_fuzz.c`, and
+the mock driver and mock cuBLAS builds need legacy C and leaf objects as well. That is why the build above still
+names those inputs: pointing it at the Pure-Alien runtime today would document a build that cannot link, since the
+harnesses import C symbols such as `w3i_handle_line` and `w3pg_resolve` that the Pure-Alien bridge does not export.
+
+Pure-Alien counterparts for much of this coverage already run in the runtime suites:
+
+- `tests/ml/rt_aln/io/p3_io_fuzz_adapter_repl_test.aln` covers strict JSON, integer and float tokens, malformed
+  SafeTensors images and one clean reply line per request, with no C compilation.
+- `tests/ml/rt_aln/core/p1_path_guard_test.aln` covers path confinement for the Pure-Alien runtime.
+
+The final cutover should delete the C harnesses, their mock builds and the matching sections of this file together,
+once it has confirmed that the runtime suites cover the verb dispatch and option parsers that the IO suite lists as
+gaps. Until then, keep this file accurate for the harnesses that still build.

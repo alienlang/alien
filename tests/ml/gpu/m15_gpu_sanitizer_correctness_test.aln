@@ -17,7 +17,6 @@
 (import ml.ops :as ops)
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
-(import ml.runtime_build :as rb)
 (import ml_gpu_test_helpers :only (ok!))
 (import ml_gpu_pure_helpers :only (f64-abs))
 
@@ -194,7 +193,7 @@
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
-  (let ((build-res (rb/build-daemon "." nil)))
+  (let ((build-res (rt/rt-build-daemon "." nil)))
     (if (and (pairp build-res) (eq (car build-res) 'no-cc))
       (progn (print "[SKIP] no C11 compiler") 0)
       (let* ((rt-bin (if (and (pairp build-res) (eq (car build-res) 'ok))

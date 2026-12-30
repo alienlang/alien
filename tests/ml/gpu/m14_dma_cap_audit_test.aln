@@ -15,7 +15,6 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
 (import ml_gpu_test_helpers :only (cli-get))
 (import ml_gpu_pure_helpers :only (check! cli-has))
 
@@ -178,14 +177,28 @@
                  (s/contains out "alien_dma_copy_v4")))
     t))
 
+;; Emits one Pure-Alien PTX overlay into a private temp dir with the retained emitter and returns that dir. This
+;; suite reads only the emitted header, so it never builds the legacy leaf objects that the daemon build also makes.
+(def- emit-overlay! ((only str)) -> str (!fs !fs-ro !exec)
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))
+         (raw (sh/mktemp-dir "alien_ml_dma_ptx_")))
+    (check! "alien-run not found for emit_ml_ptx.aln" (stringp ar))
+    (check! "mktemp-dir failed for the PTX overlay" (stringp raw))
+    (let* ((dir (or (sh/realpath raw) raw))
+           (res (sh/exec-env (list (cons "TMPDIR" dir))
+                             (list (str ar) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                                   "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" only) "")))
+      (if (fx= (at res 0) 0)
+        dir
+        (progn (sh/rm-rf dir)
+               (error (cat "emit " only " PTX overlay failed: " (at res 1) (at res 2))))))))
+
 ;; Emits RT_DMA_CAP_PTX via Pure-Alien overlay generator and compiles for sm_80 and sm_90.
 (def- test-ptxas! () -> bool (!io !fs !fs-ro !exec !try)
   (let ((ptxas (find-ptxas!)))
     (if (fx= (len ptxas) 0)
       (progn (print "[SKIP] m14_dma_cap_audit ptxas: ptxas not found") t)
-      (let ((ov (rb/emit-ptx-overlays "." "dist-shm-dma")))
-        (check! (cat "emit dist-shm-dma PTX overlay: " (str (cdr ov))) (eq (car ov) 'ok))
-        (let* ((odir (car (cdr ov)))
+      (let* ((odir (emit-overlay! "dist-shm-dma"))
                (r (xa-try
                     (lambda () -> bool
                       (let* ((src (read-file (sh/path-join odir "rt_dist_shm_dma_ptx.h")))
@@ -195,9 +208,7 @@
                         (write-file tmp ptx)
                         (check-ptxas-arch! ptxas tmp "sm_80")
                         (check-ptxas-arch! ptxas tmp "sm_90")
-                        (let ((ov2 (rb/emit-ptx-overlays "." "nccl-p2p")))
-                          (check! (cat "emit nccl-p2p PTX overlay: " (str (cdr ov2))) (eq (car ov2) 'ok))
-                          (let* ((od2 (car (cdr ov2)))
+                        (let* ((od2 (emit-overlay! "nccl-p2p"))
                                  (s2 (read-file (sh/path-join od2 "rt_nccl_p2p_ptx.h")))
                                  (p2 (extract-ptx-named (s/split-lines s2) "RT_CUDA_P2P_AR_RMSNORM_PTX[] =" nil nil))
                                  (t2 (sh/path-join od2 "p2p_rn.ptx")))
@@ -211,13 +222,13 @@
                               (check! (cat "ptxas sm_90 p2p_rmsnorm rc=0: " o90) (fx= (at c90 0) 0))
                               (check! "ptxas sm_80 p2p_rmsnorm 0 spills" (fx= (check-ptxas-lines-zero! "sm_80" (s/split-lines o80) 0) 1))
                               (check! "ptxas sm_90 p2p_rmsnorm 0 spills" (fx= (check-ptxas-lines-zero! "sm_90" (s/split-lines o90) 0) 1)))
-                            (sh/rm-rf od2)))
+                            (sh/rm-rf od2))
                         (print-err "[PASS] T1 ptxas sm_80 + sm_90 compiled all 12 RT_DMA_CAP_PTX + P2P AR+RMSNorm kernels (0 spills, 0 stack)")
                         t))))
                (_rm (sh/rm-rf odir)))
           (if (and (vecp r) (eq (at r 0) 'ok))
             (at r 1)
-            (error (str (at r 1)))))))))
+            (error (str (at r 1))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 2: CRITICAL-1 Back-to-back Mixed Sizes & Mixed Ops (AR/AG/RS, ZC + DMA)

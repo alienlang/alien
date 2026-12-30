@@ -1,4 +1,4 @@
-;;; M9 R13: fail-closed live 2-rank TCP and allocation-free CUDA RecSys launch regressions.
+;;; M9 R13: fail-closed live 2-rank TCP collectives and pure sampling, pager and RecSys edge regressions.
 (import ml.dist :as dist)
 (import ml.exec_rt :as exec)
 (import ml.kv_pager :as kv)
@@ -6,11 +6,9 @@
 (import ml.quant :as quant)
 (import ml.recsys :as rec)
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
 (import ml.sampling :as sample)
 (import ml.spec_decode :as spec)
 (import ml.tensor :as ten)
-(import ml.triton_autotune :as cuda-tools)
 (import sh :as sh)
 (import str :as s)
 
@@ -82,6 +80,16 @@
     ((and (equal (car args) "--gc-size") (not (null (cdr args)))) (list (car args) (cadr args)))
     (t (gc-args (cdr args)))))
 
+;; The arguments after the first -- of argv, or nil when there is none.
+(def- after-dashdash ((argv (list str))) -> (list str)
+  (cond ((null argv) nil) ((equal (car argv) "--") (cdr argv)) (t (after-dashdash (cdr argv)))))
+
+;; This suite's arguments in every build mode. A --link-exe binary leaves cli-args empty even when the caller
+;; passes arguments after --, while --out-elf and alien-run fill it, so a rank that trusted cli-args alone would
+;; think it was the supervisor and spawn two more ranks without limit.
+(def- suite-args () -> (list str) !io
+  (let ((args (cli-args))) (if (null args) (after-dashdash (sys-argv)) args)))
+
 ;; Starts both ranks before waiting; exit status alone cannot prove the worker dispatch ran.
 (def- live! ((dir str) (bin str)) -> bool (!io !fs-ro !exec)
   (let* ((argv (sys-argv))
@@ -137,76 +145,28 @@
     (check "reject oversized pending write"
       (eq 'err (car (kv/pager-prepare-writes st1 (list (cons 0 1152921504606846975))))))))
 
-;; Check that every ptxas resource record reports zero spills, not just the exit status.
-(def- spill-count ((lines (list str)) (count i64)) -> i64
-  (cond
-    ((null lines) count)
-    ((s/contains (car lines) "spill stores")
-     (if (s/contains (car lines) ", 0 bytes spill stores, 0 bytes spill loads")
-       (spill-count (cdr lines) (fx+ count 1))
-       (error (cat "ptxas reported spills: " (car lines)))))
-    (t (spill-count (cdr lines) count))))
-
-;; Assemble the actual sm_80 PTX (also valid as input to a Hopper cubin build).
-(def- assemble-recsys! ((dir str) (bin str) (ptxas str)) -> bool (!io !fs !exec !try)
-  (let* ((ptx (sh/path-join dir "recsys.ptx"))
-         (cubin (sh/path-join dir "recsys.cubin"))
-         (emit (sh/exec-cmd (list bin "--print-ptx") "")))
-    (check "extract production PTX" (fx= (at emit 0) 0))
-    (check "write production PTX" (sh/write-atomic ptx (at emit 1) 384))
-    (let ((a (sh/exec-cmd (list ptxas "-v" "-arch=sm_80" ptx "-o" cubin) ""))
-          (b (sh/exec-cmd (list ptxas "-v" "-arch=sm_90" ptx "-o" cubin) "")))
-      (check (cat "ptxas sm_80: " (at a 2)) (fx= (at a 0) 0))
-      (check (cat "ptxas sm_90: " (at b 2)) (fx= (at b 0) 0))
-      (check "ptxas: all 22 RecSys kernels, zero spills on both targets"
-        (and (fx= (spill-count (s/split-lines (at a 2)) 0) 22)
-             (fx= (spill-count (s/split-lines (at b 2)) 0) 22))))))
-
-;; Builds and runs a driver of tests/ml/session_drivers and returns one line for each run (run_driver.aln has the arguments).
-(def- run-driver! ((dir str) (args (list str))) -> str (!fs-ro !exec)
-  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") (error "alien-run not found"))))
-         (r (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir"
-                                       "tests/ml/w31_pure_drivers" "tests/ml/session_drivers/run_driver.aln" dir) args) "")))
-    (check (cat (car args) ": " (at r 1) (at r 2)) (fx= 0 (at r 0)))
-    (at r 1)))
-
-;; Runs the launch checks of recsys_launch.aln, assembles the kernels that it prints, and runs both ranks on the daemon that is
-;; linked from the same runtime object.
-(def- host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((pdir (sh/realpath dir))
-         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
-         (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
-         (bin (sh/path-join pdir "alien-ml-rt"))
-         (runs (run-driver! pdir (append (list "recsys_launch" "RECSYS_LAUNCH_OK checks=194" cc "" bin) (cdr ov))))
-         (ptxas (cuda-tools/resolve-cuda-tool "ptxas")))
-    (if (s/contains runs "memcheck") nil (print "[SKIP] CUDA launch geometry under Valgrind: valgrind not found"))
-    (if (null ptxas)
-      (print "[SKIP] RecSys PTX assembly: ptxas not found")
-      (progn
-        (assemble-recsys! dir (sh/path-join pdir "recsys_launch.aln.native") ptxas)
-        (print "[OK] 22 RecSys PTX kernels assembled for sm_80 and sm_90 with zero spills")))
-    (live! dir bin)))
-
 ;; Dispatches --call main for both the supervisor and the explicitly selected rank worker.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let ((args (cli-args)))
+  (let ((args (suite-args)))
     (cond
       ((and (fx= (len args) 6) (equal (car args) "--rank"))
        (rank-main! (at args 1) (s/parse-int-strict (at args 2)) (s/parse-int-strict (at args 3)) (at args 4) (at args 5)))
       ((or (null args) (and (fx= (len args) 2) (equal (car args) "--daemon")))
        (edge-cases!)
-       (let ((cc (sh/which "cc")))
-         (if (and (null args) (null cc))
-           (print "[SKIP] CUDA launch geometry and live 2-rank TCP: cc not found")
-           (let* ((dir (sh/mktemp-dir "m9-recsys-r13"))
-                  (_ (check "created private test directory" (stringp dir)))
-                  (r (xa-try (lambda ()
-                               (if (null args)
-                                 (if (null cc) (error "missing C compiler") (host! dir cc))
-                                 (live! dir (cadr args)))))))
-             (sh/rm-rf dir)
-             (check (cat "host tests: " (format-sexp r)) (eq 'ok (at r 0)))
-             (print "[OK] Both rank receipts match AllToAll, AllToAllv, and sharded EmbeddingBag"))))
+       ;; The daemon comes from the caller or from the ml.runtime facade, which owns the choice of builder. This
+       ;; suite names no legacy source, so it keeps running when the cutover switches the facade to the Pure-Alien
+       ;; runtime. The fake-driver launch checks live in the legacy split beside this suite.
+       (let ((built (if (null args) (rt/rt-build-daemon "." nil) (cons 'ok (cadr args)))))
+         (cond
+           ((eq (car built) 'no-cc) (print "[SKIP] live 2-rank TCP: cc not found"))
+           ((not (eq (car built) 'ok)) (error (cat "M9 R13: build daemon: " (str (cdr built)))))
+           (t
+            (let* ((dir (sh/mktemp-dir "m9-recsys-r13"))
+                   (_ (check "created private test directory" (stringp dir)))
+                   (r (xa-try (lambda () (live! dir (str (cdr built)))))))
+              (sh/rm-rf dir)
+              (check (cat "host tests: " (format-sexp r)) (eq 'ok (at r 0)))
+              (print "[OK] Both rank receipts match AllToAll, AllToAllv, and sharded EmbeddingBag")))))
        (print "M9_RECSYS_R13_OK")
        0)
       (t (error "M9 R13: invalid arguments")))))

@@ -1,0 +1,68 @@
+#!/usr/bin/env alien-run
+;;; Legacy CUDA Graph engine checks against the static functions of the C runtime and its leaf objects.
+;;;
+;;; The retained launch geometry and daemon RPC regressions stay in tests/ml/gpu/m9_cudagraph_r12_test.aln, which
+;;; reaches the daemon through ml.runtime. This suite holds only the fake-driver engine driver, so the cutover
+;;; deletes it with the C runtime and the leaves it links.
+(import ml.runtime_build :as rb)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails with the name of the invariant that did not hold.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "M9 CUDA graph engine: " label))))
+
+;; The legacy inputs this suite links: the C runtime that holds the graph engine and the leaf source that holds its
+;; state helpers. Naming them here keeps a missing input a clear failure instead of an obscure link error.
+(def- legacy-inputs () -> (list (pair str str))
+  (list (cons "ext/ml/alien_ml_rt.c" "")
+        (cons "ext/ml/kernels/rt_core_mods/rt_cuda_graph_leaves.aln" "rt_cuda_graph_leaves.o")))
+
+;; True when one flag of flags names the object obj.
+(def- links-object-p ((flags (list str)) (obj str)) -> bool
+  (and (pairp flags) (or (s/ends-with (car flags) (cat "/" obj)) (links-object-p (cdr flags) obj))))
+
+;; Fails unless every legacy input exists and the leaf flags really link the graph leaf object under test.
+(def- check-legacy-inputs! ((flags (list str)) (inputs (list (pair str str)))) -> bool (!io !fs-ro)
+  (if (null inputs)
+    t
+    (let ((src (car (car inputs))) (obj (cdr (car inputs))))
+      (check (cat "legacy input exists: " src) (sh/file-p src))
+      (if (equal obj "") t (check (cat "the leaf flags link " obj) (links-object-p flags obj)))
+      (check-legacy-inputs! flags (cdr inputs)))))
+
+;; Builds and runs a driver of tests/ml/session_drivers and returns one line for each run (run_driver.aln has the arguments).
+(def- run-driver! ((dir str) (args (list str))) -> str (!fs-ro !exec)
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") (error "alien-run not found"))))
+         (r (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir"
+                                       "tests/ml/w31_pure_drivers" "tests/ml/session_drivers/run_driver.aln" dir) args) "")))
+    (check (cat (car args) ": " (at r 1) (at r 2)) (fx= 0 (at r 0)))
+    (at r 1)))
+
+;; Runs the engine checks of graph_engine.aln on a fake driver, natively and under Memcheck when Valgrind is present.
+(def- run-host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((w2r (rb/emit-ptx-overlays-into "." dir "w2+w4"))
+         (_w2 (check (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
+         (_legacy (check-legacy-inputs! (cdr w2r) (legacy-inputs)))
+         (runs (run-driver! dir (append (list "graph_engine" "GRAPH_ENGINE_OK checks=361" cc "" "") (cdr w2r)))))
+    (if (s/contains runs "memcheck")
+      (print "[OK] CUDA Graph engine: 361 fake-driver checks, native and under Memcheck")
+      (print "[SKIP] CUDA Graph engine under Valgrind: valgrind not found"))
+    t))
+
+;; Runs the engine checks when a C compiler is present.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (print "[SKIP] CUDA Graph fake-driver engine: cc not found")
+      (let* ((dir (sh/mktemp-dir "m9-cudagraph-engine"))
+             (_dir (check "temporary directory" (stringp dir)))
+             (r (xa-try (lambda () (run-host! dir cc)))))
+        (sh/rm-rf dir)
+        (check (cat "host checks: " (format-sexp r)) (eq 'ok (at r 0))))))
+  (print "M9_CUDAGRAPH_ENGINE_LEGACY_PASSED")
+  0)
+
+;; Provides the same checks through the standalone Alien script runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (main))
