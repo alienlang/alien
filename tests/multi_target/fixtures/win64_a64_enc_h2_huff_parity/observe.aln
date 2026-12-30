@@ -1,0 +1,20 @@
+;;; Shared printers for the a64_enc and net_h2_huff parity fixtures.
+(module observe
+  (export row flag hex)
+
+  ;; Print one row as tag=value on its own line.
+  (def row ((tag str) (value str)) -> nil !io (print (cat tag "=" value)))
+
+  ;; Give boolean results a fixed byte representation.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Lowercase hex of the bytes of a string.
+  (def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx= i (len s)) (strbuf-to-str out)
+      (let ((b (byte s i)) (digits "0123456789abcdef"))
+        (hex-loop s (fx+ i 1)
+          (strbuf-push-byte! (strbuf-push-byte! out (byte digits (fxshr b 4)))
+            (byte digits (fxand b 15)))))))
+
+  ;; Lowercase hex of the bytes of s.
+  (def hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fx* (len s) 2)))))

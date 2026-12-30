@@ -1,0 +1,105 @@
+;;; Parity fixture for os.net_h2_huff. Prints one LABEL=VALUE row per case, then `complete`.
+(import os.net_h2_huff :as h2)
+(import observe :as obs)
+
+;; Print one integer value row.
+(def- nrow ((tag str) (n i64)) -> nil !io (obs/row tag (str n)))
+
+;; Print one boolean row as 1 or 0.
+(def- brow ((tag str) (b bool)) -> nil !io (obs/row tag (obs/flag b)))
+
+;; Print length and hex of one encoded string.
+(def- srow ((tag str) (s str)) -> nil !io
+  (obs/row tag (cat (str (len s)) ":" (obs/hex s))))
+
+;; Print len:hex, nil, of one decoded range result.
+(def- drow ((tag str) (r (? str))) -> nil !io
+  (obs/row tag (if (null r) "nil" (cat (str (len r)) ":" (obs/hex r)))))
+
+;; Run the net_h2_huff fixture in the same order on each target.
+(def xa-cli-main () -> i64 !io
+  (progn
+  ;; Huffman bit lengths: empty, short and longer header values.
+  (nrow "bits-empty" (h2/huff-bits ""))
+  (nrow "bits-a" (h2/huff-bits "a"))
+  (nrow "bits-0" (h2/huff-bits "0"))
+  (nrow "bits-get" (h2/huff-bits "GET"))
+  (nrow "bits-authority" (h2/huff-bits ":authority"))
+  (nrow "bits-path" (h2/huff-bits "/index.html"))
+  (nrow "bits-text" (h2/huff-bits "text/plain"))
+  (nrow "bits-long" (h2/huff-bits "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"))
+  ;; Huffman encode and range decode round trips with length and hex.
+  (srow "enc-empty" (h2/huff-encode ""))
+  (srow "enc-a" (h2/huff-encode "a"))
+  (srow "enc-get" (h2/huff-encode "GET"))
+  (srow "enc-path" (h2/huff-encode "/index.html"))
+  (srow "enc-text" (h2/huff-encode "text/plain"))
+  (drow "dec-a" (h2/huff-decode-range (h2/huff-encode "a") 0 (len (h2/huff-encode "a")) 16))
+  (drow "dec-get" (h2/huff-decode-range (h2/huff-encode "GET") 0 (len (h2/huff-encode "GET")) 16))
+  (drow "dec-path" (h2/huff-decode-range (h2/huff-encode "/index.html") 0 (len (h2/huff-encode "/index.html")) 64))
+  (drow "dec-text" (h2/huff-decode-range (h2/huff-encode "text/plain") 0 (len (h2/huff-encode "text/plain")) 64))
+  (drow "dec-oob" (h2/huff-decode-range (h2/huff-encode "GET") 0 99 64))
+  (drow "dec-neg" (h2/huff-decode-range (h2/huff-encode "GET") -1 (len (h2/huff-encode "GET")) 64))
+  (drow "dec-wide" (h2/huff-decode-range (h2/huff-encode "GET") 0 1 0))
+  ;; Header value and name checks: clean, control, uppercase and punctuation.
+  (brow "ctl-clean" (h2/has-ctl-smuggle-loop "abc" 0 3))
+  (brow "ctl-cr" (h2/has-ctl-smuggle-loop "a\rb" 0 3))
+  (brow "ctl-lf" (h2/has-ctl-smuggle-loop "a\nb" 0 3))
+  (brow "ctl-tab" (h2/has-ctl-smuggle-loop "a\tb" 0 3))
+  (brow "ctl-nul" (h2/has-ctl-smuggle-loop (bytes-concat (list "a" (bytes-byte 0) "b")) 0 3))
+  (brow "ctl-part" (h2/has-ctl-smuggle-loop "a\rb\rc" 2 3))
+  (nrow "val-clean" (h2/val-smuggle-and-bits "abc" 0 3 0))
+  (nrow "val-cr" (h2/val-smuggle-and-bits "a\rb" 0 3 0))
+  (nrow "val-lf" (h2/val-smuggle-and-bits "a\nb" 0 3 0))
+  (nrow "val-nul" (h2/val-smuggle-and-bits (bytes-concat (list "a" (bytes-byte 0) "b")) 0 3 0))
+  (nrow "val-cr4" (h2/val-smuggle-and-bits "a\rbc" 0 4 0))
+  (nrow "val-lf4" (h2/val-smuggle-and-bits "a\nbc" 0 4 0))
+  (nrow "val-nul4" (h2/val-smuggle-and-bits (bytes-concat (list "a" (bytes-byte 0) "bc")) 0 4 0))
+  (nrow "name-clean" (h2/name-check-and-bits "abc" 0 3 0))
+  (nrow "name-upper" (h2/name-check-and-bits "Abc" 0 3 0))
+  (nrow "name-upper4" (h2/name-check-and-bits "Host" 0 4 0))
+  (nrow "name-space" (h2/name-check-and-bits "a b" 0 3 0))
+  (nrow "name-colon" (h2/name-check-and-bits ":path" 0 5 0))
+  ;; Pseudo header checks with and without the at-sign rule.
+  (brow "pseudo-clean" (h2/pseudo-bad-p "/index.html" 0 11 nil))
+  (brow "pseudo-space" (h2/pseudo-bad-p "/a b" 0 4 nil))
+  (brow "pseudo-space4" (h2/pseudo-bad-p "a bc" 0 4 nil))
+  (brow "pseudo-space3" (h2/pseudo-bad-p "a b" 0 3 nil))
+  (brow "pseudo-at-allow" (h2/pseudo-bad-p "a@b" 0 3 nil))
+  (brow "pseudo-at-forbid" (h2/pseudo-bad-p "a@b" 0 3 t))
+  (brow "pseudo-at4-forbid" (h2/pseudo-bad-p "a@bc" 0 4 t))
+  (brow "pseudo-part" (h2/pseudo-bad-p "x/a b y" 4 5 nil))
+  ;; Incremental receive buffer: empty, push, readiness and flatten.
+  (let ((rb (h2/h2-rx-empty)))
+    (obs/row "rx-empty" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  (let ((rb (h2/h2-rx-push (h2/h2-rx-empty) "abc")))
+    (obs/row "rx-push3" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  (let ((rb (h2/h2-rx-push (h2/h2-rx-empty) "12345678")))
+    (obs/row "rx-push8" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  (let ((rb (h2/h2-rx-push (h2/h2-rx-empty) "123456789")))
+    (obs/row "rx-push9" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  (let ((rb (h2/h2-rx-push (h2/h2-rx-push (h2/h2-rx-empty) "123456789") "XY")))
+    (obs/row "rx-push11" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  (let ((rb (h2/h2-rx-from-rem "")))
+    (obs/row "rx-rem-empty" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  (let ((rb (h2/h2-rx-from-rem "abc")))
+    (obs/row "rx-rem-3" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  (let ((rb (h2/h2-rx-from-rem (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) "abcdef")))))
+    (obs/row "rx-rem-f0" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  (let ((rb (h2/h2-rx-from-rem (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-byte 1) "abcdef")))))
+    (obs/row "rx-rem-f1" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  (let ((rb (h2/h2-rx-from-rem (bytes-concat (list (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) "abcdef")))))
+    (obs/row "rx-rem-f256" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  (let ((rb (h2/h2-rx-from-rem (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) "abcdefg")))))
+    (obs/row "rx-rem-10-f0" (cat (if (h2/h2-rx-ready-p rb) "1" "0") ":" (obs/hex (h2/h2-rx-flatten rb)))))
+  ;; Chunked accumulation: empty group, joined chunks and a pushed group.
+  (obs/row "join-empty" (obs/hex (h2/h2-chunk-acc-join "" 0 nil)))
+  (obs/row "join-old" (obs/hex (h2/h2-chunk-acc-join "ab" 0 (list "cd" "ef"))))
+  (obs/row "join-two" (obs/hex (h2/h2-chunk-acc-join "" 5 (list "cd" "ef"))))
+  (obs/row "join-prefix" (obs/hex (h2/h2-chunk-acc-join "xy" 5 (list "cd" "ef"))))
+  (let ((m (h2/h2-chunk-acc-push (map) 1 "abc")))
+    (obs/row "acc-push" (obs/hex (h2/h2-chunk-acc-join "" (car (get m 1)) (cdr (get m 1))))))
+  (let ((m (h2/h2-chunk-acc-push (h2/h2-chunk-acc-push (map) 1 "ab") 1 "cd")))
+    (obs/row "acc-push2" (obs/hex (h2/h2-chunk-acc-join "x" (car (get m 1)) (cdr (get m 1))))))
+  (print "complete")
+  0))
