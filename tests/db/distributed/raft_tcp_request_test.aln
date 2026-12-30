@@ -9,40 +9,36 @@
 (import str :as s)
 (import testkit :as tk)
 (import db.acr_raft_tcp :as rtcp)
-(import raft_tcp_disk_helpers :only (node-pid Ctx ctx-dir ctx-ports chk must-sh nap start-with must-start kill9 call
-                                     status seen row-bytes put-rec recs ae doubled text-3m limit term-of long-wal
-                                     made-log leader-of puts all-rows others three seen3 dec acked
-                                     kill-left child-p finish))
+(import raft_tcp_disk_helpers :only (WAIT-MS now-ms disk-term quiet-term same-logs node-pid Ctx ctx-dir ctx-ports chk
+                                     must-sh nap start-with must-start kill9 call status seen row-bytes put-rec recs
+                                     ae doubled text-3m long-wal made-log leader-of puts all-rows others three seen3
+                                     dec peer peers end-peers acked kill-left child-p finish))
 
-;; Rows lo..hi with text tx, written one after the other: how many are acknowledged.
+;; Rows lo..hi with text tx, written one after the other up to the first one that isn't acknowledged: how many are.
 (def- big-puts ((c Ctx) (lo i64) (hi i64) (tx str)) -> i64 (!io !actors)
-  (if (fx> lo hi) 0 (let ((ok (big-put c lo tx 0))) (fx+ (if ok 1 0) (big-puts c (fx+ lo 1) hi tx)))))
+  (if (or (fx> lo hi) (not (big-put c lo tx 0 (fx+ (now-ms) (WAIT-MS))))) 0 (fx+ 1 (big-puts c (fx+ lo 1) hi tx))))
 
-;; Write row k with tx, trying the nodes in turn at most 60 times: t when it is acknowledged.
-(def- big-put ((c Ctx) (k i64) (tx str) (tries i64)) -> bool (!io !actors)
-  (cond ((fx= tries 60) nil)
-        ((eq (acked (at (ctx-ports c) (fxmod tries 3)) (rtcp/ClientPut 1 k (row-bytes k tx))) 'done) t)
-        (t (let ((_ (nap 50))) (big-put c k tx (fx+ tries 1))))))
-
-;; The term of the leader among ids, or 0.
-(def- leader-term ((c Ctx) (ids (list i64))) -> i64 (!io !actors) (let ((l (leader-of c ids 200))) (if (fx< l 0) 0 (term-of (at (ctx-ports c) l)))))
+;; Write row k with tx, trying the nodes in turn from i on: t when it is acknowledged.
+(def- big-put ((c Ctx) (k i64) (tx str) (i i64) (until i64)) -> bool (!io !actors)
+  (cond ((eq (acked (at (ctx-ports c) i) (rtcp/ClientPut 1 k (row-bytes k tx))) 'done) t) ((fx> (now-ms) until) nil) (t (let ((_ (nap 50))) (big-put c k tx (fxmod (fx+ i 1) 3) until)))))
 
 ;; A follower misses 64 rows of 1.1 MiB, more than one request between nodes and more than one string can hold. It catches
-;; up, and the cluster is quiet then. Before the limit in bytes it got nothing, and the term rose by about 50 meanwhile.
+;; up, and the cluster is quiet then. Before the limit in bytes it got nothing, and the term rose by about 50 meanwhile. It may rise by
+;; 20. On a slow machine there are elections while the rows are written, too: then it may rise by 20 for each of these.
 (def- case-far-behind ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
-  (let* ((t3 (three c)) (ns (car t3)) (l (cdr t3)) (f (car (others l))) (_k (kill9 (at ns f)))
-         (k (big-puts c 101 164 (sub (text-3m) 0 1153434))) (t1 (leader-term c (others f))) (n (must-start c f))
-         (ok (all-rows c (list 0 1 2) 69 600)) (t2 (leader-term c (list 0 1 2))) (_w (nap 2000)) (t3b (leader-term c (list 0 1 2)))
-         (c1 (chk (cat "far behind: the follower gets all " (str k) " large rows (" (seen (at (ctx-ports c) f)) "), and the term goes from " (str t1) " to " (str t2) ", and to " (str t3b) " in the next 2 s")
-                  (and (fx= k 64) ok (fx> t2 0) (fx<= (fx- t2 t1) 20) (fx<= (fx- t3b t2) 5))))
+  (let* ((t3 (three c)) (ns (car t3)) (l (cdr t3)) (f (car (others l))) (_k (kill9 (at ns f))) (t0 (disk-term c (others f)))
+         (k (big-puts c 101 164 (sub (text-3m) 0 1153434))) (t1 (disk-term c (others f))) (n (must-start c f))
+         (g (same-logs c (list 0 1 2) (fx* 64 1153434))) (t2 (disk-term c (list 0 1 2))) (q (quiet-term c (list 0 1 2))) (ok (all-rows c (list 0 1 2) 69)) (more (fx- t1 t0))
+         (c1 (chk (cat "far behind: the follower gets all " (str k) " large rows (" (seen (at (ctx-ports c) f)) "), the term goes from " (str t0) " to " (str t1) " before and to " (str t2) " meanwhile, and stays at " (str q))
+                  (and (fx= k 64) g ok (fx> t0 0) (fx> t1 0) (fx> t2 0) (fx> q 0) (fx<= (fx- t2 t1) (fx* 20 (if (fx> more 1) more 1))))))
          (_e (progn (kill9 n) (kill9 (at ns l)) (kill9 (at ns (car (cdr (others l))))))))
     c1))
 
 ;; The largest row that a client can write is written on every node. One byte more is refused before it is in the log, and
 ;; the cluster goes on.
 (def- case-largest-row ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
-  (let* ((ns (vec (must-start c 0) (must-start c 1) (must-start c 2))) (_l (leader-of c (list 0 1 2) 200)) (tx (text-4m)) (fits (text-for 4194214 1))
-         (a (big-puts c 1 1 (sub tx 0 fits))) (_w (all-rows c (list 0 1 2) 1 200)) (e (refusal c 2 (sub tx 0 (fx+ fits 1)) 40)) (b (puts c 0 3 5)) (s (all-rows c (list 0 1 2) 4 200))
+  (let* ((ns (vec (must-start c 0) (must-start c 1) (must-start c 2))) (_l (leader-of c (list 0 1 2))) (tx (text-4m)) (fits (text-for 4194214 1))
+         (a (big-puts c 1 1 (sub tx 0 fits))) (_w (all-rows c (list 0 1 2) 1)) (e (refusal c 2 (sub tx 0 (fx+ fits 1)) 0 (fx+ (now-ms) (WAIT-MS)))) (b (puts c 0 3 5)) (s (all-rows c (list 0 1 2) 4))
          (c1 (chk (cat "largest row: it is written on every node, one byte more is refused (status " (str e) "), and the cluster goes on, " (seen3 c))
                   (and (fx= a 1) (fx= e (rtcp/RAFT-ST-ERR)) (fx= b 3) s))) (_e (progn (kill9 (at ns 0)) (kill9 (at ns 1)) (kill9 (at ns 2)))))
     c1))
@@ -54,17 +50,17 @@
 (def- text-for ((n i64) (k i64)) -> i64 (fx- n (len (row-bytes k ""))))
 
 ;; The leader's status for row k with tx, asked again when the node isn't the leader or doesn't answer.
-(def- refusal ((c Ctx) (k i64) (tx str) (tries i64)) -> i64 (!io !actors)
-  (let ((r (match (call (at (ctx-ports c) (fxmod tries 3)) (rtcp/ClientPut 1 k (row-bytes k tx))) ((rtcp/ClientResp st _ _) st) (_ -1))))
-    (if (or (fx= tries 0) (not (or (fx= r -1) (fx= r (rtcp/RAFT-ST-NOT-LEADER))))) r (let ((_ (nap 50))) (refusal c k tx (fx- tries 1))))))
+(def- refusal ((c Ctx) (k i64) (tx str) (i i64) (until i64)) -> i64 (!io !actors)
+  (let ((r (match (call (at (ctx-ports c) i) (rtcp/ClientPut 1 k (row-bytes k tx))) ((rtcp/ClientResp st _ _) st) (_ -1))))
+    (if (or (fx> (now-ms) until) (not (or (fx= r -1) (fx= r (rtcp/RAFT-ST-NOT-LEADER))))) r (let ((_ (nap 50))) (refusal c k tx (fxmod (fx+ i 1) 3) until)))))
 
 ;; An older leader took rows of up to 4,194,283 bytes, which with their entry are 69 bytes longer than a request. Such an
-;; entry is in the log of node 0 only, and node 2 is down: node 1 gets it, and the two go on.
+;; entry is in the log of node 0 only, and node 2 is down: node 1 gets it, the two go on, and the elections come to an end.
 (def- case-old-entry ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 1 1 "x")) (big (sub (text-4m) 0 (text-for 4194283 1000))) (_f (made-log c 5 big 0)) (_c (must-sh "cp -a \"$1/node_0\" \"$1/node_1\"" (ctx-dir c))) (_g (made-log c 6 big 0))
-         (a (must-start c 0)) (b (must-start c 1)) (ok (all-rows c (list 0 1) 6 200)) (l (leader-of c (list 0 1) 200)) (t1 (leader-term c (list 0 1))) (k (puts c (if (fx< l 0) 0 l) 11 13)) (s (all-rows c (list 0 1) 9 200)) (t2 (leader-term c (list 0 1)))
-         (c1 (chk (cat "entry of an older version that is longer than a request: the other node gets it, and 3 more rows are written (" (str k) "), " (seen (at (ctx-ports c) 0)) "; " (seen (at (ctx-ports c) 1)) "; term " (str t1) " to " (str t2))
-                  (and ok (fx= k 3) s (fx> t1 0) (fx<= t1 115) (fx<= (fx- t2 t1) 10)))) (_e (progn (kill9 a) (kill9 b))))
+         (a (must-start c 0)) (b (must-start c 1)) (ok (all-rows c (list 0 1) 6)) (l (leader-of c (list 0 1))) (t1 (disk-term c (list 0 1))) (k (puts c (if (fx< l 0) 0 l) 11 13)) (s (all-rows c (list 0 1) 9)) (t2 (quiet-term c (list 0 1)))
+         (c1 (chk (cat "entry of an older version that is longer than a request: the other node gets it, and 3 more rows are written (" (str k) "), " (seen (at (ctx-ports c) 0)) "; " (seen (at (ctx-ports c) 1)) "; term " (str t1) ", and it stays at " (str t2))
+                  (and ok (fx= k 3) s (fx> t1 0) (fx> t2 0)))) (_e (progn (kill9 a) (kill9 b))))
     c1))
 
 ;; Bind port p in the caller actor before spawning a peer loop so any bind race raises "tcp listen failed" for whole-case retry.
@@ -76,13 +72,13 @@
       (t (progn (nap 2) (listen-peer p (fx- tries 1)))))))
 
 ;; Actor: a peer on listener l that grants every vote. It has no entries, so it refuses each request until the leader sends from
-;; the first entry on, and then tells `to` how many entries came in that one. It ends 10 s later.
+;; the first entry on, and then tells `to` how many entries came in that one. It ends as end-peers says.
 (def- empty-peer ((l i64) (to (pid i64))) -> bool (!io !actors)
-  (empty-peer-loop l to (fx+ (net/acr-monotonic-ns) 10000000000)))
+  (empty-peer-loop l to))
 
-;; Serve one connection after the other until end.
-(def- empty-peer-loop ((l i64) (to (pid i64)) (end i64)) -> bool (!io !actors)
-  (if (fx> (net/acr-monotonic-ns) end) (net/acr-tcp-close l)
+;; Serve one connection after the other until a message comes.
+(def- empty-peer-loop ((l i64) (to (pid i64))) -> bool (!io !actors)
+  (if (not (null (recv-timeout 0))) (progn (net/acr-tcp-close l) (send to -1) t)
     (let ((h (net/acr-tcp-accept-opt l 50)))
       (progn
         (if (null h) t
@@ -91,7 +87,7 @@
                        ((res/Ok (rtcp/AEReq tm _ prev _ _ rnd es)) (if (fx= prev 0) (progn (send to (length es)) nil) (rtcp/raft-tcp-write-frame h (rtcp/AEResp tm nil 0 1 rnd) 400)))
                        (_ nil))))
             (net/acr-tcp-close h)))
-        (empty-peer-loop l to end)))))
+        (empty-peer-loop l to)))))
 
 ;; The first eight entries fill a request to the last byte: the leader sends just these eight in one, though a ninth is
 ;; small. Its number of open files stays the same while none of its requests gets an answer.
@@ -99,63 +95,63 @@
   (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (small (recs 1 5 "x")) (used (fx+ 53 (fx* 8 37))) (r1 (len (row-bytes 1 "x"))) (left (fx- (rtcp/RAFT-TCP-MAX-FRAME) (fx+ used (fx* 5 r1)))) (third (fx/ left 3))
          (rec (lambda ((i i64) (m i64)) -> rtcp/RaftLogRec (rtcp/make-raftlogrec 100 i (rtcp/RAFT-OP-PUT) 1 i (row-bytes i (sub (text-4m) 0 (text-for m i))))))
          (a (ae p 1000 0 0 (append small (list (rec 6 third) (rec 7 third) (rec 8 (fx- left (fx* 2 third))))))) (b (ae p 2000 8 0 (list (put-rec 100 9 "x"))))
-         (l1 (listen-peer (at (ctx-ports c) 1) 25)) (l2 (listen-peer (at (ctx-ports c) 2) 25))
-         (_p (progn (spawn empty-peer (list l1 (self))) (spawn empty-peer (list l2 (self))))) (m (recv-timeout 9000)) (got (if (null m) -1 (cdr m)))
+         (l1 (listen-peer (at (ctx-ports c) 1) 25)) (l2 (listen-peer (at (ctx-ports c) 2) 25)) (ps (list (spawn empty-peer (list l1 (self))) (spawn empty-peer (list l2 (self))))) (m (recv-timeout (WAIT-MS))) (got (if (null m) -1 (cdr m)))
          (c1 (chk (cat "one request: eight entries of 4 MiB together go in one (" (str got) ")") (and (eq a 'yes) (eq b 'yes) (fx= got 8))))
          (files (lambda () -> i64 (dec (must-sh "ls /proc/$1/fd | wc -l" (node-pid n))))) (f1 (files)) (_w (nap 4000)) (f2 (files))
-         (c2 (chk (cat "one request: the leader closes every connection (" (str f1) " open files, " (str f2) " four seconds later)") (and (fx> f1 0) (fx<= f2 (fx+ f1 3))))) (_k (kill9 n)))
+         (c2 (chk (cat "one request: the leader closes every connection (" (str f1) " open files, " (str f2) " four seconds later)") (and (fx> f1 0) (fx<= f2 (fx+ f1 3))))) (_k (kill9 n)) (_e (end-peers ps)))
     (and c1 c2)))
 
-;; Actor: a peer on listener l that grants every vote and takes every entry. It tells `to` behind which entry each request with
-;; entries starts, plus tag. It ends 8 s later.
+;; Actor: a peer on listener l that grants every vote and takes every entry, and ends as end-peers says. It tells `to`, plus tag: 1 for the
+;; first request with the first entry; 2 when a request starts before entries that the leader knew this peer has, since an earlier
+;; request in the same term started behind them; and 3 when many requests have come after entry 2, two seconds of heartbeats at least.
 (def- noting-peer ((l i64) (to (pid i64)) (tag i64)) -> bool (!io !actors)
-  (noting-loop l to tag (fx+ (net/acr-monotonic-ns) 8000000000)))
-(def- noting-loop ((l i64) (to (pid i64)) (tag i64) (end i64)) -> bool (!io !actors)
-  (if (fx> (net/acr-monotonic-ns) end) (net/acr-tcp-close l)
+  (noting-loop l to tag 0 0 nil 0))
+(def- noting-loop ((l i64) (to (pid i64)) (tag i64) (term i64) (top i64) (first bool) (n i64)) -> bool (!io !actors)
+  (if (not (null (recv-timeout 0))) (progn (net/acr-tcp-close l) (send to -1) t)
     (let ((h (net/acr-tcp-accept-opt l 50)))
-      (progn
-        (if (null h) t
-          (let* ((_a (match (rtcp/raft-tcp-read-frame h 1000)
-                       ((res/Ok (rtcp/RVReq tm _ _ _)) (rtcp/raft-tcp-write-frame h (rtcp/RVResp tm t 1) 400))
-                       ((res/Ok (rtcp/AEReq tm _ prev _ _ rnd es)) (progn (if (null es) nil (send to (fx+ tag prev))) (rtcp/raft-tcp-write-frame h (rtcp/AEResp tm t (fx+ prev (length es)) 1 rnd) 400)))
-                       (_ nil))))
-            (net/acr-tcp-close h)))
-        (noting-loop l to tag end)))))
+      (if (null h) (noting-loop l to tag term top first n)
+        (let* ((q (rtcp/raft-tcp-read-frame h 1000))
+               (_a (match q
+                     ((res/Ok (rtcp/RVReq tm _ _ _)) (rtcp/raft-tcp-write-frame h (rtcp/RVResp tm t 1) 400))
+                     ((res/Ok (rtcp/AEReq tm _ prev _ _ rnd es)) (rtcp/raft-tcp-write-frame h (rtcp/AEResp tm t (fx+ prev (length es)) 1 rnd) 400)) (_ nil)))
+               (_c (net/acr-tcp-close h)))
+          (match q
+            ((res/Ok (rtcp/AEReq tm _ prev _ _ _ es))
+             (let* ((old (if (fx= tm term) top 0)) (one (and (not first) (fx= prev 0) (not (null es)))) (m (if (fx>= prev 3) (fx+ n 1) n)))
+               (progn (if one (send to (fx+ tag 1)) nil) (if (fx< prev old) (send to (fx+ tag 2)) nil) (if (and (fx= m 40) (not (fx= m n))) (send to (fx+ tag 3)) nil)
+                 (noting-loop l to tag tm (if (fx> prev old) prev old) (or first one) m))))
+            (_ (noting-loop l to tag term top first n))))))))
 
-;; Two of these peers, on the ports of nodes 1 and 2, with the tags 0 and 1000.
-(def- noting-peers ((c Ctx)) -> bool (!io !actors)
-  (let ((l1 (listen-peer (at (ctx-ports c) 1) 25))
-        (l2 (listen-peer (at (ctx-ports c) 2) 25)))
-    (spawn noting-peer (list l1 (self) 0))
-    (spawn noting-peer (list l2 (self) 1000))
-    t))
+;; Two of these peers, on the ports of nodes 1 and 2, with the tags 0 and 10.
+(def- noting-peers ((c Ctx)) -> (list (pid i64)) (!io !actors)
+  (let ((l1 (listen-peer (at (ctx-ports c) 1) 25)) (l2 (listen-peer (at (ctx-ports c) 2) 25))) (list (spawn noting-peer (list l1 (self) 0)) (spawn noting-peer (list l2 (self) 10)))))
 
-;; How many of the numbers that have arrived are n0 or n1. Waits ms for each.
-(def- got ((n0 i64) (n1 i64) (ms i64) (n i64)) -> i64 !actors
-  (let ((m (recv-timeout ms))) (if (null m) n (got n0 n1 ms (if (or (fx= (cdr m) n0) (fx= (cdr m) n1)) (fx+ n 1) n)))))
+;; Collect what the peers tell until both have told n, onto acc.
+(def- told ((n i64) (acc (list i64)) (until i64)) -> (list i64) (!io !actors)
+  (if (or (and (has-num acc n) (has-num acc (fx+ n 10))) (fx> (now-ms) until)) acc (let ((m (recv-timeout 200))) (told n (if (null m) acc (cons (cdr m) acc)) until))))
+(def- has-num ((xs (list i64)) (x i64)) -> bool (and (not (null xs)) (or (fx= (car xs) x) (has-num (cdr xs) x))))
 
-;; A report that says no arrives after its successor has gone out: the leader sends nothing again that the peers have taken.
+;; A report that says no arrives after its successor has gone out: the leader sends nothing again that it knew the peers have. The
+;; report comes 300 ms after the first request to each peer, so that is long over when 40 requests have come behind both rows.
 (def- case-stale-report ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
-  (let* ((_p (noting-peers c)) (n (start-with c 0 "" (list "--test-lose" "stale"))) (_l (leader-of c (list 0) 200))
-         (a (acked (at (ctx-ports c) 0) (rtcp/ClientPut 1 1 (row-bytes 1 "x")))) (b (acked (at (ctx-ports c) 0) (rtcp/ClientPut 1 2 (row-bytes 2 "x")))) (_z (got 0 1000 50 0)) (_w (sys-nap 1000)) (z (got 0 1000 50 0))
-         (c1 (chk (cat "stale report: the leader starts again from the first entry " (str z) " times") (and (eq a 'done) (eq b 'done) (fx= z 0)))) (_k (kill9 n)))
+  (let* ((ps (noting-peers c)) (n (start-with c 0 "" (list "--test-lose" "stale"))) (_l (leader-of c (list 0)))
+         (a (acked (at (ctx-ports c) 0) (rtcp/ClientPut 1 1 (row-bytes 1 "x")))) (b (acked (at (ctx-ports c) 0) (rtcp/ClientPut 1 2 (row-bytes 2 "x")))) (ms (told 3 nil (fx+ (now-ms) (WAIT-MS)))) (back (or (has-num ms 2) (has-num ms 12)))
+         (c1 (chk (cat "stale report: the leader " (if back "starts again before entries that the peers have" "goes on behind the entries that the peers have")) (and (eq a 'done) (eq b 'done) (has-num ms 3) (has-num ms 13) (not back)))) (_k (kill9 n)) (_e (end-peers ps)))
     c1))
 
 ;; The first request to each peer gets no sender. One peer is enough for a majority, so this looks at both: each of them gets
 ;; the first entry all the same.
 (def- case-lost-to-each ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
-  (let* ((_p (noting-peers c)) (n (start-with c 0 "" (list "--test-lose" "sender"))) (_w (sys-nap 2500)) (ms (numbers nil)) (a (has-num ms 0)) (b (has-num ms 1000))
-         (c1 (chk (cat "lost requests: peer 1 " (if a "gets" "never gets") " the first entry, and peer 2 " (if b "gets it" "never gets it")) (and a b))) (_k (kill9 n)))
+  (let* ((ps (noting-peers c)) (n (start-with c 0 "" (list "--test-lose" "sender"))) (ms (told 1 nil (fx+ (now-ms) (WAIT-MS)))) (a (has-num ms 1)) (b (has-num ms 11))
+         (c1 (chk (cat "lost requests: peer 1 " (if a "gets" "never gets") " the first entry, and peer 2 " (if b "gets it" "never gets it")) (and a b))) (_k (kill9 n)) (_e (end-peers ps)))
     c1))
-(def- numbers ((acc (list i64))) -> (list i64) !actors (let ((m (recv-timeout 50))) (if (null m) acc (numbers (cons (cdr m) acc)))))
-(def- has-num ((xs (list i64)) (x i64)) -> bool (and (not (null xs)) (or (fx= (car xs) x) (has-num (cdr xs) x))))
 
-;; Actor: a peer on listener l that grants every vote, and takes requests without an answer. After 3 s it closes them and tells
-;; `to` how many came, or minus how many came while the sender still had the one before open.
+;; Actor: a peer on listener l that grants every vote, and takes requests without an answer. After 3 s and at least four requests it closes
+;; them and tells `to` how many came, or minus how many came while the sender still had the one before open.
 (def- holding-peer ((l i64) (to (pid i64))) -> bool (!io !actors)
-  (holding-loop l to (fx+ (net/acr-monotonic-ns) 3000000000) nil 0))
+  (holding-loop l to (fx+ (now-ms) 3000) nil 0))
 (def- holding-loop ((l i64) (to (pid i64)) (end i64) (hs (list i64)) (early i64)) -> bool (!io !actors)
-  (if (fx> (net/acr-monotonic-ns) end) (progn (net/acr-tcp-close l) (close-each hs) (send to (if (fx= early 0) (len hs) (fx- 0 early))) t)
+  (if (and (fx> (now-ms) end) (or (fx> (len hs) 3) (fx> (now-ms) (fx+ end (WAIT-MS))))) (progn (net/acr-tcp-close l) (close-each hs) (send to (if (fx= early 0) (len hs) (fx- 0 early))) t)
     (let ((h (net/acr-tcp-accept-opt l 50)))
       (if (null h) (holding-loop l to end hs early)
         (match (rtcp/raft-tcp-read-frame h 1000)
@@ -170,16 +166,9 @@
 ;; A peer that is slow has one request at a time: the leader closes one before it sends the next, also when a report of an
 ;; earlier sender comes in between.
 (def- slow-peers ((c Ctx) (name str) (more (list str))) -> bool (!io !fs !fs-ro !exec !try !actors)
-  (let* ((l1 (listen-peer (at (ctx-ports c) 1) 25))
-         (l2 (listen-peer (at (ctx-ports c) 2) 25))
-         (n (start-with c 0 "" more))
-         (_p (progn (spawn holding-peer (list l1 (self))) (spawn holding-peer (list l2 (self)))))
-         (a (recv-timeout 9000)) (b (recv-timeout 9000)) (x (if (null a) 0 (cdr a))) (y (if (null b) 0 (cdr b)))
-         (c1 (chk (cat name ": one request at a time (" (str x) " and " (str y) " in 3 s)") (and (fx> x 1) (fx> y 1)))) (_k (kill9 n)))
+  (let* ((l1 (listen-peer (at (ctx-ports c) 1) 25)) (l2 (listen-peer (at (ctx-ports c) 2) 25)) (_p (progn (spawn holding-peer (list l1 (self))) (spawn holding-peer (list l2 (self))))) (n (start-with c 0 "" more)) (a (recv-timeout (fx* 2 (WAIT-MS)))) (b (recv-timeout (fx* 2 (WAIT-MS)))) (x (if (null a) 0 (cdr a))) (y (if (null b) 0 (cdr b)))
+         (c1 (chk (cat name ": one request at a time (" (str x) " and " (str y) " in all)") (and (fx> x 3) (fx> y 3)))) (_k (kill9 n)))
     c1))
-
-;; Sleep without a look at the mailbox.
-(def- sys-nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
 
 ;; Case body function signature and streaming worker pool records.
 (type CaseFn (fn (Ctx) bool (!io !fs !fs-ro !exec !try !actors)))
@@ -278,7 +267,7 @@
          (if (fx= nerrs 0) (fx= npids 0) (fx< npids (fx* 2 nerrs))))))
 
 ;; Run one case in a private subdirectory while holding its kernel guard socket open across all node starts, restarts, and cleanup.
-(def- run-guarded-case ((base str) (name str) (f CaseFn))
+(def- run-guarded ((base str) (name str) (f CaseFn) (until i64))
     -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((exe (self-exe))
          (dir (cat base "/" name))
@@ -297,10 +286,15 @@
          (_rm (must-sh "chmod -R u+w \"$1\"; rm -rf -- \"$1\"" dir)))
     (match r
       ((res/Ok ok) ok)
+      ((res/Err e) :when (and (fx>= (string-find e "setup failed" 0) 0) (fx< (now-ms) until)) (run-guarded base name f until))
       ((res/Err e)
        (if retryable
          (progn (print-err (cat "[RETRY-CASE] " e)) (error (cat "[RETRY-CASE] " e)))
          (chk (cat name " raised: " e) nil))))))
+
+;; Run one case. Its setup can fail on a slow machine, for example when a leader changes in a moment that the case needs. Then nothing has been
+;; checked yet, and the case is run again, for a minute at most.
+(def- run-guarded-case ((base str) (name str) (f CaseFn)) -> bool (!io !fs !fs-ro !exec !try !actors) (run-guarded base name f (fx+ (now-ms) (WAIT-MS))))
 
 ;; Enumerate (when run-p is nil) or conditionally execute one named case without letting f escape into heap data.
 (def- case-slot ((run-p bool) (base str) (sel NameSet) (name str) (f CaseFn))

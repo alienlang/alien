@@ -199,7 +199,7 @@
          (c4 (chk "row limit: deleting a row that isn't there makes no room" (and (gone 7) (gone 777777) (no 300002))))
          (c5a (and (gone 300001) (gone 10) (gone 11))) (q (new-rows-at-once p 300011 300016))
          (c5 (chk (cat "row limit: three deletes make room for three of six new rows at once (" (str (car q)) " taken, " (str (cdr q)) " refused)") (and c5a (fx= (car q) 3) (fx= (cdr q) 3))))
-         (_t (take-to ps 1000000)) (r (all-rows c (list 0) 100000 200)) (c6 (chk (cat "row limit: all of it is applied once the peers answer, " (seen p)) r))
+         (_t (take-to ps 1000000)) (r (all-rows c (list 0) 100000)) (c6 (chk (cat "row limit: all of it is applied once the peers answer, " (seen p)) r))
          (is (lambda ((w rtcp/RaftTcpRpc) (s sym)) -> bool (eq (acked p w) s)))
          (c7 (chk "row limit: then a new row is refused, and an old one, a delete, a linearizable read and a new row in its place work"
                   (and (is (new-row 300021) 'full) (is (new-row 5) 'done) (fx= (lin-read c (list 0) 5) 0) (is (no-row 12) 'done) (is (new-row 300021) 'done) (is (new-row 300022) 'full))))
@@ -224,7 +224,7 @@
 ;; there is no new row until enough are deleted.
 (def- case-rows-over ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 100000 100000 "x")) (n (must-start c 0)) (p (at (ctx-ports c) 0))
-         (a (ae-slow p 1000 0 0 (list (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 200001 (row-bytes 200001 "x")) (rtcp/make-raftlogrec 100 2 (rtcp/RAFT-OP-PUT) 1 200002 (row-bytes 200002 "x"))))) (ps (peers c nil)) (_t (take-to ps 1000000)) (_l (leads c)) (r (all-rows c (list 0) 100002 200)) (is (lambda ((w rtcp/RaftTcpRpc) (s sym)) -> bool (eq (acked p w) s)))
+         (a (ae-slow p 1000 0 0 (list (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 200001 (row-bytes 200001 "x")) (rtcp/make-raftlogrec 100 2 (rtcp/RAFT-OP-PUT) 1 200002 (row-bytes 200002 "x"))))) (ps (peers c nil)) (_t (take-to ps 1000000)) (_l (leads c)) (r (all-rows c (list 0) 100002)) (is (lambda ((w rtcp/RaftTcpRpc) (s sym)) -> bool (eq (acked p w) s)))
          (c1 (chk (cat "rows over the limit: entries that are in the log are applied, " (seen p)) (and (eq a 'yes) r (fx= (lin-read c (list 0) 200002) 0))))
          (c2 (chk "rows over the limit: a new row is refused until three are deleted"
                   (and (is (new-row 300001) 'full) (is (no-row 1) 'done) (is (no-row 2) 'done) (is (new-row 300001) 'full) (is (no-row 3) 'done) (is (new-row 300001) 'done) (is (new-row 300002) 'full))))
@@ -236,7 +236,7 @@
   (let* ((_s (long-wal c 74 1 (text-3m))) (n (must-start c 0)) (p (at (ctx-ports c) 0)) (wal (cat (node-dir c 0) "/wal.1.adbw")) (w (fd-size-of wal)) (rb (lambda ((m i64)) -> str (row-bytes 9999 (sub (text-3m) 0 m))))
          (a (ae-slow p 1000 0 0 (recs 1 40 "x"))) (ps (peers c nil)) (_l (leads c)) (small (fx* 40 (fx+ 57 (len (row-bytes 1 "x"))))) (base (fx- (len (rb 1000)) 1000)) (m (fx- (rtcp/RAFT-LOG-LIMIT) (fx+ (fx+ w small) (fx+ 114 base))))
          (x (sent p (rtcp/ClientPut 1 9999 (rb (fx+ m 1))))) (y (sent p (rtcp/ClientPut 1 9999 (rb m)))) (c1 (chk "count of the row WAL: a row that fits exactly is taken, one more byte is refused" (and (eq a 'yes) (fx> m 1000) (eq x 'full) (eq y 'taken))))
-         (_t (take-to ps 1000000)) (r (all-rows c (list 0) 41 200)) (size (fd-size-of wal))
+         (_t (take-to ps 1000000)) (r (all-rows c (list 0) 41)) (size (fd-size-of wal))
          (c2 (chk (cat "count of the row WAL: all of it is applied, and " (str (fx- (rtcp/RAFT-LOG-LIMIT) size)) " bytes are left") (and r (fx<= size (rtcp/RAFT-LOG-LIMIT)) (fx> size (fx- (rtcp/RAFT-LOG-LIMIT) 200)))))
          (c3 (chk "count of the row WAL: applied entries aren't counted twice, so a delete still fits exactly, and the next one doesn't" (and (eq (acked p (no-row 1)) 'done) (eq (acked p (no-row 2)) 'full)))) (_k (kill9 n)) (_e (end-peers ps)))
     (and c1 c2 c3)))
@@ -295,15 +295,15 @@
 (def- case-full-log ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((lim (rtcp/RAFT-LOG-LIMIT)) (_s (long-wal c 1 1 "x")) (_f (made-log c 78 (text-73) 78))
          (_c (must-sh "cd \"$1\" && cp -a node_0 node_1 && cp -a node_0 node_2" (ctx-dir c)))
-         (ns (vec (must-start c 0) (must-start c 1) (must-start c 2))) (q (crowd c)) (u (fill-up c 3001 (list 1048576 32768 1024 1) 150)) (_w (all-rows c (list 0 1 2) 999999 20))
+         (ns (vec (must-start c 0) (must-start c 1) (must-start c 2))) (q (crowd c)) (u (fill-up c 3001 (list 1048576 32768 1024 1) 150)) (_w (nap 1000))
          (c1 (chk (cat "full log: of six large writes at once " (str (car q)) " are acknowledged and " (str (cdr q)) " refused, and no log passes the limit (" (str (fx- lim (largest c "raft_log.bin"))) " bytes left)")
                   (and u (fx= (fx+ (car q) (cdr q)) 6) (fx<= (car q) 2) (fx>= (cdr q) 4) (fx<= (largest c "raft_log.bin") (fx+ lim 1000)) (fx<= (largest c "wal.1.adbw") lim))))
          (d (deletes c 200)) (c2 (chk (cat "full log: a delete needs space too, and is refused with a status of its own (after " (str d) ")") (and (fx>= d 0))))
          (c3 (chk "full log: linearizable reads go on" (and (fx= (lin-read c (list 0 1 2) 5) 0) (fx= (lin-read c (list 0 1 2) 1000) 0))))
-         (l (leader-of c (list 0 1 2) 200)) (rows (let ((s (status (at (ctx-ports c) l)))) (if (null s) -1 (rtcp/rafttcpnodestatus-row-count s)))) (_k2 (kill9 (at ns l))) (c4 (chk "full log: after the leader is gone another one is elected and answers reads" (fx= (lin-read c (others l) 3) 0)))
+         (l (leader-of c (list 0 1 2))) (rows (let ((s (status (at (ctx-ports c) l)))) (if (null s) -1 (rtcp/rafttcpnodestatus-row-count s)))) (_k2 (kill9 (at ns l))) (c4 (chk "full log: after the leader is gone another one is elected and answers reads" (fx= (lin-read c (others l) 3) 0)))
          (_k3 (progn (kill9 (at ns (car (others l)))) (kill9 (at ns (car (cdr (others l))))))) (x (start c 0)) (y (start c 1)) (z (start c 2))
          (c5 (chk (cat "full log: every node starts again, and has all " (str rows) " rows, and can be read") (and (not (null x)) (not (null y)) (not (null z)) (fx> rows 6)
-                  (fx= (lin-read c (list 0 1 2) 5) 0) (all-rows c (list 0 1 2) rows 100)))) (_e (progn (kill9 x) (kill9 y) (kill9 z))))
+                  (fx= (lin-read c (list 0 1 2) 5) 0) (all-rows c (list 0 1 2) rows)))) (_e (progn (kill9 x) (kill9 y) (kill9 z))))
     (and c1 c2 c3 c4 c5)))
 
 ;; Wait up to tries * 50 ms until all nodes have applied the same entries: the number of their rows, or -1. It can be more
@@ -316,11 +316,11 @@
 ;; The row WAL is close to the limit and the log is short: entries that aren't applied yet count.
 (def- case-full-wal ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((lim (rtcp/RAFT-LOG-LIMIT)) (_s (long-wal c 73 1 (text-73))) (_c (must-sh "cd \"$1\" && cp -a node_0 node_1 && cp -a node_0 node_2" (ctx-dir c)))
-         (ns (vec (must-start c 0) (must-start c 1) (must-start c 2))) (_l (leader-of c (list 0 1 2) 200)) (q (crowd c)) (_w (nap 300))
+         (ns (vec (must-start c 0) (must-start c 1) (must-start c 2))) (_l (leader-of c (list 0 1 2))) (q (crowd c)) (_w (nap 300))
          (c1 (chk (cat "full row WAL: of six large writes at once " (str (car q)) " are acknowledged and " (str (cdr q)) " refused, and no WAL passes the limit (" (str (fx- lim (largest c "wal.1.adbw"))) " bytes left)")
                   (and (fx= (fx+ (car q) (cdr q)) 6) (fx<= (car q) 2) (fx<= (largest c "wal.1.adbw") lim)))) (c2 (chk "full row WAL: linearizable reads go on" (fx= (lin-read c (list 0 1 2) 1) 0)))
          ;; What docs/db.md says for a damaged node, in a cluster that takes no large write any more.
-         (l (leader-of c (list 0 1 2) 200)) (f (car (others l))) (_k (kill9 (at ns f))) (log (cat (node-dir c f) "/raft_log.bin")) (_d (must-sh "printf x | dd of=\"$1\" bs=1 seek=20 conv=notrunc 2>/dev/null" log)) (r (refuses-p c f "raft_log.bin is damaged"))
+         (l (leader-of c (list 0 1 2))) (f (car (others l))) (_k (kill9 (at ns f))) (log (cat (node-dir c f) "/raft_log.bin")) (_d (must-sh "printf x | dd of=\"$1\" bs=1 seek=20 conv=notrunc 2>/dev/null" log)) (r (refuses-p c f "raft_log.bin is damaged"))
          (x (replace-damaged c ns f 1))
          (rows (same-rows c 400))
          (c3 (chk (cat "full row WAL: a damaged node is replaced by a copy of the leader (" (seen3 c) ")") (and r (not (null (at x 1))) (not (null (at x 2))) (fx>= rows (fx+ 1 (car q))))))
