@@ -2243,6 +2243,62 @@
          (eq (at rm 0) 'ok) (xar-str-contains-p (at rm 1) "def wm(")
          (eq (at ru 0) 'ok) (xar-str-contains-p (at ru 1) "f(auto _)"))))
 
+;; Build `n` independent two-field struct declarations for renderer scaling checks.
+(def- xar-st-scale-structs ((i i64) (n i64) (acc xar-StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (xar-st-scale-structs (fx+ i 1) n
+      (cons (cat "(struct S" (str i) " (a i64) (b str))\n") acc))))
+
+;; Render one parsed program `k` times, requiring non-empty output every time.
+(def- xar-st-scale-render-loop ((src str) forms (lang str) (k i64)) -> bool
+  (if (fx<= k 0)
+    t
+    (and (fx> (len (xar-st-m-rs src forms lang nil)) 0)
+         (xar-st-scale-render-loop src forms lang (fx- k 1)))))
+
+;; Measure the minimum elapsed nanoseconds across `trials` runs of `k` renders.
+(def- xar-st-scale-min-ns ((src str) forms (lang str) (k i64) (trials i64) (best i64)) -> i64 (!io)
+  (if (fx<= trials 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (ok (xar-st-scale-render-loop src forms lang k))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (null ok)
+        -1
+        (let ((d (if (fx< dt 1) 1 dt)))
+          (xar-st-scale-min-ns src forms lang k (fx- trials 1)
+            (if (or (fx< best 0) (fx< d best)) d best)))))))
+
+;; Verify linear scaling: one render of an 8x program takes at most 3x eight renders of the
+;; small program, which a per-declaration rescan of the whole program cannot satisfy.
+(def- xar-st-scale-linear-ok ((small str) (big str) (lang str)) -> bool (!io)
+  (let* ((sf (cdr (xar-parse-lisp small)))
+         (bf (cdr (xar-parse-lisp big)))
+         (_w1 (xar-st-scale-render-loop small sf lang 1))
+         (_w2 (xar-st-scale-render-loop big bf lang 1))
+         (ts (xar-st-scale-min-ns small sf lang 8 3 -1))
+         (tb (xar-st-scale-min-ns big bf lang 1 3 -1)))
+    (and (fx> ts 0) (fx> tb 0) (fx<= (fx* tb 10) (fx* ts 30)))))
+
+;; Rust struct emission must not rescan the symbol table per struct, and a dyn-used trait
+;; must still derive Clone for plain structs while leaving dyn-carrying structs alone.
+(def- xar-st-rust-struct-scale-ok () -> bool (!io)
+  (let* ((dyn-src (cat "(struct Fixed (val i64))\n(struct Holder (d (dyn Source)))\n"
+                       "(trait (Source s) (rd ((x s)) -> i64))\n"
+                       "(impl (Source Fixed) (def rd ((x Fixed)) -> i64 (Fixed-val x)))\n"
+                       "(def f ((d (dyn Source))) -> i64 (rd d))\n"))
+         (dyn-out (xar-st-m-rs dyn-src (cdr (xar-parse-lisp dyn-src)) "rust" nil))
+         (big (xar-st-scale-structs 0 2000 nil)))
+    (xar-st-report "rust-struct-scale"
+      (and (xar-str-contains-p dyn-out "#[derive(Clone)]\npub struct Fixed")
+           (xar-str-contains-p dyn-out "\npub struct Holder")
+           (not (xar-str-contains-p dyn-out "#[derive(Clone)]\npub struct Holder"))
+           (xar-str-contains-p (xar-st-m-rs big (cdr (xar-parse-lisp big)) "rust" nil)
+             "pub struct S1999")
+           (xar-st-scale-linear-ok (xar-st-scale-structs 0 250 nil) big "rust"))
+      "2000 Rust structs scale linearly and dyn Clone derives stay exact")))
+
 (def xar-st-render-malformed () (!io !try)
   (let* ((langs (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin" "compact"))
          (cases (list
@@ -2330,10 +2386,11 @@
                        (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin") "Match error:"))
          (erl-wide-ok (xar-st-erl-wide-ok))
          (wd-ok (xar-st-wide-deep-ok))
+         (scale-ok (xar-st-rust-struct-scale-ok))
          (tr-st-ok (and (xar-st-slash-trait-and-strip-ok) (xar-st-map-fold-ok)))
          (cmp-ok (and (eq (at cr1 0) 'ok) (equal (car (at cr1 1)) cf1)
                       (eq (at cr2 0) 'ok) (equal (car (at cr2 1)) cf2)
-                      dp-ok sh-ok ann-ok vc-ok bd-ok sw-u-ok rec-dot-ok rec-fld-ok erl-wide-ok wd-ok tr-st-ok))
+                      dp-ok sh-ok ann-ok vc-ok bd-ok sw-u-ok rec-dot-ok rec-fld-ok erl-wide-ok wd-ok scale-ok tr-st-ok))
          (ok (and (fx= (len fail) 0) cmp-ok)))
     (xar-st-report "render-malformed"
       ok

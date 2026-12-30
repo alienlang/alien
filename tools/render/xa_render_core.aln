@@ -1750,7 +1750,7 @@
   (if (null ks)
     kw
     (let ((k (car ks)))
-      (if (and (fx> (len k) 11) (equal (sub k 0 11) "__top_type_")
+      (if (and (stringp k) (fx> (len k) 11) (equal (sub k 0 11) "__top_type_")
                (fx> (xar-last-slash-loop k 11 (len k) -1) 0))
         (let* ((base (sub k 11 (len k)))
                (kw1 (xar-top-slash-mark-one base stbl kw))
@@ -1845,7 +1845,7 @@
   (if (null ks)
     (values bases (reverse order))
     (let ((k (car ks)))
-      (if (and (xar-pascal-key-p k) (not (has bases (cat "low: " (xar-pascal-ulow k stbl)))))
+      (if (and (stringp k) (xar-pascal-key-p k) (not (has bases (cat "low: " (xar-pascal-ulow k stbl)))))
         (let ((ul (xar-pascal-ulow k stbl)))
           (xar-pascal-collect (cdr ks) stbl
             (put (put bases (cat "low: " ul) (get stbl k)) (cat "all: " (get stbl k)) t)
@@ -1877,7 +1877,7 @@
   (if (null ks)
     stbl
     (let* ((k (car ks))
-           (hit (if (xar-pascal-key-p k) (get final (xar-pascal-ulow k stbl)) nil)))
+           (hit (if (and (stringp k) (xar-pascal-key-p k)) (get final (xar-pascal-ulow k stbl)) nil)))
       (xar-pascal-apply (cdr ks) (if (null hit) stbl (put stbl k hit)) final))))
 
 ;; Make PascalCase type and variant rendering injective across the whole file so distinct types never

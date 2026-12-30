@@ -2045,18 +2045,22 @@
       (xar-prescan-trait-methods tkey mod-pfx (cdr ms) s2 (cons mlow macc)))))
 
 ;; Register a Wave-T9C `trait` declaration under its canonical key (`ord` or `m/ord`), its PascalCase
-;; base, its method index, and its enclosing module's definition table.
+;; base, its method index, and its module's defs; dyn-used keys use integer key -2, out of source reach.
 (def xar-prescan-trait (f stbl cases mod-pfx)
   (bind (traw _tv) (xar-trait-hdr f)
     (let* ((tlow (string-downcase traw))
            (tkey (if (null mod-pfx) tlow (cat mod-pfx "/" tlow)))
-           (s0 (put (put (put (put (put (put (xar-mod-put-def stbl mod-pfx tlow)
-                                             (cat "__trait_" tkey) f)
-                                        (cat "__trait_pascal_" tkey) (xar-pascal-base-for traw cases))
-                                   (cat "__trait_mod_" tkey) (if (null mod-pfx) "" mod-pfx))
-                              (cat "__trait_base_" tkey) tlow)
-                         "__has_traits" t)
-                    "__has_trait_decl" t))
+           (dyn0 (get stbl -2))
+           (dyn1 (let ((m (if (mapp dyn0) dyn0 (map))))
+                   (if (xar-t18b-trait-is-dyn-p f) (put m tkey t) (del m tkey))))
+           (s0 (put (put (put (put (put (put (put (xar-mod-put-def stbl mod-pfx tlow)
+                                                  (cat "__trait_" tkey) f)
+                                             (cat "__trait_pascal_" tkey) (xar-pascal-base-for traw cases))
+                                        (cat "__trait_mod_" tkey) (if (null mod-pfx) "" mod-pfx))
+                                   (cat "__trait_base_" tkey) tlow)
+                              "__has_traits" t)
+                         "__has_trait_decl" t)
+                    -2 dyn1))
            (syn (xar-trait-synth-names f))
            (s1 (if (null syn)
                  s0

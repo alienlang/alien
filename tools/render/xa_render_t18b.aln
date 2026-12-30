@@ -1177,12 +1177,11 @@
     "#[derive(Clone)]\n"
     ""))
 
-;; Return true when `stbl` records at least one dyn-used trait declaration, skipping non-name keys.
+;; Return true when the prescan recorded a dyn-used trait under integer key -2. Struct emission
+;; asks once per struct, so the check must stay O(1) instead of rescanning every symbol-table key.
 (def- xar-t18b-stbl-has-dyn-p (stbl) -> bool
-  (xar-t18b-any-p (map-keys stbl)
-    (lambda (k) (and (stringp k) (string-eq-at k 0 "__trait_") (not (string-eq-at k 0 "__trait_of_"))
-                     (not (string-eq-at k 0 "__trait_pascal_")) (not (string-eq-at k 0 "__trait_methods_"))
-                     (xar-t18b-trait-is-dyn-p (get stbl k))))))
+  (let ((m (get stbl -2)))
+    (and (mapp m) (fx> (map-len m) 0))))
 
 ;; Adjust Rust bound-call arguments when calling a `&self` method on a dyn-used trait bound (`&recv` for arg 0).
 (def xar-t18b-rust-bound-args ((raw-hd str) vals env stbl)
