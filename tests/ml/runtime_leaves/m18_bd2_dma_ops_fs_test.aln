@@ -46,12 +46,15 @@
 (def- tool-argv ((args (list str))) -> (list str) (!fs-ro !exec)
   (append (list (find-bin "build/alien-run" "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/c_runtime/build_tool.aln") args))
 
-;; Flags that keep every private function of the runtime with the calling convention of the C ABI, and its private variables open to
-;; writes by the program, which GCC would otherwise take for constants. Clang does that only without optimization, so its flags come last.
+;; Flags that keep the private variables of the runtime open to writes by the program, which GCC would otherwise take for constants, and
+;; that describe types without a use in the debug information. build_tool.aln keeps the private functions that the program calls. On
+;; macOS the flags have to keep all of them. Clang does that only without optimization, so its flags come last.
 (def- keep-flags ((cc str) (extra (list str))) -> (list str) !exec
-  (if (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang")
-    (ch/clang-emit-all-decls-flags (list cc) (append (list "-Wall" "-Wextra" "-Werror") extra))
-    (list "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-ipa-reference-addressable")))
+  (let ((mac (s/ends-with (ch/host-target) "-darwin")) (clang (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang")))
+    (cond ((and mac clang) (ch/clang-emit-all-decls-flags (list cc) (append (list "-Wall" "-Wextra" "-Werror") extra)))
+          (clang (ch/unused-type-flags extra))
+          (t (append (cons "-fno-ipa-reference-addressable" (ch/unused-type-flags extra))
+                     (if mac (list "-fkeep-static-functions" "-fkeep-inline-functions") nil))))))
 
 ;; Compiles the runtime in directory inc to obj.
 (def- compile-argv ((cc str) (extra (list str)) (inc str) (defs (list str)) (obj str)) -> (list str) (!fs-ro !exec)

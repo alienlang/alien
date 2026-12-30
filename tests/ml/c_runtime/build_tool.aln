@@ -4,7 +4,10 @@
 ;;; string literals of the program and takes their meaning from the debug information of the compiled runtime.
 ;;;   build_tool.aln runtime <object> <program> <cc> <argument>...
 ;;;     compiles the runtime with the given command and gives each function or variable that the program calls prod_NAME
-;;;     that name in the object, where the program can link to it
+;;;     that name in the object, where the program can link to it. A name that the runtime lacks is an error
+;;;   build_tool.aln runtime-lacking <NAME,...> <object> <program> <cc> <argument>...
+;;;     the same for a runtime that lacks these names with the arguments given, such as AVX-512 functions. The program finds no
+;;;     symbol for them. Every other name is still required
 ;;;   build_tool.aln program <dir> <program> <cc> <runtime object> <link input>...
 ;;;     writes <dir>/c_facts.aln (see c_access.aln), compiles the program into dir and prints its link inputs
 ;;; Run it with --lib-dir lib --lib-dir tests/ml/w31_pure_drivers.
@@ -61,11 +64,29 @@
 
 ;; ---- The runtime ----
 
-;; Compiles the runtime with argv. Then one objcopy renames the symbols and another makes them global, because the GNU tool and
-;; LLVM's disagree on which name counts when both happen at once.
-(def- build-runtime! ((obj str) (program str) (argv (list str))) -> bool (!fs-ro !exec)
-  (let ((objcopy (str (or (sh/which "objcopy") (sh/which "llvm-objcopy") (error "no objcopy"))))
-        (ns (imports (words (append (files program ".aln") (files program ".als"))) (map))) (us (if (darwin?) "_" "")))
+;; Compiles the runtime with argv, whose last word is its source, and gives each function or variable that the program calls prod_NAME
+;; that second, global name. See named-source of ml.cabi_harness for what the compiler drops.
+(def- build-runtime! ((obj str) (program str) (argv (list str)) (lacking (list str))) -> bool (!fs !fs-ro !exec)
+  (let ((all (imports (words (append (files program ".aln") (files program ".als"))) (map))) (back (reverse argv)) (named (cat obj ".c")))
+    (if (darwin?) (build-runtime-darwin! obj all argv)
+      (let ((ns (required all lacking)))
+        (write-file named (ch/named-source (car back) (second-names ns)))
+        (must-run! "compile the C runtime" (append (reverse (cdr back)) (list named "-o" obj)))
+        t))))
+;; ns without the names in lacking. One that the program does not use is an error, so that the list cannot outlive its reason.
+(def- required ((ns (list str)) (lacking (list str))) -> (list str)
+  (cond ((null lacking) ns)
+        ((null (member (car lacking) ns)) (error (cat "the program does not call prod_" (car lacking) ", which it is said to lack")))
+        (t (required (without (car lacking) ns) (cdr lacking)))))
+(def- without ((x str) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) x) (without x (cdr xs))) (t (cons (car xs) (without x (cdr xs))))))
+(def- second-names ((ns (list str))) -> (list str)
+  (if (null ns) nil
+    (cons (cat "prod_" (car ns) "=" (car ns)) (second-names (cdr ns)))))
+;; The same on macOS, where C has no aliases, so argv keeps all static functions. One objcopy renames the symbols and another makes
+;; them global, because the GNU tool and LLVM's disagree on which name counts when both happen at once.
+(def- build-runtime-darwin! ((obj str) (ns (list str)) (argv (list str))) -> bool (!fs-ro !exec)
+  (let ((objcopy (str (or (sh/which "objcopy") (sh/which "llvm-objcopy") (error "no objcopy")))) (us "_"))
     (must-run! "compile the C runtime" (append argv (list "-o" obj)))
     (must-run! "rename" (cons objcopy (append (options "--redefine-sym=" us ns t) (list obj))))
     (must-run! "export" (cons objcopy (append (options "--globalize-symbol=" us ns nil) (list obj))))
@@ -153,6 +174,8 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((av (cdr (sys-argv))) (what (if (fx< (len av) 5) "" (car av))))
     (cond
-      ((equal what "runtime") (build-runtime! (nth 1 av) (nth 2 av) (cdr (cdr (cdr av)))) 0)
+      ((equal what "runtime") (build-runtime! (nth 1 av) (nth 2 av) (cdr (cdr (cdr av))) nil) 0)
+      ((equal what "runtime-lacking")
+       (build-runtime! (nth 2 av) (nth 3 av) (cdr (cdr (cdr (cdr av)))) (without "" (s/split-char (nth 1 av) 44))) 0)
       ((equal what "program") (build-program! (nth 1 av) (nth 2 av) (nth 3 av) (nth 4 av) (cdr (cdr (cdr (cdr (cdr av)))))) 0)
       (t (print-err "usage: see the head of this file") 2))))
