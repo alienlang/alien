@@ -4,9 +4,12 @@
 ;;; Runs alien-ir-verify --ct-check (AIR-L and post-RA MIR, -O1 and -O2) on x86-64 and AArch64 over every function of
 ;;; lib/pki_mods/x509_rsa.aln that computes on secret numbers: the products and remainders behind the load-time checks, and the
 ;;; shift and comparisons of the on-request primality test. PEM decoding, DER parsing and the final conversion to big integers
-;;; are outside this suite. Two mutants of the module that branch on a secret must fail.
+;;; are outside this suite. Two mutants of the module that branch on a secret must fail. A missing or unsafe
+;;; verifier or compiler prints [FAIL] and exits 1; the verifier finds the alien CLI it needs beside the
+;;; resolved compiler or beside itself, so this suite does not require build/alien.
 
 (import sh :as sh)
+(import ct_tool_guard :as guard)
 (import str :as s)
 
 ;; Program that reaches the load-time and on-request checks, so that every checked function is compiled.
@@ -44,10 +47,11 @@
 
 ;; Check the module on both targets, then the two leaking mutants.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
-  (let ((ivf (sh/realpath-existing "build/alien-ir-verify"))
-        (comp (sh/realpath-existing "build/alien-compiler")))
-    (if (or (null ivf) (null comp) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)))
-      (progn (print "[SKIP] x509_rsa_ct_test: build/alien-ir-verify or build/alien-compiler not found") 0)
+  (let* ((r (guard/check-tools "x509_rsa_ct_test" (list "build/alien-ir-verify" "build/alien-compiler")))
+         (ivf (sh/realpath-existing "build/alien-ir-verify"))
+         (comp (sh/realpath-existing "build/alien-compiler")))
+    (if (not (null r))
+      (progn (print r) 1)
       (sh/with-temp-dir "x509-rsa-ct"
         (lambda ((dir str)) -> i64
           (let* ((_w (write-file (cat dir "/probe.aln") (probe-src)))

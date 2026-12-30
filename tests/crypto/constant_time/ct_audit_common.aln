@@ -1,7 +1,7 @@
 ;;; Shared process and result handling for the constant-time audit suites.
 
 (module ct_audit_common
-  (export str-has cwd-abs reg-file-p exe-p in-temp-dir run cli-chk chk sum-groups
+  (export str-has cwd-abs reg-file-p in-temp-dir run cli-chk chk sum-groups
           make-CommandCheck run-command-checks)
 
   ;; A command assertion checks both exit status and its required diagnostic, if any.
@@ -11,20 +11,16 @@
   (def str-has ((s str) (needle str)) -> bool
     (fx>= (string-find s needle 0) 0))
 
-  ;; Resolve suite-relative paths from the actual working directory.
-  (def cwd-abs () -> (? str) !fs-ro
-    (let ((out (sys-getcwd)))
+  ;; Resolve suite-relative paths from the actual working directory; nil when there is no usable one, which
+  ;; includes a deleted directory, where sys-getcwd raises instead of answering.
+  (def cwd-abs () -> (? str) (!fs-ro !try)
+    (let* ((tr (xa-try (lambda () (sys-getcwd)))) (out (if (eq (at tr 0) 'ok) (at tr 1) nil)))
       (if (and (stringp out) (fx> (len out) 0) (fx= (at out 0) 47)) out nil)))
 
   ;; Require a regular file for a repository-root sentinel.
   (def reg-file-p ((path str)) -> bool !fs-ro
     (let ((st (sys-stat path)))
       (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))))
-
-  ;; Require a non-directory with an execute bit for a tool preflight.
-  (def exe-p ((path str)) -> bool !fs-ro
-    (let ((st (sys-stat path)))
-      (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 16384)) (not (fx= (fxand (nth 2 st) 73) 0)))))
 
   ;; Isolate generated fixtures and remove them even when the suite raises.
   (def (in-temp-dir !e) ((template str) (failure str) (thunk (fn (str) (pair (list str) i64) !e))) -> (pair (list str) i64) (!exec !try !e)

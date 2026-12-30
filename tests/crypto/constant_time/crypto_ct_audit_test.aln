@@ -7,9 +7,11 @@
 ;;; ed-expand-seed, acr_tls_crypto/ed-expand-secret, chacha20-poly1305-seal-span, crypto_hpke AES-128/256-GCM/GHASH,
 ;;; and bech32 secret-key encoding), the hex and Base64 codecs that carry keys, every `;; ct-check:` annotation in lib/ (crypto_wl, crypto_wl_ecc and the mobile
 ;;; database sealing keys), plus negative leak-detection controls (including Argon2d data-dependent addressing
-;;; vs Argon2i / Argon2id pass-0 data-independent steps) on both x86-64 and AArch64 at -O1 and -O2.
+;;; vs Argon2i / Argon2id pass-0 data-independent steps) on both x86-64 and AArch64 at -O1 and -O2. A missing
+;;; or unsafe build tool prints [FAIL] and exits 1 before any check runs.
 
 (import sh :as sh)
+(import ct_tool_guard :as guard)
 (import str :as s)
 (import ct_live_specs :as lv)
 
@@ -590,13 +592,12 @@
 
 ;; Run both fixtures on both x86-64 and AArch64 in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
-  (let ((ivf (sh/realpath-existing "build/alien-ir-verify"))
-        (comp (sh/realpath-existing "build/alien-compiler")))
+  (let* ((r (guard/check-tools "crypto_ct_audit_test" (list "build/alien-ir-verify" "build/alien-compiler" "build/alien")))
+         (ivf (sh/realpath-existing "build/alien-ir-verify"))
+         (comp (sh/realpath-existing "build/alien-compiler")))
     (cond
-      ((or (null ivf) (not (sh/safe-exe-p ivf)))
-       (progn (print "[SKIP] crypto_ct_audit_test: build/alien-ir-verify not found") 0))
-      ((or (null comp) (not (sh/safe-exe-p comp)))
-       (progn (print "[SKIP] crypto_ct_audit_test: build/alien-compiler not found") 0))
+      ((not (null r))
+       (progn (print r) 1))
       (t
        (sh/with-temp-dir "crypto-ct-audit"
          (lambda ((dir str)) -> i64

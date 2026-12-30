@@ -128,7 +128,7 @@
         "constant_time/crypto_ct_audit_test.aln" "constant_time/slhdsa_ct_taint_test.aln" "constant_time/x509_rsa_ct_test.aln"
         "constant_time/user_ct_ergonomics_test.aln" "constant_time/ct_trace_test.aln" "constant_time/rt_ct_taint_test.aln"
         "constant_time/jwks_xeddsa_ct_test.aln"
-        "constant_time/secret_codec_ct_test.aln" "constant_time/secret_text_ct_test.aln" "constant_time/ct_eq_callers_test.aln" "constant_time/pq_range_gate_test.aln" "x64_aead_leaf_test.aln" "pqc/mldsa65_leaf_test.aln" "constant_time/noise_hpke_ct_test.aln"
+        "constant_time/secret_codec_ct_test.aln" "constant_time/secret_text_ct_test.aln" "constant_time/ct_eq_callers_test.aln" "constant_time/ct_tool_guard_test.aln" "constant_time/pq_range_gate_test.aln" "x64_aead_leaf_test.aln" "pqc/mldsa65_leaf_test.aln" "constant_time/noise_hpke_ct_test.aln"
         "pqc/pqc_x509_ssh_test.aln" "pqc/slhdsa_test.aln"))
 
 ;; Every *_suite.aln: step 3 runs the first, `tests/run_pkg_test.aln crypto` the others. The *_test.aln sweep never finds
@@ -666,6 +666,8 @@
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SECRET_CODEC_CT_PASSED"))
       ((equal name "x64_aead_leaf_test.aln")
        (step g (cat f " (direct calls of the leaves vs OpenSSL)") (list runner "--lib-dir" "lib" f) "X64_AEAD_LEAF PASS"))
+      ((equal name "constant_time/ct_tool_guard_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "CT_TOOL_GUARD_TEST_PASSED"))
       ((equal name "constant_time/pq_range_gate_test.aln")
        (step g (cat f " (trap in the range gate exits)")
          (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" f "--run" "main") "PQ_RANGE_GATE_PASSED"))
@@ -900,7 +902,7 @@
              (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/constant_time/ct_taint_test.aln" "--run" "main")
              "CT_TAINT_TESTS_PASSED")
            (step-into "Machine-code CT leaf audit tests/crypto/constant_time/ct_leaf_audit_test.aln"
-             (list alien "--strict-types" "-O2" "--file" "tests/crypto/constant_time/ct_leaf_audit_test.aln" "--run" "main")
+             (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/constant_time/ct_leaf_audit_test.aln" "--run" "main")
              "CT_LEAF_AUDIT_PASSED"))))))
 
 ;; Post-quantum ACR TLS / QUIC fixtures run by step 7 (each prints "PASS <name>").

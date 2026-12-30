@@ -7,10 +7,15 @@
 ;;; ML-KEM, ML-DSA, the X25519 hybrid and X-Wing on many keys and at the ends of their input encodings: one lane out of
 ;;; range kills the process. Controls show that the trap works: a lane just outside each side of each gate must die with
 ;;; SIGILL there and must not in the unpatched program, and lanes just inside must pass.
-;;; Prints "PQ_RANGE_GATE_PASSED <n> checks" or "FAIL: <labels>" and raises. Without build/alien, or where the leaves
-;;; do not run (no x86-64 with AVX2), it prints [SKIP] and exits 0.
+;;; Prints "PQ_RANGE_GATE_PASSED <n> checks". This suite starts only build/alien, which finds its compiler
+;;; beside its resolved location, so a build/ holding only a symlinked alien still runs everything. Only
+;;; build/alien is checked for safety, so an unsafe compiler beside it is still used, just as it was before
+;;; the guard existed; no usable compiler fails the guest build. A failed check, a missing or unsafe build/alien, or a working
+;;; directory it cannot determine prints a failure line and raises, so `--run main` exits nonzero. Only a host
+;;; where the leaves do not run (no Linux on x86-64 with AVX2) prints [SKIP] and exits 0.
 
-(import ct_audit_common :only (str-has cwd-abs exe-p in-temp-dir run chk))
+(import ct_tool_guard :as guard)
+(import ct_audit_common :only (str-has cwd-abs in-temp-dir run chk))
 
 ;; Exits of the two leaves (vzeroall; [pop rbx;] xor rax, rax; ret), and the same bytes with `ud2; nop` in front.
 (def- exits () -> (list (pair str str))
@@ -66,13 +71,23 @@
                         (make-load 3 100 "ML-DSA keys") (make-load 4 0 "ML-DSA extremes") (make-load 5 100 "X25519MLKEM768") (make-load 7 100 "X-Wing")) nil))
               35)))))))
 
-;; Suite entry point.
-(def main () -> i64 (!io !fs !exec !try)
-  (let* ((root (cwd-abs)) (alien (if (null root) "" (cat root "/build/alien"))))
-    (cond
-      ((or (null root) (not (exe-p alien))) (progn (print "[SKIP] pq_range_gate_test: build/alien not found") 0))
-      ((not (and (equal (car (run (list "/usr/bin/env" "uname" "-sm"))) "Linux x86_64\n") (str-has (read-file "/proc/cpuinfo") " avx2")))
-       (progn (print "[SKIP] pq_range_gate_test: the leaves need Linux on x86-64 with AVX2") 0))
-      (t (let* ((r (in-temp-dir "pq_range_gate.XXXXXX" "pq_range_gate_test: no temporary directory" (lambda ((dir str)) -> (pair (list str) i64) (check-all alien root dir)))))
-           (if (null (car r)) (progn (print (cat "PQ_RANGE_GATE_PASSED " (str (cdr r)) " checks")) 0)
-             (progn (print (cat "FAIL: " (str (car r)))) (error "pq_range_gate_test failed"))))))))
+;; Preflight the working directory and the build tools, then run the suite; 0 on a pass or on the AVX2 skip.
+(def- run-suite () -> i64 (!io !fs !exec !try)
+  (let ((root (cwd-abs)))
+    (if (null root)
+      (progn (print "[FAIL] pq_range_gate_test: cannot determine the working directory, so run from the repository root") 1)
+      (let* ((r (guard/check-tools "pq_range_gate_test" (list "build/alien")))
+             (alien (cat root "/build/alien")))
+        (cond
+          ((not (null r)) (progn (print r) 1))
+          ((not (and (equal (car (run (list "/usr/bin/env" "uname" "-sm"))) "Linux x86_64\n") (str-has (read-file "/proc/cpuinfo") " avx2")))
+           (progn (print "[SKIP] pq_range_gate_test: the leaves need Linux on x86-64 with AVX2") 0))
+          (t (let ((r (in-temp-dir "pq_range_gate.XXXXXX" "pq_range_gate_test: no temporary directory" (lambda ((dir str)) -> (pair (list str) i64) (check-all alien root dir)))))
+               (if (null (car r))
+                 (progn (print (cat "PQ_RANGE_GATE_PASSED " (str (cdr r)) " checks")) 0)
+                 (progn (print (cat "FAIL: " (str (car r)))) 1)))))))))
+
+;; Typed `--run main` entry point: runs the suite and raises on failure, because a returned 1 would only be
+;; printed while the process still exited 0.
+(def main () -> str (!io !fs !exec !try)
+  (if (fx= (run-suite) 0) "ok" (error "pq_range_gate_test failed")))

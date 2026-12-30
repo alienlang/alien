@@ -1,0 +1,29 @@
+;;; tests/crypto/constant_time/ct_tool_guard.aln -- Checked build-tool preflight for the constant-time suites
+;;;
+;;; check-tools(suite, tools) resolves each named tool and checks it with sh/safe-exe-p. It returns nil when
+;;; every tool is safe, and otherwise returns the line "[FAIL] <suite>: <tool> missing or not safe to run" for
+;;; the first tool that fails; the suite prints that line and exits nonzero before the checks that need that tool. The guard
+;;; checks the tools a suite names, at the paths it names. It does not prove which file a checked tool starts
+;;; by itself, just as nothing did before it existed. The ten suites that import this file all run from the
+;;; repository root with --lib-dir lib, which this file needs for sh.
+
+(module ct_tool_guard
+  (import sh :as sh)
+  (export check-tools)
+
+  ;; The first missing or unsafe tool in tools, or nil when all of them are safe.
+  (def- missing ((tools (list str))) -> (? str) (!exec !fs-ro)
+    (cond
+      ((null tools) nil)
+      (t
+       (let ((r (sh/realpath-existing (car tools))))
+         (if (or (null r) (not (sh/safe-exe-p r)))
+           (car tools)
+           (missing (cdr tools)))))))
+
+  ;; The [FAIL] line for the first missing or unsafe tool, or nil when every tool is safe.
+  (def check-tools ((suite str) (tools (list str))) -> (? str) (!exec !fs-ro)
+    (let ((bad (missing tools)))
+      (if (null bad)
+        nil
+        (cat "[FAIL] " suite ": " bad " missing or not safe to run")))))

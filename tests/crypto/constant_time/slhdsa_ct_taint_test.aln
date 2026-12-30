@@ -8,9 +8,12 @@
 ;;;   3. crypto_slhdsa_internal/slhdsa-xmss-sign-layer:2s (WOTS+ 4x chaining + XMSS TreeHash auth selection)
 ;;;   4. crypto_slhdsa_internal/slhdsa-xmss-node:1s (keygen PK.root XMSS subtree)
 ;;;   5. crypto_slhdsa_hash/slh-prf:2s (slh-shake-prf4/f4/h4 are verified transitively inside Kernels 2-4)
-;;; Plus negative mutation controls for slhdsa-prf-msg, slhdsa-fors-sign, and slhdsa-xmss-sign-layer.
+;;; Plus negative mutation controls for slhdsa-prf-msg, slhdsa-fors-sign, and slhdsa-xmss-sign-layer. A missing
+;;; or unsafe verifier or compiler prints [FAIL] and exits 1; the verifier finds the alien CLI it needs beside
+;;; the resolved compiler or beside itself, so this suite does not require build/alien.
 
 (import sh :as sh)
+(import ct_tool_guard :as guard)
 (import str :as s)
 
 ;; Positive probe source referencing all 4 production SLH-DSA CT kernels + leaf PRFs.
@@ -69,13 +72,12 @@
 
 ;; Run all positive probes (x86-64 + aarch64) and kernel negative controls in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
-  (let ((ivf (sh/realpath-existing "build/alien-ir-verify"))
-        (comp (sh/realpath-existing "build/alien-compiler")))
+  (let* ((r (guard/check-tools "slhdsa_ct_taint_test" (list "build/alien-ir-verify" "build/alien-compiler")))
+         (ivf (sh/realpath-existing "build/alien-ir-verify"))
+         (comp (sh/realpath-existing "build/alien-compiler")))
     (cond
-      ((or (null ivf) (not (sh/safe-exe-p ivf)))
-       (progn (print "[SKIP] slhdsa_ct_taint_test: build/alien-ir-verify not found") 0))
-      ((or (null comp) (not (sh/safe-exe-p comp)))
-       (progn (print "[SKIP] slhdsa_ct_taint_test: build/alien-compiler not found") 0))
+      ((not (null r))
+       (progn (print r) 1))
       (t
        (sh/with-temp-dir "slhdsa-ct"
          (lambda ((dir str)) -> i64

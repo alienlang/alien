@@ -12,9 +12,11 @@
 ;;;   a64      Level A passes in all four, Level B on AArch64; on x86-64 the MIR uses forms Level B does not model.
 ;;;   air      Level A passes in all four; Level B fails closed on unmodeled forms or lost pointer facts.
 ;;; Hardware leaves the routines dispatch to are stubs here; ct_leaf_audit_test.aln audits their machine code.
-;;; Prints "RT_CT_TAINT_PASSED <n> checks"; a missing tool prints [SKIP].
+;;; Prints "RT_CT_TAINT_PASSED <n> checks". A missing or unsafe build tool, or no build/xa_compiler_all.aln,
+;;; prints [FAIL] and exits 1.
 
 (import sh :as sh)
+(import ct_tool_guard :as guard)
 (import str :as s)
 
 ;; Routines that pass both levels in every configuration (p = secret buffer, P = public buffer, a bare index = secret i64).
@@ -136,12 +138,13 @@
 
 ;; Entry point: preflight the tools, then run the suite in a private temporary directory.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
-  (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")))
+  (let* ((r (guard/check-tools "rt_ct_taint_test" (list "build/alien-ir-verify" "build/alien-compiler")))
+         (ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")))
     (cond
-      ((or (null ivf) (not (sh/safe-exe-p ivf)))
-       (progn (print "[SKIP] rt_ct_taint_test: build/alien-ir-verify not found") 0))
-      ((or (null comp) (not (sh/safe-exe-p comp)) (not (sh/file-p "build/xa_compiler_all.aln")))
-       (progn (print "[SKIP] rt_ct_taint_test: build/alien-compiler or build/xa_compiler_all.aln not found") 0))
+      ((not (null r))
+       (progn (print r) 1))
+      ((not (sh/file-p "build/xa_compiler_all.aln"))
+       (progn (print "[FAIL] rt_ct_taint_test: build/xa_compiler_all.aln missing or not a regular file") 1))
       (t
        (let ((fails (sh/with-temp-dir "rt-ct" (lambda ((dir str)) -> (list str) (suite ivf comp dir)))))
          (if (null fails)

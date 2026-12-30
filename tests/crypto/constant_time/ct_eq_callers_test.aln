@@ -16,9 +16,10 @@
 ;;; try-parse-lisp decides where a definition ends: a cut must hold exactly one form, and a leak changes only that form.
 ;;; Scope: the static check reads compiler dumps at -O1 and -O2. -Os is not covered, lengths are public, and what the
 ;;; callers do with a token (the dashboard page and its JSON escaping, HTTP headers) is not checked. A pass is no
-;;; guarantee about timing.
+;;; guarantee about timing. A missing or unsafe build tool prints [FAIL] and exits 1 before any check runs.
 
 (import sh :as sh)
+(import ct_tool_guard :as guard)
 (import str :as s)
 
 ;; A leak put into a copy of lib/<src>: in definition name, from becomes to; every spec must then fail. The copy is
@@ -177,9 +178,10 @@
 
 ;; Write the programs and modules to a temporary directory and run all jobs.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
-  (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")) (alien (sh/realpath-existing "build/alien")))
-    (if (or (null ivf) (null comp) (null alien) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)) (not (sh/safe-exe-p alien)))
-      (progn (print "[SKIP] ct_eq_callers_test: build/alien, build/alien-ir-verify or build/alien-compiler not found") 0)
+  (let* ((r (guard/check-tools "ct_eq_callers_test" (list "build/alien-ir-verify" "build/alien-compiler" "build/alien")))
+         (ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")) (alien (sh/realpath-existing "build/alien")))
+    (if (not (null r))
+      (progn (print r) 1)
       (sh/with-temp-dir "ct-eq-callers"
         (lambda ((dir str)) -> i64
           (let* ((_p (write-file (cat dir "/private_eq.aln") (private-module)))

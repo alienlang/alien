@@ -1,0 +1,87 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/constant_time/ct_tool_guard_test.aln -- Self-test for ct_tool_guard.aln
+;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/constant_time/ct_tool_guard_test.aln
+;;; Prints "CT_TOOL_GUARD_TEST_PASSED <n> checks" and exits 0, or prints one failure line per bad case and exits 1.
+;;; The parent builds three fake build/ trees in a temporary directory and runs its own binary as a child inside
+;;; each tree, so the child checks the same compiled guard code and the same relative build/<tool> paths that a
+;;; suite passes. The child does what a suite does: it prints the guard's line and exits 1, or it prints CHILD_OK
+;;; and exits 0 when the guard returns nil. The cases are three safe tools (mode 0755), a tree whose last tool is
+;;; missing, and a tree whose first tool is mode 0777, so a guard that always succeeds, always fails, or checks
+;;; only one end of the list turns this test red.
+
+(import sh :as sh)
+(import ct_tool_guard :as guard)
+
+;; Child mode: run the guard once on the relative paths a suite passes, and report it as a suite does.
+(def- child () -> i64 (!io !exec !fs-ro)
+  (let ((r (guard/check-tools "guard-self-test" (list "build/alien-ir-verify" "build/alien-compiler" "build/alien"))))
+    (if (null r) (progn (print "CHILD_OK") 0) (progn (print r) 1))))
+
+;; Path of this program's executable, from the name it was started by as resolved here. That needs no procfs,
+;; so the test is not limited to Linux; a bare name found through PATH would not resolve, and that raises
+;; instead of quietly testing something else.
+(def- self-exe () -> str (!io !exec)
+  (let ((path (sh/realpath-existing (car (sys-argv)))))
+    (if (null path) (error "ct_tool_guard_test: cannot find this program's own executable") path)))
+
+;; A fake build tool: a script file with the given mode (three octal digits). Setup failures raise.
+(def- fake ((dir str) (name str) (mode str)) -> i64 (!exec !fs)
+  (let* ((p (cat dir "/" name)) (_w (write-file p "#!/bin/sh\nexit 0\n"))
+         (rc (at (sh/exec-cmd (list "chmod" mode p) "") 0)))
+    (if (fx= rc 0) 0 (error (cat "ct_tool_guard_test: chmod " mode " " p " failed")))))
+
+;; Put name in dir with mode, unless mode is nil, which leaves the tool missing.
+(def- put-tool ((dir str) (name str) (mode (? str))) -> i64 (!exec !fs)
+  (if (null mode) 0 (fake dir name mode)))
+
+;; Build one scenario tree under root and return it; a nil mode means that tool is absent.
+(def- tree ((root str) (name str) (ivf (? str)) (comp (? str)) (alien (? str))) -> str (!exec !fs)
+  (let* ((dir (cat root "/" name)) (build (cat dir "/build")))
+    (if (not (sh/mkdir-p build))
+      (error (cat "ct_tool_guard_test: cannot create " build))
+      (let* ((_a (put-tool build "alien-ir-verify" ivf))
+             (_b (put-tool build "alien-compiler" comp))
+             (_c (put-tool build "alien" alien)))
+        dir))))
+
+;; Run the child in dir and require exactly want-rc and the one line want on stdout, with nothing on stderr.
+;; The failure label, or nil when the child matches.
+(def- expect ((self str) (label str) (dir str) (want-rc i64) (want str)) -> (? str) !exec
+  (let* ((c (sh/exec-in-dir dir (list (cons "CT_TOOL_GUARD_CHILD" "1")) (list self) ""))
+         (rc (at c 0)) (out (at c 1)) (err (at c 2)))
+    (if (and (fx= rc want-rc) (equal out (cat want "\n")) (equal err ""))
+      nil
+      (cat "guard self-test " label ": wanted rc " (str want-rc) " and " want
+           ", got rc " (str rc) " out " out "err " err))))
+
+;; The failure labels among results, in order.
+(def- failures ((rs (list (? str))) (acc (list str))) -> (list str)
+  (if (null rs)
+    (reverse acc)
+    (let ((f (car rs)))
+      (failures (cdr rs) (if (null f) acc (cons f acc))))))
+
+;; Print every failure label.
+(def- print-all ((xs (list str))) -> i64 !io
+  (if (null xs) 0 (progn (print (cat "FAIL " (car xs))) (print-all (cdr xs)))))
+
+;; Build the three scenario trees and run the child in each; one result per case.
+(def- run-parent ((root str)) -> (list (? str)) (!io !exec !fs)
+  (let* ((self (self-exe))
+         (good (tree root "good" "755" "755" "755"))
+         (missing (tree root "missing" "755" "755" nil))
+         (unsafe (tree root "unsafe" "777" "755" "755")))
+    (list (expect self "good" good 0 "CHILD_OK")
+          (expect self "missing" missing 1 "[FAIL] guard-self-test: build/alien missing or not safe to run")
+          (expect self "unsafe" unsafe 1 "[FAIL] guard-self-test: build/alien-ir-verify missing or not safe to run"))))
+
+;;; Entry point: the child when CT_TOOL_GUARD_CHILD is set, else the parent.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (if (not (null (sh/getenv "CT_TOOL_GUARD_CHILD")))
+    (child)
+    (let* ((rs (sh/with-temp-dir "guard-self-test" (lambda ((root str)) -> (list (? str)) (run-parent root))))
+           (fails (failures rs nil)))
+      (if (null fails)
+        (progn (print (cat "CT_TOOL_GUARD_TEST_PASSED " (str (len rs)) " checks")) 0)
+        (progn (print-all fails) 1)))))

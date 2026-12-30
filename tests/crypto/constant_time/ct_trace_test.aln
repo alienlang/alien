@@ -19,9 +19,16 @@
 ;;; A pass is evidence for the secrets that ran, not a proof. x86-64 code is covered by the static checks only; for the hex
 ;;; and Base64 codecs of keys those are in crypto_ct_audit_test.aln.
 ;;; Each operation runs in its own process, up to 8 at a time, and deletes its traces before it ends.
-;;; Prints "CT_TRACE_PASSED <n> checks"; a missing tool prints [SKIP].
+;;; Prints "CT_TRACE_PASSED <n> checks". This suite starts only build/alien, which finds its compiler beside
+;;; its resolved location, so a missing or unsafe build/alien prints [FAIL] and exits 1, while a build/ holding
+;;; only a symlinked alien still runs everything. Only build/alien is checked for safety, so an unsafe
+;;; compiler beside it is still used, just as it was before the guard existed; no usable compiler fails the
+;;; guest builds. A missing
+;;; system tool or no qemu-aarch64 prints [SKIP] for the whole suite and exits 0, because every check here
+;;; traces AArch64 code under the emulator.
 
 (import sh :as sh)
+(import ct_tool_guard :as guard)
 (import str :as s)
 
 ;; Path of the traced guest program.
@@ -422,9 +429,10 @@
 
 ;; Preflight the tools, then run every job.
 (def- run-all () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((tool (missing (list "timeout" "mktemp" "mkfifo" "rm" "split" "gzip" "find" "mkdir" "truncate" "readlink" "sh"))) (qemu (sh/find-qemu-aarch64)))
+  (let* ((r (guard/check-tools "ct_trace_test" (list "build/alien")))
+         (tool (missing (list "timeout" "mktemp" "mkfifo" "rm" "split" "gzip" "find" "mkdir" "truncate" "readlink" "sh"))) (qemu (sh/find-qemu-aarch64)))
     (cond
-      ((not (sh/exec-p "./build/alien")) (progn (print "[SKIP] ct_trace_test: build/alien not found") 0))
+      ((not (null r)) (progn (print r) 1))
       ((not (null tool)) (progn (print (cat "[SKIP] ct_trace_test: " tool " not found")) 0))
       ((null qemu) (progn (print "[SKIP] ct_trace_test: qemu-aarch64 not found") 0))
       (t

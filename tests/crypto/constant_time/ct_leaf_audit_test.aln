@@ -1,7 +1,7 @@
 ;;; tests/crypto/constant_time/ct_leaf_audit_test.aln -- Machine-code constant-time audit of every hand-emitted crypto leaf
 ;;; (alien-ir-verify --ct-leaf)
 ;;;
-;;; Run from the repository root: build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_test.aln --run main
+;;; Run from the repository root: build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/constant_time/ct_leaf_audit_test.aln --run main
 ;;; Compiles one fixture that reaches every hardware leaf (AES-128 ECB, AES-128/256-GCM seal and open,
 ;;; ChaCha20-Poly1305, SHA-256, SHA-512/384, Keccak-f[1600] 1x and 4x, NTT, PQ multiply and ECC) to -g ELF
 ;;; binaries for x86-64 and aarch64-linux, then requires `alien-ir-verify --ct-leaf` to decode and PASS every leaf
@@ -12,9 +12,11 @@
 ;;; architectures (secret branches, secret-indexed loads, divides, unzeroized vector registers and stack slots,
 ;;; unknown opcodes, calls, indirect branches, literal pools, inline data, falling off the end) must FAIL closed,
 ;;; and their zeroized twins must PASS. Prints "CT_LEAF_AUDIT_PASSED <n> checks" or "FAIL: <labels>" (then main
-;;; raises, so the exit status is nonzero); a missing tool prints [SKIP] and exits 0. Uses builtins and sibling audit helpers.
+;;; raises, so the exit status is nonzero). A missing or unsafe build tool prints a [FAIL] line naming it and
+;;; also raises. Uses builtins, sibling audit helpers, and sh through ct_tool_guard.
 
-(import ct_audit_common :only (str-has cwd-abs reg-file-p exe-p in-temp-dir run chk sum-groups
+(import ct_tool_guard :as guard)
+(import ct_audit_common :only (str-has cwd-abs reg-file-p in-temp-dir run chk sum-groups
                                 make-CommandCheck run-command-checks))
 
 ;; Fixture reaching hardware AEAD, hash, PQC and ECC leaves (compiled only, never run).
@@ -3169,15 +3171,14 @@
 
 ;; Entry point: preflight the tools, then run all groups from the repository root.
 (def- run-suite () -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((repo (or (cwd-abs) "."))
+  (let* ((r (guard/check-tools "ct_leaf_audit_test" (list "build/alien-ir-verify" "build/alien" "build/alien-compiler")))
+         (repo (or (cwd-abs) "."))
          (ivf (cat repo "/build/alien-ir-verify"))
          (alien (cat repo "/build/alien"))
          (compiler (cat repo "/build/alien-compiler")))
     (cond
+      ((not (null r)) (progn (print r) 1))
       ((not (reg-file-p (cat repo "/src/xa_comp_aead_x64.aln"))) (progn (print "FAIL: run from the repository root") 1))
-      ((not (exe-p ivf)) (progn (print "[SKIP] ct_leaf_audit_test: build/alien-ir-verify not found") 0))
-      ((not (exe-p alien)) (progn (print "[SKIP] ct_leaf_audit_test: build/alien not found") 0))
-      ((not (exe-p compiler)) (progn (print "[SKIP] ct_leaf_audit_test: build/alien-compiler not found") 0))
       (t
        (let ((r (run-all repo alien ivf compiler)))
          (if (null (car r))

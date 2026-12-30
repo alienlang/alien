@@ -19,13 +19,16 @@
 ;;; field list that does not match the struct layout; synthetic AIR-L and MIR cases cover exact field slots and every
 ;;; write shape that collapses them (dynamic, narrow, unaligned, through the heap pointer).
 ;;; Prints "CT_TAINT_TESTS_PASSED <n> checks" or "FAIL: <labels>" (then main raises, so the exit status is nonzero);
-;;; a missing tool prints [SKIP] and exits 0. Uses builtins, siblings ct_taint_zc_cases, ct_live_specs and ct_kem_specs, and sh for the one pair of
+;;; a missing or unsafe build tool prints a [FAIL] line naming it and raises the same way. The suite needs
+;;; build/alien too, because ct_taint_zc_cases starts ./build/alien itself to build a live value check; that
+;;; is also where the documented command launches the suite from. Uses builtins, siblings ct_taint_zc_cases, ct_live_specs and ct_kem_specs, and sh for the tool guard and the one pair of
 ;;; verifier runs that go side by side, under --strict-types.
 
 (import ct_taint_zc_cases :as zc)
 (import ct_live_specs :as lv)
 (import ct_kem_specs :as km)
 (import sh :as sh)
+(import ct_tool_guard :as guard)
 
 ;; True iff needle occurs in s.
 (def- str-has ((s str) (needle str)) -> bool
@@ -44,11 +47,6 @@
 (def- reg-file-p ((path str)) -> bool !fs-ro
   (let ((st (sys-stat path)))
     (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))))
-
-;; True iff path is a non-directory with at least one execute bit.
-(def- exe-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 16384)) (not (fx= (fxand (nth 2 st) 73) 0)))))
 
 ;; Create a private temporary directory, run thunk on it under xa-try, remove it, and re-raise thunk errors.
 (def- (in-temp-dir !e) ((thunk (fn (str) (pair (list str) i64) !e))) -> (pair (list str) i64) (!exec !try !e)
@@ -3508,16 +3506,16 @@
 (def- sum-groups ((gs (list (pair (list str) i64))) (fails (list str)) (n i64)) -> (pair (list str) i64)
   (if (null gs) (cons fails n) (sum-groups (cdr gs) (append fails (car (car gs))) (fx+ n (cdr (car gs))))))
 
-;; Entry point: preflight the verifier and compiler, then run all groups from the repository root.
+;; Entry point: preflight the build tools, then run all groups from the repository root.
 (def- run-suite () -> i64 (!io !fs-ro !fs !exec !actors !try)
-  (let* ((repo (or (cwd-abs) "."))
+  (let* ((r (guard/check-tools "ct_taint_test" (list "build/alien-ir-verify" "build/alien-compiler" "build/alien")))
+         (repo (or (cwd-abs) "."))
          (ivf (cat repo "/build/alien-ir-verify"))
          (comp (cat repo "/build/alien-compiler")))
     (cond
+      ((not (null r)) (progn (print r) 1))
       ((not (reg-file-p (cat repo "/lib/crypto_scalar25519.aln")))
        (progn (print "FAIL: run from the repository root") 1))
-      ((not (exe-p ivf)) (progn (print "[SKIP] ct_taint_test: build/alien-ir-verify not found") 0))
-      ((not (exe-p comp)) (progn (print "[SKIP] ct_taint_test: build/alien-compiler not found") 0))
       (t
        (let ((r (run-all repo ivf comp)))
          (if (null (car r))

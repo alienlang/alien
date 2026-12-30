@@ -727,7 +727,7 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 build/alien --file prog.aln --bin prog -g [--target aarch64-linux]
 build/alien-ir-verify --ct-leaf prog
 build/alien-ir-verify --ct-leaf-hex "488b07 4885c0 7400 c3"            # fails: secret jz
-build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_test.aln --run main   # 1,342 checks
+build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/constant_time/ct_leaf_audit_test.aln --run main   # 1,342 checks
 ```
 
 ---
