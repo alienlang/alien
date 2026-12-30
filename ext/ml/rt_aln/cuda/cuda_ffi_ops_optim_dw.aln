@@ -26,11 +26,21 @@
   (def- ops-beta-ok? ((u int) (one bool)) -> bool
     (and (ops-f32-nonneg? u)
          (or (< u 1065353216) (= u 2147483648) (and one (= u 1065353216)))))
-  ;; The hyperparameters every optimizer shares.
+  ;; True when the binary32 product of two patterns stays finite. The
+  ;; binary64 product of two binary32 values is exact, so narrowing it
+  ;; back rounds the way C's float multiplication does, overflow and
+  ;; subnormals included.
+  (def- ops-f32-mul-finite? ((a int) (b int)) -> bool
+    (ops-f32-finite? (f64->f32-bits (f64* (f32-bits->f64 a) (f32-bits->f64 b)))))
+  ;; The hyperparameters every optimizer shares. The learning rate and
+  ;; the weight decay also have to multiply to a finite float, so a
+  ;; huge rate with a real decay refuses instead of decaying by
+  ;; infinity.
   (def- ops-hyper-ok? ((bs (list int)) (beta2-one bool)) -> bool
     (and (= (ops-n-of bs) 5) (ops-f32-nonneg? (ops-at-n 0 bs)) (ops-beta-ok? (ops-at-n 1 bs) nil)
          (ops-beta-ok? (ops-at-n 2 bs) beta2-one) (ops-f32-positive? (ops-at-n 3 bs))
-         (ops-f32-nonneg? (ops-at-n 4 bs))))
+         (ops-f32-nonneg? (ops-at-n 4 bs))
+         (ops-f32-mul-finite? (ops-at-n 0 bs) (ops-at-n 4 bs))))
 
   ;; Session gate of the optimizers: poison, backend, then capture.
   (def- optim-session ((s OpsSession) (op str)) -> OpsResult
@@ -547,7 +557,8 @@
                            z1))
                     ((not (and (> cols 0) (<= n 2147483647) (= (ops-n-of bits) 3) (ops-f32-nonneg? (ops-at-n 0 bits))
                                (ops-f32-positive? (ops-at-n 1 bits))
-                               (ops-f32-nonneg? (ops-at-n 2 bits))))
+                               (ops-f32-nonneg? (ops-at-n 2 bits))
+                               (ops-f32-mul-finite? (ops-at-n 0 bits) (ops-at-n 2 bits))))
                      (ops-keep (ops-inval (cat "ERR_INVALID_ARG rowwise_adagrad_step: "
                                        "invalid dimensions or hyperparameters")) z1))
                     (t (optim-exec d z1 s "rowwise_adagrad_step"

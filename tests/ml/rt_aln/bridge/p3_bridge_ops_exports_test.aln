@@ -1,0 +1,1215 @@
+;;; Raw-pointer tests for the 21 Phase-3 ops bridge symbols.
+;;;
+;;; Every caller object is real C memory at the published offsets. The
+;;; mocks only stand in for engine drivers, so descriptor decoding,
+;;; refusal order, output cells and the CPU reference writes all run for
+;;; real. A check names its expected and actual values when it fails.
+
+(import bridge.libalien_ml_rt_ops_exports :as x)
+(import bridge.libalien_ml_rt_ops_collectives :as col)
+(import cuda_ffi_ops_bridge :as b)
+(import cuda_quant_core :as qcore)
+(import cuda_runtime :as crt)
+(import cuda_ffi_swish_ln :as sw)
+(import hopper_ffi_fp8_lt :as h)
+(import dist_nccl_core :as dist)
+(import hopper_wgmma_ctx :only (Sm90))
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i64) (flags i64) (fd i64) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i64)) -> i64)
+(extern-c c-fork "fork" () -> i64)
+(extern-c c-waitpid "waitpid" ((pid i64) (status c-ptr) (opts i64)) -> i64)
+(extern-c c-exit "_exit" ((code i64)) -> void)
+
+;; One mutable mock cell, shared by the driver mocks below.
+(struct Cell (handle i64))
+
+;; Reads a mock's state map.
+(def- state ((d Cell)) -> any !ffi (ffi-handle-get (cell-handle d)))
+;; Replaces a mock's state map.
+(def- state! ((d Cell) (m any)) -> bool !ffi (ffi-handle-set (cell-handle d) m) t)
+;; One state field.
+(def- getf ((d Cell) (k str)) -> any !ffi (get (state d) k))
+;; Sets one state field.
+(def- setf! ((d Cell) (k str) (v any)) -> bool !ffi (state! d (put (state d) k v)))
+;; A fresh mock cell around a state map.
+(def- cell ((m any)) -> Cell !ffi (make-cell (ffi-handle-new m)))
+;; Appends one logged call, newest first.
+(def- log! ((d Cell) (v any)) -> bool !ffi (setf! d "log" (cons v (getf d "log"))))
+;; The log in call order.
+(def- calls ((d Cell)) -> any !ffi (reverse (getf d "log")))
+
+;; Records one check in the tally cell.
+(def- chk ((q Cell) (name str) (ok bool)) -> bool !ffi
+  (setf! q "n" (+ (getf q "n") 1))
+  (if ok t (setf! q "bad" (cons name (getf q "bad")))))
+;; Checks equality and keeps both values in a failure name.
+(def- eq! ((q Cell) (name str) (got any) (want any)) -> bool !ffi
+  (chk q (cat name " got=" (format-sexp got) " want=" (format-sexp want)) (equal got want)))
+;; Status of a paired engine answer.
+(def- rc ((r any)) -> any (b/opsresult-status (car r)))
+;; Status of a plain bridge result.
+(def- src ((r b/OpsResult)) -> i64 (b/opsresult-status r))
+
+;; Zeroed caller memory.
+(def- alloc ((n i64)) -> int !ffi (c-calloc 1 n))
+;; Writes one 64-bit field.
+(def- put64 ((p int) (off i64) (v int)) -> bool !ffi (ffi-write-u64 p off v) t)
+;; Writes one signed 64-bit field.
+(def- puti ((p int) (off i64) (v int)) -> bool !ffi (ffi-write-i64 p off v) t)
+;; Writes one 32-bit field.
+(def- put32 ((p int) (off i64) (v int)) -> bool !ffi (ffi-write-i32 p off v) t)
+;; Writes a NUL-terminated mode string and returns it.
+(def- cstr ((text str)) -> int !ffi
+  (let ((p (alloc (fx+ (len text) 1)))) (ffi-write-bytes p (len text) text) p))
+;; Binary32 bits of a small positive float.
+(def- f32 ((v f64)) -> int (f64->f32-bits v))
+;; A live binding snapshot.
+(def- live ((cuda bool)) -> col/OpsBinding (col/make-opsbinding 0 "" cuda 0))
+;; A closed binding snapshot.
+(def- closed-bind () -> col/OpsBinding
+  (col/make-opsbinding -3 "ERR_CLOSED session is not live" nil 0))
+
+;; ---- OpsDriver mock ----
+
+;; A CPU session unless a test changes the snapshot fields.
+(def- ops-mock () -> Cell !ffi
+  (cell (map "log" nil "slots" (map) "cuda" nil "loaded" nil "poisoned" nil
+             "capturing" nil "metal" nil "fail" "" "fail-status" 0 "fail-cuda" 0)))
+;; The session snapshot this mock describes.
+(def- ops-session ((d Cell)) -> b/OpsSession !ffi
+  (b/make-opssession 42 (getf d "cuda") (getf d "loaded") (getf d "poisoned")
+                     (getf d "capturing") nil (getf d "metal") nil nil nil t nil 4096))
+;; Adds one tensor at a private address.
+(def- ops-ten! ((d Cell) (handle int) (dt i64) (n int)) -> bool !ffi
+  (setf! d "slots" (put (getf d "slots") handle
+                     (b/make-opsslot t handle dt n (* n (b/ops-dtype-size dt))
+                                     (* n (b/ops-dtype-size dt))
+                                     (+ 1048576 (* handle 65536))
+                                     (if (getf d "cuda") 16 0)))))
+
+(impl (b/OpsDriver Cell !ffi)
+  (def ops-enter ((d Cell) (token int) (_closed bool)) -> (pair b/OpsResult b/OpsSession) !ffi
+    (log! d (list "enter" token))
+    (if (= token 777) (cons (b/ops-ok) (ops-session d))
+      (cons (b/ops-err -3 "ERR_CLOSED session is not live") (b/ops-session-empty))))
+  (def ops-capture-state ((_d Cell)) -> i64 !ffi 0)
+  (def ops-lookup ((d Cell) (handle int) (_peek bool)) -> b/OpsSlot !ffi
+    (or (get (getf d "slots") handle) (b/ops-slot-absent)))
+  (def ops-plan ((_d Cell) (_id int)) -> b/OpsPlan !ffi (b/ops-plan-absent))
+  (def ops-exec ((d Cell) (op str) (args (list int)) (text str)) -> b/OpsReply !ffi
+    (log! d (list op args text))
+    (cond ((equal (getf d "fail") op)
+           (setf! d "fail" "")
+           (b/make-opsreply (getf d "fail-cuda") (getf d "fail-status")
+                            "ERR_CUDA" "mock failure" 0 nil nil))
+          ((or (equal op "paged_attn") (equal op "qgemm"))
+           (b/make-opsreply 0 0 "" "" 7777 nil nil))
+          ((equal op "shampoo_create") (b/make-opsreply 0 0 "" "" 55 nil nil))
+          (t (b/make-opsreply 0 0 "" "" 0 nil nil))))
+  (def ops-poison ((d Cell)) -> bool !ffi (setf! d "poisoned" t))
+  (def ops-join-async ((_d Cell)) -> i64 !ffi 0)
+  (def ops-sync ((_d Cell) (_stream int)) -> i64 !ffi 0)
+  (def ops-free ((_d Cell) (_handle int)) -> bool !ffi t))
+
+;; The logged engine calls, without session entries.
+(def- engine-calls ((xs any)) -> any
+  (cond ((null xs) nil)
+        ((equal (car (car xs)) "enter") (engine-calls (cdr xs)))
+        (t (cons (car xs) (engine-calls (cdr xs))))))
+;; Names of the engine calls in order.
+(def- call-names ((xs any)) -> any
+  (if (null xs) nil (cons (car (car xs)) (call-names (cdr xs)))))
+
+;; Paged attention and QGEMM: raw arrays, order and output cells.
+(def- test-inference ((q Cell)) -> bool !ffi
+  (let* ((d (ops-mock)) (z (b/ops-state-new)) (hs (alloc 72)) (out (alloc 8))
+         (mode (cstr "fp8")))
+    (put64 hs 0 11) (put64 hs 8 12) (put64 hs 16 13) (put64 hs 24 14)
+    (put64 hs 32 15) (put64 hs 40 16) (put64 hs 48 17) (put64 hs 56 18)
+    (put64 hs 64 19) (put64 out 0 999)
+    (eq! q "paged null hs" (rc (x/bridge-paged-attn-step d z 0 0 0 1 2 1 4 1 0.5 out)) -1)
+    (eq! q "paged null out" (rc (x/bridge-paged-attn-step d z 777 hs 0 1 2 1 4 1 0.5 0)) -1)
+    (eq! q "paged negative tokens" (rc (x/bridge-paged-attn-step d z 777 hs -1 1 2 1 4 1 0.5 out)) -1)
+    (eq! q "paged no entry on bad args" (calls d) nil)
+    (eq! q "paged closed" (rc (x/bridge-paged-attn-step d z 0 hs 0 1 2 1 4 1 0.5 out)) -3)
+    (eq! q "paged poisoned state"
+         (rc (x/bridge-paged-attn-step d (b/make-opsstate t nil 1 nil 0) 777 hs 0 1 2 1 4 1 0.5 out)) -10)
+    (put64 hs 40 0)
+    (eq! q "paged stale seq_lens slot" (rc (x/bridge-paged-attn-step d z 777 hs 0 1 2 1 4 1 0.5 out)) -7)
+    (put64 hs 40 16)
+    (setf! d "log" nil)
+    (eq! q "paged decode only" (rc (x/bridge-paged-attn-step d z 777 hs 0 2 3 1 5 7 0.5 out)) 0)
+    (eq! q "paged output cell" (ffi-read-u64 out 0) 7777)
+    (eq! q "paged slot layout and causal"
+         (cadr (car (engine-calls (calls d))))
+         (list 11 12 13 14 15 16 17 18 19 0 2 3 1 5 1 (f32 0.5)))
+    (setf! d "log" nil)
+    (eq! q "paged append first" (rc (x/bridge-paged-attn-step d z 777 hs 3 1 2 1 4 0 0.5 out)) 0)
+    (eq! q "paged call order" (call-names (engine-calls (calls d))) '("kv_pool_apply" "paged_attn"))
+    (setf! d "fail" "kv_pool_apply") (setf! d "fail-status" -11) (setf! d "log" nil)
+    (eq! q "paged pool failure" (rc (x/bridge-paged-attn-step d z 777 hs 3 1 2 1 4 0 0.5 out)) -11)
+    (eq! q "paged pool failure stops" (call-names (engine-calls (calls d))) '("kv_pool_apply"))
+    (eq! q "qgemm null mode" (rc (x/bridge-qgemm-step d z 0 0 1 2 3 4 5 6 out)) -1)
+    (eq! q "qgemm null out" (rc (x/bridge-qgemm-step d z 777 mode 1 2 3 4 5 6 0)) -1)
+    (eq! q "qgemm empty mode" (rc (x/bridge-qgemm-step d z 777 (cstr "") 1 2 3 4 5 6 out)) -1)
+    (eq! q "qgemm long mode"
+         (rc (x/bridge-qgemm-step d z 777 (cstr "123456789012345678901234567890123") 1 2 3 4 5 6 out)) -1)
+    (chk q "qgemm long mode text"
+         (s/contains (b/opsresult-msg (car (x/bridge-qgemm-step d z 777 (cstr "123456789012345678901234567890123") 1 2 3 4 5 6 out))) "1..32"))
+    (chk q "qgemm control mode"
+         (s/contains (b/opsresult-msg (car (x/bridge-qgemm-step d z 777 (cstr "fp 8") 1 2 3 4 5 6 out))) "control"))
+    (eq! q "qgemm closed" (rc (x/bridge-qgemm-step d z 0 mode 1 2 3 4 5 6 out)) -3)
+    (eq! q "qgemm poisoned"
+         (rc (x/bridge-qgemm-step d (b/make-opsstate t nil 1 nil 0) 777 mode 1 2 3 4 5 6 out)) -10)
+    (eq! q "qgemm stale handle" (rc (x/bridge-qgemm-step d z 777 mode 1 0 3 4 5 6 out)) -7)
+    (setf! d "log" nil)
+    (eq! q "qgemm success" (rc (x/bridge-qgemm-step d z 777 mode 21 22 23 4 5 6 out)) 0)
+    (eq! q "qgemm engine args" (car (engine-calls (calls d))) (list "qgemm" '(21 22 23 4 5 6) "fp8"))
+    (eq! q "qgemm 32 byte mode"
+         (rc (x/bridge-qgemm-step d z 777 (cstr "12345678901234567890123456789012") 1 2 3 4 5 6 out)) 0)
+    (test-qgemm-guard q d z out)))
+
+;; A mode with no NUL in the last 33 bytes before a guard page, tried
+;; in a child. Reading past C's 33-byte bound faults there, so a
+;; strnlen bound of 4096 can't pass this by returning the same length
+;; refusal, and the suite still names the check.
+(def- test-qgemm-guard ((q Cell) (d Cell) (z b/OpsState) (out int)) -> bool !ffi
+  (let* ((base (c-mmap 0 8192 3 34 -1 0)) (mode (- (+ base 4096) 33))
+         (status (alloc 8)))
+    (c-mprotect (+ base 4096) 4096 0)
+    (ffi-write-bytes mode 33 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    (let ((pid (c-fork)))
+      (if (fx= pid 0)
+        (c-exit (if (fx= (rc (x/bridge-qgemm-step d z 777 mode 1 2 3 4 5 6 out)) -1) 0 3))
+        (c-waitpid pid status 0))
+      (eq! q "qgemm strnlen stops at 33" (ffi-read-u32 status 0) 0))))
+
+;; Adam options with one field changed from a valid base.
+(def- adam-cell ((v3 bool) (off i64) (value int)) -> int !ffi
+  (let ((p (alloc 48)))
+    (put32 p 0 (f32 0.001)) (put32 p 4 (f32 0.9)) (put32 p 8 (f32 0.999))
+    (put32 p 12 (f32 0.000001)) (put32 p 16 (f32 0.01)) (put32 p 20 (f32 2.0))
+    (put32 p 24 (f32 0.25)) (put32 p 28 (f32 4.0)) (put64 p 32 3)
+    (if (fx>= off 0) (if (fx= off 32) (put64 p 32 value) (put32 p off value)) nil)
+    p))
+
+;; Adam, Shampoo and rowwise Adagrad through their real option structs.
+(def- test-optimizers ((q Cell)) -> bool !ffi
+  (let* ((d (ops-mock)) (z (b/ops-state-new)) (good (adam-cell nil -1 0))
+         (nan 2143289344) (inf 2139095040))
+    (ops-ten! d 1 0 8) (ops-ten! d 2 8 8) (ops-ten! d 3 0 8)
+    (ops-ten! d 4 0 8) (ops-ten! d 5 0 8) (ops-ten! d 6 0 8)
+    (ops-ten! d 7 0 7) (ops-ten! d 8 2 8)
+    (eq! q "adam closed wins null opts" (rc (x/bridge-adam-clippy-step d z 0 1 2 3 4 5 6 0)) -3)
+    (eq! q "adam null opts" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 0)) -1)
+    (eq! q "adam stale" (rc (x/bridge-adam-clippy-step d z 777 99 2 3 4 5 6 good)) -7)
+    (eq! q "adam stale wins bad opts"
+         (rc (x/bridge-adam-clippy-step d z 777 99 2 3 4 5 6 (adam-cell nil 0 nan))) -7)
+    (eq! q "adam dtype" (rc (x/bridge-adam-clippy-step d z 777 1 2 8 4 5 6 good)) -8)
+    (eq! q "adam numel" (rc (x/bridge-adam-clippy-step d z 777 1 2 7 4 5 6 good)) -1)
+    (eq! q "adam alias" (rc (x/bridge-adam-clippy-step d z 777 1 2 1 4 5 6 good)) -1)
+    (eq! q "adam nan lr" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 (adam-cell nil 0 nan))) -1)
+    (eq! q "adam inf lr" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 (adam-cell nil 0 inf))) -1)
+    (eq! q "adam negative lr"
+         (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 (adam-cell nil 0 (+ 2147483648 (f32 0.001))))) -1)
+    (eq! q "adam beta1 one" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 (adam-cell nil 4 (f32 1.0)))) -1)
+    (eq! q "adam beta2 one ok" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 (adam-cell nil 8 (f32 1.0)))) 0)
+    (eq! q "adam eps zero" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 (adam-cell nil 12 0))) -1)
+    (eq! q "adam step zero" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 (adam-cell nil 32 0))) -1)
+    (eq! q "adam poisoned"
+         (rc (x/bridge-adam-clippy-step d (b/make-opsstate t nil 1 nil 0) 777 1 2 3 4 5 6 good)) -10)
+    (setf! d "log" nil)
+    (eq! q "adam success" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 good)) 0)
+    (eq! q "adam engine receipt distinct fields" (car (engine-calls (calls d)))
+         (list "adam_clippy_step"
+               (list 1 3 4 5 2 6 8 0 (f32 0.001) (f32 0.9) (f32 0.999) (f32 0.000001)
+                     (f32 0.01) (f32 2.0) (f32 0.25) (f32 4.0) 3 0) ""))
+    (let ((huge (adam-cell nil 0 2139095039)))
+      (put32 huge 16 (f32 10.0))
+      (eq! q "adam lr times decay overflow"
+           (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 huge)) -1)
+      (put32 huge 16 (f32 1.0))
+      (eq! q "adam flt max times one" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 huge)) 0))
+    (eq! q "adam optional handles" (rc (x/bridge-adam-clippy-step d z 777 1 0 3 4 5 0 good)) 0)
+    (eq! q "v3 flags" (rc (x/bridge-adam-clippy-v3-step d z 777 1 2 3 4 5 6 (adam-cell t 40 2))) -1)
+    (eq! q "v3 reserved" (rc (x/bridge-adam-clippy-v3-step d z 777 1 2 3 4 5 6 (adam-cell t 44 1))) -1)
+    (eq! q "v3 tensorwise" (rc (x/bridge-adam-clippy-v3-step d z 777 1 2 3 4 5 6 (adam-cell t 40 1))) 0)
+    (eq! q "v3 closed" (rc (x/bridge-adam-clippy-v3-step d z 0 1 2 3 4 5 6 good)) -3)
+    (setf! d "metal" t)
+    (eq! q "adam metal unsupported" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 good)) -9)
+    (setf! d "metal" nil) (setf! d "cuda" t) (setf! d "loaded" t) (setf! d "capturing" t)
+    (eq! q "adam capture unsupported" (rc (x/bridge-adam-clippy-step d z 777 1 2 3 4 5 6 good)) -9)
+    (setf! d "cuda" nil) (setf! d "loaded" nil) (setf! d "capturing" nil)
+    (test-shampoo q d)
+    (test-rowwise q d)))
+
+;; Shampoo options with one field changed.
+(def- shampoo-cell ((off i64) (value int)) -> int !ffi
+  (let ((p (alloc 28)))
+    (put32 p 0 (f32 0.001)) (put32 p 4 (f32 0.9)) (put32 p 8 (f32 0.999))
+    (put32 p 12 (f32 0.000002)) (put32 p 16 (f32 0.03)) (put32 p 20 1) (put32 p 24 7)
+    (if (fx>= off 0) (put32 p off value) nil) p))
+
+;; The full Shampoo lifecycle, including a double destroy.
+(def- test-shampoo ((q Cell) (d Cell)) -> bool !ffi
+  (let* ((z (b/ops-state-new)) (out (alloc 8)) (good (shampoo-cell -1 0)))
+    (ops-ten! d 31 0 16) (ops-ten! d 32 0 16) (ops-ten! d 33 0 15)
+    (eq! q "shampoo null out" (rc (x/bridge-shampoo-create d z 777 4 4 0 0 1 0)) -1)
+    (put64 out 0 999)
+    (eq! q "shampoo closed" (rc (x/bridge-shampoo-create d z 0 4 4 0 0 1 out)) -3)
+    (eq! q "shampoo closed zeroes out" (ffi-read-u64 out 0) 0)
+    (eq! q "shampoo rows zero" (rc (x/bridge-shampoo-create d z 777 0 4 0 0 1 out)) -1)
+    (eq! q "shampoo block large" (rc (x/bridge-shampoo-create d z 777 4 4 1025 0 1 out)) -1)
+    (eq! q "shampoo rank world" (rc (x/bridge-shampoo-create d z 777 4 4 0 1 1 out)) -1)
+    (eq! q "shampoo world zero" (rc (x/bridge-shampoo-create d z 777 4 4 0 0 0 out)) -1)
+    (eq! q "shampoo poisoned"
+         (rc (x/bridge-shampoo-create d (b/make-opsstate t nil 1 nil 0) 777 4 4 0 0 1 out)) -10)
+    (setf! d "log" nil)
+    (let* ((c (x/bridge-shampoo-create d z 777 2 8 4 0 1 out)) (id (ffi-read-u64 out 0))
+           (z1 (cdr c)))
+      (eq! q "shampoo create" (rc c) 0)
+      (chk q "shampoo handle written" (> id 0))
+      (eq! q "shampoo create receipt" (car (engine-calls (calls d)))
+           (list "shampoo_create" '(2 8 4 0 1) ""))
+      (setf! d "log" nil)
+      (eq! q "shampoo step null opts first" (rc (x/bridge-shampoo-step d z1 0 id 31 32 0)) -1)
+      (eq! q "shampoo step closed" (rc (x/bridge-shampoo-step d z1 0 id 31 32 good)) -3)
+      (eq! q "shampoo step stale state" (rc (x/bridge-shampoo-step d z1 777 99999 31 32 good)) -7)
+      (eq! q "shampoo step stale tensor" (rc (x/bridge-shampoo-step d z1 777 id 99 32 good)) -7)
+      (eq! q "shampoo step shape" (rc (x/bridge-shampoo-step d z1 777 id 33 32 good)) -1)
+      (eq! q "shampoo graft" (rc (x/bridge-shampoo-step d z1 777 id 31 32 (shampoo-cell 20 2))) -1)
+      (eq! q "shampoo root iterations"
+           (rc (x/bridge-shampoo-step d z1 777 id 31 32 (shampoo-cell 24 65))) -1)
+      (eq! q "shampoo root 64 ok"
+           (rc (x/bridge-shampoo-step d z1 777 id 31 32 (shampoo-cell 24 64))) 0)
+      (eq! q "shampoo nan lr"
+           (rc (x/bridge-shampoo-step d z1 777 id 31 32 (shampoo-cell 0 2143289344))) -1)
+      (let ((huge (shampoo-cell 0 2139095039)))
+        (put32 huge 16 (f32 10.0))
+        (eq! q "shampoo lr times decay overflow"
+             (rc (x/bridge-shampoo-step d z1 777 id 31 32 huge)) -1))
+      (setf! d "log" nil)
+      (let ((s1 (x/bridge-shampoo-step d z1 777 id 31 32 good)))
+        (eq! q "shampoo step" (rc s1) 0)
+        (eq! q "shampoo step receipt distinct fields"
+             (cdr (car (engine-calls (calls d))))
+             (list (list 55 31 32 (f32 0.001) (f32 0.9) (f32 0.999) (f32 0.000002)
+                         (f32 0.03) 1 7) ""))
+        (eq! q "shampoo changed beta"
+             (rc (x/bridge-shampoo-step d (cdr s1) 777 id 31 32 (shampoo-cell 4 (f32 0.8)))) -1)
+        (let ((gone (x/bridge-shampoo-destroy d (cdr s1) 777 id)))
+          (eq! q "shampoo destroy" (rc gone) 0)
+          (eq! q "shampoo double destroy" (rc (x/bridge-shampoo-destroy d (cdr gone) 777 id)) -7)
+          (eq! q "shampoo destroy closed" (rc (x/bridge-shampoo-destroy d z1 0 id)) -3))))))
+
+;; Rowwise Adagrad shapes, dtypes and scalar floats.
+(def- test-rowwise ((q Cell) (d Cell)) -> bool !ffi
+  (let ((z (b/ops-state-new)))
+    (ops-ten! d 41 0 12) (ops-ten! d 42 0 3) (ops-ten! d 43 3 2) (ops-ten! d 44 0 8)
+    (ops-ten! d 45 0 0) (ops-ten! d 46 0 2)
+    (eq! q "rowwise closed" (rc (x/bridge-rowwise-adagrad-step d z 0 41 42 43 44 3 4 2 0.1 0.001 0.0)) -3)
+    (eq! q "rowwise poisoned"
+         (rc (x/bridge-rowwise-adagrad-step d (b/make-opsstate t nil 1 nil 0) 777 41 42 43 44 3 4 2 0.1 0.001 0.0)) -10)
+    (eq! q "rowwise stale" (rc (x/bridge-rowwise-adagrad-step d z 777 99 42 43 44 3 4 2 0.1 0.001 0.0)) -7)
+    (eq! q "rowwise index dtype" (rc (x/bridge-rowwise-adagrad-step d z 777 41 42 46 44 3 4 2 0.1 0.001 0.0)) -8)
+    (eq! q "rowwise shape" (rc (x/bridge-rowwise-adagrad-step d z 777 41 42 43 44 3 4 3 0.1 0.001 0.0)) -1)
+    (eq! q "rowwise alias" (rc (x/bridge-rowwise-adagrad-step d z 777 41 42 43 41 3 4 2 0.1 0.001 0.0)) -1)
+    (eq! q "rowwise nan lr"
+         (rc (x/bridge-rowwise-adagrad-step d z 777 41 42 43 44 3 4 2 (f32-bits->f64 2143289344) 0.001 0.0)) -1)
+    (eq! q "rowwise negative lr" (rc (x/bridge-rowwise-adagrad-step d z 777 41 42 43 44 3 4 2 -0.1 0.001 0.0)) -1)
+    (eq! q "rowwise eps zero" (rc (x/bridge-rowwise-adagrad-step d z 777 41 42 43 44 3 4 2 0.1 0.0 0.0)) -1)
+    (eq! q "rowwise lr times decay overflow"
+         (rc (x/bridge-rowwise-adagrad-step d z 777 41 42 43 44 3 4 2
+               (f32-bits->f64 2139095039) 0.001 10.0)) -1)
+    (setf! d "log" nil)
+    (eq! q "rowwise success" (rc (x/bridge-rowwise-adagrad-step d z 777 41 42 43 44 3 4 2 0.1 0.001 0.05)) 0)
+    (eq! q "rowwise engine receipt" (car (engine-calls (calls d)))
+         (list "rowwise_adagrad_step"
+               (list 41 42 43 44 3 4 2 (f32 0.1) (f32 0.001) (f32 0.05)) ""))
+    (ops-ten! d 47 3 0)
+    (eq! q "rowwise count zero" (rc (x/bridge-rowwise-adagrad-step d z 777 41 42 47 45 3 4 0 0.1 0.001 0.0)) 0)))
+
+;; ---- Quant matmul ----
+
+(impl (qcore/QuantDriver Cell !ffi)
+  (def quant-op ((d Cell) (op sym) (args any)) -> any !ffi
+    (case op
+      ((poisoned) (getf d "poisoned"))
+      ((is-cuda) (getf d "cuda"))
+      ((loaded) t) ((capturing) nil) ((capture-state) 0) ((stream) 0)
+      ((tensor-get) (get (getf d "slots") (car args)))
+      ((tensor-forbidden) (equal (qcore/tensorslot-handle (car args)) (getf d "forbidden")))
+      ((host-f64s host-bytes) (get (getf d "host") (qcore/tensorslot-handle (car args))))
+      ((host-write-f64s)
+       (setf! d "host" (put (getf d "host") (qcore/tensorslot-handle (car args)) (cadr args))) nil)
+      ((tensor-alloc)
+       (let* ((handle (getf d "next")) (dt (car args)) (n (car (cadr args))))
+         (setf! d "next" (+ handle 1))
+         (q-ten! d handle dt n nil)
+         (cons 'ok handle)))
+      ((tensor-free) nil)
+      ((poison) (setf! d "poisoned" t) nil)
+      (else (error (cat "quant mock refused " (str op)))))))
+
+;; Adds one quant tensor and its host values.
+(def- q-ten! ((d Cell) (handle int) (dt int) (n int) (host any)) -> bool !ffi
+  (setf! d "slots" (put (getf d "slots") handle
+                     (qcore/make-tensorslot handle dt n (* n (qcore/dtype-size dt)) (list n)
+                                            (getf d "cuda")
+                                            (if (getf d "cuda") 0 (+ 2097152 (* handle 65536)))
+                                            (if (getf d "cuda") (+ 2097152 (* handle 65536)) 0) nil)))
+  (if (null host) t (setf! d "host" (put (getf d "host") handle host))))
+
+;; The INT8 matmul on its exact CPU reference.
+(def- test-quant ((q Cell)) -> bool !ffi
+  (let* ((d (cell (map "log" nil "slots" (map) "host" (map) "cuda" nil
+                       "poisoned" nil "forbidden" 0 "next" 100)))
+         (out (alloc 8)))
+    (q-ten! d 1 0 4 '(1.0 2.0 3.0 4.0))
+    (q-ten! d 2 9 4 '(1 0 0 2))
+    (q-ten! d 3 0 2 '(1.0 0.5))
+    (q-ten! d 4 0 2 '(10.0 20.0))
+    (q-ten! d 5 9 4 '(1 2 3 4))
+    (q-ten! d 6 0 1 '(1.0))
+    (eq! q "quant null out" (src (x/bridge-quant-matmul d (live nil) 0 1 2 3 0 0 2 2 2 0 0)) -1)
+    (put64 out 0 999)
+    (eq! q "quant dtype before closed"
+         (src (x/bridge-quant-matmul d (closed-bind) 0 1 2 3 0 0 2 2 2 10 out)) -8)
+    (eq! q "quant zeroes out first" (ffi-read-u64 out 0) 0)
+    (eq! q "quant closed" (src (x/bridge-quant-matmul d (closed-bind) 0 1 2 3 0 0 2 2 2 0 out)) -3)
+    (eq! q "quant stale" (src (x/bridge-quant-matmul d (live nil) 0 99 2 3 0 0 2 2 2 0 out)) -7)
+    (eq! q "quant mode" (src (x/bridge-quant-matmul d (live nil) 3 1 2 3 0 0 2 2 2 0 out)) -1)
+    (eq! q "quant dims" (src (x/bridge-quant-matmul d (live nil) 0 1 2 3 0 0 0 2 2 0 out)) -1)
+    (eq! q "quant w shape" (src (x/bridge-quant-matmul d (live nil) 0 1 2 3 0 0 2 3 2 0 out)) -1)
+    (eq! q "quant a_scale rejected" (src (x/bridge-quant-matmul d (live nil) 0 1 2 3 6 0 2 2 2 0 out)) -1)
+    (eq! q "quant out dtype mode" (src (x/bridge-quant-matmul d (live nil) 2 1 2 3 0 0 2 2 2 7 out)) -8)
+    (setf! d "forbidden" 2)
+    (eq! q "quant forbidden" (src (x/bridge-quant-matmul d (live nil) 0 1 2 3 0 0 2 2 2 0 out)) -1)
+    (setf! d "forbidden" 0)
+    (eq! q "quant w8a16" (src (x/bridge-quant-matmul d (live nil) 0 1 2 3 0 4 2 2 2 0 out)) 0)
+    (eq! q "quant cpu values" (get (getf d "host") (ffi-read-u64 out 0)) '(11.0 22.0 13.0 24.0))
+    (eq! q "quant static needs scale" (src (x/bridge-quant-matmul d (live nil) 1 5 2 3 0 0 2 2 2 0 out)) -1)
+    (eq! q "quant static" (src (x/bridge-quant-matmul d (live nil) 1 5 2 3 6 0 2 2 2 0 out)) 0)
+    (eq! q "quant dynamic" (src (x/bridge-quant-matmul d (live nil) 2 1 2 3 0 0 2 2 2 8 out)) 0)
+    (q-ten! d 11 0 8 '(1.0 1.0 1.0 1.0 2.0 2.0 2.0 2.0))
+    (q-ten! d 12 9 12 '(1 1 1 1 1 1 1 1 1 1 1 1))
+    (q-ten! d 13 0 3 '(1.0 2.0 3.0))
+    (q-ten! d 14 0 3 '(10.0 20.0 30.0))
+    (eq! q "quant distinct dims"
+         (src (x/bridge-quant-matmul d (live nil) 0 11 12 13 0 14 2 3 4 0 out)) 0)
+    (eq! q "quant distinct dims values" (get (getf d "host") (ffi-read-u64 out 0))
+         '(14.0 28.0 42.0 18.0 36.0 54.0))
+    (setf! d "poisoned" t)
+    (eq! q "quant poisoned" (src (x/bridge-quant-matmul d (live nil) 0 1 2 3 0 0 2 2 2 0 out)) -10)))
+
+;; ---- NCCL collectives ----
+
+;; The dist driver. Tensors and the call log live in the runtime map,
+;; exactly where the engine threads its own state.
+(def- dist-driver ((area sym) (op sym) (args any) (rt map)) -> any
+  (let ((rt (put rt ':test-log (cons (list area op args) (get rt ':test-log)))))
+    (case area
+      ((tensor)
+       (case op
+         ((lookup) (cons (get (get rt ':test-tensors) (car args)) rt))
+         ((mmap?) (let ((s (get (get rt ':test-tensors) (car args))))
+                    (cons (and s (dist/slot-mmap s)) rt)))
+         (else (error (cat "dist tensor mock refused " (str op))))))
+      ((cuda)
+       (case op
+         ((capture-state) (cons (get rt ':test-capture) rt))
+         ((stream-create stream-create-prio event-create)
+          (let ((n (+ (get rt ':test-next) 16)))
+            (cons (cons 0 n) (put rt ':test-next n))))
+         ((prio-range) (cons (cons 1 nil) rt))
+         ((mem-alloc) (let ((n (+ (get rt ':test-next) 1048576)))
+                        (cons (cons 0 n) (put rt ':test-next n))))
+         ((module-load) (cons (cons 0 5000) rt))
+         ((module-fn) (cons (cons 0 6000) rt))
+         ((stream-wait-event)
+          (cons (if (and (get rt ':test-fail-wait) (= (car args) 10)) 1 0) rt))
+         ((stream-query) (cons (if (get rt ':test-busy) 600 0) rt))
+         (else (cons 0 rt))))
+      ((host)
+       (case op
+             ((env) (cons nil rt))
+             ((now-ms) (let ((n (+ (or (get rt ':test-clock) 0) 1000)))
+                         (cons n (put rt ':test-clock n))))
+             ((now-ns) (cons 1000000 rt)) (else (cons 0 rt))))
+      ((nccl) (cons 0 rt))
+      ((peer) (cons nil rt))
+      (else (error (cat "dist mock refused " (str area)))))))
+
+;; One tensor in a dist runtime.
+(def- dist-ten ((rt map) (handle int) (dt i64) (n int) (ptr int) (cuda bool)) -> map
+  (put rt ':test-tensors
+       (put (get rt ':test-tensors) handle
+            (dist/make-slot handle dt n (* n 4) cuda ptr nil nil nil))))
+;; A runtime with the CUDA symbols the comm stream needs.
+(def- dist-rt ((cuda bool)) -> map
+  (dist/dist-nccl-init-state
+    (map ':cuda cuda ':loaded cuda ':mock nil ':capturing nil ':capture-stuck nil
+         ':stream 10 ':device 0 ':owner 1 ':session 1 ':poisoned nil
+         ':cu-syms (map 'stream-create t 'event-create t 'event-record t
+                        'stream-wait-event t 'stream-query t 'event-query t
+                        'dtod-async t 'dtod t 'mem-alloc t 'mem-free t
+                        'module-load t 'module-fn t 'launch t 'capture-state t)
+         ':test-tensors (map) ':test-log nil ':test-next 1000 ':test-capture 0)))
+;; Installs one live group and the NCCL symbols behind it.
+(def- dist-group! ((rt map) (id i64) (nccl bool) (world i64)) -> map
+  (let* ((rt (put rt ':dist (put (get rt ':dist) ':nccl-syms
+                              (map 'send t 'recv t 'group-start t 'group-end t 'comm-abort t))))
+         (g (map-merge (dist/dist-group rt id)
+                       (map ':active t ':owner 1 ':nccl nccl ':w world ':rank 0
+                            ':comm 123 ':ready t ':caps 1))))
+    (dist/dist-group-set rt id g)))
+;; Logged dist calls of one area, in order.
+(def- dist-calls ((rt map)) -> any (reverse (get rt ':test-log)))
+
+;; Local, single-rank and NCCL collectives with their gates.
+(def- test-nccl ((q Cell)) -> bool !ffi
+  (let* ((a (alloc 16)) (z (alloc 16)) (splits (alloc 16)) (recv (alloc 16))
+         (rt (dist-ten (dist-ten (dist-rt nil) 1 0 4 a nil) 2 0 4 z nil))
+         (c dist-driver))
+    (put64 a 0 111) (put64 a 8 222) (puti splits 0 4) (puti recv 0 4)
+    (eq! q "nccl flags first" (rc (col/bridge-nccl-alltoall c rt (closed-bind) -1 1 2 0 4)) -1)
+    (eq! q "nccl slot high" (rc (col/bridge-nccl-alltoall c rt (live nil) -1 1 2 8 0)) -1)
+    (eq! q "nccl slot negative" (rc (col/bridge-nccl-alltoall c rt (live nil) -1 1 2 -1 0)) -1)
+    (eq! q "nccl closed" (rc (col/bridge-nccl-alltoall c rt (closed-bind) -1 1 2 0 0)) -3)
+    (eq! q "nccl poisoned"
+         (rc (col/bridge-nccl-alltoall c (put rt ':poisoned t) (live nil) -1 1 2 0 0)) -10)
+    (eq! q "nccl capture"
+         (rc (col/bridge-nccl-alltoall c rt (col/make-opsbinding 0 "" t 1) -1 1 2 0 0)) -9)
+    (let ((fault (col/bridge-nccl-alltoall c rt (col/make-opsbinding 0 "" t -1) -1 1 2 0 0)))
+      (eq! q "nccl capture fault" (rc fault) -10)
+      (chk q "nccl capture fault poisons" (get (cdr fault) ':poisoned)))
+    (eq! q "nccl stale" (rc (col/bridge-nccl-alltoall c rt (live nil) -1 99 2 0 0)) -7)
+    (eq! q "nccl same handle" (rc (col/bridge-nccl-alltoall c rt (live nil) -1 1 1 0 0)) -1)
+    (eq! q "nccl negative pg" (rc (col/bridge-nccl-alltoall c rt (live nil) -2 1 2 0 0)) -1)
+    (eq! q "nccl unknown pg" (rc (col/bridge-nccl-alltoall c rt (live nil) 3 1 2 0 0)) -1)
+    (eq! q "nccl wire bf16 local" (rc (col/bridge-nccl-alltoall c rt (live nil) -1 1 2 0 2)) -9)
+    (eq! q "nccl local copy" (rc (col/bridge-nccl-alltoall c rt (live nil) -1 1 2 0 0)) 0)
+    (eq! q "nccl local bytes" (list (ffi-read-u64 z 0) (ffi-read-u64 z 8)) '(111 222))
+    (test-nccl-v q rt a z splits recv)
+    (test-nccl-groups q rt a z splits recv)))
+
+;; Variable splits and the tensor rules behind them.
+(def- test-nccl-v ((q Cell) (rt map) (a int) (z int) (splits int) (recv int)) -> bool !ffi
+  (let ((c dist-driver))
+    (eq! q "alltoallv world zero"
+         (rc (col/bridge-nccl-alltoallv c rt (live nil) -1 1 2 0 splits recv 0 0)) -1)
+    (eq! q "alltoallv world large"
+         (rc (col/bridge-nccl-alltoallv c rt (live nil) -1 1 2 257 splits recv 0 0)) -1)
+    (eq! q "alltoallv null splits"
+         (rc (col/bridge-nccl-alltoallv c rt (live nil) -1 1 2 1 0 recv 0 0)) -1)
+    (eq! q "alltoallv local world"
+         (rc (col/bridge-nccl-alltoallv c rt (live nil) -1 1 2 2 splits recv 0 0)) -1)
+    (puti splits 0 3)
+    (eq! q "alltoallv split mismatch"
+         (rc (col/bridge-nccl-alltoallv c rt (live nil) -1 1 2 1 splits recv 0 0)) -1)
+    (puti splits 0 -4) (puti recv 0 -4)
+    (eq! q "alltoallv negative split"
+         (rc (col/bridge-nccl-alltoallv c rt (live nil) -1 1 2 1 splits recv 0 0)) -1)
+    (puti splits 0 4) (puti recv 0 4)
+    (eq! q "alltoallv local"
+         (rc (col/bridge-nccl-alltoallv c rt (live nil) -1 1 2 1 splits recv 7 1)) 0)
+    (let ((bad (dist-ten rt 3 2 4 (alloc 16) nil)))
+      (eq! q "nccl dtype mismatch" (rc (col/bridge-nccl-alltoall c bad (live nil) -1 1 3 0 0)) -8))
+    (let ((bad (dist-ten rt 3 0 3 (alloc 16) nil)))
+      (eq! q "nccl numel mismatch" (rc (col/bridge-nccl-alltoall c bad (live nil) -1 1 3 0 0)) -1))
+    (let ((bad (dist-ten rt 3 0 4 (+ a 4) nil)))
+      (eq! q "nccl overlap" (rc (col/bridge-nccl-alltoall c bad (live nil) -1 1 3 0 0)) -1))
+    (let ((bad (dist-ten rt 3 0 4 (alloc 16) t)))
+      (eq! q "nccl backend mismatch" (rc (col/bridge-nccl-alltoall c bad (live nil) -1 1 3 0 0)) -1))
+    (let ((bad (put rt ':test-tensors
+                    (put (get rt ':test-tensors) 3
+                         (dist/make-slot 3 0 4 16 nil (alloc 16) nil nil t)))))
+      (eq! q "nccl read-only output" (rc (col/bridge-nccl-alltoall c bad (live nil) -1 1 3 0 0)) -1))
+    (let ((bad (dist-ten (dist-ten rt 3 0 4 1048576 t) 4 0 4
+                         (- 18446744073709551616 16) t)))
+      (eq! q "nccl range ending at 2^64"
+           (rc (col/bridge-nccl-alltoall c bad (live t) -1 3 4 0 0)) -1)
+      (eq! q "nccl range ending at 2^64 text"
+           (b/opsresult-msg (car (col/bridge-nccl-alltoall c bad (live t) -1 3 4 0 0)))
+           "ERR_INVALID_ARG alltoall out misaligned or null CUDA buffer"))
+    (eq! q "nccl flags hex"
+         (b/opsresult-msg (car (col/bridge-nccl-alltoall c rt (live nil) -1 1 2 0 26)))
+         "ERR_INVALID_ARG unknown alltoall flags 0x1a")
+    (eq! q "nccl flags hex high"
+         (b/opsresult-msg (car (col/bridge-nccl-alltoallv c rt (live nil) -1 1 2 1 splits recv 0 4294967295)))
+         "ERR_INVALID_ARG unknown alltoallv flags 0xffffffff")
+    (puti splits 0 3) (puti recv 0 4)
+    (eq! q "local split mismatch text"
+         (b/opsresult-msg (car (col/bridge-nccl-alltoallv c rt (live nil) -1 1 2 1 splits recv 0 0)))
+         "ERR_SHAPE local alltoallv split mismatch (send=3 recv=4 in=4 out=4)")
+    (puti splits 0 4)
+    (eq! q "comm wait slot" (rc (col/bridge-nccl-comm-wait c rt (closed-bind) -1 8)) -1)
+    (eq! q "comm wait local" (rc (col/bridge-nccl-comm-wait c rt (live nil) -1 0)) 0)
+    (eq! q "comm sync local" (rc (col/bridge-nccl-comm-sync c rt (live nil) -1)) 0)
+    (eq! q "comm wait closed" (rc (col/bridge-nccl-comm-wait c rt (closed-bind) -1 0)) -3)
+    (eq! q "comm sync poisoned"
+         (rc (col/bridge-nccl-comm-sync c (put rt ':poisoned t) (live nil) -1)) -10)
+    (eq! q "comm wait unknown pg" (rc (col/bridge-nccl-comm-wait c rt (live nil) 4 0)) -1)))
+
+;; Real process groups: TCP refusals, then a two-rank NCCL stream.
+(def- test-nccl-groups ((q Cell) (rt map) (a int) (z int) (splits int) (recv int)) -> bool !ffi
+  (let* ((c dist-driver)
+         (one (dist-group! rt 0 nil 1)) (many (dist-group! rt 0 nil 2))
+         (gpu (dist-ten (dist-ten (dist-rt t) 1 0 4 1048576 t) 2 0 4 2097152 t))
+         (nccl (dist-group! gpu 0 t 2)))
+    (eq! q "single rank group" (rc (col/bridge-nccl-alltoall c one (live nil) 0 1 2 0 0)) 0)
+    (eq! q "tcp multi unsupported" (rc (col/bridge-nccl-alltoall c many (live nil) 0 1 2 0 0)) -9)
+    (eq! q "tcp world mismatch"
+         (rc (col/bridge-nccl-alltoallv c many (live nil) 0 1 2 1 splits recv 0 0)) -1)
+    (eq! q "comm wait tcp noop" (rc (col/bridge-nccl-comm-wait c many (live nil) 0 3)) 0)
+    (eq! q "nccl group needs cuda"
+         (rc (col/bridge-nccl-alltoall c (dist-group! rt 0 t 2) (live nil) 0 1 2 0 0)) -9)
+    (let ((r (col/bridge-nccl-alltoall c nccl (live t) 0 1 2 3 1)))
+      (eq! q "nccl async alltoall" (rc r) 0)
+      (chk q "nccl grouped p2p"
+           (and (dist-logged? (cdr r) 'group-start) (dist-logged? (cdr r) 'send)
+                (dist-logged? (cdr r) 'recv) (dist-logged? (cdr r) 'event-record)))
+      (eq! q "nccl comm wait" (rc (col/bridge-nccl-comm-wait c (cdr r) (live t) 0 3)) 0)
+      (eq! q "nccl comm wait empty slot" (rc (col/bridge-nccl-comm-wait c (cdr r) (live t) 0 4)) -1)
+      (eq! q "nccl comm sync" (rc (col/bridge-nccl-comm-sync c (cdr r) (live t) 0)) 0))
+    (puti splits 0 1) (puti splits 8 3) (puti recv 0 1) (puti recv 8 3)
+    (let ((r (col/bridge-nccl-alltoallv c nccl (live t) 0 1 2 2 splits recv 2 0)))
+      (eq! q "nccl alltoallv" (rc r) 0)
+      (eq! q "nccl synchronous wait" (dist-count (dist-calls (cdr r)) 'stream-wait-event 0) 2))
+    (puti splits 8 2)
+    (chk q "nccl alltoallv bad total"
+         (not (fx= (rc (col/bridge-nccl-alltoallv c nccl (live t) 0 1 2 2 splits recv 2 0)) 0)))
+    (puti splits 0 -1) (puti splits 8 5)
+    (chk q "nccl alltoallv negative"
+         (not (fx= (rc (col/bridge-nccl-alltoallv c nccl (live t) 0 1 2 2 splits recv 2 0)) 0)))
+    (test-nccl-receipts q nccl splits recv)
+    (test-nccl-drain q nccl)))
+
+;; The logged calls of one operation, in order.
+(def- dist-ops ((xs any) (op sym)) -> any
+  (cond ((null xs) nil)
+        ((eq (cadr (car xs)) op) (cons (car xs) (dist-ops (cdr xs) op)))
+        (t (dist-ops (cdr xs) op))))
+;; One argument of every logged call of an operation.
+(def- dist-args ((xs any) (i i64)) -> any
+  (if (null xs) nil (cons (nth i (nth 2 (car xs))) (dist-args (cdr xs) i))))
+
+;; Asymmetric splits and the BF16 wire, as the driver received them.
+(def- test-nccl-receipts ((q Cell) (nccl map) (splits int) (recv int)) -> bool !ffi
+  (puti splits 0 2) (puti splits 8 4) (puti recv 0 2) (puti recv 8 3)
+  (let* ((wide (dist-ten (dist-ten nccl 3 0 6 3145728 t) 4 0 5 4194304 t))
+         (r (col/bridge-nccl-alltoallv dist-driver wide (live t) 0 3 4 2 splits recv 2 1)))
+    (eq! q "nccl asymmetric alltoallv" (rc r) 0)
+    (eq! q "nccl send splits receipt"
+         (dist-args (dist-ops (dist-calls (cdr r)) 'send) 1) '(4))
+    (eq! q "nccl recv splits receipt"
+         (dist-args (dist-ops (dist-calls (cdr r)) 'recv) 1) '(3))
+    (eq! q "nccl send pointer receipt"
+         (dist-args (dist-ops (dist-calls (cdr r)) 'send) 0) '(3145736))
+    (eq! q "nccl recv pointer receipt"
+         (dist-args (dist-ops (dist-calls (cdr r)) 'recv) 0) '(4194312)))
+  (let ((r (col/bridge-nccl-alltoall dist-driver nccl (live t) 0 1 2 1 3)))
+    (eq! q "nccl bf16 wire" (rc r) 0)
+    (eq! q "nccl bf16 cast launches" (dist-count (dist-calls (cdr r)) 'launch 0) 2)
+    (chk q "nccl bf16 staging allocated" (dist-logged? (cdr r) 'mem-alloc))
+    (eq! q "nccl bf16 element counts"
+         (dist-args (dist-ops (dist-calls (cdr r)) 'send) 1) '(2))))
+
+;; A wait that fails after the collective is queued. The group aborts,
+;; its comm stream drains, and only a stream that's still busy at the
+;; bound poisons the session, with the wait's own diagnostic kept.
+(def- test-nccl-drain ((q Cell) (nccl map)) -> bool !ffi
+  (let* ((idle (col/bridge-nccl-alltoall dist-driver (put nccl ':test-fail-wait t)
+                                          (live t) 0 1 2 3 0))
+         (busy-rt (put (put nccl ':test-fail-wait t) ':test-busy t))
+         (busy (col/bridge-nccl-alltoall dist-driver busy-rt (live t) 0 1 2 3 0)))
+    (eq! q "nccl failed wait idle status" (rc idle) -11)
+    (chk q "nccl failed wait aborts" (dist-logged? (cdr idle) 'comm-abort))
+    (chk q "nccl failed wait polls comm stream" (dist-logged? (cdr idle) 'stream-query))
+    (chk q "nccl idle drain doesn't poison" (not (get (cdr idle) ':poisoned)))
+    (chk q "nccl failed wait diagnostic"
+         (s/contains (b/opsresult-msg (car idle)) "cuStreamWaitEvent on comm_done[3]"))
+    (eq! q "nccl failed wait busy status" (rc busy) -10)
+    (chk q "nccl busy drain poisons" (get (cdr busy) ':poisoned))
+    (chk q "nccl busy drain aborts first" (dist-logged? (cdr busy) 'comm-abort))
+    (chk q "nccl busy drain keeps diagnostic"
+         (s/contains (b/opsresult-msg (car busy)) "cuStreamWaitEvent on comm_done[3]"))
+    (chk q "nccl busy drain is bounded"
+         (and (fx>= (dist-count (dist-calls (cdr busy)) 'stream-query 0) 2)
+              (fx<= (dist-count (dist-calls (cdr busy)) 'stream-query 0) 8)))))
+
+;; True when the dist log holds one operation.
+(def- dist-logged? ((rt map) (op sym)) -> bool (dist-logged-go (dist-calls rt) op))
+;; Counts one operation in the dist log.
+(def- dist-count ((xs any) (op sym) (n i64)) -> i64
+  (if (null xs) n (dist-count (cdr xs) op (if (eq (cadr (car xs)) op) (fx+ n 1) n))))
+;; The log walk behind dist-logged?.
+(def- dist-logged-go ((xs any) (op sym)) -> bool
+  (and (not (null xs)) (or (eq (cadr (car xs)) op) (dist-logged-go (cdr xs) op))))
+
+;; ---- SwishLN ----
+
+;; A CUDA driver that loads, allocates and launches without a device.
+(struct Gpu (calls (list sym)) (next int) (capture int) (fail sym))
+
+(impl (crt/CudaDriver Gpu)
+  (def driver-call ((d Gpu) (tag sym) (_args (list any))) -> (tuple Gpu int any)
+    (let* ((rc (if (eq tag (gpu-fail d)) 2 0)) (n (+ (gpu-next d) 1048576))
+           (v (if (and (eq (gpu-fail d) 'null-alloc) (eq tag 'alloc)) 0
+                  (case tag ((alloc load resolve) n) (else nil)))))
+      (vec (make-gpu (append (gpu-calls d) (list tag)) n (gpu-capture d) (gpu-fail d))
+           rc v)))
+  (def capture-state ((d Gpu) (_stream int)) -> (tuple Gpu int int)
+    (vec d 0 (gpu-capture d))))
+
+;; Little-endian binary32 host bytes.
+(def- f32-bytes ((xs (list f64))) -> str
+  (if (null xs) "" (cat (bytes-u32 (f32 (car xs))) (f32-bytes (cdr xs)))))
+;; Registers one real host buffer and returns the new session and handle.
+;; The bytes go to host memory too, since that's the tensor a caller
+;; mutates; an empty data string leaves both zeroed.
+(def- sw-ten ((s crt/Session) (n int) (dt int) (data str)) -> any !ffi
+  (let* ((p (alloc 256))
+         (r (crt/register-buffer s p n dt data)))
+    (if (= (len data) 0) nil (ffi-write-bytes p (len data) data))
+    (list (at r 0) (crt/buffer-handle (at r 1)) p)))
+;; A buffer with forbidden flags, for the mmap orderings.
+(def- sw-flagged ((s crt/Session) (n int) (dt int) (flags int)) -> any !ffi
+  (let* ((p (alloc 256)) (r (crt/register-buffer s p n dt ""))
+         (buf (at r 1)) (s1 (at r 0))
+         (bad (crt/make-buffer (crt/buffer-handle buf) (crt/buffer-sid buf) p n
+                               (crt/buffer-bytes buf) dt 1 flags -1 "")))
+    (list (crt/make-session (crt/session-id s1) (crt/session-owner s1) nil 0 nil nil
+                            (crt/session-stream s1) (crt/session-streams s1)
+                            (cons bad (cdr (crt/session-buffers s1))) nil nil
+                            (crt/session-next s1))
+          (crt/buffer-handle buf) p)))
+;; A SwishLN state over one session.
+(def- sw-state ((s crt/Session)) -> sw/SwishState (sw/initial-state s 80))
+;; Diagnostic inside a SwishLN triple.
+(def- wmsg ((r any)) -> any (b/opsresult-msg (at r 2)))
+;; Status inside a SwishLN triple.
+(def- wrc ((r any)) -> any (b/opsresult-status (at r 2)))
+
+;; A session with the buffers both directions need, as a list whose
+;; first cell is the session and the rest are (handle pointer) pairs.
+(def- swish-session () -> any !ffi
+  (let* ((s (at (crt/new-session 6 99 5) 1))
+         (x (sw-ten s 4 0 (f32-bytes '(1.0 3.0 2.0 4.0))))
+         (y (sw-ten (car x) 4 0 ""))
+         (mean (sw-ten (car y) 1 0 (f32-bytes '(2.5))))
+         (rstd (sw-ten (car mean) 1 0 (f32-bytes '(1.0))))
+         (dy (sw-ten (car rstd) 4 0 (f32-bytes '(0.5 0.25 -0.5 1.0))))
+         (dx (sw-ten (car dy) 4 0 ""))
+         (bad (sw-ten (car dx) 4 2 ""))
+         (short (sw-ten (car bad) 1 0 "")))
+    (list (car short) x y mean rstd dy dx bad short)))
+
+;; A valid forward descriptor, ready for one field to change.
+(def- fwd-desc ((hs any)) -> int !ffi
+  (let ((p (alloc 120)))
+    (put64 p 0 (cadr (nth 1 hs))) (put64 p 40 (cadr (nth 2 hs)))
+    (put64 p 56 (cadr (nth 3 hs))) (put64 p 64 (cadr (nth 4 hs)))
+    (puti p 88 1) (puti p 96 4) (put32 p 104 (f32 0.00001)) p))
+;; A valid LayerNorm backward descriptor.
+(def- bwd-desc ((hs any)) -> int !ffi
+  (let ((p (alloc 144)))
+    (put64 p 0 (cadr (nth 5 hs))) (put64 p 8 (cadr (nth 1 hs)))
+    (put64 p 32 (cadr (nth 3 hs))) (put64 p 40 (cadr (nth 4 hs)))
+    (put64 p 48 (cadr (nth 6 hs))) (puti p 112 1) (puti p 120 4) p))
+
+;; SwishLN prepare, forward and backward on CPU and CUDA.
+(def- test-swish ((q Cell)) -> bool !ffi
+  (let* ((hs (swish-session)) (st (sw-state (car hs)))
+         (gpu (make-gpu nil 1048576 0 'none)) (fwd (fwd-desc hs)) (bwd (bwd-desc hs)))
+    (eq! q "swish prepare negative first"
+         (wrc (x/bridge-swish-ln-prepare st gpu (closed-bind) 99 -1)) -1)
+    (eq! q "swish prepare closed" (wrc (x/bridge-swish-ln-prepare st gpu (closed-bind) 99 0)) -3)
+    (eq! q "swish prepare cpu noop" (wrc (x/bridge-swish-ln-prepare st gpu (live nil) 99 100)) 0)
+    (eq! q "swish prepare cpu no driver"
+         (gpu-calls (at (x/bridge-swish-ln-prepare st gpu (live nil) 99 100) 1)) nil)
+    (eq! q "swish prepare overflow"
+         (wrc (x/bridge-swish-ln-prepare st gpu (live t) 99 2305843009213693952)) -6)
+    (let ((r (x/bridge-swish-ln-prepare st gpu (live t) 99 64)))
+      (eq! q "swish prepare cuda" (wrc r) 0)
+      (chk q "swish prepare loads and allocates"
+           (and (member 'load (gpu-calls (at r 1))) (member 'alloc (gpu-calls (at r 1))))))
+    (eq! q "swish prepare capture"
+         (wrc (x/bridge-swish-ln-prepare st (make-gpu nil 1048576 1 'none) (live t) 99 0)) -9)
+    (eq! q "swish prepare foreign" (wrc (x/bridge-swish-ln-prepare st gpu (live t) 100 0)) -3)
+    (eq! q "swish fwd null" (wrc (x/bridge-swish-ln-fwd st gpu (closed-bind) 99 0)) -1)
+    (test-swish-fwd q hs st gpu fwd)
+    (test-swish-bwd q hs st gpu bwd)
+    (test-swish-live q gpu)))
+
+;; Forward descriptor, handle, dtype and launch checks.
+(def- test-swish-fwd ((q Cell) (hs any) (st sw/SwishState) (gpu Gpu) (fwd int)) -> bool !ffi
+  (let ((bad (fwd-desc hs)))
+    (put32 bad 116 1)
+    (eq! q "swish reserved before closed" (wrc (x/bridge-swish-ln-fwd st gpu (closed-bind) 99 bad)) -1)
+    (put32 bad 116 0) (put32 bad 112 4)
+    (eq! q "swish mode" (wrc (x/bridge-swish-ln-fwd st gpu (live nil) 99 bad)) -1)
+    (put32 bad 112 0) (puti bad 88 -1)
+    (eq! q "swish negative rows" (wrc (x/bridge-swish-ln-fwd st gpu (live nil) 99 bad)) -1)
+    (puti bad 88 1) (put32 bad 104 0)
+    (eq! q "swish eps" (wrc (x/bridge-swish-ln-fwd st gpu (live nil) 99 bad)) -1)
+    (put32 bad 104 (f32 0.00001)) (put32 bad 108 2143289344)
+    (eq! q "swish nan scale" (wrc (x/bridge-swish-ln-fwd st gpu (live nil) 99 bad)) -1)
+    (put32 bad 108 0) (put64 bad 0 0)
+    (eq! q "swish missing x" (wrc (x/bridge-swish-ln-fwd st gpu (live nil) 99 bad)) -1)
+    (put64 bad 0 (+ (cadr (nth 1 hs)) 500))
+    (eq! q "swish stale x" (wrc (x/bridge-swish-ln-fwd st gpu (live nil) 99 bad)) -7)
+    (put64 bad 0 (cadr (nth 1 hs))) (put64 bad 40 (cadr (nth 7 hs)))
+    (eq! q "swish dtype" (wrc (x/bridge-swish-ln-fwd st gpu (live nil) 99 bad)) -8)
+    (put64 bad 40 (cadr (nth 8 hs)))
+    (eq! q "swish shape" (wrc (x/bridge-swish-ln-fwd st gpu (live nil) 99 bad)) -1)
+    (put64 bad 40 (cadr (nth 1 hs)))
+    (eq! q "swish alias" (wrc (x/bridge-swish-ln-fwd st gpu (live nil) 99 bad)) -1)
+    (eq! q "swish fwd closed" (wrc (x/bridge-swish-ln-fwd st gpu (closed-bind) 99 fwd)) -3)
+    (eq! q "swish fwd cpu" (wrc (x/bridge-swish-ln-fwd st gpu (live nil) 99 fwd)) 0)
+    (eq! q "swish mean written" (ffi-read-u32 (nth 2 (nth 3 hs)) 0) (f32 2.5))
+    (chk q "swish y written" (not (= (ffi-read-u32 (nth 2 (nth 2 hs)) 0) 0)))
+    (let ((r (x/bridge-swish-ln-fwd st gpu (live t) 99 fwd)))
+      (eq! q "swish fwd cuda" (wrc r) 0)
+      (chk q "swish cuda launches" (member 'launch (gpu-calls (at r 1)))))
+    (eq! q "swish cold capture"
+         (wrc (x/bridge-swish-ln-fwd st (make-gpu nil 1048576 1 'none) (live t) 99 fwd)) -9)
+    (eq! q "swish cuda failure"
+         (wrc (x/bridge-swish-ln-fwd st (make-gpu nil 1048576 0 'launch) (live t) 99 fwd)) -11)
+    (let* ((s (car hs))
+           (poisoned (sw-state (crt/make-session (crt/session-id s) 99 t 700 nil nil 5 '(5)
+                                (crt/session-buffers s) nil nil (crt/session-next s)))))
+      (eq! q "swish poisoned" (wrc (x/bridge-swish-ln-fwd poisoned gpu (live nil) 99 fwd)) -10))))
+
+;; Backward descriptor and required-mean checks.
+(def- test-swish-bwd ((q Cell) (hs any) (st sw/SwishState) (gpu Gpu) (bwd int)) -> bool !ffi
+  (let ((bad (bwd-desc hs)))
+    (eq! q "swish bwd null" (wrc (x/bridge-swish-ln-bwd st gpu (live nil) 99 0)) -1)
+    (put32 bad 136 65536)
+    (eq! q "swish tiles large" (wrc (x/bridge-swish-ln-bwd st gpu (live nil) 99 bad)) -1)
+    (put32 bad 136 4294967295)
+    (eq! q "swish tiles negative" (wrc (x/bridge-swish-ln-bwd st gpu (live nil) 99 bad)) -1)
+    (put32 bad 136 0) (put64 bad 32 0)
+    (eq! q "swish ln needs mean" (wrc (x/bridge-swish-ln-bwd st gpu (live nil) 99 bad)) -1)
+    (put32 bad 132 2)
+    (eq! q "swish rms without mean" (wrc (x/bridge-swish-ln-bwd st gpu (live nil) 99 bad)) 0)
+    (put64 bad 40 (+ (cadr (nth 4 hs)) 500))
+    (eq! q "swish bwd stale" (wrc (x/bridge-swish-ln-bwd st gpu (live nil) 99 bad)) -7)
+    (eq! q "swish bwd closed" (wrc (x/bridge-swish-ln-bwd st gpu (closed-bind) 99 bwd)) -3)
+    (eq! q "swish bwd cpu" (wrc (x/bridge-swish-ln-bwd st gpu (live nil) 99 bwd)) 0)
+    (chk q "swish dx written" (or (not (= (ffi-read-u32 (nth 2 (nth 6 hs)) 0) 0)) (not (= (ffi-read-u32 (nth 2 (nth 6 hs)) 4) 0))))
+    (let ((r (x/bridge-swish-ln-bwd st gpu (live t) 99 bwd)))
+      (eq! q "swish bwd cuda" (wrc r) 0)
+      (chk q "swish bwd launches" (member 'launch (gpu-calls (at r 1)))))))
+
+;; A forward descriptor over four named handles, one row of four.
+(def- fwd-of ((x int) (y int) (mean int) (rstd int)) -> int !ffi
+  (let ((p (alloc 120)))
+    (put64 p 0 x) (put64 p 40 y) (put64 p 56 mean) (put64 p 64 rstd)
+    (puti p 88 1) (puti p 96 4) (put32 p 104 (f32 0.00001)) p))
+;; A backward descriptor over the handles these checks vary.
+(def- bwd-of ((dy int) (x int) (mean int) (rstd int) (dx int) (dg int)) -> int !ffi
+  (let ((p (alloc 144)))
+    (put64 p 0 dy) (put64 p 8 x) (put64 p 32 mean) (put64 p 40 rstd)
+    (put64 p 48 dx) (put64 p 80 dg) (puti p 112 1) (puti p 120 4) p))
+
+;; Live host memory, C's refusal order and codes, and the scratch
+;; allocation mapping. Every buffer starts with an empty snapshot, so
+;; only host memory can supply a value.
+(def- test-swish-live ((q Cell) (gpu Gpu)) -> bool !ffi
+  (let* ((s (at (crt/new-session 6 99 5) 1))
+         (x (sw-ten s 4 0 "")) (y (sw-ten (car x) 4 0 ""))
+         (mean (sw-ten (car y) 1 0 "")) (rstd (sw-ten (car mean) 1 0 ""))
+         (dy (sw-ten (car rstd) 4 0 "")) (dx (sw-ten (car dy) 4 0 ""))
+         (dg (sw-ten (car dx) 4 0 ""))
+         (u8 (sw-flagged (car dg) 4 9 1)) (mm (sw-flagged (car u8) 4 0 1))
+         (short (sw-ten (car mm) 1 0 "")) (imean (sw-ten (car short) 1 2 ""))
+         (hs (list (car imean) x y mean rstd dy dx dg u8 mm short imean))
+         (st (sw-state (car imean))))
+    (ffi-write-bytes (nth 2 x) 16 (f32-bytes '(1.0 3.0 2.0 4.0)))
+    (ffi-write-bytes (nth 2 dy) 16 (f32-bytes '(0.5 0.25 -0.5 1.0)))
+    (test-swish-host q hs st gpu)
+    (test-swish-order q hs st gpu)
+    (test-swish-scratch q hs st gpu)))
+
+;; Snapshot data of one handle in a state.
+(def- state-data ((st any) (handle int)) -> any
+  (let ((buf (crt/lookup-buffer (sw/swishstate-session st) handle)))
+    (if (null buf) nil (crt/buffer-data buf))))
+;; Forward into backward through the returned state, then a mutated x.
+(def- test-swish-host ((q Cell) (hs any) (st sw/SwishState) (gpu Gpu)) -> bool !ffi
+  (let* ((fwd (fwd-of (cadr (nth 1 hs)) (cadr (nth 2 hs)) (cadr (nth 3 hs))
+                      (cadr (nth 4 hs))))
+         (bwd (bwd-of (cadr (nth 5 hs)) (cadr (nth 1 hs)) (cadr (nth 3 hs))
+                      (cadr (nth 4 hs)) (cadr (nth 6 hs)) 0))
+         (r1 (x/bridge-swish-ln-fwd st gpu (live nil) 99 fwd)))
+    (eq! q "h1 fwd from host only" (wrc r1) 0)
+    (eq! q "h1 mean from host x" (ffi-read-u32 (nth 2 (nth 3 hs)) 0) (f32 2.5))
+    (chk q "h1 rstd written" (not (= (ffi-read-u32 (nth 2 (nth 4 hs)) 0) 0)))
+    (let ((r2 (x/bridge-swish-ln-bwd (at r1 0) gpu (live nil) 99 bwd)))
+      (eq! q "h1 fwd then bwd empty mean" (wrc r2) 0)
+      (chk q "h1 bwd dx written"
+           (or (not (= (ffi-read-u32 (nth 2 (nth 6 hs)) 0) 0))
+               (not (= (ffi-read-u32 (nth 2 (nth 6 hs)) 4) 0))))
+      (ffi-write-bytes (nth 2 (nth 1 hs)) 16 (f32-bytes '(10.0 20.0 30.0 40.0)))
+      (let ((r3 (x/bridge-swish-ln-fwd (at r2 0) gpu (live nil) 99 fwd)))
+        (eq! q "h1 mutated x runs" (wrc r3) 0)
+        (eq! q "h1 mutated x isn't stale" (ffi-read-u32 (nth 2 (nth 3 hs)) 0) (f32 25.0))
+        (eq! q "h1 returned state mean"
+             (state-data (at r3 0) (cadr (nth 3 hs)))
+             (f32-bytes '(25.0)))))))
+
+;; The three orderings a scan of every handle, or every dtype, got wrong.
+(def- test-swish-order ((q Cell) (hs any) (st sw/SwishState) (gpu Gpu)) -> bool !ffi
+  (let* ((y (cadr (nth 2 hs))) (mean (cadr (nth 3 hs))) (rstd (cadr (nth 4 hs)))
+         (a (x/bridge-swish-ln-fwd st gpu (live nil) 99
+              (fwd-of (cadr (nth 8 hs)) y mean rstd)))
+         (b (x/bridge-swish-ln-fwd st gpu (live nil) 99
+              (fwd-of (cadr (nth 9 hs)) y mean (+ rstd 500))))
+         (c (x/bridge-swish-ln-fwd st gpu (live nil) 99
+              (fwd-of (cadr (nth 10 hs)) y (cadr (nth 11 hs)) rstd))))
+    (eq! q "m3 mmap u8 status" (wrc a) -1)
+    (eq! q "m3 mmap u8 text" (wmsg a)
+         "ERR_INVALID_ARG swish_ln x rejects mmap, kv_pool, or Metal tensors")
+    (eq! q "m3 mmap stale rstd status" (wrc b) -1)
+    (chk q "m3 mmap stale rstd text" (s/contains (wmsg b) "x rejects mmap"))
+    (eq! q "m3 wrong x count i32 mean status" (wrc c) -1)
+    (eq! q "m3 wrong x count i32 mean text" (wmsg c)
+         "ERR_SHAPE swish_ln_fwd operand shape or overlap error (20)")
+    (test-swish-texts q hs st gpu)))
+
+;; Handle names and coded diagnostics.
+(def- test-swish-texts ((q Cell) (hs any) (st sw/SwishState) (gpu Gpu)) -> bool !ffi
+  (let ((x (cadr (nth 1 hs))) (y (cadr (nth 2 hs)))
+        (mean (cadr (nth 3 hs))) (rstd (cadr (nth 4 hs))))
+    (eq! q "l6 missing x text"
+         (wmsg (x/bridge-swish-ln-fwd st gpu (live nil) 99 (fwd-of 0 y mean rstd)))
+         "ERR_INVALID_ARG swish_ln missing required x handle")
+    (eq! q "l6 stale rstd text"
+         (wmsg (x/bridge-swish-ln-fwd st gpu (live nil) 99 (fwd-of x y mean (+ rstd 500))))
+         "ERR_STALE_HANDLE swish_ln stale rstd handle")
+    (eq! q "l6 dtype code text"
+         (wmsg (x/bridge-swish-ln-fwd st gpu (live nil) 99
+                 (fwd-of x y (cadr (nth 11 hs)) rstd)))
+         "ERR_DTYPE swish_ln_fwd dtype mismatch (9)")
+    (eq! q "l6 shape code text"
+         (wmsg (x/bridge-swish-ln-fwd st gpu (live nil) 99
+                 (fwd-of x (cadr (nth 10 hs)) mean rstd)))
+         "ERR_SHAPE swish_ln_fwd operand shape or overlap error (23)")
+    (eq! q "l6 overlap code text"
+         (wmsg (x/bridge-swish-ln-fwd st gpu (live nil) 99 (fwd-of x x mean rstd)))
+         "ERR_INVALID_ARG swish_ln_fwd operand shape or overlap error (31)")))
+
+;; Scratch OOM against a launch that fails with the same status, and
+;; poison and capture ahead of the scratch byte size.
+(def- test-swish-scratch ((q Cell) (hs any) (st sw/SwishState) (gpu Gpu)) -> bool !ffi
+  (let* ((alloc (make-gpu nil 1048576 0 'alloc))
+         (bwd (bwd-of (cadr (nth 5 hs)) (cadr (nth 1 hs)) (cadr (nth 3 hs))
+                      (cadr (nth 4 hs)) (cadr (nth 6 hs)) (cadr (nth 7 hs))))
+         (huge 2305843009213693952)
+         (s (car hs))
+         (poisoned (sw-state (crt/make-session (crt/session-id s) 99 t 700 nil nil 5 '(5)
+                                (crt/session-buffers s) nil nil (crt/session-next s)))))
+    (eq! q "m2 prepare alloc oom" (wrc (x/bridge-swish-ln-prepare st alloc (live t) 99 64)) -6)
+    (eq! q "m2 prepare alloc oom text"
+         (wmsg (x/bridge-swish-ln-prepare st alloc (live t) 99 64))
+         "ERR_OOM swish_ln failed to allocate dwdb scratch (256 bytes, rc=2)")
+    (eq! q "m2 bwd scratch oom" (wrc (x/bridge-swish-ln-bwd st alloc (live t) 99 bwd)) -6)
+    (chk q "m2 bwd scratch no launch"
+         (null (member 'launch (gpu-calls (at (x/bridge-swish-ln-bwd st alloc (live t) 99 bwd) 1)))))
+    (eq! q "m2 bwd launch two stays cuda"
+         (wrc (x/bridge-swish-ln-bwd st (make-gpu nil 1048576 0 'launch) (live t) 99 bwd)) -11)
+    (eq! q "m2 fwd launch two stays cuda"
+         (wrc (x/bridge-swish-ln-fwd st (make-gpu nil 1048576 0 'launch) (live t) 99
+                (fwd-of (cadr (nth 1 hs)) (cadr (nth 2 hs)) (cadr (nth 3 hs))
+                        (cadr (nth 4 hs))))) -11)
+    (eq! q "l2 poisoned before overflow"
+         (wrc (x/bridge-swish-ln-prepare poisoned gpu (live t) 99 huge)) -10)
+    (eq! q "l2 capturing before overflow"
+         (wrc (x/bridge-swish-ln-prepare st (make-gpu nil 1048576 1 'none) (live t) 99 huge)) -9)
+    (eq! q "l6 prepare capture text"
+         (wmsg (x/bridge-swish-ln-prepare st (make-gpu nil 1048576 1 'none) (live t) 99 huge))
+         "ERR_CAPTURE alien_ml_ffi_swish_ln_prepare must be called before CUDA Graph capture")
+    (eq! q "l2 overflow itself" (wrc (x/bridge-swish-ln-prepare st gpu (live t) 99 huge)) -6)
+    (eq! q "l2 overflow text"
+         (wmsg (x/bridge-swish-ln-prepare st gpu (live t) 99 huge))
+         "ERR_OOM swish_ln dwdb scratch byte size overflow")
+    (eq! q "l2 cpu overflow noop" (wrc (x/bridge-swish-ln-prepare st gpu (live nil) 99 huge)) 0)
+    (chk q "r3 null alloc is not oom"
+         (fx= (wrc (x/bridge-swish-ln-prepare st (make-gpu nil 1048576 0 'null-alloc)
+                                        (live t) 99 64)) -1))
+    (eq! q "r3 null alloc text"
+         (wmsg (x/bridge-swish-ln-prepare st (make-gpu nil 1048576 0 'null-alloc)
+                                        (live t) 99 64))
+         "ERR_INVALID_ARG swish_ln_prepare invalid argument or allocation error")
+    (eq! q "r3 bwd null alloc is not oom"
+         (wrc (x/bridge-swish-ln-bwd st (make-gpu nil 1048576 0 'null-alloc)
+                                     (live t) 99 bwd)) -1)
+    (let* ((big-m 1) (big-d 35184909000000) (big-n (* big-m big-d))
+           (stride 281474976710656)
+           (bs0 (at (crt/new-session 6 99 5) 1))
+           (bx (crt/register-buffer bs0 stride big-n 0 ""))
+           (bdy (crt/register-buffer (at bx 0) (* stride 2) big-n 0 ""))
+           (bm (crt/register-buffer (at bdy 0) (* stride 3) big-m 0 ""))
+           (br (crt/register-buffer (at bm 0) (* stride 4) big-m 0 ""))
+           (bdx (crt/register-buffer (at br 0) (* stride 5) big-n 0 ""))
+           (bdg (crt/register-buffer (at bdx 0) (* stride 6) big-d 0 ""))
+           (bst (at (x/bridge-swish-ln-prepare (sw-state (at bdg 0)) gpu (live t) 99 0) 0))
+           (huge-bwd (bwd-of (crt/buffer-handle (at bdy 1)) (crt/buffer-handle (at bx 1))
+                             (crt/buffer-handle (at bm 1)) (crt/buffer-handle (at br 1))
+                             (crt/buffer-handle (at bdx 1)) (crt/buffer-handle (at bdg 1)))))
+      (puti huge-bwd 112 big-m)
+      (puti huge-bwd 120 big-d)
+      (put32 huge-bwd 136 65535)
+      (eq! q "r4 bwd huge D is invalid arg not oom"
+           (wrc (x/bridge-swish-ln-bwd bst gpu (live t) 99 huge-bwd)) -1)
+      (eq! q "r4 bwd huge D text"
+           (wmsg (x/bridge-swish-ln-bwd bst gpu (live t) 99 huge-bwd))
+           "ERR_INVALID_ARG swish_ln_bwd invalid argument or allocation error"))
+    (let ((ready (x/bridge-swish-ln-prepare st gpu (live t) 99 0)))
+      (eq! q "l6 capture scratch text"
+           (wmsg (x/bridge-swish-ln-bwd (at ready 0) (make-gpu nil 1048576 1 'none)
+                                        (live t) 99 bwd))
+           (cat "ERR_CAPTURE swish_ln dwdb scratch (0 < 4 elems) cannot grow during "
+                "capture; call alien_ml_ffi_swish_ln_prepare or pass part_dg_h/part_db_h")))
+    (eq! q "l6 cold capture text"
+         (wmsg (x/bridge-swish-ln-fwd st (make-gpu nil 1048576 1 'none) (live t) 99
+                 (fwd-of (cadr (nth 1 hs)) (cadr (nth 2 hs)) (cadr (nth 3 hs))
+                         (cadr (nth 4 hs)))))
+         (cat "ERR_CAPTURE swish_ln PTX modules not loaded; "
+              "call alien_ml_ffi_swish_ln_prepare before capture"))))
+
+;; ---- Hopper ----
+
+;; A CPU Hopper session. Engine steps log themselves and succeed, so a
+;; validation refusal can't hide behind a kernel failure.
+(def- hopper-mock () -> Cell !ffi
+  (cell (map "log" nil "slots" (map) "closed" nil "poisoned" nil "cuda" nil
+             "capture" 0 "cpu-rc" 0)))
+
+(impl (h/HopperFfiDriver Cell !ffi)
+  (def hffi-poisoned-p ((d Cell)) -> bool !ffi (getf d "poisoned"))
+  (def hffi-cuda-p ((d Cell)) -> bool !ffi (getf d "cuda"))
+  (def hffi-session-id ((_d Cell)) -> int !ffi 42)
+  (def hffi-stream ((_d Cell)) -> int !ffi 10)
+  (def hffi-capture-state ((d Cell)) -> int !ffi (getf d "capture"))
+  (def hffi-device-cc ((_d Cell)) -> (pair int int) !ffi (cons 9 0))
+  (def hffi-cublaslt-version ((_d Cell)) -> int !ffi 12000)
+  (def hffi-fp8-force-fallback-p ((_d Cell)) -> bool !ffi nil)
+  (def hffi-fp8-driver-apis-p ((_d Cell)) -> bool !ffi t)
+  (def hffi-hopper-op ((d Cell) (op sym) (_args (list any))) -> any !ffi
+    (log! d op) (error "cpu hopper mock reached the cuda runtime"))
+  (def hffi-fp8-engine ((_d Cell)) -> h/Fp8Engine !ffi (h/make-fp8engine nil nil nil nil))
+  (def hffi-wgmma-entries ((_d Cell)) -> (list h/WgmmaEntry) !ffi nil)
+  (def hffi-enter! ((d Cell)) -> (pair h/HffiResult Cell) !ffi
+    (cons (if (getf d "closed") (h/hopper-ffi-result -3 "ERR_CLOSED session is not live")
+            (h/hopper-ffi-ok)) d))
+  (def hffi-leave! ((d Cell) (_code int)) -> Cell !ffi d)
+  (def hffi-poison! ((d Cell)) -> Cell !ffi (setf! d "poisoned" t) d)
+  (def hffi-join-async! ((d Cell)) -> (pair bool Cell) !ffi (cons t d))
+  (def hffi-slot! ((d Cell) (handle int)) -> (pair (? h/HffiSlot) Cell) !ffi
+    (cons (get (getf d "slots") handle) d))
+  (def hffi-wpack-invalidate! ((d Cell) (_handle int) (_addr int)) -> Cell !ffi d)
+  (def hffi-dense-invalidate! ((d Cell)) -> Cell !ffi d)
+  (def hffi-wpack-release! ((d Cell)) -> Cell !ffi d)
+  (def hffi-fp8-alloc! ((d Cell)) -> (pair bool Cell) !ffi (cons t d))
+  (def hffi-fp8-init! ((d Cell) (_init h/Fp8Init)) -> (pair (? str) Cell) !ffi (cons nil d))
+  (def hffi-fp8-warmup! ((d Cell) (_s int) (_x int) (_w int)) -> (pair (? str) Cell) !ffi (cons nil d))
+  (def hffi-fp8-cpu! ((d Cell) (x h/Fp8LtDesc) (ptrs (list int))) -> (pair int Cell) !ffi
+    (log! d (list 'fp8-cpu
+                  (list (h/fp8ltdesc-a x) (h/fp8ltdesc-b x) (h/fp8ltdesc-c x) (h/fp8ltdesc-d x)
+                        (h/fp8ltdesc-bias x) (h/fp8ltdesc-scale-a x) (h/fp8ltdesc-scale-b x)
+                        (h/fp8ltdesc-scale-c x) (h/fp8ltdesc-scale-d x) (h/fp8ltdesc-amax x)
+                        (h/fp8ltdesc-row-amax x) (h/fp8ltdesc-m x) (h/fp8ltdesc-n x)
+                        (h/fp8ltdesc-k x) (h/fp8ltdesc-alpha-bits x) (h/fp8ltdesc-beta-bits x)
+                        (h/fp8ltdesc-a-dtype x) (h/fp8ltdesc-b-dtype x) (h/fp8ltdesc-d-dtype x)
+                        (h/fp8ltdesc-bias-dtype x) (h/fp8ltdesc-epilogue x)
+                        (h/fp8ltdesc-scale-mode x) (h/fp8ltdesc-trans-a x)
+                        (h/fp8ltdesc-trans-b x) (h/fp8ltdesc-fast-accum x))
+                  ptrs))
+    (cons (getf d "cpu-rc") d))
+  (def hffi-fp8-cuda! ((d Cell) (_x h/Fp8LtDesc) (_l h/Fp8Launch)) -> (pair (? h/HffiError) Cell) !ffi
+    (cons nil d))
+  (def hffi-fp8-abandon-host! ((d Cell)) -> Cell !ffi d)
+  (def hffi-fp8-free! ((d Cell)) -> Cell !ffi d)
+  (def hffi-fp8-drop! ((d Cell)) -> Cell !ffi d)
+  (def hffi-fp8-on-stream-free! ((d Cell) (_s int)) -> Cell !ffi d)
+  (def hffi-wgmma-alloc! ((d Cell) (_sid int)) -> (pair bool Cell) !ffi (cons t d))
+  (def hffi-wgmma-put! ((d Cell) (_sid int) (_cu Sm90)) -> Cell !ffi d)
+  (def hffi-wgmma-attn-cpu! ((d Cell) (x h/WgmmaAttnDesc) (ptrs (list int))
+                             (_i i64) (_o i64)) -> (pair int Cell) !ffi
+    (log! d (list 'attn-cpu
+                  (list (h/wgmmaattndesc-q x) (h/wgmmaattndesc-k x) (h/wgmmaattndesc-v x)
+                        (h/wgmmaattndesc-cu-q x) (h/wgmmaattndesc-cu-k x) (h/wgmmaattndesc-out x)
+                        (h/wgmmaattndesc-lse x) (h/wgmmaattndesc-b x)
+                        (h/wgmmaattndesc-total-q x) (h/wgmmaattndesc-total-k x)
+                        (h/wgmmaattndesc-max-q x) (h/wgmmaattndesc-h x)
+                        (h/wgmmaattndesc-h-kv x) (h/wgmmaattndesc-head-dim x)
+                        (h/wgmmaattndesc-mode x) (h/wgmmaattndesc-eff-bits x)
+                        (h/wgmmaattndesc-out-bits x))
+                  ptrs)) (cons (getf d "cpu-rc") d))
+  (def hffi-wgmma-gemm-cpu! ((d Cell) (x h/WgmmaGemmDesc) (ptrs (list int))
+                             (_i i64) (_o i64) (_b bool)) -> (pair int Cell) !ffi
+    (log! d (list 'gemm-cpu
+                  (list (h/wgmmagemmdesc-x x) (h/wgmmagemmdesc-w x) (h/wgmmagemmdesc-offsets x)
+                        (h/wgmmagemmdesc-bias x) (h/wgmmagemmdesc-alpha x)
+                        (h/wgmmagemmdesc-out x) (h/wgmmagemmdesc-g x)
+                        (h/wgmmagemmdesc-total-m x) (h/wgmmagemmdesc-k x)
+                        (h/wgmmagemmdesc-n x) (h/wgmmagemmdesc-ab-bits x)
+                        (h/wgmmagemmdesc-out-inv-bits x) (h/wgmmagemmdesc-epilogue x))
+                  ptrs)) (cons (getf d "cpu-rc") d))
+  (def hffi-wgmma-remove! ((d Cell) (_sid int)) -> Cell !ffi d)
+  (def hffi-wgmma-free-table! ((d Cell)) -> Cell !ffi d)
+  (def hffi-wgmma-fork-reset! ((d Cell)) -> Cell !ffi d))
+
+;; Adds one Hopper tensor at a private address.
+(def- h-ten! ((d Cell) (handle int) (dt int) (n int)) -> bool !ffi
+  (let ((width (case dt ((0 2 3) 4) ((7 8) 2) (else 1))))
+    (setf! d "slots" (put (getf d "slots") handle
+                       (h/make-hffislot dt n (+ 4194304 (* handle 262144)) (* n width)
+                                        (* n width) nil nil nil nil nil nil)))))
+
+;; Valid descriptors for the three Hopper operations, with a distinct
+;; value in every field the shapes allow. A swapped pair therefore
+;; changes either the shape the engine checks or the receipt below.
+(def- hopper-descs () -> any !ffi
+  (let ((attn (alloc 128)) (gemm (alloc 96)) (fp8 (alloc 160)))
+    (put64 attn 0 1) (put64 attn 8 2) (put64 attn 16 3) (put64 attn 24 4)
+    (put64 attn 32 5) (put64 attn 40 6) (put64 attn 48 7) (puti attn 56 2)
+    (puti attn 64 3) (puti attn 72 5) (puti attn 80 7) (puti attn 88 4)
+    (puti attn 96 1) (put32 attn 104 64) (put32 attn 108 1)
+    (put32 attn 112 (f32 0.125)) (put32 attn 116 (f32 2.0))
+    (put64 gemm 0 11) (put64 gemm 8 12) (put64 gemm 16 13) (put64 gemm 24 15)
+    (put64 gemm 32 16) (put64 gemm 40 14) (puti gemm 48 2) (puti gemm 56 3)
+    (puti gemm 64 5) (puti gemm 72 4) (put32 gemm 80 (f32 1.5))
+    (put32 gemm 84 (f32 0.25)) (put32 gemm 88 1)
+    (put64 fp8 0 21) (put64 fp8 8 22) (put64 fp8 24 23)
+    (put64 fp8 72 24) (put64 fp8 80 25)
+    (puti fp8 88 2) (puti fp8 96 3) (puti fp8 104 4)
+    (put32 fp8 112 (f32 1.5)) (put32 fp8 120 1) (put32 fp8 128 4) (put32 fp8 148 1)
+    (list attn gemm fp8)))
+
+;; WGMMA and FP8 descriptors, slots and session gates.
+(def- test-hopper ((q Cell)) -> bool !ffi
+  (let* ((d (hopper-mock)) (ds (hopper-descs)) (attn (car ds))
+         (gemm (cadr ds)) (fp8 (nth 2 ds)))
+    (h-ten! d 1 8 768) (h-ten! d 2 8 320) (h-ten! d 3 8 320)
+    (h-ten! d 4 2 3) (h-ten! d 5 2 3) (h-ten! d 6 8 768) (h-ten! d 7 0 12)
+    (h-ten! d 8 0 768)
+    (h-ten! d 11 8 15) (h-ten! d 12 8 40) (h-ten! d 13 2 3) (h-ten! d 14 8 12)
+    (h-ten! d 15 0 8) (h-ten! d 16 0 2)
+    (h-ten! d 21 9 8) (h-ten! d 22 9 12) (h-ten! d 23 0 6)
+    (h-ten! d 24 0 1) (h-ten! d 25 0 2)
+    (eq! q "wgmma prepare cpu" (rc (x/bridge-wgmma-prepare d)) 0)
+    (eq! q "fp8 prepare cpu" (rc (x/bridge-fp8-lt-prepare d 0)) 0)
+    (eq! q "fp8 prepare negative" (rc (x/bridge-fp8-lt-prepare d -1)) -1)
+    (eq! q "attn null" (rc (x/bridge-wgmma-jagged-attn-fwd d 0)) -1)
+    (eq! q "gemm null" (rc (x/bridge-wgmma-grouped-gemm d 0)) -1)
+    (eq! q "fp8 null" (rc (x/bridge-fp8-lt-gemm-ex d 0)) -1)
+    (eq! q "attn cpu" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) 0)
+    (eq! q "gemm cpu" (rc (x/bridge-wgmma-grouped-gemm d gemm)) 0)
+    (eq! q "fp8 cpu" (rc (x/bridge-fp8-lt-gemm-ex d fp8)) 0)
+    (eq! q "hopper engine reached" (len (calls d)) 3)
+    (test-hopper-receipts q d)
+    (test-hopper-faults q d)
+    (setf! d "closed" t)
+    (eq! q "wgmma prepare closed" (rc (x/bridge-wgmma-prepare d)) -3)
+    (eq! q "attn closed" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) -3)
+    (eq! q "gemm closed" (rc (x/bridge-wgmma-grouped-gemm d gemm)) -3)
+    (eq! q "fp8 prepare closed" (rc (x/bridge-fp8-lt-prepare d 0)) -3)
+    (eq! q "fp8 closed" (rc (x/bridge-fp8-lt-gemm-ex d fp8)) -3)
+    (setf! d "closed" nil) (setf! d "poisoned" t)
+    (eq! q "attn poisoned" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) -10)
+    (eq! q "fp8 poisoned" (rc (x/bridge-fp8-lt-gemm-ex d fp8)) -10)
+    (setf! d "poisoned" nil) (setf! d "cuda" t) (setf! d "capture" 1)
+    (eq! q "wgmma prepare capture" (rc (x/bridge-wgmma-prepare d)) -9)
+    (eq! q "fp8 prepare capture" (rc (x/bridge-fp8-lt-prepare d 0)) -9)))
+
+;; The address h-ten! gave one handle.
+(def- h-addr ((handle int)) -> int (+ 4194304 (* handle 262144)))
+;; Every descriptor field as the engine received it, with its pointers.
+(def- test-hopper-receipts ((q Cell) (d Cell)) -> bool !ffi
+  (let ((cs (calls d)))
+    (eq! q "attn engine receipt distinct fields" (car cs)
+         (list 'attn-cpu (list 1 2 3 4 5 6 7 2 3 5 7 4 1 64 1 (f32 0.125) (f32 2.0))
+               (list (h-addr 1) (h-addr 2) (h-addr 3) (h-addr 4) (h-addr 5) (h-addr 6)
+                     (h-addr 7))))
+    (eq! q "gemm engine receipt distinct fields" (cadr cs)
+         (list 'gemm-cpu (list 11 12 13 15 16 14 2 3 5 4 (f32 1.5) (f32 0.25) 1)
+               (list (h-addr 11) (h-addr 12) (h-addr 13) (h-addr 15) (h-addr 16)
+                     (h-addr 14))))
+    (eq! q "fp8 engine receipt distinct fields" (nth 2 cs)
+         (list 'fp8-cpu
+               (list 21 22 0 23 0 0 0 0 0 24 25 2 3 4 (f32 1.5) 0 1 0 4 0 0 0 0 1 0)
+               (list (h-addr 21) (h-addr 22) 0 (h-addr 23) 0 0 0 0 0 (h-addr 24)
+                     (h-addr 25))))))
+
+;; One descriptor or slot fault at a time.
+(def- test-hopper-faults ((q Cell) (d Cell)) -> bool !ffi
+  (let* ((ds (hopper-descs)) (attn (car ds)) (gemm (cadr ds)) (fp8 (nth 2 ds)))
+    (put32 attn 120 1)
+    (eq! q "attn reserved" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) -1)
+    (put32 attn 120 0) (put32 attn 104 32)
+    (eq! q "attn head dim" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) -1)
+    (put32 attn 104 64) (put32 attn 108 4)
+    (eq! q "attn mode" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) -1)
+    (put32 attn 108 1) (puti attn 96 3)
+    (eq! q "attn gqa" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) -1)
+    (puti attn 96 1) (put32 attn 112 2143289344)
+    (eq! q "attn nan scale" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) -1)
+    (put32 attn 112 (f32 0.125)) (put64 attn 0 99)
+    (eq! q "attn stale" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) -7)
+    (put64 attn 0 8)
+    (eq! q "attn dtype" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) -8)
+    (put64 attn 0 1) (put64 attn 40 1)
+    (eq! q "attn alias" (rc (x/bridge-wgmma-jagged-attn-fwd d attn)) -1)
+    (put32 gemm 88 4)
+    (eq! q "gemm epilogue" (rc (x/bridge-wgmma-grouped-gemm d gemm)) -1)
+    (put32 gemm 88 1) (puti gemm 56 -1)
+    (eq! q "gemm negative" (rc (x/bridge-wgmma-grouped-gemm d gemm)) -1)
+    (puti gemm 56 3) (put64 gemm 16 99)
+    (eq! q "gemm stale offsets" (rc (x/bridge-wgmma-grouped-gemm d gemm)) -7)
+    (put64 gemm 16 13) (put64 gemm 0 21)
+    (chk q "gemm fp8 input shape" (not (fx= (rc (x/bridge-wgmma-grouped-gemm d gemm)) 0)))
+    (put32 fp8 156 1)
+    (eq! q "fp8 reserved" (rc (x/bridge-fp8-lt-gemm-ex d fp8)) -1)
+    (put32 fp8 156 0) (puti fp8 88 0)
+    (eq! q "fp8 zero rows" (rc (x/bridge-fp8-lt-gemm-ex d fp8)) -1)
+    (puti fp8 88 2) (put32 fp8 120 1) (put32 fp8 124 1)
+    (eq! q "fp8 e5m2 pair" (rc (x/bridge-fp8-lt-gemm-ex d fp8)) -8)
+    (put32 fp8 120 1) (put32 fp8 124 0) (put32 fp8 136 8)
+    (eq! q "fp8 epilogue" (rc (x/bridge-fp8-lt-gemm-ex d fp8)) -1)
+    (put32 fp8 136 1) (put32 fp8 132 4)
+    (eq! q "fp8 missing bias" (rc (x/bridge-fp8-lt-gemm-ex d fp8)) -1)
+    (put32 fp8 136 0) (put32 fp8 116 (f32 1.0))
+    (eq! q "fp8 missing residual" (rc (x/bridge-fp8-lt-gemm-ex d fp8)) -1)
+    (put32 fp8 116 0) (put64 fp8 0 99)
+    (eq! q "fp8 stale" (rc (x/bridge-fp8-lt-gemm-ex d fp8)) -7)))
+
+;; The symbol list is exact, and no name is a core bridge export.
+(def- test-symbols ((q Cell)) -> bool (!ffi !fs-ro)
+  (let ((core (read-file "ext/ml/rt_aln/bridge/libalien_ml_rt_exports.aln"))
+        (header (read-file "ext/ml/rt_ffi_api.h"))
+        (symbols (x/bridge-ops-symbols)))
+    (eq! q "21 symbols" (len symbols) 21)
+    (chk q "symbols in header" (all-in? symbols header))
+    (chk q "no core collision" (none-in? symbols core))))
+;; True when every name appears in text.
+(def- all-in? ((xs (list str)) (text str)) -> bool
+  (or (null xs) (and (s/contains text (car xs)) (all-in? (cdr xs) text))))
+;; True when no name appears in text.
+(def- none-in? ((xs (list str)) (text str)) -> bool
+  (or (null xs) (and (not (s/contains text (car xs))) (none-in? (cdr xs) text))))
+
+;; Runs every family and prints one result.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((q (cell (map "n" 0 "bad" nil))))
+    (test-symbols q) (test-inference q) (test-optimizers q) (test-quant q)
+    (test-nccl q) (test-swish q) (test-hopper q)
+    (if (null (getf q "bad"))
+      (progn (print (cat "[PASS] p3_bridge_ops_exports (" (str (getf q "n")) " checks, 0 failed)")) 0)
+      (progn (print (cat "FAIL p3_bridge_ops_exports " (format-sexp (reverse (getf q "bad"))))) 1))))

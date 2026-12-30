@@ -1,0 +1,725 @@
+;;; Raw-pointer ops adapters for the Phase-3 ML runtime bridge.
+;;;
+;;; The 21 rt_ffi_api.h symbols named by bridge-ops-symbols divide by
+;;; engine here and in libalien_ml_rt_ops_collectives. This module decodes
+;;; caller arrays, option structs and descriptors at their published C
+;;; offsets, keeps each entry point's refusal order, and calls the typed
+;;; engine that already owns the work: cuda_ffi_ops_optim_dw for paged
+;;; attention, QGEMM and the optimizers, cuda_quant for the INT8 matmul,
+;;; cuda_ffi_swish_ln for SwishLN, and the Hopper fast paths for WGMMA
+;;; and cuBLASLt FP8. It copies no kernel and restates no validation an
+;;; engine already performs, apart from the SwishLN slot checks, whose
+;;; C order and codes the engine folds into one refusal.
+;;;
+;;; Nothing here is an export-c form. The core exports module owns the
+;;; private session registry, so its binding has to supply the entered
+;;; session, the engine driver and the state it threads across calls,
+;;; then record the returned status and diagnostic as the thread's last
+;;; error. The binding also joins asynchronous plans before quant,
+;;; collective and SwishLN work. The binding invalidates the weight-pack
+;;; and dense caches of every writable operand before an optimizer step,
+;;; the dense cache once an NCCL collective is queued, even if its wait
+;;; fails, and all written operands after any SwishLN launch, even if a
+;;; later launch fails. The WGMMA and FP8 engines ask their driver to do
+;;; this themselves. On a negative status the binding aborts an open
+;;; CUDA Graph capture and joins the auxiliary streams, as ffi_leave
+;;; does, and it copies the poison flag from every returned state into
+;;; the live session before it releases the lock. The SwishLN buffer and
+;;; the distributed slot carry no allocation size or backend either, so
+;;; the binding's lookups have to refuse a non-external tensor whose
+;;; byte count exceeds its allocation, and a tensor from the other
+;;; backend, which C folds into its own checks. A nonnull caller pointer
+;;; must name the whole published object, as the C contract already
+;;; requires.
+
+(module bridge.libalien_ml_rt_ops_exports
+  (import cuda_ffi_ops_bridge :as b)
+  (import cuda_ffi_ops_optim_dw :as ops)
+  (import cuda_ffi_abi :as abi)
+  (import cuda_ffi_abi_ops :as desc)
+  (import cuda_quant :as quant)
+  (import cuda_quant_core :as qcore)
+  (import cuda_runtime :as crt)
+  (import cuda_ffi_swish_ln :as sw)
+  (import hopper_ffi_fp8_lt :as h)
+  (import hopper_ffi_wgmma :as w)
+  (import bridge.libalien_ml_rt_ops_collectives :as col)
+  (import result :as r)
+  (export bridge-ops-symbols bridge-paged-attn-step bridge-qgemm-step
+          bridge-quant-matmul bridge-adam-clippy-step bridge-adam-clippy-v3-step
+          bridge-shampoo-create bridge-shampoo-step bridge-shampoo-destroy
+          bridge-rowwise-adagrad-step bridge-swish-ln-prepare bridge-swish-ln-fwd
+          bridge-swish-ln-bwd bridge-wgmma-prepare bridge-wgmma-jagged-attn-fwd
+          bridge-wgmma-grouped-gemm bridge-fp8-lt-prepare bridge-fp8-lt-gemm-ex)
+
+  (extern-c c-strnlen "strnlen" ((ptr c-ptr) (n u64)) -> u64)
+
+  ;; The exact public names this pair of modules serves, in header order
+  ;; within each family. The test proves none is a core bridge export.
+  (def bridge-ops-symbols () -> (list str)
+    '("alien_ml_ffi_paged_attn_step" "alien_ml_ffi_qgemm_step"
+      "alien_ml_ffi_quant_matmul" "alien_ml_ffi_adam_clippy_step"
+      "alien_ml_ffi_adam_clippy_v3_step" "alien_ml_ffi_shampoo_create"
+      "alien_ml_ffi_shampoo_step" "alien_ml_ffi_shampoo_destroy"
+      "alien_ml_ffi_rowwise_adagrad_step" "alien_ml_ffi_nccl_alltoall"
+      "alien_ml_ffi_nccl_alltoallv" "alien_ml_ffi_nccl_comm_wait"
+      "alien_ml_ffi_nccl_comm_sync" "alien_ml_ffi_swish_ln_prepare"
+      "alien_ml_ffi_swish_ln_fwd" "alien_ml_ffi_swish_ln_bwd"
+      "alien_ml_ffi_wgmma_prepare" "alien_ml_ffi_wgmma_jagged_attn_fwd"
+      "alien_ml_ffi_wgmma_grouped_gemm" "alien_ml_ffi_fp8_lt_prepare"
+      "alien_ml_ffi_fp8_lt_gemm_ex"))
+
+  ;; Reads n unsigned 64-bit handles in caller order.
+  (def- handles ((p int) (i i64) (n i64) (acc (list int))) -> (list int) !ffi
+    (if (fx>= i n) (reverse acc)
+      (handles p (fx+ i 1) n (cons (ffi-read-u64 p (fx* i 8)) acc))))
+
+  ;; Stores a successful output handle and passes the engine answer on.
+  ;; A failure leaves the cell alone, which is why the callers that C
+  ;; zeroes first do that themselves below.
+  (def- store-out ((r (pair b/OpsResult b/OpsState)) (out int))
+      -> (pair b/OpsResult b/OpsState) !ffi
+    (if (and (fx= (b/opsresult-status (car r)) 0) (not (= out 0)))
+      (ffi-write-u64 out 0 (b/opsresult-out (car r))) nil)
+    r)
+
+  ;; alien_ml_ffi_paged_attn_step. The nine slots are Q, both pools, the
+  ;; block table, both length arrays, new K and V, then the slot map.
+  ;; Null pointers and a negative token count refuse before any read,
+  ;; and the double scale narrows to binary32 as C narrows it.
+  (def (bridge-paged-attn-step a !e :where (b/OpsDriver a !e))
+      ((d a) (z b/OpsState) (token int) (hs int) (new-tokens int) (batch int)
+       (heads int) (kv-heads int) (max-blocks int) (causal i64) (scale f64) (out int))
+      -> (pair b/OpsResult b/OpsState) (!ffi !e)
+    (let ((slots (if (or (= hs 0) (= out 0) (< new-tokens 0))
+                   (b/make-opsints nil nil)
+                   (b/make-opsints t (handles hs 0 9 nil)))))
+      (store-out (ops/ffi-paged-attn-step d z token slots new-tokens batch heads
+                                          kv-heads max-blocks causal
+                                          (f64->f32-bits scale) (not (= out 0)))
+                 out)))
+
+  ;; alien_ml_ffi_qgemm_step. At most 33 bytes of the mode are read, so
+  ;; a longer string reaches the engine's length refusal without the
+  ;; adapter walking caller memory any further than C does.
+  (def (bridge-qgemm-step a !e :where (b/OpsDriver a !e))
+      ((d a) (z b/OpsState) (token int) (mode int) (x int) (qw int) (scale int)
+       (m int) (n int) (k int) (out int)) -> (pair b/OpsResult b/OpsState) (!ffi !e)
+    (let ((text (if (or (= mode 0) (= out 0)) ""
+                  (ffi-read-str mode (c-strnlen mode 33)))))
+      (store-out (ops/ffi-qgemm-step d z token (not (= mode 0)) text x qw scale
+                                     m n k (not (= out 0)))
+                 out)))
+
+  ;; The quant engine's status symbol in RT_FFI_* terms.
+  (def- quant-status ((s sym)) -> i64
+    (case s ((stale) -7) ((dtype) -8) ((oom) -6) ((cuda) -11)
+            ((unsupported) -9) ((poisoned) -10) ((inval) -1) (else -5)))
+
+  ;; alien_ml_ffi_quant_matmul. C zeroes the output before it checks the
+  ;; output dtype, and both refuse before the session is entered. The
+  ;; engine then owns modes 0 to 2, operand shapes and the CPU reference
+  ;; or CUDA kernels.
+  (def (bridge-quant-matmul a !e :where (qcore/QuantDriver a !e))
+      ((d a) (bind col/OpsBinding) (mode i64) (x int) (weights int)
+       (w-scale int) (a-scale int) (bias int) (m int) (n int) (k int)
+       (out-dtype i64) (out int)) -> b/OpsResult (!ffi !e)
+    (cond ((= out 0) (col/bridge-ops-result -1 "ERR_INVALID_ARG NULL out_h"))
+          (t (ffi-write-u64 out 0 0)
+             (cond ((or (fx< out-dtype 0) (fx> out-dtype 9))
+                    (col/bridge-ops-result -8
+                      (cat "ERR_DTYPE unknown out_dtype " (str out-dtype))))
+                   ((not (fx= (col/opsbinding-status bind) 0))
+                    (col/bridge-ops-result (col/opsbinding-status bind)
+                                           (col/opsbinding-message bind)))
+                   (t (let ((r (quant/ffi-quant-matmul d mode
+                                 (list x weights w-scale a-scale bias)
+                                 m n k out-dtype)))
+                        (if (eq (car r) 'ok)
+                          (progn (ffi-write-u64 out 0 (cadr r))
+                                 (b/make-opsresult 0 "" (cadr r) nil nil))
+                          (col/bridge-ops-result (quant-status (car r)) (cadr r)))))))))
+
+  ;; Adam options at the published offsets. A null pointer becomes an
+  ;; inert value, because entry and the null check belong to the engine
+  ;; and a closed session has to win over both.
+  (def- adam-opts ((p int) (v3 bool)) -> b/AdamOpts !ffi
+    (if (= p 0) (b/make-adamopts '(0 0 0 0 0 0 0 0) 0 0 0)
+      (let ((o (desc/decode-RtFfiAdamClippyOpts (ffi-read-str p 40))))
+        (b/make-adamopts
+          (list (desc/RtFfiAdamClippyOpts-lr o) (desc/RtFfiAdamClippyOpts-beta1 o)
+                (desc/RtFfiAdamClippyOpts-beta2 o) (desc/RtFfiAdamClippyOpts-eps o)
+                (desc/RtFfiAdamClippyOpts-weight-decay o)
+                (desc/RtFfiAdamClippyOpts-grad-scale o)
+                (desc/RtFfiAdamClippyOpts-gamma1 o) (desc/RtFfiAdamClippyOpts-gamma2 o))
+          (desc/RtFfiAdamClippyOpts-step o)
+          (if v3 (ffi-read-u32 p 40) 0) (if v3 (ffi-read-u32 p 44) 0)))))
+
+  ;; alien_ml_ffi_adam_clippy_step. Handles stay in C order, and the
+  ;; engine resolves tensors before it looks at hyperparameters.
+  (def (bridge-adam-clippy-step a !e :where (b/OpsDriver a !e))
+      ((d a) (z b/OpsState) (token int) (weights int) (shadow int) (grad int)
+       (m int) (v int) (v-max int) (opts int))
+      -> (pair b/OpsResult b/OpsState) (!ffi !e)
+    (ops/ffi-adam-clippy-step d z token (list weights shadow grad m v v-max)
+                              (not (= opts 0)) (adam-opts opts nil)))
+
+  ;; alien_ml_ffi_adam_clippy_v3_step, with the flags and reserved words
+  ;; behind the 40-byte base struct.
+  (def (bridge-adam-clippy-v3-step a !e :where (b/OpsDriver a !e))
+      ((d a) (z b/OpsState) (token int) (weights int) (shadow int) (grad int)
+       (m int) (v int) (v-max int) (opts int))
+      -> (pair b/OpsResult b/OpsState) (!ffi !e)
+    (ops/ffi-adam-clippy-v3-step d z token (list weights shadow grad m v v-max)
+                                 (not (= opts 0)) (adam-opts opts t)))
+
+  ;; alien_ml_ffi_shampoo_create. The output cell is zeroed before
+  ;; entry, so a closed session doesn't leave a stale handle behind.
+  (def (bridge-shampoo-create a !e :where (b/OpsDriver a !e))
+      ((d a) (z b/OpsState) (token int) (rows int) (cols int) (block int)
+       (rank int) (world int) (out int)) -> (pair b/OpsResult b/OpsState) (!ffi !e)
+    (if (= out 0) nil (ffi-write-u64 out 0 0))
+    (store-out (ops/ffi-shampoo-create d z token rows cols block rank world
+                                       (not (= out 0)))
+               out))
+
+  ;; Shampoo options, or an inert value for the null pointer the engine
+  ;; refuses before entry.
+  (def- shampoo-opts ((p int)) -> b/ShampooOpts !ffi
+    (if (= p 0) (b/make-shampooopts '(0 0 0 0 0) 0 0)
+      (let ((o (desc/decode-RtFfiShampooOpts (ffi-read-str p 28))))
+        (b/make-shampooopts
+          (list (desc/RtFfiShampooOpts-lr o) (desc/RtFfiShampooOpts-beta1 o)
+                (desc/RtFfiShampooOpts-beta2 o) (desc/RtFfiShampooOpts-eps o)
+                (desc/RtFfiShampooOpts-weight-decay o))
+          (desc/RtFfiShampooOpts-graft o) (desc/RtFfiShampooOpts-root-iterations o)))))
+
+  ;; alien_ml_ffi_shampoo_step. The engine registry owns ownership,
+  ;; backend, first-step betas and the failed-state latch.
+  (def (bridge-shampoo-step a !e :where (b/OpsDriver a !e))
+      ((d a) (z b/OpsState) (token int) (state int) (weights int) (grad int)
+       (opts int)) -> (pair b/OpsResult b/OpsState) (!ffi !e)
+    (ops/ffi-shampoo-step d z token state weights grad (not (= opts 0))
+                          (shampoo-opts opts)))
+
+  ;; alien_ml_ffi_shampoo_destroy. A double destroy is a stale handle,
+  ;; and a failed engine destroy keeps the entry for a retry.
+  (def (bridge-shampoo-destroy a !e :where (b/OpsDriver a !e))
+      ((d a) (z b/OpsState) (token int) (state int))
+      -> (pair b/OpsResult b/OpsState) (!ffi !e)
+    (ops/ffi-shampoo-destroy d z token state))
+
+  ;; alien_ml_ffi_rowwise_adagrad_step. The three C floats travel as
+  ;; binary32 bits, so NaN, infinities and negative zero keep the exact
+  ;; meaning the engine's hyperparameter check expects.
+  (def (bridge-rowwise-adagrad-step a !e :where (b/OpsDriver a !e))
+      ((d a) (z b/OpsState) (token int) (weights int) (acc int) (indices int)
+       (grad int) (rows int) (cols int) (count int) (lr f64) (eps f64) (decay f64))
+      -> (pair b/OpsResult b/OpsState) (!ffi !e)
+    (ops/ffi-rowwise-adagrad-step d z token (list weights acc indices grad)
+                                  rows cols count
+                                  (list (f64->f32-bits lr) (f64->f32-bits eps)
+                                        (f64->f32-bits decay))))
+
+  ;; ---- SwishLN ----
+
+  ;; The same SwishLN state over a new session.
+  (def- swish-with-session ((st sw/SwishState) (s crt/Session)) -> sw/SwishState
+    (sw/make-swishstate s (sw/swishstate-module st) (sw/swishstate-functions st)
+                        (sw/swishstate-dg st) (sw/swishstate-db st) (sw/swishstate-cap st)
+                        (sw/swishstate-pinned st) (sw/swishstate-retired st)
+                        (sw/swishstate-arch st)))
+
+  ;; True when the internal dwdb scratch still can't serve need elements.
+  (def- scratch-missing? ((st sw/SwishState) (need int)) -> bool
+    (and (> need 0)
+         (not (and (>= (sw/swishstate-cap st) need) (> (sw/swishstate-dg st) 0)
+                   (> (sw/swishstate-db st) 0)))))
+
+  ;; The capture refusal C prints for this phase. Prepare refuses
+  ;; capture outright, an unloaded module names prepare, and loaded
+  ;; modules leave only the scratch that can't grow.
+  (def- swish-capture-text ((st sw/SwishState) (op str) (need int)) -> str
+    (cond ((equal op "swish_ln_prepare")
+           "ERR_CAPTURE alien_ml_ffi_swish_ln_prepare must be called before CUDA Graph capture")
+          ((= (sw/swishstate-module st) 0)
+           (cat "ERR_CAPTURE swish_ln PTX modules not loaded; "
+                "call alien_ml_ffi_swish_ln_prepare before capture"))
+          (t (cat "ERR_CAPTURE swish_ln dwdb scratch (" (str (sw/swishstate-cap st))
+                  " < " (str need) " elems) cannot grow during capture; "
+                  "call alien_ml_ffi_swish_ln_prepare or pass part_dg_h/part_db_h"))))
+
+  ;; The SwishLN engine's private codes in RT_FFI_* terms. Capture is
+  ;; unsupported, a validation code is invalid, and anything else is a
+  ;; driver status. Poison in the returned session wins over that.
+  ;; A loaded module with the scratch still missing has failed in or
+  ;; before the scratch allocation, because the engine allocates before
+  ;; any launch, so CUDA status 2 there is out of memory, as C maps it,
+  ;; while a launch that fails with 2 stays a CUDA error. Every engine
+  ;; code 1004 is a validation refusal, which C reports as invalid
+  ;; argument (prepare checks byte-size overflow before calling in).
+  (def- swish-result ((st sw/SwishState) (code int) (op str) (need int)) -> b/OpsResult
+    (cond
+      ((= code 0) (col/bridge-ops-ok))
+      ((= code 1001) (col/bridge-ops-result -3 "ERR_CLOSED session is not live"))
+      ((or (= code 1002) (crt/session-poison (sw/swishstate-session st)))
+       (col/bridge-ops-result -10 "ERR_SESSION_POISONED session is poisoned"))
+      ((= code 1003) (col/bridge-ops-result -9 (swish-capture-text st op need)))
+      ((and (> (sw/swishstate-module st) 0) (scratch-missing? st need))
+       (cond
+         ((= code 1004)
+          (col/bridge-ops-result -1
+            (cat "ERR_INVALID_ARG " op " invalid argument or allocation error")))
+         (t
+          (col/bridge-ops-result (if (= code 2) -6 -11)
+            (cat (if (= code 2) "ERR_OOM " "ERR_CUDA ")
+                 "swish_ln failed to allocate dwdb scratch (" (str (* need 4))
+                 " bytes, rc=" (str code) ")")))))
+      ((= code 1004)
+       (col/bridge-ops-result -1
+         (cat "ERR_SHAPE " op " operand shape or overlap error")))
+      (t (col/bridge-ops-result -11
+           (cat "ERR_CUDA " op " failed (" (str code) ")")))))
+
+  ;; Keeps the state and driver beside a uniform bridge answer.
+  (def- (swish-answer d) ((r (tuple sw/SwishState d int)) (op str) (need int))
+      -> (tuple sw/SwishState d b/OpsResult)
+    (vec (at r 0) (at r 1) (swish-result (at r 0) (at r 2) op need)))
+
+  ;; alien_ml_ffi_swish_ln_prepare. A negative size refuses before
+  ;; entry, and a CPU session is a validated no-op. C enters and checks
+  ;; capture before it plans the scratch, so poison and capture win
+  ;; over a byte size that can't fit int64, and scratch that's already
+  ;; large enough makes even that size a no-op.
+  (def (bridge-swish-ln-prepare d !e :where (crt/CudaDriver d !e))
+      ((st sw/SwishState) (driver d) (bind col/OpsBinding) (owner int) (elems int))
+      -> (tuple sw/SwishState d b/OpsResult) !e
+    (cond ((< elems 0)
+           (vec st driver (col/bridge-ops-result -1
+             "ERR_INVALID_ARG swish_ln_prepare negative dwdb_scratch_elems")))
+          ((not (fx= (col/opsbinding-status bind) 0))
+           (vec st driver (col/bridge-ops-result (col/opsbinding-status bind)
+                                                 (col/opsbinding-message bind))))
+          (t (let ((code (crt/enter-code (sw/swishstate-session st) owner)))
+               (cond ((not (= code 0))
+                      (vec st driver (swish-result st code "swish_ln_prepare" elems)))
+                     ((not (col/opsbinding-cuda bind)) (vec st driver (col/bridge-ops-ok)))
+                     (t (swish-prepare-cuda st driver owner elems)))))))
+
+  ;; The CUDA half of prepare, after entry: capture, the scratch byte
+  ;; size, and only then the engine's module load and allocation.
+  (def- (swish-prepare-cuda d !e :where (crt/CudaDriver d !e))
+      ((st sw/SwishState) (driver d) (owner int) (elems int))
+      -> (tuple sw/SwishState d b/OpsResult) !e
+    (let* (((cap (tuple crt/Session d int bool))
+            (crt/capture! (sw/swishstate-session st) driver t))
+           (st1 (swish-with-session st (at cap 0))))
+      (cond ((not (= (at cap 2) 0))
+             (vec st1 (at cap 1) (swish-result st1 (at cap 2) "swish_ln_prepare" elems)))
+            ((and (> elems 2305843009213693951) (scratch-missing? st1 elems))
+             (vec st1 (at cap 1) (col/bridge-ops-result -6
+                                   "ERR_OOM swish_ln dwdb scratch byte size overflow")))
+            (t (swish-answer (sw/prepare! st1 (at cap 1) owner elems)
+                             "swish_ln_prepare" elems)))))
+
+  ;; One buffer by handle, or nil for an omitted optional.
+  (def- swish-buffer ((s crt/Session) (handle int)) -> any
+    (if (= handle 0) nil (crt/lookup-buffer s handle)))
+
+  ;; C's backing code for one buffer: 1 for a malformed tensor, 2 for a
+  ;; misaligned or null buffer, and 0 when the buffer is sound. A range
+  ;; ending at 2^64 refuses, as it does for a collective slot.
+  (def- swish-backing ((buf crt/Buffer)) -> i64
+    (let ((width (crt/dtype-bytes (crt/buffer-dtype buf))))
+      (cond ((or (= width 0) (< (crt/buffer-count buf) 0) (not (= (crt/buffer-stride buf) 1))
+                 (not (= (crt/buffer-bytes buf) (* (crt/buffer-count buf) width)))) 1)
+            ((and (> (crt/buffer-bytes buf) 0)
+                  (or (<= (crt/buffer-addr buf) 0)
+                      (>= (crt/buffer-addr buf) 18446744073709551616)
+                      (>= (+ (crt/buffer-addr buf) (crt/buffer-bytes buf))
+                          18446744073709551616)
+                      (not (= (mod (crt/buffer-addr buf) width) 0)))) 2)
+            (t 0))))
+
+  ;; The first handle refusal, checking each handle fully before the
+  ;; next one, as C's lookup does: missing, stale, forbidden storage,
+  ;; then backing. An mmap x therefore wins over a stale rstd and over
+  ;; every dtype, instead of hiding behind a scan of all the handles.
+  ;; A nonzero flag is forbidden storage, which is all the buffer's
+  ;; flags can name; the backend stays the binding's check.
+  (def- swish-handle-result ((s crt/Session) (hs (list int)) (names (list str))
+                             (required (list i64)) (i i64) (cuda bool))
+      -> (? b/OpsResult)
+    (cond ((null hs) nil)
+          ((and (= (car hs) 0) (not (null (member i required))))
+           (col/bridge-ops-result -1
+             (cat "ERR_INVALID_ARG swish_ln missing required " (car names) " handle")))
+          ((= (car hs) 0) (swish-handle-result s (cdr hs) (cdr names) required (fx+ i 1) cuda))
+          (t (let ((buf (crt/lookup-buffer s (car hs))))
+               (cond ((null buf)
+                      (col/bridge-ops-result -7
+                        (cat "ERR_STALE_HANDLE swish_ln stale " (car names) " handle")))
+                     ((not (= (crt/buffer-flags buf) 0))
+                      (col/bridge-ops-result -1
+                        (cat "ERR_INVALID_ARG swish_ln " (car names)
+                             " rejects mmap, kv_pool, or Metal tensors")))
+                     ((fx= (swish-backing buf) 1)
+                      (col/bridge-ops-result -1
+                        (cat "ERR_INVALID_ARG swish_ln " (car names)
+                             " has malformed tensor backing")))
+                     ((fx= (swish-backing buf) 2)
+                      (col/bridge-ops-result -1
+                        (cat "ERR_INVALID_ARG swish_ln " (car names)
+                             (if cuda " misaligned or null CUDA buffer"
+                               " misaligned or null host buffer"))))
+                     (t (swish-handle-result s (cdr hs) (cdr names) required
+                                             (fx+ i 1) cuda)))))))
+
+  ;; One slot's dtype and shape, in that order, as C's coded refusal.
+  ;; An absent optional passes, and a partial only has to be large
+  ;; enough for the gradient it serves.
+  (def- one-code ((buf any) (allowed (list int)) (n int) (at-least bool)
+                  (dc int) (sc int)) -> int
+    (cond ((null buf) 0)
+          ((null (member (crt/buffer-dtype buf) allowed)) dc)
+          ((if at-least (< (crt/buffer-count buf) n) (not (= (crt/buffer-count buf) n))) sc)
+          (t 0)))
+
+  ;; The first refusal among pure codes already in C's order.
+  (def- first-code ((cs (list int))) -> int
+    (cond ((null cs) 0) ((not (= (car cs) 0)) (car cs)) (t (first-code (cdr cs)))))
+
+  ;; A pair that must agree on dtype, each slot checked fully first.
+  (def- pair-code ((bs (list any)) (i i64) (j i64) (n int) (dc1 int) (sc1 int)
+                   (dc2 int) (sc2 int) (mc int)) -> int
+    (first-code (list (one-code (nth i bs) '(0 8) n nil dc1 sc1)
+                      (one-code (nth j bs) '(0 8) n nil dc2 sc2)
+                      (if (or (null (nth i bs)) (null (nth j bs))
+                              (= (crt/buffer-dtype (nth i bs))
+                                 (crt/buffer-dtype (nth j bs)))) 0 mc))))
+
+  ;; True when no written operand shares a byte with another operand.
+  (def- disjoint-from? ((buf any) (bs (list any)) (self i64) (i i64)) -> bool
+    (or (null bs)
+        (and (or (fx= self i) (null buf) (null (car bs)) (crt/disjoint? buf (car bs)))
+             (disjoint-from? buf (cdr bs) self (fx+ i 1)))))
+  ;; The disjointness code for the written slots from first on, or 0.
+  (def- alias-code ((bs (list any)) (first i64) (i i64) (code int)) -> int
+    (cond ((fx>= i (len bs)) 0)
+          ((and (fx>= i first) (not (disjoint-from? (nth i bs) bs i 0))) code)
+          (t (alias-code bs first (fx+ i 1) code))))
+
+  ;; C's forward slot codes, slot by slot: x, the slots that must match
+  ;; it, the FP8 output, gamma and beta, the row statistics, the global
+  ;; amax, and disjointness last. A wrong x count therefore wins over
+  ;; an I32 mean, where a dtype scan of every slot reported the mean.
+  (def- fwd-slots-code ((bs (list any)) (m int) (d int)) -> int
+    (let ((dt (list (crt/buffer-dtype (car bs)))) (md (* m d)))
+      (first-code
+        (list (one-code (car bs) '(0 8) md nil 1 20)
+              (one-code (nth 1 bs) dt md nil 2 21)
+              (one-code (nth 4 bs) dt md nil 3 22)
+              (one-code (nth 5 bs) dt md nil 4 23)
+              (one-code (nth 6 bs) '(9) md nil 5 24)
+              (pair-code bs 2 3 d 6 25 7 26 8)
+              (one-code (nth 7 bs) '(0) m nil 9 27)
+              (one-code (nth 8 bs) '(0) m nil 10 28)
+              (one-code (nth 9 bs) '(0) m nil 11 29)
+              (one-code (nth 10 bs) '(0 2 3) 1 nil 12 30)
+              (alias-code bs 4 0 31)))))
+
+  ;; C's backward slot codes in the same spirit. The partials carry a
+  ;; size only for the gradient each one serves, as C checks them.
+  (def- bwd-slots-code ((bs (list any)) (m int) (d int) (part int)) -> int
+    (let ((dt (list (crt/buffer-dtype (car bs)))) (md (* m d)))
+      (first-code
+        (list (if (null (member (crt/buffer-dtype (car bs)) '(0 8))) 1 0)
+              (if (= (crt/buffer-dtype (nth 1 bs)) (crt/buffer-dtype (car bs))) 0 2)
+              (if (and (= (crt/buffer-count (car bs)) md)
+                       (= (crt/buffer-count (nth 1 bs)) md)) 0 20)
+              (one-code (nth 4 bs) '(0) m nil 3 21)
+              (one-code (nth 5 bs) '(0) m nil 4 22)
+              (pair-code bs 2 3 d 5 23 6 24 7)
+              (one-code (nth 6 bs) dt md nil 8 25)
+              (one-code (nth 7 bs) '(9) md nil 9 26)
+              (one-code (nth 8 bs) '(0) m nil 10 27)
+              (one-code (nth 9 bs) '(0 2 3) 1 nil 11 28)
+              (pair-code bs 10 11 d 12 29 13 30 14)
+              (one-code (nth 12 bs) '(0) (if (null (nth 10 bs)) 0 part) t 15 31)
+              (one-code (nth 13 bs) '(0) (if (null (nth 11 bs)) 0 part) t 16 32)
+              (alias-code bs 6 0 33)))))
+
+  ;; A slot code as C reports it: below 20 a dtype mismatch, the overlap
+  ;; code a plain bad argument, and the rest a shape error.
+  (def- slots-result ((code int) (bwd bool) (op str)) -> (? b/OpsResult)
+    (cond ((= code 0) nil)
+          ((< code 20)
+           (col/bridge-ops-result -8
+             (cat "ERR_DTYPE " op " dtype mismatch (" (str code) ")")))
+          (t (col/bridge-ops-result -1
+               (cat (if (= code (if bwd 33 31)) "ERR_INVALID_ARG " "ERR_SHAPE ")
+                    op " operand shape or overlap error (" (str code) ")")))))
+
+  ;; Applies the CPU reference's replacement bytes to the host buffers it
+  ;; named. The reference validates every span first, so a failure
+  ;; doesn't leave half an output behind.
+  (def- apply-writes ((s crt/Session) (hs (list int)) (writes (map int str))) -> nil !ffi
+    (if (null hs) nil
+      (progn
+        (let ((bytes (get writes (car hs))) (buf (swish-buffer s (car hs))))
+          (if (or (null bytes) (null buf)) nil
+            (ffi-write-bytes (crt/buffer-addr buf) (len bytes) bytes)))
+        (apply-writes s (cdr hs) writes))))
+
+  ;; Buffers in descriptor order, with nil for an absent optional.
+  (def- swish-buffers ((s crt/Session) (hs (list int))) -> (list any)
+    (if (null hs) nil (cons (swish-buffer s (car hs)) (swish-buffers s (cdr hs)))))
+
+  ;; The live host bytes of the named buffers, whole. Host memory is the
+  ;; tensor here, so a snapshot taken when the buffer was registered is
+  ;; never what's read back.
+  (def- host-data ((s crt/Session) (hs (list int)) (acc (map int str)))
+      -> (map int str) !ffi
+    (if (null hs) acc
+      (let ((buf (swish-buffer s (car hs))))
+        (host-data s (cdr hs)
+                   (if (null buf) acc
+                     (put acc (car hs)
+                          (if (= (crt/buffer-bytes buf) 0) ""
+                            (ffi-read-str (crt/buffer-addr buf)
+                                          (crt/buffer-bytes buf)))))))))
+
+  ;; Handles at the given descriptor positions.
+  (def- at-positions ((hs (list int)) (is (list i64))) -> (list int)
+    (if (null is) nil (cons (nth (car is) hs) (at-positions hs (cdr is)))))
+
+  ;; Buffers with fresh data where the map names them.
+  (def- synced-buffers ((bs (list crt/Buffer)) (data (map int str))) -> (list crt/Buffer)
+    (if (null bs) nil
+      (let ((buf (car bs)) (fresh (get data (crt/buffer-handle (car bs)))))
+        (cons (if (null fresh) buf
+                (crt/make-buffer (crt/buffer-handle buf) (crt/buffer-sid buf)
+                                 (crt/buffer-addr buf) (crt/buffer-count buf)
+                                 (crt/buffer-bytes buf) (crt/buffer-dtype buf)
+                                 (crt/buffer-stride buf) (crt/buffer-flags buf)
+                                 (crt/buffer-fd buf) fresh))
+              (synced-buffers (cdr bs) data)))))
+
+  ;; The session with the named buffers synchronized to fresh data.
+  (def- synced-session ((s crt/Session) (data (map int str))) -> crt/Session
+    (crt/make-session (crt/session-id s) (crt/session-owner s) (crt/session-poison s)
+                      (crt/session-first s) (crt/session-capture s) (crt/session-stuck s)
+                      (crt/session-stream s) (crt/session-streams s)
+                      (synced-buffers (crt/session-buffers s) data)
+                      (crt/session-owned s) (crt/session-modules s) (crt/session-next s)))
+
+  ;; The CPU reference over live host memory. Every input the reference
+  ;; reads, the global amax it merges into included, comes from its host
+  ;; address on this call, and the returned state carries those inputs
+  ;; and the written outputs as host memory now holds them. A forward
+  ;; that fills an empty mean therefore feeds the backward that follows,
+  ;; and a caller that mutates x between calls isn't read stale.
+  (def- (swish-cpu d)
+      ((st sw/SwishState) (driver d) (wire str) (hs (list int)) (bwd bool) (op str))
+      -> (tuple sw/SwishState d b/OpsResult) !ffi
+    (let* ((s (sw/swishstate-session st))
+           (inputs (at-positions hs (if bwd '(0 1 2 3 4 5 9) '(0 1 2 3 10))))
+           (s1 (synced-session s (host-data s inputs (map))))
+           (st1 (swish-with-session st s1))
+           (r (sw/reference s1 wire bwd)))
+      (if (= (at r 0) 0)
+        (progn (apply-writes s1 hs (at r 1))
+               (vec (swish-with-session st1
+                      (synced-session s1 (host-data s1 (map-keys (at r 1)) (map))))
+                    driver (col/bridge-ops-ok)))
+        (vec st1 driver (swish-result st1 (at r 0) op 0)))))
+
+  ;; The entered half of a SwishLN call, in C's order: every handle
+  ;; fully, then dtype and shape slot by slot, and only then the work.
+  ;; CUDA launches through the engine, and CPU runs its reference rather
+  ;; than a second copy. need is the internal scratch a CUDA backward
+  ;; will allocate, or 0 when it won't allocate any.
+  (def- (swish-run d !e :where (crt/CudaDriver d !e))
+      ((st sw/SwishState) (driver d) (bind col/OpsBinding) (owner int)
+       (wire str) (hs (list int)) (names (list str)) (bwd bool) (op str)
+       (required (list i64)) (m int) (dim int) (part int) (need int))
+      -> (tuple sw/SwishState d b/OpsResult) (!ffi !e)
+    (let* ((s (sw/swishstate-session st))
+           (bad (swish-handle-result s hs names required 0 (col/opsbinding-cuda bind))))
+      (cond
+        ((not (null bad)) (vec st driver bad))
+        (t (let* ((bs (swish-buffers s hs))
+                  (bad2 (slots-result (if bwd (bwd-slots-code bs m dim part)
+                                        (fwd-slots-code bs m dim)) bwd op)))
+             (cond
+               ((not (null bad2)) (vec st driver bad2))
+               ((col/opsbinding-cuda bind)
+                (swish-answer (if bwd (sw/backward! st driver owner wire)
+                                (sw/forward! st driver owner wire)) op need))
+               (t (swish-cpu st driver wire hs bwd op))))))))
+
+  ;; A descriptor check from cuda_ffi_abi_ops as a bridge refusal.
+  (def- (desc-refusal a) ((r (r/Result a abi/AbiErr))) -> (? b/OpsResult)
+    (match r ((r/Ok _x) nil)
+             ((r/Err e) (col/bridge-ops-result (abi/AbiErr-status e)
+                                               (abi/AbiErr-text e)))))
+
+  ;; alien_ml_ffi_swish_ln_fwd. Null and descriptor faults refuse before
+  ;; entry, and the raw 120 bytes go to the engine untouched.
+  (def (bridge-swish-ln-fwd d !e :where (crt/CudaDriver d !e))
+      ((st sw/SwishState) (driver d) (bind col/OpsBinding) (owner int) (p int))
+      -> (tuple sw/SwishState d b/OpsResult) (!ffi !e)
+    (if (= p 0)
+      (vec st driver (col/bridge-ops-result -1 "ERR_INVALID_ARG swish_ln_fwd NULL desc"))
+      (let* ((wire (ffi-read-str p 120))
+             (x (desc/decode-RtFfiSwishLnFwdDesc wire))
+             (bad (desc-refusal (desc/check-RtFfiSwishLnFwdDesc x))))
+        (cond ((not (null bad)) (vec st driver bad))
+              ((not (fx= (col/opsbinding-status bind) 0))
+               (vec st driver (col/bridge-ops-result (col/opsbinding-status bind)
+                                                     (col/opsbinding-message bind))))
+              (t (let ((code (crt/enter-code (sw/swishstate-session st) owner)))
+                   (if (not (= code 0))
+                     (vec st driver (swish-result st code "swish_ln_fwd" 0))
+                     (swish-run st driver bind owner wire
+                       (list (desc/RtFfiSwishLnFwdDesc-x-h x) (desc/RtFfiSwishLnFwdDesc-res-h x)
+                             (desc/RtFfiSwishLnFwdDesc-gamma-h x) (desc/RtFfiSwishLnFwdDesc-beta-h x)
+                             (desc/RtFfiSwishLnFwdDesc-res-out-h x) (desc/RtFfiSwishLnFwdDesc-y-out-h x)
+                             (desc/RtFfiSwishLnFwdDesc-y-fp8-h x) (desc/RtFfiSwishLnFwdDesc-mean-h x)
+                             (desc/RtFfiSwishLnFwdDesc-rstd-h x) (desc/RtFfiSwishLnFwdDesc-row-scale-h x)
+                             (desc/RtFfiSwishLnFwdDesc-global-amax-h x))
+                       '("x" "res" "gamma" "beta" "res_out" "y_out" "y_fp8" "mean" "rstd"
+                         "row_scale" "global_amax")
+                       nil "swish_ln_fwd" '(0)
+                       (desc/RtFfiSwishLnFwdDesc-m x) (desc/RtFfiSwishLnFwdDesc-d x) 0 0))))))))
+
+  ;; alien_ml_ffi_swish_ln_bwd. LayerNorm modes require the saved mean,
+  ;; while RMS modes don't, and the engine checks scratch before launch.
+  (def (bridge-swish-ln-bwd d !e :where (crt/CudaDriver d !e))
+      ((st sw/SwishState) (driver d) (bind col/OpsBinding) (owner int) (p int))
+      -> (tuple sw/SwishState d b/OpsResult) (!ffi !e)
+    (if (= p 0)
+      (vec st driver (col/bridge-ops-result -1 "ERR_INVALID_ARG swish_ln_bwd NULL desc"))
+      (let* ((wire (ffi-read-str p 144))
+             (x (desc/decode-RtFfiSwishLnBwdDesc wire))
+             (bad (desc-refusal (desc/check-RtFfiSwishLnBwdDesc x))))
+        (cond ((not (null bad)) (vec st driver bad))
+              ((not (fx= (col/opsbinding-status bind) 0))
+               (vec st driver (col/bridge-ops-result (col/opsbinding-status bind)
+                                                     (col/opsbinding-message bind))))
+              (t (let ((code (crt/enter-code (sw/swishstate-session st) owner)))
+                   (if (not (= code 0))
+                     (vec st driver (swish-result st code "swish_ln_bwd" 0))
+                     (swish-bwd st driver bind owner wire x))))))))
+
+  ;; Backward handles in descriptor order, with the mean required only
+  ;; for the two LayerNorm modes. The internal scratch is needed when a
+  ;; gradient has no partial of its own and there's real work to run.
+  (def- (swish-bwd d !e :where (crt/CudaDriver d !e))
+      ((st sw/SwishState) (driver d) (bind col/OpsBinding) (owner int)
+       (wire str) (x desc/RtFfiSwishLnBwdDesc))
+      -> (tuple sw/SwishState d b/OpsResult) (!ffi !e)
+    (let* ((hs (list (desc/RtFfiSwishLnBwdDesc-dy-h x) (desc/RtFfiSwishLnBwdDesc-x-in-h x)
+                    (desc/RtFfiSwishLnBwdDesc-gamma-h x) (desc/RtFfiSwishLnBwdDesc-beta-h x)
+                    (desc/RtFfiSwishLnBwdDesc-mean-h x) (desc/RtFfiSwishLnBwdDesc-rstd-h x)
+                    (desc/RtFfiSwishLnBwdDesc-dx-out-h x) (desc/RtFfiSwishLnBwdDesc-dx-e5m2-h x)
+                    (desc/RtFfiSwishLnBwdDesc-row-scale-h x)
+                    (desc/RtFfiSwishLnBwdDesc-global-amax-h x)
+                    (desc/RtFfiSwishLnBwdDesc-dgamma-h x) (desc/RtFfiSwishLnBwdDesc-dbeta-h x)
+                    (desc/RtFfiSwishLnBwdDesc-part-dg-h x) (desc/RtFfiSwishLnBwdDesc-part-db-h x)))
+           (m (desc/RtFfiSwishLnBwdDesc-m x)) (dim (desc/RtFfiSwishLnBwdDesc-d x))
+           (part (* (desc/swish-tiles x) dim))
+           (internal (and (> m 0) (> dim 0)
+                          (or (and (not (= (nth 10 hs) 0)) (= (nth 12 hs) 0))
+                              (and (not (= (nth 11 hs) 0)) (= (nth 13 hs) 0))))))
+      (swish-run st driver bind owner wire hs
+                 '("dy" "x_in" "gamma" "beta" "mean" "rstd" "dx_out" "dx_e5m2" "row_scale"
+                   "global_amax" "dgamma" "dbeta" "part_dg" "part_db")
+                 t "swish_ln_bwd"
+                 (if (< (desc/RtFfiSwishLnBwdDesc-mode x) 2) '(0 1 4 5) '(0 1 5))
+                 m dim part (if internal part 0))))
+
+  ;; ---- Hopper WGMMA and cuBLASLt FP8 ----
+
+  ;; A Hopper answer in the uniform bridge shape. Its code is already an
+  ;; RT_FFI_* status, so nothing is remapped here.
+  (def- (hopper-answer a) ((r (pair h/HffiResult a))) -> (pair b/OpsResult a)
+    (cons (col/bridge-ops-result (b/ops-narrow (h/hffiresult-code (car r)))
+                                 (h/hffiresult-message (car r))) (cdr r)))
+
+  ;; alien_ml_ffi_wgmma_prepare. The driver is bound to one session, and
+  ;; its entry step reports closed, poisoned and capture states.
+  (def (bridge-wgmma-prepare a !e :where (h/HopperFfiDriver a !e))
+      ((d a)) -> (pair b/OpsResult a) !e
+    (hopper-answer (w/hopper-ffi-wgmma-prepare! d)))
+
+  ;; The jagged-attention descriptor at its 128-byte C layout.
+  (def- attn-desc ((p int)) -> h/WgmmaAttnDesc !ffi
+    (let ((x (desc/decode-RtFfiWgmmaJaggedAttnDesc (ffi-read-str p 128))))
+      (h/make-wgmmaattndesc
+        (desc/RtFfiWgmmaJaggedAttnDesc-q-h x) (desc/RtFfiWgmmaJaggedAttnDesc-k-h x)
+        (desc/RtFfiWgmmaJaggedAttnDesc-v-h x) (desc/RtFfiWgmmaJaggedAttnDesc-cu-q-h x)
+        (desc/RtFfiWgmmaJaggedAttnDesc-cu-k-h x) (desc/RtFfiWgmmaJaggedAttnDesc-out-h x)
+        (desc/RtFfiWgmmaJaggedAttnDesc-lse-h x) (desc/RtFfiWgmmaJaggedAttnDesc-b x)
+        (desc/RtFfiWgmmaJaggedAttnDesc-total-q x) (desc/RtFfiWgmmaJaggedAttnDesc-total-k x)
+        (desc/RtFfiWgmmaJaggedAttnDesc-max-q x) (desc/RtFfiWgmmaJaggedAttnDesc-h x)
+        (desc/RtFfiWgmmaJaggedAttnDesc-h-kv x) (desc/RtFfiWgmmaJaggedAttnDesc-head-dim x)
+        (desc/RtFfiWgmmaJaggedAttnDesc-mode x) (desc/RtFfiWgmmaJaggedAttnDesc-eff-scale x)
+        (desc/RtFfiWgmmaJaggedAttnDesc-out-scale x)
+        (desc/RtFfiWgmmaJaggedAttnDesc-reserved0 x)
+        (desc/RtFfiWgmmaJaggedAttnDesc-reserved1 x))))
+
+  ;; alien_ml_ffi_wgmma_jagged_attn_fwd. A null descriptor stays nil so
+  ;; the engine gives its exact refusal before entering the session.
+  (def (bridge-wgmma-jagged-attn-fwd a !e :where (h/HopperFfiDriver a !e))
+      ((d a) (p int)) -> (pair b/OpsResult a) (!ffi !e)
+    (hopper-answer (w/hopper-ffi-wgmma-jagged-attn-fwd! d (if (= p 0) nil (attn-desc p)))))
+
+  ;; The grouped-GEMM descriptor at its 96-byte C layout.
+  (def- gemm-desc ((p int)) -> h/WgmmaGemmDesc !ffi
+    (let ((x (desc/decode-RtFfiWgmmaGroupedGemmDesc (ffi-read-str p 96))))
+      (h/make-wgmmagemmdesc
+        (desc/RtFfiWgmmaGroupedGemmDesc-x-h x) (desc/RtFfiWgmmaGroupedGemmDesc-w-h x)
+        (desc/RtFfiWgmmaGroupedGemmDesc-offsets-h x) (desc/RtFfiWgmmaGroupedGemmDesc-bias-h x)
+        (desc/RtFfiWgmmaGroupedGemmDesc-alpha-h x) (desc/RtFfiWgmmaGroupedGemmDesc-out-h x)
+        (desc/RtFfiWgmmaGroupedGemmDesc-g x) (desc/RtFfiWgmmaGroupedGemmDesc-total-m x)
+        (desc/RtFfiWgmmaGroupedGemmDesc-k x) (desc/RtFfiWgmmaGroupedGemmDesc-n x)
+        (desc/RtFfiWgmmaGroupedGemmDesc-ab-scale x)
+        (desc/RtFfiWgmmaGroupedGemmDesc-out-inv-scale x)
+        (desc/RtFfiWgmmaGroupedGemmDesc-epilogue x)
+        (desc/RtFfiWgmmaGroupedGemmDesc-reserved x))))
+
+  ;; alien_ml_ffi_wgmma_grouped_gemm, with the same null rule.
+  (def (bridge-wgmma-grouped-gemm a !e :where (h/HopperFfiDriver a !e))
+      ((d a) (p int)) -> (pair b/OpsResult a) (!ffi !e)
+    (hopper-answer (w/hopper-ffi-wgmma-grouped-gemm! d (if (= p 0) nil (gemm-desc p)))))
+
+  ;; alien_ml_ffi_fp8_lt_prepare. The engine checks the scratch size
+  ;; before the session, so this adapter doesn't move that refusal.
+  (def (bridge-fp8-lt-prepare a !e :where (h/HopperFfiDriver a !e))
+      ((d a) (scratch int)) -> (pair b/OpsResult a) !e
+    (hopper-answer (h/hopper-ffi-fp8-lt-prepare! d scratch)))
+
+  ;; The FP8 GEMM descriptor at its 160-byte C layout.
+  (def- fp8-desc ((p int)) -> h/Fp8LtDesc !ffi
+    (let ((x (desc/decode-RtFfiFp8LtGemmDesc (ffi-read-str p 160))))
+      (h/make-fp8ltdesc
+        (desc/RtFfiFp8LtGemmDesc-a-h x) (desc/RtFfiFp8LtGemmDesc-b-h x)
+        (desc/RtFfiFp8LtGemmDesc-c-h x) (desc/RtFfiFp8LtGemmDesc-d-h x)
+        (desc/RtFfiFp8LtGemmDesc-bias-h x) (desc/RtFfiFp8LtGemmDesc-scale-a-h x)
+        (desc/RtFfiFp8LtGemmDesc-scale-b-h x) (desc/RtFfiFp8LtGemmDesc-scale-c-h x)
+        (desc/RtFfiFp8LtGemmDesc-scale-d-h x) (desc/RtFfiFp8LtGemmDesc-amax-d-h x)
+        (desc/RtFfiFp8LtGemmDesc-row-amax-d-h x) (desc/RtFfiFp8LtGemmDesc-m x)
+        (desc/RtFfiFp8LtGemmDesc-n x) (desc/RtFfiFp8LtGemmDesc-k x)
+        (desc/RtFfiFp8LtGemmDesc-alpha x) (desc/RtFfiFp8LtGemmDesc-beta x)
+        (desc/RtFfiFp8LtGemmDesc-a-dtype x) (desc/RtFfiFp8LtGemmDesc-b-dtype x)
+        (desc/RtFfiFp8LtGemmDesc-d-dtype x) (desc/RtFfiFp8LtGemmDesc-bias-dtype x)
+        (desc/RtFfiFp8LtGemmDesc-epilogue x) (desc/RtFfiFp8LtGemmDesc-scale-mode x)
+        (desc/RtFfiFp8LtGemmDesc-trans-a x) (desc/RtFfiFp8LtGemmDesc-trans-b x)
+        (desc/RtFfiFp8LtGemmDesc-fast-accum x) (desc/RtFfiFp8LtGemmDesc-reserved x))))
+
+  ;; alien_ml_ffi_fp8_lt_gemm_ex. Descriptor, slot, capture and engine
+  ;; checks all stay in the Hopper module, in their C order.
+  (def (bridge-fp8-lt-gemm-ex a !e :where (h/HopperFfiDriver a !e))
+      ((d a) (p int)) -> (pair b/OpsResult a) (!ffi !e)
+    (hopper-answer (h/hopper-ffi-fp8-lt-gemm-ex! d (if (= p 0) nil (fp8-desc p))))))

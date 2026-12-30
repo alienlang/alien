@@ -1,0 +1,388 @@
+;;; NCCL collective adapters for the Phase-3 ML runtime bridge.
+;;;
+;;; This half of the ops bridge owns the four rt_ffi_api.h collective entry
+;;; points. Argument, session and tensor checks run here in the C order,
+;;; because the distributed engine only exposes loaded process groups. A
+;;; local or single-rank call copies in place, and a CUDA NCCL group goes
+;;; to dist_nccl_core, which owns the dedicated stream, event handoff,
+;;; split validation and bounded waits. No collective kernel or host
+;;; fallback for a multi-rank TCP group lives here.
+;;;
+;;; The export binding still owns the registry lock, CUDA context binding
+;;; and the asynchronous plan join. The binding invalidates the
+;;; weight-pack and dense caches of every writable operand before an
+;;; optimizer step, the dense cache once an NCCL collective is queued,
+;;; even if its wait fails, and all written operands after any SwishLN
+;;; launch, even if a later launch fails. The WGMMA and FP8 engines ask
+;;; their driver to do this themselves. On a negative status the
+;;; binding aborts an open CUDA Graph capture and joins the auxiliary
+;;; streams, as ffi_leave does, and it copies the poison flag from every
+;;; returned state into the live session before it releases the lock.
+;;; A distributed slot carries no allocation size either, so the
+;;; binding's tensor lookup has to refuse a non-external tensor whose
+;;; byte count exceeds its allocation, which C folds into its backing
+;;; check. OpsBinding carries the result of entering the session under
+;;; that lock, so a closed or shut-down token never becomes a pointer
+;;; this module dereferences. Its capture field is negative for a stream
+;;; query fault, zero outside capture and positive inside one.
+
+(module bridge.libalien_ml_rt_ops_collectives
+  (import cuda_ffi_ops_bridge :as b)
+  (import cuda_ffi_abi_status :as st)
+  (import dist_nccl_core :as dist)
+  (import dist_nccl_plan :as plan)
+  (export OpsBinding make-opsbinding opsbinding-p opsbinding-status opsbinding-message
+          opsbinding-cuda opsbinding-capture bridge-ops-result bridge-ops-ok
+          bridge-nccl-alltoall bridge-nccl-alltoallv bridge-nccl-comm-wait
+          bridge-nccl-comm-sync)
+
+  (extern-c c-move "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+
+  ;; The binding's entered-session snapshot. A nonzero status is the
+  ;; exact RT_FFI_* refusal, with its diagnostic, and no other field is
+  ;; read then. CUDA and capture only describe a live session.
+  (struct OpsBinding (status i64) (message str) (cuda bool) (capture i64))
+
+  ;; One bridge answer in the shape every typed ops engine already uses.
+  (def bridge-ops-result ((status i64) (message str)) -> b/OpsResult
+    (b/make-opsresult status message 0 nil nil))
+
+  ;; A successful bridge answer with no diagnostic.
+  (def bridge-ops-ok () -> b/OpsResult (bridge-ops-result 0 ""))
+
+  ;; An invalid-argument refusal, the common collective failure.
+  (def- inval ((message str)) -> b/OpsResult (bridge-ops-result -1 message))
+
+  ;; The poisoned-session refusal, with operation-specific text.
+  (def- poisoned ((message str)) -> b/OpsResult (bridge-ops-result -10 message))
+
+  ;; A uint32 in the lower-case hexadecimal C's 0x%x prints.
+  (def- hex ((v i64)) -> str
+    (let ((u (mod v 4294967296)))
+      (if (= u 0) "0" (hex-go u ""))))
+  ;; Hexadecimal digits of a positive integer, most significant first.
+  (def- hex-go ((u int) (acc str)) -> str
+    (if (= u 0) acc
+      (hex-go (/ u 16) (cat (sub "0123456789abcdef" (mod u 16) (+ (mod u 16) 1)) acc))))
+
+  ;; Flags, event slot and the variable-size shape refuse before entry,
+  ;; in that order. There are eight event slots and at most 256 ranks.
+  (def- args-result ((is-v bool) (world i64) (send int) (recv int)
+                     (slot i64) (flags i64) (op str)) -> (? b/OpsResult)
+    (cond ((or (fx< flags 0) (not (fx= (fxand flags 3) flags)))
+           (inval (cat "ERR_INVALID_ARG unknown " op " flags 0x" (hex flags))))
+          ((or (fx< slot 0) (fx>= slot 8))
+           (inval (cat "ERR_INVALID_ARG ev_slot " (str slot) " out of range [0, 8)")))
+          ((and is-v (or (fx<= world 0) (fx> world 256) (= send 0) (= recv 0)))
+           (inval (cat "ERR_INVALID_ARG invalid world_size=" (str world)
+                       " or NULL split arrays")))
+          (t nil)))
+
+  ;; Entry, poison and capture, in the C order. A capture query fault
+  ;; poisons the returned state because the stream state is unknown.
+  (def- entered ((bind OpsBinding) (rt map) (op str)) -> (pair any map)
+    (cond ((not (fx= (opsbinding-status bind) 0))
+           (cons (bridge-ops-result (opsbinding-status bind) (opsbinding-message bind)) rt))
+          ((get rt ':poisoned)
+           (cons (poisoned "ERR_SESSION_POISONED session is poisoned") rt))
+          ((and (opsbinding-cuda bind) (fx> (opsbinding-capture bind) 0))
+           (cons (bridge-ops-result -9
+                   (cat "ERR_CAPTURE " op " is not allowed during CUDA Graph capture")) rt))
+          ((and (opsbinding-cuda bind) (fx< (opsbinding-capture bind) 0))
+           (cons (poisoned (cat "ERR_SESSION_POISONED CUDA stream fault before " op))
+                 (put rt ':poisoned t)))
+          (t (cons nil (dist/dist-nccl-init-state rt)))))
+
+  ;; C's backing code for one slot: 1 for a malformed tensor, 2 for a
+  ;; misaligned or null buffer, and 0 when the slot is sound. Ranges
+  ;; use exact arithmetic, and one ending at 2^64 refuses, because C
+  ;; compares the byte count against the space below the wrap. The
+  ;; slot has no allocation size, so a byte count beyond the allocation
+  ;; is the binding lookup's refusal, named in the header.
+  (def- backing-code ((s dist/Slot)) -> i64
+    (let ((width (st/dtype-bytes (dist/slot-dt s))))
+      (cond ((or (fx<= width 0) (< (dist/slot-n s) 0)
+                 (not (= (dist/slot-nb s) (* (dist/slot-n s) width)))) 1)
+            ((and (> (dist/slot-nb s) 0)
+                  (or (<= (dist/slot-ptr s) 0) (>= (dist/slot-ptr s) 18446744073709551616)
+                      (>= (+ (dist/slot-ptr s) (dist/slot-nb s)) 18446744073709551616)
+                      (not (= (mod (dist/slot-ptr s) width) 0)))) 2)
+            (t 0))))
+  ;; The backing refusal C prints for one named slot, or nil.
+  (def- backing-result ((cuda bool) (s dist/Slot) (name str)) -> (? b/OpsResult)
+    (let ((code (backing-code s)))
+      (cond ((fx= code 0) nil)
+            ((fx= code 1)
+             (inval (cat "ERR_INVALID_ARG alltoall " name " has malformed tensor backing")))
+            (t (inval (cat "ERR_INVALID_ARG alltoall " name
+                           (if cuda " misaligned or null CUDA buffer"
+                             " misaligned or null host buffer")))))))
+
+  ;; True when two nonempty byte ranges share a byte.
+  (def- overlap? ((a dist/Slot) (z dist/Slot)) -> bool
+    (and (> (dist/slot-nb a) 0) (> (dist/slot-nb z) 0)
+         (< (dist/slot-ptr a) (+ (dist/slot-ptr z) (dist/slot-nb z)))
+         (< (dist/slot-ptr z) (+ (dist/slot-ptr a) (dist/slot-nb a)))))
+
+  ;; Forbidden storage, backend, dtype, backing, shape and aliasing, in
+  ;; the order C reports them. The distributed slot can't name Metal
+  ;; storage, so the binding's lookup must refuse such a tensor first.
+  (def- slots-result ((cuda bool) (same bool) (in-h int) (out-h int)
+                      (a dist/Slot) (z dist/Slot)) -> (? b/OpsResult)
+    (cond ((or (dist/slot-mmap a) (dist/slot-kv a) (dist/slot-mmap z)
+               (dist/slot-kv z) (dist/slot-ro z))
+           (inval "ERR_INVALID_ARG alltoall rejects mmap, kv_pool, or Metal tensors"))
+          ((or (not (equal (dist/slot-cuda a) cuda)) (not (equal (dist/slot-cuda z) cuda)))
+           (inval "ERR_INVALID_ARG alltoall backend mismatch"))
+          ((not (fx= (dist/slot-dt a) (dist/slot-dt z)))
+           (bridge-ops-result -8 "ERR_DTYPE alltoall input/output dtype mismatch"))
+          ((not (null (backing-result cuda a "in"))) (backing-result cuda a "in"))
+          ((not (null (backing-result cuda z "out"))) (backing-result cuda z "out"))
+          ((and same (not (= (dist/slot-n a) (dist/slot-n z))))
+           (inval (cat "ERR_SHAPE alltoall input/output numel mismatch ("
+                       (str (dist/slot-n a)) " vs " (str (dist/slot-n z)) ")")))
+          ((and (or (> (dist/slot-n a) 0) (> (dist/slot-n z) 0)) (= in-h out-h))
+           (inval "ERR_INVALID_ARG alltoall requires distinct in_h and out_h"))
+          ((overlap? a z)
+           (inval (cat "ERR_INVALID_ARG alltoall overlapping "
+                       (if cuda "CUDA byte ranges" "host buffers"))))
+          (t nil)))
+
+  ;; Reads count signed 64-bit splits from a caller array.
+  (def- splits ((p int) (i i64) (n i64) (acc (list int))) -> (list int) !ffi
+    (if (fx>= i n) (reverse acc)
+      (splits p (fx+ i 1) n (cons (ffi-read-i64 p (fx* i 8)) acc))))
+
+  ;; The one local split has to name both tensors exactly. A negative
+  ;; count fails through the same equality, since numels aren't negative.
+  (def- local-split? ((send int) (recv int) (a dist/Slot) (z dist/Slot)) -> bool !ffi
+    (let ((s (ffi-read-i64 send 0)) (r (ffi-read-i64 recv 0)))
+      (and (= s (dist/slot-n a)) (= r (dist/slot-n z)) (= s r))))
+
+  ;; A stream-ordered local copy. CUDA needs the asynchronous device
+  ;; copy symbol, and an empty tensor needs neither that nor a host move.
+  (def- (local-copy !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (cuda bool)
+       (a dist/Slot) (z dist/Slot)) -> (pair b/OpsResult map) (!ffi !e)
+    (cond ((= (dist/slot-nb a) 0) (cons (bridge-ops-ok) rt))
+          ((not cuda)
+           (c-move (dist/slot-ptr z) (dist/slot-ptr a) (dist/slot-nb a))
+           (cons (bridge-ops-ok) rt))
+          ((not (has (get rt ':cu-syms) 'dtod-async))
+           (cons (bridge-ops-result -9
+                   "ERR_NO_CUDA local CUDA alltoall requires cuMemcpyDtoDAsync_v2") rt))
+          (t (let ((r (c 'cuda 'dtod-async
+                        (list (dist/slot-ptr z) (dist/slot-ptr a) (dist/slot-nb a)
+                              (get rt ':stream)) rt)))
+               (if (fx= (car r) 0) (cons (bridge-ops-ok) (cdr r))
+                 (cons (bridge-ops-result (if (get (cdr r) ':poisoned) -10 -11)
+                         (cat "ERR_CUDA local alltoall D2D copy failed (" (str (car r)) ")"))
+                       (cdr r)))))))
+
+  ;; A distributed-engine error in RT_FFI_* terms. Poison wins over the
+  ;; engine's own code, and an unknown code stays an RPC failure.
+  (def- engine-result ((rt map) (code str) (message str)) -> b/OpsResult
+    (bridge-ops-result (st/ffi-dist-code-status (if (get rt ':poisoned) t nil) code)
+                       (cat code " " message)))
+
+  ;; One reply of dist-nccl-try-dispatch, which answers nil only for a
+  ;; verb another module owns. That can't happen for the verbs below.
+  (def- verb-result ((r pair)) -> (pair b/OpsResult map)
+    (let ((v (car r)))
+      (cond ((null v)
+             (cons (bridge-ops-result -5 "ERR_INTERNAL collective verb has no owner") (cdr r)))
+            ((eq (at v 0) 'err)
+             (cons (engine-result (cdr r) (at v 1) (at v 2)) (cdr r)))
+            (t (cons (bridge-ops-ok) (cdr r))))))
+
+  ;; A DnErr pair from a direct engine call, or success with its state.
+  (def- direct-result ((r pair)) -> (pair b/OpsResult map)
+    (if (plan/dnerr-p (car r))
+      (cons (engine-result (cdr r) (plan/dnerr-code (car r)) (plan/dnerr-msg (car r))) (cdr r))
+      (cons (bridge-ops-ok) (cdr r))))
+
+  ;; Waits for one recorded slot through the engine's own verb, since
+  ;; comm-wait itself isn't exported.
+  (def- (wait-slot !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (pg i64) (slot i64))
+      -> (pair b/OpsResult map) !e
+    (verb-result (dist/dist-nccl-try-dispatch c rt "DIST_COMM_WAIT"
+                                              (list (str pg) (str slot)))))
+
+  ;; C's rt_nccl_comm_abort_drain: abort the group, then poll its comm
+  ;; stream for up to five seconds, with the environment timeout in
+  ;; place of that bound when one is set. A stream that stays busy, or
+  ;; can't be queried at all, poisons the session, since background
+  ;; work may still touch caller buffers. An idle stream clears the
+  ;; waited slots, which is what the drain flag asks the engine for.
+  ;; A group with no comm stream, a session that isn't loaded CUDA and
+  ;; one already poisoned all stop after the abort.
+  (def- (abort-drain !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (pg i64)) -> map !e
+    (let* ((rt (cdr (dist/dist-abort-comm c rt pg)))
+           (stream (get (dist/dist-group rt pg) ':cstream)))
+      (cond ((or (= stream 0) (not (get rt ':cuda)) (not (get rt ':loaded))
+                 (get rt ':poisoned)) rt)
+            (t (let* ((ov (dist/dist-timeout-override c rt 5000))
+                      (ms (if (> (car ov) 0) (car ov) 5000))
+                      (r (dist/dist-bounded-wait c (cdr ov) pg stream 0 ms 4
+                                                 "nccl_comm_stream drain")))
+                 (if (car (car r)) (cdr r) (put (cdr r) ':poisoned t)))))))
+
+  ;; Queues a NCCL collective, then orders compute after it unless the
+  ;; caller asked for asynchronous completion. A failed wait aborts and
+  ;; drains the group first, and poison from that drain wins over the
+  ;; wait's own code while its diagnostic stays, as C maps it.
+  (def- (nccl-run !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (pg i64) (in-h int) (out-h int)
+       (is-v bool) (world i64) (send int) (recv int) (slot i64) (flags i64))
+      -> (pair b/OpsResult map) (!ffi !e)
+    (let* ((bf16 (fx= (fxand flags 2) 2))
+           (r (if is-v
+                (direct-result
+                  (dist/dist-comm-alltoallv c rt pg in-h out-h
+                    (splits send 0 world nil) (splits recv 0 world nil) bf16 slot))
+                (verb-result
+                  (dist/dist-nccl-try-dispatch c rt "DIST_ALLTOALL_ASYNC"
+                    (list (str pg) (str in-h) (str out-h)
+                          (if bf16 "bf16" "native") (str slot)))))))
+      (cond ((not (fx= (b/opsresult-status (car r)) 0)) r)
+            ((fx= (fxand flags 1) 1) r)
+            (t (let ((w (wait-slot c (cdr r) pg slot)))
+                 (if (fx= (b/opsresult-status (car w)) 0) w
+                   (let ((drained (abort-drain c (cdr w) pg)))
+                     (cons (bridge-ops-result
+                             (if (get drained ':poisoned) -10 (b/opsresult-status (car w)))
+                             (b/opsresult-msg (car w))) drained))))))))
+
+  ;; The process-group half, after the tensors have passed. A non-NCCL
+  ;; group only serves one rank here; more ranks need CUDA NCCL, exactly
+  ;; as the C entry point refuses them.
+  (def- (group-run !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (bind OpsBinding) (pg i64)
+       (in-h int) (out-h int) (a dist/Slot) (z dist/Slot) (is-v bool) (world i64)
+       (send int) (recv int) (slot i64) (flags i64) (op str))
+      -> (pair b/OpsResult map) (!ffi !e)
+    (let ((g (dist/dist-get-group rt pg)))
+      (cond ((plan/dnerr-p g)
+             (cons (engine-result rt (plan/dnerr-code g) (plan/dnerr-msg g)) rt))
+            ((get g ':nccl)
+             (if (opsbinding-cuda bind)
+               (nccl-run c rt pg in-h out-h is-v world send recv slot flags)
+               (cons (bridge-ops-result -9
+                       "ERR_UNSUPPORTED NCCL process group requires CUDA session") rt)))
+            ((fx= (fxand flags 2) 2)
+             (cons (bridge-ops-result -9
+                     "ERR_UNSUPPORTED WIRE_BF16 requires a CUDA NCCL process group") rt))
+            ((and is-v (not (fx= (get g ':w) world)))
+             (cons (inval (cat "ERR_INVALID_ARG world_size=" (str world)
+                               " != pg world=" (str (get g ':w)))) rt))
+            ((and is-v (fx= (get g ':w) 1))
+             (if (local-split? send recv a z) (local-copy c rt (opsbinding-cuda bind) a z)
+               (cons (inval "ERR_SHAPE single-rank alltoallv split mismatch") rt)))
+            ((and (not is-v) (or (fx<= (get g ':w) 0)
+                                 (not (= (mod (dist/slot-n a) (get g ':w)) 0))))
+             (cons (inval (cat "ERR_SHAPE numel " (str (dist/slot-n a))
+                               " not divisible by world " (str (get g ':w)))) rt))
+            ((fx= (get g ':w) 1) (local-copy c rt (opsbinding-cuda bind) a z))
+            (t (cons (bridge-ops-result -9
+                       (cat "ERR_UNSUPPORTED multi-rank " op
+                            " FFI requires a CUDA NCCL process group")) rt)))))
+
+  ;; The local half. Variable sizes still need one exact split, and the
+  ;; BF16 wire has no meaning without a process group.
+  (def- (local-run !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (bind OpsBinding)
+       (a dist/Slot) (z dist/Slot) (is-v bool) (world i64) (send int) (recv int)
+       (flags i64)) -> (pair b/OpsResult map) (!ffi !e)
+    (cond ((and is-v (not (fx= world 1)))
+           (cons (inval (cat "ERR_INVALID_ARG RT_FFI_PG_LOCAL requires world_size == 1 (got "
+                             (str world) ")")) rt))
+          ((and is-v (not (local-split? send recv a z)))
+           (cons (inval (cat "ERR_SHAPE local alltoallv split mismatch (send="
+                             (str (ffi-read-i64 send 0)) " recv=" (str (ffi-read-i64 recv 0))
+                             " in=" (str (dist/slot-n a)) " out=" (str (dist/slot-n z)) ")")) rt))
+          ((fx= (fxand flags 2) 2)
+           (cons (bridge-ops-result -9
+                   "ERR_UNSUPPORTED WIRE_BF16 requires an active CUDA NCCL process group") rt))
+          (t (local-copy c rt (opsbinding-cuda bind) a z))))
+
+  ;; Resolves both tensors and dispatches one collective. A stale handle
+  ;; on either side gives the same refusal, as in C.
+  (def- (collective-go !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (bind OpsBinding) (pg i64)
+       (in-h int) (out-h int) (is-v bool) (world i64) (send int) (recv int)
+       (slot i64) (flags i64) (op str)) -> (pair b/OpsResult map) (!ffi !e)
+    (let* ((r1 (c 'tensor 'lookup (list in-h) rt))
+           (r2 (c 'tensor 'lookup (list out-h) (cdr r1)))
+           (a (car r1)) (z (car r2)) (rt (cdr r2)))
+      (if (or (null a) (null z))
+        (cons (bridge-ops-result -7 "ERR_STALE_HANDLE stale tensor handle in alltoall") rt)
+        (let ((bad (slots-result (opsbinding-cuda bind) (not is-v) in-h out-h a z)))
+          (cond ((not (null bad)) (cons bad rt))
+                ((fx= pg -1) (local-run c rt bind a z is-v world send recv flags))
+                (t (group-run c rt bind pg in-h out-h a z is-v world send recv slot flags op)))))))
+
+  ;; Arguments refuse before the session is entered, then the entered
+  ;; snapshot and the tensors decide the rest.
+  (def- (collective !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (bind OpsBinding) (pg i64)
+       (in-h int) (out-h int) (is-v bool) (world i64) (send int) (recv int)
+       (slot i64) (flags i64) (op str)) -> (pair b/OpsResult map) (!ffi !e)
+    (let ((bad (args-result is-v world send recv slot flags op)))
+      (if (not (null bad)) (cons bad rt)
+        (let ((e (entered bind rt op)))
+          (if (not (null (car e))) e
+            (collective-go c (cdr e) bind pg in-h out-h is-v world send recv slot flags op))))))
+
+  ;; alien_ml_ffi_nccl_alltoall. pg_id -1 is the local pass-through, and
+  ;; any other negative id names no group.
+  (def (bridge-nccl-alltoall !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (bind OpsBinding) (pg i64)
+       (in-h int) (out-h int) (slot i64) (flags i64)) -> (pair b/OpsResult map) (!ffi !e)
+    (collective c rt bind pg in-h out-h nil 0 0 0 slot flags "alltoall"))
+
+  ;; alien_ml_ffi_nccl_alltoallv. Split arrays are read only after their
+  ;; count and the tensors have passed, and only as far as the chosen
+  ;; path needs them.
+  (def (bridge-nccl-alltoallv !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (bind OpsBinding) (pg i64)
+       (in-h int) (out-h int) (world i64) (send int) (recv int) (slot i64) (flags i64))
+      -> (pair b/OpsResult map) (!ffi !e)
+    (collective c rt bind pg in-h out-h t world send recv slot flags "alltoallv"))
+
+  ;; Wait and sync share their gates. Local and non-NCCL groups have no
+  ;; comm stream, so both calls succeed without touching the driver.
+  (def- (comm-op !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (bind OpsBinding) (pg i64)
+       (do-wait bool) (slot i64)) -> (pair b/OpsResult map) (!ffi !e)
+    (let ((op (if do-wait "nccl_comm_wait" "nccl_comm_sync")))
+      (if (and do-wait (or (fx< slot 0) (fx>= slot 8)))
+        (cons (inval (cat "ERR_INVALID_ARG ev_slot " (str slot) " out of range [0, 8)")) rt)
+        (let ((e (entered bind rt op)))
+          (cond ((not (null (car e))) e)
+                ((fx= pg -1) (cons (bridge-ops-ok) (cdr e)))
+                (t (let ((g (dist/dist-get-group (cdr e) pg)))
+                     (cond ((plan/dnerr-p g)
+                            (cons (engine-result (cdr e) (plan/dnerr-code g)
+                                                 (plan/dnerr-msg g)) (cdr e)))
+                           ((not (get g ':nccl)) (cons (bridge-ops-ok) (cdr e)))
+                           ((not (opsbinding-cuda bind))
+                            (cons (bridge-ops-result -9
+                                    "ERR_UNSUPPORTED NCCL process group requires CUDA session")
+                                  (cdr e)))
+                           (do-wait (wait-slot c (cdr e) pg slot))
+                           (t (verb-result (dist/dist-nccl-try-dispatch
+                                             c (cdr e) "DIST_COMM_SYNC" (list (str pg)))))))))))))
+
+  ;; alien_ml_ffi_nccl_comm_wait: a stream wait, never a host block.
+  (def (bridge-nccl-comm-wait !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (bind OpsBinding) (pg i64) (slot i64))
+      -> (pair b/OpsResult map) (!ffi !e)
+    (comm-op c rt bind pg t slot))
+
+  ;; alien_ml_ffi_nccl_comm_sync: the engine's bounded host drain.
+  (def (bridge-nccl-comm-sync !e)
+      ((c (fn (sym sym any map) any !e)) (rt map) (bind OpsBinding) (pg i64))
+      -> (pair b/OpsResult map) (!ffi !e)
+    (comm-op c rt bind pg nil 0)))
