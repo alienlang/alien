@@ -2683,139 +2683,164 @@
 (def- xac-warn-def-kw-p ((kw str)) -> bool
   (or (equal kw "def") (equal kw "def-") (equal kw "defun") (equal kw "defun-local") (equal kw "defmacro")))
 
-;; Match `(def <fn> ...)` or `(def (<fn> ...) ...)` at opening `(` offset `i`, returning header loc or body start `(vec i ln ls)`.
-(def- xac-warn-match-def-at ((s str) (fn str) (want-hdr bool) (i i64) (n i64) (ln i64) (ls i64)) -> any
+;; Names an index must keep: every warning symbol and every enclosing function.
+(def- xac-warn-wanted ((ws (list vec)) (acc xac-StrSet)) -> xac-StrSet
+  (if (null ws)
+    acc
+    (xac-warn-wanted (cdr ws) (put (put acc (at (car ws) 1) t) (at (car ws) 3) t))))
+
+;; Record the first wanted `(def <fn> ...)` or `(def (<fn> ...) ...)` at opening `(` offset `i`, keeping
+;; `#(header-loc body-start)` so a later warning never rescans the source for its function.
+(def- xac-warn-index-def-at ((s str) (wanted xac-StrSet) (defs (map str any)) (i i64) (n i64) (ln i64) (ls i64)) -> (map str any)
   (let* ((w1 (xac-warn-skip-ws s (fx+ i 1) n ln ls))
          (kw (xac-warn-read-sym s (at w1 0) n (at w1 1) (at w1 2))))
     (if (or (null kw) (not (xac-warn-def-kw-p (at kw 0))))
-      nil
+      defs
       (let* ((w2 (xac-warn-skip-ws s (at kw 4) n (at kw 5) (at kw 6)))
              (j (at w2 0))
              (gen (and (fx< j n) (fx= (at s j) 40)))
              (w3 (if gen (xac-warn-skip-ws s (fx+ j 1) n (at w2 1) (at w2 2)) w2))
              (nm (xac-warn-read-sym s (at w3 0) n (at w3 1) (at w3 2))))
-        (cond
-          ((or (null nm) (not (equal (at nm 0) fn))) nil)
-          (want-hdr (vec (at nm 1) (at nm 2) (at nm 3)))
-          (t
-           (let* ((after-hdr (if gen
-                               (xac-warn-skip-sexp s j n (at w2 1) (at w2 2) 0)
-                               (vec (at nm 4) (at nm 5) (at nm 6))))
-                  (wp (xac-warn-skip-ws s (at after-hdr 0) n (at after-hdr 1) (at after-hdr 2))))
-             (xac-warn-skip-sexp s (at wp 0) n (at wp 1) (at wp 2) 0))))))))
+        (if (or (null nm) (not (has wanted (at nm 0))) (has defs (at nm 0)))
+          defs
+          (let* ((after-hdr (if gen
+                              (xac-warn-skip-sexp s j n (at w2 1) (at w2 2) 0)
+                              (vec (at nm 4) (at nm 5) (at nm 6))))
+                 (wp (xac-warn-skip-ws s (at after-hdr 0) n (at after-hdr 1) (at after-hdr 2))))
+            (put defs (at nm 0)
+              (vec (vec (at nm 1) (at nm 2) (at nm 3))
+                   (xac-warn-skip-sexp s (at wp 0) n (at wp 1) (at wp 2) 0)))))))))
 
-;; Scan `s` for `(def* fn ...)` (respecting strings/comments/`|...|`), returning header loc or post-params body start.
-(def- xac-warn-find-def ((s str) (fn str) (want-hdr bool) (i i64) (n i64) (ln i64) (ls i64)) -> any
+;; Record the first wanted `(import <mod> ...)` at opening `(` offset `i`, keeping the module name location.
+(def- xac-warn-index-import-at ((s str) (wanted xac-StrSet) (imps (map str any)) (i i64) (n i64) (ln i64) (ls i64)) -> (map str any)
+  (let* ((w1 (xac-warn-skip-ws s (fx+ i 1) n ln ls))
+         (kw (xac-warn-read-sym s (at w1 0) n (at w1 1) (at w1 2))))
+    (if (or (null kw) (not (equal (at kw 0) "import")))
+      imps
+      (let* ((w2 (xac-warn-skip-ws s (at kw 4) n (at kw 5) (at kw 6)))
+             (nm (xac-warn-read-sym s (at w2 0) n (at w2 1) (at w2 2))))
+        (if (or (null nm) (not (has wanted (at nm 0))) (has imps (at nm 0)))
+          imps
+          (put imps (at nm 0) (vec (at nm 1) (at nm 2) (at nm 3))))))))
+
+;; Add one wanted token occurrence to the reversed all-token map, and to the `(`-prefixed map when it has that prefix.
+;; Keeping the two apart lets a query binary-search either one instead of walking occurrences it cannot use.
+(def- xac-warn-index-tok ((wanted xac-StrSet) (toks (map str any)) (lps (map str any)) (sym str) (hit vec) (lp bool))
+    -> (pair (map str any) (map str any))
+  (if (not (has wanted sym))
+    (cons toks lps)
+    (cons (put toks sym (cons hit (map-get-or toks sym nil)))
+          (if lp (put lps sym (cons hit (map-get-or lps sym nil))) lps))))
+
+;; One pass over `s` (respecting strings, comments and `|...|`), collecting `#(defs imports toks lp-toks)` for the
+;; wanted names. Token occurrences stay newest-first here; the caller turns each wanted list into a vector once.
+;; The old code ran this scan from offset zero for every warning, so locating W warnings in an N-byte file cost
+;; O(W * N), and a file whose warnings grew with its size took quadratic time.
+(def- xac-warn-index-scan ((s str) (wanted xac-StrSet) (i i64) (n i64) (ln i64) (ls i64) (defs (map str any))
+                           (imps (map str any)) (toks (map str any)) (lps (map str any))) -> vec
   (if (fx>= i n)
-    nil
+    (vec defs imps toks lps)
     (let ((c (at s i)))
       (cond
-        ((fx= c 10) (xac-warn-find-def s fn want-hdr (fx+ i 1) n (fx+ ln 1) (fx+ i 1)))
+        ((fx= c 10) (xac-warn-index-scan s wanted (fx+ i 1) n (fx+ ln 1) (fx+ i 1) defs imps toks lps))
         ((fx= c 59)
          (let ((nl (string-find s "\n" i)))
-           (if (fx< nl 0) nil (xac-warn-find-def s fn want-hdr (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1)))))
+           (if (fx< nl 0)
+             (vec defs imps toks lps)
+             (xac-warn-index-scan s wanted (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1) defs imps toks lps))))
         ((fx= c 34)
          (let ((r (xac-warn-skip-str s (fx+ i 1) n ln ls)))
-           (xac-warn-find-def s fn want-hdr (at r 0) n (at r 1) (at r 2))))
-        ((fx= c 124)
-         (let ((r (xac-warn-read-pipe-sym s (fx+ i 1) n ln ls nil)))
-           (xac-warn-find-def s fn want-hdr (at r 0) n (at r 1) (at r 2))))
-        ((fx= c 40)
-         (let ((hit (xac-warn-match-def-at s fn want-hdr i n ln ls)))
-           (if hit hit (xac-warn-find-def s fn want-hdr (fx+ i 1) n ln ls))))
-        (t (xac-warn-find-def s fn want-hdr (fx+ i 1) n ln ls))))))
-
-;; Scan `s` for `(import mod-nm ...)`, returning `(vec start-i ln col)` of `mod-nm` or nil.
-(def- xac-warn-find-import ((s str) (mod-nm str) (i i64) (n i64) (ln i64) (ls i64)) -> any
-  (if (fx>= i n)
-    nil
-    (let ((c (at s i)))
-      (cond
-        ((fx= c 10) (xac-warn-find-import s mod-nm (fx+ i 1) n (fx+ ln 1) (fx+ i 1)))
-        ((fx= c 59)
-         (let ((nl (string-find s "\n" i)))
-           (if (fx< nl 0) nil (xac-warn-find-import s mod-nm (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1)))))
-        ((fx= c 34)
-         (let ((r (xac-warn-skip-str s (fx+ i 1) n ln ls)))
-           (xac-warn-find-import s mod-nm (at r 0) n (at r 1) (at r 2))))
-        ((fx= c 124)
-         (let ((r (xac-warn-read-pipe-sym s (fx+ i 1) n ln ls nil)))
-           (xac-warn-find-import s mod-nm (at r 0) n (at r 1) (at r 2))))
-        ((fx= c 40)
-         (let* ((w1 (xac-warn-skip-ws s (fx+ i 1) n ln ls))
-                (kw (xac-warn-read-sym s (at w1 0) n (at w1 1) (at w1 2))))
-           (if (and kw (equal (at kw 0) "import"))
-             (let* ((w2 (xac-warn-skip-ws s (at kw 4) n (at kw 5) (at kw 6)))
-                    (nm (xac-warn-read-sym s (at w2 0) n (at w2 1) (at w2 2))))
-               (if (and nm (equal (at nm 0) mod-nm))
-                 (vec (at nm 1) (at nm 2) (at nm 3))
-                 (xac-warn-find-import s mod-nm (fx+ i 1) n ln ls)))
-             (xac-warn-find-import s mod-nm (fx+ i 1) n ln ls))))
-        (t (xac-warn-find-import s mod-nm (fx+ i 1) n ln ls))))))
-
-;; Find `(vec start-i line col end-i end-ln end-ls)` of standalone symbol `sym` (bare or `|...|`) starting at `i`.
-(def- xac-warn-find-tok ((s str) (sym str) (i i64) (n i64) (ln i64) (ls i64) (need-lp bool)) -> any
-  (if (fx>= i n)
-    nil
-    (let ((c (at s i)))
-      (cond
-        ((fx= c 10) (xac-warn-find-tok s sym (fx+ i 1) n (fx+ ln 1) (fx+ i 1) need-lp))
-        ((fx= c 59)
-         (let ((nl (string-find s "\n" i)))
-           (if (fx< nl 0) nil (xac-warn-find-tok s sym (fx+ nl 1) n (fx+ ln 1) (fx+ nl 1) need-lp))))
-        ((fx= c 34)
-         (let ((r (xac-warn-skip-str s (fx+ i 1) n ln ls)))
-           (xac-warn-find-tok s sym (at r 0) n (at r 1) (at r 2) need-lp)))
+           (xac-warn-index-scan s wanted (at r 0) n (at r 1) (at r 2) defs imps toks lps)))
         ((fx= c 124)
          (let* ((r (xac-warn-read-pipe-sym s (fx+ i 1) n ln ls nil))
-                (tok (string-downcase (at r 3))))
-           (if (and (equal tok sym)
-                    (or (not need-lp) (and (fx> i 0) (fx= (at s (fx- i 1)) 40))))
-             (vec i ln (fx+ (fx- i ls) 1) (at r 0) (at r 1) (at r 2))
-             (xac-warn-find-tok s sym (at r 0) n (at r 1) (at r 2) need-lp))))
+                (hit (vec i ln (fx+ (fx- i ls) 1) (at r 0) (at r 1) (at r 2)))
+                (p (xac-warn-index-tok wanted toks lps (string-downcase (at r 3)) hit
+                     (and (fx> i 0) (fx= (at s (fx- i 1)) 40)))))
+           (xac-warn-index-scan s wanted (at r 0) n (at r 1) (at r 2) defs imps (car p) (cdr p))))
+        ((fx= c 40)
+         (xac-warn-index-scan s wanted (fx+ i 1) n ln ls
+           (xac-warn-index-def-at s wanted defs i n ln ls)
+           (xac-warn-index-import-at s wanted imps i n ln ls) toks lps))
         ((xac-warn-sym-ch-p c)
          (let* ((e (xac-warn-sym-end s i n))
-                (tok (string-downcase (sub s i e))))
-           (if (and (equal tok sym)
-                    (or (not need-lp) (and (fx> i 0) (fx= (at s (fx- i 1)) 40))))
-             (vec i ln (fx+ (fx- i ls) 1) e ln ls)
-             (xac-warn-find-tok s sym e n ln ls need-lp))))
-        (t (xac-warn-find-tok s sym (fx+ i 1) n ln ls need-lp))))))
+                (hit (vec i ln (fx+ (fx- i ls) 1) e ln ls))
+                (p (xac-warn-index-tok wanted toks lps (string-downcase (sub s i e)) hit
+                     (and (fx> i 0) (fx= (at s (fx- i 1)) 40)))))
+           (xac-warn-index-scan s wanted e n ln ls defs imps (car p) (cdr p))))
+        (t (xac-warn-index-scan s wanted (fx+ i 1) n ln ls defs imps toks lps))))))
 
-;; Locate `(vec line col)` for a warning `(vec kind sym msg fn tag)` in source text `src`.
-(def- xac-warn-locate ((src str) (w vec)) -> vec
-  (let* ((n (len src))
-         (sym (at w 1))
-         (fn (at w 3))
-         (tag (at w 4)))
+;; Fill a fresh vector backwards from a newest-first occurrence list.
+(def- xac-warn-fill-vec ((dst (!vec any)) (xs (list any)) (i i64)) -> (vec any)
+  (if (fx< i 0) (let ((done dst)) done) (xac-warn-fill-vec (vec-set dst i (car xs)) (cdr xs) (fx- i 1))))
+
+;; Turn the reversed occurrence lists under keys `ks` of `m` into ascending vectors, each list walked once.
+(def- xac-warn-vec-map ((ks (list any)) (m (map str any)) (acc (map str any))) -> (map str any)
+  (if (null ks)
+    acc
+    (let* ((xs (get m (car ks))) (n (len xs)))
+      (xac-warn-vec-map (cdr ks) m
+        (put acc (car ks) (xac-warn-fill-vec (vec-make n nil) xs (fx- n 1)))))))
+
+;; The warning location index of `src` for warnings `ws`: `#(defs imports tok-vecs lp-tok-vecs)` from one source pass.
+(def- xac-warn-index ((src str) (ws (list vec))) -> vec
+  (let ((r (xac-warn-index-scan src (xac-warn-wanted ws (map)) 0 (len src) 1 0 (map) (map) (map) (map))))
+    (vec (at r 0) (at r 1)
+         (xac-warn-vec-map (map-keys (at r 2)) (at r 2) (map))
+         (xac-warn-vec-map (map-keys (at r 3)) (at r 3) (map)))))
+
+;; First occurrence in ascending vector `v` starting at or after `from`, by binary search over `v[lo..hi)`, or nil.
+(def- xac-warn-tok-from ((v any) (from i64) (lo i64) (hi i64)) -> any
+  (if (fx>= lo hi)
+    (if (fx< lo (len v)) (at v lo) nil)
+    (let ((mid (fx/ (fx+ lo hi) 2)))
+      (if (fx< (at (at v mid) 0) from)
+        (xac-warn-tok-from v from (fx+ mid 1) hi)
+        (xac-warn-tok-from v from lo mid)))))
+
+;; First standalone occurrence of `sym` at or after `from` in the index, `(`-prefixed when `need-lp`, or nil. The
+;; index scan starts at zero while the old search started at `from`, but every `from` a caller passes (zero, a
+;; post-parameter body start, or the end of a token) sits on a token boundary, so both see the same tokens.
+(def- xac-warn-find-tok ((idx vec) (sym str) (from i64) (need-lp bool)) -> any
+  (let ((v (get (if need-lp (at idx 3) (at idx 2)) sym)))
+    (if (null v) nil (xac-warn-tok-from v from 0 (len v)))))
+
+;; Locate `(vec line col)` for a warning `(vec kind sym msg fn tag)` in the index `idx`, with the same fallbacks the
+;; rescanning code used: the defining or importing form first, then tokens in the enclosing function, then anywhere.
+(def- xac-warn-locate ((idx vec) (w vec)) -> vec
+  (let ((sym (at w 1))
+        (fn (at w 3))
+        (tag (at w 4)))
     (cond
       ((eq tag 'import)
-       (let ((hit (or (xac-warn-find-import src sym 0 n 1 0) (xac-warn-find-tok src sym 0 n 1 0 nil))))
+       (let ((hit (or (get (at idx 1) sym) (xac-warn-find-tok idx sym 0 nil))))
          (if hit (vec (at hit 1) (at hit 2)) (vec 1 1))))
       ((eq tag 'def)
-       (let ((hit (or (xac-warn-find-def src sym t 0 n 1 0) (xac-warn-find-tok src sym 0 n 1 0 nil))))
+       (let* ((d (get (at idx 0) sym))
+              (hit (or (if d (at d 0) nil) (xac-warn-find-tok idx sym 0 nil))))
          (if hit (vec (at hit 1) (at hit 2)) (vec 1 1))))
       (t
-       (let* ((bpos (if (fx> (len fn) 0) (xac-warn-find-def src fn nil 0 n 1 0) nil))
-              (i0 (if bpos (at bpos 0) 0))
-              (ln0 (if bpos (at bpos 1) 1))
-              (ls0 (if bpos (at bpos 2) 0))
-              (h1 (xac-warn-find-tok src sym i0 n ln0 ls0 (fx> (len fn) 0)))
+       (let* ((d (if (fx> (len fn) 0) (get (at idx 0) fn) nil))
+              (i0 (if d (at (at d 1) 0) 0))
+              (h1 (xac-warn-find-tok idx sym i0 (fx> (len fn) 0)))
               (hit (if (and (eq tag 'shadow-local) h1)
-                     (or (xac-warn-find-tok src sym (at h1 3) n (at h1 4) (at h1 5) t) h1)
+                     (or (xac-warn-find-tok idx sym (at h1 3) t) h1)
                      (or h1
-                         (xac-warn-find-tok src sym i0 n ln0 ls0 nil)
-                         (xac-warn-find-tok src sym 0 n 1 0 nil)))))
+                         (xac-warn-find-tok idx sym i0 nil)
+                         (xac-warn-find-tok idx sym 0 nil)))))
          (if hit (vec (at hit 1) (at hit 2)) (vec 1 1)))))))
 
-;; Attach `(line, col)` spans to raw warnings, returning `(vec kind sym msg line col)` entries.
-(def- xac-warn-attach-locs ((src str) (ws (list vec)) (acc (list vec))) -> (list vec)
+;; Attach `(line, col)` spans from index `idx` to raw warnings, returning `(vec kind sym msg line col)` entries.
+(def- xac-warn-attach-loop ((idx vec) (ws (list vec)) (acc (list vec))) -> (list vec)
   (if (null ws)
     (reverse acc)
     (let* ((w (car ws))
-           (loc (xac-warn-locate src w)))
-      (xac-warn-attach-locs src (cdr ws)
+           (loc (xac-warn-locate idx w)))
+      (xac-warn-attach-loop idx (cdr ws)
         (cons (vec (at w 0) (at w 1) (at w 2) (at loc 0) (at loc 1)) acc)))))
+
+;; Attach spans to raw warnings of `src`, indexing the source once and skipping that pass when there is nothing to locate.
+(def- xac-warn-attach-locs ((src str) (ws (list vec)) (acc (list vec))) -> (list vec)
+  (if (null ws) (reverse acc) (xac-warn-attach-loop (xac-warn-index src ws) ws acc)))
 
 ;; Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow, bit 2 = unreachable) and return located warning vectors.
 (def xac-warn-analyze-src ((src str) (mask i64)) -> (list vec) !try
@@ -2851,18 +2876,20 @@
                nil)))
       (append base-ws (append unreach-ws (append nonex-ws impany-ws))))))
 
-;; Extract 1-based line `target` from `text` for warning caret rendering.
-(def- xac-warn-line-at ((text str) (i i64) (n i64) (cur i64) (target i64)) -> str
-  (if (fx> i n)
+;; Line start offsets of `text`, newest first, from one newline scan. A trailing newline keeps the empty line after it.
+(def- xac-warn-line-starts ((text str) (i i64) (acc (list any))) -> (list any)
+  (let ((nl (string-find text "\n" i)))
+    (if (fx< nl 0) acc (xac-warn-line-starts text (fx+ nl 1) (cons (fx+ nl 1) acc)))))
+
+;; Extract 1-based line `target` from `text` through its line-start vector `starts`, dropping one trailing CR.
+;; The old code searched from offset zero for every warning, so rich rendering rescanned the file per warning too.
+(def- xac-warn-line-at ((text str) (starts any) (target i64)) -> str
+  (if (or (fx< target 1) (fx> target (len starts)))
     ""
-    (let* ((nl (string-find text "\n" i))
-           (end (if (fx< nl 0) n nl)))
-      (cond
-        ((fx= cur target)
-         (let ((e2 (if (and (fx> end i) (fx= (at text (fx- end 1)) 13)) (fx- end 1) end)))
-           (sub text i e2)))
-        ((fx< nl 0) "")
-        (t (xac-warn-line-at text (fx+ nl 1) n (fx+ cur 1) target))))))
+    (let* ((i (at starts (fx- target 1)))
+           (end (if (fx< target (len starts)) (fx- (at starts target) 1) (len text)))
+           (e2 (if (and (fx> end i) (fx= (at text (fx- end 1)) 13)) (fx- end 1) end)))
+      (sub text i e2))))
 
 ;; Repeat single-character string `ch` `n` times (clamped to 0..256).
 (def- xac-warn-rep ((ch str) (n i64) (acc xac-StrList)) -> str
@@ -2870,8 +2897,8 @@
     (bytes-concat acc)
     (xac-warn-rep ch (fx- (if (fx> n 256) 256 n) 1) (cons ch acc))))
 
-;; Format located warnings for stderr in rich caret format or plain single-line format.
-(def xac-warn-format-text ((file str) (src str) (ws (list vec)) (plain bool) (acc xac-StrList)) -> str
+;; Format located warnings with the line-start vector `starts` (nil in plain mode, which prints no source line).
+(def- xac-warn-format-loop ((file str) (src str) (starts any) (ws (list vec)) (plain bool) (acc xac-StrList)) -> str
   (if (null ws)
     (bytes-concat (reverse acc))
     (let* ((w (car ws))
@@ -2884,7 +2911,7 @@
            (cstr (str col))
            (txt (if plain
                   (cat file ":" lstr ":" cstr ": warning[" kind "]: " msg "\n")
-                  (let* ((lt (xac-warn-line-at src 0 (len src) 1 ln))
+                  (let* ((lt (xac-warn-line-at src starts ln))
                          (c0 (if (fx> col 0) (fx- col 1) 0))
                          (c1 (if (fx> c0 (len lt)) (len lt) c0))
                          (nl-in-sym (string-find sym "\n" 0))
@@ -2898,6 +2925,15 @@
                          "  " lstr " | " lt "\n"
                          "  " (xac-warn-rep " " (len lstr) nil) " | "
                          (xac-warn-rep " " c1 nil) (xac-warn-rep "^" w2 nil) "\n")))))
-      (xac-warn-format-text file src (cdr ws) plain (cons txt acc)))))
+      (xac-warn-format-loop file src starts (cdr ws) plain (cons txt acc)))))
+
+;; Format located warnings for stderr in rich caret format or plain single-line format, indexing line starts once
+;; when rich output will actually print source lines.
+(def xac-warn-format-text ((file str) (src str) (ws (list vec)) (plain bool) (acc xac-StrList)) -> str
+  (let ((starts (if (or plain (null ws))
+                  nil
+                  (let ((rev (xac-warn-line-starts src 0 (list 0))))
+                    (xac-warn-fill-vec (vec-make (len rev) nil) rev (fx- (len rev) 1))))))
+    (xac-warn-format-loop file src starts ws plain acc)))
 
 ;; (`xac-warn-json-array` lives in `tools/alien_cli/xa_cli_warn_unreach.aln`.)

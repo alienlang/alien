@@ -2925,7 +2925,14 @@
                   "alien-games validates --opt (2) and alien-fx-import refuses symlinked --out ancestor (1)" f3)))
     f4))
 
-;; Regression tests for bounded --warn=non-exhaustive matrix checks, deep alien-fmt indent/comment linear time, and linear sync-doc-links scanning.
+;; Reversed chunks for n private functions that each warn twice (the function, then its unused `tmp`).
+(def- warn-scale-chunks ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (warn-scale-chunks (fx+ i 1) n
+      (cons (cat "(def- l" (str i) " ((x i64)) -> i64 (let ((tmp (+ x 1))) x))\n") acc))))
+
+;; Regression tests for bounded --warn=non-exhaustive matrix checks, linear warning location and rendering, deep alien-fmt indent/comment linear time, and linear sync-doc-links scanning.
 (def- run-tools-dos-and-deep-group ((alien str) (alien-fmt str) (alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
   (let* ((d (sh/path-join tdir "tools_dos"))
          (doc-d (sh/path-join d "docrepo"))
@@ -2954,8 +2961,43 @@
          (_w3 (write-file md-f (cat "# " (s/repeat "[" 4000) "](a)\n" (s/repeat "[](a(" 4000) ")\n")))
          (r-md (sh/exec-timeout 5 env-base (list alien-run "--lib-dir" "lib" "tools/scripts/sync-doc-links.aln" "--root" doc-d "--check") ""))
          (f3 (chk (and (fx= (at r-md 0) 1) (s/contains (combined-out r-md) "missing target 'a'"))
-                  "sync-doc-links scans hostile unmatched brackets and garbled '](' runs in linear time" f2)))
-    f3))
+                  "sync-doc-links scans hostile unmatched brackets and garbled '](' runs in linear time" f2))
+         ;; Locating or rendering each warning used to rescan the file from zero. This file warns 16000 times, and
+         ;; every function reuses the local name `tmp`, so occurrence lists are long as well.
+         (wscale-f (sh/path-join d "warn_scale.aln"))
+         (_w4 (write-file wscale-f (cat (string-join (reverse (warn-scale-chunks 0 8000 nil)) "")
+                                        "(def main () -> i64 0)\n")))
+         (r-wscale (sh/exec-timeout 5 env-base (list alien "--check-only" "--warn=unused" "--file" wscale-f) ""))
+         (f4 (chk (and (fx= (at r-wscale 0) 0)
+                       (s/contains (at r-wscale 2) (cat wscale-f ":8000:7\n"))
+                       (s/contains (at r-wscale 2) (cat wscale-f ":8000:37\n"))
+                       (s/contains (at r-wscale 2) "unused private function 'l7999'"))
+                  "alien --warn=unused locates and renders 16000 warnings in linear time with exact end locations" f3))
+         ;; The index must still skip comments and strings, read pipe and generic headers, and find the second `tmp`
+         ;; of a shadow. Real locations are pinned, not just warning text.
+         (wedge-f (sh/path-join d "warn_edge.aln"))
+         (_w5 (write-file wedge-f
+                (cat "; (def- ghost ((x i64)) -> i64 x)\n"
+                     "(import str :as s)\n"
+                     "(def s1 () -> str \"(def- instr ((x i64)) -> i64 x) (tmp 1)\")\n"
+                     "(def- ghost ((x i64)) -> i64 (+ x 1))\n"
+                     "(def- instr ((x i64)) -> i64 (+ x 2))\n"
+                     "(def- (gen-fn a) ((x a)) -> a x)\n"
+                     "(def- |PiPe Name| ((x i64)) -> i64 x)\n"
+                     "(def f ((x i64)) -> i64\n"
+                     "  (let ((tmp (+ x 1)))\n"
+                     "    (let ((tmp (+ tmp 2))) x)))\n"
+                     "(def main () -> i64 (f 1))\n")))
+         (r-wedge (sh/exec-env env-base (list alien "--check-only" "--lib-dir" "lib" "--warn=unused,shadow" "--file" wedge-f) ""))
+         (f5 (chk (and (fx= (at r-wedge 0) 0)
+                       (s/contains (at r-wedge 2) (cat wedge-f ":2:9\n"))
+                       (s/contains (at r-wedge 2) (cat wedge-f ":4:7\n"))
+                       (s/contains (at r-wedge 2) (cat wedge-f ":5:7\n"))
+                       (s/contains (at r-wedge 2) (cat wedge-f ":6:8\n"))
+                       (s/contains (at r-wedge 2) (cat wedge-f ":7:7\n"))
+                       (s/contains (at r-wedge 2) (cat wedge-f ":10:12\n")))
+                  "alien warning index keeps import, comment, string, generic, pipe and shadow locations exact" f4)))
+    f5))
 
 ;; Regression tests for AST nesting depth caps (zero Stack overflow / timeout) and CLI flag conflict rejection across native tools.
 (def- run-tools-depth-and-conflicts-group ((alien-fmt str) (alien-render str) (alien-opt str) (alien-lean str)
