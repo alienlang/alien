@@ -618,8 +618,32 @@
          (_s (eqn "scale canonical size" (p/prom-canonical-size b 0 end 0 end 64) (fx* n 19))))
     (scale-loop b n rounds shape (p/prom-label-new) (u8-vec-make (fx* n 19) 170) 0))))
 ;; Entry point wired into native, contract-checked and small-stack Wasm runners.
+;; SIMD delimiter runs must agree with the scalar grammar at and across 16-byte boundaries.
+(def- fast-path-runs () -> i64
+  (progn
+    (eqn "run sample rc" (p/prom-check (bytes ":colon:metric_1{a=\"x\"} 1\n") 0 25 0 1000 64) 0)
+    (eqn "run long rc" (p/prom-check (bytes "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"} 1\n") 0 50 0 1000 64) 0)
+    (good "http_requests_total_by_route{method=\"GET\",route=\"/api/v2/orders\",status=\"200\",region=\"us-east-1\"} 123456 1798642606000\nhttp_requests_total_by_route{method=\"GET\",route=\"/api/v2/orders\",status=\"200\",region=\"us-east-1\"} 123456 1798642606000\nhttp_requests_total_by_route{method=\"GET\",route=\"/api/v2/orders\",status=\"200\",region=\"us-east-1\"} 123456 1798642606000\n" "http_requests_total_by_route{method=\"GET\",route=\"/api/v2/orders\",status=\"200\",region=\"us-east-1\"} 123456 1798642606000\nhttp_requests_total_by_route{method=\"GET\",route=\"/api/v2/orders\",status=\"200\",region=\"us-east-1\"} 123456 1798642606000\nhttp_requests_total_by_route{method=\"GET\",route=\"/api/v2/orders\",status=\"200\",region=\"us-east-1\"} 123456 1798642606000\n" 0)
+    (good "# HELP m aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \\n\\\\ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n# TYPE m counter\nhttp_requests_total_by_route{method=\"GET\",route=\"/api/v2/orders\",status=\"200\",region=\"us-east-1\"} 123456 1798642606000\n" "# HELP m aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \\n\\\\ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n# TYPE m counter\nhttp_requests_total_by_route{method=\"GET\",route=\"/api/v2/orders\",status=\"200\",region=\"us-east-1\"} 123456 1798642606000\n" 0)
+    (good "# aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nm 1\n" "# aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nm 1\n" 0)
+    (good "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa } , bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"} 1\n" "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa } , bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"} 1\n" 0)
+    (good "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\"\\n\\\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"} 1\n" "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\"\\n\\\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"} 1\n" 0)
+    (good (cat "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 195) (bytes-byte 169) (bytes-byte 228) (bytes-byte 184) (bytes-byte 173) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"} 1\n") (cat "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 195) (bytes-byte 169) (bytes-byte 228) (bytes-byte 184) (bytes-byte 173) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"} 1\n") 0)
+    (good (cat "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 0) "\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"} 1\n") (cat "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 0) "\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"} 1\n") 0)
+    (good "m 1111111111111111111111111111111111111111 1798642606000\n" "m 1111111111111111111111111111111111111111 1798642606000\n" 0)
+    (good "m 1e99999\nn -.01E+2\n" "m 1e99999\nn -.01E+2\n" 0)
+    (bad (cat "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 255) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"} 1\n") 0 -10 45)
+    (bad "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\t\"} 1\n" 0 -9 46)
+    (bad "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},b=\"x\"} 1\n" 0 -11 47)
+    (bad "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",a=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"} 1\n" 0 -8 47)
+    (bad "# aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\rbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n" 0 -4 42)
+    (bad "m aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" 0 -11 2)
+    (bad "m{a=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"} 1 999999999999999999999999999999\n" 0 -12 50)
+    (bad "http_requests_total_by_route{method=\"GET\",route=\"/api/v2/orders\",status=\"200\",region=\"us-east-1\"} 123456 1798642606000" 0 -4 118)
+    0))
+
 (def main () -> str
-  (progn (vectors) (sweep 0) (utf-tests) (arguments) (stress) (caps-and-boundaries) (explicit-boundaries)
+  (progn (fast-path-runs) (vectors) (sweep 0) (utf-tests) (arguments) (stress) (caps-and-boundaries) (explicit-boundaries)
     (diagnostics 0 '("prom: ok" "prom: arguments or size" "prom: max-len" "prom: max-labels"
       "prom: line ending" "prom: metric name" "prom: directive" "prom: label syntax or reserved name"
       "prom: duplicate label" "prom: quote or escape" "prom: UTF-8" "prom: float" "prom: timestamp"

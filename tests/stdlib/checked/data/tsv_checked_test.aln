@@ -1092,8 +1092,46 @@
     (u8-vec-make 8 0) (u8-vec-make 8 0)))
 
 ;; Run every conformance, iterator, emitter and zero-alloc test.
+;; Long ordinary runs must hand tabs, escapes, controls and bad UTF-8 back to the scalar loops.
+(def- fast-path-runs () -> i64
+  (progn
+    (eq! "run validate" (sok "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tc\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\td\n" 4) 0)
+    (eq! "run validate fields" (vslot (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tc\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\td\n") 5 4) 6)
+    (eq! "run bad utf8" (sok (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 255) "\n") 0) -3)
+    (eq! "run bad utf8 off" (soff (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 255) "\n") 0) 40)
+    (eq! "run raw" (sok (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 255) (bytes-byte 128) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n") 16) 0)
+    (eq! "run controls" (sok (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 1) (bytes-byte 127) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n") 0) 0)
+    (eq! "run nul" (sok (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 0) "\n") 0) -4)
+    (eq! "run nul allowed" (sok (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 0) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n") 2) 0)
+    (eq! "run pg" (sok "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\t\\n\\\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\t\\N\n" 8) 0)
+    (eq! "run pg escapes" (vslot (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\t\\n\\\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\t\\N\n") 7 8) 1)
+    (eq! "run pg nulls" (vslot (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\t\\n\\\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\t\\N\n") 6 8) 1)
+    (eq! "run pg bad escape" (sok "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\q\n" 8) -9)
+    (eq! "run pg bad escape off" (soff "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\q\n" 8) 41)
+    (eq! "run crlf" (sok "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\nc\td\r\n" 1) 0)
+    (eq! "run bare cr" (sok "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\rbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" 1) -5)
+    (let* ((v (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nc\n"))
+           ((r !i64-vec) (t/tsv-next-row-into v 0 (u8-vec-len v) 0 0 (t/tsv-row-new)))
+           ((d !i64-vec) (t/tsv-next-field-into v 41 71 0 1 0 (t/tsv-field-new))))
+      (progn (eq! "run row end" (i64-vec-ref r 1) 71) (eq! "run row cols" (i64-vec-ref r 2) 2)
+             (eq! "run row next" (i64-vec-ref r 6) 72) (eq! "run field end" (i64-vec-ref d 1) 71)
+             (eq! "run field bad" (t/tsv-scan-rc (t/tsv-next-field-into (bytes (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 255))) 0 41 0 0 0 (t/tsv-field-new))) -3)))
+    (str! "run unescape" (unescape-text (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\t\\n\\\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") 0 76 8) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t\n\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    (str! "run unescape iana" (unescape-text (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") 0 72 0) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    (eq! "run unescape bad" (t/tsv-unescaped-size (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\qbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") 0 72 8) -1)
+    (str! "run emit iana" (emit-text (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") 0 70 0) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    (str! "run emit pg" (emit-text (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t\n\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") 0 73 8) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\t\\n\\\\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    (str! "run emit raw" (emit-text (bytes (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 255) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")) 0 71 16) (cat "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (bytes-byte 255) "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+    (eq! "run emit structural" (t/tsv-field-wire-size (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") 0 71 0) -1)
+    (canary! "run emit untouched"
+      (t/tsv-emit-field-into (u8-vec-make 128 170) 3 (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") 0 71 0) 128)
+    (canary! "run unescape untouched"
+      (t/tsv-unescape-field-into (u8-vec-make 128 170) 3 (bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\qbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") 0 72 8) 128)
+    0))
+
 (def main () -> str
   (progn
+    (fast-path-runs)
     (test-flags-and-diagnostics)
     (test-basic-grammar)
     (test-line-endings)

@@ -124,7 +124,8 @@
   (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
   ;; Name continuation with optional colon.
   (def- name? ((c i64) (metric bool)) -> bool
-    (or (alpha? c) (digit? c) (and metric (fx= c 58))))
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))
+        (and (fx<= c 57) (fx>= c 48)) (fx= c 95) (and metric (fx= c 58))))
   ;; End of an ASCII identifier.
   (def- name-end ((b &u8-vec) (p i64) (e i64) (metric bool)) -> i64
     (requires (fx<= p e)) (decreases (fx- e p))
@@ -138,15 +139,40 @@
   (def- trim ((b &u8-vec) (s i64) (e i64)) -> i64
     (requires (fx<= s e)) (decreases (fx- e s))
     (if (and (fx> e s) (fx= (u8-vec-ref b (fx- e 1)) 32)) (trim b s (fx- e 1)) e))
+  ;; First a or c byte in [p, e), or e, scanning 16 bytes at a time and never reading past e.
+  ;; Delimiters stay with the scalar loops, so errors and offsets cannot move.
+  (def- find2 ((b &u8-vec) (p i64) (e i64) (a i64) (c i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (cond ((fx<= (fx+ p 16) e)
+           (let ((m (fxor (u8-vec-eq16-mask b p a) (u8-vec-eq16-mask b p c))))
+             (if (fx= m 0) (find2 b (fx+ p 16) e a c) (fx+ p (i64-ctz m)))))
+      ((fx= p e) e)
+      ((or (fx= (u8-vec-ref b p) a) (fx= (u8-vec-ref b p) c)) p)
+      (t (find2 b (fx+ p 1) e a c))))
+  ;; End of the ordinary ASCII text run at p, stopping at a, c, d or any non-ASCII byte.
+  (def- text-run ((b &u8-vec) (p i64) (e i64) (a i64) (c i64) (d i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (cond ((fx<= (fx+ p 16) e)
+           (let ((m (fxor (u8-vec-msb16-mask b p)
+                      (fxor (u8-vec-eq16-mask b p a)
+                        (fxor (u8-vec-eq16-mask b p c) (u8-vec-eq16-mask b p d))))))
+             (if (fx= m 0) (text-run b (fx+ p 16) e a c d) (fx+ p (i64-ctz m)))))
+      ((fx= p e) e)
+      (t (let ((x (u8-vec-ref b p)))
+           (if (and (fx< x 128) (not (fx= x a)) (not (fx= x c)) (not (fx= x d)))
+             (text-run b (fx+ p 1) e a c d) p)))))
   ;; Find LF; a missing final LF is refused by the caller.
   (def- line-end ((b &u8-vec) (p i64) (e i64)) -> i64
     (requires (fx<= p e)) (decreases (fx- e p))
-    (if (or (fx= p e) (fx= (u8-vec-ref b p) 10)) p (line-end b (fx+ p 1) e)))
+    (find2 b p e 10 10))
   ;; Compare a validated slice to one constant token.
   (def- same ((b &u8-vec) (s i64) (e i64) (text str) (i i64)) -> bool
-    (if (fx= i (len text)) (fx= (fx+ s i) e)
-      (and (fx< (fx+ s i) e) (fx= (u8-vec-ref b (fx+ s i)) (byte text i))
-           (same b s e text (fx+ i 1)))))
+    (cond
+      ((and (fx= i 0) (not (fx= (fx- e s) (len text)))) nil)
+      ((fx= i (len text)) (fx= (fx+ s i) e))
+      (t
+       (and (fx< (fx+ s i) e) (fx= (u8-vec-ref b (fx+ s i)) (byte text i))
+            (same b s e text (fx+ i 1))))))
   ;; A continuation byte, bounded by the logical slice end.
   (def- cont? ((b &u8-vec) (p i64) (e i64) (lo i64) (hi i64)) -> bool
     (and (fx< p e) (fx>= (u8-vec-ref b p) lo) (fx<= (u8-vec-ref b p) hi)))
@@ -173,8 +199,10 @@
              (let ((x (u8-vec-ref b (fx+ p 1))))
                (if (or (fx= x 92) (fx= x 110) (and (or q om) (fx= x 34)))
                  (text-end b (fx+ p 2) e q help om) (values (fx+ p 1) -9)))))
-          (t (let ((w (utf8 b p e)))
-               (if (fx= w 0) (values p -10) (text-end b (fx+ p w) e q help om))))))))
+          (t (let ((z (text-run b p e (cond (q 34) (help 92) (t 10)) (if q 92 10) (if q 10 13))))
+               (if (fx> z p) (text-end b z e q help om)
+                 (let ((w (utf8 b p e)))
+                   (if (fx= w 0) (values p -10) (text-end b (fx+ p w) e q help om))))))))))
   ;; Digits end, used by floats and timestamps.
   (def- digits ((b &u8-vec) (p i64) (e i64)) -> i64
     (requires (fx<= p e)) (decreases (fx- e p))
@@ -191,7 +219,7 @@
         (and (or (fx> d p) (and dot (fx> a (fx+ d 1))))
           (or (fx= a e)
             (and (fx< a e) (or (fx= (u8-vec-ref b a) 101) (fx= (u8-vec-ref b a) 69))
-              (let ((x (signed-start b (fx+ a 1) e))) (and (fx> (digits b x e) x) (fx= (digits b x e) e)))))))))
+              (let* ((x (signed-start b (fx+ a 1) e)) (z (digits b x e))) (and (fx> z x) (fx= z e)))))))))
   ;; Lexical comparison of nineteen digits avoids boxing an int64 magnitude.
   (def- int-limit? ((b &u8-vec) (p i64) (limit str) (i i64)) -> bool
     (if (fx= i 19) t
@@ -233,10 +261,10 @@
   (def- old-quote ((b &u8-vec) (p i64) (e i64)) -> i64
     (if (fx>= p e) e
       (case (u8-vec-ref b p) (34 (fx+ p 1)) (92 (old-quote b (fx+ p 2) e))
-        (else (old-quote b (fx+ p 1) e)))))
+        (else (old-quote b (find2 b p e 34 92) e)))))
   ;; Find opening quote in a previously validated label.
   (def- old-open ((b &u8-vec) (p i64) (e i64)) -> i64
-    (if (or (fx= p e) (fx= (u8-vec-ref b p) 34)) p (old-open b (fx+ p 1) e)))
+    (find2 b p e 34 34))
   ;; Rescan only prior labels; mandatory 64-label ceiling keeps cost linear.
   (def- duplicate? ((b &u8-vec) (p i64) (ks i64) (ke i64)) -> bool
     (let ((s (skip b p ks)))
@@ -266,11 +294,10 @@
           ((and quote (fx= c 92)) (brace-end b (fx+ p 1) e quote t))
           ((fx= c 34) (brace-end b (fx+ p 1) e (not quote) nil))
           ((and (not quote) (fx= c 125)) p)
-          (t (brace-end b (fx+ p 1) e quote nil))))))
+          (t (brace-end b (find2 b p e 34 (if quote 92 125)) e quote nil))))))
   ;; End of a SP-separated scalar token.
   (def- token-end ((b &u8-vec) (p i64) (e i64)) -> i64
-    (if (or (fx= p e) (fx= (u8-vec-ref b p) 32) (fx= (u8-vec-ref b p) 9))
-      p (token-end b (fx+ p 1) e)))
+    (find2 b p e 32 9))
   ;; Admit SP/HTAB before HELP/TYPE/UNIT only; other comments retain their text.
   (def- directive-start ((b &u8-vec) (s i64) (p i64) (e i64)) -> i64
     (requires (fx<= p e)) (decreases (fx- e p))

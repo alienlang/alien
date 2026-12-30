@@ -116,10 +116,28 @@
   (def dotenv-meta-new () -> !i64-vec (i64-vec-make 10 0))
   ;; Short metadata cannot be mistaken for a valid result.
   (def dotenv-meta-rc ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 10) -1 (i64-vec-ref m 8)))
+  ;; End of the ordinary run at p: bytes at or above lo (opaque non-ASCII included) other than DEL, a, c or d.
+  ;; Every other byte stays with the scalar loops, so errors, budgets and offsets cannot move.
+  (def- plain-end ((v &u8-vec) (p i64) (e i64) (lo i64) (a i64) (c i64) (d i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (fx= p e) p (let ((x (u8-vec-ref v p)))
+      (if (and (fx>= x lo) (not (fx= x 127)) (not (fx= x a)) (not (fx= x c)) (not (fx= x d)))
+        (plain-end v (fx+ p 1) e lo a c d) p))))
+  ;; End of the bare-value run at p, which also stops at every quote, hash, dollar and backslash.
+  (def- bare-end ((v &u8-vec) (p i64) (e i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (fx= p e) p (let ((x (u8-vec-ref v p)))
+      (if (and (fx>= x 33) (not (fx= x 127)) (not (fx= x 34)) (not (fx= x 35)) (not (fx= x 36))
+               (not (fx= x 39)) (not (fx= x 92)) (not (fx= x 96)))
+        (bare-end v (fx+ p 1) e) p))))
+  ;; Run limit imposed by a length budget, without overflowing s + budget or going before p.
+  (def- cap-end ((p i64) (s i64) (e i64) (cap i64)) -> i64
+    (let ((z (if (fx> cap (fx- e s)) e (fx+ s cap)))) (if (fx< z p) p z)))
   ;; Scan comment text for forbidden bytes without allocating or looking ahead.
   (def- comment-end ((v &u8-vec) (p i64) (e i64) (fuel i64)) -> i64 (requires (>= fuel 0)) (decreases fuel)
     (cond ((>= p e) e) ((ctl? v p e) (fx- -1 p)) ((or (= (b v p) 10) (= (b v p) 13)) p) ((<= fuel 0) e)
-      (t (comment-end v (fx+ p 1) e (fx- fuel 1)))))
+      (t (let ((q (plain-end v p e 32 -1 -1 -1)))
+           (if (fx> q p) (comment-end v q e (fx- fuel (fx- q p))) (comment-end v (fx+ p 1) e (fx- fuel 1)))))))
   ;; Scan identifier bytes, returning the first separator or encoded bad offset.
   (def- key-end ((v &u8-vec) (p i64) (e i64) (s i64) (cap i64) (fuel i64)) -> i64 (requires (>= fuel 0))
     (decreases fuel) (cond ((>= p e) e) ((or (ws? (b v p)) (= (b v p) 61) (= (b v p) 10) (= (b v p) 13)) p)
@@ -143,7 +161,9 @@
           ((not (esc? (b v (fx+ p 1)))) (fx- -1 (fx+ p 1)))
              ((>= (fx+ (fx- p s) 1) cap) (fx- -1 (fx+ p 1)))
           (t (quote-end v (fx+ p 2) e s q f cap (fx- fuel 2))))) ((<= fuel 0) (fx- -1 e))
-      (t (quote-end v (fx+ p 1) e s q f cap (fx- fuel 1)))))
+      (t (let ((z (plain-end v p (cap-end p s e cap) 32 q (if (fx= q 34) 92 -1) (if (fx= q 34) 36 -1))))
+           (if (fx> z p) (quote-end v z e s q f cap (fx- fuel (fx- z p)))
+             (quote-end v (fx+ p 1) e s q f cap (fx- fuel 1)))))))
   ;; Count only the immediately preceding backslash run; odd parity means escaped. This error-only backward walk
   ;; preserves the scan's linear bound and zero GC.
   (def- escaped? ((v &u8-vec) (p i64) (s i64) (odd bool)) -> bool (requires (>= p s)) (decreases (fx- p s))
@@ -167,7 +187,9 @@
         (cond ((<= (fx- e p) 1) (fail m w -8 e)) ((not (bare-esc? (b v (fx+ p 1)))) (fail m w -8 (fx+ p 1)))
           ((>= (fx+ (fx- p s) 1) cap) (fail m w -12 (fx+ s cap)))
           (t (bare-value v (fx+ p 2) e s (fx+ p 2) f cap m w (fx- fuel 2))))) ((<= fuel 0) (fail m w -7 e))
-      (t (bare-value v (fx+ p 1) e s (if (ws? (b v p)) last (fx+ p 1)) f cap m w (fx- fuel 1)))))
+      (t (let ((q (bare-end v p (cap-end p s e cap))))
+           (if (fx> q p) (bare-value v q e s q f cap m w (fx- fuel (fx- q p)))
+             (bare-value v (fx+ p 1) e s (if (ws? (b v p)) last (fx+ p 1)) f cap m w (fx- fuel 1)))))))
   ;; Only whitespace or a comment can follow a closing quote.
   (def- quote-tail ((v &u8-vec) (p i64) (e i64) (m !i64-vec) (w i64)) -> !i64-vec (let ((a (skip-ws v p e (fx- e p))))
       (cond ((>= a e) (mput m (fx+ w 5) e)) ((ctl? v a e) (fail m w -6 a))
@@ -278,37 +300,47 @@
   (def- value-size ((v &u8-vec) (p i64) (e i64) (width i64) (q i64) (fuel i64)) -> i64 (requires (>= fuel 0))
     (decreases fuel) (cond ((>= p e) (fx+ (fx* width 2) q)) ((or (= (b v p) 0) (= (b v p) 127)
                (and (fx< (b v p) 32) (not (or (= (b v p) 9) (= (b v p) 10) (= (b v p) 13))))) -1)
-      ((> width 576460752303423485) -1) (t (value-size v (fx+ p 1) e (fx+ width (if (escape? (b v p)) 2 1))
-          (if (needs-quote? (b v p)) 1 q) (fx- fuel 1)))))
-  ;; Exact line size from checked source spans; -1 on invalid key/value or overflow.
-  (def dotenv-entry-wire-size ((k &u8-vec) (kp i64) (kn i64) (v &u8-vec) (vp i64) (vn i64)) -> i64 (cond
-      ((not (emit-key? k kp kn)) -1) ((not (room? (u8-vec-len v) vp vn)) -1) (t (let* ((sz (value-size v vp
-                (fx+ vp vn) 0 0 vn)) (extra (if (and (>= sz 0) (= (fxand sz 1) 1)) 4 2))
+      ((> width 576460752303423485) -1)
+      (t (let ((z (bare-end v p e)))
+           (if (and (fx> z p) (fx<= (fx+ width (fx- z p)) 576460752303423486))
+             (value-size v z e (fx+ width (fx- z p)) q (fx- fuel (fx- z p)))
+             (value-size v (fx+ p 1) e (fx+ width (if (escape? (b v p)) 2 1))
+               (if (needs-quote? (b v p)) 1 q) (fx- fuel 1)))))))
+  ;; Exact line size plus quote flag from one value scan; -1 on invalid key/value or overflow.
+  (def- entry-size ((k &u8-vec) (kp i64) (kn i64) (v &u8-vec) (vp i64) (vn i64)) -> (values i64 i64) (cond
+      ((not (emit-key? k kp kn)) (values -1 0)) ((not (room? (u8-vec-len v) vp vn)) (values -1 0))
+      (t (let* ((sz (value-size v vp (fx+ vp vn) 0 0 vn)) (extra (if (and (>= sz 0) (= (fxand sz 1) 1)) 4 2))
             (body (if (fx< sz 0) -1 (fxshr sz 1))))
-          (if (or (fx< body 0) (> kn (fx- (fx- 1152921504606846975 body) extra))) -1 (fx+ (fx+ kn body) extra))))))
+          (values (if (or (fx< body 0) (> kn (fx- (fx- 1152921504606846975 body) extra))) -1 (fx+ (fx+ kn body) extra))
+            (if (fx< sz 0) 0 (fxand sz 1)))))))
+  ;; Exact line size from checked source spans; -1 on invalid key/value or overflow.
+  (def dotenv-entry-wire-size ((k &u8-vec) (kp i64) (kn i64) (v &u8-vec) (vp i64) (vn i64)) -> i64
+    (bind (sz q) (entry-size k kp kn v vp vn) sz))
   ;; Emitter room check is numeric and cannot mutate caller storage.
   (def dotenv-emit-entry-check ((olen i64) (wp i64) (k &u8-vec) (kp i64) (kn i64) (v &u8-vec) (vp i64)
       (vn i64)) -> i64 (let ((sz (dotenv-entry-wire-size k kp kn v vp vn)))
       (if (and (>= sz 0) (room? olen wp sz)) 0 -1)))
-  ;; Copy a prevalidated key with constant stack and affine destination ownership.
+  ;; Copy a prevalidated span with constant stack; callers proved both spans and the room first.
   (def- copy ((o !u8-vec) (w i64) (v &u8-vec) (p i64) (n i64)) -> !u8-vec (requires (>= n 0)) (decreases n)
-    (if (= n 0) o (copy (put o w (b v p)) (fx+ w 1) v (fx+ p 1) (fx- n 1))))
+    (if (= n 0) o (copy (u8-vec-set o w (u8-vec-ref v p)) (fx+ w 1) v (fx+ p 1) (fx- n 1))))
   ;; Translate three control bytes to the strict short-escape alphabet.
   (def- escape-byte ((x i64)) -> i64 (cond ((= x 10) 110) ((= x 13) 114) ((= x 9) 116) (t x)))
   ;; Emit the body after full size/grammar preflight, never partial refusal.
   (def- emit-value ((o !u8-vec) (w i64) (v &u8-vec) (p i64) (e i64) (q i64) (fuel i64)) -> !u8-vec
     (requires (>= fuel 0)) (decreases fuel) (cond ((>= p e) o) ((and (= q 1) (escape? (b v p)))
         (emit-value (put (put o w 92) (fx+ w 1) (escape-byte (b v p))) (fx+ w 2) v (fx+ p 1) e q (fx- fuel 1)))
-      (t (emit-value (put o w (b v p)) (fx+ w 1) v (fx+ p 1) e q (fx- fuel 1)))))
+      (t (let ((z (if (= q 1) (plain-end v p e 32 34 92 36) e)))
+           (if (fx> z p) (emit-value (copy o w v p (fx- z p)) (fx+ w (fx- z p)) v z e q (fx- fuel (fx- z p)))
+             (emit-value (put o w (b v p)) (fx+ w 1) v (fx+ p 1) e q (fx- fuel 1)))))))
   ;; Decoded inputs to canonical KEY=VAL LF or KEY="escaped" LF in our dialect. Exact-fit/nonzero offsets are safe;
   ;; raw scanned escapes must be decoded first.
   (def dotenv-emit-entry-into ((o !u8-vec) (w i64) (k &u8-vec) (kp i64) (kn i64) (v &u8-vec) (vp i64)
-      (vn i64)) -> !u8-vec (if (fx< (dotenv-emit-entry-check (u8-vec-len o) w k kp kn v vp vn) 0) o
-      (let* ((sz (dotenv-entry-wire-size k kp kn v vp vn)) (q (fxand (value-size v vp (fx+ vp vn) 0 0 vn) 1))
-          (bp (fx+ (fx+ w kn) 1)) ((o1 !u8-vec) (put (copy o w k kp kn) (fx+ w kn) 61))
+      (vn i64)) -> !u8-vec (bind (sz q) (entry-size k kp kn v vp vn)
+      (if (or (fx< sz 0) (not (room? (u8-vec-len o) w sz))) o
+      (let* ((bp (fx+ (fx+ w kn) 1)) ((o1 !u8-vec) (put (copy o w k kp kn) (fx+ w kn) 61))
           ((o2 !u8-vec) (if (= q 1) (put o1 bp 34) o1))
           ((o3 !u8-vec) (emit-value o2 (fx+ bp q) v vp (fx+ vp vn) q vn))
-          ((o4 !u8-vec) (if (= q 1) (put o3 (fx- (fx+ w sz) 2) 34) o3))) (put o4 (fx- (fx+ w sz) 1) 10))))
+          ((o4 !u8-vec) (if (= q 1) (put o3 (fx- (fx+ w sz) 2) 34) o3))) (put o4 (fx- (fx+ w sz) 1) 10)))))
   ;; Stable diagnostics for all public refusal codes.
   (def dotenv-err-msg ((rc i64)) -> str (case rc (0 "ok") (-1 "bad caller arguments") (-2 "BOM forbidden")
       (-3 "export forbidden") (-4 "invalid key") (-5 "missing equals") (-6 "forbidden control or bare CR")

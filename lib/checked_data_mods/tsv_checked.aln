@@ -196,6 +196,16 @@
              (if (and (fx< (fx+ p 3) e) (cont? (b v (fx+ p 1))) (cont? (b v (fx+ p 2))) (cont? (b v (fx+ p 3)))) 4 0))
             ((fx= x 244) (if (and (fx< (fx+ p 3) e) (>= (b v (fx+ p 1)) 128)
                       (<= (b v (fx+ p 1)) 143) (cont? (b v (fx+ p 2))) (cont? (b v (fx+ p 3)))) 4 0)) (t 0))))
+  ;; End of the ordinary ASCII run at p (printable plus DEL, also stopping at the stop byte).
+  ;; Every other byte stays with the scalar loops, so errors and offsets cannot move.
+  (def- plain-end ((v &u8-vec) (p i64) (e i64) (stop i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (fx= p e) p (let ((x (u8-vec-ref v p)))
+      (if (and (fx>= x 32) (fx<= x 127) (not (fx= x stop))) (plain-end v (fx+ p 1) e stop) p))))
+  ;; Copy a prevalidated [p,e) run into dst at w; callers proved both spans first.
+  (def- copy-run ((o !u8-vec) (w i64) (v &u8-vec) (p i64) (e i64)) -> !u8-vec
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (fx= p e) o (copy-run (u8-vec-set o w (u8-vec-ref v p)) (fx+ w 1) v (fx+ p 1) e)))
   ;; Numeric validator preflight: 0 ok, -1 bad caller (leaves dst untouched).
   (def tsv-validate-check ((v &u8-vec) (s i64) (e i64) (ml i64) (mr i64) (mc i64) (f i64) (n i64)) -> i64
     (if (and (fx>= s 0) (fx>= e 0) (fx>= n 0) (u64<= s e) (u64<= e (u8-vec-len v)) (flags? f)
@@ -235,10 +245,14 @@
             (cond ((u64<= e (adv p 1)) (fail m -9 p)) ((esc-letter? (b v (adv p 1)))
                    (valid-loop v s (adv (adv p 1) 1) e f ml mr mc rows first
                      seen total nulls escs cur fs 1 rs crlf 0 m (fx- fuel 2))) (t (fail m -9 (adv p 1)))))
-           ((flag? f 16) (valid-loop v s (adv p 1) e f ml mr mc rows first seen total
-              nulls escs cur fs fesc rs crlf 0 m (fx- fuel 1))) (t (let ((w (utf8-width v p e)))
-                (if (= w 0) (fail m -3 p) (valid-loop v s (fx+ p w) e f ml mr mc rows first seen total
-                    nulls escs cur fs fesc rs crlf 0 m (fx- fuel 1))))))))))
+           (t (let ((q (plain-end v p e (if (flag? f 8) 92 -1))))
+                (cond ((fx> q p) (valid-loop v s q e f ml mr mc rows first seen total
+                        nulls escs cur fs fesc rs crlf 0 m (fx- fuel (fx- q p))))
+                  ((flag? f 16) (valid-loop v s (adv p 1) e f ml mr mc rows first seen total
+                        nulls escs cur fs fesc rs crlf 0 m (fx- fuel 1)))
+                  (t (let ((w (utf8-width v p e)))
+                        (if (= w 0) (fail m -3 p) (valid-loop v s (fx+ p w) e f ml mr mc rows first seen total
+                            nulls escs cur fs fesc rs crlf 0 m (fx- fuel 1)))))))))))))
   ;; Reusable-metadata validator; bad caller args leave all slots untouched.
   (def tsv-validate-into ((v &u8-vec) (s i64) (e i64) (ml i64) (mr i64) (mc i64) (f i64) (m !i64-vec)) -> !i64-vec
     (cond ((fx< (tsv-validate-check v s e ml mr mc f (i64-vec-len m)) 0) m)
@@ -266,8 +280,11 @@
             (row-body v rs (adv p 1) e row f (fx+ tabs 1) esc o (fx- fuel 1))) ((and (= x 92) (flag? f 8))
             (cond ((u64<= e (adv p 1)) (scan-fail o f -9 p)) ((esc-letter? (b v (adv p 1)))
                    (row-body v rs (adv (adv p 1) 1) e row f tabs 1 o (fx- fuel 2))) (t (scan-fail o f -9 (adv p 1)))))
-           ((flag? f 16) (row-body v rs (adv p 1) e row f tabs esc o (fx- fuel 1))) (t (let ((w (utf8-width v p e)))
-                (if (= w 0) (scan-fail o f -3 p) (row-body v rs (fx+ p w) e row f tabs esc o (fx- fuel 1))))))))))
+           (t (let ((q (plain-end v p e (if (flag? f 8) 92 -1))))
+                (cond ((fx> q p) (row-body v rs q e row f tabs esc o (fx- fuel (fx- q p))))
+                  ((flag? f 16) (row-body v rs (adv p 1) e row f tabs esc o (fx- fuel 1)))
+                  (t (let ((w (utf8-width v p e)))
+                        (if (= w 0) (scan-fail o f -3 p) (row-body v rs (fx+ p w) e row f tabs esc o (fx- fuel 1)))))))))))))
   ;; Zero-GC streaming row iterator; empty lines are 1-column rows (never skipped).
   (def tsv-next-row-into ((v &u8-vec) (pos i64) (end i64) (row i64) (f i64) (o !i64-vec)) -> !i64-vec
     (cond ((fx< (tsv-next-row-check v pos end row f (i64-vec-len o)) 0) o)
@@ -290,9 +307,12 @@
                 (if (and (= esc 1) (not isn)) 1 0) (adv p 1) f 0 e))) ((and (= x 92) (flag? f 8))
             (cond ((u64<= e (adv p 1)) (scan-fail o f -9 p)) ((esc-letter? (b v (adv p 1)))
                    (field-body v fs (adv (adv p 1) 1) e row col f 1 o (fx- fuel 2)))
-                  (t (scan-fail o f -9 (adv p 1))))) ((flag? f 16)
-            (field-body v fs (adv p 1) e row col f esc o (fx- fuel 1))) (t (let ((w (utf8-width v p e)))
-                (if (= w 0) (scan-fail o f -3 p) (field-body v fs (fx+ p w) e row col f esc o (fx- fuel 1))))))))))
+                  (t (scan-fail o f -9 (adv p 1)))))
+           (t (let ((q (plain-end v p e (if (flag? f 8) 92 -1))))
+                (cond ((fx> q p) (field-body v fs q e row col f esc o (fx- fuel (fx- q p))))
+                  ((flag? f 16) (field-body v fs (adv p 1) e row col f esc o (fx- fuel 1)))
+                  (t (let ((w (utf8-width v p e)))
+                        (if (= w 0) (scan-fail o f -3 p) (field-body v fs (fx+ p w) e row col f esc o (fx- fuel 1)))))))))))))
   ;; Zero-GC streaming field iterator inside one row span [pos,end).
   (def tsv-next-field-into ((v &u8-vec) (pos i64) (end i64) (row i64) (col i64) (f i64) (o !i64-vec)) -> !i64-vec
     (cond ((fx< (tsv-next-field-check v pos end row col f (i64-vec-len o)) 0) o)
@@ -306,7 +326,9 @@
     (requires (>= fuel 0)) (decreases fuel) (cond ((u64<= e p) acc) ((<= fuel 0) -1) ((= (b v p) 92)
            (cond ((u64<= e (adv p 1)) -1) ((esc-letter? (b v (adv p 1)))
                   (unescape-size-loop v (adv (adv p 1) 1) e (fx+ acc 1) (fx- fuel 2))) (t -1)))
-          (t (unescape-size-loop v (adv p 1) e (fx+ acc 1) (fx- fuel 1)))))
+          (t (let ((q (plain-end v p e 92)))
+               (if (fx> q p) (unescape-size-loop v q e (fx+ acc (fx- q p)) (fx- fuel (fx- q p)))
+                 (unescape-size-loop v (adv p 1) e (fx+ acc 1) (fx- fuel 1)))))))
   ;; Numeric unescape preflight: 0 ok, -1 bad (leaves dst untouched).
   (def tsv-unescape-check ((olen i64) (wp i64) (v &u8-vec) (s i64) (e i64) (f i64)) -> i64
     (let ((sz (tsv-unescaped-size v s e f))) (if (and (>= sz 0) (fx>= olen 0) (fx>= wp 0) (u64<= wp olen)
@@ -314,16 +336,21 @@
   ;; Map a valid PG escape second byte to its decoded value.
   (def- unescape-byte ((c i64)) -> i64 (cond ((= c 116) 9) ((= c 110) 10) ((= c 114) 13) ((= c 92) 92)
           ((= c 98) 8) ((= c 102) 12) ((= c 118) 11) (t 78)))
-  ;; Decode loop writing into affine dst after full preflight. The \N NULL marker applies ONLY when the whole field
-  ;; [s,e) is exact 2 bytes; inside any longer field a trailing \N decodes as literal N.
-  (def- unescape-copy ((o !u8-vec) (w i64) (v &u8-vec) (p i64) (e i64) (s i64) (f i64) (fuel i64)) -> !u8-vec
+  ;; PG decode loop writing into affine dst after full preflight (the caller handled a whole-field \N).
+  ;; Inside any longer field a trailing \N decodes as literal N.
+  (def- unescape-copy ((o !u8-vec) (w i64) (v &u8-vec) (p i64) (e i64) (fuel i64)) -> !u8-vec
     (requires (>= fuel 0)) (decreases fuel) (cond ((or (u64<= e p) (<= fuel 0)) o)
-          ((and (flag? f 8) (null-span? v s e)) o) ((and (= (b v p) 92) (flag? f 8))
-           (unescape-copy (put o w (unescape-byte (b v (adv p 1)))) (adv w 1) v (adv (adv p 1) 1) e s f (fx- fuel 2)))
-          (t (unescape-copy (put o w (b v p)) (adv w 1) v (adv p 1) e s f (fx- fuel 1)))))
+          ((= (b v p) 92)
+           (unescape-copy (put o w (unescape-byte (b v (adv p 1)))) (adv w 1) v (adv (adv p 1) 1) e (fx- fuel 2)))
+          (t (let ((q (plain-end v p e 92)))
+               (if (fx> q p) (unescape-copy (copy-run o w v p q) (fx+ w (fx- q p)) v q e (fx- fuel (fx- q p)))
+                 (unescape-copy (put o w (b v p)) (adv w 1) v (adv p 1) e (fx- fuel 1)))))))
   ;; Zero-GC unescaper; validates everything before writing, else untouched.
   (def tsv-unescape-field-into ((o !u8-vec) (wp i64) (v &u8-vec) (s i64) (e i64) (f i64)) -> !u8-vec
-    (if (fx< (tsv-unescape-check (u8-vec-len o) wp v s e f) 0) o (unescape-copy o wp v s e s f (fx+ (fx- e s) 1))))
+    (cond ((fx< (tsv-unescape-check (u8-vec-len o) wp v s e f) 0) o)
+          ((not (flag? f 8)) (copy-run o wp v s e))
+          ((null-span? v s e) o)
+          (t (unescape-copy o wp v s e (fx+ (fx- e s) 1)))))
   ;; Predicted canonical wire length of one field, or -1 on any refusal.
   (def tsv-field-wire-size ((v &u8-vec) (s i64) (e i64) (f i64)) -> i64 (cond ((or (not (u64<= 0 s)) (not (u64<= s e))
                (not (u64<= e (u8-vec-len v))) (not (flags? f))) -1) (t (wire-size-loop v s e f 0 (fx- e s)))))
@@ -335,10 +362,12 @@
                ((= x 0) (if (flag? f 2) (wire-size-loop v (adv p 1) e f (fx+ acc 1) (fx- fuel 1)) -1))
                ((or (= x 9) (= x 10) (= x 13)) (if (flag? f 8)
                   (wire-size-loop v (adv p 1) e f (fx+ acc 2) (fx- fuel 1)) -1)) ((and (= x 92) (flag? f 8))
-                (wire-size-loop v (adv p 1) e f (fx+ acc 2) (fx- fuel 1))) ((flag? f 16)
-                (wire-size-loop v (adv p 1) e f (fx+ acc (if (and (flag? f 8) (wire-escape? x)) 2 1)) (fx- fuel 1)))
-               (t (let ((w (utf8-width v p e))) (if (= w 0) -1 (wire-size-loop v (fx+ p w) e f
-                        (fx+ acc (if (and (flag? f 8) (wire-escape? x)) 2 w)) (fx- fuel 1))))))))))
+                (wire-size-loop v (adv p 1) e f (fx+ acc 2) (fx- fuel 1)))
+               (t (let ((q (plain-end v p e (if (flag? f 8) 92 -1))))
+                    (cond ((fx> q p) (wire-size-loop v q e f (fx+ acc (fx- q p)) (fx- fuel (fx- q p))))
+                      ((flag? f 16) (wire-size-loop v (adv p 1) e f (fx+ acc (if (and (flag? f 8) (wire-escape? x)) 2 1)) (fx- fuel 1)))
+                      (t (let ((w (utf8-width v p e))) (if (= w 0) -1 (wire-size-loop v (fx+ p w) e f
+                            (fx+ acc (if (and (flag? f 8) (wire-escape? x)) 2 w)) (fx- fuel 1)))))))))))))
   ;; Numeric emitter preflight: 0 ok, -1 bad (leaves dst untouched).
   (def tsv-emit-field-check ((olen i64) (wp i64) (v &u8-vec) (s i64) (e i64) (f i64)) -> i64
     (let ((sz (tsv-field-wire-size v s e f))) (if (and (>= sz 0) (fx>= olen 0) (fx>= wp 0) (u64<= wp olen)
@@ -346,21 +375,22 @@
   ;; Map a PG-escaped byte to its escape second byte.
   (def- escape-byte ((x i64)) -> i64 (cond ((= x 9) 116) ((= x 10) 110) ((= x 13) 114) ((= x 92) 92)
           ((= x 8) 98) ((= x 12) 102) ((= x 11) 118) (t x)))
-  ;; Copy rem validated bytes without revalidating; one-way callee only.
-  (def- emit-seq-copy ((o !u8-vec) (w i64) (v &u8-vec) (p i64) (rem i64)) -> !u8-vec
-    (requires (>= rem 0)) (decreases rem) (if (<= rem 0) o
-      (emit-seq-copy (put o w (b v p)) (adv w 1) v (adv p 1) (fx- rem 1))))
-  ;; Emit loop writing canonical bytes after full preflight.
+  ;; PG emit loop writing canonical bytes after full preflight.
   (def- emit-copy ((o !u8-vec) (w i64) (v &u8-vec) (p i64) (e i64) (f i64) (fuel i64)) -> !u8-vec
     (requires (>= fuel 0)) (decreases fuel) (cond ((or (u64<= e p) (<= fuel 0)) o)
-          ((and (flag? f 8) (wire-escape? (b v p))) (emit-copy (put (put o w 92) (adv w 1) (escape-byte (b v p)))
-             (adv (adv w 1) 1) v (adv p 1) e f (fx- fuel 1))) ((flag? f 16)
-           (emit-copy (put o w (b v p)) (adv w 1) v (adv p 1) e f (fx- fuel 1))) (t (let ((w8 (utf8-width v p e)))
-               (if (= w8 0) o (let* (((o2 !u8-vec) (emit-seq-copy o w v p w8)))
-                   (emit-copy o2 (fx+ w w8) v (fx+ p w8) e f (fx- fuel 1))))))))
+          ((wire-escape? (b v p)) (emit-copy (put (put o w 92) (adv w 1) (escape-byte (b v p)))
+             (adv (adv w 1) 1) v (adv p 1) e f (fx- fuel 1)))
+          (t (let ((q (plain-end v p e 92)))
+               (cond ((fx> q p) (emit-copy (copy-run o w v p q) (fx+ w (fx- q p)) v q e f (fx- fuel (fx- q p))))
+                 ((flag? f 16) (emit-copy (put o w (b v p)) (adv w 1) v (adv p 1) e f (fx- fuel 1)))
+                 (t (let ((w8 (utf8-width v p e)))
+                      (if (= w8 0) o (let* (((o2 !u8-vec) (copy-run o w v p (fx+ p w8))))
+                          (emit-copy o2 (fx+ w w8) v (fx+ p w8) e f (fx- fuel 1)))))))))))
   ;; Zero-GC canonical field emitter; untouched dst on ANY refusal.
   (def tsv-emit-field-into ((o !u8-vec) (wp i64) (v &u8-vec) (s i64) (e i64) (f i64)) -> !u8-vec
-    (if (fx< (tsv-emit-field-check (u8-vec-len o) wp v s e f) 0) o (emit-copy o wp v s e f (fx+ (fx- e s) 1))))
+    (cond ((fx< (tsv-emit-field-check (u8-vec-len o) wp v s e f) 0) o)
+          ((not (flag? f 8)) (copy-run o wp v s e))
+          (t (emit-copy o wp v s e f (fx+ (fx- e s) 1)))))
   ;; Numeric NULL-emitter preflight: 0 ok, -1 bad (leaves dst untouched).
   (def tsv-emit-null-check ((olen i64) (wp i64) (f i64)) -> i64
     (if (and (flags? f) (flag? f 8) (fx>= olen 0) (fx>= wp 0) (u64<= wp olen) (u64<= 2 (fx- olen wp))) 0 -1))

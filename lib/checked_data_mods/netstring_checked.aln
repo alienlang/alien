@@ -201,7 +201,7 @@
   ;; payload length, `-14` (incomplete prefix), `-6` (bad byte), or `-7` (overflow).
   (def- scan-len-digits ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0))
     (decreases rem) (cond ((fx>= i end) -14) ((fx<= rem 0) -14)
-      (t (let ((b (get-u8 buf i))) (cond ((fx= b 58) acc) ((not (is-digit? b)) -6)
+      (t (let ((b (u8-vec-ref buf i))) (cond ((fx= b 58) acc) ((not (is-digit? b)) -6)
             (t (let ((d (fx- b 48))) (if (or (fx> acc (max-safe-div10)) (and (fx= acc (max-safe-div10)) (fx> d 5)))
                   -7 (scan-len-digits buf (fx+ i 1) end (fx+ (fx* acc 10) d) (fx- rem 1))))))))))
   ;; Find the exact byte offset of the first `-6`/`-7` error in a failed length prefix at `pos`.
@@ -214,9 +214,9 @@
   ;; (`-3..-7`, `-14`). Leading zeros (`00:,`, `01:a,`) return `-5`; empty length (`:,`) returns `-4`;
   ;; signs/non-digits return `-6`; overflow past `2^60 - 1` returns `-7`; valid digit prefixes ending at `end` (`0`,
   ;; `5`, `123`) return `-14` (incomplete).
-  (def- parse-len ((buf &u8-vec) (pos i64) (end i64)) -> i64 (cond ((fx>= pos end) -3) (t (let ((b0 (get-u8 buf pos)))
+  (def- parse-len ((buf &u8-vec) (pos i64) (end i64)) -> i64 (cond ((fx>= pos end) -3) (t (let ((b0 (u8-vec-ref buf pos)))
           (cond ((fx= b0 58) -4) ((not (is-digit? b0)) -6) ((fx= b0 48) (cond ((fx>= (fx+ pos 1) end) -14)
-                (t (let ((b1 (get-u8 buf (fx+ pos 1)))) (cond ((fx= b1 58) 0) ((is-digit? b1) -5) (t -6))))))
+                (t (let ((b1 (u8-vec-ref buf (fx+ pos 1)))) (cond ((fx= b1 58) 0) ((is-digit? b1) -5) (t -6))))))
             (t (scan-len-digits buf (fx+ pos 1) end (fx- b0 48) (fx- end (fx+ pos 1)))))))))
   ;; Compute exact absolute error offset for a length-prefix failure `err` starting at `pos`.
   (def- len-err-offset ((buf &u8-vec) (pos i64) (end i64) (err i64)) -> i64
@@ -226,7 +226,7 @@
   ;; (`max-payload-len`), `-14` (incomplete), or `-10` (bad terminator).
   (def- check-frame-tail ((buf &u8-vec) (pos i64) (end i64) (plen i64) (max-payload-len i64)) -> i64
     (if (fx> plen max-payload-len) -8 (let* ((d (dec-digits plen)) (ds (fx+ (fx+ pos d) 1)))
-        (cond ((fx>= plen (fx- end ds)) -14) ((not (fx= (get-u8 buf (fx+ ds plen)) 44)) -10) (t 0)))))
+        (cond ((fx>= plen (fx- end ds)) -14) ((not (fx= (u8-vec-ref buf (fx+ ds plen)) 44)) -10) (t 0)))))
   ;; Exact absolute error offset for a tail failure (`-8`, `-14`, `-10`).
   (def- tail-err-offset ((pos i64) (end i64) (plen i64) (rc i64)) -> i64
     (cond ((fx= rc -8) pos) ((fx= rc -14) end) (t (fx+ (fx+ (fx+ pos (dec-digits plen)) 1) plen))))
@@ -234,7 +234,11 @@
   ;; 3. Strict SCGI Header-Block Validator (`FLAG_SCGI_HEADERS`)
   ;; Find the first NUL byte (`0`) in `buf[i..end)`, or `end` if absent.
   (def- find-nul-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (cond ((fx>= i end) end) ((fx<= rem 0) end) ((fx= (get-u8 buf i) 0) i)
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((fx<= (fx+ i 16) end)
+           (let ((m (u8-vec-eq16-mask buf i 0)))
+             (if (fx= m 0) (find-nul-loop buf (fx+ i 16) end (fx- rem 16)) (fx+ i (i64-ctz m)))))
+      ((or (fx>= i end) (fx<= rem 0)) end) ((fx= (get-u8 buf i) 0) i)
       (t (find-nul-loop buf (fx+ i 1) end (fx- rem 1)))))
   ;; True iff `buf[s..e)` equals ASCII `"CONTENT_LENGTH"` (14 bytes).
   (def- is-content-length-name? ((buf &u8-vec) (s i64) (e i64)) -> bool
@@ -267,7 +271,7 @@
       (t (scgi-cl-digits-err buf vs ve 0 (fx- ve vs)))))
   ;; Compare equal-length byte spans `buf[a..a+rem)` and `buf[b..b+rem)` lexicographically.
   (def- span-diff ((buf &u8-vec) (a i64) (b i64) (rem i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (cond ((fx<= rem 0) 0) (t (let ((d (fx- (get-u8 buf a) (get-u8 buf b))))
+    (requires (>= rem 0)) (decreases rem) (cond ((fx<= rem 0) 0) (t (let ((d (fx- (u8-vec-ref buf a) (u8-vec-ref buf b))))
           (if (fx= d 0) (span-diff buf (fx+ a 1) (fx+ b 1) (fx- rem 1)) d)))))
   ;; Compare two header-name span records `i` and `j` at `work[base..)` by `(length, bytes)`.
   (def- hdr-name-diff ((buf &u8-vec) (work &i64-vec) (base i64) (i i64) (j i64)) -> i64
@@ -475,11 +479,13 @@
   (def- write-dec-rev ((out !u8-vec) (idx i64) (val i64) (rem i64)) -> !u8-vec
     (requires (>= rem 0)) (decreases rem) (cond ((fx<= rem 0) out)
       (t (write-dec-rev (put-u8 out idx (fx+ 48 (mod val 10))) (fx- idx 1) (/ val 10) (fx- rem 1)))))
-  ;; Copy `rem` bytes from `src[sp..sp+rem)` into affine `!u8-vec` `out[wp..wp+rem)`.
+  ;; Copy `rem` prevalidated bytes from `src[sp..)` into `out[wp..)`, eight at a time where it can.
+  ;; The encoder proved both spans before calling, so the loop doesn't recheck them per byte.
   (def- copy-u8-span ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
     (requires (>= rem 0)) (decreases rem)
-    (cond ((fx<= rem 0) out) ((and (fx>= sp 0) (fx< sp (u8-vec-len src)) (fx>= wp 0) (fx< wp (u8-vec-len out)))
-        (copy-u8-span (put-u8 out wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1))) (t out)))
+    (cond ((fx<= rem 0) out)
+      ((fx>= rem 8) (copy-u8-span (u8-vec-set-u64 out wp (u8-vec-u64-at src sp)) (fx+ wp 8) src (fx+ sp 8) (fx- rem 8)))
+      (t (copy-u8-span (u8-vec-set out wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1)))))
   ;; Zero-GC canonical DJB Netstring encoder: writes `<len>:<src[sp..sp+plen)>,` at `out[wp..)`. Call
   ;; `netstring-wire-size` and check room before writing into a reused buffer. Checks wire size, source span, and
   ;; exact-fit destination capacity before writing; leaves `out` completely untouched on any error. Supports nonzero

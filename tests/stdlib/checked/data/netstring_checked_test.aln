@@ -882,8 +882,41 @@
                n)))
 
 ;; Entry point returning exact pass marker.
+;; SIMD NUL runs, direct prefix reads and word copies must keep exact offsets and bytes.
+(def- fast-path-runs () -> i64
+  (progn
+    (let* ((v (scgi-frame "CONTENT_LENGTH|48|SCGI|1|REQUEST_METHOD|POST|LONG_HEADER_NAME_0123456789|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|HTTP_HOST|api.example.com|"))
+           ((m !i64-vec) (ns/netstring-validate-scgi-stream-into (concat-u8 v (u8-vec-make 48 98)) 0 (fx+ (u8-vec-len v) 48) 100000 100000 10 8 4 (ns/netstring-scgi-meta-new 8))))
+      (progn (check-eq "run scgi rc" (ns/netstring-meta-rc m) 0)
+             (check-eq "run scgi headers" (ns/netstring-meta-scgi-headers m) 5)
+             (check-eq "run scgi consumed" (ns/netstring-meta-consumed m) (fx+ (u8-vec-len v) 48))))
+    (check-scgi-err "run scgi dup long" "CONTENT_LENGTH|0|SCGI|1|LONG_HEADER_NAME_0123456789|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|LONG_HEADER_NAME_0123456789|2|" 0 93)
+    (check-scgi-err "run scgi no nul" "CONTENT_LENGTH|0|SCGI|1|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" 0 94)
+    (check-err-at "run bad terminator" "40:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaX" 0 1000 1000 0 -10 43)
+    (check-err-at "run incomplete" "40:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 0 1000 1000 0 -14 43)
+    (check-err-at "run long digits overflow" "1152921504606846976:x," 0 1000 1000 0 -7 18)
+    (let* ((v (str->u8 "40:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,30:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,65:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz,"))
+           ((m !i64-vec) (ns/netstring-validate-stream-into v 0 (u8-vec-len v) 1000 1000 10 0 (ns/netstring-meta-new))))
+      (progn (check-eq "run stream rc" (ns/netstring-meta-rc m) 0)
+             (check-eq "run stream frames" (ns/netstring-meta-frames m) 3)
+             (check-eq "run stream payload" (ns/netstring-meta-total-payload m) 135)))
+    (let (((sc !i64-vec) (ns/netstring-next-frame-into (str->u8 "65:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx,") 0 69 1000 (ns/netstring-scan-new))))
+      (check-scan4 "run scan" sc 3 68 69 0))
+    (let* ((src (str->u8 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4) (bytes-byte 5) (bytes-byte 6) (bytes-byte 7) (bytes-byte 8) "\t\n" (bytes-byte 11) (bytes-byte 12) "\r" (bytes-byte 14) (bytes-byte 15) (bytes-byte 16) (bytes-byte 17) (bytes-byte 18) (bytes-byte 19) (bytes-byte 20) (bytes-byte 21) (bytes-byte 22) (bytes-byte 23) (bytes-byte 24) (bytes-byte 25) (bytes-byte 26) (bytes-byte 27) (bytes-byte 28) (bytes-byte 29) (bytes-byte 30) (bytes-byte 31) " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abc"))) (sz (ns/netstring-wire-size 99))
+           ((o !u8-vec) (ns/netstring-emit-into (u8-vec-make (fx+ sz 6) 170) 3 src 0 99)))
+      (progn (check-eq "run emit size" sz 103)
+             (check-true "run emit prefix" (slice-eq? o 3 (str->u8 "99:") 0 3))
+             (check-true "run emit payload" (slice-eq? o 6 src 0 99))
+             (check-eq "run emit comma" (u8-vec-ref o 105) 44)
+             (check-true "run emit canary" (all-byte? o 0 3 170))))
+    (let* ((src (str->u8 "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"))
+           ((o !u8-vec) (ns/netstring-emit-into (u8-vec-make 20 170) 3 src 0 65)))
+      (check-true "run emit untouched" (all-byte? o 0 20 170)))
+    0))
+
 (def main () -> str
   (progn
+    (fast-path-runs)
     (test-ctors-flags-accessors)
     (test-spec-vectors)
     (test-streams)

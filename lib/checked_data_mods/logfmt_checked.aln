@@ -86,8 +86,8 @@
   (def- max-fixnum () -> i64 1152921504606846975)
   ;; True iff `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
   (def- flags-valid? ((flags i64)) -> bool (and (fx>= flags 0) (fx<= flags 15)))
-  ;; True iff flag bit `bit` (`1`, `2`, `4`, or `8`) is set in `flags`.
-  (def- flag-set? ((flags i64) (bit i64)) -> bool (if (flags-valid? flags) (not (fx= (fxand flags bit) 0)) nil))
+  ;; True iff flag bit `bit` is set; every caller already ran flags-valid? on `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool (not (fx= (fxand flags bit) 0)))
   ;; True iff `[start..end)` is a valid subrange of a buffer of length `n`.
   (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
     (and (fx>= n 0) (fx>= start 0) (fx<= start end) (fx<= end n)))
@@ -164,8 +164,11 @@
                 (utf8-cont? buf (fx+ i 2) end 128 191) (utf8-cont? buf (fx+ i 3) end 128 191)) 4 0)) (t 0)))))
   ;; Tail-recursive RFC 3629 UTF-8 validator over `buf[i..end)`.
   (def- utf8-valid-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool (requires (>= rem 0))
-    (decreases rem) (cond ((fx>= i end) t) ((fx<= rem 0) nil) (t (let ((w (utf8-step buf i end)))
-          (if (and (fx> w 0) (fx<= w (fx- end i))) (utf8-valid-loop buf (fx+ i w) end (fx- rem 1)) nil)))))
+    (decreases rem) (cond ((fx>= i end) t) ((fx<= rem 0) nil)
+      (t (let ((q (plain-end buf i end 0 -1 -1 -1)))
+        (if (fx> q i) (utf8-valid-loop buf q end (fx- rem (fx- q i)))
+          (let ((w (utf8-step buf i end)))
+            (if (and (fx> w 0) (fx<= w (fx- end i))) (utf8-valid-loop buf (fx+ i w) end (fx- rem 1)) nil)))))))
   ;; True when `buf[pos..end)` is well-formed strict RFC 3629 UTF-8 (zero allocations).
   (def logfmt-utf8-valid-span? ((buf &u8-vec) (pos i64) (end i64)) -> bool
     (if (not (check-bounds (u8-vec-len buf) pos end)) nil (utf8-valid-loop buf pos end (fx- end pos))))
@@ -174,6 +177,20 @@
     (if (fx>= pos end) 0 (let ((b (get-u8 buf pos))) (cond ((fx= b 10) (if multiline 1 -6))
           ((fx= b 13) (if (and multiline (fx< (fx+ pos 1) end) (fx= (get-u8 buf (fx+ pos 1)) 10)) 2 -6)) (t 0)))))
 
+  ;; End of the ordinary ASCII run at p: bytes in [lo, 126] other than a, c or d (-1 disables a slot).
+  ;; Every other byte stays with the scalar loops, so errors, budgets and offsets cannot move.
+  (def- plain-end ((buf &u8-vec) (p i64) (e i64) (lo i64) (a i64) (c i64) (d i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (fx= p e) p (let ((x (u8-vec-ref buf p)))
+      (if (and (fx>= x lo) (fx<= x 126) (not (fx= x a)) (not (fx= x c)) (not (fx= x d)))
+        (plain-end buf (fx+ p 1) e lo a c d) p))))
+  ;; End of the strict ASCII key run at p.
+  (def- strict-key-end ((buf &u8-vec) (p i64) (e i64)) -> i64
+    (requires (fx<= p e)) (decreases (fx- e p))
+    (if (and (fx< p e) (is-strict-key-byte? (u8-vec-ref buf p))) (strict-key-end buf (fx+ p 1) e) p))
+  ;; Run limit imposed by a length budget, without overflowing p + budget.
+  (def- cap-end ((p i64) (e i64) (n i64) (cap i64)) -> i64
+    (let ((r (fx- cap n))) (if (fx> r (fx- e p)) e (fx+ p r))))
   ;; 3. Shared Key & Value Scanners (Scratch `(rc, off)` in `out[0..1]`)
   ;; Scan key bytes from `pos` up to separator/EOL/EOF; writes `(0, key-end)` or `(err, err-off)` in `out[0..1]`.
   (def- scan-key-loop ((buf &u8-vec) (pos i64) (end i64) (klen i64) (max-key-len i64)
@@ -186,11 +203,13 @@
             ((is-ctl? b) (set-rc-off out -7 pos)) ((fx= b 34) (set-rc-off out -8 pos))
             (strict-ascii (cond ((not (is-strict-key-byte? b)) (set-rc-off out -8 pos))
                 ((fx>= klen max-key-len) (set-rc-off out -4 pos))
-                (t (scan-key-loop buf (fx+ pos 1) end (fx+ klen 1) max-key-len
-                    multiline strict-ascii out (fx- rem 1)))))
+                (t (let ((q (strict-key-end buf pos (cap-end pos end klen max-key-len))))
+                     (scan-key-loop buf q end (fx+ klen (fx- q pos)) max-key-len
+                       multiline strict-ascii out (fx- rem (fx- q pos)))))))
             ((fx< b 128) (cond ((fx>= klen max-key-len) (set-rc-off out -4 pos))
-                (t (scan-key-loop buf (fx+ pos 1) end (fx+ klen 1) max-key-len
-                    multiline strict-ascii out (fx- rem 1))))) (t (let ((w (utf8-step buf pos end)))
+                (t (let ((q (plain-end buf pos (cap-end pos end klen max-key-len) 33 34 61 -1)))
+                     (scan-key-loop buf q end (fx+ klen (fx- q pos)) max-key-len
+                       multiline strict-ascii out (fx- rem (fx- q pos))))))) (t (let ((w (utf8-step buf pos end)))
                 (cond ((fx<= w 0) (set-rc-off out -12 pos)) ((fx> w (fx- max-key-len klen)) (set-rc-off out -4 pos))
                   (t (scan-key-loop buf (fx+ pos w) end (fx+ klen w) max-key-len
                       multiline strict-ascii out (fx- rem 1)))))))))))
@@ -202,7 +221,8 @@
               (if (fx< (eol-step buf pos end multiline) 0) (set-rc-off out -6 pos) (set-rc-off out 0 pos)))
             ((is-ctl? b) (set-rc-off out -7 pos)) ((or (fx= b 34) (fx= b 61)) (set-rc-off out -9 pos))
             ((fx< b 128) (cond ((fx>= vlen max-val-len) (set-rc-off out -5 pos))
-                (t (scan-uval-loop buf (fx+ pos 1) end (fx+ vlen 1) max-val-len multiline out (fx- rem 1)))))
+                (t (let ((q (plain-end buf pos (cap-end pos end vlen max-val-len) 33 34 61 -1)))
+                     (scan-uval-loop buf q end (fx+ vlen (fx- q pos)) max-val-len multiline out (fx- rem (fx- q pos)))))))
             (t (let ((w (utf8-step buf pos end)))
                 (cond ((fx<= w 0) (set-rc-off out -12 pos)) ((fx> w (fx- max-val-len vlen)) (set-rc-off out -5 pos))
                   (t (scan-uval-loop buf (fx+ pos w) end (fx+ vlen w) max-val-len multiline out (fx- rem 1)))))))))))
@@ -235,7 +255,8 @@
                             (t (scan-qval-loop buf (fx+ pos 6) end opening (fx+ vlen 6)
                                 max-val-len multiline out (fx- rem 1)))))) (t (set-rc-off out -10 (fx+ pos 1))))))))
             ((fx< b 128) (if (fx>= vlen max-val-len) (set-rc-off out -5 pos)
-                (scan-qval-loop buf (fx+ pos 1) end opening (fx+ vlen 1) max-val-len multiline out (fx- rem 1))))
+                (let ((q (plain-end buf pos (cap-end pos end vlen max-val-len) 32 34 92 -1)))
+                  (scan-qval-loop buf q end opening (fx+ vlen (fx- q pos)) max-val-len multiline out (fx- rem (fx- q pos))))))
             (t (let ((w (utf8-step buf pos end)))
                 (cond ((fx<= w 0) (set-rc-off out -12 pos)) ((fx> w (fx- max-val-len vlen)) (set-rc-off out -5 pos))
                   (t (scan-qval-loop buf (fx+ pos w) end opening (fx+ vlen w)
@@ -253,19 +274,26 @@
   ;; Advance past a validated key in `buf[pos..limit)` stopping at space, `=`, LF, CR, or `limit`.
   (def- skip-key-end-loop ((buf &u8-vec) (pos i64) (limit i64) (rem i64)) -> i64
     (requires (>= rem 0)) (decreases rem) (cond ((fx>= pos limit) limit)
-      ((fx<= rem 0) limit) (t (let ((b (get-u8 buf pos))) (if (or (fx= b 32) (fx= b 61) (fx= b 10) (fx= b 13)) pos
-            (skip-key-end-loop buf (fx+ pos 1) limit (fx- rem 1)))))))
+      ((fx<= rem 0) limit) (t (let ((b (get-u8 buf pos))) (cond ((or (fx= b 32) (fx= b 61) (fx= b 10) (fx= b 13)) pos)
+            (t (let ((q (plain-end buf pos limit 33 61 -1 -1)))
+                 (if (fx> q pos) (skip-key-end-loop buf q limit (fx- rem (fx- q pos)))
+                   (skip-key-end-loop buf (fx+ pos 1) limit (fx- rem 1))))))))))
   ;; Advance past a validated quoted value interior starting after opening `"`.
   (def- skip-qval-end-loop ((buf &u8-vec) (pos i64) (limit i64) (rem i64)) -> i64
     (requires (>= rem 0)) (decreases rem)
     (cond ((fx>= pos limit) limit) ((fx<= rem 0) limit) (t (let ((b (get-u8 buf pos))) (cond ((fx= b 34) (fx+ pos 1))
             ((fx= b 92) (let ((adv (if (and (fx< (fx+ pos 1) limit) (fx= (get-u8 buf (fx+ pos 1)) 117)) 6 2)))
                 (skip-qval-end-loop buf (fx+ pos adv) limit (fx- rem 1))))
-            (t (skip-qval-end-loop buf (fx+ pos 1) limit (fx- rem 1))))))))
+            (t (let ((q (plain-end buf pos limit 32 34 92 -1)))
+                 (if (fx> q pos) (skip-qval-end-loop buf q limit (fx- rem (fx- q pos)))
+                   (skip-qval-end-loop buf (fx+ pos 1) limit (fx- rem 1))))))))))
   ;; Advance past a validated unquoted value stopping at space, LF, CR, or `limit`.
   (def- skip-uval-end-loop ((buf &u8-vec) (pos i64) (limit i64) (rem i64)) -> i64 (requires (>= rem 0))
     (decreases rem) (cond ((fx>= pos limit) limit) ((fx<= rem 0) limit) (t (let ((b (get-u8 buf pos)))
-          (if (or (fx= b 32) (fx= b 10) (fx= b 13)) pos (skip-uval-end-loop buf (fx+ pos 1) limit (fx- rem 1)))))))
+          (if (or (fx= b 32) (fx= b 10) (fx= b 13)) pos
+            (let ((q (plain-end buf pos limit 33 -1 -1 -1)))
+              (if (fx> q pos) (skip-uval-end-loop buf q limit (fx- rem (fx- q pos)))
+                (skip-uval-end-loop buf (fx+ pos 1) limit (fx- rem 1)))))))))
   ;; True iff key `buf[ks..ke)` already appeared in the validated prefix `buf[pos..ks)`.
   (def- dup-key-loop ((buf &u8-vec) (pos i64) (ks i64) (ke i64) (rem i64)) -> bool (requires (>= rem 0))
     (decreases rem) (cond ((fx>= pos ks) nil) ((fx<= rem 0) nil) (t (let ((p (skip-sp-loop buf pos ks (fx- ks pos))))
@@ -373,12 +401,12 @@
   ;; True iff every byte in `buf[i..end)` satisfies `is-strict-key-byte?`.
   (def- strict-key-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool (requires (>= rem 0))
     (decreases rem) (cond ((fx>= i end) t) ((fx<= rem 0) nil) ((not (is-strict-key-byte? (get-u8 buf i))) nil)
-      (t (strict-key-loop buf (fx+ i 1) end (fx- rem 1)))))
+      (t (let ((q (strict-key-end buf i end))) (strict-key-loop buf q end (fx- rem (fx- q i)))))))
   ;; True iff every byte in `buf[i..end)` is valid non-strict key UTF-8 (no CTL/space/`=`/`"`).
   (def- loose-key-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
     (requires (>= rem 0)) (decreases rem) (cond ((fx>= i end) t)
       ((fx<= rem 0) nil) (t (let ((b (get-u8 buf i))) (cond ((or (is-ctl? b) (fx= b 32) (fx= b 61) (fx= b 34)) nil)
-            ((fx< b 128) (loose-key-loop buf (fx+ i 1) end (fx- rem 1))) (t (let ((w (utf8-step buf i end)))
+            ((fx< b 128) (let ((q (plain-end buf i end 33 34 61 -1))) (loose-key-loop buf q end (fx- rem (fx- q i))))) (t (let ((w (utf8-step buf i end)))
                 (if (fx<= w 0) nil (loose-key-loop buf (fx+ i w) end (fx- rem 1))))))))))
   ;; True iff key `src[sp..sp+klen)` is strictly emittable under `flags`.
   (def logfmt-key-valid? ((src &u8-vec) (sp i64) (klen i64) (flags i64)) -> bool
@@ -391,7 +419,9 @@
   ;; (safe bare), or `-1` (invalid UTF-8) as return value.
   (def- val-classify-loop ((buf &u8-vec) (i i64) (end i64) (q i64) (rem i64)) -> i64
     (requires (>= rem 0)) (decreases rem) (cond ((fx>= i end) q) ((fx<= rem 0) -1) (t (let ((b (get-u8 buf i)))
-          (cond ((fx< b 128) (val-classify-loop buf (fx+ i 1) end (if (val-quote-byte? b) 1 q) (fx- rem 1)))
+          (cond ((fx< b 128) (let ((z (plain-end buf i end 33 34 61 92)))
+                (if (fx> z i) (val-classify-loop buf z end q (fx- rem (fx- z i)))
+                  (val-classify-loop buf (fx+ i 1) end (if (val-quote-byte? b) 1 q) (fx- rem 1)))))
             (t (let ((w (utf8-step buf i end)))
                 (if (fx<= w 0) -1 (val-classify-loop buf (fx+ i w) end q (fx- rem 1))))))))))
   ;; Exact canonical escaped width of ASCII byte `b` inside quotes (`1`, `2`, or `6`).
@@ -400,25 +430,30 @@
   ;; Accumulate canonical quoted interior width of `buf[i..end)`; `-1` on overflow or invalid UTF-8.
   (def- val-qsize-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
     (requires (>= rem 0)) (decreases rem) (cond ((fx>= i end) acc) ((fx<= rem 0) -1)
-      (t (let ((b (get-u8 buf i))) (cond ((fx< b 128) (let ((nacc (add-bounded acc (esc-ascii-w b))))
-                (if (fx< nacc 0) -1 (val-qsize-loop buf (fx+ i 1) end nacc (fx- rem 1)))))
+      (t (let ((b (get-u8 buf i))) (cond ((fx< b 128) (let* ((q (plain-end buf i end 32 34 92 -1))
+                (n (if (fx> q i) (fx- q i) 1)) (nacc (add-bounded acc (if (fx> q i) n (esc-ascii-w b)))))
+                (if (fx< nacc 0) -1 (val-qsize-loop buf (fx+ i n) end nacc (fx- rem n)))))
             (t (let ((w (utf8-step buf i end))) (if (fx<= w 0) -1 (let ((nacc (add-bounded acc w)))
                     (if (fx< nacc 0) -1 (val-qsize-loop buf (fx+ i w) end nacc (fx- rem 1))))))))))))
+  ;; Exact wire length plus the quote class from one classify scan; size is -1 on any refusal.
+  (def- pair-size ((ksrc &u8-vec) (ksp i64) (klen i64)
+      (vsrc &u8-vec) (vsp i64) (vlen i64) (flags i64)) -> (values i64 i64)
+    (cond ((not (logfmt-key-valid? ksrc ksp klen flags)) (values -1 0))
+      ((not (check-span (u8-vec-len vsrc) vsp vlen)) (values -1 0))
+      (t (let ((cls (val-classify-loop vsrc vsp (fx+ vsp vlen) 0 vlen)))
+          (cond ((fx< cls 0) (values -1 0)) ((fx= cls 0) (values (add-bounded (add-bounded klen 1) vlen) 0))
+            (t (let ((qw (val-qsize-loop vsrc vsp (fx+ vsp vlen) 0 vlen)))
+                (values (if (fx< qw 0) -1 (add-bounded (add-bounded klen 3) qw)) 1))))))))
   ;; Exact wire byte length of canonical `key=val` or `key="..."`, or `-1` on invalid args/key/UTF-8/overflow.
   (def logfmt-pair-wire-size ((ksrc &u8-vec) (ksp i64) (klen i64)
       (vsrc &u8-vec) (vsp i64) (vlen i64) (flags i64)) -> i64
-    (cond ((not (logfmt-key-valid? ksrc ksp klen flags)) -1) ((not (check-span (u8-vec-len vsrc) vsp vlen)) -1)
-      (t (let ((cls (val-classify-loop vsrc vsp (fx+ vsp vlen) 0 vlen)))
-          (cond ((fx< cls 0) -1) ((fx= cls 0) (add-bounded (add-bounded klen 1) vlen))
-            (t (let ((qw (val-qsize-loop vsrc vsp (fx+ vsp vlen) 0 vlen)))
-                (if (fx< qw 0) -1 (add-bounded (add-bounded klen 3) qw)))))))))
+    (bind (sz cls) (pair-size ksrc ksp klen vsrc vsp vlen flags) sz))
   ;; Lowercase ASCII hex digit byte (`48..57`, `97..102`) for nibble `0..15`.
   (def- hex-byte ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-  ;; Copy `rem` raw bytes from `src[sp..)` into `out[wp..)`.
+  ;; Copy `rem` prevalidated raw bytes from `src[sp..)` into `out[wp..)`; callers proved both spans.
   (def- copy-u8-loop ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
     (requires (>= rem 0)) (decreases rem)
-    (cond ((fx<= rem 0) out) ((and (fx>= sp 0) (fx< sp (u8-vec-len src)) (fx>= wp 0) (fx< wp (u8-vec-len out)))
-        (copy-u8-loop (put-u8 out wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1))) (t out)))
+    (if (fx<= rem 0) out (copy-u8-loop (u8-vec-set out wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1))))
   ;; Write the canonical quoted escape for ASCII byte `b` at `out[wp..]` (width `2` or `6`).
   (def- put-esc ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec (cond
       ((fx= b 34) (put-u8 (put-u8 out wp 92) (fx+ wp 1) 34)) ((fx= b 92) (put-u8 (put-u8 out wp 92) (fx+ wp 1) 92))
@@ -430,18 +465,17 @@
   ;; Emit canonical escaped value interior from `src[i..end)` into `out[wp..]` (size pre-checked).
   (def- emit-qval-loop ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (end i64) (rem i64)) -> !u8-vec
     (requires (>= rem 0)) (decreases rem) (cond ((fx>= i end) out)
-      ((fx<= rem 0) out) (t (let ((b (get-u8 src i))) (cond ((fx< b 128) (let ((w (esc-ascii-w b)))
-                (if (fx= w 1) (emit-qval-loop (put-u8 out wp b) (fx+ wp 1) src (fx+ i 1) end (fx- rem 1))
-                  (emit-qval-loop (put-esc out wp b) (fx+ wp w) src (fx+ i 1) end (fx- rem 1)))))
+      ((fx<= rem 0) out) (t (let ((b (get-u8 src i))) (cond ((fx< b 128) (let ((q (plain-end src i end 32 34 92 -1)))
+                (if (fx> q i) (emit-qval-loop (copy-u8-loop out wp src i (fx- q i)) (fx+ wp (fx- q i)) src q end (fx- rem (fx- q i)))
+                  (let ((w (esc-ascii-w b))) (emit-qval-loop (put-esc out wp b) (fx+ wp w) src (fx+ i 1) end (fx- rem 1))))))
             (t (let ((w (utf8-step src i end))) (if (fx<= w 0) out
                   (emit-qval-loop (copy-u8-loop out wp src i w) (fx+ wp w) src (fx+ i w) end (fx- rem 1))))))))))
   ;; Emit canonical `key=val` or `key="..."` into `out` at `wp`; leaves `out` untouched on any error.
   (def logfmt-emit-pair-into ((out !u8-vec) (wp i64) (ksrc &u8-vec) (ksp i64) (klen i64)
       (vsrc &u8-vec) (vsp i64) (vlen i64) (flags i64)) -> !u8-vec
-    (let ((sz (logfmt-pair-wire-size ksrc ksp klen vsrc vsp vlen flags)))
+    (bind (sz cls) (pair-size ksrc ksp klen vsrc vsp vlen flags)
       (cond ((fx< sz 0) out) ((not (check-span (u8-vec-len out) wp sz)) out)
-        (t (let* ((cls (val-classify-loop vsrc vsp (fx+ vsp vlen) 0 vlen))
-              ((o1 !u8-vec) (copy-u8-loop out wp ksrc ksp klen)) ((o2 !u8-vec) (put-u8 o1 (fx+ wp klen) 61)))
+        (t (let* (((o1 !u8-vec) (copy-u8-loop out wp ksrc ksp klen)) ((o2 !u8-vec) (put-u8 o1 (fx+ wp klen) 61)))
             (if (fx= cls 0) (copy-u8-loop o2 (fx+ wp (fx+ klen 1)) vsrc vsp vlen)
               (let* (((o3 !u8-vec) (put-u8 o2 (fx+ wp (fx+ klen 1)) 34))
                   ((o4 !u8-vec) (emit-qval-loop o3 (fx+ wp (fx+ klen 2)) vsrc vsp (fx+ vsp vlen) vlen)))
