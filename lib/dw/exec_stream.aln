@@ -133,6 +133,26 @@
               (res/Err (s/DwErrNotFound msg))))
            ((res/Err e) (res/Err e)))))))
 
+  ;; Run scan over the head manifest under a reader lease. scan says with its answer whether the lease may go: not while a worker of it
+  ;; may still read. When scan raises, nothing is known about that, and the lease stays until the process ends. It then keeps every
+  ;; version from its own on, which costs disk space and nothing else. A scan without workers uses alone, and the lease goes.
+  (def- (with-head-lease a !e) ((tdir str) (mode i64) (what str) (scan (fn (f/DwManifest) (pair bool (res/Result a s/DwErr)) !e)))
+                               -> (res/Result a s/DwErr) (!fs !fs-ro !io !try !e)
+    (match (open-head-with-lease tdir mode 4)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ml)
+       (match (res/from-try (xa-try (lambda () -> (pair bool (res/Result a s/DwErr)) (funcall scan (car ml)))))
+         ((res/Err msg) (res/Err (s/DwErrIo (cat what " failed: " msg " (workers may still read, so the reader lease stays until the process ends)"))))
+         ((res/Ok x)
+          (let ((_rel (if (and (car x) (fx= mode (f/LOCK-MODE-M2))) (st/dw-release-reader-lease (cdr ml)) t)))
+            (cdr x)))))))
+
+  ;; Work that starts no worker: nothing reads after it, also when it raises. A raise is an error of the scan what.
+  (def- (alone a !e) ((what str) (body (fn () (res/Result a s/DwErr) !e))) -> (pair bool (res/Result a s/DwErr)) (!try !e)
+    (cons t (match (res/from-try (xa-try body))
+              ((res/Ok r) r)
+              ((res/Err msg) (res/Err (s/DwErrIo (cat what " failed: " msg)))))))
+
   ;; Open and CRC32C-verify ALNDW1 header+trailer+footer via fd-pread-u8 (ZERO mmap/munmap on pruned stripes!).
   (def- open-stripe-parts-pread ((fd i64) (sc s/DwSchema) (sz i64)) -> (res/Result f/DwStripeHandle s/DwErr) (!fs-ro !try)
     (if (or (fx< sz 80) (fx> sz (s/DW-MAX-STRIPE-ENC)))
@@ -431,112 +451,233 @@
                                                     (fx+ cnt (vec-ref t3 0)) (f64+ sa (vec-ref t3 1))
                                                     (fx+ sq (vec-ref t3 2)) (fx+ scanned 1) pruned)))))))))))))))
 
-  ;; Private tagged envelope isolating parallel Q1 worker replies directly on the caller's mailbox (0 extra coord!).
-  (struct Q1WorkerMsg
-    (wp (pid i64))
-    (res (res/Result DwStreamQ1Res s/DwErr)))
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel workers
+  ;; ---------------------------------------------------------------------------
+  ;; A worker reads stripes under the reader lease of its caller, so the lease may go only when the end of every worker is shown. What
+  ;; shows it is a down notice from a monitor of the worker, with any reason. Where there is none, the lease stays.
 
-  ;; True iff worker pid p appears in the spawned worker pid list ps.
+  ;; The reply of a worker.
+  (struct (WorkerMsg a)
+    (wp (pid i64))
+    (res (res/Result a s/DwErr)))
+
+  ;; True iff p is in ps.
   (def- pid-in-list-p ((p (pid i64)) (ps (list (pid i64)))) -> bool
     (cond
       ((null ps) nil)
       ((equal p (car ps)) t)
       (t (pid-in-list-p p (cdr ps)))))
 
-  ;; Send one Q1 worker reply with bounded 1 ms backoff on transient ACR mailbox-full errors (zero fast-path overhead).
-  (def- send-q1-reply ((me (pid Q1WorkerMsg)) (msg Q1WorkerMsg) (rem i64)) -> i64 (!actors !try)
+  ;; ps without one p.
+  (def- pid-remove-one ((p (pid i64)) (ps (list (pid i64)))) -> (list (pid i64))
+    (cond
+      ((null ps) nil)
+      ((equal p (car ps)) (cdr ps))
+      (t (cons (car ps) (pid-remove-one p (cdr ps))))))
+
+  ;; What the caller tells a worker: start to read, send your reply, or end without one. A reply can have 4 MB, so none is sent unasked.
+  (def- WORKER-GO () -> i64 2)
+  (def- WORKER-SEND () -> i64 1)
+  (def- WORKER-STOP () -> i64 0)
+  ;; Tell each of the workers ps. nil: the send to one of them at least raised.
+  (def- worker-tell ((ps (list (pid i64))) (what i64) (all bool)) -> bool (!actors !try)
+    (if (null ps)
+      all
+      (let ((r (res/from-try (xa-try (lambda () -> i64 (let ((_s (send (car ps) what))) 0))))))
+        (worker-tell (cdr ps) what (and (res/ok-p r) all)))))
+
+  ;; Send one reply with bounded 1 ms backoff on transient ACR mailbox-full errors. A worker whose reply can't be sent ends, and the
+  ;; caller learns that from its down notice.
+  (def- (worker-reply m) ((me (pid m)) (msg m) (rem i64)) -> i64 (!actors !try)
     (match (res/from-try (xa-try (lambda () -> i64 (let ((_s (send me msg))) 0))))
       ((res/Ok _) 0)
       ((res/Err _)
        (if (fx<= rem 0)
          0
          (let ((_w (recv-match ((:after 1) 0))))
-           (send-q1-reply me msg (fx- rem 1)))))))
+           (worker-reply me msg (fx- rem 1)))))))
 
-  ;; Spawn nw strided parallel worker actors (guarded by xa-try so neither spawn failure nor worker panic leaks leases!).
-  (def- q1-spawn-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (w i64) (nw i64) (ns i64)
-                          (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64) (chk-crc bool)
-                          (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64)
-                          (me (pid Q1WorkerMsg)) (acc (list (pid i64))))
-                          -> (pair (list (pid i64)) (? str)) (!fs !fs-ro !actors !try)
+  ;; Spawn workers w to nw, each monitored. None of them reads before it is told to start, so nothing has to be waited for when this
+  ;; raises, and one that can't be monitored is never told. Returns the monitored workers and the error that stopped it, if any.
+  (def- (worker-spawn a !e) ((w i64) (nw i64) (work (fn (i64) (res/Result a s/DwErr) !e)) (me (pid (WorkerMsg a))) (ps (list (pid i64))))
+                            -> (pair (list (pid i64)) (? str)) (!actors !try !e)
     (if (fx>= w nw)
-      (cons acc nil)
+      (cons (reverse ps) nil)
       (match (res/from-try
                (xa-try (lambda () -> (pid i64)
                          (spawn (lambda ((wid i64)) -> i64
-                                  (let* ((r (match (res/from-try
-                                                     (xa-try (lambda () -> (res/Result DwStreamQ1Res s/DwErr)
-                                                               (q1-stripes-strided-mmap sdir sc snames wid nw ns
-                                                                                        c-ts c-reg c-amt c-qty chk-crc
-                                                                                        ts-lo ts-hi reg-eq min-amt 0 0.0 0 0 0))))
-                                              ((res/Ok qr) qr)
-                                              ((res/Err msg) (res/Err (s/DwErrIo (cat "stream Q1 worker failed: " msg))))))
-                                         (_s (send-q1-reply me (make-q1workermsg (self) r) 200)))
-                                    0))
+                                  (let ((_m (monitor me)))
+                                    (if (recv-match (2 t) (0 nil) ((list 'down _ _) nil))
+                                      (let ((r (funcall work wid)))
+                                        (if (recv-match (1 t) (0 nil) ((list 'down _ _) nil))
+                                          (worker-reply me (make-workermsg (self) r) 200)
+                                          0))
+                                      0)))
                                 (list w)))))
-        ((res/Err msg) (cons acc msg))
+        ((res/Err msg) (cons ps msg))
         ((res/Ok p)
-         (q1-spawn-workers sdir sc snames (fx+ w 1) nw ns c-ts c-reg c-amt c-qty chk-crc ts-lo ts-hi reg-eq min-amt me (cons p acc))))))
+         (match (res/from-try (xa-try (lambda () -> bool (let ((_m (monitor p))) t))))
+           ((res/Err msg) (let ((_s (worker-tell (list p) (WORKER-STOP) t))) (cons ps msg)))
+           ((res/Ok _) (worker-spawn (fx+ w 1) nw work me (cons p ps))))))))
 
-  ;; Collect and merge ALL nw worker results selectively without disturbing unrelated caller mailbox messages!
-  (def- q1-recv-workers ((rem i64) (wpids (list (pid i64))) (acc DwStreamQ1Res) (first-err (? s/DwErr)))
-                        -> (res/Result DwStreamQ1Res s/DwErr) (!actors)
-    (if (fx<= rem 0)
-      (if (null first-err) (res/Ok acc) (res/Err first-err))
-      (match (recv-match
-               ((Q1WorkerMsg p r) :when (pid-in-list-p p wpids) r))
-        ((res/Err e) (q1-recv-workers (fx- rem 1) wpids acc (if (null first-err) e first-err)))
-        ((res/Ok r)
-         (q1-recv-workers (fx- rem 1) wpids
-                          (make-dwstreamq1res
-                            (fx+ (dwstreamq1res-cnt acc) (dwstreamq1res-cnt r))
-                            (f64+ (dwstreamq1res-sum-amt acc) (dwstreamq1res-sum-amt r))
-                            (fx+ (dwstreamq1res-sum-qty acc) (dwstreamq1res-sum-qty r))
-                            (fx+ (dwstreamq1res-stripes-scanned acc) (dwstreamq1res-stripes-scanned r))
-                            (fx+ (dwstreamq1res-stripes-pruned acc) (dwstreamq1res-stripes-pruned r)))
-                          first-err)))))
+  ;; Monitor each of ps once more, and add it to due, which has one entry for each down notice that is to come.
+  (def- worker-watch ((ps (list (pid i64))) (due (list (pid i64)))) -> (list (pid i64)) (!actors !try)
+    (if (null ps)
+      due
+      (worker-watch (cdr ps)
+        (if (res/ok-p (res/from-try (xa-try (lambda () -> bool (let ((_m (monitor (car ps)))) t))))) (cons (car ps) due) due))))
+
+  ;; Wait for the reply of the worker p, or for its end without one. A notice can get lost when memory runs short, so after wait ms
+  ;; of silence p is monitored once more, and wait doubles. Returns due, whether the end of p is shown, and the reply or an error.
+  (def- (worker-await a) ((p (pid i64)) (due (list (pid i64))) (wait i64)) -> (tuple (list (pid i64)) bool (res/Result a s/DwErr)) (!actors !try)
+    (recv-match
+      ((WorkerMsg q r) :when (equal q p) (vec due nil r))
+      ((list 'down q _) :when (and (pidp q) (equal q p))
+       (vec (pid-remove-one p due) t (res/Err (s/DwErrIo "stream worker exited abnormally"))))
+      ((:after wait) (worker-await p (worker-watch (list p) due) (fx* wait 2)))))
+
+  ;; Ask the workers ps for their replies and add them up (acc = nil: none yet). ahead are those that are not asked yet: with each
+  ;; reply one more is asked, so only two are on their way. Returns the workers whose end is not shown, due, and the sum or the first
+  ;; error.
+  (def- (worker-collect a) ((ps (list (pid i64))) (ahead (list (pid i64))) (live (list (pid i64))) (due (list (pid i64))) (acc (? a))
+                            (add (fn (a a) a)))
+                           -> (tuple (list (pid i64)) (list (pid i64)) (res/Result (? a) s/DwErr)) (!actors !try)
+    (cond
+      ((null ps) (vec live due (res/Ok acc)))
+      ((not (worker-tell (if (null ahead) nil (list (car ahead))) (WORKER-SEND) t))
+       (vec live due (res/Err (s/DwErrIo "stream worker can't be asked for its reply"))))
+      (t
+       (let* ((x (worker-await (car ps) due 200))
+              (live1 (if (at x 1) (pid-remove-one (car ps) live) live)))
+         (match (at x 2)
+           ((res/Err e) (vec live1 (at x 0) (res/Err e)))
+           ((res/Ok v)
+            (worker-collect (cdr ps) (if (null ahead) nil (cdr ahead)) live1 (at x 0) (if (null acc) v (funcall add acc v)) add)))))))
+
+  ;; Wait until the end of all workers live is shown, and drop what the workers all send. After wait ms of silence those in live are
+  ;; told to stop and monitored once more, and wait doubles. tries is what is left of the receives that may raise and the words to stop
+  ;; that can't be sent. nil: the end of a worker is not shown.
+  (def- (worker-end a) ((me (pid (WorkerMsg a))) (all (list (pid i64))) (live (list (pid i64))) (due (list (pid i64))) (wait i64) (tries i64))
+                       -> bool (!actors !try)
+    (cond
+      ((null live) (worker-drain me all due 5))
+      ((fx<= tries 0) nil)
+      (t
+       (match (res/from-try
+                (xa-try (lambda () -> (tuple (list (pid i64)) (list (pid i64)) i64 bool)
+                          (recv-match
+                            ((WorkerMsg q _) :when (pid-in-list-p q all) (vec live due wait t))
+                            ((list 'down q _) :when (and (pidp q) (pid-in-list-p q due))
+                             (vec (pid-remove-one q live) (pid-remove-one q due) wait t))
+                            ((:after wait)
+                             (let ((told (worker-tell live (WORKER-STOP) t)))
+                               (vec live (worker-watch live due) (if told (fx* wait 2) 200) told)))))))
+         ((res/Ok x) (worker-end me all (at x 0) (at x 1) (at x 2) (if (at x 3) tries (fx- tries 1))))
+         ((res/Err _) (worker-end me all live due wait (fx- tries 1)))))))
+
+  ;; All have ended, so what they sent is in the mailbox. Of the notices in due only those of a second look can still be on their way:
+  ;; they are taken as they come, and after rounds times 200 ms of silence the rest counts as lost. Returns t.
+  (def- (worker-drain a) ((me (pid (WorkerMsg a))) (all (list (pid i64))) (due (list (pid i64))) (rounds i64)) -> bool (!actors !try)
+    (match (res/from-try
+             (xa-try (lambda () -> (tuple (list (pid i64)) i64 bool)
+                       (recv-match
+                         ((WorkerMsg q _) :when (pid-in-list-p q all) (vec due rounds nil))
+                         ((list 'down q _) :when (and (pidp q) (pid-in-list-p q due)) (vec (pid-remove-one q due) rounds nil))
+                         ((:after (if (null due) 0 200)) (vec due (fx- rounds 1) (null due)))))))
+      ((res/Ok x) (if (or (at x 2) (fx<= (at x 1) 0)) t (worker-drain me all (at x 0) (at x 1))))
+      ((res/Err _) (if (fx<= rounds 1) t (worker-drain me all due (fx- rounds 1))))))
+
+  ;; Tell the monitored workers ps to start and add their replies up. serr: the error that stopped the spawning, if any. Returns the
+  ;; workers whose end is not shown, due, and the sum or the error.
+  (def- (worker-run a) ((ps (list (pid i64))) (serr (? str)) (add (fn (a a) a)))
+                       -> (tuple (list (pid i64)) (list (pid i64)) (res/Result (? a) s/DwErr)) (!actors !try)
+    (cond
+      ((not (null serr)) (vec ps ps (res/Err (s/DwErrIo (cat "stream worker spawn failed: " serr)))))
+      ((not (worker-tell ps (WORKER-GO) t)) (vec ps ps (res/Err (s/DwErrIo "stream worker can't be told to start"))))
+      ((not (worker-tell (list (car ps)) (WORKER-SEND) t)) (vec ps ps (res/Err (s/DwErrIo "stream worker can't be asked for its reply"))))
+      (t (worker-collect ps (cdr ps) ps ps nil add))))
+
+  ;; Run nw >= 2 workers, worker i doing (work i), and add their replies up. Returns whether the end of all of them is shown, and the sum
+  ;; or the error. After an error they are told to stop.
+  (def- (run-workers a !e) ((nw i64) (work (fn (i64) (res/Result a s/DwErr) !e)) (add (fn (a a) a)))
+                           -> (pair bool (res/Result (? a) s/DwErr)) (!actors !try !e)
+    (let (((me (pid (WorkerMsg a))) (self)))
+      (match (res/from-try (xa-try (lambda () -> (pair (list (pid i64)) (? str)) (worker-spawn 0 nw work me nil))))
+        ((res/Err msg) (cons t (res/Err (s/DwErrIo (cat "stream worker spawn failed: " msg)))))
+        ((res/Ok sp)
+         (let* ((ps (car sp))
+                (x (match (res/from-try
+                            (xa-try (lambda () -> (tuple (list (pid i64)) (list (pid i64)) (res/Result (? a) s/DwErr))
+                                      (worker-run ps (cdr sp) add))))
+                     ((res/Ok v) v)
+                     ((res/Err msg) (vec ps ps (res/Err (s/DwErrIo msg))))))
+                (r (at x 2))
+                (_s (if (res/ok-p r) t (worker-tell (at x 0) (WORKER-STOP) t))))
+           (if (worker-end me ps (at x 0) (at x 1) 200 16)
+             (cons t r)
+             (cons nil (res/Err (s/DwErrIo "the end of a stream worker is not shown, so the reader lease stays until the process ends")))))))))
+
+  ;; The sum of two partial Q1 results.
+  (def- q1-add ((a DwStreamQ1Res) (b DwStreamQ1Res)) -> DwStreamQ1Res
+    (make-dwstreamq1res
+      (fx+ (dwstreamq1res-cnt a) (dwstreamq1res-cnt b))
+      (f64+ (dwstreamq1res-sum-amt a) (dwstreamq1res-sum-amt b))
+      (fx+ (dwstreamq1res-sum-qty a) (dwstreamq1res-sum-qty b))
+      (fx+ (dwstreamq1res-stripes-scanned a) (dwstreamq1res-stripes-scanned b))
+      (fx+ (dwstreamq1res-stripes-pruned a) (dwstreamq1res-stripes-pruned b))))
 
   ;; Run parallel Q1 fan-out/fan-in directly from caller with private tagged selective receive (0 coordinator spawn).
   (def- run-isolated-q1-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (nw i64) (ns i64)
                                  (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64) (chk-crc bool)
                                  (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64))
-                                 -> (res/Result DwStreamQ1Res s/DwErr) (!fs !fs-ro !actors !try)
-    (let* ((sp (q1-spawn-workers sdir sc snames 0 nw ns c-ts c-reg c-amt c-qty chk-crc
-                                 ts-lo ts-hi reg-eq min-amt (self) nil))
-           (wpids (car sp))
-           (serr (cdr sp))
-           (init-err (if (null serr) nil (s/DwErrIo (cat "stream Q1 worker spawn failed: " serr)))))
-      (q1-recv-workers (len wpids) wpids (make-dwstreamq1res 0 0.0 0 0 0) init-err)))
+                                 -> (pair bool (res/Result DwStreamQ1Res s/DwErr)) (!fs !fs-ro !actors !try)
+    (let ((x (run-workers nw
+               (lambda ((wid i64)) -> (res/Result DwStreamQ1Res s/DwErr)
+                 (match (res/from-try
+                          (xa-try (lambda () -> (res/Result DwStreamQ1Res s/DwErr)
+                                    (q1-stripes-strided-mmap sdir sc snames wid nw ns c-ts c-reg c-amt c-qty chk-crc
+                                                             ts-lo ts-hi reg-eq min-amt 0 0.0 0 0 0))))
+                   ((res/Ok qr) qr)
+                   ((res/Err msg) (res/Err (s/DwErrIo (cat "stream Q1 worker failed: " msg))))))
+               (lambda ((a DwStreamQ1Res) (b DwStreamQ1Res)) -> DwStreamQ1Res (q1-add a b)))))
+      (cons (car x)
+            (match (cdr x)
+              ((res/Err e) (res/Err e))
+              ((res/Ok v) (if (null v) (res/Err (s/DwErrIo "no stream Q1 worker")) (res/Ok v)))))))
+
+  ;; How many workers a Q1 scan of m takes, after the checks that need no stripe.
+  (def- q1-worker-count ((m f/DwManifest) (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64) (n-workers i64)) -> (res/Result i64 s/DwErr)
+    (if (fx> (pvec-len (f/dwmanifest-deletes m)) 0)
+      (res/Err (s/DwErrUnsupported "streaming Q1 requires compacted table with 0 active delete vectors"))
+      (match (validate-q1-cols (f/dwmanifest-schema m) c-ts c-reg c-amt c-qty)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((ns (pvec-len (f/dwmanifest-stripes m))))
+           (res/Ok (cond ((fx< n-workers 1) 1) ((fx> n-workers ns) (if (fx> ns 0) ns 1)) (t n-workers))))))))
 
   ;; Shared entry point for streaming Q1 mmap with configurable per-page CRC32C verification.
   (def- stream-q1-mmap-impl ((tdir str) (mode i64) (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64)
                              (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64) (n-workers i64)
                              (chk-crc bool)) -> (res/Result DwStreamQ1Res s/DwErr) (!fs !fs-ro !io !actors !try)
-    (match (open-head-with-lease tdir mode 4)
-      ((res/Err e) (res/Err e))
-      ((res/Ok ml)
-       (let* ((m (car ml))
-              (lease (cdr ml))
-              (sc (f/dwmanifest-schema m))
-              (qres
-                (cond
-                  ((fx> (pvec-len (f/dwmanifest-deletes m)) 0)
-                   (res/Err (s/DwErrUnsupported "streaming Q1 requires compacted table with 0 active delete vectors")))
-                  (t
-                   (match (validate-q1-cols sc c-ts c-reg c-amt c-qty)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok _)
-                      (let* ((snames (f/dwmanifest-stripes m))
-                             (ns (pvec-len snames))
-                             (sdir (pjoin tdir "stripes"))
-                             (nw (cond ((fx< n-workers 1) 1) ((fx> n-workers ns) (if (fx> ns 0) ns 1)) (t n-workers))))
-                        (if (fx<= nw 1)
-                          (q1-stripes-strided-mmap sdir sc snames 0 1 ns c-ts c-reg c-amt c-qty chk-crc
-                                                   ts-lo ts-hi reg-eq min-amt 0 0.0 0 0 0)
-                          (run-isolated-q1-workers sdir sc snames nw ns c-ts c-reg c-amt c-qty chk-crc
-                                                   ts-lo ts-hi reg-eq min-amt))))))))
-              (_rel (if (fx= mode (f/LOCK-MODE-M2)) (st/dw-release-reader-lease lease) t)))
-         qres))))
+    (with-head-lease tdir mode "streaming Q1"
+      (lambda ((m f/DwManifest)) -> (pair bool (res/Result DwStreamQ1Res s/DwErr))
+        (let* ((sdir (pjoin tdir "stripes"))
+               (plan (alone "streaming Q1"
+                       (lambda () -> (res/Result i64 s/DwErr) (q1-worker-count m c-ts c-reg c-amt c-qty n-workers)))))
+          (match (cdr plan)
+            ((res/Err e) (cons t (res/Err e)))
+            ((res/Ok nw)
+             (let* ((sc (f/dwmanifest-schema m))
+                    (snames (f/dwmanifest-stripes m))
+                    (ns (pvec-len snames)))
+               (if (fx<= nw 1)
+                 (alone "streaming Q1"
+                   (lambda () -> (res/Result DwStreamQ1Res s/DwErr)
+                     (q1-stripes-strided-mmap sdir sc snames 0 1 ns c-ts c-reg c-amt c-qty chk-crc
+                                              ts-lo ts-hi reg-eq min-amt 0 0.0 0 0 0)))
+                 (run-isolated-q1-workers sdir sc snames nw ns c-ts c-reg c-amt c-qty chk-crc
+                                          ts-lo ts-hi reg-eq min-amt)))))))))
 
   ;; Out-of-core streaming Q1 (TrustWarehouse: header+footer CRC32C verified + single-copy direct mmap!).
   (def dw-stream-q1-mmap ((tdir str) (mode i64) (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64)
@@ -732,35 +873,31 @@
   (def dw-stream-q1-uring ((tdir str) (mode i64) (c-ts i64) (c-reg i64) (c-amt i64) (c-qty i64)
                            (ts-lo i64) (ts-hi i64) (reg-eq i64) (min-amt f64))
                            -> (res/Result DwStreamQ1Res s/DwErr) (!fs !fs-ro !io !try)
-    (match (open-head-with-lease tdir mode 4)
-      ((res/Err e) (res/Err e))
-      ((res/Ok ml)
-       (let* ((m (car ml))
-              (lease (cdr ml))
-              (sc (f/dwmanifest-schema m))
-              (qres
-                (cond
-                  ((fx> (pvec-len (f/dwmanifest-deletes m)) 0)
-                   (res/Err (s/DwErrUnsupported "streaming Q1 requires compacted table with 0 active delete vectors")))
-                  (t
-                   (match (validate-q1-cols sc c-ts c-reg c-amt c-qty)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok _)
-                      (let* ((rh (uring-open 64))
-                             (snames (f/dwmanifest-stripes m))
-                             (sdir (pjoin tdir "stripes"))
-                             ;; Any raise still lands here as DwErrIo so ring and reader lease are always released.
-                             (qr (match (res/from-try
-                                          (xa-try (lambda () -> (res/Result DwStreamQ1Res s/DwErr)
-                                                    (q1-stripes-range-uring rh sdir sc snames 0 (pvec-len snames)
-                                                                            c-ts c-reg c-amt c-qty ts-lo ts-hi reg-eq min-amt
-                                                                            0 0.0 0 0 0))))
-                                   ((res/Err msg) (res/Err (s/DwErrIo (cat "io_uring streaming Q1 failed: " msg))))
-                                   ((res/Ok r) r)))
-                             (_uc (if (fx> rh 0) (uring-close rh) 0)))
-                        qr))))))
-              (_rel (if (fx= mode (f/LOCK-MODE-M2)) (st/dw-release-reader-lease lease) t)))
-         qres))))
+    (with-head-lease tdir mode "io_uring streaming Q1"
+      (lambda ((m f/DwManifest)) -> (pair bool (res/Result DwStreamQ1Res s/DwErr))
+        (alone "io_uring streaming Q1"
+          (lambda () -> (res/Result DwStreamQ1Res s/DwErr)
+        (let ((sc (f/dwmanifest-schema m)))
+          (cond
+            ((fx> (pvec-len (f/dwmanifest-deletes m)) 0)
+             (res/Err (s/DwErrUnsupported "streaming Q1 requires compacted table with 0 active delete vectors")))
+            (t
+             (match (validate-q1-cols sc c-ts c-reg c-amt c-qty)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _)
+                (let* ((rh (uring-open 64))
+                       (snames (f/dwmanifest-stripes m))
+                       (sdir (pjoin tdir "stripes"))
+                       ;; Any raise still lands here as DwErrIo so ring and reader lease are always released.
+                       (qr (match (res/from-try
+                                    (xa-try (lambda () -> (res/Result DwStreamQ1Res s/DwErr)
+                                              (q1-stripes-range-uring rh sdir sc snames 0 (pvec-len snames)
+                                                                      c-ts c-reg c-amt c-qty ts-lo ts-hi reg-eq min-amt
+                                                                      0 0.0 0 0 0))))
+                             ((res/Err msg) (res/Err (s/DwErrIo (cat "io_uring streaming Q1 failed: " msg))))
+                             ((res/Ok r) r)))
+                       (_uc (if (fx> rh 0) (uring-close rh) 0)))
+                  qr)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Out-of-Core Streaming GROUP BY (i64-key) SUM(f64-val) TOP-N
@@ -904,108 +1041,6 @@
                           (res/Err (s/DwErrIo (cat "dense stream mmap failed: " spath)))
                           (dense-stripe-chunks sdir sc snames si step ns c-key c-val io pk pv 0 base sums))))))))))))))
 
-  ;; Remove pid p from list ps tail-recursively.
-  (def- pid-remove ((p (pid i64)) (ps (list (pid i64))) (acc (list (pid i64)))) -> (list (pid i64))
-    (cond
-      ((null ps) acc)
-      ((equal p (car ps)) (pid-remove p (cdr ps) acc))
-      (t (pid-remove p (cdr ps) (cons (car ps) acc)))))
-
-  ;; Private tagged envelope isolating parallel dense worker replies directly on the caller's mailbox (0 extra coord!).
-  (struct DenseWorkerMsg
-    (wp (pid i64))
-    (res (res/Result f64-vec s/DwErr)))
-
-  ;; Send one dense worker reply with bounded 1 ms backoff on transient ACR mailbox-full errors (zero fast-path overhead).
-  (def- send-dense-reply ((me (pid DenseWorkerMsg)) (msg DenseWorkerMsg) (rem i64)) -> i64 (!actors !try)
-    (match (res/from-try (xa-try (lambda () -> i64 (let ((_s (send me msg))) 0))))
-      ((res/Ok _) 0)
-      ((res/Err _)
-       (if (fx<= rem 0)
-         0
-         (let ((_w (recv-match ((:after 1) 0))))
-           (send-dense-reply me msg (fx- rem 1)))))))
-
-  ;; Spawn nw monitored dense perfect-hash workers (per-stripe/page traps + monitor containment, zero loop-level xa-try).
-  ;; Guards each spawn/monitor with xa-try and returns (vec pend-res pend-down spawn-err) so caller drains any started workers.
-  (def- dense-spawn-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (w i64) (nw i64) (ns i64)
-                             (c-key i64) (c-val i64) (base i64) (span i64)
-                             (me (pid DenseWorkerMsg)) (pres (list (pid i64))) (pdown (list (pid i64))))
-                             -> (tuple (list (pid i64)) (list (pid i64)) (? str)) (!fs !fs-ro !actors !try)
-    (if (fx>= w nw)
-      (vec pres pdown nil)
-      (match (res/from-try
-               (xa-try (lambda () -> (pid i64)
-                         (spawn (lambda ((wid i64)) -> i64
-                                  (let* ((r (dense-stripes-strided sdir sc snames wid nw ns c-key c-val base
-                                                                   (s/dw-make-f64-vec-mut span (UNSEEN))))
-                                         (_s (send-dense-reply me (make-denseworkermsg (self) r) 200)))
-                                    0))
-                                (list w)))))
-        ((res/Err msg) (vec pres pdown msg))
-        ((res/Ok p)
-         (match (res/from-try (xa-try (lambda () -> bool (let ((_m (monitor p))) t))))
-           ((res/Err msg) (vec (cons p pres) pdown msg))
-           ((res/Ok _)
-            (dense-spawn-workers sdir sc snames (fx+ w 1) nw ns c-key c-val base span me
-                                 (cons p pres) (cons p pdown))))))))
-
-  ;; Merge one worker's dense sums (empty = nothing merged yet) or record first error, then continue receiving.
-  ;; UNSEEN is the identity of f64-vec-add: it leaves other sums unchanged and a bin no worker reached stays UNSEEN.
-  (def- dense-apply-worker-res ((r (res/Result f64-vec s/DwErr))
-                                (pend-res (list (pid i64))) (pend-down (list (pid i64)))
-                                (sums f64-vec) (first-err (? s/DwErr))) -> (res/Result f64-vec s/DwErr) (!actors)
-    (match r
-      ((res/Err e) (dense-recv-workers pend-res pend-down sums (if (null first-err) e first-err)))
-      ((res/Ok ws)
-       (dense-recv-workers pend-res pend-down
-                           (cond
-                             ((not (null first-err)) sums)
-                             ((fx= (f64-vec-len sums) 0) ws)
-                             (t (f64-vec-add sums ws)))
-                           first-err))))
-
-  ;; Drain remaining monitor down notices after all results arrived (bounded 200 ms so a dropped ACR down under tiny ALIEN_ACR_MAX_MBOX never hangs).
-  (def- dense-drain-downs ((pend-down (list (pid i64)))) -> bool (!actors)
-    (if (null pend-down)
-      t
-      (recv-match
-        ((list 'down p _) :when (and (pidp p) (pid-in-list-p p pend-down))
-         (dense-drain-downs (pid-remove p pend-down nil)))
-        ((:after 200) t))))
-
-  ;; Merge ALL nw worker dense sums and drain every monitor down notice without disturbing caller mailbox!
-  ;; Under --acr, callers should allow at least 2*nw mailbox slots (results plus monitor down notices) for zero-delay drain.
-  (def- dense-recv-workers ((pend-res (list (pid i64))) (pend-down (list (pid i64)))
-                            (sums f64-vec) (first-err (? s/DwErr))) -> (res/Result f64-vec s/DwErr) (!actors)
-    (if (null pend-res)
-      (let ((_d (dense-drain-downs pend-down)))
-        (if (null first-err) (res/Ok sums) (res/Err first-err)))
-      (recv-match
-        ((DenseWorkerMsg p r) :when (pid-in-list-p p pend-res)
-         (dense-apply-worker-res r (pid-remove p pend-res nil) pend-down sums first-err))
-        ((list 'down p _) :when (and (pidp p) (pid-in-list-p p pend-down))
-         (let ((nd (pid-remove p pend-down nil)))
-           (if (not (pid-in-list-p p pend-res))
-             (dense-recv-workers pend-res nd sums first-err)
-             (let ((r (recv-match
-                        ((DenseWorkerMsg p2 r2) :when (equal p2 p) r2)
-                        ((:after 0) (res/Err (s/DwErrIo "stream dense worker exited abnormally"))))))
-               (dense-apply-worker-res r (pid-remove p pend-res nil) nd sums first-err))))))))
-
-  ;; Run parallel dense group-topn fan-out/fan-in directly from caller with private tagged selective receive (0 coord spawn!).
-  (def- run-isolated-dense-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (nw i64) (ns i64)
-                                    (c-key i64) (c-val i64) (base i64) (span i64) (top-n i64))
-                                    -> (res/Result (list (pair i64 f64)) s/DwErr) (!fs !fs-ro !actors !try)
-    (let* ((sp (dense-spawn-workers sdir sc snames 0 nw ns c-key c-val base span (self) nil nil))
-           (pres (vec-ref sp 0))
-           (pdown (vec-ref sp 1))
-           (serr (vec-ref sp 2))
-           (init-err (if (null serr) nil (s/DwErrIo (cat "stream dense worker spawn failed: " serr)))))
-      (match (dense-recv-workers pres pdown (s/dw-make-f64-vec-mut 0 0.0) init-err)
-        ((res/Err e) (res/Err e))
-        ((res/Ok sums) (res/Ok (dense-topn-extract sums span base top-n))))))
-
   ;; True iff (k1, v1) ranks strictly worse than (k2, v2) under ORDER BY val DESC, key ASC (DuckDB/PG total order).
   (def- topn-worse-p ((k1 i64) (v1 f64) (k2 i64) (v2 f64)) -> bool
     (let ((c (s/dw-f64-cmp-total v1 v2)))
@@ -1109,6 +1144,25 @@
         nil
         (topn-build-heap 0 nil ks vs 0 n 0 cap 0 0 0 (s/dw-f64-ninf)
                          (i64-vec-make cap 0) (s/dw-make-f64-vec-mut cap 0.0)))))
+
+  ;; Run parallel dense group-topn fan-out/fan-in directly from caller with private tagged selective receive (0 coord spawn!).
+  ;; UNSEEN is the identity of f64-vec-add: it leaves other sums unchanged and a bin no worker reached stays UNSEEN.
+  (def- run-isolated-dense-workers ((sdir str) (sc s/DwSchema) (snames (pvec str)) (nw i64) (ns i64)
+                                    (c-key i64) (c-val i64) (base i64) (span i64) (top-n i64))
+                                    -> (pair bool (res/Result (list (pair i64 f64)) s/DwErr)) (!fs !fs-ro !actors !try)
+    (let ((x (run-workers nw
+               (lambda ((wid i64)) -> (res/Result f64-vec s/DwErr)
+                 (dense-stripes-strided sdir sc snames wid nw ns c-key c-val base (s/dw-make-f64-vec-mut span (UNSEEN))))
+               (lambda ((a f64-vec) (b f64-vec)) -> f64-vec (f64-vec-add a b)))))
+      (cons (car x)
+            (match (cdr x)
+              ((res/Err e) (res/Err e))
+              ((res/Ok sums)
+               (if (null sums)
+                 (res/Err (s/DwErrIo "no stream dense worker"))
+                 (match (res/from-try (xa-try (lambda () -> (list (pair i64 f64)) (dense-topn-extract sums span base top-n))))
+                   ((res/Ok top) (res/Ok top))
+                   ((res/Err msg) (res/Err (s/DwErrIo (cat "streaming group-topn failed: " msg)))))))))))
 
   ;; Copy v[i..n) into dst[i + off ..) (one index plus a fixed offset, so -O2 emits a SIMD block copy).
   (def- copy-i64-slice ((v i64-vec) (i i64) (n i64) (off i64) (dst !i64-vec)) -> !i64-vec
@@ -1214,48 +1268,58 @@
                                  -> (res/Result (list (pair i64 f64)) s/DwErr) (!fs !fs-ro !io !actors !try)
     (if (fx< top-n 0)
       (res/Err (s/DwErrInvalidArg "streaming group-topn limit must be >= 0"))
-      (match (open-head-with-lease tdir mode 4)
-        ((res/Err e) (res/Err e))
-        ((res/Ok ml)
-         (let* ((m (car ml))
-                (lease (cdr ml))
-                (sc (f/dwmanifest-schema m))
-                (res-topn
-                  (cond
-                    ((fx> (pvec-len (f/dwmanifest-deletes m)) 0)
-                     (res/Err (s/DwErrUnsupported "streaming group-topn requires compacted table with 0 active delete vectors")))
-                    (t
-                     (match (validate-topn-cols sc c-key c-val)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok _)
-                        (if (fx= top-n 0)
-                          (res/Ok nil)
-                          (let* ((snames (f/dwmanifest-stripes m))
-                                 (ns (pvec-len snames))
-                                 (sdir (pjoin tdir "stripes"))
-                                 (nw (cond ((fx< n-workers 1) 1) ((fx> n-workers ns) (if (fx> ns 0) ns 1)) (t n-workers))))
-                            (match (probe-key-bounds-loop sdir sc snames 0 ns c-key c-val 0 0 0)
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok kb)
-                               (if (fx= (vec-ref kb 0) 1)
-                                 ;; Tier 1: Adaptive Dense Perfect-Hash (span <= 524,288) + AVX2 f64-vec-add merge!
-                                 (let* ((base (vec-ref kb 1))
-                                        (hi (vec-ref kb 2))
-                                        (span (fx+ (fx- hi base) 1)))
-                                   (if (fx<= nw 1)
-                                     (match (dense-stripes-strided sdir sc snames 0 1 ns c-key c-val base
-                                                                   (s/dw-make-f64-vec-mut span (UNSEEN)))
-                                       ((res/Err e) (res/Err e))
-                                       ((res/Ok sums) (res/Ok (dense-topn-extract sums span base top-n))))
-                                     (run-isolated-dense-workers sdir sc snames nw ns c-key c-val base span top-n)))
-                                 ;; Tier 2: Arbitrary sparse keys via native i64-vec-hash-sum + O(1)-stack bounded min-heap (all inside xa-try so lease never leaks)!
-                                 (match (res/from-try
-                                          (xa-try (lambda () -> (res/Result (list (pair i64 f64)) s/DwErr)
-                                                    (match (sparse-stripes-strided sdir sc snames 0 1 ns c-key c-val nil nil 0 524288)
-                                                      ((res/Err e) (res/Err e))
-                                                      ((res/Ok pr)
-                                                       (res/Ok (pair-topn-extract (car pr) (cdr pr) top-n)))))))
-                                   ((res/Ok r) r)
-                                   ((res/Err msg) (res/Err (s/DwErrIo (cat "streaming sparse topn failed: " msg)))))))))))))))
-                (_rel (if (fx= mode (f/LOCK-MODE-M2)) (st/dw-release-reader-lease lease) t)))
-           res-topn))))))
+      (with-head-lease tdir mode "streaming group-topn"
+        (lambda ((m f/DwManifest)) -> (pair bool (res/Result (list (pair i64 f64)) s/DwErr))
+          (let* ((sdir (pjoin tdir "stripes"))
+                 (plan (alone "streaming group-topn"
+                         (lambda () -> (res/Result (vec i64) s/DwErr) (topn-plan m sdir c-key c-val top-n n-workers)))))
+            (match (cdr plan)
+              ((res/Err e) (cons t (res/Err e)))
+              ((res/Ok p)
+               (let* ((sc (f/dwmanifest-schema m))
+                      (snames (f/dwmanifest-stripes m))
+                      (ns (pvec-len snames))
+                      (kind (vec-ref p 0))
+                      (nw (vec-ref p 1))
+                      (base (vec-ref p 2))
+                      (span (vec-ref p 3)))
+                 (cond
+                   ((fx= kind 0) (cons t (res/Ok nil)))
+                   ;; Tier 1: Adaptive Dense Perfect-Hash (span <= 524,288) + AVX2 f64-vec-add merge!
+                   ((and (fx= kind 1) (fx<= nw 1))
+                    (alone "streaming group-topn"
+                      (lambda () -> (res/Result (list (pair i64 f64)) s/DwErr)
+                        (match (dense-stripes-strided sdir sc snames 0 1 ns c-key c-val base (s/dw-make-f64-vec-mut span (UNSEEN)))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok sums) (res/Ok (dense-topn-extract sums span base top-n)))))))
+                   ((fx= kind 1) (run-isolated-dense-workers sdir sc snames nw ns c-key c-val base span top-n))
+                   ;; Tier 2: Arbitrary sparse keys via native i64-vec-hash-sum + O(1)-stack bounded min-heap.
+                   (t
+                    (alone "streaming sparse topn"
+                      (lambda () -> (res/Result (list (pair i64 f64)) s/DwErr)
+                        (match (sparse-stripes-strided sdir sc snames 0 1 ns c-key c-val nil nil 0 524288)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok pr) (res/Ok (pair-topn-extract (car pr) (cdr pr) top-n))))))))))))))))
+
+  ;; How to run a group-topn over m, after the checks and the look at the key bounds: #(kind workers base span), where kind 0 answers
+  ;; with no rows, 1 sums into a dense vector, and 2 is the sparse way.
+  (def- topn-plan ((m f/DwManifest) (sdir str) (c-key i64) (c-val i64) (top-n i64) (n-workers i64))
+                  -> (res/Result (vec i64) s/DwErr) (!fs !fs-ro !try)
+    (if (fx> (pvec-len (f/dwmanifest-deletes m)) 0)
+      (res/Err (s/DwErrUnsupported "streaming group-topn requires compacted table with 0 active delete vectors"))
+      (let ((sc (f/dwmanifest-schema m)))
+        (match (validate-topn-cols sc c-key c-val)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (if (fx= top-n 0)
+             (res/Ok (vec 0 0 0 0))
+             (let* ((snames (f/dwmanifest-stripes m))
+                    (ns (pvec-len snames))
+                    (nw (cond ((fx< n-workers 1) 1) ((fx> n-workers ns) (if (fx> ns 0) ns 1)) (t n-workers))))
+               (match (probe-key-bounds-loop sdir sc snames 0 ns c-key c-val 0 0 0)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok kb)
+                  (if (fx= (vec-ref kb 0) 1)
+                    (res/Ok (vec 1 nw (vec-ref kb 1) (fx+ (fx- (vec-ref kb 2) (vec-ref kb 1)) 1)))
+                    (res/Ok (vec 2 nw 0 0))))))))))))
+  )

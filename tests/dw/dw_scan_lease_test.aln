@@ -1,0 +1,112 @@
+;;; tests/dw/dw_scan_lease_test.aln -- What a streaming scan holds while it runs, and what it leaves behind when it fails.
+;;; - While it runs, its reader lease keeps the files that it reads from a vacuum.
+;;; - When it raises, the lease goes. One that stays keeps every old version of the table on disk until the process ends.
+;;; - When a parallel scan fails, no worker of it reads on, and none of its messages stays in the mailbox of the caller.
+;;; The failing scans run in processes of their own, under a heap cap.
+;;;   build/alien --lib-dir lib --lib-dir tests/dw --strict-types -O2 --file tests/dw/dw_scan_lease_test.aln --run main
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.format :as f)
+(import dw.storage :as ds)
+(import dw.exec_stream :as es)
+(import dw_test_helpers :as th)
+
+(def- chk ((name str) (ok bool)) -> bool !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
+(def- has-p ((s str) (part str)) -> bool (fx>= (string-find s part 0) 0))
+(def- M2 () -> i64 (f/LOCK-MODE-M2))
+(def- WORKERS () -> i64 32)
+(def- table ((w str)) -> str (cat w "/t"))
+(def- schema () -> s/DwSchema (th/schema-or-err "t" (list (s/make-dwcoldef "ts" (s/DwI64) nil) (s/make-dwcoldef "reg" (s/DwI32) nil) (s/make-dwcoldef "amt" (s/DwF64) nil) (s/make-dwcoldef "qty" (s/DwI32) nil))))
+(def- row ((k i64)) -> (list s/DwVal) (list (s/DwValI64 k) (s/DwValI32 1) (s/DwValF64 1.0) (s/DwValI32 2)))
+(def- stripes ((rows (list (list s/DwVal)))) -> (pvec c/DwStripe) (c/dwtable-stripes (c/dw-build-table-from-rows (s/dw-sbbf-make-table) (schema) (th/rows-pvec rows) 0)))
+;; Two keys far apart: each worker of a group-by over ts has a vector of 500,001 sums, 4 MB.
+(def- wide ((i i64)) -> (list (list s/DwVal)) (list (row i) (row (fx+ 500000 i))))
+(def- wide-all ((i i64) (acc (list (list s/DwVal)))) -> (list (list s/DwVal)) (if (fx< i 0) acc (wide-all (fx- i 1) (append (wide i) acc))))
+(def- run-of ((i i64) (lo i64) (acc (list (list s/DwVal)))) -> (list (list s/DwVal)) (if (fx< i lo) acc (run-of (fx- i 1) lo (cons (row i) acc))))
+(def- add ((w str) (v i64) (rows (list (list s/DwVal)))) -> i64 (!io !fs !fs-ro !try) (th/ok-or-err (ds/dw-commit-append! w (table w) (M2) v (stripes rows) nil)))
+(def- fill ((w str) (i i64)) -> i64 (!io !fs !fs-ro !try) (if (fx>= i (WORKERS)) i (progn (add w i (wide i)) (fill w (fx+ i 1)))))
+(def- new-table ((w str)) -> i64 (!io !fs !fs-ro !try) (progn (sys-mkdir w) (th/ok-or-err (ds/dw-create-table! w "t" (schema) (M2))) (fill w 0)))
+(def- files ((w str)) -> i64 !fs-ro (length (sys-readdir (cat (table w) "/stripes"))))
+(def- leases ((w str)) -> i64 !fs-ro (count-l (sys-readdir (cat (table w) "/leases")) 0))
+(def- count-l ((ns (list str)) (n i64)) -> i64 (if (null ns) n (count-l (cdr ns) (if (and (fx> (len (car ns)) 2) (equal (sub (car ns) 0 2) "l_")) (fx+ n 1) n))))
+
+(def- exe () -> str !fs-ro (sys-readlink "/proc/self/exe"))
+(def- last-arg () -> str !io (car (reverse (cli-args))))
+(def- capped ((mib i64) (fn-name str) (w str)) -> str (!fs-ro !exec)
+  (let ((r (sys-exec (list "/usr/bin/env" (cat "ALIEN_MAX_HEAP=" (str (fx* mib 1048576))) (exe) "--gc-size" "65536" "--call" fn-name "--" w) ""))) (cat (str (at r 1)) (if (fx= (at r 0) 0) "" (cat " rc " (str (at r 0)) " " (str (at r 2)))))))
+(def- (say a !e) ((g (fn () (res/Result a s/DwErr) !e))) -> str (!try !e)
+  (match (res/from-try (xa-try g))
+    ((res/Ok r) (match r ((res/Ok _) "ok") ((res/Err e) (cat "error " (s/dw-err-msg e)))))
+    ((res/Err m) (cat "raised " m))))
+(def- top ((w str) (n i64) (nw i64)) -> str (!io !fs !fs-ro !actors !try) (say (lambda () -> (res/Result (list (pair i64 f64)) s/DwErr) (es/dw-stream-group-topn-mmap (table w) (M2) 0 2 n nw))))
+;; The interval holds every ts, so this scan doesn't read that column.
+(def- q1 ((w str)) -> str (!io !fs !fs-ro !actors !try) (say (lambda () -> (res/Result es/DwStreamQ1Res s/DwErr) (es/dw-stream-q1-mmap (table w) (M2) 0 1 2 3 0 9999999 1 0.0 1))))
+
+;; One stripe with the same rows replaces all others, and the vacuum keeps only the head and what a lease holds.
+(def- compact ((w str)) -> i64 (!io !fs !fs-ro !try) (th/ok-or-err (ds/dw-commit-cdc-compact! w (table w) (M2) -1 (stripes (wide-all (fx- (WORKERS) 1) nil)) (f/CODEC-LZ4) t 1 7 1)))
+(def- vacuum ((w str)) -> str (!io !fs !fs-ro !try) (progn (th/ok-or-err (ds/dw-vacuum-online! (table w) 0)) (cat "stripes=" (str (files w)) ", leases=" (str (leases w)) ";")))
+(def clean () -> i64 (!io !fs !fs-ro !try) (let ((w (last-arg))) (progn (compact w) (print (vacuum w)) 0)))
+
+;; 1. A scan that raises. The answer has 330,000 rows, which don't fit under the cap. This process still lives while another one cleans up.
+(def scan () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((w (last-arg))) (progn (print (cat "big answer: " (top w 500000 4))) (print (at (sys-exec (list "/usr/bin/env" "-u" "ALIEN_MAX_HEAP" (exe) "--call" "clean" "--" w) "") 1)) 0)))
+(def- runs ((w str) (v i64) (i i64)) -> i64 (!io !fs !fs-ro !try) (if (fx>= i 6) 0 (progn (add w (fx+ v i) (run-of (fx- (fx* 55000 (fx+ i 1)) 1) (fx* 55000 i) nil)) (runs w v (fx+ i 1)))))
+(def- raised ((w str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((n (new-table w)) (_r (runs w n 0)) (good (top w 500000 4)) (before (files w)) (out (capped 20 "scan" w))
+         (a (chk "a big answer works with enough memory" (and (equal good "ok") (fx= before (fx+ n 6))))) (b (chk "without it the scan answers with an error" (and (has-p out "big answer: error ") (has-p out "Out of memory")))) (d (chk "a vacuum removes the old files after the failed scan" (has-p out "stripes=1, leases=0;"))))
+    (or (and a b d) (progn (print out) nil))))
+
+;; 2. A group-by that fails with the replies of most workers unread: the keys of one stripe are not those of its footer. Under a cap of 64 MiB the
+;; replies of 32 workers don't fit. After five of them a small scan must work, a message of somebody else must be there, and no other.
+(def- damage ((w str)) -> i64 (!fs !fs-ro)
+  (let* ((d (cat (table w) "/stripes/")) (p (cat d (named (sys-readdir d) "s_9_"))) (b (read-file p))) (progn (write-file p (cat (sub b 0 64) (bytes-u64 999999999) (sub b 72 (len b)))) 0)))
+(def- named ((ns (list str)) (part str)) -> str (cond ((null ns) (error part)) ((has-p (car ns) part) (car ns)) (t (named (cdr ns) part))))
+(def- again ((w str) (n i64)) -> i64 (!io !fs !fs-ro !actors !try) (if (fx= n 0) 0 (progn (print (cat "group-by " (str n) ": " (top w 5 (WORKERS)))) (again w (fx- n 1)))))
+;; The same Q1 with 32 workers, and one over a part of the keys with every page checked, which has to read the damaged column.
+(def- q1-wide ((w str)) -> str (!io !fs !fs-ro !actors !try) (say (lambda () -> (res/Result es/DwStreamQ1Res s/DwErr) (es/dw-stream-q1-mmap (table w) (M2) 0 1 2 3 0 9999999 1 0.0 (WORKERS)))))
+(def- q1-part ((w str)) -> str (!io !fs !fs-ro !actors !try) (say (lambda () -> (res/Result es/DwStreamQ1Res s/DwErr) (es/dw-stream-q1-mmap-verified (table w) (M2) 0 1 2 3 0 400000 1 0.0 (WORKERS)))))
+(def replies () -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((w (last-arg)) (_s (send (self) 7654321)))
+    (progn (print (cat "before: " (q1 w))) (again w 5) (print (cat "workers: " (q1-wide w))) (print (cat "part: " (q1-part w))) (print (cat "after: " (q1 w))) (print (cat "leases=" (str (leases w)) ";"))
+           (print (recv-match (7654321 "the message is there") ((:after 200) "THE MESSAGE IS LOST"))) (print (recv-match (_ "A MESSAGE IS LEFT") ((:after 300) "no other message"))) 0)))
+;; Does each group-by from n down to 1 have the answer want?
+(def- all-ok-p ((o str) (want str) (n i64)) -> bool (or (fx= n 0) (and (has-p o (cat "group-by " (str n) ": " want)) (all-ok-p o want (fx- n 1)))))
+(def- unread ((w str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_n (new-table w)) (good (capped 64 "replies" w)) (_d (damage w)) (out (capped 64 "replies" w)) (all-p (lambda ((o str) (want str)) -> bool (and (all-ok-p o want 5) (has-p o "before: ok") (has-p o "after: ok") (has-p o "workers: ok") (has-p o (cat "part: " want)) (has-p o "leases=0;") (has-p o "the message is there") (has-p o "no other message"))))
+         (a (chk "a group-by with 32 workers of 4 MB each works in 64 MiB" (all-p good "ok"))) (b (chk "after failed group-bys and a failed Q1 with workers no lease and no message is left" (all-p out "error corrupt: "))))
+    (or (and a b) (progn (print good) (print out) nil))))
+
+;; 3. A vacuum during a scan. A process scans again and again, and is stopped while it holds a lease. A vacuum must leave the files that it reads.
+(def scans () -> i64 (!io !fs !fs-ro !actors !try)
+  (let ((w (last-arg))) (progn (print (sys-readlink "/proc/self")) (print (scan-on w (cat w "/stop") 0)) 0)))
+(def- scan-on ((w str) (stop str) (n i64)) -> str (!io !fs !fs-ro !actors !try)
+  (let ((r (match (es/dw-stream-group-topn-mmap (table w) (M2) 0 2 3 4) ((res/Ok xs) (str (length xs))) ((res/Err e) (s/dw-err-msg e)))))
+    (cond ((not (equal r "3")) (cat "scan " (str n) ": " r)) ((null (sys-stat stop)) (scan-on w stop (fx+ n 1))) (t "every scan was right"))))
+(def- signal ((pid str) (sig str)) -> bool !exec (fx= (at (sys-exec (list "/bin/sh" "-c" (cat "kill -" sig " " pid)) "") 0) 0))
+(def- stopped-p ((pid str)) -> bool !fs-ro (let* ((s (read-file (cat "/proc/" pid "/stat"))) (i (string-find s ") " 0))) (equal (sub s (fx+ i 2) (fx+ i 3)) "T")))
+(def- until-stopped ((pid str) (n i64)) -> bool (!fs-ro !actors) (or (stopped-p pid) (and (fx> n 0) (progn (recv-match ((:after 1) 0)) (until-stopped pid (fx- n 1))))))
+(def- see-lease ((w str) (end i64)) -> bool (!io !fs-ro) (or (fx> (leases w) 0) (and (fx< (sys-time-ns) end) (see-lease w end))))
+;; Is the gate of the leases free? A scan holds it while it takes a lease. A vacuum waits for it, so one stopped there would stop it too.
+(def- gate-free-p ((w str)) -> bool !fs (let* ((fd (fd-open (cat (table w) "/leases/.gate.flock") 66 384)) (r (if (fx< fd 0) -1 (fd-flock fd 6))) (_c (if (fx< fd 0) 0 (fd-close fd)))) (fx>= r 0)))
+;; Stop pid while it holds a lease and not the gate, or give up after n tries.
+(def- catch-scan ((w str) (pid str) (n i64)) -> bool (!io !fs !fs-ro !exec !actors)
+  (and (fx> n 0) (see-lease w (fx+ (sys-time-ns) 10000000000)) (signal pid "STOP") (until-stopped pid 5000)
+       (or (and (fx> (leases w) 0) (gate-free-p w)) (progn (signal pid "CONT") (recv-match ((:after 1) 0)) (catch-scan w pid (fx- n 1))))))
+;; The child is let go or ended on every path.
+(def- during ((w str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((n (new-table w)) (h (proc-spawn (list (exe) "--call" "scans" "--" w))) (pid (str (proc-read-line h)))
+         (mid (xa-try (lambda () -> (pair bool str) (if (catch-scan w pid 100) (progn (compact w) (cons t (vacuum w))) (cons nil "no scan was caught")))))
+         (_w (write-file (cat w "/stop") "")) (_g (signal pid "CONT")) (_k (if (eq (at mid 0) 'ok) t (signal pid "KILL"))) (said (str (proc-read-line h))) (rc (proc-wait h)) (r1 (if (eq (at mid 0) 'ok) (cdr (at mid 1)) (str (at mid 1)))) (r2 (vacuum w)) (want (cat "stripes=" (str (fx+ n 1)) ", leases=1;"))
+         (a (chk "a vacuum during a scan leaves its files" (equal r1 want))) (b (chk "the scan goes on with the right answer" (and (equal said "every scan was right") (fx= rc 0)))) (d (chk "the next vacuum removes them" (equal r2 "stripes=1, leases=0;"))))
+    (or (and a b d) (progn (print (cat r1 " | " said " | " r2)) nil))))
+
+(def- (in-dir !e) ((name str) (g (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
+  (let* ((r (sys-exec (list "mktemp" "-d" "-t" "dw-scan-lease-XXXXXX") "")) (out (at r 1)) (i (string-find out "\n" 0)) (w (if (fx< i 0) out (sub out 0 i))))
+    (if (or (not (fx= (at r 0) 0)) (equal w "")) (chk (cat name ": scratch directory") nil)
+      (let* ((tr (xa-try (lambda () (funcall g (cat w "/w"))))) (_rm (sys-exec (list "rm" "-rf" "--" w) ""))) (if (eq (at tr 0) 'ok) (at tr 1) (chk (cat name " raised: " (str (at tr 1))) nil))))))
+
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((a (in-dir "raised" raised)) (b (in-dir "unread" unread)) (d (in-dir "during" during)))
+    (if (and a b d) (progn (print "DW_SCAN_LEASE_OK ALL_TESTS_PASSED") 0) (progn (print "DW_SCAN_LEASE FAILED") 1))))
