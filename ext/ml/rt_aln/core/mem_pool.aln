@@ -70,13 +70,17 @@
     (fx- 63 (i64-clz n)))
 
   ;; Block size for a request of n bytes. Up to 1 MiB there are four sizes per power of two, so requests of similar size
-  ;; share blocks. Larger requests use 64 KiB steps, which waste about 6 percent at most.
+  ;; share blocks. Larger requests use 64 KiB steps, which waste about 6 percent at most. A non-positive minimum
+  ;; counts as one byte, since a zero step can't round anything, and a request in the last 64 KiB step below the
+  ;; fixnum ceiling saturates there instead of wrapping negative.
   (def pool-round-size ((n i64) (min-block i64)) -> i64
-    (cond
-      ((fx<= n min-block) min-block)
-      ((fx> n 1048576) (round-up n 65536))
-      (t (let ((step (fxshr (fxshl 1 (log2-floor n)) 2)))
-           (round-up n (if (fx< step min-block) min-block step))))))
+    (let ((min-block (if (fx< min-block 1) 1 min-block)))
+      (cond
+        ((fx<= n min-block) min-block)
+        ((fx> n (fx- (FX-MAX) 65535)) (FX-MAX))
+        ((fx> n 1048576) (round-up n 65536))
+        (t (let ((step (fxshr (fxshl 1 (log2-floor n)) 2)))
+             (round-up n (if (fx< step min-block) min-block step)))))))
 
   ;; Bin of a block size: four bins per power of two. Blocks below 1 MiB in one bin all have the same size.
   (def- bin-of ((sz i64)) -> i64

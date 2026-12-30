@@ -347,13 +347,28 @@
       (let ((bits16 (fx+ (ffi-read-u8 ptr (fx* i 2)) (fx* 256 (ffi-read-u8 ptr (fx+ (fx* i 2) 1))))))
         (f32-bits->f64 (fx* bits16 65536)))))
 
-  ;; Rounds an f64 to bf16 bits, nearest with ties to even, keeping NaN a NaN.
+  ;; F32 bits of x rounded to odd. An inexact f32 result gets an odd low bit,
+  ;; so rounding those bits on to bf16 cannot invent a tie that x itself was
+  ;; not on, and the pair gives the same answer as rounding x directly.
+  (def- odd-f32-bits ((x f64)) -> i64
+    (let* ((b (f64->f32-bits x)) (f (f32-bits->f64 b)))
+      (cond
+        ((or (not (finite-f64 x)) (not (finite-f64 f)) (f64= f x) (fx= (fxand b 1) 1)) b)
+        ((u64< (u64-and (f64->bits f) 9223372036854775807)
+               (u64-and (f64->bits x) 9223372036854775807))
+         (fx+ b 1))
+        (t (fx- b 1)))))
+
+  ;; Rounds an f64 to bf16 bits in one step, nearest with ties to even. Going
+  ;; through plain binary32 first rounded twice, so a sum just past a bf16 tie
+  ;; could land on the tie and then round the wrong way. A NaN keeps its sign
+  ;; and surviving payload and comes out quiet, as rt_f32_to_bf16 leaves it,
+  ;; rather than becoming the positive canonical NaN.
   (def- bf16-bits ((x f64)) -> i64
-    (if (not (f64= x x))
-      32704
-      (let* ((b (f64->f32-bits x))
-             (lsb (fxand (fxshr b 16) 1)))
-        (fxand (fxshr (fx+ b (fx+ 32767 lsb)) 16) 65535))))
+    (let ((b (odd-f32-bits x)))
+      (if (fx> (fxand b 2147483647) 2139095040)
+        (fxor (fxshr b 16) 64)
+        (fxand (fxshr (fx+ b (fx+ 32767 (fxand (fxshr b 16) 1))) 16) 65535))))
 
   ;; Stores one f64 result as f32 or bf16, rounding exactly once.
   (def- write-val ((ptr i64) (dt i64) (i i64) (x f64)) -> i64 !ffi

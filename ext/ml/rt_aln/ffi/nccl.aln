@@ -215,6 +215,13 @@
     (if (and (fx= rc 0) (= comm 0)) (e/rt-err "ERR_DIST_NCCL" (cat name ": returned a null communicator"))
       (nccl-result api name rc comm)))
 
+  ;; A nonzero allocation needs a real address, since a claimed success without one would hand the caller
+  ;; memory it can't reach. Zero bytes is the exception: NCCL can fall back to cudaMalloc(ptr, 0) and succeed
+  ;; with a null pointer, and that (ok . 0) is the honest answer for a request that asked for nothing.
+  (def- alloc-result ((api NcclApi) (name str) (rc i64) (p int) (bytes int)) -> (pair sym any) !ffi
+    (if (and (fx= rc 0) (= p 0) (> bytes 0)) (e/rt-err "ERR_DIST_NCCL" (cat name ": returned a null address"))
+      (nccl-result api name rc p)))
+
   ;; Passes [out**, nranks, uid-by-value, rank] as addresses of the four argument values to ffi_call.
   (def- rank-call! ((api NcclApi) (fp i64) (call i64) (sc i64) (world i64) (uid str) (rank i64))
     -> (pair sym any) !ffi
@@ -459,7 +466,8 @@
                          (if (fx= (cdr transfers) 0) (nccl-result api "ncclGroupEnd" end nil)
                            (nccl-result api (car transfers) (cdr transfers) nil)))))))))))))
 
-  ;; Allocates device memory with NCCL's allocator, returning the raw device address.
+  ;; Allocates device memory with NCCL's allocator, returning the raw device address. A null address only
+  ;; comes back for zero bytes, where NCCL itself can succeed without allocating anything.
   (def nccl-mem-alloc ((api NcclApi) (bytes int)) -> (pair sym any) !ffi
     (let ((fp (ncclapi-mem-alloc api)) (name "ncclMemAlloc"))
       (cond
@@ -469,13 +477,16 @@
              (if (fx= out 0) (scratch-oom name)
                (let* ((rc (call-c-fn (c-fn (c-ptr u64) -> i32) fp out bytes)) (p (ffi-read-ptr out 0)))
                  (dl/c-free out)
-                 (nccl-result api name rc p))))))))
+                 (alloc-result api name rc p bytes))))))))
 
   ;; Frees device memory obtained from nccl-mem-alloc.
   (def nccl-mem-free ((api NcclApi) (buf i64)) -> (pair sym any) !ffi
     (pointer-op api "ncclMemFree" (ncclapi-mem-free api) buf))
 
-  ;; Registers a device buffer with a communicator and returns the registration handle.
+  ;; Registers a device buffer with a communicator and returns the registration handle. Zero is a real success
+  ;; here, not a broken one: ncclCommRegister returns ncclSuccess with a null handle when NCCL_LOCAL_REGISTER=0,
+  ;; and NCCL 2.32 does the same for segments that need no local registration, such as P2P memcpy or CPU-backed
+  ;; memory. Callers can hand that zero straight to nccl-comm-deregister, which treats it as a no-op.
   (def nccl-comm-register ((api NcclApi) (comm i64) (buf i64) (bytes int)) -> (pair sym any) !ffi
     (let ((fp (ncclapi-comm-register api)) (name "ncclCommRegister"))
       (cond
@@ -488,10 +499,14 @@
                  (dl/c-free out)
                  (nccl-result api name rc reg))))))))
 
-  ;; Releases the registration before its communicator or backing buffer is destroyed.
+  ;; Releases the registration before its communicator or backing buffer is destroyed. A zero handle is the
+  ;; null registration nccl-comm-register can legitimately return, so releasing it succeeds as a clean no-op
+  ;; without calling NCCL, just as ncclCommDeregister(comm, NULL) itself succeeds. The missing-symbol and
+  ;; null-communicator checks still run first, matching every other door in this module.
   (def nccl-comm-deregister ((api NcclApi) (comm i64) (reg i64)) -> (pair sym any) !ffi
     (let ((fp (ncclapi-comm-deregister api)) (name "ncclCommDeregister"))
       (cond
         ((fx= fp 0) (unavailable name))
-        ((or (fx= comm 0) (fx= reg 0)) (invalid name))
+        ((fx= comm 0) (invalid name))
+        ((fx= reg 0) (e/rt-ok nil))
         (t (nccl-result api name (call-c-fn (c-fn (c-ptr c-ptr) -> i32) fp comm reg) nil))))))

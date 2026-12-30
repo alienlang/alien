@@ -1025,6 +1025,40 @@
          (q5 (check h "bf16 rows re-encode on the way back"
                     (and (equal (read-bf16-file bf 4) (list 1.5 -2.0 1.1015625 16.0))
                          (equal (read-f32 st out4 0 2) (list 1.1015625 16.0)))))
+         ;; The C table rounds with rt_f32_to_bf16, so a NaN reaches the file
+         ;; quieted in place. Replacing it with the positive canonical NaN
+         ;; lost both the sign of 0xffc1 and the payload of 0x7fc2.
+         (nans (f32-tensor st (list 1 2)
+                           (list (f32-bits->f64 (fxshl 65473 16))
+                                 (f32-bits->f64 (fxshl 32706 16)))))
+         (upd4 (want-ok h "bf16 NaN update" (d reg st "HYBRID_TBE_UPDATE" (list (str tb3) (str idx) (str nans) "set"))))
+         (fl2 (want-ok h "bf16 NaN flush" (d reg st "HYBRID_TBE_FLUSH" (list (str tb3)))))
+         (q6 (check h "bf16 NaNs keep their sign and payload on write-back"
+                    (let ((back (read-bf16-file bf 4)))
+                      (and (fx= (f64->f32-bits (nth 2 back)) (fxshl 65473 16))
+                           (fx= (f64->f32-bits (nth 3 back)) (fxshl 32706 16))))))
+         ;; The -2.0 already in the file sits in a row that is never dirty,
+         ;; so it never passes through the encoder. Writing -2.0 into the
+         ;; dirty row checks that the NaN test masks the sign off first,
+         ;; since an unmasked negative value sits above the NaN threshold.
+         ;; Infinity in the next column pins the other side of that test:
+         ;; it sits exactly on the threshold, where a >= test would quiet it.
+         (edges (f32-tensor st (list 1 2) (list -2.0 (f32-bits->f64 (fxshl 32640 16)))))
+         (upd5 (want-ok h "bf16 negative and infinity update" (d reg st "HYBRID_TBE_UPDATE" (list (str tb3) (str idx) (str edges) "set"))))
+         (fl3 (want-ok h "bf16 negative and infinity flush" (d reg st "HYBRID_TBE_FLUSH" (list (str tb3)))))
+         (q7 (check h "bf16 -2.0 stays finite and infinity stays infinity on write-back"
+                    (let ((back (read-bf16-file bf 4)))
+                      (and (fx= (f64->f32-bits (nth 2 back)) (fxshl 49152 16))
+                           (fx= (f64->f32-bits (nth 3 back)) (fxshl 32640 16))))))
+         ;; Both bf16 ties in one row, because neither one alone separates
+         ;; ties to even from a flat rounding term. The even answer sits
+         ;; below 257 and above 259, so 32768 gets 257 wrong and 32767
+         ;; gets 259 wrong, while only the ties-to-even term gets both.
+         (ties (f32-tensor st (list 1 2) (list 257.0 259.0)))
+         (upd6 (want-ok h "bf16 tie update" (d reg st "HYBRID_TBE_UPDATE" (list (str tb3) (str idx) (str ties) "set"))))
+         (fl4 (want-ok h "bf16 tie flush" (d reg st "HYBRID_TBE_FLUSH" (list (str tb3)))))
+         (q8 (check h "bf16 ties 257 and 259 round to even on write-back"
+                    (equal (read-bf16-file bf 4) (list 1.5 -2.0 256.0 260.0))))
          (gone3 (want-ok h "bf16 destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb3)))))
          (e2 (want-err h "weights and accumulator can't be one file" "ERR_INVALID_ARG"
                        (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" rw rw))))

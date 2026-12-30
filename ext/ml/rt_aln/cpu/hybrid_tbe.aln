@@ -392,13 +392,15 @@
                      (rt/err-val "ERR_IO" "cannot open hybrid backing file for writing")
                      (rt/ok-val rw)))))))))))
 
-  ;; Round an f64 to bf16 bits, nearest with ties to even, keeping NaN a NaN.
+  ;; Round an f32 value, widened to f64, to bf16 bits with ties to even. The
+  ;; C table rounds with rt_f32_to_bf16, which quiets a NaN in place and keeps
+  ;; its sign and surviving payload; replacing every NaN with the positive
+  ;; canonical one changed the bits a flush wrote back.
   (def- bf16-bits ((x f64)) -> i64
-    (if (not (f64= x x))
-      32704
-      (let* ((b (f64->f32-bits x))
-             (lsb (fxand (fxshr b 16) 1)))
-        (fxand (fxshr (fx+ b (fx+ 32767 lsb)) 16) 65535))))
+    (let ((b (f64->f32-bits x)))
+      (if (fx> (fxand b 2147483647) 2139095040)
+        (fxor (fxshr b 16) 64)
+        (fxand (fxshr (fx+ b (fx+ 32767 (fxand (fxshr b 16) 1))) 16) 65535))))
 
   ;; Decode n bf16 words into the f32 backing tensor at element base; bf16 is
   ;; exactly the high half of an f32, so the widening loses nothing.

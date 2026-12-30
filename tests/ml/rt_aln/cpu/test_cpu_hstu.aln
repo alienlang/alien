@@ -722,7 +722,61 @@
            (c259 (make-case zero zero v off rab259 1 1 1 1 1 1 1.0 2 0 0 0))
            (out259 (call ctx "HSTU_FWD" (fwd-args c259))))
       (check (near (read-bf16 ctx out257 0) 256.0 0.000000001) "bf16 tie 257 -> 256")
-      (check (near (read-bf16 ctx out259 0) 260.0 0.000000001) "bf16 tie 259 -> 260"))))
+      (check (near (read-bf16 ctx out259 0) 260.0 0.000000001) "bf16 tie 259 -> 260")
+      ;; Large scores have a SiLU of exactly the score, so two keys can land
+      ;; the f64 sum just past the 257 tie: 257 * 1 + 128 * 2^-24. Binary32
+      ;; cannot tell that sum from 257 itself, and rounding through it first
+      ;; sent the output to 256 (and -256 for the mirrored row).
+      (let* ((zero2 (make-bf16 ctx (list 2 1 1) (list 0.0 0.0)))
+             (off2 (make-idx ctx (rt/DT-I64) (list 2) (list 0 2)))
+             (tiny (f64/ 1.0 16777216.0))
+             (rab2 (make-f32 ctx (list 3) (list 128.0 257.0 0.0)))
+             (vp (make-bf16 ctx (list 2 1 1) (list 1.0 tiny)))
+             (vn (make-bf16 ctx (list 2 1 1) (list -1.0 (f64- 0.0 tiny))))
+             (cp (make-case zero2 zero2 vp off2 rab2 1 2 1 1 2 1 1.0 2 0 0 0))
+             (cn (make-case zero2 zero2 vn off2 rab2 1 2 1 1 2 1 1.0 2 0 0 0))
+             (nan-v (make-bf16 ctx (list 1 1 1) (list (bits->f64 18444492273895866368))))
+             (c-nan (make-case zero zero nan-v off (make-f32 ctx (list 1) (list 1.0))
+                               1 1 1 1 1 1 1.0 2 0 0 0))
+             ;; The other adjustment direction: 259 * 1 - 128 * 2^-24 sits
+             ;; just below the 259 tie, so binary32 rounds it away from zero
+             ;; onto the tie itself. Pulling the bits back one ulp gives 258,
+             ;; while keeping them or always adding an ulp both give 260.
+             (rab-below (make-f32 ctx (list 3) (list 128.0 259.0 0.0)))
+             (v-below (make-bf16 ctx (list 2 1 1) (list 1.0 (f64- 0.0 tiny))))
+             (c-below (make-case zero2 zero2 v-below off2 rab-below 1 2 1 1 2 1 1.0 2 0 0 0))
+             ;; And a sum whose binary32 result is already odd: 3 * 2^-24 is
+             ;; exact in bf16, so this row sums to 257 + 3 * 2^-17, above the
+             ;; tie but below the next binary32 value, whose low bits are
+             ;; 0x8001. That result needs no adjustment; moving it because
+             ;; binary32 rounded up would knock it back onto the tie, and
+             ;; ties to even would then return 256 instead of 258.
+             (v-odd (make-bf16 ctx (list 2 1 1) (list 1.0 (f64* 3.0 tiny))))
+             (c-odd (make-case zero2 zero2 v-odd off2 rab2 1 2 1 1 2 1 1.0 2 0 0 0))
+             ;; A score of 128 has a SiLU of exactly 128, so an infinite or
+             ;; NaN V reaches the store as itself. Infinity sits exactly on
+             ;; the NaN threshold, where a >= test would quiet it, and the
+             ;; positive NaN carries a payload that neither a constant NaN
+             ;; nor a payload-dropping store would keep.
+             (rab128 (make-f32 ctx (list 1) (list 128.0)))
+             (inf-v (make-bf16 ctx (list 1 1 1) (list (f32-bits->f64 (fxshl 32640 16)))))
+             (c-inf (make-case zero zero inf-v off rab128 1 1 1 1 1 1 1.0 2 0 0 0))
+             (payload-v (make-bf16 ctx (list 1 1 1) (list (f32-bits->f64 (fxshl 32706 16)))))
+             (c-payload (make-case zero zero payload-v off rab128 1 1 1 1 1 1 1.0 2 0 0 0)))
+        (check (fx= (ffi-read-u16 (ptr-of ctx (call ctx "HSTU_FWD" (fwd-args cp))) 0) 17281)
+               "bf16 sum just past a tie rounds once, not through binary32")
+        (check (fx= (ffi-read-u16 (ptr-of ctx (call ctx "HSTU_FWD" (fwd-args cn))) 0) 50049)
+               "bf16 negative sum just past a tie rounds once")
+        (check (fx= (ffi-read-u16 (ptr-of ctx (call ctx "HSTU_FWD" (fwd-args c-nan))) 0) 65472)
+               "bf16 NaN keeps its sign (0xffc0), not the positive canonical NaN")
+        (check (fx= (ffi-read-u16 (ptr-of ctx (call ctx "HSTU_FWD" (fwd-args c-below))) 0) 17281)
+               "bf16 sum just below a tie rounds once, not through binary32")
+        (check (fx= (ffi-read-u16 (ptr-of ctx (call ctx "HSTU_FWD" (fwd-args c-odd))) 0) 17281)
+               "bf16 sum with an already-odd binary32 result needs no adjustment")
+        (check (fx= (ffi-read-u16 (ptr-of ctx (call ctx "HSTU_FWD" (fwd-args c-inf))) 0) 32640)
+               "bf16 infinity stays infinity (0x7f80), not a quiet NaN")
+        (check (fx= (ffi-read-u16 (ptr-of ctx (call ctx "HSTU_FWD" (fwd-args c-payload))) 0) 32706)
+               "bf16 positive NaN keeps its payload (0x7fc2)")))))
 
 ;; Positive infinity, for bias masking fixtures.
 (def- pos-inf () -> f64 (bits->f64 9218868437227405312))

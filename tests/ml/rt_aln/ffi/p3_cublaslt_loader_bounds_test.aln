@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/ffi/p3_cublaslt_loader_bounds_test.aln -- Exact argument limits of the cuBLASLt and loader boundaries.
+;;; tests/ml/rt_aln/ffi/p3_cublaslt_loader_bounds_test.aln -- Exact limits of the FFI and core pool boundaries.
 ;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone:
 ;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
 ;;;     --file tests/ml/rt_aln/ffi/p3_cublaslt_loader_bounds_test.aln --link-exe BIN --link-lib dl --link-lib pthread \
@@ -6,11 +6,19 @@
 ;;; Each boundary check exercises adjacent values through the same public wrapper; most extend the fixture suites,
 ;;; while the zero-byte allocation pair repeats existing p1_ffi_dl_test.aln coverage. A null API proves
 ;;; that an accepted value reached dispatch, because it answers ERR_NO_SYMBOL there and ERR_INVALID_ARG before it.
-;;; Where a wrapper looks for its function first, Alien callbacks stand in for the vendor exports. No GPU is needed.
+;;; Where a wrapper looks for its function first, Alien callbacks stand in for the vendor exports. The later
+;;; groups cover the neighbouring boundaries in the same spirit: pool size rounding used to divide by zero for a
+;;; small request under a non-positive minimum and wrap negative near the fixnum ceiling, the C block fill trapped
+;;; on a value whose low byte is well defined but whose whole word doesn't fit a C int, and a nonzero NCCL allocation
+;;; could claim success with a null address. Null isn't always a lie, though, so the NCCL group also pins the two
+;;; successes NCCL really returns: (ok . 0) from ncclCommRegister when no local registration happens, whose release
+;;; is a clean no-op, and (ok . 0) from a zero-byte allocation. No GPU is needed.
 
 (import core.error :as rt)
+(import core.mem_pool :as mp)
 (import ffi.cublaslt :as lt)
 (import ffi.dl_loader :as dl)
+(import ffi.nccl :as nc)
 (import str :as s)
 
 ;; One failed check stops the suite with its label, so the broken limit is the one named.
@@ -197,8 +205,112 @@
     (dl/c-free p)
     n))
 
+
+;; ---- Pool size rounding and the C block fill ----
+
+;; True when a captured call returned exactly want, rather than trapping or returning something else.
+(def- returned? ((r any) (want any)) -> bool
+  (and (eq (at r 0) 'ok) (equal (at r 1) want)))
+
+;; Largest i64 fixnum, 2^60 - 1, where rounding a request up runs out of room.
+(def- fx-max () -> i64 1152921504606846975)
+
+;; Ordinary sizes keep their exact buckets, while a degenerate minimum and the top of the fixnum range
+;; stay inside the function. A request in the last 64 KiB step saturates at the ceiling, which is still
+;; at least the request, and the last representable step itself doesn't move.
+(def- check-pool-round () -> i64 (!io !try)
+  (+ (check "pool rounding keeps its ordinary buckets"
+       (and (= (mp/pool-round-size 0 64) 64) (= (mp/pool-round-size 513 64) 640)
+            (= (mp/pool-round-size 1048576 512) 1048576) (= (mp/pool-round-size 1048577 512) 1114112)))
+     (check "pool rounding treats a non-positive minimum as one byte"
+       (and (returned? (xa-try (lambda () (mp/pool-round-size 1 0))) 1)
+            (returned? (xa-try (lambda () (mp/pool-round-size 3 0))) 3)
+            (returned? (xa-try (lambda () (mp/pool-round-size 0 0))) 1)
+            (returned? (xa-try (lambda () (mp/pool-round-size 1 -5))) 1)))
+     (check "pool rounding keeps the last representable 64 KiB step"
+       (= (mp/pool-round-size (fx- (fx-max) 65535) 512) (fx- (fx-max) 65535)))
+     (check "pool rounding saturates instead of wrapping negative"
+       (and (= (mp/pool-round-size (fx- (fx-max) 65534) 512) (fx-max))
+            (= (mp/pool-round-size (fx-max) 512) (fx-max))
+            (>= (mp/pool-round-size (fx-max) 512) 0)))))
+
+;; The fill value is documented as a low byte, so words past either end of a C int must fill that byte
+;; rather than trapping in the FFI narrowing. Size and pointer guards stay exactly as strict as before.
+(def- check-memset () -> i64 (!io !ffi !try)
+  (let ((p (dl/c-calloc 1 16)))
+    (if (fx= p 0)
+      (error "test block allocation")
+      (let* ((hi (xa-try (lambda () (dl/c-memset! p 2147483713 4))))
+             (a (check "c-memset! fills the low byte above the C int range"
+                  (and (eq (at hi 0) 'ok) (equal (ffi-read-str p 4) "AAAA") (fx= (ffi-read-u8 p 4) 0))))
+             (lo (xa-try (lambda () (dl/c-memset! (fx+ p 4) -2147483649 4))))
+             (n (+ a
+                   (check "c-memset! fills the low byte below the C int range"
+                     (and (eq (at lo 0) 'ok) (fx= (ffi-read-u8 p 4) 255) (fx= (ffi-read-u8 p 7) 255)
+                          (fx= (ffi-read-u8 p 8) 0)))
+                   (check "c-memset! still refuses a bad size or pointer"
+                     (and (raises "negative size" (dl/c-memset! p 0 -1))
+                          (raises "NULL pointer" (dl/c-memset! 0 65 1)))))))
+        (dl/c-free p)
+        n))))
+
+;; ---- NCCL memory doors ----
+
+;; Allocates for a 128-byte request, succeeds without an address for 64 and for zero bytes, and refuses 13.
+;; The wrapper has to tell those two nulls apart, since only the zero-byte one can be real.
+(def- mock-nccl-alloc ((out int) (bytes int)) -> i64 !ffi
+  (cond ((= bytes 128) (ffi-write-ptr out 0 8192) 0) ((or (= bytes 64) (= bytes 0)) 0) (t 4)))
+
+;; Registers a 128-byte buffer, succeeds with a null handle for 64 bytes as a skipped local registration
+;; does, and refuses 13.
+(def- mock-nccl-register ((comm int) (buf int) (bytes int) (out int)) -> i64 !ffi
+  (cond ((= bytes 128) (ffi-write-ptr out 0 12288) 0) ((= bytes 64) 0) (t 4)))
+
+;; Releases only the real registration and refuses everything else, null included. Real NCCL would accept
+;; null itself, so refusing it here is deliberate: a wrapper that forwards the null handle fails the check,
+;; while the clean no-op never reaches this callback at all.
+(def- mock-nccl-deregister ((comm int) (reg int)) -> i64
+  (if (and (= comm 101) (= reg 12288)) 0 4))
+
+;; An API carrying just the memory exports under test, since the other doors aren't part of this contract.
+(def- mock-nccl-api () -> nc/NcclApi !ffi
+  (nc/make-ncclapi 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+    (ffi-callback mock-nccl-alloc ((out c-ptr) (bytes u64)) -> i32)
+    0
+    (ffi-callback mock-nccl-register ((comm c-ptr) (buf c-ptr) (bytes u64) (out c-ptr)) -> i32)
+    (ffi-callback mock-nccl-deregister ((comm c-ptr) (reg c-ptr)) -> i32)))
+
+;; True when r is the distributed error code with want in its message.
+(def- nccl-err? ((r (pair sym any)) (want str)) -> bool
+  (and (not (rt/rt-ok? r)) (equal (rt/rt-err-code r) "ERR_DIST_NCCL") (s/contains (rt/rt-err-msg r) want)))
+
+;; A real address and registration pass through and a vendor refusal keeps its status. Beyond that, the
+;; checks pin exactly which nulls NCCL can mean: ncclCommRegister succeeds with a null handle when
+;; NCCL_LOCAL_REGISTER=0 (and in NCCL 2.32 for P2P memcpy or CPU-backed segments), and releasing that zero
+;; succeeds as a no-op, while a zero-byte allocation may come back null through cudaMalloc(ptr, 0). Only a
+;; nonzero allocation with nothing in the out cell is a broken success, so only that one becomes an error.
+(def- check-nccl () -> i64 (!io !ffi)
+  (let ((api (mock-nccl-api)))
+    (+ (check "NCCL memory doors return and release real handles"
+         (and (equal (nc/nccl-mem-alloc api 128) '(ok . 8192))
+              (equal (nc/nccl-comm-register api 101 4096 128) '(ok . 12288))
+              (equal (nc/nccl-comm-deregister api 101 12288) '(ok))))
+       (check "NCCL memory doors keep a vendor refusal"
+         (and (nccl-err? (nc/nccl-mem-alloc api 13) "ncclMemAlloc: NCCL status 4")
+              (nccl-err? (nc/nccl-comm-register api 101 4096 13) "ncclCommRegister: NCCL status 4")
+              (nccl-err? (nc/nccl-comm-deregister api 101 9999) "ncclCommDeregister: NCCL status 4")))
+       (check "NCCL allocation refuses a null address only for nonzero bytes"
+         (and (equal (nc/nccl-mem-alloc api 0) '(ok . 0))
+              (nccl-err? (nc/nccl-mem-alloc api 64) "ncclMemAlloc: returned a null address")))
+       (check "NCCL null registration succeeds and its release is a clean no-op"
+         (and (equal (nc/nccl-comm-register api 101 4096 64) '(ok . 0))
+              (equal (nc/nccl-comm-deregister api 101 0) '(ok))))
+       (check "NCCL deregister guards still run before the null no-op"
+         (and (equal (rt/rt-err-code (nc/nccl-comm-deregister api 0 0)) "ERR_INVALID_ARG")
+              (equal (rt/rt-err-code (nc/nccl-comm-deregister (nc/nccl-null-api) 101 0)) "ERR_NOT_FOUND"))))))
+
 ;; Runs every group and prints the marker with their number.
 (def main () -> i64 (!ffi !io !try)
-  (let ((n (+ (+ (check-attributes) (check-gemm)) (+ (check-raw) (check-loader)))))
+  (let ((n (+ (check-attributes) (check-gemm) (check-raw) (check-loader) (check-pool-round) (check-memset) (check-nccl))))
     (print (cat "P3_CUBLASLT_LOADER_BOUNDS_OK (" (str n) " checks)"))
     0))

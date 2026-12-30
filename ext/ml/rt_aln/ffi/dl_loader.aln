@@ -212,7 +212,8 @@
     (check-block "c-memmove!" src n)
     (if (fx= n 0) nil (progn (libc-memmove dst src n) nil)))
 
-  ;; Sets n bytes to the low byte of val.
+  ;; Sets n bytes to the low byte of val. The mask comes before the call, because the C int parameter would
+  ;; otherwise trap on a word past either end of its range even though its low byte is well defined.
   (def c-memset! ((dst i64) (val i64) (n i64)) -> nil !ffi
     (check-block "c-memset!" dst n)
-    (if (fx= n 0) nil (progn (libc-memset dst val n) nil))))
+    (if (fx= n 0) nil (progn (libc-memset dst (fxand val 255) n) nil))))

@@ -430,6 +430,55 @@
       (run-f c "INTERACT_POOL_BWD" (list hg hx nb nf nd mode) (list hg hx))
       (run-f c "INTERACT_POOL_FWD" (list hx nb nf nd mode) (list hx)))))
 
+;; Max pooling at its IEEE edges. A plain greater-than scan dropped a NaN
+;; unless it sat in the first row, and it kept -0 over a later +0, so both
+;; directions are checked where the old scan disagreed with itself.
+(def- pool-ieee-tests ((c Ctx)) -> i64 (!ffi !dyn)
+  (let* ((nan (bits->f64 18444492273895866369))
+         (other (bits->f64 9221120237041090562))
+         (inf (bits->f64 9218868437227405312))
+         (a (need! "pool max keeps a later NaN"
+                   (= (f64->bits (car (pool-call c 0 (list) (list 1.0 nan 3.0) 1 3 1 2)))
+                      18444492273895866369)))
+         (b (need! "pool max keeps the first NaN"
+                   (= (f64->bits (car (pool-call c 0 (list) (list 1.0 nan other) 1 3 1 2)))
+                      18444492273895866369)))
+         (d (need! "pool max NaN beats infinity"
+                   (= (f64->bits (car (pool-call c 0 (list) (list inf nan) 1 2 1 2)))
+                      18444492273895866369)))
+         (e (need! "pool max prefers +0 in either order"
+                   (and (= (f64->bits (car (pool-call c 0 (list) (list -0.0 0.0) 1 2 1 2))) 0)
+                        (= (f64->bits (car (pool-call c 0 (list) (list 0.0 -0.0) 1 2 1 2))) 0)
+                        (= (f64->bits (car (pool-call c 0 (list) (list -0.0 -0.0) 1 2 1 2)))
+                           9223372036854775808))))
+         (f (exact! "pool max bwd credits a later NaN"
+                    (pool-call c 1 (list 5.0) (list 1.0 nan 3.0) 1 3 1 2)
+                    (list 0.0 5.0 0.0)))
+         (g (exact! "pool max bwd credits +0 over -0"
+                    (pool-call c 1 (list 5.0) (list -0.0 0.0 0.0) 1 3 1 2)
+                    (list 0.0 5.0 0.0)))
+         ;; The forward can't tell two -0 rows apart, so the backward has
+         ;; to. Only a +0 beats a -0 best, which means this tie keeps the
+         ;; earlier feature and the gradient lands there.
+         (h (exact! "pool max bwd keeps the earlier of two -0 features"
+                    (pool-call c 1 (list 5.0) (list -0.0 -0.0) 1 2 1 2)
+                    (list 5.0 0.0)))
+         ;; Subnormals still order strictly against both zeros, and an
+         ;; infinity only loses to a NaN. Opposite infinities in a sum give
+         ;; a NaN; its sign is the hardware default NaN's, so the check pins
+         ;; the exponent and quiet bit through the bits rather than a sign.
+         (i (need! "pool max keeps subnormal and infinity bits"
+                   (and (= (f64->bits (car (pool-call c 0 (list) (list (bits->f64 9223372036854775809) -0.0) 1 2 1 2)))
+                           9223372036854775808)
+                        (= (f64->bits (car (pool-call c 0 (list) (list -0.0 (bits->f64 1) 0.0) 1 3 1 2))) 1)
+                        (= (f64->bits (car (pool-call c 0 (list) (list (bits->f64 18442240474082181120) inf) 1 2 1 2)))
+                           9218868437227405312))))
+         (k (let ((v (car (pool-call c 0 (list) (list inf (bits->f64 18442240474082181120)) 1 2 1 0))))
+              (need! "pool sum of opposite infinities is a quiet NaN"
+                     (and (not (f64= v v))
+                          (= (u64-and (f64->bits v) 9221120237041090560) 9221120237041090560))))))
+    (sum-ints (list a b d e f g h i k) 0)))
+
 ;; Checks sum, mean, and first-max pooling in both directions.
 (def- pool-tests ((c Ctx)) -> i64 (!ffi !dyn)
   (let* ((x (list 1.0 4.0 3.0 4.0 2.0 -1.0))
@@ -443,7 +492,7 @@
                     (list 1.0 2.0 1.0 2.0 1.0 2.0) 0.0))
          (g (exact! "pool max bwd keeps first tie" (pool-call c 1 (list 2.0 5.0) x 1 3 2 2)
                     (list 0.0 5.0 2.0 0.0 0.0 0.0))))
-    (sum-ints (list a b d e f g) 0)))
+    (sum-ints (list a b d e f g (pool-ieee-tests c)) 0)))
 
 ;; Checks row concat and its packed split backward.
 (def- concat-tests ((c Ctx)) -> i64 (!ffi !dyn)

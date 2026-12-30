@@ -34,7 +34,8 @@
 ;;; in [out,in] row-major order. INTERACT_CROSS_V1 is the original DCN cross,
 ;;; x0 * (w . xl) + bias + xl. A bias handle of 0 means no bias. Cross backward
 ;;; packs dx0, dxl, dW (or dw), and dbias. Pool modes are 0 sum, 1 mean, and
-;;; 2 max, with the first maximum receiving a max gradient. Gather indices may
+;;; 2 max, with the first maximum receiving a max gradient; the first NaN
+;;; wins a max, and +0 beats -0. Gather indices may
 ;;; be i32, u32, or i64 and always get checked before an output allocation.
 ;;;
 ;;; Dims on the wire are authoritative, as they were in the old runtime. Inputs
@@ -742,13 +743,26 @@
       (pool-sum dt x b (fx+ f 1) nf d j
                 (fadd dt acc (ld dt x (fx+ (fx* (fx+ (fx* b nf) f) d) j))))))
 
+  ;; True when a later feature takes the maximum from the current best. A
+  ;; plain (f64> v bv) is false for every NaN and for +0 over -0, which made
+  ;; the answer depend on where the NaN sat and kept -0 as a maximum. The
+  ;; first NaN now wins, as in greedy sampling, +0 beats -0, and every other
+  ;; tie keeps the earlier feature.
+  (def- pool-beats? ((v f64) (bv f64)) -> bool
+    (cond
+      ((f64> v bv) t)
+      ((not (f64= bv bv)) nil)
+      ((not (f64= v v)) t)
+      (t (and (f64= v 0.0) (f64= bv 0.0)
+              (= (f64->bits v) 0) (not (= (f64->bits bv) 0))))))
+
   ;; Finds the first maximum feature, so ties and its gradient stay stable.
   (def- pool-argmax ((dt i64) (x i64) (b i64) (f i64) (nf i64)
                      (d i64) (j i64) (best i64) (bv f64)) -> i64 !ffi
     (if (fx>= f nf)
       best
       (let ((v (ld dt x (fx+ (fx* (fx+ (fx* b nf) f) d) j))))
-        (if (f64> v bv)
+        (if (pool-beats? v bv)
           (pool-argmax dt x b (fx+ f 1) nf d j f v)
           (pool-argmax dt x b (fx+ f 1) nf d j best bv)))))
 
