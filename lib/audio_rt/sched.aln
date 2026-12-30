@@ -873,8 +873,25 @@
               (req-reg k (program-event-stage p) (ir/KEventStage) (ir/EI64) (fx* 4 (fx+ eb gb)) "")
               (req-reg k (program-stats p) (ir/KStats) (ir/EI64) (STAT-COUNT) "")
               (req-reg k (program-sched p) (ir/KState) (ir/EI32) scnt "_sched")
-              (block-buf-violations k (ir/kernel-steps k) (program-block-bufs p) 0 (list (program-sched p)) nil)
-              (extra-block-buf-entries (ir/kernel-steps k) (program-block-bufs p) nil nil))))
+              (let ((sts (ir/kernel-steps k)) (bb (program-block-bufs p)))
+                (block-buf-violations k sts (build-bb-map bb (map)) 0
+                                      (map-put (map) (program-sched p) t) nil))
+              (let ((sts-v (apply vec (ir/kernel-steps k))))
+                (extra-block-buf-entries sts-v (vec-len sts-v) (program-block-bufs p) (map) nil)))))
+
+  ;; Index `block_bufs` entries `(step-idx . region-names)` keeping the first entry for each key (matches `assoc-strs`).
+  (def- build-bb-map ((bb (list (pair i64 (list str)))) (acc (map i64 (list str)))) -> (map i64 (list str))
+    (if (null bb) acc
+      (let ((k (car (car bb))))
+        (build-bb-map (cdr bb) (if (map-has acc k) acc (map-put acc k (cdr (car bb))))))))
+
+  ;; Find the string list for key `k` in an association list.
+  (def- assoc-strs ((xs (list (pair i64 (list str)))) (k i64)) -> (list str)
+    (cond ((null xs) nil) ((fx= (car (car xs)) k) (cdr (car xs))) (t (assoc-strs (cdr xs) k))))
+
+  ;; Prepend elements of `xs` in reverse onto `acc` (O(|xs|) tail-recursive).
+  (def- rev-push-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-push-strs (cdr xs) (cons (car xs) acc))))
 
   ;; Check one required template region.
   (def- req-reg ((k ir/Kernel) (rn str) (kd ir/RKind) (el ir/Elem) (cnt i64) (own str)) -> (list str)
@@ -885,41 +902,38 @@
         (list (cat "template region '" rn "' has wrong kind, element, count, or owner")))
       (list (cat "missing template region '" rn "'"))))
 
-  ;; Check that every `SKBlock` step has distinct matching `_sched` block-buffer regions.
-  (def- block-buf-violations ((k ir/Kernel) (sts (list ir/Step)) (bb (list (pair i64 (list str)))) (si i64)
-                              (used (list str)) (acc (list str))) -> (list str)
-    (if (null sts) acc
+  ;; Check that every `SKBlock` step has distinct matching `_sched` block-buffer regions in O(N).
+  (def- block-buf-violations ((k ir/Kernel) (sts (list ir/Step)) (bb-map (map i64 (list str))) (si i64)
+                              (used (map str bool)) (acc (list str))) -> (list str)
+    (if (null sts) (reverse acc)
       (match (ir/step-kind (car sts))
         ((ir/SKBlock b)
-         (let ((ns (assoc-strs bb si)))
+         (let ((ns (or (map-get bb-map si) nil)))
            (if (fx= (len ns) (ir/step-ins (car sts)))
-             (let ((pr (check-blk-reg-list k ns b used nil)))
-               (block-buf-violations k (cdr sts) bb (fx+ si 1) (cdr pr) (append acc (car pr))))
-             (block-buf-violations k (cdr sts) bb (fx+ si 1) used
-               (append acc (list (cat "block step " (str si) ": block buffer list length mismatch")))))))
-        (_ (block-buf-violations k (cdr sts) bb (fx+ si 1) used acc)))))
+             (let ((pr (check-blk-reg-list k ns b used acc)))
+               (block-buf-violations k (cdr sts) bb-map (fx+ si 1) (cdr pr) (car pr)))
+             (block-buf-violations k (cdr sts) bb-map (fx+ si 1) used
+               (cons (cat "block step " (str si) ": block buffer list length mismatch") acc)))))
+        (_ (block-buf-violations k (cdr sts) bb-map (fx+ si 1) used acc)))))
 
-  ;; Reject duplicate or non-block entries in `block-bufs`.
-  (def- extra-block-buf-entries ((sts (list ir/Step)) (bb (list (pair i64 (list str)))) (seen (list i64)) (acc (list str))) -> (list str)
+  ;; Reject duplicate or non-block entries in `block-bufs` in O(|bb|).
+  (def- extra-block-buf-entries ((sts-v (vec ir/Step)) (nst i64) (bb (list (pair i64 (list str))))
+                                 (seen (map i64 bool)) (acc (list str))) -> (list str)
     (if (null bb) (reverse acc)
       (let* ((si (car (car bb)))
-             (ok (and (fx>= si 0) (fx< si (len sts)) (null (member si seen))
-                      (match (ir/step-kind (nth si sts)) ((ir/SKBlock _) t) (_ nil)))))
-        (extra-block-buf-entries sts (cdr bb) (cons si seen)
+             (ok (and (fx>= si 0) (fx< si nst) (not (map-has seen si))
+                      (match (ir/step-kind (vec-ref sts-v si)) ((ir/SKBlock _) t) (_ nil)))))
+        (extra-block-buf-entries sts-v nst (cdr bb) (map-put seen si t)
           (if ok acc (cons (cat "block_bufs entry for step " (str si) " is duplicate or not an SKBlock") acc))))))
 
-  ;; Find the string list for key `k` in an association list.
-  (def- assoc-strs ((xs (list (pair i64 (list str)))) (k i64)) -> (list str)
-    (cond ((null xs) nil) ((fx= (car (car xs)) k) (cdr (car xs))) (t (assoc-strs (cdr xs) k))))
-
-  ;; Check a list of block buffer region names for validity and uniqueness against `used`.
-  (def- check-blk-reg-list ((k ir/Kernel) (ns (list str)) (b i64) (used (list str)) (acc (list str)))
-      -> (pair (list str) (list str))
+  ;; Check a list of block buffer region names for validity and uniqueness against `used` in O(|ns|), pushing errors reversed onto `acc`.
+  (def- check-blk-reg-list ((k ir/Kernel) (ns (list str)) (b i64) (used (map str bool)) (acc (list str)))
+      -> (pair (list str) (map str bool))
     (if (null ns) (cons acc used)
       (let* ((rn (car ns))
-             (e1 (req-reg k rn (ir/KState) (ir/EF32) b "_sched"))
-             (e2 (if (null (member rn used)) nil (list (cat "block buffer '" rn "' is aliased")))))
-        (check-blk-reg-list k (cdr ns) b (cons rn used) (append acc (append e1 e2))))))
+             (a1 (rev-push-strs (req-reg k rn (ir/KState) (ir/EF32) b "_sched") acc))
+             (a2 (if (not (map-has used rn)) a1 (cons (cat "block buffer '" rn "' is aliased") a1))))
+        (check-blk-reg-list k (cdr ns) b (map-put used rn t) a2))))
 
   ;; Check delay-line read-before-write vs write-before-read order per step (section 5.4).
   (def- delay-order-violations ((sts (list ir/Step)) (si i64) (acc (list str))) -> (list str)

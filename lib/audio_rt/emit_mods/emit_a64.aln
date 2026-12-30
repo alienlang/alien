@@ -152,10 +152,14 @@
                  (rf (ex/emit-step-body b ctx lp henv flushes)))
             (emit-seg-flush (car rf) p (cdr plans) eval-base loc-base out-base out-map px (cdr rf)))))))
 
-  ;; Concatenate all `SKFrame` step bodies from `plans` for segment-wide constant-pinning analysis.
+  ;; Prepend statements in `xs` in reverse onto `acc` (O(|xs|) tail-recursive).
+  (def- rev-push-stmts ((xs (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null xs) acc (rev-push-stmts (cdr xs) (cons (car xs) acc))))
+
+  ;; Concatenate all `SKFrame` step bodies from `plans` for segment-wide constant-pinning analysis in O(total stmts).
   (def- all-plan-bodies ((plans (list (pair i64 (pair (list ir/Stmt) (pair (map str ex/LocSlot) (pair (list ir/Stmt) (pair (map str bool) (map str bool))))))))
                          (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (null plans) acc (all-plan-bodies (cdr plans) (append acc (car (cdr (car plans)))))))
+    (if (null plans) (reverse acc) (all-plan-bodies (cdr plans) (rev-push-stmts (car (cdr (car plans))) acc))))
 
   ;; True when wire `w` appears anywhere in step input wire list `ws`.
   (def- wire-in-list-p ((w sc/Wire) (ws (list sc/Wire))) -> bool
