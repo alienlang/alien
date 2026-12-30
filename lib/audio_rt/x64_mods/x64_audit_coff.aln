@@ -201,8 +201,7 @@
                         (fmap (map str (list dec/DecInsn))) (all (list dec/DecInsn)) (errs (list str)))
       -> (pair (map str (list dec/DecInsn)) (pair (list dec/DecInsn) (list str)))
     (if (null sfxs) (cons fmap (cons (reverse all) errs))
-      (let* ((nm (cat pfx (car sfxs)))
-             (sp (map-get smap nm)))
+      (let* ((nm (cat pfx (car sfxs))) (sp (map-get smap nm)))
         (if (null sp)
           (decode-all-fns text pfx (cdr sfxs) smap fmap all errs)
           (match (dec/decode-span text (car sp) (cdr sp) (dec/MODE-DIRECT))
@@ -254,9 +253,8 @@
                              (str pc-delta) " at " (str va)))
                        ((and (equal snm "Lx64_mxcsr_1f80") (not (fx= (dec/decinsn-op ins) (dec/OP-VLDMXCSR))))
                         "x64_audit_coff: Lx64_mxcsr_1f80 must bind only vldmxcsr")
-                       ((and (or (ac/starts-with-p snm "Lconst_") (equal snm "Lparam_meta") (ac/starts-with-p snm "Lbank_l2p_"))
-                             (not (fx= (dec/decinsn-op ins) (dec/OP-LEA))))
-                        (cat "x64_audit_coff: table symbol " snm " must bind only lea"))
+                       ((and (ac/table-sym-p snm) (not (insn? ins (dec/OP-LEA) width 8)))
+                        (cat "x64_audit_coff: table symbol " snm " must bind only lea of 64 bits"))
                        (t "")))))))
         (audit-coff-text-rels (cdr rels) rip-map ro-map (map-put seen va t) (ac/add-err errs e)))))
 
@@ -362,8 +360,9 @@
     (or (fx>= k 10)
         (let ((i (at iv (fx+ base k))))
           (and (insn? i (dec/OP-VMOV) subop (if store 127 111) mem-base 4 mem-idx -1
-                 mem-disp (fx+ 64 (fx* k 16)) width 16 dst (fx+ 6 k))
-               (dec/decinsn-has-mem i) (if store (dec/decinsn-mem-write i) (not (dec/decinsn-mem-write i)))
+                 mem-disp (fx+ 64 (fx* k 16)) width 16 cc 1) (dec/decinsn-has-mem i)
+               (if store (and (dec/decinsn-mem-write i) (fx= (dec/decinsn-src2 i) (fx+ 6 k)))
+                 (and (not (dec/decinsn-mem-write i)) (fx= (dec/decinsn-dst i) (fx+ 6 k))))
                (check-xmm-slots iv base store (fx+ k 1))))))
 
   ;; Check the 7 consecutive callee-saved GPR spills (`store` true) or reloads at `iv[base..base+6]`.
@@ -393,7 +392,7 @@
   (def- ok-nonfp-tail-p ((iv (vec dec/DecInsn)) (ri i64) (fbytes i64)) -> bool
     (and (fx>= ri 9) (check-gpr-slots iv (fx- ri 9) nil 0)
          (let ((iad (at iv (fx- ri 2))) (ipop (at iv (fx- ri 1))))
-           (and (insn? iad (dec/OP-ALU) reg subop 0 width 8 dst 4 imm fbytes) (insn? ipop (dec/OP-POP) dst 5)))))
+           (and (ac/alu-ri-p iad 0 8 4 fbytes) (insn? ipop (dec/OP-POP) dst 5)))))
 
   ;; Audit Win64 FP entry MXCSR setup (`iv[19..24]`), zero mid-body `vldmxcsr`, and full 21-insn FP epilogue (`10x vmovdqa xmm6..15 -> vzeroupper -> vldmxcsr [rsp+56] -> 7 GPRs -> add rsp -> pop rbp -> ret`).
   (def- audit-win64-fp-mxcsr-exits ((nm str) (insns (list dec/DecInsn)) (iv (vec dec/DecInsn))
@@ -401,10 +400,9 @@
     (let* ((i19 (at iv 19)) (i20 (at iv 20)) (i21 (at iv 21))
            (i22 (at iv 22)) (i23 (at iv 23)) (i24 (at iv 24))
            (ok-mx (and (insn? i19 (dec/OP-VSTMXCSR) mem-base 4 mem-disp (rt/WIN64-MXCSR-OFF))
-                       (insn? i20 (dec/OP-MOV) dst 0 mem-base 4 mem-disp (rt/WIN64-MXCSR-OFF))
+                       (insn? i20 (dec/OP-MOV) dst 0 width 4 mem-base 4 mem-disp (rt/WIN64-MXCSR-OFF))
                        (not (dec/decinsn-mem-write i20))
-                       (insn? i21 (dec/OP-ALU) subop 4 dst 0 imm 65472)
-                       (insn? i22 (dec/OP-CMP) dst 0 imm 8064)
+                       (ac/alu-ri-p i21 4 4 0 65472) (ac/op-ri-p i22 (dec/OP-CMP) 4 0 8064)
                        (insn? i23 (dec/OP-JCC) cc (enc/CC-E) target (insn-end i24))
                        (insn? i24 (dec/OP-VLDMXCSR) mem-base -2)
                        (equal (map-get rel-syms (dec/decinsn-disp-off i24)) "Lx64_mxcsr_1f80")))
@@ -497,7 +495,7 @@
     (cond
       ((fx< (len iv) 28) (list (cat "x64_audit_coff: " nm " too short for Win64 arg binding")))
       ((and (ac/binds-arg-p iv 25 3 1 8) (ac/binds-arg-p iv 26 12 2 4)
-            (let ((a2 (at iv 27))) (insn? a2 (dec/OP-VMOV) reg dst 0 src2 2))) nil)
+            (let ((a2 (at iv 27))) (insn? a2 (dec/OP-VMOV) reg subop 40 cc 0 width 16 dst 0 src2 2))) nil)
       (t (list (cat "x64_audit_coff: Win64 _param_set must read arg2 from xmm2 (not xmm0) in " nm)))))
 
   ;; Verify Win64 `_position(rcx, rdx)`: ONLY a single 4-byte store to `[rdx + 0]`, `rdx` never overwritten, zero other non-stack stores.
@@ -527,10 +525,7 @@
 
   ;; Verify `_ring_push_n` binds `rbx=rcx, r12=rdx, r13d=r8d` and publishes `prod @ 128` once after copy.
   (def- audit-win64-ring-push ((insns (list dec/DecInsn)) (iv (vec dec/DecInsn))) -> (list str)
-    (append (if (and (fx>= (len iv) 12)
-                     (let ((a0 (at iv 9)) (a1 (at iv 10)) (a2 (at iv 11)))
-                       (and (insn? a0 (dec/OP-MOV) dst 3 src1 1) (insn? a1 (dec/OP-MOV) dst 12 src1 2)
-                            (insn? a2 (dec/OP-MOV) dst 13 src1 8))))
+    (append (if (and (fx>= (len iv) 12) (ac/binds-arg-p iv 9 3 1 8) (ac/binds-arg-p iv 10 12 2 8) (ac/binds-arg-p iv 11 13 8 4))
               nil (list "x64_audit_coff: bad Win64 arg binding in _ring_push_n"))
             (ac/audit-ring-push-order "x64_audit_coff: " "_ring_push_n duplicate prod @ 128 store"
                                       "_ring_push_n publishes prod @ 128 before copy" insns -1 -1 0)))
@@ -573,13 +568,13 @@
            (out-lim (first-base-io-idx insns 13 0))
            (io-lim (if (fx< in-lim out-lim) in-lim out-lim))
            (has-mf (has-guarded-jcc-before-p insns 0 io-lim
-                     (lambda ((i dec/DecInsn)) -> bool (insn? i (dec/OP-CMP) dst 14 imm maxf))))
+                     (lambda ((i dec/DecInsn)) -> bool (ac/op-ri-p i (dec/OP-CMP) 4 14 maxf))))
            (has-in (or (fx<= ci 0)
                        (has-guarded-jcc-before-p insns 0 in-lim
-                         (lambda ((i dec/DecInsn)) -> bool (insn? i (dec/OP-TEST) dst 12 src1 12)))))
+                         (lambda ((i dec/DecInsn)) -> bool (ac/op-rr-p i (dec/OP-TEST) 8 12 12)))))
            (has-out (or (fx<= co 0)
                         (has-guarded-jcc-before-p insns 0 out-lim
-                          (lambda ((i dec/DecInsn)) -> bool (insn? i (dec/OP-TEST) dst 13 src1 13)))))
+                          (lambda ((i dec/DecInsn)) -> bool (ac/op-rr-p i (dec/OP-TEST) 8 13 13)))))
            (e1 (if has-mf nil (list (cat "x64_audit_coff: missing frames <= max_frames guard before I/O in " nm))))
            (e2 (if has-in e1 (cons (cat "x64_audit_coff: missing host in NULL guard before I/O in " nm) e1))))
       (if has-out e2 (cons (cat "x64_audit_coff: missing host out NULL guard before I/O in " nm) e2))))
@@ -596,18 +591,19 @@
   (def- nonproc-sp-sub-p ((h (map i64 i64)) (c (map i64 i64)) (r i64)) -> bool
     (if (fx>= r 16) t
       (let ((oh (or (map-get h r) -1)))
-        (and (or (fx< oh 264) (fx= oh (or (map-get c r) -1)))
-             (nonproc-sp-sub-p h c (fx+ r 1))))))
+        (and (or (fx< oh 264) (fx= oh (or (map-get c r) -1))) (nonproc-sp-sub-p h c (fx+ r 1))))))
 
-  ;; Step non-`_process` slab-pointer offset map across one instruction (rejecting unbounded `add dst, reg`).
+  ;; Step non-`_process` slab-pointer offset map across one instruction (rejecting unbounded `add dst, reg`). Only 64-bit
+  ;; `lea` and `add` keep a pointer: the 32-bit forms clear its upper half.
   (def- nonproc-sp-step ((i dec/DecInsn) (prev-imul24 bool) (sfx str) (slab-sz i64)
                          (sp (map i64 i64))) -> (map i64 i64)
     (let* ((op (dec/decinsn-op i)) (dst (dec/decinsn-dst i))
            (mb (dec/decinsn-mem-base i)) (idx-r (dec/decinsn-mem-idx i))
            (d (dec/decinsn-mem-disp i)) (src1 (dec/decinsn-src1 i))
            (is-lea-rbx (and (dec/decinsn-has-mem i) (fx= op (dec/OP-LEA)) (fx= mb 3)))
-           (lea-ok (and is-lea-rbx (fx= idx-r -1) (fx>= d 264) (fx< d slab-sz)))
-           (is-add (and (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop i) 0) (not (dec/decinsn-has-mem i))))
+           (w8 (fx= (dec/decinsn-width i) 8))
+           (lea-ok (and is-lea-rbx w8 (fx= idx-r -1) (fx>= d 264) (fx< d slab-sz)))
+           (is-add (and w8 (fx= op (dec/OP-ALU)) (fx= (dec/decinsn-subop i) 0) (not (dec/decinsn-has-mem i))))
            (dst-off (or (map-get sp dst) -1))
            (add-imm-ok (and is-add (fx< src1 0) (fx>= dst-off 264)
                             (fx>= (fx+ dst-off (dec/decinsn-imm i)) 264)
@@ -632,9 +628,7 @@
     (if (null insns) errs
       (let* ((i (car insns)) (o (dec/decinsn-off i)) (op (dec/decinsn-op i))
              (js (map-get jt o))
-             (sp0 (cond ((null js) (if live sp (map)))
-                        (live (nonproc-sp-meet sp js 0 (map)))
-                        (t js)))
+             (sp0 (cond ((null js) (if live sp (map))) (live (nonproc-sp-meet sp js 0 (map))) (t js)))
              (hd1 (if (map-has tg o) (map-put hd o sp0) hd))
              (wr (and (dec/decinsn-has-mem i) (dec/decinsn-mem-write i)))
              (mb (dec/decinsn-mem-base i)) (idx-r (dec/decinsn-mem-idx i))
@@ -645,6 +639,7 @@
              (mb-off (or (map-get sp0 mb) -1))
              (e
                (cond
+                 ((and is-lea-rbx (not (fx= w 8))) "forbidden 32-bit lea [rbx]")
                  (is-lea-rbx
                   (if (or (fx>= idx-r 0) (fx< d 264) (fx>= d slab-sz)) "forbidden header/oob lea [rbx]" ""))
                  ((or (not wr) (fx= mb 4)) "")
@@ -667,7 +662,7 @@
              (e-be (if (and (fx>= tgt 0) (fx<= tgt o)
                             (let ((h (map-get hd1 tgt))) (or (null h) (not (nonproc-sp-sub-p h sp1 0)))))
                      "loop back-edge clobbers slab-pointer provenance" ""))
-             (next-im (insn? i (dec/OP-IMUL) dst 7 src1 7 imm 24))
+             (next-im (insn? i (dec/OP-IMUL) reg width 8 dst 7 src1 7 imm 24))
              (next-live (not (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-RET))))))
         (audit-nonproc-slab-writes nm sfx (cdr insns) slab-sz sp1 next-im next-live jt1 hd1 tg
                                    (add-insn-err (add-insn-err errs e nm o) e-be nm o)))))
@@ -697,31 +692,6 @@
                     (t in-st))))
         (build-eflags-ok iv tcnt (fx+ i 1) n nxt (u8-vec-set out i in-st)))))
 
-  ;; Verify 32-bit signed `OP-IDIV` at `idx` is dominated by forward zero & `INT32_MIN/-1` guards + `cdq`.
-  (def- audit-idiv-guard ((nm str) (iv (vec dec/DecInsn)) (tcnt (map i64 i64)) (idx i64) (r-div i64)) -> str
-    (if (fx< idx 7)
-      (cat "x64_audit_coff: unguarded idiv in " nm)
-      (let* ((i-div (at iv idx))
-             (div-end (insn-end i-div))
-             (i-cdq (at iv (fx- idx 1))) (i-jmin (at iv (fx- idx 2)))
-             (i-cmin (at iv (fx- idx 3))) (i-jne (at iv (fx- idx 4)))
-             (i-cm1 (at iv (fx- idx 5))) (i-jz (at iv (fx- idx 6))) (i-tst (at iv (fx- idx 7)))
-             (ok (and (no-target-p iv tcnt (fx- idx 6) (fx- idx 2)) (no-target-p iv tcnt idx idx)
-                      (fx= (or (map-get tcnt (dec/decinsn-off i-cdq)) 0) 1)
-                      (insn? i-div (dec/OP-IDIV) reg width 4) (fx>= r-div 0) (not (fx= r-div 0)) (not (fx= r-div 2))
-                      (fx= (dec/decinsn-op i-cdq) (dec/OP-CDQ))
-                      (insn? i-tst (dec/OP-TEST) reg width 4 dst r-div src1 r-div)
-                      (insn? i-jz (dec/OP-JCC) cc (enc/CC-E)) (fx>= (dec/decinsn-target i-jz) div-end)
-                      (insn? i-cm1 (dec/OP-CMP) reg dst r-div imm -1)
-                      (insn? i-jne (dec/OP-JCC) cc (enc/CC-NE) target (dec/decinsn-off i-cdq))
-                      (insn? i-cmin (dec/OP-CMP) reg dst 0 imm -2147483648)
-                      (insn? i-jmin (dec/OP-JCC) cc (enc/CC-E)) (fx>= (dec/decinsn-target i-jmin) div-end))))
-        (if ok "" (cat "x64_audit_coff: idiv missing dominating forward zero/INT32_MIN guards in " nm)))))
-
-  ;; True when no branch targets any instruction of `iv[k..n]`.
-  (def- no-target-p ((iv (vec dec/DecInsn)) (tcnt (map i64 i64)) (k i64) (n i64)) -> bool
-    (or (fx> k n) (and (null (map-get tcnt (dec/decinsn-off (at iv k)))) (no-target-p iv tcnt (fx+ k 1) n))))
-
   ;; Audit CFG targets (forbidding jumps into prologue/MXCSR setup), IR back-edge count bound, EFLAGS provenance on `vucomis*`, and `#DE` guards.
   (def- audit-cfg ((nm str) (iv (vec dec/DecInsn)) (tcnt (map i64 i64))
                    (ps i32-vec) (pc i32-vec) (ef u8-vec)
@@ -745,7 +715,7 @@
                    (is-be
                     (if (or (fx>= be-cnt be-cap) (ac/loop-has-progress-p iv ps pc tidx idx (dec/decinsn-off ins))) ""
                       (cat "x64_audit_coff: non-advancing loop back-edge in " nm)))
-                   ((fx= op (dec/OP-IDIV)) (audit-idiv-guard nm iv tcnt idx (dec/decinsn-src1 ins)))
+                   ((fx= op (dec/OP-IDIV)) (ac/audit-idiv-guard "x64_audit_coff: " nm iv tcnt idx (dec/decinsn-src1 ins)))
                    ((fx= op (dec/OP-DIV)) (ac/audit-div-guard "x64_audit_coff: " nm iv tcnt idx (dec/decinsn-src1 ins)))
                    (t "")))
              (e2 (cond
@@ -785,7 +755,8 @@
                      (audit-one-unwind nm (car sp) (cdr sp) iv fb is-fp xdata precs prmap)))
              (e-st (if ok-pro (audit-win64-stack nm insns 0 fb is-fp iv nil nil nil) nil))
              (e-ex (cond ((not ok-pro) nil)
-                         (is-fp (audit-win64-fp-mxcsr-exits nm insns iv rel-syms fb ret-idxs))
+                         (is-fp (append (ac/audit-ymm-pins "x64_audit_coff: " nm insns rel-syms nil nil)
+                                        (audit-win64-fp-mxcsr-exits nm insns iv rel-syms fb ret-idxs)))
                          (t (audit-win64-nonfp-exits nm insns iv 0 ni fb ret-idxs nil))))
              (max-be (if is-proc (ac/proc-max-back-edges p is-ilv) -1))
              (pro-end (if is-fp 25 9))

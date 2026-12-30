@@ -5,8 +5,7 @@
 ;;; terminator checks (M3), `.bss` section binding (`st_shndx == bss`), exact relocation types, and 1-to-1
 ;;; per-entry `<p><sfx>` -> `<p>_{x64,c11}<sfx>` target binding (M4).
 (module audio_rt.x64_audit_c11
-  (export C11-MODE-KERNEL C11-MODE-DISP C11-MODE-WRAP C11-MODE-COMBINED
-    audit-x64-c11-elf)
+  (export C11-MODE-KERNEL C11-MODE-DISP C11-MODE-WRAP C11-MODE-COMBINED audit-x64-c11-elf)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -268,24 +267,18 @@
             (cfg-reach-avoid iv n nxt (map-put vis cur t) avoid))))))
 
   ;; BFS CFG reachability inside `iv` from worklist `wl`, returning visited instruction-index map.
-  (def- cfg-reach ((iv (vec dec/DecInsn)) (n i64)
-                   (wl (list i64)) (vis (map i64 bool))) -> (map i64 bool)
+  (def- cfg-reach ((iv (vec dec/DecInsn)) (n i64) (wl (list i64)) (vis (map i64 bool))) -> (map i64 bool)
     (cfg-reach-avoid iv n wl vis -1))
 
   ;; True when `ins` zeroes all of GPR `reg` via 32/64-bit `xor reg, reg` or `mov reg, 0` (8/16-bit forms keep upper bits).
   (def- is-zero-reg-p ((ins dec/DecInsn) (reg i64)) -> bool
-    (and (fx>= (dec/decinsn-width ins) 4)
-    (or (and (op-p ins (dec/OP-ALU)) (fx= (dec/decinsn-subop ins) 6)
-             (not (dec/decinsn-has-mem ins)) (fx= (dec/decinsn-dst ins) reg) (fx= (dec/decinsn-src1 ins) reg))
-        (and (op-p ins (dec/OP-MOV)) (not (dec/decinsn-has-mem ins))
-                  (fx= (dec/decinsn-dst ins) reg) (fx= (dec/decinsn-imm ins) 0)))))
+    (let ((w (dec/decinsn-width ins))) (and (fx>= w 4)
+           (or (and (ac/op-rr-p ins (dec/OP-ALU) w reg reg) (fx= (dec/decinsn-subop ins) 6))
+               (ac/op-ri-p ins (dec/OP-MOV) w reg 0)))))
 
   ;; Find index of instruction `>= start` matching predicate `pred`, or `-1` in O(N).
   (def- find-idx-from ((iv (vec dec/DecInsn)) (i i64) (n i64) (pred (fn (dec/DecInsn) bool))) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((funcall pred (at iv i)) i)
-      (t (find-idx-from iv (fx+ i 1) n pred))))
+    (cond ((fx>= i n) -1) ((funcall pred (at iv i)) i) (t (find-idx-from iv (fx+ i 1) n pred))))
 
   ;; Collect all `(store-idx . imm-val)` for every `adsp_x64_isa_state` store in probe, rejecting any store whose source register is NOT initialized immediately beforehand by `mov r_src, 1|2` with no intervening branch target!
   (def- scan-probe-stores ((iv (vec dec/DecInsn)) (rel-map (map i64 od/DecReloc)) (bss-idx i64)
@@ -298,10 +291,7 @@
           (let* ((r-src (dec/decinsn-src1 ins)) (o (dec/decinsn-off ins))
                  (prev (if (fx> i 0) (at iv (fx- i 1)) ins)) (ok-prev (and (fx> i 0)
                                (fx= r-src 0) (null (map-get targets o))
-                               (op-p prev (dec/OP-MOV)) (not (dec/decinsn-has-mem prev))
-                               (fx= (dec/decinsn-dst prev) 0)
-                               (fx= (dec/decinsn-width prev) 4)
-                               (or (fx= (dec/decinsn-imm prev) 1) (fx= (dec/decinsn-imm prev) 2)))))
+                               (or (ac/op-ri-p prev (dec/OP-MOV) 4 0 1) (ac/op-ri-p prev (dec/OP-MOV) 4 0 2)))))
             (if ok-prev (scan-probe-stores iv rel-map bss-idx targets (fx+ i 1) n
                                  (cons (cons i (dec/decinsn-imm prev)) sts) errs)
               (scan-probe-stores iv rel-map bss-idx targets (fx+ i 1) n sts
@@ -312,8 +302,7 @@
   (def- check-fail-reach ((sts (list (pair i64 i64))) (reach (map i64 bool)) (has-s1 bool)) -> str
     (if (null sts)
       (if has-s1 "" "x64_audit_c11: failing probe branch does not reach store-1 fallback")
-      (let* ((si (car (car sts))) (sv (cdr (car sts)))
-             (hit (not (null (map-get reach si))))) (cond
+      (let* ((si (car (car sts))) (sv (cdr (car sts))) (hit (not (null (map-get reach si))))) (cond
           ((and hit (fx= sv 2)) "x64_audit_c11: failing probe branch can reach store-2 into adsp_x64_isa_state!")
           ((and hit (fx= sv 1)) (check-fail-reach (cdr sts) reach t))
           (t (check-fail-reach (cdr sts) reach has-s1))))))
@@ -323,50 +312,37 @@
     (let* ((iv (ac/insns-to-vec insns)) (n (len iv))
            (targets (collect-branch-targets insns (map)))
            ;; 1. Leaf 0: `xor eax, eax; [xor ecx, ecx;] cpuid` -> `cmp eax, 7` -> `jb fail`
-           (c0 (find-idx-from iv 0 n (lambda ((x dec/DecInsn)) -> bool (op-p x (dec/OP-CPUID)))))
+           (cpuid? (lambda ((x dec/DecInsn)) -> bool (op-p x (dec/OP-CPUID))))
+           (c0 (find-idx-from iv 0 n cpuid?))
            (ok1 (and (fx>= c0 1) (fx< (fx+ c0 2) n)
                      (or (is-zero-reg-p (at iv (fx- c0 1)) 0)
                          (and (fx>= c0 2) (is-zero-reg-p (at iv (fx- c0 2)) 0)
                               (is-zero-reg-p (at iv (fx- c0 1)) 1)))
-                     (op-p (at iv (fx+ c0 1)) (dec/OP-CMP))
-                     (fx= (dec/decinsn-dst (at iv (fx+ c0 1))) 0)
-                     (fx= (dec/decinsn-imm (at iv (fx+ c0 1))) 7)
-                     (op-p (at iv (fx+ c0 2)) (dec/OP-JCC))
-                     (fx= (dec/decinsn-cc (at iv (fx+ c0 2))) (enc/CC-B))))
+                     (ac/op-ri-p (at iv (fx+ c0 1)) (dec/OP-CMP) 4 0 7)
+                     (ac/jcc-p (at iv (fx+ c0 2)) (enc/CC-B))))
            ;; 2. Leaf 1: `mov eax, 1; xor ecx, ecx; cpuid` -> `and ecx, 0x18001000` -> `cmp ecx, 0x18001000` -> `jne fail`
-           (c1 (if ok1 (find-idx-from iv (fx+ c0 3) n
-                                      (lambda ((x dec/DecInsn)) -> bool (op-p x (dec/OP-CPUID)))) -1))
+           (c1 (if ok1 (find-idx-from iv (fx+ c0 3) n cpuid?) -1))
            (ok2 (and (fx>= c1 2) (fx< (fx+ c1 3) n)
-                     (op-p (at iv (fx- c1 2)) (dec/OP-MOV))
-                     (fx= (dec/decinsn-dst (at iv (fx- c1 2))) 0) (fx= (dec/decinsn-imm (at iv (fx- c1 2))) 1)
+                     (ac/op-ri-p (at iv (fx- c1 2)) (dec/OP-MOV) 4 0 1)
                      (is-zero-reg-p (at iv (fx- c1 1)) 1)
-                     (op-p (at iv (fx+ c1 1)) (dec/OP-ALU)) (fx= (dec/decinsn-subop (at iv (fx+ c1 1))) 4)
-                     (fx= (dec/decinsn-dst (at iv (fx+ c1 1))) 1) (fx= (dec/decinsn-imm (at iv (fx+ c1 1))) 402657280)
-                     (op-p (at iv (fx+ c1 2)) (dec/OP-CMP))
-                     (fx= (dec/decinsn-dst (at iv (fx+ c1 2))) 1) (fx= (dec/decinsn-imm (at iv (fx+ c1 2))) 402657280)
-                     (op-p (at iv (fx+ c1 3)) (dec/OP-JCC))
-                     (fx= (dec/decinsn-cc (at iv (fx+ c1 3))) (enc/CC-NE))))
+                     (ac/alu-ri-p (at iv (fx+ c1 1)) 4 4 1 402657280)
+                     (ac/op-ri-p (at iv (fx+ c1 2)) (dec/OP-CMP) 4 1 402657280)
+                     (ac/jcc-p (at iv (fx+ c1 3)) (enc/CC-NE))))
            ;; 3. `xor ecx, ecx; xgetbv(0)` -> `and eax, 6` -> `cmp eax, 6` -> `jne fail`
            (xg (if ok2 (find-idx-from iv (fx+ c1 4) n
                                       (lambda ((x dec/DecInsn)) -> bool (op-p x (dec/OP-XGETBV)))) -1))
            (ok3 (and (fx>= xg 1) (fx< (fx+ xg 3) n) (is-zero-reg-p (at iv (fx- xg 1)) 1)
-                     (op-p (at iv (fx+ xg 1)) (dec/OP-ALU)) (fx= (dec/decinsn-subop (at iv (fx+ xg 1))) 4)
-                     (fx= (dec/decinsn-dst (at iv (fx+ xg 1))) 0) (fx= (dec/decinsn-imm (at iv (fx+ xg 1))) 6)
-                     (op-p (at iv (fx+ xg 2)) (dec/OP-CMP))
-                     (fx= (dec/decinsn-dst (at iv (fx+ xg 2))) 0) (fx= (dec/decinsn-imm (at iv (fx+ xg 2))) 6)
-                     (op-p (at iv (fx+ xg 3)) (dec/OP-JCC))
-                     (fx= (dec/decinsn-cc (at iv (fx+ xg 3))) (enc/CC-NE))))
-           ;; 4. Leaf 7: `mov eax, 7; xor ecx, ecx; cpuid` -> `test ebx, 0x20` -> `je fail`
-           (c7 (if ok3 (find-idx-from iv (fx+ xg 4) n
-                                      (lambda ((x dec/DecInsn)) -> bool (op-p x (dec/OP-CPUID)))) -1))
+                     (ac/alu-ri-p (at iv (fx+ xg 1)) 4 4 0 6)
+                     (ac/op-ri-p (at iv (fx+ xg 2)) (dec/OP-CMP) 4 0 6)
+                     (ac/jcc-p (at iv (fx+ xg 3)) (enc/CC-NE))))
+           ;; 4. Leaf 7: `mov eax, 7; xor ecx, ecx; cpuid` -> `test ebx, 0x20` -> `je fail`. EBX[5] is the AVX2 bit;
+           ;; `test bh, 0x20` would test EBX[13].
+           (c7 (if ok3 (find-idx-from iv (fx+ xg 4) n cpuid?) -1))
            (ok4 (and (fx>= c7 2) (fx< (fx+ c7 2) n)
-                     (op-p (at iv (fx- c7 2)) (dec/OP-MOV))
-                     (fx= (dec/decinsn-dst (at iv (fx- c7 2))) 0) (fx= (dec/decinsn-imm (at iv (fx- c7 2))) 7)
+                     (ac/op-ri-p (at iv (fx- c7 2)) (dec/OP-MOV) 4 0 7)
                      (is-zero-reg-p (at iv (fx- c7 1)) 1)
-                     (op-p (at iv (fx+ c7 1)) (dec/OP-TEST))
-                     (fx= (dec/decinsn-dst (at iv (fx+ c7 1))) 3) (fx= (dec/decinsn-imm (at iv (fx+ c7 1))) 32)
-                     (op-p (at iv (fx+ c7 2)) (dec/OP-JCC))
-                     (fx= (dec/decinsn-cc (at iv (fx+ c7 2))) (enc/CC-E)))))
+                     (ac/op-ri-p (at iv (fx+ c7 1)) (dec/OP-TEST) 4 3 32)
+                     (ac/jcc-p (at iv (fx+ c7 2)) (enc/CC-E)))))
       (if (not (and ok1 ok2 ok3 ok4))
         (list "x64_audit_c11: probe predicate sequence or branch polarity invalid (must be cpuid0 jb, leaf1 jne, xgetbv jne, leaf7 je)")
         (let* ((sr (scan-probe-stores iv rel-map bss-idx targets 0 n nil nil))
@@ -446,26 +422,19 @@
       (list (cat "x64_audit_c11: cached dispatcher entry " nm " too short"))
       (let* ((i0 (nth 0 insns)) (i1 (nth 1 insns)) (i2 (nth 2 insns))
              ;; Allow optional `sub rsp, 8; call probe; add rsp, 8` (L1) or direct `call probe`.
-             (has-align (and (op-p (nth 3 insns) (dec/OP-ALU))
-                             (fx= (dec/decinsn-subop (nth 3 insns)) 5)
-                             (fx= (dec/decinsn-dst (nth 3 insns)) 4)))
+             (has-align (ac/alu-ri-p (nth 3 insns) 5 8 4 (dec/decinsn-imm (nth 3 insns))))
              (c-idx (if has-align 4 3)) (h-idx (if has-align 6 4)))
         (if (fx> (fx+ h-idx 2) (fx- (len insns) 1))
           (list (cat "x64_audit_c11: truncated state-check prefix in " nm))
           (let* ((icall (nth c-idx insns)) (icmp (nth h-idx insns))
                  (ijne (nth (fx+ h-idx 1) insns)) (ijmp (nth (fx+ h-idx 2) insns))
-                 (ok-al (or (not has-align) (and (op-p (nth 5 insns) (dec/OP-ALU))
-                                 (fx= (dec/decinsn-subop (nth 5 insns)) 0)
-                                 (fx= (dec/decinsn-dst (nth 5 insns)) 4)
-                                 (fx= (dec/decinsn-imm (nth 3 insns)) (dec/decinsn-imm (nth 5 insns))))))
+                 (ok-al (or (not has-align) (ac/alu-ri-p (nth 5 insns) 0 8 4 (dec/decinsn-imm (nth 3 insns)))))
                  (ok (and (is-state-load-p i0 rel-map bss-idx) (fx= (dec/decinsn-dst i0) 0)
-                          (op-p i1 (dec/OP-TEST)) (fx= (dec/decinsn-dst i1) 0) (fx= (dec/decinsn-src1 i1) 0)
-                          (op-p i2 (dec/OP-JCC)) (fx= (dec/decinsn-cc i2) (enc/CC-NE))
+                          (ac/op-rr-p i1 (dec/OP-TEST) 4 0 0) (ac/jcc-p i2 (enc/CC-NE))
                           (fx= (dec/decinsn-target i2) (dec/decinsn-off icmp)) ok-al
                           (op-p icall (dec/OP-CALL))
                           (equal (or (resolve-edge-target icall rel-map pc-syms) "") want-prb)
-                          (op-p icmp (dec/OP-CMP)) (fx= (dec/decinsn-dst icmp) 0) (fx= (dec/decinsn-imm icmp) 2)
-                          (op-p ijne (dec/OP-JCC)) (fx= (dec/decinsn-cc ijne) (enc/CC-NE))
+                          (ac/op-ri-p icmp (dec/OP-CMP) 4 0 2) (ac/jcc-p ijne (enc/CC-NE))
                           (op-p ijmp (dec/OP-JMP))
                           (equal (or (resolve-edge-target ijmp rel-map pc-syms) "") want-x64))))
             (if ok nil
@@ -528,8 +497,7 @@
                (probe-sym (find-sym syms (cat "__" prefix "_x64_probe_isa"))) (e-prb
                  (cond
                    ((not allow-bss) nil)
-                   ((null probe-sym)
-                    (list "x64_audit_c11: missing __<p>_x64_probe_isa probe function"))
+                   ((null probe-sym) (list "x64_audit_c11: missing __<p>_x64_probe_isa probe function"))
                    (t (let* ((plo (od/decsym-val probe-sym))
                            (phi (fx+ plo (od/decsym-size probe-sym)))
                            (e-ext (audit-no-external-state-stores sse-insns rel-map bss-idx plo phi nil)))

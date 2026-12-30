@@ -1,0 +1,161 @@
+;;; tests/audio_rt/x64_audit_mods/operand_width.aln -- operand-width and high-byte-lane mutants for x64_audit_test.aln:
+;;; a compare of `bh`, `bl`, `bx` or `rbx` must never pass for the compare of `ebx` that a check needs.
+
+(module x64_audit_mods.operand_width
+  (export t-operand-width)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_dec :as od)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.x64_audit :as au)
+  (import audio_rt_test_helpers :only (any-has))
+  (import compiler.check_helpers :only (bool-cases bytes-of byte-str))
+  (import x64_audit_mods.x64_common :only (nops le32 sym-of op-pred find-idx-ins idiv-test-prog))
+  (import x64_audit_mods.mxcsr_c11 :only (mutate-mid-body-ins))
+  (import x64_audit_mods.patch :only (patch-text with-elf neg-elf neg-c11 patch-sym swap-text fn-insns op-idx span-bytes))
+
+  ;; Write `xs` over instructions `lo..hi` of `ins`, with the NOP padding in front so that the last bytes of `xs` still end
+  ;; where instruction `hi` did, or "" when they do not fit.
+  (def- end-at ((bs str) (obj od/DecObj) (ins (list dec/DecInsn)) (lo i64) (hi i64) (xs (list i64))) -> str
+    (let ((n (if (or (fx< lo 0) (fx>= hi (len ins))) -1 (fx- (span-bytes ins lo hi) (len xs)))))
+      (if (fx< n 0) "" (patch-text bs obj (dec/decinsn-off (nth lo ins)) (cat (nops n) (bytes-of xs))))))
+
+  ;; Index of the `n`-th (from 0) instruction with opcode `op` at or after index `k` of `ins`, or -1.
+  (def- nth-op ((ins (list dec/DecInsn)) (op i64) (k i64) (n i64)) -> i64
+    (cond ((fx>= k (len ins)) -1)
+          ((not (fx= (dec/decinsn-op (nth k ins)) op)) (nth-op ins op (fx+ k 1) n))
+          ((fx= n 0) k)
+          (t (nth-op ins op (fx+ k 1) (fx- n 1)))))
+
+  ;; CPUID probe and dispatcher entry checks of the C11 auditor.
+  (def- t-c11-widths ((p sc/Program)) -> bool
+    (with-elf (ex64/emit-x64-dispatcher-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+      (let* ((pi (fn-insns obj "__adsp_w1_gain_mix_x64_probe_isa" (dec/MODE-DISP)))
+             (ie (fn-insns obj "adsp_w1_gain_mix_position" (dec/MODE-DISP)))
+             (c0 (nth-op pi (dec/OP-CPUID) 0 0)) (c1 (nth-op pi (dec/OP-CPUID) 0 1)) (c7 (nth-op pi (dec/OP-CPUID) 0 2))
+             (xg (nth-op pi (dec/OP-XGETBV) 0 0))
+             ;; `xor eax, eax; cpuid; <cmp>` in place of `xor eax, eax; xor ecx, ecx; cpuid; cmp eax, 7`
+             (leaf0 (lambda ((xs (list i64))) -> str (end-at bs obj pi (fx- c0 2) (fx+ c0 1) (append (list 49 192 15 162) xs))))
+             ;; `mov eax, 7; xor ecx, ecx; cpuid; <test>`, so that the test stays between `cpuid` and `je`
+             (leaf7 (lambda ((xs (list i64))) -> str
+                      (end-at bs obj pi (fx- c7 2) (fx+ c7 1) (append (list 184 7 0 0 0 49 201 15 162) xs))))
+             ;; `xor ecx, ecx; xgetbv; <and>; <cmp>`
+             (xcr (lambda ((xs (list i64))) -> str (end-at bs obj pi (fx- xg 1) (fx+ xg 2) (append (list 49 201 15 1 208) xs))))
+             (ent (lambda ((k i64) (xs (list i64))) -> str (end-at bs obj ie k k xs)))
+             (seq "probe predicate sequence or branch polarity invalid") (flow "does not depend directly on loaded isa_state == 2")
+             (ok (lambda ((b str)) -> bool
+                   (and (fx> (len b) 64) (null (au/audit-x64-c11-elf p b (au/C11-MODE-DISP) "adsp_w1_gain_mix"))))))
+        (and (fx>= c0 2) (fx> c1 c0) (fx> xg c1) (fx> c7 xg) (fx> (len ie) 7)
+          ;; Controls: the layouts above pass with the 32-bit form
+          (funcall ok (funcall leaf0 (list 131 248 7))) (funcall ok (funcall leaf7 (list 247 195 32 0 0 0)))
+          (funcall ok (funcall xcr (list 131 224 6 131 248 6)))
+          (bool-cases (lambda ((mut str) (why str)) -> bool (neg-c11 p (au/C11-MODE-DISP) mut why))
+            ;; test bh | ah | ch | dh, 0x20: bit 13 of the register, not the AVX2 bit EBX[5]
+            ((leaf7 (list 246 199 32)) seq) ((leaf7 (list 246 196 32)) seq)
+            ((leaf7 (list 246 197 32)) seq) ((leaf7 (list 246 198 32)) seq)
+            ;; test bl | bl with REX | dil | bx, 0x20
+            ((leaf7 (list 246 195 32)) seq) ((leaf7 (list 64 246 195 32)) seq)
+            ((leaf7 (list 64 246 199 32)) seq) ((leaf7 (list 102 247 195 32 0)) seq)
+            ;; cmp al | al with ModRM | ah | ax | rax, 7
+            ((leaf0 (list 60 7)) seq) ((leaf0 (list 128 248 7)) seq) ((leaf0 (list 128 252 7)) seq)
+            ((leaf0 (list 102 131 248 7)) seq) ((leaf0 (list 72 131 248 7)) seq)
+            ;; `mov al | ah | ax, 1` before leaf 1 keeps the other bits of eax, the highest leaf
+            ((end-at bs obj pi (fx- c1 2) (fx- c1 2) (list 176 1)) seq) ((end-at bs obj pi (fx- c1 2) (fx- c1 2) (list 180 1)) seq)
+            ((end-at bs obj pi (fx- c1 2) (fx- c1 2) (list 102 184 1 0)) seq)
+            ;; `mov ecx, eax` is no `mov ecx, 0`
+            ((end-at bs obj pi (fx- c1 1) (fx- c1 1) (list 137 193)) seq) ((end-at bs obj pi (fx- xg 1) (fx- xg 1) (list 137 193)) seq)
+            ;; and al | ah, 6 and cmp al | ah, 6
+            ((xcr (list 36 6 131 248 6)) seq) ((xcr (list 128 228 6 131 248 6)) seq)
+            ((xcr (list 131 224 6 60 6)) seq) ((xcr (list 131 224 6 128 252 6)) seq)
+            ;; Entry: test al, al | ah, ah and cmp al | ah, 2 on the loaded state
+            ((ent 1 (list 132 192)) flow) ((ent 1 (list 132 228)) flow)
+            ((ent 6 (list 64 60 2)) flow) ((ent 6 (list 128 252 2)) flow)
+            ;; sub esp, 8 and add esp, 8 around the probe call truncate rsp
+            ((patch-text (ent 3 (list 64 131 236 8)) obj (dec/decinsn-off (nth 5 ie)) (byte-str 64 1)) flow)))))))
+
+  ;; `test r, r; je end; cmp r, -1; jne div; cmp eax, INT32_MIN; je end; div: <cdq> <idiv>; end:` where `wt`, `wm` and `wd` are
+  ;; 1 for a 64-bit compare. `skip` first jumps past the guards.
+  (def- idiv-seq ((skip bool) (wt i64) (wm i64) (wd i64) (r i64) (div (list i64))) -> enc/X64Buf
+    (let* ((p1 (enc/buf-new-lbl (enc/buf-new))) (p2 (enc/buf-new-lbl (cdr p1))) (end (car p1)) (dv (car p2))
+           (b0 (if skip (enc/x-jmp (cdr p2) dv) (cdr p2)))
+           (b1 (enc/x-jcc (enc/x-test-rr b0 wt r r) (enc/CC-E) end))
+           (b2 (enc/x-jcc (enc/x-alu-ri b1 7 wm r -1) (enc/CC-NE) dv))
+           (b3 (enc/x-jcc (enc/x-alu-ri b2 7 wd 0 -2147483648) (enc/CC-E) end)))
+      (enc/buf-def-lbl (enc/buf-emit-bytes (enc/buf-def-lbl b3 dv) div) end)))
+
+  ;; Signed division guards of the ELF auditor (shared with COFF via the common idiv check), on a `_process` whose whole body is the guarded `idiv`.
+  (def- t-idiv-widths () -> bool
+    (let ((p (idiv-test-prog)))
+      (bool-cases (lambda ((ok bool) (b enc/X64Buf)) -> bool
+                    (let ((bs (mutate-mid-body-ins p b)))
+                      (and (fx> (len bs) 64) (not (eq ok (any-has (au/audit-x64-elf p bs) "idiv missing"))))))
+        (t (idiv-seq nil 0 0 0 1 (list 153 247 249)))
+        ;; A 64-bit guard misses a divisor or dividend whose low 32 bits alone are 0, -1 or INT32_MIN
+        (nil (idiv-seq nil 1 0 0 1 (list 153 247 249))) (nil (idiv-seq nil 0 1 0 1 (list 153 247 249)))
+        (nil (idiv-seq nil 0 0 1 1 (list 153 247 249)))
+        ;; cqo; idiv ecx | cdq; idiv rcx
+        (nil (idiv-seq nil 0 0 0 1 (list 72 153 247 249))) (nil (idiv-seq nil 0 0 0 1 (list 153 72 247 249)))
+        ;; idiv edx, which `cdq` just overwrote, and a jump past the guards
+        (nil (idiv-seq nil 0 0 0 2 (list 153 247 250))) (nil (idiv-seq t 0 0 0 1 (list 153 247 249))))))
+
+  ;; Host-argument guards and constant getters of the direct ELF64 auditor.
+  (def- t-elf-widths ((p sc/Program)) -> bool
+    (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+      (let* ((ip (fn-insns obj "adsp_w1_gain_mix_process" (dec/MODE-DIRECT))) (lat "adsp_w1_gain_mix_latency_frames")
+             (test-reg (lambda ((r i64)) -> i64 (find-idx-ins ip 0 (lambda ((i dec/DecInsn)) -> bool
+                         (and (fx= (dec/decinsn-op i) (dec/OP-TEST)) (fx= (dec/decinsn-dst i) r) (fx= (dec/decinsn-src1 i) r))))))
+             ;; Replace the REX prefix of instruction `k`
+             (rex (lambda ((k i64) (b i64)) -> str (if (fx< k 0) "" (patch-text bs obj (dec/decinsn-off (nth k ip)) (byte-str b 1)))))
+             (s-lat (sym-of obj lat)))
+        (bool-cases (lambda ((mut str) (why str)) -> bool (neg-elf p mut why))
+          ;; cmp r14, 128 | test r12d, r12d | test r13d, r13d
+          ((rex (op-idx ip 18 (dec/OP-CMP) 14 128) 73) "missing frames <= max_frames bound check")
+          ((rex (test-reg 12) 69) "missing host in NULL guard") ((rex (test-reg 13) 69) "missing host out NULL guard")
+          ;; `mov eax, ecx; ret` is no getter of the constant 0
+          ((if (null s-lat) "" (patch-sym (patch-text bs obj (od/decsym-val s-lat) (bytes-of (list 137 200 195 144 144 144))) obj lat 16 (le32 3)))
+           (cat "getter " lat " mov eax, imm32 mismatch")))))))
+
+  ;; Vector constants and pointers of the direct ELF64 auditor, on a `_process` whose whole body is the given code: `why`
+  ;; is reported exactly when `bad`.
+  (def- t-vector-widths ((p sc/Program)) -> bool
+    (let* ((pin (enc/x-vmov-rip (enc/x-vmov-rip (enc/buf-new) 18 14 "Lx64_abs_f32") 18 15 "Lx64_span_f32"))
+           (yr (lambda ((xs (list i64))) -> enc/X64Buf (enc/buf-emit-bytes pin xs))) (why "16B pinned xmm14/15 read by 32B YMM op")
+           ;; `lea rcx, [rbx + off]` of the event stage, then `xs`
+           (es (lambda ((xs (list i64))) -> enc/X64Buf
+                 (enc/buf-emit-bytes (enc/x-lea-rm (enc/buf-new) (enc/RCX) (enc/RBX)
+                   (if-some (pl (lay/layout-find (sc/program-layout p) (sc/program-event-stage p))) (lay/placed-offset pl) 0)) xs)))
+           (st "store through unauthorized/unknown base reg")
+           ;; lea rcx, [rip + Lparam_meta]; mov eax, [rcx + 24]; mov [rbx + rax], edx, and the same with lea ecx
+           (tab (mutate-mid-body-ins p (enc/buf-emit-bytes (enc/x-lea-rip (enc/buf-new) (enc/RCX) "Lparam_meta") (list 139 65 24 137 20 3))))
+           (tab32 (swap-text tab (bytes-of (list 72 141 13 0 0 0 0 139 65 24)) (bytes-of (list 64 141 13 0 0 0 0 139 65 24))))
+           (sib "unvalidated SIB slab store"))
+      (and (fx> (len tab) 64) (not (any-has (au/audit-x64-elf p tab) sib)) (neg-elf p tab32 sib)
+       (bool-cases (lambda ((bad bool) (b enc/X64Buf) (msg str)) -> bool
+                    (let ((bs (mutate-mid-body-ins p b))) (and (fx> (len bs) 64) (eq bad (any-has (au/audit-x64-elf p bs) msg)))))
+        ;; vcmpltpd ymm0, ymm1, [flush_f64] reads 32 bytes of a 16-byte constant
+        (nil (enc/x-vcmp-rip (enc/buf-new) 1 0 1 "Lx64_flush_f64" 17) "Lx64_flush_f64 must bind only")
+        (t (enc/x-vcmp256-rip (enc/buf-new) 1 0 1 "Lx64_flush_f64" 17) "Lx64_flush_f64 must bind only")
+        ;; vmovaps ymm0, ymm1 | ymm0, ymm14 in store form | [rsp + 64], ymm15; vblendvps ymm0, ymm1, ymm2, ymm3 | ymm14
+        (nil (yr (list 197 252 41 200)) why) (t (yr (list 197 124 41 240)) why) (t (yr (list 197 124 17 124 36 64)) why)
+        (nil (yr (list 196 227 117 74 194 48)) why) (t (yr (list 196 227 117 74 194 224)) why)
+        ;; The vector length decides, not the memory width: vextractf128 xmm0, ymm14 | ymm15 | ymm13, 1 and [rsp + 64], ymm14, 1
+        (t (yr (list 196 99 125 25 240 1)) why) (t (yr (list 196 99 125 25 248 1)) why) (nil (yr (list 196 99 125 25 232 1)) why)
+        (t (yr (list 196 99 125 25 116 36 64 1)) why)
+        ;; vinsertf128 ymm0, ymm14, xmm0 | ymm15, [rsp + 64] | ymm0, xmm14, 1: the inserted half is an xmm operand
+        (t (yr (list 196 227 13 24 192 1)) why) (t (yr (list 196 227 5 24 68 36 64 1)) why) (nil (yr (list 196 195 125 24 198 1)) why)
+        ;; vperm2f128 ymm0, ymm14, ymm0 | ymm0, ymm0, ymm15, 1
+        (t (yr (list 196 227 13 6 192 1)) why) (t (yr (list 196 195 125 6 199 1)) why)
+        ;; vfmadd213ps ymm14 | xmm14, 0, 1 reads its destination, and vaddps ymm14, ymm0, ymm1 does not
+        (t (yr (list 196 98 125 168 241)) why) (nil (yr (list 196 98 121 168 241)) why) (nil (yr (list 197 124 88 241)) why)
+        ;; vbroadcastss | vpbroadcastd ymm0, xmm14 read the low element, and vaddps xmm0, xmm14, xmm15 the low half
+        (nil (yr (list 196 194 125 24 198)) why) (nil (yr (list 196 194 125 88 198)) why) (nil (yr (list 196 193 8 88 199)) why)
+        ;; add rax, rcx | add eax, ecx; mov [rax], edx
+        (nil (es (list 72 1 200 137 16)) st) (t (es (list 1 200 137 16)) st)))))
+
+  ;; Run every table.
+  (def t-operand-width () -> bool
+    (let ((p (kw1/w1-gain-mix t))) (and (t-c11-widths p) (t-idiv-widths) (t-elf-widths p) (t-vector-widths p))))
+)

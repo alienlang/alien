@@ -70,6 +70,9 @@
          (not (funcall no "lea [rbx]" (lea 264))) (funcall no "header/oob lea [rbx]" (lea 263)) (not (funcall no "lea [rbx]" (lea (fx- n 1)))) (funcall no "header/oob lea [rbx]" (lea n)) (funcall no "header/oob lea [rbx]" (lea-ix 264))
          (not (funcall no "store" (append (lea 264) (sto-rcx (fx- n 268))))) (funcall no "out-of-bounds slab-pointer store" (append (lea 264) (sto-rcx (fx- n 267)))) (funcall no "out-of-bounds slab-pointer store" (append (lea 264) (sto-rcx -4)))
          (not (funcall no "store" (cat-all (list (lea 272) (add-rcx -8) (sto-rcx 0))))) (funcall no "unauthorized base-reg store" (cat-all (list (lea 272) (add-rcx -9) (sto-rcx 9))))
+         ;; Without their REX prefix, lea ecx,[rbx+d] and add ecx,d clear the upper half of the pointer.
+         (funcall no "forbidden 32-bit lea [rbx]" (cdr (lea 264))) (funcall no "unauthorized base-reg store" (append (cdr (lea 264)) (sto-rcx 0)))
+         (funcall no "unauthorized base-reg store" (cat-all (list (lea 272) (cdr (add-rcx -8)) (sto-rcx 0))))
          (not (funcall no "store" (cat-all (list (lea 264) (add-rcx (fx- n 268)) (sto-rcx 0))))) (funcall no "out-of-bounds slab-pointer store" (cat-all (list (lea 264) (add-rcx (fx- n 267)) (sto-rcx 0)))) (funcall no "unauthorized base-reg store" (cat-all (list (lea 264) (add-rcx (fx- n 264)) (sto-rcx 0)))))))
 
 ;; ---- 2. Flags ----

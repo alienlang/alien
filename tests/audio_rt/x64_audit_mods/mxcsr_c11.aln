@@ -15,7 +15,7 @@
   (import audio_rt.x64_audit :as au)
   (import compiler.check_helpers :only (with-ok bytes-of patch-bytes))
   (import x64_audit_mods.x64_common :only (nops sh-field sym-of sec-of span-insns find-insn find-insn-off op-pred find-mov-eax idiv-test-prog))
-  (import x64_audit_mods.patch :only (rejects must-reject-c11 rejects-c11 patch-text patch-rodata with-elf str-to-bytes))
+  (import x64_audit_mods.patch :only (rejects must-reject-c11 rejects-c11 patch-text patch-rodata with-elf))
   (import x64_audit_mods.positive_core :only (mutate-reloc-field rebuild-appended))
 
   ;; 3. Negative MXCSR, `KParam` slab write, spill clobbering saved `MXCSR`, unguarded `idiv`, ring-order, & loop mutants.
@@ -70,14 +70,12 @@
                      (m21 (mutate-mid-body-ins p (enc/buf-emit-bytes (enc/buf-new) (list 233 251 255 255 255)))))
                 (rejects p (list m9 m10 m11 m12 m13 m14 m15 m16 m19 m21)))))))))
 
-  ;; Build a mutant ELF where `_process` has canonical prologue + MXCSR setup + injected instruction `bad-ins` + epilogue.
+  ;; Build a mutant ELF where `_process` has canonical prologue + MXCSR setup + injected code `bad-ins`, with its relocations, + epilogue.
   (def mutate-mid-body-ins ((p sc/Program) (bad-ins enc/X64Buf)) -> str
     (with-ok (ex64/emit-x64-parts p)
              (lambda ((pt ex64/X64Parts)) -> str
                (let* ((nm (cat (ir/kernel-name (sc/program-kernel p)) "_process"))
-                      (bfin (enc/buf-finish bad-ins 0))
-                      (b1 (enc/buf-emit-bytes (rt/emit-fp-prologue (enc/buf-new) 64)
-                                              (str-to-bytes (car bfin) 0 (len (car bfin)) nil)))
+                      (b1 (enc/buf-join (rt/emit-fp-prologue (enc/buf-new) 64) bad-ins))
                       (fin (enc/buf-finish (rt/emit-fp-epilogue b1 64) (len (ex64/x64parts-text pt)))))
                  (rebuild-appended pt nm (car fin)
                    (append (filter-rels-outside (ex64/x64parts-rels pt) (ex64/x64parts-syms pt) nm nil) (cdr fin)))))

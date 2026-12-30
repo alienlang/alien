@@ -7,18 +7,15 @@
 ;;; mode; no VEX/SSE3/SSSE3/SSE4/AVX in SSE2 mode; `cpuid`/`xgetbv` only in cached-dispatcher mode).
 (module audio_rt.x64_dec
   (export
-    MODE-DIRECT MODE-SSE2 MODE-DISP MODE-WRAP
-    OP-NOP OP-RET OP-PUSH OP-POP OP-MOV OP-MOVABS OP-LEA OP-ALU OP-CMP OP-TEST OP-IMUL OP-MUL
-    OP-IDIV OP-DIV OP-CDQ OP-SHIFT OP-NOT OP-NEG OP-BSR OP-MOVSX OP-MOVZX OP-SETCC OP-CMOVCC
-    OP-JMP OP-JCC OP-CALL OP-LEAVE
-    OP-VZEROUPPER OP-VSTMXCSR OP-VLDMXCSR OP-STMXCSR OP-LDMXCSR
-    OP-VMOV OP-VFP OP-VFMA OP-VCMP OP-VUCOMI OP-VBLEND OP-VINT OP-VCVT OP-VSHUF
-    OP-SSE2-MOV OP-SSE2-FP OP-SSE2-INT OP-SSE2-CMP OP-CPUID OP-XGETBV
-    DecInsn decinsn-off decinsn-len decinsn-op decinsn-is-fp decinsn-is-vex
-    decinsn-dst decinsn-src1 decinsn-src2 decinsn-width decinsn-cc
-    decinsn-has-mem decinsn-mem-write decinsn-mem-base decinsn-mem-idx decinsn-mem-scale
-    decinsn-mem-disp decinsn-disp-off decinsn-imm decinsn-imm-hi decinsn-target decinsn-subop
-    decode-one decode-span)
+    MODE-DIRECT MODE-SSE2 MODE-DISP MODE-WRAP OP-NOP OP-RET OP-PUSH OP-POP OP-MOV OP-MOVABS OP-LEA OP-ALU
+    OP-CMP OP-TEST OP-IMUL OP-MUL OP-IDIV OP-DIV OP-CDQ OP-SHIFT OP-NOT OP-NEG OP-BSR OP-BT OP-MOVSX OP-MOVZX
+    OP-SETCC OP-CMOVCC OP-JMP OP-JCC OP-CALL OP-LEAVE OP-VZEROUPPER OP-VSTMXCSR OP-VLDMXCSR OP-STMXCSR
+    OP-LDMXCSR OP-VMOV OP-VFP OP-VFMA OP-VCMP OP-VUCOMI OP-VBLEND OP-VINT OP-VCVT OP-VSHUF OP-SSE2-MOV
+    OP-SSE2-FP OP-SSE2-INT OP-SSE2-CMP OP-CPUID OP-XGETBV DecInsn decinsn-off decinsn-len decinsn-op
+    decinsn-is-fp decinsn-is-vex decinsn-is-ymm decinsn-dst decinsn-src1 decinsn-src2 decinsn-width
+    decinsn-dst-high decinsn-src1-high decinsn-cc decinsn-has-mem decinsn-mem-write decinsn-mem-base
+    decinsn-mem-idx decinsn-mem-scale decinsn-mem-disp decinsn-disp-off decinsn-imm decinsn-imm-hi
+    decinsn-target decinsn-subop decode-one decode-span)
 
   (import result :as res)
 
@@ -65,6 +62,7 @@
   (def OP-JCC () -> i64 24)
   (def OP-CALL () -> i64 25)
   (def OP-LEAVE () -> i64 26)
+  (def OP-BT () -> i64 27)
   (def OP-VZEROUPPER () -> i64 30)
   (def OP-VSTMXCSR () -> i64 31)
   (def OP-VLDMXCSR () -> i64 32)
@@ -89,7 +87,9 @@
   ;; Decoded instruction record. `disp-off`: exact `.text` offset of disp32/rel32 or `-1`. `bits` packs the small fields
   ;; from bit 0 up, a field that can be negative with its bias added: `op` 6, `len` 4, `is-fp`, `is-vex`, `has-mem`,
   ;; `mem-write` 1 each, `dst`, `src1`, `src2` 5 each (+1), `width` 6, `cc` 5 (+1), `mem-base` 5 (+2), `mem-idx` 5 (+1),
-  ;; log2 of `mem-scale` 2, `subop` 8.
+  ;; log2 of `mem-scale` 2, `subop` 8, and `is-ymm` in the sign bit. `cc` is the condition code of a `jcc`, `setcc` or `cmovcc` and the mandatory
+  ;; prefix of a VEX or SSE2 instruction in `VEX.pp` numbering (0 none, 1 `66`, 2 `F3`, 3 `F2`). A width is 0 or a power of
+  ;; two; width 1 adds 2 to its field when `dst` is a high byte and 4 when `src1` is, and is read as the lowest set bit.
   (struct DecInsn (off i64) (bits i64) (mem-disp i64) (disp-off i64) (imm i64) (imm-hi i64) (target i64))
 
   ;; The `mask` field of `i` at bit `sh`, less its bias.
@@ -100,12 +100,17 @@
   (def decinsn-len ((i DecInsn)) -> i64 (packed i 6 15 0))
   (def decinsn-is-fp ((i DecInsn)) -> bool (not (fx= (fxand (DecInsn-bits i) 1024) 0)))
   (def decinsn-is-vex ((i DecInsn)) -> bool (not (fx= (fxand (DecInsn-bits i) 2048) 0)))
+  ;; True for a 256-bit VEX instruction (`VEX.L` 1). `width` is that of the memory operand, which may be narrower.
+  (def decinsn-is-ymm ((i DecInsn)) -> bool (fx< (DecInsn-bits i) 0))
   (def decinsn-has-mem ((i DecInsn)) -> bool (not (fx= (fxand (DecInsn-bits i) 4096) 0)))
   (def decinsn-mem-write ((i DecInsn)) -> bool (not (fx= (fxand (DecInsn-bits i) 8192) 0)))
   (def decinsn-dst ((i DecInsn)) -> i64 (packed i 14 31 1))
   (def decinsn-src1 ((i DecInsn)) -> i64 (packed i 19 31 1))
   (def decinsn-src2 ((i DecInsn)) -> i64 (packed i 24 31 1))
-  (def decinsn-width ((i DecInsn)) -> i64 (packed i 29 63 0))
+  (def decinsn-width ((i DecInsn)) -> i64 (let ((w (packed i 29 63 0))) (fxand w (fx- 0 w))))
+  ;; True when the 8-bit operand `dst` (or `src1`) is AH, CH, DH or BH: the field names rax..rbx, but the lane is bits 8..15.
+  (def decinsn-dst-high ((i DecInsn)) -> bool (fx= (packed i 29 3 0) 3))
+  (def decinsn-src1-high ((i DecInsn)) -> bool (fx= (packed i 29 5 0) 5))
   (def decinsn-cc ((i DecInsn)) -> i64 (packed i 35 31 1))
   (def decinsn-mem-base ((i DecInsn)) -> i64 (packed i 40 31 2))
   (def decinsn-mem-idx ((i DecInsn)) -> i64 (packed i 45 31 1))
@@ -124,18 +129,13 @@
   (def- pack-mem ((base i64) (idx i64) (sc i64)) -> i64
     (fx+ 4096 (fx+ (fxshl (fx+ base 2) 40) (fx+ (fxshl (fx+ idx 1) 45) (fxshl sc 50)))))
 
+  (def- IS-YMM () -> i64 -1152921504606846976) ;; `pack` weight of `is-ymm`: the fixnum sign bit
+
   ;; `pack` word for no memory operand: base -1, no index, scale 1.
   (def- NO-MEM () -> i64 1099511627776)
 
   ;; Decoded ModRM/SIB addressing operand.
-  (struct MemOp
-    (next i64)
-    (reg i64)
-    (mem bool)
-    (rm i64)
-    (bits i64)
-    (disp i64)
-    (disp-off i64))
+  (struct MemOp (next i64) (reg i64) (mem bool) (rm i64) (bits i64) (disp i64) (disp-off i64))
 
   ;; Accepted register/control instruction spanning `[off, end)` with no memory operand.
   (def- ok-insn ((off i64) (end i64) (op i64) (dst i64) (s1 i64) (w i64) (cc i64) (imm i64) (tgt i64) (sub i64))
@@ -152,21 +152,23 @@
     (make-DecInsn off (pack op (fx- end off) (if wr (fx+ fl 8192) fl) dst s1 s2 w cc (MemOp-bits m) sub) (MemOp-disp m)
                   (MemOp-disp-off m) imm 0 -1))
 
-  ;; Accepted GPR instruction with ModRM operand `m` and `il` immediate bytes, subject to the red-zone check of `mode`.
-  (def- gpr-insn ((off i64) (m MemOp) (il i64) (op i64) (dst i64) (s1 i64) (w i64) (cc i64) (wr bool)
-                  (imm i64) (sub i64) (mode i64)) -> (res/Result DecInsn str)
-    (check-redzone (mk-mem-insn off (fx+ (MemOp-next m) il) op 0 dst s1 -1 w cc m wr imm sub) mode))
+  ;; True when 8-bit register encoding `r` names AH, CH, DH or BH: encodings 4..7 without a REX prefix (`rx` 0).
+  (def- high-byte-p ((r i64) (rx i64)) -> bool (and (fx= rx 0) (fx>= r 4) (fx<= r 7)))
 
-  ;; Accepted baseline SSE2 instruction with ModRM operand `m` and `il` immediate bytes.
-  (def- sse-insn ((off i64) (m MemOp) (il i64) (op i64) (dst i64) (s1 i64) (w i64) (wr bool) (imm i64) (opc i64))
-      -> (res/Result DecInsn str)
-    (res/Ok (mk-mem-insn off (fx+ (MemOp-next m) il) op 1024 dst s1 -1 w -1 m wr imm opc)))
+  ;; Accepted GPR instruction with ModRM operand `m` and `il` immediate bytes, subject to the red-zone check of `mode`.
+  ;; `rx` is the whole REX byte or 0. The operands of a byte form (`w` 1) are 8-bit registers, except the full-width
+  ;; `dst` of `movzx` and `movsx`; AH..BH are recorded as rax..rbx with their high-byte bit in the width field.
+  (def- gpr-insn ((off i64) (m MemOp) (rx i64) (il i64) (op i64) (dst i64) (s1 i64) (w i64) (cc i64) (wr bool)
+                  (imm i64) (sub i64) (mode i64)) -> (res/Result DecInsn str)
+    (let* ((hd (and (fx= w 1) (high-byte-p dst rx) (not (fx= op (OP-MOVSX))) (not (fx= op (OP-MOVZX)))))
+           (hs (and (fx= w 1) (high-byte-p s1 rx))))
+      (check-redzone (mk-mem-insn off (fx+ (MemOp-next m) il) op 0 (if hd (fx- dst 4) dst) (if hs (fx- s1 4) s1) -1
+                                  (fx+ w (fx+ (if hd 2 0) (if hs 4 0))) cc m wr imm sub) mode)))
 
   ;; ---- Little-endian signed/unsigned readers ----
 
   ;; Read signed 8-bit integer at `p`.
-  (def- rd-s8 ((bs str) (p i64)) -> i64
-    (let ((b (byte bs p))) (if (fx>= b 128) (fx- b 256) b)))
+  (def- rd-s8 ((bs str) (p i64)) -> i64 (let ((b (byte bs p))) (if (fx>= b 128) (fx- b 256) b)))
 
   ;; Read unsigned 16-bit integer at `p`.
   (def- rd-u16 ((bs str) (p i64)) -> i64 (fxor (byte bs p) (fxshl (byte bs (fx+ p 1)) 8)))
@@ -220,9 +222,7 @@
   ;; Bind `m` to the ModRM operand at `p1` of the enclosing decoder (`bs`, `lim`, `rx`) around
   ;; `body`, or return its error.
   (defmacro modrm (m body)
-    `(match (decode-modrm bs p1 lim rx)
-       ((res/Err msg#) (res/Err msg#))
-       ((res/Ok ,m) ,body)))
+    `(match (decode-modrm bs p1 lim rx) ((res/Err msg#) (res/Err msg#)) ((res/Ok ,m) ,body)))
 
   ;; Check red-zone prohibition (`[rsp - k]` forbidden in direct mode).
   (def- check-redzone ((ins DecInsn) (mode i64)) -> (res/Result DecInsn str)
@@ -251,8 +251,8 @@
   ;; Operand width of a VEX or SSE2 opcode by its mandatory prefix: `F3` scalar f32, `F2` scalar f64, else packed.
   (def- pp-width ((pp i64)) -> i64 (cond ((fx= pp 2) 4) ((fx= pp 3) 8) (t 16)))
 
-  ;; True for the packed or scalar FP arithmetic opcodes add/sub/mul/div/min/max/sqrt/and/xor.
-  (def- fp-arith-p ((opc i64)) -> bool (in? opc 88 92 89 94 93 95 81 84 87))
+  ;; True for FP arithmetic `add/sub/mul/div/min/max/sqrt` with any prefix, and for `and/xor`, which have no scalar form.
+  (def- fp-arith-p ((pp i64) (opc i64)) -> bool (or (in? opc 88 92 89 94 93 95 81) (and (in? opc 84 87) (in? pp 0 1))))
 
   ;; Class word of a VEX opcode: `op`, operand width `w`, `ib` = 1 with a trailing imm8, `st` = 1 for a store.
   (def- vcls ((op i64) (w i64) (ib i64) (st i64)) -> i64
@@ -269,13 +269,14 @@
         ((and (in? opc 40 41) pp01) (vcls (OP-VMOV) 16 0 (fx- opc 40)))
         ((and (in? opc 111 127) pp12) (vcls (OP-VMOV) 16 0 (if (fx= opc 127) 1 0)))
         ((and (in? opc 110 126) (fx= pp 1)) (vcls (OP-VMOV) (if (fx= w 1) 8 4) 0 (if (fx= opc 126) 1 0)))
-        ((fp-arith-p opc) (vcls (OP-VFP) (pp-width pp) 0 0))
+        ((fp-arith-p pp opc) (vcls (OP-VFP) (pp-width pp) 0 0))
         ;; vcmp* / vucomi*
         ((fx= opc 194) (vcls (OP-VCMP) (pp-width pp) 1 0))
         ((and (fx= opc 46) pp01) (vcls (OP-VUCOMI) (if (fx= pp 0) 4 8) 0 0))
-        ;; Conversions: vcvtss2sd/sd2ss/ttss2si/ttsd2si/si2ss/si2sd
-        ((and (in? opc 90 44 42) (in? pp 2 3)) (vcls (OP-VCVT) (pp-width pp) 0 0))
-        ((and (fx= opc 18) (fx= pp 3)) (vcls (OP-VSHUF) 16 0 0)) ;; vmovddup
+        ;; Conversions: vcvtss2sd/sd2ss/ttss2si/ttsd2si, then vcvtsi2ss/sd from a dword or, with W, a qword
+        ((and (in? opc 90 44) (in? pp 2 3)) (vcls (OP-VCVT) (pp-width pp) 0 0))
+        ((and (fx= opc 42) (in? pp 2 3)) (vcls (OP-VCVT) (if (fx= w 1) 8 4) 0 0))
+        ((and (fx= opc 18) (fx= pp 3)) (vcls (OP-VSHUF) 8 0 0)) ;; vmovddup (m64)
         ((and (fx= opc 198) pp01) (vcls (OP-VSHUF) 16 1 0)) ;; vshufps/pd
         ((not (fx= pp 1)) -1)
         ;; Packed integer ALU: vpand/n/or/xor, 16-bit add/sub/sat/mul, 32-bit add/sub/cmp/maddwd; then vpsrad
@@ -283,7 +284,7 @@
         ((fx= opc 114) (vcls (OP-VINT) 16 1 0))
         ;; Shuffles: vunpcklpd/hpd, then vpshufd/vpinsrw/vpextrw
         ((in? opc 20 21) (vcls (OP-VSHUF) 16 0 0))
-        ((in? opc 112 196 197) (vcls (OP-VSHUF) 16 1 0))
+        ((fx= opc 112) (vcls (OP-VSHUF) 16 1 0)) ((in? opc 196 197) (vcls (OP-VSHUF) 2 1 0))
         (t -1))))
 
   ;; Classify VEX `map=2 (0F38)` opcode.
@@ -294,7 +295,8 @@
       ((not (fx= w 0)) -1)
       ((in? opc 152 168 184 156 172 188) (vcls (OP-VFMA) 16 0 0)) ;; vfmadd/vfnmadd*ps
       ((in? opc 153 169 185 157 173 189) (vcls (OP-VFMA) 4 0 0)) ;; vfmadd/vfnmadd*ss
-      ((in? opc 24 88 89 121) (vcls (OP-VSHUF) 16 0 0)) ;; vbroadcastss / vpbroadcastd/q/w
+      ((in? opc 24 88) (vcls (OP-VSHUF) 4 0 0)) ;; vbroadcastss / vpbroadcastd
+      ((in? opc 89 121) (vcls (OP-VSHUF) (if (fx= opc 89) 8 2) 0 0)) ;; vpbroadcastq / vpbroadcastw
       (t -1)))
 
   ;; Classify VEX `map=3 (0F3A)` opcode (all take imm8 or is4).
@@ -305,7 +307,7 @@
       ((in? opc 22 34) (vcls (OP-VSHUF) (if (fx= w 1) 8 4) 1 (if (fx= opc 22) 1 0)))
       ((not (fx= w 0)) -1)
       ((in? opc 74 75 76) (vcls (OP-VBLEND) 16 1 0)) ;; vblendvps/pd/vpblendvb
-      ((in? opc 4 33) (vcls (OP-VSHUF) 16 1 0)) ;; vpermilps / vinsertps
+      ((in? opc 4 33) (vcls (OP-VSHUF) (if (fx= opc 4) 16 4) 1 0)) ;; vpermilps / vinsertps (m32)
       ((fx= opc 10) (vcls (OP-VFP) 4 1 0)) ;; vroundss
       (t -1)))
 
@@ -317,7 +319,7 @@
         ((and (in? opc 16 17) (fx= pp 0)) (vcls (OP-VMOV) 32 0 (fx- opc 16)))
         ((and (in? opc 40 41) pp01) (vcls (OP-VMOV) 32 0 (fx- opc 40)))
         ((and (in? opc 111 127) (in? pp 1 2)) (vcls (OP-VMOV) 32 0 (if (fx= opc 127) 1 0)))
-        ((and pp01 (fp-arith-p opc)) (vcls (OP-VFP) 32 0 0)) ;; scalar `pp=2,3` rejected fail-closed
+        ((and pp01 (fp-arith-p pp opc)) (vcls (OP-VFP) 32 0 0)) ;; scalar `pp=2,3` rejected fail-closed
         ((and (fx= opc 194) pp01) (vcls (OP-VCMP) 32 1 0)) ;; vcmpps/pd ymm
         ((and (fx= opc 198) pp01) (vcls (OP-VSHUF) 32 1 0)) ;; vshufps/pd ymm
         ((and (fx= opc 91) (in? pp 0 2)) (vcls (OP-VCVT) 32 0 0)) ;; vcvtdq2ps / vcvttps2dq ymm
@@ -349,6 +351,17 @@
       ((fx= mp 3) (if (fx= vl 0) (vex-map3-class pp opc w) (vex256-map3-class pp opc w)))
       (t -1)))
 
+  ;; True when a classified VEX form has an operand in `vvvv`; every other form raises `#UD` unless `vvvv` is 1111b.
+  (def- vex-vvvv-p ((mp i64) (pp i64) (opc i64) (mem bool)) -> bool
+    (cond
+      ((fx= mp 1)
+       (cond ((in? opc 16 17) (and (in? pp 2 3) (not mem)))     ;; vmovss/sd xmm, xmm, xmm
+             ((fx= opc 81) (in? pp 2 3))                        ;; vsqrtss/sd
+             ;; vmovddup, vmovaps, vcvtt*2si, vucomi*, vcvtdq2ps, vmovd/dqa, vpshufd, v{ld,st}mxcsr, vpextrw
+             (t (not (in? opc 18 40 41 44 46 91 110 111 112 126 127 174 197)))))
+      ((fx= mp 2) (not (in? opc 24 88 89 121)))                 ;; broadcasts
+      (t (not (in? opc 4 22 25)))))                             ;; vpermilps, vpextrd/q, vextractf128
+
   ;; Decode a 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX instruction starting at `off`.
   (def- decode-vex ((bs str) (off i64) (lim i64) (mode i64)) -> (res/Result DecInsn str)
     (let ((is2 (fx= (byte bs off) 197)))
@@ -379,48 +392,38 @@
                 (res/Ok (make-DecInsn off (pack (OP-VZEROUPPER) (fx- p1 off) 3072 -1 -1 -1 0 -1 (NO-MEM) opc)
                                       0 -1 0 0 -1))
                 (res/Err (cat "x64_dec: malformed vzeroupper at " (str off)))))
-             ;; `#UD` guards for 256-bit VEX ops requiring `vvvv == 0` (`vmov*`, `vsqrt*`, `vbroadcast*`, `vpermilps`, `vextractf128`)
-             ((and (fx= vl 1) (not (fx= vvvv 0))
-                   (cond ((fx= mp 1) (in? opc 16 17 40 41 81 91 111 127))
-                         ((fx= mp 2) (in? opc 24 88))
-                         (t (in? opc 4 25))))
-              (res/Err (cat "x64_dec: non-zero vvvv (#UD) on 256-bit VEX op at " (str off))))
              (t
               (modrm m
                 (let* ((op0 (fxand cls 255))
+                       (mx (fx= op0 (OP-VLDMXCSR)))
                        (mem (MemOp-mem m))
-                       ;; xmm op with m32 source
-                       (m32 (and mem (or (and (fx= mp 2) (fx= opc 24)) (and (fx= mp 3) (fx= opc 33)))))
+                       (use-v (vex-vvvv-p mp pp opc mem))
                        (has-ib (not (fx= (fxand cls 65536) 0)))
                        (st-p (not (fx= (fxand cls 131072) 0)))
                        (end (if has-ib (fx+ (MemOp-next m) 1) (MemOp-next m))))
                   (cond
                     ((fx> end lim) (res/Err "x64_dec: truncated VEX imm8"))
-                    ((and (fx= op0 (OP-VLDMXCSR)) (not (and mem (in? (MemOp-reg m) 2 3))))
+                    ((not (or use-v (fx= vvvv 0)))
+                     (res/Err (cat "x64_dec: non-zero vvvv (#UD) on VEX op without that operand at " (str off))))
+                    ((and mx (not (and mem (in? (MemOp-reg m) 2 3))))
                      (res/Err (cat "x64_dec: invalid VEX 0F AE subop at " (str off))))
                     ((and (fx= op0 (OP-VINT)) (fx= opc 114) (or mem (not (fx= (MemOp-reg m) 4))))
                      (res/Err (cat "x64_dec: invalid VEX 0F 72 subop or memory operand at " (str off))))
                     ((and (fx= op0 (OP-VSHUF)) (fx= opc 197) mem)
                      (res/Err (cat "x64_dec: vpextrw 0F C5 forbids memory operand at " (str off))))
                     (t
-                     (let* ((op (if (and (fx= op0 (OP-VLDMXCSR)) (fx= (MemOp-reg m) 3)) (OP-VSTMXCSR) op0))
-                            (dst (cond
-                                   ((fx= op (OP-VINT)) (if (fx= opc 114) vvvv (MemOp-reg m)))
-                                   ((fx= op (OP-VMOV)) (if (and st-p (not mem)) (MemOp-rm m) (MemOp-reg m)))
-                                   ((and (fx= op (OP-VSHUF)) (or (fx= opc 22) (and (fx= mp 3) (fx= opc 25))))
-                                    (MemOp-rm m))
-                                   (t (MemOp-reg m)))))
+                     (let* ((op (if (and mx (fx= (MemOp-reg m) 3)) (OP-VSTMXCSR) op0))
+                            (sh (and (fx= op0 (OP-VINT)) (fx= opc 114)))) ;; vpsrad vvvv, rm, imm8
+                       ;; A store form writes ModRM.rm (-1 in memory) and reads ModRM.reg; all others the other way round
                        (check-redzone
-                         (mk-mem-insn off end op 3072 dst vvvv (MemOp-rm m) (if m32 4 (fxand (fxshr cls 8) 255)) pp m
+                         (mk-mem-insn off end op (if (fx= vl 1) (fx+ (IS-YMM) 3072) 3072) (cond (mx -1) (sh vvvv) (st-p (MemOp-rm m)) (t (MemOp-reg m)))
+                                      (if (and use-v (not sh)) vvvv -1) (if (and st-p (not mx)) (MemOp-reg m) (MemOp-rm m))
+                                      (fxand (fxshr cls 8) 255) pp m
                                       (and mem (or st-p (fx= op (OP-VSTMXCSR))))
                                       (if has-ib (byte bs (MemOp-next m)) 0) opc)
                          (MODE-DIRECT))))))))))))))
 
   ;; ---- Legacy / REX GPR & Baseline SSE2 Decoders ----
-
-  ;; GPR touched by an 8-bit register operand: without REX, encodings 4..7 are AH, CH, DH, BH (rax..rbx bits 8..15).
-  (def- byte-reg ((r i64) (rx i64)) -> i64
-    (if (and (fx= rx 0) (fx>= r 4) (fx<= r 7)) (fx- r 4) r))
 
   ;; Decode 2-byte `0F xx` instructions (GPR `0F` ops in all modes; baseline SSE2 ops ONLY in non-direct modes).
   ;; `rx` is the whole REX byte, or 0 without one.
@@ -438,20 +441,19 @@
           ;; `setcc r/m8` (`0F 90..9F`)
           ((and plain (in? opc (144 159)))
            (modrm m
-             (gpr-insn off m 0 (OP-SETCC) (byte-reg (MemOp-rm m) rx) -1 1 (fx- opc 144) (MemOp-mem m) 0 opc mode)))
+             (gpr-insn off m rx 0 (OP-SETCC) (MemOp-rm m) -1 1 (fx- opc 144) (MemOp-mem m) 0 opc mode)))
           ;; `cmovcc r, r/m` (`0F 40..4F`)
           ((and plain (in? opc (64 79)))
-           (modrm m (gpr-insn off m 0 (OP-CMOVCC) (MemOp-reg m) (MemOp-rm m) wb (fx- opc 64) nil 0 opc mode)))
+           (modrm m (gpr-insn off m rx 0 (OP-CMOVCC) (MemOp-reg m) (MemOp-rm m) wb (fx- opc 64) nil 0 opc mode)))
           ;; `imul r, r/m` (`0F AF`) and `bsr r, r/m` (`0F BD`, strictly NO `F3` which would be `lzcnt`!)
           ((and plain (in? opc 175 189))
            (modrm m
-             (gpr-insn off m 0 (if (fx= opc 175) (OP-IMUL) (OP-BSR)) (MemOp-reg m) (MemOp-rm m) wb -1 nil 0 opc mode)))
+             (gpr-insn off m rx 0 (if (fx= opc 175) (OP-IMUL) (OP-BSR)) (MemOp-reg m) (MemOp-rm m) wb -1 nil 0 opc mode)))
           ;; `movzx` (`0F B6`/`B7`) and `movsx` (`0F BE`/`BF`)
           ((and plain (in? opc 182 183 190 191))
            (modrm m
-             (let ((is8 (in? opc 182 190)))
-               (gpr-insn off m 0 (if (fx>= opc 190) (OP-MOVSX) (OP-MOVZX)) (MemOp-reg m)
-                         (if is8 (byte-reg (MemOp-rm m) rx) (MemOp-rm m)) (if is8 1 2) -1 nil 0 opc mode))))
+             (gpr-insn off m rx 0 (if (fx>= opc 190) (OP-MOVSX) (OP-MOVZX)) (MemOp-reg m) (MemOp-rm m)
+                       (if (in? opc 182 190) 1 2) -1 nil 0 opc mode)))
           ;; Multi-byte NOP (`0F 1F /0`)
           ((and (fx= opc 31) (fx= pp 0))
            (modrm m
@@ -465,46 +467,100 @@
           ((not (fx= mode (MODE-DIRECT))) (decode-0f-sse2 bs off p1 lim opc pp has-66 rx))
           (t (res/Err (cat "x64_dec: disallowed 0F opcode " (str opc) " at " (str off))))))))
 
-  ;; Decode baseline x86-64-v1 SSE2 `0F xx` instructions (`MODE-SSE2` / `MODE-DISP` / `MODE-WRAP` ONLY).
-  ;; Strictly rejects `0F 38`/`0F 3A` (SSSE3/SSE4), SSE3 opcodes, `movnt*`, `*fence`, `syscall`/`ud2`/`rdtsc`.
-  (def- decode-0f-sse2 ((bs str) (off i64) (p1 i64) (lim i64) (opc i64) (pp i64) (has-66 bool) (rx i64))
-      -> (res/Result DecInsn str)
+  ;; Classify an x86-64-v1 (SSE, SSE2) `0F` opcode with mandatory prefix `pp` (`VEX.pp` numbering) into a `vcls` word, or
+  ;; `-1`. The width is that of the memory operand, or of the GPR operand of `movd`/`movq` and `cvtsi2ss`/`sd` (`wb`).
+  ;; Of the valid SSE2 opcodes, `movnt*` and `maskmovdqu` (`66 0F F7`, a store through the implicit rdi) are left out on
+  ;; purpose. Every other prefix and opcode pair left out is MMX, SSE3 or later, or `#UD`.
+  (def- sse2-class ((pp i64) (opc i64) (wb i64)) -> i64
+    (let ((pp01 (in? pp 0 1)) (pp23 (in? pp 2 3)) (wp (pp-width pp)))
+      (cond
+        ;; Load and store pairs of movups/upd/ss/sd, movlps/lpd and movhps/hpd, movaps/apd, movdqa/dqu
+        ((in? opc 16 17) (vcls (OP-SSE2-MOV) wp 0 (fx- opc 16)))
+        ((and (in? opc 18 19 22 23) pp01) (vcls (OP-SSE2-MOV) 8 0 (fxand opc 1)))
+        ((and (in? opc 40 41) pp01) (vcls (OP-SSE2-MOV) 16 0 (fx- opc 40)))
+        ((and (in? opc 111 127) (in? pp 1 2)) (vcls (OP-SSE2-MOV) 16 0 (if (fx= opc 127) 1 0)))
+        ;; `66 0F 6E`/`7E` movd/movq xmm, r/m and r/m, xmm; `F3 0F 7E` movq xmm, xmm/m64; `66 0F D6` movq xmm/m64, xmm
+        ((and (in? opc 110 126) (fx= pp 1)) (vcls (OP-SSE2-MOV) wb 0 (if (fx= opc 126) 1 0)))
+        ((and (fx= opc 126) (fx= pp 2)) (vcls (OP-SSE2-MOV) 8 0 0))
+        ((and (fx= opc 214) (fx= pp 1)) (vcls (OP-SSE2-MOV) 8 0 1))
+        ;; unpcklps/pd, unpckhps/pd
+        ((and (in? opc 20 21) pp01) (vcls (OP-SSE2-MOV) 16 0 0))
+        ;; cvtsi2ss/sd, then cvt(t)ss2si and cvt(t)sd2si (the `66` and plain forms are MMX), movmskps/pd
+        ((and (fx= opc 42) pp23) (vcls (OP-SSE2-FP) wb 0 0))
+        ((and (in? opc 44 45) pp23) (vcls (OP-SSE2-FP) wp 0 0))
+        ((and (fx= opc 80) pp01) (vcls (OP-SSE2-FP) 16 0 0))
+        ((and (in? opc 46 47) pp01) (vcls (OP-SSE2-CMP) (if (fx= pp 0) 4 8) 0 0)) ;; ucomiss/sd, comiss/sd
+        ;; sqrt/add/mul/sub/min/div/max; rsqrt/rcp (ps, ss); and/andn/or/xor (ps, pd)
+        ((or (in? opc 81 88 89 (92 95)) (and (in? opc 82 83) (in? pp 0 2)) (and (in? opc (84 87)) pp01))
+         (vcls (OP-SSE2-FP) wp 0 0))
+        ;; cvtps2pd (m64), cvtpd2ps, cvtss2sd, cvtsd2ss; cvtdq2ps, cvtps2dq, cvttps2dq; cvttpd2dq, cvtdq2pd (m64), cvtpd2dq
+        ((fx= opc 90) (vcls (OP-SSE2-FP) (if (fx= pp 0) 8 wp) 0 0))
+        ((and (fx= opc 91) (not (fx= pp 3))) (vcls (OP-SSE2-FP) 16 0 0))
+        ((and (fx= opc 230) (not (fx= pp 0))) (vcls (OP-SSE2-FP) (if (fx= pp 2) 8 16) 0 0))
+        ;; With an imm8: cmpps/pd/ss/sd, shufps/pd, pshufd/hw/lw, pinsrw/pextrw, packed shifts by a count
+        ((fx= opc 194) (vcls (OP-SSE2-INT) wp 1 0))
+        ((or (and (fx= opc 198) pp01) (and (fx= opc 112) (not (fx= pp 0)))) (vcls (OP-SSE2-INT) 16 1 0))
+        ((not (fx= pp 1)) -1) ((in? opc 196 197) (vcls (OP-SSE2-INT) 2 1 0))
+        ((in? opc (113 115)) (vcls (OP-SSE2-INT) 16 1 0))
+        ;; Packed integer ops, pmovmskb
+        ((in? opc (96 109) (116 118) (209 213) (215 229) (232 239) (241 246) (248 254)) (vcls (OP-SSE2-INT) 16 0 0))
+        (t -1))))
+
+  ;; True when a classified SSE2 opcode has the operand form that ModRM selects: memory (`mem`) or register, and the
+  ;; `reg` field `sub` of a shift by a count. Every other form is `#UD`.
+  (def- sse2-form-p ((pp i64) (opc i64) (mem bool) (sub i64)) -> bool
     (cond
-      ;; Explicitly reject SSE3 (`F2 0F 12/D0/F0`, `F3 0F 12/16`, `66 0F 7C/7D/D0`), SSSE3/SSE4 (`0F 38`, `0F 3A`),
-      ;; `movnt*` (`0F 2B`, `0F C3`, `0F E7`), `syscall` (`05`), `sysenter` (`34`), `ud2` (`0B`), `rdtsc` (`31`).
-      ((in? opc 56 58 43 195 231 5 52 11 49)
-       (res/Err (cat "x64_dec: forbidden non-SSE2/privileged 0F opcode " (str opc) " at " (str off))))
-      ;; `stmxcsr` / `ldmxcsr` (`0F AE /2, /3`, rejecting `/5,/6,/7` lfence/mfence/sfence!)
-      ((and (fx= opc 174) (fx= pp 0) (not has-66))
-       (modrm m
-         (if (and (MemOp-mem m) (in? (MemOp-reg m) 2 3))
-           (sse-insn off m 0 (if (fx= (MemOp-reg m) 2) (OP-LDMXCSR) (OP-STMXCSR)) -1 -1 4 (fx= (MemOp-reg m) 3) 0 opc)
-           (res/Err (cat "x64_dec: forbidden 0F AE subop (fence/fxsave) at " (str off))))))
-      ;; `0F 1E FA` (`endbr64` if emitted by system gcc, safe 4-byte NOP on non-CET)
-      ((and (fx= opc 30) (fx= pp 2) (fx< p1 lim) (fx= (byte bs p1) 250))
-       (bare-insn off (fx+ p1 1) (OP-NOP) opc))
-      ;; SSE2 moves (`10/11/12/13/14/15/16/17/28/29/6E/6F/7E/7F/D6`) -- reject SSE3 `F2 12`, `F3 12/16`!
-      ((and (in? opc (16 23) 40 41 110 111 126 127 214)
-            (not (and (fx= opc 18) (in? pp 2 3))) (not (and (fx= opc 22) (fx= pp 2))))
-       (modrm m
-         (sse-insn off m 0 (OP-SSE2-MOV) (MemOp-reg m) (MemOp-rm m) (pp-width pp)
-                   (in? opc 17 19 23 41 126 127 214) 0 opc)))
-      ;; SSE2 FP arith/cmp/cvt (`2A/2C/2D/2E/2F/50..5F`)
-      ((in? opc 42 (44 47) (80 95))
-       (modrm m
-         (sse-insn off m 0 (if (in? opc 46 47) (OP-SSE2-CMP) (OP-SSE2-FP)) (MemOp-reg m) (MemOp-rm m) 16 nil 0 opc)))
-      ;; SSE2 `cmpss/sd/ps/pd` (`C2`) & `shufps/pd` (`C6`) & `pshufd/lw/hw` (`70`) & `pextrw`/`pinsrw` (`C4/C5`) & shifts (`71/72/73`)
-      ((or (in? opc 194 198 112 196 197) (and has-66 (in? opc (113 115))))
-       (modrm m
-         (if (fx>= (MemOp-next m) lim) (res/Err "x64_dec: truncated SSE2 imm8")
-           (sse-insn off m 1 (OP-SSE2-INT) (MemOp-reg m) (MemOp-rm m) 16 nil (byte bs (MemOp-next m)) opc))))
-      ;; SSE2 packed integer (`66 0F 60..6D, 74..76, D1..D5, D7..DF, E0..E6, E8..FF` -- rejecting `E7` movntdq & `7C/7D/D0` SSE3!)
-      ((and has-66 (in? opc (96 109) (116 118) (209 213) (215 230) (232 255)))
-       (modrm m (sse-insn off m 0 (OP-SSE2-INT) (MemOp-reg m) (MemOp-rm m) 16 nil 0 opc)))
-      ;; Baseline GPR `bswap` (`0F C8..CF`); no `bt`/`shld`/`shrd`/`xadd`/`cmpxchg`!
-      ((and (in? opc (200 207)) (fx= pp 0) (not has-66))
-       (ok-insn off p1 (OP-ALU) (low-reg opc rx) -1 (if (fx= (fxand rx 8) 0) 4 8) -1 0 -1 opc))
-      (t (res/Err (cat "x64_dec: disallowed SSE2 0F opcode " (str opc) " at " (str off))))))
+      ((in? opc 19 23) mem)                                    ;; movlps/lpd, movhps/hpd stores
+      ((in? opc 18 22) (or mem (fx= pp 0)))                    ;; the register forms are movhlps and movlhps
+      ((in? opc 80 197 215) (not mem))                         ;; movmskps/pd, pextrw, pmovmskb
+      ((in? opc 113 114) (and (not mem) (in? sub 2 4 6)))      ;; psrl, psra, psll (words, dwords)
+      ((fx= opc 115) (and (not mem) (in? sub 2 3 6 7)))        ;; psrlq, psrldq, psllq, pslldq
+      (t t)))
+
+  ;; Decode an x86-64-v1 SSE2 instruction with class word `cls` of `sse2-class`. `dst` is the operand written (the GPR of
+  ;; `movd r, xmm`, -1 for a store) and `src1` the operand read. The CPU ignores REX.W where the opcode does not use it, so
+  ;; `F3 REX.W 0F 7E` is the valid `movq xmm, xmm/m64` and decodes as one.
+  (def- decode-sse2-op ((bs str) (off i64) (p1 i64) (lim i64) (opc i64) (pp i64) (rx i64) (cls i64)) -> (res/Result DecInsn str)
+    (modrm m
+      (let* ((mem (MemOp-mem m)) (reg (MemOp-reg m)) (rm (MemOp-rm m))
+             (st (not (fx= (fxand cls 131072) 0))) (il (fxand (fxshr cls 16) 1))
+             (end (fx+ (MemOp-next m) il)))
+        (cond
+          ((not (sse2-form-p pp opc mem (fxand reg 7)))
+           (res/Err (cat "x64_dec: invalid SSE2 operand form of 0F opcode " (str opc) " at " (str off))))
+          ((fx> end lim) (res/Err "x64_dec: truncated SSE2 imm8"))
+          ((and (fx= opc 194) (fx> (byte bs (MemOp-next m)) 7))
+           (res/Err (cat "x64_dec: SSE2 compare predicate above 7 is not allowlisted at " (str off))))
+          (t (res/Ok (mk-mem-insn off end (fxand cls 255) 1024 (if (or st (in? opc (113 115))) rm reg) (if st reg rm) -1
+                                  (fxand (fxshr cls 8) 255) pp m (and mem st) (if (fx= il 0) 0 (byte bs (MemOp-next m))) opc)))))))
+
+  ;; Decode the `0F xx` instructions of `MODE-SSE2`, `MODE-DISP` and `MODE-WRAP` only: x86-64-v1 SSE2 and a few GPR ops.
+  ;; Rejects `0F 38`/`0F 3A` (SSSE3, SSE4), SSE3, MMX, `movnt*`, `*fence`, `syscall`/`ud2`/`rdtsc`.
+  (def- decode-0f-sse2 ((bs str) (off i64) (p1 i64) (lim i64) (opc i64) (pp0 i64) (has-66 bool) (rx i64))
+      -> (res/Result DecInsn str)
+    (let* ((pp (if has-66 1 pp0)) (wb (if (fx= (fxand rx 8) 0) 4 8)) (cls (sse2-class pp opc wb)))
+      (cond
+        ((fx>= cls 0) (decode-sse2-op bs off p1 lim opc pp rx cls))
+        ;; `ldmxcsr` / `stmxcsr` (`0F AE /2, /3`, rejecting `/5,/6,/7` lfence/mfence/sfence!)
+        ((and (fx= opc 174) (fx= pp 0))
+         (modrm m
+           (let ((sub (fxand (MemOp-reg m) 7)))
+             (if (and (MemOp-mem m) (in? sub 2 3))
+               (res/Ok (mk-mem-insn off (MemOp-next m) (if (fx= sub 2) (OP-LDMXCSR) (OP-STMXCSR)) 1024 -1 -1 -1 4 0 m
+                                    (fx= sub 3) 0 opc))
+               (res/Err (cat "x64_dec: forbidden 0F AE subop (fence/fxsave) at " (str off)))))))
+        ;; `0F 1E FA` (`endbr64` if emitted by system gcc, safe 4-byte NOP on non-CET)
+        ((and (fx= opc 30) (fx= pp 2) (fx< p1 lim) (fx= (byte bs p1) 250))
+         (bare-insn off (fx+ p1 1) (OP-NOP) opc))
+        ;; `bt r, r` (`0F A3`) reads both registers and writes only EFLAGS. A memory `bt` indexes past its operand, so only
+        ;; the register form is allowed; `bt r, imm8`, `bts`/`btr`/`btc`, `shld`/`shrd`, `xadd` and `cmpxchg` are left out.
+        ((and (fx= opc 163) (fx= pp 0))
+         (modrm m
+           (if (MemOp-mem m) (res/Err (cat "x64_dec: disallowed memory operand of bt at " (str off)))
+             (ok-insn off (MemOp-next m) (OP-BT) (MemOp-rm m) (MemOp-reg m) wb -1 0 -1 opc))))
+        ;; Baseline GPR `bswap` (`0F C8..CF`)
+        ((and (in? opc (200 207)) (fx= pp 0)) (ok-insn off p1 (OP-ALU) (low-reg opc rx) -1 wb -1 0 -1 opc))
+        (t (res/Err (cat "x64_dec: disallowed SSE2 0F opcode " (str opc) " at " (str off)))))))
 
   ;; GPR named by the low 3 bits of `opc` and `REX.B`.
   (def- low-reg ((opc i64) (rx i64)) -> i64 (fxor (fxshl (fxand rx 1) 3) (fxand opc 7)))
@@ -534,7 +590,7 @@
         ;; `mov r8, imm8` (`B0..B7` in SSE2)
         ((and (in? opc (176 183)) sse n66)
          (if (fx>= p1 lim) (res/Err "x64_dec: truncated mov r8 imm8")
-           (ok-insn off (fx+ p1 1) (OP-MOV) rd -1 1 -1 (byte bs p1) -1 opc)))
+           (gpr-insn off (make-MemOp p1 0 nil -1 (NO-MEM) 0 -1) rx 1 (OP-MOV) rd -1 1 -1 nil (byte bs p1) opc mode)))
         ;; `mov r, imm` / `movabs r64, imm64` (`B8..BF`, `66 B8..BF` = imm16 in SSE2)
         ((and (in? opc (184 191)) (or n66 sse))
          (let ((end (fx+ p1 wb)))
@@ -567,8 +623,8 @@
         ;; `mov r/m, r` (`89`, `66 89` for 16-bit store) & `mov r, r/m` (`8B`) & 8-bit `mov` (`88`/`8A` in SSE2)
         ((or (in? opc 137 139) (and sse (in? opc 136 138)))
          (modrm m
-           (if (fx< opc 138) (gpr-insn off m 0 (OP-MOV) (MemOp-rm m) (MemOp-reg m) opw -1 (MemOp-mem m) 0 opc mode)
-             (gpr-insn off m 0 (OP-MOV) (MemOp-reg m) (MemOp-rm m) opw -1 nil 0 opc mode))))
+           (if (fx< opc 138) (gpr-insn off m rx 0 (OP-MOV) (MemOp-rm m) (MemOp-reg m) opw -1 (MemOp-mem m) 0 opc mode)
+             (gpr-insn off m rx 0 (OP-MOV) (MemOp-reg m) (MemOp-rm m) opw -1 nil 0 opc mode))))
         ;; `mov r/m, imm` (`C7 /0`, `66 C7 /0` imm16 & `C6 /0` imm8 in SSE2)
         ((or (and (fx= opc 199) ok66) (and sse (fx= opc 198)))
          (modrm m
@@ -576,7 +632,7 @@
              (cond
                ((not (fx= (MemOp-reg m) 0)) (res/Err (cat "x64_dec: invalid C7/C6 subop at " (str off))))
                ((fx> (fx+ (MemOp-next m) il) lim) (res/Err "x64_dec: truncated mov imm"))
-               (t (gpr-insn off m il (OP-MOV) (MemOp-rm m) -1 opw -1 (MemOp-mem m)
+               (t (gpr-insn off m rx il (OP-MOV) (MemOp-rm m) -1 opw -1 (MemOp-mem m)
                             (if (fx= opc 198) (byte bs (MemOp-next m)) (rd-imm bs (MemOp-next m) iw)) opc mode))))))
         ;; `lea r64, m` (`8D`)
         ((and (fx= opc 141) n66)
@@ -584,16 +640,16 @@
            (if (not (MemOp-mem m)) (res/Err (cat "x64_dec: lea requires memory operand at " (str off)))
              (res/Ok (mk-mem-insn off (MemOp-next m) (OP-LEA) 0 (MemOp-reg m) -1 -1 wb -1 m nil 0 opc)))))
         ;; `movsxd r64, r/m32` (`63`)
-        ((and (fx= opc 99) n66) (modrm m (gpr-insn off m 0 (OP-MOVSX) (MemOp-reg m) (MemOp-rm m) 4 -1 nil 0 opc mode)))
+        ((and (fx= opc 99) n66) (modrm m (gpr-insn off m rx 0 (OP-MOVSX) (MemOp-reg m) (MemOp-rm m) 4 -1 nil 0 opc mode)))
         ;; `test r/m, r` (`85`, `66 85` & `84` in SSE2)
         ((or (and (fx= opc 133) ok66) (and sse (fx= opc 132)))
-         (modrm m (gpr-insn off m 0 (OP-TEST) (MemOp-rm m) (MemOp-reg m) opw -1 nil 0 opc mode)))
+         (modrm m (gpr-insn off m rx 0 (OP-TEST) (MemOp-rm m) (MemOp-reg m) opw -1 nil 0 opc mode)))
         ;; `imul r, r/m, imm8/imm32` (`6B`/`69`)
         ((and (in? opc 107 105) n66)
          (modrm m
            (let ((il (if (fx= opc 107) 1 4)))
              (if (fx> (fx+ (MemOp-next m) il) lim) (res/Err "x64_dec: truncated imul imm")
-               (gpr-insn off m il (OP-IMUL) (MemOp-reg m) (MemOp-rm m) wb -1 nil
+               (gpr-insn off m rx il (OP-IMUL) (MemOp-reg m) (MemOp-rm m) wb -1 nil
                          (rd-imm bs (MemOp-next m) il) opc mode)))))
         ;; Primary ALU `add/or/and/sub/xor/cmp` (`01/03/09/0B/21/23/29/2B/31/33/39/3B`, plus `adc`/`sbb` & byte ops in SSE2)
         ((or (in? opc 1 9 33 41 49 57)
@@ -601,14 +657,14 @@
          (modrm m
            (let* ((alu (fxshr opc 3)) (op (if (fx= alu 7) (OP-CMP) (OP-ALU))))
              (if (fx= (fxand opc 2) 0)
-               (gpr-insn off m 0 op (MemOp-rm m) (MemOp-reg m) opw -1 (and (not (fx= alu 7)) (MemOp-mem m)) 0 alu mode)
-               (gpr-insn off m 0 op (MemOp-reg m) (MemOp-rm m) opw -1 nil 0 alu mode)))))
+               (gpr-insn off m rx 0 op (MemOp-rm m) (MemOp-reg m) opw -1 (and (not (fx= alu 7)) (MemOp-mem m)) 0 alu mode)
+               (gpr-insn off m rx 0 op (MemOp-reg m) (MemOp-rm m) opw -1 nil 0 alu mode)))))
         ;; Immediate ALU `81`/`83` (and `66 81`/`66 83`/`80` in SSE2)
         ((or (and (in? opc 129 131) ok66) (and sse (fx= opc 128)))
          (modrm m
            (let ((alu (fxand (MemOp-reg m) 7)) (il (if (fx= opc 129) iw 1)))
              (if (fx> (fx+ (MemOp-next m) il) lim) (res/Err "x64_dec: truncated ALU imm")
-               (gpr-insn off m il (if (fx= alu 7) (OP-CMP) (OP-ALU)) (MemOp-rm m) -1 opw -1
+               (gpr-insn off m rx il (if (fx= alu 7) (OP-CMP) (OP-ALU)) (MemOp-rm m) -1 opw -1
                          (and (not (fx= alu 7)) (MemOp-mem m)) (rd-imm bs (MemOp-next m) il) alu mode)))))
         ;; Delegate shifts, Group 3 (`F7`/`F6`), short accumulator ops, and `FF /0,/1`
         (t (decode-gpr-grp bs off p1 lim mode opc ok66 rx wb opw iw sse)))))
@@ -626,7 +682,7 @@
              ((not (or (in? sub 4 5 7) (and sse (in? sub 0 1))))
               (res/Err (cat "x64_dec: disallowed shift subop " (str sub) " at " (str off))))
              ((and has-ib (fx>= (MemOp-next m) lim)) (res/Err "x64_dec: truncated shift imm8"))
-             (t (gpr-insn off m (if has-ib 1 0) (OP-SHIFT) (MemOp-rm m) -1 opw -1 (MemOp-mem m)
+             (t (gpr-insn off m rx (if has-ib 1 0) (OP-SHIFT) (MemOp-rm m) -1 opw -1 (MemOp-mem m)
                           (cond (has-ib (byte bs (MemOp-next m))) ((fx= opc 209) 1) (t -1)) sub mode))))))
       ;; Group 3 (`F7`: `test/not/neg/mul/imul/div/idiv`, `66 F7` & `F6` in SSE2)
       ((or (and (fx= opc 247) ok66) (and sse (fx= opc 246)))
@@ -635,14 +691,14 @@
            (cond
              ((and (fx= sub 0) (fx> (fx+ (MemOp-next m) il) lim)) (res/Err "x64_dec: truncated test imm"))
              ((fx= sub 0)
-              (gpr-insn off m il (OP-TEST) (MemOp-rm m) -1 opw -1 nil
+              (gpr-insn off m rx il (OP-TEST) (MemOp-rm m) -1 opw -1 nil
                         (fxand (rd-imm bs (MemOp-next m) il) (if (fx= il 1) 255 4294967295)) 0 mode))
              ((in? sub 2 3)
-              (gpr-insn off m 0 (if (fx= sub 2) (OP-NOT) (OP-NEG)) (MemOp-rm m) -1 opw -1 (MemOp-mem m) 0 sub mode))
+              (gpr-insn off m rx 0 (if (fx= sub 2) (OP-NOT) (OP-NEG)) (MemOp-rm m) -1 opw -1 (MemOp-mem m) 0 sub mode))
              ((or (in? sub 6 7) (and sse (in? sub 4 5)))
-              (gpr-insn off m 0
+              (gpr-insn off m rx 0
                         (cond ((fx= sub 4) (OP-MUL)) ((fx= sub 5) (OP-IMUL)) ((fx= sub 6) (OP-DIV)) (t (OP-IDIV)))
-                        0 (MemOp-rm m) wb -1 nil 0 sub mode))
+                        0 (MemOp-rm m) opw -1 nil 0 sub mode))
              (t (res/Err (cat "x64_dec: disallowed F7 subop " (str sub) " at " (str off))))))))
       ;; SSE2-only short-form accumulator imm ops (`04/0C/24/2C/34/3C` imm8, `05/0D/25/2D/35/3D/A9` imm32/16, `A8` imm8)
       ((and sse (in? opc 4 12 36 44 52 60 168 5 13 37 45 53 61 169))
@@ -653,7 +709,7 @@
       ((and sse (fx= opc 255))
        (modrm m
          (let ((sub (fxand (MemOp-reg m) 7)))
-           (if (in? sub 0 1) (gpr-insn off m 0 (OP-ALU) (MemOp-rm m) -1 wb -1 (MemOp-mem m) 1 sub mode)
+           (if (in? sub 0 1) (gpr-insn off m rx 0 (OP-ALU) (MemOp-rm m) -1 wb -1 (MemOp-mem m) 1 (if (fx= sub 0) 0 5) mode)
              (res/Err (cat "x64_dec: forbidden FF subop (indirect call/jmp) at " (str off)))))))
       (t (res/Err (cat "x64_dec: disallowed opcode " (str opc) " at " (str off))))))
 
@@ -689,9 +745,7 @@
                   (p1 (if (in? b0 102 242 243) (fx+ off 1) off)))
              (if (fx>= p1 lim)
                (res/Err (cat "x64_dec: truncated prefix at " (str off)))
-               (let* ((b1 (byte bs p1))
-                      (rx (if (in? b1 (64 79)) b1 0))
-                      (p2 (if (fx= rx 0) p1 (fx+ p1 1))))
+               (let* ((b1 (byte bs p1)) (rx (if (in? b1 (64 79)) b1 0)) (p2 (if (fx= rx 0) p1 (fx+ p1 1))))
                  (if (fx>= p2 lim)
                    (res/Err (cat "x64_dec: truncated REX prefix at " (str off)))
                    (let ((b2 (byte bs p2)))

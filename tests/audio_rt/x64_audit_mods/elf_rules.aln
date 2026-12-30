@@ -21,8 +21,9 @@
     (let* ((f (lambda ((sfx str)) -> str (cat "adsp_w1_gain_mix" sfx))) (pos (f "_position"))
            (txt (sec-of obj ".text")) (rel (sec-of obj ".rela.text")) (pm (sym-of obj "Lparam_meta"))
            (pre (fn-insns obj (f "_prefault") (dec/MODE-DIRECT)))
+           (ilea (find-idx-ins pre 0 (op-pred (dec/OP-LEA)))) (lea (nth (if (fx< ilea 0) 0 ilea) pre))
            (gnu (cat ".note.GNU-stack" (byte-str 0 1))))
-      (if (or (null txt) (null rel) (null pm) (null pre)) nil
+      (if (or (null txt) (null rel) (null pm) (null pre) (fx< ilea 0)) nil
         (bool-cases (lambda ((mut str) (why str)) -> bool (neg-elf p mut why))
           ((patch-shdr bs obj ".text" 8 7) "writable+executable ELF section: .text")
           ((patch-shdr bs obj ".text" 8 22) "invalid .text section attributes")
@@ -47,6 +48,9 @@
           ((mutate-reloc-sym bs obj "Lparam_meta" (sym-idx obj pos)) (cat "relocation must target .rodata, got " pos))
           ((mutate-reloc-sym bs obj "Lparam_meta" (sym-idx obj "Lx64_mxcsr_1f80")) "Lx64_mxcsr_1f80 must bind only vldmxcsr")
           ((mutate-reloc-sym bs obj "Lx64_mxcsr_1f80" (sym-idx obj "Lparam_meta")) "table symbol Lparam_meta must bind only lea")
+          ;; The lea without REX.W, and a store to the table
+          ((patch-text bs obj (dec/decinsn-off lea) (byte-str (fxxor (byte (od/decobj-text obj) (dec/decinsn-off lea)) 8) 1)) "table symbol Lparam_meta must bind only lea of 64 bits")
+          ((patch-text bs obj (fx+ (dec/decinsn-off lea) 1) (byte-str 137 1)) "forbidden RIP-relative write to .rodata symbol Lparam_meta")
           ;; `mov eax, [rcx + 64]` right after `lea rcx, [rip + Lparam_meta]`, a 64-byte table
           ((poke bs obj pre (fx+ (find-idx-ins pre 0 (op-pred (dec/OP-LEA))) 1) (list 139 65 64)) "table access out of bounds or write on Lparam_meta")
           ((poke bs obj (fn-insns obj (f "_process") (dec/MODE-DIRECT)) 18 (list 72 141 5 0 0 0 0)) "unrelocated RIP-relative instruction")
@@ -87,7 +91,9 @@
   ;; 16. Body rules of the direct ELF64 auditor: frame, stack, control flow, slab stores and publication order.
   (def t-rules-elf-bodies ((p sc/Program) (bs str) (obj od/DecObj)) -> bool
     (let* ((fi (lambda ((sfx str)) -> (list dec/DecInsn) (fn-insns obj (cat "adsp_w1_gain_mix" sfx) (dec/MODE-DIRECT))))
-           (ip (fi "_process")) (ii (fi "_process_interleaved")) (ir (fi "_ring_push_n")) (ie (fi "_prefault")) (io (fi "_position"))
+           (ip (fi "_process")) (ii (fi "_process_interleaved")) (ir (fi "_ring_push_n")) (ie (fi "_prefault")) (io (fi "_position")) (is (fi "_param_set"))
+           (ips (find-idx-ins is 0 (lambda ((i dec/DecInsn)) -> bool
+                  (and (dec/decinsn-mem-write i) (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-idx i) 0)))))
            ;; Write into the body of a function, past its prologue and argument moves
            (pr (lambda ((xs (list i64))) -> str (poke bs obj ip 18 xs)))
            (rg (lambda ((xs (list i64))) -> str (poke bs obj ir 11 xs)))
@@ -128,12 +134,16 @@
           ((pr (list 131 193 1 15 130 247 255 255 255)) "unguarded or non-advancing loop back-edge")
           ((poke bs obj ie 8 (list 137 7)) "forbidden non-stack store in _prefault")
           ((poke bs obj io 8 (list 137 70 4)) "illegal/OOB store in _position")
+          ((poke bs obj io 8 (list 72 137 198)) "_position overwrites arg rsi")
           ((poke bs obj io ist (list 144)) "_position must perform exactly one 4-byte store to [rsi+0]")
           ((patch-text bs obj (fx+ (dec/decinsn-off (nth imax ip)) 3) (le32 129)) "missing frames <= max_frames bound check")
           ((poke bs obj ip (test-reg 12) (list 72 133 219)) "missing host in NULL guard")
           ((poke bs obj ip (test-reg 13) (list 72 133 219)) "missing host out NULL guard")
           ((poke bs obj ii 18 (list 73 139 4 36)) "_process_interleaved must not dereference planar pointer array")
           ((rg (st 16777216)) "out-of-slab [rbx] store")
+          ((rg (list 141 139 8 1 0 0)) "forbidden 32-bit lea [rbx]")
+          ;; `mov [rbx + rax*8], ...` in place of the store at the validated offset rax
+          ((poke bs obj is ips (list 137 20 195)) "forbidden header store")
           (no-prod "_ring_push_n missing prod @ 128 publication")
           ;; An 8-byte `prod` store also writes the word after it
           ((patch-text bs obj (dec/decinsn-off (nth (slab-store-idx ir 128) ir)) (byte-str 76 1)) "_ring_push_n missing prod @ 128 publication")

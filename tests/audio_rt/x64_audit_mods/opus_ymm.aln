@@ -12,9 +12,9 @@
   (import audio_rt.x64_obj_dec :as od)
   (import audio_rt.emit_x64 :as ex64)
   (import audio_rt.emit_x64_vec :as vec)
-  (import compiler.check_helpers :only (bool-cases bytes-of))
+  (import compiler.check_helpers :only (bool-cases bytes-of must-ok))
   (import x64_audit_mods.x64_common :only (sym-of span-insns sym-insns find-insn-off))
-  (import x64_audit_mods.patch :only (must-reject rejects patch-text patch-rodata with-elf str-to-bytes patch-span-nop))
+  (import x64_audit_mods.patch :only (must-reject rejects patch-text patch-rodata with-elf neg-coff swap-text str-to-bytes patch-span-nop))
 
   ;; 10. Opus H3/H5 seals: VEX `vmovd esp, xmm0`, mid-body `mov rbx, rax`, and `_ring_push_n` header store `[rbx+0]`.
   (def t-mutants-opus-h3-h5 () -> bool
@@ -119,10 +119,15 @@
                       (b1 (if (fx< p14-off 0) 0 (byte (od/decobj-text obj) (fx+ p14-off 1))))
                       (m-pin16 (if (fx< p14-off 0) ""
                                  (patch-text bs obj (fx+ p14-off 1) (bytes-of (list (fxxor b1 4)))))))
-                 (and (fx>= p14-off 0) (must-reject p-pin m-pin16)))))))
+                 (and (fx>= p14-off 0) (must-reject p-pin m-pin16))))))
+           ;; The same narrowed `vmovdqa ymm14, [rip + disp32]` in the Windows object
+           (pin-coff
+             (must-ok (ex64/emit-x64-coff p-pin) (lambda ((bs str)) -> bool
+               (neg-coff p-pin (swap-text bs (bytes-of (list 197 125 111 53)) (bytes-of (list 197 121 111 53)))
+                         "16B pinned xmm14/15 read by 32B YMM op")))))
       (and (bool-cases (lambda ((st ir/Step)) -> bool (null (vec/step-try-widen-vec8 st)))
                       (st-inv) (st-raw) (st-dup) (st-shd))
-           pin-ok)))
+           pin-ok pin-coff)))
 
   ;; M6-6 MEDIUM regression: verify `try-bulk-readout` accepts clean clamp-mode ring readout, rejects when another step
   ;; mutates the clamp cursor (e.g. `idx := -2`), rejects `io_out` aliasing, and produces clean audited ELF!

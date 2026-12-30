@@ -64,7 +64,7 @@
            (make-WalkState rsp (map-put regs r -999) xmms (map-put stk (fx+ rsp d) (or (map-get regs r) -1)))))
         ((and (fx= op (dec/OP-VMOV)) (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
               (fx= (dec/decinsn-mem-base ins) 4))
-         (let ((x (dec/decinsn-dst ins)) (d (dec/decinsn-mem-disp ins)))
+         (let ((x (dec/decinsn-src2 ins)) (d (dec/decinsn-mem-disp ins)))
            (make-WalkState rsp regs (map-put xmms x -888) (map-put stk (fx+ rsp d) (or (map-get xmms x) -1)))))
         (t st))))
 
