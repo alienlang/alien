@@ -928,6 +928,157 @@
          (check (fx= (ok (sk/cms-estimate c1d 5)) 2) "l15 cms duplicate weighted adds accumulate")
          (check (equal (ok (sk/cms-sum-range cz 0 10)) 0) "l15 empty cms range sums zero"))))
 
+;; Compare every lane of two digest states by bits, so signed zeros count.
+(def- td-same? ((a f64-vec) (b f64-vec)) -> bool
+  (equal (bytes-from-tvec a 0 (len a)) (bytes-from-tvec b 0 (len b))))
+
+;; Merge a c=10 fixture, given from lane 2 on, with an empty digest: that sorts and groups its slots.
+(def- td-regroup ((xs (list f64))) -> f64-vec
+  (let ((z (ok (sk/td-new 10)))) (ok (sk/td-merge (td-cdf-fixture (f64-vec-scale z 1.0) xs 2) z))))
+
+;; Compaction sorts any run layout, joins equal means exactly and keeps the sign of the later zero.
+(def- td-grouping-checks () -> bool
+  (let* ((z (ok (sk/td-new 10)))
+         (sorted (td-cdf-fixture (f64-vec-scale z 1.0) '(5.0 14.0 2.0 3.0 1.0 5.0 1.0 5.0 2.0 1.0 3.0 5.0 4.0 2.0 5.0 1.0) 2))
+         (plus (td-cdf-fixture (f64-vec-scale z 1.0) '(1.0 1.0 0.0 0.0 0.0 0.0 0.0 1.0) 2)) (minus (put plus 8 -0.0)))
+    (and (check (td-same? sorted (td-regroup '(5.0 14.0 2.0 3.0 1.0 5.0 1.0 5.0 2.0 1.0 3.0 5.0 4.0 2.0 5.0 1.0))) "sorted slots stay")
+         (check (td-same? sorted (td-regroup '(5.0 14.0 2.0 3.0 1.0 5.0 5.0 1.0 4.0 2.0 3.0 5.0 2.0 1.0 1.0 5.0))) "descending slots sort")
+         (check (td-same? sorted (td-regroup '(7.0 14.0 2.0 3.0 1.0 5.0 3.0 1.0 1.0 2.0 2.0 1.0 1.0 3.0 5.0 1.0 4.0 2.0 3.0 4.0)))
+           "equal means join across runs")
+         (check (td-same? sorted (td-regroup '(6.0 14.0 2.0 3.0 1.0 5.0 2.0 1.0 3.0 5.0 5.0 1.0 1.0 2.0 4.0 2.0 1.0 3.0)))
+           "an unpaired last run is kept")
+         (check (= (f64->bits (at (ok (sk/td-merge minus plus)) 8)) (f64->bits -0.0)) "the left digest holds the later slots")
+         (check (= (f64->bits (at (ok (sk/td-merge plus minus)) 8)) 0) "the later positive zero wins")
+         (check (f64= (at (ok (sk/td-merge plus (put plus 9 -1.0))) 9) -2.0) "an approximate tie stays approximate")
+         (check (f64= (at (ok (sk/td-merge (put plus 9 -1.0) plus)) 9) -2.0) "an approximate tie stays approximate on the left"))))
+
+;; One valid state and its queries under a fault must give the same exact message from every reader.
+(def- td-fault-is? ((v f64-vec) (i i64) (x f64) (why str)) -> bool
+  (let ((d (put v i x)) (add-why (if (equal why "td: invalid state") "td: invalid state, observation or total overflow"
+                                   "td: invalid active centroid storage")))
+    (and (equal (sk/td-quantile d 0.5) (r/Err (if (equal why "td: invalid state") "td: invalid state or quantile" why)))
+         (equal (sk/td-quantile d 0.0) (sk/td-quantile d 0.5))
+         (equal (sk/td-cdf d 2.0) (r/Err (if (equal why "td: invalid state") "td: invalid state or observation" why)))
+         (equal (sk/td-merge d v) (r/Err (if (equal why "td: invalid state") "td: incompatible or invalid states" why)))
+         (equal (sk/td-merge v d) (sk/td-merge d v))
+         (equal (sk/td-add d 2.0) (r/Err add-why)))))
+
+;; Each corrupt lane of a three-slot digest is found, whatever its position, and named as before.
+(def- td-fault-checks () -> bool
+  (let* ((z (ok (sk/td-new 10))) (inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0))
+         (v (td-cdf-fixture (f64-vec-scale z 1.0) '(3.0 7.0 1.0 2.0 1.0 3.0 1.0 2.0 2.0 -4.0 3.0 1.0) 2))
+         (cell "td: invalid centroid") (head "td: invalid state") (gap "td: inconsistent centroid weights"))
+    (and (check (and (r/ok-p (sk/td-quantile v 0.5)) (r/ok-p (sk/td-add v 2.0))) "the fault fixture is valid")
+         (check (and (td-fault-is? v 8 nan cell) (td-fault-is? v 10 nan cell) (td-fault-is? v 12 nan cell)) "NaN mean")
+         (check (and (td-fault-is? v 8 0.5 cell) (td-fault-is? v 12 3.5 cell) (td-fault-is? v 10 inf cell)
+                     (td-fault-is? v 10 (f64- 0.0 inf) cell)) "mean outside the endpoints")
+         (check (and (td-fault-is? v 9 1.5 cell) (td-fault-is? v 11 -4.5 cell) (td-fault-is? v 13 0.5 cell)) "fractional weight")
+         (check (and (td-fault-is? (put v 3 6.0) 13 0.0 cell) (td-fault-is? v 13 nan cell) (td-fault-is? v 11 inf cell)
+                     (td-fault-is? v 11 (f64- 0.0 inf) cell)) "zero or non-finite weight")
+         (check (and (td-fault-is? v 13 2.0 cell) (td-fault-is? v 9 9007199254740992.0 cell)
+                     (td-fault-is? (put v 9 9007199254740991.0) 11 9007199254740991.0 cell)) "weights above the total")
+         (check (and (td-fault-is? v 11 -3.0 gap) (td-fault-is? v 3 8.0 gap) (td-fault-is? v 2 2.0 gap)) "weights below the total")
+         (check (and (td-fault-is? v 3 7.5 head) (td-fault-is? v 3 nan head) (td-fault-is? v 3 inf head) (td-fault-is? v 3 2.0 head)
+                     (td-fault-is? v 4 0.5 head) (td-fault-is? v 4 -1.0 head) (td-fault-is? v 4 inf head) (td-fault-is? v 5 0.5 head)
+                     (td-fault-is? v 5 -1.0 head) (td-fault-is? v 5 nan head) (td-fault-is? v 2 0.0 head) (td-fault-is? v 2 1.5 head)
+                     (td-fault-is? v 1 9.0 head) (td-fault-is? v 6 nan head) (td-fault-is? v 7 0.0 head)) "header lanes")
+         (check (and (td-fault-is? v 4 9007199254740983.0 head) (td-fault-is? v 5 9007199254740992.0 head)
+                     (r/ok-p (sk/td-quantile (put v 4 9007199254740982.0) 0.5))) "the total stops below 2^53"))))
+
+;; td-merge reports the left digest's fault when both are damaged, even if the right one fails earlier.
+(def- td-merge-fault-order-checks () -> bool
+  (let* ((z (ok (sk/td-new 10)))
+         (v (td-cdf-fixture (f64-vec-scale z 1.0) '(3.0 7.0 0.0 0.0 1.0 3.0 1.0 2.0 2.0 4.0 3.0 1.0) 2))
+         (cell (put v 9 0.0)) (gap (put v 11 3.0)))
+    (and (check (equal (sk/td-merge gap cell) (r/Err "td: inconsistent centroid weights")) "a left weight gap hides a right bad centroid")
+         (check (equal (sk/td-merge cell gap) (r/Err "td: invalid centroid")) "a left bad centroid hides a right weight gap")
+         (check (equal (sk/td-merge (put cell 0 0.0) gap) (r/Err "td: incompatible or invalid states")) "headers come before slots"))))
+
+;; Fill n ascending slots of weight 2 and the matching header.
+(def- td-even ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx= i n)
+    (let* (((v !f64-vec) (put v 2 (f64 n))) ((v !f64-vec) (put v 3 (f64 (fx* 2 n))))) (put v 7 (f64 (fx- n 1))))
+    (let* ((k (fx+ 8 (fx* 2 i))) ((v !f64-vec) (put v k (f64 i))) ((v !f64-vec) (put v (fx+ k 1) 2.0)))
+      (td-even v (fx+ i 1) n))))
+
+;; A fault in slot i of n is found wherever the scan pauses, and a bad centroid outranks the weight gap it leaves.
+(def- td-fault-sweep? ((z f64-vec) (n i64) (i i64)) -> bool
+  (cond
+    ((fx> n 34) t)
+    ((fx= i n) (td-fault-sweep? z (fx+ n 1) 0))
+    (t (let* ((v (td-even (f64-vec-scale z 1.0) 0 n)) (k (fx+ 8 (fx* 2 i))) (cell (r/Err "td: invalid centroid")))
+         (and (r/ok-p (sk/td-quantile v 0.5)) (equal (sk/td-quantile (put v (fx+ k 1) 0.0) 0.5) cell)
+              (equal (sk/td-quantile (put v (fx+ k 1) 1.5) 0.5) cell) (equal (sk/td-quantile (put v k -1.0) 0.5) cell)
+              (equal (sk/td-quantile (put v k (f64/ 0.0 0.0)) 0.5) cell) (equal (sk/td-quantile (put v (fx+ k 1) 3.0) 0.5) cell)
+              (equal (sk/td-quantile (put v (fx+ k 1) 1.0) 0.5) (r/Err "td: inconsistent centroid weights"))
+              ;; Slots 0..i alone reach the total, so any slot after them is too much.
+              (or (fx= (fx+ i 1) n) (equal (sk/td-quantile (put v (fx+ k 1) (f64 (fx* 2 (fx- n i)))) 0.5) cell))
+              (td-fault-sweep? z n (fx+ i 1)))))))
+
+;; Fold bytes into a 40-bit digest.
+(def- td-fold ((s str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len s)) h
+    (td-fold s (fx+ i 4) (fxand (fx+ (fx* (fxxor h (bytes-u32-at s i)) 1000003) 7) 1099511627775))))
+
+;; Fold every lane of a state and three of its estimates.
+(def- td-fold-state ((v f64-vec) (h i64)) -> i64
+  (let* ((x (at v 8)) (e (f64-vec-from-list (list (present (ok (sk/td-quantile v 0.37))) (present (ok (sk/td-quantile v 0.993)))
+                                              (present (ok (sk/td-cdf v x))) (present (ok (sk/td-cdf v (f64* x 0.5))))))))
+    (td-fold (bytes-from-tvec e 0 4) 0 (td-fold (bytes-from-tvec v 0 (len v)) 0 h))))
+
+;; Stream n values of one shape: scattered, few distinct, descending or alternating in sign.
+(def- td-shape ((v f64-vec) (i i64) (n i64) (shape i64)) -> f64-vec
+  (if (fx= i n) v
+    (let ((x (cond ((fx= shape 0) (f64/ (f64 (fxmod (fx* (fx+ i 3) 7919) 10007)) 7.0)) ((fx= shape 1) (f64 (fxmod (fx* i 31) 11)))
+                   ((fx= shape 2) (f64 (fx- n i))) (t (if (fx= (fxand i 1) 0) (f64 i) (f64/ (f64 i) -3.0))))))
+      (td-shape (ok (sk/td-add v x)) (fx+ i 1) n shape))))
+
+;; Fold streamed and merged digests of growing length.
+(def- td-golden ((c i64) (n i64) (end i64) (h i64)) -> i64
+  (if (fx> n end) h
+    (let* ((z (ok (sk/td-new c))) (a (td-shape z 0 n (fxand n 3))) (b (td-shape z 0 (fx- end (fx- n 1)) (fxand (fxshr n 2) 3))))
+      (td-golden c (fx+ n 7) end (td-fold-state (ok (sk/td-merge a b)) (td-fold-state a h))))))
+
+;; Pin the exact lanes of compaction, including the unprotected pass of a digest above its capacity.
+(def- td-golden-checks () -> bool
+  (let* ((z (ok (sk/td-new 100))) (left (td-review-tail '(1 1 1 1 1 2 3 4 6 9 13 20 30 45 68) 1))
+         (base (td-review-pack (f64-vec-scale z 1.0) (append left (td-review-core 397 (td-review-tail '(6 4 3 2 1 1 1 1) 40000))) 8 0.0))
+         (tight (ok (sk/td-new 10))) (low (td-range tight 1 51))
+         (heavy (td-review-pack (f64-vec-make 200 0.0) (td-review-tail (td-ramp 90 nil) 1) 8 0.0))
+         (wide (put (put (put (put heavy 0 (at tight 0)) 1 10.0) 7 90.0) 6 1.0))
+         (other (td-shifted wide 8 188)))
+    (and (check (f64= (at (ok (sk/td-merge low (td-range tight 51 97))) 2) 96.0) "an exact digest may fill every slot")
+         (check (f64< (at (ok (sk/td-merge low (td-range tight 51 98))) 2) 96.0) "one more value flushes it")
+         (check (f64= (at (ok (sk/td-merge (put base 9 -1.0) z)) 2) 816.0) "protected atoms may fill every slot")
+         (check (fx= (td-golden 10 1 330 0) 357549078376) "golden c=10 digests")
+         (check (fx= (td-golden 50 400 900 0) 537257943103) "golden c=50 digests")
+         (check (fx= (td-fold-state (ok (sk/td-add base 40008)) 0) 986162768128) "golden capacity overflow by one")
+         (check (fx= (td-fold-state (ok (sk/td-merge wide other)) 0) 454817222983) "golden heavy atoms"))))
+
+;; Heavy exact weights that no envelope of a c=10 digest can merge.
+(def- td-ramp ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx= i 0) acc (td-ramp (fx- i 1) (cons (fx+ 1000000 (fx* i i)) acc))))
+
+;; Shift the means of a digest by a half, keeping its weights.
+(def- td-shifted ((v f64-vec) (i i64) (end i64)) -> f64-vec
+  (if (fx= i end) (put (put v 6 1.5) 7 90.5) (td-shifted (put v i (f64+ (at v i) 0.5)) (fx+ i 2) end)))
+
+;; The wire order of sparse registers does not depend on the insertion order.
+(def- hll-sparse-order-checks () -> bool
+  (let* ((z (ok (sk/hll-new 14 7))) (up (hll-insert z 0 1 45)) (down (hll-insert z 44 -1 45))
+         (a (ok (sk/hll-serialize up))))
+    (check (and (equal a (ok (sk/hll-serialize down))) (fx= (len a) 198) (hll-entries-ascend? a 18))
+      "sparse entries leave in unsigned wire order")))
+
+;; Add count keys from key on with the given stride.
+(def- hll-insert ((v i64-vec) (key i64) (stride i64) (count i64)) -> i64-vec
+  (if (fx= count 0) v (hll-insert (ok (sk/hll-add v key)) (fx+ key stride) stride (fx- count 1))))
+
+;; True when the 32-bit entries from byte i on strictly ascend.
+(def- hll-entries-ascend? ((s str) (i i64)) -> bool
+  (or (fx>= (fx+ i 4) (len s))
+      (and (fx< (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4))) (hll-entries-ascend? s (fx+ i 4)))))
+
 ;; Exactly one marker is returned only after every zero-capability assertion succeeds.
 (def main () -> str
   (if (and (hash-checks) (hll-checks) (cms-checks) (bloom-checks) (batch-checks) (td-checks) (rv-checks)
@@ -939,5 +1090,7 @@
            (adversarial-fast-checks) (bloom-i64-and-unroll-checks)
            (hll-kernel-exact-checks) (unrolled-lane-validation-checks)
            (arena-and-max-bloom-checks) (zmm-chunk-tail-checks) (bloom-i64-nonpos-w-checks)
-           (vector-batch-checks) (l15-edge-checks))
+           (vector-batch-checks) (l15-edge-checks) (td-grouping-checks) (td-fault-checks) (td-merge-fault-order-checks)
+           (check (td-fault-sweep? (ok (sk/td-new 10)) 1 0) "a fault in any slot of any small digest") (td-golden-checks)
+           (hll-sparse-order-checks))
     "ALL_TESTS_PASSED" "sketch suite failed"))
