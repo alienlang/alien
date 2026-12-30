@@ -386,11 +386,11 @@
   (def raft-store-node-dir ((data-dir str) (node-id i64)) -> str
     (cat data-dir "/node-" (str node-id)))
 
-  ;; Best-effort create directory path, ignoring EEXIST. One that the umask left without rights for its owner goes again:
-  ;; it would keep out every later start.
+  ;; Best-effort create directory path, ignoring EEXIST. One that is made here and that the umask leaves without rights for
+  ;; its owner goes again, when it is empty: it would keep out every later start.
   (def- ensure-dir ((path str)) -> bool (!fs !try)
-    (let* ((there (vecp (fd-fstatat -100 path 1))) (_ (xa-try (lambda () -> bool (sys-mkdir path)))) (s (fd-fstatat -100 path 1)))
-      (progn (if (and (not there) (vecp s) (not (fx= (fxand (at s 3) 448) 448))) (fd-unlinkat -100 path 512) 0) t)))
+    (let* ((rc (fd-mkdirat -100 path 493)) (s (if (fx= rc 0) (fd-fstatat -100 path 1) rc)))
+      (progn (if (and (vecp s) (not (fx= (fxand (at s 3) 448) 448))) (fd-unlinkat -100 path 512) 0) t)))
 
   ;; Write all bytes of data to fd at offset off, looping on short writes.
   (def- pwrite-all ((fd i64) (data str) (off i64)) -> bool !fs
@@ -453,11 +453,11 @@
   ;; the end (fchmod failed) has what the umask left of 0600, which can be nothing. It must not take the place of a file that
   ;; opens. For root every file opens, so the rights are looked at, too.
   (def- opens-p ((path str) (fd i64)) -> bool !fs
-    (let* ((g (fd-open path 66 0)) (a (fd-fstat fd)) (b (if (fx< g 0) -1 (fd-fstat g))) (_ (if (fx< g 0) 0 (fd-close g))))
+    (let* ((g (fd-open path 450 0)) (a (fd-fstat fd)) (b (if (fx< g 0) -1 (fd-fstat g))) (_ (if (fx< g 0) 0 (fd-close g))))
       (and (vecp a) (vecp b) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)) (fx= (fxand (at b 3) 384) 384))))
 
   ;; Atomically write data to the file name in dir via temp file -> append -> fdatasync -> rename -> fsync-dir, and return
-  ;; the descriptor that made it, which is at its end. After an error the temporary file is gone. When somebody has put
+  ;; the descriptor that made it, which is at its end. After an error our temporary file is removed; one that somebody else has put at its name stays. When somebody has put
   ;; another file at one of the two names meanwhile, that is an error. Later nobody looks: whoever may write to the
   ;; directory can always exchange its files.
   (def- write-kept ((dir str) (name str) (data str) (new bool)) -> (Result i64 str) (!fs !try)
@@ -518,7 +518,7 @@
 
   ;; Truncate wal.bin at valid-end bytes and fdatasync so torn trailing bytes are removed cleanly.
   (def- truncate-wal-file ((wal-path str) (valid-end i64)) -> (Result bool str) !fs
-    (let ((fd (fd-open wal-path 66 0)))
+    (let ((fd (fd-open wal-path 450 0)))
       (if (fx< fd 0) (Err (cat "open for truncate failed: " wal-path))
         (let* ((ok1 (if (fx= valid-end 0) (and (fx>= (fd-ftruncate fd 0) 0) (pwrite-all fd (wal-header) 0))
                       (fx>= (fd-ftruncate fd valid-end) 0)))
@@ -950,6 +950,9 @@
                   (recover-wal-stage dir (vec (at sp0 0) (at sp0 1) base-vs (at sp0 3))
                     (vec (at mp 0) (at mp 1) (at mp 2)) cut win)))))))))))
 
+  ;; No open of a name in this module waits: what only reads is opened without blocking and only as a regular file (384), so
+  ;; a FIFO or a device at a name is refused.
+
   ;; Lock node directory dir for this store until the returned descriptor is closed. A system or a file system without
   ;; flock is refused: nothing else keeps a second process away, and two of them destroy each other's entries.
   ;; A LOCK that is there is only opened, without following a link and only as a regular file. Nothing about it is changed:
@@ -966,11 +969,10 @@
                       ((fx= rc 0) "LOCK was replaced while it was locked")
                       (t (cat "LOCK can't be locked (errno=" (str (fx- 0 rc)) "), and without a lock two processes could use this directory"))))))))
   ;; A new LOCK at p, or -errno, -17 when somebody else was faster. One that the umask left without rights for its owner
-  ;; goes again, under its lock: it would keep out every later start.
+  ;; gets them: the file is ours. When that fails too, it stays as it is, and a later start says that it can't be opened.
+  ;; It isn't removed: a name can't be removed only while it still means our file.
   (def- new-lock ((p str)) -> i64 !fs
-    (let ((fd (fd-open p 78 420)))
-      (if (or (fx< fd 0) (opens-p p fd)) fd
-        (progn (if (and (fx= (fd-flock fd 6) 0) (same-file-p fd p)) (fd-unlinkat -100 p 0) 0) (fd-close fd) -13))))
+    (let* ((fd (fd-open p 78 420)) (_ (if (or (fx< fd 0) (opens-p p fd)) 0 (fd-fchmod fd 384)))) fd))
 
   ;; Replay snapshot + metadata + WAL from dir and reject damage. An unfinished append at the end is cut off, unless a store
   ;; has the directory open or it can't be locked: then no file is changed.
@@ -1058,7 +1060,7 @@
   ;; Open wal.bin in append mode at a start. A new one gets its name only with the 8-byte header in it; an empty file gets
   ;; that here. new: see mode-of.
   (def- open-wal-append ((dir str) (new bool)) -> i64 (!fs !try)
-    (let ((fd (fd-open (cat dir "/wal.bin") 98 0)))
+    (let ((fd (fd-open (cat dir "/wal.bin") 482 0)))
       (cond
         ((fx= fd -2) (match (write-kept dir "wal.bin" (wal-header) new) ((Ok fd2) fd2) ((Err _) -1)))
         ((fx< fd 0) -1)
@@ -1152,7 +1154,7 @@
 
   ;; True when wal.bin of ndir is still the file that is open as fd.
   (def- still-log-p ((fd i64) (ndir str)) -> bool !fs
-    (let* ((p (fd-open (cat ndir "/wal.bin") 64 0)) (a (fd-fstat fd)) (b (if (fx< p 0) -1 (fd-fstat p))) (_ (if (fx< p 0) 0 (fd-close p))))
+    (let* ((p (fd-open (cat ndir "/wal.bin") 448 0)) (a (fd-fstat fd)) (b (if (fx< p 0) -1 (fd-fstat p))) (_ (if (fx< p 0) 0 (fd-close p))))
       (and (vecp a) (vecp b) (equal (vec-ref a 0) (vec-ref b 0)) (equal (vec-ref a 1) (vec-ref b 1)))))
 
   ;; Handle StoreSaveSnap: atomic snap.bin + atomic meta.bin + atomic compacted wal.bin rewrite.
