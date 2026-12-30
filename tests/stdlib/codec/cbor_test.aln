@@ -1957,6 +1957,293 @@
       (ck "tape and tree routes agree on 3,000 random and corrupted documents" (fx= bad 0))
       (ck "the random corpus is mostly accepted before corruption" (and (fx> okc 1000) (fx< okc 2900))))))
 
+;; One decoder input: flags i (indefinite lengths allowed), n (not allowed) or d (deterministic), the depth and item
+;; limits, the hex document pre + unit * cnt + suf, and the outcome recorded from the reference decoder.
+(struct TapeCase (flags str) (mdc i64) (mic i64) (pre str) (unit str) (cnt i64) (suf str) (want str))
+
+;; Short constructor for the case tables.
+(def- tc ((flags str) (mdc i64) (mic i64) (pre str) (unit str) (cnt i64) (suf str) (want str)) -> TapeCase
+  (make-tapecase flags mdc mic pre unit cnt suf want))
+
+;; Order-sensitive digest of the first n tape words.
+(def- tape-hash ((tv i64-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx= i n) (fxand h 1048575)
+    (tape-hash tv (fx+ i 1) n
+               (fxand (fx+ (fx* h 1000003) (fxxor (i64-vec-ref tv i) (fxshr (i64-vec-ref tv i) 29))) 1099511627775))))
+
+;; Outcome of one raw decode of the first n bytes of s: the error code, or nodes/bytes/depth/end/digest of the tape.
+(def- tape-sig ((s str) (n i64) (x TapeCase)) -> str
+  (let ((f (byte (tapecase-flags x) 0)))
+    (bind ((tr (? ct/CborTapeRes)) (rc i64)) (ct/cbor-tape-decode-raw s n (fx= f 100) (fx= f 105) (tapecase-mdc x) (tapecase-mic x))
+      (if (null tr) (str rc)
+        (cat (str (ct/cbortaperes-nodes tr)) "/" (str (ct/cbortaperes-bytes tr)) "/" (str (ct/cbortaperes-depth tr)) "/"
+             (str (ct/cbortaperes-endp tr)) "/" (str (tape-hash (ct/cbortaperes-tv tr) 0 (ct/cbortaperes-tlen tr) 7)))))))
+
+;; First length in k..n at which decoding only that much of s differs from decoding a copy of it, or -1.
+(def- window-diff ((s str) (k i64) (n i64) (x TapeCase)) -> i64
+  (cond ((fx> k n) -1)
+        ((equal (tape-sig s k x) (tape-sig (sub s 0 k) k x)) (window-diff s (fx+ k 1) n x))
+        (t k)))
+
+;; Outcome with and without 12 bytes after the document, which decide between the unchecked and the checked item step.
+;; The longer input must also give the outcome of the document alone, and of its last 40 cuts, when n ends there.
+(def- tape-case-sig ((x TapeCase)) -> str
+  (let* ((s (cat (hx (tapecase-pre x)) (rep (hx (tapecase-unit x)) (tapecase-cnt x)) (hx (tapecase-suf x))))
+         (n (len s)) (s12 (cat s (hx "000000000000000000000000")))
+         (a (tape-sig s n x)) (b (tape-sig s12 (len s12) x))
+         (w (window-diff s12 (if (fx< n 40) 0 (fx- n 40)) n x)))
+    (cond ((fx>= w 0) (cat a ", but not within a longer input at n = " (str w))) ((equal a b) a) (t (cat a "|" b)))))
+
+;; Decoder cases, part 1 of 3.
+(def- tape-cases-1 () -> (list TapeCase)
+  (list
+    (tc "i" 64 1000 "8c0017181818ff19010019ffff1a000100001affffffff1b00000001000000001b007fffffffffffff1b00800000000000001bffffffffffffffff" "" 0 "" "13/59/1/59/707132")
+    (tc "d" 64 1000 "8c0017181818ff19010019ffff1a000100001affffffff1b00000001000000001b007fffffffffffff1b00800000000000001bffffffffffffffff" "" 0 "" "13/59/1/59/707132")
+    (tc "d" 64 1000 "8c2037381838ff39010039ffff3a000100003affffffff3b00000001000000003b007fffffffffffff3b00800000000000003bffffffffffffffff" "" 0 "" "13/59/1/59/172116")
+    (tc "i" 64 1000 "8c180018171900001900171900181900ff1a000000001a000000171a000000ff1a000001001a0000ffff1b0000000000000017" "" 0 "" "13/20/1/51/320857")
+    (tc "i" 64 1000 "851b00000000000000183b00000000000001001b000000000000ffff3b00000000000100001b00000000ffffffff" "" 0 "" "6/19/1/46/214984")
+    (tc "d" 64 1000 "8301181702" "" 0 "" "-10")
+    (tc "d" 64 1000 "83011900ff02" "" 0 "" "-10")
+    (tc "d" 64 1000 "83011a0000ffff02" "" 0 "" "-10")
+    (tc "d" 64 1000 "83011b00000000ffffffff02" "" 0 "" "-10")
+    (tc "d" 64 1000 "8301381702" "" 0 "" "-10")
+    (tc "i" 64 1000 "82011c" "" 0 "" "-17")
+    (tc "i" 64 1000 "82013e" "" 0 "" "-17")
+    (tc "i" 64 1000 "82011f" "" 0 "" "-20")
+    (tc "i" 64 1000 "82015c" "" 0 "" "-17")
+    (tc "i" 64 1000 "8201df" "" 0 "" "-20")
+    (tc "i" 64 1000 "82015f" "" 0 "" "-38")
+    (tc "i" 64 1000 "82017f" "" 0 "" "-38")
+    (tc "d" 64 1000 "82011f" "" 0 "" "-20")
+    (tc "d" 64 1000 "82015f" "" 0 "" "-21")
+    (tc "n" 64 1000 "82015f" "" 0 "" "-22")
+    (tc "d" 64 1000 "82019f" "" 0 "" "-21")
+    (tc "n" 64 1000 "82019f" "" 0 "" "-22")
+    (tc "i" 64 1000 "8bf90000f97c00f9fc00f97e00f97bfff98000fa3f800001fa7f7ffffffaff7ffffffa00000001fb3ff0000000000001" "" 0 "" "12/48/1/48/694173")
+    (tc "i" 64 1000 "8201f97c01" "" 0 "" "-38")
+    (tc "d" 64 1000 "8201f97c01" "" 0 "" "-14")
+    (tc "d" 64 1000 "8201f97e01" "" 0 "" "-14")
+    (tc "d" 64 1000 "8201f9ffff" "" 0 "" "-14")
+    (tc "i" 64 1000 "8201fa3f800000" "" 0 "" "-38")
+    (tc "d" 64 1000 "8201fa3f800000" "" 0 "" "-14")
+    (tc "d" 64 1000 "8201fa7f800000" "" 0 "" "-14")
+    (tc "i" 64 1000 "8201fa7f800001" "" 0 "" "-38")
+    (tc "d" 64 1000 "8201fa7f800001" "" 0 "" "-14")
+    (tc "i" 64 1000 "8201fb3ff0000000000000" "" 0 "" "-38")
+    (tc "d" 64 1000 "8201fb3ff0000000000000" "" 0 "" "-38")
+    (tc "i" 64 1000 "8201fb0000000000000001" "" 0 "" "-38")
+    (tc "d" 64 1000 "8201fb0000000000000001" "" 0 "" "-38")
+    (tc "i" 64 1000 "88e0f3f4f5f6f7f820f8ff" "" 0 "" "9/11/1/11/557929")
+    (tc "i" 64 1000 "8201f800" "" 0 "" "-13")
+    (tc "i" 64 1000 "8201f81f" "" 0 "" "-13")
+    (tc "i" 64 1000 "8201ff" "" 0 "" "-19")
+    (tc "i" 64 1000 "8201f8" "" 0 "" "-9|-13")
+    (tc "i" 64 1000 "88406041ff61616661626364656667616263646566c05803010203780161" "" 0 "" "-5")
+    (tc "i" 64 1000 "820161ff" "" 0 "" "-5")
+    (tc "i" 64 1000 "82016261ff" "" 0 "" "-5")
+    (tc "i" 64 1000 "8201676162636465ff67" "" 0 "" "-5")
+    (tc "i" 64 1000 "820163616180" "" 0 "" "-5")))
+
+;; Decoder cases, part 2 of 3.
+(def- tape-cases-2 () -> (list TapeCase)
+  (list
+    (tc "i" 64 1000 "82590100" "ab" 256 "79010161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161" "-11|3/520/1/520/5714")
+    (tc "i" 64 1000 "81790018" "61" 24 "" "2/27/1/28/359838")
+    (tc "i" 64 1000 "815a00000004" "ab" 4 "" "2/6/1/10/359533")
+    (tc "d" 64 1000 "8179ffff" "61" 9 "" "-11")
+    (tc "d" 64 1000 "81590100" "ab" 255 "" "-11|2/260/1/260/363549")
+    (tc "d" 64 1000 "817a00010000" "61" 65536 "" "2/65542/1/65542/359470")
+    (tc "i" 64 1000 "815b0000000000000002" "ab" 2 "" "2/4/1/12/359533")
+    (tc "d" 64 1000 "815817" "61" 300 "" "-10")
+    (tc "d" 64 1000 "817817" "61" 300 "" "-10")
+    (tc "d" 64 1000 "817900ff" "61" 300 "" "-10")
+    (tc "i" 64 1000 "a2616101616101" "" 0 "" "-38")
+    (tc "i" 64 1000 "a266616263646566016661626364656601" "" 0 "" "-38")
+    (tc "i" 64 1000 "a2676162636465666701676162636465666701" "" 0 "" "-38")
+    (tc "i" 64 1000 "a161ff01" "" 0 "" "-5")
+    (tc "i" 64 1000 "a261610166616263ff656601" "" 0 "" "-5")
+    (tc "i" 64 1000 "a261610167616263646566ff01" "" 0 "" "-5")
+    (tc "i" 64 1000 "a2616101781878787878787878787878787878787878787878787878787801" "" 0 "" "-38")
+    (tc "d" 64 1000 "a2616201616101" "" 0 "" "-18")
+    (tc "d" 64 1000 "a2616101616101" "" 0 "" "-8")
+    (tc "d" 64 1000 "a266616263646566016661626364656601" "" 0 "" "-8")
+    (tc "d" 64 1000 "a2676162636465666801676162636465666701" "" 0 "" "-18")
+    (tc "d" 64 1000 "a2676162636465666701676162636465666701" "" 0 "" "-8")
+    (tc "d" 64 1000 "a161ff01" "" 0 "" "-5")
+    (tc "d" 64 1000 "a261610167616263646566ff01" "" 0 "" "-5")
+    (tc "d" 64 1000 "a2616101781878787878787878787878787878787878787878787878787801" "" 0 "" "-38")
+    (tc "i" 64 1000 "a26161016762626262" "" 0 "" "-11|5/13/1/13/190732")
+    (tc "i" 64 1000 "a2616101" "" 0 "" "-12|-38")
+    (tc "i" 64 1000 "a26161" "" 0 "" "-12|-38")
+    (tc "i" 64 1000 "a1ff" "" 0 "" "-12|-38")
+    (tc "d" 64 1000 "9818" "01" 24 "" "25/26/1/26/766009")
+    (tc "i" 64 1000 "9b0000000100000000" "" 0 "" "-12")
+    (tc "i" 64 1000 "8680a09800b90000818081a0" "" 0 "" "9/9/3/12/64164")
+    (tc "i" 64 1000 "8a" "00" 9 "" "-12|11/11/1/11/81249")
+    (tc "i" 64 1000 "8b" "00" 10 "" "-12|12/12/1/12/966163")
+    (tc "i" 64 1000 "98ff" "00" 40 "" "-12")
+    (tc "i" 64 1000 "88c001d81801d9010001da0001000001db000000010000000001db007fffffffffffff01db008000000000000001dbffffffffffffffff01" "" 0 "" "17/56/2/56/277233")
+    (tc "d" 64 1000 "82db00000001000000006161db00800000000000006162" "" 0 "" "5/23/2/23/304935")
+    (tc "d" 64 1000 "8201db00000000ffffffff01" "" 0 "" "-10")
+    (tc "i" 64 1000 "c1" "" 0 "" "-9|2/2/1/2/262273")
+    (tc "i" 64 1000 "c1c2c301" "" 0 "" "4/4/3/4/179857")
+    (tc "i" 64 1000 "dbffffffffffffffff" "" 0 "" "-9|2/10/1/10/595730")
+    (tc "i" 64 1000 "bf616101616202ff" "" 0 "" "5/7/1/8/696524")
+    (tc "i" 64 1000 "bf6161ff" "" 0 "" "-19")
+    (tc "i" 64 1000 "8201ff" "" 0 "" "-19")
+    (tc "i" 64 1000 "9fc1ff" "" 0 "" "-19")
+    (tc "i" 64 1000 "9f9f01ffbf61619fffff80ff" "" 0 "" "7/8/3/12/837615")))
+
+;; Decoder cases, part 3 of 3.
+(def- tape-cases-3 () -> (list TapeCase)
+  (list
+    (tc "i" 64 62 "983d" "00" 61 "" "62/63/1/63/718283")
+    (tc "i" 64 61 "983d" "00" 61 "" "-2")
+    (tc "i" 64 62 "9f" "00" 60 "01ff" "62/63/1/63/718299")
+    (tc "i" 64 61 "9f" "00" 60 "01ff" "-2")
+    (tc "i" 64 63 "983e" "00" 62 "" "63/64/1/64/296369")
+    (tc "i" 64 62 "983e" "00" 62 "" "-2")
+    (tc "i" 64 1000 "82013f" "" 0 "" "-20")
+    (tc "i" 64 1000 "81a2676162636465666700676162636465666800" "" 0 "" "6/20/2/20/422050")
+    (tc "i" 64 1000 "89" "00" 9 "" "10/10/1/10/880475")
+    (tc "i" 64 1000 "8278016179017f" "61" 383 "" "3/389/1/390/848365")
+    (tc "d" 64 1000 "9f01ff" "" 0 "" "-21")
+    (tc "n" 64 1000 "9f01ff" "" 0 "" "-22")
+    (tc "i" 64 1000 "bf62616101626162016261630162616401626165016261660162616701626168016261690162616a0162616b0162616c0162616d0162616e0162616f01626170016261710162617201626173016261740162617501626176016261770162617801ff" "" 0 "" "49/98/1/98/668882")
+    (tc "i" 3 1000 "" "81" 3 "80" "-3")
+    (tc "i" 3 1000 "" "9f" 3 "01ffffff" "4/4/3/7/377939")
+    (tc "i" 3 1000 "" "81" 4 "01" "-3")
+    (tc "i" 3 1000 "81818180" "" 0 "" "-3")
+    (tc "i" 64 0 "9f0102ff" "" 0 "" "-2")
+    (tc "i" 64 0 "9f9f01ffff" "" 0 "" "-2")
+    (tc "i" 64 1 "9f9f01ffff" "" 0 "" "-2")
+    (tc "i" 64 100 "9f" "fb3ff0000000000001" 100 "" "-2")
+    (tc "i" 64 199 "9f" "01" 199 "fb3ff0000000000000ff" "-2")
+    (tc "i" 64 200 "9f" "01" 199 "fb3ff0000000000000ff" "-2")
+    (tc "i" 64 5000 "9f" "dbffffffffffffffff01" 300 "ff" "601/3003/2/3002/474065")
+    (tc "i" 64 60 "9f" "01" 60 "ff" "-2")
+    (tc "i" 64 59 "9f" "01" 60 "ff" "-2")
+    (tc "i" 512 5000 "" "9f" 512 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" "512/512/512/1024/518135")
+    (tc "i" 512 512 "" "9f" 512 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" "512/512/512/1024/518135")
+    (tc "i" 64 1000 "85" "a56261618320fb3ff0000000000001f662616202626163036261640462616505" 3 "a5626161016261620162616301626164016261651bffffffffffffffffa56261610162616201626163016261640162616501" "65/147/3/147/1035839")
+    (tc "d" 64 1000 "85" "a56261618320fb3ff0000000000001f662616202626163036261640462616505" 3 "a5626161016261620162616301626164016261651bffffffffffffffffa56261610162616201626163016261640162616501" "65/147/3/147/1035839")
+    (tc "i" 64 1000 "9f" "a56261610162616201626163016261640162616501" 3 "8101ff" "36/66/2/67/178833")
+    (tc "i" 64 1000 "9f" "a56261618320fb3ff0000000000001f662616202626163036261640462616505" 3 "a5626161016261620162616301626164016261651bffffffffffffffffa56261610162616201626163016261640162616501ff" "65/147/3/148/1035839")
+    (tc "i" 64 1000 "9f" "a56261610162616201626163016261640162616501" 30 "c101ff" "333/634/2/634/110843")
+    (tc "i" 64 1000 "8118" "" 0 "" "-9|2/2/1/3/359419")
+    (tc "i" 64 1000 "811900" "" 0 "" "-9|2/2/1/4/359419")
+    (tc "i" 64 1000 "811a000000" "" 0 "" "-9|2/2/1/6/359419")
+    (tc "i" 64 1000 "81fb3ff00000000000" "" 0 "" "-9|-38")
+    (tc "i" 64 1000 "81fa3f8000" "" 0 "" "-9|-38")
+    (tc "i" 64 1000 "a26161016262" "" 0 "" "-11|5/8/1/8/930844")
+    (tc "i" 64 61 "9f" "01" 60 "ff" "61/62/1/62/267337")
+    (tc "i" 64 3 "831c0000" "" 0 "" "-2")
+    (tc "i" 64 3 "98031c0000" "" 0 "" "-2")
+    (tc "i" 64 1000 "83fb3ff0000010000000fa3f801000f3" "" 0 "" "4/16/1/16/37231")
+    (tc "d" 64 1000 "83fb3ff0000010000000fa3f801000f3" "" 0 "" "4/16/1/16/37231")
+    (tc "i" 3 1000 "" "9801" 3 "01" "4/4/3/7/377939")
+    (tc "i" 3 1000 "" "9801" 4 "01" "-3")
+    (tc "i" 3 1000 "" "d8ff" 3 "01" "4/7/3/7/882881")
+    (tc "i" 3 1000 "" "d8ff" 4 "01" "-3")
+    (tc "i" 3 1000 "81819800" "" 0 "" "3/3/3/4/808433")
+    (tc "i" 3 1000 "8181819800" "" 0 "" "-3")
+    (tc "i" 64 1000 "84" "a56261610162616201626163016261640162616501" 3 "9f01ff" "36/66/2/67/178833")
+    (tc "d" 64 1000 "84" "a56261610162616201626163016261640162616501" 3 "811801" "-10")
+    (tc "i" 64 3 "9f01021cff" "" 0 "" "-2")
+    (tc "i" 64 1000 "a268616263646566676801677a62636465666701" "" 0 "" "-38")
+    (tc "d" 64 1000 "a268616263646566676801677a62636465666701" "" 0 "" "-18")))
+
+;; Adds one check per case.
+(def- ck-tape-cases ((xs (list TapeCase)) (tl Tally)) -> Tally
+  (if (null xs) tl
+    (let* ((x (car xs)) (got (tape-case-sig x)))
+      (ck-tape-cases (cdr xs)
+                     (ck (cat "tape case " (tapecase-flags x) " " (str (tapecase-mdc x)) " " (str (tapecase-mic x)) " " (tapecase-pre x) " " (tapecase-unit x)
+                              "*" (str (tapecase-cnt x)) " " (tapecase-suf x) ": want " (tapecase-want x) ", got " got)
+                         (equal got (tapecase-want x)) tl)))))
+
+;; Items for the seeded tape documents: every head form on both sides of its limits, then containers, then bad items.
+(def- tape-items () -> (vec str)
+  (vec "00" "17" "1818" "18ff" "1817" "190100" "1900ff" "19ffff" "1a00010000" "1a0000ffff" "1b0000000100000000" "1b00000000ffffffff"
+       "1bffffffffffffffff" "20" "37" "3818" "390100" "3a00010000" "3b0000000100000000" "3b0080000000000000" "40" "41ff" "5803010203" "590001aa"
+       "5819" "60" "6161" "62c3a9" "66616263646566" "6761626364656667" "78036162ff" "78016b" "790001e9" "5b0000000100000001ab" "e0" "f3" "f4" "f7"
+       "f820" "f81f" "f90001" "f97c00" "f97e01" "fa3fc00001" "fa3f800000" "fa7f800000" "fb3ff0000000000001" "fb4000000000000001"
+       "fb0010000000000001" "fb7fe0000000000001" "fb7ff0000000000001" "fb3ff0000020000000" "80" "a0" "8100" "820102" "c100" "d81800" "d9010000"
+       "da0001000000" "db000000010000000000" "db00800000000000ff00" "818101" "81818100" "a1616101" "a2616101616202" "9fff" "bfff" "9f01ff" "bf616101ff"
+       "9801" "b90001" "1c" "3d" "5f41ffff" "7f6161ff" "dc" "ff" "fe" "99ffff" "df" "9e"))
+
+;; Map keys of the seeded documents in canonical order, except for bad UTF-8, a long head and keys that are not text.
+(def- tape-keys () -> (vec str)
+  (vec "60" "6161" "6162" "6180" "626162" "62c3a9" "63616263" "6461626364" "66616263646566" "666162636465c3" "6761626364656667" "6761626364656668"
+       "686162636465666768" "77616263646566676869706162636465666768697071727374" "7801ff" "01" "4161"))
+
+;; Joins n seeded items, or key and item pairs when k >= 0 (the first key; step apart), as hex.
+(def- tape-doc-items ((r i64) (n i64) (k i64) (step i64) (acc str)) -> str
+  (if (fx= n 0) acc
+    (let* ((r1 (rnd r)) (r2 (rnd r1)) (its (tape-items)) (ks (tape-keys)))
+      (tape-doc-items r2 (fx- n 1) (fx+ k step) step
+        (cat acc (if (fx< k 0) "" (vec-ref ks (fxmod k (vec-len ks))))
+             (vec-ref its (fxmod (fxshr r1 9) (if (fx< (fxand (fxshr r2 9) 7) 7) 70 (vec-len its)))))))))
+
+;; One seeded document: a definite or indefinite array or map of 1 to 5 entries, whole or cut in its last 9 bytes.
+(def- tape-doc ((r i64)) -> str
+  (let* ((q (fxshr r 7)) (n (fx+ 1 (fxmod (fxshr q 4) 5))) (map (fx= (fxand q 1) 1)) (open (fx= (fxand q 6) 0)) (r1 (rnd r)) (q1 (fxshr r1 7))
+         (body (tape-doc-items r1 n (if map (fxmod q1 17) -1) (if map (fx- (fxmod (fxshr q1 5) 5) (if (fx= (fxand (fxshr q1 8) 3) 0) 1 0)) 0) ""))
+         (s (hx (cat (if open (if map "bf" "9f") (cat (if map "a" "8") (str n))) body (if open "ff" "")))) (m (len s)))
+    (if (fx< (fxand (fxshr q1 12) 3) 2) s
+      (let ((k (fx- m (fxmod (fxshr q1 14) 10)))) (sub s 0 (if (fx< k 0) 0 k))))))
+
+;; Order-sensitive digest of the bytes of s from i on.
+(def- str-digest ((s str) (i i64) (h i64)) -> i64
+  (if (fx= i (len s)) h (str-digest s (fx+ i 1) (fxand (fx+ (fx* h 1000003) (byte s i)) 1099511627775))))
+
+;; Folds the outcomes of n seeded documents, each alone and before 12 more bytes, under small depth and item limits.
+(def- tape-doc-digest ((r i64) (n i64) (h i64)) -> i64
+  (if (fx= n 0) h
+    (let* ((s (tape-doc r)) (r1 (rnd (rnd r))) (q (fxshr r1 7)) (m (len s)) (s12 (cat s (hx "000000000000000000000000")))
+           (x (tc (if (fx= (fxand q 3) 0) "d" "i") (fx+ 1 (fxand (fxshr q 2) 3)) (if (fx= (fxand q 48) 0) (fxand (fxshr q 6) 15) 1000) "" "" 0 "" "")))
+      (tape-doc-digest (rnd (fxxor r1 n)) (fx- n 1)
+        (str-digest (cat (tape-sig s m x) " " (tape-sig s12 (fx+ m 12) x) " " (tape-sig s12 m x)) 0 h)))))
+
+;; Seeded documents in blocks of 2,000 against digests recorded from the reference decoder.
+(def- ck-tape-docs ((i i64) (wants (list i64)) (tl Tally)) -> Tally
+  (if (null wants) tl
+    (let ((got (tape-doc-digest (fx+ 1 (fx* i 7919)) 2000 7)))
+      (ck-tape-docs (fx+ i 1) (cdr wants)
+        (ck (cat "tape digest of 2,000 seeded documents, block " (str i) ": " (str got)) (fx= got (car wants)) tl)))))
+
+;; Checks one text of 24 to 255 bytes as the only item of an array, in the first bytes of a string that goes on with after.
+;; The outcome must follow the reference UTF-8 check; with a budget of one item it must be -2 for any text.
+(def- text-window-ok? ((text str) (after str)) -> bool
+  (let* ((n (fx+ (len text) 3)) (s (cat (hx "8178") (bytes-byte (len text)) text after)) (open (cat (hx "9f78") (bytes-byte (len text)) text after))
+         (code (lambda ((d str) (mic i64)) -> i64
+                 (bind ((tr (? ct/CborTapeRes)) (rc i64)) (ct/cbor-tape-decode-raw d n nil t 64 mic) (if (null tr) rc (ct/cbortaperes-endp tr))))))
+    (and (fx= (code s 1000) (if (utf8-ref? text 0) n -5)) (fx= (code open 1) -2) (fx= (code open 1000) (if (utf8-ref? text 0) -9 -5)))))
+
+;; Counts wrong outcomes over the texts that have byte i of text replaced by a letter, a continuation byte or 0xFF.
+(def- text-damage-bad ((text str) (after str) (i i64) (bad i64)) -> i64
+  (if (fx>= i (len text)) bad
+    (let ((with (lambda ((b i64)) -> i64 (if (text-window-ok? (cat (sub text 0 i) (bytes-byte b) (sub text (fx+ i 1) (len text))) after) 0 1))))
+      (text-damage-bad text after (fx+ i 1) (fx+ bad (fx+ (with 97) (fx+ (with 128) (with 255))))))))
+
+;; Counts wrong outcomes of texts of the characters us behind 0 to 3 letters, before 1 to 201 more bytes, whole and damaged.
+(def- text-windows-bad ((us (list str)) (shift i64) (more i64) (bad i64)) -> i64
+  (cond ((null us) bad)
+        ((fx> shift 3) (text-windows-bad (cdr us) 0 more bad))
+        ((fx> more 201) (text-windows-bad us (fx+ shift 1) 1 bad))
+        (t (let* ((u (car us)) (text (cat (rep "a" shift) (rep u (fx/ 200 (len u))))) (after (rep "a" more)))
+             (text-windows-bad us shift (fx+ more 40) (text-damage-bad text after 0 (if (text-window-ok? text after) bad (fx+ bad 1))))))))
+
+;; The tape decoder's exact words, sizes, limits and error codes at every head form and boundary.
+(def- t-tape-cases ((tl Tally)) -> Tally
+  (->> tl
+    (ck "long texts in front of other bytes: UTF-8 and the item budget"
+        (fx= (text-windows-bad (list "a" (hx "c3a9") (hx "e4b8ad") (hx "f09f9880")) 0 1 0) 0))
+    (ck-tape-cases (tape-cases-1))
+    (ck-tape-cases (tape-cases-2))
+    (ck-tape-cases (tape-cases-3))
+    (ck-tape-docs 0 (list 360079273774 32127395241 335779359730 669553105782 538618551383 406502629698 964127202059 56523761748))))
+
 ;; Runs the complete cbor suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1989,7 +2276,8 @@
               (t-unordered-maps)
               (t-chunked-strings)
               (t-nested-tapes)
-              (t-parity))))
+              (t-parity)
+              (t-tape-cases))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "cbor_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

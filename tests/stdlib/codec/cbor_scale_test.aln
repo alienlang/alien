@@ -1,5 +1,6 @@
 ;;; Native CBOR throughput and resource gates. The codec itself runs without capabilities.
 (import data.cbor :as c)
+(import data.cbor_tape :as ct)
 (import result :as res)
 
 ;; A canonical encoding and its decoded fixture, prepared outside the timed loop.
@@ -228,7 +229,95 @@
               (match (c/cbor-decode fit) ((res/Ok accepted) (bridge-accepted? fit accepted)) (_ nil)))))
       (_ nil))))
 
-;; Head, nesting, item, DAG and actual 64 MiB boundaries are timed only after fixtures are ready.
+;; Raw tape decode of the first n bytes of s with at most mic items: the error code, or "ok" and the tape length.
+(def- raw-tape ((s str) (n i64) (mic i64)) -> str
+  (bind ((tr (? ct/CborTapeRes)) (rc i64)) (ct/cbor-tape-decode-raw s n nil t 64 mic)
+    (if (null tr) (str rc) (cat "ok " (str (ct/cbortaperes-tlen tr))))))
+
+;; Best time of raw decodes that must all give want.
+(def- best-raw ((s str) (n i64) (mic i64) (want str) (tries i64) (best i64)) -> i64 !io
+  (if (fx= tries 0) best
+    (let* ((start (sys-time-ns)) (got (raw-tape s n mic)) (dt (fx- (sys-time-ns) start)))
+      (if (equal got want) (best-raw s n mic want (fx- tries 1) (if (fx< dt best) dt best))
+        (error (cat "CBOR tape: want " want ", got " got))))))
+
+;; Decoding a prefix must not copy it, and a spent item budget must stop the decoder long before the input ends.
+(def- tape-prefix-gates () -> bool !io
+  (let ((s (cat (hx "8201009f") (repeat-bytes (bytes-byte 0) 67108860))))
+    (and (gate "two items in a 64 MiB prefix" (best-raw s 67108863 100 "ok 3" 9 1000000000) 50000)
+         (gate "100 items allowed of 64 MiB" (best-raw (sub s 3 67108864) 67108861 100 "-2" 9 1000000000) 50000))))
+
+;; Text over the item budget is refused before its bytes are looked at: 16 MiB in one item and 60,000 bytes in each of many.
+(def- tape-text-gates () -> bool !io
+  (let ((long (cat (hx "9f7a00fffff9") (repeat-bytes "a" 16777209) (hx "ff")))
+        (many (cat (hx "9f") (repeat-bytes (cat (hx "79ea60") (repeat-bytes "a" 60000)) 20) (hx "ff"))))
+    (and (gate "16 MiB of text over the budget" (best-raw long (len long) 1 "-2" 9 1000000000) 50000)
+         (gate "1.2 MB of texts over the budget" (best-raw many (len many) 1 "-2" 25 1000000000) 2000))))
+
+;; What follows the message in a longer string must not matter, not even for the time. A text of v bytes is decoded before v
+;; ASCII bytes, and before the same bytes with a non-ASCII byte in front, where a scan past the end stops at once and takes
+;; half as long. The results are equal either way, so the work is all there is to compare. Retries ride out a busy machine.
+(def- tape-behind? ((head str) (v i64) (tries i64)) -> bool !io
+  (let* ((doc (cat head (repeat-bytes "a" v))) (n (len doc)) (more (repeat-bytes "a" (fx- v 1))) (a (cat doc "a" more)) (b (cat doc (hx "c3") more))
+         (ta (best-raw a n 100 "ok 2" 60 1000000000)) (tb (best-raw b n 100 "ok 2" 60 1000000000)))
+    (print (cat (str n) " bytes before ASCII and before a non-ASCII byte: " (str ta) " and " (str tb) " ns"))
+    (or (fx< (fx* ta 4) (fx* tb 5)) (and (fx> tries 1) (tape-behind? head v (fx- tries 1))))))
+
+;; Fails when the bytes behind the message change the time of a decode by a quarter in each of eight rounds. Texts of up to
+;; 65,535 bytes and longer ones take different steps of the decoder.
+(def- tape-behind-gate () -> bool !io
+  (or (and (tape-behind? (hx "817a00100000") 1048576 8) (tape-behind? (hx "8179ea60") 60000 8))
+      (error "CBOR tape: bytes behind the message are read")))
+
+;; Checks one raw decode against its outcome recorded from the reference decoder.
+(def- raw-is ((what str) (s str) (n i64) (mic i64) (want str)) -> bool
+  (let ((got (raw-tape s n mic)))
+    (if (equal got want) t (error (cat "CBOR tape ceiling, " what ": want " want ", got " got)))))
+
+;; At 2^25 words a tape cannot grow. That answer (-38) comes before the end of the input (-9) and a spent budget (-2).
+;; ind is an open array of 33,554,426 items, so the first case has one item before the ceiling.
+(def- ceiling-open? ((ind str)) -> bool
+  (let* ((big 67108864)
+         (tail (lambda ((what str) (h str) (cut i64) (mic i64) (want str)) -> bool
+                 (let ((s (cat ind (hx h)))) (raw-is what s (fx- (len s) cut) mic want)))))
+    (and (tail "input ends one item earlier" "01" 0 big "-9")
+         (tail "input ends" "010101" 1 big "-38")
+         (tail "input ends, budget spent" "0101" 0 33554429 "-38")
+         (tail "budget spent" "01010101" 0 33554429 "-38")
+         (tail "tag, input ends" "01c1" 0 big "-38")
+         (tail "long tag, input ends" "01da00010000" 0 big "-38")
+         (tail "tag, budget spent" "01c10101010101010101010101" 0 33554429 "-38")
+         (tail "tag one item earlier, input ends" "c1" 0 big "-9")
+         (tail "tag one item earlier, budget spent" "c10101010101010101010101" 0 33554428 "-2")
+         (tail "budget spent one item earlier" "01010101" 0 33554428 "-2")
+         (tail "array ends" "01ff" 0 big "ok 33554428")
+         (tail "budget spent by a two-byte key" "bf62616201ffff" 0 33554429 "-38")
+         (tail "budget spent by a two-byte key before text" "bf6261627801ffffff" 0 33554429 "-38")
+         (tail "budget spent before a two-byte key" "bf62616201ffff" 0 33554428 "-2"))))
+
+;; Only the short value of a two-byte key still fits when three words are left. ones is an array that lacks its last item,
+;; a map of the one key k and the value v.
+(def- ceiling-pair? ((ones str)) -> bool
+  (let ((pair (lambda ((what str) (k str) (v str) (mic i64) (want str)) -> bool
+                (let ((s (cat ones (hx (cat "a1" k v))))) (raw-is what s (len s) mic want))))
+        (big 67108864))
+    (and (pair "integer" "626162" "01" big "ok 33554430")
+         (pair "32-bit integer" "626162" "1a00010000" big "ok 33554430")
+         (pair "64-bit integer" "626162" "1b0000000100000000" big "-38")
+         (pair "true" "626162" "f5" big "ok 33554430")
+         (pair "undefined simple value" "626162" "f0" big "-38")
+         (pair "text" "626162" "780161" big "ok 33554430")
+         (pair "bad text" "626162" "7801ff" big "-38")
+         (pair "short text" "626162" "6161" big "-38")
+         (pair "bytes" "626162" "59000161" big "ok 33554430")
+         (pair "no value" "626162" "" big "-38")
+         (pair "one-byte key" "6161" "01" big "-38")
+         (pair "three-byte key" "63616263" "01" big "-38")
+         (pair "integer, budget just enough" "626162" "01" 33554430 "ok 33554430")
+         (pair "integer, budget spent" "626162" "01" 33554429 "-2"))))
+
+;; Head, nesting, item, DAG and actual 64 MiB boundaries are timed only after fixtures are ready. The tape ceiling comes
+;; first among the large cases: it needs the most memory, and garbage of the others would add to that.
 (def main () -> str (!io !exec !fs-ro)
   (let* ((cases (samples))
          (_warm (roundtrips cases 0 2000 0))
@@ -242,5 +331,9 @@
     (gate "200,001 array elements" (best-reject c/cbor-decode items "max-items" 9 1000000000) 1000000)
     (gate "depth-30 shared DAG" (best-reject encode-reject shared "max-bytes" 9 1000000000) 10000)
     (lookup-dag-gates shared)
-    (if (and (output-edges) (input-edge) (full-cap-key?) (full-cap-indef-array?) (wide-map?) (bridge-scale?)) "CBOR_SCALE_OK"
+    (if (and (ceiling-open? (cat (hx "9f") (repeat-bytes (bytes-byte 1) 33554426)))
+             (ceiling-pair? (cat (hx "9a01fffffb") (repeat-bytes (bytes-byte 1) 33554426)))
+             (tape-prefix-gates) (tape-text-gates) (tape-behind-gate)
+             (output-edges) (input-edge) (full-cap-key?) (full-cap-indef-array?) (wide-map?) (bridge-scale?))
+      "CBOR_SCALE_OK"
       (error "CBOR scale or boundary check failed"))))
