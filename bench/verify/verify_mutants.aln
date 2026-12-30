@@ -3204,13 +3204,17 @@
       "  | [\"lists\"] => IO.println s!\"{allowed.size} kinds, {hash (allowed.toArray.qsort (· < ·))}, {options}, {named}, {skipped}\"; return 0"
       "  | _ => return 1"
       "") "\n"))
-  ;; Suites that `run-trimmed-suite` runs on trimmed proof files. A suite may join only after a complete run in which every mutant
-  ;; had the same verdict as with the whole file. The last one belongs to the self-test of tools/scripts/check_mutations.aln.
+  ;; Suites that `run-trimmed-suite` and `run-strict-suite` run on trimmed proof files. A suite may join only after a complete run
+  ;; in which every mutant had the same verdict as with the whole file. Trimming changes no kill rule: a strict suite still gives
+  ;; no credit when Lean reports a limit anywhere in the copy, which keeps the target and everything it names. The last one belongs
+  ;; to the self-test of tools/scripts/check_mutations.aln.
   (def- trimmed-suites () -> (list str)
-    (list "bmp_checked" "cbor_checked" "elf_checked" "f32_math" "gif_checked" "gzip_checked" "jpeg_checked" "jwt_checked" "lz4_checked"
-          "macho_checked" "pe_checked" "snappy_checked" "sqlite_checked" "tls13_checked" "ttf_checked" "wav_checked" "webp_checked"
-          "ws_checked" "x509_checked" "xz_checked" "zip_checked" "zstd_checked" "zstd_frame" "zstd_fse"
-          "self-test-trims"))
+    (list "asn1_checked" "bmp_checked" "cbor_checked" "dns_checked" "elf_checked" "f32_math" "flac_checked" "gif_checked"
+          "gzip_checked" "http1_checked" "http2_checked" "jpeg_checked" "jwt_checked" "lz4_checked" "macho_checked"
+          "msgpack_checked" "multipart_checked" "pe_checked" "pem_checked" "png_checked" "proto_checked" "quic_checked"
+          "snappy_checked" "sqlite_checked" "ssh_checked" "tar_checked" "tls13_checked" "ttf_checked" "uri_checked"
+          "wav_checked" "webp_checked" "wire_checked" "ws_checked" "x509_checked" "xz_checked" "zip_checked" "zstd_checked"
+          "zstd_frame" "zstd_fse" "self-test-trims"))
   ;; Say in the outcome of each mutant that came as far as its proof which file that was.
   (def- mark-outcomes ((os (list MutantOutcome)) (files (map str str)) (acc (list MutantOutcome))) -> (list MutantOutcome)
     (if (null os) (reverse acc)
