@@ -111,783 +111,419 @@
 ;;; `cdisp-param-new`, and the wrappers `cdisp-validate` and `cdisp-valid?`, which
 ;;; allocate one metadata vector per call.
 (module content_disp_checked
-  (export FLAG-NONE FLAG-ALLOW-OWS FLAG-ALLOW-FORM-DATA FLAG-ALLOW-EXT-TYPE
-          FLAG-SAFE-FILENAME FLAG-REQUIRE-FILENAME
-          SEEN-OUTER-OWS SEEN-FILENAME SEEN-FILENAME-STAR SEEN-QUOTED-FILENAME
-          SEEN-UTF8 SEEN-LATIN1 SEEN-SAFE
-          cdisp-meta-len cdisp-meta-new cdisp-meta-rc cdisp-meta-err-off cdisp-meta-kind
-          cdisp-meta-type-off cdisp-meta-type-len cdisp-meta-param-count
-          cdisp-meta-fname-off cdisp-meta-fname-len
-          cdisp-meta-fname-star-off cdisp-meta-fname-star-len
-          cdisp-meta-fname-decoded-len cdisp-meta-flags-seen
-          cdisp-param-len cdisp-param-new cdisp-param-rc
-          cdisp-validate-into cdisp-validate cdisp-valid? cdisp-next-param-into
-          cdisp-decode-filename-check cdisp-decode-filename-into
-          cdisp-canonical-size cdisp-emit-canonical-check cdisp-emit-canonical-into
-          cdisp-err-msg)
+  (export FLAG-NONE FLAG-ALLOW-OWS FLAG-ALLOW-FORM-DATA FLAG-ALLOW-EXT-TYPE FLAG-SAFE-FILENAME FLAG-REQUIRE-FILENAME
+    SEEN-OUTER-OWS SEEN-FILENAME SEEN-FILENAME-STAR SEEN-QUOTED-FILENAME SEEN-UTF8 SEEN-LATIN1 SEEN-SAFE
+    cdisp-meta-len cdisp-meta-new cdisp-meta-rc cdisp-meta-err-off cdisp-meta-kind cdisp-meta-type-off
+    cdisp-meta-type-len cdisp-meta-param-count cdisp-meta-fname-off cdisp-meta-fname-len cdisp-meta-fname-star-off
+    cdisp-meta-fname-star-len cdisp-meta-fname-decoded-len cdisp-meta-flags-seen cdisp-param-len cdisp-param-new
+    cdisp-param-rc cdisp-validate-into cdisp-validate cdisp-valid? cdisp-next-param-into cdisp-decode-filename-check
+    cdisp-decode-filename-into cdisp-canonical-size cdisp-emit-canonical-check cdisp-emit-canonical-into
+    cdisp-err-msg)
 
-  ;; ==========================================================================
   ;; 1. Flags, bounds and packed errors
-  ;; ==========================================================================
-
   ;; Strictest grammar: no outer OWS, inline and attachment only, no filename policy.
   (def FLAG-NONE () -> i64 0)
-
   ;; Accept OWS before the type and after the last parameter.
   (def FLAG-ALLOW-OWS () -> i64 1)
-
   ;; Accept the multipart type "form-data" with its RFC 7578 rules.
   (def FLAG-ALLOW-FORM-DATA () -> i64 2)
-
   ;; Accept any RFC 9110 token as the type.
   (def FLAG-ALLOW-EXT-TYPE () -> i64 4)
-
   ;; Refuse empty, dot, path-separator and control-byte filenames.
   (def FLAG-SAFE-FILENAME () -> i64 8)
-
   ;; Require `filename` or `filename*`.
   (def FLAG-REQUIRE-FILENAME () -> i64 16)
-
   ;; Observed: OWS before the type or after the last parameter.
   (def SEEN-OUTER-OWS () -> i64 1)
-
   ;; Observed: a `filename` parameter.
   (def SEEN-FILENAME () -> i64 2)
-
   ;; Observed: a `filename*` parameter.
   (def SEEN-FILENAME-STAR () -> i64 4)
-
   ;; Observed: `filename` was a quoted-string.
   (def SEEN-QUOTED-FILENAME () -> i64 8)
-
   ;; Observed: `filename*` declared UTF-8.
   (def SEEN-UTF8 () -> i64 16)
-
   ;; Observed: `filename*` declared ISO-8859-1.
   (def SEEN-LATIN1 () -> i64 32)
-
   ;; Recorded: the value passed under `FLAG-SAFE-FILENAME`; the decoder then applies it again.
   (def SEEN-SAFE () -> i64 64)
-
   ;; True when every bit of `mask` is set in `flags`.
-  (def- on? ((flags i64) (mask i64)) -> bool
-    (fx= (fxand flags mask) mask))
-
+  (def- on? ((flags i64) (mask i64)) -> bool (fx= (fxand flags mask) mask))
   ;; True when `0 <= start <= end <= n` and all three are fixnums; needs no subtraction.
   (def- span-ok? ((n i64) (start i64) (end i64)) -> bool
-    (and (fixnump n) (fixnump start) (fixnump end)
-         (fx>= start 0) (fx<= start end) (fx<= end n)))
-
+    (and (fixnump n) (fixnump start) (fixnump end) (fx>= start 0) (fx<= start end) (fx<= end n)))
   ;; True when `v` is a fixnum in `0..hi` (flags, `max-len` and `max-params`).
-  (def- upto? ((v i64) (hi i64)) -> bool
-    (and (fixnump v) (fx>= v 0) (fx<= v hi)))
-
+  (def- upto? ((v i64) (hi i64)) -> bool (and (fixnump v) (fx>= v 0) (fx<= v hi)))
   ;; Fold an error code and its offset into one negative fixnum (offsets are < 2^56).
-  (def- fail ((rc i64) (off i64)) -> i64
-    (fx- rc (fx* off 16)))
-
+  (def- fail ((rc i64) (off i64)) -> i64 (fx- rc (fx* off 16)))
   ;; Error code of a packed error.
-  (def- fail-rc ((e i64)) -> i64
-    (fx- 0 (fxand (fx- 0 e) 15)))
-
+  (def- fail-rc ((e i64)) -> i64 (fx- 0 (fxand (fx- 0 e) 15)))
   ;; Offset of a packed error.
-  (def- fail-off ((e i64)) -> i64
-    (fxshr (fx- 0 e) 4))
-
+  (def- fail-off ((e i64)) -> i64 (fxshr (fx- 0 e) 4))
   ;; Byte at `p`, or -1 at and after `end`, so no scanner reads past its span.
-  (def- peek ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (if (fx< p end) (u8-vec-ref buf p) -1))
+  (def- peek ((buf &u8-vec) (p i64) (end i64)) -> i64 (if (fx< p end) (u8-vec-ref buf p) -1))
 
-  ;; ==========================================================================
   ;; 2. Metadata and iterator records
-  ;; ==========================================================================
-
   ;; Slots written by `cdisp-validate-into`.
   (def cdisp-meta-len () -> i64 12)
-
   ;; Allocate a reusable metadata vector; it reads as an error until first used.
-  (def cdisp-meta-new () -> !i64-vec
-    (i64-vec-make 12 -1))
-
+  (def cdisp-meta-new () -> !i64-vec (i64-vec-make 12 -1))
   ;; Slots written by `cdisp-next-param-into`.
   (def cdisp-param-len () -> i64 8)
-
   ;; Allocate a reusable iterator vector; it reads as an error until first used.
-  (def cdisp-param-new () -> !i64-vec
-    (i64-vec-make 8 -1))
-
-  ;; Slot `i` of a vector with at least `need` slots, or -1 if short or not a fixnum.
-  ;; The unboxed `u64` view keeps a foreign 64-bit slot from allocating a box; its `u64+` and
-  ;; `u64<` range check is the one deliberate exception to fixnum-only arithmetic.
-  (def- slot ((v &i64-vec) (need i64) (i i64)) -> i64
-    (if (fx< (i64-vec-len v) need)
-      -1
-      (let ((w (u64 (i64-vec-ref v i))))
-        (if (u64< (u64+ w 1152921504606846976) 2305843009213693952)
-          (let ((x (u64->i64 w))) (if (fixnump x) x -1))
-          -1))))
-
+  (def cdisp-param-new () -> !i64-vec (i64-vec-make 8 -1))
+  ;; Slot `i` of a vector with at least `need` slots, or -1 if short or not a fixnum. The unboxed `u64` view keeps a
+  ;; foreign 64-bit slot from allocating a box; its `u64+` and `u64<` range check is the one deliberate exception to
+  ;; fixnum-only arithmetic.
+  (def- slot ((v &i64-vec) (need i64) (i i64)) -> i64 (if (fx< (i64-vec-len v) need)
+      -1 (let ((w (u64 (i64-vec-ref v i)))) (if (u64< (u64+ w 1152921504606846976) 2305843009213693952)
+          (let ((x (u64->i64 w))) (if (fixnump x) x -1)) -1))))
   ;; Status 0 or -14..-1; -1 for a short vector or any value outside that range.
-  (def cdisp-meta-rc ((meta &i64-vec)) -> i64
-    (let ((v (slot meta 12 0)))
-      (if (and (fx>= v -14) (fx<= v 0)) v -1)))
-
+  (def cdisp-meta-rc ((meta &i64-vec)) -> i64 (let ((v (slot meta 12 0))) (if (and (fx>= v -14) (fx<= v 0)) v -1)))
   ;; Absolute error offset, -1 when OK.
   (def cdisp-meta-err-off ((meta &i64-vec)) -> i64 (slot meta 12 1))
-
   ;; Disposition kind: 1 inline, 2 attachment, 3 form-data, 4 other, 0 on error.
   (def cdisp-meta-kind ((meta &i64-vec)) -> i64 (slot meta 12 2))
-
   ;; Offset of the disposition type.
   (def cdisp-meta-type-off ((meta &i64-vec)) -> i64 (slot meta 12 3))
-
   ;; Length of the disposition type.
   (def cdisp-meta-type-len ((meta &i64-vec)) -> i64 (slot meta 12 4))
-
   ;; Number of parameters.
   (def cdisp-meta-param-count ((meta &i64-vec)) -> i64 (slot meta 12 5))
-
   ;; Offset of the raw `filename` content, inside any quotes.
   (def cdisp-meta-fname-off ((meta &i64-vec)) -> i64 (slot meta 12 6))
-
   ;; Length of the raw `filename` content.
   (def cdisp-meta-fname-len ((meta &i64-vec)) -> i64 (slot meta 12 7))
-
   ;; Offset of the raw `filename*` value characters, after the second quote mark.
   (def cdisp-meta-fname-star-off ((meta &i64-vec)) -> i64 (slot meta 12 8))
-
   ;; Length of the raw `filename*` value characters.
   (def cdisp-meta-fname-star-len ((meta &i64-vec)) -> i64 (slot meta 12 9))
-
   ;; Decoded bytes of the preferred filename, -1 if there is none.
   (def cdisp-meta-fname-decoded-len ((meta &i64-vec)) -> i64 (slot meta 12 10))
-
   ;; `SEEN-*` bits.
   (def cdisp-meta-flags-seen ((meta &i64-vec)) -> i64 (slot meta 12 11))
-
   ;; Iterator status: 1 parameter, 0 end of input, -14..-1 error (-1 if short or foreign).
-  (def cdisp-param-rc ((out &i64-vec)) -> i64
-    (let ((v (slot out 8 7)))
-      (if (and (fx>= v -14) (fx<= v 1)) v -1)))
-
+  (def cdisp-param-rc ((out &i64-vec)) -> i64 (let ((v (slot out 8 7))) (if (and (fx>= v -14) (fx<= v 1)) v -1)))
   ;; Write four consecutive slots.
   (def- put4 ((v !i64-vec) (i i64) (a i64) (b i64) (c i64) (d i64)) -> !i64-vec
     (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set v i a) (fx+ i 1) b) (fx+ i 2) c) (fx+ i 3) d))
-
   ;; Reset all 12 metadata slots to an error record.
   (def- meta-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
     (put4 (put4 (put4 meta 0 rc off 0 -1) 4 0 0 -1 0) 8 -1 0 -1 0))
-
   ;; Reset all 8 iterator slots to a status without a parameter.
-  (def- param-none ((out !i64-vec) (rc i64) (pos i64)) -> !i64-vec
-    (put4 (put4 out 0 -1 0 -1 0) 4 0 0 pos rc))
+  (def- param-none ((out !i64-vec) (rc i64) (pos i64)) -> !i64-vec (put4 (put4 out 0 -1 0 -1 0) 4 0 0 pos rc))
 
-  ;; ==========================================================================
   ;; 3. Byte classes
-  ;; ==========================================================================
-
   ;; ASCII letter.
-  (def- alpha? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))
-
+  (def- alpha? ((b i64)) -> bool (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))
   ;; ASCII digit.
-  (def- digit? ((b i64)) -> bool
-    (and (fx>= b 48) (fx<= b 57)))
-
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
   ;; Fold A..Z to a..z.
-  (def- lower ((b i64)) -> i64
-    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-
+  (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
   ;; Optional whitespace: SP or HTAB.
-  (def- ows? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9)))
-
+  (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
   ;; RFC 8187 `attr-char`: `tchar` without "*", "'" and "%".
   (def- attr-char? ((b i64)) -> bool
-    (or (alpha? b) (digit? b)
-        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 38) (fx= b 43) (fx= b 45) (fx= b 46)
-        (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
-
+    (or (alpha? b) (digit? b) (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 38) (fx= b 43) (fx= b 45) (fx= b 46)
+      (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
   ;; RFC 9110 `tchar`.
-  (def- tchar? ((b i64)) -> bool
-    (or (attr-char? b) (fx= b 42) (fx= b 39) (fx= b 37)))
-
+  (def- tchar? ((b i64)) -> bool (or (attr-char? b) (fx= b 42) (fx= b 39) (fx= b 37)))
   ;; Byte allowed raw or after "\" in a quoted-string: HTAB, SP, VCHAR or obs-text.
-  (def- text? ((b i64)) -> bool
-    (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))))
-
+  (def- text? ((b i64)) -> bool (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))))
   ;; End of input, ";" or OWS: what may follow an unquoted value.
-  (def- delim? ((b i64)) -> bool
-    (or (fx< b 0) (fx= b 59) (ows? b)))
-
+  (def- delim? ((b i64)) -> bool (or (fx< b 0) (fx= b 59) (ows? b)))
   ;; Path separator or ASCII control byte, refused in a safe filename.
-  (def- unsafe-byte? ((b i64)) -> bool
-    (or (fx< b 32) (fx= b 47) (fx= b 92) (fx= b 127)))
-
+  (def- unsafe-byte? ((b i64)) -> bool (or (fx< b 32) (fx= b 47) (fx= b 92) (fx= b 127)))
   ;; Value of a hex digit, or -1.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((digit? b) (fx- b 48))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      (t -1)))
-
+  (def- hex-val ((b i64)) -> i64 (cond ((digit? b) (fx- b 48)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1)))
   ;; Byte of the "%XX" triple at `p`, or -1 if a digit is missing before `end`.
-  (def- pct-byte ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (let ((hi (hex-val (peek buf (fx+ p 1) end)))
-          (lo (hex-val (peek buf (fx+ p 2) end))))
-      (if (or (fx< hi 0) (fx< lo 0)) -1 (fx+ (fx* hi 16) lo))))
+  (def- pct-byte ((buf &u8-vec) (p i64) (end i64)) -> i64 (let ((hi (hex-val (peek buf (fx+ p 1) end)))
+        (lo (hex-val (peek buf (fx+ p 2) end)))) (if (or (fx< hi 0) (fx< lo 0)) -1 (fx+ (fx* hi 16) lo))))
+  ;; One RFC 3629 step. State 0 is a boundary; 1, 2, 3 count continuations left; 4, 5, 6 and 7 follow E0, ED, F0 and
+  ;; F4, whose second byte is restricted. -1 is an error.
+  (def- utf8-step ((st i64) (b i64)) -> i64 (cond ((fx= st 0) (cond ((fx< b 128) 0) ((fx< b 194) -1) ((fx< b 224) 1)
+          ((fx= b 224) 4) ((fx= b 237) 5) ((fx< b 240) 2) ((fx= b 240) 6) ((fx< b 244) 3) ((fx= b 244) 7) (t -1)))
+      ((or (fx< b 128) (fx> b 191)) -1) ((fx< st 4) (fx- st 1)) ((fx= st 4) (if (fx< b 160) -1 1))
+      ((fx= st 5) (if (fx> b 159) -1 1)) ((fx= st 6) (if (fx< b 144) -1 2)) (t (if (fx> b 143) -1 2))))
 
-  ;; One RFC 3629 step. State 0 is a boundary; 1, 2, 3 count continuations left; 4, 5, 6
-  ;; and 7 follow E0, ED, F0 and F4, whose second byte is restricted. -1 is an error.
-  (def- utf8-step ((st i64) (b i64)) -> i64
-    (cond
-      ((fx= st 0)
-       (cond
-         ((fx< b 128) 0)
-         ((fx< b 194) -1)
-         ((fx< b 224) 1)
-         ((fx= b 224) 4)
-         ((fx= b 237) 5)
-         ((fx< b 240) 2)
-         ((fx= b 240) 6)
-         ((fx< b 244) 3)
-         ((fx= b 244) 7)
-         (t -1)))
-      ((or (fx< b 128) (fx> b 191)) -1)
-      ((fx< st 4) (fx- st 1))
-      ((fx= st 4) (if (fx< b 160) -1 1))
-      ((fx= st 5) (if (fx> b 159) -1 1))
-      ((fx= st 6) (if (fx< b 144) -1 2))
-      (t (if (fx> b 143) -1 2))))
-
-  ;; ==========================================================================
-  ;; 4. Value elements (mode 0 token, 1 quoted-string, 2 extended value; the emitter also
-  ;;    uses 3 for an extended ISO-8859-1 value)
-  ;; ==========================================================================
-
+  ;; 4. Value elements (mode 0 token, 1 quoted-string, 2 extended value; the emitter also uses 3 for an extended
+  ;; ISO-8859-1 value)
   ;; Raw width of the checked element at `p`: "\x" is 2, "%XX" is 3, else 1.
   (def- elem-width ((buf &u8-vec) (p i64) (mode i64)) -> i64
-    (let ((b (u8-vec-ref buf p)))
-      (cond
-        ((and (fx= mode 1) (fx= b 92)) 2)
-        ((and (fx>= mode 2) (fx= b 37)) 3)
-        (t 1))))
-
+    (let ((b (u8-vec-ref buf p))) (cond ((and (fx= mode 1) (fx= b 92)) 2) ((and (fx>= mode 2) (fx= b 37)) 3) (t 1))))
   ;; Decoded byte of the checked element at `p`.
-  (def- elem-byte ((buf &u8-vec) (p i64) (end i64) (mode i64)) -> i64
-    (let ((w (elem-width buf p mode)))
-      (cond
-        ((fx= w 1) (u8-vec-ref buf p))
-        ((fx= w 2) (u8-vec-ref buf (fx+ p 1)))
-        (t (pct-byte buf p end)))))
-
+  (def- elem-byte ((buf &u8-vec) (p i64) (end i64) (mode i64)) -> i64 (let ((w (elem-width buf p mode)))
+      (cond ((fx= w 1) (u8-vec-ref buf p)) ((fx= w 2) (u8-vec-ref buf (fx+ p 1))) (t (pct-byte buf p end)))))
   ;; Decoded length of the checked content `buf[p..end)`.
-  (def- decoded-len ((buf &u8-vec) (p i64) (end i64) (mode i64) (n i64)) -> i64
-    (requires (fx<= p end))
-    (decreases (fx- end p))
-    (if (fx>= p end) n
-      (decoded-len buf (fx+ p (elem-width buf p mode)) end mode (fx+ n 1))))
-
+  (def- decoded-len ((buf &u8-vec) (p i64) (end i64) (mode i64) (n i64)) -> i64 (requires (fx<= p end))
+    (decreases (fx- end p)) (if (fx>= p end) n (decoded-len buf (fx+ p (elem-width buf p mode)) end mode (fx+ n 1))))
   ;; True when the checked content decodes to "", "." or ".."; looks at three elements at most.
-  (def- dot-name? ((buf &u8-vec) (p i64) (end i64) (mode i64) (n i64)) -> bool
-    (requires (fx<= p end))
-    (decreases (fx- end p))
-    (cond
-      ((fx>= p end) t)
-      ((or (fx= n 2) (not (fx= (elem-byte buf p end mode) 46))) nil)
+  (def- dot-name? ((buf &u8-vec) (p i64) (end i64) (mode i64) (n i64)) -> bool (requires (fx<= p end))
+    (decreases (fx- end p)) (cond ((fx>= p end) t) ((or (fx= n 2) (not (fx= (elem-byte buf p end mode) 46))) nil)
       (t (dot-name? buf (fx+ p (elem-width buf p mode)) end mode (fx+ n 1)))))
 
-  ;; ==========================================================================
   ;; 5. Scanners (index after the element, or a packed error)
-  ;; ==========================================================================
-
   ;; First non-OWS index at or after `p`.
-  (def- skip-ows ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (requires (fx<= p end))
-    (decreases (fx- end p))
+  (def- skip-ows ((buf &u8-vec) (p i64) (end i64)) -> i64 (requires (fx<= p end)) (decreases (fx- end p))
     (if (ows? (peek buf p end)) (skip-ows buf (fx+ p 1) end) p))
-
   ;; First index at or after `p` that is not a `tchar`.
-  (def- skip-token ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (requires (fx<= p end))
-    (decreases (fx- end p))
+  (def- skip-token ((buf &u8-vec) (p i64) (end i64)) -> i64 (requires (fx<= p end)) (decreases (fx- end p))
     (if (tchar? (peek buf p end)) (skip-token buf (fx+ p 1) end) p))
-
   ;; Scan a quoted-string body; returns the index of the closing quote.
-  (def- scan-quoted ((buf &u8-vec) (p i64) (end i64) (safe bool)) -> i64
-    (requires (fx<= p end))
-    (decreases (fx- end p))
-    (let ((b (peek buf p end)))
-      (cond
-        ((fx= b 34) p)
-        ((not (text? b)) (fail -8 p))
-        ((fx= b 92)
-         (let ((c (peek buf (fx+ p 1) end)))
-           (cond
-             ((not (text? c)) (fail -8 (fx+ p 1)))
-             ((and safe (not (fx= c 34))) (fail -12 p))
-             (t (scan-quoted buf (fx+ p 2) end safe)))))
-        ((and safe (unsafe-byte? b)) (fail -12 p))
-        (t (scan-quoted buf (fx+ p 1) end safe)))))
-
+  (def- scan-quoted ((buf &u8-vec) (p i64) (end i64) (safe bool)) -> i64 (requires (fx<= p end))
+    (decreases (fx- end p)) (let ((b (peek buf p end))) (cond ((fx= b 34) p) ((not (text? b)) (fail -8 p))
+        ((fx= b 92) (let ((c (peek buf (fx+ p 1) end))) (cond ((not (text? c)) (fail -8 (fx+ p 1)))
+              ((and safe (not (fx= c 34))) (fail -12 p)) (t (scan-quoted buf (fx+ p 2) end safe)))))
+        ((and safe (unsafe-byte? b)) (fail -12 p)) (t (scan-quoted buf (fx+ p 1) end safe)))))
   ;; Scan extended value characters up to a delimiter, stepping UTF-8 state `st` if `utf8`.
-  (def- scan-ext ((buf &u8-vec) (p i64) (end i64) (utf8 bool) (safe bool) (st i64)) -> i64
-    (requires (fx<= p end))
-    (decreases (fx- end p))
-    (let ((c (peek buf p end)))
-      (if (delim? c)
-        (if (fx= st 0) p (fail -10 p))
-        (let* ((pct (fx= c 37))
-               (b (cond (pct (pct-byte buf p end)) ((attr-char? c) c) (t -1)))
-               (nst (if utf8 (utf8-step st b) 0)))
-          (cond
-            ((fx< b 0) (fail -9 p))
-            ((fx< nst 0) (fail -10 p))
-            ((and safe (unsafe-byte? b)) (fail -12 p))
-            (t (scan-ext buf (fx+ p (if pct 3 1)) end utf8 safe nst)))))))
-
-  ;; Scan the content that starts at `p` in one mode; returns its end (a closing quote or a
-  ;; delimiter). A safe name is also refused here when it is empty, "." or "..".
+  (def- scan-ext ((buf &u8-vec) (p i64) (end i64) (utf8 bool) (safe bool) (st i64)) -> i64 (requires (fx<= p end))
+    (decreases (fx- end p)) (let ((c (peek buf p end))) (if (delim? c) (if (fx= st 0) p (fail -10 p))
+        (let* ((pct (fx= c 37)) (b (cond (pct (pct-byte buf p end)) ((attr-char? c) c) (t -1)))
+            (nst (if utf8 (utf8-step st b) 0))) (cond ((fx< b 0) (fail -9 p)) ((fx< nst 0) (fail -10 p))
+            ((and safe (unsafe-byte? b)) (fail -12 p)) (t (scan-ext buf (fx+ p (if pct 3 1)) end utf8 safe nst)))))))
+  ;; Scan the content that starts at `p` in one mode; returns its end (a closing quote or a delimiter). A safe name is
+  ;; also refused here when it is empty, "." or "..".
   (def- scan-content ((buf &u8-vec) (p i64) (end i64) (mode i64) (utf8 bool) (safe bool)) -> i64
-    (let* ((e (cond
-                ((fx= mode 2) (scan-ext buf p end utf8 safe 0))
-                ((fx= mode 1) (scan-quoted buf p end safe))
-                (t (skip-token buf p end)))))
-      (cond
-        ((fx< e 0) e)
-        ((and (fx= mode 0) (or (fx= e p) (not (delim? (peek buf e end))))) (fail -8 e))
-        ((and safe (dot-name? buf p e mode 0)) (fail -12 p))
-        (t e))))
-
+    (let* ((e (cond ((fx= mode 2) (scan-ext buf p end utf8 safe 0)) ((fx= mode 1) (scan-quoted buf p end safe))
+            (t (skip-token buf p end)))))
+      (cond ((fx< e 0) e) ((and (fx= mode 0) (or (fx= e p) (not (delim? (peek buf e end))))) (fail -8 e))
+        ((and safe (dot-name? buf p e mode 0)) (fail -12 p)) (t e))))
   ;; Scan `[ language ] "'"`; `n` counts the current subtag and `first` marks the primary one.
   (def- scan-lang ((buf &u8-vec) (p i64) (end i64) (n i64) (first bool)) -> i64
-    (requires (fx<= p end))
-    (decreases (fx- end p))
-    (let ((b (peek buf p end)))
-      (cond
-        ((fx= b 39) (if (or first (fx> n 0)) (fx+ p 1) (fail -9 p)))
+    (requires (fx<= p end)) (decreases (fx- end p))
+    (let ((b (peek buf p end))) (cond ((fx= b 39) (if (or first (fx> n 0)) (fx+ p 1) (fail -9 p)))
         ((and (fx= b 45) (fx> n 0)) (scan-lang buf (fx+ p 1) end 0 nil))
-        ((and (fx< n 8) (or (alpha? b) (and (not first) (digit? b))))
-         (scan-lang buf (fx+ p 1) end (fx+ n 1) first))
+        ((and (fx< n 8) (or (alpha? b) (and (not first) (digit? b)))) (scan-lang buf (fx+ p 1) end (fx+ n 1) first))
         (t (fail -9 p)))))
-
   ;; True when `buf[p..end)` starts with the lowercase literal `lit`, ignoring case.
-  (def- lit-at? ((buf &u8-vec) (p i64) (end i64) (lit str) (i i64)) -> bool
-    (decreases (fx- (len lit) i))
-    (cond
-      ((fx= i (len lit)) t)
-      ((not (fx= (lower (peek buf (fx+ p i) end)) (byte lit i))) nil)
+  (def- lit-at? ((buf &u8-vec) (p i64) (end i64) (lit str) (i i64)) -> bool (decreases (fx- (len lit) i))
+    (cond ((fx= i (len lit)) t) ((not (fx= (lower (peek buf (fx+ p i) end)) (byte lit i))) nil)
       (t (lit-at? buf p end lit (fx+ i 1)))))
-
   ;; True when `buf[s..e)` equals the lowercase literal `lit`, ignoring case.
   (def- name-is? ((buf &u8-vec) (s i64) (e i64) (lit str)) -> bool
     (and (fx= (fx- e s) (len lit)) (lit-at? buf s e lit 0)))
-
   ;; Index of the language in the extended value at `v`, after a supported charset.
-  (def- lang-start ((buf &u8-vec) (v i64) (end i64)) -> i64
-    (cond
-      ((lit-at? buf v end "utf-8'" 0) (fx+ v 6))
-      ((lit-at? buf v end "iso-8859-1'" 0) (fx+ v 11))
-      (t (fail -9 v))))
-
+  (def- lang-start ((buf &u8-vec) (v i64) (end i64)) -> i64 (cond ((lit-at? buf v end "utf-8'" 0) (fx+ v 6))
+      ((lit-at? buf v end "iso-8859-1'" 0) (fx+ v 11)) (t (fail -9 v))))
   ;; True when the checked extended value at `v` declares UTF-8 (not ISO-8859-1).
-  (def- utf8-at? ((buf &u8-vec) (v i64)) -> bool
-    (fx= (lower (u8-vec-ref buf v)) 117))
-
+  (def- utf8-at? ((buf &u8-vec) (v i64)) -> bool (fx= (lower (u8-vec-ref buf v)) 117))
   ;; Mode of the parameter whose name ends at `ke` (with "=" there).
   (def- val-mode ((buf &u8-vec) (ke i64) (end i64)) -> i64
-    (cond
-      ((fx= (u8-vec-ref buf (fx- ke 1)) 42) 2)
-      ((fx= (peek buf (fx+ ke 1) end) 34) 1)
-      (t 0)))
-
+    (cond ((fx= (u8-vec-ref buf (fx- ke 1)) 42) 2) ((fx= (peek buf (fx+ ke 1) end) 34) 1) (t 0)))
   ;; First content index of the value after "=" at `ke`: past a quote or charset'language'.
-  (def- content-start ((buf &u8-vec) (ke i64) (end i64) (mode i64)) -> i64
-    (let ((v (fx+ ke 1)))
-      (if (fx= mode 2)
-        (let ((ls (lang-start buf v end)))
-          (if (fx< ls 0) ls (scan-lang buf ls end 0 t)))
-        (fx+ v mode))))
-
+  (def- content-start ((buf &u8-vec) (ke i64) (end i64) (mode i64)) -> i64 (let ((v (fx+ ke 1))) (if (fx= mode 2)
+        (let ((ls (lang-start buf v end))) (if (fx< ls 0) ls (scan-lang buf ls end 0 t))) (fx+ v mode))))
   ;; Scan `*( OWS ";" OWS )` up to the next parameter name; returns `end` at end of input.
-  (def- key-start ((buf &u8-vec) (p i64) (end i64) (allow-ows bool)) -> i64
-    (let ((s (skip-ows buf p end)))
-      (cond
-        ((fx= s end) (if (or allow-ows (fx= s p)) end (fail -3 p)))
-        ((not (fx= (u8-vec-ref buf s) 59)) (fail -5 s))
-        (t
-         (let* ((k (skip-ows buf (fx+ s 1) end)) (n (fx- (skip-token buf k end) k)))
-           (if (or (fx= n 0) (and (fx= n 1) (fx= (u8-vec-ref buf k) 42))) (fail -6 k) k))))))
-
+  (def- key-start ((buf &u8-vec) (p i64) (end i64) (allow-ows bool)) -> i64 (let ((s (skip-ows buf p end))) (cond
+        ((fx= s end) (if (or allow-ows (fx= s p)) end (fail -3 p))) ((not (fx= (u8-vec-ref buf s) 59)) (fail -5 s))
+        (t (let* ((k (skip-ows buf (fx+ s 1) end)) (n (fx- (skip-token buf k end) k)))
+            (if (or (fx= n 0) (and (fx= n 1) (fx= (u8-vec-ref buf k) 42))) (fail -6 k) k))))))
   ;; Check the value of the parameter `buf[k..ke)`; returns the index after the value.
   (def- scan-value ((buf &u8-vec) (k i64) (ke i64) (end i64) (safe-flag bool)) -> i64
     (if (not (fx= (peek buf ke end) 61))
-      (fail -7 ke)
-      (let* ((mode (val-mode buf ke end))
-             (c (content-start buf ke end mode)))
-        (if (fx< c 0) c
-          (let* ((safe (and safe-flag
-                            (or (name-is? buf k ke "filename") (name-is? buf k ke "filename*"))))
-                 (e (scan-content buf c end mode (and (fx= mode 2) (utf8-at? buf (fx+ ke 1))) safe)))
+      (fail -7 ke) (let* ((mode (val-mode buf ke end)) (c (content-start buf ke end mode))) (if (fx< c 0) c
+          (let* ((safe (and safe-flag (or (name-is? buf k ke "filename") (name-is? buf k ke "filename*"))))
+              (e (scan-content buf c end mode (and (fx= mode 2) (utf8-at? buf (fx+ ke 1))) safe)))
             (if (or (fx< e 0) (not (fx= mode 1))) e (fx+ e 1)))))))
-
   ;; Index after the checked value whose "=" is at `ke`.
   (def- value-end ((buf &u8-vec) (ke i64) (end i64)) -> i64
-    (if (fx= (val-mode buf ke end) 1)
-      (fx+ (scan-quoted buf (fx+ ke 2) end nil) 1)
-      (skip-token buf (fx+ ke 1) end)))
+    (if (fx= (val-mode buf ke end) 1) (fx+ (scan-quoted buf (fx+ ke 2) end nil) 1) (skip-token buf (fx+ ke 1) end)))
 
-  ;; ==========================================================================
   ;; 6. Whole-value check and metadata
-  ;; ==========================================================================
-
   ;; Offset of the checked parameter called `lit` from cursor `p` on, or -1.
   (def- find-param ((buf &u8-vec) (p i64) (end i64) (lit str)) -> i64
-    (let ((k (key-start buf p end t)))
-      (if (fx= k end) -1
-        (let ((ke (skip-token buf k end)))
-          (if (name-is? buf k ke lit) k
-            (find-param buf (value-end buf ke end) end lit))))))
-
-  ;; True when `buf[a..e)` equals the bytes `d` further on, ignoring ASCII case. One moving
-  ;; index keeps the loop within the register budget of the optimizer on x86-64.
-  (def- same-name? ((buf &u8-vec) (a i64) (e i64) (d i64)) -> bool
-    (requires (fx<= a e))
-    (decreases (fx- e a))
-    (cond
-      ((fx>= a e) t)
-      ((not (fx= (lower (u8-vec-ref buf a)) (lower (u8-vec-ref buf (fx+ a d))))) nil)
+    (let ((k (key-start buf p end t))) (if (fx= k end) -1 (let ((ke (skip-token buf k end)))
+          (if (name-is? buf k ke lit) k (find-param buf (value-end buf ke end) end lit))))))
+  ;; True when `buf[a..e)` equals the bytes `d` further on, ignoring ASCII case. One moving index keeps the loop
+  ;; within the register budget of the optimizer on x86-64.
+  (def- same-name? ((buf &u8-vec) (a i64) (e i64) (d i64)) -> bool (requires (fx<= a e)) (decreases (fx- e a))
+    (cond ((fx>= a e) t) ((not (fx= (lower (u8-vec-ref buf a)) (lower (u8-vec-ref buf (fx+ a d))))) nil)
       (t (same-name? buf (fx+ a 1) e d))))
-
   ;; True when a checked parameter between cursor `p` and `k` has the name `buf[k..ke)`.
   (def- duplicate? ((buf &u8-vec) (p i64) (k i64) (ke i64) (end i64)) -> bool
-    (let ((q (key-start buf p end t)))
-      (if (fx= q k) nil
-        (let ((qe (skip-token buf q end)))
-          (if (and (fx= (fx- qe q) (fx- ke k)) (same-name? buf q qe (fx- k q))) t
+    (let ((q (key-start buf p end t))) (if (fx= q k) nil
+        (let ((qe (skip-token buf q end))) (if (and (fx= (fx- qe q) (fx- ke k)) (same-name? buf q qe (fx- k q))) t
             (duplicate? buf (value-end buf qe end) k ke end))))))
-
   ;; Kind of the type token: 1 inline, 2 attachment, 3 form-data, 4 other.
-  (def- type-kind ((buf &u8-vec) (s i64) (e i64)) -> i64
-    (cond
-      ((name-is? buf s e "inline") 1)
-      ((name-is? buf s e "attachment") 2)
-      ((name-is? buf s e "form-data") 3)
-      (t 4)))
-
+  (def- type-kind ((buf &u8-vec) (s i64) (e i64)) -> i64 (cond ((name-is? buf s e "inline") 1)
+      ((name-is? buf s e "attachment") 2) ((name-is? buf s e "form-data") 3) (t 4)))
   ;; Check every parameter after the type end `first`; returns their count or a packed error.
   (def- check-params ((buf &u8-vec) (first i64) (p i64) (end i64) (flags i64) (kind i64)
-                      (max-params i64) (n i64)) -> i64
-    (let ((k (key-start buf p end (on? flags 1))))
-      (cond
-        ((fx< k 0) k)
-        ((fx= k end)
-         (if (or (and (fx= kind 3) (fx< (find-param buf first end "name") 0))
-                 (and (on? flags 16)
-                      (fx< (find-param buf first end "filename") 0)
-                      (fx< (find-param buf first end "filename*") 0)))
-           (fail -13 end)
-           n))
-        ((fx= n max-params) (fail -14 k))
-        (t
-         (let ((ke (skip-token buf k end)))
-           (cond
-             ((and (fx= kind 3) (fx= (u8-vec-ref buf (fx- ke 1)) 42)) (fail -6 k))
-             ((duplicate? buf first k ke end) (fail -11 k))
-             (t
-              (let ((e (scan-value buf k ke end (on? flags 8))))
-                (if (fx< e 0) e
-                  (check-params buf first e end flags kind max-params (fx+ n 1)))))))))))
-
-  ;; Check the whole value; returns the parameter count or a packed error. Every argument is
-  ;; checked in constant time before any subtraction or byte read.
-  (def- check-all ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                   (max-params i64)) -> i64
-    (cond
-      ((not (and (span-ok? (u8-vec-len buf) start end) (upto? flags 31)
-                 (upto? max-len 1152921504606846975) (upto? max-params 64)))
-       (fail -1 0))
+      (max-params i64) (n i64)) -> i64 (let ((k (key-start buf p end (on? flags 1)))) (cond ((fx< k 0) k)
+        ((fx= k end) (if (or (and (fx= kind 3) (fx< (find-param buf first end "name") 0)) (and (on? flags 16)
+                (fx< (find-param buf first end "filename") 0) (fx< (find-param buf first end "filename*") 0)))
+            (fail -13 end) n)) ((fx= n max-params) (fail -14 k)) (t (let ((ke (skip-token buf k end)))
+            (cond ((and (fx= kind 3) (fx= (u8-vec-ref buf (fx- ke 1)) 42)) (fail -6 k))
+              ((duplicate? buf first k ke end) (fail -11 k)) (t (let ((e (scan-value buf k ke end (on? flags 8))))
+                  (if (fx< e 0) e (check-params buf first e end flags kind max-params (fx+ n 1)))))))))))
+  ;; Check the whole value; returns the parameter count or a packed error. Every argument is checked in constant time
+  ;; before any subtraction or byte read.
+  (def- check-all ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-params i64)) -> i64
+    (cond ((not (and (span-ok? (u8-vec-len buf) start end) (upto? flags 31)
+            (upto? max-len 1152921504606846975) (upto? max-params 64))) (fail -1 0))
       ((fx> (fx- end start) max-len) (fail -14 (fx+ start max-len)))
-      (t
-       (let ((s (skip-ows buf start end)))
-         (cond
-           ((and (fx> s start) (not (on? flags 1))) (fail -3 start))
-           ((fx= s end) (fail -2 end))
-           (t
-            (let* ((e (skip-token buf s end)) (kind (type-kind buf s e)))
-              (if (or (fx= e s)
-                      (not (or (fx<= kind 2) (on? flags 4) (and (fx= kind 3) (on? flags 2)))))
-                (fail -4 s)
-                (check-params buf e e end flags kind max-params 0)))))))))
-
-  ;; Fill slots 4..11 of a checked value: type length, parameter count and the filenames at the
-  ;; parameter offsets `f` and `x` (-1 if absent). `seen` holds the bits not tied to a filename.
+      (t (let ((s (skip-ows buf start end))) (cond ((and (fx> s start) (not (on? flags 1))) (fail -3 start))
+            ((fx= s end) (fail -2 end)) (t (let* ((e (skip-token buf s end)) (kind (type-kind buf s e)))
+                (if (or (fx= e s) (not (or (fx<= kind 2) (on? flags 4) (and (fx= kind 3) (on? flags 2))))) (fail -4 s)
+                  (check-params buf e e end flags kind max-params 0)))))))))
+  ;; Fill slots 4..11 of a checked value: type length, parameter count and the filenames at the parameter offsets `f`
+  ;; and `x` (-1 if absent). `seen` holds the bits not tied to a filename.
   (def- meta-rest ((meta !i64-vec) (buf &u8-vec) (end i64) (type-len i64) (count i64) (f i64) (x i64)
-                   (seen i64)) -> !i64-vec
-    (let* ((fe (if (fx< f 0) 0 (skip-token buf f end)))
-           (fm (if (fx< f 0) 0 (val-mode buf fe end)))
-           (fs (if (fx< f 0) -1 (content-start buf fe end fm)))
-           (fl (if (fx< f 0) 0 (fx- (fx- (value-end buf fe end) fm) fs)))
-           (xe (if (fx< x 0) 0 (skip-token buf x end)))
-           (xs (if (fx< x 0) -1 (content-start buf xe end 2)))
-           (xl (if (fx< x 0) 0 (fx- (value-end buf xe end) xs)))
-           (n (cond
-                ((fx>= x 0) (decoded-len buf xs (fx+ xs xl) 2 0))
-                ((fx>= f 0) (decoded-len buf fs (fx+ fs fl) fm 0))
-                (t -1)))
-           (fbits (if (fx< f 0) 0 (fx+ 2 (fx* fm 8))))
-           (xbits (cond ((fx< x 0) 0) ((utf8-at? buf (fx+ xe 1)) 20) (t 36))))
+      (seen i64)) -> !i64-vec (let* ((fe (if (fx< f 0) 0 (skip-token buf f end)))
+        (fm (if (fx< f 0) 0 (val-mode buf fe end))) (fs (if (fx< f 0) -1 (content-start buf fe end fm)))
+        (fl (if (fx< f 0) 0 (fx- (fx- (value-end buf fe end) fm) fs))) (xe (if (fx< x 0) 0 (skip-token buf x end)))
+        (xs (if (fx< x 0) -1 (content-start buf xe end 2))) (xl (if (fx< x 0) 0 (fx- (value-end buf xe end) xs)))
+        (n (cond ((fx>= x 0) (decoded-len buf xs (fx+ xs xl) 2 0))
+            ((fx>= f 0) (decoded-len buf fs (fx+ fs fl) fm 0)) (t -1))) (fbits (if (fx< f 0) 0 (fx+ 2 (fx* fm 8))))
+        (xbits (cond ((fx< x 0) 0) ((utf8-at? buf (fx+ xe 1)) 20) (t 36))))
       (put4 (put4 meta 4 type-len count fs fl) 8 xs xl n (fx+ seen (fx+ fbits xbits)))))
-
   ;; Validate `buf[start..end)` into `meta` (0 B).
   (def cdisp-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                            (max-params i64) (meta !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len meta) 12) meta
-      (let ((n (check-all buf start end flags max-len max-params)))
-        (if (fx< n 0)
-          (meta-fail meta (fail-rc n) (fail-off n))
-          (let* ((s (skip-ows buf start end))
-                 (e (skip-token buf s end))
-                 (outer (or (fx> s start) (ows? (u8-vec-ref buf (fx- end 1)))))
-                 (seen (fx+ (if outer 1 0) (if (on? flags 8) 64 0)))
-                 ((m !i64-vec) (put4 meta 0 0 -1 (type-kind buf s e) s)))
+      (max-params i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12) meta (let ((n (check-all buf start end flags max-len max-params)))
+        (if (fx< n 0) (meta-fail meta (fail-rc n) (fail-off n)) (let* ((s (skip-ows buf start end))
+              (e (skip-token buf s end)) (outer (or (fx> s start) (ows? (u8-vec-ref buf (fx- end 1)))))
+              (seen (fx+ (if outer 1 0) (if (on? flags 8) 64 0)))
+              ((m !i64-vec) (put4 meta 0 0 -1 (type-kind buf s e) s)))
             (meta-rest m buf end (fx- e s) n (find-param buf e end "filename")
               (find-param buf e end "filename*") seen))))))
-
   ;; Validate and return the status code. Allocates one metadata vector.
-  (def cdisp-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                       (max-params i64)) -> i64
+  (def cdisp-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-params i64)) -> i64
     (let* (((m !i64-vec) (cdisp-validate-into buf start end flags max-len max-params (cdisp-meta-new))))
       (cdisp-meta-rc m)))
-
   ;; True when the value is valid. Allocates one metadata vector.
-  (def cdisp-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                     (max-params i64)) -> bool
+  (def cdisp-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-params i64)) -> bool
     (fx= (cdisp-validate buf start end flags max-len max-params) 0))
-
-  ;; Read the parameter after cursor `pos` (type end or previous next-pos) into `out` (0 B).
-  ;; `FLAG-ALLOW-OWS` and `FLAG-SAFE-FILENAME` apply; the other flags change nothing here.
-  (def cdisp-next-param-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
-                              (out !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len out) 8) out)
+  ;; Read the parameter after cursor `pos` (type end or previous next-pos) into `out` (0 B). `FLAG-ALLOW-OWS` and
+  ;; `FLAG-SAFE-FILENAME` apply; the other flags change nothing here.
+  (def cdisp-next-param-into ((buf &u8-vec) (pos i64) (end i64) (flags i64) (out !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len out) 8) out)
       ((not (and (span-ok? (u8-vec-len buf) pos end) (upto? flags 31))) (param-none out -1 0))
-      (t
-       (let ((k (key-start buf pos end (on? flags 1))))
-         (cond
-           ((fx< k 0) (param-none out (fail-rc k) (fail-off k)))
-           ((fx= k end) (param-none out 0 end))
-           (t
-            (let* ((ke (skip-token buf k end)) (e (scan-value buf k ke end (on? flags 8))))
-              (if (fx< e 0)
-                (param-none out (fail-rc e) (fail-off e))
-                (let* ((mode (val-mode buf ke end))
-                       (q (if (fx= mode 1) 1 0))
-                       (v (fx+ (fx+ ke 1) q)))
-                  (put4 (put4 out 0 k (fx- ke k) v (fx- (fx- e q) v))
-                    4 q (if (fx= mode 2) 1 0) e 1))))))))))
+      (t (let ((k (key-start buf pos end (on? flags 1))))
+          (cond ((fx< k 0) (param-none out (fail-rc k) (fail-off k))) ((fx= k end) (param-none out 0 end))
+            (t (let* ((ke (skip-token buf k end)) (e (scan-value buf k ke end (on? flags 8))))
+                (if (fx< e 0) (param-none out (fail-rc e) (fail-off e))
+                  (let* ((mode (val-mode buf ke end)) (q (if (fx= mode 1) 1 0)) (v (fx+ (fx+ ke 1) q)))
+                    (put4 (put4 out 0 k (fx- ke k) v (fx- (fx- e q) v)) 4 q (if (fx= mode 2) 1 0) e 1))))))))))
 
-  ;; ==========================================================================
   ;; 7. Preferred filename decoder
-  ;; ==========================================================================
-
-  ;; Check the span `buf[off..off+n)` named by metadata; returns `want` if it is inside `buf`
-  ;; and well-formed text of `mode` that decodes to `want` bytes, else -1. This keeps every read
-  ;; and write in bounds. It does not prove that `meta` came from `buf` (see the header).
+  ;; Check the span `buf[off..off+n)` named by metadata; returns `want` if it is inside `buf` and well-formed text of
+  ;; `mode` that decodes to `want` bytes, else -1. This keeps every read and write in bounds. It does not prove that
+  ;; `meta` came from `buf` (see the header).
   (def- recheck ((buf &u8-vec) (off i64) (n i64) (mode i64) (seen i64) (want i64)) -> i64
-    (let ((blen (u8-vec-len buf)))
-      (if (or (fx< off 0) (fx< n 0) (fx> n (fx- blen off))) -1
-        (let* ((end (fx+ off n))
-               (lim (if (and (fx= mode 1) (fx< end blen)) (fx+ end 1) end)))
+    (let ((blen (u8-vec-len buf))) (if (or (fx< off 0) (fx< n 0) (fx> n (fx- blen off))) -1
+        (let* ((end (fx+ off n)) (lim (if (and (fx= mode 1) (fx< end blen)) (fx+ end 1) end)))
           (if (and (fx= (scan-content buf off lim mode (on? seen 16) (on? seen 64)) end)
-                   (fx= (decoded-len buf off end mode 0) want))
-            want
-            -1)))))
-
+              (fx= (decoded-len buf off end mode 0) want)) want -1)))))
   ;; Mode of the preferred filename recorded in flags-seen, `filename*` first; -1 if none.
-  (def- seen-mode ((seen i64)) -> i64
-    (cond
-      ((on? seen 4) 2)
-      ((on? seen 10) 1)
-      ((on? seen 2) 0)
-      (t -1)))
-
-  ;; Decoded length of the preferred filename (`filename*` before `filename`) if it fits in
-  ;; `[wp, dlen)`: -13 if there is none, -14 without room, -1 if the window is bad or `meta`
-  ;; is not OK or names no such text in `buf`. Room is checked before any byte is scanned (0 B).
+  (def- seen-mode ((seen i64)) -> i64 (cond ((on? seen 4) 2) ((on? seen 10) 1) ((on? seen 2) 0) (t -1)))
+  ;; Decoded length of the preferred filename (`filename*` before `filename`) if it fits in `[wp, dlen)`: -13 if there
+  ;; is none, -14 without room, -1 if the window is bad or `meta` is not OK or names no such text in `buf`. Room is
+  ;; checked before any byte is scanned (0 B).
   (def cdisp-decode-filename-check ((buf &u8-vec) (meta &i64-vec) (wp i64) (dlen i64)) -> i64
     (if (or (not (span-ok? dlen wp dlen)) (not (fx= (cdisp-meta-rc meta) 0))) -1
-      (let* ((seen (cdisp-meta-flags-seen meta))
-             (mode (seen-mode seen))
-             (n (cdisp-meta-fname-decoded-len meta)))
-        (cond
-          ((or (fx< seen 0) (fx> seen 127)) -1)
-          ((fx< mode 0) -13)
-          ((fx> n (fx- dlen wp)) -14)
-          ((fx= mode 2)
-           (recheck buf (cdisp-meta-fname-star-off meta) (cdisp-meta-fname-star-len meta) 2 seen n))
+      (let* ((seen (cdisp-meta-flags-seen meta)) (mode (seen-mode seen)) (n (cdisp-meta-fname-decoded-len meta)))
+        (cond ((or (fx< seen 0) (fx> seen 127)) -1) ((fx< mode 0) -13) ((fx> n (fx- dlen wp)) -14)
+          ((fx= mode 2) (recheck buf (cdisp-meta-fname-star-off meta) (cdisp-meta-fname-star-len meta) 2 seen n))
           (t (recheck buf (cdisp-meta-fname-off meta) (cdisp-meta-fname-len meta) mode seen n))))))
-
   ;; Copy the decoded elements of `src[p..end)` to `dst` from `wp` on.
   (def- decode-loop ((dst !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64) (mode i64)) -> !u8-vec
-    (if (fx>= p end) dst
-      (decode-loop (u8-vec-set dst wp (elem-byte src p end mode)) (fx+ wp 1)
+    (if (fx>= p end) dst (decode-loop (u8-vec-set dst wp (elem-byte src p end mode)) (fx+ wp 1)
         src (fx+ p (elem-width src p mode)) end mode)))
+  ;; Decode the preferred filename named by the metadata of a successful validation of `src` into `dst[wp..dlen)` (0
+  ;; B). `dst` is untouched if `cdisp-decode-filename-check` refuses or `dlen` is past its end. Bytes stay in the
+  ;; declared charset (see `SEEN-UTF8` and `SEEN-LATIN1`; only the emitter converts); a plain `filename` may hold raw
+  ;; obs-text.
+  (def cdisp-decode-filename-into ((dst !u8-vec) (wp i64) (dlen i64) (src &u8-vec) (meta &i64-vec)) -> !u8-vec
+    (cond ((not (span-ok? (u8-vec-len dst) 0 dlen)) dst) ((fx< (cdisp-decode-filename-check src meta wp dlen) 0) dst)
+      (t (let* ((mode (seen-mode (cdisp-meta-flags-seen meta)))
+            (star (fx= mode 2)) (off (if star (cdisp-meta-fname-star-off meta) (cdisp-meta-fname-off meta)))
+            (n (if star (cdisp-meta-fname-star-len meta) (cdisp-meta-fname-len meta))))
+          (decode-loop dst wp src off (fx+ off n) mode)))))
 
-  ;; Decode the preferred filename named by the metadata of a successful validation of `src`
-  ;; into `dst[wp..dlen)` (0 B). `dst` is untouched if `cdisp-decode-filename-check` refuses
-  ;; or `dlen` is past its end. Bytes stay in the declared charset (see `SEEN-UTF8` and
-  ;; `SEEN-LATIN1`; only the emitter converts); a plain `filename` may hold raw obs-text.
-  (def cdisp-decode-filename-into ((dst !u8-vec) (wp i64) (dlen i64) (src &u8-vec)
-                                   (meta &i64-vec)) -> !u8-vec
-    (cond
-      ((not (span-ok? (u8-vec-len dst) 0 dlen)) dst)
-      ((fx< (cdisp-decode-filename-check src meta wp dlen) 0) dst)
-      (t
-       (let* ((mode (seen-mode (cdisp-meta-flags-seen meta)))
-              (star (fx= mode 2))
-              (off (if star (cdisp-meta-fname-star-off meta) (cdisp-meta-fname-off meta)))
-              (n (if star (cdisp-meta-fname-star-len meta) (cdisp-meta-fname-len meta))))
-         (decode-loop dst wp src off (fx+ off n) mode)))))
-
-  ;; ==========================================================================
   ;; 8. Canonical emitter
-  ;; ==========================================================================
-  ;; Canonical form: lowercase type and names in input order, "; " between parameters, no
-  ;; outer OWS. Plain values become quoted-strings that escape only the quote and backslash.
-  ;; Extended values always use charset "UTF-8", the only one RFC 8187 section 3.2.1 lets a
-  ;; producer send, with a lowercase language, raw `attr-char` bytes and uppercase "%XX" for the
-  ;; rest. An ISO-8859-1 byte 0x80..0xFF becomes the two UTF-8 bytes of the same code point.
-
+  ;; Canonical form: lowercase type and names in input order, "; " between parameters, no outer OWS. Plain values
+  ;; become quoted-strings that escape only the quote and backslash. Extended values always use charset "UTF-8", the
+  ;; only one RFC 8187 section 3.2.1 lets a producer send, with a lowercase language, raw `attr-char` bytes and
+  ;; uppercase "%XX" for the rest. An ISO-8859-1 byte 0x80..0xFF becomes the two UTF-8 bytes of the same code point.
   ;; Emitter mode of the value whose "=" is at `ke`: `mode`, or 3 for ISO-8859-1.
   (def- canon-mode ((buf &u8-vec) (ke i64) (mode i64)) -> i64
     (if (and (fx= mode 2) (not (utf8-at? buf (fx+ ke 1)))) 3 mode))
-
-  ;; Canonical bytes of the decoded byte `b`: 2 if escaped, 3 if percent-encoded, 6 if
-  ;; converted to UTF-8 as well, else 1.
+  ;; Canonical bytes of the decoded byte `b`: 2 if escaped, 3 if percent-encoded, 6 if converted to UTF-8 as well,
+  ;; else 1.
   (def- canon-width ((b i64) (mode i64)) -> i64
-    (cond
-      ((fx>= mode 2) (cond ((attr-char? b) 1) ((and (fx= mode 3) (fx>= b 128)) 6) (t 3)))
-      ((or (fx= b 34) (fx= b 92)) 2)
-      (t 1)))
-
+    (cond ((fx>= mode 2) (cond ((attr-char? b) 1) ((and (fx= mode 3) (fx>= b 128)) 6) (t 3)))
+      ((or (fx= b 34) (fx= b 92)) 2) (t 1)))
   ;; Canonical size of the checked content `buf[p..end)`.
-  (def- canon-content ((buf &u8-vec) (p i64) (end i64) (mode i64) (n i64)) -> i64
-    (requires (fx<= p end))
-    (decreases (fx- end p))
-    (if (fx>= p end) n
-      (canon-content buf (fx+ p (elem-width buf p mode)) end mode
+  (def- canon-content ((buf &u8-vec) (p i64) (end i64) (mode i64) (n i64)) -> i64 (requires (fx<= p end))
+    (decreases (fx- end p)) (if (fx>= p end) n (canon-content buf (fx+ p (elem-width buf p mode)) end mode
         (fx+ n (canon-width (elem-byte buf p end mode) mode)))))
-
-  ;; Canonical size of the parameters from cursor `p` on, added to `n`. Two quotes count 2 bytes
-  ;; and UTF-8'language' counts 6 plus the raw language and its quote.
+  ;; Canonical size of the parameters from cursor `p` on, added to `n`. Two quotes count 2 bytes and UTF-8'language'
+  ;; counts 6 plus the raw language and its quote.
   (def- canon-params ((buf &u8-vec) (p i64) (end i64) (n i64)) -> i64
-    (let ((k (key-start buf p end t)))
-      (if (fx= k end) n
-        (let* ((ke (skip-token buf k end))
-               (mode (val-mode buf ke end))
-               (c (content-start buf ke end mode))
-               (e (value-end buf ke end))
-               (wrap (if (fx= mode 2) (fx+ 6 (fx- c (lang-start buf (fx+ ke 1) end))) 2)))
-          (canon-params buf e end
-            (fx+ n (fx+ (fx+ 3 (fx- ke k))
-                     (canon-content buf c (if (fx= mode 1) (fx- e 1) e) (canon-mode buf ke mode) wrap))))))))
-
+    (let ((k (key-start buf p end t))) (if (fx= k end) n
+        (let* ((ke (skip-token buf k end)) (mode (val-mode buf ke end)) (c (content-start buf ke end mode))
+            (e (value-end buf ke end)) (wrap (if (fx= mode 2) (fx+ 6 (fx- c (lang-start buf (fx+ ke 1) end))) 2)))
+          (canon-params buf e end (fx+ n (fx+ (fx+ 3 (fx- ke k))
+                (canon-content buf c (if (fx= mode 1) (fx- e 1) e) (canon-mode buf ke mode) wrap))))))))
   ;; Validate `src[start..end)` and return its canonical size, or an error code (0 B).
-  (def cdisp-canonical-size ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                             (max-params i64)) -> i64
-    (let ((r (check-all src start end flags max-len max-params)))
-      (if (fx< r 0) (fail-rc r)
-        (let* ((s (skip-ows src start end)) (e (skip-token src s end)))
-          (canon-params src e end (fx- e s))))))
-
-  ;; Canonical size if it fits in `[wp, dlen)`, or an error code; -14 without room. The window
-  ;; is checked before `src` (0 B).
+  (def cdisp-canonical-size ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-params i64)) -> i64
+    (let ((r (check-all src start end flags max-len max-params))) (if (fx< r 0) (fail-rc r)
+        (let* ((s (skip-ows src start end)) (e (skip-token src s end))) (canon-params src e end (fx- e s))))))
+  ;; Canonical size if it fits in `[wp, dlen)`, or an error code; -14 without room. The window is checked before `src`
+  ;; (0 B).
   (def cdisp-emit-canonical-check ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                                   (max-params i64) (wp i64) (dlen i64)) -> i64
-    (if (not (span-ok? dlen wp dlen)) -1
-      (let ((n (cdisp-canonical-size src start end flags max-len max-params)))
-        (if (fx> n (fx- dlen wp)) -14 n))))
-
+      (max-params i64) (wp i64) (dlen i64)) -> i64 (if (not (span-ok? dlen wp dlen)) -1
+      (let ((n (cdisp-canonical-size src start end flags max-len max-params))) (if (fx> n (fx- dlen wp)) -14 n))))
   ;; Copy `src[p..end)` to `dst` from `wp` on, in lowercase.
   (def- emit-lower ((dst !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64)) -> !u8-vec
-    (if (fx>= p end) dst
-      (emit-lower (u8-vec-set dst wp (lower (u8-vec-ref src p))) (fx+ wp 1) src (fx+ p 1) end)))
-
+    (if (fx>= p end) dst (emit-lower (u8-vec-set dst wp (lower (u8-vec-ref src p))) (fx+ wp 1) src (fx+ p 1) end)))
   ;; Write the bytes `lit[i..)` to `dst` from `wp` on.
   (def- emit-lit ((dst !u8-vec) (wp i64) (lit str) (i i64)) -> !u8-vec
-    (if (fx>= i (len lit)) dst
-      (emit-lit (u8-vec-set dst wp (byte lit i)) (fx+ wp 1) lit (fx+ i 1))))
-
+    (if (fx>= i (len lit)) dst (emit-lit (u8-vec-set dst wp (byte lit i)) (fx+ wp 1) lit (fx+ i 1))))
   ;; Uppercase hex digit of a nibble.
-  (def- hex-char ((v i64)) -> i64
-    (if (fx< v 10) (fx+ v 48) (fx+ v 55)))
-
+  (def- hex-char ((v i64)) -> i64 (if (fx< v 10) (fx+ v 48) (fx+ v 55)))
   ;; Write "%XX" for `b` at `wp`.
   (def- emit-pct ((dst !u8-vec) (wp i64) (b i64)) -> !u8-vec
     (u8-vec-set (u8-vec-set (u8-vec-set dst wp 37) (fx+ wp 1) (hex-char (fxshr b 4)))
       (fx+ wp 2) (hex-char (fxand b 15))))
-
   ;; Write the decoded byte `b` at `wp` in its canonical spelling of width `w`.
-  (def- emit-byte ((dst !u8-vec) (wp i64) (b i64) (w i64)) -> !u8-vec
-    (cond
-      ((fx= w 1) (u8-vec-set dst wp b))
-      ((fx= w 2) (u8-vec-set (u8-vec-set dst wp 92) (fx+ wp 1) b))
-      ((fx= w 3) (emit-pct dst wp b))
+  (def- emit-byte ((dst !u8-vec) (wp i64) (b i64) (w i64)) -> !u8-vec (cond ((fx= w 1) (u8-vec-set dst wp b))
+      ((fx= w 2) (u8-vec-set (u8-vec-set dst wp 92) (fx+ wp 1) b)) ((fx= w 3) (emit-pct dst wp b))
       (t (emit-pct (emit-pct dst wp (fx+ 192 (fxshr b 6))) (fx+ wp 3) (fx+ 128 (fxand b 63))))))
-
   ;; Write the canonical spelling of the checked content `src[p..end)` from `wp` on.
   (def- emit-content ((dst !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64) (mode i64)) -> !u8-vec
-    (if (fx>= p end) dst
-      (let* ((b (elem-byte src p end mode)) (w (canon-width b mode)))
+    (if (fx>= p end) dst (let* ((b (elem-byte src p end mode)) (w (canon-width b mode)))
         (emit-content (emit-byte dst wp b w) (fx+ wp w) src (fx+ p (elem-width src p mode)) end mode))))
-
   ;; Write the canonical value whose "=" is at `ke` and whose raw text ends at `e`.
-  (def- emit-value ((dst !u8-vec) (wp i64) (src &u8-vec) (ke i64) (e i64) (end i64)
-                    (size i64)) -> !u8-vec
+  (def- emit-value ((dst !u8-vec) (wp i64) (src &u8-vec) (ke i64) (e i64) (end i64) (size i64)) -> !u8-vec
     (let* ((mode (val-mode src ke end)) (c (content-start src ke end mode)))
-      (if (fx= mode 2)
-        (let* ((ls (lang-start src (fx+ ke 1) end))
-               ((d0 !u8-vec) (emit-lit dst wp "UTF-8'" 0))
-               ((d1 !u8-vec) (emit-lower d0 (fx+ wp 6) src ls c)))
+      (if (fx= mode 2) (let* ((ls (lang-start src (fx+ ke 1) end))
+            ((d0 !u8-vec) (emit-lit dst wp "UTF-8'" 0)) ((d1 !u8-vec) (emit-lower d0 (fx+ wp 6) src ls c)))
           (emit-content d1 (fx+ (fx+ wp 6) (fx- c ls)) src c e (canon-mode src ke 2)))
         (let* (((d0 !u8-vec) (u8-vec-set dst wp 34))
-               ((d1 !u8-vec) (emit-content d0 (fx+ wp 1) src c (fx- e mode) mode)))
+            ((d1 !u8-vec) (emit-content d0 (fx+ wp 1) src c (fx- e mode) mode)))
           (u8-vec-set d1 (fx- (fx+ wp size) 1) 34)))))
-
   ;; Write "; name=value" for every parameter from cursor `p` on.
   (def- emit-params ((dst !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64)) -> !u8-vec
-    (let ((k (key-start src p end t)))
-      (if (fx= k end) dst
-        (let* ((ke (skip-token src k end))
-               (e (value-end src ke end))
-               (size (fx- (canon-params src p e 0) (fx+ 3 (fx- ke k))))
-               (kp (fx+ wp 2))
-               (vp (fx+ (fx+ kp (fx- ke k)) 1))
-               ((d0 !u8-vec) (u8-vec-set (u8-vec-set dst wp 59) (fx+ wp 1) 32))
-               ((d1 !u8-vec) (u8-vec-set (emit-lower d0 kp src k ke) (fx- vp 1) 61)))
+    (let ((k (key-start src p end t))) (if (fx= k end) dst (let* ((ke (skip-token src k end))
+            (e (value-end src ke end)) (size (fx- (canon-params src p e 0) (fx+ 3 (fx- ke k)))) (kp (fx+ wp 2))
+            (vp (fx+ (fx+ kp (fx- ke k)) 1)) ((d0 !u8-vec) (u8-vec-set (u8-vec-set dst wp 59) (fx+ wp 1) 32))
+            ((d1 !u8-vec) (u8-vec-set (emit-lower d0 kp src k ke) (fx- vp 1) 61)))
           (emit-params (emit-value d1 vp src ke e end size) (fx+ vp size) src e end)))))
-
-  ;; Write the canonical form of `src[start..end)` to `dst[wp..dlen)` (0 B). `dst` is untouched
-  ;; if `cdisp-emit-canonical-check` refuses or `dlen` is past its end.
+  ;; Write the canonical form of `src[start..end)` to `dst[wp..dlen)` (0 B). `dst` is untouched if
+  ;; `cdisp-emit-canonical-check` refuses or `dlen` is past its end.
   (def cdisp-emit-canonical-into ((dst !u8-vec) (wp i64) (dlen i64) (src &u8-vec) (start i64)
-                                  (end i64) (flags i64) (max-len i64) (max-params i64)) -> !u8-vec
-    (cond
-      ((not (span-ok? (u8-vec-len dst) 0 dlen)) dst)
+      (end i64) (flags i64) (max-len i64) (max-params i64)) -> !u8-vec
+    (cond ((not (span-ok? (u8-vec-len dst) 0 dlen)) dst)
       ((fx< (cdisp-emit-canonical-check src start end flags max-len max-params wp dlen) 0) dst)
-      (t
-       (let* ((s (skip-ows src start end)) (e (skip-token src s end)))
-         (emit-params (emit-lower dst wp src s e) (fx+ wp (fx- e s)) src e end)))))
+      (t (let* ((s (skip-ows src start end)) (e (skip-token src s end)))
+          (emit-params (emit-lower dst wp src s e) (fx+ wp (fx- e s)) src e end)))))
 
-  ;; ==========================================================================
   ;; 9. Diagnostics
-  ;; ==========================================================================
-
   ;; Static message for a status code.
-  (def cdisp-err-msg ((rc i64)) -> str
-    (cond
-      ((fx= rc 0) "content-disposition: ok")
+  (def cdisp-err-msg ((rc i64)) -> str (cond ((fx= rc 0) "content-disposition: ok")
       ((fx= rc -1) "content-disposition: invalid bounds, flags, limits, metadata or window")
       ((fx= rc -2) "content-disposition: empty value")
       ((fx= rc -3) "content-disposition: leading or trailing whitespace")
@@ -898,8 +534,6 @@
       ((fx= rc -8) "content-disposition: malformed token or quoted-string")
       ((fx= rc -9) "content-disposition: malformed extended value")
       ((fx= rc -10) "content-disposition: invalid UTF-8 in extended value")
-      ((fx= rc -11) "content-disposition: duplicate parameter")
-      ((fx= rc -12) "content-disposition: unsafe filename")
+      ((fx= rc -11) "content-disposition: duplicate parameter") ((fx= rc -12) "content-disposition: unsafe filename")
       ((fx= rc -13) "content-disposition: required parameter missing")
-      ((fx= rc -14) "content-disposition: limit exceeded or no room")
-      (t "content-disposition: unknown status"))))
+      ((fx= rc -14) "content-disposition: limit exceeded or no room") (t "content-disposition: unknown status"))))
