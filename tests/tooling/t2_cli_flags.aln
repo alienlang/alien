@@ -4158,14 +4158,14 @@
 (def- mt-ci-call-args ((xs (list str))) -> str
   (if (null xs) "" (cat " <" (car xs) ">" (mt-ci-call-args (cdr xs)))))
 
-;; Exact path, arguments and timeout for all 21 suites, with no extra invocation.
-(def- mt-ci-recipe-matches-p ((out str) (xs (list (tuple str i64 (list str))))) -> bool
-  (if (null xs) (fx= (len (s/split-str out "CALL <--lib-dir>")) 22)
+;; Exact path, arguments and timeout for the suites xs, and n invocations in all, so there is no extra one.
+(def- mt-ci-recipe-matches-p ((out str) (xs (list (tuple str i64 (list str)))) (n i64)) -> bool
+  (if (null xs) (fx= (len (s/split-str out "CALL <--lib-dir>")) (fx+ n 1))
     (let* ((x (car xs)) (p (at x 0))
            (libs (if (s/ends-with p "/p12_wasm32_opt_w2_test.aln") "" " <--lib-dir> <tests/multi_target>"))
            (call (cat "CALL <--lib-dir> <lib>" libs " <" p ">" (mt-ci-call-args (at x 2))
                       "\nLIMIT=" (str (at x 1)) " NO_SKIP=none;\n")))
-      (and (s/contains out call) (mt-ci-recipe-matches-p out (cdr xs))))))
+      (and (s/contains out call) (mt-ci-recipe-matches-p out (cdr xs) n)))))
 
 ;; Expected launch order when one worker runs the parallel list, followed by the two serial lines.
 (def- mt-ci-recipe-order ((xs (list (tuple str i64 (list str))))) -> str
@@ -4324,9 +4324,12 @@
                          (s/ends-with o-two "macos_host_test.aln\np12_wasm32_opt_w2_test.aln\n")
                          (fx= (at r-cpu 0) 0) (s/contains (at r-cpu 1) "(jobs=3)") (fx= (at r-cap 0) 0) (s/contains (at r-cap 1) "(jobs=16)"))
                     "macOS make test-mt runs MT_JOBS suites at once, or one per processor up to 16" fail))
-           (f2 (chk (and (fx= (at r-one 0) 0) (s/contains (at r-one 1) "19/19 suites (jobs=1)")
-                         (mt-ci-recipe-matches-p (at r-one 1) (mt-ci-recipe)) (equal o-one (mt-ci-recipe-order (mt-ci-recipe))))
-                    "macOS make test-mt runs exactly its 21 suites in order with all flags and unchanged limits" f1)))
+           ;; The number of suites stands here once. A suite that leaves the Makefile and the pinned list together is seen too.
+           (n (len (mt-ci-recipe))) (par (str (fx- n 2)))
+           (f1 (chk (fx= n 22) (cat "the pinned list of macOS make test-mt has 22 suites (change this number together with the list): " (str n)) f1))
+           (f2 (chk (and (fx= (at r-one 0) 0) (s/contains (at r-one 1) (cat " " par "/" par " suites (jobs=1)"))
+                         (mt-ci-recipe-matches-p (at r-one 1) (mt-ci-recipe) n) (equal o-one (mt-ci-recipe-order (mt-ci-recipe))))
+                    (cat "macOS make test-mt runs exactly its " (str n) " suites in order with all flags and unchanged limits") f1)))
       (chk (and (not (fx= (at r-word 0) 0)) (s/contains (combined-out r-word) "invalid positive integer for --jobs: nope")
                 (not (fx= (at r-none 0) 0)) (s/contains (combined-out r-none) "invalid positive integer for --jobs: ")
                 (not (fx= (at r-zero 0) 0)) (not (fx= (at r-plus 0) 0)) (not (fx= (at r-plus-cap 0) 0)) (not (fx= (at r-space 0) 0))
