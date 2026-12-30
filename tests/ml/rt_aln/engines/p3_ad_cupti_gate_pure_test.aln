@@ -1,0 +1,615 @@
+;;; tests/ml/rt_aln/engines/p3_ad_cupti_gate_pure_test.aln -- The Pure Alien CUPTI gate, driven live.
+;;;
+;;; Run it from the repository root, for example:
+;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln/cuda \
+;;;     --file tests/ml/rt_aln/engines/p3_ad_cupti_gate_pure_test.aln --link-exe /tmp/cupti_test --link-lib dl
+;;;
+;;; The test builds the real gate shared object, a mock CUPTI shared object, and a second mock that's
+;;; missing symbols, all from Typed Alien-S leaves and ELF thunks. It then loads the gate and calls
+;;; only its exported C ABI. The mock enters through the gate's own dlopen function table, which is
+;;; the same path a real libcupti takes, so the test covers the shipped resolution code rather than a
+;;; model of it. Runtime and driver mock ids deliberately collide, and the mock also offers a launch
+;;; callback, two unversioned aliases, and a callback whose name comes back null. A gate that matched
+;;; names loosely, ignored the domain, or trusted a null name would show up in the counters.
+;;;
+;;; What's pinned here is the whole surface: the 37 callbacks and their families, the exports, an absent library, a missing symbol, a missing callback name at both ends of the table,
+;;; policy spellings, every CUPTI failure point with its raw status, enable order, double subscribe,
+;;; double unsubscribe, null and exit-site records, host interposer forwarding, and both verdicts.
+;;; A GPU run still has to prove that a real CUPTI spells these names the same way. This test proves
+;;; that an unexpected spelling fails at subscribe instead of quietly auditing less.
+
+(import ad_cupti_gate_pure :as g)
+(import abi_thunks :as th)
+(import sh :as sh)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((handle c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+;; Stops the test on a wrong value, naming both sides so a failure doesn't need a rerun to explain.
+(def- expect ((name str) (got any) (want any)) -> bool
+  (if (equal got want) t
+    (error (cat "p3_ad_cupti_gate_pure_test FAIL: " name "\n  got  " (format-sexp got)
+                "\n  want " (format-sexp want)))))
+
+;; The callbacks as the retired table had them, written out again here on purpose. Reading the
+;; expectation from the module under test would let a renamed entry pass its own test.
+(def- want-callbacks () -> any
+  '((0 "cudaMalloc_v3020" 0) (0 "cudaMallocPitch_v3020" 0) (0 "cudaMalloc3D_v3020" 0)
+    (0 "cudaMallocArray_v3020" 0) (0 "cudaMalloc3DArray_v3020" 0) (0 "cudaMallocMipmappedArray_v5000" 0)
+    (0 "cudaMallocManaged_v6000" 0) (0 "cudaFree_v3020" 1) (0 "cudaFreeArray_v3020" 1)
+    (0 "cudaFreeMipmappedArray_v5000" 1) (0 "cudaHostAlloc_v3020" 2) (0 "cudaMallocHost_v3020" 2)
+    (0 "cudaFreeHost_v3020" 3) (0 "cudaMallocAsync_v11020" 4) (0 "cudaMallocFromPoolAsync_v11020" 4)
+    (0 "cudaFreeAsync_v11020" 5) (1 "cuMemAlloc_v2" 6) (1 "cuMemAllocPitch_v2" 6)
+    (1 "cuMemAllocManaged" 6) (1 "cuMemAllocHost_v2" 6) (1 "cuMemHostAlloc" 6)
+    (1 "cuArrayCreate_v2" 6) (1 "cuArray3DCreate_v2" 6) (1 "cuMipmappedArrayCreate" 6)
+    (1 "cuMemFree_v2" 7) (1 "cuMemFreeHost" 7) (1 "cuArrayDestroy" 7)
+    (1 "cuMipmappedArrayDestroy" 7) (1 "cuMemAllocAsync" 8) (1 "cuMemAllocFromPoolAsync" 8)
+    (1 "cuMemFreeAsync" 8) (1 "cuMemCreate" 9) (1 "cuMemMap" 9)
+    (1 "cuMemAddressReserve" 9) (1 "cuMemRelease" 9) (1 "cuMemUnmap" 9) (1 "cuMemAddressFree" 9)))
+
+;; Names from the expectation above, followed by the decoys the mock offers.
+(def- mock-names () -> (list str)
+  (append (names-of (want-callbacks)) (list "cudaLaunchKernel_v7000" "cudaMalloc" "cuMemAlloc")))
+;; Second element of each expected row.
+(def- names-of ((xs any)) -> (list str)
+  (if (pairp xs) (cons (nth 1 (car xs)) (names-of (cdr xs))) nil))
+;; Module callbacks in the expectation's spelling.
+(def- rows-of ((xs (list g/CuptiCallback))) -> any
+  (if (null xs) nil
+    (cons (list (g/cupticallback-domain-class (car xs)) (g/cupticallback-name (car xs))
+                (g/cupticallback-family (car xs)))
+          (rows-of (cdr xs)))))
+
+;; Pins the module's data against this file's own copy of it.
+(def- check-data! () -> bool
+  (expect "callbacks" (rows-of (g/cupti-callbacks)) (want-callbacks))
+  (expect "exports" (g/cupti-exports)
+    '(("ad_cg_subscribe" . "() -> i32") ("ad_cg_unsubscribe" . "() -> void") ("ad_cg_arm" . "() -> void")
+      ("ad_cg_disarm" . "() -> void") ("ad_cg_hits" . "(i32) -> u64") ("ad_cg_host_init" . "() -> i32")
+      ("ad_cg_host_arm" . "() -> void") ("ad_cg_host_disarm" . "() -> void")
+      ("ad_cg_host_hits" . "(i32) -> u64") ("ad_cg_last_error" . "() -> i64") ("ad_cg_verdict" . "() -> i64"))))
+
+;; Typed Alien-S forms of the mock. Words hold the results to hand back, then what the gate did:
+;; 0 subscribe, 1 and 2 enable by domain, 3 unsubscribe, 4 a missing callback plus one, 5 a null
+;; subscriber, 6 to 8 call counts, 10 the enable domains in order, 11 the callback, 13 wrong
+;; arguments, 15 host armed, 16 and 17 host calls, 18 the callback record, 19 name lookups, 20 the thread start flag, 24 onward thread ids.
+(def- mock-src () -> any
+  '((extern-leaf mk_call ((fn i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+    (extern-leaf mk_name ((i i64)) -> i64)
+    (extern-leaf mk_words_at () -> i64)
+    (extern-leaf mk_thread_at () -> i64)
+    (extern-leaf c_pthread_create "pthread_create" ((tid i64) (attr i64) (fn i64) (arg i64)) -> i32)
+    (extern-leaf c_pthread_join "pthread_join" ((tid i64) (out i64)) -> i32)
+    (extern-leaf c_sched_yield "sched_yield" () -> i32)
+    (static-buf mk_words 512 :align 64 :export)
+
+    ;; Word i of the mock state.
+    (def- word ((i i64)) -> i64 (return (load-u64 mk_words (* i 8))))
+    ;; Stores v in word i.
+    (def- set_word ((i i64) (v i64)) -> void (put-u64! mk_words (* i 8) v))
+    ;; Counts one more call in word i.
+    (def- bump ((i i64)) -> void (call-leaf set_word i (+ (call-leaf word i) 1)))
+    ;; An address as a writable word pointer, the spelling the preload stand-ins use.
+    (def- as_words ((addr i64)) -> (values (ptr u64 mut) i64) (return (values addr 0)))
+    ;; Writes v through an out parameter.
+    (def- poke ((addr i64) (v i64)) -> void
+      (let-mv ((p (ptr u64 mut)) (z i64)) (call-leaf as_words addr) (ptr-put-u64! p z v)))
+    ;; Word i, for the test.
+    (def mk_s_get ((i i64)) -> i64 (return (call-leaf word i)))
+    ;; Sets word i, for the test.
+    (def mk_s_set ((i i64) (v i64)) -> void (call-leaf set_word i v))
+    ;; CUPTI domain of callback i.
+    (def- domain_of ((i i64)) -> i64 (return (if (< i 16) 2 1)))
+    ;; Mock id of callback i. Both domains start at 200 in steps of three, so ids collide across
+    ;; domains and the gaps between them are ids that no callback owns.
+    (def- id_of ((i i64)) -> i64 (return (+ 200 (* 3 (if (< i 16) i (- i 16))))))
+
+    ;; Names one callback, offers decoys at low ids, and rejects everything else without touching
+    ;; the out parameter, as a CUPTI that doesn't know an id may.
+    (def mk_getname ((domain i64) (id i64) (out i64)) -> i32
+      (call-leaf bump 19)
+      (if (and (= domain 2) (= id 7)) (progn (call-leaf poke out (call-leaf mk_name 37)) (return 0)))
+      (if (and (= domain 2) (= id 8)) (progn (call-leaf poke out (call-leaf mk_name 38)) (return 0)))
+      (if (and (= domain 2) (= id 10)) (progn (call-leaf poke out 0) (return 0)))
+      (if (and (= domain 1) (= id 11)) (progn (call-leaf poke out (call-leaf mk_name 39)) (return 0)))
+      (let ((i i64 0))
+        (while (< i 37)
+          (if (and (!= (call-leaf word 4) (+ i 1)) (= (call-leaf domain_of i) domain)
+                   (= (call-leaf id_of i) id))
+            (progn (call-leaf poke out (call-leaf mk_name i)) (return 0)))
+          (set! i (+ i 1))))
+      (return 77))
+
+    ;; Subscribes, or fails after writing a sentinel handle that the gate has to clear. The handle
+    ;; of a successful subscribe is 1451, unless the test asked for a null one.
+    (def mk_subscribe ((out i64) (callback i64) (user i64)) -> i32
+      (call-leaf bump 6)
+      (if (or (= callback 0) (!= user 0) (= out 0)) (call-leaf bump 13))
+      (call-leaf set_word 11 callback)
+      (if (!= (call-leaf word 0) 0) (progn (call-leaf poke out 9999) (return (call-leaf word 0))))
+      (call-leaf poke out (if (!= (call-leaf word 5) 0) 0 1451))
+      (return 0))
+    ;; Enables one domain, logging the order and checking the subscriber and the enable flag.
+    (def mk_enable ((on i64) (subscriber i64) (domain i64)) -> i32
+      (call-leaf bump 7)
+      (call-leaf set_word 10 (+ (* (call-leaf word 10) 10) domain))
+      (if (or (!= on 1) (!= subscriber 1451)) (call-leaf bump 13))
+      (return (if (= domain 2) (call-leaf word 1) (if (= domain 1) (call-leaf word 2) 88))))
+    ;; Unsubscribes, checking that the gate hands back the handle it was given.
+    (def mk_unsubscribe ((subscriber i64)) -> i32
+      (call-leaf bump 8)
+      (if (!= subscriber 1451) (call-leaf bump 13))
+      (return (call-leaf word 3)))
+    ;; Fires the stored callback. A negative site passes no record at all.
+    (def mk_s_fire ((domain i64) (id i64) (site i64)) -> void
+      (if (>= site 0) (call-leaf set_word 18 site))
+      (call-leaf mk_call (call-leaf word 11) 0 domain id
+        (if (< site 0) 0 (+ (call-leaf mk_words_at) 144)) 0 0))
+    ;; One foreign thread: four thousand runtime and driver records for the colliding id, through
+    ;; a record nobody writes while the threads run. Every thread waits for the start flag first,
+    ;; so they contend on the same two counters instead of taking turns by accident, and the wait
+    ;; yields so a serialized checker can still schedule the thread that sets the flag. A plain
+    ;; load-and-store increment loses records here, and a hosted callback can't serve this at all.
+    (def mk_thread ((arg i64)) -> i64
+      (while (= (atomic-load-u64 mk_words 160 :acquire) 0) (call-leaf c_sched_yield))
+      (let ((i i64 0))
+        (while (< i 4000)
+          (call-leaf mk_call (call-leaf word 11) 0 2 200 (+ (call-leaf mk_words_at) 144) 0 0)
+          (call-leaf mk_call (call-leaf word 11) 0 1 200 (+ (call-leaf mk_words_at) 144) 0 0)
+          (set! i (+ i 1))))
+      (return arg))
+    ;; Runs n foreign threads and joins them all, answering how many pthread calls failed.
+    (def mk_s_threads ((n i64)) -> i64
+      (call-leaf set_word 18 0)
+      (atomic-store-u64! mk_words 160 0 :seq-cst)
+      (let ((i i64 0) (bad i64 0))
+        (while (< i n)
+          (if (!= (call-leaf c_pthread_create (+ (call-leaf mk_words_at) (* (+ 24 i) 8)) 0
+                    (call-leaf mk_thread_at) i) 0)
+            (set! bad (+ bad 1)))
+          (set! i (+ i 1)))
+        (atomic-store-u64! mk_words 160 1 :seq-cst)
+        (set! i 0)
+        (while (< i n)
+          (if (!= (call-leaf c_pthread_join (call-leaf word (+ 24 i)) 0) 0) (set! bad (+ bad 1)))
+          (set! i (+ i 1)))
+        (return bad)))
+    ;; Host interposer stand-in: arm, disarm, and hits that echo the family back.
+    (def mk_host_arm () -> void (progn (call-leaf bump 16) (call-leaf set_word 15 1)))
+    ;; Disarms the host stand-in.
+    (def mk_host_disarm () -> void (progn (call-leaf bump 17) (call-leaf set_word 15 0)))
+    ;; Host hits, with the interposer's habit of answering an unknown family with its total.
+    (def mk_host_hits ((fam i32)) -> u64
+      (return (if (or (< fam 0) (> fam 6)) 123 (+ (* fam 10) 7))))))
+
+;; Mock names with callback 5 renamed away, for the missing-callback library.
+(def- short-names ((xs (list str)) (i i64)) -> (list str)
+  (if (null xs) nil (cons (if (fx= i 5) "cudaMallocMipmappedArray_gone" (car xs)) (short-names (cdr xs) (fx+ i 1)))))
+;; Text of quoted forms, one per line.
+(def- forms-text ((xs any)) -> str
+  (if (pairp xs) (cat (format-sexp (car xs)) "\n" (forms-text (cdr xs))) ""))
+
+;; Builds one mock library. Mode 1 exports CUPTI, the host interposer, and the test controls.
+;; Mode 3 is mode 1 with one callback renamed away. Mode 0 withholds most CUPTI symbols so resolution has to fail, and mode 2 exports only the host
+;; interposer's arm entry point, which is the partial interposer a child process checks.
+(def- build-mock! ((alien str) (cc str) (dir str) (out str) (mode i64)) -> str (!fs !fs-ro !exec)
+  (let ((src (sh/path-join dir "mock.als")))
+    (sh/mkdir-p dir)
+    (write-file src (forms-text (mock-src)))
+    (th/build! alien cc (th/target) dir out
+      (list (th/leaves (list src)
+              (list "--verify-ir" "--allow-static-mut" "--allow-extern-leaf" "mk_call:7,mk_name:1,mk_words_at:0,mk_thread_at:0,pthread_create:4,pthread_join:2,sched_yield:0")))
+      (append (list (th/jump "cuptiSubscribe" "mk_subscribe" t) (th/jump "mk_get" "mk_s_get" t)
+                    (th/jump "mk_set" "mk_s_set" t))
+              (append (if (or (fx= mode 1) (fx= mode 3))
+                        (list (th/jump "cuptiEnableDomain" "mk_enable" t)
+                              (th/jump "cuptiUnsubscribe" "mk_unsubscribe" t)
+                              (th/jump "cuptiGetCallbackName" "mk_getname" t)
+                              (th/jump "mk_fire" "mk_s_fire" t) (th/jump "mk_threads" "mk_s_threads" t)
+                              (th/jump "ad_host_alloc_guard_reset_and_arm" "mk_host_arm" t)
+                              (th/jump "ad_host_alloc_guard_disarm" "mk_host_disarm" t)
+                              (th/jump "ad_host_alloc_guard_hits" "mk_host_hits" t))
+                        (if (fx= mode 2) (list (th/jump "ad_host_alloc_guard_reset_and_arm" "mk_host_arm" t)) nil))
+                      (list (th/call "mk_call") (th/names "mk_name" (if (fx= mode 3) (short-names (mock-names) 0) (mock-names)))
+                            (th/addr "mk_words_at" "mk_words" nil) (th/addr "mk_thread_at" "mk_thread" nil))))
+      (th/shared))
+    out))
+
+;; The loaded gate and mock, plus the paths the environment will name.
+(struct Rig (gate int) (mock int) (mock-path str) (partial-path str) (dir str) (gate-path str) (host-path str) (short-path str))
+
+;; Address of one export, or a failure that names it.
+(def- sym-of ((lib int) (name str)) -> int !ffi
+  (let ((p (c-dlsym lib name))) (if (= p 0) (error (cat "p3_ad_cupti_gate_pure_test FAIL: no export " name)) p)))
+;; Calls a gate export that takes nothing and answers a C int.
+(def- gate-i32 ((r Rig) (name str)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (sym-of (rig-gate r) name)))
+;; Calls a gate export that takes nothing and answers a 64-bit integer.
+(def- gate-i64 ((r Rig) (name str)) -> i64 !ffi (call-c-fn (c-fn () -> i64) (sym-of (rig-gate r) name)))
+;; Calls a gate export that takes and answers nothing.
+(def- gate-void! ((r Rig) (name str)) -> bool !ffi
+  (progn (call-c-fn (c-fn () -> void) (sym-of (rig-gate r) name)) t))
+;; Hits of one family through the named gate export.
+(def- gate-hits ((r Rig) (name str) (fam i64)) -> int !ffi
+  (call-c-fn (c-fn (i32) -> u64) (sym-of (rig-gate r) name) fam))
+;; Subscribes and checks the return value and the error left behind, in one step.
+(def- subscribe! ((r Rig) (name str) (rc i64) (last i64)) -> bool !ffi
+  (expect name (list (gate-i32 r "ad_cg_subscribe") (gate-i64 r "ad_cg_last_error")) (list rc last)))
+;; A named-library refusal, which also has to leave the verdict at -2. A refusal that marked
+;; both domains ready would otherwise certify a clean window, or blame retained hits on one.
+(def- refused! ((r Rig) (name str) (last i64)) -> bool !ffi
+  (progn (subscribe! r name -1 last)
+         (expect (cat name " verdict") (gate-i64 r "ad_cg_verdict") -2)))
+;; Mock word i.
+(def- mk ((r Rig) (i i64)) -> i64 !ffi (call-c-fn (c-fn (i64) -> i64) (sym-of (rig-mock r) "mk_get") i))
+;; Sets mock word i.
+(def- mk! ((r Rig) (i i64) (v i64)) -> bool !ffi
+  (progn (call-c-fn (c-fn (i64 i64) -> void) (sym-of (rig-mock r) "mk_set") i v) t))
+;; Fires one mock callback record at the gate.
+(def- fire! ((r Rig) (domain i64) (id i64) (site i64)) -> bool !ffi
+  (progn (call-c-fn (c-fn (i64 i64 i64) -> void) (sym-of (rig-mock r) "mk_fire") domain id site) t))
+;; Fires callback i of the table at its entry site.
+(def- fire-entry! ((r Rig) (i i64)) -> bool !ffi
+  (fire! r (if (fx< i 16) 2 1) (fx+ 200 (fx* 3 (if (fx< i 16) i (fx- i 16)))) 0))
+;; Fires callbacks i onward, each once.
+(def- fire-all! ((r Rig) (i i64)) -> bool !ffi
+  (if (fx>= i 37) t (progn (fire-entry! r i) (fire-all! r (fx+ i 1)))))
+;; The ten family counters from i onward.
+(def- hits-from ((r Rig) (i i64)) -> (list int) !ffi
+  (if (fx>= i 10) nil (cons (gate-hits r "ad_cg_hits" i) (hits-from r (fx+ i 1)))))
+;; Names the library the gate should open, where an empty path keeps the variable set but empty.
+(def- library! ((path str)) -> bool !ffi (progn (c-setenv "AD_CUPTI_GATE_LIBRARY" path 1) t))
+;; Sets the policy, where "UNSET" removes the variable instead.
+(def- policy! ((v str)) -> bool !ffi
+  (progn (if (equal v "UNSET") (c-unsetenv "AD_CUPTI_GATE_POLICY") (c-setenv "AD_CUPTI_GATE_POLICY" v 1)) t))
+;; True when one usual libcupti spelling loads on this host, closing what it opened.
+(def- cupti-here? ((names (list str))) -> bool !ffi
+  (cond ((null names) nil)
+        (t (let ((h (c-dlopen (car names) 2)))
+             (if (= h 0) (cupti-here? (cdr names)) (progn (c-dlclose h) t))))))
+
+;; True when this process still has needle mapped, which is how the test sees a loader reference
+;; that a refused resolution forgot to close. Linux only, as the thunks themselves are.
+(def- mapped? ((needle str)) -> bool !fs-ro
+  (fx>= (string-find (read-file "/proc/self/maps") needle 0) 0))
+;; The ten counters with one hit in family fam and nothing anywhere else.
+(def- unit ((fam i64) (i i64)) -> (list i64)
+  (if (fx>= i 10) nil (cons (if (fx= i fam) 1 0) (unit fam (fx+ i 1)))))
+;; Fires the first callback of each family on its own. Totals alone can't catch a verdict that
+;; stops early or two families that trade places, so each family has to land in its exact slot
+;; and fail the strict verdict by itself, drv_free, drv_async, and drv_vmm included.
+(def- check-families! ((r Rig) (fam i64) (firsts (list i64))) -> bool !ffi
+  (if (null firsts) t
+    (progn (gate-void! r "ad_cg_arm")
+           (fire-entry! r (car firsts))
+           (expect (cat "family " (str fam) " slot") (hits-from r 0) (unit fam 0))
+           (expect (cat "family " (str fam) " verdict") (gate-i64 r "ad_cg_verdict") -1)
+           (check-families! r (fx+ fam 1) (cdr firsts)))))
+;; Fires every callback alone and checks its exact slot. Totals can't see two names trading
+;; places when their families are the same size, as cudaMallocHost and cudaMallocFromPoolAsync
+;; showed, so all 37 get their own window here.
+(def- check-callbacks! ((r Rig) (i i64) (rows any)) -> bool !ffi
+  (if (not (pairp rows)) t
+    (progn (gate-void! r "ad_cg_arm")
+           (fire-entry! r i)
+           (expect (cat "callback " (nth 1 (car rows))) (hits-from r 0) (unit (nth 2 (car rows)) 0))
+           (check-callbacks! r (fx+ i 1) (cdr rows)))))
+;; Fires the first callback of each family, for a window with something in every counter.
+(def- fire-firsts! ((r Rig) (xs (list i64))) -> bool !ffi
+  (if (null xs) t (progn (fire-entry! r (car xs)) (fire-firsts! r (cdr xs)))))
+;; Runs this binary again as a child with env applied, requiring its success marker. The default
+;; library search and a partial interposer both need a fresh process, since the loader reads
+;; LD_LIBRARY_PATH at startup and a globally loaded interposer can't be unloaded again.
+(def- child! ((name str) (env any) (args (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 240 env (cons (car (sys-argv)) args) "")))
+    (expect name (list (at r 0) (fx>= (string-find (at r 1) "CHILD_OK" 0) 0) (at r 2)) (list 0 t ""))))
+
+;; Everything that has to fail closed before a working CUPTI appears: no library, bad policies, a
+;; library without the symbols, and tables that are short by one callback at either end.
+(def- check-refusals! ((r Rig)) -> bool (!io !fs-ro !ffi)
+  (gate-void! r "ad_cg_unsubscribe")
+  (gate-void! r "ad_cg_unsubscribe")
+  (expect "verdict before subscribe" (gate-i64 r "ad_cg_verdict") -2)
+  (expect "counters before subscribe" (hits-from r 0) '(0 0 0 0 0 0 0 0 0 0))
+  (expect "host init without interposer" (gate-i32 r "ad_cg_host_init") -1)
+  (gate-void! r "ad_cg_host_arm")
+  (gate-void! r "ad_cg_host_disarm")
+  (expect "host hits without interposer" (gate-hits r "ad_cg_host_hits" 3) 0)
+  (policy! "UNSET")
+  (library! (sh/path-join (rig-dir r) "no-such-libcupti.so"))
+  (refused! r "named library absent" -1)
+  ;; The real default search, on a host where CUPTI genuinely isn't installed. A GPU host loads a
+  ;; working CUPTI here, and pretending otherwise would test nothing, so the test says so instead.
+  (if (cupti-here? (list "libcupti.so" "libcupti.so.13" "libcupti.so.12"))
+    (progn (print "[SKIP] default libcupti absence: this host has CUPTI installed") t)
+    (progn (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
+           (subscribe! r "default libcupti absent" -1 -1)
+           (library! "")
+           (subscribe! r "empty library variable means default" -1 -1)))
+  (library! (rig-mock-path r))
+  (policy! "Strict")
+  (subscribe! r "policy is case-sensitive" -1 -5)
+  (policy! "strict ")
+  (subscribe! r "policy takes no padding" -1 -5)
+  (policy! "off")
+  (subscribe! r "unknown policy" -1 -5)
+  (expect "bad policy touches no CUPTI" (list (mk r 6) (mk r 19)) '(0 0))
+  (policy! "UNSET")
+  (library! (rig-partial-path r))
+  (refused! r "symbols missing" -2)
+  (refused! r "symbols missing again" -2)
+  (expect "refused library closed" (mapped? "libpartialcupti.so") nil)
+  (library! (rig-short-path r))
+  (refused! r "one callback renamed away" -3)
+  (refused! r "one callback renamed away again" -3)
+  (expect "short library closed" (mapped? "libshortcupti.so") nil)
+  (library! (rig-mock-path r))
+  (mk! r 4 6)
+  (refused! r "runtime callback missing" -3)
+  (mk! r 4 37)
+  (refused! r "last driver callback missing" -3)
+  (mk! r 4 0)
+  (expect "short table never subscribes" (mk r 6) 0))
+
+;; Every CUPTI failure point in turn, with the raw status and the cleanup each one owes.
+(def- check-failures! ((r Rig)) -> bool !ffi
+  (mk! r 0 42)
+  (subscribe! r "subscribe fails" -1 42)
+  (expect "failed subscribe enables nothing" (list (mk r 6) (mk r 7) (mk r 8)) '(1 0 0))
+  (mk! r 0 0)
+  (mk! r 5 1)
+  (subscribe! r "null subscriber" -1 -6)
+  (expect "null subscriber enables nothing" (list (mk r 6) (mk r 7)) '(2 0))
+  (mk! r 5 0)
+  (mk! r 1 43)
+  (mk! r 10 0)
+  (subscribe! r "runtime enable fails" -1 43)
+  (expect "driver enable short-circuits" (list (mk r 10) (mk r 8)) '(2 1))
+  (mk! r 1 0)
+  (mk! r 2 44)
+  (mk! r 10 0)
+  (subscribe! r "driver enable fails" -1 44)
+  (expect "partial enable unsubscribes" (list (mk r 10) (mk r 8)) '(21 2))
+  (mk! r 2 0)
+  (mk! r 10 0)
+  (subscribe! r "subscribe" 0 0)
+  (expect "enable order" (list (mk r 10) (mk r 6) (mk r 7)) '(21 5 5))
+  (expect "verdict after subscribe, before arm" (gate-i64 r "ad_cg_verdict") 0)
+  (gate-void! r "ad_cg_arm")
+  (fire-firsts! r '(0 7 10 12 13 15 16 24 28 31))
+  (subscribe! r "double subscribe" -1 -4)
+  (expect "double subscribe reaches no CUPTI" (list (mk r 6) (mk r 7) (mk r 8)) '(5 5 2))
+  (expect "double subscribe keeps every counter" (hits-from r 0) '(1 1 1 1 1 1 1 1 1 1))
+  (fire-entry! r 0)
+  (expect "double subscribe leaves it armed" (hits-from r 0) '(2 1 1 1 1 1 1 1 1 1))
+  (gate-void! r "ad_cg_arm")
+  (gate-void! r "ad_cg_disarm"))
+
+;; Armed windows: what counts, what doesn't, colliding ids, and all 37 callbacks at once.
+(def- check-windows! ((r Rig)) -> bool !ffi
+  (fire-entry! r 0)
+  (expect "disarmed window" (hits-from r 0) '(0 0 0 0 0 0 0 0 0 0))
+  (gate-void! r "ad_cg_arm")
+  (fire! r 2 7 0)
+  (fire! r 2 8 0)
+  (fire! r 2 10 0)
+  (fire! r 1 11 0)
+  (fire! r 3 200 0)
+  (fire! r 0 200 0)
+  (fire! r 2 200 1)
+  (fire! r 2 200 2)
+  (fire! r 2 200 -1)
+  (fire! r 2 201 0)
+  (fire! r 1 4095 0)
+  (expect "decoys, exits, null and foreign domains" (hits-from r 0) '(0 0 0 0 0 0 0 0 0 0))
+  (expect "clean strict verdict" (gate-i64 r "ad_cg_verdict") 0)
+  (fire! r 2 200 0)
+  (fire! r 1 200 0)
+  (expect "one id in both domains" (hits-from r 0) '(1 0 0 0 0 0 1 0 0 0))
+  (gate-void! r "ad_cg_arm")
+  (expect "arming zeroes" (hits-from r 0) '(0 0 0 0 0 0 0 0 0 0))
+  (fire-all! r 0)
+  (expect "all 37 callbacks" (hits-from r 0) '(7 3 2 1 2 1 8 4 3 6))
+  (expect "families outside the ten" (list (gate-hits r "ad_cg_hits" -1) (gate-hits r "ad_cg_hits" 10)
+                                           (gate-hits r "ad_cg_hits" 100)) '(0 0 0))
+  (expect "strict verdict with hits" (gate-i64 r "ad_cg_verdict") -1)
+  (gate-void! r "ad_cg_disarm")
+  (fire-all! r 0)
+  (expect "disarm keeps and closes" (hits-from r 0) '(7 3 2 1 2 1 8 4 3 6))
+  (check-callbacks! r 0 (want-callbacks))
+  (check-families! r 0 '(0 7 10 12 13 15 16 24 28 31))
+  (gate-void! r "ad_cg_arm")
+  (expect "foreign threads run" (call-c-fn (c-fn (i64) -> i64) (sym-of (rig-mock r) "mk_threads") 16) 0)
+  (expect "foreign thread counters" (hits-from r 0) '(64000 0 0 0 0 0 64000 0 0 0))
+  (gate-void! r "ad_cg_arm")
+  (fire-entry! r 36)
+  (fire-entry! r 36)
+  (fire-entry! r 36)
+  (expect "repeat hits accumulate" (hits-from r 0) '(0 0 0 0 0 0 0 0 0 3)))
+
+;; Host forwarding, teardown, and resubscribing under each policy spelling.
+(def- check-host-and-policies! ((r Rig)) -> bool (!io !ffi)
+  (expect "mock loads globally" (not (= (c-dlopen (rig-mock-path r) 258) 0)) t)
+  (expect "host init" (gate-i32 r "ad_cg_host_init") 0)
+  (gate-void! r "ad_cg_host_arm")
+  (expect "host armed" (list (mk r 16) (mk r 15)) '(1 1))
+  (expect "host hits forward the family"
+    (list (gate-hits r "ad_cg_host_hits" 0) (gate-hits r "ad_cg_host_hits" 3) (gate-hits r "ad_cg_host_hits" 6)
+          (gate-hits r "ad_cg_host_hits" -1) (gate-hits r "ad_cg_host_hits" 10))
+    '(7 37 67 123 123))
+  (gate-void! r "ad_cg_host_disarm")
+  (expect "host disarmed" (list (mk r 17) (mk r 15)) '(1 0))
+  (mk! r 3 45)
+  (gate-void! r "ad_cg_unsubscribe")
+  (expect "unsubscribe status kept" (list (gate-i64 r "ad_cg_last_error") (mk r 8)) '(45 3))
+  (expect "failed unsubscribe stays subscribed" (gate-i64 r "ad_cg_verdict") -1)
+  (subscribe! r "failed unsubscribe keeps the handle" -1 -4)
+  (mk! r 3 0)
+  (gate-void! r "ad_cg_unsubscribe")
+  (expect "unsubscribe retry reaches CUPTI"
+    (list (mk r 8) (gate-i64 r "ad_cg_last_error") (gate-i64 r "ad_cg_verdict")) '(4 0 -2))
+  (gate-void! r "ad_cg_unsubscribe")
+  (expect "double unsubscribe" (list (mk r 8) (gate-i64 r "ad_cg_verdict")) '(4 -2))
+  (expect "counters survive teardown" (hits-from r 0) '(0 0 0 0 0 0 0 0 0 3))
+  (policy! "report")
+  (subscribe! r "report subscribe" 0 0)
+  (gate-void! r "ad_cg_arm")
+  (expect "clean report verdict" (gate-i64 r "ad_cg_verdict") 0)
+  (fire-entry! r 0)
+  (fire-entry! r 16)
+  (fire-entry! r 16)
+  (expect "report verdict counts" (gate-i64 r "ad_cg_verdict") 3)
+  (gate-void! r "ad_cg_unsubscribe")
+  (expect "report verdict after teardown" (gate-i64 r "ad_cg_verdict") -2)
+  (policy! "strict")
+  (subscribe! r "explicit strict" 0 0)
+  (gate-void! r "ad_cg_arm")
+  (fire-entry! r 12)
+  (expect "explicit strict verdict" (gate-i64 r "ad_cg_verdict") -1)
+  (gate-void! r "ad_cg_unsubscribe")
+  (policy! "")
+  (subscribe! r "empty policy means strict" 0 0)
+  (gate-void! r "ad_cg_arm")
+  (expect "empty policy clean" (gate-i64 r "ad_cg_verdict") 0)
+  (fire-entry! r 12)
+  (expect "empty policy verdict" (gate-i64 r "ad_cg_verdict") -1)
+  (gate-void! r "ad_cg_unsubscribe")
+  (mk! r 2 44)
+  (mk! r 3 45)
+  (policy! "UNSET")
+  (subscribe! r "enable and its cleanup both fail" -1 45)
+  (expect "failed subscribe certifies nothing" (gate-i64 r "ad_cg_verdict") -2)
+  (gate-void! r "ad_cg_arm")
+  (expect "arm after failed subscribe" (list (gate-i64 r "ad_cg_verdict") (hits-from r 0))
+    (list -2 '(0 0 0 1 0 0 0 0 0 0)))
+  ;; The retained callback can still be reached through the mock, so firing it proves the window
+  ;; really is disarmed rather than merely refusing to certify what it counted.
+  (fire-entry! r 0)
+  (fire-entry! r 16)
+  (expect "failed subscribe records nothing" (list (gate-i64 r "ad_cg_verdict") (hits-from r 0))
+    (list -2 '(0 0 0 1 0 0 0 0 0 0)))
+  (mk! r 2 0)
+  (mk! r 3 0)
+  (gate-void! r "ad_cg_unsubscribe")
+  (expect "cleanup retry tears down" (gate-i64 r "ad_cg_verdict") -2)
+  (library! (rig-mock-path r))
+  (subscribe! r "subscribe before library moves" 0 0)
+  (gate-void! r "ad_cg_unsubscribe")
+  (library! (sh/path-join (rig-dir r) "no-longer-there.so"))
+  (refused! r "moved library isn't pinned" -1)
+  (expect "absent library keeps retained counters" (hits-from r 0) '(0 0 0 1 0 0 0 0 0 0))
+  (library! (rig-partial-path r))
+  (refused! r "named library gets no fallback" -2)
+  (expect "named refusal keeps retained counters" (hits-from r 0) '(0 0 0 1 0 0 0 0 0 0))
+  (library! (rig-short-path r))
+  (refused! r "short named library refused" -3)
+  (expect "short refusal keeps retained counters" (hits-from r 0) '(0 0 0 1 0 0 0 0 0 0))
+  (expect "no wrong arguments" (mk r 13) 0)
+  ;; Twelve table scans in all, one for every subscribe that reached this mock with its symbols
+  ;; present. Nothing survives an unsubscribe, so a pinned library would show up here as well as
+  ;; in the moved-library check above.
+  (expect "table scans" (mk r 19) 98304))
+
+;; Requires every declared export to exist in the loaded gate.
+(def- check-exports! ((r Rig) (xs (list (pair str str)))) -> bool !ffi
+  (if (null xs) t (progn (sym-of (rig-gate r) (car (car xs))) (check-exports! r (cdr xs)))))
+
+;; One child-process check. "default" subscribes with no library variable set, where the search
+;; directory holds a symbol-poor libcupti.so in front of a working libcupti.so.13, then fires a
+;; record through the library the gate settled on. "host" loads an interposer with only its arm
+;; entry point, which init has to refuse without letting the missing calls fault.
+(def- child-main ((args (list str))) -> i64 (!io !fs-ro !ffi)
+  (let* ((gate (c-dlopen (nth 1 args) 2))
+         (r (make-rig gate 0 "" "" "" (nth 1 args) "" "")))
+    (expect "child gate loads" (not (= gate 0)) t)
+    (if (equal (car args) "default")
+      (progn (library! (nth 2 args))
+             (refused! r "named partial gets no default fallback" -2)
+             (c-unsetenv "AD_CUPTI_GATE_LIBRARY")
+             (subscribe! r "default search walks to libcupti.so.13" 0 0)
+             (expect "default first candidate closed" (mapped? "/libcupti.so\n") nil)
+             (gate-void! r "ad_cg_arm")
+             (let ((m (c-dlopen "libcupti.so.13" 2)))
+               (expect "working candidate mapped" (not (= m 0)) t)
+               (call-c-fn (c-fn (i64 i64 i64) -> void) (sym-of m "mk_fire") 1 200 0)
+               (c-dlclose m))
+             (expect "default callback counts" (hits-from r 0) '(0 0 0 0 0 0 1 0 0 0))
+             (gate-void! r "ad_cg_unsubscribe")
+             (expect "default teardown" (gate-i64 r "ad_cg_verdict") -2)
+             ;; Clearing a cached handle isn't teardown. The child's own reference is already
+             ;; closed, so a gate that skipped dlclose leaves the library mapped and findable
+             ;; with RTLD_NOLOAD, while a real close makes both probes come back empty.
+             (expect "teardown unmaps the library"
+               (list (c-dlopen "libcupti.so.13" 6) (mapped? "libcupti.so.13")) (list 0 nil)))
+      (progn (expect "partial interposer loads" (not (= (c-dlopen (nth 2 args) 258) 0)) t)
+             (expect "partial host init refused" (gate-i32 r "ad_cg_host_init") -1)
+             (gate-void! r "ad_cg_host_arm")
+             (gate-void! r "ad_cg_host_disarm")
+             (expect "partial host hits" (gate-hits r "ad_cg_host_hits" 3) 0)))
+    (print "CHILD_OK")
+    0))
+
+;; Builds the gate objects for both ELF targets and runs the wrapper command the module header
+;; documents, so neither AArch64 IR verification nor that command can rot unnoticed.
+(def- check-builds! ((alien str) (dir str) (gate str)) -> bool (!fs !fs-ro !exec !ffi)
+  (expect "x86-64 objects verify" (len (g/cupti-gate-objects! alien "x86-64-linux" (sh/path-join dir "x64"))) 2)
+  (expect "aarch64 objects verify" (len (g/cupti-gate-objects! alien "aarch64-linux" (sh/path-join dir "a64"))) 2)
+  (let* ((wrapper (sh/path-join dir "build_gate.aln")) (out (sh/path-join dir "libgate_cli.so")))
+    (write-file wrapper
+      (cat "(import ad_cupti_gate_pure :as g)\n"
+           "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (g/run-cli (cdr (sys-argv))))\n"))
+    (let ((r (sh/exec-timeout 300 nil
+               (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln/cuda" wrapper out) "")))
+      (expect "documented builder command" (list (at r 0) (at r 2)) (list 0 "")))
+    (expect "builder command output loads" (not (= (c-dlopen out 2) 0)) t)))
+
+;; Builds the libraries in dir and runs every check against the loaded gate.
+(def- suite! ((cc str) (dir str)) -> i64 (!io !fs !fs-ro !exec !ffi)
+  (let* ((alien (sh/getenv-or "ALIEN" "build/alien"))
+         (gate (sh/path-join dir "libad_cupti_gate.so"))
+         (mock (sh/path-join dir "libmockcupti.so"))
+         (partial (sh/path-join dir "libpartialcupti.so"))
+         (host (sh/path-join dir "libpartialhost.so"))
+         (short (sh/path-join dir "libshortcupti.so"))
+         (search (sh/path-join dir "search")))
+    (g/build-cupti-gate! alien cc (sh/path-join dir "gate") gate)
+    (build-mock! alien cc (sh/path-join dir "mock") mock 1)
+    (build-mock! alien cc (sh/path-join dir "partial") partial 0)
+    (build-mock! alien cc (sh/path-join dir "host") host 2)
+    (build-mock! alien cc (sh/path-join dir "short") short 3)
+    (check-builds! alien dir gate)
+    (sh/mkdir-p search)
+    (sh/cp-file partial (sh/path-join search "libcupti.so"))
+    (sh/cp-file mock (sh/path-join search "libcupti.so.13"))
+    (child! "default library search"
+      (list (cons "LD_LIBRARY_PATH" search) (cons "AD_CUPTI_GATE_LIBRARY" nil)
+            (cons "AD_CUPTI_GATE_POLICY" nil))
+      (list "default" gate partial))
+    (child! "partial interposer" nil (list "host" gate host))
+    (let ((r (make-rig (c-dlopen gate 2) (c-dlopen mock 2) mock partial dir gate host short)))
+      (expect "libraries load" (list (not (= (rig-gate r) 0)) (not (= (rig-mock r) 0))) (list t t))
+      (check-data!)
+      (check-exports! r (g/cupti-exports))
+      (check-refusals! r)
+      (check-failures! r)
+      (check-windows! r)
+      (check-host-and-policies! r)
+      (print "[PASS] Pure Alien CUPTI gate: 37 callbacks by CUPTI name, failures fail closed, both policies")
+      0)))
+
+;; Declares a whole-suite skip the way the runner reads it: a [SKIP] line carrying the reason it
+;; prints, then the [SKIP-SUITE] sentinel that keeps the exit from counting as a failure.
+(def- skip-suite! ((reason str)) -> i64 !io
+  (progn (print (cat "[SKIP] p3_ad_cupti_gate_pure_test: " reason))
+         (print (cat "[SKIP-SUITE] p3_ad_cupti_gate_pure_test: " reason)) 0))
+
+;; Needs a linker driver and ELF thunks, and says so plainly when a host hasn't got them.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !ffi !try)
+  (let ((cc (th/cc)) (args (cdr (sys-argv))))
+    (cond ((pairp args) (child-main args))
+          ((not (th/target? (th/target)))
+           (skip-suite! (cat "no thunks for " (th/target))))
+          ((null cc) (skip-suite! "cc, gcc and clang not found"))
+          (t (sh/with-temp-dir "ad_cupti_gate_test" (lambda ((dir str)) -> i64 (suite! cc dir)))))))

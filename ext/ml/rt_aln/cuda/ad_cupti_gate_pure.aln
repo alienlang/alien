@@ -1,0 +1,400 @@
+;;; ext/ml/rt_aln/cuda/ad_cupti_gate_pure.aln -- Pure Alien builder for the diffusion CUPTI gate.
+;;;
+;;; This module replaces the subscribe surface of ext/ml/diffusion/ad_cupti_gate.cpp without keeping
+;;; any legacy source text. It builds one shared object from the existing freestanding classification
+;;; kernel in engine_diffusion_cupti.als, the Typed Alien-S leaves below, and the ELF thunks of
+;;; lib/abi_thunks.aln. The callback must stay freestanding because CUPTI runs it on driver threads,
+;;; where a hosted Alien callback can return without running at all. A silent callback in a
+;;; zero-allocation gate would look exactly like a clean replay, so that route isn't an option.
+;;;
+;;; The old shim needed the installed SDK only for callback ids. CUPTI itself names its callbacks,
+;;; so the gate now asks cuptiGetCallbackName about both domains at subscribe time and matches the
+;;; 37 names below by exact spelling. One missing name fails the subscribe. The gate never guesses
+;;; an id from a different SDK version, and it never arms a partial table. The price is a scan of
+;;; ids 0 to 4095 in each domain, once, which an audit program can easily afford.
+;;;
+;;; The nine original exports keep their names, signatures, families, enable order, and return
+;;; values. Six hardening changes stand out because the original left them undefined or leaky.
+;;; A second subscribe now refuses instead of losing the first subscriber handle, a null callback
+;;; record counts nothing instead of faulting, a null subscriber returned with success fails, host
+;;; calls through a missing entry point do nothing, a failed unsubscribe keeps its handle so a
+;;; retry still reaches CUPTI, and an absent library returns -1 instead of
+;;; keeping the program from starting. Two diagnostic exports join the nine: ad_cg_last_error
+;;; keeps the raw CUPTI status that the original collapsed to -1, and ad_cg_verdict applies the
+;;; policy from AD_CUPTI_GATE_POLICY. That variable accepts "strict", "report", an empty value, or
+;;; nothing at all. Any other spelling fails the subscribe rather than picking a policy for you.
+;;; AD_CUPTI_GATE_LIBRARY, when it's set to a nonempty path, names the only library the gate tries.
+;;; The test uses it for its mock and for a path that doesn't exist, and the variable grants no
+;;; privilege that the process environment didn't already have through the loader.
+;;;
+;;; Subscribe, unsubscribe, and host init aren't thread-safe, as they weren't before. The caller
+;;; runs them from one thread while no replay is in flight. Arming, disarming, and the callback use
+;;; the atomic state of the classification kernel. The gate itself doesn't allocate: its state,
+;;; callback table, found flags, and function table are all static buffers, although dlopen and
+;;; CUPTI may allocate inside their own code during subscribe, well outside an armed window.
+;;; Building needs the Alien compiler plus a linker driver, which abi_thunks invokes as a linker
+;;; exactly as it does for the two preload gates. This file is a module rather than a script, so a
+;;; build command needs the two-line wrapper that the test writes and runs:
+;;;   (import ad_cupti_gate_pure :as g)
+;;;   (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (g/run-cli (cdr (sys-argv))))
+;;; Running that wrapper with build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda WRAPPER
+;;; OUT.so from the repository root builds the gate, with ALIEN, CC, and ALIEN_TARGET naming the
+;;; tools and target.
+;;;
+;;; Nothing here proves a live GPU run. The names come from the retired table entry for entry, and
+;;; the test drives the finished shared object against a mock CUPTI and against an absent library,
+;;; but a GPU host still has to run the diffusion positive controls before a deletion change can
+;;; honestly claim hardware parity. If a future CUPTI renames a callback, that run fails closed at
+;;; subscribe instead of certifying a replay it didn't audit.
+
+(module ad_cupti_gate_pure
+  (import abi_thunks :as th)
+  (import sh :as sh)
+  (import str :as s)
+  (export CuptiCallback cupticallback-domain-class cupticallback-name cupticallback-family
+          cupti-callbacks cupti-exports cupti-leaf-src cupti-gate-objects! build-cupti-gate! run-cli)
+
+  ;; One audited callback. Domain class 0 means the runtime API and 1 means the driver API, which
+  ;; is the numbering the classification kernel already uses in its 12-byte table entries.
+  (struct CuptiCallback (domain-class i64) (name str) (family i64))
+
+  ;; The 37 audited callbacks in their original order: 16 runtime entries, then 21 driver entries.
+  ;; Families run 0 rt_malloc, 1 rt_free, 2 rt_host_alloc, 3 rt_host_free, 4 rt_async_alloc,
+  ;; 5 rt_async_free, 6 drv_alloc, 7 drv_free, 8 drv_async, and 9 drv_vmm.
+  (def cupti-callbacks () -> (list CuptiCallback)
+    (list (make-cupticallback 0 "cudaMalloc_v3020" 0) (make-cupticallback 0 "cudaMallocPitch_v3020" 0)
+          (make-cupticallback 0 "cudaMalloc3D_v3020" 0) (make-cupticallback 0 "cudaMallocArray_v3020" 0)
+          (make-cupticallback 0 "cudaMalloc3DArray_v3020" 0) (make-cupticallback 0 "cudaMallocMipmappedArray_v5000" 0)
+          (make-cupticallback 0 "cudaMallocManaged_v6000" 0) (make-cupticallback 0 "cudaFree_v3020" 1)
+          (make-cupticallback 0 "cudaFreeArray_v3020" 1) (make-cupticallback 0 "cudaFreeMipmappedArray_v5000" 1)
+          (make-cupticallback 0 "cudaHostAlloc_v3020" 2) (make-cupticallback 0 "cudaMallocHost_v3020" 2)
+          (make-cupticallback 0 "cudaFreeHost_v3020" 3) (make-cupticallback 0 "cudaMallocAsync_v11020" 4)
+          (make-cupticallback 0 "cudaMallocFromPoolAsync_v11020" 4) (make-cupticallback 0 "cudaFreeAsync_v11020" 5)
+          (make-cupticallback 1 "cuMemAlloc_v2" 6) (make-cupticallback 1 "cuMemAllocPitch_v2" 6)
+          (make-cupticallback 1 "cuMemAllocManaged" 6) (make-cupticallback 1 "cuMemAllocHost_v2" 6)
+          (make-cupticallback 1 "cuMemHostAlloc" 6) (make-cupticallback 1 "cuArrayCreate_v2" 6)
+          (make-cupticallback 1 "cuArray3DCreate_v2" 6) (make-cupticallback 1 "cuMipmappedArrayCreate" 6)
+          (make-cupticallback 1 "cuMemFree_v2" 7) (make-cupticallback 1 "cuMemFreeHost" 7)
+          (make-cupticallback 1 "cuArrayDestroy" 7) (make-cupticallback 1 "cuMipmappedArrayDestroy" 7)
+          (make-cupticallback 1 "cuMemAllocAsync" 8) (make-cupticallback 1 "cuMemAllocFromPoolAsync" 8)
+          (make-cupticallback 1 "cuMemFreeAsync" 8) (make-cupticallback 1 "cuMemCreate" 9)
+          (make-cupticallback 1 "cuMemMap" 9) (make-cupticallback 1 "cuMemAddressReserve" 9)
+          (make-cupticallback 1 "cuMemRelease" 9) (make-cupticallback 1 "cuMemUnmap" 9)
+          (make-cupticallback 1 "cuMemAddressFree" 9)))
+
+  ;; Every export of the finished shared object with its C ABI, the original nine first.
+  (def cupti-exports () -> (list (pair str str))
+    (list (cons "ad_cg_subscribe" "() -> i32") (cons "ad_cg_unsubscribe" "() -> void")
+          (cons "ad_cg_arm" "() -> void") (cons "ad_cg_disarm" "() -> void")
+          (cons "ad_cg_hits" "(i32) -> u64") (cons "ad_cg_host_init" "() -> i32")
+          (cons "ad_cg_host_arm" "() -> void") (cons "ad_cg_host_disarm" "() -> void")
+          (cons "ad_cg_host_hits" "(i32) -> u64") (cons "ad_cg_last_error" "() -> i64")
+          (cons "ad_cg_verdict" "() -> i64")))
+
+  ;; Typed Alien-S forms of the gate. Words of cg_real hold the subscriber, the library, the four
+  ;; CUPTI functions, the three host functions, the last error, one out-parameter scratch word, an
+  ;; unused word, the policy, and whether both domains actually enabled. That last flag matters
+  ;; because a handle kept for an unsubscribe retry must never certify a window. That word list is the injectable driver function table, and
+  ;; the mock in the test fills it through the same dlopen path that a real libcupti would take.
+  (def cupti-leaf-src () -> any
+    '((extern-leaf c_dlopen "dlopen" ((name i64) (flags i32)) -> i64)
+      (extern-leaf c_dlsym "dlsym" ((handle i64) (name i64)) -> i64)
+      (extern-leaf c_dlclose "dlclose" ((handle i64)) -> i32)
+      (extern-leaf c_getenv "getenv" ((name i64)) -> i64)
+      (extern-leaf c_strcmp "strcmp" ((a i64) (b i64)) -> i32)
+      ;; Calls fn with six argument words. Words that a shorter function doesn't expect are harmless.
+      (extern-leaf cg_call ((fn i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+      ;; Address of string i of the builder: libraries, symbols, environment names, then callbacks.
+      (extern-leaf cg_name ((i i64)) -> i64)
+      ;; Addresses of the callback and of cg_real, as numbers that C functions can use.
+      (extern-leaf cg_cb_at () -> i64)
+      (extern-leaf cg_real_at () -> i64)
+
+      ;; Counter state of the classification kernel, its callback table, one found byte per entry,
+      ;; and the function table. Nothing here allocates, including on a driver thread.
+      (static-buf cg_state 88 :align 64)
+      (static-buf cg_tab 444 :align 64)
+      (static-buf cg_found 64 :align 64)
+      (static-buf cg_real 128 :align 64 :export)
+
+      ;; Word i of the function table.
+      (def- word ((i i64)) -> i64 (return (load-u64 cg_real (* i 8))))
+      ;; Stores v in word i of the function table.
+      (def- set_word ((i i64) (v i64)) -> void (put-u64! cg_real (* i 8) v))
+      ;; Low half of a C int result, sign-extended.
+      (def- as_int ((v i64)) -> i64 (return (sar (shl v 32) 32)))
+      ;; Calls fn with three words and reads its result as a C int.
+      (def- call3 ((fn i64) (a i64) (b i64) (c i64)) -> i64
+        (return (call-leaf as_int (call-leaf cg_call fn a b c 0 0 0))))
+      ;; First byte at addr, where addr isn't null.
+      (def- byte_at ((addr i64)) -> i64
+        (let ((s (slice u8) (slice-from-addr addr 1))) (return (at s 0))))
+      ;; Records code as the last error and returns 0, the failure spelling of the helpers.
+      (def- fail ((code i64)) -> i64 (progn (call-leaf set_word 9 code) (return 0)))
+      ;; Domain class of callback i: the first 16 are runtime entries and the rest are driver ones.
+      (def- class_of ((i i64)) -> i64 (return (if (< i 16) 0 1)))
+      ;; Family of callback i, from the runs that the builder's ordered table lays out. The test
+      ;; fires every entry and checks its family, so these runs can't drift from that table quietly.
+      (def- family_of ((i i64)) -> i64
+        (cond ((< i 7) (return 0)) ((< i 10) (return 1)) ((< i 12) (return 2)) ((< i 13) (return 3))
+              ((< i 15) (return 4)) ((< i 16) (return 5)) ((< i 24) (return 6)) ((< i 28) (return 7))
+              ((< i 31) (return 8)))
+        (return 9))
+
+      ;; CUPTI reports one call. A disarmed window, a null record, an exit site, and a domain other
+      ;; than runtime or driver all count nothing. The kernel sees one bounded 12-byte entry at a
+      ;; time, since handing it the whole static table leaves the AArch64 IR verifier unable to
+      ;; prove that its walk stays inside 444 bytes, and it still does the counting atomically.
+      (def cg_on_call ((user i64) (domain u32) (id u32) (data i64)) -> void
+        (if (= (call-leaf ad_cgl_armed cg_state) 0) (return))
+        (if (= data 0) (return))
+        (let ((rec (slice u8) (slice-from-addr data 4)))
+          (if (!= (load-u32 rec 0) 0) (return)))
+        (let ((cls i64 (if (= domain 2) 0 (if (= domain 1) 1 -1))))
+          (if (< cls 0) (return))
+          (let ((i i64 0))
+            (while (< i 37)
+              (slice-sub entry cg_tab (* i 12) 12)
+              (if (>= (call-leaf ad_cgl_record cg_state entry cls id) 0) (return))
+              (set! i (+ i 1))))))
+
+      ;; The library path that the environment names, or 0 when it names none. A named library
+      ;; gets no fallback, because falling back would audit through a different CUPTI than the
+      ;; caller asked for.
+      (def- named_lib () -> i64
+        (let ((named i64 (call-leaf c_getenv (call-leaf cg_name 10))))
+          (return (if (and (!= named 0) (!= (call-leaf byte_at named) 0)) named 0))))
+
+      ;; Fills any still-missing entry of class cls whose name CUPTI gave for id. Exact spelling
+      ;; decides, so a sibling such as an older unversioned alias can't take an entry's place.
+      (def- match_name ((cls i64) (id i64)) -> void
+        (let ((i i64 0))
+          (while (< i 37)
+            (if (and (= (call-leaf class_of i) cls) (= (at cg_found i) 0)
+                     (= (call-leaf c_strcmp (call-leaf word 10) (call-leaf cg_name (+ i 14))) 0))
+              (progn
+                (put-u32! cg_tab (* i 12) cls)
+                (put-u32! cg_tab (+ (* i 12) 4) id)
+                (put-u32! cg_tab (+ (* i 12) 8) (call-leaf family_of i))
+                (put! cg_found i 1)))
+            (set! i (+ i 1)))))
+
+      ;; Scans one CUPTI domain for the names of class cls. The scratch word starts null for every
+      ;; id, since a CUPTI that rejects an id may leave its out parameter untouched.
+      (def- scan_domain ((cls i64) (domain i64)) -> void
+        (let ((id i64 0))
+          (while (< id 4096)
+            (call-leaf set_word 10 0)
+            (if (and (= (call-leaf call3 (call-leaf word 5) domain id (+ (call-leaf cg_real_at) 80)) 0)
+                     (!= (call-leaf word 10) 0))
+              (call-leaf match_name cls id))
+            (set! id (+ id 1)))))
+
+      ;; Builds the whole table from CUPTI's own names and returns 1 only when all 37 entries exist.
+      (def- fill_table () -> i64
+        (let ((i i64 0))
+          (while (< i 37) (progn (put! cg_found i 0) (set! i (+ i 1)))))
+        (call-leaf scan_domain 0 2)
+        (call-leaf scan_domain 1 1)
+        (let ((j i64 0) (n i64 0))
+          (while (< j 37)
+            (set! n (+ n (at cg_found j)))
+            (set! j (+ j 1)))
+          (return (if (= n 37) 1 0))))
+
+      ;; Closes the resolved library and forgets its function table. Every path that ends with
+      ;; no subscriber runs this, so the next subscribe resolves the environment again instead of
+      ;; auditing through a library an earlier subscribe happened to find.
+      (def- release_lib () -> void
+        (if (!= (call-leaf word 1) 0) (call-leaf c_dlclose (call-leaf word 1)))
+        (let ((i i64 1))
+          (while (< i 6) (progn (call-leaf set_word i 0) (set! i (+ i 1)))))
+        (call-leaf set_word 11 0))
+
+      ;; Tries one opened library: 1 when its four functions and all 37 names are there, else the
+      ;; negative reason. A library that doesn't yield a complete gate gets closed here, so a
+      ;; refused resolution neither leaks a loader reference nor pins that library for later tries.
+      (def- try_lib ((lib i64)) -> i64
+        (let ((sub i64 (call-leaf c_dlsym lib (call-leaf cg_name 3)))
+              (enable i64 (call-leaf c_dlsym lib (call-leaf cg_name 4)))
+              (unsub i64 (call-leaf c_dlsym lib (call-leaf cg_name 5)))
+              (named i64 (call-leaf c_dlsym lib (call-leaf cg_name 6))))
+          (if (or (= sub 0) (= enable 0) (= unsub 0) (= named 0))
+            (progn (call-leaf c_dlclose lib) (return -2)))
+          (call-leaf set_word 1 lib)
+          (call-leaf set_word 2 sub)
+          (call-leaf set_word 3 enable)
+          (call-leaf set_word 4 unsub)
+          (call-leaf set_word 5 named)
+          (if (= (call-leaf fill_table) 0)
+            (progn (call-leaf release_lib) (return -3)))
+          (return 1)))
+
+      ;; Resolves a library, its functions, and its callback table for this subscribe. The default search walks
+      ;; all three libcupti spellings and closes each candidate that can't serve, because an old
+      ;; libcupti.so beside a working versioned one shouldn't decide the outcome. A failure caches
+      ;; nothing, which lets a caller fix the environment and try again. Flags 1 match the DW gate,
+      ;; and every symbol is still resolved by name right after, so laziness hides nothing.
+      (def- ensure () -> i64
+        (let ((named i64 (call-leaf named_lib)))
+          (if (!= named 0)
+            (let ((lib i64 (call-leaf c_dlopen named 1)))
+              (if (= lib 0) (return (call-leaf fail -1)))
+              (let ((rc i64 (call-leaf try_lib lib)))
+                (return (if (= rc 1) 1 (call-leaf fail rc))))))
+          (let ((i i64 0) (last i64 -1))
+            (while (< i 3)
+              (let ((lib i64 (call-leaf c_dlopen (call-leaf cg_name i) 1)))
+                (if (!= lib 0)
+                  (let ((rc i64 (call-leaf try_lib lib)))
+                    (if (= rc 1) (return 1))
+                    (set! last rc))))
+              (set! i (+ i 1)))
+            (return (call-leaf fail last)))))
+
+      ;; Policy from the environment: 0 strict, 1 report, and -1 for a spelling nobody defined.
+      ;; An unset or empty variable means strict, which is also what the original caller enforced.
+      (def- read_policy () -> i64
+        (let ((p i64 (call-leaf c_getenv (call-leaf cg_name 11))))
+          (if (or (= p 0) (= (call-leaf byte_at p) 0) (= (call-leaf c_strcmp p (call-leaf cg_name 12)) 0))
+            (return 0))
+          (return (if (= (call-leaf c_strcmp p (call-leaf cg_name 13)) 0) 1 -1))))
+
+      ;; Unsubscribes and answers CUPTI's status. Only success clears the handle, because a
+      ;; failed unsubscribe may leave the callback installed: forgetting it would make a retry
+      ;; unreachable, report a clean teardown that didn't happen, and invite a call into code the
+      ;; caller believes it already released.
+      (def- drop_subscriber () -> i64
+        (call-leaf ad_cgl_disarm cg_state)
+        (let ((rc i64 (call-leaf call3 (call-leaf word 4) (call-leaf word 0) 0 0)))
+          (if (= rc 0)
+            (progn (call-leaf set_word 0 0) (call-leaf set_word 13 0) (call-leaf release_lib)))
+          (return rc)))
+
+      ;; Subscribes the runtime domain and then the driver domain; 0 on success and -1 otherwise.
+      ;; The enable calls short-circuit in the original order, a partial failure unsubscribes, and
+      ;; the raw CUPTI status stays available through ad_cg_last_error either way.
+      (def cg_s_subscribe () -> i32
+        (if (!= (call-leaf word 0) 0) (progn (call-leaf fail -4) (return -1)))
+        (let ((policy i64 (call-leaf read_policy)))
+          (if (< policy 0) (progn (call-leaf fail -5) (return -1)))
+          (call-leaf set_word 12 policy))
+        (if (= (call-leaf ensure) 0) (return -1))
+        (call-leaf set_word 0 0)
+        (let ((rc i64 (call-leaf call3 (call-leaf word 2) (call-leaf cg_real_at) (call-leaf cg_cb_at) 0)))
+          (if (!= rc 0) (progn (call-leaf set_word 0 0) (call-leaf release_lib) (call-leaf fail rc) (return -1))))
+        (if (= (call-leaf word 0) 0) (progn (call-leaf release_lib) (call-leaf fail -6) (return -1)))
+        (let ((rc i64 (call-leaf call3 (call-leaf word 3) 1 (call-leaf word 0) 2)))
+          (if (= rc 0) (set! rc (call-leaf call3 (call-leaf word 3) 1 (call-leaf word 0) 1)))
+          (if (!= rc 0)
+            (let ((cleanup i64 (call-leaf drop_subscriber)))
+              (call-leaf fail (if (!= cleanup 0) cleanup rc))
+              (return -1))))
+        (call-leaf set_word 13 1)
+        (call-leaf set_word 9 0)
+        (return 0))
+
+      ;; Unsubscribes when there's a subscriber. A failure keeps the handle and the status, so
+      ;; calling again retries with CUPTI rather than doing nothing. After a success there's no
+      ;; handle left, and another call is the harmless no-op cleanup paths rely on.
+      (def cg_s_unsubscribe () -> void
+        (if (= (call-leaf word 0) 0) (return))
+        (call-leaf set_word 9 (call-leaf drop_subscriber)))
+
+      ;; Zeroes the ten counters and arms the window, but only when both domains enabled. A
+      ;; handle retained after a failed subscribe can still receive runtime records, and arming
+      ;; it would manufacture exactly the clean window the verdict has to refuse.
+      (def cg_s_arm () -> void
+        (if (!= (call-leaf word 13) 0) (call-leaf ad_cgl_arm cg_state)))
+      ;; Disarms the window and keeps the counters for inspection.
+      (def cg_s_disarm () -> void (call-leaf ad_cgl_disarm cg_state))
+      ;; Hits of one family, or 0 outside the ten CUDA families.
+      (def cg_s_hits ((fam i32)) -> u64 (return (call-leaf ad_cgl_hits cg_state fam)))
+      ;; Raw CUPTI status of the last failure, a negative local code, or 0.
+      (def cg_s_last_error () -> i64 (return (call-leaf word 9)))
+
+      ;; Verdict under the subscribed policy. Strict gives 0 for a clean window and -1 for any hit,
+      ;; while report gives the hit total. Unless both domains enabled, both give -2: no complete
+      ;; window ran, whatever handle a failed unsubscribe may have left behind.
+      (def cg_s_verdict () -> i64
+        (if (= (call-leaf word 13) 0) (return -2))
+        (let ((i i64 0) (total i64 0))
+          (while (< i 10)
+            (set! total (+ total (call-leaf ad_cgl_hits cg_state i)))
+            (set! i (+ i 1)))
+          (if (!= (call-leaf word 12) 0) (return total))
+          (return (if (= total 0) 0 -1))))
+
+      ;; Resolves the LD_PRELOAD interposer from the whole process; 0 only when all three of its
+      ;; entry points exist. A partial set stays recorded, as it did before, but init still fails.
+      (def cg_s_host_init () -> i32
+        (call-leaf set_word 6 (call-leaf c_dlsym 0 (call-leaf cg_name 7)))
+        (call-leaf set_word 7 (call-leaf c_dlsym 0 (call-leaf cg_name 8)))
+        (call-leaf set_word 8 (call-leaf c_dlsym 0 (call-leaf cg_name 9)))
+        (return (if (and (!= (call-leaf word 6) 0) (!= (call-leaf word 7) 0) (!= (call-leaf word 8) 0)) 0 -1)))
+      ;; Arms the host interposer when init found one.
+      (def cg_s_host_arm () -> void
+        (if (!= (call-leaf word 6) 0) (call-leaf cg_call (call-leaf word 6) 0 0 0 0 0 0)))
+      ;; Disarms the host interposer when init found one.
+      (def cg_s_host_disarm () -> void
+        (if (!= (call-leaf word 7) 0) (call-leaf cg_call (call-leaf word 7) 0 0 0 0 0 0)))
+      ;; Host hits of one family, or 0 when init found no interposer.
+      (def cg_s_host_hits ((fam i32)) -> u64
+        (if (= (call-leaf word 8) 0) (return 0))
+        (return (call-leaf cg_call (call-leaf word 8) fam 0 0 0 0 0)))))
+
+  ;; Callback names in table order, which fixes their string indices at 14 onward.
+  (def- callback-names ((xs (list CuptiCallback))) -> (list str)
+    (if (null xs) nil (cons (cupticallback-name (car xs)) (callback-names (cdr xs)))))
+
+  ;; Strings that the leaves look up: 0 to 2 libraries, 3 to 6 CUPTI symbols, 7 to 9 host symbols,
+  ;; 10 and 11 environment names, 12 and 13 policies, and 14 onward the callbacks.
+  (def- strings () -> (list str)
+    (append (list "libcupti.so" "libcupti.so.13" "libcupti.so.12"
+                  "cuptiSubscribe" "cuptiEnableDomain" "cuptiUnsubscribe" "cuptiGetCallbackName"
+                  "ad_host_alloc_guard_reset_and_arm" "ad_host_alloc_guard_disarm" "ad_host_alloc_guard_hits"
+                  "AD_CUPTI_GATE_LIBRARY" "AD_CUPTI_GATE_POLICY" "strict" "report")
+            (callback-names (cupti-callbacks))))
+
+  ;; Text of quoted Typed Alien-S forms, one form per line.
+  (def- forms-text ((xs any)) -> str
+    (if (pairp xs) (cat (format-sexp (car xs)) "\n" (forms-text (cdr xs))) ""))
+
+  ;; Public jump thunks for the eleven exports, in cupti-exports order.
+  (def- export-thunks () -> (list th/Thunk)
+    (list (th/jump "ad_cg_subscribe" "cg_s_subscribe" t) (th/jump "ad_cg_unsubscribe" "cg_s_unsubscribe" t)
+          (th/jump "ad_cg_arm" "cg_s_arm" t) (th/jump "ad_cg_disarm" "cg_s_disarm" t)
+          (th/jump "ad_cg_hits" "cg_s_hits" t) (th/jump "ad_cg_host_init" "cg_s_host_init" t)
+          (th/jump "ad_cg_host_arm" "cg_s_host_arm" t) (th/jump "ad_cg_host_disarm" "cg_s_host_disarm" t)
+          (th/jump "ad_cg_host_hits" "cg_s_host_hits" t) (th/jump "ad_cg_last_error" "cg_s_last_error" t)
+          (th/jump "ad_cg_verdict" "cg_s_verdict" t)))
+
+  ;; Compiles the gate leaves and thunks for target into dir, with --verify-ir on the leaves, and
+  ;; answers the objects. The classification kernel comes from its shipped file rather than a
+  ;; copy. Keeping this step separate lets the test prove AArch64 IR verification on a host whose
+  ;; cross linker hasn't got a sysroot, instead of quietly skipping the other target.
+  (def cupti-gate-objects! ((alien str) (target str) (dir str)) -> (list str) (!fs !fs-ro !exec)
+    (let ((src (sh/path-join dir "ad_cupti_gate.als")))
+      (sh/mkdir-p dir)
+      (write-file src (forms-text (cupti-leaf-src)))
+      (th/objects! alien target dir
+        (list (th/leaves (list "ext/ml/rt_aln/engines/engine_diffusion_cupti.als" src)
+                (list "--verify-ir" "--allow-static-mut" "--allow-extern-leaf"
+                      "dlopen:2,dlsym:2,dlclose:1,getenv:1,strcmp:2,cg_call:7,cg_name:1,cg_cb_at:0,cg_real_at:0")))
+        (append (export-thunks)
+                (list (th/call "cg_call") (th/names "cg_name" (strings))
+                      (th/addr "cg_cb_at" "cg_on_call" nil) (th/addr "cg_real_at" "cg_real" nil))))))
+
+  ;; Builds the gate shared object at out, using dir for intermediates. The linker refuses
+  ;; undefined symbols, so a missing thunk stops the build instead of surfacing as a load
+  ;; failure on a GPU host.
+  (def build-cupti-gate! ((alien str) (cc str) (dir str) (out str)) -> bool (!fs !fs-ro !exec)
+    (progn (th/link! (s/split-ws cc)
+             (append (cupti-gate-objects! alien (th/target) dir) (append (th/shared) (list "-o" out)))) t))
+
+  ;; Command-line body for a build script: one output path, with ALIEN and CC naming the tools.
+  (def run-cli ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+    (if (fx= (len args) 1) nil (error "usage: ad_cupti_gate_pure OUT.so"))
+    (sh/with-temp-dir "ad_cupti_gate"
+      (lambda ((dir str)) -> i64
+        (build-cupti-gate! (sh/getenv-or "ALIEN" "build/alien") (or (th/cc) "cc") dir (car args)) 0))))
