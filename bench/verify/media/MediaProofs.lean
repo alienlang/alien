@@ -31,7 +31,6 @@ import AlienSimp
            DIB/encoding support, O(1) bitfield mask ctz/contiguity/scaling, and RLE4/RLE8 run/delta bounds
 -/
 
-set_option maxRecDepth 4096
 set_option linter.unusedSimpArgs false
 set_option linter.unusedSectionVars false
 
@@ -5871,7 +5870,33 @@ private theorem p23_witness_ok :
     bmp_geom_bmp_scale_channel_typed 31 31 0 = 255 /\
     bmp_geom_bmp_rle_run_ok_p_typed 2 1 4 10 10 = true /\
     bmp_geom_bmp_rle_delta_ok_p_typed 2 1 3 4 10 10 = true := by
-  decide
+  have hc1 : bmp_geom_bmp_ctz32_typed 63488 = 11 := by decide
+  have hc2 : bmp_geom_bmp_ctz32_typed 2016 = 5 := by decide
+  have hc3 : bmp_geom_bmp_ctz32_typed 31 = 0 := by decide
+  have hc4 : bmp_geom_bmp_ctz32_typed 1072693248 = 20 := by decide
+  have hc5 : bmp_geom_bmp_ctz32_typed 1047552 = 10 := by decide
+  have hc6 : bmp_geom_bmp_ctz32_typed 1023 = 0 := by decide
+  have hc7 : bmp_geom_bmp_ctz32_typed 3221225472 = 30 := by decide
+  have hm1 : bmp_geom_bmp_mask_max_typed 63488 16 = 31 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc1]; decide
+  have hm2 : bmp_geom_bmp_mask_max_typed 2016 16 = 63 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc2]; decide
+  have hm3 : bmp_geom_bmp_mask_max_typed 31 16 = 31 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc3]; decide
+  have hm4 : bmp_geom_bmp_mask_max_typed 1072693248 32 = 1023 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc4]; decide
+  have hm5 : bmp_geom_bmp_mask_max_typed 1047552 32 = 1023 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc5]; decide
+  have hm6 : bmp_geom_bmp_mask_max_typed 1023 32 = 1023 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc6]; decide
+  have hm7 : bmp_geom_bmp_mask_max_typed 3221225472 32 = 3 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc7]; decide
+  have hok1 : bmp_geom_bmp_masks_ok_p_typed 63488 2016 31 0 16 = true := by
+    unfold bmp_geom_bmp_masks_ok_p_typed; rw [hm1, hm2, hm3]; decide
+  have hok2 : bmp_geom_bmp_masks_ok_p_typed 1072693248 1047552 1023 3221225472 32 = true := by
+    unfold bmp_geom_bmp_masks_ok_p_typed; rw [hm4, hm5, hm6, hm7]; decide
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+          by decide, hm1, hok1, hok2, by decide, by decide, by decide⟩
 
 private theorem p23_witness_rej :
     bmp_geom_bmp_dib_size_ok_p_typed 39 = false /\
@@ -5888,7 +5913,30 @@ private theorem p23_witness_rej :
     bmp_geom_bmp_masks_ok_p_typed 16711680 65280 255 255 32 = false /\
     bmp_geom_bmp_rle_run_ok_p_typed 8 1 4 10 10 = false /\
     bmp_geom_bmp_rle_delta_ok_p_typed 8 9 0 1 10 10 = false := by
-  decide
+  have hc0 : bmp_geom_bmp_ctz32_typed 5 = 0 := by decide
+  have hc1 : bmp_geom_bmp_ctz32_typed 63488 = 11 := by decide
+  have hc2 : bmp_geom_bmp_ctz32_typed 31 = 0 := by decide
+  have hc3 : bmp_geom_bmp_ctz32_typed 16711680 = 16 := by decide
+  have hc4 : bmp_geom_bmp_ctz32_typed 65280 = 8 := by decide
+  have hc5 : bmp_geom_bmp_ctz32_typed 255 = 0 := by decide
+  have hm0 : bmp_geom_bmp_mask_max_typed 5 16 = 0 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc0]; decide
+  have hm1 : bmp_geom_bmp_mask_max_typed 63488 16 = 31 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc1]; decide
+  have hm2 : bmp_geom_bmp_mask_max_typed 31 16 = 31 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc2]; decide
+  have hm3 : bmp_geom_bmp_mask_max_typed 16711680 32 = 255 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc3]; decide
+  have hm4 : bmp_geom_bmp_mask_max_typed 65280 32 = 255 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc4]; decide
+  have hm5 : bmp_geom_bmp_mask_max_typed 255 32 = 255 := by
+    unfold bmp_geom_bmp_mask_max_typed; rw [hc5]; decide
+  have hrej1 : bmp_geom_bmp_masks_ok_p_typed 63488 63488 31 0 16 = false := by
+    unfold bmp_geom_bmp_masks_ok_p_typed; rw [hm1, hm2]; decide
+  have hrej2 : bmp_geom_bmp_masks_ok_p_typed 16711680 65280 255 255 32 = false := by
+    unfold bmp_geom_bmp_masks_ok_p_typed; rw [hm3, hm4, hm5]; decide
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+          by decide, hm0, hrej1, hrej2, by decide, by decide⟩
 
 private theorem p24_witness_ok :
     webp_riff_geom_riff_chunk_next_typed 12 10 = 30 /\
