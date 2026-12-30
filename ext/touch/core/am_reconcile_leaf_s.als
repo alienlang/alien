@@ -192,54 +192,54 @@
 ;; Check that the new siblings from a to `end`, the children of node number `fam`, are unique, and link them to the old
 ;; siblings from number `link` up to `last`. Return 0, or the position of a duplicate.
 (def- family ((m (slice u8 mut)) (r (ptr u32)) (a i64) (end i64) (fam i64) (link i64) (last i64)) -> i64
-  (let ((p i64 0))
-    (while (< a end)
-      (set! p (call-leaf probe m r a fam 1))
-      (if (!= p 0) (return p))
-      (set! a (+ a 144)))
-    (while (< link last)
-      (set! p (call-leaf probe m r (+ (ptr-load-u32 r (offsetof Rec old)) (- (* link 144) 80)) fam 0))
-      (if (!= p 0) (call-leaf set m (+ p 140) link))
-      (set! link (+ link 1)))
-    (return 0)))
+  (let ((old i64 (ptr-load-u32 r (offsetof Rec old))))
+    (while (= 0 0)
+      (if (< a end)
+        (let ((p i64 (call-leaf probe m r a fam 1)))
+          (if (!= p 0) (return p))
+          (set! a (+ a 144)))
+        (progn
+          (if (>= link last) (return 0))
+          (let ((p i64 (call-leaf probe m r (+ old (- (* link 144) 80)) fam 0)))
+            (if (!= p 0) (call-leaf set m (+ p 140) link)))
+          (set! link (+ link 1))))))
+  (return 0))
 
 ;; Check that siblings and field and list ids are unique, link each new node to its old counterpart, fill `inverse` and
 ;; pay for the children visited and for counting the nodes and children of the new tree. Children match only below
 ;; matched parents.
 (def- match ((m (slice u8 mut)) (r (ptr u32 mut)) (n i64)) -> i64
   (let* ((old i64 (ptr-load-u32 r (offsetof Rec old))) (fresh i64 (ptr-load-u32 r (offsetof Rec fresh))) (i i64 1)
-         (p i64 (+ fresh 64)) (work i64 (* n 3)) (left i64 n))
-    (ptr-put-u32! r (offsetof Rec matched) 0)
-    (ptr-put-u32! r (offsetof Rec moved) 0)
-    (ptr-put-u32! r (offsetof Rec scrolling) 0)
+         (p i64 (+ fresh 64)) (work i64 (* n 3)) (left i64 n) (matched i64 0) (moved i64 0) (scrolling i64 0))
     (while (<= i n)
       (slice-sub f m p 144)
       ;; Without an old tree a link can only be stale. More children than nodes would overfill the table, and those past
       ;; the last node may lie past the slab. Only a damaged root has a link before its parent comes.
       (let* ((c i64 (field-get Node count f 0)) (link i64 (if (= old 0) 0 (field-get Node link f 0)))
-             (o i64 (+ old (- (* link 144) 80))) (kind i64 (at f 32)))
+             (o i64 (+ old (- (* link 144) 80))) (kind i64 (at f 32)) (parent i64 (field-get Node parent f 0))
+             (first i64 (field-get Node first f 0)))
         (if (= (bit-and kind 254) 8)
-            (ptr-put-u32! r (offsetof Rec scrolling) (bit-and (+ (ptr-load-u32 r (offsetof Rec scrolling)) 1) 0xffffffff)))
+            (set! scrolling (+ scrolling 1)))
         (if (!= (load-u64 f 36) 0)
           (if (!= (call-leaf probe m r p 0 2) 0) (return -13)))
         (if (!= link 0)
           (progn
-            (if (= (field-get Node parent f 0) 0)
+            (if (= parent 0)
               (if (= (call-leaf pair m p (+ p 144) o link 0) link) (set! link 0))
-              (if (>= (field-get Node parent f 0) i) (return -1)))
+              (if (>= parent i) (return -1)))
             (if (= kind 12)
               (if (= (call-leaf same-text m r (call-leaf prop m old o 108) (call-leaf prop m fresh p 108)) 0)
                   (set! link 0)))
             (if (!= link 0)
               (progn (call-leaf set m (+ (ptr-load-u32 r (offsetof Rec inverse)) (* link 4)) i)
-                     (ptr-put-u32! r (offsetof Rec matched) (bit-and (+ (ptr-load-u32 r (offsetof Rec matched)) 1) 0xffffffff))))))
+                     (set! matched (+ matched 1))))))
         (field-put! Node link f 0 link)
         (if (!= c 0)
-          (let* ((a i64 (+ fresh (+ (* (field-get Node first f 0) 144) 64))) (k i64 0) (oc i64 0)
+          (let* ((a i64 (+ fresh (+ (* first 144) 64))) (k i64 0) (oc i64 0)
                  (next i64 0))
             (set! work (+ work c))
             (set! left (- left c))
-            (if (or (< left 0) (> (+ (field-get Node first f 0) c) n)) (return -1))
+            (if (or (< left 0) (> (+ first c) n)) (return -1))
             (if (!= link 0)
               (progn
                 (set! k (+ (call-leaf get m (+ o 16)) 1))
@@ -250,10 +250,13 @@
                       (- (call-leaf pair m a (+ a (* (if (< oc c) oc c) 144)) (+ old (- (* k 144) 80)) k i) k))))
             (if (< next c)
               (progn
-                (ptr-put-u32! r (offsetof Rec moved) 1)
+                (set! moved 1)
                 (if (!= (call-leaf family m r a (+ a (* c 144)) i (+ k next) (+ k oc)) 0) (return -13)))))))
       (set! i (+ i 1))
       (set! p (+ p 144)))
+    (ptr-put-u32! r (offsetof Rec matched) (bit-and matched 0xffffffff))
+    (ptr-put-u32! r (offsetof Rec moved) (bit-and moved 0xffffffff))
+    (ptr-put-u32! r (offsetof Rec scrolling) (bit-and scrolling 0xffffffff))
     (return (call-leaf charge r work))))
 
 ;; Store the node indices of a tree in pre-order, or in post-order, and return their position or an error. Roots are in
@@ -413,12 +416,12 @@
          (end i64 (+ a (shl (bit-and (field-get Node counts n 0) 65535) 4)))
          (last i64 (+ end (shl (shr (field-get Node counts n 0) 16) 3))))
     (while (< a last)
-      (let ((w i64 (load-u64 m a)))
+      (let ((w i64 (load-u64 m a)) (x i64 (load-u64 m b)))
         (if (and (< a end) (!= (bit-and w 65536) 0))
           (progn
-            (if (!= (bit-and (bit-xor w (load-u64 m b)) 0xffffffff) 0) (return 0))
+            (if (!= (bit-and (bit-xor w x) 0xffffffff) 0) (return 0))
             (if (= (call-leaf same-text m r b a) 0) (return 0)))
-          (if (!= w (load-u64 m b)) (return 0)))
+          (if (!= w x) (return 0)))
         (set! w (if (< a end) 16 8))
         (set! a (+ a w))
         (set! b (+ b w))))
@@ -429,7 +432,7 @@
 ;; all nodes match in place, no op depends on the order. Return 1 if an id, revision or generation ran out.
 (def- number ((m (slice u8 mut)) (r (ptr u32 mut)) (full i64)) -> i64
   (let* ((old i64 (ptr-load-u32 r (offsetof Rec old))) (fresh i64 (ptr-load-u32 r (offsetof Rec fresh)))
-         (n i64 (call-leaf get m (+ fresh 4))) (order i64 0) (list i64 0) (k i64 0) (next i64 1) (spent i64 0))
+         (n i64 (call-leaf get m (+ fresh 4))) (order i64 0) (list i64 0) (from i64 0) (k i64 0) (next i64 1) (spent i64 0))
     (if (or (!= full 0) (!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= (ptr-load-u32 r (offsetof Rec matched)) n))
       (progn
         (set! order (call-leaf walk m r fresh 0))
@@ -438,6 +441,7 @@
     (if (= list 0) (return -7))
     (ptr-put-u32! r (offsetof Rec order) (bit-and order 0xffffffff))
     (ptr-put-u32! r (offsetof Rec list) (bit-and list 0xffffffff))
+    (set! from list)
     (if (= full 0)
       (let ((onext i64 (call-leaf get m (+ old 8))))
         (if (!= onext 0) (set! next onext))))
@@ -463,20 +467,19 @@
         (if (= kind 0) (progn (put-u32! m list (bit-and i 0xffffffff)) (set! list (+ list 4)))))
       (set! k (+ k 1)))
     (put-u32! m (+ fresh 8) (bit-and next 0xffffffff))
-    (ptr-put-u32! r (offsetof Rec listed) (bit-and (- list (ptr-load-u32 r (offsetof Rec list))) 0xffffffff))
+    (ptr-put-u32! r (offsetof Rec listed) (bit-and (- list from) 0xffffffff))
     (return (if (>= next 0xffffff00) 1 spent))))
 
 ;; Store eight bytes at p.
 (def- set8 ((m (slice u8 mut)) (p i64) (v i64)) -> void (put-u64! m p v) (return))
 
-;; Move the surviving children of the node at p that changed their relative order.
-(def- move ((m (slice u8 mut)) (r (ptr u32 mut)) (p i64)) -> i64
-  (let* ((o i64 (+ (ptr-load-u32 r (offsetof Rec old)) (- (* (call-leaf get m (+ p 140)) 144) 80)))
-         (first i64 (call-leaf get m (+ o 16))) (on i64 (* (call-leaf get m (+ o 20)) 4))
-         (cn i64 (call-leaf get m (+ p 20))) (pid i64 (call-leaf get m (+ p 8))) (mem i64 (ptr-load-u32 r (offsetof Rec mem)))
+;; Move the surviving children that changed order, from the old node and new children the caller has read.
+(def- move ((m (slice u8 mut)) (r (ptr u32 mut)) (o i64) (c i64) (cn i64) (pid i64)) -> i64
+  (let* ((first i64 (call-leaf get m (+ o 16))) (on i64 (* (call-leaf get m (+ o 20)) 4))
+         (mem i64 (ptr-load-u32 r (offsetof Rec mem)))
          (rank i64 (call-leaf alloc r (+ on (+ (* cn 24) 16))))
          (inverse i64 (+ (- (ptr-load-u32 r (offsetof Rec inverse)) (- rank 4)) (* first 4)))
-         (c i64 (+ (ptr-load-u32 r (offsetof Rec fresh)) (+ (* (call-leaf get m (+ p 16)) 144) 64))) (i i64 rank)
+         (i i64 rank)
          (row i64 (+ rank on)) (k i64 0))
     (if (= rank 0) (return -7))
     (ptr-put-u32! r (offsetof Rec mem) (bit-and mem 0xffffffff))
@@ -603,10 +606,8 @@
       (call-leaf set m w (call-leaf get m (+ p (* (bit-and words 31) 4))))
       (set! w (+ w 4))
       (set! words (shr words 5)))
-    (call-leaf set m w start)
-    (call-leaf set m (+ q 37) (sar start 32))
-    (call-leaf set m (+ q 41) y)
-    (call-leaf set m (+ q 45) (sar y 32))
+    (call-leaf set8 m w start)
+    (call-leaf set8 m (+ q 41) y)
     (call-leaf set8 m (+ q 49) (bit-or (bit-and gen 0xffffffff) (shl (call-leaf get m (+ p 96)) 32)))
     (return 0)))
 
@@ -695,14 +696,15 @@
 (def- emit ((m (slice u8 mut)) (r (ptr u32 mut)) (full i64)) -> i64
   (let* ((fresh i64 (ptr-load-u32 r (offsetof Rec fresh)))
          (old i64 (if (= full 0) (ptr-load-u32 r (offsetof Rec old)) 0)) (n i64 (call-leaf get m (+ fresh 4)))
-         (i i64 (ptr-load-u32 r (offsetof Rec order))))
+         (i i64 (ptr-load-u32 r (offsetof Rec order))) (main i64 (call-leaf get m (+ fresh 12)))
+         (screens i64 (call-leaf get m (+ fresh 16))))
     ;; The root and the stack of screens, each only if it changed. Screen entries do not count as ops.
-    (let* ((id i64 (call-leaf id-of m fresh (call-leaf get m (+ fresh 12)))) (was i64 0) (same i64 0))
+    (let* ((id i64 (call-leaf id-of m fresh main)) (was i64 0) (same i64 0))
       (if (!= old 0)
         (progn (set! was (call-leaf id-of m old (call-leaf get m (+ old 12))))
                (set! same (call-leaf same-stack m old fresh))))
       (if (!= id was) (call-leaf op m r 5 2 id))
-      (if (= same 0) (let* ((i i64 (+ fresh (call-leaf get m (+ fresh 20)))) (n i64 (call-leaf get m (+ fresh 16))) (end i64 (+ i (* n 16)))
+      (if (= same 0) (let* ((i i64 (+ fresh (call-leaf get m (+ fresh 20)))) (n i64 screens) (end i64 (+ i (* n 16)))
                (q i64 (call-leaf op m r 2 3 0)))
           (ptr-put-u32! r (offsetof Rec ops) (bit-and (- (ptr-load-u32 r (offsetof Rec ops)) n) 0xffffffff))
           (put! m (+ q 1) (bit-and n 255))
@@ -716,9 +718,9 @@
                   (call-leaf copy m (+ q 11) (+ fresh (call-leaf get m (+ i 12))) size)))
             (set! i (+ i 16))))))
     ;; Remove old nodes with no new counterpart from their parents, then destroy them, both in post-order.
-    (if (and (!= old 0) (!= (ptr-load-u32 r (offsetof Rec matched)) (call-leaf get m (+ old 4))))
+    (let ((on i64 (if (= old 0) 0 (call-leaf get m (+ old 4))))) (if (and (!= old 0) (!= (ptr-load-u32 r (offsetof Rec matched)) on))
       (let* ((rc i64 0) (mem i64 (ptr-load-u32 r (offsetof Rec mem))) (inv i64 (ptr-load-u32 r (offsetof Rec inverse)))
-             (order i64 (call-leaf walk m r old 1)) (end i64 (+ order (* (call-leaf get m (+ old 4)) 4))) (j i64 order)
+             (order i64 (call-leaf walk m r old 1)) (end i64 (+ order (* on 4))) (j i64 order)
              (tag i64 4))
         (if (< order 0) (set! rc order)
           (progn
@@ -733,10 +735,10 @@
                         (if (!= up 0) (call-leaf set m (+ (call-leaf op m r 9 4 (call-leaf id-of m old up)) 5) pid)))))))
               (set! j (+ j 4))
               (if (>= j end) (progn (set! j order) (set! tag (+ tag 1)))))))
-        (if (!= rc 0) (return rc))))
+        (if (!= rc 0) (return rc)))))
     ;; Every node but the roots is a child, and each costs one unit. The passes by id cost three for each node.
     (if (!= (call-leaf charge r
-                       (- (- (* n 4) (call-leaf get m (+ fresh 16))) (if (= (call-leaf get m (+ fresh 12)) 0) 0 1))) 0)
+                       (- (- (* n 4) screens) (if (= main 0) 0 1))) 0)
                        (return -5))
     ;; Moves and inserts for every node in pre-order, or inserts of all children on a full reset.
     (if (!= i 0)
@@ -744,15 +746,15 @@
         (while (< i end)
           (let* ((p i64 (+ base (* (load-u32 m i) 144))) (k i64 0) (last i64 0))
             (slice-sub n m p 144)
-            (let* ((a i64 (+ base (* (field-get Node first n 0) 144))) (z i64 (+ a (* (field-get Node count n 0) 144)))
-                   (q i64 a))
-              (if (and (!= old 0) (!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= (field-get Node link n 0) 0))
+            (let* ((a i64 (+ base (* (field-get Node first n 0) 144))) (cn i64 (field-get Node count n 0))
+                   (z i64 (+ a (* cn 144))) (q i64 a) (link i64 (field-get Node link n 0)))
+              (if (and (!= old 0) (!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= link 0))
                 (progn
                   (while (< q z)
                     (let ((link i64 (load-u32 m (+ q 140))))
                       (if (!= link 0) (progn (if (< link last) (break)) (set! last link))))
                     (set! q (+ q 144)))
-                  (if (< q z) (if (!= (call-leaf move m r p) 0) (return -7)))
+                  (if (< q z) (if (!= (call-leaf move m r (+ old (- (* link 144) 80)) a cn (field-get Node id n 0)) 0) (return -7)))
                   (set! q a)))
               (while (< q z)
                 (slice-sub c m q 144)
@@ -771,18 +773,17 @@
 ;; Write the header of a patch at p: "AMBP", version 1 and the flag of a full reset, its epoch, its sequence and how
 ;; many ops follow. The runtime uses this for a turn without a tree.
 (def am_rec_s_header ((m (slice u8 mut)) (p i64) (full i64) (epoch i64) (seq i64) (ops i64)) -> i64
-  (slice-sub out m p 20)
-  (put-u64! out 0 (bit-or 0x50424d41 (shl (if (= full 0) 1 65537) 32)))
-  (put-u64! out 8 (bit-or (bit-and epoch 0xffffffff) (shl seq 32)))
-  (put-u32! out 16 (bit-and ops 0xffffffff))
+  (call-leaf set8 m p (bit-or 0x50424d41 (shl (if (= full 0) 1 65537) 32)))
+  (call-leaf set8 m (+ p 8) (bit-or (bit-and epoch 0xffffffff) (shl seq 32)))
+  (call-leaf set m (+ p 16) ops)
   (return 0))
 
 ;; Number and settle the nodes and write a whole patch, apart from its header. Return 0, or 1 if an id, revision or
 ;; generation ran out, or an error. A patch that's too long is -8.
 (def- attempt ((m (slice u8 mut)) (r (ptr u32 mut)) (full i64)) -> i64
-  (ptr-put-u32! r (offsetof Rec at) (bit-and (+ (ptr-load-u32 r (offsetof Rec patch)) 20) 0xffffffff))
-  (ptr-put-u32! r (offsetof Rec end)
-                (bit-and (+ (ptr-load-u32 r (offsetof Rec patch)) (ptr-load-u32 r (offsetof Rec cap))) 0xffffffff))
+  (let ((patch i64 (ptr-load-u32 r (offsetof Rec patch))))
+    (ptr-put-u32! r (offsetof Rec at) (bit-and (+ patch 20) 0xffffffff))
+    (ptr-put-u32! r (offsetof Rec end) (bit-and (+ patch (ptr-load-u32 r (offsetof Rec cap))) 0xffffffff)))
   (ptr-put-u32! r (offsetof Rec ops) 0)
   (let ((mem i64 (ptr-load-u32 r (offsetof Rec mem))) (spent i64 (call-leaf number m r full)) (rc i64 0))
     (if (or (< spent 0) (and (= full 0) (!= spent 0))) (set! rc spent) (set! rc (call-leaf emit m r full)))
@@ -807,7 +808,7 @@
         (ptr-put-u32! r (offsetof Rec scrolling) 1))
       (progn
         ;; Allocate the reverse links and table, match the trees, then index staged ids and old lists.
-        (let* ((n i64 (call-leaf get m (+ (ptr-load-u32 r (offsetof Rec fresh)) 4)))
+        (let* ((fr i64 (ptr-load-u32 r (offsetof Rec fresh))) (n i64 (call-leaf get m (+ fr 4)))
                (on i64 (if (= old 0) 0 (call-leaf get m (+ old 4))))
                (inverse i64 (call-leaf alloc r (+ (* on 4) 4)))
                (slots i64 (shl 1
@@ -830,14 +831,12 @@
                          (+ (ptr-load-u32 r (offsetof Rec edits_end)) 4) 24)
               (if (!= (ptr-load-u32 r (offsetof Rec scrolling)) 0)
                   (call-leaf index m r (+ old 104) (+ old (+ (* on 144) 104)) 144))))
-          (set! rc 0))
+          (set! rc 0)
         ;; Fail unless a full reset of the new tree would fit, however short the patch. A bound settles that for most
         ;; trees: 40 bytes for a node's create, insert and frame, 57 more for one that scrolls, and at most 5/4 of what
         ;; the tree stores for the rest. For the others write a trial, unmetered. Under the UI profile a patch that's
         ;; too long is a shortage of memory.
-        (let* ((fr i64 (ptr-load-u32 r (offsetof Rec fresh)))
-               (n i64 (call-leaf get m (+ fr 4)))
-               (extra i64 (+ (call-leaf get m (+ fr 24)) 32))
+        (let* ((extra i64 (+ (call-leaf get m (+ fr 24)) 32))
                (work i64 (ptr-load-u32 r (offsetof Rec work))))
           (if (or (> (+ (+ (* n 40) (* (ptr-load-u32 r (offsetof Rec scrolling)) 57)) (+ extra (shr extra 2)))
                      (ptr-load-u32 r (offsetof Rec cap))) (> (+ (* n 4) (shr extra 3)) 65536))
@@ -847,7 +846,7 @@
               (ptr-put-u32! r (offsetof Rec work) work)
               (if (!= rc 0)
                   (return (if (and (= rc -8) (!= (ptr-load-u32 r (offsetof Rec ui)) 0)
-                                   (<= (ptr-load-u32 r (offsetof Rec ops)) 65536)) -7 rc))))))
+                                   (<= (ptr-load-u32 r (offsetof Rec ops)) 65536)) -7 rc)))))))
         (set! rc 1)
         (if (or (= old 0) (>= (ptr-load-u32 r (offsetof Rec seq)) 0xfffffeff)) (set! full 1))))
     (if (= full 0)

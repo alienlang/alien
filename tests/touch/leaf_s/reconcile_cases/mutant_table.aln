@@ -124,18 +124,18 @@
             "(if (< p 0) (return p))")
           (mu 1 "(if (!= p 0) (call-leaf set m (+ p 140) link))"
             "(if (!= p 0) (call-leaf set m (+ p 140) (- link 1)))")
-          (mu 1 "(while (< link last)"
-            "(while (< (+ link 1) last)")
+          (mu 1 "(if (>= link last) (return 0))"
+            "(if (>= (+ link 1) last) (return 0))")
           (mu 4 "(work i64 (* n 3))"
             "(work i64 (* n 2))")
-          (mu 1 "(if (= (bit-and kind 254) 8)\n            (ptr-put-u32! r (offsetof Rec scrolling)"
-            "(if (= kind 8)\n            (ptr-put-u32! r (offsetof Rec scrolling)")
-          (mu 1 "(if (= (bit-and kind 254) 8)\n            (ptr-put-u32! r (offsetof Rec scrolling)"
-            "(if (= kind 9)\n            (ptr-put-u32! r (offsetof Rec scrolling)")
+          (mu 1 "(if (= (bit-and kind 254) 8)\n            (set! scrolling"
+            "(if (= kind 8)\n            (set! scrolling")
+          (mu 1 "(if (= (bit-and kind 254) 8)\n            (set! scrolling"
+            "(if (= kind 9)\n            (set! scrolling")
           (mu 1 "(call-leaf probe m r p 0 2)"
             "(call-leaf probe m r p 0 1)")
-          (mu 1 "(if (= (field-get Node parent f 0) 0)\n              (if (= (call-leaf pair"
-            "(if (= (field-get Node parent f 0) 1)\n              (if (= (call-leaf pair")
+          (mu 1 "(if (= parent 0)\n              (if (= (call-leaf pair"
+            "(if (= parent 1)\n              (if (= (call-leaf pair")
           (mu 1 "(if (= kind 12)"
             "(if (= kind 13)")
           (mu 4 "(set! work (+ work c))"
@@ -148,8 +148,8 @@
             "c")
           (mu 1 "(if (< next c)"
             "(if (< (+ next 1) c)")
-          (mu 1 "(ptr-put-u32! r (offsetof Rec moved) 1)"
-            "(ptr-put-u32! r (offsetof Rec moved) 0)")
+          (mu 1 "(set! moved 1)"
+            "(set! moved 0)")
           (mu 1 "(if (= post 0) (progn (call-leaf set m at i) (set! at (+ at 4))))"
             "(if (>= post 0) (progn (call-leaf set m at i) (set! at (+ at 4))))")
           (mu 3 "(progn (if (= lo 0) (call-leaf set m slot hi)) (return 0))"
@@ -178,10 +178,10 @@
             "")
           (mu 17 "(set! left (- left c))"
             "(set! left n)")
-          (mu 17 "(> (+ (field-get Node first f 0) c) n)"
-            "(> (+ (field-get Node first f 0) c) (+ n 1))")
-          (mu 17 "(if (>= (field-get Node parent f 0) i) (return -1))"
-            "(if (> (field-get Node parent f 0) i) (return -1))")
+          (mu 17 "(> (+ first c) n)"
+            "(> (+ first c) (+ n 1))")
+          (mu 17 "(if (>= parent i) (return -1))"
+            "(if (> parent i) (return -1))")
           (mu 2 "  (while (> end a)\n    (set! end (- end step))\n    (let ((key i64 (call-leaf get m end)))\n      (if (!= key 0) (call-leaf seek m r key 0 end))))"
             "  (while (> end a)\n    (let ((key i64 (call-leaf get m a)))\n      (if (!= key 0) (call-leaf seek m r key 0 a)))\n    (set! a (+ a step)))")))
   (def- state-mutants () -> (list (tuple i64 str str))
@@ -243,11 +243,11 @@
             "(!= 0 0)")
           (mu 1 "(!= (field-get Node counts n 0) (field-get Node counts k 0))"
             "(!= 0 0)")
-          (mu 1 "(if (!= (bit-and (bit-xor w (load-u64 m b)) 0xffffffff) 0) (return 0))"
+          (mu 1 "(if (!= (bit-and (bit-xor w x) 0xffffffff) 0) (return 0))"
             "(if (!= 0 0) (return 0))")
           (mu 1 "(if (= (call-leaf same-text m r b a) 0) (return 0))"
             "(if (!= 0 0) (return 0))")
-          (mu 1 "(if (!= w (load-u64 m b)) (return 0))"
+          (mu 1 "(if (!= w x) (return 0))"
             "(if (!= 0 0) (return 0))")
           (mu 1 "(!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= (ptr-load-u32 r (offsetof Rec matched)) n)"
             "(!= (ptr-load-u32 r (offsetof Rec matched)) n)")
@@ -316,12 +316,12 @@
             "(call-leaf put m r id a 16)")
           (mu 2 "(words i64 0xffa55a4542)"
             "(words i64 0xffa55a4541)")
-          (mu 2 "(call-leaf set m w start)"
-            "(call-leaf set m w 0)")
-          (mu 9 "(sar start 32)"
-            "0")
-          (mu 9 "(sar y 32)"
-            "0")
+          (mu 2 "(call-leaf set8 m w start)"
+            "(call-leaf set8 m w 0)")
+          (mu 9 "(call-leaf set8 m w start)"
+            "(call-leaf set8 m w (bit-and start 0xffffffff))")
+          (mu 9 "(call-leaf set8 m (+ q 41) y)"
+            "(call-leaf set8 m (+ q 41) (bit-and y 0xffffffff))")
           (mu 2 "(bit-or (shr id 16) (shl key 16))"
             "(shl key 16)")
           (mu 1 "(if (and (< i n) (= (load-u32 m"
@@ -359,8 +359,8 @@
             "(call-leaf walk m r old 0)")
           (mu 1 "(if (!= up 0) (call-leaf set m (+ (call-leaf op m r 9 4"
             "(if (!= up 1) (call-leaf set m (+ (call-leaf op m r 9 4")
-          (mu 1 "(if (and (!= old 0) (!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= (field-get Node link n 0) 0))"
-            "(if (and (!= old 0) (= (ptr-load-u32 r (offsetof Rec moved)) 9) (!= (field-get Node link n 0) 0))")
+          (mu 1 "(if (and (!= old 0) (!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= link 0))"
+            "(if (and (!= old 0) (= (ptr-load-u32 r (offsetof Rec moved)) 9) (!= link 0))")
           (mu 1 "(if (or (= old 0) (= (field-get Node link c 0) 0))"
             "(if (= (field-get Node link c 0) 0)")
           (mu 2 "(shl k 32)"
@@ -369,9 +369,9 @@
             "(!= 0 0)")
           (mu 1 "(!= (load-u64 n 44) (load-u64 m (+ o 44)))"
             "(!= 0 0)")
-          (mu 4 "(- (- (* n 4) (call-leaf get m (+ fresh 16)))"
+          (mu 4 "(- (- (* n 4) screens)"
             "(- (* n 4)")
-          (mu 4 "(if (= (call-leaf get m (+ fresh 12)) 0) 0 1)"
+          (mu 4 "(if (= main 0) 0 1)"
             "1")
           (mu 2 "(call-leaf pass m r old full 0)\n    (call-leaf pass m r old full 1)"
             "(call-leaf pass m r old full 1)\n    (call-leaf pass m r old full 0)")
@@ -407,8 +407,8 @@
             "(= rc -7)")
           (mu 17 "(and (< rc 0) (!= rc -8))"
             "(or (= rc -5) (= rc -7))")
-          (mu 17 "(if (!= rc 0) (return rc))))\n    ;; Every node"
-            "(if (!= rc 0) (return -7))))\n    ;; Every node")
+          (mu 17 "(if (!= rc 0) (return rc)))))\n    ;; Every node"
+            "(if (!= rc 0) (return -7)))))\n    ;; Every node")
           (mu 16 "(if (< order 0) (return order))))"
             "(if (< order 0) (return -7))))")
           (mu 1 "(>= (ptr-load-u32 r (offsetof Rec next_epoch)) 0xffffff00)"

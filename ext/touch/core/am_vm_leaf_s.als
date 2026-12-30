@@ -15,22 +15,22 @@
 ;;; 4 struct, 5 vnode, 6 pair.
 
 ;; Read the tag with its three reserved zero bytes. Compare indices and immediates unsigned
-;; so negative payloads cannot alias valid ones. Bias i59 by 2^58 before the range test.
+;; so negative payloads cannot alias valid ones. An i59 is its own sign extension from 59 bits.
 (def am_vm_s_consts ((pool (slice u8)) (strings i64)) -> i64
   (if (or (slice-null? pool) (u> (len pool) 786432) (u> strings 65536)) (return -22))
   (let ((i i64 0))
     (while (<= i (- (len pool) 12))
       (let ((kind i64 (load-u32 pool i)) (v i64 (load-u64 pool (+ i 4))))
         (if (= kind 1)
-          (if (u>= (+ v 0x400000000000000) 0x800000000000000) (return -22))
+          (if (!= (sar (shl v 5) 5) v) (return -22))
           (progn
             (if (and (!= kind 2) (!= kind 3)) (return -22))
             (if (u>= v (if (= kind 2) strings 3)) (return -22)))))
       (set! i (+ i 12)))
     (return (if (= i (len pool)) 0 -22))))
 
-;; Check the 0,2,1,2,3 entry arities, then walk each nonempty span once, in order.
-;; Function records and code occupy one contiguous little-endian byte slice.
+;; Check the 0,2,1,2,3 entry arities, then walk each nonempty span once, in order. Function records and code occupy
+;; one contiguous slice. The opcode masks hold 2..5+25, 28+32+34, 27+35, 1+20+30+33 and the terminators 21+24..26.
 (def am_vm_s_verify ((hdr (slice u8)) (body (slice u8))) -> i64
   (if (or (slice-null? hdr) (slice-null? body) (!= (len hdr) 48)) (return -22))
   (let* ((nf i64 (load-u16 hdr 32))
@@ -64,7 +64,7 @@
                  (c i64 (shr w 24)))
             (set! pc (+ pc 1))
             (set! op (bit-and w 255))
-            (if (= op 0) (continue))
+            (if (> op 35) (return -22)) (if (= op 0) (continue))
             (if (= op 26)
               (progn
                 (if (< c 128) (return -22))
@@ -79,28 +79,31 @@
               (let ((target i64 (+ pc (sar (shl w 32) 48))))
                 (if (or (< target start) (>= target end)) (return -22))
                 (continue)))
-            (if (or (and (>= op 2) (<= op 5)) (= op 25))
+            (if (!= (bit-and (shr 0x200003c op) 1) 0)
               (progn
                 (if (and (= op 2) (>= (shr w 16) nc)) (return -22))
                 (continue)))
-            (if (or (= op 28) (= op 32) (= op 34))
+            (if (!= (bit-and (shr 0x510000000 op) 1) 0)
               (progn
                 (if (and (= op 34) (or (< c 2) (> c 7))) (return -22))
                 (if (> (+ b (+ c (if (= op 32) 1 0))) limit) (return -22))
                 (continue)))
             (if (>= b limit) (return -22))
             ;; String and primitive arities, two bits per ID, least significant first.
-            (if (or (= op 27) (= op 35))
+            (if (!= (bit-and (shr 0x808000000 op) 1) 0)
               (progn
                 (if (>= c (if (= op 27) 8 17)) (return -22))
                 (if (> (+ b (bit-and (shr (if (= op 27) 0xe7a5 0x1555aee56) (* c 2)) 3)) limit) (return -22))
                 (continue)))
-            (if (or (= op 1) (= op 20) (= op 30) (= op 33)) (continue))
+            (if (!= (bit-and (shr 0x240100002 op) 1) 0) (continue))
             ;; Remaining known opcodes use three registers; VEC_SET also reads r[c+1].
-            (if (or (> op 35) (>= (+ c (if (= op 31) 1 0)) limit)) (return -22))))
-        (if (and (!= op 21) (!= op 24) (!= op 25) (!= op 26)) (return -22)))
+            (if (>= (+ c (if (= op 31) 1 0)) limit) (return -22))))
+        (if (= (bit-and (shr 0x7200000 op) 1) 0) (return -22)))
       (set! i (+ i 12)))
     (return (if (= pc words) 0 -22))))
+
+;; Load a word. A call is smaller than a checked access, so the loader uses one.
+(def- get ((m (slice u8)) (p i64)) -> i64 (return (load-u32 m p)))
 
 ;; Bound every AMBC section and check the constants, string table, functions and code. am_vm_s_consts and
 ;; am_vm_s_verify also hold the count ceilings, which this needs only after the sections fit. Return the offset of the
@@ -108,25 +111,25 @@
 ;; bit per string byte, because entries may not overlap. The caller has checked the digest, so -23 (a capability that
 ;; the host denies) means an authentic module. The bytes that pad the strings end the last word before the functions.
 (def am_vm_s_load ((buf (slice u8)) (profile_caps i64) (host_caps i64) (seen (slice u8 mut))) -> i64
-  (if (or (slice-null? buf) (< (len buf) 80) (> (len buf) 4194304) (!= (load-u32 buf 0) 0x43424d41)
-          (!= (load-u32 buf 4) 1) (!= (load-u32 buf 8) (len buf))) (return -22))
-  (let* ((caps i64 (load-u32 buf 12)) (nc i64 (load-u32 buf 24)) (ns i64 (load-u32 buf 28)) (nf i64 (load-u16 buf 32))
-         (words i64 (load-u32 buf 44)))
+  (if (or (slice-null? buf) (< (len buf) 80) (> (len buf) 4194304) (!= (load-u64 buf 0) 0x143424d41)
+          (!= (load-u32 buf 8) (len buf))) (return -22))
+  (let* ((caps i64 (load-u32 buf 12)) (nc i64 (load-u64 buf 24)) (ns i64 (shr nc 32)) (nc i64 (bit-and nc 0xffffffff))
+         (nf i64 (load-u16 buf 32)) (words i64 (load-u32 buf 44)))
     (if (!= (bit-and caps (bit-not profile_caps)) 0) (return -22))
     (if (!= (bit-and caps (bit-not host_caps)) 0) (return -23))
     (let* ((entries i64 (+ (* nc 12) 52)) (pool i64 (+ entries (* ns 8))) (body i64 (+ (* nf 12) (* words 4)))
            (room i64 (- (- (len buf) 36) (+ pool body))))
       (if (< room 0) (return -22))
-      (let* ((bytes i64 (load-u32 buf (- entries 4))) (padded i64 (bit-and (+ bytes 3) -4)) (fns i64 (+ pool padded)) (i i64 0))
+      (let* ((bytes i64 (call-leaf get buf (- entries 4))) (padded i64 (bit-and (+ bytes 3) -4)) (fns i64 (+ pool padded)) (i i64 0))
         (if (or (> bytes 2097152) (> padded room) (> (shr (+ bytes 7) 3) (len seen))) (return -22))
-        (if (or (!= (shr (load-u32 buf (- fns 4)) (- 32 (* (- padded bytes) 8))) 0)
-                (!= (load-u32 buf (+ fns body)) (- room padded))) (return -22))
+        (if (or (!= (shr (call-leaf get buf (- fns 4)) (- 32 (* (- padded bytes) 8))) 0)
+                (!= (call-leaf get buf (+ fns body)) (- room padded))) (return -22))
         (while (< i (shr (+ bytes 7) 3))
           (put! seen i 0)
           (set! i (+ i 1)))
         (set! i entries)
         (while (< i pool)
-          (let* ((b i64 (load-u32 buf i)) (stop i64 (+ b (load-u32 buf (+ i 4)))))
+          (let* ((b i64 (call-leaf get buf i)) (stop i64 (+ b (call-leaf get buf (+ i 4)))))
             (if (> stop bytes) (return -22))
             (while (< b stop)
               (let* ((old i64 (at seen (shr b 3))) (next i64 (+ (bit-or b 7) 1))
@@ -161,10 +164,8 @@
         (b i64 (sar (shl y 2) 5)) (r i64 0))
     (if (or (!= (shl a 3) x) (!= (shl b 3) y)) (return -1))
     (cond
-      ((= op 6) (set! r (+ a b)))
-      ((= op 18) (return (if (< a b) 17 9)))
-      ((= op 7) (set! r (- a b)))
-      ((= op 19) (return (if (<= a b) 17 9)))
+      ((<= op 7) (set! r (if (= op 6) (+ a b) (- a b))))
+      ((>= op 18) (return (if (< a (+ b (- op 18))) 17 9)))
       ((u<= (- op 8) 2)
        (if (= op 8)
          (progn
@@ -224,7 +225,7 @@
   (if (or (slice-null? body) (slice-null? consts) (slice-null? regs) (slice-null? st) (slice-null? work)) (return -1))
   ;; One size check here removes one from every fixed offset below.
   (if (or (< (len body) 16) (< (len regs) 8) (< (len st) 48) (< (len work) 8)) (return -1))
-  (let* ((fuel i64 (load-u64 st 0)) (rc i64 (load-u64 st 8)) (pc i64 (bit-and rc 4294967295)) (base i64 (shr rc 32)))
+  (let* ((fuel i64 (load-u64 st 0)) (rc i64 (load-u64 st 8)) (pc i64 (shr (shl rc 32) 32)) (base i64 (shr rc 32)))
     (set! rc -5)
     (while (> fuel 0)
       (let* ((w i64 (load-u32 body (+ (* nf 12) (* pc 4))))
@@ -265,7 +266,7 @@
            (if (or (= op 21) (= (bit-or (load-u64 regs dst) 8) 9)) (set! pc (+ pc (sar (shl w 32) 48)))))
           ((or (= op 23) (= op 24))
            (let* ((args i64 (+ base (bit-and (shr w 11) 504))) (f i64 (* (shr w 20) 12)) (i i64 0)
-                  (top i64 (load-u64 st 24)) (locals i64 (bit-and top 4294967295)))
+                  (top i64 (load-u64 st 24)) (locals i64 (shr (shl top 32) 32)))
              (set! top (shr top 32))
              (if (= op 23)
                (progn
@@ -293,9 +294,9 @@
              (set! v (load-u64 regs dst))
              (if (< top 32) (progn (put-u64! regs 0 v) (set! rc 0) (break)))
              (let ((lo i64 (load-u64 st top)) (hi i64 (load-u64 st (+ top 8))))
-               (set! pc (bit-and lo 4294967295))
+               (set! pc (shr (shl lo 32) 32))
                (set! base (shr lo 32))
-               (put-u64! st 24 (bit-or (bit-and hi 4294967295) (shl top 32)))
+               (put-u64! st 24 (bit-or (shr (shl hi 32) 32) (shl top 32)))
                (put-u64! regs (shr hi 32) v))))
           ((!= op 0) (set! rc (if (= op 26) (sar (shl w 32) 48) w)) (break)))))
     (put-u64! st 0 fuel)
