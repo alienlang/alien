@@ -7,12 +7,16 @@
 ;;; checkpoint and replay guards that no importing pure suite noticed when they changed.
 
 (import result :as res)
+(import macros :only (let-result))
 (import db_mobile.log :as lg)
+(import db_mobile.segment :as sg)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
 (import db_mobile.engine :as en)
 (import db_mobile.row_seg_view :as rsv)
 (import db_mobile.verified_view :as vv)
-(import step_cases.engine_rows :only (Eng? steps all= err= mk-tbl mk-row2 put1 row-is-p))
-(import step_cases.engine_kit :only (create eng0 gen0 reopen stage held write ckpt ck-eng seg-of))
+(import step_cases.engine_rows :only (Eng? EngRes steps all= err= ok-str fill-b mk-tbl mk-row2 put1 puts row-is-p hl-live hl-ret tbl-in tbl1 c-tag))
+(import step_cases.engine_kit :only (create eng0 gen0 open-listed reopen stage held write ckpt ck-eng seg-of mig l32))
 (import step_cases.engine_commit_cases :only (g-create-poison-est g-commit-admit g-ckpt-rotate))
 (import step_cases.engine_migrate_cases :only (g-migrate-recover g-c2-regressions))
 (import step_cases.engine_guard_cases :only (g-c3-regressions))
@@ -201,6 +205,287 @@
           (_ (en/eng-validate-ckpt-row-view (ck-eng ck) "seg-1-0.adms" v2 t)))
     (err= (en/eng-validate-ckpt-row-view (ck-eng ck) "seg-1-0.adms" v1 t) 12)))
 
+;; A log entry for a direct recovery or promotion fixture.
+(def- mut-log ((seq i64) (salt str) (first i64) (end i64)) -> sg/LogEntry
+  (sg/make-logentry seq (cat "log-" (str seq) ".adml") salt first end))
+
+;; A generation-gen manifest for cr that lists logs, with nothing cut or durable.
+(def- mut-manifest ((cr en/CreateResult) (gen i64) (logs (list sg/LogEntry))) -> sg/Manifest
+  (let ((e (eng0 cr)))
+    (sg/make-manifest gen 2 2 2097152 (en/dbsnap-schema-fp (en/engine-pub-snap e)) 1 0 0
+                      (sg/logentry-seq (car (reverse logs))) nil (en/engine-listed-segs e) logs)))
+
+;; Open cr read-only under m when the highest checkpoint seen on disk is cid.
+(def- mut-open-ro ((cr en/CreateResult) (m sg/Manifest) (cid i64)) -> (Eng? en/Engine)
+  (en/eng-open-for-recovery-v2 m (gen0 cr) 0 0 cid (sg/manifest-active-log-seq m) 1 (vv/vv-cache-new 0)))
+
+;; Promotion can't discard a staged migration or a pending checkpoint, and it can't invent a
+;; manifest slot or generation. A replacement snapshot belongs to a checkpoint with its own
+;; schema, never to a rotation or another database. A negative cutover log is a bad argument,
+;; not a quiet request to keep the active log.
+(def- g-state-transition-bugs () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (ro (reopen (gen0 cr) (eng0 cr)))
+          (sm (mig ro 1 (c-tag) 3 (l32)))
+          (:let m2 (mut-manifest cr 2 (list (mut-log 1 "SALT0001" 1 1) (mut-log 2 "SALT0002" 2 0))))
+          (:check (err= (en/eng-promote-writable-open (held sm) m2 (put (put (map) 1 60) 2 36) 1 0 nil) 6))
+          (ck (ckpt ro 1))
+          (:let m1 (mut-manifest cr 2 (list (mut-log 2 "SALT0002" 1 0))))
+          (:check (err= (en/eng-promote-writable-open (ck-eng ck) m1 (put (map) 2 36) 1 0 nil) 6))
+          (:check (and (err= (en/eng-promote-writable-open ro m1 (put (map) 2 36) 2 0 nil) 6)
+                       (err= (en/eng-promote-writable-open ro m1 (put (map) 2 36) -1 0 nil) 6)
+                       (err= (en/eng-promote-writable-open ro (mut-manifest cr 0 (list (mut-log 2 "SALT0002" 1 0)))
+                               (put (map) 2 36) 1 0 nil) 6)
+                       (err= (en/eng-promote-writable-open ro m1 (put (map) 2 36) 1 0 nil) 0)))
+          (foreign-cr (create (list (mk-tbl 2 "other" 'local 256)) 2 2097152 7 "SALT0001"))
+          (:let foreign (en/engine-pub-snap (eng0 foreign-cr)))
+          (e1 (write (eng0 cr) (put1 1 "alpha")))
+          (rr (en/eng-rotate-start e1 2 "SALT0002" nil))
+          (:check (and (err= (en/eng-on-manifest-published-rebase (en/rotatestartresult-engine rr)
+                               (en/rotatestartresult-manifest-gen rr) foreign) 6)
+                       (err= (en/eng-on-manifest-published-rebase (en/rotatestartresult-engine rr)
+                               (en/rotatestartresult-manifest-gen rr) nil) 0)))
+          (ck2 (ckpt e1 1))
+          (ew (en/eng-ckpt-seg-written (ck-eng ck2)))
+          (:check (err= (en/eng-on-manifest-published-rebase ew (en/ckptstartresult-manifest-gen ck2) foreign) 6))
+          (:check (and (err= (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e1 1 8388608 2 -1 "" nil nil)) 1)
+                       (err= (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e1 1 8388608 2 0 "" nil nil)) 0))))
+    t))
+
+;; Replay one overwrite of each of rows 1 through 8 without compacting the loaded segment, so every
+;; row it holds is dead and pinned by the time a promotion is tried.
+(def- guard-replay ((e en/Engine) (i i64) (lsn i64) (b str)) -> EngRes
+  (if (fx> i 8) (res/Ok e)
+    (let-result ((e1 (en/eng-apply-replay-frame-opt e (lg/ADML-OP-WRITE) lsn (ok-str (cd/admw-encode (put1 i b))) t nil)))
+      (guard-replay e1 (fx+ i 1) (fx+ lsn 1) b))))
+
+;; Open the checkpoint segment seg of e1 with gc-headroom of headroom, then replay the overwrites.
+(def- guard-open ((cr en/CreateResult) (e1 en/Engine) (seg str) (headroom i64)) -> EngRes
+  (let-result ((r0 (open-listed (gen0 cr) headroom e1 (en/engine-listed-logs e1) (en/engine-listed-segs e1)
+                                (en/engine-log-sizes e1) 1 0 1 nil))
+               (r1 (en/eng-load-row-segment r0 seg)))
+    (guard-replay r1 1 2 (fill-b 66 12000))))
+
+;; An open-end manifest for cr whose fresh log starts at first and whose durable frontier is dur.
+(def- guard-manifest ((cr en/CreateResult) (first i64) (dur i64)) -> sg/Manifest
+  (let ((e (eng0 cr)))
+    (sg/make-manifest 2 2 2 500000 (en/dbsnap-schema-fp (en/engine-pub-snap e)) 1 1 dur 2 nil (en/engine-listed-segs e)
+                      (list (mut-log 1 "SALT0001" 1 (fx- first 1)) (mut-log 2 "SALT0002" first 0)))))
+
+;; Promote e under m, with the closed log and the fresh header-only log sized as the fixtures leave them.
+(def- guard-promote ((e en/Engine) (m sg/Manifest)) -> EngRes
+  (en/eng-promote-writable-open e m (put (put (map) 1 60) 2 36) 1 1 nil))
+
+;; Promotion judges the engine it was given. The heap here is one byte short of the room the loaded
+;; segment needs, and the quiet control proves promotion really does compact that segment away.
+;; Compaction also drops a staged migration, so a guard that ran afterwards would let this same
+;; engine through and lose the migration. A pending checkpoint, poison, a bad generation and a
+;; durable frontier past the replay are refused on the same tight engine, and so is a live handle
+;; with a published row that hasn't been flushed.
+(def- g-promote-before-room () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "items" 'local 20000)) 2 500000 7 "SALT0001"))
+          (e1 (write (eng0 cr) (puts 1 8 (fill-b 65 12000))))
+          (ck (ckpt e1 1))
+          (:let loose (guard-open cr e1 (seg-of ck) 0))
+          (:check (res/ok-p loose))
+          (:let r0 (match loose ((res/Ok e) e) (_ e1)))
+          ;; Leave the heap one byte short of the live charge plus the room a checkpoint and a
+          ;; delete need. That's the whole point of the fixture, so it's measured, not guessed.
+          (:let headroom (fx- 500000 (fx- (fx+ (hl-live r0) (en/snap-del-room (en/engine-pub-snap r0) 1)) 1)))
+          (q (guard-open cr e1 (seg-of ck) headroom))
+          (:check (and (not (null (en/tablesnap-seg-view (tbl1 q)))) (fx> (en/tablesnap-pinned-seg-bytes (tbl1 q)) 0)
+                       (fx= (en/engine-published-lsn q) 9) (fx= (en/engine-durable-frontier q) 9) (fx= (en/engine-next-lsn q) 10)))
+          (rw (guard-promote q (guard-manifest cr 10 9)))
+          (:check (and (null (en/tablesnap-seg-view (tbl1 rw))) (row-is-p rw 1 (mk-row2 8 (fill-b 66 12000)))))
+          (sm (mig q 1 (c-tag) 3 (l32)))
+          (:check (and (fx= (len (en/engine-staged (held sm))) 1)
+                       (err= (guard-promote (held sm) (guard-manifest cr 11 9)) 6)
+                       (fx= (len (en/engine-staged (held sm))) 1)
+                       (fx= (en/dbsnap-schema-version (en/engine-staged-head-snap (held sm))) 2)))
+          (ckq (ckpt q 2))
+          (:check (and (err= (guard-promote (ck-eng ckq) (guard-manifest cr 10 9)) 6)
+                       (err= (guard-promote (car (en/eng-on-io-fail q)) (guard-manifest cr 10 9)) 6)
+                       (err= (guard-promote q (guard-manifest cr 10 10)) 6)
+                       (err= (guard-promote q (mut-manifest cr 0 (list (mut-log 1 "SALT0001" 1 9) (mut-log 2 "SALT0002" 10 0)))) 6)))
+          (cr1 (create (list (mk-tbl 1 "notes" 'local 256)) 1 2097152 7 "SALT0001"))
+          (n1 (write (eng0 cr1) (put1 1 "alpha")))
+          (sr (stage n1 (put1 2 "beta")))
+          (n2 (en/eng-on-append-ok (held sr) 2)))
+    (and (fx= (len (en/engine-pub-unflushed n2)) 1)
+         (err= (guard-promote n2 (guard-manifest cr1 3 1)) 6))))
+
+;; The checked replacement snapshot of checkpoint ck, on a host mapping.
+(def- guard-snap ((ck en/CkptStartResult)) -> (Eng? en/DbSnap)
+  (en/eng-validate-ckpt-row-view (ck-eng ck) (en/ckptstartresult-seg-name ck) (ext-bytes-from-str (seg-of ck)) t))
+
+;; A checkpoint snapshot can't replace newer state. The queues are empty again once the later row
+;; has been flushed, but the published and durable frontiers have both moved past the cut, and
+;; installing the older snapshot would keep those frontiers while losing the row. Publishing
+;; without a replacement still works and keeps it.
+(def- g-rebase-frontiers () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 1 2097152 7 "SALT0001"))
+          (e1 (write (eng0 cr) (put1 1 "alpha")))
+          (ck (ckpt e1 1))
+          (:let gen (en/ckptstartresult-manifest-gen ck))
+          (snap (guard-snap ck))
+          (ew (en/eng-ckpt-seg-written (ck-eng ck)))
+          (:check (err= (en/eng-on-manifest-published-rebase ew gen snap) 0))
+          (sr (stage ew (put1 2 "beta")))
+          ;; The frontiers still sit on the cut here, and the staged queue alone refuses it.
+          (:check (and (fx= (en/engine-published-lsn (held sr)) 1) (fx= (en/engine-durable-frontier (held sr)) 1)
+                       (err= (en/eng-on-manifest-published-rebase (held sr) gen snap) 6)))
+          (e2 (en/eng-on-append-ok (held sr) 2))
+          (:check (and (fx= (len (en/engine-pub-unflushed e2)) 1)
+                       (err= (en/eng-on-manifest-published-rebase e2 gen snap) 6)))
+          (e3 (en/eng-on-flush-ok e2 2))
+          (:check (and (null (en/engine-staged e3)) (null (en/engine-pub-unflushed e3))
+                       (fx= (en/engine-published-lsn e3) 2) (fx= (en/engine-durable-frontier e3) 2)
+                       (err= (en/eng-on-manifest-published-rebase e3 gen snap) 6)))
+          (mp (en/eng-on-manifest-published-rebase e3 gen nil))
+          (:let e4 (en/manifestpubresult-engine mp)))
+    (and (row-is-p e4 1 (mk-row2 1 "alpha")) (row-is-p e4 1 (mk-row2 2 "beta"))
+         (fx= (en/engine-published-lsn e4) 2) (fx= (en/engine-durable-frontier e4) 2) (fx= (en/engine-cut-lsn e4) 1))))
+
+;; Only the exact checked segment of the pending checkpoint can rebase it. Another database with
+;; the same schema, cut, file and length differs only in its checksum, a rotation first makes the
+;; segment bytes identical while the generation differs, and an earlier checkpoint of this same
+;; database is just as foreign. Poison answers before a wrong generation, and a wrong generation
+;; answers before the snapshot or the queues.
+(def- g-rebase-identity () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (e1 (write (eng0 cr) (put1 1 "alpha")))
+          (ck (ckpt e1 1))
+          (:let gen (en/ckptstartresult-manifest-gen ck))
+          (snap (guard-snap ck))
+          (ew (en/eng-ckpt-seg-written (ck-eng ck)))
+          (crb (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (b1 (write (eng0 crb) (put1 1 "bravo")))
+          (ckb (ckpt b1 1))
+          (snapb (guard-snap ckb))
+          ;; Same schema, cut, checkpoint, file and length as ck. Only the row, and so the checksum, differs.
+          (:check (and (equal (en/ckptstartresult-seg-name ckb) (en/ckptstartresult-seg-name ck))
+                       (fx= (len (seg-of ckb)) (len (seg-of ck))) (fx= (en/ckptstartresult-manifest-gen ckb) gen)
+                       (equal (en/dbsnap-schema-bytes snapb) (en/dbsnap-schema-bytes snap))
+                       (err= (en/eng-on-manifest-published-rebase ew gen snapb) 6)
+                       (err= (en/eng-on-manifest-published-rebase ew gen (en/engine-pub-snap e1)) 6)))
+          (crg (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (rrg (en/eng-rotate-start (eng0 crg) 2 "SALT0002" nil))
+          (mpg (en/eng-on-manifest-published (en/rotatestartresult-engine rrg) (en/rotatestartresult-manifest-gen rrg)))
+          (g1 (write (en/manifestpubresult-engine mpg) (put1 1 "alpha")))
+          (ckg (ckpt g1 1))
+          (snapg (guard-snap ckg))
+          ;; The segment bytes are identical here. Only the manifest generation it belongs to differs.
+          (:check (and (equal (seg-of ckg) (seg-of ck)) (fx= (en/ckptstartresult-manifest-gen ckg) (fx+ gen 1))
+                       (err= (en/eng-on-manifest-published-rebase ew gen snapg) 6)
+                       (err= (en/eng-on-manifest-published-rebase ew gen snap) 0)))
+          (mp (en/eng-on-manifest-published-rebase ew gen snap))
+          (e2 (write (en/manifestpubresult-engine mp) (put1 2 "beta")))
+          (ck2 (ckpt e2 2))
+          (:let gen2 (en/ckptstartresult-manifest-gen ck2))
+          (snap2 (guard-snap ck2))
+          (ew2 (en/eng-ckpt-seg-written (ck-eng ck2)))
+          (sr (stage ew2 (put1 3 "gamma")))
+          (:check (and (err= (en/eng-on-manifest-published-rebase ew2 gen2 snap) 6)
+                       (err= (en/eng-on-manifest-published-rebase ew2 999 snap) 1)
+                       (err= (en/eng-on-manifest-published-rebase (ck-eng ck2) 999 snap) 1)
+                       (err= (en/eng-on-manifest-published-rebase (held sr) 999 snap2) 1)
+                       (err= (en/eng-on-manifest-published-rebase (car (en/eng-on-io-fail ew2)) 999 snap) 5)
+                       (err= (en/eng-on-manifest-published-rebase (car (en/eng-on-io-fail (held sr))) 999 snap2) 5)
+                       (err= (en/eng-on-manifest-published-rebase ew2 gen2 snap2) 0)))
+          (mf (en/eng-ckpt-abandon ew2))
+          (rr (en/eng-rotate-start (en/manifestfailresult-engine mf) 2 "SALT0002" nil)))
+    (and (err= (en/eng-on-manifest-published-rebase (en/rotatestartresult-engine rr)
+                 (en/rotatestartresult-manifest-gen rr) snap2) 6)
+         (err= (en/eng-on-manifest-published-rebase (en/rotatestartresult-engine rr)
+                 (en/rotatestartresult-manifest-gen rr) nil) 0))))
+
+;; Exact engine diagnostics, the base heap charge, and the room a synced row needs for deletion.
+;; Headroom equal to the whole budget passes argument checking and then fails admission.
+(def- g-diagnostics-accounting () -> bool
+  (and (all= (lambda ((row (pair en/EngErr str))) -> bool (equal (en/eng-err-msg (car row)) (cdr row))) t
+         (list (cons (en/EngBadArg) "adme: invalid engine argument")
+               (cons (en/EngSchemaErr) "adme: schema or row validation failed")
+               (cons (en/EngNotFound) "adme: table or row not found")
+               (cons (en/EngReadOnly) "adme: database handle is read-only")
+               (cons (en/EngPoisoned) "adme: database handle poisoned by storage error")
+               (cons (en/EngInvalidState) "adme: operation invalid in current engine phase")
+               (cons (en/EngRebuildFenceRequired) "adme: rebuild migration fence checkpoint required before writes")
+               (cons (en/EngAdmitPersistBacklog) "adme: persist-backlog")
+               (cons (en/EngAdmitMaintenanceRequired) "adme: maintenance-required")
+               (cons (en/EngAdmitStorageFull) "adme: storage-full")
+               (cons (en/EngAdmitCapacityExceeded) "adme: capacity-exceeded")
+               (cons (en/EngBadPayload) "adme: corrupt ADMW, ADMM, ADSC, or ADRS binary payload")
+               (cons (en/EngFrameTooLarge) "adme: encoded frame exceeds 3.5 MiB limit")
+               (cons (en/EngInvariantErr) "adme: engine invariant violation")
+               (cons (en/EngProfileRequired)
+                     "adme: this database has sync, search or vector state; open it with that profile to make the checkpoint or to write synced rows")))
+       (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+               (:let e0 (eng0 cr))
+               (:check (and (fx= (hl-live e0) (fx+ 128 (len (en/dbsnap-schema-bytes (en/engine-pub-snap e0)))))
+                            (eq (en/eng-with-vcache e0 (en/engine-vcache e0)) e0)
+                            (err= (en/eng-create (list (mk-tbl 1 "notes" 'local 256)) 1 2 2 2097152 2097152 7 "SALT0001") 11)))
+               (cell-cr (create (list (mk-tbl 1 "notes" 'cell 256)) 2 2097152 7 "SALT0001"))
+               (e1 (write (eng0 cell-cr) (put1 1 "alpha")))
+               (:let snap (en/engine-pub-snap e1))
+               (:let chunk (en/tablesnap-chunk-heap-bytes (tbl-in snap 1))))
+         (fx= (en/snap-del-room snap 1)
+              (fx+ (en/snap-ckpt-est snap) (fx+ (if (fx< chunk 576) chunk 576) (fx+ 2240 (fx* 2 118))))))))
+
+;; Recovery keeps checkpoint IDs it has seen, a fence on an empty database still needs a
+;; checkpoint, and publishing a rotation doesn't clear that fence. Poison and the open phase
+;; each refuse the transition that would otherwise forget them.
+(def- g-open-promote-bounds () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (:let m (mut-manifest cr 2 (list (mut-log 2 "SALT0002" 1 0))))
+          (:check (and (err= (mut-open-ro cr m -1) 1) (err= (mut-open-ro cr m 5) 0)))
+          (ro (mut-open-ro cr m 5))
+          (:check (and (err= (en/eng-finish-open-phase (car (en/eng-on-io-fail ro))) 5)
+                       (err= (en/eng-finish-open-phase ro) 0)))
+          (rw (en/eng-promote-writable-open ro m (put (map) 2 36) 1 0 nil))
+          (:check (and (fx= (en/engine-last-ckpt-id rw) 5) (err= (ckpt rw 5) 1)))
+          (rf (en/eng-promote-writable-open ro m (put (map) 2 36) 1 0 t))
+          (:check (and (fx= (en/engine-rebuild-fence-lsn rf) 1) (en/engine-rebuild-fence-pending rf)))
+          (rr (en/eng-rotate-start rf 3 "SALT0003" nil))
+          (mp (en/eng-on-manifest-published (en/rotatestartresult-engine rr) (en/rotatestartresult-manifest-gen rr)))
+          (:check (fx= (en/engine-rebuild-fence-lsn (en/manifestpubresult-engine mp)) 1))
+          (rec (reopen (gen0 cr) (eng0 cr)))
+          (:check (err= (en/eng-set-seg-format rec 2 8388608) 6))
+          (live (en/eng-finish-open-phase rec)))
+    (err= (en/eng-set-seg-format live 2 8388608) 0)))
+
+;; A forced flush means nothing in none mode, poison answers before a bad flush LSN and before
+;; either ledger report, and a checkpoint behind the published frontier charges its pinned
+;; durable tables exactly.
+(def- g-commit-poison-bounds () -> bool
+  (steps ((cr0 (create (list (mk-tbl 1 "notes" 'local 256)) 0 2097152 7 "SALT0001"))
+          (mark0 (en/eng-stage-custom-frame (eng0 cr0) (lg/ADML-OP-CHECKPOINT-MARKER) nil "mark" t 8388608))
+          (cr1 (create (list (mk-tbl 1 "notes" 'local 256)) 1 2097152 7 "SALT0001"))
+          (mark1 (en/eng-stage-custom-frame (eng0 cr1) (lg/ADML-OP-CHECKPOINT-MARKER) nil "mark" t 8388608))
+          (:check (and (not (en/stageresult-flush-before-publish mark0)) (en/stageresult-flush-before-publish mark1)))
+          (cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (e1 (write (eng0 cr) (put1 1 "alpha")))
+          (:let pe (car (en/eng-on-io-fail e1)))
+          (:check (and (err= (en/eng-on-flush-ok pe 99) 5) (err= (en/eng-on-abandoned-step-done pe 0) 5)
+                       (err= (en/eng-on-obsolete-deleted pe 0 nil) 5)
+                       (err= (en/eng-on-abandoned-step-done e1 0) 0) (err= (en/eng-on-obsolete-deleted e1 0 nil) 0)))
+          (n1 (write (eng0 cr1) (put1 1 "alpha")))
+          (s2 (stage n1 (put1 2 "beta")))
+          (n2 (en/eng-on-append-ok (held s2) 2))
+          (:let dur (en/engine-dur-snap n2))
+          (:check (and (fx= (en/engine-published-lsn n2) 2) (fx= (en/engine-durable-frontier n2) 1) (fx= (hl-ret n2) 0)))
+          (ck (ckpt n2 1)))
+    (fx= (hl-ret (ck-eng ck))
+         (fx+ (en/dbsnap-total-live-bytes dur) (en/tablesnap-chunk-heap-bytes (tbl-in dur 1))))))
+
+;; A migration column without its declared limit is a schema error even when the table is also
+;; missing. The same table with a declared limit reports the missing table.
+(def- g-migrate-order () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (ro (reopen (gen0 cr) (eng0 cr))))
+    (and (err= (mig ro 99 (c-tag) 3 (val/col-limit-none)) 2)
+         (err= (mig ro 99 (c-tag) 3 (l32)) 3)
+         (err= (mig ro 1 (c-tag) 3 (val/col-limit-none)) 2))))
+
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
   (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
@@ -213,4 +498,6 @@
                     g-ckpt-rot-blocks-stage g-live-charge-transitions g-delete-chunk-edge g-lazy-write-corruption
                     g-mut-adsm-chunks g-mut-abandon-log g-mut-attach-name g-mut-written-twice
                     g-mut-failed-gen g-mut-cutover-log g-mut-rebase-unflushed g-mut-loaded-ckpt-id
-                    g-mut-attach-format) 1))
+                    g-mut-attach-format g-state-transition-bugs g-diagnostics-accounting g-open-promote-bounds
+                    g-commit-poison-bounds g-migrate-order g-promote-before-room g-rebase-frontiers
+                    g-rebase-identity) 1))

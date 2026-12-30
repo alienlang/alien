@@ -501,6 +501,17 @@
            (and (not (sl/dbm-f64-finite-p (bits->f64 (u64-or 9218868437227405312 payload))))
                 (not (sl/dbm-f64-finite-p (bits->f64 (u64-or 18442240474082181120 payload)))))))))
 
+;; Group 24: the top of each four-byte plane is valid, so a second byte of 0xBF can't be
+;; rejected by the packed continuation mask. Bytes just past a continuation still fail.
+(def- g-utf8-four-byte-top () -> bool
+  (all-of (list (cons "f0bfbfbf" t) (cons "f1bfbfbf" t) (cons "f3bfbfbf" t)
+                (cons "f0c0bfbf" nil) (cons "f1bfc0bf" nil) (cons "f3bfbfc0" nil))
+    (lambda (row)
+      (let* ((raw (unhex (car row) 0 "")) (long (cat "aaaaaaaaaaaaaaaa" raw)))
+        (and (eq (sl/dbm-utf8-valid-p raw) (cdr row))
+             (eq (sl/dbm-utf8-valid-p long) (cdr row))
+             (eq (sl/dbm-utf8-range-p long 16 20) (cdr row)))))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group. Group
 ;; 18 runs first all the same, because its full response doesn't fit the wasm32 heap beside the
 ;; 16 MiB fixtures of groups 7 and 11, even after those groups drop them.
@@ -510,4 +521,4 @@
                                g-response-size g-bits g-shared g-ceilings g-utf8-range
                                g-blob-budget-and-sibling-reservation g-smallest-and-u60 g-mutation-gaps
                                g-ascii-scaling g-l435-mutation-gaps) 1)))
-      (if (fx= i 0) (run-groups (list g-fault-order g-heap-clamp g-schema-gaps g-utf8-neighbor-leads g-finite-bits) 19) i))))
+      (if (fx= i 0) (run-groups (list g-fault-order g-heap-clamp g-schema-gaps g-utf8-neighbor-leads g-finite-bits g-utf8-four-byte-top) 19) i))))

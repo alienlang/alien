@@ -421,9 +421,18 @@
                    (_ nil))))
            (_ nil)))))
 
+;; Group 16: a write naming far more tables than any target list may hold still finds a
+;; subscription to the smallest of them, even when the IDs arrive in descending order.
+;; The raw-target cap belongs to subscriptions, so it can't truncate an invalidation.
+(def- g-very-wide-write () -> bool
+  (let* ((r (one-sub (list 1) nil)) (ids (mk-id-range 1 2000 nil)))
+    (and (equal (lv/live-dirty-ids (lv/live-invalidate-tables r 2 (reverse ids))) (list 1))
+         (equal (lv/live-dirty-ids (lv/live-invalidate-tables r 2 ids)) (list 1))
+         (eq (lv/live-invalidate-tables r 2 (reverse (mk-id-range 2 2000 nil))) r))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence
                     g-visible-bytes g-noop-invalidate g-mutation-gaps
                     g-wide-write g-repeated-targets g-negative-targets g-order-limit-close g-struct-id-bounds
-                    g-pending-digest g-independent-target-budgets g-last-during-drain) 1))
+                    g-pending-digest g-independent-target-budgets g-last-during-drain g-very-wide-write) 1))

@@ -167,9 +167,11 @@
       (res/Ok (tablesnap-overlay-row ts pk))
       (vv/vblkresult-val (tablesnap-get-row-vcache ts pk (vv/vv-cache-new 0)))))
 
+  ;; Private proof that eng-validate-ckpt-row-view checked one exact checkpoint segment. Callers can neither make
+  ;; nor read it, and every snapshot the engine derives from another one carries nil instead.
+  (struct CkptOrigin (gen i64) (ckpt-id i64) (seg-name str) (seg-bytes i64) (crc32c i64) (cut i64) (schema-fp str) (schema-ver i64) (seg-fmt i64))
   ;; Immutable persistent snapshot of all tables and canonical ADSC v1 schema bytes at a point in the LSN sequence.
-  (struct DbSnap (schema-version i64) (schema-fp str) (schema-bytes str) (tables (map i64 TableSnap))
-    (total-live-bytes i64))
+  (struct DbSnap (schema-version i64) (schema-fp str) (schema-bytes str) (tables (map i64 TableSnap)) (total-live-bytes i64) (ckpt-origin (? CkptOrigin)))
 
   ;; One staged commit in ascending LSN order (with retained prior-version bytes held until flush).
   (struct StagedEntry (lsn i64) (snap DbSnap) (frame-bytes i64) (appended bool) (flush-before-publish bool)
@@ -472,7 +474,7 @@
        (with-codec adsc-b (cd/adsc-encode schema-ver tables)
          (with-required fp (EngSchemaErr) (val/schema-fingerprint tables)
            (with-engine tmap (init-tables-loop tables (map))
-             (let* ((snap (make-dbsnap schema-ver fp adsc-b tmap 0))
+             (let* ((snap (make-dbsnap schema-ver fp adsc-b tmap 0 nil))
                     (hl0 (ad/make-heapledger heap-budget gc-headroom 0 0 0 0 0 0))
                     (est (snap-ckpt-est snap)))
                (if (fx< est 0)
@@ -518,7 +520,7 @@
                        (eng-err (EngSchemaErr))
                        (with-engine tmap (init-tables-loop (cd/adscpayload-tables sc) (map))
                          (let* ((sver (cd/adscpayload-schema-version sc)) (sfp (cd/adscpayload-schema-fp sc))
-                                (snap (make-dbsnap sver sfp adsc-b tmap 0))
+                                (snap (make-dbsnap sver sfp adsc-b tmap 0 nil))
                                 (hl0 (ad/make-heapledger bud gc-headroom 0 0 0 0 0 0))
                                 (est (snap-ckpt-est-for-fmt snap (if (fx= seg-format 2) 2 1)))
                                 (ro-empty (and read-only (fx= (map-len log-sizes) 0)))
@@ -561,7 +563,7 @@
   ;; eng replayed, which proves that nothing in the older logs was skipped.
   (def eng-promote-writable-open ((eng Engine) (m sg/Manifest) (log-sizes (map i64 i64)) (tslot i64) (max-ckpt-id i64)
                                   (fence-req bool)) -> (res/Result Engine EngErr)
-    (eng-promote-writable-open-w (eng-with-room eng m) m log-sizes tslot max-ckpt-id fence-req))
+    (eng-promote-writable-open-w eng m log-sizes tslot max-ckpt-id fence-req))
   ;; Free dead rows that replay left in the loaded segment when they take the room of a checkpoint and a delete. Both
   ;; would else fail in this and every later session. Plain tables only: listed search needs its tombstones. With a
   ;; damaged segment the open goes on as before, and the first read or checkpoint of the damage reports it.
@@ -576,36 +578,32 @@
              (eng-upd-run e (engine-rebuild-fence-lsn e) (engine-published-lsn e) (engine-durable-frontier e)
                           (engine-next-lsn e) s s s nil nil (engine-log-sizes e) (engine-storage-ledger e)
                           (engine-stage-state e) (cdr (cdr fit)) (engine-v2 e))))))))
-  ;; Body of eng-promote-writable-open. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
+  ;; Body of eng-promote-writable-open. It judges the engine it was given before eng-with-room can compact a segment,
+  ;; because compaction drops the queues and the durable snapshot that the quiet-state guard exists to protect.
   (def- eng-promote-writable-open-w ((eng Engine) (m sg/Manifest) (log-sizes (map i64 i64)) (tslot i64) (max-ckpt-id i64)
                                      (fence-req bool)) -> (res/Result Engine EngErr)
     (let* ((snap (engine-pub-snap eng)) (plsn (engine-published-lsn eng))
-           (listed-logs (sg/manifest-logs m)) (listed-segs (sg/manifest-segs m)) (nseq (sg/manifest-active-log-seq m))
-           (ale (rc/active-log listed-logs nseq))
-           (lcid (if (fx> max-ckpt-id (engine-last-ckpt-id eng)) max-ckpt-id (engine-last-ckpt-id eng)))
-           (est (snap-ckpt-est-for-fmt snap (engine-seg-format eng)))
-           (act-b (get-or log-sizes nseq -1))
-           (closed-b (rc/sum-closed-logs listed-logs nseq log-sizes 0))
-           (rep-s (rc/sum-replaceable-segs listed-segs 0)))
+           (listed-logs (sg/manifest-logs m)) (listed-segs (sg/manifest-segs m)) (nseq (sg/manifest-active-log-seq m)) (ale (rc/active-log listed-logs nseq))
+           (lcid (if (fx> max-ckpt-id (engine-last-ckpt-id eng)) max-ckpt-id (engine-last-ckpt-id eng))) (est (snap-ckpt-est-for-fmt snap (engine-seg-format eng)))
+           (act-b (get-or log-sizes nseq -1)) (closed-b (rc/sum-closed-logs listed-logs nseq log-sizes 0)) (rep-s (rc/sum-replaceable-segs listed-segs 0)))
       (cond
-        ((or (engine-poisoned eng) (not (engine-open-phase eng)) (null ale) (null listed-segs)
-             (fx< est 0) (fx< closed-b 0) (fx< rep-s 0)
+        ((or (engine-poisoned eng) (not (engine-open-phase eng)) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng))) (match (engine-pending-pub eng) ((PubNone) nil) (_ t))
+             (null ale) (null listed-segs) (fx< (sg/manifest-generation m) 1) (and (not (fx= tslot 0)) (not (fx= tslot 1))) (fx< est 0) (fx< closed-b 0) (fx< rep-s 0)
              (fx> (fx- (sg/logentry-first-lsn (car listed-logs)) 1) (engine-cut-lsn eng))
              (not (fx= act-b (lg/ADML-HEADER-BYTES))) (not (fx= (engine-next-lsn eng) (sg/logentry-first-lsn ale)))
              (fx< plsn (sg/manifest-durable-frontier m)))
          (res/Err (EngInvalidState)))
         (t
-         (with-ok hl1 (check-and-build-heap (engine-heap-ledger eng) snap nil nil (PubNone) 0)
-           (let* ((sl (ad/make-storageledger 0 0 0 0 nil 0 0 est act-b (len listed-logs)
-                                             (len listed-segs) 0 nil closed-b rep-s))
-                  (v2n (manifest-meta m (vv/eng-v2-kept (engine-v2 eng)) plsn (engine-seg-format eng) (engine-vcache eng)))
-                  (flsn (if fence-req (if (fx> plsn 0) plsn 1) (engine-rebuild-fence-lsn eng))))
-             (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
-                                  (engine-replica-id eng) nil nil nil flsn plsn plsn
-                                  (engine-cut-lsn eng) (engine-cut-schema-fp eng) (engine-cut-schema-version eng)
-                                  (engine-next-lsn eng) (sg/manifest-generation m) tslot lcid nseq (PubNone) snap snap snap
-                                  nil nil nseq (sg/logentry-salt ale) listed-logs listed-segs log-sizes sl (ad/make-stagestate 0 0 0 0 nil)
-                                  hl1 v2n))))))))
+         (let* ((e (eng-with-room eng m)) (snap (engine-pub-snap e)) (est (snap-ckpt-est-for-fmt snap (engine-seg-format e))))
+           (with-ok hl1 (check-and-build-heap (engine-heap-ledger e) snap nil nil (PubNone) 0)
+             (let* ((sl (ad/make-storageledger 0 0 0 0 nil 0 0 est act-b (len listed-logs) (len listed-segs) 0 nil closed-b rep-s))
+                    (v2n (manifest-meta m (vv/eng-v2-kept (engine-v2 e)) plsn (engine-seg-format e) (engine-vcache e)))
+                    (flsn (if fence-req (if (fx> plsn 0) plsn 1) (engine-rebuild-fence-lsn e))))
+               (res/Ok (make-engine (engine-dur-mode e) (engine-dur-class e) (engine-heap-budget e) (engine-replica-id e)
+                                    nil nil nil flsn plsn plsn (engine-cut-lsn e) (engine-cut-schema-fp e)
+                                    (engine-cut-schema-version e) (engine-next-lsn e) (sg/manifest-generation m) tslot lcid nseq
+                                    (PubNone) snap snap snap nil nil nseq (sg/logentry-salt ale) listed-logs listed-segs log-sizes sl
+                                    (ad/make-stagestate 0 0 0 0 nil) hl1 v2n)))))))))
 
   ;; One-way transition out of open-time phase (cannot be re-entered; requires quiescent handle with no pending pub). Only a
   ;; rescue open, which is read-only, may end before the active log starts.
@@ -812,7 +810,7 @@
       -> (vv/VblkResult (res/Result (pair DbSnap (pair i64 (list (pair i64 i64)))) EngErr))
     (if (null ops)
       (vv/make-vblkresult vc dirty nil
-        (res/Ok (cons (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap) (dbsnap-schema-bytes snap) tbls tot-live)
+        (res/Ok (cons (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap) (dbsnap-schema-bytes snap) tbls tot-live nil)
                       (cons rep-acc (if td (reverse drops) nil)))))
       (let* ((tid (match (car ops) ((cd/OpPut t0 _) t0) ((cd/OpDel t0 _) t0))) (ts0 (map-get tbls tid)))
         (if (null ts0) (vv/make-vblkresult vc dirty nil (res/Err (EngNotFound)))
@@ -1274,9 +1272,9 @@
                    (structs (list sg/StructEntry)) (regs (list sg/SegEntry)))
       -> (vv/VblkResult (res/Result CkptStartResult EngErr))
     (let* ((vc0 (engine-vcache eng)) (eff-fmt (if (fx= fmt-override 0) (engine-seg-format eng) fmt-override))
-           (rot-bad (and (fx> rot-seq 0)
+           (rot-bad (or (fx< rot-seq 0) (and (fx> rot-seq 0)
                          (or (fx<= rot-seq (engine-last-log-seq eng)) (not (dbt/db-u60-valid-p rot-seq))
-                             (not (fx= (len rot-salt) 8)) (rc/salt-in-logs-p (engine-listed-logs eng) rot-salt)))))
+                             (not (fx= (len rot-salt) 8)) (rc/salt-in-logs-p (engine-listed-logs eng) rot-salt))))))
       (cond
         ((fx< (len (engine-cut-schema-fp eng)) 0) (ckpt-v2-w eng ckpt-id free-bytes fmt-override rot-seq rot-salt structs regs))
         ((engine-poisoned eng) (eng-vblk-err vc0 nil nil (EngPoisoned)))
@@ -1407,65 +1405,67 @@
 
   ;; True iff any table in tbls holds a host-mapped RowSegView (100% tail-recursive).
   (def- tbls-host-mapped-p ((tids (list i64)) (tbls (map i64 TableSnap))) -> bool
-    (and (not (null tids))
-         (let ((vw (tablesnap-seg-view (get tbls (car tids)))))
-           (or (and (not (null vw)) (rsv/rowsegview-host-mapped vw)) (tbls-host-mapped-p (cdr tids) tbls)))))
+    (and (not (null tids)) (let ((vw (tablesnap-seg-view (get tbls (car tids)))))
+                             (or (and (not (null vw)) (rsv/rowsegview-host-mapped vw)) (tbls-host-mapped-p (cdr tids) tbls)))))
   ;; True iff snap holds any host-mapped RowSegView.
-  (def- snap-host-mapped-p ((snap DbSnap)) -> bool
-    (let ((tbls (dbsnap-tables snap))) (tbls-host-mapped-p (map-keys tbls) tbls)))
+  (def- snap-host-mapped-p ((snap DbSnap)) -> bool (let ((tbls (dbsnap-tables snap))) (tbls-host-mapped-p (map-keys tbls) tbls)))
   ;; True iff any staged entry holds a host-mapped RowSegView (100% tail-recursive).
-  (def- staged-host-mapped-p ((xs (list StagedEntry))) -> bool
-    (and (not (null xs)) (or (snap-host-mapped-p (stagedentry-snap (car xs))) (staged-host-mapped-p (cdr xs)))))
+  (def- staged-host-mapped-p ((xs (list StagedEntry))) -> bool (and (not (null xs)) (or (snap-host-mapped-p (stagedentry-snap (car xs))) (staged-host-mapped-p (cdr xs)))))
   ;; True iff any pub-unflushed entry holds a host-mapped RowSegView (100% tail-recursive).
-  (def- unfl-host-mapped-p ((xs (list PubUnflushed))) -> bool
-    (and (not (null xs)) (or (snap-host-mapped-p (pubunflushed-snap (car xs))) (unfl-host-mapped-p (cdr xs)))))
+  (def- unfl-host-mapped-p ((xs (list PubUnflushed))) -> bool (and (not (null xs)) (or (snap-host-mapped-p (pubunflushed-snap (car xs))) (unfl-host-mapped-p (cdr xs)))))
   ;; True iff any live snapshot in eng references a host-mapped RowSegView.
   (def- eng-has-host-mapped-view-p ((eng Engine)) -> bool
-    (or (snap-host-mapped-p (engine-pub-snap eng)) (snap-host-mapped-p (engine-dur-snap eng))
-        (snap-host-mapped-p (engine-staged-head-snap eng)) (staged-host-mapped-p (engine-staged eng))
-        (unfl-host-mapped-p (engine-pub-unflushed eng))))
+    (or (snap-host-mapped-p (engine-pub-snap eng)) (snap-host-mapped-p (engine-dur-snap eng)) (snap-host-mapped-p (engine-staged-head-snap eng))
+        (staged-host-mapped-p (engine-staged eng)) (unfl-host-mapped-p (engine-pub-unflushed eng))))
 
-  ;; Validate a candidate checkpoint replacement row segment at attach time (before manifest write) and build its DbSnap.
-  (def eng-validate-ckpt-row-view ((eng Engine) (nm str) (seg-bytes ext-bytes) (host-mapped bool))
-      -> (res/Result DbSnap EngErr)
+  ;; Validate a candidate checkpoint replacement row segment at attach time (before manifest write) and build its DbSnap,
+  ;; stamping the private identity of the pending checkpoint into it.
+  (def eng-validate-ckpt-row-view ((eng Engine) (nm str) (seg-bytes ext-bytes) (host-mapped bool)) -> (res/Result DbSnap EngErr)
     (if (engine-poisoned eng)
       (res/Err (EngPoisoned))
       (match (engine-pending-pub eng)
-        ((PubCkpt _ _ cid sn sb _ cut cfp cver _ nsegs _ _ _ _ _ _ sfmt _ _)
+        ((PubCkpt gen _ cid sn sb _ cut cfp cver _ nsegs _ _ _ _ _ _ sfmt _ _)
          (let ((se (rc/find-seg-by-name nsegs sn)))
            (cond
              ((or (not (equal nm sn)) (null se)) (res/Err (EngBadArg)))
              ((not (fx= (sg/adms-envelope-version-ext seg-bytes) sfmt)) (res/Err (EngBadPayload)))
              (t (match (rsv/row-seg-validate-ckpt-ext seg-bytes host-mapped sb (sg/segentry-crc32c se) cut cid cfp cver)
                   ((res/Err e) (eng-err (map-codec-err e)))
-                  ((res/Ok vw) (init-rsv-snap (cd/adscpayload-tables (rsv/rowsegview-schema vw)) vw (map) 0)))))))
+                  ((res/Ok vw) (init-rsv-snap (cd/adscpayload-tables (rsv/rowsegview-schema vw)) vw (map) 0
+                                 (make-ckptorigin gen cid sn sb (sg/segentry-crc32c se) cut cfp cver sfmt))))))))
         (_ (res/Err (EngInvalidState))))))
 
-  ;; Publish or rebase a checkpoint, keeping old segments that may still have live mapped views.
-  (def eng-on-manifest-published-rebase ((eng Engine) (gen i64) (rebased (? DbSnap)))
-      -> (res/Result ManifestPubResult EngErr)
-    (if (and (not (null rebased)) (or (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))))
-      (res/Err (EngInvalidState))
-      (let ((result (eng-on-manifest-published eng gen)))
-        (match result
-          ((res/Ok mr)
-           (let ((eng0 (manifestpubresult-engine mr)) (obs (manifestpubresult-obsolete-files mr)))
-             (cond
-               ((not (null rebased))
-                (let* ((hl1 (recompute-heap (engine-heap-ledger eng0) (snap-heap-live rebased) nil nil (PubNone)))
-                       (eng1 (eng-upd-lay eng0 (engine-rebuild-fence-lsn eng0) (engine-cut-lsn eng0)
-                                          (engine-cut-schema-fp eng0) (engine-cut-schema-version eng0)
-                                          (engine-manifest-gen eng0) (engine-selected-slot eng0)
-                                          (engine-last-ckpt-id eng0) (engine-last-log-seq eng0) (PubNone)
-                                          rebased rebased rebased (engine-active-log-seq eng0)
-                                          (engine-active-log-salt eng0) (engine-listed-logs eng0)
-                                          (engine-listed-segs eng0) (engine-log-sizes eng0)
-                                          (engine-storage-ledger eng0) hl1 (engine-v2 eng0))))
-                  (res/Ok (make-manifestpubresult eng1 obs))))
-               ((and (not (null obs)) (eng-has-host-mapped-view-p eng0))
-                (res/Ok (make-manifestpubresult eng0 (rc/filter-obs-keep-rows obs (engine-listed-segs eng) nil))))
-               (t result))))
-          (_ result)))))
+  ;; True iff snap is the checked segment of the pending checkpoint and no commit has moved the published or durable
+  ;; frontier past its cut. The origin names the exact file and checksum, so the same schema at the same cut isn't enough.
+  (def- ckpt-rebase-ok-p ((eng Engine) (snap DbSnap)) -> bool
+    (match (engine-pending-pub eng)
+      ((PubCkpt gen _ cid sn sb _ cut cfp cver _ nsegs _ _ _ _ _ _ sfmt _ _)
+       (let ((se (rc/find-seg-by-name nsegs sn)))
+         (and (null (engine-staged eng)) (null (engine-pub-unflushed eng)) (fx= (engine-published-lsn eng) cut) (fx= (engine-durable-frontier eng) cut)
+              (not (null se)) (fx= (sg/segentry-kind se) (sg/SEG-KIND-ROWS)) (fx= (sg/segentry-length se) sb) (fx= (sg/segentry-cut-lsn se) cut)
+              (equal (dbsnap-ckpt-origin snap) (make-ckptorigin gen cid sn sb (sg/segentry-crc32c se) cut cfp cver sfmt))
+              (equal (dbsnap-schema-fp snap) cfp) (fx= (dbsnap-schema-version snap) cver) (equal (dbsnap-schema-bytes snap) (dbsnap-schema-bytes (engine-dur-snap eng))))))
+      (_ nil)))
+  ;; Publish or rebase a checkpoint, keeping old segments that may still have live mapped views. Publication answers first,
+  ;; so poison and a wrong generation keep their usual precedence; the result is still pure if the rebase guard refuses it.
+  (def eng-on-manifest-published-rebase ((eng Engine) (gen i64) (rebased (? DbSnap))) -> (res/Result ManifestPubResult EngErr)
+    (let ((result (eng-on-manifest-published eng gen)))
+      (match result
+        ((res/Ok mr)
+         (let ((eng0 (manifestpubresult-engine mr)) (obs (manifestpubresult-obsolete-files mr)))
+           (cond
+             ((and (not (null rebased)) (not (ckpt-rebase-ok-p eng rebased))) (res/Err (EngInvalidState)))
+             ((not (null rebased))
+              (let* ((hl1 (recompute-heap (engine-heap-ledger eng0) (snap-heap-live rebased) nil nil (PubNone)))
+                     (eng1 (eng-upd-lay eng0 (engine-rebuild-fence-lsn eng0) (engine-cut-lsn eng0) (engine-cut-schema-fp eng0) (engine-cut-schema-version eng0)
+                                        (engine-manifest-gen eng0) (engine-selected-slot eng0) (engine-last-ckpt-id eng0) (engine-last-log-seq eng0) (PubNone)
+                                        rebased rebased rebased (engine-active-log-seq eng0) (engine-active-log-salt eng0) (engine-listed-logs eng0)
+                                        (engine-listed-segs eng0) (engine-log-sizes eng0) (engine-storage-ledger eng0) hl1 (engine-v2 eng0))))
+                (res/Ok (make-manifestpubresult eng1 obs))))
+             ((and (not (null obs)) (eng-has-host-mapped-view-p eng0))
+              (res/Ok (make-manifestpubresult eng0 (rc/filter-obs-keep-rows obs (engine-listed-segs eng) nil))))
+             (t result))))
+        (_ result))))
 
   ;; Phase 3 (success): generation-matched `manifest-published(gen)` acknowledgement (section 6.6; non-acyclic).
   (def eng-on-manifest-published ((eng Engine) (gen i64)) -> (res/Result ManifestPubResult EngErr)
@@ -1570,7 +1570,7 @@
                            ss1)))
                (let* ((ts1 (resident-tablesnap new-mt (tablesnap-pk-idx ts) (car rp) (tablesnap-row-count ts) (cdr rp)))
                       (tot1 (fx+ (fx- (dbsnap-total-live-bytes snap) old-live) (cdr rp)))
-                      (snap1 (make-dbsnap new-ver new-fp adsc-b (put tbls tid ts1) tot1))
+                      (snap1 (make-dbsnap new-ver new-fp adsc-b (put tbls tid ts1) tot1 nil))
                       (ent (make-stagedentry lsn snap1 fbytes nil fbp post-ckpt old-ret non-empty))
                       (stq (list ent)) (next-flsn (if non-empty lsn 0)))
                  (if (fx< (tablesnap-chunk-heap-bytes ts1) 0)
@@ -1683,12 +1683,12 @@
             (load-adrs-tables s1 (cdr xs)))))))
 
   ;; Build a DbSnap backed by RowSegView in O(tables), without decoding rows.
-  (def- init-rsv-snap ((mts (list val/MobileTable)) (vw rsv/RowSegView) (acc (map i64 TableSnap)) (tot i64))
+  (def- init-rsv-snap ((mts (list val/MobileTable)) (vw rsv/RowSegView) (acc (map i64 TableSnap)) (tot i64) (origin (? CkptOrigin)))
       -> (res/Result DbSnap EngErr)
     (if (null mts)
       (let ((sc (rsv/rowsegview-schema vw)))
         (res/Ok (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc)
-                             (rsv/rowsegview-schema-bytes vw) acc tot)))
+                             (rsv/rowsegview-schema-bytes vw) acc tot origin)))
       (let ((mt (car mts)))
         (match (val/validate-table mt)
           ((res/Err _) (res/Err (EngSchemaErr)))
@@ -1696,13 +1696,13 @@
            (let* ((tid (dbt/tableschema-id (val/mobiletable-schema mt)))
                   (td (rsv/row-seg-find-table vw tid)))
              (if (null td)
-               (init-rsv-snap (cdr mts) vw (put acc tid (bare-tablesnap mt pki nil 0 0)) tot)
+               (init-rsv-snap (cdr mts) vw (put acc tid (bare-tablesnap mt pki nil 0 0)) tot origin)
                (let* ((nr (rsv/rowsegtabledir-nrows td))
                       (lb (rsv/row-seg-table-live-bytes mt td (ENG-ROW-FIXED-CHARGE)))
                       (ntot (if (fx< lb 0) -1 (cd/add-u60 tot lb))))
                  (if (fx< ntot 0)
                    (res/Err (EngAdmitCapacityExceeded))
-                   (init-rsv-snap (cdr mts) vw (put acc tid (bare-tablesnap mt pki vw nr lb)) ntot))))))))))
+                   (init-rsv-snap (cdr mts) vw (put acc tid (bare-tablesnap mt pki vw nr lb)) ntot origin))))))))))
 
   ;; Finalize eng-load-row-segment after snap s1 is constructed (shared by ADRS v1, ADRS v2 eager & lazy paths).
   (def- finish-load-row-seg ((eng Engine) (h sg/SegHeader) (sc cd/AdscPayload) (s1 DbSnap) (seg-len i64))
@@ -1735,7 +1735,7 @@
          (res/Err (EngBadPayload)))
         ((not (equal (sg/segheader-schema-fp h) (cd/adscpayload-schema-fp sc))) (res/Err (EngSchemaErr)))
         ((not (fx= (sg/segheader-schema-version h) (cd/adscpayload-schema-version sc))) (res/Err (EngSchemaErr)))
-        (t (with-ok snap (init-rsv-snap (cd/adscpayload-tables sc) vw (map) 0)
+        (t (with-ok snap (init-rsv-snap (cd/adscpayload-tables sc) vw (map) 0 nil)
              (finish-load-row-seg eng h sc snap (rsv/row-seg-heap-bytes vw)))))))
 
   ;; Load verified ADRS v1 payload bytes into an empty recovery engine.
@@ -1748,7 +1748,7 @@
            ((not (equal (sg/segheader-schema-fp h) (cd/adscpayload-schema-fp sc))) (res/Err (EngSchemaErr)))
            ((not (fx= (sg/segheader-schema-version h) (cd/adscpayload-schema-version sc))) (res/Err (EngSchemaErr)))
            (t (with-ok tmap0 (init-tables-loop (cd/adscpayload-tables sc) (map))
-                (let ((s0 (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc) sb tmap0 0)))
+                (let ((s0 (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc) sb tmap0 0 nil)))
                   (with-ok s1 (load-adrs-tables s0 (cd/adrspayload-table-rows adrs))
                     (finish-load-row-seg eng h sc s1 seg-len))))))))))
 
@@ -1897,7 +1897,7 @@
          (if (or (not allow-compact) (not (has-dead-heap-rsv-p ks1 t1))) (res/Err e1)
            (with-ok cpr (compact-heap-rsv-tables ks1 t1 (engine-vcache eng) nil)
              (let ((s2 (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap) (dbsnap-schema-bytes snap)
-                                    (car cpr) (dbsnap-total-live-bytes snap))))
+                                    (car cpr) (dbsnap-total-live-bytes snap) nil)))
                (with-ok hl2 (check-and-build-heap (engine-heap-ledger eng) s2 nil nil (PubNone) peak)
                  (res/Ok (cons (eng-with-vcache eng (cdr cpr)) (cons s2 hl2)))))))))))
   ;; Finalize a replayed snapshot (non-acyclic: shared by replay-ops-frame and ADML-OP-MIGRATE).
@@ -1987,7 +1987,7 @@
                    (finish-replay-snap eng-vc
                      (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc)
                                   (cd/admmpayload-schema-bytes admm) (migreplayres-tables mr)
-                                  (migreplayres-total-live mr))
+                                  (migreplayres-total-live mr) nil)
                      lsn (if (migreplayres-actual-rebuild mr) lsn (engine-rebuild-fence-lsn eng-vc))
                      (cd/add-u60 (migreplayres-old-peak mr) (len payload)) confirm-durable allow-compact))))))))
       (t (eng-err (EngBadArg)))))
