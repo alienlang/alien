@@ -9,7 +9,6 @@
 (module lean_text
   (import result)
   (import macros :as m)
-  (import str :as s)
   (export Theorem make-Theorem theorem-private theorem-module theorem-name
           EnvAudit envaudit-constants envaudit-theorems
           split-on lines-of strip-code code-mask blank check-source hook-error count-visibility undeclared misplaced theorem-homes
@@ -144,7 +143,7 @@
         (t (strip-loop s e e 'gap (cons (newlines-in s i e 0) (cons " " (cons (sub s from i) acc))) nil)))))
 
   ;; What stands for a byte of a comment or a literal in `code-mask`. No Lean source holds it outside of those.
-  (def blank () -> str (s/hex-to-bytes "01"))
+  (def blank () -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 4) 1)))
   ;; Copy code and blank comments and literals. from starts the pending slice and prev is the kind before i. With even
   ;; every blanked byte becomes one `blank`, newlines too.
   (def- strip-loop ((s str) (i i64) (from i64) (prev sym) (acc (list str)) (even bool)) -> (Result str str)
