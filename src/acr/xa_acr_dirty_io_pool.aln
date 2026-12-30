@@ -1256,7 +1256,7 @@ wid))(routine\"rt_acr_dio_fast_worker_entry\"((wid i64))->()(attrs noguard)(tail
     (routine "rt_acr_win_dio_open" ((r i64) (path i64) (op i64) (flags i64)) -> (i64)
       (attrs noguard)
       (if (!= op 26) (set! flags (if (== op 1) 0 (if (== op 3) 37 21))))
-      (if (!= (and flags -64) 0) (ret -38))
+      (if (and (!= flags 576) (!= flags 448) (!= (and flags -64) 0)) (ret -38))
       (let* ((mode i64 (and flags 3)) (truncating b1 (!= (and flags 16) 0))
              (append_p b1 (and (!= mode 0) (!= (and flags 32) 0)))
              (disp i64 (if (== (and flags 4) 0) 3 (if (== (and flags 8) 0) 4 1)))
@@ -1269,7 +1269,8 @@ wid))(routine\"rt_acr_dio_fast_worker_entry\"((wid i64))->()(attrs noguard)(tail
              ;; classified below before anything keeps it.
              (first i64 (or (if (and append_p (== disp 1)) app access)
                             (if (== disp 1) 65536 0)))
-             (attrs i64 (if (== disp 1) 2097280 128)) (granted i64 first) (only i64 0) (rc i64 0)
+             ;; OPEN_REPARSE_POINT for both pins, plus BACKUP_SEMANTICS for directories.
+             (attrs i64 (if (== flags 576) 35651584 (if (or (== disp 1) (== flags 448)) 2097280 128))) (granted i64 first) (only i64 0) (rc i64 0)
              (created i64 0) (h i64 0))
         (if (or (== mode 3) (and (== mode 0) truncating)) (ret -22))
         ;; The slot and its close come first, before CreateFileW does. The reservation holds no
@@ -1288,6 +1289,14 @@ wid))(routine\"rt_acr_dio_fast_worker_entry\"((wid i64))->()(attrs noguard)(tail
                     (progn (set! only 1) (set! granted app))))
                 (progn (call-ext-raw-void "SetLastError" 0 e) (set! rc (call "rt_win_path_errno" path))))))
           (if (== disp 1) (set! created 1)))
+        ;; Inspect the handle before publication. Reject reparse points and mismatched kinds.
+        (if (and (== rc 0) (or (== flags 448) (== flags 576)))
+          (let ((ib ptr (alloca 64)))
+            (if (== (trunc i32 (call-ext-raw "GetFileInformationByHandle" 0 h (ptr->i64 ib))) 0)
+              (set! rc -5)
+              (let ((attr i64 (and (load i64 ib 0) 1040)))
+                (if (!= attr (if (== flags 448) 0 16))
+                  (set! rc (if (!= (and attr 1024) 0) -40 (if (== flags 448) -21 -20))))))))
         (if (and (== rc 0) (== only 0))
           (let ((d i64 (call "rt_acr_win_dio_disk" h)))
             (if (< d 0) (set! rc d)
