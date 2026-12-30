@@ -382,7 +382,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
   before the codegen type table, the let-annotation strip and the unboxed `f64` calling convention, so every
   front end (stock, multi-target object, JIT, per-unit XAO) erases. A newtype program then emits the same
   AIR-L as its hand-written base-type twin (the Phase 21 `t21a_air_identity_*` gate).
-- **Type alias expansion (`xa-ta-*`)**: Runs **before [`xa-mac-collect-structs`](../src/comp/macro/xa_comp_mac_struct.aln#L1194)**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, `lambda`, `bind`/`mv-let`, and `let`/`let*`/`par-let` annotations before macro/struct expansion.
+- **Type alias expansion (`xa-ta-*`)**: Runs **before [`xa-mac-collect-structs`](../src/comp/macro/xa_comp_mac_struct.aln#L1202)**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, `lambda`, `bind`/`mv-let`, and `let`/`let*`/`par-let` annotations before macro/struct expansion.
 - **Declaration and expression validation**: The frontend rejects duplicate `struct` or `data` type names and collisions between them. Dotted lists are valid data, but an application or `recv-match` clause list must have a proper argument list. The macro and validation passes diagnose malformed syntax before code generation.
 - **Unified generic, nullable, tuple, future, multi-value & effect checker (`xa-gtyp-*`)**: Runs
   unification-based checking ([`xa-gtyp-check-mod-lim`](../src/comp/types/xa_comp_types_chk.aln#L1412)) over
