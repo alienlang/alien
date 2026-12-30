@@ -1,0 +1,55 @@
+;;; Shared printers and byte builders for the toml_checked and deflate_huff parity fixtures.
+(module observe
+  (export input from-bytes islots buffer-hex repeat-text row flag hex)
+
+  (import str :as s)
+
+  ;; Copy the string bytes without interpreting them as Unicode characters.
+  (def- fill ((text str) (i i64) (buf !u8-vec)) -> u8-vec
+    (if (fx= i (len text)) buf
+      (fill text (fx+ i 1) (u8-vec-set buf i (byte text i)))))
+
+  ;; Allocate exactly the number of input bytes.
+  (def input ((text str)) -> u8-vec
+    (fill text 0 (u8-vec-make (len text) 0)))
+
+  ;; Copy fixed byte values into a fresh exact-length buffer.
+  (def- fill-bytes ((bs (vec i64)) (i i64) (buf !u8-vec)) -> u8-vec
+    (if (fx= i (len bs)) buf
+      (fill-bytes bs (fx+ i 1) (u8-vec-set buf i (vec-ref bs i)))))
+
+  ;; Allocate exactly the number of fixed bytes in bs.
+  (def from-bytes ((bs (vec i64))) -> u8-vec
+    (fill-bytes bs 0 (u8-vec-make (len bs) 0)))
+
+  ;; Show the entire workspace vector, including any slots after the record.
+  (def islots ((buf &i32-vec) (i i64) (out str)) -> str
+    (if (fx= i (i32-vec-len buf)) out
+      (islots buf (fx+ i 1) (cat out ":" (str (i32-vec-ref buf i))))))
+
+  ;; Show the entire destination, including the prefix and suffix sentinels.
+  (def buffer-hex ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+    (if (fx= i (u8-vec-len buf)) (s/bytes-to-hex (strbuf-to-str out))
+      (buffer-hex buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+  ;; Build long wire inputs without embedding them in the fixtures.
+  (def repeat-text ((piece str) (n i64) (out !strbuf)) -> str
+    (if (fx= n 0) (strbuf-to-str out)
+      (repeat-text piece (fx- n 1) (strbuf-push-str! out piece))))
+
+  ;; Print one row as tag=value on its own line.
+  (def row ((tag str) (value str)) -> nil !io (print (cat tag "=" value)))
+
+  ;; Give boolean results a fixed byte representation.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Lowercase hex of the bytes of a string.
+  (def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx= i (len s)) (strbuf-to-str out)
+      (let ((b (byte s i)) (digits "0123456789abcdef"))
+        (hex-loop s (fx+ i 1)
+          (strbuf-push-byte! (strbuf-push-byte! out (byte digits (fxshr b 4)))
+            (byte digits (fxand b 15)))))))
+
+  ;; Lowercase hex of the bytes of s.
+  (def hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fx* (len s) 2)))))
