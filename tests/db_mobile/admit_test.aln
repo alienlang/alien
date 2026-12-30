@@ -2,7 +2,7 @@
 ;;; staging admission. Prints 0, else the first failing group.
 
 (import admit_test_mods.admit_ledger :only (g-errors g-storage-ledger g-ckpt-rotate g-heap-rebuild g-stage-ledger-fields g-frame-error-order g-ledger-overflow))
-(import admit_test_mods.admit_limits :only (g-stage-normal-misc g-ledger-frame-limit g-search-add-limit g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes g-exact-limits g-mutation-gaps))
+(import admit_test_mods.admit_limits :only (g-stage-normal-misc g-ledger-frame-limit g-search-add-limit g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes g-exact-limits g-mutation-gaps g-mutation-gaps-2))
 (import admit_test_mods.admit_sync_mono :only (g-sync-heap-monotonic))
 
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
@@ -15,4 +15,4 @@
                     g-frame-error-order g-stage-ledger-fields g-ledger-overflow
                     g-sync-heap-monotonic g-ledger-frame-limit g-search-add-limit
                     g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes
-                    g-exact-limits g-mutation-gaps) 1))
+                    g-exact-limits g-mutation-gaps g-mutation-gaps-2) 1))

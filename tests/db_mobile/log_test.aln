@@ -1,10 +1,49 @@
 ;;; tests/db_mobile/log_test.aln -- ADML v1 log codec tests (pure: passes --caps none).
 ;;; The golden vectors were computed independently; main returns 0, else the first failing group.
 
+(import result :as res)
+(import db_mobile.log :as lg)
+(import native_core_kit.log_case_kit)
 (import native_core_kit.log_case_frames)
 (import native_core_kit.log_case_scans)
 (import native_core_kit.log_case_cuts)
 (import native_core_kit.log_case_chunks)
+
+;; True iff adml-scan-chunk failed with the exact diagnostic string.
+(def- chunk-err= ((r (res/Result (pair lg/Scan i64) lg/LogErr)) (msg str)) -> bool
+  (match r ((res/Err e) (equal (lg/log-err-msg e) msg)) ((res/Ok _) nil)))
+
+;; Group 28: surviving mutation-gap pins with exact controls (L3, L4, L5, L6, L7, L10).
+(def- g-mutation-gaps-log () -> bool
+  (let* ((log3 (log-a 10 (list "a" "b" "c")))
+         (torn3 (sub log3 0 (fx- (len log3) 2)))
+         (log1 (log-a 10 (list "a")))
+         (n1 (len log1)))
+    (and ;; L3: rescue scan (required == -1) beats recorded end on a truncated log.
+         (ok-with (lg/adml-scan torn3 1 (salt-a) 10 0 -1 12 t 10)
+           (lambda (sc) (and (fx= (lg/scan-last-lsn sc) 11) (lg/scan-tail-ended sc))))
+         (equal (scan-x torn3 0 10 12 t 10) "log-truncated")
+         ;; L4: resume rejects off > len(raw) and negative off as header mismatch.
+         (ok-with (lg/adml-scan-chunk log1 36 1 (salt-a) 10 10 0 10 -1 nil 10 t)
+           (lambda (pr) (fx= (cdr pr) -1)))
+         (chunk-err= (lg/adml-scan-chunk log1 (fx+ n1 1) 1 (salt-a) 10 10 0 10 -1 nil 10 t) "adml: header mismatch")
+         (chunk-err= (lg/adml-scan-chunk log1 -1 1 (salt-a) 10 10 0 10 -1 nil 10 t) "adml: header mismatch")
+         ;; L5: adml-scan-chunk rejects negative max-frames as header mismatch.
+         (ok-with (lg/adml-scan-chunk log1 0 1 (salt-a) 10 0 0 10 -1 nil 1 t)
+           (lambda (pr) (fx= (cdr pr) -1)))
+         (chunk-err= (lg/adml-scan-chunk log1 0 1 (salt-a) 10 0 0 10 -1 nil -1 t) "adml: header mismatch")
+         ;; L6: adml-scan-chunk rejects end == -2 as header mismatch; end == -1 is open.
+         (ok-with (lg/adml-scan-chunk log1 0 1 (salt-a) 10 0 0 10 -1 nil 10 t)
+           (lambda (pr) (fx= (cdr pr) -1)))
+         (chunk-err= (lg/adml-scan-chunk log1 0 1 (salt-a) 10 0 0 10 -2 nil 10 t) "adml: header mismatch")
+         ;; L7: expected == 0 requires off == 0.
+         (ok-with (lg/adml-scan-chunk log1 0 1 (salt-a) 10 0 0 10 -1 nil 10 t)
+           (lambda (pr) (fx= (cdr pr) -1)))
+         (chunk-err= (lg/adml-scan-chunk log1 1 1 (salt-a) 10 0 0 10 -1 nil 10 t) "adml: header mismatch")
+         ;; L10: resume rejects expected < first-lsn as header mismatch.
+         (ok-with (lg/adml-scan-chunk log1 36 1 (salt-a) 10 10 0 10 -1 nil 10 t)
+           (lambda (pr) (fx= (cdr pr) -1)))
+         (chunk-err= (lg/adml-scan-chunk log1 36 1 (salt-a) 10 9 0 10 -1 nil 10 t) "adml: header mismatch"))))
 
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
@@ -15,4 +54,5 @@
   (run-groups (list g-header g-frame g-decode g-limit g-scan g-corrupt g-cut g-edges g-skip g-chunk
                     g-precut-overlap-crc g-precut-overlap-stream g-frame-trailer g-gap-payload
                     g-gap-precut g-gap-seed g-gap-lsn g-gap-frame20 g-gap-skip20 g-gap-chunk-end
-                    g-gap-recorded g-gap-chunk36 g-gap-top-tail g-overlap-resume g-chunk-end-floor g-precut-top-end g-ends-at-stop) 1))
+                    g-gap-recorded g-gap-chunk36 g-gap-top-tail g-overlap-resume g-chunk-end-floor g-precut-top-end g-ends-at-stop
+                    g-mutation-gaps-log) 1))

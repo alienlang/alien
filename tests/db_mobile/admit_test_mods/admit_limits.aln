@@ -4,7 +4,7 @@
   (import db.types :as dbt)
   (import db_mobile.admit :as ad)
   (import admit_test_mods.admit_kit :only (let-ok all-of err= ok= idle active frame stage))
-  (export g-stage-normal-misc g-ledger-frame-limit g-search-add-limit g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes g-exact-limits g-mutation-gaps)
+  (export g-stage-normal-misc g-ledger-frame-limit g-search-add-limit g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes g-exact-limits g-mutation-gaps g-mutation-gaps-2)
 
   ;; Group 5: staging queue, normal-mode loss window (exact < 1 MiB & < 256 txns, partial vs covering flush barrier,
   ;; strict stage-published/stage-flushed bounds), row count, and search delta.
@@ -179,4 +179,43 @@
            (match (ad/ledger-delete-obsolete obs-ledger 300000 nil)
              ((res/Ok x) (and (fx= (ad/storageledger-known-obsolete-bytes x) 0)
                               (fx= (ad/available-space x 200000) 200000)))
-             ((res/Err _) nil))))))
+             ((res/Err _) nil)))))
+  ;; Group 17: surviving mutation-gap pins with exact controls (A2, A4, A5, A7, A10, A11).
+  (def g-mutation-gaps-2 () -> bool
+    (let* ((rot-ok (idle 0 100000 8388608 11 0 nil 0))
+           (rot-bad (ad/make-storageledger 0 0 0 0 nil 0 0 100000 8388608 11 0 0 nil 0 0))
+           (tot-eq (idle 0 1100000 36 8 200000 nil 1179632))
+           (tot-lt (idle 0 1100000 36 8 200000 nil 1179631))
+           (log-max (idle 0 0 (dbt/DB-U60-MAX) 1 0 nil 0))
+           (log-ok (idle 0 0 1000 1 0 nil 0))
+           (sl0 (ad/storage-ledger-empty 100000))
+           (ck (active 0 0 100 0 100 1 1 0 0 0))
+           (obs (idle 0 100000 36 1 200000 t 0)))
+      (and (ad/needs-rotation-p rot-ok)
+           (not (ad/needs-rotation-p rot-bad))
+           ;; Exact delete + fresh checkpoint net gain closing shortfall (200000 + (1179632 - 1100000) == 279632).
+           (err= (frame tot-eq 900000) 2)
+           (err= (frame tot-lt 900000) 3)
+           ;; active-log-bytes + frame-bytes 61-bit overflow fails closed as AdmitStorageFull (3).
+           (err= (ad/admit-frame-storage log-max 1000000 1 0) 3)
+           (res/ok-p (ad/admit-frame-storage log-ok 1000000 1 0))
+           ;; Starting a larger checkpoint raises max-recoverable-ckpt; smaller preserves it.
+           (match (ad/admit-start-ckpt sl0 500000 300000 2)
+             ((res/Ok x) (fx= (ad/storageledger-max-recoverable-ckpt x) 300000))
+             ((res/Err _) nil))
+           (match (ad/admit-start-ckpt sl0 500000 50000 2)
+             ((res/Ok x) (fx= (ad/storageledger-max-recoverable-ckpt x) 100000))
+             ((res/Err _) nil))
+           ;; Dispatching checkpoint step accepts exact unwritten remainder, rejects +1 byte.
+           (match (ad/ledger-dispatch-ckpt-step ck 100)
+             ((res/Ok x) (fx= (ad/storageledger-ckpt-in-flight x) 100))
+             ((res/Err _) nil))
+           (err= (ad/ledger-dispatch-ckpt-step ck 101) 5)
+           ;; Deleting obsolete bytes preserves still-more flag (both t and nil).
+           (match (ad/ledger-delete-obsolete obs 100000 t)
+             ((res/Ok x) (ad/storageledger-has-more-obsolete x))
+             ((res/Err _) nil))
+           (match (ad/ledger-delete-obsolete obs 100000 nil)
+             ((res/Ok x) (not (ad/storageledger-has-more-obsolete x)))
+             ((res/Err _) nil)))))
+)
