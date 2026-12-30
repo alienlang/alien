@@ -426,6 +426,19 @@
         (runs st "MTL_CAST" (list h e 2) e) (same "FP32 NaN payloads" (list (ffi-read-u32 (host st e) 0) (ffi-read-u32 (host st e) 4)) '(2143297536 4292878336))
         (drops st (list x y g1 one zero e h))))
 
+    ;; Vulkan cases that depend on every lane, or on the exact pair count of a cast. 16 values fill a 64-byte FP32 buffer
+    ;; and a 32-byte FP16 one, so any word past them is out of bounds and counts as a violation in word 96.
+    (def- lane-edges ((b int) (st k/RtState)) -> bool !ffi
+      (let* ((xs '(0 200 5 7 1 2 3 4 5 6 7 8 9 10 11 12)) (x (slot st 0 xs)) (y (slot st 0 '(9 9 9))) (big (slot st 0 (list (inf) 2))) (big1 (slot st 0 (list 2 (inf))))
+             (h (slot st 7 '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))) (back (slot st 0 '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))))
+        (runs st "MTL_SOFTMAX" (list x y 1 2) y) (wants "softmax maximum outside lane 0" st y '(0 1 9))
+        (runs st "MTL_RMSNORM" (list big 0 y 1 2 "0") y) (wants "RMSNorm with an infinity in lane 0" st y (list (nan) 0 9))
+        (runs st "MTL_RMSNORM" (list big1 0 y 1 2 "0") y) (wants "RMSNorm with an infinity in lane 1" st y (list 0 (nan) 9))
+        (go st "MTL_CAST" (list x h 16)) (same "even FP32 to FP16 cast stays in bounds" (g b 96) 0)
+        (go st "MTL_CAST" (list h back 16)) (same "even FP16 to FP32 cast stays in bounds" (g b 96) 0)
+        (wants "even cast round trip" st back xs)
+        (drops st (list x y big big1 h back))))
+
     ;; ---- CPU and Vulkan cross-check ----
 
     ;; n reproducible values in [-2, 2) with 10 fraction bits.
@@ -523,7 +536,7 @@
       (let* ((b (vk-double-new)) (st (vk-session b t)) (cpu (k/session-new "cpu" "cpu" nil nil nil nil)))
         (same "device" (k/rtstate-device-name st) "Double_GPU___1")
         (verb-values cpu) (special-values cpu)
-        (verb-values st) (cross-checks cpu st)
+        (verb-values st) (cross-checks cpu st) (lane-edges b st)
         (same "Vulkan dispatches in the INFO tail" (m/vk-info-tail st)
           (cat " vulkan_active_handles=0 vulkan_live_bytes=0 vulkan_dispatches=" (str (g b 40)) " vulkan_available=1 vulkan_device_type=1"))
         (check "Vulkan ran the verbs" (> (g b 40) 40))

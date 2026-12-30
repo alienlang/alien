@@ -10,6 +10,7 @@
 (import gpu_dispatch_vk :as vk)
 (import gpu_dispatch_metal :as m)
 (import gpu_dispatch_tape :as tape)
+(import emit_metal_msl :as msl)
 (import sh :as sh)
 (import str :as strlib)
 
@@ -324,6 +325,28 @@
       (check "embed-u32-limit-minus-one" t (p/embed-ids-ok? (bytes-u32 4294967294) 1 4294967295 0 0))
       (check "sdpa-split-160-groups-is-1" '((0 160 1) (0 318 2)) (list (sdpa 640) (sdpa 636)))
       (check "sdpa-split-160-half-groups-is-2" '((0 160 2) (0 318 4) (0 316 4)) (list (sdpa 320) (sdpa 318) (sdpa 316))))))
+
+;; SHA-256 of each source section. A section runs from its opening text to the next one, so no byte is left out.
+(def- check-msl-sections ((src str) (start i64) (rows (list (list str)))) -> i64
+  (if (null rows) 0
+    (let* ((name (car (car rows))) (rest (cdr rows)) (next (if (null rest) "end" (car (car rest))))
+           (end (if (null rest) (len src) (string-find src (nth 1 (car rest)) start))))
+      (if (< end start) (error (cat "GPU_ASSERT msl-section-order " next))
+        (+ (check (cat "msl-source-" name) (nth 2 (car rows)) (strlib/bytes-to-hex (sha256 (sub src start end))))
+          (check-msl-sections src end rest))))))
+
+;; No GPU runs here, so the shader text is pinned. Each GEMM store indexes C at row * N + col with 64-bit factors, because
+;; a large output passes 2^32 elements, and both simdgroup kernels hand their own C to the shared tile function.
+;; After an intended shader edit, check that this still holds and copy the digest from the failure message.
+(def- test-msl-source () -> i64
+  (check-msl-sections (msl/emit-metal-msl-source) 0
+    '(("header" "#include <metal_stdlib>" "40704beee71d0fd25b80ef1fff9ac96810c5dded32db24a153c339362d8c1872")
+      ("gemm-f32" "kernel void alien_gemm_f32(" "ac945d6e73e522ad696b934f91fdd46b21d904f57ff36dc634563da8ad7636cb")
+      ("gemm-f16" "kernel void alien_gemm_f16(" "1cf9804cfea29f5f6bddf5fd8f551daeb06f7de8fa1a96ecb444867f429c8198")
+      ("gemv-to-copy" "kernel void alien_gemv_f32(" "5a7d0b932653d45325d3ca888c00af43f817fbeda1be2ea32681a30a91165bdd")
+      ("simdgroup-tile" "#ifndef ALIEN_NO_SIMDGROUP_MATRIX" "873e8287436b8656c42c6ec16c750c46a0a4bd4dd0031e45c7a7cb4020520f50")
+      ("gemm-f32-sg" "kernel void alien_gemm_f32_sg(" "b04980af4ba0d353b6a4b03339bdcea68c069720871e8158d134f8ee203a441a")
+      ("gemm-f16-sg" "kernel void alien_gemm_f16_sg(" "1e25b2aa073e11dbda80b2277bbb9d08f88a9894476fecaa5c4fcf413facac19"))))
 
 ;; Real calls and tape assertions share the same backend selection.
 (def- invoke ((d tape/Tape) (s c/Session) (op sym) (hs (list int)) (ps (list int))) -> (pair c/Session i64) (!fs !fs-ro)
@@ -805,7 +828,7 @@
                          (tape/reset-tape file)
                          (let ((vk-errors (test-vk-errors file raw)))
                            (tape/reset-tape file)
-                           (+ v metal vk-errors (test-metal-errors file) (test-handles) (test-numeric-edges)
+                           (+ v metal vk-errors (test-metal-errors file) (test-handles) (test-numeric-edges) (test-msl-source)
                              (test-round-two file raw)
                              (check "m-default" 0 (m/mtl-ordinal "metal"))
                            (check "m-ordinal-leading-zero" 12 (m/mtl-ordinal "metal:0012"))

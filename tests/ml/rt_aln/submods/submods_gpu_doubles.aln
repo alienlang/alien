@@ -234,8 +234,10 @@
         (progn (must (blk cb) "group counts" (and (fx> x 0) (fx<= x 32768) (fx> y 0) (fx<= y 3) (fx= z 1)))
                (order cb 5) (p! (blk cb) 64 x) (p! (blk cb) 72 y) 0))
       ;; Barrier 6 is recorded after the dispatch moved the order word to 6.
+      ;; Address and size of each bound buffer. A shader may only touch the size the driver asked for, not the rest of the
+      ;; memory block, which is rounded up to 64 bytes.
       (def- binds-of ((b int) (i i64) (n i64)) -> (list any) !ffi
-        (if (fx>= i n) nil (let* ((mem (g (g b (fx+ 512 (fx* 8 i))) 0))) (cons (cons (g mem 0) (c/to-i64 (g mem 8))) (binds-of b (fx+ i 1) n)))))
+        (if (fx>= i n) nil (let ((buf (g b (fx+ 512 (fx* 8 i))))) (cons (cons (g (g buf 0) 0) (c/to-i64 (g buf 8))) (binds-of b (fx+ i 1) n)))))
       (def- vk-submit ((q int) (n i64) (si int) (fence int)) -> i64 (!ffi !io)
         (let* ((b (blk q)) (r (tick b "vkQueueSubmit")) (pl (g b 56)) (lay (g pl 16)) (nb (c/to-i64 (g (g lay 0) 0))))
           (typed b si 4 "VkSubmitInfo") (must b "submit" (and (fx= n 1) (fx= (u32 si 40) 1) (= (g (g si 48) 0) (+ b 2072)) (= (g fence 0) 0)))

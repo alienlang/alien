@@ -9,6 +9,7 @@
 (import ml.simt_sim :as sim)
 (import cuda_quant_emit :as ge)
 (import emit_quant_matmul :as emit)
+(import emit_swish_ln_util :as swu)
 (import cuda_swl_goldens :as gold)
 (import str :as text)
 
@@ -647,9 +648,10 @@
                        (f64= (sim/buf-f32-ref (get (nth 2 r) "out") 0) want)))))
 
 ;; Add only the launch-limit metadata required by the interpreter, keeping the emitted code unchanged.
-(def emitter-tests () -> int !io
+(def emitter-tests () -> int (!io !try)
   (let ((ptx (text/replace-all (ge/emit-group-ptx) "\n)\n{\n" "\n)\n.maxntid 16, 16, 1\n{\n")))
     (+ (check! "native GIR emitter executed" (> (len (emit/emit-quant-matmul-ptx)) 0))
+       (check! "no 1/D constant for D=8192" (eq (at (xa-try (lambda () -> int (swu/inv-d-bits 8192))) 0) 'err))
        (group-fp8-ptx-test ptx 3 "group kernel E4M3 output is exactly 2.0" 2.0)
        (group-fp8-ptx-test ptx 4 "group kernel E5M2 output is exactly 1.0" 1.0))))
 
@@ -1155,7 +1157,7 @@
        (lt-reuse-tests st d hs))))
 
 ;; One deterministic strict-mock suite, identical under alien-run and all native optimization levels.
-(def main () -> int !io
+(def main () -> int (!io !try)
   (let ((count (+ (boundary-tests) (dtype-widths-tests) (geometry-tests '(256 384 512 1024 2048 4096)) (bf16-dwdb-test) (generic-tests)
                  (validation-tests) (sticky-tests '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911))
                  (lifecycle-tests) (numeric-tests) (quant-tests) (group-dispatch-tests '(0 1 2 3 4)) (capture-tests) (scratch-tests)

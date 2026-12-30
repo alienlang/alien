@@ -1,6 +1,7 @@
 ;;; Reference bytes from the Python emitter immediately before retirement.
 ;;; For each legal argument tuple pin the name, dynamic shared memory, byte
 ;;; count and SHA-256 of the unmodified PTX, including comments and final LF.
+(import wgmma_isa :as isa)
 (import wgmma_standalone :as w)
 (import crypto :as cr)
 (import ml_gpu_pure_helpers :only (check!))
@@ -163,11 +164,19 @@
   (exact! "sm_80 bundle" (w/bundle "sm_80") 1324580
           "2d829bc1564b50443416eca49f10a682eba93666ccc3da9cb347a29ba3dc7fa2"))
 
+;; A guard is one predicate in front of one instruction, so any other text must be an error.
+(def- guard-refuses! ((label str) (pred str) (ins str)) -> bool !try
+  (check! label (eq (at (xa-try (lambda () -> str (isa/guard pred ins))) 0) 'err)))
+
 ;; Run all byte and argument validation checks.
-(def xa-cli-main () -> i64 (!io)
+(def xa-cli-main () -> i64 (!io !try)
   (check! "reject invalid argument combinations"
     (not (or (w/valid? "sm_90" "bf16" "bf16" 64) (w/valid? "sm_80" "f32" "bf16" 0)
              (w/valid? "sm_89" "e4m3" "f32" 128) (w/valid? "sm_90a" "bf16" "bf16" 96))))
+  (check! "D=320 is past the widest kernel" (not (w/valid? "sm_90a" "bf16" "bf16" 320)))
+  (guard-refuses! "guard refuses a second instruction" "%p0" "mov.u32 %r0, 1; ret;")
+  (guard-refuses! "guard refuses an empty instruction" "%p0" "")
+  (guard-refuses! "guard refuses an empty predicate" "" "ret;")
   (sm_90a!)
   (sm_89!)
   (sm_80!)

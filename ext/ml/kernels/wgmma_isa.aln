@@ -127,7 +127,7 @@
 
   ;; A predicate guards exactly one instruction, never a line group.
   (def guard ((pred str) (ins str)) -> str
-    (if (or (fx= (len pred) 0) (not (fx= (string-find ins ";" 0) (fx- (len ins) 1))))
+    (if (or (fx= (len pred) 0) (fx= (len ins) 0) (not (fx= (string-find ins ";" 0) (fx- (len ins) 1))))
       (error "invalid predicated instruction") (cat "@" pred " " ins)))
 
   ;; Scalar slots have a closed opcode set per arity. An operand cannot
