@@ -915,8 +915,33 @@
 ;;; Suite 5: Compile-Time & Forged MIR Verifier Negative Matrix
 ;;; ============================================================================
 
-(def s3-neg-compile-cases ()
+;; Cap rows whose exact totals isolate `cond` source order, each `if`/`cond` arm, and per-object 16-byte rounding,
+;; plus malformed forms that the scan must pass to the expander instead of crashing on.
+(def s3-cap-neg-cases ()
   (list
+    ;; Forward order (65504 :align 64, then 16) compiles in `cap-shapes`; this order really needs 65600 bytes.
+    (list "neg: combined cap cond small clause before :align 64 clause" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 65600"
+      "(def bad ((x i64)) -> i64 (cond ((< x 0) (alloca-fixed b (array u8 16) (return 1))) (else (alloca-fixed a (array u8 65504) :align 64 (return 0)))))")
+    (list "neg: combined cap only in if else arm" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70000"
+      "(def bad ((x i64)) -> i64 (if (< x 0) (return 1) (progn (local-buf a 40000) (alloca-fixed b (array u8 30000) (return 0)))))")
+    (list "neg: combined cap only in cond else clause" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70000"
+      "(def bad ((x i64)) -> i64 (cond ((< x 0) (return 1)) (else (local-buf a 40000) (alloca-fixed b (array u8 30000) (return 0)))))")
+    (list "neg: combined cap in one-armed if" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70000"
+      "(def bad ((x i64)) -> i64 (if (< x 0) (progn (local-buf a 40000) (alloca-fixed b (array u8 30000) (return 0)))) (return 1))")
+    ;; A 1-byte object costs 16 bytes. Likewise, 65521 rounds to 65536 before an 8-byte table entry costs 16.
+    (list "neg: combined cap rounds 1-byte alloca-fixed to 16" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 65552"
+      "(def bad ((x i64)) -> i64 (local-buf a 65536) (alloca-fixed b (array u8 1) (return x)))")
+    (list "neg: combined cap rounds local-buf and ptr-table to 16" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 65552"
+      "(def bad ((x i64)) -> i64 (local-buf a 65521) (alloca-ptr-table tbl 1 (return x)))")
+    (list "neg: malformed cond improper clause list reaches expander" "expected a statement"
+      "(def bad ((x i64)) -> i64 (cond ((< x 0) (return 0)) . 5) (return x))")
+    (list "neg: malformed cond clause reaches expander" "cond clause must be (test body...)"
+      "(def bad ((x i64)) -> i64 (cond 5) (return x))")
+    (list "neg: malformed if with an extra arm reaches expander" "unsupported statement or wrong operand count"
+      "(def bad ((x i64)) -> i64 (if (< x 0) (return 0) (return 1) (return 2)))")))
+
+(def s3-neg-compile-cases ()
+  (append (list
     (list "neg: stack-ptr escape via return" "escape"
       "(def bad () -> (ptr i64 mut) (alloca-fixed b (array i64 4) (return b)))")
     (list "neg: stack-ptr escape via ptr-addr" "escape"
@@ -939,7 +964,7 @@
       "(def bad () -> i64 (alloca-fixed b (array u8 64) :align 128 (return 0)))")
     (list "neg: alloca-fixed size > 65536" "65536"
       "(def bad () -> i64 (alloca-fixed b (array u8 65552) (return 0)))")
-    (list "neg: combined local-buf + alloca-fixed + alloca-ptr-table > 65536" "65536"
+    (list "neg: combined local-buf + alloca-fixed + alloca-ptr-table > 65536" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 66048"
       "(def bad () -> i64 (local-buf a 40000) (alloca-fixed b (array u8 24000) (alloca-ptr-table tbl 256 (return 0))))")
     (list "neg: alloca-ptr-table N=0 rejected" "1..1024"
       "(def bad () -> i64 (alloca-ptr-table tbl 0 (return 0)))")
@@ -987,7 +1012,7 @@
       "(def bad ((a (ptr i64)) (b (ptr i64))) -> i64 (let* ((p (ptr i64) a)) (set! p b) (return (ptr-diff p a))))")
     (list "neg: ptr-diff cross-allocation via if rejected" "same tracked allocation"
       "(def bad ((flag i64) (a (ptr i64)) (b (ptr i64))) -> i64 (return (ptr-diff (if (= flag 0) a b) a)))")
-    (list "neg: combined stack cap charges spilled local + over-align pad > 65536" "65536"
+    (list "neg: combined stack cap charges spilled local + over-align pad > 65536" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 65600"
       "(def bad () -> i64 (let ((x i64 1)) (let ((px (stack-ptr i64 mut) (slot-addr x))) (alloca-fixed big (array u8 65520) :align 64 (return (ptr-load-i64 px 0))))))")
     ;; nested c-fn contravariance prevents :borrowed stack-pointer escape
     (list "neg: nested c-fn contravariance blocks apply_borrow + identity" "type mismatch"
@@ -1035,7 +1060,33 @@
     (list "neg: ptr-cast hides a pointer-bearing struct: (ptr void mut) bound by let" "would hide a struct containing pointers"
       "(struct-layout S (p (ptr u64 mut)) (n i64))\n(extern-c c_use ((tbl (ptr c-ptr mut))) -> i64 \"c_use\")\n(extern-c c_void ((p c-ptr)) -> i64 \"c_void\")\n(extern-c c_ro ((p (ptr void))) -> i64 \"c_ro\")\n(def bad () -> i64 (alloca-fixed s S (alloca-ptr-table tbl 2 (let ((v (stack-ptr void mut) (ptr-cast s (ptr void mut)))) (return (c_void v))))))")
     (list "neg: ptr-cast hides a pointer-bearing struct: c-ptr from a pointer parameter" "would hide a struct containing pointers"
-      "(struct-layout S (p (ptr u64 mut)) (n i64))\n(extern-c c_use ((tbl (ptr c-ptr mut))) -> i64 \"c_use\")\n(extern-c c_void ((p c-ptr)) -> i64 \"c_void\")\n(extern-c c_ro ((p (ptr void))) -> i64 \"c_ro\")\n(def bad ((q (ptr S mut))) -> i64 (return (c_void (ptr-cast q c-ptr))))")))
+      "(struct-layout S (p (ptr u64 mut)) (n i64))\n(extern-c c_use ((tbl (ptr c-ptr mut))) -> i64 \"c_use\")\n(extern-c c_void ((p c-ptr)) -> i64 \"c_void\")\n(extern-c c_ro ((p (ptr void))) -> i64 \"c_ro\")\n(def bad ((q (ptr S mut))) -> i64 (return (c_void (ptr-cast q c-ptr))))")
+    ;; General lock (not edited-loop evidence): `xa-air-rt-s-scan-lbufs` runs before the combined cap loop, so this
+    ;; non-constant size is refused there. The edited loop is isolated by the `combined stack allocations` rows below.
+    (list "neg: local-buf non-constant size refused (scan-lbufs general lock)" "local-buf size must be a compile-time constant in 1..65536"
+      "(def bad ((x i64)) -> i64 (local-buf b (+ x 1)) (return 0))")
+    ;; Edited-loop isolation: every row requires the exact combined-cap message and total, never the later
+    ;; `total l.alloca exceeds 65536` audit. These sizes are multiples of 16; `s3-cap-neg-cases` locks rounding.
+    (list "neg: combined cap counts real buffers beside a let shadowing local-buf" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70000"
+      "(def bad ((x i64)) -> i64 (let ((local-buf i64 x)) (local-buf a 40000) (alloca-fixed b (array u8 30000) (return local-buf))))")
+    (list "neg: combined cap in progn body" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70000"
+      "(def bad ((x i64)) -> i64 (progn (local-buf a 40000) (alloca-fixed b (array u8 30000) (return x))))")
+    (list "neg: combined cap in let* body" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70000"
+      "(def bad ((x i64)) -> i64 (let* ((y i64 x)) (local-buf a 40000) (alloca-fixed b (array u8 30000) (return y))))")
+    (list "neg: combined cap in while body" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70000"
+      "(def bad ((x i64) (n i64)) -> i64 (while (< x n) (local-buf a 40000) (alloca-fixed b (array u8 30000) (return x)) (set! x (+ x 1))) (return 0))")
+    (list "neg: combined cap in let-mv body" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70000"
+      "(def mv_al ((x i64)) -> (values i64 i64) (return (values x x)))\n(def bad ((x i64)) -> i64 (let-mv ((a i64) (b i64)) (call-leaf mv_al x) (local-buf c 40000) (alloca-fixed e (array u8 30000) (return (+ a b)))))")
+    (list "neg: combined cap in if branch" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70000"
+      "(def bad ((x i64)) -> i64 (if (< x 0) (progn (local-buf a 40000) (alloca-fixed b (array u8 30000) (return 0))) (return 1)))")
+    (list "neg: combined cap in cond body" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70000"
+      "(def bad ((x i64)) -> i64 (cond ((< x 0) (local-buf a 40000) (alloca-fixed b (array u8 30000) (return 0))) (else (return 1))))")
+    (list "neg: combined cap in alloca-fixed body" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70016"
+      "(def bad ((x i64)) -> i64 (alloca-fixed q (array u8 16) (local-buf a 40000) (alloca-fixed b (array u8 30000) (return x))))")
+    (list "neg: combined cap in alloca-ptr-table body" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 70016"
+      "(def bad ((x i64)) -> i64 (alloca-ptr-table tbl 2 (local-buf a 40000) (alloca-fixed b (array u8 30000) (return x))))")
+    (list "neg: combined cap boundary 65552 fails" "combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: 65552"
+      "(def bad ((x i64)) -> i64 (local-buf a 40000) (alloca-fixed b (array u8 25552) (return x)))")) (s3-cap-neg-cases)))
 
 (def s3-run-neg-compile-loop (cases idx d alien) (!io !fs-rw !exec)
   (if (null cases)
@@ -1236,6 +1287,78 @@
       (list alien "--file" m5 "--target" "aarch64-apple-none" "-O2" "--out-obj" (cat d "/m5_apple.o") "--allow-extern-c"))
     (s3-run-ok "leaf address aarch64-apple-none --sym-prefix zz_ def- leaf-addr"
       (list alien "--file" m5 "--target" "aarch64-apple-none" "-O2" "--sym-prefix" "zz_" "--out-obj" (cat d "/m5_apple_zz.o") "--allow-extern-c"))))
+
+;;; `local-buf`-shadowing `let` bindings (Bug A) + `(attrs isr)` 256 B stack buffer (Bug B) positives.
+;;; Covers a top-level `let`, `let*`, `let` inside `if`, `let` inside `cond` clauses and inside `while` bodies,
+;;; a `call-leaf` operand spelled `local-buf`, the exact 65536 B cap boundary (`cap_exact`), and cap shapes.
+;;; All are compile+verify checks only (no execution step in this suite).
+(def s3-localbuf-shadow-src ()
+  (cat
+    "(def shadow_let ((x i64)) -> i64 (let ((local-buf i64 (+ x 1))) (return local-buf)))\n"
+    "(def shadow_let_star ((x i64)) -> i64 (let* ((local-buf i64 x) (y i64 (+ local-buf 2))) (return y)))\n"
+    "(def shadow_nested ((x i64)) -> i64 (local-buf b 32) (let ((local-buf i64 x)) (put! b 0 local-buf) (return (+ (at b 0) local-buf))))\n"
+    "(def shadow_cond ((x i64)) -> i64 (let ((local-buf i64 x)) (cond ((< local-buf 0) (return -1)) (else (return local-buf)))))\n"
+    "(def shadow_while ((x i64) (n i64)) -> i64 (let ((local-buf i64 x) (i i64 0) (s i64 0)) (while (< i n) (set! s (+ s local-buf)) (set! i (+ i 1))) (return s)))\n"
+    "(def shadow_if_branches ((x i64)) -> i64 (if (< x 0) (let ((local-buf i64 (- 0 x))) (return local-buf)) (let ((local-buf i64 x)) (return local-buf))))\n"
+    "(def shadow_cond_inner ((x i64)) -> i64 (cond ((< x 0) (let ((local-buf i64 (- 0 x))) (return local-buf))) (else (return x))))\n"
+    "(def shadow_while_inner ((x i64) (n i64)) -> i64 (let ((i i64 0) (s i64 0)) (while (< i n) (let ((local-buf i64 x)) (set! s (+ s local-buf)) (set! i (+ i 1)))) (return s)))\n"
+    "(def shadow_add ((a i64) (b i64)) -> i64 (return (+ a b)))\n"
+    "(def shadow_operand ((x i64) (y i64)) -> i64 (let ((local-buf i64 x)) (return (call-leaf shadow_add local-buf y))))\n"
+    "(def cap_exact ((x i64)) -> i64 (local-buf a 40000) (alloca-fixed b (array u8 25536) (return x)))\n"))
+
+;;; Every over-cap statement shape at a small size, so each negative fails for the cap alone, plus the exact
+;;; `cond` order that fits: 65504 bytes at `:align 64` first, then 16 bytes, for a final aligned total of 65536.
+(def s3-cap-shapes-src ()
+  (cat
+    "(def cap_cond_fwd ((x i64)) -> i64 (cond ((< x 0) (alloca-fixed a (array u8 65504) :align 64 (return 0))) (else (alloca-fixed b (array u8 16) (return 1)))))\n"
+    "(def- cap_mv ((x i64)) -> (values i64 i64) (return (values x x)))\n"
+    "(def cap_progn ((x i64)) -> i64 (progn (local-buf a 64) (alloca-fixed b (array u8 64) (return x))))\n"
+    "(def cap_let_star ((x i64)) -> i64 (let* ((y i64 x)) (local-buf a 64) (alloca-fixed b (array u8 64) (return y))))\n"
+    "(def cap_while ((x i64) (n i64)) -> i64 (while (< x n) (local-buf a 64) (alloca-fixed b (array u8 64) (return x)) (set! x (+ x 1))) (return 0))\n"
+    "(def cap_let_mv ((x i64)) -> i64 (let-mv ((a i64) (b i64)) (call-leaf cap_mv x) (local-buf c 64) (alloca-fixed e (array u8 64) (return (+ a b)))))\n"
+    "(def cap_if_then ((x i64)) -> i64 (if (< x 0) (progn (local-buf a 64) (alloca-fixed b (array u8 64) (return 0))) (return 1)))\n"
+    "(def cap_if_else ((x i64)) -> i64 (if (< x 0) (return 1) (progn (local-buf a 64) (alloca-fixed b (array u8 64) (return 0)))))\n"
+    "(def cap_if_one ((x i64)) -> i64 (if (< x 0) (progn (local-buf a 64) (alloca-fixed b (array u8 64) (return 0)))) (return 1))\n"
+    "(def cap_cond_first ((x i64)) -> i64 (cond ((< x 0) (local-buf a 64) (alloca-fixed b (array u8 64) (return 0))) (else (return 1))))\n"
+    "(def cap_cond_else ((x i64)) -> i64 (cond ((< x 0) (return 1)) (else (local-buf a 64) (alloca-fixed b (array u8 64) (return 0)))))\n"
+    "(def cap_af_body ((x i64)) -> i64 (alloca-fixed q (array u8 16) (local-buf a 64) (alloca-fixed b (array u8 64) (return x))))\n"
+    "(def cap_pt_body ((x i64)) -> i64 (alloca-ptr-table tbl 2 (local-buf a 64) (alloca-fixed b (array u8 64) (return x))))\n"
+    "(def cap_shadow ((x i64)) -> i64 (let ((local-buf i64 x)) (local-buf a 64) (alloca-fixed b (array u8 64) (return local-buf))))\n"
+    "(def cap_round ((x i64)) -> i64 (local-buf a 65) (alloca-fixed b (array u8 1) (alloca-ptr-table tbl 1 (return x))))\n"
+    "(def cap_slot ((x i64)) -> i64 (let ((v i64 x)) (let ((pv (stack-ptr i64 mut) (slot-addr v))) (alloca-fixed big (array u8 64) :align 64 (return (ptr-load-i64 pv 0))))))\n"))
+
+(def s3-isr-buf-src ()
+  (cat
+    "(def isr_buf256 ((x i64)) -> i64 (attrs isr) (local-buf b 256) (put-u64! b 0 x) (return (load-u64 b 0)))\n"))
+
+(def s3-run-localbuf-shadow-suite (d alien) (!io !fs-rw !exec)
+  (let ((m6 (cat d "/s3_localbuf_shadow.aln"))
+        (m7 (cat d "/s3_isr_buf.aln"))
+        (m8 (cat d "/s3_cap_shapes.aln")))
+    (write-file m6 (s3-localbuf-shadow-src))
+    (write-file m7 (s3-isr-buf-src))
+    (write-file m8 (s3-cap-shapes-src))
+    (s3-run-ok "shadowed local-buf let x86-64 -O1 --verify-ir" (list alien "--file" m6 "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/m6_x64_o1.o") "--verify-ir"))
+    (s3-run-ok "shadowed local-buf let x86-64 -O2 --verify-ir" (list alien "--file" m6 "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/m6_x64_o2.o") "--verify-ir"))
+    (s3-run-ok "shadowed local-buf let x86-64 -Os --verify-ir" (list alien "--file" m6 "--target" "x86-64-none" "-Os" "--out-obj" (cat d "/m6_x64_os.o") "--verify-ir"))
+    (s3-run-ok "shadowed local-buf let aarch64 -O1 --verify-ir" (list alien "--file" m6 "--target" "aarch64-none" "-O1" "--out-obj" (cat d "/m6_a64_o1.o") "--verify-ir"))
+    (s3-run-ok "shadowed local-buf let aarch64 -O2 --verify-ir" (list alien "--file" m6 "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/m6_a64_o2.o") "--verify-ir"))
+    (s3-run-ok "shadowed local-buf let aarch64 -Os --verify-ir" (list alien "--file" m6 "--target" "aarch64-none" "-Os" "--out-obj" (cat d "/m6_a64_os.o") "--verify-ir"))
+    (s3-run-ok "isr 256B local-buf x86-64 -O1 --verify-ir" (list alien "--file" m7 "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/m7_x64_o1.o") "--verify-ir"))
+    (s3-run-ok "isr 256B local-buf x86-64 -O2 --verify-ir" (list alien "--file" m7 "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/m7_x64_o2.o") "--verify-ir"))
+    (s3-run-ok "isr 256B local-buf x86-64 -Os --verify-ir" (list alien "--file" m7 "--target" "x86-64-none" "-Os" "--out-obj" (cat d "/m7_x64_os.o") "--verify-ir"))
+    (s3-run-ok "isr 256B local-buf aarch64 -O1 --verify-ir" (list alien "--file" m7 "--target" "aarch64-none" "-O1" "--out-obj" (cat d "/m7_a64_o1.o") "--verify-ir"))
+    (s3-run-ok "isr 256B local-buf aarch64 -O2 --verify-ir" (list alien "--file" m7 "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/m7_a64_o2.o") "--verify-ir"))
+    (s3-run-ok "isr 256B local-buf aarch64 -Os --verify-ir" (list alien "--file" m7 "--target" "aarch64-none" "-Os" "--out-obj" (cat d "/m7_a64_os.o") "--verify-ir"))
+    (s3-run-ok "cap shapes and cond :align 64 first x86-64-none -O1 --verify-ir" (list alien "--file" m8 "--target" "x86-64-none" "-O1" "--out-obj" (cat d "/m8_x64_o1.o") "--verify-ir"))
+    (s3-run-ok "cap shapes and cond :align 64 first x86-64-none -O2 --verify-ir" (list alien "--file" m8 "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/m8_x64_o2.o") "--verify-ir"))
+    (s3-run-ok "cap shapes and cond :align 64 first x86-64-none -Os --verify-ir" (list alien "--file" m8 "--target" "x86-64-none" "-Os" "--out-obj" (cat d "/m8_x64_os.o") "--verify-ir"))
+    (s3-run-ok "cap shapes and cond :align 64 first aarch64-none -O1 --verify-ir" (list alien "--file" m8 "--target" "aarch64-none" "-O1" "--out-obj" (cat d "/m8_a64_o1.o") "--verify-ir"))
+    (s3-run-ok "cap shapes and cond :align 64 first aarch64-none -O2 --verify-ir" (list alien "--file" m8 "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/m8_a64_o2.o") "--verify-ir"))
+    (s3-run-ok "cap shapes and cond :align 64 first aarch64-none -Os --verify-ir" (list alien "--file" m8 "--target" "aarch64-none" "-Os" "--out-obj" (cat d "/m8_a64_os.o") "--verify-ir"))
+    (s3-run-ok "cap shapes and cond :align 64 first wasm32-none -O1 --verify-ir" (list alien "--file" m8 "--target" "wasm32-none" "-O1" "--out-obj" (cat d "/m8_w32_o1.o") "--verify-ir"))
+    (s3-run-ok "cap shapes and cond :align 64 first wasm32-none -O2 --verify-ir" (list alien "--file" m8 "--target" "wasm32-none" "-O2" "--out-obj" (cat d "/m8_w32_o2.o") "--verify-ir"))
+    (s3-run-ok "cap shapes and cond :align 64 first wasm32-none -Os --verify-ir" (list alien "--file" m8 "--target" "wasm32-none" "-Os" "--out-obj" (cat d "/m8_w32_os.o") "--verify-ir"))))
 
 ;;; Stack-Pointer, Bounds, Variadic, & Wasm32 Positive Regression Modules
 (def s3-callback-plain-src ()
@@ -2953,6 +3076,7 @@
         (s3-run-wasm-suite d alien clang wasm-ld node readobj)
         (s3-run-plain-strict-suite d alien)
         (s3-run-over-aligned-suite d alien clang cc)
+        (s3-run-localbuf-shadow-suite d alien)
         (s3-run-realigned-loops d alien cc clang lld qemu '((32 32 12) (64 64 12) (64 32 12) (32 64 4)) t)
         (s3-run-callback-borrow-suite d alien clang cc)
         (s3-run-bounds-regression-suite d alien)

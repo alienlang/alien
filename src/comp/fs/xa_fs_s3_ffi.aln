@@ -2811,8 +2811,11 @@
         (xa-air-rt-emit0 "l.store" (list (xa-air-top "i32") psym (xa-air-iop 0) (car (car tv))) (cdr tv)))
       (xa-air-rt-emit0 "l.store" (list (xa-air-top mt) psym (xa-air-iop 0) val) st1))))
 
-;; Combined compile-time stack-allocation cap check (`local-buf` + `alloca-fixed` + `alloca-ptr-table` + pre-counted
-;; spilled `slot-addr` locals + alignment padding + final `max-al` round-up <= 65536 B), mirroring `xa-fs-p3-scan-allocas`.
+;; Combined stack cap (`local-buf` + `alloca-fixed` + `alloca-ptr-table` + spilled `slot-addr` + alignment padding
+;; + final `max-al` round-up <= 65536 B), mirroring `xa-fs-p3-scan-allocas`. Statement-aware like `xa-air-rt-s-scan-lbufs`,
+;; so a `let` binding named `local-buf` is not a decl. It walks `progn`/`let`/`let*`/`while`/`for`/`let-mv`/`alloca-*`
+;; bodies and `if`/`cond` arms in source order, since padding depends on that order; `cond` clauses go into
+;; `xa-air-rt-s-lbuf-push-cond` reversed, because that helper prepends each body. It skips malformed forms rather than crashing on them.
 (def- xa-fs-p3-check-stack-cap-loop (stk env tot max-al)
   (if (null stk)
     (let ((ftot (if (fx> max-al 16) (xa-air-rt-s-align-up tot max-al) tot)))
@@ -2820,7 +2823,7 @@
         (error (cat "Alien-S: combined stack allocations (local-buf + alloca-fixed + alloca-ptr-table + slot-addr) exceed 65536 bytes: " (str ftot)))))
     (let ((x (car stk)) (rest (cdr stk)))
       (cond
-        ((not (pairp x)) (xa-fs-p3-check-stack-cap-loop rest env tot max-al))
+        ((not (and (pairp x) (xa-air-proper-list-p x))) (xa-fs-p3-check-stack-cap-loop rest env tot max-al))
         ((and (eq (car x) 'local-buf) (xa-air-rt-s-form-p x 3))
          (let ((n (xa-air-rt-s-const-size (nth 2 x) env)))
            (xa-fs-p3-check-stack-cap-loop rest env (+ tot (xa-air-rt-s-align-up n 16)) max-al)))
@@ -2836,7 +2839,15 @@
          (let* ((n (xa-air-rt-s-const-size (nth 2 x) env))
                 (bsz (* n (xa-fs-p3-ptr-width env))))
            (xa-fs-p3-check-stack-cap-loop (xa-append-fast (cdr (cdr (cdr x))) rest) env (+ tot (xa-air-rt-s-align-up bsz 16)) max-al)))
-        (t (xa-fs-p3-check-stack-cap-loop (cons (car x) (cons (cdr x) rest)) env tot max-al))))))
+        ((eq (car x) 'progn) (xa-fs-p3-check-stack-cap-loop (xa-append-fast (cdr x) rest) env tot max-al))
+        ((or (eq (car x) 'let) (eq (car x) 'let*) (eq (car x) 'while) (eq (car x) 'for))
+         (xa-fs-p3-check-stack-cap-loop (if (fx>= (xa-list-len x) 3) (xa-append-fast (cdr (cdr x)) rest) rest) env tot max-al))
+        ((eq (car x) 'let-mv) (xa-fs-p3-check-stack-cap-loop (if (fx>= (xa-list-len x) 4) (xa-append-fast (cdr (cdr (cdr x))) rest) rest) env tot max-al))
+        ((eq (car x) 'if)
+         (let ((n (xa-list-len x)))
+           (xa-fs-p3-check-stack-cap-loop (cond ((fx= n 4) (cons (nth 2 x) (cons (nth 3 x) rest))) ((fx= n 3) (cons (nth 2 x) rest)) (t rest)) env tot max-al)))
+        ((eq (car x) 'cond) (xa-fs-p3-check-stack-cap-loop (xa-air-rt-s-lbuf-push-cond (reverse (cdr x)) rest) env tot max-al))
+        (t (xa-fs-p3-check-stack-cap-loop rest env tot max-al))))))
 
 ;; Entry point for combined stack-allocation cap check (spilled `slot-addr` bytes passed in `tot` from O(N) pre-pass).
 (def xa-fs-p3-check-stack-cap (stk env tot)
