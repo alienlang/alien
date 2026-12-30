@@ -12,7 +12,12 @@
 ;;;   Narrowing tests each 32-value block (two 16-lane halves) for a nonzero subnormal in registers and falls back to
 ;;;   scalar RNE for those 32 values alone (the 16-value tail falls back as 16). Zero lanes alone stay on the vector
 ;;;   path (see bf16-cvt-fast). Without AVX-512 BF16, or with ALIEN_NO_AVX512=1, the same entry point always runs
-;;;   the scalar path.
+;;;   the scalar path. There is no init entry point and no mode to mis-set: v512_bf16_has_avx512_bf16 reports the
+;;;   compiler CPU probe (AVX-512F/BW/DQ/VL, AVX2, FMA, OS ZMM state, and AVX512_BF16), and the first probe caches
+;;;   its answer in private words with plain stores. ALIEN_NO_AVX512 therefore only matters before that first probe
+;;;   (only the exact value 1 disables the wide path, and x86-64-none has no environment). Call the query once
+;;;   before starting worker threads so concurrent first use doesn't race the cache; after that the kernels share no
+;;;   mutable state.
 ;;;
 ;;; Exact contract for both dispatch paths (GEMM/GEMV): the wide path uses processor VDPBF16PS and the scalar path
 ;;; uses f64 accumulation rounded once to f32. VDPBF16PS flushes BF16 subnormals: any BF16 with exponent zero
@@ -22,9 +27,20 @@
 ;;; either path. Inf, NaN, zeros and normals are exact on both sides. Conversions differ on purpose: f32 <-> BF16
 ;;; widen and narrow are exact and never flush (widen preserves every BF16 value bit for bit; narrow is
 ;;; round-to-nearest, ties to even, including f32 subnormals: 0x00008000 ties to 0x0000, 0x00400000 narrows to
-;;; 0x0040, 0x007FFFFF rounds up to 0x0080); only the dot-product helper flushes subnormals. The BF16 conversions
-;;; always round to nearest even and never consult the caller rounding mode. VDPBF16PS accumulation matches that
-;;; mode only under the default FE_TONEAREST with DAZ and FTZ clear, which callers should keep for the bounds below.
+;;; 0x0040, 0x007FFFFF rounds up to 0x0080); only the dot-product helper flushes subnormals. Narrowing a NaN sets
+;;; the BF16 quiet bit and keeps the sign and the top payload bits, so the signaling 0x7f800001 becomes 0x7fc0,
+;;; never Inf, and 0x7f810000 becomes 0x7fc1. A finite value at or past the midpoint above the largest BF16 becomes
+;;; signed Inf on both paths. Widening is the raw top 16 bits, so signaling NaNs, payloads, subnormals and signed
+;;; zeros keep their exact bits.
+;;;
+;;; Floating-point scope: the dot-product values and the bound below assume the default IEEE-754 round-to-nearest-even
+;;; mode with FTZ and DAZ clear. The conversions don't consult that mode, and their bits also hold with FTZ or DAZ set
+;;; (narrowing classifies raw bits first, while widening only moves bits), but every kernel assumes FP exception
+;;; traps stay masked. Sticky exception flags aren't part of the contract on either path, because an intermediate
+;;; wide overflow that the f64 repair cancels can set flags the scalar path wouldn't. The kernels never clear flags.
+;;; Unused tail lanes can't add an exception of their own, since masked loads zero them and conversion tails don't
+;;; read or write past the declared count; live signaling NaNs and live overflow still may signal if a caller
+;;; unmasks traps anyway.
 ;;;
 ;;; Overflow safety: the wide path never scans its inputs. A partial sum that overflows f32 becomes Inf or NaN in
 ;;; its cell, the one bit test on that cell sees exponent all ones, and only that cell is recomputed with the f64
@@ -35,12 +51,8 @@
 ;;; threshold is not simply exact dot > FLT_MAX: FLT_MAX + 2^102 is exact in f64; only the final rounding to f32
 ;;; rounds back to FLT_MAX, so it does not overflow. Cancelling extremes such as (2^127)*(2^127) + (-2^127)*(2^127)
 ;;; still give exact 0.0 on both arms, even though the f32 pairing overflowed to NaN first. A true single overflow (for
-;;; example 2^127 * 2^127) produces Inf and raises FE_OVERFLOW on either path. Callers must keep all FP exception
-;;; traps masked (the default, including FE_OVERFLOW, FE_INVALID, and FE_INEXACT) and must not treat sticky flags as
-;;; meaningful: an intermediate f32 overflow that later cancels can still set those sticky flags on the wide arm even
-;;; though the recomputed value is finite, the wide path may raise them before the f64 repair runs, earlier rows are
-;;; already written, and the kernel never clears those flags. Narrowing never relies on a flush-friendly FP flag state:
-;;; each vector block is tested in registers, so subnormal inputs stay bit exact with FTZ or DAZ set.
+;;; example 2^127 * 2^127) produces Inf on either path; earlier rows may already be written when a later cell needs
+;;; its repair, but a rejected call never writes anything.
 ;;;
 ;;; Accumulation order: the wide path adds even and odd pairs per lane as ((a0*b0) + (a1*b1)) in f32, then reduces
 ;;; lanes in processor order; the scalar path adds products sequentially in f64. VDPBF16PS also flushes any
@@ -65,14 +77,20 @@
 ;;; step (GEMM) or one X vector per K step (GEMV).
 ;;;
 ;;; Calling convention:
-;;;   - A kernel checks every argument first, also when a dimension is 0. It returns -1 before any write if a
-;;;     dimension is negative or above 2^30, a required pointer is NULL, or the f32 output overlaps a BF16 input.
-;;;     Declared-range wraparound is checked before any empty shortcut, so a wrapped operand is rejected even when
-;;;     the output is empty. 0 means success. Empty work returns 0 and writes nothing, except K = 0 which writes
-;;;     exact +0.0.
-;;;   - Pointers need no alignment. No access leaves an operand: K tails use masked byte loads and conversion
-;;;     tails use a masked 32-byte store or a scalar loop.
-;;;   - To use many threads, give each one a range of rows of C (GEMM) or y (GEMV); the kernels share no state.
+;;;   - A kernel checks every argument first, also when a dimension is 0. Each dimension must lie in [0, 2^30]
+;;;     (the products need no separate cap: with those bounds every byte count and element index fits i64), and
+;;;     every pointer must be non-NULL, empty work included. Any shared byte between the output and an input is
+;;;     rejected, so exact in-place calls and the cross-width aliasing a 4-byte f32 range can have with a 2-byte
+;;;     BF16 range don't run; inputs may alias each other freely. Declared-range wraparound is checked in u64
+;;;     before any empty shortcut, so a wrapped operand is rejected even when the output is empty, while a range
+;;;     ending exactly at 2^64 doesn't wrap. Rejection returns -1 before any access. Empty work returns 0 and
+;;;     writes nothing, except K = 0 with live output, which writes exact +0.0 to every output cell.
+;;;   - Pointers need no alignment. No access leaves an operand: K tails use masked byte loads, conversion tails
+;;;     use a masked 32-byte store or a scalar loop, and widening's i-1 load stays inside the input because the
+;;;     vector part starts at 32. The compiler clears the upper vector state (vzeroupper) before every return
+;;;     from a wide leaf.
+;;;   - To use many threads, prime the CPU query once, then give each thread a range of rows of C (GEMM) or y
+;;;     (GEMV), or a disjoint conversion range.
 
 ;; ---- Arguments ----
 
@@ -347,10 +365,9 @@
              (mx f32 (v512-reduce-max-f32 (v512-cast-i512->f32 d))))
         (if (= (f32->bits mx) 8388608)
           (call-leaf bf16-cvt-scalar i (+ i 16) dst src)
-          (progn
-            (v512-mask-storeu-f32! 255 fview (shr i 1)
-                                   (v512-cast-i512->f32 (v512-cvtneps2bf16 lo)))
-            (set! i (+ i 16))))))
+          (v512-mask-storeu-f32! 255 fview (shr i 1)
+                                 (v512-cast-i512->f32 (v512-cvtneps2bf16 lo))))
+        (set! i (+ i 16))))
     (if (< i n) (call-leaf bf16-cvt-scalar i n dst src)))
   (return 0))
 
