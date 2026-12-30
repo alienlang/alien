@@ -363,11 +363,14 @@
   ;; Tree Mode Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Normalize legacy Git tree file modes (e.g. 100664/100600 -> 100644, 100775 -> 100755) matching git canon_mode.
+  ;; Normalize a Git tree mode as git's canon_mode does: regular files keep only the owner
+  ;; execute bit, directories and symlinks lose their permissions, and every other type is a gitlink.
   (def- canon-tree-mode ((mode i64)) -> i64
-    (if (fx= (fxand mode 61440) 32768)
-      (if (not (fx= (fxand mode 64) 0)) 33261 33188)
-      mode))
+    (let ((kind (fxand mode 61440)))
+      (cond ((fx= kind 32768) (if (not (fx= (fxand mode 64) 0)) 33261 33188))
+            ((fx= kind 16384) 16384)
+            ((fx= kind 40960) 40960)
+            (t 57344))))
 
   ;; Format a POSIX/Git file mode integer as a 6-digit zero-padded octal string, zero-alloc for common modes.
   (def tree-mode-format ((mode i64)) -> str
@@ -811,6 +814,87 @@
         (if (fx< sp 0) (values m sp "")
           (let ((cm (canon-tree-mode m))) (values cm sp (tree-mode-format cm)))))))
 
+  ;; True iff a tree entry name is "." or "..".
+  (def- dot-tree-name? ((data str) (ns i64) (nlen i64)) -> bool
+    (and (fx> nlen 0) (fx<= nlen 2) (fx= (byte data ns) 46)
+         (or (fx= nlen 1) (fx= (byte data (fx+ ns 1)) 46))))
+
+  ;; Windows ignores trailing dots and spaces, and a colon starts an alternate data stream.
+  (def- ntfs-dotgit-tail? ((data str) (p i64) (end i64)) -> bool
+    (if (fx>= p end) t
+      (let ((b (byte data p)))
+        (cond ((or (fx= b 46) (fx= b 32)) (ntfs-dotgit-tail? data (fx+ p 1) end))
+              ((fx= b 58) t)
+              (t nil)))))
+
+  ;; True iff one backslash-delimited NTFS component names .git or its git~1 short name.
+  (def- ntfs-component? ((data str) (p i64) (end i64)) -> bool
+    (let ((n (fx- end p)))
+      (or (and (fx>= n 4) (fx= (fxor (bytes-u32-at data p) 538976256) 1953064750)
+               (ntfs-dotgit-tail? data (fx+ p 4) end))
+          (and (fx>= n 5) (fx= (fxor (bytes-u32-at data p) 2105376) 2121558375)
+               (fx= (byte data (fx+ p 4)) 49) (ntfs-dotgit-tail? data (fx+ p 5) end)))))
+
+  ;; Checks every NTFS component, since a backslash inside a tree name is a directory separator on Windows.
+  (def- ntfs-dotgit? ((data str) (p i64) (end i64)) -> bool
+    (let* ((slash (bytes-find-byte-in data p end 92)) (q (if (fx< slash 0) end slash)))
+      (or (ntfs-component? data p q) (and (fx>= slash 0) (ntfs-dotgit? data (fx+ slash 1) end)))))
+
+  ;; Skips the UTF-8 codepoints HFS+ ignores: U+200C..U+200F, U+202A..U+202E, U+206A..U+206F, and U+FEFF.
+  (def- hfs-skip ((data str) (p i64) (end i64)) -> i64
+    (if (fx> (fx+ p 3) end) p
+      (let ((a (byte data p)) (b (byte data (fx+ p 1))) (c (byte data (fx+ p 2))))
+        (if (or (and (fx= a 226) (fx= b 128) (or (and (fx>= c 140) (fx<= c 143)) (and (fx>= c 170) (fx<= c 174))))
+                (and (fx= a 226) (fx= b 129) (fx>= c 170) (fx<= c 175))
+                (and (fx= a 239) (fx= b 187) (fx= c 191)))
+          (hfs-skip data (fx+ p 3) end) p))))
+
+  ;; True when Git's HFS+ decoder stops at p: the end, U+FFFE or U+FFFF, or any malformed UTF-8
+  ;; sequence. A valid scalar such as U+FFFD isn't an ending, so it keeps .git plus that scalar ordinary.
+  (def- hfs-end? ((data str) (p i64) (end i64)) -> bool
+    (if (fx>= p end) t
+      (let ((a (byte data p)) (n (fx- end p)))
+        (cond
+          ((fx< a 128) nil)
+          ((and (fx>= a 194) (fx<= a 223))
+           (not (and (fx>= n 2) (fx>= (byte data (fx+ p 1)) 128) (fx<= (byte data (fx+ p 1)) 191))))
+          ((and (fx>= a 224) (fx<= a 239))
+           (not (and (fx>= n 3)
+                     (let ((b (byte data (fx+ p 1))) (c (byte data (fx+ p 2))))
+                       (and (fx>= c 128) (fx<= c 191)
+                            (cond ((fx= a 224) (and (fx>= b 160) (fx<= b 191)))
+                                  ((fx= a 237) (and (fx>= b 128) (fx<= b 159)))
+                                  ((fx= a 239) (and (fx>= b 128) (fx<= b 191)
+                                                    (not (and (fx= b 191) (fx>= c 190)))))
+                                  (t (and (fx>= b 128) (fx<= b 191)))))))))
+          ((and (fx>= a 240) (fx<= a 244))
+           (not (and (fx>= n 4)
+                     (let ((b (byte data (fx+ p 1))) (c (byte data (fx+ p 2))) (d (byte data (fx+ p 3))))
+                       (and (fx>= c 128) (fx<= c 191) (fx>= d 128) (fx<= d 191)
+                            (cond ((fx= a 240) (and (fx>= b 144) (fx<= b 191)))
+                                  ((fx= a 244) (and (fx>= b 128) (fx<= b 143)))
+                                  (t (and (fx>= b 128) (fx<= b 191)))))))))
+          (t t)))))
+
+  ;; Matches ".git" at i once HFS+ ignorable codepoints are removed, ending where Git's decoder stops.
+  (def- hfs-dotgit? ((data str) (p i64) (end i64) (i i64)) -> bool
+    (let ((q (hfs-skip data p end)))
+      (cond ((fx= i 4) (hfs-end? data q end))
+            ((fx>= q end) nil)
+            (t (let ((b (byte data q)))
+                 (and (if (fx= i 0) (fx= b 46) (fx= (fxor b 32) (byte ".git" i)))
+                      (hfs-dotgit? data (fx+ q 1) end (fx+ i 1))))))))
+
+  ;; True iff Git's is_ntfs_dotgit or is_hfs_dotgit rejects the name. The rules don't combine, so an
+  ;; ignorable codepoint beside a colon or trailing dot stays an ordinary name, just as it does in Git.
+  (def- dotgit-tree-name? ((data str) (ns i64) (nlen i64)) -> bool
+    (let ((end (fx+ ns nlen)))
+      (or (ntfs-dotgit? data ns end) (hfs-dotgit? data ns end 0))))
+
+  ;; True iff either tree-name rule rejects the entry.
+  (def- bad-tree-name? ((data str) (ns i64) (nlen i64)) -> bool
+    (or (dot-tree-name? data ns nlen) (dotgit-tree-name? data ns nlen)))
+
   ;; Parse binary tree entries sequentially from pos: 5-param zero-spill loop + inline u56 mode + 24B SWAR NUL/'/' scan.
   (def- tree-loop ((data str) (pos i64) (n i64) (rem i64)
                    (acc (list GitTreeEntry))) -> (res/Result (list GitTreeEntry) str)
@@ -851,9 +935,10 @@
                   (cond
                     ((fx= nlen 0) (res/Err "git: empty tree entry name"))
                     ((fx> nul (fx- n 21)) (res/Err "git: truncated tree entry oid"))
-                    ((and (fx<= nlen 2) (fx= (byte data name-start) 46)
-                          (or (fx= nlen 1) (fx= (byte data (fx+ name-start 1)) 46)))
+                    ((dot-tree-name? data name-start nlen)
                      (res/Err "git: dot segment in tree entry name"))
+                    ((dotgit-tree-name? data name-start nlen)
+                     (res/Err "git: unsafe .git tree entry name"))
                     (t
                      (let* ((nm (sub data name-start nul))
                             (oid (sub data (fx+ nul 1) (fx+ nul 21)))
@@ -898,7 +983,7 @@
          (let* ((nul (if (fx> ns pos) (tree-find-nul-no-slash data ns n) -1))
                 (nlen (fx- nul ns)))
            (if (or (fx<= nlen 0) (fx> nul (fx- n 21))
-                   (and (fx<= nlen 2) (fx= (byte data ns) 46) (or (fx= nlen 1) (fx= (byte data (fx+ ns 1)) 46))))
+                   (bad-tree-name? data ns nlen))
              nil
              (tree-ok? data (fx+ nul 21) n (fx- rem 1))))))))
 

@@ -1847,6 +1847,100 @@
       (check (equal (funcall rd broken 2 (fx- spent 1)) "git: delta chain exceeds max-decompressed-bytes")
              "external base over the byte limit"))))
 
+;; Check one tree mode spelling against the mode and string git itself reports for it.
+(def- check-tree-mode ((spelling str) (want i64) (want-str str) (oid str)) -> bool
+  (let ((raw (make-tree-entry-bytes spelling "a" oid)))
+    (and (check (match (g/parse-tree raw)
+                  ((res/Ok es)
+                   (and (fx= (len es) 1) (fx= (obj/gittreeentry-mode (car es)) want)
+                        (equal (obj/gittreeentry-mode-str (car es)) want-str)))
+                  ((res/Err _) nil))
+                (cat "tree mode " spelling " reads as " want-str))
+         (check (mv-let (mode ns) (obj/tree-mode-at raw 0)
+                  (and (fx= mode want) (fx= ns (fx+ (len spelling) 1))))
+                (cat "in-place tree mode " spelling " agrees with the parser"))
+         (check (res/ok-p (obj/check-tree-with raw (g/default-limits)))
+                (cat "checked tree mode " spelling " is accepted")))))
+
+;; Builds a name from explicit bytes, keeping malformed UTF-8 cases in ASCII source.
+(def- name-bytes ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (name-bytes (cdr xs) (cat acc (bytes-byte (car xs))))))
+
+;; True when both tree readers reject (bad) or accept every name.
+(def- tree-names? ((names (list str)) (oid str) (bad bool)) -> bool
+  (if (null names) t
+    (let ((raw (make-tree-entry-bytes "100644" (car names) oid)))
+      (and (if bad (and (is-git-err? (g/parse-tree raw)) (is-git-err? (obj/check-tree-with raw (g/default-limits))))
+             (and (res/ok-p (g/parse-tree raw)) (res/ok-p (obj/check-tree-with raw (g/default-limits)))))
+           (tree-names? (cdr names) oid bad)))))
+
+;; The clean-name index fast path must not skip the sparse-directory check, and tree readers
+;; must agree with git on legacy modes while refusing a .git entry in either reader.
+(def- test-git-mode-and-dotgit () -> bool
+  (let* ((o1 (g/git-hash-object (obj/GitBlob) "one"))
+         (err (lambda ((raw str)) -> str (match (g/index-parse raw) ((res/Ok _) "OK") ((res/Err m) m))))
+         (idx (lambda ((ver i64) (mode i64) (name str)) -> str
+                (finish-index ver 1 (make-idx-entry ver mode o1 0 nil nil nil nil name) "")))
+         (sdir (cat "sdir" (strbuf-to-str (push-be32 (strbuf-new 4) 0))))
+         (tree (lambda ((name str)) -> str (make-tree-entry-bytes "100644" name o1)))
+         (zwnj (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 140)))
+         (bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191))))
+    (and
+      (check (equal (funcall err (funcall idx 2 16384 "d")) "git: sparse index is not supported")
+             "sparse directory with a clean v2 name rejected")
+      (check (equal (funcall err (funcall idx 3 16384 "dir")) "git: sparse index is not supported")
+             "sparse directory with a clean v3 name rejected")
+      (check (equal (funcall err (finish-index 3 1 (make-idx-entry 3 16384 o1 0 nil nil nil nil "packages") sdir))
+                    "git: sparse index is not supported")
+             "sdir does not admit its clean-named directory entry")
+      (check (equal (funcall err (finish-index 2 2 (cat (make-idx-entry 2 33188 o1 0 nil nil nil nil "a")
+                                                        (make-idx-entry 2 16384 o1 0 nil nil nil nil "vendor/pkg")) ""))
+                    "git: sparse index is not supported")
+             "sparse directory after an ordinary entry rejected")
+      (check (equal (funcall err (funcall idx 2 16877 "d")) "OK")
+             "an index mode that is not exactly 040000 keeps its raw mode")
+      (check-tree-mode "100664" 33188 "100644" o1)
+      (check-tree-mode "100600" 33188 "100644" o1)
+      (check-tree-mode "100775" 33261 "100755" o1)
+      (check-tree-mode "40755" 16384 "040000" o1)
+      (check-tree-mode "040755" 16384 "040000" o1)
+      (check-tree-mode "120777" 40960 "120000" o1)
+      (check-tree-mode "160001" 57344 "160000" o1)
+      (check-tree-mode "110000" 57344 "160000" o1)
+      (check-tree-mode "10000" 57344 "160000" o1)
+      (check-tree-mode "0" 57344 "160000" o1)
+      (check (tree-names? (list ".git" ".GIT" ".Git" ".gIt" ".git." ".git " ".git.. " ".git:foo" ".git.:bar" ".git:"
+                                 "git~1" "GIT~1" "git~1." "git~1 " "git~1:foo" "git~1..:x"
+                                 (cat "." zwnj "git") (cat zwnj ".git") (cat ".git" bom)
+                                 (cat "." zwnj "g" zwnj "i" zwnj "t" zwnj)
+                                 ".git\\foo" "git~1\\foo" ".git.\\foo" "gIt~1\\" "foo\\.git" "a\\b\\.git\\c"
+                                 "a\\git~1:stream" "a:b\\.git" "\\.git" "foo\\\\.git" "foo\\git~1" "foo\\.git:bar"
+                                 (name-bytes (list 46 103 105 116 239 191 190) "")
+                                 (name-bytes (list 46 103 105 116 239 191 191) "")
+                                 (name-bytes (list 46 103 105 116 255) "")
+                                 (name-bytes (list 46 103 105 116 226 128) "")
+                                 (name-bytes (list 46 103 105 116 237 160 128) "")
+                                 (name-bytes (list 46 103 105 116 192 175) "")
+                                 (name-bytes (list 46 103 105 116 128) "")
+                                 (name-bytes (list 46 103 105 116 244 144 128 128) "")
+                                 (cat ".git" zwnj (bytes-byte 255))) o1 t)
+             "NTFS and HFS+ .git tree entries rejected by both readers")
+      (check (equal (match (g/parse-tree (funcall tree ".git.")) ((res/Ok _) "OK") ((res/Err e) e))
+                    "git: unsafe .git tree entry name")
+             "unsafe .git tree entry gets a clear error")
+      (check (tree-names? (list ".gitx" ".gi" "git" "..git" ".gitignore" ".gitmodules" ".gitattributes" "my.git"
+                                 "git~a" "git~0" "git~12" "git~2" ".git~1" ".git . x" (cat ".git" zwnj ".")
+                                 (cat "git" zwnj "~1") "foo\\.gitx\\bar" "foo\\git~1x" "foo\\git~2" "foo\\."
+                                 "foo\\.." ".\\foo" "..\\foo" (cat "." zwnj "git\\foo") (cat "a\\." zwnj "git")
+                                 (name-bytes (list 46 103 105 116 239 191 189) "")
+                                 (name-bytes (list 46 103 105 116 244 143 191 191) "")
+                                 (name-bytes (list 46 103 105 116 195 169) "")
+                                 (name-bytes (list 46 255 103 105 116) "")
+                                 (name-bytes (list 46 103 105 116 120 255) "")) o1 nil)
+             "tree names near .git still accepted")
+      (check (is-git-err? (g/parse-tree (cat (funcall tree "a") (funcall tree ".git"))))
+             "tree .git entry after an ordinary entry rejected"))))
+
 ;; Entry point running all pure --caps none unit and synthetic binary checks.
 (def main () -> str
   (if (and (test-sha1-and-loose)
@@ -1872,6 +1966,7 @@
            (test-shared-diff)
            (test-pack-cache-accounting)
            (test-pack-hash-and-capacity)
-           (test-external-base-limits))
+           (test-external-base-limits)
+           (test-git-mode-and-dotgit))
     "ALL_TESTS_PASSED"
     (error "git_test failed")))

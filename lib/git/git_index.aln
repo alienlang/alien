@@ -285,6 +285,7 @@
                (next-pos (fx+ pos (fxand (fx+ (fx- nul pos) 8) -8))))
           (if (and can-fast (fx= (fxand flags 16384) 0) (fx> nlen 0) (fx< nlen 4095)
                    (fx<= next-pos data-end) (fx= (byte raw nul) 0)
+                   (not (fx= (bytes-u32be-at raw (fx+ pos 24)) 16384))
                    (swar-name-clean? raw ns nul 128)
                    (check-nul-pad-fast raw nul next-pos))
             (let* ((oid (sub raw (fx+ pos 40) (fx+ pos 60)))
