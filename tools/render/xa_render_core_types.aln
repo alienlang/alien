@@ -2102,19 +2102,68 @@
       (xar-prescan-impl-names (cdr ds)
         (xar-mod-put-def stbl mod-pfx (string-downcase fraw)) mod-pfx))))
 
-;; Append one `impl` record (carrying its source module and import context) to its canonical trait's
-;; implementation list, mark the synthesized default stubs it inherits, and register its expanded
-;; member names in `mod-pfx`.
+;; Length-prefixed sub-map key pairing a canonical trait key with its enclosing module name ("" at top level).
+(def- xar-impl-mod-key ((tkey str) mod-pfx) -> str
+  (cat (str (len tkey)) ":" tkey ":" (if (null mod-pfx) "" mod-pfx)))
+
+;; Prepend one `impl` record (carrying its source module and import context) to its canonical trait's
+;; implementation list in O(1) (reversed once by `xar-finalize-prescan-impls`), update O(1) caches
+;; under integer keys -3 (keys), -4 (last rec), -5 (last rec per mod), and -7 (impl lists) -- all
+;; out of source reach -- mark synthesized default stubs, and register expanded member names.
 (def xar-prescan-impl-ctx (f stbl mod-ctx mod-pfx)
   (bind (traw ty) (xar-impl-hdr f)
     (let* ((tkey (xar-resolve-trait-key-ctx traw mod-ctx stbl))
-           (k (cat "__impls_" tkey))
-           (prev (map-get-or stbl k nil))
+           (impls0 (get stbl -7))
+           (impls-m (if (mapp impls0) impls0 (map)))
+           (prev (get impls-m tkey))
            (rec (vec f mod-pfx (xar-ctx-aliases mod-ctx) (xar-ctx-unqual mod-ctx)))
-           (s0 (put (put stbl k (xar-append-fast prev (list rec))) "__has_traits" t))
+           (mk (xar-impl-mod-key tkey mod-pfx))
+           (last0 (get stbl -4))
+           (last1 (put (if (mapp last0) last0 (map)) tkey rec))
+           (mod0 (get stbl -5))
+           (mod1 (put (if (mapp mod0) mod0 (map)) mk rec))
+           (s-k (if (null prev) (put stbl -3 (cons tkey (map-get-or stbl -3 nil))) stbl))
+           (s0 (put (put (put (put s-k -7 (put impls-m tkey (cons rec prev))) -4 last1) -5 mod1) "__has_traits" t))
            (s1 (xar-mark-stub-defs (xar-impl-default-stub-lows f)
                  (xar-impl-base-raw-in tkey mod-pfx ty) s0)))
       (xar-prescan-impl-names (xar-impl-renamed-members-in f tkey mod-pfx) s1 mod-pfx))))
+
+;; Reverse each accumulated impl list in sub-map `-7` back into source order once after prescan.
+(def- xar-rev-impl-lists ((keys xar-StrList) impls-m)
+  (if (null keys)
+    impls-m
+    (let* ((tk (car keys))
+           (xs (get impls-m tk)))
+      (xar-rev-impl-lists (cdr keys) (put impls-m tk (reverse xs))))))
+
+;; Finalize prescan impl lists in O(total impls) so source order is preserved without quadratic appends.
+(def- xar-finalize-prescan-impls (stats)
+  (let* ((stbl (at stats 7))
+         (keys (map-get-or stbl -3 nil)))
+    (if (null keys)
+      stats
+      (let* ((rkeys (reverse keys))
+             (impls0 (get stbl -7))
+             (impls1 (xar-rev-impl-lists rkeys (if (mapp impls0) impls0 (map))))
+             (stbl2 (put (put stbl -7 impls1) -3 rkeys)))
+        (vec (at stats 0) (at stats 1) (at stats 2) (at stats 3)
+          (at stats 4) (at stats 5) (at stats 6) stbl2 (vec-get-or stats 8 0))))))
+
+;; O(1) check whether `(f, impl-mod)` is the last registered impl record of `tkey` in `stbl`.
+(def xar-impl-is-last-rec-stbl-p (f impl-mod (tkey str) stbl) -> bool
+  (let* ((m (if (null stbl) nil (get stbl -4)))
+         (last (if (mapp m) (get m tkey) nil)))
+    (or (null last)
+        (and (equal f (xar-impl-rec-form last))
+             (equal impl-mod (xar-impl-rec-mod last))))))
+
+;; O(1) check whether `(f, impl-mod)` is the last registered impl record of `tkey` in `want-mod`.
+(def xar-impl-is-last-in-mod-stbl-p (f impl-mod want-mod (tkey str) stbl) -> bool
+  (let* ((m (if (null stbl) nil (get stbl -5)))
+         (last (if (mapp m) (get m (xar-impl-mod-key tkey want-mod)) nil)))
+    (and (not (null last))
+         (equal f (xar-impl-rec-form last))
+         (equal impl-mod (xar-impl-rec-mod last)))))
 
 ;; Record the expanded names of an impl's synthesized default stubs (`ord-i64-le`) under
 ;; `__stub_def_<name>`, so annotations can leave them out.
@@ -2127,29 +2176,16 @@
 
 ;; Impl records `#(form impl-mod aliases unqual)` registered for a canonical trait key, in source order.
 (def xar-trait-impl-recs (tkey stbl)
-  (if (null stbl) nil (map-get-or stbl (cat "__impls_" tkey) nil)))
+  (let ((m (if (null stbl) nil (get stbl -7))))
+    (if (mapp m) (get m tkey) nil)))
 
 ;; Impl AST forms registered for a canonical trait key, in source order.
 (def xar-trait-impls (tkey stbl)
   (xar-map-list (xar-trait-impl-recs tkey stbl) (lambda (r) (xar-impl-rec-form r))))
 
-;; True when `(f, impl-mod)` is the last registered impl record in `recs`.
-(def xar-impl-is-last-rec-p (f impl-mod recs) -> bool
-  (cond
-    ((null recs) t)
-    ((null (cdr recs))
-     (and (equal f (xar-impl-rec-form (car recs)))
-          (equal impl-mod (xar-impl-rec-mod (car recs)))))
-    (t (xar-impl-is-last-rec-p f impl-mod (cdr recs)))))
-
 ;; Accept a `struct`/`type`/`data` header that is a bare name symbol or a `(Name tparam ...)` list.
 (def- xar-core-m-type-hdr-p (hdr) -> bool
   (or (symbolp hdr) (and (pairp hdr) (symbolp (car hdr)))))
-
-;; True when `(f, impl-mod)` is the last impl record in `recs` that belongs to module `want-mod`.
-(def xar-impl-is-last-in-mod-p (f impl-mod want-mod recs) -> bool
-  (let ((in-mod (xar-filter recs (lambda (r) (equal (xar-impl-rec-mod r) want-mod)))))
-    (and (not (null in-mod)) (xar-impl-is-last-rec-p f impl-mod in-mod))))
 
 ;; True when `recs` contains at least one impl record written inside `want-mod`.
 (def xar-trait-has-impl-in-mod-p (want-mod recs) -> bool
@@ -2642,7 +2678,7 @@
 
 ;; Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.
 (def xar-prescan-with-cases (forms cases)
-  (xar-prescan-top-loop forms 0 0 0 0 0 0 0 0 (map) cases))
+  (xar-finalize-prescan-impls (xar-prescan-top-loop forms 0 0 0 0 0 0 0 0 (map) cases)))
 
 ;; Pre-scan parsed forms with an empty casing table when original source text is unavailable.
 (def xar-prescan (forms)

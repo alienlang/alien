@@ -587,7 +587,7 @@
              (tps (xar-kt-impl-tp-syms (xar-impl-cons f) nil))
              (hdr (cat pad "// impl (" (xar-sanitize-comment (cat traw " " (xar-ty-expr-label ty)) nil) ")\n"))
              (bodies (xar-kt-render-impl-bodies (xar-impl-members f) tps lvl env stbl nil))
-             (fwd (if (and (not (null tf)) (xar-impl-is-last-rec-p f cm recs))
+             (fwd (if (and (not (null tf)) (xar-impl-is-last-rec-stbl-p f cm tkey stbl))
                     (xar-kt-trait-forwarders (xar-trait-method-lows tf (xar-trait-impls tkey stbl))
                       tf recs lvl env stbl kw nil)
                     "")))

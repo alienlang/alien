@@ -425,6 +425,88 @@
                    "    def mix(_self_2, self: A, _self: int) -> int: ..."
                    "    def twice(_self, self: A) -> int:\n        return selftr_default_twice(self)"))))))))
 
+;; Verify O(1) prescan impl order, integer-keyed last-impl markers, C++ overload-collision index
+;; (including cross-module same-sig isolation), and immunity to colliding struct/trait names.
+(def- xar-st-impl-index-ok () -> bool
+  (let* ((src (cat "(trait (Tr a) (go ((x a)) -> i64))\n"
+                   "(impl (Tr i64) (def go ((x i64)) -> i64 x))\n"
+                   "(impl (Tr bool) (def go ((x bool)) -> i64 (if x 1 0)))\n"
+                   "(impl (Tr i64) (def go ((x i64)) -> i64 (fx+ x 1)))\n"
+                   "(module m (impl (Tr str) (def go ((x str)) -> i64 (len x))))\n"
+                   "(module m2 (import m) (impl (Tr i64) (def go ((x i64)) -> i64 (fx+ x 2))))\n"))
+         (col-keys "(struct __impl_keys (value i64))\n(def f ((x __impl_keys)) -> i64 (__impl_keys-value x))\n")
+         (col-last (cat "(trait (Tr a) (go ((x a)) -> i64))\n"
+                        "(impl (Tr i64) (def go ((x i64)) -> i64 x))\n"
+                        "(impl (Tr str) (def go ((x str)) -> i64 (len x)))\n"
+                        "(struct __impl_last_tr (value i64))\n"
+                        "(struct |-3| (value i64))\n(struct |-4| (value i64))\n"
+                        "(struct |-5| (value i64))\n(struct |-6| (value i64))\n"
+                        "(struct |-7| (value i64))\n"))
+         (col-impls-after (cat "(trait (Tr a) (go ((x a)) -> i64))\n"
+                               "(impl (Tr i64) (def go ((x i64)) -> i64 1))\n"
+                               "(impl (Tr str) (def go ((x str)) -> i64 2))\n"
+                               "(struct __impls_tr (value i64))\n"
+                               "(def read-v ((s __impls_tr)) -> i64 (__impls_tr-value s))\n"))
+         (col-impls-before (cat "(struct __impls_tr (value i64))\n"
+                                "(def read-v ((s __impls_tr)) -> i64 (__impls_tr-value s))\n"
+                                "(trait (Tr a) (go ((x a)) -> i64))\n"
+                                "(impl (Tr i64) (def go ((x i64)) -> i64 1))\n"
+                                "(impl (Tr str) (def go ((x str)) -> i64 2))\n"))
+         (col-qtr (cat "(trait (x a) (gb ((v a)) -> i64))\n"
+                       "(trait (|mod_1:x:| a) (other ((v a)) -> i64))\n"
+                       "(impl (x str) (def gb ((v str)) -> i64 (len v)))\n"
+                       "(impl (|mod_1:x:| str) (def other ((v str)) -> i64 (len v)))\n"))
+         (pres (xar-parse-lisp src))
+         (pk (xar-parse-lisp col-keys))
+         (pl (xar-parse-lisp col-last))
+         (pia (xar-parse-lisp col-impls-after))
+         (pib (xar-parse-lisp col-impls-before))
+         (pq (xar-parse-lisp col-qtr)))
+    (if (or (null (car pres)) (null (car pk)) (null (car pl)) (null (car pia)) (null (car pib)) (null (car pq)))
+      nil
+      (let* ((forms (cdr pres))
+             (stats (xar-prescan-with-cases forms (map)))
+             (stbl0 (at stats 7))
+             (kw (xar-cpp-build-mangle forms stbl0))
+             (stbl1 (xar-cpp-prescan-extras forms nil kw (put stbl0 "__kw_cpp" kw) (map)))
+             (env0 (xar-cpp-env-seed-top-defs forms (xar-cpp-env-empty stbl1)))
+             (stbl (xar-cpp-prescan-impl-sigs env0 stbl1))
+             (recs (xar-trait-impl-recs "tr" stbl))
+             (idx-ok
+               (and (fx= (len recs) 5)
+                    (xar-impl-is-last-rec-stbl-p (xar-impl-rec-form (nth 4 recs)) "m2" "tr" stbl)
+                    (not (xar-impl-is-last-rec-stbl-p (xar-impl-rec-form (nth 0 recs)) nil "tr" stbl))
+                    (xar-impl-is-last-in-mod-stbl-p (xar-impl-rec-form (nth 2 recs)) nil nil "tr" stbl)
+                    (not (xar-impl-is-last-in-mod-stbl-p (xar-impl-rec-form (nth 0 recs)) nil nil "tr" stbl))
+                    (xar-impl-is-last-in-mod-stbl-p (xar-impl-rec-form (nth 3 recs)) "m" "m" "tr" stbl)
+                    (let* ((r0 (nth 0 recs)) (r1 (nth 1 recs)) (r2 (nth 2 recs)) (r4 (nth 4 recs))
+                           (e0 (xar-impl-rec-env r0 env0)) (e1 (xar-impl-rec-env r1 env0))
+                           (e2 (xar-impl-rec-env r2 env0)) (e4 (xar-impl-rec-env r4 env0))
+                           (f0 (xar-impl-rec-form r0)) (f1 (xar-impl-rec-form r1))
+                           (f2 (xar-impl-rec-form r2)) (f4 (xar-impl-rec-form r4))
+                           (s0 (xar-cpp-member-sig-key (car (xar-impl-members f0)) "tr" e0 stbl))
+                           (s1 (xar-cpp-member-sig-key (car (xar-impl-members f1)) "tr" e1 stbl))
+                           (s2 (xar-cpp-member-sig-key (car (xar-impl-members f2)) "tr" e2 stbl))
+                           (s4 (xar-cpp-member-sig-key (car (xar-impl-members f4)) "tr" e4 stbl)))
+                      (and (not (xar-cpp-earlier-sig-collides-p f0 nil s0 "tr" e0 stbl))
+                           (not (xar-cpp-earlier-sig-collides-p f1 nil s1 "tr" e1 stbl))
+                           (xar-cpp-earlier-sig-collides-p f2 nil s2 "tr" e2 stbl)
+                           (xar-cpp-earlier-has-sig-p recs f2 nil s2 "tr" e2 stbl)
+                           (not (xar-cpp-earlier-sig-collides-p f4 "m2" s4 "tr" e4 stbl))
+                           (not (xar-cpp-earlier-has-sig-p recs f4 "m2" s4 "tr" e4 stbl))
+                           (xar-cpp-earlier-sig-collides-p (list 'impl '(Tr i64)) nil s0 "tr" e0 stbl)))))
+             (ck-ok (xar-st-m-render-src col-keys (cdr pk) ((pyk "py"))
+                      (xar-str-contains-p pyk "class ImplKeys:")))
+             (cl-ok (xar-st-m-render-src col-last (cdr pl) ((pyl "py"))
+                      (xar-has-all pyl "    return tr_str_go(x)" "class ImplLastTr:")))
+             (cia-ok (xar-st-m-render-src col-impls-after (cdr pia) ((pyia "py"))
+                       (xar-has-all pyia "    return tr_str_go(x)" "class ImplsTr:" "__impls_tr_value(s)")))
+             (cib-ok (xar-st-m-render-src col-impls-before (cdr pib) ((pyib "py"))
+                       (xar-has-all pyib "    return tr_str_go(x)" "class ImplsTr:" "__impls_tr_value(s)")))
+             (cq-ok (xar-st-m-render-src col-qtr (cdr pq) ((pyq "py"))
+                      (xar-str-contains-p pyq "gb = x_str_gb"))))
+        (and idx-ok ck-ok cl-ok cia-ok cib-ok cq-ok)))))
+
 ;; Render and live-validate the Wave-T9C edge battery, the shapes a trait with no methods, a name
 ;; already owned by an ordinary function, and an impl preceding its trait would otherwise break.
 (def xar-st-t9c-edge-check (td) (!io !fs !exec)
@@ -436,9 +518,10 @@
         (xar-st-m-render-src src forms ((py "py") (rs "rust") (go-out :go) (cpp "cpp"))
           (xar-st-m-with-val td ((rs-ok rs-err "t9c_edge.rs" rs "rust") (go-ok go-err "t9c_edge.go" go-out "go") (cpp-ok cpp-err "t9c_edge_cpp.cpp" cpp "cpp")) (let* ((txt-ok (xar-st-t9c-edge-ok py rs go-out cpp))
                                (self-ok (xar-st-py-self-trait-ok td))
-                               (ok (and rs-ok go-ok cpp-ok txt-ok self-ok)))
+                               (idx-ok (xar-st-impl-index-ok))
+                               (ok (and rs-ok go-ok cpp-ok txt-ok self-ok idx-ok)))
                           (vec ok (cat (xar-st-m-okstrs ("edge-rs" rs-ok rs-err) ("edge-go" go-ok go-err) ("edge-cpp" cpp-ok cpp-err))
-                                       " edge-txt=" (xar-st-m-tf txt-ok) " edge-py-self=" (xar-st-m-tf self-ok))))))))))
+                                       " edge-txt=" (xar-st-m-tf txt-ok) " edge-py-self=" (xar-st-m-tf self-ok) " edge-idx=" (xar-st-m-tf idx-ok))))))))))
 
 ;; Wave-T9C trait parity: lightweight traits, impls for several concrete types and constrained
 ;; generic headers rendered idiomatically across all 8 targets, with live python3 and node runs

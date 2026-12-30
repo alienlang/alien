@@ -1041,7 +1041,7 @@
                    (cat "var _ " tname (if gen (cat "[" tystr "]") "") " = " recv0 "{}\n\n")))
            (dyn-extra (if is-dyn (xar-t18b-go-dyn-impl-extra f env stbl) ""))
            (pstruct-extra (xar-t18b-go-pstruct-methods f tkey base tvars stbl-ip env stbl kw))
-           (fwd (if (xar-impl-is-last-rec-p f cm recs)
+           (fwd (if (xar-impl-is-last-rec-stbl-p f cm tkey stbl)
                   (xar-go-trait-forwarders (xar-trait-method-lows tf (xar-trait-impls tkey stbl))
                     tkey tf recs env stbl kw nil)
                   "")))

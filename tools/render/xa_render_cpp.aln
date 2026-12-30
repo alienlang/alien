@@ -728,6 +728,60 @@
     ((equal (xar-strip-blk-cmts (car ptypes)) "bool") t)
     (t (xar-cpp-has-bool-pty-p (cdr ptypes)))))
 
+;; Length-prefixed key pairing an effective C++ namespace module name with an overload signature.
+(def- xar-cpp-sig-key (ns-mod (sig str)) -> str
+  (let ((s (if (null ns-mod) "" ns-mod)))
+    (cat (str (len s)) ":" s ":" sig)))
+
+;; Record every member signature of one impl into `seen` if no earlier impl in the same namespace claimed it.
+(def- xar-cpp-index-members (ds rf rm ns-mod (tkey str) renv stbl seen)
+  (if (null ds)
+    seen
+    (let* ((sig (xar-cpp-member-sig-key (car ds) tkey renv stbl))
+           (k (xar-cpp-sig-key ns-mod sig))
+           (seen2 (if (has seen k) seen (put seen k (cons rf rm)))))
+      (xar-cpp-index-members (cdr ds) rf rm ns-mod tkey renv stbl seen2))))
+
+;; Walk one trait's impl records in source order to map each `(ns-mod, sig)` to its first impl record.
+(def- xar-cpp-index-trait-recs (recs (tkey str) env0 stbl seen)
+  (if (null recs)
+    seen
+    (let* ((rec (car recs))
+           (rf (xar-impl-rec-form rec))
+           (rm (xar-impl-rec-mod rec))
+           (renv (xar-impl-rec-env rec env0))
+           (ns-mod (xar-cpp-eff-impl-mod rm tkey stbl))
+           (seen2 (xar-cpp-index-members (xar-impl-members rf) rf rm ns-mod tkey renv stbl seen)))
+      (xar-cpp-index-trait-recs (cdr recs) tkey env0 stbl seen2))))
+
+;; Precompute O(1) C++ overload-collision indices for all traits with impls under integer key -6.
+(def- xar-cpp-prescan-impl-sigs-loop (tkeys env0 stbl idx-map)
+  (if (null tkeys)
+    idx-map
+    (let* ((tkey (car tkeys))
+           (recs (xar-trait-impl-recs tkey stbl))
+           (seen (xar-cpp-index-trait-recs recs tkey env0 stbl (map))))
+      (xar-cpp-prescan-impl-sigs-loop (cdr tkeys) env0 stbl (put idx-map tkey seen)))))
+
+;; Attach per-trait C++ overload-collision indices to `stbl` under integer key -6 (out of source reach).
+(def xar-cpp-prescan-impl-sigs (env0 stbl)
+  (let ((tkeys (if (null stbl) nil (map-get-or stbl -3 nil))))
+    (if (null tkeys)
+      stbl
+      (put stbl -6 (xar-cpp-prescan-impl-sigs-loop tkeys env0 stbl (map))))))
+
+;; O(1) check whether an earlier impl record in the same effective C++ namespace already defines `sig`,
+;; falling back to `xar-cpp-earlier-has-sig-p` when no precomputed index is present in `stbl`.
+(def- xar-cpp-earlier-sig-collides-p (f cm (sig str) (tkey str) env stbl) -> bool
+  (let* ((idx-map (if (null stbl) nil (get stbl -6)))
+         (sig-map (if (mapp idx-map) (get idx-map tkey) nil)))
+    (if (mapp sig-map)
+      (let* ((ns-mod (xar-cpp-eff-impl-mod cm tkey stbl))
+             (first (get sig-map (xar-cpp-sig-key ns-mod sig))))
+        (and (not (null first))
+             (not (and (equal (car first) f) (equal (cdr first) cm)))))
+      (xar-cpp-earlier-has-sig-p (xar-trait-impl-recs tkey stbl) f cm sig tkey env stbl))))
+
 ;; True when a `bool` impl member should render its body under a per-impl helper and expose a
 ;; C++20 `std::same_as<bool> || std::same_as<std::nullptr_t>` forwarding template on the trait
 ;; method name, so string literals (`const char*`) bind to `std::string` instead of `bool` and
@@ -738,7 +792,7 @@
       nil
       (let* ((cm (xar-env-curmod env))
              (sig (xar-cpp-member-sig-key d tkey env stbl))
-             (collides (xar-cpp-earlier-has-sig-p (xar-trait-impl-recs tkey stbl) f cm sig tkey env stbl)))
+             (collides (xar-cpp-earlier-sig-collides-p f cm sig tkey env stbl)))
         (if collides
           nil
           (let ((params (car (cddr d))))
@@ -807,7 +861,7 @@
          (mraw (xar-impl-member-name d))
          (cs (xar-map-list (xar-impl-cons f) (lambda (c) (car c))))
          (sig (xar-cpp-member-sig-key d tkey env stbl))
-         (collides (xar-cpp-earlier-has-sig-p (xar-trait-impl-recs tkey stbl) f cm sig tkey env stbl)))
+         (collides (xar-cpp-earlier-sig-collides-p f cm sig tkey env stbl)))
     (cond
       ((or cross-ns collides (xar-cpp-bool-wrap-p f d tkey env stbl))
        (bind (_traw ty) (xar-impl-hdr f)

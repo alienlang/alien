@@ -1017,8 +1017,7 @@
 ;; and enclosing module `impl-mod`, so callers register impl helpers in `impl-mod` and forwarders in `tmod`.
 (def xar-impl-expansion-parts-in (f (tkey str) impl-mod stbl)
   (let* ((mems (xar-impl-renamed-members-in f tkey impl-mod))
-         (recs (xar-trait-impl-recs tkey stbl))
-         (fwds (if (and (not (xar-t15-impl-p f nil stbl)) (xar-impl-is-last-rec-p f impl-mod recs))
+         (fwds (if (and (not (xar-t15-impl-p f nil stbl)) (xar-impl-is-last-rec-stbl-p f impl-mod tkey stbl))
                  (xar-append-fast (xar-trait-forwarder-defs tkey stbl) (xar-trait-dispatch-defs tkey stbl))
                  nil)))
     (values mems fwds)))

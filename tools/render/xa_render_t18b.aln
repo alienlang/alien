@@ -1140,7 +1140,7 @@
            (tname (xar-trait-pascal-in traw env stbl kw "rust"))
            (note (xar-sanitize-comment (cat "Alien impl (" tname " " (xar-ty-expr-label ty) ")") t))
            (recs (xar-trait-impl-recs tkey stbl))
-           (rs-emit-fwd (and (not (xar-t15-trait-p tf)) (equal cm tmod) (xar-impl-is-last-in-mod-p f cm tmod recs)))
+           (rs-emit-fwd (and (not (xar-t15-trait-p tf)) (equal cm tmod) (xar-impl-is-last-in-mod-stbl-p f cm tmod tkey stbl)))
            (fwd (if rs-emit-fwd (xar-rust-trait-forwarders tkey env stbl) "")))
       (bind (tvars bounds stbl-ip) (xar-impl-tparams f stbl "rust" kw)
         (let* ((tystr (xar-render-type-in ty "rust" kw env (xar-stbl-rust-dyn stbl-ip "rust")))

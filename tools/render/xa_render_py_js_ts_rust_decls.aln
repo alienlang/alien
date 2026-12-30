@@ -1014,10 +1014,9 @@
            (nms (xar-impl-member-names-in f tkey env lang kw))
            (tbl (xar-impl-member-table ds nms lang kw nil))
            (note (xar-sanitize-comment (cat "Alien impl (" tname " " (xar-ty-expr-label ty) ")") t))
-           (recs (xar-trait-impl-recs tkey stbl))
-           (is-last (xar-impl-is-last-rec-p f cm recs))
+           (is-last (xar-impl-is-last-rec-stbl-p f cm tkey stbl))
            (rs-emit-fwd (if has-trait
-                          (and (equal cm tmod) (xar-impl-is-last-in-mod-p f cm tmod recs))
+                          (and (equal cm tmod) (xar-impl-is-last-in-mod-stbl-p f cm tmod tkey stbl))
                           is-last))
            (fwd (cond
                   ((equal lang "rust") (if rs-emit-fwd (xar-rust-trait-forwarders tkey env stbl) ""))
