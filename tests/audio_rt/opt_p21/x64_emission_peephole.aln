@@ -1,13 +1,27 @@
-;;; LUT-lane and floor4 statement builders and the floor4 spill check for the P2-1 x86-64 peephole tests.
+;;; LUT-lane and floor4 statement builders, the floor4 spill check, and the differential-fuzzing
+;;; miscompilation pins for the P2-1 x86-64 emitter tests.
 
 (module opt_p21.x64_emission_peephole
   (import result :as res)
   (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
   (import audio_rt.x64_regalloc :as xra)
   (import audio_rt.x64_enc :as xenc)
   (import audio_rt.x64_dec :as xdec)
+  (import audio_rt.x64_obj_dec :as xod)
   (import audio_rt.emit_x64_fold :as xfold)
-  (export mk-lut8-lane mk-pack4-vars floor4-spill-ok)
+  (import audio_rt.emit_x64_vec :as xvec)
+  (import audio_rt.emit_x64 :as ex)
+  (import audio_rt.emit_x64_expr :as xex)
+  (import audio_rt.emit_a64_expr :as aex)
+  (import audio_rt.emit_a64_vec :as avec)
+  (import audio_rt.a64_buf :as abuf)
+  (import audio_rt.opt_licm :as opt)
+  (import audio_rt.emit_common :as ecom)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import opt_p21.fixtures :as fx)
+  (export mk-lut8-lane mk-pack4-vars floor4-spill-ok test-fuzz-miscompile-pins)
 
   ;; Walk decoded x86-64 instructions returning `(last-store-width . last-store-disp)`.
   (def- last-store-info ((bs str) (off i64) (n i64) (lw i64) (ld i64)) -> (pair i64 i64)
@@ -59,4 +73,304 @@
                (si (last-store-info bs 0 (len bs) 0 0))
                (nn-out (car (cdr (cdr (cdr (cdr emit)))))))
           (and (fx= (car si) 4) (fx= (cdr si) disp)
-               (eq (or (map-get nn-out (cat "__unit_" fraction)) nil) unit-expected)))))))
+               (eq (or (map-get nn-out (cat "__unit_" fraction)) nil) unit-expected))))))
+
+  ;; A valid fused program over `regs` with no inputs and one output, whose only step runs `body`.
+  (def- pin-program ((regs (list ir/Region)) (consts (list sc/ConstInit)) (body (list ir/Stmt))) -> sc/Program
+    (let* ((st (ir/make-step "n" (ir/SKFrame) 0 1 body))
+           (p (fx/single-step-program (fx/frame16-kernel "k_fuzz_pin" 0 1 t 500000 regs (list st))
+                0 nil nil consts)))
+      (fx/need (null (sc/program-violations p)) "fuzz pin program must be valid IR")
+      p))
+
+  ;; The `.text` of the x86-64 object of `p`.
+  (def- text-of ((p sc/Program)) -> str
+    (match (xod/decode-x64-elf64 (fx/emitted-bytes (ex/emit-x64-elf p) "fuzz pin: "))
+      ((res/Ok obj) (xod/decobj-text obj))
+      ((res/Err m) (error (cat "fuzz pin decode: " m)))))
+
+  ;; Number of bytes that differ between equally long `a` and `b`, or -1 when their lengths differ.
+  (def- diff-bytes ((a str) (b str) (i i64) (n i64)) -> i64
+    (cond ((not (fx= (len a) (len b))) -1)
+          ((fx>= i (len a)) n)
+          (t (diff-bytes a b (fx+ i 1) (if (fx= (byte a i) (byte b i)) n (fx+ n 1))))))
+
+  ;; `.text` storing a constant `i16x8` table whose lane `lane` is replaced by a computed scalar.
+  (def- insert-lane-text ((lane i64)) -> str
+    (let ((v8 (ir/TI16x8)) (i32 (ir/TI32)))
+      (text-of (pin-program (list (ir/make-region "k16" (ir/EI16) 8 16 (ir/KConst) "")
+                                  (ir/make-region "o16" (ir/EI16) 8 16 (ir/KState) "n"))
+               (list (sc/make-constinit "k16" (list (ev/VI 1) (ev/VI 2) (ev/VI 3) (ev/VI 4)
+                                                     (ev/VI 5) (ev/VI 6) (ev/VI 7) (ev/VI 8))))
+               (list (ir/SStore v8 "o16" (ir/IConst 0)
+                       (ir/XInsert v8 lane (ir/XLoad v8 "k16" (ir/IConst 0))
+                         (ir/XIUn (ir/ISat16) i32 (ir/XInt i32 1975757392))))
+                     (ir/SOut 0 (ir/XF32 1065353216)))))))
+
+  ;; Exact f32 constant expression.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; A loop that multiplies by a local named `inner`, followed by a top-level `b = 2.0`. The result
+  ;; reaches the output, so eval pins it here and `fuzz_ir_test` runs the same shape natively.
+  (def- two-program ((inner str)) -> sc/Program
+    (let ((f32 (ir/TF32)))
+      (pin-program (list (ir/make-region "st" (ir/EF32) 16 16 (ir/KState) "n")) nil
+        (list (ir/SLet "c" f32 (kf32 3.0)) (ir/SLet "acc" f32 (kf32 0.0))
+              (ir/SFor "g" 9
+                (list (ir/SLet inner f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "c") (kf32 0.25)))
+                      (ir/SSet "acc" (ir/XGuard f32
+                                       (ir/XFBin (ir/FMul) f32 (ir/XVar "c") (ir/XVar inner)) (ir/XF32 0)))))
+              (ir/SLet "b" f32 (kf32 2.0))
+              (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "b")))))))
+
+  ;; A nested loop that guards a local named `inner`, which may be NaN, followed by a top-level `b = 1.0`.
+  (def- guard-program ((inner str)) -> sc/Program
+    (let ((f32 (ir/TF32)))
+      (pin-program (list (ir/make-region "st" (ir/EF32) 16 16 (ir/KState) "n")) nil
+        (list (ir/SLet "acc" f32 (kf32 7.0))
+              (ir/SFor "g" 9
+                (list (ir/SLet inner f32 (ir/XFUn (ir/FSqrt) f32 (kf32 -4.0)))
+                      (ir/SFor "h" 9 (list (ir/SSet "acc" (ir/XGuard f32 (ir/XVar inner) (ir/XF32 0)))))))
+              (ir/SLet "b" f32 (kf32 1.0))
+              (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "b")))))))
+
+  ;; Does flat `ss` bind `nm` with an `SLet`?
+  (def- slet-in-p ((ss (list ir/Stmt)) (nm str)) -> bool
+    (and (not (null ss))
+         (or (if-match (ir/SLet n _ _) (car ss) (equal n nm) nil) (slet-in-p (cdr ss) nm))))
+
+  ;; LICM legality and path coverage for a trailing `nm`: `shadow` binds `nm` in a nested scope too,
+  ;; so LICM must leave the trailing local in the body, while the renamed `clean` control proves the
+  ;; same local really does hoist when nothing shadows it. Renaming therefore changes the split, and
+  ;; with it the whole object, even when both programs compile correctly.
+  (def- licm-shadow-ok-p ((shadow sc/Program) (clean sc/Program) (nm str)) -> bool
+    (let ((split (lambda ((p sc/Program)) -> (pair (list ir/Stmt) (list ir/Stmt))
+                   (let ((k (sc/program-kernel p))) (opt/step-split-licm k (car (ir/kernel-steps k)))))))
+      (let ((sh (funcall split shadow)) (cl (funcall split clean)))
+        (and (not (slet-in-p (car sh) nm)) (slet-in-p (cdr sh) nm) (slet-in-p (car cl) nm)))))
+
+  ;; Is an 8-trip loop over `body`, which updates the scalar accumulator `acc`, widened to 8 lanes?
+  (def- acc-loop-widened-p ((body (list ir/Stmt))) -> bool
+    (let ((f32 (ir/TF32)))
+      (not (null (xvec/step-try-widen-vec8
+                   (ir/make-step "n" (ir/SKFrame) 1 1
+                     (list (ir/SLet "acc" f32 (ir/XIn 0)) (ir/SFor "v" 8 body)
+                           (ir/SOut 0 (ir/XVar "acc")))))))))
+
+  ;; Is port 0 of a step running `body` reported as never NaN?
+  (def- port0-non-nan-p ((body (list ir/Stmt))) -> bool
+    (or (map-get (ecom/step-outs-non-nan (ir/make-step "n" (ir/SKFrame) 1 1 body)) 0) nil))
+
+  ;; Build `n` constant `ev/Val` f32 items from `xs`.
+  (def- mk-tbl ((xs (list f64)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null xs) (reverse acc) (mk-tbl (cdr xs) (cons (ev/VF (car xs)) acc))))
+
+  ;; Floor4 statements on `x` with trunc named `kt` (exact `try-emit-floor4` shape).
+  (def- mk-floor4-kt ((kt str) (x str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (list
+        (ir/SLet kt i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar x)))
+        (ir/SLet "ktf" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar kt)))
+        (ir/SLet "kf" i32 (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (ir/XVar x) (ir/XVar "ktf"))
+                            (ir/XIBin (ir/ISubW) i32 (ir/XVar kt) (ir/XInt i32 1))
+                            (ir/XVar kt)))
+        (ir/SLet "rf" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar x)
+                             (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kf")))))))
+
+  ;; A loop with a floor4 plus a clamped table index, followed by a top-level `kt = 0`. The table
+  ;; load indexes by the floor `kf` clamped to `0..1`, and a `0..0` range for the loop's own `kt`
+  ;; would eliminate part of that clamp.
+  (def- floor-shadow-program ((inner-kt str) (n-tbl i64) (x-val f64) (tbl (list ev/Val))) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (body (list
+                   (ir/SLet "x" f32 (kf32 x-val))
+                   (ir/SLet "acc" f32 (kf32 0.0))
+                   (ir/SFor "g" 16
+                     (append (mk-floor4-kt inner-kt "x")
+                             (list (ir/SSet "acc" (ir/XLoad f32 "tbl" (ir/IClamp 0 1 (ir/IVar "kf")))))))
+                   (ir/SLet "kt" i32 (ir/XInt i32 0))
+                   (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
+                              (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kt"))))))
+           (st (ir/make-step "n" (ir/SKFrame) 0 1 body))
+           (regs (list (ir/make-region "tbl" (ir/EF32) n-tbl 16 (ir/KConst) "")))
+           (k (fx/frame16-kernel "k_floor_shadow" 0 1 t 500000 regs (list st))))
+      (fx/single-step-program k 0 nil nil (list (sc/make-constinit "tbl" tbl)))))
+
+  ;; `sc/sched` output of `p` for its only channel over one frame (the eval reference).
+  (def- eval-out ((p sc/Program)) -> f64
+    (let* ((st0 (sc/sched-init p (sc/sched-empty p) 48000))
+           (_ (if (fx= (car st0) 0) 0 (error "pin eval init")))
+           (pr (sc/sched-process p (cdr st0) nil 1)))
+      (if (fx= (sc/schedout-status pr) 0) (car (car (sc/schedout-outs pr))) (error "pin eval process"))))
+
+  ;; True when dropping rebound names removes a `"__fb_"` bound that has no plain key beside it, for a loop
+  ;; counter, a `SLet` and a `SSet` inside an `SIf`, while keeping both entries of a name nobody rebinds.
+  (def- orphan-fb-pruned-p () -> bool
+    (let* ((f32 (ir/TF32))
+           (ib (map-put (map-put (map-put (map-put (map-put (map) "__fb_g" (cons 0 0)) "__fb_x" (cons 0 0))
+                                          "__fb_s" (cons 0 0)) "y" (cons 1 2)) "__fb_y" (cons 3 4)))
+           (ss (list (ir/SFor "g" 4
+                       (list (ir/SLet "x" f32 (ir/XF32 0))
+                             (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XF32 0))
+                               (list (ir/SSet "s" (ir/XF32 0))) nil)))))
+           (kept (ecom/drop-bound-ib ib (ecom/stmts-bound-names ss t (map)))))
+      (and (fx= (len kept) 2) (equal (map-get kept "y") (cons 1 2))
+           (equal (map-get kept "__fb_y") (cons 3 4)))))
+
+  ;; Direct checks of the five boundary-pruning steps: binders-only drops an `SSet`,
+  ;; sets-inclusive keeps it, and each drop helper removes only rebound names.
+  (def- prune-units-ok-p () -> bool
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (ss (list (ir/SLet "b" f32 (ir/XF32 0))
+                     (ir/SSet "s" (ir/XF32 0))
+                     (ir/SFor "g" 4 (list (ir/SLet "kt" i32 (ir/XInt i32 0))))))
+           (binders (ecom/stmts-bound-names ss nil (map)))
+           (all (ecom/stmts-bound-names ss t (map)))
+           (m (ecom/drop-bound-names (map-put (map-put (map) "b" t) "q" t) binders))
+           (ib1 (ecom/drop-bound-ib (map-put (map-put (map) "b" (cons 0 1)) "__fb_b" (cons 2 3)) binders))
+           (nn1 (ecom/drop-bound-facts (map-put (map-put (map-put (map-put (map-put (map) "__fin_b" t) "__i32_b" t)
+                                                                   "__bex_b" t) "b" t) "__fin_q" t) binders)))
+      (and (not (map-has binders "s")) (map-has all "s") (map-has binders "b")
+           (map-has binders "g") (map-has binders "kt")
+           (not (map-has m "b")) (map-has m "q")
+           (fx= (len ib1) 0)
+           (not (map-has nn1 "b")) (not (map-has nn1 "__fin_b"))
+           (not (map-has nn1 "__i32_b")) (not (map-has nn1 "__bex_b")) (map-has nn1 "__fin_q")
+           (fx= (len (ecom/drop-bound-names (map) binders)) 0))))
+
+  ;; Layout for the direct emitter bodies: a constant table and a state region, with a dummy step.
+  (def- direct-program () -> sc/Program
+    (pin-program (list (ir/make-region "tbl" (ir/EF32) 8 16 (ir/KConst) "")
+                       (ir/make-region "st" (ir/EF32) 16 16 (ir/KState) "n"))
+      (list (sc/make-constinit "tbl" (mk-tbl (list 10.5 20.5 30.5 50.5 60.5 70.5 80.5 90.5) nil)))
+      (list (ir/SOut 0 (kf32 1.0)))))
+
+  ;; Post-LICM body whose loop multiplies by its own `inner` while the hoist knows `b = 2.0`.
+  (def- direct-two-body ((inner str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)))
+      (list (ir/SFor "g" 9
+              (list (ir/SLet inner f32 (ir/XVar "c"))
+                    (ir/SStore f32 "st" (ir/IVar "g")
+                      (ir/XGuard f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "c") (ir/XVar inner)) (ir/XF32 0))))))))
+
+  ;; Post-LICM body whose nested loop guards its own possibly-NaN `b` while the hoist knows `b = 1.0`.
+  (def- direct-guard-body ((inner str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)))
+      (list (ir/SFor "g" 9
+              (list (ir/SLet inner f32 (ir/XFUn (ir/FSqrt) f32 (ir/XLoad f32 "st" (ir/IVar "g"))))
+                    (ir/SFor "h" 9
+                      (list (ir/SStore f32 "st" (ir/IVar "h")
+                              (ir/XGuard f32 (ir/XVar inner) (ir/XF32 0))))))))))
+
+  ;; Floor4 loop over the hoisted `x`, behind the body statements `pre`, storing the clamped lane.
+  (def- direct-floor-body ((inner str) (pre (list ir/Stmt))) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)))
+      (append pre (list (ir/SLet "acc" f32 (kf32 0.0))
+                        (ir/SFor "g" 16
+                          (append (mk-floor4-kt inner "x")
+                                  (list (ir/SSet "acc" (ir/XLoad f32 "tbl" (ir/IClamp 0 1 (ir/IVar "kf")))))))
+                        (ir/SStore f32 "st" (ir/IConst 0) (ir/XVar "acc"))))))
+
+  ;; Emit an already-split `(hoist, body)` pair through the x86-64 emitter boundary. LICM refuses
+  ;; this split for a written program, and the checker refuses a prior binder too, so feeding the
+  ;; split in directly is the only way to cover what the emitter does with it.
+  (def- direct-x64 ((hs (list ir/Stmt)) (body (list ir/Stmt))) -> str
+    (let* ((ctx0 (xex/make-stepctx (xfold/prog-idx (direct-program)) 0 256 0 nil -1 0 0 -1 (map) (map) nil))
+           (hr (xex/emit-hoist-stmts-cap (xenc/buf-new) ctx0 (xex/lp-new) hs body 8))
+           (ctx (xex/stepctx-with-ib
+                  (xex/stepctx-with-twos (xex/stepctx-with-nn ctx0 (xex/stmts-collect-nn hs (map)))
+                    (xex/stmts-collect-twos hs (map)))
+                  (xex/stmts-collect-ib hs (map))))
+           (r (xex/emit-step-body (car hr) ctx (car (cdr hr)) (cdr (cdr hr)) body)))
+      (car (xenc/buf-finish (car r) 0))))
+
+  ;; The AArch64 twin of `direct-x64`, with the finite-variable map that backend carries.
+  (def- direct-a64 ((hs (list ir/Stmt)) (body (list ir/Stmt))) -> str
+    (let* ((ctx0 (aex/make-stepctx (avec/prog-idx (direct-program)) 0 256 0 nil -1 0 0 -1 (map) (map) nil))
+           (hr (aex/emit-hoist-stmts-cap (abuf/buf-new) ctx0 (aex/lp-new) hs body 8))
+           (ctx (aex/stepctx-with-seg ctx0 (map) (map) (map) (map) (map) (map) (map)
+                  (ecom/stmts-collect-nn hs (map)) (aex/collect-fin-vars hs (map)) (map)))
+           (r (aex/emit-step-body (car hr) ctx (car (cdr hr)) (cdr (cdr hr)) body)))
+      (car (abuf/buf-finish (car r) 0))))
+
+  ;; Miscompilations found by running random valid kernels natively against `audio_rt.eval`. The
+  ;; shadowed-local shapes split three ways, because no single suite can see all of it: LICM
+  ;; legality and the direct emitter boundary live here, while `fuzz_ir_test` carries the same
+  ;; shapes in valid kernels and compares every native lane against eval.
+  (def test-fuzz-miscompile-pins () -> i64
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (ld (lambda ((o i64)) -> ir/Expr (ir/XLoad f32 "tbl" (ir/IAdd (ir/IVar "v") (ir/IConst o)))))
+           (add (lambda ((e ir/Expr)) -> ir/Stmt (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") e))))
+           (s (ir/SLet "s" f32 (funcall ld 8)))
+           (root (ir/SOut 0 (ir/XFUn (ir/FSqrt) f32 (ir/XIn 0)))) (one (ir/SOut 0 (ir/XF32 1065353216)))
+           (arms (lambda ((a ir/Stmt) (b ir/Stmt)) -> (list ir/Stmt)
+                   (list (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XIn 0) (ir/XF32 0)) (list a) (list b)))))
+           (t8 (mk-tbl (list 10.5 20.5 30.5 50.5 60.5 70.5 80.5 90.5) nil))
+           (t2 (mk-tbl (list 10.5 20.5) nil))
+           (sh8 (floor-shadow-program "kt" 8 3.5 t8)) (un8 (floor-shadow-program "kq" 8 3.5 t8))
+           (sh2 (floor-shadow-program "kt" 2 -10000.0 t2)) (un2 (floor-shadow-program "kq" 2 -10000.0 t2))
+           (h-two (list (ir/SLet "c" f32 (ir/XLoad f32 "st" (ir/IConst 3))) (ir/SLet "b" f32 (kf32 2.0))))
+           (h-one (list (ir/SLet "b" f32 (kf32 1.0))))
+           (h-floor (list (ir/SLet "x" f32 (kf32 3.5)) (ir/SLet "kt" i32 (ir/XInt i32 0))))
+           (h-x (list (ir/SLet "x" f32 (kf32 3.5)))))
+      ;; Lane 4 of an `i16x8` took its scalar in a vector temp's number, `rcx`, which the table
+      ;; address then overwrote. The two entries may differ between lanes only in the immediate.
+      (fx/need (fx= (diff-bytes (insert-lane-text 4) (insert-lane-text 5) 0 0) 2)
+               "i16x8 insert of lane 4 must match lane 5")
+      ;; LICM won't hoist a trailing local that a nested scope also binds, and each renamed control
+      ;; proves it hoists the same local otherwise. Eval pins every result the native lanes match.
+      (fx/need (licm-shadow-ok-p (two-program "b") (two-program "q") "b")
+               "LICM must leave a shadowed trailing 2.0 in the body and hoist the clean control")
+      (fx/need (licm-shadow-ok-p (guard-program "b") (guard-program "q") "b")
+               "LICM must leave a shadowed trailing 1.0 in the body and hoist the clean control")
+      (fx/need (licm-shadow-ok-p sh8 un8 "kt")
+               "LICM must leave a shadowed trailing kt in the body and hoist the clean control (8-elem)")
+      (fx/need (licm-shadow-ok-p sh2 un2 "kt")
+               "LICM must leave a shadowed trailing kt in the body and hoist the clean control (2-elem)")
+      (fx/need (and (f64= (eval-out (two-program "b")) 11.75) (f64= (eval-out (two-program "q")) 11.75)
+                    (f64= (eval-out (guard-program "b")) 1.0) (f64= (eval-out (guard-program "q")) 1.0)
+                    (f64= (eval-out sh8) 20.5) (f64= (eval-out un8) 20.5)
+                    (f64= (eval-out sh2) 10.5) (f64= (eval-out un2) 10.5))
+               "shadowed and clean programs must agree under eval")
+      ;; Emitter boundary, fix 1: the body drops hoisted facts about names it rebinds. Without that,
+      ;; the hoisted `b = 2.0` turns the loop's own multiply into an add, and entering the nested
+      ;; loop restores `b = 1.0` and drops the guard on both backends.
+      (fx/need (equal (direct-x64 h-two (direct-two-body "b")) (direct-x64 h-two (direct-two-body "q")))
+               "a hoisted 2.0 must not capture a loop local of the same name (x86-64)")
+      (fx/need (equal (direct-x64 h-one (direct-guard-body "b")) (direct-x64 h-one (direct-guard-body "q")))
+               "a hoisted local's facts must not cover a loop local of the same name (x86-64)")
+      (fx/need (equal (direct-a64 h-one (direct-guard-body "b")) (direct-a64 h-one (direct-guard-body "q")))
+               "a hoisted local's facts must not cover a loop local of the same name (AArch64)")
+      (fx/need (equal (direct-a64 h-two (direct-two-body "b")) (direct-a64 h-two (direct-two-body "q")))
+               "a hoisted 2.0 must not capture a loop local of the same name (AArch64)")
+      ;; The floor shape needs both emitter fixes together when `kt = 0` arrives in the hoist, so
+      ;; these pin the combined path on each backend without claiming either fix alone.
+      (fx/need (equal (direct-x64 h-floor (direct-floor-body "kt" nil))
+                      (direct-x64 h-floor (direct-floor-body "kq" nil)))
+               "a hoisted kt range must not cover the loop floor kt (x86-64)")
+      (fx/need (equal (direct-a64 h-floor (direct-floor-body "kt" nil))
+                      (direct-a64 h-floor (direct-floor-body "kq" nil)))
+               "a hoisted kt range must not cover the loop floor kt (AArch64)")
+      ;; Emitter boundary, fix 2: floor4 advances all four statements it consumes. Here `kt = 0`
+      ;; comes from the body itself, where boundary pruning can't rescue it, and the renamed prior
+      ;; binder is the control. Advancing only the third statement derives `kf` from the stale
+      ;; `0..0` range and drops the upper clamp, so lane 3 replaces the clamped lane 1.
+      (fx/need (equal (direct-x64 h-x (direct-floor-body "kt" (list (ir/SLet "kt" i32 (ir/XInt i32 0)))))
+                      (direct-x64 h-x (direct-floor-body "kt" (list (ir/SLet "k0" i32 (ir/XInt i32 0))))))
+               "floor4 must advance every statement it consumes")
+      ;; A float local carries only a `"__fb_"` bound, so pruning by plain key alone would leave it
+      ;; in place for the shadowing local to inherit.
+      (fx/need (orphan-fb-pruned-p) "an orphan __fb_ bound must be pruned when its name is rebound")
+      ;; The five pruning helpers drop only rebound names, with binders-only for `nn`.
+      (fx/need (prune-units-ok-p) "pruning helpers must drop only rebound names")
+      ;; Widening ran each batch for lanes 0-3 and then 4-7, so a second batch of one accumulator
+      ;; changed the order of its sum.
+      (fx/need (acc-loop-widened-p (list s (funcall add (funcall ld 0)) (funcall add (ir/XVar "s"))))
+               "one run of updates widens")
+      (fx/need (not (acc-loop-widened-p (list (funcall add (funcall ld 0)) s (funcall add (ir/XVar "s")))))
+               "two runs of updates must not widen")
+      ;; A port whose first arm may be NaN stayed "never NaN" once a later arm was, and lost its
+      ;; canonicalization.
+      (fx/need (and (port0-non-nan-p (funcall arms one one)) (not (port0-non-nan-p (funcall arms root one)))
+                    (not (port0-non-nan-p (funcall arms one root))))
+               "an output is never NaN only when every arm is"))))

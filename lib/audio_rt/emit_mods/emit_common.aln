@@ -9,7 +9,8 @@
     precompute-step-safe-outs safe-in-ports-for-wires collect-xf-steps
     prog-finite-regions prog-finite-delays prog-base-nn nn-merge-safe-ins
     expr-facts-mask expr-non-nan-p expr-in-s14-p expr-in-i32-range-p expr-finite-p
-    expr-safe-in-p expr-safe32-noop-p nn-update-var stmts-collect-nn step-outs-non-nan expr-has-div-p
+    expr-safe-in-p expr-safe32-noop-p nn-update-var stmts-collect-nn
+    stmts-bound-names drop-bound-facts drop-bound-names drop-bound-ib step-outs-non-nan expr-has-div-p
     unwrap-elided-expr direct-leaf-p copy-prop-xvar-stmts
     reserved-ib-name-p promo-delays-ok-p prune-ixc-tag f32-finite-p prune-ixc-map build-reg-cap-map const-two-p remove-str)
 
@@ -322,10 +323,8 @@
     (if (null bs) acc
       (let* ((bk (car bs))
              (sregs (sc/bankspec-state-regions bk))
-             (acc1 (map-put (map-put (map-put (map-put acc (sc/bankspec-active bk) t)
-                                              (sc/bankspec-target bk) t)
-                                     (sc/bankspec-pending bk) t)
-                            (sc/bankspec-stage bk) t))
+             (acc1 (add-str-rns (list (sc/bankspec-active bk) (sc/bankspec-target bk)
+                                      (sc/bankspec-pending bk) (sc/bankspec-stage bk)) acc))
              (acc2 (if (null sregs) acc1 (add-str-rns (cdr sregs) acc1))))
         (add-bank-rns (cdr bs) acc2))))
 
@@ -343,12 +342,9 @@
 
   ;; Collect names of all regions written externally or reserved by scheduler/ABI (`params`/`tables`/`banks`/`delays`/`block-bufs`/etc.).
   (def- collect-ext-rns ((p sc/Program)) -> (map str bool)
-    (let* ((m1 (map-put (map-put (map-put (map-put (map-put (map-put (map) (sc/program-io-in p) t)
-                                                            (sc/program-io-out p) t)
-                                                   (sc/program-ring p) t)
-                                          (sc/program-event-stage p) t)
-                                 (sc/program-stats p) t)
-                        (sc/program-sched p) t)))
+    (let ((m1 (add-str-rns (list (sc/program-io-in p) (sc/program-io-out p) (sc/program-ring p)
+                                 (sc/program-event-stage p) (sc/program-stats p) (sc/program-sched p))
+                (map))))
       (add-bb-rns (sc/program-block-bufs p)
         (add-delay-rns (sc/program-delays p)
           (add-bank-rns (sc/program-banks p)
@@ -481,22 +477,19 @@
                (if (and (fx= (fxand m 2139095040) 0) (fx<= (fxand c 2139095040) 1166016512)) 8 0))))))
       (_ 0)))
 
-  ;; Names of the per-variable facts stored in `nn` under `<name><var>`; bit 1 of `expr-facts-mask` is the plain name.
+  ;; Names and `expr-facts-mask` bits of the per-variable facts in `nn`; bit 1 is the plain name.
   (def- var-fact-keys () -> (list str)
     '("__fin_" "__i32_" "__s14_" "__s12_" "__e125_" "__npe125_" "__unit_" "__u12_" "__ge1_" "__pos_"))
-
   ;; `expr-facts-mask` bits of `var-fact-keys`, in the same order.
   (def- var-fact-bits () -> (list i64) '(2 4 8 16 32 64 128 256 512 1024))
 
-  ;; Names of the `i32` exponent facts of `i32-e125-mask`.
+  ;; Names and bits of the `i32` exponent facts of `i32-e125-mask`, in the same order.
   (def- exp-fact-keys () -> (list str) '("__ie125t_" "__inpe125t_" "__ie125_" "__inpe125_"))
-
   ;; `i32-e125-mask` bits of `exp-fact-keys`, in the same order.
   (def- exp-fact-bits () -> (list i64) '(1 2 4 8))
 
-  ;; Names of the facts about `BitsIF` of an `i32` variable.
+  ;; Names and `expr-facts-mask` bits of the `BitsIF` facts of an `i32` variable, in the same order.
   (def- bits-fact-keys () -> (list str) '("__bex_" "__bfin_" "__bexu_" "__bu12_" "__bpos1_"))
-
   ;; `expr-facts-mask` bits of `bits-fact-keys`, in the same order.
   (def- bits-fact-bits () -> (list i64) '(2 8 128 256 512))
 
@@ -970,8 +963,8 @@
       (match (car ss)
         ((or (ir/SLet nm _ e) (ir/SSet nm e)) (scan-non-nan-stmts (cdr ss) (nn-update-var nn nm e) outs))
         ((ir/SOut pt e)
-         (let* ((prev (map-get outs pt))
-                (ok (and (expr-non-nan-p nn e) (if (null prev) t prev))))
+         ;; A may-be-NaN earlier write is false, which `map-get` can't tell from an unwritten port.
+         (let ((ok (and (expr-non-nan-p nn e) (or (not (map-has outs pt)) (map-get outs pt) nil))))
            (scan-non-nan-stmts (cdr ss) nn (map-put outs pt ok))))
         ((ir/SIf _ th el)
          (let* ((rt (scan-non-nan-stmts th nn outs))
@@ -986,6 +979,40 @@
   (def stmts-collect-nn ((ss (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
     (car (scan-non-nan-stmts ss acc (map))))
 
+  ;; Names `ss` binds anywhere (`SLet`, `SFor`/`SLoopExit` counter, plus `SSet` when `sets`).
+  ;; Immutable maps need the assignments too. The flow facts in `nn` drop binders only, because a
+  ;; shadow makes an entry fact describe a different local, while an assigned name is the same
+  ;; local and its entry facts are what promoted accumulators start from.
+  (def stmts-bound-names ((ss (list ir/Stmt)) (sets bool) (acc (map str bool))) -> (map str bool)
+    (if (null ss) acc
+      (stmts-bound-names (cdr ss) sets
+        (match (car ss)
+          ((ir/SLet nm _ _) (map-put acc nm t))
+          ((ir/SSet nm _) (if sets (map-put acc nm t) acc))
+          ((ir/SIf _ th el) (stmts-bound-names el sets (stmts-bound-names th sets acc)))
+          ((or (ir/SFor vn _ b) (ir/SLoopExit vn _ _ b)) (stmts-bound-names b sets (map-put acc vn t)))
+          (_ acc)))))
+
+  ;; `m` without the bound names `ks`.
+  (def drop-bound-names ((m (map str bool)) (ks (map str bool))) -> (map str bool)
+    (if (fx= (len m) 0) m
+      (map-fold (lambda ((a (map str bool)) (k str) (_ bool)) -> (map str bool) (map-del a k)) m ks)))
+
+  ;; `ib` without the bound names `ks` or their `"__fb_"` entries, which a float local can carry alone.
+  (def drop-bound-ib ((ib (map str (pair i64 i64))) (ks (map str bool))) -> (map str (pair i64 i64))
+    (if (fx= (len ib) 0) ib
+      (map-fold (lambda ((a (map str (pair i64 i64))) (k str) (_ bool)) -> (map str (pair i64 i64))
+                  (map-del (map-del a k) (cat "__fb_" k))) ib ks)))
+
+  ;; `nn` without any fact about the bound names `ks`.
+  (def drop-bound-facts ((nn (map str bool)) (ks (map str bool))) -> (map str bool)
+    (if (fx= (len nn) 0) nn
+      (map-fold (lambda ((a (map str bool)) (k str) (_ bool)) -> (map str bool)
+                  (map-del (put-facts (put-facts (put-facts a k (var-fact-keys) (var-fact-bits) 0)
+                                k (exp-fact-keys) (exp-fact-bits) 0)
+                             k (bits-fact-keys) (bits-fact-bits) 0) k))
+                nn ks)))
+
   ;; Return `port -> bool` map of `SOut` ports in `st` statically proven non-NaN.
   (def step-outs-non-nan ((st ir/Step)) -> (map i64 bool)
     (cdr (scan-non-nan-stmts (ir/step-body st) (map) (map))))
@@ -996,15 +1023,13 @@
       (let ((r1 (fx- rem 1)))
         (match e
           ((or (ir/XFBin (ir/FDiv) _ _ _) (ir/XFUn (ir/FSqrt) _ _)) -1)
-          ((or (ir/XFBin _ _ a b) (ir/XSelect _ _ a b))
+          ((or (ir/XFBin _ _ a b) (ir/XSelect _ _ a b) (ir/XGuard _ a b))
            (let ((r2 (expr-has-div-b a r1))) (if (fx< r2 0) -1 (expr-has-div-b b r2))))
           ((ir/XFUn _ _ a) (expr-has-div-b a r1))
           ((ir/XFma _ a b c)
            (let ((r2 (expr-has-div-b a r1)))
              (if (fx< r2 0) -1
                (let ((r3 (expr-has-div-b b r2))) (if (fx< r3 0) -1 (expr-has-div-b c r3))))))
-          ((ir/XGuard _ a r)
-           (let ((r2 (expr-has-div-b a r1))) (if (fx< r2 0) -1 (expr-has-div-b r r2))))
           (_ r1)))))
 
   ;; True when `e` contains an expensive `FDiv` or `FSqrt` within a strict 16-total-node visit budget (strictly O(1)).
@@ -1037,8 +1062,8 @@
           ((ir/SLet nm _ _) (map-put acc nm (fx+ (or (map-get acc nm) 0) 1)))
           ((ir/SSet nm _) (map-put acc nm (fx+ (or (map-get acc nm) 0) 2)))
           ((ir/SIf _ th el) (cp-count-writes el (cp-count-writes th acc)))
-          ((ir/SFor vn _ b) (cp-count-writes b (map-put acc vn (fx+ (or (map-get acc vn) 0) 2))))
-          ((ir/SLoopExit vn _ _ b) (cp-count-writes b (map-put acc vn (fx+ (or (map-get acc vn) 0) 2))))
+          ((or (ir/SFor vn _ b) (ir/SLoopExit vn _ _ b))
+           (cp-count-writes b (map-put acc vn (fx+ (or (map-get acc vn) 0) 2))))
           (_ acc)))))
 
   ;; Record variable mention at top-level index `idx` into `um`.
@@ -1073,8 +1098,7 @@
         ((ir/SLoopExit vn _ test b)
          (let ((p1 (cp-scan-sub b idx (cp-expr-uses test idx um) (map-put sp vn -1))))
            (cp-scan-sub (cdr ss) idx (car p1) (cdr p1))))
-        ((ir/SOut _ e) (cp-scan-sub (cdr ss) idx (cp-expr-uses e idx um) sp))
-        ((ir/SDelayWrite _ v) (cp-scan-sub (cdr ss) idx (cp-expr-uses v idx um) sp)))))
+        ((or (ir/SOut _ e) (ir/SDelayWrite _ e)) (cp-scan-sub (cdr ss) idx (cp-expr-uses e idx um) sp)))))
 
   ;; Single O(|ss|) prepass over top-level `ss` computing `(use-max . sset-pos . slet-cnt)`.
   (def- cp-scan-top ((ss (list ir/Stmt)) (idx i64) (um (map str i64)) (sp (map str i64)) (lc (map str i64)))

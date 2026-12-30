@@ -19,7 +19,8 @@
   (import audio_rt.nodes_synth_p3 :as nsp3)
   (import opt_p21.fixtures :as fx)
   (import opt_p21.x64_emission_exprs :only (mk-nested-clamp mk-nested-imask exponent-bits select-decrement mk-nested-bits-exp mk-shared-i32-clamp-dag mk-shared-iexpr-dag mk-fadd-chain))
-  (import opt_p21.x64_emission_peephole :only (mk-lut8-lane mk-pack4-vars floor4-spill-ok))
+  (import opt_p21.x64_emission_peephole :only (mk-lut8-lane mk-pack4-vars floor4-spill-ok
+                                                test-fuzz-miscompile-pins))
   (export test-x64-soc-passes test-x64-soc-audit-regressions test-x64-soc-peephole-and-o1-eq)
 
   ;; Regression test: proven-finite regions/delays, `expr-finite-p`/`expr-safe32-noop-p`, `IMask` reduction,
@@ -194,4 +195,4 @@
                           (fx> (len wasm-bs) 0)
                           (fx<= (len wasm-bs) (fx+ (len wasm-sm) 64)))
                      "74-node denan must fuse to exact 72 vaddss on x86-64 and compact fused Wasm32")))
-      0)))
+      (test-fuzz-miscompile-pins))))

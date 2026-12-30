@@ -201,11 +201,8 @@
              (hoist-v8-ok-p (cdr ss))))))
 
   ;; Widened 256-bit YMM loop body overrides for an `opt/SForInterPlan`.
-  (struct YmmSfi
-    (n i64)
-    (vg-hoist (list ir/Stmt))
-    (fr-body (list ir/Stmt))
-    (vg-flush (list ir/Stmt)))
+  (struct YmmSfi (n i64) (vg-hoist (list ir/Stmt)) (fr-body (list ir/Stmt))
+                  (vg-flush (list ir/Stmt)))
 
   ;; Accessors for `YmmSfi`.
   (def ysfi-n ((y YmmSfi)) -> i64 (YmmSfi-n y))
@@ -447,6 +444,14 @@
        (and (equal c acc) (not (expr-uses-any-p a osc)) (not (expr-uses-any-p b osc))))
       (_ nil)))
 
+  ;; True when every accumulator is updated in one unbroken run of `SSet`s. Each run is emitted
+  ;; lo-then-hi, so a second run would add iteration `2i + 1`'s first term before `2i`'s last.
+  (def- lut-accs-one-run-p ((ss (list ir/Stmt)) (run (map str bool)) (done (map str bool))) -> bool
+    (if (null ss) t
+      (match (car ss)
+        ((ir/SSet nm _) (and (not (map-has done nm)) (lut-accs-one-run-p (cdr ss) (map-put run nm t) done)))
+        (_ (lut-accs-one-run-p (cdr ss) (map) (map-union-bool run done))))))
+
   ;; Emit scalar accumulator `SSet` batch `accs` for one half (`hi=nil` then `hi=t`), renaming loop-local scalars via `all-sc`.
   (def- emit-acc-half ((accs (list ir/Stmt)) (vn str) (all-sc (map str bool)) (wrs (list str)) (hi bool)
                        (acc (list ir/Stmt))) -> (? (list ir/Stmt))
@@ -631,6 +636,7 @@
           (all-ids (collect-stmts-ids (ir/step-body st) (map))))
       (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (post-lut-v8-ok-p post))
               (not (lut-synth-names-ok-p lbody all-ids))
+              (not (lut-accs-one-run-p lbody (map) (map)))
               (not (mem-dep-free-p (car mem) (cdr mem) (fx* 4 n))))
         nil
         (when-some (osc (pre-lut-v8-scan pre (map)))
@@ -1192,12 +1198,8 @@
     (RCRing (out-ch i64) (src-rn str))
     (RCConst (out-ch i64) (src-rn str) (src-idx i64)))
 
-  (struct BulkReadoutPlan
-    (idx-rn str)
-    (idx-off i64)
-    (blk-sz i64)
-    (mask-p bool)
-    (chans (list ReadoutChan)))
+  (struct BulkReadoutPlan (idx-rn str) (idx-off i64) (blk-sz i64) (mask-p bool)
+                           (chans (list ReadoutChan)))
 
   ;; Convert `es/RoChan` entries into `ReadoutChan` entries.
   (def- to-ro-chans ((xs (list es/RoChan)) (acc (list ReadoutChan))) -> (list ReadoutChan)

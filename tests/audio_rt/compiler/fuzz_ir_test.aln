@@ -3,11 +3,15 @@
 ;;; Deterministically synthesizes 24 valid randomized ADSP IR kernels exercising:
 ;;;   - scalar `TF32` & `TF32x4` SIMD128 arithmetic (`FAdd`, `FSub`, `FMul`, `FDiv`, `FPmin`, `FPmax`, `XFma`),
 ;;;   - `XSelect`, `XGuard`/`FFlush`, `XCvt` (`CvtF32F64`/`CvtF64F32`/`CvtFI32`/`CvtS`),
-;;;   - `KState` recurrences, `SFor` + `IMask`/`IClamp` table sums, `XDelayRead`/`SDelayWrite`, `KParam`, `KConst`,
+;;;   - `KState` recurrences, `SFor` + `IMask`/`IClamp` table sums, floor + clamped index +
+;;;     shadowed trailing locals, `XDelayRead`/`SDelayWrite`, `KParam`, `KConst`,
 ;;;   - adversarial signals (`NaN`, `+Inf`, `-Inf`, subnormals `1e-42`, `+/-FLT_MAX`, square, rational ramp),
 ;;;     equal-time parameter events, and split-call invariance (`13 + 19 == 32` frames).
-;;; Runs IR + decoded `a64_audit` + `wasm_audit` unconditionally, and probes `clang`, `qemu-aarch64`, and `node`
-;;; independently for 0-ULP checks (`fused`: eval == x64 C11 == qemu-aarch64 NEON; `unfused`: eval == node wasm32).
+;;; Emits and audits the direct x86-64 and AArch64 objects plus `wasm_audit` unconditionally,
+;;; and probes `clang`, `qemu-aarch64`, and `node` independently for 0-ULP checks (`fused`:
+;;; eval == x64 C11 == direct x86-64 == qemu-aarch64 NEON; `unfused`: eval == node wasm32).
+;;; The direct x86-64 lane matters in its own right, because the other three lanes can't see a
+;;; miscompilation in `emit_x64`'s own optimizations.
 ;;; Implementation lives by topic under tests/audio_rt/fuzz_ir_mods/; this file keeps the original entry point.
 
 (import fuzz_ir_mods.fuzz_backends :only (run-in))

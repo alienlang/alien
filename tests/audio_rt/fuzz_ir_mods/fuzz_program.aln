@@ -112,6 +112,41 @@
                                                         (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "c_vec" (ir/IVar "k"))
                                                                   (ir/XLoad f32 "c_vec" (ir/IAdd (ir/IAdd (ir/IVar "k") (ir/IConst -1)) (ir/IConst 1))))
                                                         (ir/XLoad f32 "c_vec" (ir/IMask 2 (ir/IClamp 0 3 (ir/IVar "k")))))))))
+                   ;; Floor + clamped table index + trailing shadowed `kt = 0`.
+                   (ir/SLet "fx" f32 (kf32 3.5))
+                   (ir/SFor "g" 16
+                     (list (ir/SLet "kt" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "fx")))
+                           (ir/SLet "ktf" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kt")))
+                           (ir/SLet "kf" i32 (ir/XSelect i32
+                                               (ir/XFCmp (ir/FLt) f32 (ir/XVar "fx") (ir/XVar "ktf"))
+                                               (ir/XIBin (ir/ISubW) i32 (ir/XVar "kt") (ir/XInt i32 1))
+                                               (ir/XVar "kt")))
+                           (ir/SLet "rf" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "fx")
+                                                (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kf"))))
+                           (ir/SSet "y0" (ir/XFBin (ir/FAdd) f32 (ir/XVar "y0")
+                                                  (ir/XLoad f32 "c_vec" (ir/IClamp 0 1 (ir/IVar "kf")))))))
+                   (ir/SLet "kt" i32 (ir/XInt i32 0))
+                   (ir/SLet "kz" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kt")))
+                   ;; Shadowed locals whose trailing namesakes are hoistable constants. The pure
+                   ;; `opt_p21_test` pins which of these LICM may hoist and drives the emitters
+                   ;; directly with the split LICM refuses; this suite supplies the native execution
+                   ;; parity against eval, on every lane, for the programs a caller can write.
+                   (ir/SLet "sa" f32 (kf32 0.0))
+                   (ir/SFor "g2" 9
+                     (list (ir/SLet "b" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x0") (kf32 0.25)))
+                           (ir/SSet "sa" (ir/XGuard f32
+                                           (ir/XFBin (ir/FMul) f32 (ir/XVar "x0") (ir/XVar "b"))
+                                           (kf32 0.0)))))
+                   (ir/SLet "b" f32 (kf32 2.0))
+                   (ir/SLet "sb" f32 (kf32 7.0))
+                   (ir/SFor "g3" 9
+                     (list (ir/SLet "d" f32 (ir/XFUn (ir/FSqrt) f32 (ir/XVar "x1")))
+                           (ir/SFor "h3" 9 (list (ir/SSet "sb" (ir/XGuard f32 (ir/XVar "d") (kf32 0.0)))))))
+                   (ir/SLet "d" f32 (kf32 1.0))
+                   (ir/SSet "y0" (ir/XFBin (ir/FAdd) f32 (ir/XVar "y0")
+                                   (ir/XFBin (ir/FAdd) f32
+                                     (ir/XFBin (ir/FAdd) f32 (ir/XVar "sa") (ir/XVar "sb"))
+                                     (ir/XFBin (ir/FAdd) f32 (ir/XVar "b") (ir/XVar "d")))))
                    ;; SIMD128 `TF32x4` vector recurrence + horizontal fold
                    (ir/SLet "vs" v4 (ir/XLoad v4 "st" (ir/IConst 4)))
                    (ir/SLet "vc" v4 (ir/XLoad v4 "c_vec" (ir/IConst 0)))
@@ -124,7 +159,11 @@
                    (ir/SStore v4 "st" (ir/IConst 4) (ir/XVar "vnew"))
                    (ir/SStore f32 "st" (ir/IConst 0) (safe-t f32 (ir/XFBin (ir/FMul) f32 (kf32 0.5) (ir/XVar "y0"))))
                    (ir/SDelayWrite "dl" (safe-t f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x0") (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "y1")))))
-                   (ir/SOut 0 (safe-t f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "y0") (ir/XVar "lsum"))
+                   (ir/SOut 0 (safe-t f32
+                                (ir/XFBin (ir/FAdd) f32
+                                  (ir/XFBin (ir/FAdd) f32
+                                    (ir/XFBin (ir/FAdd) f32 (ir/XVar "y0") (ir/XVar "lsum"))
+                                                                       (ir/XVar "kz"))
                                                     (ir/XHadd v4 (ir/XVar "vnew")))))
                    (ir/SOut 1 (safe-t f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "y1") (ir/XFBin (ir/FMul) f32 (ir/XVar "p1") (ir/XVar "d0")))))))
            (ps (list (sc/make-paramspec 0 "p0" "g_params" 0 -2.0 2.0 p0-def t 0.0)

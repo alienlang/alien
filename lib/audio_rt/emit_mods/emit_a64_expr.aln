@@ -58,39 +58,19 @@
 
   ;; Part of a step's context that its leaf statements never change, including optional loop-pinned `TF32x4` constant map
   ;; (`vconsts`: 32-bit float bits -> NEON reg) and `SFor` region base pointers (`aptrs`).
-  (struct StepFix
-    (idx vec/ProgIdx)
-    (eval-base i64)
-    (loc-base i64)
-    (out-base i64)
-    (in-wires (list sc/Wire))
-    (hist-off i64)
-    (hist-hw i64)
-    (hist-slot-reg i64)
-    (out-slot-base i64)
-    (reg-remap (map str str))
-    (out-slot-map (map i64 i64))
-    (blk-rns (list str))
-    (vconsts (map i64 i64))
-    (sconsts (map i64 i64))
-    (gconsts (map i64 i64))
-    (aptr-vn str)
-    (aptrs (map str i64))
-    (dcur-regs (map str i64))
-    (out-regs (map i64 i64))
-    (direct-outs (map i64 (pair i64 bool)))
-    (io-ptrs (map i64 i64))
-    (init-nn (map str bool))
-    (safe-ins (map i64 bool)))
+  (struct StepFix (idx vec/ProgIdx) (eval-base i64) (loc-base i64) (out-base i64)
+                   (in-wires (list sc/Wire)) (hist-off i64) (hist-hw i64) (hist-slot-reg i64)
+                   (out-slot-base i64) (reg-remap (map str str)) (out-slot-map (map i64 i64))
+                   (blk-rns (list str)) (vconsts (map i64 i64)) (sconsts (map i64 i64))
+                   (gconsts (map i64 i64)) (aptr-vn str) (aptrs (map str i64))
+                   (dcur-regs (map str i64)) (out-regs (map i64 i64))
+                   (direct-outs (map i64 (pair i64 bool))) (io-ptrs (map i64 i64))
+                   (init-nn (map str bool)) (safe-ins (map i64 bool)))
 
   ;; Context passed while compiling one step's statements/expressions: the fixed part, then the facts that every
   ;; statement may update.
-  (struct StepCtxRec
-    (fix StepFix)
-    (nn-vars (map str bool))
-    (fin-vars (map str bool))
-    (bfin-vars (map str bool))
-    (cse vec/CseState))
+  (struct StepCtxRec (fix StepFix) (nn-vars (map str bool)) (fin-vars (map str bool))
+                      (bfin-vars (map str bool)) (cse vec/CseState))
 
   (type StepCtx StepCtxRec)
 
@@ -1790,7 +1770,15 @@
       (emit-hoist-stmts-cap b ctx lp hs body-ss hcap)))
 
   ;; Emit a step's per-frame/block/control body with full structured liveness recycling, resetting to `lp` on exit.
+  ;; The caller may hand in a post-LICM body whose hoisted facts name locals the body rebinds, so the
+  ;; body boundary drops those names from every fact map before anything reads them.
   (def emit-step-body ((b buf/A64Buf) (ctx StepCtx) (lp ra/LocPool) (hoist-env (map str ra/LocSlot)) (ss (list ir/Stmt)))
       -> (pair buf/A64Buf ra/LocPool)
-    (let ((res (emit-stmts-w b ctx lp hoist-env nil ss t)))
+    (let* ((ks (ec/stmts-bound-names ss t (map)))
+           (nn (ec/drop-bound-facts (StepFix-init-nn (cfix ctx)) (ec/stmts-bound-names ss nil (map))))
+           (ctx1 (stepctx-with-nn-fv-cse (StepCtxRec-with-fix ctx (StepFix-with-init-nn (cfix ctx) nn))
+                   nn (ec/drop-bound-names (StepCtxRec-fin-vars ctx) ks)
+                   (ec/drop-bound-names (StepCtxRec-bfin-vars ctx) ks)
+                   (vec/cse-drop-var-map (StepCtxRec-cse ctx) ks)))
+           (res (emit-stmts-w b ctx1 lp hoist-env nil ss t)))
       (cons (car res) (ra/lp-reset-to lp (car (cdr res)))))))

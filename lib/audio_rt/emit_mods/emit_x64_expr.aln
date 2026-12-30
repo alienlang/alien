@@ -64,39 +64,18 @@
   (def- EV-V1 () -> i64 1)
 
   ;; Part of a step's context that its statements never change.
-  (struct StepFix
-    (idx fold/ProgIdx)
-    (eval-base i64)
-    (loc-base i64)
-    (out-base i64)
-    (in-wires (list sc/Wire))
-    (hist-off i64)
-    (hist-hw i64)
-    (hist-slot-reg i64)
-    (out-slot-base i64)
-    (reg-remap (map str str))
-    (out-slot-map (map i64 i64))
-    (blk-rns (list str))
-    (vconsts (map i64 i64))
-    (pin-safe32 bool)
-    (delay-reg-map (map str i64))
-    (accum-io-out bool)
-    (init-nn (map str bool))
-    (two-vars (map str bool))
-    (ymm-mode bool)
-    (slot-stride i64)
-    (accum-v4s (map str bool))
-    (use-r15 bool))
+  (struct StepFix (idx fold/ProgIdx) (eval-base i64) (loc-base i64) (out-base i64)
+                   (in-wires (list sc/Wire)) (hist-off i64) (hist-hw i64) (hist-slot-reg i64)
+                   (out-slot-base i64) (reg-remap (map str str)) (out-slot-map (map i64 i64))
+                   (blk-rns (list str)) (vconsts (map i64 i64)) (pin-safe32 bool)
+                   (delay-reg-map (map str i64)) (accum-io-out bool) (init-nn (map str bool))
+                   (two-vars (map str bool)) (ymm-mode bool) (slot-stride i64)
+                   (accum-v4s (map str bool)) (use-r15 bool))
 
   ;; Context passed while compiling one step's statements and expressions: the fixed part, then the facts that every
   ;; statement may update (`ixc` holds cached `IExpr` registers, `kregs` hoisted `KConst` base registers).
-  (struct StepCtxRec
-    (fix StepFix)
-    (u32-vars (map str bool))
-    (ib (map str (pair i64 i64)))
-    (sum-idx (map str (list str)))
-    (kregs (map str i64))
-    (ixc (map str i64)))
+  (struct StepCtxRec (fix StepFix) (u32-vars (map str bool)) (ib (map str (pair i64 i64)))
+                      (sum-idx (map str (list str))) (kregs (map str i64)) (ixc (map str i64)))
 
   (type StepCtx StepCtxRec)
 
@@ -1007,7 +986,9 @@
            (emit-xload b ctx env (ir/TF32x4) (car p4) (cdr p4) dst depth)
            (if-some (sh (if (ev-ymm ev) nil (fold/try-emit-pack4-shuf b env e dst)))
              sh
-             (bind (b1 ra rb) (eval-bin-ops b ev a v ty (if (fx= lane 4) ty (ir/ty-scalar ty)) depth)
+             ;; Lane 4 of `f32x4` is the internal `vinsertf128` pack (a vector); `i16x8` lane 4 is a scalar.
+             (bind (b1 ra rb) (eval-bin-ops b ev a v ty
+                                (if (and (fx= lane 4) (equal ty (ir/TF32x4))) ty (ir/ty-scalar ty)) depth)
                (ops/emit-insert b1 ty lane dst ra rb)))))
         ((ir/XHadd ty a) (bind (b1 ra) (in-reg b ev a (EV-V0) depth) (ops/emit-hadd b1 ty dst ra))))))
 
@@ -1495,6 +1476,29 @@
                     (bind (b5 ev5) (if use-w8 (emit-stmts-w b4 ev4 body-eff t splats) (funcall blk b4 ev4 go1))
                       (values (restore-gregs (funcall close b5) ctx-eff saved) (ev-leave ev ev5))))))))))))
 
+  ;; First `k` statements of `ss`.
+  (def- take-stmts ((ss (list ir/Stmt)) (k i64)) -> (list ir/Stmt)
+    (if (or (null ss) (fx<= k 0)) nil (cons (car ss) (take-stmts (cdr ss) (fx- k 1)))))
+
+  ;; `ctx` without the index facts of the bound names `ks`.
+  (def- ctx-drop-bound ((ctx StepCtx) (ks (map str bool))) -> StepCtx
+    (let ((d (fold/drop-var-map-idx ks (StepCtxRec-u32-vars ctx)
+               (ctx-ib ctx) (StepCtxRec-sum-idx ctx) (ctx-ixc ctx))))
+      (stepctx-set-cse-idx ctx (car (car d)) (cdr (car d)) (car (cdr d)) (ctx-kregs ctx) (cdr (cdr d)))))
+
+  ;; Fold `advance-x64-post` over `ss`, threading `(ctx, nn, bid, ldelta, undos, killed)`. A peephole
+  ;; that consumes several statements has to advance each one, in order, or facts from before the
+  ;; sequence leak into the names it binds.
+  (def- advance-peep-list ((ctx StepCtx) (nn (map str bool)) (ss (list ir/Stmt))
+                           (bm (map i64 rc/BlockInfo)) (bid i64) (ldelta (map str bool))
+                           (undos (list fold/X64SLetUndo)) (killed (map str bool)))
+      -> (pair StepCtx (pair i64 (pair (map str bool) (pair (list fold/X64SLetUndo) (map str bool)))))
+    (if (null ss) (cons ctx (cons bid (cons ldelta (cons undos killed))))
+      (let* ((p (advance-x64-post ctx (ctx-ixc ctx) nn (car ss) bm bid ldelta undos killed nil))
+             (nn1 (match (car ss) ((or (ir/SLet nm _ e) (ir/SSet nm e)) (ops/nn-update-var nn nm e)) (_ nn))))
+        (advance-peep-list (car p) nn1 (cdr ss) bm (car (cdr p)) (car (cdr (cdr p)))
+                           (car (cdr (cdr (cdr p)))) (cdr (cdr (cdr (cdr p))))))))
+
   ;; Emit statement list `ss` with precomputed `binfo = (bm . xm-bm)`, `gowners`, `ldelta`, `undos`, and `killed`, returning the final scope and block state.
   (def- emit-stmts-loop ((b enc/X64Buf) (ev Ev) (gowners (map i64 (pair str ra/LocSlot))) (ss (list ir/Stmt)) (idx i64)
                          (recycle bool) (vcap i64) (gcap i64) (lu-map (map i64 i64))
@@ -1515,9 +1519,10 @@
                  (nn1 (car (cdr (cdr (cdr (cdr ph)))))) (pf1 (car (cdr (cdr (cdr (cdr (cdr ph)))))))
                  (k (car (cdr (cdr (cdr (cdr (cdr (cdr ph)))))))) (ss1 (cdr (cdr (cdr (cdr (cdr (cdr (cdr ph))))))))
                  (ctx-d (ctx-drop-rdi ctx))
-                 (ctx1-p (if (fx= k 4) (advance-x64-post ctx-d (ctx-ixc ctx-d) nn (car (cdr (cdr ss))) bm bid ldelta undos killed
-                                                         nil)
-                           (cons ctx-d (cons bid (cons ldelta (cons undos killed))))))
+                 (ctx1-p (if (fx= k 4)
+                           (advance-peep-list ctx-d nn (take-stmts ss k) bm bid ldelta undos killed)
+                           (cons (ctx-drop-bound ctx-d (ec/stmts-bound-names (take-stmts ss k) t (map)))
+                                 (cons bid (cons ldelta (cons undos killed))))))
                  (ctx1 (car ctx1-p)) (bid1 (car (cdr ctx1-p))) (ldelta1 (car (cdr (cdr ctx1-p))))
                  (undos1 (car (cdr (cdr (cdr ctx1-p))))) (killed1 (cdr (cdr (cdr (cdr ctx1-p))))))
             (emit-stmts-loop b1 (make-ev ctx1 lp1 env1 nn1 (ev-wrote ev)) go1 ss1 (fx+ idx k) recycle vcap gcap lu-map pf1
@@ -1628,7 +1633,13 @@
       (cons b1 (cons (ev-lp ev1) (ev-env ev1)))))
 
   ;; Emit a complete step body with full last-use recycling, resetting live slots back to `lp` on exit.
+  ;; The caller may hand in a post-LICM body whose hoisted facts name locals the body rebinds, so the
+  ;; body boundary drops those names from every fact map before anything reads them.
   (def emit-step-body ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot)) (ss (list ir/Stmt)))
       -> (pair enc/X64Buf ra/LocPool)
-    (bind (b1 ev1) (emit-stmts-w b (make-ev ctx lp env (StepFix-init-nn (cfix ctx)) nil) ss t (map))
-      (cons b1 (ra/lp-reset-to lp (ev-lp ev1))))))
+    (let* ((ks (ec/stmts-bound-names ss t (map))) (bs (ec/stmts-bound-names ss nil (map)))
+           (ctx1 (ctx-drop-bound (stepctx-with-twos
+                   (stepctx-with-nn ctx (ec/drop-bound-facts (StepFix-init-nn (cfix ctx)) bs))
+                   (ec/drop-bound-names (StepFix-two-vars (cfix ctx)) ks)) ks)))
+      (bind (b1 ev1) (emit-stmts-w b (make-ev ctx1 lp env (StepFix-init-nn (cfix ctx1)) nil) ss t (map))
+        (cons b1 (ra/lp-reset-to lp (ev-lp ev1)))))))

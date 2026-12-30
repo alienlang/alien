@@ -36,17 +36,8 @@
   (def ABI-WIN64 () -> i64 (rt/ABI-WIN64))
 
   ;; Assembled x86-64 section payloads, symbol table, and relocations prior to ELF64 wrapping.
-  (struct X64Parts
-    (text str)
-    (rodata str)
-    (rodata-align i64)
-    (syms (list oe/ObjSym))
-    (rels (list oe/ObjReloc)))
-
-  ;; Count `SKBlock` steps in `sts`.
-  (def- count-blocks ((sts (list ir/Step)) (acc i64)) -> i64
-    (if (null sts) acc
-      (count-blocks (cdr sts) (if-match (ir/SKBlock _) (ir/step-kind (car sts)) (fx+ acc 1) acc))))
+  (struct X64Parts (text str) (rodata str) (rodata-align i64)
+                    (syms (list oe/ObjSym)) (rels (list oe/ObjReloc)))
 
   ;; True when statement list `ss` defines any SIMD vector `SLet`.
   (def- stmts-has-vec-p ((ss (list ir/Stmt))) -> bool
@@ -67,13 +58,9 @@
           (if (and (equal (ir/region-kind r) (ir/KState)) (fx<= (ir/region-count r) 64))
             (fx+ acc (ir/region-count r)) acc)))))
 
-  ;; True when any step uses SIMD vectors AND has high XMM register demand (`> 6` or `ks >= 16`).
-  (def- steps-high-vec-p ((sts (list ir/Step)) (ks i64)) -> bool
-    (cond
-      ((null sts) nil)
-      ((and (stmts-has-vec-p (ir/step-body (car sts)))
-            (or (fx>= ks 16) (fx> (car (ra/stmts-peak-regs (ir/step-body (car sts)))) 6))) t)
-      (t (steps-high-vec-p (cdr sts) ks))))
+  ;; True when `f` holds for any step in `sts`.
+  (def- any-step-p ((sts (list ir/Step)) (f (fn (ir/Step) bool))) -> bool
+    (and (not (null sts)) (or (funcall f (car sts)) (any-step-p (cdr sts) f))))
 
   ;; Decide whether `_process` pins `xmm14/15` (`t`, 10 XMM locals) or unlocks them (`nil`, 12 XMM locals). Unlocks for SFI kernels (W3), multi-step pipelines (W6), and heavy `KState`/SIMD kernels (W1, W2).
   (def- prog-pin-safe32-p ((p sc/Program) (sts (list ir/Step))) -> bool
@@ -81,7 +68,10 @@
       (if (or (not (null (es/match-single-frame-sfi p t -1)))
               (fx> (es/count-frame-steps sts 0) 1)
               (fx>= ks 8)
-              (steps-high-vec-p sts ks))
+              (any-step-p sts (lambda ((st ir/Step)) -> bool
+                                (and (stmts-has-vec-p (ir/step-body st))
+                                     (or (fx>= ks 16)
+                                         (fx> (car (ra/stmts-peak-regs (ir/step-body st))) 6))))))
         nil t)))
 
   ;; True when statement list `ss` contains any `TF32x4` `SStore` (used to detect `SKBlock` YMM `SFor` widening).
@@ -104,41 +94,21 @@
         ((ir/SIf _ th el) (or (stmts-has-widen-sfor-p th) (stmts-has-widen-sfor-p el) (stmts-has-widen-sfor-p (cdr ss))))
         (_ (stmts-has-widen-sfor-p (cdr ss))))))
 
-  ;; True when any step in `sts` contains a potentially YMM-widened `SFor`.
-  (def- steps-has-widen-sfor-p ((sts (list ir/Step))) -> bool
-    (cond
-      ((null sts) nil)
-      ((stmts-has-widen-sfor-p (ir/step-body (car sts))) t)
-      (t (steps-has-widen-sfor-p (cdr sts)))))
-
-  ;; True when any `SKFrame` step in `sts` widens to 256-bit YMM (`vec/step-try-widen-vec8`).
-  (def- steps-has-vec8-p ((sts (list ir/Step))) -> bool
-    (cond
-      ((null sts) nil)
-      ((not (null (vec/step-try-widen-vec8 (car sts)))) t)
-      (t (steps-has-vec8-p (cdr sts)))))
-
   ;; True when `_process` for `p` uses 256-bit YMM slots (`slot-stride = 32`).
   (def- prog-uses-ymm-p ((p sc/Program)) -> bool
     (let ((sfi (es/match-single-frame-sfi p t -1))
           (sts (ir/kernel-steps (sc/program-kernel p))))
       (or (and (not (null sfi)) (not (null (vec/sfi-widen-ymm (car sfi) (cdr sfi)))))
           (not (null (vec/x64-try-cascade p)))
-          (steps-has-vec8-p sts)
-          (and (not (prog-pin-safe32-p p sts)) (steps-has-widen-sfor-p sts)))))
+          (any-step-p sts (lambda ((st ir/Step)) -> bool (not (null (vec/step-try-widen-vec8 st)))))
+          (and (not (prog-pin-safe32-p p sts))
+               (any-step-p sts (lambda ((st ir/Step)) -> bool (stmts-has-widen-sfor-p (ir/step-body st))))))))
 
   ;; Per-step segment plan produced by `emit-seg-hoist` for the inner frame loop.
-  (struct SegPlan
-    (step-idx i64)
-    (body (list ir/Stmt))
-    (henv (map str ex/LocSlot))
-    (flushes (list ir/Stmt))
-    (h-nn (map str bool))
-    (h-twos (map str bool))
-    (h-ib (map str (pair i64 i64)))
-    (kregs (map str i64))
-    (ymm-p bool)
-    (accum-v4s (map str bool)))
+  (struct SegPlan (step-idx i64) (body (list ir/Stmt)) (henv (map str ex/LocSlot))
+                   (flushes (list ir/Stmt)) (h-nn (map str bool)) (h-twos (map str bool))
+                   (h-ib (map str (pair i64 i64))) (kregs (map str i64)) (ymm-p bool)
+                   (accum-v4s (map str bool)))
 
   ;; ---- Segment-level LICM Hoisting, `KState` Promotion & Inner Frame Step Emission ----
 
@@ -221,13 +191,16 @@
                   (body-pg (ra/stmts-peak-gregs-no-xmasks body1 (ra/find-xmm-mask-vars body1)))
                   (spare-k (if (and (fx= n-fr 1) (null (sc/program-delays p)))
                              (fx- (ra/lp-free-gregs lp2) body-pg) 0))
+                  (h-ibp (ec/drop-bound-ib h-ib (ec/stmts-bound-names body1 t (map))))
                   (b3-p (if (fx> spare-k 0)
-                          (let ((cse-p (ops/collect-for-cse body1 (fold/progidx-kinfo px) h-ib (map) (map) spare-k)))
+                          (let ((cse-p (ops/collect-for-cse body1 (fold/progidx-kinfo px)
+                                         h-ibp (map) (map) spare-k)))
                             (ops/emit-hoist-kconsts b2 lp2 4 (car cse-p) (map)))
                           (cons b2 (cons lp2 (map)))))
                   (b3 (car b3-p)) (lp3 (car (cdr b3-p))) (kregs2 (cdr (cdr b3-p))))
              (emit-seg-hoist b3 p (cdr sts) (fx+ si 1) n-fr rem1 eval-base loc-base out-base out-map px lp3 stride pin-p
-                             base-nn (cons (make-SegPlan si body1 henv2 flushes h-nn h-tw h-ib kregs2 ymm-p av4) plans))))
+                             base-nn (cons (make-SegPlan si body1 henv2 flushes h-nn h-tw h-ibp
+                                             kregs2 ymm-p av4) plans))))
           (_ (emit-seg-hoist b p (cdr sts) (fx+ si 1) n-fr rem-b eval-base loc-base out-base out-map px lp stride pin-p base-nn plans))))))
 
   ;; Lookup `SegPlan` for step `si`.
@@ -916,7 +889,7 @@
            (b24 (enc/x-jcc (enc/x-alu-rr b23 7 0 (enc/RDX) (enc/RCX)) (enc/CC-BE) l-ne))
            (b25 (enc/x-alu-rr b24 5 0 (enc/RDX) (enc/RCX)))
            (b26 (enc/x-cmovcc (enc/x-alu-rr b25 7 0 (enc/RDX) (enc/RAX)) (enc/CC-B) 0 (enc/RAX) (enc/RDX)))
-           (nb (count-blocks sts 0))
+           (nb (ec/cnt-step-kind sts t 0))
            (b27 (xf/emit-seg-min-xf (emit-seg-min-per (enc/buf-def-lbl b26 l-ne) p sts 0 0 nb) p (sc/program-banks p)))
            ;; Save `seg_len` (@ +48) and `seg_end = seg_start + seg_len` (@ +52)
            (b28 (enc/x-mov-mr b27 0 (enc/RSP) (fx+ tmp-off 48) (enc/RAX)))
