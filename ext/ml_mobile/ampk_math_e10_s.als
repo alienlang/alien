@@ -157,3 +157,28 @@
           (put-f32! dst j (call-leaf ampk_math_e10_silu_f32 g))))
       (set! j (+ j 1)))
     (return 0)))
+
+;; The target folds this layout size to the native word width.
+(struct-layout MathWord (p c-ptr))
+(def- math_ints ((a i64)) -> (values (ptr u32 mut) i64) (return (values a 0)))
+(def- math_floats ((a i64)) -> (values (ptr f32 mut) i64) (return (values a 0)))
+
+;; Raise every result of a Tile to its floor and take log10, when the floor is positive. An unordered comparison
+;; keeps the result, so a NaN stays a NaN instead of becoming the floor. The Tile header of ampk_run.c holds
+;; the rows, outputs and floor, and its output pointers follow the inputs.
+(def ampk_math_e10_log10_tile ((head (ptr u32 mut))) -> i64
+  (let ((tile i64 (ptr-addr head)))
+    (let ((rows i64 (ptr-load-u32 head 9)) (outs i64 (ptr-load-u32 head 10)) (floor f32 (bits->f32 (ptr-load-u32 head 12)))
+          (at i64 (+ tile (+ 56 (* 34 (sizeof MathWord))))) (r i64 0))
+      (if (= (f32-gt floor (bits->f32 0)) 0) (return 0))
+      (while (< r rows)
+        (let-mv ((slot (ptr u32 mut)) (_s i64)) (call-leaf math_ints (+ at (* r (sizeof MathWord))))
+          (let ((addr i64 (if (= (sizeof MathWord) 8)
+                            (bit-or (ptr-load-u32 slot 0) (shl (ptr-load-u32 slot 1) 32)) (ptr-load-u32 slot 0))) (i i64 0))
+            (let-mv ((y (ptr f32 mut)) (_y i64)) (call-leaf math_floats addr)
+              (while (< i outs)
+                (let ((v f32 (load-f32 y i)))
+                  (put-f32! y i (call-leaf ampk_math_e10_log10_f32 (if (= (f32-gt floor v) 1) floor v))))
+                (set! i (+ i 1))))))
+        (set! r (+ r 1)))
+      (return 0))))

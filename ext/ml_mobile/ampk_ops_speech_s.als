@@ -742,6 +742,8 @@
   (if (or (< (len s) (+ (sizeof Op) (* 6 (sizeof View)))) (< tn (+ (sizeof Tile) (* 66 (sizeof SpeechPtrSlot))))
           (< (len ws) 2176) (< (len tw) 800) (< (bit-or pos (bit-or (len a) (bit-or (len w) (len scr)))) 0)
           (>= pos end)) (return -1))
+  (ptr-put-u64! tile 4 0)
+  (call-leaf sp_place tile 1 0)
   (let ((op i64 (field-get Op op s 0)) (rc i64 0) (rows i64 (if (< (- end pos) 32) (- end pos) 32)))
     (cond
       ((= op 25)
@@ -765,3 +767,114 @@
                   ((= op 29) (call-leaf sp_lstm s tile a w ws pos))
                   (t 4)))))
     (return (if (= rc 0) (+ pos rows) (- 0 rc)))))
+
+;; ---- Programs ----
+
+;; speech_ctx in ampk_run.c: the decoded op and its views, the model, the arena and weights as element
+;; spans, and the program position. index names the operator of the current step.
+(struct-layout SpeechCtx
+  (op Op) (views (array u64 12)) (m c-ptr) (arena c-ptr) (an i64) (weights c-ptr) (wn i64)
+  (i i64) (count i64) (first i64) (vad i64) (index i64))
+
+;; A pointer, u32 or u64 field of ampk_model. Pointer-bearing tails move between LP64 and ILP32, and
+;; mlm_abi_pins.aln pins both layouts.
+(def- sp_model_ptr ((m (ptr u32)) (lp i64) (il i64)) -> i64
+  (let ((i i64 (shr (if (= (sizeof SpeechPtrSlot) 8) lp il) 2)))
+    (return (if (= (sizeof SpeechPtrSlot) 8)
+              (bit-or (ptr-load-u32 m i) (shl (ptr-load-u32 m (+ i 1)) 32))
+              (ptr-load-u32 m i)))))
+(def- sp_model_u32 ((m (ptr u32)) (lp i64) (il i64)) -> i64
+  (return (ptr-load-u32 m (shr (if (= (sizeof SpeechPtrSlot) 8) lp il) 2))))
+(def- sp_model_u64 ((m (ptr u32)) (off i64)) -> i64
+  (let ((i i64 (shr off 2)))
+    (return (bit-or (ptr-load-u32 m i) (shl (ptr-load-u32 m (+ i 1)) 32)))))
+(def- sp_words ((a i64)) -> (values (ptr u64) i64) (return (values a 0)))
+(def- sp_ints ((a i64)) -> (values (ptr u32) i64) (return (values a 0)))
+
+;; Start the AUDIO_ENCODE program, or VAD_STEP when vad is set. The encoder cache is a byte offset into the
+;; arena, or -1 without one, and the arena spans the static region that MEMPLAN sizes.
+(def ampk_speech_begin ((c (slice u8 mut)) (m (ptr u32)) (vad i64)) -> i64
+  (if (!= (len c) (sizeof SpeechCtx)) (return 0))
+  (let* ((r2 i64 (call-leaf sp_model_ptr m 2144 2120))
+         (kv i64 (call-leaf sp_model_ptr m 2240 2168)) (at i64 (if (= vad 0) 2448 2456))
+         (it i64 (if (= vad 0) 2332 2340)))
+    (field-put! Op phase c 0 0)
+    (field-put! Op kv c 0 (if (= kv 0) -1 (- kv r2)))
+    (field-put! Op kv_size c 0 (call-leaf sp_model_u64 m (+ (if (= (sizeof SpeechPtrSlot) 8) 2288 2192) 64)))
+    (field-put! SpeechCtx m c 0 (ptr-addr m))
+    (field-put! SpeechCtx arena c 0 r2)
+    (let-mv ((mem (ptr u64)) (_m i64)) (call-leaf sp_words (call-leaf sp_model_ptr m 2136 2116))
+      (field-put! SpeechCtx an c 0 (shr (ptr-load-u64 mem 0) 2)))
+    (field-put! SpeechCtx weights c 0 (call-leaf sp_model_ptr m 48 48))
+    (field-put! SpeechCtx wn c 0 (shr (call-leaf sp_model_u64 m 56) 2))
+    (field-put! SpeechCtx i c 0 0)
+    (field-put! SpeechCtx first c 0 (call-leaf sp_model_u32 m at it))
+    (field-put! SpeechCtx count c 0 (call-leaf sp_model_u32 m (+ at 4) (+ it 4)))
+    (field-put! SpeechCtx vad c 0 vad)
+    (return 1)))
+
+;; Decode the next operator and say how C runs it: 1 on this thread, 2 in the pool, 3 as an operator shared
+;; with vision, 0 at the end of the program, or minus a status. MEL_LOG keeps its position for a second pass.
+(def ampk_speech_step ((c (slice u8 mut)) (a (slice f32 mut)) (w (slice f32))) -> i64
+  (if (or (!= (len c) (sizeof SpeechCtx)) (>= (field-get SpeechCtx i c 0) (field-get SpeechCtx count c 0)))
+    (return 0))
+  (let-mv ((m (ptr u32)) (_m i64)) (call-leaf sp_ints (field-get SpeechCtx m c 0))
+    (let ((index i64 (+ (field-get SpeechCtx first c 0) (field-get SpeechCtx i c 0))))
+      (field-put! SpeechCtx index c 0 index)
+      (slice-sub op c 0 (+ (sizeof Op) 96))
+      (let-mv ((meta (ptr u64)) (_a i64)) (call-leaf sp_words (call-leaf sp_model_ptr m 672 672))
+        (let-mv ((plan (ptr u64)) (_b i64)) (call-leaf sp_words (call-leaf sp_model_ptr m 2128 2112))
+          (let-mv ((mem (ptr u64)) (_d i64)) (call-leaf sp_words (call-leaf sp_model_ptr m 2136 2116))
+            (let-mv ((ten (ptr u64)) (_e i64)) (call-leaf sp_words (call-leaf sp_model_ptr m 2120 2108))
+              (let ((rc i64 (call-leaf ampk_speech_next op meta plan mem ten a w index (field-get SpeechCtx vad c 0))))
+                (if (!= rc 0) (return (- 0 rc))))))))))
+  (if (!= (field-get Op phase c 0) 1) (field-put! SpeechCtx i c 0 (+ (field-get SpeechCtx i c 0) 1)))
+  (let ((mode i64 (field-get Op mode c 0)))
+    (return
+      (cond
+        ((= mode 3) 3)
+        ((= mode 2) 2)
+        (t 1)))))
+
+;; Fill a worker's Tile bases around its stack work, and return its scratch length in elements.
+(def ampk_speech_worker ((c (slice u8)) (tile (ptr u64 mut)) (tid i64) (work (ptr u8 mut))) -> i64
+  (let-mv ((m (ptr u32)) (_m i64)) (call-leaf sp_ints (field-get SpeechCtx m c 0))
+    (let ((scratch i64 (call-leaf sp_model_u64 m 792)))
+      (ptr-put-u64! tile 0 (field-get SpeechCtx arena c 0))
+      (ptr-put-u64! tile 1 (field-get SpeechCtx weights c 0))
+      (ptr-put-u64! tile 4 0)
+      (ptr-put-u64! tile 2 (+ (call-leaf sp_model_ptr m 2160 2128) (* tid scratch)))
+      (ptr-put-u64! tile 3 (ptr-addr work))
+      (return (shr scratch 2)))))
+
+;; Pointer number k of a Tile.
+(def- sp_slot ((tile (ptr u64 mut)) (k i64)) -> i64
+  (if (= (sizeof SpeechPtrSlot) 4)
+    (let-mv ((slot (ptr u32 mut)) (_s i64)) (call-leaf sp_tile_u32 (ptr-addr tile))
+      (return (ptr-load-u32 slot (+ (shr (sizeof Tile) 2) k)))))
+  (return (ptr-load-u64 tile (+ (shr (sizeof Tile) 3) k))))
+
+;; Run a worker's items until C must make a call: 1 for the Tile GEMM, 2 for one KV row in args, 0 at the
+;; end, or minus a status. The state holds the item, the end and the KV row of the current Tile.
+(def ampk_speech_work ((c (slice u8)) (tile (ptr u64 mut)) (a (slice f32 mut)) (w (slice f32))
+                       (scr (slice f32 mut)) (ws (slice f32 mut)) (tw (slice f32 mut)) (s (ptr u64 mut))
+                       (args (ptr u64 mut))) -> i64
+  (slice-sub op c 0 (+ (sizeof Op) 96))
+  (while (< 0 1)
+    (let ((head i64 (ptr-load-u64 tile 4)))
+      (if (and (= (bit-and head 4294967295) 2) (< (ptr-load-u64 s 2) (shr head 32)))
+        (let ((k i64 (ptr-load-u64 s 2)) (dims i64 (ptr-load-u64 tile 5)))
+          (ptr-put-u64! args 0 (call-leaf sp_slot tile (+ 2 k)))
+          (ptr-put-u64! args 1 (call-leaf sp_slot tile (+ 34 k)))
+          (ptr-put-u64! args 2 (shr dims 32))
+          (ptr-put-u64! args 3 (bit-and dims 4294967295))
+          (ptr-put-u64! s 2 (+ k 1))
+          (return 2))))
+    (if (>= (ptr-load-u64 s 0) (ptr-load-u64 s 1)) (return 0))
+    (let ((pos i64 (call-leaf ampk_speech_task op tile (+ (sizeof Tile) (* 66 (sizeof SpeechPtrSlot)))
+                     a w scr ws tw (ptr-load-u64 s 0) (ptr-load-u64 s 1))))
+      (if (< pos 0) (return pos))
+      (ptr-put-u64! s 0 pos)
+      (ptr-put-u64! s 2 0)
+      (if (= (bit-and (ptr-load-u64 tile 4) 4294967295) 1) (return 1))))
+  (return 0))

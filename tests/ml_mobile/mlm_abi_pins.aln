@@ -142,13 +142,7 @@
 
   ;; Constants private to a C file: META offsets, the vision kind, operators, roles and limits.
   (def- file-consts () -> (list str)
-    (list "AMPK_FILE_LIMIT 1099511627776 AMPK_M_ARCH 4 AMPK_M_EMBED 44 AMPK_M_HEADS 52 AMPK_M_KV_HEADS 56 AMPK_M_HEAD_DIM 60"
-          "AMPK_M_P 72 AMPK_M_T_SRC 88 AMPK_M_IMAGE_SIZE 96 AMPK_M_EMBEDDING_OUT 100 AMPK_M_PATCH_SIZE 156 AMPK_KIND_VISION 4 AMPK_OPF_BIAS 4"
-          "AMPK_OP_LAYERNORM 3 AMPK_OP_QUANT_A8 5 AMPK_OP_MATMUL 6 AMPK_OP_ADD 7 AMPK_OP_GELU 11 AMPK_OP_POS_EMBED 17"
-          "AMPK_OP_ATTN 20 AMPK_OP_IMAGE_NORM 30 AMPK_OP_PATCH_EMBED 31 AMPK_OP_CLS_PREPEND 32 AMPK_OP_POOL 33"
-          "AMPK_ROLE_TOKENS_IN 1 AMPK_ROLE_RGB_IN 3 AMPK_ROLE_LOGITS_OUT 4 AMPK_ROLE_EMBEDDING_OUT 5 AMPK_ROLE_TOKEN_HISTORY 7"
-          "AMPK_ROLE_ENCODER_KV 8 AMPK_ROLE_SAMPLER_SCRATCH 11 AMPK_ROLE_TOKENIZER_SCRATCH 12 AMPK_ROLE_LOGIT_MASK 13"
-          "AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_FA_STACK_BOUND 12288"))
+    (list "AMPK_ROLE_TOKENIZER_SCRATCH 12 AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_FA_STACK_BOUND 12288"))
 
   ;; Layouts with no pointer or size_t, equal on every target.
   (def- fixed-structs () -> (list (pair str str))
@@ -206,7 +200,18 @@
                 (cat (str (fx+ 56 (fx* 66 w))) " base 0 32 kind 32 4 rows 36 4 outs 40 4 dim 44 4 floor 48 4 w 56 " (str w)
                      " bias " (str (fx+ 56 w)) " " (str w) " x " (str (fx+ 56 (fx* 2 w))) " " (str (fx* 32 w))
                      " y " (str (fx+ 56 (fx* 34 w))) " " (str (fx* 32 w))))
-          (cons "ampk_span" (cat "32 at 0 " (str w) " room 8 8 stride 16 8 rows 24 8"))))
+          (cons "ampk_span" (cat "32 at 0 " (str w) " room 8 8 stride 16 8 rows 24 8"))
+          (cons "speech_ctx"
+                (cat (str (fx+ 248 (fx* 2 w))) " op 0 184 m 184 " (str w) " arena " (str (fx+ 184 w)) " " (str w)
+                     " an " (str (fx+ 184 (fx* 2 w))) " 8 weights " (str (fx+ 192 (fx* 2 w))) " " (str w)
+                     " wn " (str (fx+ 200 (fx* 2 w))) " 8 i " (str (fx+ 208 (fx* 2 w))) " 8 index " (str (fx+ 240 (fx* 2 w))) " 8"))
+          (cons "fa_ctx"
+                (cat (str (fx+ 88 (fx* 2 w))) " m 0 " (str w) " v " (str w) " " (str w) " g " (str (fx* 2 w)) " 72 scale "
+                     (str (fx+ 72 (fx* 2 w))) " 4 n " (str (fx+ 80 (fx* 2 w))) " 8"))
+          (cons "run_ctx"
+                (cat (str (fx+ 184 (fx* 4 w))) " kind 0 8 phase 8 8 n 16 8 rc 24 8 status 32 8 pos 40 8 done 48 8 k 56 8 last 64 8 "
+                     "args 72 80 m 152 " (str w) " a " (str (fx+ 152 w)) " " (str w) " b " (str (fx+ 152 (fx* 2 w))) " " (str w)
+                     " d " (str (fx+ 152 (fx* 3 w))) " " (str w) " e " (str (fx+ 152 (fx* 4 w))) " " (str w)))))
 
   ;; Runtime layouts of the 64-bit hosts.
   (def- lp64-structs () -> (list (pair str str))
@@ -468,15 +473,12 @@
           (FnTypes (list "ampk_metal_init") "int (*)(ampk_model *, const ampk_metal_qual_entry *, int *, ampk_err *)")
           (FnTypes (list "ampk_metal_exec_step") "int (*)(ampk_model *, uint32_t, uint32_t, int)")
           (FnTypes (list "ampk_metal_sample_argmax") "int (*)(ampk_model *, int32_t *)")
-          (FnTypes (list "ampk_metal_close") "void (*)(ampk_model *)")
           (FnTypes (list "ampk_metal_open_lock" "ampk_metal_open_unlock" "ampk_metal_test_notify_create") "void (*)(void)")
           (FnTypes (list "ampk_metal_test_skip_msl_hash" "ampk_metal_test_has_footprint_hook") "int (*)(void)")
           (FnTypes (list "ampk_metal_test_get_max_buf_hook") "uint64_t (*)(void)")
           (FnTypes (list "ampk_metal_test_consume_cmd_err") "int (*)(uint32_t)")
           (FnTypes (list "ampk_metal_test_measure_footprint") "int (*)(uint64_t *)")
           (FnTypes (list "ampk_metal_test_get_live_device_mock") "int (*)(uint32_t *, const char **)")
-          (FnTypes (list "ampk_metal_plan_eligible")
-                   "int (*)(const ampk_model *, const void *, void *, uint32_t *)")
           (FnTypes (list "ampk_xxh64_init") "void (*)(ampk_xxh64_state *)")
           (FnTypes (list "ampk_xxh64_update") "void (*)(ampk_xxh64_state *, const uint8_t *, size_t)")
           (FnTypes (list "ampk_xxh64_final") "uint64_t (*)(const ampk_xxh64_state *)")
@@ -606,8 +608,8 @@
             (FnTypes (list "ampk_store_kv_row") "int (*)(const ampk_model *, const float *, uint8_t *, uint32_t, uint32_t)")
             (FnTypes (list "ampk_exec_ops") "int (*)(const ampk_model *, const ampk_op_rec *, uint32_t, uint32_t, int)"))))
       (if (equal lang "c++") rows
-        (cons (FnTypes (list "ampk_gemm_f32_rows")
-                "int64_t (*)(const float *, const float *, const float *const *, float *const *, int64_t, int64_t, int64_t, int64_t)")
+        (cons (FnTypes (list "ampk_gemm_tile")
+                "int64_t (*)(const ampk_tile *, int64_t, int64_t)")
               rows))))
 
   ;; Storage that Alien sizes by an upper bound, and the three largest sections.

@@ -135,6 +135,7 @@
         (ffi-write-ptr m 672 meta)
         (ffi-write-ptr m 2160 (ffi-ptr-add e 1054376))
         (ffi-write-u64 m 792 131072)
+        (ffi-write-u64 m 760 131072)
         (ffi-write-u64 m 56 (k-slab-bytes))
         (ffi-write-ptr m 2400 (c-find-tier "scalar"))
         (wr-u32 m 12 1)
