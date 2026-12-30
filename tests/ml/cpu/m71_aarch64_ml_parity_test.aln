@@ -39,6 +39,35 @@
   (and (fx= (at r 1) 0) (s/contains (at r 2) "IR-VERIFY PASS") (s/contains (at r 2) (cat "file=" path))
        (s/contains (at r 2) "a64-o1(") (s/contains (at r 2) "a64-o2(")))
 
+;; All nine functions defined in lib/ml/autograd_index.aln (six exported def- cotangent builders and
+;; three private helpers). Part 1 checks that every one survives into post-RA AArch64 MIR at -O1 and -O2.
+(def- agi-mir-fns () -> (list str)
+  (list "set-nth-i64" "pad-parts" "flat-index"
+        "embedding-bag-weight-cotangent" "slice-cotangent" "gather-cotangent"
+        "scatter-add-cotangent" "jagged-to-padded-cotangent" "padded-to-jagged-cotangent"))
+
+;; Function names from fns that do not appear as post-RA AArch64 MIR entries in dump.
+(def- agi-missing-mir ((dump str) (fns (list str))) -> (list str)
+  (cond
+    ((null fns) nil)
+    ((s/contains dump (cat "(imap (fn \"ml.autograd_index/" (car fns) "\")"))
+     (agi-missing-mir dump (cdr fns)))
+    (t (cons (car fns) (agi-missing-mir dump (cdr fns))))))
+
+;; True when a post-RA AArch64 MIR dump carries the expected header mode ("a64" for -O1, "a64-o2" for -O2).
+(def- agi-dump-mode-ok-p ((dump str) (mode str)) -> bool
+  (s/starts-with dump (cat "(xa-air-a64-mir-dump-v2 \"" mode "\"")))
+
+;; True when an alien-ir-verify --air-file job accepted dump-path itself.
+(def- irv-air-ok-p ((dump-path str) (r any)) -> bool
+  (and (fx= (at r 1) 0) (s/contains (at r 2) "IR-VERIFY PASS")
+       (s/contains (at r 2) (cat "air-file=" dump-path))))
+
+;; Synthetic post-RA AArch64 MIR dump snippet naming every function in fns, for gate self-checks.
+(def- synth-mir-dump ((fns (list str)) (acc str)) -> str
+  (if (null fns) acc
+    (synth-mir-dump (cdr fns) (cat acc "(imap (fn \"ml.autograd_index/" (car fns) "\"))\n"))))
+
 ;; Index of the first byte where a and b differ, the shorter length for a prefix, or -1 when they match.
 (def- first-diff ((a str) (b str) (i i64)) -> i64
   (cond
@@ -54,6 +83,9 @@
 ;; Prove both comparators reject what they must reject before either one is trusted with a real result.
 (def- gate-self-checks ((tally (list i64))) -> (list i64) !io
   (let* ((good (vec "x" 0 "IR-VERIFY PASS (1 ms): file=lib/ml/num.aln a64-o1(x) a64-o2(y)" "" 1))
+         (good-air (vec "x" 0 "IR-VERIFY PASS (1 ms): air-file=/tmp/agi_o1.a64dump air_fns=10 mir_fns=9" "" 1))
+         (full-mir (synth-mir-dump (agi-mir-fns) ""))
+         (short-mir (synth-mir-dump (cdr (agi-mir-fns)) ""))
          (a (vec "a" 0 "values 1 2 3\n" "" 1))
          (t1 (check tally "m71 gate self-check: IR-verify comparator rejects a failure and a wrong file"
                (and (irv-ok-p "lib/ml/num.aln" good)
@@ -61,8 +93,18 @@
                     (not (irv-ok-p "lib/ml/tensor.aln" good))
                     (not (irv-ok-p "lib/ml/num.aln" (vec "x" 0 "IR-VERIFY FAIL" "" 1)))
                     (not (irv-ok-p "lib/ml/num.aln"
-                                   (vec "x" 0 "IR-VERIFY PASS: file=lib/ml/num.aln a64-o1(x)" "" 1))))
-               "comparator accepted a failing or mismatched IR-verify result")))
+                                   (vec "x" 0 "IR-VERIFY PASS: file=lib/ml/num.aln a64-o1(x)" "" 1)))
+                    (irv-air-ok-p "/tmp/agi_o1.a64dump" good-air)
+                    (not (irv-air-ok-p "/tmp/agi_o2.a64dump" good-air))
+                    (not (irv-air-ok-p "/tmp/agi_o1.a64dump" (vec "x" 1 (at good-air 2) "" 1)))
+                    (null (agi-missing-mir full-mir (agi-mir-fns)))
+                    (equal (agi-missing-mir short-mir (agi-mir-fns)) (list (car (agi-mir-fns))))
+                    (fx= (len (agi-missing-mir "(imap (fn \"main\"))" (agi-mir-fns))) 9)
+                    (agi-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64\"\n" "a64")
+                    (agi-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64-o2\"\n" "a64-o2")
+                    (not (agi-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64\"\n" "a64-o2"))
+                    (not (agi-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64-o2\"\n" "a64")))
+               "comparator accepted a failing, mismatched, or DCE-stripped IR-verify result")))
     (check t1 "m71 gate self-check: parity comparator rejects one flipped byte, a trailing byte and a new exit code"
       (and (same-run-p a a)
            (not (same-run-p a (vec "b" 0 "values 1 2 4\n" "" 1)))
@@ -71,9 +113,13 @@
            (fx= (first-diff "values 1 2 3" "values 1 2 4" 0) 11))
       "comparator accepted differing stdout or exit codes")))
 
-;; The verified clean lib/ml subset (27 modules), slowest first so the pool does not end on one long
-;; tail job. It is a subset, and not all of it is pure: runtime_build and cabi_harness carry effects,
-;; while the rest of lib/ml drives the daemon or a GPU, or has not been triaged for this gate yet.
+;; The 26 standalone verified clean lib/ml modules, slowest first so the pool does not end on one long
+;; tail job. A 27th module, lib/ml/autograd_index.aln, exports all six cotangent builders as private
+;; (def- ...) helpers so downstream callers can tree-shake unused exports; verifying that file standalone
+;; silently DCEs all nine of its functions. Part 1 therefore verifies it separately via probe_autograd_index.aln,
+;; pinning that all nine functions survive into post-RA AArch64 MIR at both -O1 and -O2 before running
+;; alien-ir-verify --arch aarch64 --air-file on those exact dumps (without pulling in lib/ml/autograd.aln,
+;; ~97 s alone).
 ;; Five modules are blocked in the AArch64 compiler itself, so listing them would only make the gate
 ;; permanently red: lib/ml/sampling.aln and lib/ml/serve_mods/spec_decode.aln hit the A-CSP stp-off
 ;; check, lib/ml/data.aln and lib/ml/recsys_core_mods/gbdt.aln emit a forbidden static label, and
@@ -84,45 +130,118 @@
 ;; recsys_layers already verify most of its closure while the Part 2 probe runs its gradients.
 ;; The tensor-closure modules at the front each take roughly 80 to 90 s, so they set Part 1's floor.
 (def- irv-modules () -> (list str)
-  (list "lib/ml/recsys_core_mods/recsys_layers.aln" "lib/ml/ops.aln" "lib/ml/nn.aln"
-        "lib/ml/autograd_index.aln" "lib/ml/tensor_pr1_kernels.aln" "lib/ml/tensor.aln"
-        "lib/ml/init.aln" "lib/ml/tensor_kernels.aln" "lib/ml/train_mods/quant_ptq.aln"
-        "lib/ml/gpu_mods/philox.aln" "lib/ml/runtime_build.aln" "lib/ml/math_pure.aln"
-        "lib/ml/cabi_harness.aln" "lib/ml/train_mods/ann.aln" "lib/ml/recsys_core_mods/dmp_shard.aln"
-        "lib/ml/serve_mods/kv_pager.aln" "lib/ml/bpe.aln" "lib/ml/cuda_ptx_util.aln" "lib/ml/gpu_ir.aln"
-        "lib/ml/shape_fast.aln" "lib/ml/bin_codec.aln" "lib/ml/shape.aln" "lib/ml/num.aln"
-        "lib/ml/recsys_core_mods/ple_cpu.aln" "lib/ml/num_cast.aln" "lib/ml/shape_rank.aln"
+  (list "lib/ml/recsys_core_mods/recsys_layers.aln"
+        "lib/ml/ops.aln"
+        "lib/ml/nn.aln"
+        "lib/ml/tensor_pr1_kernels.aln"
+        "lib/ml/tensor.aln"
+        "lib/ml/init.aln"
+        "lib/ml/tensor_kernels.aln"
+        "lib/ml/train_mods/quant_ptq.aln"
+        "lib/ml/gpu_mods/philox.aln"
+        "lib/ml/runtime_build.aln"
+        "lib/ml/math_pure.aln"
+        "lib/ml/cabi_harness.aln"
+        "lib/ml/train_mods/ann.aln"
+        "lib/ml/recsys_core_mods/dmp_shard.aln"
+        "lib/ml/serve_mods/kv_pager.aln"
+        "lib/ml/bpe.aln"
+        "lib/ml/cuda_ptx_util.aln"
+        "lib/ml/gpu_ir.aln"
+        "lib/ml/shape_fast.aln"
+        "lib/ml/bin_codec.aln"
+        "lib/ml/shape.aln"
+        "lib/ml/num.aln"
+        "lib/ml/recsys_core_mods/ple_cpu.aln"
+        "lib/ml/num_cast.aln"
+        "lib/ml/shape_rank.aln"
         "lib/ml/kernels.aln"))
 
 ;; One sh/run-parallel job spec #(id argv env cwd timeout-secs), with scratch kept in the private temp dir.
 (def- job ((id str) (argv (list str)) (repo str) (tmp str) (limit i64)) -> any
   (vec id argv (list (cons "TMPDIR" tmp)) repo limit))
 
-;; Build one alien-ir-verify job per module.
-(def- irv-jobs ((paths (list str)) (repo str) (tmp str) (acc (list any))) -> (list any)
-  (if (null paths)
+;; Build one alien-ir-verify job per standalone module path.
+(def- irv-jobs ((mods (list str)) (repo str) (tmp str) (acc (list any))) -> (list any)
+  (if (null mods)
     (reverse acc)
-    (irv-jobs (cdr paths) repo tmp
-      (cons (job (car paths) (list (cat repo "/build/alien-ir-verify") "--lib-dir" "lib" "--arch" "aarch64"
-                                   "--file" (car paths))
-                 repo tmp 900)
-            acc))))
+    (let ((m (car mods)))
+      (irv-jobs (cdr mods) repo tmp
+        (cons (job m (list (cat repo "/build/alien-ir-verify") "--lib-dir" "lib" "--arch" "aarch64" "--file" m)
+                   repo tmp 900)
+              acc)))))
 
-;; Fold IR-verify results into the tally in module-table order, so the report does not depend on scheduling.
-(def- fold-irv ((paths (list str)) (m (map str any)) (tally (list i64))) -> (list i64) !io
-  (if (null paths)
+;; Fold standalone IR-verify results into the tally in module-table order.
+(def- fold-irv ((mods (list str)) (m (map str any)) (tally (list i64))) -> (list i64) !io
+  (if (null mods)
     tally
-    (let ((r (result m (car paths))))
-      (fold-irv (cdr paths) m
-        (check tally (cat "m71 IR-verify --arch aarch64 " (car paths) " (" (str (at r 4)) " ms)")
-               (irv-ok-p (car paths) r) (detail r))))))
+    (let* ((p (car mods)) (r (result m p)))
+      (fold-irv (cdr mods) m
+        (check tally (cat "m71 IR-verify --arch aarch64 " p " (" (str (at r 4)) " ms)")
+               (irv-ok-p p r) (detail r))))))
+
+;; Verify lib/ml/autograd_index.aln via probe_autograd_index.aln: check that both post-RA AArch64 MIR
+;; dumps carry their expected optimization-level header ("a64" at -O1, "a64-o2" at -O2) and contain all
+;; 9 functions, and verify those exact dumps with alien-ir-verify.
+(def- check-agi-irv ((tmp str) (dm (map str any)) (vm (map str any)) (tally (list i64)))
+    -> (list i64) (!io !fs-ro)
+  (let* ((p1 (cat tmp "/agi_o1.a64dump")) (p2 (cat tmp "/agi_o2.a64dump"))
+         (d1 (result dm "agi|dump-o1")) (d2 (result dm "agi|dump-o2"))
+         (v1 (result vm "agi|verify-o1")) (v2 (result vm "agi|verify-o2"))
+         (raw1 (if (and (fx= (at d1 1) 0) (sh/file-p p1)) (read-file p1) ""))
+         (raw2 (if (and (fx= (at d2 1) 0) (sh/file-p p2)) (read-file p2) ""))
+         (h1 (agi-dump-mode-ok-p raw1 "a64"))
+         (h2 (agi-dump-mode-ok-p raw2 "a64-o2"))
+         (m1 (if (fx> (len raw1) 0) (agi-missing-mir raw1 (agi-mir-fns)) (agi-mir-fns)))
+         (m2 (if (fx> (len raw2) 0) (agi-missing-mir raw2 (agi-mir-fns)) (agi-mir-fns)))
+         (ok (and (fx= (at d1 1) 0) (fx= (at d2 1) 0) h1 h2 (null m1) (null m2)
+                  (irv-air-ok-p p1 v1) (irv-air-ok-p p2 v2)))
+         (ms (fx+ (fx+ (at d1 4) (at d2 4)) (fx+ (at v1 4) (at v2 4))))
+         (why (cond
+                ((not (fx= (at d1 1) 0)) (cat "dump -O1 failed: " (detail d1)))
+                ((not (fx= (at d2 1) 0)) (cat "dump -O2 failed: " (detail d2)))
+                ((not h1) "dump -O1 header missing mode \"a64\"")
+                ((not h2) "dump -O2 header missing mode \"a64-o2\"")
+                ((not (null m1)) (cat "missing MIR functions at -O1: " (string-join m1 ", ")))
+                ((not (null m2)) (cat "missing MIR functions at -O2: " (string-join m2 ", ")))
+                ((not (irv-air-ok-p p1 v1)) (cat "verify -O1 failed: " (detail v1)))
+                (t (cat "verify -O2 failed: " (detail v2))))))
+    (check tally
+           (cat "m71 IR-verify --arch aarch64 lib/ml/autograd_index.aln (probe driver, 9/9 MIR fns, "
+                (str ms) " ms)")
+           ok why)))
 
 ;; Part 1: verify the clean lib/ml subset for AArch64. This needs only the built tools, so it never skips.
+;; Flattening and dumping probe_autograd_index.aln first (~15 s in parallel) lets its -O1/-O2 --air-file
+;; verifications run inside the main parallel pool alongside the 26 standalone modules.
 (def- run-irv ((repo str) (tmp str) (width i64) (tally (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)
-  (let ((paths (irv-modules)))
-    (print (cat "=== m71 Part 1: alien-ir-verify --arch aarch64 over the verified clean lib/ml subset ("
-                (str (len paths)) " modules), " (str width) " at a time ==="))
-    (fold-irv paths (index-results (sh/run-parallel width (irv-jobs paths repo tmp nil)) (map)) tally)))
+  (let* ((mods (irv-modules))
+         (probe (cat tmp "/probe_autograd_index.aln"))
+         (flat (cat tmp "/probe_autograd_index.flat.aln"))
+         (p1 (cat tmp "/agi_o1.a64dump")) (p2 (cat tmp "/agi_o2.a64dump"))
+         (_h (print (cat "=== m71 Part 1: alien-ir-verify --arch aarch64 over the verified clean lib/ml subset ("
+                         (str (fx+ (len mods) 1)) " modules), " (str width) " at a time ===")))
+         (fl (sh/exec-cmd (list (cat repo "/build/alien") "--lib-dir" "lib" "--file" probe
+                                "--expand-macros" "--out" flat) ""))
+         (dm (if (fx= (at fl 0) 0)
+               (index-results
+                 (sh/run-parallel width
+                   (list (job "agi|dump-o1" (list (cat repo "/build/alien-compiler") "--call" "xa-dump-air-a64-mir-to"
+                                                  "--aln-file-arg" flat "--arg" p1) repo tmp 600)
+                         (job "agi|dump-o2" (list (cat repo "/build/alien-compiler") "--call" "xa-dump-air-a64-mir-o2-to"
+                                                  "--aln-file-arg" flat "--arg" p2) repo tmp 600)))
+                 (map))
+               (put (put (map) "agi|dump-o1" (vec "agi|dump-o1" (at fl 0) (at fl 1) (at fl 2) 0))
+                    "agi|dump-o2" (vec "agi|dump-o2" (at fl 0) (at fl 1) (at fl 2) 0))))
+         (agi-vjobs (if (and (fx= (at (result dm "agi|dump-o1") 1) 0) (fx= (at (result dm "agi|dump-o2") 1) 0))
+                      (list (job "agi|verify-o1" (list (cat repo "/build/alien-ir-verify") "--arch" "aarch64" "--air-file" p1)
+                                 repo tmp 600)
+                            (job "agi|verify-o2" (list (cat repo "/build/alien-ir-verify") "--arch" "aarch64" "--air-file" p2)
+                                 repo tmp 600))
+                      nil))
+         (rm (index-results (sh/run-parallel width (append agi-vjobs (irv-jobs mods repo tmp nil))) (map)))
+         (t1 (check-agi-irv tmp dm rm tally)))
+    (fold-irv mods rm t1)))
 
 ;; Print complete quoted forms as source, rather than hand-escaping a probe program into a string.
 (def- source ((forms (list any)) (acc (list str))) -> str
@@ -253,6 +372,37 @@
     (if (equal actual (row '(9007199254740992.0) ""))
       actual
       (error "autograd changed repeated-operand accumulation order"))))
+;; End-to-end ml.autograd VJP coverage over all six ml.autograd_index cotangent paths.
+(def- index-vjp-grad () -> str
+  (let* ((x (ten/tensor-from-f64-list '(3 2) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (gs (cdr (ag/value-and-vjp (lambda (p) (ten/t-slice p 0 1 2)) x
+                    (ten/tensor-from-f64-list '(1 2) '(0.5 -1.5)))))
+         (idx (ten/tensor-from-i64-list '(3) '(2 0 2)))
+         (gg (cdr (ag/value-and-vjp (lambda (p) (ops/t-embedding p idx)) x
+                    (ten/tensor-from-f64-list '(3 2) '(1.0 2.0 3.0 4.0 -2.0 5.0)))))
+         (src (ten/tensor-from-f64-list '(3 2) '(0.25 0.5 0.75 1.0 1.25 1.5)))
+         (gsa (cdr (ag/value-and-vjp (lambda (p) (ops/t-scatter-add 3 idx p)) src x)))
+         (jvals (ten/tensor-from-f64-list '(3 2) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (joffs (ten/tensor-from-i64-list '(3) '(0 1 3)))
+         (pseed (ten/tensor-from-f64-list '(2 2 2) '(0.5 -0.25 9.0 9.0 1.5 2.0 -1.0 3.0)))
+         (gj2p (cdr (ag/value-and-vjp (lambda (p) (ops/t-jagged-to-padded p joffs 2 0.0)) jvals pseed)))
+         (gp2j (cdr (ag/value-and-vjp (lambda (p) (ops/t-padded-to-jagged p joffs 3)) pseed jvals)))
+         (eb-t (ten/tensor-from-f64-list '(4 2) '(1.0 -0.5 0.25 2.0 -1.5 0.75 0.5 1.25)))
+         (eb-v (ten/tensor-from-i64-list '(4) '(3 1 0 2)))
+         (eb-o (ten/tensor-from-i64-list '(3) '(1 2 3)))
+         (eb-w (ten/tensor-from-f64-list '(4) '(2.0 3.0 4.0 5.0)))
+         (eb-s (ten/tensor-from-f64-list '(2 2) '(2.0 1.0 -0.5 3.0)))
+         (geb (cdr (ag/value-and-vjp (lambda (w) (ops/t-embedding-bag eb-t eb-v eb-o w 'sum)) eb-w eb-s)))
+         (out (cat (ev gs) (ev gg) (ev gsa) (ev gj2p) (ev gp2j) (ev geb)))
+         (want (row '(0.0 0.0 0.5 -1.5 0.0 0.0
+                      3.0 4.0 0.0 0.0 -1.0 7.0
+                      5.0 6.0 1.0 2.0 5.0 6.0
+                      0.5 -0.25 1.5 2.0 -1.0 3.0
+                      1.0 2.0 0.0 0.0 3.0 4.0 5.0 6.0
+                      0.0 2.5 -2.0 0.0) "")))
+    (if (equal out want)
+      out
+      (error "autograd index VJP gradient mismatch"))))
 (def main () -> i64 (!io !try)
   (let* ((a (ten/tensor-from-f32-list '(3 4) '(0.5 -1.25 2.0 0.125 1.5 0.25 -0.75 3.0 -2.0 1.0 0.0625 -0.5)))
          (b (ten/tensor-from-f32-list '(4 2) '(1.0 -0.5 0.25 2.0 -1.5 0.75 0.125 1.25)))
@@ -285,6 +435,7 @@
     (check-bad-permute '(0 1 2 3 4 5 6 7 9))
     (print (cat "autograd-tape" (tape-grad 256 64) (tape-grad 2048 256)))
     (print (cat "autograd-accum" (accum-grad)))
+    (print (cat "autograd-index-vjp" (index-vjp-grad)))
     (print (cat "f16" (ev (ops/t-cast (ops/t-cast sm 'f16) 'f32))))
     (print (cat "bf16" (ev (ops/t-cast (ops/t-cast sm 'bf16) 'f32))))
     (print (cat "f64mm" (ev (ops/t-matmul (ops/t-cast a 'f64) (ops/t-cast b 'f64)))))
@@ -298,6 +449,144 @@
     (print (cat "bigo600 " (str (psb/sparsebatchresult-fwd-batched r6)) " "
                 (str (length (psb/sparsebatchresult-lines r6))) " "
                 (str (psb/sparsebatchresult-out-regs r6))))
+    0))
+    ))
+
+;; Direct probe for lib/ml/autograd_index.aln so all nine functions (six exported def- cotangent builders
+;; and three private helpers) stay live in Part 1 AArch64 IR-verify and are bit-pinned in Part 2 parity.
+;; Keeps ml.autograd out of its imports so Part 1 IR-verify stays at ~42 s instead of pulling in the 97 s
+;; autograd closure.
+(def- probe-autograd-index-forms () -> (list any)
+  '(
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd_index :as agi)
+(def- bits ((x f64)) -> str (let ((b (bc/f64-to-bits x))) (cat (str (car b)) "." (str (cdr b)))))
+(def- row ((xs (list any)) (acc str)) -> str
+  (if (null xs) acc (row (cdr xs) (cat acc " " (bits (if (f64p (car xs)) (car xs) (f64 (car xs))))))))
+(def- chk ((label str) (want-dt sym) (t ten/Tensor) (want-sh (list i64)) (want (list f64))) -> str
+  (let* ((r (ops/ml-eval-pure t))
+         (actual (row (ops/tensor-to-list r) ""))
+         (exp (row want "")))
+    (if (and (eq (ten/tensor-dtype r) want-dt) (equal (ten/tensor-shape r) want-sh) (equal actual exp))
+      actual
+      (error (cat "autograd_index " label " mismatch: dtype=" (str (ten/tensor-dtype r))
+                  " shape=" (str (ten/tensor-shape r)) " bits=" actual)))))
+(def main () -> i64 !io
+  (let* ((x (ten/tensor-from-f64-list '(3 4) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0)))
+         ;; slice-cotangent: interior positive slice, negative axis/bounds, full-extent zero-concat path, a slice
+         ;; with one row before it and none after, and an empty slice of f32 values with exact dtype/shape/bits.
+         (s1 (chk "slice-mid" 'f64
+               (agi/slice-cotangent x '(0 1 2) 'f64 (ten/tensor-from-f64-list '(1 4) '(0.5 -1.5 2.25 -0.75)))
+               '(3 4) '(0.0 0.0 0.0 0.0 0.5 -1.5 2.25 -0.75 0.0 0.0 0.0 0.0)))
+         (s2 (chk "slice-neg" 'f64
+               (agi/slice-cotangent x '(-1 -3 -1) 'f64 (ten/tensor-from-f64-list '(3 2) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+               '(3 4) '(0.0 1.0 2.0 0.0 0.0 3.0 4.0 0.0 0.0 5.0 6.0 0.0)))
+         (s3 (chk "slice-full" 'f64
+               (agi/slice-cotangent x '(0 0 3) 'f64 x)
+               '(3 4) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0)))
+         (s4 (chk "slice-last" 'f64
+               (agi/slice-cotangent (ten/tensor-zeros '(3 2) 'f64) '(0 2 3) 'f64 (ten/tensor-from-f64-list '(1 2) '(7.0 8.0)))
+               '(3 2) '(0.0 0.0 0.0 0.0 7.0 8.0)))
+         (s5 (chk "slice-f32" 'f32
+               (agi/slice-cotangent (ten/tensor-zeros '(2 1) 'f32) '(0 1 1) 'f32 (ten/tensor-zeros '(0 1) 'f32))
+               '(2 1) '(0.0 0.0)))
+         ;; gather-cotangent: repeated indices on rank-2 table and rank-2 indices on rank-3 table.
+         (idx (ten/tensor-from-i64-list '(3) '(2 0 2)))
+         (gd (ten/tensor-from-f64-list '(3 4) '(1.0 0.0 -1.0 2.0 0.5 0.5 0.5 0.5 -2.0 3.0 4.0 -1.0)))
+         (g1 (chk "gather-dup" 'f64 (agi/gather-cotangent x idx gd) '(3 4)
+               '(0.5 0.5 0.5 0.5 0.0 0.0 0.0 0.0 -1.0 3.0 3.0 1.0)))
+         (t3 (ten/tensor-zeros '(2 2 3) 'f64))
+         (idx2 (ten/tensor-from-i64-list '(2 1) '(1 1)))
+         (gd3 (ten/tensor-from-f64-list '(2 1 2 3) '(1.0 2.0 3.0 4.0 5.0 6.0 0.5 0.25 -1.0 -2.0 10.0 20.0)))
+         (g2 (chk "gather-r3" 'f64 (agi/gather-cotangent t3 idx2 gd3) '(2 2 3)
+               '(0.0 0.0 0.0 0.0 0.0 0.0 1.5 2.25 2.0 2.0 15.0 26.0)))
+         ;; scatter-add-cotangent: repeated indices, then rank-2 indices with a rank-3 source.
+         (sa1 (chk "scatter-add" 'f64 (agi/scatter-add-cotangent gd idx x) '(3 4)
+                '(9.0 10.0 11.0 12.0 1.0 2.0 3.0 4.0 9.0 10.0 11.0 12.0)))
+         (sa2 (chk "scatter-add-r3" 'f64
+                (agi/scatter-add-cotangent (ten/tensor-zeros '(2 2 4) 'f64) (ten/tensor-from-i64-list '(2 2) '(2 0 1 2)) x) '(2 2 4)
+                '(9.0 10.0 11.0 12.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0)))
+         ;; jagged-to-padded-cotangent: non-empty variable lengths, empty f64 & f32, and zero-column input.
+         (jvals (ten/tensor-from-f64-list '(3 2) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (joffs (ten/tensor-from-i64-list '(3) '(0 1 3)))
+         (pbuf (ten/tensor-from-f64-list '(2 2 2) '(0.25 0.5 9.0 9.0 -0.5 1.5 -1.25 2.0)))
+         (j1 (chk "j2p" 'f64 (agi/jagged-to-padded-cotangent jvals joffs pbuf) '(3 2)
+               '(0.25 0.5 -0.5 1.5 -1.25 2.0)))
+         (j0 (chk "j2p-empty" 'f64
+               (agi/jagged-to-padded-cotangent (ten/tensor-zeros '(0 2) 'f64) (ten/tensor-from-i64-list '(2) '(0 0))
+                 (ten/tensor-zeros '(1 2 2) 'f64))
+               '(0 2) nil))
+         (j0f (chk "j2p-empty-f32" 'f32
+                (agi/jagged-to-padded-cotangent (ten/tensor-zeros '(0 2) 'f32) (ten/tensor-from-i64-list '(2) '(0 0))
+                  (ten/tensor-zeros '(1 2 2) 'f32))
+                '(0 2) nil))
+         (j00 (chk "j2p-no-columns" 'f64
+                (agi/jagged-to-padded-cotangent (ten/tensor-zeros '(3 0) 'f64) joffs (ten/tensor-zeros '(2 2 0) 'f64))
+                '(3 0) nil))
+         ;; padded-to-jagged-cotangent: non-empty, distinct extents (2 3 1), empty f64 & f32, and zero-column dense (2 2 0).
+         (p1 (chk "p2j" 'f64 (agi/padded-to-jagged-cotangent pbuf joffs jvals) '(2 2 2)
+               '(1.0 2.0 0.0 0.0 3.0 4.0 5.0 6.0)))
+         (p2 (chk "p2j-extents" 'f64
+               (agi/padded-to-jagged-cotangent (ten/tensor-zeros '(2 3 1) 'f64) joffs (ten/tensor-from-f64-list '(3 1) '(1.0 2.0 3.0)))
+               '(2 3 1) '(1.0 0.0 0.0 2.0 3.0 0.0)))
+         (p0 (chk "p2j-empty" 'f64
+               (agi/padded-to-jagged-cotangent (ten/tensor-zeros '(0 2 2) 'f64) (ten/tensor-from-i64-list '(1) '(0))
+                 (ten/tensor-zeros '(0 2) 'f64))
+               '(0 2 2) nil))
+         (p0f (chk "p2j-empty-f32" 'f32
+                (agi/padded-to-jagged-cotangent (ten/tensor-zeros '(0 2 2) 'f32) (ten/tensor-from-i64-list '(1) '(0))
+                  (ten/tensor-zeros '(0 2) 'f32))
+                '(0 2 2) nil))
+         (p00 (chk "p2j-no-columns" 'f64
+                (agi/padded-to-jagged-cotangent (ten/tensor-zeros '(2 2 0) 'f64) joffs (ten/tensor-zeros '(3 0) 'f64))
+                '(2 2 0) nil))
+         ;; embedding-bag-weight-cotangent: out-of-range CSR entries with non-finite fallback row, f32 exact
+         ;; shape/value, i32 offsets, and all four empty guards (l=0, b=0, d=0, rows=0) including f32.
+         (rv (ten/tensor-from-f64-list '(4 2) '(1.0 -0.5 0.25 2.0 -1.5 0.75 0.5 1.25)))
+         (rb (ten/tensor-from-f64-list '(2 2) '(2.0 1.0 -0.5 3.0)))
+         (ebv (ten/tensor-from-i64-list '(4) '(3 1 0 2)))
+         (ebo (ten/tensor-from-i64-list '(3) '(1 2 3)))
+         (eb1 (chk "eb-weight" 'f64 (agi/embedding-bag-weight-cotangent rv rb ebv ebo) '(4) '(0.0 2.5 -2.0 0.0)))
+         ;; Fallback row 0 holds (+inf, qNaN) so dropping the final CSR output mask turns unused entries into NaN.
+         (pos-inf (bc/bits-to-f64 (cons 0 2146435072)))
+         (qnan (bc/bits-to-f64 (cons 0 2146959360)))
+         (rv-nf (ten/tensor-from-f64-list '(4 2) (list pos-inf qnan 0.25 2.0 -1.5 0.75 0.5 1.25)))
+         (eb2 (chk "eb-unused-id-nonfinite" 'f64
+                (agi/embedding-bag-weight-cotangent rv-nf rb (ten/tensor-from-i64-list '(4) '(99 1 2 -7)) ebo)
+                '(4) '(0.0 2.5 3.0 0.0)))
+         (rv-f32 (ten/tensor-from-f32-list '(1 1) '(2.0)))
+         (rb-f32 (ten/tensor-from-f32-list '(1 1) '(3.0)))
+         (eb3 (chk "eb-f32" 'f32
+                (agi/embedding-bag-weight-cotangent rv-f32 rb-f32
+                  (ten/tensor-from-i64-list '(1) '(0)) (ten/tensor-from-i64-list '(2) '(0 1)))
+                '(1) '(6.0)))
+         (eb-i32 (chk "eb-i32-offs" 'f64
+                   (agi/embedding-bag-weight-cotangent rv rb
+                     (ten/tensor-from-i32-list '(4) '(3 1 0 2)) (ten/tensor-from-i32-list '(3) '(1 2 3)))
+                   '(4) '(0.0 2.5 -2.0 0.0)))
+         (eb0 (chk "eb-empty-l" 'f64
+                (agi/embedding-bag-weight-cotangent rv rb (ten/tensor-zeros '(0) 'i64) (ten/tensor-from-i64-list '(3) '(0 0 0)))
+                '(0) nil))
+         (eb0f (chk "eb-empty-l-f32" 'f32
+                 (agi/embedding-bag-weight-cotangent rv-f32 rb-f32 (ten/tensor-zeros '(0) 'i64) (ten/tensor-from-i64-list '(2) '(0 0)))
+                 '(0) nil))
+         (ebz (chk "eb-empty-b" 'f64
+                (agi/embedding-bag-weight-cotangent rv (ten/tensor-zeros '(0 2) 'f64) ebv (ten/tensor-from-i64-list '(1) '(0)))
+                '(4) '(0.0 0.0 0.0 0.0)))
+         (ebd0 (chk "eb-zero-d" 'f64
+                 (agi/embedding-bag-weight-cotangent (ten/tensor-zeros '(4 0) 'f64) (ten/tensor-zeros '(2 0) 'f64) ebv ebo)
+                 '(4) '(0.0 0.0 0.0 0.0)))
+         (ebr0 (chk "eb-zero-rows" 'f64
+                 (agi/embedding-bag-weight-cotangent (ten/tensor-zeros '(0 2) 'f64) rb ebv ebo)
+                 '(4) '(0.0 0.0 0.0 0.0))))
+    (print (cat "slice" s1 s2 s3 s4 s5))
+    (print (cat "gather" g1 g2))
+    (print (cat "scatter" sa1 sa2))
+    (print (cat "jagged" j1 j0 j0f j00 p1 p2 p0 p0f p00))
+    (print (cat "eb" eb1 eb2 eb3 eb-i32 eb0 eb0f ebz ebd0 ebr0))
+    (print "M71_AUTOGRAD_INDEX_OK")
     0))
     ))
 
@@ -348,6 +637,8 @@
         (list "m71_tensor_kernels" "tests/ml/cpu/m71_tensor_kernels_probe.aln" "" "io"
               "M71_TENSOR_KERNELS_OK")
         (list "m71_probe_core" (cat tmp "/probe_core.aln") "" "io,try" "bigo600 ")
+        (list "m71_probe_autograd_index" (cat tmp "/probe_autograd_index.aln") "" "io"
+              "M71_AUTOGRAD_INDEX_OK")
         (list "m14_recsys_layers" "tests/ml/recsys/m14_recsys_layers_test.aln" "" "none"
               "M14_RECSYS_LAYERS_OK")
         (list "m71_probe_structured" (cat tmp "/probe_sd.aln") "" "" "pack ")
@@ -509,6 +800,7 @@
 (def- run-all ((repo str) (base (? str)) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((w (width))
          (t0 (sys-time-ns))
+         (_a (write-file (cat tmp "/probe_autograd_index.aln") (source (probe-autograd-index-forms) nil)))
          (t1 (gate-self-checks (list 0 0 0)))
          (t2 (run-irv repo tmp w t1))
          (_p (print (cat "=== m71 Part 1 finished in " (str (fx/ (fx- (sys-time-ns) t0) 1000000)) " ms ===")))
@@ -532,8 +824,10 @@
     (cond
       ((null repo)
        (progn (print "[FAIL] m71: could not locate the repository root") 1))
-      ((not (and (sh/exec-p (cat repo "/build/alien")) (sh/exec-p (cat repo "/build/alien-ir-verify"))))
-       (progn (print "[FAIL] m71: build/alien or build/alien-ir-verify is missing, so IR-verify cannot run") 1))
+      ((not (and (sh/exec-p (cat repo "/build/alien"))
+                 (sh/exec-p (cat repo "/build/alien-compiler"))
+                 (sh/exec-p (cat repo "/build/alien-ir-verify"))))
+       (progn (print "[FAIL] m71: build/alien, build/alien-compiler, or build/alien-ir-verify is missing, so IR-verify cannot run") 1))
       (t
        (let* ((base (pick-base (base-candidates repo)))
               (tally (sh/with-temp-dir-in (if (null base) "/tmp" base) "m71_aarch64_ml_parity"
