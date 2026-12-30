@@ -912,6 +912,12 @@
           (f64-vec-set (f64-vec-set ws ir (f64- (f64* xr wr) (f64* xi wi))) ii (f64+ (f64* xr wi) (f64* xi wr)))
           ptwr ptwi b m pr (fx+ j 1) cnt))))
 
+  ;; Packed twiddle apply for the c0 = 0 tile with column 0 skipped: the row offset steps by one row width from w to end so column 0 stays untouched.
+  (def- col-cmul-skip0! ((ws !f64-vec) (ptwr &f64-vec) (ptwi &f64-vec) (imst i64) (w i64) (o i64) (end i64)) -> !f64-vec
+    (if (fx>= o end) ws
+      (col-cmul-skip0! (col-cmul! ws ptwr ptwi o (fx+ imst o) o 1 w)
+        ptwr ptwi imst w (fx+ o w) end)))
+
   ;; Builds pre-scaled bit-reversal row offsets brw[r] = br[r] * w (eliminates inner multiply in scatter/transpose!).
   (def- col-scale-br ((br &i64-vec) (out !i64-vec) (w i64) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n) out (col-scale-br br (i64-vec-set out i (fx* (i64-vec-ref br i) w)) w (fx+ i 1) n)))
@@ -1538,8 +1544,10 @@
                                    imst (col4ctx-wre ctx) (col4ctx-wim ctx) nr nc w1 (col4ctx-ev1 ctx))
                                  (col-dif-fused-cplx ws (col4ctx-ire ctx) (col4ctx-iim ctx) (col4ctx-wre ctx) (col4ctx-wim ctx)
                                    imst nr nc c0 w1 nc (col4ctx-ev1 ctx))))
-               ((w3b !f64-vec) (if (and (col4ctx-packed-p ctx) (fx> c0 0))
-                                 (col-cmul! w2b (col4ctx-pre ctx) (col4ctx-pim ctx) 0 imst (fx* c0 nr) w1 imst)
+               ((w3b !f64-vec) (if (col4ctx-packed-p ctx)
+                                 (if (fx= c0 0)
+                                   (col-cmul-skip0! w2b (col4ctx-pre ctx) (col4ctx-pim ctx) imst w1 w1 imst)
+                                   (col-cmul! w2b (col4ctx-pre ctx) (col4ctx-pim ctx) 0 imst (fx* c0 nr) w1 imst))
                                  (col-tw-strided-all w2b (col4ctx-wre ctx) (col4ctx-wim ctx) (col4ctx-br1 ctx) imst 1 nr c0 w1)))
                ((or1 !f64-vec) (col-tr-out-br-plane ore w3b (col4ctx-brw1 ctx) 0 nr w1 c0 nr 0))
                ((oi1 !f64-vec) (col-tr-out-br-plane oim w3b (col4ctx-brw1 ctx) imst nr w1 c0 nr 0)))
@@ -1725,15 +1733,24 @@
   ;; Plan Creation & Public Forward / Inverse Execution Entrypoints
   ;; ---------------------------------------------------------------------------
 
-  ;; Stores one lane (Re or Im) of W_n^(br[r]*(c0+j)) in tile-major bit-reversed order for contiguous ZMM col-cmul!.
-  (def- pack-fourstep-one ((w f64-vec) (br &i64-vec) (dst !f64-vec) (c0 i64) (r i64) (j i64)
-                           (nr i64) (nc i64) (tile i64) (dst-i i64)) -> f64-vec
-    (cond
-      ((fx>= c0 nc) dst)
-      ((fx>= r nr) (pack-fourstep-one w br dst (fx+ c0 tile) 0 0 nr nc tile dst-i))
-      ((fx>= j tile) (pack-fourstep-one w br dst c0 (fx+ r 1) 0 nr nc tile dst-i))
-      (t (pack-fourstep-one w br (f64-vec-set dst dst-i (f64-vec-ref w (fx* (i64-vec-ref br r) (fx+ c0 j))))
-           c0 r (fx+ j 1) nr nc tile (fx+ dst-i 1)))))
+  ;; Stores one row of W_n^(br[r]*(c0+j)) for j in [0, tile) at absolute dst[d..dend), advancing the source index by br[r] per lane.
+  (def- pack-fourstep-row ((w f64-vec) (dst !f64-vec) (d i64) (s i64) (k i64) (dend i64)) -> !f64-vec
+    (if (fx>= d dend)
+      dst
+      (pack-fourstep-row w (f64-vec-set dst d (f64-vec-ref w s)) (fx+ d 1) (fx+ s k) k dend)))
+
+  ;; Stores one lane (Re or Im) of W_n^(br[r]*(c0+j)) in tile-major bit-reversed order for contiguous ZMM col-cmul! (q is the tile quotient over nr rows; the row is what stays below one row block).
+  (def- pack-fourstep-one ((w f64-vec) (br &i64-vec) (dst !f64-vec) (d i64)
+                           (pr i64) (lt i64) (n i64)) -> f64-vec
+    (if (fx>= d n)
+      dst
+      (let* ((t (fxshr d lt))
+             (q (fxshr t pr))
+             (r (fx- t (fxshl q pr)))
+             (k (i64-vec-ref br r))
+             (c0 (fxshl q lt))
+             (d1 (fx+ d (fxshl 1 lt))))
+        (pack-fourstep-one w br (pack-fourstep-row w dst d (fx* k c0) k d1) d1 pr lt n))))
 
   ;; Caps the additional plan storage at 16 MiB; fills pre completely before allocating pim so neither promotes under GC64K.
   (def- pack-fourstep ((tw (pair f64-vec f64-vec)) (n i64) (empty f64-vec)) -> (pair f64-vec f64-vec)
@@ -1742,9 +1759,10 @@
              (nr (fxshl 1 pr))
              (nc (fxshr n pr))
              (tile (col-tile-w nr nc))
+             (lt (fp/log2-exact tile))
              (br (fp/make-bitrev-table nr))
-             (pre (pack-fourstep-one (car tw) br (f64-vec-make n 0.0) 0 0 0 nr nc tile 0))
-             (pim (pack-fourstep-one (cdr tw) br (f64-vec-make n 0.0) 0 0 0 nr nc tile 0)))
+             (pre (pack-fourstep-one (car tw) br (f64-vec-make n 0.0) 0 pr lt n))
+             (pim (pack-fourstep-one (cdr tw) br (f64-vec-make n 0.0) 0 pr lt n)))
         (cons pre pim))
       (cons empty empty)))
 
