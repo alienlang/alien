@@ -809,6 +809,104 @@
           (th/ck "one-pass walk through known states accepts with its captures" "(1 1 12 9 10)"
               (str (list (at mem 2) (at mem 4) (at mem 5) (at mem 6) (at mem 7)))))))))
 
+;; True when state row itself performs a dynamic save: an edge from column c on carries a save mask (mask bits
+;; above the captures-done bit), or the accept column does.
+(def- op-oracle-save? ((tab i32-vec) (row i64) (c i64) (nbc i64)) -> bool
+  (if (fx>= c nbc) (fx> (at tab (fx+ row nbc)) 0)
+    (let ((e (at tab (fx+ row c))))
+      (or (and (fx>= e 0) (fx> (fxand (fxshr e 13) -2) 0)) (op-oracle-save? tab row (fx+ c 1) nbc)))))
+
+;; Targets of the edges of row from column c on, pushed onto stk.
+(def- op-oracle-targets ((tab i32-vec) (row i64) (c i64) (nbc i64) (stride i64) (stk (list i64))) -> (list i64)
+  (if (fx>= c nbc) stk
+    (let ((e (at tab (fx+ row c))))
+      (op-oracle-targets tab row (fx+ c 1) nbc stride
+        (if (fx>= e 0) (cons (fx/ (fxand e 8191) stride) stk) stk)))))
+
+;; True when q is in xs.
+(def- op-oracle-seen? ((q i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= q (car xs)) t) (t (op-oracle-seen? q (cdr xs)))))
+
+;; Independent oracle for the captures-done flags: a plain depth-first search from the states on stk, which
+;; reports whether any state it can reach performs a dynamic save. It shares no code or ordering assumption
+;; with the numbering-dependent sweeps that set the flags, so back edges and cycles need no special case here.
+(def- op-oracle-dfs ((tab i32-vec) (stride i64) (nbc i64) (stk (list i64)) (seen (list i64))) -> bool
+  (if (null stk) nil
+    (let ((q (car stk)))
+      (cond ((op-oracle-seen? q seen) (op-oracle-dfs tab stride nbc (cdr stk) seen))
+            ((op-oracle-save? tab (fx* q stride) 0 nbc) t)
+            (t (op-oracle-dfs tab stride nbc
+                 (op-oracle-targets tab (fx* q stride) 0 nbc stride (cdr stk)) (cons q seen)))))))
+
+;; True when every captures-done flag at or after entry i of tab agrees with the oracle search from its target.
+;; Entry i is a transition unless it sits in the accept column, which holds a bare save mask instead.
+(def- op-oracle-flags? ((tab i32-vec) (stride i64) (nbc i64) (i i64)) -> bool
+  (cond ((fx>= i (len tab)) t)
+        ((fx= (fxmod i stride) nbc) (op-oracle-flags? tab stride nbc (fx+ i 1)))
+        (t (let ((e (at tab i)))
+             (and (or (fx< e 0)
+                      (eq (fx= (fxand (fxshr e 13) 1) 1)
+                          (not (op-oracle-dfs tab stride nbc (list (fx/ (fxand e 8191) stride)) nil))))
+                  (op-oracle-flags? tab stride nbc (fx+ i 1)))))))
+
+;; True when pattern p compiles to a one-pass automaton whose flags and initial state both match the oracle.
+(def- op-oracle-ok? ((p str)) -> bool
+  (let* ((c (syn p)) (op (dfa/onepass-compile (dfa/dfa-of c) (sx/prog-m (sx/compiled-fwd c)) (sx/compiled-ngroups c))))
+    (if (null op) nil
+      (match op
+        ((dfa/OnePass tab _bcls stride nbc _fcaps done)
+         (and (op-oracle-flags? tab stride nbc 0)
+              (eq done (not (op-oracle-dfs tab stride nbc (list 0) nil)))))))))
+
+;; One oracle check per pattern in ps.
+(def- op-oracle-all ((ps (list str)) (tl th/Tally)) -> th/Tally
+  (if (null ps) tl
+    (op-oracle-all (cdr ps) (th/ckb (cat "one-pass captures-done oracle " (car ps)) (op-oracle-ok? (car ps)) tl))))
+
+;; Checks the captures-done flags against the graph-search oracle, and the captures a long subject produces.
+;; The patterns cover a dynamic capture at the end of a long mandatory prefix, one at the very start with a
+;; long dead tail, all-fixed captures, optional prefixes, and loops whose marks must travel through back
+;; edges against the state numbering, where a single in-place sweep would leave states unmarked. The last few save only in the accept column.
+(def- t-one-pass-oracle ((tl th/Tally)) -> th/Tally
+  (let ((pad (th/rep "-" 300)))
+    (->> (op-oracle-all
+           (list "GET /api/v2/items/profile/settings/([0-9]+)/[a-z]+"
+                 "service=dispatch region=west worker=17 route=/v1/([a-z]+)/[0-9]+"
+                 "a{54}([0-9]+)[x-z]+" "x{30}(?:([0-9]+)-+)+!+"
+                 "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz([0-9]+)!+"
+                 "([0-9]+)abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ!+"
+                 "abcdefghijklmnopqrstuvwxyz([0-9]+)abcdefghijklmnopqrstuvwxyz!+"
+                 "([0-9])abc" "([0-9]+?)-+" "(([0-9]+)-([0-9]+))!+"
+                 "a?b?c?d?e?f?g?h?i?j?k?l?m?n?o?p?q?r?s?t?u?v?w?x?y?z?([0-9]+)!+"
+                 "(?:([0-9]+)-+)+!" "(?:x([0-9]+)-|y+)+z+" "(?:y+|x([0-9]+)-)+z+"
+                 "(?:ab|a([0-9]+)c)+d+" "(?:a+([0-9]+)b+)+c+" "(?:a|b([0-9]+)c|d+)+e+"
+                 "(?:ab+|cd([0-9]+)e)+f+" "(?:x+y+|z([0-9]+))+w+" "(?:a+b+|c+([0-9]+))+d+"
+                 "(?:foo+|bar([0-9]+))+z+" "(?:a+|b+|c([0-9]+)d)+e+" "(?:ab|cd|ef([0-9]+)g)+h+"
+                 "(?:x{2,5}y|z([0-9]+))+w+" "(?:p+q+r+|s([0-9]+)t+)+u+"
+                 "(?:abcd([0-9]+)|xy([a-z]+))!+" "([a-z]+)@([a-z]+)\\.com!+"
+                 "([0-9]+)|x" "x|([0-9]+)" "a*([0-9]*)" "a+([0-9]*)|b" "(?:ab([0-9]*)|c+)")
+           tl)
+      (th/ck "late capture after a long prefix" "300,344 335,339"
+          (fg "GET /api/v2/items/profile/settings/([0-9]+)/[a-z]+"
+              (cat pad "GET /api/v2/items/profile/settings/4242/edit")))
+      (th/ck "capture before a long dead tail" "300,349 300,303"
+          (fg "([0-9]+)abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ!+"
+              (cat pad "123abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ!!!")))
+      (th/ck "capture between two long runs" "300,357 326,329"
+          (fg "abcdefghijklmnopqrstuvwxyz([0-9]+)abcdefghijklmnopqrstuvwxyz!+"
+              (cat pad "abcdefghijklmnopqrstuvwxyz999abcdefghijklmnopqrstuvwxyz!!")))
+      (th/ck "back-edge loop capture, counted repeat" "305,315 306,308"
+          (fg "(?:x{2,5}y|z([0-9]+))+w+" (cat pad "xxxyzz42xxxywww")))
+      (th/ck "back-edge loop capture, literal branches" "300,316 308,310"
+          (fg "(?:foo+|bar([0-9]+))+z+" (cat pad "foooobar77foozzz")))
+      (th/ck "back-edge loop capture, three branches" "300,316 308,311"
+          (fg "(?:ab|cd|ef([0-9]+)g)+h+" (cat pad "abcdabef123gcdhh")))
+      (th/ck "repeated capture keeps the last iteration" "300,312 308,309"
+          (fg "(?:a+([0-9]+)b+)+c+" (cat pad "aa12bbba3bcc")))
+      (th/ck "all-fixed capture" "300,304 300,301" (fg "([0-9])abc" (cat pad "7abc")))
+      (th/ck "late capture no match" "-" (fg "GET /api/v2/items/profile/settings/([0-9]+)/[a-z]+"
+                                              (cat pad "GET /api/v2/items/profile/settings//edit"))))))
+
 ;; Compiles, searches and replaces next to the application's own get-or.
 (def- t-app-get-or ((tl th/Tally)) -> th/Tally
   (let* ((conf (put (map) "app.group" 2)) (x (re "([a-f]+)=([0-9]+)[a-f]")) (s "--abc=42f") (m (rx/regex-find x s)))
@@ -1271,6 +1369,7 @@
               (t-wasm-stack)
               (t-speed-regress)
               (t-one-pass-rows)
+              (t-one-pass-oracle)
               (t-app-get-or)
               (t-review-fallbacks)
               (t-wide-scans)

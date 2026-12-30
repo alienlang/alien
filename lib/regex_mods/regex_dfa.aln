@@ -1454,51 +1454,51 @@
   (def- op-key-stk ((ks str) (i i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx>= i n) acc (op-key-stk ks (fx+ i 1) n (cons (byte ks i) (cons 0 acc)))))
 
-  ;; @opt-hot Marks hs[q] = 1 when state q has a nonzero accept save mask or any outgoing edge with a save mask or target in hs.
-  (def- op-scan-row ((tab i32-vec) (hs i32-vec) (row i64) (c i64) (nbc i64) (stride i64)) -> bool
+  ;; @opt-hot True when any edge of row from column c on carries a save mask or reaches a marked row in hs.
+  (def- op-scan-row ((tab i32-vec) (hs &i32-vec) (row i64) (c i64) (nbc i64)) -> bool
     (if (fx>= c nbc) nil
       (let ((ent (at tab (fx+ row c))))
         (if (and (fx>= ent 0)
                  (or (fx> (fxshr ent 13) 0)
-                     (fx= (at hs (fx/ (fxand ent 8191) stride)) 1)))
+                     (fx= (at hs (fxand ent 8191)) 1)))
           t
-          (op-scan-row tab hs row (fx+ c 1) nbc stride)))))
+          (op-scan-row tab hs row (fx+ c 1) nbc)))))
 
-  ;; @opt-hot One backward-reachability sweep over states 0..nst-1 from read-only prev into fresh dst; dst[nst] = 1 iff changed.
-  (def- op-reach-pass ((tab i32-vec) (prev i32-vec) (dst !i32-vec) (q i64) (nst i64) (nbc i64) (stride i64)
-                       (chg bool)) -> !i32-vec
-    (cond
-      ((fx>= q nst) (put dst nst (if chg 1 0)))
-      ((fx= (at prev q) 1)
-       (op-reach-pass tab prev (put dst q 1) (fx+ q 1) nst nbc stride chg))
-      (t
-       (let* ((row (fx* q stride))
-              (finm (at tab (fx+ row nbc)))
-              (need (or (fx> finm 0) (op-scan-row tab prev row 0 nbc stride))))
-         (op-reach-pass tab prev (put dst q (if need 1 0)) (fx+ q 1) nst nbc stride (or chg need))))))
+  ;; @opt-hot One in-place backward-reachability sweep over states q down to 0, with marks held at row offsets
+  ;; (the word at nst * stride says whether a state changed), so an edge needs no division to name its target.
+  ;; Descending order matters because the BFS numbers a state after the states that first reach it, so a mark
+  ;; found at a high state already counts for its lower-numbered predecessors later in the same sweep.
+  (def- op-reach-pass ((tab i32-vec) (hs !i32-vec) (q i64) (nst i64) (nbc i64) (stride i64)) -> !i32-vec
+    (if (fx< q 0) hs
+      (let ((row (fx* q stride)))
+        (if (fx= (at hs row) 1) (op-reach-pass tab hs (fx- q 1) nst nbc stride)
+          (let ((need (or (fx> (at tab (fx+ row nbc)) 0) (op-scan-row tab hs row 0 nbc))))
+            (op-reach-pass tab (if need (put (put hs row 1) (fx* nst stride) 1) hs) (fx- q 1) nst nbc stride))))))
 
-  ;; Iterates backward reachability over <= 64 states to find every state with any reachable dynamic SAVE.
-  (def- op-reach-fix ((tab i32-vec) (prev i32-vec) (nst i64) (nbc i64) (stride i64) (iters i64)) -> i32-vec
-    (if (fx<= iters 0) prev
-      (let ((h1 (op-reach-pass tab prev (i32-vec-make (fx+ nst 1) 0) 0 nst nbc stride nil)))
-        (if (fx= (at h1 nst) 0) h1
-          (op-reach-fix tab h1 nst nbc stride (fx- iters 1))))))
+  ;; Marks every state (at most 64) that can reach a dynamic SAVE, by sweeping hs in place until it settles.
+  ;; A graph whose marks travel against the numbering, through back edges, just takes extra sweeps. Each sweep
+  ;; that changes anything marks at least one more state, so nst + 1 sweeps always suffice.
+  (def- op-reach-fix ((tab i32-vec) (hs !i32-vec) (nst i64) (nbc i64) (stride i64) (iters i64)) -> i32-vec
+    (let (((h1 !i32-vec) (op-reach-pass tab (put hs (fx* nst stride) 0) (fx- nst 1) nst nbc stride)))
+      (if (or (fx<= iters 1) (fx= (at h1 (fx* nst stride)) 0))
+        (let ((done h1)) done)
+        (op-reach-fix tab h1 nst nbc stride (fx- iters 1)))))
 
-  ;; @opt-hot Sets bit 13 (done flag) on every transition in tab[0..nst*stride) whose target state has hs[target] == 0.
+  ;; @opt-hot Sets bit 13 (done flag) on every transition in tab[0..nst*stride) whose target row is unmarked in hs.
   (def- op-patch-done ((tab !i32-vec) (hs i32-vec) (q i64) (c i64) (nst i64) (nbc i64) (stride i64)) -> i32-vec
     (cond
       ((fx>= q nst) (let ((done tab)) done))
       ((fx>= c nbc) (op-patch-done tab hs (fx+ q 1) 0 nst nbc stride))
       (t (let* ((ti (fx+ (fx* q stride) c))
                 (ent (at tab ti)))
-           (if (and (fx>= ent 0) (fx= (at hs (fx/ (fxand ent 8191) stride)) 0))
+           (if (and (fx>= ent 0) (fx= (at hs (fxand ent 8191)) 0))
              (op-patch-done (put tab ti (fxor ent 8192)) hs q (fx+ c 1) nst nbc stride)
              (op-patch-done tab hs q (fx+ c 1) nst nbc stride))))))
 
   ;; Finalizes OnePass: computes captures-done states, patches bit 13 on transitions, and returns OnePass.
   (def- op-finalize ((d Dfa) (tab !i32-vec) (nst i64) (nbc i64) (stride i64)) -> OnePass
     (let* ((t-ro tab)
-           (hs (op-reach-fix t-ro (i32-vec-make (fx+ nst 1) 0) nst nbc stride (fx+ nst 1)))
+           (hs (op-reach-fix t-ro (i32-vec-make (fx+ (fx* nst stride) 1) 0) nst nbc stride (fx+ nst 1)))
            (words (fx* nst stride))
            (t-final (op-patch-done (dfa-copy-from t-ro (i32-vec-make words 0) 0 0 words)
                                    hs 0 0 nst nbc stride)))
