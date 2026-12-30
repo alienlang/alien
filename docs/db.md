@@ -302,6 +302,9 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
   - **Writer Lock**: `<dir>/LOCK` (`LOCK_EX | LOCK_NB`).
   - **Recovery**: crash & power-loss durable.
 
+**Whoever can write the directory of a store is trusted.** AlienDB doesn't defend against a program that removes, replaces
+or renames files there: it can destroy the data in any case. Protect the directory (`chmod 700`).
+
 ### Opening, Transacting, Group Commit & Fencing
 
 ```lisp
