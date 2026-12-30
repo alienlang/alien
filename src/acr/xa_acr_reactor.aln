@@ -300,8 +300,7 @@ data \"acr_d_tcp_peer_mapped\" \"raw\" \"::ffff:\") (data \"acr_d_msg_reactor_in
 \"ALIEN_ACR_REACTORS=\") (data \"acr_d_env_rspin\" \"raw\" \"ALIEN_ACR_REACTOR_SPIN=\") (data
 \"acr_d_env_uring\" \"raw\" \"ALIEN_ACR_IO_URING=\") (data \"acr_d_env_uring_defer\" \"raw\"
 \"ALIEN_ACR_IO_URING_DEFER=\") (data \"acr_d_env_uring_test_gen\" \"raw\" \"ALIEN_ACR_TEST_URING_GEN=\") (
-data \"acr_d_env_uring_test_fail\" \"raw\" \"ALIEN_ACR_TEST_URING_FAIL_AFTER=\") (data
-\"acr_d_r_env_workers\" \"raw\" \"ALIEN_ACR_WORKERS=\")"))
+data \"acr_d_env_uring_test_fail\" \"raw\" \"ALIEN_ACR_TEST_URING_FAIL_AFTER=\")"))
 
 ;;; 7b. Apple kqueue Reactor Shims (Darwin, iOS, iOS Simulator; zero svc)
 ;;; On Apple targets the manifest carries no raw Linux syscall stubs. These routines take the stub names

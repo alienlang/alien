@@ -118,6 +118,7 @@
           "t_pmap_adopted_capture"
           "t16_acr_http"
           "t17_acr_net_udp_dns_v6"
+          "t116_acr_socket_first_wait"
           "t18_acr_proc_readline"
           "t51_acr_churn_fastpath"
           "t52_acr_timers_mbox_scale"

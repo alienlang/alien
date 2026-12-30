@@ -873,6 +873,42 @@
   (xa-std-parse-lisp
 "(routine\"rt_acr_probe_fsgsbase\"()i64($x12(arch-id)(ret 0))($x9(afd(sys openat -100(val->i64(data \"acr_d_auxv_path\"))524288 0))($x14(< afd 0)0)(let((abuf ptr(alloca 1024))($x2 rem 0 use_fsgs 0 done_aux 0))(while(== done_aux 0)($x9(nr(sys read afd(+(ptr->i64 abuf)rem)(- 1024 rem)))(if(== nr -4)(continue))(if(<= nr 0)(break))($x9(tot(+ rem nr)off 0)(while(<=(+ off 16)tot)($x9(at(load i64 abuf off)av(load i64 abuf(+ off 8)))($x11(== at 0)(set! done_aux 1)(break))($x11(and(== at 26)(!=(and av 2)0))($x10 use_fsgs 1 done_aux 1)(break)))($x23 off 16))($x13 done_aux($x9(new_rem(- tot off))(if(> off 0)(let((j i64 0))(while(< j new_rem)(store i8 abuf j(load i8 abuf(+ off j)))($x23 j 1))))(set! rem new_rem))))))(sys-void close afd)(ret use_fsgs))))(routine\"rt_acr_probe_pagesz\"()i64(impl(apple(ret 16384))(android(tailcall \"rt_acr_auxv_pagesz\"))(portable($x14(==(arch-id)0)4096)(tailcall\"rt_acr_auxv_pagesz\"))))(routine \"rt_acr_auxv_pagesz\"()i64(impl(apple(ret 0))(portable($x9(afd(sys openat -100(val->i64(data \"acr_d_auxv_path\"))524288 0))($x14(< afd 0)65536)(let((ent ptr(alloca 16))($x2 got 0 pg 65536))(while(< got 16)($x9(nr(sys read afd(+(ptr->i64 ent)got)(- 16 got)))(if(== nr -4)(continue))(if(<= nr 0)(break))($x23 got nr)(if(== got 16)($x9(at(load i64 ent 0))($x15(== at 6)pg(load i64 ent 8))($x15(and(!= at 0)(!= at 6))got 0)))))(sys-void close afd)($x14(or(== pg 4096)(== pg 16384)(== pg 65536))pg)(ret 0))))))"))
 
+;; Emit the once-latched worker count that the reactor and the scheduler share. The caller holds
+;; acr_sched_lock and no workers are published yet (the reactor returns acr_nworkers first, with no
+;; lock or probe, and the scheduler is the init that publishes them), so one caller probes the CPUs
+;; the process may use (allowed capped by online, published as acr_allowed_cpus), applies
+;; ALIEN_ACR_WORKERS over the default of at most 4, and latches the result before anyone else looks.
+;; Latching the result, not just the code, means an affinity change between the two inits can't
+;; split them, so round-robin worker shards never exceed the workers that will run them. Nothing
+;; under acr_sched_lock takes the reactor init lock, so that order can't deadlock; library reset
+;; clears the latch. Apple has no worker-integrated shards, so the reactor never calls this there
+;; and the scheduler is its only caller, under acr_inited. Apple therefore skips the latch load
+;; and store and just probes, so the latch costs Apple no emitted code.
+(def- xa-acr-rt-sched-default-workers ()
+  `(
+    (routine "rt_acr_latched_nworkers" () -> (i64)
+      (attrs noguard)
+      (let ((v i64 0))
+        (impl (apple (progn)) (portable (set! v (@gla "acr_nw_latched"))))
+        (if (== v 0)
+          (let ((ncpu i64 0) (ncpu_al i64 0))
+            (impl
+              (apple
+                (let ((np i64 (call "rt_pal_online_cpus")))
+                  (set! ncpu (if (> np 0) np 4))
+                  (set! ncpu_al np)))
+              (portable
+                (set! ncpu (call "rt_w2p_count_online_cpus"))
+                (set! ncpu_al (call "rt_w2p_count_allowed_cpus"))))
+            ;; The online probe always returns a positive count (4 when it can't tell), so only the
+            ;; allowed count can be unknown (0), and then acr_allowed_cpus stays 0 as before.
+            (if (and (> ncpu_al 0) (< ncpu_al ncpu)) (set! ncpu ncpu_al))
+            (@gsr "acr_allowed_cpus" (if (<= ncpu_al 0) 0 ncpu))
+            (set! v (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18
+                      (if (> ncpu 4) 4 ncpu) 1 256))
+            (impl (apple (progn)) (portable (@gsr "acr_nw_latched" v)))))
+        (ret v)))))
+
 ;; Build allocation and platform-specific worker launch, including lib teardown tracking.
 (def- xa-acr-rt-sched-startup-workers ()
   '(let* ((wbytes i64 (and (+ (shl nw 8) 4095) -4096)) (warr i64 (sys mmap 0 wbytes 3 34 -1 0)))
@@ -981,22 +1017,11 @@
         ;; Pre-expand the kernel fd table once while single-threaded so live multi-worker TCP/HTTP traffic
         ;; never hits ~250ms kernel expand_fdtable stalls at 64/128/256 fds. Best-effort (no-op if RLIMIT_NOFILE < 513).
         (let ((tfd i64 (sys fcntl 0 1030 512))) (if (>= tfd 0) (sys-void close tfd)))
-        (let ((ncpu i64 0) (ncpu_al i64 0))
-          (impl
-            (apple
-              (let ((np i64 (call "rt_pal_online_cpus")))
-                (set! ncpu (if (> np 0) np 4))
-                (set! ncpu_al np)))
-            (portable
-              (set! ncpu (call "rt_w2p_count_online_cpus"))
-              (set! ncpu_al (call "rt_w2p_count_allowed_cpus"))))
-          (let* (;; Leave ncpu_eff = 0 (unknown) when the OS CPU probe fails (Apple sysconf <= 0 or unavailable
-                 ;; /proc/thread-self/status on Linux); otherwise min(allowed, online).
-                 (ncpu_eff i64 (if (<= ncpu_al 0) 0 (if (and (> ncpu 0) (< ncpu ncpu_al)) ncpu ncpu_al)))
-               (def_w i64 (if (> ncpu_eff 0) (if (> ncpu_eff 4) 4 ncpu_eff) (if (<= ncpu 0) 1 (if (> ncpu 4) 4 ncpu))))
+        (let* (;; The latched count is the reactor's too when it ran first; it also published
+               ;; acr_allowed_cpus, so the scheduler probes nothing here.
+               (nw_lat i64 (call "rt_acr_latched_nworkers"))
                (sim_seed i64 (call "rt_acr_parse_sim_seed"))
-               (nw_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 256))
-               (nw i64 (if (!= sim_seed 0) 1 nw_env))
+               (nw i64 (if (!= sim_seed 0) 1 nw_lat))
                ;; Budget of GC-grown nurseries under the automatic policy (rt_acr_nursery_auto): 4 MiB per worker,
                ;; at least 32 MiB (up to 1 GiB at the 256-worker maximum).
                (nur_budget i64 (if (< nw 8) 33554432 (* nw 4194304)))
@@ -1068,7 +1093,6 @@
           (@gsr "acr_pool_cap" pool_cap)
           (@gsr "acr_steal_enabled" steal_en)
           (@gsr "acr_nworkers" nw)
-          (@gsr "acr_allowed_cpus" ncpu_eff)
           (@gsr "acr_w_asleep" 0)
           (@gsr "acr_main_spin_ns" 0)
           (@gsr "acr_main_spin_streak" 0) (@gsr "acr_mlane_bmap" 0) (@gsr "acr_main_sleep" 0) (@gs "acr_mlane_bulk" 0) (@gs "acr_mlane_single" 0) (@gs "acr_mlane_rr" 0)
@@ -1078,7 +1102,7 @@
           (@gsr "acr_guard_bytes" guard_bytes)
           (@gsr "acr_max_live" max_live)
           (call "rt_acr_ensure_max_mbox")
-          ,(xa-acr-rt-sched-startup-workers)))))))
+          ,(xa-acr-rt-sched-startup-workers))))))
 
 ;; Emit heap reclamation and actor exception handling.
 (def- xa-acr-rt-sched-actor-catch ()
@@ -1263,6 +1287,7 @@
         ,@(xa-acr-rt-sched-platform-probes)
         ,@(xa-acr-rt-sched-vdso-elf)
         ,@(xa-acr-rt-sched-vdso-clock)
+        ,@(xa-acr-rt-sched-default-workers)
         ,@(xa-acr-rt-sched-startup)
         ,@(xa-acr-rt-sched-actor-catch)
         ,@(xa-acr-rt-sched-actor-start)

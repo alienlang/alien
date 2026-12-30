@@ -11,7 +11,7 @@
 (import acr_fixture_registry :as reg)
 (import acr_runner_helpers :only (mk-tally record-pass record-fail record-skip record-subskip record-subskips
                                   parse-shard-spec shard-filter resolve-tool short-diag timed-exec script-args
-                                  hook-negative-cases hook-negative-one fixture-lib-dirs add-counts))
+                                  hook-negative-cases hook-negative-one fixture-lib-dirs add-counts restricted-one-cpu restricted-env))
 (import acr_unit_pool :as up)
 
 (type StrList (list str))
@@ -162,6 +162,19 @@
     (if (and (fx= (at res 0) 0) (s/contains (at res 1) (cat "PASS t49_acr_reactor_inline_timers: " mode " timeout")))
       (record-pass tly tag)
       (record-fail tly tag (short-diag (at res 1) (at res 2))))))
+
+;; Run t116 once with ALIEN_ACR_WORKERS unset on one allowed CPU. Pinning a worker count would hide
+;; the reactor counting online CPUs while the scheduler counts allowed ones, and so would a host where
+;; taskset doesn't take, so that case skips rather than passing.
+(def- run-t116-restricted ((tly Tally) (bin str) (tier str)) -> Tally (!io !fs-ro !exec)
+  (let ((tag (cat "t116_acr_socket_first_wait [" tier " ALIEN_ACR_WORKERS unset, one allowed CPU]"))
+        (pre (restricted-one-cpu)))
+    (if (null pre)
+      (record-subskip tly (cat tag ": taskset unavailable or ineffective, or fewer than 2 online CPUs"))
+      (let ((res (timed-exec 20 (restricted-env) (append pre (list bin)))))
+        (if (and (fx= (at res 0) 0) (s/contains (at res 1) "PASS t116_acr_socket_first_wait"))
+          (record-pass tly (cat tag " (" (str (at res 3)) " ms)"))
+          (record-fail tly tag (cat "rc=" (str (at res 0)) " " (short-diag (at res 1) (at res 2)))))))))
 
 ;; Isolate Wave 11C capability switches so inherited environment cannot change a matrix cell.
 (def- w11c-env ((tier str)) -> (list any)
@@ -379,6 +392,10 @@
                 (passed (record-subskips (record-pass tly (cat tag (if fallback-p " [fallback]" "") " (" (str ms) " ms)"))
                                          tag (tk/skip-scan out) 3)))
            (cons (cond
+                   ;; One restricted, unset-workers run of the O2 binary is enough; the pinned cells
+                   ;; around it cover the other tiers and widths.
+                   ((and (equal name "t116_acr_socket_first_wait") (equal tier "O2") (fx= workers 1))
+                    (run-t116-restricted passed bin tier))
                    ((not (equal name "t49_acr_reactor_inline_timers")) passed)
                    ((fx= workers 1) (run-t49-home-case passed bin tier "1" "busy-home"))
                    (t (run-t49-home-case (run-t49-home-case passed bin tier "2" "busy-home")

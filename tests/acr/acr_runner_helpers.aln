@@ -8,7 +8,7 @@
   (import sh :as sh)
   (export mk-tally record-pass record-fail record-skip record-subskip record-subskips shard-own-p shard-next
           parse-shard-spec shard-filter resolve-tool short-diag timed-exec script-args hook-negative-cases
-          hook-negative-one fixture-lib-dirs add-counts Tally)
+          hook-negative-one fixture-lib-dirs add-counts restricted-one-cpu restricted-env Tally)
 
   ;; #(pass fail skip sub-skip seq shard-i shard-n index); index is the (map str bool) reg/preflight returns.
   (type Tally (tuple i64 i64 i64 i64 i64 i64 i64 (map str bool)))
@@ -205,6 +205,48 @@
         ""
         (cat tier ": rc=" (str rc) " elf_exists=" (if elf-exists "true" "false") " expected \"" needle "\" "
              (short-diag (at res 1) (at res 2))))))
+
+  ;; The Cpus_allowed_list value of a /proc/self/status text, or nil when it has none.
+  (def- allowed-list ((txt str)) -> (? str)
+    (let* ((key "Cpus_allowed_list:")
+           (p (string-find txt key 0)))
+      (if (fx< p 0)
+        nil
+        (let* ((lo (fx+ p (len key)))
+               (hi (string-find txt "\n" lo))
+               (v (trim (sub txt lo (if (fx< hi 0) (len txt) hi)))))
+          (if (fx= (len v) 0) nil v)))))
+
+  ;; End of the run of decimal digits of s that starts at i.
+  (def- digits-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (digits-end s (fx+ i 1))
+      i))
+
+  ;; An argv prefix that really leaves a child one allowed CPU (the first of ours), or nil. The prefix
+  ;; only counts when at least two CPUs are online and a probe child shows exactly that one CPU in its
+  ;; Cpus_allowed_list, because some containers accept taskset and then ignore sched_setaffinity; a
+  ;; cell that ran unrestricted there would pass while proving nothing, so callers skip instead.
+  (def restricted-one-cpu () -> (? (list str)) (!io !fs-ro !exec)
+    (let* ((ts (sh/sys-which "taskset"))
+           (cat-bin (sh/sys-which "cat"))
+           (gc (sh/sys-which "getconf"))
+           (online (if (null gc) nil (timed-exec 10 nil (list gc "_NPROCESSORS_ONLN"))))
+           (n (if (and (not (null online)) (fx= (at online 0) 0)) (parse-int (trim (at online 1))) nil))
+           (allowed (or (if (sh/file-p "/proc/self/status") (allowed-list (read-file "/proc/self/status")) nil) ""))
+           (cpu-end (digits-end allowed 0))
+           (cpu (if (fx> cpu-end 0) (sub allowed 0 cpu-end) nil)))
+      (if (or (null ts) (null cat-bin) (null n) (fx< n 2) (null cpu))
+        nil
+        (let* ((pre (list ts "-c" cpu))
+               (probe (timed-exec 10 nil (append pre (list cat-bin "/proc/self/status")))))
+          (if (and (fx= (at probe 0) 0) (equal (allowed-list (at probe 1)) cpu)) pre nil)))))
+
+  ;; Environment for a restricted t116 cell: no worker count, simulator seed or reactor count may leak
+  ;; in from the parent, and epoll worker shards are the layout under test.
+  (def restricted-env () -> (list (pair str (? str)))
+    (list (cons "ALIEN_ACR_WORKERS" nil) (cons "ALIEN_ACR_SIM_SEED" nil) (cons "ALIEN_ACR_REACTORS" nil)
+          (cons "ALIEN_ACR_IO_URING" "0")))
 
   ;; Script argv after the program name, minus one leading `--` (alien-run and make pass options after it).
   (def script-args () -> (list str) !io

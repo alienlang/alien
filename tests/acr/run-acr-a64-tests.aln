@@ -14,7 +14,7 @@
 (import acr_fixture_registry :as reg)
 (import acr_runner_helpers :only (mk-tally record-pass record-fail record-skip record-subskips shard-own-p shard-next
                                   parse-shard-spec resolve-tool short-diag timed-exec script-args hook-negative-cases
-                                  hook-negative-one fixture-lib-dirs))
+                                  hook-negative-one fixture-lib-dirs restricted-one-cpu restricted-env))
 
 (type StrList (list str))
 (type Tally (tuple i64 i64 i64 i64 i64 i64 i64 (map str bool)))
@@ -250,6 +250,27 @@
             (record-fail tly "t73_acr_scale_500k_256w [aarch64 O2 W=96]"
               (cat "rc=" (str (at rr 0)) " " (short-diag (at rr 1) (at rr 2))))))))))
 
+;; Compile t116 at -O2, then run it under qemu-aarch64 with ALIEN_ACR_WORKERS unset on one allowed
+;; CPU. QEMU passes the host affinity and the online CPU list through, so this is the cell where a
+;; reactor that counts online CPUs builds shards no worker runs. A host where taskset doesn't take
+;; (or that has one online CPU) skips, because an unrestricted run would prove nothing.
+(def- run-a64-t116-restricted ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (work-dir str)) -> Tally (!io !fs-ro !exec)
+  (let ((tag "t116_acr_socket_first_wait [aarch64 O2 ALIEN_ACR_WORKERS unset, one allowed CPU]")
+        (pre (restricted-one-cpu)))
+    (if (null pre)
+      (record-skip tly (cat tag ": taskset unavailable or ineffective, or fewer than 2 online CPUs"))
+      (let* ((bin (sh/path-join work-dir "t116_acr_socket_first_wait_o2_a64"))
+             (cc (sh/exec-timeout 180 nil
+                   (append (list alien-cli "--acr" "-O2" "--target" "aarch64-linux" "--compiler" acr-comp)
+                           (fixture-lib-dirs)
+                           (list "--file" (fixture-src tly "t116_acr_socket_first_wait") "--bin" bin)) "")))
+        (if (not (fx= (at cc 0) 0))
+          (record-fail tly (cat tag " compile") (cat "rc=" (str (at cc 0)) " " (short-diag (at cc 1) (at cc 2))))
+          (let ((rr (timed-exec 60 (cons (cons "QEMU_AARCH64" qemu) (restricted-env)) (append pre (list qemu bin)))))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "PASS t116_acr_socket_first_wait"))
+              (record-pass tly (cat tag " (" (str (at rr 3)) " ms) -> " (s/rstrip-nl (at rr 1))))
+              (record-fail tly tag (cat "rc=" (str (at rr 0)) " " (short-diag (at rr 1) (at rr 2)))))))))))
+
 ;; A precompiled single-file fixture step: compile name with the tier (O1/O2) entry, then run it under qemu with args, env
 ;; and a timeout.
 (def- bin-step ((name str) (tier str) (args StrList) env (tsecs i64)) -> (list any)
@@ -316,7 +337,8 @@
       (lib-steps "2" 90 nil (list "t12_links_supervisor" "t13_tcp_epoll_reactor") quiet)
       (lib-steps "4" 90 nil (list "t14_kill_during_io" "t15_acr_par_future") quiet)
       (lib-steps "4" 90 nil (list "t_pmap_adopted_capture") skip)
-      (lib-steps "2" 90 nil (list "t16_acr_http" "t17_acr_net_udp_dns_v6") quiet)
+      (lib-steps "2" 90 nil (list "t16_acr_http" "t17_acr_net_udp_dns_v6" "t116_acr_socket_first_wait") quiet)
+      (list (list 't116-restricted))
       (lib-steps "1" 90 nil (list "t18_acr_proc_readline" "t19_acr_fd_read_dirtyio" "t19_acr_fd_read_kill" "t19_acr_fd_read_shadow") quiet)
       (lib-steps "2" 90 nil (list "t19_acr_bugs_regress") quiet)
       (lib-steps "4" 90 nil (list "t_bug_m4_acr_concurrency") quiet)
@@ -598,6 +620,7 @@
 (def- a64-step-nocli-msg (kind (a (list any))) -> (? str)
   (cond
     ((eq kind 'nobinfmt) (cat (nth 0 a) " [aarch64 no binfmt_misc]: build/alien CLI not found"))
+    ((eq kind 't116-restricted) "t116_acr_socket_first_wait [aarch64 restricted]: build/alien CLI not found")
     ((and (eq kind 'lib) (stringp (nth 6 a))) (cat (nth 0 a) (nth 6 a) " [aarch64]: build/alien CLI not found"))
     (t nil)))
 
@@ -619,6 +642,7 @@
       ((eq kind 'ablation) (run-a64-fairness-ablation tly acr-comp qemu work-dir))
       ((eq kind 'dwarf) (run-a64-dwarf-caps tly acr-comp alien-cli qemu))
       ((eq kind 'shake) (run-a64-tree-shake tly acr-comp alien-cli qemu))
+      ((eq kind 't116-restricted) (run-a64-t116-restricted tly acr-comp alien-cli qemu work-dir))
       ((eq kind 'lib)
        (run-a64-lib-case tly acr-comp alien-cli qemu (nth 0 a) (nth 1 a) (nth 2 a) verbose (nth 3 a) (nth 4 a) (nth 5 a) nil))
       (t (run-a64-t73-w96 tly acr-comp alien-cli qemu work-dir)))))
@@ -666,6 +690,7 @@
       ((eq kind 'ablation) 330)
       ((or (eq kind 'dwarf) (eq kind 'shake)) 960)
       ((eq kind 't73-w96) 480)
+      ((eq kind 't116-restricted) 300)
       (t 300))))
 
 ;; The unit for a step the planner has given slot to, with the fairness ablation and the W=96 ceiling always in

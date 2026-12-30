@@ -1,0 +1,124 @@
+;;; tests/acr/net/t116_acr_socket_first_wait.aln -- Socket waits when the reactor runs before the scheduler
+;;; Native main's first socket wait (connect/accept/read with a timeout) sets the reactor up before any
+;;; actor runs, so before the scheduler decides how many workers there are. The reactor then makes a
+;;; worker-integrated shard for each worker it expects, and new descriptors are dealt round-robin over
+;;; those shards. Only a shard's worker looks at its events and time limits. If the reactor counts the
+;;; CPUs that are online and the scheduler those that the process may use, some shards have no worker:
+;;; a wait there never ends, with a limit or with data. Here main first parks on an empty listener
+;;; (no spawn before that wait, and it must expire), then actors wait with a limit for data (must
+;;; arrive) and with a limit for silence (must expire). The runners also run this fixture with
+;;; ALIEN_ACR_WORKERS unset on one allowed CPU, which is the cell the old counting fails.
+(import acr_net :as net)
+
+;; Data path: one actor listens on an ephemeral port and accepts with a 5000 ms limit, which must
+;; arrive because main connects to it. Reports the port, then sends 1 on accept and 0 on timeout.
+(def- data-one ((to (pid i64))) -> bool (!io !actors)
+  (match (net/acr-tcp-listen-opt 0)
+    (l (if (null l)
+           (send to 0)
+           (progn (send to (cdr l))
+                  (let ((c (net/acr-tcp-accept-opt (car l) 5000)))
+                    (send to (if (null c) 0 1))
+                    (if (not (null c)) (net/acr-tcp-close c) nil)
+                    (net/acr-tcp-close (car l))
+                    t))))))
+
+;; Deadline path: one actor listens and accepts with a 50 ms limit, which must expire because main
+;; never connects. Reports 1 on timeout (null) and 0 if an unexpected connection arrives.
+(def- timeout-one ((to (pid i64))) -> bool (!io !actors)
+  (match (net/acr-tcp-listen-opt 0)
+    (l (if (null l)
+           (send to 0)
+           (let ((c (net/acr-tcp-accept-opt (car l) 50)))
+             (send to (if (null c) 1 0))
+             (if (not (null c)) (net/acr-tcp-close c) nil)
+             (net/acr-tcp-close (car l))
+             t)))))
+
+;; Spawn n data actors (tail loop, no lambda).
+(def- spawn-data ((i i64) (n i64) (me (pid i64))) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn (spawn data-one (list me)) (spawn-data (fx+ i 1) n me))))
+
+;; Spawn n timeout actors.
+(def- spawn-timeout ((i i64) (n i64) (me (pid i64))) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn (spawn timeout-one (list me)) (spawn-timeout (fx+ i 1) n me))))
+
+;; Collect n ports (each data actor sends its port first, then its accept result).
+(def- collect-ports ((n i64) (acc (list i64))) -> (list i64) !actors
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((m (recv-timeout 5000)))
+      (if (null m)
+        nil
+        (collect-ports (fx- n 1) (cons (cdr m) acc))))))
+
+;; Connect main to every port in ports, one by one, keeping the client handles that succeed.
+(def- connect-all ((ports (list i64)) (i i64) (acc (list i64))) -> (list i64) !io
+  (if (fx>= i (len ports))
+    acc
+    (let ((c (net/acr-tcp-connect-opt "127.0.0.1" (nth i ports) 1000)))
+      (connect-all ports (fx+ i 1) (if (null c) acc (cons c acc))))))
+
+;; Close every client handle collect-results no longer needs.
+(def- close-all ((fds (list i64))) -> bool !io
+  (if (null fds)
+    t
+    (progn (net/acr-tcp-close (car fds)) (close-all (cdr fds)))))
+
+;; Collect n accept/timeout results; each must equal want (1 = accepted / timed out).
+(def- collect-results ((n i64) (want i64)) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (let ((m (recv-timeout 8000)))
+      (if (or (null m) (not (fx= (cdr m) want)))
+        nil
+        (collect-results (fx- n 1) want)))))
+
+;; Spawn n data actors, collect their ports, connect to each, then collect their accepts.
+(def- run-data ((n i64)) -> bool (!io !actors)
+  (let* ((me (self))
+         (_s (spawn-data 0 n me))
+         (ports (collect-ports n nil)))
+    (if (not (and ports (fx= (len ports) n)))
+      nil
+      (let* ((clients (connect-all ports 0 nil))
+             (ok (collect-results n 1)))
+        (close-all clients)
+        ok))))
+
+;; Spawn n timeout actors; each must time out because main connects to none.
+(def- run-timeout ((n i64)) -> bool (!io !actors)
+  (let ((me (self)))
+    (spawn-timeout 0 n me)
+    (collect-results n 1)))
+
+;; Main's first wait: a timed accept on an empty listener, with no spawn yet. Nothing can connect, so
+;; main must park in the reactor for the whole limit and then wake with a timeout. That wait sets the
+;; reactor up before the scheduler exists, which is the order that exposed the lost-deadline bug; an
+;; accept that returns at once (an error, or a connection that was already there) proves nothing.
+(def- first-wait () -> bool !io
+  (match (net/acr-tcp-listen-opt 0)
+    (l (if (null l)
+           nil
+           (let* ((t0 (sys-time-ns))
+                  (a (net/acr-tcp-accept-opt (car l) 50))
+                  (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+             (if (not (null a)) (net/acr-tcp-close a) nil)
+             (net/acr-tcp-close (car l))
+             (and (null a) (fx>= ms 25)))))))
+
+(def xa-cli-main () (!io !actors)
+  (if (not (first-wait))
+    (progn (print "FAIL t116_acr_socket_first_wait: main first wait") 1)
+    (progn
+      (cond
+        ((not (run-data 5))
+         (progn (print "FAIL t116_acr_socket_first_wait: data phase") 1))
+        ((not (run-timeout 5))
+         (progn (print "FAIL t116_acr_socket_first_wait: timeout phase") 1))
+        (t
+         (progn (print "PASS t116_acr_socket_first_wait: first-wait data timeout") 0))))))
