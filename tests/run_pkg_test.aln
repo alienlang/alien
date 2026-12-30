@@ -526,6 +526,11 @@
 ;;;         emitter (lib/checked_http_mods/via_header_checked.aln): -O2 --fail-on-opt-fallback with and without an
 ;;;         object, -O1/-O2/GC64K, AArch64 -O2 under qemu-aarch64, Wasm32 compact also with node --stack-size=200, an
 ;;;         exact zero-allocation probe with a planted control for each export at -O1/-O2/-Os, and timed O(1) refusals.
+;;;   proxy_status_checked RFC 9209 Proxy-Status zero-GC checked validator, hop iterator with typed
+;;;         32-error-id extractor and canonical emitter (lib/checked_http_mods/proxy_status_checked.aln):
+;;;         -O1/-O2/GC64K, --check-contracts at -O1/-O2, -O2 --fail-on-opt-fallback, AArch64 -O2 under
+;;;         qemu-aarch64, Wasm32 compact with 5,000-hop stress, exact 0 B GC64K growth over 5,000 forged-slot
+;;;         rounds at -O1/-O2/-Os with a planted control, timed O(1) 1 MiB refusals and interleaved 4x scaling.
 ;;;   x509_dn_checked x509_dn_checked RFC 4514 Distinguished Name validator, AVA iterator and canonical emitter, with
 ;;;         parity against a string-based parser on 219,821 texts (same modes as ini_checked), again under
 ;;;         --check-contracts at -O1/-O2, plus an exact 0 B allocation gate over 10,000 rounds at -O1/-O2/-Os and a time
@@ -2288,6 +2293,7 @@
     ((equal name "x509_dn_checked") '(("\"X509_DN_CHECKED_ALLOC_OK 000000000000\"" "gc-probe-0") ("\"X509_DN_CHECKED_ALLOC_OK 005323180000\"" "gc-probe-10000")))
     ((equal name "sdp_checked") '(("0" "gc-probe" "--args" "(0 0 0)") ("0" "gc-probe" "--args" "(0 2000 0)")))
     ((equal name "via_header_checked") '(("0" "gc-probe" "--args" "(0 0 0)") ("0" "gc-probe" "--args" "(0 2000 0)")))
+    ((equal name "proxy_status_checked") '(("0" "gc-probe" "--args" "(0 0000 0)") ("0" "gc-probe" "--args" "(0 5000 0)")))
     ((equal name "permissions_policy_checked") '(("100000" "gc-probe" "--args" "(0 0000)") ("408000" "gc-probe" "--args" "(0 2000)")
       ("100000" "gc-probe-0000") ("408000" "gc-probe-2000")
       ("100000" "gc-probe-wrappers" "--args" "(0000)") ("100160" "gc-probe-wrappers" "--args" "(0001)")
@@ -6157,6 +6163,75 @@
          (ns (via-early-ns (sh/path-join tmp-dir "via_header_checked-O2") 5 0)) (ok (and (fx> ns 0) (fx< ns 25000000))))
     (progn (print (cat (if ok "[PASS] " "[FAIL] ") "via_header_checked 10000 O(1) refusals of 1 MiB with process start, best of 5: " (str (fx/ ns 1000)) " us (< 25000)"))
       (if ok (cons (fx+ (car t3) 1) (cdr t3)) (cons (car t3) (fx+ (cdr t3) 1))))))
+
+;; ALLOC_BYTES of one proxy_status_checked probe under GC64K, or -1 when it fails.
+(def- ps-probe-alloc ((bin str) (args str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" args) "")))
+    (if (fx= (at r 0) 0) (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") -1)))
+
+;; Require exact 0 B growth over 5,000 forged-wide-slot rounds and a planted control.
+(def- ps-alloc-gate ((bin str) (label str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((a0 (ps-probe-alloc bin "(0 0000 0)")) (a (ps-probe-alloc bin "(0 5000 0)"))
+         (p0 (ps-probe-alloc bin "(0 0000 1)")) (ap (ps-probe-alloc bin "(0 5000 1)"))
+         (ok (and (fx> a0 0) (fx= a a0) (fx>= ap (fx+ p0 320000)))))
+    (progn (print (cat (if ok "[PASS] " "[FAIL] ") label " GC64K exact 0 B growth, planted control: base=" (str a0)
+                      ", forged=" (str a) ", planted=" (str ap)))
+      (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Per-mode allocation gate: build the suite, then run the shared gate.
+(def- run-proxy-status-alloc ((repo-dir str) (alien str) (tmp-dir str) (modes (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null modes) tally
+    (let* ((bin (sh/path-join tmp-dir (cat "proxy_status_checked" (car modes))))
+           (t1 (run-marker-check repo-dir (cat "proxy_status_checked allocation probe build " (car modes))
+                 (list alien (car modes) "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                       "--file" "tests/stdlib/checked/http/proxy_status_checked_test.aln" "--bin" bin) nil nil tally))
+           (t2 (if (sh/file-p bin) (ps-alloc-gate bin (cat "proxy_status_checked " (car modes)) t1) t1)))
+      (run-proxy-status-alloc repo-dir alien tmp-dir (cdr modes) t2))))
+
+;; Fastest wall time in ns of n runs of the 1 MiB early refusals, or -1 if one fails.
+(def- ps-early-ns ((bin str) (n i64) (best i64)) -> i64 (!io !exec)
+  (if (fx= n 0) best
+    (let* ((t0 (sys-time-ns)) (r (sh/exec-timeout 60 nil (list bin "--call" "early-refusals") "")) (ns (fx- (sys-time-ns) t0)))
+      (if (not (and (fx= (at r 0) 0) (s/contains (at r 1) "PS_EARLY_REFUSALS_OK"))) -1
+        (ps-early-ns bin (fx- n 1) (if (or (fx= best 0) (fx< ns best)) ns best))))))
+
+;; Interleaved small/large timing pairs; the large one must cost less than eight times.
+(def- ps-scale-pairs ((bin str) (n i64) (worst i64)) -> i64 (!io !exec)
+  (if (fx= n 0) worst
+    (let* ((t0 (sys-time-ns)) (r (sh/exec-timeout 60 nil (list bin "--call" "scale-small") "")) (s (fx- (sys-time-ns) t0))
+           (t1 (sys-time-ns)) (r2 (sh/exec-timeout 60 nil (list bin "--call" "scale-large") "")) (l (fx- (sys-time-ns) t1)))
+      (if (not (and (fx= (at r 0) 0) (fx= (at r2 0) 0) (s/contains (at r 1) "PS_SCALE_OK")
+                    (s/contains (at r2 1) "PS_SCALE_OK") (fx> s 0))) -1
+        (ps-scale-pairs bin (fx- n 1) (let ((r (fx/ l s))) (if (fx< worst r) r worst)))))))
+
+;; Section proxy_status_checked: strict core, every native mode, AArch64, small-stack Wasm, allocation and timing.
+(def- run-proxy-status-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((lib-file "lib/checked_http_mods/proxy_status_checked.aln") (file "tests/stdlib/checked/http/proxy_status_checked_test.aln")
+         (t1 (->> tally
+               (run-opt-fallback-check repo-dir alien "proxy_status_checked -O2 --check-only --fail-on-opt-fallback" lib-file nil)
+               (run-marker-check repo-dir "proxy_status_checked -O2 --out-obj --fail-on-opt-fallback"
+                 (list alien "-O2" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" lib-file
+                       "--out-obj" (sh/path-join tmp-dir "proxy_status_checked.o")) nil " 0 fallback(s)")
+               (run-modes repo-dir alien "proxy_status_checked --strict-types --caps none" file (list "--strict-types" "--caps" "none")
+                 "PROXY_STATUS_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+               (run-modes repo-dir alien "proxy_status_checked --check-contracts" file
+                 (list "--strict-types" "--caps" "none" "--check-contracts") "PROXY_STATUS_CHECKED_OK ALL_TESTS_PASSED" (list (quote o1) (quote o2)))
+               (run-pure-a64 repo-dir alien tmp-dir "proxy_status_checked" file)
+               (run-pure-wasm32-compact repo-dir alien tmp-dir "proxy_status_checked" file)))
+         (node (sh/sys-which "node"))
+         (t2 (if (or (null node) (pkg-fast-p)) t1
+               (run-marker-check repo-dir "proxy_status_checked 5000 hops, compact/no-tail-call -O2 (node --stack-size=200)"
+                 (list node "--stack-size=200" (sh/path-join tmp-dir "run_wasi.cjs") (sh/path-join tmp-dir "proxy_status_checked_cmp_w2.wasm"))
+                 nil "PROXY_STATUS_CHECKED_OK ALL_TESTS_PASSED" t1)))
+         (t3 (run-proxy-status-alloc repo-dir alien tmp-dir (list "-O1" "-O2" "-Os") t2))
+         (ns (ps-early-ns (sh/path-join tmp-dir "proxy_status_checked-O2") 5 0)) (rok (and (fx> ns 0) (fx< ns 25000000))))
+    (progn (print (cat (if rok "[PASS] " "[FAIL] ") "proxy_status_checked 10000 O(1) refusals of 1 MiB with process start, best of 5: " (str (fx/ ns 1000)) " us (< 25000)"))
+      (let* ((t4 (if rok (cons (fx+ (car t3) 1) (cdr t3)) (cons (car t3) (fx+ (cdr t3) 1))))
+             (bin2 (sh/path-join tmp-dir "proxy_status_checked-O2"))
+             (ratio (ps-scale-pairs bin2 5 -1)) (sok (and (fx>= ratio 0) (fx< ratio 8))))
+        (progn (print (cat (if sok "[PASS] " "[FAIL] ") "proxy_status_checked interleaved 4x scaling ratio worst: " (str ratio) " (< 8)"))
+          (if sok (cons (fx+ (car t4) 1) (cdr t4)) (cons (car t4) (fx+ (cdr t4) 1))))))))
+
 
 ;; Link checked-wire gate includes corpus replay, semantic mutation and all three allocation profiles.
 (def- run-link-header-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64)))
@@ -10306,6 +10381,7 @@
         nil "X509_DN_CHECKED_REFUSE_OK")))
     ;; Section via_header_checked: RFC 9110 Via validator, iterator, loop detector and canonical emitter.
     (sec "via_header_checked" '((rat run-via-header-checked)))
+    (sec "proxy_status_checked" '((rat run-proxy-status-checked)))
     ;; Section semver_range_checked: strict SemVer 2.0 range validator, evaluator, and canonical comparator emitter
     ;; across -O1/-O2/GC64K, --check-contracts at -O1/-O2, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
     (sec "semver_range_checked" '((rat run-checked-codec "semver_range_checked" "tests/stdlib/checked/data/semver_range_checked_test.aln" "SEMVER_RANGE_CHECKED_OK ALL_TESTS_PASSED")
@@ -11095,7 +11171,7 @@
            (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked" "uri_template_checked" "varint_checked"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg"
+    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "css_color_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -11207,7 +11283,7 @@
    (append (media-sections)
            (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked" "uri_template_checked" "varint_checked"
     "ropecrdt" "tls13" "http2" "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
@@ -11945,7 +12021,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|cron_checked|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|link_header_checked|url_checked|accept_encoding_checked|range_header_checked|sip_uri_checked|data_uri_checked|ssh_checked|elf_checked|elf_checked_edges|pe_checked|macho_checked|ogg_checked|accept_checked|jpeg_checked|hex_checked|uuid_checked|uuid_v7_checked|ulid_checked|json_pointer_checked|bech32_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|x509_dn_checked|sexp_checked|css_color_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked|accept_lang_checked|email_checked|urn_checked|dns_name_checked|netstring_checked|spdx_checked|logfmt_checked|base58_checked|ksuid_checked|dotenv_checked|bencode_checked|iban_checked|semver_range_checked|duration_checked|basic_auth_checked|sri_checked|baggage_checked|permissions_policy_checked|punycode_checked|etag_checked|traceparent_checked|http_date_checked|content_disp_checked|content_range_checked|via_header_checked|x_forwarded_for_checked|hsts_checked|server_timing_checked|retry_after_checked|cache_control_checked|host_header_checked|cookie_checked|prometheus_text_checked|uri_template_checked|varint_checked] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|cron_checked|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|link_header_checked|url_checked|accept_encoding_checked|range_header_checked|sip_uri_checked|data_uri_checked|ssh_checked|elf_checked|elf_checked_edges|pe_checked|macho_checked|ogg_checked|accept_checked|jpeg_checked|hex_checked|uuid_checked|uuid_v7_checked|ulid_checked|json_pointer_checked|bech32_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|x509_dn_checked|sexp_checked|css_color_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked|accept_lang_checked|email_checked|urn_checked|dns_name_checked|netstring_checked|spdx_checked|logfmt_checked|base58_checked|ksuid_checked|dotenv_checked|bencode_checked|iban_checked|semver_range_checked|duration_checked|basic_auth_checked|sri_checked|baggage_checked|permissions_policy_checked|punycode_checked|etag_checked|traceparent_checked|http_date_checked|content_disp_checked|content_range_checked|via_header_checked|proxy_status_checked|x_forwarded_for_checked|hsts_checked|server_timing_checked|retry_after_checked|cache_control_checked|host_header_checked|cookie_checked|prometheus_text_checked|uri_template_checked|varint_checked] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
