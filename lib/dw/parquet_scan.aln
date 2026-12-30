@@ -779,20 +779,16 @@
                   (not (mask-full-p (f64-vec-mask-filter d ones 0 2 mn mx) nw))
                   (not (mask-full-p (f64-vec-mask-filter d ones 0 1 mn mx) nw)))))))
 
-  ;; The validated footer FltZone: canonicalize -0.0 -> 0.0 like dw-zone-build-f64, fin-cnt = nn, nan-cnt = 0
-  ;; (no NaN lanes), ALL-NOT-NULL only; sorted/has-neg-zero come from f64-proof-flags over the proven-finite lanes,
-  ;; identical to the dw-zone-build-col flags of the same column, so query answers are unchanged.
-  (def- reconcile-flt ((col c/DwColChunk) (mn f64) (mx f64) (nn i64) (nl i64)) -> c/DwZoneMap
+  ;; Validates a footer Float64 zone against col and returns the dw-zone-build-f64-equivalent flags
+  ;; (sorted/has-neg-zero | ALL-NOT-NULL) when kept, or -1 when the caller must rebuild via dw-zone-build-col.
+  (def- reconcile-flt-flags ((col c/DwColChunk) (mn f64) (mx f64) (nl i64)) -> i64
     (cond
-      ((or (f64= mn (- 0.0 1.0e308)) (f64= mx 1.0e308)) (c/dw-zone-build-col col))  ;; no-stats sentinel first
-      ((not (fx= nl 0)) (c/dw-zone-build-col col))
-      ((and (s/dw-f64-finite-p mn) (s/dw-f64-finite-p mx)
-            (match col ((c/ChunkF64 d _) (f64-lanes-valid-p d mn mx)) (_ nil)))
-       (match col
-         ((c/ChunkF64 d _) (c/FltZone (s/dw-f64-canon mn) (s/dw-f64-canon mx) nn nl 0
-                                       (fxor (f64-proof-flags d) (c/ZM-FLAG-ALL-NOT-NULL))))
-         (_ (c/dw-zone-build-col col))))
-      (t (c/dw-zone-build-col col))))
+      ((or (f64= mn (- 0.0 1.0e308)) (f64= mx 1.0e308) (not (fx= nl 0))
+           (not (s/dw-f64-finite-p mn)) (not (s/dw-f64-finite-p mx))) -1)
+      (t (match col
+           ((c/ChunkF64 d _)
+            (if (f64-lanes-valid-p d mn mx) (fxor (f64-proof-flags d) (c/ZM-FLAG-ALL-NOT-NULL)) -1))
+           (_ -1)))))
 
   ;; True iff every lane of an integer chunk lies in [lo, hi] (NULL lanes hold 0, so a zone excluding 0 rebuilds; i32 uses the vectorized range mask).
   (def- int-lanes-in-zone-p ((col c/DwColChunk) (lo i64) (hi i64)) -> bool
@@ -826,7 +822,8 @@
               (t (c/IntZone lo hi nn nl f)))))
         ((c/FltZone mn mx _ _ _ f)
           (cond
-            (full (reconcile-flt col mn mx nn nl))
+            (full (let ((rf (reconcile-flt-flags col mn mx nl)))
+                    (if (fx>= rf 0) (c/FltZone (s/dw-f64-canon mn) (s/dw-f64-canon mx) nn nl 0 rf) (c/dw-zone-build-col col))))
             ((fx> nn 0)
              (c/FltZone mn mx nn nl 1 (fxor f (c/ZM-FLAG-HAS-NAN))))
             (t (c/FltZone mn mx 0 nl 0 f))))
