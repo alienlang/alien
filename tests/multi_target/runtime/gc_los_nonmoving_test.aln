@@ -1416,6 +1416,15 @@
                     ", ao=" (str mao) "/" (str nao) ")"))))
     t))
 
+;; The best wall time of `n` runs of `bin`, each of which must print 1. Hosted runners share their
+;; machine, so one run measures the neighbours as much as the remset; the best of three doesn't.
+(def- best-wall-ms ((bin str) (n i64) (best i64)) -> i64 (!io !fs !exec)
+  (if (fx<= n 0) best
+    (let* ((t0 (sys-time-ns)) (rw (exec-argv (list bin "--" "wall"))) (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (if (not (and (fx= (nth 0 rw) 0) (equal (first-line (nth 1 rw)) "1")))
+        (error (cat "remset_queue x64 wall run failed: " (str (nth 0 rw)) "/" (first-line (nth 1 rw)))) nil)
+      (best-wall-ms bin (fx- n 1) (if (fx< ms best) ms best)))))
+
 ;; Verifies O(cap) half-buffer linear-HT remset dedup stays fast on queue-style churn (`v[i%K]=nil` then fresh cons).
 (def- run-remset-queue-check ((td str)) -> bool (!io !fs !exec)
   (let* ((src (sh/path-join td "remset_queue.aln"))
@@ -1442,14 +1451,9 @@
            "               (fx+ (run-k 16 100000) (fx+ (run-k 100 100000) (fx+ (run-k 1000 100000) (run-k 10000 100000)))))))\n"
            "    (print (str ok)) 0))\n"))
     (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64) "compile remset_queue x64")
-    (let* ((rx (exec-argv (list b-x64 "--gc-size" "65536")))
-           (t0 (sys-time-ns))
-           (rw (exec-argv (list b-x64 "--" "wall")))
-           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
-      (if (not (and (fx= (nth 0 rx) 0) (equal (first-line (nth 1 rx)) "4")
-                    (fx= (nth 0 rw) 0) (equal (first-line (nth 1 rw)) "1")))
-        (error (cat "remset_queue x64 failed: gc64=" (str (nth 0 rx)) "/" (first-line (nth 1 rx))
-                    " wall=" (str (nth 0 rw)) "/" (first-line (nth 1 rw)))) t)
+    (let* ((rx (exec-argv (list b-x64 "--gc-size" "65536"))) (ms (best-wall-ms b-x64 3 1000000)))
+      (if (not (and (fx= (nth 0 rx) 0) (equal (first-line (nth 1 rx)) "4")))
+        (error (cat "remset_queue x64 failed: gc64=" (str (nth 0 rx)) "/" (first-line (nth 1 rx)))) t)
       (if (fx>= ms 450)
         (error (cat "remset_queue x64 wall regression (K=1000, 5M steps): " (str ms) " ms >= 450 ms")) t)
       (print (cat "PASS remset queue-style churn x64 (GC64K + K=1000 5M wall=" (str ms) " ms < 450 ms)")))
