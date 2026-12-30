@@ -1,0 +1,112 @@
+{
+ "suite": "a100_kv_quant_decode_kernel_checks",
+ "emitter_sha256": {
+  "ext/ml/kernels/emit_flux_mods/emit_kv_quant_decode.aln": "737257f9aba15e3e69d6e2f53f92b00015c5653ccabe8a8ad7b29379e87778c5",
+  "ext/ml/kernels/emit_llm_mods/emit_paged_attn_decode.aln": "025787abda9c00c408227e8e5ed9dc23e980249eff1551197fcac4da7f0f0521"
+ },
+ "alien_ml_rt_sha256": "688bd53beeab064c7afb270e050a389b31366ec0b28f7efb02a04c786c023a0f",
+ "ptxas": {
+  "command": "ptxas -v -O3 --gpu-name <arch> <entry text of rt_cuda_kv_quant_ptx.h and rt_cuda_paged_attn_ptx.h>",
+  "versions": [
+   "12.8",
+   "13.0"
+  ],
+  "results": {
+   "12.8/sm_80": {
+    "entries": 61,
+    "decode_entries": 51,
+    "max_stack_plus_spill_bytes": 0,
+    "kvq_bf16_mma_registers": {
+     "alien_kvq_decode_fp8_bf16_sf16_mma_d128": 80,
+     "alien_kvq_decode_fp8_bf16_sf16_mma_d64": 96,
+     "alien_kvq_decode_fp8_bf16_sf32_mma_d128": 80,
+     "alien_kvq_decode_fp8_bf16_sf32_mma_d64": 93,
+     "alien_kvq_decode_int8_bf16_sf16_mma_d128": 79,
+     "alien_kvq_decode_int8_bf16_sf16_mma_d64": 95,
+     "alien_kvq_decode_int8_bf16_sf32_mma_d128": 80,
+     "alien_kvq_decode_int8_bf16_sf32_mma_d64": 95
+    }
+   },
+   "12.8/sm_90a": {
+    "entries": 61,
+    "decode_entries": 51,
+    "max_stack_plus_spill_bytes": 0,
+    "kvq_bf16_mma_registers": {
+     "alien_kvq_decode_fp8_bf16_sf16_mma_d128": 78,
+     "alien_kvq_decode_fp8_bf16_sf16_mma_d64": 93,
+     "alien_kvq_decode_fp8_bf16_sf32_mma_d128": 80,
+     "alien_kvq_decode_fp8_bf16_sf32_mma_d64": 94,
+     "alien_kvq_decode_int8_bf16_sf16_mma_d128": 79,
+     "alien_kvq_decode_int8_bf16_sf16_mma_d64": 96,
+     "alien_kvq_decode_int8_bf16_sf32_mma_d128": 80,
+     "alien_kvq_decode_int8_bf16_sf32_mma_d64": 96
+    }
+   },
+   "13.0/sm_80": {
+    "entries": 61,
+    "decode_entries": 51,
+    "max_stack_plus_spill_bytes": 0,
+    "kvq_bf16_mma_registers": {
+     "alien_kvq_decode_fp8_bf16_sf16_mma_d128": 80,
+     "alien_kvq_decode_fp8_bf16_sf16_mma_d64": 96,
+     "alien_kvq_decode_fp8_bf16_sf32_mma_d128": 80,
+     "alien_kvq_decode_fp8_bf16_sf32_mma_d64": 93,
+     "alien_kvq_decode_int8_bf16_sf16_mma_d128": 79,
+     "alien_kvq_decode_int8_bf16_sf16_mma_d64": 95,
+     "alien_kvq_decode_int8_bf16_sf32_mma_d128": 80,
+     "alien_kvq_decode_int8_bf16_sf32_mma_d64": 95
+    }
+   },
+   "13.0/sm_90a": {
+    "entries": 61,
+    "decode_entries": 51,
+    "max_stack_plus_spill_bytes": 0,
+    "kvq_bf16_mma_registers": {
+     "alien_kvq_decode_fp8_bf16_sf16_mma_d128": 78,
+     "alien_kvq_decode_fp8_bf16_sf16_mma_d64": 93,
+     "alien_kvq_decode_fp8_bf16_sf32_mma_d128": 80,
+     "alien_kvq_decode_fp8_bf16_sf32_mma_d64": 94,
+     "alien_kvq_decode_int8_bf16_sf16_mma_d128": 79,
+     "alien_kvq_decode_int8_bf16_sf16_mma_d64": 96,
+     "alien_kvq_decode_int8_bf16_sf32_mma_d128": 80,
+     "alien_kvq_decode_int8_bf16_sf32_mma_d64": 96
+    }
+   }
+  }
+ },
+ "compute_sanitizer": {
+  "command": "compute-sanitizer --tool <tool> --error-exitcode 1 alien-ml-rt, driven by tests/ml/llm/serving/m11_kv_quant_test.aln",
+  "toolkit": "12.8",
+  "gpu": "A100 80GB sm_80",
+  "results": {
+   "memcheck": {
+    "summary": [
+     "ERROR SUMMARY: 0 errors"
+    ],
+    "m11_checks_passed": 43,
+    "m11_all_passed": true
+   },
+   "racecheck": {
+    "summary": [
+     "RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)"
+    ],
+    "m11_checks_passed": 43,
+    "m11_all_passed": true
+   },
+   "initcheck": {
+    "summary": [
+     "ERROR SUMMARY: 0 errors"
+    ],
+    "m11_checks_passed": 43,
+    "m11_all_passed": true
+   },
+   "synccheck": {
+    "summary": [
+     "ERROR SUMMARY: 0 errors"
+    ],
+    "m11_checks_passed": 43,
+    "m11_all_passed": true
+   }
+  }
+ }
+}

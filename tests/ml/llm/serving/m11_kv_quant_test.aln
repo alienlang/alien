@@ -734,6 +734,82 @@
       (check! "L==0 (-inf logits + NaN V/v_scale) overwrites NaN-seeded out with exact +0.0 (0x0000) for vp==1 and vp>1 (PA/INT8/FP8)"
               (and ok-pa1 ok-pa2 ok-i1 ok-i2 ok-f1 ok-f2)))))
 
+;; t when every value of fv is within 0.01 of 1.0 (a NaN or an infinity is not).
+(def- all-near-one ((fv f32-vec) (i i64)) -> bool
+  (cond ((fx>= i (f32-vec-len fv)) t)
+        ((and (f64> (f32-vec-ref fv i) 0.99) (f64< (f32-vec-ref fv i) 1.01)) (all-near-one fv (fx+ i 1)))
+        (t nil)))
+
+;; Block 0 has -inf logits and NaN value scales, blocks 1 to 3 have logit 0 and value 1. The output must be the mean
+;; of the values of blocks 1 to 3, hence 1, for BF16 and f32 decode kernels, without and with split-KV partitions.
+(def- test-zero-weight-nan-scale! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((b 1) (hq 8) (hkv 2) (d 128) (bs 16) (mb 4) (nt (fx* mb bs))
+         (per (fx* hkv bs))
+         (out-elems (fx* b (fx* hq d)))
+         (hq-bf (must "mq" (rt/rt-upload-bf16 sess (fill-const-f32v out-elems -1.0))))
+         (hq-32 (must "mq32" (rt/rt-upload-f32 sess (fill-const-f32v out-elems -1.0))))
+         (hkn (must "mk" (rt/rt-upload-bf16 sess (mixed-f32v (fx* nt (fx* hkv d)) (fx* bs (fx* hkv d)) 1.0 0.0))))
+         (hvn (must "mv" (rt/rt-upload-bf16 sess (fill-const-f32v (fx* nt (fx* hkv d)) 1.0))))
+         (sl (must "msl" (pa/pa-upload-i32! sess (iota-list 0 nt nil))))
+         (bt (must "mbt" (pa/pa-upload-i32! sess (iota-list 0 mb nil))))
+         (cl (must "mcl" (pa/pa-upload-i32! sess (list nt))))
+         (ok (and (run-zero-weight-nan-kind! sess "int8" hq-bf hq-32 hkn hvn sl bt cl per)
+                  (run-zero-weight-nan-kind! sess "fp8" hq-bf hq-32 hkn hvn sl bt cl per))))
+    (free-all! sess (list hq-bf hq-32 hkn hvn sl bt cl))
+    (check! "a -inf logit block with NaN value scale next to finite blocks leaves the output at 1 (INT8/FP8, BF16/f32, vp 1 and 2)"
+            ok)))
+
+;; f32 vector of length n holding head in the first cut elements and tail after them.
+(def- mixed-f32v ((n i64) (cut i64) (head f64) (tail f64)) -> f32-vec
+  (mixed-f32v-loop (f32-vec-make n tail) 0 cut head))
+;; Writes head into elements i to cut - 1.
+(def- mixed-f32v-loop ((v !f32-vec) (i i64) (cut i64) (head f64)) -> f32-vec
+  (if (fx>= i cut) v (mixed-f32v-loop (f32-vec-set v i head) (fx+ i 1) cut head)))
+
+;; One cache kind of test-zero-weight-nan-scale!.
+(def- run-zero-weight-nan-kind! (sess (kind str) (hq-bf i64) (hq-32 i64) (hkn i64) (hvn i64)
+                                 (sl i64) (bt i64) (cl i64) (per i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 1) (hq 8) (hkv 2) (d 128) (bs 16) (mb 4) (sc 1.0e37)
+         (out-elems (fx* b (fx* hq d)))
+         (pool (must "mp" (kvq/kvq-alloc-pool! sess mb hkv bs d "f32")))
+         (_w (must "mw" (if (equal kind "int8")
+                          (kvq/kvq-write-int8! sess hkn hvn (at pool 0) (at pool 1) (at pool 2) (at pool 3) sl hkv d bs)
+                          (kvq/kvq-write-fp8! sess hkn hvn (at pool 0) (at pool 1) (at pool 2) (at pool 3) sl hkv d bs))))
+         (vs (must "mvs" (rt/rt-download-f32 sess (at pool 3))))
+         (hvs (must "mvsn" (rt/rt-upload-f32 sess (mixed-vs vs per))))
+         (_c (must "mci" (cg/cg-copy-into! sess hvs (at pool 3))))
+         (o-bf (must "mob" (cg/cg-alloc! sess "bf16" out-elems)))
+         (o-32 (must "mof" (cg/cg-alloc! sess "f32" out-elems)))
+         (ok (and (zero-weight-nan-run! sess kind o-bf hq-bf pool bt cl sc 1)
+                  (all-near-one (must "mdb" (rt/rt-download-bf16 sess o-bf)) 0)
+                  (zero-weight-nan-run! sess kind o-bf hq-bf pool bt cl sc 2)
+                  (all-near-one (must "mdb2" (rt/rt-download-bf16 sess o-bf)) 0)
+                  (zero-weight-nan-run! sess kind o-32 hq-32 pool bt cl sc 1)
+                  (all-near-one (must "mdf" (rt/rt-download-f32 sess o-32)) 0)
+                  (zero-weight-nan-run! sess kind o-32 hq-32 pool bt cl sc 2)
+                  (all-near-one (must "mdf2" (rt/rt-download-f32 sess o-32)) 0))))
+    (must "mfp" (kvq/kvq-free-pool! sess pool))
+    (free-all! sess (list hvs o-bf o-32))
+    ok))
+
+;; Copy of value scales vs with the first per elements (block 0) set to NaN.
+(def- mixed-vs ((vs f32-vec) (per i64)) -> f32-vec
+  (mixed-vs-loop (f32-vec-make (f32-vec-len vs) 0.0) vs 0 per))
+;; Fills v: NaN below per, the element of vs from there on.
+(def- mixed-vs-loop ((v !f32-vec) (vs f32-vec) (i i64) (per i64)) -> f32-vec
+  (if (fx>= i (f32-vec-len vs)) v
+    (mixed-vs-loop (f32-vec-set v i (if (fx< i per) (f64/ 0.0 0.0) (f32-vec-ref vs i))) vs (fx+ i 1) per)))
+
+;; One decode with vp partitions into out.
+(def- zero-weight-nan-run! (sess (kind str) (out i64) (q i64) pool (bt i64) (cl i64) (sc f64) (vp i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let ((b 1) (hq 8) (hkv 2) (d 128) (bs 16) (mb 4))
+    (must "mrun" (if (equal kind "int8")
+                   (kvq/kvq-decode-int8-ex! sess out q (at pool 0) (at pool 1) (at pool 2) (at pool 3) bt cl b hq hkv d bs mb sc vp 0)
+                   (kvq/kvq-decode-fp8-ex! sess out q (at pool 0) (at pool 1) (at pool 2) (at pool 3) bt cl b hq hkv d bs mb sc vp 0)))
+    (must "msy" (rt/rt-sync sess))
+    t))
+
 ;; Execute the complete INT8/FP8 PagedAttention suite in a private fixture directory.
 (def- run-suite! ((sess rt/RtSession) (py-bin i64) (tmp-dir str)) (!io !fs !fs-ro !net !exec !try)
   (print "=== M11: INT8 & FP8-E4M3FN KV-Cache PagedAttention Certification Suite ===")
@@ -744,6 +820,7 @@
   (test-cgraph-replay! sess "fp8" "f16")
   (test-pa-multigraph-isolation! sess)
   (test-zero-denom-nan-safe! sess)
+  (test-zero-weight-nan-scale! sess)
   ;; 1. Exact f32 Q/O parity (< 1e-4 vs f32 quantized ref) across INT8/FP8, f16/f32 scales, D=64/128, GQA 4:1 & 8:1
   (run-torch-case! sess py-bin tmp-dir "int8_f32_sf16_d128_gqa4" "int8" "f32" "f16" 4 16 4 128 8 "0,1,17,125" 0 11 0)
   (run-torch-case! sess py-bin tmp-dir "fp8_f32_sf16_d128_gqa4"  "fp8"  "f32" "f16" 4 16 4 128 8 "0,1,17,125" 0 12 0)

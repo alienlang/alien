@@ -1048,19 +1048,12 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - Large NCCL sizes (`1 MB` / `16 MB` / `64 MB`): both route through NCCL (`0.963x-1.064x`; Alien leads 5, ties 2, PyTorch leads 11 with a `<4%` edge on `W=4` `1 MB` ReduceScatter `0.963x` and `W=4` AllReduce `0.978x-0.984x`).
 - **2xA100-SXM4-80GB Full-Range PCIe Collectives + Fused `AllReduce+RMSNorm` (`22/22` wins vs PyTorch `2.8.0+cu128` / NCCL `2.27.3`, [`results_a100_2x80g_multigpu_colls.json`](../../bench/ml/results/results_a100_2x80g_multigpu_colls.json))**:
   - Vectorized `v4.u32` P2P (`4 KB..512 KB` AR, **1.061x-1.334x**), adaptive-CTA `RtDmaCap` Host-SHM DMA (`64 KB..64 MB` AG/RS & `1 MB..64 MB` AR, **1.078x-1.533x**, up to `4.853 GB/s` busbw), and single-kernel CUDA-Graph `NCCL_ALLREDUCE_RMSNORM_CAPTURE` (`1x4096..16x8192`, **1.126x-1.808x** vs zero-copy out-of-place `libnccl_oop_2.27.3` + `F.rms_norm`).
-- **Single-GPU A100-SXM4-80GB BF16 / INT8 / FP8 PagedAttention Flash-Decode (`27/27` decisive wins vs PyTorch `2.8.0+cu128` SDPA `FLASH_ATTENTION` CUDA Graph, [`results_a100_kv_quant_decode.json`](../../bench/ml/results/results_a100_kv_quant_decode.json))**:
-  - `9` GQA shapes (`Hq=32, Hkv=8, D=128`, `B in {1, 4, 8}`, `Tkv in {2048..32768}`, 3-pass median CUDA Graph GPU events):
-    - **BF16 speedup vs PyTorch SDPA CUDA Graph:** **1.051x-1.808x** across all `9/9` shapes.
-    - **BF16 peak bandwidth:** **1,591.2 GB/s** on `B4_T16384`.
-    - **INT8 speedup vs dense BF16 PyTorch CUDA Graph:** **1.58x-2.07x** across all `9/9` shapes.
-    - **INT8 speedup vs PyTorch eager:** **1.78x-7.98x** across all `9/9` shapes.
-    - **INT8 peak bandwidth:** **1,341.6 GB/s** on `B4_T16384`.
-    - **INT8 accuracy:** `cos >= 0.99999` vs full BF16 reference.
-    - **INT8 quantized parity:** within `max(1.01 ULP, 1e-4)` vs BF16-rounded quantize/dequantize reference.
-    - **FP8-E4M3FN speedup vs dense BF16 PyTorch CUDA Graph:** **1.50x-2.02x** across all `9/9` shapes.
-    - **FP8-E4M3FN peak bandwidth:** **1,326.3 GB/s** on `B4_T16384`.
-    - **FP8-E4M3FN accuracy:** `cos >= 0.99964` vs full BF16 reference.
-    - **FP8-E4M3FN quantized parity:** within `max(1.01 ULP, 1e-4)` vs BF16-rounded quantize/dequantize reference.
+- **Single-GPU A100-SXM4-80GB BF16 / INT8 / FP8 PagedAttention Flash-Decode (`27/27` wins vs official PyPI PyTorch `2.11.0+cu128` Dense BF16 SDPA `FLASH_ATTENTION` CUDA Graph, [`results_a100_kv_quant_decode.json`](../../bench/ml/results/results_a100_kv_quant_decode.json))**:
+  - `9` GQA shapes (`Hq=32, Hkv=8, D=128`, `B in {1, 4, 8}`, `Tkv in {2048..32768}`, `A-B-B-A` CUDA Graph GPU events with the previous kernels as a second baseline, TF32 off):
+    - **BF16 vs dense BF16 PyTorch CUDA Graph:** **1.053x-1.424x** across `9/9` shapes (peak **1,589.0 GB/s**).
+    - **INT8 (`sf16`, ~2x KV compression):** **1.585x-1.849x** vs PyTorch CUDA Graph, **1.107x-1.203x** vs the previous kernels (peak **1,340.8 GB/s**; `cos >= 0.99999`).
+    - **FP8-E4M3FN (`sf16`, ~2x KV compression):** **1.477x-1.717x** vs PyTorch CUDA Graph, **1.043x-1.069x** vs the previous kernels (peak **1,300.4 GB/s**; `cos >= 0.99964`).
+    - In the quantized decode a zero softmax weight is no longer multiplied by the value scale, so a `-inf` logit token with a NaN or Inf scale cannot reach the output (all four decode layouts, BF16 and F32).
 - **Llama-3 8B `BF16` Tensor Parallel (`10/10` wins)**:
   - `TP2` (`1.07x-1.21x` across all 5 cells): `B=1` `8.85` vs `9.72 ms`, `B=8` `10.22` vs `12.32 ms`, `B=32` `15.36` vs `17.94 ms`, `S=128` `30.24` vs `34.43 ms`, `S=512` `104.01` vs `111.41 ms`.
   - `TP4` decode: `B=1` `7.11` vs `10.72 ms` (**1.51x**), `B=8` `10.01` vs `37.04 ms` (**3.70x**), `B=32` `19.01` vs `43.18 ms` (**2.27x**).

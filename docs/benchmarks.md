@@ -1126,68 +1126,34 @@ Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs
 - **AllGather & ReduceScatter (`64 KB..64 MB`, `10/10` wins, `1.078x-1.506x`):** adaptive-CTA `RtDmaCap` beats NCCL across both sub-1MB (`64 KB` AG `28.23` vs `32.07 us` [**1.136x**], `256 KB` AG `58.20` vs `71.27 us` [**1.225x**], `64 KB` RS `29.27` vs `32.37 us` [**1.106x**], `256 KB` RS `58.74` vs `69.14 us` [**1.177x**]) and `1 MB..64 MB` (`64 MB` AG `7,213.84` vs `10,858.19 us` [**1.505x**], `64 MB` RS `7,250.13` vs `10,919.86 us` [**1.506x**]).
 - **CUDA-Graph Fused `AllReduce+Residual+RMSNorm` (`NCCL_ALLREDUCE_RMSNORM_CAPTURE`, `4/4` wins, `1.126x-1.808x`):** matched 10-distinct-buffer continuous GPU CUDA-event window against zero-copy out-of-place `libnccl_oop_2.27.3` + `add_` + `F.rms_norm` (`1x4096` `20.04` vs `32.34 us` [**1.614x**], `8x4096` `39.47` vs `71.36 us` [**1.808x**], `32x4096` `115.14` vs `137.32 us` [**1.193x**], `16x8192` `114.81` vs `129.23 us` [**1.126x**]).
 
-**Single-GPU A100-SXM4-80GB BF16 / INT8 / FP8 PagedAttention Flash-Decode (`27/27` decisive wins vs PyTorch `2.8.0+cu128` SDPA `FLASH_ATTENTION` CUDA Graph; raw JSON: [`bench/ml/results/results_a100_kv_quant_decode.json`](../bench/ml/results/results_a100_kv_quant_decode.json)):**
-- GQA `Hq=32, Hkv=8, D=128` across `9` shapes (`B=1 x Tkv in {2048, 8192, 16384, 32768}`, `B=4 x {2048, 8192, 16384}`, `B=8 x {2048, 8192}`; 3-pass median GPU CUDA-event timing inside 100x CUDA Graph, non-constant `FILL_RAND` KV pools, explicit output zeroing).
+**Single-GPU A100-SXM4-80GB BF16 / INT8 / FP8 PagedAttention Flash-Decode (`27/27` wins vs official PyPI PyTorch `2.11.0+cu128` Dense BF16 SDPA `FLASH_ATTENTION` CUDA Graph; raw JSON: [`bench/ml/results/results_a100_kv_quant_decode.json`](../bench/ml/results/results_a100_kv_quant_decode.json), kernel checks: [`a100/results_a100_kv_quant_decode_kernel_checks.json`](../bench/ml/results/a100/results_a100_kv_quant_decode_kernel_checks.json)):**
+- GQA `Hq=32, Hkv=8, D=128` across `9` shapes (`B=1 x Tkv in {2048, 8192, 16384, 32768}`, `B=4 x {2048, 8192, 16384}`, `B=8 x {2048, 8192}`). Pure GPU CUDA-event timing inside 100x CUDA Graphs, `5` trials/pass, passes `PT1 -> BASE1 -> ALN1 -> ALN2 -> BASE2 -> PT2` (`BASE` is the daemon with the previous kernels). SM clocks are warmed before every pass, the two pass medians of the PyTorch CUDA Graph arm and of every Alien arm differ by at most `3.2%` (PyTorch eager timings are recorded per pass, are not drift gated and carry no claim), and the median SM clock under the software power cap was `1357/1365 MHz` in the PyTorch passes and `1410 MHz` in the Alien passes.
+- TF32 is off on both arms: read back live on PyTorch; set on Alien (`SET_TF32 0`, `ALIEN_ML_TF32` removed), which has no readback. The PyTorch wheel (`11,677` files, `3,472` `.pyc`) is verified before import. Alien BF16 vs PyTorch Dense BF16 is dense BF16 on both sides; Alien INT8/FP8 compares a ~2x-compressed quantized paged KV cache against PyTorch's dense BF16 FA2 SDPA.
 - **2-warp D-split `D=128` BF16:**
-  - **Speedup vs PyTorch SDPA CUDA Graph:** **1.051x-1.808x** (`9/9` decisive wins).
-  - **Peak bandwidth:** **1,591.2 GB/s** on `B4_T16384`.
-  - **Registers (`sm_80/86/89`, `ptxas 12.8.93`):** `74` regs.
-  - **Registers (`sm_90/100`, `ptxas 12.8.93`):** `78` regs.
-  - **Shared memory:** `1.5 KB` SMEM.
-  - **Occupancy:** `12 CTAs/SM`.
-  - **Spills (`sm_80/86/89/90/100`):** `0` spills.
-  - **`B1_T2048` speedup:** **1.808x** vs PyTorch CG (**11.88 us** vs `21.48 us`).
-  - **`B1_T8192` speedup:** **1.540x** vs PyTorch CG (**23.87 us** vs `36.77 us`).
-  - **`B1_T8192` bandwidth:** **1,405.7 GB/s**.
-  - **`B1_T32768` speedup:** **1.131x** vs PyTorch CG (**92.58 us** vs `104.70 us`).
-  - **`B1_T32768` bandwidth:** **1,449.8 GB/s**.
-  - **`B4_T8192` speedup:** **1.051x** vs PyTorch CG (**91.01 us** vs `95.67 us`).
-  - **`B4_T8192` bandwidth:** **1,474.8 GB/s**.
-  - **`B4_T16384` speedup:** **1.058x** vs PyTorch CG (**168.70 us** vs `178.48 us`).
-  - **`B4_T16384` bandwidth:** **1,591.2 GB/s**.
-  - **`B8_T2048` speedup:** **1.065x** vs PyTorch CG (**51.70 us** vs `55.08 us`).
-  - **`B8_T2048` bandwidth:** **1,298.0 GB/s**.
-  - **`B8_T8192` speedup:** **1.053x** vs PyTorch CG (**168.76 us** vs `177.73 us`).
-  - **`B8_T8192` bandwidth:** **1,590.6 GB/s**.
-- **2-warp D-split `D=128` INT8:**
-  - **Speedup vs dense BF16 PyTorch CG:** **1.58x-2.07x** (`9/9` wins).
-  - **Peak bandwidth:** **1,341.6 GB/s** on `B4_T16384`.
-  - **Registers (`sm_80`, `ptxas 12.8.93`, `f16` scales):** `62` regs.
-  - **Registers (`sm_80`, `ptxas 12.8.93`, `f32` scales):** `61` regs.
-  - **Registers (5-arch range, `ptxas 12.8.93`):** `58-64` regs across `sm_80/86/89/90/100`.
-  - **Shared memory:** `3.5 KB` SMEM.
-  - **Occupancy:** `16 CTAs/SM`.
-  - **Spills (`sm_80/86/89/90/100`):** `0` spills.
+  - **Speedup vs PyTorch CUDA Graph:** **1.053x-1.424x** (`9/9` WIN).
+  - **Peak bandwidth:** **1,589.0 GB/s** on `B8_T8192`.
+  - **`B1_T2048` speedup:** **1.424x** vs PyTorch CG (**12.45 us** vs `17.73 us`, `674.0 GB/s`).
+  - **`B1_T8192` speedup:** **1.292x** vs PyTorch CG (**23.63 us** vs `30.53 us`, `1,419.9 GB/s`).
+  - **`B8_T8192` speedup:** **1.053x** vs PyTorch CG (**168.93 us** vs `177.82 us`, `1,589.0 GB/s`).
+- **2-warp D-split `D=128` INT8 (`sf16`, ~2x KV compression):**
+  - **Speedup vs dense BF16 PyTorch CUDA Graph:** **1.585x-1.849x** (`9/9` WIN).
+  - **Speedup vs the previous Alien kernels (same run):** **1.107x-1.203x** (**10.7%-20.3%** faster).
+  - **Peak bandwidth:** **1,340.8 GB/s** on `B8_T8192`.
+  - **Registers / SMEM / Occupancy (`sm_80`, CUDA 12.8 & 13.0):** `79` regs (`sf16`), `3,072 B` SMEM, `12 CTAs/SM`, `0` spills.
   - **Accuracy:** `cos >= 0.99999` vs full BF16 reference.
-  - **Quantized parity:** within `max(1.01 ULP, 1e-4)` vs BF16-rounded quantize/dequantize reference.
-  - **`B1_T2048` speedup:** **2.07x** vs PyTorch CG (**10.36 us** vs `21.48 us`).
-  - **`B1_T32768` speedup:** **1.84x** vs PyTorch CG (**56.98 us** vs `104.70 us`).
-  - **`B1_T32768` bandwidth:** **1,196.2 GB/s**.
-  - **`B4_T16384` speedup:** **1.76x** vs PyTorch CG (**101.61 us** vs `178.48 us`).
-  - **`B4_T16384` bandwidth:** **1,341.6 GB/s**.
-  - **`B8_T2048` speedup:** **1.74x** vs PyTorch CG (**31.72 us** vs `55.08 us`).
-  - **`B8_T2048` bandwidth:** **1,074.4 GB/s**.
-  - **`B8_T8192` speedup:** **1.74x** vs PyTorch CG (**101.89 us** vs `177.73 us`).
-  - **`B8_T8192` bandwidth:** **1,337.9 GB/s**.
-- **2-warp D-split `D=128` FP8-E4M3FN:**
-  - **Speedup vs dense BF16 PyTorch CG:** **1.50x-2.02x** (`9/9` wins).
-  - **Peak bandwidth:** **1,326.3 GB/s** on `B4_T16384`.
-  - **Registers (`sm_80`, `ptxas 12.8.93`):** `58` regs.
-  - **Registers (5-arch range, `ptxas 12.8.93`):** `56-61` regs across `sm_80/86/89/90/100`.
-  - **Shared memory:** `3.5 KB` SMEM.
-  - **Occupancy:** `16 CTAs/SM`.
-  - **Spills (`sm_80/86/89/90/100`):** `0` spills.
+  - **`B1_T2048` speedup:** **1.734x** vs PyTorch CG (**10.22 us** vs `17.73 us`, `416.8 GB/s`).
+  - **`B1_T32768` speedup:** **1.754x** vs PyTorch CG (**57.73 us** vs `101.28 us`, `1,180.7 GB/s`).
+  - **`B4_T2048` speedup:** **1.585x** vs PyTorch CG (**16.66 us** vs `26.42 us`, `1,022.5 GB/s`).
+  - **`B8_T8192` speedup:** **1.749x** vs PyTorch CG (**101.66 us** vs `177.82 us`, `1,340.8 GB/s`).
+- **2-warp D-split `D=128` FP8-E4M3FN (`sf16`, ~2x KV compression):**
+  - **Speedup vs dense BF16 PyTorch CUDA Graph:** **1.477x-1.717x** (`9/9` WIN).
+  - **Speedup vs the previous Alien kernels (same run):** **1.043x-1.069x** (**4.3%-6.9%** faster).
+  - **Peak bandwidth:** **1,300.4 GB/s** on `B8_T8192`.
+  - **Registers / SMEM / Occupancy (`sm_80`, CUDA 12.8 & 13.0):** `80` regs (`sf16`), `3,072 B` SMEM, `12 CTAs/SM`, `0` spills.
   - **Accuracy:** `cos >= 0.99964` vs full BF16 reference.
-  - **Quantized parity:** within `max(1.01 ULP, 1e-4)` vs BF16-rounded quantize/dequantize reference.
-  - **`B1_T2048` speedup:** **2.02x** vs PyTorch CG (**10.66 us** vs `21.48 us`).
-  - **`B1_T32768` speedup:** **1.83x** vs PyTorch CG (**57.18 us** vs `104.70 us`).
-  - **`B1_T32768` bandwidth:** **1,192.0 GB/s**.
-  - **`B4_T16384` speedup:** **1.74x** vs PyTorch CG (**102.78 us** vs `178.48 us`).
-  - **`B4_T16384` bandwidth:** **1,326.3 GB/s**.
-  - **`B8_T2048` speedup:** **1.72x** vs PyTorch CG (**31.95 us** vs `55.08 us`).
-  - **`B8_T2048` bandwidth:** **1,066.6 GB/s**.
-  - **`B8_T8192` speedup:** **1.72x** vs PyTorch CG (**103.28 us** vs `177.73 us`).
-  - **`B8_T8192` bandwidth:** **1,319.9 GB/s**.
+  - **`B1_T2048` speedup:** **1.682x** vs PyTorch CG (**10.54 us** vs `17.73 us`, `404.2 GB/s`).
+  - **`B1_T32768` speedup:** **1.717x** vs PyTorch CG (**58.99 us** vs `101.28 us`, `1,155.3 GB/s`).
+  - **`B8_T8192` speedup:** **1.696x** vs PyTorch CG (**104.82 us** vs `177.82 us`, `1,300.4 GB/s`).
 
 ### 5.4 NVIDIA A100 RecSys & 16-Bit Sequence-Op Benchmarks
 

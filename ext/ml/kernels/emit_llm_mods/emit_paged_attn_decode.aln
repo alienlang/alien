@@ -517,7 +517,8 @@ Z@f2+u+uaccw,U%d[gfo,%egfo,%f]]"
                 (gt/gn "?={u%aungv,[
 L__hr,u+u+urow,%a
 ?==uuvp,U1[
-L__inv,fXf==f%bF$0,F$0,+f/F$1,%b
+L__lz,b==f%bF$0,
+L__inv,fXfb__lz,F$0,+f/F$1,%b
 L__oa,wPwout,+wL+w++wLCwuu__hr,U7Cwuud0,U1%c][
 L__bi,w+w+mwuu__hr,unp,Cwuu%d
 L__bo,w+wLw__bi,U2
@@ -531,8 +532,8 @@ L__ta,wPwtmp,+wL+w++wLw__bi,U7Cwuud0,U2%f]]_"
                       (lambda ((j i64)) -> (list any)
                         (let ((o0 (cg/c-ra-get 'f32 "o" (fx+ (fx* j 4) ho))) (o1 (cg/c-ra-get 'f32 "o" (fx+ (fx+ (fx* j 4) 2) ho))))
                           (gt/g4 "Q[
-Tgh%aE+f.%bf__inv,
-TghPw__oa,W%cE+f.%df__inv,]"
+Tgh%aEXfb__lz,F$0,+f.%bf__inv,
+TghPw__oa,W%cEXfb__lz,F$0,+f.%df__inv,]"
                             (if (fx= j 0) (cg/c-var 'u64 "__oa") (gt/g1 "Pw__oa,W%a"
                                                                    (fx* j 4)))
                             o0

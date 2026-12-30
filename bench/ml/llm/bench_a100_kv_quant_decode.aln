@@ -4,8 +4,8 @@
 ;;; Alien FP8-E4M3FN-KV Flash-Decode (sf16, ~2x KV-cache memory compression), and
 ;;; Alien BF16 PagedAttention Flash-Decode on Llama-3-8B GQA (Hq=32, Hkv=8, D=128)
 ;;; across B={1,4,8}, Tkv={2048,8192,16384,32768} inside 100x-amortized CUDA Graphs,
-;;; timed via pure GPU CUDA events (last_batch_ms / reps) to match the rival
-;;; PyTorch 2.8 Dense BF16 SDPA (FlashAttention-2 CGraph + Eager) harness.
+;;; timed via pure GPU CUDA events (last_batch_ms / reps) with TF32 disabled to match
+;;; the official PyPI PyTorch 2.11.0+cu128 Dense BF16 SDPA (FlashAttention-2 CGraph + Eager) harness.
 ;;; Every benchmark case populates BF16, INT8, and FP8 KV pools with real deterministic
 ;;; random K & V tensors (FILL_RAND bf16 -> pa-kv-write! / kvq-write-int8! / kvq-write-fp8!)
 ;;; before timing, and verifies non-zero finite output L2 norm and strict cosine parity.
@@ -98,14 +98,34 @@
         (m! "int8" (kvq/kvq-decode-int8! sess out q kc vc ks vs bt cl b hq hkv d 16 mb sc)))
       (cap-kvq! sess is-fp8 out q kc vc ks vs bt cl b hq hkv d mb sc (fx- reps 1)))))
 
-;; Median of 3 f64 measurements.
-(def- med3 ((a f64) (b f64) (c f64)) -> f64
-  (cond
-    ((and (not (f64> a b)) (not (f64> b c))) b)
-    ((and (not (f64> c b)) (not (f64> b a))) b)
-    ((and (not (f64> b a)) (not (f64> a c))) a)
-    ((and (not (f64> c a)) (not (f64> a b))) a)
-    (t c)))
+;; Formats an f64 list as a JSON array with 3 decimal places.
+(def- f3 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 1000.0) 0.5)))
+         (w (fx/ sc 1000)) (fr (fxmod sc 1000))
+         (fs (str fr)) (pad (fx- 3 (len fs))))
+    (cat (if neg "-" "") (str w) "." (if (fx> pad 0) (cat (sub "000" 0 pad) fs) fs))))
+
+;; Formats a list of f64 trials as a JSON array string.
+(def- f3-list-json ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
+    (f3-list-json (cdr xs) (cons (f3 (car xs)) acc))))
+
+;; Inserts x into an ascending f64 list.
+(def- ins-f64 ((x f64) (ys (list f64))) -> (list f64)
+  (cond ((null ys) (list x))
+        ((not (f64> x (car ys))) (cons x ys))
+        (t (cons (car ys) (ins-f64 x (cdr ys))))))
+
+;; Sorts an f64 list ascending.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+;; Exact median of a non-empty f64 list.
+(def- med-f64 ((xs (list f64))) -> f64
+  (let* ((sv (sort-f64 xs nil)) (n (length sv)) (h (fx/ n 2)))
+    (if (fx= (fxmod n 2) 1) (nth h sv)
+      (f64* 0.5 (f64+ (nth (fx- h 1) sv) (nth h sv))))))
 
 ;; Measures one CUDA Graph replay using pure GPU CUDA-event elapsed time (last_batch_ms * 1000 / reps).
 (def- cg-event-us! ((sess rt/RtSession) (gid i64) (reps i64)) -> f64 (!io !net !try)
@@ -115,13 +135,15 @@
       (error (cat "invalid GPU event last_batch_ms=" (str ms)))
       (f64/ (f64* ms 1000.0) (f64 reps)))))
 
-;; Times a reps-amortized CUDA Graph over 3 GPU-event passes after warmup and returns median us/call.
-(def- time-cg-us! ((sess rt/RtSession) (gid i64) (reps i64)) -> f64 (!io !net !try)
+;; Collects n GPU-event timing trials (in chronological order) for a reps-amortized CUDA Graph.
+(def- collect-cg-trials! ((sess rt/RtSession) (gid i64) (reps i64) (rem i64) (acc (list f64))) -> (list f64) (!io !net !try)
+  (if (fx<= rem 0) (reverse acc)
+    (collect-cg-trials! sess gid reps (fx- rem 1) (cons (cg-event-us! sess gid reps) acc))))
+
+;; Warms up and times a reps-amortized CUDA Graph over `trials` GPU-event passes, returning raw trial us list.
+(def- time-cg-trials! ((sess rt/RtSession) (gid i64) (reps i64) (trials i64)) -> (list f64) (!io !net !try)
   (m! "w0" (cg/cg-run! sess gid t 20))
-  (let* ((d1 (cg-event-us! sess gid reps))
-         (d2 (cg-event-us! sess gid reps))
-         (d3 (cg-event-us! sess gid reps)))
-    (med3 d1 d2 d3)))
+  (collect-cg-trials! sess gid reps trials nil))
 
 ;; Runs strict numerical parity check on B=1, Hq=32, Hkv=8, D=128, Tkv=512 (non-constant FILL_RAND inputs).
 (def- check-parity! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
@@ -170,7 +192,7 @@
 ;; Benchmarks one (name, B, Hq, Hkv, D, Tkv) shape for Alien BF16, INT8-KV, and FP8-KV Flash-Decode.
 ;; Initializes all three KV pools with real random K & V via pa-kv-write! / kvq-write-int8! / kvq-write-fp8!
 ;; before timing, uses pure GPU CUDA-event timing (last_batch_ms / reps), and verifies non-zero outputs.
-(def- bench-shape! ((sess rt/RtSession) (nm str) (b i64) (hq i64) (hkv i64) (d i64) (tkv i64)) -> str (!io !fs !net !try)
+(def- bench-shape! ((sess rt/RtSession) (nm str) (b i64) (hq i64) (hkv i64) (d i64) (tkv i64) (trials i64)) -> str (!io !fs !net !try)
   (let* ((bs 16)
          (mb (fx/ tkv bs))
          (nblks (fx* b mb))
@@ -214,7 +236,8 @@
          (g-bf (m! "e0" (cg/cg-end! sess)))
          (_clr0 (m! "clr0" (rt/rt-rpc sess (cat "COPY_INTO " (str z-out) " " (str o-bf)))))
          (_sc0 (m! "sc0" (rt/rt-sync sess)))
-         (us-bf (time-cg-us! sess g-bf reps))
+         (ts-bf (time-cg-trials! sess g-bf reps trials))
+         (us-bf (med-f64 ts-bf))
          (_fg0 (m! "fg0" (cg/cg-free! sess g-bf)))
          ;; Warmup + capture + clear out + GPU-event time INT8
          (_w1 (m! "wi0" (kvq/kvq-decode-int8! sess o-i8 q-h
@@ -228,7 +251,8 @@
          (g-i8 (m! "e1" (cg/cg-end! sess)))
          (_clr1 (m! "clr1" (rt/rt-rpc sess (cat "COPY_INTO " (str z-out) " " (str o-i8)))))
          (_sc1 (m! "sc1" (rt/rt-sync sess)))
-         (us-i8 (time-cg-us! sess g-i8 reps))
+         (ts-i8 (time-cg-trials! sess g-i8 reps trials))
+         (us-i8 (med-f64 ts-i8))
          (_fg1 (m! "fg1" (cg/cg-free! sess g-i8)))
          ;; Warmup + capture + clear out + GPU-event time FP8
          (_w2 (m! "wf0" (kvq/kvq-decode-fp8! sess o-f8 q-h
@@ -242,7 +266,8 @@
          (g-f8 (m! "e2" (cg/cg-end! sess)))
          (_clr2 (m! "clr2" (rt/rt-rpc sess (cat "COPY_INTO " (str z-out) " " (str o-f8)))))
          (_sc2 (m! "sc2" (rt/rt-sync sess)))
-         (us-f8 (time-cg-us! sess g-f8 reps))
+         (ts-f8 (time-cg-trials! sess g-f8 reps trials))
+         (us-f8 (med-f64 ts-f8))
          (_fg2 (m! "fg2" (cg/cg-free! sess g-f8)))
          (_fz (m! "fz" (rt/rt-free sess z-out)))
          ;; Verify non-zero finite outputs, strict rel_l2, and INT8/FP8 cosine parity on freshly timed outputs
@@ -276,36 +301,49 @@
     (cat "{\"name\":\"" nm "\",\"B\":" (str b) ",\"Hq\":" (str hq) ",\"Hkv\":" (str hkv)
          ",\"D\":" (str d) ",\"Tkv\":" (str tkv)
          ",\"bf16_us\":" (f2 us-bf) ",\"bf16_gbs\":" (f2 bw-bf) ",\"bf16_l2\":" (f2 (at si8 2))
+         ",\"bf16_trials_us\":" (f3-list-json ts-bf nil)
          ",\"int8_us\":" (f2 us-i8) ",\"int8_gbs\":" (f2 bw-i8) ",\"int8_cos\":" (f5 (at si8 0))
-         ",\"fp8_us\":" (f2 us-f8) ",\"fp8_gbs\":" (f2 bw-f8) ",\"fp8_cos\":" (f5 (at sf8 0)) "}")))
+         ",\"int8_rel_l2\":" (f5 (at si8 1)) ",\"int8_trials_us\":" (f3-list-json ts-i8 nil)
+         ",\"fp8_us\":" (f2 us-f8) ",\"fp8_gbs\":" (f2 bw-f8) ",\"fp8_cos\":" (f5 (at sf8 0))
+         ",\"fp8_rel_l2\":" (f5 (at sf8 1)) ",\"fp8_trials_us\":" (f3-list-json ts-f8 nil) "}")))
 
 ;; Entry point for matched A100 INT8/FP8/BF16 KV-Quant Flash-Decode benchmark.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((av (sys-argv))
          (rt-bin (carg av "--rt" (sh/getenv-or "ALIEN_ML_RT" "ext/ml/build/alien-ml-rt")))
          (out-json (carg av "--out-json" ""))
+         (trials-s (carg av "--trials" "5"))
+         (trials-v (s/parse-int-strict trials-s))
+         (trials (if (or (null trials-v) (fx<= trials-v 0)) 5 trials-v))
          (sess (m! "st" (rt/rt-start rt-bin "cuda")))
+         (_tf32 (m! "tf32" (rt/rt-set-tf32 sess nil)))
          (info (m! "in" (rt/rt-info sess)))
          (dev (get-or info "device_name" "unknown"))
          (sm (get-or info "sm_arch" "unknown")))
-    (print (cat "[ALN-KVQ] GPU=" dev " (" sm ") Llama-3-8B GQA Hq=32 Hkv=8 D=128 (f16 scales, ~2x KV compression vs Dense BF16, 100x CUDA Graph, GPU CUDA-event timing)"))
+    (print (cat "[ALN-KVQ] GPU=" dev " (" sm ") tf32=false trials=" (str trials) " Llama-3-8B GQA Hq=32 Hkv=8 D=128 (f16 scales, ~2x KV compression vs Dense BF16, 100x CUDA Graph, GPU CUDA-event timing)"))
     (check-parity! sess)
-    (let* ((r1 (bench-shape! sess "B1_T2048"  1 32 8 128 2048))
-           (r2 (bench-shape! sess "B1_T8192"  1 32 8 128 8192))
-           (r3 (bench-shape! sess "B1_T16384" 1 32 8 128 16384))
-           (r4 (bench-shape! sess "B1_T32768" 1 32 8 128 32768))
-           (r5 (bench-shape! sess "B4_T2048"  4 32 8 128 2048))
-           (r6 (bench-shape! sess "B4_T8192"  4 32 8 128 8192))
-           (r7 (bench-shape! sess "B4_T16384" 4 32 8 128 16384))
-           (r8 (bench-shape! sess "B8_T2048"  8 32 8 128 2048))
-           (r9 (bench-shape! sess "B8_T8192"  8 32 8 128 8192))
+    ;; Discarded clock warm-up: the first timed shape must not run at a ramping SM clock.
+    (bench-shape! sess "warmup" 8 32 8 128 8192 trials)
+    (let* ((r1 (bench-shape! sess "B1_T2048"  1 32 8 128 2048 trials))
+           (r2 (bench-shape! sess "B1_T8192"  1 32 8 128 8192 trials))
+           (r3 (bench-shape! sess "B1_T16384" 1 32 8 128 16384 trials))
+           (r4 (bench-shape! sess "B1_T32768" 1 32 8 128 32768 trials))
+           (r5 (bench-shape! sess "B4_T2048"  4 32 8 128 2048 trials))
+           (r6 (bench-shape! sess "B4_T8192"  4 32 8 128 8192 trials))
+           (r7 (bench-shape! sess "B4_T16384" 4 32 8 128 16384 trials))
+           (r8 (bench-shape! sess "B8_T2048"  8 32 8 128 2048 trials))
+           (r9 (bench-shape! sess "B8_T8192"  8 32 8 128 8192 trials))
+           (ah-s (get-or (m! "in2" (rt/rt-info sess)) "active_handles" "-1"))
+           (ah (let ((v (s/parse-int-strict ah-s))) (if (null v) -1 v)))
            (js (cat "{\"framework\":\"alien_ml_kv_quant\",\"timing\":\"cuda_event_last_batch_ms\""
-                    ",\"kv_init\":\"fill_rand_bf16_quantized\""
-                    ",\"rival\":\"PyTorch 2.8 Dense BF16 SDPA (FlashAttention-2 CGraph + Eager)\""
+                    ",\"kv_init\":\"fill_rand_bf16_quantized\",\"tf32_enabled\":false"
+                    ",\"active_handles_end\":" (str ah)
+                    ",\"trials\":" (str trials)
+                    ",\"rival\":\"PyTorch 2.11.0+cu128 Dense BF16 SDPA (FlashAttention-2 CGraph + Eager)\""
                     ",\"gpu\":\"" dev "\",\"sm_arch\":\"" sm
                     "\",\"shapes\":[" (string-join (list r1 r2 r3 r4 r5 r6 r7 r8 r9) ",") "]}\n")))
       (if (fx> (len out-json) 0)
         (progn (write-file out-json js) (print (cat "[ALN-KVQ] Written " out-json)))
         nil)
       (m! "sp" (rt/rt-stop sess))
-      0)))
+      (if (fx= ah 0) 0 1))))

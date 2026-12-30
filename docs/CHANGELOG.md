@@ -5,6 +5,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-29` (`28` complete days, `13,166` first-parent commits on `main` after the initial snapshot).
 
 ## Unreleased
+- **A100 (`sm_80`) KV-Quant Flash-Decode: faster INT8/FP8 kernels, certified against official PyTorch `2.11.0+cu128` (`emit_kv_quant_decode.aln`, `emit_paged_attn_decode.aln`, `bench/ml/llm/bench_a100_kv_quant_decode*`):** INT8->BF16x2 unpack drops from 12 to 8 instructions, K, V and scale loads overlap before the QK MMAs, and each `d128` block needs one CTA barrier. In the same run INT8 decode is `1.107x-1.203x` and FP8 `1.043x-1.069x` faster than the previous kernels; all `27/27` cells beat PyTorch (INT8 `1.585x-1.849x`, FP8 `1.477x-1.717x`, BF16 `1.053x-1.424x`). A token with a `-inf` logit and a NaN value scale no longer turns the quantized output into NaN.
 - **`alien-ir-verify` keeps a tag test through a lane fold:** The AArch64 GC-root checker now carries a flag-held
   fixnum test across binary operations that don't write NZCV, and the destination joins the tested registers when
   both inputs are fixnums on that outcome. A loop that tests a lane, ORs it into a proven accumulator and only

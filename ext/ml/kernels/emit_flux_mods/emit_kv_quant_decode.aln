@@ -25,16 +25,23 @@
         (if (fx< v 0) (error (cat "emit_kv_quant_decode: bad hex constant " digits)) (hex-from digits (fx+ i 1) (fx+ (fx* acc 16) v))))))
 
   ;; Unpacks 4 INT8 or finite-fast FP8-E4M3FN bytes in u32 src-e into 2 bf16x2 u32 vars lo-v, hi-v.
+  ;; INT8 uses 2 shared masks + 4 prmt with packed 0x0000C343 + 2 bf16x2 FMAs (8 inst vs 12; bit-exact for all 256 values).
   (def- unpack4-bf16x2 ((is-fp8 bool) (src-e any) (lo-v str) (hi-v str)) -> (list any)
     (if (not is-fp8)
-      (let* ((one (cg/c-lit 'u32 (hex "3F803F80"))) (c43 (cg/c-lit 'u32 (hex "43004300"))) (cc3 (cg/c-lit 'u32 (hex "C300C300")))
-            (do1 (lambda ((dst str) (sel i64)) -> (list any)
-                   (gt/gn "Q[
-L__u0,u~q%aU0U%b
-L__u1,u+uo+u&u__u0,U%c%d
-L__ux,u+uo+u&u__u0,U%e%f
-S%gu~tu__u1,%hu__ux,]" (list src-e sel (hex "007F007F") c43 (hex "00800080") cc3 dst one)))))
-        (cg/c-seq (list (do1 lo-v (hex "4140")) (do1 hi-v (hex "4342")))))
+      (let* ((one (cg/c-lit 'u32 (hex "3F803F80")))
+             (c43c3 (cg/c-lit 'u32 (hex "0000C343"))))
+        (gt/gn "Q[
+L__slo,u+u&%aU%b
+L__shi,u+u&%aU%c
+L__u1,u~qu__slo,%dU%e
+L__ux,u~qu__shi,%dU%f
+S%gu~tu__u1,%hu__ux,
+L__v1,u~qu__slo,%dU%i
+L__vx,u~qu__shi,%dU%j
+S%ku~tu__v1,%hu__vx,]"
+          (list src-e (hex "7F7F7F7F") (hex "80808080") c43c3
+                (hex "4140") (hex "5150") lo-v one
+                (hex "4342") (hex "5352") hi-v)))
       (let* ((csc (cg/c-lit 'u32 (hex "7B807B80"))) (csg (cg/c-lit 'u32 (hex "80008000")))
             (do1 (lambda ((dst str) (sel i64)) -> (list any)
                    (gt/gn "Q[
@@ -83,19 +90,31 @@ d%a'__sh,GhP%bp%c2Kh0
 S%df~hvh__sh,]" pred-e base-e idx-e dst-var)
       (gt/g4 "d%a%bGfP%cp%d4F$0," pred-e dst-var base-e idx-e)))
 
-  ;; Loads scale pair (ks0, ks1) or (vs0, vs1) at base-e + {0, 8*SC_ES} guarded by pk0, pk1.
-  (def- load-scale-pair ((sc-f16 bool) (d0 str) (d1 str) (p0 any) (p1 any) (base-e any)) -> (list any)
-    (if sc-f16
-      (gt/gn "Q[
+  ;; Loads scale pair (ks0, ks1) or (vs0, vs1) at base-e + {0, 8*SC_ES} guarded by pk0, pk1 (or unpredicated when fast=t).
+  (def- load-scale-pair ((sc-f16 bool) (fast bool) (d0 str) (d1 str) (p0 any) (p1 any) (base-e any)) -> (list any)
+    (cond
+      (fast
+       (if sc-f16
+         (gt/gn "Q[
+L__h0,hDh$z%a
+L__h1,hDh$zP%aW16
+S%bf~hvh__h0,
+S%cf~hvh__h1,]" (list base-e d0 d1))
+         (gt/gn "Q[
+S%afDf$z%b
+S%cfDf$zP%bW32]" (list d0 base-e d1))))
+      (sc-f16
+       (gt/gn "Q[
 L__h0,hKh0
 L__h1,hKh0
 d%a'__h0,$zh%bKh0
 d%c'__h1,$zhP%bW16Kh0
 S%df~hvh__h0,
-S%ef~hvh__h1,]" (list p0 base-e p1 d0 d1))
-      (gt/gn "Q[
+S%ef~hvh__h1,]" (list p0 base-e p1 d0 d1)))
+      (t
+       (gt/gn "Q[
 d%a%b$zf%cF$0,
-d%d%e$zfP%cW32F$0,]" (list p0 d0 base-e p1 d1))))
+d%d%e$zfP%cW32F$0,]" (list p0 d0 base-e p1 d1)))))
 
   ;; Emits KV-Quant sliding-window partition range setup & dead-CTA zero-out.
   (def- kvq-window-prologue ((bf16 bool) (d-val i64) (gc i64) (nthreads i64) (do-sync bool)) -> (list any)
@@ -119,6 +138,8 @@ Lbe,u+um+u++u.upidx,upb,upb,unblk,]"
       (if do-sync (cg/c-sync 0) (cg/c-seq nil))))
 
   ;; Emits softmax + v_scale folding + hi/lo P staging + O rescale + 4-MMA quantized PV pass.
+  ;; A zero softmax weight stays zero: it is not multiplied by the value scale, so the NaN or Inf scale of a token
+  ;; with -inf logit cannot reach the output (0 * NaN is NaN in IEEE 754).
   (def- kvq-mma-softmax-pv ((is-fp8 bool) (p-hi-off i64) (w0-only bool) (use-cta-sync bool)) -> (list any)
     (let ((ninf (gt/g1 "cfuU%a" (hex "FF800000")))
           (mask (cg/c-lit 'u32 (hex "FFFFFFFF")))
@@ -136,10 +157,10 @@ T@h%bvh__hs,
 L__lo,f+f-%aevh__hs,
 T@h+u+upsw,U%cEf__lo,]*d]" v (if (fx= o 0) psw (gt/g1 "+u+upsw,U%a" o)) (fx+ o p-hi-off) acc)))))))
                 (gt/g1 "Q[
-Swp00,f+f.fwp00,fvs0,
-Swp01,f+f.fwp01,fvs0,
-Swp10,f+f.fwp10,fvs1,
-Swp11,f+f.fwp11,fvs1,%a]" (go go pn po nil))))))
+Swp00,fXf==ffwp00,F$0,F$0,+f.fwp00,fvs0,
+Swp01,fXf==ffwp01,F$0,F$0,+f.fwp01,fvs0,
+Swp10,fXf==ffwp10,F$0,F$0,+f.fwp10,fvs1,
+Swp11,fXf==ffwp11,F$0,F$0,+f.fwp11,fvs1,%a]" (go go pn po nil))))))
       (gt/gn "Q[
 Lsk0,f+f.fsl2,fks0,
 Lsk1,f+f.fsl2,fks1,
@@ -204,19 +225,44 @@ L__pc,u~qguvc,%eguvd,%eU%f%g%h%i%j]"
                     (au/awq-mma-bf16 "o" b (cg/c-var 'u32 "fa0") (cg/c-var 'u32 "fa1") (cg/c-var 'u32 "fa2") (cg/c-var 'u32 "fa3") (cg/c-var 'u32 "bh0") (cg/c-var 'u32 "bh1"))
                     (au/awq-mma-bf16 "o" b (cg/c-var 'u32 "fa0") (cg/c-var 'u32 "fa1") (cg/c-var 'u32 "fa2") (cg/c-var 'u32 "fa3") (cg/c-var 'u32 "bl0") (cg/c-var 'u32 "bl1")))))))))))
 
-  ;; Emits predicated V-tile u32x2 loads (rows 0, 1, 8, 9) for quantized KV-Quant MMA decode.
-  (def- kvq-mma-load-v ((d-val i64)) -> (list any)
+  ;; Emits V-tile u32x2 loads (rows 0, 1, 8, 9) for quantized KV-Quant MMA decode (unpredicated L2::256B when fast=t).
+  (def- kvq-mma-load-v ((d-val i64) (fast bool)) -> (list any)
     (let ((vnames (list "va" "vb" "vc" "vd")) (vrows (list 0 1 8 9))
           (go (lambda (self ns rs acc)
                 (if (null ns) (cg/c-seq (reverse acc))
                   (let* ((nm (car ns)) (rv (car rs)) (off (fx* rv d-val))
                          (addr (if (fx= off 0) (cg/c-var 'u64 "rdv") (gt/g1 "Pwrdv,W%a" off)))
-                         (ti (gt/g1 "Ciu+u++uLutig,U1U%a" rv))
-                         (pv (gt/g1 "+b&=]i%ailorem,={i%airem," ti)))
-                    (self self (cdr ns) (cdr rs)
-                          (gt/g4 "[
-~d%a$gu2[s%b0s%b1]%c*d]" pv nm addr acc)))))))
+                         (slots (gt/g1 "[s%a0s%a1]" nm)))
+                    (if fast
+                      (self self (cdr ns) (cdr rs) (cons (cg/c-ldv 'global-nc-l2-256 'u32 2 slots addr) acc))
+                      (let* ((ti (gt/g1 "Ciu+u++uLutig,U1U%a" rv))
+                             (pv (gt/g1 "+b&=]i%ailorem,={i%airem," ti)))
+                        (self self (cdr ns) (cdr rs)
+                              (gt/g4 "[
+~d%a$gu2[s%b0s%b1]%c*d]" pv nm addr acc)))))))))
       (go go vnames vrows nil)))
+
+  ;; Emits overlapped K + V + scale loads for one 16-token block with unpredicated L2::256B fast path for full blocks.
+  (def- kvq-mma-load-kv ((d-val i64) (sc-f16 bool)) -> (list any)
+    (let* ((sc-es (if sc-f16 2 4))
+           (k-off (fx* 8 d-val))
+           (ks-base (gt/g1 "PPwks,wsbo,pugrp,%a" sc-es))
+           (vs-base (gt/g1 "PPwvs,wsbo,pugrp,%a" sc-es))
+           (pk0 (cg/c-var 'bool "pk0"))
+           (pk1 (cg/c-var 'bool "pk1")))
+      (gt/gn "?+b&=]iirem,I16={iilorem,I1[
+V$gu4[ska,0ska,1ska,2ska,3]wrdk,
+V$gu4[skb,0skb,1skb,2skb,3]Pwrdk,W%a%b%c%d][
+~dbpk0,$gu4[ska,0ska,1ska,2ska,3]wrdk,
+~dbpk1,$gu4[skb,0skb,1skb,2skb,3]Pwrdk,W%a%e%f%g]"
+        (list
+          k-off
+          (load-scale-pair sc-f16 t "ks0" "ks1" pk0 pk1 ks-base)
+          (kvq-mma-load-v d-val t)
+          (load-scale-pair sc-f16 t "vs0" "vs1" pk0 pk1 vs-base)
+          (load-scale-pair sc-f16 nil "ks0" "ks1" pk0 pk1 ks-base)
+          (kvq-mma-load-v d-val nil)
+          (load-scale-pair sc-f16 nil "vs0" "vs1" pk0 pk1 vs-base)))))
 
   ;; Builds alien_kvq_decode_{int8,fp8}_bf16_{sf16,sf32}_mma_d64 (4 warps, .minnctapersm 5).
   (def k-kvq-decode-mma-d64 ((is-fp8 bool) (sc-f16 bool)) -> cg/CabiKernel
@@ -277,7 +323,9 @@ Lfa2,uU0
 Lfa3,uU0
 Lsmpw,u+u+zsm_p,+uLuw,U8
 Lpsw,u+u+usmpw,+u++uLutig,U6+uLugrp,U1
-Lpsr,u+u+usmpw,+u++uLugrp,U5+uLutig,U2%e
+Lpsr,u+u+usmpw,+u++uLugrp,U5+uLutig,U2
+V@u4[sqr,0sqr,1sqr,2sqr,3]usmqr,
+V@u4[sqr,4sqr,5sqr,6sqr,7]+u+usmqr,U16%e
 &={uublk,ube,[
 Lphys,uCui+im+iMiphysn,I0Ciu+u-unblocks,U1
 Lt2,uAuuphys,uhkv,ukvh,
@@ -287,32 +335,28 @@ Lpk0,b+b&=]iCiuugrp,ilorem,={iCiuugrp,irem,
 Lpk1,b+b&=]iCiu+u+ugrp,U8ilorem,={iCiu+u+ugrp,U8irem,
 Lbo,wput2,1024
 Lsbo,wput2,%f
-Lrdk,wPPwkc,wbo,CwuAuutig,U16+uLugrp,U6%g
-~dbpk0,$gu4[ska,0ska,1ska,2ska,3]wrdk,
-~dbpk1,$gu4[skb,0skb,1skb,2skb,3]Pwrdk,W512
-V@u4[sqr,0sqr,1sqr,2sqr,3]usmqr,
-V@u4[sqr,4sqr,5sqr,6sqr,7]+u+usmqr,U16
+Lrdk,wPPwkc,wbo,CwuAuutig,U16+uLugrp,U6
+Lrdv,wPPwvc,wbo,CwuAuugrp,U8+uLutig,U7%g
+Lblkn,u+u+ublk,U4
+d={uublkn,ube,'physn,GiPwbt,p+u+ubmb,ublkn,4I0
 Sc0,fF$0,
 Sc1,fF$0,
 Sc2,fF$0,
-Sc3,fF$0,%h
-Lrdv,wPPwvc,wbo,CwuAuugrp,U8+uLutig,U7%i%j
-Lblkn,u+u+ublk,U4
-d={uublkn,ube,'physn,GiPwbt,p+u+ubmb,ublkn,4I0%k
+Sc3,fF$0,%h%i
 Sblk,uublkn,]
 B0
-Sl0,f+f+fl0,qfFfl0,U4U31%l
-Sl1,f+f+fl1,qfFfl1,U4U31%l
-Sl0,f+f+fl0,qfFfl0,U8U31%l
-Sl1,f+f+fl1,qfFfl1,U8U31%l
-Sl0,f+f+fl0,qfFfl0,U16U31%l
-Sl1,f+f+fl1,qfFfl1,U16U31%l
-Laccw,u+u+zsm_acc,+uLAuugrp,U8Au+uLutig,U1U64+u.uw,U512U2%m
+Sl0,f+f+fl0,qfFfl0,U4U31%j
+Sl1,f+f+fl1,qfFfl1,U4U31%j
+Sl0,f+f+fl0,qfFfl0,U8U31%j
+Sl1,f+f+fl1,qfFfl1,U8U31%j
+Sl0,f+f+fl0,qfFfl0,U16U31%j
+Sl1,f+f+fl1,qfFfl1,U16U31%j
+Laccw,u+u+zsm_acc,+uLAuugrp,U8Au+uLutig,U1U64+u.uw,U512U2%k
 Lpld,b==uugrp,U0
 Lmwo,u+uL+u++uLuw,U3+uLutig,U1U2
 ~ebpld,@f2+u+zsm_m,umwo,[fm0,fm1,]
 ~ebpld,@f2+u+zsm_l,umwo,[fl0,fl1,]
-B0%n]5"
+B0%l]5"
         (list
           name
           (kvq-dec-params)
@@ -320,8 +364,7 @@ B0%n]5"
           ninf
           (au/awq-unroll-n 16 (lambda ((i i64)) -> (list any) (gt/g1 "ro,f%aF$0," i)))
           (fx* 16 sc-es)
-          (load-scale-pair sc-f16 "ks0" "ks1" (cg/c-var 'bool "pk0") (cg/c-var 'bool "pk1") (gt/g1 "PPwks,wsbo,pugrp,%a"
-                                                                                              sc-es))
+          (kvq-mma-load-kv 64 sc-f16)
           (au/awq-unroll-n 4
             (lambda ((jj i64)) -> (list any)
               (gt/g4 "Q[%a%b
@@ -330,9 +373,6 @@ O6kkff[ufa0,ufa1,ufa2,ufa3,][guqr,%cguqr,%d][fc0,fc1,fc2,fc3,]['c0,'c1,'c2,'c3,]
                 (unpack4-bf16x2 is-fp8 (cg/c-ra-get 'u32 "kb" jj) "fa1" "fa3")
                 (fx* 2 jj)
                 (fx+ (fx* 2 jj) 1))))
-          (kvq-mma-load-v 64)
-          (load-scale-pair sc-f16 "vs0" "vs1" (cg/c-var 'bool "pk0") (cg/c-var 'bool "pk1") (gt/g1 "PPwvs,wsbo,pugrp,%a"
-                                                                                              sc-es))
           (kvq-mma-softmax-pv is-fp8 1024 nil nil)
           mask
           (au/awq-unroll-n 4
@@ -362,7 +402,8 @@ Z@f2+u+uaccw,U%d[gfo,%egfo,%f]]"
                 (gt/gn "?={u%aungv,[
 L__hr,u+u+urow,%a
 ?==uuvp,U1[
-L__inv,fXf==f%bF$0,F$0,+f/F$1,%b
+L__lz,b==f%bF$0,
+L__inv,fXfb__lz,F$0,+f/F$1,%b
 L__oa,wPwout,+wL+w++wLCwuu__hr,U7Cwuud0,U1%c][
 L__bi,w+w+mwuu__hr,unp,Cwuupslot,
 L__bo,w+wLw__bi,U2
@@ -376,8 +417,8 @@ L__ta,wPwtmp,+wL+w++wLw__bi,U7Cwuud0,U2%e]]_"
                       (lambda ((j i64)) -> (list any)
                         (let ((o0 (cg/c-ra-get 'f32 "o" (fx+ (fx* j 4) ho))) (o1 (cg/c-ra-get 'f32 "o" (fx+ (fx+ (fx* j 4) 2) ho))))
                           (gt/g4 "Q[
-Tgh%aE+f.%bf__inv,
-TghPw__oa,W%cE+f.%df__inv,]"
+Tgh%aEXfb__lz,F$0,+f.%bf__inv,
+TghPw__oa,W%cEXfb__lz,F$0,+f.%df__inv,]"
                             (if (fx= j 0) (cg/c-var 'u64 "__oa") (gt/g1 "Pw__oa,W%a"
                                                                    (fx* j 4)))
                             o0
@@ -402,12 +443,14 @@ Lgh,u+uLutig,U1
 Ld0,uAuugrp,U8+uLuw,U6
 Lp2,b+b&bpw0,==uugrp,U0%b%c]" mask (out-head 0) (out-head 1))))
 
-  ;; Builds alien_kvq_decode_{int8,fp8}_bf16_{sf16,sf32}_mma_d128 (2 warps = 64 threads, .minnctapersm 16).
+  ;; Builds alien_kvq_decode_{int8,fp8}_bf16_{sf16,sf32}_mma_d128 (2 warps = 64 threads, .minnctapersm 12).
+  ;; Keeps qr[0..7] permanently in registers (no sm_q), overlaps K+V+scale L2::256B loads before QK MMAs,
+  ;; double-buffers sm_c and splits sm_p per warp so each block executes only ONE CTA bar.sync 0.
   (def k-kvq-decode-mma-d128 ((is-fp8 bool) (sc-f16 bool)) -> cg/CabiKernel
     (let* ((sc-es (if sc-f16 2 4))
            (name (cat "alien_kvq_decode_" (if is-fp8 "fp8" "int8") "_bf16_" (if sc-f16 "sf16" "sf32") "_mma_d128"))
            (ninf (gt/g1 "cfuU%a" (hex "FF800000"))))
-      (gt/gn "~cN%a%b[64,1,1]_[Ysm_q,16,2048Ysm_c,16,1024Ysm_p,16,512][
+      (gt/gn "~cN%a%b[64,1,1]_[Ysm_c,16,2048Ysm_p,16,1024][
 Rqr,u8
 Rka,u4
 Rkb,u4
@@ -431,13 +474,11 @@ Lctx,iDiGPwcl,pub,4
 Lhq0,uAuukvh,ug,+uLunci,U3
 Lngv,u+um+u-ug,+uLunci,U3U8
 Lrow,uAuub,uhq,uhq0,
+Lw64,u+uLuw,U6
 Lrdqrow,wPPwq,p+u+urow,ugrp,256CwuAuutig,U32+uLuw,U7
 Lpg,b={uugrp,ungv,
 ~dbpg,Gu4[sqr,0sqr,1sqr,2sqr,3]wrdqrow,
-~dbpg,Gu4[sqr,4sqr,5sqr,6sqr,7]Pwrdqrow,W16
-Lsmq,u+u+zsm_q,+uLutx,U5
-Z@u4usmq,[guqr,0guqr,1guqr,2guqr,3]
-Z@u4+u+usmq,U16[guqr,4guqr,5guqr,6guqr,7]*c
+~dbpg,Gu4[sqr,4sqr,5sqr,6sqr,7]Pwrdqrow,W16*c
 Lbmb,u+u.ub,umbps,
 Lphysn,iI0
 d={uubb,ube,'physn,GiPwbt,p+u+ubmb,ubb,4I0
@@ -460,7 +501,12 @@ Lvs1,fF$0,
 Lfa0,uU0
 Lfa1,uU0
 Lfa2,uU0
-Lfa3,uU0%e
+Lfa3,uU0
+Lscw0,u+u++u+zsm_c,+uLuw,U9+uLulane,U4
+Lscr0,u+u++u+zsm_c,+uL+u^uw,U1U9+uLulane,U4
+Lsmpw,u+u+zsm_p,+uLuw,U8
+Lpsw,u+u+usmpw,+u++uLutig,U6+uLugrp,U1
+Lpsr,u+u+usmpw,+u++uLugrp,U5+uLutig,U2%e
 @blk,uubb,ube,U1[
 Lphys,uCui+im+iMiphysn,I0Ciu+u-unblocks,U1
 Lt2,uAuuphys,uhkv,ukvh,
@@ -470,30 +516,22 @@ Lpk0,b+b&=]iCiuugrp,ilorem,={iCiuugrp,irem,
 Lpk1,b+b&=]iCiu+u+ugrp,U8ilorem,={iCiu+u+ugrp,U8irem,
 Lbo,wput2,2048
 Lsbo,wput2,%f
-Lw64,u+uLuw,U6
-Lrdk,wPPwkc,wbo,CwuAuutig,U16+u++uLugrp,U7uw64,%g
-~dbpk0,$gu4[ska,0ska,1ska,2ska,3]wrdk,
-~dbpk1,$gu4[skb,0skb,1skb,2skb,3]Pwrdk,W1024
-V@u4[sqr,0sqr,1sqr,2sqr,3]usmq,
-V@u4[sqr,4sqr,5sqr,6sqr,7]+u+usmq,U16
+Lrdk,wPPwkc,wbo,CwuAuutig,U16+u++uLugrp,U7uw64,
+Lrdv,wPPwvc,wbo,CwuAuugrp,U8+u++uLutig,U8uw64,%g
+Lblkn,u+u+ublk,U1
+d={uublkn,ube,'physn,GiPwbt,p+u+ubmb,ublkn,4I0
 Sc0,fF$0,
 Sc1,fF$0,
 Sc2,fF$0,
 Sc3,fF$0,%h
-Lrdv,wPPwvc,wbo,CwuAuugrp,U8+u++uLutig,U8uw64,%i%j
-Lblkn,u+u+ublk,U1
-d={uublkn,ube,'physn,GiPwbt,p+u+ubmb,ublkn,4I0
-Lscw,u+u++u+zsm_c,+uLuw,U9+uLulane,U4
-Lscr,u+u++u+zsm_c,+uL+u^uw,U1U9+uLulane,U4
-Z@f4uscw,[fc0,fc1,fc2,fc3,]
+Lstg,u+uL+u&ublk,U1U10
+Z@f4+u+uscw0,ustg,[fc0,fc1,fc2,fc3,]
 B0
-V@f4['ct0,'ct1,'ct2,'ct3,]uscr,
+V@f4['ct0,'ct1,'ct2,'ct3,]+u+uscr0,ustg,
 Sc0,f+f+fc0,fct0,
 Sc1,f+f+fc1,fct1,
 Sc2,f+f+fc2,fct2,
-Sc3,f+f+fc3,fct3,
-Lpsw,u+u+zsm_p,+u++uLutig,U6+uLugrp,U1
-Lpsr,u+u+zsm_p,+u++uLugrp,U5+uLutig,U2%k]%l]16"
+Sc3,f+f+fc3,fct3,%i]%j]12"
         (list
           name
           (kvq-dec-params)
@@ -501,8 +539,7 @@ Lpsr,u+u+zsm_p,+u++uLugrp,U5+uLutig,U2%k]%l]16"
           ninf
           (au/awq-unroll-n 16 (lambda ((i i64)) -> (list any) (gt/g1 "ro,f%aF$0," i)))
           (fx* 16 sc-es)
-          (load-scale-pair sc-f16 "ks0" "ks1" (cg/c-var 'bool "pk0") (cg/c-var 'bool "pk1") (gt/g1 "PPwks,wsbo,pugrp,%a"
-                                                                                              sc-es))
+          (kvq-mma-load-kv 128 sc-f16)
           (au/awq-unroll-n 4
             (lambda ((jj i64)) -> (list any)
               (gt/g4 "Q[%a%b
@@ -511,10 +548,7 @@ O6kkff[ufa0,ufa1,ufa2,ufa3,][guqr,%cguqr,%d][fc0,fc1,fc2,fc3,]['c0,'c1,'c2,'c3,]
                 (unpack4-bf16x2 is-fp8 (cg/c-ra-get 'u32 "kb" jj) "fa1" "fa3")
                 (fx* 2 jj)
                 (fx+ (fx* 2 jj) 1))))
-          (kvq-mma-load-v 128)
-          (load-scale-pair sc-f16 "vs0" "vs1" (cg/c-var 'bool "pk0") (cg/c-var 'bool "pk1") (gt/g1 "PPwvs,wsbo,pugrp,%a"
-                                                                                              sc-es))
-          (kvq-mma-softmax-pv is-fp8 256 t t)
+          (kvq-mma-softmax-pv is-fp8 512 nil nil)
           (kvq-d128-epilogue)))))
 
   ;; Emits transposing recursive-halving reduction of s[0..ns-1] across 16 half-warp lanes.
@@ -650,7 +684,8 @@ L__ag,fDf@%a%b]"
                     (au/awq-unroll-n gc
                       (lambda ((g i64)) -> (list any)
                         (gt/g3 "Q[
-L__pp,f+f.Df@+u+upsrd,U%agfvs,%b%c]"
+L__pw,fDf@+u+upsrd,U%a
+L__pp,fXf==ff__pw,F$0,F$0,+f.f__pw,gfvs,%b%c]"
                           (fx+ poff (fx* g 4))
                           i
                           (au/awq-unroll-n ch (lambda ((e i64)) -> (list any) (let ((ai (fx+ (fx* g ch) e))) (gt/g2 "ra,f%aaff__pp,gfdf,%bgfa,%a"

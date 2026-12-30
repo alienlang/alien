@@ -7,6 +7,9 @@
 ;;; The BF16 decode must agree with a plain softmax attention, and the quantized decode with the BF16 one, by cosine and by
 ;;; relative L2 error in each of the 8 output columns that the unpacking treats alike, because a fault there can leave the
 ;;; other columns right.
+;;; Mixed zero weights: the first block of each sequence gets -inf logits (f32 key scales) and a NaN value scale. Its
+;;; softmax weight is zero, so the output must be bit-identical to the same decode with a zero value scale there.
+;;; The test also runs the self-test of the A100 certification runner bench_a100_kv_quant_decode_pt.py (needs python3).
 ;;; Not checked: the F32 decode kernels, split-KV partitions, sliding windows, data races.
 ;;;
 ;;; Regression: from 2026-12-22 on, two wrong constants corrupted all int8 output, and columns 3 and 7 of every 8 with fp8.
@@ -18,6 +21,7 @@
 (import emit_llama3 :as l3)
 (import emit_paged_attn :as pa)
 (import f32_math :as fm)
+(import sh :as sh)
 (import ml_gpu_ptx_exec :as px)
 
 ;; ---- inputs ----
@@ -203,10 +207,54 @@
     (let* ((d (car (car cs))) (n (cdr (car cs))) (r (make-run d n 'bf16 nil)) (ref (output p r)) (b0 (report! "bf16" r (bad-columns (plain r 0) ref 0.99999 0.005 0))))
       (check! p (cdr cs) (check-quant! p (list (make-run d n 'int8 t) (make-run d n 'int8 nil) (make-run d n 'fp8 t) (make-run d n 'fp8 nil)) ref (fx+ bad b0))))))
 
+;; ---- zero softmax weight next to a NaN value scale ----
+
+;; Copy of ws with words [from, to) replaced by x.
+(def- patch ((ws (list i64)) (i i64) (from i64) (to i64) (x i64)) -> (list i64)
+  (if (null ws) nil (cons (if (and (fx>= i from) (fx< i to)) x (car ws)) (patch (cdr ws) (fx+ i 1) from to x))))
+;; Queries all -1, and the keys of blocks 1 and 2 (the first block of each sequence) large and positive with key scale
+;; 1e37, so their logits are -inf. Their value scales are the word vs-word. Scales are f32, one word each.
+(def- poison ((r Run) (qc (list any)) (vs-word i64)) -> (list any)
+  (let* ((lo (fx* (hkv) 16)) (hi (fx* 3 lo)) (kw (fx/ (run-d r) 4)))
+    (list (patch (nth 0 qc) 0 0 1000000000 3212885888)
+          (patch (nth 1 qc) 0 (fx* lo kw) (fx* hi kw) 2004318071)
+          (nth 2 qc)
+          (patch (nth 3 qc) 0 lo hi 2096152002)
+          (patch (nth 4 qc) 0 lo hi vs-word))))
+;; t when no packed bf16 word of ws holds a NaN or an infinity.
+(def- finite-words? ((ws (list i64))) -> bool
+  (cond ((null ws) t)
+        ((or (fx= (fxand (car ws) 32640) 32640) (fx= (fxand (fxshr (car ws) 16) 32640) 32640)) nil)
+        (t (finite-words? (cdr ws)))))
+;; Returns 1 when the NaN value scale of a zero-weight block reaches the output, else 0.
+(def- check-mixed! ((p Ptx) (r Run)) -> i64 !io
+  (let* ((ptx (decode-ptx r))
+         (qc (append-token (ptx-l3 p) r (write-prompt (ptx-kq p) r)))
+         (got (decode ptx r (poison r qc 2143289344)))
+         (want (decode ptx r (poison r qc 0))))
+    (report! (cat (type-name r) " zero weight with NaN value scale") r
+             (if (and (finite-words? got) (equal got want)) "" " output differs from the zero-scale output or is not finite"))))
+;; Runs check-mixed! over the runs rs.
+(def- check-mixed-runs! ((p Ptx) (rs (list Run)) (bad i64)) -> i64 !io
+  (if (null rs) bad (check-mixed-runs! p (cdr rs) (fx+ bad (check-mixed! p (car rs))))))
+
+;; ---- certification runner self-test ----
+
+;; The wheel, library and classification controls of the A100 runner are pure Python without torch.
+(def- runner-self-test! () -> bool (!io !exec !try)
+  (let ((r (sh/exec-timeout 300 nil (list "python3" "-B" "bench/ml/llm/bench_a100_kv_quant_decode_pt.py" "--mode" "self_test") "")))
+    (if (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "KV_QUANT_DECODE_SELF_TEST_PASS" 0) 0))
+      (progn (print "KV quant certification runner self-test passed") t)
+      (error (cat "bench_a100_kv_quant_decode_pt.py --mode self_test failed: " (at r 2))))))
+
 ;; Prompts of sequence 0 that end inside a block, just before and at its end, and in the second block.
-(def xa-cli-main () -> i64 !io
+(def xa-cli-main () -> i64 (!io !exec !try)
   (let* ((cs (list (cons 64 5) (cons 128 5) (cons 64 15) (cons 128 16) (cons 64 21) (cons 128 21)))
-         (bad (check! (make-ptx (pa/emit-paged-attn-ptx) (kq/emit-kv-quant-ptx) (l3/emit-llama3-ptx)) cs 0)))
+         (ptxs (make-ptx (pa/emit-paged-attn-ptx) (kq/emit-kv-quant-ptx) (l3/emit-llama3-ptx)))
+         (mixed (list (make-run 64 37 'int8 nil) (make-run 64 37 'fp8 nil) (make-run 128 37 'int8 nil) (make-run 128 37 'fp8 nil)))
+         (_self (runner-self-test!))
+         (bad (check-mixed-runs! ptxs mixed (check! ptxs cs 0))))
     (if (fx= bad 0)
-      (progn (print (cat "KV quant PTX: 8 kernels, " (str (fx* 4 (length cs))) " int8 and fp8 runs agree with a BF16 cache")) (print "M18_KV_QUANT_PTX_EXEC_ALL_PASSED") 0)
-      (error (cat "m18_kv_quant_ptx_exec_test: " (str bad) " of " (str (fx* 5 (length cs))) " runs are wrong")))))
+      (progn (print (cat "KV quant PTX: 8 kernels, " (str (fx* 4 (length cs))) " int8 and fp8 runs agree with a BF16 cache, "
+                        (str (length mixed)) " zero-weight NaN-scale runs match the zero scale")) (print "M18_KV_QUANT_PTX_EXEC_ALL_PASSED") 0)
+      (error (cat "m18_kv_quant_ptx_exec_test: " (str bad) " of " (str (fx+ (fx* 5 (length cs)) (length mixed))) " runs are wrong")))))
