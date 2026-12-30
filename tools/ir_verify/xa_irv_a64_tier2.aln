@@ -31,9 +31,16 @@
     ((pairp conv) (or (xav-t2-conv-has-p (car conv) tag) (xav-t2-conv-has-p (cdr conv) tag)))
     (t (equal (xav-air-id conv) tag))))
 
-;; True when representation `r` is SIMD (list `(vec ...)` or `"simd"`).
+;; True when representation `r` is a well-formed SIMD descriptor, in either spelling: the `(v <scalar> <lanes>)`
+;; the compiler emits or `(vec <scalar> <lanes>)`. This mirrors `xav-air-type-str` exactly, so the element type is
+;; one AIR accepts (`i8`/`i16`/`i32`/`i64`/`f32`/`f64`) and the lane count is a positive integer. A bare `simd`, a
+;; dotted or wrong-length list (`xav-list-len` gives -1 for a dotted tail), a bogus element type, or a zero,
+;; negative, or non-integer lane count is not SIMD, which keeps every caller of this predicate failing closed.
 (def- xav-t2-rep-simd-p (r) -> bool
-  (or (and (pairp r) (equal (xav-air-id (car r)) "vec")) (equal (xav-air-id r) "simd")))
+  (and (pairp r) (fx= (xav-list-len r) 3)
+       (or (equal (xav-air-id (car r)) "v") (equal (xav-air-id (car r)) "vec"))
+       (xav-air-ty-in-p (xav-air-id (nth 1 r)) "scalar")
+       (fixnump (nth 2 r)) (fx> (nth 2 r) 0)))
 
 ;; True when representation `r` is scalar FP (`f64` or `f32`).
 (def- xav-t2-rep-fp-p (r) -> bool

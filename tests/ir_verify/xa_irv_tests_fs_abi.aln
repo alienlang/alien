@@ -517,6 +517,132 @@
           ((fx> (xav-sd-rel-time 4096 5 -1) (fx* 8 (xav-sd-rel-time 16 5 -1))) "a move walks every slot fact")
           (t ""))))
 
+;; Serialize one forged leaf with four `f64` parameters (`f4`), one integer plus them (`m`), one integer
+;; (`i`), or no Tier-2 signature at all (`none`), so only the return lanes decide what `ret` reads.
+(def- xav-fpl-fn ((x64 bool) (nm str) (ps str) (rets str) (body str)) -> str
+  (let* ((lbl (if x64 (cat "xfn:" nm) nm))
+         (code (cat (if x64 (cat "(0 '" lbl "') ") (cat "(lbl '" lbl "') ")) body))
+         (csp (if x64 "" (str (nth 2 (xav-a64-csp-t-ev (car (parse-lisp (xav-sd-q (cat "(" code ")")))))))))
+         (fp (if x64 "xmm" "d"))
+         (f4 (cat "(0 f64 fp " fp "0) (1 f64 fp " fp "1) (2 f64 fp " fp "2) (3 f64 fp " fp "3)"))
+         (lay (cond ((equal ps "i") "(0 i64 gpr 0)")
+                    ((equal ps "m") (cat "(0 i64 gpr 0) (1 f64 fp " fp "0) (2 f64 fp " fp "1) (3 f64 fp " fp "2) (4 f64 fp " fp "3)"))
+                    (t f4)))
+         (pars (cond ((equal ps "i") "i64") ((equal ps "m") "i64 f64 f64 f64 f64") (t "f64 f64 f64 f64")))
+         (sig (if (equal ps "none") ""
+                (cat "(tier2-v1 (sig (params " pars ") (rets" rets ") "
+                     (if (fx> (xav-list-len (parse-lisp rets)) 1) "(raw-mv)" "legacy")
+                     ") (layout " lay ") 0 0 (entry-copy 0 0) (calls)) "))))
+    (cat " ('" lbl "' 0 0 t (" code ") nil (ev 1 (air-fn '" nm "') " sig csp "))")))
+
+;; Run one forged dump through the strict whole-program verifier, with `ext` as the extern-leaf allowlist.
+(def- xav-fpl-run ((x64 bool) (fns str) (ext str)) -> str
+  (let* ((dump (xav-sd-q (cat (if x64 "(xa-air-mir-dump-v2 'x64-alien-s'" "(xa-air-a64-mir-dump-v2 'a64-alien-s'") " nil nil (" fns "))")))
+         (em (if (equal ext "") (map) (cdr (xav-parse-allow-extern-leaf ext nil))))
+         (rt (xav-rt-with-ext-leaves (xav-rt-with-allow-fp-simd (xav-make-rt-tables-opts t)) em))
+         (pr (try-parse-lisp dump)))
+    (if (not (and (vecp pr) (eq (at pr 0) 'ok))) "parse error"
+      (bind (ok msg _a _f _i) (xav-sd-verify-form (car (at pr 1)) rt nil t
+                                (vec t t nil (if x64 "x86-64-none" "aarch64-none") t nil nil nil (map) em nil))
+        (if ok "" msg)))))
+
+;; A `ret` with no integer result must not make the result register a live argument, however many FP lanes
+;; come back, while a body that really reads that register -- directly, on one branch, or through a callee --
+;; keeps it live. Every caller first calls an FP-only leaf, which leaves the register call-clobbered dead.
+(def- xav-fpl-cases ((x64 bool)) -> list
+  (let* ((pfx (if x64 "fp-livein-x64-" "fp-livein-a64-"))
+         (call (lambda ((nm str)) -> str (if x64 (cat "(9 'xfn:" nm "')") (cat "(bl '" nm "')"))))
+         (ext (lambda ((nm str)) -> str (if x64 (cat "(9 '" nm "')") (cat "(bl '" nm "')"))))
+         (setfp (if x64 "(168 0 0) (168 1 1) (168 2 2) (168 3 3) " "(fmov-di 0 0) (fmov-di 1 0) (fmov-di 2 0) (fmov-di 3 0) "))
+         (refp (if x64 "(168 1 1) (168 2 2) (168 3 3) " "(fmov-di 1 0) (fmov-di 2 0) (fmov-di 3 0) "))
+         (pre (if x64 "(12 4 8) " "(stp-pre 29 30 31 -2) (mov-rr 29 31) "))
+         (post (if x64 " (4 0 0) (11 4 8) (21)" " (movz 0 0 0) (ldp-post 29 30 31 2) (ret)"))
+         (ret (if x64 "(21)" "(ret)"))
+         (one (if x64 "(86 0 1) (86 0 2) (86 0 3) (21)" "(fadd-d 0 0 1) (fadd-d 0 0 2) (fadd-d 0 0 3) (ret)"))
+         (pair (if x64 "(87 0 1) (152 1 2) (87 1 3) (21)" "(fsub-d 0 0 1) (fsub-d 1 2 3) (ret)"))
+         (read (if x64 "(1 10 0) " "(add-i 9 0 1) "))
+         (branch (if x64 "(91 0 1) (6 'a' 8) (87 0 1) (152 1 2) (87 1 3) (21) (0 8) (1 10 0) (87 0 1) (152 1 2) (87 1 3) (21)"
+                     "(fcmp-d 0 1) (bcond 'mi' 8) (fsub-d 0 0 1) (fsub-d 1 2 3) (ret) (lbl 8) (add-i 9 0 1) (fsub-d 0 0 1) (fsub-d 1 2 3) (ret)"))
+         (mixread (if x64 "(1 10 7) " "(add-i 9 0 1) "))
+         (reset (if x64 "(4 7 5) " "(movz 0 5 0) "))
+         (dead (if x64 "call-clobbered register passed in rax" "call-clobbered dead register passed in x0"))
+         (fp (xav-fpl-fn x64 "fp" "f4" " f64" one))
+         (c (lambda ((nm str) (mid str) (fns str) (ex str) (want str)) -> list
+              (list (cat pfx nm)
+                    (xav-fpl-run x64 (cat (xav-fpl-fn x64 "f" "i" " i64" (cat pre setfp (funcall call "fp") " " refp mid post)) fp fns) ex)
+                    want)))
+         (g (lambda ((nm str) (rets str) (want str)) -> list
+              (funcall c nm (funcall call "g") (xav-fpl-fn x64 "g" "f4" rets pair) "" want)))
+         (t2 "raw Alien-S tier2-v1 signature must be"))
+    (list
+      (funcall c "single-f64-pos" (funcall call "fp") "" "" "")
+      (funcall c "slab-pair-pos" (funcall call "slab") (xav-fpl-fn x64 "slab" "f4" " f64 f64" pair) "" "")
+      (funcall c "void-untouched-pos" (funcall call "vd") (xav-fpl-fn x64 "vd" "f4" "" ret) "" "")
+      (funcall c "transitive-pair-pos" (funcall call "chain")
+               (cat (xav-fpl-fn x64 "chain" "f4" " f64 f64" (cat pre (funcall call "slab") (if x64 " (11 4 8) (21)" " (ldp-post 29 30 31 2) (ret)")))
+                    (xav-fpl-fn x64 "slab" "f4" " f64 f64" pair)) "" "")
+      (funcall c "mixed-live-arg-pos" (cat reset (funcall call "mix")) (xav-fpl-fn x64 "mix" "m" " f64 f64" (cat mixread pair)) "" "")
+      (funcall c "direct-read" (funcall call "slab") (xav-fpl-fn x64 "slab" "f4" " f64 f64" (cat read pair)) "" dead)
+      (funcall c "branch-read" (funcall call "slab") (xav-fpl-fn x64 "slab" "f4" " f64 f64" branch) "" dead)
+      (funcall c "transitive-read" (funcall call "chain")
+               (cat (xav-fpl-fn x64 "chain" "f4" " f64 f64" (cat pre (funcall call "slab") (if x64 " (11 4 8) (21)" " (ldp-post 29 30 31 2) (ret)")))
+                    (xav-fpl-fn x64 "slab" "f4" " f64 f64" (cat read pair))) "" dead)
+      (funcall c "mixed-dead-arg" (funcall call "mix") (xav-fpl-fn x64 "mix" "m" " f64 f64" (cat mixread pair)) ""
+               (if x64 "call-clobbered register passed in rdi" dead))
+      (funcall c "gpr-result" (funcall call "g") (xav-fpl-fn x64 "g" "f4" " i64" pair) "" dead)
+      (funcall c "fp-gpr-result" (funcall call "g") (xav-fpl-fn x64 "g" "f4" " f64 i64" pair) "" dead)
+      (funcall c "gpr-fp-result" (funcall call "g") (xav-fpl-fn x64 "g" "f4" " i64 f64" pair) "" dead)
+      (funcall c "absent-signature" (funcall call "slab") (xav-fpl-fn x64 "slab" "none" "" pair) "" dead)
+      ;; Both spellings of a well-formed SIMD result leave the register dead, while no malformed descriptor does.
+      ;; Raw Alien-S cannot declare a SIMD signature at all, so a valid descriptor is refused only by the later
+      ;; Tier-2 signature pass; reaching that pass proves liveness let the dead register through, and the unit
+      ;; rows below pin the same descriptors as positive without that raw-signature limit.
+      (funcall g "simd-v-f64-pos" " (v f64 2)" t2)
+      (funcall g "simd-v-f32-pos" " (v f32 4)" t2)
+      (funcall g "simd-vec-f64-pos" " (vec f64 2)" t2)
+      (funcall g "simd-vec-empty" " (vec)" dead)
+      (funcall g "simd-vec-bogus-zero" " (vec bogus 0)" dead)
+      (funcall g "simd-vec-zero-lanes" " (vec f32 0)" dead)
+      (funcall g "simd-vec-negative-lanes" " (vec f32 -2)" dead)
+      (funcall g "simd-vec-dotted" " (vec . bad)" dead)
+      (funcall g "simd-v-bogus" " (v bogus 4)" dead)
+      (funcall g "simd-bare-tag" " simd" dead)
+      (funcall g "simd-vec-long" " (vec f32 4 4)" dead)
+      (funcall g "simd-v-noninteger-lanes" " (v f32 x)" dead)
+      (funcall c "extern-fp-no-gpr-pos" (funcall ext "ef") "" "ef:0:fp:4" "")
+      (funcall c "extern-fp-one-gpr" (funcall ext "ef") "" "ef:1:fp:4"
+               (if x64 "call-clobbered register passed in rdi" dead))
+      (funcall c "extern-unknown-arity" (funcall ext "iu") "" "iu"
+               (if x64 "call-clobbered register passed in rcx" dead))
+      (funcall c "undeclared-external" (funcall ext "mystery") "" "" "mystery"))))
+
+;; Unit pins for the return-lane predicate itself, including hosted widths the raw dumps above cannot carry.
+(def- xav-fpl-unit-cases () -> list
+  (let* ((fe (lambda (rets) -> list (list "g" 0 0 t nil nil (list 'ev 1 (list 'tier2-v1 (list 'sig '(params f64) (cons 'rets rets) 'legacy) '(layout) 0 0 '(entry-copy 0 0) '(calls))))))
+         (yes (lambda ((nm str) rets) -> list (list (cat "fp-livein-unit-" nm) (if (xav-fe-no-gpr-ret-p (funcall fe rets)) "" "kept a phantom result lane") "")))
+         (no (lambda ((nm str) rets) -> list (list (cat "fp-livein-unit-" nm) (if (xav-fe-no-gpr-ret-p (funcall fe rets)) "dropped a real result lane" "") ""))))
+    (list (funcall yes "void" nil) (funcall yes "f64" '(f64)) (funcall yes "pair" '(f64 f32))
+          (funcall yes "hosted-four" '(f64 f64 f64 f64)) (funcall yes "simd" '((vec f64 2) f64))
+          (funcall yes "simd-v" '((v f64 2) (v f32 4))) (funcall yes "simd-v-int" '((v i8 16) (vec i64 2)))
+          (funcall no "i64" '(i64)) (funcall no "mixed-tail" '(f64 f64 i64)) (funcall no "val" '(val))
+          (funcall no "unknown" '(c-ptr)) (funcall no "dotted" '(f64 . f64))
+          (list "fp-livein-unit-absent" (if (xav-fe-no-gpr-ret-p '("g" 0 0 t nil nil)) "trusted absent evidence" "") "")
+          (list "fp-livein-unit-short-tier2"
+                (if (xav-fe-no-gpr-ret-p '("g" 0 0 t nil nil (ev 1 (tier2-v1 (sig (params f64) (rets f64 f64) legacy))))) "trusted a short header" "") ""))))
+
+;; Report every case, since a mutant that drops or invents a result lane should show all it breaks.
+(def- xav-fpl-loop ((cs list) (n i64) (bad list)) -> (pair bool str) (!io)
+  (if (null cs)
+    (cons (null bad) (if (null bad) (cat "fp live-in cases " (str n) "/" (str n)) (str (reverse bad))))
+    (let* ((c (car cs)) (got (nth 1 c)) (want (nth 2 c))
+           (ok (if (equal want "") (equal got "") (fx>= (string-find got want 0) 0))))
+      (print (cat "[fp-livein] " (nth 0 c) ": " (if ok "PASS" "FAIL") " expected '" want "', got '" got "'"))
+      (xav-fpl-loop (cdr cs) (fx+ n 1) (if ok bad (cons c bad))))))
+
+;; Both architectures, through the same strict whole-program path as a dumped module.
+(def- xav-fpl-selftest () -> (pair bool str) (!io)
+  (xav-fpl-loop (append (xav-fpl-cases nil) (xav-fpl-cases t) (xav-fpl-unit-cases)) 0 nil))
+
 ;; Entry point for the validator suite.
 (def xav-sd-selftest () -> (pair bool str) (!io !fs !exec)
   (let* ((e0 (xav-sd-fact-regression)) (e1 (if (equal e0 "") (xav-sd-clamp-regression) e0)) (e2 (if (equal e1 "") (xav-sd-lsl-sub-regression) e1))
@@ -525,7 +651,7 @@
       (xav-sd-suites
         (list (xav-sd-self-loop (xav-sd-cases) 0) (xav-sd-macho-symbol-selftest) (xav-sd-elf-obj-selftest) (xav-sd-coff-obj-selftest)
               (xav-sd-mo-obj-selftest) (xav-sd-elf-whole-selftest) (xav-sd-mo-whole-selftest) (xav-sd-sret-selftest) (xav-sd-result-shapes-selftest) (xav-v5-selftest) (xav-y-selftest) (xav-nx-selftest)
-              (xab-self-loop (append (xab-cases-ret) (xab-cases-call) (xab-cases-reach) (xab-cases-sbfx) (xab-cases-mask) (xab-cases-fmov) (xab-cases-loop) (xab-cases-slot) (xab-cases-flags) (xab-cases-csetm)) 0) (xav-sd-names-selftest) (xav-sd-site-selftest) (xav-sd-dump-selftest) (xav-sd-priv-selftest) (xav-sd-void-selftest))
+              (xab-self-loop (append (xab-cases-ret) (xab-cases-call) (xab-cases-reach) (xab-cases-sbfx) (xab-cases-mask) (xab-cases-fmov) (xab-cases-loop) (xab-cases-slot) (xab-cases-flags) (xab-cases-csetm)) 0) (xav-sd-names-selftest) (xav-sd-site-selftest) (xav-sd-dump-selftest) (xav-sd-priv-selftest) (xav-sd-void-selftest) (xav-fpl-selftest))
         nil)
       (cons nil (cat "stack and bounds fact regression: " err)))))
 

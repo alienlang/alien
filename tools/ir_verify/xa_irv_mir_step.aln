@@ -2614,7 +2614,7 @@
                                 (bind (b-err fn-amasks fn-mvmin icache env-callers env-roots env-ext)
                                   (if (or (null mir-fns) (not (null dup-err)))
                                     (values nil (map) (map) (map) (map) (map) (map))
-                                    (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p bopts)))
+                                    (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p bopts (xav-no-gpr-ret-set (nth 4 form) (map)))))
                                   (let* ((fn-mvmin1 (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                                       (xav-t2-seed-raw-mv-mvmin (nth 4 form) lmod fn-mvmin icache)
                                                       fn-mvmin))

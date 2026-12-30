@@ -31,6 +31,25 @@
       (if (fx= (at r 0) 0) (irv-summary-builds tmp (cdr cases))
         (progn (print-err (cat "[FAIL] transitive leaf arguments " arch " " opt ": " (at r 2))) (at r 0))))))
 
+;; Compile the float-only slab chain in one source spelling, since only the real backend leaves the dead register.
+(def- irv-fp-builds ((tmp str) (src str) (extra (list str)) (label str) (cases (list (pair str str)))) -> i64 (!io !exec !try)
+  (if (null cases)
+    (progn (print (cat "[PASS] float-only callees after a float-only call (" label ") on x86-64 and AArch64")) 0)
+    (let* ((arch (car (car cases))) (opt (cdr (car cases)))
+           (r (sh/exec-cmd (append (list "./build/alien" "--file" src opt "--target" arch "--alien-s" "--allow-fp-simd"
+                                         "--verify-ir" "--ir-verify-bin" "./build/alien-ir-verify" "--out-obj" (cat tmp "/fp.o")) extra) "")))
+      (if (fx= (at r 0) 0) (irv-fp-builds tmp src extra label (cdr cases))
+        (progn (print-err (cat "[FAIL] float-only callees (" label ") " arch " " opt ": " (at r 2))) (at r 0))))))
+
+;; Run the slab chain as plain Alien-S and again through `--quoted-def`, which reaches the same raw dump.
+(def- irv-fp-suite ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((cases '(("x86-64-linux" . "-O1") ("x86-64-linux" . "-O2") ("x86-64-linux" . "-Os")
+                  ("aarch64-linux" . "-O1") ("aarch64-linux" . "-O2") ("aarch64-linux" . "-Os")))
+         (src "tests/ir_verify/fp_callee_positive.als") (q (cat tmp "/fp-quoted.aln"))
+         (rc (irv-fp-builds tmp src nil "raw" cases)))
+    (write-file q (cat "(def fp-callee-src () '(" (read-file src) "))\n"))
+    (if (fx= rc 0) (irv-fp-builds tmp q '("--quoted-def" "fp-callee-src") "quoted-def" cases) rc)))
+
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((rc (sh/with-temp-dir "irv-summaries" (lambda ((tmp str)) -> i64
                (irv-summary-builds tmp '(("x86-64-linux" . "-O1") ("x86-64-linux" . "-O2") ("x86-64-linux" . "-Os")
@@ -39,5 +58,6 @@
                        (sh/with-temp-dir "irv-ro-loop" (lambda ((tmp str)) -> i64
                          (irv-ro-loop-builds tmp '(("aarch64-linux" . "-O1") ("aarch64-linux" . "-O2") ("aarch64-linux" . "-Os")
                                                   ("x86-64-linux" . "-O2") ("x86-64-linux" . "-Os")))))
-                       rc)))
-    (if (fx= rc2 0) (irv-shared-regress) rc2)))
+                       rc))
+                (rc3 (if (fx= rc2 0) (sh/with-temp-dir "irv-fp" (lambda ((tmp str)) -> i64 (irv-fp-suite tmp))) rc2)))
+    (if (fx= rc3 0) (irv-shared-regress) rc3)))

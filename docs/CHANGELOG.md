@@ -94,6 +94,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   both do this. The core suite checks every record size and field offset against the public headers for Linux,
   Android and Darwin, then runs parity, the real adapter, register guards and planted faults.
 
+- **Float-only callees verify again after a float-only call:** The IR verifier now reads every return lane in a Tier-2 signature, so a leaf that takes four `f64` values and returns two no longer looks as though it reads `x0` or `rax` at `ret`. A ray tracer's slab test and the wrapper that forwards to it pass `--verify-ir` at `-O1`, `-O2` and `-Os` on AArch64 and x86-64, in plain Alien-S and through `--quoted-def`. A body that really reads the dead register, on one branch or through a callee, still fails, and so does an external leaf that may take it.
 - **AArch64 table loops verify again:** The IR verifier keeps a loop-carried scaled table offset tied to the row its guard bounds, through an exact affine relation that a clobbered side, a mismatched step or a missing guard drops. Strength-reduced byte-table scans that read a deferred byte through `add` and `ldurb` now pass `--verify-ir` at `-O2` and `-Os`, without a source workaround.
 - **ACR preemption polls behind type refinements:** `--acr` builds at `-O2` and `-Os` no longer stop with "Pinned op
   h.refine must appear only in the leading prefix of block" when a loop header begins with a type refinement. The
