@@ -113,14 +113,16 @@
                      (spawn (lambda () (h1-conn-loop fd cnt)) nil)
                      t)))
 
-;; Serve keep-alive HTTPS echo requests on one TLS connection until EOF.
+;; Serve keep-alive HTTPS echo requests on one TLS connection until EOF. A request is counted before its answer: the client
+;; reads the count as soon as it has the answer.
 (def- https-conn-loop ((conn tls/TLSConnection) (cnt (pid CntMsg))) -> sym (!io !actors !try)
   (let ((rd (tls/acr-tls-read conn 3000)))
     (if (or (null rd) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
       (progn (xa-try (lambda () -> bool (tls/acr-tls-close (if (null rd) conn (car rd))))) 'eof)
-      (let ((c2 (tls/acr-tls-write (car rd) (http1-ok-wire (h1-echo-body (cdr rd))))))
+      (progn
         (send cnt (CntInc 'reqs))
-        (if (null c2) 'write-err (https-conn-loop c2 cnt))))))
+        (let ((c2 (tls/acr-tls-write (car rd) (http1-ok-wire (h1-echo-body (cdr rd))))))
+          (if (null c2) 'write-err (https-conn-loop c2 cnt)))))))
 
 ;; Accept loop for the HTTPS echo server, counting accepts and failed TLS handshakes.
 (def- https-accept-loop ((lfd i64) (cfg tls/TLSServerCfg) (cnt (pid CntMsg))) -> sym (!io !fs-ro !actors !try)
