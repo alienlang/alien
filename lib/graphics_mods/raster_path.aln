@@ -314,36 +314,36 @@
   ;; Transforms forward commands with the matrix coefficients loaded once.
   ;; Arc expansion still uses the current point in user space.
   (def- xform-cmds ((cmds (list PathCmd)) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64)
-                    (cx f64) (cy f64) (sx f64) (sy f64) (acc (list PathCmd)) (count i64)) -> Path
+                    (cx f64) (cy f64) (sx f64) (sy f64) (has-sub bool) (acc (list PathCmd)) (count i64)) -> Path
     (if (null cmds)
       (make-path acc count)
       (let ((rest (cdr cmds)) (next (fx+ count 1)))
         (match (car cmds)
           ((PMove x y)
-           (xform-cmds rest a b c d e f x y x y
+           (xform-cmds rest a b c d e f x y x y t
                        (cons (PMove (xform-axis a c e x y) (xform-axis b d f x y)) acc) next))
           ((PLine x y)
-           (xform-cmds rest a b c d e f x y sx sy
+           (xform-cmds rest a b c d e f x y (if has-sub sx x) (if has-sub sy y) t
                        (cons (PLine (xform-axis a c e x y) (xform-axis b d f x y)) acc) next))
           ((PQuad qx qy x y)
-           (xform-cmds rest a b c d e f x y sx sy
+           (xform-cmds rest a b c d e f x y sx sy t
                        (cons (PQuad (xform-axis a c e qx qy) (xform-axis b d f qx qy)
                                     (xform-axis a c e x y) (xform-axis b d f x y)) acc) next))
           ((PCubic c1x c1y c2x c2y x y)
-           (xform-cmds rest a b c d e f x y sx sy
+           (xform-cmds rest a b c d e f x y sx sy t
                        (cons (PCubic (xform-axis a c e c1x c1y) (xform-axis b d f c1x c1y)
                                      (xform-axis a c e c2x c2y) (xform-axis b d f c2x c2y)
                                      (xform-axis a c e x y) (xform-axis b d f x y)) acc) next))
           ((PArc rx ry xrot la sw x y)
            (let ((cubics (arc-to-cubics cx cy rx ry xrot la sw x y)))
-             (xform-cmds (append cubics rest) a b c d e f cx cy sx sy acc count)))
+             (xform-cmds (append cubics rest) a b c d e f cx cy sx sy has-sub acc count)))
           ((PClose)
-           (xform-cmds rest a b c d e f sx sy sx sy (cons (car cmds) acc) next))))))
+           (xform-cmds rest a b c d e f sx sy sx sy has-sub (cons (car cmds) acc) next))))))
 
   ;; Returns a new Path with every vertex and curve transformed by affine matrix mat.
   (def- path-transform ((p Path) (mat m/Matrix)) -> Path
     (xform-cmds (path-cmds p) (m/matrix-a mat) (m/matrix-b mat) (m/matrix-c mat)
-                (m/matrix-d mat) (m/matrix-e mat) (m/matrix-f mat) 0.0 0.0 0.0 0.0 nil 0))
+                (m/matrix-d mat) (m/matrix-e mat) (m/matrix-f mat) 0.0 0.0 0.0 0.0 nil nil 0))
 
   ;; Wang's formula segment count for quadratic Bezier within chord tolerance tol (clamped to 1..256).
   (def- quad-steps ((x0 f64) (y0 f64) (cx f64) (cy f64) (x1 f64) (y1 f64) (tol f64)) -> i64
@@ -385,13 +385,13 @@
               (res/Err "raster: non-finite path coordinate")))
            ((PQuad qx qy x y)
             (if (and (finite-coordinate? qx) (finite-coordinate? qy) (finite-coordinate? x) (finite-coordinate? y))
-              (normalize-cmds (cdr cmds) x y (if has-sub sx x) (if has-sub sy y) t max-cmds
+              (normalize-cmds (cdr cmds) x y sx sy t max-cmds
                               (cons (car cmds) acc) (fx+ cnt 1))
               (res/Err "raster: non-finite path coordinate")))
            ((PCubic c1x c1y c2x c2y x y)
             (if (and (finite-coordinate? c1x) (finite-coordinate? c1y) (finite-coordinate? c2x)
                      (finite-coordinate? c2y) (finite-coordinate? x) (finite-coordinate? y))
-              (normalize-cmds (cdr cmds) x y (if has-sub sx x) (if has-sub sy y) t max-cmds
+              (normalize-cmds (cdr cmds) x y sx sy t max-cmds
                               (cons (car cmds) acc) (fx+ cnt 1))
               (res/Err "raster: non-finite path coordinate")))
            ((PArc rx ry xrot la sw x y)
