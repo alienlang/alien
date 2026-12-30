@@ -1474,16 +1474,17 @@
   (def- any-ci-perf-id-p ((ks (list str))) -> bool
     (and (pairp ks) (or (ci-perf-id-p (car ks)) (any-ci-perf-id-p (cdr ks)))))
 
-  ;; Validates that reconciled.pay_down_mode covers all 6 canonical buckets and never clears active pay_down_mode.
+  ;; Validates that reconciled.pay_down_mode covers all 6 canonical buckets and never clears active or historical pay_down_mode, so a snapshot cannot
+  ;; silently flip a disclosed peak_rss bit off and have it restored later.
   ;; A merge row written before the ci_perf bucket has 5 flags: ci_perf may be omitted only when ci-active is nil.
-  (def- (validate-merge-pd-complete v) ((pm (map str v)) (req-pd (vec bool)) (ci-active bool)) -> (pair (? str) (vec bool))
+  (def- (validate-merge-pd-complete v) ((pm (map str v)) (req-pd (vec bool)) (hist-req (vec bool)) (ci-active bool)) -> (pair (? str) (vec bool))
     (let* ((bks (if (or ci-active (has pm "ci_perf"))
                   (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc" "ci_perf")
                   (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc")))
            (chk-extra (validate-merge-pd-extra-loop pm (map-keys pm))))
       (if (stringp chk-extra)
         (cons chk-extra req-pd)
-        (validate-merge-pd-req-loop pm bks req-pd req-pd))))
+        (validate-merge-pd-req-loop pm bks req-pd hist-req req-pd))))
 
   ;; Rejects unknown bucket keys or non-boolean values in reconciled.pay_down_mode.
   (def- (validate-merge-pd-extra-loop v) ((pm (map str v)) (keys (list str))) -> (? str)
@@ -1496,8 +1497,9 @@
           ((not (j/json-bool-p (get pm k))) (cat "non-boolean reconciled pay_down_mode for " k))
           (t (validate-merge-pd-extra-loop pm (cdr keys)))))))
 
-  ;; Verifies every required bucket is present in reconciled.pay_down_mode and >= parent OR.
-  (def- (validate-merge-pd-req-loop v) ((pm (map str v)) (bks (list str)) (req-pd (vec bool))
+  ;; Verifies every required bucket is present in reconciled.pay_down_mode and >= parent OR on both the current
+  ;; and the historical pay-down vectors, so a snapshot cannot clear either.
+  (def- (validate-merge-pd-req-loop v) ((pm (map str v)) (bks (list str)) (req-pd (vec bool)) (hist-req (vec bool))
                                         (acc (vec bool))) -> (pair (? str) (vec bool))
     (if (null bks)
       (cons nil acc)
@@ -1506,9 +1508,11 @@
         (if (not (has pm k))
           (cons (cat "reconciled pay_down_mode omitted required bucket " k) acc)
           (let ((val (j/jget-bool pm k nil)))
-            (if (and (at req-pd idx) (not val))
-              (cons (cat "reconciled snapshot cannot clear active pay_down_mode on bucket " k) acc)
-              (validate-merge-pd-req-loop pm (cdr bks) req-pd (set-pd-idx acc idx (or (at req-pd idx) val)))))))))
+            (cond ((and (at req-pd idx) (not val))
+                   (cons (cat "reconciled snapshot cannot clear active pay_down_mode on bucket " k) acc))
+                  ((and (at hist-req idx) (not val))
+                   (cons (cat "reconciled snapshot cannot clear historical pay_down_mode on bucket " k) acc))
+                  (t (validate-merge-pd-req-loop pm (cdr bks) req-pd hist-req (set-pd-idx acc idx (or (at req-pd idx) val))))))))))
 
   ;; Computes overflow-safe base * (nb / ob) using log-space fallback when direct multiplication overflows.
   (def- scale-floor-safe ((base f64) (ob f64) (nb f64)) -> f64
@@ -1781,7 +1785,7 @@
                         (ci-active (or (at req-pd 5) (any-ci-perf-id-p (map-keys item-set))
                                        (any-ci-perf-id-p (map-keys (at p1 0))) (any-ci-perf-id-p (map-keys (at p2 0)))
                                        (any-ci-perf-id-p (map-keys (j/jget-map snap "eff_best" (map))))))
-                        (r-pd (validate-merge-pd-complete pdm req-pd ci-active))
+                        (r-pd (validate-merge-pd-complete pdm req-pd hist-req ci-active))
                         (ebm (j/jget-map snap "eff_best" (map)))
                         (zlm (j/jget-map snap "zero_locked" (map)))
                         (wsm (if (mapp (get snap "workload_shas"))
@@ -1789,15 +1793,18 @@
                                (j/jget-map snap "workload_sha" (map))))
                         ;; An old snapshot's peak_rss pay-down may come from a retired metric alone, and only then
                         ;; is it stale for the current scope, so the current vector takes that bucket from the
-                        ;; parents. With no retired entry in the parents or the snapshot, the disclosed bit belongs
-                        ;; to an active metric and is kept. The historical vector keeps whatever the snapshot
-                        ;; disclosed, and the other buckets keep the snapshot as before.
+                        ;; parents. A flat retired entry alone does not explain it: the bit only drops when the
+                        ;; parents' historical vector already carries it and their current vector does not. The
+                        ;; historical vector keeps whatever the snapshot disclosed, and the other buckets keep the
+                        ;; snapshot as before.
                         (retired-seen (or (retired-key-in-keys-p (map-keys (at p1 0)))
                                           (retired-key-in-keys-p (map-keys (at p2 0)))
                                           (retired-key-in-keys-p (map-keys ebm))
                                           (retired-key-in-keys-p (map-keys zlm))
                                           (retired-key-in-keys-p (map-keys wsm))))
-                        (cur-pd (if retired-seen (set-pd-idx (cdr r-pd) 3 (at req-pd 3)) (cdr r-pd)))
+                        (cur-pd (if (and retired-seen (at hist-req 3) (not (at req-pd 3)))
+                                    (set-pd-idx (cdr r-pd) 3 (at req-pd 3))
+                                    (cdr r-pd)))
                         (hist-pd (pd-or hist-req (cdr r-pd))))
                    (if (stringp (car r-pd))
                      (vec (car r-pd) p1 (map))

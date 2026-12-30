@@ -2269,6 +2269,36 @@
          (mrg-mid (mk-db-row-ex 2 (norm-ts "2026-10" "03") "4" "live_run" "H" "w111" nil
                                 (jcat (ps2 "2" "3") snap-mid) "{}" "{}" (mem-mid "1000") "{}"))
          (sc-mrg (pg-sc repo bin tmp "w3_ret_mrg_mid" "--report-only" a p1 p2 mrg-mid))
+         ;; 1b) The same merge with a flat retired probe at 1,000 KiB everywhere: a flat entry alone does not
+         ;;     explain the disclosed bit, so the merged state keeps it (pay-down at +2.04% drift as in 1).
+         (a2 (db-mem "" "01" "1" "H" "" (mem2 "1000" "1000")))
+         (p1f (db-mem "1" "02" "2" "H" "" (mem2 "1000" "1000")))
+         (p2f (db-mem "1" "02T12:00:00Z" "3" "H" "" (mem2 "1000" "980")))
+         (ebf (cat "\"" (M-RET) "\":1000.0,\"" (M-MID) "\":980.0"))
+         (snap2 (lambda ((eb str) (rbs str)) -> str
+                  (cat "\"reconciled\":{\"eff_best\":{" eb "},\"zero_locked\":{\"" (M-RET) "\":false,\"" (M-MID)
+                       "\":false},\"workload_shas\":{\"" (M-RET) "\":\"w111\",\"" (M-MID) "\":\"w111\"}"
+                       ",\"pay_down_mode\":{\"o2_compile_time\":false,\"compiler_size\":false"
+                       ",\"o2_emitted_size\":false,\"peak_rss\":true,\"gc_alloc\":false}"
+                       ",\"applied_rebase_ids\":[" rbs "]}")))
+         (mrg2 (lambda ((eb str)) -> str
+                 (mk-db-row-ex 2 (norm-ts "2026-10" "03") "4" "live_run" "H" "w111" nil
+                               (jcat (ps2 "2" "3") (snap2 eb "")) "{}" "{}" (mem2 "1000" "1000") "{}")))
+         (sc-mrg2 (pg-sc repo bin tmp "w3_ret_mrg_flat" "--report-only" a2 p1f p2f (mrg2 ebf)))
+         ;; Flipping an old-scope peak_rss bit off in the snapshot is tampering, not a silent restore.
+         (p1h (db-mem "1" "02" "2" "H" (mk-trs (tr-rebase (M-RET) "rb-ret" "1.10")) (mem2 "1210" "1000")))
+         (snap-off (lambda ((eb str) (rbs str)) -> str
+                     (cat "\"reconciled\":{\"eff_best\":{" eb "},\"zero_locked\":{\"" (M-RET) "\":false,\"" (M-MID)
+                          "\":false},\"workload_shas\":{\"" (M-RET) "\":\"w111\",\"" (M-MID) "\":\"w111\"}"
+                          ",\"pay_down_mode\":{\"o2_compile_time\":false,\"compiler_size\":false"
+                          ",\"o2_emitted_size\":false,\"peak_rss\":false,\"gc_alloc\":false}"
+                          ",\"applied_rebase_ids\":[" rbs "]}")))
+         (mrg-off (lambda ((eb str) (rbs str)) -> str
+                    (mk-db-row-ex 2 (norm-ts "2026-10" "03") "4" "live_run" "H" "w111" nil
+                                  (jcat (ps2 "2" "3") (snap-off eb rbs)) "{}" "{}" (mem2 "1000" "1000") "{}")))
+         (eb-ok (cat "\"" (M-RET) "\":1100.0,\"" (M-MID) "\":980.0"))
+         (e-flip (pg-err repo bin tmp "w3_ret_mrg_flip"
+                   (list a2 p1h p2f (mrg-off eb-ok "\"rb-ret\""))))
          ;; 2) The outgoing cohort reached +9% on the retired probe, then settled at +5% with mid_rss_kb at +3%.
          ;;    A cohort_bridge onto H2 recomputes the historical vector under the old scope (W3-72's disclosures,
          ;;    moved one bridge further down the series, still match while mixed scopes keep failing).
@@ -2333,6 +2363,11 @@
             (jstr= (get-db-bucket (at sc-mrg 1) "peak_rss") "worst_metric" (M-MID))
             (jnear (get-db-bucket (at sc-mrg 1) "peak_rss") "drift_pct" 2.0408163265306123 1e-6)
             (jfalse (db-of sc-mrg) "cap_breached")))
+      ("W3-77: a flat retired probe does not erase an active merge's peak_rss pay-down (kept at +2.04% drift), while flipping an old-scope peak_rss bit off in the snapshot fails closed as tampering"
+       (and (rc= sc-mrg2 0)
+            (jtrue (get-db-bucket (at sc-mrg2 1) "peak_rss") "pay_down_mode")
+            (jnear (get-db-bucket (at sc-mrg2 1) "peak_rss") "drift_pct" 2.0408163265306123 1e-6)
+            (err-is e-flip "reconciled snapshot cannot clear historical pay_down_mode on bucket peak_rss")))
       ("W3-74: a cohort_bridge carries the historical peak_rss pay-down onto the new cohort, so an old-scope superseded disclosure (+5.0%, pay-down true) and a current-scope one (+3.0%) both replay while mixing the scopes fails closed"
        (and (all-rc= 0 sc-br-hist sc-br-cur)
             (jnear (j/jget-map (db-of sc-br-hist) "superseded_cohort" (map)) "max_drift_pct" 5.0 1e-6)

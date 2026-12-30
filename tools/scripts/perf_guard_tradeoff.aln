@@ -423,6 +423,12 @@
         (or (s/contains mid "_a64") (s/starts-with mid "alienpic_a64")
             (s/contains mid "_wasm32") (s/ends-with mid "_wasi") (s/ends-with mid "_os")
             (pairp (member mid (list "app_alienpic_ambc" "app_alienpic_kotlin" "app_alienpic_swift" "app_alienpic_wasm"))))))
+  ;; True when `m` has the canonical Debt-Bank `mem.<stem>.<field>_kb` shape, with a non-empty stem and field
+  ;; and no further dot, so `mem.max_rss_kb` and `mem..max_rss_kb` never classify as peak RSS.
+  (def- mem-kb-id-p ((m str)) -> bool
+    (and (s/starts-with m "mem.") (s/ends-with m "_kb")
+         (let ((d (string-find m "." 4)))
+           (and (fx> d 4) (fx< (string-find m "." (fx+ d 1)) 0) (fx> (fx- (len m) d) 4)))))
   ;; True when `size.<w>.text` is a tracked `-O2` x86-64 `.text` metric in `o2_emitted_size`.
   (def- tracked-o2-text-p ((m str)) -> bool (if (not (and (s/starts-with m "size.") (s/ends-with m ".text"))) nil
       (let ((mid (metric-mid m "size."))) (or (equal mid "deltablue_o2_x64") (equal mid "symbolic_lisp_o2_x64")
@@ -478,7 +484,8 @@
          (vec "rule5" "compiler_size" "pos_num" t)) ((or (equal m "size.src.loc") (equal m "size.tools.loc")
              (and (s/starts-with m "size.lib") (s/ends-with m ".loc"))) (vec "rule5" "compiler_size" "nonneg_num" nil))
         ((and (s/starts-with m "size.") (s/ends-with m ".bytes")) (vec "rule5" "o2_emitted_size" "pos_num" t))
-        ((and (s/starts-with m "mem.") (s/ends-with m "_kb")) (vec "rule5" "peak_rss" "pos_num" t))
+        ((equal m "mem.rss_lib_trim.post_exit_rss_kb") (vec "rule4" "excluded" "pos_num" nil))
+        ((and (s/starts-with m "mem.") (mem-kb-id-p m)) (vec "rule5" "peak_rss" "pos_num" t))
         ((and (s/starts-with m "mem.") (or (s/ends-with m ".alloc_bytes") (s/ends-with m ".peak_live_bytes"))) (vec "rule5" "gc_alloc" "nonneg_num" t))
         ((and (s/starts-with m "mem.") (s/ends-with m ".gc_count")) (vec "rule5" "gc_alloc" "nonneg_int_ceiling" nil))
         ((equal m "runtime.leaf_cabi.insns") (vec "rule5" "runtime_tail" "nonneg_num" nil))
