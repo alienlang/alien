@@ -33,26 +33,27 @@
     (let ((n (map-get counts key))) (if (fixnump n) n initial)))
   ;; Packs namespace and tag from the same DOM word for the per-type counts map.
   (defmacro tix-key (w) `(fxor (u64-bf ,w 10 2097151) (fxshl (u64-bf ,w 4 3) 21)))
-  ;; Writes the per-type totals for the element siblings starting at c.
-  (def- tix-counts ((m i64-vec) (c i64) (counts (map i64 i64)) (v !i64-vec)) -> !i64-vec
+  ;; Writes the per-type totals for the element siblings starting at c, caching the current run.
+  (def- tix-counts ((m i64-vec) (c i64) (counts (map i64 i64)) (lk i64) (lc i64) (v !i64-vec)) -> !i64-vec
     (if (fx< c 0) v
-      (let* ((w (i64-vec-ref m c)) (k (fxshl (u64-bf w 31 33554431) 1)))
-        (tix-counts m (next-elem m c) counts (i64-vec-set v (fx+ k 1) (tix-count counts (tix-key w) 1))))))
-  ;; Assigns running per-type positions, then writes final totals.
-  (def- tix-run ((m i64-vec) (c i64) (first i64) (counts (map i64 i64)) (v !i64-vec)) -> !i64-vec
-    (if (fx< c 0) (tix-counts m first counts v)
-      (let* ((w (i64-vec-ref m c)) (key (tix-key w)) (k (fx+ (tix-count counts key 0) 1))
-             ((v1 !i64-vec) (i64-vec-set v (fxshl (u64-bf w 31 33554431) 1) k)))
-        (tix-run m (next-elem m c) first (map-put counts key k) v1))))
+      (let* ((w (i64-vec-ref m c)) (key (tix-key w)) (n (if (fx= key lk) lc (tix-count counts key 1))))
+        (tix-counts m (next-elem m c) counts key n (i64-vec-set v (fx+ (fxshl (u64-bf w 31 33554431) 1) 1) n)))))
+  ;; Assigns running per-type positions, caching the current run so the map changes once per run, then writes totals.
+  (def- tix-run ((m i64-vec) (c i64) (first i64) (counts (map i64 i64)) (lk i64) (lc i64) (v !i64-vec)) -> !i64-vec
+    (if (fx< c 0) (tix-counts m first (if (fx< lk 0) counts (map-put counts lk lc)) -1 0 v)
+      (let* ((w (i64-vec-ref m c)) (key (tix-key w))
+             (cs (if (or (fx= key lk) (fx< lk 0)) counts (map-put counts lk lc)))
+             (k (fx+ (if (fx= key lk) lc (tix-count cs key 0)) 1)))
+        (tix-run m (next-elem m c) first cs key k (i64-vec-set v (fxshl (u64-bf w 31 33554431) 1) k)))))
   ;; Computes same-type positions under every parent with more than 64 element children.
   (def- css-tix-all ((m i64-vec) (order i64-vec) (olen i64) (i i64) (v !i64-vec)) -> !i64-vec
     (if (fx>= i olen) v
       (let ((p (fxshr (i64-vec-ref order i) 20)))
         (if (or (fx< p 0) (fx<= (m-nelem m p) 64)) (css-tix-all m order olen (fx+ i 3) v)
-          (let ((f (first-elem m p))) (css-tix-all m order olen (fx+ i 3) (tix-run m f f (make-map) v)))))))
+          (let ((f (first-elem m p))) (css-tix-all m order olen (fx+ i 3) (tix-run m f f (make-map) -1 0 v)))))))
   ;; Adds the of-type positions of the root's children.
   (def- css-tix-root ((m i64-vec) (r i64) (v !i64-vec)) -> !i64-vec
-    (if (fx<= (m-nelem m r) 64) v (let ((f (first-elem m r))) (tix-run m f f (make-map) v))))
+    (if (fx<= (m-nelem m r) 64) v (let ((f (first-elem m r))) (tix-run m f f (make-map) -1 0 v))))
   ;; True when any element in order[i..olen) has more than 64 element children (avoids an unused tix alloc).
   (def- css-tix-any-big? ((m i64-vec) (order i64-vec) (olen i64) (i i64)) -> bool
     (if (fx>= i olen) nil

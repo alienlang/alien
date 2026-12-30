@@ -738,6 +738,96 @@
                              (res/Err "css: query exceeded its work budget")) "exhausted budget after partial match is Err")))
     0))
 
+;; Returns the handle of the element with the given id selector.
+(def- id-of ((doc html/HtmlDoc) (sel str)) -> i64
+  (match (css/css-query-one doc sel) ((res/Ok id) id) ((res/Err e) (error e))))
+
+;; Returns how many elements a selector matches.
+(def- q-count ((doc html/HtmlDoc) (sel str)) -> i64
+  (match (css/css-query-all doc sel) ((res/Ok xs) (len xs)) ((res/Err e) (error e))))
+
+;; Inline untagged class/id attributes (a data-* neighbour defeats tagged records), external names and values,
+;; quirks case folding, SWAR token boundaries, run-cached of-type tables, and one-direction of-type scans.
+(def- check-inline-attrs-of-type () -> i64
+  (let* ((ctl (bytes-byte 1))
+         (doc (match (html/html-parse
+                       (cat "<!doctype html><main>"
+                            "<div id=a data-x=\"1\" class=\"btn active large\"></div>"
+                            "<div id=b class=\"active large\" data-x=\"1\"></div>"
+                            "<div id=c class=\"btn active\" data-x=\"1\"></div>"
+                            "<div id=d class=\"xact activex act\" data-x=\"1\"></div>"
+                            "<div id=e class=\"a  b\tactive\nc\" data-x=\"1\"></div>"
+                            (cat "<div id=f class=\"z aa" ctl "bb target\" data-x=\"1\"></div>")
+                            "<div CLASS=\"upper active\" id=g></div>"
+                            "<div id=h class=\"ent &amp; active\"></div>"
+                            "<div id=i class=\"  active  \" data-x=\"1\"></div>"
+                            "<span id=j class=active></span>"
+                            "<div data-a=\"1\" data-b=\"2\" data-c=\"3\" data-d=\"4\" class=\"deep active\" id=k></div>"
+                            "<div id=d2 class=\"x activex y c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29 c30\" data-x=\"1\"></div><input id=cb type=CHECKBOX checked><input id=tx type=text disabled>"
+                            "<button id=bt></button><ul id=sm><li id=s1></li><div id=sd></div><li id=s2></li>"
+                            "<span id=ss></span><li id=s3></li></ul></main>"))
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (assert-eq (equal (css/css-query-all doc ".active")
+                              (res/Ok (list (id-of doc "#a") (id-of doc "#b") (id-of doc "#c") (id-of doc "#e")
+                                            (id-of doc "#g") (id-of doc "#h") (id-of doc "#i") (id-of doc "#j")
+                                            (id-of doc "#k"))))
+                       "active across tagged, untagged, external and padded class values"))
+         (_ (assert-eq (and (equal (css/css-query-all doc ".act") (res/Ok (list (id-of doc "#d"))))
+                            (equal (css/css-query-all doc ".tive") (res/Ok nil))
+                            (equal (css/css-query-all doc ".activex") (res/Ok (list (id-of doc "#d") (id-of doc "#d2"))))
+                            (equal (css/css-query-all doc ".target") (res/Ok (list (id-of doc "#f"))))
+                            (equal (css/css-query-all doc (cat ".aa\\" "1 bb")) (res/Ok (list (id-of doc "#f"))))
+                            (equal (css/css-query-all doc "div#k.deep") (res/Ok (list (id-of doc "#k"))))
+                            (not (css/css-matches? doc (id-of doc "#d2") ".act"))
+                            (css/css-matches? doc (id-of doc "#d2") ".activex")
+                            (equal (css/css-query-all doc "div#g.upper:enabled") (res/Ok nil)))
+                       "whole-token boundaries, control bytes and deep untagged id"))
+         (_ (assert-eq (and (equal (css/css-query-all doc ":checked") (res/Ok (list (id-of doc "#cb"))))
+                            (equal (css/css-query-all doc ":disabled") (res/Ok (list (id-of doc "#tx"))))
+                            (equal (css/css-query-all doc ":enabled") (res/Ok (list (id-of doc "#cb") (id-of doc "#bt"))))
+                            (fx= (q-count doc "div, .active") 13))
+                       "form pseudo-classes and deduplicated union"))
+         (_ (assert-eq (and (equal (css/css-query-all doc "#sm > li:nth-of-type(2)") (res/Ok (list (id-of doc "#s2"))))
+                            (equal (css/css-query-all doc "#sm > li:nth-last-of-type(2)") (res/Ok (list (id-of doc "#s2"))))
+                            (equal (css/css-query-all doc "#sm > li:nth-last-of-type(1)") (res/Ok (list (id-of doc "#s3"))))
+                            (equal (css/css-query-all doc "#sm > :only-of-type")
+                                   (res/Ok (list (id-of doc "#sd") (id-of doc "#ss"))))
+                            (equal (css/css-query-all doc "#sm > li:first-of-type") (res/Ok (list (id-of doc "#s1"))))
+                            (equal (css/css-query-all doc "#sm > li:last-of-type") (res/Ok (list (id-of doc "#s3")))))
+                       "one-direction small-parent of-type scans"))
+         (quirks (match (html/html-parse "<main><div id=ItemX class=\"Btn ACTIVE\" data-x=\"1\"></div><div id=y class=\"other\"></div></main>")
+                   ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (assert-eq (and (equal (css/css-query-all quirks ".active") (css/css-query-all quirks "#itemx"))
+                            (equal (css/css-query-all quirks ".btn") (css/css-query-all quirks "#ITEMX"))
+                            (equal (css/css-query-all quirks ".act") (res/Ok nil)))
+                       "quirks class and id case folding on the fast lookup"))
+         (ext-id (match (html/html-parse "<!doctype html><main><div ID=\"Upper\" data-x=\"1\"></div><div id=\"a&amp;b\" data-x=\"1\"></div></main>")
+                   ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (assert-eq (and (fx= (q-count ext-id "#Upper") 1) (fx= (q-count ext-id "#upper") 0)
+                            (fx= (q-count ext-id "#a\\&b") 1) (fx= (q-count ext-id "[id='a&b']") 1))
+                       "external name and entity-decoded id values"))
+         (_ (assert-eq (and (fx= (q-count (match (html/html-parse "<!doctype html><main><div data-x=\"1\" class=\"z act\">")
+                                            ((res/Ok d) d) ((res/Err e) (error e))) ".act") 1)
+                            (fx= (q-count (match (html/html-parse "<!doctype html><main><div data-x=\"1\" class=\"act\">")
+                                            ((res/Ok d) d) ((res/Err e) (error e))) ".act") 1)
+                            (fx= (q-count (match (html/html-parse "<!doctype html><main><div data-x=\"1\" class=\"z active y\">")
+                                            ((res/Ok d) d) ((res/Err e) (error e))) ".active") 1))
+                       "untagged class values ending within seven bytes of EOF"))
+         (big (match (html/html-parse (cat "<!doctype html><main>"
+                                           (rep-str "<li></li><li></li><div></div><span></span><x-a></x-a>" 30 (strbuf-new 4000))
+                                           "</main><section>"
+                                           (rep-str "<p></p>" 80 (strbuf-new 1000)) "</section>"))
+                ((res/Ok d) d) ((res/Err e) (error e)))))
+    (assert-eq (and (fx= (q-count big "main > li:nth-of-type(60)") 1)
+                    (fx= (q-count big "main > li:nth-of-type(61)") 0)
+                    (fx= (q-count big "main > div:nth-last-of-type(30)") 1)
+                    (fx= (q-count big "main > x-a:nth-of-type(30)") 1)
+                    (fx= (q-count big "main > :nth-of-type(2n)") 75)
+                    (fx= (q-count big "main > :nth-last-of-type(1)") 4)
+                    (fx= (q-count big "section > p:nth-of-type(80)") 1)
+                    (fx= (q-count big "section > p:nth-of-type(2n)") 40))
+               "run-cached of-type table over mixed, custom and homogeneous big parents")))
+
 ;; Entrypoint executing all Wave-8M differential, SWAR, carry-trap, O(1)-stack, and golden-digest assertions.
 (def main () -> str
   (let* ((_ (check-comment-tokens))
@@ -757,7 +847,8 @@
          (_ (check-match-list))
          (_ (check-vm-prefilters))
          (_ (check-nested-routing))
-         (_ (check-list-resume)))
+         (_ (check-list-resume))
+         (_ (check-inline-attrs-of-type)))
     (bind (dg cnt) (compute-golden)
       (let* ((_ (assert-eq (fx>= cnt 1000) (cat "expected >= 1000 cases, got " (str cnt))))
              (_ (assert-eq (equal dg "ac50b6ddde498550cb8bace3285464ca82a3cb2d539139c661e5ab2bbef74a3c")
