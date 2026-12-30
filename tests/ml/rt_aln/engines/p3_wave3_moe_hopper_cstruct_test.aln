@@ -1,0 +1,1254 @@
+;;; tests/ml/rt_aln/engines/p3_wave3_moe_hopper_cstruct_test.aln -- Wave-3 moe/hopper c-struct packing parity.
+;;;
+;;; Builds the four Pure-Alien objects (moe/hopper hosted exports plus moe/hopper freestanding leaves),
+;;; links them as shared libraries, and checks every packed field offset with distinct values against
+;;; independent hardcoded offsets and hardcoded golden checksums. Distinct-value swaps, 32-bit
+;;; pointer truncation, and loss of any pinned NULL, bound, alignment, wrap or overlap guard
+;;; change the order-sensitive multiply-xor checksum or the exact return code, so the suite
+;;; fails. Zero C files are compiled or written by the test; the mock CUDA driver is the out_mock
+;;; checksum word in each Params block.
+;;;
+;;; Run from the repository root:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/rt_aln/engines/p3_wave3_moe_hopper_cstruct_test.aln \
+;;;     --link-exe /tmp/p3w3 --link-lib dl && /tmp/p3w3
+
+(extern-c dl-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c dl-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+;; Directory holding freshly built shared libraries, printed by build-script.
+(def- build-script () -> str
+  (cat "set -eu; d=$(mktemp -d \"${TMPDIR:-/tmp}/p3w3.XXXXXX\"); trap 'rm -rf \"$d\"' EXIT\n"
+       "ALIEN=\"${ALIEN_BIN:-${ALIEN:-build/alien}}\"\n"
+       "\"$ALIEN\" --lib -O2 --strict-c-abi --caps all --lib-dir lib --out-obj \"$d/moe.o\" "
+       "--file ext/ml/rt_aln/engines/moe_cu_drv_pure.aln >&2\n"
+       "\"$ALIEN\" --lib -O2 --strict-c-abi --caps all --lib-dir lib --out-obj \"$d/hopper.o\" "
+       "--file ext/ml/rt_aln/engines/hopper_cu_drv_pure.aln >&2\n"
+       "\"$ALIEN\" --alien-s --verify-ir --out-obj \"$d/moe_abi.o\" "
+       "--file ext/ml/rt_aln/engines/moe_cu_drv_pure_abi.als >&2\n"
+       "\"$ALIEN\" --alien-s --verify-ir --out-obj \"$d/hopper_abi.o\" "
+       "--file ext/ml/rt_aln/engines/hopper_cu_drv_pure_abi.als >&2\n"
+       "${CC:-cc} -shared -Wl,-z,defs -o \"$d/moe.so\" \"$d/moe.o\" -lpthread -ldl -lm >&2\n"
+       "${CC:-cc} -shared -Wl,-z,defs -o \"$d/hopper.so\" \"$d/hopper.o\" -lpthread -ldl -lm >&2\n"
+       "${CC:-cc} -shared -nostdlib -Wl,-z,defs -o \"$d/moe_abi.so\" \"$d/moe_abi.o\" >&2\n"
+       "${CC:-cc} -shared -nostdlib -Wl,-z,defs -o \"$d/hopper_abi.so\" \"$d/hopper_abi.o\" >&2\n"
+       "trap - EXIT; printf %s \"$d\""))
+
+;; Seed of every mock checksum (same constant in all four shims).
+(def- seed () -> i64 2271560481)
+
+;; One fold step, matching hop-fold / gate-fold in the shims (masked history).
+(def- fold ((h i64) (v i64)) -> i64 (fxxor (* (fxand h 1099511627775) 31) v))
+
+;; Widens a non-negative pointer to i64 (pointers are int, checksums are i64).
+(def- ptr->i64-acc ((x int) (bit i64) (acc i64)) -> i64
+  (if (<= x 0)
+    acc
+    (ptr->i64-acc (/ x 2) (* bit 2) (if (= (mod x 2) 1) (+ acc bit) acc))))
+
+;; Non-negative pointer as i64.
+(def- ptr->i64 ((x int)) -> i64 (ptr->i64-acc x 1 0))
+
+;; Fails the suite with label unless ok holds.
+(def- chk ((label str) (ok any)) -> bool (if ok t (error (cat "p3_wave3 FAIL: " label))))
+
+;; Fails unless got equals want.
+(def- same ((label str) (want any) (got any)) -> bool
+  (chk (cat label ": want " (format-sexp want) " got " (format-sexp got)) (equal want got)))
+
+;; Address of C entry point fn in library l, or fail.
+(def- entry ((l int) (fn str)) -> int !ffi
+  (let ((p (dl-sym l fn)))
+    (if (= p 0) (error (cat "p3_wave3 FAIL: no " fn)) p)))
+
+;; One-pointer hosted entry (Params pointer) returning i32.
+(def- call-p1 ((l int) (fn str) (p int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) (entry l fn) p))
+
+;; Slice leaf: (ptr, len) plus no scalars.
+(def- call-s1 ((l int) (fn str) (p int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64) -> i64) (entry l fn) p n))
+
+;; Zero-argument size leaf.
+(def- call-z ((l int) (fn str)) -> i64 !ffi
+  (call-c-fn (c-fn () -> i64) (entry l fn)))
+
+;; One-argument size leaf.
+(def- call-i1 ((l int) (fn str) (a i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) (entry l fn) a))
+
+;; Two-string params-off lookup, returning the byte offset (or -1 for unknown).
+(def- call-s2 ((l int) (fn str) (a str) (b str)) -> i64 !ffi
+  (call-c-fn (c-fn (c-str c-str) -> i64) (entry l fn) a b))
+
+;; One-string MoE params-off lookup, returning the byte offset (or -1).
+(def- call-m1 ((l int) (fn str) (a str)) -> i64 !ffi
+  (call-c-fn (c-fn (c-str) -> i64) (entry l fn) a))
+
+;; Fresh buffer of n bytes filled with v; buffers live until the suite ends.
+(def- buf ((n i64) (v i64)) -> int !ffi
+  (let ((p (ffi-alloc-buf n))) (ffi-memset p v n) p))
+
+;; Writes 64-bit words from byte offset off on.
+(def- w64! ((p int) (off i64) (vs (list int))) -> int !ffi
+  (if (null vs) p (progn (ffi-write-u64 p off (car vs)) (w64! p (+ off 8) (cdr vs)))))
+
+;; Writes signed 32-bit words from byte offset off on.
+(def- w32! ((p int) (off i64) (vs (list i64))) -> int !ffi
+  (if (null vs)
+    p
+    (progn (ffi-write-i32 p off (if (> (car vs) 2147483647)
+                                   (- (car vs) 4294967296)
+                                   (car vs)))
+           (w32! p (+ off 4) (cdr vs)))))
+
+;; i32 value for raw float bits (signed form).
+(def- bits32 ((u i64)) -> i64 (if (> u 2147483647) (- u 4294967296) u))
+
+;; Folds every value of vs into h in list order (order-sensitive).
+(def- fold-list ((h i64) (vs (list i64))) -> i64
+  (if (null vs) h (fold-list (fold h (car vs)) (cdr vs))))
+
+;; Expands a u64 field value into its low then high 32-bit halves (lo/hi split).
+(def- pair ((v int)) -> (list i64)
+  (list (fxand (ptr->i64 v) 4294967295) (fxand (fxshr (ptr->i64 v) 32) 4294967295)))
+
+;; Expands a list of u64 field values into lo/hi half-word lists, in order.
+(def- split-u64 ((vs (list int))) -> (list i64)
+  (if (null vs) nil (append (pair (car vs)) (split-u64 (cdr vs)))))
+
+;; Expected moe checksum from literals in C field order (u64 fields contribute lo then hi halves,
+;; u32 fields contribute one word, mirroring moe-pure-mock-checksum).
+(def- moe-expect ((xs (list int))) -> i64
+  (fold-list (seed)
+    (append (split-u64 (list (at xs 0) (at xs 1) (at xs 2) (at xs 3)))
+      (append (list (ptr->i64 (at xs 4)) (ptr->i64 (at xs 5)) (ptr->i64 (at xs 6)) 305419896)
+        (split-u64 (list (at xs 7) (at xs 8) (at xs 9) (at xs 10) (at xs 11) (at xs 12)
+                         (at xs 13) (at xs 14) (at xs 15) (at xs 16) (at xs 17) (at xs 18)
+                         (at xs 19) (at xs 20) (at xs 21) (at xs 22) (at xs 23) (at xs 24)))))))
+
+;; Expected flash checksum from literals in C field order (u64 fields contribute lo then hi halves,
+;; u32 fields contribute one word, mirroring hop-checksum-flash).
+(def- flash-expect ((xs (list int))) -> i64
+  (fold-list (seed)
+    (append (split-u64 (list (at xs 0) (at xs 1) (at xs 2) (at xs 3) (at xs 4) (at xs 5) (at xs 6)))
+      (append (list (ptr->i64 (at xs 7)) (ptr->i64 (at xs 8)) (ptr->i64 (at xs 9)) (ptr->i64 (at xs 10))
+                    (ptr->i64 (at xs 11)) (ptr->i64 (at xs 12)) (ptr->i64 (at xs 13)) (ptr->i64 (at xs 14))
+                    (ptr->i64 (at xs 15)) (ptr->i64 (at xs 16)) (ptr->i64 (at xs 17)))
+        (split-u64 (list (at xs 18)))))))
+
+;; Writes one 64-bit field of p at off with value v.
+(def- put64 ((p int) (off i64) (v int)) -> int !ffi (progn (ffi-write-u64 p off v) p))
+
+;; MoE suite: sizes, offsets, valid forward, checksums, NULL, bad flags, swap, truncation.
+(def moe-off-cases! ((m int) (ml int)) -> i64 !ffi
+  (same "moe leaves size" 200 (call-z ml "moe_pure_gate_size"))
+  (same "moe off x_bf16" 0 (call-m1 m "moe_pure_params_off_c" "x_bf16"))
+  (same "moe off x_bytes" 8 (call-m1 m "moe_pure_params_off_c" "x_bytes"))
+  (same "moe off router_logits" 16
+        (call-m1 m "moe_pure_params_off_c" "router_logits"))
+  (same "moe off logits_bytes" 24
+        (call-m1 m "moe_pure_params_off_c" "logits_bytes"))
+  (same "moe off logits_is_bf16" 32
+        (call-m1 m "moe_pure_params_off_c" "logits_is_bf16"))
+  (same "moe off num_tokens" 36
+        (call-m1 m "moe_pure_params_off_c" "num_tokens"))
+  (same "moe off aux_alpha" 40 (call-m1 m "moe_pure_params_off_c" "aux_alpha"))
+  (same "moe off pad0" 44 (call-m1 m "moe_pure_params_off_c" "pad0"))
+  (same "moe off otix" 48 (call-m1 m "moe_pure_params_off_c" "out_topk_idx"))
+  (same "moe off otixb" 56
+        (call-m1 m "moe_pure_params_off_c" "out_topk_idx_bytes"))
+  (same "moe off otw" 64 (call-m1 m "moe_pure_params_off_c" "out_topk_w"))
+  (same "moe off otwb" 72
+        (call-m1 m "moe_pure_params_off_c" "out_topk_w_bytes"))
+  (same "moe off oc" 80 (call-m1 m "moe_pure_params_off_c" "out_counts"))
+  (same "moe off ocb" 88
+        (call-m1 m "moe_pure_params_off_c" "out_counts_bytes"))
+  (same "moe off oo" 96 (call-m1 m "moe_pure_params_off_c" "out_offsets"))
+  (same "moe off oob" 104
+        (call-m1 m "moe_pure_params_off_c" "out_offsets_bytes"))
+  (same "moe off osm" 112 (call-m1 m "moe_pure_params_off_c" "out_slot_map"))
+  (same "moe off osmb" 120
+        (call-m1 m "moe_pure_params_off_c" "out_slot_map_bytes"))
+  (same "moe off owp" 128 (call-m1 m "moe_pure_params_off_c" "out_w_perm"))
+  (same "moe off owpb" 136
+        (call-m1 m "moe_pure_params_off_c" "out_w_perm_bytes"))
+  (same "moe off oxp" 144 (call-m1 m "moe_pure_params_off_c" "out_x_perm"))
+  (same "moe off oxpb" 152
+        (call-m1 m "moe_pure_params_off_c" "out_x_perm_bytes"))
+  (same "moe off oax" 160 (call-m1 m "moe_pure_params_off_c" "out_aux_loss"))
+  (same "moe off oaxb" 168
+        (call-m1 m "moe_pure_params_off_c" "out_aux_loss_bytes"))
+  (same "moe off eng" 176 (call-m1 m "moe_pure_params_off_c" "eng"))
+  (same "moe off stream" 184 (call-m1 m "moe_pure_params_off_c" "stream"))
+  (same "moe off mock" 192 (call-m1 m "moe_pure_params_off_c" "out_mock"))
+  (same "moe off unknown" -1 (call-m1 m "moe_pure_params_off_c" "zzz"))
+  0)
+
+;; MoE valid-path, checksum, scalar-fault, swap and truncation checks.
+(def moe-valid-cases! ((m int) (ml int)) -> i64 !ffi
+  (let* ((p (buf 200 165))
+         (xs (list 4294967296 4096 4294971392 4096 1 37 1065353216
+                   4294975488 2048 4294977536 2048 4294979584 1024 4294980608 1024
+                   4294981632 1024 4294982656 1024 4294983680 1024 4294984704 1024
+                   4294985728 4294986752)))
+    (put64 p 0 (at xs 0))
+    (put64 p 8 (at xs 1))
+    (put64 p 16 (at xs 2))
+    (put64 p 24 (at xs 3))
+    (ffi-write-i32 p 32 1)
+    (ffi-write-i32 p 36 37)
+    (ffi-write-i32 p 40 1065353216)
+    (ffi-write-i32 p 44 0)
+    (put64 p 48 (ptr->i64 (at xs 7)))
+    (put64 p 56 (ptr->i64 (at xs 8)))
+    (put64 p 64 (ptr->i64 (at xs 9)))
+    (put64 p 72 (ptr->i64 (at xs 10)))
+    (put64 p 80 (ptr->i64 (at xs 11)))
+    (put64 p 88 (ptr->i64 (at xs 12)))
+    (put64 p 96 (ptr->i64 (at xs 13)))
+    (put64 p 104 (ptr->i64 (at xs 14)))
+    (put64 p 112 (ptr->i64 (at xs 15)))
+    (put64 p 120 (ptr->i64 (at xs 16)))
+    (put64 p 128 (ptr->i64 (at xs 17)))
+    (put64 p 136 (at xs 18))
+    (put64 p 144 (at xs 19))
+    (put64 p 152 (at xs 20))
+    (put64 p 160 (at xs 21))
+    (put64 p 168 (at xs 22))
+    (put64 p 176 (at xs 23))
+    (put64 p 184 (at xs 24))
+    (put64 p 192 0)
+    ;; Golden byte offsets via the C entry (independent hardcoded values, not
+    ;; reads of own writes): a code offset bug fails here and in checksums below.
+    (same "moe go x_bf16" 0 (call-m1 m "moe_pure_params_off_c" "x_bf16"))
+    (same "moe go router_logits" 16 (call-m1 m "moe_pure_params_off_c" "router_logits"))
+    (same "moe go out_topk_idx" 48 (call-m1 m "moe_pure_params_off_c" "out_topk_idx"))
+    (same "moe go eng" 176 (call-m1 m "moe_pure_params_off_c" "eng"))
+    (same "moe go stream" 184 (call-m1 m "moe_pure_params_off_c" "stream"))
+    (chk "moe i32 lbf" (= (ffi-read-i32 p 32) 1))
+    (chk "moe i32 ntok" (= (ffi-read-i32 p 36) 37))
+    (chk "moe i32 alpha" (= (ffi-read-i32 p 40) 1065353216))
+    (same "moe leaves validate" 0 (call-s1 ml "moe_pure_validate_gate" p 200))
+    (same "moe hosted valid" 0 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "moe hosted checksum" (moe-expect xs) (ffi-read-u64 p 192))
+    (same "moe leaves checksum" (moe-expect xs) (call-s1 ml "moe_pure_checksum" p 200))
+    (same "moe golden" 26857132292511 (ffi-read-u64 p 192))
+    (same "moe leaves golden" 26857132292511
+          (call-s1 ml "moe_pure_checksum" p 200))
+    (let ((q (buf 200 165)))
+      (w64! q 0 (list (at xs 0) (at xs 1) (at xs 2) (at xs 3)))
+      (w32! q 32 (list 1 37 1065353216 0))
+      (w64! q 48
+        (list (ptr->i64 (at xs 7)) (ptr->i64 (at xs 8)) (ptr->i64 (at xs 9)) (ptr->i64 (at xs 10))
+              (ptr->i64 (at xs 11)) (ptr->i64 (at xs 12)) (ptr->i64 (at xs 13)) (ptr->i64 (at xs 14))
+              (ptr->i64 (at xs 15)) (ptr->i64 (at xs 16)) (ptr->i64 (at xs 17))
+              (at xs 18) (at xs 19) (at xs 20) (at xs 21) (at xs 22) (at xs 23) (at xs 24)))
+      (ffi-write-u64 q 192 0)
+      (let ((cp (call-p1 m "alien_moe_gate_dispatch_packed" q)))
+        (same "moe second buffer" 0 cp)
+        (same "moe deterministic" (moe-expect xs) (ffi-read-u64 q 192))))
+    (let ((bad (buf 200 0)))
+      (put64 bad 176 4294985728) (put64 bad 184 0) (put64 bad 0 4294967296) (put64 bad 8 4096)
+      (put64 bad 16 4294971392) (put64 bad 24 4096)
+      (ffi-write-i32 bad 32 1) (ffi-write-i32 bad 36 37) (ffi-write-i32 bad 40 1065353216)
+      (put64 bad 48 4294975488) (put64 bad 56 2048) (put64 bad 64 4294977536) (put64 bad 72 2048)
+      (put64 bad 80 4294979584) (put64 bad 88 1024) (put64 bad 96 4294980608) (put64 bad 104 1024)
+      (put64 bad 112 4294981632) (put64 bad 120 1024) (put64 bad 128 4294982656) (put64 bad 136 1024)
+      (put64 bad 144 4294983680) (put64 bad 152 1024) (put64 bad 160 4294984704) (put64 bad 168 1024)
+      (put64 bad 192 0)
+      (ffi-write-i32 bad 32 2) (same "moe bad lbf16" 1 (call-p1 m "alien_moe_gate_dispatch_packed" bad))
+      (ffi-write-i32 bad 32 1) (ffi-write-i32 bad 36 -1)
+      (same "moe bad ntok" 1 (call-p1 m "alien_moe_gate_dispatch_packed" bad))
+      (ffi-write-i32 bad 36 16385) (same "moe ntok high" 1 (call-p1 m "alien_moe_gate_dispatch_packed" bad))
+      (ffi-write-i32 bad 36 37) (ffi-write-i32 bad 40 (bits32 2143289344))
+      (same "moe nan alpha" 1 (call-p1 m "alien_moe_gate_dispatch_packed" bad))
+      (ffi-write-i32 bad 40 (bits32 3212836864))
+      (same "moe neg alpha" 1 (call-p1 m "alien_moe_gate_dispatch_packed" bad))
+      (ffi-write-i32 bad 40 1065353216) (ffi-write-u64 bad 176 0)
+      (same "moe null eng" 1 (call-p1 m "alien_moe_gate_dispatch_packed" bad))
+      (ffi-write-u64 bad 176 4294985728)
+      (let ((sw (ffi-read-u64 bad 0)))
+        (ffi-write-u64 bad 0 (ffi-read-u64 bad 16)) (ffi-write-u64 bad 16 sw))
+      (ffi-write-u64 bad 192 0)
+      (same "moe swapped valid" 0 (call-p1 m "alien_moe_gate_dispatch_packed" bad))
+      (same "moe swapped golden" 24325381922206 (ffi-read-u64 bad 192))
+      (same "moe swapped leaves" 24325381922206
+            (call-s1 ml "moe_pure_checksum" bad 200))
+      (let ((sw2 (ffi-read-u64 bad 0)))
+        (ffi-write-u64 bad 0 (ffi-read-u64 bad 16)) (ffi-write-u64 bad 16 sw2))
+      (ffi-write-u64 bad 0 4294967313)
+      (same "moe misaligned" 5 (call-p1 m "alien_moe_gate_dispatch_packed" bad))
+      (ffi-write-u64 bad 0 16) (ffi-write-u64 bad 192 0)
+      (same "moe truncated valid" 0 (call-p1 m "alien_moe_gate_dispatch_packed" bad))
+      (same "moe trunc golden" 21554918306067 (ffi-read-u64 bad 192))
+      (same "moe trunc leaves" 21554918306067
+            (call-s1 ml "moe_pure_checksum" bad 200))
+    (same "moe null params" 1 (call-p1 m "alien_moe_gate_dispatch_packed" 0))
+    (same "moe leaves null-len" 1 (call-s1 ml "moe_pure_validate_gate" (buf 200 0) 199))
+    (same "moe leaves short" 1 (call-s1 ml "moe_pure_validate_gate" (buf 199 0) 199))
+    0)))
+
+;; MoE suite entry: layout offsets followed by valid and fault cases.
+(def moe-cases! ((m int) (ml int)) -> i64 !ffi
+  (moe-off-cases! m ml)
+  (moe-valid-cases! m ml)
+  0)
+
+;; Flash suite: header, offsets, valid, checksums, paged/dims, swap, truncation.
+(def flash-cases! ((h int) (hl int)) -> i64 !ffi
+  (same "flash size" 128 (call-i1 hl "hop_pure_size" 0))
+  (let ((p (buf 128 165)))
+    (let ((xs (list 4294967312 4294967392 4294967472 4294967552 4294967632
+                   4294967712 4294967792 3 8 4 100 17 32 10 5 1065353216 1 1 4294968032)))
+      (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 128)
+      (put64 p 8 (at xs 0)) (put64 p 16 (at xs 1)) (put64 p 24 (at xs 2)) (put64 p 32 (at xs 3))
+      (put64 p 40 (at xs 4)) (put64 p 48 (at xs 5)) (put64 p 56 (at xs 6))
+      (ffi-write-i32 p 64 3) (ffi-write-i32 p 68 8) (ffi-write-i32 p 72 4) (ffi-write-i32 p 76 100)
+      (ffi-write-i32 p 80 17) (ffi-write-i32 p 84 32) (ffi-write-i32 p 88 10) (ffi-write-i32 p 92 5)
+      (ffi-write-i32 p 96 1065353216) (ffi-write-i32 p 100 1) (ffi-write-i32 p 104 1) (ffi-write-i32 p 108 0)
+      (put64 p 112 (at xs 18)) (put64 p 120 0)
+      ;; Golden byte offsets via the C entry (independent hardcoded values).
+      (same "flash go q" 8 (call-s2 h "hopper_pure_params_off_c" "flash" "q"))
+      (same "flash go pl" 56 (call-s2 h "hopper_pure_params_off_c" "flash" "pl"))
+      (same "flash go stream" 112 (call-s2 h "hopper_pure_params_off_c" "flash" "stream"))
+      (same "flash leaves validate" 0 (call-s1 hl "hop_validate_flash" p 128))
+      (same "flash hosted valid" 0
+            (call-p1 h "alien_hopper_flash_decode_packed" p))
+      (same "flash hosted checksum" (flash-expect xs) (ffi-read-u64 p 120))
+      (same "flash leaves checksum" (flash-expect xs)
+            (call-s1 hl "hop_checksum_flash" p 128))
+      (same "flash golden" 6951289337612 (ffi-read-u64 p 120))
+      (same "flash leaves golden" 6951289337612
+            (call-s1 hl "hop_checksum_flash" p 128))
+      (ffi-write-i32 p 0 2) (same "flash bad abi" 1 (call-p1 h "alien_hopper_flash_decode_packed" p))
+      (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 127)
+      (same "flash bad size" 1 (call-p1 h "alien_hopper_flash_decode_packed" p))
+      (ffi-write-i32 p 4 128) (ffi-write-i32 p 80 0)
+      (same "flash bad S" 1 (call-p1 h "alien_hopper_flash_decode_packed" p))
+      (ffi-write-i32 p 80 17) (ffi-write-i32 p 84 8)
+      (same "flash bad ps" 1 (call-p1 h "alien_hopper_flash_decode_packed" p))
+      (ffi-write-i32 p 84 32) (ffi-write-u64 p 8 4294967313)
+      (same "flash misaligned" 1 (call-p1 h "alien_hopper_flash_decode_packed" p))
+      (ffi-write-u64 p 8 16) (ffi-write-u64 p 120 0)
+      (same "flash truncated valid" 0
+            (call-p1 h "alien_hopper_flash_decode_packed" p))
+      (same "flash trunc golden" 879002012531 (ffi-read-u64 p 120))
+      (same "flash trunc leaves" 879002012531
+            (call-s1 hl "hop_checksum_flash" p 128))
+      (ffi-write-u64 p 8 (at xs 0))
+      (let ((sw (ffi-read-u64 p 8)))
+        (ffi-write-u64 p 8 (ffi-read-u64 p 16)) (ffi-write-u64 p 16 sw))
+      (ffi-write-u64 p 120 0)
+      (same "flash swapped valid" 0
+            (call-p1 h "alien_hopper_flash_decode_packed" p))
+      (same "flash swapped golden" 22603375072748 (ffi-read-u64 p 120))
+      (same "flash swapped leaves" 22603375072748
+            (call-s1 hl "hop_checksum_flash" p 128))
+      (let ((sw2 (ffi-read-u64 p 8))) (ffi-write-u64 p 8 (ffi-read-u64 p 16)) (ffi-write-u64 p 16 sw2)))
+    (same "flash null" 1 (call-p1 h "alien_hopper_flash_decode_packed" 0))
+    (same "flash leaves short" 1 (call-s1 hl "hop_validate_flash" (buf 128 0) 127))
+    0))
+
+;; Fwd/Bwd/Kvq/Varlen: sizes, valid, NULL, bad flag, leaves parity on return codes.
+(def hopper-rest-cases! ((h int) (hl int)) -> i64 !ffi
+  (same "hopper sizes" (list 128 128 168 136 120)
+        (list (call-i1 hl "hop_pure_size" 0) (call-i1 hl "hop_pure_size" 1)
+              (call-i1 hl "hop_pure_size" 2) (call-i1 hl "hop_pure_size" 3)
+              (call-i1 hl "hop_pure_size" 4)))
+  (let ((p (buf 128 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 128)
+    (put64 p 8 4294967296) (put64 p 16 4295098368) (put64 p 24 4295163904)
+    (put64 p 32 4295229440) (put64 p 40 4295348224) (put64 p 48 4294967712)
+    (put64 p 56 4294967792) (put64 p 64 4294967872) (put64 p 72 4294967952)
+    (put64 p 80 4294968032) (ffi-write-i32 p 88 5) (ffi-write-i32 p 92 8) (ffi-write-i32 p 96 4)
+    (ffi-write-i32 p 100 128) (ffi-write-i32 p 104 1) (ffi-write-i32 p 108 1)
+    (put64 p 112 4294968112) (put64 p 120 0)
+    (same "fwd hosted valid" 0
+          (call-p1 h "alien_hopper_qkv_rope_fwd_packed" p))
+    (same "fwd leaves valid" 0 (call-s1 hl "hop_validate_fwd" p 128))
+    (chk "fwd mock written" (not (= (ffi-read-u64 p 120) 0)))
+    (same "fwd leaves checksum" (ffi-read-u64 p 120)
+          (call-s1 hl "hop_checksum_fwd" p 128))
+    (same "fwd golden" 28300252630457 (ffi-read-u64 p 120))
+    (same "fwd leaves golden" 28300252630457
+          (call-s1 hl "hop_checksum_fwd" p 128))
+    (ffi-write-i32 p 100 64) (same "fwd bad D" 1 (call-p1 h "alien_hopper_qkv_rope_fwd_packed" p))
+    (same "fwd leaves bad D" 1 (call-s1 hl "hop_validate_fwd" p 128))
+    (ffi-write-i32 p 100 128) (ffi-write-i32 p 104 2)
+    (same "fwd bad hqk" 1 (call-p1 h "alien_hopper_qkv_rope_fwd_packed" p))
+    (ffi-write-i32 p 104 1) (ffi-write-u64 p 8 4294967313)
+    (same "fwd misaligned" 1 (call-p1 h "alien_hopper_qkv_rope_fwd_packed" p))
+    (ffi-write-u64 p 8 16) (ffi-write-u64 p 120 0)
+    (same "fwd truncated valid" 0
+          (call-p1 h "alien_hopper_qkv_rope_fwd_packed" p))
+    (same "fwd trunc golden" 15685004689912 (ffi-read-u64 p 120))
+    (same "fwd trunc leaves" 15685004689912
+          (call-s1 hl "hop_checksum_fwd" p 128)))
+  (let ((p (buf 168 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 168)
+    (put64 p 8 4294967296) (put64 p 16 4295098368) (put64 p 24 4295163904)
+    (put64 p 32 4295229440) (put64 p 40 4295348224) (put64 p 48 4294967712)
+    (put64 p 56 4294967792) (put64 p 64 4294967872) (put64 p 72 4294967952)
+    (put64 p 80 4294968032) (put64 p 88 4294968112) (put64 p 96 4294968192)
+    (put64 p 104 4294968272) (put64 p 112 4294968352) (ffi-write-i64 p 120 100000)
+    (ffi-write-i32 p 128 5) (ffi-write-i32 p 132 8) (ffi-write-i32 p 136 4)
+    (ffi-write-i32 p 140 128) (ffi-write-i32 p 144 1) (put64 p 152 4294968432) (put64 p 160 0)
+    (same "bwd hosted valid" 0
+          (call-p1 h "alien_hopper_qkv_rope_bwd_packed" p))
+    (same "bwd leaves valid" 0 (call-s1 hl "hop_validate_bwd" p 168))
+    (same "bwd leaves checksum" (ffi-read-u64 p 160)
+          (call-s1 hl "hop_checksum_bwd" p 168))
+    (same "bwd golden" 9889760313222 (ffi-read-u64 p 160))
+    (same "bwd leaves golden" 9889760313222
+          (call-s1 hl "hop_checksum_bwd" p 168))
+    (ffi-write-i64 p 120 0) (same "bwd bad dwpe" 1 (call-p1 h "alien_hopper_qkv_rope_bwd_packed" p))
+    (ffi-write-i64 p 120 100000) (ffi-write-i32 p 140 64)
+    (same "bwd bad D" 1 (call-p1 h "alien_hopper_qkv_rope_bwd_packed" p)))
+  (let ((p (buf 136 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 136)
+    (put64 p 8 4294967296) (put64 p 16 4295098368) (put64 p 24 4295163904)
+    (put64 p 32 4295229440) (put64 p 40 4295348224) (put64 p 48 4294967712)
+    (put64 p 56 4294967792) (put64 p 64 4294967872) (put64 p 72 4294967952)
+    (put64 p 80 4294968032) (ffi-write-i32 p 88 2) (ffi-write-i32 p 92 8) (ffi-write-i32 p 96 4)
+    (ffi-write-i32 p 100 8) (ffi-write-i32 p 104 5) (ffi-write-i32 p 108 16)
+    (ffi-write-i32 p 112 1065353216) (ffi-write-i32 p 116 1) (put64 p 120 4294968112) (put64 p 128 0)
+    (same "kvq hosted valid" 0 (call-p1 h "alien_hopper_kvq_decode_packed" p))
+    (same "kvq leaves valid" 0 (call-s1 hl "hop_validate_kvq" p 136))
+    (same "kvq leaves checksum" (ffi-read-u64 p 128)
+          (call-s1 hl "hop_checksum_kvq" p 136))
+    (same "kvq golden" 29971850070532 (ffi-read-u64 p 128))
+    (same "kvq leaves golden" 29971850070532
+          (call-s1 hl "hop_checksum_kvq" p 136))
+    (ffi-write-i32 p 108 257) (same "kvq bad S" 1 (call-p1 h "alien_hopper_kvq_decode_packed" p))
+    (ffi-write-i32 p 108 16) (ffi-write-u64 p 32 4294967553)
+    (same "kvq misaligned" 1 (call-p1 h "alien_hopper_kvq_decode_packed" p)))
+  (let ((p (buf 120 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 120)
+    (put64 p 8 4294967296) (put64 p 16 4295098368) (put64 p 24 4295163904)
+    (put64 p 32 4295229440) (put64 p 40 4295348224)
+    (ffi-write-i32 p 48 2) (ffi-write-i32 p 52 8) (ffi-write-i32 p 56 4) (ffi-write-i32 p 60 128)
+    (ffi-write-i32 p 64 64) (ffi-write-i32 p 68 128) (ffi-write-i64 p 72 1024) (ffi-write-i64 p 80 512)
+    (ffi-write-i64 p 88 512) (ffi-write-i32 p 96 1065353216) (ffi-write-i32 p 100 1)
+    (put64 p 104 0) (put64 p 112 0)
+    (same "varlen hosted valid" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "varlen leaves valid" 0 (call-s1 hl "hop_validate_varlen" p 120))
+    (same "varlen leaves checksum" (ffi-read-u64 p 112)
+          (call-s1 hl "hop_checksum_varlen" p 120))
+    (same "varlen golden" 15558387941907 (ffi-read-u64 p 112))
+    (same "varlen leaves golden" 15558387941907
+          (call-s1 hl "hop_checksum_varlen" p 120))
+    (ffi-write-i32 p 60 32) (same "varlen bad D" -1 (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "varlen leaves bad D" -1 (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-i32 p 60 128) (ffi-write-u64 p 8 4294967313)
+    (same "varlen misaligned" -3 (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "varlen leaves misaligned" -3 (call-s1 hl "hop_validate_varlen" p 120)))
+  (same "hopper nulls" (list 1 1 1 1 -1)
+        (list (call-p1 h "alien_hopper_flash_decode_packed" 0)
+              (call-p1 h "alien_hopper_qkv_rope_fwd_packed" 0)
+              (call-p1 h "alien_hopper_qkv_rope_bwd_packed" 0)
+              (call-p1 h "alien_hopper_kvq_decode_packed" 0)
+              (call-p1 h "alien_hopper_embed_varlen_fa_packed" 0)))
+  0)
+
+;; Mutant sweep: ten targeted corruptions failing with rc=1, rc=5 (misaligned), or -1 (varlen).
+(def mutant-cases! ((m int) (h int) (ml int) (hl int)) -> i64 !ffi
+  (let ((p (buf 200 0)))
+    (put64 p 0 4294967296) (put64 p 8 4096) (put64 p 16 4294971392) (put64 p 24 4096)
+    (ffi-write-i32 p 32 1) (ffi-write-i32 p 36 8) (ffi-write-i32 p 40 1065353216)
+    (put64 p 48 4294975488) (put64 p 56 2048) (put64 p 64 4294977536) (put64 p 72 2048)
+    (put64 p 80 4294979584) (put64 p 88 1024) (put64 p 96 4294980608) (put64 p 104 1024)
+    (put64 p 112 4294981632) (put64 p 120 1024) (put64 p 128 4294982656) (put64 p 136 1024)
+    (put64 p 144 4294983680) (put64 p 152 1024) (put64 p 160 4294984704) (put64 p 168 1024)
+    (put64 p 176 4294985728) (put64 p 184 0) (put64 p 192 0)
+    (same "mutant-1 moe null eng" 1 (call-p1 m "alien_moe_gate_dispatch_packed" (progn (ffi-write-u64 p 176 0) p)))
+    (ffi-write-u64 p 176 4294972160)
+    (same "mutant-2 moe lbf16" 1 (call-p1 m "alien_moe_gate_dispatch_packed" (progn (ffi-write-i32 p 32 7) p)))
+    (ffi-write-i32 p 32 1)
+    (same "mutant-3 moe ntok" 1
+          (call-p1 m "alien_moe_gate_dispatch_packed" (progn (ffi-write-i32 p 36 99999) p)))
+    (ffi-write-i32 p 36 8)
+    (same "mutant-4 moe alpha" 1
+          (call-p1 m "alien_moe_gate_dispatch_packed"
+                   (progn (ffi-write-i32 p 40 (bits32 2139095040)) p)))
+    (ffi-write-i32 p 40 1065353216)
+    (same "mutant-5 moe trunc" 5
+          (call-p1 m "alien_moe_gate_dispatch_packed" (progn (ffi-write-u64 p 48 17) p)))
+    (ffi-write-u64 p 48 4294975488))
+  (let ((f (buf 128 0)))
+    (ffi-write-i32 f 0 1) (ffi-write-i32 f 4 128)
+    (put64 f 8 4294967312) (put64 f 16 4294967392) (put64 f 24 4294967472) (put64 f 32 4294967552)
+    (put64 f 40 4294967632) (put64 f 48 4294967712) (put64 f 56 4294967792)
+    (ffi-write-i32 f 64 1) (ffi-write-i32 f 68 4) (ffi-write-i32 f 72 4) (ffi-write-i32 f 76 8)
+    (ffi-write-i32 f 80 8) (ffi-write-i32 f 84 32) (ffi-write-i32 f 88 10) (ffi-write-i32 f 92 5)
+    (ffi-write-i32 f 96 1065353216) (ffi-write-i32 f 100 0) (ffi-write-i32 f 104 1) (put64 f 112 0) (put64 f 120 0)
+    (same "mutant-6 flash abi" 1 (call-p1 h "alien_hopper_flash_decode_packed" (progn (ffi-write-i32 f 0 9) f)))
+    (ffi-write-i32 f 0 1)
+    (same "mutant-7 flash hq" 1
+          (call-p1 h "alien_hopper_flash_decode_packed" (progn (ffi-write-i32 f 68 0) f)))
+    (ffi-write-i32 f 68 4)
+    (same "mutant-8 flash trunc" 1
+          (call-p1 h "alien_hopper_flash_decode_packed" (progn (ffi-write-u64 f 16 17) f)))
+    (ffi-write-u64 f 16 4294967392)
+    (let ((v (buf 120 0)))
+      (ffi-write-i32 v 0 1) (ffi-write-i32 v 4 120)
+      (put64 v 8 4294967312) (put64 v 16 4294967392) (put64 v 24 4294967472)
+      (put64 v 32 4294967552) (put64 v 40 4294967632)
+      (ffi-write-i32 v 48 1) (ffi-write-i32 v 52 8) (ffi-write-i32 v 56 4) (ffi-write-i32 v 60 32)
+      (ffi-write-i32 v 64 32) (ffi-write-i32 v 68 64) (ffi-write-i64 v 72 1024) (ffi-write-i64 v 80 512)
+      (ffi-write-i64 v 88 512) (ffi-write-i32 v 96 1065353216) (ffi-write-i32 v 100 0) (put64 v 104 0) (put64 v 112 0)
+      (same "mutant-9 varlen D" -1 (call-p1 h "alien_hopper_embed_varlen_fa_packed" v))
+      (same "mutant-10 leaves moe" 1 (call-s1 ml "moe_pure_validate_gate" f 199)))
+  0))
+
+;; Round-2 review closures: per-struct offsets, exact legacy parity, hosted/leaf refusal parity,
+;; high-bit unsigned handles, and bits-40-63 checksum sensitivity.
+(def r2-extra-cases! ((m int) (h int) (ml int) (hl int)) -> i64 !ffi
+  ;; Per-struct offset tables: every field of every struct, plus unknowns.
+  (same "off flash q" 8 (call-s2 h "hopper_pure_params_off_c" "flash" "q"))
+  (same "off flash b" 64 (call-s2 h "hopper_pure_params_off_c" "flash" "b"))
+  (same "off flash scale" 96 (call-s2 h "hopper_pure_params_off_c" "flash" "scale"))
+  (same "off flash stream" 112 (call-s2 h "hopper_pure_params_off_c" "flash" "stream"))
+  (same "off flash mock" 120 (call-s2 h "hopper_pure_params_off_c" "flash" "out_mock"))
+  (same "off fwd qkv" 8 (call-s2 h "hopper_pure_params_off_c" "fwd" "qkv"))
+  (same "off fwd ntok" 88 (call-s2 h "hopper_pure_params_off_c" "fwd" "ntok"))
+  (same "off fwd d" 100 (call-s2 h "hopper_pure_params_off_c" "fwd" "d"))
+  (same "off bwd dwpe" 120 (call-s2 h "hopper_pure_params_off_c" "bwd" "dwpe"))
+  (same "off bwd ntok" 128 (call-s2 h "hopper_pure_params_off_c" "bwd" "ntok"))
+  (same "off bwd stream" 152 (call-s2 h "hopper_pure_params_off_c" "bwd" "stream"))
+  (same "off bwd mock" 160 (call-s2 h "hopper_pure_params_off_c" "bwd" "out_mock"))
+  (same "off kvq b" 88 (call-s2 h "hopper_pure_params_off_c" "kvq" "b"))
+  (same "off kvq o" 64 (call-s2 h "hopper_pure_params_off_c" "kvq" "o"))
+  (same "off kvq stream" 120 (call-s2 h "hopper_pure_params_off_c" "kvq" "stream"))
+  (same "off kvq mock" 128 (call-s2 h "hopper_pure_params_off_c" "kvq" "out_mock"))
+  (same "off varlen b" 48 (call-s2 h "hopper_pure_params_off_c" "varlen" "b"))
+  (same "off varlen o" 40 (call-s2 h "hopper_pure_params_off_c" "varlen" "o"))
+  (same "off varlen qs" 72 (call-s2 h "hopper_pure_params_off_c" "varlen" "qs"))
+  (same "off varlen stream" 104 (call-s2 h "hopper_pure_params_off_c" "varlen" "stream"))
+  (same "off varlen mock" 112 (call-s2 h "hopper_pure_params_off_c" "varlen" "out_mock"))
+  (same "off unknown field" -1 (call-s2 h "hopper_pure_params_off_c" "flash" "zzz"))
+  (same "off unknown struct" -1 (call-s2 h "hopper_pure_params_off_c" "zzz" "q"))
+  ;; Moe hosted/leaf refusal parity on scalar faults and exact codes.
+  (let ((p (buf 200 165)))
+    (put64 p 0 4294967296) (put64 p 8 4096) (put64 p 16 4294971392) (put64 p 24 4096)
+    (ffi-write-i32 p 32 1) (ffi-write-i32 p 36 37) (ffi-write-i32 p 40 1065353216) (ffi-write-i32 p 44 0)
+    (put64 p 48 4294975488) (put64 p 56 2048) (put64 p 64 4294977536) (put64 p 72 2048)
+    (put64 p 80 4294979584) (put64 p 88 1024) (put64 p 96 4294980608) (put64 p 104 1024)
+    (put64 p 112 4294981632) (put64 p 120 1024) (put64 p 128 4294982656) (put64 p 136 1024)
+    (put64 p 144 4294983680) (put64 p 152 1024) (put64 p 160 4294984704) (put64 p 168 1024)
+    (put64 p 176 4294985728) (put64 p 184 0) (put64 p 192 0)
+    (same "r2 moe valid parity"
+          (call-s1 ml "moe_pure_validate_gate" p 200)
+          (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (ffi-write-i32 p 32 3)
+    (same "r2 moe lbf16 parity" 1 (call-s1 ml "moe_pure_validate_gate" p 200))
+    (same "r2 moe lbf16 hosted" 1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (ffi-write-i32 p 32 1) (ffi-write-i32 p 40 (bits32 2143289344))
+    (same "r2 moe nan parity" 1 (call-s1 ml "moe_pure_validate_gate" p 200))
+    (ffi-write-i32 p 40 1065353216) (ffi-write-u64 p 0 4294967313)
+    (same "r2 moe misalign parity" 5 (call-s1 ml "moe_pure_validate_gate" p 200))
+    (same "r2 moe misalign hosted" 5 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (ffi-write-u64 p 0 4294967296) (ffi-write-u64 p 48 4294967296)
+    (same "r2 moe overlap parity" 1 (call-s1 ml "moe_pure_validate_gate" p 200))
+    (same "r2 moe overlap hosted" 1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (ffi-write-u64 p 48 4294975488) (ffi-write-u64 p 80 0)
+    (same "r2 moe null span parity" 1 (call-s1 ml "moe_pure_validate_gate" p 200))
+    (same "r2 moe null span hosted" 1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (ffi-write-u64 p 80 4294979584) (ffi-write-u64 p 184 1) (ffi-write-i32 p 188 -2147483648)
+    (same "r2 moe hi-stream" 0 (call-s1 ml "moe_pure_validate_gate" p 200))
+    (same "r2 moe hi-stream hosted" 0 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r2 moe hi parity (checksum)" (ffi-read-u64 p 192) (call-s1 ml "moe_pure_checksum" p 200))
+    (ffi-write-i32 p 0 4096) (ffi-write-i32 p 4 -2147483648) (ffi-write-u64 p 8 2048)
+    (same "r2 moe hi-ptr valid" 0 (call-p1 m "alien_moe_gate_dispatch_packed" p)))
+  ;; Hopper refusal parity: bwd dwpe=1, varlen msl=INT32_MAX, varlen overlap.
+  (let ((p (buf 168 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 168)
+    (put64 p 8 4294967296) (put64 p 16 4294971392) (put64 p 24 4294975488)
+    (put64 p 32 4294977536) (put64 p 40 4294979584) (put64 p 48 4294980608)
+    (put64 p 56 4294981632) (put64 p 64 4294982656) (put64 p 72 4294983680)
+    (put64 p 80 4294984704) (put64 p 88 4294985728) (put64 p 96 4294986752)
+    (put64 p 104 4294987776) (put64 p 112 4294988800) (ffi-write-i64 p 120 1)
+    (ffi-write-i32 p 128 5) (ffi-write-i32 p 132 8) (ffi-write-i32 p 136 4)
+    (ffi-write-i32 p 140 128) (ffi-write-i32 p 144 1) (put64 p 152 0) (put64 p 160 0)
+    (same "r2 bwd dwpe1 parity" 1 (call-p1 h "alien_hopper_qkv_rope_bwd_packed" p))
+    (same "r2 bwd dwpe1 leaves" 1 (call-s1 hl "hop_validate_bwd" p 168))
+    (ffi-write-i64 p 120 100000)
+    (same "r2 bwd valid parity" (call-s1 hl "hop_validate_bwd" p 168) (call-p1 h "alien_hopper_qkv_rope_bwd_packed" p)))
+  (let ((p (buf 120 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 120)
+    (put64 p 8 4294967296) (put64 p 16 4295098368) (put64 p 24 4295163904)
+    (put64 p 32 4295229440) (put64 p 40 4295348224)
+    (ffi-write-i32 p 48 2) (ffi-write-i32 p 52 8) (ffi-write-i32 p 56 4) (ffi-write-i32 p 60 128)
+    (ffi-write-i32 p 64 64) (ffi-write-i32 p 68 2147483647) (ffi-write-i64 p 72 1024) (ffi-write-i64 p 80 512)
+    (ffi-write-i64 p 88 512) (ffi-write-i32 p 96 1065353216) (ffi-write-i32 p 100 1)
+    (put64 p 104 0) (put64 p 112 0)
+    (same "r2 varlen mslmax parity" -1 (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r2 varlen mslmax leaves" -1 (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-i32 p 68 128) (ffi-write-u64 p 40 4294967296)
+    (same "r2 varlen overlap parity" -3 (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r2 varlen overlap leaves" -3 (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-u64 p 40 4295348224) (ffi-write-u64 p 104 1) (ffi-write-i32 p 108 -2147483648)
+    (same "r2 varlen hi-stream" 0 (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r2 varlen hi parity (checksum)" (ffi-read-u64 p 112) (call-s1 hl "hop_checksum_varlen" p 120))
+    (ffi-write-i32 p 108 0) (ffi-write-u64 p 104 0))
+  0)
+
+;; Round-3 closures: exact legacy parity for H1-H5, M1 and M4, plus signed
+;; leaves, varlen NULL/wrap, and golden checksums on every fault path.
+(def r3-extra-a! ((m int) (h int) (ml int) (hl int)) -> i64 !ffi
+  ;; H1: NULL or undersized spans refused when ntok>0, ntok==0 with nonzero
+  ;; x and xb=0 accepted, in both hosted and leaves.
+  (let ((p (buf 200 0)))
+    (put64 p 176 4294985728) (put64 p 184 0)
+    (ffi-write-i32 p 32 1) (ffi-write-i32 p 36 37) (ffi-write-i32 p 40 1065353216)
+    (same "r3 moe allzero hosted" 1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r3 moe allzero leaves" 1 (call-s1 ml "moe_pure_validate_gate" p 200)))
+  (let ((p (buf 200 165)))
+    (put64 p 0 4294967296) (put64 p 8 4096) (put64 p 16 4294971392) (put64 p 24 4096)
+    (ffi-write-i32 p 32 1) (ffi-write-i32 p 36 37) (ffi-write-i32 p 40 1065353216)
+    (put64 p 48 4294975488) (put64 p 56 2048) (put64 p 64 4294977536) (put64 p 72 2048)
+    (put64 p 80 4294979584) (put64 p 88 1024) (put64 p 96 4294980608) (put64 p 104 1024)
+    (put64 p 112 4294981632) (put64 p 120 1024) (put64 p 128 4294982656) (put64 p 136 1024)
+    (put64 p 144 4294983680) (put64 p 152 1024) (put64 p 160 4294984704) (put64 p 168 1024)
+    (put64 p 176 4294985728) (put64 p 184 0) (put64 p 192 0)
+    (ffi-write-u64 p 80 0) (ffi-write-u64 p 88 0)
+    (same "r3 moe oc null hosted" 1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r3 moe oc null leaves" 1 (call-s1 ml "moe_pure_validate_gate" p 200))
+    ;; Small nonzero spans are valid for the mock (exact engine extent e*4=32
+    ;; is checked by the legacy host with its live engine; the packed mock has
+    ;; no engine, so only zero bytes is undersized). Legacy rejects 4<32; the
+    ;; mock accepts 4 nonzero bytes. Zero bytes is still INVALID.
+    (ffi-write-u64 p 80 4294979584) (ffi-write-u64 p 88 4)
+    (same "r3 moe oc small nonzero hosted" 0
+          (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r3 moe oc small nonzero leaves" 0
+          (call-s1 ml "moe_pure_validate_gate" p 200))
+    (ffi-write-u64 p 88 0)
+    (same "r3 moe oc zero bytes hosted" 1
+          (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r3 moe oc zero bytes leaves" 1
+          (call-s1 ml "moe_pure_validate_gate" p 200))
+    (ffi-write-u64 p 88 1024) (ffi-write-i32 p 36 0) (ffi-write-u64 p 8 0)
+    (same "r3 moe ntok0 x hosted" 0 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r3 moe ntok0 x leaves" 0 (call-s1 ml "moe_pure_validate_gate" p 200)))
+  ;; H4: aux_alpha upper bound 10000.0f in both hosted and leaves.
+  (let ((p (buf 200 165)))
+    (put64 p 0 4294967296) (put64 p 8 4096) (put64 p 16 4294971392) (put64 p 24 4096)
+    (ffi-write-i32 p 32 1) (ffi-write-i32 p 36 37) (ffi-write-i32 p 40 1065353216)
+    (put64 p 48 4294975488) (put64 p 56 2048) (put64 p 64 4294977536) (put64 p 72 2048)
+    (put64 p 80 4294979584) (put64 p 88 1024) (put64 p 96 4294980608) (put64 p 104 1024)
+    (put64 p 112 4294981632) (put64 p 120 1024) (put64 p 128 4294982656) (put64 p 136 1024)
+    (put64 p 144 4294983680) (put64 p 152 1024) (put64 p 160 4294984704) (put64 p 168 1024)
+    (put64 p 176 4294985728) (put64 p 184 0) (put64 p 192 0)
+    (ffi-write-i32 p 40 1176256000)
+    (same "r3 alpha 9999.5 hosted" 0 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r3 alpha 9999.5 leaves" 0 (call-s1 ml "moe_pure_validate_gate" p 200))
+    (ffi-write-i32 p 40 1176256512)
+    (same "r3 alpha 10000 hosted" 1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r3 alpha 10000 leaves" 1 (call-s1 ml "moe_pure_validate_gate" p 200))
+    (ffi-write-i32 p 40 1176257024)
+    (same "r3 alpha 10000.5 hosted" 1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r3 alpha 10000.5 leaves" 1 (call-s1 ml "moe_pure_validate_gate" p 200))
+    (ffi-write-i32 p 40 1177382912)
+    (same "r3 alpha 11100 hosted" 1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r3 alpha 11100 leaves" 1 (call-s1 ml "moe_pure_validate_gate" p 200)))
+  ;; M4: oaxb with bit 63 set is valid in both hosted and leaves.
+  (let ((p (buf 200 165)))
+    (put64 p 0 4294967296) (put64 p 8 4096) (put64 p 16 4294971392) (put64 p 24 4096)
+    (ffi-write-i32 p 32 1) (ffi-write-i32 p 36 37) (ffi-write-i32 p 40 1065353216)
+    (put64 p 48 4294975488) (put64 p 56 2048) (put64 p 64 4294977536) (put64 p 72 2048)
+    (put64 p 80 4294979584) (put64 p 88 1024) (put64 p 96 4294980608) (put64 p 104 1024)
+    (put64 p 112 4294981632) (put64 p 120 1024) (put64 p 128 4294982656) (put64 p 136 1024)
+    (put64 p 144 4294983680) (put64 p 152 1024) (put64 p 160 4294984704) (put64 p 168 1024)
+    (put64 p 176 4294985728) (put64 p 184 0) (put64 p 192 0)
+    (ffi-write-u64 p 168 9223372036854775808)
+    (same "r3 moe oaxb bit63 hosted" 0 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r3 moe oaxb bit63 leaves" 0 (call-s1 ml "moe_pure_validate_gate" p 200)))
+  0)
+
+(def r3-extra-b! ((m int) (h int) (ml int) (hl int)) -> i64 !ffi
+  ;; H2: paged signed fields refuse in leaves as well as hosted.
+  (let ((p (buf 128 165)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 128)
+    (put64 p 8 4294967312) (put64 p 16 4294967392) (put64 p 24 4294967472)
+    (put64 p 32 4294967552) (put64 p 40 4294967632) (put64 p 48 4294967712)
+    (put64 p 56 4294967792) (ffi-write-i32 p 64 3) (ffi-write-i32 p 68 8)
+    (ffi-write-i32 p 72 4) (ffi-write-i32 p 76 100) (ffi-write-i32 p 80 17)
+    (ffi-write-i32 p 84 32) (ffi-write-i32 p 88 10) (ffi-write-i32 p 92 5)
+    (ffi-write-i32 p 96 1065353216) (ffi-write-i32 p 100 1) (ffi-write-i32 p 104 1)
+    (put64 p 112 4294968032) (put64 p 120 0)
+    (ffi-write-i32 p 84 -16)
+    (same "r3 flash ps neg hosted" 1
+          (call-p1 h "alien_hopper_flash_decode_packed" p))
+    (same "r3 flash ps neg leaves" 1 (call-s1 hl "hop_validate_flash" p 128))
+    (ffi-write-i32 p 84 32) (ffi-write-i32 p 88 -1)
+    (same "r3 flash mp neg hosted" 1
+          (call-p1 h "alien_hopper_flash_decode_packed" p))
+    (same "r3 flash mp neg leaves" 1 (call-s1 hl "hop_validate_flash" p 128))
+    (ffi-write-i32 p 88 10) (ffi-write-i32 p 92 -1)
+    (same "r3 flash np neg hosted" 1
+          (call-p1 h "alien_hopper_flash_decode_packed" p))
+    (same "r3 flash np neg leaves" 1 (call-s1 hl "hop_validate_flash" p 128))
+    (ffi-write-i32 p 92 5) (ffi-write-i32 p 76 100)
+    (ffi-write-i32 p 88 1073741824) (ffi-write-i32 p 84 1073741824)
+    (same "r3 flash overflow hosted" 0
+          (call-p1 h "alien_hopper_flash_decode_packed" p))
+    (same "r3 flash overflow leaves" 0 (call-s1 hl "hop_validate_flash" p 128)))
+  ;; H2/M1: bwd dwpe signed and large.
+  (let ((p (buf 168 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 168)
+    (put64 p 8 4294967296) (put64 p 16 4295098368) (put64 p 24 4295163904)
+    (put64 p 32 4295229440) (put64 p 40 4295348224) (put64 p 48 4294967712)
+    (put64 p 56 4294967792) (put64 p 64 4294967872) (put64 p 72 4294967952)
+    (put64 p 80 4294968032) (put64 p 88 4294968112) (put64 p 96 4294968192)
+    (put64 p 104 4294968272) (put64 p 112 4294968352) (ffi-write-i64 p 120 100000)
+    (ffi-write-i32 p 128 5) (ffi-write-i32 p 132 8) (ffi-write-i32 p 136 4)
+    (ffi-write-i32 p 140 128) (ffi-write-i32 p 144 1) (put64 p 152 4294968432)
+    (put64 p 160 0) (ffi-write-i64 p 120 -1)
+    (same "r3 bwd dwpe neg hosted" 1 (call-p1 h "alien_hopper_qkv_rope_bwd_packed" p))
+    (same "r3 bwd dwpe neg leaves" 1 (call-s1 hl "hop_validate_bwd" p 168))
+    (ffi-write-i64 p 120 1152921504606846976)
+    (same "r3 bwd dwpe 2p60 hosted" 0
+          (call-p1 h "alien_hopper_qkv_rope_bwd_packed" p))
+    (same "r3 bwd dwpe 2p60 leaves" 0 (call-s1 hl "hop_validate_bwd" p 168))
+    (ffi-write-i64 p 120 4611686018427387904)
+    (same "r3 bwd dwpe 2p62 hosted" 0
+          (call-p1 h "alien_hopper_qkv_rope_bwd_packed" p))
+    (same "r3 bwd dwpe 2p62 leaves" 0 (call-s1 hl "hop_validate_bwd" p 168)))
+  ;; H2: kvq signed fields refuse in leaves as well as hosted.
+  (let ((p (buf 136 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 136)
+    (put64 p 8 4294967296) (put64 p 16 4295098368) (put64 p 24 4295163904)
+    (put64 p 32 4295229440) (put64 p 40 4295348224) (put64 p 48 4294967712)
+    (put64 p 56 4294967792) (put64 p 64 4294967872) (put64 p 72 4294967952)
+    (put64 p 80 4294968032) (ffi-write-i32 p 88 2) (ffi-write-i32 p 92 8)
+    (ffi-write-i32 p 96 4) (ffi-write-i32 p 100 8) (ffi-write-i32 p 104 5)
+    (ffi-write-i32 p 108 16) (ffi-write-i32 p 112 1065353216)
+    (ffi-write-i32 p 116 1) (put64 p 120 4294968112) (put64 p 128 0)
+    (ffi-write-i32 p 100 -1)
+    (same "r3 kvq mb neg hosted" 1 (call-p1 h "alien_hopper_kvq_decode_packed" p))
+    (same "r3 kvq mb neg leaves" 1 (call-s1 hl "hop_validate_kvq" p 136))
+    (ffi-write-i32 p 100 8) (ffi-write-i32 p 104 -1)
+    (same "r3 kvq np neg hosted" 1 (call-p1 h "alien_hopper_kvq_decode_packed" p))
+    (same "r3 kvq np neg leaves" 1 (call-s1 hl "hop_validate_kvq" p 136)))
+  ;; H3: varlen NULL returns -1, wrap returns -3, toks=-1 returns -1.
+  (let ((p (buf 120 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 120)
+    (put64 p 8 4294967296) (put64 p 16 4295098368) (put64 p 24 4295163904)
+    (put64 p 32 4295229440) (put64 p 40 4295348224)
+    (ffi-write-i32 p 48 2) (ffi-write-i32 p 52 8) (ffi-write-i32 p 56 4)
+    (ffi-write-i32 p 60 128) (ffi-write-i32 p 64 64) (ffi-write-i32 p 68 128)
+    (ffi-write-i64 p 72 1024) (ffi-write-i64 p 80 512) (ffi-write-i64 p 88 512)
+    (ffi-write-i32 p 96 1065353216) (ffi-write-i32 p 100 1)
+    (put64 p 104 0) (put64 p 112 0)
+    (ffi-write-u64 p 8 0)
+    (same "r3 varlen null q hosted" -1
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r3 varlen null q leaves" -1 (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-u64 p 8 4294967296) (ffi-write-u64 p 16 0)
+    (same "r3 varlen null k hosted" -1
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r3 varlen null k leaves" -1 (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-u64 p 16 4295098368) (ffi-write-u64 p 24 0)
+    (same "r3 varlen null v hosted" -1
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r3 varlen null v leaves" -1 (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-u64 p 24 4295163904) (ffi-write-u64 p 32 0)
+    (same "r3 varlen null cu hosted" -1
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r3 varlen null cu leaves" -1 (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-u64 p 32 4295229440) (ffi-write-u64 p 40 0)
+    (same "r3 varlen null o hosted" -1
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r3 varlen null o leaves" -1 (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-u64 p 40 4295348224)
+    (ffi-write-u64 p 8 18446744073709551614)
+    (same "r3 varlen wrap hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r3 varlen wrap leaves" -3 (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-u64 p 8 4294967296) (ffi-write-i32 p 64 -1)
+    (same "r3 varlen toks neg hosted" -1
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r3 varlen toks neg leaves" -1 (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-i32 p 64 64) (ffi-write-u64 p 8 4294967313)
+    (same "r3 varlen misalign hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r3 varlen misalign leaves" -3 (call-s1 hl "hop_validate_varlen" p 120)))
+  0)
+
+(def r3-extra-cases! ((m int) (h int) (ml int) (hl int)) -> i64 !ffi
+  (r3-extra-a! m h ml hl)
+  (r3-extra-b! m h ml hl)
+  0)
+
+;; Base-pointer packed offsets of the ten MoE spans by index (x, lg, then the
+;; eight outputs): index i uses (at moe-span-offs i) for the base offset.
+(def- moe-span-offs ()
+  (list 0 16 48 64 80 96 112 128 144 160))
+
+;; Writes one valid MoE Params block: distinct 16-aligned spans of 1024 bytes,
+;; ntok=37, lbf16=1, alpha=1.0, eng nonzero. Span bases are 2^32 + idx*2048.
+;; When span-j is >= 0 its base copies span-i's base to force that overlap.
+(def- moe-valid-block! ((i i64) (j i64)) -> int !ffi
+  (let ((p (buf 200 165)))
+    (put64 p 0 4294967296) (put64 p 8 1024)
+    (put64 p 16 4294969344) (put64 p 24 1024)
+    (ffi-write-i32 p 32 1) (ffi-write-i32 p 36 37) (ffi-write-i32 p 40 1065353216)
+    (put64 p 48 4294971392) (put64 p 56 1024)
+    (put64 p 64 4294973440) (put64 p 72 1024)
+    (put64 p 80 4294975488) (put64 p 88 1024)
+    (put64 p 96 4294977536) (put64 p 104 1024)
+    (put64 p 112 4294979584) (put64 p 120 1024)
+    (put64 p 128 4294981632) (put64 p 136 1024)
+    (put64 p 144 4294983680) (put64 p 152 1024)
+    (put64 p 160 4294985728) (put64 p 168 1024)
+    (put64 p 176 4294987776) (put64 p 184 0) (put64 p 192 0)
+    (if (fx>= j 0)
+      (progn (let* ((offs (moe-span-offs))
+                    (bi (ffi-read-u64 p (at offs i))))
+               (ffi-write-u64 p (at offs j) bi))
+             p)
+      p)))
+
+;; One MoE overlap pair (i, j): force spans i and j to share a base, then both
+;; hosted and leaves must refuse with 1. Dropping any pair from the code makes
+;; this case wrongly validate, so the sweep kills every single-pair deletion.
+(def- moe-pair-case! ((m int) (ml int) (i i64) (j i64)) -> i64 !ffi
+  (let ((p (moe-valid-block! i j)))
+    (same (cat "r4 moe overlap " (format-sexp i) "-" (format-sexp j) " hosted")
+          1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same (cat "r4 moe overlap " (format-sexp i) "-" (format-sexp j) " leaves")
+          1 (call-s1 ml "moe_pure_validate_gate" p 200)))
+  0)
+
+;; Sweeps every span pair (i < j) except (x, lg) = (0, 1), which legacy allows:
+;; 45 pairs minus 1 = 44 checked pairs. Recurses over i, then j.
+(def- moe-pair-j-loop! ((m int) (ml int) (i i64) (j i64)) -> i64 !ffi
+  (cond
+    ((fx>= j 10) 0)
+    ((and (fx= i 0) (fx= j 1)) (moe-pair-j-loop! m ml i (fx+ j 1)))
+    (t (progn (moe-pair-case! m ml i j)
+              (moe-pair-j-loop! m ml i (fx+ j 1))))))
+
+(def- moe-pair-i-loop! ((m int) (ml int) (i i64)) -> i64 !ffi
+  (if (fx>= i 10)
+    0
+    (progn (moe-pair-j-loop! m ml i (fx+ i 1))
+           (moe-pair-i-loop! m ml (fx+ i 1)))))
+
+;; Writes one valid varlen Params block (b=2 hq=8 hkv=4 d=128 toks=64 msl=128,
+;; qs=1024 ks=512 vs=512) with distinct spans spaced 262144 apart so each
+;; output/input overlap fixture below overlaps exactly one target span.
+;; Args (off val) re-point one span afterwards (off is the packed base offset).
+(def- varlen-block! ((off i64) (val int)) -> int !ffi
+  (let ((p (buf 120 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 120)
+    (put64 p 8 4294967296) (put64 p 16 4295229440) (put64 p 24 4295491584)
+    (put64 p 32 4295753728) (put64 p 40 4296015872)
+    (ffi-write-i32 p 48 2) (ffi-write-i32 p 52 8) (ffi-write-i32 p 56 4)
+    (ffi-write-i32 p 60 128) (ffi-write-i32 p 64 64) (ffi-write-i32 p 68 128)
+    (ffi-write-i64 p 72 1024) (ffi-write-i64 p 80 512) (ffi-write-i64 p 88 512)
+    (ffi-write-i32 p 96 1065353216) (ffi-write-i32 p 100 1)
+    (put64 p 104 0) (put64 p 112 0)
+    (if (fx>= off 0) (progn (ffi-write-u64 p off val) p) p)))
+
+;; Round-4 closures: H1 exact-size parity, M1 end-at-2^64, M2 large stride,
+;; M3 check-order precedence, and M4 exhaustive overlap/wrap sweeps.
+(def r4-extra-a! ((m int) (h int) (ml int) (hl int)) -> i64 !ffi
+  ;; H1: exact legacy sizes with e=8 k=2 d=128 ntok=1 (m=2): x=256 lg=16
+  ;; oti/otw/osm/owp=8 oc=32 oo=36 oxp=512 oax=4. Includes 8B spans < 16 that
+  ;; legacy accepts; the old bytes<16 mock rule wrongly refused them.
+  (let ((p (buf 200 165)))
+    (put64 p 0 4294967296) (put64 p 8 256)
+    (put64 p 16 4294971392) (put64 p 24 16)
+    (ffi-write-i32 p 32 1) (ffi-write-i32 p 36 1) (ffi-write-i32 p 40 1065353216)
+    (put64 p 48 4294975488) (put64 p 56 8)
+    (put64 p 64 4294977536) (put64 p 72 8)
+    (put64 p 80 4294979584) (put64 p 88 32)
+    (put64 p 96 4294980608) (put64 p 104 36)
+    (put64 p 112 4294981632) (put64 p 120 8)
+    (put64 p 128 4294982656) (put64 p 136 8)
+    (put64 p 144 4294983680) (put64 p 152 512)
+    (put64 p 160 4294984704) (put64 p 168 4)
+    (put64 p 176 4294985728) (put64 p 184 0) (put64 p 192 0)
+    (same "r4 h1 exact hosted" 0
+          (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r4 h1 exact leaves" 0
+          (call-s1 ml "moe_pure_validate_gate" p 200)))
+  ;; M1: a span ending at exactly 2^64 is valid (last byte at 2^64-1).
+  ;; q len is 131072 (toks=64, qst=1024), so base is 2^64 - 131072.
+  (let ((p (varlen-block! 8 18446744073709420544)))
+    (same "r4 m1 end64 hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 m1 end64 leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  ;; M1 overlap: o shares the end-at-2^64 q span, so the pair overlaps even
+  ;; though q+len wraps to 0; the overflow-safe form must refuse with -3.
+  (let ((p (varlen-block! 8 18446744073709420544)))
+    (ffi-write-u64 p 40 18446744073709420544)
+    (same "r4 m1 overlap-end64 hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 m1 overlap-end64 leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  ;; M2: ks=2^60 with toks=1 strides one token, so bytes stay tiny and the
+  ;; value must validate; with toks=64 the same stride overflows (-1).
+  (let ((p (buf 120 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 120)
+    (put64 p 8 4294967296) (put64 p 16 4295098368) (put64 p 24 4295163904)
+    (put64 p 32 4295229440) (put64 p 40 4295348224)
+    (ffi-write-i32 p 48 2) (ffi-write-i32 p 52 8) (ffi-write-i32 p 56 4)
+    (ffi-write-i32 p 60 128) (ffi-write-i32 p 64 1) (ffi-write-i32 p 68 128)
+    (ffi-write-i64 p 72 1024) (ffi-write-i64 p 80 1152921504606846976)
+    (ffi-write-i64 p 88 512) (ffi-write-i32 p 96 1065353216)
+    (ffi-write-i32 p 100 1) (put64 p 104 0) (put64 p 112 0)
+    (same "r4 m2 ks60 toks1 hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 m2 ks60 toks1 leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120))
+    (ffi-write-i32 p 64 64)
+    (same "r4 m2 ks60 toks64 hosted" -1
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 m2 ks60 toks64 leaves" -1
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  0)
+
+(def r4-extra-b! ((m int) (h int) (ml int) (hl int)) -> i64 !ffi
+  ;; M3 varlen: bad stride (ks=2^60 with toks=64 overflows) plus a misaligned
+  ;; q; legacy reports the stride fault first (-1), never -3.
+  (let ((p (buf 120 0)))
+    (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 120)
+    (put64 p 8 4294967313) (put64 p 16 4295098368) (put64 p 24 4295163904)
+    (put64 p 32 4295229440) (put64 p 40 4295348224)
+    (ffi-write-i32 p 48 2) (ffi-write-i32 p 52 8) (ffi-write-i32 p 56 4)
+    (ffi-write-i32 p 60 128) (ffi-write-i32 p 64 64) (ffi-write-i32 p 68 128)
+    (ffi-write-i64 p 72 1024) (ffi-write-i64 p 80 1152921504606846976)
+    (ffi-write-i64 p 88 512) (ffi-write-i32 p 96 1065353216)
+    (ffi-write-i32 p 100 1) (put64 p 104 0) (put64 p 112 0)
+    (same "r4 m3 varlen order hosted" -1
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 m3 varlen order leaves" -1
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  ;; M3 MoE: undersize (zero bytes) plus a misaligned oc; legacy reports the
+  ;; undersize fault first (1), never MISALIGNED (5).
+  (let ((p (moe-valid-block! 0 -1)))
+    (ffi-write-u64 p 80 4294979585) (ffi-write-u64 p 88 0)
+    (same "r4 m3 moe order hosted" 1
+          (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r4 m3 moe order leaves" 1
+          (call-s1 ml "moe_pure_validate_gate" p 200)))
+  ;; M4: every one of the 44 MoE overlap pairs must refuse (hosted and leaves).
+  ;; The x/lg pair is allowed to overlap and must validate.
+  (moe-pair-i-loop! m ml 0)
+  (let ((p (moe-valid-block! 0 1)))
+    (same "r4 moe x-lg allowed hosted" 0
+          (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r4 moe x-lg allowed leaves" 0
+          (call-s1 ml "moe_pure_validate_gate" p 200)))
+  ;; M4: every varlen wrap must refuse. q/k/v/o at 2^64-16 (2-aligned, wrap
+  ;; past the end); cu at 2^64-4 (4-aligned, its 12 bytes wrap). Dropping any
+  ;; single wrap check makes that case wrongly validate.
+  (let ((p (varlen-block! 8 18446744073709551600)))
+    (same "r4 varlen wrap q hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 varlen wrap q leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 16 18446744073709551600)))
+    (same "r4 varlen wrap k hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 varlen wrap k leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 24 18446744073709551600)))
+    (same "r4 varlen wrap v hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 varlen wrap v leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 40 18446744073709551600)))
+    (same "r4 varlen wrap o hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 varlen wrap o leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 32 18446744073709551612)))
+    (same "r4 varlen wrap cu hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 varlen wrap cu leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  ;; M4: every varlen output/input overlap (o vs q/k/v/cu) must refuse.
+  (let ((p (varlen-block! 40 4294967296)))
+    (same "r4 varlen overlap q hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 varlen overlap q leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 40 4295229440)))
+    (same "r4 varlen overlap k hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 varlen overlap k leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 40 4295491584)))
+    (same "r4 varlen overlap v hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 varlen overlap v leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 40 4295753728)))
+    (same "r4 varlen overlap cu hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r4 varlen overlap cu leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  0)
+
+(def r4-extra-cases! ((m int) (h int) (ml int) (hl int)) -> i64 !ffi
+  (r4-extra-a! m h ml hl)
+  (r4-extra-b! m h ml hl)
+  0)
+
+;; Round-5 M1 varlen per-pointer alignment pins: q, k, v, o and cu each
+;; misaligned alone (all others valid) must refuse with -3 in both hosted
+;; and leaves. The varlen block spaces spans 262144 apart so no other
+;; alignment or overlap fault masks this check.
+(def varlen-align-cases! ((h int) (hl int)) -> i64 !ffi
+  (let ((p (varlen-block! 8 4294967297)))
+    (same "r5 varlen misalign q hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen misalign q leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 16 4295229441)))
+    (same "r5 varlen misalign k hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen misalign k leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 24 4295491585)))
+    (same "r5 varlen misalign v hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen misalign v leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 40 4296015873)))
+    (same "r5 varlen misalign o hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen misalign o leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 32 4295753729)))
+    (same "r5 varlen misalign cu hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen misalign cu leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 32 4295753730)))
+    (same "r6 varlen align4 cu hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r6 varlen align4 cu leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  0)
+
+;; Round-5 M1 varlen per-span 2^64 boundary pins: each span ending at exactly
+;; 2^64 validates, ending below validates, ending past refuses with -3.
+;; Alignment step is 2 (q/k/v/o) or 4 (cu), so the nearest aligned sums are
+;; 2^64-2/2^64-4 below and 2^64+2/2^64+4 past; exact +-1 is unattainable
+;; when aligned, so the aligned neighbours pin the off-by-one either way.
+(def varlen-wrap-cases! ((h int) (hl int)) -> i64 !ffi
+  (let ((p (varlen-block! 8 18446744073709420544)))
+    (same "r5 varlen q end64 hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen q end64 leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 8 18446744073709420542)))
+    (same "r5 varlen q below hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen q below leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 8 18446744073709420546)))
+    (same "r5 varlen q past hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen q past leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 16 18446744073709486080)))
+    (same "r5 varlen k end64 hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen k end64 leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 16 18446744073709486078)))
+    (same "r5 varlen k below hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen k below leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 16 18446744073709486082)))
+    (same "r5 varlen k past hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen k past leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 24 18446744073709486080)))
+    (same "r5 varlen v end64 hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen v end64 leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 24 18446744073709486078)))
+    (same "r5 varlen v below hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen v below leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 24 18446744073709486082)))
+    (same "r5 varlen v past hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen v past leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 40 18446744073709420544)))
+    (same "r5 varlen o end64 hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen o end64 leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 40 18446744073709420542)))
+    (same "r5 varlen o below hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen o below leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 40 18446744073709420546)))
+    (same "r5 varlen o past hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen o past leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 32 18446744073709551604)))
+    (same "r5 varlen cu end64 hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen cu end64 leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 32 18446744073709551600)))
+    (same "r5 varlen cu below hosted" 0
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen cu below leaves" 0
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  (let ((p (varlen-block! 32 18446744073709551608)))
+    (same "r5 varlen cu past hosted" -3
+          (call-p1 h "alien_hopper_embed_varlen_fa_packed" p))
+    (same "r5 varlen cu past leaves" -3
+          (call-s1 hl "hop_validate_varlen" p 120)))
+  0)
+
+;; Round-5 M2 per-span pins for all ten MoE spans by index: NULL, zero-bytes,
+;; 1-byte misalignment, 2^64 wrap refusal, valid boundary below 2^64, and
+;; exact 2^64-1/2^64/2^64+1 with bytes 15/16/17 at base 2^64-16. Each case
+;; carries a distinct check name so deleting any one span guard fails alone.
+(def- moe-span-one! ((m int) (ml int) (i i64)) -> i64 !ffi
+  (let* ((offs (moe-span-offs)) (off (at offs i)) (boff (fx+ off 8)))
+    (let ((p (moe-valid-block! 0 -1)))
+      (ffi-write-u64 p off 0)
+      (same (cat "r5 moe span " (format-sexp i) " null hosted")
+            1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+      (same (cat "r5 moe span " (format-sexp i) " null leaves")
+            1 (call-s1 ml "moe_pure_validate_gate" p 200)))
+    (let ((p (moe-valid-block! 0 -1)))
+      (ffi-write-u64 p boff 0)
+      (same (cat "r5 moe span " (format-sexp i) " zero hosted")
+            1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+      (same (cat "r5 moe span " (format-sexp i) " zero leaves")
+            1 (call-s1 ml "moe_pure_validate_gate" p 200)))
+    (let ((p (moe-valid-block! 0 -1)))
+      (let ((b (ffi-read-u64 p off)))
+        (ffi-write-u64 p off (+ b 1)))
+      (same (cat "r5 moe span " (format-sexp i) " misalign hosted")
+            5 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+      (same (cat "r5 moe span " (format-sexp i) " misalign leaves")
+            5 (call-s1 ml "moe_pure_validate_gate" p 200)))
+    (let ((p (moe-valid-block! 0 -1)))
+      (let ((b (ffi-read-u64 p off)))
+        (ffi-write-u64 p off (+ b (if (fx= i 9) 2 8))))
+      (same (cat "r6 moe span " (format-sexp i) " req-align hosted")
+            5 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+      (same (cat "r6 moe span " (format-sexp i) " req-align leaves")
+            5 (call-s1 ml "moe_pure_validate_gate" p 200)))
+    (let ((p (moe-valid-block! 0 -1)))
+      (ffi-write-u64 p off 18446744073709550592)
+      (same (cat "r5 moe span " (format-sexp i) " wrap hosted")
+            1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+      (same (cat "r5 moe span " (format-sexp i) " wrap leaves")
+            1 (call-s1 ml "moe_pure_validate_gate" p 200)))
+    (let ((p (moe-valid-block! 0 -1)))
+      (ffi-write-u64 p off
+        (if (fx= i 9) 18446744073709550588 18446744073709550576))
+      (same (cat "r5 moe span " (format-sexp i) " below hosted")
+            0 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+      (same (cat "r5 moe span " (format-sexp i) " below leaves")
+            0 (call-s1 ml "moe_pure_validate_gate" p 200)))
+    (let ((p (moe-valid-block! 0 -1)))
+      (ffi-write-u64 p off 18446744073709551600)
+      (ffi-write-u64 p boff 15)
+      (same (cat "r5 moe span " (format-sexp i) " exact15 hosted")
+            0 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+      (same (cat "r5 moe span " (format-sexp i) " exact15 leaves")
+            0 (call-s1 ml "moe_pure_validate_gate" p 200)))
+    (let ((p (moe-valid-block! 0 -1)))
+      (ffi-write-u64 p off 18446744073709551600)
+      (ffi-write-u64 p boff 16)
+      (same (cat "r5 moe span " (format-sexp i) " exact16 hosted")
+            1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+      (same (cat "r5 moe span " (format-sexp i) " exact16 leaves")
+            1 (call-s1 ml "moe_pure_validate_gate" p 200)))
+    (let ((p (moe-valid-block! 0 -1)))
+      (ffi-write-u64 p off 18446744073709551600)
+      (ffi-write-u64 p boff 17)
+      (same (cat "r5 moe span " (format-sexp i) " exact17 hosted")
+            1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+      (same (cat "r5 moe span " (format-sexp i) " exact17 leaves")
+            1 (call-s1 ml "moe_pure_validate_gate" p 200))))
+  0)
+
+;; Sweeps all ten MoE spans (x, lg, oti, otw, oc, oo, osm, owp, oxp, oax).
+(def- moe-span-loop! ((m int) (ml int) (i i64)) -> i64 !ffi
+  (if (fx>= i 10)
+    0
+    (progn (moe-span-one! m ml i) (moe-span-loop! m ml (fx+ i 1)))))
+
+;; Pins optional oax rules (4-byte min and oax=0/oaxb=0 valid) and empty-batch
+;; zero-byte exemption across all seven token-sized spans.
+(def- moe-oax-empty-one! ((m int) (ml int) (idxs (list i64))) -> i64 !ffi
+  (if (null idxs)
+    0
+    (let* ((i (car idxs)) (offs (moe-span-offs)) (boff (fx+ (at offs i) 8))
+           (p (moe-valid-block! 0 -1)))
+      (ffi-write-i32 p 36 0)
+      (ffi-write-u64 p boff 0)
+      (same (cat "r6 moe ntok0 span " (format-sexp i) " hosted")
+            0 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+      (same (cat "r6 moe ntok0 span " (format-sexp i) " leaves")
+            0 (call-s1 ml "moe_pure_validate_gate" p 200))
+      (moe-oax-empty-one! m ml (cdr idxs)))))
+
+(def- moe-oax-empty-cases! ((m int) (ml int)) -> i64 !ffi
+  (let ((p (moe-valid-block! 0 -1)))
+    (ffi-write-u64 p 168 2)
+    (same "r6 moe oax min4 hosted" 1 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r6 moe oax min4 leaves" 1 (call-s1 ml "moe_pure_validate_gate" p 200)))
+  (let ((p (moe-valid-block! 0 -1)))
+    (ffi-write-u64 p 160 0)
+    (ffi-write-u64 p 168 0)
+    (same "r6 moe oax absent hosted" 0 (call-p1 m "alien_moe_gate_dispatch_packed" p))
+    (same "r6 moe oax absent leaves" 0 (call-s1 ml "moe_pure_validate_gate" p 200)))
+  (moe-oax-empty-one! m ml (list 0 1 2 3 6 7 8)))
+
+;; Round-5/6 MoE per-span suite entry.
+(def moe-span-cases! ((m int) (ml int)) -> i64 !ffi
+  (moe-span-loop! m ml 0)
+  (moe-oax-empty-cases! m ml)
+  0)
+
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec !ffi)
+  (let ((r (sys-exec (list "sh" "-c" (build-script)) "")))
+    (if (= (car r) 0) t (error (cat "p3_wave3 FAIL: build: " (nth 2 r))))
+    (let* ((dir (nth 1 r))
+           (m (dl-open (cat dir "/moe.so") 2))
+           (h (dl-open (cat dir "/hopper.so") 2))
+           (ml (dl-open (cat dir "/moe_abi.so") 2))
+           (hl (dl-open (cat dir "/hopper_abi.so") 2)))
+      (chk "dlopen moe" (not (= m 0))) (chk "dlopen hopper" (not (= h 0)))
+      (chk "dlopen moe leaves" (not (= ml 0))) (chk "dlopen hopper leaves" (not (= hl 0)))
+      (sys-exec (list "rm" "-rf" "--" dir) "")
+      (moe-cases! m ml)
+      (flash-cases! h hl)
+      (hopper-rest-cases! h hl)
+      (mutant-cases! m h ml hl)
+      (r2-extra-cases! m h ml hl)
+      (r3-extra-cases! m h ml hl)
+      (r4-extra-cases! m h ml hl)
+      (varlen-align-cases! h hl)
+      (varlen-wrap-cases! h hl)
+      (moe-span-cases! m ml)
+      (print "[PASS] p3_wave3 moe/hopper c-struct packing: offsets, checksums, NULL, bounds, mutants")
+      0)))

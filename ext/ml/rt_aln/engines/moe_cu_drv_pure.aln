@@ -1,0 +1,264 @@
+;;; ext/ml/rt_aln/engines/moe_cu_drv_pure.aln -- Pure-Alien c-struct param packing for AlienMoE gate dispatch.
+;;;
+;;; alien_moe_gate_dispatch has 25 C params, above the export-c / Typed Alien-S 16-param cap. This module is
+;;; the Wave-3 packed form: one const Params pointer carrying every argument. The first 176 bytes are bit
+;;; identical to C AlienMoeGateDispatchArgs in ext/ml/moe/alien_moe_cuda.h (verified offsets below), followed
+;;; by eng and stream so the packed entry needs a single pointer. Fixed layout, 8-byte aligned, explicit
+;;; offsets. Validation and error codes mirror ext/ml/moe/amoe_cuda_ffi.aln span-ok? and
+;;; ext/ml/moe/amoe_host_engine.aln exp-gate-dispatch-args: NULL, bad lbf16, num_tokens, aux_alpha,
+;;; span overflow, zero-byte shortfall and output/input overlap report AMOE_ERR_INVALID_ARG (1), while
+;;; misalignment reports AMOE_ERR_MISALIGNED (5), matching span-ok? exactly. Exact engine byte
+;;; extents and arena/weight-span overlaps need the live engine and are checked by the legacy host,
+;;; not this mock, which enforces only provable structural bounds. On success the mock
+;;; driver records a low/high 32-bit split order-sensitive checksum of every field, in C order, in the
+;;; trailing out_mock word, so swaps and any 64-bit truncation (including bits 40-63) are observable.
+;;; Legacy C files are untouched in this precursor; the 25-arg C symbol stays served by the existing
+;;; build-time trampoline.
+
+;;; c-struct descriptor (hosted mirror of the C layout, verified field by field against
+;;; AlienMoeGateDispatchArgs in ext/ml/moe/alien_moe_cuda.h): x_bf16@0 x_bytes@8
+;;; router_logits@16 logits_bytes@24 logits_is_bf16@32 num_tokens@36 aux_alpha@40 pad0@44
+;;; out_topk_idx@48 out_topk_idx_bytes@56 out_topk_w@64 out_topk_w_bytes@72 out_counts@80
+;;; out_counts_bytes@88 out_offsets@96 out_offsets_bytes@104 out_slot_map@112
+;;; out_slot_map_bytes@120 out_w_perm@128 out_w_perm_bytes@136 out_x_perm@144
+;;; out_x_perm_bytes@152 out_aux_loss@160 out_aux_loss_bytes@168 eng@176 stream@184
+;;; out_mock@192, total 200 bytes, 8-byte aligned. moe-pure-gate-params-off is the
+;;; machine-readable descriptor; the test asserts every offset and the total size.
+(module moe_cu_drv_pure
+  (export moe-pure-gate-params-size moe-pure-gate-params-off moe-pure-validate-gate-params
+          moe-pure-mock-checksum moe-gate-packed-impl)
+
+  ;; Total packed params bytes (176 C args + eng + stream + out_mock).
+  (def moe-pure-gate-params-size () -> i64 200)
+
+  ;; Byte offset of a named field, or -1 for an unknown name.
+  (def moe-pure-gate-params-off ((name str)) -> i64
+    (cond
+      ((equal name "x_bf16") 0) ((equal name "x_bytes") 8)
+      ((equal name "router_logits") 16) ((equal name "logits_bytes") 24)
+      ((equal name "logits_is_bf16") 32) ((equal name "num_tokens") 36)
+      ((equal name "aux_alpha") 40) ((equal name "pad0") 44)
+      ((equal name "out_topk_idx") 48) ((equal name "out_topk_idx_bytes") 56)
+      ((equal name "out_topk_w") 64) ((equal name "out_topk_w_bytes") 72)
+      ((equal name "out_counts") 80) ((equal name "out_counts_bytes") 88)
+      ((equal name "out_offsets") 96) ((equal name "out_offsets_bytes") 104)
+      ((equal name "out_slot_map") 112) ((equal name "out_slot_map_bytes") 120)
+      ((equal name "out_w_perm") 128) ((equal name "out_w_perm_bytes") 136)
+      ((equal name "out_x_perm") 144) ((equal name "out_x_perm_bytes") 152)
+      ((equal name "out_aux_loss") 160) ((equal name "out_aux_loss_bytes") 168)
+      ((equal name "eng") 176) ((equal name "stream") 184) ((equal name "out_mock") 192)
+      (t -1)))
+
+  ;; True iff pointer p holds a nonzero 2^k-aligned address. Pointers are unsigned 64-bit values:
+  ;; alignment uses the low bits only, so bit-63-set handles (0x8000...) test exactly like the C
+  ;; uintp_t checks.
+  (def- gate-aligned-p ((p int) (al i64)) -> bool
+    (and (not (= p 0)) (= (mod p al) 0)))
+
+  ;; True iff f64 value v is IEEE-754 finite.
+  (def- gate-f64-finite-p ((v f64)) -> bool
+    (and (f64= v v) (f64= (- v v) 0.0)))
+
+  ;; span-ok? code for span (ptr, bytes) with alignment al, mirroring amoe_cuda_ffi.aln
+  ;; check order and codes exactly: zero-required (zr) spans with zero bytes are
+  ;; OK, otherwise NULL or zero bytes is INVALID_ARG (1) before alignment, then
+  ;; MISALIGNED (5), then u64 wrap INVALID_ARG (1). Exact engine byte extents
+  ;; (cfg e/k/d) are checked by the legacy host with its live engine; the mock
+  ;; has no engine, so any nonzero byte count is structurally allowed (never a
+  ;; bytes < alignment rule). The u64 wrap test compares against the
+  ;; UINT64_MAX literal so high-bit pointers never trip the signed fixnum path.
+  (def- gate-span-code ((ptr int) (bytes int) (al i64) (zr bool)) -> i64
+    (cond
+      ((= bytes 0) (if zr 0 1))
+      ((= ptr 0) 1)
+      ((not (gate-aligned-p ptr al)) 5)
+      ((> (+ ptr bytes) 18446744073709551615) 1)
+      (t 0)))
+
+  ;; True iff two nonempty spans [a, a+na) and [b, b+nb) overlap. Uses the
+  ;; overflow-safe two-sided difference form so it never computes a+na or
+  ;; b+nb (a span ending at exactly 2^64 cannot wrap the comparison).
+  (def- gate-overlap-p ((a int) (na int) (b int) (nb int)) -> bool
+    (cond
+      ((or (= a 0) (= b 0) (= na 0) (= nb 0)) nil)
+      ((< a b) (< (- b a) na))
+      (t (< (- a b) nb))))
+
+  ;; Validates packed gate params; returns 0, 1 (INVALID_ARG) or 5 (MISALIGNED), mirroring
+  ;; exp-gate-dispatch-args check order (scalar bounds first, then spans in C order, then overlaps).
+  ;; The packed mock has no live engine, so engine-derived byte extents (cfg e/k/d) cannot be
+  ;; proven exactly; it enforces the provable structural part: required nonzero spans when
+  ;; ntok>0 (NULL or zero bytes is INVALID, before alignment), and
+  ;; zero-required spans when ntok==0 (zero bytes is OK for any ptr).
+  (def moe-pure-validate-gate-params ((p int)) -> i64 !ffi
+    (if (= p 0)
+      1
+      (let* ((x (ffi-read-u64 p 0))
+             (xb (ffi-read-u64 p 8))
+             (lg (ffi-read-u64 p 16))
+             (lb (ffi-read-u64 p 24))
+             (lbf16 (ffi-read-i32 p 32))
+             (ntok (ffi-read-i32 p 36))
+             (alpha (ffi-read-f32 p 40))
+             (oti (ffi-read-u64 p 48))
+             (otib (ffi-read-u64 p 56))
+             (otw (ffi-read-u64 p 64))
+             (otwb (ffi-read-u64 p 72))
+             (oc (ffi-read-u64 p 80))
+             (ocb (ffi-read-u64 p 88))
+             (oo (ffi-read-u64 p 96))
+             (oob (ffi-read-u64 p 104))
+             (osm (ffi-read-u64 p 112))
+             (osmb (ffi-read-u64 p 120))
+             (owp (ffi-read-u64 p 128))
+             (owpb (ffi-read-u64 p 136))
+             (oxp (ffi-read-u64 p 144))
+             (oxpb (ffi-read-u64 p 152))
+             (oax (ffi-read-u64 p 160))
+             (oaxb (ffi-read-u64 p 168))
+             (eng (ffi-read-u64 p 176))
+             (s0 (gate-span-code oc ocb 16 nil))
+             (s1 (if (= s0 0) (gate-span-code oo oob 16 nil) s0))
+             (s2
+               (if (= s1 0)
+                 (cond
+                   ((not (= oax 0))
+                    (if (< oaxb 4) 1 (gate-span-code oax oaxb 4 nil)))
+                   ((= oaxb 0) 0)
+                   (t 1))
+                 s1))
+             (s3 (if (= s2 0) (gate-span-code x xb 16 (fx= ntok 0)) s2))
+             (s4 (if (= s3 0) (gate-span-code lg lb 16 (fx= ntok 0)) s3))
+             (s5 (if (= s4 0) (gate-span-code oti otib 16 (fx= ntok 0)) s4))
+             (s6 (if (= s5 0) (gate-span-code otw otwb 16 (fx= ntok 0)) s5))
+             (s7 (if (= s6 0) (gate-span-code osm osmb 16 (fx= ntok 0)) s6))
+             (s8 (if (= s7 0) (gate-span-code owp owpb 16 (fx= ntok 0)) s7))
+             (s9 (if (= s8 0) (gate-span-code oxp oxpb 16 (fx= ntok 0)) s8)))
+        (cond
+          ((= eng 0) 1)
+          ((or (fx< ntok 0) (fx> ntok 16384)) 1)
+          ((and (not (= lbf16 0)) (not (= lbf16 1))) 1)
+          ((or (not (gate-f64-finite-p alpha)) (f64< alpha 0.0) (not (f64< alpha 10000.0))) 1)
+          ((not (= s9 0)) s9)
+          ((or (gate-overlap-p oti otib x xb) (gate-overlap-p oti otib lg lb)
+               (gate-overlap-p otw otwb x xb) (gate-overlap-p otw otwb lg lb)
+               (gate-overlap-p oc ocb x xb) (gate-overlap-p oc ocb lg lb)
+               (gate-overlap-p oo oob x xb) (gate-overlap-p oo oob lg lb)
+               (gate-overlap-p osm osmb x xb) (gate-overlap-p osm osmb lg lb)
+               (gate-overlap-p owp owpb x xb) (gate-overlap-p owp owpb lg lb)
+               (gate-overlap-p oxp oxpb x xb) (gate-overlap-p oxp oxpb lg lb)
+               (gate-overlap-p oax oaxb x xb) (gate-overlap-p oax oaxb lg lb)
+               (gate-overlap-p oti otib otw otwb) (gate-overlap-p oti otib oc ocb)
+               (gate-overlap-p oti otib oo oob) (gate-overlap-p oti otib osm osmb)
+               (gate-overlap-p oti otib owp owpb) (gate-overlap-p oti otib oxp oxpb)
+               (gate-overlap-p oti otib oax oaxb) (gate-overlap-p otw otwb oc ocb)
+               (gate-overlap-p otw otwb oo oob) (gate-overlap-p otw otwb osm osmb)
+               (gate-overlap-p otw otwb owp owpb) (gate-overlap-p otw otwb oxp oxpb)
+               (gate-overlap-p otw otwb oax oaxb) (gate-overlap-p oc ocb oo oob)
+               (gate-overlap-p oc ocb osm osmb) (gate-overlap-p oc ocb owp owpb)
+               (gate-overlap-p oc ocb oxp oxpb) (gate-overlap-p oc ocb oax oaxb)
+               (gate-overlap-p oo oob osm osmb) (gate-overlap-p oo oob owp owpb)
+               (gate-overlap-p oo oob oxp oxpb) (gate-overlap-p oo oob oax oaxb)
+               (gate-overlap-p osm osmb owp owpb) (gate-overlap-p osm osmb oxp oxpb)
+               (gate-overlap-p osm osmb oax oaxb) (gate-overlap-p owp owpb oxp oxpb)
+               (gate-overlap-p owp owpb oax oaxb) (gate-overlap-p oxp oxpb oax oaxb))
+           1)
+          (t 0)))))
+
+  ;; Order-sensitive fold of one 32-bit half-word. History is masked to 40 bits before the
+  ;; multiply so checked hosted fixnum arithmetic never overflows; every half-word still mixes in.
+  (def- gate-fold ((h i64) (v i64)) -> i64
+    (fxxor (* (fxand h 1099511627775) 31) v))
+
+  ;; Low 32 bits of the u64 word at offset off, as a non-negative i64 (0..2^32-1).
+  (def- lo32 ((p int) (off i64)) -> i64 !ffi (fxand (ffi-read-i32 p off) 4294967295))
+
+  ;; High 32 bits of the u64 word at offset off, as a non-negative i64 (0..2^32-1).
+  (def- hi32 ((p int) (off i64)) -> i64 !ffi (fxand (ffi-read-i32 p (+ off 4)) 4294967295))
+
+  ;; Raw u32 word at offset off, as a non-negative i64 (0..2^32-1).
+  (def- u32 ((p int) (off i64)) -> i64 !ffi (fxand (ffi-read-i32 p off) 4294967295))
+
+  ;; Order-sensitive checksum of every packed field in C order. Each pointer/stride u64 contributes
+  ;; its low then high 32-bit halves, so swapping any two fields, truncating any 64-bit value to
+  ;; 32 bits, or corrupting bits 40-63 of any field changes the result.
+  (def moe-pure-mock-checksum ((p int)) -> i64 !ffi
+    (let* ((c1 (gate-fold 2271560481 (lo32 p 0)))
+           (c2 (gate-fold c1 (hi32 p 0)))
+           (c3 (gate-fold c2 (lo32 p 8)))
+           (c4 (gate-fold c3 (hi32 p 8)))
+           (c5 (gate-fold c4 (lo32 p 16)))
+           (c6 (gate-fold c5 (hi32 p 16)))
+           (c7 (gate-fold c6 (lo32 p 24)))
+           (c8 (gate-fold c7 (hi32 p 24)))
+           (c9 (gate-fold c8 (u32 p 32)))
+           (c10 (gate-fold c9 (u32 p 36)))
+           (c11 (gate-fold c10 (u32 p 40)))
+           (c12 (gate-fold c11 305419896))
+           (c13 (gate-fold c12 (lo32 p 48)))
+           (c14 (gate-fold c13 (hi32 p 48)))
+           (c15 (gate-fold c14 (lo32 p 56)))
+           (c16 (gate-fold c15 (hi32 p 56)))
+           (c17 (gate-fold c16 (lo32 p 64)))
+           (c18 (gate-fold c17 (hi32 p 64)))
+           (c19 (gate-fold c18 (lo32 p 72)))
+           (c20 (gate-fold c19 (hi32 p 72)))
+           (c21 (gate-fold c20 (lo32 p 80)))
+           (c22 (gate-fold c21 (hi32 p 80)))
+           (c23 (gate-fold c22 (lo32 p 88)))
+           (c24 (gate-fold c23 (hi32 p 88)))
+           (c25 (gate-fold c24 (lo32 p 96)))
+           (c26 (gate-fold c25 (hi32 p 96)))
+           (c27 (gate-fold c26 (lo32 p 104)))
+           (c28 (gate-fold c27 (hi32 p 104)))
+           (c29 (gate-fold c28 (lo32 p 112)))
+           (c30 (gate-fold c29 (hi32 p 112)))
+           (c31 (gate-fold c30 (lo32 p 120)))
+           (c32 (gate-fold c31 (hi32 p 120)))
+           (c33 (gate-fold c32 (lo32 p 128)))
+           (c34 (gate-fold c33 (hi32 p 128)))
+           (c35 (gate-fold c34 (lo32 p 136)))
+           (c36 (gate-fold c35 (hi32 p 136)))
+           (c37 (gate-fold c36 (lo32 p 144)))
+           (c38 (gate-fold c37 (hi32 p 144)))
+           (c39 (gate-fold c38 (lo32 p 152)))
+           (c40 (gate-fold c39 (hi32 p 152)))
+           (c41 (gate-fold c40 (lo32 p 160)))
+           (c42 (gate-fold c41 (hi32 p 160)))
+           (c43 (gate-fold c42 (lo32 p 168)))
+           (c44 (gate-fold c43 (hi32 p 168)))
+           (c45 (gate-fold c44 (lo32 p 176)))
+           (c46 (gate-fold c45 (hi32 p 176)))
+           (c47 (gate-fold c46 (lo32 p 184)))
+           (c48 (gate-fold c47 (hi32 p 184))))
+      c48))
+  ;; Validates, then mock-forwards: writes the checksum to out_mock and returns 0; else 1 without writing.
+  (def moe-gate-packed-impl ((p int)) -> i64 !ffi
+    (let ((rc (moe-pure-validate-gate-params p)))
+      (if (= rc 0)
+        (progn (ffi-write-u64 p 192 (moe-pure-mock-checksum p)) 0)
+        rc)))
+
+  ;; Single-pointer packed C entry (1 param, under the 16-param cap).
+  (def exp-gate-packed ((p int)) -> i64 !ffi
+    (moe-gate-packed-impl p))
+
+  (extern-c x-strlen "strlen" ((s c-ptr)) -> u64)
+
+  ;; Appends the N bytes at C pointer p to strbuf b.
+  (def- cstr-go ((p int) (i i64) (n i64) (b any)) -> str !ffi
+    (if (fx>= i n)
+      (strbuf-to-str b)
+      (cstr-go p (fx+ i 1) n (strbuf-push-byte! b (ffi-read-u8 p i)))))
+
+  ;; Converts C char* pointer p to an Alien str (empty if NULL), for the
+  ;; offsets lookup below.
+  (def- c-cstr->str ((p int)) -> str !ffi
+    (if (= p 0) "" (let ((n (x-strlen p))) (cstr-go p 0 n (strbuf-new n)))))
+
+  ;; One C string (field) to a byte offset, or -1 for unknown names.
+  (def- exp-moe-off-c ((a int)) -> i64 !ffi
+    (moe-pure-gate-params-off (c-cstr->str a)))
+
+  (export-c "alien_moe_gate_dispatch_packed" exp-gate-packed ((p c-ptr)) -> i32)
+  (export-c "moe_pure_params_off_c" exp-moe-off-c ((a c-ptr)) -> i32))

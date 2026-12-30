@@ -1,0 +1,563 @@
+;;; ext/ml/rt_aln/engines/hopper_cu_drv_pure.aln -- Pure-Alien c-struct packing for Hopper wide C-ABI entries.
+;;;
+;;; Five Hopper entries exceed the export-c / Typed Alien-S 16-param cap: alien_h100_flash_decode (19),
+;;; alien_h100_qkv_rope_fwd (17), alien_h100_qkv_rope_bwd (21), alien_h100_kvq_decode (19) and
+;;; alien_h100_embed_varlen_fa_bf16 (17). Each packed form below is one const Params pointer with
+;;; fixed 8-byte-aligned offsets and an abi_version/struct_size header. Validation mirrors the Pure-Alien
+;;; hosts (h100_b1_host.aln / h100_b2_host.aln): Batch 1 reports cudaErrorInvalidValue (1); varlen-fa
+;;; reports -1 for bad args and -3 for misalignment or overlap. On success the mock driver writes an
+;;; order-sensitive multiply-xor checksum of every field low/high halves (in field order) to out_mock.
+;;; Legacy C files are untouched in this precursor.
+
+(module hopper_cu_drv_pure
+  (export hopper-pure-params-size hopper-pure-params-off hopper-pure-validate-flash
+          hopper-pure-validate-fwd hopper-pure-validate-bwd hopper-pure-validate-kvq
+          hopper-pure-validate-varlen)
+
+  ;; Packed size of one params blob: flash 128, fwd 128, bwd 168, kvq 136, varlen 120.
+  (def hopper-pure-params-size ((name str)) -> i64
+    (cond
+      ((equal name "flash") 128) ((equal name "fwd") 128)
+      ((equal name "bwd") 168) ((equal name "kvq") 136)
+      ((equal name "varlen") 120) (t -1)))
+
+  ;; Byte offset of a field inside one of the five packed structs (flash, fwd, bwd, kvq, varlen)
+  ;; or -1 when the struct or field name is unknown. Each struct has its own table: the same field
+  ;; name sits at different offsets across structs (for example b is 64 in flash, 88 in kvq and 48
+  ;; in varlen; stream/out_mock are 112/120, 152/160, 120/128 and 104/112 respectively).
+  (def hopper-pure-params-off ((struct str) (name str)) -> i64
+    (cond
+      ((equal struct "flash")
+       (cond
+         ((equal name "abi_version") 0) ((equal name "struct_size") 4)
+         ((equal name "q") 8) ((equal name "k") 16) ((equal name "v") 24) ((equal name "bt") 32)
+         ((equal name "o") 40) ((equal name "po") 48) ((equal name "pl") 56)
+         ((equal name "b") 64) ((equal name "hq") 68) ((equal name "hkv") 72) ((equal name "tkv") 76)
+         ((equal name "s") 80) ((equal name "ps") 84) ((equal name "mp") 88) ((equal name "np") 92)
+         ((equal name "scale") 96) ((equal name "f16") 100) ((equal name "pg") 104) ((equal name "pad") 108)
+         ((equal name "stream") 112) ((equal name "out_mock") 120)
+         (t -1)))
+      ((equal struct "fwd")
+       (cond
+         ((equal name "abi_version") 0) ((equal name "struct_size") 4)
+         ((equal name "qkv") 8) ((equal name "cs") 16) ((equal name "sn") 24) ((equal name "wq") 32)
+         ((equal name "wk") 40) ((equal name "qo") 48) ((equal name "ko") 56) ((equal name "vo") 64)
+         ((equal name "qr") 72) ((equal name "kr") 80)
+         ((equal name "ntok") 88) ((equal name "hq") 92) ((equal name "hkv") 96) ((equal name "d") 100)
+         ((equal name "hqk") 104) ((equal name "sr") 108)
+         ((equal name "stream") 112) ((equal name "out_mock") 120) (t -1)))
+      ((equal struct "bwd")
+       (cond
+         ((equal name "abi_version") 0) ((equal name "struct_size") 4)
+         ((equal name "qkv") 8) ((equal name "cs") 16) ((equal name "sn") 24) ((equal name "wq") 32)
+         ((equal name "wk") 40) ((equal name "qr") 48) ((equal name "kr") 56) ((equal name "dq") 64)
+         ((equal name "dk") 72) ((equal name "dv") 80) ((equal name "dqkv") 88) ((equal name "dwq") 96)
+         ((equal name "dwk") 104) ((equal name "dwp") 112) ((equal name "dwpe") 120)
+         ((equal name "ntok") 128) ((equal name "hq") 132) ((equal name "hkv") 136) ((equal name "d") 140)
+         ((equal name "hqk") 144) ((equal name "pad") 148)
+         ((equal name "stream") 152) ((equal name "out_mock") 160) (t -1)))
+      ((equal struct "kvq")
+       (cond
+         ((equal name "abi_version") 0) ((equal name "struct_size") 4)
+         ((equal name "q") 8) ((equal name "kc") 16) ((equal name "vc") 24) ((equal name "ks") 32)
+         ((equal name "vs") 40) ((equal name "bt") 48) ((equal name "cl") 56) ((equal name "o") 64)
+         ((equal name "po") 72) ((equal name "pl") 80)
+         ((equal name "b") 88) ((equal name "hq") 92) ((equal name "hkv") 96) ((equal name "mb") 100)
+         ((equal name "np") 104) ((equal name "s") 108) ((equal name "sc") 112) ((equal name "fp8") 116)
+         ((equal name "stream") 120) ((equal name "out_mock") 128) (t -1)))
+      ((equal struct "varlen")
+       (cond
+         ((equal name "abi_version") 0) ((equal name "struct_size") 4)
+         ((equal name "q") 8) ((equal name "k") 16) ((equal name "v") 24) ((equal name "cu") 32)
+         ((equal name "o") 40)
+         ((equal name "b") 48) ((equal name "hq") 52) ((equal name "hkv") 56) ((equal name "d") 60)
+         ((equal name "toks") 64) ((equal name "msl") 68)
+         ((equal name "qs") 72) ((equal name "ks") 80) ((equal name "vs") 88)
+         ((equal name "scale") 96) ((equal name "causal") 100)
+         ((equal name "stream") 104) ((equal name "out_mock") 112) (t -1)))
+      (t -1)))
+
+  ;; True iff pointer p is nonzero and al-aligned. Pointers are unsigned 64-bit values: only the
+  ;; low bits matter, so bit-63-set handles test exactly like the C uintp_t checks.
+  (def- hop-aligned-p ((p int) (al i64)) -> bool
+    (and (not (= p 0)) (= (mod p al) 0)))
+
+  ;; True iff f64 value v is finite.
+  (def- hop-f64-finite-p ((v f64)) -> bool
+    (and (f64= v v) (f64= (- v v) 0.0)))
+
+  ;; Order-sensitive fold of one 32-bit half-word. History is masked to 40 bits before the
+  ;; multiply so checked hosted fixnum arithmetic never overflows; every half-word still mixes in.
+  (def- hop-fold ((h i64) (v i64)) -> i64
+    (fxxor (* (fxand h 1099511627775) 31) v))
+
+  ;; Low 32 bits of the u64 word at offset off, as a non-negative i64 (0..2^32-1).
+  (def- hop-lo32 ((p int) (off i64)) -> i64 !ffi (fxand (ffi-read-i32 p off) 4294967295))
+
+  ;; High 32 bits of the u64 word at offset off, as a non-negative i64 (0..2^32-1).
+  (def- hop-hi32 ((p int) (off i64)) -> i64 !ffi (fxand (ffi-read-i32 p (+ off 4)) 4294967295))
+
+  ;; Raw u32 word at offset off, as a non-negative i64 (0..2^32-1).
+  (def- hop-u32 ((p int) (off i64)) -> i64 !ffi (fxand (ffi-read-i32 p off) 4294967295))
+
+  ;; H100 SXM5 SM count (matches h100_b1_host_util SM-COUNT).
+  (def- hop-sm-count () -> i64 132)
+
+  ;; Stripe count for QKV+RoPE backward, mirroring qkv-rope-bwd-stripes (0 on invalid).
+  (def- hop-bwd-stripes ((hq i64) (hkv i64)) -> i64
+    (let ((htot (fx+ hq (fx* 2 hkv))))
+      (if (or (fx<= htot 0) (fx> htot 65535))
+        0
+        (let* ((raw (fx/ (fx+ (fx* (hop-sm-count) 6) (fx- htot 1)) htot))
+               (c1 (if (fx< raw 4) 4 raw)))
+          (if (fx> c1 32) 32 c1)))))
+
+  ;; Tree-scratch accumulator for the 32-way multilevel dw reduction.
+  (def- hop-tree-scratch-loop ((n-rows i64) (extra i64)) -> i64
+    (if (fx<= n-rows 32)
+      extra
+      (let ((nxt (fx/ (fx+ n-rows 31) 32)))
+        (hop-tree-scratch-loop nxt (fx+ extra nxt)))))
+
+  ;; Scratch rows for nRows, mirroring qkv-rope-bwd-tree-scratch-rows.
+  (def- hop-tree-scratch-rows ((n-rows i64)) -> i64 (hop-tree-scratch-loop n-rows 0))
+
+  ;; Required float count for QKV+RoPE backward dw workspace, mirroring
+  ;; qkv-rope-bwd-workspace-floats (0 on invalid dims).
+  (def- hop-bwd-workspace-floats ((hq i64) (hkv i64) (d i64)) -> i64
+    (if (or (fx<= hq 0) (fx<= hkv 0) (and (not (fx= d 128)) (not (fx= d 256))))
+      0
+      (let ((htot (fx+ hq (fx* 2 hkv))))
+        (if (or (fx<= htot 0) (fx> htot 65535))
+          0
+          (let ((stripes (hop-bwd-stripes hq hkv)))
+            (if (fx<= stripes 0)
+              0
+              (let* ((nq (fx* hq stripes))
+                     (nk (fx* hkv stripes))
+                     (scq (hop-tree-scratch-rows nq))
+                     (sck (hop-tree-scratch-rows nk))
+                     (sc (if (fx> scq sck) scq sck)))
+                (* (+ (+ nq nk) sc) d))))))))
+
+  ;; Doubles split count while under max-s and the SM occupancy cap.
+  (def- hop-pick-splits-loop ((s i64) (max-s i64) (base i64) (cap i64)) -> i64
+    (if (and (fx<= (fx* s 2) max-s) (fx<= (fx* (fx* base s) 2) cap))
+      (hop-pick-splits-loop (fx* s 2) max-s base cap)
+      s))
+
+  ;; Power-of-two KV-Quant decode split count S for (B, Hkv, Tkv).
+  (def- hop-pick-kvq-splits ((b i64) (hkv i64) (tkv i64)) -> i64
+    (let* ((base (fx* b hkv))
+           (raw (fx/ tkv 128))
+           (m1 (if (fx> raw 1) raw 1))
+           (max-s (if (fx> m1 64) 64 m1)))
+      (hop-pick-splits-loop 1 max-s base (fx* (hop-sm-count) 8))))
+
+  ;; KVQ effective splits use-s, mirroring kvq-decode-pick-splits (0 on invalid dims).
+  (def- hop-kvq-use-s ((b i64) (hkv i64) (mb i64) (s i64)) -> i64
+    (cond
+      ((fx> s 0) s)
+      ((or (fx<= b 0) (fx> b 65535) (fx<= hkv 0) (fx> hkv 65535) (fx<= mb 0))
+       0)
+      (t
+       (let* ((cap (fx* mb 16))
+              (tkv (if (fx> cap 2147483647) 2147483647 cap)))
+         (hop-pick-kvq-splits b hkv tkv)))))
+
+  ;; Overflow-checked strided token span ((toks - 1) * stride + tail) * esz, -1 on invalid or
+  ;; overflow, mirroring checked-stride-bytes.
+  (def- hop-checked-stride-bytes ((toks int) (stride int) (tail int) (esz int)) -> int
+    (if (or (<= toks 0) (< stride tail) (<= tail 0) (<= esz 0))
+      -1
+      (let ((max-e (/ 9223372036854775807 esz)))
+        (if (or (> tail max-e)
+                (and (> toks 1) (> (- toks 1) (/ (- max-e tail) stride))))
+          -1
+          (* (+ (* (- toks 1) stride) tail) esz)))))
+
+  ;; True iff two nonempty byte spans [a, a+na) and [b, b+nb) overlap. Uses
+  ;; the overflow-safe two-sided difference form so it never computes a+na or
+  ;; b+nb (a span ending at exactly 2^64 cannot wrap the comparison).
+  (def- hop-overlap-p ((a int) (na int) (b int) (nb int)) -> bool
+    (cond
+      ((or (= a 0) (= b 0) (<= na 0) (<= nb 0)) nil)
+      ((< a b) (< (- b a) na))
+      (t (< (- a b) nb))))
+
+  ;; Flash-decode packed validation; returns 0 or 1.
+  (def hopper-pure-validate-flash ((p int)) -> i64 !ffi
+    (if (= p 0) 1
+      (let* ((abi (ffi-read-i32 p 0)) (sz (ffi-read-i32 p 4))
+             (q (ffi-read-u64 p 8)) (k (ffi-read-u64 p 16)) (v (ffi-read-u64 p 24))
+             (bt (ffi-read-u64 p 32)) (o (ffi-read-u64 p 40)) (po (ffi-read-u64 p 48)) (pl (ffi-read-u64 p 56))
+             (b (ffi-read-i32 p 64)) (hq (ffi-read-i32 p 68)) (hkv (ffi-read-i32 p 72))
+             (tkv (ffi-read-i32 p 76)) (s (ffi-read-i32 p 80)) (ps (ffi-read-i32 p 84))
+             (mp (ffi-read-i32 p 88)) (np (ffi-read-i32 p 92)) (pg (ffi-read-i32 p 104)))
+        (cond
+          ((or (not (= abi 1)) (not (= sz 128))) 1)
+          ((or (not (hop-aligned-p q 16)) (not (hop-aligned-p k 16)) (not (hop-aligned-p v 16))
+               (not (hop-aligned-p o 8)) (not (hop-aligned-p po 16)) (not (hop-aligned-p pl 8))) 1)
+          ((or (fx<= b 0) (fx> b 65535) (fx<= hq 0) (fx> hq 65535)
+               (fx<= hkv 0) (fx> hkv 65535) (fx< tkv 0) (fx<= s 0) (fx> s 256)
+               (not (= (fxmod hq hkv) 0)) (fx> (fx/ hq hkv) 8)) 1)
+          ((and (not (= pg 0))
+                (or (not (hop-aligned-p bt 4)) (fx< ps 16) (not (= (fxmod ps 16) 0))
+                    (fx<= mp 0) (fx<= np 0) (> tkv (* mp ps)))) 1)
+          (t 0)))))
+
+  ;; QKV+RoPE forward packed validation; returns 0 or 1.
+  (def hopper-pure-validate-fwd ((p int)) -> i64 !ffi
+    (if (= p 0)
+      1
+      (let* ((abi (ffi-read-i32 p 0))
+             (sz (ffi-read-i32 p 4))
+             (qkv (ffi-read-u64 p 8))
+             (cs (ffi-read-u64 p 16))
+             (sn (ffi-read-u64 p 24))
+             (wq (ffi-read-u64 p 32))
+             (wk (ffi-read-u64 p 40))
+             (qo (ffi-read-u64 p 48))
+             (ko (ffi-read-u64 p 56))
+             (vo (ffi-read-u64 p 64))
+             (qr (ffi-read-u64 p 72))
+             (kr (ffi-read-u64 p 80))
+             (ntok (ffi-read-i32 p 88))
+             (hq (ffi-read-i32 p 92))
+             (hkv (ffi-read-i32 p 96))
+             (d (ffi-read-i32 p 100))
+             (hqk (ffi-read-i32 p 104))
+             (sr (ffi-read-i32 p 108))
+             (htot (fx+ hq (fx* 2 hkv))))
+        (cond
+          ((or (not (= abi 1)) (not (= sz 128))) 1)
+          ((or (fx< ntok 0) (fx<= hq 0) (fx<= hkv 0)
+               (and (not (= d 128)) (not (= d 256))) (fx> htot 65535)
+               (and (not (= hqk 0)) (not (= hqk 1))) (and (not (= sr 0)) (not (= sr 1)))) 1)
+          ((fx<= ntok 0) 0)
+          ((or (not (hop-aligned-p qkv 16)) (not (hop-aligned-p cs 16)) (not (hop-aligned-p sn 16))
+               (not (hop-aligned-p qo 16)) (not (hop-aligned-p ko 16)) (not (hop-aligned-p vo 16))) 1)
+          ((and (= hqk 1) (or (not (hop-aligned-p wq 2)) (not (hop-aligned-p wk 2)))) 1)
+          ((and (= hqk 1)
+             (= sr 1)
+             (or (not (hop-aligned-p qr 4)) (not (hop-aligned-p kr 4))))
+           1)
+          (t 0)))))
+
+  ;; QKV+RoPE backward packed validation; returns 0 or 1.
+  (def hopper-pure-validate-bwd ((p int)) -> i64 !ffi
+    (if (= p 0) 1
+      (let* ((abi (ffi-read-i32 p 0)) (sz (ffi-read-i32 p 4))
+             (qkv (ffi-read-u64 p 8)) (cs (ffi-read-u64 p 16)) (sn (ffi-read-u64 p 24))
+             (wq (ffi-read-u64 p 32)) (wk (ffi-read-u64 p 40)) (qr (ffi-read-u64 p 48)) (kr (ffi-read-u64 p 56))
+             (dq (ffi-read-u64 p 64)) (dk (ffi-read-u64 p 72)) (dv (ffi-read-u64 p 80))
+             (dqkv (ffi-read-u64 p 88)) (dwq (ffi-read-u64 p 96)) (dwk (ffi-read-u64 p 104)) (dwp (ffi-read-u64 p 112))
+             (dwpe (ffi-read-i64 p 120))
+             (ntok (ffi-read-i32 p 128)) (hq (ffi-read-i32 p 132)) (hkv (ffi-read-i32 p 136))
+             (d (ffi-read-i32 p 140)) (hqk (ffi-read-i32 p 144))
+             (htot (fx+ hq (fx* 2 hkv))))
+        (cond
+          ((or (not (= abi 1)) (not (= sz 168))) 1)
+          ((or (fx< ntok 0) (fx<= hq 0) (fx<= hkv 0)
+               (and (not (= d 128)) (not (= d 256))) (fx> htot 65535)
+               (and (not (= hqk 0)) (not (= hqk 1)))) 1)
+          ((and (= hqk 1) (or (<= dwpe 0) (< dwpe (hop-bwd-workspace-floats hq hkv d))
+                               (not (hop-aligned-p dwq 2)) (not (hop-aligned-p dwk 2))
+                               (not (hop-aligned-p dwp 4)))) 1)
+          ((fx<= ntok 0) 0)
+          ((or (not (hop-aligned-p cs 16)) (not (hop-aligned-p sn 16))
+               (not (hop-aligned-p dq 16)) (not (hop-aligned-p dk 16)) (not (hop-aligned-p dv 16))
+               (not (hop-aligned-p dqkv 16))) 1)
+          ((and (= hqk 1) (or (not (hop-aligned-p qkv 16)) (not (hop-aligned-p wq 2))
+                               (not (hop-aligned-p wk 2)) (not (hop-aligned-p qr 4))
+                               (not (hop-aligned-p kr 4)))) 1)
+          (t 0)))))
+
+  ;; KVQ-decode packed validation; returns 0 or 1.
+  (def hopper-pure-validate-kvq ((p int)) -> i64 !ffi
+    (if (= p 0) 1
+      (let* ((abi (ffi-read-i32 p 0)) (sz (ffi-read-i32 p 4))
+             (q (ffi-read-u64 p 8)) (kc (ffi-read-u64 p 16)) (vc (ffi-read-u64 p 24))
+             (ks (ffi-read-u64 p 32)) (vs (ffi-read-u64 p 40)) (bt (ffi-read-u64 p 48)) (cl (ffi-read-u64 p 56))
+             (o (ffi-read-u64 p 64)) (po (ffi-read-u64 p 72)) (pl (ffi-read-u64 p 80))
+             (b (ffi-read-i32 p 88)) (hq (ffi-read-i32 p 92)) (hkv (ffi-read-i32 p 96))
+             (mb (ffi-read-i32 p 100)) (np (ffi-read-i32 p 104)) (s (ffi-read-i32 p 108)))
+        (cond
+          ((or (not (= abi 1)) (not (= sz 136))) 1)
+          ((or (not (hop-aligned-p q 16)) (not (hop-aligned-p kc 16)) (not (hop-aligned-p vc 16))
+               (not (hop-aligned-p ks 4)) (not (hop-aligned-p vs 4)) (not (hop-aligned-p bt 4))
+               (not (hop-aligned-p cl 4)) (not (hop-aligned-p o 8)) (not (hop-aligned-p po 16))
+               (not (hop-aligned-p pl 8))) 1)
+          ((or (fx<= b 0) (fx> b 65535) (fx<= hq 0) (fx> hq 65535)
+               (fx<= hkv 0) (fx> hkv 65535) (fx<= mb 0) (fx<= np 0)
+               (fx< s 0) (fx> s 256) (not (= (fxmod hq hkv) 0)) (fx> (fx/ hq hkv) 8)) 1)
+          ((let ((use-s (hop-kvq-use-s b hkv mb s)))
+             (or (fx<= use-s 0) (fx> use-s 256))) 1)
+          (t 0)))))
+
+  ;; Varlen-FA packed validation; returns 0, -1, or -3 like h100_b2_host.
+  (def hopper-pure-validate-varlen ((p int)) -> i64 !ffi
+    (if (= p 0) -1
+      (let* ((abi (ffi-read-i32 p 0)) (sz (ffi-read-i32 p 4))
+             (q (ffi-read-u64 p 8)) (k (ffi-read-u64 p 16)) (v (ffi-read-u64 p 24))
+             (cu (ffi-read-u64 p 32)) (o (ffi-read-u64 p 40))
+             (b (ffi-read-i32 p 48)) (hq (ffi-read-i32 p 52)) (hkv (ffi-read-i32 p 56))
+             (d (ffi-read-i32 p 60)) (toks (ffi-read-i32 p 64)) (msl (ffi-read-i32 p 68))
+             (qs (ffi-read-i64 p 72)) (ks (ffi-read-i64 p 80)) (vs (ffi-read-i64 p 88))
+             (scale (ffi-read-f32 p 96)))
+        (cond
+          ((or (not (= abi 1)) (not (= sz 120))) -1)
+          ((or (= q 0) (= k 0) (= v 0) (= cu 0) (= o 0)) -1)
+          ;; Stride sign and size bounds use generic comparisons (not fx):
+          ;; strides are i64 and can be large (e.g. 2^60), which fx compares
+          ;; wrongly. Order matches h100_b2_host: stride overflow (-1) is
+          ;; reported before alignment (-3).
+          ((or (fx<= b 0) (fx> b 65535) (fx<= hq 0) (fx> hq 65535)
+               (fx<= hkv 0) (fx> hkv hq) (not (= (fxmod hq hkv) 0))
+               (and (not (= d 64)) (not (= d 128))) (fx<= toks 0) (fx<= msl 0)
+               (fx> msl (- 2147483647 (if (= d 128) 63 127)))
+               (not (hop-f64-finite-p scale))
+               (< qs 0) (< ks 0) (< vs 0)
+               (and (> qs 0) (< qs (* hq d))) (and (> ks 0) (< ks (* hkv d)))
+               (and (> vs 0) (< vs (* hkv d)))) -1)
+          ((let* ((min-q (* hq d)) (min-kv (* hkv d))
+                 (qst (if (> qs 0) qs min-q)) (kst (if (> ks 0) ks min-kv)) (vst (if (> vs 0) vs min-kv))
+                 (bq (hop-checked-stride-bytes toks qst min-q 2))
+                 (bk (hop-checked-stride-bytes toks kst min-kv 2))
+                 (bv (hop-checked-stride-bytes toks vst min-kv 2))
+                 (bo (hop-checked-stride-bytes toks min-q min-q 2)))
+             (or (< bq 0) (< bk 0) (< bv 0) (< bo 0))) -1)
+          ((or (not (hop-aligned-p q 2)) (not (hop-aligned-p k 2)) (not (hop-aligned-p v 2))
+               (not (hop-aligned-p o 2)) (not (hop-aligned-p cu 4))) -3)
+          ((let* ((min-q (fx* hq d)) (min-kv (fx* hkv d))
+                 (qst (if (> qs 0) qs min-q)) (kst (if (> ks 0) ks min-kv)) (vst (if (> vs 0) vs min-kv))
+                 (bq (hop-checked-stride-bytes toks qst min-q 2))
+                 (bk (hop-checked-stride-bytes toks kst min-kv 2))
+                 (bv (hop-checked-stride-bytes toks vst min-kv 2))
+                 (bo (hop-checked-stride-bytes toks min-q min-q 2))
+                 (bcu (* (+ b 1) 4)))
+             (or (> (+ q (- bq 1)) 18446744073709551615)
+                 (> (+ k (- bk 1)) 18446744073709551615)
+                 (> (+ v (- bv 1)) 18446744073709551615)
+                 (> (+ o (- bo 1)) 18446744073709551615)
+                 (> (+ cu (- bcu 1)) 18446744073709551615))) -3)
+          ((let* ((min-q (fx* hq d)) (min-kv (fx* hkv d))
+                 (qst (if (> qs 0) qs min-q)) (kst (if (> ks 0) ks min-kv)) (vst (if (> vs 0) vs min-kv))
+                 (bq (hop-checked-stride-bytes toks qst min-q 2))
+                 (bk (hop-checked-stride-bytes toks kst min-kv 2))
+                 (bv (hop-checked-stride-bytes toks vst min-kv 2))
+                 (bo (hop-checked-stride-bytes toks min-q min-q 2)))
+             (or (hop-overlap-p o bo q bq) (hop-overlap-p o bo k bk)
+                 (hop-overlap-p o bo v bv) (hop-overlap-p o bo cu (* (+ b 1) 4)))) -3)
+          (t 0)))))
+
+  ;; Flash mock checksum: folds every pointer and scalar in field order as low/high 32-bit halves.
+  (def- hop-checksum-flash ((p int) (h i64)) -> i64 !ffi
+    (let* ((c1 (hop-fold h (hop-lo32 p 8)))
+           (c2 (hop-fold c1 (hop-hi32 p 8)))
+           (c3 (hop-fold c2 (hop-lo32 p 16)))
+           (c4 (hop-fold c3 (hop-hi32 p 16)))
+           (c5 (hop-fold c4 (hop-lo32 p 24)))
+           (c6 (hop-fold c5 (hop-hi32 p 24)))
+           (c7 (hop-fold c6 (hop-lo32 p 32)))
+           (c8 (hop-fold c7 (hop-hi32 p 32)))
+           (c9 (hop-fold c8 (hop-lo32 p 40)))
+           (c10 (hop-fold c9 (hop-hi32 p 40)))
+           (c11 (hop-fold c10 (hop-lo32 p 48)))
+           (c12 (hop-fold c11 (hop-hi32 p 48)))
+           (c13 (hop-fold c12 (hop-lo32 p 56)))
+           (c14 (hop-fold c13 (hop-hi32 p 56)))
+           (c15 (hop-fold c14 (hop-u32 p 64)))
+           (c16 (hop-fold c15 (hop-u32 p 68)))
+           (c17 (hop-fold c16 (hop-u32 p 72)))
+           (c18 (hop-fold c17 (hop-u32 p 76)))
+           (c19 (hop-fold c18 (hop-u32 p 80)))
+           (c20 (hop-fold c19 (hop-u32 p 84)))
+           (c21 (hop-fold c20 (hop-u32 p 88)))
+           (c22 (hop-fold c21 (hop-u32 p 92)))
+           (c23 (hop-fold c22 (hop-u32 p 96)))
+           (c24 (hop-fold c23 (hop-u32 p 100)))
+           (c25 (hop-fold c24 (hop-u32 p 104)))
+           (c26 (hop-fold c25 (hop-lo32 p 112))))
+      (hop-fold c26 (hop-hi32 p 112))))
+
+  ;; Fwd mock checksum: every pointer and scalar in field order as low/high 32-bit halves.
+  (def- hop-checksum-fwd ((p int) (h i64)) -> i64 !ffi
+    (let* ((c1 (hop-fold h (hop-lo32 p 8)))
+           (c2 (hop-fold c1 (hop-hi32 p 8)))
+           (c3 (hop-fold c2 (hop-lo32 p 16)))
+           (c4 (hop-fold c3 (hop-hi32 p 16)))
+           (c5 (hop-fold c4 (hop-lo32 p 24)))
+           (c6 (hop-fold c5 (hop-hi32 p 24)))
+           (c7 (hop-fold c6 (hop-lo32 p 32)))
+           (c8 (hop-fold c7 (hop-hi32 p 32)))
+           (c9 (hop-fold c8 (hop-lo32 p 40)))
+           (c10 (hop-fold c9 (hop-hi32 p 40)))
+           (c11 (hop-fold c10 (hop-lo32 p 48)))
+           (c12 (hop-fold c11 (hop-hi32 p 48)))
+           (c13 (hop-fold c12 (hop-lo32 p 56)))
+           (c14 (hop-fold c13 (hop-hi32 p 56)))
+           (c15 (hop-fold c14 (hop-lo32 p 64)))
+           (c16 (hop-fold c15 (hop-hi32 p 64)))
+           (c17 (hop-fold c16 (hop-lo32 p 72)))
+           (c18 (hop-fold c17 (hop-hi32 p 72)))
+           (c19 (hop-fold c18 (hop-lo32 p 80)))
+           (c20 (hop-fold c19 (hop-hi32 p 80)))
+           (c21 (hop-fold c20 (hop-u32 p 88)))
+           (c22 (hop-fold c21 (hop-u32 p 92)))
+           (c23 (hop-fold c22 (hop-u32 p 96)))
+           (c24 (hop-fold c23 (hop-u32 p 100)))
+           (c25 (hop-fold c24 (hop-u32 p 104)))
+           (c26 (hop-fold c25 (hop-u32 p 108)))
+           (c27 (hop-fold c26 (hop-lo32 p 112))))
+      (hop-fold c27 (hop-hi32 p 112))))
+
+  ;; Bwd mock checksum: every pointer and scalar in field order as low/high 32-bit halves.
+  (def- hop-checksum-bwd ((p int) (h i64)) -> i64 !ffi
+    (let* ((c1 (hop-fold h (hop-lo32 p 8)))
+           (c2 (hop-fold c1 (hop-hi32 p 8)))
+           (c3 (hop-fold c2 (hop-lo32 p 16)))
+           (c4 (hop-fold c3 (hop-hi32 p 16)))
+           (c5 (hop-fold c4 (hop-lo32 p 24)))
+           (c6 (hop-fold c5 (hop-hi32 p 24)))
+           (c7 (hop-fold c6 (hop-lo32 p 32)))
+           (c8 (hop-fold c7 (hop-hi32 p 32)))
+           (c9 (hop-fold c8 (hop-lo32 p 40)))
+           (c10 (hop-fold c9 (hop-hi32 p 40)))
+           (c11 (hop-fold c10 (hop-lo32 p 48)))
+           (c12 (hop-fold c11 (hop-hi32 p 48)))
+           (c13 (hop-fold c12 (hop-lo32 p 56)))
+           (c14 (hop-fold c13 (hop-hi32 p 56)))
+           (c15 (hop-fold c14 (hop-lo32 p 64)))
+           (c16 (hop-fold c15 (hop-hi32 p 64)))
+           (c17 (hop-fold c16 (hop-lo32 p 72)))
+           (c18 (hop-fold c17 (hop-hi32 p 72)))
+           (c19 (hop-fold c18 (hop-lo32 p 80)))
+           (c20 (hop-fold c19 (hop-hi32 p 80)))
+           (c21 (hop-fold c20 (hop-lo32 p 88)))
+           (c22 (hop-fold c21 (hop-hi32 p 88)))
+           (c23 (hop-fold c22 (hop-lo32 p 96)))
+           (c24 (hop-fold c23 (hop-hi32 p 96)))
+           (c25 (hop-fold c24 (hop-lo32 p 104)))
+           (c26 (hop-fold c25 (hop-hi32 p 104)))
+           (c27 (hop-fold c26 (hop-lo32 p 112)))
+           (c28 (hop-fold c27 (hop-hi32 p 112)))
+           (c29 (hop-fold c28 (hop-lo32 p 120)))
+           (c30 (hop-fold c29 (hop-hi32 p 120)))
+           (c31 (hop-fold c30 (hop-u32 p 128)))
+           (c32 (hop-fold c31 (hop-u32 p 132)))
+           (c33 (hop-fold c32 (hop-u32 p 136)))
+           (c34 (hop-fold c33 (hop-u32 p 140)))
+           (c35 (hop-fold c34 (hop-u32 p 144)))
+           (c36 (hop-fold c35 (hop-lo32 p 152))))
+      (hop-fold c36 (hop-hi32 p 152))))
+
+  ;; Kvq mock checksum: every pointer and scalar in field order as low/high 32-bit halves.
+  (def- hop-checksum-kvq ((p int) (h i64)) -> i64 !ffi
+    (let* ((c1 (hop-fold h (hop-lo32 p 8)))
+           (c2 (hop-fold c1 (hop-hi32 p 8)))
+           (c3 (hop-fold c2 (hop-lo32 p 16)))
+           (c4 (hop-fold c3 (hop-hi32 p 16)))
+           (c5 (hop-fold c4 (hop-lo32 p 24)))
+           (c6 (hop-fold c5 (hop-hi32 p 24)))
+           (c7 (hop-fold c6 (hop-lo32 p 32)))
+           (c8 (hop-fold c7 (hop-hi32 p 32)))
+           (c9 (hop-fold c8 (hop-lo32 p 40)))
+           (c10 (hop-fold c9 (hop-hi32 p 40)))
+           (c11 (hop-fold c10 (hop-lo32 p 48)))
+           (c12 (hop-fold c11 (hop-hi32 p 48)))
+           (c13 (hop-fold c12 (hop-lo32 p 56)))
+           (c14 (hop-fold c13 (hop-hi32 p 56)))
+           (c15 (hop-fold c14 (hop-lo32 p 64)))
+           (c16 (hop-fold c15 (hop-hi32 p 64)))
+           (c17 (hop-fold c16 (hop-lo32 p 72)))
+           (c18 (hop-fold c17 (hop-hi32 p 72)))
+           (c19 (hop-fold c18 (hop-lo32 p 80)))
+           (c20 (hop-fold c19 (hop-hi32 p 80)))
+           (c21 (hop-fold c20 (hop-u32 p 88)))
+           (c22 (hop-fold c21 (hop-u32 p 92)))
+           (c23 (hop-fold c22 (hop-u32 p 96)))
+           (c24 (hop-fold c23 (hop-u32 p 100)))
+           (c25 (hop-fold c24 (hop-u32 p 104)))
+           (c26 (hop-fold c25 (hop-u32 p 108)))
+           (c27 (hop-fold c26 (hop-u32 p 112)))
+           (c28 (hop-fold c27 (hop-u32 p 116)))
+           (c29 (hop-fold c28 (hop-lo32 p 120))))
+      (hop-fold c29 (hop-hi32 p 120))))
+
+  ;; Varlen mock checksum: every pointer and scalar in field order as low/high 32-bit halves.
+  (def- hop-checksum-varlen ((p int) (h i64)) -> i64 !ffi
+    (let* ((c1 (hop-fold h (hop-lo32 p 8)))
+           (c2 (hop-fold c1 (hop-hi32 p 8)))
+           (c3 (hop-fold c2 (hop-lo32 p 16)))
+           (c4 (hop-fold c3 (hop-hi32 p 16)))
+           (c5 (hop-fold c4 (hop-lo32 p 24)))
+           (c6 (hop-fold c5 (hop-hi32 p 24)))
+           (c7 (hop-fold c6 (hop-lo32 p 32)))
+           (c8 (hop-fold c7 (hop-hi32 p 32)))
+           (c9 (hop-fold c8 (hop-lo32 p 40)))
+           (c10 (hop-fold c9 (hop-hi32 p 40)))
+           (c11 (hop-fold c10 (hop-u32 p 48)))
+           (c12 (hop-fold c11 (hop-u32 p 52)))
+           (c13 (hop-fold c12 (hop-u32 p 56)))
+           (c14 (hop-fold c13 (hop-u32 p 60)))
+           (c15 (hop-fold c14 (hop-u32 p 64)))
+           (c16 (hop-fold c15 (hop-u32 p 68)))
+           (c17 (hop-fold c16 (hop-lo32 p 72)))
+           (c18 (hop-fold c17 (hop-hi32 p 72)))
+           (c19 (hop-fold c18 (hop-lo32 p 80)))
+           (c20 (hop-fold c19 (hop-hi32 p 80)))
+           (c21 (hop-fold c20 (hop-lo32 p 88)))
+           (c22 (hop-fold c21 (hop-hi32 p 88)))
+           (c23 (hop-fold c22 (hop-u32 p 96)))
+           (c24 (hop-fold c23 (hop-u32 p 100)))
+           (c25 (hop-fold c24 (hop-lo32 p 104))))
+      (hop-fold c25 (hop-hi32 p 104))))
+
+  ;; Packed C entry for flash-decode (1 param).
+  (def exp-flash ((p int)) -> i64 !ffi
+    (let ((rc (hopper-pure-validate-flash p)))
+      (if (= rc 0) (progn (ffi-write-u64 p 120 (hop-checksum-flash p 2271560481)) 0) rc)))
+
+  ;; Packed C entry for qkv-rope-fwd (1 param).
+  (def exp-fwd ((p int)) -> i64 !ffi
+    (let ((rc (hopper-pure-validate-fwd p)))
+      (if (= rc 0) (progn (ffi-write-u64 p 120 (hop-checksum-fwd p 2271560481)) 0) rc)))
+
+  ;; Packed C entry for qkv-rope-bwd (1 param).
+  (def exp-bwd ((p int)) -> i64 !ffi
+    (let ((rc (hopper-pure-validate-bwd p)))
+      (if (= rc 0) (progn (ffi-write-u64 p 160 (hop-checksum-bwd p 2271560481)) 0) rc)))
+
+  ;; Packed C entry for kvq-decode (1 param).
+  (def exp-kvq ((p int)) -> i64 !ffi
+    (let ((rc (hopper-pure-validate-kvq p)))
+      (if (= rc 0) (progn (ffi-write-u64 p 128 (hop-checksum-kvq p 2271560481)) 0) rc)))
+
+  ;; Packed C entry for embed-varlen-fa (1 param).
+  (def exp-varlen ((p int)) -> i64 !ffi
+    (let ((rc (hopper-pure-validate-varlen p)))
+      (if (= rc 0) (progn (ffi-write-u64 p 112 (hop-checksum-varlen p 2271560481)) 0) rc)))
+
+  (extern-c x-strlen "strlen" ((s c-ptr)) -> u64)
+
+  ;; Appends the N bytes at C pointer p to strbuf b.
+  (def- cstr-go ((p int) (i i64) (n i64) (b any)) -> str !ffi
+    (if (fx>= i n)
+      (strbuf-to-str b)
+      (cstr-go p (fx+ i 1) n (strbuf-push-byte! b (ffi-read-u8 p i)))))
+
+  ;; Converts C char* pointer p to an Alien str (empty if NULL), for the offsets lookup below.
+  (def- c-cstr->str ((p int)) -> str !ffi
+    (if (= p 0) "" (let ((n (x-strlen p))) (cstr-go p 0 n (strbuf-new n)))))
+
+  ;; Two C strings (struct, field) to a byte offset, or -1 for unknown names.
+  (def- exp-off-c ((a int) (s int)) -> i64 !ffi
+    (hopper-pure-params-off (c-cstr->str a) (c-cstr->str s)))
+
+  (export-c "alien_hopper_flash_decode_packed" exp-flash ((p c-ptr)) -> i32)
+  (export-c "alien_hopper_qkv_rope_fwd_packed" exp-fwd ((p c-ptr)) -> i32)
+  (export-c "alien_hopper_qkv_rope_bwd_packed" exp-bwd ((p c-ptr)) -> i32)
+  (export-c "alien_hopper_kvq_decode_packed" exp-kvq ((p c-ptr)) -> i32)
+  (export-c "alien_hopper_embed_varlen_fa_packed" exp-varlen ((p c-ptr)) -> i32)
+  (export-c "hopper_pure_params_off_c" exp-off-c ((a c-ptr) (s c-ptr)) -> i32))
