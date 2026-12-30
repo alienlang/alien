@@ -28,11 +28,10 @@ class AsyncEventQueue {
     while (queued(this._wait)) takeHead(this._wait)(step(undefined, true));
   }
   [Symbol.asyncIterator]() {
-    const s = this;
     return {
-      next: () => queued(s._buf) ? Promise.resolve(step(takeHead(s._buf)))
-        : s._ended ? Promise.resolve(step(undefined, true)) : new Promise((r) => s._wait.a.push(r)),
-      async return() { if (!s._ended) { s.end(); await s._onCancel(); } return step(undefined, true); },
+      next: () => queued(this._buf) ? Promise.resolve(step(takeHead(this._buf)))
+        : this._ended ? Promise.resolve(step(undefined, true)) : new Promise((r) => this._wait.a.push(r)),
+      return: async () => { if (!this._ended) { this.end(); await this._onCancel(); } return step(undefined, true); },
     };
   }
 }
@@ -53,8 +52,8 @@ class WorkerTransport {
     if (this._terminated) return; this._terminated = reason;
     if (shared?.transport === this) shared = null; const w = this._worker;
     if (w) { try { if (isFn(w.terminate)) w.terminate(); } catch {} this._worker = this._port = null; }
-    for (const p of this._pending.values()) p.reject(err); this._pending.clear();
-    for (const s of this._streams.values()) { try { s.end(reason); } catch {} } this._streams.clear();
+    this._pending.forEach((p) => p.reject(err)); this._pending.clear();
+    this._streams.forEach((s) => C.quietly(() => s.end(reason))); this._streams.clear();
   }
   terminate() { this._fail(poisoned(), 'closed'); }
   async ensureCapabilities() {
@@ -73,8 +72,8 @@ class WorkerTransport {
     };
     const onErr = (ev) => this._fail(poisoned(`worker: ${ev?.message || ev?.type || 'error'}`));
     if (isFn(port.addEventListener)) {
-      port.addEventListener('message', onMsg); port.addEventListener('error', onErr);
-      port.addEventListener('messageerror', onErr); if (isFn(port.start)) port.start();
+      for (const [t, f] of [['message', onMsg], ['error', onErr], ['messageerror', onErr]]) port.addEventListener(t, f);
+      if (isFn(port.start)) port.start();
     } else Object.assign(port, { onmessage: onMsg, onerror: onErr, onmessageerror: onErr });
   }
   async call(cmd, args) {

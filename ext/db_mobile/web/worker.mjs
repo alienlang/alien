@@ -1,6 +1,6 @@
 // AlienDB Mobile dedicated worker. web_codec.wasm owns the codecs and host policy (Storage Design 8-9).
 import * as C from './admp_codec.mjs';
-import { OpfsAdapter } from './opfs_adapter.mjs';
+import { OpfsAdapter, engineFiles } from './opfs_adapter.mjs';
 import { WasmBridge, WasmSealBridge, profileLevelFromName } from './wasm_bridge.mjs';
 
 const MiB = 1024 * 1024, CHUNK = MiB, U8 = Uint8Array;
@@ -19,6 +19,7 @@ const snapB = (x) => (x instanceof U8 ? toOwnedBytes(x) : x);
 const valSc = (v) => (typeof v === 'bigint' ? i61(v, 'val') : snapB(v));
 const mapPairs = (xs, k = 'score') => xs.map(([pk, v]) => ({ pk, [k]: v }));
 const mapI61 = (xs, l) => mapCap(xs, (x) => i61(x, l));
+const recOf = (names, vs) => { const o = {}; names.split(' ').forEach((k, i) => { o[k] = vs[i]; }); return o; };
 export const checkWorkerSyncHandleSupport = (env = globalThis) => C.hasSyncAccessHandle(env);
 const { isArray } = Array, CORRUPT = 'database-corrupt', PERSIST = 'persist-failed', PLATFORM = 'unsupported-platform';
 const PROFILE = 'unsupported-profile', CAPACITY = 'capacity-exceeded', PROTOCOL = 'protocol-error';
@@ -75,9 +76,8 @@ const encodeSearchDefs = (defs, b = { r: C.ADMQ_MAX_BYTES - 20 }) => mapCap(defs
 export class WorkerAdmission {
   constructor(o = {}) {
     this._staticOverhead = this._reservedBytes = o.staticOverhead ?? STATIC_QUARANTINE_OVERHEAD;
-    this._maxSlots = o.maxSlots ?? DEFAULT_MAX_SLOTS;
-    this._totalBudget = o.workerMemoryBudget ?? DEFAULT_WORKER_MEMORY_BUDGET;
-    this._usedSlots = 0;
+    Object.assign(this, { _maxSlots: o.maxSlots ?? DEFAULT_MAX_SLOTS,
+      _totalBudget: o.workerMemoryBudget ?? DEFAULT_WORKER_MEMORY_BUDGET, _usedSlots: 0 });
   }
   get remainingBytes() { return Math.max(0, this._totalBudget - this._reservedBytes); }
   _fits(n, s) { return checkAdmission(this._usedSlots, this._maxSlots, this._reservedBytes, this._totalBudget, n, s); }
@@ -85,17 +85,16 @@ export class WorkerAdmission {
     const rc = this._fits(initB, false);
     guard(rc === 0, CAPACITY, rc === -1 ? `slots (${this._maxSlots})` : `mem (${initB})`);
     this._usedSlots++; this._reservedBytes += initB;
-    let cur = initB, rel = false; const self = this;
+    let cur = initB, rel = false;
     return {
       get bytes() { return cur; }, get released() { return rel; },
-      addBytes(ex) {
-        guard(!rel, 'handle-poisoned', 'released');
-        guard(self._fits(ex, true) === 0, CAPACITY, 'stage 2 budget');
-        self._reservedBytes += ex; cur += ex;
+      addBytes: (ex) => {
+        guard(!rel, 'handle-poisoned', 'released'); guard(this._fits(ex, true) === 0, CAPACITY, 'stage 2 budget');
+        this._reservedBytes += ex; cur += ex;
       },
-      release() {
-        if (rel) return; rel = true; self._usedSlots = Math.max(0, self._usedSlots - 1);
-        self._reservedBytes = Math.max(self._staticOverhead, self._reservedBytes - cur); cur = 0;
+      release: () => {
+        if (rel) return; rel = true; this._usedSlots = Math.max(0, this._usedSlots - 1);
+        this._reservedBytes = Math.max(this._staticOverhead, this._reservedBytes - cur); cur = 0;
       },
     };
   }
@@ -156,14 +155,13 @@ export class AlienDBWorkerHost {
     })());
   }
   _createBridge(mod, expLvl) {
-    const o = { reqBufBytes: this._reqBufBytes, respBufBytes: this._respBufBytes, expectedProfileLevel: expLvl };
-    const br = this._bridgeFactory(mod, o);
+    const br = this._bridgeFactory(mod,
+      { reqBufBytes: this._reqBufBytes, respBufBytes: this._respBufBytes, expectedProfileLevel: expLvl });
     if (br.profileLevel !== expLvl) { br.dispose(); throw dbErr(PROFILE, `lvl ${br.profileLevel}`); }
     return br;
   }
   async _resolveMod(key, bytes, url, errCode, label, miss, cache = true, store = this._compiledModules) {
-    if (bytes) return toWasmMod(bytes);
-    if (store.has(key)) return store.get(key);
+    if (bytes || store.has(key)) return bytes ? toWasmMod(bytes) : store.get(key);
     guard(url, errCode, miss);
     const mod = new WebAssembly.Module(await this._fetchBytes(String(url), errCode, label));
     if (cache) store.set(key, mod); return mod;
@@ -405,7 +403,7 @@ export class AlienDBWorkerHost {
       if (n === -2n) return this._load(br, OP.LOAD_CHUNK, 0n, nm, null, size, sh);
       guard(n != null && n >= 0n, CORRUPT, `${nm} size`);
       sb = need(a._readSh(sh, 0, Number(n)), PERSIST, `load ${nm}`);
-    } finally { a._closeRead(sh); }
+    } finally { quietly(() => sh.close()); }
     if (sealSt) sb = sealSt.sealBridge.openSegment(sealSt.sealKr, Number(kind), nm, sb);
     const op = sealSt ? C.innerSegmentLoadOp(sb) : OP.LOAD;
     this._load(br, need(op < 0 ? null : op, CORRUPT, `${nm} inner ADMS`), 0n, nm, sb);
@@ -417,7 +415,7 @@ export class AlienDBWorkerHost {
     const { sealBridge: sb, sealKr: kr } = sealState ?? {}, a = this.adapter;
     execOk(br, OP.OPEN_BEGIN, [expectedSchemaVersion, requireWritable, adapterWritable,
       BigInt(adapterClass), freeBytes, gcHeadroom, incarnation, ...obTail]);
-    const engFiles = []; for await (const [fn] of edDir.entries()) if (C.isEngineFileName(fn)) engFiles.push(fn);
+    const engFiles = await engineFiles(edDir);
     // Older leftovers, then frameless suspects. None is in both.
     let [maxSeq, maxCk, obs, , suspects, more] = execOk(br, OP.INSPECT, [engFiles, [], 64n]);
     while (suspects?.length) {
@@ -484,10 +482,8 @@ export class AlienDBWorkerHost {
       return Promise.reject(dbErr('handle-poisoned', 'handle closed'));
     return new Promise((resolve, reject) => {
       const it = { taskFn, resolve, reject, cancelToken, cancelled: false }; db.pendingQueue.push(it);
-      if (cancelToken != null) {
-        const ts = db.pendingCancelTokens;
-        (ts.get(cancelToken) ?? ts.set(cancelToken, new Set()).get(cancelToken)).add(it);
-      }
+      const ts = db.pendingCancelTokens;
+      if (cancelToken != null) (ts.get(cancelToken) ?? ts.set(cancelToken, new Set()).get(cancelToken)).add(it);
       if (!db.running) this._pumpQueue(db);
     });
   }
@@ -495,8 +491,7 @@ export class AlienDBWorkerHost {
     const db = tok == null ? null : this._openDbs.get(id); if (!db) return false;
     if (db.activeCancelToken === tok) { db.activeCancelObserved = true; return true; }
     const s = db.pendingCancelTokens.get(tok); if (!s?.size) return false;
-    for (const it of s) it.cancelled = true;
-    db.pendingCancelTokens.delete(tok); return true;
+    s.forEach((it) => { it.cancelled = true; }); db.pendingCancelTokens.delete(tok); return true;
   }
   _dequeue(db) {
     const it = C.takeHead(db, 'pendingQueue', 'pendingHead');
@@ -540,8 +535,7 @@ export class AlienDBWorkerHost {
       if (retiring) return dbErr('durability-lost', `flush ${logName}`, 0, { logName, fromLsn, toLsn });
       throw e;
     }
-    l.flushedLsn = toLsn;
-    if (retiring) return null;
+    l.flushedLsn = toLsn; if (retiring) return null;
     const pub = this._deliver(db, OP.FLUSHED, [toLsn]);
     await this._notifyDirty(db, pub[2]); return pub;
   }
@@ -562,10 +556,8 @@ export class AlienDBWorkerHost {
     while (db.pendingHead < db.pendingQueue.length) this._dequeue(db).reject(dbErr('unknown-outcome', 'trapped'));
     db.pendingCancelTokens.clear();
     return db.drainPromise = (async () => {
-      try {
-        await this._drainOps(db);
-        await this._flushActive(db, true);
-      } finally { await this._teardownDb(db, 'trapped', true); }
+      try { await this._drainOps(db); await this._flushActive(db, true); }
+      finally { await this._teardownDb(db, 'trapped', true); }
     })();
   }
   async awaitDrain(id) { await this._openDbs.get(id)?.drainPromise; }
@@ -633,8 +625,8 @@ export class AlienDBWorkerHost {
     const pt = opts?.physicalTimeMs !== undefined ? u60(opts.physicalTimeMs, 'pt') : 0n;
     return await this._enqueue(id, async (db) => {
       const [lsn, fr, fbp] = await this._stageRequest(db, OP.WRITE, (fb) => (pt > 0n ? [enc, fb, pt] : [enc, fb]));
-      const [publishedLsn, durableFrontier, dirtySubscriptionIds] = await this._pumpStage(db, lsn, fr, fbp || fl);
-      return { lsn, publishedLsn, durableFrontier, dirtySubscriptionIds };
+      const pub = await this._pumpStage(db, lsn, fr, fbp || fl);
+      return { lsn, ...recOf('publishedLsn durableFrontier dirtySubscriptionIds', pub) };
     });
   }
   flush(id) {
@@ -645,7 +637,7 @@ export class AlienDBWorkerHost {
   }
   get(id, t, p) {
     return this._qExec(id, OP.GET, [i61(t, 't'), i61(p, 'p')],
-      ([k, r]) => (k && r ? { pk: r[0], values: r[1] } : null));
+      ([k, r]) => (k && r ? recOf('pk values', r) : null));
   }
   query(id, spec) { return this._qExec(id, OP.QUERY, encodeQuerySpec(spec), decodeQueryBody); }
   search(id, r) {
@@ -751,9 +743,7 @@ export class AlienDBWorkerHost {
         await this._deleteObsoleteFiles(s, db.activeLogName, [segN, regOpt].filter(Boolean));
         for (const b of [[3n], [4n, n], [5n, n, s.more || !!s.left.size]]) this._deliver(db, OP.MAINTAIN, b, true);
       };
-      if (!cp || (regOpt && !cp.reg)) {
-        await drop(); throw dbErr(PROTOCOL, `missing ${segN}`);
-      }
+      if (!cp || (regOpt && !cp.reg)) { await drop(); throw dbErr(PROTOCOL, `missing ${segN}`); }
       const items = [[segN, segB, cp.seg, 2, cp.fmt]]; if (regOpt) items.push([regN, regB, cp.reg, 3, 1]);
       let manW;
       try {
@@ -812,10 +802,7 @@ export class AlienDBWorkerHost {
   syncSeal(id, d, a) { return this._syncCry(id, d, a, false); }
   syncOpen(id, d, e) { return this._syncCry(id, d, e, true); }
   stats(id) { return this._qExec(id, OP.STATS, null, (b) => need(wcCtl(44, b), PROTOCOL, 'stats')); }
-  poll(id) {
-    return this._qExec(id, OP.POLL, null,
-      ([dirtyIds, poisoned, readOnly, rebuildFencePending]) => ({ dirtyIds, poisoned, readOnly, rebuildFencePending }));
-  }
+  poll(id) { return this._qExec(id, OP.POLL, null, (r) => recOf('dirtyIds poisoned readOnly rebuildFencePending', r)); }
   async subscribe(id, spec, obs) {
     const tids = mapI61(spec.targetTableIds, 'tid'), sids = mapI61(spec.targetStructIds ?? [], 'sid');
     return await this._qExec(id, OP.SUBSCRIBE, [tids, sids, encodeQuerySpec(spec.query)], ([subId, lsn, mv], db) => {
@@ -825,8 +812,7 @@ export class AlienDBWorkerHost {
   }
   async unsubscribe(id, subId) {
     const sid = i61(subId, 'subId'), db = this._openDbs.get(id); if (!db || db.closed || db.trapped) return;
-    const obs = db.subscriptions.get(sid); db.subscriptions.delete(sid);
-    quietly(() => obs?.end('unsubscribed'));
+    const obs = db.subscriptions.get(sid); db.subscriptions.delete(sid); quietly(() => obs?.end('unsubscribed'));
     try { await this._qExec(id, OP.UNSUBSCRIBE, [sid]); } catch {}
   }
   async _notifyDirty(db, dirtyIds) {
@@ -847,7 +833,7 @@ export class AlienDBWorkerHost {
     return await (db.closePromise = (async () => {
       let durErr = null, closeErr = null, done = false;
       const fin = async (d) => {
-        if (done) return; done = true; await this._drainOps(d); await this._teardownDb(d, 'closed', false);
+        if (done) return; done = true; await this._drainOps(d); await this._teardownDb(d, 'closed');
       };
       try {
         await this._enqueue(id, async (d) => {

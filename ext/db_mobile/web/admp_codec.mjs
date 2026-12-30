@@ -39,10 +39,8 @@ const { isArray } = Array;
 const PROTOCOL = 'protocol-error', ARGUMENT = 'bad-argument', PLATFORM = 'unsupported-platform';
 // Read-only accessors for _name fields.
 const CAPACITY = 'capacity-exceeded', defProp = Object.defineProperty;
-export const roProps = (cls, names, configurable = false) => {
-  for (const k of names.split(' '))
-    defProp(cls.prototype, k, { configurable, get() { return this[`_${k}`]; } });
-};
+export const roProps = (cls, names, configurable = false) =>
+  names.split(' ').forEach((k) => defProp(cls.prototype, k, { configurable, get() { return this[`_${k}`]; } }));
 const strictUtf8 = () => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 export const te = new TextEncoder(), tdFatal = strictUtf8();
 // Cached intrinsics: patched accessors or DataView methods never change the bytes read or written.
@@ -63,8 +61,7 @@ function boundView(x, st = {}) {
     if (!ArrayBuffer.isView(x)) { try { bufs[0].call(x); } catch { bufs[1].call(x); } return new U8(x); }
     const typed = tagOf.call(x); // A shrunk typed array reports 0; only copyWithin() still throws once JIT-compiled.
     if (typed) ta.copyWithin.value.call(x, 0, 0, 0);
-    const g = spans[typed ? 0 : 1];
-    return new U8(g[0].call(x), g[1].call(x), g[2].call(x));
+    const g = spans[typed ? 0 : 1]; return new U8(g[0].call(x), g[1].call(x), g[2].call(x));
   } catch {}
   throw st.e = dbErr(ARGUMENT, ArrayBuffer.isView(x) ? 'buffer bounds' : 'expected binary buffer');
 }
@@ -110,9 +107,9 @@ export function instantiateZeroImportMod(src, label, requiredFns, missingCode = 
   const mod = src instanceof WebAssembly.Module ? src : new WebAssembly.Module(toOwnedBytes(src));
   guard(!WebAssembly.Module.imports(mod).length, PLATFORM, `${label}: imports`);
   const inst = new WebAssembly.Instance(mod, {}), e = inst.exports;
-  if (!(e.memory instanceof WebAssembly.Memory)) throw dbErr(missingCode, `${label}: no memory`);
+  guard(e.memory instanceof WebAssembly.Memory, missingCode, `${label}: no memory`);
   for (const fn of requiredFns)
-    if (!Object.hasOwn(e, fn) || typeof e[fn] !== 'function') throw dbErr(missingCode, `${label}: no ${fn}`);
+    guard(Object.hasOwn(e, fn) && typeof e[fn] === 'function', missingCode, `${label}: no ${fn}`);
   const rc = typeof e.alien_lib_init === 'function' ? e.alien_lib_init() : 0;
   guard(rc === 0 || rc === 0n, PLATFORM, `${label} init ${rc}`);
   return { mod, inst, e };
@@ -145,10 +142,7 @@ export function initWebCodec(src) {
   if (!src && src !== null) return false;
   const next = src === null ? null : instantiateWebCodecMod(src), c = _wc;
   _wc = next;
-  if (c) {
-    zeroWc(c);
-    safeFree(c.e, c.outPtr, c.outCap); safeFree(c.e, c.ioPtr, c.ioCap);
-  }
+  if (c) { zeroWc(c); safeFree(c.e, c.outPtr, c.outCap); safeFree(c.e, c.ioPtr, c.ioCap); }
   return next !== null;
 }
 function getWc() {
@@ -178,11 +172,7 @@ function allocDyn(w, cap, extra, tag) {
   const spans = [[w.ioPtr, w.ioCap], [w.outPtr, w.outCap]].concat(extra);
   const ptr = wasmAlloc(w.e, cap, 'wasm alloc');
   try { spans.forEach((s) => assertDisjointPair(w.e, ptr, cap, s[0], s[1], tag)); }
-  catch (err) {
-    spans.forEach((s) => { if (s[2]) s[2].aliased = true; });
-    _wc = null;
-    throw err;
-  }
+  catch (err) { spans.forEach((s) => { if (s[2]) s[2].aliased = true; }); _wc = null; throw err; }
   return ptr;
 }
 function wcWithBuf(w, n, fn, maxStatic = w.ioCap) {
@@ -210,10 +200,7 @@ function wcCtlExec(w, op, inP, inCap, inSt, bLen, dst) {
     const to = dst(); // val owns its bytes before dst() can reenter.
     try { if (to instanceof U8) return U8.prototype.set.call(to, val), checked - 1; } catch {}
     throw dbErr(CAPACITY, 'seal dst');
-  } catch (err) {
-    if (!ok) _wc = null;
-    throw err;
-  } finally {
+  } catch (err) { if (!ok) _wc = null; throw err; } finally {
     if (!ok || dst) for (let i = 0; i < copies.length; i++) copies[i].fill(0);
     if (!ok) zeroSpan(w.e, scP, WC_SC_CAP);
     zeroSpan(w.e, outP, outCap, ok ? r : outCap);
@@ -315,10 +302,7 @@ function utf8LenWithin(s, maxB) {
 const _serPool = new U8(65536), poolView = new DataView(_serPool.buffer);
 const walkState = (end, b) => ({ buf: b, cap: b && len8(b), view: b && dataView(b), pos: 0, end, e: null });
 let _serBusy = false;
-function serFree(s) {
-  s.buf.fill(0, 0, s.pos);
-  if (s.buf === _serPool) _serBusy = false;
-}
+function serFree(s) { s.buf.fill(0, 0, s.pos); if (s.buf === _serPool) _serBusy = false; }
 const serFail = (s, c, msg) => raise(s.e = msg ? dbErr(ARGUMENT, msg, c) : protoErr(c));
 // Emit a tag at a checked span's start, growing the wire buffer only when needed.
 function writeTag(s, tag, size, len) {

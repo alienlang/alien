@@ -16,6 +16,11 @@ const readSpan = (sh, off, n, buf) => {
   return !n || sh.read(b, { at: off }) === n ? b : null;
 };
 const rmQuiet = async (d, n) => { try { await d.removeEntry(n); } catch {} };
+export async function dirEntries(d, f) { // f runs during the walk; undefined results drop.
+  const out = []; for await (const [n, h] of d.entries()) { const v = f(n, h); if (v !== undefined) out.push(v); }
+  return out;
+}
+export const engineFiles = (d) => dirEntries(d, (n) => (C.isEngineFileName(n) ? n : undefined));
 const rmEntry = async (d, n, fileOnly, ctx = `rm ${n}`) => {
   try { await d.removeEntry(n, { recursive: false }); }
   catch (e) {
@@ -85,8 +90,7 @@ export class OpfsDbSession {
   async setActiveLog(ln, cr = false) {
     if (this._closed) return null; const g = this._gen, old = this._activeLogName, ent = this._pinned.get(old);
     if (ent && old !== ln) {
-      const cb = this.onLogFlushed; this._pinned.delete(old);
-      await this._flushEnt(old, ent, 'rotate', cb);
+      const cb = this.onLogFlushed; this._pinned.delete(old); await this._flushEnt(old, ent, 'rotate', cb);
       if (this._closed || this._gen !== g) return null;
     }
     this._activeLogName = ln; const e = await this.pinFile(ln, cr, g);
@@ -155,17 +159,14 @@ export class OpfsDbSession {
     for (const m of [this._pinned, this._cache]) if (m.has(fn)) { closeQuiet(m.get(fn).handle); m.delete(fn); }
     this._earlyFlushed.delete(fn); await rmEntry(this.edDir, fn, false, `del ${fn}`); this._adapter.invalidateSpaceSample();
   }
-  async listEngineFiles() {
-    const o = []; for await (const [n] of this.edDir.entries()) if (C.isEngineFileName(n)) o.push(n); return o;
-  }
+  listEngineFiles() { return engineFiles(this.edDir); }
   closeHandles() {
     this._gen++; clearInterval(this._keepalive); this._keepalive = 0;
     for (const m of [this._pinned, this._cache]) { for (const e of m.values()) closeQuiet(e.handle); m.clear(); }
     this._earlyFlushed.clear(); this._activeLogName = null;
   }
   async close() {
-    if (this._closed) return;
-    this._closed = true; this.closeHandles(); await this._lockLease?.release();
+    if (!this._closed) { this._closed = true; this.closeHandles(); await this._lockLease?.release(); }
   }
 }
 C.roProps(OpfsDbSession, 'poisoned closed');
@@ -177,14 +178,11 @@ export class OpfsAdapter {
   constructor(p = {}) {
     const o = p ?? {}, { keepaliveMs: km = 240_000 } = o, nav = globalThis.navigator;
     if (!Number.isInteger(km) || km < 0 || km > 0x7fffffff) throw dbErr('bad-argument', 'keepaliveMs');
-    Object.assign(this, {
-      _storage: o.storage ?? nav?.storage, _locks: o.locks ?? nav?.locks,
+    Object.assign(this, { _storage: o.storage ?? nav?.storage, _locks: o.locks ?? nav?.locks,
       _randomBytes: o.randomBytes ?? defaultRng, _nowMs: o.nowMs ?? Date.now,
       _durabilityClass: o.durabilityClass ?? DUR_CLASS_TERM,
       _strongestRootClass: o.strongestRootClass ?? DUR_CLASS_TERM,
-      quarantineRegistry: new QuarantineRegistry(),
-      _heldLocks: new Set(), _spaceCache: null, _keepaliveMs: km,
-    });
+      quarantineRegistry: new QuarantineRegistry(), _heldLocks: new Set(), _spaceCache: null, _keepaliveMs: km });
   }
   recordBytesWritten(n) { if (n > 0 && this._spaceCache) this._spaceCache[2] += BigInt(n); }
   invalidateSpaceSample() { this._spaceCache = null; }
@@ -232,7 +230,6 @@ export class OpfsAdapter {
     return await this._getDir(await this._storage.getDirectory(), OPFS_ROOT_DIR, cr, true);
   }
   _openRead(d, fn) { return openSyncHandle(d, fn, false, null); }
-  _closeRead(sh) { closeQuiet(sh); }
   async _readFileVal(d, fn, cap) { // Positive cap is an exact size, negative a maximum, 'stat' a size only.
     const op = await this._openRead(d, fn);
     if (op.kind !== 'ok') return op;
@@ -248,7 +245,7 @@ export class OpfsAdapter {
   _readSh(sh, off, n, buf) { try { return readSpan(sh, off, n, buf); } catch { return null; } }
   _statFileVal(d, fn) { return this._readFileVal(d, fn, 'stat'); }
   async _listDirVal(d) {
-    try { const files = []; for await (const [n] of d.entries()) files.push(n); return { kind: 'ok', files }; }
+    try { return { kind: 'ok', files: await dirEntries(d, (n) => n) }; }
     catch (err) { return { kind: 'unreadable', err }; }
   }
   async _writeOneShot(d, fn, rawBytes, { flush = true } = {}) {
@@ -269,15 +266,17 @@ export class OpfsAdapter {
       if (at === 'flushFailed' && fn === '.destroying') await rmQuiet(d, fn);
     }
   }
+  async _writePairs(d, xs, fl) {
+    for (let i = 0; i < xs.length; i += 2) await this._writeOneShot(d, xs[i], xs[i + 1], { flush: fl });
+  }
   async _writeMetaOrQuar(d, xs, fl, edId, encName) {
-    try { for (let i = 0; i < xs.length; i += 2) await this._writeOneShot(d, xs[i], xs[i + 1], { flush: fl }); }
+    try { await this._writePairs(d, xs, fl); }
     catch (e) { if (e?.details?.flushFailed) await this._quarantine(d, edId, encName); throw e; }
   }
   async _flushExisting(d, fn) {
     const sh = await openSyncHandle(d, fn, false, 'barrier', { flushFailed: true });
-    try { sh.flush(); } catch (e) {
-      throw fsError(`barrier ${fn}`, e, { flushFailed: true, cause: e });
-    } finally { closeQuiet(sh); }
+    try { sh.flush(); } catch (e) { throw fsError(`barrier ${fn}`, e, { flushFailed: true, cause: e }); }
+    finally { closeQuiet(sh); }
   }
   async bestEffortWriteFailed(d, id, nm) {
     await rmQuiet(d, '.write-failed');
@@ -303,23 +302,20 @@ export class OpfsAdapter {
     return { edDirName, edId, edDir, ...cl, stbInvalidPresent: stbRv.kind === 'ok' && !cl.stbValid, ...reads };
   }
   async classifyNameDir(nameDir, encName) {
-    const entries = [], eds = [];
-    try { for await (const [n, h] of nameDir.entries()) entries.push([n, h]); }
-    catch (e) { throw fsError(`list ${encName}`, e); }
-    for (const [nm, h] of entries) {
-      if (!C.isValidEditionDir(nm)) continue;
-      if (h.kind !== 'directory') throw dbErr('database-corrupt', `${nm} not a dir`);
+    const eds = []; let entries;
+    try { entries = await dirEntries(nameDir, (n, h) => [n, h]); } catch (e) { throw fsError(`list ${encName}`, e); }
+    for (const [nm, h] of entries) if (C.isValidEditionDir(nm)) {
+      guard(h.kind === 'directory', 'database-corrupt', `${nm} not a dir`);
       eds.push(await this.inspectEdition(h, nm, encName));
     }
     return eds;
   }
   async _rmDirEntries(dir, keep) {
-    const toRemove = [];
-    for await (const [n, h] of dir.entries()) {
-      if (keep !== null && n === keep) continue;
+    const toRemove = await dirEntries(dir, (n, h) => {
+      if (keep !== null && n === keep) return undefined;
       if ((h?.kind ?? 'file') !== 'file') throw dbErr('database-corrupt', `non-file ${n}`);
-      toRemove.push(n);
-    }
+      return n;
+    });
     for (const tgt of toRemove) await rmEntry(dir, tgt, true);
     if (toRemove.length) this.invalidateSpaceSample();
   }
@@ -383,8 +379,7 @@ export class OpfsAdapter {
       if (op === 2 && (!nd || !eds.length)) return;
       const idx = await this._execPlan(op, nd, eds, encName);
       const result = complete && await complete(state, encName, lock, idx);
-      handedOff = op === 1;
-      return result;
+      handedOff = op === 1; return result;
     } finally { if (!handedOff) await lock.release(); }
   }
   createEdition(name, initF, { mode, cls, heapBudget }) {
@@ -394,7 +389,7 @@ export class OpfsAdapter {
       const edId = Array.from(this._randomBytes(8), (x) => x.toString(16).padStart(2, '0')).join('');
       const doFl = mode !== DUR_MODE_NONE, edDir = await nd.getDirectoryHandle(`ed-${edId}`, { create: true });
       const cre = { mode, cls, heapBudget, edId, encName };
-      for (let i = 0; i < 8; i += 2) await this._writeOneShot(edDir, snaps[i], snaps[i + 1], { flush: doFl });
+      await this._writePairs(edDir, snaps, doFl);
       await this._writeMetaOrQuar(edDir, ['.created', C.admkEncode(cre), '.stable', C.admtEncode(cre)],
         doFl, edId, encName);
       return { edId, encName };

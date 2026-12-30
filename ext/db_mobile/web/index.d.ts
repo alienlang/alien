@@ -71,6 +71,11 @@ export type ColumnTypeName = 'i64' | 'f64' | 'bool' | 'str' | 'bytes';
 export type SyncGranularityName = 'local' | 'cell' | 'row';
 
 export type DbScalar = null | boolean | bigint | number | string | Uint8Array;
+/** Required `bigint` fields, and required boolean flags, spelled once per shape. */
+type Ints<K extends string> = Record<K, bigint>;
+type Flags<K extends string> = Record<K, boolean>;
+type Opt<K extends string, T> = Partial<Record<K, T>>;
+type OptInts<K extends string> = Opt<K, bigint>;
 export type MvValue = DbScalar | MvValue[];
 
 export interface DbRow {
@@ -78,30 +83,22 @@ export interface DbRow {
   values: DbScalar[];
 }
 
-export interface ColumnSchema {
+export interface ColumnSchema extends OptInts<'maxBytes' | 'min' | 'max'> {
   id: bigint;
   name: string;
   type: ColumnTypeName;
   nullable?: boolean;
-  maxBytes?: bigint;
-  min?: bigint;
-  max?: bigint;
 }
 
-export interface TableSchema {
-  id: bigint;
+export interface TableSchema extends Ints<'id' | 'version'> {
   name: string;
-  version: bigint;
   pkColumn: string;
   syncGranularity?: SyncGranularityName;
   extraLocalStructs?: bigint;
   columns: ColumnSchema[];
 }
 
-export interface StructSpec {
-  id: bigint;
-  defVersion: bigint;
-  kind: bigint;
+export interface StructSpec extends Ints<'id' | 'defVersion' | 'kind'> {
   available?: boolean;
 }
 
@@ -109,44 +106,36 @@ export interface PlatformSupportOptions {
   allowInsecureTestHost?: boolean;
 }
 
-export interface SealConfig {
+export interface SealConfig extends OptInts<'groupId' | 'minGeneration'> {
   dbId: Uint8Array;
   dekAtRest: Uint8Array;
-  groupId?: bigint;
   dekSync?: Uint8Array | null;
-  minGeneration?: bigint;
 }
 
 /** Codec and Worker transport choices shared by every lifecycle call. */
-interface TransportOptions {
-  codecWasmUrl?: string | URL;
+interface TransportOptions
+  extends PlatformSupportOptions, Opt<'codecWasmUrl' | 'workerUrl', string | URL> {
   codecWasmBytes?: Uint8Array | WebAssembly.Module;
-  workerUrl?: string | URL;
   dedicatedWorker?: boolean;
-  allowInsecureTestHost?: boolean;
   port?: MessagePort;
   env?: Record<string, unknown>;
   host?: unknown;
 }
 
 /** Named-database choices shared by create and open. */
-interface DatabaseOptions extends TransportOptions {
+interface DatabaseOptions
+  extends TransportOptions, Opt<'wasmUrl' | 'sealWasmUrl', string | URL>,
+    Opt<'wasmBytes' | 'sealWasmBytes', Uint8Array> {
   name: string;
   gcHeadroom?: bigint;
   profile?: ProfileName;
-  wasmUrl?: string | URL;
-  wasmBytes?: Uint8Array;
   seal?: SealConfig;
-  sealWasmUrl?: string | URL;
-  sealWasmBytes?: Uint8Array;
 }
 
-export interface CreateOptions extends DatabaseOptions {
+export interface CreateOptions
+  extends DatabaseOptions, OptInts<'schemaVersion' | 'heapBudget' | 'replicaId'> {
   tables: TableSchema[];
-  schemaVersion?: bigint;
   durabilityMode?: DurabilityModeName;
-  heapBudget?: bigint;
-  replicaId?: bigint;
   structs?: StructSpec[];
 }
 
@@ -179,10 +168,7 @@ export interface WriteOptions {
   flush?: boolean;
 }
 
-export interface WriteResult {
-  lsn: bigint;
-  publishedLsn: bigint;
-  durableFrontier: bigint;
+export interface WriteResult extends Ints<'lsn' | 'publishedLsn' | 'durableFrontier'> {
   dirtySubscriptionIds: bigint[];
 }
 
@@ -191,10 +177,8 @@ export type AccessPath =
   | { kind: 'pk-range'; lo: bigint; hi: bigint }
   | { kind: 'scan' };
 
-export interface SortKey {
+export interface SortKey extends Opt<'desc' | 'nullsLast', boolean> {
   col: bigint;
-  desc?: boolean;
-  nullsLast?: boolean;
 }
 
 export type PageSpec =
@@ -202,13 +186,9 @@ export type PageSpec =
   | { kind: 'pk-cursor'; hasAfter: boolean; afterPk: bigint; limit: bigint }
   | { kind: 'offset'; handleId: bigint; lsn: bigint; offset: bigint; limit: bigint };
 
-export interface QueryBudget {
-  maxWork: bigint;
-  maxHeap: bigint;
-  maxRows: bigint;
-}
+export interface QueryBudget extends Ints<'maxWork' | 'maxHeap' | 'maxRows'> {}
 
-export interface QuerySpec {
+export interface QuerySpec extends OptInts<'aggMode' | 'groupCol'> {
   tableId: bigint;
   access?: AccessPath;
   predicate?: MvValue;
@@ -216,28 +196,18 @@ export interface QuerySpec {
   page?: PageSpec;
   projection?: bigint[] | null;
   budget?: QueryBudget | null;
-  aggMode?: bigint;
   aggOps?: MvValue[];
-  groupCol?: bigint;
 }
 
-export interface QueryResult {
-  handleId: bigint;
-  lsn: bigint;
+export interface QueryResult
+  extends Ints<'handleId' | 'lsn' | 'nextPk' | 'workCharged' | 'heapCharged'> {
   rows: DbRow[];
   hasMore: boolean;
-  nextPk: bigint;
-  workCharged: bigint;
-  heapCharged: bigint;
   rawBody: MvValue[];
 }
 
-export interface SearchRequest {
-  tableId: bigint;
+export interface SearchRequest extends Ints<'tableId' | 'k'>, Opt<'allPrefix' | 'unrankedOnly', boolean> {
   query: string;
-  k: bigint;
-  allPrefix?: boolean;
-  unrankedOnly?: boolean;
 }
 
 interface RankedHit {
@@ -247,23 +217,17 @@ interface RankedHit {
 
 export interface SearchHit extends RankedHit {}
 
-export interface SearchResult {
-  handleId: bigint;
-  lsn: bigint;
+export interface SearchResult extends Ints<'handleId' | 'lsn' | 'indexGen'> {
   hits: SearchHit[];
   pks?: bigint[];
   cacheHit: boolean;
-  indexGen: bigint;
 }
 
-export interface VectorSearchRequest {
-  structId: bigint;
+export interface VectorSearchRequest
+  extends Ints<'structId' | 'k'>, Opt<'allowedPks' | 'bm25Pks', bigint[] | null> {
   vector: number[];
-  k: bigint;
   efSearch?: bigint;
   exact?: boolean;
-  allowedPks?: bigint[] | null;
-  bm25Pks?: bigint[] | null;
   rrfK?: number;
 }
 
@@ -281,66 +245,43 @@ export type SubscribeEvent =
   | { type: 'durability-lost'; logName: string; fromLsn: bigint; toLsn: bigint }
   | { type: 'closed'; reason: 'unsubscribed' | 'closed' | 'trapped' };
 
-export interface DbStats {
-  phase: bigint;
-  profile: bigint;
-  durMode: bigint;
-  durClass: bigint;
-  readOnly: boolean;
-  poisoned: boolean;
-  publishedLsn: bigint;
-  durableFrontier: bigint;
-  cutLsn: bigint;
-  nextLsn: bigint;
-  manifestGen: bigint;
-  activeLogSeq: bigint;
-  liveBytes: bigint;
-  dirtySubscriptions: bigint;
-}
+export interface DbStats
+  extends Ints<
+    | 'phase' | 'profile' | 'durMode' | 'durClass' | 'publishedLsn' | 'durableFrontier'
+    | 'cutLsn' | 'nextLsn' | 'manifestGen' | 'activeLogSeq' | 'liveBytes' | 'dirtySubscriptions'
+  >, Flags<'readOnly' | 'poisoned'> {}
 
-export interface PollResult {
+export interface PollResult extends Flags<'poisoned' | 'readOnly' | 'rebuildFencePending'> {
   dirtyIds: bigint[];
-  poisoned: boolean;
-  readOnly: boolean;
-  rebuildFencePending: boolean;
 }
 
-export interface CheckpointResult {
-  checkpointId: bigint;
-  manifestGen: bigint;
-  manifestGeneration: bigint;
+export interface CheckpointResult
+  extends Ints<'checkpointId' | 'manifestGen' | 'manifestGeneration'> {
   segmentName: string;
   registerSegmentName: string | null;
   obsoleteFiles: string[];
 }
 
-export interface SyncBindResult {
-  groupId: bigint;
-  lsn: bigint;
+export interface SyncBindResult extends Ints<'groupId' | 'lsn'> {
   flushBeforePublish: boolean;
 }
 
-export interface SyncPassResult {
-  kind: bigint;
+export interface SyncPassResult extends Ints<'kind' | 'stageLsn'> {
   wire: Uint8Array | null;
   clockSkew: boolean;
-  stageLsn: bigint;
 }
 
-export interface SyncStepRequest {
+export interface SyncStepRequest
+  extends OptInts<'physicalTimeMs' | 'maxRespRows'>, Opt<'inDirection' | 'outDirection', 1 | 2> {
   role: bigint;
   peerId: string;
   wire: Uint8Array;
-  physicalTimeMs?: bigint;
-  maxRespRows?: bigint;
   sealed?: boolean;
-  inDirection?: 1 | 2;
-  outDirection?: 1 | 2;
 }
 
 export type SyncStepResult =
   | { role: 0n; responseWire: Uint8Array | null; changed: boolean; clockSkew: boolean; stageLsn: bigint }
-  | { role: 1n; kind: bigint; wire: Uint8Array | null; clockSkew: boolean; stageLsn: bigint };
+  | ({ role: 1n } & SyncPassResult);
 
 export interface SyncAbortResult {
   remainingPasses: bigint;
@@ -349,13 +290,7 @@ export interface SyncAbortResult {
 export interface PlatformSupportResult {
   supported: boolean;
   missing: string[];
-  details: {
-    secureContext: boolean;
-    wasmTailCalls: boolean;
-    opfs: boolean;
-    webLocks: boolean;
-    worker: boolean;
-  };
+  details: Flags<'secureContext' | 'wasmTailCalls' | 'opfs' | 'webLocks' | 'worker'>;
 }
 
 export function initWebCodec(wasmSource: WebAssembly.Module | Uint8Array | ArrayBuffer | null): boolean;
@@ -376,11 +311,8 @@ export class AlienDBMobile {
   readonly manifestGeneration: bigint;
   readonly closed: boolean;
 
-  static checkPlatformSupport(
-    env?: Record<string, unknown>,
-    options?: PlatformSupportOptions,
-  ): PlatformSupportResult;
-  static disposeSharedWorker(): void;
+  static checkPlatformSupport: typeof checkPlatformSupport;
+  static disposeSharedWorker: typeof disposeSharedWorker;
   static create(
     options: CreateOptions,
   ): Promise<{ created: true; editionId: string; manifestGeneration: bigint; persisted: boolean }>;
