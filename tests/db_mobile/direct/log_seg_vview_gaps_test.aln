@@ -1,5 +1,5 @@
 ;;; Paired boundary controls for log scans, verified row views and segment envelopes.
-;;; Pure: main returns zero, or the first failing group (1..25).
+;;; Pure: main returns zero, or the first failing group (1..31).
 (import result :as res)
 (import db_mobile.log :as lg)
 (import db_mobile.codec :as cd)
@@ -234,10 +234,68 @@
        (fx= (code (sg/adms-decode (file-probe 67113060))) 2)
        (fx= (code (sg/adms-decode (file-probe 67113061))) 1)))
 
+;; Open an intact v2 row segment lazily in cache vc, or one with payload byte hurt changed when hurt is not negative.
+(def- lazy ((pay str) (key str) (hurt i64) (vc vv/VerifiedCache)) -> (? (pair vv/VerifiedView vv/VerifiedCache))
+  (let* ((raw (bytes (sg/adms-encode-v2 (hdr (len pay)) pay))) (n (len raw)) (i (fx+ 80 hurt))
+         (data (if (fx< hurt 0) raw
+                 (cat (sub raw 0 i) (bytes-byte (fxxor (char-code-at raw i) 1)) (sub raw (fx+ i 1) n)))))
+    (match (vv/vv-open-lazy (ext-bytes-from-str data) key (bytes-u32-at raw (fx- n 4)) vc)
+      ((res/Ok o) (cdr o)) ((res/Err _) nil))))
+
+;; True iff byte 0 of the view reads as want through cache vc.
+(def- byte0= ((v vv/VerifiedView) (vc vv/VerifiedCache) (want i64)) -> bool
+  (equal (vv/vblkresult-val (vv/vv-u8-at v vc 0)) (res/Ok want)))
+
+;; Group 26: a segment opened after a retention sweep gets a new entry instead of taking that of a live segment.
+(def- g-retain-generation () -> bool
+  (let ((a (lazy "ABCD" "a" -1 (vv/vv-cache-new 1))))
+    (and (not (null a))
+         (let ((b (lazy "WXYZ" "b" -1 (vv/vv-cache-retain-ids (cdr a) (put (map) (or (vv/vv-id (car a)) (error "id")) t)))))
+           (and (not (null b)) (byte0= (car b) (cdr b) 87) (byte0= (car a) (cdr b) 65)
+                (fx= (vv/vv-cache-entry-count (cdr b)) 2))))))
+
+;; Group 27: evicting a named segment drops its entry, and evicting no segment drops none.
+(def- g-evict-none () -> bool
+  (let ((a (lazy "ABCD" "a" -1 (vv/vv-cache-new 1))))
+    (and (not (null a))
+         (fx= (vv/vv-cache-entry-count (vv/vv-cache-evict-keys (cdr a) (list "a"))) 0)
+         (byte0= (car a) (vv/vv-cache-evict-keys (cdr a) nil) 65))))
+
+;; Group 28: an eager search that meets a key outside i61 is an error, never a successful index of -2.
+(def- g-search-unreadable () -> bool
+  (let ((a (eager (bytes-u64 7))) (b (eager (bytes-u64 1152921504606846976))))
+    (and (not (null a)) (not (null b)) (search-ok a 0 1 t) (search-ok b 0 1 nil))))
+
+;; Group 29: a fused lookup accepts a PK array that ends with the payload, and refuses a start one byte later.
+;; The PADI filler makes the first CRC trailer byte 7, so the shifted key would still be canonical.
+(def- g-row-pk-end () -> bool
+  (let ((v (eager (cat (bytes-u32 8) (bytes-u32 8) "PADI" (bytes-u64 7))))
+        (vc (vv/vv-cache-new 1)))
+    (and (not (null v))
+         (bind (i a b ok _vc _d _id) (vv/vv-lookup-row-span v vc 12 0 1 8 8 7)
+           (and ok (fx= i 0) (fx= a 8) (fx= b 8)))
+         (bind (i _a _b ok _vc _d _id) (vv/vv-lookup-row-span v vc 13 0 1 8 8 7) (and (not ok) (fx= i -1))))))
+
+;; Group 30: an empty table is a clean miss, while one row in the same four bytes does not fit.
+(def- g-row-empty () -> bool
+  (let ((v (eager "ABCD")) (vc (vv/vv-cache-new 1)))
+    (and (not (null v))
+         (bind (i a b ok _vc dirty id) (vv/vv-lookup-row-span v vc 0 0 0 4 4 7)
+           (and ok (fx= i -1) (fx= a 0) (fx= b 0) (not dirty) (null id)))
+         (bind (_i _a _b ok _vc _d _id) (vv/vv-lookup-row-span v vc 0 0 1 4 4 7) (not ok)))))
+
+;; Group 31: an empty read inside a damaged block touches no byte of it, and a one-byte read there blames the segment.
+(def- g-empty-read () -> bool
+  (let ((a (lazy (file-probe 65544) "a" 65536 (vv/vv-cache-new 1))))
+    (and (not (null a)) (read= (vv/vv-ensure-range (car a) (cdr a) 65540 0) t)
+         (let ((r (vv/vv-ensure-range (car a) (cdr a) 65540 1)))
+           (and (res/err-p (vv/vblkresult-val r)) (equal (vv/vblkresult-corrupt-id r) (vv/vv-id (car a))))))))
+
 ;; Run all boundary groups through the ordinary pure-suite entry point.
 (def main () -> i64
   (groups (list g-log-zero-required g-log-zero-floor g-log-pause g-chunk-zero
                 g-range-ceiling g-range-sign g-u8-end g-pk-order g-pk-array-end g-pk-canonical
                 g-offs-ceiling g-offs-order g-offs-upper g-offs-final g-search-empty g-search-sign
                 g-search-end g-row-offs-end g-row-start g-row-end g-header-size g-version-size
-                g-v2-empty g-v2-kind g-file-ceiling) 1))
+                g-v2-empty g-v2-kind g-file-ceiling g-retain-generation g-evict-none g-search-unreadable
+                g-row-pk-end g-row-empty g-empty-read) 1))

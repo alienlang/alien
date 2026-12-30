@@ -4,11 +4,13 @@
 (import db.types :as dbt)
 (import db_mobile.proto :as pr)
 (import db_mobile.step_codec :as sc)
+(import db_mobile.step_state :as ss)
 (import db_mobile.engine :as en)
 (import db_mobile.codec :as cd)
 (import db_mobile.validate :as val)
 (import db_mobile.segment :as sg)
 (import db_mobile.verified_view :as vv)
+(import db_mobile.row_seg_view :as rsv)
 (import db_mobile.sql_migrate :as sm)
 (import db_mobile.query :as qr)
 (import db_mobile.hybrid_search :as h)
@@ -33,11 +35,14 @@
   (let ((pre (cat (sub raw 0 i) (bytes-byte byte) (sub raw (fx+ i 1) (fx- (len raw) 4)))))
     (cat pre (bytes-u32 (crc32c-str 0 pre 0 (len pre))))))
 
-;; A single insert with two outer fields reaches the checked one-pass decoder.
-(def- write-frame ((vals (vec pr/Mv))) -> str
+;; A single insert with two outer fields, the last being the free bytes, reaches the checked one-pass decoder.
+(def- write-frame-free ((vals (vec pr/Mv)) (free i64)) -> str
   (fx/need-ok (pr/admq-encode (pr/OP-WRITE)
     (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1)
-      (pr/MvList (vec (pr/MvInt 9) (pr/MvList vals))))))) (pr/MvInt 17)))) "encode write"))
+      (pr/MvList (vec (pr/MvInt 9) (pr/MvList vals))))))) (pr/MvInt free)))) "encode write"))
+
+;; Most frames share one valid free-byte count.
+(def- write-frame ((vals (vec pr/Mv))) -> str (write-frame-free vals 17))
 
 ;; Compare the complete fast result, including rows, table IDs, drops and tail fields.
 (def- write-is ((eng en/Engine) (raw str) (budget i64) (vals (vec dbt/DbVal))) -> bool
@@ -281,8 +286,144 @@
          (want "remote-only larger limit has empty overflow" (remote-page remote 4 remote nil))
          (want "empty remote page has empty overflow" (remote-page nil -1 nil nil)))))
 
-;; The directory runner requires exactly zero from a passing pure suite.
+;; Put one zero byte between the last op and the tail, with a matching declared length and CRC.
+(def- gapped-frame ((raw str)) -> str
+  (let* ((n (len raw)) (at (fx- n 13))
+         (pre (cat (sub raw 0 8) (bytes-u32 (fx+ n 1)) (sub raw 12 at) (bytes-byte 0) (sub raw at (fx- n 4)))))
+    (cat pre (bytes-u32 (crc32c-str 0 pre 0 (len pre))))))
+
+;; Status and free bytes that the fast decoder reports for a one-cell write.
+(def- fast-free ((eng en/Engine) (free i64)) -> (pair i64 i64)
+  (bind (_ops _tids _drops got _time status _vr)
+      (sc/fast-decode-write-req-vcache eng (write-frame-free (vec (pr/MvBool t)) free) 800 (vv/vv-cache-new 0))
+    (cons status got)))
+
+;; A new engine with the shared fixture tables and no rows.
+(def- new-engine () -> en/Engine
+  (en/createresult-engine (fx/create (fx/mk-test-tables) 1 2 "SALT0001" "framing create")))
+
+;; Group 2: an integer cell must be a canonical i61: the high byte of 2^60 is refused even with a valid CRC.
+(def- g-integer-cell () -> bool
+  (let ((eng (new-engine)) (five (write-frame (vec (pr/MvInt 5)))))
+    (and (write-is eng five 800 (vec (dbt/DbInt 5))) (write-bad eng (changed-frame five 76 16) 800))))
+
+;; Group 3: the ops must end where the tail begins: one byte between them is refused.
+(def- g-frame-gap () -> bool
+  (let ((eng (new-engine)) (five (write-frame (vec (pr/MvInt 5)))))
+    (and (write-is eng five 800 (vec (dbt/DbInt 5))) (write-bad eng (gapped-frame five) 800))))
+
+;; Group 4: the free-byte count can be zero, but not negative.
+(def- g-free-bytes () -> bool
+  (let ((eng (new-engine)))
+    (and (equal (fast-free eng 0) (cons 0 0)) (equal (fast-free eng -1) (cons -1 0)))))
+
+;; The last eight bytes of a point reply with one real cell are that cell.
+(def- real-cell ((r f64)) -> str
+  (let ((b (sc/encode-get-body (dbt/make-dbrow 9 (vec (dbt/DbReal r))))))
+    (sub b (fx- (len b) 8) (len b))))
+
+;; Wrap p in n NOT nodes, each one level deeper.
+(def- nots ((n i64) (p pr/Mv)) -> pr/Mv
+  (if (fx= n 0) p (nots (fx- n 1) (pr/MvList (vec (pr/MvInt 12) p)))))
+
+;; Comparison k of column 2 with 7.
+(def- compare-2-7 ((k i64)) -> (? qr/QPred)
+  (sc/mv-to-pred (pr/MvList (vec (pr/MvInt k) (pr/MvInt 2) (pr/MvInt 7))) 1))
+
+;; Group 5: a point reply sends negative zero as zero, and keeps the sign of every other real.
+(def- g-real-cell () -> bool
+  (and (equal (real-cell (f64- 0.0 1.5)) (cat (bytes-u32 0) (bytes-u32 3220701184)))
+       (equal (real-cell (f64* 0.0 (f64- 0.0 1.0))) (bytes-u64 0))))
+
+;; Group 6: wire comparison 5 is strictly greater, beside 6 for greater or equal.
+(def- g-comparison () -> bool
+  (and (equal (compare-2-7 6) (qr/QPredGe 2 (dbt/DbInt 7))) (equal (compare-2-7 5) (qr/QPredGt 2 (dbt/DbInt 7)))))
+
+;; Group 7: a predicate may have 8 levels, and not 9.
+(def- g-predicate-depth () -> bool
+  (and (not (null (sc/mv-to-pred (nots 7 (pr/MvNull)) 1))) (null (sc/mv-to-pred (nots 8 (pr/MvNull)) 1))))
+
+;; An engine whose rows are in memory, and one that reopened their v2 checkpoint with a lazy view of the same rows,
+;; whose segment id is bound to owner.
+(def- lazy-fixture ((owner i64)) -> (pair en/Engine en/Engine)
+  (let* ((cr (fx/create (fx/mk-test-tables) 1 2 "SALT0001" "lazy create"))
+         (eng (fx/commit-ops (en/createresult-engine cr)
+                (list (fx/put-row 1 1 (dbt/DbText "us") (dbt/DbText "pro")))))
+         (ck (fx/need-ok (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache eng 1 16777216 2)) "lazy checkpoint"))
+         (raw (en/ckptstartresult-seg-bytes ck))
+         (m (fx/need-ok (sg/admn-decode (en/ckptstartresult-manifest-bytes ck)) "lazy manifest"))
+         (empty (fx/need-ok (en/eng-open-for-recovery-v2 m (en/createresult-genesis-bytes cr) 0 0 1 2 2
+                              (vv/vv-cache-new owner)) "lazy open")))
+    (cons eng (fx/need-ok (en/eng-load-row-segment-ext-v2-pre empty (en/ckptstartresult-seg-name ck)
+                            (ext-bytes-from-str raw) (bytes-u32-at raw (fx- (len raw) 4)) nil 2 nil) "lazy load"))))
+
+;; A READY handle around eng, with integers standing in for the sync state.
+(def- ready-state ((eng en/Engine)) -> (ss/CoreState i64 i64)
+  (let ((st (ss/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES) 0 0)))
+    (ss/core-state-with-ready-step st eng (ss/corestate-live st) 0 0 0 0 (map) 0 nil nil)))
+
+;; Published tables of an engine.
+(def- tables ((eng en/Engine)) -> (map i64 en/TableSnap) (en/dbsnap-tables (en/engine-pub-snap eng)))
+
+;; Id of the segment behind table 1.
+(def- view-id ((eng en/Engine)) -> vv/VerifiedSegId
+  (or (rsv/rowsegview-id (or (en/tablesnap-seg-view (get (tables eng) 1)) (error "no segment view"))) (error "no view id")))
+
+;; Group 8: a table is quarantined for damage in its own segment, and stays readable when another one is damaged.
+(def- g-table-quarantine () -> bool
+  (let* ((lazy (cdr (lazy-fixture 7))) (st (ready-state lazy)) (vc (en/engine-vcache lazy))
+         (own (ss/core-state-commit-vcache st vc nil (view-id lazy)))
+         (other (ss/core-state-commit-vcache st vc nil (view-id (cdr (lazy-fixture 8))))))
+    (and (ss/core-state-table-quarantined-p own 1)
+         (ss/core-state-quarantined-p other) (not (ss/core-state-table-quarantined-p other 1)))))
+
+;; Group 9: quarantine outlives an abandoned checkpoint, which does not put a healthy handle in quarantine.
+(def- g-quarantine-kept () -> bool
+  (let* ((lazy (cdr (lazy-fixture 7))) (st (ready-state lazy))
+         (after (lambda ((s (ss/CoreState i64 i64))) -> bool
+                  (ss/core-state-quarantined-p
+                    (ss/core-state-with-r2 s (ss/r2-clear-ckpt-transient (ss/corestate-r2 s) nil))))))
+    (and (not (after st)) (after (ss/core-state-commit-vcache st (en/engine-vcache lazy) nil (view-id lazy))))))
+
+;; Group 10: the segment of tables cut by a checkpoint is live even when no snapshot of the engine uses it.
+(def- g-cut-tables () -> bool
+  (let* ((fix (lazy-fixture 7)) (eng (car fix)))
+    (and (null (map-keys (ss/core-state-live-seg-ids eng (map))))
+         (equal (ss/core-state-live-seg-ids eng (tables (cdr fix))) (put (map) (view-id (cdr fix)) t)))))
+
+;; Group 11: poisoning releases the mapped segment that the open engine held.
+(def- g-poison-release () -> bool
+  (let* ((lazy (cdr (lazy-fixture 7))) (dead (ss/corestate-eng (ss/core-state-poison (ready-state lazy) lazy))))
+    (and (fx= (vv/vv-cache-entry-count (en/engine-vcache lazy)) 1)
+         (not (null dead)) (fx= (vv/vv-cache-entry-count (en/engine-vcache dead)) 0))))
+
+;; Group 12: in normal mode an append publishes a write before its flush, and only the flush makes the handle quiescent.
+(def- g-quiescence () -> bool
+  (let* ((eng (en/createresult-engine (fx/create (fx/mk-test-tables) 1 (sg/DUR-MODE-NORMAL) "SALT0001" "normal create")))
+         (sr (fx/need-ok (en/eng-stage-write eng (list (fx/put-row 2 1 (dbt/DbInt 1) (dbt/DbInt 2))) 16777216) "stage"))
+         (appended (fx/need-ok (en/eng-on-append-ok (en/stageresult-engine sr) 1) "append"))
+         (flushed (fx/need-ok (en/eng-on-flush-ok appended 1) "flush")))
+    (and (fx= (en/engine-durable-frontier flushed) 1) (ss/core-state-quiescent-p (ready-state flushed))
+         (fx= (en/engine-published-lsn appended) 1) (fx= (en/engine-durable-frontier appended) 0)
+         (not (ss/core-state-quiescent-p (ready-state appended))))))
+
+;; Group 13: the last engine status has the message of its module, beside the first query status.
+(def- g-status-message () -> bool
+  (let* ((st (ss/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES) 0 0))
+         (says (lambda ((code i64) (msg str)) -> bool
+                 (equal (ss/stepout-resp (ss/core-fail-code st code)) (sc/mv-err-resp code msg)))))
+    (and (says 201 "adms: query error") (says 114 "adms: engine error"))))
+
+;; Run the numbered groups in order: 0, or the number of the first that fails.
+(def- groups ((xs (list (fn () bool))) (n i64)) -> i64
+  (cond ((null xs) 0) (((car xs)) (groups (cdr xs) (fx+ n 1))) (t n)))
+
+;; The directory runner requires exactly zero from a passing pure suite. Named rules stop with their name, and the
+;; numbered groups return their number.
 (def main () -> i64
   (let ((snap (en/engine-pub-snap (fx/mk-seeded-engine))))
     (if (and (codec-boundaries) (segment-boundary) (auxiliary-boundaries) (sql-order-and-limits snap) (sql-lexical snap)
-             (migration-boundaries) (aggregate-boundaries snap) (shell-boundary) (hybrid-boundaries)) 0 1)))
+             (migration-boundaries) (aggregate-boundaries snap) (shell-boundary) (hybrid-boundaries))
+      (groups (list g-integer-cell g-frame-gap g-free-bytes g-real-cell g-comparison g-predicate-depth g-table-quarantine
+                    g-quarantine-kept g-cut-tables g-poison-release g-quiescence g-status-message) 2)
+      1)))
