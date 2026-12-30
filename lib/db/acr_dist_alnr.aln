@@ -211,9 +211,10 @@ mk \"$2\" 1")
       t))
 
   ;; Exit status of a handle whose group has been killed. proc-wait alone returns as soon as the wrapper has ended, while the node may
-  ;; still be on its way out, its ports and files open. The node holds the wrapper's stdout until it is through, so that is read to its end first.
+  ;; still be on its way out. The node holds the wrapper's stdout until it exits, so that is read to its end first. The wait comes even
+  ;; when reading raises, as after a line past 16 MiB: without it the wrapper stays a zombie and its handle is never freed.
   (def- wait-killed ((h i64)) -> i64 (!exec !try)
-    (let ((_ (read-to-end h))) (proc-wait h)))
+    (let ((_ (xa-try (lambda () -> bool (read-to-end h))))) (proc-wait h)))
   (def- read-to-end ((h i64)) -> bool !exec (if (null (proc-read-line h)) t (read-to-end h)))
 
   (def- kill-all-handles ((ps (list DanProc))) -> bool (!exec !try)
@@ -243,16 +244,11 @@ mk \"$2\" 1")
           nil))
       nil))
 
-  ;; Whether a child of this process can't be waited for: SIGCHLD ignored, as inherited from a parent. The kernel then reaps a wrapper by
-  ;; itself, and the number of its process group, which dist-alnr-kill9 signals, is free for others.
-  (def- children-reaped-by-kernel () -> bool (!exec !try)
-    (match (res/from-try (xa-try (lambda () -> i64 (proc-wait (proc-spawn (list "true")))))) ((res/Ok _) nil) ((res/Err _) t)))
-
   ;; Spawn one node in its own process group under a hard 900 s kill timeout and parse its "READY <pid> <port>" banner.
   ;; One xa-try guards read-line, line-length cap (256 B), words, parse-ready, and make-danproc, killing and reaping h on
   ;; any failure or exception. proc-read-line has no deadline without adding !actors, so a silent child waits for 900 s.
   (def- spawn-node ((exe str) (gid i64) (rep i64) (args (list str)) (primary bool)) -> (res/Result DanProc str) (!exec !try)
-    (match (if (children-reaped-by-kernel) (res/Err "SIGCHLD is ignored (a child can't be waited for): a node could not be ended safely") (prep-dir (nth 2 args)))
+    (match (prep-dir (nth 2 args))
       ((res/Err e) (res/Err e))
       ((res/Ok _)
        (match (res/from-try (xa-try (lambda () -> i64
@@ -354,6 +350,14 @@ mk \"$2\" 1")
               ((res/Err e) (let ((_ (kill-and-reap-all ps))) (res/Err (cons acc e))))
               ((res/Ok next) (launch-all cl kmax n (fx+ g 1) total next)))))))))
 
+  ;; Ok when a child of this process can be waited for. Not so while SIGCHLD is ignored, as inherited from a parent: the kernel then reaps
+  ;; a wrapper by itself, and the number of its process group, which dist-alnr-kill9 signals, is free for others. A spawn that fails raises.
+  (def- waitable-children () -> (res/Result bool str) (!exec !try)
+    (let ((h (proc-spawn (list "true"))))
+      (match (res/from-try (xa-try (lambda () -> i64 (proc-wait h))))
+        ((res/Ok _) (res/Ok t))
+        ((res/Err _) (res/Err "SIGCHLD is ignored (a child can't be waited for): a node could not be ended safely")))))
+
   ;; Start n active groups plus spare empty groups, each with rf replicas; mode 0 fdatasync, 1 buffered WAL.
   ;; Missing parents, base, and node dirs are created mode 0700. An existing base is never chmodded and is refused
   ;; if root, a symlink, not a directory, foreign-owned, sticky, or group/other-writable. On failure or exception,
@@ -362,7 +366,9 @@ mk \"$2\" 1")
       -> (res/Result DanCluster str) (!exec !try)
     (let ((cl (make-dancluster exe base mode hash rf (fx+ n spares) nil)))
       (match (res/from-try (xa-try (lambda () -> (res/Result (list DanProc) (pair (list DanProc) str))
-                                     (launch-all cl kmax n 0 (fx+ n spares) nil))))
+                                     (match (waitable-children)
+                                       ((res/Err e) (res/Err (cons nil e)))
+                                       ((res/Ok _) (launch-all cl kmax n 0 (fx+ n spares) nil))))))
         ((res/Err e) (res/Err e))
         ((res/Ok lr)
          (match lr
@@ -386,10 +392,12 @@ mk \"$2\" 1")
           (t (drop-proc (cdr ps) gid rep (cons (car ps) acc)))))
 
   ;; SIGKILL one replica process; returns the cluster without it and the exit status (137 expected). The kill goes to the process group of the
-  ;; timeout wrapper, our own child: until the wait here nobody else can get its number, so nobody else can be hit. (No node is started when
-  ;; SIGCHLD is ignored.) On return the node has ended: its ports, locks and files are free. It is not our child: the first process of the
-  ;; system or container, or a subreaper, reaps it, and it shows as a zombie until that has done so. An exe that moves to a process group of
-  ;; its own and keeps stdout makes this wait for it. After the wait the handle is dead: a second call with an old cluster returns -1.
+  ;; timeout wrapper, our own child: until the wait here nobody else can get its number, so nobody else can be hit. (No cluster is
+  ;; launched while SIGCHLD is ignored.) It returns when the node's stdout is closed. A node holds that until it exits, and at the exit the
+  ;; kernel closes its other files in the same step, not necessarily first: a port or lock can stay taken for a moment longer. An exe that
+  ;; closes stdout earlier is not waited for; one that moves to a process group of its own and keeps it is. The node is not our child: the
+  ;; first process of the system or container, or a subreaper, reaps it, and it shows as a zombie until that has done so. After the wait the
+  ;; handle is dead: a second call with an old cluster returns -1.
   ;; The kill is there at once: what a session has sent without waiting for the answer can be lost with the node.
   (def dist-alnr-kill9 ((cl DanCluster) (gid i64) (rep i64)) -> (pair DanCluster i64) (!exec !try)
     (let ((p (dist-alnr-proc cl gid rep)))
@@ -417,8 +425,9 @@ mk \"$2\" 1")
 
   ;; Number of processes with an argument that is the path base or one below it (0 after a clean shutdown: a node has its directory as an
   ;; argument). base is taken literally and an argument only counts from its start: /a/g0r1 is not in /a/g0r10, in --dir=/a/g0r1 or in
-  ;; /b/a/g0r1. A "/" at the end of base doesn't matter. -1 when that isn't known: /proc doesn't show the processes (it can't be listed or
-  ;; doesn't show process 1, as with hidepid), a command line can't be read, or base is empty.
+  ;; /b/a/g0r1. A "/" at the end of base doesn't matter. It counts what /proc shows this user, its own
+  ;; processes among them, also where /proc hides others. -1 when that isn't known: /proc can't be listed or doesn't show process 1 (as with
+  ;; hidepid, unless process 1 is this user's), a command line can't be read, or base is empty.
   (def dist-alnr-lingering ((base str)) -> i64 (!fs-ro !try)
     (let ((x (sys-readdir-result "/proc")))
       (if (or (fixnump x) (not (eq (there "/proc/1") 'yes)) (equal base "")) -1 (count-in x (sub base 0 (path-end base (len base))) 0))))
