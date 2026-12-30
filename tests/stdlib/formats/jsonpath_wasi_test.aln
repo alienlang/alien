@@ -465,6 +465,22 @@
          (selects? (cat "$[?" (rep "(@ && " 20) "count(@['a','b']..[0,1]) == 0" (rep ")" 20) "]") row 1)
          (selects? (cat "$[?" (rep "(@ && " 20) "count(@['a','b']..[0,1]) == 1" (rep ")" 20) "]") row 0))))
 
+;; Unions can pause twice on the trampoline. Pin the order of duplicates, the counts and values carried into the
+;; following selectors and segments, and the depth of the nodes emitted after resuming.
+(def- test-selector-resume () -> str
+  (let* ((s "..['a',0,?@ == 2,1::-1,?@ == 3,'a']")
+         (pre (cat "$[?" (rep "(@ && " 20) "count(@")) (post (cat (rep ")" 20) "]"))
+         (q (cat pre s ") == 12" post))
+         (long "$..['a',0,?@ == 2,1::-1,?@ == 3,'a','z',9,9:10,?1==2,'é',1:0]")
+         (follow (cat pre "..[0,?@ == 3,1:0,?@ == 2,'a'][0]) == 1" post))
+         (deep (cat pre (rep "[0]" 23) "[?@ == 9,99,0][0]) == 1" post)))
+    (cat (profile-json "[[{\"a\":2,\"b\":[1,2,3]},3],0,[3,0]]"
+           (list (cons q "225 12 23 ndddn 127 102 71479206310985")
+                 (cons (cat "$" s) "182 19 4 ndddn 127 127 128123080285286")
+                 (cons long "260 19 4 ndddn 127 127 128123080285286")))
+         (profile-json "[[[2,3],3],[0],0]" (list (cons follow "162 5 23 ndddn 127 58 86488155974481")))
+         (profiles (mk-deep-jarr 26 (jp/JInt 1)) (list (cons deep "80 1 26 ndnnn 79 0 202317142860899"))))))
+
 ;; Name bytes cost one step for every 64: a wildcard over the only member of the only row costs two visits and two nodes, so a name of
 ;; 63 bytes fits 4 steps and one of 64 bytes needs 5.
 (def- test-name-cost () -> bool
@@ -529,4 +545,4 @@
     ((not (test-filtered-descent-depth)) "FAIL: depth of a descent in a nested filter")
     ((not (test-diff-array-tails)) "FAIL: deep diff array tail paths, values or order")
     ((not (test-diff-array-room)) "FAIL: deep diff array tail pointer budget")
-    (t (let ((s (test-profiles))) (if (equal s "") "ALL_TESTS_PASSED" (cat "FAIL: query profile " s))))))
+    (t (let ((s (cat (test-selector-resume) (test-profiles)))) (if (equal s "") "ALL_TESTS_PASSED" (cat "FAIL: query profile " s))))))
