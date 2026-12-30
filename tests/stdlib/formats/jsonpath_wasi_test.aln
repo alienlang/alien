@@ -471,7 +471,7 @@
   (let* ((s "..['a',0,?@ == 2,1::-1,?@ == 3,'a']")
          (pre (cat "$[?" (rep "(@ && " 20) "count(@")) (post (cat (rep ")" 20) "]"))
          (q (cat pre s ") == 12" post))
-         (long "$..['a',0,?@ == 2,1::-1,?@ == 3,'a','z',9,9:10,?1==2,'é',1:0]")
+         (long (cat "$..['a',0,?@ == 2,1::-1,?@ == 3,'a','z',9,9:10,?1==2,'" (cat (bytes-byte 195) (bytes-byte 169)) "',1:0]"))
          (follow (cat pre "..[0,?@ == 3,1:0,?@ == 2,'a'][0]) == 1" post))
          (deep (cat pre (rep "[0]" 23) "[?@ == 9,99,0][0]) == 1" post)))
     (cat (profile-json "[[{\"a\":2,\"b\":[1,2,3]},3],0,[3,0]]"
@@ -490,7 +490,7 @@
 
 ;; Oversized sibling names still contribute their full step cost and normalized paths.
 (def- test-long-sibling-names () -> bool
-  (let* ((k (cat (rep "é" 544) "x"))
+  (let* ((k (cat (rep (cat (bytes-byte 195) (bytes-byte 169)) 544) "x"))
          (d (jp/JArr (vec (jp/JObj (map k (jp/JInt 1))) (jp/JObj (map "b" (jp/JInt 2))) (jp/JObj (map k (jp/JInt 3))))))
          (want (cat "[[1,2,3],[1,2,3]]$[0]['" k "']$[1]['b']$[2]['" k "']")))
     (and (equal (capped "$[*].*" d 44 100 2) want)

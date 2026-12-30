@@ -25,7 +25,7 @@
     "    (jp/JObj (if (fx= m 0) (map a (jp/JInt 1))\n"
     "      (map a (jp/JInt 1) (key m 98 (strbuf-new m)) (jp/JInt 2))))))\n"
     "(def- utf8-key ((n i64) (out !strbuf)) -> str\n"
-    "  (if (fx= n 0) (strbuf-to-str out) (utf8-key (fx- n 1) (strbuf-push-str! out \"é\"))))\n"
+    "  (if (fx= n 0) (strbuf-to-str out) (utf8-key (fx- n 1) (strbuf-push-str! out (cat (bytes-byte 195) (bytes-byte 169))))))\n"
     "(def- named ((k str)) -> jp/JVal (jp/JObj (map k (jp/JInt 1))))\n"
     "(def- check ((label str) (rows (vec jp/JVal)) (expect bool)) -> bool !try\n"
     "  (let ((x (xa-try (lambda () (jp/jpath-query \"$[*].*\" (jp/JArr rows))))))\n"

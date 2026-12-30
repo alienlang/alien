@@ -13,7 +13,7 @@
 ;;; - json-number: accepts "0", "1.5" and "1e2", rejects "01", "1." and "1e".
 ;;; - json-string: accepts "\"abc\"" and "\"a\\n\"", rejects "\"a\\q\"" and "\"abc".
 ;;; - json-keys: rejects duplicate keys in "{\"a\":1,\"a\":2}" and accepts distinct keys in "{\"a\":1,\"b\":2}".
-;;; - json-value: stringify(parse-capped) gives "123", "-42", "0.5", "-1.5", "100.0", "0.015", "\"abc\"", "\"a\\n\"", "\"é\"", "[1,2,3]", "{\"a\":1,\"b\":2}".
+;;; - json-value: stringify(parse-capped) gives "123", "-42", "0.5", "-1.5", "100.0", "0.015", "\"abc\"", "\"a\\n\"", "\"<U+00E9>\"", "[1,2,3]", "{\"a\":1,\"b\":2}".
 ;;;
 ;;; All other rules of these modules are only sampled; a fault in them can pass.
 
