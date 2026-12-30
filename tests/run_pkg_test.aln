@@ -1124,32 +1124,35 @@
     (run-opt-hot-names repo-dir alien label file "x86-64-linux" names)
     (run-opt-hot-names repo-dir alien label file "aarch64-linux" names)))
 
-;; Runs dual-target -O2 --opt-notes --fail-on-opt-fallback checking BOTH module @opt-hot targets (JSON marker) AND pinned --opt-notes-fn targets.
-(def- run-opt-fallback-dual-pinned ((repo-dir str) (alien str) (label str) (file str) (x64-fns str) (a64-fns str)
-                                    (marker str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (->> tally
-    (run-marker-check repo-dir (cat label " x86-64 -O2 --opt-notes --fail-on-opt-fallback")
-      (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
-            "--opt-notes" "--json" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
-      nil marker)
-    (run-marker-check repo-dir (cat label " x86-64 -O2 --opt-notes-fn --fail-on-opt-fallback")
-      (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
-            "--opt-notes" "--opt-notes-fn" x64-fns "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
-      nil nil)
-    (run-marker-check repo-dir (cat label " aarch64 -O2 --opt-notes --fail-on-opt-fallback")
-      (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
-            "--opt-notes" "--json" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
-      nil marker)
-    (run-marker-check repo-dir (cat label " aarch64 -O2 --opt-notes-fn --fail-on-opt-fallback")
-      (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
-            "--opt-notes" "--opt-notes-fn" a64-fns "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file)
-      nil nil)))
+;; Runs one -O2 --fail-on-opt-fallback check for target over the functions that flags select. Each of them must also survive
+;; in the build or be inlined (see checked-opt-build-result).
+(def- run-opt-pinned-target ((repo-dir str) (alien str) (tmp-dir str) (label str) (file str) (target str) (flags (list str)) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((r (exec-build repo-dir nil
+             (append (list alien "-O2" "--target" target "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json" "--fail-on-opt-fallback")
+                     (append flags (list "--lib-dir" "lib" "--file" file))) "")))
+    (check-exec-result (cat label " " (if (equal target "x86-64-linux") "x86-64" "aarch64") " -O2 --opt-notes-fn --fail-on-opt-fallback")
+      (checked-opt-build-result repo-dir alien tmp-dir r (list "--json")) nil nil tally)))
+
+;; Checks on both targets that neither the @opt-hot functions of module file nor the pinned x64-fns or a64-fns fall back.
+;; --opt-notes-fn replaces the @opt-hot list, so one compile per target gets both: an -O1 report lists the @opt-hot
+;; functions, and marker must be in that report, which guards the annotations.
+(def- run-opt-fallback-dual-pinned ((repo-dir str) (alien str) (tmp-dir str) (label str) (file str) (x64-fns str) (a64-fns str)
+                                    (marker str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((r (sh/exec-in-dir repo-dir nil
+              (list alien "-O1" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json" "--lib-dir" "lib" "--file" file) ""))
+         (sel (if (fx= (at r 0) 0) (opt-report-tool repo-dir alien tmp-dir "selectors" (at r 1)) r))
+         (hot (if (fx= (at sel 0) 0) (selector-flags (s/split-str (s/rstrip-nl (at sel 1)) "\n")) nil)))
+    (->> tally
+      (check-exec-result (cat label " @opt-hot list -O1") (if (fx= (at sel 0) 0) r (vec 1 (at r 1) (cat (at r 2) (at sel 2)))) marker nil)
+      (run-opt-pinned-target repo-dir alien tmp-dir label file "x86-64-linux" (append hot (list "--opt-notes-fn" x64-fns)))
+      (run-opt-pinned-target repo-dir alien tmp-dir label file "aarch64-linux" (append hot (list "--opt-notes-fn" a64-fns))))))
 
 ;; Include the fill-i32-loop vectorization outcome in the SA-IS gate, even when a reverted loop retains its hot marker.
-(def- run-sais-opt ((repo str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+(def- run-sais-opt ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((fn-name "text.textidx_sais/fill-i32-loop")
          (fns "text.textidx_sais/build-phi,text.textidx_sais/classify-u8,text.textidx_sais/encode,text.textidx_sais/fill-i32-loop,text.textidx_sais/textidx-sort-positions")
-         (checked (run-opt-fallback-dual-pinned repo alien "text.textidx_sais (25 @opt-hot)" "lib/text/textidx_sais.aln"
+         (checked (run-opt-fallback-dual-pinned repo alien tmp "text.textidx_sais (25 @opt-hot)" "lib/text/textidx_sais.aln"
                     fns fns "\"targets\":[\"text.textidx_sais/build-phi\",\"text.textidx_sais/classify-u8\"" tally))
          (rx (sh/exec-in-dir repo nil
                (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
@@ -10106,12 +10109,12 @@
 ;; guard (10000-line files with 100 edits diffed in under 50 ms, adversarial inputs bounded by the limits), and
 ;; the bounded-memory shapes under tight compact Wasm32 --wasm-max-pages caps.
 (def- sec-diff () (!io !fs !exec !dyn !try)
-  (sec "diff" '((ra run-opt-fallback-dual-pinned "text.diff_myers (19 @opt-hot)" "lib/text/diff_myers.aln"
+  (sec "diff" '((rat run-opt-fallback-dual-pinned "text.diff_myers (19 @opt-hot)" "lib/text/diff_myers.aln"
                   "text.diff_myers/run-mm-box,text.diff_myers/lis-loop"
                   "text.diff_myers/run-mm-box,text.diff_myers/lis-loop"
                   "\"text.diff_myers/pat-uniq-fill\",\"text.diff_myers/run-mm-box\"")
     (rat run-pdf-compiles ("text.diff"))
-    (ra run-opt-fallback-dual-pinned "text.diff_fast (13 @opt-hot)" "lib/text/diff_fast.aln"
+    (rat run-opt-fallback-dual-pinned "text.diff_fast (13 @opt-hot)" "lib/text/diff_fast.aln"
       "text.diff_fast/body-bytes,text.diff_fast/intern-a-fast,text.diff_fast/intern-b-fast,text.diff_fast/match-bytes-u64,text.diff_fast/range-eq-u56"
       "text.diff_fast/body-bytes,text.diff_fast/intern-a-fast,text.diff_fast/intern-b-fast,text.diff_fast/match-bytes-u64,text.diff_fast/range-eq-u56"
       "\"targets\":[\"text.diff_fast/body-bytes\"")
@@ -10599,7 +10602,7 @@
       (ra run-opt-fallback-dual "dw.aql_exec_semi (19 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_semi.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_fast (21 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_fast.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_fused_join (14 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_fused_join.aln")
-      (ra run-opt-fallback-dual-pinned "dw.aql_exec_vec (10 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_vec.aln"
+      (rat run-opt-fallback-dual-pinned "dw.aql_exec_vec (10 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_vec.aln"
         "dw.aql_exec_vec/dir-hits-i64" "dw.aql_exec_vec/dir-hits-i64"
         "\"targets\":[\"dw.aql_exec_vec/dir-build-lp\",\"dw.aql_exec_vec/expand-hits-2k-lp\",\"dw.aql_exec_vec/expand-hits-lp\",\"dw.aql_exec_vec/ht-build-lp\",\"dw.aql_exec_vec/ht-probe-head\",\"dw.aql_exec_vec/key-rows-lp\",\"dw.aql_exec_vec/scan-kcol-minmax\",\"dw.aql_exec_vec/star-str2-chain\",\"dw.aql_exec_vec/star-str2-dir-i64\",\"dw.aql_exec_vec/star-str2-gen-chunk\"]")
       (ra run-opt-fallback-dual "dw.exec_scan (9 @opt-hot)" "lib/dw/exec_scan.aln")
@@ -10925,8 +10928,8 @@
         ("--acr" "--strict-types" "--caps" "none") "T22_LIB_PORTING_OK ALL_TESTS_PASSED" (o2))
       (rat run-stats-oracle)))
     ;; Require strict pure builds, verified cross-target results and bounded edge-corpus memory.
-    (sec "textidx" '((ra run-sais-opt)
-      (ra run-opt-fallback-dual-pinned "text.textidx_fm (15 @opt-hot)" "lib/text/textidx_fm.aln"
+    (sec "textidx" '((rat run-sais-opt)
+      (rat run-opt-fallback-dual-pinned "text.textidx_fm (15 @opt-hot)" "lib/text/textidx_fm.aln"
         "text.textidx_fm/restore-cp"
         "text.textidx_fm/restore-cp" "\"targets\":[\"text.textidx_fm/boundaries\"")
       (rat run-pdf-compiles ("text.textidx_sais" "text.textidx_fm" "text.textidx_myers"))
@@ -11168,7 +11171,7 @@
       (rat search-core-check "text.bm25_build") (rat search-core-check "text.bm25_bmw") (rat search-core-check "text.bm25") (rat search-core-check "ann.hnsw_core")
       (rat search-core-check "ann.hnsw_build") (rat search-core-check "ann.hnsw") (rat search-core-check "text.search") (rat search-core-check "text.posting_set")
       (rat search-core-check "text.posting_query")
-      (ra run-opt-fallback-dual-pinned "text.posting_set (31 @opt-hot)" "lib/text/posting_set.aln"
+      (rat run-opt-fallback-dual-pinned "text.posting_set (31 @opt-hot)" "lib/text/posting_set.aln"
         "text.posting_set/tiny-andnot-tiny!,text.posting_set/wp60-eq-dense-loop,text.posting_set/wp60-eq-skip0"
         "text.posting_set/tiny-andnot-tiny!,text.posting_set/wp60-eq-skip0"
         "\"targets\":[\"text.posting_set/bsearch-i32-ge\",\"text.posting_set/dense-clear-tiny!\"")
