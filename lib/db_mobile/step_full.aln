@@ -63,17 +63,20 @@
     (make-fullstate ss1 (fullstate-vectors st) (fullstate-vec-tids st)
                     (fullstate-inc-seq st) (fullstate-owner-inc-id st)))
 
-  ;; Copy of st with search state ss1, sidecar vs under sid and iseq as the next incarnation.
-  (def- put-sidecar ((st FullState) (ss1 sstep/SearchState) (sid i64) (vs vc/VecSidecar) (iseq i64))
-      -> FullState
-    (make-fullstate ss1 (put (fullstate-vectors st) sid vs) (fullstate-vec-tids st) iseq
+  ;; Copy of st with core state c (st itself when c is the one it holds).
+  (def- with-core ((st FullState) (c core/CoreState)) -> FullState
+    (let ((ss0 (fullstate-search st)))
+      (if (eq c (sstep/searchstate-core ss0)) st
+        (full-state-with-search st (sstep/search-state-with-core ss0 c)))))
+
+  ;; Copy of st with sidecar vs under sid and iseq as the next incarnation.
+  (def- put-sidecar ((st FullState) (sid i64) (vs vc/VecSidecar) (iseq i64)) -> FullState
+    (make-fullstate (fullstate-search st) (put (fullstate-vectors st) sid vs) (fullstate-vec-tids st) iseq
                     (fullstate-owner-inc-id st)))
 
   ;; Copy of st without the metadata of the previous step (st itself when there is none).
   (def- cleared-step ((st FullState)) -> FullState
-    (let* ((ss0 (fullstate-search st)) (c (sstep/searchstate-core ss0))
-           (c1 (core/core-state-clear-step-meta c)))
-      (if (eq c1 c) st (full-state-with-search st (sstep/search-state-with-core ss0 c1)))))
+    (with-core st (core/core-state-clear-step-meta (sstep/searchstate-core (fullstate-search st)))))
 
   ;; Bind the host incarnation tag once on FullState (fails closed if already bound to a different non-zero tag).
   (def full-state-bind-inc ((st FullState) (inc-id i64)) -> (res/Result FullState i64)
@@ -96,7 +99,7 @@
 
   ;; Copy of st with sidecar vs under sid, preserving search state and incarnation sequence.
   (defmacro put-sidecar-same (st sid vs)
-    `(put-sidecar ,st (fullstate-search ,st) ,sid ,vs (fullstate-inc-seq ,st)))
+    `(let ((st# ,st)) (put-sidecar st# ,sid ,vs (fullstate-inc-seq st#))))
 
   ;; True iff dim is within [VEC-MIN-DIM, VEC-MAX-DIM].
   (defmacro dim-valid-p (dim)
@@ -133,19 +136,22 @@
              ((s1 !strbuf) (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-u32! sb 519) 768) (vc/vechit-pk h))))
         (push-vec-hits! (strbuf-push-f64! (strbuf-push-byte! s1 4) (vc/vechit-score h)) (cdr hs)))))
 
-  ;; Drop vectors whose owning row incarnation ended (delete, upsert, sync-merge; not column-only update). For each
-  ;; drop, ks walks sids, the keys of vecs, and the pk leaves every sidecar of its table. Table ids start at 1.
-  (def- sync-dropped-vecs ((ks (list i64)) (drops (list (pair i64 i64))) (sids (list i64)) (vtids (map i64 i64))
+  ;; Delete from vs the pks that drops lists for table tid.
+  (def- drop-table-vecs ((vs vc/VecSidecar) (tid i64) (drops (list (pair i64 i64)))) -> vc/VecSidecar
+    (if (null drops)
+      vs
+      (let ((p (car drops)))
+        (drop-table-vecs (if (fx= (car p) tid) (vc/vec-delete vs (cdr p)) vs) tid (cdr drops)))))
+
+  ;; Drop vectors whose owning row incarnation ended (delete, upsert, sync-merge; not column-only update): each pk leaves
+  ;; every sidecar of its table. Table ids start at 1, so a sidecar with no table keeps all of its vectors.
+  (def- sync-dropped-vecs ((sids (list i64)) (drops (list (pair i64 i64))) (vtids (map i64 i64))
                            (vecs (map i64 vc/VecSidecar))) -> (map i64 vc/VecSidecar)
-    (cond
-      ((null drops) vecs)
-      ((null ks) (sync-dropped-vecs sids (cdr drops) sids vtids vecs))
-      (t
-       (let* ((sid (car ks)) (p (car drops)))
-         (sync-dropped-vecs (cdr ks) drops sids vtids
-                            (if (fx= (get-or vtids sid 0) (car p))
-                              (put vecs sid (vc/vec-delete (get vecs sid) (cdr p)))
-                              vecs))))))
+    (if (null sids)
+      vecs
+      (let ((sid (car sids)))
+        (sync-dropped-vecs (cdr sids) drops vtids
+                           (put vecs sid (drop-table-vecs (get vecs sid) (get-or vtids sid 0) drops))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Vector Maintenance Actions (20..27) & OP-VECTOR-SEARCH
@@ -205,7 +211,7 @@
   (def- reopened-out ((st FullState) (sid i64) (tid i64) (r (res/Result vc/VecSidecar vc/VecErr)) (mb i64)
                       (ro bool) (ret (? str))) -> FullStepOut
     (with-vector vs st r
-      (let* ((old (get-or (fullstate-vectors st) sid nil)) (new-b (vc/vec-sidecar-est-bytes vs))
+      (let* ((old (get (fullstate-vectors st) sid)) (new-b (vc/vec-sidecar-est-bytes vs))
              (old-b (if (null old) 0 (vc/vec-sidecar-est-bytes old)))
              (peak (if (or (fx< new-b 0) (fx< old-b 0)) -1 (cd/add-u60 old-b new-b))))
         (if (or (fx< peak 0) (fx> peak mb))
@@ -216,10 +222,9 @@
   ;; Store the promoted or rebuilt sidecar vs, invalidate live queries on it and reply
   ;; [shards, live], or [shards, live, ret] unless ret is nil.
   (def- resharded-out ((st FullState) (sid i64) (vs vc/VecSidecar) (ret (? str))) -> FullStepOut
-    (let* ((ss0 (fullstate-search st))
-           (c1 (core/core-state-invalidate-struct (sstep/searchstate-core ss0) sid))
-           (st1 (put-sidecar st (sstep/search-state-with-core ss0 c1) sid vs (fullstate-inc-seq st))))
-      (ok-out st1 (count-reply (vc/vec-sidecar-shard-count vs) (vc/vec-sidecar-live-count vs) ret))))
+    (let ((c1 (core/core-state-invalidate-struct (sstep/searchstate-core (fullstate-search st)) sid)))
+      (ok-out (put-sidecar-same (with-core st c1) sid vs)
+              (count-reply (vc/vec-sidecar-shard-count vs) (vc/vec-sidecar-live-count vs) ret))))
 
   ;; Check the mapped import ID of each attached sidecar, stopping at the first match.
   (def- vecs-has-import-id-loop ((ks (list i64)) (vecs (map i64 vc/VecSidecar)) (imp-id str)) -> bool
@@ -308,15 +313,16 @@
 
   ;; Import id of the mapped sidecar under sid that a reopen or drop retires, or "".
   (def- retired-id ((st FullState) (sid i64)) -> str
-    (let ((vs (get-or (fullstate-vectors st) sid nil)))
+    (let ((vs (get (fullstate-vectors st) sid)))
       (if (null vs) "" (or (vc/vec-sidecar-mapped-import-id vs) ""))))
 
   ;; Fail on st because its engine is in the wrong state for the operation msg describes.
-  (defmacro state-fail (st msg) `(fail-out ,st (sc/status-from-eng (en/EngInvalidState)) ,msg))
+  (def- state-fail ((st FullState) (msg str)) -> FullStepOut
+    (fail-out st (sc/status-from-eng (en/EngInvalidState)) msg))
 
   ;; Fail on st because the sidecar it names is not attached.
-  (defmacro no-sidecar (st)
-    `(fail-out ,st (sc/STATUS-INDEX-UNAVAILABLE) "adms: vector sidecar unavailable"))
+  (def- no-sidecar ((st FullState)) -> FullStepOut
+    (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: vector sidecar unavailable"))
 
   ;; Native R1 vector reopen entrypoint (`adm_vec_reopen_ext_r1` / `adm_vec_reopen_heap_r1`):
   ;; supports read-only handles (ephemeral session sidecar skipping `active-structs` mutation), checks peak
@@ -349,7 +355,7 @@
   ;; rebuild, returning `[shard_count, live_count, retired_import_id_or_empty]`.
   (def full-vec-rebuild ((st FullState) (sid i64)) -> FullStepOut
     (let* ((c (sstep/searchstate-core (fullstate-search st))) (eng (ready-eng c))
-           (vs0 (get-or (fullstate-vectors st) sid nil)))
+           (vs0 (get (fullstate-vectors st) sid)))
       (cond
         ((null eng) (not-ready-out st c "adms: vector rebuild requires ready handle"))
         ((en/engine-read-only eng)
@@ -360,13 +366,11 @@
            (resharded-out st sid (car pr) (or (cdr pr) "")))))))
 
   ;; Copy of st without the sidecar under sid. A read-only handle (ro) keeps its structure list unchanged.
-  (defmacro without-sidecar (st sid ro)
-    `(let* ((ss0# (fullstate-search ,st)) (c# (sstep/searchstate-core ss0#)))
-       (make-fullstate (if ,ro ss0#
-                         (sstep/search-state-with-core
-                           ss0# (core/core-state-drop-struct c# (sg/STRUCT-KIND-VECTOR) ,sid)))
-                       (del (fullstate-vectors ,st) ,sid) (del (fullstate-vec-tids ,st) ,sid)
-                       (fullstate-inc-seq ,st) (fullstate-owner-inc-id ,st))))
+  (def- without-sidecar ((st FullState) (sid i64) (ro bool)) -> FullState
+    (let* ((c (sstep/searchstate-core (fullstate-search st)))
+           (st1 (if ro st (with-core st (core/core-state-drop-struct c (sg/STRUCT-KIND-VECTOR) sid)))))
+      (make-fullstate (fullstate-search st1) (del (fullstate-vectors st) sid) (del (fullstate-vec-tids st) sid)
+                      (fullstate-inc-seq st) (fullstate-owner-inc-id st))))
 
   ;; Native R1 vector drop entrypoint (`adm_vec_drop_r1`): drops sidecar (skipping `active-structs` on read-only
   ;; handles) and returns `[t, retired_import_id_or_empty]`.
@@ -386,31 +390,27 @@
   ;; paired with certified `ADMH v1`-only bytes up to 64 MiB or negative ABI error code.
   (def full-vec-export-admh-with-state ((st FullState) (sid i64)) -> (pair (? FullState) (res/Result str i64))
     (let* ((c (sstep/searchstate-core (fullstate-search st)))
-           (ph (core/corestate-phase c))
-           (vecs (fullstate-vectors st))
-           (vtids (fullstate-vec-tids st)))
-      (cond
-        ((fx= ph (core/PHASE-POISONED)) (cons nil (res/Err -7)))
-        ((ss/r2extstate-ckpt-active (core/corestate-r2 c)) (cons nil (res/Err -8)))
-        ((or (not (ss/phase-readable-p ph)) (null (core/corestate-eng c))) (cons nil (res/Err -11)))
-        ((or (fx< sid 1) (fx> sid (ADMH-MAX-U32))) (cons nil (res/Err -1)))
-        ((not (has vecs sid)) (cons nil (res/Err -10)))
-        (t
-         (let ((tid (get-or vtids sid 1)))
-           (if (or (fx< tid 1) (fx> tid (ADMH-MAX-U32)))
-             (cons nil (res/Err -1))
-             (match (export-vec-sidecar (get vecs sid) tid sid (vsv/ADM-ADMH-MAX-FILE-BYTES) nil)
-               ((res/Ok pr)
-                (let* ((upd-vs (car pr))
-                       (raw (cdr pr))
-                       (st1 (if (null upd-vs) nil (put-sidecar-same st sid upd-vs))))
-                  (cons st1 (res/Ok raw))))
-               ((res/Err st-code)
-                (cons nil
-                      (cond
-                        ((fx= st-code (sc/status-from-proto (pr/ProtoTooLarge))) (res/Err -13))
-                        ((fx= st-code (sc/STATUS-BAD-REQUEST)) (res/Err -1))
-                        (t (res/Err -14))))))))))))
+           (ph (core/corestate-phase c)) (vs0 (get (fullstate-vectors st) sid))
+           (tid (get-or (fullstate-vec-tids st) sid 1))
+           (code (cond
+                   ((fx= ph (core/PHASE-POISONED)) -7)
+                   ((ss/r2extstate-ckpt-active (core/corestate-r2 c)) -8)
+                   ((or (not (ss/phase-readable-p ph)) (null (core/corestate-eng c))) -11)
+                   ((or (fx< sid 1) (fx> sid (ADMH-MAX-U32))) -1)
+                   ((null vs0) -10)
+                   ((or (fx< tid 1) (fx> tid (ADMH-MAX-U32))) -1)
+                   (t 0))))
+      (if (or (null vs0) (fx< code 0))
+        (cons nil (res/Err code))
+        (match (export-vec-sidecar vs0 tid sid (vsv/ADM-ADMH-MAX-FILE-BYTES) nil)
+          ((res/Ok pr)
+           (let ((upd (car pr)))
+             (cons (if (null upd) nil (put-sidecar-same st sid upd)) (res/Ok (cdr pr)))))
+          ((res/Err status)
+           (cons nil (res/Err (cond
+                                ((fx= status (sc/status-from-proto (pr/ProtoTooLarge))) -13)
+                                ((fx= status (sc/STATUS-BAD-REQUEST)) -1)
+                                (t -14)))))))))
 
   ;; Native R1 vector file export entrypoint (`adm_vec_export_r1`): emits certified `ADMH v1`-only bytes up to 64 MiB.
   (def full-vec-export-admh ((st FullState) (sid i64)) -> (res/Result str i64)
@@ -424,7 +424,7 @@
     (let* ((c (sstep/searchstate-core (fullstate-search st))) (eng (core/corestate-eng c)) (n (vec-len xs))
            (ph (core/corestate-phase c))
            (sid0 (if (fx>= n 2) (sc/mv-int-at xs 1) nil)) (sid (if (null sid0) 0 sid0))
-           (vs0 (get-or (fullstate-vectors st) sid nil)))
+           (vs0 (get (fullstate-vectors st) sid)))
       (cond
         ;; Encoding a snapshot (action 25) needs only a readable handle.
         ((or (not (if (fx= act 25) (ss/phase-readable-p ph) (fx= ph (core/PHASE-READY)))) (null eng))
@@ -436,18 +436,14 @@
         ;; Store the vector of an existing row.
         ((and (fx= act 21) (fx= n 6))
          (let ((pk (sc/mv-int-at xs 2)) (fv (sc/mv-as-list (vec-ref xs 3)))
-               (tid (get-or (fullstate-vec-tids st) sid nil)))
+               (tid (get (fullstate-vec-tids st) sid)))
            (if (or (null vs0) (null tid) (null pk) (null fv) (null (sc/mv-int-at xs 4))
                    (null (sc/mv-int-at xs 5)))
              (bad-req st "adms: invalid vec-put args")
-             (let* ((ss0 (fullstate-search st))
-                    ;; Verify owning row exists in tid threading VerifiedCache & latching quarantine!
+             (let* (;; Verify owning row exists in tid threading VerifiedCache & latching quarantine!
                     (vr (en/eng-get-row-vcache eng tid pk
                                                (ss/r2extstate-verified-blocks (core/corestate-r2 c))))
-                    (c1 (core/core-state-commit-vcache c (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr)
-                                                      (vv/vblkresult-corrupt-id vr)))
-                    (ss1 (if (eq c1 c) ss0 (sstep/search-state-with-core ss0 c1)))
-                    (st1 (if (eq ss1 ss0) st (full-state-with-search st ss1))) (dim (vec-len fv)))
+                    (st1 (with-core st (ss/core-commit-vr c vr))) (dim (vec-len fv)))
                (match (vv/vblkresult-val vr)
                  ((res/Err ee) (fail-out st1 (sc/status-from-eng ee) (en/eng-err-msg ee)))
                  ((res/Ok row)
@@ -459,7 +455,7 @@
                        (if (null lanes)
                          (bad-req st1 "adms: invalid vector lane")
                          (with-vector vs1 st1 (vc/vec-put vs0 pk lanes (vc/make-vectoken iseq 0))
-                           (ok-out (put-sidecar st1 ss1 sid vs1 (fx+ iseq 1))
+                           (ok-out (put-sidecar st1 sid vs1 (fx+ iseq 1))
                                    (pr/MvList (vec (pr/MvInt (vc/vec-sidecar-live-count vs1))
                                                    (pr/MvBool (vc/vec-sidecar-needs-promote-p vs1))))))))))))))))
         ((and (fx>= act 22) (fx<= act 25) (fx= n (if (fx= act 22) 3 2)))
@@ -545,7 +541,7 @@
          (let* ((sid (sc/mv-int-at xs 0)) (qv (sc/mv-as-list (vec-ref xs 1))) (k (sc/mv-int-at xs 2))
                 (ef (sc/mv-int-at xs 3)) (ex (sc/mv-as-bool-tag (vec-ref xs 4)))
                 (rrfk (sc/mv-as-real (vec-ref xs 7))) (n (if (null qv) 0 (vec-len qv)))
-                (vs (if (null sid) nil (get-or (fullstate-vectors st) sid nil))))
+                (vs (if (null sid) nil (get (fullstate-vectors st) sid))))
            (cond
              ((or (null vs) (null qv) (null k) (null ef) (fx< ex 0) (null rrfk)) (no-sidecar st))
              ((not (dim-valid-p n)) (bad-req st "adms: query vector dimension invalid"))
@@ -581,8 +577,8 @@
                   (let ((drops (core/corestate-last-dropped-pks (sstep/searchstate-core ss1))))
                     (if (null drops)
                       (full-state-with-search st ss1)
-                      (let* ((vecs (fullstate-vectors st)) (sids (map-keys vecs)))
-                        (make-fullstate ss1 (sync-dropped-vecs sids drops sids (fullstate-vec-tids st) vecs)
+                      (let ((vecs (fullstate-vectors st)))
+                        (make-fullstate ss1 (sync-dropped-vecs (map-keys vecs) drops (fullstate-vec-tids st) vecs)
                                         (fullstate-vec-tids st) (fullstate-inc-seq st)
                                         (fullstate-owner-inc-id st))))))))
       (make-fullstepout st1 (sstep/searchstepout-resp so) (sstep/searchstepout-poisoned so))))
@@ -620,9 +616,8 @@
               (or (not (ss/phase-readable-p (core/corestate-phase c0)))
                   (null (core/corestate-eng c0))
                   (ss/r2extstate-ckpt-active (core/corestate-r2 c0))))
-            ;; "ADMQ" in little-endian byte order.
-            (not (fx= (bytes-u32-at raw 0) 1364018241))
-            (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
+            ;; "ADMQ" in little-endian byte order, then the version.
+            (not (u64= (bytes-u64-at raw 0) (fxor 1364018241 (fxshl (pr/ADMP-VERSION) 32))))
             (not (fx= (bytes-u32-at raw 8) n))
             ;; List tag 7, LE count 8 and integer tag 3 at bytes 16 to 21, after the opcode's zero top byte.
             (not (fx= (bytes-u56-at raw 15) 844424930658048))
@@ -656,11 +651,8 @@
 
   ;; Adopt a changed core state only when its encoded response was accepted.
   (def- core-out ((st FullState) (out core/StepOut)) -> FullStepOut
-    (let* ((ss0 (fullstate-search st)) (c (core/stepout-state out))
-           (resp (core/stepout-resp out)) (poisoned (core/stepout-poisoned out)))
-      (make-fullstepout (if (or (eq c (sstep/searchstate-core ss0)) (ss/step-undone-p resp poisoned))
-                          st
-                          (full-state-with-search st (sstep/search-state-with-core ss0 c)))
+    (let ((resp (core/stepout-resp out)) (poisoned (core/stepout-poisoned out)))
+      (make-fullstepout (if (ss/step-undone-p resp poisoned) st (with-core st (core/stepout-state out)))
                         resp poisoned)))
 
   ;; Serve canonical point gets first. Other frames only try a parser for their opcode.

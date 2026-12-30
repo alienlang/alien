@@ -171,12 +171,24 @@
       (_ nil))))
 
 ;; Group 5: a monotonic offsets scan accepts only an exact final equality. One above, one below,
-;; and an intermediate overshoot that comes back are all refused.
+;; and an intermediate overshoot that comes back are all refused. Offsets are read in pairs, so odd and even
+;; counts each refuse a drop inside a pair and between two pairs.
 (def- g-scan-offs () -> bool
   (and (offs-scan-ok 0 10 20 30 3 0 30)
        (not (offs-scan-ok 0 10 20 31 3 0 30))
        (not (offs-scan-ok 0 10 20 29 3 0 30))
-       (not (offs-scan-ok 0 35 40 30 3 0 30))))
+       (not (offs-scan-ok 0 35 40 30 3 0 30))
+       (offs-scan-ok 0 10 20 99 2 0 20) (offs-scan-ok 0 0 0 0 3 0 0) (offs-scan-ok 7 9 9 9 0 5 5)
+       (not (offs-scan-ok 0 20 10 99 2 0 10)) (not (offs-scan-ok 0 10 20 99 2 11 20))
+       (not (offs-scan-ok 0 20 10 30 3 0 30)) (not (offs-scan-ok 0 10 30 20 3 0 20))
+       (not (offs-scan-ok 0 10 20 -1 3 0 30))
+       ;; The word after the last offset is not an offset.
+       (not (offs-scan-ok 0 10 20 0 1 0 20)) (not (offs-scan-ok 0 10 10 20 2 0 20))
+       ;; Offset 0 belongs to the caller. High bits in either half of a pair change no verdict.
+       (offs-scan-ok 99 10 20 30 3 0 30) (offs-scan-ok 99 10 20 0 2 0 20)
+       (offs-scan-ok 0 268435455 268435456 -1 3 0 4294967295) (offs-scan-ok 0 5 268435456 0 2 0 268435456)
+       (offs-scan-ok 0 5 -1 0 2 0 4294967295) (not (offs-scan-ok 0 -1 5 0 2 0 5))
+       (not (offs-scan-ok 0 -1 -2 0 2 0 4294967294)) (not (offs-scan-ok 0 268435456 5 0 2 0 5))))
 
 ;; Push keys 1..n (1-based) into sb.
 (def- push-keys! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
@@ -232,7 +244,148 @@
                     (_ nil))))))
     (and (pair 8194 65545 1 8192 8191) (pair 16385 65529 32 8193 8192))))
 
+
+;; Look up target in a table of keys 1, 3, 5 whose offsets are o0 to o3 and whose 16 data bytes start at 40.
+;; Eager and lazy views, cold and warm, must agree. Returns idx, o0 and o1, or the idx -2 of a refused table.
+(def- span-of ((offs str) (target i64) (dstart i64) (dend i64)) -> (vec i64)
+  (let* ((pay (cat (bytes-u64 1) (bytes-u64 3) (bytes-u64 5) offs (payload 16)))
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) "0123456789abcdef0123456789abcdef" 1 0 0 1 (len pay) 1))
+         (look (lambda ((v vv/VerifiedView) (vc vv/VerifiedCache)) -> (pair (vec i64) vv/VerifiedCache)
+                 (bind (idx a b ok vc1 _d _c) (vv/vv-lookup-row-span v vc 0 24 3 dstart dend target)
+                   (cons (vec (if ok idx -2) a b) vc1)))))
+    (match (sg/adms-encode-v2 hdr pay)
+      ((res/Ok raw)
+       (let ((b (ext-bytes-from-str raw)))
+         (match (vv/vv-open-eager-any b (sg/SEG-KIND-ROWS))
+           ((res/Ok eager)
+            (match (vv/vv-open-lazy b "span" (seg-crc raw) (vv/vv-cache-new 1))
+              ((res/Ok lazy)
+               (let* ((want (car (look (cdr eager) (vv/vv-cache-new 1))))
+                      (cold (look (car (cdr lazy)) (cdr (cdr lazy)))) (warm (look (car (cdr lazy)) (cdr cold))))
+                 (if (and (equal (car cold) want) (equal (car warm) want)) want (vec -9 0 0))))
+              (_ (vec -8 0 0))))
+           (_ (vec -7 0 0)))))
+      (_ (vec -6 0 0)))))
+
+;; Group 7: a row lookup returns the exact span, including an empty one, and refuses a span outside
+;; [dstart, dend], a reversed one, and offsets with high bits set.
+(def- g-row-span () -> bool
+  (let ((good (offs4 40 45 45 56)) (bad (vec -2 0 0)))
+    (and (equal (span-of good 1 40 56) (vec 0 40 45)) (equal (span-of good 3 40 56) (vec 1 45 45))
+         (equal (span-of good 5 40 56) (vec 2 45 56)) (equal (span-of good 4 40 56) (vec -1 0 0))
+         (equal (span-of good 1 41 56) bad) (equal (span-of good 5 40 55) bad)
+         (equal (span-of good 1 39 56) bad) (equal (span-of good 1 40 57) bad)
+         (equal (span-of (offs4 40 39 45 56) 1 40 56) bad)
+         (equal (span-of (offs4 40 268435456 45 56) 1 40 56) bad)
+         (equal (span-of (offs4 40 4294967295 45 56) 1 40 56) bad)
+         (equal (span-of (offs4 40 -1 45 56) 3 40 56) bad))))
+
+;; The lower bound of target in keys 1..n of v, or -9 when it or the exact search is wrong. Both start from vc.
+(def- both-find-p ((v vv/VerifiedView) (vc vv/VerifiedCache) (n i64) (target i64)) -> bool
+  (bind (lo ok1 _v1 _d1 _c1) (vv/vv-bsearch-lower-i61 v vc 0 n target)
+    (bind (at ok2 _v2 _d2 _c2) (vv/vv-bsearch-exact-i61 v vc 0 n target)
+      (let ((want (cond ((fx< target 1) 0) ((fx> target n) n) (t (fx- target 1)))))
+        (and ok1 ok2 (fx= lo want) (fx= at (if (and (fx>= target 1) (fx<= target n)) want -1)))))))
+
+;; True iff both searches find every target from i to hi.
+(def- all-found-p ((v vv/VerifiedView) (vc vv/VerifiedCache) (n i64) (i i64) (hi i64)) -> bool
+  (or (fx> i hi) (and (both-find-p v vc n i) (all-found-p v vc n (fx+ i 1) hi))))
+
+;; Group 8: over three blocks, cold searches find every key around the block edges and warm ones every key.
+(def- g-three-blocks () -> bool
+  (let* ((n 16400) (keys (range-keys n))
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) "0123456789abcdef0123456789abcdef" 1 0 0 1 (len keys) 1)))
+    (match (sg/adms-encode-v2 hdr keys)
+      ((res/Ok raw)
+       (match (vv/vv-open-lazy (ext-bytes-from-str raw) "three" (seg-crc raw) (vv/vv-cache-new 1))
+         ((res/Ok o)
+          (let* ((v (car (cdr o))) (cold (cdr (cdr o)))
+                 (warm (vv/vblkresult-vcache (vv/vv-verify-all-blocks v cold))))
+            (and (all-found-p v cold n 0 2) (all-found-p v cold n 8190 8195) (all-found-p v cold n 16382 16402)
+                 (all-found-p v warm n 0 (fx+ n 1)))))
+         (_ nil)))
+      (_ nil))))
+
+;; Payload pay as a lazy view whose byte at `at` is damaged (none below 0), with its new cache.
+(def- hurt-view ((pay str) (at i64)) -> (pair vv/VerifiedView vv/VerifiedCache)
+  (let ((hdr (sg/make-segheader (sg/SEG-KIND-ROWS) "0123456789abcdef0123456789abcdef" 1 0 0 1 (len pay) 1)))
+    (match (sg/adms-encode-v2 hdr pay)
+      ((res/Ok raw)
+       (let ((bad (if (fx< at 0) raw
+                    (cat (sub raw 0 (fx+ 80 at)) (bytes-byte (fxxor 255 (char-code-at raw (fx+ 80 at))))
+                         (sub raw (fx+ 81 at) (len raw))))))
+         (match (vv/vv-open-lazy (ext-bytes-from-str bad) "hurt" (seg-crc raw) (vv/vv-cache-new 1))
+           ((res/Ok o) (cdr o))
+           (_ (error "hurt-view open")))))
+      (_ (error "hurt-view encode")))))
+
+;; n zero bytes, n >= 1.
+(def- zeros ((n i64)) -> str
+  (strbuf-to-str (strbuf-push-backref! (strbuf-push-str! (strbuf-new n) (bytes-byte 0)) 1 (fx- n 1))))
+
+;; Group 9: a lookup refuses damage in every block that it reads, whether the search moves to an earlier
+;; block, a key straddles two blocks, or the offsets or the row lie in blocks of their own. It does not read
+;; the block of an empty row.
+(def- g-damaged-blocks () -> bool
+  (let* ((keys (range-keys 16400)) (odd (cat (bytes-byte 0) (range-keys 8192) (payload 8)))
+         (table (cat (bytes-u64 1) (bytes-u64 3) (bytes-u64 5) (zeros 65512) (offs4 131072 131073 131073 131080)
+                     (zeros 65520) (payload 8)))
+         (lower (lambda ((pay str) (at i64) (off i64) (n i64) (target i64)) -> i64
+                  (let ((o (hurt-view pay at)))
+                    (bind (idx ok _v _d cid) (vv/vv-bsearch-lower-i61 (car o) (cdr o) off n target)
+                      (cond (ok idx) ((equal cid (vv/vv-id (car o))) -2) (t -3))))))
+         (span (lambda ((at i64) (target i64)) -> i64
+                 (let ((o (hurt-view table at)))
+                   (bind (idx _a _b ok _v _d cid)
+                         (vv/vv-lookup-row-span (car o) (cdr o) 0 65536 3 131072 131080 target)
+                     (cond (ok idx) ((equal cid (vv/vv-id (car o))) -2) (t -3)))))))
+    (and (fx= (lower keys -1 0 16400 5) 4) (fx= (lower keys 65000 0 16400 5) -2)
+         (fx= (lower keys 131072 0 16400 5) 4)
+         (fx= (lower odd -1 1 8192 8192) 8191) (fx= (lower odd 65540 1 8192 8192) -2)
+         (fx= (span -1 1) 0) (fx= (span 100 1) -2) (fx= (span 65600 1) -2) (fx= (span 131079 1) -2)
+         (fx= (span 131079 3) 1) (fx= (span 65600 2) -1))))
+
+;; Group 10: searches refuse a key count or offset that does not fit in the payload, and an eager search
+;; refuses a word that is not a key.
+(def- g-search-bounds () -> bool
+  (let* ((o (hurt-view (range-keys 8) -1)) (v (car o)) (vc (cdr o))
+         (ok (lambda ((off i64) (n i64)) -> bool
+               (bind (_i ok _v _d _c) (vv/vv-bsearch-exact-i61 v vc off n 3) ok)))
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) "0123456789abcdef0123456789abcdef" 1 0 0 1 24 1)))
+    (and (ok 0 8) (ok 8 7) (ok 64 0) (not (ok 0 9)) (not (ok 8 8)) (not (ok 72 0)) (not (ok -8 1))
+         (not (ok 0 -1)) (not (ok 0 576460752303423488))
+         (match (sg/adms-encode hdr (cat (bytes-u64 1) (non-i61-word) (bytes-u64 8)))
+           ((res/Ok raw)
+            (match (vv/vv-open-eager-any (ext-bytes-from-str raw) (sg/SEG-KIND-ROWS))
+              ((res/Ok pr)
+               (bind (idx good _v _d _c) (vv/vv-bsearch-exact-i61 (cdr pr) vc 0 3 8) (and (not good) (fx= idx -1))))
+              (_ nil)))
+           (_ nil)))))
+
+;; Group 11: evicting keys, retaining ids and clearing drop exactly the named, the unnamed and all entries.
+(def- g-cache-sweeps () -> bool
+  (let* ((raw (rows-seg 2 9)) (b (ext-bytes-from-str raw))
+         (open (lambda ((key str) (vc vv/VerifiedCache)) -> (pair vv/VerifiedView vv/VerifiedCache)
+                 (match (vv/vv-open-lazy b key (seg-crc raw) vc) ((res/Ok o) (cdr o)) (_ (error "sweep open")))))
+         (o1 (open "a" (vv/vv-cache-new 1))) (o2 (open "b" (cdr o1))) (o3 (open "c" (cdr o2))) (all (cdr o3))
+         (has-keys (lambda ((vc vv/VerifiedCache) (a bool) (b bool) (c bool)) -> bool
+                     (and (equal (vv/vv-cache-has-seg-key-p vc "a") a) (equal (vv/vv-cache-has-seg-key-p vc "b") b)
+                          (equal (vv/vv-cache-has-seg-key-p vc "c") c)))))
+    (and (has-keys (vv/vv-cache-evict-keys all (list "a" "c")) nil t nil)
+         (has-keys (vv/vv-cache-evict-keys all nil) t t t) (has-keys (vv/vv-evict-seg-key all "b") t nil t)
+         (match (vv/vv-id (car o2))
+           (nil nil)
+           (id (has-keys (vv/vv-cache-retain-ids all (put (map) id t)) nil t nil)))
+         (has-keys (vv/vv-cache-retain-ids all (map)) nil nil nil) (has-keys (vv/vv-clear-cache all) nil nil nil)
+         ;; A cleared cache goes on minting new tags for its owner.
+         (let ((o4 (open "a" (vv/vv-clear-cache all))))
+           (and (not (equal (vv/vv-id (car o4)) (vv/vv-id (car o1))))
+                (null (vv/vblkresult-corrupt-id (vv/vv-ensure-range (car o4) (cdr o4) 0 9)))
+                (vv/vv-cache-block-verified-p
+                  (car o4) (vv/vblkresult-vcache (vv/vv-ensure-range (car o4) (cdr o4) 0 9)) 0))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-lazy-crc g-eager-kind g-block-edge g-search-pivots g-scan-offs g-cross-block
-                    g-neighbor-checksum) 1))
+                    g-neighbor-checksum g-row-span g-three-blocks g-damaged-blocks g-search-bounds
+                    g-cache-sweeps) 1))
