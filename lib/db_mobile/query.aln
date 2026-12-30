@@ -645,36 +645,36 @@
     (or (null (cdr rs))
         (and (fx= (cmp-ranked (car rs) (car (cdr rs)) sks) c) (run-p (cdr rs) sks c))))
 
-  ;; Sort rows by the nonempty sks and PK, ascending for dir 1 and descending for dir -1, in O(n log
+  ;; Sort rows by the nonempty sks and PK, ascending for dir >= 0 and descending for dir < 0, in O(n log
   ;; n) time. Eight or more rows that already arrive in either order need no merge. With k > 0 the
   ;; first k rows and at most as many others are returned.
   (def qry-sort-rows ((rs (list dbt/DbRow)) (sks (list SortKey)) (dir i64) (k i64)) -> (list dbt/DbRow)
-    (let ((n (len rs)))
+    (let ((n (len rs)) (d (if (fx< dir 0) -1 1)))
       (if (fx< n 2) rs
         (let* ((ranked (rank-rows rs (car sks) nil))
                (c (cmp-ranked (car ranked) (car (cdr ranked)) sks)))
           (cond
             ((not (run-p (cdr ranked) sks c))
-             (bind (out _) (if (fx> k 0) (top-rows ranked k sks nil 0 (fx* k 2) nil) (sort-n ranked n sks (fx- 0 dir)))
+             (bind (out _) (if (fx> k 0) (top-rows ranked k sks d nil 0 (fx* k 2) nil) (sort-n ranked n sks (fx- 0 d)))
                (unrank-rows out nil)))
-            ((fx= c dir) rs)
+            ((fx= c d) rs)
             (t (reverse rs)))))))
 
-  ;; Last rows of rs in descending order, at least the k lowest. best holds n candidates and room is
-  ;; how many more it takes before it is sorted and cut to the k lowest. From then on a row has to
-  ;; sort before the last of them, cut. In random order few rows do. The worst case is O(n log k).
-  (def- top-rows ((rs (list (pair i64 dbt/DbRow))) (k i64) (sks (list SortKey)) (best (list (pair i64 dbt/DbRow)))
-                  (n i64) (room i64) (cut (? (pair i64 dbt/DbRow))))
+  ;; First rows of rs in direction -d, at least the k best in direction d. best holds n candidates
+  ;; and room is how many more it takes before it is sorted and cut to the k best. From then on a row
+  ;; has to sort before the last of them, cut. In random order few rows do. The worst case is O(n log k).
+  (def- top-rows ((rs (list (pair i64 dbt/DbRow))) (k i64) (sks (list SortKey)) (d i64)
+                  (best (list (pair i64 dbt/DbRow))) (n i64) (room i64) (cut (? (pair i64 dbt/DbRow))))
       -> (values (list (pair i64 dbt/DbRow)) (list (pair i64 dbt/DbRow)))
     (cond
-      ((null rs) (sort-n best n sks -1))
+      ((null rs) (sort-n best n sks (fx- 0 d)))
       ((fx= room 0)
-       (bind (all _) (sort-n best n sks -1)
+       (bind (all _) (sort-n best n sks (fx- 0 d))
          (let ((kept (drop-n all (fx- n k))))
-           (top-rows rs k sks kept k k (car kept)))))
-      ((and (not (null cut)) (fx> (cmp-ranked (car rs) cut sks) 0))
-       (top-rows (cdr rs) k sks best n room cut))
-      (t (top-rows (cdr rs) k sks (cons (car rs) best) (fx+ n 1) (fx- room 1) cut))))
+           (top-rows rs k sks d kept k k (car kept)))))
+      ((and (not (null cut)) (fx> (fx* d (cmp-ranked (car rs) cut sks)) 0))
+       (top-rows (cdr rs) k sks d best n room cut))
+      (t (top-rows (cdr rs) k sks d (cons (car rs) best) (fx+ n 1) (fx- room 1) cut))))
 
   ;; Project one row's values vector according to column index list cs (100% tail-recursive).
   (def- proj-vals-loop ((src (vec dbt/DbVal)) (cs (list i64)) (i i64) (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
@@ -882,11 +882,11 @@
                   (qok raf (make-groupresult grps (car (cdr af)) (cdr (cdr af))))))))))))
 
   ;; Ungrouped and single-column GROUP BY aggregates that thread the VerifiedCache. As macros they add
-  ;; no second set of argument checks.
+  ;; no second set of argument checks while evaluating snap then sid once in call order.
   (defmacro qry-exec-agg-vcache (snap sid tid acc pred ops budget vc)
-    `(qry-exec-aggs ,snap ,tid ,acc ,pred nil ,ops ,budget ,vc))
+    `(let* ((s# ,snap) (id# ,sid)) (qry-exec-aggs s# ,tid ,acc ,pred nil ,ops ,budget ,vc)))
   (defmacro qry-exec-group-vcache (snap sid tid acc pred gcol ops budget vc)
-    `(qry-exec-aggs ,snap ,tid ,acc ,pred ,gcol ,ops ,budget ,vc))
+    `(let* ((s# ,snap) (id# ,sid)) (qry-exec-aggs s# ,tid ,acc ,pred ,gcol ,ops ,budget ,vc)))
 
   ;; Execute ungrouped aggregates on snapshot snap (eager compatibility wrapper).
   (def qry-exec-agg ((snap en/DbSnap) (_sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (ops (list AggOp))
