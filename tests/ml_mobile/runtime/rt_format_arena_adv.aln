@@ -1,0 +1,349 @@
+;;; Compiled format and arena leaves at boundaries their package-level suites cannot reach.
+;;; Inputs and outputs sit against leading or trailing guard pages, with nonzero sentinels
+;;; in every word a refusal must leave alone. No source-text checks and no reimplementation.
+
+(import rt_io :only (x-guarded x-guarded-lead x-guarded-free))
+
+(extern-c xxh-init "ampk_xxh64_e11_init" ((s c-ptr) (n i64)) -> i64)
+(extern-c xxh-update "ampk_xxh64_e11_update"
+  ((lanes c-ptr) (ln i64) (body c-ptr) (bn i64) (data c-ptr) (dn i64)) -> i64)
+(extern-c xxh-final "ampk_xxh64_e11_final" ((s c-ptr) (n i64)) -> i64)
+(extern-c run-sizes "ampk_run_sizes"
+  ((pi c-ptr) (pn i64) (out c-ptr) (on i64) (region0 i64) (stack i64)) -> i64)
+(extern-c layout "ampk_open_layout"
+  ((l c-ptr) (ln i64) (s c-ptr) (sn i64) (m c-ptr) (mn i64) (o c-ptr) (on i64)
+   (b c-ptr) (bn i64)) -> i64)
+(extern-c programs "ampk_open_programs" ((p c-ptr) (pn i64) (idx c-ptr) (n i64) (kind i64)) -> i64)
+(extern-c reads "ampk_open_reads"
+  ((sec c-ptr) (sn i64) (lay c-ptr) (ln i64) (out c-ptr) (on i64) (dst c-ptr) (dn i64)) -> i64)
+(extern-c admit "ampk_open_admit"
+  ((tab c-ptr) (tn i64) (bi c-ptr) (bn i64) (opts c-ptr) (on i64) (avail i64) (cgh i64)
+   (flags i64)) -> i64)
+(extern-c validate-opts "ampk_open_e4_validate_opts" ((o c-ptr) (n i64) (flags i64) (ios i64)) -> i64)
+(extern-c slab-align "ampk_open_e4_slab_align" ((raw i64) (sz i64) (out c-ptr) (n i64)) -> i64)
+(extern-c validate-tensors "ampk_validate_tensors" ((ts c-ptr) (n i64) (pi c-ptr) (d c-ptr)) -> i64)
+
+;; Name each failed boundary and keep going, so one regression cannot hide the rest.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] format arena adversarial: " name)) 1)))
+
+;; An exact expectation, with both values in the report.
+(def- expect ((name str) (got int) (want int)) -> i64 !io
+  (if (= got want) 0
+    (progn (print-err (cat "[FAIL] format arena adversarial: "
+                       (cat name (cat " got=" (cat (str got) (cat " want=" (str want))))))) 1)))
+
+;; Every byte of a span holds the sentinel an untouched output started with.
+(def- sentinel-p ((p int) (n i64) (i i64)) -> bool !ffi
+  (or (fx= i n) (and (fx= (ffi-read-u8 p i) 165) (sentinel-p p n (fx+ i 1)))))
+
+;; Check a whole untouched span under one name.
+(def- untouched ((name str) (p int) (n i64)) -> i64 (!io !ffi)
+  (check name (sentinel-p p n 0)))
+
+;; Sum the failure counts of independent cases.
+(def- total ((xs (list i64))) -> i64
+  (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; A hash state whose total and pending count say seven bytes arrived in one stripe.
+(def- xxh-state ((st int) (pending i64)) -> i64 !ffi
+  (ffi-memset st 165 96)
+  (ffi-write-u64 st 32 7)
+  (ffi-write-i32 st 40 pending)
+  0)
+
+;; One refused update must keep the total, the pending count and the pending bytes.
+(def- xxh-refused ((name str) (st int) (pending i64)) -> i64 (!io !ffi)
+  (total (list (expect (cat name " total") (ffi-read-u64 st 32) 7)
+               (expect (cat name " pending") (ffi-read-u32 st 40) pending)
+               (untouched (cat name " bytes") (+ st 44) 36))))
+
+;; The checksum leaves reject short, long and negative spans before touching the stream,
+;; and final still merges lanes when the unsigned total has its top bit set. Callers always
+;; pass exact spans, so package hashes cannot cover any of these edges.
+(def- xxh-cases () -> i64 (!io !ffi)
+  (let ((st (x-guarded 96)) (data (x-guarded-lead 8)))
+    (if (or (= st 0) (= data 0))
+      (progn (x-guarded-free st 96 0) (x-guarded-free data 8 1) (check "xxh allocation" nil))
+      (let* ((_ (ffi-write-bytes data 8 "abcdefgh"))
+             (_ (ffi-memset st 165 96))
+             (a (total (list (expect "xxh init 79 rc" (xxh-init st 79) 0)
+                             (untouched "xxh init 79 untouched" st 96))))
+             (_ (xxh-init st 80))
+             (b (total (list (expect "xxh init last byte" (ffi-read-u8 st 79) 0)
+                             (untouched "xxh init canary" (+ st 80) 16)
+                             (expect "xxh final 79" (xxh-final st 79) 0)
+                             (check "xxh final empty" (not (= (xxh-final st 80) 0))))))
+             (_ (ffi-write-i32 st 40 32))
+             (c (expect "xxh final pending 32" (xxh-final st 80) 0))
+             (_ (ffi-write-i32 st 40 31))
+             (d (check "xxh final pending 31" (not (= (xxh-final st 80) 0))))
+             (_ (xxh-state st 0))
+             (e (total (list (expect "xxh lanes 31 rc" (xxh-update st 31 (+ st 32) 44 data 3) 0)
+                             (xxh-refused "xxh lanes 31" st 0))))
+             (_ (xxh-state st 0))
+             (f (total (list (expect "xxh body 45 rc" (xxh-update st 32 (+ st 32) 45 data 3) 0)
+                             (xxh-refused "xxh body 45" st 0))))
+             (_ (xxh-state st 32))
+             (g (total (list (expect "xxh pending 32 rc" (xxh-update st 32 (+ st 32) 44 data 3) 0)
+                             (xxh-refused "xxh pending 32" st 32))))
+             (_ (xxh-state st 0))
+             (h (total (list (expect "xxh data -1 rc" (xxh-update st 32 (+ st 32) 44 data -1) 0)
+                             (xxh-refused "xxh data -1" st 0))))
+             ;; One stripe is long gone at this total, so different lanes must give different hashes.
+             (_ (progn (ffi-memset st 0 96) (ffi-write-u64 st 0 1) (ffi-write-u64 st 8 2)
+                       (ffi-write-u64 st 16 3) (ffi-write-u64 st 24 4)
+                       (ffi-write-u64 st 32 9223372036854775808) 0))
+             (h1 (xxh-final st 80))
+             (_ (ffi-write-u64 st 0 9))
+             (i (check "xxh lanes at huge total" (not (= h1 (xxh-final st 80))))))
+        (x-guarded-free data 8 1)
+        (x-guarded-free st 96 0)
+        (total (list a b c d e f g h i))))))
+
+;; One 32-byte section record: kind first, then its size at byte 16.
+(def- section ((pi int) (slot i64) (kind i64) (size i64)) -> i64 !ffi
+  (ffi-write-i32 pi (+ 16 (* 32 slot)) kind)
+  (ffi-write-u64 pi (+ 32 (* 32 slot)) size)
+  0)
+
+;; Fill slots from i to 15 with an unknown kind, so only slot 0 can name a known size.
+(def- unknown-slots ((pi int) (i i64)) -> i64 !ffi
+  (if (fx> i 15) 0 (progn (section pi i 99 1) (unknown-slots pi (fx+ i 1)))))
+
+;; A validated-looking prefix with one META section and a Llama merge tokenizer in META.
+(def- prefix ((pi int) (meta int) (count i64)) -> i64 !ffi
+  (ffi-memset pi 0 576)
+  (ffi-memset meta 0 256)
+  (ffi-write-i32 pi 8 count)
+  (section pi 0 1 512)
+  (ffi-write-ptr pi 568 meta)
+  (ffi-write-i32 meta 0 1)
+  (ffi-write-i32 meta 4 1)
+  (ffi-write-i32 meta 64 100)
+  (ffi-write-i32 meta 164 1)
+  0)
+
+;; Section sizes come only from the sixteen table slots, an absent kind writes nothing before
+;; the output, and the vocabulary index stops at the META cap. The index words right after
+;; the table are bait here, because a count of 17 must not turn them into a section.
+(def- sizes-cases () -> i64 (!io !ffi)
+  (let* ((pi (x-guarded 640)) (meta (x-guarded-lead 256)) (raw (x-guarded 128)) (out (+ raw 8)))
+    (if (or (= pi 0) (= meta 0) (= raw 0))
+      (progn (x-guarded-free pi 640 0) (x-guarded-free meta 256 1) (x-guarded-free raw 128 0)
+             (check "sizes allocation" nil))
+      (let* ((_ (prefix pi meta 1)) (_ (ffi-memset raw 165 128))
+             (a (total (list (expect "sizes out 103 rc" (run-sizes pi 576 out 103 777 888) 0)
+                             (untouched "sizes out 103 untouched" raw 128))))
+             ;; Kind 0 has no size word, and the sentinel before the output proves it stays that way.
+             (_ (progn (section pi 0 0 12345) (ffi-memset raw 165 8) (ffi-memset out 0 104) 0))
+             (b (total (list (expect "sizes kind 0 rc" (run-sizes pi 576 out 104 777 888) 1)
+                             (untouched "sizes kind 0 before output" raw 8)
+                             (expect "sizes kind 0 meta" (ffi-read-u64 out 0) 0)
+                             (expect "sizes region0" (ffi-read-u64 out 48) 777))))
+             (_ (progn (prefix pi meta 17) (unknown-slots pi 1)
+                       (ffi-write-i32 pi 528 1) (ffi-write-u64 pi 544 9999)
+                       (ffi-memset out 0 104) 0))
+             (c (total (list (expect "sizes count 17 rc" (run-sizes pi 576 out 104 777 888) 1)
+                             (expect "sizes count 17 meta" (ffi-read-u64 out 0) 512))))
+             ;; A tokenizer section makes the cap observable, and the cap itself still gets an index.
+             (_ (progn (prefix pi meta 2) (section pi 1 6 100)
+                       (ffi-write-i32 meta 64 262144) (ffi-memset out 0 104) 0))
+             (d (total (list (expect "sizes vocab cap rc" (run-sizes pi 576 out 104 777 888) 1)
+                             (expect "sizes vocab cap index" (ffi-read-u64 out 72) 1048576))))
+             (_ (progn (ffi-write-i32 meta 64 262145) (ffi-memset out 0 104)
+                       (ffi-memset (+ out 72) 165 8) 0))
+             (e (total (list (expect "sizes vocab over rc" (run-sizes pi 576 out 104 777 888) 1)
+                             (untouched "sizes vocab over untouched" (+ out 72) 8))))
+             (_ (progn (ffi-write-i32 meta 64 100) (ffi-write-i32 meta 4 0)
+                       (ffi-memset out 0 104) (ffi-memset (+ out 72) 165 8) 0))
+             (f (total (list (expect "sizes arch 0 rc" (run-sizes pi 576 out 104 777 888) 1)
+                             (untouched "sizes arch 0 untouched" (+ out 72) 8)))))
+        (x-guarded-free raw 128 0)
+        (x-guarded-free meta 256 1)
+        (x-guarded-free pi 640 0)
+        (total (list a b c d e f))))))
+
+;; The smallest text layout the leaf accepts: one layer, one head and one worker.
+(def- text-layout ((s int) (m int) (o int)) -> i64 !ffi
+  (ffi-memset s 0 104)
+  (ffi-memset m 0 176)
+  (ffi-memset o 0 64)
+  (ffi-write-i32 m 0 1)
+  (ffi-write-i32 m 36 1)
+  (ffi-write-i32 m 56 1)
+  (ffi-write-i32 m 60 32)
+  (ffi-write-i32 m 68 1)
+  (ffi-write-i32 m 76 1)
+  (ffi-write-i32 m 172 1)
+  0)
+
+;; Arena sizing rejects a model with no workers at all, treats a negative budget span as a
+;; short one instead of an absent one, and only caps the eleven section sizes. Initial
+;; Wasm memory is the budget branch's business, so a layout without a budget ignores it.
+(def- layout-cases () -> i64 (!io !ffi)
+  (let ((l (x-guarded 312)) (s (x-guarded-lead 104)) (m (x-guarded 176))
+        (o (x-guarded-lead 64)) (b (x-guarded 96)))
+    (if (or (= l 0) (= s 0) (= m 0) (= o 0) (= b 0))
+      (progn (x-guarded-free l 312 0) (x-guarded-free s 104 1) (x-guarded-free m 176 0)
+             (x-guarded-free o 64 1) (x-guarded-free b 96 0) (check "layout allocation" nil))
+      (let* ((_ (text-layout s m o)) (_ (ffi-memset l 165 312)) (_ (ffi-write-i32 m 172 0))
+             (a (total (list (expect "layout no workers rc" (layout l 296 s 104 m 176 o 64 0 0) 4)
+                             (untouched "layout no workers untouched" l 312))))
+             (_ (text-layout s m o)) (_ (ffi-memset b 165 96))
+             (c (total (list (expect "layout budget -1 rc" (layout l 296 s 104 m 176 o 64 b -1) 5)
+                             (untouched "layout budget -1 untouched" b 96)
+                             (expect "layout no budget rc" (layout l 296 s 104 m 176 o 64 0 0) 0))))
+             ;; The workspace size at byte 80 is capped, while initial memory at 88 is not a size.
+             (_ (ffi-write-u64 s 80 281474976710656))
+             (d (expect "layout size at cap" (layout l 296 s 104 m 176 o 64 0 0) 4))
+             (_ (progn (ffi-write-u64 s 80 0) (ffi-write-u64 s 88 281474976710656) 0))
+             (e (total (list (expect "layout initial memory rc" (layout l 296 s 104 m 176 o 64 0 0) 0)
+                             (expect "layout initial memory workers" (ffi-read-u32 l 292) 1)))))
+        (x-guarded-free b 96 0)
+        (x-guarded-free o 64 1)
+        (x-guarded-free m 176 0)
+        (x-guarded-free s 104 1)
+        (x-guarded-free l 312 0)
+        (total (list a c d e))))))
+
+;; Program binding clears the index only after both spans pass, and a model kind of zero
+;; names no slot. The zero word before the index is bait for a signed slot check.
+(def- programs-cases () -> i64 (!io !ffi)
+  (let* ((p (x-guarded-lead 128)) (raw (x-guarded 64)) (idx (+ raw 8)))
+    (if (or (= p 0) (= raw 0))
+      (progn (x-guarded-free p 128 1) (x-guarded-free raw 64 0) (check "programs allocation" nil))
+      (let* ((_ (ffi-memset p 0 128)) (_ (ffi-memset raw 165 64))
+             (a (total (list (expect "programs plan 15 rc" (programs p 15 idx 32 1) 0)
+                             (untouched "programs plan 15 untouched" idx 32))))
+             (_ (progn (ffi-write-i32 p 0 1) (ffi-write-i32 p 16 1)
+                       (ffi-write-u64 p 20 4294967296) 0))
+             (b (total (list (expect "programs index 31 rc" (programs p 32 idx 31 1) 0)
+                             (untouched "programs index 31 untouched" idx 32))))
+             (_ (ffi-memset raw 0 8))
+             (c (total (list (expect "programs kind 0" (programs p 32 idx 32 0) 1)
+                             (expect "programs kind 5" (programs p 32 idx 32 5) 1)
+                             (expect "programs kind 1" (programs p 32 idx 32 1) 1)))))
+        (x-guarded-free raw 64 0)
+        (x-guarded-free p 128 1)
+        (total (list a b c))))))
+
+;; Staged reads take whole 32-byte records only, and a negative table length is a huge
+;; unsigned one rather than an empty table.
+(def- reads-cases () -> i64 (!io !ffi)
+  (let ((sec (x-guarded-lead 512)) (lay (x-guarded 256)) (out (x-guarded 3144))
+        (dst (x-guarded-lead 1088)))
+    (if (or (= sec 0) (= lay 0) (= out 0) (= dst 0))
+      (progn (x-guarded-free sec 512 1) (x-guarded-free lay 256 0) (x-guarded-free out 3144 0)
+             (x-guarded-free dst 1088 1) (check "reads allocation" nil))
+      (let* ((_ (progn (ffi-memset sec 0 512) (ffi-memset lay 0 256)
+                       (ffi-write-u64 lay 24 8192) (ffi-write-u64 lay 224 512)
+                       (ffi-write-i32 sec 0 2) (ffi-write-u64 sec 8 1152) (ffi-write-u64 sec 16 16)
+                       (ffi-write-i32 sec 32 2) (ffi-write-u64 sec 40 1168)
+                       (ffi-write-u64 sec 48 16) 0))
+             (_ (ffi-memset out 165 3144))
+             (a (total (list (expect "reads table 63 rc" (reads sec 63 lay 256 out 3080 dst 1024) 1)
+                             (expect "reads table 63 chunks" (ffi-read-u64 out 0) 4294967297)
+                             (expect "reads table 63 chunk size" (ffi-read-u64 out 24) 16)
+                             (untouched "reads table 63 second entry" (+ out 32) 24))))
+             (b (total (list (expect "reads table 64 rc" (reads sec 64 lay 256 out 3080 dst 1024) 1)
+                             (expect "reads table 64 chunks" (ffi-read-u64 out 0) 8589934594))))
+             (_ (ffi-memset out 165 3144))
+             (c (total (list (expect "reads table -1 rc" (reads sec -1 lay 256 out 3080 dst 1024) 0)
+                             (untouched "reads table -1 untouched" out 64)))))
+        (x-guarded-free dst 1088 1)
+        (x-guarded-free out 3144 0)
+        (x-guarded-free lay 256 0)
+        (x-guarded-free sec 512 1)
+        (total (list a b c))))))
+
+;; A ledger with small totals already claimed, plus a candidate that no host check would pass.
+(def- ledger ((tab int) (bi int) (opts int)) -> i64 !ffi
+  (ffi-memset tab 0 1552)
+  (ffi-memset bi 0 88)
+  (ffi-memset opts 0 64)
+  (ffi-write-u64 tab 0 7)
+  (ffi-write-u64 tab 8 8)
+  (ffi-write-u64 bi 0 100)
+  (ffi-write-u64 bi 24 200)
+  (ffi-write-u64 bi 32 33554432)
+  0)
+
+;; Admission checks cgroup headroom only inside the host check, reads options only from a
+;; whole 32-byte prefix, and accepts the exact 40-byte budget prefix the leaf documents.
+(def- admit-cases () -> i64 (!io !ffi)
+  (let ((tab (x-guarded 1568)) (bi (x-guarded-lead 88)) (opts (x-guarded 64)))
+    (if (or (= tab 0) (= bi 0) (= opts 0))
+      (progn (x-guarded-free tab 1568 0) (x-guarded-free bi 88 1) (x-guarded-free opts 64 0)
+             (check "admit allocation" nil))
+      (let* ((_ (ledger tab bi opts))
+             (a (total (list (expect "admit cgroup flag alone" (admit tab 1552 bi 88 opts 64 0 0 2) 0)
+                             (expect "admit cgroup flag total" (ffi-read-u64 tab 0) 107))))
+             (_ (ledger tab bi opts)) (_ (ffi-write-u64 opts 16 50))
+             (b (total (list (expect "admit options 31" (admit tab 1552 bi 88 opts 31 0 0 0) 0)
+                             (expect "admit options 31 total" (ffi-read-u64 tab 0) 107))))
+             (_ (ledger tab bi opts)) (_ (ffi-write-u64 opts 16 50))
+             (c (total (list (expect "admit options 32" (admit tab 1552 bi 88 opts 32 0 0 0) -2)
+                             (expect "admit options 32 total" (ffi-read-u64 tab 0) 7)
+                             (expect "admit options 32 slot" (ffi-read-u64 tab 16) 0))))
+             (_ (ledger tab bi opts))
+             (d (total (list (expect "admit budget 40" (admit tab 1552 bi 40 opts 64 0 0 0) 0)
+                             (expect "admit budget 40 cgroup" (ffi-read-u64 tab 8) 208)))))
+        (x-guarded-free opts 64 0)
+        (x-guarded-free bi 88 1)
+        (x-guarded-free tab 1568 0)
+        (total (list a b c d))))))
+
+;; Each option check runs only under its own flag, because a later open step rechecks one
+;; option after reader callbacks may have changed the others. A short slab record gets nothing.
+(def- opts-cases () -> i64 (!io !ffi)
+  (let ((o (x-guarded-lead 64)) (out (x-guarded 32)))
+    (if (or (= o 0) (= out 0))
+      (progn (x-guarded-free o 64 1) (x-guarded-free out 32 0) (check "options allocation" nil))
+      (let* ((_ (ffi-memset o 0 64)) (_ (ffi-write-i32 o 12 99))
+             (a (total (list (expect "options backend unchecked" (validate-opts o 64 1 0) 0)
+                             (expect "options backend checked" (validate-opts o 64 2 0) 1))))
+             (_ (progn (ffi-write-i32 o 12 0) (ffi-write-i32 o 56 99) 0))
+             (b (total (list (expect "options policy unchecked" (validate-opts o 64 2 0) 0)
+                             (expect "options policy checked" (validate-opts o 64 1 0) 2))))
+             (_ (ffi-memset out 165 32))
+             (c (total (list (expect "slab record 23 rc" (slab-align 1 131072 out 23) 0)
+                             (untouched "slab record 23 untouched" out 32)
+                             (expect "slab record 24 rc" (slab-align 1 131072 out 24) 1)
+                             (expect "slab record aligned" (ffi-read-u64 out 0) 65536)))))
+        (x-guarded-free out 32 0)
+        (x-guarded-free o 64 1)
+        (total (list a b c))))))
+
+;; The tensor table may sit in the last slot, slot 16 is no slot at all, and a missing
+;; section still clears the diagnostic it was handed.
+(def- tensors-cases () -> i64 (!io !ffi)
+  (let ((pi (x-guarded 640)) (ts (x-guarded-lead 64)) (d (x-guarded 24)))
+    (if (or (= pi 0) (= ts 0) (= d 0))
+      (progn (x-guarded-free pi 640 0) (x-guarded-free ts 64 1) (x-guarded-free d 24 0)
+             (check "tensors allocation" nil))
+      (let* ((_ (progn (ffi-memset pi 0 640) (ffi-memset ts 0 64)
+                       (ffi-write-u64 pi 32 65536) (ffi-write-i32 pi 540 0) 0))
+             ;; A size mismatch in slot 15 proves the leaf read that record, not the table's end.
+             (_ (progn (ffi-write-i32 pi 536 15) (ffi-write-u64 pi 512 999)
+                       (ffi-memset d 165 24) 0))
+             (a (total (list (expect "tensors slot 15 rc" (validate-tensors ts 16 pi d) 2)
+                             (expect "tensors slot 15 check" (ffi-read-u64 d 0) 60))))
+             (_ (progn (ffi-write-i32 pi 536 16) (ffi-write-u64 pi 544 999)
+                       (ffi-memset d 165 24) 0))
+             (b (total (list (expect "tensors slot 16 rc" (validate-tensors ts 16 pi d) 1)
+                             (expect "tensors missing diagnostic" (ffi-read-u64 d 0) 0)
+                             (expect "tensors missing where" (ffi-read-u64 d 8) 0)
+                             (untouched "tensors diagnostic canary" (+ d 16) 8)))))
+        (x-guarded-free d 24 0)
+        (x-guarded-free ts 64 1)
+        (x-guarded-free pi 640 0)
+        (total (list a b))))))
+
+;; Run every family on normal returns; the one pass line names the ground it covered.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((fails (total (list (xxh-cases) (sizes-cases) (layout-cases) (programs-cases)
+                            (reads-cases) (admit-cases) (opts-cases) (tensors-cases)))))
+    (if (= fails 0)
+      (progn (print "[PASS] format arena adversarial: checksum spans, section tables, programs, reads, admission and slab boundaries") 0)
+      1)))
