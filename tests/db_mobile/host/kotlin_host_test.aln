@@ -413,13 +413,17 @@ suspend fun wireContract(fixtures: java.io.File) {
   val crcError = fails { AdmrCodec.decodeResponse(packet.copyOf().also { it[16] = 0 }) }
   need(crcError?.status == AlienDBStatus.BAD_RECORD && crcError.message == \"ADMR CRC32C mismatch\", \"CRC rejection\")
   val badUtf8 = response(AdmqValue.BytesVal(byteArrayOf(0xff.toByte()))).also { it[16] = 5; refreshCrc(it) }
+  val notFinite = response(AdmqValue.DoubleVal(1.0)).also {
+    java.nio.ByteBuffer.wrap(it).order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(17, Double.POSITIVE_INFINITY.toRawBits())
+    refreshCrc(it) }
   val depth = (1..8).fold(AdmqValue.Null as AdmqValue) { child, _ -> AdmqValue.ListVal(listOf(child)) }
   val refused = rows(\"wire refusal\",
     Triple(\"ADMR invalid UTF-8\", \"malformed ADMR text\", suspend { AdmrCodec.decodeResponse(badUtf8); Unit }),
     Triple(\"ADMR bad version or total length\", \"version rejected before CRC\",
       suspend { AdmrCodec.decodeResponse(packet.copyOf().also { it[4] = 2 }); Unit }),
     Triple(\"ADMR bad magic\", \"magic rejection\", suspend { AdmrCodec.decodeResponse(packet.copyOf().also { it[0] = 0 }); Unit }),
-    Triple(\"ADMQ requires finite f64 values\", \"NaN\", suspend { AdmqValue.encodeBody(AdmqValue.DoubleVal(Double.NaN)); Unit }))
+    Triple(\"ADMQ requires finite f64 values\", \"NaN\", suspend { AdmqValue.encodeBody(AdmqValue.DoubleVal(Double.NaN)); Unit }),
+    Triple(\"ADMR non-finite f64\", \"infinity in an answer\", suspend { AdmrCodec.decodeResponse(notFinite); Unit }))
   // UTF-8 has no form for half a surrogate pair. A \"?\" would silently change what the app stores.
   val pair = \"a\\uD83C\\uDF0D\"
   val whole = listOf(0x61, 0xf0, 0x9f, 0x8c, 0x8d).map { it.toByte() }
@@ -454,6 +458,20 @@ suspend fun wireRouting() {
       \"checkpoint action $action\") { db.execRaw(AdmqValue.encodeRequest(AlienDBOp.MAINTAIN,
         AdmqValue.ListVal(listOf(AdmqValue.IntVal(action))))) }
   need(Fake.count(\"nativeDbExecRaw\") == 0, \"blocked requests stopped before JNI\"); Fake.reply = response(empty)
+  // Only a whole [action, ...] prefix with the right magic names a checkpoint. The core judges anything else. The three
+  // 34-byte rows in the middle put 1L where an action would sit (bytes 22..29), so the list tag, the count and the int
+  // tag each have to stop the guard on their own: a bytes body, a zeroed count, and a real with the raw bits of 1L.
+  val maintain = { body: Any? -> AdmqValue.encodeRequest(AlienDBOp.MAINTAIN, v(body)) }; val action1 = maintain(listOf(1))
+  needMessage(\"raw OP-MAINTAIN action 1 disallowed in execRaw; use maintainCheckpoint()\", \"a 30-byte checkpoint prefix\") {
+    db.execRaw(action1.copyOf(30)) }
+  val prefixes = rows(\"maintain prefix\", action1.copyOf(29), action1.copyOf().also { it[0] = 0 },
+    AdmqValue.encodeRequest(AlienDBOp.MAINTAIN, AdmqValue.BytesVal(byteArrayOf(3, 1, 0, 0, 0, 0, 0, 0, 0))),
+    action1.copyOf().also { putInt(it, 17, 0) },
+    AdmqValue.encodeRequest(AlienDBOp.MAINTAIN, AdmqValue.ListVal(listOf(AdmqValue.DoubleVal(Double.fromBits(1L))))),
+    maintain(listOf(0)), maintain(listOf(3)))
+  for (request in prefixes)
+    need(db.execRaw(request).contentEquals(Fake.reply), \"a maintain prefix that isn't a checkpoint action: ${request.toList()}\")
+  need(Fake.count(\"nativeDbExecRaw\") == prefixes.size, \"maintain prefixes that reach the core\")
   needMessage(\"invalid syncJoin response\", \"sync join response type\") { db.syncJoin(11L, 22L) }
   needMessage(\"invalid syncCreateGroup response\", \"sync create response type\") { db.syncCreateGroup(11L, 22L) }
   Fake.reply = response(v(listOf(11, 3, null, true))); val expected = AlienDBSyncBindResult(11L, 3L, true)
@@ -502,7 +520,7 @@ fun main(args: Array<String>) = runBlocking {
   wireContract(java.io.File(args.single()))
   val checks = rows<suspend () -> Unit>(\"check\", { standIn() }, ::cancelledCallers, ::allOpens, { joinedTeardown { it.shutdown() } },
     { joinedTeardown { it.close() } }, ::closeOnDatabaseThread, ::closeBeforeTeardownStarts, ::deadExecutor, ::races, ::slowCollectors,
-    ::engineStatuses, ::wireRouting, ::typedCalls, ::nativeCalls, ::reopenObservers)
+    ::engineStatuses, ::wireRouting, ::typedCalls, ::nativeCalls, ::searchDefAndSealedBounds, ::reopenObservers)
   for (check in checks) { check(); Fake.reset() }
   oldConstructors(); println(\"KOTLIN_HOST_OK\")
 }
@@ -687,6 +705,42 @@ suspend fun nativeCalls() {
     needMessage(\"AlienDB error: QUOTA_FULL (-10)\", \"a scalar call hides its status\") { run() }; Fake.scalarStatus = 0
   }
   need(db.mmapEnabled() && db.profileLevel() == 3 && db.manifestGeneration() == 42L && db.mappedSegmentCount() == 0, \"plain getters\")
+  db.shutdown()
+}
+/** Duplicate search definitions and sealed integers outside 61 bits stop before JNI; the exact bounds go through. */
+suspend fun searchDefAndSealedBounds() {
+  val wide = 1L shl 60; val input = byteArrayOf(9, 8)
+  val def = SearchDef(5L, fields = listOf(SearchField(2L, 1.0), SearchField(3L, 2.0)))
+  need(SearchDef.encodeOpenDefs(listOf(def)).contentEquals(AdmqValue.encodeBody(
+    v(listOf(listOf(5, 1, listOf(listOf(2, 1.0), listOf(3, 2.0)), false, 0, false))))), \"distinct search fields encode in order\")
+  val duplicates = rows<Pair<String, suspend () -> Any?>>(\"duplicate search definition\",
+    \"invalid or duplicate SearchField\" to {
+      SearchDef(5L, fields = listOf(SearchField(2L, 1.0), SearchField(2L, 2.0))).toAdmq() },
+    // The second definition is invalid on its own too, so its duplicate table has to be the error that comes first.
+    \"duplicate tableId in searchDefs: 5\" to {
+      SearchDef.encodeOpenDefs(listOf(def, SearchDef(5L, 0L, listOf(SearchField(1L, 1.0))))) })
+  for ((want, run) in duplicates)
+    need(fails { run() }.let { it?.message == want && it.status == AlienDBStatus.BAD_ARG }, \"not refused: $want\")
+  val db = newDb()
+  needMessage(\"duplicate tableId in searchDefs: 5\", \"a duplicate search table on open\") {
+    db.open(\"a\", OpenOptions(searchDefs = listOf(def, def))) }
+  need(Fake.count(\"nativeShellCreate\") == 0 && Fake.count(\"nativeOpenWithOpts2\") == 0, \"a duplicate search table reached JNI\")
+  needStatus(AlienDBStatus.NOT_OPEN, \"sealed bounds without a database\") { db.syncPassSealed(\"p\", wide) }
+  db.open(\"a\"); Fake.reply = byteArrayOf(1, 2, 3)
+  fun bound(x: Long) = \"Integer $x outside Alien signed 61-bit range [${-wide}, ${wide - 1L}]\"
+  val refused = rows<Pair<String, suspend () -> Any?>>(\"sealed bound\",
+    bound(wide) to { db.syncPassSealed(\"p\", wide) }, bound(-wide - 1L) to { db.syncPassSealed(\"p\", 1L, -wide - 1L) },
+    bound(wide) to { db.syncStepSealed(1, \"p\", input, wide) },
+    bound(-wide - 1L) to { db.syncStepSealed(0, \"p\", input, 0L, -wide - 1L) })
+  for ((want, run) in refused)
+    need(fails { run() }.let { it?.message == want && it.status == AlienDBStatus.BAD_ARG }, \"not refused: $want\")
+  needMessage(\"syncStepSealed role must be 0 or 1\", \"a bad role comes before the bounds\") {
+    db.syncStepSealed(2, \"p\", input, wide) }
+  need(Fake.count(\"nativeDbSyncPassSealed\") + Fake.count(\"nativeDbSyncStepSealed\") == 0, \"sealed bounds reached JNI\")
+  need(db.syncPassSealed(\"p\", wide - 1L, -wide).outEnvelope.contentEquals(Fake.reply) &&
+    Fake.passed == listOf(\"p\", wide - 1L, -wide), \"exact sealed pass bounds: ${Fake.passed}\")
+  need(db.syncStepSealed(0, \"p\", input, -wide, wide - 1L).outEnvelope.contentEquals(Fake.reply) &&
+    Fake.passed == listOf(0, \"p\", input.toList(), -wide, wide - 1L), \"exact sealed step bounds: ${Fake.passed}\")
   db.shutdown()
 }
 /** Retire a subscriber even when its dispatcher cannot run the close callback yet. */

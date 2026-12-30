@@ -59,7 +59,7 @@
                        "enum class MmapOverride" "data class SearchDef" "data class OpenOptions"
                        "encodeOpenDefs(" "MAX_FIELD_WEIGHT" "INDEX_UNAVAILABLE"
                        "UNSUPPORTED_PROFILE(-17)" "115 -> AlienDBStatus.UNSUPPORTED_PROFILE\n"
-                       "MAX_INLINE_VECTOR_EXPORT_BYTES" "tableId: Long? = null" "request[actionTagAt].toInt() == AdmpWire.TAG_INT"
+                       "MAX_INLINE_VECTOR_EXPORT_BYTES" "tableId: Long? = null" "wire.get().toInt() != TAG_LIST || wire.int < 1 || wire.get().toInt() != TAG_INT"
                        "suspend fun setMmapEnabled(" "suspend fun mmapEnabled("
                        "fun requestCheckpointCancel()" "suspend fun mappedSegmentCount("
                        "suspend fun saveVectorIndex(" "suspend fun loadVectorIndex("
