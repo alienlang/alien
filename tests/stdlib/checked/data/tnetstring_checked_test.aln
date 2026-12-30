@@ -867,8 +867,9 @@
     ;; An error inside a nested dict still sees disjoint segments: the parent
     ;; key `a` and the nested key `a` are open together yet never duplicates.
     (check-t-err "dup-open-segments" "23:1:a,15:1:a,0:~1:b,1:x#}}" 0 1000 4 100 1 -10 23)
-    ;; A forged allocated depth leaves no room for pairs, so keys refuse (-15).
-    (check-rc-off "cap-forged" (ns/tnetstring-validate-range (str->u8 "7:1:a,0:~}") 0 10 100 64 100 1 (i64-vec-set (i64-vec-make 2315 -1) 10 1000)) -15 2)
+    ;; An in-range allocated depth of 64 in a depth-3 buffer leaves fewer
+    ;; than 1024 key pairs, so strict keys still refuse (-15) at the key.
+    (check-rc-off "cap-forged" (ns/tnetstring-validate-range (str->u8 "7:1:a,0:~}") 0 10 100 3 100 1 (i64-vec-set (i64-vec-make (ns/tnetstring-work-len 3) -1) 10 64)) -15 2)
     (check-t-err "dup-deep-ok" "21:1:a,7:1:a,0:~}1:b,0:~}" 0 1000 4 100 1 0 -1)
     ;; Reused buffer: stale pairs from a large dict never leak into the next call.
     (let* (((w !i64-vec) (ns/tnetstring-validate-range (str->u8 "28:1:a,0:~1:b,0:~1:c,0:~1:d,0:~}") 0 32 1000 4 100 1 (ns/tnetstring-work-new 4)))
@@ -1097,6 +1098,245 @@
       (check-t-err "depth-over1" "9:6:3:abc,]]" 0 100 1 10 0 -14 2)
       0)))
 
+;; Store `x`, which may sit outside 61 bits, in slots `i..` of `m`.
+(def- flood-i64 ((m !i64-vec) (i i64) (x int)) -> !i64-vec
+  (if (fx>= i (i64-vec-len m)) m (flood-i64 (i64-vec-set m i x) (fx+ i 1) x)))
+
+;; Fresh `n`-slot buffer whose every slot holds `x`.
+(def- forged-fill ((n i64) (x int)) -> !i64-vec (flood-i64 (i64-vec-make n 0) 0 x))
+
+;; An `n`-slot buffer filled with `x`, apart from the allocated depth in
+;; slot 10. Only lengths past that slot make sense here.
+(def- forged-scratch ((n i64) (x int) (alloc i64)) -> !i64-vec
+  (i64-vec-set (forged-fill n x) 10 alloc))
+
+;; Every `i64-vec` entrypoint with a buffer filled by `x`, where `x` cannot
+;; serve as the allocated depth for `max-depth` 3. The TNetstring validator
+;; and item cursor must fail closed with `-1` in every output slot, for a
+;; scalar and for a container alike, while the classic entries simply
+;; overwrite their output and succeed. Nothing here may trap, whatever
+;; width `x` has, because slot 10 goes through a raw unboxed guard and the
+;; classic entries never read their buffer at all.
+(def- check-forged-alloc ((name str) (x int)) -> i64
+  (let* ((v (str->u8 "1:a,"))
+         (dict (str->u8 "7:1:a,0:~}"))
+         ((o !i64-vec) (ns/tnetstring-next-item-range v 0 4 3 (forged-fill (ns/tnetstring-item-len 3) x)))
+         ((oc !i64-vec) (ns/tnetstring-next-item-range dict 0 10 3 (forged-fill (ns/tnetstring-item-len 3) x)))
+         ((m !i64-vec) (ns/tnetstring-validate-range v 0 4 100 3 100 0 (forged-fill (ns/tnetstring-work-len 3) x)))
+         ((md !i64-vec) (ns/tnetstring-validate-range dict 0 10 100 3 100 1 (forged-fill (ns/tnetstring-work-len 3) x)))
+         ((c !i64-vec) (ns/netstring-validate-range v 0 4 100 100 (forged-fill 10 x)))
+         ((s !i64-vec) (ns/netstring-seq-validate-range v 0 4 100 100 10 (forged-fill 10 x)))
+         ((sc !i64-vec) (ns/netstring-next-range v 0 4 100 (forged-fill 4 x))))
+    (progn
+      (check-item-all (cat name ".item") o -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-item-all (cat name ".item-dict") oc -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-meta-all (cat name ".meta") m -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-meta-all (cat name ".meta-dict") md -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-meta-all (cat name ".classic") c 4 1 1 2 3 1 0 0 0 -1)
+      (check-meta-all (cat name ".seq") s 4 1 1 2 3 1 0 0 0 -1)
+      (check-eq (cat name ".scan0") (i64-vec-ref sc 0) 2)
+      (check-eq (cat name ".scan1") (i64-vec-ref sc 1) 3)
+      (check-eq (cat name ".scan2") (i64-vec-ref sc 2) 4)
+      (check-eq (cat name ".scan3") (i64-vec-ref sc 3) 0)
+      0)))
+
+;; A legitimate depth in slot 10 with every other slot filled by `x`. The
+;; call writes slots 0..9, pushes whole stack frames and records whole key
+;; pairs before reading any of them, so a nested strict document, a
+;; duplicate, a failure that makes the pending sweep sort open segments,
+;; and both cursor shapes all keep their exact ordinary answers.
+(def- check-forged-scratch ((name str) (x int)) -> i64
+  (let* ((n (ns/tnetstring-work-len 3))
+         (v (str->u8 "20:7:1:k,0:~}7:1:k,0:~}]"))
+         ((m !i64-vec) (ns/tnetstring-validate-range v 0 24 100 3 100 1 (forged-scratch n x 3)))
+         ((d !i64-vec) (ns/tnetstring-validate-range (str->u8 "14:1:a,0:~1:a,0:~}") 0 18 100 3 100 1 (forged-scratch n x 3)))
+         ((b !i64-vec) (ns/tnetstring-validate-range (str->u8 "15:1:a,0:~1:a,1:x#}") 0 19 100 3 100 1 (forged-scratch n x 3)))
+         ((g !i64-vec) (ns/tnetstring-validate-range (str->u8 "23:1:a,15:1:a,0:~1:b,1:x#}}") 0 27 100 3 100 1 (forged-scratch n x 3)))
+         ((o !i64-vec) (ns/tnetstring-next-item-range v 0 24 3 (forged-scratch n x 3)))
+         ((p !i64-vec) (ns/tnetstring-next-item-range (str->u8 "1:a,") 0 4 3 (forged-scratch n x 3))))
+    (progn
+      (check-meta-all (cat name ".nested") m 24 7 2 3 23 93 2 1 0 -1)
+      (check-rc-off (cat name ".dup") d -17 10)
+      (check-rc-off (cat name ".dup-before-bad") b -17 10)
+      (check-rc-off (cat name ".open-segments") g -10 23)
+      (check-item-all (cat name ".item-nested") o 93 3 23 0 24 0 2 1 -1)
+      (check-item-all (cat name ".item-scalar") p 44 2 3 0 4 0 0 0 -1)
+      0)))
+
+;; Every public accessor on a buffer filled with `x`, at meta size and at
+;; work size. The values used here sit outside every slot's legal range, so
+;; each raw-guarded accessor owes `-1` rather than a trap.
+(def- check-forged-accessors ((name str) (x int)) -> i64
+  (let* ((m (forged-fill 10 x))
+         (w (forged-fill (ns/tnetstring-work-len 3) x)))
+    (progn
+      (check-eq (cat name ".rc") (ns/tnetstring-meta-rc m) -1)
+      (check-eq (cat name ".off") (ns/tnetstring-meta-err-offset m) -1)
+      (check-eq (cat name ".cons") (ns/tnetstring-meta-consumed m) -1)
+      (check-eq (cat name ".items") (ns/tnetstring-meta-items m) -1)
+      (check-eq (cat name ".deep") (ns/tnetstring-meta-deepest m) -1)
+      (check-eq (cat name ".rs") (ns/tnetstring-meta-root-start m) -1)
+      (check-eq (cat name ".re") (ns/tnetstring-meta-root-end m) -1)
+      (check-eq (cat name ".rt") (ns/tnetstring-meta-root-tag m) -1)
+      (check-eq (cat name ".dicts") (ns/tnetstring-meta-dicts m) -1)
+      (check-eq (cat name ".lists") (ns/tnetstring-meta-lists m) -1)
+      (check-eq (cat name ".wrc") (ns/tnetstring-meta-rc w) -1)
+      (check-eq (cat name ".woff") (ns/tnetstring-meta-err-offset w) -1)
+      (check-eq (cat name ".wcons") (ns/tnetstring-meta-consumed w) -1)
+      (check-eq (cat name ".wlists") (ns/tnetstring-meta-lists w) -1)
+      0)))
+
+;; Forged work and item buffers across the whole 64-bit range. The exact
+;; reported reproducer goes first: a valid `1:a,` with a `2^60` fill used
+;; to trap with `Expected integer`, because slot 10 reached a fixnum
+;; comparison unguarded, and a huge fixnum there could overflow the
+;; key-tail arithmetic even though it did not trap.
+(def- test-forged-work () -> i64
+  (progn
+    (let* (((o !i64-vec) (ns/tnetstring-next-item-range (str->u8 "1:a,") 0 4 3 (i64-vec-make (ns/tnetstring-item-len 3) 1152921504606846976))))
+      (check-item-all "fw-repro" o -1 -1 -1 -1 -1 -1 -1 -1 -1))
+    ;; Wide values, both 64-bit ends, the largest fixnum, negatives, and
+    ;; in-fixnum depths that no constructor writes or depth 3 cannot use.
+    (check-forged-alloc "fw-2p60" 1152921504606846976)
+    (check-forged-alloc "fw-neg2p60p1" -1152921504606846977)
+    (check-forged-alloc "fw-neg2p60" -1152921504606846976)
+    (check-forged-alloc "fw-maxfix" 1152921504606846975)
+    (check-forged-alloc "fw-2p62" 4611686018427387904)
+    (check-forged-alloc "fw-neg2p62" -4611686018427387904)
+    (check-forged-alloc "fw-i64max" 9223372036854775807)
+    (check-forged-alloc "fw-i64min" -9223372036854775808)
+    (check-forged-alloc "fw-neg" -1000000)
+    (check-forged-alloc "fw-m1" -1)
+    (check-forged-alloc "fw-0" 0)
+    (check-forged-alloc "fw-2" 2)
+    (check-forged-alloc "fw-65" 65)
+    (check-forged-alloc "fw-1000" 1000)
+    ;; The same widths as scratch around a real depth, plus ordinary poison.
+    (check-forged-scratch "fs-2p60" 1152921504606846976)
+    (check-forged-scratch "fs-neg2p60p1" -1152921504606846977)
+    (check-forged-scratch "fs-maxfix" 1152921504606846975)
+    (check-forged-scratch "fs-i64max" 9223372036854775807)
+    (check-forged-scratch "fs-i64min" -9223372036854775808)
+    (check-forged-scratch "fs-neg" -1000000)
+    (check-forged-scratch "fs-m1" -1)
+    (check-forged-scratch "fs-0" 0)
+    (check-forged-scratch "fs-pos" 99999)
+    (check-forged-accessors "fa-2p60" 1152921504606846976)
+    (check-forged-accessors "fa-neg2p60p1" -1152921504606846977)
+    (check-forged-accessors "fa-2p62" 4611686018427387904)
+    (check-forged-accessors "fa-i64max" 9223372036854775807)
+    (check-forged-accessors "fa-i64min" -9223372036854775808)
+    (check-forged-accessors "fa-neg" -1000000)
+    ;; A refused buffer stays safe to reuse, since slot 10 keeps its width.
+    (let* ((v (str->u8 "1:a,"))
+           ((o !i64-vec) (ns/tnetstring-next-item-range v 0 4 3 (i64-vec-make (ns/tnetstring-item-len 3) 1152921504606846976)))
+           ((o !i64-vec) (ns/tnetstring-next-item-range v 0 4 3 o))
+           ((m !i64-vec) (ns/tnetstring-validate-range v 0 4 100 3 100 0 (i64-vec-make (ns/tnetstring-work-len 3) -9223372036854775808)))
+           ((m !i64-vec) (ns/tnetstring-validate-range v 0 4 100 3 100 0 m)))
+      (progn
+        (check-item-all "fw-reuse-item" o -1 -1 -1 -1 -1 -1 -1 -1 -1)
+        (check-meta-all "fw-reuse-meta" m -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+    0))
+
+;; Wrong lengths with the fill `x`: empty, below the output size, output
+;; size alone, one slot short of the stack and tail, and longer than needed.
+;; A short buffer clears or refuses exactly as an honestly short one does,
+;; whether slot 10 is forged or real, and extra length rescues nothing.
+(def- check-forged-lengths ((name str) (x int)) -> i64
+  (let* ((v (str->u8 "1:a,"))
+         (need (ns/tnetstring-work-len 3))
+         ((t0 !i64-vec) (ns/tnetstring-validate-range v 0 4 100 3 100 0 (forged-fill 0 x)))
+         ((t9 !i64-vec) (ns/tnetstring-validate-range v 0 4 100 3 100 0 (forged-fill 9 x)))
+         ((t10 !i64-vec) (ns/tnetstring-validate-range v 0 4 100 3 100 0 (forged-fill 10 x)))
+         ((t11 !i64-vec) (ns/tnetstring-validate-range v 0 4 100 3 100 0 (forged-fill 11 x)))
+         ((tv !i64-vec) (ns/tnetstring-validate-range v 0 4 100 3 100 0 (forged-scratch 11 x 3)))
+         ((ts !i64-vec) (ns/tnetstring-validate-range v 0 4 100 3 100 0 (forged-scratch (fx- need 1) x 3)))
+         ((tl !i64-vec) (ns/tnetstring-validate-range v 0 4 100 3 100 0 (forged-fill (fx+ need 100) x)))
+         ((i0 !i64-vec) (ns/tnetstring-next-item-range v 0 4 3 (forged-fill 0 x)))
+         ((i10 !i64-vec) (ns/tnetstring-next-item-range v 0 4 3 (forged-fill 10 x)))
+         ((i11 !i64-vec) (ns/tnetstring-next-item-range v 0 4 3 (forged-scratch 11 x 3)))
+         ((is !i64-vec) (ns/tnetstring-next-item-range v 0 4 3 (forged-scratch (fx- need 1) x 3)))
+         ((il !i64-vec) (ns/tnetstring-next-item-range v 0 4 3 (forged-fill (fx+ need 100) x)))
+         ((c9 !i64-vec) (ns/netstring-validate-range v 0 4 100 100 (forged-fill 9 x)))
+         ((s9 !i64-vec) (ns/netstring-seq-validate-range v 0 4 100 100 10 (forged-fill 9 x)))
+         ((sc0 !i64-vec) (ns/netstring-next-range v 0 4 100 (forged-fill 0 x)))
+         ((sc3 !i64-vec) (ns/netstring-next-range v 0 4 100 (forged-fill 3 x)))
+         ((scl !i64-vec) (ns/netstring-next-range v 0 4 100 (forged-fill 40 x))))
+    (progn
+      (check-eq (cat name ".t0") (i64-vec-len t0) 0)
+      (check-eq (cat name ".t9") (i64-vec-ref t9 8) -1)
+      (check-meta-all (cat name ".t10") t10 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-meta-all (cat name ".t11") t11 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-meta-all (cat name ".tv") tv -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-meta-all (cat name ".ts") ts -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-meta-all (cat name ".tl") tl -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-eq (cat name ".i0") (i64-vec-len i0) 0)
+      (check-item-all (cat name ".i10") i10 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-item-all (cat name ".i11") i11 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-item-all (cat name ".is") is -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-item-all (cat name ".il") il -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-eq (cat name ".c9") (i64-vec-ref c9 8) -1)
+      (check-eq (cat name ".s9") (i64-vec-ref s9 8) -1)
+      (check-eq (cat name ".sc0") (i64-vec-len sc0) 0)
+      (check-eq (cat name ".sc3") (i64-vec-ref sc3 2) -1)
+      (check-eq (cat name ".scl") (i64-vec-ref scl 3) 0)
+      (check-eq (cat name ".acc0") (ns/tnetstring-meta-rc (forged-fill 0 x)) -1)
+      (check-eq (cat name ".acc9") (ns/tnetstring-meta-consumed (forged-fill 9 x)) -1)
+      0)))
+
+;; Depth edges and out-of-range spans around forged buffers. Depth 0 matters
+;; most, since a refused slot reads as `-1` and must not pass as depth 0,
+;; while depth 64 in a short buffer keeps the documented short-tail `-15`.
+(def- test-forged-depth-span () -> i64
+  (let* ((v (str->u8 "1:a,"))
+         (dict (str->u8 "7:1:a,0:~}"))
+         (x 1152921504606846976)
+         ((z !i64-vec) (ns/tnetstring-validate-range v 0 4 100 0 100 0 (forged-fill (ns/tnetstring-work-len 0) x)))
+         ((zo !i64-vec) (ns/tnetstring-next-item-range v 0 4 0 (forged-fill (ns/tnetstring-item-len 0) x)))
+         ((zok !i64-vec) (ns/tnetstring-validate-range v 0 4 100 0 100 0 (forged-scratch (ns/tnetstring-work-len 0) x 0)))
+         ((zdeep !i64-vec) (ns/tnetstring-validate-range (str->u8 "0:]") 0 3 100 0 100 0 (forged-scratch (ns/tnetstring-work-len 0) x 0)))
+         ((zitem !i64-vec) (ns/tnetstring-next-item-range (str->u8 "0:]") 0 3 0 (forged-scratch (ns/tnetstring-item-len 0) x 0)))
+         ((big !i64-vec) (ns/tnetstring-validate-range dict 0 10 100 3 100 1 (forged-scratch (ns/tnetstring-work-len 64) x 64)))
+         ((room !i64-vec) (ns/tnetstring-validate-range dict 0 10 100 64 100 1 (forged-scratch (ns/tnetstring-work-len 64) x 64)))
+         ((tight !i64-vec) (ns/tnetstring-validate-range dict 0 10 100 3 100 0 (forged-scratch (ns/tnetstring-work-len 3) x 64)))
+         ((short !i64-vec) (ns/tnetstring-validate-range dict 0 10 100 3 100 1 (forged-scratch (ns/tnetstring-work-len 3) x 64)))
+         ((titem !i64-vec) (ns/tnetstring-next-item-range dict 0 10 3 (forged-scratch (ns/tnetstring-item-len 3) x 64))))
+    (progn
+      (check-forged-lengths "fl-2p60" 1152921504606846976)
+      (check-forged-lengths "fl-i64min" -9223372036854775808)
+      (check-forged-lengths "fl-neg" -1000000)
+      (check-meta-all "fd-0-forged" z -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-item-all "fd-0-item-forged" zo -1 -1 -1 -1 -1 -1 -1 -1 -1)
+      (check-meta-all "fd-0-ok" zok 4 1 0 2 3 44 0 0 0 -1)
+      (check-rc-off "fd-0-deep" zdeep -14 0)
+      (check-item-all "fd-0-deep-item" zitem -1 -1 -1 -1 -1 -14 -1 -1 0)
+      (check-meta-all "fd-64-roomy" big 10 3 1 2 9 125 1 0 0 -1)
+      (check-rc-off "fd-64-exact" room 0 -1)
+      (check-meta-all "fd-64-tight" tight 10 3 1 2 9 125 1 0 0 -1)
+      (check-rc-off "fd-64-short-tail" short -15 2)
+      (check-item-all "fd-64-tight-item" titem 125 2 9 0 10 0 1 0 -1)
+      (check-rc-off "fd-65" (ns/tnetstring-validate-range v 0 4 100 65 100 0 (forged-scratch (ns/tnetstring-work-len 64) x 64)) -1 -1)
+      (check-rc-off "fd-neg" (ns/tnetstring-validate-range v 0 4 100 -1 100 0 (forged-scratch (ns/tnetstring-work-len 3) x 3)) -1 -1)
+      ;; Spans outside the buffer, inverted spans and an empty cursor: a
+      ;; wide scratch around a real depth changes none of these answers.
+      (check-rc-off "fspan-t-neg" (ns/tnetstring-validate-range v -1 4 100 3 100 0 (forged-scratch (ns/tnetstring-work-len 3) x 3)) -1 -1)
+      (check-rc-off "fspan-t-past" (ns/tnetstring-validate-range v 0 99 100 3 100 0 (forged-scratch (ns/tnetstring-work-len 3) x 3)) -1 -1)
+      (check-rc-off "fspan-t-inv" (ns/tnetstring-validate-range v 4 3 100 3 100 0 (forged-scratch (ns/tnetstring-work-len 3) x 3)) -1 -1)
+      (check-rc-off "fspan-c-neg" (ns/netstring-validate-range v -1 4 100 100 (forged-fill 10 x)) -1 -1)
+      (check-rc-off "fspan-s-past" (ns/netstring-seq-validate-range v 0 99 100 100 10 (forged-fill 10 x)) -1 -1)
+      (let* (((a !i64-vec) (ns/tnetstring-next-item-range v -1 4 3 (forged-scratch (ns/tnetstring-item-len 3) x 3)))
+             ((b !i64-vec) (ns/tnetstring-next-item-range v 0 99 3 (forged-scratch (ns/tnetstring-item-len 3) x 3)))
+             ((c !i64-vec) (ns/tnetstring-next-item-range v 5 4 3 (forged-scratch (ns/tnetstring-item-len 3) x 3)))
+             ((d !i64-vec) (ns/tnetstring-next-item-range v 4 4 3 (forged-scratch (ns/tnetstring-item-len 3) x 3)))
+             ((e !i64-vec) (ns/netstring-next-range v -1 4 100 (forged-fill 4 x))))
+        (progn
+          (check-item-all "fspan-i-neg" a -1 -1 -1 -1 -1 -1 -1 -1 -1)
+          (check-item-all "fspan-i-past" b -1 -1 -1 -1 -1 -1 -1 -1 -1)
+          (check-item-all "fspan-i-inv" c -1 -1 -1 -1 -1 -1 -1 -1 -1)
+          (check-item-all "fspan-i-empty" d -1 -1 -1 -1 -1 -3 -1 -1 4)
+          (check-eq "fspan-sc-neg" (i64-vec-ref e 3) -1)))
+      0)))
+
 ;; Cursor and emitter branches, nested counts, and every error message.
 (def- test-cursor-emitter-branches () -> i64
   (progn
@@ -1267,10 +1507,14 @@
 (def gc-planted ((n i64)) -> i64 (planted-loop n 0))
 
 ;; Reuse probe spin: every zero-GC export, a strict heapsort duplicate check
-;; on a mixed-length dict in a reused tail, plus forged-wide-slot reads.
+;; on a mixed-length dict in a reused tail, plus forged-wide-slot reads. The
+;; `2^60`-filled work and item buffers go through the validator and cursor
+;; every round too, since a refusal leaves slot 10 wide, so the raw
+;; allocated-depth guard has to stay unboxed to keep the delta at 0 B.
 (def- spin-loop ((src &u8-vec) (uint &u8-vec) (dict &u8-vec) (out !u8-vec) (m !i64-vec) (w !i64-vec)
                  (sc !i64-vec) (it !i64-vec) (o2 !u8-vec) (o3 !u8-vec)
-                 (o4 !u8-vec) (o5 !u8-vec) (mx &i64-vec) (n i64) (acc i64)) -> i64
+                 (o4 !u8-vec) (o5 !u8-vec) (mx &i64-vec) (fw !i64-vec) (fi !i64-vec)
+                 (n i64) (acc i64)) -> i64
   (if (fx<= n 0)
     acc
     (let* (((out !u8-vec) (ns/netstring-encode-into out 0 src 0 5))
@@ -1292,10 +1536,14 @@
            ((o5 !u8-vec) (ns/tnetstring-encode-null-into o5 0))
            (f1 (ns/tnetstring-meta-rc mx))
            (f2 (ns/tnetstring-meta-err-offset mx))
-           (f3 (ns/tnetstring-meta-consumed mx)))
+           (f3 (ns/tnetstring-meta-consumed mx))
+           ((fw !i64-vec) (ns/tnetstring-validate-range uint 0 7 100 4 10 0 fw))
+           (f4 (i64-vec-ref fw 8))
+           ((fi !i64-vec) (ns/tnetstring-next-item-range uint 0 7 4 fi))
+           (f5 (i64-vec-ref fi 5)))
       (if (and (fx= rc1 0) (fx= rc2 0) (fx= rc3 0) (fx= rc4 0) (fx= rc5 0) (fx= rc6 0)
-               (fx= f1 -1) (fx= f2 -1) (fx= f3 -1))
-        (spin-loop src uint dict out m w sc it o2 o3 o4 o5 mx (fx- n 1) (fx+ acc 1))
+               (fx= f1 -1) (fx= f2 -1) (fx= f3 -1) (fx= f4 -1) (fx= f5 -1))
+        (spin-loop src uint dict out m w sc it o2 o3 o4 o5 mx fw fi (fx- n 1) (fx+ acc 1))
         -1))))
 
 ;; Zero-alloc reuse probe entry. Setup does not depend on `n`, exactly `n`
@@ -1314,7 +1562,10 @@
                (ns/tnetstring-scan-new)
                (ns/tnetstring-item-new 4)
                (u8-vec-make 8 0) (u8-vec-make 8 0) (u8-vec-make 8 0) (u8-vec-make 8 0)
-               mx n 100000)))
+               mx
+               (i64-vec-make (ns/tnetstring-work-len 4) 1152921504606846976)
+               (i64-vec-make (ns/tnetstring-item-len 4) 1152921504606846976)
+               n 100000)))
 
 ;; Entry point returning exact pass marker.
 (def main () -> str
@@ -1332,6 +1583,8 @@
     (test-encoders)
     (test-scalar-branches)
     (test-arg-branches)
+    (test-forged-work)
+    (test-forged-depth-span)
     (test-cursor-emitter-branches)
     (test-scale-correctness)
     (check-eq "gc-probe-10k" (gc-probe 10000) 110000)

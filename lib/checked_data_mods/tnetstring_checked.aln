@@ -68,6 +68,14 @@
 ;;; Every public slot accessor guards raw `i64-vec` slots with unboxed `u64<` raw
 ;;; reads so forged wide (non-fixnum) slots return `-1` without boxing and without
 ;;; allocation (verified by a 9,999-round forged-wide-slot GC64K exact 0 B probe).
+;;; Slot `10` is the only caller-supplied slot the validator and the item cursor
+;;; ever read, because each call writes slots `0..9` before it touches them,
+;;; pushes all four slots of a stack frame before reading that frame, and
+;;; records both slots of a key pair before the tail sort can reach it. A raw
+;;; unboxed `u64<=` guard therefore admits slot `10` only when it holds a depth
+;;; a constructor could have written (`0..64`); negative, oversized and wide
+;;; values alike fail closed with `-1`, so no forged work or item buffer can
+;;; trap a fixnum operation or overflow the key-tail arithmetic.
 ;;;
 ;;; Classic work buffer (10 slots, `tnetstring-work-new` / `tnetstring-meta-new`):
 ;;;   [0] consumed bytes (`next - start` on success, `-1` on error)
@@ -91,8 +99,10 @@
 ;;; size is `tnetstring-work-len max-depth = 11 + 4 * max-depth + 2048` (1024
 ;;; key pairs, or
 ;;; `-1` when refused); `tnetstring-work-len-items max-depth max-items` sizes the
-;;; table for large strict dicts. Buffers MUST come from these ctors; hand-made
-;;; buffers fail closed with `-1`.
+;;; table for large strict dicts. Buffers MUST come from these ctors; a slot `10`
+;;; outside `0..64` or below the requested `max-depth` fails closed with `-1`,
+;;; while a larger in-range depth in a buffer sized only for the request
+;;; still leaves the short key tail to refuse strict keys with `-15`.
 ;;;
 ;;; Classic cursor output (4 slots, `tnetstring-scan-new`):
 ;;;   [0] payload start, [1] payload end, [2] next pos, [3] rc (`0` ok, `-1..-17` error).
@@ -115,7 +125,7 @@
 ;;; `2 = allow-trailing-bytes` (stop after root, allow bytes to `end`).
 ;;;
 ;;; Error codes (`0` ok, `-1..-17` error; first failure wins, offsets absolute):
-;;;   -1  bad span, budgets, flags, or short work/item buffer (offset `-1` only here)
+;;;   -1  bad span, budgets, flags, short buffer, or forged depth (offset `-1` only here)
 ;;;   -2  `max-len` exceeded (offset `start + max-len`, checked before syntax)
 ;;;   -3  empty input or truncated valid prefix needing more bytes (offset `end`;
 ;;;       empty `start == end` gives offset `start == end`; a child prefix cut
@@ -237,6 +247,13 @@
   ;; Fresh item output buffer sized for large strict items (10 slots when refused).
   (def tnetstring-item-new-items ((max-depth i64) (max-items i64)) -> !i64-vec
     (tnetstring-work-new-items max-depth max-items))
+  ;; Allocated depth in slot 10, admitted only as a constructor value `0..64`.
+  ;; The unboxed `u64<=` read never boxes a forged slot, and it rejects every
+  ;; negative, oversized or wide value at once (`-1`), since negatives read as
+  ;; huge unsigned values. Callers compare the result against `max-depth`, so
+  ;; `-1` refuses even depth 0, and `11 + 4 * depth` cannot overflow.
+  (def- alloc-depth ((m &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len m) 11) (u64<= (i64-vec-ref m 10) 64)) (i64-vec-ref m 10) -1))
   ;; Non-negative slot read with unboxed `u64<` raw guard (no boxing on forged slots).
   (def- raw-nonneg ((m &i64-vec) (slot i64)) -> i64
     (if (and (fx>= (i64-vec-len m) 10) (fx>= slot 0) (fx<= slot 9) (u64< (i64-vec-ref m slot) 1152921504606846976))
@@ -728,14 +745,14 @@
   (def- tnet-validate-core
     ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-items i64) (flags i64) (w !i64-vec)) ->
     !i64-vec
-    (let ((need (tnetstring-work-len max-depth)))
+    (let* ((need (tnetstring-work-len max-depth)) (alloc (alloc-depth w)))
       (cond ((fx< (i64-vec-len w) 11) (clear-short w))
-        ((or (fx< need 11) (fx< (i64-vec-len w) need) (fx> max-depth (get-i64 w 10))) (meta-fail w -1 -1))
+        ((or (fx< need 11) (fx< (i64-vec-len w) need) (fx> max-depth alloc)) (meta-fail w -1 -1))
         ((or (not (check-bounds (u8-vec-len buf) start end)) (fx< max-len 0) (fx< max-items 0)
            (not (tnet-flags-valid? flags))) (meta-fail w -1 -1))
         ((fx> (fx- end start) max-len) (meta-fail w -2 (fx+ start max-len)))
         ((fx= start end) (fail-packed w (fault end 3)))
-        (t (let* ((tailBase (fx+ 11 (fx* (get-i64 w 10) 4))) (tailSize (fx- (i64-vec-len w) tailBase))
+        (t (let* ((tailBase (fx+ 11 (fx* alloc 4))) (tailSize (fx- (i64-vec-len w) tailBase))
                    (kcap (if (fx< tailSize 0) 0 (fx/ tailSize 2)))
                    ((w0 !i64-vec) (meta-write w 0 0 0 -1 -1 -1 0 0 0 -1))
                    ((w1 !i64-vec) (tnet-loop buf start start end 0 0 max-depth max-items flags tailBase kcap 0 w0
@@ -755,7 +772,7 @@
   (def tnetstring-next-item-range ((buf &u8-vec) (pos i64) (end i64) (max-depth i64) (out !i64-vec)) -> !i64-vec
     (let ((need (tnetstring-item-len max-depth)))
       (cond ((fx< (i64-vec-len out) 11) (clear-short out))
-        ((or (fx< need 11) (fx< (i64-vec-len out) need) (fx> max-depth (get-i64 out 10))
+        ((or (fx< need 11) (fx< (i64-vec-len out) need) (fx> max-depth (alloc-depth out))
            (not (check-bounds (u8-vec-len buf) pos end))) (item-fail out -1 -1))
         ((fx>= pos end) (item-fail out -3 end))
         (t (let ((plen (parse-len buf pos end)))
