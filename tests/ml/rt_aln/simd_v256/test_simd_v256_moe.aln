@@ -1,0 +1,1501 @@
+;;; Pure-Alien suite for ext/ml/rt_aln/cpu/simd/v256/simd_v256_moe.als, discovered by tests/ml/run_ml_tests.aln rt_aln.
+;;; Every reference value is computed here in f64 or taken from exact bits; no C is compiled.
+;;;
+;;; Each optimization level is loaded twice: a native copy and a copy forced to the scalar path. Both run every check.
+;;; Environment:
+;;;   ALIEN_NO_AVX2            any non-empty value, "0" included, keeps the native copy on the scalar path
+;;;   ALIEN_V256_ZERO_PROBE=1  treats the host as one without AVX2: scalar checks run, AVX2-only parts print [SKIP]
+;;;   ALIEN_V256_MOE_FAULTS=0  leaves out the planted faults (they are also left out under Valgrind)
+;;;   ALIEN_V256_MOE_BENCH=1   adds the 1-thread and 8-thread benchmark
+
+(import cpu.thread_pool :as tp)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-clear-fp "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-test-fp "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-alarm "alarm" ((seconds i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; One loaded kernel library and the path it is expected to take.
+(struct Api (lib i64) (wide bool) (gather i64) (combine i64) (router i64) (overlap i64) (init i64) (has i64))
+
+;; ---- Basics ----
+
+;; Stops the suite, or fails the current forked child, unless ok holds.
+(def- must! ((ok bool) (why str)) -> i64
+  (if ok 0 (error (cat "simd_v256_moe: " why))))
+
+;; Runs a build step and returns its stdout; a nonzero exit stops the suite with the output.
+(def- step! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-timeout 120 nil argv "")))
+    (must! (fx= (at r 0) 0) (cat (car argv) ": " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; Prints one line and returns 0, so that a report can end a check.
+(def- say! ((line str)) -> i64 !io (progn (print line) 0))
+
+;; Value of an environment variable, or nil when it is unset. An empty value stays "".
+(def- env ((name str)) -> (? str) !ffi
+  (let ((p (c-getenv name)))
+    (if (= p 0) nil (ffi-read-cstr p 65536))))
+
+;; Element access for f32 values and for raw 32-bit words.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+(def- u32@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+(def- u32! ((p i64) (i i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* i 4) (if (fx> v 2147483647) (fx- v 4294967296) v)) 0))
+
+;; f32 bit patterns used below.
+(def- qnan () -> i64 2143289344)
+(def- pinf () -> i64 2139095040)
+(def- ninf () -> i64 4286578688)
+(def- fmax () -> i64 2139095039)
+(def- two38 () -> i64 2132178585)
+
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; a <= b, and false when either is NaN.
+(def- at-most? ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+(def- min-i ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Elements covered by r rows of c columns at stride ld.
+(def- extent ((r i64) (c i64) (ld i64)) -> i64
+  (if (or (fx= r 0) (fx= c 0)) 0 (fx+ (fx* (fx- r 1) ld) c)))
+
+;; Hashes a coordinate to 32 bits.
+(def- mix32 ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; ---- Buffers ----
+
+;; Bytes of whole pages that hold n 4-byte elements.
+(def- body-bytes ((n i64)) -> i64 !ffi
+  (let ((page (c-sysconf 30))) (fx* page (fx+ 1 (fx/ (fx* n 4) page)))))
+
+;; Allocates n 4-byte elements. Side 0 is an exact calloc block, which Valgrind can watch. Side 1 ends the buffer at a
+;; PROT_NONE page and side -1 starts it right after one, so a one-element overrun faults at that end.
+(def- alloc! ((n i64) (side i64)) -> i64 !ffi
+  (if (fx= side 0)
+    (let ((p (c-calloc (if (fx< n 1) 1 n) 4))) (must! (not (= p 0)) "calloc") p)
+    (let* ((page (c-sysconf 30)) (body (body-bytes n)) (p (c-mmap 0 (fx+ body (fx* 2 page)) 0 34 -1 0)))
+      (must! (not (or (= p -1) (= p 18446744073709551615))) "mmap")
+      (must! (fx= (c-mprotect (fx+ p page) body 3) 0) "mprotect")
+      (if (fx> side 0) (fx- (fx+ p (fx+ page body)) (fx* n 4)) (fx+ p page)))))
+
+;; Releases a buffer from alloc! with the same n and side.
+(def- release! ((p i64) (n i64) (side i64)) -> i64 !ffi
+  (if (fx= side 0) (progn (c-free p) 0)
+    (let* ((page (c-sysconf 30)) (body (body-bytes n)) (live (if (fx> side 0) (fx- (fx+ p (fx* n 4)) body) p)))
+      (must! (fx= (c-munmap (fx- live page) (fx+ body (fx* 2 page))) 0) "munmap"))))
+
+;; Frees plain blocks.
+(def- free-all! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Stores one word in elements [i, n).
+(def- fill! ((p i64) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (u32! p i v) (fill! p (fx+ i 1) n v))))
+
+;; Stores one f32 value in elements [i, n).
+(def- splat! ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! p i v) (splat! p (fx+ i 1) n v))))
+
+;; Stores pseudo-random f32 values in [-scale, scale).
+(def- noise! ((p i64) (i i64) (n i64) (seed i64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (f32! p i (f64* scale (f64- (f64/ (f64 (fxand (mix32 (fx+ i seed)) 1048575)) 524288.0) 1.0)))
+           (noise! p (fx+ i 1) n seed scale))))
+
+;; Stores pseudo-random words below bound; a bound of 2^32 covers every bit pattern, NaN payloads included.
+(def- words! ((p i64) (i i64) (n i64) (seed i64) (bound i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (u32! p i (fxmod (mix32 (fx+ i seed)) bound)) (words! p (fx+ i 1) n seed bound))))
+
+;; Stores the words in vs from element i on.
+(def- put-words! ((p i64) (i i64) (vs (list i64))) -> i64 !ffi
+  (if (null vs) 0 (progn (u32! p i (car vs)) (put-words! p (fx+ i 1) (cdr vs)))))
+
+;; Stores the f32 values in vs from element i on.
+(def- put-f32s! ((p i64) (i i64) (vs (list f64))) -> i64 !ffi
+  (if (null vs) 0 (progn (f32! p i (car vs)) (put-f32s! p (fx+ i 1) (cdr vs)))))
+
+;; True when elements [i, n) all hold the word v.
+(def- all-words? ((p i64) (i i64) (n i64) (v i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (u32@ p i) v) (all-words? p (fx+ i 1) n v))))
+
+;; ---- Kernel calls ----
+
+;; Pointers and lengths travel as u64, so the validation checks can pass any address or length.
+(def- gather! ((api Api) (rows i64) (d i64) (dst int) (dlen int) (src int) (slen int) (lds i64) (idx int) (e i64)
+               (ldst i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 u64 u64 u64 u64 i64 u64 i64 i64) -> i64)
+             (api-gather api) rows d dst dlen src slen lds idx e ldst))
+
+(def- combine! ((api Api) (rows i64) (d i64) (out int) (olen int) (ldo i64) (eo int) (elen int) (lde i64) (w int)
+                (wlen int) (slot int) (k i64) (e i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 u64 u64 i64 u64 u64 i64 u64 u64 u64 i64 i64) -> i64)
+             (api-combine api) rows d out olen ldo eo elen lde w wlen slot k e))
+
+(def- router! ((api Api) (rows i64) (e i64) (k i64) (renorm i64) (scores int) (slen int) (probs int) (plen int)
+               (tidx int) (slot int) (tmp int) (tlen int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 u64 u64 u64 u64 u64 u64 u64 u64) -> i64)
+             (api-router api) rows e k renorm scores slen probs plen tidx slot tmp tlen))
+
+(def- overlap ((api Api) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-overlap api) a an b bn))
+
+(def- init! ((api Api) (off i64)) -> i64 !ffi (call-c-fn (c-fn (i64) -> i64) (api-init api) off))
+(def- has-avx2 ((api Api)) -> i64 !ffi (call-c-fn (c-fn () -> i64) (api-has api)))
+
+;; Resolves one exported symbol.
+(def- sym! ((lib i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym lib name))) (must! (not (= p 0)) (cat "missing symbol " name)) p))
+
+;; Loads a library file and initializes it. A fresh copy must start on the scalar path, and init must select exactly the
+;; path that wide names.
+(def- open! ((so str) (wide bool)) -> Api !ffi
+  (let ((h (c-dlopen so 2)))
+    (must! (not (= h 0)) (cat "dlopen " so))
+    (let ((api (make-api h wide (sym! h "v256_moe_gather_rows_f32") (sym! h "v256_moe_weighted_combine_f32")
+                         (sym! h "v256_moe_router_topk_softmax_f32") (sym! h "v256_moe_check_overlap")
+                         (sym! h "v256_moe_init") (sym! h "v256_moe_has_avx2"))))
+      (must! (fx= (has-avx2 api) 0) "has_avx2 must be 0 before init")
+      (must! (fx= (init! api (if wide 0 1)) 0) "init must return 0")
+      (must! (fx= (has-avx2 api) (if wide 1 0)) (cat "has_avx2 must be " (if wide "1" "0") " after init"))
+      api)))
+
+(def- close! ((api Api)) -> i64 !ffi (must! (fx= (c-dlclose (api-lib api)) 0) "dlclose"))
+
+;; ---- Gather ----
+
+;; Checks every element of dst bit for bit: gathered lanes against src, padding against the prefill.
+(def- gather-same! ((dst i64) (src i64) (idx i64) (i i64) (n i64) (d i64) (lds i64) (ldst i64) (pad i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((row (fx/ i ldst)) (j (fxmod i ldst))
+           (want (if (fx< j d) (u32@ src (fx+ (fx* (u32@ idx row) lds) j)) pad)))
+      (must! (fx= (u32@ dst i) want) (cat "gather D=" (str d) " row " (str row) " lane " (str j)))
+      (gather-same! dst src idx (fx+ i 1) n d lds ldst pad))))
+
+;; One gather of random bit patterns with different strides, each buffer exactly as long as its extent.
+(def- gather-case! ((api Api) (rows i64) (d i64) (e i64) (side i64)) -> i64 !ffi
+  (let* ((lds (fx+ d 2)) (ldst (fx+ d 3)) (sn (extent e d lds)) (dn (extent rows d ldst))
+         (src (alloc! sn side)) (dst (alloc! dn side)) (idx (alloc! rows side)))
+    (words! src 0 sn (fx+ d 41) 4294967296)
+    (words! idx 0 rows (fx+ d 97) e)
+    (fill! dst 0 dn 1515870810)
+    (must! (fx= (gather! api rows d dst dn src sn lds idx e ldst) 0) (cat "gather D=" (str d) " must return 0"))
+    (gather-same! dst src idx 0 dn d lds ldst 1515870810)
+    (release! src sn side) (release! dst dn side) (release! idx rows side)))
+
+(def- gather-shapes! ((api Api) (ds (list i64)) (side i64)) -> i64 !ffi
+  (if (null ds) 0
+    (progn (gather-case! api 3 (car ds) 8 side) (gather-case! api 1 (car ds) 1 side)
+           (gather-shapes! api (cdr ds) side))))
+
+;; True when p and q hold the same n words.
+(def- same-words? ((p i64) (q i64) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (u32@ p i) (u32@ q i)) (same-words? p q (fx+ i 1) n))))
+
+;; One gather of 3 rows inside a single buffer of 4 rows at stride 36, with dst shift elements after src. rc is the
+;; required status. The buffer must never change: an accepted call copies each row onto itself.
+(def- in-place! ((api Api) (d i64) (rows (list i64)) (shift i64) (ldst i64) (rc i64)) -> i64 !ffi
+  (let ((p (alloc! 160 0)) (q (alloc! 160 0)) (idx (alloc! 3 0)))
+    (words! p 0 160 5 4294967296)
+    (words! q 0 160 5 4294967296)
+    (put-words! idx 0 rows)
+    (must! (fx= (gather! api 3 d (fx+ p (fx* 4 shift)) (fx- 160 shift) p 160 36 idx 4 ldst) rc)
+           (cat "in-place gather D=" (str d) " idx=" (str rows) " shift=" (str shift) " ldst=" (str ldst)))
+    (must! (same-words? p q 0 160) "in-place gather changed the buffer")
+    (free-all! (list p q idx))))
+
+;; Only the identity table with equal strides may run in place, on either side of the width cutoff.
+(def- in-place-rules! ((api Api) (ds (list i64))) -> i64 !ffi
+  (if (null ds) 0
+    (let ((d (car ds)))
+      (in-place! api d (list 0 1 2) 0 36 0)
+      (in-place! api d (list 1 1 2) 0 36 -1)
+      (in-place! api d (list 0 2 1) 0 36 -1)
+      (in-place! api d (list 0 1 3) 0 36 -1)
+      (in-place! api d (list 0 1 2) 0 37 -1)
+      (in-place! api d (list 0 1 2) 1 36 -1)
+      (in-place-rules! api (cdr ds)))))
+
+;; ---- Weighted combine ----
+
+;; f64 sum over k of the terms of one lane, or of their magnitudes.
+(def- dot ((eo i64) (w i64) (slot i64) (base i64) (k i64) (lde i64) (j i64) (q i64) (mags bool) (acc f64)) -> f64 !ffi
+  (if (fx>= q k) acc
+    (let ((v (f64* (f32@ w (fx+ base q)) (f32@ eo (fx+ (fx* (u32@ slot (fx+ base q)) lde) j)))))
+      (dot eo w slot base k lde j (fx+ q 1) mags (f64+ acc (if mags (absf v) v))))))
+
+;; Checks every element of out: lanes within 1e-6 of the sum of |terms|, padding equal to the 7.0 prefill.
+(def- combine-close! ((out i64) (eo i64) (w i64) (slot i64) (i i64) (n i64) (d i64) (k i64) (ldo i64) (lde i64))
+  -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((row (fx/ i ldo)) (j (fxmod i ldo)) (got (f32@ out i)) (base (fx* row k)))
+      (must! (if (fx< j d)
+               (at-most? (absf (f64- got (dot eo w slot base k lde j 0 nil 0.0)))
+                      (f64* 1.0e-6 (dot eo w slot base k lde j 0 t 0.0)))
+               (f64= got 7.0))
+             (cat "combine D=" (str d) " K=" (str k) " row " (str row) " lane " (str j) " is " (str got)))
+      (combine-close! out eo w slot (fx+ i 1) n d k ldo lde))))
+
+;; One combine of random values. The finite 7.0 prefill makes a skipped clear visible, which NaN would hide behind the
+;; repair pass.
+(def- combine-case! ((api Api) (rows i64) (d i64) (k i64) (e i64) (side i64)) -> i64 !ffi
+  (let* ((ldo (fx+ d 3)) (lde (fx+ d 1)) (on (extent rows d ldo)) (en (extent e d lde)) (wn (fx* rows k))
+         (out (alloc! on side)) (eo (alloc! en side)) (w (alloc! wn side)) (slot (alloc! wn side)))
+    (noise! eo 0 en (fx+ d 43) 2.0)
+    (noise! w 0 wn (fx+ k 47) 1.5)
+    (words! slot 0 wn (fx+ d 59) e)
+    (splat! out 0 on 7.0)
+    (must! (fx= (combine! api rows d out on ldo eo en lde w wn slot k e) 0) (cat "combine D=" (str d) " must return 0"))
+    (combine-close! out eo w slot 0 on d k ldo lde)
+    (release! out on side) (release! eo en side) (release! w wn side) (release! slot wn side)))
+
+(def- combine-shapes! ((api Api) (ds (list i64)) (side i64)) -> i64 !ffi
+  (if (null ds) 0
+    (let ((d (car ds)))
+      (combine-case! api 3 d 1 8 side) (combine-case! api 2 d 2 2 side)
+      (combine-case! api 3 d 4 8 side) (combine-case! api 1 d 8 8 side)
+      (combine-shapes! api (cdr ds) side))))
+
+;; A lane with chosen f32 bits per expert, and the bits it must produce in row 0 and row 1. The quiet-NaN pattern as a
+;; result stands for any NaN.
+(struct Lane (at i64) (terms (list i64)) (want0 i64) (want1 i64))
+
+;; Writes the expert values of one lane.
+(def- put-terms! ((eo i64) (lde i64) (at i64) (terms (list i64))) -> i64 !ffi
+  (if (null terms) 0 (progn (u32! eo at (car terms)) (put-terms! eo lde (fx+ at lde) (cdr terms)))))
+
+(def- put-lanes! ((eo i64) (lde i64) (lanes (list Lane))) -> i64 !ffi
+  (if (null lanes) 0
+    (progn (put-terms! eo lde (lane-at (car lanes)) (lane-terms (car lanes))) (put-lanes! eo lde (cdr lanes)))))
+
+;; Required bits of lane j in the given row: those of a chosen lane, or other for the rest.
+(def- lane-want ((lanes (list Lane)) (j i64) (row i64) (other i64)) -> i64
+  (cond ((null lanes) other)
+        ((fx= (lane-at (car lanes)) j) (if (fx= row 0) (lane-want0 (car lanes)) (lane-want1 (car lanes))))
+        (t (lane-want (cdr lanes) j row other))))
+
+(def- same-bits? ((got i64) (want i64)) -> bool
+  (if (fx= want (qnan)) (fx> (fxand got 2147483647) (pinf)) (fx= got want)))
+
+(def- lanes-exact! ((out i64) (i i64) (n i64) (d i64) (ldo i64) (lanes (list Lane)) (other0 i64) (other1 i64) (label str))
+  -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((row (fx/ i ldo)) (j (fxmod i ldo))
+           (want (if (fx< j d) (lane-want lanes j row (if (fx= row 0) other0 other1)) 1088421888)))
+      (must! (same-bits? (u32@ out i) want)
+             (cat label " D=" (str d) " row " (str row) " lane " (str j) " bits " (str (u32@ out i)) " want " (str want)))
+      (lanes-exact! out (fx+ i 1) n d ldo lanes other0 other1 label))))
+
+;; Combines two strided rows with separate weight rows and checks every output bit. Lanes that aren't chosen hold 1.0
+;; for every expert, so their result is the exact weight sum. Padding must keep the 7.0 prefill.
+(def- exact-rows! ((api Api) (d i64) (lanes (list Lane)) (w0 (list f64)) (w1 (list f64)) (other0 f64) (other1 f64)
+                   (label str)) -> i64 !ffi
+  (let* ((k (len w0)) (ldo (fx+ d 3)) (lde (fx+ d 1)) (on (extent 2 d ldo)) (en (extent k d lde)) (kk (fx* 2 k))
+         (out (alloc! on 0)) (eo (alloc! en 0)) (w (alloc! kk 0)) (slot (alloc! kk 0)))
+    (splat! out 0 on 7.0)
+    (splat! eo 0 en 1.0)
+    (put-lanes! eo lde lanes)
+    (put-f32s! w 0 w0)
+    (put-f32s! w k w1)
+    (let ((ids (range-list 0 k))) (put-words! slot 0 ids) (put-words! slot k ids))
+    (c-clear-fp 4)
+    (must! (fx= (combine! api 2 d out on ldo eo en lde w kk slot k k) 0) (cat label " must return 0"))
+    (must! (fx= (c-test-fp 4) 0) (cat label " raised FE_DIVBYZERO"))
+    (lanes-exact! out 0 on d ldo lanes (f64->f32-bits other0) (f64->f32-bits other1) label)
+    (free-all! (list out eo w slot))))
+
+(def- range-list ((i i64) (n i64)) -> (list i64)
+  (if (fx>= i n) nil (cons i (range-list (fx+ i 1) n))))
+
+;; Every lane in turn, over 32-lane blocks, 8-lane blocks and the scalar tail:
+;;   overflow   2e38 + 2e38 - 2e38 passes through Inf in row 1 and must come back as 2e38. The next lane adds
+;;              2^24 + 1 + 1, whose f32 result 2^24 differs from the exact 2^24 + 2, so a repair that also rewrote finite
+;;              lanes would show. Row 0 has half weights and no overflow, so repairing with row 0's weights would show too.
+;;   cancel     2e38 + 2e38 - 2 * 2e38 + 1. Multiply-then-add lanes reach Inf - Inf = NaN, fused lanes stay at Inf, and
+;;              the exact sum is 1.
+;;   inputs     Inf stays Inf, NaN stays NaN, and Inf - Inf is NaN, with finite neighbours unchanged.
+(def- repair-lanes! ((api Api) (d i64) (j i64)) -> i64 !ffi
+  (if (fx>= j d) 0
+    (let ((next (fxmod (fx+ j 1) d)) (after (fxmod (fx+ j 2) d)) (neg (fx+ (two38) 2147483648)))
+      (exact-rows! api d (list (make-lane j (list (two38) (two38) neg) 2123789977 (two38))
+                               (make-lane next (list 1266679808 1065353216 1065353216) 1258291200 1266679808))
+                   (list 0.5 0.5 0.5) (list 1.0 1.0 1.0) 1.5 3.0 "overflow repair")
+      (exact-rows! api d (list (make-lane j (list (two38) (two38) neg 1065353216) 1065353216 1065353216))
+                   (list 0.5 0.5 1.0 1.0) (list 1.0 1.0 2.0 1.0) 3.0 5.0 "cancelling repair")
+      (exact-rows! api d (list (make-lane j (list (pinf) 1065353216) (pinf) (pinf))
+                               (make-lane next (list 1065353216 2139095041) (qnan) (qnan))
+                               (make-lane after (list (pinf) (ninf)) (qnan) (qnan)))
+                   (list 1.0 1.0) (list 2.0 1.0) 2.0 3.0 "non-finite inputs")
+      (repair-lanes! api d (fx+ j 1)))))
+
+;; Both signs of both rounding bands, at every lane offset. FLT_MAX + 2^127 - 2^127 + 2^102 lies between FLT_MAX and the
+;; midpoint and rounds to FLT_MAX; with 2^103 it is the midpoint itself and becomes Inf. Row 0 keeps only the first term,
+;; so FLT_MAX also has to pass through a plain combine.
+(def- rounding-bands! ((api Api) (d i64) (j i64)) -> i64 !ffi
+  (if (fx> (fx+ j 4) d) 0
+    (let ((nmax 4286578687) (big 2130706432) (nbig 4278190080) (ones (list 1.0 1.0 1.0 1.0)))
+      (exact-rows! api d (list (make-lane j (list (fmax) big nbig 1920991232) (fmax) (fmax))
+                               (make-lane (fx+ j 1) (list nmax nbig big 4068474880) nmax nmax)
+                               (make-lane (fx+ j 2) (list (fmax) big nbig 1929379840) (fmax) (pinf))
+                               (make-lane (fx+ j 3) (list nmax nbig big 4076863488) nmax (ninf)))
+                   (list 1.0 0.0 0.0 0.0) ones 1.0 4.0 "rounding band")
+      (rounding-bands! api d (fx+ j 1)))))
+
+;; The repair sweeps at each width, an infinite weight that must not raise FE_INVALID anywhere, and K = 0.
+(def- combine-exact! ((api Api) (ds (list i64))) -> i64 !ffi
+  (if (null ds) 0
+    (let ((d (car ds)))
+      (repair-lanes! api d 0)
+      (rounding-bands! api d 0)
+      (c-clear-fp 5)
+      (exact-rows! api d nil (list 1.0) (list (f32-bits->f64 (pinf))) 1.0 (f32-bits->f64 (pinf)) "infinite weight")
+      (must! (fx= (c-test-fp 5) 0) "infinite weight raised FE_INVALID")
+      (exact-rows! api d nil nil nil 0.0 0.0 "K = 0")
+      (combine-exact! api (cdr ds)))))
+
+;; ---- Router ----
+
+;; v * 2^k by repeated doubling or halving.
+(def- scale2 ((v f64) (k i64)) -> f64
+  (cond ((fx= k 0) v)
+        ((fx> k 0) (scale2 (f64* v 2.0) (fx- k 1)))
+        (t (scale2 (f64* v 0.5) (fx+ k 1)))))
+
+;; Horner form of the Taylor series of e^r down from term n.
+(def- exp-poly ((r f64) (n i64) (acc f64)) -> f64
+  (if (fx= n 0) acc (exp-poly r (fx- n 1) (f64+ 1.0 (f64/ (f64* r acc) (f64 n))))))
+
+;; e^z in f64 for z <= 0. Fourteen terms on |r| <= ln2 / 2 reach f64 precision, far past the kernel's degree 6.
+(def- exp64 ((z f64)) -> f64
+  (if (f64< z -700.0) 0.0
+    (let ((k (f64->int (f64- (f64* z 1.4426950408889634) 0.5))))
+      (scale2 (exp-poly (f64- z (f64* (f64 k) 0.6931471805599453)) 14 1.0) k))))
+
+(def- top-score ((sc i64) (b i64) (j i64) (e i64) (m f64)) -> f64 !ffi
+  (if (fx>= j e) m (let ((v (f32@ sc (fx+ b j)))) (top-score sc b (fx+ j 1) e (if (f64> v m) v m)))))
+
+;; Stores e^(score - top) for one token in the f64 buffer ex and returns the sum.
+(def- exps! ((ex i64) (sc i64) (b i64) (j i64) (e i64) (top f64) (sum f64)) -> f64 !ffi
+  (if (fx>= j e) sum
+    (let ((v (exp64 (f64- (f32@ sc (fx+ b j)) top))))
+      (ffi-write-f64 ex (fx* j 8) v)
+      (exps! ex sc b (fx+ j 1) e top (f64+ sum v)))))
+
+;; Best expert not yet marked in used; scanning upward keeps the lowest index among equal scores.
+(def- best-left ((sc i64) (b i64) (used i64) (j i64) (e i64) (best i64)) -> i64 !ffi
+  (if (fx>= j e) best
+    (best-left sc b used (fx+ j 1) e
+               (if (and (fx= (u32@ used j) 0) (or (fx< best 0) (f64> (f32@ sc (fx+ b j)) (f32@ sc (fx+ b best))))) j best))))
+
+;; Checks picks [q, k) of one token against repeated scans of the raw scores, marks them in used, and returns the sum of
+;; their exponentials.
+(def- picks! ((sc i64) (b i64) (e i64) (used i64) (tidx i64) (slot i64) (tb i64) (q i64) (k i64) (ex i64) (sum f64))
+  -> f64 !ffi
+  (if (fx>= q k) sum
+    (let ((want (best-left sc b used 0 e -1)))
+      (must! (and (fx= (u32@ tidx (fx+ tb q)) want) (fx= (u32@ slot (fx+ tb q)) want))
+             (cat "router E=" (str e) " K=" (str k) " pick " (str q) " is " (str (u32@ tidx (fx+ tb q))) " want " (str want)))
+      (u32! used want 1)
+      (picks! sc b e used tidx slot tb (fx+ q 1) k ex (f64+ sum (ffi-read-f64 ex (fx* want 8)))))))
+
+;; Relative error, or absolute error below the smallest normal f32. A NaN becomes infinite.
+(def- prob-err ((got f64) (want f64)) -> f64
+  (let ((a (absf (f64- got want))))
+    (cond ((not (f64= a a)) (f64/ 1.0 0.0))
+          ((f64< want 1.1754943508222875e-38) a)
+          (t (f64/ a want)))))
+
+(def- max-f ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Worst error over one token: probs against the renormalized reference, and tmp against the plain softmax.
+(def- probs-err ((pr i64) (b i64) (tmp i64) (mb i64) (ex i64) (used i64) (j i64) (e i64) (k i64) (sum f64) (psum f64)
+                 (worst f64)) -> f64 !ffi
+  (if (fx>= j e) worst
+    (let* ((v (ffi-read-f64 ex (fx* j 8))) (want (f64/ v (if (fx= (u32@ used j) 1) psum sum))))
+      (probs-err pr b tmp mb ex used (fx+ j 1) e k sum psum
+                 (max-f (max-f worst (prob-err (f32@ pr (fx+ b j)) want))
+                        (if (or (fx= k 0) (fx= tmp 0)) 0.0 (prob-err (f32@ tmp (fx+ mb j)) (f64/ v sum))))))))
+
+;; Checks every token of a finished router call and returns the worst probability error. Untouched parts of tmp must
+;; keep the prefill: the rows * K reserved words, or everything when K = 0. A tmp of 0 leaves tmp unchecked.
+(def- router-err ((sc i64) (pr i64) (tidx i64) (slot i64) (tmp i64) (row i64) (rows i64) (e i64) (k i64) (renorm i64)
+                  (worst f64)) -> f64 !ffi
+  (if (fx>= row rows)
+    (progn (must! (or (fx= tmp 0) (all-words? tmp 0 (if (fx= k 0) (fx* rows e) (fx* rows k)) 1515870810))
+                  "router wrote reserved tmp words")
+           worst)
+    (let* ((b (fx* row e)) (ex (c-calloc e 8)) (used (alloc! e 0)) (top (top-score sc b 1 e (f32@ sc b)))
+           (sum (exps! ex sc b 0 e top 0.0))
+           (psum (picks! sc b e used tidx slot (fx* row k) 0 k ex 0.0))
+           (err (probs-err pr b tmp (fx+ (fx* rows k) b) ex used 0 e k sum
+                           (if (or (fx> renorm 0) (fx= k e)) psum sum) worst)))
+      (free-all! (list ex used))
+      (router-err sc pr tidx slot tmp (fx+ row 1) rows e k renorm err))))
+
+;; Runs the router over the scores already in sc and returns the worst error.
+(def- route! ((api Api) (rows i64) (e i64) (k i64) (renorm i64) (sc i64) (side i64)) -> f64 !ffi
+  (let* ((n (fx* rows e)) (kn (fx* rows k)) (tn (fx+ n kn)) (pr (alloc! n side)) (tidx (alloc! kn side))
+         (slot (alloc! kn side)) (tmp (alloc! tn side)))
+    (fill! pr 0 n (qnan))
+    (fill! tidx 0 kn 4294967295)
+    (fill! slot 0 kn 4294967295)
+    (fill! tmp 0 tn 1515870810)
+    (must! (fx= (router! api rows e k renorm sc n pr n tidx slot tmp tn) 0) (cat "router E=" (str e) " must return 0"))
+    (let ((err (router-err sc pr tidx slot tmp 0 rows e k renorm 0.0)))
+      (release! pr n side) (release! tidx kn side) (release! slot kn side) (release! tmp tn side)
+      err)))
+
+;; One router shape on random scores in [-scale, scale), or on five distinct values when scale is 0, so ties are common.
+(def- router-case! ((api Api) (rows i64) (e i64) (k i64) (renorm i64) (side i64) (scale f64)) -> i64 !ffi
+  (let* ((n (fx* rows e)) (sc (alloc! n side)))
+    (noise! sc 0 n (fx+ e 61) (if (f64= scale 0.0) 2.5 scale))
+    (if (f64= scale 0.0) (round! sc 0 n) 0)
+    (let ((err (route! api rows e k renorm sc side)))
+      (must! (at-most? err 1.0e-5) (cat "router E=" (str e) " K=" (str k) " error " (str err)))
+      (release! sc n side))))
+
+(def- round! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! p i (f64 (f64->int (f32@ p i)))) (round! p (fx+ i 1) n))))
+
+(def- router-shapes! ((api Api) (es (list i64)) (side i64)) -> i64 !ffi
+  (if (null es) 0
+    (let ((e (car es)))
+      (router-case! api 2 e 0 1 side 3.0) (router-case! api 2 e 1 0 side 3.0)
+      (router-case! api 3 e (min-i e 2) 7 side 3.0) (router-case! api 1 e (min-i e 5) 1 side 200.0)
+      (router-case! api 2 e (min-i e 9) 0 side 0.0) (router-case! api 1 e e 0 side 3.0)
+      (router-shapes! api (cdr es) side))))
+
+;; One token with every lane at base except the given (lane . bits) overrides.
+(def- token! ((sc i64) (e i64) (base f64) (lanes (list (pair i64 i64)))) -> i64 !ffi
+  (splat! sc 0 e base)
+  (token-lanes! sc lanes))
+
+(def- token-lanes! ((sc i64) (lanes (list (pair i64 i64)))) -> i64 !ffi
+  (if (null lanes) 0 (progn (u32! sc (car (car lanes)) (cdr (car lanes))) (token-lanes! sc (cdr lanes)))))
+
+;; Finite tokens that random data won't reach: huge scores, one-ulp gaps at 1e30, underflow with distinct ranks, a lone
+;; maximum in the last lane, signed zeros that must tie, ascending scores, and a long tail that needs an f64 sum.
+(def- router-finite! ((api Api) (e i64)) -> i64 !ffi
+  (let ((sc (alloc! e 0)) (last (fx- e 1)))
+    (token! sc e 1.0e18 (list (cons 1 (f64->f32-bits 2.0e18))))
+    (finite-route! api e sc "huge scores")
+    (token! sc e 1.0e30 (list (cons last (fx+ 1 (f64->f32-bits 1.0e30)))))
+    (finite-route! api e sc "one ulp at 1e30")
+    (token! sc e -150.0 (list (cons 2 (f64->f32-bits 100.0)) (cons last (f64->f32-bits -50.0))))
+    (finite-route! api e sc "underflow keeps rank")
+    (token! sc e 0.0 (list (cons last (f64->f32-bits 100.0))))
+    (finite-route! api e sc "maximum in the last lane")
+    (fill! sc 0 e 2147483648)
+    (u32! sc last 0)
+    (finite-route! api e sc "signed zeros tie")
+    (fill! sc 0 e 2147483648)
+    (finite-route! api e sc "only negative zeros")
+    (token! sc e 0.0 (list (cons 0 (fmax)) (cons last 4286578687)))
+    (finite-route! api e sc "FLT_MAX range")
+    (token! sc e -17.0 (list (cons 0 0)))
+    (finite-route! api e sc "f64 denominator")
+    (ascending! sc 0 e)
+    (finite-route! api e sc "ascending scores")
+    (free-all! (list sc))))
+
+(def- ascending! ((sc i64) (i i64) (e i64)) -> i64 !ffi
+  (if (fx>= i e) 0 (progn (f32! sc i (f64* 0.01 (f64 i))) (ascending! sc (fx+ i 1) e))))
+
+(def- finite-route! ((api Api) (e i64) (sc i64) (label str)) -> i64 !ffi
+  (c-clear-fp 5)
+  (let ((err (max-f (route! api 1 e 3 0 sc 0) (route! api 1 e 0 0 sc 0))))
+    (must! (fx= (c-test-fp 5) 0) (cat label " raised FE_INVALID or FE_DIVBYZERO"))
+    (must! (at-most? err 1.0e-5) (cat label " E=" (str e) " error " (str err)))))
+
+(def- finite-tokens! ((api Api) (es (list i64))) -> i64 !ffi
+  (if (null es) 0 (progn (router-finite! api (car es)) (finite-tokens! api (cdr es)))))
+
+;; The exponential alone, at every reduced remainder and every exponent: 2,000 tokens of 9 lanes, with lane 0 at 0 and the
+;; rest walking down to -87.3. The kernel stays near 3.2e-7, and a dropped degree-6 term costs over 1.5e-6.
+(def- exp-tight! ((api Api)) -> i64 !ffi
+  (let* ((rows 2000) (n (fx* rows 9)) (sc (alloc! n 0)))
+    (walk! sc 0 n)
+    (let ((err (route! api rows 9 0 0 sc 0)))
+      (must! (at-most? err 5.0e-7) (cat "router exponential error " (str err) " is above 5e-7"))
+      (free-all! (list sc)))))
+
+(def- walk! ((sc i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (f32! sc i (if (fx= (fxmod i 9) 0) 0.0 (f64* -87.3 (f64/ (f64 i) (f64 n))))) (walk! sc (fx+ i 1) n))))
+
+;; Checks a token whose probabilities are exact: hot lanes hold hot, the rest cold, and the picks are given.
+(def- probs-exact! ((pr i64) (j i64) (e i64) (lanes (list i64)) (hot i64) (cold i64) (label str)) -> i64 !ffi
+  (if (fx>= j e) 0
+    (progn (must! (fx= (u32@ pr j) (if (null (member j lanes)) cold hot)) (cat label " E=" (str e) " probability " (str j)))
+           (probs-exact! pr (fx+ j 1) e lanes hot cold label))))
+
+;; One token with NaN or infinite scores at K = 2, without and with renorm, which must not change any of these results.
+(def- special! ((api Api) (e i64) (base f64) (lanes (list (pair i64 i64))) (hots (list i64)) (hot i64) (cold i64)
+                (pick0 i64) (pick1 i64) (tmp-kept bool) (label str)) -> i64 !ffi
+  (special-one! api e 0 base lanes hots hot cold pick0 pick1 tmp-kept label)
+  (special-one! api e 1 base lanes hots hot cold pick0 pick1 tmp-kept label))
+
+;; No exception flag may appear, signaling NaN included.
+(def- special-one! ((api Api) (e i64) (renorm i64) (base f64) (lanes (list (pair i64 i64)))
+                     (hots (list i64)) (hot i64) (cold i64) (pick0 i64) (pick1 i64) (tmp-kept bool) (label str)) -> i64 !ffi
+  (let* ((sc (alloc! e 0)) (pr (alloc! e 0)) (tidx (alloc! 2 0)) (slot (alloc! 2 0)) (tn (fx+ e 2)) (tmp (alloc! tn 0)))
+    (token! sc e base lanes)
+    (fill! tidx 0 2 99)
+    (fill! slot 0 2 99)
+    (fill! tmp 0 tn 1515870810)
+    (c-clear-fp 13)
+    (must! (fx= (router! api 1 e 2 renorm sc e pr e tidx slot tmp tn) 0) (cat label " must return 0"))
+    (must! (fx= (c-test-fp 13) 0) (cat label " E=" (str e) " raised an exception flag"))
+    (probs-exact! pr 0 e hots hot cold label)
+    (must! (and (fx= (u32@ tidx 0) pick0) (fx= (u32@ tidx 1) pick1) (fx= (u32@ slot 0) pick0) (fx= (u32@ slot 1) pick1))
+           (cat label " E=" (str e) " picks"))
+    (must! (equal (all-words? tmp 2 tn 1515870810) tmp-kept) (cat label " tmp"))
+    (free-all! (list sc pr tidx slot tmp))))
+
+;; Quiet NaN, signaling NaN and +Inf in every lane of a token.
+(def- special-lanes! ((api Api) (e i64) (j i64)) -> i64 !ffi
+  (if (fx>= j e) 0
+    (let ((other (if (fx= j 0) 1 0)))
+      (special! api e 1.0 (list (cons j 2143289345)) nil 0 (qnan) 0 1 t "quiet NaN score")
+      (special! api e 1.0 (list (cons j 2139095041)) nil 0 (qnan) 0 1 t "signaling NaN score")
+      (special! api e 1.0 (list (cons j 4286578689) (cons other (pinf))) nil 0 (qnan) 0 1 t "NaN beside +Inf")
+      (special! api e 1.0 (list (cons j (pinf))) (list j) 1065353216 0 j other nil "+Inf score")
+      (special-lanes! api e (fx+ j 1)))))
+
+(def- special-tokens! ((api Api) (es (list i64))) -> i64 !ffi
+  (if (null es) 0
+    (let* ((e (car es)) (last (fx- e 1)) (low (f32-bits->f64 (ninf))))
+      (special-lanes! api e 0)
+      (special! api e 1.0 (list (cons 1 (pinf)) (cons last (pinf))) (list 1 last) 1056964608 0 1 last nil "two +Inf scores")
+      (special! api e low nil nil 0 (qnan) 0 1 nil "all -Inf scores")
+      (special! api e low (list (cons last 1)) (list last) 1065353216 0 last 0 nil "one finite score among -Inf")
+      (special-tokens! api (cdr es)))))
+
+;; ---- Validation ----
+
+;; Runs kernel 0 (gather), 1 (combine) or 2 (router) on an argument vector.
+(def- run! ((api Api) (kind i64) (x (vec any))) -> i64 !ffi
+  (cond ((fx= kind 0)
+         (gather! api (at x 0) (at x 1) (at x 2) (at x 3) (at x 4) (at x 5) (at x 6) (at x 7) (at x 8) (at x 9)))
+        ((fx= kind 1)
+         (combine! api (at x 0) (at x 1) (at x 2) (at x 3) (at x 4) (at x 5) (at x 6) (at x 7) (at x 8) (at x 9)
+                   (at x 10) (at x 11) (at x 12)))
+        (t (router! api (at x 0) (at x 1) (at x 2) (at x 3) (at x 4) (at x 5) (at x 6) (at x 7) (at x 8) (at x 9)
+                    (at x 10) (at x 11)))))
+
+;; Valid arguments over a zeroed 8 KiB arena: 2 rows of 9 lanes, distinct strides, and every length exact.
+(def- base-args ((kind i64) (a i64)) -> (vec any)
+  (cond ((fx= kind 0) (vec 2 9 (fx+ a 1024) 20 (fx+ a 2048) 29 10 (fx+ a 3072) 3 11))
+        ((fx= kind 1) (vec 2 9 (fx+ a 1024) 20 11 (fx+ a 2048) 29 10 (fx+ a 3072) 4 (fx+ a 4096) 2 3))
+        (t (vec 2 9 2 1 (fx+ a 1024) 18 (fx+ a 2048) 18 (fx+ a 3072) (fx+ a 4096) (fx+ a 5120) 22))))
+
+(def- kind-name ((kind i64)) -> str (cond ((fx= kind 0) "gather") ((fx= kind 1) "combine") (t "router")))
+
+;; Applies (index . value) changes to an argument vector.
+(def- with-args ((x (vec any)) (changes (list (pair i64 any)))) -> (vec any)
+  (if (null changes) x (with-args (put x (car (car changes)) (cdr (car changes))) (cdr changes))))
+
+;; Returns true when every word in [0, count) of a matches b.
+(def- same-words? ((a i64) (b i64) (i i64) (count i64)) -> bool !ffi
+  (cond ((fx>= i count) t)
+        ((not (fx= (u32@ a i) (u32@ b i))) nil)
+        (t (same-words? a b (fx+ i 1) count))))
+
+;; Copies count u32 words from src to dst.
+(def- copy-words! ((dst i64) (src i64) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count) 0 (progn (u32! dst i (u32@ src i)) (copy-words! dst src (fx+ i 1) count))))
+
+;; The changed call must return rc, and a rejected call must leave the 0x5A-filled arena untouched
+;; while keeping the active index/slot table entries valid (0) so every refusal tests its own check.
+(def- expect! ((api Api) (kind i64) (a i64) (changes (list (pair i64 any))) (rc i64)) -> i64 !ffi
+  (let* ((args (with-args (base-args kind a) changes))
+         (snap (if (fx= rc 0) 0 (alloc! 2048 0))))
+    (if (not (fx= rc 0))
+      (progn
+        (ffi-memset a 90 8192)
+        ;; Keep the active gather/combine index/slot table valid (0) for the CHANGED args shape whenever inside the arena.
+        (cond
+          ((fx= kind 0)
+           (let ((tp (at args 7)) (nr (at args 0)))
+             (if (and (> nr 0) (<= nr 2048) (>= tp a) (< tp (+ a 8192)))
+               (let* ((want (* nr 4)) (avail (- (+ a 8192) tp)) (nbytes (if (< want avail) want avail)))
+                 (ffi-memset tp 0 nbytes))
+               0)))
+          ((fx= kind 1)
+           (let ((tp (at args 10)) (nr (at args 0)) (kk (at args 11)))
+             (if (and (> nr 0) (> kk 0) (<= nr 2048) (<= kk 2048) (>= tp a) (< tp (+ a 8192)))
+               (let* ((want (* (* nr kk) 4)) (avail (- (+ a 8192) tp)) (nbytes (if (< want avail) want avail)))
+                 (ffi-memset tp 0 nbytes))
+               0)))
+          (t 0))
+        (copy-words! snap a 0 2048)
+        0)
+      0)
+    (let ((got (run! api kind args)))
+      (must! (fx= got rc) (cat (kind-name kind) " with " (str changes) " returned " (str got)))
+      (if (fx= rc 0) (progn (ffi-memset a 0 8192) 0)
+        (progn
+          (must! (same-words? a snap 0 2048) (cat (kind-name kind) " with " (str changes) " wrote before rejecting"))
+          (free-all! (list snap))
+          (ffi-memset a 0 8192)
+          0)))))
+
+(def- expect-all! ((api Api) (kind i64) (a i64) (cases (list (list (pair i64 any)))) (rc i64)) -> i64 !ffi
+  (if (null cases) 0 (progn (expect! api kind a (car cases) rc) (expect-all! api kind a (cdr cases) rc))))
+
+;; Buffers of each kernel as (pointer index, length index or -1, elements touched).
+(def- buffers ((kind i64)) -> (list (vec i64))
+  (cond ((fx= kind 0) (list (vec 2 3 20) (vec 4 5 29) (vec 7 -1 2)))
+        ((fx= kind 1) (list (vec 2 3 20) (vec 5 6 29) (vec 8 9 4) (vec 10 -1 4)))
+        (t (list (vec 4 5 18) (vec 6 7 18) (vec 8 -1 4) (vec 9 -1 4) (vec 10 11 22)))))
+
+;; Null and wrapping bases, and for a declared length: one short, zero, negative, and byte counts that would wrap.
+;; Oversized lengths stay valid. With no rows the declared range still counts, up to the very last byte of memory; the
+;; two source tables are skipped there because their extent depends on E alone.
+(def- buffer-rules! ((api Api) (kind i64) (a i64) (bufs (list (vec i64)))) -> i64 !ffi
+  (if (null bufs) 0
+    (let* ((b (car bufs)) (p (at b 0)) (l (at b 1)) (n (at b 2)) (end 18446744073709551612))
+      (expect-all! api kind a (list (list (cons p 0) (cons 0 0)) (list (cons p 0)) (list (cons p end))) -1)
+      (if (fx< l 0) 0
+        (progn
+          (expect-all! api kind a
+                       (list (list (cons l (fx- n 1))) (list (cons l 0)) (list (cons l 18446744073709551615))
+                             (list (cons l 4611686018427387904)) (list (cons l 18446744073709551615) (cons 0 0))
+                             (list (cons l 4611686018427387904) (cons 0 0)) (list (cons p end) (cons l 2) (cons 0 0))) -1)
+          (if (or (and (fx= kind 0) (fx= l 5)) (and (fx= kind 1) (fx= l 6))) 0
+            (expect! api kind a (list (cons p end) (cons l 1) (cons 0 0)) 0))
+          (expect! api kind a (list (cons l 1152921504606846976)) 0)))
+      (buffer-rules! api kind a (cdr bufs)))))
+
+;; Dimensions, strides, K > E and out-of-range table entries.
+(def- dimension-rules! ((api Api) (a i64)) -> i64 !ffi
+  (let ((over 1073741825))
+    (expect-all! api 0 a (list (list (cons 0 -1)) (list (cons 1 -1)) (list (cons 8 -1)) (list (cons 6 -1)) (list (cons 9 -1))
+                               (list (cons 0 over)) (list (cons 1 over)) (list (cons 8 over)) (list (cons 6 over))
+                               (list (cons 9 over)) (list (cons 6 8)) (list (cons 9 8)) (list (cons 8 0))) -1)
+    (expect-all! api 1 a (list (list (cons 0 -1)) (list (cons 1 -1)) (list (cons 11 -1)) (list (cons 12 -1)) (list (cons 4 -1))
+                               (list (cons 7 -1)) (list (cons 0 over)) (list (cons 1 over)) (list (cons 11 over))
+                               (list (cons 12 over)) (list (cons 4 over)) (list (cons 7 over)) (list (cons 4 8))
+                               (list (cons 7 8)) (list (cons 11 4) (cons 9 8))) -1)
+    (expect-all! api 2 a (list (list (cons 0 -1)) (list (cons 1 -1)) (list (cons 2 -1)) (list (cons 3 -1)) (list (cons 0 over))
+                               (list (cons 1 over)) (list (cons 2 over)) (list (cons 2 10) (cons 11 38))) -1)
+    (expect-all! api 0 a (list (list (cons 0 0)) (list (cons 1 0))) 0)
+    (expect-all! api 1 a (list (list (cons 0 0)) (list (cons 1 0)) (list (cons 8 (fx+ a 2048)))) 0)
+    (expect-all! api 2 a (list (list (cons 0 0)) (list (cons 1 0) (cons 2 0))) 0)
+    (bad-entry! api 0 a 3072 1)
+    (bad-entry! api 1 a 4096 3)))
+
+;; An entry equal to E, or past the signed range, in the first or last table slot is refused, with D = 0 too.
+(def- bad-entry! ((api Api) (kind i64) (a i64) (off i64) (last i64)) -> i64 !ffi
+  (let ((try (lambda ((i i64) (v i64)) -> i64
+               (u32! (fx+ a off) i v)
+               (must! (and (fx= (run! api kind (base-args kind a)) -1)
+                           (fx= (run! api kind (with-args (base-args kind a) (list (cons 1 0)))) -1))
+                      (cat (kind-name kind) " accepted table entry " (str v) " at " (str i)))
+               (u32! (fx+ a off) i 0))))
+    (try 0 3) (try last 3) (try 0 4294967295) (try last 4294967295)
+    (must! (all-words? a 0 2048 0) "a bad table entry must not cause a write")))
+
+;; Buffer j placed just after buffer i, just before it, one element closer on both sides, and at the same base.
+(def- pair-rules! ((api Api) (kind i64) (a i64) (bi (vec i64)) (bj (vec i64))) -> i64 !ffi
+  (let* ((pj (at bj 0)) (base (at (base-args kind a) (at bi 0))) (after (fx+ base (fx* 4 (at bi 2))))
+         (before (fx- base (fx* 4 (at bj 2)))))
+    (expect-all! api kind a (list (list (cons pj after)) (list (cons pj before))) 0)
+    (expect-all! api kind a (list (list (cons pj (fx- after 4))) (list (cons pj (fx+ before 4))) (list (cons pj base))) -1)))
+
+(def- pairs-with! ((api Api) (kind i64) (a i64) (bi (vec i64)) (rest (list (vec i64)))) -> i64 !ffi
+  (if (null rest) 0 (progn (pair-rules! api kind a bi (car rest)) (pairs-with! api kind a bi (cdr rest)))))
+
+;; Output against every input for gather and combine, and all ten pairs for the router.
+(def- overlap-rules! ((api Api) (kind i64) (a i64) (bufs (list (vec i64)))) -> i64 !ffi
+  (cond ((null (cdr bufs)) 0)
+        (t (pairs-with! api kind a (car bufs) (cdr bufs))
+           (if (fx= kind 2) (overlap-rules! api kind a (cdr bufs)) 0))))
+
+(def- validation! ((api Api)) -> i64 !ffi
+  (let ((a (alloc! 2048 0)))
+    (buffer-rules! api 0 a (buffers 0)) (buffer-rules! api 1 a (buffers 1)) (buffer-rules! api 2 a (buffers 2))
+    (dimension-rules! api a)
+    (overlap-rules! api 0 a (buffers 0)) (overlap-rules! api 1 a (buffers 1)) (overlap-rules! api 2 a (buffers 2))
+    (free-all! (list a))))
+
+;; Address-only calls on buffers 1 TiB apart. No row is ever touched, so each limit of 2^30 stands alone: the limit itself
+;; is accepted and one more is refused with lengths that would fit it.
+(def- limits! ((api Api)) -> i64 !ffi
+  (let* ((tib 1099511627776) (b (fx* 2 tib)) (c (fx* 3 tib)) (d (fx* 4 tib)) (f (fx* 5 tib)) (cap 1073741824) (over 1073741825)
+         (ok! (lambda ((rc i64) (why str)) -> i64 (must! (fx= rc 0) (cat why " at 2^30 must be accepted"))))
+         (no! (lambda ((rc i64) (why str)) -> i64 (must! (fx= rc -1) (cat why " above the limit must be refused")))))
+    (ok! (gather! api 0 1 tib 0 b cap 1 c cap 1) "gather E")
+    (no! (gather! api 0 1 tib 0 b over 1 c over 1) "gather E")
+    (ok! (gather! api 0 cap tib 0 b cap cap c 1 cap) "gather D")
+    (no! (gather! api 0 over tib 0 b over over c 1 over) "gather D")
+    (no! (gather! api 0 1 tib 0 b 1 over c 1 1) "gather lds")
+    (no! (gather! api 0 1 tib 0 b 1 1 c 1 over) "gather ldst")
+    (no! (gather! api over 0 tib 0 b 0 0 c 1 0) "gather rows")
+    (ok! (combine! api cap 0 tib 0 0 b 0 0 c 0 d 0 0) "combine rows")
+    (no! (combine! api over 0 tib 0 0 b 0 0 c 0 d 0 0) "combine rows")
+    (ok! (combine! api 0 0 tib 0 0 b 0 0 c 0 d cap cap) "combine K")
+    (no! (combine! api 0 0 tib 0 0 b 0 0 c 0 d over over) "combine K")
+    (no! (combine! api 0 0 tib 0 0 b 0 0 c 0 d 0 over) "combine E")
+    (ok! (combine! api 0 cap tib 0 cap b cap cap c 0 d 1 1) "combine D")
+    (no! (combine! api 0 1 tib 0 over b 1 1 c 0 d 1 1) "combine ldo")
+    (no! (combine! api 0 1 tib 0 1 b 1 over c 0 d 1 1) "combine lde")
+    (ok! (router! api cap 0 0 0 tib 0 b 0 c d f 0) "router rows")
+    (no! (router! api over 0 0 0 tib 0 b 0 c d f 0) "router rows")
+    (ok! (router! api 0 cap cap 0 tib 0 b 0 c d f 0) "router E")
+    (no! (router! api 0 over 0 0 tib 0 b 0 c d f 0) "router E")
+    (let* ((e 536870913) (n (fx* cap e)) (q 2305843017803628544) (at! (lambda ((i i64)) -> int (+ 4096 (* i (+ q 4096))))))
+      (no! (router! api cap e e 0 (at! 0) n (at! 1) n (at! 2) (at! 3) (at! 4) (* 2 n)) "router rows * (K + E)"))
+    0))
+
+;; Both argument orders of one overlap query.
+(def- overlap! ((api Api) (a int) (an int) (b int) (bn int) (want i64)) -> i64 !ffi
+  (must! (and (fx= (overlap api a an b bn) want) (fx= (overlap api b bn a an) want))
+         (cat "overlap " (str (list a an b bn)) " must be " (str want))))
+
+;; Touching, nested, empty, sign-boundary, above 4 GiB, end of memory, and wrapping ranges.
+(def- overlap-table! ((api Api)) -> i64 !ffi
+  (overlap! api 100 8 107 1 1) (overlap! api 100 8 108 1 0) (overlap! api 100 20 105 3 1) (overlap! api 100 8 100 8 1)
+  (overlap! api 100 0 100 8 0) (overlap! api 104 0 100 8 0) (overlap! api 0 0 0 0 0)
+  (overlap! api 0 4294967396 4294967395 100 1) (overlap! api 0 4294967396 4294967396 100 0)
+  (overlap! api 9223372036854775806 8 9223372036854775809 1 1) (overlap! api 9223372036854775807 1 9223372036854775808 1 0)
+  (overlap! api 18446744073709551614 2 18446744073709551615 1 1) (overlap! api 0 1 18446744073709551615 1 0)
+  (overlap! api 0 18446744073709551615 18446744073709551614 1 1)
+  (overlap! api 18446744073709551614 3 0 8 -1) (overlap! api 18446744073709551615 2 0 0 -1)
+  (overlap! api 1099511627776 1099511627776 2199023255552 1099511627776 0)
+  (overlap! api 1099511627776 1099511627777 2199023255552 1099511627776 1))
+
+;; ---- The checks ----
+
+;; Widths on both sides of the 8-lane cutoff and of each block size.
+(def- widths () -> (list i64) (list 1 2 7 8 9 15 16 17 24 31 32 33 39 40 41 47 64 71 128))
+
+;; Prints one line for a finished check when label is not nil; the fault gate runs silently.
+(def- pass! ((label (? str)) (name str) (_done i64)) -> i64 !io
+  (if (stringp label) (say! (cat "[PASS] " label ": " name)) 0))
+
+;; Every numeric and validation check on one loaded copy.
+;; M1 block-boundary & M2 regression checks (combine lane-0 overflow, multi-row differing-slot repair,
+;; row-1-only NaN/+Inf offsets, +Inf/-Inf mixed row, 3 +Inf with K=2 renorm=1, E=K=65536 renorm f64 sum,
+;; and oversized declared lengths adjacent to outputs accepted in gather/combine/router).
+(def- boundary-rows! ((api Api) (es (list i64))) -> i64 !ffi
+  (if (null es) 0
+    (let* ((e (car es)) (sc (alloc! e 0)) (pr (alloc! e 0)) (ti (alloc! 1 0)) (sl (alloc! 1 0)) (tmp (alloc! (fx+ e 1) 0)))
+      (splat! sc 0 e -17.0) (splat! sc 0 8 0.0)
+      (must! (fx= (router! api 1 e 0 0 sc e pr e ti sl tmp (fx+ e 1)) 0) "M1 boundary router")
+      (let* ((ex17 (exp64 -17.0)) (tot (f64+ 8.0 (f64* (f64 (fx- e 8)) ex17))) (w0 (f64/ 1.0 tot)))
+        (must! (at-most? (prob-err (f32@ pr 0) w0) 1.0e-5) (cat "M1 boundary E=" (str e))))
+      (free-all! (list sc pr ti sl tmp))
+      (boundary-rows! api (cdr es)))))
+
+(def- fill-desc! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! p i (f64 (fx- n i))) (fill-desc! p (fx+ i 1) n))))
+
+(def- fill-stride! ((p i64) (i i64) (e i64) (v f64)) -> i64 !ffi
+  (if (fx>= i e) 0 (progn (f32! p i v) (fill-stride! p (fx+ i 8) e v))))
+
+;; M1: Pin every single lane's TwoSum error correction at E=4096, K=0 (score 0 at lane, -17 every 8th after it, -200 elsewhere).
+(def- lane-corr-loop! ((api Api) (sc i64) (pr i64) (ti i64) (sl i64) (tmp i64) (lane i64)) -> i64 !ffi
+  (if (fx>= lane 8) 0
+    (progn
+      (splat! sc 0 4096 -200.0)
+      (fill-stride! sc (fx+ lane 8) 4096 -17.0)
+      (f32! sc lane 0.0)
+      (must! (fx= (router! api 1 4096 0 0 sc 4096 pr 4096 ti sl tmp 4096) 0) (cat "M1 lane-corr lane=" (str lane)))
+      (must! (at-most? (prob-err (f32@ pr lane) 0.9999788454) 1.0e-5)
+             (cat "M1 lane-corr accuracy lane=" (str lane) " got=" (str (f32@ pr lane))))
+      (lane-corr-loop! api sc pr ti sl tmp (fx+ lane 1)))))
+
+(def- check-all-f32! ((p i64) (i i64) (n i64) (want f64) (label str)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (must! (f64= (f32@ p i) want) (cat label " lane " (str i) " got " (str (f32@ p i))))
+      (check-all-f32! p (fx+ i 1) n want label))))
+
+;; M2: Pin fused FMA in both 8-lane (D=8) and 32-lane (D=32) combine tiles:
+;; weights (1, 1 + 2^-23), experts (-1, 1 - 2^-23) -> exact -2^-46 = -1.4210854715202004e-14 on AVX2!
+(def- fused-combine-d! ((api Api) (d i64)) -> i64 !ffi
+  (let* ((eo (alloc! (fx* 2 d) 0)) (out (alloc! d 0)) (w (alloc! 2 0)) (sl (alloc! 2 0))
+         (eps (f32-bits->f64 872415232))) ; 2^-23
+    (splat! eo 0 d -1.0)
+    (splat! eo d (fx* 2 d) (f64- 1.0 eps))
+    (f32! w 0 1.0) (f32! w 1 (f64+ 1.0 eps))
+    (u32! sl 0 0) (u32! sl 1 1)
+    (must! (fx= (combine! api 1 d out d d eo (fx* 2 d) d w 2 sl 2 2) 0) (cat "M2 fused combine D=" (str d)))
+    (if (api-wide api)
+      (check-all-f32! out 0 d -1.4210854715202004e-14 (cat "M2 fused FMA D=" (str d)))
+      0)
+    (free-all! (list eo out w sl))))
+
+(def- regression-rows! ((api Api)) -> i64 !ffi
+  ;; M2.1: combine with D = 64 and overflow ONLY in lane 0 of the first block (2^127 + 2^127 overflows f32 -> +Inf,
+  ;; then -2^127 leaves +Inf, which f64 repair resolves to exact 2^127).
+  (let* ((d 64) (k 3) (p127 1.7014118346046923e38) (eo (alloc! (fx* k d) 0)) (out (alloc! d 0)) (w (alloc! k 0)) (sl (alloc! k 0)))
+    (splat! eo 0 (fx* k d) 1.0)
+    (f32! eo 0 p127) (f32! eo d p127) (f32! eo (fx* 2 d) (f64- 0.0 p127))
+    (splat! w 0 k 1.0) (u32! sl 0 0) (u32! sl 1 1) (u32! sl 2 2)
+    (must! (fx= (combine! api 1 d out d d eo (fx* k d) d w k sl k k) 0) "M2.1 combine D=64 lane 0 overflow")
+    (must! (f64= (f32@ out 0) p127) "M2.1 lane 0 must repair to 2^127")
+    (must! (f64= (f32@ out 63) 3.0) "M2.1 lane 63 must stay 3.0")
+    (free-all! (list eo out w sl)))
+  ;; M2.2: repair with two rows whose slots differ: (0 1 2) and (2 1 0).
+  (let* ((d 8) (k 3) (p127 1.7014118346046923e38) (eo (alloc! (fx* k d) 0)) (out (alloc! (fx* 2 d) 0))
+         (w (alloc! (fx* 2 k) 0)) (sl (alloc! (fx* 2 k) 0)))
+    (splat! eo 0 (fx* k d) 1.0)
+    (f32! eo 0 p127) (f32! eo d p127) (f32! eo (fx* 2 d) (f64- 0.0 p127))
+    ;; Row 0: slots (0 1 2), w=(1, 1, 1) -> 2^127 + 2^127 - 2^127 = 2^127;
+    ;; Row 1: slots (2 1 0), w=(-1, 1, 1) -> 2^127 + 2^127 + 2^127 = +Inf, or w=(1, -1, -1) -> -2^127 - 2^127 - 2^127;
+    ;; Use w=(-1, 1, 0.5): slot 2 (-p127)*(-1)=+p127, slot 1 (+p127)*1=+p127 -> +Inf, slot 0 (+p127)*(-0.5)=-0.5*p127 -> repair = 1.5*p127!
+    (f32! w 0 1.0) (f32! w 1 1.0) (f32! w 2 1.0)
+    (f32! w 3 -1.0) (f32! w 4 1.0) (f32! w 5 -0.5)
+    (u32! sl 0 0) (u32! sl 1 1) (u32! sl 2 2)
+    (u32! sl 3 2) (u32! sl 4 1) (u32! sl 5 0)
+    (must! (fx= (combine! api 2 d out (fx* 2 d) d eo (fx* k d) d w (fx* 2 k) sl k k) 0) "M2.2 differing slots")
+    (must! (f64= (f32@ out 0) p127) "M2.2 row 0 lane 0 repair")
+    (must! (f64= (f32@ out d) (f64* 1.5 p127)) "M2.2 row 1 lane 0 repair")
+    (free-all! (list eo out w sl)))
+  ;; M2.3: NaN and +Inf tokens with rows = 2, special in row 1 ONLY (checks sb and tb offsets).
+  (let* ((e 8) (k 2) (sc (alloc! (fx* 2 e) 0)) (pr (alloc! (fx* 2 e) 0)) (ti (alloc! (fx* 2 k) 0))
+         (sl (alloc! (fx* 2 k) 0)) (tmp (alloc! (fx* 2 (fx+ k e)) 0)))
+    (splat! sc 0 (fx* 2 e) 0.0)
+    (f32! sc 3 2.0) (f32! sc 5 1.0)
+    (u32! sc (fx+ e 4) 2143289344) ; NaN in row 1 only
+    (must! (fx= (router! api 2 e k 1 sc (fx* 2 e) pr (fx* 2 e) ti sl tmp (fx* 2 (fx+ k e))) 0) "M2.3 row 1 NaN")
+    (must! (and (fx= (u32@ ti 0) 3) (fx= (u32@ ti 1) 5) (fx= (u32@ ti 2) 0) (fx= (u32@ ti 3) 1)
+                (fx= (u32@ sl 2) 0) (fx= (u32@ sl 3) 1)) "M2.3 row 1 NaN picks")
+    (must! (not (f64= (f32@ pr e) (f32@ pr e))) "M2.3 row 1 NaN prob")
+    (must! (f64= (f32@ pr 0) (f32@ pr 0)) "M2.3 row 0 stays finite")
+    (u32! sc (fx+ e 4) 2139095040) ; +Inf in row 1 only
+    (must! (fx= (router! api 2 e k 1 sc (fx* 2 e) pr (fx* 2 e) ti sl tmp (fx* 2 (fx+ k e))) 0) "M2.3 row 1 +Inf")
+    (must! (and (fx= (u32@ ti 2) 4) (f64= (f32@ pr (fx+ e 4)) 1.0) (f64= (f32@ pr e) 0.0)) "M2.3 row 1 +Inf prob")
+    ;; M2.4: row with +Inf and -Inf together.
+    (splat! sc 0 e 0.0) (u32! sc 2 2139095040) (u32! sc 5 4286578688)
+    (must! (fx= (router! api 1 e k 1 sc e pr e ti sl tmp (fx+ k e)) 0) "M2.4 +Inf and -Inf")
+    (must! (and (f64= (f32@ pr 2) 1.0) (f64= (f32@ pr 5) 0.0) (fx= (u32@ ti 0) 2)) "M2.4 +Inf/-Inf values")
+    ;; M2.5: three +Inf scores with K = 2 and renorm = 1 (picked probs must sum to 1.0 -> 0.5 each!).
+    (splat! sc 0 e 0.0) (u32! sc 1 2139095040) (u32! sc 4 2139095040) (u32! sc 7 2139095040)
+    (must! (fx= (router! api 1 e 2 1 sc e pr e ti sl tmp (fx+ 2 e)) 0) "M2.5 3 +Inf K=2 renorm=1")
+    (must! (and (fx= (u32@ ti 0) 1) (fx= (u32@ ti 1) 4)
+                (at-most? (absf (f64- (f64+ (f32@ pr 1) (f32@ pr 4)) 1.0)) 1.0e-6)) "M2.5 renorm sum=1")
+    (free-all! (list sc pr ti sl tmp)))
+  ;; M2.6: renorm over E = K = 65536 with one 0.0 and rest -18.0 (f64 sum!).
+  (let* ((e 65536) (sc (alloc! e 0)) (pr (alloc! e 0)) (ti (alloc! e 0)) (sl (alloc! e 0)) (tmp (alloc! (fx* 2 e) 0)))
+    (splat! sc 0 e -18.0) (f32! sc 0 0.0)
+    (must! (fx= (router! api 1 e e 1 sc e pr e ti sl tmp (fx* 2 e)) 0) "M2.6 E=K=65536 renorm")
+    (let* ((ex18 (exp64 -18.0)) (want0 (f64/ 1.0 (f64+ 1.0 (f64* 65535.0 ex18)))))
+      (must! (at-most? (prob-err (f32@ pr 0) want0) 1.0e-5) "M2.6 renorm p[0] accuracy"))
+    (free-all! (list sc pr ti sl tmp)))
+  ;; M1 block-boundary check (E = 4096, 4097, 4104, 8192 with 8 zeros and rest -17.0).
+  (boundary-rows! api (list 4096 4097 4104 8192))
+  ;; M2.8: oversized declared lengths next to an output in gather, combine, router must be ACCEPTED (only touched count!).
+  ;; Place input directly before output in one contiguous allocation so declared input length reaches into output,
+  ;; while touched input length ends right at output's start.
+  (let* ((blk (alloc! 128 0)) (in blk) (out (+ blk 32)) (w (+ blk 64)) (idx (+ blk 96)) (sl (+ blk 104)) (tmp (+ blk 128)))
+    (splat! in 0 8 1.5) (splat! w 0 1 2.0) (u32! idx 0 0) (u32! sl 0 0)
+    (must! (fx= (gather! api 1 8 out 8 in 64 8 idx 1 8) 0) "M2.8 gather oversized srclen adjacent to dst")
+    (must! (fx= (combine! api 1 8 out 8 8 in 64 8 w 64 sl 1 1) 0) "M2.8 combine oversized elen/wlen adjacent to out")
+    (let ((tb (alloc! 64 0)))
+      (must! (fx= (router! api 1 8 1 0 in 64 out 8 idx sl tb 16) 0) "M2.8 router oversized slen adjacent to probs")
+      ;; M3.2: E=8, K=0 with 7 scratch words must be refused (-1) without writing probs or tmp.
+      (splat! out 0 8 2.0)
+      (splat! tb 0 8 3.0)
+      (must! (fx= (router! api 1 8 0 0 in 8 out 8 idx sl tb 7) -1) "M3.2 E=8 K=0 tmp_len=7 must refuse")
+      (must! (and (all-words? out 0 8 1073741824) (all-words? tb 0 7 1077936128))
+             "M3.2 E=8 K=0 tmp_len=7 wrote probs or tmp on refusal")
+      ;; M3.3: combine with out inside unused weight capacity (w at blk, wlen=64, used=1 weight -> out at blk+4 accepted!).
+      (f32! blk 0 2.0) (splat! tb 0 8 1.5) (u32! sl 0 0)
+      (must! (fx= (combine! api 1 8 (+ blk 4) 8 8 tb 8 8 blk 64 sl 1 1) 0) "M3.3 combine out inside unused wlen")
+      ;; M3.4: router with probs inside unused scratch capacity (tmp at blk, tmp_len=64, used=1*(0+8)=8 words -> probs at blk+32 accepted!).
+      (splat! tb 0 8 1.0)
+      (must! (fx= (router! api 1 8 0 0 tb 8 (+ blk 32) 8 idx sl blk 64) 0) "M3.4 router probs inside unused tmp_len")
+      (free-all! (list tb)))
+    (free-all! (list blk)))
+  ;; M1: single-lane error correction for all 8 lanes at E=4096, K=0.
+  (let ((sc (alloc! 4096 0)) (pr (alloc! 4096 0)) (ti (alloc! 1 0)) (sl (alloc! 1 0)) (tmp (alloc! 4096 0)))
+    (lane-corr-loop! api sc pr ti sl tmp 0)
+    (free-all! (list sc pr ti sl tmp)))
+  ;; M2: fused FMA in both 8-lane and 32-lane combine tiles.
+  (fused-combine-d! api 8)
+  (fused-combine-d! api 32)
+  0)
+
+;; M1 exact long-row test: E = 4,194,304 (8 zeros, rest -17.0) verified against exact f64 oracle.
+(def- long-softmax! ((api Api) (label str)) -> i64 (!io !ffi)
+  (let* ((e 4194304) (sc (alloc! e 0)) (pr (alloc! e 0)) (ti (alloc! 1 0)) (sl (alloc! 1 0)) (tmp (alloc! e 0)))
+    (splat! sc 0 e -17.0) (splat! sc 0 8 0.0)
+    (must! (fx= (router! api 1 e 0 0 sc e pr e ti sl tmp e) 0) "M1 E=4194304 router")
+    (let* ((ex17 (exp64 -17.0)) (tot (f64+ 8.0 (f64* (f64 (fx- e 8)) ex17)))
+           (w0 (f64/ 1.0 tot)) (w1 (f64/ ex17 tot)))
+      (must! (at-most? (prob-err (f32@ pr 0) w0) 1.0e-5) (cat "M1 E=4194304 p[0] " label))
+      (must! (at-most? (prob-err (f32@ pr 7) w0) 1.0e-5) (cat "M1 E=4194304 p[7] " label))
+      (must! (at-most? (prob-err (f32@ pr 8) w1) 1.0e-5) (cat "M1 E=4194304 p[8] " label))
+      (must! (at-most? (prob-err (f32@ pr (fx- e 1)) w1) 1.0e-5) (cat "M1 E=4194304 p[E-1] " label)))
+    (free-all! (list sc pr ti sl tmp))
+    (say! (cat "[PASS] " label ": long softmax E=4,194,304 matches f64 oracle within 1e-5"))))
+
+(def- run-checks! ((api Api) (label (? str))) -> i64 (!io !ffi)
+  (pass! label "gather bits, strides and padding" (gather-shapes! api (widths) 0))
+  (pass! label "gather in place only for the identity" (in-place-rules! api (list 7 8 36)))
+  (pass! label "combine within 1e-6, padding kept" (combine-shapes! api (widths) 0))
+  (pass! label "combine repair in every lane, rounding bands, K = 0" (combine-exact! api (list 7 8 43)))
+  (pass! label "router softmax, picks, renorm and tmp" (router-shapes! api (widths) 0))
+  (router-case! api 2 1024 0 0 0 8.0)
+  (router-case! api 2 1024 64 1 0 8.0)
+  (router-case! api 2 1024 32 0 0 0.0)
+  (router-case! api 2 1024 33 0 0 0.0)
+  (pass! label "router with E = 1024, K around 32 and up to E" (router-case! api 1 1024 1024 0 0 8.0))
+  (pass! label "router finite edge tokens" (finite-tokens! api (list 7 8 41 8193)))
+  (pass! label "router exponential within 5e-7" (exp-tight! api))
+  (pass! label "router NaN and Inf in every lane, no flags" (special-tokens! api (list 7 8 19)))
+  (pass! label "rejections write nothing" (validation! api))
+  (pass! label "2^30 limits on 1 TiB spaced buffers" (limits! api))
+  (pass! label "byte-range overlap" (overlap-table! api))
+  (guarded! api 1)
+  (pass! label "M1 block-boundary and M2 regression rows" (regression-rows! api))
+  (pass! label "guard pages at both ends of every buffer" (guarded! api -1)))
+
+;; Every shape again with each buffer flush against a PROT_NONE page.
+(def- guarded! ((api Api) (side i64)) -> i64 !ffi
+  (gather-shapes! api (widths) side)
+  (combine-shapes! api (widths) side)
+  (router-shapes! api (widths) side))
+
+;; ---- Forked children: live traps and guard pages ----
+
+;; Runs body in a child that can't dump core and returns its wait status. Exit code 0 means success and 77 an Alien error.
+(def- child! (body) -> i64 (!ffi !try !dyn)
+  (let* ((status (alloc! 1 0)) (pid (c-fork)))
+    (must! (fx>= pid 0) "fork")
+    (if (fx= pid 0)
+      (progn (c-alarm 60) (c-prctl 4 0 0 0 0) (c-exit (if (eq (at (xa-try body) 0) 'ok) 0 77)) 0)
+      (progn (must! (fx= (c-waitpid pid status 0) pid) "waitpid")
+             (let ((got (u32@ status 0))) (c-free status) got)))))
+
+;; Two controls in a separate library: one adds 1.0 to raw f32 bits, one reads a byte.
+(def- control-source () -> str
+  (cat ";; Trap and guard-page controls for the v256 MoE suite.\n"
+       "(def ctl_add ((bits i64)) -> i64 (return (f32->bits (f32+ (bits->f32 bits) 1.0))))\n"
+       "(def ctl_touch ((p (ptr u8))) -> i64 (return (ptr-load-u8 p 0)))\n"))
+
+;; feenableexcept is looked up at run time, because only glibc has it. Returns its result, or -1 when it is missing.
+(def- enable-traps! ((mask i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "feenableexcept")))
+    (if (= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f mask))))
+
+;; Router and gather on NaN data with FE_INVALID, FE_DIVBYZERO and FE_OVERFLOW unmasked. A trap kills the child.
+(def- trapped-nans! ((api Api)) -> i64 !ffi
+  (special-tokens! api (list 8 19))
+  (gather-shapes! api (list 7 8 43) 0))
+
+;; Proves that a trap is live in a child before relying on it: the control must die with SIGFPE on the signaling NaN
+;; 0x7F800001, while the kernels must survive the same mask.
+(def- live-traps! ((api Api) (ctl i64)) -> i64 (!io !ffi !try !dyn)
+  (c-clear-fp 61)
+  (if (or (fx< (enable-traps! 0) 0) (fx= (child! (lambda () -> i64 (must! (fx>= (enable-traps! 13) 0) "traps"))) 19712))
+    (progn (say! "[SKIP] live FP traps: feenableexcept is unavailable") 0)
+    (let ((add (sym! ctl "ctl_add")))
+      (must! (fx= (child! (lambda () -> i64 (enable-traps! 13) (call-c-fn (c-fn (i64) -> i64) add 2139095041))) 8)
+             "the signaling NaN control must die with SIGFPE")
+      (must! (fx= (child! (lambda () -> i64 (enable-traps! 13) (trapped-nans! api))) 0)
+             "NaN scores must not trap")
+      (say! "[PASS] signaling NaN scores raise nothing under live traps; the control dies with SIGFPE"))))
+
+;; Both guard pages must really fault, one byte outside either end.
+(def- live-guards! ((ctl i64)) -> i64 (!io !ffi !try !dyn)
+  (let* ((touch (sym! ctl "ctl_touch")) (left (alloc! 4 -1)) (right (alloc! 4 1))
+         (below (child! (lambda () -> i64 (call-c-fn (c-fn (c-ptr) -> i64) touch (fx- left 1)))))
+         (above (child! (lambda () -> i64 (call-c-fn (c-fn (c-ptr) -> i64) touch (fx+ right 16))))))
+    (must! (and (fx= below 11) (fx= above 11)) (cat "guard page statuses " (str below) " and " (str above) " must be SIGSEGV"))
+    (release! left 4 -1)
+    (release! right 4 1)
+    (say! "[PASS] both guard pages fault one byte outside a buffer")))
+
+;; ---- Builds and audit ----
+
+(def- kernel-path () -> str "ext/ml/rt_aln/cpu/simd/v256/simd_v256_moe.als")
+
+;; Compiles src with the IR verifier on, keeping the MIR for the separate verifier run.
+(def- compile! ((alien str) (src str) (target str) (opt str) (stem str)) -> i64 (!exec !ffi)
+  (step! (list alien "--file" src "--target" target opt "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" (verifier)
+               "--emit-mir" (cat stem ".mir") "--out-obj" (cat stem ".o")))
+  0)
+
+(def- verifier () -> str !ffi
+  (let ((v (env "ALIEN_IR_VERIFY_BIN"))) (if (stringp v) v "build/alien-ir-verify")))
+
+;; Compiles src for x86-64-linux and links stem.so. No library may be needed, so -z defs rejects any import.
+(def- library! ((alien str) (src str) (opt str) (stem str)) -> str (!exec !ffi)
+  (compile! alien src "x86-64-linux" opt stem)
+  (step! (list "ld" "-shared" "-z" "defs" "-z" "noexecstack" "-o" (cat stem ".so") (cat stem ".o")))
+  (cat stem ".so"))
+
+;; Copies a library, since each loaded file has its own CPU word.
+(def- copy! ((so str) (to str)) -> str !exec (step! (list "cp" so to)) to)
+
+;; Name of the function that a disassembly line starts, or nil.
+(def- fn-label ((ln str)) -> (? str)
+  (let ((i (s/index-of ln " <")))
+    (if (and (fx> i 0) (s/ends-with ln ">:")) (sub ln (fx+ i 2) (fx- (len ln) 2)) nil)))
+
+;; Scans one disassembly in address order. A legacy SSE instruction must never follow a YMM instruction in the same
+;; function without a vzeroupper in between. Returns the names of the functions that use YMM registers.
+(def- clean-upper! ((lines (list str)) (fnm str) (dirty bool) (wide (list str))) -> (list str)
+  (if (null lines) wide
+    (let* ((ln (car lines)) (label (fn-label ln)))
+      (cond
+        ((stringp label) (clean-upper! (cdr lines) label nil wide))
+        ((s/contains ln "vzeroupper") (clean-upper! (cdr lines) fnm nil wide))
+        ((s/contains ln "%ymm")
+         (clean-upper! (cdr lines) fnm t (if (null (member fnm wide)) (cons fnm wide) wide)))
+        (t (must! (not (and dirty (s/contains ln "%xmm") (not (s/contains ln "\tv"))))
+                  (cat "legacy SSE after YMM without vzeroupper in " fnm ": " ln))
+           (clean-upper! (cdr lines) fnm dirty wide))))))
+
+;; One target and level: verified IR, the separate strict verifier, no undefined symbols, and a clean disassembly.
+(def- audit-one! ((alien str) (dir str) (target str) (opt str)) -> i64 (!io !exec !ffi)
+  (let ((stem (cat dir "/audit-" target opt)))
+    (compile! alien (kernel-path) target opt stem)
+    (must! (s/contains (step! (list (verifier) "--target" target "--strict-unpriv" "--allow-fp-simd"
+                                    "--air-file" (cat stem ".mir") "--obj-file" (cat stem ".o"))) "PASS") "strict verifier")
+    (must! (equal (s/trim (step! (list "nm" "-u" (cat stem ".o")))) "") (cat target opt " has undefined symbols"))
+    (let* ((dis (step! (list "objdump" "-d" "--no-show-raw-insn" (cat stem ".o"))))
+           (wide (clean-upper! (s/split-lines dis) "" nil nil)))
+      (must! (not (or (s/contains dis "%zmm") (s/contains dis "(bad)"))) (cat target opt " has unexpected instructions"))
+      (must! (fx= (len wide) 7) (cat target opt " YMM functions: " (str wide)))
+      (say! (cat "[PASS] " target " " opt ": verified, strict-unpriv, no imports, no SSE after AVX2 without intervening vzeroupper in disassembly order")))))
+
+(def- audit! ((alien str) (dir str)) -> i64 (!io !exec !ffi)
+  (audit-one! alien dir "x86-64-linux" "-O1") (audit-one! alien dir "x86-64-linux" "-O2")
+  (audit-one! alien dir "x86-64-linux" "-Os") (audit-one! alien dir "x86-64-none" "-O1")
+  (audit-one! alien dir "x86-64-none" "-O2") (audit-one! alien dir "x86-64-none" "-Os"))
+
+;; ---- Source mutation ----
+
+;; Replaces the single occurrence of old inside the definition of fnm.
+(def- mutate ((src str) (fnm str) (old str) (new str)) -> str
+  (let ((parts (s/split-str src (cat "\n(def- " fnm " "))))
+    (must! (fx= (len parts) 2) (cat "no single definition of " fnm))
+    (let* ((rest (at parts 1)) (body (car (s/split-str rest "\n(def"))) (hits (s/split-str body old)))
+      (must! (fx= (len hits) 2) (cat fnm " must hold this text once: " old))
+      (cat (car parts) "\n(def- " fnm " " (car hits) new (at hits 1) (sub rest (len body) (len rest))))))
+
+;; Applies a list of #(function old new) edits.
+(def- mutate-all ((src str) (edits (list (vec str)))) -> str
+  (if (null edits) src
+    (mutate-all (mutate src (at (car edits) 0) (at (car edits) 1) (at (car edits) 2)) (cdr edits))))
+
+;; ---- Dispatch witness ----
+
+;; Inject one distinct bit mark inside EVERY one of the 9 vector loops:
+;; 1=copy32, 2=copy8, 4=combine32, 8=combine8, 16=top-key, 32=exp, 64=scale, 128=below, 256=find (total=511).
+(def- loop-marks () -> (list (vec str))
+  (list
+    (vec "moe-copy-row-256" "(v256-storeu-f32 dst (+ o (+ j 24)) v3)"
+         "(v256-storeu-f32 dst (+ o (+ j 24)) v3)
+        (static-set! moe-seen (bit-or (static-get moe-seen) 1))")
+    (vec "moe-copy-row-256" "(v256-storeu-f32 dst (+ o j) (v256-loadu-f32 src (+ s j)))"
+         "(v256-storeu-f32 dst (+ o j) (v256-loadu-f32 src (+ s j)))
+      (static-set! moe-seen (bit-or (static-get moe-seen) 2))")
+    (vec "moe-combine-row-256" "(v256-storeu-f32 out (+ o (+ j 24)) a3)"
+         "(v256-storeu-f32 out (+ o (+ j 24)) a3)
+        (static-set! moe-seen (bit-or (static-get moe-seen) 4))")
+    (vec "moe-combine-row-256" "(v256-storeu-f32 out (+ o j) a)"
+         "(v256-storeu-f32 out (+ o j) a)
+        (static-set! moe-seen (bit-or (static-get moe-seen) 8))")
+    (vec "moe-top-key-256" "(set! best (v256-max-i32 best"
+         "(static-set! moe-seen (bit-or (static-get moe-seen) 16))
+        (set! best (v256-max-i32 best")
+    (vec "moe-exp-row-256" "(v256-storeu-f32 probs (+ sb i) q)"
+         "(static-set! moe-seen (bit-or (static-get moe-seen) 32))
+            (v256-storeu-f32 probs (+ sb i) q)")
+    (vec "moe-scale-row-256" "(v256-storeu-f32 probs (+ sb i) (v256-mul-f32 (v256-loadu-f32 probs (+ sb i)) v))"
+         "(static-set! moe-seen (bit-or (static-get moe-seen) 64))
+      (v256-storeu-f32 probs (+ sb i) (v256-mul-f32 (v256-loadu-f32 probs (+ sb i)) v))")
+    (vec "moe-below-256" "(set! best (v256-max-i32 best"
+         "(static-set! moe-seen (bit-or (static-get moe-seen) 128))
+        (set! best (v256-max-i32 best")
+    (vec "moe-find-256" "(if (!= hit 0) (return (+ i (shr (ctz hit) 2))))"
+         "(static-set! moe-seen (bit-or (static-get moe-seen) 256))
+        (if (!= hit 0) (return (+ i (shr (ctz hit) 2))))")))
+
+(def- mark-source ((src str)) -> str
+  (let ((header "(static-i64 moe-seen 0)
+(def test_moe_seen () -> i64 (let ((v i64 (static-get moe-seen))) (static-set! moe-seen 0) (return v)))
+
+"))
+    (mutate-all (s/replace-all src ";; ---- Startup ----" (cat header ";; ---- Startup ----")) (loop-marks))))
+
+(def- read-marks! ((lib i64)) -> i64 !ffi
+  (call-c-fn (c-fn () -> i64) (sym! lib "test_moe_seen")))
+
+(def- check-marks! ((api Api)) -> i64 !ffi
+  (let* ((lib (api-lib api)) (wide (api-wide api))
+         (x (alloc! 41 0)) (y (alloc! 41 0)) (w (alloc! 2 0)) (zero (alloc! 2 0))
+         (tidx (alloc! 4 0)) (slot (alloc! 4 0)) (tmp (alloc! 64 0)))
+    (fill-desc! x 0 41)
+    (splat! w 0 2 1.0) (u32! zero 0 0) (u32! zero 1 0)
+    (read-marks! lib)
+    ;; Short rows (D=7) must reach zero vector loops.
+    (must! (fx= (gather! api 1 7 y 7 x 7 7 zero 1 7) 0) "mark gather 7")
+    (must! (fx= (combine! api 1 7 y 7 7 x 7 7 w 1 zero 1 1) 0) "mark combine 7")
+    (must! (fx= (router! api 1 7 2 0 x 7 y 7 tidx slot tmp 16) 0) "mark router 7")
+    (must! (fx= (read-marks! lib) 0) "marks must stay 0 for D=7")
+    ;; Gather D=40 hits copy32 (1) and copy8 (2) = 3; D=8 hits copy8 (2) only.
+    (must! (fx= (gather! api 1 40 y 40 x 40 40 zero 1 40) 0) "mark gather 40")
+    (let ((m1 (read-marks! lib)))
+      (must! (fx= m1 (if wide 3 0)) (cat "gather D=40 marks=" (str m1))))
+    (must! (fx= (gather! api 1 8 y 8 x 8 8 zero 1 8) 0) "mark gather 8")
+    (let ((m2 (read-marks! lib)))
+      (must! (fx= m2 (if wide 2 0)) (cat "gather D=8 marks=" (str m2))))
+    ;; Combine D=40 hits combine32 (4) and combine8 (8) = 12; D=8 hits combine8 (8) only.
+    (must! (fx= (combine! api 1 40 y 40 40 x 40 40 w 1 zero 1 1) 0) "mark combine 40")
+    (let ((m3 (read-marks! lib)))
+      (must! (fx= m3 (if wide 12 0)) (cat "combine D=40 marks=" (str m3))))
+    (must! (fx= (combine! api 1 8 y 8 8 x 8 8 w 1 zero 1 1) 0) "mark combine 8")
+    (let ((m4 (read-marks! lib)))
+      (must! (fx= m4 (if wide 8 0)) (cat "combine D=8 marks=" (str m4))))
+    ;; Router E=40 K=2 (distinct scores) hits copy32(1)|copy8(2)|top(16)|exp(32)|scale(64)|below(128)|find(256) = 499!
+    (must! (fx= (router! api 1 40 2 0 x 40 y 40 tidx slot tmp 42) 0) "mark router 40")
+    (let ((m5 (read-marks! lib)))
+      (must! (fx= m5 (if wide 499 0)) (cat "router E=40 K=2 marks=" (str m5))))
+    ;; Combined reachability across all 9 distinct vector loops = 511 on AVX2, 0 on scalar.
+    (must! (fx= (gather! api 1 40 y 40 x 40 40 zero 1 40) 0) "mark union gather")
+    (must! (fx= (combine! api 1 40 y 40 40 x 40 40 w 1 zero 1 1) 0) "mark union combine")
+    (must! (fx= (router! api 1 40 2 0 x 40 y 40 tidx slot tmp 42) 0) "mark union router")
+    (let ((all (read-marks! lib)))
+      (must! (fx= all (if wide 511 0)) (cat "all 9 vector loops marks=" (str all))))
+    (free-all! (list x y w zero tidx slot tmp))
+    0))
+
+(def- marked-library! ((alien str) (src str) (opt str) (stem str)) -> str !exec
+  (let ((obj (cat stem ".o")) (so (cat stem ".so")))
+    (step! (list alien "--file" src "--target" "x86-64-linux" opt "--allow-fp-simd" "--allow-static-mut" "--verify-ir" "--out-obj" obj))
+    (step! (list "ld" "-shared" "-z" "defs" "-z" "noexecstack" "-o" so obj))
+    so))
+
+(def- dispatch! ((alien str) (dir str) (src str) (wide bool)) -> i64 (!io !exec !ffi !fs)
+  (write-file (cat dir "/marked.als") (mark-source src))
+  (let* ((so (marked-library! alien (cat dir "/marked.als") "-O2" (cat dir "/marked")))
+         (a (open! so wide)) (b (open! (copy! so (cat dir "/marked-off.so")) nil)))
+    (check-marks! a) (check-marks! b)
+    (close! a) (close! b)
+    (say! (cat "[PASS] all 9 distinct vector loop marks " (if wide "reached (mask=511) on AVX2 only" "stay 0 without AVX2")))))
+
+;; The unified switch on one library: every non-empty value turns AVX2 off, while "" and unset leave it on. The second
+;; half needs a host with AVX2.
+(def- switch! ((api Api) (host bool)) -> i64 (!io !ffi)
+  (let ((old (env "ALIEN_NO_AVX2"))
+        (probe! (lambda ((v (? str)) (on bool)) -> i64
+                  (if (stringp v) (c-setenv "ALIEN_NO_AVX2" v 1) (c-unsetenv "ALIEN_NO_AVX2"))
+                  (init! api (if (env-off?) 1 0))
+                  (must! (fx= (has-avx2 api) (if on 1 0)) (cat "ALIEN_NO_AVX2 value " (str v))))))
+    (probe! "1" nil) (probe! "yes" nil) (probe! "0" nil)
+    (init! api 2)
+    (must! (fx= (has-avx2 api) 0) "v256_moe_init(2) must select scalar")
+    (if host (progn (probe! "" t) (probe! nil t)) 0)
+    (if (stringp old) (c-setenv "ALIEN_NO_AVX2" old 1) (c-unsetenv "ALIEN_NO_AVX2"))
+    (say! (cat "[PASS] ALIEN_NO_AVX2 = 1, yes and 0 select scalar"
+               (if host "; empty and unset select AVX2" "")))))
+
+;; ---- Planted faults ----
+
+;; #(function old new arms). A "both" fault sits in code that the two copies share, and each of them must catch it. A
+;; "wide" fault sits in a vector leaf: the AVX2 copy must catch it, and the scalar copy must still pass.
+(def- faults () -> (list (vec str))
+  (list
+    (vec "moe-wraps" "(- bytes 1)" "bytes" "both")
+    (vec "moe-span-ok" "(= p 0)" "(= p 1)" "both")
+    (vec "moe-span-ok" "(> len 4611686018427387903)" "(= 0 1)" "both")
+    (vec "moe-dim-ok" "(> x 1073741824)" "(> x 1073741825)" "both")
+    (vec "moe-extent" "(+ (* (- r 1) ld) c)" "(* r ld)" "both")
+    (vec "moe-table-ok" "(i i64 0)" "(i i64 1)" "both")
+    (vec "moe-identity" "(row i64 0)" "(row i64 1)" "both")
+    (vec "moe-copy-row" "(ptr-load-f32 src (+ s j))" "(ptr-load-f32 src s)" "both")
+    (vec "moe-copy-row-256" "(v2 f32x8 (v256-loadu-f32 src (+ s (+ j 16))))"
+         "(v2 f32x8 (v256-loadu-f32 src (+ s (+ j 8))))" "wide")
+    (vec "moe-copy-row-256" "(while (< j d)" "(while (< j (- d 1))" "wide")
+    (vec "moe-nonfinite" "(= (bit-and (f32->bits x) 2139095040) 2139095040)"
+         "(= (bit-and (f32->bits x) 2147483647) 2139095040)" "both")
+    (vec "moe-repair-row" "(if (= (call-leaf moe-nonfinite (ptr-load-f32 out (+ o j))) 1)" "(if (= 1 1)" "both")
+    (vec "moe-repair-row" "(ptr-load-f32 w (+ base q))" "(ptr-load-f32 w q)" "both")
+    (vec "moe-combine-lanes" "(s f32 0.0)" "(s f32 (ptr-load-f32 out (+ o j)))" "both")
+    (vec "moe-combine-lanes" "(set! bad (bit-or bad (call-leaf moe-nonfinite s)))" "" "both")
+    (vec "moe-combine-row-256" "(v256-or-i256 b2 b3)" "b2" "wide")
+    (vec "moe-combine-row-256" "(set! a (v256-fmadd-f32 wv" "(set! a (v256-fmadd-f32 a" "wide")
+    (vec "moe-combine-row-256" "(return (bit-or bad (call-leaf" "(return (bit-or 0 (call-leaf" "wide")
+    (vec "moe-combine-row-256" "(v256-cast-f32->i256 a) mag) fmax)" "(v256-cast-f32->i256 a) mag) mag)" "wide")
+    (vec "moe-top-key" "(- -1 m)" "(- 0 m)" "both")
+    (vec "moe-top-key" "(> m 2139095040)" "(> m 2143289344)" "both")
+    (vec "moe-top-key-256" "(v256-or-i256 nan (v256-cmpgt-i32 (v256-and-i256 x mag) inf))"
+         "(v256-cmpgt-i32 (v256-and-i256 x mag) inf)" "wide")
+    (vec "moe-top-key-256" "(while (< n 32)" "(while (< n 28)" "wide")
+    (vec "moe-exp-f32" "0.499989927" "0.49" "both")
+    (vec "moe-exp-row" "-88.0 z)))" "-8.0 z)))" "both")
+    (vec "moe-exp-row-256" "(v256-fmadd-f32 c6 r c5)" "c5" "wide")
+    (vec "moe-exp-row-256" "(v256-min-f32 far cut)" "far" "wide")
+    (vec "moe-exp-row-256" "(v256-andnot-f32 (v256-cast-i256->f32 dead) (v256-mul-f32 p two))" "(v256-mul-f32 p two)" "wide")
+    (vec "moe-exp-row-256" "(f32->f64 (load-f32 lanes 20))" "(f32->f64 (load-f32 lanes 16))" "wide")
+    (vec "moe-scale-row-256" "(v256-mul-f32 (v256-loadu-f32 probs (+ sb i)) v)" "v" "wide")
+    (vec "moe-split-inf" "(f32/ 1.0 (i64->f32 num))" "1.0" "both")
+    (vec "moe-better" "(< a b)" "(> a b)" "both")
+    (vec "moe-sift-down" "(< (+ c 1) n)" "(< (+ c 2) n)" "both")
+    (vec "moe-below-256" "(v256-add-f32 (v256-loadu-f32 scores (+ sb at)) (v256-cast-i256->f32 zero))"
+         "(v256-loadu-f32 scores (+ sb at))" "wide")
+    (vec "moe-below-256" "(v256-blendv-i8 none k (v256-cmpgt-i32 top k))" "k" "wide")
+    (vec "moe-below-256" "(if (< i (- e 8)) i (- e 8))" "(if (< i (- e 8)) i (- i i))" "wide")
+    (vec "moe-find-256" "(v256-or-i256 (v256-cmpgt-i32 x zero) (v256-cmpgt-i32 zero x))" "(v256-cmpgt-i32 x zero)" "wide")
+    (vec "moe-find-256" "(* 4 (- i at))" "0" "wide")
+    (vec "moe-select-256" "(call-leaf moe-find-256 scores sb (+ at 1) e key)" "e" "wide")
+    (vec "moe-select" "(h i64 (/ k 2))" "(h i64 0)" "both")
+    (vec "moe-renorm" "(f32* (ptr-load-f32 probs at) inv)" "(f32+ (ptr-load-f32 probs at) inv)" "both")
+    (vec "moe-router-row" "(> renorm 0)" "(= renorm 1)" "both")
+    (vec "moe-router-row" "(ptr-put-u32! slot (+ tb i) i)" "" "both")))
+
+;; Machine code of an object file, so a mutant that compiles to the same code is noticed.
+(def- code-of ((obj str)) -> str !exec (step! (list "objdump" "-d" "--no-show-raw-insn" "--section=.text" obj)))
+
+;; Runs the full set of checks in a child: 0 when it passes, 77 when a check reports an error, or the raw signal status.
+(def- gate! ((api Api)) -> i64 (!io !ffi !try !dyn)
+  (let ((st (child! (lambda () -> i64 (run-checks! api nil))))) (if (fx= (fxand st 127) 0) (fx/ st 256) st)))
+
+;; Plants one fault. Its machine code must differ from every earlier build, and the arms it names must report an error
+;; from a check; a crash or a build problem doesn't count as a catch.
+(def- fault! ((alien str) (dir str) (src str) (f (vec str)) (i i64) (wide bool) (seen (list str))) -> str
+  (!io !exec !ffi !fs !try !dyn)
+  (let* ((stem (cat dir "/fault" (str i))) (name (cat (at f 0) " " (at f 1) " -> " (at f 2))) (arms (at f 3)))
+    (write-file (cat stem ".als") (mutate src (at f 0) (at f 1) (at f 2)))
+    (let* ((so (library! alien (cat stem ".als") "-O1" stem)) (code (s/replace-all (code-of (cat stem ".o")) stem ""))
+           (scalar (open! (copy! so (cat stem "-off.so")) nil)))
+      (must! (null (member code seen)) (cat "fault has no code of its own: " name))
+      (must! (fx= (gate! scalar) (if (equal arms "wide") 0 77)) (cat "scalar copy, fault " name))
+      (if wide
+        (let ((api (open! so t))) (must! (fx= (gate! api) 77) (cat "AVX2 copy missed fault " name)) (close! api))
+        0)
+      (close! scalar)
+      (say! (cat "[PASS] caught (" arms "): " name))
+      code)))
+
+(def- fault-sweep! ((alien str) (dir str) (src str) (fs (list (vec str))) (i i64) (wide bool) (seen (list str)) (skips i64))
+  -> i64 (!io !exec !ffi !fs !try !dyn)
+  (cond ((null fs) (say! (cat "[PASS] planted faults: " (str (fx- i skips)) " caught, " (str skips) " AVX2-only skipped")) 0)
+        ((and (not wide) (equal (at (car fs) 3) "wide"))
+         (say! (cat "[SKIP] AVX2-only fault on the scalar path: " (at (car fs) 0) " " (at (car fs) 1)))
+         (fault-sweep! alien dir src (cdr fs) (fx+ i 1) wide seen (fx+ skips 1)))
+        (t (let ((code (fault! alien dir src (car fs) i wide seen)))
+             (fault-sweep! alien dir src (cdr fs) (fx+ i 1) wide (cons code seen) skips)))))
+
+;; A comment-only change must compile to the same code and pass on both copies; then every fault is planted.
+(def- faults! ((alien str) (dir str) (src str) (wide bool)) -> i64 (!io !exec !ffi !fs !try !dyn)
+  (let* ((stem (cat dir "/fault-base")) (noop (cat dir "/fault-noop")))
+    (write-file (cat stem ".als") src)
+    (write-file (cat noop ".als") (cat src "\n;; A comment changes nothing.\n"))
+    (library! alien (cat stem ".als") "-O1" stem)
+    (let* ((so (library! alien (cat noop ".als") "-O1" noop)) (base (s/replace-all (code-of (cat stem ".o")) stem ""))
+           (api (open! so wide)) (scalar (open! (copy! so (cat noop "-off.so")) nil)))
+      (must! (equal base (s/replace-all (code-of (cat noop ".o")) noop "")) "the noop must compile to the same code")
+      (must! (and (fx= (gate! api) 0) (fx= (gate! scalar) 0)) "the noop must pass")
+      (close! api) (close! scalar)
+      (say! "[PASS] noop survives with identical code")
+      (fault-sweep! alien dir src (faults) 0 wide (list base) 0))))
+
+;; ---- Benchmark ----
+
+;; A job is 12 words: kernel kind, entry point, repeats, D, K, E, then output, input, weights, idx or tidx, slot, tmp.
+(def- job@ ((job int) (i i64)) -> i64 !ffi (ffi-read-i64 job (fx* i 8)))
+
+(def- put-job! ((job i64) (i i64) (vs (list i64))) -> i64 !ffi
+  (if (null vs) 0 (progn (ffi-write-i64 job (fx* i 8) (car vs)) (put-job! job (fx+ i 1) (cdr vs)))))
+
+;; Runs rows [lo, hi) of a job. Returns 1 when every call returned 0, which is what the thread pool expects.
+(def- bench-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+  (bench-repeat! job lo (fx- hi lo) (job@ job 2)))
+
+(def- bench-repeat! ((job int) (lo i64) (rows i64) (left i64)) -> i64 !ffi
+  (if (fx= left 0) 1
+    (let* ((kind (job@ job 0)) (f (job@ job 1)) (d (job@ job 3)) (k (job@ job 4)) (e (job@ job 5)) (n (fx* rows d))
+           (row-at (fx* 4 (fx* lo d))) (pick-at (fx* 4 (fx* lo k))) (out (fx+ (job@ job 6) row-at)) (in (job@ job 7))
+           (rc (cond
+                 ((fx= kind 0)
+                  (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr i64 i64 c-ptr i64 i64) -> i64)
+                             f rows d out n in (fx* e d) d (fx+ (job@ job 9) (fx* 4 lo)) e d))
+                 ((fx= kind 1)
+                  (call-c-fn (c-fn (i64 i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64 c-ptr i64 i64) -> i64)
+                             f rows d out n d in (fx* e d) d (fx+ (job@ job 8) pick-at) (fx* rows k)
+                             (fx+ (job@ job 9) pick-at) k e))
+                 (t
+                  (call-c-fn (c-fn (i64 i64 i64 i64 c-ptr i64 c-ptr i64 c-ptr c-ptr c-ptr i64) -> i64)
+                             f rows d k 1 (fx+ in row-at) n out n (fx+ (job@ job 9) pick-at) (fx+ (job@ job 10) pick-at)
+                             (fx+ (job@ job 11) (fx+ row-at pick-at)) (fx+ n (fx* rows k)))))))
+      (if (fx= rc 0) (bench-repeat! job lo rows (fx- left 1)) 0))))
+
+;; Times one run with fresh NaN outputs, then checks every output element against the reference.
+(def- bench-run! ((pool (? tp/CpuPool)) (job i64) (rows i64)) -> i64 (!io !actors !ffi !try)
+  (let* ((kind (job@ job 0)) (d (job@ job 3)) (k (job@ job 4)) (n (fx* rows d)) (out (job@ job 6)) (in (job@ job 7))
+         (idx (job@ job 9)))
+    (fill! out 0 n (qnan))
+    (if (fx= kind 2) (progn (fill! idx 0 (fx* rows k) 4294967295) (fill! (job@ job 10) 0 (fx* rows k) 4294967295)) 0)
+    (let* ((t0 (sys-time-ns))
+           (ok (if (null pool) (fx= (bench-chunk 0 rows job) 1)
+                 (eq (car (tp/cpu-parallel-for-c! pool rows 1
+                            (ffi-callback bench-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) job)) 'ok)))
+           (ns (fx- (sys-time-ns) t0)))
+      (must! ok "benchmark call")
+      (cond ((fx= kind 0) (gather-same! out in idx 0 n d d d 0))
+            ((fx= kind 1) (combine-close! out in (job@ job 8) idx 0 n d k d d))
+            (t (must! (at-most? (router-err in out idx (job@ job 10) 0 0 rows d k 1 0.0) 1.0e-5) "benchmark router output")))
+      ns)))
+
+;; Best AVX2 and scalar times over alternating rounds, as (wide . scalar).
+(def- bench-best! ((pool (? tp/CpuPool)) (wj i64) (sj i64) (rows i64) (left i64) (w i64) (sc i64)) -> (pair i64 i64)
+  (!io !actors !ffi !try)
+  (if (fx= left 0) (cons w sc)
+    (let* ((w2 (bench-run! pool wj rows)) (s2 (bench-run! pool sj rows)))
+      (bench-best! pool wj sj rows (fx- left 1) (min-i w w2) (min-i sc s2)))))
+
+;; Two decimals of a ratio.
+(def- ratio ((a i64) (b i64)) -> str
+  (let ((v (fx/ (fx* a 100) b))) (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0") "x")))
+
+;; Measures one shape and prints nanoseconds per call. least is the smallest accepted scalar / AVX2 ratio in percent.
+(def- bench-shape! ((wide Api) (scalar Api) (pool (? tp/CpuPool)) (kind i64) (rows i64) (d i64) (k i64) (e i64) (reps i64)
+                    (least i64)) -> i64 (!io !actors !ffi !try)
+  (let* ((n (fx* rows d)) (kn (fx* rows (if (fx= k 0) 1 k))) (in-n (if (fx= kind 2) n (fx* e d)))
+         (out (alloc! n 0)) (in (alloc! in-n 0)) (w (alloc! kn 0)) (idx (alloc! kn 0)) (slot (alloc! kn 0))
+         (tmp (alloc! (fx+ n kn) 0)) (wj (c-calloc 12 8)) (sj (c-calloc 12 8)) (big 1000000000000)
+         (entry (lambda ((api Api)) -> i64
+                  (cond ((fx= kind 0) (api-gather api)) ((fx= kind 1) (api-combine api)) (t (api-router api))))))
+    (noise! in 0 in-n 3 3.0)
+    (noise! w 0 kn 5 1.5)
+    (words! idx 0 kn 11 e)
+    (put-job! wj 0 (list kind (entry wide) reps d k e out in w idx slot tmp))
+    (put-job! sj 0 (list kind (entry scalar) reps d k e out in w idx slot tmp))
+    (let* ((best (bench-best! pool wj sj rows 7 big big)) (a (car best)) (b (cdr best)))
+      (say! (cat "[BENCH] " (if (null pool) "1T " "8T ") (kind-name kind) " " (str rows) "x" (str d) " K=" (str k)
+                  ": scalar " (str (fx/ b reps)) " ns, AVX2 " (str (fx/ a reps)) " ns, " (ratio b a)))
+      (must! (fx>= (fx* b 100) (fx* a least)) (cat (kind-name kind) " D=" (str d) " is slower than allowed"))
+      (free-all! (list out in w idx slot tmp wj sj)))))
+
+;; Short rows around the 8-lane cutoff, 2,000 calls per run. Below 8 lanes both copies run the same code.
+(def- bench-small! ((wide Api) (scalar Api) (ds (list i64))) -> i64 (!io !actors !ffi !try)
+  (if (null ds) 0
+    (let ((d (car ds)))
+      (bench-shape! wide scalar nil 0 2 d 1 8 2000 85)
+      (bench-shape! wide scalar nil 1 2 d 2 8 2000 85)
+      (bench-shape! wide scalar nil 2 2 d (min-i d 2) d 2000 85)
+      (bench-small! wide scalar (cdr ds)))))
+
+(def- bench-bulk! ((wide Api) (scalar Api) (pool (? tp/CpuPool))) -> i64 (!io !actors !ffi !try)
+  (bench-shape! wide scalar pool 0 4096 128 1 64 8 100)
+  (bench-shape! wide scalar pool 0 4096 1024 1 64 1 100)
+  (bench-shape! wide scalar pool 1 4096 128 4 64 2 100)
+  (bench-shape! wide scalar pool 1 1024 1024 4 64 1 100)
+  (bench-shape! wide scalar pool 2 4096 64 4 64 2 100)
+  (bench-shape! wide scalar pool 2 4096 128 4 128 1 100)
+  (bench-shape! wide scalar pool 2 1024 1024 4 1024 1 100)
+  (bench-shape! wide scalar pool 2 1024 1024 0 1024 1 100))
+
+(def- bench! ((wide Api) (scalar Api)) -> i64 (!io !actors !ffi !try)
+  (say! "[BENCH] best of 7 unpinned runs, -O2, ns per call; every output is NaN-filled before and checked after each run")
+  (bench-small! wide scalar (list 1 4 7 8 9 12 15 16 17 24 31 32))
+  (bench-bulk! wide scalar nil)
+  (let ((pool (tp/cpu-pool-create 8)))
+    (must! (fx= (tp/cpu-pool-threads pool) 8) "pool threads")
+    (bench-bulk! wide scalar pool)
+    (tp/cpu-pool-destroy! pool)
+    0))
+
+;; ---- Suite ----
+
+;; The unified switch: any non-empty value of ALIEN_NO_AVX2.
+(def- env-off? () -> bool !ffi
+  (let ((v (env "ALIEN_NO_AVX2"))) (and (stringp v) (not (equal v "")))))
+
+;; True when the kernel lists every feature the AVX2 path needs and the zero probe isn't asked for.
+(def- host-wide? () -> bool (!ffi !fs-ro)
+  (let* ((zero (env "ALIEN_V256_ZERO_PROBE")) (info (s/split-lines (read-file "/proc/cpuinfo")))
+         (flags (cpu-flags info)))
+    (and (not (and (stringp zero) (not (equal zero "")) (not (equal zero "0"))))
+         (not (null (member "avx2" flags))) (not (null (member "fma" flags))) (not (null (member "f16c" flags))))))
+
+(def- cpu-flags ((lines (list str))) -> (list str)
+  (cond ((null lines) nil)
+        ((s/starts-with (car lines) "flags") (s/split-ws (car lines)))
+        (t (cpu-flags (cdr lines)))))
+
+;; Valgrind maps its own tool files into the process.
+(def- valgrind? () -> bool !fs-ro (s/contains (read-file "/proc/self/maps") "/valgrind/"))
+
+;; One optimization level: the native copy and the forced-scalar copy both run the full set of checks.
+(def- level! ((alien str) (dir str) (opt str) (wide bool)) -> i64 (!io !exec !ffi)
+  (let* ((so (library! alien (kernel-path) opt (cat dir "/moe" opt)))
+         (native (open! so wide)) (scalar (open! (copy! so (cat dir "/moe" opt "-off.so")) nil)))
+    (run-checks! native (cat opt (if wide " AVX2" " scalar")))
+    (long-softmax! native (cat opt (if wide " AVX2" " scalar")))
+    (run-checks! scalar (cat opt " forced scalar"))
+    (long-softmax! scalar (cat opt " forced scalar"))
+    (close! native)
+    (close! scalar)))
+
+;; Checks that need a loaded -O2 copy of each arm: the switch, live traps, guard pages and the benchmark.
+(def- extras! ((alien str) (dir str) (host bool) (wide bool) (vg bool)) -> i64 (!io !exec !ffi !fs !try !actors !dyn)
+  (write-file (cat dir "/ctl.als") (control-source))
+  (let* ((so (library! alien (kernel-path) "-O2" (cat dir "/extra"))) (api (open! so wide))
+         (scalar (open! (copy! so (cat dir "/extra-off.so")) nil))
+         (ctl (c-dlopen (library! alien (cat dir "/ctl.als") "-O2" (cat dir "/ctl")) 2)))
+    (must! (not (= ctl 0)) "control library")
+    (if vg (say! "[SKIP] forked trap and guard-page children under Valgrind")
+      (progn (live-guards! ctl) (live-traps! api ctl) (live-traps! scalar ctl) 0))
+    (cond ((not (equal (env "ALIEN_V256_MOE_BENCH") "1")) 0)
+          ((not wide) (say! "[SKIP] benchmark: the AVX2 path is off") 0)
+          (t (bench! api scalar)))
+    (switch! api host)
+    (close! api)
+    (close! scalar)))
+
+(def main () -> i64 (!io !exec !ffi !fs !fs-ro !try !actors !dyn)
+  (let ((alien (let ((v (env "ALIEN"))) (if (stringp v) v "build/alien")))
+        (os (at (sh/exec-timeout 10 nil (list "uname" "-sm") "") 1)))
+    (cond
+      ((not (equal (s/trim os) "Linux x86_64")) (say! "[SKIP-SUITE] simd_v256_moe: needs x86-64 Linux") 0)
+      ((not (sh/exec-p alien)) (say! (cat "[SKIP-SUITE] simd_v256_moe: no compiler at " alien)) 0)
+      (t
+       (sh/with-temp-dir "simd-v256-moe"
+         (lambda ((dir str)) -> i64
+           (let* ((src (read-file (kernel-path))) (host (host-wide?)) (wide (and host (not (env-off?)))) (vg (valgrind?)))
+             (if wide 0
+               (say! (cat "[SKIP] AVX2 path: "
+                          (if host "ALIEN_NO_AVX2 is set" "no AVX2, FMA and F16C on this host (or zero probe)")
+                           "; every scalar check still runs")))
+             (audit! alien dir)
+             (level! alien dir "-O1" wide)
+             (level! alien dir "-O2" wide)
+             (level! alien dir "-Os" wide)
+             (dispatch! alien dir src wide)
+             (extras! alien dir host wide vg)
+             (cond (vg (say! "[SKIP] planted faults under Valgrind") 0)
+                   ((equal (env "ALIEN_V256_MOE_FAULTS") "0") (say! "[SKIP] planted faults: turned off") 0)
+                   (t (faults! alien dir src wide)))
+             (say! "[PASS] test_simd_v256_moe")
+             0)))))))
