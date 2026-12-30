@@ -1,0 +1,413 @@
+;;; Print content-disposition rows for comparison with the fixed transcript.
+(import content_disp_checked :as c)
+(import str :as s)
+
+;; Copy the string bytes without interpreting them as Unicode characters.
+(def- fill ((text str) (i i64) (buf !u8-vec)) -> u8-vec
+  (if (fx= i (len text)) buf
+    (fill text (fx+ i 1) (u8-vec-set buf i (byte text i)))))
+
+;; Allocate exactly the number of input bytes.
+(def- input ((text str)) -> u8-vec
+  (fill text 0 (u8-vec-make (len text) 0)))
+
+;; Fragments for each slot, reversed once below.
+(def- frags ((buf &i64-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (i64-vec-len buf)) acc
+    (frags buf (fx+ i 1) (cons (cat ":" (str (i64-vec-ref buf i))) acc))))
+
+;; Show the slot count and the entire vector, including slots after the record.
+(def- slots ((buf &i64-vec)) -> str
+  (cat ":" (str (i64-vec-len buf)) (string-join (reverse (frags buf 0 nil)) "")))
+
+;; Show the byte count and entire destination in lowercase hex, canaries included.
+(def- buffer-hex ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+  (if (fx= i (u8-vec-len buf)) (cat (str (u8-vec-len buf)) ":" (s/bytes-to-hex (strbuf-to-str out)))
+    (buffer-hex buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+;; Give boolean results a fixed byte representation.
+(def- flag ((ok bool)) -> str (if ok "1" "0"))
+
+;; Set a slot only when the record holds it.
+(def- set-if ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+  (if (fx< i (i64-vec-len m)) (i64-vec-set m i v) m))
+
+;; Show each metadata accessor, then the counted record itself.
+(def- show-meta ((tag str) (m &i64-vec)) -> nil !io
+  (print (cat tag "=" (str (c/cdisp-meta-rc m)) ":" (str (c/cdisp-meta-err-off m))
+           ":" (str (c/cdisp-meta-kind m)) ":" (str (c/cdisp-meta-type-off m))
+           ":" (str (c/cdisp-meta-type-len m)) ":" (str (c/cdisp-meta-param-count m))
+           ":" (str (c/cdisp-meta-fname-off m)) ":" (str (c/cdisp-meta-fname-len m))
+           ":" (str (c/cdisp-meta-fname-star-off m)) ":" (str (c/cdisp-meta-fname-star-len m))
+           ":" (str (c/cdisp-meta-fname-decoded-len m)) ":" (str (c/cdisp-meta-flags-seen m))
+           (slots m))))
+
+;; Forge distinct fixnum slots in a record of the chosen length.
+(def- forged ((tag str) (n i64) (rc i64) (off i64)) -> nil !io
+  (let* (((m0 !i64-vec) (set-if (set-if (i64-vec-make n 707) 0 rc) 1 off))
+         ((m1 !i64-vec) (set-if (set-if (set-if (set-if m0 2 1) 3 20) 4 21) 5 22))
+         ((m2 !i64-vec) (set-if (set-if (set-if (set-if m1 6 23) 7 24) 8 25) 9 26))
+         ((m !i64-vec) (set-if (set-if m2 10 27) 11 28)))
+    (show-meta tag m)))
+
+;; Read a status slot holding 2^60, one past the fixnum range.
+(def- corrupt-rc-pos () -> nil !io
+  (show-meta "meta-rc-past-fixnum" (i64-vec-set (i64-vec-set (i64-vec-make 12 707) 0 1152921504606846976) 1 5)))
+
+;; Read a status slot holding the largest signed 64-bit word.
+(def- corrupt-rc-max () -> nil !io
+  (show-meta "meta-rc-i64-max" (i64-vec-set (i64-vec-set (i64-vec-make 12 707) 0 9223372036854775807) 1 5)))
+
+;; Read an offset slot holding 2^60, one past the fixnum range.
+(def- corrupt-off-pos () -> nil !io
+  (show-meta "meta-off-past-fixnum" (i64-vec-set (i64-vec-set (i64-vec-make 12 707) 0 0) 1 1152921504606846976)))
+
+;; Read an offset slot one below the fixnum range.
+(def- corrupt-off-neg () -> nil !io
+  (show-meta "meta-off-below-fixnum" (i64-vec-set (i64-vec-set (i64-vec-make 12 707) 0 0) 1 -1152921504606846977)))
+
+;; Counted policy and observed-property constants.
+(def- consts-flags () -> nil !io
+  (print (cat "consts-flags=13:" (str (c/FLAG-NONE)) ":" (str (c/FLAG-ALLOW-OWS))
+           ":" (str (c/FLAG-ALLOW-FORM-DATA)) ":" (str (c/FLAG-ALLOW-EXT-TYPE))
+           ":" (str (c/FLAG-SAFE-FILENAME)) ":" (str (c/FLAG-REQUIRE-FILENAME))
+           ":" (str (c/SEEN-OUTER-OWS)) ":" (str (c/SEEN-FILENAME))
+           ":" (str (c/SEEN-FILENAME-STAR)) ":" (str (c/SEEN-QUOTED-FILENAME))
+           ":" (str (c/SEEN-UTF8)) ":" (str (c/SEEN-LATIN1)) ":" (str (c/SEEN-SAFE)))))
+
+;; Fresh metadata and iterator records with their required lengths.
+(def- records-new () -> nil !io
+  (print (cat "records-new=" (str (c/cdisp-meta-len)) (slots (c/cdisp-meta-new))
+           ":" (str (c/cdisp-param-len)) (slots (c/cdisp-param-new)))))
+
+;; One diagnostic, counted and in lowercase hex.
+(def- err-row ((tag str) (rc i64)) -> nil !io
+  (let ((m (c/cdisp-err-msg rc)))
+    (print (cat tag "=" (str (len m)) ":" (s/bytes-to-hex m)))))
+
+;; Check a header over an explicit span; wrappers and the record stay in the row.
+(def- val-span ((tag str) (full str) (sp i64) (ep i64) (f i64) (ml i64) (mp i64) (n i64)) -> nil !io
+  (let* ((src (input full))
+         ((m !i64-vec) (c/cdisp-validate-into src sp ep f ml mp (i64-vec-make n 707))))
+    (print (cat tag "=" (str (c/cdisp-validate src sp ep f ml mp))
+             ":" (flag (c/cdisp-valid? src sp ep f ml mp)) (slots m)))))
+
+;; Check a header between wrapper canaries that a span-end overread would see.
+(def- val ((tag str) (wire str) (f i64) (ml i64) (mp i64) (n i64)) -> nil !io
+  (val-span tag (cat "x?!" wire "z^") 3 (fx+ 3 (len wire)) f ml mp n))
+
+;; Read one iterator step at an absolute cursor.
+(def- iter ((tag str) (wire str) (pos i64) (f i64) (n i64)) -> nil !io
+  (let* ((src (input (cat "x?!" wire "z^")))
+         ((o !i64-vec) (c/cdisp-next-param-into src pos (fx+ 3 (len wire)) f (i64-vec-make n 707))))
+    (print (cat tag "=" (str (c/cdisp-param-rc o)) (slots o)))))
+
+;; Forge an iterator status in a record of the chosen length.
+(def- forged-param ((tag str) (n i64) (rc i64)) -> nil !io
+  (let (((o !i64-vec) (set-if (i64-vec-make n 707) 7 rc)))
+    (print (cat tag "=" (str (c/cdisp-param-rc o)) (slots o)))))
+
+;; Follow next-pos until the iterator stops, collecting counted fragments in reverse.
+(def- walk-loop ((src &u8-vec) (pos i64) (ep i64) (f i64) (fuel i64)
+                 (n i64) (acc (list str))) -> str
+  (if (fx= fuel 0) (cat (str n) (string-join (reverse acc) ""))
+    (let* (((o !i64-vec) (c/cdisp-next-param-into src pos ep f (i64-vec-make 10 707)))
+           (next (cons (cat "|" (str (c/cdisp-param-rc o)) (slots o)) acc)))
+      (if (fx= (c/cdisp-param-rc o) 1)
+        (walk-loop src (i64-vec-ref o 6) ep f (fx- fuel 1) (fx+ n 1) next)
+        (cat (str (fx+ n 1)) (string-join (reverse next) ""))))))
+
+;; Walk every parameter of a checked header from the end of its type.
+(def- walk ((tag str) (wire str) (f i64)) -> nil !io
+  (let* ((src (input (cat "x?!" wire "z^"))) (ep (fx+ 3 (len wire)))
+         ((m !i64-vec) (c/cdisp-validate-into src 3 ep f 999 64 (i64-vec-make 12 707))))
+    (print (cat tag "=" (str (c/cdisp-meta-rc m)) ":"
+             (walk-loop src (fx+ (c/cdisp-meta-type-off m) (c/cdisp-meta-type-len m)) ep f 12 0 nil)))))
+
+;; Validate, then show the filename room check and whole destination.
+(def- dec ((tag str) (wire str) (f i64) (wp i64) (dlen i64) (cap i64)) -> nil !io
+  (let* ((src (input (cat "x?!" wire "z^"))) (ep (fx+ 3 (len wire)))
+         ((m !i64-vec) (c/cdisp-validate-into src 3 ep f 999 64 (i64-vec-make 12 707)))
+         (check (c/cdisp-decode-filename-check src m wp dlen))
+         ((out !u8-vec) (c/cdisp-decode-filename-into (u8-vec-make cap 165) wp dlen src m)))
+    (print (cat tag "=" (str (c/cdisp-meta-rc m)) ":" (str check) ":"
+             (buffer-hex out 0 (strbuf-new cap))))))
+
+;; Validate, change one metadata slot, then decode through the changed record.
+(def- dec-tamper ((tag str) (wire str) (f i64) (slot i64) (value i64)
+                  (wp i64) (dlen i64) (cap i64)) -> nil !io
+  (let* ((src (input (cat "x?!" wire "z^"))) (ep (fx+ 3 (len wire)))
+         ((m0 !i64-vec) (c/cdisp-validate-into src 3 ep f 999 64 (i64-vec-make 12 707)))
+         ((m !i64-vec) (i64-vec-set m0 slot value))
+         (check (c/cdisp-decode-filename-check src m wp dlen))
+         ((out !u8-vec) (c/cdisp-decode-filename-into (u8-vec-make cap 165) wp dlen src m)))
+    (print (cat tag "=" (str (c/cdisp-meta-rc m)) ":" (str check) ":"
+             (buffer-hex out 0 (strbuf-new cap))))))
+
+;; Show canonical size, room check and whole destination.
+(def- emit ((tag str) (wire str) (f i64) (ml i64) (mp i64) (wp i64) (dlen i64) (cap i64)) -> nil !io
+  (let* ((src (input (cat "x?!" wire "z^"))) (ep (fx+ 3 (len wire)))
+         (size (c/cdisp-canonical-size src 3 ep f ml mp))
+         (check (c/cdisp-emit-canonical-check src 3 ep f ml mp wp dlen))
+         ((out !u8-vec) (c/cdisp-emit-canonical-into (u8-vec-make cap 165) wp dlen src 3 ep f ml mp)))
+    (print (cat tag "=" (str size) ":" (str check) ":" (buffer-hex out 0 (strbuf-new cap))))))
+
+;; Print metadata rows.
+(def- rows-meta () -> nil !io
+  (consts-flags)
+  (records-new)
+  (err-row "err-m15" -15)
+  (err-row "err-m14" -14)
+  (err-row "err-m13" -13)
+  (err-row "err-m12" -12)
+  (err-row "err-m11" -11)
+  (err-row "err-m10" -10)
+  (err-row "err-m9" -9)
+  (err-row "err-m8" -8)
+  (err-row "err-m7" -7)
+  (err-row "err-m6" -6)
+  (err-row "err-m5" -5)
+  (err-row "err-m4" -4)
+  (err-row "err-m3" -3)
+  (err-row "err-m2" -2)
+  (err-row "err-m1" -1)
+  (err-row "err-0" 0)
+  (err-row "err-1" 1)
+  (forged "meta-empty" 0 0 -1)
+  (forged "meta-11" 11 0 -1)
+  (forged "meta-12" 12 0 -1)
+  (forged "meta-14" 14 -14 0)
+  (forged "meta-rc-one" 12 1 5)
+  (forged "meta-rc-m15" 12 -15 5)
+  (forged "meta-off-fixmax" 12 0 1152921504606846975)
+  (forged "meta-off-fixmin" 12 0 -1152921504606846976)
+  (corrupt-rc-pos)
+  (corrupt-rc-max)
+  (corrupt-off-pos)
+  (corrupt-off-neg)
+  (forged-param "param-7" 7 1)
+  (forged-param "param-8-one" 8 1)
+  (forged-param "param-8-two" 8 2)
+  (forged-param "param-8-m14" 8 -14)
+  (forged-param "param-10" 10 0))
+
+;; Print disposition rows.
+(def- rows-disp-1 () -> nil !io
+  (val "val-inline" "inline" 0 999 64 12)
+  (val "val-attachment" "ATTACHMENT" 0 999 64 12)
+  (val "val-case" "InLiNe;FiLeNaMe=Report.txt" 0 999 64 12)
+  (val "val-flags-31" " inline;filename=a " 31 999 64 12)
+  (val "val-flags-32" "inline" 32 999 64 12)
+  (val "val-flags-neg" "inline" -1 999 64 12)
+  (val "val-max-exact" "inline" 0 6 64 12)
+  (val "val-max-short" "inline" 0 5 64 12)
+  (val "val-max-zero" "inline" 0 0 64 12)
+  (val "val-max-neg" "inline" 0 -1 64 12)
+  (val "val-max-huge" "inline" 0 1152921504606846975 64 12)
+  (val "val-params-64" "inline" 0 999 64 12)
+  (val "val-params-65" "inline" 0 999 65 12)
+  (val "val-params-neg" "inline" 0 999 -1 12)
+  (val "val-params-zero" "inline;a=1" 0 999 0 12)
+  (val "val-params-exact" "inline;a=1;b=2" 0 999 2 12)
+  (val "val-params-over" "inline;a=1;b=2" 0 999 1 12)
+  (val "val-empty" "" 0 999 64 12)
+  (val "val-ows-only" (cat " " (bytes-byte 9) " ") 1 999 64 12)
+  (val "val-ows-only-strict" " " 0 999 64 12)
+  (val "val-lead-ows" (cat (bytes-byte 9) "inline") 0 999 64 12)
+  (val "val-lead-ows-ok" (cat (bytes-byte 9) "inline") 1 999 64 12)
+  (val "val-trail-ows" (cat "inline" (bytes-byte 9)) 0 999 64 12)
+  (val "val-trail-ows-ok" (cat "inline" (bytes-byte 9)) 1 999 64 12)
+  (val "val-ext-type" "custom-thing" 0 999 64 12)
+  (val "val-ext-type-ok" "custom-thing;x=1" 4 999 64 12)
+  (val "val-type-junk" "@inline" 0 999 64 12)
+  (val "val-type-slash" "in/line" 0 999 64 12)
+  (val "val-form-strict" "form-data;name=a" 0 999 64 12)
+  (val "val-form" "form-data;name=a" 2 999 64 12)
+  (val "val-form-ext-flag" "form-data;name=a" 4 999 64 12)
+  (val "val-form-no-name" "form-data;filename=a" 2 999 64 12)
+  (val "val-form-star" "form-data;name=a;filename*=UTF-8''x" 2 999 64 12)
+  (val "val-form-xstar" "form-data;name=a;x*=UTF-8''x" 2 999 64 12)
+  (val "val-form-cont" "form-data;name=a;filename*0=x;name*0=y" 2 999 64 12)
+  (val "val-require-missing" "inline" 16 999 64 12))
+
+;; Print disposition rows.
+(def- rows-disp-2 () -> nil !io
+  (val "val-require-star" "inline;filename*=UTF-8''a" 16 999 64 12)
+  (val "val-after-type" "inline x" 0 999 64 12)
+  (val "val-after-value" "inline;a=1 x" 0 999 64 12)
+  (val "val-trailing-semi" "inline;" 0 999 64 12)
+  (val "val-trailing-semi-ows" "inline;  " 1 999 64 12)
+  (val "val-empty-param" "inline;;a=1" 0 999 64 12)
+  (val "val-lone-star" "inline;*=x" 0 999 64 12)
+  (val "val-star-name" "inline;x*=UTF-8''y" 0 999 64 12)
+  (val "val-sp-before-eq" "inline;a =1" 0 999 64 12)
+  (val "val-sp-after-eq" "inline;a= 1" 0 999 64 12)
+  (val "val-no-eq" "inline;abc" 0 999 64 12)
+  (val "val-token-empty" "inline;a=" 0 999 64 12)
+  (val "val-token-junk" "inline;a=1@" 0 999 64 12)
+  (val "val-token-chars" "inline;a=!#$%&'*+-.^_`|~09AZaz" 0 999 64 12)
+  (val "val-quoted" "inline;filename=\"a b.txt\"" 0 999 64 12)
+  (val "val-quoted-empty" "inline;filename=\"\"" 0 999 64 12)
+  (val "val-quoted-escapes" "inline;x=\"a\\\"b\\\\c\\q\"" 0 999 64 12)
+  (val "val-quoted-htab-obs" (cat "inline;x=\"a" (bytes-byte 9) (bytes-byte 128) (bytes-byte 233) (bytes-byte 255) "\"") 0 999 64 12)
+  (val "val-quoted-ctl" (cat "inline;x=\"a" (bytes-byte 1) "b\"") 0 999 64 12)
+  (val "val-quoted-esc-ctl" (cat "inline;x=\"a\\" (bytes-byte 1) "b\"") 0 999 64 12)
+  (val "val-quoted-nul" (cat "inline;x=\"a" (bytes-byte 0) "b\"") 0 999 64 12)
+  (val "val-quoted-del" (cat "inline;x=\"a" (bytes-byte 127) "b\"") 0 999 64 12)
+  (val "val-quoted-unterminated" "inline;x=\"abc" 0 999 64 12)
+  (val "val-quoted-backslash-end" "inline;x=\"abc\\" 0 999 64 12)
+  (val "val-ows-semi" (cat "inline " (bytes-byte 9) "; " (bytes-byte 9) "a=1 " (bytes-byte 9) "; b=2") 0 999 64 12)
+  (val "val-dup" "inline;a=1;A=2" 0 999 64 12)
+  (val "val-dup-filename" "inline;filename=a;FILENAME=b" 0 999 64 12)
+  (val "val-filename-and-star" "inline;filename=a;filename*=UTF-8''b" 0 999 64 12)
+  (val "val-cont" "inline;filename*0=a;filename*1=b" 0 999 64 12)
+  (val "val-64-params" (cat "inline;p0=v;p1=v;p2=v;p3=v;p4=v;p5=v;p6=v;p7=v;p8=v;p9=v;p10=v;p11=v;p12=v;p13=v;p14=v;p15=v;p16" "=v;p17=v;p18=v;p19=v;p20=v;p21=v;p22=v;p23=v;p24=v;p25=v;p26=v;p27=v;p28=v;p29=v;p30=v;p31=v;p32" "=v;p33=v;p34=v;p35=v;p36=v;p37=v;p38=v;p39=v;p40=v;p41=v;p42=v;p43=v;p44=v;p45=v;p46=v;p47=v;p48" "=v;p49=v;p50=v;p51=v;p52=v;p53=v;p54=v;p55=v;p56=v;p57=v;p58=v;p59=v;p60=v;p61=v;p62=v;p63=v") 0 999 64 12)
+  (val "val-meta-11" "inline;filename=a" 0 999 64 11)
+  (val "val-meta-14" "inline;filename=a" 0 999 64 14)
+  (val "val-meta-14-err" "inline;a" 0 999 64 14)
+  (val-span "val-overread-quoted" "xinline;x=\"abc\"y" 1 14 0 999 64 12)
+  (val-span "val-overread-pct" "xinline;x*=UTF-8''%C3%A9y" 1 21 0 999 64 12)
+  (val-span "val-at-edges" "inline;a=1" 0 10 0 999 64 12))
+
+;; Print disposition rows.
+(def- rows-disp-3 () -> nil !io
+  (val-span "val-bad-start" "inline" -1 6 0 999 64 12)
+  (val-span "val-bad-order" "inline" 4 3 0 999 64 12)
+  (val-span "val-bad-end" "inline" 0 7 0 999 64 12)
+  (val-span "val-nul-before" (cat (bytes-byte 0) "inline;a=1" (bytes-byte 0)) 1 11 0 999 64 12))
+
+;; Print extended-value and filename safety rows.
+(def- rows-ext-1 () -> nil !io
+  (val "ext-utf8" "inline;filename*=UTF-8''%C3%A9ab" 0 999 64 12)
+  (val "ext-latin1" "inline;filename*=ISO-8859-1'en'%E9ab" 0 999 64 12)
+  (val "ext-case" "inline;filename*=uTf-8'EN-us'a" 0 999 64 12)
+  (val "ext-lang8" "inline;filename*=UTF-8'abcdefgh'a" 0 999 64 12)
+  (val "ext-lang9" "inline;filename*=UTF-8'abcdefghi'a" 0 999 64 12)
+  (val "ext-lang-digit-first" "inline;filename*=UTF-8'1a'a" 0 999 64 12)
+  (val "ext-lang-digit-later" "inline;filename*=UTF-8'en-1a23'a" 0 999 64 12)
+  (val "ext-lang-8-later" "inline;filename*=UTF-8'en-12345678'a" 0 999 64 12)
+  (val "ext-lang-9-later" "inline;filename*=UTF-8'en-123456789'a" 0 999 64 12)
+  (val "ext-lang-empty-sub" "inline;filename*=UTF-8'en-'a" 0 999 64 12)
+  (val "ext-lang-lead-dash" "inline;filename*=UTF-8'-en'a" 0 999 64 12)
+  (val "ext-lang-no-quote" "inline;filename*=UTF-8'en" 0 999 64 12)
+  (val "ext-charset-ascii" "inline;filename*=ASCII''a" 0 999 64 12)
+  (val "ext-charset-missing-q" "inline;filename*=UTF-8a" 0 999 64 12)
+  (val "ext-empty" "inline;filename*=UTF-8''" 0 999 64 12)
+  (val "ext-attr-chars" "inline;x*=UTF-8''!#$&+-.^_`|~09AZaz" 0 999 64 12)
+  (val "ext-star-char" "inline;x*=UTF-8''a*b" 0 999 64 12)
+  (val "ext-quote-char" "inline;x*=UTF-8''a'b" 0 999 64 12)
+  (val "ext-pct-short" "inline;x*=UTF-8''a%2" 0 999 64 12)
+  (val "ext-pct-none" "inline;x*=UTF-8''a%" 0 999 64 12)
+  (val "ext-pct-bad-hi" "inline;x*=UTF-8''a%G0" 0 999 64 12)
+  (val "ext-pct-bad-lo" "inline;x*=UTF-8''a%0G" 0 999 64 12)
+  (val "ext-pct-lower" "inline;filename*=UTF-8''%c3%a9" 0 999 64 12)
+  (val "ext-utf8-max" "inline;filename*=UTF-8''%F4%8F%BF%BF" 0 999 64 12)
+  (val "ext-utf8-past" "inline;filename*=UTF-8''%F4%90%80%80" 0 999 64 12)
+  (val "ext-utf8-surr" "inline;filename*=UTF-8''%ED%A0%80" 0 999 64 12)
+  (val "ext-utf8-overlong" "inline;filename*=UTF-8''%E0%9F%BF" 0 999 64 12)
+  (val "ext-utf8-trunc" "inline;filename*=UTF-8''a%C3" 0 999 64 12)
+  (val "ext-utf8-trunc-semi" "inline;x*=UTF-8''%C3;a=1" 0 999 64 12)
+  (val "ext-latin1-bytes" "inline;x*=ISO-8859-1''%00%80%FF" 0 999 64 12)
+  (val "safe-dot" "inline;filename=." 8 999 64 12)
+  (val "safe-dotdot" "inline;filename=.." 8 999 64 12)
+  (val "safe-dot3" "inline;filename=..." 8 999 64 12)
+  (val "safe-a-dotdot-b" "inline;filename=a..b" 8 999 64 12)
+  (val "safe-empty-quoted" "inline;filename=\"\"" 8 999 64 12)
+  (val "safe-empty-star" "inline;filename*=UTF-8''" 8 999 64 12))
+
+;; Print extended-value and filename safety rows.
+(def- rows-ext-2 () -> nil !io
+  (val "safe-slash" "inline;filename=\"a/b\"" 8 999 64 12)
+  (val "safe-backslash-esc" "inline;filename=\"a\\\\b\"" 8 999 64 12)
+  (val "safe-escape-b" "inline;filename=\"a\\b\"" 8 999 64 12)
+  (val "safe-escape-quote" "inline;filename=\"a\\\"b\"" 8 999 64 12)
+  (val "safe-htab" (cat "inline;filename=\"a" (bytes-byte 9) "b\"") 8 999 64 12)
+  (val "safe-star-slash" "inline;filename*=UTF-8''a%2Fb" 8 999 64 12)
+  (val "safe-star-nul" "inline;filename*=UTF-8''a%00b" 8 999 64 12)
+  (val "safe-star-del" "inline;filename*=UTF-8''a%7Fb" 8 999 64 12)
+  (val "safe-star-dots" "inline;filename*=UTF-8''%2E%2E" 8 999 64 12)
+  (val "safe-both-plain-bad" "inline;filename=.;filename*=UTF-8''a" 8 999 64 12)
+  (val "safe-both-star-bad" "inline;filename=a;filename*=UTF-8''." 8 999 64 12)
+  (val "safe-other-param" "inline;x=\"a/b\\\\c\"" 8 999 64 12)
+  (val "safe-colon-blank" "inline;filename=\" a:b \"" 8 999 64 12)
+  (val "safe-c1" "inline;filename*=ISO-8859-1''%80%9F" 8 999 64 12))
+
+;; Print iterator rows.
+(def- rows-iter () -> nil !io
+  (iter "iter-first" "inline;filename=a;b=2" 9 0 8)
+  (iter "iter-end" "inline" 9 0 8)
+  (iter "iter-short" "inline;a=1" 9 0 7)
+  (iter "iter-tail" "inline;a=1" 9 0 10)
+  (iter "iter-bad-pos" "inline;a=1" -1 0 8)
+  (iter "iter-pos-past" "inline;a=1" 99 0 8)
+  (iter "iter-bad-flags" "inline;a=1" 9 32 8)
+  (iter "iter-no-semi" "inline x=1" 9 0 8)
+  (iter "iter-trail-ows" "inline " 9 0 8)
+  (iter "iter-trail-ows-ok" "inline " 9 1 8)
+  (iter "iter-safe" "inline;filename=." 9 8 8)
+  (iter "iter-quoted" "inline;x=\"a b\";y=2" 9 0 8)
+  (iter "iter-ext" "inline;x*=UTF-8'en'a;y=2" 9 0 8)
+  (walk "walk-none" "inline" 0)
+  (walk "walk-mixed" "inline;a=1;x=\"b c\";y*=UTF-8'en'%C3%A9;z=last" 0)
+  (walk "walk-ows" " inline ; a=1 ; b=2 " 1)
+  (walk "walk-form" "form-data;name=f;filename=a.txt" 2))
+
+;; Print decode rows.
+(def- rows-dec () -> nil !io
+  (dec "dec-exact" "inline;filename*=UTF-8''%C3%A9ab" 0 2 6 6)
+  (dec "dec-short" "inline;filename*=UTF-8''%C3%A9ab" 0 2 5 5)
+  (dec "dec-roomy" "inline;filename*=UTF-8''%C3%A9ab" 0 2 9 9)
+  (dec "dec-preferred-star" "inline;filename=plain;filename*=UTF-8''star" 0 2 16 16)
+  (dec "dec-token" "inline;filename=a%20b" 0 2 16 16)
+  (dec "dec-quoted-escapes" "inline;filename=\"a\\\"b\\\\c\"" 0 2 16 16)
+  (dec "dec-quoted-obs" (cat "inline;filename=\"" (bytes-byte 128) (bytes-byte 233) (bytes-byte 255) "\"") 0 2 16 16)
+  (dec "dec-latin1" "inline;filename*=ISO-8859-1''%E9%80" 0 2 16 16)
+  (dec "dec-none" "inline;a=1" 0 2 16 16)
+  (dec "dec-empty" "inline;filename=\"\"" 0 2 2 5)
+  (dec "dec-wp-neg" "inline;filename=abc" 0 -1 16 16)
+  (dec "dec-wp-past" "inline;filename=abc" 0 17 16 16)
+  (dec "dec-dlen-past-cap" "inline;filename=abc" 0 0 99 8)
+  (dec "dec-invalid" "inline;filename" 0 2 16 16)
+  (dec-tamper "dec-tamper-rc" "inline;filename=abc" 0 0 -1 2 16 16)
+  (dec-tamper "dec-tamper-len" "inline;filename=abc" 0 10 2 2 16 16)
+  (dec-tamper "dec-tamper-off" "inline;filename=abc" 0 6 99 2 16 16)
+  (dec-tamper "dec-tamper-seen" "inline;filename=abc" 0 11 128 2 16 16)
+  (dec-tamper "dec-tamper-safe-on" "inline;filename=\"a/b\"" 0 11 74 2 16 16)
+  (dec-tamper "dec-tamper-star-off" "inline;filename*=UTF-8''abc" 0 8 0 2 16 16))
+
+;; Print canonical emitter rows.
+(def- rows-emit () -> nil !io
+  (emit "emit-exact" "inline;filename*=UTF-8''%C3%A9ab" 0 999 64 2 35 35)
+  (emit "emit-short" "inline;filename*=UTF-8''%C3%A9ab" 0 999 64 2 34 34)
+  (emit "emit-roomy" "inline;filename*=UTF-8''%C3%A9ab" 0 999 64 2 38 38)
+  (emit "emit-plain" "INLINE;FiLeNaMe=Report.txt" 0 999 64 2 64 64)
+  (emit "emit-ows-order" (cat " attachment ; B=2" (bytes-byte 9) "; a=x ") 1 999 64 2 64 64)
+  (emit "emit-quoted" (cat "inline;x=\"a\\\"b\\\\c\\q" (bytes-byte 9) "\"") 0 999 64 2 64 64)
+  (emit "emit-obs" (cat "inline;x=\"" (bytes-byte 128) (bytes-byte 233) (bytes-byte 255) "\"") 0 999 64 2 64 64)
+  (emit "emit-latin1" "inline;filename*=ISO-8859-1'EN'%E9%80%7F%20a" 0 999 64 2 64 64)
+  (emit "emit-utf8-lower-pct" "inline;x*=utf-8'EN-US'%c3%a9%2f%41" 0 999 64 2 64 64)
+  (emit "emit-attr" "inline;x*=UTF-8''!#$&+-.^_`|~" 0 999 64 2 64 64)
+  (emit "emit-form" "FORM-DATA;Name=f;Filename=a.txt" 2 999 64 2 64 64)
+  (emit "emit-ext-type" "Custom;X=1" 4 999 64 2 64 64)
+  (emit "emit-invalid" "inline;a" 0 999 64 2 64 64)
+  (emit "emit-max-short" "inline" 0 5 64 2 64 64)
+  (emit "emit-params-over" "inline;a=1;b=2" 0 999 1 2 64 64)
+  (emit "emit-wp-neg" "inline" 0 999 64 -1 64 64)
+  (emit "emit-wp-past" "inline" 0 999 64 65 64 64)
+  (emit "emit-dlen-past-cap" "inline" 0 999 64 0 99 16)
+  (emit "emit-empty-filename" "inline;filename=\"\"" 0 999 64 2 64 64)
+  (emit "emit-many" "inline;a=1;b=2;c*=UTF-8''x;d=\"y z\"" 0 999 64 2 64 64))
+
+;; Print each content-disposition row in order and finish with the complete marker.
+(def xa-cli-main () -> i64 !io
+  (rows-meta)
+  (rows-disp-1)
+  (rows-disp-2)
+  (rows-disp-3)
+  (rows-ext-1)
+  (rows-ext-2)
+  (rows-iter)
+  (rows-dec)
+  (rows-emit)
+  (print "complete")
+  0)

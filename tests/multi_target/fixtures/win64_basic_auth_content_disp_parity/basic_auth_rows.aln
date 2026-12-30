@@ -1,0 +1,469 @@
+;;; Print basic-auth rows for comparison with the fixed transcript.
+(import basic_auth_checked :as b)
+(import str :as s)
+
+;; Copy the string bytes without interpreting them as Unicode characters.
+(def- fill ((text str) (i i64) (buf !u8-vec)) -> u8-vec
+  (if (fx= i (len text)) buf
+    (fill text (fx+ i 1) (u8-vec-set buf i (byte text i)))))
+
+;; Allocate exactly the number of input bytes.
+(def- input ((text str)) -> u8-vec
+  (fill text 0 (u8-vec-make (len text) 0)))
+
+;; Fragments for each slot, reversed once below.
+(def- frags ((buf &i64-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (i64-vec-len buf)) acc
+    (frags buf (fx+ i 1) (cons (cat ":" (str (i64-vec-ref buf i))) acc))))
+
+;; Show the slot count and the entire vector, including slots after the record.
+(def- slots ((buf &i64-vec)) -> str
+  (cat ":" (str (i64-vec-len buf)) (string-join (reverse (frags buf 0 nil)) "")))
+
+;; Show the byte count and entire destination in lowercase hex, canaries included.
+(def- buffer-hex ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+  (if (fx= i (u8-vec-len buf)) (cat (str (u8-vec-len buf)) ":" (s/bytes-to-hex (strbuf-to-str out)))
+    (buffer-hex buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+;; Give boolean results a fixed byte representation.
+(def- flag ((ok bool)) -> str (if ok "1" "0"))
+
+;; Set a slot only when the record holds it.
+(def- set-if ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+  (if (fx< i (i64-vec-len m)) (i64-vec-set m i v) m))
+
+;; Show each accessor, then the counted record itself.
+(def- show-meta ((tag str) (m &i64-vec)) -> nil !io
+  (print (cat tag "=" (str (b/basic-auth-meta-rc m)) ":" (str (b/basic-auth-meta-err-off m))
+           ":" (str (b/basic-auth-meta-b64-off m)) ":" (str (b/basic-auth-meta-b64-len m))
+           ":" (str (b/basic-auth-meta-decoded-len m)) ":" (str (b/basic-auth-meta-user-len m))
+           ":" (str (b/basic-auth-meta-pass-len m)) ":" (str (b/basic-auth-meta-colon-idx m))
+           ":" (str (b/basic-auth-meta-scheme-off m)) ":" (str (b/basic-auth-meta-scheme-len m))
+           ":" (str (b/basic-auth-meta-flags-seen m)) ":" (str (b/basic-auth-meta-pad-count m))
+           (slots m))))
+
+;; Forge distinct fixnum slots in a record of the chosen length.
+(def- forged ((tag str) (n i64) (rc i64) (off i64)) -> nil !io
+  (let* (((m0 !i64-vec) (set-if (set-if (i64-vec-make n 707) 0 rc) 1 off))
+         ((m1 !i64-vec) (set-if (set-if (set-if (set-if m0 2 20) 3 21) 4 22) 5 23))
+         ((m2 !i64-vec) (set-if (set-if (set-if (set-if m1 6 24) 7 25) 8 26) 9 27))
+         ((m !i64-vec) (set-if (set-if m2 10 28) 11 29)))
+    (show-meta tag m)))
+
+;; Read a status slot holding 2^60, one past the fixnum range.
+(def- corrupt-rc-pos () -> nil !io
+  (show-meta "meta-rc-past-fixnum" (i64-vec-set (i64-vec-set (i64-vec-make 12 707) 0 1152921504606846976) 1 5)))
+
+;; Read a status slot holding the largest signed 64-bit word.
+(def- corrupt-rc-max () -> nil !io
+  (show-meta "meta-rc-i64-max" (i64-vec-set (i64-vec-set (i64-vec-make 12 707) 0 9223372036854775807) 1 5)))
+
+;; Read an offset slot holding 2^60, one past the fixnum range.
+(def- corrupt-off-pos () -> nil !io
+  (show-meta "meta-off-past-fixnum" (i64-vec-set (i64-vec-set (i64-vec-make 12 707) 0 0) 1 1152921504606846976)))
+
+;; Read an offset slot one below the fixnum range.
+(def- corrupt-off-neg () -> nil !io
+  (show-meta "meta-off-below-fixnum" (i64-vec-set (i64-vec-set (i64-vec-make 12 707) 0 0) 1 -1152921504606846977)))
+
+;; Counted policy flag constants.
+(def- consts-flags () -> nil !io
+  (print (cat "consts-flags=7:" (str (b/FLAG-NONE)) ":" (str (b/FLAG-STRICT-SCHEME-CASE))
+           ":" (str (b/FLAG-STRICT-SINGLE-SP)) ":" (str (b/FLAG-ALLOW-NONCANON-B64))
+           ":" (str (b/FLAG-ALLOW-EMPTY-USER)) ":" (str (b/FLAG-ALLOW-EMPTY-PASS))
+           ":" (str (b/FLAG-ALLOW-CTL-PASS)))))
+
+;; Counted observed-property constants.
+(def- consts-seen () -> nil !io
+  (print (cat "consts-seen=10:" (str (b/SEEN-NONCANON-SCHEME)) ":" (str (b/SEEN-MULTI-SP))
+           ":" (str (b/SEEN-NONCANON-B64)) ":" (str (b/SEEN-EMPTY-USER))
+           ":" (str (b/SEEN-EMPTY-PASS)) ":" (str (b/SEEN-CTL-PASS))
+           ":" (str (b/SEEN-COLON-IN-PASS)) ":" (str (b/SEEN-UTF8-MULTIBYTE))
+           ":" (str (b/SEEN-CHARSET-UTF8)) ":" (str (b/SEEN-REALM-ESCAPED)))))
+
+;; Counted error constants.
+(def- consts-err () -> nil !io
+  (print (cat "consts-err=15:" (str (b/ERR-OK)) ":" (str (b/ERR-ARGS)) ":" (str (b/ERR-MAX-LEN))
+           ":" (str (b/ERR-SCHEME)) ":" (str (b/ERR-SPACE)) ":" (str (b/ERR-B64-LEN))
+           ":" (str (b/ERR-B64-CHAR)) ":" (str (b/ERR-B64-PAD)) ":" (str (b/ERR-UTF8))
+           ":" (str (b/ERR-COLON)) ":" (str (b/ERR-CTL)) ":" (str (b/ERR-EMPTY-USER))
+           ":" (str (b/ERR-EMPTY-PASS)) ":" (str (b/ERR-CHALLENGE-SYNTAX))
+           ":" (str (b/ERR-CHALLENGE-PARAM)))))
+
+;; Fresh metadata and its required length.
+(def- meta-new () -> nil !io
+  (print (cat "meta-new=" (str (b/basic-auth-meta-len)) (slots (b/basic-auth-meta-new)))))
+
+;; One flag-mask check.
+(def- flags-row ((tag str) (x i64)) -> nil !io
+  (print (cat tag "=" (flag (b/basic-auth-flags-valid? x)))))
+
+;; One diagnostic, counted and in lowercase hex.
+(def- err-row ((tag str) (rc i64)) -> nil !io
+  (let ((m (b/basic-auth-err-msg rc)))
+    (print (cat tag "=" (str (len m)) ":" (s/bytes-to-hex m)))))
+
+;; Check UTF-8 over an explicit span of a fuller buffer.
+(def- utf-span ((tag str) (full str) (sp i64) (ep i64)) -> nil !io
+  (print (cat tag "=" (flag (b/basic-auth-utf8-valid-span? (input full) sp ep)))))
+
+;; Check UTF-8 between wrapper canaries that a span-end overread would see.
+(def- utf ((tag str) (wire str)) -> nil !io
+  (utf-span tag (cat "x?!" wire "z^") 3 (fx+ 3 (len wire))))
+
+;; Check credentials over an explicit span; wrappers and the record must agree in the row.
+(def- val-span ((tag str) (full str) (sp i64) (ep i64) (f i64) (ml i64) (n i64)) -> nil !io
+  (let* ((src (input full))
+         ((m !i64-vec) (b/basic-auth-validate-into src sp ep f ml (i64-vec-make n 707))))
+    (print (cat tag "=" (str (b/basic-auth-validate src sp ep f ml))
+             ":" (flag (b/basic-auth-valid? src sp ep f ml)) (slots m)))))
+
+;; Check credentials between wrapper canaries.
+(def- val ((tag str) (wire str) (f i64) (ml i64) (n i64)) -> nil !io
+  (val-span tag (cat "x?!" wire "z^") 3 (fx+ 3 (len wire)) f ml n))
+
+;; Check a challenge over an explicit span, wrappers included.
+(def- chal-span ((tag str) (full str) (sp i64) (ep i64) (f i64) (ml i64) (n i64)) -> nil !io
+  (let* ((src (input full))
+         ((m !i64-vec) (b/basic-challenge-validate-into src sp ep f ml (i64-vec-make n 707))))
+    (print (cat tag "=" (str (b/basic-challenge-validate src sp ep f ml))
+             ":" (flag (b/basic-challenge-valid? src sp ep f ml)) (slots m)))))
+
+;; Check a challenge between wrapper canaries.
+(def- chal ((tag str) (wire str) (f i64) (ml i64) (n i64)) -> nil !io
+  (chal-span tag (cat "x?!" wire "z^") 3 (fx+ 3 (len wire)) f ml n))
+
+;; Show the decode room check and whole destination; dlen may differ from its length.
+(def- dec ((tag str) (wire str) (f i64) (ml i64) (dlen i64) (wp i64) (cap i64)) -> nil !io
+  (let* ((src (input (cat "x?!" wire "z^"))) (ep (fx+ 3 (len wire)))
+         (check (b/basic-auth-decode-check src 3 ep f ml dlen wp))
+         ((out !u8-vec) (b/basic-auth-decode-into src 3 ep f ml (u8-vec-make cap 165) wp)))
+    (print (cat tag "=" (str check) ":" (buffer-hex out 0 (strbuf-new cap))))))
+
+;; Show size, flagged encode check and whole destination for explicit spans.
+(def- enc-span ((tag str) (user str) (us i64) (ue i64) (pass str) (ps i64) (pe i64)
+                (f i64) (dlen i64) (wp i64) (cap i64)) -> nil !io
+  (let* ((ub (input user)) (pb (input pass))
+         (size (b/basic-auth-encode-size ub us ue pb ps pe))
+         (check (b/basic-auth-encode-check-flags ub us ue pb ps pe f dlen wp))
+         ((out !u8-vec) (b/basic-auth-encode-into-flags ub us ue pb ps pe f (u8-vec-make cap 165) wp)))
+    (print (cat tag "=" (str size) ":" (str check) ":" (buffer-hex out 0 (strbuf-new cap))))))
+
+;; Encode credentials held between canaries at different offsets.
+(def- enc ((tag str) (user str) (pass str) (f i64) (dlen i64) (wp i64) (cap i64)) -> nil !io
+  (enc-span tag (cat "x?!" user "z^") 3 (fx+ 3 (len user))
+            (cat "Q!" pass "z^") 2 (fx+ 2 (len pass)) f dlen wp cap))
+
+;; Show the strict encode check and whole destination.
+(def- enc-plain ((tag str) (user str) (pass str) (dlen i64) (wp i64) (cap i64)) -> nil !io
+  (let* ((ub (input (cat "x?!" user "z^"))) (pb (input (cat "Q!" pass "z^")))
+         (ue (fx+ 3 (len user))) (pe (fx+ 2 (len pass)))
+         (check (b/basic-auth-encode-check ub 3 ue pb 2 pe dlen wp))
+         ((out !u8-vec) (b/basic-auth-encode-into ub 3 ue pb 2 pe (u8-vec-make cap 165) wp)))
+    (print (cat tag "=" (str check) ":" (buffer-hex out 0 (strbuf-new cap))))))
+
+;; Print metadata rows.
+(def- rows-meta-1 () -> nil !io
+  (consts-flags)
+  (consts-seen)
+  (consts-err)
+  (meta-new)
+  (flags-row "flags-neg2" -2)
+  (flags-row "flags-neg1" -1)
+  (flags-row "flags-zero" 0)
+  (flags-row "flags-one" 1)
+  (flags-row "flags-32" 32)
+  (flags-row "flags-63" 63)
+  (flags-row "flags-64" 64)
+  (flags-row "flags-127" 127)
+  (err-row "err-m15" -15)
+  (err-row "err-m14" -14)
+  (err-row "err-m13" -13)
+  (err-row "err-m12" -12)
+  (err-row "err-m11" -11)
+  (err-row "err-m10" -10)
+  (err-row "err-m9" -9)
+  (err-row "err-m8" -8)
+  (err-row "err-m7" -7)
+  (err-row "err-m6" -6)
+  (err-row "err-m5" -5)
+  (err-row "err-m4" -4)
+  (err-row "err-m3" -3)
+  (err-row "err-m2" -2)
+  (err-row "err-m1" -1)
+  (err-row "err-0" 0)
+  (err-row "err-1" 1)
+  (forged "meta-empty" 0 0 -1)
+  (forged "meta-11" 11 0 -1)
+  (forged "meta-12" 12 0 -1)
+  (forged "meta-14" 14 -14 0)
+  (forged "meta-rc-one" 12 1 5)
+  (forged "meta-rc-m15" 12 -15 5)
+  (forged "meta-off-m2" 12 0 -2))
+
+;; Print metadata rows.
+(def- rows-meta-2 () -> nil !io
+  (forged "meta-off-fixmax" 12 0 1152921504606846975)
+  (forged "meta-off-fixmin" 12 0 -1152921504606846976)
+  (corrupt-rc-pos)
+  (corrupt-rc-max)
+  (corrupt-off-pos)
+  (corrupt-off-neg))
+
+;; Print UTF-8 rows.
+(def- rows-utf () -> nil !io
+  (utf "utf-empty" "")
+  (utf "utf-nul-del" (cat "a" (bytes-byte 0) (bytes-byte 127) "b"))
+  (utf "utf-c1" (cat (bytes-byte 193) (bytes-byte 128)))
+  (utf "utf-min2" (cat (bytes-byte 194) (bytes-byte 128)))
+  (utf "utf-max2" (cat (bytes-byte 223) (bytes-byte 191)))
+  (utf "utf-min3" (cat (bytes-byte 224) (bytes-byte 160) (bytes-byte 128)))
+  (utf "utf-overlong3" (cat (bytes-byte 224) (bytes-byte 159) (bytes-byte 191)))
+  (utf "utf-before-surr" (cat (bytes-byte 237) (bytes-byte 159) (bytes-byte 191)))
+  (utf "utf-surr-lo" (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+  (utf "utf-surr-hi" (cat (bytes-byte 237) (bytes-byte 191) (bytes-byte 191)))
+  (utf "utf-after-surr" (cat (bytes-byte 238) (bytes-byte 128) (bytes-byte 128)))
+  (utf "utf-max3" (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 191)))
+  (utf "utf-min4" (cat (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+  (utf "utf-overlong4" (cat (bytes-byte 240) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191)))
+  (utf "utf-max" (cat (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191)))
+  (utf "utf-past-max" (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+  (utf "utf-f5" (cat (bytes-byte 245) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128)))
+  (utf "utf-trunc2" (bytes-byte 195))
+  (utf "utf-trunc3" (cat (bytes-byte 226) (bytes-byte 130)))
+  (utf "utf-trunc4" (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152)))
+  (utf "utf-cont-lo" (cat (bytes-byte 195) (bytes-byte 127)))
+  (utf "utf-cont-hi" (cat (bytes-byte 195) (bytes-byte 192)))
+  (utf "utf-stray" (bytes-byte 128))
+  (utf "utf-mixed" (cat "a" (bytes-byte 195) (bytes-byte 169) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 130) "z"))
+  (utf-span "utf-overread" (cat "x" (bytes-byte 195) (bytes-byte 169) "y") 1 2)
+  (utf-span "utf-interior" (cat "x" (bytes-byte 195) (bytes-byte 169) "y") 1 3)
+  (utf-span "utf-bad-start" "abc" -1 2)
+  (utf-span "utf-bad-order" "abc" 2 1)
+  (utf-span "utf-bad-end" "abc" 0 4)
+  (utf-span "utf-empty-at-end" "abc" 3 3))
+
+;; Print credential rows.
+(def- rows-cred-1 () -> nil !io
+  (val "val-user-pass" "Basic dXNlcjpwYXNz" 0 999 12)
+  (val "val-pad2" "Basic YWI6Yw==" 0 999 12)
+  (val "val-pad1" "Basic YWI6Y2Q=" 0 999 12)
+  (val "val-nopad" "Basic YTpi" 0 999 12)
+  (val "val-case" "bAsIc YTpi" 0 999 12)
+  (val "val-case-strict" "bAsIc YTpi" 1 999 12)
+  (val "val-lower-strict" "basic YTpi" 1 999 12)
+  (val "val-multi-sp" "Basic   YTpi" 0 999 12)
+  (val "val-multi-sp-strict" "Basic  YTpi" 2 999 12)
+  (val "val-htab" (cat "Basic" (bytes-byte 9) "YTpi") 0 999 12)
+  (val "val-scheme-token" "BasicX YTpi" 0 999 12)
+  (val "val-scheme-dash" "Basic- YTpi" 0 999 12)
+  (val "val-scheme-colon" "Basic:YTpi" 0 999 12)
+  (val "val-scheme-only" "Basic" 0 999 12)
+  (val "val-scheme-short" "Bas" 0 999 12)
+  (val "val-empty" "" 0 999 12)
+  (val "val-wrong-first" "Xasic YTpi" 0 999 12)
+  (val "val-wrong-last" "Basix YTpi" 0 999 12)
+  (val "val-max-exact" "Basic YWI6Yw==" 0 14 12)
+  (val "val-max-short" "Basic YWI6Yw==" 0 13 12)
+  (val "val-max-zero" "Basic YTpi" 0 0 12)
+  (val "val-max-neg" "Basic YTpi" 0 -1 12)
+  (val "val-flags-63" "Basic YWI6Yw==" 63 999 12)
+  (val "val-flags-64" "Basic YTpi" 64 999 12)
+  (val "val-flags-neg" "Basic YTpi" -1 999 12)
+  (val "val-empty-user" "Basic OnA=" 0 999 12)
+  (val "val-empty-user-ok" "Basic OnA=" 8 999 12)
+  (val "val-empty-pass" "Basic dTo=" 0 999 12)
+  (val "val-empty-pass-ok" "Basic dTo=" 16 999 12)
+  (val "val-colon-only" "Basic Og==" 24 999 12)
+  (val "val-ctl-pass" "Basic dToBcA==" 0 999 12)
+  (val "val-ctl-pass-ok" "Basic dToBcA==" 32 999 12)
+  (val "val-nul-pass-ok" "Basic dTpwAHE=" 32 999 12)
+  (val "val-del-pass" "Basic dTpwfw==" 0 999 12)
+  (val "val-ctl-user" "Basic ATpw" 32 999 12)
+  (val "val-htab-cred" "Basic dToJcA==" 0 999 12))
+
+;; Print credential rows.
+(def- rows-cred-2 () -> nil !io
+  (val "val-colon-pass" "Basic dTpwOnE6cg==" 0 999 12)
+  (val "val-utf8" "Basic w6k6cMOkc3M=" 0 999 12)
+  (val "val-utf8-min" "Basic dTrCgA==" 0 999 12)
+  (val "val-utf8-max" "Basic dTr0j7+/" 0 999 12)
+  (val "val-utf8-surr" "Basic dTrtoIA=" 0 999 12)
+  (val "val-utf8-overlong" "Basic dTrAgA==" 0 999 12)
+  (val "val-utf8-trunc" "Basic dTpw4oI=" 0 999 12)
+  (val "val-utf8-user-bad" "Basic gDpw" 0 999 12)
+  (val "val-no-colon" "Basic bm9wZQ==" 0 999 12)
+  (val "val-b64-empty" "Basic " 0 999 12)
+  (val "val-b64-spaces" "Basic    " 0 999 12)
+  (val "val-b64-len0" "Basic Y" 0 999 12)
+  (val "val-b64-len1" "Basic YW" 0 999 12)
+  (val "val-b64-len2" "Basic YWI" 0 999 12)
+  (val "val-b64-len3" "Basic YWJjZ" 0 999 12)
+  (val "val-b64-len4" "Basic YWJjZGU" 0 999 12)
+  (val "val-b64-bang0" "Basic !Tpi" 0 999 12)
+  (val "val-b64-bang1" "Basic Y!pi" 0 999 12)
+  (val "val-b64-bang2" "Basic YT!i" 0 999 12)
+  (val "val-b64-bang3" "Basic YTp!" 0 999 12)
+  (val "val-b64-urlsafe" "Basic YT-p" 0 999 12)
+  (val "val-b64-underscore" "Basic YT_p" 0 999 12)
+  (val "val-pad-first" "Basic =Tpi" 0 999 12)
+  (val "val-pad-second" "Basic Y=pi" 0 999 12)
+  (val "val-pad-mixed" "Basic YWI=Yw==" 0 999 12)
+  (val "val-pad-trailing2" "Basic YWI6Yw==YQ==" 0 999 12)
+  (val "val-pad-trailing1" "Basic YWI6Y2Q=YQ==" 0 999 12)
+  (val "val-pad-half" "Basic YWI6Yw=" 0 999 12)
+  (val "val-noncanon2" "Basic YWI6Yx==" 0 999 12)
+  (val "val-noncanon2-ok" "Basic YWI6Yx==" 4 999 12)
+  (val "val-noncanon2-max" "Basic YWI6Y/==" 4 999 12)
+  (val "val-noncanon1" "Basic YWI6Y2R=" 0 999 12)
+  (val "val-noncanon1-ok" "Basic YWI6Y2R=" 4 999 12)
+  (val "val-seen-combo" "bAsIc  Oh==" 28 999 12)
+  (val "val-long" (cat "Basic dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dTpwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH" "BwcHBwcHBwcHBwcA==") 0 999 12)
+  (val "val-plus-slash" "Basic dTp+P34/fj8=" 0 999 12))
+
+;; Print credential rows.
+(def- rows-cred-3 () -> nil !io
+  (val "val-meta-11" "Basic YWI6Yw==" 0 999 11)
+  (val "val-meta-14" "Basic YWI6Yw==" 0 999 14)
+  (val "val-meta-14-err" "Basic !!!!" 0 999 14)
+  (val-span "val-overread-scheme" "xBasic YTpi" 1 5 0 999 12)
+  (val-span "val-overread-b64" "xBasic YTpi" 1 10 0 999 12)
+  (val-span "val-at-edges" "Basic YTpi" 0 10 0 999 12)
+  (val-span "val-bad-start" "Basic YTpi" -1 10 0 999 12)
+  (val-span "val-bad-order" "Basic YTpi" 5 4 0 999 12)
+  (val-span "val-bad-end" "Basic YTpi" 0 11 0 999 12)
+  (val-span "val-nul-before" (cat (bytes-byte 0) "Basic YTpi" (bytes-byte 0)) 1 11 0 999 12))
+
+;; Print challenge rows.
+(def- rows-chal-1 () -> nil !io
+  (chal "chal-realm" "Basic realm=\"Example\"" 0 999 12)
+  (chal "chal-realm-empty" "Basic realm=\"\"" 0 999 12)
+  (chal "chal-charset-after" "Basic realm=\"a\", charset=\"UTF-8\"" 0 999 12)
+  (chal "chal-charset-before" "Basic charset=\"utf-8\", realm=\"a\"" 0 999 12)
+  (chal "chal-case" "bAsIc ReAlM=\"a\", CHARSET=\"Utf-8\"" 0 999 12)
+  (chal "chal-ows" (cat "Basic realm " (bytes-byte 9) "= " (bytes-byte 9) "\"a\" " (bytes-byte 9) ", " (bytes-byte 9) "charset=\"UTF-8\"") 0 999 12)
+  (chal "chal-htab-quoted" (cat "Basic realm=\"a" (bytes-byte 9) "b\"") 0 999 12)
+  (chal "chal-escapes" "Basic realm=\"a\\\"b\\\\c\"" 0 999 12)
+  (chal "chal-escape-htab" (cat "Basic realm=\"a\\" (bytes-byte 9) "b\"") 0 999 12)
+  (chal "chal-utf8" (cat "Basic realm=\"caf" (bytes-byte 195) (bytes-byte 169) " " (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "\"") 0 999 12)
+  (chal "chal-escape-utf8" (cat "Basic realm=\"\\" (bytes-byte 195) (bytes-byte 169) "\"") 0 999 12)
+  (chal "chal-unknown" "Basic realm=\"a\", flavor=\"x\"" 0 999 12)
+  (chal "chal-unknown-token" "Basic flavor=x" 0 999 12)
+  (chal "chal-unknown-junk" "Basic flavor=@" 0 999 12)
+  (chal "chal-unknown-ctl" (cat "Basic flavor=" (bytes-byte 1)) 0 999 12)
+  (chal "chal-unquoted-charset" "Basic realm=\"a\", charset=UTF-8" 0 999 12)
+  (chal "chal-unquoted-realm" "Basic realm=a" 0 999 12)
+  (chal "chal-charset-9" "Basic realm=\"a\", charset=\"UTF-9\"" 0 999 12)
+  (chal "chal-charset-no-dash" "Basic realm=\"a\", charset=\"UTF8\"" 0 999 12)
+  (chal "chal-charset-escaped" "Basic realm=\"a\", charset=\"UTF\\-8\"" 0 999 12)
+  (chal "chal-charset-bad-utf8" (cat "Basic realm=\"a\", charset=\"" (bytes-byte 128) "\"") 0 999 12)
+  (chal "chal-dup-realm" "Basic realm=\"a\", realm=@junk" 0 999 12)
+  (chal "chal-dup-charset" "Basic charset=\"UTF-8\", charset=@, realm=\"a\"" 0 999 12)
+  (chal "chal-missing-realm" "Basic charset=\"UTF-8\"" 0 999 12)
+  (chal "chal-no-params" "Basic " 0 999 12)
+  (chal "chal-leading-comma" "Basic ,realm=\"a\"" 0 999 12)
+  (chal "chal-trailing-comma" "Basic realm=\"a\"," 0 999 12)
+  (chal "chal-empty-elem" "Basic realm=\"a\",, charset=\"UTF-8\"" 0 999 12)
+  (chal "chal-trailing-ows" "Basic realm=\"a\" " 0 999 12)
+  (chal "chal-trailing-junk" "Basic realm=\"a\" x" 0 999 12)
+  (chal "chal-unterminated" "Basic realm=\"abc" 0 999 12)
+  (chal "chal-backslash-end" "Basic realm=\"abc\\" 0 999 12)
+  (chal "chal-ctl-raw" (cat "Basic realm=\"a" (bytes-byte 1) "b\"") 0 999 12)
+  (chal "chal-ctl-escaped" (cat "Basic realm=\"a\\" (bytes-byte 1) "b\"") 0 999 12)
+  (chal "chal-del" (cat "Basic realm=\"a" (bytes-byte 127) "b\"") 0 999 12)
+  (chal "chal-nul" (cat "Basic realm=\"a" (bytes-byte 0) "b\"") 0 999 12))
+
+;; Print challenge rows.
+(def- rows-chal-2 () -> nil !io
+  (chal "chal-bad-utf8" (cat "Basic realm=\"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\"") 0 999 12)
+  (chal "chal-obs" (cat "Basic realm=\"" (bytes-byte 233) "\"") 0 999 12)
+  (chal "chal-no-eq" "Basic realm \"a\"" 0 999 12)
+  (chal "chal-no-value" "Basic realm=" 0 999 12)
+  (chal "chal-strict-case" "basic realm=\"a\"" 1 999 12)
+  (chal "chal-multi-sp" "Basic  realm=\"a\"" 0 999 12)
+  (chal "chal-strict-sp" "Basic  realm=\"a\"" 2 999 12)
+  (chal "chal-flags-unused" "Basic realm=\"a\"" 60 999 12)
+  (chal "chal-max-exact" "Basic realm=\"a\"" 0 15 12)
+  (chal "chal-max-short" "Basic realm=\"a\"" 0 14 12)
+  (chal "chal-meta-11" "Basic realm=\"a\"" 0 999 11)
+  (chal "chal-meta-14" "Basic realm=\"a\", charset=\"UTF-8\"" 0 999 14)
+  (chal "chal-multi" "Basic realm=\"a\", Digest realm=\"b\"" 0 999 12)
+  (chal "chal-param-ctl" (cat "Basic " (bytes-byte 1) "realm=\"a\"") 0 999 12)
+  (chal "chal-param-utf8" (cat "Basic " (bytes-byte 128) "=\"a\"") 0 999 12)
+  (chal-span "chal-overread" "xBasic realm=\"abc\"y" 1 16 0 999 12)
+  (chal-span "chal-at-edges" "Basic realm=\"a\"" 0 15 0 999 12))
+
+;; Print decode rows.
+(def- rows-dec () -> nil !io
+  (dec "dec-exact" "Basic YWI6Yw==" 0 999 6 2 6)
+  (dec "dec-short" "Basic YWI6Yw==" 0 999 5 2 5)
+  (dec "dec-roomy" "Basic YWI6Yw==" 0 999 9 2 9)
+  (dec "dec-wp-zero" "Basic YTpi" 0 999 3 0 3)
+  (dec "dec-utf8" "Basic w6k6cMOkc3M=" 0 999 16 3 16)
+  (dec "dec-ctl" "Basic dTpwAHE=" 32 999 8 1 8)
+  (dec "dec-noncanon" "Basic YWI6Yx==" 4 999 6 2 6)
+  (dec "dec-invalid" "Basic !!!!" 0 999 8 2 8)
+  (dec "dec-bang-room0" "Basic !!!!" 0 999 2 2 2)
+  (dec "dec-short-b64" "Basic YW" 0 999 0 0 4)
+  (dec "dec-unaligned-fits" "Basic YWJjZ" 0 999 2 0 4)
+  (dec "dec-unaligned-short" "Basic YWJjZ" 0 999 1 0 4)
+  (dec "dec-pad-check" "Basic Yb==" 0 999 1 0 4)
+  (dec "dec-empty" "Basic " 0 999 0 0 4)
+  (dec "dec-dlen-neg" "Basic YTpi" 0 999 -1 0 4)
+  (dec "dec-wp-neg" "Basic YTpi" 0 999 4 -1 4)
+  (dec "dec-wp-past" "Basic YTpi" 0 999 3 4 8)
+  (dec "dec-dlen-lt-cap" "Basic YWI6Yw==" 0 999 3 0 8)
+  (dec "dec-dlen-gt-cap" "Basic YWI6Yw==" 0 999 99 0 3)
+  (dec "dec-max-short" "Basic YTpi" 0 9 8 2 8)
+  (dec "dec-multi-sp" "Basic    dXNlcjpwYXNz" 0 999 14 2 14))
+
+;; Print encode rows.
+(def- rows-enc () -> nil !io
+  (enc "enc-exact" "ab" "c" 0 16 2 16)
+  (enc "enc-short" "ab" "c" 0 15 2 15)
+  (enc "enc-roomy" "ab" "c" 0 19 2 19)
+  (enc "enc-pad1" "ab" "cd" 0 24 2 24)
+  (enc "enc-nopad" "a" "b" 0 24 2 24)
+  (enc "enc-user-pass" "user" "pass" 0 24 2 24)
+  (enc "enc-plus-slash" "u" "~?~?~?" 0 24 2 24)
+  (enc "enc-utf8" (cat (bytes-byte 195) (bytes-byte 169)) (cat "p" (bytes-byte 195) (bytes-byte 164) "ss" (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)) 0 24 2 24)
+  (enc "enc-empty-user" "" "p" 0 24 2 24)
+  (enc "enc-empty-user-ok" "" "p" 8 24 2 24)
+  (enc "enc-empty-pass" "u" "" 0 24 2 24)
+  (enc "enc-empty-pass-ok" "u" "" 16 24 2 24)
+  (enc "enc-colon-only" "" "" 24 24 2 24)
+  (enc "enc-colon-user" "a:b" "p" 0 24 2 24)
+  (enc "enc-colon-pass" "u" "p:q" 0 24 2 24)
+  (enc "enc-ctl-user" (cat "a" (bytes-byte 1)) "p" 32 24 2 24)
+  (enc "enc-ctl-pass" "u" (cat "p" (bytes-byte 1)) 0 24 2 24)
+  (enc "enc-ctl-pass-ok" "u" (cat "p" (bytes-byte 0) (bytes-byte 127)) 32 24 2 24)
+  (enc "enc-bad-utf8-user" (bytes-byte 128) "p" 0 24 2 24)
+  (enc "enc-trunc-user" (bytes-byte 195) "p" 0 24 2 24)
+  (enc "enc-bad-utf8-pass" "u" (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) 0 24 2 24)
+  (enc "enc-flags-64" "u" "p" 64 24 2 24)
+  (enc "enc-flags-neg" "u" "p" -1 24 2 24)
+  (enc "enc-dlen-neg" "u" "p" 0 -1 0 24)
+  (enc "enc-wp-past" "u" "p" 0 3 4 24)
+  (enc "enc-room-before-scan" "a:b" "p" 0 4 0 4)
+  (enc "enc-dlen-lt-cap" "ab" "c" 0 13 0 20)
+  (enc-plain "enc-plain-ok" "user" "pass" 24 2 24)
+  (enc-plain "enc-plain-empty-user" "" "p" 24 2 24)
+  (enc-plain "enc-plain-short" "ab" "c" 13 0 13)
+  (enc-span "enc-user-bad-end" "ab" 0 3 "p" 0 1 0 24 2 24)
+  (enc-span "enc-pass-bad-order" "ab" 0 2 "p" 1 0 0 24 2 24)
+  (enc-span "enc-at-edges" "ab" 0 2 "c" 0 1 0 14 0 14))
+
+;; Print each basic-auth row in order and finish with the complete marker.
+(def xa-cli-main () -> i64 !io
+  (rows-meta-1)
+  (rows-meta-2)
+  (rows-utf)
+  (rows-cred-1)
+  (rows-cred-2)
+  (rows-cred-3)
+  (rows-chal-1)
+  (rows-chal-2)
+  (rows-dec)
+  (rows-enc)
+  (print "complete")
+  0)
