@@ -1,6 +1,11 @@
 ;;; Pure-Alien f64 parity, page-end, hostile-argument and mutation checks for loss leaves.
-;;; Default runs -O1/-O2 in fresh active/fallback processes. ALIEN_LOSS_BENCH=1 adds
-;;; unpinned 1T/8T OS-thread timings. ALIEN_LOSS_FAULTS=1 adds live source mutants.
+;;; Default verifies -O1/-O2/-Os objects for x86-64-linux and x86-64-none, then
+;;; runs -O1/-O2 in fresh active/fallback processes, including the exact
+;;; ALIEN_NO_AVX512 token, the 87.0 row boundary on both arms, declared-span
+;;; overlap, bit-exact in-place aliasing, and live forked floating-point traps.
+;;; ALIEN_LOSS_BENCH=1 adds unpinned 1T/8T OS-thread timings.
+;;; ALIEN_LOSS_FAULTS=1 adds byte-distinct live source mutants and a comment-only
+;;; control that must survive.
 ;;; Compiler/linker children are bounded by sh/exec-timeout 60; no C source is used.
 ;;; ALIEN_LOSS_SO names a prebuilt library for --check or --bench child processes.
 (import sh :as sh)
@@ -17,12 +22,13 @@
 (extern-c mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
 (extern-c munmap "munmap" ((p c-ptr) (n u64)) -> i32)
-(extern-c feenable "feenableexcept" ((mask i32)) -> i32)
-(extern-c fedisable "fedisableexcept" ((mask i32)) -> i32)
-(extern-c feclear "feclearexcept" ((mask i32)) -> i32)
-(extern-c fetest "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (flags i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limit c-ptr)) -> i32)
 
-(struct Api (logsoft i64) (ce i64) (mse i64) (huber i64) (kl i64) (overlap i64) (wide i64))
+(struct Api (logsoft i64) (ce i64) (mse i64) (huber i64) (kl i64) (overlap i64) (wide i64) (controls i64))
 
 ;; Rewrite explicit tail-loop calls into the next trampoline state.
 (def- loop-rewrite (e name)
@@ -66,7 +72,8 @@
   (make-api (entry h "v512_log_softmax_f32") (entry h "v512_cross_entropy_fwd_bwd_f32")
             (entry h "v512_mse_loss_grad_f32") (entry h "v512_huber_loss_grad_f32")
             (entry h "v512_kl_div_fwd_bwd_f32") (entry h "v512_loss_check_overlap")
-            (if (member "--bench" (sys-argv)) 0 (entry h "v512_loss_wide_calls"))))
+            (if (member "--bench" (sys-argv)) 0 (entry h "v512_loss_wide_calls"))
+            (if (member "--bench" (sys-argv)) 0 (entry h "v512_loss_test_controls"))))
 
 ;; Direct ABI call with explicit lengths for negative probes.
 (def- logsoft ((a Api) (r i64) (v i64) (d i64) (dl i64) (x i64) (xl i64)) -> i64 !ffi
@@ -109,10 +116,18 @@
 (def- overlap ((a Api) (p int) (pn i64) (q int) (qn i64)) -> i64 !ffi
   (call-c-fn (c-fn (u64 i64 u64 i64) -> i64) (api-overlap a) p pn q qn))
 
+;; Raw scalar-control bits through the temporary object's test-only seam.
+(def- controls ((a Api) (kind i64) (p i64) (q i64) (tgt i64) (g i64) (l i64) (sb i64) (db i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr c-ptr c-ptr i64 i64) -> i64)
+             (api-controls a) kind p q tgt g l sb db))
+
 ;; f32 I/O, indexed by element.
 (def- get32 ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
 ;; Write a fixture value and round to the actual input precision.
 (def- put32 ((p i64) (i i64) (x f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) x) 0))
+;; Write raw f32 bits in memory, signaling NaNs included, without a conversion.
+(def- put-bits ((p i64) (off i64) (b i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p off (if (> b 2147483647) (- b 4294967296) b)) 0))
 ;; Absolute value independent of production helper math.
 (def- abs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
@@ -125,6 +140,13 @@
 ;; Every finite output must meet 1e-5; expected NaNs/infinities are checked separately.
 (def- near ((x f64) (y f64) (label str)) -> i64
   (must (f64< (worst-gap x y) 1.0e-5) (cat label " got " (str x) " expected " (str y))))
+
+;; Pure relative error for tiny losses and large-scale gradients, where the
+;; general oracle's 1e-30 floor would call a dropped term accurate.
+(def- rel-near ((x f64) (y f64) (tol f64) (label str)) -> i64
+  (must (and (f64= x x) (f64= y y) (not (f64= y 0.0))
+             (not (f64> (abs64 (f64- x y)) (f64* tol (abs64 y)))))
+        (cat label " got " (str x) " expected " (str y))))
 
 ;; Deterministic varied signed logits, with optional extreme but finite rows.
 (def- fill ((p i64) (n i64) (i i64) (shift f64)) -> i64 !ffi
@@ -185,9 +207,11 @@
     (compare32 p g count 0)
     (free-all (list pb db gb l tgt))))
 
-;; Compare two f32 vectors, without relying on common unwritten poison.
+;; In-place and out-of-place work must agree bit for bit from the lane i onward,
+;; signed zeros included, not merely within the ordinary accuracy tolerance.
 (def- compare32 ((p i64) (q i64) (n i64) (i i64)) -> i64 !ffi
-  (if (fx>= i n) 0 (progn (near (get32 p i) (get32 q i) "in-place") (compare32 p q n (fx+ i 1)))))
+  (must (fx= (memcmp (fx+ p (fx* i 4)) (fx+ q (fx* i 4)) (fx* (fx- n i) 4)) 0)
+        "in-place output is not bit-identical"))
 
 ;; Execute a finite list of shapes, explicitly retaining effects.
 (def- shapes ((a Api) (ns (list i64))) -> i64 !ffi
@@ -493,19 +517,217 @@
 (def- constant32 ((p i64) (n i64) (i i64) (x f64)) -> i64 !ffi
   (if (fx>= i n) 0 (progn (put32 p i x) (constant32 p n (fx+ i 1) x))))
 
-;; Trap only overflow, invalid and division by zero; inexact is expected for log(17).
-(def- trap-tail ((a Api)) -> i64 (!ffi !io)
-  (let ((p (buf 68)) (d (buf 68)) (g (buf 68)) (l (buf 8)) (tgt (buf 8)))
-    (constant32 p 17 0 -3.4e38) (ffi-write-i64 tgt 0 0)
-    (feclear 61) (must (fx>= (feenable 13) 0) "feenableexcept")
-    (let ((s1 (logsoft a 1 17 d 17 p 17)) (s2 (ce a 1 17 p 17 tgt 1 -100 1.0 g 17 l 1))
-          (flags (fetest 13)))
-      (fedisable 13)
-      (must (and (fx= s1 0) (fx= s2 0) (fx= flags 0)) "tail FP traps/flags")
-      (near (get32 d 16) (f64- 0.0 (mp/log 17.0)) "all negative tail logsoft")
-      (near (ffi-read-f64 l 0) (mp/log 17.0) "all negative tail CE"))
-    (print "[PASS] v=17 -3.4e38 FP traps: zero overflow/invalid/divzero flags, zero SIGFPE")
-    (free-all (list p d g l tgt))))
+;; One floating-point environment call found with dlsym, because feenableexcept
+;; is a glibc extension and naming it at link time would break other C libraries.
+(def- fenv ((name str) (mask i64)) -> i64 !ffi
+  (let ((f (dlsym 0 name)))
+    (if (= f 0) -999 (call-c-fn (c-fn (i32) -> i32) f mask))))
+
+;; Arm invalid, division-by-zero and overflow traps in a forked child. The codes
+;; name a missing or refusing feenableexcept, so the parent can skip honestly.
+(def- trap-arm () -> i64 !ffi
+  (cond
+    ((= (dlsym 0 "feenableexcept") 0) 77)
+    (t (progn (fenv "feclearexcept" 61)
+              (if (fx< (fenv "feenableexcept" 13) 0) 78 0)))))
+
+;; Calls that must neither trap nor set a trapped flag. A signaling NaN reaches
+;; every scale and Huber's delta, ignored CE and zero-probability KL lanes hold
+;; one without being read, and deep, -Inf and +Inf rows run beside
+;; screened element extremes. Subnormal underflow is deliberately not trapped.
+(def- trap-clean ((a Api) (p i64) (q i64) (g i64) (l i64) (tgt i64)) -> i64 !ffi
+  (fill p 17 0 0.0) (ffi-memset q 0 68) (ffi-write-i64 tgt 0 0)
+  (must (and (fx= (controls a 0 p q tgt g l 2139095041 1065353216) -1)
+             (fx= (controls a 1 p q tgt g l 2139095041 1065353216) -1)
+             (fx= (controls a 2 p q tgt g l 2139095041 1065353216) -1)
+             (fx= (controls a 3 p q tgt g l 2139095041 1065353216) -1)
+             (fx= (controls a 2 p q tgt g l 1065353216 2139095041) -1)
+             (fx= (controls a 2 p q tgt g l 1065353216 4286578689) -1)
+             (fx= (controls a 0 p q tgt g l 4286578689 1065353216) -1))
+        "signaling NaN control accepted under traps")
+  (constant32 p 17 0 -3.4e38)
+  (must (and (fx= (logsoft a 1 17 g 17 p 17) 0) (fx= (ce a 1 17 p 17 tgt 1 -100 1.0 g 17 l 1) 0))
+        "all-negative tail under traps")
+  (must (f64< (abs64 (f64- (ffi-read-f64 l 0) (mp/log 17.0))) 1.0e-12) "all-negative tail CE")
+  (ffi-memset p 0 68) (constant32 (fx+ p 4) 16 0 -88.0)
+  (must (and (fx= (logsoft a 1 17 g 17 p 17) 0) (fx= (ce a 1 17 p 17 tgt 1 -100 1.0 g 17 l 1) 0))
+        "gap 88 under traps")
+  (named-loop rows ((xs (list 4286578688 2139095040)))
+    (if (null xs) 0
+      (progn
+        (special-fill p 17 0 4286578688)
+        (put-bits p 32 (car xs))
+        (must (and (fx= (logsoft a 1 17 g 17 p 17) 0)
+                   (fx= (ce a 1 17 p 17 tgt 1 -100 1.0 g 17 l 1) 0)) "non-finite top row under traps")
+        (rows (cdr xs)))))
+  (fill p 17 0 0.0) (put-bits p 32 4286578688)
+  (must (and (fx= (logsoft a 1 17 g 17 p 17) 0) (fx= (ce a 1 17 p 17 tgt 1 -100 1.0 g 17 l 1) 0))
+        "mixed -Inf under traps")
+  ;; No NaN data here: x86 min/max signal invalid for any NaN lane, and the
+  ;; header doesn't promise exception flags for data.
+  (put-bits p 32 2139095041) (ffi-write-i64 tgt 0 -100)
+  (must (fx= (ce a 1 17 p 17 tgt 1 -100 1.0 g 17 l 1) 0) "ignored signaling NaN row was read")
+  (fill p 17 0 -8.0) (fill-q q 17 0) (put-bits p 0 2139095041)
+  (must (fx= (kl a 1 17 p 17 q 17 0.25 g 17 l 1) 0) "zero-probability signaling NaN was read")
+  (constant32 p 17 0 1.0e20) (ffi-memset q 0 68)
+  (must (and (fx= (element a nil 17 p 17 q 17 0.5 1.0 g 17 l 1) 0)
+             (fx= (element a t 17 p 17 q 17 0.5 1.0 g 17 l 1) 0)) "screened extremes under traps")
+  (must (fx= (fenv "fetestexcept" 13) 0) "clean trap calls set invalid, overflow or division-by-zero"))
+
+;; Fork one trap case, reap exactly that child, and keep cores out of the suite.
+;; Kind 0 is the deliberate finite gradient overflow that must die by SIGFPE;
+;; without it, a libc or emulator that ignores traps could fake every pass.
+(def- trap-child ((a Api) (kind i64)) -> i64 !ffi
+  (let* ((p (buf 68))
+         (q (buf 68))
+         (g (buf 68))
+         (l (buf 8))
+         (tgt (buf 8))
+         (st (buf 8))
+         (zero (buf 16))
+         (pid (c-fork)))
+    (if (fx= pid 0)
+      (progn
+        (c-alarm 20)
+        (ffi-memset zero 0 16)
+        (c-setrlimit 4 zero)
+        (let* ((why (trap-arm))
+               (code (cond
+                       ((not (fx= why 0)) why)
+                       ((fx= kind 0)
+                        (progn
+                          (constant32 p 17 0 1.0) (ffi-memset q 0 68)
+                          (element a nil 17 p 17 q 17 0.5 3.0e38 g 17 l 1)
+                          79))
+                       (t (progn (trap-clean a p q g l tgt) 0)))))
+          ;; Free the child's copies, so a Valgrind child exits with its own
+          ;; status instead of turning the parent's buffers into leak errors.
+          (free-all (list p q g l tgt st zero)) (c-exit code))
+        0)
+      (progn
+        (must (fx> pid 0) "trap fork failed")
+        (must (fx= (c-waitpid pid st 0) pid) "trap waitpid did not reap its child")
+        (let ((status (ffi-read-i32 st 0)))
+          (free-all (list p q g l tgt st zero)) status)))))
+
+;; Live traps on the current arm, or an explicit skip when this host can't deliver
+;; them. Valgrind takes the skip through the positive control returning normally.
+(def- traps ((a Api)) -> i64 (!ffi !io)
+  (let ((probe (trap-child a 0)))
+    (cond
+      ((fx= (fxand probe 127) 8)
+       (progn
+          (let ((status (trap-child a 1)))
+           (must (fx= status 0) (cat "clean calls trapped or failed under live feenableexcept, status=" (str status))))
+         (print "[PASS] live dlsym feenableexcept: overflow control dies by SIGFPE, signaling-NaN controls and clean rows don't trap") 0))
+      ((or (fx= probe 19712) (fx= probe 19968) (fx= probe 20224))
+       (progn (print (cat "[SKIP] live floating-point traps: positive control status " (str probe)
+                          " (missing, refusing or undelivered feenableexcept, as under Valgrind)")) 0))
+      (t (must nil (cat "unexpected floating-point trap probe status " (str probe)))))))
+
+;; Pin one top lane against n-1 lanes a fixed gap below it, at a scale of 1 for
+;; the f64 loss and at 3e38 for the gradients. The wide witness settles the route
+;; as well as the values, so 87.0 can't quietly move to either side of the bound.
+(def- boundary-row ((a Api) (gap f64) (n i64) (wide-expected bool) (has bool) (shift f64)) -> i64 !ffi
+  (let* ((bytes (fx* n 4)) (p (buf bytes)) (g (buf bytes)) (d (buf bytes)) (l (buf 8)) (tgt (buf 8)))
+    (put32 p 0 shift) (constant32 (fx+ p 4) (fx- n 1) 0 (f64- shift gap)) (ffi-write-i64 tgt 0 0)
+    (let* ((actual (f64- (get32 p 0) (get32 p 1))) (e (mp/exp (f64- 0.0 actual)))
+           (rest (f64* (f64 (fx- n 1)) e))
+           (want (f64- rest (f64* 0.5 (f64* rest rest))))
+           (sc (get32-delta 3.0e38)))
+      (wide a 1)
+      (must (fx= (ce a 1 n p n tgt 1 -100 1.0 g n l 1) 0) "boundary CE status")
+      (must (fx= (fxand (wide a 0) 2) (if (and has wide-expected) 2 0))
+            (cat "boundary CE route gap=" (str gap) " n=" (str n)))
+      (rel-near (ffi-read-f64 l 0) want 2.0e-6 (cat "boundary CE loss gap=" (str gap)))
+      (must (fx= (logsoft a 1 n d n p n) 0) "boundary log-softmax status")
+      ;; Past 88 the top log probability itself is an f32 subnormal, so its last
+      ;; bits carry the final rounding; the loss and lifted gradients pin those rows.
+      (if (not (f64> gap 88.0))
+        (rel-near (get32 d 0) (f64- 0.0 want) 2.0e-6 (cat "boundary log-softmax top gap=" (str gap))) 0)
+      (must (f64= (get32 d 1) (f64- 0.0 actual)) "boundary losing log probability")
+      (wide a 1)
+      (must (fx= (ce a 1 n p n tgt 1 -100 sc g n l 1) 0) "boundary large-scale CE status")
+      (must (fx= (fxand (wide a 0) 2) (if (and has wide-expected) 2 0)) "boundary large-scale route")
+      (rel-near (get32 g 1) (f64* (f64/ e (f64+ 1.0 rest)) sc) 2.0e-6
+                (cat "boundary losing gradient gap=" (str gap) " n=" (str n)))
+      (rel-near (get32 g 0) (f64* (f64/ (f64- 0.0 rest) (f64+ 1.0 rest)) sc) 2.0e-6
+                "boundary target gradient")
+      (free-all (list p g d l tgt)))))
+
+;; The four named boundary gaps, plus gaps whose exponentials are subnormal or
+;; below f32 entirely, on a scalar-statistics width and a vector one. This runs
+;; in both child arms, so the fallback gets exactly the same rows.
+
+;; Pin -Inf and -1e9 masked lanes on the vector path (exact 0 exp on masked lanes, exact active
+;; loss/gradients/log-probs, even under large scale 3e38), and verify a row mixing -Inf with a
+;; gap-88 lane still routes to scalar f64.
+(def- masked-row ((a Api) (mask-val f64) (n i64) (has bool)) -> i64 !ffi
+  (let* ((bytes (fx* n 4)) (p (buf bytes)) (g (buf bytes)) (d (buf bytes)) (l (buf 8)) (tgt (buf 8))
+         (sc (get32-delta 3.0e38)))
+    ;; Lanes 0..3 active [2.0, 1.0, 0.0, -1.0], lanes 4..n-1 masked (-Inf or -1e9).
+    (put32 p 0 2.0) (put32 p 1 1.0) (put32 p 2 0.0) (put32 p 3 -1.0)
+    (constant32 (fx+ p 16) (fx- n 4) 0 mask-val)
+    (ffi-write-i64 tgt 0 0)
+    (let* ((e1 (mp/exp -1.0)) (e2 (mp/exp -2.0)) (e3 (mp/exp -3.0))
+           (rest (f64+ e1 (f64+ e2 e3))) (all (f64+ 1.0 rest)) (want (mp/log all)))
+      (wide a 1)
+      (must (fx= (ce a 1 n p n tgt 1 -100 sc g n l 1) 0) "masked CE status")
+      (must (fx= (fxand (wide a 0) 2) (if has 2 0)) (cat "masked CE must stay wide n=" (str n)))
+      (rel-near (ffi-read-f64 l 0) want 2.0e-6 "masked CE loss")
+      (rel-near (get32 g 0) (f64* (f64/ (f64- 0.0 rest) all) sc) 2.0e-6 "masked CE target grad")
+      (rel-near (get32 g 1) (f64* (f64/ e1 all) sc) 2.0e-6 "masked CE active grad")
+      (must (and (f64= (get32 g 4) 0.0) (f64= (get32 g (fx- n 1)) 0.0)) "masked CE zero grad")
+      (wide a 1)
+      (must (fx= (logsoft a 1 n d n p n) 0) "masked log-softmax status")
+      (must (fx= (fxand (wide a 0) 2) (if has 2 0)) (cat "masked log-softmax must stay wide n=" (str n)))
+      (rel-near (get32 d 0) (f64- 0.0 want) 2.0e-6 "masked log-softmax top")
+      (if (f64< mask-val -1.0e30)
+        (must (f64= (get32 d 4) mask-val) "masked log-softmax -Inf")
+        (rel-near (get32 d 4) (f64- (f64- mask-val 2.0) want) 2.0e-5 "masked log-softmax -1e9"))
+      ;; Mixing -Inf with an intermediate gap-88 lane MUST still route to scalar f64 (not mode 3)!
+      (put32 p 1 -86.0)
+      (wide a 1)
+      (must (fx= (ce a 1 n p n tgt 1 -100 sc g n l 1) 0) "mixed -Inf + gap-88 CE status")
+      (must (fx= (fxand (wide a 0) 2) 0) "mixed -Inf + gap-88 must stay scalar f64")
+      (free-all (list p g d l tgt)))))
+
+(def- boundaries ((a Api)) -> i64 (!ffi !exec !io)
+  (let ((has (has-wide)))
+    (named-loop widths ((ns (list 8 17)))
+      (if (null ns) 0
+        (progn
+          (boundary-row a 86.99999 (car ns) t has 0.0) (boundary-row a 87.0 (car ns) t has 0.0)
+          (boundary-row a 87.00001 (car ns) nil has 0.0) (boundary-row a 88.0 (car ns) nil has 0.0)
+          (boundary-row a 100.0 (car ns) nil has 0.0) (boundary-row a 104.0 (car ns) nil has 0.0)
+          (widths (cdr ns)))))
+    (boundary-row a 87.0 17 t has 100000.0) (boundary-row a 88.0 17 nil has 100000.0)
+    (boundary-row a 87.0 17 t has -100000.0) (boundary-row a 88.0 8 nil has -100000.0)
+    (let ((ninf (bits->f64 18442240474082181120)))
+      (masked-row a ninf 8 has) (masked-row a ninf 17 has) (masked-row a ninf 64 has)
+      (masked-row a -1.0e9 8 has) (masked-row a -1.0e9 17 has) (masked-row a -1.0e9 64 has))
+    ;; H1 regression: large |top| > 2^23 must NOT use f32 top-86.5 / top-746.5 cuts (which collapse to top!).
+    (let ((p (buf 64)) (g (buf 64)) (l (buf 8)) (tgt (buf 8)) (ninf (bits->f64 18442240474082181120)))
+      (ffi-write-i64 tgt 0 0)
+      ;; [1e11, 1e11, 0, 0] t=0 -> loss = log(2), grad = [-0.5, 0.5, 0, 0]
+      (put32 p 0 1.0e11) (put32 p 1 1.0e11) (put32 p 2 0.0) (put32 p 3 0.0)
+      (must (fx= (ce a 1 4 p 4 tgt 1 -100 1.0 g 4 l 1) 0) "large top [1e11,1e11,0,0] status")
+      (rel-near (ffi-read-f64 l 0) (mp/log 2.0) 2.0e-6 "large top [1e11,1e11,0,0] loss")
+      (rel-near (get32 g 0) -0.5 2.0e-6 "large top [1e11,1e11,0,0] grad 0")
+      (rel-near (get32 g 1) 0.5 2.0e-6 "large top [1e11,1e11,0,0] grad 1")
+      ;; [-2^34, -2^34, -Inf, -Inf] t=0 -> loss = log(2), grad = [-0.5, 0.5, 0, 0]
+      (put32 p 0 -17179869184.0) (put32 p 1 -17179869184.0) (put32 p 2 ninf) (put32 p 3 ninf)
+      (must (fx= (ce a 1 4 p 4 tgt 1 -100 1.0 g 4 l 1) 0) "large neg top [-2^34,-2^34,-Inf,-Inf] status")
+      (rel-near (ffi-read-f64 l 0) (mp/log 2.0) 2.0e-6 "large neg top loss")
+      (rel-near (get32 g 0) -0.5 2.0e-6 "large neg top grad 0")
+      (rel-near (get32 g 1) 0.5 2.0e-6 "large neg top grad 1")
+      ;; [2^31, 2^31 - 128, 0 x 14] scale=1e38 -> grad[0] ~ -2.57e-18 (exact scalar f64, not -1.65!)
+      (put32 p 0 2147483648.0) (put32 p 1 2147483520.0) (constant32 (fx+ p 8) 14 0 0.0)
+      (must (fx= (ce a 1 16 p 16 tgt 1 -100 1.0e38 g 16 l 1) 0) "large top [2^31,2^31-128,0] status")
+      (rel-near (get32 g 0) (f64* (f64- 0.0 (mp/exp -128.0)) 1.0e38) 1.0e-5 "large top [2^31,2^31-128,0] grad 0")
+      (free-all (list p g l tgt)))
+    (print "[PASS] row boundary gaps 86.99999/87.0/87.00001/88/100/104 + -Inf/-1e9 masked wide rows at v=8/17/64")
+    0))
 
 ;; Screened cases must be bit-identical to the f64 reference, not just finite.
 (def- extreme-element ((a Api) (h bool) (value f64) (delta f64) (sc f64)) -> i64 !ffi
@@ -601,6 +823,21 @@
           (cat "wide dispatch counter mismatch, kernel " (str kind))))
       (free-all (list p q g l)) (dispatch a (fx+ kind 1) has))))
 
+;; Test-only scalar-control seam appended to the temporary source. Raw control
+;; bits become f32 only inside the kernel object, because widening a signaling
+;; NaN through the harness could quiet it or raise invalid before the call.
+(def- controls-source () -> str
+  (cat "\n;; Test-only direct calls with raw scale and delta bits.\n"
+       "(def v512_loss_test_controls ((kind i64) (p (ptr f32)) (q (ptr f32)) (tgt (ptr i64))"
+       " (g (ptr f32 mut)) (l (ptr f64 mut)) (sb i64) (db i64)) -> i64\n"
+       "  (cond\n"
+       "    ((= kind 0) (return (call-leaf v512_cross_entropy_fwd_bwd_f32 1 17 p 17 tgt 1 -100"
+       " (bits->f32 sb) g 17 l 1)))\n"
+       "    ((= kind 1) (return (call-leaf v512_mse_loss_grad_f32 17 p 17 q 17 (bits->f32 sb) g 17 l 1)))\n"
+       "    ((= kind 2) (return (call-leaf v512_huber_loss_grad_f32 17 p 17 q 17 (bits->f32 db)"
+       " (bits->f32 sb) g 17 l 1)))\n"
+       "    (t (return (call-leaf v512_kl_div_fwd_bwd_f32 1 17 p 17 q 17 (bits->f32 sb) g 17 l 1)))))\n"))
+
 ;; Test-only marks are inserted inside each actual vector loop, never in shipped code.
 (def- instrument ((src str)) -> str
   (let ((marks (list
@@ -614,7 +851,7 @@
     (cons "(if (= (f32-lt (v512-reduce-add-f32 (v512-cast-i512->f32 (v512-or-i512 (v512-and-i512 ge sb) one)))" "(static-atomic-store! test-wide-mask (bit-or (static-atomic-load test-wide-mask) 128))\n        (if (= (f32-lt (v512-reduce-add-f32 (v512-cast-i512->f32 (v512-or-i512 (v512-and-i512 ge sb) one)))"))))
     (named-loop loop ((xs marks) (text src))
       (if (null xs)
-        (cat text "\n;; Test-only loop witness, removed with the temporary source.\n(static-i64 test-wide-mask 0 :atomic)\n;; Reset or read marks from executed vector loops.\n(def v512_loss_wide_calls ((reset i64)) -> i64\n  (if (= reset 1) (static-atomic-store! test-wide-mask 0))\n  (return (static-atomic-load test-wide-mask)))\n")
+        (cat text "\n;; Test-only loop witness, removed with the temporary source.\n(static-i64 test-wide-mask 0 :atomic)\n;; Reset or read marks from executed vector loops.\n(def v512_loss_wide_calls ((reset i64)) -> i64\n  (if (= reset 1) (static-atomic-store! test-wide-mask 0))\n  (return (static-atomic-load test-wide-mask)))\n" (controls-source))
         (loop (cdr xs) (s/replace-all text (car (car xs)) (cdr (car xs))))))))
 
 ;; Each random gradient is byte-identical alone, in a full call, and beside an extreme.
@@ -677,8 +914,8 @@
 
 ;; Every declared buffer length must reject 2^62 independently before writes.
 (def- oversized ((a Api)) -> i64 !ffi
-  (let ((p (buf 128)) (q (buf 128)) (g (buf 128)) (l (buf 8)) (tgt (buf 8)))
-    (ffi-write-i64 tgt 0 0) (ce-huge a p tgt g l)
+  (let ((p (buf 128)) (q (buf 128)) (g (buf 128)) (l (buf 8)) (tgt (buf 8)) (ref (buf 128)))
+    (ffi-memset ref 165 128) (ffi-write-i64 tgt 0 0) (ce-huge a p tgt g l)
     (named-loop loop ((i 0))
       (if (fx>= i 4) 0
         (let ((pl (if (fx= i 0) 4611686018427387904 17)) (ql (if (fx= i 1) 4611686018427387904 17))
@@ -694,8 +931,158 @@
             (must (fx= (call-c-fn (c-fn (i64 i64 c-ptr u64 c-ptr u64) -> i64)
               (api-logsoft a) 1 17 g (if (fx= i 0) 4611686018427387904 17)
               p (if (fx= i 1) 4611686018427387904 17)) -1) "logsoft oversized buffer") 0)
-          (must (and (fx= (ffi-read-u8 g 0) 165) (fx= (ffi-read-u8 l 0) 165)) "oversized length wrote output")
+          (must (and (fx= (memcmp g ref 128) 0) (fx= (memcmp l ref 8) 0)) "oversized length wrote output")
           (loop (fx+ i 1)))))
+    (free-all (list p q g l tgt ref))))
+
+;; Complete declared spans decide overlap and wrap, while exact bases may carry
+;; different lengths and read-only operands may share memory. Synthetic empty
+;; spans pin both length caps and a wrapping high address without dereferencing.
+(def- declared-spans ((a Api)) -> i64 !ffi
+  (let* ((base (buf 8192)) (copy (buf 8192)) (p (fx+ base 1024)) (q (fx+ base 2048))
+         (g (fx+ base 3072)) (l (fx+ base 4096)) (tgt (fx+ base 5120)))
+    (ffi-memset base 0 8192) (ffi-write-i64 tgt 0 0)
+    (must (fx= (logsoft a 1 17 p 100 p 17) 0) "exact alias with different declared lengths")
+    (must (fx= (logsoft a 1 17 g 17 (fx+ g 68) 17) 0) "declared adjacency")
+    (ffi-memset base 165 8192) (ffi-write-i64 tgt 0 0) (ffi-memcpy copy base 8192)
+    (rejected (list (logsoft a 1 17 g 100 (fx+ g 68) 17)
+                    (call-c-fn (c-fn (i64 i64 u64 i64 c-ptr i64) -> i64) (api-logsoft a) 0 17 18446744073709551600 100 p 0)
+                    (ce a 1 17 p 17 tgt 100 -100 1.0 (fx+ tgt 8) 17 l 1)
+                    (ce a 1 17 p 100 tgt 1 -100 1.0 g 17 (fx+ p 68) 1)
+                    (element a nil 17 (fx+ g 68) 17 q 17 0.5 1.0 g 100 l 1)
+                    (element a nil 17 p 17 q 17 0.5 1.0 g 17 (fx- p 8) 100)
+                    (kl a 1 17 p 17 q 100 1.0 (fx+ q 68) 17 l 1)
+                    (kl a 1 17 p 100 q 17 1.0 g 17 (fx+ p 68) 1)))
+    (must (fx= (memcmp base copy 8192) 0) "rejected declared span wrote bytes")
+    ;; The f32 cap doesn't fit the harness's own i64, so it travels as u64.
+    (must (fx= (call-c-fn (c-fn (i64 i64 c-ptr u64 c-ptr i64) -> i64)
+                 (api-logsoft a) 0 17 4096 2305843009213693951 p 0) 0)
+          "exact f32 length cap, empty work")
+    (must (fx= (call-c-fn (c-fn (i64 i64 c-ptr u64 c-ptr i64) -> i64)
+                 (api-logsoft a) 0 17 4096 2305843009213693952 p 0) -1)
+          "f32 length cap plus one")
+    (must (fx= (ce a 0 0 p 0 4096 1152921504606846975 -100 1.0 g 0 l 0) 0)
+          "exact 64-bit length cap, empty work")
+    (must (fx= (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr u64 i64 f32 c-ptr i64 c-ptr i64) -> i64)
+                 (api-ce a) 0 0 p 0 4096 1152921504606846976 -100 1.0 g 0 l 0) -1)
+          "64-bit length cap plus one")
+    (must (and (fx= (logsoft a 1073741824 0 g 0 p 0) 0) (fx= (logsoft a 0 1073741824 g 0 p 0) 0)
+               (fx= (kl a 17 0 p 0 q 0 1.0 g 0 l 16) -1))
+          "dimension caps with empty or short loss")
+    (ffi-memset base 0 8192)
+    (must (fx= (element a nil 17 p 17 p 17 0.5 1.0 g 17 l 1) 0) "read-only element overlap")
+    (zero32 g 17 0)
+    (must (fx= (kl a 1 17 q 17 q 17 1.0 g 17 l 1) 0) "read-only KL overlap")
+    (ffi-write-i64 p 0 0)
+    (must (fx= (ce a 1 17 p 17 p 2 -100 1.0 g 17 l 1) 0) "read-only CE logits/targets overlap")
+    (free-all (list base copy))))
+
+;; The measured short-work cutoffs are witnessed in the actual vector loops.
+;; Below them no mark may appear; at them the matching wide marks must.
+(def- small-dispatch ((a Api)) -> i64 (!ffi !exec)
+  (let ((p (buf 256)) (q (buf 256)) (g (buf 256)) (l (buf 32)) (tgt (buf 8)) (has (has-wide)))
+    (fill p 32 0 0.0) (fill-q q 32 0) (ffi-write-i64 tgt 0 0) (wide a 1)
+    (must (and (fx= (logsoft a 1 3 g 3 p 3) 0) (fx= (ce a 1 3 p 3 tgt 1 -100 1.0 g 3 l 1) 0)
+               (fx= (element a nil 7 p 7 q 7 0.5 1.0 g 7 l 1) 0)
+               (fx= (element a t 7 p 7 q 7 0.5 1.0 g 7 l 1) 0)
+               (fx= (kl a 1 7 p 7 q 7 1.0 g 7 l 1) 0) (fx= (wide a 0) 0))
+          "short work entered a wide loop")
+    (wide a 1) (must (fx= (logsoft a 1 4 g 4 p 4) 0) "v=4 log-softmax")
+    (must (fx= (wide a 0) (if has 6 0)) "v=4 log-softmax wide marks")
+    (wide a 1) (must (fx= (ce a 1 4 p 4 tgt 1 -100 1.0 g 4 l 1) 0) "v=4 CE")
+    (must (fx= (wide a 0) (if has 10 0)) "v=4 CE wide marks")
+    (wide a 1) (must (fx= (element a nil 8 p 8 q 8 0.5 1.0 g 8 l 1) 0) "n=8 MSE")
+    (must (fx= (fxand (wide a 0) 208) (if has 208 0)) "n=8 MSE wide marks")
+    (wide a 1) (must (fx= (kl a 1 8 p 8 q 8 1.0 g 8 l 1) 0) "v=8 KL")
+    (must (fx= (wide a 0) (if has 32 0)) "v=8 KL wide marks")
+    (free-all (list p q g l tgt))))
+
+;; Deep, -Inf and NaN rows, plus the alias pairs the general shapes don't reach.
+;; Every comparison is over raw bytes, including the f64 loss where one exists.
+(def- inplace-bits ((a Api)) -> i64 !ffi
+  (let ((p (buf 128)) (q (buf 128)) (g (buf 128)) (d (buf 128)) (l (buf 8)) (l2 (buf 8)) (tgt (buf 8)))
+    (named-loop rows ((xs (list 0 4286578688 2143289344 2139095041)))
+      (if (null xs) 0
+        (progn
+          (ffi-memset p 0 68) (constant32 (fx+ p 4) 16 0 -88.0)
+          (if (fx= (car xs) 0) 0 (put-bits p 32 (car xs)))
+          (ffi-memcpy q p 68) (ffi-write-i64 tgt 0 0)
+          (must (fx= (logsoft a 1 17 d 17 p 17) 0) "special log-softmax")
+          (must (fx= (logsoft a 1 17 q 17 q 17) 0) "special in-place log-softmax")
+          (compare32 q d 17 0)
+          (ffi-memcpy q p 68)
+          (must (fx= (ce a 1 17 p 17 tgt 1 -100 3.0e38 g 17 l 1) 0) "special CE")
+          (must (fx= (ce a 1 17 q 17 tgt 1 -100 3.0e38 q 17 l2 1) 0) "special in-place CE")
+          (compare32 q g 17 0)
+          (must (fx= (memcmp l l2 8) 0) "in-place CE loss bits")
+          (rows (cdr xs)))))
+    (fill p 32 0 0.0) (fill-target q 32 0)
+    (must (fx= (element a t 32 p 32 q 32 0.5 0.25 g 32 l 1) 0) "Huber out of place")
+    (ffi-memcpy d q 128)
+    (must (fx= (element a t 32 p 32 d 32 0.5 0.25 d 32 l2 1) 0) "Huber target alias")
+    (compare32 d g 32 0) (must (fx= (memcmp l l2 8) 0) "Huber alias loss bits")
+    (fill p 17 0 -8.0) (fill-q q 17 0)
+    (must (fx= (kl a 1 17 p 17 q 17 0.25 g 17 l 1) 0) "KL out of place")
+    (ffi-memcpy d p 68)
+    (must (fx= (kl a 1 17 d 17 q 17 0.25 d 17 l2 1) 0) "KL log-probability alias")
+    (compare32 d g 17 0) (must (fx= (memcmp l l2 8) 0) "KL alias loss bits")
+    (free-all (list p q g d l l2 tgt))))
+
+;; Singletons and empty shapes keep their exact semantics, and the f64 loss can
+;; stay finite while its f32 gradient overflows. Raw data NaNs run without traps.
+(def- specials-more ((a Api)) -> i64 !ffi
+  (let ((p (buf 128)) (q (buf 128)) (g (buf 128)) (l (buf 24)) (tgt (buf 24)))
+    (named-loop singles ((xs (list 1065353216 4286578688 2139095040 2143289344 2139095041)))
+      (if (null xs) 0
+        (progn
+          (put-bits p 0 (car xs)) (ffi-write-i64 tgt 0 0)
+          (must (and (fx= (logsoft a 3 1 g 1 p 1) -1) (fx= (logsoft a 1 1 g 1 p 1) 0)
+                     (fx= (ce a 1 1 p 1 tgt 1 -100 -2.0 g 1 l 1) 0)) "singleton status")
+          (if (fx= (car xs) 1065353216)
+            (must (and (fx= (ffi-read-u32 g 0) 2147483648) (f64= (ffi-read-f64 l 0) 0.0))
+                  "finite singleton gradient is signed zero")
+            (must (and (fx= (ffi-read-u32 g 0) 2143289344)
+                       (not (f64= (ffi-read-f64 l 0) (ffi-read-f64 l 0)))) "non-finite singleton"))
+          (singles (cdr xs)))))
+    (ffi-memset tgt 255 24) (ffi-write-i64 tgt 0 -100) (ffi-write-i64 tgt 8 -100)
+    (must (and (fx= (kl a 2 0 p 0 q 0 -1.0 g 0 l 2) 0) (f64= (ffi-read-f64 l 0) 0.0)
+               (fx= (ce a 2 0 p 0 tgt 2 -100 1.0 g 0 l 2) 0)
+               (fx= (element a t 0 p 0 q 0 0.5 -1.0 g 0 l 1) 0)) "empty shapes")
+    (ffi-write-i64 tgt 0 1073741824)
+    (must (fx= (ce a 1 17 p 17 tgt 1 -100 1.0 g 17 l 1) -1) "huge target accepted")
+    (constant32 p 17 0 1.0) (ffi-memset q 0 68)
+    (must (fx= (element a nil 17 p 17 q 17 0.5 3.0e38 g 17 l 1) 0) "large-scale MSE")
+    (must (and (f64> (ffi-read-f64 l 0) 5.0e39) (fx= (ffi-read-u32 g 0) 2139095040))
+          "finite f64 loss beside an infinite f32 gradient")
+    (put-bits p 32 2139095040) (put-bits q 32 2139095040)
+    (must (fx= (element a t 17 p 17 q 17 0.5 1.0 g 17 l 1) 0) "Huber Inf-Inf")
+    (must (not (f64= (ffi-read-f64 l 0) (ffi-read-f64 l 0))) "Huber Inf-Inf isn't NaN")
+    (ffi-memset q 0 68) (put-bits p 32 4286578688)
+    (must (fx= (element a t 17 p 17 q 17 0.5 1.0 g 17 l 1) 0) "Huber -Inf")
+    (near (get32 g 8) -0.5 "Huber -Inf clamped gradient")
+    (put-bits p 32 2139095041)
+    (must (fx= (element a nil 17 p 17 q 17 0.5 1.0 g 17 l 1) 0) "signaling NaN MSE data")
+    (must (not (f64= (ffi-read-f64 l 0) (ffi-read-f64 l 0))) "signaling NaN MSE loss")
+    (ffi-memset p 0 68) (ffi-memset q 0 68) (put-bits q 32 2139095041)
+    (must (fx= (kl a 1 17 p 17 q 17 1.0 g 17 l 1) 0) "signaling NaN KL probability")
+    (must (not (f64= (ffi-read-f64 l 0) (ffi-read-f64 l 0))) "signaling NaN KL loss")
+    (put-bits q 32 2139095040)
+    (must (fx= (kl a 1 17 p 17 q 17 1.0 g 17 l 1) 0) "infinite KL probability")
+    (must (fx= (ffi-read-u32 g 32) 4286578688) "infinite KL gradient")
+    (fill p 17 0 0.0) (ffi-memset q 0 68) (ffi-write-i64 tgt 0 0)
+    (must (and (fx= (controls a 2 p q tgt g l 1065353216 1) 0)
+               (fx= (controls a 2 p q tgt g l 1065353216 2139095039) 0)
+               (fx= (controls a 1 p q tgt g l 2147483648 1065353216) 0)
+               (fx= (controls a 1 p q tgt g l 2139095039 1065353216) 0)
+               (fx= (controls a 2 p q tgt g l 1065353216 2147483648) -1)
+               (fx= (controls a 2 p q tgt g l 1065353216 2139095040) -1))
+          "subnormal, FLT_MAX, signed-zero and infinite scalar controls")
+    (ffi-memset p 0 68)
+    (must (fx= (ce a 1 17 p 17 tgt 1 -100 -2.0 g 17 l 1) 0) "negative CE scale")
+    (near (get32 g 0) (f64* 2.0 (f64/ 16.0 17.0)) "negative CE target gradient")
+    (near (get32 g 1) (f64/ -2.0 17.0) "negative CE losing gradient")
+    (must (fx= (ce a 1 17 p 17 tgt 1 -100 0.0 g 17 l 1) 0) "zero CE scale")
+    (must (and (fx= (ffi-read-u32 g 0) 2147483648) (fx= (ffi-read-u32 g 4) 0)) "zero CE gradient signs")
     (free-all (list p q g l tgt))))
 
 ;; Accuracy and defensive suites share exactly the production ABI.
@@ -704,7 +1091,7 @@
   (must (f64> (worst-gap 2.0611537e-9 3.2978456e-8) 0.9) "relative oracle self-test")
   (wide a 1) (shape a 1 0.0) (element-shape a 1 nil) (element-shape a 1 t) (kl-shape a 1)
   (must (fx= (wide a 0) 0) "n=1 entered wide path")
-  (trap-tail a)
+  (traps a) (boundaries a)
   (extreme-element a nil 1.0e20 1.0 1.0) (extreme-element a nil 1.0e20 1.0 0.0)
   (extreme-element a nil 2.0e38 1.0 0.25) (extreme-element a t 1.0e20 2.0e20 1.0)
   (extreme-element a nil 1.0e-25 1.0 1.0e30) (extreme-element a t 1.0e-25 2.0e20 1.0e30)
@@ -713,7 +1100,8 @@
   (extreme-element a t 1.0 0.5 1.0e38) (extreme-element a t 1.0 0.5 1.0e-44) (extreme-element a t 1.0 3.0e38 1.0)
   (precision-row a 20.0) (precision-row a 30.0) (precision-row a 40.0) (precision-row a 60.0) (precision-row a 12.1) (precision-row a 0.34657359) (precision-row a 4.5)
   (independence a nil) (independence a t)
-  (routing a) (oversized a)
+  (routing a) (oversized a) (declared-spans a) (small-dispatch a)
+  (inplace-bits a) (specials-more a)
   (kl-multi a) (aliases a 0) (n-limit a) (dispatch a 0 (has-wide))
   (shapes a (list 1 15 16 17 1000 32001))
   (elements a 0)
@@ -815,14 +1203,66 @@
   (run (list "env" (cat "ALIEN_LOSS_SO=" so) (cat "ALIEN_LOSS_PROBE=" (sh/dirname so) "/probe.so")
              (if fallback "ALIEN_NO_AVX512=1" "ALIEN_NO_AVX512=0") exe mode)))
 
-;; Compile leaf objects with independent verifier snapshots and fail-closed linking.
-(def- compile-leaf ((src str) (opt str) (dir str) (stem str)) -> str (!io !exec !fs-ro)
-  (let ((obj (cat dir "/" stem ".o")) (mir (cat dir "/" stem ".mir")) (so (cat dir "/" stem ".so"))
+;; Compile one object and verify its machine IR independently under strict-unpriv.
+(def- compile-object ((src str) (target str) (opt str) (dir str) (stem str)) -> str (!io !exec !fs-ro)
+  (let ((obj (cat dir "/" stem ".o")) (mir (cat dir "/" stem ".mir"))
         (alien (sh/getenv-or "ALIEN" "build/alien")))
     (let ((flags (if (s/contains (read-file src) "static-i64") (list "--allow-static-mut") nil)))
-      (step (append (list alien "--file" src "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir" "--emit-mir" mir "--out-obj" obj) flags))
-      (step (append (list "build/alien-ir-verify" "--air-file" mir "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-linux" "--obj-file" obj) flags)))
+      (step (append (list alien "--file" src "--target" target opt "--allow-fp-simd" "--verify-ir" "--emit-mir" mir "--out-obj" obj) flags))
+      (step (append (list "build/alien-ir-verify" "--air-file" mir "--strict-unpriv" "--allow-fp-simd" "--target" target "--obj-file" obj) flags)))
+    obj))
+
+;; Link a verified Linux object with fail-closed symbol resolution.
+(def- compile-leaf ((src str) (opt str) (dir str) (stem str)) -> str (!io !exec !fs-ro)
+  (let ((obj (compile-object src "x86-64-linux" opt dir stem)) (so (cat dir "/" stem ".so")))
     (step (list "cc" "-shared" "-Wl,-z,defs" "-o" so obj)) so))
+
+;; All six clean objects: three optimization levels on each x86-64 target. The
+;; bare-metal objects define everything they use, while Linux may keep only the
+;; CPU probe's weak environ.
+(def- build-matrix ((dir str)) -> i64 (!io !exec !fs-ro)
+  (named-loop targets ((ts (list "x86-64-linux" "x86-64-none")) (ti 0))
+    (if (null ts) 0
+      (progn
+        (named-loop opts ((os (list "-O1" "-O2" "-Os")) (oi 0))
+          (if (null os) 0
+            (let* ((stem (cat "clean-" (str ti) "-" (str oi)))
+                   (obj (compile-object (source) (car ts) (car os) dir stem))
+                   (r (run (list "nm" "-u" obj))))
+              (must (fx= (car r) 0) (cdr r))
+              (must (if (equal (car ts) "x86-64-none") (equal (s/trim (cdr r)) "")
+                      (or (equal (s/trim (cdr r)) "") (equal (s/trim (cdr r)) "w environ")))
+                    (cat "unexpected undefined symbols for " (car ts) " " (car os) ": " (cdr r)))
+              (print (cat "[PASS] " (car ts) " " (car os) " --verify-ir, strict-unpriv, nm -u="
+                          (if (equal (s/trim (cdr r)) "") "empty" (s/trim (cdr r)))))
+              (opts (cdr os) (fx+ oi 1)))))
+        (targets (cdr ts) (fx+ ti 1))))))
+
+;; One fresh dispatch child with an exact environment token, or with the variable
+;; removed when token is nil. The child reports real loop marks and its own probe.
+(def- child-token ((exe str) (so str) (token (? str))) -> (pair i64 str) (!exec !fs-ro)
+  (run (if token
+         (list "env" (cat "ALIEN_LOSS_SO=" so) (cat "ALIEN_LOSS_PROBE=" (sh/dirname so) "/probe.so")
+               (cat "ALIEN_NO_AVX512=" token) exe "--dispatch")
+         (list "env" "-u" "ALIEN_NO_AVX512" (cat "ALIEN_LOSS_SO=" so)
+               (cat "ALIEN_LOSS_PROBE=" (sh/dirname so) "/probe.so") exe "--dispatch"))))
+
+;; Only the exact token 1 may turn AVX-512 off. Empty, padded, prefixed and
+;; merely truthy values all have to dispatch exactly as an unset variable does.
+(def- tokens ((exe str) (so str)) -> i64 (!io !exec !fs-ro)
+  (let* ((base (child-token exe so nil)) (off (child-token exe so "1")))
+    (must (and (fx= (car base) 0) (fx= (car off) 0) (s/contains (cdr off) "[TOKEN] wide=0 probe=0"))
+          (cat "ALIEN_NO_AVX512=1 didn't select scalar: " (cdr off)))
+    (named-loop loop ((xs (list "" "0" "10" "01" "1 " " 1" "true" "2")))
+      (if (null xs) 0
+        (let ((r (child-token exe so (car xs))))
+          (must (and (fx= (car r) 0) (equal (cdr r) (cdr base)))
+                (cat "ALIEN_NO_AVX512 token <" (car xs) "> changed dispatch: " (cdr r)))
+          (loop (cdr xs)))))
+    (print (if (s/contains (cdr base) "wide=0")
+             "[SKIP] exact ALIEN_NO_AVX512 token distinction: no AVX-512 on this host, every token stayed scalar"
+             "[PASS] ALIEN_NO_AVX512: only the exact token 1 selects scalar, 8 other values match unset"))
+    0))
 
 ;; Test both optimization levels and both dispatch arms. No missing success marker passes.
 (def- check-child ((exe str) (so str) (fallback bool)) -> i64 (!io !exec !fs-ro)
@@ -838,10 +1278,12 @@
     (let ((probe-src (cat dir "/probe.als")))
       (write-file probe-src ";; Independent CPUID plus OS XGETBV check.\n(def probe_avx512 () -> i64 (return (if (cpu-has-avx512) 1 0)))\n")
       (compile-leaf probe-src "-O1" dir "probe"))
+    (build-matrix dir)
     (compile-leaf (source) "-O1" dir "clean1") (compile-leaf (source) "-O2" dir "clean2")
     (let ((copy (cat dir "/instrumented.als")))
       (write-file copy (instrument (read-file (source))))
     (let ((o1 (compile-leaf copy "-O1" dir "loss1")) (o2 (compile-leaf copy "-O2" dir "loss2")))
+      (tokens exe o2)
       (check-child exe o1 nil) (check-child exe o1 t) (check-child exe o2 nil) (check-child exe o2 t)
       (if (equal (sh/getenv "ALIEN_LOSS_BENCH") "1")
         (progn
@@ -849,7 +1291,7 @@
           (print "[BENCH] x86-64-linux -O2 --allow-fp-simd; clean kernel, MSE n=1048576, 100 calls, 1T/8T, unpinned")
           (step-bench exe (cat dir "/clean2.so") nil) (step-bench exe (cat dir "/clean2.so") t)) nil)
       (if (equal (sh/getenv "ALIEN_LOSS_FAULTS") "1")
-        (faults exe dir (read-file (source)) (fault-list) 0) nil)
+        (faults exe dir (read-file (source)) (fault-list) 0 nil) nil)
       (step (list "rm" copy))
       (print "[PASS] simd_v512_loss -O1/-O2 active/fallback"))) 0))
 
@@ -859,20 +1301,23 @@
     (must (and (fx= (car r) 0) (s/contains (cdr r) "MSE 8T")) (cdr r))
     (print (cat (if fallback "fallback: " "active: ") (s/rstrip-nl (cdr r)))) 0))
 
-;; Single-property numerical and dispatch mutations, plus every alias guard below.
+;; Single-property numerical, routing, control and dispatch mutations, plus every
+;; alias guard below. Replacing a bit check with a floating-point comparison is
+;; in here too, so the live trap child has to be the thing that catches it.
 (def- fault-list () -> (list (pair str str))
   (append (list
     (cons "(f32* gf scale)" "(f64->f32 (f64* gi sf))")
+    (cons "(= (call-leaf loss-row-masked-wide x o n m) 1))" "(= 1 0))")
     (cons "(= (call-leaf loss-fits rows v dl) 0)" "(= 1 0)")
-    (cons "(= (call-leaf loss-fits rows v dl) 0) (= (call-leaf loss-fits rows v xl) 0)"
-          "(= (call-leaf loss-fits rows v dl) 0) (= 1 0)")
-    (cons "(= (call-leaf loss-fits rows v xl) 0) (= (call-leaf loss-fits rows v gl) 0)\n          (< tl"
-          "(= 1 0) (= (call-leaf loss-fits rows v gl) 0)\n          (< tl")
-    (cons "(= (call-leaf loss-fits rows v xl) 0) (= (call-leaf loss-fits rows v gl) 0)\n          (< tl"
-          "(= (call-leaf loss-fits rows v xl) 0) (= 1 0)\n          (< tl")
+    (cons "(= (call-leaf loss-fits rows v dl) 0)\n          (= (call-leaf loss-fits rows v xl) 0)" "(= (call-leaf loss-fits rows v dl) 0)\n          (= 1 0)")
+    (cons "(= (call-leaf loss-scale-valid scale) 0)\n          (= (call-leaf loss-fits rows v xl) 0)" "(= (call-leaf loss-scale-valid scale) 0)\n          (= 1 0)")
+    (cons "(= (call-leaf loss-fits rows v xl) 0)\n          (= (call-leaf loss-fits rows v gl) 0)" "(= (call-leaf loss-fits rows v xl) 0)\n          (= 1 0)")
+    (cons "(= (call-leaf loss-fits64 rows tl) 0)" "(= 1 0)")
+    (cons "(= (call-leaf loss-fits64 rows tl) 0)\n          (= (call-leaf loss-fits64 rows ll) 0)" "(= (call-leaf loss-fits64 rows tl) 0)\n          (= 1 0)")
     (cons "(= (call-leaf loss-fits rows v pl) 0)" "(= 1 0)")
     (cons "(= (call-leaf loss-fits rows v ql) 0)" "(= 1 0)")
-    (cons "(= (call-leaf loss-fits rows v gl) 0) (< ll" "(= 1 0) (< ll")
+    (cons "(= (call-leaf loss-fits rows v ql) 0)\n          (= (call-leaf loss-fits rows v gl) 0)" "(= (call-leaf loss-fits rows v ql) 0)\n          (= 1 0)")
+    (cons "(= (call-leaf loss-fits rows v gl) 0)\n          (= (call-leaf loss-fits64 rows ll) 0)" "(= (call-leaf loss-fits rows v gl) 0)\n          (= 1 0)")
     (cons "(call-leaf loss-element-screen i cnt p q)" "(call-leaf loss-element-screen 0 cnt p q)")
     (cons "(v512-maskz-loadu-f32 k q j)" "(v512-maskz-loadu-f32 k p j)")
     (cons "(i i64 0) (bad i32x16" "(i i64 (- n 16)) (bad i32x16")
@@ -882,109 +1327,135 @@
     (cons "(> ql 2305843009213693951)" "(= 1 0)")
     (cons "(> gl 2305843009213693951)" "(= 1 0)")
     (cons "(> ll 1152921504606846975)" "(= 1 0)")
-    (cons "(> tl 1152921504606846975)" "(= 1 0)")
+    (cons "(<= len 1152921504606846975)" "(<= len 4611686018427387904)")
+    (cons "(>= len r)" "(>= len 0)")
     (cons "(v512-maskz-mov-f32 (bit-xor k 65535) vm)" "(v512-setzero-f32)")
     (cons "(v512-sub-f32 vx vm)" "(v512-add-f32 vx vm)")
     (cons "(f32-ge delta 8.881784197001252e-16)" "1")
     (cons "(v512-set1-i32 662700031)" "(v512-set1-i32 0)")
     (cons "(v512-or-i512 bad (v512-add-i32 ad am))" "bad")
     (cons "(call-leaf loss-element-screen i cnt p q) 1)" "(call-leaf loss-element-screen i cnt p q) 2)")
-    (cons "(> v 1)" "(> v 0)")
-    (cons "(> n 1)" "(> n 0)")
     (cons "(<= len 2305843009213693951)" "(<= len 4611686018427387904)")
     (cons "(shl 1 i) hi" "(if (= i 0) 65535 0) hi")
     (cons "(f32->f64 (v512-reduce-add-f32 lo))" "0.0")
-    (cons "(v512-cast-f32->i512 (v512-maskz-mov-f32 (bit-xor k 65535) vm)))))"
-          "(v512-cast-f32->i512 (v512-setzero-f32)))))")
-    (cons "(z f32x16 (v512-max-f32 (v512-set1-f32 -87.33654475) raw))" "(z f32x16 (v512-max-f32 (v512-set1-f32 -12.0) raw))")
+    (cons "(v512-cast-f32->i512 (v512-maskz-mov-f32 (bit-xor k 65535) vm)))))" "(v512-cast-f32->i512 (v512-setzero-f32)))))")
+    (cons "(z f32x16 (v512-sub-f32 vx vm))" "(z f32x16 (v512-max-f32 (v512-set1-f32 -12.0) (v512-sub-f32 vx vm)))")
     (cons "(v512-set1-f32 0.1666666667)" "(v512-set1-f32 0.0)")
     (cons "(v512-set1-f32 -0.00021219444005469058)" "(v512-set1-f32 -0.00021119444005469058)")
     (cons "(and (cpu-has-avx512)" "(and (= 1 0) (cpu-has-avx512)")
-    (cons "(and (cpu-has-avx512) (> v 1))\n          (let* ((m" "(and (= 1 0) (cpu-has-avx512))\n          (let* ((m")
-    (cons "(and (cpu-has-avx512) (> v 1))\n              (progn (set! m" "(and (= 1 0) (cpu-has-avx512))\n              (progn (set! m")
-    (cons "(and (cpu-has-avx512) (> n 1))" "(and (= 1 0) (cpu-has-avx512))")
-    (cons "(and (cpu-has-avx512) (> n 1) (= (f32-ge delta" "(and (= 1 0) (cpu-has-avx512) (= (f32-ge delta")
-    (cons "(and (cpu-has-avx512) (> v 1)) (call-leaf loss-kl-grad-avx" "(and (= 1 0) (cpu-has-avx512)) (call-leaf loss-kl-grad-avx")
+    (cons "(call-leaf loss-log-avx-row x dst o v)" "(call-leaf loss-nan-row dst o v)")
+    (cons "(call-leaf loss-ce-avx-row x grad loss r o v idx scale)" "(call-leaf loss-nan-row grad o v)")
+    (cons "(and (cpu-has-avx512) (>= n 8))" "(and (= 1 0) (cpu-has-avx512))")
+    (cons "(and (cpu-has-avx512) (>= n 8) (= (f32-ge delta" "(and (= 1 0) (cpu-has-avx512) (= (f32-ge delta")
+    (cons "(and (cpu-has-avx512) (>= v 8)) (call-leaf loss-kl-grad-avx" "(and (= 1 0) (cpu-has-avx512)) (call-leaf loss-kl-grad-avx")
+    (cons "(>= v 4)" "(> v 4)")
+    (cons "(>= v 4)" "(>= v 3)")
+    (cons "(>= n 8)" "(> n 8)")
+    (cons "(>= n 8)" "(>= n 7)")
+    (cons "(>= v 8)" "(> v 8)")
+    (cons "(>= v 8)" "(>= v 7)")
     (cons "(> n 1073741824)" "(> n 1073741825)")
-    (cons "(f32-le (f32-abs scale) 3.4028234663852886e38)" "1")
     (cons "(load-f32 q (+ o i))" "(load-f32 q i)")
     (cons "(f64* gt sf)" "(f64* (f64+ gt 2.0) sf)")
     (cons "(call-leaf loss-log1p sum)" "(call-leaf loss-log (f64+ 1.0 sum))")
     (cons "(call-leaf loss-exp diff) 1.0) sum) all)" "(call-leaf loss-exp diff) all) all) 1.0)")
-    (cons "(v512-mul-f32 live (v512-mul-f32 p (v512-cast-i512->f32 eb)))" "(v512-mul-f32 p (v512-cast-i512->f32 eb))")
     (cons "(call-leaf loss-scale-avx grad o v 0.0 1)" "(call-leaf loss-scale-avx grad o v 1.0 0)")
     (cons "(put-f64! loss r 0.0)" "(put-f64! loss r 1.0)")
     (cons "(or (< idx 0) (>= idx v))" "(or (< idx 0) (> idx v))")
     (cons "(<= v 1073741824)" "(<= v 1073741825)")
     (cons "(or (ptr-null? dst) (ptr-null? x)" "(or (and (ptr-null? dst) (= rows -2)) (ptr-null? x)")
-    (cons "(>= len 0) (<= len 2305843009213693951) (<= (* r v) len)"
-          "(>= len -1) (<= len 2305843009213693951) (or (= r 0) (<= (* r v) len))")
+    (cons "(<= (* r v) len)" "(<= (* r v) (+ len 1))")
     (cons "(if (u< (- b a) an) 1 0)" "(if (u< (- b a) an) 0 0)")
-    (cons "(f32-gt delta 0.0)" "(f32-ge delta 0.0)")
-    (cons "(v512-mul-f32 (v512-set1-f32 0.5) (v512-mul-f32 a a))"
-          "(v512-mul-f32 (v512-set1-f32 1.0) (v512-mul-f32 a a))")
+    (cons "(v512-mul-f32 (v512-set1-f32 0.5) (v512-mul-f32 a a))" "(v512-mul-f32 (v512-set1-f32 1.0) (v512-mul-f32 a a))")
     (cons "(gi f32x16 (v512-add-f32 d d))" "(gi f32x16 d)")
     (cons "(li f32x16 (v512-mul-f32 d d))" "(li f32x16 d)")
     (cons "(v512-set1-f32 0.1666666667)" "(v512-set1-f32 0.2666666667)")
     (cons "(f64* (f64* 2.0 u) p)" "(f64* (f64* 4.0 u) p)")
     (cons "(put-f32! bits 0 (f32-neg scale))" "(put-f32! bits 0 scale)")
     (cons "(if (not (= (f64-eq qi 0.0) 1))" "(if (= (f64-eq qi 0.0) 1)")
-    (cons "(k i64 (- (shl 1 cnt) 1))" "(k i64 (- (shl 1 cnt) 2))")) (alias-faults)))
+    (cons "(k i64 (- (shl 1 cnt) 1))" "(k i64 (- (shl 1 cnt) 2))")
+    (cons "(f64-le (f64- (f32->f64 top) (f32->f64 low)) 87.0)" "(f64-lt (f64- (f32->f64 top) (f32->f64 low)) 87.0)")
+    (cons "(f64-le (f64- (f32->f64 top) (f32->f64 low)) 87.0)" "(f64-le (f64- (f32->f64 top) (f32->f64 low)) 87.5)")
+    (cons "(f64-le (f64- (f32->f64 top) (f32->f64 low)) 87.0)" "(f64-le (f64- (f32->f64 top) (f32->f64 low)) 86.0)")
+    (cons "(f64-le (f64- (f32->f64 m) (f32->f64 lo)) 87.0)" "(f64-lt (f64- (f32->f64 m) (f32->f64 lo)) 87.0)")
+    (cons "(>= (bit-and (f32->bits top) 2147483647) 2139095040)" "(> (bit-and (f32->bits top) 2147483647) 2139095040)")
+    (cons "(if (= (bit-and (f32->bits low) 4294967295) 4286578688) (return 1))" "(if (= (bit-and (f32->bits low) 4294967295) 4286578688) (return 0))")
+    (cons "(set! lo (f32-min v lo))" "(set! lo lo)")
+    (cons "(set! lv (v512-min-f32 vx lv))" "(set! lv lv)")
+    (cons "(if (= mode 0) 1 0)" "1")
+    (cons "(f64->f32 (f64* (call-leaf loss-exp (f64- (f32->f64 (load-f32 x (+ o i))) (f32->f64 m))) k))" "(f64->f32 (f64* (f32->f64 (f64->f32 (call-leaf loss-exp (f64- (f32->f64 (load-f32 x (+ o i))) (f32->f64 m))))) k))")
+    (cons "(bits->f32 2143289344)" "0.0")
+    (cons "(if (= clear 2) vs" "(if (= clear 2) (v512-setzero-f32)")
+    (cons "(f32* 0.0 scale)" "0.0")
+    (cons "(if (<= (bit-and (f32->bits scale) 2147483647) 2139095039) 1 0)" "(f32-le (f32-abs scale) 3.4028234663852886e38)")
+    (cons "(<= (bit-and (f32->bits scale) 2147483647) 2139095039)" "(<= (bit-and (f32->bits scale) 2147483647) 2139095040)")
+    (cons "(< b 1) (> b 2139095039)" "(not (= (f32-gt delta 0.0) 1)) (not (= (f32-le delta 3.4028234663852886e38) 1))")
+    (cons "(< b 1)" "(< b 0)")
+    (cons "(> b 2139095039)" "(> b 2139095040)")
+    (cons "(put-f32! bits 4 ls)" "(put-f32! bits 0 ls)")
+    (cons "(vl f32x16 (v512-cast-i512->f32 (v512-set1-i32 (load-u32 bits 4))))" "(vl f32x16 (v512-cast-i512->f32 (v512-set1-i32 (load-u32 bits 0))))")
+    (cons "(vs f32x16 (v512-cast-i512->f32 (v512-set1-i32 (load-u32 bits 4))))" "(vs f32x16 (v512-cast-i512->f32 (v512-set1-i32 (load-u32 bits 0))))")
+    (cons "(vn f32x16 (v512-cast-i512->f32 (v512-set1-i32 (load-u32 bits 8))))" "(vn f32x16 (v512-cast-i512->f32 (v512-set1-i32 (load-u32 bits 4))))")
+    (cons "(put-f32! bits 8 (f32-neg delta))" "(put-f32! bits 8 delta)")
+    (cons "(* dl 4)" "(* dl 3)")
+    (cons "(* tl 8)" "(* tl 4)")
+    (cons "(* ll 8)" "(* ll 4)")
+    (cons "(* gl 4)" "(* gl 3)")
+    (cons "(* xl 4)" "(* xl 3)")
+    ) (alias-faults)))
 
 ;; Turn each guard into one mutation, retaining list order and explicit types.
 (def- guard-faults ((guards (list str))) -> (list (pair str str))
   (if (null guards) nil (cons (cons (car guards) "(= 1 0)") (guard-faults (cdr guards)))))
 
-;; Remove each distinct alias predicate, including shared elementwise/KL guards.
+;; Remove each distinct declared-span alias predicate. Predicates that the
+;; elementwise and KL checks share carry their surrounding line as context.
 (def- alias-faults () -> (list (pair str str))
   (append
     (guard-faults (list
-        "(= (call-leaf loss-alias (ptr-addr dst) (ptr-addr x) (* (* rows v) 4)) 0)"
-        "(= (call-leaf loss-alias (ptr-addr grad) (ptr-addr x) nb) 0)"
-        "(!= (call-leaf v512_loss_check_overlap (ptr-addr loss) rb (ptr-addr x) nb) 0)"
-        "(!= (call-leaf v512_loss_check_overlap (ptr-addr loss) rb (ptr-addr grad) nb) 0)"
-        "(!= (call-leaf v512_loss_check_overlap (ptr-addr loss) rb (ptr-addr targets) rb) 0)"
-        "(!= (call-leaf v512_loss_check_overlap (ptr-addr grad) nb (ptr-addr targets) rb) 0)"
-        "(= (call-leaf loss-alias (ptr-addr g) (ptr-addr p) nb) 0)"
-        "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) 8 (ptr-addr p) nb) 0)"
-        "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) 8 (ptr-addr q) nb) 0)"
-        "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) 8 (ptr-addr g) nb) 0)"
-        "(= (call-leaf loss-alias (ptr-addr g) (ptr-addr logp) nb) 0)"
-        "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) rb (ptr-addr logp) nb) 0)"
-        "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) rb (ptr-addr q) nb) 0)"
-        "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) rb (ptr-addr g) nb) 0)"))
+        "(= (call-leaf loss-alias (ptr-addr dst) (* dl 4) (ptr-addr x) (* xl 4)) 0)"
+        "(= (call-leaf loss-alias (ptr-addr grad) (* gl 4) (ptr-addr x) (* xl 4)) 0)"
+        "(!= (call-leaf v512_loss_check_overlap (ptr-addr loss) (* ll 8) (ptr-addr x) (* xl 4)) 0)"
+        "(!= (call-leaf v512_loss_check_overlap (ptr-addr loss) (* ll 8) (ptr-addr grad) (* gl 4)) 0)"
+        "(!= (call-leaf v512_loss_check_overlap (ptr-addr loss) (* ll 8) (ptr-addr targets) (* tl 8)) 0)"
+        "(!= (call-leaf v512_loss_check_overlap (ptr-addr grad) (* gl 4) (ptr-addr targets) (* tl 8)) 0)"
+        "(= (call-leaf loss-alias (ptr-addr g) (* gl 4) (ptr-addr p) (* pl 4)) 0)"
+        "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr p) (* pl 4)) 0)"
+        "(= (call-leaf loss-alias (ptr-addr g) (* gl 4) (ptr-addr logp) (* pl 4)) 0)"
+        "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr logp) (* pl 4)) 0)"
+        ))
     (list
-      (cons "(= (call-leaf loss-alias (ptr-addr g) (ptr-addr q) nb) 0)\n            (!= (call-leaf v512_loss_check_overlap (ptr-addr l) 8"
-            "(= 1 0)\n            (!= (call-leaf v512_loss_check_overlap (ptr-addr l) 8")
-      (cons "(= (call-leaf loss-alias (ptr-addr g) (ptr-addr q) nb) 0)\n            (!= (call-leaf v512_loss_check_overlap (ptr-addr l) rb"
-            "(= 1 0)\n            (!= (call-leaf v512_loss_check_overlap (ptr-addr l) rb")
-      (cons "(nb i64 (* (* rows v) 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr grad)"
-            "(nb i64 (* v 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr grad)")
-      (cons "(nb i64 (* (* rows v) 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr grad)"
-            "(nb i64 (* (* rows v) 4)) (rb i64 8))\n    (if (or (= (call-leaf loss-alias (ptr-addr grad)")
-      (cons "(nb i64 (* (* rows v) 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr grad)"
-            "(nb i64 (- (* (* rows v) 4) 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr grad)")
-      (cons "(nb i64 (* (* rows v) 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr grad)"
-            "(nb i64 (* (* rows v) 4)) (rb i64 (- (* rows 8) 4)))\n    (if (or (= (call-leaf loss-alias (ptr-addr grad)")
-      (cons "(nb i64 (* (* rows v) 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr g)"
-            "(nb i64 (* v 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr g)")
-      (cons "(nb i64 (* (* rows v) 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr g)"
-            "(nb i64 (* (* rows v) 4)) (rb i64 8))\n    (if (or (= (call-leaf loss-alias (ptr-addr g)")
-      (cons "(nb i64 (* (* rows v) 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr g)"
-            "(nb i64 (- (* (* rows v) 4) 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr g)")
-      (cons "(nb i64 (* (* rows v) 4)) (rb i64 (* rows 8)))\n    (if (or (= (call-leaf loss-alias (ptr-addr g)"
-            "(nb i64 (* (* rows v) 4)) (rb i64 (- (* rows 8) 4)))\n    (if (or (= (call-leaf loss-alias (ptr-addr g)")
-      (cons "(nb i64 (* n 4))" "(nb i64 (- (* n 4) 4))")
-      (cons "(if (u< (- b a) an) 1 0)" "(if (u< (- b a) (- an 4)) 1 0)"))))
+      (cons "(= (call-leaf loss-alias (ptr-addr g) (* gl 4) (ptr-addr q) (* ql 4)) 0)\n          (!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr p)" "(= 1 0)\n          (!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr p)")
+      (cons "(= (call-leaf loss-alias (ptr-addr g) (* gl 4) (ptr-addr q) (* ql 4)) 0)\n          (!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr logp)" "(= 1 0)\n          (!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr logp)")
+      (cons "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr q) (* ql 4)) 0)\n          (!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr g) (* gl 4)) 0)) (return -1))\n  (return 0))" "(= 1 0)\n          (!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr g) (* gl 4)) 0)) (return -1))\n  (return 0))")
+      (cons "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr q) (* ql 4)) 0)\n          (!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr g) (* gl 4)) 0)) (return -1))\n  (let ((r i64 0))" "(= 1 0)\n          (!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr g) (* gl 4)) 0)) (return -1))\n  (let ((r i64 0))")
+      (cons "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr g) (* gl 4)) 0)) (return -1))\n  (return 0))" "(= 1 0)) (return -1))\n  (return 0))")
+      (cons "(!= (call-leaf v512_loss_check_overlap (ptr-addr l) (* ll 8) (ptr-addr g) (* gl 4)) 0)) (return -1))\n  (let ((r i64 0))" "(= 1 0)) (return -1))\n  (let ((r i64 0))")
+      (cons "(if (u< (- b a) an) 1 0)" "(if (u< (- b a) (- an 4)) 1 0)")
+      (cons "((u< (- a b) bn) 1)" "((u< (- a b) (- bn 4)) 1)")
+      )))
 
 ;; Compile mutants in separate scratch files; only a failing executed parity check counts.
 ;; Verifier/compiler rejection alone is not reported as an oracle-caught numerical fault.
-(def- faults ((exe str) (dir str) (src str) (xs (list (pair str str))) (i i64)) -> i64 (!io !exec !fs !fs-ro)
+;; Every changed source must be byte-distinct from the original and from each
+;; earlier mutant, and a comment-only edit must survive the whole check at the end.
+(def- faults ((exe str) (dir str) (src str) (xs (list (pair str str))) (i i64) (seen (list str)))
+    -> i64 (!io !exec !fs !fs-ro)
   (if (null xs)
-    (progn (must (fx>= i 15) "too few faults") (print (cat "[PASS] planted faults: " (str i) "/" (str i) " caught")) i)
+    (let* ((path (cat dir "/noop.als"))
+           (changed (cat src "\n;; Comment-only control: no code byte changes meaning.\n")))
+      (must (fx>= i 15) "too few faults")
+      (must (not (member changed seen)) "comment-only control duplicates a mutant")
+      (write-file path (instrument changed))
+      (let* ((so (compile-leaf path "-O2" dir "noop")) (r (child exe so nil "--check")))
+        (must (and (fx= (car r) 0) (s/contains (cdr r) "[PASS] loss accuracy"))
+              (cat "comment-only control didn't survive: " (cdr r)))
+        (print (cat "[PASS] planted faults: " (str i) "/" (str i)
+                    " byte-distinct mutants caught, comment-only control survives")) i))
     (let* ((old (car (car xs))) (new (cdr (car xs))) (changed (s/replace-all src old new))
            (stem (cat "fault" (str i))) (path (cat dir "/" stem ".als")))
       (must (not (equal src changed)) (cat "fault not planted: " old))
+      (must (not (member changed seen)) (cat "fault isn't byte-distinct: " old))
       (write-file path (instrument changed))
       (let* ((so (compile-leaf path "-O2" dir stem)) (r (child exe so nil "--check")))
         (must (and (not (fx= (car r) 0))
@@ -994,10 +1465,19 @@
               (cat "fault survived or unrelated failure: " old " rc=" (str (car r)) "\n" (cdr r)))
         (print (cat "[CAUGHT] " stem " rc=" (str (car r)) " mutation=" old))
         (if (s/contains (cdr r) "simd_v512_loss:") (print (s/rstrip-nl (cdr r))) 0))
-      (faults exe dir src (cdr xs) (fx+ i 1)))))
+      (faults exe dir src (cdr xs) (fx+ i 1) (cons changed seen)))))
 
 ;; alien-run's explicit entrypoint prevents silently skipping main.
 (def xa-cli-main () -> i64 (!io !exec !ffi !fs-ro !fs !try !actors) (main))
+
+;; Report the real wide marks and probe result for the environment-token parent.
+(def- dispatch-token ((a Api)) -> i64 (!io !ffi !exec)
+  (let ((p (buf 68)) (q (buf 68)) (g (buf 68)) (l (buf 8)))
+    (fill p 17 0 0.0) (ffi-memset q 0 68) (wide a 1)
+    (must (and (fx= (logsoft a 1 17 g 17 p 17) 0)
+               (fx= (element a nil 17 p 17 q 17 0.5 1.0 g 17 l 1) 0)) "token dispatch calls")
+    (print (cat "[TOKEN] wide=" (str (wide a 0)) " probe=" (if (has-wide) "1" "0")))
+    (free-all (list p q g l))))
 
 ;; Child loads an already verified object; parent is auto-discovered by rt_aln runner.
 (def main () -> i64 (!io !exec !ffi !fs-ro !fs !try !actors)
@@ -1006,6 +1486,8 @@
       (let ((h (dlopen so 2)))
         (must (not (= h 0)) "dlopen")
         (let ((a (api h)))
-          (if (member "--bench" (sys-argv)) (progn (bench a 1) (bench a 8)) (checks a)))
+          (cond ((member "--bench" (sys-argv)) (progn (bench a 1) (bench a 8)))
+                ((member "--dispatch" (sys-argv)) (dispatch-token a))
+                (t (checks a))))
         (must (fx= (dlclose h) 0) "dlclose") 0)
       (sh/with-temp-dir "loss512" (lambda ((dir str)) -> i64 (parent dir))))))
