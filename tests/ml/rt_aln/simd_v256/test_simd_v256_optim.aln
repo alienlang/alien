@@ -1,0 +1,1512 @@
+;;; tests/ml/rt_aln/simd_v256/test_simd_v256_optim.aln -- Native suite for simd_v256_optim.als
+;;;
+;;; run_ml_tests.aln discovers it. On x86-64 Linux it builds the kernels at -O1, -O2 and -Os for x86-64-linux and
+;;; x86-64-none, and requires --verify-ir, alien-ir-verify --strict-unpriv, no undefined symbol and no SSE instruction
+;;; behind YMM code without vzeroupper. It then runs the three Linux builds. Expected values come from f64 arithmetic with
+;;; explicit f32 rounding, so everything except the vector norm is compared bit for bit.
+;;;   - Dispatch: any non-empty ALIEN_NO_AVX2 selects scalar code. ALIEN_V256_ZERO_PROBE=1 acts as a CPU without AVX2. Both
+;;;     skip the vector checks and run the scalar ones. Child processes check all settings.
+;;;   - Buffers start or end at PROT_NONE pages. Rejected calls must leave every buffer unchanged.
+;;;   - A marked copy of the source counts vector loops. With AVX2 every kernel must reach its loops, and without it none.
+;;;   - An Alien-S driver compares the packed root for all 2^24 mantissas and exponent parities, and the packed quotient for
+;;;     all dividends that come closest to a rounding boundary of any divisor, with sqrtss and divss.
+;;;   - Live traps use feenableexcept, found at run time, if a forked probe shows that they work, and print [SKIP]
+;;;     otherwise. The driver passes signaling NaN parameters as raw bits. Valgrind is found in /proc/self/maps. It skips
+;;;     forked signal probes and samples the sweeps.
+;;; Optional runs, each with the value 1:
+;;;   ALIEN_V256_OPTIM_FAULTS  plants faults in the kernel source. Each must change the code and fail its own check.
+;;;   ALIEN_V256_OPTIM_BENCH   times vector, scalar and simd_v512_optim.als fallback code on 1 and 8 threads.
+;;; ALIEN_V256_OPTIM_DIR names a directory with prebuilt k.so and mark.so, for the child runs. With
+;;; ALIEN_V256_OPTIM_DISPATCH=1 such a run only checks and prints the dispatch.
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; One library. Its dispatch word is shared by all calls, and wide is the setting that api! and mode! gave it.
+(struct Api (lib int) (wide bool) (adam int) (rms int) (sgd int) (lion int) (norm int) (scale int) (rows int) (check int))
+(struct Buf (p int) (n i64) (base int) (size i64))
+(struct Hyper (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64) (bc1 f64) (bc2 f64))
+(struct Fault (id str) (leaf str) (old str) (new str) (want str) (scalar bool))
+
+;; ---- Helpers ----
+
+;; Stop at the first failed check.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "simd_v256_optim: " label))))
+
+;; Call f on each index in [i, end).
+(def- (each !e) ((i i64) (end i64) (f (fn (i64) any !e))) -> i64 !e
+  (if (fx>= i end) 0 (progn (funcall f i) (each (fx+ i 1) end f))))
+
+;; Exact match of a libc environment value with "1".
+(def- env-1? ((name str)) -> bool !ffi
+  (let ((p (c-getenv name)))
+    (and (not (= p 0)) (= (ffi-read-u8 p 0) 49) (= (ffi-read-u8 p 1) 0))))
+
+;; True if a libc environment value is set and not empty.
+(def- env-set? ((name str)) -> bool !ffi
+  (let ((p (c-getenv name))) (and (not (= p 0)) (not (= (ffi-read-u8 p 0) 0)))))
+
+;; Valgrind maps its own tool image into the process.
+(def- valgrind? () -> bool !fs-ro (s/contains (read-file "/proc/self/maps") "/valgrind/"))
+
+;; NaN, infinity and extremes as f64 values that an f32 holds exactly.
+(def- NAN () -> f64 (f64/ 0.0 0.0))
+(def- INF () -> f64 (f64/ 1.0 0.0))
+(def- FMAX () -> f64 3.4028234663852886e38)
+
+;; Raw f32 bits at index i.
+(def- u@ ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+
+;; Store raw f32 bits at index i.
+(def- u! ((p int) (i i64) (b i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* i 4) (if (fx>= b 2147483648) (fx- b 4294967296) b)) 0))
+
+;; f32 at index i as an f64.
+(def- f@ ((p int) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Store x rounded to f32 at index i.
+(def- f! ((p int) (i i64) (x f64)) -> i64 !ffi (u! p i (f64->f32-bits x)))
+
+;; True for the bits of any NaN.
+(def- nan? ((b i64)) -> bool (fx> (fxand b 2147483647) 2139095040))
+
+;; Same bits, or both NaN, since NaN payloads are unspecified.
+(def- same? ((a i64) (b i64)) -> bool (or (fx= a b) (and (nan? a) (nan? b))))
+
+;; a <= b, false for any NaN.
+(def- at-most ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Map n f32 cells of NaN between two inaccessible pages, at the first page's end or the last one's start.
+(def- buf! ((n i64) (head bool)) -> Buf !ffi
+  (let* ((pg (c-sysconf 30)) (bytes (fx* n 4)) (body (fx* pg (fx+ 1 (fx/ bytes pg)))) (size (fx+ body (fx* 2 pg)))
+         (base (c-mmap 0 size 0 34 -1 0)))
+    (must! (and (not (= base 18446744073709551615)) (not (= base -1)) (not (= base 0))) "mmap")
+    (let ((mid (+ base pg)))
+      (must! (fx= (c-mprotect mid body 3) 0) "mprotect")
+      (ffi-memset mid 255 body)
+      (make-buf (if head mid (+ mid (fx- body bytes))) n base size))))
+
+;; Release each buffer after checking that no byte outside its span changed.
+(def- drop! ((bs (list Buf))) -> i64 !ffi
+  (if (null bs) 0
+    (let* ((b (car bs)) (pg (c-sysconf 30)) (body (fx- (buf-size b) (fx* 2 pg))) (bytes (fx* 4 (buf-n b))) (lo (+ (buf-base b) pg))
+           (head (= (buf-p b) lo)) (slack (fx- body bytes)))
+      (must! (clean? (if head (+ lo bytes) lo) slack) "write outside a buffer")
+      (must! (fx= (c-munmap (buf-base b) (buf-size b)) 0) "munmap")
+      (drop! (cdr bs)))))
+
+;; True if all n bytes still hold the fill byte.
+(def- clean? ((p int) (n i64)) -> bool !ffi
+  (or (fx= n 0) (and (fx= (ffi-read-u8 p 0) 255) (ffi-memeq p 0 p 1 (fx- n 1)))))
+
+;; Deterministic value with a full mantissa in about [-1.93, 1.93].
+(def- sample ((i i64) (seed i64)) -> f64
+  (let ((k (fx+ i seed)))
+    (f32-round (f64/ (f64 (fx- (fxmod (fx* (fx+ k 47) (fx+ (fx* 13 k) 71)) 991) 495)) 257.0))))
+
+;; ---- Calls ----
+
+;; Resolve one export.
+(def- sym! ((lib int) (name str)) -> int !ffi
+  (let ((p (c-dlsym lib name))) (must! (not (= p 0)) (cat "missing symbol " name)) p))
+
+;; Call a function without arguments, or with one.
+(def- call0 ((f int)) -> i64 !ffi (call-c-fn (c-fn () -> i64) f))
+(def- call1 ((f int) (x i64)) -> i64 !ffi (call-c-fn (c-fn (i64) -> i64) f x))
+
+;; The suite's policy: scalar code for any non-empty ALIEN_NO_AVX2, and for ALIEN_V256_ZERO_PROBE=1.
+(def- policy-off? () -> bool !ffi (or (env-set? "ALIEN_NO_AVX2") (env-1? "ALIEN_V256_ZERO_PROBE")))
+
+;; Set the dispatch word of a's library and return a with that setting.
+(def- mode! ((a Api) (wide bool)) -> Api !ffi
+  (must! (fx= (call1 (sym! (api-lib a) "v256_optim_init") (if wide 0 1)) 0) "dispatch: init status")
+  (must! (fx= (call0 (sym! (api-lib a) "v256_optim_has_avx2")) (if wide 1 0)) "dispatch: has_avx2 disagrees with init")
+  (make-api (api-lib a) wide (api-adam a) (api-rms a) (api-sgd a) (api-lion a) (api-norm a) (api-scale a) (api-rows a)
+            (api-check a)))
+
+;; Load a library, which must be scalar before init and with any nonzero off, and apply the suite's policy.
+(def- api! ((so str) (cpu bool)) -> Api !ffi
+  (let* ((lib (c-dlopen so 2)) (_ (must! (not (= lib 0)) (cat "dlopen " so)))
+         (has (sym! lib "v256_optim_has_avx2")) (init (sym! lib "v256_optim_init")))
+    (must! (fx= (call0 has) 0) "dispatch: vectors before init")
+    (must! (and (fx= (call1 init -1) 0) (fx= (call0 has) 0) (fx= (call1 init 2) 0) (fx= (call0 has) 0)) "dispatch: nonzero off")
+    (mode! (make-api lib nil (sym! lib "v256_optim_adamw_step_f32") (sym! lib "v256_optim_rmsprop_step_f32")
+                     (sym! lib "v256_optim_sgd_momentum_f32") (sym! lib "v256_optim_lion_step_f32")
+                     (sym! lib "v256_optim_l2_norm_sq_f32") (sym! lib "v256_optim_scale_inplace_f32")
+                     (sym! lib "v256_optim_reduce_rows_f32") (sym! lib "v256_optim_check_overlap"))
+           (and cpu (not (policy-off?))))))
+
+(def- close! ((a Api)) -> i64 !ffi (must! (fx= (c-dlclose (api-lib a)) 0) "dlclose"))
+
+(def- adam! ((a Api) (p int) (g int) (m int) (v int) (n i64) (h Hyper)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 f32 f64 f64 f32 f32 f32 f32) -> i64) (api-adam a) p g m v n
+             (hyper-lr h) (hyper-b1 h) (hyper-b2 h) (hyper-eps h) (hyper-wd h) (hyper-bc1 h) (hyper-bc2 h)))
+
+;; RMSProp takes alpha from b2.
+(def- rms! ((a Api) (p int) (g int) (v int) (n i64) (h Hyper)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 f32 f64 f32 f32) -> i64) (api-rms a) p g v n
+             (hyper-lr h) (hyper-b2 h) (hyper-eps h) (hyper-wd h)))
+
+;; SGD takes its momentum from b1.
+(def- sgd! ((a Api) (p int) (g int) (m int) (n i64) (h Hyper)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 f32 f32 f32) -> i64) (api-sgd a) p g m n
+             (hyper-lr h) (hyper-b1 h) (hyper-wd h)))
+
+(def- lion! ((a Api) (p int) (g int) (m int) (n i64) (h Hyper)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 f32 f64 f64 f32) -> i64) (api-lion a) p g m n
+             (hyper-lr h) (hyper-b1 h) (hyper-b2 h) (hyper-wd h)))
+
+(def- norm! ((a Api) (x int) (n i64) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i64) (api-norm a) x n out))
+
+(def- scale! ((a Api) (x int) (n i64) (k f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 f32) -> i64) (api-scale a) x n k))
+
+(def- rows! ((a Api) (x int) (out int) (rows i64) (cols i64) (op i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 i64 i64) -> i64) (api-rows a) x out rows cols op))
+
+(def- check! ((a Api) (p int) (g int) (m int) (v int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64) -> i64) (api-check a) p g m v n))
+
+;; Run update op (0 AdamW, 1 RMSProp, 2 SGD, 3 Lion) on four buffers. Only AdamW uses both states.
+(def- step! ((a Api) (op i64) (p int) (g int) (m int) (v int) (n i64) (h Hyper)) -> i64 !ffi
+  (cond ((fx= op 0) (adam! a p g m v n h)) ((fx= op 1) (rms! a p g v n h)) ((fx= op 2) (sgd! a p g m n h))
+        (t (lion! a p g m n h))))
+
+(def- op-name ((op i64)) -> str (nth op '("AdamW" "RMSProp" "SGD" "Lion")))
+
+;; ---- Expected values ----
+
+;; f32 sum, product and quotient. An f64 result of f32 operands rounds to the same f32 as the exact one.
+(def- add32 ((a f64) (b f64)) -> f64 (f32-round (f64+ a b)))
+(def- sub32 ((a f64) (b f64)) -> f64 (f32-round (f64- a b)))
+(def- mul32 ((a f64) (b f64)) -> f64 (f32-round (f64* a b)))
+(def- div32 ((a f64) (b f64)) -> f64 (f32-round (f64/ a b)))
+
+;; Sign with +0 for either zero, and NaN for NaN.
+(def- sign ((x f64)) -> f64 (cond ((f64> x 0.0) 1.0) ((f64< x 0.0) -1.0) ((f64= x 0.0) 0.0) (t x)))
+
+;; Expected (parameter first-state second-state) of one element, with every operation rounded to f32.
+(def- expect ((op i64) (p f64) (g f64) (m f64) (v f64) (h Hyper)) -> (vec f64)
+  (let* ((lr (hyper-lr h)) (b1 (f32-round (hyper-b1 h))) (b2 (f32-round (hyper-b2 h))) (wd (hyper-wd h))
+         (c1 (f32-round (f64- 1.0 (hyper-b1 h)))) (c2 (f32-round (f64- 1.0 (hyper-b2 h))))
+         (decay (f32-round (f64- 1.0 (f64* lr wd)))) (coupled (if (f64= wd 0.0) g (add32 g (mul32 wd p)))))
+    (cond
+      ((fx= op 0)
+       (let* ((a (add32 (mul32 b1 m) (mul32 c1 g))) (b (add32 (mul32 b2 v) (mul32 (mul32 c2 g) g)))
+              (gain (f32-round (f64/ 1.0 (f64sqrt (hyper-bc2 h)))))
+              (q (mul32 (div32 lr (hyper-bc1 h)) (div32 a (add32 (mul32 (f32-round (f64sqrt b)) gain) (hyper-eps h))))))
+         (vec (sub32 (mul32 decay p) q) a b)))
+      ((fx= op 1)
+       (let* ((b (add32 (mul32 b2 v) (mul32 (mul32 c2 coupled) coupled)))
+              (q (mul32 lr (div32 coupled (add32 (f32-round (f64sqrt b)) (hyper-eps h))))))
+         (vec (sub32 p q) m b)))
+      ((fx= op 2)
+       (let ((a (if (f64= b1 0.0) coupled (add32 coupled (mul32 b1 m)))))
+         (vec (sub32 p (mul32 lr a)) a v)))
+      (t
+       (let ((u (sign (add32 (mul32 b1 m) (mul32 c1 g)))))
+         (vec (sub32 (mul32 decay p) (mul32 lr u)) (add32 (mul32 b2 m) (mul32 c2 g)) v))))))
+
+;; Compare element i with its expected value, bit for bit.
+(def- element! ((op i64) (p int) (m int) (v int) (i i64) (n i64) (want (vec f64)) (label str)) -> i64 !ffi
+  (must! (and (same? (u@ p i) (f64->f32-bits (at want 0))) (same? (u@ m i) (f64->f32-bits (at want 1)))
+              (same? (u@ v i) (f64->f32-bits (at want 2))))
+         (cat "value: " (op-name op) " " label " n=" (str n) " i=" (str i) " got " (str (f@ p i)) " " (str (f@ m i)) " "
+              (str (f@ v i)) " want " (str want))))
+
+;; ---- Updates ----
+
+;; Typical steps, one without momentum or decay, and one with large rates.
+(def- hypers () -> (list Hyper)
+  (list (make-hyper 0.0009765625 0.9 0.999 (f32-round 1.0e-8) (f32-round 0.01) (f32-round 0.271) (f32-round 0.002997))
+        (make-hyper 0.03125 0.0 0.0 (f32-round 1.0e-8) 0.0 1.0 1.0)
+        (make-hyper 0.125 0.75 0.875 0.0625 0.25 0.4375 0.234375)))
+
+;; Fill the four buffers of an update.
+(def- load! ((p int) (g int) (m int) (v int) (n i64)) -> i64 !ffi
+  (each 0 n (lambda ((i i64)) -> i64
+              (f! p i (sample i 1)) (f! g i (sample i 57)) (f! m i (sample i 143))
+              (f! v i (f64+ 0.125 (absf (sample i 70)))))))
+
+;; Check every element, the read-only gradient and the bytes around each buffer.
+(def- update! ((a Api) (op i64) (n i64) (h Hyper) (head bool)) -> i64 !ffi
+  (let* ((bp (buf! n head)) (bg (buf! n head)) (bm (buf! n head)) (bv (buf! n head))
+         (p (buf-p bp)) (g (buf-p bg)) (m (buf-p bm)) (v (buf-p bv)))
+    (load! p g m v n)
+    (must! (fx= (step! a op p g m v n h) 0) (cat (op-name op) " status"))
+    (each 0 n (lambda ((i i64)) -> i64
+                (must! (fx= (u@ g i) (f64->f32-bits (sample i 57))) "value: gradient changed")
+                (element! op p m v i n
+                  (expect op (sample i 1) (sample i 57) (sample i 143) (f32-round (f64+ 0.125 (absf (sample i 70)))) h) "")))
+    (drop! (list bp bg bm bv))))
+
+;; Values that need care: zeros, subnormals, extremes, infinities, NaN, and both sides of each limit of the vector root
+;; and quotient, which are 2^-95 and 2^40.
+(def- odd-bits () -> (vec i64)
+  (vec 0 2147483648 1 2147483649 8388607 8388608 1065353216 3212836864 268435455 268435456 268435457 1400897535 1400897536
+       1400897537 2139095039 4286578687 2139095040 4286578688 2143289344 841731191 612368384))
+
+;; Put one odd value at a time into one lane of one buffer. Every element must match its expected bits, so the scalar
+;; groups of a tile and their vector neighbors are both covered.
+(def- odd! ((a Api) (op i64) (h Hyper)) -> i64 !ffi
+  (let* ((n 43) (bs (list (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil)))
+         (p (buf-p (nth 0 bs))) (g (buf-p (nth 1 bs))) (m (buf-p (nth 2 bs))) (v (buf-p (nth 3 bs)))
+         (p0 (buf-p (nth 4 bs))) (g0 (buf-p (nth 5 bs))) (m0 (buf-p (nth 6 bs))) (v0 (buf-p (nth 7 bs))))
+    (each 0 21 (lambda ((k i64)) -> i64
+      (each 0 4 (lambda ((which i64)) -> i64
+        (let ((lane (nth (fxmod (fx+ k which) 5) '(5 2 16 39 41))))
+          (load! p g m v n) (load! p0 g0 m0 v0 n)
+          (u! (nth which (list p g m v)) lane (at (odd-bits) k))
+          (u! (nth which (list p0 g0 m0 v0)) lane (at (odd-bits) k))
+          (must! (fx= (step! a op p g m v n h) 0) "odd status")
+          (each 0 n (lambda ((i i64)) -> i64
+                      (element! op p m v i n (expect op (f@ p0 i) (f@ g0 i) (f@ m0 i) (f@ v0 i) h)
+                                (cat "odd " (str k) " in " (str which))))))))))
+    (drop! bs)))
+
+;; One call and calls on unaligned parts must agree on every bit.
+(def- shards! ((a Api) (op i64) (h Hyper)) -> i64 !ffi
+  (let* ((n 395) (bs (list (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil)))
+         (g (buf-p (nth 0 bs))) (p (buf-p (nth 1 bs))) (m (buf-p (nth 2 bs))) (v (buf-p (nth 3 bs)))
+         (p2 (buf-p (nth 4 bs))) (m2 (buf-p (nth 5 bs))) (v2 (buf-p (nth 6 bs))))
+    (load! p g m v n) (load! p2 g m2 v2 n)
+    (must! (fx= (step! a op p g m v n h) 0) "unsplit status")
+    (each 0 4 (lambda ((k i64)) -> i64
+      (let* ((lo (nth k '(0 33 170 301))) (hi (nth k '(33 170 301 395))) (off (fx* lo 4)))
+        (must! (fx= (step! a op (+ p2 off) (+ g off) (+ m2 off) (+ v2 off) (fx- hi lo) h) 0) "split status"))))
+    (must! (and (ffi-memeq p 0 p2 0 (fx* n 4)) (ffi-memeq m 0 m2 0 (fx* n 4)) (ffi-memeq v 0 v2 0 (fx* n 4)))
+           (cat "value: " (op-name op) " split changed bits"))
+    (drop! bs)))
+
+;; Dividends and moments over many exponents, with eps and bc2 on both sides of the vector limits. A quarter of the runs
+;; stays inside the limits for groups, and the others leave them by small or large dividends or by large moments. With
+;; zero parameters and lr = 1 the results are the negated quotients.
+(def- ranges! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((n 2064) (bs (list (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil) (buf! n nil)))
+         (p (buf-p (nth 0 bs))) (g (buf-p (nth 1 bs))) (m (buf-p (nth 2 bs))) (v (buf-p (nth 3 bs))) (m0 (buf-p (nth 4 bs)))
+         (wild (lambda ((i i64) (seed i64) (lo i64) (count i64)) -> i64
+                 (fx+ (fx* 8388608 (fx+ lo (fxmod (fx* (fx+ i seed) 7919) count))) (fxmod (fx* (fx+ i seed) 1299709) 8388608)))))
+    (each 0 40 (lambda ((k i64)) -> i64
+      (let* ((e (fx/ k 4)) (kind (fxmod k 4))
+             (h (make-hyper 1.0 0.5 0.5
+                            (f32-round (nth e '(1.0e-8 8.271806125530277e-25 8.27e-25 1048576.0 1048577.0 1.0e-8 1.0e-8 1.0e-30 1.0e10 1.0)))
+                            0.0 1.0 (f32-round (nth e '(1.0 1.0 1.0 1.0 1.0 9.5367431640625e-7 9.5e-7 0.01 1.0 1.0e-20))))))
+        (each 0 n (lambda ((i i64)) -> i64
+                    (f! g i 0.0)
+                    (u! m i (fx+ (funcall wild i 5 (nth kind '(33 0 33 33)) (nth kind '(135 168 222 135))) (fx* 2147483648 (fxand i 1))))
+                    (u! m0 i (u@ m i))
+                    (u! v i (funcall wild i 11 0 (nth kind '(168 168 168 255))))))
+        (each 0 2 (lambda ((op i64)) -> i64
+          ;; RMSProp takes the same dividends as its gradient. Its own v goes on from the AdamW one.
+          (let ((x (if (fx= op 0) m g)))
+            (each 0 n (lambda ((i i64)) -> i64 (f! p i 0.0) (u! m i (u@ m0 i)) (if (fx= op 1) (u! g i (u@ m0 i)) 0)))
+            (let ((want (wants op p g m v (fx- n 1) h nil)))
+              (must! (fx= (step! a op p g m v n h) 0) "range status")
+              (each-want! op p m v 0 n want (cat "range " (str k) (if (= x m) "" " g"))))))))))
+    (drop! bs)))
+
+;; Expected values of elements 0 to i, in front of acc.
+(def- wants ((op i64) (p int) (g int) (m int) (v int) (i i64) (h Hyper) (acc (list (vec f64)))) -> (list (vec f64)) !ffi
+  (if (fx< i 0) acc
+    (wants op p g m v (fx- i 1) h (cons (expect op (f@ p i) (f@ g i) (f@ m i) (f@ v i) h) acc))))
+
+;; Check elements i to n against a list.
+(def- each-want! ((op i64) (p int) (m int) (v int) (i i64) (n i64) (want (list (vec f64))) (label str)) -> i64 !ffi
+  (if (null want) 0 (progn (element! op p m v i n (car want) label) (each-want! op p m v (fx+ i 1) n (cdr want) label))))
+
+;; Sweep the root and the quotient against sqrtss and divss in the driver. A stride above 1 takes a sample.
+(def- sweeps! ((a Api) (stride i64)) -> i64 (!ffi !dyn)
+  (let* ((b (c-malloc 32768)) (run (lambda ((name str)) -> i64
+           (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64) -> i64) (sym! (api-lib a) name) b (+ b 8192) (+ b 16384) (+ b 24576) stride)))
+         (roots (funcall run "sweep_roots")) (quotients (funcall run "sweep_quotients")))
+    (c-free b)
+    (must! (fx= roots 0) (cat "value: " (str roots) " roots are not correctly rounded"))
+    (must! (fx> quotients 0) (cat "value: " (str (fx- 0 quotients)) " quotients are not correctly rounded"))
+    (must! (or (not (fx= stride 1)) (fx= quotients 23257020)) (cat "value: the sweep made " (str quotients) " quotients"))
+    quotients))
+
+;; All updates at both ends of their pages.
+(def- updates! ((a Api) (ns (list i64))) -> i64 !ffi
+  (if (null ns) 0
+    (progn
+      (each 0 4 (lambda ((op i64)) -> i64
+        (each 0 3 (lambda ((k i64)) -> i64
+                    (update! a op (car ns) (nth k (hypers)) nil)
+                    (if (fx= k 0) (update! a op (car ns) (nth k (hypers)) t) 0)))))
+      (updates! a (cdr ns)))))
+
+;; ---- Clipping ----
+
+;; f64 sum of squares.
+(def- squares ((p int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc (squares p (fx+ i 1) n (f64+ acc (f64* (f@ p i) (f@ p i))))))
+
+;; Fill x with samples times k, check the norm against f64, then scale and check bits.
+(def- clip! ((a Api) (n i64) (k f64) (head bool)) -> i64 !ffi
+  (let* ((b (buf! n head)) (o (buf! 2 head)) (x (buf-p b)) (out (buf-p o)))
+    (each 0 n (lambda ((i i64)) -> i64 (f! x i (f64* k (sample i 121)))))
+    (must! (fx= (norm! a x n out) 0) "norm status")
+    (let ((want (squares x 0 n 0.0)) (got (ffi-read-f64 out 0)) (r (f32-round 0.273)))
+      (must! (if (and (api-wide a) (fx>= n 32)) (at-most (absf (f64- got want)) (f64* 1.0e-6 want)) (f64= got want))
+             (cat "value: norm n=" (str n) " scale=" (str k)))
+      (must! (fx= (scale! a x n r) 0) "scale status")
+      (each 0 n (lambda ((i i64)) -> i64
+                  (must! (fx= (u@ x i) (f64->f32-bits (mul32 (f32-round (f64* k (sample i 121))) r))) (cat "value: scaling n=" (str n))))))
+    (drop! (list b o))))
+
+;; Norm of a constant with one other value at index j.
+(def- norm-of! ((a Api) (n i64) (fill f64) (j i64) (x f64)) -> f64 !ffi
+  (let* ((b (buf! n nil)) (o (buf! 2 nil)))
+    (each 0 n (lambda ((i i64)) -> i64 (f! (buf-p b) i (if (fx= i j) x fill))))
+    (must! (fx= (norm! a (buf-p b) n (buf-p o)) 0) "norm status")
+    (let ((r (ffi-read-f64 (buf-p o) 0))) (drop! (list b o)) r)))
+
+;; Zeros, single tiny and huge values, special values and a long sum of small increments.
+(def- clips! ((a Api)) -> i64 !ffi
+  (each 0 24 (lambda ((k i64)) -> i64
+    (let ((n (nth k '(0 1 2 3 5 7 8 9 15 16 17 31 32 33 39 40 63 64 72 255 256 257 519 1027))))
+      (clip! a n 1.0 nil) (clip! a n 1.0 t) (clip! a n 1.0e-30 nil) (clip! a n 1.0e30 nil))))
+  (must! (and (= (f64->bits (norm-of! a 200 0.0 0 0.0)) 0) (= (f64->bits (norm-of! a 0 0.0 0 0.0)) 0)) "value: norm of zeros")
+  (each 0 200 (lambda ((j i64)) -> i64
+    (must! (f64= (norm-of! a 200 0.0 j (f32-bits->f64 1)) (f64* (f32-bits->f64 1) (f32-bits->f64 1))) "value: norm lost a tiny value")))
+  (must! (f64= (norm-of! a 200 0.0 150 (FMAX)) (f64* (FMAX) (FMAX))) "value: norm of a huge value")
+  ;; 256 squares of 2^62 are 2^132, which f32 cannot hold.
+  (must! (f64= (norm-of! a 256 4611686018427387904.0 0 4611686018427387904.0) 5444517870735015415413993718908291383296.0)
+         "value: norm of 256 huge values")
+  ;; A block that f32 cannot hold, between two that it can.
+  (must! (f64= (norm-of! a 768 1.0 300 1.0e30) (f64+ 767.0 (f64* (f32-round 1.0e30) (f32-round 1.0e30)))) "value: norm of one huge block")
+  (must! (f64= (norm-of! a 77 1.0 76 (INF)) (INF)) "value: norm infinity")
+  (must! (let ((r (norm-of! a 77 1.0 40 (NAN)))) (not (f64= r r))) "value: norm NaN")
+  (must! (f64< (absf (f64- (f64/ (norm-of! a 131073 (f32-round 0.0001) 0 1.0)
+                                 (f64+ 1.0 (f64* 131072.0 (f64* (f32-round 0.0001) (f32-round 0.0001))))) 1.0)) 1.0e-6)
+         "value: norm lost small increments")
+  (let* ((b (buf! 9 nil)) (x (buf-p b)))
+    (each 0 9 (lambda ((i i64)) -> i64 (f! x i (nth (fxmod i 3) (list 1.0 (INF) (NAN))))))
+    (must! (fx= (scale! a x 9 0.0) 0) "zero scale status")
+    (each 0 9 (lambda ((i i64)) -> i64 (must! (if (fx= (fxmod i 3) 0) (fx= (u@ x i) 0) (nan? (u@ x i))) "value: zero scale")))
+    (drop! (list b))))
+
+;; ---- Row reductions ----
+
+;; Left-to-right f64 fold of one row, as f32 bits: op 0 sum, 1 max, 2 min.
+(def- fold ((x int) (i i64) (end i64) (op i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i end) acc
+    (let ((v (f@ x i)))
+      (fold x (fx+ i 1) end op
+            (cond ((fx= op 0) (f64+ acc v)) ((or (not (f64= v v)) (not (f64= acc acc))) (NAN))
+                  ((fx= op 1) (if (or (f64> v acc) (and (f64= v acc) (fx= (f64->f32-bits v) 0))) v acc))
+                  (t (if (or (f64< v acc) (and (f64= v acc) (fx= (f64->f32-bits v) 2147483648))) v acc)))))))
+
+(def- fold-bits ((x int) (i i64) (end i64) (op i64)) -> i64 !ffi
+  (let ((r (fold x i end op (cond ((fx= op 0) 0.0) ((fx= op 1) (f64- 0.0 (INF))) (t (INF))))))
+    (if (f64= r r) (f64->f32-bits r) 2143289344)))
+
+;; Reduce rows of the cells that f gives and compare every result's bits.
+(def- (reduce-at! !e) ((a Api) (rows i64) (cols i64) (op i64) (label str) (head bool) (f (fn (i64) f64 !e))) -> i64 (!ffi !e)
+  (let* ((b (buf! (fx* rows cols) head)) (o (buf! rows head)) (x (buf-p b)) (out (buf-p o)))
+    (each 0 (fx* rows cols) (lambda ((i i64)) -> i64 (f! x i (funcall f i))))
+    (must! (fx= (rows! a x out rows cols op) 0) "rows status")
+    (each 0 rows (lambda ((r i64)) -> i64
+      (let ((got (u@ out r)) (want (fold-bits x (fx* r cols) (fx* (fx+ r 1) cols) op)))
+        (must! (fx= got want) (cat "value: row " (nth op '("sum" "max" "min")) " " label " cols=" (str cols) " got " (str got)
+                                   " want " (str want))))))
+    (drop! (list b o))))
+
+;; The same at both ends of the pages.
+(def- (reduce! !e) ((a Api) (rows i64) (cols i64) (op i64) (label str) (f (fn (i64) f64 !e))) -> i64 (!ffi !e)
+  (reduce-at! a rows cols op label t f)
+  (reduce-at! a rows cols op label nil f))
+
+;; Alternating values near 1 with a mean near 0, so that the exact order of rounding decides the sum.
+(def- cancelling ((i i64)) -> f64
+  (let ((v (f64+ 1.0 (f64* 0.00001 (sample (fx/ i 2) 37)))))
+    (if (fx= (fxand i 1) 0) v (f64- (f64* 0.0000001 (sample i 11)) v))))
+
+;; A sum on an f32 midpoint after 16384 values of 4 and w. Later tiny terms vanish in the scalar order but not in blocks.
+(def- midpoint ((i i64) (w f64) (even f64) (odd f64)) -> f64
+  (cond ((fx< i 16384) 4.0) ((fx= i 16384) w) ((fx= (fxand i 1) 0) even) (t odd)))
+
+;; Every distribution on both sides of the vector limits, then sums that a careless certificate would get wrong.
+(def- sums! ((a Api)) -> i64 (!ffi !dyn)
+  (each 0 20 (lambda ((k i64)) -> i64
+    (let ((cols (nth k '(0 1 2 3 7 8 33 95 96 97 100 103 104 511 512 513 519 640 1031 4099))))
+      (reduce! a 2 cols 0 "samples" (lambda ((i i64)) -> f64 (sample i 5)))
+      (reduce! a 1 cols 0 "cancelling" cancelling)
+      (reduce! a 1 cols 0 "integers" (lambda ((i i64)) -> f64 (f64 (fx- (fxmod (fx* i 7919) 201) 100))))
+      (reduce! a 1 cols 0 "zeros" (lambda ((i i64)) -> f64 (if (fx= (fxmod i 3) 0) (f64- 0.0 0.0) 0.0)))
+      (reduce! a 1 cols 0 "small then large" (lambda ((i i64)) -> f64 (f64* (if (fx< i 300) 0.001 1000003.0) (sample i 9))))
+      (reduce! a 1 cols 0 "tiny" (lambda ((i i64)) -> f64 (f64* 1.0e-38 (sample i 9))))
+      (reduce! a 1 cols 0 "huge" (lambda ((i i64)) -> f64 (if (fx= (fxand i 1) 0) 3.0e38 (f64* -1.0e38 (sample i 9)))))
+      (reduce! a 1 cols 0 "wide exponents"
+               (lambda ((i i64)) -> f64 (f64* (sample i 3) (f32-bits->f64 (fx* 8388608 (fx+ 100 (fxmod (fx* i 31) 50))))))))))
+  (each 0 2 (lambda ((k i64)) -> i64
+    (let ((g (if (fx= k 0) 1.0 -1.0)))
+      (reduce! a 1 32768 0 "midpoint" (lambda ((i i64)) -> f64
+        (f64* g (midpoint i (f64+ 0.00390625 (f64/ 21.0 2147483648.0)) -7.275957614183426e-12 -7.275957614183426e-12))))
+      (reduce! a 1 32768 0 "tie" (lambda ((i i64)) -> f64
+        (f64* g (midpoint i 0.00384521484375 -0.00006103515625 (f64+ 0.00006103515625 7.275957614183426e-12))))))))
+  (each 0 513 (lambda ((j i64)) -> i64
+    (reduce! a 1 513 0 "NaN" (lambda ((i i64)) -> f64 (if (fx= i j) (NAN) 1.0)))))
+  ;; 2^-100 + 2^-130 - 2^-100 is 2^-130, far below the other two values.
+  (reduce! a 1 600 0 "vanishing" (lambda ((i i64)) -> f64
+    (cond ((fx= i 0) (f32-bits->f64 226492416)) ((fx= i 4) (f32-bits->f64 524288)) ((fx= i 8) (f32-bits->f64 2373976064)) (t 0.0))))
+  (reduce! a 1 600 0 "infinity" (lambda ((i i64)) -> f64 (if (fx= i 599) (INF) 1.0)))
+  (reduce! a 1 600 0 "opposite infinities" (lambda ((i i64)) -> f64 (cond ((fx= i 7) (INF)) ((fx= i 500) (f64- 0.0 (INF))) (t 1.0)))))
+
+;; Max and min at every width near the limit, every NaN lane and every arrangement of one odd zero.
+(def- extremes! ((a Api)) -> i64 (!ffi !dyn)
+  (each 1 3 (lambda ((op i64)) -> i64
+    (each 0 50 (lambda ((cols i64)) -> i64
+      (if (fx= cols 0) 0 (reduce! a 3 cols op "samples" (lambda ((i i64)) -> f64 (sample i (fx* 7 op)))))))
+    (reduce! a 2 1031 op "long" (lambda ((i i64)) -> f64 (sample i 19)))
+    (reduce! a 1 45 op "negative" (lambda ((i i64)) -> f64 (f64- -3.0 (sample i 23))))
+    (reduce! a 1 40 op "infinities" (lambda ((i i64)) -> f64 (cond ((fx= i 11) (INF)) ((fx= i 22) (f64- 0.0 (INF))) (t 1.0))))
+    (each 0 6 (lambda ((k i64)) -> i64
+      (let ((cols (nth k '(1 5 39 40 41 47))))
+        (each 0 cols (lambda ((j i64)) -> i64
+          (reduce! a 1 cols op "NaN" (lambda ((i i64)) -> f64 (if (fx= i j) (NAN) (sample i 3))))
+          (reduce! a 1 cols op "negative NaN" (lambda ((i i64)) -> f64 (if (fx= i j) (f32-bits->f64 4290772992) (sample i 3))))
+          (reduce! a 1 cols op "odd -0" (lambda ((i i64)) -> f64 (if (fx= i j) (f32-bits->f64 2147483648) 0.0)))
+          (reduce! a 1 cols op "odd +0" (lambda ((i i64)) -> f64 (if (fx= i j) 0.0 (f32-bits->f64 2147483648)))))))))))
+  ;; Zero columns: a sum of +0, and no write for max and min.
+  (let* ((o (buf! 3 nil)) (out (buf-p o)))
+    (must! (and (fx= (rows! a 4096 out 3 0 1) 0) (fx= (rows! a 4096 out 3 0 2) 0) (fx= (u@ out 0) 4294967295) (fx= (u@ out 2) 4294967295))
+           "value: empty extreme wrote")
+    (must! (and (fx= (rows! a 4096 out 3 0 0) 0) (fx= (u@ out 0) 0) (fx= (u@ out 2) 0)) "value: empty sum")
+    (drop! (list o))))
+
+;; ---- Rejection ----
+
+;; A 1 TiB step keeps spans of up to 4 GiB apart, so only the check under test can reject.
+(def- far ((k i64)) -> i64 (fx* 1099511627776 (fx+ k 1)))
+
+;; Call kernel k (0 to 6) on synthetic addresses with one count n.
+(def- synthetic! ((a Api) (k i64) (p int) (g int) (m int) (v int) (n i64)) -> i64 !ffi
+  (let ((h (car (hypers))))
+    (cond ((fx< k 4) (step! a k p g (if (fx= k 1) v m) (if (fx= k 1) m v) n h)) ((fx= k 4) (norm! a p n g))
+          ((fx= k 5) (scale! a p n 0.5)) (t (rows! a p g n 1 0)))))
+
+;; Call kernel k with address j of the four replaced by x.
+(def- synthetic-with! ((a Api) (k i64) (j i64) (x int) (n i64)) -> i64 !ffi
+  (synthetic! a k (if (fx= j 0) x (far 0)) (if (fx= j 1) x (far 1)) (if (fx= j 2) x (far 2)) (if (fx= j 3) x (far 3)) n))
+
+;; Number of pointers of kernel k in the order of synthetic!.
+(def- arity ((k i64)) -> i64 (nth k '(4 3 3 3 2 1 2)))
+
+;; Every pointer, count and overlap rule, on addresses that no call may touch.
+(def- rejects! ((a Api)) -> i64 (!ffi !dyn)
+  (let ((p (far 0)) (g (far 1)) (m (far 2)) (v (far 3)) (max 1073741824))
+    (must! (and (fx= (check! a p g m v max) 0) (fx= (check! a p g m v 0) 0) (fx= (check! a p p p p 0) 0)) "span: valid spans")
+    (must! (and (fx= (check! a p g m v (fx+ max 1)) -1) (fx= (check! a p g m v -1) -1)) "span: count limit")
+    (must! (and (fx= (rows! a p g 0 max 0) 0) (fx= (rows! a p g max 0 1) 0) (fx= (rows! a p g 0 (fx+ max 1) 0) -1)
+                (fx= (rows! a p g (fx+ max 1) 0 1) -1) (fx= (rows! a p g -1 0 0) -1) (fx= (rows! a p g 0 -1 0) -1)
+                (fx= (rows! a p g 32769 32768 0) -1) (fx= (rows! a p g 0 0 3) -1) (fx= (rows! a p g 0 0 -1) -1)) "span: row limits")
+    ;; Outputs of another length inside or across the end of an input, on real memory.
+    (let* ((b (buf! 40 nil)) (x (buf-p b)))
+      (must! (and (fx= (norm! a x 10 (+ x 36)) -1) (fx= (norm! a (+ x 4) 10 x) -1) (fx= (rows! a x (+ x 36) 2 5 0) -1)
+                  (fx= (rows! a (+ x 4) x 2 5 0) -1)) "span: output across an input")
+      (each 0 40 (lambda ((i i64)) -> i64 (must! (fx= (u@ x i) 4294967295) "span: rejected call wrote")))
+      (drop! (list b)))
+    ;; Each pair of the four spans, sharing one element, in both directions.
+    (each 0 16 (lambda ((k i64)) -> i64
+      (let* ((j (fx/ k 4)) (o (fxmod k 4)) (at-j (lambda ((i i64)) -> i64 (if (fx= i j) (fx+ (far o) 16) (far i)))))
+        (if (fx= j o) 0
+          (must! (fx= (check! a (funcall at-j 0) (funcall at-j 1) (funcall at-j 2) (funcall at-j 3) 5) -1) (cat "span: pair " (str k)))))))
+    (each 0 7 (lambda ((k i64)) -> i64
+      (must! (and (fx= (synthetic! a k p g m v (fx+ max 1)) -1) (fx= (synthetic! a k p g m v -1) -1))
+             (cat "span: count of kernel " (str k)))
+      (each 0 (arity k) (lambda ((j i64)) -> i64
+        (must! (and (fx= (synthetic-with! a k j 0 0) -1) (fx= (synthetic-with! a k j 0 5) -1)) (cat "span: null in kernel " (str k)))
+        (must! (fx= (synthetic-with! a k j 18446744073709551612 5) -1) (cat "span: wrap in kernel " (str k)))
+        ;; The last element of one span is the first of another, in both directions. The norm writes 8 bytes.
+        (each 0 (arity k) (lambda ((o i64)) -> i64
+          (if (or (fx= o j) (fx= k 6)) 0
+            (must! (fx= (synthetic-with! a k j (+ (far o) (if (and (fx= k 4) (fx= j 0)) 4 16)) 5) -1)
+                   (cat "span: overlap in kernel " (str k))))))))))
+    ;; Adjacent spans are apart.
+    (must! (and (fx= (check! a p (+ p 20) (+ p 40) (+ p 60) 5) 0) (fx= (check! a (+ p 60) (+ p 40) (+ p 20) p 5) 0)
+                (fx= (check! a p (+ p 20) (+ p 40) (+ p 56) 5) -1)) "span: adjacency")))
+
+;; The ends of each argument's range, one at a time, must be accepted with and without elements. lr = FLT_MAX / 2 with
+;; wd = 2 gives the most negative decay factor that fits f32.
+(def- good-hypers! ((a Api) (p int)) -> i64 (!ffi !dyn)
+  (let ((half 1.7014117331926443e38) (below-1 0.9999999999999999) (least (f32-bits->f64 1)))
+    (let ((take! (lambda ((op i64) (label str) (z Hyper)) -> i64
+                   (must! (and (fx= (step! a op p (+ p 40) (+ p 80) (+ p 120) 0 z) 0)
+                               (fx= (step! a op p (+ p 40) (+ p 80) (+ p 120) 10 z) 0))
+                          (cat "limit: " (op-name op) " " label)))))
+      (funcall take! 0 "lr" (make-hyper (FMAX) 0.5 0.5 1.0 0.0 1.0 1.0))
+      (funcall take! 0 "b1" (make-hyper 0.1 below-1 0.5 1.0 0.0 1.0 1.0))
+      (funcall take! 0 "b2" (make-hyper 0.1 0.5 below-1 1.0 0.0 1.0 1.0))
+      (funcall take! 0 "eps" (make-hyper 0.1 0.5 0.5 (FMAX) 0.0 1.0 1.0))
+      (funcall take! 0 "least eps" (make-hyper 0.1 0.5 0.5 least 0.0 1.0 1.0))
+      (funcall take! 0 "wd" (make-hyper 0.0 0.5 0.5 1.0 (FMAX) 1.0 1.0))
+      (funcall take! 0 "decay" (make-hyper half 0.5 0.5 1.0 2.0 1.0 1.0))
+      (funcall take! 0 "decay max exact" (make-hyper 9.151579387721582e37 0.5 0.5 1.0 3.7182910442352295 1.0 1.0))
+      (funcall take! 0 "least bc1" (make-hyper 0.0 0.5 0.5 1.0 0.0 least 1.0))
+      (funcall take! 0 "least bc2" (make-hyper 0.1 0.5 0.5 1.0 0.0 1.0 least))
+      (funcall take! 1 "lr" (make-hyper (FMAX) 0.0 0.5 1.0 0.0 1.0 1.0))
+      (funcall take! 1 "alpha" (make-hyper 0.1 0.0 below-1 1.0 0.0 1.0 1.0))
+      (funcall take! 1 "eps" (make-hyper 0.1 0.0 0.5 (FMAX) 0.0 1.0 1.0))
+      (funcall take! 1 "least eps" (make-hyper 0.1 0.0 0.5 least 0.0 1.0 1.0))
+      (funcall take! 1 "wd" (make-hyper 0.1 0.0 0.5 1.0 (FMAX) 1.0 1.0))
+      (funcall take! 2 "lr" (make-hyper (FMAX) 0.5 0.0 1.0 0.0 1.0 1.0))
+      (funcall take! 2 "mu" (make-hyper 0.1 1.0 0.0 1.0 0.0 1.0 1.0))
+      (funcall take! 2 "wd" (make-hyper 0.1 0.5 0.0 1.0 (FMAX) 1.0 1.0))
+      (funcall take! 3 "lr" (make-hyper (FMAX) 0.5 0.5 1.0 0.0 1.0 1.0))
+      (funcall take! 3 "b1" (make-hyper 0.1 below-1 0.5 1.0 0.0 1.0 1.0))
+      (funcall take! 3 "b2" (make-hyper 0.1 0.5 below-1 1.0 0.0 1.0 1.0))
+      (funcall take! 3 "wd" (make-hyper 0.0 0.5 0.5 1.0 (FMAX) 1.0 1.0))
+      (funcall take! 3 "decay" (make-hyper half 0.5 0.5 1.0 2.0 1.0 1.0))
+      (funcall take! 3 "decay max exact" (make-hyper 9.151579387721582e37 0.5 0.5 1.0 3.7182910442352295 1.0 1.0)))
+    (must! (and (fx= (scale! a p 0 (FMAX)) 0) (fx= (scale! a p 10 (FMAX)) 0)) "limit: scale")))
+
+;; Every bad hyperparameter, with and without elements.
+
+;; M2 (byte offset 1 unaligned at n=40 with exact values), M3 (signed-zero subtraction & lr=-0 / scale=-0 at n=40),
+;; M4 (subnormal smallest controls at n=40), M5/M7 (exact decay tie nothing-written + negative decay at n=40),
+;; and empty span strictly inside a non-empty span (n=0).
+(def- edge-contracts! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((raw (c-malloc 16384)) (nz (f32-bits->f64 2147483648)) (tiny (f32-bits->f64 1)) (n 41) (rc 97)
+         (p (+ raw 1)) (g (+ raw 1025)) (m (+ raw 2049)) (v (+ raw 3073)) (o (+ raw 4097))
+         (hu (make-hyper 0.1 0.5 0.5 1.0 0.0 1.0 1.0)))
+    ;; M2: unaligned byte offset 1 at n=41 (wide + scalar tail) on scale, all 4 optimizers, and norm;
+    ;; and at cols=97 (>= 96 vector cutoff + scalar tail) on row sum, max, and min, with exact value checks!
+    (each 0 n (lambda ((i i64)) -> i64 (f! p i 2.0)))
+    (must! (fx= (scale! a p n 0.5) 0) "M2 unaligned scale status")
+    (each 0 n (lambda ((i i64)) -> i64 (must! (f64= (f@ p i) 1.0) "M2 unaligned scale value")))
+    (each 0 4 (lambda ((op i64)) -> i64
+      (each 0 n (lambda ((i i64)) -> i64 (f! p i 2.0) (f! g i 0.5) (f! m i 0.25) (f! v i 1.0)))
+      (must! (fx= (step! a op p g m v n hu) 0) (cat "M2 unaligned " (op-name op)))
+      (let ((want (expect op 2.0 0.5 0.25 1.0 hu)))
+        (each 0 n (lambda ((i i64)) -> i64 (element! op p m v i n want (cat "M2 unaligned " (op-name op))))))))
+    (each 0 n (lambda ((i i64)) -> i64 (f! p i 2.0)))
+    (must! (fx= (norm! a p n o) 0) "M2 unaligned norm status")
+    (must! (f64= (ffi-read-f64 o 0) 164.0) "M2 unaligned norm value")
+    (each 0 rc (lambda ((i i64)) -> i64 (f! p i 2.0)))
+    (must! (and (fx= (rows! a p o 1 rc 0) 0) (f64= (f@ o 0) 194.0)) "M2 unaligned row sum (cols=97)")
+    (must! (and (fx= (rows! a p o 1 rc 1) 0) (f64= (f@ o 0) 2.0)) "M2 unaligned row max (cols=97)")
+    (must! (and (fx= (rows! a p o 1 rc 2) 0) (f64= (f@ o 0) 2.0)) "M2 unaligned row min (cols=97)")
+    ;; Empty spans (n=0 on optimizers; empty output strictly inside non-empty input and empty input strictly inside non-empty output on rows):
+    (each 0 n (lambda ((i i64)) -> i64 (f! g i 3.25) (f! m i 4.5)))
+    (each 0 4 (lambda ((op i64)) -> i64
+      (must! (fx= (step! a op (+ g 4) g (+ g 8) (+ g 12) 0 hu) 0) (cat "empty-inside-nonempty " (op-name op)))))
+    (must! (and (fx= (rows! a g (+ g 4) 0 n 0) 0) (f64= (f@ g 1) 3.25) (f64= (f@ g 2) 3.25)) "empty-out-inside-in rows untouched")
+    (each 0 n (lambda ((i i64)) -> i64 (f! o i 5.5)))
+    (must! (and (fx= (rows! a (+ o 4) o n 0 0) 0) (f64= (f@ o 0) 0.0) (f64= (f@ o 40) 0.0)) "empty-in-inside-out rows")
+    ;; M3: signed zeros at n=40 (>= 32 wide+tail): Lion p=g=m=-0 -> -0; lr=-0 on -0 and 1.5; scale by -0 -> -0!
+    (let ((ab (buf! n nil)) (gb (buf! n nil)) (mb (buf! n nil)) (vb (buf! n nil)))
+      (let ((ap (buf-p ab)) (ag (buf-p gb)) (am (buf-p mb)) (av (buf-p vb)))
+        (each 0 n (lambda ((i i64)) -> i64 (f! ap i nz) (f! ag i nz) (f! am i nz) (f! av i 0.0)))
+        (must! (fx= (lion! a ap ag am n (make-hyper 1.0 0.5 0.5 1.0 0.0 1.0 1.0)) 0) "M3 Lion -0")
+        (each 0 n (lambda ((i i64)) -> i64 (must! (fx= (u@ ap i) 2147483648) (cat "M3 Lion -0 bits at " (str i)))))
+        ;; With p=-0, g=+1: lr=-0 yields q=-0 so p-q = -0 - (-0) = +0 (0), whereas lr=+0 yields -0 (0x80000000).
+        (each 0 n (lambda ((i i64)) -> i64 (f! ap i nz) (f! ag i 1.0) (f! am i 0.0) (f! av i 0.0)))
+        (must! (fx= (lion! a ap ag am n (make-hyper nz 0.5 0.5 1.0 0.0 1.0 1.0)) 0) "M3 Lion lr=-0 on -0")
+        (each 0 n (lambda ((i i64)) -> i64 (must! (fx= (u@ ap i) 0) "M3 Lion lr=-0 flips -0 to +0")))
+        (each 0 n (lambda ((i i64)) -> i64 (f! ap i nz) (f! ag i 1.0) (f! am i 0.0) (f! av i 0.0)))
+        (must! (fx= (adam! a ap ag am av n (make-hyper nz 0.5 0.5 1.0 0.0 1.0 1.0)) 0) "M3 AdamW lr=-0 on -0")
+        (each 0 n (lambda ((i i64)) -> i64 (must! (fx= (u@ ap i) 0) "M3 AdamW lr=-0 flips -0 to +0")))
+        (each 0 n (lambda ((i i64)) -> i64 (f! ap i 1.5) (f! ag i 0.5) (f! am i 0.25) (f! av i 1.0)))
+        (must! (fx= (lion! a ap ag am n (make-hyper nz 0.5 0.5 1.0 0.0 1.0 1.0)) 0) "M3 Lion lr=-0")
+        (each 0 n (lambda ((i i64)) -> i64 (must! (f64= (f@ ap i) 1.5) "M3 Lion lr=-0 value")))
+        (must! (fx= (adam! a ap ag am av n (make-hyper nz 0.5 0.5 1.0 0.0 1.0 1.0)) 0) "M3 AdamW lr=-0")
+        (each 0 n (lambda ((i i64)) -> i64 (must! (f64= (f@ ap i) 1.5) "M3 AdamW lr=-0 value")))
+        (each 0 n (lambda ((i i64)) -> i64 (f! ap i 2.0)))
+        (must! (fx= (scale! a ap n nz) 0) "M3 scale by -0 status")
+        (each 0 n (lambda ((i i64)) -> i64 (must! (fx= (u@ ap i) 2147483648) "M3 scale by -0 bits")))
+        ;; M4: smallest subnormal controls at n=40 (>= 32 wide+tail): scale, SGD momentum, RMSProp wd!
+        (let ((p100 (f32-bits->f64 1904214016)) (pm49 (f32-bits->f64 654311424))
+              (p120 (f32-bits->f64 2071986176)) (pm29 (f32-bits->f64 822083584))
+              (pm40 (f32-bits->f64 729808896)))
+          (each 0 n (lambda ((i i64)) -> i64 (f! ap i p100)))
+          (must! (fx= (scale! a ap n tiny) 0) "M4 scale status")
+          (each 0 n (lambda ((i i64)) -> i64 (must! (f64= (f@ ap i) pm49) "M4 scale 2^100 * 2^-149")))
+          (each 0 n (lambda ((i i64)) -> i64 (f! ap i 0.0) (f! ag i 0.0) (f! am i p120)))
+          (must! (fx= (sgd! a ap ag am n (make-hyper 1.0 tiny 0.0 1.0 0.0 1.0 1.0)) 0) "M4 SGD status")
+          (each 0 n (lambda ((i i64)) -> i64 (must! (f64= (f@ am i) pm29) "M4 SGD subnormal momentum")))
+          (each 0 n (lambda ((i i64)) -> i64 (f! ap i p120) (f! ag i 0.0) (f! av i 0.0)))
+          (must! (fx= (rms! a ap ag av n (make-hyper p120 0.0 0.5 pm40 tiny 1.0 1.0)) 0) "M4 RMSProp subnormal wd")
+          (each 0 n (lambda ((i i64)) -> i64
+            (must! (and (fx= (u@ ap i) 4208169956) (fx= (u@ av i) 570425344))
+                   (cat "M4 RMSProp bits at " (str i) " p=" (str (u@ ap i)) " v=" (str (u@ av i)))))))
+        ;; M5 + M7: exact tie lr=0x1.231cp+116 (0x79918e00=2039582208), wd=3602.0 -> -1 with output unchanged!
+        ;; Plus negative decay value at n=40 (>= 32 wide+tail): lr=1, wd=2, p=2, rest 0 -> p=-2 on ALL 40 elements!
+        (let ((tie-lr (f32-bits->f64 2039582208)))
+          (each 0 n (lambda ((i i64)) -> i64 (f! ap i 7.5) (f! ag i 0.0) (f! am i 0.0) (f! av i 0.0)))
+          (must! (fx= (adam! a ap ag am av n (make-hyper tie-lr 0.5 0.5 1.0 3602.0 1.0 1.0)) -1) "M5 AdamW exact tie refused")
+          (each 0 n (lambda ((i i64)) -> i64 (must! (f64= (f@ ap i) 7.5) "M5 AdamW exact tie untouched")))
+          (must! (fx= (lion! a ap ag am n (make-hyper tie-lr 0.5 0.5 1.0 3602.0 1.0 1.0)) -1) "M5 Lion exact tie refused")
+          (each 0 n (lambda ((i i64)) -> i64 (must! (f64= (f@ ap i) 7.5) "M5 Lion exact tie untouched")))
+          (each 0 n (lambda ((i i64)) -> i64 (f! ap i 2.0) (f! ag i 0.0) (f! am i 0.0) (f! av i 0.0)))
+          (must! (fx= (adam! a ap ag am av n (make-hyper 1.0 0.5 0.5 1.0 2.0 1.0 1.0)) 0) "M5 AdamW negative decay status")
+          (each 0 n (lambda ((i i64)) -> i64 (must! (f64= (f@ ap i) -2.0) "M5 AdamW negative decay p=-2")))
+          (each 0 n (lambda ((i i64)) -> i64 (f! ap i 2.0) (f! ag i 0.0) (f! am i 0.0)))
+          (must! (fx= (lion! a ap ag am n (make-hyper 1.0 0.5 0.5 1.0 2.0 1.0 1.0)) 0) "M5 Lion negative decay status")
+          (each 0 n (lambda ((i i64)) -> i64 (must! (f64= (f@ ap i) -2.0) "M5 Lion negative decay p=-2")))))
+      (drop! (list ab gb mb vb)))
+    (c-free raw)
+    0))
+
+(def- bad-hypers! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((b (buf! 40 nil)) (p (buf-p b)) (g (+ p 40)) (m (+ p 80)) (v (+ p 120)) (h (nth 2 (hypers)))
+         (try! (lambda ((op i64) (j i64) (x f64) (label str)) -> i64
+                 (let* ((f (lambda ((k i64) (y f64)) -> f64 (if (fx= k j) x y)))
+                        (z (make-hyper (funcall f 0 (hyper-lr h)) (funcall f 1 (hyper-b1 h)) (funcall f 2 (hyper-b2 h))
+                                       (funcall f 3 (hyper-eps h))
+                                       (funcall f 4 (hyper-wd h)) (funcall f 5 (hyper-bc1 h)) (funcall f 6 (hyper-bc2 h)))))
+                   (must! (and (fx= (step! a op p g m v 0 z) -1) (fx= (step! a op p g m v 10 z) -1))
+                          (cat "hyper: " (op-name op) " argument " (str j) " " label))))))
+    (each 0 4 (lambda ((op i64)) -> i64
+      (each 0 7 (lambda ((j i64)) -> i64
+        ;; Skip arguments that this update does not take.
+        (if (or (and (fx> op 0) (fx>= j 5)) (and (fx> op 1) (fx= j 3)) (and (fx= op 1) (fx= j 1)) (and (fx= op 2) (fx= j 2))) 0
+          (progn (funcall try! op j (NAN) "NaN") (funcall try! op j (INF) "inf") (funcall try! op j -0.25 "negative")
+                 (if (or (fx= j 1) (fx= j 2) (fx>= j 5)) (funcall try! op j 1.0000001192092896 "above 1") 0)
+                 (if (and (or (fx= j 1) (fx= j 2)) (not (fx= op 2))) (funcall try! op j 1.0 "1") 0)
+                 (if (or (fx= j 3) (fx>= j 5)) (funcall try! op j 0.0 "0") 0)))))))
+    (must! (and (fx= (adam! a p g m v 0 (make-hyper 3.0e38 0.5 0.5 1.0 0.0 0.125 1.0)) -1)
+                (fx= (adam! a p g m v 0 (make-hyper 1.7014120374287884e38 0.5 0.5 1.0 0.0 0.5000000596046448 1.0)) -1)
+                (fx= (adam! a p g m v 10 (make-hyper 1.7014120374287884e38 0.5 0.5 1.0 0.0 0.5000000596046448 1.0)) -1)
+                (fx= (adam! a p g m v 0 (make-hyper 3.0e38 0.5 0.5 1.0 2.0 1.0 1.0)) -1)
+                (fx= (adam! a p g m v 0 (make-hyper 8.781480174960869e37 0.5 0.5 1.0 3.875 1.0 1.0)) -1)
+                (fx= (adam! a p g m v 10 (make-hyper 8.781480174960869e37 0.5 0.5 1.0 3.875 1.0 1.0)) -1)
+                (fx= (lion! a p g m 0 (make-hyper 3.0e38 0.5 0.5 1.0 2.0 1.0 1.0)) -1)
+                (fx= (lion! a p g m 0 (make-hyper 8.781480174960869e37 0.5 0.5 1.0 3.875 1.0 1.0)) -1)
+                (fx= (lion! a p g m 10 (make-hyper 8.781480174960869e37 0.5 0.5 1.0 3.875 1.0 1.0)) -1))
+           "hyper: overflowing coefficient")
+    (must! (and (fx= (scale! a p 0 (NAN)) -1) (fx= (scale! a p 5 (INF)) -1) (fx= (scale! a p 5 -0.5) -1)) "hyper: scale")
+    (let ((nz (f32-bits->f64 2147483648)))
+      (each 0 4 (lambda ((op i64)) -> i64
+                  (must! (fx= (step! a op p g m v 0 (make-hyper nz nz nz 1.0 nz 1.0 1.0)) 0) "hyper: -0 rejected")))
+      (must! (fx= (scale! a p 0 nz) 0) "hyper: -0 scale rejected"))
+    (each 0 40 (lambda ((i i64)) -> i64 (must! (fx= (u@ p i) 4294967295) "hyper: rejected call wrote")))
+    (each 0 40 (lambda ((i i64)) -> i64 (f! p i 0.25)))
+    (good-hypers! a p)
+    (drop! (list b))))
+
+;; Addresses compare as whole unsigned words. A span may end at 2^64 - 1 but not at 2^64.
+(def- full-addresses! ((a Api)) -> i64 !ffi
+  (let ((p (far 0)) (g (far 1)) (m (far 2)) (b4 12970366926827028480) (b5 13042424520864956416))
+    (must! (and (fx= (check! a (+ b4 p) (+ b5 p) p m 9) 0) (fx= (check! a b4 g m b5 9) 0)) "span: high address bits")
+    (must! (and (fx= (check! a 18446744073709551600 g m p 3) 0) (fx= (check! a 18446744073709551600 g m p 4) -1)
+                (fx= (check! a 9223372036854775804 9223372036854775808 m p 1) 0)
+                (fx= (check! a 9223372036854775804 9223372036854775808 m p 2) -1)) "span: unsigned limits")))
+
+;; ---- Vector loops ----
+
+;; Mark bits in loop order. Bit 4 is an AdamW or RMSProp group that needed scalar code, bit 128 a norm block that f32
+;; cannot hold, and bit 2048 a row sum that fell back to the scalar loop.
+(def- marks () -> (list (list str))
+  '(("AdamW moments" "        (v256-storeu-f32 m i (v256-add-f32 (v256-mul-f32 b1 (v256-loadu-f32 m i))")
+    ("RMSProp moment" "        (v256-storeu-f32 v i (v256-add-f32 (v256-mul-f32 b (v256-loadu-f32 v i))")
+    ("scalar group" "      (put-f32! p i (f32- (f32* decay old) (f32* step (f32/ x")
+    ("root" "              ((= j 6) (v256-storeu-f32 den 192 d))")
+    ("quotient" "              (v256-storeu-f32 p i (v256-add-f32 (v256-mul-f32 decay old) (v256-mul-f32 step q)))")
+    ("SGD" "        (v256-storeu-f32 p i (v256-sub-f32 w (v256-mul-f32 l a)))")
+    ("Lion" "        (v256-storeu-f32 m i (v256-add-f32 (v256-mul-f32 b2 old) (v256-mul-f32 c2 x)))")
+    ("norm block" "          (set! ok 0)")
+    ("norm" "                (set! d (v256-fmadd-f32 y y d))")
+    ("scaling" "      (v256-storeu-f32 x (+ i 24) (v256-mul-f32 (v256-loadu-f32 x (+ i 24)) a))")
+    ("row sum" "          (set! a (v256-fmadd-f64 (v256-cast-i256->f64")
+    ("row sum fallback" "    (return (bits->f32 0x7fc00000))))\n\n;; Keys")
+    ("row extreme" "        (set! low (v256-min-i32 low key))")
+    ("scaling 8" "      (v256-storeu-f32 x i (v256-mul-f32 (v256-loadu-f32 x i) a))\n      (set! i (+ i 8)))")))
+
+;; Add a mark before each anchor, which must occur once, and exports to read and clear the marks.
+(def- mark-source ((src str) (ms (list (list str))) (bit i64)) -> str
+  (if (null ms)
+    (s/replace-all src ";; Set the dispatch word."
+      (cat "(static-i64 optim-seen 0)\n"
+           "(def test_optim_seen () -> i64 (let ((x i64 (static-get optim-seen))) (static-set! optim-seen 0) (return x)))\n\n"
+           ";; Set the dispatch word."))
+    (let* ((anchor (nth 1 (car ms))) (set (cat "(static-set! optim-seen (bit-or (static-get optim-seen) " (str bit) "))")))
+      (must! (fx= (len (s/split-str src anchor)) 2) (cat "witness: anchor of " (car (car ms))))
+      (mark-source (s/replace-all src anchor
+                     ;; A mark goes inside a cond clause or a branch, and otherwise before the statement.
+                     (cond ((s/contains anchor "((= j 6) ") (s/replace-all anchor "((= j 6) " (cat "((= j 6) " set " ")))
+                           ((s/contains anchor "(set! ok 0)") (cat "(progn " set " (set! ok 0))"))
+                           (t (cat set "\n" anchor))))
+                   (cdr ms) (fx* bit 2)))))
+
+;; Run f and return the marks it left.
+(def- (seen !e) ((a Api) (f (fn () i64 !e))) -> i64 (!ffi !e)
+  (let ((get (sym! (api-lib a) "test_optim_seen")))
+    (call-c-fn (c-fn () -> i64) get)
+    (funcall f)
+    (call-c-fn (c-fn () -> i64) get)))
+
+;; Each kernel must reach exactly its own vector loops with AVX2, at its smallest vector width too, and none without it or
+;; below that width. The root mark needs 56 elements. Ordinary and cancelling row sums must not fall back.
+(def- witness! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((h (car (hypers))) (odd (make-hyper 0.5 0.9 0.99 1.0e-30 0.0 0.5 0.5))
+         (expect! (lambda ((label str) (want i64) (got i64)) -> i64
+                    (must! (fx= got (if (api-wide a) want 0)) (cat "witness: " label " marks " (str got))))))
+    (each 0 4 (lambda ((op i64)) -> i64
+      (let ((limit (if (fx< op 2) 32 8)))
+        (funcall expect! (op-name op) (nth op '(17 18 32 64)) (seen a (lambda () -> i64 (update! a op limit h nil))))
+        (funcall expect! (op-name op) (nth op '(25 26 32 64)) (seen a (lambda () -> i64 (update! a op 1031 h nil))))
+        (must! (fx= (seen a (lambda () -> i64 (update! a op (fx- limit 1) h nil))) 0) (cat "witness: short " (op-name op)))
+        (if (fx< op 2) (funcall expect! "small eps" 0 (seen a (lambda () -> i64 (update! a op 64 odd nil)))) 0))))
+    (funcall expect! "scalar group" 29 (seen a (lambda () -> i64 (poisoned! a h))))
+    (funcall expect! "norm and scaling" 768 (seen a (lambda () -> i64 (clip! a 32 1.0 nil))))
+    (funcall expect! "large norm" 640 (seen a (lambda () -> i64 (clip! a 32 1.0e30 nil))))
+    (funcall expect! "short norm with 8-wide scaling" 8192 (seen a (lambda () -> i64 (clip! a 31 1.0 nil))))
+    (must! (fx= (seen a (lambda () -> i64 (clip! a 7 1.0 nil))) 0) "witness: short norm and scaling")
+    (each 1 3 (lambda ((op i64)) -> i64
+      (let ((marks-at (lambda ((cols i64)) -> i64
+                        (seen a (lambda () -> i64 (reduce! a 2 cols op "witness" (lambda ((i i64)) -> f64 (sample i 3))))))))
+        (funcall expect! "row extreme" 4096 (funcall marks-at 40))
+        (must! (fx= (funcall marks-at 39) 0) "witness: short extreme"))))
+    (each 0 4 (lambda ((k i64)) -> i64
+      (let ((cols (nth k '(96 103 4096 20000))))
+        (funcall expect! "row sum" 1024 (seen a (lambda () -> i64 (reduce! a 1 cols 0 "witness" (lambda ((i i64)) -> f64 (sample i 5))))))
+        (funcall expect! "cancelling row sum" 1024 (seen a (lambda () -> i64 (reduce! a 1 cols 0 "witness" cancelling))))
+        (funcall expect! "integer row sum" 1024
+          (seen a (lambda () -> i64 (reduce! a 1 cols 0 "witness" (lambda ((i i64)) -> f64 (f64 (fx- (fxmod (fx* i 7919) 201) 100))))))))))
+    (funcall expect! "row sum with NaN" 3072
+      (seen a (lambda () -> i64 (reduce! a 1 96 0 "witness" (lambda ((i i64)) -> f64 (if (fx= i 9) (NAN) 1.0))))))
+    (must! (fx= (seen a (lambda () -> i64 (reduce! a 1 95 0 "witness" (lambda ((i i64)) -> f64 (sample i 5))))) 0) "witness: short sum")
+    ;; Scaling 8-element group loop: must fire at n = 8 and n = 31, and stay scalar at n = 7.
+    (let* ((sb (buf! 32 nil)) (sp (buf-p sb)))
+      (each 0 32 (lambda ((i i64)) -> i64 (f! sp i 1.25)))
+      (funcall expect! "scaling n=8" 8192 (seen a (lambda () -> i64 (scale! a sp 8 0.5))))
+      (funcall expect! "scaling n=31" 8192 (seen a (lambda () -> i64 (scale! a sp 31 0.5))))
+      (must! (fx= (seen a (lambda () -> i64 (scale! a sp 7 0.5))) 0) "witness: scaling n=7")
+      (drop! (list sb)))
+    ;; AdamW and RMSProp: vectors must run at both ends of the eps range (2^-80 and 2^20) and at the largest gain (1024,
+    ;; bc2 = 2^-20), and not one step outside.
+    (let ((h-eps-hi (make-hyper 0.1 0.9 0.99 1048576.0 0.0 1.0 1.0))
+          (h-eps-over (make-hyper 0.1 0.9 0.99 1048576.125 0.0 1.0 1.0))
+          (h-eps-lo (make-hyper 0.1 0.9 0.99 8.271806125530277e-25 0.0 1.0 1.0))
+          (h-eps-under (make-hyper 0.1 0.9 0.99 8.271805632492211e-25 0.0 1.0 1.0))
+          (h-gain-hi (make-hyper 0.1 0.9 0.99 1.0 0.0 1.0 9.5367431640625e-7))
+          (h-gain-over (make-hyper 0.1 0.9 0.99 1.0 0.0 1.0 9.536742027194123e-7)))
+      (funcall expect! "AdamW max eps" 17 (seen a (lambda () -> i64 (update! a 0 32 h-eps-hi nil))))
+      (funcall expect! "RMSProp max eps" 18 (seen a (lambda () -> i64 (update! a 1 32 h-eps-hi nil))))
+      (must! (fx= (seen a (lambda () -> i64 (update! a 0 32 h-eps-over nil))) 0) "witness: AdamW eps above 2^20")
+      (must! (fx= (seen a (lambda () -> i64 (update! a 1 32 h-eps-over nil))) 0) "witness: RMSProp eps above 2^20")
+      (funcall expect! "AdamW min eps" 17 (seen a (lambda () -> i64 (update! a 0 32 h-eps-lo nil))))
+      (funcall expect! "RMSProp min eps" 18 (seen a (lambda () -> i64 (update! a 1 32 h-eps-lo nil))))
+      (must! (fx= (seen a (lambda () -> i64 (update! a 0 32 h-eps-under nil))) 0) "witness: AdamW eps below 2^-80")
+      (must! (fx= (seen a (lambda () -> i64 (update! a 1 32 h-eps-under nil))) 0) "witness: RMSProp eps below 2^-80")
+      (funcall expect! "AdamW max gain" 17 (seen a (lambda () -> i64 (update! a 0 32 h-gain-hi nil))))
+      (must! (fx= (seen a (lambda () -> i64 (update! a 0 32 h-gain-over nil))) 0) "witness: AdamW gain above 1024"))
+    ;; Norm: a block runs in f32 with its largest value at either end of the range, 2^-40 and 2^59, and in f64 one step
+    ;; outside.
+    (let* ((nb (buf! 34 nil)) (np (buf-p nb)) (out (+ np 128)))
+      (each 0 4 (lambda ((k i64)) -> i64
+        (each 0 32 (lambda ((i i64)) -> i64 (u! np i (nth k '(729808896 1560281088 729808895 1560281089)))))
+        (funcall expect! (nth k '("norm 2^-40" "norm 2^59" "norm below 2^-40" "norm above 2^59")) (if (fx< k 2) 256 128)
+                 (seen a (lambda () -> i64 (norm! a np 32 out))))))
+      (drop! (list nb)))))
+
+;; An AdamW step on 520 elements, where a NaN gradient makes one group of the second tile scalar.
+(def- poisoned! ((a Api) (h Hyper)) -> i64 !ffi
+  (let ((b (c-malloc 8320)))
+    (load! b (+ b 2080) (+ b 4160) (+ b 6240) 520)
+    (f! (+ b 2080) 300 (NAN))
+    (must! (fx= (adam! a b (+ b 2080) (+ b 4160) (+ b 6240) 520 h) 0) "poisoned status")
+    (c-free b)
+    0))
+
+;; ---- Signals ----
+
+;; Run f in a child without core dumps and return its raw wait status.
+(def- (child !e) ((f (fn () i64 !e))) -> i64 (!ffi !e)
+  (let* ((st (c-malloc 16)) (pid (c-fork)))
+    (must! (not (fx= pid -1)) "fork")
+    (if (fx= pid 0)
+      (progn (c-prctl 4 0 0 0 0) (c-prctl 1 9 0 0 0) (c-alarm 60) (c-exit (funcall f)) 0)
+      (progn (must! (fx= (c-waitpid pid st 0) pid) "waitpid")
+             (let ((r (ffi-read-i32 st 0))) (c-free st) r)))))
+
+;; Enable traps by a glibc mask: invalid 1, division by zero 4 and overflow 8. Return -1 without support.
+(def- traps-mask! ((mask i64)) -> i64 !ffi
+  (let* ((h (c-dlopen "libm.so.6" 2)) (f (if (= h 0) 0 (c-dlsym h "feenableexcept"))) (c (if (= h 0) 0 (c-dlsym h "feclearexcept"))))
+    (if (or (= f 0) (= c 0)) -1
+      (progn (call-c-fn (c-fn (i32) -> i32) c 61) (call-c-fn (c-fn (i32) -> i32) f mask)))))
+
+;; Call kernel op (0 to 3, or 5 for scaling) through the driver, with the hyperparameters of h as raw bits, except for a
+;; signaling NaN in argument j. The betas of AdamW, RMSProp and Lion are f64 and all others f32.
+(def- raw-call! ((a Api) (op i64) (h Hyper) (j i64) (p int) (n i64)) -> i64 !ffi
+  (let ((w (c-malloc 56)) (vals (list (hyper-lr h) (hyper-b1 h) (hyper-b2 h) (hyper-eps h) (hyper-wd h) (hyper-bc1 h) (hyper-bc2 h))))
+    (each 0 7 (lambda ((k i64)) -> i64
+                (if (double? op k) (ffi-write-f64 w (fx* 8 k) (nth k vals)) (ffi-write-i64 w (fx* 8 k) (f64->f32-bits (nth k vals)))) 0))
+    ;; 0x7ff0000000000001 or 0x7f800001.
+    (cond ((fx< j 0) 0) ((double? op j) (ffi-write-i32 w (fx* 8 j) 1) (ffi-write-i32 w (fx+ 4 (fx* 8 j)) 2146435072) 0)
+          (t (ffi-write-i64 w (fx* 8 j) 2139095041) 0))
+    (let ((r (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr c-ptr c-ptr i64) -> i64) (sym! (api-lib a) "raw_call")
+                        op w p (+ p 8192) (+ p 16384) (+ p 24576) n)))
+      (c-free w)
+      r)))
+
+;; True if hyperparameter j of update op is an f64.
+(def- double? ((op i64) (j i64)) -> bool (and (or (fx= j 1) (fx= j 2)) (not (fx= op 2)) (fx< op 4)))
+
+;; True if update op takes hyperparameter j. Scaling takes its factor from argument 0.
+(def- takes? ((op i64) (j i64)) -> bool
+  (cond ((fx= op 0) t) ((fx= op 1) (and (fx<= j 4) (not (fx= j 1)))) ((fx= op 2) (or (fx<= j 1) (fx= j 4)))
+        ((fx= op 3) (or (fx<= j 2) (fx= j 4))) (t (fx= j 0))))
+
+;; Run f in a child with the live traps of mask. The status is 0, or 8 for a trap.
+(def- (trapped-mask !e) ((mask i64) (f (fn () i64 !e))) -> i64 (!ffi !e)
+  (child (lambda () -> i64 (if (fx< (traps-mask! mask) 0) 3 (funcall f)))))
+
+;; The same with all three traps.
+(def- (trapped !e) ((f (fn () i64 !e))) -> i64 (!ffi !e)
+  (trapped-mask 13 f))
+
+;; Signaling NaN parameters, as raw bits, must be refused, in a child with live traps if live is true.
+(def- snan-params! ((a Api) (p int) (live bool) (label str)) -> i64 !ffi
+  (each 0 5 (lambda ((k i64)) -> i64
+    (let ((op (nth k '(0 1 2 3 5))) (h (nth 2 (hypers))))
+      (must! (fx= (if live (trapped (lambda () -> i64 (raw-call! a op h -1 p 40))) (raw-call! a op h -1 p 40)) 0) (cat label "raw control"))
+      (each 0 7 (lambda ((j i64)) -> i64
+        (if (not (takes? op j)) 0
+          (must! (fx= (if live (trapped (lambda () -> i64 (fx+ 1 (raw-call! a op h j p 40)))) (fx+ 1 (raw-call! a op h j p 40))) 0)
+                 (cat label "signaling NaN in argument " (str j) " of kernel " (str op))))))))))
+
+;; Guard pages must fault. A count of 2^30 must be accepted, and then fault on addresses that are not mapped. Finite data
+;; must not trap, while an active overflow must.
+(def- signals! ((a Api)) -> i64 (!ffi !io !dyn)
+  (let* ((b (buf! 8 nil)) (x (buf-p b)) (n 1031) (h (car (hypers))) (p (c-malloc 65536)))
+    (must! (and (fx= (child (lambda () -> i64 (ffi-read-u8 x 32))) 11) (fx= (child (lambda () -> i64 (ffi-read-u8 (buf-base b) 4095))) 11))
+           "guard pages must fault")
+    (each 0 7 (lambda ((k i64)) -> i64
+      (must! (fx= (child (lambda () -> i64 (synthetic! a k (far 0) (far 1) (far 2) (far 3) 1073741824))) 11)
+             (cat "span: kernel " (str k) " must accept 2^30 elements"))))
+    (each 0 8 (lambda ((i i64)) -> i64 (f! x i (FMAX))))
+    (ffi-write-f64 p 0 1.7976931348623157e308)
+    (ffi-write-f64 p 8 2.0)
+    (if (not (fx= (trapped (lambda () -> i64 (progn (ffi-write-f64 p 0 (f64* (ffi-read-f64 p 0) (ffi-read-f64 p 8))) 0))) 8))
+      (print "[SKIP] live floating-point traps are not available here")
+      (progn
+        (must! (fx= (trapped (lambda () -> i64 (scale! a x 8 2.0))) 8) "trap: scale overflow must SIGFPE")
+        ;; Ordinary data, then magnitudes whose squares f32 cannot hold.
+        (each 0 2 (lambda ((big i64)) -> i64
+          (load! p (+ p 8192) (+ p 16384) (+ p 24576) n)
+          (if (fx= big 1) (each 0 n (lambda ((i i64)) -> i64 (f! (+ p 8192) i (f64* (if (fx= (fxand i 8) 0) 1.0e18 1.0e-30) (sample i 57))))) 0)
+          (each 0 4 (lambda ((op i64)) -> i64
+            (must! (fx= (trapped (lambda () -> i64 (step! a op p (+ p 8192) (+ p 16384) (+ p 24576) n h))) 0)
+                   (cat "trap: " (op-name op) " on finite data " (str big)))))
+          (if (fx= big 1) (each 0 n (lambda ((i i64)) -> i64 (f! p i (f64* 1.0e30 (sample i 1))))) 0)
+          (must! (fx= (trapped (lambda () -> i64
+                        (fx+ (fx+ (norm! a p n (+ p 32768)) (scale! a p n 0.5))
+                             (fx+ (rows! a p (+ p 32768) 1 n 0) (fx+ (rows! a p (+ p 32768) 3 343 1) (rows! a p (+ p 32768) 3 343 2))))))
+                      0) (cat "trap: clipping or rows on finite data " (str big)))))
+        ;; The largest f32 plus almost half of its last place still rounds down, but an interval around it could overflow.
+        (each 0 96 (lambda ((i i64)) -> i64 (f! p i (cond ((fx= i 0) (FMAX)) ((fx= i 1) 1.0141204197392037e31) (t 0.0)))))
+        (must! (fx= (trapped (lambda () -> i64 (rows! a p (+ p 32768) 1 96 0))) 0) "trap: row sum at the f32 limit")
+        ;; With bc2 = 2^-140, sqrt(v) times the gain overflows, so the overflow trap is off here. The quotient is 0 and p stays.
+        (let ((ht (make-hyper 1.0 0.5 0.5 1.0 0.0 1.0 (f32-bits->f64 512))))
+          (each 0 17 (lambda ((i i64)) -> i64
+            (f! p i 1.0) (f! (+ p 8192) i 0.0) (f! (+ p 16384) i 2.0) (ffi-write-i32 (+ p 24576) (fx* 4 i) 2080374784) 0))
+          (must! (fx= (trapped-mask 5 (lambda () -> i64 (adam! a p (+ p 8192) (+ p 16384) (+ p 24576) 17 ht))) 0)
+                 "trap: AdamW tiny bc2 must not raise INVALID or DIVBYZERO")
+          (must! (fx= (adam! a p (+ p 8192) (+ p 16384) (+ p 24576) 17 ht) 0) "AdamW tiny bc2 call")
+          (each 0 17 (lambda ((i i64)) -> i64
+            (must! (and (fx= (ffi-read-i32 p (fx* 4 i)) 1065353216)
+                        (fx= (ffi-read-i32 (+ p 16384) (fx* 4 i)) 1065353216)
+                        (fx= (ffi-read-i32 (+ p 24576) (fx* 4 i)) 2071986176))
+                   (cat "AdamW tiny bc2 output mismatch at lane " (str i))) 0)))
+        (load! p (+ p 8192) (+ p 16384) (+ p 24576) n)
+        (snan-params! a p t "trap: ")
+        (print "[PASS] live traps: ordinary finite data and raw signaling NaN parameters are quiet, an active overflow is not")))
+    (c-free p)
+    (drop! (list b))))
+
+;; ---- Driver ----
+
+;; Alien-S code linked into k.so. raw_call passes parameters as bits, which an FFI call from f64 values would quiet.
+;; The sweeps go through AdamW with zero gradients and betas of 0.5, so 2x and 2v become the dividend x and the moment v.
+;; Buffers hold 2048 floats.
+(def- driver () -> str
+  (cat (externs)
+       "(def hw_probe () -> i64 (return (cpu-probe-avx2-fma)))\n"
+       "(def raw_call ((op i64) (h (ptr i64)) (p (ptr f32 mut)) (g (ptr f32)) (m (ptr f32 mut)) (v (ptr f32 mut)) (n i64)) -> i64\n"
+       "  (let ((lr f32 (bits->f32 (ptr-load-i64 h 0))) (b1 i64 (ptr-load-i64 h 1)) (b2 i64 (ptr-load-i64 h 2))\n"
+       "        (eps f32 (bits->f32 (ptr-load-i64 h 3))) (wd f32 (bits->f32 (ptr-load-i64 h 4)))\n"
+       "        (bc1 f32 (bits->f32 (ptr-load-i64 h 5))) (bc2 f32 (bits->f32 (ptr-load-i64 h 6))))\n"
+       "    (cond\n"
+       "      ((= op 0) (return (call-leaf v256_optim_adamw_step_f32 p g m v n lr (bits->f64 b1) (bits->f64 b2) eps wd bc1 bc2)))\n"
+       "      ((= op 1) (return (call-leaf v256_optim_rmsprop_step_f32 p g v n lr (bits->f64 b2) eps wd)))\n"
+       "      ((= op 2) (return (call-leaf v256_optim_sgd_momentum_f32 p g m n lr (bits->f32 b1) wd)))\n"
+       "      ((= op 3) (return (call-leaf v256_optim_lion_step_f32 p g m n lr (bits->f64 b1) (bits->f64 b2) wd)))\n"
+       "      (else (return (call-leaf v256_optim_scale_inplace_f32 p n lr))))))\n"
+       ";; Divide the first n values of g by the roots of m and count the results that differ from sqrtss and divss.\n"
+       "(def- divide ((p (ptr f32 mut)) (g (ptr f32 mut)) (m (ptr f32 mut)) (v (ptr f32 mut)) (n i64)) -> i64\n"
+       "  (let ((i i64 0) (bad i64 0))\n"
+       "    (while (!= (bit-and n 7) 0) (put-f32! g n 1.0) (put-f32! m n 1.0) (set! n (+ n 1)))\n"
+       "    (while (< i n)\n"
+       "      (put-f32! p i (f32/ (load-f32 g i) (f32-sqrt (load-f32 m i))))\n"
+       "      (put-f32! v i (f32* 2.0 (load-f32 m i))) (put-f32! m i (f32* 2.0 (load-f32 g i)))\n"
+       "      (put-f32! g i (load-f32 p i)) (put-f32! p i 0.0) (set! i (+ i 1)))\n"
+       ;; g now holds the wanted quotients, and the unused upper half of p the zero gradients.
+       "    (set! i 0) (while (< i n) (put-f32! p (+ 1024 i) (load-f32 g i)) (put-f32! g i 0.0) (set! i (+ i 1)))\n"
+       "    (if (!= (call-leaf v256_optim_adamw_step_f32 p g m v n 1.0 0.5 0.5 8.271806125530277e-25 0.0 1.0 1.0) 0) (return n))\n"
+       "    (set! i 0)\n"
+       "    (while (< i n)\n"
+       "      (if (!= (f32->bits (f32-neg (load-f32 p i))) (f32->bits (load-f32 p (+ 1024 i)))) (set! bad (+ bad 1)))\n"
+       "      (set! i (+ i 1)))\n"
+       "    (return bad)))\n"
+       ";; x / sqrt(x) for every f32 x in [1, 4). It is about sqrt(x), so a root that is off by one ulp shows.\n"
+       "(def sweep_roots ((p (ptr f32 mut)) (g (ptr f32 mut)) (m (ptr f32 mut)) (v (ptr f32 mut)) (stride i64)) -> i64\n"
+       "  (let ((k i64 0) (bad i64 0))\n"
+       "    (while (< k 16777216)\n"
+       "      (let ((c i64 0))\n"
+       "        (while (and (< c 1000) (< k 16777216))\n"
+       "          (put-f32! g c (bits->f32 (+ 0x3f800000 k))) (put-f32! m c (load-f32 g c))\n"
+       "          (set! c (+ c 1)) (set! k (+ k stride)))\n"
+       "        (set! bad (+ bad (call-leaf divide p g m v c)))))\n"
+       "    (return bad)))\n"
+       ";; For mantissas X and D of 24 bits and M of 25 bits, X / D is |r| / (2 D) ulp from the midpoint M if\n"
+       ";; X * 2^s - M * D = r, with s = 24 for X >= D and 25 otherwise. Solve for all D and 0 < |r| <= 3. For\n"
+       ";; D = 2^t * D', r is a multiple of 2^t and M = -(r / 2^t) / D' modulo 2^(s - t). Return the number of\n"
+       ";; quotients, or minus the number of wrong ones. Moment D * D has root D.\n"
+       "(def sweep_quotients ((p (ptr f32 mut)) (g (ptr f32 mut)) (m (ptr f32 mut)) (v (ptr f32 mut)) (stride i64)) -> i64\n"
+       "  (let ((d i64 8388608) (bad i64 0) (seen i64 0) (c i64 0) (ulp f32 (bits->f32 0x34000000)))\n"
+       "    (while (< d 16777216)\n"
+       "      (let* ((shift i64 (if (= (bit-and d 1) 1) 0 (if (= (bit-and d 3) 2) 1 2))) (odd i64 (shr d shift)) (inv i64 odd) (q i64 -3))\n"
+       "        (if (< shift 2)\n"
+       "          (progn\n"
+       "            (while (!= (bit-and (* odd inv) 0x1ffffff) 1) (set! inv (* inv (- 2 (* odd inv)))))\n"
+       "            (while (<= q 3)\n"
+       "              (let ((s i64 24) (r i64 (shl q shift)))\n"
+       "                (while (and (<= s 25) (!= q 0) (<= r 3) (>= r -3))\n"
+       "                  (let ((mid i64 (bit-and (* (- 0 q) inv) (- (shl 1 (- s shift)) 1))))\n"
+       "                    (while (< mid 33554432)\n"
+       "                      (let ((x i64 (shr (+ (* mid d) r) s)))\n"
+       "                        (if (and (>= mid 16777216) (>= x 8388608) (< x 16777216))\n"
+       "                          (progn (put-f32! g c (f32* (i64->f32 x) ulp)) (put-f32! m c (f32* (i64->f32 d) ulp))\n"
+       "                                 (put-f32! m c (f32* (load-f32 m c) (load-f32 m c))) (set! c (+ c 1)))))\n"
+       "                      (set! mid (+ mid (shl 1 (- s shift))))))\n"
+       "                  (set! s (+ s 1))))\n"
+       "              (set! q (+ q 1))))))\n"
+       "      (set! d (+ d stride))\n"
+       "      (if (or (> c 960) (>= d 16777216))\n"
+       "        (progn (set! seen (+ seen c)) (set! bad (+ bad (call-leaf divide p g m v c))) (set! c 0))))\n"
+       "    (return (if (= bad 0) seen (- 0 bad)))))\n"))
+
+;; Declarations of the kernels. Their typed calls link only against objects that carry leaf signatures.
+(def- externs () -> str
+  (cat "(extern-leaf v256_optim_init ((off i64)) -> i64)\n"
+       "(extern-leaf v256_optim_adamw_step_f32 ((p (ptr f32 mut)) (g (ptr f32)) (m (ptr f32 mut)) (v (ptr f32 mut)) (n i64)\n"
+       "  (lr f32) (b1 f64) (b2 f64) (eps f32) (wd f32) (bc1 f32) (bc2 f32)) -> i64)\n"
+       "(extern-leaf v256_optim_rmsprop_step_f32 ((p (ptr f32 mut)) (g (ptr f32)) (v (ptr f32 mut)) (n i64)\n"
+       "  (lr f32) (alpha f64) (eps f32) (wd f32)) -> i64)\n"
+       "(extern-leaf v256_optim_sgd_momentum_f32 ((p (ptr f32 mut)) (g (ptr f32)) (m (ptr f32 mut)) (n i64)\n"
+       "  (lr f32) (mu f32) (wd f32)) -> i64)\n"
+       "(extern-leaf v256_optim_lion_step_f32 ((p (ptr f32 mut)) (g (ptr f32)) (m (ptr f32 mut)) (n i64)\n"
+       "  (lr f32) (b1 f64) (b2 f64) (wd f32)) -> i64)\n"
+       "(extern-leaf v256_optim_l2_norm_sq_f32 ((x (ptr f32)) (n i64) (out (ptr f64 mut))) -> i64)\n"
+       "(extern-leaf v256_optim_scale_inplace_f32 ((x (ptr f32 mut)) (n i64) (s f32)) -> i64)\n"
+       "(extern-leaf v256_optim_reduce_rows_f32 ((x (ptr f32)) (out (ptr f32 mut)) (rows i64) (cols i64) (op i64)) -> i64)\n"))
+
+;; ---- Suite ----
+
+;; All value checks in the current mode.
+(def- values! ((a Api) (stride i64)) -> i64 (!ffi !dyn)
+  (updates! a '(0 1 2 3 5 7 8 9 15 16 17 31 32 33 39 40 47 63 64 65 95 96 127 128 256 257 264 519 1031))
+  (each 0 4 (lambda ((op i64)) -> i64
+              (each 0 3 (lambda ((k i64)) -> i64 (odd! a op (nth k (hypers))) (shards! a op (nth k (hypers)))))))
+  (ranges! a) (clips! a) (sums! a) (extremes! a)
+  (sweeps! a stride))
+
+;; What the hardware offers, from the driver's own probe, which no setting but ALIEN_V256_ZERO_PROBE=1 can change.
+(def- cpu? ((so str)) -> bool !ffi
+  (let* ((lib (c-dlopen so 2)) (_ (must! (not (= lib 0)) (cat "dlopen " so))) (r (call0 (sym! lib "hw_probe"))))
+    (must! (fx= (c-dlclose lib) 0) "dlclose")
+    (and (fx= r 1) (not (env-1? "ALIEN_V256_ZERO_PROBE")))))
+
+;; Check the libraries in dir with the requested dispatch. A vector run repeats the value checks in scalar mode.
+(def- check-dir! ((dir str) (label str)) -> i64 (!io !ffi !fs-ro !dyn)
+  (let* ((so (cat dir "/k.so")) (cpu (cpu? so)) (a (api! so cpu)) (wide (api-wide a)) (vg (valgrind?)) (name (if wide "vector" "scalar"))
+         (stride (if vg 4999 1)))
+    (if (env-1? "ALIEN_V256_OPTIM_DISPATCH") (print (cat "[DISPATCH] " name))
+      (let ((mark (api! (cat dir "/mark.so") cpu)) (p (c-malloc 32768)))
+        (if wide 0 (progn (print (cat "[SKIP] vector checks: " (if cpu "ALIEN_NO_AVX2 is set" "no AVX2, FMA and F16C"))) 0))
+        (full-addresses! a) (rejects! a) (bad-hypers! a)
+        (load! p (+ p 8192) (+ p 16384) (+ p 24576) 40)
+        (snan-params! a p nil "hyper: ")
+        (c-free p)
+        (witness! mark)
+        (let ((count (values! a stride)))
+          (if vg (progn (print "[SKIP] forked signal probes under Valgrind") 0) (signals! a))
+          (edge-contracts! a)
+          (if wide (progn (witness! (mode! mark nil)) (let ((sa (mode! a nil))) (values! sa (if vg 4999 61)) (edge-contracts! sa))) 0)
+          (print (cat "[PASS] " label " " name " mode: updates, clipping, rows, spans, parameters, loops, "
+                      (if vg "a sample of the roots and " "all 2^24 roots and ") (str count) " hard quotients")))
+        (close! mark)))
+    (close! a)))
+
+;; Run a build step and show its output on failure.
+(def- run! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-timeout 120 nil argv ""))) (must! (fx= (at r 0) 0) (cat (str argv) ": " (at r 1) (at r 2))) (at r 1)))
+
+(def- source () -> str "ext/ml/rt_aln/cpu/simd/v256/simd_v256_optim.als")
+
+;; Compile an Alien-S file to an object at one level. extra holds further flags.
+(def- compile! ((alien str) (src str) (target str) (opt str) (obj str) (extra (list str))) -> str !exec
+  (run! (append (list alien "--file" src "--target" target opt "--allow-fp-simd" "--out-obj" obj) extra)))
+
+;; Path of the independent verifier.
+(def- verifier () -> str !exec (sh/getenv-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
+
+;; Link objects into a shared library without undefined symbols.
+(def- link! ((so str) (objs (list str))) -> str !exec
+  (run! (append (list "ld" "-shared" "-z" "defs" "-z" "noexecstack" "-o" so) objs)))
+
+;; Build k.so, from the kernels and the driver, and the marked copy, from one kernel source text.
+(def- build-dir! ((alien str) (src str) (opt str) (dir str)) -> str (!exec !fs !io)
+  (run! (list "mkdir" "-p" dir))
+  (write-file (cat dir "/k.als") src)
+  (write-file (cat dir "/driver.als") (driver))
+  (write-file (cat dir "/mark.als") (mark-source src (marks) 1))
+  (compile! alien (cat dir "/k.als") "x86-64-linux" opt (cat dir "/k.o") (list "--emit-leaf-sigs"))
+  (compile! alien (cat dir "/driver.als") "x86-64-linux" "-O2" (cat dir "/driver.o") nil)
+  (compile! alien (cat dir "/mark.als") "x86-64-linux" opt (cat dir "/mark.o") (list "--allow-static-mut"))
+  (link! (cat dir "/k.so") (list (cat dir "/k.o") (cat dir "/driver.o")))
+  (link! (cat dir "/mark.so") (list (cat dir "/mark.o")))
+  dir)
+
+;; Verify one release build twice, from the compiler's MIR and by --verify-ir. It may not import anything.
+(def- release! ((alien str) (target str) (opt str) (tmp str)) -> i64 (!exec !io !fs-ro)
+  (let* ((base (cat tmp "/release-" target opt)) (obj (cat base ".o")) (mir (cat base ".mir")))
+    (compile! alien (source) target opt obj (list "--verify-ir" "--ir-verify-bin" (verifier) "--emit-mir" mir))
+    (run! (list (verifier) "--target" target "--strict-unpriv" "--allow-fp-simd" "--air-file" mir "--obj-file" obj))
+    (must! (equal (run! (list "nm" "-u" obj)) "") "undefined symbols")
+    (if (null (sh/which "objdump")) (print "[SKIP] vzeroupper scan needs objdump")
+      (must! (clean-code? (s/split-lines (run! (list "objdump" "-d" "--no-show-raw-insn" obj))) nil) "SSE code behind YMM code"))
+    (compile! alien (source) target opt (cat base "-again.o") nil)
+    (must! (equal (code obj) (code (cat base "-again.o"))) "two builds differ")
+    (print (cat "[PASS] " target " " opt ": verified twice, reproducible, no import, no SSE code behind YMM code, "
+                (str (len (read-file obj))) " bytes"))
+    0))
+
+;; True if no leaf has an SSE instruction after a YMM one without vzeroupper in between, in address order.
+(def- clean-code? ((lines (list str)) (dirty bool)) -> bool
+  (if (null lines) t
+    (let* ((parts (s/split-str (car lines) "\t")) (op (if (null (cdr parts)) "" (nth 1 parts))))
+      (cond
+        ((equal op "") (clean-code? (cdr lines) (if (s/ends-with (car lines) ">:") nil dirty)))
+        ((s/starts-with op "vzeroupper") (clean-code? (cdr lines) nil))
+        ((s/contains op "%ymm") (clean-code? (cdr lines) t))
+        ((and dirty (s/contains op "%xmm") (not (s/starts-with op "v"))) nil)
+        (t (clean-code? (cdr lines) dirty))))))
+
+;; Run this suite in a fresh process on the libraries in dir, with more variables from env.
+(def- run-dir ((dir str) (env (list (pair str str)))) -> (vec any) (!exec !io !ffi)
+  (sh/exec-timeout 120 (append (list (cons "ALIEN_V256_OPTIM_DIR" dir) (cons "ALIEN_V256_OPTIM_FAULTS" "0") (cons "ALIEN_V256_OPTIM_BENCH" "0")) env)
+                   (list (car (sys-argv))) ""))
+
+;; Every value of the two switches in a fresh process.
+(def- dispatch-matrix! ((dir str)) -> i64 (!exec !io !ffi)
+  (let ((native (if (cpu? (cat dir "/k.so")) "vector" "scalar")))
+    (each 0 6 (lambda ((k i64)) -> i64
+      (let* ((off (nth k '("" "1" "yes" "0" "false" ""))) (zero (if (fx= k 5) "1" "0")) (want (if (fx= k 0) native "scalar"))
+             (r (run-dir dir (list (cons "ALIEN_NO_AVX2" off) (cons "ALIEN_V256_ZERO_PROBE" (if (env-1? "ALIEN_V256_ZERO_PROBE") "1" zero))
+                                   (cons "ALIEN_V256_OPTIM_DISPATCH" "1")))))
+        (must! (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "[DISPATCH] " want)))
+               (cat "dispatch: ALIEN_NO_AVX2='" off "' zero probe " zero ": " (at r 1) (at r 2))))))
+    (print (cat "[PASS] dispatch: empty ALIEN_NO_AVX2 gives " native " code; 1, yes, 0, false and ALIEN_V256_ZERO_PROBE=1 give scalar"))
+    0))
+
+;; ---- Planted faults ----
+
+;; Each fault replaces one expression in one leaf. want is the start of the check that must catch it, and scalar says that
+;; the check does not need AVX2. Value faults must fail a comparison of results, while witness faults only lose a vector
+;; loop and leave every result right.
+(def- faults () -> (list Fault)
+  (list
+    (make-fault "root-estimate" "optim-apply" "0x1f5fc000" "0x1f400000" "value: " nil)
+    (make-fault "root-coefficient" "optim-apply" "0x3f20001c" "0x3f210000" "value: " nil)
+    (make-fault "root-correction" "optim-apply" "(v256-fmadd-f32 (v256-fmadd-f32 r r c) h r)"
+      "(v256-fmadd-f32 (v256-fmadd-f32 r r c) half r)" "value: " nil)
+    (make-fault "root-unrefined" "optim-apply" "(h f32x8 (v256-fmadd-f32 h e h))"
+      "(h f32x8 (v256-mul-f32 h one))" "value: " nil)
+    (make-fault "quotient-estimate" "optim-apply" "0xff34ffcf" "0xff350000" "value: " nil)
+    (make-fault "quotient-coefficient" "optim-apply" "0x4005c39c" "0x4005c3a0" "value: " nil)
+    (make-fault "quotient-correction" "optim-apply" "(v256-fmadd-f32 (v256-fmadd-f32 d q x) y q)"
+      "(v256-fmadd-f32 (v256-fmadd-f32 d q x) half q)" "value: " nil)
+    (make-fault "slot-order" "optim-apply" "(v256-storeu-f32 den 128 d) (v256-storeu-f32 den 160 d)"
+      "(v256-storeu-f32 den 160 d) (v256-storeu-f32 den 128 d)" "value: " nil)
+    (make-fault "adam-vector-moment" "optim-moments" "(v256-mul-f32 c2 x)" "(v256-mul-f32 c1 x)" "value: " nil)
+    (make-fault "screen-off" "optim-screen" "(if (= (v256-movemask-i8 bad) 0) 1 0)"
+      "(if (>= (v256-movemask-i8 bad) 0) 1 0)" "witness: " nil)
+    (make-fault "screen-moment" "optim-screen" "0xd3800000" "0xff800000" "value: " nil)
+    (make-fault "screen-low" "optim-screen" "0x70000000" "0x7fffffff" "value: " nil)
+    (make-fault "screen-high" "optim-screen" "0x53800000" "0x7f7fffff" "value: " nil)
+    (make-fault "scalar-group" "optim-apply-scalar" "(f32* wd old)" "old" "value: " nil)
+    (make-fault "divisor-limits" "optim-divisor-ok" "(= (f32-ge eps 8.271806125530277e-25) 1)" "(= 1 1)" "witness: " nil)
+    (make-fault "adam-scalar" "optim-adam-scalar" "(f32* (f32-sqrt b) gain)" "(f32-sqrt b)" "value: " t)
+    (make-fault "rmsprop-decay" "optim-apply" "(v256-mul-f32 wd old)" "old" "value: " nil)
+    (make-fault "rmsprop-moment" "optim-squares" "(v256-mul-f32 wd (v256-loadu-f32 p i))" "wd" "value: " nil)
+    (make-fault "rmsprop-scalar" "optim-rms-scalar" "(f32* wd old)" "old" "value: " t)
+    (make-fault "sgd-vector" "optim-sgd-wide" "(v256-mul-f32 d w)" "(v256-mul-f32 d a)" "value: " nil)
+    (make-fault "sgd-zero-momentum" "optim-sgd-wide" "(= heavy 1)" "(>= heavy 0)" "value: " nil)
+    (make-fault "sgd-scalar" "optim-sgd-scalar" "(f32* mu (load-f32 m i))" "(load-f32 m i)" "value: " t)
+    (make-fault "lion-zero" "optim-lion-groups" "(zero i32x8 (v256-setzero-i256))"
+      "(zero i32x8 (v256-set1-i32 -1))" "value: " nil)
+    (make-fault "lion-nan" "optim-lion-groups" "0x7f800000" "0x7fffffff" "value: " nil)
+    (make-fault "lion-scalar" "optim-lion-scalar" "(f32* c2 x)" "(f32* c1 x)" "value: " t)
+    (make-fault "norm-accumulator" "optim-square-blocks" "(v256-add-f32 c d)" "(v256-add-f32 c c)" "value: " nil)
+    (make-fault "norm-high-lanes" "optim-square-blocks" "(v256-slli-i64 (v256-srli-i64 s 32) 29)"
+      "(v256-srli-i64 (v256-slli-i64 s 32) 3)" "value: " nil)
+    (make-fault "norm-underflow" "optim-square-blocks" "(!= (v256-movemask-i8 (v256-cmpgt-i32 top (v256-cast-f32->i256 (v256-setzero-f32)))) 0)"
+      "(= i -1)" "witness: norm below 2^-40" nil)
+    (make-fault "norm-overflow" "optim-square-blocks" "0x5d000000" "0x7f000000" "value: " nil)
+    (make-fault "norm-scalar" "optim-square-scalar" "(f64* v v)" "(f64-abs v)" "value: " t)
+    (make-fault "scale-factor" "optim-scale-wide" "(v256-loadu-f32 x (+ i 8))" "(v256-loadu-f32 x i)" "value: " nil)
+    (make-fault "scale-scalar" "optim-scale-scalar" "(f32* (load-f32 x i) s)" "(load-f32 x i)" "value: " t)
+    (make-fault "sum-error-bound" "optim-row-sum-wide" "2.220446049250313e-16" "2.220446049250313e-19" "value: " nil)
+    (make-fault "sum-exact-limit" "optim-row-sum-wide" "925) 52)" "990) 52)" "value: " nil)
+    (make-fault "sum-sign" "optim-sum-block" "(v256-and-i256 w sign)" "(v256-and-i256 v sign)" "value: " nil)
+    (make-fault "sum-tail" "optim-sum-block" "(set! v (v256-and-i256 v rest))" "(set! v (v256-and-i256 v v))" "value: " nil)
+    (make-fault "sum-scalar" "optim-row-sum" "(f32->f64 (load-f32 x i))" "(f32->f64 (f32-abs (load-f32 x i)))" "value: " t)
+    (make-fault "extreme-nan" "optim-row-extreme-wide" "(> below 0xff800000)" "(> below 0xffffffff)" "value: " nil)
+    (make-fault "extreme-key" "optim-keys" "(v256-srli-i32 (v256-cmpgt-i32 (v256-setzero-i256) v) 1)"
+      "(v256-setzero-i256)" "value: " nil)
+    (make-fault "extreme-last-group" "optim-keys" "(while (< i end)" "(while (<= i last)" "value: " nil)
+    (make-fault "extreme-scalar" "optim-row-extreme" "(bit-and (f32->bits a) (f32->bits v))" "(f32->bits a)" "value: " t)
+    (make-fault "count-limit" "optim-spans" "1073741824" "1073741825" "span: " t)
+    (make-fault "count-too-low" "v256_optim_scale_inplace_f32" "1073741824" "1073741823" "span: " t)
+    (make-fault "third-pair" "optim-spans" "(= (call-leaf optim-apart b bytes c bytes) 1)" "(= 1 1)" "span: " t)
+    (make-fault "fourth-span" "v256_optim_check_overlap" "(= (call-leaf optim-span d bytes) 1)" "(= 1 1)" "span: " t)
+    (make-fault "last-word" "optim-apart" "(u>= a (+ b bn))" "(u>= (+ a 4) (+ b bn))" "span: " t)
+    (make-fault "span-wrap" "optim-span" "(u>= (+ a bytes) a)" "(!= a 1)" "span: " t)
+    (make-fault "bad-beta" "v256_optim_lion_step_f32" "(u>= (f64->bits b2) 0x3ff0000000000000)"
+      "(u> (f64->bits b2) 0x3ff0000000000000)" "hyper: " t)
+    (make-fault "bad-eps" "v256_optim_rmsprop_step_f32" "(u>= (- (f32->bits eps) 1) 0x7f7fffff)"
+      "(u>= (f32->bits eps) 0x7f800000)" "hyper: " t)
+    (make-fault "step-overflow" "v256_optim_adamw_step_f32" "(= (f64-ge rate (f64* 3.4028235677973366e38 (f32->f64 bc1))) 1)"
+      "(= 1 0)" "hyper: " t)
+    (make-fault "float-lr-check" "v256_optim_sgd_momentum_f32" "(and (u> (f32->bits lr) 0x7f7fffff) (!= (f32->bits lr) 0x80000000))"
+      "(= (f32-ge lr 0.0) 0) (= (f32-le lr 3.4028234663852886e38) 0)" "trap: " t)
+    (make-fault "sum-overflow" "optim-row-sum-wide" "(= (f64-lt (f64+ (f64-abs sum) err) 3.4028235677973366e38) 1)"
+      "(= 1 1)" "trap: " nil)
+    (make-fault "early-vectors" "v256_optim_has_avx2" "(return (if (cpu-has-avx2-fma) 1 0))" "(return 1)" "dispatch: " t)
+    (make-fault "lost-adam-loop" "v256_optim_adamw_step_f32" "(>= n 32)" "(>= n 1032)" "witness: " nil)
+    (make-fault "lost-rmsprop-loop" "v256_optim_rmsprop_step_f32" "(>= n 32)" "(>= n 1032)" "witness: " nil)
+    (make-fault "lost-sgd-loop" "v256_optim_sgd_momentum_f32" "(>= n 8)" "(>= n 1032)" "witness: " nil)
+    (make-fault "lost-lion-loop" "v256_optim_lion_step_f32" "(>= n 8)" "(>= n 1032)" "witness: " nil)
+    (make-fault "lost-norm-loop" "v256_optim_l2_norm_sq_f32" "(>= n 32)" "(>= n 1032)" "witness: " nil)
+    (make-fault "lost-scale-loop" "v256_optim_scale_inplace_f32" "(>= n 8)" "(>= n 1032)" "witness: " nil)
+    (make-fault "lost-row-loops" "v256_optim_reduce_rows_f32" "(if (= op 0) 96 40)" "50000" "witness: " nil)
+    (make-fault "sum-always-falls-back" "optim-row-sum-wide" "(< top 0x7f800000)" "(< top 0)" "witness: " nil)
+    (make-fault "limit-adam-lr" "v256_optim_adamw_step_f32" "(u> (f32->bits lr) 0x7f7fffff)" "(u>= (f32->bits lr) 0x7f7fffff)" "limit: AdamW lr" t)
+    (make-fault "limit-adam-wd" "v256_optim_adamw_step_f32" "(u> (f32->bits wd) 0x7f7fffff)" "(u>= (f32->bits wd) 0x7f7fffff)" "limit: AdamW wd" t)
+    (make-fault "limit-adam-b1" "v256_optim_adamw_step_f32" "(u>= (f64->bits b1) 0x3ff0000000000000)" "(u>= (f64->bits b1) 0x3fefffffffffffff)" "limit: AdamW b1" t)
+    (make-fault "limit-adam-b2" "v256_optim_adamw_step_f32" "(u>= (f64->bits b2) 0x3ff0000000000000)" "(u>= (f64->bits b2) 0x3fefffffffffffff)" "limit: AdamW b2" t)
+    (make-fault "limit-adam-eps" "v256_optim_adamw_step_f32" "(u>= (- (f32->bits eps) 1) 0x7f7fffff)" "(u>= (- (f32->bits eps) 1) 0x7f7ffffe)" "limit: AdamW eps" t)
+    (make-fault "limit-adam-least-eps" "v256_optim_adamw_step_f32" "(u>= (- (f32->bits eps) 1) 0x7f7fffff)" "(u>= (- (f32->bits eps) 2) 0x7f7ffffe)" "limit: AdamW least eps" t)
+    (make-fault "limit-rms-lr" "v256_optim_rmsprop_step_f32" "(u> (f32->bits lr) 0x7f7fffff)" "(u>= (f32->bits lr) 0x7f7fffff)" "limit: RMSProp lr" t)
+    (make-fault "limit-rms-wd" "v256_optim_rmsprop_step_f32" "(u> (f32->bits wd) 0x7f7fffff)" "(u>= (f32->bits wd) 0x7f7fffff)" "limit: RMSProp wd" t)
+    (make-fault "limit-rms-alpha" "v256_optim_rmsprop_step_f32" "(u>= (f64->bits alpha) 0x3ff0000000000000)" "(u>= (f64->bits alpha) 0x3fefffffffffffff)" "limit: RMSProp alpha" t)
+    (make-fault "limit-rms-eps" "v256_optim_rmsprop_step_f32" "(u>= (- (f32->bits eps) 1) 0x7f7fffff)" "(u>= (- (f32->bits eps) 1) 0x7f7ffffe)" "limit: RMSProp eps" t)
+    (make-fault "limit-rms-least-eps" "v256_optim_rmsprop_step_f32" "(u>= (- (f32->bits eps) 1) 0x7f7fffff)" "(u>= (- (f32->bits eps) 2) 0x7f7ffffe)" "limit: RMSProp least eps" t)
+    (make-fault "limit-sgd-lr" "v256_optim_sgd_momentum_f32" "(u> (f32->bits lr) 0x7f7fffff)" "(u>= (f32->bits lr) 0x7f7fffff)" "limit: SGD lr" t)
+    (make-fault "limit-sgd-wd" "v256_optim_sgd_momentum_f32" "(u> (f32->bits wd) 0x7f7fffff)" "(u>= (f32->bits wd) 0x7f7fffff)" "limit: SGD wd" t)
+    (make-fault "limit-lion-lr" "v256_optim_lion_step_f32" "(u> (f32->bits lr) 0x7f7fffff)" "(u>= (f32->bits lr) 0x7f7fffff)" "limit: Lion lr" t)
+    (make-fault "limit-lion-b1" "v256_optim_lion_step_f32" "(u>= (f64->bits b1) 0x3ff0000000000000)" "(u>= (f64->bits b1) 0x3fefffffffffffff)" "limit: Lion b1" t)
+    (make-fault "limit-lion-b2" "v256_optim_lion_step_f32" "(u>= (f64->bits b2) 0x3ff0000000000000)" "(u>= (f64->bits b2) 0x3fefffffffffffff)" "limit: Lion b2" t)
+    (make-fault "limit-sgd-mu" "v256_optim_sgd_momentum_f32" "(u> (f32->bits mu) 0x3f800000)" "(u>= (f32->bits mu) 0x3f800000)" "limit: SGD mu" t)
+    (make-fault "limit-adam-decay" "v256_optim_adamw_step_f32" "-3.4028235677973366e38" "-3.4028234663852886e38" "limit: AdamW decay" t)
+    (make-fault "limit-lion-decay" "v256_optim_lion_step_f32" "-3.4028235677973366e38" "-3.4028234663852886e38" "limit: Lion decay" t)
+    (make-fault "limit-scale" "v256_optim_scale_inplace_f32" "(u> (f32->bits s) 0x7f7fffff)" "(u>= (f32->bits s) 0x7f7fffff)" "limit: scale" t)
+    (make-fault "scale-8-cutoff" "v256_optim_scale_inplace_f32" "(>= n 8)" "(>= n 32)" "witness: " nil)
+    (make-fault "divisor-eps-hi" "optim-divisor-ok" "1048576.0" "524288.0" "witness: AdamW max eps" nil)
+    (make-fault "divisor-eps-over" "optim-divisor-ok" "1048576.0" "2097152.0" "witness: AdamW eps above 2^20" nil)
+    (make-fault "divisor-eps-under" "optim-divisor-ok" "8.271806125530277e-25" "8.271805632492211e-25" "witness: AdamW eps below 2^-80" nil)
+    (make-fault "divisor-gain-hi" "optim-divisor-ok" "1024.0" "512.0" "witness: AdamW max gain" nil)
+    (make-fault "norm-high-in" "optim-square-blocks" "0x5d000000" "0x5cffffff" "witness: norm 2^59" nil)
+    (make-fault "norm-high-out" "optim-square-blocks" "0x5d000000" "0x5d000001" "witness: norm above 2^59" nil)
+    (make-fault "norm-low-in" "optim-square-blocks" "0x2b7fffff" "0x2b800000" "witness: norm 2^-40" nil)
+    (make-fault "norm-low-out" "optim-square-blocks" "0x2b7fffff" "0x2b7ffffe" "witness: norm below 2^-40" nil)
+    (make-fault "lion-wd-max" "v256_optim_lion_step_f32" "(u> (f32->bits wd) 0x7f7fffff)" "(u>= (f32->bits wd) 0x7f7fffff)" "limit: Lion wd" t)
+    (make-fault "adamw-decay-narrow" "v256_optim_adamw_step_f32" "-3.4028235677973366e38" "-3.4028235e38" "limit: AdamW decay max exact" t)
+    (make-fault "lion-decay-narrow" "v256_optim_lion_step_f32" "-3.4028235677973366e38" "-3.4028235e38" "limit: Lion decay max exact" t)
+    (make-fault "adamw-decay-wide" "v256_optim_adamw_step_f32" "-3.4028235677973366e38" "-3.5e38" "hyper: overflowing coefficient" t)
+    (make-fault "lion-decay-wide" "v256_optim_lion_step_f32" "-3.4028235677973366e38" "-3.5e38" "hyper: overflowing coefficient" t)
+    (make-fault "adamw-rate-wide" "v256_optim_adamw_step_f32" "(f64* 3.4028235677973366e38" "(f64* 3.5e38" "hyper: overflowing coefficient" t)))
+
+;; Replace the one occurrence of old in the body of the named leaf.
+(def- mutate ((src str) (leaf str) (old str) (new str)) -> str
+  (let* ((private (cat "\n(def- " leaf " ")) (head (if (s/contains src private) private (cat "\n(def " leaf " ")))
+         (p (s/split-str src head)))
+    (must! (fx= (len p) 2) (cat "fault: one definition of " leaf))
+    (let* ((body (nth 1 p)) (gap (s/index-of body "\n;; ")) (end (if (fx< gap 0) (len body) gap)) (parts (s/split-str (sub body 0 end) old)))
+      (must! (fx= (len parts) 2) (cat "fault: one place for " old " in " leaf))
+      (cat (car p) head (car parts) new (nth 1 parts) (sub body end (len body))))))
+
+;; Little-endian integer of n bytes at i.
+(def- le ((b str) (i i64) (n i64)) -> i64
+  (if (fx= n 0) 0 (fx+ (at b i) (fx* 256 (le b (fx+ i 1) (fx- n 1))))))
+
+;; Bytes of the .text section of an ELF64 object.
+(def- code ((path str)) -> str !fs-ro
+  (let* ((b (read-file path)) (sh (le b 40 6)) (names (le b (fx+ sh (fx+ 24 (fx* 64 (le b 62 2)))) 6)))
+    (text-section b sh names 0 (le b 60 2))))
+
+;; Find the section named .text among n section headers.
+(def- text-section ((b str) (sh i64) (names i64) (i i64) (n i64)) -> str
+  (must! (fx< i n) "fault: object without code")
+  (let* ((h (fx+ sh (fx* 64 i))) (name (fx+ names (le b h 4))) (off (le b (fx+ h 24) 6)))
+    (if (and (equal (sub b name (fx+ name 5)) ".text") (fx= (at b (fx+ name 5)) 0))
+      (sub b off (fx+ off (le b (fx+ h 32) 6)))
+      (text-section b sh names (fx+ i 1) n))))
+
+;; The faults whose checks do not need AVX2.
+(def- scalar-faults ((fs (list Fault))) -> (list Fault)
+  (cond ((null fs) nil) ((fault-scalar (car fs)) (cons (car fs) (scalar-faults (cdr fs)))) (t (scalar-faults (cdr fs)))))
+
+;; Build and run each fault, print its fate and return how many were not caught.
+(def- survivors! ((alien str) (tmp str) (src str) (base str) (fs (list Fault)) (env (fn (bool) (list (pair str str)))) (bad i64))
+  -> i64 (!exec !fs !fs-ro !io !ffi !dyn)
+  (if (null fs) bad
+    (let* ((f (car fs)) (dir (cat tmp "/" (fault-id f))) (src2 (mutate src (fault-leaf f) (fault-old f) (fault-new f)))
+           (changed (not (equal base (code (cat (build-dir! alien src2 "-O2" dir) "/k.o"))))) (r (run-dir dir (funcall env (fault-scalar f))))
+           (caught (and (fx= (at r 0) 1) (s/contains (at r 2) (cat "simd_v256_optim: " (fault-want f)))))
+           (why (if (equal (at r 2) "") "no check failed" (s/trim (car (s/split-lines (at r 2)))))))
+      (print (cat (if (and changed caught) "[KILLED] " "[SURVIVED] ") (fault-id f) ": " (if changed why "same code")))
+      (survivors! alien tmp src base (cdr fs) env (if (and changed caught) bad (fx+ bad 1))))))
+
+;; Every fault must build to different code and fail the check it names. An edit without effect must change nothing.
+;; Without AVX2, only faults in scalar and shared code can run.
+(def- run-faults! ((alien str) (tmp str)) -> i64 (!exec !fs !fs-ro !io !ffi !dyn)
+  (let* ((src (read-file (source))) (base (code (cat (build-dir! alien src "-O2" (cat tmp "/base")) "/k.o")))
+         (wide (and (cpu? (cat tmp "/base/k.so")) (not (policy-off?)))) (all (faults)) (fs (if wide all (scalar-faults all)))
+         (env (lambda ((scalar bool)) -> (list (pair str str)) (list (cons "ALIEN_NO_AVX2" (if (or scalar (not wide)) "1" "")))))
+         (same (mutate src "optim-moments" "(set! i (+ i 8))" "(set! i (+ 8 i))"))
+         (noop (code (cat (build-dir! alien same "-O2" (cat tmp "/noop")) "/k.o"))))
+    (must! (equal base noop) "fault: the edit without effect changed the code")
+    (each 0 2 (lambda ((k i64)) -> i64
+      (let ((r (run-dir (cat tmp "/noop") (funcall env (fx= k 1)))))
+        (must! (fx= (at r 0) 0) (cat "fault: the edit without effect failed: " (at r 1) (at r 2))))))
+    (print "[PASS] an edit without effect gives the same code and passes")
+    (if wide 0 (progn (print (cat "[SKIP] " (str (fx- (len all) (len fs))) " faults in vector code")) 0))
+    (let ((bad (survivors! alien tmp src base fs env 0)))
+      (must! (fx= bad 0) (cat "fault: " (str bad) " of " (str (len fs)) " not caught")))
+    (print (cat "[PASS] " (str (len fs)) "/" (str (len fs)) " planted faults changed the code and failed their own checks"))
+    0))
+
+;; ---- Benchmark ----
+
+;; A leaf that calls one kernel on slices lo to hi, so that no FFI cost enters the timed loop. The words of ctx are the
+;; operation, the arm (0 vector, 1 scalar, 2 AVX-512 module), the slice length and the p, g, m, v and out addresses.
+;; The caller sets the dispatch word for arms 0 and 1. Pool workers can arrive with dirty upper vector halves, which slow
+;; all SSE code, so each run starts with vzeroupper, which the compiler adds to the AVX2 leaf.
+(def- bench-driver () -> str
+  (cat (externs)
+       "(extern-leaf v512_adamw_step_f32 ((p (ptr f32 mut)) (g (ptr f32)) (m (ptr f32 mut)) (v (ptr f32 mut)) (n i64)\n"
+       "  (lr f32) (b1 f64) (b2 f64) (eps f32) (wd f32) (bc1 f32) (bc2 f32)) -> i64)\n"
+       "(extern-leaf v512_sgd_momentum_f32 ((p (ptr f32 mut)) (g (ptr f32)) (m (ptr f32 mut)) (n i64) (lr f32) (mu f32) (wd f32)) -> i64)\n"
+       "(extern-leaf v512_l2_norm_sq_f32 ((x (ptr f32)) (n i64) (out (ptr f64 mut))) -> i64)\n"
+       "(extern-leaf v512_scale_inplace_f32 ((x (ptr f32 mut)) (n i64) (s f32)) -> i64)\n"
+       "(extern-leaf v512_reduce_rows_f32 ((x (ptr f32)) (out (ptr f32 mut)) (rows i64) (cols i64) (op i64)) -> i64)\n"
+       "(def- cell ((a i64)) -> (values (ptr f32 mut) i64) (return (values a 0)))\n"
+       "(def- wide-cell ((a i64)) -> (values (ptr f64 mut) i64) (return (values a 0)))\n"
+       "(def- clean () -> i64 (attrs avx2-fma) (return (f32->bits (v256-hsum-f32 (v256-setzero-f32)))))\n"
+       "(def bench_init () -> i64 (cpu-features-init! 0) (return 0))\n"
+       "(def bench_arm ((arm i64)) -> i64 (return (call-leaf v256_optim_init arm)))\n"
+       "(def bench_run ((lo i64) (hi i64) (ctx (ptr i64))) -> i64\n"
+       "  (let ((op i64 (ptr-load-i64 ctx 0)) (arm i64 (ptr-load-i64 ctx 1)) (n i64 (ptr-load-i64 ctx 2)) (k i64 lo) (bad i64 0))\n"
+       "    (if (cpu-has-avx2-fma) (call-leaf clean))\n"
+       "      (while (< k hi)\n"
+       "        (let ((o i64 (* 4 (* k n))) (rc i64 0))\n"
+       "          (let-mv ((p (ptr f32 mut)) (_a i64)) (call-leaf cell (+ o (ptr-load-i64 ctx 3)))\n"
+       "          (let-mv ((g (ptr f32 mut)) (_b i64)) (call-leaf cell (+ o (ptr-load-i64 ctx 4)))\n"
+       "          (let-mv ((m (ptr f32 mut)) (_c i64)) (call-leaf cell (+ o (ptr-load-i64 ctx 5)))\n"
+       "          (let-mv ((v (ptr f32 mut)) (_d i64)) (call-leaf cell (+ o (ptr-load-i64 ctx 6)))\n"
+       "          (let-mv ((w (ptr f64 mut)) (_e i64)) (call-leaf wide-cell (+ (* 8 k) (ptr-load-i64 ctx 7)))\n"
+       "          (let-mv ((r (ptr f32 mut)) (_f i64)) (call-leaf cell (+ (* 8 k) (ptr-load-i64 ctx 7)))\n"
+       "            (cond\n"
+       "              ((= op 0) (if (= arm 2)\n"
+       "                (set! rc (call-leaf v512_adamw_step_f32 p g m v n 0.0009765625 0.9 0.999 1.0e-8 0.01 0.271 0.002997))\n"
+       "                (set! rc (call-leaf v256_optim_adamw_step_f32 p g m v n 0.0009765625 0.9 0.999 1.0e-8 0.01 0.271\n"
+       "                                                                0.002997))))\n"
+       "              ((= op 1) (set! rc (call-leaf v256_optim_rmsprop_step_f32 p g v n 0.0009765625 0.999 1.0e-8 0.01)))\n"
+       "              ((= op 2) (if (= arm 2) (set! rc (call-leaf v512_sgd_momentum_f32 p g m n 0.0009765625 0.9 0.01))\n"
+       "                (set! rc (call-leaf v256_optim_sgd_momentum_f32 p g m n 0.0009765625 0.9 0.01))))\n"
+       "              ((= op 3) (set! rc (call-leaf v256_optim_lion_step_f32 p g m n 0.0009765625 0.9 0.999 0.01)))\n"
+       "              ((= op 4) (if (= arm 2) (set! rc (call-leaf v512_l2_norm_sq_f32 g n w))\n"
+       "                (set! rc (call-leaf v256_optim_l2_norm_sq_f32 g n w))))\n"
+       "              ((= op 5) (if (= arm 2) (set! rc (call-leaf v512_scale_inplace_f32 p n 0.273))\n"
+       "                (set! rc (call-leaf v256_optim_scale_inplace_f32 p n 0.273))))\n"
+       "              (else (if (= arm 2) (set! rc (call-leaf v512_reduce_rows_f32 g r 1 n (- op 6)))\n"
+       "                (set! rc (call-leaf v256_optim_reduce_rows_f32 g r 1 n (- op 6)))))))))))) \n"
+       "          (set! bad (bit-or bad rc)))\n"
+       "        (set! k (+ k 1)))\n"
+       "      (return (if (= bad 0) 1 0))))\n"
+       "(def- put-all ((a i64) (b i64) (lo i64) (hi i64) (fresh i64)) -> i64\n"
+       "  (let-mv ((d (ptr f32 mut)) (_a i64)) (call-leaf cell a) (let-mv ((s (ptr f32 mut)) (_b i64)) (call-leaf cell b)\n"
+       "    (while (< lo hi)\n"
+       "      (put-f32! d lo (if (= fresh 1) (bits->f32 0xffffffff) (load-f32 s lo)))\n"
+       "      (set! lo (+ lo 1)))))\n"
+       "  (return 0))\n"
+       "(def bench_refresh ((lo i64) (hi i64) (ctx (ptr i64))) -> i64\n"
+       "  (let ((n i64 (ptr-load-i64 ctx 2)) (init i64 (ptr-load-i64 ctx 8)) (bytes i64 (ptr-load-i64 ctx 9)) (k i64 0))\n"
+       "    (while (< k 4)\n"
+       "      (call-leaf put-all (ptr-load-i64 ctx (+ k 3)) init (* lo n) (* hi n) 1)\n"
+       "      (call-leaf put-all (ptr-load-i64 ctx (+ k 3)) (+ init (* k bytes)) (* lo n) (* hi n) 0)\n"
+       "      (set! k (+ k 1)))\n"
+       "    (call-leaf put-all (ptr-load-i64 ctx 7) init (* 2 lo) (* 2 hi) 1)\n"
+       "    (return 1)))\n"))
+
+(def- bench-name ((op i64)) -> str
+  (nth op '("AdamW" "RMSProp" "SGD" "Lion" "norm" "scale" "row sum" "row max" "row min")))
+
+;; Run a driver leaf over all slices on the pool.
+(def- dispatch! ((pool any) (count i64) (f int) (ctx int) (label str)) -> i64 (!actors !ffi !try !dyn)
+  (let ((r (tp/cpu-parallel-for-c! pool count 1 f ctx))) (must! (eq (car r) 'ok) (cat "bench: " label " failed: " (str r)))))
+
+;; Time one run of arm. Before it, the same threads fill every buffer with NaN and restore the inputs, so that no
+;; earlier run can satisfy the check. After it, every byte must match the arm's reference.
+(def- timed! ((pool any) (lib int) (ctx int) (ref int) (bytes i64) (count i64) (arm i64) (label str))
+  -> i64 (!io !actors !ffi !try !dyn)
+  (let ((run (sym! lib "bench_run")))
+    (dispatch! pool count (sym! lib "bench_refresh") ctx label)
+    (ffi-write-i64 ctx 8 arm)
+    (set-arm! lib arm)
+    (let* ((t0 (sys-time-ns)) (_ (dispatch! pool count run ctx label)) (ns (fx- (sys-time-ns) t0)))
+      (each 0 5 (lambda ((k i64)) -> i64
+        (must! (ffi-memeq (ffi-read-i64-fx ctx (fx* 8 (fx+ 3 k))) 0 (+ ref (fx* (fx+ k (fx* 5 arm)) bytes)) 0 bytes)
+               (cat "bench: " label " output changed"))))
+      ns)))
+
+;; Select vector or scalar code for the next run. The AVX-512 module ignores it.
+(def- set-arm! ((lib int) (arm i64)) -> i64 !ffi
+  (if (fx< arm 2) (must! (fx= (call1 (sym! lib "bench_arm") arm) 0) "bench: arm") 0))
+
+(def- best ((xs (list i64))) -> i64 (car (s/sort-i64s xs)))
+
+;; Interleave the three arms over the rounds and return their times.
+(def- rounds! ((run (fn (i64) i64 (!io !actors !ffi !try !dyn))) (arms i64) (i i64) (a (list i64)) (b (list i64)) (c (list i64)))
+  -> (vec i64) (!io !actors !ffi !try !dyn)
+  (if (fx= i 11) (vec (best a) (best b) (best c))
+    (let* ((flip (fx= (fxand i 1) 0)) (x (if flip (funcall run 0) 0)) (y (funcall run 1)) (z (if (fx= arms 3) (funcall run 2) 1))
+           (x (if flip x (funcall run 0))))
+      (rounds! run arms (fx+ i 1) (cons x a) (cons y b) (cons z c)))))
+
+;; Hundredths as text.
+(def- ratio ((a i64) (b i64)) -> str
+  (let ((r (fx/ (fx* 100 a) b))) (cat (str (fx/ r 100)) (if (fx< (fxmod r 100) 10) ".0" ".") (str (fxmod r 100)) "x")))
+
+;; Benchmark one kernel and slice length on one pool. Bulk vector runs on 1 thread must beat both scalar arms, except
+;; for row sums below 96 columns, which share the scalar loop.
+(def- bench-case! ((pool any) (threads i64) (lib int) (op i64) (n i64) (count i64)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((cells (fx* n count)) (bytes (fx* 8 (fx/ (fx+ cells 1) 2))) (bytes (if (fx< bytes (fx* 8 count)) (fx* 8 count) bytes))
+         (init (c-malloc (fx* 4 bytes))) (work (c-malloc (fx* 5 (fx+ bytes 4096)))) (ref (c-malloc (fx* 15 bytes))) (ctx (c-malloc 80))
+         (arms (if (or (fx= op 1) (fx= op 3)) 2 3)) (label (cat (bench-name op) " n=" (str n) " " (str threads) "T")))
+    (ffi-write-i64 ctx 0 op) (ffi-write-i64 ctx 16 n) (ffi-write-i64 ctx 64 init) (ffi-write-i64 ctx 72 bytes)
+    (each 0 5 (lambda ((k i64)) -> i64 (ffi-write-i64 ctx (fx* 8 (fx+ 3 k)) (+ work (fx* k (fx+ bytes 4096)))) 0))
+    (ffi-memset init 0 (fx* 4 bytes))
+    (ffi-memset work 255 (fx* 5 (fx+ bytes 4096)))
+    (load! init (+ init bytes) (+ init (fx* 2 bytes)) (+ init (fx* 3 bytes)) cells)
+    ;; Untimed reference runs, each checked against the f64 expectations.
+    (each 0 arms (lambda ((arm i64)) -> i64
+      (dispatch! pool count (sym! lib "bench_refresh") ctx label)
+      (ffi-write-i64 ctx 8 arm)
+      (set-arm! lib arm)
+      (dispatch! pool count (sym! lib "bench_run") ctx label)
+      (bench-check! ctx op arm n count label)
+      (each 0 5 (lambda ((k i64)) -> i64
+        (ffi-memcpy (+ ref (fx* (fx+ k (fx* 5 arm)) bytes)) (ffi-read-i64-fx ctx (fx* 8 (fx+ 3 k))) bytes) 0))))
+    (let* ((t (rounds! (lambda ((arm i64)) -> i64 (timed! pool lib ctx ref bytes count arm label)) arms 0 nil nil nil))
+           (x (at t 0)) (y (at t 1)) (z (at t 2)))
+      (print (cat "[BENCH] " label ": " (str (fx/ x count)) " ns; own scalar " (ratio y x)
+                  (if (fx= arms 3) (cat ", v512 fallback " (ratio z x)) "")))
+      (if (and (fx= threads 1) (fx>= n 64) (not (and (fx= op 6) (fx< n 96))))
+        (must! (and (fx> y x) (or (fx= arms 2) (fx> z x))) (cat "bench: no speedup for " label)) 0))
+    (c-free init) (c-free work) (c-free ref) (c-free ctx)
+    0))
+
+;; Compare one arm's outputs with the f64 expectations.
+(def- bench-check! ((ctx int) (op i64) (arm i64) (n i64) (count i64) (label str)) -> i64 (!ffi !dyn)
+  (let* ((buf (lambda ((k i64)) -> i64 (ffi-read-i64-fx ctx (fx* 8 (fx+ 3 k)))))
+         (p (funcall buf 0)) (g (funcall buf 1)) (m (funcall buf 2)) (v (funcall buf 3)) (out (funcall buf 4))
+         (h (car (hypers))) (vector (fx= arm 0)))
+    (each 0 count (lambda ((k i64)) -> i64
+      (let ((lo (fx* k n)))
+        (cond
+          ((fx< op 4)
+           (each lo (fx+ lo n) (lambda ((i i64)) -> i64
+             (let ((w (expect op (sample i 1) (sample i 57) (sample i 143) (f32-round (f64+ 0.125 (absf (sample i 70)))) h)))
+               (must! (and (f64= (f@ p i) (at w 0)) (f64= (f@ m i) (at w 1)) (f64= (f@ v i) (at w 2))) (cat "bench: " label " value"))))))
+          ((fx= op 4)
+           (let ((want (squares (+ g (fx* 4 lo)) 0 n 0.0)))
+             (must! (at-most (absf (f64- (ffi-read-f64 out (fx* 8 k)) want)) (if vector (f64* 1.0e-6 want) 0.0))
+                    (cat "bench: " label " value"))))
+          ((fx= op 5)
+           (each lo (fx+ lo n) (lambda ((i i64)) -> i64
+             (must! (f64= (f@ p i) (mul32 (sample i 1) (f32-round 0.273))) (cat "bench: " label " value")))))
+          (t (must! (fx= (u@ out (fx* 2 k)) (fold-bits g lo (fx+ lo n) (fx- op 6))) (cat "bench: " label " value")))))))))
+
+;; Time all kernels at small and bulk lengths on 1 thread, and at bulk lengths on 8.
+(def- bench! ((alien str) (dir str)) -> i64 (!io !exec !fs !actors !ffi !try !dyn)
+  (let ((bench (cat dir "/bench")))
+    (must! (fx= (c-setenv "ALIEN_NO_AVX512" "1" 1) 0) "setenv")
+    (write-file (cat bench ".als") (bench-driver))
+    (compile! alien (cat bench ".als") "x86-64-linux" "-O2" (cat bench ".o") nil)
+    (compile! alien (source) "x86-64-linux" "-O2" (cat dir "/v256.o") (list "--emit-leaf-sigs"))
+    (compile! alien "ext/ml/rt_aln/cpu/simd_v512_optim.als" "x86-64-linux" "-O2" (cat dir "/v512.o") (list "--emit-leaf-sigs"))
+    (link! (cat bench ".so") (list (cat bench ".o") (cat dir "/v256.o") (cat dir "/v512.o")))
+    (let* ((lib (c-dlopen (cat bench ".so") 2)) (_ (must! (not (= lib 0)) "dlopen bench"))
+           (_ (call0 (sym! lib "bench_init"))) (one (tp/cpu-pool-create 1)) (eight (tp/cpu-pool-create 8)))
+      (must! (and (fx= (tp/cpu-pool-threads one) 1) (fx= (tp/cpu-pool-threads eight) 8)) "pool width")
+      (print "[BENCH] best of 11 interleaved unpinned rounds at -O2; ns per call; ratios are other time / vector time")
+      (each 0 9 (lambda ((op i64)) -> i64
+        (each 0 26 (lambda ((k i64)) -> i64
+          (let ((n (nth k '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 24 31 32 33 39 40 48 96 103))))
+            (bench-case! one 1 lib op n (fx/ 4096 n)))))
+        (each 0 3 (lambda ((k i64)) -> i64
+          (let ((n (nth k '(64 4096 262144))) (count (nth k '(1024 32 2))))
+            (bench-case! one 1 lib op n count)
+            (bench-case! eight 8 lib op n (fx* 8 count)))))))
+      (tp/cpu-pool-destroy! one) (tp/cpu-pool-destroy! eight)
+      (must! (fx= (c-dlclose lib) 0) "dlclose bench")
+      (print "[PASS] benchmark: every timed run started from NaN and matched its verified reference")
+      0)))
+
+;; Build and check every optimization level, or run the requested extra mode.
+(def main () -> i64 (!io !exec !fs !fs-ro !actors !ffi !try !dyn)
+  (let ((alien (or (sh/getenv "ALIEN_BIN") (sh/getenv "ALIEN") "build/alien")) (dir (sh/getenv "ALIEN_V256_OPTIM_DIR")))
+    (cond
+      ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] simd_v256_optim needs x86-64 Linux") 0)
+      ((stringp dir) (c-prctl 4 0 0 0 0) (check-dir! dir "prebuilt"))
+      ((or (not (sh/exec-p alien)) (null (sh/which "ld")) (null (sh/which "nm")))
+       (print "[SKIP-SUITE] simd_v256_optim needs alien, ld and nm") 0)
+      (t (sh/with-temp-dir "simd-v256-optim" (lambda ((tmp str)) -> i64
+           (each 0 6 (lambda ((k i64)) -> i64
+             (release! alien (if (fx< k 3) "x86-64-linux" "x86-64-none") (nth (fxmod k 3) '("-O1" "-O2" "-Os")) tmp)))
+           (each 0 3 (lambda ((k i64)) -> i64
+             (let ((opt (nth k '("-O1" "-O2" "-Os"))))
+               (check-dir! (build-dir! alien (read-file (source)) opt (cat tmp "/" opt)) opt))))
+           (dispatch-matrix! (cat tmp "/-O2"))
+           (if (env-1? "ALIEN_V256_OPTIM_FAULTS") (run-faults! alien tmp) 0)
+           (if (not (env-1? "ALIEN_V256_OPTIM_BENCH")) 0
+             (if (and (cpu? (cat tmp "/-O2/k.so")) (not (policy-off?))) (bench! alien (cat tmp "/-O2"))
+               (progn (print "[SKIP] the benchmark needs AVX2") 0)))))))))
