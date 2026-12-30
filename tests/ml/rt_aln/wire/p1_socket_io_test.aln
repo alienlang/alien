@@ -1,0 +1,2826 @@
+;;; tests/ml/rt_aln/wire/p1_socket_io_test.aln -- Standalone suite for wire.socket_io.
+;;;
+;;; The checks that could kill or wedge a process run in forked children with a deadline,
+;;; so a broken module produces a failure line instead of taking the suite with it. One
+;;; child starts from the default SIGPIPE disposition and makes write-all its first call
+;;; into the module, which is the only arrangement that can tell a lazy once guard from
+;;; the runtime's own startup handling, and another installs its own handler first.
+;;; Others leave five unread request bytes on the input pipe while a full output pipe
+;;; drains a 200,000-byte reply, half-close a socket client that still wants its whole
+;;; reply, and close the input peer beside a live signal descriptor. The suite also
+;;; drives all four write results explicitly, so success can't borrow another value.
+;;; Errors that a non-blocking socket won't produce on cue come from Linux syscall
+;;; notifications in a fresh native process, because Memcheck doesn't implement seccomp
+;;; and no production function gets replaced to make the kernel answer differently.
+;;; That process also counts the polls behind a sticky TCP output error and times a
+;;; path with a quarter million slashes, since neither number means much under a
+;;; memory checker. Sticky sockets carry much of the write coverage: a duplicated
+;;; descriptor drains more than two megabytes, separate inputs hang up or error
+;;; inside the rest, and signals landing about every half millisecond can't move
+;;; its fixed deadline.
+;;;
+;;; Every socket lives in one private temporary directory under TMPDIR (or /tmp when
+;;; TMPDIR is too long for sun_path), and the suite checks that the directory is gone at
+;;; the end. Linux glibc only.
+;;; Usage:
+;;;   build/alien -O2 --caps all --lib-dir lib \
+;;;     --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/wire/p1_socket_io_test.aln \
+;;;     --link-exe /tmp/p1_socket_io_test --link-lib dl \
+;;;     --link-lib pthread --link-lib m && /tmp/p1_socket_io_test
+
+(import wire.socket_io :as w)
+(import str :as s)
+(import sh :as sh)
+
+(extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+(extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c c-symlink "symlink" ((old c-str) (new c-str)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-fstatat "fstatat" ((dirfd i32) (name c-str) (st c-ptr) (flags i32)) -> i32)
+(extern-c c-socket "socket" ((domain i32) (type i32) (proto i32)) -> i32)
+(extern-c c-connect "connect" ((fd i32) (addr c-ptr) (len u32)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-socketpair "socketpair" ((domain i32) (type i32) (proto i32) (fds c-ptr)) -> i32)
+(extern-c c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i64)) -> i32)
+(extern-c c-poll "poll" ((fds c-ptr) (n u64) (timeout i32)) -> i32)
+(extern-c c-fdopendir "fdopendir" ((fd i32)) -> c-ptr)
+(extern-c c-readdir "readdir" ((dir c-ptr)) -> c-ptr)
+(extern-c c-closedir "closedir" ((dir c-ptr)) -> i32)
+(extern-c c-umask "umask" ((mask u32)) -> u32)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (flags i32)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler u64)) -> u64)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-syscall "syscall" ((nr i64) (a u64) (b u64) (c u64) (d u64) (e u64) (f u64)) -> i64)
+(extern-c c-prctl "prctl" ((opt i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-ioctl "ioctl" ((fd i32) (request u64) (arg c-ptr)) -> i32)
+(extern-c c-sendmsg "sendmsg" ((fd i32) (msg c-ptr) (flags i32)) -> i64)
+(extern-c c-recvmsg "recvmsg" ((fd i32) (msg c-ptr) (flags i32)) -> i64)
+(extern-c c-getauxval "getauxval" ((tag u64)) -> u64)
+(extern-c c-shutdown "shutdown" ((fd i32) (how i32)) -> i32)
+(extern-c c-setsockopt "setsockopt" ((fd i32) (level i32) (name i32) (value c-ptr) (len u32)) -> i32)
+(extern-c c-chown "chown" ((path c-str) (owner u32) (group u32)) -> i32)
+(extern-c c-geteuid "geteuid" () -> u32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-getsockname "getsockname" ((fd i32) (addr c-ptr) (len c-ptr)) -> i32)
+(extern-c c-getsockopt "getsockopt" ((fd i32) (level i32) (name i32) (value c-ptr) (len c-ptr)) -> i32)
+(extern-c c-clock "clock" () -> i64)
+(extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+
+;; Passed checks in the car, failed checks in the cdr.
+(type Tally (pair i64 i64))
+
+;; Records one exact comparison, printing both sides when it fails.
+(def- chk ((n Tally) (got any) (want any) (label str)) -> Tally !io
+  (if (equal got want)
+    (cons (fx+ (car n) 1) (cdr n))
+    (progn (print (cat "[FAIL] " label ": got " (format-sexp got) ", want " (format-sexp want)))
+           (cons (car n) (fx+ (cdr n) 1)))))
+
+;; Adds a child's tally to the suite's own.
+(def- tally-add ((n Tally) (m Tally)) -> Tally
+  (cons (fx+ (car n) (car m)) (fx+ (cdr n) (cdr m))))
+
+;; This thread's errno, captured before cleanup can change it.
+(def- test-errno () -> i64 !ffi
+  (let ((ep (c-errno-loc)))
+    (if (ffi-ptr-null? ep) 0 (ffi-read-i32 ep 0))))
+
+;; The machine uname reports, read with the same roomy buffer the module needs.
+(def- machine-of () -> str !ffi
+  (let* ((ub (ffi-alloc-buf 1024))
+         (rc (c-uname ub))
+         (raw (if (fx= rc 0) (ffi-read-cstr (+ ub 260) 65) nil))
+         (m (if (stringp raw) raw "")))
+    (ffi-free-buf ub 1024)
+    m))
+
+;; True on aarch64, where open flags and struct stat offsets differ.
+(def- a64-p? () -> bool !ffi
+  (let ((m (machine-of)))
+    (or (equal m "aarch64") (equal m "armv8l") (equal m "arm64"))))
+
+;; O_RDONLY, O_DIRECTORY and O_CLOEXEC for listing /proc/self/fd on this host.
+(def- listing-flags () -> i64 !ffi
+  (if (a64-p?) 540672 589824))
+
+;; O_PATH, O_DIRECTORY, O_NOFOLLOW and O_CLOEXEC for pinning a directory by hand.
+(def- pin-flags () -> i64 !ffi
+  (if (a64-p?) 2670592 2818048))
+
+;; The whole st_mode of a path without following a link, or -1 when it isn't there.
+(def- mode-of ((path str)) -> i64 !ffi
+  (let* ((st (ffi-alloc-buf 256))
+         (rc (c-fstatat -100 path st 256))
+         (mode (if (fx= rc 0) (ffi-read-u32 st (if (a64-p?) 16 24)) -1)))
+    (ffi-free-buf st 256)
+    mode))
+
+;; The owner of a path without following a link, or -1 when it isn't there. The owner
+;; check reads this back, because chown can succeed while changing nothing at all.
+(def- uid-of ((path str)) -> i64 !ffi
+  (let* ((st (ffi-alloc-buf 256))
+         (rc (c-fstatat -100 path st 256))
+         (uid (if (fx= rc 0) (ffi-read-u32 st (if (a64-p?) 24 28)) -1)))
+    (ffi-free-buf st 256)
+    uid))
+
+;; Permission bits of a path, or -1.
+(def- perm-of ((path str)) -> i64 !ffi
+  (let ((mode (mode-of path)))
+    (if (fx< mode 0) -1 (fxand mode 511))))
+
+;; Makes a directory at exactly 0700, whatever the umask wanted.
+(def- mk700 ((path str)) -> i64 !ffi
+  (c-mkdir path 448)
+  (c-chmod path 448))
+
+;; Counts the real entries an open directory stream still holds.
+(def- count-list ((dir int) (n i64)) -> i64 !ffi
+  (let ((ent (c-readdir dir)))
+    (if (= ent 0)
+      n
+      (let* ((raw (ffi-read-cstr (+ ent 19) 256))
+             (name (if (stringp raw) raw "")))
+        (if (or (equal name "") (equal name ".") (equal name ".."))
+          (count-list dir n)
+          (count-list dir (fx+ n 1)))))))
+
+;; Open descriptors in this process. The listing itself opens the same descriptors on
+;; every call, so two answers compare cleanly even though neither is the bare total.
+(def- count-fds () -> i64 !ffi
+  (let ((rfd (c-open "/proc/self/fd" (listing-flags) 0)))
+    (if (fx< rfd 0)
+      -1
+      (let ((dup (c-fcntl rfd 1030 0)))
+        (if (fx< dup 0)
+          (progn (c-close rfd) -1)
+          (let ((dir (c-fdopendir dup)))
+            (if (= dir 0)
+              (progn (c-close dup) (c-close rfd) -1)
+              (let ((n (count-list dir 0)))
+                (c-closedir dir)
+                (c-close rfd)
+                n))))))))
+
+;; A pipe as (read . write), or -1 for both when pipe refuses.
+(def- make-pipe () -> (pair i64 i64) !ffi
+  (let* ((p (ffi-alloc-buf 8))
+         (rc (c-pipe p))
+         (pair (if (fx= rc 0) (cons (ffi-read-i32 p 0) (ffi-read-i32 p 4)) (cons -1 -1))))
+    (ffi-free-buf p 8)
+    pair))
+
+;; A stream socket pair, or -1 for both ends.
+(def- make-socketpair () -> (pair i64 i64) !ffi
+  (let* ((p (ffi-alloc-buf 8))
+         (rc (c-socketpair 1 1 0 p))
+         (pair (if (fx= rc 0) (cons (ffi-read-i32 p 0) (ffi-read-i32 p 4)) (cons -1 -1))))
+    (ffi-free-buf p 8)
+    pair))
+
+;; Writes the rest of a filled buffer, retrying only interruptions.
+(def- raw-write-loop ((fd i64) (buf int) (done i64) (n i64)) -> i64 !ffi
+  (if (fx>= done n)
+    done
+    (let* ((wrote (c-write fd (+ buf done) (fx- n done)))
+           (e (if (fx< wrote 0) (test-errno) 0)))
+      (cond
+        ((fx> wrote 0) (raw-write-loop fd buf (fx+ done wrote) n))
+        ((fx= e 4) (raw-write-loop fd buf done n))
+        (t -1)))))
+
+;; Writes a whole string with plain write, for test setup a module call shouldn't do.
+(def- raw-write ((fd i64) (x str)) -> i64 !ffi
+  (if (fx= (len x) 0)
+    0
+    (let ((buf (ffi-alloc-buf (len x))))
+      (ffi-write-bytes buf (len x) x)
+      (let ((n (raw-write-loop fd buf 0 (len x))))
+        (ffi-free-buf buf (len x))
+        n))))
+
+;; Reads until a buffer holds n bytes, or reports how far it got before the end.
+(def- raw-read-loop ((fd i64) (buf int) (done i64) (n i64)) -> i64 !ffi
+  (if (fx>= done n)
+    done
+    (let* ((got (c-read fd (+ buf done) (fx- n done)))
+           (e (if (fx< got 0) (test-errno) 0)))
+      (cond
+        ((fx> got 0) (raw-read-loop fd buf (fx+ done got) n))
+        ((fx= e 4) (raw-read-loop fd buf done n))
+        (t done)))))
+
+;; Exactly n bytes as a string when they're all there, and the short prefix otherwise.
+(def- raw-read ((fd i64) (n i64)) -> str !ffi
+  (let* ((buf (ffi-alloc-buf (if (fx> n 0) n 1)))
+         (got (raw-read-loop fd buf 0 n))
+         (x (if (fx> got 0) (ffi-read-str buf got) "")))
+    (ffi-free-buf buf (if (fx> n 0) n 1))
+    x))
+
+;; File status flags of a descriptor, where O_NONBLOCK lives.
+(def- flags-of ((fd i64)) -> i64 !ffi (c-fcntl fd 3 0))
+
+;; Descriptor flags of a descriptor, where FD_CLOEXEC lives.
+(def- fdflags-of ((fd i64)) -> i64 !ffi (c-fcntl fd 1 0))
+
+;; Connects a plain client of one socket type to a Unix path, or answers -1 with
+;; nothing left open.
+(def- unix-connect ((path str) (type i64)) -> i64 !ffi
+  (let* ((cli (c-socket 1 type 0))
+         (sa (ffi-alloc-buf 110)))
+    (ffi-memset sa 0 110)
+    (ffi-write-u16 sa 0 1)
+    (ffi-write-bytes (+ sa 2) 108 path)
+    (let ((rc (c-connect cli sa 110)))
+      (ffi-free-buf sa 110)
+      (if (fx= rc 0) cli (progn (c-close cli) -1)))))
+
+;; Connects a plain stream client to a socket path.
+(def- client-connect ((path str)) -> i64 !ffi
+  (unix-connect path 1))
+
+;; Binds a plain Unix socket of one type to a path, for scenes the module's own
+;; stream listener can't arrange. A refusal leaves nothing open.
+(def- unix-bind ((path str) (type i64)) -> i64 !ffi
+  (let* ((fd (c-socket 1 type 0))
+         (sa (ffi-alloc-buf 110)))
+    (ffi-memset sa 0 110)
+    (ffi-write-u16 sa 0 1)
+    (ffi-write-bytes (+ sa 2) 108 path)
+    (let ((rc (c-bind fd sa 110)))
+      (ffi-free-buf sa 110)
+      (if (fx= rc 0) fd (progn (c-close fd) -1)))))
+
+;; Shrinks a pipe where the kernel allows it and answers the size it really has, so a
+;; test can fill the pipe exactly instead of guessing at a default.
+(def- pipe-size ((fd i64)) -> i64 !ffi
+  (c-fcntl fd 1031 4096)
+  (c-fcntl fd 1032 0))
+
+;; Sleeps for whole milliseconds.
+(def- sleep-ms ((ms i64)) -> nil !ffi
+  (c-usleep (fx* ms 1000))
+  nil)
+
+;; The monotonic clock in milliseconds, or -1 when the kernel won't answer.
+(def- now-ms () -> i64 !ffi
+  (let* ((ts (ffi-alloc-buf 16))
+         (rc (c-clock-gettime 1 ts))
+         (now (if (fx= rc 0)
+                (fx+ (fx* (ffi-read-i64-fx ts 0) 1000) (fx/ (ffi-read-i64-fx ts 8) 1000000))
+                -1)))
+    (ffi-free-buf ts 16)
+    now))
+
+;; One poll over one descriptor: its revents, or -1 for a timeout or a failed poll.
+;; TCP setup leans on this so a missing loopback costs seconds at most, never a hang.
+(def- poll-revents ((fd i64) (events i64) (ms i64)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf 8)))
+    (ffi-write-i32 p 0 fd)
+    (ffi-write-u16 p 4 events)
+    (ffi-write-u16 p 6 0)
+    (let* ((rc (c-poll p 1 ms))
+           (rev (if (fx> rc 0) (ffi-read-u16 p 6) -1)))
+      (ffi-free-buf p 8)
+      rev)))
+
+;; Sets one integer socket option.
+(def- sock-opt! ((fd i64) (name i64) (value i64)) -> i64 !ffi
+  (let ((opt (ffi-alloc-buf 8)))
+    (ffi-write-i32 opt 0 value)
+    (let ((rc (c-setsockopt fd 1 name opt 4)))
+      (ffi-free-buf opt 8)
+      rc)))
+
+;; The pending socket error, or -1 when getsockopt itself refuses.
+(def- sock-error ((fd i64)) -> i64 !ffi
+  (let ((opt (ffi-alloc-buf 8)))
+    (ffi-write-i32 opt 4 4)
+    (let* ((rc (c-getsockopt fd 1 4 opt (+ opt 4)))
+           (err (if (fx= rc 0) (ffi-read-i32 opt 0) -1)))
+      (ffi-free-buf opt 8)
+      err)))
+
+;; Closes every valid descriptor in a list.
+(def- close-fds ((xs (list i64))) -> nil !ffi
+  (if (null xs)
+    nil
+    (progn (if (fx>= (car xs) 0) (c-close (car xs)) nil)
+           (close-fds (cdr xs)))))
+
+;; Connects a client without ever parking on it. The connect runs non-blocking, a
+;; bounded poll waits for it to settle, and SO_ERROR says whether loopback really
+;; carried it; the descriptor then goes back to the flags it arrived with.
+(def- tcp-connect? ((cli i64) (sa int)) -> bool !ffi
+  (let* ((saved (flags-of cli))
+         (set (c-fcntl cli 4 (if (fx= (fxand saved 2048) 2048) saved (fx+ saved 2048))))
+         (rc (if (fx>= set 0) (c-connect cli sa 16) -1))
+         (e (if (fx< rc 0) (test-errno) 0))
+         (ok (cond ((fx= rc 0) t)
+                   ((fx= e 115) (and (fx>= (poll-revents cli 4 2000) 0)
+                                     (fx= (sock-error cli) 0)))
+                   (t nil))))
+    (c-fcntl cli 4 saved)
+    ok))
+
+;; A connected loopback pair as (listener client accepted), or nil when loopback isn't
+;; available here. Every wait has a deadline and every failure closes what it opened,
+;; so callers can skip cleanly instead of hanging on a network that isn't there.
+(def- tcp-pair () -> (list i64) !ffi
+  (let* ((srv (c-socket 2 1 0))
+         (sa (ffi-alloc-buf 32))
+         (lenbuf (ffi-alloc-buf 8)))
+    (ffi-memset sa 0 32)
+    (ffi-write-u16 sa 0 2)
+    (ffi-write-u8 sa 4 127)
+    (ffi-write-u8 sa 7 1)
+    (ffi-write-i32 lenbuf 0 32)
+    (let* ((bound (and (fx>= srv 0)
+                       (fx= (c-bind srv sa 16) 0)
+                       (fx= (c-listen srv 16) 0)
+                       (fx= (c-getsockname srv sa lenbuf) 0)))
+           (cli (if bound (c-socket 2 1 0) -1))
+           (joined (and (fx>= cli 0) (tcp-connect? cli sa)))
+           (rev (if joined (poll-revents srv 1 2000) -1))
+           (ready (and (fx>= rev 0) (not (fx= (fxand rev 1) 0))))
+           (accepted (if ready (c-accept srv 0 0) -1))
+           (result (if (fx>= accepted 0) (list srv cli accepted) nil)))
+      (if (null result) (close-fds (list srv cli accepted)) nil)
+      (ffi-free-buf lenbuf 8)
+      (ffi-free-buf sa 32)
+      result)))
+
+;; Children with deadlines
+;;
+;; A child sends its tally as two words down a pipe and exits. The parent gives it a few
+;; seconds, then kills and reaps it, so a hang becomes one failed check with the scenario
+;; named. A child that dies outright leaves no report, which the parent also names.
+
+;; Sends a tally to the parent.
+(def- report! ((fd i64) (n Tally)) -> nil !ffi
+  (let ((buf (ffi-alloc-buf 16)))
+    (ffi-write-i64 buf 0 (car n))
+    (ffi-write-i64 buf 8 (cdr n))
+    (raw-write-loop fd buf 0 16)
+    (ffi-free-buf buf 16)
+    nil))
+
+;; Reads a child's tally when both words arrived, or nil when they didn't.
+(def- read-report ((fd i64)) -> (? Tally) !ffi
+  (let* ((buf (ffi-alloc-buf 16))
+         (got (raw-read-loop fd buf 0 16))
+         (result (if (fx= got 16)
+                   (cons (ffi-read-i64-fx buf 0) (ffi-read-i64-fx buf 8))
+                   nil)))
+    (ffi-free-buf buf 16)
+    result))
+
+;; True when a descriptor has something to say within a deadline, hangups included.
+(def- readable-within? ((fd i64) (ms i64)) -> bool !ffi
+  (let ((p (ffi-alloc-buf 8)))
+    (ffi-write-i32 p 0 fd)
+    (ffi-write-u16 p 4 1)
+    (ffi-write-u16 p 6 0)
+    (let ((ready (c-poll p 1 ms)))
+      (ffi-free-buf p 8)
+      (fx> ready 0))))
+
+;; Reaps one child and answers its raw wait status.
+(def- reap ((pid i64)) -> i64 !ffi
+  (let* ((st (ffi-alloc-buf 8))
+         (rc (c-waitpid pid st 0))
+         (status (if (fx= rc pid) (ffi-read-i32 st 0) -1)))
+    (ffi-free-buf st 8)
+    status))
+
+;; The SIGPIPE disposition the kernel holds right now, without changing it.
+(def- sigpipe-handler () -> int !ffi
+  (let ((act (ffi-alloc-buf 256)))
+    (ffi-memset act 0 256)
+    (c-sigaction 13 0 act)
+    (let ((handler (ffi-read-ptr act 0)))
+      (ffi-free-buf act 256)
+      handler)))
+
+;; Starts from the default SIGPIPE disposition and makes write-all the first module call.
+;; The child then installs its own handler and, later, the default again, checking after
+;; successful calls that the module left both choices alone. Closed sockets under the
+;; default disposition finish the scenario through both send-all and write-all, because
+;; only MSG_NOSIGNAL can save either call.
+(def- child-sigpipe () -> Tally (!io !ffi)
+  (c-signal 13 0)
+  (let* ((p (make-pipe))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 256)))
+    (w/watch-init fds -1)
+    (c-close (car p))
+    (let* ((broken (w/write-all fds -1 (cdr p) buf 256 "broken-pipe" 0))
+           (n (chk (cons 0 0) broken 1 "write-all before any listen reports a closed pipe"))
+           (handler (c-dlsym 0 "getpid"))
+           (n (chk n (= handler 0) nil "a caller handler address resolves"))
+           (previous (c-signal 13 handler))
+           (n (chk n (= previous 1) t "the first call had ignored SIGPIPE"))
+           (q (make-pipe))
+           (ok (w/write-all fds (car q) (cdr q) buf 256 "alive" 0))
+           (n (chk n ok 0 "a live pipe write succeeds beside a caller handler"))
+           (n (chk n (= (sigpipe-handler) handler) t "a caller SIGPIPE handler survives later calls")))
+      (c-signal 13 0)
+      (let* ((ok2 (w/write-all fds -1 (cdr q) buf 256 "again" 0))
+             (n (chk n ok2 0 "a live pipe write succeeds under the default disposition"))
+             (n (chk n (= (sigpipe-handler) 0) t "the default SIGPIPE disposition is not reinstalled"))
+             (sp (make-socketpair)))
+        (c-close (car sp))
+        (let* ((sent (w/send-all fds (cdr sp) buf 256 "broken-socket" 0))
+               (n (chk n sent 1 "a closed socket send reports a gone peer under the default disposition"))
+               (sp2 (make-socketpair))
+               (sp2-flags (flags-of (cdr sp2))))
+          (c-close (car sp2))
+          (let* ((written (w/write-all fds (cdr sp2) (cdr sp2) buf 256 "broken-socket" 0))
+                 (n (chk n written 1
+                         "write-all to a closed Unix socket reports io-gone and the process lives"))
+                 (n (chk n (flags-of (cdr sp2)) sp2-flags
+                         "write-all leaves a closed socket's flags alone")))
+            (c-close (cdr sp2))
+            (c-close (cdr sp))
+            (c-close (car q))
+            (c-close (cdr q))
+            (c-close (cdr p))
+            (ffi-free-buf buf 256)
+            (ffi-free-buf fds 16)
+            n))))))
+
+;; Installs a caller handler before the first module call in this process. The once
+;; guard must see that the disposition isn't the default and leave it alone, including
+;; when a closed pipe delivers SIGPIPE to the handler and the write reports a gone peer.
+(def- child-sigpipe-handler-first () -> Tally (!io !ffi)
+  (let* ((handler (c-dlsym 0 "getpid"))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 256))
+         (p (make-pipe)))
+    (c-signal 13 handler)
+    (w/watch-init fds -1)
+    (let* ((n (chk (cons 0 0) (= handler 0) nil "an early caller handler address resolves"))
+           (n (chk n (w/write-all fds (car p) (cdr p) buf 256 "alive" 0) 0
+                   "a live pipe write succeeds beside an early caller handler"))
+           (n (chk n (= (sigpipe-handler) handler) t
+                   "first use keeps a caller SIGPIPE handler installed beforehand")))
+      (c-close (car p))
+      (let* ((n (chk n (w/write-all fds -1 (cdr p) buf 256 "gone" 0) 1
+                     "a closed pipe reaches the caller handler and reports a gone peer"))
+             (n (chk n (= (sigpipe-handler) handler) t
+                     "later calls still keep the early caller handler")))
+        (c-close (cdr p))
+        (ffi-free-buf buf 256)
+        (ffi-free-buf fds 16)
+        n))))
+
+;; The byte a draining reader expects at one stream position: pipe filler first, then a
+;; repeating digit pattern that makes any lost or reordered byte visible.
+(def- expected-byte ((pos i64) (filler i64)) -> i64
+  (if (fx< pos filler) 80 (fx+ 48 (fxmod (fx- pos filler) 10))))
+
+;; Checks one filled read buffer against the stream it came from.
+(def- chunk-ok? ((buf int) (i i64) (got i64) (pos i64) (filler i64)) -> bool !ffi
+  (cond
+    ((fx>= i got) t)
+    ((not (fx= (ffi-read-u8 buf i) (expected-byte (fx+ pos i) filler))) nil)
+    (t (chunk-ok? buf (fx+ i 1) got pos filler))))
+
+;; Drains a pipe and verifies every byte: 0 for the whole stream, 3 for a wrong byte,
+;; and 4 for a stream that ended early.
+(def- drain-check ((fd i64) (buf int) (pos i64) (total i64) (filler i64)) -> i64 !ffi
+  (if (fx>= pos total)
+    0
+    (let* ((left (fx- total pos))
+           (want (if (fx> left 8192) 8192 left))
+           (got (c-read fd buf want))
+           (e (if (fx< got 0) (test-errno) 0)))
+      (cond
+        ((fx= e 4) (drain-check fd buf pos total filler))
+        ((fx<= got 0) 4)
+        ((not (chunk-ok? buf 0 got pos filler)) 3)
+        (t (drain-check fd buf (fx+ pos got) total filler))))))
+
+;; Blocks a 200,000-byte reply on a full pipe while five unread bytes sit on the input.
+;; The reader waits long enough for the writer to reach its poll, so the writer really
+;; meets the queued request there instead of racing past it.
+(def- child-early-request () -> Tally (!io !ffi)
+  (let* ((in-p (make-pipe))
+         (out-p (make-pipe))
+         (size (pipe-size (cdr out-p)))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 8192)))
+    (raw-write (cdr in-p) "NEXT!")
+    (raw-write (cdr out-p) (s/repeat "P" size))
+    (let ((reader (c-fork)))
+      (cond
+        ((fx= reader 0)
+         (progn (c-close (cdr out-p))
+                (c-close (car in-p))
+                (c-close (cdr in-p))
+                (sleep-ms 200)
+                (let ((rc (drain-check (car out-p) buf 0 (fx+ size 200000) size)))
+                  (c-close (car out-p))
+                  (c-exit rc)
+                  (cons 0 0))))
+        ((fx> reader 0)
+         (progn (c-close (car out-p))
+                (w/watch-init fds -1)
+                (let* ((status (w/write-all fds (car in-p) (cdr out-p) buf 8192 (s/repeat "0123456789" 20000) 0))
+                       (n (chk (cons 0 0) status 0 "unread input bytes do not shorten a blocked reply")))
+                  (c-close (cdr out-p))
+                  (let* ((waited (reap reader))
+                         (n (chk n waited 0 "all 200000 reply bytes arrive intact after the filler"))
+                         (queued (raw-read (car in-p) 5))
+                         (n (chk n queued "NEXT!" "the early request bytes stay queued for the caller")))
+                    (c-close (car in-p))
+                    (c-close (cdr in-p))
+                    (ffi-free-buf buf 8192)
+                    (ffi-free-buf fds 16)
+                    n))))
+        (t (chk (cons 0 0) reader 1 "the draining reader forks"))))))
+
+;; Half-closes a socket client after its request, then blocks a 200,000-byte reply on a
+;; small send buffer while the client waits before draining it. Watching the input for
+;; readability or a read hangup would cut this reply short, and the client hasn't left.
+(def- child-half-closed () -> Tally (!io !ffi)
+  (let* ((sp (make-socketpair))
+         (server (car sp))
+         (client (cdr sp))
+         (opt (ffi-alloc-buf 8))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 8192)))
+    (ffi-write-i32 opt 0 4096)
+    (c-setsockopt server 1 7 opt 4)
+    (ffi-free-buf opt 8)
+    (raw-write client "NEXT!")
+    (c-shutdown client 1)
+    (let ((reader (c-fork)))
+      (cond
+        ((fx= reader 0)
+         (progn (c-close server)
+                (sleep-ms 200)
+                (let ((rc (drain-check client buf 0 200000 0)))
+                  (c-close client)
+                  (c-exit rc)
+                  (cons 0 0))))
+        ((fx> reader 0)
+         (progn (c-close client)
+                (w/watch-init fds -1)
+                (let* ((status (w/write-all fds server server buf 8192 (s/repeat "0123456789" 20000) 0))
+                       (n (chk (cons 0 0) status 0
+                               "a half-closed socket client does not shorten a blocked reply")))
+                  (c-close server)
+                  (let* ((waited (reap reader))
+                         (n (chk n waited 0 "the half-closed client receives all 200000 reply bytes")))
+                    (ffi-free-buf buf 8192)
+                    (ffi-free-buf fds 16)
+                    n))))
+        (t (chk (cons 0 0) reader 1 "the half-closed reader forks"))))))
+
+;; Closes the input peer while output is full and a live signal descriptor is also under
+;; watch, then repeats the wait with the signal fired. The first write can only end if
+;; all three descriptors reach poll together.
+(def- child-dead-peer () -> Tally (!io !ffi)
+  (let* ((in-p (make-pipe))
+         (out-p (make-pipe))
+         (sig-p (make-pipe))
+         (gone-p (make-pipe))
+         (size (pipe-size (cdr out-p)))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 8192)))
+    (raw-write (cdr out-p) (s/repeat "P" size))
+    (c-close (cdr in-p))
+    (w/watch-init fds (car sig-p))
+    (let* ((status (w/write-all fds (car in-p) (cdr out-p) buf 8192 (s/repeat "x" 8192) 0))
+           (n (chk (cons 0 0) status 1 "a dead input peer returns the gone status beside a live signal descriptor")))
+      (c-close (car gone-p))
+      (c-close (cdr gone-p))
+      (let ((n (chk n (w/write-all fds (car gone-p) (cdr out-p) buf 8192 (s/repeat "x" 8192) 0) 3
+                    "an invalid input descriptor returns the error status, not a gone peer")))
+        (raw-write (cdr sig-p) "s")
+      (let* ((signalled (w/write-all fds (car in-p) (cdr out-p) buf 8192 (s/repeat "x" 8192) 0))
+             (n (chk n signalled 2 "a fired signal descriptor wins over a dead peer"))
+             (plain (w/write-all fds -1 (cdr out-p) buf 8192 (s/repeat "x" 8192) 0))
+             (n (chk n plain 2 "a fired signal descriptor returns the signal status on its own")))
+        (c-close (car in-p))
+        (c-close (car out-p))
+        (c-close (cdr out-p))
+        (c-close (car sig-p))
+        (c-close (cdr sig-p))
+        (ffi-free-buf buf 8192)
+        (ffi-free-buf fds 16)
+        n)))))
+
+;; One blocked write whose reader sleeps without reading, then leaves. The output pipe
+;; is full before the fork, so the writer is in poll when the reader exits. Linux
+;; reports POLLERR on the pipe write end for that, and the write must retry and report
+;; io-gone rather than an error. Both the plain and the signalled forms run here.
+(def- reader-gone-once ((with-sig bool)) -> Tally (!io !ffi)
+  (let* ((out-p (make-pipe))
+         (sig-p (if with-sig (make-pipe) (cons -1 -1)))
+         (size (pipe-size (cdr out-p)))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 8192)))
+    (raw-write (cdr out-p) (s/repeat "P" size))
+    (let ((reader (c-fork)))
+      (cond
+        ((fx= reader 0)
+         (progn (c-close (cdr out-p))
+                (if with-sig (progn (c-close (car sig-p)) (c-close (cdr sig-p))) nil)
+                (sleep-ms 300)
+                (c-exit 0)
+                (cons 0 0)))
+        ((fx> reader 0)
+         (progn (c-close (car out-p))
+                (if with-sig (w/watch-init fds (car sig-p)) (w/watch-init fds -1))
+                (let* ((status (w/write-all fds -1 (cdr out-p) buf 8192 (s/repeat "0123456789" 20000) 0))
+                       (n (chk (cons 0 0) status 1
+                               (if with-sig "a reader that leaves during a blocked write reports io-gone beside the signal descriptor"
+                                   "a reader that leaves during a blocked write reports io-gone"))))
+                  (c-close (cdr out-p))
+                  (if with-sig (progn (c-close (car sig-p)) (c-close (cdr sig-p))) nil)
+                  (let* ((waited (reap reader))
+                         (n (chk n waited 0 "the leaving reader exits")))
+                    (ffi-free-buf buf 8192)
+                    (ffi-free-buf fds 16)
+                    n))))
+        (t (chk (cons 0 0) reader 1 "the leaving reader forks"))))))
+
+;; A reader that leaves during a blocked write, with and without a signal descriptor.
+(def- child-reader-gone () -> Tally (!io !ffi)
+  (tally-add (reader-gone-once nil) (reader-gone-once t)))
+
+;; Blocks a 200,000-byte write-all on a shared socket and reads its flags from the
+;; other holder while the writer is stuck. The two processes share one open file
+;; description, so flags the writer toggled for itself would show up here at once.
+;; Per-call send flags leave the socket blocking throughout, and the whole reply
+;; still arrives once the client drains it.
+(def- child-shared-socket () -> Tally (!io !ffi)
+  (let* ((sp (make-socketpair))
+         (server (car sp))
+         (client (cdr sp))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 8192))
+         (before (flags-of server)))
+    (sock-opt! server 7 4096)
+    (sock-opt! client 8 4096)
+    (let ((writer (c-fork)))
+      (cond
+        ((fx= writer 0)
+         (progn (c-close client)
+                (w/watch-init fds -1)
+                (let ((status (w/write-all fds server server buf 8192
+                                            (s/repeat "0123456789" 20000) 0)))
+                  (c-close server)
+                  (c-exit (fx+ 10 status))
+                  (cons 0 0))))
+        ((fx> writer 0)
+         (let* ((seen (readable-within? client 5000)))
+           (sleep-ms 200)
+           (let* ((n (chk (cons 0 0) seen t "the shared socket writer starts its reply"))
+                  (n (chk n (flags-of server) before
+                          "a blocked write-all does not alter F_GETFL on a shared socket"))
+                  (n (chk n (fxand (flags-of server) 2048) 0
+                          "the shared socket stays blocking while the writer waits"))
+                  (drained (drain-check client buf 0 200000 0))
+                  (n (chk n drained 0 "the shared socket client receives all 200000 bytes"))
+                  (waited (reap writer))
+                  (n (chk n waited 2560 "the shared socket writer reports success"))
+                  (n (chk n (flags-of server) before
+                          "the shared socket flags are still untouched afterwards")))
+             (c-close client)
+             (c-close server)
+             (ffi-free-buf buf 8192)
+             (ffi-free-buf fds 16)
+             n)))
+        (t (chk (cons 0 0) writer 1 "the shared socket writer forks"))))))
+
+;; Fires the signal descriptor before a reply that can't fit a blocking socket. Only
+;; MSG_DONTWAIT lets the writer notice the signal: a plain blocking send would park
+;; in the kernel until this child's deadline killed it, whatever the signal said.
+(def- child-dontwait () -> Tally (!io !ffi)
+  (let* ((sp (make-socketpair))
+         (server (car sp))
+         (client (cdr sp))
+         (sig (make-pipe))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 8192))
+         (before (flags-of server)))
+    (sock-opt! server 7 4096)
+    (sock-opt! client 8 4096)
+    (raw-write (cdr sig) "s")
+    (w/watch-init fds (car sig))
+    (let* ((status (w/send-all fds server buf 8192 (s/repeat "x" 200000) 0))
+           (n (chk (cons 0 0) status 2
+                   "MSG_DONTWAIT lets a full blocking socket honour a fired signal"))
+           (n (chk n (flags-of server) before
+                   "the signalled send leaves the blocking socket flags alone"))
+           (status2 (w/write-all fds server server buf 8192 (s/repeat "y" 200000) 0))
+           (n (chk n status2 2
+                   "write-all on the same full socket honours the signal too"))
+           (n (chk n (flags-of server) before
+                   "the signalled write-all leaves the blocking socket flags alone")))
+      (c-close client)
+      (c-close server)
+      (c-close (car sig))
+      (c-close (cdr sig))
+      (ffi-free-buf buf 8192)
+      (ffi-free-buf fds 16)
+      n)))
+
+;; Installs a non-restarting handler for SIGUSR1, so poll is interrupted with EINTR
+;; instead of being restarted by the kernel.
+(def- install-eintr-handler! () -> i64 !ffi
+  (let* ((handler (c-dlsym 0 "getpid"))
+         (act (ffi-alloc-buf 256)))
+    (ffi-memset act 0 256)
+    (ffi-write-ptr act 0 handler)
+    (ffi-write-i32 act 136 0)
+    (let ((rc (c-sigaction 10 act 0)))
+      (ffi-free-buf act 256)
+      rc)))
+
+;; Poll interrupted by a real signal still waits for the data. The helper kills the
+;; waiter while it is in poll, then delivers the byte; a missing EINTR retry would end
+;; the wait at once instead of reading the byte.
+(def- child-eintr () -> Tally (!io !ffi)
+  (if (not (fx= (install-eintr-handler!) 0))
+    (chk (cons 0 0) "sigaction failed" "a non-restarting handler" "the EINTR handler installs")
+    (let* ((p (make-pipe))
+           (fds (ffi-alloc-buf 16))
+           (me (c-getpid))
+           (killer (c-fork)))
+      (cond
+        ((fx= killer 0)
+         (progn (c-close (car p))
+                (sleep-ms 200)
+                (c-kill me 10)
+                (raw-write (cdr p) "x")
+                (c-exit 0)
+                (cons 0 0)))
+        ((fx> killer 0)
+         (progn (c-close (cdr p))
+                (w/watch-init fds -1)
+                (w/watch fds (car p) 1)
+                (let* ((ready (w/wait-ready fds))
+                       (n (chk (cons 0 0) ready t "a signalled poll still waits for the queued byte"))
+                       (got (raw-read (car p) 1))
+                       (n (chk n got "x" "the queued byte still reads after the signal")))
+                  (c-close (car p))
+                  (let* ((waited (reap killer))
+                         (n (chk n waited 0 "the signalling helper exits")))
+                    (c-signal 10 0)
+                    (ffi-free-buf fds 16)
+                    n))))
+        (t (chk (cons 0 0) killer 1 "the signalling helper forks"))))))
+
+;; A loopback pair whose accepted socket carries an unread timestamp queue, so poll
+;; keeps reporting POLLERR while sends say EAGAIN once the small buffers fill. The
+;; timestamp gets checked before anything fills the socket, because that sticky bit
+;; is the whole scene, and the greeting that produced it drains so a reader can check
+;; the reply from its first byte. Nil when loopback or the queue isn't there.
+(def- sticky-tcp-pair () -> (list i64) !ffi
+  (let ((pair (tcp-pair)))
+    (if (null pair)
+      nil
+      (let* ((cli (nth 1 pair))
+             (accepted (nth 2 pair)))
+        (sock-opt! accepted 37 19)
+        (raw-write accepted "hello")
+        (sleep-ms 200)
+        (let ((rev (poll-revents accepted 4 0)))
+          (if (or (fx< rev 0) (fx= (fxand rev 8) 0))
+            (progn (close-fds pair) nil)
+            (progn (if (fx>= (poll-revents cli 1 2000) 0) (raw-read cli 5) nil)
+                   (sock-opt! accepted 7 4096)
+                   (sock-opt! cli 8 4096)
+                   pair)))))))
+
+;; A full socket whose separate input has hung up, then one whose separate input
+;; carries an error, beside a live signal descriptor both times. Watching the input
+;; only on pipes, or treating every input beside a socket as the socket itself,
+;; would leave this writer parked in poll until its deadline killed it.
+(def- child-socket-input () -> Tally (!io !ffi)
+  (let* ((sp (make-socketpair))
+         (server (car sp))
+         (client (cdr sp))
+         (sig (make-pipe))
+         (hang (make-pipe))
+         (errp (make-pipe))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 8192))
+         (before (flags-of server)))
+    (sock-opt! server 7 4096)
+    (sock-opt! client 8 4096)
+    (c-close (cdr hang))
+    (c-close (car errp))
+    (w/watch-init fds (car sig))
+    (let* ((gone (w/write-all fds (car hang) server buf 8192 (s/repeat "x" 200000) 0))
+           (n (chk (cons 0 0) gone 1
+                   "a hangup on a separate input aborts a blocked socket write"))
+           (broken (w/write-all fds (cdr errp) server buf 8192 (s/repeat "y" 200000) 0))
+           (n (chk n broken 3
+                   "an error on a separate input aborts a blocked socket write"))
+           ;; An O_PATH descriptor names this very socket, but Linux polls it as
+           ;; invalid. Identity mustn't get a chance to hide that answer.
+           (opath (c-open (cat "/proc/self/fd/" (str server)) 2621440 0))
+           (n (chk n (fx>= opath 0) t "the O_PATH copy of the output socket opens"))
+           (n (chk n (not (fx= (fxand (poll-revents opath 0 0) 32) 0)) t
+                   "Linux polls the O_PATH copy as invalid"))
+           (n (chk n (w/write-all fds opath server buf 8192 (s/repeat "z" 200000) 0) 3
+                   "an O_PATH input reports io-error instead of naming the output"))
+           (n (chk n (flags-of server) before
+                   "the aborted socket writes leave the socket flags alone")))
+      (if (fx>= opath 0) (c-close opath) nil)
+      (c-close client)
+      (c-close server)
+      (c-close (car hang))
+      (c-close (cdr errp))
+      (c-close (car sig))
+      (c-close (cdr sig))
+      (ffi-free-buf buf 8192)
+      (ffi-free-buf fds 16)
+      n)))
+
+;; One TCP socket under two descriptor numbers, with its timestamp queue still
+;; unread, carrying a reply of more than two megabytes through four-kilobyte
+;; buffers. The reader waits until the writer is certainly full and resting, so the
+;; sticky error bit on the duplicated input has every chance to abort the write;
+;; only identity by device and inode tells the writer that this input is itself.
+(def- child-sticky-dup () -> Tally (!io !ffi)
+  (let ((pair (sticky-tcp-pair)))
+    (if (null pair)
+      (progn (print "[SKIP] duplicated sticky socket check: loopback or the timestamp queue is unavailable")
+             (cons 0 0))
+      (let* ((srv (nth 0 pair))
+             (cli (nth 1 pair))
+             (accepted (nth 2 pair))
+             (dupfd (c-fcntl accepted 1030 0))
+             (fds (ffi-alloc-buf 16))
+             (buf (ffi-alloc-buf 8192))
+             (before (flags-of accepted))
+             (reader (c-fork)))
+        (cond
+          ((fx= reader 0)
+           (progn (c-close srv)
+                  (c-close accepted)
+                  (if (fx>= dupfd 0) (c-close dupfd) nil)
+                  (sleep-ms 300)
+                  (let ((rc (drain-check cli buf 0 2100000 0)))
+                    (c-close cli)
+                    (c-exit rc)
+                    (cons 0 0))))
+          ((fx> reader 0)
+           (progn (c-close cli)
+                  (w/watch-init fds -1)
+                  (let* ((status (w/write-all fds dupfd accepted buf 8192
+                                              (s/repeat "0123456789" 210000) 0))
+                         (after (flags-of accepted)))
+                    (c-close accepted)
+                    (if (fx>= dupfd 0) (c-close dupfd) nil)
+                    (c-close srv)
+                    (let* ((waited (reap reader))
+                           (n (chk (cons 0 0) (and (fx>= dupfd 0) (not (fx= dupfd accepted))) t
+                                   "the duplicate really is a second descriptor number"))
+                           (n (chk n status 0
+                                   "a sticky error queue on a duplicated socket does not abort the write"))
+                           (n (chk n waited 0
+                                   "all 2100000 bytes arrive intact through the duplicated socket"))
+                           (n (chk n after before
+                                   "the duplicated socket keeps its exact flags")))
+                      (ffi-free-buf buf 8192)
+                      (ffi-free-buf fds 16)
+                      n))))
+          (t (progn (close-fds pair)
+                    (if (fx>= dupfd 0) (c-close dupfd) nil)
+                    (ffi-free-buf buf 8192)
+                    (ffi-free-buf fds 16)
+                    (chk (cons 0 0) reader 1 "the duplicated socket reader forks"))))))))
+
+;; One thing ending a write that rests between sticky errors: mode 1 fires the
+;; signal descriptor, mode 2 hangs up a separate input, and mode 3 puts an error
+;; on one. A broken separate input wins over the sticky output in the full poll,
+;; while one that breaks during a rest ends that rest. A signal five seconds later bounds
+;; the input modes, and its absence when the write returns proves the input, not
+;; that late signal, did the work.
+(def- sticky-guard-once ((mode i64)) -> Tally (!io !ffi)
+  (let ((pair (sticky-tcp-pair)))
+    (if (null pair)
+      (progn (print "[SKIP] sticky rest guard check: loopback or the timestamp queue is unavailable")
+             (cons 0 0))
+      (let* ((accepted (nth 2 pair))
+             (sig (make-pipe))
+             (in-p (make-pipe))
+             (fds (ffi-alloc-buf 16))
+             (buf (ffi-alloc-buf 8192))
+             (helper (c-fork)))
+        (cond
+          ((fx= helper 0)
+           (progn (close-fds pair)
+                  (c-close (car sig))
+                  (cond ((fx= mode 1)
+                         (progn (c-close (car in-p)) (c-close (cdr in-p))
+                                (sleep-ms 300) (raw-write (cdr sig) "s")))
+                        ((fx= mode 2)
+                         (progn (c-close (car in-p)) (sleep-ms 300) (c-close (cdr in-p))
+                                (sleep-ms 5000) (raw-write (cdr sig) "s")))
+                        (t (progn (c-close (cdr in-p)) (sleep-ms 300) (c-close (car in-p))
+                                  (sleep-ms 5000) (raw-write (cdr sig) "s"))))
+                  (c-close (cdr sig))
+                  (c-exit 0)
+                  (cons 0 0)))
+          ((fx> helper 0)
+           (progn (c-close (cdr sig))
+                  (let ((in (cond ((fx= mode 1)
+                                   (progn (c-close (car in-p)) (c-close (cdr in-p)) -1))
+                                  ((fx= mode 2) (progn (c-close (cdr in-p)) (car in-p)))
+                                  (t (progn (c-close (car in-p)) (cdr in-p))))))
+                    (w/watch-init fds (car sig))
+                    (let* ((status (w/write-all fds in accepted buf 8192
+                                                (s/repeat "x" 500000) 0))
+                           (pending (w/signal-pending? fds)))
+                      (c-kill helper 9)
+                      (reap helper)
+                      (let* ((want (cond ((fx= mode 1) 2) ((fx= mode 2) 1) (t 3)))
+                             (label (cond ((fx= mode 1) "the rest honours a fired signal descriptor")
+                                          ((fx= mode 2) "the rest honours a hangup on a separate input")
+                                          (t "the rest reports an error on a separate input")))
+                             (n (chk (cons 0 0) status want label))
+                             (n (chk n pending (if (fx= mode 1) t nil)
+                                     (if (fx= mode 1)
+                                       "the stop byte is really pending after the rest"
+                                       "no stop byte was pending when the input ended the rest"))))
+                        (if (fx>= in 0) (c-close in) nil)
+                        (c-close (car sig))
+                        (close-fds pair)
+                        (ffi-free-buf buf 8192)
+                        (ffi-free-buf fds 16)
+                        n)))))
+          (t (progn (close-fds pair)
+                    (ffi-free-buf buf 8192)
+                    (ffi-free-buf fds 16)
+                    (chk (cons 0 0) helper 1 "the sticky rest helper forks"))))))))
+
+;; A sticky output beside a different sticky socket as its input. Both sockets
+;; live on the same device, so only the inode tells them apart; comparing the
+;; device alone would call this input the output and let the writer rest until the
+;; late signal. That signal's absence proves the separate socket ended the write.
+(def- sticky-separate-socket () -> Tally (!io !ffi)
+  (let* ((pair (sticky-tcp-pair))
+         (other (if (null pair) nil (sticky-tcp-pair))))
+    (if (or (null pair) (null other))
+      (progn (if (not (null pair)) (close-fds pair) nil)
+             (print "[SKIP] separate sticky socket check: loopback or the timestamp queue is unavailable")
+             (cons 0 0))
+      (let* ((sig (make-pipe))
+             (fds (ffi-alloc-buf 16))
+             (buf (ffi-alloc-buf 8192))
+             (helper (c-fork)))
+        (cond
+          ((fx= helper 0)
+           (progn (close-fds pair) (close-fds other) (c-close (car sig))
+                  (sleep-ms 2000) (raw-write (cdr sig) "s") (c-close (cdr sig))
+                  (c-exit 0) (cons 0 0)))
+          ((fx> helper 0)
+           (progn (c-close (cdr sig))
+                  (w/watch-init fds (car sig))
+                  (let* ((status (w/write-all fds (nth 2 other) (nth 2 pair) buf 8192
+                                              (s/repeat "x" 500000) 0))
+                         (pending (w/signal-pending? fds)))
+                    (c-kill helper 9)
+                    (reap helper)
+                    (let* ((n (chk (cons 0 0) status 3
+                                   "a separate sticky socket input ends the write"))
+                           (n (chk n pending nil
+                                   "no stop byte was pending when the separate socket won")))
+                      (c-close (car sig))
+                      (close-fds pair)
+                      (close-fds other)
+                      (ffi-free-buf buf 8192)
+                      (ffi-free-buf fds 16)
+                      n))))
+          (t (progn (close-fds pair) (close-fds other)
+                    (ffi-free-buf buf 8192) (ffi-free-buf fds 16)
+                    (chk (cons 0 0) helper 1 "the separate socket helper forks"))))))))
+
+;; The signal, separate hangup and errors, and a separate sticky socket, in turn.
+(def- child-sticky-guards () -> Tally (!io !ffi)
+  (tally-add (tally-add (tally-add (sticky-guard-once 1) (sticky-guard-once 2))
+                        (sticky-guard-once 3))
+             (sticky-separate-socket)))
+
+;; Signals one process about every half millisecond until a deadline. The handler
+;; doesn't restart syscalls, so each signal interrupts whatever poll is standing.
+(def- spam-signals ((pid i64) (deadline i64)) -> nil !ffi
+  (if (fx>= (now-ms) deadline)
+    nil
+    (progn (c-kill pid 10)
+           (c-usleep 500)
+           (spam-signals pid deadline))))
+
+;; A sticky socket draining while signals interrupt the writer about every half
+;; millisecond. A rest that started its full bound again after each EINTR would
+;; still be resting when the signalling stopped seconds later, so the elapsed
+;; time tells a fixed monotonic deadline from a bound that keeps moving.
+(def- child-sticky-eintr () -> Tally (!io !ffi)
+  (if (not (fx= (install-eintr-handler!) 0))
+    (chk (cons 0 0) "sigaction failed" "a non-restarting handler"
+         "the sticky EINTR handler installs")
+    (let ((pair (sticky-tcp-pair)))
+      (if (null pair)
+        (progn (c-signal 10 0)
+               (print "[SKIP] sticky EINTR check: loopback or the timestamp queue is unavailable")
+               (cons 0 0))
+        (let* ((srv (nth 0 pair))
+               (cli (nth 1 pair))
+               (accepted (nth 2 pair))
+               (fds (ffi-alloc-buf 16))
+               (buf (ffi-alloc-buf 8192))
+               (me (c-getpid))
+               (reader (c-fork)))
+          (cond
+            ((fx= reader 0)
+             (progn (c-close srv)
+                    (c-close accepted)
+                    (sleep-ms 300)
+                    (let ((rc (drain-check cli buf 0 600000 0)))
+                      (c-close cli)
+                      (c-exit rc)
+                      (cons 0 0))))
+            ((fx> reader 0)
+             (progn (c-close cli)
+                    (let ((spammer (c-fork)))
+                      (cond
+                        ((fx= spammer 0)
+                         (progn (c-close srv)
+                                (c-close accepted)
+                                (spam-signals me (fx+ (now-ms) 8000))
+                                (c-exit 0)
+                                (cons 0 0)))
+                        (t (progn (w/watch-init fds -1)
+                                  (let* ((t0 (now-ms))
+                                         (status (w/write-all fds accepted accepted buf 8192
+                                                              (s/repeat "0123456789" 60000) 0))
+                                         (used (fx- (now-ms) t0)))
+                                    (if (fx> spammer 0) (c-kill spammer 9) nil)
+                                    (c-close accepted)
+                                    (c-close srv)
+                                    (if (fx> spammer 0) (reap spammer) nil)
+                                    (let* ((waited (reap reader))
+                                           (n (chk (cons 0 0) (fx> spammer 0) t
+                                                   "the signalling helper forks"))
+                                           (n (chk n status 0
+                                                   "signals every half millisecond do not stop the sticky write"))
+                                           (n (chk n waited 0
+                                                   "all 600000 bytes arrive under the signal storm"))
+                                           (n (chk n (fx< used 3000) t
+                                                   (cat "a fixed rest deadline finishes promptly, in "
+                                                        (str used) " milliseconds"))))
+                                      (c-signal 10 0)
+                                      (ffi-free-buf buf 8192)
+                                      (ffi-free-buf fds 16)
+                                      n))))))))
+            (t (progn (close-fds pair)
+                      (c-signal 10 0)
+                      (ffi-free-buf buf 8192)
+                      (ffi-free-buf fds 16)
+                      (chk (cons 0 0) reader 1 "the sticky EINTR reader forks")))))))))
+
+;; Runs one numbered child scenario and reports its tally.
+(def- child-run ((id i64)) -> Tally (!io !ffi)
+  (cond ((fx= id 1) (child-sigpipe))
+        ((fx= id 2) (child-sigpipe-handler-first))
+        ((fx= id 3) (child-early-request))
+        ((fx= id 4) (child-half-closed))
+        ((fx= id 5) (child-dead-peer))
+        ((fx= id 6) (child-reader-gone))
+        ((fx= id 7) (child-eintr))
+        ((fx= id 8) (child-shared-socket))
+        ((fx= id 9) (child-dontwait))
+        ((fx= id 10) (child-socket-input))
+        ((fx= id 11) (child-sticky-dup))
+        ((fx= id 12) (child-sticky-guards))
+        (t (child-sticky-eintr))))
+
+;; Forks one scenario under a deadline and folds its tally, its death, or its hang into
+;; the suite. Fifteen seconds leaves a loaded memory checker room while it still
+;; names a real hang.
+(def- guarded ((n Tally) (id i64) (label str)) -> Tally (!io !ffi)
+  (let* ((p (make-pipe))
+         (pid (c-fork)))
+    (cond
+      ((fx= pid 0)
+       (progn (c-close (car p))
+              (report! (cdr p) (child-run id))
+              (c-close (cdr p))
+              (c-exit 0)
+              n))
+      ((fx< pid 0) (chk n pid 1 (cat label " forks")))
+      (t (progn
+           (c-close (cdr p))
+           (if (not (readable-within? (car p) 15000))
+             (progn (c-kill pid 9)
+                    (reap pid)
+                    (c-close (car p))
+                    (chk n "still running" "finished" (cat label " finishes promptly")))
+             (let* ((got (read-report (car p)))
+                    (status (reap pid)))
+               (c-close (car p))
+               (if (null got)
+                 (chk n (cat "no report, wait status " (str status)) "a report"
+                      (cat label " survives and reports"))
+                 (tally-add n got)))))))))
+
+;; Ordinary checks in the suite process
+
+;; Status values, path rules, and the wait outcomes a caller has to tell apart.
+(def- t-basics ((n Tally)) -> Tally (!io !ffi)
+  (let* ((n (chk n (w/io-ok) 0 "the success status is zero"))
+         (n (chk n (w/io-gone) 1 "a gone peer has its own status"))
+         (n (chk n (w/io-signalled) 2 "a signal has its own status"))
+         (n (chk n (w/io-error) 3 "an error has its own status"))
+         (n (chk n (w/accept-error) -1 "an accept error is -1"))
+         (n (chk n (w/accept-signalled) -2 "an accept signal is -2"))
+         (n (chk n (w/accept-exhausted) -3 "spent accept retries are -3"))
+         (n (chk n (w/plain-path-p "/tmp/a.sock") t "a plain absolute path passes"))
+         (n (chk n (w/plain-path-p "rel.sock") nil "a relative path refuses"))
+         (n (chk n (w/plain-path-p "/a/../b") nil "a climbing path refuses"))
+         (n (chk n (w/plain-path-p "/a b") nil "a path with a space refuses"))
+         (n (chk n (w/plain-path-p (cat "/a" (bytes-byte 1) "b")) nil "a control byte refuses"))
+         (fds (ffi-alloc-buf 16))
+         (p (make-pipe)))
+    (w/watch-init fds -1)
+    (w/watch fds (car p) 1)
+    (raw-write (cdr p) "x")
+    (let* ((n (chk n (w/wait-ready fds) t "queued bytes make a pipe ready"))
+           (n (chk n (w/signal-pending? fds) nil "no signal descriptor means no signal")))
+      (c-close (cdr p))
+      (let* ((n (chk n (w/wait-ready fds) t "queued bytes stay ready beside a hangup"))
+             (drained (raw-read (car p) 1))
+             (n (chk n drained "x" "the queued byte still reads"))
+             (n (chk n (w/wait-ready fds) nil "a bare hangup is not traffic")))
+        (c-close (car p))
+        (let* ((n (chk n (w/wait-ready fds) nil "an invalid descriptor ends the wait at once"))
+               (sig (make-pipe))
+               (q (make-pipe)))
+          (raw-write (cdr sig) "s")
+          (raw-write (cdr q) "y")
+          (w/watch-init fds (car sig))
+          (w/watch fds (car q) 1)
+          (let* ((n (chk n (w/signal-pending? fds) t "a fired signal descriptor reads as pending"))
+                 (n (chk n (w/wait-ready fds) nil "a signal wins over ready traffic"))
+                 (n (chk n (raw-read (car sig) 1) "s" "the signal byte drains"))
+                 (n (chk n (w/wait-ready fds) t "traffic reads ready once the signal drains")))
+            (c-close (car sig))
+            (let ((n (chk n (w/signal-pending? fds) nil "a closed signal descriptor is not a signal")))
+              (c-close (cdr sig))
+              (c-close (car q))
+              (c-close (cdr q))
+              (ffi-free-buf fds 16)
+              n)))))))
+
+;; Argument refusals and closed peers, with flags checked after real traffic.
+(def- t-writes ((n Tally)) -> Tally (!io !ffi)
+  (let* ((fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 256))
+         (p (make-pipe)))
+    (w/watch-init fds -1)
+    (let* ((n (chk n (w/write-all fds -1 -1 buf 256 "x" 0) 3 "a bad output descriptor returns the error status"))
+           (n (chk n (w/write-all fds -1 (cdr p) 0 256 "x" 0) 3 "a missing buffer refuses"))
+           (n (chk n (w/write-all fds -1 (cdr p) buf 0 "x" 0) 3 "an empty buffer capacity refuses"))
+           (n (chk n (w/write-all fds -1 (cdr p) buf 256 "x" 2) 3 "an offset past the text refuses"))
+           (n (chk n (w/write-all fds -1 (cdr p) buf 256 "x" 1) 0 "an empty tail succeeds"))
+           (before (flags-of (cdr p)))
+           (n (chk n (w/write-all fds -1 (cdr p) buf 2 "offset-check" 7) 0 "a whole chunked offset write returns the success status"))
+           (n (chk n (flags-of (cdr p)) before "write-all restores the exact output flags"))
+           (n (chk n (raw-read (car p) 5) "check" "only the requested tail arrives"))
+           (n (chk n (w/write-all fds -1 (car p) buf 256 "backwards" 0) 3
+                   "writing to a read end returns the error status, not a gone peer"))
+           (nb (make-pipe)))
+      (c-fcntl (cdr nb) 4 (fx+ (flags-of (cdr nb)) 2048))
+      (let* ((nb-flags (flags-of (cdr nb)))
+             (n (chk n (fxand nb-flags 2048) 2048 "the pipe starts non-blocking"))
+             (n (chk n (w/write-all fds -1 (cdr nb) buf 256 "kept" 0) 0
+                     "a write to a non-blocking pipe succeeds"))
+             (n (chk n (flags-of (cdr nb)) nb-flags
+                     "write-all preserves an existing O_NONBLOCK exactly"))
+             (n (chk n (raw-read (car nb) 4) "kept" "the non-blocking pipe bytes arrive")))
+        (c-close (car nb))
+        (c-close (cdr nb))
+      (c-close (car p))
+      (let* ((n (chk n (w/write-all fds -1 (cdr p) buf 256 "gone" 0) 1 "a closed pipe reader returns the gone status"))
+             (sp (make-socketpair))
+             (sbefore (flags-of (car sp))))
+        (c-close (cdr p))
+        (let* ((binary (cat "a" (bytes-byte 0) (bytes-byte 255) "z"))
+               (n (chk n (w/send-all fds (car sp) buf 2 binary 0) 0 "a chunked binary send succeeds"))
+               (n (chk n (flags-of (car sp)) sbefore "send-all restores the exact socket flags"))
+               (n (chk n (raw-read (cdr sp) 4) binary "binary bytes arrive unchanged")))
+          (c-close (cdr sp))
+          (let ((n (chk n (w/send-all fds (car sp) buf 256 "gone" 0) 1 "a closed socket peer reports a gone peer")))
+            (c-close (car sp))
+            (ffi-free-buf buf 256)
+            (ffi-free-buf fds 16)
+            n)))))))
+
+;; A TCP peer that resets reports ECONNRESET rather than EPIPE, and the write still
+;; calls it io-gone. The client arms a zero linger and closes, which sends a reset;
+;; the server send must name the gone peer, not an error. Loopback setup carries its
+;; own deadlines, so a host without it skips this check cleanly instead of hanging.
+(def- t-tcp-reset ((n Tally)) -> Tally (!io !ffi)
+  (let ((pair (tcp-pair)))
+    (if (null pair)
+      (progn (print "[SKIP] TCP reset check: loopback is unavailable in this process") n)
+      (let* ((srv (nth 0 pair))
+             (cli (nth 1 pair))
+             (accepted (nth 2 pair))
+             (linger (ffi-alloc-buf 8))
+             (fds (ffi-alloc-buf 16))
+             (buf (ffi-alloc-buf 256)))
+        (ffi-write-i32 linger 0 1)
+        (ffi-write-i32 linger 4 0)
+        (c-setsockopt cli 1 13 linger 8)
+        (c-close cli)
+        (sleep-ms 200)
+        (w/watch-init fds -1)
+        (let ((n (chk n (w/send-all fds accepted buf 256 "reset-peer" 0) 1
+                      "a reset TCP peer reports io-gone")))
+          (c-close accepted)
+          (c-close srv)
+          (ffi-free-buf linger 8)
+          (ffi-free-buf buf 256)
+          (ffi-free-buf fds 16)
+          n)))))
+
+;; A stream connection nobody accepted. Its first send meets the same ECONNREFUSED
+;; a departed datagram peer gives, but this socket never had a peer, so SO_TYPE is
+;; what keeps the answer an error. A port somebody else took in the meantime shows
+;; no error bit and skips, since it can't arrange the scene any longer.
+(def- t-tcp-refused ((n Tally)) -> Tally (!io !ffi)
+  (let* ((srv (c-socket 2 1 0))
+         (sa (ffi-alloc-buf 32))
+         (lenbuf (ffi-alloc-buf 8))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 256)))
+    (ffi-memset sa 0 32)
+    (ffi-write-u16 sa 0 2)
+    (ffi-write-u8 sa 4 127)
+    (ffi-write-u8 sa 7 1)
+    (ffi-write-i32 lenbuf 0 32)
+    (let* ((bound (and (fx>= srv 0)
+                       (fx= (c-bind srv sa 16) 0)
+                       (fx= (c-getsockname srv sa lenbuf) 0))))
+      (if (fx>= srv 0) (c-close srv) nil)
+      (let* ((cli (if bound (c-socket 2 1 0) -1))
+             (saved (if (fx>= cli 0) (flags-of cli) -1))
+             (set (if (fx>= cli 0)
+                    (c-fcntl cli 4 (if (fx= (fxand saved 2048) 2048) saved (fx+ saved 2048)))
+                    -1))
+             (joined (if (fx>= set 0) (c-connect cli sa 16) -1))
+             (rev (if (fx< joined 0) (poll-revents cli 4 2000) -1))
+             (n (if (or (fx< cli 0) (fx< rev 0) (fx= (fxand rev 8) 0))
+                  (progn (print "[SKIP] refused stream check: loopback did not refuse the connection")
+                         n)
+                  (progn (w/watch-init fds -1)
+                         (chk n (w/send-all fds cli buf 256 "refused" 0) 3
+                              "a refused stream connection reports io-error, not io-gone")))))
+        (if (fx>= cli 0) (c-close cli) nil)
+        (ffi-free-buf buf 256)
+        (ffi-free-buf fds 16)
+        (ffi-free-buf lenbuf 8)
+        (ffi-free-buf sa 32)
+        n))))
+
+;; A connected UDP socket whose port nobody serves. The ICMP answer makes the next
+;; send meet ECONNREFUSED, and SO_DOMAIN is what keeps that an error rather than
+;; borrowing the Unix datagram peer's name. No error bit means the host dropped the
+;; refusal or somebody took the port, so the scene skips instead of guessing.
+(def- t-udp-refused ((n Tally)) -> Tally (!io !ffi)
+  (let* ((srv (c-socket 2 2 0))
+         (sa (ffi-alloc-buf 32))
+         (lenbuf (ffi-alloc-buf 8))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 256)))
+    (ffi-memset sa 0 32)
+    (ffi-write-u16 sa 0 2)
+    (ffi-write-u8 sa 4 127)
+    (ffi-write-u8 sa 7 1)
+    (ffi-write-i32 lenbuf 0 32)
+    (let* ((bound (and (fx>= srv 0)
+                       (fx= (c-bind srv sa 16) 0)
+                       (fx= (c-getsockname srv sa lenbuf) 0))))
+      (if (fx>= srv 0) (c-close srv) nil)
+      (let* ((cli (if bound (c-socket 2 2 0) -1))
+             (joined (if (fx>= cli 0) (c-connect cli sa 16) -1)))
+        (w/watch-init fds -1)
+        (let* ((first (if (fx= joined 0) (w/send-all fds cli buf 256 "anyone" 0) -1))
+               (rev (if (fx= first 0) (poll-revents cli 0 2000) -1))
+               (n (if (or (fx< rev 0) (fx= (fxand rev 8) 0))
+                    (progn (print "[SKIP] refused UDP check: loopback did not refuse the datagram")
+                           n)
+                    (let ((n (chk n first 0 "the first UDP datagram goes out")))
+                      (chk n (w/send-all fds cli buf 256 "refused" 0) 3
+                           "a refused connected UDP socket reports io-error, not io-gone")))))
+          (if (fx>= cli 0) (c-close cli) nil)
+          (ffi-free-buf buf 256)
+          (ffi-free-buf fds 16)
+          (ffi-free-buf lenbuf 8)
+          (ffi-free-buf sa 32)
+          n)))))
+
+;; Marked canary buffers, each byte carrying its place so any overwrite shows.
+(def- canary-byte ((i i64) (j i64)) -> i64
+  (fx+ 33 (fxmod (fx+ (fx* i 37) j) 90)))
+
+;; Fills one canary buffer.
+(def- mark-canary ((p int) (i i64) (j i64)) -> nil !ffi
+  (if (fx>= j 128)
+    nil
+    (progn (ffi-write-u8 p j (canary-byte i j))
+           (mark-canary p i (fx+ j 1)))))
+
+;; Allocates and marks count canaries, keeping them in allocation order.
+(def- make-canaries ((i i64) (count i64) (acc (list int))) -> (list int) !ffi
+  (if (fx>= i count)
+    (reverse acc)
+    (let ((p (ffi-alloc-buf 128)))
+      (mark-canary p i 0)
+      (make-canaries (fx+ i 1) count (cons p acc)))))
+
+;; Overwritten bytes in one canary.
+(def- canary-damage ((p int) (i i64) (j i64) (bad i64)) -> i64 !ffi
+  (cond
+    ((fx>= j 128) bad)
+    ((fx= (ffi-read-u8 p j) (canary-byte i j)) (canary-damage p i (fx+ j 1) bad))
+    (t (canary-damage p i (fx+ j 1) (fx+ bad 1)))))
+
+;; Overwritten bytes across every canary, freeing each buffer once it's read.
+(def- canaries-damage ((xs (list int)) (i i64) (bad i64)) -> i64 !ffi
+  (if (null xs)
+    bad
+    (let ((damage (canary-damage (car xs) i 0 bad)))
+      (ffi-free-buf (car xs) 128)
+      (canaries-damage (cdr xs) (fx+ i 1) damage))))
+
+;; Puts a freed 65-byte hole directly before twenty marked buffers and then listens.
+;; A uname call with room only for sysname would reuse that hole and write the rest of
+;; struct utsname across the canaries, so zero damage is the whole point of the check.
+(def- t-canary ((n Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((hole (ffi-alloc-buf 65))
+         (canaries (make-canaries 0 20 nil))
+         (buf (ffi-alloc-buf 256)))
+    (ffi-free-buf hole 65)
+    (let* ((srv (w/listen-unix buf (cat root "/canary.sock")))
+           (damage (canaries-damage canaries 0 0))
+           (n (chk n (at srv 1) "" "the canary socket listens"))
+           (n (chk n damage 0 "listen-unix overwrites zero canary bytes")))
+      (c-close (at srv 0))
+      (ffi-free-buf buf 256)
+      n)))
+
+;; A listener under a permissive umask, a signal that arrives first, and the client
+;; that still connects afterwards with the promised flags.
+(def- t-listen-accept ((root str)) -> Tally (!io !ffi)
+  (let* ((n (cons 0 0))
+         (buf (ffi-alloc-buf 256))
+         (fds (ffi-alloc-buf 16))
+         (path (cat root "/rt.sock"))
+         (old-mask (c-umask 0))
+         (srv (w/listen-unix buf path)))
+    (c-umask old-mask)
+    (let* ((n (chk n (at srv 1) "" "a private socket listens"))
+           (n (chk n (perm-of path) 384 "the socket is 0600 even under an open umask"))
+           (n (chk n (fxand (mode-of path) 61440) 49152 "the bound path is a socket"))
+           (n (chk n (fxand (flags-of (at srv 0)) 2048) 2048 "a fresh listener is non-blocking"))
+           (fds-before-again (count-fds))
+           (again (w/listen-unix buf path))
+           (n (chk n (at again 0) -1 "an existing socket path refuses"))
+           (n (chk n (at again 1) "cannot bind socket" "the failed bind names itself"))
+           (n (chk n (count-fds) fds-before-again "a failed bind leaks zero descriptors"))
+           (n (chk n (perm-of path) 384 "the refusal leaves the live socket alone"))
+           (srv-flags (flags-of (at srv 0)))
+           (cli (client-connect path))
+           (n (chk n (fx>= cli 0) t "a client connects"))
+           (sig (make-pipe)))
+      (raw-write (cdr sig) "s")
+      (w/watch-init fds (car sig))
+      (let* ((n (chk n (w/accept-client fds (at srv 0)) -2 "a signal ends an accept as a signal"))
+             (n (chk n (flags-of (at srv 0)) srv-flags "a signalled accept restores the listener flags"))
+             (n (chk n (raw-read (car sig) 1) "s" "the accept signal drains"))
+             (accepted (w/accept-client fds (at srv 0)))
+             (n (chk n (fx>= accepted 0) t "the queued client still accepts afterwards"))
+             (n (chk n (flags-of (at srv 0)) srv-flags "a finished accept restores the listener flags"))
+             (n (chk n (fxand (flags-of accepted) 2048) 2048 "an accepted client is non-blocking"))
+             (n (chk n (fxand (fdflags-of accepted) 1) 1 "an accepted client is close-on-exec"))
+             (accepted-flags (flags-of accepted))
+             (n (chk n (w/send-all fds cli buf 2 "chunk-check-ok" 0) 0 "a small-capacity send succeeds"))
+             (n (chk n (raw-read accepted 14) "chunk-check-ok" "the chunked bytes arrive"))
+             (n (chk n (w/write-all fds -1 accepted buf 256 "reply" 0) 0 "a reply writes to the client"))
+             (n (chk n (flags-of accepted) accepted-flags "write-all keeps an accepted client non-blocking"))
+             (n (chk n (raw-read cli 5) "reply" "the reply arrives"))
+             (n (chk n (w/accept-client fds -1) -1 "a bad listener is an accept error"))
+             (n (chk n (w/close-fd -1) -1 "closing a bad descriptor reports an error")))
+        (c-close cli)
+        (c-close accepted)
+        (c-close (at srv 0))
+        (c-close (car sig))
+        (c-close (cdr sig))
+        (ffi-free-buf fds 16)
+        (ffi-free-buf buf 256)
+        n))))
+
+;; A private directory owned by someone else, when this process can really arrange
+;; one. chown succeeding proves nothing on its own, since an unprivileged nobody can
+;; hand a directory to itself, so the check reads the owner back first. An owner that
+;; didn't move skips without touching the tally, and a real foreign owner returns its
+;; full tally to the caller, failures included.
+(def- t-owner ((n Tally) (buf int) (owned-dir str)) -> Tally (!io !ffi)
+  (let* ((baseline (w/listen-unix buf (cat owned-dir "/base.sock")))
+         (n (chk n (at baseline 1) "" "an owned private directory listens"))
+         (owned (at baseline 0)))
+    (if (fx>= owned 0) (c-close owned) nil)
+    (c-unlink (cat owned-dir "/base.sock"))
+    (let* ((before (uid-of owned-dir))
+           (chowned (c-chown owned-dir 65534 65534))
+           (after (uid-of owned-dir)))
+      (if (or (not (fx= chowned 0)) (fx= after before) (fx= after (c-geteuid)))
+        (progn (print "[SKIP] owner check: chown did not change the directory owner") n)
+        (let* ((refused (w/listen-unix buf (cat owned-dir "/stolen.sock")))
+               (n (chk n (at refused 1) "socket directory is not private"
+                       "a foreign-owned private directory refuses"))
+               (n (chk n (perm-of (cat owned-dir "/stolen.sock")) -1
+                       "a refused owned directory gains no socket")))
+          (c-chown owned-dir (c-geteuid) (c-geteuid))
+          n)))))
+
+;; Directories and names the module must refuse before a socket exists.
+(def- t-refusals ((n Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (open-dir (cat root "/open"))
+         (owned-dir (cat root "/owned")))
+    (c-mkdir open-dir 493)
+    (c-chmod open-dir 493)
+    (mk700 owned-dir)
+    (c-symlink root (cat root "/link"))
+    (let* ((dirfd (c-open root (pin-flags) 0))
+           (fd-before (count-fds))
+           (n (chk n (at (w/listen-unix buf (cat open-dir "/a.sock")) 1)
+                   "socket directory is not private" "a 0755 socket directory refuses"))
+           (n (chk n (at (w/listen-unix buf (cat root "/link/a.sock")) 0) -1
+                   "a linked socket directory refuses"))
+           (n (chk n (at (w/listen-unix buf (cat root "/link//a.sock")) 0) -1
+                   "a trailing-slash link socket directory refuses"))
+           (n (chk n (at (w/listen-unix buf (cat root "/link///b.sock")) 0) -1
+                   "a link behind three trailing slashes refuses"))
+           (n (chk n (at (w/listen-unix buf (cat root "/link/////d.sock")) 0) -1
+                   "a link behind five trailing slashes refuses"))
+           (n (chk n (at (w/listen-unix buf (cat root "/link/./c.sock")) 0) -1
+                   "a dot-component link socket directory refuses"))
+           (n (chk n (at (w/listen-unix buf "relative.sock") 1)
+                   "path is not absolute or holds control bytes, spaces, or . or .. components"
+                   "a relative socket path refuses with every rejected form named"))
+           (n (chk n (at (w/listen-unix buf (cat root "/./dot.sock")) 1)
+                   "path is not absolute or holds control bytes, spaces, or . or .. components"
+                   "a dot component refuses with the same full diagnostic"))
+           (n (chk n (at (w/listen-unix buf (cat root "/../escape.sock")) 0) -1
+                   "a climbing socket path refuses"))
+           (n (chk n (at (w/listen-unix buf (cat root "/missing/a.sock")) 0) -1
+                   "a missing socket directory refuses"))
+           (n (chk n (at (w/listen-unix-at buf -1 root "a.sock") 0) -1 "a bad directory descriptor refuses"))
+           (n (chk n (at (w/listen-unix-at buf dirfd root "../a.sock") 0) -1 "a socket name with a slash refuses"))
+           (n (chk n (at (w/listen-unix-at buf dirfd root "..") 0) -1 "a climbing socket name refuses"))
+           (n (chk n (at (w/listen-unix-at buf dirfd "relative" "a.sock") 0) -1
+                   "a relative canonical path refuses"))
+           (n (chk n (perm-of (cat open-dir "/a.sock")) -1 "a refused directory gains no socket"))
+           (n (chk n (perm-of (cat root "/a.sock")) -1 "a refused link path gains no socket"))
+           (n (chk n (perm-of (cat root "/b.sock")) -1 "a three-slash link path gains no socket"))
+           (n (chk n (perm-of (cat root "/d.sock")) -1 "a five-slash link path gains no socket"))
+           (n (chk n (perm-of (cat root "/c.sock")) -1 "a refused dot link path gains no socket"))
+           (n (chk n (count-fds) fd-before "refused listens leak zero descriptors")))
+      (c-close dirfd)
+      (let* ((n (t-owner n buf owned-dir))
+             ;; Stripping every slash mustn't refuse an honest directory spelled
+             ;; with several of them, or the refusals above would prove too much.
+             (many (w/listen-unix buf (cat root "///many.sock")))
+             (n (chk n (at many 1) "" "a private directory behind three slashes listens"))
+             (n (chk n (perm-of (cat root "/many.sock")) 384
+                     "the three-slash socket stands at 0600 in the real directory")))
+        (if (fx>= (at many 0) 0) (c-close (at many 0)) nil)
+        (ffi-free-buf buf 256)
+        n))))
+
+;; A Unix datagram peer that leaves after real traffic in both directions. The next
+;; write on each connected client meets ECONNREFUSED and reports a gone peer through
+;; write-all and send-all alike. Linux disconnects the socket after that, so another
+;; write and a socket nobody connected stay errors instead of borrowing the peer's name.
+(def- t-dgram-gone ((n Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (fds (ffi-alloc-buf 16))
+         (path (cat root "/dgram.sock"))
+         (server (unix-bind path 2))
+         (first (unix-connect path 2))
+         (second (unix-connect path 2))
+         (never (c-socket 1 2 0)))
+    (w/watch-init fds -1)
+    (raw-write first "a")
+    (raw-write second "b")
+    (let* ((n (chk n (and (fx>= server 0) (fx>= first 0) (fx>= second 0)) t
+                   "the datagram scene binds and connects"))
+           (n (chk n (raw-read server 1) "a" "the first datagram arrives"))
+           (n (chk n (raw-read server 1) "b" "the second datagram arrives")))
+      (c-close server)
+      (let* ((n (chk n (w/write-all fds -1 first buf 256 "gone" 0) 1
+                     "a departed Unix datagram peer reports io-gone through write-all"))
+             (n (chk n (w/send-all fds second buf 256 "gone" 0) 1
+                     "a departed Unix datagram peer reports io-gone through send-all"))
+             (n (chk n (w/write-all fds -1 first buf 256 "again" 0) 3
+                     "the disconnected datagram socket then reports io-error"))
+             (n (chk n (w/write-all fds -1 never buf 256 "nowhere" 0) 3
+                     "a datagram socket nobody connected reports io-error")))
+        (close-fds (list first second never))
+        (c-unlink path)
+        (ffi-free-buf fds 16)
+        (ffi-free-buf buf 256)
+        n))))
+
+;; Paths at the exact sun_path edge, once through a deep directory and once through a
+;; name long enough to push the bind onto the full path, plus the byte past the edge.
+(def- t-sun-path ((n Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         ;; One component brings the parent to 100 bytes, so s.sock lands on 107.
+         (deep (cat root "/" (s/repeat "d" (fx- 99 (len root)))))
+         (exact (cat deep "/s.sock"))
+         (past (cat deep "/ss.sock")))
+    (mk700 deep)
+    (let* ((n (chk n (len exact) 107 "the deep socket path is exactly 107 bytes"))
+           (srv (w/listen-unix buf exact))
+           (n (chk n (at srv 1) "" "a 107-byte socket path listens"))
+           (n (chk n (perm-of exact) 384 "the 107-byte socket is 0600"))
+           (cli (client-connect exact))
+           (n (chk n (fx>= cli 0) t "a client reaches the 107-byte socket"))
+           (n (chk n (len past) 108 "the refused socket path is exactly 108 bytes"))
+           (refused (w/listen-unix buf past))
+           (n (chk n (at refused 1) "sock_path exceeds sun_path" "a 108-byte socket path refuses"))
+           (n (chk n (perm-of past) -1 "the refused path gains no socket"))
+           (slashed (cat deep "///t.sock"))
+           (n (chk n (len slashed) 109 "the extra-slash socket path is exactly 109 bytes"))
+           (slashed-refused (w/listen-unix buf slashed))
+           (n (chk n (at slashed-refused 1) "sock_path exceeds sun_path"
+                   "a 109-byte path refuses before its slashes are stripped"))
+           (n (chk n (perm-of (cat deep "/t.sock")) -1
+                   "the unreachable spelling gains no socket"))
+           (long-name (cat (s/repeat "n" (fx- 101 (len root))) ".sock"))
+           (long-path (cat root "/" long-name))
+           (n (chk n (len long-path) 107 "the long-name socket path is exactly 107 bytes"))
+           (long-srv (w/listen-unix buf long-path))
+           (n (chk n (at long-srv 1) "" "a long socket name listens at 107 bytes")))
+      (c-close cli)
+      (c-close (at srv 0))
+      (c-close (at long-srv 0))
+      (ffi-free-buf buf 256)
+      n)))
+
+;; Twenty full socket cycles plus refusals, with the descriptor count read around them.
+(def- leak-cycle ((root str) (buf int) (fds int) (k i64) (bad i64)) -> i64 !ffi
+  (if (fx<= k 0)
+    bad
+    (let* ((path (cat root "/cycle" (str k) ".sock"))
+           (srv (w/listen-unix buf path))
+           (cli (client-connect path))
+           (accepted (w/accept-client fds (at srv 0)))
+           (sent (w/send-all fds cli buf 256 "ping" 0))
+           (refused (w/listen-unix buf (cat root "/missing/x.sock")))
+           (ok (and (fx>= accepted 0) (fx= sent 0) (fx= (at refused 0) -1))))
+      (c-close cli)
+      (c-close accepted)
+      (c-close (at srv 0))
+      (c-unlink path)
+      (leak-cycle root buf fds (fx- k 1) (fx+ bad (if ok 0 1))))))
+
+;; Descriptor counts around repeated listening, accepting, writing, and refusing.
+(def- t-leaks ((n Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (fds (ffi-alloc-buf 16)))
+    (w/watch-init fds -1)
+    (let* ((before (count-fds))
+           (bad (leak-cycle root buf fds 20 0))
+           (after (count-fds))
+           (n (chk n bad 0 "twenty socket cycles all succeed"))
+           (n (chk n after before "twenty socket cycles leak zero descriptors")))
+      (ffi-free-buf fds 16)
+      (ffi-free-buf buf 256)
+      n)))
+
+;; Accepts until the signal fires, counting clients and posting one byte per client
+;; to the counted pipe as each accept lands. Answers the count, or -1 on error.
+(def- accept-all ((fds int) (srv i64) (counted i64) (count i64)) -> i64 !ffi
+  (let ((cli (w/accept-client fds srv)))
+    (cond ((fx>= cli 0)
+           (progn (raw-write counted "a")
+                  (c-close cli)
+                  (accept-all fds srv counted (fx+ count 1))))
+          ((fx= cli -2) count)
+          (t -1))))
+
+;; Joins k clients at a pace the backlog can hold, holding each until the caller exits.
+(def- connect-all ((path str) (k i64)) -> i64 !ffi
+  (if (fx<= k 0)
+    0
+    (progn (client-connect path) (sleep-ms 20) (connect-all path (fx- k 1)))))
+
+;; Waits for all twenty accepted bytes to a deadline of its own: 0 once every client
+;; has really been accepted, 8 when the deadline passes first, and 9 when the
+;; acceptors go away. Counting bytes the accept loops posted is what replaces a guess
+;; about how long twenty accepts ought to take on a loaded host.
+(def- wait-counted ((fd i64) (got i64) (deadline i64) (buf int)) -> i64 !ffi
+  (cond
+    ((fx>= got 20) 0)
+    ((fx>= (now-ms) deadline) 8)
+    (t (let ((rev (poll-revents fd 1 100)))
+         (if (fx< rev 0)
+           (wait-counted fd got deadline buf)
+           (let* ((n (c-read fd buf (fx- 20 got)))
+                  (e (if (fx< n 0) (test-errno) 0)))
+             (cond ((fx> n 0) (wait-counted fd (fx+ got n) deadline buf))
+                   ((fx= e 4) (wait-counted fd got deadline buf))
+                   (t 9))))))))
+
+;; Kills and reaps one helper when it exists, so a later fork failure can't leave
+;; an earlier helper blocked in an accept nobody will ever stop.
+(def- stop-helper ((pid i64)) -> nil !ffi
+  (if (fx> pid 0) (progn (c-kill pid 9) (reap pid) nil) nil))
+
+;; The parent's share of the shared-listener scene once every helper exists. It
+;; accepts beside the helper, reads that helper's count, and reaps all three.
+(def- t-concurrent-run ((n Tally) (buf int) (path str) (srv-fd i64) (sig (pair i64 i64)) (done (pair i64 i64)) (counted (pair i64 i64)) (parent-fds int) (child-fds int) (acceptor i64) (connector i64) (watchdog i64)) -> Tally (!io !ffi)
+  (c-close (cdr sig))
+  (let* ((mine (accept-all parent-fds srv-fd (cdr counted) 0))
+         (rbuf (ffi-alloc-buf 8)))
+    (c-close (cdr counted))
+    (let* ((got (raw-read-loop (car done) rbuf 0 8))
+           (theirs (if (fx= got 8) (ffi-read-i64-fx rbuf 0) -1)))
+      (ffi-free-buf rbuf 8)
+      (let* ((waited-a (reap acceptor))
+             (waited-c (reap connector))
+             (stopped (c-kill watchdog 9))
+             (waited-w (reap watchdog))
+             (n (chk n (and (fx>= mine 0) (fx<= mine 20)) t
+                     "the parent share of the clients is a valid split"))
+             (n (chk n (and (fx>= theirs 0) (fx<= theirs 20)) t
+                     "the helper share of the clients is a valid split"))
+             (n (chk n (fx+ mine theirs) 20
+                     "two acceptors serve all 20 clients between them"))
+             (n (chk n waited-a 0 "the helper acceptor exits after the stop signal"))
+             (n (chk n waited-c 0
+                     "the connector saw all 20 clients accepted before stopping"))
+             (n (chk n (fxand (flags-of srv-fd) 2048) 2048 "the listener stays non-blocking")))
+        (c-close (car done))
+        (c-close srv-fd)
+        (c-close (car sig))
+        (c-unlink path)
+        (ffi-free-buf child-fds 16)
+        (ffi-free-buf parent-fds 16)
+        (ffi-free-buf buf 256)
+        n))))
+
+;; Two acceptors and one connector share a single listener. The connector joins 20
+;; clients at a pace the backlog can hold, then waits on its own generous deadline
+;; until the accept loops have posted all twenty accepted bytes before it fires the
+;; shared signal. Scheduling owes nobody fairness here, so any split that serves all
+;; 20 clients cleanly passes, but the stop can't outrun an acceptor that's merely
+;; slow. The watchdog doesn't trust the signal descriptor it's meant to test: it
+;; kills the helpers and fires the signal, and when that still hasn't unblocked this
+;; process's own accept two seconds later, it kills this process as well. That death
+;; reaches the supervisor as a missing report, so no outer timeout has to rescue it.
+(def- t-concurrent-body ((root str)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (path (cat root "/concurrent.sock"))
+         (srv (w/listen-unix buf path))
+         (srv-fd (at srv 0))
+         (n (chk (cons 0 0) (fxand (flags-of srv-fd) 2048) 2048 "the concurrent listener is non-blocking"))
+         (sig (make-pipe))
+         (done (make-pipe))
+         (counted (make-pipe))
+         (scenario (c-getpid))
+         (parent-fds (ffi-alloc-buf 16))
+         (child-fds (ffi-alloc-buf 16)))
+    (if (fx< srv-fd 0)
+      (progn (ffi-free-buf child-fds 16) (ffi-free-buf parent-fds 16) (ffi-free-buf buf 256) n)
+      (progn
+        (w/watch-init parent-fds (car sig))
+        (let ((acceptor (c-fork)))
+          (cond
+            ((fx= acceptor 0)
+             (progn (c-close (cdr sig))
+                    (c-close (car done))
+                    (c-close (car counted))
+                    (w/watch-init child-fds (car sig))
+                    (let ((count (accept-all child-fds srv-fd (cdr counted) 0)))
+                      (if (fx>= count 0)
+                        (let ((wbuf (ffi-alloc-buf 8)))
+                          (ffi-write-i64 wbuf 0 count)
+                          (raw-write-loop (cdr done) wbuf 0 8)
+                          (ffi-free-buf wbuf 8))
+                        nil)
+                      (c-close (cdr counted))
+                      (c-close (cdr done))
+                      (c-close srv-fd)
+                      (c-close (car sig))
+                      (ffi-free-buf child-fds 16)
+                      (c-exit (if (fx>= count 0) 0 9))
+                      (cons 0 0))))
+            ((fx> acceptor 0)
+             (progn
+               (c-close (cdr done))
+               (let ((connector (c-fork)))
+                 (cond
+                   ((fx= connector 0)
+                    (progn (c-close (car sig))
+                           (c-close (car done))
+                           (c-close (cdr counted))
+                           (c-close srv-fd)
+                           (connect-all path 20)
+                           (let* ((cbuf (ffi-alloc-buf 32))
+                                  (all (wait-counted (car counted) 0 (fx+ (now-ms) 8000) cbuf)))
+                             (ffi-free-buf cbuf 32)
+                             (raw-write (cdr sig) "s")
+                             (c-close (car counted))
+                             (c-close (cdr sig))
+                             (c-exit all)
+                             (cons 0 0))))
+                   ((fx> connector 0)
+                    (progn
+                      (c-close (car counted))
+                      (let ((watchdog (c-fork)))
+                        (cond
+                          ((fx= watchdog 0)
+                           (progn (c-close (car sig))
+                                  (c-close (car done))
+                                  (c-close (cdr counted))
+                                  (c-close srv-fd)
+                                  (sleep-ms 10000)
+                                  (c-kill acceptor 9)
+                                  (c-kill connector 9)
+                                  (raw-write (cdr sig) "s")
+                                  (c-close (cdr sig))
+                                  ;; The signal descriptor had its chance. A parent
+                                  ;; accept that still hasn't returned gets killed,
+                                  ;; because that's the one unblock a broken signal
+                                  ;; path can't argue with.
+                                  (sleep-ms 2000)
+                                  (c-kill scenario 9)
+                                  (c-exit 0)
+                                  (cons 0 0)))
+                          ((fx< watchdog 0)
+                           ;; No watchdog means no independent escape, so this
+                           ;; scene doesn't start accepting at all. Both helpers
+                           ;; die and get reaped here rather than staying blocked.
+                           (progn (stop-helper acceptor)
+                                  (stop-helper connector)
+                                  (close-fds (list (car sig) (cdr sig) (car done)
+                                                   (cdr counted) srv-fd))
+                                  (c-unlink path)
+                                  (ffi-free-buf child-fds 16)
+                                  (ffi-free-buf parent-fds 16)
+                                  (ffi-free-buf buf 256)
+                                  (chk n watchdog 1 "the scenario watchdog forks")))
+                          (t (t-concurrent-run (chk n t t "the scenario watchdog forks")
+                                               buf path srv-fd sig done counted
+                                               parent-fds child-fds acceptor
+                                               connector watchdog))))))
+                   (t (progn (stop-helper acceptor)
+                             (close-fds (list (car sig) (cdr sig) (car done)
+                                              (car counted) (cdr counted) srv-fd))
+                             (c-unlink path)
+                             (ffi-free-buf child-fds 16)
+                             (ffi-free-buf parent-fds 16)
+                             (ffi-free-buf buf 256)
+                             (chk n connector 1 "the connector forks")))))))
+            (t (progn (close-fds (list (car sig) (cdr sig) (car done) (cdr done)
+                                       (car counted) (cdr counted) srv-fd))
+                      (c-unlink path)
+                      (ffi-free-buf child-fds 16)
+                      (ffi-free-buf parent-fds 16)
+                      (ffi-free-buf buf 256)
+                      (chk n acceptor 1 "the helper acceptor forks")))))))))
+
+;; Runs one directory scenario in its own process under a fifteen-second deadline.
+;; A wedged accept therefore becomes one named failure here, whether it's the plain
+;; listen-and-accept scene or the shared listener whose watchdog had to kill its
+;; scenario process, while the rest of the suite carries on.
+(def- guarded-root ((n Tally) (root str) (id i64) (label str)) -> Tally (!io !ffi)
+  (let* ((p (make-pipe))
+         (pid (c-fork)))
+    (cond
+      ((fx= pid 0)
+       (progn (c-close (car p))
+              (report! (cdr p) (if (fx= id 1) (t-listen-accept root)
+                                   (t-concurrent-body root)))
+              (c-close (cdr p))
+              (c-exit 0)
+              n))
+      ((fx< pid 0) (chk n pid 1 (cat label " forks")))
+      (t (progn
+           (c-close (cdr p))
+           (if (not (readable-within? (car p) 15000))
+             (progn (c-kill pid 9)
+                    (reap pid)
+                    (c-close (car p))
+                    (chk n "still running" "finished"
+                         (cat label " finishes without an outer timeout")))
+             (let* ((got (read-report (car p)))
+                    (status (reap pid)))
+               (c-close (car p))
+               (if (null got)
+                 (chk n (cat "no report, wait status " (str status)) "a report"
+                      (cat label " survives and reports"))
+                 (tally-add n got)))))))))
+
+;; The shared listener under the same supervisor as the plain accept scene.
+(def- t-concurrent ((n Tally) (root str)) -> Tally (!io !ffi)
+  (guarded-root n root 2 "the concurrent scenario"))
+
+;; Errors and busy loops from the kernel, in a filtered child
+;;
+;; Each child sets its scene up first, then installs a notification filter for the calls
+;; the module is about to make and hands the listening descriptor to its parent. The
+;; parent answers each notification with an exact error or lets the original syscall
+;; run, so the module meets real EINTR, ENOSYS, ECONNABORTED, EAGAIN, and EIO without a
+;; seam in production code. Plain accept is its own syscall on x86-64 and accept4
+;; without flags on aarch64, and the parent tells those apart from the module's flagged
+;; accept4. The same parent counts calls where counting is the point: a guard page
+;; probe owes a mincore and no mmap, and a sticky TCP output error owes few polls.
+
+;; Syscall numbers on this target, in order: accept4, plain accept, seccomp, listen,
+;; fcntl, write, mincore, mmap, openat, open, poll, sendto, fstat, bind, and
+;; getsockopt. A -1
+;; marks a call the library doesn't make on that target, since aarch64 has neither accept nor open and
+;; its poll reaches the kernel as ppoll.
+(def- fault-numbers () -> (list i64) !ffi
+  (let ((arch (ffi-read-cstr (c-getauxval 15) 32)))
+    (cond ((equal arch "x86_64") (list 288 43 317 50 72 1 27 9 257 2 7 44 5 49 55))
+          ((equal arch "aarch64") (list 242 -1 277 201 25 64 232 222 56 -1 73 206 80 200 209))
+          (t (error "unsupported syscall notification target")))))
+
+;; One classic BPF instruction in the filter buffer.
+(def- filter-insn! ((p int) (i i64) (code i64) (jt i64) (jf i64) (k i64)) -> nil !ffi
+  (let ((at (fx* i 8)))
+    (ffi-write-u16 p at code)
+    (ffi-write-u8 p (fx+ at 2) jt)
+    (ffi-write-u8 p (fx+ at 3) jf)
+    (ffi-write-i32 p (fx+ at 4) k)
+    nil))
+
+;; Writes a notify test for each syscall in xs from instruction i, skipping the -1
+;; marks, and answers the next free instruction.
+(def- filter-calls! ((p int) (i i64) (xs (list i64))) -> i64 !ffi
+  (cond
+    ((null xs) i)
+    ((fx< (car xs) 0) (filter-calls! p i (cdr xs)))
+    (t (progn (filter-insn! p i 21 0 1 (car xs))
+              (filter-insn! p (fx+ i 1) 6 0 0 2143289344)
+              (filter-calls! p (fx+ i 2) (cdr xs))))))
+
+;; Installs the notification filter after disabling privilege gains, and answers the
+;; listening descriptor that the parent will service. Seccomp itself stays out of the
+;; filter, because installing it is the one call here nobody should answer for. The
+;; buffer leaves the program header well past every instruction, since each call
+;; costs two of them and the list no longer fits before byte 200.
+(def- fault-listener! ((nums (list i64))) -> i64 !ffi
+  (let ((p (ffi-alloc-buf 512)))
+    (filter-insn! p 0 32 0 0 0)
+    (let ((next (filter-calls! p 1 (list (nth 0 nums) (nth 1 nums) (nth 3 nums)
+                                         (nth 4 nums) (nth 5 nums) (nth 6 nums)
+                                         (nth 7 nums) (nth 8 nums) (nth 9 nums)
+                                         (nth 10 nums) (nth 11 nums) (nth 12 nums)
+                                         (nth 13 nums) (nth 14 nums)))))
+      (filter-insn! p next 6 0 0 2147418112)
+      (ffi-write-u16 p 400 (fx+ next 1))
+      (ffi-write-i64 p 408 p)
+      (let ((fd (if (fx= (c-prctl 38 1 0 0 0) 0)
+                  (c-syscall (nth 2 nums) 1 8 (+ p 400) 0 0 0)
+                  -1)))
+        (ffi-free-buf p 512)
+        fd))))
+
+;; Transfers the listening descriptor over a socket pair with one byte and SCM_RIGHTS.
+(def- listener-transfer! ((socket i64) (fd i64) (send? bool)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf 128)))
+    (ffi-write-i64 p 16 (+ p 64))
+    (ffi-write-i64 p 24 1)
+    (ffi-write-i64 p 32 (+ p 96))
+    (ffi-write-i64 p 40 24)
+    (ffi-write-i64 p 64 (+ p 80))
+    (ffi-write-i64 p 72 1)
+    (ffi-write-i64 p 96 20)
+    (ffi-write-i32 p 104 1)
+    (ffi-write-i32 p 108 1)
+    (ffi-write-i32 p 112 fd)
+    (let* ((rc (if send? (c-sendmsg socket p 0) (c-recvmsg socket p 0)))
+           (got (if (fx= rc 1) (ffi-read-i32 p 112) -1)))
+      (ffi-free-buf p 128)
+      got)))
+
+;; Installs the filter and hands its listening descriptor to the parent. Every scenario
+;; does this even when it is about to skip, because the parent is waiting on that
+;; descriptor before it will service anything.
+(def- fault-arm? ((transport i64)) -> bool !ffi
+  (let* ((listener (fault-listener! (fault-numbers)))
+         (handed (if (fx>= listener 0) (listener-transfer! transport listener t) -1)))
+    (c-close listener)
+    (c-close transport)
+    (and (fx>= listener 0) (fx>= handed 0))))
+
+;; The label each filtered scenario carries into its failure lines.
+(def- fault-label ((id i64)) -> str
+  (cond ((fx= id 1) "interrupted accept4")
+        ((fx= id 2) "missing accept4")
+        ((fx= id 3) "interrupted fallback accept")
+        ((fx= id 4) "aborted clients")
+        ((fx= id 5) "stolen accept readiness")
+        ((fx= id 6) "a failed listener")
+        ((fx= id 7) "a failed flag restore")
+        ((fx= id 8) "interrupted flag and write calls")
+        ((fx= id 9) "the guard page probe")
+        ((fx= id 10) "a bind nobody probes /proc for")
+        ((fx= id 11) "a sticky TCP output error")
+        ((fx= id 12) "an unclassifiable output")
+        ((fx= id 13) "the /proc diagnosis after a failed bind")
+        ((fx= id 14) "a stop inside the rest poll")
+        ((fx= id 15) "a broken input beside a draining sticky output")
+        ((fx= id 16) "permanent EINTR on fstat")
+        ((fx= id 17) "a sticky input that won't stat")
+        ((fx= id 19) "EIO on a broken separate input beside a draining sticky output")
+        ((fx= id 20) "EINTR on the first writable poll")
+        ((fx= id 21) "a listener whose F_SETFL fails")
+        (t "ordinary writes that ask nothing extra")))
+
+;; One filtered child: queue a client, install the filter, hand it over, then accept.
+;; Scenarios one through three must still deliver the client with both flags set, and
+;; the last two must spend their retries without dressing that up as anything else.
+(def- fault-child-accept ((id i64) (root str) (transport i64)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (fds (ffi-alloc-buf 16))
+         (path (cat root "/fault" (str id) ".sock"))
+         (srv (w/listen-unix buf path))
+         (cli (client-connect path))
+         (srv-flags (flags-of (at srv 0)))
+         (label (fault-label id)))
+    (w/watch-init fds -1)
+    (raw-write cli "hi")
+    (let ((armed (fault-arm? transport)))
+      (if (or (not armed) (fx< (at srv 0) 0) (fx< cli 0))
+        (chk (cons 0 0) "setup failed" "a queued client and a filter"
+             (cat label " sets up its kernel filter"))
+        (let* ((accepted (w/accept-client fds (at srv 0)))
+               (n (if (fx<= id 3)
+                    (let* ((n (chk (cons 0 0) (fx>= accepted 0) t (cat label " still delivers the client")))
+                           (n (chk n (fxand (flags-of accepted) 2048) 2048
+                                   (cat label " keeps the client non-blocking")))
+                           (n (chk n (fxand (fdflags-of accepted) 1) 1
+                                   (cat label " keeps the client close-on-exec")))
+                           (n (chk n (raw-read accepted 2) "hi" (cat label " carries the client bytes"))))
+                      n)
+                    (chk (cons 0 0) accepted -3 (cat label " end as spent retries"))))
+               (n (chk n (flags-of (at srv 0)) srv-flags (cat label " restore the listener flags"))))
+          (c-close cli)
+          (c-close accepted)
+          (c-close (at srv 0))
+          (c-unlink path)
+          (ffi-free-buf fds 16)
+          (ffi-free-buf buf 256)
+          n)))))
+
+;; A listener the kernel refuses after a good bind, either at listen itself or at the
+;; F_SETFL that would make it non-blocking. The socket file the bind created has to go
+;; away with the descriptor either way, because a leftover path would refuse every
+;; later attempt to listen there.
+(def- fault-child-listen ((id i64) (root str) (transport i64)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (flags? (fx= id 21))
+         (path (cat root (if flags? "/flags.sock" "/refused.sock")))
+         (label (if flags? "a failed listener F_SETFL" "a refused listen"))
+         (armed (fault-arm? transport)))
+    (if (not armed)
+      (progn (ffi-free-buf buf 256)
+             (chk (cons 0 0) "setup failed" "a filter" (cat label " sets up its kernel filter")))
+      (let* ((before (count-fds))
+             (result (w/listen-unix buf path))
+             (n (chk (cons 0 0) (at result 0) -1 (cat label " hands back no listener")))
+             (n (chk n (at result 1)
+                     (if flags? "cannot set socket flags" "cannot listen on socket")
+                     (cat label " names itself")))
+             (n (chk n (perm-of path) -1
+                     (if flags?
+                       "a failed listener F_SETFL leaves no 0600 socket behind"
+                       "a refused listen cleans up the socket it bound")))
+             (n (chk n (count-fds) before (cat label " leaks zero descriptors"))))
+        (ffi-free-buf buf 256)
+        n))))
+
+;; A pipe write whose flag restore the kernel refuses. Every byte still goes out, so
+;; only the restore can explain an error answer here.
+(def- fault-child-restore ((transport i64)) -> Tally (!io !ffi)
+  (let* ((fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 256))
+         (p (make-pipe)))
+    (w/watch-init fds -1)
+    (let ((armed (fault-arm? transport)))
+      (if (not armed)
+        (chk (cons 0 0) "setup failed" "a filter" "a failed flag restore sets up its kernel filter")
+        (let* ((status (w/write-all fds -1 (cdr p) buf 256 "hello" 0))
+               (n (chk (cons 0 0) status 3
+                       "a failed F_SETFL restore reports io-error, not io-ok"))
+               (n (chk n (raw-read (car p) 5) "hello"
+                       "the bytes still arrived before the restore failed")))
+          (c-close (car p))
+          (c-close (cdr p))
+          (ffi-free-buf buf 256)
+          (ffi-free-buf fds 16)
+          n)))))
+
+;; A pipe write whose first flag read and first write both meet EINTR. The reply and
+;; the restored flags have to look exactly as if no signal had landed at all.
+(def- fault-child-eintr ((transport i64)) -> Tally (!io !ffi)
+  (let* ((fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 256))
+         (p (make-pipe))
+         (before (flags-of (cdr p))))
+    (w/watch-init fds -1)
+    (let ((armed (fault-arm? transport)))
+      (if (not armed)
+        (chk (cons 0 0) "setup failed" "a filter" "interrupted calls set up their kernel filter")
+        (let* ((status (w/write-all fds -1 (cdr p) buf 256 "eintr-ok" 0))
+               (n (chk (cons 0 0) status 0
+                       "EINTR on the flag read and the write both retry to success"))
+               (n (chk n (raw-read (car p) 8) "eintr-ok" "the interrupted bytes arrive once"))
+               (n (chk n (flags-of (cdr p)) before
+                       "the interrupted write restores the exact flags")))
+          (c-close (car p))
+          (c-close (cdr p))
+          (ffi-free-buf buf 256)
+          (ffi-free-buf fds 16)
+          n)))))
+
+;; A later module call in a process whose guard page already stands. The parent counts
+;; the calls at the guard address, where a probe owes a mincore and no new mmap.
+(def- fault-child-mincore ((root str) (transport i64)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (fds (ffi-alloc-buf 16))
+         (path (cat root "/guard.sock"))
+         (srv (w/listen-unix buf path))
+         (p (make-pipe)))
+    (w/watch-init fds -1)
+    (c-close (at srv 0))
+    (c-unlink path)
+    (let ((armed (fault-arm? transport)))
+      (if (or (not armed) (fx< (at srv 0) 0))
+        (chk (cons 0 0) "setup failed" "a filter" "the guard page probe sets up its kernel filter")
+        (let ((n (chk (cons 0 0) (w/write-all fds -1 (cdr p) buf 256 "x" 1) 0
+                      "a later call reuses the standing guard page")))
+          (c-close (car p))
+          (c-close (cdr p))
+          (ffi-free-buf fds 16)
+          (ffi-free-buf buf 256)
+          n)))))
+
+;; A pinned directory in a process where every open answers ENOENT, as a missing
+;; /proc probe would. The bind through the pinned path still works, so probing first
+;; would be the only thing standing in its way; the parent's open count of zero is
+;; what proves the module never asked.
+(def- fault-child-proc ((root str) (transport i64)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (dirfd (c-open root (pin-flags) 0))
+         (armed (fault-arm? transport)))
+    (if (or (not armed) (fx< dirfd 0))
+      (chk (cons 0 0) "setup failed" "a filter" "an unprobed bind sets up its kernel filter")
+      (let* ((result (w/listen-unix-at buf dirfd root "proc.sock"))
+             (n (chk (cons 0 0) (at result 1) ""
+                     "a working bind succeeds where every open answers ENOENT"))
+             (n (chk n (perm-of (cat root "/proc.sock")) 384
+                     "the unprobed socket stands at 0600")))
+        (if (fx>= (at result 0) 0) (c-close (at result 0)) nil)
+        (c-close dirfd)
+        (ffi-free-buf buf 256)
+        n))))
+
+;; Runs the sticky-error write itself, once loopback and the timestamp queue have both
+;; agreed to exist. A helper fires the signal after the given delay, so a writer that
+;; spins on POLLERR would make thousands of polls before it stopped, while a resting
+;; writer makes well under two thousand at a two-millisecond rest.
+(def- fault-pollerr-write ((pair (list i64)) (transport i64) (delay i64)) -> Tally (!io !ffi)
+  (let* ((srv (nth 0 pair))
+         (cli (nth 1 pair))
+         (accepted (nth 2 pair))
+         (sig (make-pipe))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 8192))
+         (text (s/repeat "x" 500000))
+         (helper (c-fork)))
+    (cond
+      ((fx= helper 0)
+       (progn (c-close (car sig))
+              (c-close transport)
+              (close-fds pair)
+              (sleep-ms delay)
+              (raw-write (cdr sig) "s")
+              (c-exit 0)
+              (cons 0 0)))
+      ((fx> helper 0)
+       (progn (c-close (cdr sig))
+              (w/watch-init fds (car sig))
+              (let ((armed (fault-arm? transport)))
+                (if (not armed)
+                  (chk (cons 0 0) "setup failed" "a filter"
+                       "a sticky TCP output error sets up its kernel filter")
+                  (let* ((status (w/write-all fds accepted accepted buf 8192 text 0))
+                         (n (chk (cons 0 0) status 2
+                                 "a sticky TCP output error still honours the signal"))
+                         (n (chk n (w/signal-pending? fds) t
+                                 "the stop byte is really pending after the sticky write"))
+                         (waited (reap helper))
+                         (n (chk n waited 0 "the signalling helper exits")))
+                    (close-fds pair)
+                    (c-close (car sig))
+                    (ffi-free-buf buf 8192)
+                    (ffi-free-buf fds 16)
+                    n)))))
+      (t (progn (fault-arm? transport)
+                (chk (cons 0 0) helper 1 "the signalling helper forks"))))))
+
+;; A full TCP socket with an unread timestamp queue, so poll keeps reporting POLLERR
+;; while every send still says EAGAIN.
+(def- fault-child-pollerr ((transport i64) (delay i64)) -> Tally (!io !ffi)
+  (let ((pair (sticky-tcp-pair)))
+    (if (null pair)
+      (progn (fault-arm? transport)
+             (print "[SKIP] sticky TCP error check: loopback or the timestamp queue is unavailable")
+             (cons 0 0))
+      (fault-pollerr-write pair transport delay))))
+
+;; A closed socket under the restored default SIGPIPE disposition, whose fstat first
+;; meets EINTR and then EPERM. The retry finds a socket and reports the gone peer
+;; safely. The refusal must fail closed as io-error with the flags untouched, since
+;; treating it as a pipe would toggle O_NONBLOCK and then die on a plain write.
+(def- fault-child-fstat ((transport i64)) -> Tally (!io !ffi)
+  (let* ((fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 256))
+         (sp (make-socketpair))
+         (before (flags-of (cdr sp))))
+    (w/watch-init fds -1)
+    ;; One empty call publishes the guard, so the default disposition restored
+    ;; next is really the caller's to lose.
+    (w/write-all fds -1 (cdr sp) buf 256 "x" 1)
+    (c-signal 13 0)
+    (c-close (car sp))
+    (let ((armed (fault-arm? transport)))
+      (if (not armed)
+        (chk (cons 0 0) "setup failed" "a filter"
+             "an unclassifiable output sets up its kernel filter")
+        (let* ((n (chk (cons 0 0) (w/write-all fds -1 (cdr sp) buf 256 "gone" 0) 1
+                       "EINTR on fstat retries and finds the closed socket"))
+               (n (chk n (w/write-all fds -1 (cdr sp) buf 256 "blind" 0) 3
+                       "EPERM on fstat reports io-error and the process lives"))
+               (n (chk n (flags-of (cdr sp)) before
+                       "an unclassifiable output keeps its exact flags")))
+          (c-close (cdr sp))
+          (ffi-free-buf buf 256)
+          (ffi-free-buf fds 16)
+          n)))))
+
+;; Binds that really fail, with the /proc probe answering differently each time. A
+;; missing component plus a probe that meets EINTR before ENOENT names /proc, a
+;; full descriptor table in either spelling doesn't, and a collision earns no probe
+;; at all. The parent counts the opens, which is what makes that last part exact.
+(def- fault-child-proc-diagnosis ((root str) (transport i64)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (dirfd (c-open root (pin-flags) 0))
+         (armed (fault-arm? transport)))
+    (if (or (not armed) (fx< dirfd 0))
+      (chk (cons 0 0) "setup failed" "a filter"
+           "the /proc diagnosis sets up its kernel filter")
+      (let* ((missing (w/listen-unix-at buf dirfd root "gone.sock"))
+             (n (chk (cons 0 0) (at missing 0) -1 "a missing /proc hands back no listener"))
+             (n (chk n (at missing 1) "cannot bind socket because /proc/self/fd is unavailable"
+                     "EINTR on the probe retries before /proc gets its own message"))
+             (n (chk n (at (w/listen-unix-at buf dirfd root "emfile.sock") 1)
+                     "cannot bind socket" "EMFILE on the probe doesn't blame /proc"))
+             (n (chk n (at (w/listen-unix-at buf dirfd root "enfile.sock") 1)
+                     "cannot bind socket" "ENFILE on the probe doesn't blame /proc"))
+             (n (chk n (at (w/listen-unix-at buf dirfd root "taken.sock") 1)
+                     "cannot bind socket" "a bind collision keeps the plain message"))
+             (n (chk n (perm-of (cat root "/gone.sock")) -1
+                     "a missing /proc gains no socket")))
+        (c-close dirfd)
+        (ffi-free-buf buf 256)
+        n))))
+
+;; A sticky output whose reader is already draining when the kernel finally runs
+;; the first full poll, beside a separate pipe input that carries POLLERR. The parent
+;; holds that poll's notification until the reader has made room, so the output is
+;; writable as well as sticky; the broken input still has to win. Scenario 19 also
+;; answers EIO to the identity fstat, because metadata nobody could read mustn't turn
+;; this genuinely separate pipe into an alias of the socket and let all 600,000 bytes
+;; go out as io-ok.
+(def- fault-child-separate-draining ((id i64) (transport i64)) -> Tally (!io !ffi)
+  (let ((pair (sticky-tcp-pair)))
+    (if (null pair)
+      (progn (fault-arm? transport)
+             (print "[SKIP] draining sticky check: loopback or the timestamp queue is unavailable")
+             (cons 0 0))
+      (let* ((srv (nth 0 pair))
+             (cli (nth 1 pair))
+             (accepted (nth 2 pair))
+             (in-p (make-pipe))
+             (fds (ffi-alloc-buf 16))
+             (buf (ffi-alloc-buf 8192)))
+        (c-close (car in-p))
+        (let ((reader (c-fork)))
+          (cond
+            ((fx= reader 0)
+             (progn (c-close srv) (c-close accepted) (c-close (cdr in-p))
+                    (c-close transport) (sleep-ms 300)
+                    (let ((rc (drain-check cli buf 0 600000 0)))
+                      (c-close cli) (c-exit rc) (cons 0 0))))
+            ((fx> reader 0)
+             (progn (c-close cli)
+                    (w/watch-init fds -1)
+                    (let ((armed (fault-arm? transport)))
+                      (if (not armed)
+                        (progn (stop-helper reader)
+                               (chk (cons 0 0) "setup failed" "a filter"
+                                    "the draining sticky write sets up its kernel filter"))
+                        (let ((status (w/write-all fds (cdr in-p) accepted buf 8192
+                                                   (s/repeat "0123456789" 60000) 0)))
+                          (c-close accepted)
+                          (c-close srv)
+                          (c-close (cdr in-p))
+                          (let* ((waited (reap reader))
+                                 (n (chk (cons 0 0) status 3
+                                         (if (fx= id 19)
+                                           "EIO on fstat for a separate broken pipe returns io-error, not io-ok"
+                                           "a broken separate input wins while the sticky output drains")))
+                                 (n (chk n waited 1024
+                                         (if (fx= id 19)
+                                           "the reader doesn't receive all 600000 bytes past the broken input"
+                                           "the draining reader sees the reply end early"))))
+                            (ffi-free-buf buf 8192)
+                            (ffi-free-buf fds 16)
+                            n))))))
+            (t (progn (fault-arm? transport) (close-fds pair) (c-close (cdr in-p))
+                      (ffi-free-buf buf 8192) (ffi-free-buf fds 16)
+                      (chk (cons 0 0) reader 1 "the draining sticky reader forks")))))))))
+
+;; An fstat the kernel interrupts forever. A fired signal descriptor ends the first
+;; write after one interruption, and the bound ends the next one without a signal,
+;; so the parent's exact count tells both halves apart.
+(def- fault-child-fstat-eintr ((transport i64)) -> Tally (!io !ffi)
+  (let* ((fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 256))
+         (sp (make-socketpair))
+         (sig (make-pipe)))
+    (raw-write (cdr sig) "s")
+    (w/watch-init fds (car sig))
+    (let ((armed (fault-arm? transport)))
+      (if (not armed)
+        (chk (cons 0 0) "setup failed" "a filter"
+             "the interrupted fstat sets up its kernel filter")
+        (let* ((n (chk (cons 0 0) (w/write-all fds -1 (car sp) buf 256 "stop" 0) 2
+                       "a pending signal ends an interrupted fstat"))
+               (n (chk n (raw-read (car sig) 1) "s" "the stop byte drains"))
+               (n (chk n (w/write-all fds -1 (car sp) buf 256 "bound" 0) 3
+                       "permanent EINTR on fstat ends at the bound")))
+          (close-fds (list (car sp) (cdr sp) (car sig) (cdr sig)))
+          (ffi-free-buf buf 256)
+          (ffi-free-buf fds 16)
+          n)))))
+
+;; The duplicated sticky socket again, except every fstat after the output's own
+;; meets EIO. Identity is asked only when both sides carry the sticky error, and the
+;; duplicate can't be proved to alias the output without that metadata, so the write
+;; fails closed even though this input really is the same socket.
+(def- fault-child-sticky-unstatable ((transport i64)) -> Tally (!io !ffi)
+  (let ((pair (sticky-tcp-pair)))
+    (if (null pair)
+      (progn (fault-arm? transport)
+             (print "[SKIP] unstatable sticky check: loopback or the timestamp queue is unavailable")
+             (cons 0 0))
+      (let* ((srv (nth 0 pair))
+             (cli (nth 1 pair))
+             (accepted (nth 2 pair))
+             (dupfd (c-fcntl accepted 1030 0))
+             (fds (ffi-alloc-buf 16))
+             (buf (ffi-alloc-buf 8192))
+             (reader (c-fork)))
+        (cond
+          ((fx= reader 0)
+           (progn (c-close srv) (c-close accepted)
+                  (if (fx>= dupfd 0) (c-close dupfd) nil)
+                  (c-close transport) (sleep-ms 300)
+                  (let ((rc (drain-check cli buf 0 2100000 0)))
+                    (c-close cli) (c-exit rc) (cons 0 0))))
+          ((fx> reader 0)
+           (progn (c-close cli)
+                  (w/watch-init fds -1)
+                  (let ((armed (fault-arm? transport)))
+                    (if (not armed)
+                      (progn (stop-helper reader)
+                             (chk (cons 0 0) "setup failed" "a filter"
+                                  "the unstatable sticky socket sets up its kernel filter"))
+                      (let ((status (w/write-all fds dupfd accepted buf 8192
+                                                 (s/repeat "0123456789" 210000) 0)))
+                        (c-close accepted)
+                        (if (fx>= dupfd 0) (c-close dupfd) nil)
+                        (c-close srv)
+                        (let* ((waited (reap reader))
+                               (n (chk (cons 0 0) status 3
+                                       "EIO on the duplicated input's fstat fails closed with io-error"))
+                               (n (chk n waited 1024
+                                       "the reader sees the unproved duplicate's reply end early")))
+                          (ffi-free-buf buf 8192)
+                          (ffi-free-buf fds 16)
+                          n))))))
+          (t (progn (fault-arm? transport) (close-fds pair)
+                    (if (fx>= dupfd 0) (c-close dupfd) nil)
+                    (ffi-free-buf buf 8192) (ffi-free-buf fds 16)
+                    (chk (cons 0 0) reader 1 "the unstatable sticky reader forks"))))))))
+
+;; A blocked pipe write whose first writable poll meets EINTR. The pipe starts full
+;; and the reader waits before draining, so the writer really has to poll; answering
+;; io-error to that one interruption would lose a reply the retried poll can finish.
+(def- fault-child-writable-eintr ((transport i64)) -> Tally (!io !ffi)
+  (let* ((out-p (make-pipe))
+         (size (pipe-size (cdr out-p)))
+         (fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 8192)))
+    (raw-write (cdr out-p) (s/repeat "P" size))
+    (let ((reader (c-fork)))
+      (cond
+        ((fx= reader 0)
+         (progn (c-close (cdr out-p)) (c-close transport) (sleep-ms 500)
+                (let ((rc (drain-check (car out-p) buf 0 (fx+ size 200000) size)))
+                  (c-close (car out-p)) (c-exit rc) (cons 0 0))))
+        ((fx> reader 0)
+         (progn (c-close (car out-p))
+                (w/watch-init fds -1)
+                (let ((armed (fault-arm? transport)))
+                  (if (not armed)
+                    (progn (stop-helper reader)
+                           (chk (cons 0 0) "setup failed" "a filter"
+                                "the interrupted writable poll sets up its kernel filter"))
+                    (let ((status (w/write-all fds -1 (cdr out-p) buf 8192
+                                               (s/repeat "0123456789" 20000) 0)))
+                      (c-close (cdr out-p))
+                      (let* ((waited (reap reader))
+                             (n (chk (cons 0 0) status 0
+                                     "EINTR on the first writable poll retries instead of io-error"))
+                             (n (chk n waited 0
+                                     "all 200000 bytes arrive after the interrupted writable poll")))
+                        (ffi-free-buf buf 8192)
+                        (ffi-free-buf fds 16)
+                        n))))))
+        (t (progn (fault-arm? transport) (c-close (car out-p)) (c-close (cdr out-p))
+                  (ffi-free-buf buf 8192) (ffi-free-buf fds 16)
+                  (chk (cons 0 0) reader 1 "the interrupted writable poll reader forks")))))))
+
+;; Ordinary small writes, counted by the parent. A duplicated input doesn't earn
+;; an identity fstat while the socket simply accepts bytes, and neither write asks
+;; for socket options or polls at all.
+(def- fault-child-ordinary ((transport i64)) -> Tally (!io !ffi)
+  (let* ((fds (ffi-alloc-buf 16))
+         (buf (ffi-alloc-buf 256))
+         (sp (make-socketpair))
+         (dupfd (c-fcntl (car sp) 1030 0)))
+    (w/watch-init fds -1)
+    (let ((armed (fault-arm? transport)))
+      (if (or (not armed) (fx< dupfd 0))
+        (chk (cons 0 0) "setup failed" "a filter"
+             "ordinary writes set up their kernel filter")
+        (let* ((n (chk (cons 0 0) (w/write-all fds dupfd (car sp) buf 256 "0123456789abcdef" 0) 0
+                       "an ordinary duplicated-socket write succeeds"))
+               (n (chk n (w/send-all fds (car sp) buf 256 "0123456789abcdef" 0) 0
+                       "an ordinary send succeeds"))
+               (n (chk n (raw-read (cdr sp) 32) "0123456789abcdef0123456789abcdef"
+                       "both ordinary replies arrive")))
+          (close-fds (list (car sp) (cdr sp) dupfd))
+          (ffi-free-buf buf 256)
+          (ffi-free-buf fds 16)
+          n)))))
+
+;; One filtered scenario by number.
+(def- fault-child ((id i64) (root str) (transport i64)) -> Tally (!io !ffi)
+  (cond ((fx<= id 5) (fault-child-accept id root transport))
+        ((fx= id 6) (fault-child-listen id root transport))
+        ((fx= id 7) (fault-child-restore transport))
+        ((fx= id 8) (fault-child-eintr transport))
+        ((fx= id 9) (fault-child-mincore root transport))
+        ((fx= id 10) (fault-child-proc root transport))
+        ((fx= id 11) (fault-child-pollerr transport 800))
+        ((fx= id 12) (fault-child-fstat transport))
+        ((fx= id 13) (fault-child-proc-diagnosis root transport))
+        ;; The stop arrives while the parent holds the first rest poll, so that
+        ;; poll itself has to notice it.
+        ((fx= id 14) (fault-child-pollerr transport 300))
+        ((fx= id 15) (fault-child-separate-draining id transport))
+        ((fx= id 16) (fault-child-fstat-eintr transport))
+        ((fx= id 17) (fault-child-sticky-unstatable transport))
+        ((fx= id 19) (fault-child-separate-draining id transport))
+        ((fx= id 20) (fault-child-writable-eintr transport))
+        ((fx= id 21) (fault-child-listen id root transport))
+        (t (fault-child-ordinary transport))))
+
+;; Which call a notification carries: 0 for a flagged accept4, 1 for a plain accept,
+;; then listen, fcntl, write, mincore, mmap, an open in either spelling, poll,
+;; sendto, fstat, bind, and getsockopt. The flags argument separates the module's accept4 from a plain accept that
+;; reached the same syscall number without flags.
+(def- fault-kind ((nr i64) (nums (list i64)) (flagged? bool)) -> i64
+  (cond (flagged? 0)
+        ((or (fx= nr (nth 0 nums)) (fx= nr (nth 1 nums))) 1)
+        ((fx= nr (nth 3 nums)) 2)
+        ((fx= nr (nth 4 nums)) 3)
+        ((fx= nr (nth 5 nums)) 4)
+        ((fx= nr (nth 6 nums)) 5)
+        ((fx= nr (nth 7 nums)) 6)
+        ((or (fx= nr (nth 8 nums)) (fx= nr (nth 9 nums))) 7)
+        ((fx= nr (nth 10 nums)) 8)
+        ((fx= nr (nth 11 nums)) 9)
+        ((fx= nr (nth 12 nums)) 10)
+        ((fx= nr (nth 13 nums)) 11)
+        (t 12)))
+
+;; The error one notification gets, where zero lets the original syscall run. Hits
+;; count each kind separately. The flag restore tells itself apart by its command and
+;; by flags without O_NONBLOCK, and only the first flag read and the first write earn
+;; an interruption, so retries meet the real kernel.
+(def- fault-error ((id i64) (kind i64) (hits i64) (cmd i64) (arg i64)) -> i64
+  (cond
+    ((fx= id 1) (if (and (fx= kind 0) (fx<= hits 3)) 4 0))
+    ((fx= id 2) (if (fx= kind 0) 38 0))
+    ((fx= id 3) (cond ((fx= kind 0) 38)
+                      ((and (fx= kind 1) (fx= hits 1)) 4)
+                      ((and (fx= kind 1) (fx= hits 2)) 103)
+                      (t 0)))
+    ((fx= id 4) (if (fx= kind 0) 103 0))
+    ((fx= id 5) (if (fx= kind 0) 11 0))
+    ((fx= id 6) (if (fx= kind 2) 5 0))
+    ((fx= id 7) (if (and (fx= kind 3) (fx= cmd 4) (fx= (fxand arg 2048) 0)) 5 0))
+    ((fx= id 8) (if (and (or (fx= kind 3) (fx= kind 4)) (fx= hits 1)) 4 0))
+    ((fx= id 10) (if (fx= kind 7) 2 0))
+    ;; The first fstat is interrupted and its retry runs for real, so only the
+    ;; third call, which belongs to the next write, meets the refusal.
+    ((fx= id 12) (cond ((not (fx= kind 10)) 0)
+                       ((fx= hits 1) 4)
+                       ((fx>= hits 3) 1)
+                       (t 0)))
+    ;; Three binds miss a component and the fourth collides. The probes answer
+    ;; EINTR then ENOENT, EMFILE, and ENFILE, in that order.
+    ((fx= id 13) (cond ((fx= kind 11) (if (fx<= hits 3) 2 98))
+                       ((fx= kind 7) (cond ((fx= hits 1) 4)
+                                           ((fx= hits 2) 2)
+                                           ((fx= hits 3) 24)
+                                           (t 23)))
+                       (t 0)))
+    ((fx= id 16) (if (fx= kind 10) 4 0))
+    ;; The output's own fstat runs first and for real. Every identity fstat after
+    ;; it meets EIO, for the duplicate and for the separate broken pipe alike.
+    ((or (fx= id 17) (fx= id 19)) (if (and (fx= kind 10) (fx>= hits 2)) 5 0))
+    ;; Only the first poll, which is the writable wait on a pipe that started full.
+    ((fx= id 20) (if (and (fx= kind 8) (fx= hits 1)) 4 0))
+    ;; F_SETFL on the listener, after the bind, the chmod to 0600, and listen.
+    ((fx= id 21) (if (and (fx= kind 3) (fx= cmd 4)) 5 0))
+    (t 0)))
+
+;; Holds one chosen poll notification until a helper has changed the scene, then
+;; lets the original syscall run. Byte 224 remembers the held poll, and byte 232
+;; counts full polls after a held rest, which is how the suite knows the rest poll
+;; itself noticed the stop. A rest carries two descriptors and a full poll three.
+(def- fault-delay! ((id i64) (kind i64) (p int)) -> nil !ffi
+  (if (not (fx= kind 8))
+    nil
+    (let ((nfds (ffi-read-i64-fx p 40)))
+      (cond
+        ((and (fx= id 14) (fx= nfds 3) (fx> (ffi-read-i64-fx p 224) 0))
+         (ffi-write-i64 p 232 (fx+ (ffi-read-i64-fx p 232) 1)) nil)
+        ((and (fx= (ffi-read-i64-fx p 224) 0)
+              (or (and (fx= id 14) (fx= nfds 2))
+                  (and (or (fx= id 15) (fx= id 19)) (fx= nfds 3))))
+         (ffi-write-i64 p 224 1) (sleep-ms 700) nil)
+        (t nil)))))
+
+;; Answers one syscall notification and records it in the count word its kind owns,
+;; starting at byte 112. A mincore or an mmap counts only at the guard page address,
+;; since the allocator may map memory of its own and that is nobody's business here.
+(def- fault-answer! ((listener i64) (p int) (nums (list i64)) (id i64)) -> nil !ffi
+  (ffi-memset p 0 80)
+  (if (fx= (c-ioctl listener 3226476800 p) 0)
+    (let* ((nr (ffi-read-i32 p 16))
+           (flagged? (and (fx= nr (nth 0 nums)) (not (= (ffi-read-u64 p 56) 0))))
+           (kind (fault-kind nr nums flagged?))
+           (off (fx+ 112 (fx* kind 8)))
+           (guard? (= (ffi-read-u64 p 32) 181803417600))
+           (counted? (or (not (or (fx= kind 5) (fx= kind 6))) guard?))
+           (hits (fx+ (ffi-read-i64-fx p off) (if counted? 1 0)))
+           (err (fault-error id kind hits (ffi-read-i64-fx p 40) (ffi-read-i64-fx p 48))))
+      (ffi-write-i64 p off hits)
+      (fault-delay! id kind p)
+      (ffi-memset (+ p 80) 0 24)
+      (ffi-write-u64 p 80 (ffi-read-u64 p 0))
+      (ffi-write-i32 p 96 (fx- 0 err))
+      (ffi-write-i32 p 100 (if (fx= err 0) 1 0))
+      (c-ioctl listener 3222806785 (+ p 80))
+      nil)
+    nil))
+
+;; Services notifications until the child exits, under two budgets that between them
+;; leave no way to hang. A child that stops making syscalls and doesn't exit gets
+;; killed after ten quiet seconds, and a child that never stops gets killed after
+;; 8192 notifications in total, however steadily they arrive. That second budget is
+;; the load-bearing one for a retry loop that lost its decrement: every retry sends a
+;; notification, so a quiet-only counter would never advance and an outside timeout
+;; would kill the suite without naming any case. No honest scenario comes close,
+;; since the busiest one rests between its sticky polls and owes well under two
+;; thousand of them. Either budget returns nil here, and the caller then fails the
+;; scenario under its own label. The pause after a hangup keeps the quiet budget
+;; honest, since the kernel wakes the listener a beat before the child becomes
+;; reapable.
+(def- fault-serve! ((listener i64) (p int) (nums (list i64)) (id i64) (child i64) (ticks i64) (notes i64)) -> bool !ffi
+  (if (or (fx> ticks 100) (fx>= notes 8192))
+    (progn (c-kill child 9) (reap child) nil)
+    (progn
+      (ffi-write-i32 p 300 listener)
+      (ffi-write-u16 p 304 1)
+      (ffi-write-u16 p 306 0)
+      (let* ((ready (c-poll (+ p 300) 1 100))
+             (got-in (and (fx> ready 0) (not (fx= (fxand (ffi-read-u16 p 306) 1) 0)))))
+        (if got-in (fault-answer! listener p nums id) nil)
+        (let* ((st (ffi-alloc-buf 8))
+               (done (c-waitpid child st 1)))
+          (ffi-free-buf st 8)
+          (if (fx= done child)
+            t
+            (progn (if (and (not got-in) (not (fx= ready 0))) (sleep-ms 10) nil)
+                   (fault-serve! listener p nums id child (if got-in ticks (fx+ ticks 1))
+                                 (if got-in (fx+ notes 1) notes)))))))))
+
+;; The flagged and plain accept counts one scenario must produce. Exact counts matter:
+;; three interruptions plus the real call, one missing accept4 per attempt, and a
+;; retry budget of exactly 64 for each exhaustion scenario.
+(def- fault-want ((id i64)) -> (pair i64 i64)
+  (cond ((fx= id 1) (cons 4 0))
+        ((fx= id 2) (cons 1 1))
+        ((fx= id 3) (cons 2 3))
+        (t (cons 64 0))))
+
+;; The syscall counts one scenario must produce beyond its own checks. Accept counts
+;; stay exact, the guard probe owes a mincore and no mmap at its address, and the
+;; sticky TCP error owes a poll count a resting writer can explain. That scenario
+;; skips with zero polls when loopback or the timestamp queue isn't there, so zero
+;; earns no check at all.
+(def- fault-counts ((n Tally) (id i64) (p int) (label str)) -> Tally (!io !ffi)
+  (cond
+    ((fx<= id 5)
+     (let* ((want (fault-want id))
+            (n (chk n (ffi-read-i64-fx p 112) (car want)
+                    (cat label " make the flagged accept calls"))))
+       (chk n (ffi-read-i64-fx p 120) (cdr want)
+            (cat label " make the plain accept calls"))))
+    ((fx= id 6) (chk n (ffi-read-i64-fx p 128) 1 "the kernel refused exactly one listen"))
+    ((fx= id 7) (chk n (fx>= (ffi-read-i64-fx p 136) 3) t
+                     "the write read, set, and tried to restore its flags"))
+    ((fx= id 8)
+     (let ((n (chk n (fx>= (ffi-read-i64-fx p 136) 4) t
+                   "the interrupted flag read really ran again")))
+       (chk n (fx>= (ffi-read-i64-fx p 144) 2) t "the interrupted write really ran again")))
+    ((fx= id 9)
+     (let ((n (chk n (fx>= (ffi-read-i64-fx p 152) 1) t
+                   "a standing guard page gets a mincore probe")))
+       (chk n (ffi-read-i64-fx p 160) 0 "a standing guard page gets no new mmap")))
+    ((fx= id 10)
+     (let ((n (chk n (ffi-read-i64-fx p 168) 0
+                   "a working bind opens nothing, so no /proc probe came first")))
+       (chk n (ffi-read-i64-fx p 200) 1 "the unprobed bind really ran")))
+    ((fx= id 12)
+     (let ((n (chk n (ffi-read-i64-fx p 192) 3
+                   "EINTR, its retry, and the refusal are the three fstats")))
+       (chk n (ffi-read-i64-fx p 136) 1
+            "only the suite's own flag read reaches fcntl")))
+    ((fx= id 13)
+     (let ((n (chk n (ffi-read-i64-fx p 200) 4 "four binds really failed")))
+       (chk n (ffi-read-i64-fx p 168) 4
+            "the probes retried EINTR once and a collision earned none")))
+    ((fx= id 14)
+     (if (fx= (ffi-read-i64-fx p 176) 0)
+       n
+       (let ((n (chk n (ffi-read-i64-fx p 224) 1
+                     "the parent really held the first rest poll")))
+         (chk n (ffi-read-i64-fx p 232) 0
+              "no full poll followed, so the rest poll noticed the stop"))))
+    ((fx= id 15)
+     (if (fx= (ffi-read-i64-fx p 176) 0)
+       n
+       (chk n (ffi-read-i64-fx p 224) 1
+            "the parent really held the first full poll while the reader drained")))
+    ((fx= id 16) (chk n (ffi-read-i64-fx p 192) 65
+                      "one signalled fstat and 64 bounded ones are the whole count"))
+    ((fx= id 17)
+     (if (fx= (ffi-read-i64-fx p 192) 0)
+       n
+       (chk n (fx>= (ffi-read-i64-fx p 192) 2) t
+            "identity really met EIO after the output's own fstat")))
+    ((fx= id 19)
+     (if (fx= (ffi-read-i64-fx p 176) 0)
+       n
+       (let ((n (chk n (ffi-read-i64-fx p 224) 1
+                     "the parent really held the EIO scenario's first full poll")))
+         (chk n (fx>= (ffi-read-i64-fx p 192) 2) t
+              "identity really met EIO for the separate broken pipe"))))
+    ((fx= id 20)
+     (chk n (fx>= (ffi-read-i64-fx p 176) 2) t
+          "the interrupted writable poll really ran again"))
+    ((fx= id 21)
+     (chk n (ffi-read-i64-fx p 128) 1
+          "listen really succeeded before F_SETFL failed"))
+    ((fx= id 18)
+     (let* ((n (chk n (ffi-read-i64-fx p 192) 1
+                    "ordinary writes pay only the output's own fstat"))
+            (n (chk n (ffi-read-i64-fx p 208) 0
+                    "ordinary writes ask for no socket options")))
+       (chk n (ffi-read-i64-fx p 176) 0 "ordinary writes don't poll")))
+    ((fx= (ffi-read-i64-fx p 176) 0) n)
+    (t (let* ((polls (ffi-read-i64-fx p 176))
+              (sends (ffi-read-i64-fx p 184))
+              (n (chk n (fx< polls 2000) t
+                      (cat "a sticky output error rests between polls, with "
+                           (str polls) " polls in 800 milliseconds"))))
+         (chk n (fx< sends 1000) t
+              (cat "a sticky output error rests between sends, with "
+                   (str sends) " sends in 800 milliseconds"))))))
+
+;; Runs one filtered scenario and folds the child's tally and the syscall counts in.
+(def- fault-scenario ((n Tally) (id i64) (root str)) -> Tally (!io !ffi)
+  (let* ((nums (fault-numbers))
+         (p (ffi-alloc-buf 512))
+         (transport (make-socketpair))
+         (report-p (make-pipe))
+         (label (fault-label id))
+         (pid (c-fork)))
+    (cond
+      ((fx= pid 0)
+       (progn (c-close (car transport))
+              (c-close (car report-p))
+              (report! (cdr report-p) (fault-child id root (cdr transport)))
+              (c-close (cdr report-p))
+              (c-exit 0)
+              n))
+      ((fx< pid 0) (chk n pid 1 (cat label " forks")))
+      (t (progn
+           (c-close (cdr transport))
+           (c-close (cdr report-p))
+           (let ((listener (listener-transfer! (car transport) -1 nil)))
+             (c-close (car transport))
+             (if (fx< listener 0)
+               (progn (c-kill pid 9)
+                      (reap pid)
+                      (c-close (car report-p))
+                      (ffi-free-buf p 512)
+                      (chk n "no filter" "a filter" (cat label " hand over the kernel filter")))
+               (let* ((finished (fault-serve! listener p nums id pid 0 0))
+                      (got (read-report (car report-p)))
+                      (n (if (and finished (not (null got)))
+                           (tally-add n got)
+                           (chk n "no report" "a report" (cat label " finishes and reports"))))
+                      (n (fault-counts n id p label)))
+                 (c-close listener)
+                 (c-close (car report-p))
+                 (ffi-free-buf p 512)
+                 n))))))))
+
+;; The temporary parent: TMPDIR when it's short enough to leave room for a 107-byte
+;; socket path, and /tmp when it isn't.
+(def- temp-parent () -> str !exec
+  (let ((tmp (sh/getenv-or "TMPDIR" "")))
+    (if (and (stringp tmp) (fx> (len tmp) 0) (fx<= (len tmp) 50) (fx= (byte tmp 0) 47))
+      tmp
+      "/tmp")))
+
+;; A path with a quarter million slashes, timed in processor microseconds. The length
+;; check and the one-pass strip both stay linear, so this takes milliseconds; a strip
+;; that recopied the text per slash would take well over a second here. It runs in the
+;; fresh native process, since a memory checker would say nothing useful about time.
+(def- t-slash-timing ((n Tally)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (warm (w/listen-unix buf "relative.sock"))
+         (path (cat "/" (s/repeat "/" 262144) "a.sock"))
+         (t0 (c-clock))
+         (result (w/listen-unix buf path))
+         (used (fx- (c-clock) t0))
+         (n (chk n (at result 1) "sock_path exceeds sun_path"
+                 "a path with 262144 slashes refuses on its supplied length"))
+         (n (chk n (fx< used 250000) t
+                 (cat "262144 slashes take linear time, with "
+                      (str used) " processor microseconds"))))
+    (ffi-free-buf buf 256)
+    n))
+
+;; The filtered scenarios on their own, in the fresh native process the suite starts.
+(def- fault-suite () -> i64 (!io !fs !fs-ro !exec !ffi !try)
+  (let* ((result (sh/with-temp-dir-in (temp-parent) "sio"
+                   (lambda ((root str))
+                     (let* ((n (guarded (cons 0 0) 12 "the sticky rest guards child"))
+                            (n (guarded n 13 "the signal-storm sticky child"))
+                            (n (fault-scenario n 1 root))
+                            (n (fault-scenario n 2 root))
+                            (n (fault-scenario n 3 root))
+                            (n (fault-scenario n 4 root))
+                            (n (fault-scenario n 5 root))
+                            (n (fault-scenario n 6 root))
+                            (n (fault-scenario n 7 root))
+                            (n (fault-scenario n 8 root))
+                            (n (fault-scenario n 9 root))
+                            (n (fault-scenario n 10 root))
+                            (n (fault-scenario n 11 root))
+                            (n (fault-scenario n 12 root))
+                            (n (fault-scenario n 13 root))
+                            (n (fault-scenario n 14 root))
+                            (n (fault-scenario n 15 root))
+                            (n (fault-scenario n 16 root))
+                            (n (fault-scenario n 17 root))
+                            (n (fault-scenario n 18 root))
+                            (n (fault-scenario n 19 root))
+                            (n (fault-scenario n 20 root))
+                            (n (fault-scenario n 21 root))
+                            (n (t-slash-timing n)))
+                       (cons root n)))))
+         (n (chk (cdr result) (null (sys-lstat (car result))) t
+                 "the filtered suite leaves no temporary directory"))
+         (bad (cdr n)))
+    (print (cat (if (fx= bad 0) "[PASS]" "[FAIL]") " syscall faults: "
+                (str (car n)) " checks passed, " (str bad) " failed"))
+    (if (fx= bad 0) 0 1)))
+
+;; Runs the filtered scenarios in a fresh native process and carries its output back,
+;; failure lines included. Memcheck doesn't implement seccomp, so the re-exec is what
+;; keeps these checks real under Valgrind instead of skipped.
+(def- t-faults ((n Tally)) -> Tally (!io !fs !fs-ro !exec !ffi !try)
+  (let* ((exe (or (sys-readlink "/proc/self/exe") ""))
+         (r (sh/exec-cmd (list exe "--accept-faults") "")))
+    (if (fx> (len (at r 1)) 0) (print (s/trim (at r 1))) nil)
+    (if (fx> (len (at r 2)) 0) (print (s/trim (at r 2))) nil)
+    (chk n (at r 0) 0 "the syscall fault process passes")))
+
+;; The suite. The guarded signal child goes first, before this process has made a call
+;; that could leave it an installed guard to inherit.
+(def- suite () -> i64 (!io !fs !fs-ro !exec !ffi !try)
+  (let* ((n (guarded (cons 0 0) 1 "the SIGPIPE child"))
+         (n (guarded n 2 "the early-handler child"))
+         (n (guarded n 3 "the early-request child"))
+         (n (guarded n 4 "the half-closed child"))
+         (n (guarded n 5 "the dead-peer child"))
+         (n (guarded n 6 "the leaving-reader child"))
+         (n (guarded n 7 "the signalled-poll child"))
+         (n (guarded n 8 "the shared-socket child"))
+         (n (guarded n 9 "the full-socket signal child"))
+         (n (guarded n 10 "the separate socket input child"))
+         (n (guarded n 11 "the duplicated sticky socket child"))
+         (n (t-basics n))
+         (n (t-writes n))
+         (n (t-tcp-reset n))
+         (n (t-tcp-refused n))
+         (n (t-udp-refused n))
+         (result (sh/with-temp-dir-in (temp-parent) "sio"
+                   (lambda ((root str))
+                     (let* ((n (chk n (perm-of root) 448 "the temporary directory is private"))
+                            (n (t-canary n root))
+                            (n (guarded-root n root 1 "the listen and accept scenario"))
+                            (n (t-refusals n root))
+                            (n (t-dgram-gone n root))
+                            (n (t-sun-path n root))
+                            (n (t-leaks n root))
+                            (n (t-concurrent n root)))
+                       (cons root n)))))
+         (n (chk (cdr result) (null (sys-lstat (car result))) t
+                 "the suite leaves no temporary directory"))
+         (n (t-faults n)))
+    (print (cat (if (fx= (cdr n) 0) "[PASS]" "[FAIL]") " p1_socket_io: "
+                (str (car n)) " checks passed, " (str (cdr n)) " failed"))
+    (if (fx= (cdr n) 0) 0 1)))
+
+;; Entry point. The fault mode also runs on its own for exact replay.
+(def main () -> i64 (!io !fs !fs-ro !exec !ffi !try)
+  (if (equal (cdr (sys-argv)) (list "--accept-faults"))
+    (fault-suite)
+    (suite)))

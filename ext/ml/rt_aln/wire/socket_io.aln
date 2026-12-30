@@ -1,0 +1,1061 @@
+;;; ext/ml/rt_aln/wire/socket_io.aln -- Private Unix sockets and signal-aware pipe writes.
+;;;
+;;; This module owns only the socket and pipe plumbing for the pure Alien ML runtime: it
+;;; listens on a Unix stream socket inside a private directory, accepts one client without
+;;; losing a stop signal, and writes a whole reply to a pipe or socket while a peer and a
+;;; signal descriptor stay under watch. It creates no directories and it keeps no table of
+;;; sessions, so a caller that already holds a pinned directory descriptor can use it on
+;;; its own. Linux glibc on x86-64 and aarch64, because open flags, errno access, and the
+;;; offsets inside struct stat differ between the targets this code supports.
+;;;
+;;; A listener lives at mode 0600 in a directory that the effective user owns at exactly
+;;; 0700. listen-unix-at takes the pinned descriptor plus the canonical path that belongs
+;;; to it, and listen-unix opens the parent of a plain absolute path without following a
+;;; link at the last component before it applies that same check. Neither call audits the
+;;; ancestors of the directory, so a caller that needs an audited walk hands over the
+;;; descriptor such a walk pinned. The parent open strips every trailing slash in one pass
+;;; and refuses dot components, so link//a.sock and link/./c.sock cannot slip a link past
+;;; O_NOFOLLOW. Binding goes through /proc/self/fd/<dirfd>/<name> when that text fits
+;;; sun_path, and it falls back to the full path only when it doesn't. The module tries
+;;; the bind itself first and looks for /proc only after that bind fails because a path
+;;; component is missing, so a probe that meets EINTR, or a /proc nobody can open, never
+;;; stands in the way of a bind that would have worked. A missing /proc then gets its own
+;;; message instead of a silent path fallback, while EMFILE and ENFILE on the probe keep
+;;; the plain bind message, since a full descriptor table says nothing about /proc. The
+;;; path as supplied may use all 107 bytes that Linux gives sun_path, or 103 bytes where
+;;; uname says Darwin. The length check runs before any slash is stripped, because
+;;; clients have to spell the supplied path too, and anything longer is refused before
+;;; a socket exists. The listener is set non-blocking once during listen and stays
+;;; non-blocking; accept never toggles it, so two processes may accept on one shared
+;;; listener without racing it.
+;;;
+;;; The caller owns fds, a buffer of at least 16 bytes holding two struct pollfd slots:
+;;; slot 0 is the descriptor under watch, and slot 1 is a signal descriptor, or -1 when
+;;; there isn't one. A write that blocks needs a third slot for the input peer, and this
+;;; module allocates that three-slot poll buffer itself, so it never writes past the
+;;; caller's 16 bytes. While output blocks, the input descriptor is polled with events 0.
+;;; Unread request bytes that the client sent early therefore can't wake the wait or cut
+;;; the reply short, while a hangup, error, or invalid descriptor still ends it at once.
+;;; The module deliberately leaves out POLLRDHUP, because a socket client that half-closes
+;;; its sending side with shutdown(SHUT_WR) is still waiting for the reply: events 0
+;;; reports nothing for that client, and it receives the whole answer. A closed pipe
+;;; writer is different, since the kernel calls that a hangup and the reply ends there.
+;;;
+;;; SIGPIPE handling settles lazily, once per process, before the first socket or write
+;;; call in this module does anything else. The winner reads the current disposition and
+;;; installs SIG_IGN only when the process still has the default, so a handler the caller
+;;; installed before first use stays in place. Later calls don't touch the disposition at
+;;; all, which means a handler or a default that the caller installs afterwards also stays
+;;; exactly as the caller left it, and the caller then owns what a closed pipe does. Every
+;;; socket send also carries MSG_NOSIGNAL and MSG_DONTWAIT. send-all does that by contract,
+;;; and write-all detects a socket once with fstat and then takes the same path, so neither
+;;; call kills a process that restored the default disposition nor toggles O_NONBLOCK on a
+;;; socket another holder shares. That fstat retries EINTR, and any other failure ends
+;;; write-all with io-error before flags or bytes move, because a descriptor nobody can
+;;; classify might still be a socket and doesn't get a plain write on a guess. Those
+;;; retries are bounded, and a pending signal descriptor ends them at once.
+;;;
+;;; The fork contract is exact. The calls that settle SIGPIPE are listen, accept, send,
+;;; and write. Fork before initialization begins, or after the guard has been successfully
+;;; published. An error return from a call racing initialization does not establish that
+;;; the guard is ready. Forking from one thread while another thread is still inside the
+;;; very first of those calls isn't supported, because the child can inherit the guard
+;;; page between its mapping and its tag, and such a child fails module calls closed with
+;;; an error. Make one listen, accept, send, or write call succeed before the program
+;;; starts threads that may fork, and the unsupported window can't arise. An exec starts
+;;; the guard over, although the kernel carries an ignored SIGPIPE across it and resets
+;;; a caught one.
+;;;
+;;; Writes answer one of four values, and only the first means the answer went out whole:
+;;; io-ok (0) for every byte written, io-gone (1) for a peer that left, io-signalled (2)
+;;; for a fired signal descriptor, and io-error (3) for bad arguments, a broken descriptor,
+;;; or any other failed call. Some bytes may already be out when a nonzero value comes
+;;; back, so a caller drops that reply rather than sending it again. Only outputs that
+;;; are not sockets toggle O_NONBLOCK for the length of the call. The caller therefore
+;;; needs exclusive ownership of that open file description, whether it's a pipe, a
+;;; terminal, or anything else; two concurrent writers on one description would race
+;;; those flags, and a failed flag restore comes back as io-error. In a pipeline with a
+;;; slow reader, call it with in-fd = -1 so a closing stdin cannot cut the reply short.
+;;; The input and output numbers don't settle identity, either, but ordinary writes
+;;; don't pay to ask. Only when a blocked write sees POLLERR on both sides does fstat
+;;; compare device and inode, which recognizes one socket under dup and dup2 numbers
+;;; while a separate socket or pipe still ends the write. An O_PATH descriptor polls
+;;; as invalid before identity comes up, so it can't hide behind the socket it names.
+;;; Missing metadata never proves that two numbers alias, though. Only the same number,
+;;; or two successful fstats that name one socket by device and inode, earns that answer,
+;;; so an input that won't stat counts as separate and its POLLERR ends the write with
+;;; io-error. Failing closed can lose a sticky reply whose duplicate merely couldn't be
+;;; inspected, and that's the honest price of not letting a broken separate input hide
+;;; behind metadata nobody could read.
+;;;
+;;; A blocked write that sees POLLERR on the output retries the write once and lets errno
+;;; say whether the peer is gone or the call failed. When that retry still says EAGAIN,
+;;; as a TCP socket with an unread timestamp queue does, the writer rests for two
+;;; milliseconds in a poll over just the separate input and the signal descriptor
+;;; instead of spinning. The rest works to one fixed monotonic deadline, so signals
+;;; that interrupt it every millisecond can't keep postponing the end. Ordinary outputs
+;;; never rest at all, because the pair of POLLERR and EAGAIN is the only way in; two
+;;; milliseconds keeps that case near five hundred rests a second and still checks a
+;;; small socket buffer often. A PTY slave whose master hangs up while a write is
+;;; blocked reports io-gone. A write to that PTY slave that starts after the master
+;;; has gone fails with EIO and reports io-error. wait-ready answers nil once no
+;;; queued bytes remain, with signal-pending? ruling out a shutdown.
+;;; Unix datagrams get one errno of their own, and the writer asks SO_DOMAIN and
+;;; SO_TYPE only after it arrives. ECONNREFUSED on a Unix SOCK_DGRAM socket reports
+;;; io-gone, since that's what the next write meets after its peer leaves; a connected
+;;; UDP socket or a refused stream stays io-error. If the kernel won't answer the
+;;; socket options, a departed Unix datagram peer gives io-error too, because nobody
+;;; proved what kind of socket refused the write. Linux disconnects the Unix socket
+;;; after that refusal, so a later write meets ENOTCONN and reports io-error, exactly
+;;; as a datagram socket nobody ever connected does. Each buffer-sized chunk is its
+;;; own record on datagram and seqpacket sockets, so a reply over 16 KiB through a
+;;; 16 KiB buffer splits into several records rather than arriving as one message.
+;;;
+;;; Link with: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file app.aln --link-exe app --link-lib dl --link-lib pthread --link-lib m
+
+(module wire.socket_io
+  (export plain-path-p
+          io-ok io-gone io-signalled io-error
+          accept-error accept-signalled accept-exhausted
+          watch-init watch wait-ready signal-pending?
+          listen-unix-at listen-unix accept-client close-fd send-all write-all)
+
+  ;; POSIX calls. open always takes a mode, which is harmless without O_CREAT, and one
+  ;; declaration then serves every caller. mmap and signal return pointer-sized values
+  ;; that callers compare at full width, because MAP_FAILED and SIG_ERR are both -1 and
+  ;; a fixnum comparison would raise instead of cleaning up.
+  (extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-geteuid "geteuid" () -> u32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-unlinkat "unlinkat" ((dirfd i32) (name c-str) (flags i32)) -> i32)
+  (extern-c c-socket "socket" ((domain i32) (type i32) (proto i32)) -> i32)
+  (extern-c c-bind "bind" ((fd i32) (addr c-ptr) (len u32)) -> i32)
+  (extern-c c-listen "listen" ((fd i32) (backlog i32)) -> i32)
+  (extern-c c-accept "accept" ((fd i32) (addr c-ptr) (alngth c-ptr)) -> i32)
+  (extern-c c-accept4 "accept4" ((fd i32) (addr c-ptr) (alngth c-ptr) (flags i32)) -> i32)
+  (extern-c c-send "send" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (timeout i32)) -> i32)
+  (extern-c c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i64)) -> i32)
+  (extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+  (extern-c c-signal "signal" ((signum i32) (handler u64)) -> u64)
+  (extern-c c-sigaction "sigaction" ((signum i32) (act c-ptr) (old c-ptr)) -> i32)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c c-mincore "mincore" ((addr c-ptr) (n u64) (vec c-ptr)) -> i32)
+  (extern-c c-faccessat "faccessat" ((dirfd i32) (path c-ptr) (mode i32) (flags i32)) -> i32)
+  (extern-c c-sched-yield "sched_yield" () -> i32)
+  (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-getsockopt "getsockopt" ((fd i32) (level i32) (name i32) (value c-ptr) (len c-ptr)) -> i32)
+
+  ;; send-all and write-all sent every byte the caller asked for.
+  (def io-ok () -> i64 0)
+
+  ;; The peer left, through a hangup or a reset, before every byte went out.
+  (def io-gone () -> i64 1)
+
+  ;; The signal descriptor fired before the write finished. This stays distinct from a
+  ;; dead peer, because shutting down and dropping one client call for different work.
+  (def io-signalled () -> i64 2)
+
+  ;; The arguments can't describe a write, a descriptor is broken or invalid, or a call
+  ;; failed for a reason that isn't a departed peer. Keeping this apart from io-gone lets
+  ;; a caller log a bug or a full disk instead of blaming the client for it.
+  (def io-error () -> i64 3)
+
+  ;; accept-client hit a real error, such as a bad listener or a broken signal channel.
+  (def accept-error () -> i64 -1)
+
+  ;; accept-client stopped because the signal descriptor fired.
+  (def accept-signalled () -> i64 -2)
+
+  ;; accept-client used up its bounded retries on clients that left before the accept or
+  ;; on readiness another thread took first. The listener still works, and no signal
+  ;; arrived, so this result mustn't look like either an error or a shutdown.
+  (def accept-exhausted () -> i64 -3)
+
+  ;; This thread's errno. Callers capture it once, right after the failed call, because
+  ;; cleanup or a second read through another libc call can change what it says.
+  (def- sock-errno () -> i64 !ffi
+    (let ((ep (c-errno-loc)))
+      (if (ffi-ptr-null? ep) 0 (ffi-read-i32 ep 0))))
+
+  ;; One fstat working through a bounded number of interruptions: 0 for success, -2
+  ;; when the signal descriptor has fired, and -1 for anything else. A filter or a
+  ;; signal storm can answer EINTR forever, so the bound keeps that from becoming a
+  ;; spin, while the signal check on every interruption keeps a shutdown prompt.
+  (def- fstat-loop ((fds int) (fd i64) (st int) (tries i64)) -> i64 !ffi
+    (if (fx<= tries 0)
+      -1
+      (let* ((rc (c-fstat fd st))
+             (e (if (fx< rc 0) (sock-errno) 0)))
+        (if (and (fx< rc 0) (fx= e 4))
+          (if (and (not (= fds 0)) (signal-pending? fds))
+            -2
+            (fstat-loop fds fd st (fx- tries 1)))
+          rc))))
+
+  ;; One fstat with room for 64 interruptions. Callers without a signal descriptor
+  ;; pass 0 for fds and get the bound alone.
+  (def- fstat-retry ((fds int) (fd i64) (st int)) -> i64 !ffi
+    (fstat-loop fds fd st 64))
+
+  ;; One open with no creation mode, run again after EINTR, as (descriptor, errno). The
+  ;; errno rides along because a caller diagnosing a failure would otherwise have to
+  ;; hope that nothing between the open and its own errno read changed the answer.
+  (def- open-retry ((path str) (flags i64)) -> (tuple i64 i64) !ffi
+    (let* ((fd (c-open path flags 0))
+           (e (if (fx< fd 0) (sock-errno) 0)))
+      (if (and (fx< fd 0) (fx= e 4)) (open-retry path flags) (vec fd e))))
+
+  ;; The SIGPIPE once guard
+  ;;
+  ;; Alien has no static data that every thread can reach, so the guard lives in a private
+  ;; mapping at a fixed address outside the ranges the kernel picks from, following the
+  ;; registry in cpu.rt_iface. The address sits eight MiB past the error metadata in
+  ;; core.c_abi_gate, which keeps the fixed mappings in this runtime from colliding.
+  ;; MAP_FIXED_NOREPLACE lets exactly one thread create the page and never replaces a
+  ;; mapping that someone else owns. Layout: +0 is the atomic guard word, where 0 means
+  ;; nobody has installed anything, a process id means that process is installing, and -1
+  ;; means the installation finished; +64 holds the tag. The tag starts with the C string
+  ;; "/", so faccessat can probe it as a path and an unmapped or unreadable page stays an
+  ;; error rather than a crash. A page that can't be mapped or verified fails the call
+  ;; closed, because writing without knowing the guard would risk the whole process.
+
+  ;; Fixed address of the once guard page, 64 KiB for the largest page size.
+  (def- once-addr () -> i64 181803417600)
+
+  ;; Bytes in the once guard mapping.
+  (def- once-bytes () -> i64 65536)
+
+  ;; Tag word at +64. Its first two bytes are "/" and a NUL, which makes it a readable
+  ;; path for the probe, and the rest separates it from every other fixed mapping.
+  (def- once-tag () -> i64 54216602353711)
+
+  ;; The guard page when its tag is readable, waiting briefly for the thread that mapped
+  ;; it to publish the tag. The bound keeps a foreign mapping from spinning forever, and
+  ;; it fails the caller closed. A fork that raced the very first mapping lands here too,
+  ;; which is why the header allows forking only before initialization begins, or after
+  ;; the guard has been successfully published; an error return from a call racing
+  ;; initialization does not establish that the guard is ready.
+  (def- once-wait ((tries i64)) -> i64 !ffi
+    (cond
+      ((and (fx= (c-faccessat -100 (fx+ (once-addr) 64) 0 0) 0)
+            (= (ffi-atomic-load-acq-i64 (once-addr) 64) (once-tag)))
+       (once-addr))
+      ((fx<= tries 0) 0)
+      (t (c-sched-yield) (once-wait (fx- tries 1)))))
+
+  ;; True when the guard page is already mapped. mincore checks the mapping without
+  ;; touching the bytes, so an unmapped address is a clean false rather than a probe a
+  ;; memory checker would report.
+  (def- once-present? () -> bool !ffi
+    (let ((vec (ffi-alloc-buf 16)))
+      (ffi-memset vec 0 16)
+      (let ((rc (c-mincore (once-addr) (once-bytes) vec)))
+        (ffi-free-buf vec 16)
+        (fx= rc 0))))
+
+  ;; Maps the guard page when it isn't standing yet. Once the page stands, later calls
+  ;; see it through mincore and never mmap again; they only probe the tag. Before that,
+  ;; the mapping attempt comes first, because only a refused attempt, which means
+  ;; something stands there, earns the tag probe. The winner zeroes the guard word
+  ;; before it publishes the tag with release ordering, so no reader can see a tagged
+  ;; page whose guard still holds junk. A kernel too old for MAP_FIXED_NOREPLACE takes
+  ;; the address as a hint and maps elsewhere; that stray mapping goes away at once.
+  (def- once-page () -> i64 !ffi
+    (if (once-present?)
+      (once-wait 1000)
+      (let ((p (c-mmap (once-addr) (once-bytes) 3 1048610 -1 0)))
+        (cond
+          ((= p (once-addr))
+           (progn (ffi-atomic-store-rel-i64! p 0 0)
+                  (ffi-atomic-store-rel-i64! p 64 (once-tag))
+                  (once-addr)))
+          (t (progn (if (or (= p 18446744073709551615) (= p 0)) nil (c-munmap p (once-bytes)))
+                    (once-wait 1000)))))))
+
+  ;; The SIGPIPE disposition the kernel holds, or a negative mark when it can't be read.
+  ;; The handler sits at the start of struct sigaction on both targets, and 256 bytes
+  ;; covers the whole structure with room to spare.
+  (def- sigpipe-disposition () -> int !ffi
+    (let ((act (ffi-alloc-buf 256)))
+      (ffi-memset act 0 256)
+      (let* ((rc (c-sigaction 13 0 act))
+             (handler (if (fx= rc 0) (ffi-read-ptr act 0) -1)))
+        (ffi-free-buf act 256)
+        handler)))
+
+  ;; Settles SIGPIPE and marks the guard finished. Only the thread that won the guard word
+  ;; runs this, and it installs SIG_IGN solely over the default disposition, so a handler
+  ;; or an ignore the caller chose before first use survives untouched. A disposition that
+  ;; can't be read, or a signal call that refuses, reopens the guard and answers nil.
+  (def- once-install ((page i64)) -> bool !ffi
+    (let* ((handler (sigpipe-disposition))
+           (settled (cond ((= handler -1) nil)
+                          ((= handler 0) (not (= (c-signal 13 1) 18446744073709551615)))
+                          (t t))))
+      (ffi-atomic-store-rel-i64! page 0 (if settled -1 0))
+      settled))
+
+  ;; Settles the guard word. Threads of this process yield while one of them installs,
+  ;; within a generous bound. A word naming another process can only come from a fork
+  ;; during installation, so the child takes the word over instead of waiting for a
+  ;; thread it doesn't have. A finished word never changes again.
+  (def- once-settle ((page i64) (tries i64)) -> bool !ffi
+    (let* ((me (c-getpid))
+           (state (ffi-atomic-load-acq-i64 page 0)))
+      (cond
+        ((= state -1) t)
+        ((fx<= tries 0) nil)
+        ((= state me) (c-sched-yield) (once-settle page (fx- tries 1)))
+        ;; Nobody owns the word, or a parent process did. One compare-and-swap decides
+        ;; who installs, and a loser reads the word again rather than assuming.
+        ((= (ffi-atomic-cas-i64! page 0 state me) state) (once-install page))
+        (t (once-settle page (fx- tries 1))))))
+
+  ;; True once SIGPIPE has been ignored for this process. Later calls only read the
+  ;; finished guard word, so they can't clobber a disposition the caller installed.
+  (def- sigpipe-ready? () -> bool !ffi
+    (let ((page (once-page)))
+      (if (= page 0) nil (once-settle page 100000))))
+
+  ;; Paths
+
+  ;; True when b can't appear in a path this module binds: a control byte, a space, or DEL.
+  (def- ctrl-byte-p ((b i64)) -> bool
+    (or (fx<= b 32) (fx= b 127)))
+
+  ;; True when x[i..n) holds no rejected byte.
+  (def- clean-bytes-loop ((x str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((ctrl-byte-p (byte x i)) nil)
+      (t (clean-bytes-loop x (fx+ i 1) n))))
+
+  ;; True when no component of x in [i..n) is exactly "." or "..", so a bound path
+  ;; can't climb or slip a link through a dot component.
+  (def- dots-loop ((x str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((hit (bytes-find-byte x i 47))
+             (end (if (fx< hit 0) n hit))
+             (len (fx- end i)))
+        (cond
+          ((and (fx= len 2) (fx= (byte x i) 46) (fx= (byte x (fx+ i 1)) 46))
+           nil)
+          ((and (fx= len 1) (fx= (byte x i) 46))
+           nil)
+          ((fx< hit 0) t)
+          (t (dots-loop x (fx+ end 1) n))))))
+
+  ;; An absolute path with only safe bytes and no climbing component.
+  (def plain-path-p ((x str)) -> bool
+    (and (stringp x)
+         (fx> (len x) 0)
+         (fx= (byte x 0) 47)
+         (clean-bytes-loop x 0 (len x))
+         (dots-loop x 0 (len x))))
+
+  ;; True when name is one basename component, not "." or ".." and with no slash.
+  (def- basename-p ((name str)) -> bool
+    (and (stringp name)
+         (fx> (len name) 0)
+         (fx<= (len name) 255)
+         (not (equal name "."))
+         (not (equal name ".."))
+         (fx< (bytes-find-byte name 0 47) 0)
+         (clean-bytes-loop name 0 (len name))))
+
+  ;; Index of the last slash in path at or before i, or -1.
+  (def- last-slash ((path str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte path i) 47) i)
+      (t (last-slash path (fx- i 1)))))
+
+  ;; The length x keeps once its trailing slashes go, never below one for a nonempty x.
+  ;; The scan walks left from the end and stops at the first byte that isn't a slash, so
+  ;; it reads each slash once however long the tail is.
+  (def- strip-end ((x str) (i i64)) -> i64
+    (if (or (fx<= i 1) (not (fx= (byte x (fx- i 1)) 47)))
+      i
+      (strip-end x (fx- i 1))))
+
+  ;; The parent with every trailing slash removed, keeping "/" for the root. A parent
+  ;; that keeps its trailing slash would open through a link despite O_NOFOLLOW, so the
+  ;; open below always sees the bare directory name. One scan finds the end and one slice
+  ;; cuts there, which keeps the whole strip linear instead of recopying the text per slash.
+  (def- strip-trailing ((x str)) -> str
+    (let ((end (strip-end x (len x))))
+      (if (fx= end (len x)) x (sub x 0 end))))
+
+  ;; Host
+  ;;
+  ;; Linux struct utsname holds six 65-byte fields, 390 bytes in all, with sysname at 0
+  ;; and machine at 260. Every uname call here gets a 1024-byte buffer, so the kernel
+  ;; can't write past the allocation even though this module reads only two fields.
+
+  ;; The sysname and machine uname reports, or empty strings when it refuses.
+  (def- host-names () -> (pair str str) !ffi
+    (let* ((ub (ffi-alloc-buf 1024))
+           (rc (c-uname ub))
+           (os (if (fx= rc 0) (ffi-read-cstr ub 65) nil))
+           (machine (if (fx= rc 0) (ffi-read-cstr (+ ub 260) 65) nil))
+           (pair (cons (if (stringp os) os "") (if (stringp machine) machine ""))))
+      (ffi-free-buf ub 1024)
+      pair))
+
+  ;; True on aarch64. An empty machine fails closed to x86-64 flags and offsets, which
+  ;; makes the directory check refuse rather than guess at a layout it didn't see.
+  (def- host-aarch64? () -> bool !ffi
+    (let ((machine (cdr (host-names))))
+      (or (equal machine "aarch64")
+          (equal machine "armv8l")
+          (equal machine "arm64"))))
+
+  ;; True where uname says Darwin, which only tightens the sun_path limit here.
+  (def- host-darwin? () -> bool !ffi
+    (equal (car (host-names)) "Darwin"))
+
+  ;; Bytes a bound path may use: sizeof(sun_path) - 1, so 107 on Linux and 103 on Darwin.
+  (def- sun-limit () -> i64 !ffi (if (host-darwin?) 103 107))
+
+  ;; O_PATH, O_DIRECTORY, O_NOFOLLOW and O_CLOEXEC for one host. The middle two flags
+  ;; carry different numbers on aarch64, and using the x86-64 value there would follow
+  ;; the very link this open exists to refuse.
+  (def- traverse-flags ((a64 bool)) -> i64
+    (if a64 2670592 2818048))
+
+  ;; The st_mode offset inside struct stat, which differs between hosts.
+  (def- mode-off ((a64 bool)) -> i64
+    (if a64 16 24))
+
+  ;; The st_uid offset inside struct stat, which differs between hosts.
+  (def- uid-off ((a64 bool)) -> i64
+    (if a64 24 28))
+
+  ;; Watching
+  ;;
+  ;; Poll event bits: POLLIN is 1, POLLOUT is 4, and POLLERR, POLLHUP and POLLNVAL are
+  ;; 8, 16 and 32. The kernel reports those last three whether or not anyone asked for
+  ;; them, which is exactly what lets a write watch its input peer with events 0.
+
+  ;; True when revents carries an error, a hangup, or an invalid descriptor.
+  (def- dead-revents? ((rev i64)) -> bool
+    (not (fx= (fxand rev 56) 0)))
+
+  ;; Writes one whole struct pollfd at byte offset off in fds.
+  (def- poll-slot! ((fds int) (off i64) (fd i64) (events i64)) -> nil !ffi
+    (progn (ffi-write-i32 fds off fd)
+           (ffi-write-u16 fds (fx+ off 4) events)
+           (ffi-write-u16 fds (fx+ off 6) 0)
+           nil))
+
+  ;; Initializes the caller's two pollfd slots: nothing under watch, and sig watched for
+  ;; readability when it isn't -1. The buffer must hold at least 16 bytes.
+  (def watch-init ((fds int) (sig i64)) -> nil !ffi
+    (if (= fds 0)
+      nil
+      (progn (poll-slot! fds 0 -1 0)
+             (poll-slot! fds 8 sig 1)
+             nil)))
+
+  ;; Sets slot 0 of fds to fd and events, leaving the signal slot alone.
+  (def watch ((fds int) (fd i64) (events i64)) -> nil !ffi
+    (if (= fds 0) nil (poll-slot! fds 0 fd events)))
+
+  ;; True when the signal descriptor in slot 1 has something to read. Only POLLIN counts,
+  ;; so a closed or invalid signal descriptor doesn't masquerade as a shutdown request.
+  (def signal-pending? ((fds int)) -> bool !ffi
+    (if (or (= fds 0) (fx< (ffi-read-i32 fds 8) 0))
+      nil
+      (let ((p (ffi-alloc-buf 8)))
+        (poll-slot! p 0 (ffi-read-i32 fds 8) 1)
+        ;; A private slot keeps this probe from overwriting revents in the caller's
+        ;; buffer while another call still has reason to read them.
+        (let* ((rc (c-poll p 1 0))
+               (ready (and (fx> rc 0) (not (fx= (fxand (ffi-read-u16 p 6) 1) 0)))))
+          (ffi-free-buf p 8)
+          ready))))
+
+  ;; The signal descriptor the caller put in slot 1, or -1 when there isn't a buffer.
+  (def- signal-fd ((fds int)) -> i64 !ffi
+    (if (= fds 0) -1 (ffi-read-i32 fds 8)))
+
+  ;; Classifies one finished wait-ready poll as ready (0), broken (1), or signalled (2).
+  ;; A firing signal descriptor wins over traffic, a broken signal channel is an error
+  ;; rather than a shutdown, and traffic with a hangup still counts as ready because
+  ;; the bytes already queued belong to the caller.
+  (def- ready-status ((rev i64) (sig i64) (sig-rev i64)) -> i64
+    (cond
+      ((and (fx>= sig 0) (not (fx= (fxand sig-rev 1) 0))) 2)
+      ((and (fx>= sig 0) (dead-revents? sig-rev)) 1)
+      ((not (fx= (fxand rev 40) 0)) 1)
+      ((not (fx= (fxand rev 5) 0)) 0)
+      (t 1)))
+
+  ;; Polls the caller's two slots and says why the wait ended: 0 for traffic, 1 for a
+  ;; broken descriptor, and 2 for a signal. EINTR only means a signal that isn't on the
+  ;; signal descriptor arrived, so the wait runs again, and the descriptor itself stays
+  ;; in the poll to report a real shutdown. A result holding only errors returns at
+  ;; once instead of spinning on a dead connection at full CPU.
+  (def- wait-ready-status ((fds int)) -> i64 !ffi
+    (if (= fds 0)
+      1
+      (let* ((sig (ffi-read-i32 fds 8))
+             (rc (c-poll fds (if (fx>= sig 0) 2 1) -1))
+             (e (if (fx< rc 0) (sock-errno) 0)))
+        (cond
+          ((and (fx< rc 0) (fx= e 4)) (wait-ready-status fds))
+          ((fx> rc 0) (ready-status (ffi-read-u16 fds 6) sig (ffi-read-u16 fds 14)))
+          (t 1)))))
+
+  ;; True when slot 0 has traffic and no signal is pending. Callers that need to tell a
+  ;; shutdown from a dead connection read signal-pending? after a nil answer.
+  (def wait-ready ((fds int)) -> bool !ffi
+    (fx= (wait-ready-status fds) 0))
+
+  ;; Unix sockets
+
+  ;; True when dirfd names a directory the effective user owns at exactly 0700, with no
+  ;; special bits riding along. Mode 0700 also zeroes the ACL mask, so a named ACL entry
+  ;; can't quietly grant someone else a way in.
+  (def- private-dir? ((dirfd i64)) -> bool !ffi
+    (let* ((a64 (host-aarch64?))
+           (st (ffi-alloc-buf 256))
+           (rc (fstat-retry 0 dirfd st))
+           (mode (if (fx= rc 0) (ffi-read-u32 st (mode-off a64)) 0))
+           (uid (if (fx= rc 0) (ffi-read-u32 st (uid-off a64)) 0))
+           (ok (and (fx= rc 0)
+                    (fx= (fxand mode 61440) 16384)
+                    (fx= (fxand mode 4095) 448)
+                    (fx= uid (c-geteuid)))))
+      (ffi-free-buf st 256)
+      ok))
+
+  ;; /proc/self/fd/<dirfd>/<name>, which reaches the pinned directory itself rather than
+  ;; whatever its path text may have come to mean since the descriptor was opened.
+  (def- proc-path ((dirfd i64) (name str)) -> str
+    (cat "/proc/self/fd/" (str dirfd) "/" name))
+
+  ;; True only when /proc demonstrably doesn't name the pinned directory. Callers ask
+  ;; this after a bind has already failed, never before one, so the probe can't block a
+  ;; bind that would have worked. EINTR retries inside open-retry; ENOENT and ENOTDIR
+  ;; are the answers a missing /proc gives, and anything else, EMFILE and ENFILE above
+  ;; all, leaves the failure undiagnosed rather than blaming /proc for a full table.
+  (def- proc-unavailable? ((dirfd i64)) -> bool !ffi
+    (let* ((opened (open-retry (cat "/proc/self/fd/" (str dirfd)) 524288))
+           (fd (at opened 0))
+           (e (at opened 1)))
+      (if (fx>= fd 0)
+        (progn (c-close fd) nil)
+        (or (fx= e 2) (fx= e 20)))))
+
+  ;; Removes what a failed bind created and closes the socket, then carries the message.
+  ;; The unlink goes through the pinned descriptor, so it can't wander into a directory
+  ;; that took the original one's place.
+  (def- listen-failed ((fd i64) (dirfd i64) (name str) (unlink? bool) (msg str)) -> (tuple i64 str) !ffi
+    (progn (if unlink? (c-unlinkat dirfd name 0) nil)
+           (c-close fd)
+           (vec -1 msg)))
+
+  ;; Tightens the socket to 0600 and listens, in that order, so no client can connect
+  ;; during a window where the mode is still whatever the umask left behind. The listener
+  ;; is set non-blocking once here and never toggled again, so concurrent accepts on the
+  ;; one listener cannot race its flags.
+  (def- listen-sock ((fd i64) (dirfd i64) (pp str) (name str)) -> (tuple i64 str) !ffi
+    (cond
+      ((not (fx= (c-chmod pp 384) 0))
+       (listen-failed fd dirfd name t "cannot set socket permissions"))
+      ((not (fx= (c-listen fd 16) 0))
+       (listen-failed fd dirfd name t "cannot listen on socket"))
+      (t (let ((fl (c-fcntl fd 3 0)))
+           (if (fx< fl 0)
+             (listen-failed fd dirfd name t "cannot set socket flags")
+             (let ((newfl (if (fx= (fxand fl 2048) 2048) fl (fx+ fl 2048))))
+               (if (fx< (c-fcntl fd 4 newfl) 0)
+                 (listen-failed fd dirfd name t "cannot set socket flags")
+                 (vec fd ""))))))))
+
+  ;; Fills a sockaddr_un and binds it. A nonzero buf must hold at least 110 bytes; zero
+  ;; asks this module for its own buffer, which it frees before returning either way. An
+  ;; existing path fails here untouched, because deleting whatever a caller points at
+  ;; would be a worse habit than reporting the collision. The bind goes first: only a
+  ;; failure that says a path component is missing, on a path that really went through
+  ;; /proc, earns the /proc diagnosis, so a working bind never waits on a probe and a
+  ;; collision never gets explained as a missing /proc.
+  (def- bind-sock ((buf int) (fd i64) (dirfd i64) (pp str) (name str) (proc? bool)) -> (tuple i64 str) !ffi
+    (let* ((sa (if (= buf 0) (ffi-alloc-buf 110) buf))
+           (owned (= buf 0)))
+      (ffi-memset sa 0 110)
+      (ffi-write-u16 sa 0 1)
+      (ffi-write-bytes (+ sa 2) 108 pp)
+      (let* ((rc (c-bind fd sa 110))
+             (e (if (fx< rc 0) (sock-errno) 0))
+             (missing? (and proc? (or (fx= e 2) (fx= e 20)) (proc-unavailable? dirfd)))
+             (result (cond ((fx= rc 0) (listen-sock fd dirfd pp name))
+                           (missing?
+                            (listen-failed fd dirfd name nil
+                                           "cannot bind socket because /proc/self/fd is unavailable"))
+                           (t (listen-failed fd dirfd name nil "cannot bind socket")))))
+        (if owned (ffi-free-buf sa 110) nil)
+        result)))
+
+  ;; Creates the close-on-exec stream socket and hands it to the bind step.
+  (def- make-sock ((buf int) (dirfd i64) (pp str) (name str) (proc? bool)) -> (tuple i64 str) !ffi
+    (let ((fd (c-socket 1 524289 0)))
+      (if (fx< fd 0)
+        (vec -1 "cannot create socket")
+        (bind-sock buf fd dirfd pp name proc?))))
+
+  ;; Listens on name inside the pinned private directory dirfd, whose canonical path is
+  ;; canon, and answers (descriptor, "") or (-1, message). The full path gets checked
+  ;; against sun_path before anything exists, the pinned proc path binds whenever it
+  ;; fits, and the full path takes over only for names too long to leave room for both.
+  (def listen-unix-at ((buf int) (dirfd i64) (canon str) (name str)) -> (tuple i64 str) !ffi
+    (cond
+      ((not (sigpipe-ready?)) (vec -1 "cannot ignore SIGPIPE"))
+      ((fx< dirfd 0) (vec -1 "bad directory descriptor"))
+      ((not (basename-p name)) (vec -1 "bad socket name"))
+      ((not (plain-path-p canon)) (vec -1 "bad canonical path"))
+      ((not (private-dir? dirfd)) (vec -1 "socket directory is not private"))
+      (t (let* ((full (if (equal canon "/") (cat "/" name) (cat canon "/" name)))
+                (lim (sun-limit))
+                (pp (proc-path dirfd name))
+                (proc? (fx<= (len pp) lim)))
+           (if (fx> (len full) lim)
+             (vec -1 "sock_path exceeds sun_path")
+             (make-sock buf dirfd (if proc? pp full) name proc?))))))
+
+  ;; Listens on a Unix socket at a plain absolute path in a private directory. The parent
+  ;; opens with O_PATH, O_DIRECTORY, O_NOFOLLOW and O_CLOEXEC for this host, so a link at
+  ;; the last component refuses the open, and listen-unix-at then checks the pinned
+  ;; descriptor itself. The supplied length meets sun_path before anything is stripped,
+  ;; because a path that only fits without its extra slashes is one clients can't spell.
+  ;; Dot components are refused by the plain-path check, and the parent then loses every
+  ;; trailing slash in one pass, so link//a.sock and link/./c.sock cannot slip a link past
+  ;; O_NOFOLLOW. The parent descriptor closes before this returns, whether the socket
+  ;; stands or the call failed.
+  (def listen-unix ((buf int) (path str)) -> (tuple i64 str) !ffi
+    (cond
+      ((not (sigpipe-ready?)) (vec -1 "cannot ignore SIGPIPE"))
+      ((not (plain-path-p path))
+       (vec -1 "path is not absolute or holds control bytes, spaces, or . or .. components"))
+      ((fx> (len path) (sun-limit)) (vec -1 "sock_path exceeds sun_path"))
+      (t
+       (let* ((slash (last-slash path (fx- (len path) 1)))
+              (raw-parent (if (fx<= slash 0) "/" (sub path 0 slash)))
+              (parent (strip-trailing raw-parent))
+              (leaf (sub path (fx+ slash 1) (len path))))
+         (cond
+           ((not (basename-p leaf)) (vec -1 "bad socket name"))
+           (t
+            (let ((dirfd (at (open-retry parent (traverse-flags (host-aarch64?))) 0)))
+              (if (fx< dirfd 0)
+                (vec -1 "cannot open socket directory")
+                (let ((result (listen-unix-at buf dirfd parent leaf)))
+                  (c-close dirfd)
+                  result)))))))))
+
+  ;; Accepts
+  ;;
+  ;; The listener is non-blocking from listen onward, so poll decides when there's work
+  ;; and the accept itself mustn't park past a shutdown. Accepted clients always come
+  ;; back non-blocking and close-on-exec, whichever accept the kernel offered. Accept
+  ;; never toggles the listener flags, so two processes may accept on one shared listener
+  ;; without racing. A listener the caller built itself must already be non-blocking when
+  ;; it hands the descriptor over, since this module won't change flags it doesn't own.
+
+  ;; One fcntl call, run again after EINTR. The commands here only read or set descriptor
+  ;; flags, so repeating one can't double an effect the first attempt already had.
+  (def- fcntl-retry ((fd i64) (cmd i64) (arg i64)) -> i64 !ffi
+    (let* ((rc (c-fcntl fd cmd arg))
+           (e (if (fx< rc 0) (sock-errno) 0)))
+      (if (and (fx< rc 0) (fx= e 4)) (fcntl-retry fd cmd arg) rc)))
+
+  ;; Sets fd non-blocking and answers its previous flags, or a negative value when the
+  ;; flags can't be read or changed. Flags themselves are never negative here. Setting is
+  ;; idempotent: a descriptor that is already non-blocking keeps its exact flags.
+  (def- set-nonblock ((fd i64)) -> i64 !ffi
+    (let ((fl (fcntl-retry fd 3 0)))
+      (if (fx< fl 0)
+        -1
+        (let* ((newfl (if (fx= (fxand fl 2048) 2048) fl (fx+ fl 2048)))
+               (rc (fcntl-retry fd 4 newfl)))
+          (if (fx< rc 0) -2 fl)))))
+
+  ;; Puts back flags that set-nonblock saved, and says whether the descriptor really has
+  ;; them again. A failed restore matters even when every byte went out, because the next
+  ;; caller would meet flags nobody chose. A negative value means nothing was saved.
+  (def- restore-flags ((fd i64) (fl i64)) -> bool !ffi
+    (if (fx< fl 0) t (fx>= (fcntl-retry fd 4 fl) 0)))
+
+  ;; Gives a client from plain accept the close-on-exec and non-blocking flags accept4
+  ;; would have set in the kernel. Either step failing closes the client and reports an
+  ;; error, because handing back a blocking descriptor would break the caller's loop in
+  ;; a place far from the cause.
+  (def- finish-client ((cli i64)) -> i64 !ffi
+    (if (or (fx< (fcntl-retry cli 2 1) 0) (fx< (set-nonblock cli) 0))
+      (progn (c-close cli) (accept-error))
+      cli))
+
+  ;; One plain accept, tried again after EINTR unless the signal descriptor fired. A
+  ;; client that left first, or readiness another thread took, answers a transient mark
+  ;; for the bounded loop above instead of deciding the outcome down here.
+  (def- accept-fallback ((fds int) (srv i64)) -> i64 !ffi
+    (let* ((cli (c-accept srv 0 0))
+           (e (if (fx< cli 0) (sock-errno) 0)))
+      (cond
+        ((fx>= cli 0) (finish-client cli))
+        ((fx= e 4) (if (signal-pending? fds) (accept-signalled) (accept-fallback fds srv)))
+        ((or (fx= e 103) (fx= e 11)) -4)
+        (t (accept-error)))))
+
+  ;; One accept4 attempt and what it means: a descriptor, a finished outcome, or -4 for
+  ;; a transient miss. EINTR runs the attempt again rather than costing the caller a
+  ;; client over a signal that isn't a shutdown, and each retry is a fresh syscall that
+  ;; a real signal has to interrupt again. ENOSYS means an old kernel or a filter without
+  ;; accept4, so plain accept plus fcntl takes over with the same flags at the end.
+  (def- accept-once ((fds int) (srv i64)) -> i64 !ffi
+    (let* ((cli (c-accept4 srv 0 0 526336))
+           (e (if (fx< cli 0) (sock-errno) 0)))
+      (cond
+        ((fx>= cli 0) cli)
+        ((fx= e 38) (accept-fallback fds srv))
+        ((fx= e 4) (if (signal-pending? fds) (accept-signalled) (accept-once fds srv)))
+        ((or (fx= e 103) (fx= e 11)) -4)
+        (t (accept-error)))))
+
+  ;; Waits for a client and accepts one, spending from a bounded budget only on transient
+  ;; misses. A signal ends the wait as a signal, a broken listener ends it as an error,
+  ;; and spent retries come back as exhaustion rather than either of those.
+  (def- accept-loop ((fds int) (srv i64) (tries i64)) -> i64 !ffi
+    (if (fx<= tries 0)
+      (accept-exhausted)
+      (progn
+        (watch fds srv 1)
+        (let ((ready (wait-ready-status fds)))
+          (cond
+            ((fx= ready 2) (accept-signalled))
+            ((not (fx= ready 0)) (accept-error))
+            (t (let ((cli (accept-once fds srv)))
+                 (if (fx= cli -4)
+                   (accept-loop fds srv (fx- tries 1))
+                   cli))))))))
+
+  ;; Accepts one client, or answers accept-error, accept-signalled, or accept-exhausted.
+  ;; The client is non-blocking and close-on-exec. The listener must already be
+  ;; non-blocking, which listen in this module guarantees and a caller-supplied listener
+  ;; has to arrange itself, because its flags are never touched here. That restraint is
+  ;; what keeps concurrent accepts on one shared listener from racing.
+  (def accept-client ((fds int) (srv i64)) -> i64 !ffi
+    (cond
+      ((not (sigpipe-ready?)) (accept-error))
+      ((or (= fds 0) (fx< srv 0)) (accept-error))
+      (t (accept-loop fds srv 64))))
+
+  ;; Closes fd when it's valid and answers the close result. EINTR doesn't retry here,
+  ;; because the descriptor may already be gone and its number may belong to someone else.
+  (def close-fd ((fd i64)) -> i64 !ffi
+    (if (fx< fd 0) -1 (c-close fd)))
+
+  ;; Writes
+
+  ;; What one fstat settles about a descriptor: its mode, then the device and inode
+  ;; that name the underlying file at full width. A mode of -1 means fstat failed,
+  ;; and -2 means the signal descriptor fired while it was being interrupted.
+  (type FdStat (pair i64 (pair int int)))
+
+  ;; The mode and identity of fd, with the fstat answer itself as the mode when the
+  ;; kernel won't classify it. Callers mustn't read a failure as "not a socket": a
+  ;; filtered or invalid descriptor could still be one, and guessing would send it
+  ;; down the plain-write path that SIGPIPE can kill. Both hosts put st_dev at 0 and
+  ;; st_ino at 8, while the mode offset moves.
+  (def- fd-stat ((fds int) (fd i64)) -> FdStat !ffi
+    (let* ((a64 (host-aarch64?))
+           (st (ffi-alloc-buf 256))
+           (rc (fstat-retry fds fd st))
+           (result (if (fx= rc 0)
+                     (cons (ffi-read-u32 st (mode-off a64))
+                           (cons (ffi-read-u64 st 0) (ffi-read-u64 st 8)))
+                     (cons rc (cons 0 0)))))
+      (ffi-free-buf st 256)
+      result))
+
+  ;; True when a mode from fstat names a socket.
+  (def- socket-mode? ((mode i64)) -> bool
+    (fx= (fxand mode 61440) 49152))
+
+  ;; What an input error beside an output error means: 5 when both descriptors are
+  ;; one socket, 3 when the input isn't proved to be that socket, and 2 when a signal
+  ;; landed. Numbers can't answer identity here, since dup and dup2 give one socket
+  ;; several of them, so device and inode are compared together and both sides must be
+  ;; sockets. That last part matters because the two ends of a pipe share an inode too.
+  ;; The output metadata arrived through a successful fstat in write-body, while a nil
+  ;; here or a failed fstat on the input means nobody proved an alias at all. Both
+  ;; therefore count as separate, because treating missing metadata as identity would
+  ;; let POLLERR on a genuinely broken input disappear behind a sticky output.
+  (def- sticky-input-status ((fds int) (in i64) (out (? FdStat))) -> i64 !ffi
+    (if (null out)
+      3
+      (let ((seen (fd-stat fds in)))
+        (cond ((fx= (car seen) -2) 2)
+              ((fx< (car seen) 0) 3)
+              ((and (socket-mode? (car seen))
+                    (socket-mode? (car out))
+                    (= (car (cdr seen)) (car (cdr out)))
+                    (= (cdr (cdr seen)) (cdr (cdr out))))
+               5)
+              (t 3)))))
+
+  ;; One integer socket option through the caller's buffer, or -1 when the kernel
+  ;; won't answer within a bounded number of interruptions.
+  (def- sock-opt-loop ((fd i64) (name i64) (opt int) (tries i64)) -> i64 !ffi
+    (if (fx<= tries 0)
+      -1
+      (progn (ffi-write-i32 opt 4 4)
+             (let* ((rc (c-getsockopt fd 1 name opt (+ opt 4)))
+                    (e (if (fx< rc 0) (sock-errno) 0)))
+               (cond ((and (fx< rc 0) (fx= e 4)) (sock-opt-loop fd name opt (fx- tries 1)))
+                     ((fx= rc 0) (ffi-read-i32 opt 0))
+                     (t -1))))))
+
+  ;; True only for a Unix datagram socket. SO_DOMAIN is 39 and SO_TYPE is 3 on both
+  ;; Linux targets, and SO_TYPE carries the plain socket type with no creation flags.
+  ;; A denied option answers nil, which leaves a refused write as io-error.
+  (def- unix-dgram? ((fd i64)) -> bool !ffi
+    (let* ((opt (ffi-alloc-buf 8))
+           (dgram? (and (fx= (sock-opt-loop fd 39 opt 64) 1)
+                        (fx= (sock-opt-loop fd 3 opt 64) 2))))
+      (ffi-free-buf opt 8)
+      dgram?))
+
+  ;; Classifies one finished writable poll. A firing signal descriptor wins, then a
+  ;; hangup, then an invalid descriptor on either side. That order keeps an O_PATH
+  ;; descriptor, which Linux polls as POLLNVAL, from ever being mistaken for the
+  ;; socket it names. A broken separate input also wins over a sticky output error:
+  ;; identity is asked only when both sides carry POLLERR under different numbers,
+  ;; and sticky-input-status says whether they're proved to be one socket.
+  ;; POLLERR on the output alone earns 4, because a pipe reader that leaves during a
+  ;; blocked write shows up that way and the next write's errno names the outcome.
+  ;; Keeping 4 apart from a clean POLLOUT matters because POLLERR can also stick
+  ;; around while the output stays full, and that pair needs a rest rather than a
+  ;; spin. An outcome nobody recognizes ends the write instead of spinning on it.
+  (def- writable-status ((fds int) (p int) (fd i64) (in i64) (out-stat (? FdStat))) -> i64 !ffi
+    (let ((out (ffi-read-u16 p 6))
+          (in-rev (ffi-read-u16 p 14))
+          (sig-rev (ffi-read-u16 p 22)))
+      (cond
+        ((not (fx= (fxand sig-rev 1) 0)) 2)
+        ((dead-revents? sig-rev) 3)
+        ((or (not (fx= (fxand in-rev 16) 0)) (not (fx= (fxand out 16) 0))) 1)
+        ((or (not (fx= (fxand in-rev 32) 0)) (not (fx= (fxand out 32) 0))) 3)
+        ((not (fx= (fxand in-rev 8) 0))
+         (cond ((fx= in fd) 4)
+               ((fx= (fxand out 8) 0) 3)
+               (t (sticky-input-status fds in out-stat))))
+        ((not (fx= (fxand out 8) 0)) 4)
+        ((not (fx= (fxand out 4) 0)) 0)
+        (t 3))))
+
+  ;; One poll over output, input, and the signal descriptor, run again after EINTR. All
+  ;; three slots always go to the kernel together, with -1 standing in for a descriptor
+  ;; the caller didn't supply, so a live signal descriptor can't crowd the input peer out
+  ;; of the wait.
+  (def- writable-loop ((fds int) (p int) (fd i64) (in i64) (out-stat (? FdStat))) -> i64 !ffi
+    (let* ((rc (c-poll p 3 -1))
+           (e (if (fx< rc 0) (sock-errno) 0)))
+      (cond
+        ((and (fx< rc 0) (fx= e 4)) (writable-loop fds p fd in out-stat))
+        ((fx> rc 0) (writable-status fds p fd in out-stat))
+        (t 3))))
+
+  ;; Waits until fd can take more bytes: the public write answers, 4 for POLLERR on
+  ;; the output, and 5 when the input proved to be that same socket. Output asks for
+  ;; POLLOUT, the signal descriptor asks for POLLIN, and the input peer asks for
+  ;; nothing at all. That last choice is the load-bearing one, since POLLIN or
+  ;; POLLRDHUP there would cut short a
+  ;; reply whose client sent its next request early or half-closed its sending side,
+  ;; while events 0 still brings back the hangup and error bits the kernel always
+  ;; reports.
+  (def- wait-writable ((fds int) (fd i64) (in i64) (out-stat (? FdStat))) -> i64 !ffi
+    (let ((p (ffi-alloc-buf 24)))
+      (poll-slot! p 0 fd 4)
+      (poll-slot! p 8 in 0)
+      (poll-slot! p 16 (signal-fd fds) 1)
+      (let ((status (writable-loop fds p fd in out-stat)))
+        (ffi-free-buf p 24)
+        status)))
+
+  ;; Classifies the two descriptors a rest watches. The signal wins, an input hangup
+  ;; means the peer left, and anything else the kernel reports here is a broken
+  ;; descriptor, because the input asked for no events of its own.
+  (def- rest-status ((p int)) -> i64 !ffi
+    (let ((in-rev (ffi-read-u16 p 6))
+          (sig-rev (ffi-read-u16 p 14)))
+      (cond
+        ((not (fx= (fxand sig-rev 1) 0)) 2)
+        ((dead-revents? sig-rev) 3)
+        ((not (fx= (fxand in-rev 16) 0)) 1)
+        (t 3))))
+
+  ;; The monotonic clock in microseconds through the caller's timespec, or -1 when the
+  ;; kernel won't answer. CLOCK_MONOTONIC is the point here: a wall clock somebody steps
+  ;; backwards would stretch a rest that exists to stay short.
+  (def- monotonic-us ((ts int)) -> i64 !ffi
+    (if (fx= (c-clock-gettime 1 ts) 0)
+      (fx+ (fx* (ffi-read-i64-fx ts 0) 1000000) (fx/ (ffi-read-i64-fx ts 8) 1000))
+      -1))
+
+  ;; One rest poll working to a deadline it can't move. Each attempt asks the clock how
+  ;; much of the rest is left and polls for that, rounded up to whole milliseconds so
+  ;; the last attempt may overshoot by under a millisecond rather than returning
+  ;; early just because poll is coarse. EINTR therefore costs the writer a shorter
+  ;; next poll rather than a fresh rest, and signals landing every millisecond still
+  ;; can't postpone the end. Reaching the deadline is the
+  ;; ordinary answer, so it comes back as 0 for another look at the output.
+  (def- rest-loop ((p int) (ts int) (deadline i64)) -> i64 !ffi
+    (let ((now (monotonic-us ts)))
+      (cond
+        ((fx< now 0) 3)
+        ((fx>= now deadline) 0)
+        (t (let* ((left (fx- deadline now))
+                  (ms (fx/ (fx+ left 999) 1000))
+                  (rc (c-poll p 2 ms))
+                  (e (if (fx< rc 0) (sock-errno) 0)))
+             (cond
+               ((and (fx< rc 0) (fx= e 4)) (rest-loop p ts deadline))
+               ((fx= rc 0) 0)
+               ((fx> rc 0) (rest-status p))
+               (t 3)))))))
+
+  ;; Rests for two milliseconds after POLLERR met EAGAIN. The output stays out of this
+  ;; poll on purpose, since its sticky error bit would return at once and the writer
+  ;; would busy-spin on it. A separate input peer and the signal descriptor stay in,
+  ;; though, so a shutdown or a departing peer still ends the write promptly. With
+  ;; neither descriptor supplied, poll over two -1 slots simply sleeps for the bound.
+  ;; An input that is the output itself stays out too, because it carries the same
+  ;; sticky error bit.
+  ;; Two milliseconds keeps this case near five hundred rests a second: ordinary
+  ;; outputs never reach here, the sticky case counted 769 polls in 800 milliseconds
+  ;; instead of spinning, and the suite's 2.1-megabyte reply through four-kilobyte
+  ;; socket buffers finished in about 0.8 seconds. The deadline is computed
+  ;; once, before the loop, and a clock that won't answer fails the write closed rather
+  ;; than resting on a guess.
+  (def- wait-rest ((fds int) (fd i64) (in i64)) -> i64 !ffi
+    (let ((p (ffi-alloc-buf 32)))
+      (poll-slot! p 0 (if (fx= in fd) -1 in) 0)
+      (poll-slot! p 8 (signal-fd fds) 1)
+      ;; The timespec lives past the two pollfd slots, in the same allocation.
+      (let* ((now (monotonic-us (+ p 16)))
+             (status (if (fx< now 0) 3 (rest-loop p (+ p 16) (fx+ now 2000)))))
+        (ffi-free-buf p 32)
+        status)))
+
+  ;; Writes buf[done..take) through send or write until it's all out. A partial write
+  ;; moves the offset inside the buffer that's already filled, so a reader that frees a
+  ;; byte at a time can't make the copying quadratic. EAGAIN waits with the peers and the
+  ;; signal under watch. The err word remembers a sticky output error, and 4 rests
+  ;; with a separate input still watched. Answer 5 from a wait proves the input
+  ;; is the output socket, so the rest of the reply uses the output number and pays no
+  ;; more identity checks; a finished chunk carries that fact back as 5 as well. EINTR
+  ;; simply tries again unless a shutdown is pending, and a zero write ends the reply
+  ;; instead of looping on it.
+  (def- write-part ((fds int) (in i64) (fd i64) (buf int) (done i64) (take i64) (socket? bool) (out-stat (? FdStat)) (err i64)) -> i64 !ffi
+    (if (fx>= done take)
+      (if (fx= in fd) 5 0)
+      (let* ((left (fx- take done))
+             ;; MSG_NOSIGNAL keeps a closed socket peer at EPIPE even when the caller
+             ;; has restored the default SIGPIPE disposition since the first call, and
+             ;; MSG_DONTWAIT makes this one call non-blocking without touching the
+             ;; descriptor flags, so concurrent sends cannot race them.
+             (n (if socket? (c-send fd (+ buf done) left 16448) (c-write fd (+ buf done) left)))
+             (e (if (fx< n 0) (sock-errno) 0)))
+        (cond
+          ((fx> n 0) (write-part fds in fd buf (fx+ done n) take socket? out-stat 0))
+          ((and (fx< n 0) (fx= e 4))
+           (if (signal-pending? fds) 2 (write-part fds in fd buf done take socket? out-stat err)))
+          ((and (fx< n 0) (fx= e 11))
+           (let* ((rested (if (fx= err 0) 0 (wait-rest fds fd in)))
+                  (status (if (fx= rested 0) (wait-writable fds fd in out-stat) rested)))
+             (cond ((fx= status 0) (write-part fds in fd buf done take socket? out-stat 0))
+                   ((fx= status 4) (write-part fds in fd buf done take socket? out-stat 4))
+                   ((fx= status 5) (write-part fds fd fd buf done take socket? out-stat 4))
+                   (t status))))
+          ;; EPIPE and ECONNRESET name a departed peer. ECONNREFUSED does too, but
+          ;; only after the socket proves it's a Unix datagram socket; asking that
+          ;; question here keeps ordinary sends free of socket-option calls.
+          ((and (fx< n 0)
+                (or (fx= e 32) (fx= e 104)
+                    (and socket? (fx= e 111) (unix-dgram? fd))))
+           1)
+          (t 3)))))
+
+  ;; Copies x through buf a chunk at a time and writes each chunk whole. Copying stays
+  ;; linear in the reply, because each byte enters the buffer once. A chunk that proved
+  ;; the input is the output socket passes the output number onward, so identity isn't
+  ;; asked again at the next chunk boundary.
+  (def- write-chunks ((fds int) (in i64) (fd i64) (buf int) (cap i64) (x str) (off i64) (socket? bool) (out-stat (? FdStat))) -> i64 !ffi
+    (if (fx>= off (len x))
+      0
+      (let* ((left (fx- (len x) off))
+             (take (if (fx> left cap) cap left)))
+        (ffi-write-bytes buf take (sub x off (fx+ off take)))
+        (let ((status (write-part fds in fd buf 0 take socket? out-stat 0)))
+          (cond ((fx= status 0)
+                 (write-chunks fds in fd buf cap x (fx+ off take) socket? out-stat))
+                ((fx= status 5)
+                 (write-chunks fds fd fd buf cap x (fx+ off take) socket? out-stat))
+                (t status))))))
+
+  ;; The shared body behind send-all and write-all. It validates the descriptors and the
+  ;; buffer before touching them. A socket never has its descriptor flags touched, whether
+  ;; the caller named it one or fstat did, because each send carries MSG_DONTWAIT and
+  ;; MSG_NOSIGNAL instead; the input peer still rides along in every full poll, and
+  ;; identity or socket type is asked only when an error makes either answer matter.
+  ;; An output nobody can classify fails closed before flags or bytes move. Other
+  ;; writes put the output non-blocking so a full pipe stays interruptible, and they restore the exact
+  ;; flags they found on every way out, which requires exclusive ownership of that open
+  ;; file description (see the header). A restore that fails is io-error whatever the
+  ;; write itself said, since the descriptor no longer carries flags anyone chose.
+  (def- write-body ((fds int) (in i64) (fd i64) (buf int) (cap i64) (x str) (i i64) (socket? bool)) -> i64 !ffi
+    (cond
+      ((not (sigpipe-ready?)) 3)
+      ((or (= fds 0) (= buf 0) (fx< fd 0) (fx<= cap 0) (fx< i 0) (fx> i (len x))) 3)
+      ((fx= i (len x)) 0)
+      (socket? (write-chunks fds in fd buf cap x i t nil))
+      (t (let ((seen (fd-stat fds fd)))
+           (cond
+             ((fx= (car seen) -2) 2)
+             ((fx< (car seen) 0) 3)
+             ((socket-mode? (car seen))
+              (write-chunks fds in fd buf cap x i t seen))
+             (t (let ((saved (set-nonblock fd)))
+                  (if (fx< saved 0)
+                    3
+                    (let ((status (write-chunks fds in fd buf cap x i nil seen)))
+                      (if (restore-flags fd saved) status 3))))))))))
+
+  ;; Sends x[i..] to a socket through buf, whose capacity is cap: io-ok, io-gone,
+  ;; io-signalled, or io-error. Each send carries MSG_DONTWAIT, so the descriptor flags
+  ;; are never touched and a blocking socket still honours the signal descriptor. A
+  ;; buffer that can't hold a chunk fails closed at once.
+  (def send-all ((fds int) (fd i64) (buf int) (cap i64) (x str) (i i64)) -> i64 !ffi
+    (write-body fds -1 fd buf cap x i t))
+
+  ;; Writes x[i..] to a pipe, socket, or file through buf, whose capacity is cap: io-ok,
+  ;; io-gone, io-signalled, or io-error. One fstat settles whether the output is a socket,
+  ;; and a socket takes the per-call send flags, so its shared flags stay untouched and a
+  ;; closed peer can't raise SIGPIPE, while a failed fstat is io-error rather than a
+  ;; guess. The in descriptor guards a reply whose output can block after the peer
+  ;; leaves, and only its hangup or error matters. Unread bytes
+  ;; already queued there never shorten the reply, and neither does a socket client that
+  ;; half-closed its sending side while it waits for the answer. On datagram and
+  ;; seqpacket sockets, every cap-sized chunk becomes its own record.
+  (def write-all ((fds int) (in i64) (fd i64) (buf int) (cap i64) (x str) (i i64)) -> i64 !ffi
+    (write-body fds in fd buf cap x i nil)))
