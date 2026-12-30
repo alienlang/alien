@@ -15,9 +15,9 @@
   (defmacro zz-fx (u)
     `(let ((_u# ,u)) (fxxor (fxshr _u# 1) (fx- 0 (fxand _u# 1)))))
 
-  ;; ZigZag encode for signed fixnums in [-2^59+1, 2^59-1].
+  ;; Branchless ZigZag encode for signed fixnums in [-2^59+1, 2^59-1] (the arithmetic shift is the sign mask).
   (defmacro zz-enc (n)
-    `(let ((_n# ,n)) (if (fx< _n# 0) (fx- (fxshl (fx- 0 _n#) 1) 1) (fxshl _n# 1))))
+    `(let ((_n# ,n)) (fxxor (fxshl _n# 1) (fxshr _n# 60))))
 
   ;; Accepts the currently assigned payload tags, excluding STOP.
   (defmacro tag? (tg)

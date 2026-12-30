@@ -20,17 +20,18 @@
   (def fits? ((start i64) (size i64) (end i64)) -> bool
     (and (fx>= start 0) (fx>= size 0) (fx<= start end) (fx<= size (fx- end start))))
 
-  ;; Accumulates bounded unsigned LEB128 into two 32-bit limbs. Position -1 denotes failure.
-  (def- read-loop ((s str) (p i64) (end i64) (shift i64) (lo i64) (hi i64)) -> (values i64 i64 i64)
+  ;; Accumulates bounded unsigned LEB128 up to 56 bits in one fixnum, then folds bytes 9 and 10 into the high limb:
+  ;; they form a varint of at most two bytes and value 255 exactly when bit 63 is 0 or 1 with no continuation. Position -1 denotes failure.
+  (def- read-loop ((s str) (p i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64 i64)
     (if (fx>= p end) (values -1 0 0)
-      (let* ((b (byte s p)) (d (fxand b 127)) (np (fx+ p 1)))
-        (if (or (fx> shift 63) (and (fx= shift 63) (fx> b 1))) (values -1 0 0)
-          (let* ((l (if (fx< shift 32) (fxor lo (fxand (fxshl d shift) 4294967295)) lo))
-                 (h (cond ((fx< shift 25) hi)
-                          ((fx< shift 32) (fxor hi (fxshr d (fx- 32 shift))))
-                          (t (fxor hi (fxand (fxshl d (fx- shift 32)) 4294967295))))))
-            (if (fx< b 128) (values np l h)
-              (read-loop s np end (fx+ shift 7) l h)))))))
+      (let* ((b (byte s p)) (acc2 (fxor acc (fxshl (fxand b 127) shift))))
+        (cond
+          ((fx< b 128) (values (fx+ p 1) (fxand acc2 4294967295) (fxshr acc2 32)))
+          ((fx< shift 49) (read-loop s (fx+ p 1) end (fx+ shift 7) acc2))
+          (t (bind ((q i64) (u i64)) (read-u32-tail s (fx+ p 1) end 0 0)
+               (if (and (fx>= q 0) (fx<= (fx- q p) 3) (fx<= u 255))
+                 (values q (fxand acc2 4294967295) (fxor (fxshr acc2 32) (fxshl u 24)))
+                 (values -1 0 0))))))))
 
   ;; Reads a u64 LEB128 as (next position, low32, high32) without creating BigInts; at most ten bytes.
   (def read-uvar ((s str) (p i64) (end i64)) -> (values i64 i64 i64)
@@ -44,7 +45,7 @@
               (let ((b1 (byte s p1)))
                 (if (fx< b1 128)
                   (values (fx+ p 2) (fxor (fxand b0 127) (fxshl b1 7)) 0)
-                  (read-loop s (fx+ p 2) end 14 (fxor (fxand b0 127) (fxshl (fxand b1 127) 7)) 0)))))))
+                  (read-loop s (fx+ p 2) end 14 (fxor (fxand b0 127) (fxshl (fxand b1 127) 7)))))))))
       (values -1 0 0)))
 
   ;; Finishes a u32 LEB128 after its first continuation byte. The fifth byte
@@ -68,8 +69,8 @@
 
   ;; Interprets unsigned limbs as a signed ZigZag value, including INT64_MIN; BigInts only outside the fixnum range.
   (def zigzag ((lo i64) (hi i64)) -> int
-    (if (and (fx= hi 0) (fx>= lo 0) (fx<= lo 4294967295))
-      (fxxor (fxshr lo 1) (fx- 0 (fxand lo 1)))
+    (if (and (fx= (fxshr hi 28) 0) (fx= (fxshr lo 32) 0))
+      (let ((u (fxor lo (fxshl hi 32)))) (fxxor (fxshr u 1) (fx- (fxand u 1))))
       (let* ((mask (if (fx= (fxand lo 1) 0) 0 4294967295))
              (l (fxxor mask (fxor (fxshr lo 1) (fxand (fxshl hi 31) 2147483648))))
              (h (fxxor mask (fxshr hi 1))))
@@ -102,7 +103,7 @@
   ;; original sign so the fallback preserves the low 64 bits for exact ints.
   (def zz-uvar ((n int)) -> str
     (if (and (fixnump n) (fx>= n -576460752303423487) (fx<= n 576460752303423487))
-      (let ((u (fxxor (fxshl n 1) (if (fx< n 0) -1 0))))
+      (let ((u (fxxor (fxshl n 1) (fxshr n 60))))
         (if (fx< u 128)
           (bytes-byte u)
           (strbuf-to-str (emit-uvar-fx u (strbuf-new 10)))))
