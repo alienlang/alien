@@ -88,4 +88,4 @@
     (while (< i g)
       (call-leaf half_row (+ wa (* i ps)) xs m n (+ ya (shl i 2)) (shl os 2) (+ ya 1024))
       (set! i (+ i 1)))
-    (return 16)))
+    (return 0)))

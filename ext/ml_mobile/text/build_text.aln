@@ -1,13 +1,15 @@
 #!/usr/bin/env alien-run
 ;;; Build the text operators for one target: ampk_ops_text_s.als and the binary16 kernels of that target as one unit.
 ;;; Usage: build_text.aln TARGET OUT [COMPILER-OPTION...]
+;;; TARGET wasm32-scalar is wasm32-none with the small scalar kernels, for C units built without SIMD128.
 
 (import sh :as sh)
 (import str :as s)
 
 ;; The files of a unit, in order. native_bounds.aln joins the same ones for its native targets.
 (def- parts ((target str)) -> (list str)
-  (cond ((s/starts-with target "wasm32") (list "ops_text" "half_wasm"))
+  (cond ((equal target "wasm32-scalar") (list "ops_text" "half_scalar"))
+        ((s/starts-with target "wasm32") (list "ops_text" "half_wasm"))
         ((s/starts-with target "aarch64-") (list "ops_text" "half" "half_a64"))
         (t (list "ops_text" "half" "half_x64"))))
 
@@ -21,6 +23,7 @@
         (let ((unit (sh/path-join dir "ampk_ops_text_s.als")))
           (write-file unit (joined (parts target)))
           (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
-                                              "--file" unit "--target" target "--out-obj" (cadr args)) (cddr args)) "")))
+                                              "--file" unit "--target" (if (equal target "wasm32-scalar") "wasm32-none" target)
+                                              "--out-obj" (cadr args)) (cddr args)) "")))
             (if (not (= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))))
             (at r 0)))))))

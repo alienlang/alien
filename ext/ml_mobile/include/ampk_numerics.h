@@ -24,6 +24,16 @@
 #elif defined(__GNUC__)
 #pragma GCC optimize("fp-contract=off")
 #endif
+/* One Typed Alien-S slice parameter: a read-only or mutable (pointer, byte length) pair. */
+#define AMPK_RO const void *, int64_t
+#define AMPK_RW void *, int64_t
+#if defined(__clang__)
+#define AMPK_COLD_OP __attribute__((noinline, minsize))
+#elif defined(__GNUC__)
+#define AMPK_COLD_OP __attribute__((noinline, optimize("Os", "fp-contract=off")))
+#else
+#define AMPK_COLD_OP
+#endif
 #define AMPK_A8_32_BYTES 36u
 #define AMPK_A8_256_BYTES 276u
 #define AMPK_Q8_0_BYTES 34u

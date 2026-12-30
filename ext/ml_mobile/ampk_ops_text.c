@@ -5,7 +5,7 @@
 
 /* Results of ampk_tx_next and ampk_tx_work from TX_RUN on. Smaller values are AMPK_OK or an error. */
 enum { TX_RUN = 16, TX_QUANT_32, TX_QUANT_256, TX_Q8_L2_RG, TX_Q4_K_4R, TX_Q6_K_4R, TX_Q4_K_MT, TX_Q6_K_MT, TX_Q8_L2, TX_Q4_L2,
-       TX_Q8_L1, TX_Q4_L1, TX_Q8_L1_MT, TX_Q4_L1_MT, TX_Q8_4R, TX_Q8, TX_Q4, TX_F32, TX_RULES, TX_F16, TX_F16_SUM, TX_SERIAL = 2 };
+       TX_Q8_L1, TX_Q4_L1, TX_Q8_L1_MT, TX_Q4_L1_MT, TX_Q8_4R, TX_Q8, TX_Q4, TX_F32, TX_RULES, TX_SERIAL = 2 };
 /* Tx and Job of ampk_ops_text_s.als, which rejects a different size. Only the leaves use the unnamed words. mlm_abi_check.aln
  * compares these layouts and numbers with the leaves. */
 typedef struct { uint64_t total, dyn, words[100]; } tx_op;
@@ -14,49 +14,8 @@ typedef struct {
 } tx_job;
 typedef struct { const ampk_model *m; tx_op op; } tx_ctx;
 AMPK_INTERNAL int64_t ampk_tx_init(AMPK_RW, AMPK_RO, const void *rec, int64_t pos, int64_t n, int64_t last), ampk_tx_next(AMPK_RW),
-    ampk_tx_start(AMPK_RW, int64_t tid, int64_t begin, int64_t end), ampk_tx_work(AMPK_RO, AMPK_RW, float *y);
-
-#if defined(__wasm__)
-/* The binary16 kernels that ampk_half_wasm_s.als asks for, in the Section 5.5 order with zero FMA. This one sums g rows over nb lanes
- * for m queries, weighted by q[64 * query + row]. */
-static void f16_sums(tx_job *j) {
-    const float *w = (const float *)(const void *)j->q; size_t n = (size_t)j->nb, g = (size_t)j->g, m = (size_t)j->m, ps = (size_t)j->ps;
-#if defined(AMPK_HAVE_V4)
-    AMPK_NO_UNROLL for (size_t d = 0u; d < n; d += 8u) {
-        ampk_v4f o[8], x[2], e = ampk_v4f_splat(0.0f); const uint8_t *p = j->p + 2u * d; for (size_t k = 0u; k < 2u * m; k++) o[k] = e;
-        AMPK_NO_UNROLL for (size_t i = 0u; i < g; i++, p += ps) {
-            ampk_v4f_f16x8_arith(p, &x[0], &x[1]);
-            for (size_t k = 0u; k < 2u * m; k++) { if (k % 2u == 0u) e = ampk_v4f_splat(w[32u * k + i]); o[k] = ampk_v4f_add(o[k], ampk_v4f_mul(e, x[k % 2u])); }
-        }
-        for (size_t k = 0u; k < 2u * m; k++) ampk_v4f_st(j->y + 64u * (k / 2u) + 4u * (k % 2u) + d, o[k]);
-    }
-#else
-    for (size_t k = 0u; k < m; k++) for (size_t d = 0u; d < n; d++) {
-        float s = 0.0f; for (size_t i = 0u; i < g; i++) s = s + w[64u * k + i] * ampk_f16_to_f32(ampk_load_u16(j->p + i * ps + 2u * d));
-        j->y[64u * k + d] = s;
-    }
-#endif
-}
-/* Dots of g rows with m activation rows of nb lanes: row i by activation row k gives y[k * hs + i]. */
-static void f16_dots(tx_job *j) {
-    size_t n = (size_t)j->nb, g = (size_t)j->g, m = (size_t)j->m, ps = (size_t)j->ps, hs = (size_t)j->hs, i = 0u;
-#if defined(AMPK_HAVE_V4)
-    /* Two or three activation rows fill a tile of four with copies, whose results land in rows of y that nobody reads. */
-    for (size_t k = m; k > 1u && k < 4u; k++) j->a[k] = j->a[0];
-    if (m > 1u && n % 8u == 0u) for (; i < g; i++) {
-        float r[8]; ampk_v4f a[4], b[4], u, v; for (int k = 0; k < 4; k++) a[k] = b[k] = ampk_v4f_splat(0.0f);
-        AMPK_NO_UNROLL for (size_t e = 0u; e < n; e += 8u) {
-            ampk_v4f_f16x8_arith(j->p + i * ps + 2u * e, &u, &v);
-            for (int k = 0; k < 4; k++) {
-                const float *x = (const float *)(const void *)j->a[k] + e; a[k] = ampk_v4f_add(a[k], ampk_v4f_mul(u, ampk_v4f_ld(x))); b[k] = ampk_v4f_add(b[k], ampk_v4f_mul(v, ampk_v4f_ld(x + 4)));
-            }
-        }
-        for (size_t k = 0u; k < 4u; k++) { ampk_v4f_st(r, a[k]); ampk_v4f_st(r + 4, b[k]); j->y[k * hs + i] = ampk_reduce8_f32(r); }
-    }
-#endif
-    for (; i < g; i++) for (size_t k = 0u; k < m; k++) j->y[k * hs + i] = ampk_dot_f16_f32(j->p + i * ps, (const float *)(const void *)j->a[k], n);
-}
-#endif
+    ampk_tx_start(AMPK_RW, int64_t tid, int64_t begin, int64_t end), ampk_tx_work(AMPK_RO, AMPK_RW, float *y),
+    ampk_tx_kv_row(int64_t src, int64_t dst, int64_t n, int64_t fmt), ampk_tx_q8_row(int64_t src, int64_t dst, int64_t nb);
 
 /* Run the tier kernel a leaf asked for. Batched kernels take ng groups of g rows at strides ps and qs. A kernel for one row runs over
  * the g rows of a single group, and row i of activation row k gives y[k * hs + i]. */
@@ -66,10 +25,6 @@ AMPK_NOINLINE int tx_call(const ampk_tier *t, int64_t fn, tx_job *j) {
     if (fn <= TX_QUANT_256) return (int)(fn == TX_QUANT_32 ? t->quant_a8_32 : t->quant_a8_256)((const float *)(const void *)p, nb, j->dst);
     if (fn == TX_Q8_L2_RG) { t->dot_q8_0_l2_rg(p, q, 8u * ps, 8u * qs, n, a, m, nb, y); return AMPK_OK; }
     if (fn <= TX_Q6_K_4R) { (fn == TX_Q4_K_4R ? t->dot_q4_k_4r : t->dot_q6_k_4r)(p, hs, ps, q, qst, qs, n, a, m, nb, y); return AMPK_OK; }
-#if defined(__wasm__)
-    if (fn == TX_F16) { f16_dots(j); return AMPK_OK; }
-    if (fn == TX_F16_SUM) { f16_sums(j); return AMPK_OK; }
-#endif
     if (single) { n = g; g = 1u; }
     for (; n > 0u; n--, p += g * ps, q += g * qs, y += single ? 1u : m * g) switch (fn) {
         case TX_Q4_K_MT: case TX_Q6_K_MT: (fn == TX_Q4_K_MT ? t->dot_q4_k_mt : t->dot_q6_k_mt)(p, hs, q, qst, a, m, nb, y); break;

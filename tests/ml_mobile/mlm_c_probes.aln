@@ -1,8 +1,8 @@
 ;;; tests/ml_mobile/mlm_c_probes.aln -- The C that no Alien source can stand for, written into a suite's scratch directory. It
 ;;; holds no test logic, only what a C compiler alone can make:
 ;;;   typed  one call per kernel signature, whose function type UBSan checks
-;;;   math   the static inline functions of ampk_math.h as linkable functions, an entry on binary32 words for each one with a
-;;;          float in its signature
+;;;   math   the static inline functions of ampk_numerics.h as linkable functions, the binary16 dot product with a C signature,
+;;;          and an entry on binary32 words for each of those and of four math leaves with a float in its signature
 ;;;   pool   the callbacks of the pool audit with the C function type that UBSan checks
 ;;;   jni    the start routine, NewStringUTF and ExceptionCheck of a thread that runs no Alien code
 ;;;   attn   the stack that the full attention callback of ampk_run.c uses, with what an instrumented AArch64 build without a
@@ -14,8 +14,7 @@
   (import str :as s)
   (export probe)
 
-  ;; The functions of ampk_math.h that take or return a float and remain C linkable: name without its ampk_ prefix,
-  ;; result and parameters. A different three (f32_to_f16, fmin, relu) live in tests/ml_mobile/harness/rt_numerics_scalar.als.
+  ;; The functions of the math probe that take or return a float: name without its ampk_ prefix, result and parameters. A different three (f32_to_f16, fmin, relu) live in tests/ml_mobile/harness/rt_numerics_scalar.als.
   (def- float-functions () -> (list (list str))
     '(("f16_to_f32" "float" "uint16_t")
       ("fmax" "float" "float" "float")
@@ -39,7 +38,7 @@
            (cond ((equal result "void") call) (word (cat "return ampk_f32_bits(" call ")")) (t (cat "return (" result ")" call)))
            "; }")))
 
-  ;; One entry per function of ampk_math.h with a float in its signature.
+  ;; One entry per function of that table.
   (def- word-lines ((rows (list (list str)))) -> (list str)
     (if (null rows)
       nil
@@ -102,21 +101,22 @@
           "jstring hx_jni_new_string(JNIEnv *env, const char *text) { return strcpy((char *)env, text); }"
           "jboolean hx_jni_exception_check(JNIEnv *env) { return env == NULL; }"))
 
-  ;; The system headers, included first so that they keep their static functions.
-  (def- system-lines () -> (list str)
+  ;; ampk_numerics.h with its functions made external, then the leaves that no C header declares. The system headers come
+  ;; first and keep their static functions. ampk_numerics.h has no static object, so only the linkage changes.
+  (def- math-lines () -> (list str)
     (list "#include <float.h>"
           "#include <stddef.h>"
           "#include <stdint.h>"
-          "#if defined(__aarch64__)"
-          "#include <arm_neon.h>"
-          "#elif defined(__wasm_simd128__)"
-          "#include <wasm_simd128.h>"
-          "#endif"
-          "#pragma GCC diagnostic ignored \"-Wattributes\""))
-
-  ;; ampk_math.h with its functions made external. It has no static object, so only the linkage changes.
-  (def- math-lines () -> (list str)
-    (append (system-lines) (list "#define static" "#define inline" "#include \"ampk_math.h\"" "#undef static" "#undef inline")))
+          "#pragma GCC diagnostic ignored \"-Wattributes\""
+          "#define static"
+          "#define inline"
+          "#include \"ampk_numerics.h\""
+          "#undef static"
+          "#undef inline"
+          "float ampk_math_e10_log_f32(float), ampk_math_e10_log10_f32(float), ampk_math_e10_sqrt_f32(float),"
+          "    ampk_math_e10_exp_f32(float), ampk_tx_dot_f16(const uint8_t *w, const void *xs, int64_t n, float *tmp);"
+          "float ampk_dot_f16_f32(const uint8_t *w, const float *x, size_t n) {"
+          "    float tmp[12]; return ampk_tx_dot_f16(w, &x, (int64_t)n, tmp); }"))
 
   ;; A program without a sanitizer runtime defines AMPK_TEST_ASAN_SHADOW as its shadow offset. Instrumented code then needs a
   ;; shadow for the stack and the image, the calls that set it, and something for a report to call. No check may fail here,

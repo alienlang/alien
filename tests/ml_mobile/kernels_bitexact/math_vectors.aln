@@ -6,7 +6,7 @@
   (import kernels_bitexact.quant_vectors :as qv)
   (export math-records)
 
-  ;; Lengths covering every SIMD tail residue (n % 8 in 0..7) and multi-vector spans for ampk_math.h helpers.
+  ;; Lengths covering every SIMD tail residue (n % 8 in 0..7) and multi-vector spans for the math helpers.
   (def- math-tail-lens () -> (list i64)
     (list 0 1 2 3 4 5 6 7 8 9 14 15 16 17 33 63 65 80 129))
 
@@ -82,7 +82,7 @@
           (cons (arsc-line xs (car y) a b))
           (math-tail-loop (cdr ns) (qv/xs32 (cdr y)) (fx+ idx 1))))))
 
-  ;; Cancellation, signed-zero, subnormal, and all-alignment (off 0..3) edge records for ampk_math.h helpers.
+  ;; Cancellation, signed-zero, subnormal, and all-alignment (off 0..3) edge records for the math helpers.
   (def- math-edge-lines () -> (list str)
     (let* ((c25 (list 16777216.0 1.0 16777216.0 1.0 16777216.0 1.0 16777216.0 1.0
                       1.0 16777216.0 1.0 16777216.0 1.0 16777216.0 1.0 16777216.0

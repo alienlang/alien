@@ -117,11 +117,11 @@
 
 ;; Weighted sums at ta of lanes values from tlen binary16 KV rows at va, step bytes apart, for qc queries. Weights are
 ;; at sca, 256 bytes apart per query like the sums. f16_row keeps the rows finite.
-(def- half_sums ((_j (slice u8 mut)) (va i64) (step i64) (sca i64) (tlen i64) (qc i64) (lanes i64) (ta i64)) -> i64
+(def- half_sums ((va i64) (step i64) (sca i64) (tlen i64) (qc i64) (lanes i64) (ta i64)) -> i64
   (let ((d i64 0))
     (while (< d qc)
       (let-mv ((v (ptr u8 mut)) (_v (ptr u8 mut))) (call-leaf row_bytes va 0)
         (let-mv ((w (ptr f32 mut)) (o (ptr f32 mut))) (call-leaf half_ptrs (+ sca (shl d 8)) (+ ta (shl d 8)))
           (call-leaf sums_tile v step w tlen (if (< (+ d 1) qc) 1 0) lanes o)))
       (set! d (+ d 2)))
-    (return 16)))
+    (return 0)))

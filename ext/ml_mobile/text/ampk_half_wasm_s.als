@@ -1,13 +1,186 @@
-;;; Binary16 kernels of the AMPK text operators on Wasm32. build_text.aln appends this file to ampk_ops_text_s.als.
-;;; Without lane shifts and 32-bit lane sums, Typed Alien-S takes about twice as long to widen binary16 in V8 as the C
-;;; intrinsics, so both leaves ask ampk_ops_text.c for its kernel.
+;;; Binary16 kernels of the AMPK text operators on Wasm32. build_text.aln appends this file to ampk_ops_text_s.als. All
+;;; results other than NaN have the bits of the scalar 8-partial sums in Section 5.5.
+;;;
+;;; Each loop widens its lanes in place, because V8 keeps no vector register across a call. A signed product with 2^13
+;;; moves a lane to bits 13 to 31, and clearing bits 28 to 30 leaves its sign and magnitude. Scaling by 2^112 is then exact
+;;; and gives normal and subnormal values their exponent. Infinities and NaNs need exponent 255 first, so they set those
+;;; three bits instead. V8 also rebuilds a vector literal at each use in such loops, so the constants come from memory.
 
-;; Ask for the dots that the job describes.
-(def- half_dots ((_wa i64) (_ps i64) (_g i64) (_m i64) (_n i64) (_ya i64) (_os i64)) -> i64 (return 35))
+(const-table half_words (array u8 80)
+  (0 0 0 112 0 0 0 112 0 0 0 112 0 0 0 112                                   ;  0 bits 28 to 30
+   0 0 128 119 0 0 128 119 0 0 128 119 0 0 128 119                           ; 16 2^112
+   0 32 0 32 0 32 0 32 0 32 0 32 0 32 0 32                                   ; 32 2^13
+   255 127 255 127 255 127 255 127 255 127 255 127 255 127 255 127           ; 48 the magnitude of a binary16 value
+   255 123 255 123 255 123 255 123 255 123 255 123 255 123 255 123))         ; 64 the largest finite one
 
-;; Ask for weighted sums of lanes values from the KV rows at va that otherwise match the job. Weights are at sca, 256 bytes
-;; apart per query like the sums.
-(def- half_sums ((j (slice u8 mut)) (va i64) (_step i64) (sca i64) (_tlen i64) (_qc i64) (lanes i64) (_ta i64)) -> i64
-  (if (!= (len j) (+ (offsetof Job a) (+ (* 16 (sizeof Cell)) 2208))) (return 1))
-  (field-put! Job p j 0 va) (field-put! Job q j 0 sca) (field-put! Job nb j 0 lanes)
-  (return 36))
+;; Pairs of typed pointers, one copy per group of loops like those of ampk_ops_text_s.als.
+(def- half_ptrs ((a i64) (b i64)) -> (values (ptr u8 mut) (ptr f32 mut)) (return (values a b)))
+(def- half_rows ((a i64) (b i64)) -> (values (ptr f32 mut) (ptr f32 mut)) (return (values a b)))
+(def- half_outs ((a i64) (b i64)) -> (values (ptr f32 mut) (ptr f32 mut)) (return (values a b)))
+(def- half_tails ((a i64) (b i64)) -> (values (ptr f32 mut) (ptr f32 mut)) (return (values a b)))
+(def- half_words_at ((a i64) (b i64)) -> (values (ptr u16 mut) (ptr u16 mut)) (return (values a b)))
+
+;; Dots of g binary16 weight rows at wa, ps bytes apart, with the n binary32 lanes at xa. The results go to oa in turn. A
+;; tail of 1 to 7 lanes moves to 48 zeroed bytes at ca, and the loop takes it from there: a zero product changes no partial.
+(def- half_row ((wa i64) (ps i64) (g i64) (xa i64) (n i64) (oa i64) (ca i64)) -> i64
+  (let* ((exps u8x16 (load-v128-u8 half_words 0)) (up f32x4 (load-v128-f32 half_words 16))
+         (k13 u8x16 (load-v128-u8 half_words 32)) (mag u8x16 (load-v128-u8 half_words 48))
+         (most u8x16 (load-v128-u8 half_words 64)))
+    (while (> g 0)
+      (let* ((zero f32x4 (v128-splat-f32 0.0)) (a0 f32x4 zero) (a1 f32x4 zero) (x0 i64 xa) (p i64 wa)
+             (e i64 (+ wa (shl (bit-and n -8) 1))) (end i64 (+ wa (shl n 1))))
+        (while (< p end)
+          (while (< p e)
+            (let-mv ((w (ptr u8 mut)) (x (ptr f32 mut))) (call-leaf half_ptrs p x0)
+              (let* ((h u8x16 (load-v128-u8 w 0)) (inf i16x8 (v128-i16x8-gt (v128-u8x16-and h mag) most))
+                     (lo i32x4 (v128-andnot (v128-mull-lo-i16->i32 h k13) exps))
+                     (hi i32x4 (v128-andnot (v128-mull-hi-i16->i32 h k13) exps)))
+                (if (!= (v128-any-true inf) 0)
+                  (progn (set! lo (v128-bitselect (v128-mull-lo-i16->i32 inf k13) lo exps))
+                         (set! hi (v128-bitselect (v128-mull-hi-i16->i32 inf k13) hi exps))))
+                ;; Shuffle 228 keeps every lane and only views the bits as binary32. V8 emits nothing for it.
+                (let ((u f32x4 (v128-f32x4-mul (v128-shuffle-f32 lo lo 228) up))
+                      (v f32x4 (v128-f32x4-mul (v128-shuffle-f32 hi hi 228) up)))
+                  (set! a0 (v128-f32x4-add a0 (v128-f32x4-mul (load-v128-f32 x 0) u)))
+                  (set! a1 (v128-f32x4-add a1 (v128-f32x4-mul (load-v128-f32 x 4) v))))))
+            (set! p (+ p 16))
+            (set! x0 (+ x0 32)))
+          (if (< p end)
+            (let ((c i64 ca) (y i64 (+ ca 16)))
+              (let-mv ((o (ptr f32 mut)) (_o (ptr f32 mut))) (call-leaf half_tails ca 0)
+                (put-v128-f32! o 0 zero)
+                (put-v128-f32! o 4 zero)
+                (put-v128-f32! o 8 zero))
+              (while (< p end)
+                (let-mv ((i (ptr u16 mut)) (o (ptr u16 mut))) (call-leaf half_words_at p c)
+                  (ptr-put-u16! o 0 (ptr-load-u16 i 0)))
+                (let-mv ((i (ptr f32 mut)) (o (ptr f32 mut))) (call-leaf half_tails x0 y)
+                  (put-f32! o 0 (load-f32 i 0)))
+                (set! p (+ p 2))
+                (set! c (+ c 2))
+                (set! x0 (+ x0 4))
+                (set! y (+ y 4)))
+              (set! p ca)
+              (set! x0 (+ ca 16))
+              (set! e x0)
+              (set! end x0))))
+        (let-mv ((o (ptr f32 mut)) (_o (ptr f32 mut))) (call-leaf half_outs oa 0)
+          (put-f32! o 0 (f32+ (v128-reduce-add-f32 a0) (v128-reduce-add-f32 a1)))))
+      (set! g (- g 1))
+      (set! oa (+ oa 4))
+      (set! wa (+ wa ps)))
+    (return 0)))
+
+;; The same dots with each of 2 to 4 activation rows, whose addresses are at xs, for n a multiple of 8. Results of the next
+;; activation row are os bytes on. Rows that are not there repeat the first one. ca has room for 32 partials.
+(def- half_four ((wa i64) (ps i64) (g i64) (xs i64) (m i64) (n i64) (oa i64) (os i64) (ca i64)) -> i64
+  (let* ((exps u8x16 (load-v128-u8 half_words 0)) (up f32x4 (load-v128-f32 half_words 16))
+         (k13 u8x16 (load-v128-u8 half_words 32)) (mag u8x16 (load-v128-u8 half_words 48))
+         (most u8x16 (load-v128-u8 half_words 64)) (zero f32x4 (v128-splat-f32 0.0))
+         (xa i64 (call-leaf cell_at xs 0)) (ya i64 (- (call-leaf cell_at xs 1) xa))
+         (za i64 (- (call-leaf cell_at xs (if (> m 2) 2 0)) xa)) (qa i64 (- (call-leaf cell_at xs (if (> m 3) 3 0)) xa)))
+    (while (> g 0)
+      (let* ((a0 f32x4 zero) (a1 f32x4 a0) (b0 f32x4 a0) (b1 f32x4 a0) (c0 f32x4 a0) (c1 f32x4 a0)
+             (d0 f32x4 a0) (d1 f32x4 a0) (x0 i64 xa) (p i64 wa) (e i64 (+ wa (shl n 1))))
+        (while (< p e)
+          (let-mv ((w (ptr u8 mut)) (x (ptr f32 mut))) (call-leaf half_ptrs p x0)
+            (let* ((h u8x16 (load-v128-u8 w 0)) (inf i16x8 (v128-i16x8-gt (v128-u8x16-and h mag) most))
+                   (lo i32x4 (v128-andnot (v128-mull-lo-i16->i32 h k13) exps))
+                   (hi i32x4 (v128-andnot (v128-mull-hi-i16->i32 h k13) exps)))
+              (if (!= (v128-any-true inf) 0)
+                (progn (set! lo (v128-bitselect (v128-mull-lo-i16->i32 inf k13) lo exps))
+                       (set! hi (v128-bitselect (v128-mull-hi-i16->i32 inf k13) hi exps))))
+              ;; Adding zero takes fewer bytes than the shuffle. A weight of -0 becomes +0, which changes no partial.
+              (let ((u f32x4 (v128-fma-f32 zero lo up)) (v f32x4 (v128-fma-f32 zero hi up)))
+                (set! a0 (v128-f32x4-add a0 (v128-f32x4-mul (load-v128-f32 x 0) u)))
+                (set! a1 (v128-f32x4-add a1 (v128-f32x4-mul (load-v128-f32 x 4) v)))
+                (let-mv ((y (ptr f32 mut)) (z (ptr f32 mut))) (call-leaf half_rows (+ x0 ya) (+ x0 za))
+                  (set! b0 (v128-f32x4-add b0 (v128-f32x4-mul (load-v128-f32 y 0) u)))
+                  (set! b1 (v128-f32x4-add b1 (v128-f32x4-mul (load-v128-f32 y 4) v)))
+                  (set! c0 (v128-f32x4-add c0 (v128-f32x4-mul (load-v128-f32 z 0) u)))
+                  (set! c1 (v128-f32x4-add c1 (v128-f32x4-mul (load-v128-f32 z 4) v))))
+                (let-mv ((q (ptr f32 mut)) (_q (ptr f32 mut))) (call-leaf half_rows (+ x0 qa) 0)
+                  (set! d0 (v128-f32x4-add d0 (v128-f32x4-mul (load-v128-f32 q 0) u)))
+                  (set! d1 (v128-f32x4-add d1 (v128-f32x4-mul (load-v128-f32 q 4) v)))))))
+          (set! p (+ p 16))
+          (set! x0 (+ x0 32)))
+        (let-mv ((c (ptr f32 mut)) (_c (ptr f32 mut))) (call-leaf half_outs ca 0)
+          (put-v128-f32! c 0 a0)
+          (put-v128-f32! c 4 a1)
+          (put-v128-f32! c 8 b0)
+          (put-v128-f32! c 12 b1)
+          (put-v128-f32! c 16 c0)
+          (put-v128-f32! c 20 c1)
+          (put-v128-f32! c 24 d0)
+          (put-v128-f32! c 28 d1)))
+      (let ((k i64 0))
+        (while (< k m)
+          (let-mv ((c (ptr f32 mut)) (o (ptr f32 mut))) (call-leaf half_outs (+ ca (shl k 5)) (+ oa (* k os)))
+            (put-f32! o 0 (f32+ (v128-reduce-add-f32 (load-v128-f32 c 0)) (v128-reduce-add-f32 (load-v128-f32 c 4)))))
+          (set! k (+ k 1))))
+      (set! g (- g 1))
+      (set! oa (+ oa 4))
+      (set! wa (+ wa ps)))
+    (return 0)))
+
+;; One binary16 dot product for C callers, with 12 lanes of temporaries at tp. xs holds the address of the row.
+(def ampk_tx_dot_f16 ((w (ptr u8)) (xs (ptr u8)) (n i64) (tp (ptr f32 mut))) -> f32
+  (call-leaf half_row (ptr-addr w) 0 1 (call-leaf cell_at (ptr-addr xs) 0) n (ptr-addr tp) (ptr-addr tp))
+  (return (load-f32 tp 0)))
+
+;; Dots of g binary16 weight rows at wa, ps bytes apart, with the m activation rows of a job whose temporaries start at
+;; ya. Row i by activation row k is result k * os + i.
+(def- half_dots ((wa i64) (ps i64) (g i64) (m i64) (n i64) (ya i64) (os i64)) -> i64
+  (let ((k i64 0) (xs i64 (- ya (* 16 (sizeof Cell)))))
+    (if (and (> m 1) (= (bit-and n 7) 0))
+      (call-leaf half_four wa ps g xs m n ya (shl os 2) (+ ya 1024))
+      (while (< k m)
+        (call-leaf half_row wa ps g (call-leaf cell_at xs k) n (+ ya (shl (* k os) 2)) (+ ya 1024))
+        (set! k (+ k 1))))
+    (return 0)))
+
+;; Weighted sums at ta of lanes values from tlen binary16 KV rows at va, step bytes apart, for qc queries. Weights are
+;; at sca, 256 bytes apart per query like the sums.
+(def- half_sums ((va i64) (step i64) (sca i64) (tlen i64) (qc i64) (lanes i64) (ta i64)) -> i64
+  (let* ((exps u8x16 (load-v128-u8 half_words 0)) (up f32x4 (load-v128-f32 half_words 16))
+         (k13 u8x16 (load-v128-u8 half_words 32)) (mag u8x16 (load-v128-u8 half_words 48))
+         (most u8x16 (load-v128-u8 half_words 64)) (zero f32x4 (v128-splat-f32 0.0)) (d i64 0))
+    (while (< d lanes)
+      (let* ((a0 f32x4 zero) (a1 f32x4 a0) (b0 f32x4 a0) (b1 f32x4 a0) (c0 f32x4 a0) (c1 f32x4 a0)
+             (d0 f32x4 a0) (d1 f32x4 a0) (p i64 (+ va (shl d 1))) (s i64 sca) (e i64 (+ sca (shl tlen 2))))
+        (while (< s e)
+          (let-mv ((w (ptr u8 mut)) (x (ptr f32 mut))) (call-leaf half_ptrs p s)
+            (let* ((h u8x16 (load-v128-u8 w 0)) (inf i16x8 (v128-i16x8-gt (v128-u8x16-and h mag) most))
+                   (lo i32x4 (v128-andnot (v128-mull-lo-i16->i32 h k13) exps))
+                   (hi i32x4 (v128-andnot (v128-mull-hi-i16->i32 h k13) exps)) (r f32x4 (v128-splat-f32 (load-f32 x 0))))
+              (if (!= (v128-any-true inf) 0)
+                (progn (set! lo (v128-bitselect (v128-mull-lo-i16->i32 inf k13) lo exps))
+                       (set! hi (v128-bitselect (v128-mull-hi-i16->i32 inf k13) hi exps))))
+              (let ((u f32x4 (v128-fma-f32 zero lo up)) (v f32x4 (v128-fma-f32 zero hi up)))
+                (set! a0 (v128-f32x4-add a0 (v128-f32x4-mul r u)))
+                (set! a1 (v128-f32x4-add a1 (v128-f32x4-mul r v)))
+                (if (> qc 1)
+                  (progn (set! r (v128-splat-f32 (load-f32 x 64)))
+                         (set! b0 (v128-f32x4-add b0 (v128-f32x4-mul r u)))
+                         (set! b1 (v128-f32x4-add b1 (v128-f32x4-mul r v)))))
+                (if (> qc 2)
+                  (progn (set! r (v128-splat-f32 (load-f32 x 128)))
+                         (set! c0 (v128-f32x4-add c0 (v128-f32x4-mul r u)))
+                         (set! c1 (v128-f32x4-add c1 (v128-f32x4-mul r v)))))
+                (if (> qc 3)
+                  (progn (set! r (v128-splat-f32 (load-f32 x 192)))
+                         (set! d0 (v128-f32x4-add d0 (v128-f32x4-mul r u)))
+                         (set! d1 (v128-f32x4-add d1 (v128-f32x4-mul r v))))))))
+          (set! p (+ p step))
+          (set! s (+ s 4)))
+        (let-mv ((o (ptr f32 mut)) (_o (ptr f32 mut))) (call-leaf half_outs (+ ta (shl d 2)) 0)
+          (put-v128-f32! o 0 a0)
+          (put-v128-f32! o 4 a1)
+          (put-v128-f32! o 64 b0)
+          (put-v128-f32! o 68 b1)
+          (put-v128-f32! o 128 c0)
+          (put-v128-f32! o 132 c1)
+          (put-v128-f32! o 192 d0)
+          (put-v128-f32! o 196 d1)))
+      (set! d (+ d 8)))
+    (return 0)))

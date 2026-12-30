@@ -14,11 +14,11 @@
           make-path-p native-skip archive-skip a64-skip wasm-skip relaxed-skip)
 
   ;; Sources for the native, freestanding and Wasm harness builds.
-  (struct HarnessInputs (facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str) (numerics str))
+  (struct HarnessInputs (facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str) (half-tiles str) (numerics str))
 
   ;; Supply the paths resolved by the entry point from its suite input table.
-  (def make-inputs ((facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str) (numerics str)) -> HarnessInputs
-    (make-HarnessInputs facts mem io wasm-region native-aln wasm-aln wasm-driver fenv math-simd numerics))
+  (def make-inputs ((facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str) (half-tiles str) (numerics str)) -> HarnessInputs
+    (make-HarnessInputs facts mem io wasm-region native-aln wasm-aln wasm-driver fenv math-simd half-tiles numerics))
 
   ;; Strip one trailing newline.
   (def- s-trim ((x str)) -> str
@@ -29,11 +29,25 @@
     (cons "ext/ml_mobile/ampk_cpu.c" (bridge-inputs inputs (tc/host-alien-target) dir)))
 
   ;; What every native harness links besides the executor: the typed calls for UBSan, the header-only operations of
-  ;; ampk_math.h, the target facts of rt_tier_calls.aln, and the three retired scalar conversions as Typed Alien-S.
-  (def- bridge-inputs ((inputs HarnessInputs) (tgt str) (dir str)) -> (list str) (!fs !exec)
+  ;; ampk_numerics.h, the target facts of rt_tier_calls.aln, and the three retired scalar conversions as Typed Alien-S.
+  (def- bridge-inputs ((inputs HarnessInputs) (tgt str) (dir str)) -> (list str) (!fs !fs-ro !exec)
     (list (cp/probe "typed" dir) (cp/probe "math" dir) (tc/leaf-obj (HarnessInputs-facts inputs) tgt dir nil)
           (tc/leaf-obj (HarnessInputs-math-simd inputs) tgt dir (list "--allow-fp-simd"))
-          (tc/leaf-obj (HarnessInputs-numerics inputs) tgt dir (list "--allow-fp-simd"))))
+          (tc/leaf-obj (HarnessInputs-numerics inputs) tgt dir (list "--allow-fp-simd")) (half-obj inputs tgt dir)))
+
+  ;; The check of the private binary16 kernels: the parts that text/build_text.aln joins for the target with half-tiles, under
+  ;; names that the shipping text leaf does not use.
+  (def- half-obj ((inputs HarnessInputs) (tgt str) (dir str)) -> str (!fs !fs-ro !exec)
+    (let ((unit (cat dir "/half_tiles_s.als")))
+      (write-file unit
+        (cat (read-file "ext/ml_mobile/text/ampk_ops_text_s.als") "\n"
+             (cond ((equal tgt "wasm32-scalar") (read-file "ext/ml_mobile/text/ampk_half_scalar_s.als"))
+                   ((equal tgt "wasm32-none") (read-file "ext/ml_mobile/text/ampk_half_wasm_s.als"))
+                   ((s/starts-with tgt "aarch64")
+                    (cat (read-file "ext/ml_mobile/text/ampk_half_s.als") "\n" (read-file "ext/ml_mobile/text/ampk_half_a64_s.als")))
+                   (t (cat (read-file "ext/ml_mobile/text/ampk_half_s.als") "\n" (read-file "ext/ml_mobile/text/ampk_half_x64_s.als"))))
+             "\n" (read-file (HarnessInputs-half-tiles inputs))))
+      (tc/leaf-obj unit (if (equal tgt "wasm32-scalar") "wasm32-none" tgt) dir (list "--allow-fp-simd" "--sym-prefix" "hx_half_"))))
 
   ;; Compile Pure-Alien rt_kernels_harness.aln once per target per invocation into out (out lives in this run's
   ;; fresh mktemp scratch child, so an existing file can only be this invocation's own build); returns #(rc out err).
@@ -439,6 +453,8 @@
     -> (vec any) (!io !fs !fs-ro !exec)
     (let* ((mem (cons (tc/fenv-obj (HarnessInputs-fenv inputs) "wasm32-none" dir)
                       (tc/wasm-mem-objs (HarnessInputs-mem inputs) (HarnessInputs-wasm-region inputs) dir)))
+           ;; C units without SIMD128 come with the scalar binary16 kernels.
+           (leaves (if (null extra) "wasm32-scalar" "wasm32-none"))
            ;; The relaxed tier is a second object of the SIMD128 tier's source, the only one with -mrelaxed-simd.
            (tier (if relaxed
                    (wasm-objs-ext cl opt (cat tag "-tier") (append extra (list "-mrelaxed-simd")) nil
@@ -449,7 +465,7 @@
                    tier))
            (err (cdr objs))
            (wasm-fp (if (pairp extra) (list (tc/wasm-fp-obj dir)) nil))
-           (e10r (if (null err) (tc/build-e10-leaves-pfx "wasm32-none" "rows" dir "khw32_") (cons err nil)))
+           (e10r (if (null err) (tc/build-e10-leaves-pfx leaves "rows" dir "khw32_") (cons err nil)))
            (lexp
              (s/split-ws
                (bytes-concat
@@ -464,7 +480,7 @@
                        " --export=hx_dot --export=__indirect_function_table"
                        " --export=hx_dot_l3 --export=hx_typed_calls --export=hx_quant --export=hx_dot_l1 --export=hx_dot_mt"
                        " --export=hx_f16_to_f32 --export=hx_f32_to_f16 --export=hx_fmax --export=hx_fmin"
-                       " --export=hx_relu --export=hx_dot_f16_f32"
+                       " --export=hx_relu --export=hx_dot_f16_f32 --export=hx_half_check"
                        " --export=hx_sum_mode_f32"
                        " --export=hx_attn_rescale_f32 --export=ampk_tx_rope_head --export=ampk_math_e10_silu_swiglu_row_f32"
                        " --export=ampk_tx_kv_row"
@@ -477,6 +493,7 @@
         (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp (list "-o" wasm)
                                       (car objs) wasm-fp (cdr e10r)
                                       (list (tc/leaf-obj (HarnessInputs-math-simd inputs) "wasm32-none" dir (list "--allow-fp-simd"))
+                                            (half-obj inputs leaves dir)
                                             (tc/leaf-obj (HarnessInputs-numerics inputs) "wasm32-none" dir (list "--allow-fp-simd"))))) ""))))
 
   ;; Probe whether JS engine supports WebAssembly relaxed SIMD using a dedicated known-good 37-byte probe
