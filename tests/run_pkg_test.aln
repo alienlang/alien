@@ -2614,6 +2614,9 @@
           (list (cat "ARENA_PEAK is not 0 (" (stat-in-both e0 e1 "ARENA_PEAK") ")"))))
       ", ")))
 
+;; True when a probe pair passes the full counter check, not ALLOC_BYTES alone.
+(def- probe-growth-ok? ((e0 str) (e1 str)) -> bool (equal (probe-growth-problem e0 e1) ""))
+
 ;; Runs the short and the long reuse probe of suite binary bin and requires every round after the short run to reuse
 ;; its buffers. Covered: the nursery (ALLOC_BYTES grows by at most 64 B, room for longer --args and result text but not
 ;; for one allocation per round), large objects, which ALLOC_BYTES leaves out (PEAK_LOS and GC_COLLECTIONS must not
@@ -2780,16 +2783,16 @@
         (append args (list "--target" "aarch64-linux" "--out-obj" (sh/path-join tmp "varint-a64.o"))) nil "0 fallback(s)"))))
 
 ;; ALLOC_BYTES for one ical probe call with args under GC64K, or -1 on failure.
-(def- ical-alloc-args ((bin str) (entry str) (args str) (want str)) -> i64 (!io !fs-ro !exec)
+(def- ical-alloc-args ((bin str) (entry str) (args str) (want str)) -> (pair i64 str) (!io !fs-ro !exec)
   (let* ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" entry "--args" args) ""))
          (out (cat (at r 1) (at r 2))))
-    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) (stat-figure out "ALLOC_BYTES=") -1)))
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) (cons (stat-figure out "ALLOC_BYTES=") (at r 2)) (cons -1 ""))))
 ;; Planted control must allocate more than the zero-alloc reuse probe.
 (def- ical-planted-gate ((bin str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((a0 (ical-alloc-args bin "gc-probe" "(0)" "100000"))
-         (an (ical-alloc-args bin "gc-probe" "(2000)" "296000"))
-         (ap (ical-alloc-args bin "gc-planted" "(2000)" "2001000"))
-         (ok (and (fx> a0 0) (fx= an a0) (fx> ap a0))))
+  (let* ((a0-p (ical-alloc-args bin "gc-probe" "(0)" "100000")) (a0 (car a0-p))
+         (an-p (ical-alloc-args bin "gc-probe" "(2000)" "296000")) (an (car an-p))
+         (ap-p (ical-alloc-args bin "gc-planted" "(2000)" "2001000")) (ap (car ap-p))
+         (ok (and (probe-growth-ok? (cdr a0-p) (cdr an-p)) (fx> a0 0) (fx= an a0) (fx> ap a0))))
     (progn
       (print (cat (if ok "[PASS] " "[FAIL] ") "ical_line_checked GC64K planted control: probe0=" (str a0)
                   " B, probe2000=" (str an) " B, planted2000=" (str ap) " B"))
@@ -2830,10 +2833,10 @@
     (run-ical-probes repo-dir alien tmp-dir)))
 
 ;; ALLOC_BYTES for one stun probe call under GC64K, or -1 on failure.
-(def- stun-alloc-args ((bin str) (entry str) (args str) (want str)) -> i64 (!io !fs-ro !exec)
+(def- stun-alloc-args ((bin str) (entry str) (args str) (want str)) -> (pair i64 str) (!io !fs-ro !exec)
   (let* ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" entry "--args" args) ""))
          (out (cat (at r 1) (at r 2))))
-    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) (stat-figure out "ALLOC_BYTES=") -1)))
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) (cons (stat-figure out "ALLOC_BYTES=") (at r 2)) (cons -1 ""))))
 ;; Run every probe registered for stun_checked, so no listed row is merely decorative.
 (def- stun-listed-problems ((bin str) (runs (list (list str)))) -> str (!io !exec)
   (if (null runs) ""
@@ -2845,12 +2848,12 @@
 ;; Exact 0 B growth for ordinary and forged-wide rounds, with a planted control.
 (def- stun-alloc-gate ((bin str) (label str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((listed (stun-listed-problems bin (checked-codec-probes "stun_checked")))
-         (a0 (stun-alloc-args bin "gc-probe" "(0000)" "100000"))
-         (an (stun-alloc-args bin "gc-probe" "(2000)" "102000"))
-         (f0 (stun-alloc-args bin "gc-forged" "(0000)" "100000"))
-         (fn (stun-alloc-args bin "gc-forged" "(5000)" "105000"))
-         (ap (stun-alloc-args bin "gc-planted" "(2000)" "2001000"))
-         (ok (and (equal listed "") (fx> a0 0) (fx= an a0) (fx> f0 0) (fx= fn f0)
+         (a0-p (stun-alloc-args bin "gc-probe" "(0000)" "100000")) (a0 (car a0-p))
+         (an-p (stun-alloc-args bin "gc-probe" "(2000)" "102000")) (an (car an-p))
+         (f0-p (stun-alloc-args bin "gc-forged" "(0000)" "100000")) (f0 (car f0-p))
+         (fn-p (stun-alloc-args bin "gc-forged" "(5000)" "105000")) (fn (car fn-p))
+         (ap-p (stun-alloc-args bin "gc-planted" "(2000)" "2001000")) (ap (car ap-p))
+         (ok (and (probe-growth-ok? (cdr a0-p) (cdr an-p)) (probe-growth-ok? (cdr f0-p) (cdr fn-p)) (equal listed "") (fx> a0 0) (fx= an a0) (fx> f0 0) (fx= fn f0)
                   (fx>= ap (fx+ a0 64000)))))
     (progn
       (print (cat (if ok "[PASS] " "[FAIL] ") label
@@ -2906,9 +2909,9 @@
 
 ;; ALLOC_BYTES for one tnetstring probe under GC64K, or -1 unless the process
 ;; exited cleanly with the exact stdout and one well-formed stats line.
-(def- tnet-alloc ((bin str) (entry str) (args str) (want str)) -> i64 (!io !fs-ro !exec)
+(def- tnet-alloc ((bin str) (entry str) (args str) (want str)) -> (pair i64 str) (!io !fs-ro !exec)
   (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" entry "--args" args) "")))
-    (if (equal (probe-run-problem r want) "") (sole-gc-stat (at r 2) "ALLOC_BYTES") -1)))
+    (if (equal (probe-run-problem r want) "") (cons (sole-gc-stat (at r 2) "ALLOC_BYTES") (at r 2)) (cons -1 ""))))
 
 ;; Exact 0 B GC64K reuse for one already-built tnetstring probe binary. The
 ;; planted allocator runs in the same binary and must grow by well over
@@ -2918,11 +2921,11 @@
   (let ((bin (sh/path-join tmp (cat "tnetstring_checked_alloc_" opt))))
     (if (not (sh/exec-p bin))
       (tnet-gate (cat opt " GC64K probe binary is missing") nil tally)
-      (let* ((a0 (tnet-alloc bin "gc-probe" "(0000)" "100000"))
-             (an (tnet-alloc bin "gc-probe" "(9999)" "109999"))
-             (p0 (tnet-alloc bin "gc-planted" "(0000)" "0"))
-             (pn (tnet-alloc bin "gc-planted" "(2000)" "2001000"))
-             (ok (and (fx> a0 0) (fx= an a0) (fx> p0 0) (fx> pn (fx+ p0 10000)))))
+      (let* ((a0-p (tnet-alloc bin "gc-probe" "(0000)" "100000")) (a0 (car a0-p))
+             (an-p (tnet-alloc bin "gc-probe" "(9999)" "109999")) (an (car an-p))
+             (p0-p (tnet-alloc bin "gc-planted" "(0000)" "0")) (p0 (car p0-p))
+             (pn-p (tnet-alloc bin "gc-planted" "(2000)" "2001000")) (pn (car pn-p))
+             (ok (and (probe-growth-ok? (cdr a0-p) (cdr an-p)) (fx> a0 0) (fx= an a0) (fx> p0 0) (fx> pn (fx+ p0 10000)))))
         (tnet-gate (cat opt " GC64K exact 0 B over 9999 rounds (" (str a0) " -> " (str an)
                         " B), planted control " (str p0) " -> " (str pn) " B") ok tally)))))
 
@@ -3012,7 +3015,7 @@
              (on (cat (at rn 1) (at rn 2)))
              (a0 (stat-figure o0 "ALLOC_BYTES="))
              (an (stat-figure on "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at rn 0) 0) (s/contains o0 marker) (s/contains on marker)
+             (ok (and (probe-growth-ok? (at r0 2) (at rn 2)) (fx= (at r0 0) 0) (fx= (at rn 0) 0) (s/contains o0 marker) (s/contains on marker)
                       (fx> a0 0) (fx= an a0))))
         (print (cat (if ok "[PASS] " "[FAIL] ") name " 0 vs 10000 rounds GC64K zero-alloc: alloc0=" (str a0)
                     ", alloc10000=" (str an)))
@@ -3037,7 +3040,7 @@
          (b (sh/exec-in-dir repo nil (list bin "--call" "gc-probe-2000" "--gc-size" "65536" "--gc-stats") ""))
          (n0 (stat-figure (cat (at a 1) (at a 2)) "ALLOC_BYTES="))
          (n2 (stat-figure (cat (at b 1) (at b 2)) "ALLOC_BYTES="))
-         (ok (and (fx= (at a 0) 0) (fx= (at b 0) 0) (fx> n0 0) (fx= n0 n2)
+         (ok (and (probe-growth-ok? (at a 2) (at b 2)) (fx= (at a 0) 0) (fx= (at b 0) 0) (fx> n0 0) (fx= n0 n2)
                   (equal (s/trim (at a 1)) "\"SOCKS5_GC_OK\"")
                   (equal (s/trim (at b 1)) "\"SOCKS5_GC_OK\""))))
     (socks5-gate ok (cat label " GC64K exact 0 B delta: " (str n0) " -> " (str n2)) tally)))
@@ -3370,18 +3373,18 @@
       (run-socks5-wasm repo alien tmp file))))
 
 ;; ALLOC_BYTES of one cors_checked gc-probe call under GC64K, or -1 on failure.
-(def- cors-probe-alloc ((bin str) (args str)) -> i64 (!io !exec)
+(def- cors-probe-alloc ((bin str) (args str)) -> (pair i64 str) (!io !exec)
   (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" args) "")))
-    (if (fx= (at r 0) 0) (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") -1)))
+    (if (fx= (at r 0) 0) (cons (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") (at r 2)) (cons -1 ""))))
 
 ;; Count cors_checked probes k..49 with exact 0 B delta across 2000 calls and visible planted control.
 (def- cors-probe-count ((bin str) (k i64) (n i64)) -> i64 (!io !exec)
   (if (fx= k 50) n
-    (let ((a0 (cors-probe-alloc bin (cat "(" (str k) " 0000 0)")))
-          (a (cors-probe-alloc bin (cat "(" (str k) " 2000 0)")))
-          (ap (cors-probe-alloc bin (cat "(" (str k) " 2000 1)"))))
+    (let* ((a0-p (cors-probe-alloc bin (cat "(" (str k) " 0000 0)"))) (a0 (car a0-p))
+          (a-p (cors-probe-alloc bin (cat "(" (str k) " 2000 0)"))) (a (car a-p))
+          (ap-p (cors-probe-alloc bin (cat "(" (str k) " 2000 1)"))) (ap (car ap-p)))
       (cors-probe-count bin (fx+ k 1)
-        (if (and (fx> a0 0) (fx= a a0) (fx>= ap (fx+ a 192000))) (fx+ n 1) n)))))
+        (if (and (probe-growth-ok? (cdr a0-p) (cdr a-p)) (fx> a0 0) (fx= a a0) (fx>= ap (fx+ a 192000))) (fx+ n 1) n)))))
 
 ;; Per-export allocation probes for cors_checked at each optimization level in modes.
 (def- run-cors-alloc ((repo-dir str) (alien str) (tmp-dir str) (file str) (modes (list str))
@@ -3704,7 +3707,7 @@
          (o1 (cat (at r1 1) (at r1 2)))
          (a0 (stat-figure o0 "ALLOC_BYTES="))
          (a1 (stat-figure o1 "ALLOC_BYTES="))
-         (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0)
+         (ok (and (probe-growth-ok? (at r0 2) (at r1 2)) (fx= (at r0 0) 0) (fx= (at r1 0) 0)
                   (s/contains o0 marker) (s/contains o1 marker)
                   (fx> a0 0) (fx= a1 a0))))
     (print (cat (if ok "[PASS] " "[FAIL] ")
@@ -5378,7 +5381,7 @@
              (d0 (stat-figure q0 "ALLOC_BYTES="))
              (a2 (stat-figure o2 "ALLOC_BYTES="))
              (d2 (stat-figure q2 "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at c0 0) 0) (fx= (at r2 0) 0) (fx= (at c2 0) 0)
+             (ok (and (probe-growth-ok? (at c0 2) (at r0 2)) (probe-growth-ok? (at c2 2) (at r2 2)) (fx= (at r0 0) 0) (fx= (at c0 0) 0) (fx= (at r2 0) 0) (fx= (at c2 0) 0)
                       (s/contains o0 "SEMVER_CHECKED_ALLOC_OK") (s/contains q0 "SEMVER_CHECKED_ALLOC_OK")
                       (s/contains o2 "SEMVER_CHECKED_ALLOC_OK") (s/contains q2 "SEMVER_CHECKED_ALLOC_OK")
                       (fx> a0 0) (fx= a0 d0) (fx= a2 d2))))
@@ -5409,7 +5412,7 @@
          (r1 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-10000") ""))
          (s0 (cat (at r0 1) (at r0 2))) (s1 (cat (at r1 1) (at r1 2)))
          (a0 (stat-figure s0 "ALLOC_BYTES=")) (a1 (stat-figure s1 "ALLOC_BYTES="))
-         (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (s/contains s0 "MIME_GC_OK")
+         (ok (and (probe-growth-ok? (at r0 2) (at r1 2)) (fx= (at r0 0) 0) (fx= (at r1 0) 0) (s/contains s0 "MIME_GC_OK")
                   (s/contains s1 "MIME_GC_OK") (fx> a0 0) (fx= a0 a1))))
     (print (cat (if ok "[PASS] " "[FAIL] ") "mime_checked 10000-call GC64K allocation delta: "
                 (str (fx- a1 a0)) " B (" (str a0) " vs " (str a1) ")"))
@@ -5449,7 +5452,7 @@
              (gc10 (stat-figure o10 "GC_COLLECTIONS="))
              (a0 (stat-figure o0 "ALLOC_BYTES="))
              (a10 (stat-figure o10 "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at r10 0) 0)
+             (ok (and (probe-growth-ok? (at r0 2) (at r10 2)) (fx= (at r0 0) 0) (fx= (at r10 0) 0)
                       (s/contains o0 "ALANG_ALLOC_OK") (s/contains o10 "ALANG_ALLOC_OK")
                       (fx= gc0 0) (fx= gc10 0) (fx> a0 0) (fx= a10 a0))))
         (print (cat (if ok "[PASS] " "[FAIL] ")
@@ -5496,7 +5499,7 @@
          (r2 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-2000") ""))
          (a1 (stat-figure (cat (at r1 1) (at r1 2)) "ALLOC_BYTES="))
          (a2 (stat-figure (cat (at r2 1) (at r2 2)) "ALLOC_BYTES="))
-         (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+         (ok (and (probe-growth-ok? (at r1 2) (at r2 2)) (fx= (at r1 0) 0) (fx= (at r2 0) 0)
                   (equal (s/trim (at r1 1)) "0") (equal (s/trim (at r2 1)) "0")
                   (fx> a1 0) (fx= a1 a2))))
     (print (cat (if ok "[PASS] " "[FAIL] ") "data_uri_checked " opt " gc-probe 0 B delta: "
@@ -5534,7 +5537,7 @@
          (r1 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-10k") ""))
          (a0 (stat-figure (cat (at r0 1) (at r0 2)) "ALLOC_BYTES="))
          (a1 (stat-figure (cat (at r1 1) (at r1 2)) "ALLOC_BYTES="))
-         (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0)
+         (ok (and (probe-growth-ok? (at r0 2) (at r1 2)) (fx= (at r0 0) 0) (fx= (at r1 0) 0)
                   (equal (s/trim (at r0 1)) "0") (equal (s/trim (at r1 1)) "0")
                   (fx> a0 0) (fx= a0 a1))))
     (print (cat (if ok "[PASS] " "[FAIL] ") "urn_checked " mode
@@ -5582,7 +5585,7 @@
                  (a0 (stat-figure o0 "ALLOC_BYTES="))
                  (an (stat-figure on "ALLOC_BYTES="))
                  (texts (checked-codec-probes name))
-                 (ok (and (fx= (at r0 0) 0) (fx= (at rn 0) 0) (s/contains o0 marker) (s/contains on marker)
+                 (ok (and (probe-growth-ok? (at r0 2) (at rn 2)) (fx= (at r0 0) 0) (fx= (at rn 0) 0) (s/contains o0 marker) (s/contains on marker)
                           (equal (s/trim (at r0 1)) (car (nth 0 texts))) (equal (s/trim (at rn 1)) (car (nth 1 texts)))
                           (fx> a0 0) (fx= an a0))))
             (print (cat (if ok "[PASS] " "[FAIL] ") label " 0 vs 10000 rounds GC64K: alloc0=" (str a0) ", alloc10000=" (str an)))
@@ -5594,8 +5597,8 @@
   (if (fx<= k 0) tally
     (let* ((bin (sh/path-join tmp-dir (cat name "_alloc_" (str k))))
            (runs (checked-codec-probes name))
-           (a0 (probe-alloc-bytes bin "gc-probe-0" (car (nth 0 runs))))
-           (ap (probe-alloc-bytes bin "gc-probe-planted" (car (nth 2 runs))))
+           (a0-p (probe-alloc-bytes bin "gc-probe-0" (car (nth 0 runs)))) (a0 (car a0-p))
+           (ap-p (probe-alloc-bytes bin "gc-probe-planted" (car (nth 2 runs)))) (ap (car ap-p))
            (ok (and (fx> a0 0) (fx> ap a0))))
       (progn
         (print (cat (if ok "[PASS] " "[FAIL] ") name " planted allocation seen in build " (str k) ": alloc0=" (str a0)
@@ -5622,7 +5625,7 @@
              (o10 (cat (at r10 1) (at r10 2)))
              (a0 (stat-figure o0 "ALLOC_BYTES="))
              (a10 (stat-figure o10 "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at r10 0) 0)
+             (ok (and (probe-growth-ok? (at r0 2) (at r10 2)) (fx= (at r0 0) 0) (fx= (at r10 0) 0)
                       (s/contains o0 "LOGFMT_GC_PROBE_OK") (s/contains o10 "LOGFMT_GC_PROBE_OK")
                       (fx> a0 0) (fx= a10 a0))))
         (print (cat (if ok "[PASS] " "[FAIL] ")
@@ -5640,10 +5643,10 @@
         (cat (string-join (cdr row) " ") problem)))))
 
 ;; Exact ALLOC_BYTES for one ksuid probe, or -1 unless it exits 0 and prints 0.
-(def- ksuid-probe-alloc ((bin str) (fn str)) -> i64 (!io !exec)
+(def- ksuid-probe-alloc ((bin str) (fn str)) -> (pair i64 str) (!io !exec)
   (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" fn) "")))
     (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "0"))
-      (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") -1)))
+      (cons (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") (at r 2)) (cons -1 ""))))
 
 ;; Build -O2 once and require every listed probe plus both exact 0 B deltas.
 (def- run-ksuid-alloc ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -5659,9 +5662,9 @@
           (print (cat "[FAIL] ksuid_checked zero-alloc build succeeded without producing binary: " bin))
           (cons (car t1) (fx+ (cdr t1) 1))))
       (let* ((listed (ksuid-listed-problems bin (checked-codec-probes "ksuid_checked")))
-             (a0 (ksuid-probe-alloc bin "gc-probe-0")) (an (ksuid-probe-alloc bin "gc-probe-20000"))
-             (f0 (ksuid-probe-alloc bin "gc-forged-0")) (fn (ksuid-probe-alloc bin "gc-forged-5000"))
-             (ok (and (equal listed "") (fx> a0 0) (fx= a0 an) (fx> f0 0) (fx= f0 fn))))
+             (a0-p (ksuid-probe-alloc bin "gc-probe-0")) (a0 (car a0-p)) (an-p (ksuid-probe-alloc bin "gc-probe-20000")) (an (car an-p))
+             (f0-p (ksuid-probe-alloc bin "gc-forged-0")) (f0 (car f0-p)) (fn-p (ksuid-probe-alloc bin "gc-forged-5000")) (fn (car fn-p))
+             (ok (and (probe-growth-ok? (cdr a0-p) (cdr an-p)) (probe-growth-ok? (cdr f0-p) (cdr fn-p)) (equal listed "") (fx> a0 0) (fx= a0 an) (fx> f0 0) (fx= f0 fn))))
         (print (cat (if ok "[PASS] " "[FAIL] ")
                     "ksuid_checked listed probes and GC64K zero-alloc: probe " (str a0) "/" (str an)
                     ", forged " (str f0) "/" (str fn)))
@@ -5840,7 +5843,7 @@
              (r1 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" "(10000)") ""))
              (o0 (cat (at r0 1) (at r0 2))) (o1 (cat (at r1 1) (at r1 2)))
              (a0 (stat-figure o0 "ALLOC_BYTES=")) (a1 (stat-figure o1 "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (equal (s/trim (at r0 1)) "0")
+             (ok (and (probe-growth-ok? (at r0 2) (at r1 2)) (fx= (at r0 0) 0) (fx= (at r1 0) 0) (equal (s/trim (at r0 1)) "0")
                       (equal (s/trim (at r1 1)) "0") (fx>= a0 0) (fx= a0 a1)
                       (fx= (stat-figure o0 "GC_COLLECTIONS=") 0) (fx= (stat-figure o1 "GC_COLLECTIONS=") 0))))
         (print (cat (if ok "[PASS] " "[FAIL] ") "punycode " level " 10k encode/decode plus extreme-start/bad-wp refusals: baseline="
@@ -5858,12 +5861,12 @@
   (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" call "--args" args) ""))
 
 ;; ALLOC_BYTES that 8,000 extra rounds add for each probe k..30 of traceparent_checked_test, or -1 on failure.
-(def- trace-alloc-deltas ((bin str) (k i64)) -> (list i64) (!io !fs-ro !exec)
+(def- trace-alloc-deltas ((bin str) (k i64) (strict bool)) -> (list i64) (!io !fs-ro !exec)
   (if (fx> k 30) nil
     (let* ((a (trace-call bin "gc-probe" (cat "(" (str k) " 1000)"))) (b (trace-call bin "gc-probe" (cat "(" (str k) " 9000)")))
            (x (stat-figure (cat (at a 1) (at a 2)) "ALLOC_BYTES=")) (y (stat-figure (cat (at b 1) (at b 2)) "ALLOC_BYTES="))
-           (ok (and (fx= (at a 0) 0) (fx= (at b 0) 0) (fx> x 0) (fx>= y x))))
-      (cons (if ok (fx- y x) -1) (trace-alloc-deltas bin (fx+ k 1))))))
+           (ok (and (or (not strict) (probe-growth-ok? (at a 2) (at b 2))) (fx= (at a 0) 0) (fx= (at b 0) 0) (fx> x 0) (fx>= y x))))
+      (cons (if ok (fx- y x) -1) (trace-alloc-deltas bin (fx+ k 1) strict)))))
 
 ;; Copy of a module form in which every export outside `skip` allocates one vector per call, of a different size each.
 (def- plant-allocs ((forms (list any)) (exports (list any)) (skip (list any)) (size i64)) -> (list any)
@@ -5906,7 +5909,7 @@
   (let* ((lib (sh/path-join tmp-dir "trace_planted")) (_w (write-planted-trace repo-dir lib))
          (real (sh/path-join tmp-dir (cat "trace_alloc" opt-flag))) (bad (sh/path-join tmp-dir (cat "trace_planted" opt-flag)))
          (t1 (->> tally (build-trace-probe repo-dir alien opt-flag "lib" real) (build-trace-probe repo-dir alien opt-flag lib bad)))
-         (dr (trace-alloc-deltas real 0)) (dp (trace-alloc-deltas bad 0))
+         (dr (trace-alloc-deltas real 0 t)) (dp (trace-alloc-deltas bad 0 nil))
          (ok1 (all-zero-p dr)) (ok2 (distinct-positive-p dp)))
     (progn
       (print (cat (if ok1 "[PASS]" "[FAIL]") " traceparent_checked " opt-flag " ALLOC_BYTES added by 8000 calls of each export: " (str dr)))
@@ -5930,10 +5933,10 @@
       (if ok (cons (fx+ (car t1) 1) (cdr t1)) (cons (car t1) (fx+ (cdr t1) 1))))))
 
 ;; Run one zero-argument probe under GC64K; returns its ALLOC_BYTES, or -1 unless it exits 0 with `marker`.
-(def- probe-alloc-bytes ((bin str) (entry str) (marker str)) -> i64 (!io !fs-ro !exec)
+(def- probe-alloc-bytes ((bin str) (entry str) (marker str)) -> (pair i64 str) (!io !fs-ro !exec)
   (let* ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" entry) ""))
          (out (cat (at r 1) (at r 2))))
-    (if (and (fx= (at r 0) 0) (s/contains out marker)) (stat-figure out "ALLOC_BYTES=") -1)))
+    (if (and (fx= (at r 0) 0) (s/contains out marker)) (cons (stat-figure out "ALLOC_BYTES=") (at r 2)) (cons -1 ""))))
 
 ;; Build the http_date_checked suite with `opt`; 2000 probe rounds must allocate exactly as much as none,
 ;; and the planted control must allocate more, which shows that the probe can see an allocation.
@@ -5945,10 +5948,10 @@
                         "--file" "tests/stdlib/checked/http/http_date_checked_test.aln" "--bin" bin)
                   nil nil tally)))
     (if (not (sh/file-p bin)) built
-      (let* ((a0 (probe-alloc-bytes bin "gc-probe-0" "HTTP_DATE_GC_OK"))
-             (an (probe-alloc-bytes bin "gc-probe-2000" "HTTP_DATE_GC_OK"))
-             (ap (probe-alloc-bytes bin "gc-probe-planted" "HTTP_DATE_GC_OK"))
-             (ok (and (fx> a0 0) (fx= an a0) (fx> ap a0))))
+      (let* ((a0-p (probe-alloc-bytes bin "gc-probe-0" "HTTP_DATE_GC_OK")) (a0 (car a0-p))
+             (an-p (probe-alloc-bytes bin "gc-probe-2000" "HTTP_DATE_GC_OK")) (an (car an-p))
+             (ap-p (probe-alloc-bytes bin "gc-probe-planted" "HTTP_DATE_GC_OK")) (ap (car ap-p))
+             (ok (and (probe-growth-ok? (cdr a0-p) (cdr an-p)) (fx> a0 0) (fx= an a0) (fx> ap a0))))
         (print (cat (if ok "[PASS] " "[FAIL] ") "http_date_checked " opt " 0 B per round at GC64K: 0 rounds="
                     (str a0) " B, 2000 rounds=" (str an) " B, planted control=" (str ap) " B"))
         (if ok (cons (fx+ (car built) 1) (cdr built)) (cons (car built) (fx+ (cdr built) 1)))))))
@@ -5956,26 +5959,26 @@
 ;; Run one registered ndjson_checked probe under GC64K. probe-run-problem
 ;; holds it to exit 0, exactly its registered stdout and one well-formed
 ;; stats line, so a crash, a wrong answer or malformed stats all read -1.
-(def- ndjson-probe-alloc ((bin str) (row (list str))) -> i64 (!io !fs-ro !exec)
+(def- ndjson-probe-alloc ((bin str) (row (list str))) -> (pair i64 str) (!io !fs-ro !exec)
   (let ((r (sh/exec-timeout 60 nil (append (list bin "--gc-size" "65536" "--gc-stats" "--call") (cdr row)) "")))
     (if (and (equal (probe-run-problem r (car row)) "")
              (fx= (sole-gc-stat (at r 2) "ARENA_PEAK") 0))
-      (sole-gc-stat (at r 2) "ALLOC_BYTES") -1)))
+      (cons (sole-gc-stat (at r 2) "ALLOC_BYTES") (at r 2)) (cons -1 ""))))
 
 ;; Walk every probe checked-codec-probes registers for ndjson_checked, not just
 ;; the first pair the generic growth check runs. Each reuse probe, the
 ;; forged-slot rounds included, must report the first probe's ALLOC_BYTES
 ;; exactly, and the planted control must report more; the walk returns
 ;; (ok base planted seen).
-(def- ndjson-probes-loop ((bin str) (rows (list (list str))) (base i64) (planted i64) (ok i64) (seen i64))
+(def- ndjson-probes-loop ((bin str) (rows (list (list str))) (base i64) (base-err str) (planted i64) (ok i64) (seen i64))
     -> (values i64 i64 i64 i64) (!io !fs-ro !exec)
   (if (null rows)
     (values ok base planted seen)
-    (let* ((row (car rows)) (a (ndjson-probe-alloc bin row))
+    (let* ((row (car rows)) (a-p (ndjson-probe-alloc bin row)) (a (car a-p))
            (control (equal (nth 1 row) "gc-probe-planted"))
-           (first (if (fx< base 0) a base))
-           (good (and (fx> a 0) (if control (fx> a first) (fx= a first)))))
-      (ndjson-probes-loop bin (cdr rows) first (if control a planted)
+           (first (if (fx< base 0) a base)) (first-err (if (fx< base 0) (cdr a-p) base-err))
+           (good (and (fx> a 0) (if control (fx> a first) (and (fx= a first) (probe-growth-ok? first-err (cdr a-p)))))))
+      (ndjson-probes-loop bin (cdr rows) first first-err (if control a planted)
                           (if good ok 0) (fx+ seen 1)))))
 
 ;; Build the ndjson_checked suite with opt and require exact 0 B GC64K growth
@@ -5998,7 +6001,7 @@
         (print (cat "[FAIL] ndjson_checked " opt " " (str (len rows))
                     " registered probes: the build left no new executable at " bin))
         (cons (car built) (fx+ (cdr built) 1)))
-      (bind (ok base planted seen) (ndjson-probes-loop bin rows -1 -1 1 0)
+      (bind (ok base planted seen) (ndjson-probes-loop bin rows -1 "" -1 1 0)
         (let ((pass (and (fx= ok 1) (fx= seen (len rows)) (fx> seen 0) (fx> planted base))))
           (print (cat (if pass "[PASS] " "[FAIL] ") "ndjson_checked " opt " " (str seen)
                       " registered probes, 0 B GC64K growth: reuse=" (str base)
@@ -6064,7 +6067,7 @@
              (on (cat (at rn 1) (at rn 2)))
              (a0 (stat-figure o0 "ALLOC_BYTES="))
              (an (stat-figure on "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at rn 0) 0) (s/contains o0 "CONTENT_DISP_GC_OK")
+             (ok (and (probe-growth-ok? (at r0 2) (at rn 2)) (fx= (at r0 0) 0) (fx= (at rn 0) 0) (s/contains o0 "CONTENT_DISP_GC_OK")
                       (s/contains on "CONTENT_DISP_GC_OK") (fx> a0 0) (fx= an a0))))
         (print (cat (if ok "[PASS] " "[FAIL] ") "content_disp_checked " opt " 0 B per round at GC64K: 0 rounds="
                     (str a0) " B, 2000 rounds=" (str an) " B"))
@@ -6120,7 +6123,7 @@
              (on (cat (at rn 1) (at rn 2)))
              (a0 (stat-figure o0 "ALLOC_BYTES="))
              (an (stat-figure on "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at rn 0) 0) (s/contains o0 "VARY_GC_PROBE_OK")
+             (ok (and (probe-growth-ok? (at r0 2) (at rn 2)) (fx= (at r0 0) 0) (fx= (at rn 0) 0) (s/contains o0 "VARY_GC_PROBE_OK")
                       (s/contains on "VARY_GC_PROBE_OK") (fx> a0 0) (fx= an a0))))
         (print (cat (if ok "[PASS] " "[FAIL] ") "vary_header_checked " opt " 0 B per round at GC64K: 0 rounds="
                     (str a0) " B, 2000 rounds=" (str an) " B"))
@@ -6570,7 +6573,7 @@
              (o1 (cat (at r1 1) (at r1 2)))
              (a0 (stat-figure o0 "ALLOC_BYTES="))
              (a1 (stat-figure o1 "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0)
+             (ok (and (probe-growth-ok? (at r0 2) (at r1 2)) (fx= (at r0 0) 0) (fx= (at r1 0) 0)
                       (s/contains o0 "IBAN_BIG_RC_OK") (s/contains o1 "IBAN_BIG_RC_OK")
                       (fx> a0 0) (fx= a1 a0))))
         (print (cat (if ok "[PASS] " "[FAIL] ")
@@ -6621,7 +6624,7 @@
                       (o1 (cat (at r1 1) (at r1 2)))
                       (a0 (stat-figure o0 "ALLOC_BYTES="))
                       (a1 (stat-figure o1 "ALLOC_BYTES="))
-                      (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0)
+                      (ok (and (probe-growth-ok? (at r0 2) (at r1 2)) (fx= (at r0 0) 0) (fx= (at r1 0) 0)
                                (s/contains o0 "IBAN_GC_PROBE_OK") (s/contains o1 "IBAN_GC_PROBE_OK")
                                (fx> a0 0) (fx= a1 a0))))
                  (print (cat (if ok "[PASS] " "[FAIL] ")
@@ -6642,7 +6645,7 @@
              (rn (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-10000") ""))
              (on (cat (at rn 1) (at rn 2)))
              (a0 (stat-figure o0 "ALLOC_BYTES=")) (an (stat-figure on "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at rn 0) 0)
+             (ok (and (probe-growth-ok? (at r0 2) (at rn 2)) (fx= (at r0 0) 0) (fx= (at rn 0) 0)
                       (s/contains o0 "CONTENT_RANGE_GC_OK") (s/contains on "CONTENT_RANGE_GC_OK")
                       (fx> a0 0) (fx= a0 an) (fx= (stat-figure o0 "GC_COLLECTIONS=") 0)
                       (fx= (stat-figure on "GC_COLLECTIONS=") 0))))
@@ -6661,7 +6664,7 @@
              (rn (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-1000") ""))
              (a0 (stat-figure (at r0 2) "ALLOC_BYTES="))
              (an (stat-figure (at rn 2) "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at rn 0) 0) (fx>= a0 0) (fx= a0 an)
+             (ok (and (probe-growth-ok? (at r0 2) (at rn 2)) (fx= (at r0 0) 0) (fx= (at rn 0) 0) (fx>= a0 0) (fx= a0 an)
                       (equal (s/trim (at r0 1)) "1000") (equal (s/trim (at rn 1)) "1000"))))
         (print (cat (if ok "[PASS] " "[FAIL] ") label " GC64K allocation delta: " (str (fx- an a0))
                     " B (baseline=" (str a0) ", loop=" (str an) ")"))
@@ -6679,16 +6682,16 @@
       (run-range-alloc-mode repo-dir alien tmp-dir file "-Os"))))
 
 ;; ALLOC_BYTES of one via_header_checked allocation probe under GC64K, or -1 when it fails.
-(def- via-probe-alloc ((bin str) (args str)) -> i64 (!io !exec)
+(def- via-probe-alloc ((bin str) (args str)) -> (pair i64 str) (!io !exec)
   (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" args) "")))
-    (if (fx= (at r 0) 0) (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") -1)))
+    (if (fx= (at r 0) 0) (cons (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") (at r 2)) (cons -1 ""))))
 
 ;; Count the via_header_checked exports k..29 that allocate nothing in 2000 calls and whose planted allocation shows.
 (def- via-probe-count ((bin str) (k i64) (n i64)) -> i64 (!io !exec)
   (if (fx= k 30) n
-    (let ((a0 (via-probe-alloc bin (cat "(" (str k) " 0000 0)"))) (a (via-probe-alloc bin (cat "(" (str k) " 2000 0)")))
-          (ap (via-probe-alloc bin (cat "(" (str k) " 2000 1)"))))
-      (via-probe-count bin (fx+ k 1) (if (and (fx> a0 0) (fx= a a0) (fx>= ap (fx+ a 192000))) (fx+ n 1) n)))))
+    (let* ((a0-p (via-probe-alloc bin (cat "(" (str k) " 0000 0)"))) (a0 (car a0-p)) (a-p (via-probe-alloc bin (cat "(" (str k) " 2000 0)"))) (a (car a-p))
+          (ap-p (via-probe-alloc bin (cat "(" (str k) " 2000 1)"))) (ap (car ap-p)))
+      (via-probe-count bin (fx+ k 1) (if (and (probe-growth-ok? (cdr a0-p) (cdr a-p)) (fx> a0 0) (fx= a a0) (fx>= ap (fx+ a 192000))) (fx+ n 1) n)))))
 
 ;; Per-export allocation probes at each level of modes.
 (def- run-via-alloc ((repo-dir str) (alien str) (tmp-dir str) (file str) (modes (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -6730,15 +6733,15 @@
       (if ok (cons (fx+ (car t3) 1) (cdr t3)) (cons (car t3) (fx+ (cdr t3) 1))))))
 
 ;; ALLOC_BYTES of one proxy_status_checked probe under GC64K, or -1 when it fails.
-(def- ps-probe-alloc ((bin str) (args str)) -> i64 (!io !exec)
+(def- ps-probe-alloc ((bin str) (args str)) -> (pair i64 str) (!io !exec)
   (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" args) "")))
-    (if (fx= (at r 0) 0) (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") -1)))
+    (if (fx= (at r 0) 0) (cons (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") (at r 2)) (cons -1 ""))))
 
 ;; Require exact 0 B growth over 5,000 forged-wide-slot rounds and a planted control.
 (def- ps-alloc-gate ((bin str) (label str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (let* ((a0 (ps-probe-alloc bin "(0 0000 0)")) (a (ps-probe-alloc bin "(0 5000 0)"))
-         (p0 (ps-probe-alloc bin "(0 0000 1)")) (ap (ps-probe-alloc bin "(0 5000 1)"))
-         (ok (and (fx> a0 0) (fx= a a0) (fx>= ap (fx+ p0 320000)))))
+  (let* ((a0-p (ps-probe-alloc bin "(0 0000 0)")) (a0 (car a0-p)) (a-p (ps-probe-alloc bin "(0 5000 0)")) (a (car a-p))
+         (p0-p (ps-probe-alloc bin "(0 0000 1)")) (p0 (car p0-p)) (ap-p (ps-probe-alloc bin "(0 5000 1)")) (ap (car ap-p))
+         (ok (and (probe-growth-ok? (cdr a0-p) (cdr a-p)) (fx> a0 0) (fx= a a0) (fx>= ap (fx+ p0 320000)))))
     (progn (print (cat (if ok "[PASS] " "[FAIL] ") label " GC64K exact 0 B growth, planted control: base=" (str a0)
                       ", forged=" (str a) ", planted=" (str ap)))
       (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1))))))
@@ -6829,7 +6832,7 @@
          (a1 (stat-figure (cat (at hot 1) (at hot 2)) "ALLOC_BYTES="))
          (c0 (stat-figure (cat (at p0 1) (at p0 2)) "ALLOC_BYTES="))
          (c1 (stat-figure (cat (at p1 1) (at p1 2)) "ALLOC_BYTES="))
-         (ok (and (fx= (at base 0) 0) (fx= (at hot 0) 0) (fx= (at p0 0) 0) (fx= (at p1 0) 0)
+         (ok (and (probe-growth-ok? (at base 2) (at hot 2)) (fx= (at base 0) 0) (fx= (at hot 0) 0) (fx= (at p0 0) 0) (fx= (at p1 0) 0)
                   (equal (s/trim (at base 1)) "0") (equal (s/trim (at hot 1)) "0")
                   (fx> a0 0) (fx= a0 a1) (fx>= c0 0) (fx> c1 c0))))
     (print (cat (if ok "[PASS] " "[FAIL] ") "x_forwarded_for_checked " mode
@@ -6998,7 +7001,7 @@
              (a2 (stat-figure (cat (at r2 1) (at r2 2)) "ALLOC_BYTES="))
              (m1 (stat-figure (cat (at rm1 1) (at rm1 2)) "ALLOC_BYTES="))
              (m2 (stat-figure (cat (at rm2 1) (at rm2 2)) "ALLOC_BYTES="))
-             (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rm1 0) 0) (fx= (at rm2 0) 0)
+             (ok (and (probe-growth-ok? (at r1 2) (at r2 2)) (probe-growth-ok? (at rm1 2) (at rm2 2)) (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rm1 0) 0) (fx= (at rm2 0) 0)
                       (fx> a1 0) (fx= a1 a2) (fx> m1 0) (fx= m1 m2))))
         (print (cat (if ok "[PASS] " "[FAIL] ") "retry_after_checked GC64K zero-alloc " opt
                     ": hot=" (str a1) "/" (str a2) " int64-extremes=" (str m1) "/" (str m2)))
@@ -7032,7 +7035,7 @@
              (a1 (stat-figure (cat (at r1 1) (at r1 2)) "ALLOC_BYTES="))
              (v0 (stat-figure (cat (at rv0 1) (at rv0 2)) "ALLOC_BYTES="))
              (v1 (stat-figure (cat (at rv1 1) (at rv1 2)) "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (fx= (at rv0 0) 0) (fx= (at rv1 0) 0)
+             (ok (and (probe-growth-ok? (at r0 2) (at r1 2)) (probe-growth-ok? (at rv0 2) (at rv1 2)) (fx= (at r0 0) 0) (fx= (at r1 0) 0) (fx= (at rv0 0) 0) (fx= (at rv1 0) 0)
                       (equal (s/trim (at r0 1)) "47") (equal (s/trim (at r1 1)) "47")
                       (equal (s/trim (at rv0 1)) "47") (equal (s/trim (at rv1 1)) "47")
                       (fx> a0 0) (fx= a0 a1) (fx> v0 0) (fx= v0 v1))))
@@ -7105,12 +7108,12 @@
   (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" call "--args" args) ""))
 
 ;; ALLOC_BYTES that 8,000 extra rounds add for each probe k..33 of dns_name_checked_test, or -1 on failure.
-(def- dns-name-alloc-deltas ((bin str) (k i64)) -> (list i64) (!io !fs-ro !exec)
+(def- dns-name-alloc-deltas ((bin str) (k i64) (strict bool)) -> (list i64) (!io !fs-ro !exec)
   (if (fx> k 33) nil
     (let* ((a (dns-name-call bin "gc-probe" (cat "(" (str k) " 1000)"))) (b (dns-name-call bin "gc-probe" (cat "(" (str k) " 9000)")))
            (x (stat-figure (cat (at a 1) (at a 2)) "ALLOC_BYTES=")) (y (stat-figure (cat (at b 1) (at b 2)) "ALLOC_BYTES="))
-           (ok (and (fx= (at a 0) 0) (fx= (at b 0) 0) (fx> x 0) (fx>= y x))))
-      (cons (if ok (fx- y x) -1) (dns-name-alloc-deltas bin (fx+ k 1))))))
+           (ok (and (or (not strict) (probe-growth-ok? (at a 2) (at b 2))) (fx= (at a 0) 0) (fx= (at b 0) 0) (fx> x 0) (fx>= y x))))
+      (cons (if ok (fx- y x) -1) (dns-name-alloc-deltas bin (fx+ k 1) strict)))))
 
 ;; Copy of module forms in which every export outside `skip` allocates one vector per call, of a different size each.
 (def- plant-dns-allocs ((forms (list any)) (exports (list any)) (skip (list any)) (size i64)) -> (list any)
@@ -7155,7 +7158,7 @@
   (let* ((lib (sh/path-join tmp-dir "dns_name_planted")) (_w (write-planted-dns-name repo-dir lib))
          (real (sh/path-join tmp-dir (cat "dns_name_alloc" opt-flag))) (bad (sh/path-join tmp-dir (cat "dns_name_planted" opt-flag)))
          (t1 (->> tally (build-dns-name-probe repo-dir alien opt-flag "lib" real) (build-dns-name-probe repo-dir alien opt-flag lib bad)))
-         (dr (dns-name-alloc-deltas real 0)) (dp (dns-name-alloc-deltas bad 0))
+         (dr (dns-name-alloc-deltas real 0 t)) (dp (dns-name-alloc-deltas bad 0 nil))
          (ok1 (all-zero-p dr)) (ok2 (distinct-positive-p dp)))
     (progn
       (print (cat (if ok1 "[PASS]" "[FAIL]") " dns_name_checked " opt-flag " ALLOC_BYTES added by 8000 calls of each export: " (str dr)))
@@ -7196,7 +7199,7 @@
          (o2 (cat (at r2 1) (at r2 2)))
          (a0 (stat-figure o0 "ALLOC_BYTES="))
          (a2 (stat-figure o2 "ALLOC_BYTES="))
-         (ok (and (fx= (at r0 0) 0) (fx= (at r2 0) 0) (fx> a0 0) (fx= a2 a0))))
+         (ok (and (probe-growth-ok? (at r0 2) (at r2 2)) (fx= (at r0 0) 0) (fx= (at r2 0) 0) (fx> a0 0) (fx= a2 a0))))
     (print (cat (if ok "[PASS] " "[FAIL] ")
                 "duration_checked 0 vs 10000 steady-state reuse calls zero-alloc GC64K: alloc0=" (str a0) ", alloc10000=" (str a2)))
     (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
@@ -7307,7 +7310,7 @@
              (a0 (stat-figure o0 "ALLOC_BYTES="))
              (a2 (stat-figure o2 "ALLOC_BYTES="))
              (gc2 (stat-figure o2 "GC_COLLECTIONS="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at r2 0) 0)
+             (ok (and (probe-growth-ok? (at r0 2) (at r2 2)) (fx= (at r0 0) 0) (fx= (at r2 0) 0)
                       (fx> (len v0) 0) (fx> (len v2) 0) (not (equal v0 v2))
                       (fx> a0 0) (fx= a2 a0) (fx= gc2 0))))
         (print (cat (if ok "[PASS] " "[FAIL] ")
@@ -7392,7 +7395,7 @@
            (rn (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" "(2000)") ""))
            (a0 (stat-figure (cat (at r0 1) (at r0 2)) "ALLOC_BYTES="))
            (an (stat-figure (cat (at rn 1) (at rn 2)) "ALLOC_BYTES="))
-           (ok (and (fx= (at r0 0) 0) (fx= (at rn 0) 0)
+           (ok (and (probe-growth-ok? (at r0 2) (at rn 2)) (fx= (at r0 0) 0) (fx= (at rn 0) 0)
                  (equal (s/trim (at r0 1)) "0") (equal (s/trim (at rn 1)) "14")
                  (fx> a0 0) (fx= an a0)))
            (next (if ok (cons (fx+ (car checked) 1) (cdr checked)) (cons (car checked) (fx+ (cdr checked) 1)))))
@@ -7449,7 +7452,7 @@
              (o2 (cat (at r2 1) (at r2 2)))
              (a0 (stat-figure o0 "ALLOC_BYTES="))
              (a2 (stat-figure o2 "ALLOC_BYTES="))
-             (ok (and (fx= (at r0 0) 0) (fx= (at r2 0) 0)
+             (ok (and (probe-growth-ok? (at r0 2) (at r2 2)) (fx= (at r0 0) 0) (fx= (at r2 0) 0)
                       (s/contains o0 "SRI_ALLOC_OK") (s/contains o2 "SRI_ALLOC_OK")
                       (fx> a0 0) (fx= a2 a0))))
         (print (cat (if ok "[PASS] " "[FAIL] ")
@@ -7540,13 +7543,13 @@
                    (sh/path-join tmp-dir "baggage_checked_cmp_w2.wasm")) nil "BAGGAGE_CHECKED_OK ALL_TESTS_PASSED" t3) t3)))
     (run-baggage-quality repo-dir alien tmp-dir t4)))
 ;; Read an allocation counter only with the exact live checksum, never a marker alone.
-(def- pp-probe-alloc ((bin str) (fn str)) -> i64 (!io !exec)
+(def- pp-probe-alloc ((bin str) (fn str)) -> (pair i64 str) (!io !exec)
   (let* ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" fn) ""))
          (want (cond ((equal fn "gc-probe-2000") "408000")
                  ((equal fn "gc-probe-wrappers-0001") "100160")
                  ((equal fn "gc-probe-foreign-2000") "20000") (t "100000"))))
     (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want))
-      (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") -1)))
+      (cons (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") (at r 2)) (cons -1 ""))))
 ;; Compare every registered stdout, including named probes beyond the generic first pair.
 (def- pp-listed-problems ((bin str) (runs (list (list str)))) -> str (!io !exec)
   (if (null runs) ""
@@ -7559,11 +7562,11 @@
 (def- pp-exact-alloc ((tmp str) (opts (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (if (null opts) tally
     (let* ((bin (sh/path-join tmp (cat "permissions_policy_checked_alloc_" (car opts))))
-           (a (pp-probe-alloc bin "gc-probe-0000")) (b (pp-probe-alloc bin "gc-probe-2000"))
-           (c (pp-probe-alloc bin "gc-probe-foreign-0000")) (d (pp-probe-alloc bin "gc-probe-foreign-2000"))
-           (e (pp-probe-alloc bin "gc-probe-wrappers-0000")) (f (pp-probe-alloc bin "gc-probe-wrappers-0001"))
+           (a-p (pp-probe-alloc bin "gc-probe-0000")) (a (car a-p)) (b-p (pp-probe-alloc bin "gc-probe-2000")) (b (car b-p))
+           (c-p (pp-probe-alloc bin "gc-probe-foreign-0000")) (c (car c-p)) (d-p (pp-probe-alloc bin "gc-probe-foreign-2000")) (d (car d-p))
+           (e-p (pp-probe-alloc bin "gc-probe-wrappers-0000")) (e (car e-p)) (f-p (pp-probe-alloc bin "gc-probe-wrappers-0001")) (f (car f-p))
            (listed (pp-listed-problems bin (checked-codec-probes "permissions_policy_checked")))
-           (ok (and (equal listed "") (fx> a 0) (fx= a b) (fx> c 0) (fx= c d) (fx> e 0) (fx= e f))))
+           (ok (and (probe-growth-ok? (cdr a-p) (cdr b-p)) (probe-growth-ok? (cdr c-p) (cdr d-p)) (probe-growth-ok? (cdr e-p) (cdr f-p)) (equal listed "") (fx> a 0) (fx= a b) (fx> c 0) (fx= c d) (fx> e 0) (fx= e f))))
       (progn (print (cat (if ok "[PASS] " "[FAIL] ") "permissions_policy_checked " (car opts)
                     " exact validator/iterators/query/emitter, foreign-slot and four validating wrappers 0 B delta: "
                     (str a) "/" (str b) ", " (str c) "/" (str d) ", " (str e) "/" (str f)
@@ -7955,16 +7958,16 @@
 ;; Compare short and long allocation probes at one optimization level with exact zero growth.
 (def- modbus-exact ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((bin (sh/path-join tmp (cat "modbus_checked_alloc_" opt)))
-         (s0 (probe-alloc-bytes bin "gc-probe-0" "MODBUS_GC_OK"))
-         (s1 (probe-alloc-bytes bin "gc-probe-5000" "MODBUS_GC_OK"))
-         (ok (and (fx> s0 0) (fx= s0 s1))))
+         (s0-p (probe-alloc-bytes bin "gc-probe-0" "MODBUS_GC_OK")) (s0 (car s0-p))
+         (s1-p (probe-alloc-bytes bin "gc-probe-5000" "MODBUS_GC_OK")) (s1 (car s1-p))
+         (ok (and (probe-growth-ok? (cdr s0-p) (cdr s1-p)) (fx> s0 0) (fx= s0 s1))))
     (modbus-result (cat "modbus_checked " opt " exact GC64K allocation bytes " (str s0) "/" (str s1)) ok tally)))
 
 ;; Check the planted control allocates more than the short probe at one level.
 (def- modbus-planted ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((bin (sh/path-join tmp (cat "modbus_checked_alloc_" opt)))
-         (s0 (probe-alloc-bytes bin "gc-probe-0" "MODBUS_GC_OK"))
-         (s2 (probe-alloc-bytes bin "gc-probe-planted" "MODBUS_GC_OK"))
+         (s0-p (probe-alloc-bytes bin "gc-probe-0" "MODBUS_GC_OK")) (s0 (car s0-p))
+         (s2-p (probe-alloc-bytes bin "gc-probe-planted" "MODBUS_GC_OK")) (s2 (car s2-p))
          (ok (and (fx> s0 0) (fx> s2 s0))))
     (modbus-result (cat "modbus_checked " opt " planted control alloc " (str s0) "/" (str s2)) ok tally)))
 
@@ -8004,18 +8007,18 @@
         " compact/no-tail-call" "_cmp" t))))
 
 ;; ALLOC_BYTES of one nmea0183_checked probe under GC64K, or -1 unless it exits 0 with exact stdout 0.
-(def- nmea-probe-alloc ((bin str) (entry str)) -> i64 (!io !fs-ro !exec)
+(def- nmea-probe-alloc ((bin str) (entry str)) -> (pair i64 str) (!io !fs-ro !exec)
   (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" entry) "")))
-    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "0")) (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") -1)))
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "0")) (cons (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") (at r 2)) (cons -1 ""))))
 
 ;; Runs every registered nmea0183_checked probe in one build: exact 0 B growth over 10,000 ordinary rounds
 ;; and over 5,000 forged-wide-slot rounds, plus a planted control that must allocate more than its baseline.
 (def- nmea-alloc ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((bin (sh/path-join tmp (cat "nmea0183_checked_alloc_" opt)))
-         (a0 (nmea-probe-alloc bin "gc-probe-0")) (a1 (nmea-probe-alloc bin "gc-probe-10000"))
-         (f0 (nmea-probe-alloc bin "gc-probe-forged-0")) (f1 (nmea-probe-alloc bin "gc-probe-forged-5000"))
-         (ap (nmea-probe-alloc bin "gc-probe-planted"))
-         (ok (and (fx> a0 0) (fx= a1 a0) (fx> f0 0) (fx= f1 f0) (fx> ap a0))))
+         (a0-p (nmea-probe-alloc bin "gc-probe-0")) (a0 (car a0-p)) (a1-p (nmea-probe-alloc bin "gc-probe-10000")) (a1 (car a1-p))
+         (f0-p (nmea-probe-alloc bin "gc-probe-forged-0")) (f0 (car f0-p)) (f1-p (nmea-probe-alloc bin "gc-probe-forged-5000")) (f1 (car f1-p))
+         (ap-p (nmea-probe-alloc bin "gc-probe-planted")) (ap (car ap-p))
+         (ok (and (probe-growth-ok? (cdr a0-p) (cdr a1-p)) (probe-growth-ok? (cdr f0-p) (cdr f1-p)) (fx> a0 0) (fx= a1 a0) (fx> f0 0) (fx= f1 f0) (fx> ap a0))))
     (modbus-result (cat "nmea0183_checked " opt " GC64K exact 0 B growth and planted control: 0/10000=" (str a0) "/" (str a1)
                         ", forged 0/5000=" (str f0) "/" (str f1) ", planted=" (str ap)) ok tally)))
 
@@ -8132,9 +8135,9 @@
 ;; ALLOC_BYTES of one asn1_der_checked probe under GC64K, or -1 unless the
 ;; probe exits 0, prints its exact pinned total and leaves one well-formed
 ;; --gc-stats line (probe-run-problem checks all three).
-(def- asn1-der-probe-alloc ((bin str) (entry str) (want str)) -> i64 (!io !exec)
+(def- asn1-der-probe-alloc ((bin str) (entry str) (want str)) -> (pair i64 str) (!io !exec)
   (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" entry) "")))
-    (if (equal (probe-run-problem r want) "") (sole-gc-stat (at r 2) "ALLOC_BYTES") -1)))
+    (if (equal (probe-run-problem r want) "") (cons (sole-gc-stat (at r 2) "ALLOC_BYTES") (at r 2)) (cons -1 ""))))
 
 ;; Every asn1_der_checked allocation probe in one build, fail-closed: a
 ;; missing or non-executable binary is a counted FAIL, 10,000 real codec
@@ -8147,12 +8150,12 @@
     (if (not (and (sh/file-p bin) (sh/exec-p bin)))
       (modbus-result (cat "asn1_der_checked " opt " allocation probe binary missing or not executable: " bin) nil tally)
       (let* ((runs (checked-codec-probes "asn1_der_checked"))
-             (a0 (asn1-der-probe-alloc bin "gc-probe-0" (car (nth 0 runs))))
-             (a1 (asn1-der-probe-alloc bin "gc-probe-10000" (car (nth 1 runs))))
-             (f0 (asn1-der-probe-alloc bin "gc-probe-forged-0" (car (nth 2 runs))))
-             (f1 (asn1-der-probe-alloc bin "gc-probe-forged-5000" (car (nth 3 runs))))
-             (ap (asn1-der-probe-alloc bin "gc-probe-planted" (car (nth 4 runs))))
-             (ok (and (fx> a0 0) (fx= a1 a0) (fx> f0 0) (fx= f1 f0) (fx> ap a0))))
+             (a0-p (asn1-der-probe-alloc bin "gc-probe-0" (car (nth 0 runs)))) (a0 (car a0-p))
+             (a1-p (asn1-der-probe-alloc bin "gc-probe-10000" (car (nth 1 runs)))) (a1 (car a1-p))
+             (f0-p (asn1-der-probe-alloc bin "gc-probe-forged-0" (car (nth 2 runs)))) (f0 (car f0-p))
+             (f1-p (asn1-der-probe-alloc bin "gc-probe-forged-5000" (car (nth 3 runs)))) (f1 (car f1-p))
+             (ap-p (asn1-der-probe-alloc bin "gc-probe-planted" (car (nth 4 runs)))) (ap (car ap-p))
+             (ok (and (probe-growth-ok? (cdr a0-p) (cdr a1-p)) (probe-growth-ok? (cdr f0-p) (cdr f1-p)) (fx> a0 0) (fx= a1 a0) (fx> f0 0) (fx= f1 f0) (fx> ap a0))))
         (modbus-result (cat "asn1_der_checked " opt " GC64K exact 0 B growth and planted control: 0/10000=" (str a0) "/" (str a1)
                             ", forged 0/5000=" (str f0) "/" (str f1) ", planted=" (str ap)) ok tally)))))
 
@@ -8177,22 +8180,22 @@
 
 ;; ALLOC_BYTES for one NTP probe under GC64K, but only when its exact stdout
 ;; and its whole stats line are well formed.
-(def- ntp-probe-alloc ((bin str) (entry str) (want str)) -> i64 (!io !exec)
+(def- ntp-probe-alloc ((bin str) (entry str) (want str)) -> (pair i64 str) (!io !exec)
   (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" entry) "")))
-    (if (equal (probe-run-problem r want) "") (sole-gc-stat (at r 2) "ALLOC_BYTES") -1)))
+    (if (equal (probe-run-problem r want) "") (cons (sole-gc-stat (at r 2) "ALLOC_BYTES") (at r 2)) (cons -1 ""))))
 
 ;; Every registered probe runs here, not just the generic first pair: the
 ;; ordinary and forged-slot pairs must grow by exactly 0 B, while the
 ;; planted control must show the measurement can see real allocation.
 (def- ntp-exact ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((bin (sh/path-join tmp (cat "ntp_checked_alloc_" opt)))
-         (a0 (ntp-probe-alloc bin "gc-probe-0000" "100000"))
-         (an (ntp-probe-alloc bin "gc-probe-2000" "294000"))
-         (f0 (ntp-probe-alloc bin "gc-probe-forged-0000" "100000"))
-         (fn (ntp-probe-alloc bin "gc-probe-forged-2000" "102000"))
-         (ap (ntp-probe-alloc bin "gc-probe-planted" "2101000"))
+         (a0-p (ntp-probe-alloc bin "gc-probe-0000" "100000")) (a0 (car a0-p))
+         (an-p (ntp-probe-alloc bin "gc-probe-2000" "294000")) (an (car an-p))
+         (f0-p (ntp-probe-alloc bin "gc-probe-forged-0000" "100000")) (f0 (car f0-p))
+         (fn-p (ntp-probe-alloc bin "gc-probe-forged-2000" "102000")) (fn (car fn-p))
+         (ap-p (ntp-probe-alloc bin "gc-probe-planted" "2101000")) (ap (car ap-p))
          (listed (pp-listed-problems bin (checked-codec-probes "ntp_checked")))
-         (ok (and (equal listed "") (fx> a0 0) (fx= a0 an) (fx> f0 0)
+         (ok (and (probe-growth-ok? (cdr a0-p) (cdr an-p)) (probe-growth-ok? (cdr f0-p) (cdr fn-p)) (equal listed "") (fx> a0 0) (fx= a0 an) (fx> f0 0)
                   (fx= f0 fn) (fx> ap a0))))
     (ntp-gate (cat "ntp_checked " opt " GC64K exact 0 B ordinary " (str a0) "/" (str an)
                    " and forged-slot " (str f0) "/" (str fn) ", planted " (str ap)
@@ -8265,13 +8268,13 @@
 
 ;; ALLOC_BYTES for one registered diameter_checked row under GC64K, or -1 unless
 ;; the binary exists, exits 0 and prints the row's exact completed work.
-(def- diameter-row-alloc ((bin str) (row (list str))) -> i64 (!io !fs-ro !exec)
-  (if (not (and (sh/file-p bin) (sh/exec-p bin) (fx= (len row) 2))) -1
+(def- diameter-row-alloc ((bin str) (row (list str))) -> (pair i64 str) (!io !fs-ro !exec)
+  (if (not (and (sh/file-p bin) (sh/exec-p bin) (fx= (len row) 2))) (cons -1 "")
     (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" (nth 1 row)) "")))
       (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (car row))
                (fx> (sole-gc-stat (at r 2) "ALLOC_BYTES") 0)
                (fx= (sole-gc-stat (at r 2) "ARENA_PEAK") 0))
-        (sole-gc-stat (at r 2) "ALLOC_BYTES") -1))))
+        (cons (sole-gc-stat (at r 2) "ALLOC_BYTES") (at r 2)) (cons -1 "")))))
 
 ;; Every registered diameter_checked probe in one build, taken from
 ;; checked-codec-probes itself: exact 0 B growth over 10,000 ordinary rounds
@@ -8280,12 +8283,12 @@
 (def- run-diameter-alloc ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((bin (sh/path-join tmp (cat "diameter_checked_alloc_" opt)))
          (rows (checked-codec-probes "diameter_checked"))
-         (a0 (if (fx= (len rows) 5) (diameter-row-alloc bin (nth 0 rows)) -1))
-         (a1 (if (fx= (len rows) 5) (diameter-row-alloc bin (nth 1 rows)) -1))
-         (f0 (if (fx= (len rows) 5) (diameter-row-alloc bin (nth 2 rows)) -1))
-         (f1 (if (fx= (len rows) 5) (diameter-row-alloc bin (nth 3 rows)) -1))
-         (ap (if (fx= (len rows) 5) (diameter-row-alloc bin (nth 4 rows)) -1))
-         (ok (and (sh/file-p bin) (fx= (len rows) 5) (fx> a0 0) (fx= a1 a0)
+         (a0-p (if (fx= (len rows) 5) (diameter-row-alloc bin (nth 0 rows)) (cons -1 ""))) (a0 (car a0-p))
+         (a1-p (if (fx= (len rows) 5) (diameter-row-alloc bin (nth 1 rows)) (cons -1 ""))) (a1 (car a1-p))
+         (f0-p (if (fx= (len rows) 5) (diameter-row-alloc bin (nth 2 rows)) (cons -1 ""))) (f0 (car f0-p))
+         (f1-p (if (fx= (len rows) 5) (diameter-row-alloc bin (nth 3 rows)) (cons -1 ""))) (f1 (car f1-p))
+         (ap-p (if (fx= (len rows) 5) (diameter-row-alloc bin (nth 4 rows)) (cons -1 ""))) (ap (car ap-p))
+         (ok (and (probe-growth-ok? (cdr a0-p) (cdr a1-p)) (probe-growth-ok? (cdr f0-p) (cdr f1-p)) (sh/file-p bin) (fx= (len rows) 5) (fx> a0 0) (fx= a1 a0)
                   (fx> f0 0) (fx= f1 f0) (fx> ap a0))))
     (modbus-result (cat "diameter_checked " opt " GC64K exact 0 B growth and planted control: 0/10000=" (str a0) "/" (str a1)
                         ", forged 0/5000=" (str f0) "/" (str f1) ", planted=" (str ap)) ok tally)))
@@ -8336,21 +8339,21 @@
 
 ;; ALLOC_BYTES of one dhcpv4_checked probe under GC64K. A missing binary, a nonzero
 ;; exit, or stdout that isn't the exact completed-work figure all fail closed.
-(def- dhcp-probe-alloc ((bin str) (entry str) (want str)) -> i64 (!io !fs-ro !exec)
-  (if (not (sh/exec-p bin)) -1
+(def- dhcp-probe-alloc ((bin str) (entry str) (want str)) -> (pair i64 str) (!io !fs-ro !exec)
+  (if (not (sh/exec-p bin)) (cons -1 "")
     (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" entry) "")))
-      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") -1))))
+      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) (cons (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") (at r 2)) (cons -1 "")))))
 
 ;; Every registered dhcpv4_checked probe in one build: exact 0 B growth over 5,000
 ;; ordinary, 5,000 forged and 5,000 split-option exporter rounds (PADs between
 ;; the fragments), plus a planted control that must allocate.
 (def- dhcp-alloc ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((bin (sh/path-join tmp (cat "dhcpv4_checked_alloc_" opt)))
-         (a0 (dhcp-probe-alloc bin "gc-probe-0" "100000")) (a1 (dhcp-probe-alloc bin "gc-probe-5000" "185000"))
-         (f0 (dhcp-probe-alloc bin "gc-probe-forged-0" "200000")) (f1 (dhcp-probe-alloc bin "gc-probe-forged-5000" "245000"))
-         (ap (dhcp-probe-alloc bin "gc-probe-planted" "302000"))
-         (c0 (dhcp-probe-alloc bin "gc-probe-copy-0" "400000")) (c1 (dhcp-probe-alloc bin "gc-probe-copy-5000" "425000"))
-         (ok (and (fx> a0 0) (fx= a1 a0) (fx> f0 0) (fx= f1 f0) (fx> c0 0) (fx= c1 c0) (fx> ap a0))))
+         (a0-p (dhcp-probe-alloc bin "gc-probe-0" "100000")) (a0 (car a0-p)) (a1-p (dhcp-probe-alloc bin "gc-probe-5000" "185000")) (a1 (car a1-p))
+         (f0-p (dhcp-probe-alloc bin "gc-probe-forged-0" "200000")) (f0 (car f0-p)) (f1-p (dhcp-probe-alloc bin "gc-probe-forged-5000" "245000")) (f1 (car f1-p))
+         (ap-p (dhcp-probe-alloc bin "gc-probe-planted" "302000")) (ap (car ap-p))
+         (c0-p (dhcp-probe-alloc bin "gc-probe-copy-0" "400000")) (c0 (car c0-p)) (c1-p (dhcp-probe-alloc bin "gc-probe-copy-5000" "425000")) (c1 (car c1-p))
+         (ok (and (probe-growth-ok? (cdr a0-p) (cdr a1-p)) (probe-growth-ok? (cdr f0-p) (cdr f1-p)) (probe-growth-ok? (cdr c0-p) (cdr c1-p)) (fx> a0 0) (fx= a1 a0) (fx> f0 0) (fx= f1 f0) (fx> c0 0) (fx= c1 c0) (fx> ap a0))))
     (modbus-result (cat "dhcpv4_checked " opt " GC64K exact 0 B growth and planted control: 0/5000=" (str a0) "/" (str a1)
                         ", forged 0/5000=" (str f0) "/" (str f1) ", split exporter 0/5000=" (str c0) "/" (str c1)
                         ", planted=" (str ap)) ok tally)))
@@ -8483,9 +8486,9 @@
 ;; probe exits 0, prints exactly its registered completed-work figure, and leaves one
 ;; well-formed stats line. The row comes from checked-codec-probes, so the gate below
 ;; can't drift from the registration it claims to run.
-(def- ssh-probe-alloc ((bin str) (row (list str))) -> i64 (!io !fs-ro !exec)
+(def- ssh-probe-alloc ((bin str) (row (list str))) -> (pair i64 str) (!io !fs-ro !exec)
   (let ((r (sh/exec-timeout 60 nil (append (list bin "--gc-size" "65536" "--gc-stats" "--call") (cdr row)) "")))
-    (if (equal (probe-run-problem r (car row)) "") (sole-gc-stat (at r 2) "ALLOC_BYTES") -1)))
+    (if (equal (probe-run-problem r (car row)) "") (cons (sole-gc-stat (at r 2) "ALLOC_BYTES") (at r 2)) (cons -1 ""))))
 
 ;; Run every registered ssh_pkt_checked probe in one build: exact 0 B growth from one
 ;; ordinary round to 5,000 and from one forged-wide-slot round to 5,000, plus a planted
@@ -8496,10 +8499,10 @@
     (if (not (sh/exec-p bin))
       (modbus-result (cat "ssh_pkt_checked " opt " GC64K probe binary is missing: " bin) nil tally)
       (let* ((rows (checked-codec-probes "ssh_pkt_checked"))
-             (a0 (ssh-probe-alloc bin (nth 0 rows))) (a1 (ssh-probe-alloc bin (nth 1 rows)))
-             (f0 (ssh-probe-alloc bin (nth 2 rows))) (f1 (ssh-probe-alloc bin (nth 3 rows)))
-             (ap (ssh-probe-alloc bin (nth 4 rows)))
-             (ok (and (fx= (len rows) 5) (fx> a0 0) (fx= a1 a0) (fx> f0 0) (fx= f1 f0) (fx> ap a0))))
+             (a0-p (ssh-probe-alloc bin (nth 0 rows))) (a0 (car a0-p)) (a1-p (ssh-probe-alloc bin (nth 1 rows))) (a1 (car a1-p))
+             (f0-p (ssh-probe-alloc bin (nth 2 rows))) (f0 (car f0-p)) (f1-p (ssh-probe-alloc bin (nth 3 rows))) (f1 (car f1-p))
+             (ap-p (ssh-probe-alloc bin (nth 4 rows))) (ap (car ap-p))
+             (ok (and (probe-growth-ok? (cdr a0-p) (cdr a1-p)) (probe-growth-ok? (cdr f0-p) (cdr f1-p)) (fx= (len rows) 5) (fx> a0 0) (fx= a1 a0) (fx> f0 0) (fx= f1 f0) (fx> ap a0))))
         (modbus-result (cat "ssh_pkt_checked " opt " GC64K exact 0 B growth and planted control: 1/5000=" (str a0) "/" (str a1)
                             ", forged 1/5000=" (str f0) "/" (str f1) ", planted=" (str ap)) ok tally)))))
 
@@ -8567,15 +8570,15 @@
 ;; ALLOC_BYTES of one registered smtp_cmd_checked probe under GC64K. A missing
 ;; binary, a wrong completed-work stdout or a malformed stats line all give
 ;; -1, so none of them can pass an allocation comparison by accident.
-(def- smtp-probe-alloc ((bin str) (row (list str))) -> i64 (!io !fs-ro !exec)
-  (if (not (sh/exec-p bin)) -1
+(def- smtp-probe-alloc ((bin str) (row (list str))) -> (pair i64 str) (!io !fs-ro !exec)
+  (if (not (sh/exec-p bin)) (cons -1 "")
     (let ((r (sh/exec-timeout 60 nil
                (append (list bin "--gc-size" "65536" "--gc-stats" "--call") (cdr row)) "")))
       (if (and (equal (at r 1) (cat (car row) "\n")) (equal (probe-run-problem r (car row)) ""))
-        (sole-gc-stat (at r 2) "ALLOC_BYTES") -1))))
+        (cons (sole-gc-stat (at r 2) "ALLOC_BYTES") (at r 2)) (cons -1 "")))))
 
 ;; Run every probe row the table registers, in table order.
-(def- smtp-allocs ((bin str) (rows (list (list str)))) -> (list i64) (!io !fs-ro !exec)
+(def- smtp-allocs ((bin str) (rows (list (list str)))) -> (list (pair i64 str)) (!io !fs-ro !exec)
   (if (null rows) nil
     (let ((a (smtp-probe-alloc bin (car rows))))
       (cons a (smtp-allocs bin (cdr rows))))))
@@ -8589,13 +8592,13 @@
          (a (smtp-allocs bin rows))
          (missing (cat bin "-missing"))
          (_rm (sh/rm-rf missing))
-         (gone (smtp-probe-alloc missing (car rows)))
-         (ok (and (fx= (len a) 5) (fx> (nth 0 a) 0) (fx= (nth 1 a) (nth 0 a))
-                  (fx> (nth 2 a) 0) (fx= (nth 3 a) (nth 2 a))
-                  (fx> (nth 4 a) (nth 0 a)) (fx= gone -1))))
+         (gone (car (smtp-probe-alloc missing (car rows))))
+         (ok (and (probe-growth-ok? (cdr (nth 0 a)) (cdr (nth 1 a))) (probe-growth-ok? (cdr (nth 2 a)) (cdr (nth 3 a))) (fx= (len a) 5) (fx> (car (nth 0 a)) 0) (fx= (car (nth 1 a)) (car (nth 0 a)))
+                  (fx> (car (nth 2 a)) 0) (fx= (car (nth 3 a)) (car (nth 2 a)))
+                  (fx> (car (nth 4 a)) (car (nth 0 a))) (fx= gone -1))))
     (modbus-result (cat "smtp_cmd_checked " opt " GC64K every probe, exact 0 B growth: 0/10000="
-                        (str (nth 0 a)) "/" (str (nth 1 a)) ", forged 0/5000="
-                        (str (nth 2 a)) "/" (str (nth 3 a)) ", planted=" (str (nth 4 a))
+                        (str (car (nth 0 a))) "/" (str (car (nth 1 a))) ", forged 0/5000="
+                        (str (car (nth 2 a))) "/" (str (car (nth 3 a))) ", planted=" (str (car (nth 4 a)))
                         ", missing binary=" (str gone)) ok tally)))
 
 ;; One interleaved scaling shape at N and 4N, best of five alternating pairs.
