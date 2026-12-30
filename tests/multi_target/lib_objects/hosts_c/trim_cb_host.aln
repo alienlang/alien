@@ -1,0 +1,69 @@
+;;; tests/multi_target/lib_objects/hosts_c/trim_cb_host.aln -- Pure Alien host for the lib_thread_trim_test.aln
+;;; handle/ffi-callback wiring check: replaces the retired C host, which drove reentrant (export-c -> extern-c ->
+;;; ffi-callback) and direct (host -> ffi-callback) take-and-trap busy-handle poisoning plus the export-c :on-error
+;;; sentinel, printing "ERR_H_CB_OK". The host defines the exact c_reg_cb/c_call_cb symbols the fixture imports.
+;;; NOTE (adapted return channel, documented): the retired C host kept the callback address in a C global; Alien
+;;; hosts have no mutable globals under build-lib-host flags, so the fixture's reg-cb now returns the callback
+;;; address itself (host c_reg_cb echoes fn) instead of 1, and the host checks it nonzero and callable. Every call,
+;;; including the raw callback invocations, goes through the cs_x64.S callee-saved probe.
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+;; One-entry sym map for alien_last_error (the c_call_cb proxy cannot receive the full map, so it re-resolves;
+;; dlsym is idempotent and cheap).
+(def- err-map () -> (map str int) (!io !ffi) (h/syms (list "alien_last_error")))
+
+;; Registered by the library: echo the callback address (see module note).
+(def reg-cb ((fn int)) -> int !ffi fn)
+(export-c "c_reg_cb" reg-cb ((fn c-ptr)) -> i64)
+
+;; Called by the library with its own callback: invoke it through the probe and require the take-and-trap
+;; signature (return 0 + cb_take_boom in alien_last_error), returning 1 like the retired host.
+(def call-cb-proxy ((fn int) (hh int)) -> int (!io !ffi)
+  (if (and (= (h/pcall-ptr fn hh) 0) (h/last-err-has (err-map) "cb_take_boom")) 1 -101))
+(export-c "c_call_cb" call-cb-proxy ((fn c-ptr) (hh i64)) -> i64 :on-error -102)
+
+;; Handle validity helpers.
+(def- need-valid ((m (map str int)) (hh int) (want i64)) -> bool !ffi
+  (= (h/pcall m "c_h_valid" (list hh)) want))
+(def- need-free ((m (map str int)) (hh int)) -> bool !ffi (= (h/pcall m "c_h_free" (list hh)) 1))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "ERRH"
+    (let ((m (h/syms (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown"
+                           "alien_last_error" "c_mk" "c_reg_cb_init" "c_run_cb" "c_exp_take_boom"
+                           "c_h_valid" "c_h_free"))))
+      (and (= (h/life-int m "alien_lib_init") 0)
+           ;; 0. Registration echoes a nonzero callback address (adapted from `== 1` + global; see note).
+           (not (= (h/pcall m "c_reg_cb_init" nil) 0))
+           ;; 1. Reentrant export-c -> extern-c -> ffi-callback take-and-trap poisons the busy handle.
+           (let ((h1 (h/pcall m "c_mk" (list 128))))
+             (and (> h1 0)
+                  (need-valid m h1 1)
+                  (= (h/pcall m "c_run_cb" (list h1)) 1)
+                  (need-valid m h1 -1)
+                  (need-free m h1)
+                  ;; 2. Direct host -> ffi-callback take-and-trap poisons the busy handle.
+                  (let ((h2 (h/pcall m "c_mk" (list 128)))
+                        (gcb (h/pcall m "c_reg_cb_init" nil)))
+                    (and (> h2 0)
+                         (need-valid m h2 1)
+                         (not (= gcb 0))
+                         (= (h/pcall-ptr gcb h2) 0)
+                         (h/last-err-has m "cb_take_boom")
+                         (need-valid m h2 -1)
+                         (need-free m h2)
+                         ;; 3. export-c take-and-trap poisons the busy handle, :on-error sentinel -77.
+                         (let ((h3 (h/pcall m "c_mk" (list 128))))
+                           (and (> h3 0)
+                                (need-valid m h3 1)
+                                (= (h/pcall m "c_exp_take_boom" (list h3)) -77)
+                                (h/last-err-has m "exp_take_boom")
+                                (need-valid m h3 -1)
+                                (need-free m h3)
+                                (= (h/life-int m "alien_lib_thread_detach") 0)
+                                (= (h/life-int m "alien_lib_shutdown") 0)
+                                (progn (print "ERR_H_CB_OK") t)))))))))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

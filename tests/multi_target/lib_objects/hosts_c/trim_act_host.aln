@@ -1,0 +1,78 @@
+;;; tests/multi_target/lib_objects/hosts_c/trim_act_host.aln -- Pure Alien host for the lib_thread_trim_test.aln
+;;; actor sbin/pid check: replaces the retired C host, which verified actor sbin (subtag 144) first-trim reclaim and
+;;; pid (subtag 72) zero auto-trim GC against the globalized rt_lib_tc_key ThreadContext (offsets 69992 = LOS bytes,
+;;; 152 = major-GC count), printing "ACTOR_SBIN_PID_OK". ThreadContext words are read through pthread_getspecific
+;;; exactly like the retired harness (same numeric offsets). Every call goes through the cs_x64.S callee-saved probe.
+;;; Flat step functions (each returns 0 to continue or the retired harness's numeric code).
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+;; Export names.
+(def- act-names () -> (list str)
+  (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "alien_lib_thread_trim"
+        "rt_lib_tc_key" "a_pin_u8" "a_pin_sbin" "a_set_sbin" "a_pin_pid" "a_unpin"))
+
+;; 40 set rounds, each must return 1 (retired code 6 on any failure).
+(def- set-rounds ((m (map str int)) (hs4 int) (i int)) -> bool !ffi
+  (if (>= i 40) t (and (= (h/pcall m "a_set_sbin" (list hs4 7)) 1) (set-rounds m hs4 (+ i 1)))))
+
+;; Steps; m is the sym map.
+(def- act-s1 ((m (map str int))) -> int (!io !ffi)
+  (if (not (= (h/life-int m "alien_lib_init") 0))
+    1
+    (act-s2 m)))
+
+(def- act-s2 ((m (map str int))) -> int (!io !ffi)
+  (let ((hs (h/pcall m "a_pin_sbin" (list 16))))
+    (if (or (<= hs 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      2
+      (act-s3 m hs))))
+
+(def- act-s3 ((m (map str int)) (hs int)) -> int (!io !ffi)
+  (let ((los0 (h/tc-word m 69992 -1)) (mj0 (h/tc-word m 152 -1)))
+    (if (or (< los0 4194304) (not (= (h/pcall m "a_unpin" (list hs)) 0))
+            (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      3
+      (act-s4 m mj0))))
+
+(def- act-s4 ((m (map str int)) (mj0 int)) -> int (!io !ffi)
+  (let ((los1 (h/tc-word m 69992 -1)) (mj1 (h/tc-word m 152 -1)))
+    (if (or (not (= mj1 (+ mj0 1))) (not (= los1 0)))
+      4
+      (act-s5 m))))
+
+(def- act-s5 ((m (map str int))) -> int (!io !ffi)
+  (let ((p10 (h/pcall m "a_pin_u8" (list 10485760)))
+        (hp (h/pcall m "a_pin_pid" nil))
+        (hs4 (h/pcall m "a_pin_sbin" (list 7))))
+    (if (or (<= p10 0) (<= hp 0) (<= hs4 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      5
+      (act-s6 m p10 hp hs4))))
+
+(def- act-s6 ((m (map str int)) (p10 int) (hp int) (hs4 int)) -> int (!io !ffi)
+  (let ((mjp0 (h/tc-word m 152 -1)))
+    (cond
+      ((not (= (h/pcall m "a_unpin" (list hp)) 0)) 6)
+      ((not (set-rounds m hs4 0)) 6)
+      (t (act-s7 m p10 hs4 mjp0)))))
+
+(def- act-s7 ((m (map str int)) (p10 int) (hs4 int) (mjp0 int)) -> int (!io !ffi)
+  (let ((mjp1 (h/tc-word m 152 -1)))
+    (cond
+      ((not (= mjp1 mjp0)) 7)
+      ((or (not (= (h/pcall m "a_unpin" (list hs4)) 0))
+           (not (= (h/pcall m "a_unpin" (list p10)) 0))
+           (not (= (h/life-int m "alien_lib_thread_detach") 0)))
+       8)
+      (t 0))))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "ACT"
+    (let ((m (h/syms (act-names))))
+      (let ((rc (act-s1 m)))
+        (if (= rc 0)
+          (progn (print "ACTOR_SBIN_PID_OK") t)
+          (progn (print-err (cat "ACT fail=" (str rc))) nil))))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

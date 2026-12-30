@@ -1,0 +1,25 @@
+;;; tests/multi_target/lib_objects/hosts_c/trim_na_host.aln -- Pure Alien host for the lib_thread_trim_test.aln
+;;; no-alloc check: replaces the retired C host, which verified that a no-alloc scalar --lib preserves
+;;; alien_lib_thread_trim() == -1 before init, == 0 once attached, across a c_add1(41) == 42 call, then detaches,
+;;; shuts down, and prints "NOALLOC_OK". Every call goes through the cs_x64.S callee-saved probe.
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+;; Call trim and require rc.
+(def- need-trim ((m (map str int)) (want i64)) -> bool !ffi (= (h/pcall m "alien_lib_thread_trim" nil) want))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "NOALLOC"
+    (let ((m (h/syms (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown"
+                           "alien_lib_thread_trim" "c_add1"))))
+      (and (need-trim m -1)
+           (= (h/life-int m "alien_lib_init") 0)
+           (need-trim m 0)
+           (= (h/pcall m "c_add1" (list 41)) 42)
+           (need-trim m 0)
+           (= (h/life-int m "alien_lib_thread_detach") 0)
+           (= (h/life-int m "alien_lib_shutdown") 0)
+           (progn (print "NOALLOC_OK") t)))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

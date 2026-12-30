@@ -8,32 +8,143 @@
 
 (import sh :as sh)
 (import str :as s)
-(import mt_test_helpers :only (chk-full-detail find-qemu-local-bin run-tgt))
+(import ml.cabi_harness :as ch)
+(import mt_test_helpers :only (chk-full-detail find-qemu-local-bin run-tgt build-lib-host
+                               lib-host-link))
+
+;; True when SKIP must fail: --no-skip, ALIEN_NO_SKIP=1, or ALIEN_STRICT_TESTS=1 (plain CI never fails a skip).
+(def- w127-no-skip-strict-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+;; Wave-127 tally helpers: thread a (pass fail skip) list so skips count (chk-full-detail only counts pass/fail).
+;; dchk keeps chk-full-detail's detail strings; dskip counts a skip.
+(def- dchk ((st (list i64)) (ok bool) (msg str) (detail str)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) (list (+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
+    (progn (print-err (cat "  [FAIL] " msg " :: " detail))
+           (list (nth 0 st) (+ (nth 1 st) 1) (nth 2 st)))))
+
+(def- dskip ((st (list i64)) (msg str)) -> (list i64) !io
+  (progn (print (cat "  [SKIP] " msg)) (list (nth 0 st) (nth 1 st) (+ (nth 2 st) 1))))
+
+;; ->>-threading variant of dchk (the tally threads last): (dchk-apply ok msg detail st).
+(def- dchk-apply ((ok bool) (msg str) (detail str) (st (list i64))) -> (list i64) !io
+  (dchk st ok msg detail))
+
+;; True only when after added a failure over before. Comparing whole tallies would also fire on a
+;; PASS, which silently skipped every check behind the guard (66 PASS became 40 in the first round).
+(def- failed-p ((before (list i64)) (after (list i64))) -> bool (fx> (nth 1 after) (nth 1 before)))
+
+;; Element-wise merge of two (pass fail skip) tallies.
+(def- dmerge (a b) (list (+ (nth 0 a) (nth 0 b)) (+ (nth 1 a) (nth 1 b)) (+ (nth 2 a) (nth 2 b))))
+
+;; Resolve the C toolchain: invalid explicit CC fails loudly (returned as a message); absent toolchain skips.
+(def- resolve-cc () (!io !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (ch/cc-command)))))
+    (if (eq (at r 0) 'ok) (list t (at r 1)) (list nil (str (at r 1))))))
+
+;; --probe-cc mode: resolve and smoke-test the toolchain without building anything (used by the CC matrix).
+(def- probe-cc-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((r (resolve-cc)))
+    (cond
+      ((not (nth 0 r)) (progn (print-err (cat "CC_BAD " (nth 1 r))) 1))
+      ((null (nth 1 r)) (progn (print "CC_ABSENT no C compiler on PATH") 0))
+      (t
+       (let ((smoke (sh/exec-timeout 120 nil
+                     (append (nth 1 r) (list "-x" "c" "-c" "/dev/null" "-o" "/dev/null")) "")))
+       (if (fx= (at smoke 0) 0)
+         (progn (print (cat "CC_OK " (str (nth 1 r)))) 0)
+         (progn (print-err (cat "CC_BAD compiler smoke failed: " (str (nth 1 r)) " " (at smoke 2))) 1)))))))
+
+;; Invalid-CC matrix: each bad CC must fail the probe loudly while leaking no temp dirs.
+(def- cc-matrix (repo) (!io !fs !exec)
+  (let ((bad-vals (list "/bin/false" "no_such_cc_w127" "/no/such/w127-cc" "gcc 'unterminated")))
+    (cc-matrix-loop repo bad-vals (list 0 0 0))))
+
+(def- cc-matrix-loop (repo vals st) (!io !fs !exec)
+  (if (null vals)
+    st
+    (let* ((pat (cat (let ((t (sh/getenv "TMPDIR"))) (if (and (stringp t) (fx> (len t) 0)) t "/tmp"))
+                     "/alien-elf-diet.*"))
+           (before (sh/exec-cmd (list "/bin/sh" "-c" (cat "ls -dt " pat " 2>/dev/null | wc -l")) ""))
+           (r (sh/exec-cmd
+                  (append (list "/usr/bin/env" (cat "CC=" (car vals))
+                                 (cat repo "/build/alien-run") "--lib-dir" "lib"
+                                 "--lib-dir" "tests/multi_target"
+                                 (cat repo "/tests/multi_target/lib_objects/native_elf_diet_test.aln")
+                                 "--probe-cc")
+                           nil)
+                  ""))
+           (after (sh/exec-cmd (list "/bin/sh" "-c" (cat "ls -dt " pat " 2>/dev/null | wc -l")) "")))
+      (cc-matrix-loop repo (cdr vals)
+        (dchk st
+          (and (not (fx= (at r 0) 0)) (equal (s/trim (at before 1)) (s/trim (at after 1))))
+          (cat "invalid CC fails loudly (" (car vals) ")")
+          (cat "rc=" (str (at r 0)) " tmpdirs=" (s/trim (at before 1)) "->" (s/trim (at after 1))
+               " err=" (s/trim (at r 2))))))))
+
+;; Dual-arch --verify-ir on the new Pure Alien host driver (x86-64-linux runs; aarch64-linux compiles).
+(def- part-host-arch (tdir) (!io !fs !exec)
+  (let* ((a64 (sh/path-join tdir "diet_host_a64.o"))
+         (r (sh/exec-cmd (list "./build/alien" "--lib" "--lib-prefix" "h_" "--strict-types" "-O2"
+                                 "--verify-ir" "--lib-dir" "tests/multi_target/fixtures"
+                                 "--target" "aarch64-linux" "--file"
+                                 "tests/multi_target/lib_objects/hosts_c/diet_host.aln" "--out-obj" a64)
+                          "")))
+    (dchk (list 0 0 0) (and (fx= (at r 0) 0) (sh/file-p a64))
+      "Pure Alien host driver verifies clean IR on aarch64-linux too (--verify-ir)"
+      (cat "rc=" (str (at r 0)) " err=" (s/trim (at r 2))))))
+
+;; Planted-fault proof: a faulted diet_calc must fail the live check loudly (proves the check is live).
+(def- part-fault (tdir cc) (!io !fs !exec)
+  (if (null cc)
+    (dskip (list 0 0 0) "planted-fault proof: C compiler not found")
+    (let* ((fsrc (sh/path-join tdir "diet_fault.aln"))
+           (_w (write-file fsrc
+                  (cat "(def calc ((x f64)) -> f64 !try 0.0)\n"
+                       "(export-c \"diet_calc\" calc ((x f64)) -> f64)\n")))
+           (fobj (sh/path-join tdir "diet_fault.o"))
+           (c (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--file" fsrc "--out-obj" fobj) ""))
+           (ho (sh/path-join tdir "diet_fault_host.o"))
+           (built (and (fx= (at c 0) 0)
+                        (build-lib-host "x86-64-linux" "x86-64-linux"
+                                        "lib_objects/hosts_c/diet_host.aln" ho)))
+           (bin (sh/path-join tdir "diet_fault_bin"))
+           (lok (and built
+                      (fx= (at (sh/exec-cmd (lib-host-link cc "x86-64-linux" ho
+                                                           (list "-rdynamic" fobj "-lpthread" "-lm") bin)
+                                            "")
+                                 0)
+                             0))))
+      (if (not lok)
+        (dchk (list 0 0 0) nil "planted diet fault still builds and links" "link failed")
+        (let ((rr (sh/exec-cmd (list bin) "")))
+          (dchk (list 0 0 0)
+            (not (equal (first-line (s/trim (at rr 1))) "10.0"))
+            "planted diet_calc fault breaks the 10.0 line (live check detects it)"
+            (cat "rc=" (str (at rr 0)) " out=" (s/trim (at rr 1)))))))))
 
 ;; Compile `src` to x86-64 ELF (`--out-elf`) and check size ratchet + optional `--verify-ir`.
-(def- check-elf-ratchet ((alien str) (src str) (out str) (extra (list str)) (max-b i64) (label str) (fail i64)) -> i64 (!io !fs-ro !exec)
+(def- check-elf-ratchet ((alien str) (src str) (out str) (extra (list str)) (max-b i64) (label str) (fail (list i64))) -> (list i64) (!io !fs-ro !exec)
   (let* ((args (append (list alien) (append extra (list "--file" src "--out-elf" out))))
          (r (sh/exec-cmd args ""))
          (rc (at r 0))
          (sz (if (and (fx= rc 0) (sh/file-p out)) (sh/file-size out) -1)))
-    (chk-full-detail (and (fx= rc 0) (fx> sz 0) (fx<= sz max-b))
-      (cat label " (" (str sz) " B <= " (str max-b) " B)")
-      (cat "rc=" (str rc) " sz=" (str sz) " err=" (s/trim (at r 2)))
-      fail)))
+    (dchk fail (and (fx= rc 0) (fx> sz 0) (fx<= sz max-b)) (cat label " (" (str sz) " B <= " (str max-b) " B)") (cat "rc=" (str rc) " sz=" (str sz) " err=" (s/trim (at r 2))))))
 
 ;; Compile `src` to a `--lib` object for `tgt` and verify its byte-size ratchet.
-(def- check-obj-ratchet ((alien str) (src str) (out str) (tgt str) (max-b i64) (label str) (fail i64)) -> i64 (!io !fs-ro !exec)
+(def- check-obj-ratchet ((alien str) (src str) (out str) (tgt str) (max-b i64) (label str) (fail (list i64))) -> (list i64) (!io !fs-ro !exec)
   (let* ((r (sh/exec-cmd (list alien "-O2" "--lib" "--target" tgt "--file" src "--out-obj" out) ""))
          (rc (at r 0))
          (sz (if (and (fx= rc 0) (sh/file-p out)) (sh/file-size out) -1)))
-    (chk-full-detail (and (fx= rc 0) (fx> sz 0) (fx<= sz max-b))
-      (cat label " (" (str sz) " B <= " (str max-b) " B)")
-      (cat "rc=" (str rc) " sz=" (str sz) " err=" (s/trim (at r 2)))
-      fail)))
+    (dchk fail (and (fx= rc 0) (fx> sz 0) (fx<= sz max-b)) (cat label " (" (str sz) " B <= " (str max-b) " B)") (cat "rc=" (str rc) " sz=" (str sz) " err=" (s/trim (at r 2))))))
 
 ;; Build `src` for x86-64 (`-O1`, `-O2 --verify-ir`) and AArch64 (`-O2`), verifying exact `want-out` & exit `want-rc`.
 (def- check-hostile-parity ((alien str) (qemu any) (tdir str) (tag str) (src-text str) (caps-none bool)
-                            (want-rc i64) (want-out str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+                            (want-rc i64) (want-out str) (fail (list i64))) -> (list i64) (!io !fs-ro !fs !exec)
   (let* ((src (sh/path-join tdir (cat tag ".aln")))
          (_w (write-file src src-text))
          (bx1 (sh/path-join tdir (cat tag "_x64_o1")))
@@ -43,27 +154,18 @@
          (rx1 (sh/exec-cmd (append (list alien "-O1") (append cfl (list "--file" src "--out-elf" bx1))) ""))
          (rx2 (sh/exec-cmd (append (list alien "-O2" "--verify-ir") (append cfl (list "--file" src "--out-elf" bx2))) ""))
          (ra2 (sh/exec-cmd (append (list alien "-O2" "--target" "aarch64-linux") (append cfl (list "--file" src "--out-elf" ba2))) ""))
-         (f1 (chk-full-detail (and (fx= (at rx1 0) 0) (fx= (at rx2 0) 0) (fx= (at ra2 0) 0))
-               (cat tag ": compile -O1, -O2 --verify-ir, aarch64-linux -O2")
-               (cat "x1=" (s/trim (at rx1 2)) " x2=" (s/trim (at rx2 2)) " a2=" (s/trim (at ra2 2)))
-               fail)))
-    (if (not (fx= f1 fail))
+         (f1 (dchk fail (and (fx= (at rx1 0) 0) (fx= (at rx2 0) 0) (fx= (at ra2 0) 0)) (cat tag ": compile -O1, -O2 --verify-ir, aarch64-linux -O2") (cat "x1=" (s/trim (at rx1 2)) " x2=" (s/trim (at rx2 2)) " a2=" (s/trim (at ra2 2))))))
+    (if (failed-p fail f1)
       f1
       (let* ((e1 (run-tgt bx1 nil nil))
              (e2 (run-tgt bx2 nil nil))
-             (f2 (chk-full-detail (and (fx= (at e1 0) want-rc) (equal (s/trim (at e1 1)) want-out)
-                           (fx= (at e2 0) want-rc) (equal (s/trim (at e2 1)) want-out))
-                   (cat tag ": x86-64 -O1 == -O2 output (" want-out ")")
-                   (cat "o1=(" (str (at e1 0)) "," (s/trim (at e1 1)) "," (s/trim (at e1 2)) ") o2=("
-                     (str (at e2 0)) "," (s/trim (at e2 1)) "," (s/trim (at e2 2)) ")")
-                   f1)))
+             (f2 (dchk f1 (and (fx= (at e1 0) want-rc) (equal (s/trim (at e1 1)) want-out)
+                           (fx= (at e2 0) want-rc) (equal (s/trim (at e2 1)) want-out)) (cat tag ": x86-64 -O1 == -O2 output (" want-out ")") (cat "o1=(" (str (at e1 0)) "," (s/trim (at e1 1)) "," (s/trim (at e1 2)) ") o2=("
+                     (str (at e2 0)) "," (s/trim (at e2 1)) "," (s/trim (at e2 2)) ")"))))
         (if (stringp qemu)
           (let ((ea (run-tgt ba2 nil qemu)))
-            (chk-full-detail (and (fx= (at ea 0) want-rc) (equal (s/trim (at ea 1)) want-out))
-              (cat tag ": AArch64 qemu-aarch64 parity (" want-out ")")
-              (cat "a64=(" (str (at ea 0)) "," (s/trim (at ea 1)) "," (s/trim (at ea 2)) ")")
-              f2))
-          (progn (print (cat "  [SKIP] " tag " AArch64 run: qemu-aarch64 not found")) f2))))))
+            (dchk f2 (and (fx= (at ea 0) want-rc) (equal (s/trim (at ea 1)) want-out)) (cat tag ": AArch64 qemu-aarch64 parity (" want-out ")") (cat "a64=(" (str (at ea 0)) "," (s/trim (at ea 1)) "," (s/trim (at ea 2)) ")")))
+          (dskip f2 (cat tag " AArch64 run: qemu-aarch64 not found")))))))
 
 ;; Hostile fixture 1: quoted floats `#(1.5 2.5)`, NaN self-inequality, static +inf, raw f64/i64 structs.
 (def- hostile-floats-src () -> str
@@ -206,7 +308,7 @@
        "    0))\n"))
 
 ;; Compile and run cross-process node messaging (`recv` with no float/vec/map code) on `tag` (`qemu` nil for x86-64).
-(def- check-node-wire-one ((alien str) (qemu any) (tdir str) (tag str) (tgt-flags (list str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+(def- check-node-wire-one ((alien str) (qemu any) (tdir str) (tag str) (tgt-flags (list str)) (fail (list i64))) -> (list i64) (!io !fs-ro !fs !exec)
   (let* ((pfile (sh/path-join tdir (cat "nport_" tag ".txt")))
          (rsrc (sh/path-join tdir (cat "nrecv_" tag ".aln")))
          (ssrc (sh/path-join tdir (cat "nsend_" tag ".aln")))
@@ -216,14 +318,11 @@
          (_w2 (write-file ssrc (node-wire-send-src pfile)))
          (cr (sh/exec-cmd (append (list alien "-O2") (append tgt-flags (list "--file" rsrc "--out-elf" rbin))) ""))
          (cs (sh/exec-cmd (append (list alien "-O2") (append tgt-flags (list "--file" ssrc "--out-elf" sbin))) ""))
-         (f1 (chk-full-detail (and (fx= (at cr 0) 0) (fx= (at cs 0) 0))
-               (cat "node-wire (" tag "): compile recv + send")
-               (cat "recv=" (s/trim (at cr 2)) " send=" (s/trim (at cs 2)))
-               fail)))
+         (f1 (dchk fail (and (fx= (at cr 0) 0) (fx= (at cs 0) 0)) (cat "node-wire (" tag "): compile recv + send") (cat "recv=" (s/trim (at cr 2)) " send=" (s/trim (at cs 2))))))
     (cond
-      ((not (fx= f1 fail)) f1)
+      ((failed-p fail f1) f1)
       ((and (not (null tgt-flags)) (not (stringp qemu)))
-       (progn (print (cat "  [SKIP] node-wire (" tag ") run: qemu-aarch64 not found")) f1))
+       (dskip f1 (cat "node-wire (" tag ") run: qemu-aarch64 not found")))
       (t
        (let* ((pfx (if (stringp qemu) (cat "\"" qemu "\" ") ""))
               (sh-cmd (cat "export ALIEN_NODE_COOKIE=0123456789abcdef; "
@@ -233,13 +332,10 @@
                            pfx "\"" sbin "\" >/dev/null 2>> \"" pfile ".err\"; "
                            "wait $RPID; RC=$?; cat \"" pfile ".out\"; exit $RC"))
               (rr (sh/exec-cmd (list "/bin/sh" "-c" sh-cmd) "")))
-         (chk-full-detail (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "WIRE_OK"))
-           (cat "node-wire (" tag "): received float/f64-vec/map exact parity")
-           (cat "rc=" (str (at rr 0)) " out=" (s/trim (at rr 1)) " err=" (s/trim (at rr 2)))
-           f1))))))
+         (dchk f1 (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "WIRE_OK")) (cat "node-wire (" tag "): received float/f64-vec/map exact parity") (cat "rc=" (str (at rr 0)) " out=" (s/trim (at rr 1)) " err=" (s/trim (at rr 2)))))))))
 
 ;; Verify `--acr --target aarch64-linux` compiles without duplicate labels and runs under `qemu-aarch64`.
-(def- check-acr-a64-hostile ((alien str) (qemu any) (tdir str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+(def- check-acr-a64-hostile ((alien str) (qemu any) (tdir str) (fail (list i64))) -> (list i64) (!io !fs-ro !fs !exec)
   (let* ((s1 (sh/path-join tdir "acr_a64_42.aln"))
          (s2 (sh/path-join tdir "acr_a64_par.aln"))
          (b1 (sh/path-join tdir "acr_a64_42"))
@@ -257,29 +353,66 @@
                      "    (if (and (= m 77) (equal pm '(4 9 16)) (= pl 42)) \"ACR_A64_OK\" \"ACR_A64_BAD\")))\n")))
          (c1 (sh/exec-cmd (list alien "--acr" "--target" "aarch64-linux" "-O2" "--file" s1 "--out-elf" b1) ""))
          (c2 (sh/exec-cmd (list alien "--acr" "--target" "aarch64-linux" "-O2" "--file" s2 "--out-elf" b2) ""))
-         (f1 (chk-full-detail (and (fx= (at c1 0) 0) (fx= (at c2 0) 0))
-               "--acr --target aarch64-linux compiles bare 42 + spawn/pmap/par-let"
-               (cat "c1=" (s/trim (at c1 2)) " c2=" (s/trim (at c2 2)))
-               fail)))
+         (f1 (dchk fail (and (fx= (at c1 0) 0) (fx= (at c2 0) 0)) "--acr --target aarch64-linux compiles bare 42 + spawn/pmap/par-let" (cat "c1=" (s/trim (at c1 2)) " c2=" (s/trim (at c2 2))))))
     (cond
-      ((not (fx= f1 fail)) f1)
+      ((failed-p fail f1) f1)
       ((not (stringp qemu))
-       (progn (print "  [SKIP] --acr --target aarch64-linux run: qemu-aarch64 not found") f1))
+       (dskip f1 "--acr --target aarch64-linux run: qemu-aarch64 not found"))
       (t
        (let ((r1 (run-tgt b1 '("--call" "main") qemu))
              (r2 (run-tgt b2 '("--call" "main") qemu)))
          (->> f1
-           (chk-full-detail (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) "42"))
+           (dchk-apply (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) "42"))
              "--acr aarch64 qemu-aarch64 bare 42" (cat (str (at r1 0)) " " (s/trim (at r1 1))))
-           (chk-full-detail (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "\"ACR_A64_OK\""))
+           (dchk-apply (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "\"ACR_A64_OK\""))
              "--acr aarch64 qemu-aarch64 spawn/pmap/par-let" (cat (str (at r2 0)) " " (s/trim (at r2 1))))))))))
 
-;; Hostile fixture 5: `--lib` `export-c` with floats, quoted floats, `with-arena`, and `xa-try`, linked with host C.
-(def- check-lib-hostile ((alien str) (tdir str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+;; First output line (the result line; the host's TAP marker follows it).
+(def- first-line (out) (!io)
+  (let ((ls (s/split-lines out))) (if (null ls) "" (car ls))))
+
+;; C99 header-API pin: #include "lib_hostile.h" and bind every lifecycle + user export to its fixed
+;; function-pointer prototype, so a renamed or re-typed declaration fails the compile.
+(def- hostile-pin-c-src () -> str
+  (cat
+    "#include \"lib_hostile.h\"\n"
+    "uint32_t (*p1)(void) = &alien_abi_version;\n"
+    "int32_t (*p2)(void) = &alien_lib_init;\n"
+    "int32_t (*p3)(void) = &alien_lib_thread_detach;\n"
+    "int64_t (*p4)(void) = &alien_lib_thread_trim;\n"
+    "int32_t (*p5)(void) = &alien_lib_shutdown;\n"
+    "const char * (*p6)(void) = &alien_last_error;\n"
+    "int32_t (*p7)(ExtBytesRegistry *, size_t, uint32_t) = &alien_ext_bytes_registry_init;\n"
+    "int32_t (*p8)(ExtBytesRegistry *) = &alien_ext_bytes_bind_registry;\n"
+    "int32_t (*p9)(void) = &alien_ext_bytes_disable_host_reg;\n"
+    "int32_t (*p10)(uint64_t) = &alien_ext_bytes_set_va_cap;\n"
+    "int32_t (*p11)(uint64_t, uint64_t *) = &alien_ext_bytes_va_reserve;\n"
+    "int32_t (*p12)(uint64_t) = &alien_ext_bytes_va_release;\n"
+    "int32_t (*p13)(uint64_t, uint64_t, uint64_t) = &alien_ext_bytes_va_quarantine_raw;\n"
+    "int64_t (*p14)(const void *, size_t, uint64_t, uint32_t, uint64_t) = &alien_ext_bytes_register;\n"
+    "int32_t (*p15)(int64_t) = &alien_ext_bytes_pin;\n"
+    "int32_t (*p16)(int64_t) = &alien_ext_bytes_unpin;\n"
+    "int32_t (*p17)(int64_t) = &alien_ext_bytes_revoke;\n"
+    "int32_t (*p18)(uint64_t, uint32_t) = &alien_ext_bytes_force_revoke_tag;\n"
+    "int32_t (*p19)(uint32_t) = &alien_ext_bytes_force_revoke_thread;\n"
+    "double (*p20)(double) = &diet_calc;\n"))
+
+;; Compile the C99 pin TU: write the pin source beside the header and build it as strict C99.
+(def- hostile-pin-compile (cc (tdir str)) (!fs !fs-ro !exec)
+  (let* ((pin-c (sh/path-join tdir "hostile_pin.c"))
+         (_w (write-file pin-c (hostile-pin-c-src)))
+         (out (sh/path-join tdir "hostile_pin.o")))
+    (sh/exec-cmd (append cc (list "-std=c99" "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror"
+                                 "-I" tdir "-x" "c" "-c" pin-c "-o" out))
+                 "")))
+
+;; Hostile fixture 5: `--lib` `export-c` with floats, quoted floats, `with-arena`, and `xa-try`, driven by the
+;; Pure Alien host tests/multi_target/lib_objects/hosts_c/diet_host.aln (retired C driver replaced; it called
+;; alien_lib_init, checked diet_calc(6.0) == 10.0, detached, shut down, and printed "10.0"). Zero C lines remain.
+(def- check-lib-hostile ((alien str) (tdir str) cc (fail (list i64))) -> (list i64) (!io !fs-ro !fs !exec)
   (let* ((src (sh/path-join tdir "lib_hostile.aln"))
          (obj (sh/path-join tdir "lib_hostile.o"))
          (hdr (sh/path-join tdir "lib_hostile.h"))
-         (csrc (sh/path-join tdir "lib_driver.c"))
          (bin (sh/path-join tdir "lib_driver"))
          (_w1 (write-file src
                 (cat "(def calc ((x f64)) -> f64 !try\n"
@@ -289,32 +422,46 @@
                      "    (if (eq (at r 0) 'err) (f64+ a (at q 1)) -1.0)))\n"
                      "(export-c \"diet_calc\" calc ((x f64)) -> f64)\n")))
          (rb (sh/exec-cmd (list alien "-O2" "--lib" "--emit-header" hdr "--file" src "--out-obj" obj) ""))
-         (f1 (chk-full-detail (and (fx= (at rb 0) 0) (sh/file-p obj)) "hostile --lib f64/quote/arena/xa-try compiles" (s/trim (at rb 2)) fail))
-         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+         (f1 (dchk fail (and (fx= (at rb 0) 0) (sh/file-p obj)) "hostile --lib f64/quote/arena/xa-try compiles" (s/trim (at rb 2))))
+         (ho (sh/path-join tdir "diet_host.o"))
+         (hc (if (or (null cc) (failed-p fail f1))
+                 (vec 1 "" "no cc")
+                 (sh/exec-cmd (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wstrict-prototypes"
+                                               "-x" "c" "-fsyntax-only" hdr)) "")))
+         (f2 (cond ((failed-p fail f1) f1)
+                   ((null cc) (dskip f1 "lib_hostile.h C11 header compile: C compiler not found"))
+                   (t (dchk f1 (fx= (at hc 0) 0)
+                        "lib_hostile.h compiles as strict C11 (every declaration checked by the C compiler)"
+                        (cat "rc=" (str (at hc 0)) " err=" (s/trim (at hc 2)))))))
+         (hp (if (or (null cc) (failed-p fail f1) (failed-p fail f2))
+                 (vec 1 "" "no cc")
+                 (hostile-pin-compile cc tdir)))
+         (f2p (cond ((failed-p fail f1) f2)
+                    ((failed-p fail f2) f2)
+                    ((null cc) (dskip f2 "lib_hostile.h C99 API pin: C compiler not found"))
+                    (t (dchk f2 (fx= (at hp 0) 0)
+                         "lib_hostile.h C99 API pin (every lifecycle + diet_calc(double) prototype matches)"
+                         (cat "rc=" (str (at hp 0)) " err=" (s/trim (at hp 2)))))))
+         (built (and (not (failed-p fail f1))
+                      (not (failed-p fail f2p))
+                      (not (null cc))
+                      (build-lib-host "x86-64-linux" "x86-64-linux" "lib_objects/hosts_c/diet_host.aln" ho))))
     (cond
-      ((not (fx= f1 fail)) f1)
-      ((null cc) (progn (print "  [SKIP] hostile --lib link & run: cc not found") f1))
+      ((failed-p fail f1) f2p)
+      ((failed-p fail f2p) f2p)
+      ((null cc) (dskip f2p "hostile --lib link & run: C compiler not found"))
+      ((not built) (dchk f2p nil "hostile Pure Alien host builds" "host build failed"))
       (t
-       (let* ((_w2 (write-file csrc
-                     (cat "#include <stdio.h>\n"
-                          "#include \"lib_hostile.h\"\n"
-                          "int main(void) {\n"
-                          "  if (alien_lib_init() != 0) return 2;\n"
-                          "  double v = diet_calc(6.0);\n"
-                          "  alien_lib_thread_detach();\n"
-                          "  alien_lib_shutdown();\n"
-                          "  printf(\"%.1f\\n\", v);\n"
-                          "  return (v == 10.0) ? 0 : 3;\n"
-                          "}\n")))
-              (rc (sh/exec-cmd (list cc "-O2" "-I" tdir csrc obj "-lpthread" "-lm" "-o" bin) ""))
+       (let* ((rc (sh/exec-cmd (lib-host-link cc "x86-64-linux" ho
+                                              (list "-rdynamic" obj "-lpthread" "-lm") bin)
+                                ""))
               (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list bin) "") rc)))
-         (chk-full-detail (and (fx= (at rc 0) 0) (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "10.0"))
-           "hostile --lib C link & run (f64 + #(1.5 2.5) + with-arena + xa-try = 10.0)"
-           (cat "cc=" (s/trim (at rc 2)) " run=(" (str (at rr 0)) "," (s/trim (at rr 1)) ")")
-           f1))))))
+         (dchk f2p (and (fx= (at rc 0) 0) (fx= (at rr 0) 0) (equal (first-line (s/trim (at rr 1))) "10.0"))
+           "hostile --lib Pure Alien host link & run (f64 + #(1.5 2.5) + with-arena + xa-try = 10.0)"
+           (cat "cc=" (s/trim (at rc 2)) " run=(" (str (at rr 0)) "," (s/trim (at rr 1)) ")")))))))
 
 ;; Run all binary-size ratchets across x86-64 ELF, AArch64 ELF, Linux/Apple/Win64 objects, and `mini_alien`.
-(def- run-size-ratchets ((repo str) (alien str) (qemu any) (tdir str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+(def- run-size-ratchets ((repo str) (alien str) (qemu any) (tdir str) (fail (list i64))) -> (list i64) (!io !fs-ro !fs !exec)
   (let* ((b42c-src (sh/path-join tdir "bare42_cli.aln"))
          (hel-src (sh/path-join tdir "hello_cli.aln"))
          (b42-src (sh/path-join tdir "bare42_main.aln"))
@@ -354,11 +501,11 @@
          (rm1 (run-tgt mini-o1 (list "eval-symbolic" wl-src) nil))
          (rm2 (run-tgt mini-o2 (list "eval-symbolic" wl-src) nil))
          (f2 (->> f1
-               (chk-full-detail (fx= (at r42 0) 42) "bare42_cli x86-64 exits 42" (str (at r42 0)))
-               (chk-full-detail (and (fx= (at rg 0) 0) (equal (s/trim (at rg 1)) "42")
+               (dchk-apply (fx= (at r42 0) 42) "bare42_cli x86-64 exits 42" (str (at r42 0)))
+               (dchk-apply (and (fx= (at rg 0) 0) (equal (s/trim (at rg 1)) "42")
                          (s/contains (at rg 2) "{\"profile\":") (s/contains (at rg 2) "GC_COLLECTIONS="))
                  "bare42 generic CLI --call/--profile-json/--gc-stats" (cat (at rg 1) " / " (at rg 2)))
-               (chk-full-detail (and (fx= (at rm1 0) 0) (fx= (at rm2 0) 0)
+               (dchk-apply (and (fx= (at rm1 0) 0) (fx= (at rm2 0) 0)
                          (equal (s/trim (at rm1 1)) (s/trim (at rm2 1)))
                          (s/starts-with (s/trim (at rm1 1)) "EVAL "))
                  "mini_alien -O1 == -O2 eval-symbolic parity" (cat (s/trim (at rm1 1)) " vs " (s/trim (at rm2 1)))))))
@@ -366,10 +513,10 @@
       (let ((ra42 (run-tgt b42c-a nil qemu))
             (rma (run-tgt mini-a64 (list "eval-symbolic" wl-src) qemu)))
         (->> f2
-          (chk-full-detail (fx= (at ra42 0) 42) "bare42_cli AArch64 qemu-aarch64 exits 42" (str (at ra42 0)))
-          (chk-full-detail (and (fx= (at rma 0) 0) (equal (s/trim (at rma 1)) (s/trim (at rm2 1))))
+          (dchk-apply (fx= (at ra42 0) 42) "bare42_cli AArch64 qemu-aarch64 exits 42" (str (at ra42 0)))
+          (dchk-apply (and (fx= (at rma 0) 0) (equal (s/trim (at rma 1)) (s/trim (at rm2 1))))
             "mini_alien AArch64 == x86-64 eval-symbolic parity" (s/trim (at rma 1)))))
-      (progn (print "  [SKIP] AArch64 bare42_cli / mini_alien run: qemu-aarch64 not found") f2))))
+      (dskip f2 "AArch64 bare42_cli / mini_alien run: qemu-aarch64 not found"))))
 
 ;; Return the hex address of exact symbol `sym` in `nm` output lines `ls`, or `""` when absent.
 (def- nm-sym-addr ((ls (list str)) (sym str)) -> str
@@ -383,22 +530,16 @@
         (nm-sym-addr (cdr ls) sym)))))
 
 ;; Compile `src` at `-O2 -g`, verify `rt_w1n_fmt_u64_long` cold (`_diet`) vs hot (LUT `d16`/`d20`) linkage, and run `--call main`.
-(def- check-o2-fmt-sym-one ((alien str) (nm-bin any) (tdir str) (tag str) (src str) (want-hot bool) (want-out str) (fail i64)) -> i64 (!io !fs-ro !exec)
+(def- check-o2-fmt-sym-one ((alien str) (nm-bin any) (tdir str) (tag str) (src str) (want-hot bool) (want-out str) (fail (list i64))) -> (list i64) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tdir (cat "fmt_" tag)))
          (rc (sh/exec-cmd (list alien "-O2" "-g" "--file" src "--out-elf" bin) ""))
-         (f1 (chk-full-detail (and (fx= (at rc 0) 0) (sh/file-p bin))
-               (cat tag ": compile -O2 -g")
-               (s/trim (at rc 2))
-               fail)))
-    (if (not (fx= f1 fail))
+         (f1 (dchk fail (and (fx= (at rc 0) 0) (sh/file-p bin)) (cat tag ": compile -O2 -g") (s/trim (at rc 2)))))
+    (if (failed-p fail f1)
       f1
       (let* ((rr (run-tgt bin '("--call" "main") nil))
-             (f2 (chk-full-detail (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) want-out))
-                   (cat tag ": -O2 -g output parity")
-                   (cat "rc=" (str (at rr 0)) " out=" (s/trim (at rr 1)) " want=" want-out)
-                   f1)))
+             (f2 (dchk f1 (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) want-out)) (cat tag ": -O2 -g output parity") (cat "rc=" (str (at rr 0)) " out=" (s/trim (at rr 1)) " want=" want-out))))
         (if (not (stringp nm-bin))
-          (progn (print (cat "  [SKIP] " tag " symbol check: nm not found")) f2)
+          (dskip f2 (cat tag " symbol check: nm not found"))
           (let* ((rn (sh/exec-cmd (list nm-bin bin) ""))
                  (ls (s/split-lines (at rn 1)))
                  (a-long (nm-sym-addr ls "rt_w1n_fmt_u64_long"))
@@ -410,14 +551,11 @@
                                 (not (equal a-d16 "")) (not (equal a-d20 "")))
                            (and (not (equal a-diet "")) (or (equal a-long "") (equal a-long a-diet))
                                 (equal a-d16 "") (equal a-d20 "")))))
-            (chk-full-detail (and (fx= (at rn 0) 0) sym-ok)
-              (cat tag ": -O2 linked u64 formatter (" (if want-hot "hot LUT + d16/d20" "cold _diet only") ")")
-              (cat "rc=" (str (at rn 0)) " long=" a-long " diet=" a-diet " d16=" a-d16 " d20=" a-d20)
-              f2)))))))
+            (dchk f2 (and (fx= (at rn 0) 0) sym-ok) (cat tag ": -O2 linked u64 formatter (" (if want-hot "hot LUT + d16/d20" "cold _diet only") ")") (cat "rc=" (str (at rn 0)) " long=" a-long " diet=" a-diet " d16=" a-d16 " d20=" a-d20))))))))
 
 ;; Verify `-O2` cold-vs-hot `rt_w1n_fmt_u64_long` selection on `rt_o2_cold_fmt_iso`, `rt_o2_veclit_fmt_sel`,
 ;; hot `catch-return`, tail `and`/`or` vs non-tail cold `and`/`or`, and empty-bodied `case`.
-(def- check-o2-fmt-lut-sel ((repo str) (alien str) (tdir str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+(def- check-o2-fmt-lut-sel ((repo str) (alien str) (tdir str) (fail (list i64))) -> (list i64) (!io !fs-ro !fs !exec)
   (let* ((nm-bin (or (sh/which "nm") (sh/which "llvm-nm")))
          (cold-src (sh/path-join repo "tests/regress/runtime/strings_maps_and_bigints/rt_o2_cold_fmt_iso.aln"))
          (hot-src (sh/path-join repo "tests/regress/runtime/strings_maps_and_bigints/rt_o2_veclit_fmt_sel.aln"))
@@ -473,32 +611,52 @@
       (check-o2-fmt-sym-one alien nm-bin tdir "o2_case_empty_hot_fmt" case-empty-hot-src t "27"))))
 
 ;; Entry point: execute size ratchets and hostile soundness checks inside a private scratch directory.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
-  (let* ((cwd (sh/cwd))
-         (repo (sh/getenv-or "ALIEN_REPO" (if (null cwd) "." cwd)))
-         (alien (sh/path-join repo "build/alien"))
-         (qemu (find-qemu-local-bin))
-         (tmp0 (sh/getenv-or "TMPDIR" "/tmp"))
-         (mk (sh/exec-cmd (list "mktemp" "-d" "-p" (if (equal tmp0 "") "/tmp" tmp0) "alien-elf-diet.XXXXXX") ""))
-         (tdir (s/trim (at mk 1))))
-    (cond
-      ((not (sh/exec-p alien)) (print (cat "FAIL: missing compiler CLI " alien)) 1)
-      ((or (not (fx= (at mk 0) 0)) (equal tdir "")) (print "FAIL: mktemp failed") 1)
-      (t
-       (print "=== Native Static ELF64 / AArch64 / Object Diet & Hostile Soundness Suite ===")
-       (let* ((f1 (run-size-ratchets repo alien qemu tdir 0))
-              (f2 (check-hostile-parity alien qemu tdir "hostile_floats" (hostile-floats-src) nil 0 "FLOATS_OK" f1))
-              (f3 (check-hostile-parity alien qemu tdir "hostile_closures" (hostile-closures-src) nil 0 "CLOSURES_OK" f2))
-              (f4 (check-hostile-parity alien qemu tdir "hostile_poly" (hostile-poly-src) nil 0 "POLY_OK" f3))
-              (f5 (check-hostile-parity alien qemu tdir "hostile_par_arena" (hostile-par-arena-src) nil 0 "PAR_ARENA_OK" f4))
-              (f5b (check-hostile-parity alien qemu tdir "hostile_pmap_vec_only" (hostile-pmap-vec-only-src) nil 0 "PMAPV_OK" f5))
-              (f5c (check-hostile-parity alien qemu tdir "hostile_qvec_min" (hostile-qvec-min-src) nil 0
-                     "#(1 2)\n(1 #(2 3) \"s\")\n((a . #(1)) (b . #(2)))\n#(|.| 1)" f5b))
-              (f5d (check-node-wire-one alien nil tdir "x64" nil f5c))
-              (f5e (check-node-wire-one alien qemu tdir "a64" '("--target" "aarch64-linux") f5d))
-              (f5f (check-acr-a64-hostile alien qemu tdir f5e))
-              (f6 (check-lib-hostile alien tdir f5f))
-              (f7 (check-o2-fmt-lut-sel repo alien tdir f6))
-              (_rm (sh/exec-cmd (list "rm" "-rf" "--" tdir) "")))
-         (print (cat "=== native_elf_diet_test: FAIL=" (str f7) " ==="))
-         (if (fx= f7 0) 0 1))))))
+;; --probe-cc answers the toolchain matrix (no temp dir is created, so nothing can leak).
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (if (not (null (member "--probe-cc" (sys-argv))))
+    (probe-cc-main)
+    (let* ((cwd (sh/cwd))
+           (repo (sh/getenv-or "ALIEN_REPO" (if (null cwd) "." cwd)))
+           (alien (sh/path-join repo "build/alien")))
+      (if (not (sh/exec-p alien))
+        (progn (print (cat "FAIL: missing compiler CLI " alien)) 1)
+        (sh/with-temp-dir "alien-elf-diet."
+          (lambda ((tdir str)) -> i64
+            (real-body repo alien tdir)))))))
+
+;; Body of the suite inside the scratch directory.
+(def- real-body ((repo str) (alien str) (tdir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((qemu (find-qemu-local-bin)) (ccr (resolve-cc)))
+    (if (not (nth 0 ccr))
+      (progn
+        (print-err (cat "FAIL: explicit CC is invalid: " (nth 1 ccr)))
+        (print "=== native_elf_diet_test: FAIL=1 (bad CC, no temp dir leaked) ===")
+        1)
+      (let ((cc (nth 1 ccr)))
+        (print "=== Native Static ELF64 / AArch64 / Object Diet & Hostile Soundness Suite ===")
+        (real-checks repo alien qemu tdir cc)))))
+
+;; All checks, threading the (pass fail skip) tally.
+(def- real-checks ((repo str) (alien str) (qemu any) (tdir str) cc) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((z (list 0 0 0))
+           (f1 (run-size-ratchets repo alien qemu tdir z))
+           (f2 (check-hostile-parity alien qemu tdir "hostile_floats" (hostile-floats-src) nil 0 "FLOATS_OK" f1))
+           (f3 (check-hostile-parity alien qemu tdir "hostile_closures" (hostile-closures-src) nil 0 "CLOSURES_OK" f2))
+           (f4 (check-hostile-parity alien qemu tdir "hostile_poly" (hostile-poly-src) nil 0 "POLY_OK" f3))
+           (f5 (check-hostile-parity alien qemu tdir "hostile_par_arena" (hostile-par-arena-src) nil 0 "PAR_ARENA_OK" f4))
+           (f5b (check-hostile-parity alien qemu tdir "hostile_pmap_vec_only" (hostile-pmap-vec-only-src) nil 0 "PMAPV_OK" f5))
+           (f5c (check-hostile-parity alien qemu tdir "hostile_qvec_min" (hostile-qvec-min-src) nil 0
+                  "#(1 2)\n(1 #(2 3) \"s\")\n((a . #(1)) (b . #(2)))\n#(|.| 1)" f5b))
+           (f5d (check-node-wire-one alien nil tdir "x64" nil f5c))
+           (f5e (check-node-wire-one alien qemu tdir "a64" '("--target" "aarch64-linux") f5d))
+           (f5f (check-acr-a64-hostile alien qemu tdir f5e))
+           (f6 (check-lib-hostile alien tdir cc f5f))
+           (f7 (check-o2-fmt-lut-sel repo alien tdir f6))
+           (f8 (dmerge f7 (part-host-arch tdir)))
+           (f9 (dmerge f8 (part-fault tdir cc)))
+           (f10 (dmerge f9 (cc-matrix repo)))
+           (strict (w127-no-skip-strict-p)))
+    (print (cat "=== native_elf_diet_test: PASS=" (str (nth 0 f10)) " FAIL=" (str (nth 1 f10))
+                 " SKIP=" (str (nth 2 f10))
+                 (if (and strict (fx> (nth 2 f10) 0)) " (skips fail under --no-skip, ALIEN_NO_SKIP=1 or ALIEN_STRICT_TESTS=1)" "")))
+    (+ (nth 1 f10) (if strict (nth 2 f10) 0))))

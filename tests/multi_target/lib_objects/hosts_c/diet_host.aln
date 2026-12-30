@@ -1,0 +1,22 @@
+;;; tests/multi_target/lib_objects/hosts_c/diet_host.aln -- Pure Alien host for native_elf_diet_test.aln
+;;; check-lib-hostile: replaces the retired C driver, which called alien_lib_init, checked diet_calc(6.0) == 10.0
+;;; (f64 + quoted #(1.5 2.5) + with-arena + xa-try), detached, shut down, and printed "10.0". The f64 call goes
+;;; through the cs_probe_f callee-saved probe (linked by lib-host-link).
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "DIET"
+    (let* ((m (h/syms (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "diet_calc")))
+           (i (h/life-int m "alien_lib_init")))
+      (if (not (= i 0))
+        nil
+        (let ((v (h/call-f64 m "diet_calc" 6.0)))
+          (if (not (f64= v 10.0))
+            nil
+            (and (= (h/life-int m "alien_lib_thread_detach") 0)
+                 (= (h/life-int m "alien_lib_shutdown") 0)
+                 (progn (print "10.0") t))))))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

@@ -6,11 +6,29 @@
 ;;;   3. Live host verification on both default `%gs` and `--lib-tc=r15`: `%gs` preservation (`old_gs == 0` and
 ;;;      `old_gs != 0`), nested callbacks, 4-thread MT stress, BigInt args/returns, 7-arg stack spill,
 ;;;      error/`:on-error` paths (including `i32`/`u32` return overflow), and `alien_lib_thread_trim` compatibility.
+;;; The live host is the Pure Alien driver tests/multi_target/lib_objects/hosts_c/t0_gs_host.aln (the retired C
+;;; harness manipulated `%gs` with arch_prctl + inline assembly; the Alien host drives ARCH_SET_GS through the raw
+;;; syscall and checks base + tag page after every call, which is logically equivalent to the retired `%gs:0` read).
+;;; It is built twice (host `--lib-tc=r15` facing the `%gs` library, host default facing the `r15` library, both
+;;; `--lib --lib-prefix h_` `--verify-ir`) and linked with -Wl,--defsym=main=h_main plus the leaf_cabi cs_x64.S
+;;; callee-saved probe, which traps rbx/rbp/r12-r15 clobbers loudly. Every library call goes through that probe.
+;;; C toolchain hygiene: links go through ml.cabi_harness/cc-command (never hardcoded `cc`, never ignoring `CC`);
+;;; an invalid explicit `CC` fails loudly; with no compiler on PATH only the live checks skip (counted; nonzero
+;;; exit under `--no-skip` / `ALIEN_NO_SKIP=1` / `ALIEN_STRICT_TESTS=1`); the scratch dir cleans up via with-temp-dir even on
+;;; failure (0 leaked /tmp dirs).
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import runner_fixtures :only (count-substr-from))
-(import mt_test_helpers :only (chk disasm-fn-slice))
+(import mt_test_helpers :only (chk disasm-fn-slice build-lib-host lib-host-fill0 lib-host-link))
+
+;; True when SKIP must fail: --no-skip, ALIEN_NO_SKIP=1, or ALIEN_STRICT_TESTS=1 (plain CI never fails a skip).
+(def- w127-no-skip-strict-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
 
 ;; Return the Alien library fixture exercising all Tier-0 trampoline paths.
 ;; Each scalar export performs an unconditional cons allocation (`t0-pin`) so PRE/RO-PRE bailout splicing cannot
@@ -48,157 +66,319 @@
     "(export-c \"t0_call_cb\" t0-call-cb ((mode i64) (tag i64)) -> i64 :on-error -777)\n"
     "(export-c \"t0_burst\" t0-burst ((n i64)) -> i64 :on-error -1)\n"))
 
-;; Return part 1 of the C host harness (headers, `%gs` helpers, and callback).
-(def- host-c-part1 () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <asm/prctl.h>\n#include <pthread.h>\n#include <stdbool.h>\n#include <stdint.h>\n"
-    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/syscall.h>\n"
-    "#include <unistd.h>\n"
-    "extern int32_t alien_lib_init(void);\nextern int32_t alien_lib_thread_detach(void);\n"
-    "extern int64_t alien_lib_thread_trim(void);\nextern int32_t alien_lib_shutdown(void);\n"
-    "extern const char *alien_last_error(void);\n"
-    "extern int64_t t0_add(int64_t a, int64_t b);\nextern uint64_t t0_u64_id(uint64_t x);\n"
-    "extern int32_t t0_mix_i32(int32_t a, uint32_t b, bool flag, int64_t c);\n"
-    "extern uint32_t t0_mix_u32(int32_t a, uint32_t b, bool flag, int64_t c);\n"
-    "extern bool t0_is_pos(int64_t a, int64_t b, bool flag);\n"
-    "extern int64_t t0_cbytes(const uint8_t *p, int64_t n);\n"
-    "extern int64_t t0_seven(int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6);\n"
-    "extern int64_t t0_boom(int64_t x);\nextern int64_t t0_call_cb(int64_t mode, int64_t tag);\n"
-    "extern int64_t t0_burst(int64_t n);\n"
-    "static uint64_t get_gs_base(void) {\n"
-    "  unsigned long v = 0;\n"
-    "  if (syscall(SYS_arch_prctl, ARCH_GET_GS, &v) != 0) abort();\n"
-    "  return (uint64_t)v;\n"
-    "}\n"
-    "static void set_gs_base(uint64_t v) {\n"
-    "  if (syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)v) != 0) abort();\n"
-    "}\n"
-    "static uint64_t read_gs0(void) { uint64_t v; __asm__ volatile(\"movq %%gs:0, %0\" : \"=r\"(v)); return v; }\n"
-    "static int check_gs(uint64_t exp_base, uint64_t exp_tag) {\n"
-    "  if (get_gs_base() != exp_base) return 0;\n"
-    "  if (exp_base != 0 && read_gs0() != exp_tag) return 0;\n"
-    "  return 1;\n"
-    "}\n"
-    "static __thread uint64_t g_exp_gs = 0;\nstatic __thread uint64_t g_exp_tag = 0;\n"
-    "int64_t host_cb(int64_t mode, int64_t tag) {\n"
-    "  if (!check_gs(g_exp_gs, g_exp_tag)) return -9001;\n"
-    "  if (alien_lib_thread_trim() != -1) return -9002;\n"
-    "  if (mode == 1) {\n"
-    "    int64_t big = (1LL << 61) + tag;\n"
-    "    int64_t r = t0_add(big, 5);\n"
-    "    if (!check_gs(g_exp_gs, g_exp_tag)) return -9003;\n"
-    "    return (r == big + 5) ? 42 : -9004;\n"
-    "  }\n"
-    "  if (mode == 2) {\n"
-    "    int64_t r = t0_boom(0);\n"
-    "    const char *e = alien_last_error();\n"
-    "    if (!check_gs(g_exp_gs, g_exp_tag)) return -9005;\n"
-    "    return (r == -777 && e && strstr(e, \"t0_boom_err\")) ? 77 : -9006;\n"
-    "  }\n"
-    "  return 0;\n"
-    "}\n"))
+;; Faulted library: t0_add is off by one (planted fault in the real SUT export for the fault proof).
+(def- lib-src-faulty () -> str
+  (s/replace-all (lib-src) "(t0-pin (+ a b))" "(t0-pin (+ (+ a b) 1))"))
 
-;; Return part 2 of the C host harness (exercise suite, 4-thread MT worker, and main).
-(def- host-c-part2 () -> str
-  (cat
-    "static int run_suite(uint64_t gs_base, uint64_t gs_tag, int iters) {\n"
-    "  g_exp_gs = gs_base; g_exp_tag = gs_tag;\n"
-    "  set_gs_base(gs_base);\n"
-    "  uint8_t buf[16]; memset(buf, 55, sizeof(buf));\n"
-    "  for (int i = 0; i < iters; i++) {\n"
-    "    if (t0_add(i, 7) != (int64_t)i + 7 || !check_gs(gs_base, gs_tag)) return 10;\n"
-    "    int64_t b1 = (1LL << 61) + i, b2 = -(1LL << 61) + 9;\n"
-    "    if (t0_add(b1, b2) != (int64_t)i + 9 || !check_gs(gs_base, gs_tag)) return 11;\n"
-    "    int64_t b3 = (1LL << 61) + 123, b4 = 456;\n"
-    "    if (t0_add(b3, b4) != b3 + b4 || !check_gs(gs_base, gs_tag)) return 12;\n"
-    "    uint64_t ubig = UINT64_MAX - (uint64_t)(i & 15);\n"
-    "    if (t0_u64_id(ubig) != ubig || !check_gs(gs_base, gs_tag)) return 13;\n"
-    "    if (t0_u64_id(0) != 0 || t0_u64_id(42) != 42 || !check_gs(gs_base, gs_tag)) return 14;\n"
-    "    if (t0_mix_i32(-10, 25u, true, 5) != 20 || !check_gs(gs_base, gs_tag)) return 15;\n"
-    "    if (t0_mix_i32(-10, 25u, false, 5) != 10 || !check_gs(gs_base, gs_tag)) return 16;\n"
-    "    if (t0_mix_u32(10, 4000000000u, true, 5) != 4000000015u || !check_gs(gs_base, gs_tag)) return 17;\n"
-    "    if (!t0_is_pos(3, 4, true) || t0_is_pos(3, 4, false) || !check_gs(gs_base, gs_tag)) return 18;\n"
-    "    if (t0_cbytes(buf, 16) != 71 || !check_gs(gs_base, gs_tag)) return 19;\n"
-    "    if (t0_seven(1, 2, 3, 4, 5, 6, 7) != 28 || !check_gs(gs_base, gs_tag)) return 20;\n"
-    "  }\n"
-    "  if (t0_mix_i32(2147483647, 1u, true, 1) != -99 || !alien_last_error() || !check_gs(gs_base, gs_tag)) return 21;\n"
-    "  if (t0_mix_u32(-5, 0u, true, 0) != 99u || !alien_last_error() || !check_gs(gs_base, gs_tag)) return 22;\n"
-    "  if (t0_boom(0) != -777 || !alien_last_error() || !strstr(alien_last_error(), \"t0_boom_err\") || !check_gs(gs_base, gs_tag)) return 23;\n"
-    "  if (t0_add(2, 3) != 5 || alien_last_error() != NULL || !check_gs(gs_base, gs_tag)) return 24;\n"
-    "  if (t0_call_cb(1, (int64_t)(gs_tag & 0xffff)) != 42 || !check_gs(gs_base, gs_tag)) return 25;\n"
-    "  if (t0_call_cb(2, 0) != 77 || !check_gs(gs_base, gs_tag)) return 26;\n"
-    "  if (t0_add(10, 20) != 30 || alien_last_error() != NULL || !check_gs(gs_base, gs_tag)) return 27;\n"
-    "  return 0;\n"
-    "}\n"
-    "typedef struct { int tid; int use_nonzero_gs; int rc; } worker_arg_t;\n"
-    "static void *worker_fn(void *p) {\n"
-    "  worker_arg_t *w = (worker_arg_t *)p;\n"
-    "  uint64_t slot = 0x55aa000011223300ULL + (uint64_t)w->tid;\n"
-    "  uint64_t gs = w->use_nonzero_gs ? (uint64_t)(uintptr_t)&slot : 0ULL;\n"
-    "  int rc = run_suite(gs, slot, 5000);\n"
-    "  if (rc == 0 && alien_lib_thread_trim() < 0) rc = 30;\n"
-    "  if (rc == 0 && !check_gs(gs, slot)) rc = 31;\n"
-    "  set_gs_base(0);\n"
-    "  if (alien_lib_thread_detach() != 0 && rc == 0) rc = 32;\n"
-    "  w->rc = rc;\n"
-    "  return NULL;\n"
-    "}\n"
-    "static long rss_kib(void) {\n"
-    "  FILE *f = fopen(\"/proc/self/smaps_rollup\", \"r\"); if (!f) return -1;\n"
-    "  char b[256]; long r = -1;\n"
-    "  while (fgets(b, sizeof(b), f)) { if (strncmp(b, \"Rss:\", 4) == 0) { r = strtol(b + 4, NULL, 10); break; } }\n"
-    "  fclose(f); return r;\n"
-    "}\n"
-    "int main(void) {\n"
-    "  if (alien_lib_init() != 0) return 1;\n"
-    "  int rc0 = run_suite(0, 0, 200);\n"
-    "  if (rc0 != 0) { fprintf(stderr, \"gs0 fail=%d\\n\", rc0); return rc0; }\n"
-    "  uint64_t main_slot = 0x1122334455667788ULL;\n"
-    "  int rc1 = run_suite((uint64_t)(uintptr_t)&main_slot, main_slot, 200);\n"
-    "  set_gs_base(0);\n"
-    "  if (rc1 != 0) { fprintf(stderr, \"gs_nz fail=%d\\n\", rc1); return 100 + rc1; }\n"
-    "  long r0 = rss_kib();\n"
-    "  if (t0_burst(24 * 1024 * 1024) != 77) return 40;\n"
-    "  long r1 = rss_kib();\n"
-    "  if (alien_lib_thread_trim() < 0) return 41;\n"
-    "  if (r0 < 0 || r1 < 0 || r1 > r0 + 16384) { fprintf(stderr, \"rss r0=%ld r1=%ld\\n\", r0, r1); return 42; }\n"
-    "  pthread_t th[4]; worker_arg_t wa[4];\n"
-    "  for (int i = 0; i < 4; i++) { wa[i].tid = i; wa[i].use_nonzero_gs = (i & 1); wa[i].rc = -1;\n"
-    "    if (pthread_create(&th[i], NULL, worker_fn, &wa[i]) != 0) return 50; }\n"
-    "  for (int i = 0; i < 4; i++) { pthread_join(th[i], NULL);\n"
-    "    if (wa[i].rc != 0) { fprintf(stderr, \"worker %d rc=%d\\n\", i, wa[i].rc); return 200 + wa[i].rc; } }\n"
-    "  if (alien_lib_thread_detach() != 0) return 60;\n"
-    "  if (alien_lib_shutdown() != 0) return 61;\n"
-    "  printf(\"T0_GS_FASTPATH_OK r0=%ld r1=%ld\\n\", r0, r1);\n"
-    "  return 0;\n"
-    "}\n"))
+;; RETIRED (Wave 127): host-c-part1/host-c-part2 (the C host harness) now live as the Pure Alien driver
+;; tests/multi_target/lib_objects/hosts_c/t0_gs_host.aln (see the header comment). Zero C lines remain.
 
-;; Run structural disassembly and live C-host checks for both default `%gs` and `--lib-tc=r15`.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
-  (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
-    (if (not (equal arch "x86_64"))
-      (progn (print (cat "  [SKIP] lib_t0_gs_fastpath_test: x86-64 Linux host required (got " arch ")")) 0)
-      (run-t0-tests))))
+;; Print a PASS or FAIL line for check `name` and return the failure count (0 or 1).
+(def- check ((name str) ok (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) 0)
+    (progn (print (cat "  [FAIL] " name ": " detail)) 1)))
 
-;; Build the Tier-0 %gs fast-path library in a scratch dir and run every check; return the failure count.
-(def- run-t0-tests () -> i64 (!io !fs-ro !fs !exec)
+;; Assembly thunk that calls an export with dirty argument registers: bits 32..63 become 0xDEAD0000 in
+;; the i32 register and 0xCAFE0000 in the u32 one, while the low halves keep the caller's values. A C
+;; caller may leave anything there, so the trampoline must sign-extend the i32 and zero-extend the u32
+;; itself; an Alien caller alone can't prove that, because its values arrive already extended. The thunk
+;; also owns t0_exp_key, the storage for the host's expected-%gs pthread key, and defines host_cb: the
+;; shim reads ARCH_GET_GS before any Alien runtime code can repair the register, then hands that base to
+;; host_cb_alien as a third argument. The callee-saved probe is what calls the dirty thunk, and the thunk
+;; tail-jumps, so the probe still guards the export itself.
+(def- dirty-thunk-src ((arch str)) -> str
+  (if (equal arch "aarch64")
+    (cat "\t.text\n"
+         "\t.globl t0_dirty_call\n"
+         "\t.type t0_dirty_call,@function\n"
+         "t0_dirty_call:\n"
+         "\tmov x9, x0\n"
+         "\tmov x0, x1\n"
+         "\tmov w0, w0\n"
+         "\tmovk x0, #0xdead, lsl #48\n"
+         "\tmov x1, x2\n"
+         "\tmov w1, w1\n"
+         "\tmovk x1, #0xcafe, lsl #48\n"
+         "\tmov x2, x3\n"
+         "\tmov x3, x4\n"
+         "\tbr x9\n"
+         "\t.globl t0_call_n\n"
+         "\t.type t0_call_n,@function\n"
+         "t0_call_n:\n"
+         "\tb lh_call_n\n"
+         "\t.globl host_cb\n"
+         "\t.type host_cb,@function\n"
+         "host_cb:\n"
+         "\tmov x2, #0\n"
+         "\tb host_cb_alien\n"
+         "\t.data\n"
+         "\t.globl t0_exp_key\n"
+         "t0_exp_key: .quad -1\n"
+         "\t.globl t0_gs_bad\n"
+         "t0_gs_bad: .quad 0\n")
+    (cat "\t.text\n"
+         "\t.globl t0_dirty_call\n"
+         "\t.type t0_dirty_call,@function\n"
+         "t0_dirty_call:\n"
+         "\tmovq %rdi, %r11\n"
+         "\tmovq %rsi, %rdi\n"
+         "\tmovl %edi, %edi\n"
+         "\tmovabs $0xDEAD000000000000, %r10\n"
+         "\torq %r10, %rdi\n"
+         "\tmovq %rdx, %rsi\n"
+         "\tmovl %esi, %esi\n"
+         "\tmovabs $0xCAFE000000000000, %r10\n"
+         "\torq %r10, %rsi\n"
+         "\tmovq %rcx, %rdx\n"
+         "\tmovq %r8, %rcx\n"
+         "\tjmp *%r11\n"
+         "\t.globl t0_call_n\n"
+         "\t.type t0_call_n,@function\n"
+         "t0_call_n:\n"
+         "\tcmpq $0, %rcx\n"
+         "\tjl lh_call_n\n"
+         "\tpushq %rbx\n"
+         "\tpushq %r12\n"
+         "\tpushq %r13\n"
+         "\tpushq %r14\n"
+         "\tsubq $24, %rsp\n"
+         "\tmovq %rcx, %rbx\n"
+         "\tmovq %rdi, %r12\n"
+         "\tmovq %rsi, %r13\n"
+         "\tmovq %rdx, %r14\n"
+         "\tmovq $0, 8(%rsp)\n"
+         "\tmovq $158, %rax\n"
+         "\tmovq $4100, %rdi\n"
+         "\tleaq 8(%rsp), %rsi\n"
+         "\tsyscall\n"
+         "\tmovq $158, %rax\n"
+         "\tmovq $4097, %rdi\n"
+         "\tmovq %rbx, %rsi\n"
+         "\tsyscall\n"
+         "\tmovq %r12, %rdi\n"
+         "\tmovq %r13, %rsi\n"
+         "\tmovq %r14, %rdx\n"
+         "\tcall lh_call_n\n"
+         "\tmovq %rax, %r12\n"
+         "\tmovq $0, (%rsp)\n"
+         "\tmovq $158, %rax\n"
+         "\tmovq $4100, %rdi\n"
+         "\tmovq %rsp, %rsi\n"
+         "\tsyscall\n"
+         "\tcmpq %rbx, (%rsp)\n"
+         "\tje 1f\n"
+         "\tmovq $1, t0_gs_bad(%rip)\n"
+         "1:\tmovq $158, %rax\n"
+         "\tmovq $4097, %rdi\n"
+         "\tmovq 8(%rsp), %rsi\n"
+         "\tsyscall\n"
+         "\tmovq %r12, %rax\n"
+         "\taddq $24, %rsp\n"
+         "\tpopq %r14\n"
+         "\tpopq %r13\n"
+         "\tpopq %r12\n"
+         "\tpopq %rbx\n"
+         "\tret\n"
+         "\t.globl host_cb\n"
+         "\t.type host_cb,@function\n"
+         "host_cb:\n"
+         "\tpushq %rdi\n"
+         "\tpushq %rsi\n"
+         "\tsubq $8, %rsp\n"
+         "\tmovq $0, (%rsp)\n"
+         "\tmovq $158, %rax\n"
+         "\tmovq $4100, %rdi\n"
+         "\tmovq %rsp, %rsi\n"
+         "\tsyscall\n"
+         "\tmovq (%rsp), %rdx\n"
+         "\taddq $8, %rsp\n"
+         "\tpopq %rsi\n"
+         "\tpopq %rdi\n"
+         "\tjmp host_cb_alien\n"
+         "\t.data\n"
+         "\t.globl t0_exp_key\n"
+         "t0_exp_key: .quad -1\n"
+         "\t.globl t0_gs_bad\n"
+         "t0_gs_bad: .quad 0\n"
+         "\t.section .note.GNU-stack,\"\",@progbits\n")))
+
+;; Assemble the dirty thunk for arch with argv cc, writing stderr when that fails; t on success.
+(def- build-thunk (cc wd arch out) (!io !fs !exec)
+  (let* ((src (cat wd "/t0_dirty_" arch ".S"))
+         (_w (write-file src (dirty-thunk-src arch)))
+         (r (sh/exec-cmd (append cc (list "-c" src "-o" out)) "")))
+    (if (fx= (at r 0) 0) t (progn (print-err (cat "  [THUNK] " arch ": " (at r 1) (at r 2))) nil))))
+
+;; Build the Pure Alien host for lib-tgt (host TC is the opposite register) and link it against obj into bin.
+;; Uses the canonical lib-host-link (cs probe + defsym main) plus -rdynamic so the host resolves entry points.
+(def- link-host (cc wd lib-tgt obj bin) (!io !fs !exec)
+  (let* ((ho (cat wd (if (equal lib-tgt "x86-64-linux") "/t0_r15host.o" "/t0_gshost.o")))
+         (th (cat wd "/t0_dirty_x86_64.o"))
+         (built (and (build-thunk cc wd "x86_64" th)
+                     (build-lib-host "x86-64-linux" lib-tgt "lib_objects/hosts_c/t0_gs_host.aln" ho))))
+    (if (not built)
+      nil
+      (let ((r (sh/exec-cmd (lib-host-link cc "x86-64-linux" ho
+                                           (list "-rdynamic" obj th "-lpthread") bin)
+                            "")))
+        (if (fx= (at r 0) 0) t (progn (print-err (cat "  [LINK] " bin ": " (at r 1) (at r 2))) nil))))))
+
+;; Run bin under both probe fills (with argv) and require T0_GS_FASTPATH_OK in both.
+(def- run-host ((bin str) (mode str)) -> bool (!io !exec)
+  (let* ((r1 (sh/exec-cmd (list bin mode) ""))
+         (r2 (sh/exec-cmd (lib-host-fill0 (list bin mode)) ""))
+         (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                  (s/contains (at r1 1) "T0_GS_FASTPATH_OK") (s/contains (at r2 1) "T0_GS_FASTPATH_OK"))))
+    (if ok nil (print-err (cat "  [HOST " mode " rc=" (str (at r1 0)) "/" (str (at r2 0)) "] "
+                               (at r1 1) (at r1 2) (at r2 1) (at r2 2))))
+    ok))
+
+;; Resolve the C toolchain: invalid explicit CC fails loudly (returned as a message); absent toolchain skips.
+(def- resolve-cc () (!io !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (ch/cc-command)))))
+    (if (eq (at r 0) 'ok) (list t (at r 1)) (list nil (str (at r 1))))))
+
+;; --probe-cc mode: resolve and smoke-test the toolchain without building anything (used by the CC matrix).
+(def- probe-cc-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((r (resolve-cc)))
+    (cond
+      ((not (nth 0 r)) (progn (print-err (cat "CC_BAD " (nth 1 r))) 1))
+      ((null (nth 1 r)) (progn (print "CC_ABSENT no C compiler on PATH") 0))
+      (t
+       (let ((smoke (sh/exec-timeout 120 nil
+                     (append (nth 1 r) (list "-x" "c" "-c" "/dev/null" "-o" "/dev/null")) "")))
+       (if (fx= (at smoke 0) 0)
+         (progn (print (cat "CC_OK " (str (nth 1 r)))) 0)
+         (progn (print-err (cat "CC_BAD compiler smoke failed: " (str (nth 1 r)) " " (at smoke 2))) 1)))))))
+
+;; Invalid-CC matrix: each bad CC must fail the probe loudly while leaking no temp dirs.
+(def- cc-matrix (repo) (!io !fs !exec)
+  (let ((bad-vals (list "/bin/false" "no_such_cc_w127" "/no/such/w127-cc" "gcc 'unterminated")))
+    (cc-matrix-loop repo bad-vals 0)))
+
+(def- cc-matrix-loop (repo vals fail) (!io !fs !exec)
+  (if (null vals)
+    fail
+    (let* ((pat (cat (let ((t (sh/getenv "TMPDIR"))) (if (and (stringp t) (fx> (len t) 0)) t "/tmp"))
+                     "/lib-t0-gs-fp*"))
+           (before (sh/exec-cmd (list "/bin/sh" "-c" (cat "ls -dt " pat " 2>/dev/null | wc -l")) ""))
+           (r (sh/exec-cmd
+                 (append (list "/usr/bin/env" (cat "CC=" (car vals))
+                                (cat repo "/build/alien-run") "--lib-dir" "lib"
+                                "--lib-dir" "tests/multi_target"
+                                (cat repo "/tests/multi_target/lib_objects/lib_t0_gs_fastpath_test.aln")
+                                "--probe-cc")
+                          nil)
+                 ""))
+           (after (sh/exec-cmd (list "/bin/sh" "-c" (cat "ls -dt " pat " 2>/dev/null | wc -l")) "")))
+      (cc-matrix-loop repo (cdr vals)
+        (+ fail (check (cat "invalid CC fails loudly (" (car vals) ")")
+                  (and (not (fx= (at r 0) 0)) (equal (s/trim (at before 1)) (s/trim (at after 1))))
+                  (cat "rc=" (str (at r 0)) " tmpdirs=" (s/trim (at before 1)) "->" (s/trim (at after 1))
+                       " err=" (s/trim (at r 2)))))))))
+
+;; Dual-arch --verify-ir on the new Pure Alien host driver (x86-64-linux runs; aarch64-linux compiles).
+(def- part-host-arch (wd) (!io !fs !exec)
+  (let* ((a64 (cat wd "/t0_host_a64.o"))
+         (r (sh/exec-cmd (list "./build/alien" "--lib" "--lib-prefix" "h_" "--strict-types" "-O2" "--verify-ir"
+                               "--lib-dir" "tests/multi_target/fixtures" "--target" "aarch64-linux"
+                               "--file" "tests/multi_target/lib_objects/hosts_c/t0_gs_host.aln" "--out-obj" a64)
+                         ""))
+         (f1 (check "Pure Alien host driver verifies clean IR on aarch64-linux too (--verify-ir)"
+               (and (fx= (at r 0) 0) (sh/file-p a64)) (cat "rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))
+         (as-bin (sh/which "aarch64-linux-gnu-as")))
+    (if (null as-bin)
+      (progn (print "  [SKIP] AArch64 dirty-argument thunk assembles: aarch64-linux-gnu-as not found")
+             (list f1 1))
+      (list (+ f1 (check "AArch64 dirty-argument thunk assembles with aarch64-linux-gnu-as"
+                    (build-thunk (list as-bin) wd "aarch64" (cat wd "/t0_dirty_aarch64.o"))
+                    "see [THUNK] above"))
+            0))))
+
+;; Planted-fault proof: a faulted t0_add must break the live check loudly (proves the check is live).
+(def- part-fault (wd cc) (!io !fs !exec)
+  (if (null cc)
+    (progn (print "  [SKIP] planted-fault proof: C compiler not found") 0)
+    (let* ((fsrc (cat wd "/t0_fault.aln"))
+           (_w (write-file fsrc (lib-src-faulty)))
+           (fo (cat wd "/t0_fault.o"))
+           (c (sh/exec-cmd (list "./build/alien" "--lib" "-O1" "--caps" "ffi" "--file" fsrc "--out-obj" fo) ""))
+           (bin (cat wd "/t0_fault_bin")))
+      (if (or (not (fx= (at c 0) 0)) (not (link-host cc wd "x86-64-linux" fo bin)))
+        (check "planted-fault library still builds and links (fault is behavioral, not a build break)"
+          nil (at c 2))
+        (let ((r (sh/exec-cmd (list bin "gs") "")))
+          (check "planted t0_add fault breaks T0_GS_FASTPATH_OK (live check detects it)"
+            (not (and (fx= (at r 0) 0) (s/contains (at r 1) "T0_GS_FASTPATH_OK")))
+            (cat "rc=" (str (at r 0)) " out=" (s/trim (at r 1)))))))))
+
+;; Callee-saved canary guard proof: a temp-dir assembly fault object zeroes %rbx and returns 7.
+;; The Pure Alien clobber_host calls it through the cs_x64.S probe (lh_call), which must trap (ud2/SIGILL)
+;; instead of returning: a correct run NEVER prints CLBR:PASS. Proves the guard live-detects the clobber.
+(def- part-clobber (wd cc) (!io !fs !exec)
+  (if (null cc)
+    (progn (print "  [SKIP] callee-saved canary proof: no cc on PATH") 0)
+    (let* ((csrc (cat wd "/clobber.S"))
+           (cobj (cat wd "/clobber.o"))
+           (hobj (cat wd "/clobber_host.o"))
+           (bin (cat wd "/clobber_bin"))
+           (_w (write-file csrc (cat "\t.text\n"
+                                        "\t.globl clobber_rbx\n"
+                                        "clobber_rbx:\n"
+                                        "\tmovq $0, %rbx\n"
+                                        "\tmovq $7, %rax\n"
+                                        "\tret\n")))
+           (ca (sh/exec-cmd (append cc (list "-c" csrc "-o" cobj)) ""))
+           (bh (if (fx= (at ca 0) 0)
+                   (if (build-lib-host "x86-64-linux" "x86-64-linux"
+                                        "lib_objects/hosts_c/clobber_host.aln" hobj)
+                     (vec 0 "" "") (vec 1 "" "host build failed"))
+                   (vec 1 "" "clobber.S assemble failed")))
+           (lk (if (fx= (at bh 0) 0)
+                   (sh/exec-cmd (lib-host-link cc "x86-64-linux" hobj
+                                                 (list "-rdynamic" cobj) bin)
+                                "")
+                   (vec 1 "" "skip"))))
+      (if (or (not (fx= (at ca 0) 0)) (not (fx= (at bh 0) 0)) (not (fx= (at lk 0) 0)))
+        (check "callee-saved canary fixture builds and links (fault is behavioral, not a build break)"
+          nil (cat (at ca 2) (at bh 2) (at lk 2)))
+        (let ((r (sh/exec-cmd (list bin) "")))
+          (check "callee-saved canary guard traps %rbx clobber fault (SIGILL, no CLBR:PASS)"
+            (not (and (fx= (at r 0) 0) (s/contains (at r 1) "CLBR:PASS")))
+            (cat "rc=" (str (at r 0)) " out=" (s/trim (at r 1)))))))))
+
+;; Run structural disassembly and live Pure Alien host checks for both default `%gs` and `--lib-tc=r15`.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (if (not (null (member "--probe-cc" (sys-argv))))
+    (probe-cc-main)
+    (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+      (if (not (equal arch "x86_64"))
+        (progn (print (cat "  [SKIP] lib_t0_gs_fastpath_test: x86-64 Linux host required (got " arch ")")) 0)
+        (let ((ccr (resolve-cc)))
+          (if (not (nth 0 ccr))
+            (progn
+              (print-err (cat "FAIL: explicit CC is invalid: " (nth 1 ccr)))
+              (print "=== lib_t0_gs_fastpath_test: FAIL=1 (bad CC, no temp dir leaked) ===")
+              1)
+            (sh/with-temp-dir "lib-t0-gs-fp"
+              (lambda ((wd str)) -> i64
+                (real-body wd (nth 1 ccr))))))))))
+
+;; Body of the suite inside the scratch directory (cc is nil when no toolchain was found: live checks skip).
+(def- real-body (wd cc) (!io !fs !fs-ro !exec !try)
   (let* ((repo (sh/cwd))
          (alien (sh/path-join repo "build/alien"))
-         (wd (sh/mktemp-dir "lib-t0-gs-fp"))
          (lib-aln (sh/path-join wd "t0_lib.aln"))
          (gs-o (sh/path-join wd "t0_gs.o"))
          (r15-o (sh/path-join wd "t0_r15.o"))
-         (host-c (sh/path-join wd "host.c"))
          (bin-gs (sh/path-join wd "host_gs"))
          (bin-r15 (sh/path-join wd "host_r15"))
          (_w1 (write-file lib-aln (lib-src)))
-         (_w2 (write-file host-c (cat (host-c-part1) (host-c-part2))))
-         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
-         (od (or (sh/which "objdump") (sh/which "llvm-objdump")))
          (c-gs (sh/exec-cmd (list alien "--lib" "-O1" "--caps" "ffi" "--file" lib-aln "--out-obj" gs-o) ""))
          (c-r15 (sh/exec-cmd (list alien "--lib" "--lib-tc=r15" "-O1" "--caps" "ffi" "--file" lib-aln "--out-obj" r15-o) ""))
-         (dis-r (if (and (stringp od) (fx= (at c-gs 0) 0)) (sh/exec-cmd (list od "-d" gs-o) "") (vec 1 "" "no objdump")))
+         (od (or (sh/which "objdump") (sh/which "llvm-objdump")))
+         (dis-r (if (and (stringp od) (fx= (at c-gs 0) 0)) (sh/exec-cmd (list od "-d" gs-o) "") (list 1 "" "no objdump")))
          (dis (if (fx= (at dis-r 0) 0) (at dis-r 1) ""))
          (d-trim (disasm-fn-slice dis "rt_lib_exit_maybe_trim"))
          (d-add (disasm-fn-slice dis "t0_add"))
@@ -226,21 +406,41 @@
                          (fx= (count-substr-from d-add "<__xa_x64_tramp_gs_rest>" 0 0) 1)
                          (or (s/contains d-add "$0x7,%al") (s/contains d-add "$0x7, %al")))
                  "t0_* exports stay Tier-0, t0_add omits normal-exit __xa_x64_tramp_gs_rest call (1 catch-only), and tests $0x7,%al in reg" d-add)))))
+         (gs-linked (if (or (null cc) (not (fx= (at c-gs 0) 0)))
+                        nil
+                        (link-host cc wd "x86-64-linux" gs-o bin-gs)))
+         (r15-linked (if (or (null cc) (not (fx= (at c-r15 0) 0)))
+                         nil
+                         (link-host cc wd "x86-64-linux-r15" r15-o bin-r15)))
          (fail
-          (if (and (stringp cc) (fx= (at c-gs 0) 0) (fx= (at c-r15 0) 0))
-            (let* ((l-gs (sh/exec-cmd (list cc "-O2" host-c gs-o "-lpthread" "-o" bin-gs) ""))
-                   (l-r15 (sh/exec-cmd (list cc "-O2" host-c r15-o "-lpthread" "-o" bin-r15) ""))
-                   (r-gs (if (fx= (at l-gs 0) 0) (sh/exec-cmd (list bin-gs) "") (vec 1 "" (at l-gs 2))))
-                   (r-r15 (if (fx= (at l-r15 0) 0) (sh/exec-cmd (list bin-r15) "") (vec 1 "" (at l-r15 2)))))
-              (->> f1
-                (chk (and (fx= (at l-gs 0) 0) (fx= (at r-gs 0) 0) (s/contains (at r-gs 1) "T0_GS_FASTPATH_OK"))
-                  (cat "live %gs host (old_gs==0 & !=0, BigInt, i32/u32/bool/c-bytes/7-arg, cb, traps, 4-thr MT, trim): " (s/trim (at r-gs 1)))
-                  (cat (at l-gs 2) (at r-gs 1) (at r-gs 2)))
-                (chk (and (fx= (at l-r15 0) 0) (fx= (at r-r15 0) 0) (s/contains (at r-r15 1) "T0_GS_FASTPATH_OK"))
-                  (cat "live --lib-tc=r15 host (old_gs==0 & !=0, BigInt, i32/u32/bool/c-bytes/7-arg, cb, traps, 4-thr MT, trim): " (s/trim (at r-r15 1)))
-                  (cat (at l-r15 2) (at r-r15 1) (at r-r15 2)))))
-            (progn (print "  [SKIP] live C-host checks: no cc/gcc/clang on PATH") f1)))
-         (_rm (sh/rm-rf wd)))
-    (if (fx= fail 0)
-      (progn (print "=== lib_t0_gs_fastpath_test: ALL PASSED ===") 0)
-      (progn (print (cat "=== lib_t0_gs_fastpath_test: FAIL=" (str fail) " ===")) 1))))
+          (if (null cc)
+            (progn (print "  [SKIP] live Pure Alien host checks: no cc on PATH") f1)
+            ;; Every build and link step is asserted on its own, and both hosts are attempted even when
+            ;; the first one fails, so a broken host can never read as a skipped live check.
+            (let* ((f2 (->> f1
+                         (chk (and (fx= (at c-gs 0) 0) gs-linked)
+                           "%gs library and host build and link (rc == 0 at every step)" (at c-gs 2))
+                         (chk (and (fx= (at c-r15 0) 0) r15-linked)
+                           "r15 library and host build and link (rc == 0 at every step)" (at c-r15 2))))
+                   (f3 (if gs-linked
+                         (chk (run-host bin-gs "gs")
+                           "live %gs host (old_gs==0 & !=0, BigInt, dirty i32/u32, bool/c-bytes/7-arg, cb, traps, 4-thr MT, trim)"
+                           "see host output above" f2)
+                         f2)))
+              (if r15-linked
+                (chk (run-host bin-r15 "r15")
+                  "live --lib-tc=r15 host (exact %gs preservation in the suite and the callback, same workload)"
+                  "see host output above" f3)
+                f3))))
+         (farch (part-host-arch wd))
+         (ffault (if (null cc) (progn (print "  [SKIP] planted-fault proof: no cc on PATH") 0) (part-fault wd cc)))
+         (fmatrix (cc-matrix repo))
+         (fclobber (if (null cc) (progn (print "  [SKIP] callee-saved canary proof: no cc on PATH") 0) (part-clobber wd cc)))
+         (tot (+ fail (+ (nth 0 farch) (+ ffault (+ fmatrix fclobber)))))
+         (strict (w127-no-skip-strict-p))
+         (skips (+ (if (stringp od) 0 1) (+ (if (null cc) 3 0) (nth 1 farch)))))
+    (print (cat "=== lib_t0_gs_fastpath_test: "
+                (if (and (fx= tot 0) (fx= skips 0)) "ALL PASSED" (cat "FAIL=" (str tot) " SKIP=" (str skips)))
+                (if (and strict (fx> skips 0)) " (skips fail under --no-skip, ALIEN_NO_SKIP=1 or ALIEN_STRICT_TESTS=1)" "")
+                " ==="))
+    (+ tot (if strict skips 0))))

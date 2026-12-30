@@ -4,10 +4,23 @@
 ;;; 2. Automatic post-burst RSS trim & public C-ABI alien_lib_thread_trim() (before-init -1, unattached 0,
 ;;;    reentrant -1, 48 MiB transient RSS drop, 2000-call zero-thrash, no-alloc scalar-only before-init -1)
 ;;; 3. Single-threaded LOS (>= 256 KiB leaf inside cons) survival across multiple major GCs (no sbin UAF)
+;;; Wave 127: every x86-64 SysV host driver is now a Pure Alien host under lib_objects/hosts_c/ (every lib
+;;; call through the cs_x64.S callee-saved probe, plus a live %rbx-clobber trap proof). Three pre-existing
+;;; C fixtures stay, because none of them is a SysV probe-call host: the Win64 COFF loader
+;;; (win64-coff-host-c, a Windows-ABI binary loader) and the two freestanding AArch64 hosts that run under
+;;; qemu with no libc (a64-linux-trim-host-src, a64-darwin-fi-host-src). No new .c or .h files.
 
 (import sh :as sh)
 (import str :as s)
-(import mt_test_helpers :only (chk))
+(import mt_test_helpers :only (chk build-lib-host lib-host-fill0 lib-host-link))
+
+;; True when SKIP must fail: --no-skip, ALIEN_NO_SKIP=1, or ALIEN_STRICT_TESTS=1 (plain CI never fails a skip).
+(def- w127-no-skip-strict-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+(import ml.cabi_harness :as ch)
 
 ;; ---------------------------------------------------------------------------
 ;; Hygienic Macros (line folding, export-c tables, paths, disassembly, & checks)
@@ -143,6 +156,152 @@
 (defmacro when-all-ok! (rs expr)
   (list 'if (m-all-ok-conds rs nil) expr (list 'vec 1 "" "skip")))
 
+;; argv list for a C compiler: wrap a bare tool path, pass a resolved argv through (so CC="gcc -pipe" and
+;; CC="gcc '-DA=b c'" keep their flags at every link site instead of being silently dropped).
+(def- cc-argv (cc) (if (stringp cc) (list cc) cc))
+
+;; Compile a generated header as strict C11, so the C compiler checks every declaration in it. The
+;; retired drivers included these headers, and nothing else in the suite would notice a broken one.
+(def- header-compile (cc (hdr str)) (!fs-ro !exec)
+  (sh/exec-cmd (append (cc-argv cc)
+                       (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wstrict-prototypes"
+                             "-x" "c" "-fsyntax-only" hdr))
+               ""))
+
+;; C99 header-API pin: #include "trim_lib.h" and bind every lifecycle + user export to its fixed
+;; function-pointer prototype, so a deleted, renamed, or re-typed declaration fails the compile.
+(def- trim-pin-c-src () -> str
+  (lines-nl!
+    "#include \"trim_lib.h\""
+    "uint32_t (*p1)(void) = &alien_abi_version;"
+    "int32_t (*p2)(void) = &alien_lib_init;"
+    "int32_t (*p3)(void) = &alien_lib_thread_detach;"
+    "int64_t (*p4)(void) = &alien_lib_thread_trim;"
+    "int32_t (*p5)(void) = &alien_lib_shutdown;"
+    "const char * (*p6)(void) = &alien_last_error;"
+    "int32_t (*p7)(ExtBytesRegistry *, size_t, uint32_t) = &alien_ext_bytes_registry_init;"
+    "int32_t (*p8)(ExtBytesRegistry *) = &alien_ext_bytes_bind_registry;"
+    "int32_t (*p9)(void) = &alien_ext_bytes_disable_host_reg;"
+    "int32_t (*p10)(uint64_t) = &alien_ext_bytes_set_va_cap;"
+    "int32_t (*p11)(uint64_t, uint64_t *) = &alien_ext_bytes_va_reserve;"
+    "int32_t (*p12)(uint64_t) = &alien_ext_bytes_va_release;"
+    "int32_t (*p13)(uint64_t, uint64_t, uint64_t) = &alien_ext_bytes_va_quarantine_raw;"
+    "int64_t (*p14)(const void *, size_t, uint64_t, uint32_t, uint64_t) = &alien_ext_bytes_register;"
+    "int32_t (*p15)(int64_t) = &alien_ext_bytes_pin;"
+    "int32_t (*p16)(int64_t) = &alien_ext_bytes_unpin;"
+    "int32_t (*p17)(int64_t) = &alien_ext_bytes_revoke;"
+    "int32_t (*p18)(uint64_t, uint32_t) = &alien_ext_bytes_force_revoke_tag;"
+    "int32_t (*p19)(uint32_t) = &alien_ext_bytes_force_revoke_thread;"
+    "int64_t (*p20)(int64_t) = &c_make_big;"
+    "int64_t (*p21)(int64_t) = &c_midcall_gc;"
+    "int64_t (*p22)(int64_t) = &c_midcall_boom;"
+    "int64_t (*p23)(int64_t) = &c_pin_glob;"
+    "int64_t (*p24)(int64_t) = &c_pin_str;"
+    "int64_t (*p25)(int64_t) = &c_pin_wrap_los;"
+    "int64_t (*p26)(int64_t, int64_t) = &c_pin_los_list;"
+    "int64_t (*p27)(int64_t) = &c_pin_imm;"
+    "int64_t (*p28)(void) = &c_pin_true;"
+    "int64_t (*p29)(int64_t, int64_t) = &c_pin_set_imm;"
+    "int64_t (*p30)(int64_t) = &c_pin_set_cons;"
+    "int64_t (*p31)(int64_t) = &c_take_boom;"
+    "int64_t (*p32)(int64_t) = &c_read_pin;"
+    "int64_t (*p33)(int64_t) = &c_unpin_glob;"
+    "int64_t (*p34)(int64_t) = &c_small_work;"
+    "int64_t (*p35)(int64_t, int64_t) = &c_nur_burst;"
+    "int64_t (*p36)(int64_t) = &c_set_cache;"
+    "int64_t (*p37)(int64_t) = &c_clear_cache;"
+    "int64_t (*p38)(int64_t) = &c_clear_and_boom;"
+    "int64_t (*p39)(int64_t, int64_t) = &c_prepend_cache;"
+    "int64_t (*p40)(int64_t) = &c_borrow_id;"
+    "int64_t (*p41)(int64_t) = &c_pin_map;"
+    "int64_t (*p42)(int64_t, int64_t) = &c_bump_map;"
+    "int64_t (*p43)(int64_t) = &c_del_map;"
+    "int64_t (*p44)(int64_t) = &c_repl_map;"
+    "int64_t (*p45)(int64_t) = &c_pin_bigmap;"
+    "int64_t (*p46)(int64_t, int64_t) = &c_pin_bigmap_los;"
+    "int64_t (*p47)(int64_t) = &c_reset_bigmap;"
+    "int64_t (*p48)(int64_t, int64_t) = &c_del_small_map;"
+    "int64_t (*p49)(void) = &c_pin_evec;"
+    "int64_t (*p50)(int64_t) = &c_set_evec;"
+    "int64_t (*p51)(int64_t) = &c_set_vec1_empty;"
+    "int64_t (*p52)(int64_t) = &c_set_vec1_one;"
+    "int64_t (*p53)(int64_t) = &c_set_map2;"
+    "int64_t (*p54)(int64_t) = &c_set_map1;"
+    "int64_t (*p55)(int64_t) = &c_pin_eb_str;"
+    "int64_t (*p56)(int64_t, int64_t) = &c_slice_eb_root;"
+    "int64_t (*p57)(int64_t) = &c_wrap_eb_cons;"
+    "int64_t (*p58)(int64_t) = &c_wrap_cons_cdr;"
+    "int64_t (*p59)(int64_t) = &c_repl_unrel_cons;"
+    "int64_t (*p60)(int64_t, int64_t) = &c_fbip_old_los_wrap;"
+    "int64_t (*p61)(int64_t) = &c_fbip_wrap_then_clear;"
+    "int64_t (*p62)(int64_t) = &c_fbip_eb_slice_clear;"
+    "int64_t (*p63)(int64_t) = &c_fbip_nur_map_clear;"
+    "int64_t (*p64)(int64_t) = &c_fbip_nur_vec_clear;"
+    "int64_t (*p65)(int64_t, int64_t) = &c_fbip_small_then_big;"
+    "int64_t (*p66)(int64_t) = &c_pin_cons_los;"
+    "int64_t (*p67)(int64_t, int64_t, int64_t, int64_t) = &c_drop_stack_pinned_midcall;"
+    "int64_t (*p68)(int64_t) = &c_repl_eb_root_nur;"
+    "int64_t (*p69)(int64_t) = &c_pin_vec_eb;"
+    "int64_t (*p70)(int64_t, int64_t) = &c_slice_vec_eb;"
+    "int64_t (*p71)(int64_t) = &c_swap_vec2;"
+    "int64_t (*p72)(int64_t) = &c_toggle_vec_cons;"
+    "int64_t (*p73)(int64_t) = &c_pin_lru3;"
+    "int64_t (*p74)(int64_t) = &c_rot_lru3;"
+    "int64_t (*p75)(int64_t) = &c_set_nil_h;"
+    "int64_t (*p76)(int64_t) = &c_set_map12;"
+    "int64_t (*p77)(int64_t) = &c_set_vec12;"
+    "int64_t (*p78)(void) = &c_pin_small_cons;"
+    "int64_t (*p79)(int64_t, int64_t) = &c_bump_vec1_scalar;"
+    "int64_t (*p80)(int64_t) = &c_pin_v16;"
+    "int64_t (*p81)(int64_t) = &c_clear_v16;"
+    "int64_t (*p82)(int64_t, int64_t) = &c_fbip_old_leaf;"
+    "int64_t (*p83)(int64_t, int64_t) = &c_fbip_old_los;"
+    "int64_t (*p84)(int64_t) = &c_dirty_midcall_gc;"
+    "int64_t (*p85)(int64_t) = &c_pin_vec1;"
+    "int64_t (*p86)(int64_t) = &c_clear_vec1;"
+    "int64_t (*p87)(void) = &c_tiny_alloc;"
+    "int64_t (*p88)(void) = &c_sub_thr_burst;"
+    "int64_t (*p89)(int64_t) = &c_boom;"
+    "int64_t (*p90)(int64_t) = &c_call_cb;"))
+
+;; Compile the C99 pin TU: write the pin source beside the header and build it as strict C99.
+(def- header-pin-compile (cc (wd str)) (!fs !fs-ro !exec)
+  (let* ((pin-c (sh/path-join wd "trim_pin.c"))
+         (_w (write-file pin-c (trim-pin-c-src)))
+         (out (sh/path-join wd "trim_pin.o")))
+    (sh/exec-cmd (append (cc-argv cc)
+                         (list "-std=c99" "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror"
+                               "-I" wd "-x" "c" "-c" pin-c "-o" out))
+                 "")))
+
+;; Append one skip-site mark to the skip skip-log (exact skip counting without rethreading tallies).
+(def- log-skip ((lg str) (id str)) -> bool (!io !fs !exec)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "echo " id " >> " lg)) "")))
+    (fx= (at r 0) 0)))
+
+;; Count skip-log lines (0 when no skip fired).
+(def- count-skips ((lg str)) -> i64 (!io !fs-ro !exec)
+  (if (not (sh/file-p lg))
+    0
+    (let ((x (read-file lg)))
+      (if (or (null x) (fx= (len x) 0)) 0 (len (s/split-lines x))))))
+
+;; True when objdump handles AArch64 (LLVM objdump, or GNU objdump whose --info names aarch64).
+;; Detected via --version/--info output, never by path substring.
+(def- trim-objdump-a64-ok-p ((od str)) -> bool (!fs-ro !exec)
+  (let ((v (sh/exec-cmd (list od "--version") "")))
+    (if (and (fx= (at v 0) 0)
+             (fx>= (string-find (string-downcase (cat (at v 1) (at v 2))) "llvm" 0) 0))
+      t
+      (let ((i (sh/exec-cmd (list od "--info") "")))
+        (and (fx= (at i 0) 0)
+             (fx>= (string-find (string-downcase (cat (at i 1) (at i 2))) "aarch64" 0) 0))))))
+
+;; True when clang's --version output names clang (never detected by path substring).
+(def- trim-clang-ok-p ((clang str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (list clang "--version") "")))
+    (and (fx= (at r 0) 0) (fx>= (string-find (string-downcase (cat (at r 1) (at r 2))) "clang" 0) 0))))
+
 ;; Build `(and (stringp t1) ...)` predicate for `with-tools-or-skip!`.
 (def- m-tools-conds (ts acc)
   (if (null ts)
@@ -150,9 +309,9 @@
     (m-tools-conds (cdr ts) (cons (list 'stringp (car ts)) acc))))
 
 ;; Guard a test block on required host tools, printing a `[SKIP]` notice and returning `fail` if any is absent.
-(defmacro with-tools-or-skip! (tools skip-msg fail &rest body)
+(defmacro with-tools-or-skip! (tools skip-msg fail skip-log-path site-id &rest body)
   (list 'if (list 'not (m-tools-conds tools nil))
-    (list 'progn (list 'print (list 'cat "  [SKIP] " skip-msg)) fail)
+    (list 'progn (list 'print (list 'cat "  [SKIP] " skip-msg)) (list 'log-skip skip-log-path site-id) fail)
     (cons 'progn body)))
 
 ;; Build threaded `(mt_test_helpers/chk cond msg detail)` forms for `chk-all!`.
@@ -547,6 +706,7 @@
                   ((fx= (at cl 0) 0) "aarch64-linux --lib -O2 compiles cleanly" (at cl 2)))))
       (with-tools-or-skip! (objd)
         "Apple Mach-O/twin-ELF MADV_FREE_REUSABLE/REUSE & Linux pruning disassembly checks (missing llvm-objdump)" f00
+        (sh/path-join wd "skips.log") "a64-disasm-objdump"
         (let* ((idisp (disasm-obj! objd ios-o))
                (tdisp (disasm-obj! objd ios-twin-o))
                (ldisp (exec-cmd! (list objd "-t" lin-o)))
@@ -701,13 +861,15 @@
       (call-cb (mode) :ffi "(host-reent-cb mode)"))))
 
 ;; Run AArch64 Darwin disassembly/CFG checks plus live qemu-aarch64 Wave S4-A64 RSS trim & failure-injection checks.
-(def- check-a64-trim ((alien str) (comp str) (wd str) (lib-aln str) (noalloc-aln str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+(def- check-a64-trim ((alien str) (comp str) (wd str) (lib-aln str) (noalloc-aln str) (skip-log str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((f0 (check-a64-darwin-disasm alien comp wd lib-aln fail))
-         (clang (or (sh/which "clang") (if (sh/file-p "/usr/bin/clang") "/usr/bin/clang" nil)))
+         (clang-raw (or (sh/which "clang") (if (sh/file-p "/usr/bin/clang") "/usr/bin/clang" nil)))
+         (clang (if (and (stringp clang-raw) (trim-clang-ok-p clang-raw)) clang-raw nil))
          (lld (or (sh/which "ld.lld") (if (sh/file-p "/usr/bin/ld.lld") "/usr/bin/ld.lld" nil)))
          (qemu (sh/find-qemu-aarch64)))
     (with-tools-or-skip! (clang lld qemu)
       "live qemu-aarch64 Wave S4-A64 RSS trim (missing clang/ld.lld/qemu-aarch64)" f0
+      (sh/path-join wd "skips.log") "a64-live-tooling"
       (with-paths! wd ((a-aln "a64_trim_lib.aln") (a-c "a64_trim_host.c") (a-ho "a64_trim_host.o")
                        (a-o2 "a64_trim_o2.o") (a-os "a64_trim_os.o")
                        (a-e2 "a64_trim_o2.elf") (a-es "a64_trim_os.elf") (a-na "a64_na_os.o")
@@ -834,10 +996,11 @@
 ;; clearing in `__xa_x64_tramp_sysv_exit`, `rt_opt_sbworker` guard in `rt_pal_madvise_dontneed_inward`,
 ;; lock serialization + Win64 unlocked pre-check in `rt_lib_thread_trim`, and `ad0` (`0xffd8`) guards on
 ;; `loc_trim` and `TC+70136` in `rt_lib_exit_maybe_trim_slow` (with negative controls).
-(def- check-x64-hardening-disasm ((lib-o str) (w-obj str) (fail i64)) -> i64 (!io !fs-ro !exec)
+(def- check-x64-hardening-disasm ((lib-o str) (w-obj str) (skip-log str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
   (let ((objd (find-llvm-objdump)))
     (with-tools-or-skip! (objd)
       "x64/Win64 hardening disassembly checks (missing llvm-objdump)" fail
+      skip-log "x64-harden-objdump"
       (let* ((xd (disasm-obj! objd lib-o))
              (wd0 (disasm-obj! objd w-obj))
              (xl (s/split-lines (at xd 1)))
@@ -986,10 +1149,12 @@
     "}"))
 
 ;; Execute a live Win64 COFF --lib object on Linux x86-64 via ms_abi shims to verify init-callback trim never deadlocks.
-(def- check-win64-live-trim ((alien str) (wd str) (cc (? str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+(def- check-win64-live-trim ((alien str) (wd str) (skip-log str) cc (fail i64)) -> i64 (!io !fs-ro !fs !exec)
   (let ((host-sm (s/trim (at (exec-cmd! '("uname" "-sm")) 1))))
-    (if (or (not (stringp cc)) (not (equal host-sm "Linux x86_64")))
-      (progn (print "  [SKIP] live Win64 COFF init-callback trim check (requires Linux x86_64 + cc)") fail)
+    (if (or (null cc) (not (equal host-sm "Linux x86_64")))
+      (progn (print "  [SKIP] live Win64 COFF init-callback trim check (requires Linux x86_64 + cc)")
+             (log-skip skip-log "win64-live")
+             fail)
       (with-paths! wd ((wl-aln "w_live_trim.aln") (wl-obj "w_live_trim.obj")
                        (wc "w_live_host.c") (wbin "w_live_host"))
         (let* ((_w1 (write-file wl-aln
@@ -1003,20 +1168,20 @@
                              (("x_cb" call-cb) () :ffi "(c-reent-cb)")))))
                (_w2 (write-file wc (win64-coff-host-c)))
                (co (alien-lib! alien '("-O1" "--caps" "ffi" "--target" "x86-64-pc-windows-msvc") wl-aln wl-obj))
-               (cl (when-ok! co (exec-cmd! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" wc "-lpthread" "-o" wbin))))
+               (cl (when-ok! co (exec-cmd! (append (cc-argv cc) (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" wc "-lpthread" "-o" wbin)))))
                (lr (when-ok! cl (exec-cmd! (list wbin wl-obj)))))
           (chk (and (fx= (at co 0) 0) (fx= (at cl 0) 0) (fx= (at lr 0) 0) (s/contains (at lr 1) "WIN64_LIVE_TRIM_OK"))
             "live Win64 COFF alien_lib_thread_trim() returns -1 inside init callback (zero spinlock deadlock) and passes full lifecycle"
             (cat (at co 2) (at cl 2) (at lr 1) (at lr 2)) fail))))))
 
 ;; Regression checks for Win64 COFF TlsGetValue/zero-pthread_getspecific, x64/AArch64 --acr --lib & standalone
-;; --acr export-c link roots, and linking two --lib .o objects with distinct --lib-prefix values into one C host.
-(def- check-cross-and-dual ((alien str) (wd str) (lib-o str) (cc (? str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+;; --acr export-c link roots, and linking two --lib .o objects with distinct --lib-prefix values into one Pure Alien host.
+(def- check-cross-and-dual ((alien str) (wd str) (lib-o str) (skip-log str) cc (fail i64)) -> i64 (!io !fs-ro !fs !exec)
   (with-paths! wd ((w-aln "x_lib.aln") (sa-aln "x_acr_sa.aln") (w-obj "x_win64.obj")
                    (ax-o "x_acr_x64.o") (as-o "x_acr_x64_sa.o") (aa-o "x_acr_a64.o")
                    (ca-aln "dual_a.aln") (cb-aln "dual_b.aln")
                    (la-o "dual_a.o") (la-h "dual_a.h") (lb-o "dual_b.o") (lb-h "dual_b.h")
-                   (dc "dual_host.c") (dbin "dual_host"))
+                   (dbin "dual_host") (dh "dual_host.o"))
     (let* ((_w1 (write-file w-aln (aln-exports! "x_" (work (n) "(let ((v (u8-vec-make n 65))) (u8-vec-ref v (fx- n 1)))"))))
            (_wsa (write-file sa-aln (cat (aln-exports! "sa_" (work (n) "(fx+ n 1)")) "(def main () -> i64 (work 41))\n")))
            (cw (alien-lib! alien '("-O1" "--target" "x86-64-pc-windows-msvc") w-aln w-obj))
@@ -1029,19 +1194,8 @@
            (_w3 (write-file cb-aln "(def fb ((x i64)) -> i64 (len (str x)))\n(export-c \"dual_fb\" fb ((x i64)) -> i64)\n"))
            (cda (alien-lib! alien (list "-O1" "--lib-prefix" "da_" "--emit-header" la-h) ca-aln la-o))
            (cdb (alien-lib! alien (list "-O1" "--lib-prefix" "db_" "--emit-header" lb-h) cb-aln lb-o))
-           (_w4 (write-file dc
-                  (lines-nl!
-                    "#include <stdio.h>" "#include <stdint.h>" "#include \"dual_a.h\"" "#include \"dual_b.h\""
-                    "int main(void) {"
-                    "  if (da_alien_lib_thread_trim() != -1 || db_alien_lib_thread_trim() != -1) return 10;"
-                    "  if (da_alien_lib_init() != 0 || db_alien_lib_init() != 0) return 1;"
-                    "  if (dual_fa(1234) != 4 || dual_fb(99999) != 5) return 2;"
-                    "  if (da_alien_lib_thread_trim() < 0 || db_alien_lib_thread_trim() < 0) return 3;"
-                    "  if (da_alien_lib_thread_detach() != 0 || db_alien_lib_thread_detach() != 0) return 4;"
-                    "  if (da_alien_lib_shutdown() != 0 || db_alien_lib_shutdown() != 0) return 5;"
-                    "  printf(\"DUAL_OK\\n\"); return 0;"
-                    "}")))
-           (f1 (chk-all! (if (fx= (at cw 0) 0) (check-x64-hardening-disasm lib-o w-obj fail) fail)
+           (_w4 nil)
+           (f1 (chk-all! (if (fx= (at cw 0) 0) (check-x64-hardening-disasm lib-o w-obj (sh/path-join wd "skips.log") fail) fail)
                  ((and (fx= (at cw 0) 0) (fx= (at wnm 0) 0)
                        (s/contains (at wnm 1) "TlsGetValue")
                        (not (s/contains (at wnm 1) "pthread_getspecific")))
@@ -1051,157 +1205,115 @@
                  ((fx= (at caa 0) 0) "AArch64 --acr --lib resolves rt_lib_thread_trim" (at caa 2))
                  ((and (fx= (at cda 0) 0) (fx= (at cdb 0) 0))
                   "dual --lib objects with distinct --lib-prefix compile" (cat (at cda 2) (at cdb 2)))))
-           (f2 (check-win64-live-trim alien wd cc f1)))
-      (with-tools-or-skip! (cc)
-        "dual --lib-prefix C-host link check: no cc/gcc/clang on PATH" f2
+           (f2 (check-win64-live-trim alien wd (sh/path-join wd "skips.log") cc f1)))
+      (with-tools-or-skip! ((if (null cc) nil "cc"))
+        "dual --lib-prefix Pure Alien host link check: no C compiler on PATH" f2
+        (sh/path-join wd "skips.log") "dual-cc"
         (if (and (fx= (at cda 0) 0) (fx= (at cdb 0) 0))
-          (let* ((lcc (exec-cmd! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-I" wd dc la-o lb-o "-lpthread" "-o" dbin)))
-                 (lr (when-ok! lcc (exec-cmd! (list dbin)))))
-            (chk (and (fx= (at lcc 0) 0) (fx= (at lr 0) 0) (s/contains (at lr 1) "DUAL_OK"))
-              "dual --lib .o link with distinct --lib-prefix + -Wall -Wextra -Werror" (cat (at lcc 2) (at lr 2)) f2))
+          (let* ((ha (header-compile cc la-h))
+                 (hb (header-compile cc lb-h))
+                 (f3 (chk (and (fx= (at ha 0) 0) (fx= (at hb 0) 0))
+                       "dual_a.h and dual_b.h compile as strict C11 (both prefixed declaration sets)"
+                       (cat (at ha 2) (at hb 2)) f2))
+                 (bh (if (build-lib-host "x86-64-linux" "x86-64-linux" "lib_objects/hosts_c/trim_dual_host.aln" dh)
+                       (vec 0 "" "") (vec 1 "" "host build failed")))
+                 (lcc (when-ok! bh
+                        (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" dh
+                                                  (list "-rdynamic" la-o lb-o "-lpthread") dbin))
+                        (at bh 2)))
+                 (lra (when-ok! lcc (exec-cmd! (list dbin))))
+                 (lrb (when-ok! lcc (exec-cmd! (lib-host-fill0 (list dbin))))))
+            (chk (and (fx= (at lcc 0) 0)
+                      (fx= (at lra 0) 0) (fx= (at lrb 0) 0)
+                      (s/contains (at lra 1) "DUAL_OK") (s/contains (at lrb 1) "DUAL_OK"))
+              "dual --lib .o link with distinct --lib-prefix (both fills)" (cat (at lcc 2) (at lra 1) (at lra 2) (at lrb 1) (at lrb 2)) f3))
           f2)))))
 
-;; Shared C macros for ThreadContext field offsets and `TC[73800]` backoff/live-byte bitfields.
-(def- c-tc-macros () -> str
-  (lines-nl!
-    "#define TC_I64(off) (*(int64_t *)(tc + (off)))"
-    "#define TC_U64(off) (*(uint64_t *)(tc + (off)))"
-    "#define TC_MN TC_I64(144)"
-    "#define TC_MJ TC_I64(152)"
-    "#define TC_LOS TC_I64(69992)"
-    "#define TC_ID TC_I64(73800)"
-    "#define TC_OLD (TC_I64(56) - TC_I64(40))"
-    "#define TC_NSZ (TC_I64(24) - TC_I64(16))"
-    "#define ID_LIVE(v) ((v) & 0xffffffffffffLL)"
-    "#define ID_CD(v) (((v) >> 48) & 0xff)"
-    "#define ID_META(v) (((v) >> 48) & 0xfff)"))
-
-;; Wave S7 Pillar 6 live C harness proving below-4MiB explicit GC-before-trim reclamation, 500x O(1) idle zero-GC
-;; bypass, and 0 minor-GC MADV_DONTNEED thrash in a steady-state 4 MiB nursery loop (for both %gs and --lib-tc=r15).
-(def- s7-trim-gc-host-src () -> str
-  (cat
-    (lines-nl!
-      "#include <stdio.h>" "#include <stdint.h>" "#include <pthread.h>" "#include <time.h>")
-    (c-alien-lib-externs)
-    (c-tc-macros)
-    (lines-nl!
-      "extern int64_t c_nur_burst(int64_t k, int64_t acc); extern int64_t rt_lib_tc_key;"
-      "extern int64_t c_pin_glob(int64_t n); extern int64_t c_read_pin(int64_t h); extern int64_t c_unpin_glob(int64_t h);"
-      "extern int64_t c_pin_wrap_los(int64_t n); extern int64_t c_pin_set_cons(int64_t h); extern int64_t c_pin_los_list(int64_t k, int64_t n);"
-      "static long now_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec*1000000L + ts.tv_nsec/1000L; }"
-      "static long time_500_trims(void) { long t0 = now_us(); for (int i = 0; i < 500; i++) { if (alien_lib_thread_trim() < 0) return -1; } return now_us() - t0; }"
-      "int64_t host_reent_cb(int64_t m) { return m; }"
-      "static void *s7_worker(void *arg) {"
-      "  (void)arg;"
-      "  if (c_nur_burst(185, 0) != 555) return (void *)1;"
-      "  uint8_t *tc = (uint8_t *)pthread_getspecific((pthread_key_t)rt_lib_tc_key);"
-      "  if (!tc) return (void *)2;"
-      "  uint64_t ns0 = TC_U64(16), ne0 = TC_U64(24), hp0 = TC_U64(70016);"
-      "  uint64_t unur0 = (hp0 >= ns0 && hp0 <= ne0) ? (hp0 - ns0) : 0;"
-      "  int64_t mj0 = TC_MJ;"
-      "  if (unur0 < 2500000ULL || (ne0 - ns0) > 4194304ULL) { fprintf(stderr, \"s7 prep unur0=%llu nsz=%llu\\n\", (unsigned long long)unur0, (unsigned long long)(ne0 - ns0)); return (void *)3; }"
-      "  int64_t adv = alien_lib_thread_trim();"
-      "  uint64_t hp1 = TC_U64(70016), unur1 = (hp1 >= ns0 && hp1 <= ne0) ? (hp1 - ns0) : 99999999ULL;"
-      "  int64_t mj1 = TC_MJ;"
-      "  if (mj1 != mj0 + 1 || unur1 > 65536ULL || adv < 2097152LL) { fprintf(stderr, \"s7 trim gc fail mj=%ld->%ld unur=%llu->%llu adv=%ld\\n\", (long)mj0, (long)mj1, (unsigned long long)unur0, (unsigned long long)unur1, (long)adv); return (void *)4; }"
-      "  long dt_idle = time_500_trims(); if (dt_idle < 0) return (void *)5;"
-      "  int64_t mj2 = TC_MJ;"
-      "  if (mj2 != mj1 || dt_idle > 200000) { fprintf(stderr, \"s7 idle bypass fail mj=%ld->%ld dt=%ldus\\n\", (long)mj1, (long)mj2, dt_idle); return (void *)6; }"
-      "  int64_t mn_b = TC_MN;"
-      "  for (int i = 0; i < 32; i++) { if (c_nur_burst(150, 0) != 450) return (void *)7; }"
-      "  int64_t mn_a = TC_MN, mj_a = TC_MJ; uint64_t ep_a = TC_U64(70136);"
-      "  if (mn_a < mn_b + 10 || mj_a != mj2 || (ep_a & (1ULL << 62)) != 0) { fprintf(stderr, \"s7 steady 4m thrash mn=%ld->%ld mj=%ld->%ld ep=%llx\\n\", (long)mn_b, (long)mn_a, (long)mj2, (long)mj_a, (unsigned long long)ep_a); return (void *)8; }"
-      "  /* 4. Live >256 KiB old-gen + live 6 MiB LOS pinned in FFI handles: 1st trim settles TC[73800], then 500x idle trims do 0 GCs; unpinning reclaims. */"
-      "  int64_t h_los = c_pin_glob(6291456), hs[24];"
-      "  for (int i = 0; i < 24; i++) { hs[i] = c_pin_glob(16384); if (hs[i] <= 0) return (void *)12; }"
-      "  if (h_los <= 0) return (void *)13;"
-      "  if (alien_lib_thread_trim() < 0) return (void *)14;"
-      "  int64_t mj_pin1 = TC_MJ; uint64_t idle_pin = TC_U64(73800) & 0xffffffffffffULL;"
-      "  if (idle_pin < 6291456ULL) { fprintf(stderr, \"s7 pin idle_live=%llu\\n\", (unsigned long long)idle_pin); return (void *)15; }"
-      "  long dt_pin = time_500_trims(); if (dt_pin < 0) return (void *)16;"
-      "  int64_t mj_pin2 = TC_MJ;"
-      "  if (mj_pin2 != mj_pin1 || dt_pin > 200000 || c_read_pin(h_los) != 77 || c_read_pin(hs[0]) != 77) { fprintf(stderr, \"s7 live-pin idle thrash mj=%ld->%ld dt=%ldus\\n\", (long)mj_pin1, (long)mj_pin2, dt_pin); return (void *)17; }"
-      "  if (c_unpin_glob(h_los) != 0) return (void *)18;"
-      "  for (int i = 0; i < 24; i++) { if (c_unpin_glob(hs[i]) != 0) return (void *)19; }"
-      "  if (alien_lib_thread_trim() < 0) return (void *)20;"
-      "  int64_t mj_pin3 = TC_MJ; uint64_t idle_after = TC_U64(73800) & 0xffffffffffffULL;"
-      "  if (mj_pin3 != mj_pin2 + 1 || idle_after != 0) { fprintf(stderr, \"s7 unpin reclaim fail mj=%ld->%ld idle=%llu\\n\", (long)mj_pin2, (long)mj_pin3, (unsigned long long)idle_after); return (void *)21; }"
-      "  /* 5. Many held LOS slabs (48 x 300 KiB): TC+69992 O(1) idle bypass stays zero-GC and fast, then unpin reclaims. */"
-      "  int64_t h_many = c_pin_los_list(48, 307200);"
-      "  if (h_many <= 0 || alien_lib_thread_trim() < 0) return (void *)22;"
-      "  int64_t mj_m1 = TC_MJ; uint64_t los_m = TC_U64(69992);"
-      "  if (los_m < 48ULL * 307200ULL) { fprintf(stderr, \"s7 many-los tc69992=%llu\\n\", (unsigned long long)los_m); return (void *)23; }"
-      "  long dt_many = time_500_trims(); if (dt_many < 0) return (void *)24;"
-      "  if (TC_MJ != mj_m1 || dt_many > 25000) { fprintf(stderr, \"s7 many-los idle fail mj=%ld->%ld dt=%ldus\\n\", (long)mj_m1, (long)TC_MJ, dt_many); return (void *)25; }"
-      "  if (c_unpin_glob(h_many) != 0 || alien_lib_thread_trim() < 0) return (void *)26;"
-      "  if (TC_U64(69992) != 0) { fprintf(stderr, \"s7 many-los unreclaimed=%llu\\n\", (unsigned long long)TC_U64(69992)); return (void *)27; }"
-      "  /* 6. Small old-gen wrapper around 6 MiB LOS replaced by tiny nursery cons (<64 KiB): explicit trim must reclaim. */"
-      "  int64_t h_wrap = c_pin_wrap_los(6291456);"
-      "  if (h_wrap <= 0 || alien_lib_thread_trim() < 0) return (void *)28;"
-      "  int64_t mj_w1 = TC_MJ;"
-      "  if (TC_U64(69992) < 6291456ULL || TC_ID < 0) return (void *)29;"
-      "  if (c_pin_set_cons(h_wrap) != 1 || TC_ID >= 0) return (void *)30;"
-      "  if (alien_lib_thread_trim() < 0) return (void *)31;"
-      "  if (TC_MJ != mj_w1 + 1 || TC_U64(69992) != 0 || TC_ID < 0) { fprintf(stderr, \"s7 wrap replace reclaim fail mj=%ld->%ld los=%llu dirty=%d\\n\", (long)mj_w1, (long)TC_MJ, (unsigned long long)TC_U64(69992), (TC_ID < 0) ? 1 : 0); return (void *)32; }"
-      "  if (c_unpin_glob(h_wrap) != 0 || alien_lib_thread_detach() != 0) return (void *)9;"
-      "  printf(\"S7_TRIM_GC_OK unur=%llu->%llu adv=%ld idle500=%ldus pin500=%ldus many500=%ldus mn=%ld\\n\", (unsigned long long)unur0, (unsigned long long)unur1, (long)adv, dt_idle, dt_pin, dt_many, (long)(mn_a - mn_b));"
-      "  return NULL;"
-      "}"
-      "int main(void) {"
-      "  if (alien_lib_init() != 0) return 10;"
-      "  pthread_t th; void *ret = (void *)99;"
-      "  if (pthread_create(&th, NULL, s7_worker, NULL) != 0 || pthread_join(th, &ret) != 0 || ret != NULL) return (int)(intptr_t)ret;"
-      "  if (alien_lib_shutdown() != 0) return 11;"
-      "  return 0;"
-      "}")))
-
-;; Verify Wave S7 Pillar 6 GC-before-trim live on x86-64 (%gs and --lib-tc=r15) and structurally on AArch64.
-(def- check-wave-s7-trim-gc ((alien str) (wd str) (lib-aln str) (lib-o str) (cc any) (objcp any) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
-  (with-paths! wd ((s7-c "s7_trim_gc.c") (r15-o "s7_r15.o")
+;; Wave S7 GC-before-trim checks on the %gs and r15 libraries, plus the AArch64 disassembly audit.
+(def- check-wave-s7-trim-gc ((alien str) (wd str) (lib-aln str) (lib-o str) (skip-log str) cc objcp (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (with-paths! wd ((r15-o "s7_r15.o")
                    (gs-po "s7_gs_probe.o") (r15-po "s7_r15_probe.o")
+                   (gs-ho "s7_gs_host.o") (r15-ho "s7_r15_host.o")
                    (gs-bin "s7_gs_bin") (r15-bin "s7_r15_bin") (a64-o "s7_a64_trim.o"))
-    (let* ((_wc (write-file s7-c (s7-trim-gc-host-src)))
-           (cr15 (alien-lib! alien '("--lib-tc=r15" "-O1" "--caps" "ffi") lib-aln r15-o))
+    (let* ((cr15 (alien-lib! alien '("--lib-tc=r15" "-O1" "--caps" "ffi") lib-aln r15-o))
            (ca64 (alien-lib! alien '("-Os" "--caps" "ffi" "--target" "aarch64-linux") lib-aln a64-o))
            (od (or (sh/which "llvm-objdump")
                    (if (sh/file-p "/usr/local/bin/objdump") "/usr/local/bin/objdump" nil)
                    (sh/which "objdump")))
-           (da64 (if (and (stringp od) (fx= (at ca64 0) 0)) (exec-cmd! (list od "-dr" a64-o)) (vec 1 "" "skip")))
+           (od-a64 (if (and (stringp od) (trim-objdump-a64-ok-p od)) od nil))
+           (da64 (if (and (stringp od-a64) (fx= (at ca64 0) 0)) (exec-cmd! (list od-a64 "-dr" a64-o)) (vec 1 "" "skip")))
            (a64-ok (and (fx= (at da64 0) 0)
                         (has-all-sub-p (at da64 1) '("<rt_lib_run_trim_gc_on_tc>:" "<rt_lib_trim_gc_body>:"))))
-           (f0 (chk-all! fail
-                 ((fx= (at cr15 0) 0) "Wave S7 x86-64 --lib --lib-tc=r15 compiles with rt_lib_run_trim_gc_on_tc" (at cr15 2))
-                 ((and (fx= (at ca64 0) 0) a64-ok)
-                  "Wave S7 AArch64 --lib -Os emits rt_lib_run_trim_gc_on_tc + rt_lib_trim_gc_body" (cat (at ca64 2) (at da64 2))))))
-      (with-tools-or-skip! (cc objcp)
-        "Wave S7 live %gs + --lib-tc=r15 GC-before-trim checks: cc/objcopy not found" f0
+           (f0 (chk (fx= (at cr15 0) 0)
+                    "Wave S7 x86-64 --lib --lib-tc=r15 compiles with rt_lib_run_trim_gc_on_tc" (at cr15 2) fail))
+           (f1 (if (not (stringp od-a64))
+                 (progn (print "  [SKIP] Wave S7 AArch64 disassembly: no AArch64-capable objdump")
+                        (log-skip skip-log "s7-a64-objdump")
+                        f0)
+                 (chk (and (fx= (at ca64 0) 0) a64-ok)
+                   "Wave S7 AArch64 --lib -Os emits rt_lib_run_trim_gc_on_tc + rt_lib_trim_gc_body"
+                   (cat (at ca64 2) (at da64 2)) f0))))
+      (with-tools-or-skip! ((if (null cc) nil "cc") objcp)
+        "Wave S7 live %gs + --lib-tc=r15 GC-before-trim checks: cc/objcopy not found" f1
+        (sh/path-join wd "skips.log") "s7-tooling"
         (let* ((og (objcopy-global! objcp '("rt_lib_tc_key") lib-o gs-po))
                (or15 (when-ok! cr15 (objcopy-global! objcp '("rt_lib_tc_key") r15-o r15-po)))
-               (cg (when-ok! og (exec-cmd! (list cc "-O2" s7-c gs-po "-lpthread" "-o" gs-bin)) (at og 2)))
-               (cr (when-ok! or15 (exec-cmd! (list cc "-O2" s7-c r15-po "-lpthread" "-o" r15-bin)) (at or15 2)))
-               (rg (when-ok! cg (exec-cmd! (list gs-bin)) (at cg 2)))
-               (rr (when-ok! cr (exec-cmd! (list r15-bin)) (at cr 2))))
-          (chk-all! f0
-            ((and (fx= (at rg 0) 0) (s/contains (at rg 1) "S7_TRIM_GC_OK"))
-             (cat "Wave S7 live x86-64 %gs <4MiB GC-before-trim + 500x idle zero-GC + 4MiB zero-thrash: " (s/trim (at rg 1)))
-             (cat (at cg 2) (at rg 1) (at rg 2)))
-            ((and (fx= (at rr 0) 0) (s/contains (at rr 1) "S7_TRIM_GC_OK"))
-             (cat "Wave S7 live x86-64 --lib-tc=r15 <4MiB GC-before-trim + 500x idle zero-GC + 4MiB zero-thrash: " (s/trim (at rr 1)))
-             (cat (at cr 2) (at rr 1) (at rr 2)))))))))
+               (bh-gs (when-ok! og
+                        (if (build-lib-host "x86-64-linux" "x86-64-linux" "lib_objects/hosts_c/trim_s7_host.aln" gs-ho)
+                          (vec 0 "" "") (vec 1 "" "host build failed"))))
+               (bh-r15 (when-ok! or15
+                         (if (build-lib-host "x86-64-linux" "x86-64-linux-r15" "lib_objects/hosts_c/trim_s7_host.aln" r15-ho)
+                           (vec 0 "" "") (vec 1 "" "host build failed"))))
+               (cg (when-ok! bh-gs
+                     (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" gs-ho
+                                               (list "-rdynamic" gs-po "-lpthread") gs-bin))
+                     (at bh-gs 2)))
+               (cr (when-ok! bh-r15
+                     (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" r15-ho
+                                               (list "-rdynamic" r15-po "-lpthread") r15-bin))
+                     (at bh-r15 2)))
+               (rga (when-ok! cg (exec-cmd! (list gs-bin))))
+               (rgb (when-ok! cg (exec-cmd! (lib-host-fill0 (list gs-bin)))))
+               (rra (when-ok! cr (exec-cmd! (list r15-bin))))
+               (rrb (when-ok! cr (exec-cmd! (lib-host-fill0 (list r15-bin))))))
+          (chk-all! f1
+            ((and (fx= (at cg 0) 0)
+                  (fx= (at rga 0) 0) (fx= (at rgb 0) 0)
+                  (s/contains (at rga 1) "S7_TRIM_GC_OK") (s/contains (at rgb 1) "S7_TRIM_GC_OK"))
+             (cat "Wave S7 live x86-64 %gs <4MiB GC-before-trim + 500x idle zero-GC + 4MiB zero-thrash: " (s/trim (at rga 1)))
+             (cat (at cg 2) (at rga 1) (at rga 2) (at rgb 1) (at rgb 2)))
+            ((and (fx= (at cr 0) 0)
+                  (fx= (at rra 0) 0) (fx= (at rrb 0) 0)
+                  (s/contains (at rra 1) "S7_TRIM_GC_OK") (s/contains (at rrb 1) "S7_TRIM_GC_OK"))
+             (cat "Wave S7 live x86-64 --lib-tc=r15 <4MiB GC-before-trim + 500x idle zero-GC + 4MiB zero-thrash: " (s/trim (at rra 1)))
+             (cat (at cr 2) (at rra 1) (at rra 2) (at rrb 1) (at rrb 2)))))))))
 
 ;; Verify `-O1` parity for the main trim host plus actor `sbin` (subtag 144) reclaim and `pid` (subtag 72) zero-GC drop.
-(def- check-actor-sbin-pid-and-o1 ((alien str) (wd str) (lib-aln str) (host-c str) (cc (? str)) (objcp (? str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
-  (if (or (not (stringp cc)) (not (stringp objcp)))
-    fail
+(def- check-actor-sbin-pid-and-o1 ((alien str) (wd str) (lib-aln str) (skip-log str) cc objcp (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (if (or (null cc) (null objcp))
+    (progn (print "  [SKIP] actor sbin/pid + -O1 parity checks: cc/objcopy not found")
+           (log-skip skip-log "actor-tooling")
+           fail)
     (with-paths! wd ((o1-o "trim_lib_o1.o") (o1-po "trim_lib_o1_probe.o") (o1-bin "trim_host_o1")
+                     (o1-ho "trim_host_o1_host.o")
                      (act-aln "trim_act.aln") (act-h "trim_act.h") (act-o "trim_act.o")
-                     (act-po "trim_act_probe.o") (act-c "trim_act_host.c") (act-bin "trim_act_host"))
+                     (act-po "trim_act_probe.o") (act-ho "trim_act_host.o") (act-bin "trim_act_host"))
       (let* ((c-o1 (alien-lib! alien '("-O1" "--caps" "ffi") lib-aln o1-o))
              (oc-o1 (when-ok! c-o1 (objcopy-global! objcp '("rt_lib_tc_key" "rt_slab_pool") o1-o o1-po)))
-             (cc-o1 (when-ok! oc-o1 (exec-cmd! (list cc "-O2" "-I" wd host-c o1-po "-lpthread" "-o" o1-bin)) (at oc-o1 2)))
-             (r-o1 (when-ok! cc-o1 (exec-cmd! (list o1-bin))))
-             (f1 (chk (and (fx= (at cc-o1 0) 0) (fx= (at r-o1 0) 0) (s/contains (at r-o1 1) "HOST_OK"))
-                   "x64 -O1 --lib parity across all idle-trim and backoff regressions" (cat (at c-o1 2) (at cc-o1 2) (at r-o1 2)) fail))
+             (bh-o1 (when-ok! oc-o1
+                      (if (build-lib-host "x86-64-linux" "x86-64-linux" "lib_objects/hosts_c/trim_host.aln" o1-ho)
+                        (vec 0 "" "") (vec 1 "" "host build failed"))))
+             (cc-o1 (when-ok! bh-o1
+                      (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" o1-ho
+                                                (list "-rdynamic" o1-po "-lpthread") o1-bin))
+                      (at bh-o1 2)))
+             (r-o1a (when-ok! cc-o1 (exec-cmd! (list o1-bin))))
+             (r-o1b (when-ok! cc-o1 (exec-cmd! (lib-host-fill0 (list o1-bin)))))
+             (f1 (chk (and (fx= (at cc-o1 0) 0)
+                           (fx= (at r-o1a 0) 0) (fx= (at r-o1b 0) 0)
+                           (s/contains (at r-o1a 1) "HOST_OK") (s/contains (at r-o1b 1) "HOST_OK"))
+                   "x64 -O1 --lib parity across all idle-trim and backoff regressions (both fills)"
+                   (cat (at c-o1 2) (at cc-o1 2) (at r-o1a 1) (at r-o1a 2) (at r-o1b 1) (at r-o1b 2)) fail))
              (_wa (write-file act-aln
                     (cat (lines-nl!
                            "(def- dup-s ((s str) (k i64)) -> str (if (fx<= k 0) s (dup-s (cat s s) (fx- k 1))))"
@@ -1215,35 +1327,25 @@
                              "(let* ((me (self)) (p (spawn echo-a (list me))) (_ (send p (dup-s \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\" k)))) (ffi-handle-set h (recv)))")
                            (pin-pid () :eff "(!ffi !actors)" "(ffi-handle-new (spawn idle-a nil))")
                            (unpin (h) :ffi "(progn (ffi-handle-free h) 0)")))))
-             (_wc (write-file act-c
-                    (lines-nl!
-                      "#include <stdio.h>" "#include <stdint.h>" "#include <pthread.h>" "#include \"trim_act.h\""
-                      "extern uint64_t rt_lib_tc_key;"
-                      "int main(void) {"
-                      "  if (alien_lib_init() != 0) return 1;"
-                      "  int64_t hs = a_pin_sbin(16);"
-                      "  if (hs <= 0 || alien_lib_thread_trim() < 0) return 2;"
-                      "  char *tc = (char *)pthread_getspecific((pthread_key_t)rt_lib_tc_key);"
-                      "  int64_t los0 = *(int64_t *)(tc + 69992), mj0 = *(int64_t *)(tc + 152);"
-                      "  if (los0 < 4 * 1024 * 1024 || a_unpin(hs) != 0 || alien_lib_thread_trim() < 0) return 3;"
-                      "  int64_t los1 = *(int64_t *)(tc + 69992), mj1 = *(int64_t *)(tc + 152);"
-                      "  if (mj1 != mj0 + 1 || los1 != 0) { fprintf(stderr, \"sbin reclaim mj=%ld->%ld los=%ld->%ld\\n\", (long)mj0, (long)mj1, (long)los0, (long)los1); return 4; }"
-                      "  int64_t p10 = a_pin_u8(10 * 1024 * 1024), hp = a_pin_pid(), hs4 = a_pin_sbin(7);"
-                      "  if (p10 <= 0 || hp <= 0 || hs4 <= 0 || alien_lib_thread_trim() < 0) return 5;"
-                      "  int64_t mjp0 = *(int64_t *)(tc + 152);"
-                      "  if (a_unpin(hp) != 0) return 6;"
-                      "  for (int i = 0; i < 40; i++) { if (a_set_sbin(hs4, 7) != 1) return 6; }"
-                      "  int64_t mjp1 = *(int64_t *)(tc + 152);"
-                      "  if (mjp1 != mjp0) { fprintf(stderr, \"pid/4K-sbin drop spurious auto-trim mj=%ld->%ld\\n\", (long)mjp0, (long)mjp1); return 7; }"
-                      "  if (a_unpin(hs4) != 0 || a_unpin(p10) != 0 || alien_lib_thread_detach() != 0) return 8;"
-                      "  printf(\"ACTOR_SBIN_PID_OK\\n\"); return 0;"
-                      "}")))
+             (_wc nil)
              (ca (alien-lib! alien (list "-O2" "--caps" "ffi,actors" "--emit-header" act-h) act-aln act-o))
+             (hc (if (fx= (at ca 0) 0) (header-compile cc act-h) ca))
+             (f2 (chk (fx= (at hc 0) 0) "trim_act.h compiles as strict C11" (at hc 2) f1))
              (oca (when-ok! ca (objcopy-global! objcp '("rt_lib_tc_key") act-o act-po)))
-             (cca (when-ok! oca (exec-cmd! (list cc "-O2" "-I" wd act-c act-po "-lpthread" "-o" act-bin)) (at oca 2)))
-             (ra (when-ok! cca (exec-cmd! (list act-bin)))))
-        (chk (and (fx= (at cca 0) 0) (fx= (at ra 0) 0) (s/contains (at ra 1) "ACTOR_SBIN_PID_OK"))
-          "actor sbin (subtag 144) 1st-trim reclaim + pid (subtag 72) zero auto-trim GC" (cat (at ca 2) (at cca 2) (at ra 2)) f1)))))
+             (bha (when-ok! oca
+                      (if (build-lib-host "x86-64-linux" "x86-64-linux" "lib_objects/hosts_c/trim_act_host.aln" act-ho)
+                        (vec 0 "" "") (vec 1 "" "host build failed"))))
+             (cca (when-ok! bha
+                    (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" act-ho
+                                              (list "-rdynamic" act-po "-lpthread") act-bin))
+                    (at bha 2)))
+             (raa (when-ok! cca (exec-cmd! (list act-bin))))
+             (rab (when-ok! cca (exec-cmd! (lib-host-fill0 (list act-bin))))))
+        (chk (and (fx= (at cca 0) 0)
+                    (fx= (at raa 0) 0) (fx= (at rab 0) 0)
+                    (s/contains (at raa 1) "ACTOR_SBIN_PID_OK") (s/contains (at rab 1) "ACTOR_SBIN_PID_OK"))
+          "actor sbin (subtag 144) 1st-trim reclaim + pid (subtag 72) zero auto-trim GC (both fills)"
+          (cat (at ca 2) (at cca 2) (at raa 1) (at raa 2) (at rab 1) (at rab 2)) f2)))))
 
 ;; Parse non-negative base-16 ASCII string (optional `0x` prefix) to i64, or -1 on invalid/overflow.
 (def- ltt-hex-i64-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -1400,58 +1502,13 @@
       (h-valid (h) :ffi "(ffi-handle-valid-p h)")
       (h-free (h) :ffi "(ffi-handle-free h)"))))
 
-;; C host driving reentrant/direct `ffi-callback` and `export-c` take-and-trap busy-handle poisoning.
-(def- cb-err-h-host-c () -> str
-  (cat
-    (lines-nl! "#include <stdio.h>" "#include <stdint.h>" "#include <string.h>")
-    (c-alien-lib-externs)
-    (lines-nl!
-      "extern const char *alien_last_error(void);"
-      "extern int64_t c_mk(int64_t v); extern int64_t c_reg_cb_init(void); extern int64_t c_run_cb(int64_t h);"
-      "extern int64_t c_exp_take_boom(int64_t h); extern int64_t c_h_valid(int64_t h); extern int64_t c_h_free(int64_t h);"
-      "typedef int64_t (*cb_fn_t)(int64_t);"
-      "static cb_fn_t g_cb = NULL;"
-      "int64_t c_reg_cb(void *fn) { g_cb = (cb_fn_t)fn; return fn ? 1 : 0; }"
-      "int64_t c_call_cb(void *fn, int64_t h) {"
-      "  int64_t r = ((cb_fn_t)fn)(h); const char *e = alien_last_error();"
-      "  if (r != 0 || !e || !strstr(e, \"cb_take_boom\")) return -101;"
-      "  return 1;"
-      "}"
-      "int main(void) {"
-      "  if (alien_lib_init() != 0) return 1;"
-      "  if (c_reg_cb_init() != 1 || !g_cb) return 2;"
-      "  /* 1. Reentrant export-c -> extern-c -> ffi-callback take-and-trap poisons busy handle. */"
-      "  int64_t h1 = c_mk(128);"
-      "  if (h1 <= 0 || c_h_valid(h1) != 1) return 3;"
-      "  if (c_run_cb(h1) != 1) return 4;"
-      "  if (c_h_valid(h1) != -1 || c_h_free(h1) != 1) return 5;"
-      "  /* 2. Direct host C -> ffi-callback take-and-trap poisons busy handle. */"
-      "  int64_t h2 = c_mk(128);"
-      "  if (h2 <= 0 || c_h_valid(h2) != 1) return 6;"
-      "  if (g_cb(h2) != 0) return 7;"
-      "  const char *e2 = alien_last_error();"
-      "  if (!e2 || !strstr(e2, \"cb_take_boom\")) return 8;"
-      "  if (c_h_valid(h2) != -1 || c_h_free(h2) != 1) return 9;"
-      "  /* 3. export-c take-and-trap poisons busy handle and returns :on-error sentinel. */"
-      "  int64_t h3 = c_mk(128);"
-      "  if (h3 <= 0 || c_h_valid(h3) != 1) return 10;"
-      "  if (c_exp_take_boom(h3) != -77) return 11;"
-      "  const char *e3 = alien_last_error();"
-      "  if (!e3 || !strstr(e3, \"exp_take_boom\")) return 12;"
-      "  if (c_h_valid(h3) != -1 || c_h_free(h3) != 1) return 13;"
-      "  if (alien_lib_thread_detach() != 0) return 14;"
-      "  if (alien_lib_shutdown() != 0) return 15;"
-      "  printf(\"ERR_H_CB_OK\\n\"); return 0;"
-      "}")))
-
-;; Verify AArch64 `--lib` catch helpers (`__xa_a64_tramp_catch_f`/`_r`) and callbacks, ACR x86-64/AArch64 `--acr --lib`,
-;; and live x86-64 `ffi-callback` + `--acr --lib` busy-handle poison on trap (`rt_ffi_set_last_err_val_h`).
-(def- check-handle-err-h-wiring ((alien str) (wd str) (cc (? str)) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+;; Pure Alien host driving reentrant/direct `ffi-callback` and `export-c` take-and-trap busy-handle poisoning.
+(def- check-handle-err-h-wiring ((alien str) (wd str) (skip-log str) cc (fail i64)) -> i64 (!io !fs-ro !fs !exec)
   (with-paths! wd ((cb-aln "ht_cb.aln") (x64-o "ht_cb_x64.o") (a64-o "ht_cb_a64.o")
                    (acr-x64-o "ht_cb_acr_x64.o") (acr-a64-o "ht_cb_acr_a64.o")
-                   (hc "ht_cb_host.c") (bin-x64 "ht_cb_x64_host") (bin-acr "ht_cb_acr_host"))
+                   (hx-o "ht_cb_host.o") (bin-x64 "ht_cb_x64_host") (bin-acr "ht_cb_acr_host"))
     (let* ((_w1 (write-file cb-aln (cb-err-h-aln-src)))
-           (_w2 (write-file hc (cb-err-h-host-c)))
+           (_w2 nil)
            (cx (alien-lib! alien '("-O2" "--caps" "ffi") cb-aln x64-o))
            (ca (alien-lib! alien '("-O2" "--caps" "ffi" "--target" "aarch64-linux") cb-aln a64-o))
            (cax (exec-cmd! (list alien "--acr" "--lib" "-O1" "--file" cb-aln "--out-obj" acr-x64-o)))
@@ -1462,6 +1519,7 @@
                  (cat (at cx 2) (at ca 2) (at cax 2) (at caa 2)) fail))
            (f1 (with-tools-or-skip! (objd)
                  "AArch64/ACR/callback _h objdump checks (missing llvm-objdump)" f0
+                 (sh/path-join wd "skips.log") "cb-objdump"
                  (let* ((da (when-ok! ca (disasm-obj! objd a64-o)))
                         (dax (when-ok! cax (disasm-obj! objd acr-x64-o)))
                         (daa (when-ok! caa (disasm-obj! objd acr-a64-o)))
@@ -1484,19 +1542,35 @@
                        ((and (fx= (at daa 0) 0) (verify-err-h-adrp-selftest) (verify-only-err-h-tramps aal nil nil))
                         "ACR AArch64 --acr --lib handle+callback trampolines call rt_ffi_set_last_err_val_h (never plain _val)"
                         (at daa 2))))))))
-      (with-tools-or-skip! (cc)
-        "live x64 + ACR x64 ffi-callback busy-handle poison checks: no cc on PATH" f1
-        (let* ((lx (when-ok! cx (exec-cmd! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" hc x64-o "-lpthread" "-o" bin-x64))))
-               (rx (when-ok! lx (exec-cmd! (list bin-x64))))
-               (la (when-ok! cax (exec-cmd! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" hc acr-x64-o "-lpthread" "-o" bin-acr))))
-               (ra (when-ok! la (exec-cmd! (list bin-acr)))))
+      (with-tools-or-skip! ((if (null cc) nil "cc"))
+        "live x64 + ACR x64 ffi-callback busy-handle poison checks: no C compiler on PATH" f1
+        (sh/path-join wd "skips.log") "cb-cc"
+        (let* ((bh (when-ok! cx
+                      (if (build-lib-host "x86-64-linux" "x86-64-linux" "lib_objects/hosts_c/trim_cb_host.aln" hx-o)
+                        (vec 0 "" "") (vec 1 "" "host build failed"))))
+               (lx (when-ok! bh
+                     (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" hx-o
+                                               (list "-rdynamic" x64-o "-lpthread") bin-x64))
+                     (at bh 2)))
+               (rxa (when-ok! lx (exec-cmd! (list bin-x64))))
+               (rxb (when-ok! lx (exec-cmd! (lib-host-fill0 (list bin-x64)))))
+               (la (when-ok! cax
+                     (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" hx-o
+                                               (list "-rdynamic" acr-x64-o "-lpthread") bin-acr))
+                     "host build failed"))
+               (raa (when-ok! la (exec-cmd! (list bin-acr))))
+               (rab (when-ok! la (exec-cmd! (lib-host-fill0 (list bin-acr))))))
           (chk-all! f1
-            ((and (fx= (at lx 0) 0) (fx= (at rx 0) 0) (s/contains (at rx 1) "ERR_H_CB_OK"))
-             "live x86-64 --lib ffi-callback (reentrant + direct) and export-c take-and-trap poison busy handles"
-             (cat (at lx 2) (at rx 1) (at rx 2)))
-            ((and (fx= (at la 0) 0) (fx= (at ra 0) 0) (s/contains (at ra 1) "ERR_H_CB_OK"))
-             "live ACR x86-64 --acr --lib ffi-callback and export-c take-and-trap poison busy handles"
-             (cat (at la 2) (at ra 1) (at ra 2)))))))))
+            ((and (fx= (at lx 0) 0)
+                  (fx= (at rxa 0) 0) (fx= (at rxb 0) 0)
+                  (s/contains (at rxa 1) "ERR_H_CB_OK") (s/contains (at rxb 1) "ERR_H_CB_OK"))
+             "live x86-64 --lib ffi-callback (reentrant + direct) and export-c take-and-trap poison busy handles (both fills)"
+             (cat (at lx 2) (at rxa 1) (at rxa 2) (at rxb 1) (at rxb 2)))
+            ((and (fx= (at la 0) 0)
+                  (fx= (at raa 0) 0) (fx= (at rab 0) 0)
+                  (s/contains (at raa 1) "ERR_H_CB_OK") (s/contains (at rab 1) "ERR_H_CB_OK"))
+             "live ACR x86-64 --acr --lib ffi-callback and export-c take-and-trap poison busy handles (both fills)"
+             (cat (at la 2) (at raa 1) (at raa 2) (at rab 1) (at rab 2)))))))))
 
 ;; First half of `trim_lib.aln`: private helpers plus burst, handle, map, vec, and ext-bytes C-ABI exports.
 (def- trim-lib-defs-a () -> str
@@ -1599,421 +1673,7 @@
 (def- trim-lib-aln-src () -> str
   (cat (trim-lib-defs-a) (trim-lib-defs-b)))
 
-;; Worker threads, timing/RSS probes, and C backoff-loop helpers for the main x86-64 trim C host.
-(def- host-c-threads () -> str
-  (cat
-    (lines-nl!
-      "#define _GNU_SOURCE"
-      "#include <stdio.h>" "#include <stdint.h>" "#include <stdlib.h>" "#include <string.h>"
-      "#include <time.h>" "#include <pthread.h>" "#include <sys/resource.h>"
-      "#include \"trim_lib.h\"")
-    (c-tc-macros)
-    (lines-nl!
-      "extern uint64_t rt_lib_tc_key;"
-      "extern int64_t rt_slab_pool[];"
-      "static int trim_n(int n) { for (int i = 0; i < n; i++) { if (alien_lib_thread_trim() < 0) return 0; } return 1; }"
-      "static int bump_trims(int64_t h, int n, int base) { for (int i = 0; i < n; i++) { if (c_bump_map(h, i + base) != 1 || alien_lib_thread_trim() < 0) return 0; } return 1; }"
-      "static int sat_backoff(int64_t h, int base, int fin) { return bump_trims(h, 64, base) && c_bump_map(h, fin) == 1; }"
-      "static int loop1_trim(int64_t (*f)(int64_t), int64_t h, int n) { for (int i = 0; i < n; i++) { if (f(h) != 1 || alien_lib_thread_trim() < 0) return 0; } return 1; }"
-      "static int loop2_trim(int64_t (*f)(int64_t), int64_t (*g)(int64_t), int64_t h, int n) { for (int i = 0; i < n; i++) { if (f(h) != 1 || alien_lib_thread_trim() < 0 || g(h) != 1 || alien_lib_thread_trim() < 0) return 0; } return 1; }"
-      "static int loop_i_trim(int64_t (*f)(int64_t, int64_t), int64_t h, int n) { for (int i = 0; i < n; i++) { if (f(h, i) != 1 || alien_lib_thread_trim() < 0) return 0; } return 1; }"
-      "static int check_fbip_clear(uint8_t *tc, int64_t (*fn)(int64_t), int64_t nsz_k, int64_t los0, const char *tag) {"
-      "  int64_t old0 = TC_OLD; if (fn(nsz_k) <= 0) return 0;"
-      "  int64_t id = TC_ID, old_mid = TC_OLD;"
-      "  if (id >= 0 || ID_META(id) != 0 || old_mid < old0 + 1048576) { fprintf(stderr, \"%s lost dirty bit id=%lx old=%ld->%ld\\n\", tag, (unsigned long)id, (long)old0, (long)old_mid); return 0; }"
-      "  if (alien_lib_thread_trim() < 0) return 0;"
-      "  int64_t los1 = TC_LOS, old1 = TC_OLD;"
-      "  if (los1 > los0 || old1 > old0 + 65536) { fprintf(stderr, \"%s leaked los=%ld->%ld old=%ld->%ld\\n\", tag, (long)los0, (long)los1, (long)old0, (long)old1); return 0; }"
-      "  return 1;"
-      "}"
-      "static int check_nur_reset(uint8_t *tc, int64_t cm_eb, int base, int fin, int64_t (*fn)(int64_t), int64_t nsz_k, const char *tag) {"
-      "  if (!sat_backoff(cm_eb, base, fin)) return 0;"
-      "  int64_t id0 = TC_ID; if (id0 >= 0 || ID_CD(id0) == 0 || fn(nsz_k) <= 0) return 0;"
-      "  int64_t id1 = TC_ID; if (id1 >= 0 || ID_META(id1) != 0 || alien_lib_thread_trim() < 0) { fprintf(stderr, \"%s reset failed id=%lx\\n\", tag, (unsigned long)id1); return 0; }"
-      "  return 1;"
-      "}"
-      "static void *nur_thrash_thr(void *arg) {"
-      "  (void)arg;"
-      "  /* Pin 64 KiB in a handle so first minor GC promotes it into old-gen (u_old > 0, idle_live == 0),"
-      "   * then run 1000 x 128 KiB transient nursery calls (~32 minor GCs) that repeatedly cross u_nur + u_old > 4 MiB"
-      "   * while keeping both u_nur <= 4 MiB and u_old <= 4 MiB individually. */"
-      "  int64_t hp64 = c_pin_glob(65536);"
-      "  if (hp64 <= 0 || c_read_pin(hp64) != 77) return (void *)10;"
-      "  for (int i = 0; i < 64; i++) if (c_nur_burst(8, 0) != 24) return (void *)1;"
-      "  uint8_t *tc = (uint8_t *)pthread_getspecific((pthread_key_t)rt_lib_tc_key);"
-      "  if (!tc) return (void *)2;"
-      "  int64_t nsz = TC_NSZ, u_old0 = TC_OLD, idle0 = TC_ID;"
-      "  if (nsz <= 0 || u_old0 < 65536 || idle0 != 0) { fprintf(stderr, \"nur prep nsz=%ld u_old=%ld idle=%ld\\n\", (long)nsz, (long)u_old0, (long)idle0); return (void *)11; }"
-      "  struct rusage ru0, ru1;"
-      "  if (getrusage(RUSAGE_THREAD, &ru0) != 0) return (void *)12;"
-      "  int64_t mn0 = TC_MN, mj0 = TC_MJ, cross = 0;"
-      "  for (int i = 0; i < 1000; i++) {"
-      "    if (c_nur_burst(8, 0) != 24) return (void *)3;"
-      "    int64_t un = TC_I64(70016) - TC_I64(16), uo = TC_OLD;"
-      "    if (un <= 4194304 && uo <= 4194304 && un + uo > 4194304) cross++;"
-      "  }"
-      "  int64_t mn1 = TC_MN, mj1 = TC_MJ;"
-      "  if (getrusage(RUSAGE_THREAD, &ru1) != 0) return (void *)13;"
-      "  long df = ru1.ru_minflt - ru0.ru_minflt;"
-      "  int64_t exp_min = (1000LL * 131072LL) / (nsz * 2LL); if (exp_min < 8) exp_min = 8;"
-      "  if (mn1 - mn0 < exp_min || mj1 != mj0 || cross < 10 || df >= 4096 || c_read_pin(hp64) != 77) {"
-      "    fprintf(stderr, \"nur thrash mn=%ld->%ld (need>=%ld) mj=%ld->%ld cross=%ld minflt=%ld u_old=%ld\\n\", (long)mn0, (long)mn1, (long)exp_min, (long)mj0, (long)mj1, (long)cross, df, (long)u_old0);"
-      "    return (void *)4;"
-      "  }"
-      "  if (c_unpin_glob(hp64) != 0 || alien_lib_thread_detach() != 0) return (void *)5;"
-      "  return NULL;"
-      "}"
-      "static void *grown_8m_thr(void *arg) {"
-      "  (void)arg;"
-      "  /* Grow a fresh thread nursery to 8 MiB via one 6 MiB pair burst, then run 120 minor-GC cycles (8 MiB/call)"
-      "   * and 500 x 256 KiB steady-state calls: must incur 0 spurious major GCs and zero MADV_DONTNEED page-fault thrash. */"
-      "  if (c_make_big(6 * 1024 * 1024) != 131) return (void *)1;"
-      "  uint8_t *tc = (uint8_t *)pthread_getspecific((pthread_key_t)rt_lib_tc_key);"
-      "  if (!tc) return (void *)2;"
-      "  int64_t nsz = TC_NSZ;"
-      "  if (nsz != 8388608) { fprintf(stderr, \"grown_8m prep nsz=%ld\\n\", (long)nsz); return (void *)3; }"
-      "  /* Warm up all 8 MiB nursery pages once before measuring steady-state RUSAGE_THREAD minflt. */"
-      "  if (c_nur_burst(512, 0) != 1536) return (void *)4;"
-      "  struct rusage ru0, ru1; if (getrusage(RUSAGE_THREAD, &ru0) != 0) return (void *)5;"
-      "  int64_t mn0 = TC_MN, mj0 = TC_MJ;"
-      "  for (int i = 0; i < 120; i++) if (c_nur_burst(512, 0) != 1536) return (void *)6;"
-      "  for (int i = 0; i < 500; i++) if (c_nur_burst(16, 0) != 48) return (void *)7;"
-      "  int64_t mn1 = TC_MN, mj1 = TC_MJ;"
-      "  if (getrusage(RUSAGE_THREAD, &ru1) != 0) return (void *)8;"
-      "  long df = ru1.ru_minflt - ru0.ru_minflt;"
-      "  if (mn1 - mn0 < 100 || mj1 != mj0 || df >= 4096) { fprintf(stderr, \"grown_8m thrash mn=%ld->%ld mj=%ld->%ld minflt=%ld\\n\", (long)mn0, (long)mn1, (long)mj0, (long)mj1, df); return (void *)9; }"
-      "  if (alien_lib_thread_detach() != 0) return (void *)10;"
-      "  return NULL;"
-      "}"
-      "static void *pool_filler_thr(void *arg) {"
-      "  (void)arg;"
-      "  for (int i = 0; i < 4; i++) {"
-      "    if (c_midcall_boom(6 * 1024 * 1024) != 0) return (void *)1;"
-      "    const char *e = alien_last_error(); if (!e || !strstr(e, \"s4_pool_err\")) return (void *)2;"
-      "  }"
-      "  if (alien_lib_thread_detach() != 0) return (void *)3;"
-      "  return NULL;"
-      "}"
-      "static long rss_kib(void) {"
-      "  FILE *f = fopen(\"/proc/self/smaps_rollup\", \"r\"); if (!f) return -1;"
-      "  char buf[256]; long r = -1;"
-      "  while (fgets(buf, sizeof(buf), f)) { if (strncmp(buf, \"Rss:\", 4) == 0) { r = strtol(buf + 4, NULL, 10); break; } }"
-      "  fclose(f); return r;"
-      "}"
-      "static long now_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec*1000000L + ts.tv_nsec/1000L; }"
-      "int64_t host_reent_cb(int64_t mode) {"
-      "  if (mode == 99) { uint8_t *t = (uint8_t *)pthread_getspecific((pthread_key_t)rt_lib_tc_key); return t ? *(int64_t *)(t + 152) : -1; }"
-      "  if (alien_lib_thread_trim() != -1) return -100;"
-      "  if (mode == 1) return c_small_work(10);"
-      "  if (mode == 2) { int64_t r = c_boom(0); const char *e = alien_last_error(); return (r == 0 && e && strstr(e, \"s4_boom_err\")) ? 77 : -200; }"
-      "  return 0;"
-      "}")))
-
-;; Part 1 of `host.c` `main`: burst RSS drop, 2000-call zero-thrash, handle decay, pool drain, worker threads, & oversized nursery.
-(def- host-c-main-a () -> str
-  (lines-nl!
-    "int main(void) {"
-    "  if (alien_lib_thread_trim() != -1) { fprintf(stderr, \"before-init\\n\"); return 1; }"
-    "  if (alien_lib_init() != 0) return 2;"
-    "  if (alien_lib_thread_trim() != 0) { fprintf(stderr, \"unattached\\n\"); return 3; }"
-    "  long r0 = rss_kib();"
-    "  if (c_make_big(24 * 1024 * 1024) != 131) return 4; long r1 = rss_kib();"
-    "  if (c_midcall_gc(12 * 1024 * 1024) != 200) return 14; long r1m = rss_kib();"
-    "  int64_t tr = alien_lib_thread_trim(); if (tr < 0) return 5;"
-    "  long t0 = now_us(); int64_t acc = 0; for (int i = 0; i < 2000; i++) acc += c_small_work(i);"
-    "  long dt = now_us() - t0, r2 = rss_kib();"
-    "  if (acc != 2013000 || dt > 100000) { fprintf(stderr, \"thrash dt=%ld\\n\", dt); return 6; }"
-    "  if (r0 < 0 || r1 < 0 || r1m < 0 || r2 < 0 || r1 > r0 + 16384 || r1m > r0 + 16384 || r2 > r0 + 16384) { fprintf(stderr, \"rss r0=%ld r1=%ld r1m=%ld r2=%ld\\n\", r0, r1, r1m, r2); return 7; }"
-    "  int64_t ph = c_pin_glob(8 * 1024 * 1024); if (ph <= 0 || c_read_pin(ph) != 77) return 15;"
-    "  uint8_t *tc = (uint8_t *)pthread_getspecific((pthread_key_t)rt_lib_tc_key); if (!tc) return 25;"
-    "  long tp0 = now_us(); int64_t pacc = 0; for (int i = 0; i < 500; i++) pacc += c_small_work(i);"
-    "  long dtp = now_us() - tp0;"
-    "  if (pacc != 128250 || dtp > 100000 || c_read_pin(ph) != 77) { fprintf(stderr, \"pin thrash dtp=%ld\\n\", dtp); return 16; }"
-    "  int64_t mc0 = TC_MJ;"
-    "  for (int i = 0; i < 5; i++) {"
-    "    int64_t sh = c_pin_imm(42), th = c_pin_true();"
-    "    if (sh <= 0 || th <= 0 || c_unpin_glob(sh) != 0 || c_unpin_glob(th) != 0 || c_nur_burst(145, 0) != 435) return 26;"
-    "  }"
-    "  if (TC_MJ != mc0 || c_read_pin(ph) != 77) { fprintf(stderr, \"scalar/t handle churn major gc %ld->%ld\\n\", (long)mc0, (long)TC_MJ); return 27; }"
-    "  if (c_unpin_glob(ph) != 0 || c_midcall_gc(11 * 1024 * 1024) != 200) return 17;"
-    "  long r3 = rss_kib(); if (r3 < 0 || r3 > r0 + 16384) { fprintf(stderr, \"unpin replace rss r0=%ld r3=%ld\\n\", r0, r3); return 18; }"
-    "  int64_t p1m = c_pin_glob(1 * 1024 * 1024), p20m = c_pin_glob(20 * 1024 * 1024);"
-    "  if (p1m <= 0 || p20m <= 0 || c_read_pin(p1m) != 77 || c_read_pin(p20m) != 77) return 19;"
-    "  if (c_pin_set_imm(p20m, 42) != 1 || c_midcall_gc(2 * 1024 * 1024) != 200 || c_midcall_gc(12 * 1024 * 1024) != 200) return 20;"
-    "  long r4 = rss_kib(); if (r4 < 0 || r4 > r0 + 16384 || c_read_pin(p1m) != 77) { fprintf(stderr, \"non-nil overwrite decay rss r0=%ld r4=%ld\\n\", r0, r4); return 21; }"
-    "  int64_t p20c = c_pin_glob(20 * 1024 * 1024);"
-    "  if (p20c <= 0 || c_read_pin(p20c) != 77 || c_pin_set_cons(p20c) != 1) return 30;"
-    "  if (c_midcall_gc(2 * 1024 * 1024) != 200 || c_midcall_gc(12 * 1024 * 1024) != 200) return 31;"
-    "  long r4c = rss_kib(); if (r4c < 0 || r4c > r0 + 16384 || c_read_pin(p1m) != 77) { fprintf(stderr, \"cons overwrite decay rss r0=%ld r4c=%ld\\n\", r0, r4c); return 32; }"
-    "  int64_t p20b = c_pin_glob(20 * 1024 * 1024); if (p20b <= 0 || c_read_pin(p20b) != 77) return 33;"
-    "  if (c_take_boom(p20b) != 0 || !alien_last_error() || !strstr(alien_last_error(), \"s4_busy_err\")) return 34;"
-    "  if (c_midcall_gc(2 * 1024 * 1024) != 200 || c_midcall_gc(12 * 1024 * 1024) != 200) return 35;"
-    "  long r4b = rss_kib(); if (r4b < 0 || r4b > r0 + 16384 || c_read_pin(p1m) != 77) { fprintf(stderr, \"busy poison decay rss r0=%ld r4b=%ld\\n\", r0, r4b); return 36; }"
-    "  if (c_unpin_glob(p1m) != 0 || c_unpin_glob(p20m) != 0 || c_unpin_glob(p20c) != 0 || c_unpin_glob(p20b) != 0) return 28;"
-    "  pthread_t pt; void *pret = (void *)99;"
-    "  if (pthread_create(&pt, NULL, pool_filler_thr, NULL) != 0 || pthread_join(pt, &pret) != 0 || pret != NULL) return 22;"
-    "  int64_t pool_before = rt_slab_pool[2], ep_before = TC_MN + TC_MJ;"
-    "  if (pool_before <= 0) { fprintf(stderr, \"pool not refilled: %ld\\n\", (long)pool_before); return 29; }"
-    "  if (c_small_work(5) != 12) return 23;"
-    "  int64_t pool_after = rt_slab_pool[2], ep_after = TC_MN + TC_MJ; long r5 = rss_kib();"
-    "  if (pool_after != 0 || ep_after != ep_before || r5 < 0 || r5 > r0 + 16384) { fprintf(stderr, \"xthr pool drain pb=%ld pa=%ld ep=%ld->%ld r0=%ld r5=%ld\\n\", (long)pool_before, (long)pool_after, (long)ep_before, (long)ep_after, r0, r5); return 24; }"
-    "  pthread_t nt; void *nret = (void *)99;"
-    "  if (pthread_create(&nt, NULL, nur_thrash_thr, NULL) != 0 || pthread_join(nt, &nret) != 0 || nret != NULL) return 37;"
-    "  pthread_t gt; void *gret = (void *)99;"
-    "  if (pthread_create(&gt, NULL, grown_8m_thr, NULL) != 0 || pthread_join(gt, &gret) != 0 || gret != NULL) return 53;"
-    "  /* Oversized grown nursery (> 8 MiB on main tc after earlier 24 MiB burst): allocate nsz_m + 128 KiB"
-    "   * so a minor GC runs mid-call (no major GC, exit u_nur <= 128 KiB), verifying tagged epoch + bounded net RSS. */"
-    "  int64_t nsz_m = TC_NSZ, mn_b = TC_MN, mj_b = TC_MJ; long r_pre6 = rss_kib();"
-    "  if (nsz_m <= 8388608 || r_pre6 < 0) { fprintf(stderr, \"oversized prep nsz=%ld r=%ld\\n\", (long)nsz_m, r_pre6); return 38; }"
-    "  int64_t k_ov = (nsz_m / 16384) + 8; if (c_nur_burst(k_ov, 0) != k_ov * 3) return 38;"
-    "  int64_t mn_a = TC_MN, mj_a = TC_MJ, ep_a = TC_I64(70136), want_ep = (mn_a + mj_a + 1) | (1LL << 62); long r6 = rss_kib();"
-    "  if (mn_a <= mn_b || mj_a != mj_b || ep_a != want_ep || r6 < 0 || r6 > r_pre6 + 10240) { fprintf(stderr, \"oversized nur minor trim nsz=%ld mn=%ld->%ld mj=%ld->%ld ep=%lx!=%lx r_pre=%ld r6=%ld\\n\", (long)nsz_m, (long)mn_b, (long)mn_a, (long)mj_b, (long)mj_a, (unsigned long)ep_a, (unsigned long)want_ep, r_pre6, r6); return 39; }"))
-
-;; Part 2 of `host.c` `main`: Wave M idle sub-threshold GC, nested handle clear/trap, exponential backoff, & ext-bytes/cons-wrap.
-(def- host-c-main-b () -> str
-  (lines-nl!
-    "  /* Wave M: explicit alien_lib_thread_trim() collects sub-threshold (<4 MiB) idle dead nursery/LOS,"
-    "   * skips major GC across repeated read/tiny-alloc + trim cycles when a live handle is pinned,"
-    "   * collects overwritten nested handle roots (including after a trap via TC[73800] bit 63), and"
-    "   * preserves TC[320] + alien_last_error() after traps. */"
-    "  if (c_sub_thr_burst() != 123) return 40;"
-    "  int64_t mj_m0 = TC_MJ; if (alien_lib_thread_trim() < 0) return 41;"
-    "  int64_t mj_m1 = TC_MJ, un_m1 = TC_I64(70016) - TC_I64(16), ep_m1 = TC_I64(70136), id_m1 = TC_ID;"
-    "  if (mj_m1 <= mj_m0 || un_m1 > 65536 || ep_m1 < 0 || id_m1 < 0) { fprintf(stderr, \"idle sub-thr gc mj=%ld->%ld un=%ld ep=%lx id=%lx\\n\", (long)mj_m0, (long)mj_m1, (long)un_m1, (unsigned long)ep_m1, (unsigned long)id_m1); return 42; }"
-    "  int64_t ph_id = c_pin_glob(1024 * 1024); if (ph_id <= 0 || c_read_pin(ph_id) != 77) return 43;"
-    "  if (alien_lib_thread_trim() < 0) return 44; int64_t mj_id1 = TC_MJ; if (alien_lib_thread_trim() < 0) return 45;"
-    "  for (int i = 0; i < 20; i++) { if (c_read_pin(ph_id) != 77 || alien_lib_thread_trim() < 0) return 45; }"
-    "  for (int i = 0; i < 50; i++) { if (c_tiny_alloc() != 8 || alien_lib_thread_trim() < 0) return 45; }"
-    "  int64_t mj_id2 = TC_MJ;"
-    "  if (mj_id2 != mj_id1 || c_read_pin(ph_id) != 77 || c_unpin_glob(ph_id) != 0) { fprintf(stderr, \"idempotent read/tiny trim mj=%ld->%ld\\n\", (long)mj_id1, (long)mj_id2); return 46; }"
-    "  int64_t ch = c_set_cache(6 * 1024 * 1024); if (ch <= 0 || alien_lib_thread_trim() < 0) return 47;"
-    "  if (TC_ID < 4 * 1024 * 1024) { fprintf(stderr, \"cache idle0=%ld\\n\", (long)TC_ID); return 48; }"
-    "  int64_t mj_c0 = TC_MJ; if (c_clear_cache(ch) != 1 || alien_lib_thread_trim() < 0) return 49;"
-    "  int64_t mj_c1 = TC_MJ, idle_c1 = TC_ID; if (alien_lib_thread_trim() < 0) return 50; int64_t mj_c2 = TC_MJ;"
-    "  if (mj_c1 != mj_c0 + 1 || mj_c2 != mj_c1 || idle_c1 < 0 || idle_c1 > 262144 || c_unpin_glob(ch) != 0) { fprintf(stderr, \"nested handle clear trim mj=%ld->%ld->%ld idle=%ld\\n\", (long)mj_c0, (long)mj_c1, (long)mj_c2, (long)idle_c1); return 51; }"
-    "  int64_t ch2 = c_set_cache(6 * 1024 * 1024); if (ch2 <= 0 || alien_lib_thread_trim() < 0) return 54;"
-    "  int64_t mj_t0 = TC_MJ;"
-    "  if (c_clear_and_boom(ch2) != 0 || !alien_last_error() || !strstr(alien_last_error(), \"clear_boom\") || TC_ID >= 0) { fprintf(stderr, \"trap dirty bit missing id=%lx\\n\", (unsigned long)TC_ID); return 55; }"
-    "  if (alien_lib_thread_trim() < 0) return 56; int64_t mj_t1 = TC_MJ, idle_t1 = TC_ID;"
-    "  if (alien_lib_thread_trim() < 0) return 57; int64_t mj_t2 = TC_MJ;"
-    "  if (mj_t1 != mj_t0 + 1 || mj_t2 != mj_t1 || idle_t1 < 0 || idle_t1 > 262144 || !alien_last_error() || !strstr(alien_last_error(), \"clear_boom\") || TC_I64(70040) != 0 || c_unpin_glob(ch2) != 0) { fprintf(stderr, \"trap nested clear trim mj=%ld->%ld->%ld idle=%ld\\n\", (long)mj_t0, (long)mj_t1, (long)mj_t2, (long)idle_t1); return 58; }"
-    "  /* Wave M: persistent cons-prepend, identity take/put borrow, and same-backing ext-bytes-slice incur 0 major GCs;"
-    "   * persistent map-put, small map-del, empty/12-entry toggles, slot swaps, LRU rotations, vec/cons toggles, and"
-    "   * wrapped ext-bytes slices back off exponentially (<= 1 probe per 32 trims after saturation); direct LOS,"
-    "   * >=64 KiB old-gen/sbin, ext-bytes root drops (different backing), >=2048-entry map shrinks, and old-space FBIP"
-    "   * !vec LOS drops reclaim on 1st trim; nested container drops and <64 KiB old-gen leaves reclaim within <=32 trims. */"
-    "  int64_t cp = c_set_cache(2 * 1024 * 1024); if (cp <= 0 || alien_lib_thread_trim() < 0) return 59;"
-    "  int64_t mj_p0 = TC_MJ; if (!loop_i_trim(c_prepend_cache, cp, 100)) return 60;"
-    "  int64_t mj_p1 = TC_MJ; if (mj_p1 != mj_p0) { fprintf(stderr, \"cons prepend trim mj=%ld->%ld\\n\", (long)mj_p0, (long)mj_p1); return 61; }"
-    "  if (!loop1_trim(c_borrow_id, cp, 50)) return 62;"
-    "  int64_t mj_p2 = TC_MJ; if (mj_p2 != mj_p1 || c_unpin_glob(cp) != 0) { fprintf(stderr, \"identity take/put zero gc mj=%ld->%ld\\n\", (long)mj_p1, (long)mj_p2); return 63; }"
-    "  int64_t cm = c_pin_bigmap_los(2200, 2 * 1024 * 1024); if (cm <= 0 || alien_lib_thread_trim() < 0) return 64;"
-    "  int64_t mj_mp0 = TC_MJ; if (!bump_trims(cm, 50, 0)) return 65;"
-    "  int64_t mj_mp1 = TC_MJ, ex_mp1 = (TC_U64(73800) >> 56) & 15ULL;"
-    "  if (mj_mp1 - mj_mp0 > 7 || ex_mp1 < 3) { fprintf(stderr, \"persistent map-put backoff mj=%ld->%ld ex=%ld\\n\", (long)mj_mp0, (long)mj_mp1, (long)ex_mp1); return 66; }"
-    "  if (c_reset_bigmap(cm) != 1 || alien_lib_thread_trim() < 0) return 70;"
-    "  int64_t mj_md = TC_MJ, idle_md = ID_LIVE(TC_ID);"
-    "  if (mj_md != mj_mp1 + 1 || idle_md > 262144 || c_unpin_glob(cm) != 0) { fprintf(stderr, \"post-backoff >=2048 map shrink mj=%ld->%ld idle=%ld\\n\", (long)mj_mp1, (long)mj_md, (long)idle_md); return 71; }"
-    "  /* Small 1-key map-del x 200 on a large map backs off cleanly (<= 11 major GCs at 32-trim cap, not 200). */"
-    "  int64_t bm = c_pin_bigmap(4000); if (bm <= 0 || alien_lib_thread_trim() < 0) return 82;"
-    "  int64_t mj_bm0 = TC_MJ; for (int i = 1; i <= 200; i++) { if (c_del_small_map(bm, i) != 1 || alien_lib_thread_trim() < 0) return 83; }"
-    "  int64_t mj_bm1 = TC_MJ; if (mj_bm1 - mj_bm0 > 11 || c_unpin_glob(bm) != 0) { fprintf(stderr, \"small map-del backoff mj=%ld->%ld\\n\", (long)mj_bm0, (long)mj_bm1); return 84; }"
-    "  /* Empty-vec, tiny/12-entry map/vec toggles, scalar updates, [LOS,s]<->[s,LOS] swaps, [LOS,1]<->(LOS.1),"
-    "   * cons-list LRU rotation, and [eb,1]<->[eb-slice,1] must all preserve exponential backoff. */"
-    "  int64_t ev = c_pin_evec(), cv_ret = c_pin_vec1(6 * 1024 * 1024), lru = c_pin_lru3(1024 * 1024), veb = c_pin_vec_eb(16);"
-    "  if (ev <= 0 || cv_ret <= 0 || lru <= 0 || veb <= 0 || alien_lib_thread_trim() < 0) return 99;"
-    "  int64_t mj_ev0 = TC_MJ;"
-    "  if (!loop1_trim(c_set_evec, ev, 40) || !loop2_trim(c_set_map2, c_set_map1, ev, 40) || !loop2_trim(c_set_map12, c_set_map1, ev, 40) || !loop2_trim(c_set_vec12, c_set_vec1_one, ev, 40) || !loop2_trim(c_set_vec1_one, c_set_vec1_empty, ev, 40) || !loop_i_trim(c_bump_vec1_scalar, cv_ret, 40) || !loop1_trim(c_swap_vec2, cv_ret, 40) || !loop1_trim(c_toggle_vec_cons, cv_ret, 40) || !loop1_trim(c_rot_lru3, lru, 40) || !loop_i_trim(c_slice_vec_eb, veb, 40)) return 100;"
-    "  int64_t mj_ev1 = TC_MJ;"
-    "  if (mj_ev1 - mj_ev0 > 26 || c_unpin_glob(ev) != 0 || c_unpin_glob(lru) != 0) { fprintf(stderr, \"small/12-entry/swap/lru/eb-slice backoff mj=%ld->%ld\\n\", (long)mj_ev0, (long)mj_ev1); return 101; }"
-    "  /* After saturated backoff, removing the 6 MiB vec LOS and 4 MiB vec ext-bytes reclaims within <= 32 trims. */"
-    "  if (c_clear_vec1(cv_ret) != 1 || c_clear_vec1(veb) != 1 || !trim_n(32)) return 101;"
-    "  int64_t idle_swr = ID_LIVE(TC_ID), los_swr = TC_LOS;"
-    "  if (idle_swr > 262144 || los_swr != 0 || c_unpin_glob(cv_ret) != 0 || c_unpin_glob(veb) != 0) { fprintf(stderr, \"post-backoff nested remove reclaim idle=%ld los=%ld\\n\", (long)idle_swr, (long)los_swr); return 101; }"
-    "  /* ext-bytes-from-str (subtag 64) root: same-backing slice incurs 0 GCs; overwrite with nursery value reclaims on 1st trim even after backoff. */"
-    "  int64_t eb = c_pin_eb_str(16), cm_eb = c_pin_map(65536); if (eb <= 0 || cm_eb <= 0 || alien_lib_thread_trim() < 0) return 102;"
-    "  int64_t mj_ebs0 = TC_MJ; if (!loop_i_trim(c_slice_eb_root, eb, 40)) return 102;"
-    "  int64_t mj_ebs1 = TC_MJ; if (mj_ebs1 != mj_ebs0) { fprintf(stderr, \"ext-bytes root same-backing slice mj=%ld->%ld\\n\", (long)mj_ebs0, (long)mj_ebs1); return 102; }"
-    "  int64_t eb_w = c_pin_eb_str(16); if (eb_w <= 0 || alien_lib_thread_trim() < 0) return 102;"
-    "  int64_t mj_ebw0 = TC_MJ; if (!loop1_trim(c_wrap_eb_cons, eb_w, 20)) return 102;"
-    "  int64_t mj_ebw1 = TC_MJ; if (mj_ebw1 != mj_ebw0 || c_unpin_glob(eb_w) != 0 || alien_lib_thread_trim() < 0) { fprintf(stderr, \"ext-bytes cons-wrap gc mj=%ld->%ld\\n\", (long)mj_ebw0, (long)mj_ebw1); return 102; }"
-    "  /* Direct-LOS car & cdr cons-wrap (0 GCs), old-space !vec slot cons-wrap (0 auto-trim GCs), and unrelated cons drop (reclaims). */"
-    "  int64_t los_w = c_pin_glob(4 * 1024 * 1024), los_cdr = c_pin_glob(4 * 1024 * 1024), og128 = c_pin_glob(131072);"
-    "  if (los_w <= 0 || los_cdr <= 0 || og128 <= 0 || alien_lib_thread_trim() < 0) return 102;"
-    "  int64_t mj_lw0 = TC_MJ; if (!loop1_trim(c_wrap_eb_cons, los_w, 10)) return 102;"
-    "  if (c_wrap_cons_cdr(los_cdr) != 1 || alien_lib_thread_trim() < 0 || c_wrap_eb_cons(og128) != 1 || alien_lib_thread_trim() < 0) return 102;"
-    "  int64_t mj_lw1 = TC_MJ; if (mj_lw1 != mj_lw0 || c_unpin_glob(los_cdr) != 0 || c_unpin_glob(og128) != 0) { fprintf(stderr, \"los/og128 cons-wrap gc mj=%ld->%ld\\n\", (long)mj_lw0, (long)mj_lw1); return 102; }"
-    "  int64_t los_v = c_pin_glob(8 * 1024 * 1024);"
-    "  if (los_v <= 0 || c_fbip_old_los_wrap(los_v, 64) <= 0 || alien_lib_thread_trim() < 0) return 102;"
-    "  int64_t mj_vw0 = TC_MJ, id_vw0 = TC_ID;"
-    "  for (int i = 0; i < 16; i++) { if (c_fbip_old_los_wrap(los_v, 64) <= 0) return 102; }"
-    "  int64_t mj_vw1 = TC_MJ, id_vw1 = TC_ID;"
-    "  if (mj_vw1 != mj_vw0 || id_vw1 != id_vw0 || c_unpin_glob(los_v) != 0) { fprintf(stderr, \"old-vec slot cons-wrap gc mj=%ld->%ld id=%lx->%lx\\n\", (long)mj_vw0, (long)mj_vw1, (unsigned long)id_vw0, (unsigned long)id_vw1); return 102; }"))
-
-;; Part 3 of `host.c` `main`: R11/R13/R16/R17/R19 FBIP old-space, nursery reset, busy-poison backoff, & mid-call major GC.
-(def- host-c-main-c () -> str
-  (lines-nl!
-    "  /* R11 M1: old-space !vec cons-wrap -> clear & ext-bytes-slice -> clear must still set root_dirty and reclaim on trim. */"
-    "  int64_t h40 = c_pin_glob(40 * 1024 * 1024); if (h40 <= 0 || alien_lib_thread_trim() < 0) return 102;"
-    "  int64_t nsz_k = (TC_I64(32) / 65536) + 2, los_wc0 = TC_LOS;"
-    "  if (!check_fbip_clear(tc, c_fbip_wrap_then_clear, nsz_k, los_wc0, \"fbip wrap->clear\")) return 102;"
-    "  if (!check_fbip_clear(tc, c_fbip_eb_slice_clear, nsz_k, los_wc0, \"fbip eb-slice->clear\")) return 102;"
-    "  /* R13: backoff active (b63=1, cd>0) must still allow FBIP old-gen/LOS drop (zeros TC[73800]) and nursery ext-bytes slice drop (resets cd=0) to reclaim on 1st trim. */"
-    "  if (!sat_backoff(cm_eb, 500, 600)) return 102;"
-    "  int64_t id_bk0 = TC_ID; if (id_bk0 >= 0 || ID_CD(id_bk0) == 0) { fprintf(stderr, \"expected dirty+backoff id=%lx\\n\", (unsigned long)id_bk0); return 102; }"
-    "  int64_t mj_bk0 = TC_MJ, old_bk0 = TC_OLD; if (c_fbip_old_los(2 * 1024 * 1024, nsz_k) <= 0) return 102;"
-    "  int64_t mj_bk1 = TC_MJ, id_bk1 = TC_ID;"
-    "  if ((id_bk1 != 0 && (mj_bk1 <= mj_bk0 || id_bk1 < 0 || ID_META(id_bk1) != 0)) || alien_lib_thread_trim() < 0) { fprintf(stderr, \"backoff fbip old-gen drop skipped reclaim mj=%ld->%ld id=%lx\\n\", (long)mj_bk0, (long)mj_bk1, (unsigned long)id_bk1); return 102; }"
-    "  int64_t mj_bk2 = TC_MJ, old_bk1 = TC_OLD;"
-    "  if (mj_bk2 <= mj_bk0 || old_bk1 > old_bk0 + 65536) { fprintf(stderr, \"backoff fbip old-gen drop leaked mj=%ld->%ld old=%ld->%ld\\n\", (long)mj_bk0, (long)mj_bk2, (long)old_bk0, (long)old_bk1); return 102; }"
-    "  if (!sat_backoff(cm_eb, 700, 800)) return 102;"
-    "  int64_t id_be0 = TC_ID; if (id_be0 >= 0 || ID_CD(id_be0) == 0) { fprintf(stderr, \"expected dirty+backoff2 id=%lx\\n\", (unsigned long)id_be0); return 102; }"
-    "  int64_t old_be0 = TC_OLD; if (c_fbip_eb_slice_clear(nsz_k) <= 0) return 102;"
-    "  int64_t id_be1 = TC_ID;"
-    "  if (id_be1 >= 0 || ID_META(id_be1) != 0 || alien_lib_thread_trim() < 0) { fprintf(stderr, \"backoff fbip eb-slice drop failed cd reset id=%lx\\n\", (unsigned long)id_be1); return 102; }"
-    "  int64_t old_be1 = TC_OLD; if (old_be1 > old_be0 + 65536) { fprintf(stderr, \"backoff fbip eb-slice drop leaked old=%ld->%ld\\n\", (long)old_be0, (long)old_be1); return 102; }"
-    "  /* R16: cover nursery tag-5 backoff-reset filters psub=168 (map len>=2048) and psub=104 (vec len>=8192). */"
-    "  if (!check_nur_reset(tc, cm_eb, 900, 999, c_fbip_nur_map_clear, nsz_k, \"backoff nur map\")) return 102;"
-    "  if (!check_nur_reset(tc, cm_eb, 1000, 1099, c_fbip_nur_vec_clear, nsz_k, \"backoff nur vec\")) return 102;"
-    "  /* R19: busy-poisoning nursery leaves (string/u8-vec) with active backoff must NOT clear backoff or run major GCs. */"
-    "  for (int i = 0; i < 64; i++) { if (c_bump_map(cm_eb, i + 1200) != 1 || alien_lib_thread_trim() < 0) return 102; int64_t id_cur = TC_ID; if (id_cur >= 0 && ID_CD(id_cur) >= 3) break; }"
-    "  int64_t mj_nl0 = TC_MJ, id_nl0 = TC_ID;"
-    "  if (id_nl0 < 0 || ID_CD(id_nl0) < 3) { fprintf(stderr, \"R19 expected clean active backoff id=%lx\\n\", (unsigned long)id_nl0); return 102; }"
-    "  for (int i = 0; i < 96; i++) {"
-    "    int64_t lh = (i & 1) ? c_pin_glob(64) : c_pin_str(i);"
-    "    if (lh <= 0 || c_take_boom(lh) != 0 || !alien_last_error() || !strstr(alien_last_error(), \"s4_busy_err\") || c_unpin_glob(lh) != 0 || alien_lib_thread_trim() < 0) return 102;"
-    "  }"
-    "  int64_t mj_nl1 = TC_MJ, id_nl1 = TC_ID;"
-    "  if (mj_nl1 != mj_nl0 || id_nl1 < 0 || ID_META(id_nl1) != ID_META(id_nl0)) { fprintf(stderr, \"R19 nursery-leaf busy-poison cleared backoff or ran GC mj=%ld->%ld id=%lx->%lx\\n\", (long)mj_nl0, (long)mj_nl1, (unsigned long)id_nl0, (unsigned long)id_nl1); return 102; }"
-    "  if (c_bump_map(cm_eb, 1399) != 1) return 102;"
-    "  int64_t id_nld0 = TC_ID, lh2 = c_pin_str(999);"
-    "  if (id_nld0 >= 0 || ID_CD(id_nld0) < 3 || lh2 <= 0 || c_take_boom(lh2) != 0 || c_unpin_glob(lh2) != 0) return 102;"
-    "  int64_t id_nld1 = TC_ID;"
-    "  if (id_nld1 >= 0 || ID_META(id_nld1) != ID_META(id_nld0)) { fprintf(stderr, \"R19 dirty+backoff nursery-leaf busy-poison mutated backoff id=%lx->%lx\\n\", (unsigned long)id_nld0, (unsigned long)id_nld1); return 102; }"
-    "  /* R17: busy FFI handle holding a large map (>=2048 entries) poisoned by trap resets backoff and reclaims LOS on 1st trim. */"
-    "  int64_t bmh = c_pin_bigmap_los(2200, 8 * 1024 * 1024); if (bmh <= 0 || alien_lib_thread_trim() < 0 || !sat_backoff(cm_eb, 1100, 1199)) return 102;"
-    "  int64_t id_bm0 = TC_ID, los_bm0 = TC_LOS;"
-    "  if (id_bm0 >= 0 || ID_CD(id_bm0) == 0 || los_bm0 < 8 * 1024 * 1024) return 102;"
-    "  if (c_take_boom(bmh) != 0 || !alien_last_error() || !strstr(alien_last_error(), \"s4_busy_err\")) return 102;"
-    "  int64_t id_bm1 = TC_ID;"
-    "  if (id_bm1 >= 0 || ID_META(id_bm1) != 0 || alien_lib_thread_trim() < 0) { fprintf(stderr, \"busy-poison bigmap reset failed id=%lx\\n\", (unsigned long)id_bm1); return 102; }"
-    "  int64_t los_bm1 = TC_LOS;"
-    "  if (los_bm1 + 8 * 1024 * 1024 > los_bm0 || c_unpin_glob(bmh) != 0) { fprintf(stderr, \"busy-poison bigmap leaked los=%ld->%ld\\n\", (long)los_bm0, (long)los_bm1); return 102; }"
-    "  if (c_unpin_glob(h40) != 0 || alien_lib_thread_trim() < 0) return 102;"
-    "  /* R13: zero-backoff b63=1 (small cons drop) followed by 12 MiB old-gen FBIP drop must still zero TC[73800] and auto exit-trim on return. */"
-    "  int64_t h10_ae = c_pin_glob(10 * 1024 * 1024); if (h10_ae <= 0 || alien_lib_thread_trim() < 0) return 102;"
-    "  int64_t mj_ae0 = TC_MJ, old_ae0 = TC_OLD; if (c_fbip_small_then_big(12 * 1024 * 1024, nsz_k) <= 0) return 102;"
-    "  int64_t mj_ae1 = TC_MJ, old_ae1 = TC_OLD;"
-    "  if (mj_ae1 <= mj_ae0 || old_ae1 > old_ae0 + 65536 || c_unpin_glob(h10_ae) != 0 || alien_lib_thread_trim() < 0) { fprintf(stderr, \"small->big auto exit-trim failed mj=%ld->%ld old=%ld->%ld\\n\", (long)mj_ae0, (long)mj_ae1, (long)old_ae0, (long)old_ae1); return 102; }"
-    "  /* R11 M2: real mid-call major GC while stack pins a dropped handle graph must preserve bit 63 so post-return trim reclaims LOS. */"
-    "  int64_t hsp_pin = c_pin_glob(24 * 1024 * 1024), hsp = c_pin_cons_los(8 * 1024 * 1024);"
-    "  if (hsp_pin <= 0 || hsp <= 0 || alien_lib_thread_trim() < 0) return 102;"
-    "  int64_t mj_sp0 = TC_MJ, los_sp0 = TC_LOS, per_sp = (TC_I64(32) / 262144) + 2, w_sp = ((TC_I64(48) - TC_I64(56)) / 1048576) + 8;"
-    "  if (c_drop_stack_pinned_midcall(hsp, w_sp, per_sp, mj_sp0) <= 0) return 102;"
-    "  int64_t mj_sp1 = TC_MJ, los_sp_mid = TC_LOS, old_sp_mid = TC_OLD;"
-    "  int64_t hp_sp = TC_I64(70016), ns_sp = TC_I64(16), ne_sp = TC_I64(24);"
-    "  int64_t u_nur_sp = (ns_sp && hp_sp >= ns_sp && hp_sp <= ne_sp) ? (hp_sp - ns_sp) : 0;"
-    "  int64_t id_sp = TC_ID, id_sp_live = ID_LIVE(id_sp), ten_sp_mid = old_sp_mid + los_sp_mid;"
-    "  int64_t dten_sp = ten_sp_mid > id_sp_live ? (ten_sp_mid - id_sp_live) : 0;"
-    "  int64_t gc_thr_sp = id_sp_live >> 3; if (gc_thr_sp < 65536) gc_thr_sp = 65536; if (gc_thr_sp > 4194304) gc_thr_sp = 4194304;"
-    "  if (mj_sp1 <= mj_sp0 || los_sp_mid < los_sp0 || u_nur_sp > gc_thr_sp || dten_sp > gc_thr_sp || id_sp >= 0 || ID_META(id_sp) != 0) { fprintf(stderr, \"midcall major GC invariant failed mj=%ld->%ld los=%ld->%ld nur=%ld dten=%ld thr=%ld id=%lx\\n\", (long)mj_sp0, (long)mj_sp1, (long)los_sp0, (long)los_sp_mid, (long)u_nur_sp, (long)dten_sp, (long)gc_thr_sp, (unsigned long)id_sp); return 102; }"
-    "  if (alien_lib_thread_trim() < 0) return 102; int64_t mj_sp2 = TC_MJ, los_sp1 = TC_LOS;"
-    "  if (mj_sp2 != mj_sp1 + 1 || los_sp1 + 8 * 1024 * 1024 > los_sp0 || c_unpin_glob(hsp) != 0 || c_unpin_glob(hsp_pin) != 0 || alien_lib_thread_trim() < 0) { fprintf(stderr, \"midcall stack-pinned LOS leaked mj=%ld->%ld los=%ld->%ld\\n\", (long)mj_sp1, (long)mj_sp2, (long)los_sp0, (long)los_sp1); return 102; }"))
-
-;; Part 4 of `host.c` `main`: post-backoff bounded reclaims, old-space FBIP leaf/LOS, dirty mid-call GC, callbacks, & shutdown.
-(def- host-c-main-d () -> str
-  (lines-nl!
-    "  int64_t los_u = c_pin_glob(4 * 1024 * 1024); if (los_u <= 0 || alien_lib_thread_trim() < 0) return 102;"
-    "  int64_t los_u0 = TC_LOS; if (c_repl_unrel_cons(los_u) != 1 || alien_lib_thread_trim() < 0) return 102;"
-    "  int64_t los_u1 = TC_LOS;"
-    "  if (los_u1 >= los_u0 || c_unpin_glob(los_u) != 0 || c_unpin_glob(los_w) != 0) { fprintf(stderr, \"unrel-cons drop los=%ld->%ld\\n\", (long)los_u0, (long)los_u1); return 102; }"
-    "  if (alien_lib_thread_trim() < 0) return 102;"
-    "  if (!bump_trims(cm_eb, 10, 0)) return 103;"
-    "  int64_t los_eb0 = TC_LOS, mj_eb0 = TC_MJ;"
-    "  if (los_eb0 < 4 * 1024 * 1024 || c_repl_eb_root_nur(eb) != 1 || alien_lib_thread_trim() < 0) return 103;"
-    "  int64_t los_eb1 = TC_LOS, mj_eb1 = TC_MJ;"
-    "  if (mj_eb1 != mj_eb0 + 1 || los_eb1 != 0 || c_unpin_glob(eb) != 0 || c_unpin_glob(cm_eb) != 0) { fprintf(stderr, \"ext-bytes root nursery-repl reclaim mj=%ld->%ld los=%ld->%ld\\n\", (long)mj_eb0, (long)mj_eb1, (long)los_eb0, (long)los_eb1); return 104; }"
-    "  /* Small busy-handle trap poison x 30 and promoted small-cons set-nil x 30 while 10 MiB pinned must incur 0 auto-trim major GCs. */"
-    "  int64_t p10b = c_pin_glob(10 * 1024 * 1024), sc[30]; if (p10b <= 0) return 108;"
-    "  for (int i = 0; i < 30; i++) { sc[i] = c_pin_small_cons(); if (sc[i] <= 0) return 108; }"
-    "  if (!trim_n(2)) return 108; int64_t mj_bp0 = TC_MJ;"
-    "  for (int i = 0; i < 30; i++) { if (c_set_nil_h(sc[i]) != 1 || c_unpin_glob(sc[i]) != 0) return 108; }"
-    "  for (int i = 0; i < 30; i++) { int64_t sh = c_pin_small_cons(); if (sh <= 0 || c_take_boom(sh) != 0 || c_unpin_glob(sh) != 0) return 108; }"
-    "  int64_t mj_bp1 = TC_MJ;"
-    "  if (mj_bp1 != mj_bp0 || c_unpin_glob(p10b) != 0 || alien_lib_thread_trim() < 0) { fprintf(stderr, \"small set-nil/busy-poison auto-trim mj=%ld->%ld\\n\", (long)mj_bp0, (long)mj_bp1); return 109; }"
-    "  int64_t lh[62]; for (int i = 0; i < 62; i++) { lh[i] = c_pin_glob(60000); if (lh[i] <= 0) return 105; }"
-    "  if (alien_lib_thread_trim() < 0) return 105; int64_t old_l0 = TC_OLD;"
-    "  for (int i = 0; i < 62; i++) { if (c_unpin_glob(lh[i]) != 0) return 106; }"
-    "  if (alien_lib_thread_trim() < 0) return 106; int64_t old_l1 = TC_OLD;"
-    "  if (old_l0 < 3 * 1024 * 1024 || old_l1 > 512 * 1024) { fprintf(stderr, \"62x60KB old leaf reclaim old=%ld->%ld\\n\", (long)old_l0, (long)old_l1); return 107; }"
-    "  /* Same-size map-put replacing 6 MiB LOS after 3 bump+trims reclaims within <= 5 trims (bounded backoff). */"
-    "  int64_t cmr = c_pin_map(6 * 1024 * 1024); if (cmr <= 0 || alien_lib_thread_trim() < 0) return 85;"
-    "  if (!bump_trims(cmr, 3, 0)) return 86; if (c_repl_map(cmr) != 1 || !trim_n(5)) return 87;"
-    "  int64_t idle_mr = ID_LIVE(TC_ID); if (idle_mr > 262144 || c_unpin_glob(cmr) != 0) { fprintf(stderr, \"same-size map-put reclaim idle=%ld\\n\", (long)idle_mr); return 88; }"
-    "  /* 16-elem vec clearing slot 15 (6 MiB LOS) after 3 bump+trims reclaims within <= 5 trims. */"
-    "  int64_t cm2 = c_pin_map(1 * 1024 * 1024), v16 = c_pin_v16(6 * 1024 * 1024);"
-    "  if (cm2 <= 0 || v16 <= 0 || alien_lib_thread_trim() < 0) return 89;"
-    "  if (!bump_trims(cm2, 3, 0)) return 90; if (c_clear_v16(v16) != 1 || !trim_n(5)) return 91;"
-    "  int64_t idle_v16 = ID_LIVE(TC_ID); if (idle_v16 > 2 * 1024 * 1024 || c_unpin_glob(v16) != 0) { fprintf(stderr, \"v16 slot15 reclaim idle=%ld\\n\", (long)idle_v16); return 92; }"
-    "  int64_t ch3 = c_set_cache(6 * 1024 * 1024); if (ch3 <= 0 || alien_lib_thread_trim() < 0) return 72;"
-    "  if (!bump_trims(cm2, 3, 20)) return 73; if (c_clear_and_boom(ch3) != 0 || !trim_n(5)) return 75;"
-    "  int64_t idle_tb1 = ID_LIVE(TC_ID);"
-    "  if (idle_tb1 > 2 * 1024 * 1024 || !alien_last_error() || !strstr(alien_last_error(), \"clear_boom\") || c_unpin_glob(ch3) != 0) { fprintf(stderr, \"post-backoff trap nested clear idle=%ld\\n\", (long)idle_tb1); return 76; }"
-    "  int64_t cv = c_pin_vec1(6 * 1024 * 1024); if (cv <= 0 || alien_lib_thread_trim() < 0) return 67;"
-    "  if (!bump_trims(cm2, 3, 30)) return 77; if (c_clear_vec1(cv) != 1 || !trim_n(5)) return 68;"
-    "  int64_t idle_v1 = ID_LIVE(TC_ID); if (idle_v1 > 2 * 1024 * 1024 || c_unpin_glob(cv) != 0) { fprintf(stderr, \"post-backoff small-vec clear trim idle=%ld\\n\", (long)idle_v1); return 69; }"
-    "  /* True old-space FBIP !vec (rt_w1s_fbip_vec_set_old): small old-gen leaf overwrites must cause"
-    "   * 0 spurious automatic exit-trim major GCs with 10 MiB pinned; LOS overwrite reclaims on 1st trim. */"
-    "  int64_t p10 = c_pin_glob(10 * 1024 * 1024); if (p10 <= 0 || alien_lib_thread_trim() < 0) return 93;"
-    "  int64_t k_fm = (TC_NSZ / 65536) + 16, mn_fl0 = TC_MN, mj_fl0 = TC_MJ;"
-    "  for (int i = 0; i < 8; i++) { if (c_fbip_old_leaf(i & 3, k_fm) != k_fm * 9 + 3) return 94; }"
-    "  int64_t mn_fl1 = TC_MN, mj_fl1 = TC_MJ;"
-    "  if (mn_fl1 - mn_fl0 < 8 || mj_fl1 != mj_fl0 || c_unpin_glob(p10) != 0 || alien_lib_thread_trim() < 0) { fprintf(stderr, \"fbip old leaf auto-trim mn=%ld->%ld mj=%ld->%ld\\n\", (long)mn_fl0, (long)mn_fl1, (long)mj_fl0, (long)mj_fl1); return 95; }"
-    "  if (!bump_trims(cm2, 3, 40)) return 96;"
-    "  int64_t mj_los0 = TC_MJ;"
-    "  if (c_fbip_old_los(2 * 1024 * 1024, k_fm) != k_fm * 9 + 2 || TC_ID != 0) { fprintf(stderr, \"fbip old los did not clear idle=%lx\\n\", (unsigned long)TC_ID); return 97; }"
-    "  if (alien_lib_thread_trim() < 0) return 97;"
-    "  int64_t mj_los1 = TC_MJ, idle_flos = ID_LIVE(TC_ID);"
-    "  if (mj_los1 != mj_los0 + 1 || idle_flos > 1536 * 1024) { fprintf(stderr, \"fbip old los reclaim mj=%ld->%ld idle=%ld\\n\", (long)mj_los0, (long)mj_los1, (long)idle_flos); return 98; }"
-    "  /* Mid-call dirty-GC regression: mid-call major GC while TC[73800] bit 63 is set must NOT inflate idle baseline. */"
-    "  if (alien_lib_thread_trim() < 0) return 79; if (c_dirty_midcall_gc(cm2) != 880 + 33) return 80;"
-    "  int64_t idle_hi = ID_LIVE(TC_ID); long r_hi = rss_kib();"
-    "  if (idle_hi > 2 * 1024 * 1024 || r_hi < 0 || r_hi > r0 + 18432 || c_unpin_glob(cm2) != 0) { fprintf(stderr, \"midcall dirty gc inflated idle=%ld r0=%ld r_hi=%ld\\n\", (long)idle_hi, r0, r_hi); return 81; }"
-    "  if (c_call_cb(1) != 17) { fprintf(stderr, \"reent ok\\n\"); return 8; }"
-    "  if (c_call_cb(2) != 77) { fprintf(stderr, \"reent catch_r\\n\"); return 9; }"
-    "  if (c_boom(0) != 0 || !alien_last_error() || !strstr(alien_last_error(), \"s4_boom_err\")) { fprintf(stderr, \"catch_f\\n\"); return 10; }"
-    "  int64_t em_pre = TC_I64(320);"
-    "  if (alien_lib_thread_trim() < 0 || !alien_last_error() || !strstr(alien_last_error(), \"s4_boom_err\") || TC_I64(320) != em_pre || TC_I64(70040) != 0) { fprintf(stderr, \"trim err preserve\\n\"); return 52; }"
-    "  if (c_small_work(5) != 12 || alien_last_error() != NULL) { fprintf(stderr, \"err clear\\n\"); return 11; }"
-    "  if (alien_lib_thread_detach() != 0) return 12;"
-    "  if (alien_lib_shutdown() != 0) return 13;"
-    "  printf(\"HOST_OK r0=%ld r1=%ld r2=%ld trim=%ld dt=%ldus\\n\", r0, r1, r2, (long)tr, dt);"
-    "  return 0;"
-    "}"))
-
-;; Assemble the complete `host.c` C harness for x86-64 live RSS trim, backoff, and trampoline checks.
-(def- host-c-src () -> str
-  (cat (host-c-threads) (host-c-main-a) (host-c-main-b) (host-c-main-c) (host-c-main-d)))
-
-;; Minimal C host verifying no-alloc scalar `--lib` preserves `alien_lib_thread_trim() == -1` before init.
-(def- na-host-c-src () -> str
-  (cat
-    (lines-nl! "#include <stdio.h>" "#include <stdint.h>")
-    (c-alien-lib-externs)
-    (lines-nl!
-      "extern int64_t c_add1(int64_t x);"
-      "int main(void) {"
-      "  if (alien_lib_thread_trim() != -1) return 1;"
-      "  if (alien_lib_init() != 0) return 2;"
-      "  if (alien_lib_thread_trim() != 0) return 3;"
-      "  if (c_add1(41) != 42) return 4;"
-      "  if (alien_lib_thread_trim() != 0) return 5;"
-      "  if (alien_lib_thread_detach() != 0) return 6;"
-      "  if (alien_lib_shutdown() != 0) return 7;"
-      "  printf(\"NOALLOC_OK\\n\"); return 0;"
-      "}")))
-
-;; Standalone Alien fixture verifying a 300 KiB LOS leaf inside a cons cell survives 2+ major GCs under GC64K.
+;; Standalone LOS survival program: a 300 KiB leaf inside a cons, across repeated major GCs.
 (def- los-gc-aln-src () -> str
   (lines-nl!
     "(def- churn ((n i64) (acc list)) -> i64"
@@ -2026,24 +1686,171 @@
     "         (ok (and (fx= (u8-vec-len v) 300000) (fx= (u8-vec-ref v 0) 42) (fx= (u8-vec-ref v 299999) 42))))"
     "    (print (if ok \"LOS_OK\" \"LOS_BAD\")) (if ok 0 1)))"))
 
+;; Resolve the C toolchain: invalid explicit CC fails loudly (returned as a message); absent toolchain skips.
+(def- trim-resolve-cc () (!io !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (ch/cc-command)))))
+    (if (eq (at r 0) 'ok) (list t (at r 1)) (list nil (str (at r 1))))))
+
+;; --probe-cc mode: resolve and smoke-test the toolchain without building anything (used by the CC matrix).
+(def- trim-probe-cc-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((r (trim-resolve-cc)))
+    (cond
+      ((not (nth 0 r)) (progn (print-err (cat "CC_BAD " (nth 1 r))) 1))
+      ((null (nth 1 r)) (progn (print "CC_ABSENT no C compiler on PATH") 0))
+      (t
+       (let ((smoke (sh/exec-timeout 120 nil
+                     (append (nth 1 r) (list "-x" "c" "-c" "/dev/null" "-o" "/dev/null")) "")))
+       (if (fx= (at smoke 0) 0)
+         (progn (print (cat "CC_OK " (str (nth 1 r)))) 0)
+         (progn (print-err (cat "CC_BAD compiler smoke failed: " (str (nth 1 r)) " " (at smoke 2))) 1)))))))
+
+;; Invalid-CC matrix: each bad CC must fail the probe loudly while leaking no temp dirs.
+(def- trim-cc-matrix (repo) (!io !fs !exec)
+  (let ((bad-vals (list "/bin/false" "no_such_cc_w127" "/no/such/w127-cc" "gcc 'unterminated")))
+    (trim-cc-matrix-loop repo bad-vals 0)))
+
+(def- trim-cc-matrix-loop (repo vals fail) (!io !fs !exec)
+  (if (null vals)
+    fail
+    (let* ((pat (cat (let ((t (sh/getenv "TMPDIR"))) (if (and (stringp t) (fx> (len t) 0)) t "/tmp"))
+                     "/lib-trim-test*"))
+           (before (sh/exec-cmd (list "/bin/sh" "-c" (cat "ls -dt " pat " 2>/dev/null | wc -l")) ""))
+           (r (sh/exec-cmd
+                 (append (list "/usr/bin/env" (cat "CC=" (car vals))
+                                (cat repo "/build/alien-run") "--lib-dir" "lib"
+                                "--lib-dir" "tests/multi_target"
+                                (cat repo "/tests/multi_target/lib_objects/lib_thread_trim_test.aln")
+                                "--probe-cc")
+                          nil)
+                 ""))
+           (after (sh/exec-cmd (list "/bin/sh" "-c" (cat "ls -dt " pat " 2>/dev/null | wc -l")) "")))
+      (trim-cc-matrix-loop repo (cdr vals)
+        (chk (and (not (fx= (at r 0) 0)) (equal (s/trim (at before 1)) (s/trim (at after 1))))
+                  (cat "invalid CC fails loudly (" (car vals) ")")
+                  (cat "rc=" (str (at r 0)) " tmpdirs=" (s/trim (at before 1)) "->" (s/trim (at after 1))
+                       " err=" (s/trim (at r 2)))
+                  fail)))))
+
+;; Dual-arch --verify-ir on every new Pure Alien host driver (x86-64-linux runs; aarch64-linux compiles).
+(def- trim-host-arch (wd) (!io !fs !exec)
+  (let ((names (list "trim_host" "trim_na_host" "trim_dual_host" "trim_act_host" "trim_cb_host" "trim_s7_host")))
+    (trim-host-arch-loop wd names 0)))
+
+(def- trim-host-arch-loop (wd names fail) (!io !fs !exec)
+  (if (null names)
+    fail
+    (let* ((a64 (sh/path-join wd (cat (car names) "_a64.o")))
+           (r (sh/exec-cmd (list "./build/alien" "--lib" "--lib-prefix" "h_" "--strict-types" "-O2" "--verify-ir"
+                                 "--lib-dir" "tests/multi_target/fixtures" "--target" "aarch64-linux"
+                                 "--file" (cat "tests/multi_target/lib_objects/hosts_c/" (car names) ".aln")
+                                 "--out-obj" a64)
+                           "")))
+      (trim-host-arch-loop wd (cdr names)
+        (chk (and (fx= (at r 0) 0) (sh/file-p a64))
+                  (cat "Pure Alien host " (car names) " verifies clean IR on aarch64-linux too (--verify-ir)")
+                  (cat "rc=" (str (at r 0)) " err=" (s/trim (at r 2)))
+                  fail)))))
+
+;; Planted-fault proof: a faulted c_small_work (thrash sums mismatch) must break HOST_OK loudly.
+;; The fault is patched into a copy of the generated trim_lib.aln (the fixture source is never touched).
+(def- trim-fault (wd cc lib-aln skip-log) (!io !fs !exec)
+  (if (null cc)
+    (progn (print "  [SKIP] planted-fault proof: no C compiler on PATH") (log-skip skip-log "fault-cc") 0)
+    (let* ((fsrc (sh/path-join wd "trim_fault_lib.aln"))
+           (_w (write-file fsrc (s/replace-all (read-file lib-aln) "(fx+ x (u8-vec-ref v 0))" "(fx+ (fx+ x (u8-vec-ref v 0)) 1)")))
+           (fobj (sh/path-join wd "trim_fault.o"))
+           (c (alien-lib! "./build/alien" (list "-O2" "--caps" "ffi") fsrc fobj))
+           (fpo (sh/path-join wd "trim_fault_probe.o"))
+           (objcp (or (sh/which "objcopy") (sh/which "llvm-objcopy"))))
+      (if (not (stringp objcp))
+        (progn (print "  [SKIP] planted-fault proof: objcopy not found on PATH") (log-skip skip-log "fault-objcopy") 0)
+        (let* ((oc (if (fx= (at c 0) 0)
+                     (objcopy-global! objcp '("rt_lib_tc_key" "rt_slab_pool") fobj fpo)
+                     (vec 1 "" "lib build failed")))
+               (ho (sh/path-join wd "trim_fault_host.o"))
+               (built (and (fx= (at oc 0) 0)
+                            (build-lib-host "x86-64-linux" "x86-64-linux" "lib_objects/hosts_c/trim_host.aln" ho)))
+               (bin (sh/path-join wd "trim_fault_bin"))
+               (lok (and built
+                         (fx= (at (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" ho
+                                                            (list "-rdynamic" fpo "-lpthread") bin))
+                                    0)
+                           0))))
+          (if (not lok)
+        (chk nil "planted-fault host still builds and links (fault is behavioral, not a build break)"
+          "link failed" 0)
+        (let ((r (exec-cmd! (list bin))))
+          (chk (not (and (fx= (at r 0) 0) (s/contains (at r 1) "HOST_OK")))
+            "planted c_small_work fault breaks HOST_OK (live check detects it)"
+            (cat "rc=" (str (at r 0)) " out=" (s/trim (at r 1)) " err=" (at r 2))
+            0))))))))
+
+;; Callee-saved canary guard proof: a temp-dir assembly fault zeroes %rbx and returns 7. The Pure Alien
+;; clobber_host calls it through the cs_x64.S probe (lh_call), which must trap (ud2/SIGILL) instead of
+;; returning: a correct run NEVER prints CLBR:PASS. Proves the guard live-detects the clobber.
+(def- trim-clobber (wd cc skip-log) (!io !fs !exec)
+  (if (null cc)
+    (progn (print "  [SKIP] callee-saved canary proof: no C compiler on PATH") (log-skip skip-log "clobber-cc") 0)
+    (let* ((csrc (sh/path-join wd "clobber.S"))
+           (_w (write-file csrc (cat "\t.text\n"
+                                        "\t.globl clobber_rbx\n"
+                                        "clobber_rbx:\n"
+                                        "\tmovq $0, %rbx\n"
+                                        "\tmovq $7, %rax\n"
+                                        "\tret\n")))
+           (cobj (sh/path-join wd "clobber.o"))
+           (ca (exec-cmd! (append (cc-argv cc) (list "-c" csrc "-o" cobj))))
+           (ho (sh/path-join wd "clobber_host.o"))
+           (bh (if (fx= (at ca 0) 0)
+                   (if (build-lib-host "x86-64-linux" "x86-64-linux"
+                                        "lib_objects/hosts_c/clobber_host.aln" ho)
+                     (vec 0 "" "") (vec 1 "" "host build failed"))
+                   (vec 1 "" "clobber.S assemble failed")))
+           (bin (sh/path-join wd "clobber_bin"))
+           (lok (and (fx= (at bh 0) 0)
+                      (fx= (at (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" ho
+                                                         (list "-rdynamic" cobj) bin))
+                                 0)
+                        0))))
+      (if (not lok)
+        (chk nil "canary fixture builds and links (fault is behavioral, not a build break)"
+          (cat (at ca 2) (at bh 2)) 0)
+        (let ((r (exec-cmd! (list bin))))
+          (chk (not (and (fx= (at r 0) 0) (s/contains (at r 1) "CLBR:PASS")))
+            "callee-saved canary guard traps %rbx clobber fault (SIGILL, no CLBR:PASS)"
+            (cat "rc=" (str (at r 0)) " out=" (s/trim (at r 1)) " err=" (at r 2))
+            0))))))
+
 ;; Run all Wave S4 C-ABI trampoline, RSS trim, reentrant/error, no-alloc, tc-r15, AArch64/iOS, and LOS GC checks.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+;; --probe-cc answers the toolchain matrix (no temp dir is created, so nothing can leak).
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (if (not (null (member "--probe-cc" (sys-argv))))
+    (trim-probe-cc-main)
+    (let ((ccr (trim-resolve-cc)))
+      (if (not (nth 0 ccr))
+        (progn
+          (print-err (cat "FAIL: explicit CC is invalid: " (nth 1 ccr)))
+          (print "=== lib_thread_trim_test: FAIL=1 (bad CC, no temp dir leaked) ===")
+          1)
+        (sh/with-temp-dir "lib-trim-test"
+          (lambda ((wd str)) -> i64
+            (real-body wd (nth 1 ccr))))))))
+
+;; Body of the suite inside the scratch directory (cc is nil when no toolchain was found: live checks skip).
+(def- real-body (wd cc) (!io !fs-ro !fs !exec !try)
   (let* ((repo (sh/cwd))
          (alien (sh/path-join repo "build/alien"))
          (comp (sh/path-join repo "build/alien-compiler"))
-         (wd (sh/mktemp-dir "lib-trim-test")))
+         (skip-log (sh/path-join wd "skips.log")))
     (with-paths! wd ((lib-aln "trim_lib.aln") (lib-o "trim_lib.o") (lib-probe-o "trim_lib_probe.o") (lib-h "trim_lib.h")
                      (noalloc-aln "noalloc_lib.aln") (noalloc-o "noalloc_lib.o")
                      (hf-aln "handle_free_lib.aln") (hf-x64-o "handle_free_x64.o") (hf-a64-o "handle_free_a64.o")
-                     (tcr15-o "trim_tcr15.o") (host-c "host.c") (host-bin "host")
-                     (na-c "na_host.c") (na-bin "na_host") (los-aln "los_gc.aln") (los-bin "los_gc"))
+                     (tcr15-o "trim_tcr15.o") (host-o "trim_host.o") (host-bin "host")
+                     (na-o "trim_na_host.o") (na-bin "na_host") (los-aln "los_gc.aln") (los-bin "los_gc"))
       (let* ((_w1 (write-file lib-aln (trim-lib-aln-src)))
              (_w2 (write-file noalloc-aln (aln-exports! "c_" (add1 (x) "(fx+ x 1)"))))
-             (_w3 (write-file host-c (host-c-src)))
-             (_w4 (write-file na-c (na-host-c-src)))
              (_w5 (write-file hf-aln (aln-exports! "c_" (hf-work (n) "(if (fx< n 0) (error \"hf_neg\") (u8-vec-ref (u8-vec-make (fx+ n 16) 7) 0))"))))
              (_w6 (write-file los-aln (los-gc-aln-src)))
-             (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
              (objcp (or (sh/which "objcopy") (sh/which "llvm-objcopy")))
              (c1 (alien-lib! alien (list "-O2" "--caps" "ffi" "--emit-header" lib-h) lib-aln lib-o))
              (c2 (alien-lib! alien '("-O1") noalloc-aln noalloc-o))
@@ -2056,13 +1863,27 @@
              (nm-hfx (if (and (stringp nm-bin) (fx= (at c2h 0) 0)) (exec-cmd! (list nm-bin hf-x64-o)) (vec 1 "" "skip")))
              (nm-hfa (if (and (stringp nm-bin) (fx= (at c2ha 0) 0)) (exec-cmd! (list nm-bin hf-a64-o)) (vec 1 "" "skip")))
              (hdr (if (sh/file-p lib-h) (read-file lib-h) ""))
-             (oc1 (if (and (stringp cc) (stringp objcp) (fx= (at c1 0) 0)) (objcopy-global! objcp '("rt_lib_tc_key" "rt_slab_pool") lib-o lib-probe-o) (vec 1 "" "skip")))
-             (cc1 (if (and (stringp cc) (stringp objcp) (fx= (at oc1 0) 0)) (exec-cmd! (list cc "-O2" "-I" wd host-c lib-probe-o "-lpthread" "-o" host-bin)) (vec 1 "" (at oc1 2))))
-             (cc2 (if (and (stringp cc) (fx= (at c2 0) 0)) (exec-cmd! (list cc "-O2" na-c noalloc-o "-lpthread" "-o" na-bin)) (vec 1 "" "skip")))
-             (r1 (when-ok! cc1 (exec-cmd! (list host-bin))))
-             (r2 (when-ok! cc2 (exec-cmd! (list na-bin))))
+             (oc1 (if (and (not (null cc)) (stringp objcp) (fx= (at c1 0) 0)) (objcopy-global! objcp '("rt_lib_tc_key" "rt_slab_pool") lib-o lib-probe-o) (vec 1 "" "skip")))
+             (bh (and (fx= (at c1 0) 0) (not (null cc))
+                      (build-lib-host "x86-64-linux" "x86-64-linux" "lib_objects/hosts_c/trim_host.aln" host-o)))
+             (cc1 (if (and bh (fx= (at oc1 0) 0))
+                    (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" host-o
+                                              (list "-rdynamic" lib-probe-o "-lpthread") host-bin))
+                    (vec 1 "" (if bh (at oc1 2) "no cc/host"))))
+             (bna (and (fx= (at c2 0) 0) (not (null cc))
+                       (build-lib-host "x86-64-linux" "x86-64-linux" "lib_objects/hosts_c/trim_na_host.aln" na-o)))
+             (cc2 (if bna
+                    (exec-cmd! (lib-host-link (cc-argv cc) "x86-64-linux" na-o
+                                              (list "-rdynamic" noalloc-o "-lpthread") na-bin))
+                    (vec 1 "" "no cc/host")))
+             (r1a (if (fx= (at cc1 0) 0) (exec-cmd! (list host-bin)) cc1))
+             (r1b (if (fx= (at cc1 0) 0) (exec-cmd! (lib-host-fill0 (list host-bin))) cc1))
+             (r2a (if (fx= (at cc2 0) 0) (exec-cmd! (list na-bin)) cc2))
+             (r2b (if (fx= (at cc2 0) 0) (exec-cmd! (lib-host-fill0 (list na-bin))) cc2))
              (r3 (when-ok! c4 (exec-cmd! (list los-bin "--gc-size" "65536"))))
              (hf-absent '("rt_ffi_set_last_err_val_h" "rt_ffi_handle_poison_busy" "rt_lib_drop_idle_if_ten"))
+             (_nm (if (stringp nm-bin) t
+                    (progn (print "  [SKIP] symbol audits: nm/llvm-nm not found") (log-skip skip-log "nm"))))
              (f0 (chk-all! 0
                    ((and (fx= (at c1 0) 0) (s/contains hdr "int64_t alien_lib_thread_trim(void);")
                          (or (not (stringp nm-bin))
@@ -2080,22 +1901,44 @@
                    ((and (fx= (at c4 0) 0) (fx= (at r3 0) 0) (s/contains (at r3 1) "LOS_OK"))
                     "single-threaded 300 KiB LOS leaf survives 2+ major GCs under GC64K" (cat (at c4 2) (at r3 1) (at r3 2)))))
              (fail0
-              (with-tools-or-skip! (cc)
-                "C-host live RSS/trampoline checks: cc/gcc/clang not found" f0
-                (let ((f1 (chk (and (fx= (at cc2 0) 0) (fx= (at r2 0) 0) (s/contains (at r2 1) "NOALLOC_OK"))
-                            "no-alloc scalar --lib preserves alien_lib_thread_trim() before-init -1" (cat (at cc2 2) (at r2 2)) f0)))
-                  (with-tools-or-skip! (objcp)
-                    "outlined trampolines + RSS trim C-host probe: objcopy/llvm-objcopy not found" f1
-                    (chk (and (fx= (at cc1 0) 0) (fx= (at r1 0) 0) (s/contains (at r1 1) "HOST_OK"))
-                      (cat "outlined trampolines + 48 MiB RSS trim + reentrant/catch_f/catch_r: " (s/trim (at r1 1)))
-                      (cat (at cc1 2) (at r1 2)) f1)))))
+              (with-tools-or-skip! ((if (null cc) nil "cc"))
+                "Pure Alien host live RSS/trampoline checks: no C compiler on PATH" f0
+                skip-log "main-cc"
+                (let* ((hc (if (fx= (at c1 0) 0) (header-compile cc lib-h) c1))
+                       (fh (chk (fx= (at hc 0) 0) "trim_lib.h compiles as strict C11 (all 71 exports declared)"
+                             (at hc 2) f0))
+                       (hp (if (fx= (at hc 0) 0) (header-pin-compile cc wd) hc))
+                       (ph (chk (fx= (at hp 0) 0) "trim_lib.h C99 API pin (every lifecycle + 71 export prototype matches)"
+                             (at hp 2) fh))
+                       (f1 (chk (and (fx= (at cc2 0) 0)
+                                    (fx= (at r2a 0) 0) (fx= (at r2b 0) 0)
+                                    (s/contains (at r2a 1) "NOALLOC_OK") (s/contains (at r2b 1) "NOALLOC_OK"))
+                            "no-alloc scalar --lib preserves alien_lib_thread_trim() before-init -1 (both fills)"
+                            (cat (at cc2 2) (at r2a 1) (at r2a 2) (at r2b 1) (at r2b 2)) ph)))
+                  (with-tools-or-skip! ((if (null objcp) nil "objcopy"))
+                    "outlined trampolines + RSS trim Pure Alien host probe: objcopy/llvm-objcopy not found" f1
+                    skip-log "main-objcopy"
+                    (chk (and (fx= (at cc1 0) 0)
+                                (fx= (at r1a 0) 0) (fx= (at r1b 0) 0)
+                                (s/contains (at r1a 1) "HOST_OK") (s/contains (at r1b 1) "HOST_OK"))
+                      (cat "outlined trampolines + 48 MiB RSS trim + reentrant/catch_f/catch_r: " (s/trim (at r1a 1)))
+                      (cat (at cc1 2) (at r1a 1) (at r1a 2) (at r1b 1) (at r1b 2)) f1)))))
              (fail (->> fail0
-                     (check-a64-trim alien comp wd lib-aln noalloc-aln)
-                     (check-actor-sbin-pid-and-o1 alien wd lib-aln host-c cc objcp)
-                     (check-cross-and-dual alien wd lib-o cc)
-                     (check-handle-err-h-wiring alien wd cc)
-                     (check-wave-s7-trim-gc alien wd lib-aln lib-o cc objcp)))
-             (_rm (sh/rm-rf wd)))
-        (if (fx= fail 0)
-          (progn (print "=== lib_thread_trim_test: ALL PASSED ===") 0)
-          (progn (print (cat "=== lib_thread_trim_test: FAIL=" (str fail) " ===")) 1))))))
+                     (check-a64-trim alien comp wd lib-aln noalloc-aln skip-log)
+                     (check-actor-sbin-pid-and-o1 alien wd lib-aln skip-log cc objcp)
+                     (check-cross-and-dual alien wd lib-o skip-log cc)
+                     (check-handle-err-h-wiring alien wd skip-log cc)
+                     (check-wave-s7-trim-gc alien wd lib-aln lib-o skip-log cc objcp)))
+             (fail2 (+ fail (trim-cc-matrix repo)))
+             (fail3 (+ fail2 (trim-host-arch wd)))
+             (fail4 (+ fail3 (if (fx= (at c1 0) 0) (trim-fault wd cc lib-aln skip-log) 0)))
+             (fail5 (+ fail4 (trim-clobber wd cc skip-log)))
+             (skips (count-skips skip-log))
+             (strict (w127-no-skip-strict-p)))
+        (if (fx= fail5 0)
+          (progn (print (cat "=== lib_thread_trim_test: ALL PASSED"
+                             (if (fx> skips 0) (cat " with " (str skips) " skips") "")))
+                 (+ 0 (if strict skips 0)))
+          (progn (print (cat "=== lib_thread_trim_test: FAIL=" (str fail5) " SKIP=" (str skips)
+                             (if (and strict (fx> skips 0)) " (skips fail under --no-skip, ALIEN_NO_SKIP=1 or ALIEN_STRICT_TESTS=1)" "")))
+                 (+ fail5 (if strict skips 0))))))))

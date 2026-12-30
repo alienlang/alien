@@ -1,0 +1,239 @@
+;;; tests/multi_target/lib_objects/hosts_c/trim_s7_host.aln -- Pure Alien host for the lib_thread_trim_test.aln
+;;; Wave S7 Pillar 6 check: replaces the retired C harness, which proved below-4MiB explicit GC-before-trim
+;;; reclamation, 500x O(1) idle zero-GC bypass, and 0 minor-GC MADV_DONTNEED thrash in a steady 4 MiB nursery loop on
+;;; one worker thread (main initializes, joins, and shuts down), printing "S7_TRIM_GC_OK ...". ThreadContext words
+;;; are read through pthread_getspecific exactly like the retired harness (offsets 16/24 = nursery span, 144/152 =
+;;; minor/major counts, 69992 = LOS bytes, 70016 = nursery alloc ptr, 70136 = trim epoch, 73800 = idle/live word).
+;;; Every call goes through the cs_x64.S callee-saved probe. The same file serves the %gs and --lib-tc=r15 arms
+;;; (the suite builds it twice with the matching host thread-context register).
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+(extern-c fn-addr "lh_fn" ((f (c-fn ((a c-ptr)) -> c-ptr))) -> c-ptr)
+
+;; The trim library fixture imports host_reent_cb; the retired C s7 harness defined it as identity.
+(def s7-reent-cb ((mode int)) -> int !ffi mode)
+(export-c "host_reent_cb" s7-reent-cb ((mode i64)) -> i64)
+
+(def- s7-names () -> (list str)
+  (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "alien_lib_thread_trim"
+        "rt_lib_tc_key" "c_nur_burst" "c_pin_glob" "c_read_pin" "c_unpin_glob" "c_pin_wrap_los"
+        "c_pin_set_cons" "c_pin_los_list"))
+
+;; 500 explicit trims timed in microseconds, or -1 when any trim fails.
+(def- time-500-trims ((m (map str int))) -> int !ffi
+  (let ((t0 (h/now-us)))
+    (if (< t0 0)
+      -1
+      (let ((ok (trims-500 m 0)))
+        (if (not ok) -1 (- (h/now-us) t0))))))
+
+(def- trims-500 ((m (map str int)) (i i64)) -> bool !ffi
+  (if (>= i 500) t
+    (and (>= (h/pcall m "alien_lib_thread_trim" nil) 0) (trims-500 m (+ i 1)))))
+
+;; 32 steady-state bursts of 150 (each must return 450).
+(def- bursts-32 ((m (map str int)) (i i64)) -> bool !ffi
+  (if (>= i 32) t
+    (and (= (h/pcall m "c_nur_burst" (list 150 0)) 450) (bursts-32 m (+ i 1)))))
+
+;; Unpin every handle in hs (list), requiring 0 each.
+(def- pin-n-into ((m (map str int)) (buf int) (off i64) (n i64)) -> bool !ffi
+  (if (<= n 0)
+    t
+    (let ((hh (h/pcall m "c_pin_glob" (list 16384))))
+      (if (<= hh 0) nil (progn (ffi-write-i64 buf off hh) (pin-n-into m buf (+ off 8) (- n 1)))))))
+
+;; Unpin the n handles in buf (byte offset off), requiring 0 each.
+(def- unpin-n ((m (map str int)) (buf int) (off i64) (n i64)) -> bool !ffi
+  (if (<= n 0)
+    t
+    (and (= (h/pcall m "c_unpin_glob" (list (ffi-read-i64 buf off))) 0)
+         (unpin-n m buf (+ off 8) (- n 1)))))
+
+;; Nursery used bytes from hp/ns/ne (0 when the pointer sits outside the span, like the retired harness).
+(def- unur-of ((hp int) (ns int) (ne int)) -> int
+  (if (and (>= hp ns) (<= hp ne)) (- hp ns) 0))
+
+;; The worker body; block+8 receives the numeric result code (0 = pass, else the retired harness's code).
+;; Flat worker steps (each returns 0 to continue or the retired harness's failure code).
+;; Split from one giant nesting so every step is independently verifiable. Print values ride in the
+;; scratch buffer past the 24 pin slots (all byte offsets): 192 adv, 200 dt-idle, 208 dt-pin, 216 dt-many,
+;; 224 mn-a, 232 mn-b, 240 unur0, 248 unur1.
+(def- w-s1 ((m (map str int)) (pbuf int)) -> int (!io !ffi !fs-ro)
+  (if (not (= (h/pcall m "c_nur_burst" (list 185 0)) 555))
+    1
+    (w-s2 m pbuf)))
+
+(def- w-s2 ((m (map str int)) (pbuf int)) -> int (!io !ffi !fs-ro)
+  (let* ((ns0 (h/tc-uword m 16 0))
+         (ne0 (h/tc-uword m 24 0))
+         (hp0 (h/tc-uword m 70016 0))
+         (unur0 (unur-of hp0 ns0 ne0))
+         (mj0 (h/tc-word m 152 -1)))
+    (ffi-write-i64 pbuf 240 unur0)
+    (if (or (< unur0 2500000) (> (- ne0 ns0) 4194304))
+      3
+      (w-s3 m pbuf ns0 ne0 mj0))))
+
+(def- w-s3 ((m (map str int)) (pbuf int) (ns0 int) (ne0 int) (mj0 int)) -> int (!io !ffi !fs-ro)
+  (let* ((adv (h/pcall m "alien_lib_thread_trim" nil))
+         (hp1 (h/tc-uword m 70016 0))
+         (mj1 (h/tc-word m 152 -1))
+         (unur1 (unur-of hp1 ns0 ne0)))
+    (ffi-write-i64 pbuf 192 adv)
+    (ffi-write-i64 pbuf 248 unur1)
+    (if (or (not (= mj1 (+ mj0 1))) (> unur1 65536) (< adv 2097152))
+      4
+      (w-s4 m pbuf mj1))))
+
+(def- w-s4 ((m (map str int)) (pbuf int) (mj1 int)) -> int (!io !ffi !fs-ro)
+  (let ((dt-idle (time-500-trims m))
+        (mj2 (h/tc-word m 152 -1)))
+    (ffi-write-i64 pbuf 200 dt-idle)
+    (cond
+      ((< dt-idle 0) 5)
+      ((or (not (= mj2 mj1)) (> dt-idle 200000)) 6)
+      (t (w-s5 m pbuf mj2)))))
+
+(def- w-s5 ((m (map str int)) (pbuf int) (mj2 int)) -> int (!io !ffi !fs-ro)
+  (let ((mn-b (h/tc-word m 144 -1)))
+    (ffi-write-i64 pbuf 232 mn-b)
+    (if (not (bursts-32 m 0))
+      7
+      (w-s6 m pbuf mn-b mj2))))
+
+;; NOTE: mj2 for the s6 check is the post-trim major count from s4; re-read here would race the bursts.
+;; The retired harness compared against its own mj2 the same way (captured before the 32 bursts).
+(def- w-s6 ((m (map str int)) (pbuf int) (mn-b int) (mj2 int)) -> int (!io !ffi !fs-ro)
+  (let ((mn-a (h/tc-word m 144 -1)) (mj-a (h/tc-word m 152 -1)) (ep-a (h/tc-uword m 70136 0)))
+    (ffi-write-i64 pbuf 224 mn-a)
+    (if (or (< mn-a (+ mn-b 10)) (not (= mj-a mj2)) (not (= (u64-and ep-a 4611686018427387904) 0)))
+      8
+      (w-s7 m pbuf))))
+
+(def- w-s7 ((m (map str int)) (pbuf int)) -> int (!io !ffi !fs-ro)
+  (let ((h-los (h/pcall m "c_pin_glob" (list 6291456))))
+    (cond
+      ((<= h-los 0) 13)
+      ((not (pin-n-into m pbuf 0 24)) 12)
+      ((< (h/pcall m "alien_lib_thread_trim" nil) 0) 14)
+      (t (w-s8 m pbuf h-los)))))
+
+(def- w-s8 ((m (map str int)) (pbuf int) (h-los int)) -> int (!io !ffi !fs-ro)
+  (let ((mj-pin1 (h/tc-word m 152 -1)) (idle-pin (u64-and (h/tc-uword m 73800 0) 281474976710655)))
+    (if (< idle-pin 6291456)
+      15
+      (w-s9 m pbuf h-los mj-pin1))))
+
+(def- w-s9 ((m (map str int)) (pbuf int) (h-los int) (mj-pin1 int)) -> int (!io !ffi !fs-ro)
+  (let ((dt-pin (time-500-trims m))
+        (mj-pin2 (h/tc-word m 152 -1)))
+    (ffi-write-i64 pbuf 208 dt-pin)
+    (cond
+      ((< dt-pin 0) 16)
+      ((or (not (= mj-pin2 mj-pin1)) (> dt-pin 200000)
+           (not (= (h/pcall m "c_read_pin" (list h-los)) 77))
+           (not (= (h/pcall m "c_read_pin" (list (ffi-read-i64 pbuf 0))) 77)))
+       17)
+      (t (w-s10 m pbuf h-los mj-pin2)))))
+
+(def- w-s10 ((m (map str int)) (pbuf int) (h-los int) (mj-pin2 int)) -> int (!io !ffi !fs-ro)
+  (cond
+    ((not (= (h/pcall m "c_unpin_glob" (list h-los)) 0)) 18)
+    ((not (unpin-n m pbuf 0 24)) 19)
+    ((< (h/pcall m "alien_lib_thread_trim" nil) 0) 20)
+    (t (w-s11 m pbuf mj-pin2))))
+
+(def- w-s11 ((m (map str int)) (pbuf int) (mj-pin2 int)) -> int (!io !ffi !fs-ro)
+  (let ((mj-pin3 (h/tc-word m 152 -1)) (idle-after (u64-and (h/tc-uword m 73800 0) 281474976710655)))
+    (if (or (not (= mj-pin3 (+ mj-pin2 1))) (not (= idle-after 0)))
+      21
+      (w-s12 m pbuf))))
+
+(def- w-s12 ((m (map str int)) (pbuf int)) -> int (!io !ffi !fs-ro)
+  (let ((h-many (h/pcall m "c_pin_los_list" (list 48 307200))))
+    (if (or (<= h-many 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      22
+      (w-s13 m pbuf h-many))))
+
+(def- w-s13 ((m (map str int)) (pbuf int) (h-many int)) -> int (!io !ffi !fs-ro)
+  (let ((mj-m1 (h/tc-word m 152 -1)) (los-m (h/tc-uword m 69992 0)))
+    (if (< los-m (* 48 307200))
+      23
+      (w-s14 m pbuf h-many mj-m1))))
+
+(def- w-s14 ((m (map str int)) (pbuf int) (h-many int) (mj-m1 int)) -> int (!io !ffi !fs-ro)
+  (let ((dt-many (time-500-trims m)))
+    (ffi-write-i64 pbuf 216 dt-many)
+    (cond
+      ((< dt-many 0) 24)
+      ((or (not (= (h/tc-word m 152 -1) mj-m1)) (> dt-many 25000)) 25)
+      (t (w-s15 m pbuf h-many)))))
+
+(def- w-s15 ((m (map str int)) (pbuf int) (h-many int)) -> int (!io !ffi !fs-ro)
+  (cond
+    ((not (= (h/pcall m "c_unpin_glob" (list h-many)) 0)) 26)
+    ((< (h/pcall m "alien_lib_thread_trim" nil) 0) 26)
+    ((not (= (h/tc-uword m 69992 0) 0)) 27)
+    (t (w-s16 m pbuf))))
+
+;; NOTE: the retired harness returned 26 for either the unpin or the trim failure here (one code).
+(def- w-s16 ((m (map str int)) (pbuf int)) -> int (!io !ffi !fs-ro)
+  (let ((h-wrap (h/pcall m "c_pin_wrap_los" (list 6291456))))
+    (if (or (<= h-wrap 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      28
+      (w-s17 m pbuf h-wrap))))
+
+(def- w-s17 ((m (map str int)) (pbuf int) (h-wrap int)) -> int (!io !ffi !fs-ro)
+  (let ((mj-w1 (h/tc-word m 152 -1)))
+    (cond
+      ((or (< (h/tc-uword m 69992 0) 6291456) (< (h/tc-word m 73800 0) 0))
+       29)
+      ((or (not (= (h/pcall m "c_pin_set_cons" (list h-wrap)) 1)) (>= (h/tc-word m 73800 0) 0))
+       30)
+      (t (w-s18 m pbuf h-wrap mj-w1)))))
+
+(def- w-s18 ((m (map str int)) (pbuf int) (h-wrap int) (mj-w1 int)) -> int (!io !ffi !fs-ro)
+  (cond
+    ((< (h/pcall m "alien_lib_thread_trim" nil) 0) 31)
+    ((or (not (= (h/tc-word m 152 -1) (+ mj-w1 1)))
+         (not (= (h/tc-uword m 69992 0) 0))
+         (< (h/tc-word m 73800 0) 0))
+     32)
+    (t (w-s19 m pbuf h-wrap))))
+
+(def- w-s19 ((m (map str int)) (pbuf int) (h-wrap int)) -> int (!io !ffi !fs-ro)
+  (if (or (not (= (h/pcall m "c_unpin_glob" (list h-wrap)) 0))
+          (not (= (h/life-int m "alien_lib_thread_detach") 0)))
+    9
+    (w-s20 m pbuf)))
+
+(def- w-s20 ((m (map str int)) (pbuf int)) -> int (!io !ffi)
+  (print (cat "S7_TRIM_GC_OK unur=" (str (ffi-read-i64 pbuf 240)) "->" (str (ffi-read-i64 pbuf 248))
+              " adv=" (str (ffi-read-i64 pbuf 192))
+              " idle500=" (str (ffi-read-i64 pbuf 200)) "us pin500=" (str (ffi-read-i64 pbuf 208))
+              "us many500=" (str (ffi-read-i64 pbuf 216)) "us mn=" (str (- (ffi-read-i64 pbuf 224)
+                                                                          (ffi-read-i64 pbuf 232)))))
+  0)
+
+;; The worker body; block+8 receives the numeric result code (0 = pass, else the retired harness's code).
+(def worker ((arg int)) -> int (!io !ffi !fs-ro)
+  (let ((m (h/syms (s7-names))) (pbuf (u/alloc 256)))
+    (ffi-write-i64 arg 8 (w-s1 m pbuf))
+    0))
+
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "S7"
+    (let ((m (h/syms (list "alien_lib_init" "alien_lib_shutdown"))))
+      (and (= (h/life-int m "alien_lib_init") 0)
+           (let ((blocks (u/alloc 64)))
+             (ffi-write-i64 blocks 8 99)
+             (and (h/run-threads (fn-addr (ffi-callback worker ((a c-ptr)) -> c-ptr)) blocks 64 1)
+                  (let ((code (ffi-read-i64 blocks 8)))
+                    (if (= code 0)
+                      t
+                      (progn (print-err (cat "S7 worker fail=" (str code))) nil)))
+                  (= (h/life-int m "alien_lib_shutdown") 0)))))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
