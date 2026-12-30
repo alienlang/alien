@@ -843,13 +843,9 @@
         (cons "0 262144)" "0 262145)") (cons "0x2b800000" "0x2b7fffff") (cons "0x14000000" "0x14000001")
         (cons "(!= (ptr-load-u32 a (shr off 2)) 0)" "(< off 0)") (cons "44 43) (* 256 off)" "44 43) off")))
 
-;; The compiler mutation legs use, when the host has one.
-(def- mutation-cc () -> (? str) !exec
-  (let ((gc (sh/sys-which "gcc"))) (if (null gc) (sh/sys-which "clang") gc)))
-
 ;; The mutation compiler inside a leg; the parent only submits mutation legs when one exists.
-(def- need-mutation-cc () -> str !exec
-  (let ((cc (mutation-cc))) (if (null cc) (error "format mutation leg without gcc or clang") cc)))
+(def- need-cc ((dir str)) -> str (!fs !fs-ro !exec !try)
+  (or (tc/host-cc dir) (error "format mutation leg without a C compiler")))
 
 ;; Every container leaf mutant, in table order. The parent cuts this list into contiguous shards, so
 ;; the shards together still visit each mutant exactly once.
@@ -904,7 +900,7 @@
 
 ;; One pool worker, re-entered by the parent as --worker ID DIR TIER FIX EXPECTED [ARGS...]. The worker reads
 ;; the parent's fixtures and expected verdicts and builds only inside its own directory.
-(def- run-worker ((args (list str))) -> i64 (!io !exec !fs !fs-ro)
+(def- run-worker ((args (list str))) -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((id (car args)) (dir (cadr args)) (opts (if (equal (at args 2) "--full") (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
          (fix (at args 3)) (expected (at args 4)) (want (s/split-lines (read-file expected)))
          (hosted (inputs-of "format-hosted"))
@@ -922,10 +918,10 @@
               ((equal id "wasm") (fx/run-wasm "format" (input-of "format-wasm") (input-of "mem") (input-of "wasm-region") (input-of "wasm-driver") fix want dir))
               ((equal id "archive") (fx/run-archive "format" hosted fix want dir))
               ((s/starts-with id "mut-a")
-               (run-mut-shard (need-mutation-cc) fix expected dir 0
+               (run-mut-shard (need-cc dir) fix expected dir 0
                               (mut-slice (leaf-mutations) (s/parse-int-strict (at args 5)) (s/parse-int-strict (at args 6)))))
               ((s/starts-with id "mut-b")
-               (run-mut-shard (need-mutation-cc) fix expected dir 2
+               (run-mut-shard (need-cc dir) fix expected dir 2
                               (mut-slice (mutations) (s/parse-int-strict (at args 5)) (s/parse-int-strict (at args 6)))))
               (t (error (cat "unknown format worker " id))))))
     (pool/finish id (tc/skips-of r) (tc/fails-of r))))
@@ -985,7 +981,7 @@
     -> (pair i64 i64) (!io !exec !fs !fs-ro !try !actors)
   (let* ((script (input-of "self"))
          (shared (list (if full "--full" "--fast") fix expected))
-         (cc (mutation-cc))
+         (cc (tc/host-cc dir))
          (nshards (if (null cc) 0 4))
          (mut-specs (if (null cc) nil (append (mutation-specs "mut-a" shared 0 nshards (len (leaf-mutations)))
                                               (mutation-specs "mut-b" shared 0 nshards (len (mutations))))))
@@ -1009,7 +1005,7 @@
                         end)
              (progn (print "[INFO] format guard canaries: stage one failed, so the canaries did not run") (cons 0 0))))
          (mut-tally (if (null cc)
-                      (enc-pair (tc/skip "format mutation self-check: no gcc or clang"))
+                      (enc-pair (tc/skip "format mutation self-check: no C compiler"))
                       (progn (if (fx= (car stage1) 0)
                                  (print (cat "[PASS] format mutation self-check: every one of "
                                              (cat (str (mutation-total)) " container validator mutations changes a verdict")))

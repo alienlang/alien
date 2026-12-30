@@ -1,6 +1,6 @@
 ;;; Shared unit inventory, production flags and build helpers.
 (module kernel_builds.common
-  (export units wasm-units unit-name base-flags mk-flags fails-of skips-of skip compile-alien-kobj tier-call-inputs host-arm-p resolve-cc host-os-arch host-isa host-dotprod native-tiers cold-unit-p file-bytes check-unit-lists)
+  (export units wasm-units unit-name base-flags mk-flags fails-of skips-of skip compile-alien-kobj tier-call-inputs host-arm-p host-os-arch host-isa host-dotprod native-tiers cold-unit-p file-bytes check-unit-lists)
 
   (import sh :as sh)
   (import test_kernel_asm :as ka)
@@ -54,19 +54,11 @@
   ;; What a dispatch or guard test links for rt_tier_calls.aln: the typed calls, and the target facts of facts-src. Nil when
   ;; tgt is "", so a host without an Alien target builds nothing. Every test of one target links the same inputs.
   (def tier-call-inputs ((facts-src str) (tgt str) (dir str)) -> (list str) (!fs !exec)
-    (if (equal tgt "") nil (list (cp/probe "typed" dir) (tc/leaf-obj facts-src tgt dir nil))))
+    (if (equal tgt "") nil (append (cp/probes (list "quant" "dots") dir) (list (tc/leaf-obj facts-src tgt dir nil)))))
 
   ;; True on an AArch64 host (uname -m reports aarch64 or arm64).
   (def host-arm-p () -> bool (!io !fs-ro !exec)
     (let ((m (at (sh/exec-cmd (list "uname" "-m") "") 1))) (or (s/starts-with m "aarch64") (s/starts-with m "arm64"))))
-
-  ;; Resolve the C compiler make would invoke from $CC (default "cc"), accepting both bare names on PATH and
-  ;; explicit paths containing "/".
-  (def resolve-cc () -> (? str) (!fs-ro !exec)
-    (let* ((env (sh/getenv "CC"))
-           (ws (if (stringp env) (s/split-ws (s/trim env)) nil))
-           (cmd (if (pairp ws) (car ws) "cc")))
-      (if (s/contains cmd "/") (if (sh/exec-p cmd) cmd nil) (sh/which cmd))))
 
   ;; The host's (uname -s . uname -m).
   (def host-os-arch () -> (pair str str) (!io !exec) (tc/host-os-arch))

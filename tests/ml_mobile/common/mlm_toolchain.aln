@@ -1,11 +1,12 @@
 ;;; ML mobile host and toolchain probes and Makefile compiler flags.
 
 (module common.mlm_toolchain
+  (import ml.cabi_harness :as cabi)
   (import sh :as sh)
   (import str :as s)
   (export mk-assigns mk-flags prod-flags base-flags host-os-arch host-alien-target host-link-libs
-          host-isa-feat host-isa host-dotprod host-i8mm native-tiers opt-list find-clang find-clang-strict find-lld find-wasm-clang
-          find-wasm-clang-strict find-wasm-ld wasm-ld-has-flag-p wasm-ld-no-stack-first-flags find-llvm-bin)
+          host-isa-feat host-isa host-dotprod host-i8mm native-tiers opt-list host-cc host-cc-p link-exe-env find-clang find-clang-strict find-lld
+          find-wasm-clang find-wasm-clang-strict find-wasm-ld wasm-ld-has-flag-p wasm-ld-no-stack-first-flags find-llvm-bin)
 
   ;; The ml_mobile assignments of the Makefile as (condition name value): condition is the HOST_ARCH an
   ;; enclosing ifeq tests, or "" at top level.
@@ -121,6 +122,67 @@
   ;; A one-element list of a present path, else nil.
   (def opt-list ((p (? str))) -> (list str)
     (if (null p) nil (list p)))
+
+  ;; The C compiler for host builds that no leg names a compiler for, as one executable: the command in CC, else cc, gcc or
+  ;; clang, and nil when the machine has none of them. A CC with options, or with a name that make cannot take, becomes a
+  ;; launcher in dir, so that nested makes and workers run the same command.
+  (def host-cc ((dir str)) -> (? str) (!fs !fs-ro !exec !try)
+    (let ((argv (host-cc-argv)))
+      (cond ((null argv) nil)
+            ((and (null (cdr argv)) (plain-path-p (car argv) 0)) (car argv))
+            (t (launcher argv dir)))))
+
+  ;; Whether host-cc would find a compiler, without writing a launcher. A bad CC is an error here too, so a parent that
+  ;; states what a worker owes cannot turn it into a skip.
+  (def host-cc-p () -> bool (!fs-ro !exec !try) (pairp (host-cc-argv)))
+
+  ;; The words of CC with the executable resolved. A malformed CC, or one that names no executable, is an error. The name cc
+  ;; is the exception: it is what make calls the default compiler, so a machine with only gcc or clang still has one.
+  (def- host-cc-argv () -> (list str) (!fs-ro !exec !try)
+    (let ((raw (sh/getenv "CC")))
+      (if (not (stringp raw)) (default-cc (list "cc" "gcc" "clang"))
+        (match (cabi/split-shell-words raw)
+          ((cabi/WordsErr msg) (error (cat "[FAIL] invalid CC: " msg)))
+          ((cabi/WordsOk ws)
+           (let ((exe (if (null ws) nil (cabi/resolve-exe-path (car ws)))))
+             (cond ((or (null ws) (equal (car ws) "")) (error "[FAIL] invalid CC: empty compiler command"))
+                   ((not (null exe)) (cons exe (cdr ws)))
+                   ((not (equal (car ws) "cc")) (error (cat "[FAIL] CC executable not found: " (car ws))))
+                   (t (let ((found (default-cc (list "gcc" "clang")))) (if (null found) nil (append found (cdr ws))))))))))))
+
+  ;; The first of these compilers on this machine.
+  (def- default-cc ((names (list str))) -> (list str) (!fs-ro !exec !try)
+    (if (null names) nil
+      (let ((exe (cabi/resolve-exe-path (car names)))) (if (null exe) (default-cc (cdr names)) (list exe)))))
+
+  ;; Whether every byte from i on is a letter, a digit or one of + - . / _, so that make and sh take the path as it is.
+  (def- plain-path-p ((p str) (i i64)) -> bool
+    (or (fx= i (len p))
+        (let ((c (byte p i)))
+          (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+                   (fx= c 43) (and (fx>= c 45) (fx<= c 47)) (fx= c 95))
+               (plain-path-p p (fx+ i 1))))))
+
+  ;; An executable script in dir that runs argv with its own arguments after it.
+  (def- launcher ((argv (list str)) (dir str)) -> str (!fs !exec)
+    (let ((path (sh/mktemp-file dir "host-cc")))
+      (if (null path) (error (cat "[FAIL] CC launcher: cannot write to " dir))
+        (progn
+          (write-file path (cat "#!/bin/sh\nexec" (quoted-words argv) " \"$@\"\n"))
+          (if (fx= (at (sh/exec-cmd (list "chmod" "700" path) "") 0) 0) path
+            (error (cat "[FAIL] CC launcher: cannot make " path " executable")))))))
+
+  ;; The environment for a build/alien --link-exe, which looks for a compiler called cc. On a machine without one it finds a
+  ;; launcher for the compiler cc in dir.
+  (def link-exe-env ((cc str) (dir str)) -> (list (pair str (? str))) (!fs !fs-ro !exec)
+    (if (sh/which "cc") nil
+      (let* ((bin (cat dir "/host-bin")) (made (sh/mkdir-p bin)) (r (sh/exec-cmd (list "mv" (launcher (list cc) dir) (cat bin "/cc")) "")))
+        (if (and made (fx= (at r 0) 0)) (list (cons "PATH" (cat bin ":" (sh/getenv-or "PATH" ""))))
+          (error (cat "[FAIL] CC launcher: cannot write to " bin))))))
+
+  ;; Each word after a space and inside single quotes.
+  (def- quoted-words ((ws (list str))) -> str
+    (if (null ws) "" (cat " '" (s/replace-all (car ws) "'" "'\\''") "'" (quoted-words (cdr ws)))))
 
   ;; The clang that builds host code: $MLM_CLANG, else a system one, else the first on PATH.
   (def find-clang () -> (? str) (!fs-ro !exec)

@@ -13,7 +13,7 @@
   (extern-c q4k-sc-m "ampk_q4_k_decode_sc_m" ((scales c-ptr) (i u32) (sc c-ptr) (m c-ptr)) -> void)
   (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt x-dot-qk-mt))
   (import rt_fenv_bracket :as fe)
-  ;; Every float crosses as its binary32 word, in entries that the "math" probe adds: an f32 import converts to f64, which
+  ;; Every float crosses as its binary32 word, in entries that the "words" probe adds: an f32 import converts to f64, which
   ;; quiets a signaling NaN, so a kernel that returned one would pass for a kernel that returned the quiet one. A size_t
   ;; count is declared u32, the width it has on Wasm32.
   (extern-c c-f16-to-f32 "hx_f16_to_f32" ((h u32)) -> u32)

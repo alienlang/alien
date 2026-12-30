@@ -753,22 +753,17 @@
   ;; Returns (fails . skips).
   (def- fs-macho-dead-strip-check ((dir str) (lnm (? str)) (lod (? str)))
     -> (pair i64 i64) (!io !fs !fs-ro !exec)
-    (let ((lld (tc/find-llvm-bin "LD64_LLD" "ld64.lld"))
-          (cc (tc/find-clang)))
-      (if (or (null lld) (null cc) (null lnm) (null lod))
+    (let ((lld (tc/find-llvm-bin "LD64_LLD" "ld64.lld")))
+      (if (or (null lld) (null lnm) (null lod))
         (progn
-          (print "[SKIP] Mach-O -dead_strip link check: ld64.lld/clang/llvm-nm/llvm-objdump not all installed")
+          (print "[SKIP] Mach-O -dead_strip link check: ld64.lld/llvm-nm/llvm-objdump not all installed")
           (cons 0 1))
         (let* ((proc-o (cat dir "/ds_open_proc.o"))
                (open-o (cat dir "/ds_open_s.o"))
                (host-o (cat dir "/ds_host_e3.o"))
                (ffi-o (cat dir "/ds_ffi_state.o"))
                (x64-o (cat dir "/ds_host_e3_x64.o"))
-               (p-c (cat dir "/ds_proc_drv.c"))
-               (p-o (cat dir "/ds_proc_drv.o"))
                (p-dy (cat dir "/ds_proc.dylib"))
-               (h-c (cat dir "/ds_host_drv.c"))
-               (h-o (cat dir "/ds_host_drv.o"))
                (h-dy (cat dir "/ds_host.dylib"))
                (b1 (native/build-open-leaf-one "ext/ml_mobile/open/ampk_open_proc_s.als" "" "aarch64-apple-darwin" proc-o))
                (b1b (native/build-open-leaf-one "ext/ml_mobile/open/ampk_open_s.als" "" "aarch64-apple-darwin" open-o))
@@ -787,24 +782,10 @@
                   (not (macho64-hdr-flags-eq-p (read-file x64-o) t 0)))
             (progn (print-err "[FAIL] Mach-O -dead_strip: header flag mismatch on open_proc / open_s / host_e3") (cons 1 0))
             (progn
-              (write-file p-c
-                (cat "#include <stdint.h>\n"
-                     "int64_t ampk_open_parse_meminfo(const uint8_t*, int64_t, void*, int64_t);\n"
-                     "int64_t ampk_open_next(void*, int64_t, const void*, int64_t, void*, int64_t, int64_t);\n"
-                     "int64_t entry(const uint8_t *p, void *o) {\n"
-                     "  return ampk_open_parse_meminfo(p, 64, o, 24) + ampk_open_next(o, 4096, p, 64, o, 0, 0);\n}\n"))
-              (write-file h-c
-                (cat "#include <stdint.h>\n"
-                     "int64_t ampk_pool_e4_init_cfg(int64_t, int64_t, int64_t, int64_t);\n"
-                     "int64_t entry(void *p) {\n"
-                     "  return ampk_pool_e4_init_cfg(64, 4, 65536, 8);\n}\n"))
-              (let* ((cf (list (str cc) "--target=arm64-apple-macos14" "-ffreestanding" "-Oz" "-c"))
-                     (lf (list (str lld) "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0"
-                               "-dylib" "-dead_strip" "-exported_symbol" "_entry" "-o"))
-                     (cp1 (sh/exec-cmd (append cf (list p-c "-o" p-o)) ""))
-                     (cp2 (sh/exec-cmd (append cf (list h-c "-o" h-o)) ""))
-                     (l1 (sh/exec-cmd (append lf (list p-dy p-o proc-o open-o)) ""))
-                     (l2 (sh/exec-cmd (append lf (list h-dy h-o host-o ffi-o)) ""))
+              ;; -u makes each leaf that a caller would name a root of the dead strip.
+              (let* ((lf (list (str lld) "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0" "-dylib" "-dead_strip"))
+                     (l1 (sh/exec-cmd (append lf (list "-u" "_ampk_open_parse_meminfo" "-u" "_ampk_open_next" "-o" p-dy proc-o open-o)) ""))
+                     (l2 (sh/exec-cmd (append lf (list "-u" "_ampk_pool_e4_init_cfg" "-o" h-dy host-o ffi-o)) ""))
                      (nm1r (if (fx= (at l1 0) 0) (sh/exec-cmd (list (str lnm) p-dy) "") (vec 1 "" "")))
                      (od1r (if (fx= (at l1 0) 0) (sh/exec-cmd (list (str lod) "-d" p-dy) "") (vec 1 "" "")))
                      (nmh0r (if (fx= (at l2 0) 0) (sh/exec-cmd (list (str lnm) host-o) "") (vec 1 "" "")))
@@ -816,7 +797,7 @@
                      (nm2 (at nm2r 1))
                      (u64-addr (nm-sym-hex-addr (s/split-lines nm1) "_ampk_open_parse_u64"))
                      (u64-tgt (cat "0x" (cat u64-addr " <_ampk_open_parse_u64>")))
-                     (p-ok (and (fx= (at cp1 0) 0) (fx= (at l1 0) 0)
+                     (p-ok (and (fx= (at l1 0) 0)
                                 (fx= (at nm1r 0) 0) (fx= (at od1r 0) 0)
                                 (fx> (len u64-addr) 0)
                                 (s/contains nm1 "_ampk_open_parse_meminfo")
@@ -836,7 +817,7 @@
                                    (s/contains nmh0 "_ampk_pool_e3_fmt_sysfs")
                                    (s/contains nmh0 "_ampk_pool_e3_collect_cpus")
                                    (s/contains nmh0 "_ampk_pool_e3_select_big_tiers")))
-                     (h-ok (and h-in-ok (fx= (at cp2 0) 0) (fx= (at l2 0) 0) (fx= (at nm2r 0) 0)
+                     (h-ok (and h-in-ok (fx= (at l2 0) 0) (fx= (at nm2r 0) 0)
                                 (s/contains nm2 "_ampk_pool_e4_init_cfg")
                                 (not (s/contains nm2 "_ampk_ffi_slot_op"))
                                 (not (s/contains nm2 "_ampk_ffi_error_key"))
@@ -1226,27 +1207,22 @@
     (let ((cc (tc/find-clang)) (lld (tc/find-llvm-bin "LD64_LLD" "ld64.lld")))
       (if (or (null cc) (null lld) (null lnm))
         (progn (print "[SKIP] iOS pool open-only -dead_strip: clang/ld64.lld/llvm-nm required") (cons 0 1))
-        (let* ((src (cat dir "/pool_open_stubs.c")) (obj (cat dir "/pool_open.o"))
-               (stubs (cat dir "/pool_open_stubs.o")) (lib (cat dir "/pool_open.dylib"))
+        (let* ((obj (cat dir "/pool_open.o")) (lib (cat dir "/pool_open.dylib"))
                (sig "_xa_leafsig_ampk_open_run_975a923d94cd522e")
-               (_ (write-file src
-                    (cat "typedef long long i64;\n"
-                         "i64 ampk_open_step(i64 *s,i64 n,i64 r,i64 e) { (void)s;(void)n;(void)r;(void)e;return 0; }\n"
-                         "int *__error(void) { static int e; return &e; }\n"
-                         "void bzero(void *p,unsigned long n) { volatile unsigned char *b=p; while(n--) *b++=0; }\n")))
-               (flags (list "--target=arm64-apple-ios15" "-nostdlibinc" "-fno-stack-protector" "-Oz"))
-               (b (sh/exec-cmd (append (list cc) flags (tc/base-flags) (list "-c" "ext/ml_mobile/ampk_pool.c" "-o" obj)) ""))
-               (s (sh/exec-cmd (append (list cc) flags (list "-ffreestanding" "-c" src "-o" stubs)) ""))
-               (r (if (and (fx= (at b 0) 0) (fx= (at s 0) 0))
+               (b (sh/exec-cmd (append (list cc "--target=arm64-apple-ios15" "-nostdlibinc" "-fno-stack-protector" "-Oz") (tc/base-flags)
+                                       (list "-c" "ext/ml_mobile/ampk_pool.c" "-o" obj)) ""))
+               ;; -U accepts just the three host functions that open may import. Any other undefined symbol fails the link.
+               (r (if (fx= (at b 0) 0)
                     (sh/exec-cmd (list lld "-dylib" "-arch" "arm64" "-platform_version" "ios" "15.0" "15.0"
-                                      "-dead_strip" "-u" "_ampk_open_run" "-u" sig "-undefined" "error" "-o" lib obj stubs) "") b))
-               (u (if (fx= (at r 0) 0) (sh/exec-cmd (list lnm "-u" lib) "") r))
+                                      "-dead_strip" "-u" "_ampk_open_run" "-u" sig "-U" "_ampk_open_step" "-U" "___error" "-U" "_bzero"
+                                      "-undefined" "error" "-o" lib obj) "") b))
+               (u (if (fx= (at r 0) 0) (sh/exec-cmd (list lnm "-u" "-j" lib) "") r))
                (d (if (fx= (at r 0) 0) (sh/exec-cmd (list lnm "--defined-only" "-j" lib) "") r)))
-          (if (and (fx= (at b 0) 0) (fx= (at s 0) 0) (fx= (at u 0) 0) (equal (s/trim (at u 1)) "")
+          (if (and (fx= (at b 0) 0) (fx= (at u 0) 0) (equal (s/split-ws (at u 1)) (list "___error" "_ampk_open_step" "_bzero"))
                    (fx= (at d 0) 0) (member "_ampk_open_run" (s/split-ws (at d 1))) (member sig (s/split-ws (at d 1)))
                    (not (member "_ampk_pool_thread" (s/split-ws (at d 1)))))
-            (progn (print "[PASS] iOS pool open-only -dead_strip: open and ABI witness survive, pthread entry stripped, 0 undefined symbols") (cons 0 0))
-            (progn (print-err (cat "[FAIL] iOS pool open-only -dead_strip: " (at b 2) (at s 2) (at u 2))) (cons 1 0)))))))
+            (progn (print "[PASS] iOS pool open-only -dead_strip: open and ABI witness survive, pthread entry stripped, exactly its three host imports undefined") (cons 0 0))
+            (progn (print-err (cat "[FAIL] iOS pool open-only -dead_strip: " (at b 2) (at r 2) (at u 1) (at u 2))) (cons 1 0)))))))
 
   ;; The open, host and Metal objects, as (stem source quoted-def subsections). The
   ;; last word is "atoms" when Mach-O may split the object by symbol and "whole" when its leaves call each other.

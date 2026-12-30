@@ -1,0 +1,47 @@
+;;; tests/ml_mobile/common/mlm_abi_facts.aln -- Lets a real C or C++ compiler judge a table of facts about C headers. A fact is one macro
+;;; call of the fixed consumer in mlm_c_probes.aln: a constant, a size, a field's place, an exact type, or two records that
+;;; mirror each other. The compiler evaluates each one, so nothing here models C.
+
+(module common.mlm_abi_facts
+  (import mlm_c_probes :as cp)
+  (import sh :as sh)
+  (import str :as s)
+  (export fact expr type-of like words place judge refused)
+
+  ;; One row: the macro and its arguments.
+  (def fact ((macro str) (args (list str))) -> str (cat macro "(" (string-join args ", ") ")\n"))
+
+  ;; A constant expression that has to be true.
+  (def expr ((e str)) -> str (fact "CHECK" (list e)))
+
+  ;; The exact type of an expression.
+  (def type-of ((e str) (ty str)) -> str (fact "TYPE" (list e ty)))
+
+  ;; Field f of record s and field c of record ty have the same size, and both or neither are pointers.
+  (def like ((s0 str) (f str) (ty str) (c str)) -> str (fact "KIND" (list s0 f ty c)))
+
+  ;; Field f of record s is n bytes of something other than a pointer.
+  (def words ((s0 str) (f str) (n str)) -> str (fact "WORDS" (list s0 f n)))
+
+  ;; Field f of record s has the offset and size of field c of record ty.
+  (def place ((s0 str) (f str) (ty str) (c str)) -> str (fact "PLACE" (list s0 f ty c)))
+
+  ;; One -include per header, in order.
+  (def- include-flags ((hs (list str))) -> (list str)
+    (if (null hs) nil (cons "-include" (cons (car hs) (include-flags (cdr hs))))))
+
+  ;; Compile the consumer for lang after `headers` without output; stem names the table. The C++ consumer includes the ampk
+  ;; headers itself, inside extern "C". A negated table has to fail in every row.
+  (def judge ((cc (list str)) (lang str) (flags (list str)) (headers (list str)) (rows (list str)) (negate bool) (stem str))
+    -> (vec any) (!fs !exec)
+    (let* ((dir (sh/dirname stem)) (table (cat (sh/basename stem) ".rows"))
+           (src (cp/probe (if (equal lang "c++") "facts++" "facts") dir)))
+      (write-file (sh/path-join dir table) (bytes-concat rows))
+      (sh/exec-cmd (append cc flags (include-flags headers)
+                           (list (cat "-DWANT=" (if negate "!" "")) (cat "-DROWS=\"" table "\"") "-O0" "-fsyntax-only" src)) "")))
+
+  ;; How many rows a compiler refused.
+  (def refused ((r (vec any))) -> i64 (static-errors (s/split-lines (at r 2)) 0))
+  (def- static-errors ((lines (list str)) (n i64)) -> i64
+    (if (null lines) n
+      (static-errors (cdr lines) (if (and (s/contains (car lines) "error: ") (s/contains (car lines) "static")) (fx+ n 1) n)))))

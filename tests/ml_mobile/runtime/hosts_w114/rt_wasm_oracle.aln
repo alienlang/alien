@@ -1,0 +1,61 @@
+;;; Native scalar oracle for the Wasm E2E logit hash. Preserve binary32 words and uint64 wrap.
+(extern-c calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c free "free" ((data c-ptr)) -> void)
+(extern-c close-model "ampk_close" ((model c-ptr)) -> void)
+
+(extern-c open-model "ampk_open_path" ((path c-str) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c tokenize "ampk_tokenize"
+  ((model c-ptr) (text c-str) (size u64) (flags u32) (ids c-ptr) (cap i32) (count c-ptr) (err c-ptr)) -> i32)
+(extern-c prefill "ampk_prefill" ((model c-ptr) (ids c-ptr) (count i32) (err c-ptr)) -> i32)
+(extern-c logits "ampk_logits" ((model c-ptr) (count c-ptr)) -> c-ptr)
+(extern-c malloc-ids "malloc" ((size u64)) -> c-ptr)
+
+;; The C oracle hashes each float's word, not its bytes or its converted numeric value.
+(def- hash-logits ((data int) (i i64) (count i64) (hash int)) -> int !ffi
+  (if (fx>= i count) hash
+    (hash-logits data (fx+ i 1) count
+      (u64* (u64-xor hash (ffi-read-u32 data (fx* i 4))) 1099511628211))))
+
+;; Exactly sixteen lowercase hexadecimal digits, including leading zeroes.
+(def- hex-hash ((hash int) (digits i64) (acc (list str))) -> str
+  (if (fx= digits 0) (bytes-concat acc)
+    (let ((n (u64-and hash 15)))
+      (hex-hash (u64-shr hash 4) (fx- digits 1)
+                (cons (bytes-byte (if (< n 10) (+ 48 n) (+ 87 n))) acc)))))
+
+;; Keep open, tokenize and prefill's distinct failure statuses; close every acquired model.
+(def- run-oracle ((path str) (opts int) (model-out int) (err int) (ids int) (count int) (vocab int)) -> i64 (!io !ffi)
+  (let ((tier (calloc 1 7)))
+    (if (= tier 0) 4
+      (progn
+        (ffi-write-bytes tier 6 "scalar")
+        (ffi-write-i32 opts 8 1)
+        (ffi-write-i32 opts 32 1)
+        (ffi-write-u64 opts 16 268435456)
+        (ffi-write-ptr opts 24 tier)
+        (let* ((rc (open-model path opts model-out err))
+               (model (ffi-read-ptr model-out 0))
+               (result
+                 (if (not (fx= rc 0)) 1
+                   (let* ((prompt "hello hi 1234'S jeho<|eot_id|>")
+                          (tk (tokenize model prompt (len prompt) 1 ids 64 count err)))
+                     (cond
+                       ((not (fx= tk 0)) 2)
+                       ((not (fx= (prefill model ids (ffi-read-i32 count 0) err) 0)) 3)
+                       (t (let* ((data (logits model vocab)) (n (ffi-read-i32 vocab 0)))
+                            (print (hex-hash (hash-logits data 0 n 14695981039346656037) 16 nil)) 0)))))))
+          (if (not (= model 0)) (close-model model) 0)
+          (free tier)
+          result)))))
+
+;; Zero only the records and counters the C driver initialized. ids[64] stays uninitialized.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv)))
+         (opts (calloc 1 64)) (model (calloc 1 8)) (err (calloc 1 16))
+         (ids (malloc-ids 256)) (count (calloc 1 4)) (vocab (calloc 1 4))
+         (rc (if (or (not (fx= (len args) 1)) (= opts 0) (= model 0) (= err 0)
+                     (= ids 0) (= count 0) (= vocab 0)) 4
+               (run-oracle (car args) opts model err ids count vocab))))
+    (free vocab) (free count) (free ids)
+    (free err) (free model) (free opts)
+    rc))

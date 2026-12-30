@@ -87,11 +87,8 @@
     (if ok t (progn (print-err (cat "[FAIL] wasm opcode canary: " name "\n")) nil)))
 
   (def- wasm-opcode-canary ((cl str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((src (cat dir "/wasm-relaxed-canary.c"))
+    (let* ((src (cp/probe "relaxed-madd" dir))
            (obj (cat dir "/wasm-relaxed-canary.o"))
-           (_ (write-file src
-               (cat "#include <wasm_simd128.h>\nv128_t f(v128_t a, v128_t b, v128_t c) {"
-                    " return wasm_f32x4_relaxed_madd(a, b, c); }\n")))
            (c (sh/exec-cmd (list cl "--target=wasm32-unknown-unknown" "-O2" "-msimd128" "-mrelaxed-simd" "-c" src "-o"
                obj) ""))
            (r (if (fx= (at c 0) 0) (tc/wasm-opcode-counts (read-file obj)) nil))
@@ -158,14 +155,15 @@
                (r-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "relaxed")
                                     (cons "ext/ml_mobile/ampk_cpu.c" ""))))
                (mem (tc/wasm-mem-objs mem-src region-src dir))
-               (typed (cp/probe "typed" dir))
+               (typed (cp/probes (list "quant" "dots") dir))
                (fp (tc/wasm-fp-obj dir))
                (s-ob (wasm-objs-tag s-us dir "ts")) (r-ob (wasm-objs-tag r-us dir "tr"))
                (c1 (wasm-compile-var cl base (list "-msimd128") nil s-us s-ob))
                (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl base (list "-msimd128") t r-us r-ob) c1))
-               (typed-o (cat dir "/wd-typed.o")) (aw (cat dir "/dispatch-aln.wasm"))
-               (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cl (append base (list "-msimd128" typed
-                   "-o" typed-o))) "") c2))
+               (typed-o (list (cat dir "/wd-quant.o") (cat dir "/wd-dots.o"))) (aw (cat dir "/dispatch-aln.wasm"))
+               (typed-c (lambda ((i i64)) (sh/exec-cmd (cons cl (append base (list "-msimd128" (nth i typed) "-o" (nth i typed-o)))) "")))
+               (c2q (if (fx= (at c2 0) 0) (typed-c 0) c2))
+               (c3 (if (fx= (at c2q 0) 0) (typed-c 1) c2q))
                (ca (if (fx= (at c3 0) 0)
                      (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory"
                                         "--wasm-min-pages" "128" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
@@ -182,9 +180,9 @@
                                  " hx_ptr_width hx_dot hx_dot_l3 hx_typed_calls hx_quant hx_dot_l1 hx_dot_mt")))))))
                (dw-s (cat dir "/dispatch-simd.wasm")) (dw-r (cat dir "/dispatch-rel.wasm"))
                (l1 (if (fx= (at ca 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s typed-o fp) mem sc-w32 s-ob))) "") ca))
+                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s fp) typed-o mem sc-w32 s-ob))) "") ca))
                (l2 (if (fx= (at l1 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r typed-o fp) mem sc-w32 r-ob))) "") l1))
+                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r fp) typed-o mem sc-w32 r-ob))) "") l1))
                (mut-src (cat dir "/dispatch-cpu-mutant.als")) (mut-obj (cat dir "/dispatch-cpu-mutant.o"))
                (mut-text (tc/mutate-source (read-file "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als")
                                            "(return (- count 1))"
@@ -197,7 +195,7 @@
                                         "--out-obj" mut-obj) "") l2))
                (dw-m (cat dir "/dispatch-rel-mutant.wasm"))
                (l3 (if (fx= (at cm 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-m typed-o fp) mem
+                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-m fp) typed-o mem
                                                                 (replace-cpu sc-w32 mut-obj) r-ob))) "") cm)))
           (fx+ (if (null nd) 0 (run-wasm-disp-eng nd driver aw l1 dw-s l2 dw-r l3 dw-m))
                (if (null bn) 0 (run-wasm-disp-eng bn driver aw l1 dw-s l2 dw-r l3 dw-m)))))))

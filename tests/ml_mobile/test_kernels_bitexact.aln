@@ -255,7 +255,7 @@
 
 ;; Whether a worker printed the exact verdicts that its check needs: "" or what is wrong. The argv of a worker of this
 ;; program holds the pool directory at 3 and the number of records at 5.
-(def- audit ((x ex/Suite) (check (list str)) (argv (list str)) (lines (list str))) -> str (!io !exec !fs !fs-ro)
+(def- audit ((x ex/Suite) (check (list str)) (argv (list str)) (lines (list str))) -> str (!io !exec !fs !fs-ro !try)
   (if (equal (car check) "leg-pool") (leg/part-problem (cadr check) lines)
     (pool/check-problem (ex/verdicts x check (at argv 5) (at argv 3) (has-skip lines)) lines)))
 
@@ -298,7 +298,7 @@
       (t (print "[PASS] bit-exact kernels: every build matches the Alien reference, 0 skipped") 0))))
 
 ;; The Memcheck tier for tests/tooling/run_sanitizers_test.aln.
-(def- run-valgrind ((vg str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
+(def- run-valgrind ((vg str) (dir str)) -> i64 (!io !exec !fs !fs-ro !try)
   (sh/mkdir-p dir)
   (if (fx= (kh/run-valgrind-kernels (harness-inputs) vg dir all-lines) 0) 0 1))
 
@@ -309,7 +309,7 @@
     (cond
       ((and (equal mode "--worker") (fx>= (len args) 6)) (run-worker (cdr args)))
       ((and (equal mode "--layouts") (fx= (len args) 1)) (check-layouts))
-      ((and (equal mode "--emit-dq8") (fx= (len args) 2)) (if (abi/layouts-ok-p "") (qv/emit-dq8-file (at args 1)) 1))
+      ((and (equal mode "--emit-dq8") (fx= (len args) 2)) (if (abi/fixtures-ok-p) (qv/emit-dq8-file (at args 1)) 1))
       ((and (equal mode "--valgrind") (fx= (len args) 3)) (if (abi/layouts-ok-p "") (run-valgrind (at args 1) (at args 2)) 1))
       (t (let* ((opts (h/parse-suite-args args 4)) (jobs (at opts 0)) (dir (or (at opts 1) "")))
            (if (null jobs)

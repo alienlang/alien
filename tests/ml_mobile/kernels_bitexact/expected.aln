@@ -144,7 +144,7 @@
   ;; The start of each verdict line that the worker of check (its name and arguments) must print for n records. skipped
   ;; tells whether it printed a skip, because only then is it worth looking for the tool that a build missed. dir takes
   ;; files of that search.
-  (def verdicts ((x Suite) (check (list str)) (n str) (dir str) (skipped bool)) -> (list str) (!io !fs !fs-ro !exec)
+  (def verdicts ((x Suite) (check (list str)) (n str) (dir str) (skipped bool)) -> (list str) (!io !fs !fs-ro !exec !try)
     (let ((kind (car check)) (tiers (Suite-tiers x)))
       (cond
         ((equal kind "layouts") (layouts dir))

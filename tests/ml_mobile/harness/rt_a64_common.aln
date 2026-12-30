@@ -5,7 +5,7 @@
   (export
     c-guarded c-guarded-free c-free-guarded c-buf-alloc c-buf-free c-free-bufs c-find-tier c-tier-valid
     c-tier-self-check c-fenv-scratch c-fpcr-get c-fpcr-set
-    c-scale-f32 c-slab-new c-slab-free c-open-pkg c-meta32 c-meta32-self-check c-reopen-self-check
+    c-scale-f32 c-slab-new c-slab-free c-open-pkg c-meta32 c-meta32-self-check c-tail-self-check c-reopen-self-check
     c-xxh-init c-xxh-update c-xxh-final c-prefill c-decode c-reset c-append
     c-logits-hash c-kv-hash hash-buf-hex
     lcg32 hex8 hex64-buf eq-u64-buf eq-u32-span nth-str)
@@ -332,6 +332,19 @@
            (tokenizer-valid-p m r1 pi lay err)
            (or (not (fx= (c-meta32 m 0) 2)) (fx= (x-whisper-meta m tail (if (> n 0) n 0) err) 0))
            (fx= (x-init-roles m err) 0))))
+
+  ;; A META tail with one token list, whose only id is 7, is valid for a vocabulary of 8. With 7 it has to be refused, with
+  ;; number 9 of the open's error texts.
+  (def c-tail-self-check () -> bool !ffi
+    (let ((b (x-buf-alloc 20)))
+      (and (not (= b 0))
+           (progn
+             (write-words b 0 (list 1 3 16 4 7))
+             (let ((ok (and (fx= (x-view-tail b 20 8 1) 0) (fx= (x-view-tail b 20 7 1) 9))))
+               (c-buf-free b 20)
+               ok)))))
+  (def- write-words ((p int) (off i64) (ws (list i64))) -> i64 !ffi
+    (if (null ws) 0 (progn (ffi-write-i32 p off (car ws)) (write-words p (fx+ off 4) (cdr ws)))))
 
   ;; Open the n-byte package pkg using the zeroed 976-byte scratch sc: ampk_prefix_info @0, ampk_layout @576,
   ;; ampk_open_opts @872, ampk_diag @936, ampk_err @952. The model keeps no pointer into pkg.

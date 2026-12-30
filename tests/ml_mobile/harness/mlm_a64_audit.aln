@@ -2,6 +2,7 @@
 
 (module harness.mlm_a64_audit
   (export unit-isa run-defines to-asm reassemble audit-march run-a64-gcc-audit)
+  (import mlm_c_probes :as cp)
   (import sh :as sh)
   (import str :as s)
   (import test_kernel_asm :as ka)
@@ -62,12 +63,10 @@
 
   ;; Check the target C headers before auditing any unit. Use C diagnostics to distinguish missing headers from other
   ;; toolchain errors.
-  (def- gcc-header-probe ((gcc str) (mode (list str))) -> (tuple i64 str str) !exec
+  (def- gcc-header-probe ((gcc str) (mode (list str)) (dir str)) -> (tuple i64 str str) (!fs !exec)
     (sh/exec-env (list (cons "LC_ALL" "C"))
-      (append (list gcc "-std=c11" (audit-march "")) (append mode (list "-x" "c" "-fsyntax-only" "-")))
-      (cat "#include <stdint.h>\n"
-           (if (null mode) "#include <pthread.h>\n#include <sys/mman.h>\n" "")
-           "_Static_assert(sizeof(uint32_t) == 4, \"uint32_t size\");\n")))
+      (append (list gcc "-std=c11" (audit-march "")) mode
+              (list "-fsyntax-only" (cp/probe (if (null mode) "hosted-headers" "headers") dir))) ""))
 
   ;; Match a missing-header fatal error on one diagnostic line. Skip warnings, #error text and quoted source lines, which
   ;; can repeat the same words. Color escapes may split the text before "fatal error: ", so do not match the colon there.
@@ -81,10 +80,10 @@
 
   ;; Probe stdint.h and the POSIX headers that gate hosted code. Retry with GCC's freestanding stdint.h only when
   ;; the hosted probe reports a missing header.
-  (def- gcc-audit-mode ((gcc str)) -> (tuple (list str) (tuple i64 str str)) !exec
-    (let ((hosted (gcc-header-probe gcc nil)) (freestanding (list "-ffreestanding")))
+  (def- gcc-audit-mode ((gcc str) (dir str)) -> (tuple (list str) (tuple i64 str str)) (!fs !exec)
+    (let ((hosted (gcc-header-probe gcc nil dir)) (freestanding (list "-ffreestanding")))
       (if (and (not (fx= (at hosted 0) 0)) (gcc-missing-header-line-p (s/split-lines (at hosted 2))))
-        (vec freestanding (gcc-header-probe gcc freestanding))
+        (vec freestanding (gcc-header-probe gcc freestanding dir))
         (vec nil hosted))))
 
   ;; GCC emits GAS syntax (including sign-extended movi and unaligned prfm) that Clang MC may reject.
@@ -106,7 +105,7 @@
   ;; A failed probe in the selected mode is fatal. Freestanding mode disables hosted C library builtins such as
   ;; bare fmaf. Explicit builtins such as __builtin_fmaf still lower and are audited.
   (def- run-a64-gcc-units ((gcc str) (units (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((mode-result (gcc-audit-mode gcc)) (mode (at mode-result 0)) (probe (at mode-result 1))
+    (let* ((mode-result (gcc-audit-mode gcc dir)) (mode (at mode-result 0)) (probe (at mode-result 1))
            (mode-name (if (pairp mode) "freestanding" "hosted")))
       (if (not (fx= (at probe 0) 0))
         (progn (print-err (cat "[FAIL] AArch64 GCC ISA audit: " mode-name " header probe failed:\n" (at probe 2))) 1)
@@ -125,8 +124,7 @@
 
   ;; Force a fused instruction with the selected GCC C mode and require the ordinary unit scan to catch it.
   (def- gcc-fma-canary ((gcc str) (mode (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((src (cat dir "/gcc-fma-canary.c"))
-           (_ (write-file src "#include <stdint.h>\nfloat audit_fma(float a, float b, float c) { return __builtin_fmaf(a, b, c); }\n"))
+    (let* ((src (cp/probe "builtin-fma" dir))
            (r (gcc-unit-audit gcc mode (cons src "") "-O2" dir)))
       (if (and (fx= (at r 0) 0) (fx> (at r 1) 0))
         (progn (print "[PASS] AArch64 GCC ISA canary: C unit scan rejected a fused multiply-add") 0)

@@ -1,14 +1,15 @@
 ;;; tests/ml_mobile/mlm_abi_pins.aln -- The C constants, struct layouts and function signatures that Alien
 ;;; spells as literals, in the ml_mobile harnesses under tests/ml_mobile/ and in the timing adapter under
-;;; bench/ml_mobile/, one table for every host. Rows are data; render-row alone knows C and C++.
-;;; mlm_abi_check.aln compiles them against the ext/ml_mobile headers. A constants row is "NAME value ..." and a struct
+;;; bench/ml_mobile/, one table for every host. Rows are data; render-row turns each into facts of mlm_abi_facts.aln, and
+;;; mlm_abi_check.aln has compilers judge them against the ext/ml_mobile headers. A constants row is "NAME value ..." and a struct
 ;;; row is (type . "size field offset width ...").
 
 (module mlm_abi_pins
+  (import common.mlm_abi_facts :as fact)
   (import str :as s)
   (import ml_mobile.ampk_defs :as ad)
-  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count step-probe-text
-          shader-records pool-probe-text leaf-probe-text)
+  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-headers probe-defines probe-rows step-facts
+          shader-records pool-facts leaf-facts)
 
   ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". The status
   ;; codes are defined only in ampk.h and ampk_numerics.h includes ../ampk.h, so order names which header is first:
@@ -85,35 +86,24 @@
                             (str (v "futex-x64" "futex-number")) "))") 1))
           (list (Size "pthread_mutex_t" (v "darwin" "mutex-bytes")))))))
 
-  ;; Pin nonnative family literals on every host, then compare native pthread storage with the source and compiled Pool.
-  (def pool-probe-text ((target str) (header str)) -> str !fs-ro
+  ;; Pin nonnative family literals on every host, then compare native pthread storage with the source and compiled Pool. The
+  ;; pool- probes of mlm_c_probes.aln lay the slab out in C.
+  (def pool-facts ((target str)) -> (list str) !fs-ro
     (let* ((src (parse-lisp (read-file "ext/ml_mobile/runtime/ampk_pool_host_s.als")))
            (apple (or (equal target "ios") (equal target "macos")))
-           (v (lambda ((g str) (n str)) -> str (str (pool-literal src g n))))
+           (posix (cond (apple "darwin") ((equal target "a64") "posix-a64") (t "posix-x64")))
            (check (lambda ((expr str) (g str) (n str)) -> str
-                    (cat "_Static_assert(" expr " == " (v g n) ", \"pool source " n "\");\n"))))
-      (cat "#include <stdint.h>\n#include <stddef.h>\n#include <pthread.h>\n#include \"" header "\"\n"
-           "typedef struct { uint32_t threads,created,flags,fast; uint64_t spin_ns; uint32_t max_stack,pinned; } config;\n"
-           "typedef struct { uint32_t generation,reserved; uint64_t fn,ctx,plan; uint32_t total,chunk; } cjob;\n"
-           "typedef struct { _Alignas(64) uint64_t generation; uint64_t result,anchor,reserved,fenv[2]; } cslot;\n"
-           "typedef struct { void *pool; int64_t tid; } arg;\n"
-           "typedef union { cslot slots[64]; struct { uint8_t mask[128]; uint32_t cpus[256]; uint64_t freqs[256]; char path[80],text[32]; } affinity; } slots;\n"
-           "typedef struct { _Alignas(64) config cfg; _Alignas(64) cjob task; _Alignas(64) uint64_t claim; "
-           "_Alignas(64) uint32_t waiters; _Alignas(64) uint32_t done; uint32_t waiting; slots work; arg args[63]; _Alignas(64) uint8_t mask[128]; } state;\n"
-           "typedef struct { state slab; pthread_t threads[63]; } futex_pool;\n"
-           "typedef struct { state slab; pthread_t threads[63]; pthread_mutex_t mutex; pthread_cond_t work,done; } posix_pool;\n"
-           "_Static_assert(sizeof(pool) == sizeof(config) && sizeof(cjob) == job_SIZEOF, \"compiled pool records\");\n"
-           (check "6272" "posix-a64" "pool-bytes") (check "48" "posix-a64" "mutex-bytes")
-           (check "6272" "darwin" "pool-bytes") (check "64" "darwin" "mutex-bytes")
-           (check "6" "darwin" "monotonic") (check "98" "futex-a64" "futex-number")
-           (check "sizeof(state)" "common" "slab-bytes") (check "offsetof(futex_pool, threads)" "common" "slab-bytes")
-           (check "offsetof(state, work.affinity.cpus)" "common" "cpu-offset")
-           (check "offsetof(state, work.affinity.freqs)" "common" "freq-offset") (check "offsetof(state, mask)" "common" "mask-offset")
-           (check "offsetof(posix_pool, mutex)" "common" "mutex-offset")
-           (check "sizeof(futex_pool)" "futex" "pool-bytes")
-           (check "sizeof(posix_pool)" (if apple "darwin" (if (equal target "a64") "posix-a64" "posix-x64")) "pool-bytes")
-           (check "sizeof(pthread_mutex_t)" (if apple "darwin" (if (equal target "a64") "posix-a64" "posix-x64")) "mutex-bytes")
-           (check "sizeof(pthread_cond_t)" "common" "cond-bytes"))))
+                    (fact/expr (cat expr " == /* " g " " n " */ " (str (pool-literal src g n)))))))
+      (list (fact/expr "sizeof(pool) == sizeof(config) && sizeof(cjob) == job_SIZEOF")
+            (check "6272" "posix-a64" "pool-bytes") (check "48" "posix-a64" "mutex-bytes")
+            (check "6272" "darwin" "pool-bytes") (check "64" "darwin" "mutex-bytes")
+            (check "6" "darwin" "monotonic") (check "98" "futex-a64" "futex-number")
+            (check "sizeof(state)" "common" "slab-bytes") (check "offsetof(futex_pool, threads)" "common" "slab-bytes")
+            (check "offsetof(state, work.affinity.cpus)" "common" "cpu-offset")
+            (check "offsetof(state, work.affinity.freqs)" "common" "freq-offset") (check "offsetof(state, mask)" "common" "mask-offset")
+            (check "offsetof(posix_pool, mutex)" "common" "mutex-offset")
+            (check "sizeof(futex_pool)" "futex" "pool-bytes") (check "sizeof(posix_pool)" posix "pool-bytes")
+            (check "sizeof(pthread_mutex_t)" posix "mutex-bytes") (check "sizeof(pthread_cond_t)" "common" "cond-bytes"))))
 
   ;; Status codes, defined only in ampk.h (ampk_numerics.h includes ../ampk.h).
   (def- status-consts () -> (list str)
@@ -183,7 +173,8 @@
     (list (cons "ampk_xxh64_state" "80 v 0 32 total 32 8 memsize 40 4 mem 44 32")))
 
   ;; The geometry that ampk_run.c passes to the full attention leaf: AmpkFullAttn in ampk_ops_full_attn_s.als, whose four
-  ;; stride fields are an array here. It holds only int64_t, so every target has the same layout.
+  ;; stride fields are an array here. It holds only int64_t, so every target has the same layout. bridge-structs pins the
+  ;; callback's record around it, which rt_attn_stack.aln fills on 64-bit hosts.
   (def- attn-structs () -> (list (pair str str))
     (list (cons "fa_geom"
                 (cat "72 stride 0 32 stride[0] 0 8 stride[1] 8 8 stride[2] 16 8 stride[3] 24 8 rows 32 8 heads 40 8 "
@@ -206,8 +197,9 @@
                      " an " (str (fx+ 184 (fx* 2 w))) " 8 weights " (str (fx+ 192 (fx* 2 w))) " " (str w)
                      " wn " (str (fx+ 200 (fx* 2 w))) " 8 i " (str (fx+ 208 (fx* 2 w))) " 8 index " (str (fx+ 240 (fx* 2 w))) " 8"))
           (cons "fa_ctx"
-                (cat (str (fx+ 88 (fx* 2 w))) " m 0 " (str w) " v " (str w) " " (str w) " g " (str (fx* 2 w)) " 72 scale "
-                     (str (fx+ 72 (fx* 2 w))) " 4 n " (str (fx+ 80 (fx* 2 w))) " 8"))
+                (cat (str (fx+ 88 (fx* 2 w))) " m 0 " (str w) " v " (str w) " " (str w) " g " (str (fx* 2 w)) " 72 g.stride[0] "
+                     (str (fx* 2 w)) " 8 g.rows " (str (fx+ 32 (fx* 2 w))) " 8 scale " (str (fx+ 72 (fx* 2 w))) " 4 n "
+                     (str (fx+ 80 (fx* 2 w))) " 8"))
           (cons "run_ctx"
                 (cat (str (fx+ 184 (fx* 4 w))) " kind 0 8 phase 8 8 n 16 8 rc 24 8 status 32 8 pos 40 8 done 48 8 k 56 8 last 64 8 "
                      "args 72 80 m 152 " (str w) " a " (str (fx+ 152 w)) " " (str w) " b " (str (fx+ 152 (fx* 2 w))) " " (str w)
@@ -666,76 +658,58 @@
                        (struct-rows (append (if c (metal-file-structs) nil) (lp64-structs)) (struct-rows (metal-structs) common)))))
           (if (probe-jni p) (struct-rows (jni-structs) (cons (Const "FE_INVALID" 1) wide)) wide))))))
 
-  ;; How many rows a probe states.
-  (def row-count ((p Probe)) -> i64 !fs-ro (len (rows p)))
+  ;; Every row of a probe as facts.
+  (def probe-rows ((p Probe)) -> (list str) !fs-ro (render (rows p) nil))
+
+  ;; The step functions of the native open as facts.
+  (def step-facts () -> (list str) (render (step-rows) nil))
 
   ;; The table sizes as C expressions, with counts from Alien or the runtime headers.
   (def- table-terms ((ts (list (pair i64 str)))) -> str
     (if (null ts) "" (cat " + " (str (car (car ts))) " * " (cdr (car ts)) (table-terms (cdr ts)))))
 
-  ;; Exact-type terms for the C expressions pre + name, joined so one negated row still has to fail as a whole.
-  (def- type-terms ((pre str) (names (list str)) (want str) (lang str)) -> str
-    (if (null names)
-      "1"
-      (let ((e (cat pre (car names))))
-        (cat (if (equal lang "c++")
-               (cat "std::is_same<decltype(" e "), " want ">::value")
-               (cat "__builtin_types_compatible_p(__typeof__(" e "), " want ")"))
-             (if (null (cdr names)) "" (cat " && " (type-terms pre (cdr names) want lang)))))))
+  ;; One exact-type fact for each C expression pre + name, before acc.
+  (def- type-facts ((pre str) (names (list str)) (want str) (acc (list str))) -> (list str)
+    (if (null names) acc (type-facts pre (cdr names) want (cons (fact/type-of (cat pre (car names)) want) acc))))
 
-  ;; One row as a C or C++ constant expression.
-  (def- render-row ((r Row) (lang str)) -> str
-    (match r
-      ((Const name v) (cat name " == " (str v)))
-      ((Product name lhs rhs v)
-       (cat "(/* " name " */ " (str lhs) "ull * " (str rhs) "ull) == " (str v)))
-      ((Size ty n) (cat "sizeof(" ty ") == " (str n)))
-      ((Field ty path off w)
-       (cat "offsetof(" ty ", " path ") == " (str off) " && sizeof(((" ty " *)0)->" path ") == " (str w)))
-      ((FieldTypes ty fields field-ty) (type-terms (cat "((" ty " *)0)->") fields field-ty lang))
-      ((FnTypes fns fn-ty) (type-terms "&" fns fn-ty lang))
-      ((CallType call ty) (type-terms "" (list call) ty lang))
-      ((MaxSize ty n) (cat "sizeof(" ty ") <= " (str n)))
-      ((MaxAlign ty n) (cat (if (equal lang "c++") "alignof(" "_Alignof(") ty ") <= " (str n)))
-      ((LittleEndian) "__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__")
-      ((PointerBits n) (cat "UINTPTR_MAX == UINT" (str n) "_MAX"))
-      ((Capacity n header ts) (cat (str header) (table-terms ts) " == " (str n)))))
+  ;; The facts of one row, before acc.
+  (def- render-row ((r Row) (acc (list str))) -> (list str)
+    (let ((one (lambda ((f str)) -> (list str) (cons f acc))))
+      (match r
+        ((Const name v) (one (fact/fact "CONST" (list name (str v)))))
+        ((Product name lhs rhs v) (one (fact/expr (cat "/* " name " */ " (str lhs) "ull * " (str rhs) "ull == " (str v)))))
+        ((Size ty n) (one (fact/fact "SIZE" (list ty (str n)))))
+        ((Field ty path off w) (one (fact/fact "FIELD" (list ty path (str off) (str w)))))
+        ((FieldTypes ty fields field-ty) (type-facts (cat "((" ty " *)0)->") fields field-ty acc))
+        ((FnTypes fns fn-ty) (type-facts "&" fns fn-ty acc))
+        ((CallType call ty) (one (fact/type-of call ty)))
+        ((MaxSize ty n) (one (fact/expr (cat "sizeof(" ty ") <= " (str n)))))
+        ((MaxAlign ty n) (one (fact/expr (cat "alignof(" ty ") <= " (str n)))))
+        ((LittleEndian) (one (fact/expr "__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__")))
+        ((PointerBits n) (one (fact/expr (cat "UINTPTR_MAX == UINT" (str n) "_MAX"))))
+        ((Capacity n header ts) (one (fact/expr (cat (str header) (table-terms ts) " == " (str n))))))))
 
-  ;; One static assertion per row, before acc. A negated probe must fail on every line.
-  (def- render ((rs (list Row)) (lang str) (negate bool) (acc (list str))) -> (list str)
-    (if (null rs) acc
-      (let ((c (render-row (car rs) lang)))
-        (render (cdr rs) lang negate
-                (cons (cat (if (equal lang "c++") "static_assert(" "_Static_assert(") (if negate "!(" "(") c "), \"" c "\");\n")
-                      acc)))))
+  ;; The facts of every row, before acc.
+  (def- render ((rs (list Row)) (acc (list str))) -> (list str)
+    (if (null rs) acc (render (cdr rs) (render-row (car rs) acc))))
 
-  ;; One #include per header.
-  (def- includes ((hs (list str))) -> (list str)
-    (if (null hs) nil (cons (cat "#include <" (car hs) ">\n") (includes (cdr hs)))))
-
-  ;; The runtime headers have no C++ linkage guards, so a C++ probe supplies them. The C probes include the C files too,
-  ;; for the constants, records and functions that are private to one. Without an Apple compiler target
-  ;; ampk_apple.m is C too, and the a64 probe pins its definitions.
-  (def- headers ((p Probe)) -> (list str)
+  ;; The ampk headers of a C probe or the system headers of an os or sdk probe, in the order of their inclusion. The C probes
+  ;; include the C files too, for the constants, records and functions that are private to one. Without an Apple compiler
+  ;; target ampk_apple.m is C too, and the a64 probe pins its definitions. The C++ consumer includes the ampk headers itself.
+  (def- order-headers ((p Probe)) -> (list str)
     (cond
-      ((equal (probe-order p) "ampk_numerics.h") (includes (list "ampk_numerics.h")))
-      ((equal (probe-order p) "sdk") (includes (list "Foundation/Foundation.h" "Metal/Metal.h" "objc/runtime.h")))
+      ((equal (probe-order p) "ampk_numerics.h") (list "ampk_numerics.h"))
+      ((equal (probe-order p) "sdk") (list "Foundation/Foundation.h" "Metal/Metal.h" "objc/runtime.h"))
       ((equal (probe-order p) "os")
-       (let ((linux (or (equal (probe-target p) "Linux") (equal (probe-target p) "Android"))))
-         (append (includes (append (list "errno.h" "fcntl.h" "pthread.h" "stdlib.h" "time.h" "string.h" "sys/mman.h" "sys/stat.h" "unistd.h")
-                                   (if linux (list "linux/futex.h" "sched.h" "sys/syscall.h")
-                                       (list "mach/mach.h" "os/lock.h" "pthread/qos.h"))
-                                   (if (equal (probe-target p) "iOS") (list "os/proc.h") nil)))
-                 (if linux (list "#ifdef __aarch64__\n#define MLM_ABI_AARCH64 1\n#else\n#define MLM_ABI_AARCH64 0\n#endif\n") nil))))
-      (t
-      (let ((hs (includes (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_rt_internal.h"))))
-        (if (equal (probe-lang p) "c++")
-          (append (cons "extern \"C\" {\n" hs) (list "}\n"))
-          (append hs
-                  (list "#define AMPK_SPEECH_STRONG 1\n#include \"ampk_run.c\"\n#include \"ampk_tok.c\"\n#include \"ampk_pool.c\"\n")
-                  (cond ((equal (probe-target p) "a64") (list "#include \"ampk_apple.m\"\n"))
-                        ((equal (probe-target p) "wasm32") (list "#include \"ampk_wasm.c\"\n"))
-                        (t nil))))))))
+       (append (list "errno.h" "fcntl.h" "pthread.h" "stdlib.h" "time.h" "string.h" "sys/mman.h" "sys/stat.h" "unistd.h")
+               (if (or (equal (probe-target p) "Linux") (equal (probe-target p) "Android"))
+                 (list "linux/futex.h" "sched.h" "sys/syscall.h") (list "mach/mach.h" "os/lock.h" "pthread/qos.h"))
+               (if (equal (probe-target p) "iOS") (list "os/proc.h") nil)))
+      ((equal (probe-lang p) "c++") nil)
+      (t (append (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_rt_internal.h"
+                       "ampk_run.c" "ampk_tok.c" "ampk_pool.c")
+                 (cond ((equal (probe-target p) "a64") (list "ampk_apple.m")) ((equal (probe-target p) "wasm32") (list "ampk_wasm.c"))
+                       (t nil))))))
 
   ;; The C types of the shader's scalar types.
   (def- shader-type ((ty any)) -> str
@@ -752,31 +726,29 @@
   ;; The declarations of one record as C fields.
   (def- shader-fields ((ds (list any))) -> str
     (if (null ds) ""
-      (cat (shader-type (cadr (car ds))) " " (string-join (shader-names (cddr (car ds))) ", ") "; " (shader-fields (cdr ds)))))
+      (cat "    " (shader-type (cadr (car ds))) " " (string-join (shader-names (cddr (car ds))) ", ") ";\n" (shader-fields (cdr ds)))))
 
   ;; Every (struct NAME (declare ...) ...) below form, in order, as a C typedef.
   (def- shader-structs ((form any)) -> str
     (cond ((not (pairp form)) "")
           ((and (eq (car form) 'struct) (pairp (cdr form)))
-           (cat "typedef struct { " (shader-fields (cddr form)) "} " (str (cadr form)) ";\n"))
+           (cat "typedef struct {\n" (shader-fields (cddr form)) "} " (str (cadr form)) ";\n"))
           (t (cat (shader-structs (car form)) (shader-structs (cdr form))))))
 
   ;; The three records that the shader shares with the leaves, from the text of the module that defines them. No C file
-  ;; has a copy, so this is what the pins and the Metal bridge compare.
-  (def shader-records ((preamble str)) -> str
-    (cat "#include <stdint.h>\n" (shader-structs (parse-lisp preamble))))
+  ;; has a copy, so this is what the pins and the Metal bridge compare, as a header.
+  (def shader-records ((preamble str)) -> str (shader-structs (parse-lisp preamble)))
 
-  ;; The step functions against the prototypes that the compiler wrote to these headers from their Alien-S definitions.
-  (def step-probe-text ((abis (list str))) -> str
-    (if (null abis) (bytes-concat (render (step-rows) "c" nil nil))
-      (cat "#include \"" (car abis) "\"\n" (step-probe-text (cdr abis)))))
+  ;; Every header that a probe names on the command line, in order. records is the file of shader-records, arch that of the
+  ;; "arch" probe.
+  (def probe-headers ((p Probe) (records str) (arch str)) -> (list str)
+    (append (if (probe-jni p) (list "fenv.h" "jni.h") nil) (if (equal (probe-target p) "host") (list "pthread.h" "time.h") nil)
+            (list "stddef.h" "stdint.h") (if (equal (probe-order p) "ampk.h") (list records) nil) (order-headers p)
+            (if (member "linux/futex.h" (order-headers p)) (list arch) nil)))
 
-  ;; The same for the scalar leaf and the header that build_scalar.aln writes from its definition.
-  (def leaf-probe-text ((abi str)) -> str
-    (cat "#include \"" abi "\"\n" (bytes-concat (render (scalar-leaf-rows) "c" nil nil))))
+  ;; The scalar leaf as facts, against the header that build_scalar.aln writes from its definition.
+  (def leaf-facts () -> (list str) (render (scalar-leaf-rows) nil))
 
-  ;; The source text of a probe. records is the text of shader-records.
-  (def probe-text ((p Probe) (records str) (negate bool)) -> str !fs-ro
-    (bytes-concat
-      (append (includes (append (if (probe-jni p) (list "fenv.h" "jni.h") nil) (if (equal (probe-target p) "host") (list "pthread.h" "time.h") nil) (append (list "stddef.h" "stdint.h") (if (equal (probe-lang p) "c++") (list "type_traits") nil))))
-              (append (if (equal (probe-order p) "ampk.h") (cons records nil) nil) (headers p) (render (rows p) (probe-lang p) negate nil))))))
+  ;; The build option under which ampk_run.c ships with its speech driver, for the probes that include it.
+  (def probe-defines ((p Probe)) -> (list str)
+    (if (member "ampk_run.c" (order-headers p)) (list "-DAMPK_SPEECH_STRONG=1") nil)))

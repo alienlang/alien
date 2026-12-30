@@ -19,6 +19,7 @@
 (import mlm_c_probes :as cp)
 (import mlm_test_common :as tc)
 (import common.mlm_suite_pool :as pool)
+(import mt_fs_helpers :as mth)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -643,7 +644,8 @@
          (b4 (if (fx= (at leaves 0) 0)
                (sh/exec-cmd (cons cc (append flags headers (list "-Wcast-qual" "-x" "c" "-c" kpath "-o" shader))) "")
                leaves))
-         (tail (append (list (cp/probe "math" dir) shader aln-o (cat dir "/ampk_metal_s.o") barrier ftz (cat dir "/msl_lane_native.o")
+         (tail (append (cp/probes (list "math" "words") dir)
+                       (list shader aln-o (cat dir "/ampk_metal_s.o") barrier ftz (cat dir "/msl_lane_native.o")
                              (tc/leaf-obj (input-of "numerics-leaf") (tc/host-alien-target) dir (list "--allow-fp-simd")))
                        (signature-flags darwin (host-imports))
                        (if (fx= (at leaves 0) 0)
@@ -802,7 +804,7 @@
 
 ;; Memcheck all shader conformance suites with bounded arithmetic samples, then check malformed argv.
 (def- run-valgrind-emu ((vg str) (dir str) (workers i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((cc (or (sh/sys-which "gcc") (sh/which "clang")))
+  (let* ((cc (tc/host-cc dir))
          (kpath (cat dir "/k.metal"))
          (shader (cat dir "/k_vg.c"))
          (emu-o (cat dir "/rt_msl_cpu_emu.o")))
@@ -893,35 +895,54 @@
 ;; Keep the diagnostic and syntax together for every rejection, before making scratch.
 (def- usage ((why str)) -> i64 !io
   (print-err (cat "test_metal_emu: " why))
-  (print-err "usage: test_metal_emu.aln [--fast|--full|--smoke] [--jobs N] [SCRATCH_DIR]")
+  (print-err "usage: test_metal_emu.aln [--fast|--full|--smoke] [--no-skip] [--jobs N] [SCRATCH_DIR]")
   2)
 
 ;; Accept one optional mode and scratch directory after the pool has removed the job argument. Mode "" is the default.
+;; --no-skip stays in the argv that the strict-mode check reads, so the parser only steps over it.
 (def- mode-dir ((args (list str)) (mode str) (dir (? str))) -> (vec any)
   (cond
     ((null args) (vec t mode (or dir "")))
+    ((equal (car args) "--no-skip") (mode-dir (cdr args) mode dir))
     ((member (car args) (list "--fast" "--full" "--smoke"))
      (if (not (equal mode "")) (vec nil "" "") (mode-dir (cdr args) (car args) dir)))
     ((or dir (equal (car args) "") (s/starts-with (car args) "-")) (vec nil "" ""))
     (t (mode-dir (cdr args) mode (car args)))))
 
-;; Dump the shader and check the pure MSL transforms that gate every worker build.
+;; Check the pure MSL transforms that gate every worker build.
+(def- check-transforms () -> i64 (!io !try)
+  (cond
+    ((not (pack-ascii-only?)) 1)
+    ((not (compact-punctuators-ok?))
+     (progn (print-err "[FAIL] metal msl: punctuator compaction") 1))
+    ((not (emit-structure-ok?))
+     (progn (print-err "[FAIL] metal msl: conditional expression or else binding") 1))
+    ((not (emit-arities-ok?))
+     (progn (print-err "[FAIL] metal msl: malformed form accepted") 1))
+    (t 0)))
+
+;; Dump the shader and check the transforms.
 (def- prechecks ((d-cc str) (base str) (kpath str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((dump (run-dump-audit d-cc base kpath)))
-    (cond
-      ((not (fx= dump 0)) 1)
-      ((not (pack-ascii-only?)) 1)
-      ((not (compact-punctuators-ok?))
-       (progn (print-err "[FAIL] metal msl: punctuator compaction") 1))
-      ((not (emit-structure-ok?))
-       (progn (print-err "[FAIL] metal msl: conditional expression or else binding") 1))
-      ((not (emit-arities-ok?))
-       (progn (print-err "[FAIL] metal msl: malformed form accepted") 1))
-      (t 0))))
+  (if (fx= (run-dump-audit d-cc base kpath) 0) (check-transforms) 1))
+
+;; The checks that need no C compiler, for a host without one. Returns 0 or 1.
+(def- audit-without-cc ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((v (fx+ (fx+ (check-transforms) (if (check-instrumenter) 0 1))
+                (check-build-metal dir))))
+    (if (fx= (tc/fails-of v) 0) 0 1)))
+
+;; The compilers of this suite as #(clang gcc-or-host dump): clang when the host has one, a system gcc when it has
+;; one, and otherwise the host compiler of tc/host-cc (the command in CC, else cc, gcc or clang on PATH) in the
+;; second slot. The suite entry, the shared lowering and every worker ask this one question, so a host whose only
+;; compiler is a cc in another PATH directory still lowers and runs the second slot instead of entering the pool
+;; and leaving the lowering worker with no verdict to print. The dump compiler is nil exactly when both slots are.
+(def- emu-compilers ((dir str)) -> (vec any) (!fs !fs-ro !exec !try)
+  (let* ((cl (tc/find-clang)) (host (if cl nil (tc/host-cc dir))) (gc (or (sh/sys-which "gcc") host)))
+    (vec cl gc (or cl host gc))))
 
 ;; Reject every shader mutant through the same lowering as the shader itself.
-(def- run-mutants ((kpath str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((d-cc (or (tc/find-clang) (sh/sys-which "gcc"))))
+(def- run-mutants ((kpath str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((d-cc (at (emu-compilers dir) 2)))
     (if (null d-cc) nil (check-shader-mutants d-cc (read-file kpath) (shader-mutants)))))
 
 ;; Copy one shared file, returning 0 on success.
@@ -963,7 +984,7 @@
 
 ;; Stage-0 already lowered both policies and built the native leaves; this worker only reports their verdicts.
 (def- run-lower ((dir str) (base str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((cl (tc/find-clang)) (gc (sh/sys-which "gcc"))
+  (let* ((ccs (emu-compilers dir)) (cl (at ccs 0)) (gc (at ccs 1))
          (ok-cl (or (null cl) (and (sh/file-p (cat base "/k_cl.c")) (sh/file-p (cat base "/k_ftz_cl.c")))))
          (ok-gc (or (null gc) (and (sh/file-p (cat base "/k_gc.c")) (sh/file-p (cat base "/k_ftz_gc.c")))))
          (ok-leaves (and (sh/file-p (cat base "/msl_barrier_native.o")) (sh/file-p (cat base "/msl_barrier_native.h"))
@@ -988,7 +1009,7 @@
 
 ;; Build and run one strict or FTZ emulator harness in its own directory.
 (def- run-harness ((id str) (dir str) (kpath str) (base str) (mode str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
-  (let* ((cl (tc/find-clang)) (gc (sh/sys-which "gcc"))
+  (let* ((ccs (emu-compilers dir)) (cl (at ccs 0)) (gc (at ccs 1))
          (smoke (equal mode "--smoke"))
          (native-mode (if smoke "--smoke" "--fast"))
          (emu-marker (if smoke "AMPK_MSL_CPU_EMU_SMOKE_PASSED all" "AMPK_MSL_CPU_EMU_PASSED"))
@@ -1020,7 +1041,7 @@
 
 ;; Run both hardware-MXCSR smokes and the lane-7 barrier-skip mutant as one dependent group.
 (def- run-mxcsr-group ((dir str) (kpath str) (base str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
-  (let* ((cl (tc/find-clang)) (gc (sh/sys-which "gcc"))
+  (let* ((ccs (emu-compilers dir)) (cl (at ccs 0)) (gc (at ccs 1))
          (k-cl (cat dir "/k_cl.c")) (k-gc (cat dir "/k_gc.c"))
          (src-cl (cat base "/k_cl.c")) (src-gc (cat base "/k_gc.c"))
          (mx-o (cat dir "/rt_msl_mxcsr_smoke.o"))
@@ -1084,8 +1105,8 @@
        "    (if (fx= bad 0) (progn (print \"[PASS] metal quant boundaries: 13 exact ABI checks\") 0) 1)))\n"))
 
 ;; Build a Pure-Alien caller and the live quantizer; absent optional compilers are skips, never passes.
-(def- run-quant-boundaries ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cc (or (tc/find-clang) (sh/sys-which "gcc"))) (tgt (tc/host-alien-target)))
+(def- run-quant-boundaries ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (at (emu-compilers dir) 2)) (tgt (tc/host-alien-target)))
     (cond
       ((null cc) (tc/skip "metal quant boundaries: C compiler not found"))
       ((equal tgt "") (tc/skip "metal quant boundaries: unsupported host target"))
@@ -1112,7 +1133,7 @@
       ((equal id "host-ios") (let ((v (audit-host-calls "aarch64-apple-ios" "15.0" "ios" "2 18" dir))) (pool/finish id (tc/skips-of v) (tc/fails-of v))))
       ((equal id "host-darwin") (let ((v (audit-host-calls "aarch64-apple-darwin" "14.0" "macos" "1 15" dir))) (pool/finish id (tc/skips-of v) (tc/fails-of v))))
       ((equal id "instrumenter") (pool/finish id 0 (if (check-instrumenter) 0 1)))
-      ((equal id "mutants") (pool/finish id 0 (if (run-mutants kpath) 0 1)))
+      ((equal id "mutants") (pool/finish id 0 (if (run-mutants kpath dir) 0 1)))
       ((equal id "lower") (let ((v (run-lower dir base))) (pool/finish id (tc/skips-of v) (tc/fails-of v))))
       ((equal id "clang-emu") (let ((p (run-harness id dir kpath base mode))) (pool/finish id (cdr p) (car p))))
       ((equal id "gcc-emu") (let ((p (run-harness id dir kpath base mode))) (pool/finish id (cdr p) (car p))))
@@ -1134,7 +1155,7 @@
          (_ (sh/mkdir-p raw))
          (real (sh/realpath raw))
          (base (or real raw))
-         (cl (tc/find-clang)) (gc (sh/sys-which "gcc")) (d-cc (or cl gc))
+         (ccs (emu-compilers base)) (cl (at ccs 0)) (gc (at ccs 1)) (d-cc (at ccs 2))
          (kpath (cat base "/k.metal")))
     (cond
       ((null real)
@@ -1150,7 +1171,10 @@
               (print "[SKIP] metal ftz oracle clang: clang not found")
               (print "[SKIP] metal mxcsr smoke clang: clang not found")
               (print "[SKIP] metal emu: no C compiler found")
-              0))
+              (let ((v (audit-without-cc base)))
+                (if (mth/no-skip-strict-mode-p)
+                  (progn (print-err "[FAIL] metal emu: no C compiler found in strict mode") 1)
+                  v))))
       ((not (fx= (prechecks d-cc base kpath) 0))
        (progn (print-err "[FAIL] metal emu: MSL audit or shader lowering failed") 1))
       ((not (fx= (prepare-shared base kpath cl gc) 0))

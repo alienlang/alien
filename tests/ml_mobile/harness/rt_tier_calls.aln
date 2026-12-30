@@ -1,9 +1,9 @@
 ;;; Shared KHV1 and dispatch vtable selection. Alien calls every kernel through its tier slot, with the target's size_t
-;;; width. Native UBSan builds go through the "typed" probe of mlm_c_probes.aln instead, so the sanitizer checks the type of
-;;; the implementation behind each slot and not just its declaration. A binary32 result returns as its word, so that a
-;;; signaling NaN stays one: natively through rt_f32_abi.aln, on Wasm32 through that probe. On dual-module Wasm32 the host appends the C module's
-;;; functions to this module's table and reports the base index through hx_fn_base; natively that base is zero and a slot
-;;; already holds an address.
+;;; width. Native UBSan builds go through the "quant" and "dots" probes of mlm_c_probes.aln instead, so the sanitizer checks
+;;; the type of the implementation behind each slot and not just its declaration. A binary32 result returns as its word, so
+;;; that a signaling NaN stays one: natively through rt_f32_abi.aln, on Wasm32 through those probes. On dual-module Wasm32
+;;; the host appends the C module's functions to this module's table and reports the base index through hx_fn_base; natively
+;;; that base is zero and a slot already holds an address.
 (module rt_tier_calls
   (export x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt x-dot-q8-4r x-dot-q8-l2-rg x-dot-qk-mt x-dot-qk-4r)
   (import rt_f32_abi :as f32)
