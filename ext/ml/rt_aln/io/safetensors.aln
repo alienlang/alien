@@ -339,11 +339,16 @@
            (let-ok ((shape (uint-array h sh "shape")) (offs (uint-array h o "data_offsets")))
              (checked-tensor name (string-at h d (value-end h d)) shape offs data-len)))))))
 
+  ;; One tensor-name rule covers shard headers and indexes alike, so a weight
+  ;; map can't promise a tensor that no shard could ever hold.
+  (def- tensor-name-ok ((name str)) -> bool
+    (and (fx<= (len name) (MAX-NAME)) (fx< (bytes-find-byte name 0 0) 0)))
+
   ;; Reads one tensor object after checking its name and JSON type.
   (def- parse-tensor ((h str) (m Member) (data-len i64)) -> Res
     (let ((name (member-key m)) (lo (member-lo m)))
       (cond
-        ((or (fx> (len name) (MAX-NAME)) (fx>= (bytes-find-byte name 0 0) 0))
+        ((not (tensor-name-ok name))
          (bad "tensor name is longer than 4096 bytes or holds U+0000"))
         ((not (fx= (byte h lo) 123)) (bad "tensor entry must be an object"))
         (t (parse-tensor-fields h name (object-members h lo) data-len)))))
@@ -441,6 +446,8 @@
       (let* ((m (car ms)) (lo (member-lo m)) (is-str (fx= (byte h lo) 34))
              (sn (if is-str (string-at h lo (value-end h lo)) "")))
         (cond
+          ((not (tensor-name-ok (member-key m)))
+           (bad "tensor name is longer than 4096 bytes or holds U+0000"))
           ((not (shard-name-ok sn)) (bad "unsafe or invalid shard filename in weight_map"))
           ((has ids sn) (parse-weight-map h (cdr ms) ids names (cons (cons (member-key m) (get ids sn)) acc)))
           ((fx>= (len ids) (MAX-SHARDS)) (bad "too many shards in weight_map"))

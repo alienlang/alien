@@ -475,29 +475,66 @@
     (let ((hi (bytes-u32-at raw (fx+ p 4))))
       (if (fx>= hi 268435456) -1 (fx+ (bytes-u32-at raw p) (fxshl hi 32)))))
 
-  ;; Find the structured ZIP64 extra field without interpreting unrelated extra bytes.
-  (def- zip64-extra ((extra str) (i i64) (need i64)) -> str
-    (if (not (fits? i 4 (len extra))) ""
-      (let* ((tag (bytes-u16-at extra i)) (n (bytes-u16-at extra (fx+ i 2))) (p (fx+ i 4)))
-        (cond ((not (fits? p n (len extra))) "")
-              ((not (fx= tag 1)) (zip64-extra extra (fx+ p n) need))
-              ((fx>= n need) (sub extra p (fx+ p n)))
-              (t "")))))
+  ;; True when every remaining trailing byte in extra[i..] is zero (1..3 byte zipalign padding).
+  (def- zero-tail? ((extra str) (i i64)) -> bool
+    (or (fx>= i (len extra)) (and (fx= (byte extra i) 0) (zero-tail? extra (fx+ i 1)))))
 
-  ;; A streamed local record announces 64-bit descriptor words with this field, even for a small member
-  ;; whose size words are zero placeholders rather than sentinels.
-  (def- zip64-extra? ((extra str) (i i64)) -> bool
-    (and (fits? i 4 (len extra))
-         (let ((n (bytes-u16-at extra (fx+ i 2))) (p (fx+ i 4)))
-           (and (fits? p n (len extra))
-                (or (fx= (bytes-u16-at extra i) 1) (zip64-extra? extra (fx+ p n)))))))
+  ;; Info-ZIP Unicode Path (0x7075): version 1, IEEE CRC-32 of the legacy name, and UTF-8 bytes
+  ;; that match the header name verbatim. Mismatched or malformed overrides are refused.
+  (def- unicode-path-ok? ((extra str) (q i64) (n i64) (name str)) -> bool
+    (and (fx>= n 5)
+         (fx= (byte extra q) 1)
+         (fx= (bytes-u32-at extra (fx+ q 1)) (crc32-ieee-str 0 name 0 (len name)))
+         (equal (sub extra (fx+ q 5) (fx+ q n)) name)))
 
-  ;; Local extras supply only the size words marked by a sentinel (including NumPy's force_zip64).
-  (def- zip64-local? ((extra str) (usize64 bool) (csize64 bool) (size i64) (descriptor bool)) -> bool
-    (let* ((c (if usize64 8 0)) (wire (zip64-extra extra 0 (fx+ c (if csize64 8 0)))))
-      (and (fx> (len wire) 0)
-           (or (not usize64) (zip-expected? (zip-word wire 0) size descriptor))
-           (or (not csize64) (zip-expected? (zip-word wire c) size descriptor)))))
+  ;; Info-ZIP Unicode Comment (0x6375): version 1 plus 4-byte CRC; ignored once well-formed.
+  (def- unicode-comment-ok? ((extra str) (q i64) (n i64)) -> bool
+    (and (fx>= n 5) (fx= (byte extra q) 1)))
+
+  ;; Walk every extra-field TLV and return (zip64-present . zip64-payload), or nil.
+  ;; After complete fields, at most three trailing zero bytes are accepted as padding;
+  ;; any nonzero tail or truncated TLV is refused. Duplicate ZIP64 records are refused,
+  ;; Info-ZIP Unicode Path must match the header name and its CRC-32, and well-formed
+  ;; Info-ZIP Unicode Comment fields are ignored.
+  (def- zip-extra-fields ((extra str) (i i64) (name str) (found (pair bool str))) -> (? (pair bool str))
+    (let ((left (fx- (len extra) i)))
+      (cond
+        ((fx= left 0) found)
+        ((fx< left 4) (if (zero-tail? extra i) found nil))
+        (t
+         (let* ((tag (bytes-u16-at extra i)) (n (bytes-u16-at extra (fx+ i 2))) (q (fx+ i 4)))
+           (cond
+             ((not (fits? q n (len extra))) nil)
+             ((and (fx= tag 1) (car found)) nil)
+             ((and (fx= tag 28789) (not (unicode-path-ok? extra q n name))) nil)
+             ((and (fx= tag 25461) (not (unicode-comment-ok? extra q n))) nil)
+             (t (zip-extra-fields extra (fx+ q n) name
+                                  (if (fx= tag 1) (cons t (sub extra q (fx+ q n))) found)))))))))
+
+  ;; Parse a complete extra-field span. A short metadata read is not an empty span.
+  (def- zip-extras ((extra str) (n i64) (name str)) -> (? (pair bool str))
+    (if (fx= (len extra) n) (zip-extra-fields extra 0 name (cons nil "")) nil))
+
+  ;; Stored members have one size, so every ZIP64 size word present must agree
+  ;; with it, apart from the zero placeholders a descriptor allows.
+  (def- zip64-sizes? ((wire str) (size i64) (descriptor bool)) -> bool
+    (and (zip-expected? (zip-word wire 0) size descriptor)
+         (or (fx= (len wire) 8) (zip-expected? (zip-word wire 8) size descriptor))))
+
+  ;; Local ZIP64 words may be required by a sentinel, paired with a streamed
+  ;; descriptor, or emitted eagerly with real 32-bit sizes (as Python 3.10's
+  ;; zipfile does under force_zip64=True). Every present word must agree with
+  ;; the member size (or be zero when a streamed descriptor defers the sizes).
+  (def- zip64-local? ((fields (? (pair bool str))) (usize64 bool) (csize64 bool) (size i64)
+                      (descriptor bool)) -> bool
+    (and fields
+         (let* ((wire (cdr fields)) (n (len wire))
+                (need (fx+ (if usize64 8 0) (if csize64 8 0))))
+           (cond
+             ((fx> need 0)
+              (and (car fields) (or (fx= n need) (fx= n 16)) (zip64-sizes? wire size descriptor)))
+             (descriptor (or (not (car fields)) (and (fx= n 16) (zip64-sizes? wire size t))))
+             (t (or (not (car fields)) (and (fx= n 16) (zip64-sizes? wire size nil))))))))
 
   ;; Test descriptor sizes with the width advertised by the local record.
   (def- descriptor-at? ((raw str) (p i64) (wide bool) (entry ZipEntry)) -> bool
@@ -538,17 +575,18 @@
                (name (cat (zipentry-key entry) ".npy")) (head (fx+ p 30))
                (valid-extra? (fits? head (fx+ nl xl) stop))
                (xoff (if valid-extra? (fx+ head nl) 0)) (data (if valid-extra? (fx+ xoff xl) 0))
-               (extra (if (and valid-extra? (fx> xl 0)) (read-meta r xoff xl) "")))
+               (extra (if (and valid-extra? (fx> xl 0)) (read-meta r xoff xl) ""))
+               (fields (zip-extras extra xl name)))
           (if (not (and valid-extra? (fx= nl (len name)) (fits? data n stop)
                         (equal name (read-meta r head nl))
                         (zip-expected? crc (zipentry-crc entry) desc)
                         (or cs64 (zip-expected? cs n desc)) (or us64 (zip-expected? us n desc))
-                        (or (not (or cs64 us64)) (zip64-local? extra us64 cs64 n desc))))
+                        (zip64-local? fields us64 cs64 n desc)))
             (cons -1 -1)
             (let ((data-end (fx+ data n)))
               (cons data (if desc
                            (descriptor-end r data-end stop
-                             (or cs64 us64 (zipentry-wide entry) (zip64-extra? extra 0)) entry offsets)
+                             (or cs64 us64 (zipentry-wide entry) (and fields (car fields))) entry offsets)
                            data-end))))))))
 
   ;; Walk physical records to reject overlap, aliased offsets, gaps and hidden entries.
@@ -566,18 +604,45 @@
                        (map-put members (zipentry-key entry) (make-zipmember (car span) (zipentry-size entry) (zipentry-crc entry)))
                        keys))))))
 
-  ;; ZIP64 extras are positional: only fields whose legacy words are sentinels are present.
-  (def- central-fields ((r Reader) (raw str) (off i64) (n i64)) -> (list i64) !ffi
+  ;; Full-prefix central ZIP64 layout (16, 24, or 28 bytes): accepted only when
+  ;; no sentinel field follows a real legacy field, so positional readers and
+  ;; full-prefix readers assign every sentinel to the exact same byte offset
+  ;; (covering Go's 24-byte record and eager 16-byte pairs). Every trailing
+  ;; non-sentinel word present must agree with its legacy header field.
+  (def- central-zip64-full ((extra str) (us i64) (cs i64) (pos i64) (disk i64)
+                            (us? bool) (cs? bool) (pos? bool) (disk? bool)) -> (list i64)
+    (let* ((elen (len extra)) (has-pos? (fx>= elen 24)) (has-disk? (fx= elen 28))
+           (prefix-ok? (and (or (not cs?) us?) (or (not pos?) (and us? cs?))
+                            (or (not disk?) (and us? cs? pos?)))))
+      (if (or (not prefix-ok?) (not (or (fx= elen 16) (fx= elen 24) (fx= elen 28)))
+              (and pos? (not has-pos?)) (and disk? (not has-disk?))) nil
+        (let* ((u (zip-word extra 0)) (c (zip-word extra 8))
+               (o (if has-pos? (zip-word extra 16) pos))
+               (d (if has-disk? (bytes-u32-at extra 24) disk)))
+          (if (and (or us? (fx= u us)) (or cs? (fx= c cs))
+                   (or pos? (not has-pos?) (fx= o pos))
+                   (or disk? (not has-disk?) (fx= d disk)))
+            (list u c o d (if (or us? cs?) 1 0)) nil)))))
+
+  ;; ZIP64 extras may carry only sentinel-demanded positional words, or a longer
+  ;; 16/24/28-byte full prefix whose extra words agree with the legacy header.
+  ;; The whole extra span is still checked even when no sentinel needs it.
+  (def- central-fields ((r Reader) (raw str) (off i64) (n i64) (name str)) -> (list i64) !ffi
     (let* ((us (bytes-u32-at raw 24)) (cs (bytes-u32-at raw 20)) (pos (bytes-u32-at raw 42))
            (disk (bytes-u16-at raw 34)) (us? (fx= us (zip-sentinel))) (cs? (fx= cs (zip-sentinel)))
            (pos? (fx= pos (zip-sentinel))) (disk? (fx= disk 65535))
            (p1 (if us? 8 0)) (p2 (fx+ p1 (if cs? 8 0))) (p3 (fx+ p2 (if pos? 8 0)))
            (need (fx+ p3 (if disk? 4 0)))
-           (extra (if (fx= need 0) "" (zip64-extra (read-meta r off n) 0 need))))
-      (if (fx< (len extra) need) nil
-        (list (if us? (zip-word extra 0) us) (if cs? (zip-word extra p1) cs)
-              (if pos? (zip-word extra p2) pos) (if disk? (bytes-u32-at extra p3) disk)
-              (if (or us? cs?) 1 0)))))
+           (fields (zip-extras (if (fx> n 0) (read-meta r off n) "") n name))
+           (extra (if fields (cdr fields) "")))
+      (cond
+        ((null fields) nil)
+        ((not (car fields)) (if (fx= need 0) (list us cs pos disk 0) nil))
+        ((and (fx> need 0) (fx= (len extra) need))
+         (list (if us? (zip-word extra 0) us) (if cs? (zip-word extra p1) cs)
+               (if pos? (zip-word extra p2) pos) (if disk? (bytes-u32-at extra p3) disk)
+               (if (or us? cs?) 1 0)))
+        (t (central-zip64-full extra us cs pos disk us? cs? pos? disk?)))))
 
   ;; Index the central directory once; validate stored lengths, unique names and unique offsets.
   (def- zip-directory ((r Reader) (p i64) (end i64) (start i64) (count i64) (left i64)
@@ -590,10 +655,12 @@
           (let* ((flags (bytes-u16-at raw 8)) (method (bytes-u16-at raw 10)) (crc (bytes-u32-at raw 16))
                  (nl (bytes-u16-at raw 28)) (xl (bytes-u16-at raw 30)) (head (fx+ p 46))
                  (width (fx+ nl (fx+ xl (bytes-u16-at raw 32))))
-                 (fields (if (fits? head width end) (central-fields r raw (fx+ head nl) xl) nil)))
+                 (name (if (fits? head width end) (read-meta r head nl) ""))
+                 (fields (if (and (fits? head width end) (fx= (len name) nl))
+                           (central-fields r raw (fx+ head nl) xl name) nil)))
             (if (or (null fields) (not (zip-flags? flags)) (not (fx= method 0)))
               (bad-format "unsupported or invalid ZIP directory entry")
-              (let* ((us (car fields)) (local (nth 2 fields)) (name (read-meta r head nl))
+              (let* ((us (car fields)) (local (nth 2 fields))
                      (klen (fx- (len name) 4))
                      (key (if (and (fx> klen 0) (string-eq-at name klen ".npy")) (sub name 0 klen) "")))
                 (if (not (and (fx>= us 0) (fx= us (nth 1 fields)) (fits? local us start)
