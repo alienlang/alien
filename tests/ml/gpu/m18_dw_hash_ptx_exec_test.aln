@@ -9,7 +9,9 @@
 ;;; Also compares the text of the four kernels with 27 pinned 64-bit operands of the old text, since two of the faults change
 ;;; no f32 result, and checks that the helpers for 64-bit constants refuse anything but 16 upper-case hex digits.
 ;;; The CPU path is ext/ml/kernels/rt_core_mods/rt_dw_stream_leaves.aln, compiled here as an ordinary program.
-;;; Not checked: races, real GPU rounding, the kernels around these four.
+;;; It also executes the boundary kernels around those four: the dense output limit, tail truncation
+;;; with zero padding, RecSys packing, beta powers and AMSGrad, and the Shampoo tile and diagonal norm.
+;;; Not checked: races and real GPU rounding.
 ;;;
 ;;; Regression: from 2026-12-22 on, all 64-bit constants of these kernels had their halves swapped, and two more were mistyped.
 ;;;
@@ -228,7 +230,95 @@
 (def- check-hex! () -> bool !try
   (refused! '("" "3FF000000000000" "3FF00000000000000" "3ff0000000000000" "0x3FF00000000000" "3FF000000000000G" "G FF000000000000" "3FF0000-00000000")))
 
+;; ---- boundary kernels around the hash and log1p kernels ----
+
+;; Fails unless a launch returned exactly the buffer the kernel contract promises.
+(def- exact! ((what str) (got (list any)) (want (list any))) -> bool
+  (if (equal got want) t (error (cat what ": got " (format-sexp got) ", expected " (format-sexp want)))))
+
+;; The dense kernel must stop at the smaller of its input and output lengths. With room for all eight
+;; values it zeroes every packed word; with room for four, the last two words keep their canary.
+(def- check-dense-limit! () -> bool
+  (let* ((ptx (entry (dw/emit-dw-stream-ptx) "dw_stream_dense_preproc_bf16"))
+         (run (lambda ((out-n i64)) -> (list any)
+                (launch ptx 1 256
+                  (list (buf 'u32 (same 0 8)) (val 'i64 8) (buf 'f32 '(0.0)) (val 'i64 1)
+                        (buf 'f32 '(1.0)) (val 'i64 1) (buf 'u32 (same 2863311530 4)) (val 'i64 out-n)
+                        (val 'i64 0))
+                  "out"))))
+    (exact! "dense output limit, room for every value" (funcall run 8) '(0 0 0 0))
+    (exact! "dense output limit, output shorter than input" (funcall run 4) '(0 0 2863311530 2863311530))))
+
+;; Tail truncation keeps the last three ids of a long sequence, not its first three. A short sequence
+;; and an empty one get zeros after the ids they have, even though the next id in memory is 99.
+(def- check-trunc-pad! () -> bool
+  (exact! "uhm tail truncation and zero padding"
+    (launch (entry (dw/emit-dw-stream-ptx) "dw_stream_uhm_trunc_pad") 1 16
+      (list (buf 'i64 (pairs '(0 5 6 6))) (val 'i64 4)
+            (buf 'i64 (pairs '(10 11 12 13 14 20 99))) (val 'i64 7)
+            (buf 'i64 (pairs (same 77 9))) (val 'i64 9) (val 'i64 3) (val 'i64 0))
+      "out")
+    (pairs '(12 13 14 20 0 0 0 0 0))))
+
+;; Packing rounds the two live columns of each row and zeroes the padded third column, while the
+;; element after n keeps its canary.
+(def- check-rs-pack! () -> bool
+  (exact! "rs_pack padded column"
+    (launch (entry (rs/emit-recsys-e2e-ptx) "rs_pack") 1 16
+      (list (buf 'f32 '(1.0 2.0 99.0 -1.0 0.5 99.0)) (buf 'u16 (same 777 7))
+            (val 'u32 6) (val 'u32 2) (val 'u32 3))
+      "y")
+    '(16256 16384 0 49024 16128 0 777)))
+
+;; One step multiplies the two powers by beta1 and beta2 respectively, in that order.
+(def- check-rs-power! () -> bool
+  (exact! "rs_power beta1 then beta2"
+    (launch (entry (rs/emit-recsys-e2e-ptx) "rs_power") 1 1 (list (buf 'f32 '(1.0 1.0))) "ptr")
+    (list (f32-bits->f64 1063675494) (f32-bits->f64 1065336439))))
+
+;; AMSGrad keeps the larger old vmax when the new gradient is zero. A NaN gradient instead sets
+;; error bit 1 and leaves the weight alone.
+(def- rs-adam-out ((g f64) (out str)) -> (list any)
+  (launch (entry (rs/emit-recsys-e2e-ptx) "rs_adam") 1 1
+    (list (buf 'f32 '(3.0)) (buf 'f32 (list g)) (buf 'f32 '(0.0)) (buf 'f32 '(0.0))
+          (buf 'f32 '(1.0)) (buf 'f32 '(0.9 0.999)) (buf 'u32 '(0)) (val 'u32 1) (val 'f32 0.1))
+    out))
+;; Checks both Adam cases against their exact buffers.
+(def- check-rs-adam! () -> bool
+  (exact! "rs_adam AMSGrad keeps vmax" (rs-adam-out 0.0 "vmax") '(1.0))
+  (exact! "rs_adam zero gradient keeps weight" (rs-adam-out 0.0 "w") '(3.0))
+  (exact! "rs_adam NaN gradient error bit" (rs-adam-out (f64/ 0.0 0.0) "error") '(1))
+  (exact! "rs_adam NaN gradient keeps weight" (rs-adam-out (f64/ 0.0 0.0) "w") '(3.0)))
+
+;; A 2 by 3 tile gathered from rows five apart holds 0, 1, 2, 5, 6, 7. Swapping row and column in
+;; the address would read down the matrix instead, and the two canaries past the tile must stay.
+(def- check-sh-tile! () -> bool
+  (exact! "sh_tile strided gather"
+    (launch (entry (shm/emit-shampoo-ptx) "sh_tile") 1 8
+      (list (buf 'f32 '(0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 19.0))
+            (buf 'f32 (same 99.0 8)) (val 'u32 2) (val 'u32 3) (val 'u32 5) (val 'u32 0)
+            (val 'f32 0.0) (val 'f32 0.0))
+      "tile")
+    '(0.0 1.0 2.0 5.0 6.0 7.0 99.0 99.0)))
+
+;; With diag 4 over a flattened 3 by 3 matrix, the norm subtracts one at indices 0, 4 and 8 only.
+;; The plain sum and the sum of squares both change if that diagonal step lands anywhere else.
+(def- check-sh-norm! () -> bool
+  (let* ((ptx (entry (shm/emit-shampoo-ptx) "sh_norm"))
+         (run (lambda ((sum-only i64)) -> (list any)
+                (launch ptx 1 256
+                  (list (buf 'f64 '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0)) (buf 'f64 '(-1.0))
+                        (val 'u32 9) (val 'u32 3) (val 'u32 4) (val 'u32 sum-only))
+                  "output"))))
+    (exact! "sh_norm diagonal sum" (funcall run 1) '(42.0))
+    (exact! "sh_norm diagonal sum of squares" (funcall run 0) '(258.0))))
+
+;; Runs every boundary kernel check in emission order.
+(def- check-boundaries! () -> bool
+  (check-dense-limit!) (check-trunc-pad!) (check-rs-pack!) (check-rs-power!)
+  (check-rs-adam!) (check-sh-tile!) (check-sh-norm!))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((alien (sh/getenv-or "ALIEN" "build/alien")))
-    (check-dense! alien) (check-hash! alien) (check-rs-hash! alien) (check-max!) (check-constants!) (check-hex!)
+    (check-dense! alien) (check-hash! alien) (check-rs-hash! alien) (check-max!) (check-constants!) (check-hex!) (check-boundaries!)
     (print "M18_DW_HASH_PTX_EXEC_ALL_PASSED") 0))
