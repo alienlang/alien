@@ -22,8 +22,8 @@
 (extern-c c-db-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
 (extern-c c-stub "r2wb_stub" ((k i32)) -> c-ptr)
 
-;; Two static functions of adm_core.c, whose symbols c_core_suite.aln makes global for this program.
-(abi-extern c-wb-map "map_admr_status")
+;; The status leaf that adm_core.c calls, and a static function of it that c_core_suite.aln makes global for this program.
+(abi-extern c-wb-map "adm_s_map_status")
 (abi-extern c-wb-cap "db_ensure_mapped_cap")
 
 ;; State of the hooks, which r2_mmap_whitebox_hooks.aln describes.
@@ -149,12 +149,12 @@
     (tf/xfree odb) (tf/xfree ow) (tf/xfree od)
     (cons db rc)))
 
-;; P1: verify map_admr_status exact mapping over the status codes.
+;; P1: verify adm_s_map_status kind 0 exact mapping over the status codes.
 (def- run-p1 ((chk int) (cases (list WbCase))) -> i64 (!io !ffi)
   (if (null cases)
     0
     (let ((c (car cases)))
-      (tf/chk-ok chk (fx= (c-wb-map (wbcase-s c)) (wbcase-map-rc c)) "P1 map_admr_status exact")
+      (tf/chk-ok chk (fx= (c-wb-map 0 (wbcase-s c)) (wbcase-map-rc c)) "P1 adm_s_map_status exact")
       (run-p1 chk (cdr cases)))))
 
 ;; P2: verify checkpoint replacement attach rejection preserves real ADMR error & leaks no mappings.

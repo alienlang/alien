@@ -188,7 +188,7 @@
       ("AdmShell.r1_ckpt_attach_ext" i64 (i64 (ptr const void) i64 i64 (ptr void) i64))
       ("AdmShell.seal_ops.segment_open" i64 (i64 i64 (ptr const void) i64 (ptr void) i64))
       ("AdmShell.seal_ops.log_unseal" i64 (i64 (ptr const void) i64 (ptr void) i64))
-      ("map_admr_status" i32 (u32)) ("db_ensure_mapped_cap" bool ((ptr "AdmDbHandle") u32))
+      ("adm_s_map_status" i64 (i64 i64)) ("db_ensure_mapped_cap" bool ((ptr "AdmDbHandle") u32))
       ("seal_open_segment_from_file" i32
        ((ptr "AdmShell") (ptr "AdmStoreHandle") i64 i64 (ptr const char) u64 bool (ptr (ptr u8)) (ptr size)))
       ("AdmShell.r1_exec_into" i64 (i64 (ptr void) i64 (ptr void) i64))
