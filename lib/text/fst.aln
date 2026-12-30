@@ -48,38 +48,38 @@
         (let ((parent (i32-vec-ref shape base)))
           (finish (i32-vec-set shape base end) parent end max)))))
 
-  ;; Walks parent pointers on borrowed shape to return the LCA node at depth shared.
-  (def- close-u ((shape &i32-vec) (depth i64) (shared i64) (u i64)) -> i64
-    (if (fx= depth shared) u
-      (close-u shape (fx- depth 1) shared (i32-vec-ref shape (fx* u 3)))))
-
-  ;; Closes only prefixes the new key does not share; all closed subtrees end at node ID next.
-  (def- close-shape ((shape !i32-vec) (depth i64) (shared i64) (u i64) (next i64)) -> !i32-vec
-    (if (fx= depth shared) shape
-      (let* ((base (fx* u 3)) (parent (i32-vec-ref shape base)))
-        (close-shape (i32-vec-set shape base next) (fx- depth 1) shared parent next))))
-
-  ;; Extends the open path with new prefixes and marks the terminal key index (preflight caps nodes below 2^23).
-  (def- extend-shape ((shape !i32-vec) (i i64) (key str) (depth i64) (m i64) (u i64) (next i64)) -> !i32-vec
-    (if (fx= depth m)
-      (i32-vec-set shape (fx+ (fx* u 3) 2) (fx- -1 i))
-      (let* ((d (fx+ depth 1)) (base (fx* next 3))
-             ((a !i32-vec) (i32-vec-set shape base u))
-             ((b !i32-vec) (i32-vec-set a (fx+ base 1) (fxor (fxshl d 8) (byte key depth)))))
-        (extend-shape (i32-vec-set b (fx+ base 2) i) i key d m next (fx+ next 1)))))
+  ;; Closes the prefixes a new key doesn't share in one parent walk, then extends the open path
+  ;; from their common ancestor and marks the terminal. Depth falls to the shared length while
+  ;; closing and rises to the key length while extending, and limit switches between those lengths
+  ;; when the walk reaches the ancestor. Keeping both halves in this one loop means a key pays one
+  ;; call either way, so short keys at -Os don't trade two tiny inlined walks for an extra call.
+  ;; i packs (index << 25) | key length, which fits because preflight caps key lengths below 2^25
+  ;; and the index at 2^25, and the key length is only needed at that switch and the terminal.
+  (def- close-extend ((shape !i32-vec) (depth i64) (limit i64) (u i64) (next i64) (i i64) (key str)) -> !i32-vec
+    (cond
+      ((fx> depth limit)
+       (let* ((base (fx* u 3)) (parent (i32-vec-ref shape base)))
+         (close-extend (i32-vec-set shape base next) (fx- depth 1) limit parent next i key)))
+      ((fx< depth limit)
+       (let* ((d (fx+ depth 1)) (base (fx* next 3))
+              ((a !i32-vec) (i32-vec-set shape base u))
+              ((b !i32-vec) (i32-vec-set a (fx+ base 1) (fxor (fxshl d 8) (byte key depth)))))
+         (close-extend (i32-vec-set b (fx+ base 2) (fxshr i 25)) d limit next (fx+ next 1) i key)))
+      ((fx= limit (fxand i 33554431)) (i32-vec-set shape (fx+ (fx* u 3) 2) (fx- -1 (fxshr i 25))))
+      (t (close-extend shape depth (fxand i 33554431) u next i key))))
 
   ;; Sorted input visits each prefix once via strict self-tail-recursion (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- (build-next a) ((xs (vec (pair str a))) (i i64) (prev str) (u i64) (next i64) (max i64) (shape !i32-vec)) -> Preorder
     (if (fx= i (len xs)) (finish shape u next max)
       (let* ((key (car (at xs i))) (n (len prev)) (m (len key))
              (shared (lim/common-prefix prev 0 key 0 (if (fx< n m) n m) 0))
-             (u1 (close-u shape n shared u))
-             ((s1 !i32-vec) (close-shape shape n shared u next))
              (add (fx- m shared))
              (next2 (fx+ next add))
-             (u2 (if (fx= add 0) u1 (fx- next2 1)))
+             ;; Preflight makes the keys strictly ascending, so add is zero only for an empty first
+             ;; key, whose ancestor and terminal are both the root.
+             (u2 (if (fx= add 0) 0 (fx- next2 1)))
              (max2 (if (fx> m max) m max))
-             ((s2 !i32-vec) (extend-shape s1 i key shared m u1 next)))
+             ((s2 !i32-vec) (close-extend shape n shared u next (fxor (fxshl i 25) m) key)))
         (build-next xs (fx+ i 1) key u2 next2 max2 s2))))
 
   ;; Compares reversed suffixes a[0..la) vs b[0..lb) from offset t up to lim; ties return 0 (used by rev-bsearch).
@@ -186,27 +186,30 @@
       (let ((c (i32-vec-ref cnt i)))
         (rev-prefix (i32-vec-set cnt i sum) (fx+ i 1) n (fx+ sum c) store-end))))
 
-  ;; Collects all non-trivial 2-byte buckets into explicit MSD worklist starting at depth 2.
-  (def- rev-collect-bkts ((ends &i32-vec) (b i64) (lo i64) (stk (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (fx>= b 65793) stk
-      (let ((hi (i32-vec-ref ends b)))
-        (rev-collect-bkts ends (fx+ b 1) hi
-          (if (fx> (fx- hi lo) 1) (cons (cons (fxor (fxshl lo 24) hi) 2) stk) stk)))))
-
   ;; Scatters entry indices into reversed 2-byte buckets, refines non-trivial buckets via O(total bytes) MSD radix sort.
-  (def- (rev-scatter a) ((xs (vec (pair str a))) (i i64) (n i64) (cur !i32-vec) (ord !i32-vec)) -> (values i32-vec i32-vec)
+  (def- (rev-scatter a) ((xs (vec (pair str a))) (i i64) (n i64) (cur !i32-vec) (ord !i32-vec)
+                         (stk (list (pair i64 i64)))) -> (values i32-vec i32-vec)
     (if (fx>= i n)
-      (values (msd-loop ord xs (rev-collect-bkts cur 0 0 nil)) cur)
+      (values (msd-loop ord xs stk) cur)
       (let* ((b (rev-bkt2 (car (at xs i)))) (p (i32-vec-ref cur b)))
-        (rev-scatter xs (fx+ i 1) n (i32-vec-set cur b (fx+ p 1)) (i32-vec-set ord p i)))))
+        (rev-scatter xs (fx+ i 1) n (i32-vec-set cur b (fx+ p 1)) (i32-vec-set ord p i) stk))))
+
+  ;; Prefix-sums the 65793 bucket counts in place, pushing each non-trivial bucket onto the explicit MSD
+  ;; worklist starting at depth 2 as its range becomes known, then scatters the keys. Fusing the two saves
+  ;; a second full scan of the bucket table, which dwarfs the key count for dictionaries near the threshold.
+  (def- (rev-prefix-bkts a) ((cnt !i32-vec) (i i64) (sum i64) (stk (list (pair i64 i64)))
+                             (xs (vec (pair str a))) (ord !i32-vec)) -> (values i32-vec i32-vec)
+    (if (fx>= i 65793) (rev-scatter xs 0 (len xs) cnt ord stk)
+      (let* ((c (i32-vec-ref cnt i)) (hi (fx+ sum c)))
+        (rev-prefix-bkts (i32-vec-set cnt i sum) (fx+ i 1) hi
+                         (if (fx> c 1) (cons (cons (fxor (fxshl sum 24) hi) 2) stk) stk) xs ord))))
 
   ;; Builds (rev-order, rev-ends) in strict O(total bytes) when 1024 <= N < 2^24 and remaining lane/byte limits permit.
   (def- (build-rev-order a) ((xs (vec (pair str a))) (used-nodes i64) (limits lim/AutomataLimits)) -> (values i32-vec i32-vec)
     (let* ((n (len xs)) (lanes (lim/automatalimits-lanes limits)) (bytes (lim/automatalimits-bytes limits))
            (rem-lanes (fx- lanes (fx* used-nodes 5))))
       (if (and (fx>= n 1024) (fx< n 16777216) (fx<= (fx+ (fxshl n 1) 65793) rem-lanes) (fx<= (fxshl (fx+ n 65793) 2) bytes))
-        (let (((cur0 !i32-vec) (rev-prefix (rev-hist xs 0 n (i32-vec-make 65793 0)) 0 65793 0 nil)))
-          (rev-scatter xs 0 n cur0 (i32-vec-make n 0)))
+        (rev-prefix-bkts (rev-hist xs 0 n (i32-vec-make 65793 0)) 0 0 nil xs (i32-vec-make n 0))
         (values (i32-vec-make 0 0) (i32-vec-make 0 0)))))
 
   ;; Reads 3-byte little-endian 24-bit key at s[off..off+3).

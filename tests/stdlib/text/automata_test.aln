@@ -263,6 +263,32 @@
            (check (prefix-scan xs prefix 0 (ok (fst/fst-prefix m prefix))) "FST prefix" i)
            (fst-cases m xs (fx+ i 1))))))
 
+;; Fills slots 2..1023 with sorted filler keys whose last byte keeps them out of the xy reverse bucket.
+(def- rev-pair-fillers ((i i64) (out (!vec (pair str i64)))) -> (vec (pair str i64))
+  (if (fx= i 1022) out
+    (rev-pair-fillers (fx+ i 1)
+      (put out (fx+ i 2)
+        (cons (cat "f" (bytes-byte (fx+ 97 (fxand (fxshr i 8) 15)))
+                   (bytes-byte (fx+ 97 (fxand (fxshr i 4) 15)))
+                   (bytes-byte (fx+ 97 (fxand i 15))) "g")
+              i)))))
+
+;; Pins refinement of a reverse bucket holding exactly two keys. "aazxy" and "bbaxy" are the only
+;; keys ending in xy, and reversed order puts the second first, so a bucket left in forward order
+;; makes the reverse binary search step over "aazxy". The query edits only its left half, which
+;; means the exact right half is the sole route to that key, and the full DP checks every radius.
+(def- fst-rev-pair-case () -> bool
+  (let* (((xs0 (!vec (pair str i64))) (vec-make 1024 (cons "" 0)))
+         ((xs1 (!vec (pair str i64))) (put xs0 0 (cons "aazxy" 10001)))
+         (xs (rev-pair-fillers 0 (put xs1 1 (cons "bbaxy" 10002))))
+         (m (ok (fst/fst-build xs))))
+    (and (check (dp-scan xs "qazxy" 0 (ok (fst/fst-fuzzy-search m "qazxy" 0))
+                  (ok (fst/fst-fuzzy-search m "qazxy" 1)) (ok (fst/fst-fuzzy-search m "qazxy" 2)))
+                "FST two-key reverse bucket" 0)
+         (check (dp-scan xs "qbaxy" 0 (ok (fst/fst-fuzzy-search m "qbaxy" 0))
+                  (ok (fst/fst-fuzzy-search m "qbaxy" 1)) (ok (fst/fst-fuzzy-search m "qbaxy" 2)))
+                "FST two-key reverse bucket other key" 1))))
+
 ;; Builds a 70,000-byte deterministic text with boundary-straddling matches across all 4/8/16 chunk splits.
 (def- w3f-ac-big-text ((i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
@@ -563,7 +589,7 @@
              (ac-prefix-case 0 1) (ac-prefix-case 255 254) (ac-prefix-case 97 98) (ac-prefix-cap)
              (check (equal (ok (ac/ac-replace-all (ok (ac/ac-compile (list "a" "ab" "ab" "" "bc" "abc")))
                                   "a-abc-ab-bc" (vec "A" "B" "C" "!" "D" "E"))) "A-E-B-D") "AC replace" 0)
-             (check (exact-map m 0) "FST exact" 0) (fst-cases m xs 0)
+             (check (exact-map m 0) "FST exact" 0) (fst-cases m xs 0) (fst-rev-pair-case)
              (w3f-par-automata-cases) (w3f-par-automata-r2-cases))
       "SA=609 FM=2560 AC=1024 FST=500x5000x3 ALL_TESTS_PASSED"
       (error "automata: unexpected false oracle"))))
