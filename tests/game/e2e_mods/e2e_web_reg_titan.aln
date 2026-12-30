@@ -49,7 +49,7 @@
            (cat "R6 webCore monotonic deadline / reader cancel regression failed: " (at r 2)))
       t))
 
-  ;; Run Titan Defense HTML pointer handler, SW v10 atomic/scoped cache, and no-Wasm fail-closed checks.
+  ;; Run Titan Defense HTML pointer handler, SW v11 atomic/scoped cache, and no-Wasm fail-closed checks.
   (def run-r2-web-regressions ((node-bin str)) -> bool (!io !exec)
     (run-r2-web-core-and-rollback node-bin)
     (run-r6-deadline-clock-and-cancel node-bin)
@@ -80,7 +80,7 @@
                      "const fakeSelf = { location: { origin: 'https://example.test' }, registration: { scope }, skipWaiting: async () => {}, clients: { claim: async () => {} }, addEventListener: (k, f) => { evs[k] = f; } };\n"
                      "const fakeCaches = {\n"
                      "  open: async () => ({ addAll: async (urls) => { if (urls.some((u) => u.url.includes('web_core'))) throw new Error('404'); written.push(...urls); }, add: async (u) => { written.push(u); } }),\n"
-                     "  keys: async () => ['alien-games-pwa-v9', 'alien-games-pwa-v9::' + scope, 'alien-games-pwa-v10::' + scope, 'alien-games-pwa-v9::https://example.test/other/', 'alien-games-pwa-v10::https://example.test/other/::' + scope, 'other-app-cache'],\n"
+                     "  keys: async () => ['alien-games-pwa-v10', 'alien-games-pwa-v10::' + scope, 'alien-games-pwa-v11::' + scope, 'alien-games-pwa-v10::https://example.test/other/', 'alien-games-pwa-v11::https://example.test/other/::' + scope, 'other-app-cache'],\n"
                      "  delete: async (k) => { deleted.push(k); return true; }\n"
                      "};\n"
                      "const reqs = []; class FakeReq { constructor(url, o) { this.url = url; reqs.push(o?.cache); } }\n"
@@ -88,7 +88,7 @@
                      "let pInst; evs.install({ waitUntil: (p) => { pInst = p; } });\n"
                      "await assert.rejects(pInst, /404/); assert.equal(written.length, 0);\n"
                      "let pAct; evs.activate({ waitUntil: (p) => { pAct = p; } }); await pAct;\n"
-                     "assert.deepEqual(deleted, ['alien-games-pwa-v9', 'alien-games-pwa-v9::' + scope]);\n"
+                     "assert.deepEqual(deleted, ['alien-games-pwa-v10', 'alien-games-pwa-v10::' + scope]);\n"
                      "assert.ok(reqs.length > 30 && reqs.every((c) => c === 'reload'), 'precache must bypass the HTTP cache');\n"
                      "console.log('OK_R2_TITAN_SW');\n"))
            (r1 (sh/exec-cmd (list node-bin "--input-type=module" "-e" js1) ""))
@@ -96,6 +96,6 @@
                    (cat "R2 titan/sw regression failed: " (at r1 2))))
            (r2 (j/jget-str (b/run-steps node-bin (no-core-steps) "games-no-core") "open" "missing"))
            (_ (chk (equal r2 "[]") (cat "R2 no-wasm fail-closed regression failed: " r2))))
-      (print "[PASS] r2-web-regressions: webCore deadline/Content-Length + no-Wasm fail-closed + u32/10k/fail-restore rollback + radix + Titan turret + SW v10")
+      (print "[PASS] r2-web-regressions: webCore deadline/Content-Length + no-Wasm fail-closed + u32/10k/fail-restore rollback + radix + Titan turret + SW v11")
       t))
 )

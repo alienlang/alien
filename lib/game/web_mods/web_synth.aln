@@ -4,14 +4,14 @@
 ;;;
 ;;; State bytes at st: words 0-60 samples left per voice, 64 shimmer samples left, 68 next cue voice, 72 music on,
 ;;; 76 mutator generation, 80 arpeggio step, 84 arpeggio samples left; f64 88 sample rate, 96 patch bpm (0 = none),
-;;; 104 patch cutoff (0 = none), 112 resonance, 120 transpose, 128 sub gain, 136 conversion scratch; parameter
-;;; changes from 256 on as (id, value) f64 pairs. Synth parameters: v phase step and 64 + v gain of voice v,
+;;; 104 patch cutoff (0 = none), 112 resonance, 120 transpose, 128 sub gain, 136 conversion scratch, 144-175 plan of a
+;;; one-shot cue; parameter changes from 256 on as (id, value) f64 pairs. Synth parameters: v phase step and 64 + v gain of voice v,
 ;;; 128 cutoff, 129 resonance, 130 attack, 131 decay, 132 sustain, 133 release.
 
 (module game.web_synth
   (import game.web_core :as wc)
-  (import game.web_mem :only (ru wi wd rd zero-words fin? fmin fmax js-round))
-  (export sy-init sy-cue sy-music sy-mutator sy-patch sy-tick sy-render-cue)
+  (import game.web_mem :only (ru wi wd rd zero-words fin? fmin fmax js-round f64-low))
+  (export sy-init sy-cue sy-music sy-mutator sy-patch sy-tick sy-render-cue sy-plan-cue sy-osc)
 
   ;; Append the change of parameter id to v after n changes and return the new count.
   (def- set-param ((st int) (n i64) (id i64) (v f64)) -> i64 !ffi
@@ -31,11 +31,9 @@
   (def- clamp-or ((x f64) (dflt f64) (lo f64) (hi f64)) -> f64
     (fmax lo (fmin hi (if (or (f64> x 0.0) (f64< x 0.0)) (f64* 1.0 x) dflt))))
 
-  ;; Whole sample count nearest to x, at least 128. The 2^52 bias leaves the integer in the low word (f64->int would
-  ;; pull the BigInt runtime into the core).
+  ;; Whole sample count nearest to x, at least 128.
   (def- samples ((st int) (x f64)) -> i64 !ffi
-    (wd st 136 (f64+ (fmax 128.0 (js-round x)) 4503599627370496.0))
-    (ru st 136))
+    (f64-low st 136 (fmax 128.0 (js-round x))))
 
   ;; Reset the sequencer for sample rate sr.
   (def sy-init ((st int) (sr f64)) -> i64 !ffi
@@ -138,4 +136,37 @@
     (let* ((f (fmax 55.0 (fmin 4000.0 (f64* (wc/wc-cue-freq id) pitch))))
            (n (set-filter st (wc/wc-cue-svfg id) (wc/wc-cue-svfk id) 0.08 0.015 0.55 (wc/wc-cue-rel id)))
            (n1 (set-param st (set-param st n 0 (step-of st f)) 64 1.0)))
-      (set-param st (set-param st n1 1 (step-of st (f64* f 1.498))) 65 0.55))))
+      (set-param st (set-param st n1 1 (step-of st (f64* f 1.498))) 65 0.55)))
+
+  ;; Plan a one-shot render of cue id for a DSP that takes at most limit frames per call: frames per call, total frames,
+  ;; first frame after the release and gain as f64 from st + 144 on. Returns the count of parameter changes, or -1 when
+  ;; limit is not finite or below 1.
+  (def sy-plan-cue ((st int) (id i64) (pitch f64) (sr f64) (limit f64)) -> i64 !ffi
+    (if (or (not (fin? limit)) (f64< limit 1.0))
+      -1
+      (let* ((block (fmin 128.0 (f64-floor limit)))
+             (calls (f64- 0.0 (f64-floor (f64- 0.0 (f64/ (f64* (wc/wc-cue-dur id) sr) block)))))
+             (total (fmax block (f64* calls block))))
+        (wd st (wd st (wd st (wd st 144 block) total) (f64-floor (f64* total 0.45))) (wc/wc-cue-gain id))
+        (sy-render-cue st id (fmax 0.5 (fmin 2.5 pitch)) sr))))
+
+  ;; -- One-oscillator fallback voice of the host shell --
+
+  ;; Write a sweep from f0 to f1 Hz over dur seconds, both scaled by pitch p, and return waveform kind.
+  (def- sweep ((out int) (kind i64) (p f64) (f0 f64) (f1 f64) (dur f64)) -> i64 !ffi
+    (wd out (wd out (wd out 0 (f64* f0 p)) (fmax 40.0 (f64* f1 p))) dur)
+    kind)
+
+  ;; Plan AGDL sound id: five f64 at out (start and end Hz, seconds, gain, pan) from finite pitch, gain and pan.
+  ;; Returns the waveform: 0 sine, 1 square, 2 sawtooth, 3 triangle.
+  (def sy-osc ((out int) (id i64) (pitch f64) (gain f64) (pan f64)) -> i64 !ffi
+    (wd out (wd out 24 (fmin 0.35 (fmax 0.01 (f64* gain 0.25)))) (fmax -1.0 (fmin 1.0 pan)))
+    (let ((p (fmin 3.0 (fmax 0.25 pitch))))
+      (cond
+        ((fx= id 1) (sweep out 0 p 520.0 880.0 0.07))
+        ((fx= id 2) (sweep out 1 p 260.0 180.0 0.05))
+        ((fx= id 3) (sweep out 2 p 240.0 640.0 0.14))
+        ((fx= id 4) (sweep out 0 p 440.0 1046.0 0.16))
+        ((fx= id 5) (sweep out 3 p 392.0 1175.0 0.28))
+        ((fx= id 6) (sweep out 2 p 220.0 72.0 0.26))
+        (t (sweep out 3 p 330.0 220.0 0.08))))))

@@ -95,13 +95,24 @@ void main(){
   c=(c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14); oColor=vec4(clamp(c,0.0,1.0),1.0);
 }`;
 
+// Renderer field of each program with its shaders and, by renderer field, its uniforms.
+const PROGRAMS = {
+  bgProg: [BG_VS, BG_FS, { uBgTop: 'uTop', uBgBot: 'uBot', uBgAccent: 'uAccent', uBgGlow: 'uGlow', uBgTime: 'uTime' }],
+  instProg: [INST_VS, INST_FS, { uViewport: 'uViewport' }],
+  triProg: [TRI_VS, TRI_FS, { uTriViewport: 'uViewport', uTriLightPos: 'uLightPos', uTriLightCol: 'uLightCol' }],
+  blurProg: [BG_VS, BLUR_FS, { uBlurTex: 'uTex', uBlurDir: 'uDir', uBlurThresh: 'uThresh' }],
+  compProg: [BG_VS, COMP_FS, { uCompScene: 'uScene', uCompBloom: 'uBloom', uCompStrength: 'uBloomStrength' }],
+};
+// Other WebGL objects by delete call and renderer field.
+const OBJECTS = { deleteVertexArray: ['vao', 'triVao', 'emptyVao'], deleteBuffer: ['qBuf', 'instBuf', 'triBuf'], deleteProgram: Object.keys(PROGRAMS) };
+
 const MAX_INSTANCES = 8192, FLOATS_PER_INST = 12, MAX_TRI_VERTS = 12288, FLOATS_PER_TRIV = 10;
-// Decode scratch bytes of ag_wc_gl_decode (2.3 MiB) and ag_wc_canvas_* (321 KiB, display list at C2D_LIST).
-const GL_SCRATCH_BYTES = 2326656, C2D_SCRATCH_BYTES = 328768, C2D_LIST = 263232;
+// Decode scratch bytes of ag_wc_canvas_* (321 KiB, display list at C2D_LIST) and ag_wc_gl_decode (2.3 MiB).
+const SCRATCH_BYTES = [328768, 2326656], C2D_LIST = 263232;
 const INST_OFF = [65664, 458880], TRI_OFF = [852096, 1343616, 1835136];
 const TD = new TextDecoder();
 const unpackRgba = (u) => [((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255];
-let glScratch = 0, c2dScratch = 0;
+const scratch = [0, 0]; // address for Canvas2D and for WebGL2; -1 once its allocation failed
 
 // Copy a frame view backed by webCore memory, which memory.grow detaches and bufPtr staging overwrites.
 function detachSafeFrame(f) {
@@ -113,24 +124,21 @@ function detachSafeFrame(f) {
 function wcStage(dv, end, glMode) {
   const wc = webCore;
   if (typeof wc?.ex.ag_wc_canvas_next !== 'function' || end < 40 || end > wc.bufCap) return 0;
-  const src = detachSafeFrame({ dv }).dv, need = glMode ? GL_SCRATCH_BYTES : C2D_SCRATCH_BYTES;
-  let ptr = glMode ? glScratch : c2dScratch;
-  if (!ptr) {
+  const src = detachSafeFrame({ dv }).dv, path = glMode ? 1 : 0, need = SCRATCH_BYTES[path];
+  if (!scratch[path]) {
     const p = wc.ex.alien_wasm_alloc(need) >>> 0;
-    ptr = (p && !(p & 7) && p + need <= wc.ex.memory.buffer.byteLength) ? p : -1;
-    if (glMode) glScratch = ptr; else c2dScratch = ptr;
+    scratch[path] = (p && !(p & 7) && p + need <= wc.ex.memory.buffer.byteLength) ? p : -1;
   }
-  if (ptr < 0) return 0;
+  if (scratch[path] < 0) return 0;
   new Uint8Array(wc.ex.memory.buffer, wc.bufPtr, end).set(new Uint8Array(src.buffer, src.byteOffset, end));
-  return ptr;
+  return scratch[path];
 }
 
 export class AlienWebGL2Renderer {
   constructor(canvas, opts = {}) {
     this.canvas = canvas; this.bloomEnabled = opts.bloom !== false;
     this.bloomStrength = Number.isFinite(opts.bloomStrength) ? opts.bloomStrength : 0.72;
-    this.gl = this.bgProg = this.instProg = this.triProg = this.blurProg = this.compProg = null;
-    this.vao = this.triVao = this.emptyVao = this.qBuf = this.instBuf = this.triBuf = null;
+    this.gl = null; this._dropObjects();
     this.ready = this.contextLost = this._listenersBound = false;
     this._resetFboRefs();
     try { this.reducedMotion = !!window?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches; } catch (_) { this.reducedMotion = false; }
@@ -139,24 +147,20 @@ export class AlienWebGL2Renderer {
     this._init();
   }
 
-  _resetFboRefs() {
-    this.sceneFbo = this.blurFboA = this.blurFboB = this.sceneTex = this.blurTexA = this.blurTexB = this.sceneDepthRb = null;
-    this.fboW = this.fboH = 0; this.fboReady = false;
-  }
-
-  _compile(gl, type, src) {
-    const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) { gl.deleteShader(sh); return null; }
-    return sh;
+  _resetFboRefs() { this.fbos = null; this.fboW = this.fboH = 0; } // fbos: scene, then the two half-size blur targets
+  _dropObjects() {
+    for (const [del, fields] of Object.entries(OBJECTS)) for (const f of fields) { if (this[f]) this.gl?.[del](this[f]); this[f] = null; }
   }
 
   _link(gl, vsSrc, fsSrc) {
-    const vs = this._compile(gl, gl.VERTEX_SHADER, vsSrc), fs = this._compile(gl, gl.FRAGMENT_SHADER, fsSrc);
-    if (!vs || !fs) { if (vs) gl.deleteShader(vs); if (fs) gl.deleteShader(fs); return null; }
-    const p = gl.createProgram(); gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
-    gl.deleteShader(vs); gl.deleteShader(fs);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { gl.deleteProgram(p); return null; }
-    return p;
+    const p = gl.createProgram();
+    for (const [type, src] of [[gl.VERTEX_SHADER, vsSrc], [gl.FRAGMENT_SHADER, fsSrc]]) {
+      const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh);
+      gl.attachShader(p, sh); gl.deleteShader(sh); // p keeps it until then
+    }
+    gl.linkProgram(p); // fails if a shader did not compile
+    if (gl.getProgramParameter(p, gl.LINK_STATUS)) return p;
+    gl.deleteProgram(p); return null;
   }
 
   _makeFbo(gl, w, h, withDepth = false) {
@@ -174,31 +178,26 @@ export class AlienWebGL2Renderer {
     }
     const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.bindTexture(gl.TEXTURE_2D, null);
-    if (!ok) { if (depthRb) gl.deleteRenderbuffer(depthRb); gl.deleteFramebuffer(fbo); gl.deleteTexture(tex); return null; }
-    return { fbo, tex, depthRb };
+    if (ok) return { fbo, tex, depthRb };
+    this._deleteFbos(gl, [{ fbo, tex, depthRb }]); return null;
+  }
+  _deleteFbos(gl, fbos) {
+    for (const f of fbos) if (f) { if (f.depthRb) gl.deleteRenderbuffer(f.depthRb); gl.deleteFramebuffer(f.fbo); gl.deleteTexture(f.tex); }
   }
 
   _freeFbos() {
-    const gl = this.gl; if (!gl) return;
-    if (this.sceneDepthRb) gl.deleteRenderbuffer(this.sceneDepthRb);
-    for (const f of [this.sceneFbo, this.blurFboA, this.blurFboB]) if (f) gl.deleteFramebuffer(f);
-    for (const t of [this.sceneTex, this.blurTexA, this.blurTexB]) if (t) gl.deleteTexture(t);
+    if (this.gl && this.fbos) this._deleteFbos(this.gl, this.fbos);
     this._resetFboRefs();
   }
 
   _ensureFbos(w, h) {
     if (!this.bloomEnabled || !this.gl || w < 16 || h < 16) return false;
-    if (this.fboReady && this.fboW === w && this.fboH === h) return true;
+    if (this.fbos && this.fboW === w && this.fboH === h) return true;
     this._freeFbos();
     const gl = this.gl, hw = Math.max(8, w >> 1), hh = Math.max(8, h >> 1);
-    const s = this._makeFbo(gl, w, h, true), a = s ? this._makeFbo(gl, hw, hh) : null, b = a ? this._makeFbo(gl, hw, hh) : null;
-    if (!s || !a || !b) {
-      for (const x of [s, a, b]) if (x) { if (x.depthRb) gl.deleteRenderbuffer(x.depthRb); gl.deleteFramebuffer(x.fbo); gl.deleteTexture(x.tex); }
-      return false;
-    }
-    this.sceneFbo = s.fbo; this.sceneTex = s.tex; this.sceneDepthRb = s.depthRb;
-    this.blurFboA = a.fbo; this.blurTexA = a.tex; this.blurFboB = b.fbo; this.blurTexB = b.tex;
-    this.fboW = w; this.fboH = h; this.fboReady = true; return true;
+    const s = this._makeFbo(gl, w, h, true), a = s && this._makeFbo(gl, hw, hh), b = a && this._makeFbo(gl, hw, hh);
+    if (!b) { this._deleteFbos(gl, [s, a]); return false; }
+    this.fbos = [s, a, b]; this.fboW = w; this.fboH = h; return true;
   }
 
   _init() {
@@ -207,35 +206,24 @@ export class AlienWebGL2Renderer {
     let gl = null;
     try { gl = this.canvas.getContext('webgl2', { alpha: false, depth: true, antialias: true, powerPreference: 'high-performance' }); } catch (_) {}
     if (!gl) return;
-    const bgProg = this._link(gl, BG_VS, BG_FS), instProg = this._link(gl, INST_VS, INST_FS);
-    const triProg = this._link(gl, TRI_VS, TRI_FS), blurProg = this._link(gl, BG_VS, BLUR_FS), compProg = this._link(gl, BG_VS, COMP_FS);
-    if (!bgProg || !instProg || !triProg || !blurProg || !compProg) {
-      for (const p of [bgProg, instProg, triProg, blurProg, compProg]) if (p) gl.deleteProgram(p);
-      return;
-    }
-    const emptyVao = gl.createVertexArray(), vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
-    const qBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, qBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,1,-1,-1,1,1,-1,1,1,-1,1]), gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    const instBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, MAX_INSTANCES * FLOATS_PER_INST * 4, gl.DYNAMIC_DRAW);
-    for (let i = 1; i <= 3; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, FLOATS_PER_INST * 4, (i - 1) * 16); gl.vertexAttribDivisor(i, 1); }
-    const triVao = gl.createVertexArray(); gl.bindVertexArray(triVao);
-    const triBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, triBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, MAX_TRI_VERTS * FLOATS_PER_TRIV * 4, gl.DYNAMIC_DRAW);
-    const ts = FLOATS_PER_TRIV * 4;
-    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, ts, 0);
-    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, ts, 12);
-    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, ts, 28);
+    const progs = Object.values(PROGRAMS).map(([vs, fs]) => this._link(gl, vs, fs));
+    if (progs.includes(null)) { for (const p of progs) if (p) gl.deleteProgram(p); return; }
+    Object.entries(PROGRAMS).forEach(([field, [, , uniforms]], i) => {
+      this[field] = progs[i];
+      for (const [f, name] of Object.entries(uniforms)) this[f] = gl.getUniformLocation(progs[i], name);
+    });
+    const vertexArray = () => { const v = gl.createVertexArray(); gl.bindVertexArray(v); return v; };
+    const buffer = (data, usage) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, usage); return b; };
+    const attrib = (loc, size, floats, offset) => { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, floats * 4, offset); };
+    this.gl = gl; this.emptyVao = gl.createVertexArray();
+    this.vao = vertexArray();
+    this.qBuf = buffer(new Float32Array([-1,-1,1,-1,-1,1,1,-1,1,1,-1,1]), gl.STATIC_DRAW); attrib(0, 2, 0, 0);
+    this.instBuf = buffer(MAX_INSTANCES * FLOATS_PER_INST * 4, gl.DYNAMIC_DRAW);
+    for (let i = 1; i <= 3; i++) { attrib(i, 4, FLOATS_PER_INST, (i - 1) * 16); gl.vertexAttribDivisor(i, 1); }
+    this.triVao = vertexArray();
+    this.triBuf = buffer(MAX_TRI_VERTS * FLOATS_PER_TRIV * 4, gl.DYNAMIC_DRAW);
+    attrib(0, 3, FLOATS_PER_TRIV, 0); attrib(1, 4, FLOATS_PER_TRIV, 12); attrib(2, 3, FLOATS_PER_TRIV, 28);
     gl.bindVertexArray(null);
-    Object.assign(this, { gl, bgProg, instProg, triProg, blurProg, compProg, vao, triVao, emptyVao, qBuf, instBuf, triBuf });
-    const U = (p, n) => gl.getUniformLocation(p, n);
-    this.uBgTop = U(bgProg,'uTop'); this.uBgBot = U(bgProg,'uBot'); this.uBgAccent = U(bgProg,'uAccent');
-    this.uBgGlow = U(bgProg,'uGlow'); this.uBgTime = U(bgProg,'uTime'); this.uViewport = U(instProg,'uViewport');
-    this.uTriViewport = U(triProg,'uViewport'); this.uTriLightPos = U(triProg,'uLightPos'); this.uTriLightCol = U(triProg,'uLightCol');
-    this.uBlurTex = U(blurProg,'uTex'); this.uBlurDir = U(blurProg,'uDir'); this.uBlurThresh = U(blurProg,'uThresh');
-    this.uCompScene = U(compProg,'uScene'); this.uCompBloom = U(compProg,'uBloom'); this.uCompStrength = U(compProg,'uBloomStrength');
     if (!this._listenersBound) {
       this.canvas.addEventListener?.('webglcontextlost', this._onLost);
       this.canvas.addEventListener?.('webglcontextrestored', this._onRestored);
@@ -251,15 +239,7 @@ export class AlienWebGL2Renderer {
       this.canvas?.removeEventListener?.('webglcontextrestored', this._onRestored);
       this._listenersBound = false;
     }
-    this._freeFbos();
-    if (this.gl) {
-      const gl = this.gl;
-      for (const v of [this.vao, this.triVao, this.emptyVao]) if (v) gl.deleteVertexArray(v);
-      for (const b of [this.qBuf, this.instBuf, this.triBuf]) if (b) gl.deleteBuffer(b);
-      for (const p of [this.bgProg, this.instProg, this.triProg, this.blurProg, this.compProg]) if (p) gl.deleteProgram(p);
-    }
-    this.vao = this.triVao = this.emptyVao = this.qBuf = this.instBuf = this.triBuf = null;
-    this.bgProg = this.instProg = this.triProg = this.blurProg = this.compProg = this.gl = null;
+    this._freeFbos(); this._dropObjects(); this.gl = null;
   }
 
   _drawTriPass(gl, arr, cnt, vw, vh, mode, L) {
@@ -296,7 +276,7 @@ export class AlienWebGL2Renderer {
     const tris = (p) => new Float32Array(buf, sc + TRI_OFF[p], H[2 + p] * FLOATS_PER_TRIV);
     const hasTheme = H[5] !== 0, clearRgba = H[6];
     const cw = this.canvas.width | 0, ch = this.canvas.height | 0, useBloom = this._ensureFbos(cw, ch);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, useBloom ? this.sceneFbo : null); gl.viewport(0, 0, cw, ch);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, useBloom ? this.fbos[0].fbo : null); gl.viewport(0, 0, cw, ch);
     if (hasTheme) {
       gl.disable(gl.BLEND); gl.useProgram(this.bgProg);
       gl.uniform4fv(this.uBgTop, unpackRgba(H[7])); gl.uniform4fv(this.uBgBot, unpackRgba(H[8]));
@@ -311,16 +291,17 @@ export class AlienWebGL2Renderer {
     this._drawTriPass(gl, tris(2), H[4], vw, vh, 'add', L);
     this._drawInstPass(gl, inst(1), H[1], vw, vh, true);
     if (useBloom) {
-      const hw = Math.max(8, cw >> 1), hh = Math.max(8, ch >> 1);
+      const hw = Math.max(8, cw >> 1), hh = Math.max(8, ch >> 1), [scene, blurA, blurB] = this.fbos;
+      const blur = (from, to, dx, dy, thresh) => {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, to.fbo); gl.bindTexture(gl.TEXTURE_2D, from.tex);
+        gl.uniform2f(this.uBlurDir, dx, dy); gl.uniform1f(this.uBlurThresh, thresh); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      };
       gl.disable(gl.BLEND); gl.bindVertexArray(this.emptyVao); gl.useProgram(this.blurProg); gl.uniform1i(this.uBlurTex, 0);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurFboA); gl.viewport(0, 0, hw, hh);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
-      gl.uniform2f(this.uBlurDir, 1.8/hw, 0); gl.uniform1f(this.uBlurThresh, 0.34); gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurFboB); gl.bindTexture(gl.TEXTURE_2D, this.blurTexA);
-      gl.uniform2f(this.uBlurDir, 0, 1.8/hh); gl.uniform1f(this.uBlurThresh, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.viewport(0, 0, hw, hh); gl.activeTexture(gl.TEXTURE0);
+      blur(scene, blurA, 1.8 / hw, 0, 0.34); blur(blurA, blurB, 0, 1.8 / hh, 0);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, cw, ch); gl.useProgram(this.compProg);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.sceneTex); gl.uniform1i(this.uCompScene, 0);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.blurTexB); gl.uniform1i(this.uCompBloom, 1);
+      gl.bindTexture(gl.TEXTURE_2D, scene.tex); gl.uniform1i(this.uCompScene, 0);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, blurB.tex); gl.uniform1i(this.uCompBloom, 1);
       gl.uniform1f(this.uCompStrength, this.reducedMotion ? this.bloomStrength * 0.45 : this.bloomStrength);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
@@ -354,13 +335,13 @@ export class AlienCompositeRenderer {
     frame = detachSafeFrame(frame); ghostFrame = detachSafeFrame(ghostFrame);
     this.syncSize(this.hudCanvas.width, this.hudCanvas.height);
     const ctx = this.hudCtx, cw = this.hudCanvas.width, ch = this.hudCanvas.height;
-    if (this.usingWebGL2 && this.gl.renderAgdl(frame)) {
-      ctx.clearRect(0, 0, cw, ch); ctx.save(); ctx.scale(cw / (frame.vw || 360), ch / (frame.vh || 640));
-      if (ghostFrame?.dv) { ctx.save(); ctx.globalAlpha = 0.36; replayAgdl(ctx, ghostFrame, GHOST); ctx.restore(); }
-      replayAgdl(ctx, frame, HUD, audio, hapticsEnabled, lastSfxCommit); ctx.restore(); return;
-    }
-    fallbackRender2D(ctx, frame, audio, hapticsEnabled, lastSfxCommit);
-    if (ghostFrame?.dv) { ctx.save(); ctx.scale(cw / (frame.vw || 360), ch / (frame.vh || 640)); ctx.globalAlpha = 0.36; replayAgdl(ctx, ghostFrame, GHOST); ctx.restore(); }
+    const drawn = this.usingWebGL2 && this.gl.renderAgdl(frame);
+    if (drawn) ctx.clearRect(0, 0, cw, ch); else fallbackRender2D(ctx, frame, audio, hapticsEnabled, lastSfxCommit);
+    if (!drawn && !ghostFrame?.dv) return;
+    ctx.save(); ctx.scale(cw / (frame.vw || 360), ch / (frame.vh || 640));
+    if (ghostFrame?.dv) { ctx.save(); ctx.globalAlpha = 0.36; replayAgdl(ctx, ghostFrame, GHOST); ctx.restore(); }
+    if (drawn) replayAgdl(ctx, frame, HUD, audio, hapticsEnabled, lastSfxCommit);
+    ctx.restore();
   }
   dispose() { this.gl?.dispose(); this.glCanvas?.remove(); this.gl = this.glCanvas = null; }
 }

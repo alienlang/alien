@@ -1,6 +1,7 @@
 // ext/game/web/game_audio_worklet.mjs -- Thin AudioWorkletProcessor shell over Alien's zero-import audio_rt synth64 Wasm
 // kernel. Cue voices, patches, the mutator shimmer and the arpeggio are sequenced by lib/game/web_mods/web_synth.aln (web core).
 const SEQ_BYTES = 1024, SEQ_CHANGES = 256; // sequencer state size and offset of its parameter changes
+const DSP_CALLS = ['init', 'process', 'param_set', 'io_out_offset', 'max_frames'];
 function zeroOut(chL, chR) { chL.fill(0); if (chR !== chL) chR.fill(0); return true; }
 
 class AlienAudioRtWorkletProcessor extends AudioWorkletProcessor {
@@ -15,9 +16,7 @@ class AlienAudioRtWorkletProcessor extends AudioWorkletProcessor {
         try {
           for (const mod of [m.module, m.core]) if (WebAssembly.Module.imports(mod).length !== 0) return;
           const { exports: ex } = await WebAssembly.instantiate(m.module, {});
-          if (typeof ex.init !== 'function' || typeof ex.process !== 'function' || typeof ex.param_set !== 'function' ||
-              typeof ex.io_out_offset !== 'function' || typeof ex.max_frames !== 'function' ||
-              !(ex.memory instanceof WebAssembly.Memory)) return;
+          if (DSP_CALLS.some((k) => typeof ex[k] !== 'function') || !(ex.memory instanceof WebAssembly.Memory)) return;
           this.core = (await WebAssembly.instantiate(m.core, {})).exports;
           this.core.alien_lib_init?.();
           const p = this.seq = this.core.alien_wasm_alloc(SEQ_BYTES) >>> 0;

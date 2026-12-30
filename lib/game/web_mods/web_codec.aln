@@ -1,12 +1,12 @@
 ;;; lib/game/web_mods/web_codec.aln -- Zero-GC binary codecs and frame statistics of the AlienGames web host: AGIN v1 input
-;;; and AGOV v1 override packets, the AGPC v1 parameter contract, base64url share links, ?replay= logs and the
-;;; frame pacer. The JS shell reads browser objects and stages bytes in linear memory.
+;;; and AGOV v1 override packets, the AGPC v1 parameter contract, gamepad keys, base64url share links, ?replay= logs
+;;; and the frame pacer. The JS shell reads browser objects and stages bytes in linear memory.
 ;;; Share-link codecs read at p and write at p + 65536.
 
 (module game.web_codec
-  (import game.web_mem :only (ru wi wf wd rd rf zero-words fin? fmin fmax js-round))
+  (import game.web_mem :only (ru wi wf wd rd rf zero-words fin? fmin fmax js-round f64-low))
   (import game.agin_frame :as ag)
-  (export cd-agin cd-agin-touch cd-agov cd-agpc cd-b64-encode cd-b64-decode
+  (export cd-agin cd-agin-touch cd-pad cd-agov cd-agpc cd-b64-encode cd-b64-decode
           cd-replay-row cd-replay-encode cd-replay-decode cd-fp-init cd-fp-tick cd-fp-record cd-fp-stats)
 
   ;; x if finite, else 0.
@@ -33,6 +33,16 @@
     (let ((o (fx+ 64 (fxshl i 4))))
       (wi out o id) (wi out (fx+ o 4) phase)
       (wf out (fx+ o 8) (fin-or-0 x)) (wf out (fx+ o 12) (fin-or-0 y))))
+
+  ;; Bit b when axis value v is past the 0.35 dead zone or held has a bit of mask, else 0.
+  (def- pad-key ((v f64) (held i64) (mask i64) (b i64)) -> i64
+    (if (or (f64> v 0.35) (not (fx= (fxand held mask) 0))) b 0))
+
+  ;; AGIN keys of a standard gamepad: up 1, down 2, left 4, right 8 (left stick or buttons 12-15) and fire 16
+  ;; (buttons 0, 1, 2 and 7). Bit i of held is button i.
+  (def cd-pad ((x f64) (y f64) (held i64)) -> i64
+    (fx+ (fx+ (pad-key (f64- 0.0 y) held 4096 1) (pad-key y held 8192 2))
+         (fx+ (fx+ (pad-key (f64- 0.0 x) held 16384 4) (pad-key x held 32768 8)) (pad-key 0.0 held 135 16))))
 
   ;; Copy 64 f64 values from p to out + 16 with non-finite values and -0 as 0.
   (def- agov-loop ((p int) (i i64) (out int)) -> i64 !ffi
@@ -124,15 +134,9 @@
 
   ;; -- ?replay= logs: u32 seed, u32 count, then 10-byte rows (u16 keys down, u16 pressed, i16 x, i16 y, u16 dt / 10) --
 
-  ;; Low 32 bits of the integral f64 v in two's complement (scratch word pair at p + 65536). f64->int would pull
-  ;; the BigInt runtime into the core.
-  (def- f64-low ((p int) (v f64)) -> i64 !ffi
-    (wd p 65536 (f64+ v 6755399441055744.0))
-    (ru p 65536))
-
-  ;; Rounded v clamped to [lo, hi] as a 16-bit field.
+  ;; Rounded v clamped to [lo, hi] as a 16-bit field (scratch word pair at p + 65536).
   (def- field ((p int) (v f64) (lo f64) (hi f64)) -> i64 !ffi
-    (fxand (f64-low p (js-round (fmax lo (fmin hi v)))) 65535))
+    (fxand (f64-low p 65536 (js-round (fmax lo (fmin hi v)))) 65535))
 
   ;; Stage row i of the log at p + 8.
   (def cd-replay-row ((p int) (i i64) (down i64) (pressed i64) (x f64) (y f64) (dt f64)) -> i64 !ffi

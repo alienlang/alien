@@ -4,5 +4,5 @@
   (import e2e_mods.e2e_web_reg_titan :as titan)
   (export run-r2-web-regressions)
 
-  ;; Run Titan Defense HTML pointer handler, SW v10 atomic/scoped cache, and no-Wasm fail-closed checks.
+  ;; Run Titan Defense HTML pointer handler, SW v11 atomic/scoped cache, and no-Wasm fail-closed checks.
   (def run-r2-web-regressions ((node-bin str)) -> bool (!io !exec) (titan/run-r2-web-regressions node-bin)))

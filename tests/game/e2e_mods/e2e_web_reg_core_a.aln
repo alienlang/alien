@@ -1,15 +1,15 @@
-;;; tests/game/e2e_mods/e2e_web_reg_core_a.aln -- First half of the R2 webCore and rollback JS program.
+;;; tests/game/e2e_mods/e2e_web_reg_core_a.aln -- First part of the R2 webCore and rollback JS program.
 
 (module e2e_mods.e2e_web_reg_core_a
   (export r2-js-a)
 
-  ;; First half of the R2 webCore and rollback JS program as concatenated lines.
+  ;; First part of the R2 webCore and rollback JS program as concatenated lines.
   (def r2-js-a () -> str
     (cat "import assert from 'node:assert/strict';\n"
          "import { readFileSync } from 'node:fs';\n"
-         "import { webCore, validateAgdlStrictBytes, loadWebCoreWith } from './ext/game/web/game_share.mjs';\n"
+         "import { webCore, validateAgdlStrictBytes, loadWebCoreWith, AlienAudio, pollGamepadMask } from './ext/game/web/game_share.mjs';\n"
          "import { validateAgdl, renderAgdlToCanvas2D } from './ext/game/web/alien_game_host.mjs';\n"
-         "import { rbSlot, rbTargetClamped, hashBytes32, AlienRollbackSession } from './ext/game/web/game_rollback_net.mjs';\n"
+         "import { rbSlot, rbTargetClamped, hashBytes32, sanitizeInput, AlienRollbackSession, SimulatedNetworkLink } from './ext/game/web/game_rollback_net.mjs';\n"
          "import { AlienAudioRtEngine } from './ext/game/web/game_audio.mjs';\n"
          "assert.ok(webCore && webCore.ex, 'webCore wasm must load');\n"
          "assert.equal(rbSlot(2147483651), 3);\n"

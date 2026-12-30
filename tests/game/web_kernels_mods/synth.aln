@@ -3,7 +3,7 @@
 (module web_kernels_mods.synth
   (import game.web_synth :as sy)
   (import game.web_mem :as m)
-  (import web_kernels_mods.frame :only (chk-eq slots-rev nan))
+  (import web_kernels_mods.frame :only (chk-eq slots-rev repeat nan))
   (export test-synth)
 
   ;; -- Synth sequencer --
@@ -27,8 +27,49 @@
   (def- near? ((a f64) (b f64)) -> bool
     (and (f64< (f64- a b) 1.0e-12) (f64< (f64- b a) 1.0e-12)))
 
+  ;; Plan of a one-shot render of cue id at sample rate sr with frame limit: change count, block, frames, release, gain.
+  (def- cue-plan ((p int) (id i64) (sr f64) (limit f64)) -> (list any) !ffi
+    (let ((n (sy/sy-plan-cue p id 1.0 sr limit)))
+      (cons n (reverse (slots-rev p 144 0 4 nil)))))
+
+  ;; Phase step of the lead voice of cue 14 (440 Hz) planned at each pitch.
+  (def- plan-steps ((p int) (pitches (list f64))) -> (list any) !ffi
+    (if (null pitches)
+      nil
+      (progn
+        (sy/sy-plan-cue p 14 (car pitches) 48000.0 128.0)
+        (let ((step (m/rd p 360))) (cons step (plan-steps p (cdr pitches)))))))
+
+  ;; Waveform and five values of sound ids from id to last.
+  (def- voices ((p int) (id i64) (last i64)) -> (list any) !ffi
+    (if (fx> id last)
+      nil
+      (let* ((wave (sy/sy-osc p id 1.0 0.5 0.0)) (v (reverse (slots-rev p 0 0 3 nil))))
+        (cons (cons wave v) (voices p (fx+ id 1) last)))))
+
+  ;; Values of sound 6 at pitch, gain and pan.
+  (def- voice ((p int) (pitch f64) (gain f64) (pan f64)) -> (list any) !ffi
+    (sy/sy-osc p 6 pitch gain pan)
+    (reverse (slots-rev p 0 0 5 nil)))
+
+  ;; One-shot cue plans and the one-oscillator voices.
+  (def- test-one-shots ((p int)) -> i64 (!ffi !try)
+    (chk-eq "cue plan" (cue-plan p 14 48000.0 128.0) (list 10 128.0 10112.0 4550.0 0.5))
+    (chk-eq "cue plan blocks" (list (cue-plan p 4 8000.0 100.9) (cue-plan p 4 8000.0 1.0) (cue-plan p 4 100.0 4096.0))
+            (list (list 10 100.0 800.0 360.0 0.42) (list 10 1.0 720.0 324.0 0.42) (list 10 128.0 128.0 57.0 0.42)))
+    (chk-eq "cue plan refusals" (list (sy/sy-plan-cue p 14 1.0 48000.0 0.99) (sy/sy-plan-cue p 14 1.0 48000.0 -8.0) (sy/sy-plan-cue p 14 1.0 48000.0 (nan))) (list -1 -1 -1))
+    (chk-eq "cue pitch at and below 0.5" (plan-steps p (list 0.5 0.49 0.1 -3.0)) (repeat 0.004583333333333333 4))
+    (chk-eq "cue pitch in range" (plan-steps p (list 0.51 0.6 1.0 2.4 2.49)) (list 0.004675 0.0055 0.009166666666666667 0.022 0.022825))
+    (chk-eq "cue pitch at and above 2.5" (plan-steps p (list 2.5 2.51 9.0 1.0e300)) (repeat 0.022916666666666665 4))
+    (chk-eq "voices" (voices p 0 7)
+            (list (list 3 330.0 220.0 0.08) (list 0 520.0 880.0 0.07) (list 1 260.0 180.0 0.05) (list 2 240.0 640.0 0.14)
+                  (list 0 440.0 1046.0 0.16) (list 3 392.0 1175.0 0.28) (list 2 220.0 72.0 0.26) (list 3 330.0 220.0 0.08)))
+    (chk-eq "voice clamps" (list (voice p 0.5 0.8 -0.25) (voice p 0.1 0.0 -7.0) (voice p 9.0 9.0 7.0))
+            (list (list 110.0 40.0 0.26 0.2 -0.25) (list 55.0 40.0 0.26 0.01 -1.0) (list 660.0 216.0 0.26 0.35 1.0))))
+
   ;; Sequencer messages, timers and the one-shot cue render.
   (def test-synth ((p int)) -> i64 (!ffi !try)
+    (test-one-shots p)
     (chk-eq "init" (changes p (sy/sy-init p 48000.0)) (list 128.0 0.48 129.0 0.55 130.0 0.06 131.0 0.02 132.0 0.5 133.0 0.06))
     (chk-eq "cue" (changes p (sy/sy-cue p 480.0 0.1 0.5 0.5 1.0)) (list 128.0 0.5 129.0 0.5 0.0 0.01 64.0 1.0 1.0 0.014979999999999999 65.0 0.45))
     (chk-eq "defaults" (changes p (sy/sy-cue p (nan) 0.0 (nan) 0.0 (nan)))

@@ -1,22 +1,18 @@
 // ext/game/web/game_remote_stream.mjs -- Thin WebCrypto Ed25519 AGMP1 remote stream verifier (parity with lib/game/agmp_remote.aln).
-const TE = new TextEncoder(), MAX_U64 = (1n << 64n) - 1n;
+const TE = new TextEncoder();
 
 function parseStrictU64(v) {
-  if (typeof v === 'bigint') return v >= 0n && v <= MAX_U64 ? v : null;
-  if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null;
-  if (typeof v === 'string' && /^[0-9]{1,20}$/.test(v)) { const b = BigInt(v); return b >= 0n && b <= MAX_U64 ? b : null; }
-  return null;
+  const whole = typeof v === 'bigint' || Number.isSafeInteger(v) || (typeof v === 'string' && /^[0-9]{1,20}$/.test(v));
+  const b = whole ? BigInt(v) : -1n;
+  return b === BigInt.asUintN(64, b) ? b : null; // null if negative or longer than 64 bits
 }
 
 export function buildAgmp1CanonicalMsg(gameId, sessionId, seq, src) {
-  const g = TE.encode(gameId), s = TE.encode(src);
-  const out = new Uint8Array(30 + g.byteLength + s.byteLength), dv = new DataView(out.buffer);
-  out.set([0x41, 0x47, 0x4D, 0x50, 0x31, 0x00], 0);
-  let o = 6;
-  dv.setUint32(o, g.byteLength, true); o += 4; out.set(g, o); o += g.byteLength;
-  dv.setBigUint64(o, BigInt.asUintN(64, sessionId), true); o += 8;
-  dv.setBigUint64(o, BigInt.asUintN(64, seq), true); o += 8;
-  dv.setUint32(o, s.byteLength, true); out.set(s, o + 4);
+  const g = TE.encode(gameId), s = TE.encode(src), at = 10 + g.byteLength; // at: offset after game_id
+  const out = new Uint8Array(at + 20 + s.byteLength), dv = new DataView(out.buffer);
+  out.set(TE.encode('AGMP1\0')); dv.setUint32(6, g.byteLength, true); out.set(g, 10);
+  dv.setBigUint64(at, sessionId, true); dv.setBigUint64(at + 8, seq, true); // both wrap to 64 bits
+  dv.setUint32(at + 16, s.byteLength, true); out.set(s, at + 20);
   return out;
 }
 

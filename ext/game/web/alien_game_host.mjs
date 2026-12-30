@@ -32,6 +32,8 @@ function requireCore() {
 }
 
 export function u32Delta(a, b) { return ((a >>> 0) - (b >>> 0)) >>> 0; }
+// True when tick is at least n and less than 2^31 ticks after base, across the 32-bit wrap.
+const isPast = (tick, base, n) => { const d = u32Delta(tick, base); return d >= n && d < 0x80000000; };
 
 // The packet codecs below run in lib/game/web_mods/web_codec.aln over the staging buffer of the web core.
 export function encodeAgin({
@@ -69,11 +71,9 @@ export function validateAgdl(input) {
   const bytes = asBytes(input);
   if (!validateAgdlStrictBytes(bytes)) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return {
-    dv, bytes, cmdCount: dv.getUint32(8, true), totalBytes: dv.getUint32(12, true),
-    vw: dv.getUint32(16, true), vh: dv.getUint32(20, true), alphaQ16: dv.getUint32(24, true),
-    tick: dv.getUint32(28, true), commitSeq: dv.getUint32(32, true), mutatorGen: dv.getUint32(36, true),
-  };
+  // The copy that the validator staged is aligned, which bytes need not be.
+  const [cmdCount, totalBytes, vw, vh, alphaQ16, tick, commitSeq, mutatorGen] = new Uint32Array(webCore.ex.memory.buffer, webCore.bufPtr + 8, 8);
+  return { dv, bytes, cmdCount, totalBytes, vw, vh, alphaQ16, tick, commitSeq, mutatorGen };
 }
 
 export class SlabRegistry {
@@ -87,12 +87,22 @@ export class SlabRegistry {
     const s = { ptr, cap }; this.slabs.set(name, s); return s;
   }
   ensure(name, minCap) { const c = this.slabs.get(name); return (c && c.cap >= minCap) ? c : this.alloc(name, minCap); }
+  // Copy bytes into slab name, which grows when needed, and return its address.
+  put(name, bytes) {
+    const { ptr } = this.ensure(name, bytes.byteLength);
+    new Uint8Array(this.ex.memory.buffer, ptr, bytes.byteLength).set(bytes);
+    return ptr;
+  }
   get(name) { return this.slabs.get(name) || null; }
   free(name) { const c = this.get(name); if (!c) return; this.slabs.delete(name); try { this.ex.alien_wasm_free(c.ptr, c.cap); } catch {} }
   freeAll() { for (const k of [...this.slabs.keys()]) this.free(k); }
   get count() { return this.slabs.size; }
   get totalBytes() { let s = 0; for (const v of this.slabs.values()) s += v.cap; return s; }
 }
+
+// Bytes that a list of replay records counts against AG_REPLAY_MAX_BYTES.
+const logBytes = (recs) => recs.reduce((sum, r) => sum + r.in.byteLength + (r.ovr?.byteLength ?? 0) + 16, 0);
+const refuse = (code, reason) => ({ ok: false, code, reason });
 
 export class AlienGameHost {
   constructor(opts = {}) {
@@ -124,20 +134,13 @@ export class AlienGameHost {
       if (!this._bytesEqual(e.bytes, bytes)) throw new Error(`wasmCache execCid collision for ${execCid}: content differs`);
       e.refCount++; return e;
     }
-    const copy = new Uint8Array(bytes);
-    let total = this._cacheBytes() + copy.byteLength;
-    for (const [k, v] of this.wasmCache.entries()) {
-      if (this.wasmCache.size < AG_WASM_CACHE_MAX_SEGMENTS && total <= AG_WASM_CACHE_MAX_BYTES) break;
-      if (v.refCount === 0) { total -= v.bytes.byteLength; this.wasmCache.delete(k); }
-    }
     if (this.wasmCache.size >= AG_WASM_CACHE_MAX_SEGMENTS) throw new Error(`wasmCache segment cap exceeded`);
-    if (total > AG_WASM_CACHE_MAX_BYTES) throw new Error(`wasmCache budget exceeded`);
-    e = { bytes: copy, refCount: 1 }; this.wasmCache.set(execCid, e); return e;
+    if (this._cacheBytes() + bytes.byteLength > AG_WASM_CACHE_MAX_BYTES) throw new Error(`wasmCache budget exceeded`);
+    e = { bytes: new Uint8Array(bytes), refCount: 1 }; this.wasmCache.set(execCid, e); return e;
   }
   _cacheRelease(execCid) {
-    if (!execCid) return;
     const e = this.wasmCache.get(execCid);
-    if (e && (e.refCount = Math.max(0, e.refCount - 1)) === 0) this.wasmCache.delete(execCid);
+    if (e && --e.refCount <= 0) this.wasmCache.delete(execCid);
   }
 
   async _instantiateFresh(wasmBytes) {
@@ -164,28 +167,61 @@ export class AlienGameHost {
     return { rc, bytes: new Uint8Array(new Uint8Array(buf, slab.ptr, rc)) };
   }
 
-  async _bringUpRestore(wasmBytes, snapBytes, checkSchema = false) {
-    const fresh = await this._instantiateFresh(wasmBytes);
+  _snap(ex = this.ex, slabs = this.slabs) { return this._readExportBytes(ex, slabs, 'snap', ex.ag_snapshot, AG_MAX_AGST_BYTES); }
+  _draw(ex = this.ex, slabs = this.slabs) {
+    const { rc, bytes } = this._readExportBytes(ex, slabs, 'dl', ex.ag_render, AG_MAX_AGDL_BYTES);
+    return { rc, frame: rc > 0 ? validateAgdl(bytes) : null };
+  }
+  get _live() { return (this.lifecycleState === 'running' || this.lifecycleState === 'probation') && !!this.ex; }
+
+  // Instantiate wasmBytes, let start(fresh) check its metadata and begin or restore the game, and draw the first frame.
+  async _bringUp(wasmBytes, stage, start) {
+    const fresh = await this._instantiateFresh(wasmBytes), { ex, slabs } = fresh;
     try {
-      if (checkSchema) {
-        const idR = this._readExportBytes(fresh.ex, fresh.slabs, 'meta', fresh.ex.ag_game_id, 256);
-        const hR = this._readExportBytes(fresh.ex, fresh.slabs, 'meta', fresh.ex.ag_schema_hash, 64);
-        if (idR.rc < 0 || hR.rc !== 32 || TD.decode(idR.bytes) !== this.gameId || !this._bytesEqual(hR.bytes, this.schemaHash)) {
-          throw new Error('Hot-reload schema hash or game_id mismatch');
-        }
+      const meta = (fn, cap) => this._readExportBytes(ex, slabs, 'meta', fn, cap);
+      const id = meta(ex.ag_game_id, 256), hash = meta(ex.ag_schema_hash, 64), pc = meta(ex.ag_param_contract, 2048);
+      fresh.gameId = id.rc < 0 ? null : TD.decode(id.bytes);
+      fresh.schemaHash = hash.rc === 32 ? hash.bytes : null;
+      fresh.contract = pc.rc === 1544 ? parseParamContract(pc.bytes) : null;
+      start(fresh);
+      const { rc, frame } = this._draw(ex, slabs);
+      if (!frame) throw new Error(`${stage} ag_render invalid: ${rc}`);
+      fresh.frame = frame; return fresh;
+    } catch (err) { slabs.freeAll(); throw err; }
+  }
+
+  _bringUpRestore(wasmBytes, snapBytes, checkSchema = false) {
+    return this._bringUp(wasmBytes, 'post-restore', ({ ex, slabs, gameId, schemaHash, contract }) => {
+      if (checkSchema && (gameId !== this.gameId || !schemaHash || !this._bytesEqual(schemaHash, this.schemaHash))) {
+        throw new Error('Hot-reload schema hash or game_id mismatch');
       }
-      const pcR = this._readExportBytes(fresh.ex, fresh.slabs, 'meta', fresh.ex.ag_param_contract, 2048);
-      const contract = pcR.rc === 1544 ? parseParamContract(pcR.bytes) : null;
       if (!contract) throw new Error('Invalid ag_param_contract');
-      const sSlab = fresh.slabs.ensure('snap', snapBytes.byteLength);
-      new Uint8Array(fresh.ex.memory.buffer, sSlab.ptr, snapBytes.byteLength).set(snapBytes);
-      const rrc = fresh.ex.ag_restore(sSlab.ptr, snapBytes.byteLength);
-      if (rrc !== 0) throw new Error(`ag_restore failed: ${rrc}`);
-      const rdl = this._readExportBytes(fresh.ex, fresh.slabs, 'dl', fresh.ex.ag_render, AG_MAX_AGDL_BYTES);
-      const frame = rdl.rc > 0 ? validateAgdl(rdl.bytes) : null;
-      if (!frame) throw new Error(`post-restore ag_render invalid: ${rdl.rc}`);
-      return { fresh, contract, frame };
-    } catch (err) { fresh.slabs.freeAll(); throw err; }
+      const rc = ex.ag_restore(slabs.put('snap', snapBytes), snapBytes.byteLength);
+      if (rc !== 0) throw new Error(`ag_restore failed: ${rc}`);
+    });
+  }
+
+  // Replace the current instance, whose cache entry the caller releases.
+  _adopt({ inst, ex, slabs, contract, frame }, execCid) {
+    this.slabs?.freeAll();
+    this.instance = inst; this.ex = ex; this.slabs = slabs; this.contract = contract; this.activeExecCid = execCid;
+    this.lastFrame = frame; this.lastTick = frame.tick;
+  }
+
+  // Go on from a restored instance with the parameters and replay log of its snapshot.
+  _resume(fresh, execCid, params, logCursor) {
+    this._adopt(fresh, execCid);
+    if (params) this.params.set(params);
+    this.paramsDirty = false; this.mutatorGen = fresh.frame.mutatorGen;
+    this._rewindReplay(logCursor);
+    this.lifecycleState = 'running'; return fresh.frame;
+  }
+
+  _halt(reason) { this.lifecycleState = 'halted'; this.onFatal?.(reason); return null; }
+
+  _dropProbation() {
+    if (this.probation) this._cacheRelease(this.probation.prevExecCid);
+    this.probation = this.pendingCandidate = null;
   }
 
   _pinCheckpoint(bytes, tick, logCursor) {
@@ -199,10 +235,10 @@ export class AlienGameHost {
 
   _rewindReplay(cursor) {
     if (!this.replayEnabled || cursor > this.replayRecords.length) return;
-    this.replayRecords.length = cursor;
-    let rb = 0;
-    for (const r of this.replayRecords) rb += r.in.byteLength + (r.ovr ? r.ovr.byteLength : 0) + 16;
-    this.replayBytes = rb;
+    this.replayRecords.length = cursor; this.replayBytes = logBytes(this.replayRecords);
+  }
+  _restartReplay(agst) {
+    if (this.replayEnabled) { this.replayInitialAgst = agst; this.replayRecords = []; this.replayBytes = 0; }
   }
 
   async boot(wasmBytes, execCid = 'boot-v1') {
@@ -212,31 +248,25 @@ export class AlienGameHost {
     if (!wasmBytes.byteLength || wasmBytes.byteLength > AG_MAX_RELOAD_WASM_BYTES) throw new Error(`Invalid Wasm size: ${wasmBytes.byteLength}`);
     this._cacheAcquire(execCid, wasmBytes);
     try {
-      const fresh = await this._instantiateFresh(wasmBytes);
-      const idR = this._readExportBytes(fresh.ex, fresh.slabs, 'meta', fresh.ex.ag_game_id, 256);
-      const hR = this._readExportBytes(fresh.ex, fresh.slabs, 'meta', fresh.ex.ag_schema_hash, 64);
-      const pcR = this._readExportBytes(fresh.ex, fresh.slabs, 'meta', fresh.ex.ag_param_contract, 2048);
-      const contract = pcR.rc === 1544 ? parseParamContract(pcR.bytes) : null;
-      if (idR.rc < 0 || hR.rc !== 32 || !contract) { fresh.slabs.freeAll(); throw new Error('Metadata/contract export failed'); }
-      const initRc = fresh.ex.ag_init(this.seed | 0, this.vw | 0, this.vh | 0);
-      if (initRc !== 0) { fresh.slabs.freeAll(); throw new Error(`ag_init failed: ${initRc}`); }
-      const snap0 = this._readExportBytes(fresh.ex, fresh.slabs, 'snap', fresh.ex.ag_snapshot, AG_MAX_AGST_BYTES);
-      if (snap0.rc <= 0) { fresh.slabs.freeAll(); throw new Error(`Boot tick-0 checkpoint failed: ${snap0.rc}`); }
-      const r0 = this._readExportBytes(fresh.ex, fresh.slabs, 'dl', fresh.ex.ag_render, AG_MAX_AGDL_BYTES);
-      const frame0 = r0.rc > 0 ? validateAgdl(r0.bytes) : null;
-      if (!frame0) { fresh.slabs.freeAll(); throw new Error(`Boot ag_render invalid: ${r0.rc}`); }
-      if (this.slabs) this.slabs.freeAll();
-      if (this.probation) { this._cacheRelease(this.probation.prevExecCid); this.probation = null; }
-      this.pendingCandidate = null;
-      if (this.activeExecCid) this._cacheRelease(this.activeExecCid);
-      this.instance = fresh.inst; this.ex = fresh.ex; this.slabs = fresh.slabs;
-      this.activeExecCid = execCid; this.gameId = TD.decode(idR.bytes); this.schemaHash = hR.bytes;
-      this.contract = contract; this.params = new Float64Array(contract.defaults); this.paramsDirty = false;
+      let snap0;
+      const fresh = await this._bringUp(wasmBytes, 'Boot', ({ ex, slabs, gameId, schemaHash, contract }) => {
+        if (gameId === null || !schemaHash || !contract) throw new Error('Metadata/contract export failed');
+        const rc = ex.ag_init(this.seed | 0, this.vw | 0, this.vh | 0);
+        if (rc !== 0) throw new Error(`ag_init failed: ${rc}`);
+        snap0 = this._snap(ex, slabs);
+        if (snap0.rc <= 0) throw new Error(`Boot tick-0 checkpoint failed: ${snap0.rc}`);
+      });
+      const frame0 = fresh.frame;
+      this._dropProbation();
+      this._cacheRelease(this.activeExecCid);
+      this._adopt(fresh, execCid);
+      this.gameId = fresh.gameId; this.schemaHash = fresh.schemaHash;
+      this.params = new Float64Array(fresh.contract.defaults); this.paramsDirty = false;
       this.mutatorGen = 0; this.fixedDtUs = fresh.ex.ag_fixed_dt_us();
-      this.lastFrame = frame0; this.lastTick = frame0.tick; this.consecutiveRecoveries = 0; this.lifecycleState = 'running';
+      this.consecutiveRecoveries = 0; this.lifecycleState = 'running';
       if (this.checkpoint) { this._cacheRelease(this.checkpoint.execCid); this.checkpoint = null; }
       this._pinCheckpoint(snap0.bytes, frame0.tick, 0);
-      if (this.replayEnabled) { this.replayInitialAgst = snap0.bytes; this.replayRecords = []; this.replayBytes = 0; }
+      this._restartReplay(snap0.bytes);
       return frame0;
     } catch (err) {
       this._cacheRelease(execCid);
@@ -271,185 +301,144 @@ export class AlienGameHost {
   }
 
   readTelemetry() {
-    if ((this.lifecycleState !== 'running' && this.lifecycleState !== 'probation') || !this.ex) return null;
+    if (!this._live) return null;
     const r = this._readExportBytes(this.ex, this.slabs, 'meta', this.ex.ag_telemetry, 512);
-    if (r.rc !== 512) return null;
-    return new Float64Array(r.bytes.buffer);
+    return r.rc === 512 ? new Float64Array(r.bytes.buffer) : null;
   }
 
   snapshot() {
-    if ((this.lifecycleState !== 'running' && this.lifecycleState !== 'probation') || !this.ex) return null;
-    const r = this._readExportBytes(this.ex, this.slabs, 'snap', this.ex.ag_snapshot, AG_MAX_AGST_BYTES);
-    return r.rc > 0 ? r.bytes : null;
+    const r = this._live ? this._snap() : null;
+    return r?.rc > 0 ? r.bytes : null;
   }
 
   restore(agstBytes) {
     if (this.lifecycleState !== 'running' || !this.ex || !(agstBytes instanceof Uint8Array)) return AG_ERR_BAD_INPUT;
     if (!agstBytes.byteLength || agstBytes.byteLength > AG_MAX_AGST_BYTES) return AG_ERR_LIMIT;
-    const slab = this.slabs.ensure('snap', agstBytes.byteLength);
-    new Uint8Array(this.ex.memory.buffer, slab.ptr, agstBytes.byteLength).set(agstBytes);
-    const rc = this.ex.ag_restore(slab.ptr, agstBytes.byteLength);
+    const rc = this.ex.ag_restore(this.slabs.put('snap', agstBytes), agstBytes.byteLength);
     if (rc !== 0) return rc;
-    const rdl = this._readExportBytes(this.ex, this.slabs, 'dl', this.ex.ag_render, AG_MAX_AGDL_BYTES);
-    const frame = rdl.rc > 0 ? validateAgdl(rdl.bytes) : null;
+    const { frame } = this._draw();
     if (!frame) return AG_ERR_INTERNAL;
     this.lastFrame = frame; this.lastTick = frame.tick; this.mutatorGen = frame.mutatorGen; this.paramsDirty = false;
     const copy = new Uint8Array(agstBytes);
     this._pinCheckpoint(copy, frame.tick, 0);
-    if (this.replayEnabled) { this.replayInitialAgst = copy; this.replayRecords = []; this.replayBytes = 0; }
+    this._restartReplay(copy);
     return 0;
   }
 
   _recordReplay(aginBytes, ovrBytes, dtUs) {
     if (!this.replayEnabled) return;
     const rec = { execCid: this.activeExecCid, in: new Uint8Array(aginBytes), ovr: ovrBytes ? new Uint8Array(ovrBytes) : null, dtUs };
-    const sz = rec.in.byteLength + (rec.ovr ? rec.ovr.byteLength : 0) + 16;
-    this.replayRecords.push(rec); this.replayBytes += sz;
+    this.replayRecords.push(rec); this.replayBytes += logBytes([rec]);
     if (this.replayRecords.length <= AG_REPLAY_MAX_TICKS && this.replayBytes <= AG_REPLAY_MAX_BYTES) return;
-    const cut = this.checkpoint ? this.checkpoint.logCursor : 0;
-    const safeCut = this.probation ? Math.min(cut, this.probation.prevLogCursor) : cut;
-    if (safeCut > 0 && safeCut === cut && safeCut <= this.replayRecords.length) {
-      let freed = 0;
-      for (let i = 0; i < safeCut; i++) { const r = this.replayRecords[i]; freed += r.in.byteLength + (r.ovr ? r.ovr.byteLength : 0) + 16; }
-      this.replayRecords.splice(0, safeCut); this.replayBytes = Math.max(0, this.replayBytes - freed);
-      this.replayInitialAgst = this.checkpoint.bytes;
-      this.checkpoint.logCursor = Math.max(0, this.checkpoint.logCursor - safeCut);
-      if (this.probation) this.probation.prevLogCursor = Math.max(0, this.probation.prevLogCursor - safeCut);
+    // Over budget: drop what precedes the checkpoint, unless a probation rollback still needs it, or stop recording.
+    const cut = this.checkpoint?.logCursor ?? 0, keep = this.probation?.prevLogCursor ?? cut;
+    if (cut > 0 && cut <= keep && cut <= this.replayRecords.length) {
+      this.replayBytes = Math.max(0, this.replayBytes - logBytes(this.replayRecords.splice(0, cut)));
+      this.replayInitialAgst = this.checkpoint.bytes; this.checkpoint.logCursor = 0;
+      if (this.probation) this.probation.prevLogCursor -= cut;
     } else {
-      this.replayRecords.pop(); this.replayBytes = Math.max(0, this.replayBytes - sz); this.replayEnabled = false;
+      this.replayBytes = Math.max(0, this.replayBytes - logBytes([this.replayRecords.pop()])); this.replayEnabled = false;
     }
   }
 
   async recoverFromFault(reason) {
     this.lastFault = reason;
-    if (!this.checkpoint || this.consecutiveRecoveries >= AG_MAX_RECOVERIES) {
-      this.lifecycleState = 'halted';
-      if (this.onFatal) this.onFatal(!this.checkpoint ? reason : `Recovery cap reached (${AG_MAX_RECOVERIES}): ${reason}`);
-      return null;
-    }
+    const cp = this.checkpoint;
+    if (!cp) return this._halt(reason);
+    if (this.consecutiveRecoveries >= AG_MAX_RECOVERIES) return this._halt(`Recovery cap reached (${AG_MAX_RECOVERIES}): ${reason}`);
     this.lifecycleState = 'recovering'; this.consecutiveRecoveries++; this.totalRecoveries++;
-    const cp = this.checkpoint, entry = this.wasmCache.get(cp.execCid);
-    if (!entry) { this.lifecycleState = 'halted'; if (this.onFatal) this.onFatal(`AG_ERR_MISSING_EXEC (${AG_ERR_MISSING_EXEC})`); return null; }
+    const entry = this.wasmCache.get(cp.execCid);
+    if (!entry) return this._halt(`AG_ERR_MISSING_EXEC (${AG_ERR_MISSING_EXEC})`);
     try {
-      const { fresh, contract, frame } = await this._bringUpRestore(entry.bytes, cp.bytes, false);
-      if (this.slabs) this.slabs.freeAll();
-      if (this.activeExecCid !== cp.execCid) { this._cacheAcquire(cp.execCid, entry.bytes); this._cacheRelease(this.activeExecCid); this.activeExecCid = cp.execCid; }
-      this.instance = fresh.inst; this.ex = fresh.ex; this.slabs = fresh.slabs; this.contract = contract;
-      if (cp.params) this.params.set(cp.params);
-      this.paramsDirty = false; this.lastFrame = frame; this.lastTick = frame.tick; this.mutatorGen = frame.mutatorGen;
-      this._rewindReplay(cp.logCursor);
-      this.lifecycleState = 'running'; return frame;
-    } catch (err) { this.lifecycleState = 'halted'; if (this.onFatal) this.onFatal(String(err)); return null; }
+      const fresh = await this._bringUpRestore(entry.bytes, cp.bytes);
+      if (this.activeExecCid !== cp.execCid) { this._cacheAcquire(cp.execCid, entry.bytes); this._cacheRelease(this.activeExecCid); }
+      return this._resume(fresh, cp.execCid, cp.params, cp.logCursor);
+    } catch (err) { return this._halt(String(err)); }
   }
 
   async hotReload(wasmBytes, execCid) {
     if (!(wasmBytes instanceof Uint8Array)) wasmBytes = new Uint8Array(wasmBytes);
-    if (!wasmBytes.byteLength || wasmBytes.byteLength > AG_MAX_RELOAD_WASM_BYTES) return { ok: false, code: AG_ERR_LIMIT, reason: 'Candidate exceeds 2 MiB limit' };
-    const cached = this.wasmCache.has(execCid);
-    if (cached && !this._bytesEqual(this.wasmCache.get(execCid).bytes, wasmBytes)) return { ok: false, code: AG_ERR_BAD_INPUT, reason: `wasmCache execCid collision for ${execCid}` };
+    if (!wasmBytes.byteLength || wasmBytes.byteLength > AG_MAX_RELOAD_WASM_BYTES) return refuse(AG_ERR_LIMIT, 'Candidate exceeds 2 MiB limit');
+    const cached = this.wasmCache.get(execCid);
+    if (cached && !this._bytesEqual(cached.bytes, wasmBytes)) return refuse(AG_ERR_BAD_INPUT, `wasmCache execCid collision for ${execCid}`);
     if (!cached && (this._cacheBytes() + wasmBytes.byteLength > AG_WASM_CACHE_MAX_BYTES || this.wasmCache.size >= AG_WASM_CACHE_MAX_SEGMENTS)) {
-      return { ok: false, code: AG_ERR_LIMIT, reason: 'wasmCache 16 MiB / 8-segment budget exceeded' };
+      return refuse(AG_ERR_LIMIT, 'wasmCache 16 MiB / 8-segment budget exceeded');
     }
     if (this.lifecycleState === 'probation') { this.pendingCandidate = { wasmBytes: new Uint8Array(wasmBytes), execCid }; return { ok: true, queued: true }; }
-    if (this.lifecycleState !== 'running' || !this.ex) return { ok: false, code: AG_ERR_UNINIT, reason: `Cannot hot-reload in state ${this.lifecycleState}` };
-    this.lifecycleState = 'reloading_prep';
+    if (this.lifecycleState !== 'running' || !this.ex) return refuse(AG_ERR_UNINIT, `Cannot hot-reload in state ${this.lifecycleState}`);
     let preSnap;
-    try { preSnap = this._readExportBytes(this.ex, this.slabs, 'snap', this.ex.ag_snapshot, AG_MAX_AGST_BYTES); }
-    catch (err) { this.lifecycleState = 'running'; await this.recoverFromFault(`Pre-swap snapshot trap: ${err.message || err}`); return { ok: false, code: AG_ERR_INTERNAL, reason: 'Pre-swap snapshot trapped' }; }
-    if (preSnap.rc <= 0) { this.lifecycleState = 'running'; return { ok: false, code: preSnap.rc, reason: `Pre-swap snapshot failed (${preSnap.rc})` }; }
-    try { this._cacheAcquire(execCid, wasmBytes); } catch (err) { this.lifecycleState = 'running'; return { ok: false, code: AG_ERR_LIMIT, reason: String(err) }; }
+    try { preSnap = this._snap(); }
+    catch (err) { await this.recoverFromFault(`Pre-swap snapshot trap: ${err.message || err}`); return refuse(AG_ERR_INTERNAL, 'Pre-swap snapshot trapped'); }
+    if (preSnap.rc <= 0) return refuse(preSnap.rc, `Pre-swap snapshot failed (${preSnap.rc})`);
+    try { this._cacheAcquire(execCid, wasmBytes); } catch (err) { return refuse(AG_ERR_LIMIT, String(err)); }
+    this.lifecycleState = 'reloading_prep';
     try {
-      const { fresh, contract, frame } = await this._bringUpRestore(wasmBytes, preSnap.bytes, true);
-      const prevExecCid = this.activeExecCid;
-      if (this.slabs) this.slabs.freeAll();
-      this.instance = fresh.inst; this.ex = fresh.ex; this.slabs = fresh.slabs;
-      this.activeExecCid = execCid; this.contract = contract; this.lastFrame = frame; this.lastTick = frame.tick;
-      this.probation = { startTick: frame.tick, healthyTicks: 0, prevExecCid, prevSnapshot: preSnap.bytes, prevParams: new Float64Array(this.params), prevLogCursor: this.replayRecords.length, candExecCid: execCid };
+      const fresh = await this._bringUpRestore(wasmBytes, preSnap.bytes, true), { frame } = fresh;
+      this.probation = { startTick: frame.tick, healthyTicks: 0, prevExecCid: this.activeExecCid, prevSnapshot: preSnap.bytes, prevParams: new Float64Array(this.params), prevLogCursor: this.replayRecords.length, candExecCid: execCid };
+      this._adopt(fresh, execCid);
       this.reloadCount++; this.lifecycleState = 'probation';
       return { ok: true, frame };
-    } catch (err) { this._cacheRelease(execCid); this.lifecycleState = 'running'; return { ok: false, code: AG_ERR_SCHEMA, reason: String(err) }; }
+    } catch (err) { this._cacheRelease(execCid); this.lifecycleState = 'running'; return refuse(AG_ERR_SCHEMA, String(err)); }
   }
 
   async _revertProbation(reason) {
     const prob = this.probation;
     this.probation = null; this.pendingCandidate = null; this.rollbackCount++; this.lastFault = reason;
     const prevEntry = prob ? this.wasmCache.get(prob.prevExecCid) : null;
-    if (!prob || !prevEntry) { this.lifecycleState = 'halted'; if (this.onFatal) this.onFatal(`Probation rollback missing prev exec: ${reason}`); return null; }
+    if (!prevEntry) return this._halt(`Probation rollback missing prev exec: ${reason}`);
     try {
-      const { fresh, contract, frame } = await this._bringUpRestore(prevEntry.bytes, prob.prevSnapshot, false);
-      if (this.slabs) this.slabs.freeAll();
+      const fresh = await this._bringUpRestore(prevEntry.bytes, prob.prevSnapshot);
       this._cacheRelease(prob.candExecCid);
-      this.instance = fresh.inst; this.ex = fresh.ex; this.slabs = fresh.slabs;
-      this.activeExecCid = prob.prevExecCid; this.contract = contract;
-      if (prob.prevParams) this.params.set(prob.prevParams);
-      this.paramsDirty = false; this.lastFrame = frame; this.lastTick = frame.tick; this.mutatorGen = frame.mutatorGen;
-      this._rewindReplay(prob.prevLogCursor);
-      this.lifecycleState = 'running'; return frame;
+      return this._resume(fresh, prob.prevExecCid, prob.prevParams, prob.prevLogCursor);
     } catch (err) {
       this._cacheRelease(prob.candExecCid); this._cacheRelease(prob.prevExecCid);
-      this.activeExecCid = null; this.lifecycleState = 'halted';
-      if (this.onFatal) this.onFatal(`Probation rollback failed: ${err}`);
-      return null;
+      this.activeExecCid = null; return this._halt(`Probation rollback failed: ${err}`);
     }
   }
 
   async stepAndRender(aginInput, dtUs, overrideBytes = null) {
-    if ((this.lifecycleState !== 'running' && this.lifecycleState !== 'probation') || !this.ex) return null;
-    const inProb = this.lifecycleState === 'probation';
+    if (!this._live) return null;
+    const inProb = this.lifecycleState === 'probation', prob = inProb ? this.probation : null;
     const onFault = (msg) => (inProb ? this._revertProbation(msg) : this.recoverFromFault(msg));
     const aginBytes = aginInput instanceof Uint8Array ? aginInput : encodeAgin(aginInput);
     if (aginBytes.byteLength > 128) return await onFault('AGIN exceeds 128 B cap');
     let ovr = overrideBytes && overrideBytes.byteLength <= 2320 ? overrideBytes : null;
     if (!ovr && this.paramsDirty) { this.mutatorGen = (this.mutatorGen + 1) >>> 0; ovr = encodeAgovParamsOnly(this.mutatorGen, this.params); this.paramsDirty = false; }
     try {
-      const inSlab = this.slabs.ensure('in', aginBytes.byteLength);
-      new Uint8Array(this.ex.memory.buffer, inSlab.ptr, aginBytes.byteLength).set(aginBytes);
-      let ovrPtr = 0, ovrLen = 0;
-      if (ovr && ovr.byteLength > 0) {
-        const os = this.slabs.ensure('ovr', ovr.byteLength);
-        new Uint8Array(this.ex.memory.buffer, os.ptr, ovr.byteLength).set(ovr);
-        ovrPtr = os.ptr; ovrLen = ovr.byteLength;
-      }
-      let rc = this.ex.ag_step(inSlab.ptr, aginBytes.byteLength, ovrPtr, ovrLen, dtUs | 0);
-      if (rc === AG_ERR_BAD_INPUT && ovrLen > 0) { rc = this.ex.ag_step(inSlab.ptr, aginBytes.byteLength, 0, 0, dtUs | 0); ovr = null; }
+      const inPtr = this.slabs.put('in', aginBytes), ovrLen = ovr?.byteLength ?? 0, ovrPtr = ovrLen > 0 ? this.slabs.put('ovr', ovr) : 0;
+      let rc = this.ex.ag_step(inPtr, aginBytes.byteLength, ovrPtr, ovrLen, dtUs | 0);
+      if (rc === AG_ERR_BAD_INPUT && ovrLen > 0) { rc = this.ex.ag_step(inPtr, aginBytes.byteLength, 0, 0, dtUs | 0); ovr = null; }
       if (rc < 0) return await onFault(`ag_step returned ${rc}`);
-      const rdl = this._readExportBytes(this.ex, this.slabs, 'dl', this.ex.ag_render, AG_MAX_AGDL_BYTES);
-      if (rdl.rc < 0) return await onFault(`ag_render returned ${rdl.rc}`);
-      const frame = validateAgdl(rdl.bytes);
+      const { rc: drawn, frame } = this._draw();
+      if (drawn < 0) return await onFault(`ag_render returned ${drawn}`);
       if (!frame) return await onFault('ag_render emitted invalid AGDL v1');
-      if (inProb && this.probation) {
-        if (u32Delta(frame.tick, this.lastTick) >= 0x80000000) return await this._revertProbation('Candidate tick regressed during probation');
-        this.probation.healthyTicks++;
+      if (prob) {
+        if (!isPast(frame.tick, this.lastTick, 0)) return await this._revertProbation('Candidate tick regressed during probation');
+        prob.healthyTicks++;
       }
       this.lastFrame = frame; this.lastTick = frame.tick;
       this._recordReplay(aginBytes, ovr, dtUs | 0);
-      const probDelta = (inProb && this.probation) ? u32Delta(frame.tick, this.probation.startTick) : 0;
-      if (inProb && this.probation && this.probation.healthyTicks >= AG_PROBATION_TICKS && probDelta >= AG_PROBATION_TICKS && probDelta < 0x80000000) {
-        const snap = this._readExportBytes(this.ex, this.slabs, 'snap', this.ex.ag_snapshot, AG_MAX_AGST_BYTES);
-        if (snap.rc <= 0) return await this._revertProbation(`Probation commit snapshot failed (${snap.rc})`);
-        const oldProb = this.probation; this.probation = null; this.lifecycleState = 'running';
-        this._pinCheckpoint(snap.bytes, frame.tick, this.replayRecords.length);
-        this._cacheRelease(oldProb.prevExecCid); this.consecutiveRecoveries = 0;
-        if (this.pendingCandidate) { const nx = this.pendingCandidate; this.pendingCandidate = null; await this.hotReload(nx.wasmBytes, nx.execCid); }
-        return this.lastFrame;
-      } else if (!inProb && this.checkpoint) {
-        const cpDelta = u32Delta(frame.tick, this.checkpoint.tick);
-        if (cpDelta >= AG_CHECKPOINT_INTERVAL_TICKS && cpDelta < 0x80000000) {
-          const snap = this._readExportBytes(this.ex, this.slabs, 'snap', this.ex.ag_snapshot, AG_MAX_AGST_BYTES);
-          if (snap.rc > 0) { this._pinCheckpoint(snap.bytes, frame.tick, this.replayRecords.length); this.consecutiveRecoveries = 0; }
-        }
-      }
-      return frame;
+      // A healthy candidate is committed with a checkpoint; otherwise one is due every AG_CHECKPOINT_INTERVAL_TICKS.
+      const due = prob ? prob.healthyTicks >= AG_PROBATION_TICKS && isPast(frame.tick, prob.startTick, AG_PROBATION_TICKS)
+        : !inProb && this.checkpoint && isPast(frame.tick, this.checkpoint.tick, AG_CHECKPOINT_INTERVAL_TICKS);
+      if (!due) return frame;
+      const snap = this._snap();
+      if (snap.rc <= 0) return prob ? await this._revertProbation(`Probation commit snapshot failed (${snap.rc})`) : frame;
+      if (prob) { this.probation = null; this.lifecycleState = 'running'; }
+      this._pinCheckpoint(snap.bytes, frame.tick, this.replayRecords.length); this.consecutiveRecoveries = 0;
+      if (!prob) return frame;
+      this._cacheRelease(prob.prevExecCid);
+      const next = this.pendingCandidate; this.pendingCandidate = null;
+      if (next) await this.hotReload(next.wasmBytes, next.execCid);
+      return this.lastFrame;
     } catch (err) { return await onFault(`Wasm trap: ${err.message || err}`); }
   }
 
   destroy() {
-    if (this.renderer) { this.renderer.dispose(); this.renderer = null; }
-    if (this.slabs) this.slabs.freeAll();
-    if (this.probation) { this._cacheRelease(this.probation.prevExecCid); this.probation = null; }
-    this.pendingCandidate = null;
-    if (this.activeExecCid) this._cacheRelease(this.activeExecCid);
-    if (this.checkpoint) this._cacheRelease(this.checkpoint.execCid);
+    this.renderer?.dispose(); this.renderer = null;
+    this.slabs?.freeAll();
+    this._dropProbation();
+    this._cacheRelease(this.activeExecCid); this._cacheRelease(this.checkpoint?.execCid);
     this.slabs = this.ex = this.instance = this.activeExecCid = this.checkpoint = null;
     this.lifecycleState = 'halted';
   }

@@ -55,16 +55,16 @@ export class AgmpLiveEngine {
     if (!tel64 || tel64.length < 64 || !prm64 || prm64.length < 64) return { ok: false, code: -2, agov: null };
     const t0 = performance.now(), ex = this.activeMutInst.exports;
     if (!ex?.memory || typeof ex.agmp_mutate !== 'function' || ex.memory.buffer.byteLength < 6144) return { ok: false, code: -7, agov: null };
-    const dv = new DataView(ex.memory.buffer);
+    const refuse = (code) => ({ ok: false, code, agov: null, runMs: performance.now() - t0 });
+    const slots = new Float64Array(ex.memory.buffer, 0, 128); // telemetry, then parameters
     for (let i = 0; i < 64; i++) {
-      dv.setFloat64(i * 8, Number.isFinite(tel64[i]) ? tel64[i] : 0, true);
-      dv.setFloat64(512 + i * 8, Number.isFinite(prm64[i]) ? prm64[i] : 0, true);
+      slots[i] = Number.isFinite(tel64[i]) ? tel64[i] : 0; slots[64 + i] = Number.isFinite(prm64[i]) ? prm64[i] : 0;
     }
     let n;
-    try { n = ex.agmp_mutate(gen >>> 0); } catch (_) { return { ok: false, code: -1, agov: null, runMs: performance.now() - t0 }; }
-    if (n < 528 || n > 2320 || 1024 + n > ex.memory.buffer.byteLength) return { ok: false, code: n <= 0 ? n : -7, agov: null, runMs: performance.now() - t0 };
-    const agov = new Uint8Array(ex.memory.buffer, 1024, n).slice(), adv = new DataView(agov.buffer, agov.byteOffset, agov.byteLength);
-    if (adv.getUint32(0, true) !== 0x564f4741 || adv.getUint16(4, true) !== 1) return { ok: false, code: -7, agov: null, runMs: performance.now() - t0 };
+    try { n = ex.agmp_mutate(gen >>> 0); } catch (_) { return refuse(-1); }
+    if (n < 528 || n > 2320 || 1024 + n > ex.memory.buffer.byteLength) return refuse(n <= 0 ? n : -7);
+    const agov = new Uint8Array(ex.memory.buffer, 1024, n).slice(), head = new DataView(agov.buffer);
+    if (head.getUint32(0, true) !== 0x564f4741 || head.getUint16(4, true) !== 1) return refuse(-7);
     return { ok: true, code: n, agov, runMs: performance.now() - t0 };
   }
   auditRawWasm(wasmBytes) {

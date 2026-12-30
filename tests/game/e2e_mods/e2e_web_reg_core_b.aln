@@ -1,9 +1,9 @@
-;;; tests/game/e2e_mods/e2e_web_reg_core_b.aln -- Second half of the R2 webCore and rollback JS program.
+;;; tests/game/e2e_mods/e2e_web_reg_core_b.aln -- Last part of the R2 webCore and rollback JS program.
 
 (module e2e_mods.e2e_web_reg_core_b
   (export r2-js-b)
 
-  ;; Second half of the R2 webCore and rollback JS program as concatenated lines.
+  ;; Last part of the R2 webCore and rollback JS program as concatenated lines.
   (def r2-js-b () -> str
     (cat "assert.equal(hashBytes32(new Uint8Array(262145)), 3900464415);\n"
          "{\n"
@@ -36,6 +36,20 @@
          "assert.equal(await ex.receiveRemoteBundle([{ tick: 0xffffffee, input: { keysDown: 4 } }]), 16);\n"
          "assert.equal(ex.desynced, false);\n"
          "assert.equal(hashBytes32(new Array(262145)), 3900464415);\n"
+         "// Fallback oscillator: AGDL sound id 2 at pitch 2, and nothing for a value that is not a finite number.\n"
+         "const beeps = [], par = (n) => ({ setValueAtTime: (v, t) => beeps.push([n, v, t]), exponentialRampToValueAtTime: (v, t) => beeps.push([n, v, t]) });\n"
+         "const beep = new AlienAudio(), wire = { connect: (x) => x };\n"
+         "beep.ctx = { state: 'running', currentTime: 1, createOscillator: () => ({ ...wire, frequency: par('hz'), start() {}, stop() { beeps.push(this.type); } }), createGain: () => ({ ...wire, gain: par('gain') }), createStereoPanner: () => ({ ...wire, pan: par('pan') }) };\n"
+         "beep.trigger(2, 2, 0.4, -3); beep.trigger(2, NaN); beep.trigger(2, 1, '1');\n"
+         "assert.deepEqual(beeps, [['hz', 520, 1], ['hz', 360, 1.05], ['gain', 0.1, 1], ['gain', 0.0008, 1.05], ['pan', -1, 1], 'square']);\n"
+         "// The sound scan steps over other records and stops at a cut or unknown one.\n"
+         "const sounds = (words, end) => { const { ex, bufPtr } = webCore; new Uint32Array(ex.memory.buffer, bufPtr + 40, words.length).set(words); return [40, 68].map((o) => ex.ag_wc_next_sound(bufPtr, o, end)); };\n"
+         "const scene = [1, 255, 0x030a, 0, 0, 0, 0, 0x040a, 0, 0, 0, 0];\n"
+         "assert.deepEqual([sounds(scene, 88), sounds(scene, 87), sounds(scene, 67), sounds([99, ...scene.slice(1)], 88)], [[68, 88], [68, 0], [0, 0], [0, 88]]);\n"
+         "// Gamepads: 16 pads and 16 buttons at most, disconnected ones and gaps skipped.\n"
+         "const pads = (list) => { Object.defineProperty(globalThis, 'navigator', { value: { getGamepads: () => list }, configurable: true }); return pollGamepadMask(); };\n"
+         "const press = (...ks) => { const b = []; for (const k of ks) b[k] = { pressed: true }; return b; }, pad = (buttons, axes) => ({ connected: true, buttons, axes });\n"
+         "assert.deepEqual([pads([null, pad(press(12, 7)), pad(undefined, [-1, 0.2])]), pads([{ ...pad(press(0)), connected: false }, pad(press(44, 3))]), pads([...Array(16), pad(press(0))]), pads(null)], [21, 0, 0, 0]);\n"
          "const bad = new Uint8Array(64), bv = new DataView(bad.buffer);\n"
          "bv.setUint32(0, 0x4c444741, true); bv.setUint16(4, 1, true); bv.setUint32(8, 1, true);\n"
          "bv.setUint32(12, 64, true); bv.setUint32(16, 360, true); bv.setUint32(20, 640, true);\n"
