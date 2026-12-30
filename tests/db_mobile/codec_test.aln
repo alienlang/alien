@@ -143,10 +143,133 @@
          (equal (sub mm 0 8) (cat "ADMM" v1))
          (equal (sub rs 0 8) (cat "ADRS" v1)))))
 
+;; One-column row whose value is its own primary key, so chunk slots stay identifiable.
+(def- bnd-row ((pk i64)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk))))
+
+;; Slots lo up to hi of a chunk for base, filled with the row of each key.
+(def- bnd-cv-loop ((base i64) (i i64) (hi i64) (cv (!vec (? dbt/DbRow)))) -> (!vec (? dbt/DbRow))
+  (if (fx> i hi) cv (bnd-cv-loop base (fx+ i 1) hi (vec-set cv i (bnd-row (fx+ base i))))))
+
+;; A fresh mutable 64-slot chunk holding slots lo up to hi for the keys from base on.
+(def- bnd-cv! ((base i64) (lo i64) (hi i64)) -> (!vec (? dbt/DbRow))
+  (bnd-cv-loop base lo hi (vec-make 64 nil)))
+
+;; The same chunk, shared.
+(def- bnd-cv ((base i64) (lo i64) (hi i64)) -> (vec (? dbt/DbRow)) (bnd-cv! base lo hi))
+
+;; Pack a chunk that the fixture knows is dense enough.
+(def- bnd-pc ((cv (vec (? dbt/DbRow)))) -> cd/PackedChunk
+  (let ((p (cd/pack-chunk-mv cv))) (if (null p) (error "chunk fixture") p)))
+
+;; Sparse delta holding every key from lo up to hi.
+(def- bnd-delta ((lo i64) (hi i64) (acc (map i64 dbt/DbRow))) -> (map i64 dbt/DbRow)
+  (if (fx> lo hi) acc (bnd-delta (fx+ lo 1) hi (put acc lo (bnd-row lo)))))
+
+;; Checked multiplication keeps its ends, an empty text or blob may end exactly at the span end,
+;; and frames don't quietly accept an empty schema with trailing bytes, a row with no columns, or
+;; fewer than the allowed columns and sequence numbers.
+(def- bnd-wire () -> bool
+  (let* ((top (dbt/DB-U60-MAX))
+         (empty-sc (kit/ok-str (cd/adsc-encode 1 nil)))
+         (nc0 (let* (((s0 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 32) "ADMW") 1) 1))
+                     ((s1 !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-byte! s0 1) 1) 1)))
+                (strbuf-to-str (strbuf-push-u16! s1 0))))
+         (wide (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec-make (val/MAX-COLS) (dbt/DbNull))))))
+         (ops1 (list (cd/OpDel 1 1))))
+    (and (fx= (cd/mul-u60 -1 5) -1)
+         (fx= (cd/mul-u60 5 0) 0)
+         (fx= (cd/mul-u60 top 1) top)
+         (fx= (cd/mul-u60 top 2) -1)
+         (kit/ok-with (cd/dec-row-vals (cat (sub (bytes-u32 1) 0 2) (cat (bytes-byte 4) (bytes-u32 0))) 0 7)
+           (lambda (vs) (equal vs (vec (dbt/DbText "")))))
+         (kit/ok-with (cd/dec-row-vals (cat (sub (bytes-u32 1) 0 2) (cat (bytes-byte 5) (bytes-u32 0))) 0 7)
+           (lambda (vs) (equal vs (vec (dbt/DbBytes "")))))
+         (kit/err= (cd/adsc-decode (cat empty-sc "x")) 3)
+         (kit/err= (cd/adsc-decode (kit/set-b empty-sc 12 1)) 3)
+         (kit/err= (cd/admw-decode nc0) 3)
+         (kit/ok-with (cd/admw-encode wide)
+           (lambda (raw)
+             (kit/ok-with (cd/admw-decode raw)
+               (lambda (ops) (equal ops wide)))))
+         (kit/err= (cd/adml-write-frame-parts "SALT0001" top ops1 1048576) 0))))
+
+;; A checkpoint may hold one-column rows, and a table can't appear twice however clean its rows are.
+(def- bnd-checkpoint () -> bool
+  (let* ((sc (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil 'local))
+         (tbl (val/make-mobiletable sc (vec 1) (vec (val/col-limit-none)) (val/SyncLocal) nil 0))
+         (schema (kit/ok-str (cd/adsc-encode 1 (list tbl))))
+         (rows (list (bnd-row 1) (bnd-row 2)))
+         (one (list (cd/make-adrstablerows 1 rows))))
+    (and (kit/ok-with (cd/adrs-encode schema one)
+           (lambda (raw)
+             (kit/ok-with (cd/adrs-decode raw)
+               (lambda (p) (equal (cd/adrspayload-table-rows p) one)))))
+         (kit/err= (cd/adrs-encode schema (list (cd/make-adrstablerows 1 rows)
+                                                 (cd/make-adrstablerows 1 (list (bnd-row 3))))) 1))))
+
+;; The fast validator checks its own metadata before it trusts it, and a row that lands exactly on
+;; the size cap passes while the next byte doesn't.
+(def- bnd-fast () -> bool
+  (let* ((cap (val/MAX-ROW-BYTES))
+         (id (dbt/make-coldef "id" 'i64 nil ""))
+         (body (dbt/make-coldef "body" 'str nil ""))
+         (odd (dbt/make-coldef "x" 'nope t ""))
+         (none (val/col-limit-none))
+         (text-row (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "a")))))
+    (and (fx= (cd/fast-validate-row-enc-bytes (list id odd) (vec none none) 0 "id" 2 14
+                (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbNull)))) -1)
+         (fx= (cd/fast-validate-row-enc-bytes (list id) (vec none) 0 "zz" 1 14 (bnd-row 1)) -1)
+         (fx= (cd/fast-validate-row-enc-bytes (list id body) (vec none none) 0 "id" 2 (fx- cap 15) text-row) cap)
+         (fx= (cd/fast-validate-row-enc-bytes (list id) (vec none) 0 "id" 1 (fx- cap 9) (bnd-row 1)) cap)
+         (fx= (cd/fast-validate-row-enc-bytes (list id) (vec none) 0 "id" 1 cap (bnd-row 1)) -1)
+         (fx= (cd/fast-validate-row-enc-bytes (list id) (vec none none) 0 "id" 1 14 (bnd-row 1)) -1))))
+
+;; Chunk bookkeeping counts every live row, promotes key 0 and a chunk of exactly eight rows, and
+;; applies a dirty slot of a later chunk to that chunk rather than the key below it.
+(def- bnd-chunks () -> bool
+  (let* ((cv8 (bnd-cv 0 0 7)) (pc8 (bnd-pc cv8))
+         (old1 (bnd-cv 64 0 7))
+         (delta1 (put (put (map) 63 (bnd-row 63)) 65 (dbt/make-dbrow 65 (vec (dbt/DbInt 999))))))
+    (and (fx= (len (cd/packedchunk-data pc8)) 224)
+         (fx= (cd/packed-chunk-bytes pc8) 608)
+         (fx= (cd/count-chunks-rows (put (put (map) 0 (bnd-cv 0 0 2)) 1 (bnd-cv 64 0 2))) 6)
+         (bind (was live) (cd/count-cid-live 1 (bnd-delta 64 70 (map)) (map))
+           (and (not was) (fx= live 7)))
+         (bind (c p b s) (cd/flush-dirty-chunks (bnd-delta 0 7 (map)) (map) (map) 0 (list 0 1 2 3 4 5 6 7))
+           (and (has c 0) (has p 0) (fx= b 1184) (fx= s 0)))
+         (bind (c p b s) (cd/flush-dirty-chunks delta1 (put (map) 1 old1) (map) 576 (list 65))
+           (and (has c 1) (equal (vec-ref (get c 1) 1) (dbt/make-dbrow 65 (vec (dbt/DbInt 999))))
+                (equal (vec-ref (get c 1) 0) (bnd-row 64)) (fx= b 576) (fx= s 576) (not (has p 1))))
+         (let (((cv (!vec (? dbt/DbRow))) (bnd-cv! 64 0 7)))
+           (bind (sparse c dirty)
+               (cd/flush-open-cid 1 cv nil 8 1 (put (bnd-delta 64 71 (map)) 200 (bnd-row 200)) (map) nil)
+             (and (has c 1) (equal sparse (put (map) 200 (bnd-row 200))) (equal dirty (list (cons 1 1)))))))))
+
+;; Finalizing packs a new chunk from a zero charge, packs an existing one at exactly eight touches
+;; however those touches arrived, and a flush that drops a chunk below the packing floor leaves no
+;; stale packed companion behind.
+(def- bnd-finalize () -> bool
+  (let* ((cv8 (bnd-cv 0 0 7)) (pc8 (bnd-pc cv8))
+         (orig (put (map) 0 cv8))
+         (fin (lambda ((dirty (list (pair i64 i64)))) -> (values (map i64 cd/PackedChunk) i64 i64)
+                (cd/finalize-chunk-packs orig (map) orig (map) 576 dirty))))
+    (and (bind (p b s) (cd/finalize-chunk-packs (map) (map) orig (map) 0 (list (cons 0 1)))
+           (and (has p 0) (fx= b 1184) (fx= s 0)))
+         (bind (p b s) (fin (list (cons 0 8)))
+           (and (has p 0) (fx= b 1184) (fx= s 576)))
+         (bind (p b s) (fin (list (cons 0 7)))
+           (and (not (has p 0)) (fx= b 576) (fx= s 576)))
+         (bind (p b s) (fin (list (cons 0 4) (cons 0 4)))
+           (and (has p 0) (fx= b 1184) (fx= s 576)))
+         (bind (c p b s) (cd/flush-dirty-chunks (map) orig (put (map) 0 pc8) 1184 (list 7))
+           (and (has c 0) (null (vec-ref (get c 0) 7)) (not (has p 0)) (fx= b 576) (fx= s 1184))))))
+
 ;; Run the listed groups, then wire boundaries and guard pins. Return 0 or the first failing group index.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
   (cond ((null groups) (cond ((not (and (g-wire-boundaries) (g-header-golden-bytes))) i)
                              ((not (g-codec-guard-pins)) (fx+ i 1))
+                             ((not (and (bnd-wire) (bnd-checkpoint) (bnd-fast))) (fx+ i 2))
+                             ((not (and (bnd-chunks) (bnd-finalize))) (fx+ i 3))
                              (t 0)))
         (((car groups)) (run-groups (cdr groups) (fx+ i 1)))
         (t i)))

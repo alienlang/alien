@@ -15,7 +15,7 @@
 (import db_mobile.step_local :as loc)
 (import db_mobile.step_search :as sstep)
 (import db_mobile.step_full :as fstep)
-(import validate_test_mods.validate_shared :only (col no-limit sync-tbl))
+(import validate_test_mods.validate_shared :only (col no-limit sync-tbl rep-byte))
 
 
 ;; Build a local table with id, nidx ordered indexes on id, and extra local structs.
@@ -176,6 +176,69 @@
          (fx= (pr/msg-code (dec (fstep/fullstepout-resp f1))) 0)
          (err-is dim (sc/STATUS-BAD-REQUEST) "adms: query vector dimension invalid"))))
 
+;; A one-column local table, distinct only by the identity a check gives it.
+(def- bnd-tbl ((tid i64) (name str)) -> v/MobileTable
+  (v/make-mobiletable (dbt/make-tableschema tid name 1 "id" (list (col "id" 'i64 nil)) nil 'local)
+    (vec 1) (vec (no-limit)) (v/SyncLocal) nil 0))
+
+;; Boolean and real columns carry different worst-case widths, limit constructors leave the fields
+;; they don't use at zero, and a boolean column needs no byte limit on migration.
+(def- bnd-widths () -> bool
+  (let* ((synced (lambda ((name str) (ty sym)) -> v/MobileTable
+                   (v/make-mobiletable
+                     (dbt/make-tableschema 1 "t" 1 "id" (list (col "id" 'i64 nil) (col name ty t)) nil 'row)
+                     (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncRow) nil 0))))
+    (and (equal (v/table-worst-row-bytes (synced "flag" 'bool)) (res/Ok 49))
+         (equal (v/table-worst-row-bytes (synced "score" 'f64)) (res/Ok 56))
+         (equal (v/col-limit-none) (v/make-collimit nil 0 nil 0 0))
+         (equal (v/col-limit-bytes 8) (v/make-collimit t 8 nil 0 0))
+         (equal (v/col-limit-int-range -5 9) (v/make-collimit nil 0 t -5 9))
+         (v/mig-col-limit-ok-p (col "flag" 'bool t) (no-limit))
+         (not (v/mig-col-limit-ok-p (col "body" 'str t) (no-limit))))))
+
+;; The names of the tables, in order.
+(def- bnd-names ((ts (list v/MobileTable))) -> (list str)
+  (if (null ts) nil (cons (dbt/tableschema-name (v/mobiletable-schema (car ts))) (bnd-names (cdr ts)))))
+
+;; The local-structure cap is cumulative even when the table that crosses it carries structures of
+;; both kinds. A repeated column name is still a duplicate whatever bucket its byte sum lands in,
+;; and inserting a table beside its own id puts the new one first.
+(def- bnd-schema-edges () -> bool
+  (let* ((dup (v/make-mobiletable
+                (dbt/make-tableschema 1 "t" 1 "id"
+                  (list (col "id" 'i64 nil) (col "pp" 'i64 t) (col "pp" 'i64 t)) nil 'local)
+                (vec 1 2 3) (vec (no-limit) (no-limit) (no-limit)) (v/SyncLocal) nil 0)))
+    (and (fx= (err-code (v/validate-schema (list (mk-indexed-local 1 "t1" 0 61)
+                                                  (mk-indexed-local 2 "t2" 2 1)))) 0)
+         (fx= (err-code (v/validate-schema (list (mk-indexed-local 1 "t1" 0 62)
+                                                  (mk-indexed-local 2 "t2" 2 1)))) 22)
+         (fx= (err-code (v/validate-table dup)) 10)
+         (equal (bnd-names (v/insert-table-by-id (bnd-tbl 5 "b") (list (bnd-tbl 5 "a")) nil)) (list "b" "a"))
+         (equal (bnd-names (v/insert-table-by-id (bnd-tbl 5 "b")
+                         (list (bnd-tbl 1 "a") (bnd-tbl 9 "c")) nil)) (list "a" "b" "c")))))
+
+;; The replicated bytes name the primary key by its column id, even when the key isn't the first
+;; column, and a row that fills the size cap exactly with a boolean and a null in it passes while
+;; one more byte doesn't.
+(def- bnd-fingerprint-and-cap () -> bool
+  (let* ((late-pk (v/make-mobiletable
+                    (dbt/make-tableschema 7 "t" 1 "id"
+                      (list (col "a" 'i64 nil) (col "b" 'i64 nil) (col "id" 'i64 nil)) nil 'row)
+                    (vec 10 20 30) (vec (no-limit) (no-limit) (no-limit)) (v/SyncRow) nil 0))
+         (big-tbl (v/make-mobiletable
+                    (dbt/make-tableschema 1 "t" 1 "id"
+                      (list (col "id" 'i64 nil) (col "flag" 'bool nil) (col "n" 'i64 t) (col "blob" 'bytes t))
+                      nil 'local)
+                    (vec 1 2 3 4) (vec (no-limit) (no-limit) (no-limit) (no-limit)) (v/SyncLocal) nil 0))
+         (blob (rep-byte 120 1048545))
+         (row (lambda ((b str)) -> dbt/DbRow
+                (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbBool t) (dbt/DbNull) (dbt/DbBytes b))))))
+    (and (match (v/replicated-schema-bytes (list late-pk))
+           ((res/Ok raw) (and (fx= (bytes-u32-at raw 12) 7) (fx= (bytes-u32-at raw 17) 30)))
+           ((res/Err _) nil))
+         (fx= (err-code (v/validate-row big-tbl (row blob))) 0)
+         (fx= (err-code (v/validate-row big-tbl (row (cat blob "x")))) 27))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (cond ((not (g-names)) 1) ((not (g-errors)) 2) ((not (g-schema-valid)) 3) ((not (g-schema-reject)) 4)
@@ -187,4 +250,6 @@
         ((not (g-row-limits-and-shape)) 20) ((not (g-hash-index-types)) 21)
         ((not (g-validate-guard-pins)) 22)
         ((not (g-upper-validate)) 23) ((not (g-upper-local)) 24)
-        ((not (g-upper-search-full)) 25) (t 0)))
+        ((not (g-upper-search-full)) 25)
+        ((not (and (bnd-widths) (bnd-schema-edges))) 26)
+        ((not (bnd-fingerprint-and-cap)) 27) (t 0)))

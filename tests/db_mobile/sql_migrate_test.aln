@@ -325,6 +325,122 @@
                 (equal (sm/group-rows-multi rows (list 0) nil)
                        (list (group 5 (vec)) (group 4 (vec)) (group 3 (vec)) (group 2 (vec)) (group 1 (vec)))))))))
 
+;; n copies of the id projection, comma separated.
+(def- bnd-ids ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (bnd-ids (fx- n 1) (strbuf-push-str! sb (if (fx= n 1) "id" "id,")))))
+
+;; The direct aggregate and grouping entry points keep MIN and MAX apart in either arrival order,
+;; count only the values a column really has, and preserve every part of a three-column key.
+(def- bnd-groups () -> bool
+  (let ((rows (list (vec (dbt/DbInt 5)) (vec (dbt/DbInt 9)) (vec (dbt/DbInt 2)) (vec (dbt/DbNull)))))
+    (and (chk "direct MIN and MAX"
+              (equal (sm/group-rows-multi rows nil (list (sm/SqlAggMin 0) (sm/SqlAggMax 0)))
+                     (list (sm/make-sqlgrouprow (vec) (vec (dbt/DbInt 2) (dbt/DbInt 9))))))
+         (chk "COUNT of column zero skips its nulls"
+              (equal (sm/group-rows-multi
+                       (list (vec (dbt/DbNull) (dbt/DbInt 1)) (vec (dbt/DbInt 7) (dbt/DbInt 1))
+                             (vec (dbt/DbNull) (dbt/DbInt 1)))
+                       (list 1) (list (sm/SqlAggCount 0) (sm/SqlAggCount -1)))
+                     (list (sm/make-sqlgrouprow (vec (dbt/DbInt 1)) (vec (dbt/DbInt 1) (dbt/DbInt 3))))))
+         (chk "three-column group keys keep their places"
+              (equal (sm/group-rows-multi
+                       (list (vec (dbt/DbInt 1) (dbt/DbInt 2) (dbt/DbInt 3))
+                             (vec (dbt/DbInt 1) (dbt/DbInt 2) (dbt/DbInt 4))
+                             (vec (dbt/DbInt 1) (dbt/DbInt 2) (dbt/DbInt 3)))
+                       (list 0 1 2) (list (sm/SqlAggCount -1)))
+                     (list (sm/make-sqlgrouprow (vec (dbt/DbInt 1) (dbt/DbInt 2) (dbt/DbInt 3)) (vec (dbt/DbInt 2)))
+                           (sm/make-sqlgrouprow (vec (dbt/DbInt 1) (dbt/DbInt 2) (dbt/DbInt 4))
+                                                (vec (dbt/DbInt 1)))))))))
+
+;; Three projected columns come back with their labels in SELECT order, a query without ORDER BY
+;; keeps scan order, and ORDER BY still sorts when it names the first output column.
+(def- bnd-projection-and-order () -> bool
+  (let ((snap (en/engine-pub-snap (mk-seeded-engine))))
+    (and (chk "three columns and their labels"
+              (expect (res/Ok r) (sm/sql-exec-snap snap "SELECT oid, uid, amount FROM orders WHERE oid = 10" 1000)
+                (and (equal (sm/sqlresult-cols r) (vec "oid" "uid" "amount"))
+                     (equal (sm/sqlresult-rows r) (list (vec (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 100)))))))
+         (chk "aggregate labels"
+              (expect (res/Ok r) (sm/sql-exec-snap snap "SELECT SUM(amount), MIN(amount), MAX(amount) FROM orders" 1000)
+                (and (equal (sm/sqlresult-cols r) (vec "SUM(amount)" "MIN(amount)" "MAX(amount)"))
+                     (equal (sm/sqlresult-rows r) (list (vec (dbt/DbInt 740) (dbt/DbInt 40) (dbt/DbInt 300)))))))
+         (chk "no ORDER BY keeps scan order"
+              (query-rows-p snap "SELECT amount FROM orders" rows (equal rows (id-rows (list 100 250 40 300 50) nil))))
+         (chk "ORDER BY the first grouped column, descending"
+              (query-rows-p snap "SELECT uid, COUNT(*) FROM orders GROUP BY uid ORDER BY uid DESC" rows
+                (equal rows (list (vec (dbt/DbInt 3) (dbt/DbInt 2)) (vec (dbt/DbInt 2) (dbt/DbInt 1))
+                                  (vec (dbt/DbInt 1) (dbt/DbInt 2))))))
+         (chk "the second group key projects its own column"
+              (query-rows-p snap "SELECT region, tier, COUNT(*) FROM users GROUP BY region, tier" rows
+                (equal rows (list (vec (dbt/DbText "us") (dbt/DbText "pro") (dbt/DbInt 1))
+                                  (vec (dbt/DbText "us") (dbt/DbText "free") (dbt/DbInt 1))
+                                  (vec (dbt/DbText "eu") (dbt/DbText "pro") (dbt/DbInt 1)))))))))
+
+;; The tokenizer takes the letters and digits at its edges and nothing beside them, a malformed
+;; aggregate is a syntax error rather than a bad expression, an unknown WHERE column stays unknown,
+;; and the projection cap is inclusive.
+(def- bnd-parser () -> bool
+  (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
+         (wide (lambda ((n i64)) -> str (cat "SELECT " (cat (bnd-ids n (strbuf-new 1024)) " FROM users")))))
+    (and (chk "z is a column name, not a syntax error" (sql-error-p snap "SELECT z FROM users" 1000 3))
+         (chk "@ is not a token" (sql-error-p snap "SELECT @ FROM users" 1000 1))
+         (chk "9.5 is a real literal" (sql-count-p snap "SELECT id FROM users WHERE id = 9.5" 1000 0))
+         (chk "COUNT without its closing parenthesis" (sql-error-p snap "SELECT COUNT ( id FROM users" 1000 1))
+         (chk "unknown WHERE column" (sql-error-p snap "SELECT id FROM users WHERE bogus = 'pro'" 1000 3))
+         (chk "256 projections run" (sql-count-p snap (wide 256) 1000 3))
+         (chk "257 projections exceed the budget" (sql-error-p snap (wide 257) 1000 4)))))
+
+;; A join column just past the end of either table is unknown even when both tables are empty, one
+;; unknown side of a join condition is enough to refuse it, and a row budget of one is still a budget.
+(def- bnd-joins-and-budgets () -> bool
+  (let* ((empty (en/engine-pub-snap
+                  (en/createresult-engine (create (mk-test-tables) 1 2 "SALT0009" "eng-create-empty"))))
+         (snap (en/engine-pub-snap (mk-seeded-engine))))
+    (and (chk "left join column past the end"
+              (error-code-p 3 (sm/join-tables-equi empty 1 3 2 0 100) sm/sql-err-code))
+         (chk "right join column past the end"
+              (error-code-p 3 (sm/join-tables-equi empty 1 0 2 3 100) sm/sql-err-code))
+         (chk "empty join inside the tables" (expect (res/Ok rs) (sm/join-tables-equi empty 1 0 2 1 100) (null rs)))
+         (chk "one unknown side of JOIN ON"
+              (sql-error-p snap "SELECT oid FROM users JOIN orders ON bogus = users.id" 1000 3))
+         (chk "a budget of one row" (sql-count-p empty "SELECT id FROM users" 1 0))
+         (chk "a budget of no rows" (sql-error-p empty "SELECT id FROM users" 0 4)))))
+
+;; Every aggregate lane has to stay finite, including the ones behind the first. A filtered sort on
+;; a real column keeps its rows, COUNT(*) counts rows even when the first column can be null, and
+;; migration errors keep the code of the mistake that caused them.
+(def- bnd-reals-and-migrations () -> bool
+  (let* ((none (val/col-limit-none))
+         (top (bits->f64 9218868437227405311))
+         (reals (local-table 1 "t" "id" (vec 1 2 3)
+                  (list (col "id" 'i64 nil) (col "a" 'f64 nil) (col "b" 'f64 nil)) (vec none none none)))
+         (notes (local-table 1 "n" "id" (vec 1 2)
+                  (list (col "note" 'str t) (col "id" 'i64 nil)) (vec (val/col-limit-bytes 32) none)))
+         (snap (en/engine-pub-snap
+                 (commit-ops (en/createresult-engine (create (list reals) 1 2 "SALT0010" "eng-create-reals"))
+                   (list (put-row 1 1 (dbt/DbReal 2.0) (dbt/DbReal top))
+                         (put-row 1 2 (dbt/DbReal 1.0) (dbt/DbReal top))))))
+         (nsnap (en/engine-pub-snap
+                  (commit-ops (en/createresult-engine (create (list notes) 1 2 "SALT0011" "eng-create-notes"))
+                    (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbNull) (dbt/DbInt 1))))
+                          (cd/OpPut 1 (dbt/make-dbrow 2 (vec (dbt/DbText "x") (dbt/DbInt 2))))))))
+         (op (add-column 1 "note" 4)))
+    (and (chk "the second sum can't overflow quietly" (sql-error-p snap "SELECT SUM(a), SUM(b) FROM t" 1000 5))
+         (chk "the first sum alone is fine"
+              (query-rows-p snap "SELECT SUM(a) FROM t" rows (equal rows (list (vec (dbt/DbReal 3.0))))))
+         (chk "filtered sort on a real column"
+              (query-rows-p snap "SELECT id, a FROM t WHERE id >= 1 ORDER BY a" rows
+                (equal rows (list (vec (dbt/DbInt 2) (dbt/DbReal 1.0)) (vec (dbt/DbInt 1) (dbt/DbReal 2.0))))))
+         (chk "COUNT(*) with a nullable first column"
+              (query-rows-p nsnap "SELECT COUNT(*) FROM n" rows (equal rows (list (vec (dbt/DbInt 2))))))
+         (chk "COUNT(note) still skips the null"
+              (query-rows-p nsnap "SELECT COUNT(note) FROM n" rows (equal rows (list (vec (dbt/DbInt 1))))))
+         (chk "engine migration error code" (fx= (sm/mig-err-code (sm/MigEngineErr (en/EngInvalidState))) 3))
+         (chk "version one twice is non-monotonic"
+              (error-code-p 2 (sm/migrate-validate-plan (list (step 1 "a" op) (step 1 "b" (add-column 1 "age" 5))))
+                            sm/mig-err-code)))))
+
 ;; Give migration failures distinct result codes to identify regressions and mutation kills.
 (def- migration-resume-tests () -> i64
   (let* ((cr (create (mk-test-tables) 1 2 "SALT0001" "eng-create"))
@@ -367,4 +483,6 @@
      24)
     ((not (g9-mutation-gaps)) 30)
     ((not (sql-clause-and-agg-gaps)) 31)
+    ((not (and (bnd-groups) (bnd-projection-and-order) (bnd-parser))) 32)
+    ((not (and (bnd-joins-and-budgets) (bnd-reals-and-migrations))) 33)
     (t (migration-resume-tests))))
