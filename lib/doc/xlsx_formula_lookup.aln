@@ -282,7 +282,8 @@
   ;; Sparse VLOOKUP, HLOOKUP, INDEX, MATCH (column/row indexed, budget-checked, C1-clamped)
   ;; ---------------------------------------------------------------------------
 
-  ;; Binary search sorted cells[lo..hi) for the first cell that does not order as bef (-1 ascending, 1 descending)
+  ;; Binary search sorted cells[lo..hi) for the first cell past needle: one that neither orders as bef (-1 ascending,
+  ;; 1 descending) nor equals it, so the cell before it is the last of any duplicates, as Excel returns.
   ;; against needle, or -2 for a value that is not comparable, or -3 for a spent budget.
   (def- approx-bsearch ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (lo i64) (hi i64)
                         (needle t/XlsxCellVal) (bef i64) (vrem i64)) -> (values i64 i64)
@@ -292,7 +293,7 @@
       (t (let* ((mid (fxshr (fx+ lo hi) 1)) (c (family-cmp (cell-live-val ctx sidx (at cells mid)) needle)))
            (cond
              ((fx>= c 2) (values -2 (fx- vrem 1)))
-             ((fx= c bef) (approx-bsearch ctx sidx cells (fx+ mid 1) hi needle bef (fx- vrem 1)))
+             ((or (fx= c bef) (fx= c 0)) (approx-bsearch ctx sidx cells (fx+ mid 1) hi needle bef (fx- vrem 1)))
              (t (approx-bsearch ctx sidx cells lo mid needle bef (fx- vrem 1))))))))
 
   ;; Resolve sorted approximate lookup in cells[st..end): >=0 matched index, -1 #N/A, -2 fallback to linear, -3 #NUM!.
@@ -305,10 +306,11 @@
                (v2 (if in (fx- v1 1) v1)))
           (cond
             ((fx>= c 2) (values -2 v2))
-            ((fx= c 0) (values lb v2))
+            ((fx= c 0) (values -2 v2))
             ((fx<= lb st) (values -1 v2))
             ((fx<= v2 0) (values -3 -1))
-            ((fx= (family-cmp (cell-live-val ctx sidx (at cells (fx- lb 1))) needle) bef) (values (fx- lb 1) (fx- v2 1)))
+            ((let ((pc (family-cmp (cell-live-val ctx sidx (at cells (fx- lb 1))) needle))) (or (fx= pc bef) (fx= pc 0)))
+             (values (fx- lb 1) (fx- v2 1)))
             (t (values -2 v2)))))))
 
   ;; Scan the line from cells[i] for the first exact match of a needle with wc-class wc, needle-head head and pl bytes.
@@ -330,19 +332,18 @@
                          (hit (values i nv))
                          (t (exact-scan ctx sidx cells (fx+ i 1) n lr lc needle wc head pl nv)))))))))))))
 
-  ;; Scan the line from cells[i] for the first value equal to needle, or the last one before it that orders as bef.
+  ;; Scan the line from cells[i] for the last value equal to needle or before it that orders as bef, as Excel does.
   ;; Values that are not comparable are skipped. Returns the cell index, -1 for #N/A or -3 for #NUM!.
   (def- line-scan ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64) (lr i64) (lc i64)
                    (needle t/XlsxCellVal) (bef i64) (best i64) (vrem i64)) -> (values i64 i64)
     (cond
-      ((fx<= vrem 0) (values -3 -1))
       ((fx>= i n) (values best vrem))
+      ((fx<= vrem 0) (values -3 -1))
       (t (let ((cell (at cells i)))
            (if (or (fx> (t/xlsxcell-row cell) lr) (fx> (t/xlsxcell-col cell) lc)) (values best vrem)
              (let ((c (family-cmp (cell-live-val ctx sidx cell) needle)) (nv (fx- vrem 1)))
                (cond
-                 ((fx= c 0) (values i nv))
-                 ((or (fx>= c 2) (fx= c bef))
+                 ((or (fx>= c 2) (fx= c bef) (fx= c 0))
                   (line-scan ctx sidx cells (fx+ i 1) n lr lc needle bef (if (fx>= c 2) best i) nv))
                  (t (values best nv)))))))))
 
