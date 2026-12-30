@@ -2,12 +2,17 @@
 ;;; tests/os/hal/run_os_hal_all.aln -- parallel runner of the HW-HAL suites (make test-os-hal)
 ;;;
 ;;; Runs three stages from the repository root and stops at the first one with a failure:
-;;;   1. The pure --caps none build of every HAL module, hal_types.aln with --strict-types too.
-;;;   2. The independent HAL suites and the benchmark --check, longest first.
+;;;   1. The pure --caps none build of every HAL module, hal_types.aln with --strict-types too, beside the driver
+;;;      sources of the four stage-2 suites that compile the whole compiler (see driver-suites).
+;;;   2. The independent HAL suites and the benchmark --check, longest first. Those four suites run one driver
+;;;      built between the stages from the compiler, the Alien-S OS selftest and all four driver sources, instead
+;;;      of compiling the compiler once each; the driver build gets the pool's worker count because nothing else
+;;;      runs then, and each suite checks that the binary reports the SHA-256 of the exact source it would have
+;;;      compiled on its own. A COMPILER override turns sharing off, since only some suites honor it.
 ;;;   3. The modularity suite, which runs its own pool of probe builds.
 ;;; Stages 1 and 2 use one sh/run-parallel pool each. Every job is reported in list order with its exit status and
 ;;; output, also after a timeout; a nonzero status or a missing result fails the run. The lists are fixed here, so no
-;;; variable can drop a check. Limits of 300 s, 900 s and 3600 s apply when a timeout tool exists.
+;;; variable can drop a check. Limits of 300 s, 600 s for the driver, 900 s and 3600 s apply when a timeout tool exists.
 ;;; Usage: run_os_hal_all.aln [--jobs N] [--require-a64-user] [--require-a64-link]
 ;;; N (default $OS_HAL_JOBS, else 4) is a positive integer, clamped to 64 (sh/run-parallel uses at most 16 workers). The
 ;;; --require flags go to the AArch64 capstone suite and the Linux system-call suite. Any other argument is an error.
@@ -41,6 +46,19 @@
         "tests/os/hal/run_os_hal_core_test.aln" "tests/os/linux/test_linux_sys.aln"
         "tests/os/run_os_linux_a64_static_test.aln"))
 
+;; Stage-2 suites whose driver compiles the whole compiler, as (vec name path): the leaf, capstone, brokers and
+;; benchmark-check suites append their own source after build/xa_compiler_all.aln and tests/alien_s_os_selftest.aln,
+;; and none of their driver names collide, so one binary can carry all four.
+(def- driver-suites () -> (list any)
+  (list (vec "leaf" "tests/os/hal/run_os_hal_leaf_test.aln")
+        (vec "capstone" "tests/os/hal/run_os_hal_capstone_a64_test.aln")
+        (vec "brokers" "tests/os/hal/run_alienhal_brokers_test.aln")
+        (vec "bench" "bench/alien_os/alienhal_bench.aln")))
+
+;; True iff p is one of the driver suites xs.
+(def- driver-suite-in ((p str) (xs (list any))) -> bool
+  (cond ((null xs) nil) ((equal p (at (car xs) 1)) t) (t (driver-suite-in p (cdr xs)))))
+
 ;; The suite of stage 3.
 (def- modularity-suite () -> str
   "tests/os/hal/run_os_hal_modularity_test.aln")
@@ -51,16 +69,20 @@
           (if (equal m "lib/os/hal_mods/hal_types.aln") (list "--strict-types") nil)
           (list "--lib-dir" "lib" "--file" m "--bin" out)))
 
-;; Run command of suite p; a64 holds the flags of the suites that run AArch64 programs.
-(def- suite-argv ((p str) (a64 (list str))) -> (list str)
+;; Run command of suite p; a64 holds the flags of the suites that run AArch64 programs, and driver, when it is not
+;; "", is the shared driver binary of the driver suites.
+(def- suite-argv ((p str) (a64 (list str)) (driver str)) -> (list str)
   (let ((base (list "build/alien-run" "--lib-dir" "lib")))
-    (cond ((equal p "bench/alien_os/alienhal_bench.aln") (append base (list p "--check")))
-          ((equal p "tests/os/run_os_linux_a64_static_test.aln") (append base (list p "--tls-only")))
-          ((or (equal p "tests/os/hal/run_os_hal_leaf_test.aln") (equal p "tests/os/hal/run_os_hal_core_test.aln"))
-           (append base (list p)))
-          ((or (equal p "tests/os/hal/run_os_hal_capstone_a64_test.aln") (equal p "tests/os/linux/test_linux_sys.aln"))
-           (append base (list "--lib-dir" "tests/os" p) a64))
-          (t (append base (list "--lib-dir" "tests/os" p))))))
+    (append (cond ((equal p "bench/alien_os/alienhal_bench.aln") (append base (list p "--check")))
+                  ((equal p "tests/os/run_os_linux_a64_static_test.aln") (append base (list p "--tls-only")))
+                  ((or (equal p "tests/os/hal/run_os_hal_leaf_test.aln") (equal p "tests/os/hal/run_os_hal_core_test.aln"))
+                   (append base (list p)))
+                  ((or (equal p "tests/os/hal/run_os_hal_capstone_a64_test.aln") (equal p "tests/os/linux/test_linux_sys.aln"))
+                   (append base (list "--lib-dir" "tests/os" p) a64))
+                  (t (append base (list "--lib-dir" "tests/os" p))))
+            (if (and (not (equal driver "")) (driver-suite-in p (driver-suites)))
+              (list "--hal-driver" driver)
+              nil))))
 
 ;; sh/run-parallel specs of stage 1, with the list index as id and one binary per index in tmp.
 (def- module-specs ((ms (list str)) (tmp str) (env (list any)) (secs any) (i i64) (acc (list any))) -> (list any)
@@ -68,10 +90,29 @@
     (module-specs (cdr ms) tmp env secs (fx+ i 1)
                   (cons (vec i (module-argv (car ms) (sh/path-join tmp (cat "os_" (str i) ".bin"))) env nil secs) acc))))
 
+;; Where driver suite name writes its driver source in tmp.
+(def- driver-src-path ((tmp str) (name str)) -> str
+  (sh/path-join tmp (cat "hal_driver_" name ".aln")))
+
+;; sh/run-parallel specs asking xs for their driver sources, with ids from i.
+(def- driver-src-specs ((xs (list any)) (tmp str) (env (list any)) (secs any) (i i64) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc)
+    (driver-src-specs (cdr xs) tmp env secs (fx+ i 1)
+                      (cons (vec i (append (suite-argv (at (car xs) 1) nil "")
+                                           (list "--hal-driver-src" (driver-src-path tmp (at (car xs) 0))))
+                                 env nil secs) acc))))
+
+;; Report labels of the driver suites xs.
+(def- driver-src-labels ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (driver-src-labels (cdr xs) (cons (cat (at (car xs) 1) " (driver source)") acc))))
+
 ;; sh/run-parallel specs of stage 2, with the list index as id.
-(def- suite-specs ((ps (list str)) (a64 (list str)) (env (list any)) (secs any) (i i64) (acc (list any))) -> (list any)
+(def- suite-specs ((ps (list str)) (a64 (list str)) (driver str) (env (list any)) (secs any) (i i64) (acc (list any)))
+    -> (list any)
   (if (null ps) (reverse acc)
-    (suite-specs (cdr ps) a64 env secs (fx+ i 1) (cons (vec i (suite-argv (car ps) a64) env nil secs) acc))))
+    (suite-specs (cdr ps) a64 driver env secs (fx+ i 1)
+                 (cons (vec i (suite-argv (car ps) a64 driver) env nil secs) acc))))
 
 ;; Text x without its final newline, which print and print-err add back.
 (def- chomp ((x str)) -> str
@@ -98,26 +139,82 @@
 
 ;; Run stage 3 with jobs workers and report it.
 (def- run-modularity ((jobs i64) (timed bool)) -> bool (!io !fs-ro !exec)
-  (let* ((p (modularity-suite)) (argv (append (suite-argv p nil) (list "--jobs" (str jobs))))
+  (let* ((p (modularity-suite)) (argv (append (suite-argv p nil "") (list "--jobs" (str jobs))))
          (r (if timed (sh/exec-timeout 3600 nil argv "") (sh/exec-cmd argv ""))))
     (report-one p (str (at r 0)) (at r 1) (at r 2))))
 
+;; The driver sources xs wrote in tmp, in list order.
+(def- driver-extras ((tmp str) (xs (list any)) (acc (list str))) -> (list str) !fs-ro
+  (if (null xs) (reverse acc)
+    (driver-extras tmp (cdr xs) (cons (read-file (driver-src-path tmp (at (car xs) 0))) acc))))
+
+;; Sources xs joined with a newline after each one.
+(def- driver-joined ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (driver-joined (cdr xs) (cat acc (car xs) "\n"))))
+
+;; One definition per driver suite reporting the SHA-256 of prefix plus that suite's own source, which is the
+;; exact source the suite compiles when it runs on its own.
+(def- driver-hash-defs ((prefix str) (xs (list any)) (extras (list str)) (acc str)) -> str
+  (if (or (null xs) (null extras)) acc
+    (driver-hash-defs prefix (cdr xs) (cdr extras)
+                      (cat acc "(def xa-hal-driver-" (at (car xs) 0) "-sha () \""
+                           (s/bytes-to-hex (sha256 (cat prefix (car extras)))) "\")\n"))))
+
+;; Build the shared driver in tmp and report it as one job; true iff its status file says the build passed. The
+;; binary goes away before the build and again on failure, so its presence never proves anything. Nothing else
+;; runs now, so the compiler gets as many workers as the pools use unless the caller sets ALIEN_POOL_MAX_WORKERS.
+(def- build-driver ((tmp str) (jobs i64) (timed bool)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((prefix (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
+                                     (read-file "tests/alien_s_os_selftest.aln") "\n")))
+         (extras (driver-extras tmp (driver-suites) nil))
+         (src (sh/path-join tmp "hal_driver.aln"))
+         (bin (sh/path-join tmp "hal_driver.elf"))
+         (status (sh/path-join tmp "hal_driver.status"))
+         (env (if (null (sh/getenv "ALIEN_POOL_MAX_WORKERS"))
+                (list (cons "ALIEN_POOL_MAX_WORKERS" (str (if (fx> jobs 16) 16 jobs))))
+                nil))
+         (argv (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                     "--aln-file-arg" src "--out-elf" bin)))
+    (write-file src (cat prefix (driver-joined extras "") (driver-hash-defs prefix (driver-suites) extras "")))
+    (sh/exec-cmd (list "rm" "-f" bin status) "")
+    (let* ((r (if timed (sh/exec-timeout 600 env argv "") (sh/exec-env env argv "")))
+           (ok (fx= (at r 0) 0)))
+      (if (not ok) (sh/exec-cmd (list "rm" "-f" bin) ""))
+      (write-file status (if ok "OK\n" "FAIL\n"))
+      (and (report-one "shared HAL driver" (str (at r 0)) (at r 1) (at r 2))
+           (equal (read-file status) "OK\n")))))
+
 ;; Run the stages in order until one fails: "" when all pass, else which failed and which did not run. More than one job
-;; already fills the CPUs, so each compiler then runs single-threaded unless the caller sets ALIEN_POOL_MAX_WORKERS, even
-;; to an empty string.
-(def- run-stages ((jobs i64) (a64 (list str))) -> str (!io !fs-ro !exec !actors !try)
+;; already fills the CPUs, so each pooled compiler then runs single-threaded unless the caller sets
+;; ALIEN_POOL_MAX_WORKERS, even to an empty string. Stages 1 and 2 share one temp directory, which also holds the
+;; shared driver; a non-empty COMPILER override skips the driver, because only some driver suites honor it and a
+;; shared binary would quietly change which compiler checked the others.
+(def- run-stages ((jobs i64) (a64 (list str))) -> str (!io !fs-ro !fs !exec !actors !try)
   (let* ((timed (not (null (sh/find-timeout))))
+         (shared (equal (sh/getenv-or "COMPILER" "") ""))
          (env (if (and (fx> jobs 1) (null (sh/getenv "ALIEN_POOL_MAX_WORKERS")))
                 (list (cons "ALIEN_POOL_MAX_WORKERS" "1"))
-                nil)))
-    (cond ((not (sh/with-temp-dir "alien-hal-pure"
-                  (lambda ((tmp str)) -> bool
-                    (let ((specs (module-specs (pure-modules) tmp env (if timed 300 nil) 0 nil)))
-                      (report-all (pure-modules) (by-index (sh/run-parallel jobs specs) (map)) 0 t)))))
-           "stage 1 (modules) failed; stages 2 (suites) and 3 (modularity) not run")
-          ((not (let ((specs (suite-specs (suites) a64 env (if timed 900 nil) 0 nil)))
-                  (report-all (suites) (by-index (sh/run-parallel jobs specs) (map)) 0 t)))
-           "stage 2 (suites) failed; stage 3 (modularity) not run")
+                nil))
+         (early (sh/with-temp-dir "alien-hal-pure"
+                  (lambda ((tmp str)) -> str
+                    (let ((driver (if shared (sh/path-join tmp "hal_driver.elf") "")))
+                      (cond ((not (let* ((n (length (pure-modules)))
+                                         (specs (append (if shared
+                                                          (driver-src-specs (driver-suites) tmp env (if timed 300 nil) n nil)
+                                                          nil)
+                                                        (module-specs (pure-modules) tmp env (if timed 300 nil) 0 nil)))
+                                         (rs (by-index (sh/run-parallel jobs specs) (map)))
+                                         (mods (report-all (pure-modules) rs 0 t))
+                                         (srcs (or (not shared) (report-all (driver-src-labels (driver-suites) nil) rs n t))))
+                                    (and mods srcs)))
+                             "stage 1 (modules) failed; stages 2 (suites) and 3 (modularity) not run")
+                            ((and shared (not (build-driver tmp jobs timed)))
+                             "the shared HAL driver failed to build; stages 2 (suites) and 3 (modularity) not run")
+                            ((not (let ((specs (suite-specs (suites) a64 driver env (if timed 900 nil) 0 nil)))
+                                    (report-all (suites) (by-index (sh/run-parallel jobs specs) (map)) 0 t)))
+                             "stage 2 (suites) failed; stage 3 (modularity) not run")
+                            (t "")))))))
+    (cond ((not (equal early "")) early)
           ((not (run-modularity jobs timed)) "stage 3 (modularity) failed")
           (t ""))))
 
@@ -133,7 +230,7 @@
         (t (vec (cat "unknown argument: " (car args)) "" nil))))
 
 ;; CLI entrypoint.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
   (let* ((p (parse-args (cdr (sys-argv)) "" nil)) (env-jobs (sh/getenv-or "OS_HAL_JOBS" ""))
          (text (cond ((not (equal (at p 1) "")) (at p 1)) ((equal env-jobs "") "4") (t env-jobs)))
          (n (s/parse-pos-int text)))

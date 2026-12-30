@@ -10,6 +10,9 @@
 ;;; Usage:
 ;;;   bench/alien_os/alienhal_bench.aln          (full benchmark run, writes JSON + SVGs)
 ;;;   bench/alien_os/alienhal_bench.aln --check  (fast schema, XML/SVG, S2 leaf & Alien/C parity gate)
+;;;   --check also takes --hal-driver-src PATH (write the check's S2 emitter source and stop) or --hal-driver BIN
+;;;   (run_os_hal_all.aln builds one driver for the suites that compile the whole compiler; the binary must report
+;;;   the SHA-256 of the source this check would have compiled itself)
 
 (import os_bench_stats :as stats)
 (import os_bench_artifacts :as art)
@@ -1128,42 +1131,71 @@
     "    (if (xa-air-err-p opt) (error (cdr opt))\n"
     "      (xa-os-s-emit-elf \"x86-64\" (cdr opt) labels (xa-acpi-probe-start-x64) nil data out))))\n"))
 
-;; Compile one shared S2 emitter and emit TimePage, NVMe, FDT, ACPI bench & ACPI probe ELFs; return "" on success.
+;; The value following flag in args, or "" when the flag or its value is absent.
+(def- hal-arg ((args (list str)) (flag str)) -> str
+  (cond ((or (null args) (null (cdr args))) "")
+        ((equal (car args) flag) (car (cdr args)))
+        (t (hal-arg (cdr args) flag))))
+
+;; The --check value of flag, or "" in the full benchmark, whose emitter carries different iteration counts.
+(def- hal-check-arg ((flag str)) -> str (!io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (equal (car args) "--check")) (hal-arg args flag) "")))
+
+;; True iff the shared driver bin reports the SHA-256 of combined, the exact source this check compiles on its
+;; own, so a stale or foreign driver fails here instead of checking old code.
+(def- hal-driver-ok ((bin str) (combined str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 30 nil (list bin "--call" "xa-hal-driver-bench-sha") "")))
+    (and (fx= (at r 0) 0)
+         (equal (s/trim (at r 1)) (cat "\"" (s/bytes-to-hex (sha256 combined)) "\"")))))
+
+;; Compile one shared S2 emitter and emit TimePage, NVMe, FDT, ACPI bench & ACPI probe ELFs; return "" on success,
+;; or "hal-driver-src" after writing only the emitter source for run_os_hal_all.aln.
 (def- build-s2-all-elves ((tdir str) (tp-raw str) (tp-it i64) (tp-exp i64) (tp-vu i64)
                           (nv-it i64) (nv-timed i64) (nv-1 i64) (nv-2prp i64) (nv-70 i64) (nv-1000 i64)
                           (fdt-it i64) (fdt-n i64) (fdt-p i64) (fdt-c i64)
                           (ac-it i64) (ac-cnt i64) (ac-dig i64)
-                          (tp-elf str) (nv-elf str) (fdt-elf str) (acpi-elf str) (acpi-probe-elf str)) -> str (!fs-ro !fs !exec)
-  (let* ((src (sh/path-join tdir "ahal_s2_emit.aln"))
-         (emit-elf (sh/path-join tdir "ahal_s2_emitter"))
-         (combined (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
-                                       (read-file "tests/alien_s_os_selftest.aln") "\n"
-                                       (s2-seqlock-emitter-src tp-raw tp-it tp-exp tp-vu "x86-64") "\n"
-                                       (s2-nvme-emitter-src nv-it nv-timed nv-1 nv-2prp nv-70 nv-1000) "\n"
-                                       (s2-fdt-emitter-src fdt-it fdt-n fdt-p fdt-c) "\n"
-                                       (s2-acpi-emitter-src ac-it ac-cnt ac-dig) "\n")))
-         (_ (write-file src combined))
-         (c1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
-                                "--aln-file-arg" src "--out-elf" emit-elf) ""))
-         (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (list emit-elf "--call" "xa-tp-emit" "--args" (str (list tp-elf))) "")
-               (vec 1 "" (cat "s2 emitter compile failed: " (at c1 2)))))
-         (c3 (if (fx= (at c2 0) 0)
-               (sh/exec-cmd (list emit-elf "--call" "xa-nv-emit" "--args" (str (list nv-elf))) "")
-               c2))
-         (c4 (if (fx= (at c3 0) 0)
-               (sh/exec-cmd (list emit-elf "--call" "xa-fdt-emit" "--args" (str (list fdt-elf))) "")
-               c3))
-         (c5 (if (fx= (at c4 0) 0)
-               (sh/exec-cmd (list emit-elf "--call" "xa-acpi-emit" "--args" (str (list acpi-elf))) "")
-               c4))
-         (c6 (if (fx= (at c5 0) 0)
-               (sh/exec-cmd (list emit-elf "--call" "xa-acpi-probe-emit" "--args" (str (list acpi-probe-elf))) "")
-               c5)))
-    (if (and (fx= (at c6 0) 0) (sh/file-p tp-elf) (sh/file-p nv-elf)
-             (sh/file-p fdt-elf) (sh/file-p acpi-elf) (sh/file-p acpi-probe-elf))
-      ""
-      (s/trim (at c6 2)))))
+                          (tp-elf str) (nv-elf str) (fdt-elf str) (acpi-elf str) (acpi-probe-elf str)) -> str (!io !fs-ro !fs !exec)
+  (let* ((extra (bytes-concat (list (s2-seqlock-emitter-src tp-raw tp-it tp-exp tp-vu "x86-64") "\n"
+                                    (s2-nvme-emitter-src nv-it nv-timed nv-1 nv-2prp nv-70 nv-1000) "\n"
+                                    (s2-fdt-emitter-src fdt-it fdt-n fdt-p fdt-c) "\n"
+                                    (s2-acpi-emitter-src ac-it ac-cnt ac-dig) "\n")))
+         (src-out (hal-check-arg "--hal-driver-src")))
+    (if (not (equal src-out ""))
+      (progn (write-file src-out extra) "hal-driver-src")
+      (let* ((src (sh/path-join tdir "ahal_s2_emit.aln"))
+             (shared (hal-check-arg "--hal-driver"))
+             (emit-elf (if (equal shared "") (sh/path-join tdir "ahal_s2_emitter") shared))
+             (combined (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
+                                           (read-file "tests/alien_s_os_selftest.aln") "\n" extra)))
+             (c1
+               (cond
+                 ((equal shared "")
+                  (progn (write-file src combined)
+                         (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                                            "--aln-file-arg" src "--out-elf" emit-elf) "")))
+                 ((hal-driver-ok shared combined) (vec 0 "" ""))
+                 (t
+                  (vec 1 "" "the shared HAL driver was not built from the current compiler, selftest and bench driver source"))))
+             (c2 (if (fx= (at c1 0) 0)
+                   (sh/exec-cmd (list emit-elf "--call" "xa-tp-emit" "--args" (str (list tp-elf))) "")
+                   (vec 1 "" (cat "s2 emitter compile failed: " (at c1 2)))))
+             (c3 (if (fx= (at c2 0) 0)
+                   (sh/exec-cmd (list emit-elf "--call" "xa-nv-emit" "--args" (str (list nv-elf))) "")
+                   c2))
+             (c4 (if (fx= (at c3 0) 0)
+                   (sh/exec-cmd (list emit-elf "--call" "xa-fdt-emit" "--args" (str (list fdt-elf))) "")
+                   c3))
+             (c5 (if (fx= (at c4 0) 0)
+                   (sh/exec-cmd (list emit-elf "--call" "xa-acpi-emit" "--args" (str (list acpi-elf))) "")
+                   c4))
+             (c6 (if (fx= (at c5 0) 0)
+                   (sh/exec-cmd (list emit-elf "--call" "xa-acpi-probe-emit" "--args" (str (list acpi-probe-elf))) "")
+                   c5)))
+        (if (and (fx= (at c6 0) 0) (sh/file-p tp-elf) (sh/file-p nv-elf)
+                 (sh/file-p fdt-elf) (sh/file-p acpi-elf) (sh/file-p acpi-probe-elf))
+          ""
+          (s/trim (at c6 2)))))))
 
 ;; Run a compiled S2 leaf ELF k times with stdin payload and prepend (elapsed / div) samples to acc.
 (def- run-s2-elf-samples ((elf str) (stdin-data str) (k i64) (div f64) (acc (list f64))) -> (list f64) !exec
@@ -2168,6 +2200,7 @@
                             (fx> a-nv-wrap70 0) (fx> a-nv-1000 0) (fx> a-nv-50000 0) s2-ok))
              (cc (detect-cc)))
         (cond
+          ((equal s2-err "hal-driver-src") 3)
           ((not s2-ok) (progn (print-err (cat "[FAIL] S2 leaf check failed: " (at acpi-r 2))) 1))
           ((not alien-ok) (progn (print-err "[FAIL] Alien live fixture check failed") 1))
           ((equal cc "")
@@ -2224,6 +2257,7 @@
             (d-ok (check-svg-file "bench/alien_os/charts/alienhal_bench_dark.svg" t m))
             (p-rc (check-parity m)))
        (cond
+         ((fx= p-rc 3) 0)
          ((not (and l-ok d-ok (not (fx= p-rc 1)))) 1)
          ((fx= p-rc 2)
           (progn (print "[PASS-WITH-SKIPS] alienhal_bench --check: JSON, SVGs, regressions, and S2 leaf OK; C11 parity [SKIP]") 0))

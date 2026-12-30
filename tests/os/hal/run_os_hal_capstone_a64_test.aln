@@ -5,6 +5,10 @@
 ;; freestanding EL1 & runner OOB stub audits, per-symbol SHA-256 provenance, live qemu-aarch64 ==
 ;; x86-64 parity on all 8 unpriv leaves (incl. GICv4 VLPIS), os.hal_gic constant parity, full
 ;; Tier-2 EL1 kernel link with exact high-half VMA bound, and tokenized zero-asm source audit.
+;; Usage: run_os_hal_capstone_a64_test.aln [--require-a64-user] [--require-a64-link]
+;;        [--hal-driver-src PATH | --hal-driver BIN] (run_os_hal_all.aln builds one driver for the suites that
+;;        compile the whole compiler; --hal-driver-src writes this suite's driver source and exits, and a
+;;        --hal-driver binary must report the SHA-256 of the source this suite would have compiled itself)
 
 (import sh :as sh)
 (import str :as s)
@@ -1187,17 +1191,42 @@
           (print-err (cat "FAIL per-leaf --strict-unpriv reject for " sym " rc=" (str (at r 0)) "\n" out))
           1)))))
 
+;; The value following flag in args, or "" when the flag or its value is absent.
+(def- hal-arg ((args (list str)) (flag str)) -> str
+  (cond ((or (null args) (null (cdr args))) "")
+        ((equal (car args) flag) (car (cdr args)))
+        (t (hal-arg (cdr args) flag))))
+
+;; True iff the shared driver bin reports the SHA-256 of combined, the exact source this suite compiles on its
+;; own, so a stale or foreign driver fails here instead of checking old code.
+(def- hal-driver-ok ((bin str) (combined str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 30 nil (list bin "--call" "xa-hal-driver-capstone-sha") "")))
+    (and (fx= (at r 0) 0)
+         (equal (s/trim (at r 1)) (cat "\"" (s/bytes-to-hex (sha256 combined)) "\"")))))
+
+;; This suite's whole driver extra, appended after the compiler and the Alien-S OS selftest.
+(def- driver-extra () -> str !fs-ro
+  (bytes-concat (list (read-file "examples/alien_os/unified_a64/a64_hal_leaves.aln") "\n"
+                      (read-file "examples/alien_os/unified_a64/a64_hal_emitter.aln") "\n")))
+
 ;; Builds and runs the Stage-0 emitter, verifying all MIR gates (unpriv + per-leaf priv reject + all).
 (def- emit-and-verify-mir ((work str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((emit-src (cat work "/hal_emitter.aln"))
-         (exe (cat work "/hal_emitter")))
-    (write-file emit-src
-      (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
-                          (read-file "tests/alien_s_os_selftest.aln") "\n"
-                          (read-file "examples/alien_os/unified_a64/a64_hal_leaves.aln") "\n"
-                          (read-file "examples/alien_os/unified_a64/a64_hal_emitter.aln") "\n")))
-    (if (not (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
-                           "--aln-file-arg" emit-src "--out-elf" exe) 600))
+         (shared (hal-arg (cdr (sys-argv)) "--hal-driver"))
+         (exe (if (equal shared "") (cat work "/hal_emitter") shared))
+         (combined (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
+                                       (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                       (driver-extra))))
+         (built
+           (cond
+             ((equal shared "")
+              (progn (write-file emit-src combined)
+                     (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                                   "--aln-file-arg" emit-src "--out-elf" exe) 600)))
+             ((hal-driver-ok shared combined) t)
+             (t
+              (progn (print-err "FAIL: the shared HAL driver was not built from the current compiler, selftest and capstone driver source") nil)))))
+    (if (not built)
       1
       (let* ((re (sh/exec-timeout 300 nil (list exe "--call" "xa-a64-hal-emit-all" "--args" (str (list work))) ""))
              (vu-a (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--air-file" (cat work "/hal_unpriv.a64.airdump") "--strict-unpriv") ""))
@@ -1271,7 +1300,7 @@
                  (list 0 0))))))))))
 
 ;; Main gate orchestrator: runs all CAPSTONE-A64-V1 HW-HAL checks inside an isolated temp dir.
-(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+(def- run-suite () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((raw (cdr (sys-argv)))
          (args (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw))
          (req-user (has-flag args "--require-a64-user"))
@@ -1309,3 +1338,8 @@
               (print (cat "ALL CAPSTONE-A64-V1 HW-HAL CHECKS PASSED-WITH-SKIPS (skips=" (str skips) ")")))
             0)
           1)))))
+
+;; Write this suite's driver source when asked, else run the suite.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let ((src-out (hal-arg (cdr (sys-argv)) "--hal-driver-src")))
+    (if (equal src-out "") (run-suite) (progn (write-file src-out (driver-extra)) 0))))

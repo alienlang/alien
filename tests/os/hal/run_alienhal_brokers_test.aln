@@ -10,6 +10,9 @@
 ;;;   5. Watchdog clients (Root 18), trial progress vs handoff, slot PENDING/GOOD C2, PetLock & SBSA leaf parity.
 ;;;   6. Power admit/commit (Roots 20-21), HalReg fencing (incl. DEAD/PH-ENABLING), immediate fallback, takeover & x86 callbacks.
 ;;;   7. Deterministic 200-step fuzz over TimeBroker and PowerBroker + HalReg with visit and success coverage.
+;;; Usage: run_alienhal_brokers_test.aln [--hal-driver-src PATH | --hal-driver BIN] (run_os_hal_all.aln builds one
+;;; driver for the suites that compile the whole compiler; --hal-driver-src writes this suite's driver source and
+;;; exits, and a --hal-driver binary must report the SHA-256 of the source this suite would have compiled itself)
 
 (import os_test_helpers :only (ck lcg section sum-sections))
 (import result :as res)
@@ -1660,12 +1663,37 @@
          (s/starts-with out "IR-VERIFY PASS (")
          (fx>= (string-find out (cat "mir_fns=" (str want-fns)) 0) 0))))
 
-;; Compile, MIR-verify (--strict-unpriv), and execute Typed Alien-S D4b AOSTP1 seqlock leaves on x86-64 and AArch64.
-(def- test-s2-aostp1-seqlock () -> (list (pair str bool)) (!fs-ro !fs !io !exec !try)
+;; The value following flag in args, or "" when the flag or its value is absent.
+(def- hal-arg ((args (list str)) (flag str)) -> str
+  (cond ((or (null args) (null (cdr args))) "")
+        ((equal (car args) flag) (car (cdr args)))
+        (t (hal-arg (cdr args) flag))))
+
+;; True iff the shared driver bin reports the SHA-256 of combined, the exact source this suite compiles on its
+;; own, so a stale or foreign driver fails here instead of checking old code.
+(def- hal-driver-ok ((bin str) (combined str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 30 nil (list bin "--call" "xa-hal-driver-brokers-sha") "")))
+    (and (fx= (at r 0) 0)
+         (equal (s/trim (at r 1)) (cat "\"" (s/bytes-to-hex (sha256 combined)) "\"")))))
+
+;; The native seqlock fixture: (vec encoded-result raw expected-lo expected-hi valid-until).
+(def- aostp1-fixture () -> (vec any)
   (let* ((exp-lo 1750000000100) (exp-hi 1750000000250) (exp-vu 6000000)
          (pg (tm/make-timepage 2 0 7 5000000 1000 1048576 20 1 exp-lo exp-hi 1749999000000 50 3 1 exp-vu 1000 0 0))
-         (raw-r (tm/time-page-encode pg))
-         (raw (res/result-unwrap-or raw-r ""))
+         (raw-r (tm/time-page-encode pg)))
+    (vec raw-r (res/result-unwrap-or raw-r "") exp-lo exp-hi exp-vu)))
+
+;; This suite's whole driver extra for fixture f, appended after the compiler and the Alien-S OS selftest.
+(def- aostp1-driver-extra ((f (vec any))) -> str
+  (aostp1-driver-src (aostp1-s2-leaf-src (fxor (rd-u32 (at f 1) 0) (fxshl (rd-u32 (at f 1) 4) 32)))
+                     (aostp1-s2-harness-src (at f 1) (at f 2) (at f 3) (at f 4))))
+
+;; Compile, MIR-verify (--strict-unpriv), and execute Typed Alien-S D4b AOSTP1 seqlock leaves on x86-64 and AArch64.
+(def- test-s2-aostp1-seqlock () -> (list (pair str bool)) (!fs-ro !fs !io !exec !try)
+  (let* ((f (aostp1-fixture))
+         (raw-r (at f 0))
+         (raw (at f 1))
+         (shared (hal-arg (cdr (sys-argv)) "--hal-driver"))
          (comp (env-or "COMPILER" "build/alien-compiler"))
          (verifier (env-or "IR_VERIFY" "build/alien-ir-verify"))
          (qemu (sh/find-qemu-aarch64))
@@ -1673,18 +1701,23 @@
     (if (or (not (res/ok-p raw-r)) (not (fx= (len raw) 120)) (null work) (not (sh/exec-p verifier)))
       (list (ck "aostp1 s2 setup" nil))
       (let* ((src-p (cat work "/drv.aln"))
-             (drv (cat work "/drv.elf"))
+             (drv (if (equal shared "") (cat work "/drv.elf") shared))
              (x64-elf (cat work "/aostp1_x64.elf"))
              (a64-elf (cat work "/aostp1_a64.elf"))
-             (hdr-u64 (fxor (rd-u32 raw 0) (fxshl (rd-u32 raw 4) 32)))
              (comb (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                        (read-file "tests/alien_s_os_selftest.aln") "\n"
-                                       (aostp1-driver-src (aostp1-s2-leaf-src hdr-u64)
-                                                          (aostp1-s2-harness-src raw exp-lo exp-hi exp-vu)))))
-             (_ (write-file src-p comb))
-             (br (sh/exec-timeout 180 nil
-                   (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src-p "--out-elf" drv) ""))
+                                       (aostp1-driver-extra f))))
+             (br
+               (cond
+                 ((equal shared "")
+                  (progn (write-file src-p comb)
+                         (sh/exec-timeout 180 nil
+                           (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src-p "--out-elf" drv) "")))
+                 ((hal-driver-ok shared comb) (vec 0 "" ""))
+                 (t
+                  (vec 1 "" "the shared HAL driver was not built from the current compiler, selftest and brokers driver source"))))
              (built (fx= (at br 0) 0))
+             (_ (if (not built) (print-err (cat "[diag] driver: " (at br 1) (at br 2)))))
              (dm (if built (sh/exec-cmd (list drv "--call" "xa-tp-dump-mirs" "--args" (cat "(" (format-sexp work) ")")) "") (vec 1 "" "")))
              (_ (if (and built (not (fx= (at dm 0) 0))) (print-err (cat "[diag] dump-mirs: " (at dm 1) (at dm 2)))))
              (mir-x64 (and built (fx= (at dm 0) 0) (strict-mir-ok-p verifier (cat work "/aostp1_x64.mir") 3)))
@@ -1757,7 +1790,7 @@
                    (ht/drvstep-done xs-fbo) (equal (ht/dev-outcome-token (ht/drvstep-out xs-fbo)) "ERR_NOSYS"))))))
 
 ;; Run all sections and exit non-zero on any failure.
-(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+(def- run-suite () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((summary (sum-sections
                  (list
                    (section "1a. mono clock" (test-mono-clock))
@@ -1784,3 +1817,13 @@
     (print "[SKIP] multi-core weak-memory ARM64 seqlock hardware race leg: requires native SMP Arm64 hardware")
     (print (cat "=== run_alienhal_brokers_test: " (str tot) " checks, " (str fail) " failed ==="))
     (if (fx= fail 0) 0 1)))
+
+;; Write this suite's driver source when asked, else run the suite.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let ((src-out (hal-arg (cdr (sys-argv)) "--hal-driver-src")))
+    (if (equal src-out "")
+      (run-suite)
+      (let ((f (aostp1-fixture)))
+        (if (and (res/ok-p (at f 0)) (fx= (len (at f 1)) 120))
+          (progn (write-file src-out (aostp1-driver-extra f)) 0)
+          1)))))
