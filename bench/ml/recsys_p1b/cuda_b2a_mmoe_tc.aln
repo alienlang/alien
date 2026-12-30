@@ -1,0 +1,94 @@
+;;; bench/ml/recsys_p1b/cuda_b2a_mmoe_tc.aln -- Pure-Alien TensorCore mma.sync.m16n8k16
+;;; Single-Pass Fused MMoE/PLE Backward PTX (BF16, T <= 16, E <= 8, sm_80 / sm_90).
+;;;
+;;; 100% pure (--caps none, zero C edits, zero spills/stack on sm_80 & sm_90a).
+;;;   * b2a_mmoe_tc_bwd_bf16: 128 threads (4 warps), single pass over d_out & experts:
+;;;     computes d_experts = W^T @ d_out (4 mma/warp/iter) AND dW = d_out @ experts^T
+;;;     (2 mma/warp/iter accumulating into 4 f32 regs), followed by warp-combined softmax bwd.
+
+(module cuda_b2a_mmoe_tc
+  (export b2a-mmoe-tc-bwd-name b2a-mmoe-tc-grid
+          b2a-mmoe-tc-bwd-ptx-for b2a-mmoe-tc-all-kernels-for)
+
+  (def b2a-mmoe-tc-bwd-name () -> str "b2a_mmoe_tc_bwd_bf16")
+  (def b2a-mmoe-tc-grid ((b i64)) -> (list i64) (list b 1 1))
+
+  (def- push-chunk ((xs (list str)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 10)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+        (push-chunk (cdr xs) nil s2))))
+
+  (def- join-chunks-loop ((cs (list (list str))) (first bool) (sb !strbuf)) -> str
+    (if (null cs) (strbuf-to-str sb)
+      (let* ((xs (car cs)) ((s1 !strbuf) (push-chunk xs first sb)))
+        (join-chunks-loop (cdr cs) (and first (null xs)) s1))))
+
+  (def- join-chunks ((cs (list (list str)))) -> str (join-chunks-loop cs t (strbuf-new 8192)))
+
+  (def- lfor ((i i64) (hi i64) (f (fn (i64) (list str)))) -> (list str)
+    (if (fx>= i hi) nil (append (funcall f i) (lfor (fx+ i 1) hi f))))
+
+  (def- ptx-hdr ((arch str) (nm str) (params (list str))) -> (list str)
+    (let ((ver (if (equal arch "sm_90a") ".version 8.5" ".version 7.8")))
+      (append (list ver (cat ".target " arch) ".address_size 64" "" (cat ".visible .entry " nm "("))
+              params (list ")" "{"))))
+
+  ;; Common guards: block=(128,1,1), B>=1, T in 1..16, E in 2..8, H%8==0, H<=4096.
+  (def- guard-dims () -> (list str)
+    (list "  mov.u32 %u32t, %ntid.x; setp.ne.u32 %p_bad, %u32t, 128; @%p_bad trap;\n  mov.u32 %u32t, %ntid.y; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;\n  mov.u32 %u32t, %ntid.z; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;\n  setp.eq.u32 %p_bad, %bb, 0; @%p_bad trap;\n  setp.eq.u32 %p_bad, %tt, 0; @%p_bad trap;\n  setp.gt.u32 %p_bad, %tt, 16; @%p_bad trap;\n  setp.lt.u32 %p_bad, %ee, 2; @%p_bad trap;\n  setp.gt.u32 %p_bad, %ee, 8; @%p_bad trap;\n  setp.eq.u32 %p_bad, %hh, 0; @%p_bad trap;\n  setp.gt.u32 %p_bad, %hh, 4096; @%p_bad trap;\n  and.b32 %u32t, %hh, 7; setp.ne.u32 %p_bad, %u32t, 0; @%p_bad trap;\n  mov.u32 %u32t, %nctaid.x; setp.lt.u32 %p_bad, %u32t, %bb; @%p_bad trap;\n  mov.u32 %u32t, %nctaid.y; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;\n  mov.u32 %u32t, %nctaid.z; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;"))
+
+  (def- chk-ptr ((p str) (mask i64)) -> (list str)
+    (list (cat "  setp.eq.u64 %p_bad, " p ", 0; @%p_bad trap;\n  and.b64 %tmp64, " p ", " (str mask) "; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")))
+
+  ;; Backward Sub-step A: d_exp[0..7, wid*32 + nt*8 .. +7] = W^T[0..7, 0..15] @ d_out[0..15, ...]
+  (def- bwd-dexp-tile ((nt i64)) -> (list str)
+    (let ((off (str (fx* nt 8))))
+      (list (cat "  add.u32 %col, %hw, " off "; add.u32 %col, %col, %gid;\n"
+                 "  mad.lo.u32 %u32t, %k0, 136, %col; shl.b32 %u32t, %u32t, 1; cvt.u64.u32 %tmp64, %u32t; add.u64 %sp, %sdo_b, %tmp64;\n"
+                 "  ld.shared.b16 %hb0, [%sp]; ld.shared.b16 %hb1, [%sp+272]; mov.b32 %b0, {%hb0, %hb1};\n"
+                 "  ld.shared.b16 %hb0, [%sp+2176]; ld.shared.b16 %hb1, [%sp+2448]; mov.b32 %b1, {%hb0, %hb1};\n"
+                 "  mov.f32 %c0, 0.0; mov.f32 %c1, 0.0; mov.f32 %c2, 0.0; mov.f32 %c3, 0.0;\n"
+                 "  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%c0,%c1,%c2,%c3}, {%a0,%b_z,%a2,%b_z}, {%b0,%b1}, {%c0,%c1,%c2,%c3};\n"
+                 "  cvt.rn.bf16x2.f32 %p0, %c1, %c0;\n"
+                 "  add.u32 %ocol, %hw, " off "; mad.lo.u32 %ocol, %t4, 2, %ocol;\n"
+                 "  shl.b32 %u32t, %gid, 7; add.u32 %u32t, %u32t, %ocol; shl.b32 %u32t, %u32t, 1; cvt.u64.u32 %tmp64, %u32t;\n"
+                 "  add.u64 %sp, %so_b, %tmp64; st.shared.b32 [%sp], %p0;"))))
+
+  ;; Backward Sub-step B: dW[0..15, 0..7] += d_out[0..15, k_off..+15] @ experts[0..7, k_off..+15]^T (aligned b32 SMEM loads!)
+  (def- bwd-dw-step ((ks i64)) -> (list str)
+    (let ((off (str (fx* ks 16))))
+      (list (cat "  add.u32 %col, %hw, " off "; add.u32 %col, %col, %k0;\n"
+                 "  mad.lo.u32 %u32t, %gid, 136, %col; shl.b32 %u32t, %u32t, 1; cvt.u64.u32 %tmp64, %u32t;\n"
+                 "  add.u64 %sp, %sdo_b, %tmp64;\n"
+                 "  ld.shared.b32 %da0, [%sp]; ld.shared.b32 %da2, [%sp+16];\n"
+                 "  ld.shared.b32 %da1, [%sp+2176]; ld.shared.b32 %da3, [%sp+2192];\n"
+                 "  add.u64 %sp, %sex_b, %tmp64;\n"
+                 "  ld.shared.b32 %b0, [%sp]; ld.shared.b32 %b1, [%sp+16];\n"
+                 "  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%dw0,%dw1,%dw2,%dw3}, {%da0,%da1,%da2,%da3}, {%b0,%b1}, {%dw0,%dw1,%dw2,%dw3};"))))
+
+  ;; ============================================================================
+  ;; Kernel 2: b2a_mmoe_tc_bwd_bf16
+  ;; ============================================================================
+  (def b2a-mmoe-tc-bwd-ptx-for ((arch str)) -> str
+    (let* ((hdr (ptx-hdr arch (b2a-mmoe-tc-bwd-name)
+                  (list "  .param .u64 p_dout,\n  .param .u64 p_dout_len,\n  .param .u64 p_exp,\n  .param .u64 p_exp_len,\n  .param .u64 p_w,\n  .param .u64 p_w_len,\n  .param .u64 p_dexp,\n  .param .u64 p_dexp_len,\n  .param .u64 p_dgate,\n  .param .u64 p_dgate_len,\n  .param .u32 p_b,\n  .param .u32 p_t,\n  .param .u32 p_e,\n  .param .u32 p_h")))
+           (regs (list "  .shared .align 16 .f32 smem_wf[128];\n  .shared .align 16 .b16 smem_wt[128];\n  .shared .align 16 .b16 smem_do[2176];\n  .shared .align 16 .b16 smem_ex[1088];\n  .shared .align 16 .f32 smem_o[512];\n"
+                       "  .reg .pred %p_oob, %p_bad, %p_done, %p_a16;\n"
+                       "  .reg .u32 %tidx, %b, %bb, %tt, %ee, %hh, %te, %e, %h0, %wid, %lane, %gid, %t4, %k0, %hw, %col, %ocol;\n"
+                       "  .reg .u32 %srow, %shv, %ehv, %u32t, %soff, %idx, %t;\n"
+                       "  .reg .b16 %h0b, %h1b, %hb0, %hb1;\n"
+                       "  .reg .b32 %a0, %a2, %da0, %da1, %da2, %da3, %b0, %b1, %b_z, %p0, %s0, %s1, %s2, %s3;\n"
+                       "  .reg .u64 %dout, %exp, %w, %dexp, %dgate, %b_do, %b_exp, %b_w, %b_dexp, %b_dg, %p_cur, %tmp64;\n"
+                       "  .reg .u64 %swf_b, %swt_b, %sdo_b, %sex_b, %so_b, %sp;\n"
+                       "  .reg .f32 %wv, %dw0, %dw1, %dw2, %dw3, %c0, %c1, %c2, %c3, %sm, %dwv, %dgv, %tmpf;"))
+           (g1 (list "  ld.param.u64 %dout, [p_dout]; ld.param.u64 %exp, [p_exp]; ld.param.u64 %w, [p_w];\n  ld.param.u64 %dexp, [p_dexp]; ld.param.u64 %dgate, [p_dgate];\n  ld.param.u32 %bb, [p_b]; ld.param.u32 %tt, [p_t]; ld.param.u32 %ee, [p_e]; ld.param.u32 %hh, [p_h];"))
+           (gp (append (chk-ptr "%dout" 1) (chk-ptr "%exp" 1) (chk-ptr "%dexp" 1) (chk-ptr "%dgate" 1) (chk-ptr "%w" 3)))
+           (gl (list "  mul.lo.u32 %te, %tt, %ee; mul.wide.u32 %tmp64, %bb, %te;\n  ld.param.u64 %p_cur, [p_w_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  ld.param.u64 %p_cur, [p_dgate_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n  ld.param.u64 %p_cur, [p_exp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  ld.param.u64 %p_cur, [p_dexp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n  ld.param.u64 %p_cur, [p_dout_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n  mov.u64 %swf_b, smem_wf; mov.u64 %swt_b, smem_wt; mov.u64 %sdo_b, smem_do; mov.u64 %sex_b, smem_ex; mov.u64 %so_b, smem_o;\n  mov.u32 %tidx, %tid.x; mov.u32 %b, %ctaid.x; setp.ge.u32 %p_oob, %b, %bb; @%p_oob bra L_EXIT;\n  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %b, %u32t; shl.b64 %tmp64, %tmp64, 1; add.u64 %b_do, %dout, %tmp64;\n  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %b, %u32t; shl.b64 %tmp64, %tmp64, 1; add.u64 %b_exp, %exp, %tmp64; add.u64 %b_dexp, %dexp, %tmp64;\n  mul.wide.u32 %tmp64, %b, %te; shl.b64 %p_cur, %tmp64, 2; add.u64 %b_w, %w, %p_cur;\n  shl.b64 %p_cur, %tmp64, 1; add.u64 %b_dg, %dgate, %p_cur;\n  or.b64 %tmp64, %b_do, %b_exp; or.b64 %tmp64, %tmp64, %b_dexp; and.b64 %tmp64, %tmp64, 15; setp.eq.u64 %p_a16, %tmp64, 0;\n  // Zero smem_wt[8, 16] (128 b16 -> 1 b16/thread) and load W[T, E] -> smem_wf + smem_wt[e, t]\n  shl.b32 %soff, %tidx, 1; cvt.u64.u32 %tmp64, %soff; add.u64 %sp, %swt_b, %tmp64;\n  mov.b16 %hb0, 0; st.shared.b16 [%sp], %hb0;\n  bar.sync 0;\n  setp.ge.u32 %p_oob, %tidx, %te; @%p_oob bra L_LDW_D;\n  shl.b32 %soff, %tidx, 2; cvt.u64.u32 %tmp64, %soff; add.u64 %p_cur, %b_w, %tmp64;\n  ld.global.nc.f32 %wv, [%p_cur]; add.u64 %sp, %swf_b, %tmp64; st.shared.f32 [%sp], %wv;\n  div.u32 %t, %tidx, %ee; rem.u32 %e, %tidx, %ee;\n  shl.b32 %soff, %e, 4; add.u32 %soff, %soff, %t; shl.b32 %soff, %soff, 1; cvt.u64.u32 %tmp64, %soff;\n  cvt.rn.bf16.f32 %hb0, %wv; add.u64 %sp, %swt_b, %tmp64; st.shared.b16 [%sp], %hb0;\nL_LDW_D:\n  bar.sync 0;\n  shr.b32 %wid, %tidx, 5; and.b32 %lane, %tidx, 31; shr.b32 %gid, %lane, 2; and.b32 %t4, %lane, 3;\n  shl.b32 %k0, %t4, 1; shl.b32 %hw, %wid, 5; mov.b32 %b_z, 0;\n  // Preload W^T A-frag (rows 0..7 -> %a0, %a2; rows 8..15 are 0)\n  shl.b32 %soff, %gid, 4; add.u32 %soff, %soff, %k0; shl.b32 %soff, %soff, 1; cvt.u64.u32 %tmp64, %soff;\n  add.u64 %sp, %swt_b, %tmp64; ld.shared.b32 %a0, [%sp]; ld.shared.b32 %a2, [%sp+16];\n  mov.f32 %dw0, 0.0; mov.f32 %dw1, 0.0; mov.f32 %dw2, 0.0; mov.f32 %dw3, 0.0;\n  mov.u32 %idx, %tidx;\nL_ZDO:\n  setp.ge.u32 %p_done, %idx, 256; @%p_done bra L_ZDO_D;\n  shr.b32 %srow, %idx, 4; and.b32 %shv, %idx, 15; shl.b32 %ehv, %shv, 3;\n  mad.lo.u32 %u32t, %srow, 136, %ehv; shl.b32 %u32t, %u32t, 1; cvt.u64.u32 %tmp64, %u32t; add.u64 %sp, %sdo_b, %tmp64;\n  mov.b32 %s0, 0; mov.b32 %s1, 0; mov.b32 %s2, 0; mov.b32 %s3, 0; st.shared.v4.b32 [%sp], {%s0,%s1,%s2,%s3};\n  add.u32 %idx, %idx, 128; bra L_ZDO;\nL_ZDO_D:\n  bar.sync 0;\n  mov.u32 %h0, 0;\nL_H0:\n  setp.ge.u32 %p_done, %h0, %hh; @%p_done bra L_STEP_C;\n  shl.b32 %t, %tt, 4; mov.u32 %idx, %tidx;\nL_SDO:\n  setp.ge.u32 %p_done, %idx, %t; @%p_done bra L_SEX;\n  shr.b32 %srow, %idx, 4; and.b32 %shv, %idx, 15; shl.b32 %ehv, %shv, 3;\n  mad.lo.u32 %u32t, %srow, 136, %ehv; shl.b32 %u32t, %u32t, 1; cvt.u64.u32 %tmp64, %u32t; add.u64 %sp, %sdo_b, %tmp64;\n  add.u32 %ehv, %ehv, %h0;\n  setp.ge.u32 %p_oob, %srow, %tt; @%p_oob bra L_SDO_Z;\n  setp.ge.u32 %p_oob, %ehv, %hh; @%p_oob bra L_SDO_Z;\n  mad.lo.u32 %u32t, %srow, %hh, %ehv; mul.wide.u32 %tmp64, %u32t, 2; add.u64 %p_cur, %b_do, %tmp64;\n  @!%p_a16 bra L_SDO_SC;\n  ld.global.nc.v4.b32 {%s0,%s1,%s2,%s3}, [%p_cur]; st.shared.v4.b32 [%sp], {%s0,%s1,%s2,%s3}; bra L_SDO_N;\nL_SDO_SC:\n  ld.global.nc.b16 %h0b, [%p_cur]; ld.global.nc.b16 %h1b, [%p_cur+2]; mov.b32 %s0, {%h0b,%h1b};\n  ld.global.nc.b16 %h0b, [%p_cur+4]; ld.global.nc.b16 %h1b, [%p_cur+6]; mov.b32 %s1, {%h0b,%h1b};\n  ld.global.nc.b16 %h0b, [%p_cur+8]; ld.global.nc.b16 %h1b, [%p_cur+10]; mov.b32 %s2, {%h0b,%h1b};\n  ld.global.nc.b16 %h0b, [%p_cur+12]; ld.global.nc.b16 %h1b, [%p_cur+14]; mov.b32 %s3, {%h0b,%h1b};\n  st.shared.v4.b32 [%sp], {%s0,%s1,%s2,%s3}; bra L_SDO_N;\nL_SDO_Z:\n  mov.b32 %s0, 0; mov.b32 %s1, 0; mov.b32 %s2, 0; mov.b32 %s3, 0; st.shared.v4.b32 [%sp], {%s0,%s1,%s2,%s3};\nL_SDO_N:\n  add.u32 %idx, %idx, 128; bra L_SDO;\n  // Stage smem_ex[8, 136] (128 v4 vectors -> 1 per thread)\nL_SEX:\n  shr.b32 %srow, %tidx, 4; and.b32 %shv, %tidx, 15; shl.b32 %ehv, %shv, 3;\n  mad.lo.u32 %u32t, %srow, 136, %ehv; shl.b32 %u32t, %u32t, 1; cvt.u64.u32 %tmp64, %u32t; add.u64 %sp, %sex_b, %tmp64;\n  add.u32 %ehv, %ehv, %h0;\n  setp.ge.u32 %p_oob, %srow, %ee; @%p_oob bra L_SEX_Z;\n  setp.ge.u32 %p_oob, %ehv, %hh; @%p_oob bra L_SEX_Z;\n  mad.lo.u32 %u32t, %srow, %hh, %ehv; mul.wide.u32 %tmp64, %u32t, 2; add.u64 %p_cur, %b_exp, %tmp64;\n  @!%p_a16 bra L_SEX_SC;\n  ld.global.nc.v4.b32 {%s0,%s1,%s2,%s3}, [%p_cur]; st.shared.v4.b32 [%sp], {%s0,%s1,%s2,%s3}; bra L_SEX_D;\nL_SEX_SC:\n  ld.global.nc.b16 %h0b, [%p_cur]; ld.global.nc.b16 %h1b, [%p_cur+2]; mov.b32 %s0, {%h0b,%h1b};\n  ld.global.nc.b16 %h0b, [%p_cur+4]; ld.global.nc.b16 %h1b, [%p_cur+6]; mov.b32 %s1, {%h0b,%h1b};\n  ld.global.nc.b16 %h0b, [%p_cur+8]; ld.global.nc.b16 %h1b, [%p_cur+10]; mov.b32 %s2, {%h0b,%h1b};\n  ld.global.nc.b16 %h0b, [%p_cur+12]; ld.global.nc.b16 %h1b, [%p_cur+14]; mov.b32 %s3, {%h0b,%h1b};\n  st.shared.v4.b32 [%sp], {%s0,%s1,%s2,%s3}; bra L_SEX_D;\nL_SEX_Z:\n  mov.b32 %s0, 0; mov.b32 %s1, 0; mov.b32 %s2, 0; mov.b32 %s3, 0; st.shared.v4.b32 [%sp], {%s0,%s1,%s2,%s3};\nL_SEX_D:\n  bar.sync 0;"))
+           (fl (list "  bar.sync 0;\n  // Flush smem_o[8, 128] bf16 -> d_experts (128 v4 vectors -> 1 per thread)\n  shr.b32 %srow, %tidx, 4; and.b32 %shv, %tidx, 15;\n  setp.ge.u32 %p_oob, %srow, %ee; @%p_oob bra L_H0_NXT;\n  shl.b32 %ehv, %shv, 3; add.u32 %ehv, %ehv, %h0;\n  setp.ge.u32 %p_oob, %ehv, %hh; @%p_oob bra L_H0_NXT;\n  mul.wide.u32 %tmp64, %tidx, 16; add.u64 %sp, %so_b, %tmp64;\n  ld.shared.v4.b32 {%s0,%s1,%s2,%s3}, [%sp];\n  mad.lo.u32 %u32t, %srow, %hh, %ehv; mul.wide.u32 %tmp64, %u32t, 2; add.u64 %p_cur, %b_dexp, %tmp64;\n  @!%p_a16 bra L_DE_SC;\n  st.global.cs.v4.b32 [%p_cur], {%s0,%s1,%s2,%s3}; bra L_H0_NXT;\nL_DE_SC:\n  mov.b32 {%h0b,%h1b}, %s0; st.global.b16 [%p_cur], %h0b; st.global.b16 [%p_cur+2], %h1b;\n  mov.b32 {%h0b,%h1b}, %s1; st.global.b16 [%p_cur+4], %h0b; st.global.b16 [%p_cur+6], %h1b;\n  mov.b32 {%h0b,%h1b}, %s2; st.global.b16 [%p_cur+8], %h0b; st.global.b16 [%p_cur+10], %h1b;\n  mov.b32 {%h0b,%h1b}, %s3; st.global.b16 [%p_cur+12], %h0b; st.global.b16 [%p_cur+14], %h1b;\nL_H0_NXT:\n  bar.sync 0; add.u32 %h0, %h0, 128; bra L_H0;\n  // Phase 3: write 4 warp partials {dw0..dw3} into smem_o[4, 16, 8] f32 (512 f32 = 2 KiB)\nL_STEP_C:\n  shl.b32 %u32t, %wid, 7; mad.lo.u32 %u32t, %gid, 8, %u32t; mad.lo.u32 %u32t, %t4, 2, %u32t;\n  shl.b32 %u32t, %u32t, 2; cvt.u64.u32 %tmp64, %u32t; add.u64 %sp, %so_b, %tmp64;\n  st.shared.f32 [%sp], %dw0; st.shared.f32 [%sp+4], %dw1;\n  st.shared.f32 [%sp+256], %dw2; st.shared.f32 [%sp+260], %dw3;\n  bar.sync 0;\n  setp.ge.u32 %p_oob, %tidx, %tt; @%p_oob bra L_EXIT;\n  mov.f32 %sm, 0.0; mov.u32 %e, 0;\nL_C1:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_C2_S;\n  shl.b32 %u32t, %tidx, 3; add.u32 %u32t, %u32t, %e; shl.b32 %u32t, %u32t, 2; cvt.u64.u32 %tmp64, %u32t;\n  add.u64 %sp, %so_b, %tmp64;\n  ld.shared.f32 %dwv, [%sp]; ld.shared.f32 %tmpf, [%sp+512]; add.rn.f32 %dwv, %dwv, %tmpf;\n  ld.shared.f32 %tmpf, [%sp+1024]; add.rn.f32 %dwv, %dwv, %tmpf;\n  ld.shared.f32 %tmpf, [%sp+1536]; add.rn.f32 %dwv, %dwv, %tmpf;\n  st.shared.f32 [%sp], %dwv;\n  mad.lo.u32 %u32t, %tidx, %ee, %e; shl.b32 %u32t, %u32t, 2; cvt.u64.u32 %tmp64, %u32t;\n  add.u64 %sp, %swf_b, %tmp64; ld.shared.f32 %wv, [%sp];\n  fma.rn.f32 %sm, %wv, %dwv, %sm; add.u32 %e, %e, 1; bra L_C1;\nL_C2_S:\n  mov.u32 %e, 0;\nL_C2:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_EXIT;\n  shl.b32 %u32t, %tidx, 3; add.u32 %u32t, %u32t, %e; shl.b32 %u32t, %u32t, 2; cvt.u64.u32 %tmp64, %u32t;\n  add.u64 %sp, %so_b, %tmp64; ld.shared.f32 %dwv, [%sp];\n  mad.lo.u32 %u32t, %tidx, %ee, %e; shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff;\n  add.u64 %sp, %swf_b, %tmp64; ld.shared.f32 %wv, [%sp];\n  sub.rn.f32 %dgv, %dwv, %sm; mul.rn.f32 %dgv, %wv, %dgv;\n  mul.wide.u32 %tmp64, %u32t, 2; add.u64 %p_cur, %b_dg, %tmp64;\n  cvt.rn.bf16.f32 %hb0, %dgv; st.global.b16 [%p_cur], %hb0;\n  add.u32 %e, %e, 1; bra L_C2;\nL_EXIT:\n  ret;\n}")))
+      (join-chunks (list hdr regs g1 (guard-dims) gp gl
+                         (bwd-dexp-tile 0) (bwd-dexp-tile 1) (bwd-dexp-tile 2) (bwd-dexp-tile 3)
+                         (bwd-dw-step 0) (bwd-dw-step 1) fl))))
+
+  (def b2a-mmoe-tc-all-kernels-for ((arch str)) -> (list (list any))
+    (list (list (b2a-mmoe-tc-bwd-name) (b2a-mmoe-tc-bwd-ptx-for arch) 128))))

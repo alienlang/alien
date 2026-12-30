@@ -1,0 +1,372 @@
+;;; bench/ml/recsys_p1b/cuda_b2a_mmoe_opt.aln -- Single-Pass Register-Resident Pure-Alien PTX
+;;; Fused Multi-Task MMoE / PLE Softmax Gate + Combine Forward & Zero-Atomic Backward (sm_80 / sm_90).
+;;;
+;;; 100% pure (--caps none, zero C edits, zero spills/stack on sm_80 & sm_90a).
+;;; Key optimizations over lib/ml/cuda_recsys_mods/cuda_recsys_mmoe.aln:
+;;;   * 100% active threads (block=128 for bf16 = H/4 v2.b32 vectors and f32 = H/4 v4.f32 vectors),
+;;;     eliminating idle warps for T=4, 7, 15 and E=6, 8.
+;;;   * Zero SMEM staging for experts: each thread loads all E <= 8 expert vectors ONCE into
+;;;     registers, then streams t = 0..T-1 with uniform SMEM weight broadcasts and coalesced .cs stores.
+;;;   * Single-pass fused FP32 backward (b2a_mmoe_bwd_f32): reads d_out ONCE and experts ONCE per
+;;;     hidden vector, accumulating all E <= 8 d_experts vectors in registers and warp-reducing
+;;;     dw[t, e] via shfl.sync.bfly into tiny SMEM (<= 5 KiB total) before writing d_gate_logits
+;;;     deterministically (zero atomics). (BF16 backward uses TensorCore b2a_mmoe_tc_bwd_bf16.)
+
+(module cuda_b2a_mmoe_opt
+  (import ml.cuda_moe_route_fused :as mr)
+  (import common_util :as _cu)
+  (export b2a-mmoe-fwd-name b2a-mmoe-bwd-name b2a-mmoe-threads b2a-mmoe-grid
+          b2a-mmoe-fwd-ptx-for b2a-mmoe-bwd-ptx-for b2a-mmoe-all-kernels-for)
+
+  (def b2a-mmoe-fwd-name ((dt sym)) -> str (cat "b2a_mmoe_fwd_" (str dt)))
+  (def b2a-mmoe-bwd-name ((dt sym)) -> str (cat "b2a_mmoe_bwd_" (str dt)))
+  (def b2a-mmoe-threads ((dt sym)) -> i64 128)
+  (def b2a-mmoe-grid ((b i64)) -> (list i64) (list b 1 1))
+
+  (def- push-chunk ((xs (list str)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 10)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+        (push-chunk (cdr xs) nil s2))))
+
+  (def- join-chunks-loop ((cs (list (list str))) (first bool) (sb !strbuf)) -> str
+    (if (null cs) (strbuf-to-str sb)
+      (let* ((xs (car cs)) ((s1 !strbuf) (push-chunk xs first sb)))
+        (join-chunks-loop (cdr cs) (and first (null xs)) s1))))
+
+  (def- join-chunks ((cs (list (list str)))) -> str (join-chunks-loop cs t (strbuf-new 8192)))
+
+  (def- lfor ((i i64) (hi i64) (f (fn (i64) (list str)))) -> (list str)
+    (if (fx>= i hi) nil (append (funcall f i) (lfor (fx+ i 1) hi f))))
+
+  (def- ptx-hdr ((arch str) (nm str) (params (list str))) -> (list str)
+    (let ((ver (if (equal arch "sm_90a") ".version 8.5" ".version 7.8")))
+      (append (list ver (cat ".target " arch) ".address_size 64" "" (cat ".visible .entry " nm "("))
+              params (list ")" "{"))))
+
+  ;; Common block/dim guards: block=(bx,1,1), B>=1, T in 1..64, E in 2..8, T*E <= 256, H%ve==0.
+  (def- guard-dims ((bx i64) (ve i64)) -> (list str)
+    (list (cat "  mov.u32 %u32t, %ntid.x; setp.ne.u32 %p_bad, %u32t, " (str bx) "; @%p_bad trap;\n"
+               "  mov.u32 %u32t, %ntid.y; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;\n"
+               "  mov.u32 %u32t, %ntid.z; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;\n"
+               "  setp.eq.u32 %p_bad, %bb, 0; @%p_bad trap;\n"
+               "  setp.eq.u32 %p_bad, %tt, 0; @%p_bad trap;\n"
+               "  setp.gt.u32 %p_bad, %tt, 64; @%p_bad trap;\n"
+               "  setp.lt.u32 %p_bad, %ee, 2; @%p_bad trap;\n"
+               "  setp.gt.u32 %p_bad, %ee, 8; @%p_bad trap;\n"
+               "  mul.lo.u32 %te, %tt, %ee; setp.gt.u32 %p_bad, %te, 256; @%p_bad trap;\n"
+               "  setp.eq.u32 %p_bad, %hh, 0; @%p_bad trap;\n"
+               "  setp.gt.u32 %p_bad, %hh, 4096; @%p_bad trap;\n"
+               "  and.b32 %u32t, %hh, " (str (fx- ve 1)) "; setp.ne.u32 %p_bad, %u32t, 0; @%p_bad trap;\n"
+               "  mov.u32 %u32t, %nctaid.x; setp.lt.u32 %p_bad, %u32t, %bb; @%p_bad trap;\n"
+               "  mov.u32 %u32t, %nctaid.y; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;\n"
+               "  mov.u32 %u32t, %nctaid.z; setp.ne.u32 %p_bad, %u32t, 1; @%p_bad trap;")))
+
+  (def- chk-ptr ((p str) (mask i64)) -> (list str)
+    (list (cat "  setp.eq.u64 %p_bad, " p ", 0; @%p_bad trap;\n  and.b64 %tmp64, " p ", " (str mask) "; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")))
+
+  (def- ld-scalar ((dt sym) (dst str) (ptr str)) -> (list str)
+    (if (eq dt 'f32)
+      (list (cat "  ld.global.nc.f32 " dst ", [" ptr "];"))
+      (list (cat "  ld.global.nc.u16 %u16t, [" ptr "];\n  cvt.u32.u16 %bf32, %u16t;\n  shl.b32 " dst ", %bf32, 16;"))))
+
+  (def- st-scalar ((dt sym) (src str) (ptr str)) -> (list str)
+    (if (eq dt 'f32)
+      (list (cat "  st.global.f32 [" ptr "], " src ";"))
+      (list (cat "  cvt.rn.bf16.f32 %h0, " src ";\n  st.global.b16 [" ptr "], %h0;"))))
+
+  ;; Load vector from global (f32: 128-bit v4.f32 = 4 f32; bf16: 64-bit v2.b32 = 4 bf16).
+  (def- ld-v4-global ((dt sym) (ptr str) (r0 str) (r1 str) (r2 str) (r3 str) (tag str)) -> (list str)
+    (if (eq dt 'f32)
+      (list (cat "  @!%p_a16 bra L_LS_" tag ";\n  ld.global.nc.v4.f32 {" r0 ", " r1 ", " r2 ", " r3 "}, [" ptr "]; bra L_LD_" tag ";\n"
+                 "L_LS_" tag ":\n  ld.global.nc.f32 " r0 ", [" ptr "]; ld.global.nc.f32 " r1 ", [" ptr "+4];\n"
+                 "  ld.global.nc.f32 " r2 ", [" ptr "+8]; ld.global.nc.f32 " r3 ", [" ptr "+12];\nL_LD_" tag ":"))
+      (list (cat "  @!%p_a16 bra L_LS_" tag ";\n  ld.global.nc.v2.b32 {" r0 ", " r1 "}, [" ptr "]; bra L_LD_" tag ";\n"
+                 "L_LS_" tag ":\n  ld.global.nc.b16 %h0, [" ptr "]; ld.global.nc.b16 %h1, [" ptr "+2]; mov.b32 " r0 ", {%h0, %h1};\n"
+                 "  ld.global.nc.b16 %h0, [" ptr "+4]; ld.global.nc.b16 %h1, [" ptr "+6]; mov.b32 " r1 ", {%h0, %h1};\nL_LD_" tag ":"))))
+
+  ;; Store vector to global (f32: 128-bit v4.f32; bf16: 64-bit v2.b32 packing %pfx0..%pfx3 -> %b0..%b1).
+  (def- st-v4-global ((dt sym) (ptr str) (pfx str) (tag str)) -> (list str)
+    (if (eq dt 'f32)
+      (list (cat "  @!%p_a16 bra L_SS_" tag ";\n  st.global.cs.v4.f32 [" ptr "], {" pfx "0, " pfx "1, " pfx "2, " pfx "3}; bra L_SD_" tag ";\n"
+                 "L_SS_" tag ":\n  st.global.f32 [" ptr "], " pfx "0; st.global.f32 [" ptr "+4], " pfx "1;\n"
+                 "  st.global.f32 [" ptr "+8], " pfx "2; st.global.f32 [" ptr "+12], " pfx "3;\nL_SD_" tag ":"))
+      (list (cat "  cvt.rn.bf16x2.f32 %b0, " pfx "1, " pfx "0;\n  cvt.rn.bf16x2.f32 %b1, " pfx "3, " pfx "2;\n"
+                 "  @!%p_a16 bra L_SS_" tag ";\n  st.global.cs.v2.b32 [" ptr "], {%b0, %b1}; bra L_SD_" tag ";\n"
+                 "L_SS_" tag ":\n  mov.b32 {%h0, %h1}, %b0; st.global.b16 [" ptr "], %h0; st.global.b16 [" ptr "+2], %h1;\n"
+                 "  mov.b32 {%h0, %h1}, %b1; st.global.b16 [" ptr "+4], %h0; st.global.b16 [" ptr "+6], %h1;\nL_SD_" tag ":"))))
+
+  ;; Load all E <= 8 expert vectors for current hv into %ek_0..%ek_3.
+  (def- load-all-experts ((dt sym)) -> (list str)
+    (lfor 0 8 (lambda ((k i64))
+      (let ((ks (str k))
+            (ld (ld-v4-global dt "%p_exp" (cat "%e" (str k) "_0") (cat "%e" (str k) "_1")
+                              (cat "%e" (str k) "_2") (cat "%e" (str k) "_3") (cat "EX" (str k)))))
+        (append (if (fx>= k 2) (list (cat "  setp.ge.u32 %p_gt, " ks ", %ee; @%p_gt bra L_EX_DONE;")) nil)
+                ld
+                (if (fx< k 7) (list "  add.u64 %p_exp, %p_exp, %row_b;") nil))))))
+
+  ;; Unpack 2 bf16x2 regs %ek_0..%ek_1 into %u0..%u3 and FMA with %wv into %a0..%a3 (or f32 %a0..%a3).
+  (def- fma-expert-fwd ((dt sym) (k i64)) -> (list str)
+    (let ((ks (str k)))
+      (if (eq dt 'f32)
+        (list (cat (if (fx>= k 2) (cat "  setp.ge.u32 %p_gt, " ks ", %ee; @%p_gt bra L_F_WR;\n") "")
+                   "  ld.shared.f32 %wv, [%sp_t+" (str (fx* k 4)) "];\n"
+                   "  fma.rn.f32 %a0, %wv, %e" ks "_0, %a0;\n  fma.rn.f32 %a1, %wv, %e" ks "_1, %a1;\n"
+                   "  fma.rn.f32 %a2, %wv, %e" ks "_2, %a2;\n  fma.rn.f32 %a3, %wv, %e" ks "_3, %a3;"))
+        (list (cat (if (fx>= k 2) (cat "  setp.ge.u32 %p_gt, " ks ", %ee; @%p_gt bra L_F_WR;\n") "")
+                   "  ld.shared.f32 %wv, [%sp_t+" (str (fx* k 4)) "];\n"
+                   "  shl.b32 %u0, %e" ks "_0, 16; and.b32 %u1, %e" ks "_0, 0xffff0000;\n"
+                   "  shl.b32 %u2, %e" ks "_1, 16; and.b32 %u3, %e" ks "_1, 0xffff0000;\n"
+                   "  fma.rn.f32 %a0, %wv, %u0, %a0; fma.rn.f32 %a1, %wv, %u1, %a1;\n"
+                   "  fma.rn.f32 %a2, %wv, %u2, %a2; fma.rn.f32 %a3, %wv, %u3, %a3;")))))
+
+  ;; 2-task unrolled BF16 FMA: unpacks expert k ONCE into %u0..%u3 and accumulates into 2 tasks (%a0..3, %c0..3), 49 regs total.
+  (def- fma-expert-fwd2 ((k i64)) -> (list str)
+    (let ((ks (str k)) (o (str (fx* k 4))))
+      (list (cat (if (fx>= k 2) (cat "  setp.ge.u32 %p_gt, " ks ", %ee; @%p_gt bra L_F2_WR;\n") "")
+                 "  shl.b32 %u0, %e" ks "_0, 16; and.b32 %u1, %e" ks "_0, 0xffff0000;\n"
+                 "  shl.b32 %u2, %e" ks "_1, 16; and.b32 %u3, %e" ks "_1, 0xffff0000;\n"
+                 "  ld.shared.f32 %wv, [%sp_t+" o "];\n"
+                 "  fma.rn.f32 %a0, %wv, %u0, %a0; fma.rn.f32 %a1, %wv, %u1, %a1;\n"
+                 "  fma.rn.f32 %a2, %wv, %u2, %a2; fma.rn.f32 %a3, %wv, %u3, %a3;\n"
+                 "  ld.shared.f32 %wv, [%sp_t1+" o "];\n"
+                 "  fma.rn.f32 %c0, %wv, %u0, %c0; fma.rn.f32 %c1, %wv, %u1, %c1;\n"
+                 "  fma.rn.f32 %c2, %wv, %u2, %c2; fma.rn.f32 %c3, %wv, %u3, %c3;"))))
+
+  ;; ============================================================================
+  ;; Kernel 1: b2a_mmoe_fwd_{bf16,f32}
+  ;; ============================================================================
+  (def b2a-mmoe-fwd-ptx-for ((arch str) (dt sym)) -> str
+    (let* ((is-f32 (eq dt 'f32))
+           (bx (b2a-mmoe-threads dt)) (ve 4) (eb (if is-f32 4 2)) (vb (if is-f32 16 8))
+           (ebs (if is-f32 "4" "2")) (vbs (if is-f32 "16" "8")) (amask (if is-f32 "15" "7"))
+           (hdr (ptx-hdr arch (b2a-mmoe-fwd-name dt)
+                  (list "  .param .u64 p_exp,\n  .param .u64 p_exp_len,\n  .param .u64 p_gate,\n  .param .u64 p_gate_len,\n  .param .u64 p_out,\n  .param .u64 p_out_len,\n  .param .u64 p_wout,\n  .param .u64 p_wout_len,\n  .param .u32 p_b,\n  .param .u32 p_t,\n  .param .u32 p_e,\n  .param .u32 p_h")))
+           (eregs (lfor 0 8 (lambda ((k i64))
+                    (let ((ks (str k)))
+                      (if is-f32
+                        (list (cat "  .reg .f32 %e" ks "_0, %e" ks "_1, %e" ks "_2, %e" ks "_3;"))
+                        (list (cat "  .reg .b32 %e" ks "_0, %e" ks "_1;")))))))
+           (regs (append
+                   (list "  .shared .align 4 .f32 smem_w[256];\n"
+                         "  .reg .pred %p_oob, %p_bad, %p_done, %p_gt, %p_a16;\n"
+                         "  .reg .u32 %tidx, %b, %bb, %tt, %ee, %hh, %nvec, %te, %t, %e, %hv, %soff, %u32t, %bf32;\n"
+                         "  .reg .u16 %u16t; .reg .b16 %h0, %h1;\n"
+                         "  .reg .u64 %exp, %gate, %out, %wout, %p_cur, %p_exp, %p_out, %p_w, %tmp64;\n"
+                         "  .reg .u64 %b_exp, %b_out, %b_gate, %b_wout, %sw_base, %sp, %sp_t, %row_b;\n"
+                         "  .reg .f32 %gf, %mx, %sm, %inv, %wv, %a0, %a1, %a2, %a3;")
+                   (if is-f32 nil (list "  .reg .f32 %u0, %u1, %u2, %u3, %c0, %c1, %c2, %c3;\n  .reg .u64 %sp_t1, %eb_step;\n  .reg .b32 %b0, %b1;"))
+                   eregs))
+           (g1 (list "  ld.param.u64 %exp, [p_exp]; ld.param.u64 %gate, [p_gate];\n  ld.param.u64 %out, [p_out]; ld.param.u64 %wout, [p_wout];\n  ld.param.u32 %bb, [p_b]; ld.param.u32 %tt, [p_t]; ld.param.u32 %ee, [p_e]; ld.param.u32 %hh, [p_h];"))
+           (gp (append (chk-ptr "%exp" (fx- eb 1)) (chk-ptr "%gate" (fx- eb 1))
+                       (chk-ptr "%out" (fx- eb 1)) (chk-ptr "%wout" 3)))
+           (gl (list (cat "  mul.wide.u32 %tmp64, %bb, %te;\n"
+                          "  ld.param.u64 %p_cur, [p_gate_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
+                          "  ld.param.u64 %p_cur, [p_wout_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
+                          "  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n"
+                          "  ld.param.u64 %p_cur, [p_exp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
+                          "  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n"
+                          "  ld.param.u64 %p_cur, [p_out_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
+                          "  mov.u64 %sw_base, smem_w; mov.u32 %tidx, %tid.x; mov.u32 %b, %ctaid.x;\n"
+                          "  setp.ge.u32 %p_oob, %b, %bb; @%p_oob bra L_EXIT;\n"
+                          "  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %b, %u32t; mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_exp, %exp, %tmp64;\n"
+                          "  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %b, %u32t; mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_out, %out, %tmp64;\n"
+                          "  mul.wide.u32 %tmp64, %b, %te; mul.lo.u64 %p_cur, %tmp64, " ebs "; add.u64 %b_gate, %gate, %p_cur;\n"
+                          "  shl.b64 %p_cur, %tmp64, 2; add.u64 %b_wout, %wout, %p_cur;\n"
+                          "  or.b64 %tmp64, %b_exp, %b_out; and.b64 %tmp64, %tmp64, " amask "; setp.eq.u64 %p_a16, %tmp64, 0;\n"
+                          "  shr.b32 %nvec, %hh, 2; mul.wide.u32 %row_b, %nvec, " vbs ";")))
+           ;; Phase 1: Softmax over E for each t < T (first T threads)
+           (smx (append
+                  (list (cat "  setp.ge.u32 %p_oob, %tidx, %tt; @%p_oob bra L_POST_SMX;\n"
+                             "  mov.f32 %mx, 0fFF800000; mov.u32 %e, 0;\nL_MX:\n"
+                             "  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_MX_D;\n"
+                             "  mad.lo.u32 %u32t, %tidx, %ee, %e; mul.wide.u32 %tmp64, %u32t, " ebs "; add.u64 %p_cur, %b_gate, %tmp64;"))
+                  (ld-scalar dt "%gf" "%p_cur")
+                  (list (cat "  max.NaN.f32 %mx, %mx, %gf; add.u32 %e, %e, 1; bra L_MX;\nL_MX_D:\n"
+                             "  mov.f32 %sm, 0.0; mov.u32 %e, 0;\nL_EXP:\n"
+                             "  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_EXP_D;\n"
+                             "  mad.lo.u32 %u32t, %tidx, %ee, %e; mul.wide.u32 %tmp64, %u32t, " ebs "; add.u64 %p_cur, %b_gate, %tmp64;"))
+                  (ld-scalar dt "%gf" "%p_cur")
+                  (list "  sub.f32 %gf, %gf, %mx; mul.f32 %gf, %gf, 0f3FB8AA3B;\n  ex2.approx.f32 %gf, %gf; add.f32 %sm, %sm, %gf;\n  shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff; add.u64 %sp, %sw_base, %tmp64;\n  st.shared.f32 [%sp], %gf; add.u32 %e, %e, 1; bra L_EXP;\nL_EXP_D:\n  rcp.rn.f32 %inv, %sm; mov.u32 %e, 0;\nL_NORM:\n  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_POST_SMX;\n  mad.lo.u32 %u32t, %tidx, %ee, %e; shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff;\n  add.u64 %sp, %sw_base, %tmp64; ld.shared.f32 %gf, [%sp]; mul.f32 %gf, %gf, %inv; st.shared.f32 [%sp], %gf;\n  add.u64 %p_w, %b_wout, %tmp64; st.global.f32 [%p_w], %gf;\n  add.u32 %e, %e, 1; bra L_NORM;\nL_POST_SMX:\n  bar.sync 0;")))
+           ;; Phase 2: hv loop (1 iteration for H=512!) -> preload all E experts -> loop t = 0..T-1
+           (body (append
+                   (list (cat "  mov.u32 %hv, %tidx;\nL_HV:\n  setp.ge.u32 %p_oob, %hv, %nvec; @%p_oob bra L_EXIT;\n  mul.wide.u32 %tmp64, %hv, " vbs "; add.u64 %p_exp, %b_exp, %tmp64; add.u64 %p_out, %b_out, %tmp64;"))
+                   (load-all-experts dt)
+                   (if is-f32
+                     (list "L_EX_DONE:\n  mov.u32 %t, 0; mov.u64 %sp_t, %sw_base;\nL_T:")
+                     (append
+                       (list "L_EX_DONE:\n  mov.u32 %t, 0; mov.u64 %sp_t, %sw_base; shl.b32 %soff, %ee, 2; cvt.u64.u32 %eb_step, %soff;\n  @!%p_a16 bra L_T;\nL_T2:\n  add.u32 %u32t, %t, 2; setp.gt.u32 %p_done, %u32t, %tt; @%p_done bra L_T;\n  add.u64 %sp_t1, %sp_t, %eb_step;\n  mov.f32 %a0, 0.0; mov.f32 %a1, 0.0; mov.f32 %a2, 0.0; mov.f32 %a3, 0.0;\n  mov.f32 %c0, 0.0; mov.f32 %c1, 0.0; mov.f32 %c2, 0.0; mov.f32 %c3, 0.0;")
+                       (lfor 0 8 (lambda ((k i64)) (fma-expert-fwd2 k)))
+                       (list "L_F2_WR:\n  cvt.rn.bf16x2.f32 %b0, %a1, %a0; cvt.rn.bf16x2.f32 %b1, %a3, %a2; st.global.cs.v2.b32 [%p_out], {%b0, %b1}; add.u64 %p_out, %p_out, %row_b;\n  cvt.rn.bf16x2.f32 %b0, %c1, %c0; cvt.rn.bf16x2.f32 %b1, %c3, %c2; st.global.cs.v2.b32 [%p_out], {%b0, %b1};\n  add.u64 %p_out, %p_out, %row_b; add.u64 %sp_t, %sp_t1, %eb_step; add.u32 %t, %t, 2; bra L_T2;\nL_T:")))
+                   (list "\n  setp.ge.u32 %p_done, %t, %tt; @%p_done bra L_HV_NXT;\n  mov.f32 %a0, 0.0; mov.f32 %a1, 0.0; mov.f32 %a2, 0.0; mov.f32 %a3, 0.0;")
+                   (lfor 0 8 (lambda ((k i64)) (fma-expert-fwd dt k)))
+                   (list "L_F_WR:")
+                   (st-v4-global dt "%p_out" "%a" "FO")
+                   (list (cat "  add.u64 %p_out, %p_out, %row_b;\n  shl.b32 %soff, %ee, 2; cvt.u64.u32 %tmp64, %soff; add.u64 %sp_t, %sp_t, %tmp64;\n"
+                              "  add.u32 %t, %t, 1; bra L_T;\nL_HV_NXT:\n  add.u32 %hv, %hv, " (str bx) "; bra L_HV;\nL_EXIT:\n  ret;\n}")))))
+      (join-chunks (list hdr regs g1 (guard-dims bx ve) gp gl smx body))))
+
+  ;; ============================================================================
+  ;; Kernel 2: b2a_mmoe_bwd_{bf16,f32} (Single-Pass Fused d_experts + d_gate)
+  ;; ============================================================================
+
+  ;; Emit fused d_exp[k] += wv * d_out and dot(d_out, exp[k]) -> warp shuffle -> smem_dw[wid, t, k].
+  (def- bwd-expert-step ((dt sym) (k i64)) -> (list str)
+    (let ((ks (str k)))
+      (if (eq dt 'f32)
+        (list (cat (if (fx>= k 2) (cat "  setp.ge.u32 %p_gt, " ks ", %ee; @%p_gt bra L_BT_NXT;\n") "")
+                   "  ld.shared.f32 %wv, [%sp_t+" (str (fx* k 4)) "];\n"
+                   "  fma.rn.f32 %d" ks "_0, %wv, %v0, %d" ks "_0; fma.rn.f32 %d" ks "_1, %wv, %v1, %d" ks "_1;\n"
+                   "  fma.rn.f32 %d" ks "_2, %wv, %v2, %d" ks "_2; fma.rn.f32 %d" ks "_3, %wv, %v3, %d" ks "_3;\n"
+                   "  mul.rn.f32 %dot, %v0, %e" ks "_0; fma.rn.f32 %dot, %v1, %e" ks "_1, %dot;\n"
+                   "  fma.rn.f32 %dot, %v2, %e" ks "_2, %dot; fma.rn.f32 %dot, %v3, %e" ks "_3, %dot;\n"
+                   "  shfl.sync.bfly.b32 %shf, %dot, 16, 31, 0xffffffff; add.rn.f32 %dot, %dot, %shf;\n"
+                   "  shfl.sync.bfly.b32 %shf, %dot, 8,  31, 0xffffffff; add.rn.f32 %dot, %dot, %shf;\n"
+                   "  shfl.sync.bfly.b32 %shf, %dot, 4,  31, 0xffffffff; add.rn.f32 %dot, %dot, %shf;\n"
+                   "  shfl.sync.bfly.b32 %shf, %dot, 2,  31, 0xffffffff; add.rn.f32 %dot, %dot, %shf;\n"
+                   "  shfl.sync.bfly.b32 %shf, %dot, 1,  31, 0xffffffff; add.rn.f32 %dot, %dot, %shf;\n"
+                   "  @!%p_l0 bra L_BK_" ks ";\n"
+                   "  ld.shared.f32 %dwv, [%sdw_t+" (str (fx* k 4)) "]; add.rn.f32 %dwv, %dwv, %dot; st.shared.f32 [%sdw_t+" (str (fx* k 4)) "], %dwv;\nL_BK_" ks ":"))
+        (list (cat (if (fx>= k 2) (cat "  setp.ge.u32 %p_gt, " ks ", %ee; @%p_gt bra L_BT_NXT;\n") "")
+                   "  ld.shared.f32 %wv, [%sp_t+" (str (fx* k 4)) "];\n"
+                   "  fma.rn.f32 %d" ks "_0, %wv, %v0, %d" ks "_0; fma.rn.f32 %d" ks "_1, %wv, %v1, %d" ks "_1;\n"
+                   "  fma.rn.f32 %d" ks "_2, %wv, %v2, %d" ks "_2; fma.rn.f32 %d" ks "_3, %wv, %v3, %d" ks "_3;\n"
+                   "  fma.rn.f32 %d" ks "_4, %wv, %v4, %d" ks "_4; fma.rn.f32 %d" ks "_5, %wv, %v5, %d" ks "_5;\n"
+                   "  fma.rn.f32 %d" ks "_6, %wv, %v6, %d" ks "_6; fma.rn.f32 %d" ks "_7, %wv, %v7, %d" ks "_7;\n"
+                   "  shl.b32 %u0, %e" ks "_0, 16; and.b32 %u1, %e" ks "_0, 0xffff0000;\n"
+                   "  shl.b32 %u2, %e" ks "_1, 16; and.b32 %u3, %e" ks "_1, 0xffff0000;\n"
+                   "  shl.b32 %u4, %e" ks "_2, 16; and.b32 %u5, %e" ks "_2, 0xffff0000;\n"
+                   "  shl.b32 %u6, %e" ks "_3, 16; and.b32 %u7, %e" ks "_3, 0xffff0000;\n"
+                   "  mul.rn.f32 %dot, %v0, %u0; fma.rn.f32 %dot, %v1, %u1, %dot;\n"
+                   "  fma.rn.f32 %dot, %v2, %u2, %dot; fma.rn.f32 %dot, %v3, %u3, %dot;\n"
+                   "  fma.rn.f32 %dot, %v4, %u4, %dot; fma.rn.f32 %dot, %v5, %u5, %dot;\n"
+                   "  fma.rn.f32 %dot, %v6, %u6, %dot; fma.rn.f32 %dot, %v7, %u7, %dot;\n"
+                   "  shfl.sync.bfly.b32 %shf, %dot, 16, 31, 0xffffffff; add.rn.f32 %dot, %dot, %shf;\n"
+                   "  shfl.sync.bfly.b32 %shf, %dot, 8,  31, 0xffffffff; add.rn.f32 %dot, %dot, %shf;\n"
+                   "  shfl.sync.bfly.b32 %shf, %dot, 4,  31, 0xffffffff; add.rn.f32 %dot, %dot, %shf;\n"
+                   "  shfl.sync.bfly.b32 %shf, %dot, 2,  31, 0xffffffff; add.rn.f32 %dot, %dot, %shf;\n"
+                   "  shfl.sync.bfly.b32 %shf, %dot, 1,  31, 0xffffffff; add.rn.f32 %dot, %dot, %shf;\n"
+                   "  @!%p_l0 bra L_BK_" ks ";\n"
+                   "  ld.shared.f32 %dwv, [%sdw_t+" (str (fx* k 4)) "]; add.rn.f32 %dwv, %dwv, %dot; st.shared.f32 [%sdw_t+" (str (fx* k 4)) "], %dwv;\nL_BK_" ks ":")))))
+
+  ;; Store all E <= 8 d_experts register accumulators once.
+  (def- store-all-dexp ((dt sym)) -> (list str)
+    (lfor 0 8 (lambda ((k i64))
+      (let ((ks (str k)))
+        (append (if (fx>= k 2) (list (cat "  setp.ge.u32 %p_gt, " ks ", %ee; @%p_gt bra L_DE_DONE;")) nil)
+                (st-v4-global dt "%p_out" (cat "%d" ks "_") (cat "DE" ks))
+                (if (fx< k 7) (list "  add.u64 %p_out, %p_out, %row_b;") nil))))))
+
+  (def b2a-mmoe-bwd-ptx-for ((arch str) (dt sym)) -> str
+    (if (not (eq dt 'f32))
+      (error (cat "b2a-mmoe-bwd-ptx-for supports only 'f32 (bf16 uses b2a_mmoe_tc_bwd_bf16), got " (str dt)))
+      (let* ((is-f32 t)
+           (bx (b2a-mmoe-threads dt)) (nw (fx/ bx 32)) (ve (if is-f32 4 8)) (eb (if is-f32 4 2))
+           (ebs (if is-f32 "4" "2")) (sh (if is-f32 "2" "3"))
+           (hdr (ptx-hdr arch (b2a-mmoe-bwd-name dt)
+                  (list "  .param .u64 p_dout,\n  .param .u64 p_dout_len,\n  .param .u64 p_exp,\n  .param .u64 p_exp_len,\n  .param .u64 p_w,\n  .param .u64 p_w_len,\n  .param .u64 p_dexp,\n  .param .u64 p_dexp_len,\n  .param .u64 p_dgate,\n  .param .u64 p_dgate_len,\n  .param .u32 p_b,\n  .param .u32 p_t,\n  .param .u32 p_e,\n  .param .u32 p_h")))
+           (eregs (lfor 0 8 (lambda ((k i64))
+                    (let ((ty (if is-f32 ".f32" ".b32")) (ks (str k)))
+                      (list (cat "  .reg " ty " %e" ks "_0, %e" ks "_1, %e" ks "_2, %e" ks "_3;"))))))
+           (dregs (lfor 0 8 (lambda ((k i64))
+                    (let ((ks (str k)))
+                      (list (if is-f32
+                              (cat "  .reg .f32 %d" ks "_0, %d" ks "_1, %d" ks "_2, %d" ks "_3;")
+                              (cat "  .reg .f32 %d" ks "_0, %d" ks "_1, %d" ks "_2, %d" ks "_3, %d" ks "_4, %d" ks "_5, %d" ks "_6, %d" ks "_7;")))))))
+           (regs (append
+                   (list (cat "  .shared .align 4 .f32 smem_w[256];\n  .shared .align 4 .f32 smem_dw[" (str (fx* nw 256)) "];\n")
+                         "  .reg .pred %p_oob, %p_bad, %p_done, %p_gt, %p_a16, %p_l0, %p_in;\n"
+                         "  .reg .u32 %tidx, %b, %bb, %tt, %ee, %hh, %nvec, %te, %t, %e, %hv, %hv_base, %wid, %lane, %soff, %idx, %u32t, %w_i;\n"
+                         "  .reg .b16 %h0, %h1;\n"
+                         "  .reg .u64 %dout, %exp, %w, %dexp, %dgate, %p_cur, %p_do, %p_exp, %p_out, %tmp64;\n"
+                         "  .reg .u64 %b_do, %b_exp, %b_w, %b_dexp, %b_dg, %sw_base, %sdw_base, %sdw_w, %sp, %sp_t, %sdw_t, %row_b;\n"
+                         "  .reg .f32 %wv, %dot, %shf, %sm, %dwv, %dgv, %v0, %v1, %v2, %v3;")
+                   (if is-f32 nil (list "  .reg .f32 %v4, %v5, %v6, %v7, %u0, %u1, %u2, %u3, %u4, %u5, %u6, %u7;\n  .reg .b32 %b0, %b1, %b2, %b3;"))
+                   eregs dregs))
+           (g1 (list "  ld.param.u64 %dout, [p_dout]; ld.param.u64 %exp, [p_exp]; ld.param.u64 %w, [p_w];\n  ld.param.u64 %dexp, [p_dexp]; ld.param.u64 %dgate, [p_dgate];\n  ld.param.u32 %bb, [p_b]; ld.param.u32 %tt, [p_t]; ld.param.u32 %ee, [p_e]; ld.param.u32 %hh, [p_h];"))
+           (gp (append (chk-ptr "%dout" (fx- eb 1)) (chk-ptr "%exp" (fx- eb 1))
+                       (chk-ptr "%dexp" (fx- eb 1)) (chk-ptr "%dgate" (fx- eb 1)) (chk-ptr "%w" 3)))
+           (gl (list (cat "  mul.wide.u32 %tmp64, %bb, %te;\n"
+                          "  ld.param.u64 %p_cur, [p_w_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
+                          "  ld.param.u64 %p_cur, [p_dgate_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
+                          "  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n"
+                          "  ld.param.u64 %p_cur, [p_exp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
+                          "  ld.param.u64 %p_cur, [p_dexp_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
+                          "  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %bb, %u32t;\n"
+                          "  ld.param.u64 %p_cur, [p_dout_len]; setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;\n"
+                          "  mov.u64 %sw_base, smem_w; mov.u64 %sdw_base, smem_dw;\n"
+                          "  mov.u32 %tidx, %tid.x; mov.u32 %b, %ctaid.x; setp.ge.u32 %p_oob, %b, %bb; @%p_oob bra L_EXIT;\n"
+                          "  shr.b32 %wid, %tidx, 5; and.b32 %lane, %tidx, 31; setp.eq.u32 %p_l0, %lane, 0;\n"
+                          "  mul.lo.u32 %u32t, %tt, %hh; mul.wide.u32 %tmp64, %b, %u32t; mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_do, %dout, %tmp64;\n"
+                          "  mul.lo.u32 %u32t, %ee, %hh; mul.wide.u32 %tmp64, %b, %u32t; mul.lo.u64 %tmp64, %tmp64, " ebs "; add.u64 %b_exp, %exp, %tmp64; add.u64 %b_dexp, %dexp, %tmp64;\n"
+                          "  mul.wide.u32 %tmp64, %b, %te; shl.b64 %p_cur, %tmp64, 2; add.u64 %b_w, %w, %p_cur;\n"
+                          "  mul.lo.u64 %p_cur, %tmp64, " ebs "; add.u64 %b_dg, %dgate, %p_cur;\n"
+                          "  or.b64 %tmp64, %b_do, %b_exp; or.b64 %tmp64, %tmp64, %b_dexp; and.b64 %tmp64, %tmp64, 15; setp.eq.u64 %p_a16, %tmp64, 0;\n"
+                          "  shr.b32 %nvec, %hh, " sh "; mul.wide.u32 %row_b, %nvec, 16;\n"
+                          ;; Load W[T*E] into smem_w and zero smem_dw[nw * 256]
+                          "  mov.u32 %idx, %tidx;\nL_LDW:\n  setp.ge.u32 %p_done, %idx, %te; @%p_done bra L_ZDW_S;\n"
+                          "  shl.b32 %soff, %idx, 2; cvt.u64.u32 %tmp64, %soff; add.u64 %p_cur, %b_w, %tmp64;\n"
+                          "  ld.global.nc.f32 %wv, [%p_cur]; add.u64 %sp, %sw_base, %tmp64; st.shared.f32 [%sp], %wv;\n"
+                          "  add.u32 %idx, %idx, " (str bx) "; bra L_LDW;\n"
+                          "L_ZDW_S:\n  mov.u32 %idx, %tidx;\nL_ZDW:\n  setp.ge.u32 %p_done, %idx, " (str (fx* nw 256)) "; @%p_done bra L_ZDW_D;\n"
+                          "  shl.b32 %soff, %idx, 2; cvt.u64.u32 %tmp64, %soff; add.u64 %sp, %sdw_base, %tmp64;\n"
+                          "  mov.f32 %wv, 0.0; st.shared.f32 [%sp], %wv; add.u32 %idx, %idx, " (str bx) "; bra L_ZDW;\nL_ZDW_D:\n"
+                          "  shl.b32 %soff, %wid, 10; cvt.u64.u32 %tmp64, %soff; add.u64 %sdw_w, %sdw_base, %tmp64;\n  bar.sync 0;")))
+           (zero-d (lfor 0 8 (lambda ((k i64))
+                     (let ((ks (str k)))
+                       (list (if is-f32
+                               (cat "  mov.f32 %d" ks "_0, 0.0; mov.f32 %d" ks "_1, 0.0; mov.f32 %d" ks "_2, 0.0; mov.f32 %d" ks "_3, 0.0;")
+                               (cat "  mov.f32 %d" ks "_0, 0.0; mov.f32 %d" ks "_1, 0.0; mov.f32 %d" ks "_2, 0.0; mov.f32 %d" ks "_3, 0.0;\n"
+                                    "  mov.f32 %d" ks "_4, 0.0; mov.f32 %d" ks "_5, 0.0; mov.f32 %d" ks "_6, 0.0; mov.f32 %d" ks "_7, 0.0;")))))))
+           (ld-do (if is-f32
+                    (append (list "  mov.f32 %v0, 0.0; mov.f32 %v1, 0.0; mov.f32 %v2, 0.0; mov.f32 %v3, 0.0;\n  @!%p_in bra L_DO_DN;")
+                            (ld-v4-global 'f32 "%p_do" "%v0" "%v1" "%v2" "%v3" "DO")
+                            (list "L_DO_DN:"))
+                    (append (list "  mov.f32 %v0, 0.0; mov.f32 %v1, 0.0; mov.f32 %v2, 0.0; mov.f32 %v3, 0.0;\n"
+                                  "  mov.f32 %v4, 0.0; mov.f32 %v5, 0.0; mov.f32 %v6, 0.0; mov.f32 %v7, 0.0;\n  @!%p_in bra L_DO_DN;")
+                            (ld-v4-global 'bf16 "%p_do" "%b0" "%b1" "%b2" "%b3" "DO")
+                            (list "  shl.b32 %v0, %b0, 16; and.b32 %v1, %b0, 0xffff0000;\n  shl.b32 %v2, %b1, 16; and.b32 %v3, %b1, 0xffff0000;\n"
+                                  "  shl.b32 %v4, %b2, 16; and.b32 %v5, %b2, 0xffff0000;\n  shl.b32 %v6, %b3, 16; and.b32 %v7, %b3, 0xffff0000;\nL_DO_DN:"))))
+           (b-main (append
+                     (list "  mov.u32 %hv_base, 0;\nL_BHV:\n  setp.ge.u32 %p_oob, %hv_base, %nvec; @%p_oob bra L_STEP_C;\n"
+                           "  add.u32 %hv, %hv_base, %tidx; setp.lt.u32 %p_in, %hv, %nvec;\n"
+                           "  mul.wide.u32 %tmp64, %hv, 16; add.u64 %p_exp, %b_exp, %tmp64; add.u64 %p_do, %b_do, %tmp64; add.u64 %p_out, %b_dexp, %tmp64;\n"
+                           "  @!%p_in bra L_EX_DONE;")
+                     (load-all-experts dt)
+                     (list "L_EX_DONE:")
+                     zero-d
+                     (list "  mov.u32 %t, 0; mov.u64 %sp_t, %sw_base; mov.u64 %sdw_t, %sdw_w;\nL_BT:\n  setp.ge.u32 %p_done, %t, %tt; @%p_done bra L_BT_END;")
+                     ld-do
+                     (lfor 0 8 (lambda ((k i64)) (bwd-expert-step dt k)))
+                     (list "L_BT_NXT:\n  add.u64 %p_do, %p_do, %row_b;\n  shl.b32 %soff, %ee, 2; cvt.u64.u32 %tmp64, %soff;\n  add.u64 %sp_t, %sp_t, %tmp64; add.u64 %sdw_t, %sdw_t, %tmp64;\n  add.u32 %t, %t, 1; bra L_BT;\nL_BT_END:\n  @!%p_in bra L_DE_DONE;")
+                     (store-all-dexp dt)
+                     (list (cat "L_DE_DONE:\n  add.u32 %hv_base, %hv_base, " (str bx) "; bra L_BHV;"))))
+           ;; Phase 3: combine warp partials smem_dw[0..nw-1, t, e] and compute softmax bwd d_gate
+           (b-tail (append
+                     (list (cat "L_STEP_C:\n  bar.sync 0; setp.ge.u32 %p_oob, %tidx, %tt; @%p_oob bra L_EXIT;\n"
+                                "  mov.f32 %sm, 0.0; mov.u32 %e, 0;\nL_C1:\n"
+                                "  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_C2_S;\n"
+                                "  mad.lo.u32 %u32t, %tidx, %ee, %e; shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff;\n"
+                                "  add.u64 %sp, %sw_base, %tmp64; ld.shared.f32 %wv, [%sp];\n"
+                                "  add.u64 %sp, %sdw_base, %tmp64; ld.shared.f32 %dwv, [%sp];\n"
+                                "  mov.u32 %w_i, 1;\nL_CW:\n  setp.ge.u32 %p_gt, %w_i, " (str nw) "; @%p_gt bra L_CW_D;\n"
+                                "  add.u64 %sp, %sp, 1024; ld.shared.f32 %dot, [%sp]; add.rn.f32 %dwv, %dwv, %dot;\n"
+                                "  add.u32 %w_i, %w_i, 1; bra L_CW;\nL_CW_D:\n"
+                                "  add.u64 %sp, %sdw_base, %tmp64; st.shared.f32 [%sp], %dwv;\n"
+                                "  fma.rn.f32 %sm, %wv, %dwv, %sm; add.u32 %e, %e, 1; bra L_C1;\n"
+                                "L_C2_S:\n  mov.u32 %e, 0;\nL_C2:\n"
+                                "  setp.ge.u32 %p_done, %e, %ee; @%p_done bra L_EXIT;\n"
+                                "  mad.lo.u32 %u32t, %tidx, %ee, %e; shl.b32 %soff, %u32t, 2; cvt.u64.u32 %tmp64, %soff;\n"
+                                "  add.u64 %sp, %sw_base, %tmp64; ld.shared.f32 %wv, [%sp];\n"
+                                "  add.u64 %sp, %sdw_base, %tmp64; ld.shared.f32 %dwv, [%sp];\n"
+                                "  sub.rn.f32 %dgv, %dwv, %sm; mul.rn.f32 %dgv, %wv, %dgv;\n"
+                                "  mul.wide.u32 %tmp64, %u32t, " ebs "; add.u64 %p_cur, %b_dg, %tmp64;"))
+                     (st-scalar dt "%dgv" "%p_cur")
+                     (list "  add.u32 %e, %e, 1; bra L_C2;\nL_EXIT:\n  ret;\n}"))))
+      (join-chunks (list hdr regs g1 (guard-dims bx ve) gp gl b-main b-tail)))))
+
+  (def b2a-mmoe-all-kernels-for ((arch str)) -> (list (list any))
+    (list (list (b2a-mmoe-fwd-name 'bf16) (b2a-mmoe-fwd-ptx-for arch 'bf16) 128)
+          (list (b2a-mmoe-fwd-name 'f32) (b2a-mmoe-fwd-ptx-for arch 'f32) 128)
+          (list (b2a-mmoe-bwd-name 'f32) (b2a-mmoe-bwd-ptx-for arch 'f32) 128))))

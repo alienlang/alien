@@ -1,0 +1,167 @@
+;;; bench/ml/recsys_p1b/cuda_b2a_loss_opt.aln -- Zero-Barrier 1-Warp Pure-Alien PTX
+;;; Multi-Task Weighted BCE / Focal Loss + Calibration Accumulator (sm_80 / sm_90).
+;;;
+;;; 100% pure (--caps none, zero C edits, zero spills/stack/SMEM on sm_80 & sm_90a).
+;;; Key optimizations:
+;;;   * 1-warp (32-thread) CTAs with ZERO bar.sync and ZERO SMEM: grid = (T, S, 1) with
+;;;     S = min(32, ceil(B / 32)) so 100% of launched CTAs do active work (96-256 CTAs).
+;;;   * Pure register warp-shuffle (shfl.sync.bfly) reduction in both stage 1 and stage 2.
+;;;   * Stage-2 1-warp (32-thread) zero-barrier reducer (S <= 32 -> single load per lane).
+;;;   * Bit-deterministic A2 == A1 replay (zero atomics) and fail-closed launch guards.
+
+(module cuda_b2a_loss_opt
+  (import ml.cuda_moe_route_fused :as mr)
+  (import common_util :as _cu)
+  (export b2a-rl-splits b2a-rl-fb-name b2a-rl-fb-grid b2a-rl-fb-ptx-for
+          b2a-rl-reduce-name b2a-rl-reduce-grid b2a-rl-reduce-ptx-for
+          b2a-rl-all-kernels-for)
+
+  ;; Deterministic split count S in [1, 32] for 1-warp CTAs (0 idle CTAs, 1 load/lane in stage 2).
+  (def b2a-rl-splits ((b i64)) -> i64
+    (let ((s (mr/ceil-div b 32)))
+      (cond ((fx< s 1) 1) ((fx> s 32) 32) (t s))))
+
+  ;; Entry name for fused BCE or Focal loss forward+backward kernel.
+  (def b2a-rl-fb-name ((dt sym) (focal bool)) -> str
+    (let ((_d (mr/check-dt! "b2a-rl-fb-name" dt)))
+      (cat "b2a_rl_" (if focal "focal" "bce") "_fb_" (str dt))))
+
+  ;; Launch grid (T, S, 1) with block (32, 1, 1).
+  (def b2a-rl-fb-grid ((b i64) (t-cnt i64)) -> (list i64) (list t-cnt (b2a-rl-splits b) 1))
+
+  (def b2a-rl-reduce-name () -> str "b2a_rl_stats_reduce_f32")
+  (def b2a-rl-reduce-grid () -> (list i64) (list 1 1 1))
+
+  (def- rl-guard ((threads i64) (needs (list any)) (extra (list (list str)))) -> (list str)
+    (mr/cat-lines
+      (list
+        (list (cat "  mov.u32 %r92, %ntid.x;\n  setp.ne.u32 %p28, %r92, " (str threads)
+                   ";\n  mov.u32 %r92, %ntid.y;\n  setp.ne.u32 %p29, %r92, 1;\n  or.pred %p28, %p28, %p29;"
+                   "\n  mov.u32 %r92, %ntid.z;\n  setp.ne.u32 %p29, %r92, 1;\n  or.pred %p28, %p28, %p29;"
+                   "\n  mov.u32 %r92, %nctaid.z;\n  setp.ne.u32 %p29, %r92, 1;\n  or.pred %p28, %p28, %p29;"))
+        (mr/need-lines needs nil)
+        (mr/extra-lines extra)
+        (list (mr/ins "@%p28 trap")))))
+
+  ;; Stable FP32 sigmoid(z) (%f2), log(1 + exp(-|z|)) (%f3), and z >= 0 (%p6).
+  (def- sig-and-log1p-f32 () -> (list str)
+    (list "  abs.f32 %f4, %f0;\n  neg.f32 %f5, %f4;\n  mul.rn.f32 %f5, %f5, 0f3FB8AA3B;\n  ex2.approx.f32 %f5, %f5;\n  add.rn.f32 %f6, %f5, 0f3F800000;\n  lg2.approx.f32 %f3, %f6;\n  mul.rn.f32 %f3, %f3, 0f3F317218;\n  rcp.rn.f32 %f6, %f6;\n  mul.rn.f32 %f4, %f5, %f6;\n  setp.ge.f32 %p6, %f0, 0f00000000;\n  selp.f32 %f2, %f6, %f4, %p6;"))
+
+  ;; Stable FP32 BCE loss (%f7) and d_logit (%f8).
+  (def- bce-math-f32 () -> (list str)
+    (list "  sub.rn.f32 %f4, 0f3F800000, %f1;\n  neg.f32 %f5, %f1;\n  selp.f32 %f4, %f4, %f5, %p6;\n  setp.eq.f32 %p9, %f4, 0f00000000;\n  mul.rn.f32 %f7, %f4, %f0;\n  selp.f32 %f7, 0f00000000, %f7, %p9;\n  add.rn.f32 %f7, %f3, %f7;\n  sub.rn.f32 %f8, %f2, %f1;"))
+
+  ;; Singularity-free FP32 sigmoid focal loss (%f7) and exact gradient (%f8).
+  (def- focal-math-f32 () -> (list str)
+    (append
+      (bce-math-f32)
+      (list "  abs.f32 %f9, %f8;\n  sub.rn.f32 %f10, 0f3F800000, %f9;\n  setp.eq.f32 %p7, %f14, 0f00000000;\n  setp.le.f32 %p8, %f9, 0f00000000;\n  selp.f32 %f11, 0f3F800000, %f9, %p8;\n  lg2.approx.f32 %f11, %f11;\n  mul.rn.f32 %f11, %f14, %f11;\n  ex2.approx.f32 %f11, %f11;\n  selp.f32 %f11, 0f00000000, %f11, %p8;\n  selp.f32 %f11, 0f3F800000, %f11, %p7;\n  fma.rn.f32 %f12, %f1, 0fC0000000, 0f3F800000;\n  mul.rn.f32 %f12, %f12, %f10;\n  mul.rn.f32 %f12, %f12, %f14;\n  setp.eq.f32 %p9, %f12, 0f00000000;"
+            "  setp.num.f32 %p10, %f7, %f7;\n  and.pred %p9, %p9, %p10;\n  mul.rn.f32 %f12, %f12, %f7;\n  selp.f32 %f12, 0f00000000, %f12, %p9;\n  add.rn.f32 %f8, %f8, %f12;\n  mul.rn.f32 %f8, %f8, %f11;\n  mul.rn.f32 %f7, %f7, %f11;")))
+
+  ;; 32-lane warp butterfly reduction of %f20..%f23 using %f24..%f27.
+  (def- warp-reduce4 () -> (list str)
+    (list "  shfl.sync.bfly.b32 %f24, %f20, 16, 31, 0xffffffff; add.rn.f32 %f20, %f20, %f24;\n  shfl.sync.bfly.b32 %f25, %f21, 16, 31, 0xffffffff; add.rn.f32 %f21, %f21, %f25;\n  shfl.sync.bfly.b32 %f26, %f22, 16, 31, 0xffffffff; add.rn.f32 %f22, %f22, %f26;\n  shfl.sync.bfly.b32 %f27, %f23, 16, 31, 0xffffffff; add.rn.f32 %f23, %f23, %f27;"
+          "  shfl.sync.bfly.b32 %f24, %f20, 8,  31, 0xffffffff; add.rn.f32 %f20, %f20, %f24;\n  shfl.sync.bfly.b32 %f25, %f21, 8,  31, 0xffffffff; add.rn.f32 %f21, %f21, %f25;\n  shfl.sync.bfly.b32 %f26, %f22, 8,  31, 0xffffffff; add.rn.f32 %f22, %f22, %f26;\n  shfl.sync.bfly.b32 %f27, %f23, 8,  31, 0xffffffff; add.rn.f32 %f23, %f23, %f27;"
+          "  shfl.sync.bfly.b32 %f24, %f20, 4,  31, 0xffffffff; add.rn.f32 %f20, %f20, %f24;\n  shfl.sync.bfly.b32 %f25, %f21, 4,  31, 0xffffffff; add.rn.f32 %f21, %f21, %f25;\n  shfl.sync.bfly.b32 %f26, %f22, 4,  31, 0xffffffff; add.rn.f32 %f22, %f22, %f26;\n  shfl.sync.bfly.b32 %f27, %f23, 4,  31, 0xffffffff; add.rn.f32 %f23, %f23, %f27;"
+          "  shfl.sync.bfly.b32 %f24, %f20, 2,  31, 0xffffffff; add.rn.f32 %f20, %f20, %f24;\n  shfl.sync.bfly.b32 %f25, %f21, 2,  31, 0xffffffff; add.rn.f32 %f21, %f21, %f25;\n  shfl.sync.bfly.b32 %f26, %f22, 2,  31, 0xffffffff; add.rn.f32 %f22, %f22, %f26;\n  shfl.sync.bfly.b32 %f27, %f23, 2,  31, 0xffffffff; add.rn.f32 %f23, %f23, %f27;"
+          "  shfl.sync.bfly.b32 %f24, %f20, 1,  31, 0xffffffff; add.rn.f32 %f20, %f20, %f24;\n  shfl.sync.bfly.b32 %f25, %f21, 1,  31, 0xffffffff; add.rn.f32 %f21, %f21, %f25;\n  shfl.sync.bfly.b32 %f26, %f22, 1,  31, 0xffffffff; add.rn.f32 %f22, %f22, %f26;\n  shfl.sync.bfly.b32 %f27, %f23, 1,  31, 0xffffffff; add.rn.f32 %f23, %f23, %f27;"))
+
+  ;; Stage-1 zero-barrier 1-warp (32-thread) fused forward+backward entry (0 B SMEM).
+  (def- fb-entry ((dt sym) (focal bool)) -> (list str)
+    (let* ((ps (if focal
+                 (list (cons 'ptr "logits") (cons 'ptr "labels") (cons 'ptr "row_w")
+                       (cons 'ptr "task_w") (cons 'ptr "d_logits") (cons 'ptr "part_stats")
+                       (cons 'u32 "b_sz") (cons 'u32 "n_tasks") (cons 'u32 "splits")
+                       (cons 'u32 "gscale_bits") (cons 'u32 "gamma_bits"))
+                 (list (cons 'ptr "logits") (cons 'ptr "labels") (cons 'ptr "row_w")
+                       (cons 'ptr "task_w") (cons 'ptr "d_logits") (cons 'ptr "part_stats")
+                       (cons 'u32 "b_sz") (cons 'u32 "n_tasks") (cons 'u32 "splits")
+                       (cons 'u32 "gscale_bits"))))
+           (needs (list (cons "%rd20" (list "%r80" "%r81"))
+                        (cons "%rd21" (list "%r80" "%r81"))
+                        (cons "%rd22" (list "%r80"))
+                        (cons "%rd23" (list "%r81"))
+                        (cons "%rd24" (list "%r80" "%r81"))
+                        (cons "%rd25" (list "%r82" "%r81" "4"))))
+           (extra (append
+                    (list (list "setp.eq.u32 %p29, %r80, 0")
+                          (list "setp.eq.u32 %p29, %r81, 0")
+                          (list "setp.eq.u32 %p29, %r82, 0")
+                          (list "setp.ge.u32 %p29, %r83, 2139095040"))
+                    (if focal (list (list "setp.ge.u32 %p29, %r84, 2139095040")) nil)
+                    (list (list "mov.u32 %r92, %nctaid.x" "setp.ne.u32 %p29, %r92, %r81")
+                          (list "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, %r82")
+                          (mr/elem-align-check (list "%rd1" "%rd2" "%rd5") (_cu/elem-mask dt))
+                          (mr/elem-align-check (list "%rd3" "%rd4" "%rd6") 3)))))
+      (mr/cat-lines
+        (list (mr/head (b2a-rl-fb-name dt focal) (mr/decl-params ps) 32 0)
+              (mr/load-params ps 1 80)
+              (rl-guard 32 needs extra)
+              (list "  mov.u32 %r1, %ctaid.x;\n  mov.u32 %r2, %ctaid.y;\n  mov.u32 %r3, %tid.x;\n  mov.b32 %f16, %r83;")
+              (if focal (list (mr/ins "mov.b32 %f14, %r84")) nil)
+              (mr/ld-elem 'f32 "%f15" "%rd4" "%r1")
+              (list "  mul.rn.f32 %f17, %f15, %f16;"
+                    "  mov.f32 %f20, 0f00000000;\n  mov.f32 %f21, 0f00000000;\n  mov.f32 %f22, 0f00000000;\n  mov.f32 %f23, 0f00000000;"
+                    "  mul.wide.u32 %rd7, %r2, 32;\n  cvt.u64.u32 %rd8, %r3;\n  add.u64 %rd7, %rd7, %rd8;"
+                    "  mul.wide.u32 %rd8, %r82, 32;\n  cvt.u64.u32 %rd9, %r80;"
+                    "L_RL_B:\n  setp.ge.u64 %p1, %rd7, %rd9;\n  @%p1 bra L_RL_RED;\n  cvt.u32.u64 %r4, %rd7;\n  mad.lo.u32 %r6, %r4, %r81, %r1;")
+              (mr/ld-elem 'f32 "%f13" "%rd3" "%r4")
+              (list "  setp.le.f32 %p2, %f13, 0f00000000;\n  @%p2 bra L_RL_ZERO;")
+              (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/ld-elem dt "%f1" "%rd2" "%r6")
+              (sig-and-log1p-f32)
+              (if focal (focal-math-f32) (bce-math-f32))
+              (list "  mul.rn.f32 %f8, %f8, %f13;\n  mul.rn.f32 %f8, %f8, %f17;\n  fma.rn.f32 %f20, %f7, %f13, %f20;\n  fma.rn.f32 %f21, %f2, %f13, %f21;\n  fma.rn.f32 %f22, %f1, %f13, %f22;\n  add.rn.f32 %f23, %f23, %f13;")
+              (mr/st-elem dt "%rd5" "%r6" "%f8")
+              (list "  bra L_RL_NEXT;\nL_RL_ZERO:\n  mov.f32 %f8, 0f00000000;")
+              (mr/st-elem dt "%rd5" "%r6" "%f8")
+              (list "L_RL_NEXT:\n  add.u64 %rd7, %rd7, %rd8;\n  bra L_RL_B;\nL_RL_RED:")
+              (warp-reduce4)
+              (list "  setp.ne.u32 %p14, %r3, 0;\n  @%p14 bra L_RL_DONE;\n  mad.lo.u32 %r37, %r2, %r81, %r1;")
+              (mr/addr "%rd33" "%rd6" "%r37" 16)
+              (list "  and.b64 %rd32, %rd33, 15;\n  setp.eq.u64 %p15, %rd32, 0;\n  @!%p15 bra L_RL_ST_SC;\n  st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23};\n  bra L_RL_DONE;\nL_RL_ST_SC:\n  st.global.f32 [%rd33], %f20;\n  st.global.f32 [%rd33+4], %f21;\n  st.global.f32 [%rd33+8], %f22;\n  st.global.f32 [%rd33+12], %f23;\nL_RL_DONE:\n  ret;\n}")))))
+
+  (def b2a-rl-fb-ptx-for ((arch str) (dt sym) (focal bool)) -> str
+    (let ((_a (mr/check-arch! "b2a-rl-fb-ptx-for" arch)) (_d (mr/check-dt! "b2a-rl-fb-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (fb-entry dt focal)))))
+
+  ;; Stage-2 1-warp (32-thread) zero-barrier reducer: [S, T, 4] -> out_stats[T, 4] + out_loss[1].
+  (def- reduce-entry () -> (list str)
+    (let* ((ps (list (cons 'ptr "part_stats") (cons 'ptr "task_w")
+                     (cons 'ptr "out_stats") (cons 'ptr "out_loss")
+                     (cons 'u32 "splits") (cons 'u32 "n_tasks")))
+           (needs (list (cons "%rd20" (list "%r80" "%r81" "4"))
+                        (cons "%rd21" (list "%r81"))
+                        (cons "%rd22" (list "%r81" "4"))
+                        (cons "%rd23" (list "1"))))
+           (extra (list (list "setp.eq.u32 %p29, %r80, 0")
+                        (list "setp.eq.u32 %p29, %r81, 0")
+                        (list "mov.u32 %r92, %nctaid.x" "setp.ne.u32 %p29, %r92, 1")
+                        (list "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, 1")
+                        (mr/elem-align-check (list "%rd1" "%rd2" "%rd3" "%rd4") 3))))
+      (mr/cat-lines
+        (list (mr/head (b2a-rl-reduce-name) (mr/decl-params ps) 32 0)
+              (mr/load-params ps 1 80)
+              (rl-guard 32 needs extra)
+              (list "  and.b64 %rd30, %rd1, 15;\n  setp.eq.u64 %p10, %rd30, 0;\n  and.b64 %rd30, %rd3, 15;\n  setp.eq.u64 %p11, %rd30, 0;"
+                    "  mov.u32 %r1, %tid.x;\n  mov.f32 %f30, 0f00000000;\n  mov.u32 %r2, 0;\nL_RR_T:\n  setp.ge.u32 %p1, %r2, %r81;\n  @%p1 bra L_RR_END;\n  mov.f32 %f20, 0f00000000;\n  mov.f32 %f21, 0f00000000;\n  mov.f32 %f22, 0f00000000;\n  mov.f32 %f23, 0f00000000;\n  mov.u32 %r3, %r1;\nL_RR_S:\n  setp.ge.u32 %p2, %r3, %r80;\n  @%p2 bra L_RR_SHF;\n  mad.lo.u32 %r4, %r3, %r81, %r2;")
+              (mr/addr "%rd32" "%rd1" "%r4" 16)
+              (list "  @!%p10 bra L_RR_LD_SC;\n  ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32];\n  bra L_RR_LD_OK;\nL_RR_LD_SC:\n  ld.global.nc.f32 %f0, [%rd32];\n  ld.global.nc.f32 %f1, [%rd32+4];\n  ld.global.nc.f32 %f2, [%rd32+8];\n  ld.global.nc.f32 %f3, [%rd32+12];\nL_RR_LD_OK:\n  add.rn.f32 %f20, %f20, %f0;\n  add.rn.f32 %f21, %f21, %f1;\n  add.rn.f32 %f22, %f22, %f2;\n  add.rn.f32 %f23, %f23, %f3;\n  add.u32 %r3, %r3, 32;\n  bra L_RR_S;\nL_RR_SHF:")
+              (warp-reduce4)
+              (list "  setp.ne.u32 %p5, %r1, 0;\n  @%p5 bra L_RR_TNXT;")
+              (mr/addr "%rd33" "%rd3" "%r2" 16)
+              (list "  @!%p11 bra L_RR_ST_SC;\n  st.global.v4.f32 [%rd33], {%f20, %f21, %f22, %f23};\n  bra L_RR_ST_OK;\nL_RR_ST_SC:\n  st.global.f32 [%rd33], %f20;\n  st.global.f32 [%rd33+4], %f21;\n  st.global.f32 [%rd33+8], %f22;\n  st.global.f32 [%rd33+12], %f23;\nL_RR_ST_OK:")
+              (mr/ld-elem 'f32 "%f4" "%rd2" "%r2")
+              (list "  max.NaN.f32 %f5, %f23, 0f2B8CBCCC;\n  div.rn.f32 %f6, %f20, %f5;\n  fma.rn.f32 %f30, %f4, %f6, %f30;\nL_RR_TNXT:\n  add.u32 %r2, %r2, 1;\n  bra L_RR_T;\nL_RR_END:\n  setp.ne.u32 %p5, %r1, 0;\n  @%p5 bra L_RR_DONE;\n  st.global.f32 [%rd4], %f30;\nL_RR_DONE:\n  ret;\n}")))))
+
+  (def b2a-rl-reduce-ptx-for ((arch str)) -> str
+    (let ((_a (mr/check-arch! "b2a-rl-reduce-ptx-for" arch)))
+      (mr/moe-ptx-module-for arch (list (reduce-entry)))))
+
+  ;; Full 5-kernel catalog (bce/focal x f32/bf16 + reduce) for ptxas verification.
+  (def b2a-rl-all-kernels-for ((arch str)) -> (list (list any))
+    (list (list (b2a-rl-fb-name 'f32 nil) (b2a-rl-fb-ptx-for arch 'f32 nil) 32)
+          (list (b2a-rl-fb-name 'bf16 nil) (b2a-rl-fb-ptx-for arch 'bf16 nil) 32)
+          (list (b2a-rl-fb-name 'f32 t) (b2a-rl-fb-ptx-for arch 'f32 t) 32)
+          (list (b2a-rl-fb-name 'bf16 t) (b2a-rl-fb-ptx-for arch 'bf16 t) 32)
+          (list (b2a-rl-reduce-name) (b2a-rl-reduce-ptx-for arch) 32))))

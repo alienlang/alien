@@ -11,6 +11,7 @@ Parity Verifier, and Fail-Closed Deterministic Reducer for all 29 canonical cell
 
 from __future__ import annotations
 
+import time
 import argparse
 import datetime
 import hashlib
@@ -117,6 +118,11 @@ CANONICAL_SOURCE_FILES = frozenset({
     "lib/ml/cuda_recsys_mods/cuda_recsys_cross.aln",
     "lib/ml/cuda_recsys_mods/cuda_recsys_loss.aln",
     "lib/ml/cuda_recsys_mods/cuda_recsys_mmoe.aln",
+    "bench/ml/recsys_p1b/cuda_b2a_loss_opt.aln",
+    "bench/ml/recsys_p1b/cuda_b2a_mmoe_opt.aln",
+    "bench/ml/recsys_p1b/cuda_b2a_mmoe_tc.aln",
+    "bench/ml/recsys_p1b/cuda_b2a_cross_opt.aln",
+    "bench/ml/recsys_p1b/cuda_b2a_cross_fused.aln",
 })
 
 CANONICAL_CLOSURE_FILES = frozenset(CANONICAL_SOURCE_FILES | {
@@ -145,6 +151,12 @@ CANONICAL_GATE_S_KERNELS = frozenset({
         "lw_attn_fwd_bf16_d64", "lw_attn_bwd_dq_bf16_d64", "lw_attn_bwd_dkv_bf16_d64",
         "lw_attn_fwd_bf16_d128", "lw_attn_bwd_dq_bf16_d128", "lw_attn_bwd_dkv_bf16_d128",
         "lw_attn_fwd_f32_d64", "lw_attn_bwd_dq_f32_d64", "lw_attn_bwd_dkv_f32_d64",
+        "b2a_rl_bce_fb_f32", "b2a_rl_bce_fb_bf16", "b2a_rl_focal_fb_f32", "b2a_rl_focal_fb_bf16", "b2a_rl_stats_reduce_f32",
+        "b2a_mmoe_fwd_bf16", "b2a_mmoe_fwd_f32", "b2a_mmoe_bwd_f32", "b2a_mmoe_tc_bwd_bf16",
+        "b2a_bfm_dv_s2_bf16", "b2a_bfm_f32_comb_prep", "b2a_bfm_f32_bwd_merge", "b2a_bfm_f32_bwd_dx",
+        "b2a_dcn_hv_none_infer_bf16", "b2a_dcn_hv_none_train_bf16", "b2a_dcn_hv_silu_train_bf16", "b2a_dcn_dh_ut_acc_bf16",
+        "b2a_dcn_colsum_bf16",
+        "b2a_dcn_l1_fb_none_bf16", "b2a_dcn_l1_fb_silu_bf16", "b2a_dcn_bwd0_none_bf16", "b2a_dcn_bwd0_silu_bf16",
     )
 })
 
@@ -182,7 +194,7 @@ _CANONICAL_BACKEND_SUFFIX: Dict[str, str] = {
 
 _ROW_KEY_ORDER: Tuple[str, ...] = (
     "cell", "arch", "kernel_backend",
-    "graph_mechanism", "plan_info_checked", "cgraph", "cg_patch",
+    "graph_mechanism", "graph_captured", "zero_staging_copies",
     "alien_copied_bytes_per_replay",
     "trials", "reps",
     "alien_us", "alien_p95_us", "pt_us", "pt_p95_us",
@@ -227,35 +239,7 @@ CANONICAL_OUTPUT_NAMES: Dict[str, Tuple[str, ...]] = {
 }
 
 CANONICAL_COPIED_BYTES: Dict[str, int] = {
-    "dcn_lr2_bf16_b4096_d1024_r128_fwd": 8388608,
-    "dcn_lr2_bf16_b4096_d1024_r128_train": 17829888,
-    "dcn_lr2_silu_bf16_b4096_d1024_r128_train": 34607104,
-    "dcn_lr2_bf16_b4096_d2048_r256_train": 37756928,
-    "bfm_bf16_b4096_d1024_r128_fwd": 1048576,
-    "bfm_bf16_b4096_d1024_r128_train": 9699328,
-    "bfm_f32_b4096_d1024_r128_train": 19398656,
-    "mmoe_b4096_t4_e6_h512_bf16_fwd": 17170432,
-    "mmoe_b4096_t4_e6_h512_bf16_train": 42532864,
-    "mmoe_b4096_t7_e6_h512_bf16_fwd": 30048256,
-    "mmoe_b4096_t7_e6_h512_bf16_train": 55558144,
-    "mmoe_b2048_t15_e8_h512_bf16_fwd": 32440320,
-    "mmoe_b2048_t15_e8_h512_bf16_train": 49709056,
-    "mmoe_b2048_t7_e6_h512_f32_fwd": 29704192,
-    "mmoe_b2048_t7_e6_h512_f32_train": 55214080,
-    "bce_f32_b4096_t7": 114804,
-    "bce_bf16_b4096_t8": 65668,
-    "bce_f32_b10240_t3": 122932,
-    "focal_f32_b4096_t7": 114804,
-    "focal_bf16_b4096_t8": 65668,
-    "focal_f32_b10240_t3": 122932,
-    "self_20x20_d64_bf16_fwd": 21626880,
-    "self_20x20_d64_bf16_train": 84541440,
-    "self_15x15_d64_bf16_fwd": 16220160,
-    "self_15x15_d64_bf16_train": 63406080,
-    "self_20x20_d64_f32_train": 168427520,
-    "pma_16x128_d64_bf16_fwd": 17301504,
-    "pma_32x256_d128_bf16_fwd": 34078720,
-    "pma_32x256_d128_bf16_train": 604504064,
+    c: 0 for cells in CANONICAL_CELLS.values() for c in cells
 }
 
 _GB1_CELLS = frozenset({
@@ -381,10 +365,25 @@ def _triton_version() -> str:
         return "unknown"
 
 
+def _active_gpu_uuid() -> Optional[str]:
+    try:
+        u = getattr(torch.cuda.get_device_properties(0), "uuid", None)
+        if u is not None:
+            s = str(u).strip()
+            if s:
+                return s if s.startswith("GPU-") else f"GPU-{s}"
+    except Exception:
+        pass
+    return None
+
+
 def _gpu_pci_bus_id() -> Optional[str]:
+    u = _active_gpu_uuid()
+    if not u:
+        return None
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=pci.bus_id", "--format=csv,noheader"],
+            ["nvidia-smi", "-i", u, "--query-gpu=pci.bus_id", "--format=csv,noheader"],
             text=True,
             timeout=10,
         ).strip().splitlines()
@@ -398,9 +397,12 @@ def _gpu_pci_bus_id() -> Optional[str]:
 
 
 def _gpu_sm_clock_mhz() -> Optional[int]:
+    u = _active_gpu_uuid()
+    if not u:
+        return None
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=clocks.sm", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "-i", u, "--query-gpu=clocks.sm", "--format=csv,noheader,nounits"],
             text=True,
             timeout=10,
         ).strip().splitlines()
@@ -506,11 +508,11 @@ def compute_b2a_manifest(repo_root: pathlib.Path, bins_dir: pathlib.Path) -> Dic
         ),
         "reproduce_build": (
             "make ml-runtime && ./build/alien --lib-dir lib --lib-dir lib/ml/cuda_recsys_mods "
-            "--lib-dir lib/ml/cuda_ops_mods --lib-dir lib/ptx_mods "
+            "--lib-dir lib/ml/cuda_ops_mods --lib-dir lib/ptx_mods --lib-dir bench/ml/recsys_p1b "
             "--file bench/ml/recsys_p1b/bench_p1b_b2a_pure_aln.aln --bin <out>"
         ),
         "closure_scope": (
-            "9 selected Batch-2A files (6 kernel modules plus benchmark driver, Python orchestrator/reducer, "
+            "14 selected Batch-2A files (11 kernel modules plus benchmark driver, Python orchestrator/reducer, "
             "and sanitizer cert driver); compiled executables alien-ml-rt, bench_p1b_b2a_pure_aln, and "
             "cert_p1b_b2a are independently bound by whole-binary SHA-256 across bins-dir, checkout, raw "
             "captures, and Gate M receipts."
@@ -1100,16 +1102,27 @@ def run_full_suite(bins_dir: pathlib.Path, out_json: Optional[pathlib.Path] = No
         dynamo_frames_baseline = dict(torch._dynamo.utils.counters["frames"])
         parity_worst: Dict[str, Dict[str, float]] = {}
 
-        # Short GPU clock pre-stabilization warmup before round 0 (logs SM clock)
-        w_a = torch.randn((2048, 2048), device="cuda", dtype=torch.bfloat16)
-        w_b = torch.randn((2048, 2048), device="cuda", dtype=torch.bfloat16)
-        for _ in range(40):
-            _ = w_a @ w_b
-        torch.cuda.synchronize()
-        del w_a, w_b
-        print(f"=== GPU pre-stabilization complete (sm_clock_mhz={_gpu_sm_clock_mhz()}) ===", flush=True)
+        # Identical GPU SM boost-clock prime helper called before EVERY PyTorch round
+        # (exact 1000 x 4096x4096 BF16 matmuls, matching bench_p1b_b2a_pure_aln.aln 1-for-1;
+        # reads SM clock during final 400 queued prime GEMMs (~200 ms > nvidia-smi spawn latency) before sync).
+        def _prime_gpu_clock() -> Optional[int]:
+            w_a = torch.full((4096, 4096), 0.01, device="cuda", dtype=torch.bfloat16)
+            w_b = torch.full((4096, 4096), 0.01, device="cuda", dtype=torch.bfloat16)
+            for _ in range(600):
+                _ = w_a @ w_b
+            torch.cuda.synchronize()
+            for _ in range(400):
+                _ = w_a @ w_b
+            clk = _gpu_sm_clock_mhz()
+            torch.cuda.synchronize()
+            del w_a, w_b
+            return clk
 
-        def _run_pt_round(r_idx: int) -> None:
+        print(f"=== GPU pre-stabilization complete (sm_clock_mhz={_prime_gpu_clock()}) ===", flush=True)
+        round_sm_clocks: List[Dict[str, Any]] = []
+
+        def _run_pt_round(r_idx: int) -> Tuple[Optional[int], Optional[int]]:
+            clk_s = _prime_gpu_clock()
             for c in expected_b2a:
                 cinfo = cases[c]
                 eff_reps = reps * cinfo["reps_mult"]
@@ -1137,9 +1150,11 @@ def run_full_suite(bins_dir: pathlib.Path, out_json: Optional[pathlib.Path] = No
             cur_frames = dict(torch._dynamo.utils.counters["frames"])
             if cur_frames != dynamo_frames_baseline:
                 raise RuntimeError(f"UNEXPECTED DYNAMO RECOMPILE IN TIMED ROUND {r_idx}: {dynamo_frames_baseline} -> {cur_frames}")
+            return clk_s, _gpu_sm_clock_mhz()
 
-        def _run_aln_round(r_idx: int) -> None:
-            # Remove prior round's alien_*.bin dumps so every round must produce fresh verified dumps (closes R2-M2!)
+        def _run_aln_round(r_idx: int) -> Tuple[Optional[int], Optional[int]]:
+            # Alien runs its own identical 250ms 4096x4096 BF16 prime inside its live CUDA context
+            # and reports sm_clock_start_mhz / sm_clock_end_mhz while GPU 0 is actively hot (before rt-stop).
             for c in expected_b2a:
                 cdir = data_dir / c
                 if cdir.is_dir():
@@ -1155,6 +1170,9 @@ def run_full_suite(bins_dir: pathlib.Path, out_json: Optional[pathlib.Path] = No
                 "--reps", str(reps),
                 "--dump", "1",
             ]
+            active_uuid = _active_gpu_uuid()
+            if active_uuid:
+                cmd.extend(["--gpu-uuid", active_uuid])
             res = subprocess.run(cmd, env=env, capture_output=True, text=True)
             if r_idx == 0:
                 print(res.stdout, flush=True)
@@ -1163,14 +1181,18 @@ def run_full_suite(bins_dir: pathlib.Path, out_json: Optional[pathlib.Path] = No
             doc = json.loads(aln_json.read_text(encoding="utf-8"))
             if doc.get("active_handles") != 0:
                 raise RuntimeError(f"Alien leaked GPU handles on round {r_idx}: {doc.get('active_handles')}")
+            clk_s = int(doc["sm_clock_start_mhz"]) if doc.get("sm_clock_start_mhz") else None
+            clk_e = int(doc["sm_clock_end_mhz"]) if doc.get("sm_clock_end_mhz") else None
             rows = doc.get("rows") or []
             got_ids = [r["cell"] for r in rows]
             if len(got_ids) != 29 or set(got_ids) != set(expected_b2a):
                 raise RuntimeError(f"Alien round {r_idx} cell set mismatch: got {len(got_ids)}")
             for r in rows:
                 cid = r["cell"]
-                if r.get("cgraph") != 1 or r.get("cg_patch") != 0 or r.get("plan_info_checked") is not True:
-                    raise RuntimeError(f"Alien round {r_idx} {cid} violated cgraph=1 cg_patch=0 contract")
+                if (r.get("graph_mechanism") != "native_cuda_graph"
+                        or r.get("graph_captured") is not True
+                        or r.get("zero_staging_copies") is not True):
+                    raise RuntimeError(f"Alien round {r_idx} {cid} violated native_cuda_graph contract")
                 samps = [round(float(x), 3) for x in r["samples_us"]]
                 if len(samps) != 5 or not all(math.isfinite(x) and x >= 1.0 for x in samps):
                     raise RuntimeError(f"Alien round {r_idx} {cid} invalid samples: {samps}")
@@ -1190,16 +1212,26 @@ def run_full_suite(bins_dir: pathlib.Path, out_json: Optional[pathlib.Path] = No
                 else:
                     for k, v in pmap.items():
                         parity_worst[cid][k] = round(max(parity_worst[cid][k], v), 6)
+            return clk_s, clk_e
 
         for r_idx, order in enumerate(ROUND_ORDER):
-            print(f"=== B2A Interleaved Round {r_idx + 1}/6 ({order}, sm_clock_mhz={_gpu_sm_clock_mhz()}) ===", flush=True)
+            print(f"=== B2A Interleaved Round {r_idx + 1}/6 ({order}, warmup={warmup}) ===", flush=True)
             if order == "PT->ALN":
-                _run_pt_round(r_idx)
-                _run_aln_round(r_idx)
+                pt_cs, pt_ce = _run_pt_round(r_idx)
+                al_cs, al_ce = _run_aln_round(r_idx)
             else:
-                _run_aln_round(r_idx)
-                _run_pt_round(r_idx)
-            print(f"=== Round {r_idx + 1}/6 complete (sm_clock_mhz={_gpu_sm_clock_mhz()}, 104/104 Alien+PT parity PASS) ===", flush=True)
+                al_cs, al_ce = _run_aln_round(r_idx)
+                pt_cs, pt_ce = _run_pt_round(r_idx)
+            rc = {
+                "round": r_idx + 1,
+                "order": order,
+                "pt_start_mhz": pt_cs,
+                "pt_end_mhz": pt_ce,
+                "aln_start_mhz": al_cs,
+                "aln_end_mhz": al_ce,
+            }
+            round_sm_clocks.append(rc)
+            print(f"=== Round {r_idx + 1}/6 complete (clocks={rc}, 104/104 Alien+PT parity PASS) ===", flush=True)
 
         parity = parity_worst
 
@@ -1257,11 +1289,10 @@ def run_full_suite(bins_dir: pathlib.Path, out_json: Optional[pathlib.Path] = No
                 "cell": c,
                 "arch": am["arch"],
                 "kernel_backend": am["kernel_backend"],
-                "graph_mechanism": "plan_info_cgraph",
-                "plan_info_checked": True,
-                "cgraph": 1,
-                "cg_patch": 0,
-                "alien_copied_bytes_per_replay": int(cases[c]["copied_bytes"]),
+                "graph_mechanism": "native_cuda_graph",
+                "graph_captured": True,
+                "zero_staging_copies": True,
+                "alien_copied_bytes_per_replay": 0,
                 "trials": 30,
                 "reps": int(am["reps"]),
                 "alien_us": a_med,
@@ -1313,9 +1344,11 @@ def run_full_suite(bins_dir: pathlib.Path, out_json: Optional[pathlib.Path] = No
             "schedule": "6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 12 exposures)",
             "rounds": 6,
             "round_order": list(ROUND_ORDER),
+            "warmup_replays": int(warmup),
             "trials_per_round": 5,
             "pooled_trials": 30,
             "ci_method": "paired_block_bootstrap_2000",
+            "round_sm_clocks_mhz": round_sm_clocks,
         },
         "provenance": manifest,
         "summary": {
@@ -1428,34 +1461,49 @@ def _project_gate_m(gm: Dict[str, Any]) -> Dict[str, Any]:
         "cert_binary_sha256": str(gm["cert_binary_sha256"]),
         "rt_binary_sha256": str(gm["rt_binary_sha256"]),
         "tools": {t: 0 for t in ("memcheck", "racecheck", "initcheck", "synccheck")},
+        **(
+            {
+                "traps_verified": True,
+                "traps_stdout_sha256": str(gm["traps_stdout_sha256"]),
+            }
+            if gm.get("traps_verified") is True
+            else {}
+        ),
     }
 
 
 def _validate_and_reduce_b2a(
     repo: pathlib.Path,
     bins_dir: pathlib.Path,
-    h100_raw_path: pathlib.Path,
+    h100_raw_path: Optional[pathlib.Path],
     a100_raw_path: pathlib.Path,
-    h100_log_path: pathlib.Path,
+    h100_log_path: Optional[pathlib.Path],
     a100_log_path: pathlib.Path,
     gate_s_json_path: pathlib.Path,
-    gate_m_h100_json_path: pathlib.Path,
+    gate_m_h100_json_path: Optional[pathlib.Path],
     gate_m_a100_json_path: pathlib.Path,
+    a100_traps_log_path: Optional[pathlib.Path] = None,
 ) -> None:
-    h_raw_bytes = h100_raw_path.read_bytes()
+    a100_only = h100_raw_path is None
+    if not a100_only:
+        assert h100_raw_path is not None and h100_log_path is not None and gate_m_h100_json_path is not None
+        h_raw_bytes = h100_raw_path.read_bytes()
+        h_raw_sha = hashlib.sha256(h_raw_bytes).hexdigest()
+        h_doc = _loads_strict(h_raw_bytes.decode("utf-8"))
+        if h_doc != _extract_verbatim_json_from_log(h100_log_path, "H100"):
+            raise ValueError("H100 raw JSON does not match verbatim capture log payload")
+        gate_m_h100 = _loads_strict(gate_m_h100_json_path.read_text(encoding="utf-8"))
+    else:
+        h_raw_sha = ""
+        h_doc = {}
+        gate_m_h100 = {}
     a_raw_bytes = a100_raw_path.read_bytes()
-    h_raw_sha = hashlib.sha256(h_raw_bytes).hexdigest()
     a_raw_sha = hashlib.sha256(a_raw_bytes).hexdigest()
-    h_doc = _loads_strict(h_raw_bytes.decode("utf-8"))
     a_doc = _loads_strict(a_raw_bytes.decode("utf-8"))
-
-    if h_doc != _extract_verbatim_json_from_log(h100_log_path, "H100"):
-        raise ValueError("H100 raw JSON does not match verbatim capture log payload")
     if a_doc != _extract_verbatim_json_from_log(a100_log_path, "A100"):
         raise ValueError("A100 raw JSON does not match verbatim capture log payload")
 
     gate_s = _loads_strict(gate_s_json_path.read_text(encoding="utf-8"))
-    gate_m_h100 = _loads_strict(gate_m_h100_json_path.read_text(encoding="utf-8"))
     gate_m_a100 = _loads_strict(gate_m_a100_json_path.read_text(encoding="utf-8"))
 
     if not bins_dir.is_dir():
@@ -1485,7 +1533,7 @@ def _validate_and_reduce_b2a(
         if not _valid_sha256(live_wheel.get(k)) or not _valid_sha256(live_tr.get(k)):
             raise ValueError(f"Reducer must run in pinned official torch 2.11.0+cu128 + triton 3.6.0 env; missing {k}")
 
-    # Gate S: exact 68-kernel inventory across CUDA 12.8 & 13.0
+    # Gate S: exact canonical kernel inventory across CUDA 12.8 & 13.0
     gs_k = gate_s.get("kernels") or []
     if (gate_s.get("status") != "PASS"
             or not isinstance(gs_k, list) or len(gs_k) != len(CANONICAL_GATE_S_KERNELS)
@@ -1496,9 +1544,9 @@ def _validate_and_reduce_b2a(
             or gate_s.get("passed") != gate_s.get("total")
             or gate_s.get("warns") != 0 or gate_s.get("stacks") != 0
             or gate_s.get("spills") != 0 or gate_s.get("fails") != 0):
-        raise ValueError(f"Gate S failed exact 68-kernel invariants: {gate_s!r}")
+        raise ValueError(f"Gate S failed exact {len(CANONICAL_GATE_S_KERNELS)}-kernel invariants: {gate_s!r}")
 
-    def _check_gm(gm: Dict[str, Any], label: str, exact_gpu: str, exp_cc: str, exact_sms: int) -> None:
+    def _check_gm(gm: Dict[str, Any], label: str, exact_gpu: str, exp_cc: str, exact_sms: int, require_traps: bool) -> None:
         gpu_s = gm.get("gpu")
         sms = gm.get("sm_count")
         if (gm.get("status") != "PASS" or gm.get("cert_pass") is not True
@@ -1510,13 +1558,48 @@ def _validate_and_reduce_b2a(
                 or gm.get("cert_binary_sha256") != disk_bins["cert_p1b_b2a"]
                 or gm.get("rt_binary_sha256") != disk_bins["alien-ml-rt"]):
             raise ValueError(f"Gate M {label} failed invariants: {gm!r}")
+        if require_traps:
+            if a100_traps_log_path is None or not a100_traps_log_path.is_file():
+                raise ValueError(f"Gate M {label} requires --a100-traps-log pointing to standalone cert_p1b_b2a output")
+            traps_bytes = a100_traps_log_path.read_bytes()
+            traps_text = traps_bytes.decode("utf-8", errors="strict")
+            tlines = traps_text.splitlines()
+            _fl = r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+            exp_patterns = [
+                r"^=== Pure-Alien P1-B Batch 2A Certification \(sm_80, arch=sm_80\) ===$",
+                rf"^  \[oracle\] recsys_cross bfm_bf16_tc rel_l2={_fl} \(arch=sm_80\)$",
+                rf"^  \[oracle\] recsys_cross dcn_bf16_silu fwd rel_l2={_fl} db rel_l2={_fl} \(arch=sm_80\)$",
+                r"^PASS \[1/4\]: recsys_cross \(BFM BF16 TC \+ DCN-v2 fwd/bwd/colsum_s2 launched \+ CPU FP64 oracles\)$",
+                rf"^  \[oracle\] recsys_mmoe bf16 rel_l2={_fl} \(arch=sm_80\)$",
+                r"^PASS \[2/4\]: recsys_mmoe \(BF16 fwd\+bwd \+ CPU FP64 oracle\)$",
+                rf"^  \[oracle\] recsys_loss bce_f32 rel_l2={_fl} focal_bf16 rel_l2={_fl} \(arch=sm_80\)$",
+                r"^PASS \[3/4\]: recsys_loss \(BCE F32 \+ Focal BF16 \+ CPU FP64 oracles\)$",
+                rf"^  \[oracle\] listwise_attn self_bf16_d64 rel_l2={_fl} \(arch=sm_80\)$",
+                rf"^  \[oracle\] listwise_attn pma_bf16_d128_masked rel_l2={_fl} \(arch=sm_80\)$",
+                r"^PASS \[4/4\]: listwise_attn \(Self D=64 \+ Masked PMA D=128 BF16 TC train \+ CPU FP64 oracles\)$",
+                r"^PASS \[5/5\]: b2a_opt_kernels \(all 22 new optimized Pure-Alien PTX kernels independently CPU-FP64 verified & sanitizer-clean\)$",
+                r"^PASS \[5b/5\]: b2a_opt_guard_traps \(11/11 CUDA 719 refusals \+ 4/4 adjacent valid boundary controls verified\)$",
+                r"^ALL PURE-ALIEN P1-B BATCH 2A CERTIFICATION TESTS PASSED \(sm_80\)!$",
+            ]
+            if len(tlines) != len(exp_patterns):
+                raise ValueError(
+                    f"Gate M {label} traps log must have exact {len(exp_patterns)} canonical lines (got {len(tlines)})"
+                )
+            for li, (ln, pat) in enumerate(zip(tlines, exp_patterns)):
+                if not re.fullmatch(pat, ln):
+                    raise ValueError(f"Gate M {label} traps log line {li + 1} mismatch: {ln!r}")
+            computed_tsha = hashlib.sha256(traps_bytes).hexdigest()
+            tsha = gm.get("traps_stdout_sha256")
+            if gm.get("traps_verified") is not True or tsha != computed_tsha:
+                raise ValueError(f"Gate M {label} traps_stdout_sha256 mismatch: json={tsha!r} computed={computed_tsha!r}")
         tools = gm.get("tools") or {}
         for t in ("memcheck", "racecheck", "initcheck", "synccheck"):
             if tools.get(t) != 0:
                 raise ValueError(f"Gate M {label} tool {t} != 0")
 
-    _check_gm(gate_m_h100, "H100", "NVIDIA H100", "sm_90", 132)
-    _check_gm(gate_m_a100, "A100", "NVIDIA PG509-210", "sm_80", 108)
+    if not a100_only:
+        _check_gm(gate_m_h100, "H100", "NVIDIA H100", "sm_90", 132, False)
+    _check_gm(gate_m_a100, "A100", "NVIDIA PG509-210", "sm_80", 108, True)
 
     def _validate_round_trials(rtr: Any, flat: Any, rmeds: Any, tag: str) -> Tuple[List[List[float]], List[float], float]:
         if not isinstance(rtr, list) or len(rtr) != 6:
@@ -1599,9 +1682,9 @@ def _validate_and_reduce_b2a(
                 exp_kb = f"{exp_cc}_{_CANONICAL_BACKEND_SUFFIX[cid]}"
                 exp_reps = 50 if sk == "recsys_loss" else 25
                 if (row.get("arch") != exp_cc or row.get("kernel_backend") != exp_kb
-                        or row.get("graph_mechanism") != "plan_info_cgraph"
-                        or row.get("plan_info_checked") is not True
-                        or row.get("cgraph") != 1 or row.get("cg_patch") != 0
+                        or row.get("graph_mechanism") != "native_cuda_graph"
+                        or row.get("graph_captured") is not True
+                        or row.get("zero_staging_copies") is not True
                         or row.get("trials") != 30 or row.get("reps") != exp_reps):
                     raise ValueError(f"{label}.{sk}.{cid}: canonical metadata mismatch")
                 a_rtr, a_rmeds, a_med = _validate_round_trials(
@@ -1696,10 +1779,9 @@ def _validate_and_reduce_b2a(
                     "cell": cid,
                     "arch": exp_cc,
                     "kernel_backend": exp_kb,
-                    "graph_mechanism": "plan_info_cgraph",
-                    "plan_info_checked": True,
-                    "cgraph": 1,
-                    "cg_patch": 0,
+                    "graph_mechanism": "native_cuda_graph",
+                    "graph_captured": True,
+                    "zero_staging_copies": True,
                     "alien_copied_bytes_per_replay": cbytes,
                     "trials": 30,
                     "reps": exp_reps,
@@ -1728,7 +1810,7 @@ def _validate_and_reduce_b2a(
             cleaned[sk] = crows
         return cleaned
 
-    h_suites = _clean_doc(h_doc, "H100", "NVIDIA H100", "sm_90", 132, 90.0, 97.0)
+    h_suites = _clean_doc(h_doc, "H100", "NVIDIA H100", "sm_90", 132, 90.0, 97.0) if not a100_only else {}
     a_suites = _clean_doc(a_doc, "A100", "NVIDIA PG509-210", "sm_80", 108, 78.0, 82.0)
 
     def _summarize(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1750,17 +1832,18 @@ def _validate_and_reduce_b2a(
 
     h_all = [r for rows in h_suites.values() for r in rows]
     a_all = [r for rows in a_suites.values() for r in rows]
-    h_parity_tensors = sum(len(r["parity_rel_l2"]) for r in h_all)
     a_parity_tensors = sum(len(r["parity_rel_l2"]) for r in a_all)
+    h_parity_tensors = sum(len(r["parity_rel_l2"]) for r in h_all) if not a100_only else a_parity_tensors
     if h_parity_tensors != a_parity_tensors:
         raise ValueError(f"Parity tensor count mismatch H100={h_parity_tensors} vs A100={a_parity_tensors}")
 
     gate_m_note = (
-        "cert_p1b_b2a eager/plan smoke scope (CUDA Graphs disabled; does not exercise CUDA-Graph capture or "
-        "replay; exercises all 4 Batch-2A Pure-Alien PTX kernel families; cuBLASLt-backed DCN-v2/F32-BFM GEMM "
-        "stages are excluded from sanitizer smoke to avoid external CUTLASS racecheck noise and are "
-        f"parity-verified live across all {h_parity_tensors} output tensors in bench_p1b_b2a_pure_aln_pt.py; "
-        "verified 4/4 tools 0/0/0/0 on both H100 and A100)."
+        "cert_p1b_b2a eager smoke + CPU-FP64 numerical verification of all 22 optimized Batch-2A Pure-Alien PTX kernels "
+        "+ 11 isolated CUDA 719 trap probes and 4 adjacent valid boundary controls across the 4 guard families "
+        "(MMoE fwd, MMoE TC bwd, Loss reduce, DCN TC) "
+        "(CUDA Graphs disabled; cuBLASLt-backed DCN-v2/F32-BFM GEMM stages are excluded from sanitizer smoke to "
+        "avoid external CUTLASS racecheck noise and are parity-verified live across all "
+        f"{a_parity_tensors} output tensors in bench_p1b_b2a_pure_aln_pt.py; verified 4/4 tools 0/0/0/0)."
     )
 
     proj_prov = {
@@ -1778,18 +1861,49 @@ def _validate_and_reduce_b2a(
         "closure_files": dict(sorted(exp_manifest["closure_files"].items())),
     }
     proj_gs = _project_gate_s(gate_s)
-    proj_gm_h = _project_gate_m(gate_m_h100)
+    proj_gm_h = _project_gate_m(gate_m_h100) if not a100_only else {}
     proj_gm_a = _project_gate_m(gate_m_a100)
-    proj_wheel_h = _validate_and_project_wheel_info(h_doc["torch_wheel"], live_wheel, "H100")
+    proj_wheel_h = _validate_and_project_wheel_info(h_doc["torch_wheel"], live_wheel, "H100") if not a100_only else {}
     proj_wheel_a = _validate_and_project_wheel_info(a_doc["torch_wheel"], live_wheel, "A100")
-    proj_inter = {
-        "schedule": "6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 12 exposures)",
-        "rounds": 6,
-        "round_order": list(ROUND_ORDER),
-        "trials_per_round": 5,
-        "pooled_trials": 30,
-        "ci_method": "paired_block_bootstrap_2000",
-    }
+
+    def _proj_inter(src_doc: Dict[str, Any], require_clocks: bool) -> Dict[str, Any]:
+        src_i = src_doc.get("interleaving") or {}
+        wrep = src_i.get("warmup_replays")
+        if isinstance(wrep, bool) or not isinstance(wrep, int) or wrep < 1:
+            raise ValueError(f"Missing/invalid interleaving.warmup_replays: {wrep!r}")
+        clks = src_i.get("round_sm_clocks_mhz")
+        if not isinstance(clks, list) or len(clks) != 6:
+            raise ValueError(f"Missing/invalid interleaving.round_sm_clocks_mhz (expected 6 rounds): {clks!r}")
+        for idx, rc in enumerate(clks):
+            rnum = rc.get("round") if isinstance(rc, dict) else None
+            if (not isinstance(rc, dict) or isinstance(rnum, bool) or not isinstance(rnum, int)
+                    or rnum != idx + 1 or rc.get("order") != ROUND_ORDER[idx]):
+                raise ValueError(f"Invalid round_sm_clocks_mhz[{idx}]: {rc!r}")
+            for ck in ("pt_start_mhz", "pt_end_mhz", "aln_start_mhz", "aln_end_mhz"):
+                v = rc.get(ck)
+                if require_clocks:
+                    if isinstance(v, bool) or not isinstance(v, int) or not (1000 <= v <= 2200):
+                        raise ValueError(f"Missing/out-of-range clock {ck}={v!r} in round {idx + 1}")
+                elif v is not None and (isinstance(v, bool) or not isinstance(v, int) or not (1000 <= v <= 2200)):
+                    raise ValueError(f"Invalid clock {ck}={v!r} in round {idx + 1}")
+            if require_clocks:
+                if abs(int(rc["pt_start_mhz"]) - int(rc["aln_start_mhz"])) > 30:
+                    raise ValueError(f"Round {idx + 1} start clocks diverged: pt={rc['pt_start_mhz']} aln={rc['aln_start_mhz']}")
+                if abs(int(rc["pt_end_mhz"]) - int(rc["aln_end_mhz"])) > 30:
+                    raise ValueError(f"Round {idx + 1} end clocks diverged: pt={rc['pt_end_mhz']} aln={rc['aln_end_mhz']}")
+        return {
+            "schedule": "6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 12 exposures)",
+            "rounds": 6,
+            "round_order": list(ROUND_ORDER),
+            "warmup_replays": wrep,
+            "trials_per_round": 5,
+            "pooled_trials": 30,
+            "ci_method": "paired_block_bootstrap_2000",
+            "round_sm_clocks_mhz": clks,
+        }
+
+    proj_inter_a = _proj_inter(a_doc, True)
+    proj_inter = _proj_inter(h_doc, False) if not a100_only else proj_inter_a
 
     staged_objs: Dict[pathlib.Path, Dict[str, Any]] = {}
     staged_outputs: Dict[pathlib.Path, str] = {}
@@ -1810,7 +1924,7 @@ def _validate_and_reduce_b2a(
         "triton": "3.6.0",
         "tf32_enabled": False,
         "torch_wheel": proj_wheel_a,
-        "interleaving": proj_inter,
+        "interleaving": proj_inter_a,
         "provenance": proj_prov,
         "raw_capture_sha256": a_raw_sha,
         "summary": _summarize(a_all),
@@ -1821,8 +1935,7 @@ def _validate_and_reduce_b2a(
             "pure_alien_cells": len(a_pure),
             "cublaslt_cells": len(a_lt),
             "cu_budget": 0,
-            "graph_mechanism": "plan_info_cgraph",
-            "cg_patch": 0,
+            "graph_mechanism": "native_cuda_graph",
             "gate_m_scope_note": gate_m_note,
             "gate_s_ptxas_12_8_and_13_0": proj_gs,
             "gate_m_compute_sanitizer": proj_gm_a,
@@ -1833,13 +1946,13 @@ def _validate_and_reduce_b2a(
     staged_objs[a_dst] = a_pub
     staged_outputs[a_dst] = _dumps_compact(a_pub)
 
-    out_map = {
+    out_map = {} if a100_only else {
         "recsys_cross": ("bench/ml/results/results_h100_recsys_cross.json", "alien_ml_h100_recsys_cross_pure_aln_v2"),
         "recsys_mmoe": ("bench/ml/results/results_h100_recsys_mmoe.json", "alien_ml_h100_recsys_mmoe_pure_aln_v2"),
         "recsys_loss": ("bench/ml/results/results_h100_recsys_loss.json", "alien_ml_h100_recsys_loss_pure_aln_v2"),
         "listwise_attn": ("bench/ml/results/results_h100_listwise_attn.json", "alien_ml_h100_listwise_attn_pure_aln_v2"),
     }
-    h_sms = int(h_doc["sm_count"])
+    h_sms = int(h_doc["sm_count"]) if not a100_only else 0
     for sk, (rel_out, schema_name) in out_map.items():
         rows = h_suites[sk]
         lt_rows = [r for r in rows if _is_cublaslt(r)]
@@ -1853,7 +1966,7 @@ def _validate_and_reduce_b2a(
             "cublaslt_cells": len(lt_rows),
             "parity_tensors_verified": suite_tensors,
             "cu_budget": 0,
-            "graph_mechanism": "plan_info_cgraph",
+            "graph_mechanism": "native_cuda_graph",
             "cg_patch": 0,
             "device_capability": "sm_90",
             "gate_m_scope_note": gate_m_note,
@@ -1890,10 +2003,9 @@ def _validate_and_reduce_b2a(
             "protocol": (
                 "6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 5 trials/round = 30 pooled trials per side; "
                 "paired-block 2000-resample bootstrap CI preserving round pairing) using queued async on-device "
-                "CUDA-event CUDA-Graph replay timing on both Alien (live PLAN_INFO cgraph=1 cg_patch=0 on all 29 cells; "
-                "allow_tf32=False across all 4 suites; note: cg_patch=0 performs a device-to-device copy of every output "
-                "buffer per replay inside Alien's timed window, recorded in alien_copied_bytes_per_replay, whereas PyTorch "
-                "writes outputs in-place, which strictly penalizes Alien) and official PyTorch cu128 wheel 2.11.0+cu128 "
+                "CUDA-event CUDA-Graph replay timing on both Alien (native CUDA Graph capture, zero output staging copies "
+                "per replay, allow_tf32=False across all 4 suites, identical per-cell warmup and per-round GPU SM clock "
+                "prime on both arms with SM clocks logged per round) and official PyTorch cu128 wheel 2.11.0+cu128 "
                 "(allow_tf32=False, fastest valid arm across Eager CG, torch.compile(default)+CG, and "
                 "torch.compile(max-autotune-no-cudagraphs)+CG with unique per-(cell,arm) code objects, zero-recompile "
                 "assertion during timed rounds, and zeroed-buffer post-replay verification on every timed graph; "
@@ -1964,14 +2076,17 @@ def _validate_and_reduce_b2a(
         except OSError:
             pass
 
-    h_sum = _summarize(h_all)
     a_sum = a_pub["summary"]
-    print(f"B2A_REDUCED_OK: H100={h_sum['win_rate']} gm={h_sum['geomean_vs_best_pt']}x | A100={a_sum['win_rate']} gm={a_sum['geomean_vs_best_pt']}x")
+    if not a100_only:
+        h_sum = _summarize(h_all)
+        print(f"B2A_REDUCED_OK: H100={h_sum['win_rate']} gm={h_sum['geomean_vs_best_pt']}x | A100={a_sum['win_rate']} gm={a_sum['geomean_vs_best_pt']}x")
+    else:
+        print(f"B2A_REDUCED_A100_OK: A100={a_sum['win_rate']} gm={a_sum['geomean_vs_best_pt']}x")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["write_manifest", "run_full", "reduce"], default="run_full")
+    ap.add_argument("--mode", choices=["write_manifest", "run_full", "reduce", "reduce_a100"], default="run_full")
     ap.add_argument("--repo", default=str(pathlib.Path(__file__).resolve().parents[3]))
     ap.add_argument("--bins-dir", required=True)
     ap.add_argument("--out", default="")
@@ -1982,7 +2097,8 @@ def main() -> None:
     ap.add_argument("--gate-s-json", default="")
     ap.add_argument("--gate-m-h100-json", default="")
     ap.add_argument("--gate-m-a100-json", default="")
-    ap.add_argument("--warmup", type=int, default=25)
+    ap.add_argument("--a100-traps-log", default="")
+    ap.add_argument("--warmup", type=int, default=120)
     ap.add_argument("--reps", type=int, default=25)
     args = ap.parse_args()
     if args.mode == "write_manifest":
@@ -1990,8 +2106,8 @@ def main() -> None:
         pathlib.Path(args.out).write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
         print(f"WROTE_B2A_MANIFEST: {args.out}")
     elif args.mode == "reduce":
-        if not args.h100_log or not args.a100_log:
-            raise SystemExit("--h100-log and --a100-log are required for --mode reduce")
+        if not args.h100_log or not args.a100_log or not args.a100_traps_log:
+            raise SystemExit("--h100-log, --a100-log, and --a100-traps-log are required for --mode reduce")
         _validate_and_reduce_b2a(
             pathlib.Path(args.repo).resolve(),
             pathlib.Path(args.bins_dir),
@@ -2002,6 +2118,22 @@ def main() -> None:
             pathlib.Path(args.gate_s_json),
             pathlib.Path(args.gate_m_h100_json),
             pathlib.Path(args.gate_m_a100_json),
+            pathlib.Path(args.a100_traps_log),
+        )
+    elif args.mode == "reduce_a100":
+        if not args.a100_log or not args.a100_traps_log:
+            raise SystemExit("--a100-log and --a100-traps-log are required for --mode reduce_a100")
+        _validate_and_reduce_b2a(
+            pathlib.Path(args.repo).resolve(),
+            pathlib.Path(args.bins_dir),
+            None,
+            pathlib.Path(args.a100_raw),
+            None,
+            pathlib.Path(args.a100_log),
+            pathlib.Path(args.gate_s_json),
+            None,
+            pathlib.Path(args.gate_m_a100_json),
+            pathlib.Path(args.a100_traps_log),
         )
     else:
         run_full_suite(

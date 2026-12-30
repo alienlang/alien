@@ -25,6 +25,11 @@
 (import ml.cuda_recsys_mmoe :as mm)
 (import ml.cuda_recsys_loss :as rl)
 (import ml.cuda_listwise_attn :as la)
+(import cuda_b2a_loss_opt :as lo)
+(import cuda_b2a_mmoe_opt :as mo)
+(import cuda_b2a_mmoe_tc :as mt)
+(import cuda_b2a_cross_opt :as co)
+(import cuda_b2a_cross_fused :as cf)
 
 (def- must ((r (pair sym any)) (who str)) -> any !io
   (if (eq (car r) 'ok) (cdr r) (error (cat "CERT FAIL [" who "]: " (str (cdr r))))))
@@ -413,6 +418,665 @@
   (print "PASS [4/4]: listwise_attn (Self D=64 + Masked PMA D=128 BF16 TC train + CPU FP64 oracles)")
   0)
 
+;; Helper: verifies |got - ref| <= tol and finite (fails loudly on any formula / sign / constant mismatch).
+(def- chk-val! ((who str) (got f64) (ref f64) (tol f64)) -> i64 !io
+  (let ((d (if (f64> got ref) (f64- got ref) (f64- ref got))))
+    (if (and (finite-f64? got) (or (f64< d tol) (f64= d tol)))
+      0
+      (error (cat "CERT ORACLE FAIL [" who "]: got=" (str got) " ref=" (str ref) " diff=" (str d) " tol=" (str tol))))))
+
+(def- sig-f64 ((x f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+
+(def- dsilu-f64 ((x f64)) -> f64
+  (let ((s (sig-f64 x))) (f64* s (f64+ 1.0 (f64* x (f64- 1.0 s))))))
+
+;; Exact CPU dot product sum_{k=0..rr-1} pat(s1, b*rr+k) * pat(s2, k*dd+d)
+(def- dot-hv-ref ((b i64) (d i64) (rr i64) (dd i64) (s1 i64) (s2 i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k rr) acc
+    (dot-hv-ref b d rr dd s1 s2 (fx+ k 1)
+                (f64+ acc (f64* (pat-val s1 (fx+ (fx* b rr) k)) (pat-val s2 (fx+ (fx* k dd) d)))))))
+
+;; Exact CPU dot product sum_{k=0..rr-1} pat(s1, b*rr+k) * pat(s2, d*rr+k) (for A @ B^T)
+(def- dot-abt-ref ((b i64) (d i64) (rr i64) (s1 i64) (s2 i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k rr) acc
+    (dot-abt-ref b d rr s1 s2 (fx+ k 1)
+                 (f64+ acc (f64* (pat-val s1 (fx+ (fx* b rr) k)) (pat-val s2 (fx+ (fx* d rr) k)))))))
+
+;; Strips /* ... */ block comments using s/split-str.
+(def- strip-blk-tail ((parts (list str)) (acc (list str))) -> (list str)
+  (if (null parts) (reverse acc)
+    (let* ((seg (car parts))
+           (end-parts (s/split-str seg "*/"))
+           (after (if (null (cdr end-parts)) "" (string-join (cdr end-parts) "*/"))))
+      (strip-blk-tail (cdr parts) (cons after acc)))))
+
+(def- strip-blk-comments ((s0 str)) -> str
+  (let ((parts (s/split-str s0 "/*")))
+    (if (null (cdr parts)) s0
+      (string-join (cons (car parts) (strip-blk-tail (cdr parts) nil)) " "))))
+
+;; Strips // line comments from each line after removing /* ... */ block comments.
+(def- strip-ln-comments-go ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) "\n")
+    (strip-ln-comments-go (cdr lines) (cons (car (s/split-str (car lines) "//")) acc))))
+
+(def- split-ptx-stmts ((ptx str)) -> (list str)
+  (let* ((no-blk (strip-blk-comments ptx))
+         (no-cmt (strip-ln-comments-go (s/split-lines no-blk) nil))
+         (clean (s/replace-all (s/replace-all no-cmt "{" " ") "}" " ")))
+    (s/split-char clean 59)))
+
+;; Extracts leading label definitions ("lbl:") and remaining instruction tokens from one semicolon-delimited PTX statement.
+(def- parse-stmt-tokens ((toks (list str)) (lbls (list str))) -> (pair (list str) (list str))
+  (if (null toks)
+    (cons lbls nil)
+    (let* ((tk (car toks))
+           (ci (s/index-of tk ":")))
+      (cond
+        ((or (equal tk "") (equal tk "{") (equal tk "}"))
+         (parse-stmt-tokens (cdr toks) lbls))
+        ((fx> ci 0)
+         (let* ((sp (s/split-char tk 58))
+                (lbl (car sp))
+                (rest-tk (if (null (cdr sp)) "" (cadr sp)))
+                (rem (if (equal rest-tk "") (cdr toks) (cons rest-tk (cdr toks)))))
+           (parse-stmt-tokens rem (cons lbl lbls))))
+        (t (cons lbls toks))))))
+
+;; Drops leading predicate guard (@%p or @!%p) to expose the exact PTX opcode token.
+(def- stmt-opcode ((toks (list str))) -> (pair str (list str))
+  (cond
+    ((null toks) (cons "" nil))
+    ((s/starts-with (car toks) "@") (stmt-opcode (cdr toks)))
+    (t (cons (car toks) (cdr toks)))))
+
+(def- store-opcode? ((op str)) -> bool
+  (or (equal op "st") (s/starts-with op "st.")
+      (equal op "atom") (s/starts-with op "atom.")
+      (equal op "red") (s/starts-with op "red.")
+      (equal op "sust") (s/starts-with op "sust.")
+      (equal op "cp.async") (s/starts-with op "cp.async.")
+      (equal op "call") (s/starts-with op "call.")))
+
+(def- in-str-list? ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (in-str-list? x (cdr xs)))))
+
+(def- append-list ((a (list str)) (b (list str))) -> (list str)
+  (if (null a) b (cons (car a) (append-list (cdr a) b))))
+
+;; Pass 1: returns (cons last-trap-idx err-msg) while rejecting any brx.* indirect branch anywhere.
+(def- scan-ptx-traps ((who str) (stmts (list str)) (idx i64) (last-t i64)) -> (pair i64 str)
+  (if (null stmts) (cons last-t "")
+    (let* ((p (parse-stmt-tokens (s/split-ws (car stmts)) nil))
+           (op (car (stmt-opcode (cdr p)))))
+      (cond
+        ((or (equal op "brx") (s/starts-with op "brx."))
+         (cons -1 (cat "CERT GUARD FAIL [" who "]: indirect branch '" op "' disallowed in guard-verified PTX")))
+        ((equal op "trap")
+         (scan-ptx-traps who (cdr stmts) (fx+ idx 1) idx))
+        (t (scan-ptx-traps who (cdr stmts) (fx+ idx 1) last-t))))))
+
+;; Pass 2: collects ALL labels defined at stmt idx <= last-t and rejects any store/atomic/red/sust/cp.async/call at idx <= last-t.
+(def- scan-ptx-pre ((who str) (stmts (list str)) (idx i64) (last-t i64) (pre-lbls (list str))) -> (pair (list str) str)
+  (if (or (null stmts) (fx> idx last-t)) (cons pre-lbls "")
+    (let* ((p (parse-stmt-tokens (s/split-ws (car stmts)) nil))
+           (lbls (car p))
+           (op (car (stmt-opcode (cdr p)))))
+      (if (store-opcode? op)
+        (cons nil (cat "CERT GUARD FAIL [" who "]: store/call opcode '" op "' precedes/equals last trap; at stmt " (str idx)))
+        (scan-ptx-pre who (cdr stmts) (fx+ idx 1) last-t (append-list lbls pre-lbls))))))
+
+;; Pass 3: rejects any bra/bra.uni statement after last-t targeting ANY label defined at idx <= last-t.
+(def- scan-ptx-post ((who str) (stmts (list str)) (idx i64) (last-t i64) (pre-lbls (list str))) -> str
+  (cond
+    ((null stmts) "")
+    ((fx<= idx last-t) (scan-ptx-post who (cdr stmts) (fx+ idx 1) last-t pre-lbls))
+    (t
+     (let* ((p (parse-stmt-tokens (s/split-ws (car stmts)) nil))
+            (op-p (stmt-opcode (cdr p)))
+            (op (car op-p))
+            (args (cdr op-p))
+            (tgt (if (null args) "" (car args))))
+       (if (and (or (equal op "bra") (equal op "bra.uni")) (in-str-list? tgt pre-lbls))
+         (cat "CERT GUARD FAIL [" who "]: backward branch '" op " " tgt "' after last trap; to pre-trap label")
+         (scan-ptx-post who (cdr stmts) (fx+ idx 1) last-t pre-lbls))))))
+
+;; Pure statement-parsed CFG checker returning "" on PASS or non-empty error diagnostic on FAIL.
+(def- check-trap-before-store ((who str) (ptx str)) -> str
+  (let* ((stmts (split-ptx-stmts ptx))
+         (t-res (scan-ptx-traps who stmts 0 -1))
+         (last-t (car t-res))
+         (t-err (cdr t-res)))
+    (cond
+      ((not (equal t-err "")) t-err)
+      ((fx< last-t 0) (cat "CERT GUARD FAIL [" who "]: emitted PTX has no executable trap; statement"))
+      (t
+       (let* ((pre-res (scan-ptx-pre who stmts 0 last-t nil))
+              (pre-err (cdr pre-res)))
+         (if (not (equal pre-err "")) pre-err
+           (scan-ptx-post who stmts 0 last-t (car pre-res))))))))
+
+(def- assert-trap-before-store! ((who str) (ptx str)) -> i64 !io
+  (let ((err (check-trap-before-store who ptx)))
+    (if (equal err "") 0 (error err))))
+
+;; Self-test of check-trap-before-store against all 8 adversarial bypass mutants (incl. attached braces).
+(def- self-test-guard-cfg-checker! () -> i64 !io
+  (let* ((e1 (check-trap-before-store "mut1" "mov.u32 %r0, 1;st.global.u32 [%rd0], %r0; trap;"))
+         (e2 (check-trap-before-store "mut2" "L_g: trap; st.global.u32 [%rd0], %r0; bra L_g;"))
+         (e3 (check-trap-before-store "mut3" "trap; st.global.u32 [%rd0], %r0; brx.idx.uni %r0, L_tbl;"))
+         (e4 (check-trap-before-store "mut4" "// trap;\nst.global.u32 [%rd0], %r0;"))
+         (e5 (check-trap-before-store "mut5" "/* trap; */ st.global.u32 [%rd0], %r0;"))
+         (e6 (check-trap-before-store "mut6" "st.relaxed.gpu.global.u32 [%rd0], %r0; trap;"))
+         (e7 (check-trap-before-store "mut7" "{st.global.u32 [%rd0], 1065353216;} @%p0 trap;"))
+         (e8 (check-trap-before-store "mut8" "L_g: trap; st.global.u32 [%rd0], %r0; {bra L_g;}")))
+    (if (and (not (equal e1 "")) (not (equal e2 "")) (not (equal e3 "")) (not (equal e4 ""))
+             (not (equal e5 "")) (not (equal e6 "")) (not (equal e7 "")) (not (equal e8 "")))
+      0
+      (error "CERT GUARD FAIL: CFG checker failed to reject adversarial PTX mutant!"))))
+
+;; Verifies that an illegal kernel launch specifically triggers an exact CUDA 719 device trap
+;; (exact end-of-string match on " ERR_SESSION_POISONED CUDA launch/sync failed: 719" so "7190" or unrelated ids cannot pass).
+(def- assert-cuda-719! ((who str) (r2 (pair sym any))) -> i64 !io
+  (let* ((msg (if (eq (car r2) 'err) (s/trim (str (cdr r2))) ""))
+         (sfx " ERR_SESSION_POISONED CUDA launch/sync failed: 719"))
+    (if (and (eq (car r2) 'err) (s/ends-with msg sfx))
+      0
+      (error (cat "CERT GUARD FAIL [" who "]: expected exact suffix '" sfx "', got " (str r2))))))
+
+;; Runs one isolated guard-refusal probe in a fresh rt session and asserts exact CUDA 719 trap (or ok for positive control).
+(def- probe-mmoe! ((bin str) (arch str) (who str) (expect-trap bool) (tt i64) (ee i64) (hh i64) (len-cut i64)) -> i64 (!io !fs !net !exec !try)
+  (let* ((ptx (mo/b2a-mmoe-fwd-ptx-for arch 'f32))
+         (_ (if expect-trap (assert-trap-before-store! who ptx) 0))
+         (s (must (rt/rt-start-device bin "cuda" 0) (cat "trap-start-" who)))
+         (kid (must (load-ptx! s (mo/b2a-mmoe-fwd-name 'f32) ptx 128) (cat "trap-load-" who)))
+         (ex (must (rt/rt-fill s 'f32 (if (fx> len-cut 0) len-cut (fx* ee hh)) 0.5) "ex"))
+         (gt (must (rt/rt-fill s 'f32 (fx* tt ee) 0.5) "gt"))
+         (ou (must (rt/rt-fill s 'f32 (fx* tt hh) 0.0) "ou"))
+         (ww (must (rt/rt-fill s 'f32 (fx* tt ee) 0.0) "ww"))
+         (r1 (rt/rt-kernel-launch s kid '(1 1 1) '(128 1 1) nil
+               (list (list 'ro 'f32 ex) (list 'ro 'f32 gt) (list 'mut 'f32 ou) (list 'mut 'f32 ww)
+                     (list 'scalar 'u32 1) (list 'scalar 'u32 tt) (list 'scalar 'u32 ee) (list 'scalar 'u32 hh))))
+         (r2 (if (eq (car r1) 'ok) (rt/rt-sync s) r1)))
+    (rt/rt-stop s)
+    (if expect-trap (assert-cuda-719! who r2) (progn (must r2 (cat "ctrl-" who)) 0))))
+
+(def- probe-mmoe-tc! ((bin str) (arch str) (who str) (expect-trap bool) (tt i64)) -> i64 (!io !fs !net !exec !try)
+  (let* ((ptx (mt/b2a-mmoe-tc-bwd-ptx-for arch))
+         (_ (if expect-trap (assert-trap-before-store! who ptx) 0))
+         (s (must (rt/rt-start-device bin "cuda" 0) (cat "trap-start-" who)))
+         (kid (must (load-ptx! s (mt/b2a-mmoe-tc-bwd-name) ptx 128) (cat "trap-load-" who)))
+         (do (must (rt/rt-fill s 'bf16 (fx* tt 16) 0.5) "do")) (ex (must (rt/rt-fill s 'bf16 (fx* 2 16) 0.5) "ex"))
+         (ww (must (rt/rt-fill s 'f32 (fx* tt 2) 0.5) "ww")) (de (must (rt/rt-fill s 'bf16 (fx* 2 16) 0.0) "de"))
+         (dg (must (rt/rt-fill s 'bf16 (fx* tt 2) 0.0) "dg"))
+         (r1 (rt/rt-kernel-launch s kid '(1 1 1) '(128 1 1) nil
+               (list (list 'ro 'bf16 do) (list 'ro 'bf16 ex) (list 'ro 'f32 ww) (list 'mut 'bf16 de) (list 'mut 'bf16 dg)
+                     (list 'scalar 'u32 1) (list 'scalar 'u32 tt) (list 'scalar 'u32 2) (list 'scalar 'u32 16))))
+         (r2 (if (eq (car r1) 'ok) (rt/rt-sync s) r1)))
+    (rt/rt-stop s)
+    (if expect-trap (assert-cuda-719! who r2) (progn (must r2 (cat "ctrl-" who)) 0))))
+
+(def- probe-loss! ((bin str) (arch str) (who str) (expect-trap bool) (sp i64)) -> i64 (!io !fs !net !exec !try)
+  (let* ((ptx (lo/b2a-rl-reduce-ptx-for arch))
+         (_ (if expect-trap (assert-trap-before-store! who ptx) 0))
+         (s (must (rt/rt-start-device bin "cuda" 0) (cat "trap-start-" who)))
+         (kid (must (load-ptx! s (lo/b2a-rl-reduce-name) ptx 32) (cat "trap-load-" who)))
+         (ps (must (rt/rt-fill s 'f32 (if (fx> sp 0) (fx* sp 4) 4) 0.0) "ps")) (tw (must (rt/rt-fill s 'f32 1 1.0) "tw"))
+         (st (must (rt/rt-fill s 'f32 4 0.0) "st")) (tl (must (rt/rt-fill s 'f32 1 0.0) "tl"))
+         (r1 (rt/rt-kernel-launch s kid '(1 1 1) '(32 1 1) nil
+               (list (list 'ro 'f32 ps) (list 'ro 'f32 tw) (list 'mut 'f32 st) (list 'mut 'f32 tl)
+                     (list 'scalar 'u32 sp) (list 'scalar 'u32 1))))
+         (r2 (if (eq (car r1) 'ok) (rt/rt-sync s) r1)))
+    (rt/rt-stop s)
+    (if expect-trap (assert-cuda-719! who r2) (progn (must r2 (cat "ctrl-" who)) 0))))
+
+(def- probe-dcn! ((bin str) (arch str) (who str) (expect-trap bool) (grid (list i64)) (rr i64) (blen i64)) -> i64 (!io !fs !net !exec !try)
+  (let* ((ptx (co/b2a-dcn-tc-ptx-for arch 'none-infer))
+         (_ (if expect-trap (assert-trap-before-store! who ptx) 0))
+         (s (must (rt/rt-start-device bin "cuda" 0) (cat "trap-start-" who)))
+         (kid (must (load-ptx! s (co/b2a-dcn-tc-name 'none-infer) ptx 128) (cat "trap-load-" who)))
+         (h (must (rt/rt-fill s 'bf16 (fx* 128 rr) 0.5) "h")) (v (must (rt/rt-fill s 'bf16 (fx* rr 128) 0.5) "v"))
+         (b (must (rt/rt-fill s 'bf16 blen 0.5) "b")) (x (must (rt/rt-fill s 'bf16 (fx* 128 128) 0.5) "x"))
+         (y (must (rt/rt-fill s 'bf16 (fx* 128 128) 0.0) "y"))
+         (r1 (rt/rt-kernel-launch s kid grid '(128 1 1) nil
+               (list (list 'ro 'bf16 h) (list 'ro 'bf16 v) (list 'ro 'bf16 b) (list 'ro 'bf16 x) (list 'ro 'bf16 x) (list 'mut 'bf16 y)
+                     (list 'scalar 'u32 128) (list 'scalar 'u32 128) (list 'scalar 'u32 rr))))
+         (r2 (if (eq (car r1) 'ok) (rt/rt-sync s) r1)))
+    (rt/rt-stop s)
+    (if expect-trap (assert-cuda-719! who r2) (progn (must r2 (cat "ctrl-" who)) 0))))
+
+;; Verifies exact CUDA 719 device-side guard refusals + adjacent-boundary positive controls across MMoE, Loss, and Cross PTX kernels.
+(def- cert-b2a-guard-traps! ((bin str) (arch str)) -> i64 (!io !fs !net !exec !try)
+  (self-test-guard-cfg-checker!)
+  (probe-mmoe! bin arch "mmoe_valid_ctrl" nil 64 2 16 0)
+  (probe-mmoe! bin arch "mmoe_T65" t 65 2 16 0)
+  (probe-mmoe! bin arch "mmoe_E1"  t 4 1 16 0)
+  (probe-mmoe! bin arch "mmoe_E9"  t 4 9 16 0)
+  (probe-mmoe! bin arch "mmoe_TE320" t 64 5 16 0)
+  (probe-mmoe! bin arch "mmoe_H4100" t 2 2 4100 0)
+  (probe-mmoe! bin arch "mmoe_short_len" t 2 2 16 8)
+  (probe-mmoe-tc! bin arch "mmoe_tc_valid_ctrl" nil 16)
+  (probe-mmoe-tc! bin arch "mmoe_tc_T17" t 17)
+  (probe-loss! bin arch "loss_valid_ctrl" nil 1)
+  (probe-loss! bin arch "loss_splits0" t 0)
+  (probe-dcn! bin arch "dcn_valid_ctrl" nil '(2 2 1) 32 128)
+  (probe-dcn! bin arch "dcn_R16" t '(2 2 1) 16 128)
+  (probe-dcn! bin arch "dcn_short_grid" t '(1 1 1) 64 128)
+  (probe-dcn! bin arch "dcn_short_len" t '(2 2 1) 64 64)
+  (print "PASS [5b/5]: b2a_opt_guard_traps (11/11 CUDA 719 refusals + 4/4 adjacent valid boundary controls verified)")
+  0)
+
+;; Independent CPU FP64 exact BCE/Focal total loss over all B*T elements (seed=31, y=0.25, rw=1, tw=1).
+(def- bce-loss-elem ((z f64) (y f64)) -> f64
+  (f64- (mp/log (f64+ 1.0 (mp/exp z))) (f64* y z)))
+
+(def- focal-loss-elem ((z f64) (y f64)) -> f64
+  (let* ((p (sig-f64 z)) (d (f64- p y)) (q (if (f64< d 0.0) (f64- 0.0 d) d)))
+    (f64* (f64* q q) (bce-loss-elem z y))))
+
+(def- focal-dl-elem ((z f64) (y f64)) -> f64
+  (let* ((p (sig-f64 z)) (d (f64- p y)) (q (if (f64< d 0.0) (f64- 0.0 d) d)) (pt (f64- 1.0 q)))
+    (f64* (f64* q q) (f64+ d (f64* (f64* (f64- 1.0 (f64* 2.0 y)) pt) (f64* 2.0 (bce-loss-elem z y)))))))
+
+(def- sum-loss-ref ((i i64) (n i64) (focal bool) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((z (pat-val 31 i)))
+      (sum-loss-ref (fx+ i 1) n focal (f64+ acc (if focal (focal-loss-elem z 0.25) (bce-loss-elem z 0.25)))))))
+
+(def- chk-loss-samples! ((who str) (got f32-vec) (n i64) (focal bool) (tol f64) (k i64)) -> i64 !io
+  (if (fx>= k 16) 0
+    (let* ((idx (fxmod (fx* k 53) n)) (z (pat-val 31 idx))
+           (ref (if focal (focal-dl-elem z 0.25) (f64- (sig-f64 z) 0.25))))
+      (chk-val! (cat who "_" (str idx)) (f32-vec-ref got idx) ref tol)
+      (chk-loss-samples! who got n focal tol (fx+ k 1)))))
+
+;; Independent CPU FP64 MMoE softmax weight w[b, t, e], fwd out[b, t, h], bwd dexp[b, e, h], bwd dgate[b, t, e].
+(def- mmoe-expsum ((b i64) (t i64) (tt i64) (ee i64) (e i64) (acc f64)) -> f64
+  (if (fx>= e ee) acc
+    (mmoe-expsum b t tt ee (fx+ e 1) (f64+ acc (mp/exp (pat-val 42 (fx+ (fx* (fx+ (fx* b tt) t) ee) e)))))))
+
+(def- mmoe-w-ref ((b i64) (t i64) (e i64) (tt i64) (ee i64)) -> f64
+  (f64/ (mp/exp (pat-val 42 (fx+ (fx* (fx+ (fx* b tt) t) ee) e))) (mmoe-expsum b t tt ee 0 0.0)))
+
+(def- mmoe-out-ref ((b i64) (t i64) (h i64) (tt i64) (ee i64) (hh i64) (e i64) (acc f64)) -> f64
+  (if (fx>= e ee) acc
+    (let ((w (mmoe-w-ref b t e tt ee))
+          (xv (pat-val 41 (fx+ (fx* (fx+ (fx* b ee) e) hh) h))))
+      (mmoe-out-ref b t h tt ee hh (fx+ e 1) (f64+ acc (f64* w xv))))))
+
+(def- mmoe-dexp-ref ((b i64) (e i64) (h i64) (tt i64) (ee i64) (hh i64) (t i64) (acc f64)) -> f64
+  (if (fx>= t tt) acc
+    (let ((w (mmoe-w-ref b t e tt ee))
+          (do (pat-val 43 (fx+ (fx* (fx+ (fx* b tt) t) hh) h))))
+      (mmoe-dexp-ref b e h tt ee hh (fx+ t 1) (f64+ acc (f64* w do))))))
+
+(def- mmoe-dw-ref ((b i64) (t i64) (e i64) (tt i64) (ee i64) (hh i64) (h i64) (acc f64)) -> f64
+  (if (fx>= h hh) acc
+    (let ((do (pat-val 43 (fx+ (fx* (fx+ (fx* b tt) t) hh) h)))
+          (xv (pat-val 41 (fx+ (fx* (fx+ (fx* b ee) e) hh) h))))
+      (mmoe-dw-ref b t e tt ee hh (fx+ h 1) (f64+ acc (f64* do xv))))))
+
+(def- mmoe-wdw-sum ((b i64) (t i64) (tt i64) (ee i64) (hh i64) (e i64) (acc f64)) -> f64
+  (if (fx>= e ee) acc
+    (mmoe-wdw-sum b t tt ee hh (fx+ e 1) (f64+ acc (f64* (mmoe-w-ref b t e tt ee) (mmoe-dw-ref b t e tt ee hh 0 0.0))))))
+
+(def- mmoe-dgate-ref ((b i64) (t i64) (e i64) (tt i64) (ee i64) (hh i64)) -> f64
+  (f64* (mmoe-w-ref b t e tt ee) (f64- (mmoe-dw-ref b t e tt ee hh 0 0.0) (mmoe-wdw-sum b t tt ee hh 0 0.0))))
+
+(def- chk-mmoe-samples! ((tag str) (ov f32-vec) (dev f32-vec) (dgv f32-vec) (wv f32-vec)
+                         (bb i64) (tt i64) (ee i64) (hh i64) (tol f64) (k i64)) -> i64 !io
+  (if (fx>= k 8) 0
+    (let* ((b (fxmod (fx* k 17) bb)) (t (fxmod (fx* k 3) tt)) (e (fxmod (fx* k 5) ee)) (h (fxmod (fx* k 19) hh)))
+      (chk-val! (cat tag "_w_" (str k)) (f32-vec-ref wv (fx+ (fx* (fx+ (fx* b tt) t) ee) e)) (mmoe-w-ref b t e tt ee) 1.0e-5)
+      (chk-val! (cat tag "_out_" (str k)) (f32-vec-ref ov (fx+ (fx* (fx+ (fx* b tt) t) hh) h)) (mmoe-out-ref b t h tt ee hh 0 0.0) tol)
+      (chk-val! (cat tag "_dexp_" (str k)) (f32-vec-ref dev (fx+ (fx* (fx+ (fx* b ee) e) hh) h)) (mmoe-dexp-ref b e h tt ee hh 0 0.0) tol)
+      (chk-val! (cat tag "_dgate_" (str k)) (f32-vec-ref dgv (fx+ (fx* (fx+ (fx* b tt) t) ee) e)) (mmoe-dgate-ref b t e tt ee hh) (f64* tol 2.0))
+      (chk-mmoe-samples! tag ov dev dgv wv bb tt ee hh tol (fx+ k 1)))))
+
+(def- sum-task-stat-ref ((b i64) (bb i64) (t i64) (tt i64) (focal bool) (which i64) (acc f64)) -> f64
+  (if (fx>= b bb) acc
+    (let* ((idx (fx+ (fx* b tt) t)) (z (pat-val 31 idx))
+           (v (cond ((fx= which 0) (if focal (focal-loss-elem z 0.25) (bce-loss-elem z 0.25)))
+                    ((fx= which 1) (sig-f64 z))
+                    ((fx= which 2) 0.25)
+                    (t 1.0))))
+      (sum-task-stat-ref (fx+ b 1) bb t tt focal which (f64+ acc v)))))
+
+(def- chk-reduce-stats! ((who str) (stv f32-vec) (bb i64) (t i64) (tt i64) (focal bool) (tol f64)) -> i64 !io
+  (if (fx>= t tt) 0
+    (let ((base (fx* t 4)))
+      (chk-val! (cat who "_t" (str t) "_loss") (f32-vec-ref stv base) (sum-task-stat-ref 0 bb t tt focal 0 0.0) tol)
+      (chk-val! (cat who "_t" (str t) "_p")    (f32-vec-ref stv (fx+ base 1)) (sum-task-stat-ref 0 bb t tt focal 1 0.0) tol)
+      (chk-val! (cat who "_t" (str t) "_y")    (f32-vec-ref stv (fx+ base 2)) (sum-task-stat-ref 0 bb t tt focal 2 0.0) 1.0e-3)
+      (chk-val! (cat who "_t" (str t) "_w")    (f32-vec-ref stv (fx+ base 3)) (sum-task-stat-ref 0 bb t tt focal 3 0.0) 1.0e-3)
+      (chk-reduce-stats! who stv bb (fx+ t 1) tt focal tol))))
+
+(def- sum-dz-tile-ref ((b i64) (b-end i64) (d i64) (dd i64) (rr i64) (kind i64) (acc f64)) -> f64
+  (if (fx>= b b-end) acc
+    (let* ((idx (fx+ (fx* b dd) d))
+           (x0 (pat-val 54 idx)) (dy (pat-val 56 idx)) (g (pat-val 57 idx))
+           (abt (dot-abt-ref b d rr 51 52 0 0.0))
+           (v (cond ((fx= kind 4) (f64* dy x0))
+                    ((fx= kind 9) (f64* (f64* dy x0) (silu-f64 g)))
+                    ((fx= kind 7) (f64* (f64+ abt dy) x0))
+                    (t (f64* (f64* (f64+ abt dy) x0) (silu-f64 g))))))
+      (sum-dz-tile-ref (fx+ b 1) b-end d dd rr kind (f64+ acc v)))))
+
+(def- chk-dbp-samples! ((who str) (dbpv f32-vec) (dd i64) (rr i64) (kind i64) (k i64)) -> i64 !io
+  (if (fx>= k 4) 0
+    (let* ((d (fxmod (fx* k 29) dd))
+           (r0 (sum-dz-tile-ref 0 64 d dd rr kind 0.0))
+           (r1 (sum-dz-tile-ref 64 128 d dd rr kind 0.0))
+           (t0 (f64+ 1.0e-2 (f64* 3.0e-2 (if (f64< r0 0.0) (f64- 0.0 r0) r0))))
+           (t1 (f64+ 1.0e-2 (f64* 3.0e-2 (if (f64< r1 0.0) (f64- 0.0 r1) r1)))))
+      (chk-val! (cat who "_s0_" (str d)) (f32-vec-ref dbpv d) r0 t0)
+      (chk-val! (cat who "_s1_" (str d)) (f32-vec-ref dbpv (fx+ dd d)) r1 t1)
+      (chk-dbp-samples! who dbpv dd rr kind (fx+ k 1)))))
+
+(def- chk-dcn-samples! ((who str) (got f32-vec) (bb i64) (dd i64) (rr i64) (kind i64) (tol f64) (k i64)) -> i64 !io
+  (if (fx>= k 8) 0
+    (let* ((b (fxmod (fx* k 17) bb)) (d (fxmod (fx* k 19) dd)) (idx (fx+ (fx* b dd) d))
+           (hv (dot-hv-ref b d rr dd 51 52 0 0.0))
+           (z (f64+ hv (pat-val 53 d)))
+           (x0 (pat-val 54 idx)) (x1 (pat-val 55 idx)) (dy (pat-val 56 idx)) (g (pat-val 57 idx))
+           (abt (dot-abt-ref b d rr 51 52 0 0.0))
+           (dy0 (f64+ abt dy))
+           (ref (cond
+                  ((fx= kind 0) (f64+ (f64* x0 z) x1))
+                  ((fx= kind 1) hv)
+                  ((fx= kind 2) (f64+ (f64* (f64* x0 z) (silu-f64 g)) x1))
+                  ((fx= kind 3) (f64+ abt x0))
+                  ((fx= kind 4) (f64* dy x0))
+                  ((fx= kind 5) (f64* dy z))
+                  ((fx= kind 6) (f64* (f64* dy (f64* x0 z)) (dsilu-f64 g)))
+                  ((fx= kind 7) (f64* dy0 x0))
+                  ((fx= kind 8) (f64* (f64* dy0 x0) (silu-f64 g)))
+                  ((fx= kind 9) (f64* (f64* dy x0) (silu-f64 g)))
+                  ((fx= kind 10) (f64* (f64* dy z) (silu-f64 g)))
+                  ((fx= kind 11) (f64+ dy0 (f64* dy0 z)))
+                  ((fx= kind 12) (f64* (f64* dy0 (f64* x0 z)) (dsilu-f64 g)))
+                  (t (f64+ dy0 (f64* (f64* dy0 z) (silu-f64 g)))))))
+      (chk-val! (cat who "_" (str b) "_" (str d)) (f32-vec-ref got idx) ref tol)
+      (chk-dcn-samples! who got bb dd rr kind tol (fx+ k 1)))))
+
+(def- chk-s2-samples! ((dvv f32-vec) (dr i64) (k i64)) -> i64 !io
+  (if (fx>= k 8) 0
+    (let* ((idx (fxmod (fx* k 313) dr))
+           (ref (f64- (f64+ (pat-val 58 idx) (pat-val 58 (fx+ idx dr)))
+                      (f64* (pat-val 52 idx) (f64+ (pat-val 59 idx) (pat-val 59 (fx+ idx dr)))))))
+      (chk-val! (cat "bfm_dv_s2_" (str idx)) (f32-vec-ref dvv idx) ref 1.0e-2)
+      (chk-s2-samples! dvv dr (fx+ k 1)))))
+
+(def- chk-cp-samples! ((ov f32-vec) (dxvv f32-vec) (ds2v f32-vec) (n i64) (k i64)) -> i64 !io
+  (if (fx>= k 8) 0
+    (let* ((idx (fxmod (fx* k 277) n)) (x0 (pat-val 61 idx)) (s0 (pat-val 62 idx)) (dy0 (pat-val 63 idx)))
+      (chk-val! (cat "bfm_cp_out_" (str idx)) (f32-vec-ref ov idx) (f64* 0.5 (f64- (f64* x0 x0) s0)) 1.0e-5)
+      (chk-val! (cat "bfm_cp_dxv_" (str idx)) (f32-vec-ref dxvv idx) (f64* dy0 x0) 1.0e-5)
+      (chk-val! (cat "bfm_cp_ds2_" (str idx)) (f32-vec-ref ds2v idx) (f64* -0.5 dy0) 1.0e-5)
+      (chk-cp-samples! ov dxvv ds2v n (fx+ k 1)))))
+
+(def- chk-mg-samples! ((mv f32-vec) (n i64) (k i64)) -> i64 !io
+  (if (fx>= k 8) 0
+    (let ((idx (fxmod (fx* k 277) n)))
+      (chk-val! (cat "bfm_mg_" (str idx)) (f32-vec-ref mv idx)
+                (f64+ (pat-val 61 idx) (f64* 2.0 (f64* (pat-val 63 idx) (pat-val 62 idx)))) 1.0e-5)
+      (chk-mg-samples! mv n (fx+ k 1)))))
+
+(def- chk-dx32-samples! ((dxv f32-vec) (bb i64) (dd i64) (rr i64) (k i64)) -> i64 !io
+  (if (fx>= k 8) 0
+    (let* ((b (fxmod (fx* k 17) bb)) (d (fxmod (fx* k 19) dd)) (idx (fx+ (fx* b dd) d))
+           (ref (f64+ (dot-abt-ref b d rr 61 64 0 0.0)
+                      (f64* 2.0 (f64* (pat-val 66 idx) (dot-abt-ref b d rr 62 65 0 0.0))))))
+      (chk-val! (cat "bfm_f32_dx_" (str b) "_" (str d)) (f32-vec-ref dxv idx) ref 1.0e-4)
+      (chk-dx32-samples! dxv bb dd rr (fx+ k 1)))))
+
+(def- chk-colsum-samples! ((dbp-v f32-vec) (db-v f32-vec) (dd i64) (k i64)) -> i64 !io
+  (if (fx>= k 8) 0
+    (let ((d (fxmod (fx* k 19) dd)))
+      (chk-val! (cat "dcn_colsum_" (str d)) (f32-vec-ref db-v d)
+                (f64+ (f32-vec-ref dbp-v d) (f32-vec-ref dbp-v (fx+ dd d))) 2.0e-2)
+      (chk-colsum-samples! dbp-v db-v dd (fx+ k 1)))))
+
+;; ---- 5. Numerical oracle + sanitizer coverage for all 22 Batch-2A optimized Pure-Alien PTX kernels ----
+(def- cert-b2a-opt! ((sess rt/RtSession) (arch str)) -> i64 (!io !fs !net !try)
+  (let* ((bb 128) (dd 128) (rr 64) (tt 7) (ee 6) (hh 128) (sp 2)
+         ;; 5a. Optimized loss kernels (bce/focal x f32/bf16 + 1-warp reduce)
+         (lz (upload-pat! sess 'f32 (fx* bb tt) 31)) (ly (must (rt/rt-fill sess 'f32 (fx* bb tt) 0.25) "ly"))
+         (lzb (upload-pat! sess 'bf16 (fx* bb tt) 31)) (lyb (must (rt/rt-fill sess 'bf16 (fx* bb tt) 0.25) "lyb"))
+         (lrw (must (rt/rt-fill sess 'f32 bb 1.0) "lrw")) (ltw (must (rt/rt-fill sess 'f32 tt 1.0) "ltw"))
+         (ldl (must (rt/rt-fill sess 'f32 (fx* bb tt) 0.0) "ldl"))
+         (ldlb (must (rt/rt-fill sess 'bf16 (fx* bb tt) 0.0) "ldlb"))
+         (lsp (lo/b2a-rl-splits bb))
+         (lps (must (rt/rt-fill sess 'f32 (fx* (fx* lsp tt) 4) 0.0) "lps"))
+         (lst (must (rt/rt-fill sess 'f32 (fx* tt 4) 0.0) "lst"))
+         (ltl (must (rt/rt-fill sess 'f32 1 0.0) "ltl"))
+         (klbf (must (load-ptx! sess (lo/b2a-rl-fb-name 'f32 nil) (lo/b2a-rl-fb-ptx-for arch 'f32 nil) 32) "klbf"))
+         (klbb (must (load-ptx! sess (lo/b2a-rl-fb-name 'bf16 nil) (lo/b2a-rl-fb-ptx-for arch 'bf16 nil) 32) "klbb"))
+         (klff (must (load-ptx! sess (lo/b2a-rl-fb-name 'f32 t) (lo/b2a-rl-fb-ptx-for arch 'f32 t) 32) "klff"))
+         (klfb (must (load-ptx! sess (lo/b2a-rl-fb-name 'bf16 t) (lo/b2a-rl-fb-ptx-for arch 'bf16 t) 32) "klfb"))
+         (klr  (must (load-ptx! sess (lo/b2a-rl-reduce-name) (lo/b2a-rl-reduce-ptx-for arch) 32) "klr"))
+         ;; 5b. Optimized MMoE kernels (fwd bf16/f32, tc_bwd bf16, bwd f32)
+         (mexb (upload-pat! sess 'bf16 (fx* (fx* bb ee) hh) 41)) (mgb (upload-pat! sess 'bf16 (fx* (fx* bb tt) ee) 42))
+         (mdob (upload-pat! sess 'bf16 (fx* (fx* bb tt) hh) 43))
+         (moutb (must (rt/rt-fill sess 'bf16 (fx* (fx* bb tt) hh) 0.0) "mob"))
+         (mw   (must (rt/rt-fill sess 'f32 (fx* (fx* bb tt) ee) 0.0) "mw"))
+         (mdeb (must (rt/rt-fill sess 'bf16 (fx* (fx* bb ee) hh) 0.0) "mdeb"))
+         (mdgb (must (rt/rt-fill sess 'bf16 (fx* (fx* bb tt) ee) 0.0) "mdgb"))
+         (mexf (upload-pat! sess 'f32 (fx* (fx* bb ee) hh) 41)) (mgf (upload-pat! sess 'f32 (fx* (fx* bb tt) ee) 42))
+         (mdof (upload-pat! sess 'f32 (fx* (fx* bb tt) hh) 43))
+         (moutf (must (rt/rt-fill sess 'f32 (fx* (fx* bb tt) hh) 0.0) "mof"))
+         (mdef (must (rt/rt-fill sess 'f32 (fx* (fx* bb ee) hh) 0.0) "mdef"))
+         (mdgf (must (rt/rt-fill sess 'f32 (fx* (fx* bb tt) ee) 0.0) "mdgf"))
+         (kmfb (must (load-ptx! sess (mo/b2a-mmoe-fwd-name 'bf16) (mo/b2a-mmoe-fwd-ptx-for arch 'bf16) 128) "kmfb"))
+         (kmbb (must (load-ptx! sess (mt/b2a-mmoe-tc-bwd-name) (mt/b2a-mmoe-tc-bwd-ptx-for arch) 128) "kmbb"))
+         (kmff (must (load-ptx! sess (mo/b2a-mmoe-fwd-name 'f32) (mo/b2a-mmoe-fwd-ptx-for arch 'f32) 128) "kmff"))
+         (kmbf (must (load-ptx! sess (mo/b2a-mmoe-bwd-name 'f32) (mo/b2a-mmoe-bwd-ptx-for arch 'f32) 128) "kmbf"))
+         ;; 5c. Optimized Cross & Fused DCN/BFM kernels
+         (ch (upload-pat! sess 'bf16 (fx* bb rr) 51)) (cv (upload-pat! sess 'bf16 (fx* rr dd) 52))
+         (cb (upload-pat! sess 'bf16 dd 53)) (cx0 (upload-pat! sess 'bf16 (fx* bb dd) 54))
+         (cx1 (upload-pat! sess 'bf16 (fx* bb dd) 55)) (cdy (upload-pat! sess 'bf16 (fx* bb dd) 56))
+         (cg (upload-pat! sess 'bf16 (fx* bb dd) 57)) (cz (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cz"))
+         (cy (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cy")) (cdz (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cdz"))
+         (cdx0 (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cdx0")) (cdg (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cdg"))
+         (cdbp (must (rt/rt-fill sess 'f32 (fx* sp dd) 0.0) "cdbp")) (cdb (must (rt/rt-fill sess 'bf16 dd 0.0) "cdb"))
+         (fpva (upload-pat! sess 'f32 (fx* sp (fx* dd rr)) 58)) (fpvb (upload-pat! sess 'f32 (fx* sp (fx* dd rr)) 59))
+         (fdv (must (rt/rt-fill sess 'bf16 (fx* dd rr) 0.0) "fdv"))
+         (fxv (upload-pat! sess 'f32 (fx* bb rr) 61)) (fs2 (upload-pat! sess 'f32 (fx* bb rr) 62))
+         (fdy (upload-pat! sess 'f32 (fx* bb rr) 63)) (fout (must (rt/rt-fill sess 'f32 (fx* bb rr) 0.0) "fo"))
+         (fdxv (must (rt/rt-fill sess 'f32 (fx* bb rr) 0.0) "fdxv")) (fds2 (must (rt/rt-fill sess 'f32 (fx* bb rr) 0.0) "fds2"))
+         (fv32 (upload-pat! sess 'f32 (fx* dd rr) 64)) (fv232 (upload-pat! sess 'f32 (fx* dd rr) 65))
+         (fx32 (upload-pat! sess 'f32 (fx* bb dd) 66)) (fdx32 (must (rt/rt-fill sess 'f32 (fx* bb dd) 0.0) "fdx32"))
+         (k-s2 (must (load-ptx! sess (co/b2a-bfm-dv-s2-name) (co/b2a-bfm-dv-s2-ptx-for arch) 256) "ks2"))
+         (k-cp (must (load-ptx! sess (co/b2a-bfm-f32-cp-name) (co/b2a-bfm-f32-cp-ptx-for arch) 256) "kcp"))
+         (k-mg (must (load-ptx! sess (co/b2a-bfm-f32-mg-name) (co/b2a-bfm-f32-mg-ptx-for arch) 256) "kmg"))
+         (k-dx32 (must (load-ptx! sess (cf/b2a-bfm-f32-dx-name) (cf/b2a-bfm-f32-dx-ptx-for arch) 256) "kdx32"))
+         (k-hvi (must (load-ptx! sess (co/b2a-dcn-tc-name 'none-infer) (co/b2a-dcn-tc-ptx-for arch 'none-infer) 128) "khvi"))
+         (k-hvt (must (load-ptx! sess (co/b2a-dcn-tc-name 'none-train) (co/b2a-dcn-tc-ptx-for arch 'none-train) 128) "khvt"))
+         (k-hvs (must (load-ptx! sess (co/b2a-dcn-tc-name 'silu-train) (co/b2a-dcn-tc-ptx-for arch 'silu-train) 128) "khvs"))
+         (k-du  (must (load-ptx! sess (co/b2a-dcn-tc-name 'dh-ut-acc) (co/b2a-dcn-tc-ptx-for arch 'dh-ut-acc) 128) "kdu"))
+         (k-cs  (must (load-ptx! sess (co/b2a-dcn-colsum-name) (co/b2a-dcn-colsum-ptx-for arch) 32) "kcs"))
+         (k-l1n (must (load-ptx! sess (cf/b2a-dcn-fused-name 'l1-none) (cf/b2a-dcn-fused-ptx-for arch 'l1-none) 128) "kl1n"))
+         (k-l1s (must (load-ptx! sess (cf/b2a-dcn-fused-name 'l1-silu) (cf/b2a-dcn-fused-ptx-for arch 'l1-silu) 128) "kl1s"))
+         (k-b0n (must (load-ptx! sess (cf/b2a-dcn-fused-name 'b0-none) (cf/b2a-dcn-fused-ptx-for arch 'b0-none) 128) "kb0n"))
+         (k-b0s (must (load-ptx! sess (cf/b2a-dcn-fused-name 'b0-silu) (cf/b2a-dcn-fused-ptx-for arch 'b0-silu) 128) "kb0s"))
+         (tc-g (co/b2a-dcn-tc-grid bb dd)))
+    ;; 5a. Launch & numerically verify all 5 optimized loss kernels (every output buffer fresh-zeroed per launch!)
+    (let ((ntot (fx* bb tt)))
+      (must (rt/rt-kernel-launch sess klbf (lo/b2a-rl-fb-grid bb tt) '(32 1 1) nil
+              (list (list 'ro 'f32 lz) (list 'ro 'f32 ly) (list 'ro 'f32 lrw) (list 'ro 'f32 ltw)
+                    (list 'mut 'f32 ldl) (list 'mut 'f32 lps) (list 'scalar 'u32 bb) (list 'scalar 'u32 tt)
+                    (list 'scalar 'u32 lsp) (list 'scalar 'u32 (rl/rl-f32-bits-one)))) "l-bf")
+      (chk-loss-samples! "bce_f32_dl" (download-as-f32! sess 'f32 ldl) ntot nil 1.0e-5 0)
+      (must (rt/rt-kernel-launch sess klr (lo/b2a-rl-reduce-grid) '(32 1 1) nil
+              (list (list 'ro 'f32 lps) (list 'ro 'f32 ltw) (list 'mut 'f32 lst) (list 'mut 'f32 ltl)
+                    (list 'scalar 'u32 lsp) (list 'scalar 'u32 tt))) "l-r-bce")
+      (chk-val! "rl_reduce_bce_exact" (f32-vec-ref (download-as-f32! sess 'f32 ltl) 0) (f64/ (sum-loss-ref 0 ntot nil 0.0) (f64 bb)) 1.0e-4)
+      (chk-reduce-stats! "rl_reduce_bce_stats" (download-as-f32! sess 'f32 lst) bb 0 tt nil 1.0e-3)
+      (let ((lps-b (must (rt/rt-fill sess 'f32 (fx* (fx* lsp tt) 4) 0.0) "lps-b"))
+            (lst-b (must (rt/rt-fill sess 'f32 (fx* tt 4) 0.0) "lst-b"))
+            (ltl-b (must (rt/rt-fill sess 'f32 1 0.0) "ltl-b")))
+        (must (rt/rt-kernel-launch sess klbb (lo/b2a-rl-fb-grid bb tt) '(32 1 1) nil
+                (list (list 'ro 'bf16 lzb) (list 'ro 'bf16 lyb) (list 'ro 'f32 lrw) (list 'ro 'f32 ltw)
+                      (list 'mut 'bf16 ldlb) (list 'mut 'f32 lps-b) (list 'scalar 'u32 bb) (list 'scalar 'u32 tt)
+                      (list 'scalar 'u32 lsp) (list 'scalar 'u32 (rl/rl-f32-bits-one)))) "l-bb")
+        (chk-loss-samples! "bce_bf16_dl" (download-as-f32! sess 'bf16 ldlb) ntot nil 5.0e-3 0)
+        (must (rt/rt-kernel-launch sess klr (lo/b2a-rl-reduce-grid) '(32 1 1) nil
+                (list (list 'ro 'f32 lps-b) (list 'ro 'f32 ltw) (list 'mut 'f32 lst-b) (list 'mut 'f32 ltl-b)
+                      (list 'scalar 'u32 lsp) (list 'scalar 'u32 tt))) "l-r-bceb")
+        (chk-val! "rl_reduce_bceb_exact" (f32-vec-ref (download-as-f32! sess 'f32 ltl-b) 0) (f64/ (sum-loss-ref 0 ntot nil 0.0) (f64 bb)) 2.5e-2)
+        (chk-reduce-stats! "rl_reduce_bceb_stats" (download-as-f32! sess 'f32 lst-b) bb 0 tt nil 2.5e-1)
+        (free-all! sess (list lps-b lst-b ltl-b)))
+      (let ((lps-ff (must (rt/rt-fill sess 'f32 (fx* (fx* lsp tt) 4) 0.0) "lps-ff"))
+            (lst-ff (must (rt/rt-fill sess 'f32 (fx* tt 4) 0.0) "lst-ff"))
+            (ltl-ff (must (rt/rt-fill sess 'f32 1 0.0) "ltl-ff")))
+        (must (rt/rt-kernel-launch sess klff (lo/b2a-rl-fb-grid bb tt) '(32 1 1) nil
+                (list (list 'ro 'f32 lz) (list 'ro 'f32 ly) (list 'ro 'f32 lrw) (list 'ro 'f32 ltw)
+                      (list 'mut 'f32 ldl) (list 'mut 'f32 lps-ff) (list 'scalar 'u32 bb) (list 'scalar 'u32 tt)
+                      (list 'scalar 'u32 lsp) (list 'scalar 'u32 (rl/rl-f32-bits-one)) (list 'scalar 'u32 (rl/rl-f32-bits-two)))) "l-ff")
+        (chk-loss-samples! "focal_f32_dl" (download-as-f32! sess 'f32 ldl) ntot t 1.0e-5 0)
+        (must (rt/rt-kernel-launch sess klr (lo/b2a-rl-reduce-grid) '(32 1 1) nil
+                (list (list 'ro 'f32 lps-ff) (list 'ro 'f32 ltw) (list 'mut 'f32 lst-ff) (list 'mut 'f32 ltl-ff)
+                      (list 'scalar 'u32 lsp) (list 'scalar 'u32 tt))) "l-r-foc")
+        (chk-val! "rl_reduce_focal_exact" (f32-vec-ref (download-as-f32! sess 'f32 ltl-ff) 0) (f64/ (sum-loss-ref 0 ntot t 0.0) (f64 bb)) 1.0e-4)
+        (chk-reduce-stats! "rl_reduce_focal_stats" (download-as-f32! sess 'f32 lst-ff) bb 0 tt t 1.0e-3)
+        (free-all! sess (list lps-ff lst-ff ltl-ff)))
+      (let ((lps-fb (must (rt/rt-fill sess 'f32 (fx* (fx* lsp tt) 4) 0.0) "lps-fb"))
+            (lst-fb (must (rt/rt-fill sess 'f32 (fx* tt 4) 0.0) "lst-fb"))
+            (ltl-fb (must (rt/rt-fill sess 'f32 1 0.0) "ltl-fb")))
+        (must (rt/rt-kernel-launch sess klfb (lo/b2a-rl-fb-grid bb tt) '(32 1 1) nil
+                (list (list 'ro 'bf16 lzb) (list 'ro 'bf16 lyb) (list 'ro 'f32 lrw) (list 'ro 'f32 ltw)
+                      (list 'mut 'bf16 ldlb) (list 'mut 'f32 lps-fb) (list 'scalar 'u32 bb) (list 'scalar 'u32 tt)
+                      (list 'scalar 'u32 lsp) (list 'scalar 'u32 (rl/rl-f32-bits-one)) (list 'scalar 'u32 (rl/rl-f32-bits-two)))) "l-fb")
+        (chk-loss-samples! "focal_bf16_dl" (download-as-f32! sess 'bf16 ldlb) ntot t 5.0e-3 0)
+        (must (rt/rt-kernel-launch sess klr (lo/b2a-rl-reduce-grid) '(32 1 1) nil
+                (list (list 'ro 'f32 lps-fb) (list 'ro 'f32 ltw) (list 'mut 'f32 lst-fb) (list 'mut 'f32 ltl-fb)
+                      (list 'scalar 'u32 lsp) (list 'scalar 'u32 tt))) "l-r-focb")
+        (chk-val! "rl_reduce_focb_exact" (f32-vec-ref (download-as-f32! sess 'f32 ltl-fb) 0) (f64/ (sum-loss-ref 0 ntot t 0.0) (f64 bb)) 2.5e-2)
+        (chk-reduce-stats! "rl_reduce_focb_stats" (download-as-f32! sess 'f32 lst-fb) bb 0 tt t 2.5e-1)
+        (free-all! sess (list lps-fb lst-fb ltl-fb))))
+    ;; 5b. Launch & verify all 4 optimized MMoE kernels independently (fresh zero mw-b for BF16!)
+    (must (rt/rt-kernel-launch sess kmff (mo/b2a-mmoe-grid bb) '(128 1 1) nil
+            (list (list 'ro 'f32 mexf) (list 'ro 'f32 mgf) (list 'mut 'f32 moutf) (list 'mut 'f32 mw)
+                  (list 'scalar 'u32 bb) (list 'scalar 'u32 tt) (list 'scalar 'u32 ee) (list 'scalar 'u32 hh))) "m-ff")
+    (must (rt/rt-kernel-launch sess kmbf (mo/b2a-mmoe-grid bb) '(128 1 1) nil
+            (list (list 'ro 'f32 mdof) (list 'ro 'f32 mexf) (list 'ro 'f32 mw) (list 'mut 'f32 mdef) (list 'mut 'f32 mdgf)
+                  (list 'scalar 'u32 bb) (list 'scalar 'u32 tt) (list 'scalar 'u32 ee) (list 'scalar 'u32 hh))) "m-bf")
+    (chk-mmoe-samples! "mmoe_f32" (download-as-f32! sess 'f32 moutf) (download-as-f32! sess 'f32 mdef)
+                       (download-as-f32! sess 'f32 mdgf) (download-as-f32! sess 'f32 mw) bb tt ee hh 1.0e-4 0)
+    (let ((mw-b (must (rt/rt-fill sess 'f32 (fx* (fx* bb tt) ee) 0.0) "mwb")))
+      (must (rt/rt-kernel-launch sess kmfb (mo/b2a-mmoe-grid bb) '(128 1 1) nil
+              (list (list 'ro 'bf16 mexb) (list 'ro 'bf16 mgb) (list 'mut 'bf16 moutb) (list 'mut 'f32 mw-b)
+                    (list 'scalar 'u32 bb) (list 'scalar 'u32 tt) (list 'scalar 'u32 ee) (list 'scalar 'u32 hh))) "m-fb")
+      (must (rt/rt-kernel-launch sess kmbb (mo/b2a-mmoe-grid bb) '(128 1 1) nil
+              (list (list 'ro 'bf16 mdob) (list 'ro 'bf16 mexb) (list 'ro 'f32 mw-b) (list 'mut 'bf16 mdeb) (list 'mut 'bf16 mdgb)
+                    (list 'scalar 'u32 bb) (list 'scalar 'u32 tt) (list 'scalar 'u32 ee) (list 'scalar 'u32 hh))) "m-bb")
+      (chk-mmoe-samples! "mmoe_bf16" (download-as-f32! sess 'bf16 moutb) (download-as-f32! sess 'bf16 mdeb)
+                         (download-as-f32! sess 'bf16 mdgb) (download-as-f32! sess 'f32 mw-b) bb tt ee hh 1.5e-2 0)
+      (must (rt/rt-free sess mw-b) "f-mwb"))
+    ;; 5c. Launch & numerically verify all 13 optimized Cross & Fused DCN/BFM kernels (fresh zero output buffers per launch!)
+    (must (rt/rt-kernel-launch sess k-s2 (co/b2a-bfm-dv-s2-grid (fx* dd rr)) '(256 1 1) nil
+            (list (list 'ro 'f32 fpva) (list 'ro 'f32 fpvb) (list 'ro 'bf16 cv) (list 'mut 'bf16 fdv)
+                  (list 'scalar 'u32 (fx* dd rr)) (list 'scalar 'u32 sp))) "c-s2")
+    (chk-s2-samples! (download-as-f32! sess 'bf16 fdv) (fx* dd rr) 0)
+    (must (rt/rt-kernel-launch sess k-cp (co/b2a-bfm-f32-cp-grid (fx* bb rr)) '(256 1 1) nil
+            (list (list 'ro 'f32 fxv) (list 'ro 'f32 fs2) (list 'ro 'f32 fdy)
+                  (list 'mut 'f32 fout) (list 'mut 'f32 fdxv) (list 'mut 'f32 fds2) (list 'scalar 'u32 (fx* bb rr)))) "c-cp")
+    (chk-cp-samples! (download-as-f32! sess 'f32 fout) (download-as-f32! sess 'f32 fdxv) (download-as-f32! sess 'f32 fds2) (fx* bb rr) 0)
+    (let ((fout-mg (must (rt/rt-fill sess 'f32 (fx* bb rr) 0.0) "fomg")))
+      (must (rt/rt-kernel-launch sess k-mg (co/b2a-bfm-f32-mg-grid (fx* bb rr)) '(256 1 1) nil
+              (list (list 'ro 'f32 fxv) (list 'ro 'f32 fs2) (list 'ro 'f32 fdy) (list 'mut 'f32 fout-mg)
+                    (list 'scalar 'u32 (fx* bb rr)))) "c-mg")
+      (chk-mg-samples! (download-as-f32! sess 'f32 fout-mg) (fx* bb rr) 0)
+      (must (rt/rt-free sess fout-mg) "f-fomg"))
+    (must (rt/rt-kernel-launch sess k-dx32 (cf/b2a-bfm-f32-dx-grid bb dd) '(256 1 1) nil
+            (list (list 'ro 'f32 fxv) (list 'ro 'f32 fs2) (list 'ro 'f32 fv32) (list 'ro 'f32 fv232)
+                  (list 'ro 'f32 fx32) (list 'mut 'f32 fdx32) (list 'scalar 'u32 bb) (list 'scalar 'u32 dd) (list 'scalar 'u32 rr))) "c-dx32")
+    (chk-dx32-samples! (download-as-f32! sess 'f32 fdx32) bb dd rr 0)
+    (must (rt/rt-kernel-launch sess k-hvi tc-g '(128 1 1) nil
+            (list (list 'ro 'bf16 ch) (list 'ro 'bf16 cv) (list 'ro 'bf16 cb) (list 'ro 'bf16 cx0) (list 'ro 'bf16 cx1) (list 'mut 'bf16 cy)
+                  (list 'scalar 'u32 bb) (list 'scalar 'u32 dd) (list 'scalar 'u32 rr))) "c-hvi")
+    (chk-dcn-samples! "dcn_hvi" (download-as-f32! sess 'bf16 cy) bb dd rr 0 1.5e-2 0)
+    (let ((cy-t (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cyt")))
+      (must (rt/rt-kernel-launch sess k-hvt tc-g '(128 1 1) nil
+              (list (list 'ro 'bf16 ch) (list 'ro 'bf16 cv) (list 'ro 'bf16 cb) (list 'ro 'bf16 cx0) (list 'ro 'bf16 cx1) (list 'mut 'bf16 cy-t) (list 'mut 'bf16 cz)
+                    (list 'scalar 'u32 bb) (list 'scalar 'u32 dd) (list 'scalar 'u32 rr))) "c-hvt")
+      (chk-dcn-samples! "dcn_hvt_y" (download-as-f32! sess 'bf16 cy-t) bb dd rr 0 1.5e-2 0)
+      (chk-dcn-samples! "dcn_hvt_z" (download-as-f32! sess 'bf16 cz) bb dd rr 1 1.0e-2 0)
+      (must (rt/rt-free sess cy-t) "f-cyt"))
+    (let ((cy-s (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cys"))
+          (cz-s (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "czs")))
+      (must (rt/rt-kernel-launch sess k-hvs tc-g '(128 1 1) nil
+              (list (list 'ro 'bf16 ch) (list 'ro 'bf16 cv) (list 'ro 'bf16 cb) (list 'ro 'bf16 cx0) (list 'ro 'bf16 cx1) (list 'ro 'bf16 cg) (list 'mut 'bf16 cy-s) (list 'mut 'bf16 cz-s)
+                    (list 'scalar 'u32 bb) (list 'scalar 'u32 dd) (list 'scalar 'u32 rr))) "c-hvs")
+      (chk-dcn-samples! "dcn_hvs_y" (download-as-f32! sess 'bf16 cy-s) bb dd rr 2 1.5e-2 0)
+      (chk-dcn-samples! "dcn_hvs_z" (download-as-f32! sess 'bf16 cz-s) bb dd rr 1 1.0e-2 0)
+      (free-all! sess (list cy-s cz-s)))
+    (let ((cy-d (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cyd")))
+      (must (rt/rt-kernel-launch sess k-du tc-g '(128 1 1) nil
+              (list (list 'ro 'bf16 ch) (list 'ro 'bf16 cv) (list 'ro 'bf16 cx0) (list 'mut 'bf16 cy-d)
+                    (list 'scalar 'u32 bb) (list 'scalar 'u32 dd) (list 'scalar 'u32 rr))) "c-du")
+      (chk-dcn-samples! "dcn_du" (download-as-f32! sess 'bf16 cy-d) bb dd rr 3 1.5e-2 0)
+      (must (rt/rt-free sess cy-d) "f-cyd"))
+    (let ((cy-l1n (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cyl1n"))
+          (cdz-l1n (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cdzl1n"))
+          (cdx-l1n (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cdxl1n"))
+          (cdbp-l1n (must (rt/rt-fill sess 'f32 (fx* sp dd) 0.0) "cdbpl1n")))
+      (must (rt/rt-kernel-launch sess k-l1n tc-g '(128 1 1) nil
+              (list (list 'ro 'bf16 ch) (list 'ro 'bf16 cv) (list 'ro 'bf16 cb) (list 'ro 'bf16 cx0) (list 'ro 'bf16 cx1) (list 'ro 'bf16 cdy)
+                    (list 'mut 'bf16 cy-l1n) (list 'mut 'bf16 cdz-l1n) (list 'mut 'bf16 cdx-l1n) (list 'mut 'f32 cdbp-l1n)
+                    (list 'scalar 'u32 bb) (list 'scalar 'u32 dd) (list 'scalar 'u32 rr))) "c-l1n")
+      (chk-dcn-samples! "dcn_l1n_y" (download-as-f32! sess 'bf16 cy-l1n) bb dd rr 0 1.5e-2 0)
+      (chk-dcn-samples! "dcn_l1n_dz" (download-as-f32! sess 'bf16 cdz-l1n) bb dd rr 4 1.0e-2 0)
+      (chk-dcn-samples! "dcn_l1n_dx0" (download-as-f32! sess 'bf16 cdx-l1n) bb dd rr 5 1.5e-2 0)
+      (chk-dbp-samples! "dcn_l1n_dbp" (download-as-f32! sess 'f32 cdbp-l1n) dd rr 4 0)
+      (free-all! sess (list cy-l1n cdz-l1n cdx-l1n cdbp-l1n)))
+    (let ((cy-l1s (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cyl1s"))
+          (cdz-l1s (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cdzl1s"))
+          (cdx-l1s (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cdxl1s"))
+          (cdg-l1s (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cdgl1s"))
+          (cdbp-l1s (must (rt/rt-fill sess 'f32 (fx* sp dd) 0.0) "cdbpl1s")))
+      (must (rt/rt-kernel-launch sess k-l1s tc-g '(128 1 1) nil
+              (list (list 'ro 'bf16 ch) (list 'ro 'bf16 cv) (list 'ro 'bf16 cb) (list 'ro 'bf16 cx0) (list 'ro 'bf16 cx1) (list 'ro 'bf16 cdy) (list 'ro 'bf16 cg)
+                    (list 'mut 'bf16 cy-l1s) (list 'mut 'bf16 cdz-l1s) (list 'mut 'bf16 cdx-l1s) (list 'mut 'bf16 cdg-l1s) (list 'mut 'f32 cdbp-l1s)
+                    (list 'scalar 'u32 bb) (list 'scalar 'u32 dd) (list 'scalar 'u32 rr))) "c-l1s")
+      (chk-dcn-samples! "dcn_l1s_y" (download-as-f32! sess 'bf16 cy-l1s) bb dd rr 2 1.5e-2 0)
+      (chk-dcn-samples! "dcn_l1s_dz" (download-as-f32! sess 'bf16 cdz-l1s) bb dd rr 9 1.5e-2 0)
+      (chk-dcn-samples! "dcn_l1s_dx0" (download-as-f32! sess 'bf16 cdx-l1s) bb dd rr 10 1.5e-2 0)
+      (chk-dcn-samples! "dcn_l1s_dg" (download-as-f32! sess 'bf16 cdg-l1s) bb dd rr 6 1.5e-2 0)
+      (chk-dbp-samples! "dcn_l1s_dbp" (download-as-f32! sess 'f32 cdbp-l1s) dd rr 9 0)
+      (free-all! sess (list cy-l1s cdz-l1s cdx-l1s cdg-l1s cdbp-l1s)))
+    (let ((cz0-z (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cz0z"))
+          (cdz-b0n (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cdzb0n"))
+          (cdbp-b0n (must (rt/rt-fill sess 'f32 (fx* sp dd) 0.0) "cdbpb0n")))
+      (must (rt/rt-kernel-launch sess k-b0n tc-g '(128 1 1) nil
+              (list (list 'ro 'bf16 ch) (list 'ro 'bf16 cv) (list 'ro 'bf16 cb) (list 'ro 'bf16 cdy) (list 'ro 'bf16 cx0) (list 'ro 'bf16 cz)
+                    (list 'mut 'bf16 cz0-z) (list 'mut 'bf16 cdz-b0n) (list 'mut 'f32 cdbp-b0n)
+                    (list 'scalar 'u32 bb) (list 'scalar 'u32 dd) (list 'scalar 'u32 rr))) "c-b0n")
+      (chk-dcn-samples! "dcn_b0n_dx0" (download-as-f32! sess 'bf16 cz0-z) bb dd rr 11 2.0e-2 0)
+      (chk-dcn-samples! "dcn_b0n_dz" (download-as-f32! sess 'bf16 cdz-b0n) bb dd rr 7 1.5e-2 0)
+      (chk-dbp-samples! "dcn_b0n_dbp" (download-as-f32! sess 'f32 cdbp-b0n) dd rr 7 0)
+      (free-all! sess (list cz0-z cdz-b0n cdbp-b0n)))
+    (let ((cz0-s (must (rt/rt-fill sess 'bf16 (fx* bb dd) 0.0) "cz0s")))
+      (must (rt/rt-kernel-launch sess k-b0s tc-g '(128 1 1) nil
+              (list (list 'ro 'bf16 ch) (list 'ro 'bf16 cv) (list 'ro 'bf16 cb) (list 'ro 'bf16 cdy) (list 'ro 'bf16 cx0) (list 'ro 'bf16 cz)
+                    (list 'mut 'bf16 cz0-s) (list 'ro 'bf16 cg) (list 'mut 'bf16 cdz) (list 'mut 'bf16 cdg) (list 'mut 'f32 cdbp)
+                    (list 'scalar 'u32 bb) (list 'scalar 'u32 dd) (list 'scalar 'u32 rr))) "c-b0s")
+      (chk-dcn-samples! "dcn_b0s_dx0" (download-as-f32! sess 'bf16 cz0-s) bb dd rr 13 2.0e-2 0)
+      (chk-dcn-samples! "dcn_b0s_dz" (download-as-f32! sess 'bf16 cdz) bb dd rr 8 1.5e-2 0)
+      (chk-dcn-samples! "dcn_b0s_dg" (download-as-f32! sess 'bf16 cdg) bb dd rr 12 2.0e-2 0)
+      (chk-dbp-samples! "dcn_b0s_dbp" (download-as-f32! sess 'f32 cdbp) dd rr 8 0)
+      (must (rt/rt-free sess cz0-s) "f-cz0s"))
+    (must (rt/rt-kernel-launch sess k-cs (co/b2a-dcn-colsum-grid dd) '(32 1 1) nil
+            (list (list 'ro 'f32 cdbp) (list 'mut 'bf16 cdb) (list 'scalar 'u32 sp) (list 'scalar 'u32 dd))) "c-cs")
+    (chk-colsum-samples! (download-as-f32! sess 'f32 cdbp) (download-as-f32! sess 'bf16 cdb) dd 0)
+    (must (rt/rt-sync sess) "opt-sy")
+    (free-all! sess (list lz ly lzb lyb lrw ltw ldl ldlb lps lst ltl
+                          mexb mgb mdob moutb mw mdeb mdgb mexf mgf mdof moutf mdef mdgf
+                          ch cv cb cx0 cx1 cdy cg cz cy cdz cdx0 cdg cdbp cdb
+                          fpva fpvb fdv fxv fs2 fdy fout fdxv fds2 fv32 fv232 fx32 fdx32)))
+  (print "PASS [5/5]: b2a_opt_kernels (all 22 new optimized Pure-Alien PTX kernels independently CPU-FP64 verified & sanitizer-clean)")
+  0)
+
 ;; Entrypoint: runs 4-suite Batch 2A certification, finite-checked CPU FP64 oracles, and handle-leak check.
 (def xa-cli-main () -> i64 (!io !fs !net !exec !try)
   (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
@@ -427,10 +1091,14 @@
     (cert-mmoe! sess arch)
     (cert-loss! sess arch)
     (cert-la! sess arch)
+    (cert-b2a-opt! sess arch)
     (let ((ah (must (rt/rt-raw-rpc sess "V1 99999 INFO") "info-end")))
       (if (null (s/contains ah "active_handles=0"))
         (error (cat "CERT FAIL: leaked GPU handles: " ah))
         0))
     (rt/rt-stop sess)
+    (if (not (equal (sh/getenv-or "ALIEN_B2A_SKIP_TRAPS" "0") "1"))
+      (cert-b2a-guard-traps! bin arch)
+      (progn (print "NOTE [5b/5]: b2a_opt_guard_traps skipped (ALIEN_B2A_SKIP_TRAPS=1 for compute-sanitizer)") 0))
     (print (cat "ALL PURE-ALIEN P1-B BATCH 2A CERTIFICATION TESTS PASSED (" sm ")!"))
     0))
