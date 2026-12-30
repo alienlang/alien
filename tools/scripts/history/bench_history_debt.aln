@@ -1107,12 +1107,14 @@
               (extract-compile-items sec (cdr keys) (cdr r))
               r))))))
 
-  ;; Extracts Debt-Bank metrics from sizes map in O(M) without sorting.
+  ;; Extracts Debt-Bank metrics from sizes map in O(M) without sorting. The replay bucket applies here and in
+  ;; alloc_bytes too, because a hand-edited row can put the retired probe in any section and it still has to
+  ;; validate in full.
   (def- (extract-size-items v) ((sec (map str v)) (keys (list str)) (acc (list MetricItem))) -> (pair (? str) (list MetricItem))
     (if (null keys)
       (cons nil acc)
       (let* ((k (car keys))
-             (b (classify-debt-bucket k)))
+             (b (classify-replay-bucket k)))
         (cond
           ((malformed-rss-key-p k) (cons (cat "malformed RSS metric " k) nil))
           ((fx= (len b) 0) (extract-size-items sec (cdr keys) acc))
@@ -1160,7 +1162,7 @@
       (cons nil (cons seen acc))
       (let* ((k (car keys))
              (cid (normalize-alloc-key k))
-             (b (classify-debt-bucket cid))
+             (b (classify-replay-bucket cid))
              (is-alias (and (not (equal k cid)) (has sec cid))))
         (cond
           ((malformed-rss-key-p cid)

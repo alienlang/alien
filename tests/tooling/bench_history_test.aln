@@ -2161,7 +2161,24 @@
          (v2-mal (bhd/validate-v2-report-fields
                   (cdr (j/decode (mk-v2-prov "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" ""
                                              "[{\"id\":\"mem..max_rss_kb\",\"value\":0}]")))))
-         ;; 5) Old rows that rebase, migrate and bridge the retired probe still replay, and stay out of the bucket
+         ;; 5) The retired name itself, in the sections the recorder never writes it to. A hand-edited ledger
+         ;;    can still put it there, and its value and transitions have to validate just as they do in mem.
+         (ret-row (lambda ((prev str) (day str) (sha str) (sec str) (val str) (more str)) -> str
+                    (mk-db-row-ex 2 (norm-ts "2026-10" day) sha "live_run" "H" "w111" nil
+                                  (jcat (ps1 prev) more) "{}"
+                                  (if (equal sec "sizes") (cat "{\"" (M-RET) "\":" val "}") "{}") "{}"
+                                  (if (equal sec "alloc") (cat "{\"" (M-RET) "\":" val "}") "{}"))))
+         (e-rsz0 (pg-err repo bin tmp "w3_ret_sz0" (list (ret-row "" "01" "1" "sizes" "0" ""))))
+         (e-rszx (pg-err repo bin tmp "w3_ret_szx" (list (ret-row "" "01" "1" "sizes" "\"x\"" ""))))
+         (e-rab0 (pg-err repo bin tmp "w3_ret_ab0" (list (ret-row "" "01" "1" "alloc" "0" ""))))
+         (e-rabx (pg-err repo bin tmp "w3_ret_abx" (list (ret-row "" "01" "1" "alloc" "\"x\"" ""))))
+         (sc-rsz (pg-sc repo bin tmp "w3_ret_szrb" "--report-only"
+                   (ret-row "" "01" "1" "sizes" "1000" "")
+                   (ret-row "1" "02" "2" "sizes" "1100" (mk-trs (tr-rebase (M-RET) "r1" "1.10")))))
+         (sc-rab (pg-sc repo bin tmp "w3_ret_abrb" "--report-only"
+                   (ret-row "" "01" "1" "alloc" "1000" "")
+                   (ret-row "1" "02" "2" "alloc" "1100" (mk-trs (tr-rebase (M-RET) "r1" "1.10")))))
+         ;; 6) Old rows that rebase, migrate and bridge the retired probe still replay, and stay out of the bucket
          (sc-rb (pg-sc repo bin tmp "w3_ret_rb" "--report-only" a
                   (db-mem "1" "02" "2" "H" (mk-trs (tr-rebase (M-RET) "r1" "1.10")) (mem2 "1320" "1000"))))
          (sc-mg (pg-sc repo bin tmp "w3_ret_mg" "--report-only" a
@@ -2199,6 +2216,14 @@
             (err-is e-size "malformed RSS metric mem..max_rss_kb")
             (err-is e-alloc "malformed RSS metric mem.foo._kb")
             (equal v2-mal "malformed RSS metric mem..max_rss_kb")))
+      ("W3-89: the retired probe validates in sizes and alloc_bytes too, so a zero or a string fails closed there and a rebase of it replays"
+       (and (err-is e-rsz0 (cat "non-positive value on positive-only metric " (M-RET)))
+            (err-is e-rszx (cat "non-numeric or non-finite value on metric " (M-RET)))
+            (err-is e-rab0 (cat "non-positive value on positive-only metric " (M-RET)))
+            (err-is e-rabx (cat "non-numeric or non-finite value on metric " (M-RET)))
+            (all-rc= 0 sc-rsz sc-rab)
+            (fx= (len (get-db-metric (at sc-rsz 1) (M-RET))) 0)
+            (fx= (len (get-db-metric (at sc-rab 1) (M-RET))) 0)))
       ("W3-70: old rebase, migrate and cohort_bridge rows naming the retired probe replay cleanly and leave peak_rss to mid_rss_kb"
        (and (all-rc= 0 sc-rb sc-mg sc-cb)
             (jnear (get-db-bucket (at sc-rb 1) "peak_rss") "drift_pct" 0.0 1e-6)
