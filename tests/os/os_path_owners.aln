@@ -10,7 +10,7 @@
     '((crypto-owned-path-p
         "^lib/crypto" "^lib/acr_tls" "^lib/acr_quic" "^lib/x509" "^lib/pki_mods/" "^lib/secret_mods/"
         "^lib/checked_mods/x509" "^lib/checked_mods/quic" "^lib/checked_mods/cose" "^lib/checked_mods/jwt"
-        "^lib/checked_mods/ssh"
+        "^lib/checked_mods/ssh" "^lib/checked_net_mods/x509_" "=lib/checked_data_mods/bech32_checked.aln"
         (and (starts p "lib/") (or (holds p "crypto") (holds p "tls")) (not (starts p "lib/os/"))) "^lib/age"
         "^lib/argon2" "^lib/asn1" "=lib/bcrypt.aln" "=lib/bech32.aln" "^lib/ct" "^lib/tls" "^lib/quic" "^lib/net/tls"
         "^lib/net/quic" "^lib/net/noise" "^lib/browser/webauthn" "^tools/crypto/" "^tools/ir_verify/xa_irv_ct"
@@ -25,6 +25,8 @@
         "^bench/verify/quic_checked/" "^bench/verify/ssh_checked/" "^bench/verify/x509_checked/"
         "^bench/verify/cose_checked/" "^bench/verify/asn1_checked/" "^bench/verify/pem_checked/"
         "^bench/verify/jwt_checked/" "^lib/noise" "^lib/pem" "^lib/ssh" "^lib/webauth" "=lib/db/acr_mtls.aln"
+        (and (starts p "lib/db/") (ends p "_enc.aln"))
+        (and (starts p "lib/db_mobile/") (holds p "seal") (ends p ".aln"))
         "=lib/web/tls_split.aln" "=lib/web/tls_trust.aln" "=lib/acr_grpc_tls.aln" "=lib/acr_http_tls_buf.aln"
         "^bench/verify/crypto/" "=bench/verify/acr/QuicH2Safety.lean" "^bench/verify/acr/AcrQuic" "^bench/crypto/"
         "^bench/crypto_proto/" "^bench/x509/" "^bench/hmac_" "^bench/web/bench_w2_tls"
