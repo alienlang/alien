@@ -623,18 +623,30 @@
     ((try-file-p (sh/path-join root (car rels))) t)
     (t (any-file-exist-p root (cdr rels)))))
 
-;; Runs an Alien chart-generator script under root (with --check when check-mode is true).
+;; True when a failed generator says which charts are stale and nothing else. A crash or a syntax error ends with exit code 1 as well.
+(def- drift-only-p (ls) -> bool
+  (and (or (s/starts-with (car ls) "[DRIFT] ") (s/starts-with (car ls) "DRIFT: ")) (or (null (cdr ls)) (drift-only-p (cdr ls)))))
+(def- stale-only-p (ls) -> bool
+  (and (pairp ls) (or (and (s/starts-with (car ls) "LispError: stale ") (s/contains (car ls) " SVG: ")) (drift-only-p ls))))
+
+;; Runs an Alien chart-generator script over root (--check in check-mode). BENCH_DOCS_FROM is the root of another copy to take it from,
+;; and BENCH_DOCS_RUN the program that runs it.
 (def- run-chart-script (root scr-p err-label ok-fallback quiet check-mode)
   (!io !fs-ro !exec !try)
-  (let* ((local-ar (sh/path-join root "build/alien-run"))
-         (ar (if (try-file-p local-ar) local-ar "alien-run"))
-         (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
+  (let* ((from (sh/getenv-or "BENCH_DOCS_FROM" root))
+         (local-ar (sh/path-join from "build/alien-run"))
+         (ar (sh/getenv-or "BENCH_DOCS_RUN" (if (try-file-p local-ar) local-ar "alien-run")))
+         (base (list ar "--lib-dir" (sh/path-join from "lib") (cat from (sub scr-p (len root) (len scr-p))) "--root" root))
          (cmd (if check-mode (append base (list "--check")) base))
          (res (sh/exec-cmd cmd ""))
          (rc (at res 0)))
     (if (not (fx= rc 0))
-      (progn (print-err (cat "ERROR: " err-label " SVG check/update failed: "
-                             (str (at res 2)))) 1)
+      (progn
+        (print-err (cat "ERROR: " err-label " SVG check/update failed:\n" (str (at res 2))))
+        (if (and check-mode (not quiet) (fx= rc 1) (stale-only-p (s/split-lines (s/trim (at res 2)))))
+          (print-err "[FAIL] 1 benchmark chart generator found stale charts. Run `./tools/scripts/update-bench-docs.aln` (or `make update-bench-docs`).")
+          nil)
+        1)
       (progn
         (if (not quiet)
           (let* ((raw (str (at res 1)))
@@ -708,8 +720,7 @@
   (if (null specs)
     0
     (let* ((sp (car specs))
-           (rc (sync-simple-chart root (at sp 0) (at sp 1) (at sp 2) (at sp 3)
-                 check-mode quiet)))
+           (rc (sync-simple-chart root (at sp 0) (at sp 1) (at sp 2) (at sp 3) check-mode quiet)))
       (if (fx= rc 0) (sync-simple-charts root (cdr specs) check-mode quiet) rc))))
 
 ;; Loads the optional JSON inputs plus the Alien-ML overview sources (key "ml_overview"), or returns the first error.
@@ -770,24 +781,15 @@
                                (rc2 (if (fx= rc 0) (sync-recsys-svgs root check-mode quiet) rc))
                                (pre-charts
                                  (list
-                                   (vec "bench/audio_rt"
-                                        (list "results_mac_a64.json" "results_w45.json")
-                                        "audio_rt" "results_{mac_a64,w45}.json")
-                                   (vec "bench/embedded" (list "results.json") "embedded"
-                                        "results.json")
-                                   (vec "bench/awfy" (list "results.json") "awfy"
-                                        "results.json")))
+                                   (vec "bench/audio_rt" (list "results_mac_a64.json" "results_w45.json") "audio_rt" "results_{mac_a64,w45}.json")
+                                   (vec "bench/embedded" (list "results.json") "embedded" "results.json")
+                                   (vec "bench/awfy" (list "results.json") "awfy" "results.json")))
                                (post-charts
                                  (list
-                                   (vec "bench/ml/train" (list "results_h100.json")
-                                        "AlienTrain-GPU"
-                                        "results.json")
-                                   (vec "bench/otel" (list "results.json") "Alien OTel"
-                                        "results.json")
-                                   (vec "bench/rattle" (list "results.json") "Alien vs Rattle"
-                                        "results.json")))
-                               (rc3 (if (fx= rc2 0) (sync-simple-charts root pre-charts
-                                                      check-mode quiet) rc2))
+                                   (vec "bench/ml/train" (list "results_h100.json") "AlienTrain-GPU" "results.json")
+                                   (vec "bench/otel" (list "results.json") "Alien OTel" "results.json")
+                                   (vec "bench/rattle" (list "results.json") "Alien vs Rattle" "results.json")))
+                               (rc3 (if (fx= rc2 0) (sync-simple-charts root pre-charts check-mode quiet) rc2))
                                (rc4 (if (fx= rc3 0)
                                       (sync-required-charts root "bench/touch/gen_clean_aot_chart.aln" "Touch clean AOT"
                                         (list (cons "Touch clean AOT results" "bench/touch/results_clean_aot_compile.json"))
@@ -798,8 +800,7 @@
                                         (list (cons "stdlib summary results" "bench/stdlib_summary.json") (cons "verifiability results" "bench/verify/verif_results.json"))
                                         "[OK] all 6 stdlib & verifiability SVG charts are up to date"
                                         "stdlib/verif SVG sync: missing gen_stdlib_verif_charts.aln and stdlib_summary.json" check-mode quiet) rc4)))
-                          (if (fx= rc5 0) (sync-simple-charts root post-charts check-mode
-                                            quiet) rc5))))))))))))))
+                          (if (fx= rc5 0) (sync-simple-charts root post-charts check-mode quiet) rc5))))))))))))))
 
 ;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
 (def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)

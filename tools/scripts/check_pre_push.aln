@@ -39,7 +39,7 @@
 ;;;      The OS Git audit (tools/scripts/pre_push/check-os-audit.aln): no commit new to main mixes OS work with protected files
 ;;;  11. Doc links (tools/scripts/pre_push/check-doc-links.aln): no change may break a documentation link, and a change to
 ;;;      documentation needs every link to resolve (merged result for --pr). It checks the wiring of the tests too:
-;;;      no push may add a finding of check-test-hygiene.aln
+;;;      no push may add a finding of check-test-hygiene.aln, or make a benchmark chart or table stale (update-bench-docs.aln)
 ;;;  12. Non-blocking OSS Playground refresh step after a passing `--require-ff` main push (or standalone via
 ;;;      `--notify-playground-deploy --base A --head B`) touching watched inputs: one `[NOTICE]` line, or the opt-in detached
 ;;;      deployer when `ALIEN_AUTO_DEPLOY_PLAYGROUND=1` and remote `origin`, run from a trusted snapshot of origin/main (never on
@@ -1432,10 +1432,13 @@
 (def- run-trusted-ci-coverage ((trusted-sha str) (rev str)) -> (list str) (!io !fs-ro !fs !exec !try)
   (let ((rr (run-trusted-script trusted-sha (list "lib/devtools" "tools/ci") "tools/ci/check_ci_coverage.aln" (if (fx= (len rev) 0) (list "--staged") (list "--rev" rev)))))
     (cicov/gate-errs (if (fx= (len rev) 0) "staged" rev) (at rr 0) (at rr 1) (at rr 2))))
+;; The chart generators and the test registry in a listing of the trusted ref. An archive fails for a path that is not there, so only what the ref has is named.
+(def- tree-tools ((ls (list str))) -> (list str)
+  (cond ((null ls) nil) ((and (s/ends-with (car ls) ".aln") (or (s/contains (car ls) "/gen_") (s/ends-with (car ls) "/adsp_fetch.aln") (s/starts-with (car ls) "tests/"))) (cons (car ls) (tree-tools (cdr ls)))) (t (tree-tools (cdr ls)))))
 ;; Runs a trusted helper of tools/scripts/pre_push/. A trusted ref from before the helper gives exit code -1, which neither blocks nor excuses anything.
 (def- run-pre-push-helper ((trusted-sha str) (name str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((p (cat "tools/scripts/pre_push/" name)) (st (br/git-tree-path-state trusted-sha p)))
-    (cond ((equal st "present") (run-trusted-script trusted-sha (cond ((equal name "check-doc-links.aln") (append (list "lib" "tools/scripts") (let ((r "tests/acr/acr_fixture_registry.aln")) (if (equal (br/git-tree-path-state trusted-sha r) "absent") nil (list r))))) ((equal name "check-os-audit.aln") (list "lib/devtools" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/pre_push")) (t (list "tools/scripts/pre_push"))) p args))
+    (cond ((equal st "present") (run-trusted-script trusted-sha (cond ((equal name "check-doc-links.aln") (append (list "lib" "tools/scripts") (tree-tools (s/split-lines (at (sh/exec-cmd (list "git" "ls-tree" "-r" "--name-only" "--full-tree" trusted-sha "--" "bench" "tests/acr/acr_fixture_registry.aln") "") 1))))) ((equal name "check-os-audit.aln") (list "lib/devtools" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/pre_push")) (t (list "tools/scripts/pre_push"))) p args))
       ((equal st "absent") (print (cat "[PENDING] " name " is not on the trusted ref yet")) (vec -1 "" "")) (t (vec 1 "" (cat "git cannot inspect " p))))))
 ;; Doc links of the index, the head tree or the merged pull request, judged by the helper and checker of the trusted ref. Any problem fails a change that touches documentation; other changes fail only for problems that they cause or whose file they touch.
 (def- doc-links-check ((trusted-sha str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)

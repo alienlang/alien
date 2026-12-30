@@ -50,6 +50,7 @@
 ;; `("hook" BASE REV)` one that pushes REV while another commit is checked out,
 ;; `("cache" ARG...)` runs the gate with its script cache below a path that contains `=`, `("same" ARG...)` compares the
 ;; output of a run that restarts itself with one that need not, and `("env" VAR=VALUE ARG...)` sets one variable.
+;; `("tmp" DIR BASE)` runs only the helper for documentation links on a push, with the TMPDIR .git/DIR of the repository.
 ;; `("quiet" ARG...)` exits with 97 when the gate warns about the Tier 1 list of the trusted ref.
 ;; `("plain" ARG...)` prints the id of the parent commit as PARENT-ID. It exits with 99 when the output holds any byte but
 ;; line feeds and printable ASCII, and with 98 when a line about a co-author has more than 120 characters.
@@ -64,6 +65,9 @@
              (append gate (cdr args))))
     ((equal (car args) "quiet")
      (append (list "/bin/sh" "-c" "r=0; o=$(\"$@\" 2>&1) || r=$?; echo \"$o\"; case $o in *'[WARN] trusted'*) r=97;; esac; exit $r" "sh") (cons prog (cdr args))))
+    ((equal (car args) "tmp")
+     (list "/usr/bin/env" (cat "TMPDIR=" td "/.git/" (cadr args)) (car gate) "--lib-dir" (cat td "/lib") "--lib-dir" (cat td "/tools/scripts")
+           (cat td "/tools/scripts/pre_push/check-doc-links.aln") "--runner" (car gate) "--base" (nth 2 args) "--head" "HEAD"))
     ((equal (car args) "env") (cons "/usr/bin/env" (cons (cadr args) (append gate (cddr args)))))
     ((equal (car args) "plain")
      (append (list "/bin/sh" "-c" (cat "f=.git/plain; r=0; \"$@\" > $f 2>&1 || r=$?; sed \"s/$(git rev-parse HEAD^)/PARENT-ID/\" $f; "
@@ -907,7 +911,9 @@
                 "    (cond ((sh/file-p \"crash.txt\") (print-err x) 2)\n          ((not (equal own \"\")) (print-err (cat \"[FAIL] \" own \" \" key)) (print-err \"[FAIL] check-test-hygiene: 1 violation(s)\") 1)\n          ((equal x \"\") (print \"[PASS] check-test-hygiene: ok\") 0)\n"
                 "          (t (print-err x) (print-err \"[FAIL] check-test-hygiene: 1 violation(s)\") 1))))\n' \"$1\" > $H; \"$ALIEN_TRUSTED_FMT\" -i $H; }; "))
          (u (cat h "base; new dl; mkdir -p tests/compiler tests/acr; echo t > tests/compiler/t.txt; echo '(module acr_fixture_registry)' > tests/acr/acr_fixture_registry.aln; "
-                "check ''; : > hyg.txt; ci hy; g tag -f hy; echo '[FAIL] orphan a' > hyg.txt; ci hr; g tag -f hr; ")))
+                "check ''; mkdir -p docs/assets/bench; echo s > docs/assets/bench/a.svg; sed 's/\"hyg.txt\"/(cat (car (reverse (sys-argv))) \"\\/charts.txt\")/; s/(let ((x/(let* ((x/; s/(t (print-err x)/(t (print-err (s\\/replace-all x \"ROOT\" (or (sh\\/realpath (car (reverse (sys-argv)))) \"\")))/; s/(own \"\")/(from (sh\\/getenv-or \"BENCH_DOCS_FROM\" \"\")) (own (if (and (sh\\/exec-p (sh\\/getenv-or \"BENCH_DOCS_RUN\" \"\")) (or (equal (sh\\/getenv-or \"ALIEN_TRUSTED_RUN\" \"\") \"\") (and (sh\\/dir-p from) (not (equal from (car (reverse (sys-argv)))))))) \"\" \"no runner or generators\"))/; s/.PASS. check-test-hygiene: ok/[OK] All 1/; "
+                "s/check-test-hygiene: 1 violation(s)/1 chart is stale. Run `.\\/tools\\/scripts\\/update-bench-docs.aln` (or `make update-bench-docs`)./' $H > tools/scripts/update-bench-docs.aln; "
+                ": > hyg.txt; ci hy; g tag -f hy; echo '[FAIL] orphan a' > hyg.txt; echo '[STALE] ROOT/a.svg' > charts.txt; ci hr; g tag -f hr; ")))
     (list
       (vec "a new finding fails" (cat u "new hy; echo '[FAIL] orphan b' > hyg.txt; ci a") (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
       (vec "a push without one passes" "new hy; echo x > note; ci a" (topic "hy") 0 "0 violations")
@@ -928,6 +934,12 @@
       (vec "a check that ends without a report fails" (cat h "new hy; echo '(def xa-cli-main () -> i64 0)' > $H; ci a") (topic "hy") 1 "[FAIL] test-hygiene: no complete report, exit code 0")
       (vec "removing the tests does not avoid it" "new hy; g rm -rq tests/compiler; echo '[FAIL] orphan b' > hyg.txt; ci a" (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
       (vec "a broken link and a finding are both named" (cat h "new hy; lower lib; echo '[FAIL] orphan b' > hyg.txt; ci a") (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
+      (vec "a chart that gets stale fails" "new hy; echo '[STALE] b.svg' > charts.txt; ci a" (topic "hy") 1 "[FAIL] bench-docs: [STALE] b.svg")
+      (vec "one that was stale before only warns" "new hr; echo x > note; ci a" (topic "hr") 0 "[WARN] bench-docs: already there before this push: [STALE] /a.svg")
+      (vec "also when TMPDIR ends with a slash" "new hr; echo x > note; ci a; mkdir -p .git/tmpd" (list "tmp" "tmpd/" "hr") 0 "[WARN] bench-docs: already there before this push: [STALE] /a.svg")
+      (vec "or lies behind a link" "new hr; echo x > note; ci a; mkdir -p .git/tmpd/t; ln -sfn tmpd .git/tmpl" (list "tmp" "tmpl/t" "hr") 0 "[WARN] bench-docs: already there before this push: [STALE] /a.svg")
+      (vec "a changed generator is judged by the pushed copy" "new hy; mkdir -p bench/awfy; echo '(def g () -> i64 1)' > bench/awfy/gen_charts.aln; ci a" (topic "hy") 0 "[INFO] bench-docs: judged by the pushed copy")
+      (vec "a main with only some of the generators does not block" "new hy; echo '(def g () -> i64 1)' > bench/gen_stdlib_verif_charts.aln; ci b; g tag -f hk; echo x > note; ci a" (topic "hk") 0 "0 violations")
       (vec "an earlier main without the check does not block" "new dl; mkdir -p tests/compiler; echo t > tests/compiler/t.txt; ci a" (topic "dl") 0 "0 violations"))))
 
 ;; Ways around the doc-link check that a review found: trees that Git alters on the way out, paths that a problem line spells in another
@@ -1335,7 +1347,7 @@ $three\"; mkdir -p .git/info; echo \"$(git rev-parse HEAD) $(git rev-parse m0)\"
     (vec "function-size" 83 (fn-size-cases))
     (vec "tradeoff" 4 (tradeoff-cases))
     (vec "ci-gate" 17 (gate-cases))
-    (vec "test-hygiene" 20 (hygiene-cases root))
+    (vec "tree-checks" 26 (hygiene-cases root))
     (vec "os-audit" 67 (os-audit-cases))
     (vec "launcher" 3 (launch-cases))))
 (def- group-count () -> i64 21)

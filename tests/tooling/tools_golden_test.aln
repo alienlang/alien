@@ -134,7 +134,7 @@
         "results_msl_4xgb300_blackwell_oss"))
 
 ;; Create the fixture root: real inputs and Markdown, one directory per chart, and a stub
-;; runner that logs its arguments and replays stub/<script>.{out,err} (an .err file exits 3).
+;; runner that logs its arguments and replays stub/<script>.{out,err} (an .err file exits 3, or with the code in .rc).
 (def- tg-ubd-setup (root f) !exec
   (at (sh/exec-cmd
         (list "/bin/sh" "-c"
@@ -154,7 +154,7 @@
                       "echo \"${0##*/} $1 ${2#$TG_ROOT/} $s $4 ${5#$TG_ROOT}. ${6-}\" \\"
                       "  >> \"$TG_ROOT/calls\""
                       "[ ! -f \"$n.out\" ] || cat \"$n.out\""
-                      "[ ! -f \"$n.err\" ] || { cat \"$n.err\" >&2; exit 3; }"
+                      "[ ! -f \"$n.err\" ] || { cat \"$n.err\" >&2; [ ! -f \"$n.rc\" ] || exit \"$(cat \"$n.rc\")\"; exit 3; }"
                       "EOF"
                       "chmod 755 build/alien-run")
                 "\n") "sh" root f) "")
@@ -235,8 +235,73 @@
            (bad (tg-ubd-case bin f (cat (cadr sp) " failure") nil
                   (list (cons (cat (car sp) ".err") "boom")) '("--check")
                   (cat "1\n" (nth 2 sp) "\nERROR: " (cadr sp)
-                       " SVG check/update failed: boom\n\n" (tg-calls n (tg-scripts) nil)))))
+                       " SVG check/update failed:\nboom\n\n" (tg-calls n (tg-scripts) nil)))))
       (tg-ubd-failures bin f (cdr specs) (+ n 1) (+ fails bad)))))
+
+;; Only a generator that names stale charts and nothing else makes a whole report, which has a last line: (label stderr exit-code whole).
+(def- tg-ubd-reports (bin f specs fails) (!io !fs !exec)
+  (if (null specs)
+    fails
+    (let* ((sp (car specs))
+           (bad (tg-ubd-case bin f (cat "report of " (car sp)) nil
+                  (list (cons "bench_audio_rt_gen_charts.aln.err" (cadr sp)) (cons "bench_audio_rt_gen_charts.aln.rc" (nth 2 sp))) '("--check")
+                  (cat "1\n.\nERROR: audio_rt SVG check/update failed:\n" (cadr sp) "\n"
+                       (if (nth 3 sp)
+                         (cat "[FAIL] 1 benchmark chart generator found stale charts. Run "
+                              "`./tools/scripts/update-bench-docs.aln` (or `make update-bench-docs`).\n")
+                         "")
+                       "\n" (tg-calls 2 (tg-scripts) nil)))))
+      (tg-ubd-reports bin f (cdr specs) (+ fails bad)))))
+
+;; A chart of each generator, in dispatch order, and whether the generator goes on after a stale one.
+(def- tg-real-charts ()
+  (list '("ml/recsys/ml-recsys-1" nil) '("audio/audio-rt-mac" t) '("embedded/embedded-native" nil)
+        '("lang/awfy-geomean" nil) '("touch/touch-clean-aot" t) '("lang-stdlib" t)
+        '("ml/ml-train-a100" nil) '("otel/otel-bench" nil) '("lang/rattle-awfy" nil)))
+
+;; Run the real generators of root, named by BENCH_DOCS_FROM, over the data in d after the shell step edit; then undo it.
+(def- tg-real-run (bin root d chart edit) (!io !fs !exec)
+  (let* ((step (lambda (code)
+                 (sh/exec-cmd (list "/bin/sh" "-c" (cat "set -eu; cd \"$1\"; c=docs/assets/bench/$2; " code) "sh" d chart) "")))
+         (e (step (cat "mkdir keep; cp \"$c\"-*.svg keep/; " edit)))
+         (r (sh/exec-cmd (list "/usr/bin/env" (cat "BENCH_DOCS_FROM=" root)
+                               (cat "BENCH_DOCS_RUN=" (sh/path-join d "run")) bin "--root" d "--check") ""))
+         (u (step "cp keep/* \"$(dirname \"$c\")/\"; rm -r keep")))
+    (if (and (fx= (at e 0) 0) (fx= (at u 0) 0)) r (vec -1 "" (cat (at e 2) (at u 2))))))
+
+;; A chart that is missing or stale is a whole report for each generator, not a crash.
+(def- tg-real-missing (bin root d charts fails) (!io !fs !exec)
+  (if (null charts)
+    fails
+    (let* ((c (car (car charts)))
+           (told (lambda (label edit)
+                   (let ((r (tg-real-run bin root d c edit)))
+                     (tg-check (and (fx= (at r 0) 1) (s/contains (at r 2) (cat c "-light.svg"))
+                                    (s/contains (at r 2) "\n[FAIL] 1 benchmark chart generator found stale charts. Run "))
+                               (cat label " chart " c) (cat (str (at r 0)) "\n" (at r 2))))))
+           (bad (+ (told "missing" "rm \"$c-light.svg\"")
+                   (if (cadr (car charts)) (told "stale and missing" "echo >> \"$c-light.svg\"; rm \"$c-dark.svg\"") 0))))
+      (tg-real-missing bin root d (cdr charts) (+ fails bad)))))
+
+;; Copy the data and charts of root to d, where each generator is a broken file, so a run from there and not from root fails.
+(def- tg-real (bin root d) (!io !fs !exec)
+  (let* ((r (sh/exec-cmd
+              (append
+                (list "/bin/sh" "-c"
+                      (string-join
+                        (list "set -eu; r=$1 d=$2; cd \"$1\"; shift 2; mkdir \"$d\""
+                              "find README.md docs/*.md bench docs/assets/bench docs/assets/charts -type f \\"
+                              "  '(' -name '*.md' -o -name '*.json' -o -name '*.svg' ')' > \"$d/files\""
+                              "tar -cf \"$d/tar\" -T \"$d/files\"; tar -xf \"$d/tar\" -C \"$d\"; cd \"$d\""
+                              "mkdir -p tools/scripts; for g in \"$@\"; do echo '(((' > \"$g\"; done"
+                              "printf '#!/bin/sh\\n: > \"%s/ran\"; exec \"%s\" \"$@\"\\n' \"$d\" \"$r/build/alien-run\" > run; chmod 755 run") "\n")
+                      "sh" root d)
+                (tg-scripts)) ""))
+         (ok (tg-real-run bin root d "lang/awfy-geomean" ":")))
+    (+ (tg-check (fx= (at r 0) 0) "copy of the real charts" (at r 2))
+       (tg-check (fx= (at ok 0) 0) "generators named by BENCH_DOCS_FROM" (cat (at ok 1) (at ok 2)))
+       (tg-check (sh/file-p (sh/path-join d "ran")) "program named by BENCH_DOCS_RUN" "it did not run")
+       (tg-real-missing bin root d (tg-real-charts) 0))))
 
 ;; Any single recsys result file enables its generator; none of them skips it silently.
 (def- tg-ubd-recsys (bin f jsons fails) (!io !fs !exec)
@@ -317,6 +382,13 @@
          (cat "0\nx\n" touch stdlib "\n.\n\n"
               (s/replace-all all (tg-calls 1 (tg-scripts) nil) "")))
        (tg-ubd-case bin f "quiet skips" (tg-chart-files) nil '("--check" "--quiet") "0\n\n\n")
+       (tg-ubd-reports bin f
+         (list (list "drift lines" "[DRIFT] a.svg\nDRIFT: b.svg" "1" t)
+               (list "a stale chart" "LispError: stale AWFY SVG: a.svg (run it)\nBacktrace:\n  at main" "1" t)
+               (list "drift lines before a signal" "[DRIFT] a.svg" "139" nil)
+               (list "a crash after a drift line" "[DRIFT] a.svg\nLispError: File I/O error" "1" nil)
+               (list "a syntax error" "LispError: Unclosed '(' or '#(' or dangling quote" "1" nil)
+               (list "nothing" "" "1" nil)) 0)
        (tg-ubd-failures bin f
          (list (list "tools_scripts_gen-recsys-svgs.aln"
                      "A100/H100/B300 ML/RecSys/Tabular" ".")
@@ -564,6 +636,7 @@
                                        "tools/scripts/update-bench-docs.aln"))))
                           (+ corpus (tg-check (fx= rc 0) "fixture setup" (str rc))
                              (progn (sh/exec-cmd (list bin "--root" f "--quiet") "") 0)
+                             (tg-real bin root (sh/path-join work "real"))
                              (tg-ubd-main bin f) (tg-badges bin f (tg-badge-cases) 0)
                              (tg-ubd-last bin f) (tg-kt-field root work)
                              (tg-html root work)))))))

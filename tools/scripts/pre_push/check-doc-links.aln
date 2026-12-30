@@ -12,9 +12,9 @@
 ;;; Both trees are unpacked byte for byte from Git objects. The working tree, sparse checkouts, attributes and settings have no
 ;;; say, because each of them can turn a document into text without links. A tree without a documentation index on both sides,
 ;;; such as gh-pages, has nothing to check.
-;;; For a push it runs check-test-hygiene.aln on the same tree, beside the links. Only findings that the base does not have fail, so a
-;;; main that is red already stops nobody. The copy of the trusted ref judges, but its rules and what they pin change together. So when
-;;; the push changes the check itself, the pushed copy judges, with an empty environment. With --pr nothing of the branch ever runs.
+;;; For a push it runs check-test-hygiene.aln and update-bench-docs.aln --check on the same tree. Findings that the base has too only warn,
+;;; but without a complete report every push fails, also when main is the cause. The trusted copy judges, except that a push which changes
+;;; the check itself is judged by its own copy, with an empty environment. With --pr nothing of the branch ever runs.
 ;;; Usage: tools/scripts/pre_push/check-doc-links.aln --runner ALIEN_RUN (--staged | [--pr] --base REV --head REV) | --self-test
 ;;; It shares the rule for benchmark data with the gate, so run it with `--lib-dir lib --lib-dir tools/scripts`.
 (import sh :as sh)
@@ -138,12 +138,15 @@
   (let ((r (gc/run-git (list "ls-tree" "--full-tree" rev path)))) (or (not (at r 0)) (not (equal (s/trim (at r 1)) "")))))
 (def- either-p ((a str) (b str) (path str)) -> bool !exec (or (holds-path-p a path) (holds-path-p b path)))
 
-;; A check of a whole tree that runs beside the links: its name, script and options, a second library folder, a path that a tree must have
+;; A check of a whole tree that runs beside the links: its name, script and options, which end before the tree, a second library folder, a path that a tree must have
 ;; to need it, the text of a pass, how the last line of a report begins and ends, and how the paths of its own files begin.
 (struct Check (name str) (script str) (opts (list str)) (libs str) (needs str) (pass str) (sum str) (end str) (own (list str)))
 (def- checks () -> (list Check)
   (list (make-check "test-hygiene" "tools/scripts/check-test-hygiene.aln" nil "/tests/acr" "tests/compiler" "[PASS] check-test-hygiene: " "[FAIL] check-test-hygiene: " " violation(s)"
-          (list "tools/scripts/check-test-hygiene.aln" "tools/scripts/make_cache_macros.aln" "tools/scripts/test_tree.aln" "tests/acr/acr_fixture_registry.aln"))))
+          (list "tools/scripts/check-test-hygiene.aln" "tools/scripts/make_cache_macros.aln" "tools/scripts/test_tree.aln" "tests/acr/acr_fixture_registry.aln"))
+    (make-check "bench-docs" "tools/scripts/update-bench-docs.aln" (list "--check" "--root") "/tools/scripts" "docs/assets/bench" "[OK] All " "[FAIL] " " Run `./tools/scripts/update-bench-docs.aln` (or `make update-bench-docs`)."
+      (list "tools/scripts/update-bench-docs.aln" "tools/scripts/bench_docs/" "tools/scripts/gen-recsys-svgs.aln" "bench/gen_stdlib_verif_charts.aln" "bench/awfy/gen_" "bench/audio_rt/adsp_fetch.aln"
+            "bench/audio_rt/gen_" "bench/embedded/gen_" "bench/ml/train/gen_" "bench/otel/gen_" "bench/rattle/gen_" "bench/touch/gen_"))))
 (def- begins-p ((p str) (xs (list str))) -> bool (and (pairp xs) (or (s/starts-with p (car xs)) (begins-p p (cdr xs)))))
 (def- own-p ((cs (list any)) (c Check)) -> bool (and (pairp cs) (or (begins-p (at (car cs) 5) (check-own c)) (own-p (cdr cs) c))))
 ;; What a run over the tree in `dir` says, as #(state findings): "clean" for exit code 0 with the text of a pass, "report" for exit code 1
@@ -162,9 +165,9 @@
 ;; Command that runs the copy of the check below `from` for the tree in `dir`, as a job for run-parallel. A pushed copy gets no environment.
 (def- job ((id i64) (run str) (c Check) (from str) (td str) (dir str)) -> (vec any) !exec
   (let ((path (cat (sh/dirname run) ":/usr/bin:/bin")) (own (not (equal from (trusted-root)))))
-    (vec id (append (if own (list "/usr/bin/env" "-i" (cat "PATH=" path) (cat "HOME=" td) (cat "TMPDIR=" td)) nil)
-              (append (list run "--lib-dir" (cat from "/lib") "--lib-dir" (cat from (check-libs c)) (cat from "/" (check-script c))) (check-opts c)))
-         (list (cons "PATH" path)) dir 900)))
+    (vec id (append (if own (list "/usr/bin/env" "-i" (cat "PATH=" path) (cat "HOME=" td) (cat "TMPDIR=" td) (cat "BENCH_DOCS_RUN=" run)) nil)
+              (append (list run "--lib-dir" (cat from "/lib") "--lib-dir" (cat from (check-libs c)) (cat from "/" (check-script c))) (if (null (check-opts c)) nil (append (check-opts c) (list dir)))))
+         (list (cons "PATH" path) (cons "BENCH_DOCS_FROM" from) (cons "BENCH_DOCS_RUN" run)) dir 900)))
 ;; The checks that the trees need and the trusted ref has.
 (def- needed ((cs (list Check)) (base str) (tree str)) -> (list Check) (!fs-ro !exec)
   (cond ((null cs) nil) ((and (sh/file-p (cat (trusted-root) "/" (check-script (car cs)))) (either-p base tree (check-needs (car cs)))) (cons (car cs) (needed (cdr cs) base tree))) (t (needed (cdr cs) base tree))))
@@ -198,9 +201,10 @@
 (def- docs-p ((cs (list any))) -> bool (cond ((null cs) nil) ((or (md-p (at (car cs) 5)) (pgt/bench-data-doc-p (at (car cs) 5))) t) (t (docs-p (cdr cs)))))
 
 ;; Check the tree `tree` of a change that starts from the commit `base`.
-;; Staged changes may still get the rest of their tests, so only the links count for them.
+;; Staged changes may still get the rest of their tests, so only the links count for them. A check may print the real path of its tree, so
+;; the folder is resolved once, for --root and for taking it out of the findings.
 (def- run-check ((run str) (base str) (tree str) (mode str)) -> i64 (!io !fs-ro !fs !exec !actors !try)
-  (let ((td (sh/mktemp-dir "doc-links-")) (ch (gc/read-changes base tree)))
+  (let* ((tmp (sh/mktemp-dir "doc-links-")) (td (if (stringp tmp) (sh/realpath tmp) nil)) (ch (gc/read-changes base tree)))
     (cond
       ((not (stringp td)) (fail (list "cannot create a temporary directory (check TMPDIR)")))
       ((not (at ch 0)) (sh/rm-rf td) (fail (list "cannot read the change")))

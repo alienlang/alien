@@ -85,7 +85,7 @@
 ;; In check mode, fail on byte drift and leave the repository unchanged.
 (def- emit-chart ((path str) (content str) (check bool)) -> i64 (!fs !fs-ro !io)
   (if check
-    (if (equal (read-file path) content) 0
+    (if (and (sh/file-p path) (equal (read-file path) content)) 0
       (progn (print-err (cat "[DRIFT] " path)) 1))
     (progn (sh/mkdir-p (sh/dirname path)) (write-file path content) 0)))
 
