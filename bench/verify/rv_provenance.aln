@@ -4514,6 +4514,12 @@
       (reverse acc)
       (ready-files (cdr todo) g done want (if (eq want (subset-strs-p (get g (car todo)) done)) (cons (car todo) acc) acc))))
 
+  ;; Compile workers for jobs on cpus CPUs. Lean parallelizes a file on its own, so a worker a CPU makes the
+  ;; processes fight for the CPUs and a proof can spend its whole timeout waiting; two CPUs a worker is faster.
+  (def- compile-jobs ((jobs i64) (cpus i64)) -> i64
+    (let ((half (fx/ cpus 2)) (want (if (fx< jobs 1) 1 jobs)))
+      (cond ((fx< half 1) 1) ((fx< want half) want) (t half))))
+
   ;; Compile the files todo in import order, jobs at a time, to <dir>/<name>.olean. Returns the first error, or nil.
   (def- compile-modules ((root str) (dir str) (lean-bin str) (todo (list str)) (g (map str (list str))) (done (map str bool)) (reg (map str str)) (jobs i64) (tsecs i64)) -> (? str) (!io !fs !exec !actors !try)
     (let ((now (ready-files todo g done t nil)))
@@ -4538,19 +4544,13 @@
   (def- first-failure ((rs (list any))) -> (? str)
     (cond ((null rs) nil) ((fx= (at (car rs) 1) 0) (first-failure (cdr rs))) (t (cat (at (car rs) 0) ": lean exited " (str (at (car rs) 1)) ": " (s/trim (cat (at (car rs) 2) (at (car rs) 3)))))))
 
-  ;; Split fs into chunks of n and describe one run of the Lean program for each.
-  (def- judge-specs ((root str) (fs (list any)) (ctx (vec any)) (n i64) (argv (list str)) (dir str) (tsecs i64) (acc (list any))) -> (list any) !fs-ro
+  ;; One run of the Lean program for each file. A process keeps every environment it imports, so a chunk holds
+  ;; all of its proofs at once and memory grows with the proof count; one proof bounds it by the parallel jobs.
+  (def- judge-specs ((root str) (fs (list any)) (ctx (vec any)) (argv (list str)) (dir str) (tsecs i64) (acc (list any))) -> (list any) !fs-ro
     (if (null fs)
       (reverse acc)
-      (judge-specs root (drop-n fs n) ctx n argv dir tsecs
-        (cons (vec (at (car fs) 0) (append argv (chunk-jobs root fs n ctx nil)) (list (cons "LEAN_PATH" dir)) nil tsecs) acc))))
-
-  ;; Arguments for the first n files.
-  (def- chunk-jobs ((root str) (fs (list any)) (n i64) (ctx (vec any)) (acc (list str))) -> (list str) !fs-ro
-    (if (or (null fs) (fx<= n 0)) (reverse acc) (chunk-jobs root (cdr fs) (fx- n 1) ctx (cons (link-job root (at (car fs) 0) (lean-stem (at (car fs) 0)) (at (car fs) 1) ctx) acc))))
-
-  ;; xs without its first n elements.
-  (def- drop-n ((xs (list any)) (n i64)) -> (list any) (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+      (judge-specs root (cdr fs) ctx argv dir tsecs
+        (cons (vec (at (car fs) 0) (append argv (list (link-job root (at (car fs) 0) (lean-stem (at (car fs) 0)) (at (car fs) 1) ctx))) (list (cons "LEAN_PATH" dir)) nil tsecs) acc))))
 
   ;; Output lines of every result.
   (def- output-lines ((rs (list any)) (acc (list str))) -> (list str)
@@ -4592,11 +4592,11 @@
   (def- judge-in ((root str) (dir str) (fs (list any)) (ctx (vec any)) (lean-bin str) (update bool) (jobs i64) (tsecs i64)) -> i64 (!io !fs !exec !actors !try)
     (let* ((t0 (sys-time-ns)) (g (module-graph root (first-fields fs nil) (at ctx 9) (map)))
            (twin (same-name (map-keys g) (map)))
-           (e0 (if twin (cat "two modules share the name of " twin) (compile-modules root dir lean-bin (s/sort-strings (map-keys g)) g (map) (at ctx 4) jobs tsecs))) (t1 (sys-time-ns)))
+           (e0 (if twin (cat "two modules share the name of " twin) (compile-modules root dir lean-bin (s/sort-strings (map-keys g)) g (map) (at ctx 4) (compile-jobs jobs (sh/nproc)) tsecs))) (t1 (sys-time-ns)))
       (if e0
         (progn (print-err (cat "[FAIL] statement-links: " e0)) 1)
         (let* ((src (sh/path-join dir "alien_statement_links.lean")) (_w (write-file src (links-program)))
-               (rs (sh/run-parallel jobs (judge-specs root fs ctx (fx+ (fx/ (length fs) (fx* jobs 2)) 1) (list lean-bin "--run" src) dir tsecs nil)))
+               (rs (sh/run-parallel jobs (judge-specs root fs ctx (list lean-bin "--run" src) dir tsecs nil)))
                (e1 (first-failure rs)))
           (if e1
             (progn (print-err (cat "[FAIL] statement-links: " e1)) 1)
@@ -4735,6 +4735,36 @@
   ;; Minimal live differential harness for rel, so wiring negatives cannot pass merely because the harness is a no-op.
   (def- st-harness ((rel str)) -> str
     (cat "(def xa-cli-main () -> i64 !fs-ro (if (equal (read-file \"" rel "\") \"\") 1 0))\n"))
+
+  ;; Rows `#(path scan)` for the numbered proofs 1..n, before acc.
+  (def- st-judge-files ((n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0)
+      acc
+      (st-judge-files (fx- n 1) (cons (vec (cat "bench/verify/demo/Judge" (str n) ".lean") (scan-lean-file "theorem t : True := trivial\n")) acc))))
+
+  ;; True iff specs run the Lean program once for each proof of fs, in order, with that proof alone as its argument.
+  (def- st-one-judge-p ((specs (list any)) (fs (list any))) -> bool
+    (cond
+      ((or (null specs) (null fs)) (and (null specs) (null fs)))
+      (t
+       (let ((argv (at (car specs) 1)))
+         (and (equal (at (car specs) 0) (at (car fs) 0)) (fx= (length argv) 4)
+              (s/starts-with (nth 3 argv) (cat (lean-stem (at (car fs) 0)) "|")) (st-one-judge-p (cdr specs) (cdr fs)))))))
+
+  ;; Judging keeps one proof a process however many proofs there are, so no process holds every environment of a chunk.
+  (def- st-judge-specs () -> i64 (!io !fs-ro)
+    (let* ((fs (st-judge-files 37 nil)) (ctx (vec nil nil nil nil (map) nil nil nil nil (map)))
+           (specs (judge-specs "." fs ctx (list "lean" "--run" "links.lean") "dir" 300 nil)))
+      (assert-st "statement links judge one proof a process, however many proofs there are"
+        (if (st-one-judge-p specs fs) (cons 'ok nil) (cons 'err (cat (str (length specs)) " process(es) for 37 proofs"))) t)))
+
+  ;; A small host gives a Lean compile two CPUs, and a wide one keeps every job it was asked for.
+  (def- st-compile-jobs () -> i64 !io
+    (assert-st "statement links give a Lean compile two CPUs without slowing a wide host"
+      (if (and (fx= (compile-jobs 4 4) 2) (fx= (compile-jobs 16 176) 16) (fx= (compile-jobs 2 4) 2) (fx= (compile-jobs 4 2) 1)
+               (fx= (compile-jobs 1 4) 1) (fx= (compile-jobs 0 4) 1))
+        (cons 'ok nil)
+        (cons 'err "compile-jobs does not bound workers by half the CPUs")) t))
 
   ;; Generate n blank lines as a single string.
   (def- blank-lines ((n i64) (acc (list str))) -> str
@@ -7483,8 +7513,8 @@
                (f23 (fx+ f22 (run-provenance-selftest-r7 tmp d)))
                (f24 (fx+ f23 (run-provenance-selftest-r9 tmp d)))
                (f25 (fx+ f24 (run-provenance-selftest-r10 root tmp d)))
-               (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
+               (fails (fx+ (fx+ (fx+ (fx+ f25 (st-judge-specs)) (st-compile-jobs)) (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 926/926 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 928/928 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))
