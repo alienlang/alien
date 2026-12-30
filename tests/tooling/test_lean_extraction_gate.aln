@@ -383,6 +383,12 @@
 (def- d2-runner () -> str "tests/run_alienfs_hw_storage_test.aln")
 (def- inventory-doc () -> str "docs/verification-and-security.md")
 
+;; List the Lean file at p in the Makefile of wt, where check-test-hygiene.aln looks for each one in a folder of bench/verify/. The pre-push
+;; gate refuses a push that adds one it does not find.
+(def- list-lean-file ((wt str) (p str)) -> any (!io !fs !fs-ro)
+  (let ((mk (sh/path-join wt "Makefile")) (var "ASN1_CHECKED_LEAN_FILES := "))
+    (write-file mk (replace-once (read-file mk) var (cat var p " ")))))
+
 ;; Pin the edited run_verify.aln of wt, whose text was `old`, in the OS flash D2 manifest, and pin that manifest in its runner. The gate
 ;; rejects a stale pin before it reads the proofs, so without this a rejected fixture would prove nothing about extraction.
 (def- repin-d2 ((wt str) (old str)) -> any (!io !fs !fs-ro)
@@ -2154,7 +2160,7 @@
 ;; Run the real detached-snapshot gate against the pre-edit runner, not the candidate's scripts.
 (def- suite-commit-check ((wt str) (base str) (env (list (pair str (? str)))) (label str) (expected str) (fails i64))
   -> i64 (!io !fs-ro !exec !try)
-  (let* ((add (git-in wt (list "add" "-A" "--" "bench/verify" (d2-runner) (inventory-doc))))
+  (let* ((add (git-in wt (list "add" "-A" "--" "bench/verify" "Makefile" (d2-runner) (inventory-doc))))
          (commit (git-commit wt "1+test@users.noreply.github.com" (cat "test: " label)))
          (r (gate-run wt env (sh/path-join wt "build/alien-run") (sh/path-join wt "lib")
               (sh/path-join wt "tools/scripts/check_pre_push.aln")
@@ -2266,10 +2272,10 @@
                 (list "--suite" "extra" "--update")))
          (f0 (chk (and (fx= (at gen 0) 0) (sh/file-p (sh/path-join wt out))) "generate new candidate suite" fails))
          (f0a (suite-defer-boundaries root wt env spec row (unused-suite-checks root wt env sc src entry f0)))
-         (_wire0 (wire-module wt "ExtraExtracted" out))
+         (_wire0 (wire-module wt "ExtraExtracted" out)) (_list (list-lean-file wt out))
          (f1 (suite-commit-check wt base env "add registered suite" "" f0a))
          (added (s/trim (at (git-in wt (list "rev-parse" "HEAD")) 1)))
-         (_restore (git-in wt (list "restore" "--source" base "--staged" "--worktree" "--" "bench/verify" (d2-runner) (inventory-doc))))
+         (_restore (git-in wt (list "restore" "--source" base "--staged" "--worktree" "--" "bench/verify" "Makefile" (d2-runner) (inventory-doc))))
          (f2 (suite-commit-check wt added env "remove suite and registration" "" f1))
          (_reset (git-in wt (list "reset" "--hard" "-q" base)))
          (wire (sh/path-join wt "bench/verify/wire_checked/wire_roots.txt")) (raw (read-file wire))
