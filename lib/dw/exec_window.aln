@@ -546,19 +546,47 @@
           (res/Ok (f64* mf (ln-reduce (f64/ mf (f64 z)) 0)))
           (res/Ok raw)))))
 
-  ;; Feed f64-vec[i..n) into a t-digest sketch.
-  (def- td-add-loop ((td f64-vec) (vals f64-vec) (i i64) (n i64)) -> (res/Result f64-vec s/DwErr)
-    (if (fx>= i n)
+  ;; Add 1.0 to header count k of a sketch.
+  (def- td-bump ((td !f64-vec) (k i64)) -> !f64-vec (f64-vec-set td k (f64+ (f64-vec-ref td k) 1.0)))
+
+  ;; Append finite x with weight 1 at slot o in place. Header: 2 = centroids in use, 3 = finite weight, 6 = min, 7 = max.
+  (def- td-put ((td !f64-vec) (o i64) (x f64)) -> !f64-vec
+    (let* (((t1 !f64-vec) (td-bump (td-bump (f64-vec-set (f64-vec-set td o x) (fx+ o 1) 1.0) 2) 3))
+           ((t2 !f64-vec) (if (or (fx= o 8) (f64< x (f64-vec-ref t1 6))) (f64-vec-set t1 6 x) t1)))
+      (if (or (fx= o 8) (f64> x (f64-vec-ref t2 7))) (f64-vec-set t2 7 x) t2)))
+
+  ;; Copy src[i..) into dst bit for bit. Scaling by 1.0 would flush subnormals in flush-to-zero mode; it is exact for the
+  ;; empty sketch, which has none.
+  (def- td-copy ((src f64-vec) (dst !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i (f64-vec-len src)) dst (td-copy src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1))))
+
+  ;; Add vals[i..n) to `td` in place with the same result as one `sk/td-add` per value, which copies and checks the whole
+  ;; sketch each time. Infinities only count in header slots 4 (-inf) and 5 (+inf). A finite value that finds the buffer
+  ;; full compacts it by merging `td` with a sketch of that value alone, made from the empty sketch `z`.
+  (def- td-fill ((z f64-vec) (td !f64-vec) (vals f64-vec) (i i64)) -> (res/Result f64-vec s/DwErr)
+    (if (fx>= i (f64-vec-len vals))
       (res/Ok td)
-      (match (sk/td-add td (f64-vec-ref vals i))
-        ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
-        ((res/Ok td2) (td-add-loop td2 vals (fx+ i 1) n)))))
+      (let* ((value (f64-vec-ref vals i))
+             (x (if (f64= value 0.0) 0.0 value))
+             (o (fx+ 8 (fxshl (f64->int (f64-vec-ref td 2)) 1))))
+        (cond
+          ((not (f64= x x)) (res/Err (s/DwErrInvalidArg "td: invalid state, observation or total overflow")))
+          ((not (f64= (f64- x x) 0.0)) (td-fill z (td-bump td (if (f64< x 0.0) 4 5)) vals (fx+ i 1)))
+          ((fx< o (f64-vec-len td)) (td-fill z (td-put td o x) vals (fx+ i 1)))
+          (t (match (sk/td-merge (td-put (f64-vec-scale z 1.0) 8 x) td)
+               ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
+               ((res/Ok td2) (td-fill z (td-copy td2 (f64-vec-make (f64-vec-len td2) 0.0) 0) vals (fx+ i 1)))))))))
 
   ;; Build a t-digest quantile sketch over packed f64-vec values via pure `sketch` (`compression` in 10..256).
   (def dw-tdigest-build-f64 ((vals f64-vec) (compression i64)) -> (res/Result f64-vec s/DwErr)
     (match (sk/td-new compression)
       ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
-      ((res/Ok td0) (td-add-loop td0 vals 0 (f64-vec-len vals)))))
+      ((res/Ok z)
+       (if (fx= (f64-vec-len vals) 0)
+         (res/Ok z)
+         ;; A leading NaN fails before the sketch is touched, so it does not pay for a copy of `z`.
+         (let ((v0 (f64-vec-ref vals 0)))
+           (td-fill z (if (f64= v0 v0) (f64-vec-scale z 1.0) (f64-vec-make 8 0.0)) vals 0))))))
 
   ;; Query quantile `q` in [0.0, 1.0] from a t-digest sketch (returns 0.0 on empty sketch).
   (def dw-tdigest-quantile ((td f64-vec) (q f64)) -> (res/Result f64 s/DwErr)
