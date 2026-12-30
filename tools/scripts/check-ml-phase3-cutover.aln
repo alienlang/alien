@@ -105,41 +105,66 @@
 
 ;; Files of the Pure Alien runtime that must stay, grouped by folder. Never derive the list from the tree being checked.
 ;; The header says how each mode compares the tree with it.
-(def- rt-aln-groups () -> (list (pair str str))
+(def- rt-aln-groups-a () -> (list (pair str str))
   (list
-    (cons "ext/ml/rt_aln/bridge" "libalien_ml_rt_exports.aln libalien_ml_rt_storage.aln")
+    (cons "ext/ml/rt_aln/bridge"
+      (cat "libalien_ml_rt_cpu_exports.aln libalien_ml_rt_cpu_storage.als libalien_ml_rt_dw_exports.aln "
+           "libalien_ml_rt_dw_sret.als libalien_ml_rt_exports.aln libalien_ml_rt_ops_collectives.aln "
+           "libalien_ml_rt_ops_exports.aln libalien_ml_rt_storage.aln"))
     (cons "ext/ml/rt_aln/builder"
       (cat "abba_stats.aln diff_oracle.aln runtime_build.aln runtime_build_elf.aln runtime_build_pure.aln "
            "so_contract_gate.aln valgrind_gate.aln"))
     (cons "ext/ml/rt_aln/core"
-      (cat "context.aln device.aln dist_io_ops.aln dlpack_own.aln error.aln exact_f32_parse.aln fork_guard.aln "
-           "kernel_launch.aln mem_pool.aln metal_as_helpers.als plan_ptr_patch.aln ptx_disk_cache.aln ptx_module.aln "
+      (cat "alloc_family.aln arena_planner.aln c_abi_gate.aln context.aln device.aln dist_io_ops.aln dlpack.aln "
+           "dlpack_own.aln env_config.aln error.aln exact_f32_parse.aln fork_guard.aln kernel_launch.aln "
+           "mem_pool.aln metal_as_helpers.als path_guard.aln plan_ptr_patch.aln ptx_disk_cache.aln ptx_module.aln "
            "tensor_table.aln vulkan_as_helpers.als"))
     (cons "ext/ml/rt_aln/cpu"
       (cat "ann_pq.aln bf16.aln buf_arena.aln compat_hybrid_optim.aln compat_paged_fused_emb.aln compat_plan_ops.aln "
-           "compat_tensor_quant.aln cpu_fused.aln dyn_emb.aln fast_lowbit_gemm.aln featprep.aln fp8.aln gemm.aln "
-           "hstu.aln interact.aln linalg_fft.aln lora.aln moe_ssm.aln mt_accel.aln mt_accel_ml.aln ops.aln "
-           "optim_sched.aln q4_simd_fast.als qdecode.aln quant_extra.aln rl_grpo.aln rt_iface.aln sampling.aln "
-           "simd_kernels.aln simd_portable_v128.als simd_v512_attn.als simd_v512_bmm.als simd_v512_f32.als "
-           "simd_v512_geom3d.als simd_v512_optim.als simd_v512_stats.als simd_wide_f32.als sparse_csr.aln "
-           "static_dispatch.aln tbe.aln thread_pool.aln vision_audio.aln"))
+           "compat_tensor_quant.aln cpu_fused.aln dist_host.aln dyn_emb.aln fast_lowbit_gemm.aln featprep.aln "
+           "fp8.aln gemm.aln hstu.aln hybrid_tbe.aln interact.aln linalg_fft.aln lora.aln moe_ssm.aln mt_accel.aln "
+           "mt_accel_ml.aln ops.aln optim_sched.aln plan.aln pr1_conv_istft.aln q4_simd_fast.als qdecode.aln "
+           "quant_extra.aln rl_grpo.aln rt_iface.aln sampling.aln simd_kernels.aln simd_portable_v128.als "
+           "simd_v512_attn.als simd_v512_bmm.als simd_v512_f32.als simd_v512_geom3d.als simd_v512_optim.als "
+           "simd_v512_stats.als simd_wide_f32.als sparse_csr.aln static_dispatch.aln tbe.aln thread_pool.aln "
+           "vision_audio.aln"))
     (cons "ext/ml/rt_aln/cpu/simd"
-      (cat "simd_v512_audio.als simd_v512_conv.als simd_v512_diffusion.als simd_v512_elem.als simd_v512_fft.als "
-           "simd_v512_fp8_w8a8.als simd_v512_gnn.als simd_v512_kmeans.als simd_v512_kv_cache.als "
-           "simd_v512_layout.als simd_v512_lora.als simd_v512_loss.als simd_v512_metrics.als simd_v512_ml_ops.als "
-           "simd_v512_pool.als simd_v512_quant_cast.als simd_v512_rl.als simd_v512_signal.als simd_v512_sparse.als "
+      (cat "linalg_f64_kernels.als simd_v128_audio.als simd_v128_bf16.als simd_v128_elem.als simd_v128_fft.als "
+           "simd_v128_gnn.als simd_v128_quant_cast.als simd_v128_signal.als simd_v128_vnni_q4.als "
+           "simd_v256_audio.als simd_v256_bf16.als simd_v256_conv.als simd_v256_fft.als simd_v256_fp8_w8a8.als "
+           "simd_v256_gnn.als simd_v256_metrics.als simd_v512_audio.als simd_v512_bf16.als simd_v512_conv.als "
+           "simd_v512_diffusion.als simd_v512_elem.als simd_v512_fft.als simd_v512_fp8_w8a8.als simd_v512_gnn.als "
+           "simd_v512_hash_rng.als simd_v512_kmeans.als simd_v512_kv_cache.als simd_v512_layout.als "
+           "simd_v512_lora.als simd_v512_loss.als simd_v512_metrics.als simd_v512_ml_ops.als simd_v512_moe.als "
+           "simd_v512_pool.als simd_v512_quant_cast.als simd_v512_quant_fp4.als simd_v512_recsys.als "
+           "simd_v512_rl.als simd_v512_sampling.als simd_v512_signal.als simd_v512_sparse.als simd_v512_ssm.als "
            "simd_v512_tbe.als simd_v512_topk.als simd_v512_vision.als simd_v512_vnni_q4.als"))
+    (cons "ext/ml/rt_aln/cpu/simd/v128"
+      (cat "simd_v128_conv.als simd_v128_diffusion.als simd_v128_fp8_w8a8.als simd_v128_layout.als "
+           "simd_v128_lora.als simd_v128_loss.als simd_v128_metrics.als simd_v128_ml.als simd_v128_moe.als "
+           "simd_v128_pool.als simd_v128_quant.als simd_v128_quant_fp4.als simd_v128_recsys.als "
+           "simd_v128_sampling.als simd_v128_sparse.als simd_v128_stats.als simd_v128_tbe.als simd_v128_topk.als "
+           "simd_v128_vision.als"))
+    (cons "ext/ml/rt_aln/cpu/simd/v256"
+      (cat "simd_v256_diffusion.als simd_v256_elem.als simd_v256_geom3d.als simd_v256_hash_rng.als "
+           "simd_v256_kmeans.als simd_v256_kv_cache.als simd_v256_layout.als simd_v256_lora.als simd_v256_loss.als "
+           "simd_v256_ml.als simd_v256_moe.als simd_v256_optim.als simd_v256_pool.als simd_v256_quant.als "
+           "simd_v256_quant_cast.als simd_v256_recsys.als simd_v256_rl.als simd_v256_sampling.als "
+           "simd_v256_signal.als simd_v256_sparse.als simd_v256_stats.als simd_v256_tbe.als simd_v256_topk.als "
+           "simd_v256_vision.als simd_v256_vnni_q4.als"))
     (cons "ext/ml/rt_aln/cuda"
-      (cat "cuda_core_vision.aln cuda_core_vision_ctx.aln cuda_core_vision_lt.aln cuda_core_vision_ops.aln "
-           "cuda_core_vision_ops_plan.aln cuda_core_vision_plan.aln cuda_core_vision_ptx.aln "
-           "cuda_core_vision_tune.aln cuda_ffi_ops_bridge.aln cuda_ffi_ops_optim_dw.aln cuda_ffi_ops_plans.aln "
-           "cuda_ffi_swish_ln.aln cuda_kernels_pool.aln cuda_mock_driver.aln "
-           "cuda_mock_driver_capture.aln cuda_mock_driver_libs.aln cuda_mock_driver_math.aln "
-           "cuda_mock_driver_ptx.aln cuda_mock_driver_state.aln cuda_mock_driver_work.aln cuda_multi_step.aln "
-           "cuda_multi_step_common.aln cuda_multi_step_kv.aln cuda_multi_step_launch.aln cuda_numeric.aln "
-           "cuda_optim.aln cuda_optim_core.aln cuda_optim_state.aln cuda_ptx_catalog.aln cuda_quant.aln "
-           "cuda_quant_awq.aln cuda_quant_core.aln cuda_quant_emit.aln cuda_quant_families.aln cuda_quant_matmul.aln "
-           "cuda_quant_suite.aln cuda_runtime.aln cuda_streams_graphs.aln cuda_streams_graphs_wire.aln"))
+      (cat "ad_cupti_gate_pure.aln cuda_core_vision.aln cuda_core_vision_ctx.aln cuda_core_vision_lt.aln "
+           "cuda_core_vision_ops.aln cuda_core_vision_ops_plan.aln cuda_core_vision_plan.aln "
+           "cuda_core_vision_ptx.aln cuda_core_vision_tune.aln cuda_driver_guard.aln cuda_ffi_ops_bridge.aln "
+           "cuda_ffi_ops_optim_dw.aln cuda_ffi_ops_plans.aln cuda_ffi_swish_ln.aln cuda_kernels_pool.aln "
+           "cuda_launch_policy.aln cuda_mock_driver.aln cuda_mock_driver_capture.aln cuda_mock_driver_libs.aln "
+           "cuda_mock_driver_math.aln cuda_mock_driver_ptx.aln cuda_mock_driver_state.aln cuda_mock_driver_work.aln "
+           "cuda_multi_step.aln cuda_multi_step_common.aln cuda_multi_step_kv.aln cuda_multi_step_launch.aln "
+           "cuda_numeric.aln cuda_optim.aln cuda_optim_core.aln cuda_optim_state.aln cuda_plan_exec.aln "
+           "cuda_plan_exec_common.aln cuda_plan_exec_compile.aln cuda_plan_exec_io.aln cuda_ptx_catalog.aln "
+           "cuda_qdecode_loop.aln cuda_qdecode_loop_common.aln cuda_quant.aln cuda_quant_awq.aln cuda_quant_core.aln "
+           "cuda_quant_emit.aln cuda_quant_families.aln cuda_quant_matmul.aln cuda_quant_suite.aln cuda_runtime.aln "
+           "cuda_smem_policy.aln cuda_streams_graphs.aln cuda_streams_graphs_wire.aln"))
     (cons "ext/ml/rt_aln/cuda_ann_ops"
       (cat "ann_cpu_contract.aln ann_cpu_file.aln ann_cpu_index.aln ann_cpu_router.aln ann_gpu_launch.aln "
            "ann_gpu_plan.aln ann_gpu_runtime.aln ann_graph.aln ann_rank.aln"))
@@ -147,27 +172,34 @@
       (cat "cuda_async_ckpt.aln cuda_async_ckpt_core.aln cuda_async_ckpt_format.aln cuda_async_ckpt_load.aln "
            "cuda_async_ckpt_save.aln"))
     (cons "ext/ml/rt_aln/cuda_attn"
-      "cuda_attn.aln cuda_attn_ctx.aln cuda_attn_flash.aln cuda_attn_jagged.aln cuda_attn_ops.aln")
+      (cat "cuda_attn.aln cuda_attn_ctx.aln cuda_attn_flash.aln cuda_attn_jagged.aln cuda_attn_ops.aln"))
     (cons "ext/ml/rt_aln/cuda_awq_gptq"
-      "cuda_awq_driver.aln cuda_awq_gptq.aln cuda_awq_load.aln cuda_awq_math.aln cuda_awq_plan.aln")
+      (cat "cuda_awq_driver.aln cuda_awq_gptq.aln cuda_awq_load.aln cuda_awq_math.aln cuda_awq_plan.aln"))
     (cons "ext/ml/rt_aln/cuda_cublas" "cuda_cublas_classic.aln cuda_cublaslt_fp4.aln")
     (cons "ext/ml/rt_aln/cuda_cublaslt"
-      "cuda_cublaslt.aln cuda_cublaslt_cache.aln cuda_cublaslt_fp8.aln cuda_cublaslt_model.aln")
-    (cons "ext/ml/rt_aln/cuda_dcn_prod"
-      "cuda_dcn_prod.aln dcn_prod_driver.aln dcn_prod_plan.aln dcn_prod_wire.aln")
+      (cat "cuda_cublaslt.aln cuda_cublaslt_cache.aln cuda_cublaslt_fp8.aln cuda_cublaslt_model.aln"))
+    (cons "ext/ml/rt_aln/cuda_dcn_prod" "cuda_dcn_prod.aln dcn_prod_driver.aln dcn_prod_plan.aln dcn_prod_wire.aln")
     (cons "ext/ml/rt_aln/cuda_dlpack" "cuda_dlpack_ops.aln")
     (cons "ext/ml/rt_aln/cuda_dyn_emb"
-      "cuda_dyn_emb.aln cuda_dyn_emb_driver.aln cuda_dyn_emb_math.aln cuda_dyn_emb_table.aln cuda_dyn_emb_wire.aln")
+      (cat "cuda_dyn_emb.aln cuda_dyn_emb_driver.aln cuda_dyn_emb_math.aln cuda_dyn_emb_table.aln "
+           "cuda_dyn_emb_wire.aln"))
+    (cons "ext/ml/rt_aln/cuda_elastic_tbe"
+      (cat "cuda_elastic_tbe.aln cuda_elastic_tbe_ckpt.aln cuda_elastic_tbe_common.aln cuda_elastic_tbe_plan.aln"))
     (cons "ext/ml/rt_aln/cuda_featprep_interact"
       (cat "recprep_buffer.aln recprep_dense.aln recprep_driver.aln recprep_feat.aln recprep_hash.aln "
            "recprep_interact.aln recprep_lists.aln recprep_ptx.aln"))
     (cons "ext/ml/rt_aln/cuda_ffi_abi"
-      "cuda_ffi_abi.aln cuda_ffi_abi_dw.aln cuda_ffi_abi_ops.aln cuda_ffi_abi_status.aln cuda_ffi_abi_tensor.aln")
+      (cat "cuda_ffi_abi.aln cuda_ffi_abi_dw.aln cuda_ffi_abi_ops.aln cuda_ffi_abi_status.aln "
+           "cuda_ffi_abi_tensor.aln"))
     (cons "ext/ml/rt_aln/cuda_frontier_llms"
       (cat "cuda_frontier_llms.aln cuda_frontier_llms_core.aln cuda_frontier_llms_engine.aln "
            "cuda_frontier_llms_loaders.aln cuda_frontier_llms_tables.aln"))
     (cons "ext/ml/rt_aln/cuda_hybrid_tbe"
-      "ht_abi.aln ht_cache.aln ht_cpu.aln ht_io.aln ht_native.aln ht_runtime.aln ht_store.aln")
+      (cat "ht_abi.aln ht_cache.aln ht_cpu.aln ht_io.aln ht_native.aln ht_runtime.aln ht_store.aln"))))
+
+(def- rt-aln-groups-b () -> (list (pair str str))
+  (list
+    (cons "ext/ml/rt_aln/cuda_interact_bmm" "ibmm_session.aln")
     (cons "ext/ml/rt_aln/cuda_kv"
       (cat "cuda_kv.aln cuda_kv_ctx.aln cuda_kv_deltanet.aln cuda_kv_float.aln cuda_kv_grammar.aln cuda_kv_graph.aln "
            "cuda_kv_quant.aln cuda_kv_serve.aln cuda_kv_ssm.aln cuda_kv_streams.aln cuda_kv_xfer.aln"))
@@ -180,46 +212,70 @@
     (cons "ext/ml/rt_aln/cuda_qdecode"
       (cat "qdecode_block.aln qdecode_driver.aln qdecode_file.aln qdecode_num.aln qdecode_ops.aln qdecode_plan.aln "
            "qdecode_worker.aln"))
+    (cons "ext/ml/rt_aln/cuda_recsys" "cuda_recsys.aln cuda_recsys_core.aln cuda_recsys_ops.aln cuda_recsys_ops2.aln")
     (cons "ext/ml/rt_aln/cuda_recsys_ext"
-      "cuda_recsys_ext.aln cuda_recsys_ext_ctx.aln cuda_recsys_ext_host.aln cuda_recsys_ext_kernels.aln")
+      (cat "cuda_recsys_ext.aln cuda_recsys_ext_ctx.aln cuda_recsys_ext_host.aln cuda_recsys_ext_kernels.aln"))
     (cons "ext/ml/rt_aln/cuda_shampoo"
-      "cuda_shampoo.aln cuda_shampoo_core.aln cuda_shampoo_math.aln cuda_shampoo_optim.aln cuda_shampoo_roots.aln")
+      (cat "cuda_shampoo.aln cuda_shampoo_core.aln cuda_shampoo_math.aln cuda_shampoo_optim.aln "
+           "cuda_shampoo_roots.aln"))
     (cons "ext/ml/rt_aln/dist"
       (cat "dist_fast_audit.aln dist_fast_exchange.aln dist_hostred.aln dist_hostred_codec.aln dist_hostred_shm.aln "
            "dist_hostred_staging.aln dist_hostred_state.aln dist_hostred_transport.aln dist_io_columnar.aln "
            "dist_io_columnar_fmt.aln dist_io_core.aln dist_io_wire.aln dist_io_wire_fmt.aln dist_io_wire_mixed.aln "
            "dist_nccl_4d_p2p.aln dist_nccl_core.aln dist_nccl_host.aln dist_nccl_plan.aln dist_oneshot_graph.aln "
-           "dist_oneshot_graph_capture.aln dist_oneshot_graph_channel.aln dist_oneshot_graph_state.aln"))
-    (cons "ext/ml/rt_aln/dist_graph"
-      "dg_collective.aln dg_model.aln dg_replay.aln dg_wire.aln dist_graph.aln")
+           "dist_oneshot_graph_capture.aln dist_oneshot_graph_channel.aln dist_oneshot_graph_state.aln "
+           "dist_oneshot_plan.aln dist_oneshot_wire.aln dist_shm_cap.aln dist_shm_core.aln dist_shm_dma.aln "
+           "dist_shm_graph.aln dist_shm_oneshot.aln dist_shm_os.aln dist_shm_plan.aln"))
+    (cons "ext/ml/rt_aln/dist_graph" "dg_collective.aln dg_model.aln dg_replay.aln dg_wire.aln dist_graph.aln")
+    (cons "ext/ml/rt_aln/dist_shm_bin"
+      (cat "dist_shm_bin_codec.aln dist_shm_bin_exec.aln dist_shm_bin_ring.aln dist_shm_bin_serve.aln "
+           "dist_shm_bin_state.aln"))
     (cons "ext/ml/rt_aln/dist_shm_dma" "dist_shm_dma_codec.aln dist_shm_dma_plan.aln")
+    (cons "ext/ml/rt_aln/dist_shm_dma_xfer"
+      (cat "dist_shm_dma_xfer.aln dist_shm_dma_xfer_lane.aln dist_shm_dma_xfer_ops.aln dist_shm_dma_xfer_setup.aln "
+           "dist_shm_dma_xfer_types.aln"))
     (cons "ext/ml/rt_aln/engines"
-      (cat "engine_diffusion.aln engine_diffusion_cupti.als engine_diffusion_gpu.aln engine_diffusion_interpose.als "
+      (cat "engine_audio_gpu.aln engine_audio_gpu_ops.aln engine_audio_gpu_plan.aln engine_diffusion.aln "
+           "engine_diffusion_cupti.als engine_diffusion_gpu.aln engine_diffusion_interpose.als "
            "engine_diffusion_ops.aln engine_diffusion_plan.aln engine_diffusion_weights.aln engine_dw_gpu.aln "
            "engine_dw_gpu_gate.als engine_dw_gpu_ops.aln engine_dw_gpu_plan.aln engine_ext_multi.aln engine_fsm.aln "
-           "engine_moe_plan.als engine_rocm.aln engine_rocm_abi.aln engine_serve.aln engine_serve_fsm.als "
-           "engine_serve_plan.als engine_train_arena.als engine_vlm_arena.als engine_vlm_embed.aln "
-           "engine_vlm_embed_core.aln engine_vlm_embed_cuda.aln engine_vlm_embed_emb.aln engine_vlm_embed_vlm.aln"))
-    (cons "ext/ml/rt_aln/ffi" "cublaslt.aln cuda_driver.aln cuda_vmm_ipc.aln dl_loader.aln nccl.aln")
+           "engine_moe_plan.als engine_recsys_e2e.aln engine_recsys_e2e_ckpt.aln engine_recsys_e2e_config.aln "
+           "engine_recsys_e2e_cuda.aln engine_recsys_e2e_shard.aln engine_rocm.aln engine_rocm_abi.aln "
+           "engine_serve.aln engine_serve_fsm.als engine_serve_plan.als engine_train_arena.als engine_train_moe.aln "
+           "engine_train_moe_eng_moe.aln engine_train_moe_moe.aln engine_train_moe_ops.aln engine_train_moe_plan.aln "
+           "engine_train_moe_train.aln engine_vlm_arena.als engine_vlm_embed.aln engine_vlm_embed_core.aln "
+           "engine_vlm_embed_cuda.aln engine_vlm_embed_emb.aln engine_vlm_embed_vlm.aln "
+           "engine_wave3_abi_manifest.aln hopper_cu_drv_pure.aln hopper_cu_drv_pure_abi.als moe_cu_drv_pure.aln "
+           "moe_cu_drv_pure_abi.als"))
+    (cons "ext/ml/rt_aln/ffi"
+      (cat "cublaslt.aln cuda_driver.aln cuda_vmm_ipc.aln dl_loader.aln mock_libcublas_dso.aln mock_libcuda_dso.aln "
+           "mock_libnccl_dso.aln nccl.aln sdk_metal_vulkan_abi.aln"))
     (cons "ext/ml/rt_aln/hopper"
       (cat "hopper_blackwell.aln hopper_blackwell_ctx.aln hopper_blackwell_moe.aln hopper_ffi_fp8_lt.aln "
            "hopper_ffi_wgmma.aln hopper_float.aln hopper_ptx_catalog.aln hopper_registry.aln hopper_wgmma_ctx.aln "
            "hopper_wgmma_h100.aln hopper_wgmma_tma.aln"))
     (cons "ext/ml/rt_aln/io"
-      (cat "bulk_io.aln checkpoint.aln compat_arrow_ckpt_bulk.aln dlpack.aln gguf.aln ledger.aln npy.aln "
-           "path_guard.aln register.aln safetensors.aln safetensors_w4.aln shm.aln static_dispatch.aln "
-           "tokenizer_io.aln wire_codec.aln wire_reply_v1.aln"))
+      (cat "bulk_io.aln checkpoint.aln compat_arrow_ckpt_bulk.aln dlpack.aln gguf.aln ledger.aln npy.aln parquet.aln "
+           "path_guard.aln register.aln safetensors.aln safetensors_w4.aln shm.aln st_load_leaf.als "
+           "static_dispatch.aln tokenizer_io.aln wire_codec.aln wire_reply_v1.aln"))
     (cons "ext/ml/rt_aln/submods"
       (cat "submods_args.aln submods_contract_shim.aln submods_daemon_cli.aln submods_daemon_loop.aln "
            "submods_dw_ctx.aln submods_dw_ctx_api.aln submods_dw_stream.aln submods_dw_stream_core.aln "
-           "submods_dw_stream_sources.aln submods_dw_stream_wire.aln submods_dw_train.aln submods_media_serve.aln "
-           "submods_registry.aln submods_vk_core.aln submods_vk_drv.aln submods_vk_metal.aln"))
+           "submods_dw_stream_sources.aln submods_dw_stream_wire.aln submods_dw_train.aln submods_kernel_load.aln "
+           "submods_kernel_load_host.aln submods_media_serve.aln submods_registry.aln submods_vk_core.aln "
+           "submods_vk_drv.aln submods_vk_metal.aln"))
     (cons "ext/ml/rt_aln/submods_gpu_dispatch"
-      (cat "gpu_dispatch_core.aln gpu_dispatch_execute.aln gpu_dispatch_metal.aln gpu_dispatch_plan.aln "
-           "gpu_dispatch_vk.aln"))
-    (cons "ext/ml/rt_aln/wire" "shm_ring.aln transport.aln")))
+      (cat "dist_nccl_dispatch.aln gpu_dispatch_core.aln gpu_dispatch_execute.aln gpu_dispatch_metal.aln "
+           "gpu_dispatch_plan.aln gpu_dispatch_vk.aln"))
+    (cons "ext/ml/rt_aln/wire"
+      (cat "cache_dir.aln cli_entry.aln core_admin_verbs.aln core_verbs.aln daemon_cpu_io_verbs.aln "
+           "daemon_dispatch_chain.aln daemon_info_telemetry.aln daemon_plan_replay.aln daemon_runtime.aln "
+           "daemon_shm_loop.aln elem_verbs.aln shm_ring.aln socket_io.aln transport.aln verb_registry.aln"))))
 
-;; Exact paths of the 349 files of the Pure Alien runtime manifest.
+(def- rt-aln-groups () -> (list (pair str str))
+  (append (rt-aln-groups-a) (rt-aln-groups-b)))
+
+;; Exact paths of the 511 files of the Pure Alien runtime manifest.
 (def- rt-aln-files () -> (list str) (manifest-paths (rt-aln-groups) "" nil))
 
 ;; Frozen emitter paths, grouped only to keep the inventory readable. Never derive it from the tree being checked.
