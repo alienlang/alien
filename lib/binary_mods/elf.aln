@@ -954,12 +954,93 @@
         (if (and (fx> v 0) (fx< v first)) -1
           (max-gnu-bucket s (fx+ off 4) (fx- n 1) be first (if (fx> v best) v best))))))
 
+  ;; One file-backed PT_LOAD candidate for GNU hash chain sweeping, keeping its original phdr index for first-match
+  ;; precedence alongside its virtual [vaddr, vend) interval and file offset.
+  (struct ChainSeg (idx i64) (vaddr int) (vend int) (off i64))
+
+  ;; Collect PT_LOAD headers whose file-backed span reaches at least [va + 4).
+  (def- collect-chain-segs ((phdrs (vec ElfPhdr)) (va int) (i i64) (acc (list ChainSeg))) -> (list ChainSeg)
+    (if (fx>= i (len phdrs)) acc
+      (let* ((p (at phdrs i)) (sz (elfphdr-filesz p)) (pv (elfphdr-vaddr p)) (ve (+ pv sz)))
+        (collect-chain-segs phdrs va (fx+ i 1)
+          (if (and (fx= (elfphdr-type p) 1) (>= sz 4) (>= ve (+ va 4)))
+            (cons (make-chainseg i pv ve (elfphdr-offset p)) acc)
+            acc)))))
+
+  ;; Comparator ordering ChainSeg candidates by vaddr ascending for w/sort-list.
+  (def- cseg-va-le? ((a ChainSeg) (b ChainSeg)) -> bool (<= (chainseg-vaddr a) (chainseg-vaddr b)))
+
+  ;; Min-heap of active ChainSegs ordered by original phdr idx (so root is always the first-match PT_LOAD).
+  (def- cheap-up! ((h (!vec ChainSeg)) (k i64)) -> (!vec ChainSeg)
+    (if (fx<= k 0) h
+      (let* ((p (fx/ (fx- k 1) 2)) (ck (at h k)) (cp (at h p)))
+        (if (fx< (chainseg-idx ck) (chainseg-idx cp))
+          (cheap-up! (vec-set (vec-set h k cp) p ck) p)
+          h))))
+
+  ;; Restore the min-heap invariant downward from index k over active slots [0, n).
+  (def- cheap-down! ((h (!vec ChainSeg)) (n i64) (k i64)) -> (!vec ChainSeg)
+    (let ((l (fx+ (fx* k 2) 1)))
+      (if (fx>= l n) h
+        (let* ((r (fx+ l 1))
+               (b (if (and (fx< r n) (fx< (chainseg-idx (at h r)) (chainseg-idx (at h l)))) r l))
+               (ck (at h k)) (cb (at h b)))
+          (if (fx< (chainseg-idx cb) (chainseg-idx ck))
+            (cheap-down! (vec-set (vec-set h k cb) b ck) n b)
+            h)))))
+
+  ;; Walk left contiguous words already resolved to s[off..); returns >= 0 on chain end, -1 on cap, or (-2 - i) at run end.
+  (def- chain-walk-run ((s str) (va int) (off i64) (left i64) (i i64) (cap i64) (be bool)) -> (values i64 int)
+    (cond ((fx>= i cap) (values -1 va))
+          ((fx<= left 0) (values (fx- -2 i) va))
+          ((fx= (fxand (w/u32-at s off be) 1) 1) (values (fx+ i 1) va))
+          (t (chain-walk-run s (+ va 4) (fx+ off 4) (fx- left 1) (fx+ i 1) cap be))))
+
+  ;; Drop expired heap roots (< va + 4), then walk the winning first-match PT_LOAD run until its end or next start.
+  (def- chain-sweep-prune ((s str) (segs (vec ChainSeg)) (j i64) (h (!vec ChainSeg)) (hn i64)
+                           (va int) (i i64) (cap i64) (be bool)) -> i64
+    (cond
+      ((fx<= hn 0) -1)
+      ((< (chainseg-vend (at h 0)) (+ va 4))
+       (let ((nn (fx- hn 1)))
+         (if (fx<= nn 0) -1
+           (chain-sweep-prune s segs j (cheap-down! (vec-set h 0 (at h nn)) nn 0) nn va i cap be))))
+      (t (let* ((top (at h 0))
+                (rem (- (chainseg-vend top) va))
+                (span (if (and (fx< j (len segs)) (< (- (chainseg-vaddr (at segs j)) va) rem))
+                        (- (chainseg-vaddr (at segs j)) va) rem))
+                (words (if (< span 4) 1 (fx/ (fit-i64 span) 4)))
+                (off (fx+ (chainseg-off top) (fit-i64 (- va (chainseg-vaddr top))))))
+           (bind ((res i64) (nva int)) (chain-walk-run s va off (if (fx< words 1) 1 words) i cap be)
+             (if (fx>= res -1) res
+               (chain-sweep s segs j h hn nva (fx- -2 res) cap be)))))))
+
+  ;; Sweep sorted PT_LOAD segments with the active min-heap in O(P log P + chain) worst case, matching per-word
+  ;; loaded-span precedence bit-for-bit on arbitrary overlapping, adjacent, and misaligned layouts.
+  (def- chain-sweep ((s str) (segs (vec ChainSeg)) (j i64) (h (!vec ChainSeg)) (hn i64)
+                     (va int) (i i64) (cap i64) (be bool)) -> i64
+    (cond
+      ((fx>= i cap) -1)
+      ((and (fx< j (len segs)) (<= (chainseg-vaddr (at segs j)) va))
+       (let ((sg (at segs j)))
+         (if (< (chainseg-vend sg) (+ va 4))
+           (chain-sweep s segs (fx+ j 1) h hn va i cap be)
+           (chain-sweep s segs (fx+ j 1) (cheap-up! (vec-set h hn sg) hn) (fx+ hn 1) va i cap be))))
+      (t (chain-sweep-prune s segs j h hn va i cap be))))
+
   ;; One more than the index of the first chain word from address va on that ends its chain, or -1 when none does.
+  ;; Checks the first word via loaded-span so an already-terminated or unmapped first-match chain returns immediately
+  ;; without collecting or sorting later headers; multi-word chains sweep sorted PT_LOAD runs in O(P log P + chain).
   (def- chain-end ((s str) (phdrs (vec ElfPhdr)) (va int) (i i64) (cap i64) (be bool)) -> i64
     (let ((o (if (fx>= i cap) -1 (loaded-span phdrs va 4))))
-      (cond ((fx< o 0) -1)
-            ((fx= (fxand (w/u32-at s o be) 1) 1) (fx+ i 1))
-            (t (chain-end s phdrs (+ va 4) (fx+ i 1) cap be)))))
+      (cond
+        ((fx< o 0) -1)
+        ((fx= (fxand (w/u32-at s o be) 1) 1) (fx+ i 1))
+        (t (let ((cs (collect-chain-segs phdrs (+ va 4) 0 nil)))
+             (if (null cs) -1
+               (let* ((sv (w/list-to-vec (w/sort-list cs cseg-va-le?)))
+                      ((h (!vec ChainSeg)) (vec-make (len sv) (at sv 0))))
+                 (chain-sweep s sv 0 h 0 (+ va 4) (fx+ i 1) cap be))))))))
 
   ;; A usable hash table: file offsets of its parts, how many bloom words and buckets there are, and how many symbols it
   ;; covers. first is the lowest index that DT_GNU_HASH covers. DT_HASH has no bloom words and no shift.

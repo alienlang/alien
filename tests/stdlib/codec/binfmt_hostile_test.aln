@@ -552,6 +552,184 @@
          (opt (cat (le16 523) (rep-byte 0 106) (le32 16) (le32 va-base) (le32 40) (rep-byte 0 120))))
     (bytes-concat (list dos coff opt sh0 (rep-loop sh-tiny (fx- nsec 1)) pad-hdr sec0-data))))
 
+;; Build an ELF64 whose last load segment holds cnt dynamic symbols in one GNU hash chain, behind 8190 empty
+;; load segments. Resolving every chain word through every program header would make the loader quadratic.
+(def- build-elf-gnu-chain ((cnt i64)) -> str
+  (let* ((phdr (lambda ((kind i64) (off i64) (va int) (sz i64)) -> str
+                 (cat (le32 kind) (le32 4) (le64 off) (le64 va) (le64 va) (le64 sz) (le64 sz) (le64 8))))
+         (dyn (lambda ((tag i64) (v i64)) -> str (cat (le64 tag) (le64 v))))
+         (nph 8192) (o-str (fx+ 64 (fx* nph 56))) (o-sym (fx+ o-str 8)) (o-hash (fx+ o-sym (fx* cnt 24)))
+         (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 255 8) (le32 1)
+                    (rep-byte 0 (fx* (fx- cnt 2) 4)) (le32 1)))
+         (o-dyn (fx+ o-hash (len hash)))
+         (dyns (cat (funcall dyn 5 o-str) (funcall dyn 10 1) (funcall dyn 6 o-sym)
+                    (funcall dyn 1879047925 o-hash) (funcall dyn 0 0)))
+         (tot (fx+ o-dyn (len dyns)))
+         (eh (patch (patch (base-elf64) 32 (le64 64)) 56 (le16 nph)))
+         (phs (cat (rep-loop (funcall phdr 1 0 1099511627776 0) 8190)
+                   (funcall phdr 2 o-dyn o-dyn (len dyns)) (funcall phdr 1 0 0 tot))))
+    (bytes-concat (list eh phs (rep-byte 0 8) (rep-byte 0 (fx* cnt 24)) hash dyns))))
+
+;; Build an ELF64 where the first PT_LOAD holds a valid 2-symbol GNU hash chain and a second overlapping
+;; PT_LOAD at the chain VA has a longer zero-filled file tail. First-match PT_LOAD precedence must win.
+(def- build-elf-gnu-overlap () -> str
+  (let* ((phdr (lambda ((kind i64) (off i64) (va int) (sz i64)) -> str
+                 (cat (le32 kind) (le32 4) (le64 off) (le64 va) (le64 va) (le64 sz) (le64 sz) (le64 8))))
+         (dyn (lambda ((tag i64) (v i64)) -> str (cat (le64 tag) (le64 v))))
+         (o-str (fx+ 64 (fx* 3 56))) (o-sym (fx+ o-str 8)) (o-hash (fx+ o-sym 48))
+         (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 255 8) (le32 1) (le32 1)))
+         (o-cva (fx+ o-hash 28)) (o-dyn (fx+ o-hash (len hash)))
+         (dyns (cat (funcall dyn 5 o-str) (funcall dyn 10 1) (funcall dyn 6 o-sym)
+                    (funcall dyn 1879047925 o-hash) (funcall dyn 0 0)))
+         (tot (fx+ o-dyn (len dyns))) (o-zeros tot)
+         (eh (patch (patch (base-elf64) 32 (le64 64)) 56 (le16 3)))
+         (phs (cat (funcall phdr 2 o-dyn o-dyn (len dyns)) (funcall phdr 1 0 0 tot)
+                   (funcall phdr 1 o-zeros o-cva 200))))
+    (bytes-concat (list eh phs (rep-byte 0 8) (rep-byte 0 48) hash dyns (rep-byte 0 200)))))
+
+;; Partial-overlap and bounds fixtures for GNU hash chain segment resolution:
+;; mode 0: short first PT_LOAD (ends mid-chain) + full second PT_LOAD -> 3 syms (matches loaded-span).
+;; mode 1: 4-byte first PT_LOAD overrides chain word 1 to 0 over full second PT_LOAD -> 4 syms.
+;; mode 2: chain runs past PT_LOAD filesz even though a terminator sits later in the file -> Err.
+;; mode 3: non-PT_LOAD (PT_GNU_STACK) covers chain VA before the real PT_LOAD -> ignored, 3 syms.
+(def- adj-phdrs-loop ((i i64) (n i64) (cva i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((va (fx+ cva (fx* i 4))))
+      (adj-phdrs-loop (fx+ i 1) n cva
+        (cons (cat (le32 1) (le32 4) (le64 va) (le64 va) (le64 va) (le64 4) (le64 4) (le64 8)) acc)))))
+
+;; Build an ELF64 with n adjacent 4-byte PT_LOAD segments over an n-word GNU hash chain plus a full PT_LOAD.
+;; Any quadratic rescan at segment boundaries exceeds the 50 ms cap at n=8000.
+(def- build-elf-gnu-adj ((n i64)) -> str
+  (let* ((phdr (lambda ((kind i64) (off i64) (va int) (sz i64)) -> str
+                 (cat (le32 kind) (le32 4) (le64 off) (le64 va) (le64 va) (le64 sz) (le64 sz) (le64 8))))
+         (dyn (lambda ((tag i64) (v i64)) -> str (cat (le64 tag) (le64 v))))
+         (nph (fx+ n 2)) (o-str (fx+ 64 (fx* nph 56))) (o-sym (fx+ o-str 8))
+         (cnt (fx+ n 2)) (o-hash (fx+ o-sym (fx* cnt 24))) (cva (fx+ o-hash 28))
+         (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 0 8) (le32 1) (rep-byte 0 (fx* n 4)) (le32 1)))
+         (o-dyn (fx+ o-hash (len hash)))
+         (dyns (cat (funcall dyn 5 o-str) (funcall dyn 10 1) (funcall dyn 6 o-sym)
+                    (funcall dyn 1879047925 o-hash) (funcall dyn 0 0)))
+         (tot (fx+ o-dyn (len dyns)))
+         (eh (patch (patch (base-elf64) 32 (le64 64)) 56 (le16 nph)))
+         (phs (cat (funcall phdr 2 o-dyn o-dyn (len dyns)) (adj-phdrs-loop 0 n cva nil)
+                   (funcall phdr 1 0 0 tot))))
+    (bytes-concat (list eh phs (rep-byte 0 8) (rep-byte 0 (fx* cnt 24)) hash dyns))))
+
+;; Build an ELF64 where the first PT_LOAD covers the whole image and the first GNU hash chain word already
+;; terminates the chain, followed by n trailing adjacent PT_LOADs. Must finish without sorting the tail.
+(def- build-elf-gnu-short ((n i64)) -> str
+  (let* ((phdr (lambda ((kind i64) (off i64) (va int) (sz i64)) -> str
+                 (cat (le32 kind) (le32 4) (le64 off) (le64 va) (le64 va) (le64 sz) (le64 sz) (le64 8))))
+         (dyn (lambda ((tag i64) (v i64)) -> str (cat (le64 tag) (le64 v))))
+         (nph (fx+ n 2)) (o-str (fx+ 64 (fx* nph 56))) (o-sym (fx+ o-str 8))
+         (o-hash (fx+ o-sym 48)) (cva (fx+ o-hash 28))
+         (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 0 8) (le32 1) (le32 1) (rep-byte 0 (fx* n 4))))
+         (o-dyn (fx+ o-hash (len hash)))
+         (dyns (cat (funcall dyn 5 o-str) (funcall dyn 10 1) (funcall dyn 6 o-sym)
+                    (funcall dyn 1879047925 o-hash) (funcall dyn 0 0)))
+         (tot (fx+ o-dyn (len dyns)))
+         (eh (patch (patch (base-elf64) 32 (le64 64)) 56 (le16 nph)))
+         (phs (cat (funcall phdr 2 o-dyn o-dyn (len dyns)) (funcall phdr 1 0 0 tot)
+                   (adj-phdrs-loop 0 n cva nil))))
+    (bytes-concat (list eh phs (rep-byte 0 8) (rep-byte 0 48) hash dyns))))
+
+(def- build-elf-gnu-edge ((mode i64)) -> str
+  (let* ((phdr (lambda ((kind i64) (off i64) (va int) (sz i64)) -> str
+                 (cat (le32 kind) (le32 4) (le64 off) (le64 va) (le64 va) (le64 sz) (le64 sz) (le64 8))))
+         (dyn (lambda ((tag i64) (v i64)) -> str (cat (le64 tag) (le64 v))))
+         (o-str 232) (o-sym 240) (eh (patch (patch (base-elf64) 32 (le64 64)) 56 (le16 3))))
+    (cond
+      ((fx= mode 1)
+       ;; Earlier 4-byte PT_LOAD overrides chain word 2 (VA 396 = cva+8) inside the sweep from 1 to 0 -> 5 syms.
+       (let* ((o-hash 360)
+              (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 255 8) (le32 1) (le32 0) (le32 0) (le32 1) (le32 1)))
+              (o-dyn (fx+ o-hash (len hash)))
+              (dyns (cat (funcall dyn 5 o-str) (funcall dyn 10 1) (funcall dyn 6 o-sym)
+                         (funcall dyn 1879047925 o-hash) (funcall dyn 0 0)))
+              (tot (fx+ o-dyn (len dyns)))
+              (phs (cat (funcall phdr 2 o-dyn o-dyn (len dyns)) (funcall phdr 1 tot 396 4) (funcall phdr 1 0 0 tot))))
+         (bytes-concat (list eh phs (rep-byte 0 8) (rep-byte 0 120) hash dyns (le32 0)))))
+      ((fx= mode 4)
+       ;; First PT_LOAD ends after 2 full words (VA 372); second PT_LOAD supplies the terminating word 2 -> 4 syms.
+       (let* ((o-hash 336)
+              (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 255 8) (le32 1) (le32 0) (le32 0) (le32 1)))
+              (o-dyn (fx+ o-hash (len hash)))
+              (dyns (cat (funcall dyn 5 o-str) (funcall dyn 10 1) (funcall dyn 6 o-sym)
+                         (funcall dyn 1879047925 o-hash) (funcall dyn 0 0)))
+              (tot (fx+ o-dyn (len dyns)))
+              (phs (cat (funcall phdr 2 o-dyn o-dyn (len dyns)) (funcall phdr 1 0 0 372) (funcall phdr 1 0 0 tot))))
+         (bytes-concat (list eh phs (rep-byte 0 8) (rep-byte 0 96) hash dyns))))
+      ((fx= mode 5)
+       ;; 3-segment heap pop sift-down: A(idx 1, cva, sz=8 -> 0,0), full(idx 2), D(idx 3, cva+8, sz=4 -> 1).
+       ;; When A expires at cva+8, full(idx 2) must beat D(idx 3) and return 5 symbols instead of 4.
+       (let* ((eh4 (patch (patch (base-elf64) 32 (le64 64)) 56 (le16 4)))
+              (o-s 288) (o-y 296) (o-h 416) (cva 444)
+              (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 255 8) (le32 1) (le32 0) (le32 0) (le32 0) (le32 1)))
+              (o-d (fx+ o-h (len hash)))
+              (dyns (cat (funcall dyn 5 o-s) (funcall dyn 10 1) (funcall dyn 6 o-y)
+                         (funcall dyn 1879047925 o-h) (funcall dyn 0 0)))
+              (tot (fx+ o-d (len dyns)))
+              (phs (cat (funcall phdr 2 o-d o-d (len dyns)) (funcall phdr 1 tot cva 8)
+                        (funcall phdr 1 0 0 tot) (funcall phdr 1 (fx+ tot 8) (fx+ cva 8) 4))))
+         (bytes-concat (list eh4 phs (rep-byte 0 8) (rep-byte 0 120) hash dyns (le32 0) (le32 0) (le32 1)))))
+      ((fx= mode 6)
+       ;; 4-segment heap pop choosing right child: sorted vaddr push order C(idx 3, va=0), A(idx 1, cva, sz=8),
+       ;; B(idx 2, cva+2, sz=14 -> 5 syms), D(idx 4, cva+4, sz=12) puts C at left child (slot 1) and B at right child (slot 2).
+       ;; When A expires at cva+8, right child B(idx 2) must win over left child C(idx 3) and return 5 symbols instead of 4.
+       (let* ((eh5 (patch (patch (base-elf64) 32 (le64 64)) 56 (le16 5)))
+              (o-s 344) (o-y 352) (o-h 472) (cva 500)
+              (hash-c (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 255 8) (le32 1) (le32 0) (le32 0) (le32 1) (le32 1)))
+              (o-d (fx+ o-h (len hash-c)))
+              (dyns (cat (funcall dyn 5 o-s) (funcall dyn 10 1) (funcall dyn 6 o-y)
+                         (funcall dyn 1879047925 o-h) (funcall dyn 0 0)))
+              (tot (fx+ o-d (len dyns))) (o-b tot) (o-dseg (fx+ tot 16))
+              (phs (cat (funcall phdr 2 o-d o-d (len dyns)) (funcall phdr 1 o-b cva 8)
+                        (funcall phdr 1 (fx+ o-b 2) (fx+ cva 2) 14) (funcall phdr 1 0 0 tot)
+                        (funcall phdr 1 o-dseg (fx+ cva 4) 12))))
+         (bytes-concat (list eh5 phs (rep-byte 0 8) (rep-byte 0 120) hash-c dyns
+                             (le32 0) (le32 0) (le32 0) (le32 1) (le32 0) (le32 1) (le32 1)))))
+      ((fx= mode 7)
+       ;; Partial-word filesz=9 boundary with conflicting zero tail: word 2 at VA 372 must come from full second PT_LOAD -> 4 syms.
+       (let* ((o-hash 336)
+              (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 255 8) (le32 1) (le32 0) (le32 0) (le32 1)))
+              (o-dyn (fx+ o-hash (len hash)))
+              (dyns (cat (funcall dyn 5 o-str) (funcall dyn 10 1) (funcall dyn 6 o-sym)
+                         (funcall dyn 1879047925 o-hash) (funcall dyn 0 0)))
+              (tot (fx+ o-dyn (len dyns)))
+              (phs (cat (funcall phdr 2 o-dyn o-dyn (len dyns)) (funcall phdr 1 tot 364 9) (funcall phdr 1 0 0 tot))))
+         (bytes-concat (list eh phs (rep-byte 0 8) (rep-byte 0 96) hash dyns (rep-byte 0 16)))))
+      ((fx= mode 8)
+       ;; Chain exceeding default max-syms (524,288) must fail inside chain-walk-run with "elf: damaged dynamic hash table".
+       (let* ((o-hash 336)
+              (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 255 8) (le32 1) (rep-byte 0 2097200) (le32 1)))
+              (o-dyn (fx+ o-hash (len hash)))
+              (dyns (cat (funcall dyn 5 o-str) (funcall dyn 10 1) (funcall dyn 6 o-sym)
+                         (funcall dyn 1879047925 o-hash) (funcall dyn 0 0)))
+              (tot (fx+ o-dyn (len dyns)))
+              (phs (cat (funcall phdr 2 o-dyn o-dyn (len dyns)) (funcall phdr 1 0 0 tot) (funcall phdr 1 0 0 tot))))
+         (bytes-concat (list eh phs (rep-byte 0 8) (rep-byte 0 96) hash dyns))))
+      ((fx= mode 2)
+       (let* ((o-hash 312)
+              (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 255 8) (le32 1) (le32 0)))
+              (o-dyn (fx+ o-hash (len hash)))
+              (dyns (cat (funcall dyn 5 o-str) (funcall dyn 10 1) (funcall dyn 6 o-sym)
+                         (funcall dyn 1879047925 o-hash) (funcall dyn 0 0)))
+              (phs (cat (funcall phdr 2 o-dyn o-dyn (len dyns)) (funcall phdr 1 0 0 344)
+                        (funcall phdr 1 o-dyn o-dyn (len dyns)))))
+         (bytes-concat (list eh phs (rep-byte 0 8) (rep-byte 0 72) hash dyns (le32 1)))))
+      (t
+       ;; mode 0: short first PT_LOAD + full second PT_LOAD; mode 3: PT_GNU_STACK at VA 344 (cva+4, inside sweep!) ignored.
+       (let* ((o-hash 312)
+              (hash (cat (le32 1) (le32 1) (le32 1) (le32 0) (rep-byte 0 8) (le32 1) (le32 2) (le32 3)))
+              (o-dyn (fx+ o-hash (len hash)))
+              (dyns (cat (funcall dyn 5 o-str) (funcall dyn 10 1) (funcall dyn 6 o-sym)
+                         (funcall dyn 1879047925 o-hash) (funcall dyn 0 0)))
+              (tot (fx+ o-dyn (len dyns)))
+              (p1 (if (fx= mode 0) (funcall phdr 1 0 0 344) (funcall phdr 1685382481 328 344 4)))
+              (phs (cat (funcall phdr 2 o-dyn o-dyn (len dyns)) p1 (funcall phdr 1 0 0 tot))))
+         (bytes-concat (list eh phs (rep-byte 0 8) (rep-byte 0 72) hash dyns)))))))
+
 ;; Prepend n empty section headers whose sh_name values are 65536 apart.
 (def- colliding-shdrs ((n i64) (acc (list str))) -> (list str)
   (if (fx= n 0) acc (colliding-shdrs (fx- n 1) (cons (cat (le32 (fx* (fx- n 1) 65536)) (rep-byte 0 60)) acc))))
@@ -604,11 +782,91 @@
          (pe-m3 (build-pe-m3 4096))
          (pe-ov (build-pe-overlap 4096 8192))
          (elf-ndup (build-elf-dup-notes 2000 8000))
-         (elf-nsuf (build-elf-suffix-notes 1000 4000)))
+         (elf-nsuf (build-elf-suffix-notes 1000 4000))
+         (elf-chain (build-elf-gnu-chain 100000))
+         (elf-ov (build-elf-gnu-overlap))
+         (elf-short (build-elf-gnu-edge 0))
+         (elf-ovr (build-elf-gnu-edge 1))
+         (elf-past (build-elf-gnu-edge 2))
+         (elf-nonld (build-elf-gnu-edge 3))
+         (elf-mrun (build-elf-gnu-edge 4))
+         (elf-adj (build-elf-gnu-adj 8000))
+         (elf-short1 (build-elf-gnu-short 8000))
+         (ef-short1 (match (elf/elf-parse-opts elf-short1 (w/binfmtlimits-with-max-phdrs lim 8192))
+                      ((r/Ok ef) ef) (_ (error "short1 parse failed"))))
+         (elf-hpop (build-elf-gnu-edge 5))
+         (elf-hpopr (build-elf-gnu-edge 6))
+         (elf-f9 (build-elf-gnu-edge 7))
+         (elf-cap (build-elf-gnu-edge 8)))
     (->> fails
       (must-ok-fast "elf 65k unnamed sections whose name offsets share low bits"
         (lambda () -> bool (match (elf/elf-parse elf-col) ((r/Ok ef) (fx= (len (elf/elffile-shdrs ef)) 65000)) (_ nil))) cap-ms)
       (must-ok-fast "H1 elf 16k interned syms" (lambda () -> bool (r/ok-p (elf/elf-parse elf-16k))) cap-ms)
+      (must-ok-fast "elf 8192 phdrs x 100k GNU hash chain"
+        (lambda () -> bool
+          (match (elf/elf-parse-opts elf-chain (w/binfmtlimits-with-max-phdrs lim 8192))
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-chain ef) ((r/Ok ys) (fx= (len ys) 100000)) (_ nil)))
+            (_ nil))) 500000000)
+      (must-ok-fast "elf GNU hash chain honors first-match PT_LOAD over longer overlapping tail"
+        (lambda () -> bool
+          (match (elf/elf-parse elf-ov)
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-ov ef) ((r/Ok ys) (fx= (len ys) 2)) (_ nil)))
+            (_ nil))) cap-ms)
+      (must-ok-fast "elf GNU hash chain crosses short first PT_LOAD into full second PT_LOAD"
+        (lambda () -> bool
+          (match (elf/elf-parse elf-short)
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-short ef) ((r/Ok ys) (fx= (len ys) 3)) (_ nil)))
+            (_ nil))) cap-ms)
+      (must-ok-fast "elf GNU hash chain honors earlier PT_LOAD overriding an interior chain word"
+        (lambda () -> bool
+          (match (elf/elf-parse elf-ovr)
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-ovr ef) ((r/Ok ys) (fx= (len ys) 5)) (_ nil)))
+            (_ nil))) cap-ms)
+      (must-ok-fast "elf GNU hash chain refuses terminator past PT_LOAD filesz"
+        (lambda () -> bool
+          (match (elf/elf-parse elf-past)
+            ((r/Ok ef) (r/err-p (elf/elf-loader-dynsym elf-past ef)))
+            (_ nil))) cap-ms)
+      (must-ok-fast "elf GNU hash chain ignores non-PT_LOAD header covering chain VA"
+        (lambda () -> bool
+          (match (elf/elf-parse elf-nonld)
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-nonld ef) ((r/Ok ys) (fx= (len ys) 3)) (_ nil)))
+            (_ nil))) cap-ms)
+      (must-ok-fast "elf GNU hash chain multi-word run ends cleanly at filesz into second PT_LOAD"
+        (lambda () -> bool
+          (match (elf/elf-parse elf-mrun)
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-mrun ef) ((r/Ok ys) (fx= (len ys) 4)) (_ nil)))
+            (_ nil))) cap-ms)
+      (must-ok-fast "elf 8000 adjacent 4-byte PT_LOAD chain runs stay O(P log P + chain)"
+        (lambda () -> bool
+          (match (elf/elf-parse-opts elf-adj (w/binfmtlimits-with-max-phdrs lim 8192))
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-adj ef) ((r/Ok ys) (fx= (len ys) 8002)) (_ nil)))
+            (_ nil))) 50000000)
+      (must-ok-fast "elf first-match terminated chain skips sorting 8000 trailing PT_LOADs"
+        (lambda () -> bool
+          (match (elf/elf-loader-dynsym elf-short1 ef-short1) ((r/Ok ys) (fx= (len ys) 2)) (_ nil))) 500000)
+      (must-ok-fast "elf GNU hash heap pop preserves first-match precedence (3 segments)"
+        (lambda () -> bool
+          (match (elf/elf-parse elf-hpop)
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-hpop ef) ((r/Ok ys) (fx= (len ys) 5)) (_ nil)))
+            (_ nil))) cap-ms)
+      (must-ok-fast "elf GNU hash heap pop picks right child when smaller idx (5 segments)"
+        (lambda () -> bool
+          (match (elf/elf-parse elf-hpopr)
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-hpopr ef) ((r/Ok ys) (fx= (len ys) 5)) (_ nil)))
+            (_ nil))) cap-ms)
+      (must-ok-fast "elf GNU hash partial-word filesz=9 switches to second PT_LOAD cleanly"
+        (lambda () -> bool
+          (match (elf/elf-parse elf-f9)
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-f9 ef) ((r/Ok ys) (fx= (len ys) 4)) (_ nil)))
+            (_ nil))) cap-ms)
+      (must-ok-fast "elf GNU hash chain walk enforces default max-syms cap"
+        (lambda () -> bool
+          (match (elf/elf-parse elf-cap)
+            ((r/Ok ef) (match (elf/elf-loader-dynsym elf-cap ef)
+                         ((r/Err msg) (equal msg "elf: damaged dynamic hash table"))
+                         (_ nil)))
+            (_ nil))) cap-ms)
       (must-ok-fast "H1 elf 400x1MiB note dedup"
         (lambda () -> bool (match (elf/elf-parse elf-nt) ((r/Ok ef) (fx= (len (elf/elffile-notes ef)) 1)) (_ nil))) cap-ms)
       (must-ok-fast "elf 2000x8000 dup SHT_NOTE span dedup"
