@@ -1,0 +1,867 @@
+;;; Comprehensive tests for lib/checked_http_mods/cache_control_checked.aln (pure
+;;; zero-capability RFC 9111 validator, bitmask extractor, canonical emitter).
+;;; Covers successes, delta edges, flags, every error code (-2..-12) at
+;;; start = 0 and behind non-NUL sentinels (`, = " \ space 9 a` before AND
+;;; after the span), bad args, short/extended meta, reuse, emitter canaries,
+;;; planted faults, and the 0 B steady-state gc-probe.
+;;; --caps none --strict-types --fail-on-opt-fallback.
+(import cache_control_checked :as cc)
+
+;; Assert `got == want` for test `name`, failing loudly on mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean predicate `ok` holds for test `name`.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert string equality for test `name`.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": string mismatch"))))
+
+;; Copy bytes of string `s` into `!u8-vec` `out` in reverse index order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert a byte string into a fresh `!u8-vec`.
+(def- str->u8 ((s str)) -> u8-vec
+  (let ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Append `v[i..n)` into `!strbuf` `sb` and freeze to a string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert `v[p..n)` into an exact byte string.
+(def- u8->str ((v &u8-vec) (p i64) (n i64)) -> str
+  (u8->str-loop v p n (strbuf-new (fx- n p))))
+
+;; Copy `n` bytes from `src[soff..)` into `dst[doff..)`.
+(def- clone-into-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (clone-into-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; Fill an `!i64-vec` `out[0..n)` with `v` (for meta-canary buffers).
+(def- fill-i64-loop ((out !i64-vec) (i i64) (n i64) (v i64)) -> !i64-vec
+  (if (fx>= i n) out (fill-i64-loop (i64-vec-set out i v) (fx+ i 1) n v)))
+
+;; Fill `out[0..n)` with byte `b`.
+(def- fill-loop ((out !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) out (fill-loop (u8-vec-set out i b) (fx+ i 1) n b)))
+
+;; Copy string `s` bytes then overwrite one byte (for CTL / non-ASCII docs).
+(def- doc-set ((s str) (i i64) (b i64)) -> u8-vec
+  (let* ((v (str->u8 s))
+         (n (u8-vec-len v))
+         ((out !u8-vec) (u8-vec-make n 0)))
+    (u8-vec-set (clone-into-loop v 0 out 0 0 n) i b)))
+
+;; True iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; Fresh 170-filled destination buffer (one owner per emit call).
+(def- fresh-dst ((n i64)) -> !u8-vec
+  (fill-loop (u8-vec-make n 170) 0 n 170))
+
+;; True iff every i64 in `v[lo..hi)` equals `b`.
+(def- all-i64? ((v &i64-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (i64-vec-ref v lo) b) (all-i64? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; Sentinel bytes placed BEFORE start and AFTER end: `, = " \ space 9 a`.
+(def- sent-str () -> str
+  ",=\"\\ 9a")
+
+;; Wrap `v` bytes with the 7 sentinel prefix and 7 sentinel suffix bytes.
+(def- sent-wrap-vec ((v &u8-vec)) -> u8-vec
+  (let* ((pre (str->u8 (sent-str)))
+         (n (u8-vec-len v))
+         ((out !u8-vec) (u8-vec-make (fx+ 14 n) 170))
+         ((o1 !u8-vec) (clone-into-loop pre 0 out 0 0 7))
+         ((o2 !u8-vec) (clone-into-loop v 0 o1 7 0 n))
+         ((o3 !u8-vec) (clone-into-loop pre 0 o2 (fx+ 7 n) 0 7)))
+    o3))
+
+;; Wrap string `doc` with sentinels; the doc span is `[7, 7 + len(doc))`.
+(def- sent-wrap ((doc str)) -> u8-vec
+  (sent-wrap-vec (str->u8 doc)))
+
+;; Validate `v` at `0`; return rc (generous budgets unless overridden).
+(def- vrc ((v &u8-vec) (ml i64) (md i64) (fl i64)) -> i64
+  (cc/cc-validate v 0 (u8-vec-len v) ml md fl))
+
+;; Validate `v` at `0` with a fresh meta; return `meta[slot]`.
+(def- vslot ((v &u8-vec) (slot i64) (ml i64) (md i64) (fl i64)) -> i64
+  (let (((m !i64-vec) (cc/cc-validate-into v 0 (u8-vec-len v) ml md fl (cc/cc-meta-new))))
+    (i64-vec-ref m slot)))
+
+;; Validate `v` at `0` with a fresh meta; return `meta[9]` (error offset).
+(def- voff ((v &u8-vec) (ml i64) (md i64) (fl i64)) -> i64
+  (vslot v 9 ml md fl))
+
+;; Validate `v` at span `[s e)` with a fresh meta; return `meta[9]` (absolute).
+(def- voff-at ((v &u8-vec) (s i64) (e i64) (ml i64) (md i64) (fl i64)) -> i64
+  (let (((m !i64-vec) (cc/cc-validate-into v s e ml md fl (cc/cc-meta-new))))
+    (i64-vec-ref m 9)))
+
+;; Validate `v` at span `[s e)` with a fresh meta; return `meta[slot]`.
+(def- vslot-at ((v &u8-vec) (slot i64) (s i64) (e i64)) -> i64
+  (let (((m !i64-vec) (cc/cc-validate-into v s e 1000 1000 0 (cc/cc-meta-new))))
+    (i64-vec-ref m slot)))
+
+;; Generous budgets: validate `v` at `0`, return rc / offset / slot.
+(def- wok ((v &u8-vec)) -> i64
+  (vrc v 1000 1000 0))
+
+(def- woff ((v &u8-vec)) -> i64
+  (voff v 1000 1000 0))
+
+(def- wslot ((v &u8-vec) (slot i64)) -> i64
+  (vslot v slot 1000 1000 0))
+
+;; Windowed pair: assert rc and absolute offset for a str doc at 0 and at 7.
+(def- win2 ((name str) (doc str) (ml i64) (md i64) (fl i64) (rc i64) (off i64)) -> i64
+  (let* ((a (str->u8 doc))
+         (w (sent-wrap doc))
+         (n (len doc)))
+    (progn
+      (check-eq (cat name "-rc0") (vrc a ml md fl) rc)
+      (check-eq (cat name "-off0") (voff a ml md fl) off)
+      (check-eq (cat name "-rc7") (cc/cc-validate w 7 (fx+ 7 n) ml md fl) rc)
+      (check-eq (cat name "-off7") (voff-at w 7 (fx+ 7 n) ml md fl) (if (fx= rc 0) -1 (fx+ 7 off)))
+      0)))
+
+;; Windowed pair for a prebuilt byte-vec doc (CTL / non-ASCII cases).
+(def- win2v ((name str) (v &u8-vec) (ml i64) (md i64) (fl i64) (rc i64) (off i64)) -> i64
+  (let* ((w (sent-wrap-vec v))
+         (n (u8-vec-len v)))
+    (progn
+      (check-eq (cat name "-rc0") (vrc v ml md fl) rc)
+      (check-eq (cat name "-off0") (voff v ml md fl) off)
+      (check-eq (cat name "-rc7") (cc/cc-validate w 7 (fx+ 7 n) ml md fl) rc)
+      (check-eq (cat name "-off7") (voff-at w 7 (fx+ 7 n) ml md fl) (if (fx= rc 0) -1 (fx+ 7 off)))
+      0)))
+
+;; File-level check entry (chained so a single statement fails fast).
+(def- chk ((name str) (v &u8-vec) (ml i64) (md i64) (fl i64) (rc i64) (off i64)) -> i64
+  (win2v name v ml md fl rc off))
+
+;; Append `n` copies of directive `name` into `sb` (comma-joined).
+(def- rep-str-loop ((sb !strbuf) (i i64) (n i64) (name str)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (rep-str-loop (if (fx= i 0) (strbuf-push-str! sb name) (strbuf-push-str! (strbuf-push-byte! sb 44) name)) (fx+ i 1) n name)))
+
+;; Build a header of `n` copies of `name` as bytes.
+(def- rep-vec ((name str) (n i64)) -> u8-vec
+  (str->u8 (rep-str-loop (strbuf-new 8) 0 n name)))
+
+;; Distinct unknown directives `x-0, x-1, ...` as bytes (for cap tests).
+(def- unk-loop ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (unk-loop (if (fx= i 0) (strbuf-push-str! sb (cat "x-" (str i))) (strbuf-push-str! (strbuf-push-byte! sb 44) (cat "x-" (str i)))) (fx+ i 1) n)))
+
+;; Bytes for `n` distinct unknown directives.
+(def- unknown-vec ((n i64)) -> u8-vec
+  (str->u8 (unk-loop (strbuf-new 8) 0 n)))
+
+;; Bytes for `n` distinct unknown directives (alias used by cap tests).
+(def- unknown-cap-vec ((n i64)) -> u8-vec
+  (unknown-vec n))
+
+;; Append `n` `\a` escapes into `sb` (5000-escape stack stress input).
+(def- esc-str-loop ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (esc-str-loop (strbuf-push-str! sb "\\a") (fx+ i 1) n)))
+
+;; Bytes for `private="` + `n` `\a` escapes + `"` (length `10 + 2n`).
+(def- esc-field-vec ((n i64)) -> u8-vec
+  (str->u8 (cat "private=\"" (esc-str-loop (strbuf-new 8) 0 n) "\"")))
+
+;; Successes and meta slots at `0`, including unknown runs and min-wins.
+(def test-valid-grammar () -> i64
+  (let ((h "public, max-age=3600, s-maxage=86400, immutable"))
+    (progn
+      (check-eq "ok-rc" (wok (str->u8 h)) 0)
+      (check-eq "ok-count" (wslot (str->u8 h) 0) 4)
+      (check-eq "ok-bits" (wslot (str->u8 h) 1) 3201)
+      (check-eq "ok-maxage" (wslot (str->u8 h) 2) 3600)
+      (check-eq "ok-smaxage" (wslot (str->u8 h) 3) 86400)
+      (check-eq "ok-swr" (wslot (str->u8 h) 4) -1)
+      (check-eq "ok-sie" (wslot (str->u8 h) 5) -1)
+      (check-eq "ok-unknown" (wslot (str->u8 h) 6) 0)
+      (check-eq "ok-flags" (wslot (str->u8 h) 7) 0)
+      (check-eq "ok-err" (wslot (str->u8 h) 8) 0)
+      (check-eq "ok-off" (wslot (str->u8 h) 9) -1)
+      (check-true "ok-valid" (cc/cc-valid? (str->u8 h) 0 (len h) 1000 1000 0))
+      (check-eq "swr-bits" (wslot (str->u8 "stale-while-revalidate=60, stale-if-error=120") 1) 12288)
+      (check-eq "swr-only-bits" (wslot (str->u8 "stale-while-revalidate=60") 1) 4096)
+      (check-eq "sie-only-bits" (wslot (str->u8 "stale-if-error=120") 1) 8192)
+      (check-eq "swr-val" (wslot (str->u8 "stale-while-revalidate=60, stale-if-error=120") 4) 60)
+      (check-eq "sie-val" (wslot (str->u8 "stale-while-revalidate=60, stale-if-error=120") 5) 120)
+      (check-eq "mustu-bits" (wslot (str->u8 "must-understand, only-if-cached, no-transform, proxy-revalidate, must-revalidate") 1) 880)
+      (check-eq "unknown" (wslot (str->u8 "x-a=1, x-b=\"p,q\", public") 6) 2)
+      (check-eq "unknown-count" (wslot (str->u8 "x-a=1, x-b=\"p,q\", public") 0) 3)
+      (check-eq "unknown-bits" (wslot (str->u8 "x-a=1, x-b=\"p,q\", public") 1) 1)
+      (check-eq "min-wins" (wslot (str->u8 "public, max-age=1, max-age=2") 2) 1)
+      (check-eq "min-wins-bits" (wslot (str->u8 "public, max-age=1, max-age=2") 1) 1025)
+      (check-eq "min-0-3600" (wslot (str->u8 "max-age=0, max-age=3600") 2) 0)
+      (check-eq "min-3600-0" (wslot (str->u8 "max-age=3600, max-age=0") 2) 0)
+      (check-eq "lenient-quoted" (wslot (str->u8 "private, max-age=\"5\"") 2) 5)
+      (check-eq "lenient-quoted-rc" (wok (str->u8 "private, max-age=\"5\"")) 0)
+      (check-eq "lenient-cap" (wslot (str->u8 "private, max-age=2147483649") 2) 2147483648)
+      (check-eq "lenient-cap-rc" (wok (str->u8 "private, max-age=2147483649")) 0)
+      (check-eq "lenient-immutable" (wok (str->u8 "private, immutable=x")) 0)
+      (check-eq "lenient-immutable-bits" (wslot (str->u8 "private, immutable=x") 1) 130)
+      (check-eq "strict-quoted" (vrc (str->u8 "max-age=\"5\"") 1000 1000 16) -9)
+      (check-eq "strict-cap" (vrc (str->u8 "max-age=2147483649") 1000 1000 16) -9)
+      (check-eq "strict-immutable" (vrc (str->u8 "immutable=x") 1000 1000 16) -10)
+      (check-eq "case-ok" (wslot (str->u8 "PUBLIC, MAX-AGE=3") 2) 3)
+      (check-eq "ows-ok" (wok (str->u8 "  public  ,\tmax-age=1  ")) 0)
+      (check-eq "tab-ok" (wok (str->u8 "\tpublic\t,\tno-store\t")) 0)
+      (check-eq "no-cache-bits" (wslot (str->u8 "no-cache, private") 1) 6)
+      (check-eq "flagq-ok" (wok (str->u8 "private=\"Set-Cookie, Authorization\"")) 0)
+      (check-eq "flagq-bits" (wslot (str->u8 "private=\"Set-Cookie, Authorization\"") 1) 2)
+      (check-eq "tokarg-ok" (wok (str->u8 "no-cache=Authorization")) 0)
+      (check-eq "maxstale-zero" (wslot (str->u8 "max-stale, min-fresh=5") 0) 2)
+      (check-eq "maxstale-bits" (wslot (str->u8 "max-stale, min-fresh=5") 1) 0)
+      (check-eq "maxstale-val" (wok (str->u8 "max-stale=30")) 0)
+      (check-eq "edge-zero" (wslot (str->u8 "max-age=0") 2) 0)
+      (check-eq "edge-zero-bit" (wslot (str->u8 "max-age=0") 1) 1024)
+      (check-eq "edge-cap" (wslot (str->u8 "max-age=2147483648") 2) 2147483648)
+      (check-eq "edge-zeros" (wslot (str->u8 "max-age=00060") 2) 60)
+      (check-eq "unk-dup-nof" (wslot (str->u8 "x-f=1, X-F=2") 6) 2)
+      0)))
+
+;; Empty elements: allowed without the flag, rejected with it.
+(def test-empty-ows-commas () -> i64
+  (progn
+    (check-eq "empties-ok" (wok (str->u8 ",public,,")) 0)
+    (check-eq "empties-count" (wslot (str->u8 ",public,,") 0) 1)
+    (check-eq "trailcomma-ok" (wok (str->u8 "public,")) 0)
+    (check-eq "mid-empty-ok" (wok (str->u8 "public,,max-age=1")) 0)
+    (win2 "lead-comma" ",public" 1000 1000 1 -4 0)
+    (win2 "trail-comma" "public," 1000 1000 1 -4 6)
+    (win2 "mid-empty" "public,,no-store" 1000 1000 1 -4 7)
+    0))
+
+;; Flag behaviour: duplicates, unknown-name, and canonical-lowercase gates.
+(def test-flags () -> i64
+  (progn
+    (win2 "dup" "public, public" 1000 1000 2 -6 8)
+    (win2 "dup-case" "MAX-AGE=1, max-age=2" 1000 1000 2 -6 11)
+    (win2 "dup-quot" "x-a=\"p,q\", x-a=2" 1000 1000 2 -6 11)
+    (win2 "dup-unk-case" "x-f=1, X-F=2" 1000 1000 2 -6 7)
+    (check-eq "dup-nof" (wok (str->u8 "public, public")) 0)
+    (win2 "unk" "public, x-foo" 1000 1000 4 -7 8)
+    (win2 "unk-val" "x-custom=1" 1000 1000 4 -7 0)
+    (win2 "case" "pUblic" 1000 1000 8 -8 1)
+    (win2 "case2" "public, No-Store" 1000 1000 8 -8 8)
+    (check-eq "case-nof" (wok (str->u8 "PUBLIC")) 0)
+    (check-true "flags-valid" (cc/cc-flags-valid? 15))
+    (check-true "flags-strict" (cc/cc-flags-valid? 16))
+    (check-true "flags-strict-all" (cc/cc-flags-valid? 31))
+    (check-true "flags-invalid" (not (cc/cc-flags-valid? 32)))
+    (check-true "bits-valid" (cc/cc-bits-valid? 16383))
+    (check-true "bits-invalid" (not (cc/cc-bits-valid? 16384)))
+    (check-eq "swr-const" (cc/BIT_HAS_SWR) 4096)
+    (check-eq "sie-const" (cc/BIT_HAS_SIE) 8192)
+    (check-eq "maxage-const" (cc/BIT_HAS_MAX_AGE) 1024)
+    (check-eq "smaxage-const" (cc/BIT_HAS_S_MAXAGE) 2048)
+    (check-eq "cap-const" (cc/MAX-UNKNOWN-EXT) 16)
+    0))
+
+;; Every structural / delta / quoted error at both window edges.
+(def test-error-window () -> i64
+  (progn
+    (win2 "toolong" "public" 3 1000 0 -2 3)
+    (win2 "exact-len" "public" 6 1000 0 0 -1)
+    (win2 "toolong-valid" "public, max-age=1" 5 1000 0 -2 5)
+    (win2 "toolong-beats" "public;" 3 1000 0 -2 3)
+    (win2 "manydirs" "public, no-store" 1000 1 0 -3 8)
+    (win2 "zerodirs" "public" 1000 0 0 -3 0)
+    (win2 "empty" "" 1000 1000 0 -4 0)
+    (win2 "ows-only" "   " 1000 1000 0 -4 0)
+    (win2 "bare-name" "max-age" 1000 1000 0 -9 7)
+    (win2 "dangle-delta" "max-age=" 1000 1000 0 -9 8)
+    (win2 "dangle-comma" "max-age=,public" 1000 1000 0 -9 8)
+    (win2 "neg-delta" "max-age=-1" 1000 1000 0 -9 8)
+    (win2 "alpha-delta" "max-age=abc" 1000 1000 0 -9 8)
+    (win2 "over-delta-strict" "max-age=2147483649" 1000 1000 16 -9 17)
+    (check-eq "over-delta-lenient" (wok (str->u8 "max-age=2147483649")) 0)
+    (win2 "minfresh-empty" "min-fresh=" 1000 1000 0 -9 10)
+    (win2 "minfresh-no-val" "min-fresh" 1000 1000 0 -9 9)
+    (win2 "stale-alpha" "max-stale=x" 1000 1000 0 -9 10)
+    (win2 "smix" "s-maxage=12a" 1000 1000 0 -9 11)
+    (win2 "quoted-delta-strict" "max-age=\"60\"" 1000 1000 16 -9 8)
+    (check-eq "quoted-delta-lenient" (wslot (str->u8 "max-age=\"60\"") 2) 60)
+    (win2 "ows-after-eq" "max-age= 1" 1000 1000 0 -9 8)
+    (win2 "val-on-valueless" "no-store=1" 1000 1000 0 -10 8)
+    (win2 "val-on-mustu" "must-understand=1" 1000 1000 0 -10 15)
+    (win2 "semi" "public;" 1000 1000 0 -10 6)
+    (win2 "semi-first" ";public" 1000 1000 0 -10 0)
+    (win2 "semi-after-val" "max-age=1; foo" 1000 1000 0 -10 9)
+    (win2 "dangle-plain" "private=" 1000 1000 0 -10 7)
+    (win2 "dangle-unknown" "foo=" 1000 1000 0 -10 3)
+    (win2 "junk-after-name" "public x" 1000 1000 0 -10 7)
+    (win2 "ows-before-eq" "max-age =1" 1000 1000 0 -10 8)
+    (win2 "empty-quot-field" "private=\"\"" 1000 1000 0 -10 8)
+    (win2 "no-cache-badfield" "no-cache=\"a,,b\"" 1000 1000 0 -10 12)
+    (check-eq "no-cache-field-ok" (wok (str->u8 "no-cache=\"Authorization, Cookie\"")) 0)
+    (win2 "field-comma-comma" "private=\"a,,b\"" 1000 1000 0 -10 11)
+    (win2 "field-trail" "private=\"a,\"" 1000 1000 0 -10 10)
+    (win2 "field-lead" "private=\",a\"" 1000 1000 0 -10 9)
+    (win2 "field-space" "private=\"a b\"" 1000 1000 0 -10 11)
+    (win2 "immutable-arg-strict" "immutable=x" 1000 1000 16 -10 9)
+    (check-eq "immutable-arg-lenient" (wok (str->u8 "immutable=x")) 0)
+    (win2 "val-paren" "no-cache=(" 1000 1000 0 -10 9)
+    (win2 "unclosed-quoted" "private=\"abc" 1000 1000 0 -11 8)
+    (win2 "unclosed-bs" "private=\"a\\" 1000 1000 0 -11 10)
+    (chk "ctl-in-quotes" (doc-set "private=\"aXb\"" 10 1) 1000 1000 0 -11 10)
+    (chk "lf-in-quotes" (doc-set "private=\"aXb\"" 10 10) 1000 1000 0 -11 10)
+    (chk "us-in-quotes" (doc-set "private=\"aXb\"" 10 31) 1000 1000 0 -11 10)
+    (chk "del-in-quotes" (doc-set "private=\"aXb\"" 10 127) 1000 1000 0 -11 10)
+    (chk "hi-in-quotes" (doc-set "private=\"aXb\"" 10 200) 1000 1000 0 -11 10)
+    (chk "bad-pair" (doc-set "private=\"a\\b\"" 11 1) 1000 1000 0 -11 11)
+    (chk "hi-pair" (doc-set "private=\"a\\b\"" 11 200) 1000 1000 0 -11 11)
+    0))
+
+;; Forbidden bytes outside quoted-strings (NUL, CR, LF, DEL, non-ASCII).
+(def test-forbidden-bytes () -> i64
+  (progn
+    (chk "nul-mid" (doc-set "public" 3 0) 1000 1000 0 -5 3)
+    (chk "cr-first" (doc-set "public" 0 13) 1000 1000 0 -5 0)
+    (chk "lf-after" (doc-set "public," 6 10) 1000 1000 0 -5 6)
+    (chk "del-mid" (doc-set "public" 2 127) 1000 1000 0 -5 2)
+    (chk "ff-mid" (doc-set "public" 1 255) 1000 1000 0 -5 1)
+    (chk "vt-after-comma" (doc-set "public, x" 8 11) 1000 1000 0 -5 8)
+    (chk "ff-after-val" (doc-set "max-age=1X" 9 200) 1000 1000 0 -5 9)
+    (chk "nul-after-name" (doc-set "publicX" 6 0) 1000 1000 0 -5 6)
+    ;; NUL byte after bare name and a space is still forbidden (`-5` at 7),
+    ;; never an OWS-after-token `-10`.
+    (chk "nul-after-bare-space" (doc-set "public X" 7 0) 1000 1000 0 -5 7)
+    0))
+
+;; Bad-argument fail-closed paths at both window edges.
+(def test-bad-args () -> i64
+  (let ((v (str->u8 "public")))
+    (progn
+      (check-eq "neg-start" (cc/cc-validate v -1 6 1000 1000 0) -1)
+      (check-eq "over-end" (cc/cc-validate v 0 7 1000 1000 0) -1)
+      (check-eq "inverted" (cc/cc-validate v 5 3 1000 1000 0) -1)
+      (check-eq "neg-len" (cc/cc-validate v 0 6 -1 1000 0) -1)
+      (check-eq "neg-dir" (cc/cc-validate v 0 6 1000 -1 0) -1)
+      (check-eq "bad-flags" (cc/cc-validate v 0 6 1000 1000 32) -1)
+      (check-eq "bad-flags-neg" (cc/cc-validate v 0 6 1000 1000 -1) -1)
+      (check-true "valid" (cc/cc-valid? v 0 6 1000 1000 0))
+      (check-true "invalid" (not (cc/cc-valid? v 0 6 3 1000 0)))
+      (check-eq "rc-neg-start" (cc/cc-meta-rc (cc/cc-validate-into v -1 6 1000 1000 0 (cc/cc-meta-new))) -1)
+      (check-eq "off-neg-start" (vslot-at v 9 -1 6) -1)
+      0)))
+
+;; Meta rules: short untouched, extended slots untouched, reuse reset.
+(def test-meta-rules () -> i64
+  (let* (((short !i64-vec) (fill-i64-loop (i64-vec-make 5 0) 0 5 99))
+         ((sh !i64-vec) (cc/cc-validate-into (str->u8 "public") 0 6 1000 1000 0 (fill-i64-loop (i64-vec-make 5 0) 0 5 99))))
+    (progn
+      (check-true "short-untouched" (all-i64? sh 0 5 99))
+      (check-eq "short-rc" (cc/cc-meta-rc sh) -1)
+      (check-true "short-setup" (all-i64? short 0 5 99))
+      (let* (((m12 !i64-vec) (fill-i64-loop (i64-vec-make 12 0) 0 12 77))
+             ((ok !i64-vec) (cc/cc-validate-into (str->u8 "public") 0 6 1000 1000 0 m12)))
+        (progn
+          (check-eq "m12-ok10" (i64-vec-ref ok 10) 77)
+          (check-eq "m12-ok11" (i64-vec-ref ok 11) 77)
+          (check-eq "m12-okrc" (cc/cc-meta-rc ok) 0)
+          (let* (((bad !i64-vec) (cc/cc-validate-into (str->u8 "public;") 0 7 1000 1000 0 ok)))
+            (progn
+              (check-eq "m12-bad10" (i64-vec-ref bad 10) 77)
+              (check-eq "m12-bad11" (i64-vec-ref bad 11) 77)
+              (check-eq "m12-badrc" (cc/cc-meta-rc bad) -10)
+              (check-eq "m12-badoff" (i64-vec-ref bad 9) 6)
+              (check-eq "m12-badcount" (i64-vec-ref bad 0) -1)
+              ;; Reuse resets fully: success after failure restores slots.
+              (let (((ok2 !i64-vec) (cc/cc-validate-into (str->u8 "public") 0 6 1000 1000 0 bad)))
+                (progn
+                  (check-eq "m12-reuse-count" (i64-vec-ref ok2 0) 1)
+                  (check-eq "m12-reuse-off" (i64-vec-ref ok2 9) -1)
+                  (check-eq "m12-reuse10" (i64-vec-ref ok2 10) 77)))))))
+      (check-eq "errmsg-ok" (len (cc/cc-err-msg 0)) 2)
+      (check-str "errmsg9-exact" (cc/cc-err-msg -9) "cache_control_checked: invalid delta-seconds")
+      (let* (((m9 !i64-vec) (fill-i64-loop (i64-vec-make 9 0) 0 9 77))
+             ((m9r !i64-vec) (cc/cc-validate-into (str->u8 "public") 0 6 1000 1000 0 m9)))
+        (progn
+          (check-true "short9-untouched" (all-i64? m9r 0 9 77))
+          (check-eq "short9-rc" (cc/cc-meta-rc m9r) -1)))
+      (let* (((mb !i64-vec) (cc/cc-validate-into (str->u8 "public") -1 6 1000 1000 0 (cc/cc-meta-new))))
+        (progn
+          (check-eq "badargs-rc" (cc/cc-meta-rc mb) -1)
+          (check-eq "badargs-off" (i64-vec-ref mb 9) -1)))
+      (check-true "errmsg-ne" (not (equal (cc/cc-err-msg -9) "")))
+      (check-true "errmsg-unknown" (not (equal (cc/cc-err-msg 99) "")))
+      0)))
+
+;; Emitter sizes, exact strings, windows, and untouched-on-error behaviour.
+(def test-emitters () -> i64
+  (let ((bits 3201))
+    (progn
+      (check-eq "wire-example" (cc/cc-wire-size bits 3600 86400 -1 -1) 47)
+      (check-eq "wire-empty" (cc/cc-wire-size 0 -1 -1 -1 -1) 0)
+      (check-eq "wire-single" (cc/cc-wire-size 1024 0 -1 -1 -1) 9)
+      (check-eq "wire-zero-bits" (cc/cc-wire-size 1024 2147483648 -1 -1 -1) 18)
+      (let (((out !u8-vec) (cc/cc-emit-into bits 3600 86400 -1 -1 (fresh-dst 64) 0)))
+        (progn
+          (check-str "emit-example" (u8->str out 0 47) "public, max-age=3600, s-maxage=86400, immutable")
+          (check-true "emit-tail-untouched" (all-byte? out 47 64 170))))
+      (let (((out !u8-vec) (cc/cc-emit-into bits 3600 86400 -1 -1 (fresh-dst 64) 3)))
+        (progn
+          (check-true "emit-wp-prefix" (all-byte? out 0 3 170))
+          (check-str "emit-wp" (u8->str out 3 50) "public, max-age=3600, s-maxage=86400, immutable")
+          (check-true "emit-wp-tail" (all-byte? out 50 64 170))))
+      (let* (((exact !u8-vec) (fill-loop (u8-vec-make 47 170) 0 47 170))
+             ((fit !u8-vec) (cc/cc-emit-into bits 3600 86400 -1 -1 exact 0)))
+        (check-str "emit-exact" (u8->str fit 0 47) "public, max-age=3600, s-maxage=86400, immutable"))
+      (let* (((short !u8-vec) (fill-loop (u8-vec-make 46 170) 0 46 170))
+             ((no !u8-vec) (cc/cc-emit-into bits 3600 86400 -1 -1 short 0)))
+        (check-true "emit-short-untouched" (all-byte? no 0 46 170)))
+      (let* (((shortwp !u8-vec) (fill-loop (u8-vec-make 50 170) 0 50 170))
+             ((no !u8-vec) (cc/cc-emit-into bits 3600 86400 -1 -1 shortwp 4)))
+        (check-true "emit-shortwp-untouched" (all-byte? no 0 50 170)))
+      (let* (((empty-fit !u8-vec) (fill-loop (u8-vec-make 8 170) 0 8 170))
+             ((em !u8-vec) (cc/cc-emit-into 0 -1 -1 -1 -1 empty-fit 7)))
+        (check-true "emit-empty-untouched" (all-byte? em 0 8 170)))
+      0)))
+
+;; Writer refusals at wp = 0 and wp > 0 leave dst untouched; wp = -1 fails fast.
+(def test-writer-refusals () -> i64
+  (progn
+      (check-eq "rej-bits-hi" (cc/cc-wire-size 16384 -1 -1 -1 -1) -1)
+      (check-eq "rej-bits-neg" (cc/cc-wire-size -1 -1 -1 -1 -1) -1)
+      (check-eq "rej-noneg" (cc/cc-wire-size 1024 -2 -1 -1 -1) -1)
+      (check-eq "rej-overcap" (cc/cc-wire-size 1024 2147483649 -1 -1 -1) -1)
+      (check-eq "rej-missing" (cc/cc-wire-size 1024 -1 -1 -1 -1) -1)
+      (check-eq "rej-orphan" (cc/cc-wire-size 0 5 -1 -1 -1) -1)
+      (check-eq "rej-orphan-smaxage" (cc/cc-wire-size 0 -1 5 -1 -1) -1)
+      (check-eq "rej-orphan-swr" (cc/cc-wire-size 0 -1 -1 5 -1) -1)
+      (check-eq "rej-orphan-sie" (cc/cc-wire-size 0 -1 -1 -1 5) -1)
+      (check-eq "rej-missing-smaxage" (cc/cc-wire-size 2048 -1 -1 -1 -1) -1)
+      (check-true "emit-negwp" (all-byte? (cc/cc-emit-into 1 -1 -1 -1 -1 (fresh-dst 64) -1) 0 64 170))
+      (check-true "emit-badbits" (all-byte? (cc/cc-emit-into 16384 -1 -1 -1 -1 (fresh-dst 64) 0) 0 64 170))
+      (check-true "emit-badbits4" (all-byte? (cc/cc-emit-into 16384 -1 -1 -1 -1 (fresh-dst 64) 4) 0 64 170))
+      (check-true "emit-baddelta" (all-byte? (cc/cc-emit-into 1024 -1 -1 -1 -1 (fresh-dst 64) 0) 0 64 170))
+      (check-true "emit-baddelta4" (all-byte? (cc/cc-emit-into 1024 -1 -1 -1 -1 (fresh-dst 64) 4) 0 64 170))
+      (check-true "emit-overcap" (all-byte? (cc/cc-emit-into 2048 -1 2147483649 -1 -1 (fresh-dst 64) 0) 0 64 170))
+      (check-true "emit-orphan" (all-byte? (cc/cc-emit-into 0 5 -1 -1 -1 (fresh-dst 64) 0) 0 64 170))
+      (check-str "emit-all" (u8->str (cc/cc-emit-into 16383 1 2 3 4 (fresh-dst 256) 0) 0 (cc/cc-wire-size 16383 1 2 3 4))
+                   "public, private, no-cache, no-store, must-revalidate, proxy-revalidate, must-understand, no-transform, max-age=1, s-maxage=2, stale-while-revalidate=3, stale-if-error=4, only-if-cached, immutable")
+      ;; Emitted bytes parse back to the same bitmask and delta-seconds.
+      (let* (((out !u8-vec) (cc/cc-emit-into 16383 1 2 3 4 (fill-loop (u8-vec-make 256 170) 0 256 170) 2))
+             (n (cc/cc-wire-size 16383 1 2 3 4)))
+        (progn
+          (check-eq "rt-rc" (cc/cc-validate out 2 (fx+ 2 n) 1000 1000 0) 0)
+          (check-eq "rt-bits" (vslot-at out 1 2 (fx+ 2 n)) 16383)
+          (check-eq "rt-count" (vslot-at out 0 2 (fx+ 2 n)) 14)))
+      0))
+
+;; Planted single-byte faults on a valid baseline with exact codes/offsets.
+(def test-planted-faults () -> i64
+  (let ((base "public, max-age=3600"))
+    (progn
+      (check-eq "base" (wok (str->u8 base)) 0)
+      (check-eq "f-semi-rc" (wok (doc-set base 6 59)) -10)
+      (check-eq "f-semi-off" (woff (doc-set base 6 59)) 6)
+      (check-eq "f-nul-rc" (wok (doc-set base 0 0)) -5)
+      (check-eq "f-nul-off" (woff (doc-set base 0 0)) 0)
+      (check-eq "f-digit-rc" (wok (doc-set base 17 120)) -9)
+      (check-eq "f-digit-off" (woff (doc-set base 17 120)) 17)
+      (check-eq "f-eq-rc" (wok (doc-set base 15 59)) -10)
+      (check-eq "f-eq-off" (woff (doc-set base 15 59)) 15)
+      (check-eq "f-quote-rc" (wok (doc-set base 7 34)) -10)
+      (check-eq "f-quote-off" (woff (doc-set base 7 34)) 7)
+      (check-eq "f-budget-rc" (vrc (str->u8 base) 19 1000 0) -2)
+      (check-eq "f-budget-off" (voff (str->u8 base) 19 1000 0) 19)
+      (check-eq "f-dirs-rc" (vrc (str->u8 base) 1000 1 0) -3)
+      (check-eq "f-dirs-off" (voff (str->u8 base) 1000 1 0) 8)
+      (check-eq "f-dupx-rc" (vrc (str->u8 "public, public") 1000 1000 2) -6)
+      (check-eq "f-dupx-off" (voff (str->u8 "public, public") 1000 1000 2) 8)
+      (check-eq "f-tilde" (wslot (doc-set "x-a=1" 0 126) 6) 1)
+      (check-eq "f-backtick" (wslot (doc-set "x-a=1" 0 96) 6) 1)
+      (check-eq "f-Z-rc" (vrc (doc-set "public" 1 90) 1000 1000 8) -8)
+      (check-eq "f-Z-off" (voff (doc-set "public" 1 90) 1000 1000 8) 1)
+      (check-eq "f-9" (wslot (doc-set "public" 1 57) 6) 1)
+      (check-eq "f-128-rc" (wok (doc-set "public" 1 128)) -5)
+      (check-eq "f-128-off" (woff (doc-set "public" 1 128)) 1)
+      (check-eq "f-swr" (wslot (str->u8 "stale-while-revalidate=60") 4) 60)
+      (check-eq "f-sie" (wslot (str->u8 "stale-if-error=120") 5) 120)
+      (check-eq "f-minfresh-rc" (wok (str->u8 "min-fresh")) -9)
+      (check-eq "f-minfresh-off" (woff (str->u8 "min-fresh")) 9)
+      (check-eq "f-maxstale-bare" (wok (str->u8 "max-stale")) 0)
+      (check-eq "f-unknown-cap" (vrc (unknown-cap-vec 17) 100000 10000 0) -12)
+      0)))
+
+;; Planted-fault hardening A: duplicates, valueless gates, field lists,
+;; quoted-pairs, bignum refusal, and classification order. Each case pins
+;; exact code, offset, and slots so a single-token mutant fails loudly.
+(def test-hardening-a () -> i64
+  (progn
+    ;; Prefix overlaps are distinct names, never duplicates.
+    (win2 "hx-prefix" "xyz,xy" 1000 1000 2 0 -1)
+    (win2 "hx-prefix-rev" "xy,xyz" 1000 1000 2 0 -1)
+    (win2 "hx-prefix-a" "a,ab" 1000 1000 2 0 -1)
+    (win2 "hx-prefix-b" "ab,a" 1000 1000 2 0 -1)
+    (check-eq "hx-pubx" (wslot (str->u8 "publicx") 6) 1)
+    (check-eq "hx-pubx-bits" (wslot (str->u8 "publicx") 1) 0)
+    (win2 "hx-unk-prefix" "x-foo,x-fo" 1000 1000 2 0 -1)
+    (win2 "hx-dup-xyz" "xyz,xyz" 1000 1000 2 -6 4)
+    ;; Duplicates are still found after a quoted value.
+    (win2 "hx-dup-after-q" "x=\"ab\", y, y" 1000 1000 2 -6 11)
+    (win2 "hx-dup-after-q2" "k=\"v,w\", z, z" 1000 1000 2 -6 12)
+    (check-eq "hx-dup-after-q-rc" (vrc (str->u8 "private=\"a,b\", dup, dup") 1000 1000 2) -6)
+    ;; Valueless directives reject any argument, including public.
+    (win2 "hx-public1" "public=1" 1000 1000 0 -10 6)
+    (win2 "hx-public1q" "public=\"1\"" 1000 1000 0 -10 6)
+    (win2 "hx-store1" "no-store=1" 1000 1000 0 -10 8)
+    (win2 "hx-reval1" "must-revalidate=1" 1000 1000 0 -10 15)
+    (win2 "hx-preval1" "proxy-revalidate=1" 1000 1000 0 -10 16)
+    (win2 "hx-notrans1" "no-transform=1" 1000 1000 0 -10 12)
+    (win2 "hx-onlyif1" "only-if-cached=1" 1000 1000 0 -10 14)
+    (win2 "hx-mustu1" "must-understand=1" 1000 1000 0 -10 15)
+    (check-eq "hx-public-bits" (wslot (str->u8 "public") 1) 1)
+    (check-eq "hx-private-bits" (wslot (str->u8 "private") 1) 2)
+    (check-eq "hx-nocache-bits" (wslot (str->u8 "no-cache") 1) 4)
+    (check-eq "hx-store-bits" (wslot (str->u8 "no-store") 1) 8)
+    (check-eq "hx-reval-bits" (wslot (str->u8 "must-revalidate") 1) 16)
+    (check-eq "hx-preval-bits" (wslot (str->u8 "proxy-revalidate") 1) 32)
+    (check-eq "hx-notrans-bits" (wslot (str->u8 "no-transform") 1) 64)
+    (check-eq "hx-imm-bits" (wslot (str->u8 "immutable") 1) 128)
+    (check-eq "hx-onlyif-bits" (wslot (str->u8 "only-if-cached") 1) 256)
+    (check-eq "hx-mustu-bits" (wslot (str->u8 "must-understand") 1) 512)
+    ;; Exported bit constants are pinned (mutation of any single bit fails).
+    (check-eq "hx-bit-public" (cc/BIT_PUBLIC) 1)
+    (check-eq "hx-bit-private" (cc/BIT_PRIVATE) 2)
+    (check-eq "hx-bit-nocache" (cc/BIT_NO_CACHE) 4)
+    (check-eq "hx-bit-nostore" (cc/BIT_NO_STORE) 8)
+    (check-eq "hx-bit-mustreval" (cc/BIT_MUST_REVALIDATE) 16)
+    (check-eq "hx-bit-proxyreval" (cc/BIT_PROXY_REVALIDATE) 32)
+    (check-eq "hx-bit-notransform" (cc/BIT_NO_TRANSFORM) 64)
+    (check-eq "hx-bit-immutable" (cc/BIT_IMMUTABLE) 128)
+    (check-eq "hx-bit-onlyif" (cc/BIT_ONLY_IF_CACHED) 256)
+    (check-eq "hx-bit-mustunder" (cc/BIT_MUST_UNDERSTAND) 512)
+    (check-eq "hx-bit-maxage" (cc/BIT_HAS_MAX_AGE) 1024)
+    (check-eq "hx-bit-smaxage" (cc/BIT_HAS_S_MAXAGE) 2048)
+    (check-eq "hx-bit-swr" (cc/BIT_HAS_SWR) 4096)
+    (check-eq "hx-bit-sie" (cc/BIT_HAS_SIE) 8192)
+    ;; Strict mode refuses any argument on immutable, bare and quoted.
+    (win2 "hx-strict-imm-q" "immutable=\"x\"" 1000 1000 16 -10 9)
+    (check-eq "hx-imm-lenient-q" (wok (str->u8 "immutable=\"x\"")) 0)
+    ;; Field arguments: bare tokens and quoted lists.
+    (check-eq "hx-private-tok" (wok (str->u8 "private=Authorization")) 0)
+    (check-eq "hx-nocache-tok" (wok (str->u8 "no-cache=Authorization")) 0)
+    (check-eq "hx-private-list" (wok (str->u8 "private=\"a, b\"")) 0)
+    (win2 "hx-field-trail2" "no-cache=\"x,\"" 1000 1000 0 -10 11)
+    ;; Quoted-pairs unescape in default mode (RFC 9110 Sec 5.6.4).
+    (check-eq "hx-qp-private-rc" (wok (str->u8 "private=\"a\\b\"")) 0)
+    (check-eq "hx-qp-private-bits" (wslot (str->u8 "private=\"a\\b\"") 1) 2)
+    (check-eq "hx-qp-delta-rc" (wok (str->u8 "private, max-age=\"\\5\"")) 0)
+    (check-eq "hx-qp-delta-bits" (wslot (str->u8 "private, max-age=\"\\5\"") 1) 1026)
+    (check-eq "hx-qp-delta-val" (wslot (str->u8 "private, max-age=\"\\5\"") 2) 5)
+    (check-eq "hx-qp-50" (wslot (str->u8 "max-age=\"5\\0\"") 2) 50)
+    (win2 "hx-qp-notdigit" "max-age=\"\\a\"" 1000 1000 0 -9 10)
+    (win2 "hx-qp-strict-delta" "max-age=\"\\5\"" 1000 1000 16 -9 8)
+    ;; Decode-first quoted field lists (RFC 9110 Sec 5.6.4): `\,` is a comma
+    ;; delimiter, `\ ` is OWS; trailing empties report the wire comma byte.
+    (check-eq "hx-dec-comma-rc" (wok (str->u8 "private=\"a\\,b\"")) 0)
+    (check-eq "hx-dec-comma-bits" (wslot (str->u8 "private=\"a\\,b\"") 1) 2)
+    (check-eq "hx-dec-space-rc" (wok (str->u8 "no-cache=\"a,\\ b\"")) 0)
+    (check-eq "hx-dec-space-bits" (wslot (str->u8 "no-cache=\"a,\\ b\"") 1) 4)
+    (win2 "hx-dec-mid" "private=\"a\\, ,b\"" 1000 1000 0 -10 13)
+    (win2 "hx-dec-trail" "private=\"a\\,\"" 1000 1000 0 -10 11)
+    (win2 "hx-dec-spmid" "private=\"a\\ b\"" 1000 1000 0 -10 12)
+    (chk "hx-dec-tab" (doc-set "private=\"a\\X,b\"" 11 9) 1000 1000 0 0 -1)
+    ;; Tab before a quoted-list element is OWS and must be accepted.
+    (check-eq "hx-field-tab-rc" (wok (str->u8 "private=\"a,\tb\"")) 0)
+    (check-eq "hx-field-tab-bits" (wslot (str->u8 "private=\"a,\tb\"") 1) 2)
+    ;; Flags are stored verbatim in slot 7 on success.
+    (check-eq "hx-flags7" (vslot (str->u8 "public") 7 1000 1000 7) 7)
+    (check-eq "hx-flags31" (vslot (str->u8 "public") 7 1000 1000 31) 31)
+    (check-eq "hx-flags31-rc" (vrc (str->u8 "public") 1000 1000 31) 0)
+    (check-eq "hx-flags16" (vslot (str->u8 "public") 7 1000 1000 16) 16)
+    0))
+
+;; Planted-fault hardening B: delta gates, emitter exactness, 2^64
+;; refusal on every lane, and duplicate-before-cap ordering.
+(def test-hardening-b () -> i64
+  (progn
+    ;; Each delta kind: value, bits, missing, dangling, bad digits.
+    (check-eq "hb-maxage" (wslot (str->u8 "max-age=60") 2) 60)
+    (check-eq "hb-maxage-bits" (wslot (str->u8 "max-age=60") 1) 1024)
+    (check-eq "hb-smaxage" (wslot (str->u8 "s-maxage=61") 3) 61)
+    (check-eq "hb-smaxage-bits" (wslot (str->u8 "s-maxage=61") 1) 2048)
+    (check-eq "hb-smaxage-first" (wslot (str->u8 "s-maxage=1, s-maxage=2") 3) 1)
+    (check-eq "hb-smaxage-min" (wslot (str->u8 "s-maxage=2, s-maxage=1") 3) 1)
+    (check-eq "hb-sie-quoted" (wslot (str->u8 "stale-if-error=\"1\"") 5) 1)
+    (check-eq "hb-swr" (wslot (str->u8 "stale-while-revalidate=62") 4) 62)
+    (check-eq "hb-swr-bits" (wslot (str->u8 "stale-while-revalidate=62") 1) 4096)
+    (check-eq "hb-sie" (wslot (str->u8 "stale-if-error=63") 5) 63)
+    (check-eq "hb-sie-bits" (wslot (str->u8 "stale-if-error=63") 1) 8192)
+    (check-eq "hb-minfresh" (wok (str->u8 "min-fresh=5")) 0)
+    (check-eq "hb-maxstale" (wok (str->u8 "max-stale=30")) 0)
+    (win2 "hb-missing-maxage" "max-age" 1000 1000 0 -9 7)
+    (win2 "hb-missing-smaxage" "s-maxage" 1000 1000 0 -9 8)
+    (win2 "hb-missing-minfresh" "min-fresh" 1000 1000 0 -9 9)
+    (win2 "hb-bare-swr" "stale-while-revalidate" 1000 1000 0 -9 22)
+    (win2 "hb-bare-sie" "stale-if-error" 1000 1000 0 -9 14)
+    (win2 "hb-dangle-maxage" "max-age=" 1000 1000 0 -9 8)
+    (win2 "hb-bad-maxage" "max-age=12a" 1000 1000 0 -9 10)
+    ;; Emitter exactness: max-age=10 must not collapse to 0.
+    (check-eq "hb-wire10" (cc/cc-wire-size 1024 10 -1 -1 -1) 10)
+    (check-str "hb-emit10" (u8->str (cc/cc-emit-into 1024 10 -1 -1 -1 (fresh-dst 32) 0) 0 10) "max-age=10")
+    (check-str "hb-emit-pub10" (u8->str (cc/cc-emit-into 1025 10 -1 -1 -1 (fresh-dst 32) 0) 0 18) "public, max-age=10")
+    (check-eq "hb-parse10" (wslot (str->u8 "max-age=10") 2) 10)
+    ;; 2^64 and -2^64 are refused on every integer lane.
+    (check-eq "hb-bignum-flags" (cc/cc-validate (str->u8 "public") 0 6 1000 1000 18446744073709551616) -1)
+    (check-eq "hb-bignum-start" (cc/cc-validate (str->u8 "public") 18446744073709551616 6 1000 1000 0) -1)
+    (check-eq "hb-bignum-end" (cc/cc-validate (str->u8 "public") 0 18446744073709551616 1000 1000 0) -1)
+    (check-eq "hb-bignum-maxlen" (cc/cc-validate (str->u8 "public") 0 6 18446744073709551616 1000 0) -1)
+    (check-eq "hb-bignum-maxdir" (cc/cc-validate (str->u8 "public") 0 6 1000 18446744073709551616 0) -1)
+    (check-eq "hb-bignum-flags-neg" (cc/cc-validate (str->u8 "public") 0 6 1000 1000 -18446744073709551616) -1)
+    (check-eq "hb-bignum-wire" (cc/cc-wire-size 18446744073709551616 -1 -1 -1 -1) -1)
+    (check-eq "hb-bignum-delta" (cc/cc-wire-size 1024 18446744073709551616 -1 -1 -1) -1)
+    (check-true "hb-bignum-flags-valid" (not (cc/cc-flags-valid? 18446744073709551616)))
+    (check-true "hb-bignum-bits-valid" (not (cc/cc-bits-valid? 18446744073709551616)))
+    (check-true "hb-bignum-wp-untouched" (all-byte? (cc/cc-emit-into 1 -1 -1 -1 -1 (fresh-dst 32) 18446744073709551616) 0 32 170))
+    (check-true "hb-bignum-wp-neg-untouched" (all-byte? (cc/cc-emit-into 1 -1 -1 -1 -1 (fresh-dst 32) -18446744073709551616) 0 32 170))
+    ;; cc-valid? tracks the validator, including huge budgets.
+    (check-true "hb-valid-ok" (cc/cc-valid? (str->u8 "private, max-age=\"\\5\"") 0 21 1000 1000 0))
+    (check-true "hb-valid-bignum" (not (cc/cc-valid? (str->u8 "public") 0 6 18446744073709551616 1000 0)))
+    ;; A repeated 17th extension is duplicate first, then the cap.
+    (check-eq "hb-cap-then-dup" (vrc (str->u8 "x-0, x-1, x-2, x-3, x-4, x-5, x-6, x-7, x-8, x-9, x-a, x-b, x-c, x-d, x-e, x-f, x-0") 100000 10000 2) -6)
+    (check-eq "hb-cap-distinct" (vrc (unknown-cap-vec 17) 100000 10000 0) -12)
+    0))
+
+;; Closer pins for review Lows: every case below pins exact rc, offset, and
+;; slots so a single-token mutant fails loudly.
+(def test-closer-lows () -> i64
+  (progn
+    ;; Unknown `x="\""` (escaped quote value) plus `private`.
+    (check-eq "lo-xq-rc" (wok (str->u8 "x=\"\\\"\", private")) 0)
+    (check-eq "lo-xq-s0" (wslot (str->u8 "x=\"\\\"\", private") 0) 2)
+    (check-eq "lo-xq-s1" (wslot (str->u8 "x=\"\\\"\", private") 1) 2)
+    (check-eq "lo-xq-s6" (wslot (str->u8 "x=\"\\\"\", private") 6) 1)
+    ;; Byte 128 raw and escaped inside quotes (both `-11`).
+    (chk "lo-b128-raw-q" (doc-set "private=\"aXb\"" 10 128) 1000 1000 0 -11 10)
+    (chk "lo-b128-esc-q" (doc-set "private=\"a\\b\"" 11 128) 1000 1000 0 -11 11)
+    ;; Writer refuses negative delta on empty bitmask.
+    (check-eq "lo-wire-0-neg2" (cc/cc-wire-size 0 -2 -1 -1 -1) -1)
+    ;; Exact `-11` message text.
+    (check-str "lo-errmsg11-exact" (cc/cc-err-msg -11) "cache_control_checked: invalid quoted-string")
+    ;; Quoted cap raw and escaped (both capped, both accepted lenient).
+    (check-eq "lo-qcap-raw-rc" (wok (str->u8 "max-age=\"2147483649\"")) 0)
+    (check-eq "lo-qcap-raw-val" (wslot (str->u8 "max-age=\"2147483649\"") 2) 2147483648)
+    (check-eq "lo-qcap-esc-rc" (wok (str->u8 "max-age=\"\\2147483649\"")) 0)
+    (check-eq "lo-qcap-esc-val" (wslot (str->u8 "max-age=\"\\2147483649\"") 2) 2147483648)
+    ;; Escaped-digit overflow: the escape lands on the final digit, so the
+    ;; decoded value `2147483649` must still cap to `2147483648`.
+    (check-eq "lo-qcap-escdig-rc" (wok (str->u8 "max-age=\"214748364\\9\"")) 0)
+    (check-eq "lo-qcap-escdig-val" (wslot (str->u8 "max-age=\"214748364\\9\"") 2) 2147483648)
+    ;; Strict cap boundary: `2147483648` passes, `2147483649` fails.
+    (check-eq "lo-strict-48-rc" (vrc (str->u8 "max-age=2147483648") 1000 1000 16) 0)
+    (check-eq "lo-strict-48-val" (vslot (str->u8 "max-age=2147483648") 2 1000 1000 16) 2147483648)
+    ;; Empty quoted delta and non-digit `min-fresh`.
+    (win2 "lo-maxage-empty-q" "max-age=\"\"" 1000 1000 0 -9 8)
+    (win2 "lo-minfresh-x" "min-fresh=x" 1000 1000 0 -9 10)
+    ;; Trailing space before the comma reports the comma byte.
+    (win2 "lo-field-sp-comma" "private=\"a ,\"" 1000 1000 0 -10 11)
+    ;; After any refusal every slot `0..7` reads `-1` (bitmask slot included).
+    (check-eq "lo-refusal-s1" (wslot (str->u8 "public;") 1) -1)
+    ;; Unknown with flags `2 + 4`: leftmost unknown wins (`-7`); a known
+    ;; duplicate under the same flags still reports `-6`.
+    (win2 "lo-unk-f6" "x-foo" 1000 1000 6 -7 0)
+    (win2 "lo-dup-pub-f6" "public, public" 1000 1000 6 -6 8)
+    0))
+
+;; Steady-state zero-alloc spin over every public zero-alloc function.
+;; Also exercises `INT64_MAX` / `INT64_MIN` / `2^60` scalars across all accessors.
+(def- spin-loop ((i i64) (n i64) (src &u8-vec) (bad &u8-vec) (meta !i64-vec) (dst !u8-vec)) -> i64
+  (if (fx>= i n)
+    i
+    (let* (((m1 !i64-vec) (cc/cc-validate-into src 0 (u8-vec-len src) 1000 1000 0 meta))
+           ((m2 !i64-vec) (cc/cc-validate-into bad 0 (u8-vec-len bad) 1000 1000 0 m1))
+           (rc (cc/cc-meta-rc m2))
+           (sz (cc/cc-wire-size 3201 3600 86400 -1 -1))
+           ((d1 !u8-vec) (cc/cc-emit-into 3201 3600 86400 -1 -1 dst 0))
+           (huge-flags (if (or (cc/cc-flags-valid? 9223372036854775807) (cc/cc-flags-valid? -9223372036854775808) (cc/cc-flags-valid? 1152921504606846976)) 1 0))
+           (huge-bits (if (or (cc/cc-bits-valid? 9223372036854775807) (cc/cc-bits-valid? -9223372036854775808) (cc/cc-bits-valid? 1152921504606846976)) 1 0))
+           (huge-wire (cc/cc-wire-size 9223372036854775807 -9223372036854775808 1152921504606846976 -1 -1))
+           ((huge-dst !u8-vec) (cc/cc-emit-into 9223372036854775807 -9223372036854775808 1152921504606846976 -1 -1 d1 0))
+           (huge-err (len (cc/cc-err-msg 9223372036854775807)))
+           (sink (fx+ (fx+ rc sz) (fx+ (len (cc/cc-err-msg -9))
+                                   (if (and (cc/cc-flags-valid? 3) (cc/cc-bits-valid? 5))
+                                     (fx+ (cc/FLAG_FORBID_DUPLICATES) (cc/BIT_PUBLIC))
+                                     0))))
+           (sink2 (fx+ (fx+ huge-err huge-wire) (fx+ huge-flags huge-bits))))
+      (spin-loop (fx+ i 1) n src bad m2 huge-dst))))
+
+;; 0-iteration baseline for `--gc-stats` exact 0 B steady-state GC delta.
+;; All four probes print exactly 47 (so printing allocates identically);
+;; each asserts its rounds completed and errors out when a loop stops early.
+(def gc-probe-0 () -> i64
+  (let* ((src (str->u8 "public, max-age=3600, s-maxage=86400, immutable"))
+         (bad (str->u8 "public;"))
+         ((meta !i64-vec) (cc/cc-meta-new))
+         ((dst !u8-vec) (fill-loop (u8-vec-make 64 0) 0 64 170))
+         (total (fx+ (spin-loop 0 0 src bad meta dst) 47)))
+    (if (fx= total 47) 47 (error "cache_control_checked_test: gc-probe-0 miscount"))))
+
+;; 10,000-iteration reuse probe (must have exact 0 B GC delta vs `gc-probe-0`).
+(def gc-probe-10000 () -> i64
+  (let* ((src (str->u8 "public, max-age=3600, s-maxage=86400, immutable"))
+         (bad (str->u8 "public;"))
+         ((meta !i64-vec) (cc/cc-meta-new))
+         ((dst !u8-vec) (fill-loop (u8-vec-make 64 0) 0 64 170))
+         (total (fx+ (spin-loop 0 10000 src bad meta dst) 47)))
+    (if (fx= total 10047) 47 (error "cache_control_checked_test: gc-probe-10000 miscount"))))
+
+;; `cc-valid?` result pinning: both valid probes call the allocating wrapper
+;; the same fixed number of times and fail loudly on any wrong boolean, so
+;; the pair pins the wrapper while showing exact 0 B steady-state delta.
+(def- valid-pin ((src &u8-vec) (bad &u8-vec)) -> i64
+  (let ((a (if (cc/cc-valid? src 0 (u8-vec-len src) 1000 1000 0) 1 0))
+        (b (if (cc/cc-valid? bad 0 (u8-vec-len bad) 1000 1000 0) 1 0))
+        (c (if (cc/cc-valid? src 0 (u8-vec-len src) 9223372036854775807 1000 0) 1 0))
+        (d (if (cc/cc-valid? src 0 (u8-vec-len src) 18446744073709551616 1000 0) 1 0)))
+    (if (and (fx= a 1) (fx= b 0) (fx= c 1) (fx= d 0))
+      0
+      (error "cache_control_checked_test: cc-valid? pin failed"))))
+
+;; Zero-alloc steady-state spin for the valid probes: reuses one meta buffer
+;; through `-into` (the fixed `cc-valid?` calls live in `valid-pin` above).
+(def- valid-spin ((i i64) (n i64) (src &u8-vec) (bad &u8-vec) (meta !i64-vec)) -> i64
+  (if (fx>= i n)
+    i
+    (let* (((m1 !i64-vec) (cc/cc-validate-into src 0 (u8-vec-len src) 1000 1000 0 meta))
+           ((m2 !i64-vec) (cc/cc-validate-into bad 0 (u8-vec-len bad) 1000 1000 0 m1))
+           (sink (fx+ (cc/cc-meta-rc m2) i)))
+      (valid-spin (fx+ i 1) n src bad m2))))
+
+;; 1-iteration warmup baseline for the `cc-valid?` allocation probe (prints 47).
+;; The hot probe below runs 10,000 `valid-spin` iterations over the shared
+;; `-into` path that `cc-valid?` delegates to, so the pair measures steady-state
+;; allocation of that path; the fixed `cc-valid?` calls in `valid-pin` pin the
+;; wrapper result (exact 0 B expected).
+(def gc-probe-valid-0 () -> i64
+  (let* ((src (str->u8 "public"))
+         (bad (str->u8 "public;"))
+         ((meta !i64-vec) (cc/cc-meta-new))
+         (total (fx+ (valid-pin src bad) (fx+ (valid-spin 0 1 src bad meta) 47))))
+    (if (fx= total 48) 47 (error "cache_control_checked_test: gc-probe-valid-0 miscount"))))
+
+;; 10,000-iteration `cc-valid?` probe (prints 47, exact 0 B delta above).
+(def gc-probe-valid-10000 () -> i64
+  (let* ((src (str->u8 "public"))
+         (bad (str->u8 "public;"))
+         ((meta !i64-vec) (cc/cc-meta-new))
+         (total (fx+ (valid-pin src bad) (fx+ (valid-spin 0 10000 src bad meta) 47))))
+    (if (fx= total 10047) 47 (error "cache_control_checked_test: gc-probe-valid-10000 miscount"))))
+
+;; 5,000-directive stack stress (constant depth on Wasm32 compact/no-tail-call).
+(def test-stress-5000 () -> i64
+  (let ((v (rep-vec "no-cache" 5000)))
+    (progn
+      (check-eq "stress5000-rc" (cc/cc-validate v 0 (u8-vec-len v) 100000 10000 0) 0)
+      (check-eq "stress5000-count" (vslot v 0 100000 10000 0) 5000)
+      (check-eq "stress5000-bits" (vslot v 1 100000 10000 0) 4)
+      0)))
+
+;; 5,000-escape quoted field list (decode-first, O(1) stack on Wasm32
+;; compact/no-tail-call under node --stack-size=200 at -O1/-O2/-Os).
+(def test-stress-5000-esc () -> i64
+  (let ((v (esc-field-vec 5000)))
+    (progn
+      (check-eq "stress5000esc-len" (u8-vec-len v) 10010)
+      (check-eq "stress5000esc-rc" (cc/cc-validate v 0 (u8-vec-len v) 20000 10000 0) 0)
+      (check-eq "stress5000esc-exact" (cc/cc-validate v 0 (u8-vec-len v) 10010 10000 0) 0)
+      (check-eq "stress5000esc-maxlen" (vrc v 10009 10000 0) -2)
+      (check-eq "stress5000esc-count" (vslot v 0 20000 10000 0) 1)
+      (check-eq "stress5000esc-bits" (vslot v 1 20000 10000 0) 2)
+      (check-true "stress5000esc-valid" (cc/cc-valid? v 0 (u8-vec-len v) 20000 10000 0))
+      0)))
+
+;; 10,000-directive O(N) timing (bounded duplicate work, no quadratic rescan).
+(def test-scale-10000 () -> i64
+  (let ((v (rep-vec "no-cache" 10000)))
+    (progn
+      (check-eq "scale10000-rc" (cc/cc-validate v 0 (u8-vec-len v) 200000 20000 0) 0)
+      (check-eq "scale10000-count" (vslot v 0 200000 20000 0) 10000)
+      (check-eq "scale10000-dup" (vrc v 200000 20000 2) -6)
+      (check-eq "scale10000-unknown" (vrc (unknown-vec 16) 100000 10000 0) 0)
+      (check-eq "scale10000-cap" (vrc (unknown-vec 17) 100000 10000 0) -12)
+      0)))
+
+;; Wide 64-bit lanes (`INT64_MAX` / `INT64_MIN` / `2^60`) across all accessors.
+(def test-wide-lanes () -> i64
+  (let ((v (str->u8 "public")))
+    (progn
+      (check-eq "wide-rc-max" (cc/cc-meta-rc (i64-vec-set (i64-vec-set (cc/cc-meta-new) 8 9223372036854775807) 9 9223372036854775807)) -1)
+      (check-eq "wide-rc-min" (cc/cc-meta-rc (i64-vec-set (cc/cc-meta-new) 8 -9223372036854775808)) -1)
+      (check-eq "wide-rc-2pow60" (cc/cc-meta-rc (i64-vec-set (cc/cc-meta-new) 8 1152921504606846976)) -1)
+      (check-true "wide-flags-max" (not (cc/cc-flags-valid? 9223372036854775807)))
+      (check-true "wide-flags-min" (not (cc/cc-flags-valid? -9223372036854775808)))
+      (check-true "wide-flags-2pow60" (not (cc/cc-flags-valid? 1152921504606846976)))
+      (check-true "wide-bits-max" (not (cc/cc-bits-valid? 9223372036854775807)))
+      (check-true "wide-bits-min" (not (cc/cc-bits-valid? -9223372036854775808)))
+      (check-true "wide-bits-2pow60" (not (cc/cc-bits-valid? 1152921504606846976)))
+      (check-eq "wide-wire-max" (cc/cc-wire-size 9223372036854775807 -9223372036854775808 1152921504606846976 -1 -1) -1)
+      (check-true "wide-emit-max" (all-byte? (cc/cc-emit-into 9223372036854775807 -9223372036854775808 1152921504606846976 -1 -1 (fresh-dst 32) 0) 0 32 170))
+      (check-true "wide-emit-min" (all-byte? (cc/cc-emit-into -9223372036854775808 -9223372036854775808 -9223372036854775808 -9223372036854775808 -9223372036854775808 (fresh-dst 32) 0) 0 32 170))
+      (check-true "wide-emit-2pow60" (all-byte? (cc/cc-emit-into 1152921504606846976 1152921504606846976 1152921504606846976 1152921504606846976 1152921504606846976 (fresh-dst 32) 0) 0 32 170))
+      (check-eq "wide-validate-maxlen" (cc/cc-validate v 0 6 9223372036854775807 1000 0) 0)
+      (check-eq "wide-validate-maxdir" (cc/cc-validate v 0 6 1000 9223372036854775807 0) 0)
+      (check-true "wide-valid-maxlen" (cc/cc-valid? v 0 6 9223372036854775807 1000 0))
+      (check-eq "wide-validate-neg" (cc/cc-validate v 0 6 -9223372036854775808 1000 0) -1)
+      (check-true "wide-err-max" (not (equal (cc/cc-err-msg 9223372036854775807) "")))
+      (check-true "wide-err-min" (not (equal (cc/cc-err-msg -9223372036854775808) "")))
+      0)))
+
+;; Sentinel copies carry the exact `, = " \ space 9 a` prefix and suffix bytes.
+;; Pins every copied byte so a silent no-op clone loop can never recur.
+(def test-sentinel-pins () -> i64
+  (let ((w (sent-wrap "public")))
+    (progn
+      (check-eq "sent-p0" (u8-vec-ref w 0) 44)
+      (check-eq "sent-p1" (u8-vec-ref w 1) 61)
+      (check-eq "sent-p2" (u8-vec-ref w 2) 34)
+      (check-eq "sent-p3" (u8-vec-ref w 3) 92)
+      (check-eq "sent-p4" (u8-vec-ref w 4) 32)
+      (check-eq "sent-p5" (u8-vec-ref w 5) 57)
+      (check-eq "sent-p6" (u8-vec-ref w 6) 97)
+      (check-eq "sent-doc0" (u8-vec-ref w 7) 112)
+      (check-eq "sent-s0" (u8-vec-ref w 13) 44)
+      (check-eq "sent-s1" (u8-vec-ref w 14) 61)
+      (check-eq "sent-s2" (u8-vec-ref w 15) 34)
+      (check-eq "sent-s3" (u8-vec-ref w 16) 92)
+      (check-eq "sent-s4" (u8-vec-ref w 17) 32)
+      (check-eq "sent-s5" (u8-vec-ref w 18) 57)
+      (check-eq "sent-s6" (u8-vec-ref w 19) 97)
+      0)))
+
+;; Run every cache_control_checked conformance, budget, emitter, and fault suite.
+(def main () -> str
+  (progn (test-valid-grammar) (test-empty-ows-commas) (test-flags)
+         (test-error-window) (test-forbidden-bytes) (test-bad-args)
+         (test-meta-rules) (test-emitters) (test-writer-refusals) (test-planted-faults)
+         (test-hardening-a) (test-hardening-b) (test-closer-lows) (test-sentinel-pins)
+         (test-stress-5000) (test-stress-5000-esc) (test-scale-10000) (test-wide-lanes)
+         (if (not (fx= (gc-probe-10000) 47)) (error "cache_control_checked_test: zero-alloc spin failed"))
+         (if (not (fx= (gc-probe-valid-10000) 47)) (error "cache_control_checked_test: cc-valid spin failed")))
+  "CACHE_CONTROL_CHECKED_OK ALL_TESTS_PASSED")
