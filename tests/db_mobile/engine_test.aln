@@ -457,7 +457,7 @@
 
 ;; A forced flush means nothing in none mode, poison answers before a bad flush LSN and before
 ;; either ledger report, and a checkpoint behind the published frontier charges its pinned
-;; durable tables exactly.
+;; durable tables exactly. A mapped view the head still holds isn't charged a second time.
 (def- g-commit-poison-bounds () -> bool
   (steps ((cr0 (create (list (mk-tbl 1 "notes" 'local 256)) 0 2097152 7 "SALT0001"))
           (mark0 (en/eng-stage-custom-frame (eng0 cr0) (lg/ADML-OP-CHECKPOINT-MARKER) nil "mark" t 8388608))
@@ -475,9 +475,22 @@
           (n2 (en/eng-on-append-ok (held s2) 2))
           (:let dur (en/engine-dur-snap n2))
           (:check (and (fx= (en/engine-published-lsn n2) 2) (fx= (en/engine-durable-frontier n2) 1) (fx= (hl-ret n2) 0)))
-          (ck (ckpt n2 1)))
-    (fx= (hl-ret (ck-eng ck))
-         (fx+ (en/dbsnap-total-live-bytes dur) (en/tablesnap-chunk-heap-bytes (tbl-in dur 1))))))
+          (ck (ckpt n2 1))
+          (:check (fx= (hl-ret (ck-eng ck))
+                       (fx+ (en/dbsnap-total-live-bytes dur) (en/tablesnap-chunk-heap-bytes (tbl-in dur 1)))))
+          ;; The durable snapshot of a mapped database holds only the view the head already pays for, across
+          ;; both tables. Pinning it for a checkpoint therefore retains nothing.
+          (crm (create (list (mk-tbl 1 "notes" 'local 256) (mk-tbl 2 "other" 'local 256)) 1 2097152 7 "SALT0001"))
+          (m1 (write (eng0 crm) (list (cd/OpPut 1 (mk-row2 1 "alpha")) (cd/OpPut 2 (mk-row2 1 "bravo")))))
+          (ckm (ckpt m1 1)) (snapm (guard-snap ckm)) (ewm (en/eng-ckpt-seg-written (ck-eng ckm)))
+          (mpm (en/eng-on-manifest-published-rebase ewm (en/ckptstartresult-manifest-gen ckm) snapm))
+          (srm (stage (en/manifestpubresult-engine mpm) (put1 2 "beta")))
+          (m2 (en/eng-on-append-ok (held srm) 2))
+          (:check (and (fx= (hl-ret m2) 0) (not (null (en/tablesnap-seg-view (tbl-in (en/engine-dur-snap m2) 2))))
+                       (fx= (en/tablesnap-delta-bytes (tbl-in (en/engine-dur-snap m2) 1)) 0)))
+          (ck2 (ckpt m2 2)))
+    (and (fx= (hl-ret (ck-eng ck2)) 0) (fx= (hl-live (ck-eng ck2)) (hl-live m2))
+         (row-is-p (ck-eng ck2) 2 (mk-row2 1 "bravo")))))
 
 ;; A migration column without its declared limit is a schema error even when the table is also
 ;; missing. The same table with a declared limit reports the missing table.
@@ -724,6 +737,9 @@
           (:check (and (fx= (en/engine-last-ckpt-id rw) (dbt/DB-U60-MAX))
                        (en/engine-rebuild-fence-pending rw)
                        (err= (ckpt rw (fx+ (dbt/DB-U60-MAX) 1)) 11)
+                       ;; Exhaustion doesn't excuse a stale, zero or out-of-range id: only the next one is capacity.
+                       (err= (ckpt rw (dbt/DB-U60-MAX)) 1) (err= (ckpt rw 0) 1)
+                       (err= (ckpt rw (fx+ (dbt/DB-U60-MAX) 2)) 1)
                        (err= (en/eng-ckpt-start rw (fx+ (dbt/DB-U60-MAX) 1) -1) 1)))
           (fin (en/eng-finish-open-phase r-m)))
     (and (en/engine-read-only fin) (not (en/engine-poisoned fin))

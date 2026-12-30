@@ -1295,7 +1295,7 @@
   (def- ckpt-v2-w ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64) (rot-seq i64) (rot-salt str)
                    (structs (list sg/StructEntry)) (regs (list sg/SegEntry)))
       -> (vv/VblkResult (res/Result CkptStartResult EngErr))
-    (let* ((vc0 (engine-vcache eng)) (eff-fmt (if (fx= fmt-override 0) (engine-seg-format eng) fmt-override))
+    (let* ((vc0 (engine-vcache eng)) (eff-fmt (if (fx= fmt-override 0) (engine-seg-format eng) fmt-override)) (last (engine-last-ckpt-id eng))
            (rot-bad (or (fx< rot-seq 0) (and (fx> rot-seq 0) (log-choice-bad-p eng rot-seq rot-salt)))))
       (cond
         ((fx< (len (engine-cut-schema-fp eng)) 0) (ckpt-v2-w eng ckpt-id free-bytes fmt-override rot-seq rot-salt structs regs))
@@ -1308,9 +1308,9 @@
          (eng-vblk-err vc0 nil nil (EngInvalidState)))
         ((or (fx< free-bytes 0) (and (not (fx= eff-fmt 1)) (not (fx= eff-fmt 2))) rot-bad)
          (eng-vblk-err vc0 nil nil (EngBadArg)))
-        ((fx>= (engine-last-ckpt-id eng) (dbt/DB-U60-MAX)) (eng-vblk-err vc0 nil nil (EngAdmitCapacityExceeded)))
-        ((or (fx<= ckpt-id (engine-last-ckpt-id eng)) (not (dbt/db-u60-valid-p ckpt-id)))
-         (eng-vblk-err vc0 nil nil (EngBadArg)))
+        ;; Only the next id of an exhausted engine is capacity, by difference because it wraps the fixnum range.
+        ((and (fx>= last (dbt/DB-U60-MAX)) (fx= (fx- ckpt-id last) 1)) (eng-vblk-err vc0 nil nil (EngAdmitCapacityExceeded)))
+        ((or (fx<= ckpt-id last) (not (dbt/db-u60-valid-p ckpt-id))) (eng-vblk-err vc0 nil nil (EngBadArg)))
         ((fx>= (engine-manifest-gen eng) (dbt/DB-U60-MAX)) (eng-vblk-err vc0 nil nil (EngAdmitCapacityExceeded)))
         (t
          (let* ((dsnap (engine-dur-snap eng)) (cut (engine-durable-frontier eng))
@@ -1371,9 +1371,9 @@
                   (rc/split-logs-for-ckpt (engine-listed-logs eng) cut (engine-log-sizes eng) eff-rot rot-salt)
               ;; The caller already refused this same log split when it could not be listed.
                 (let* ((new-gen (fx+ (engine-manifest-gen eng) 1)) (tgt-slot (fx- 1 (engine-selected-slot eng)))
-                       (obs-all (rc/append-str-lists obs-segs obs-logs))
+                       (obs-all (rc/append-str-lists obs-segs obs-logs)) (ht (dbsnap-tables (engine-staged-head-snap eng)))
                        (pinned (if (fx= cut (engine-published-lsn eng)) 0
-                                 (let ((dt (dbsnap-tables dsnap))) (sum-tables-heap-live (map-keys dt) dt nil nil 0))))
+                                 (let ((dt (dbsnap-tables dsnap))) (sum-tables-heap-live (map-keys dt) dt ht (first-seg-view (map-keys ht) ht) 0))))
                        (cfp (dbsnap-schema-fp dsnap)) (cver (dbsnap-schema-version dsnap))
                        (aseq (if (fx> eff-rot 0) eff-rot (engine-active-log-seq eng)))
                        (asalt (if (fx> eff-rot 0) rot-salt "")) (lseq (if (fx> eff-rot 0) eff-rot (engine-last-log-seq eng)))
