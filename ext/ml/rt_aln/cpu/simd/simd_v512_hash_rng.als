@@ -25,15 +25,24 @@
 ;;;     work. Empty work (n = 0) always returns 0, even on AVX-512 hosts; a
 ;;;     wide dispatch needs n >= 16.
 ;;;   - The output span must be disjoint from every other declared span,
-;;;     including the unused declared tail past n. Dropout also refuses
-;;;     overlapping x and mask spans before any write. The overlap check
-;;;     compares full declared byte spans and refuses spans whose end wraps
-;;;     past 2^64.
+;;;     including the unused declared tail past n, so no in-place aliasing is
+;;;     legal. Dropout also refuses overlapping x and mask spans before any
+;;;     write. The overlap check compares full declared byte spans and
+;;;     refuses any span whose exclusive end reaches or passes 2^64, because
+;;;     that endpoint has no u64 spelling; a nonempty span may end at
+;;;     2^64 - 1, and an empty span at 2^64 - 1 is also legal. Refusals do
+;;;     not write any output byte.
 ;;;   - Kernels touch exactly the n elements they were given; the wide loop
 ;;;     runs only on full 16-element blocks and the scalar tail touches one
 ;;;     element at a time. A null pointer (even for n = 0) or a short declared
 ;;;     length returns -1 before any write and never traps; empty work with
 ;;;     valid pointers returns 0.
+;;;
+;;; Dispatch takes no init call and no mode argument. The cached probe behind
+;;; v512_hash_rng_has_avx512 checks CPUID and XGETBV once; on Linux, exactly
+;;; ALIEN_NO_AVX512=1 disables the wide path, while every other value is
+;;; ignored. Changing the variable after the first probe does not change the
+;;; cached state. Counter and key arguments use only their low 32 bits.
 ;;;
 ;;; Determinism: within one call the output at element i depends only on i
 ;;; (through the counter block i / 4), the base counter, and the key, so the
@@ -53,20 +62,30 @@
 ;;;     M0 = 0xD2511F53, M1 = 0xCD9E8D57, matching lib/ml/gpu_mods/philox.aln.
 ;;;   - One 10-round block is four output words, in Philox order.
 ;;;
-;;; Numerics are bit-exact between the AVX-512 and scalar paths under the
-;;; standard IEEE FE_TONEAREST (round to nearest even) mode with flush to zero
-;;; off. Results of inexact products (the dropout multiply and narrow) are
-;;; defined by that mode; the integer, exact-convert and threshold steps below
-;;; are exact under any rounding mode, and the two paths agree with each other
-;;; in any mode.
+;;; Floating-point scope: results are defined under the default IEEE-754
+;;; FE_TONEAREST (round to nearest even) mode with flush to zero (FTZ) and
+;;; denormals are zero (DAZ) both off. Numerics are bit-exact between the
+;;; AVX-512 and scalar paths in that scope. The integer, exact-convert and
+;;; threshold steps below stay exact under any rounding mode, and the two
+;;; paths also agree with each other in any rounding mode while FTZ and DAZ
+;;; remain off; directed-mode results of inexact products are not the
+;;; portable contract. Apart from the explicit promise below that finite
+;;; inputs raise no FE_INVALID, FE_OVERFLOW or FE_DIVBYZERO, floating-point
+;;; exception flags (inexact and underflow included, and invalid from a kept
+;;; non-finite dropout input) are not part of the contract.
 ;;;   - Philox multiplies are integer multiply-high/low on i64 and wrap in u64.
-;;;   - Uniform floats are (u >> 8) * 2^-24. The scalar path forms them in f64
+;;;   - Uniform floats are (u >> 8) * 2^-24, so the range is exactly
+;;;     [0, 1 - 2^-24] in steps of 2^-24 and the value 1 cannot occur. There
+;;;     is no normal, Box-Muller, permutation, SplitMix or xxHash export in
+;;;     this file, so no logarithm of a uniform value exists here. The
+;;;     scalar path forms them in f64
 ;;;     and the wide path shifts (u >> 8) scalarly into its block buffer, then
 ;;;     ZMM-converts low23/2^24 plus bit23/2 (only 1.0, 2.0 and 4.0 floats);
 ;;;     both are exact with no rounding and no NaN, infinity or FE_INVALID.
 ;;;   - Dropout keeps x * inv when u01 < keep_p, else +0.0 (bits 0), with mask
-;;;     1 or 0. The keep test is an integer compare of bit patterns (exact
-;;;     under any rounding mode; equality drops), and the wide path forms
+;;;     1 or 0. The wide keep test compares nonnegative bit patterns as
+;;;     integers, and the scalar compare is likewise exact; equality drops
+;;;     in both. The wide path forms
 ;;;     blend as exact 0.0 or 1.0, so inv * blend is exactly 0 or inv. Both
 ;;;     paths normalize any zero product (including -0.0) to +0.0 with an
 ;;;     integer sign clear, never with a -0.0 + 0.0 float add, so the result
@@ -87,10 +106,15 @@
 ;;;     FE_INVALID, FE_OVERFLOW or FE_DIVBYZERO. The wide loop reads and
 ;;;     writes full 16-element blocks only; the tail is scalar, so no masked
 ;;;     lanes exist and garbage past n cannot raise a flag or a fault.
-;;;   - A keep_p at or below 0 drops every element. A keep_p at or above 1 keeps
-;;;     every element (u01 < 1 always). keep_p and inv_keep_p must be finite,
-;;;     else -1. A non-finite x takes the scalar path, whose narrow passes
-;;;     NaN through and stores signed infinity beyond the f32 range.
+;;;   - A keep_p at or below 0 (including -0.0) drops every element. A keep_p
+;;;     at or above 1 keeps every element (u01 < 1 always). keep_p and
+;;;     inv_keep_p are independent finite parameters, so the kernel checks
+;;;     neither a unit interval nor a reciprocal relation; NaN and either
+;;;     infinity return -1. A non-finite x takes the scalar path. A dropped
+;;;     non-finite element becomes +0.0 without floating-point arithmetic on
+;;;     it; a kept one follows the exact f64 product and narrow, so NaN stays
+;;;     NaN, infinity times zero is NaN, and overflow beyond the midpoint
+;;;     stores signed infinity.
 ;;;   - Feature hashing is fmix64(feature) modulo n_buckets, with the hash held
 ;;;     in u64. n_buckets must be in (0, 2^32] (2^32 allowed, above rejected
 ;;;     before any write) so the bucket always fits in a u32 and no store traps.
@@ -507,8 +531,8 @@
             (= (call-leaf hr-apart da (* dstlen 4) ma masklen) 0)
             (= (call-leaf hr-apart xa (* xlen 4) ma masklen) 0)) (return -1)))
   (if (= n 0) (return 0))
-  (if (and (>= n 16) (cpu-has-avx512) (= (call-leaf hr-widesafe x n inv) 1)
-           (= (f32-le keep 0.0) 0))
+  (if (and (>= n 16) (cpu-has-avx512) (= (f32-le keep 0.0) 0)
+           (= (call-leaf hr-widesafe x n inv) 1))
     (return (call-leaf hr-dropout-wide dst x mask n keep inv c0 c1 c2 c3 k0 k1)))
   (return (call-leaf hr-dropout-scalar dst x mask n keep inv c0 c1 c2 c3 k0 k1)))
 

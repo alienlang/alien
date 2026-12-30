@@ -6,8 +6,10 @@
 ;;; the AVX-512 and the ALIEN_NO_AVX512=1 paths of the Linux builds against the
 ;;; known answers and oracles in this file. The CPU probe is cached per library,
 ;;; so each path loads its own copy. Every call on finite input must leave
-;;; FE_INVALID, FE_OVERFLOW and FE_DIVBYZERO clear, and every buffer is also
-;;; placed at the end of a page.
+;;; FE_INVALID, FE_OVERFLOW and FE_DIVBYZERO clear. Forked children pin the
+;;; exact count limit and live floating-point traps by signal number, every
+;;; buffer runs flush with both guard edges, and an instrumented copy counts
+;;; the ZMM blocks that really execute.
 ;;;
 ;;; Run by run_ml_tests.aln rt_aln. Link with dl, pthread and m. Options:
 ;;;   ALIEN_NO_AVX512=1            check only the fallback path
@@ -39,6 +41,11 @@
 (extern-c c-flags "fetestexcept" ((mask i32)) -> i32)
 (extern-c c-setround "fesetround" ((m i32)) -> i32)
 (extern-c c-getround "fegetround" () -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limit c-ptr)) -> i32)
 
 ;; One loaded library: wide tells whether its cached probe chose AVX-512, and fns
 ;; holds the generator, uniform, dropout and murmur entries, in that order.
@@ -123,6 +130,22 @@
     (let ((p (c-malloc (if (fx< n 1) 1 n))))
       (must! (not (= p 0)) "out of memory")
       (make-buf p p 0))))
+
+;; A guarded buffer flush with one inaccessible page: side 0 puts a nonempty
+;; buffer at the first accessible byte, so one byte of underrun faults, while
+;; side 1 is the trailing placement in buf. Empty buffers point into the
+;; chosen PROT_NONE page itself, so even a one-byte touch faults.
+(def- gbuf ((n i64) (side i64)) -> Buf !ffi
+  (let* ((page (c-sysconf 30))
+         (body (fx* page (if (fx= n 0) 1 (fx+ (fx/ (fx- n 1) page) 1))))
+         (len (fx+ body (fx* 2 page)))
+         (m (c-mmap 0 len 3 34 -1 0)))
+    (must! (and (not (= m -1)) (not (= m 18446744073709551615))) "mmap failed")
+    (must! (fx= (c-mprotect m page 0) 0) "mprotect leading page failed")
+    (must! (fx= (c-mprotect (fx+ m (fx+ page body)) page 0) 0) "mprotect trailing page failed")
+    (make-buf m (cond ((fx= n 0) (if (fx= side 0) m (fx+ m (fx+ page body))))
+                      ((fx= side 0) (fx+ m page))
+                      (t (fx- (fx+ m (fx+ page body)) n))) len)))
 
 ;; Release buffers.
 (def- drop! ((bs (list Buf))) -> i64 !ffi
@@ -349,7 +372,7 @@
              (not (and (= (fxand (f64->f32-bits inv) 2139095040) 0)
                        (not (= (fxand (f64->f32-bits inv) 8388607) 0))))
              (let ((s (xmax (at v 2) (at v 6) 0 0.0 nil)))
-               (and (not (cdr s)) (f64< (f64* (car s) (if (f64< inv 0.0) (f64- 0.0 inv) inv)) 3.3e38)))))))
+               (and (not (cdr s)) (not (f64> (f64* (car s) (if (f64< inv 0.0) (f64- 0.0 inv) inv)) 3.3e38))))))))
 
 ;; Make a valid call on finite input: the status must name the path that ran,
 ;; and none of FE_INVALID (1), FE_DIVBYZERO (4) and FE_OVERFLOW (8) may be raised.
@@ -611,6 +634,148 @@
       (dropout-check! x o mk 1025 c 0.5 2.0 (cat "extremes-tail " (str e)) 0))
     (drop! (list ob xb mb))))
 
+;; Every data export against both guard edges. Shapes cover empty buffers in
+;; the PROT_NONE page itself, ragged lengths on both sides of the 16-lane
+;; tile, exact tiles, and a large ragged call; leading placement catches an
+;; underrun that trailing placement cannot, and vice versa.
+(def- guard-edges! ((a Api)) -> i64 (!ffi !dyn)
+  (let ((ns (vec 0 1 15 16 17 31 32 33 1025)) (c (mix-counters 53)))
+    (times (side 2)
+      (times (e (length ns))
+        (let ((n (at ns e)))
+          (let* ((ob (gbuf (fx* n 4) side)) (o (buf-p ob)))
+            (run! a (PH) (ph-args o n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)) 0.0 0.0 "guard edge Philox")
+            (gen-check! o n c "guard edge Philox" 0)
+            (run! a (UN) (ph-args o n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)) 0.0 0.0 "guard edge uniform")
+            (uni-check! o n c "guard edge uniform" 0)
+            (drop! (list ob)))
+          (let* ((fb (gbuf (fx* n 8) side)) (ob (gbuf (fx* n 4) side)))
+            (feats! (buf-p fb) 0 n 59)
+            (run! a (MU) (mu-args (buf-p ob) (buf-p fb) n 10007) 0.0 0.0 "guard edge murmur")
+            (mu-check! (buf-p ob) (buf-p fb) n 10007 "guard edge murmur")
+            (drop! (list fb ob)))
+          (let* ((xb (gbuf (fx* n 4) side)) (ob (gbuf (fx* n 4) side)) (mb (gbuf n side)))
+            (fill! (buf-p xb) 0 n 61 2.0)
+            (run! a (DR) (dr-args (buf-p ob) (buf-p xb) (buf-p mb) n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)) 0.5 2.0 "guard edge dropout")
+            (dropout-check! (buf-p xb) (buf-p ob) (buf-p mb) n c 0.5 2.0 "guard edge dropout" 0)
+            (drop! (list xb ob mb))))))
+    0))
+
+;; Valgrind intercepts hardware signals, so intentional fault children would
+;; not prove the native signal number there. Every nonfaulting check still runs.
+(def- valgrind? () -> bool !ffi
+  (let ((p (c-getenv "LD_PRELOAD")))
+    (and (not (= p 0)) (s/contains (or (ffi-read-cstr p 65536) "") "vgpreload_"))))
+
+;; Run f in a forked child with core dumps disabled through prctl and
+;; setrlimit, then return the raw waitpid status for that exact pid.
+(def- (child-status! !e) ((f (fn () i64 !e))) -> i64 (!ffi !e)
+  (let* ((status (buf 4 nil)) (limit (buf 16 nil)))
+    (ffi-memset (buf-p limit) 0 16)
+    (let ((pid (c-fork)))
+      (must! (not (fx= pid -1)) "fork failed")
+      (if (fx= pid 0)
+        (progn (c-exit (if (and (fx= (c-prctl 4 0 0 0 0) 0) (fx= (c-setrlimit 4 (buf-p limit)) 0)) (f) 111)) 0)
+        (progn
+          (must! (fx= (c-waitpid pid (buf-p status) 0) pid) "waitpid did not return the child pid")
+          (let ((v (ffi-read-u32 (buf-p status) 0)))
+            (drop! (list status limit))
+            v))))))
+
+;; WTERMSIG and the normal exit code from a raw waitpid status.
+(def- term-signal ((v i64)) -> i64 (fxand v 127))
+(def- child-code ((v i64)) -> i64 (fxand (fxshr v 8) 255))
+
+;; Exact-limit arguments with the first touched operand in a PROT_NONE page.
+;; Other declared spans sit tens of gibibytes away, so validation sees legal
+;; disjoint spans and only the accepted call can reach the protected page.
+(def- limit-args ((k i64) (p i64) (n i64)) -> (vec i64)
+  (cond
+    ((fx= k (DR)) (dr-args (fx+ p 34359738368) p (fx+ p 68719476736) n 0 0 0 0 0 0))
+    ((fx= k (MU)) (mu-args (fx+ p 34359738368) p n 10007))
+    (t (ph-args p n 0 0 0 0 0 0))))
+
+;; Pin the count limit from both sides on every export: 2^30 must be accepted
+;; far enough to fault with SIGSEGV (11, never a timeout signal), while
+;; 2^30 + 1 and -1 with the same shapes must return -1 in a clean child.
+(def- limit-probes! ((a Api)) -> i64 !ffi
+  (let* ((page (c-sysconf 30)) (p (c-mmap 0 page 0 34 -1 0)))
+    (must! (and (not (= p -1)) (not (= p 18446744073709551615)) (not (= p 0))) "mmap PROT_NONE failed")
+    (times (k 4)
+      (let ((v (child-status! (lambda () -> i64 (progn (call! a k (limit-args k p 1073741824) 0.5 2.0) 42)))))
+        (must-check! (fx= (term-signal v) 11)
+          (cat (api-name a) " kernel " (str k) " at 2^30 gave waitpid status " (str v) ", want SIGSEGV 11")))
+      (times (e 2)
+        (let* ((n (if (fx= e 0) 1073741825 -1))
+               (v (child-status! (lambda () -> i64 (if (fx= (call! a k (limit-args k p n) 0.5 2.0) -1) 0 43)))))
+          (must-check! (and (fx= (term-signal v) 0) (fx= (child-code v) 0))
+            (cat (api-name a) " kernel " (str k) " at count " (str n) " gave waitpid status " (str v) ", want a clean refusal")))))
+    (must! (fx= (c-munmap p page) 0) "munmap PROT_NONE failed")
+    0))
+
+;; Resolve the trap controls at runtime; returns 0 when libc lacks GNU feenableexcept/fedisableexcept
+;; (e.g. musl) so trap-probes! can emit an explicit [SKIP] while all other checks still run.
+(def- trap-enable () -> i64 !ffi
+  (let ((en (c-dlsym 0 "feenableexcept")) (dis (c-dlsym 0 "fedisableexcept")))
+    (if (and (not (= en 0)) (not (= dis 0))) en 0)))
+
+;; Run one kernel-only child with FE_INVALID, FE_DIVBYZERO and FE_OVERFLOW
+;; unmasked (mask 13). A safe child must also leave those flags clear.
+(def- (armed! !e) ((en i64) (f (fn () i64 !e))) -> i64 (!ffi !e)
+  (child-status! (lambda () -> i64
+    (c-clear 61)
+    (if (fx>= (call-c-fn (c-fn (i32) -> i32) en 13) 0)
+      (if (and (fx= (f) 0) (fx= (c-flags 13) 0)) 0 112)
+      113))))
+
+;; Live-trap checks. There are no masked lanes, so sNaN, infinity and zero
+;; just past a ragged n must stay untouched; a dropped sNaN and a finite
+;; product narrowed to infinity by its bits must also stay quiet. A kept
+;; sNaN in the scalar tail is the positive control and must die by SIGFPE.
+(def- trap-probes! ((a Api)) -> i64 (!io !ffi !dyn)
+  (let ((en (trap-enable)))
+    (if (= en 0)
+      (progn (print "[SKIP] live FP trap probes: libc lacks feenableexcept or fedisableexcept") 0)
+      (let* ((xb (buf 256 nil)) (ob (buf 256 nil)) (mb (buf 64 nil)) (fb (buf 512 nil))
+         (x (buf-p xb)) (o (buf-p ob)) (mk (buf-p mb)) (c (vec 4779392 0 0 0 1 2))
+         (safe (lambda ((f (fn () i64 !ffi)) (what str)) -> i64
+                 (let ((v (armed! en f)))
+                   (must-check! (and (fx= (term-signal v) 0) (fx= (child-code v) 0))
+                     (cat (api-name a) " " what " under live traps gave waitpid status " (str v)))))))
+    (feats! (buf-p fb) 0 64 67)
+    (times (i 64) (wbits! x i 2139095041))
+    (wbits! x 34 2139095040)
+    (wbits! x 35 0)
+    (wbits! x 36 2147483648)
+    (fill! x 0 33 71 2.0)
+    (safe (lambda () -> i64 (if (fx= (call! a (DR) (dr-args o x mk 33 (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)) 0.5 2.0)
+                                  (if (api-wide a) 1 0)) 0 1))
+          "ragged tail past sNaN, infinity and zero")
+    (safe (lambda () -> i64
+            (if (and (fx= (call! a (PH) (ph-args o 33 (at c 0) 0 0 0 1 2) 0.0 0.0) (if (api-wide a) 1 0))
+                     (fx= (call! a (UN) (ph-args o 33 (at c 0) 0 0 0 1 2) 0.0 0.0) (if (api-wide a) 1 0))
+                     (fx= (call! a (MU) (mu-args o (buf-p fb) 33 10007) 0.0 0.0) (if (api-wide a) 1 0))) 0 1))
+          "generator, uniform endpoint and murmur")
+    (times (i 33) (wbits! x i 2139095041))
+    (wbits! x 16 2139095040)
+    (safe (lambda () -> i64 (if (fx= (call! a (DR) (dr-args o x mk 33 0 0 0 0 0 0) 0.0 0.0) 0) 0 1))
+          "dropped sNaN and infinity")
+    (times (i 33) (wbits! x i 2139095039))
+    (safe (lambda () -> i64 (if (fx= (call! a (DR) (dr-args o x mk 33 0 0 0 0 0 0) 1.0 (f32-bits->f64 2139095039)) 0) 0 1))
+          "finite FLT_MAX product")
+    (times (i 17) (wbits! x i 1065353216))
+    (wbits! x 16 2139095041)
+    (let ((v (armed! en (lambda () -> i64 (progn (call! a (DR) (dr-args o x mk 17 0 0 0 0 0 0) 1.0 1.0) 42)))))
+      (must-check! (fx= (term-signal v) 8)
+        (cat (api-name a) " kept tail sNaN gave waitpid status " (str v) ", want SIGFPE 8")))
+    (drop! (list xb ob mb fb))))))
+
+;; Intentional native signals in one place, so Valgrind excludes exactly them.
+(def- signal-probes! ((a Api)) -> i64 (!ffi !io !dyn)
+  (if (valgrind?)
+    (progn (print "[INFO] Valgrind: intentional SIGSEGV and SIGFPE children not rerun") 0)
+    (progn (limit-probes! a) (trap-probes! a) 0)))
+
 ;; ---- Arguments ----
 
 ;; The range predicate at touching, crossing, high and wrapping spans.
@@ -623,6 +788,10 @@
                 (fx= (lap 100 0 100 10) 0) (fx= (lap 100 10 105 0) 0) (fx= (lap mid 16 (+ mid 16) 16) 0)
                 (fx= (lap mid 17 (+ mid 16) 16) 1) (fx= (lap (- mid 8) 16 mid 8) 1) (fx= (lap 0 mid mid 1) 0)
                 (fx= (lap (- top 15) 15 0 16) 0) (fx= (lap (- top 15) 17 64 16) -1) (fx= (lap 64 16 (- top 15) 17) -1)
+                ;; An exclusive end of exactly 2^64 is unrepresentable and refused
+                ;; in either operand; ending at the top, or empty at the top, is legal.
+                (fx= (lap (- top 15) 16 0 0) -1) (fx= (lap 0 0 (- top 15) 16) -1)
+                (fx= (lap top 0 0 0) 0) (fx= (lap 0 top top 0) 0) (fx= (lap 1 top 0 0) -1)
                 (fx= (lap 0 0 (- top 1) 1) 0) (fx= (lap 0 0 top 1) -1))
            (cat (api-name a) " overlap predicate"))))
 
@@ -645,23 +814,26 @@
       (t (mu-args a b n 10007)))))
 
 ;; Every NULL, negative, short, oversized and wrapping argument, for full and
-;; empty work. A rejected call must not write, including with n = 0.
+;; empty work. Each operand gets its own oversized length. The arena carries
+;; a nonzero poison, so even a zero write on a rejected call cannot hide.
 (def- arg-checks! ((a Api) (k i64)) -> i64 (!ffi !dyn)
   (let* ((size 65536) (ab (buf size nil)) (old (buf size nil)) (p (buf-p ab)) (ops (operands k))
          (dims (at (vec 2 2 6 4) k)))
-    (ffi-memset p 0 size)
+    (ffi-memset p 165 size)
     (ffi-memcpy (buf-p old) p size)
     (times (e 2)
       (let* ((v (small-args k p (fx= e 1)))
              (bad (lambda ((i i64) (x i64) (what str)) -> i64
                     (must-check! (fx= (call! a k (vec-set v i x) 0.5 2.0) -1)
                            (cat (api-name a) " kernel " (str k) " accepted argument " (str i) " = " (str x) ": " what))))
-             (bad-big (lambda ((which str) (x int) (what str)) -> i64
-                      (cond
-                        ((fx= k (PH)) (must-check! (fx= (call-c-fn (c-fn (i64 u64 i64 u64 u64 u64 u64 u64 u64) -> i64) (at (api-fns a) k) (at v 0) x (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8)) -1) (cat (api-name a) " kernel PH " which ": " what)))
-                        ((fx= k (UN)) (must-check! (fx= (call-c-fn (c-fn (i64 u64 i64 u64 u64 u64 u64 u64 u64) -> i64) (at (api-fns a) k) (at v 0) x (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8)) -1) (cat (api-name a) " kernel UN " which ": " what)))
-                        ((fx= k (DR)) (must-check! (fx= (call-c-fn (c-fn (i64 u64 i64 u64 i64 i64 i64 f32 f32 u64 u64 u64 u64 u64 u64) -> i64) (at (api-fns a) k) (at v 0) x (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) 0.5 2.0 (at v 7) (at v 8) (at v 9) (at v 10) (at v 11) (at v 12)) -1) (cat (api-name a) " kernel DR " which ": " what)))
-                        (t (must-check! (fx= (call-c-fn (c-fn (i64 u64 i64 u64 i64 u64) -> i64) (at (api-fns a) k) (at v 0) x (at v 2) (at v 3) (at v 4) (at v 5)) -1) (cat (api-name a) " kernel MU " which ": " what)))))))
+             (bad-big (lambda ((li i64) (x int) (what str)) -> i64
+                      (let ((l1 (if (fx= li 1) x (at v 1))) (l3 (if (and (fx> (length v) 3) (fx= li 3)) x (if (fx> (length v) 3) (at v 3) 0)))
+                            (l5 (if (and (fx> (length v) 5) (fx= li 5)) x (if (fx> (length v) 5) (at v 5) 0))))
+                        (must-check! (fx= (cond
+                          ((fx= k (DR)) (call-c-fn (c-fn (i64 u64 i64 u64 i64 u64 i64 f32 f32 u64 u64 u64 u64 u64 u64) -> i64) (at (api-fns a) k) (at v 0) l1 (at v 2) l3 (at v 4) l5 (at v 6) 0.5 2.0 (at v 7) (at v 8) (at v 9) (at v 10) (at v 11) (at v 12)))
+                          ((fx= k (MU)) (call-c-fn (c-fn (i64 u64 i64 u64 i64 u64) -> i64) (at (api-fns a) k) (at v 0) l1 (at v 2) l3 (at v 4) (at v 5)))
+                          (t (call-c-fn (c-fn (i64 u64 i64 u64 u64 u64 u64 u64 u64) -> i64) (at (api-fns a) k) (at v 0) l1 (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8)))) -1)
+                          (cat (api-name a) " kernel " (str k) " length " (str li) ": " what))))))
         (times (i (length ops))
           (let ((pi (at (at ops i) 0)) (li (at (at ops i) 1)))
             (bad pi 0 "NULL")
@@ -671,8 +843,8 @@
                 (bad li (- (at v li) 1) "short length")
                 (bad pi -8 "span that wraps"))
               0)
-            (bad-big "length above 2^60" 1152921504606846977 "length above 2^60")
-            (bad-big "length whose byte count wraps" 4611686018427387904 "large byte span")))
+            (bad-big li 1152921504606846977 "length above 2^60")
+            (bad-big li 4611686018427387904 "length whose byte count wraps")))
         (bad dims -1 "negative count")
         (bad dims 1073741825 "count above 2^30")
         (must-check! (fx= (call! a k
@@ -698,7 +870,10 @@
             (must-check! (fx= (call! a k v (nan) 1.0) -1) "NaN keep must be rejected")
             (must-check! (fx= (call! a k v (inf) 1.0) -1) "infinite keep must be rejected")
             (must-check! (fx= (call! a k v 1.0 (nan)) -1) "NaN inv must be rejected")
-            (must-check! (fx= (call! a k v 1.0 (inf)) -1) "infinite inv must be rejected"))
+            (must-check! (fx= (call! a k v 1.0 (inf)) -1) "infinite inv must be rejected")
+            (must-check! (fx= (call! a k v (f64- 0.0 (inf)) 1.0) -1) "negative infinite keep must be rejected")
+            (must-check! (fx= (call! a k v 1.0 (f64- 0.0 (inf))) -1) "negative infinite inv must be rejected")
+            (must-check! (fx= (call! a k v (f64- 0.0 (nan)) 1.0) -1) "negative NaN keep must be rejected"))
           0)
         (must-check! (ffi-memeq p 0 (buf-p old) 0 size) (cat (api-name a) " kernel " (str k) " wrote on a rejected call"))
         (if (fx= e 1)
@@ -717,17 +892,19 @@
 ;; one byte into it. Lengths are declared 8 elements longer than needed, so an
 ;; overlap with the unused end of a span also counts.
 (def- overlap-checks! ((a Api) (k i64)) -> i64 (!ffi !dyn)
-  (let* ((ab (buf 131072 nil)) (p (buf-p ab)) (ops (operands k)) (v0 (small-args k p nil))
+  (let* ((ab (buf 131072 nil)) (old (buf 131072 nil)) (p (buf-p ab)) (ops (operands k)) (v0 (small-args k p nil))
          (v (pad-lengths v0 ops 0)))
-    (ffi-memset p 0 131072)
+    (ffi-memset p 165 131072)
     (times (i (length ops))
       (if (fx>= i 1)
         (let* ((src (at ops i)) (sp (at v (at src 0))) (sn (* (at v (at src 1)) (at src 2)))
                (on (* (at v 1) 4))
                (go (lambda ((at-p i64) (ok bool)) -> i64
+                     (ffi-memcpy (buf-p old) p 131072)
                      (let ((rc (call! a k (vec-set v 0 at-p) 0.5 2.0)))
                        (must-check! (if ok (fx>= rc 0) (fx= rc -1))
                          (cat (api-name a) " kernel " (str k) " operands 0 and " (str i) " at distance " (str (- at-p sp)) (if ok " accepted" " rejected")))
+                       (if ok 0 (must-check! (ffi-memeq p 0 (buf-p old) 0 131072) "an overlapping call wrote before refusing"))
                        rc))))
           (go (- (+ sp sn) 1) nil)
           (go (+ (- sp on) 1) nil)
@@ -739,9 +916,11 @@
     (if (fx= k (DR))
       (let* ((xp (at v 2)) (xn (* (at v 3) 4)) (mn (at v 5))
              (go2 (lambda ((at-p i64) (ok bool)) -> i64
+                    (ffi-memcpy (buf-p old) p 131072)
                     (let ((rc (call! a k (vec-set v 4 at-p) 0.5 2.0)))
                       (must-check! (if ok (fx>= rc 0) (fx= rc -1))
                         (cat (api-name a) " kernel " (str k) " operands x and mask at distance " (str (- at-p xp)) (if ok " accepted" " rejected")))
+                      (if ok 0 (must-check! (ffi-memeq p 0 (buf-p old) 0 131072) "an overlapping x and mask call wrote before refusing"))
                       rc))))
         (go2 (- (+ xp xn) 1) nil)
         (go2 (+ (- xp mn) 1) nil)
@@ -750,7 +929,130 @@
         (go2 (- xp mn) t)
         0)
       0)
-    (drop! (list ab))))
+    (drop! (list ab old))))
+
+;; Declared spans still matter when n = 0, and every length cap is exact.
+;; Valid empty declared tails and exact caps return 0; overlapping or
+;; wrapping declared tails return -1 over an unchanged nonzero poison.
+(def- declared! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((ab (buf 4096 nil)) (old (buf 4096 nil)) (p (buf-p ab)) (cap 1152921504606846976)
+         (want (lambda ((k i64) (v (vec i64)) (rc i64) (what str)) -> i64
+                 (must-check! (fx= (call! a k v 0.5 2.0) rc) (cat (api-name a) " declared " what)))))
+    (ffi-memset p 165 4096)
+    (ffi-memcpy (buf-p old) p 4096)
+    (want (PH) (vec p 17 0 0 0 0 0 0 0) 0 "empty Philox tail")
+    (want (UN) (vec p 17 0 0 0 0 0 0 0) 0 "empty uniform tail")
+    (want (DR) (vec p 17 (fx+ p 1024) 17 (fx+ p 2048) 17 0 0 0 0 0 0 0) 0 "empty dropout tails")
+    (want (MU) (vec p 17 (fx+ p 1024) 17 0 10007) 0 "empty murmur tails")
+    (want (DR) (vec p 17 p 17 (fx+ p 2048) 17 0 0 0 0 0 0 0) -1 "empty in-place dropout")
+    (want (MU) (vec p 17 p 17 0 10007) -1 "empty in-place murmur")
+    (want (PH) (vec -8 17 0 0 0 0 0 0 0) -1 "empty wrapping Philox span")
+    (want (UN) (vec -8 17 0 0 0 0 0 0 0) -1 "empty wrapping uniform span")
+    (want (DR) (vec p 0 -8 17 (fx+ p 2048) 0 0 0 0 0 0 0 0) -1 "empty wrapping dropout input")
+    (want (MU) (vec p 0 -8 17 0 10007) -1 "empty wrapping features")
+    (must-check! (ffi-memeq p 0 (buf-p old) 0 4096) "an empty or refused declared-span call wrote")
+    (want (PH) (vec 4096 cap 0 0 0 0 0 0 0) 0 "Philox length exactly 2^60")
+    (want (UN) (vec 4096 cap 0 0 0 0 0 0 0) 0 "uniform length exactly 2^60")
+    (want (DR) (vec 4096 cap 1024 0 2048 0 0 0 0 0 0 0 0) 0 "dropout output length exactly 2^60")
+    (want (DR) (vec 1024 0 4096 cap 2048 0 0 0 0 0 0 0 0) 0 "dropout input length exactly 2^60")
+    (want (DR) (vec 1024 0 2048 0 4096 cap 0 0 0 0 0 0 0) 0 "dropout mask length exactly 2^60")
+    (want (MU) (vec 4096 cap 1024 0 0 10007) 0 "murmur output length exactly 2^60")
+    (want (MU) (vec 1024 0 4096 (- cap 1) 0 10007) 0 "murmur features at 2^60 - 1")
+    (want (MU) (vec 1024 0 4096 cap 0 10007) -1 "murmur features at 2^60 overflow the byte span")
+    (drop! (list ab old))))
+
+;; Numerical endpoints and parameter edges with real stream words. Counter
+;; 4779392 with key (1, 2) makes word 0x23, so the uniform value is exactly
+;; zero; counter 1123522 makes 0xffffff66 in lane 3, the largest value below
+;; 1. Both also run four blocks later, where the endpoint sits in the tail.
+(def- boundary! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((ob (buf 256 nil)) (o (buf-p ob)) (xb (buf 256 nil)) (x (buf-p xb)) (mb (buf 64 nil)) (mk (buf-p mb)))
+    (run! a (UN) (ph-args o 33 4779392 0 0 0 1 2) 0.0 0.0 "uniform zero")
+    (must-check! (fx= (bits o 0) 0) "uniform zero is not +0.0")
+    (run! a (UN) (ph-args o 20 4779388 0 0 0 1 2) 0.0 0.0 "uniform tail zero")
+    (must-check! (fx= (bits o 16) 0) "uniform tail zero is not +0.0")
+    (uni-check! o 20 (vec 4779388 0 0 0 1 2) "uniform tail zero" 0)
+    (run! a (UN) (ph-args o 33 1123522 0 0 0 1 2) 0.0 0.0 "uniform maximum")
+    (must-check! (fx= (bits o 3) 1065353215) "uniform maximum is not 1 - 2^-24")
+    (run! a (UN) (ph-args o 20 1123518 0 0 0 1 2) 0.0 0.0 "uniform tail maximum")
+    (must-check! (fx= (bits o 19) 1065353215) "uniform tail maximum is not 1 - 2^-24")
+    (uni-check! o 20 (vec 1123518 0 0 0 1 2) "uniform tail maximum" 0)
+    (times (i 33) (wbits! x i 1065353216))
+    (wbits! x 1 3212836864)
+    (wbits! x 2 1)
+    (wbits! x 17 2147483649)
+    (let ((keeps (vec 0 2147483648 1 8388607 8388608 1065353215 1065353216 1065353217 2139095039 3212836864)))
+      (times (j (length keeps))
+        (let ((keep (f32-bits->f64 (at keeps j))))
+          (run! a (DR) (dr-args o x mk 33 4779392 0 0 0 1 2) keep 2.0 (cat "keep edge " (str (at keeps j))))
+          (dropout-check! x o mk 33 (vec 4779392 0 0 0 1 2) keep 2.0 "keep edge" 0))))
+    (let ((invs (vec 0 2147483648 1 8388607 8388608 3212836864 3221225472 2139095039)))
+      (times (j (length invs))
+        (let ((inv (f32-bits->f64 (at invs j))))
+          (run! a (DR) (dr-args o x mk 33 4779392 0 0 0 1 2) 1.0 inv (cat "scale edge " (str (at invs j))))
+          (dropout-check! x o mk 33 (vec 4779392 0 0 0 1 2) 1.0 inv "scale edge" 0))))
+    (times (i 33) (wbits! x i (at (vec 2139095040 4286578688 2143289344 2139095041) (fxand i 3))))
+    (must-check! (fx= (call! a (DR) (dr-args o x mk 33 0 0 0 0 0 0) 0.0 0.0) 0) "dropped non-finite status")
+    (times (i 33)
+      (must-check! (and (fx= (bits o i) 0) (fx= (ffi-read-u8 mk i) 0)) "a dropped non-finite element was not +0.0"))
+    (must-check! (fx= (call! a (DR) (dr-args o x mk 33 0 0 0 0 0 0) 1.0 0.0) 0) "kept non-finite times zero status")
+    (c-clear 61)
+    (times (i 33)
+      (must-check! (and (fx= (fxand (bits o i) 2139095040) 2139095040)
+                        (not (fx= (fxand (bits o i) 8388607) 0)) (fx= (ffi-read-u8 mk i) 1))
+        "a kept non-finite element times zero was not NaN"))
+    (must-check! (fx= (call! a (DR) (dr-args o x mk 33 0 0 0 0 0 0) 1.0 1.0) 0) "kept non-finite status")
+    (c-clear 61)
+    (must-check! (and (fx= (bits o 0) 2139095040) (fx= (bits o 1) 4286578688)
+                      (fx= (fxand (bits o 2) 2139095040) 2139095040)
+                      (fx= (fxand (bits o 3) 2139095040) 2139095040)) "kept infinity or NaN changed class")
+    (let ((c (vec 4294967429 8589934711 4294967297 12884901893 8589934597 4294967302)))
+      (run! a (PH) (ph-args o 33 (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)) 0.0 0.0 "counter high bits ignored")
+      (gen-check! o 33 c "counter high bits ignored" 0))
+    (let ((fb (buf 512 nil)))
+      (feats! (buf-p fb) 0 33 73)
+      (times (j 3)
+        (let ((nb (at (vec 1 4294967295 4294967296) j)))
+          (run! a (MU) (mu-args o (buf-p fb) 33 nb) 0.0 0.0 "bucket count edge")
+          (mu-check! o (buf-p fb) 33 nb "bucket count edge")))
+      (drop! (list fb)))
+    (drop! (list ob xb mb))))
+
+;; Unaligned operands and a declared tail past n. Every pointer is shifted by
+;; one or three bytes inside its allocation, and sentinels in the declared
+;; tail prove that a longer declaration does not widen the work.
+(def- unaligned! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((n 17) (c (mix-counters 79)) (sent 3735928559) (ob (buf 512 nil)) (xb (buf 512 nil))
+         (mb (buf 128 nil)) (fb (buf 1024 nil)) (o (fx+ (buf-p ob) 1)) (x (fx+ (buf-p xb) 3))
+         (mk (fx+ (buf-p mb) 1)) (f (fx+ (buf-p fb) 3))
+         (poison (lambda () -> i64
+                   (times (i 64) (wbits! o i sent))
+                   (times (i 64) (ffi-write-u8 mk i 170))
+                   0))
+         (tail (lambda ((what str)) -> i64
+                 (times (i 47)
+                   (must-check! (fx= (bits o (fx+ n i)) sent) (cat what " wrote its declared tail")))
+                 0)))
+    (fill! x 0 64 83 2.0)
+    (feats! f 0 64 89)
+    (poison)
+    (run! a (PH) (vec o 64 n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)) 0.0 0.0 "unaligned Philox")
+    (gen-check! o n c "unaligned Philox" 0)
+    (tail "Philox")
+    (poison)
+    (run! a (UN) (vec o 64 n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)) 0.0 0.0 "unaligned uniform")
+    (uni-check! o n c "unaligned uniform" 0)
+    (tail "uniform")
+    (poison)
+    (run! a (DR) (vec o 64 x 64 mk 64 n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)) 0.5 2.0 "unaligned dropout")
+    (dropout-check! x o mk n c 0.5 2.0 "unaligned dropout" 0)
+    (tail "dropout")
+    (times (i 47) (must-check! (fx= (ffi-read-u8 mk (fx+ n i)) 170) "dropout wrote its declared mask tail"))
+    (poison)
+    (run! a (MU) (vec o 64 f 64 n 10007) 0.0 0.0 "unaligned murmur")
+    (mu-check! o f n 10007 "unaligned murmur")
+    (tail "murmur")
+    (drop! (list ob xb mb fb))))
 
 ;; Equality: keep_p set to each of the first few oracle uniforms, so element i
 ;; has u01 == keep_p and must drop. Unit probabilities would miss this. Runs at
@@ -893,10 +1195,71 @@
   (must! (fx= (c-getround) 0) "rounding mode was not restored")
   0)
 
+;; Inexact products in every rounding mode, not just exact ones and zeros.
+;; The oracle narrows the exact f64 product in the live mode, so wide lanes,
+;; the scalar tail and the fallback must all choose the same neighbor. The
+;; glibc values are nearest 0, downward 1024, upward 2048, toward zero 3072.
+(def- rounding-inexact! ((a Api)) -> i64 (!ffi !try !dyn)
+  (let* ((n 65) (xb (buf (fx* n 4) nil)) (ob (buf (fx* n 4) nil)) (mb (buf n nil))
+         (x (buf-p xb)) (o (buf-p ob)) (mk (buf-p mb)) (c (mix-counters 97)) (modes (vec 0 1024 2048 3072)))
+    (fill! x 0 n 101 2.0)
+    (wbits! x 0 2147483648)
+    (wbits! x 1 1)
+    (wbits! x 2 8388607)
+    (wbits! x 3 8388608)
+    (wbits! x 16 1036831949)
+    (wbits! x 64 3187671041)
+    (times (j 4)
+      (with-rounding (at modes j) (lambda () -> i64
+        (run! a (DR) (dr-args o x mk n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)) 0.75 1.1 "inexact rounding")
+        (dropout-check! x o mk n c 0.75 1.1 "inexact rounding" 0)
+        (run! a (UN) (ph-args o 33 4779392 0 0 0 1 2) 0.0 0.0 "rounding uniform zero")
+        (must-check! (fx= (bits o 0) 0) "a rounding mode gave uniform zero a sign bit")
+        (run! a (UN) (ph-args o 33 1123522 0 0 0 1 2) 0.0 0.0 "rounding uniform maximum")
+        (must-check! (fx= (bits o 3) 1065353215) "a rounding mode moved the uniform maximum"))))
+    (drop! (list xb ob mb)))
+  (must! (fx= (c-getround) 0) "rounding mode was not restored")
+  0)
+
+;; A short timed run cannot pass on stale output: every output word starts as
+;; a quiet NaN and every mask byte as 170, the status of every repetition is
+;; checked, and the full result meets the oracle after the clock stops.
+(def- bench-sanity! ((a Api)) -> i64 (!io !ffi !dyn)
+  (let* ((n 4097) (reps 30) (c (mix-counters 103)) (xb (buf (fx* n 4) nil)) (ob (buf (fx* n 4) nil))
+         (mb (buf n nil)) (fb (buf (fx* n 8) nil)) (x (buf-p xb)) (o (buf-p ob)) (mk (buf-p mb)) (f (buf-p fb)))
+    (fill! x 0 n 107 2.0)
+    (feats! f 0 n 109)
+    (times (k 4)
+      (let* ((v (cond ((fx= k (DR)) (dr-args o x mk n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)))
+                      ((fx= k (MU)) (mu-args o f n 10007))
+                      (t (ph-args o n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)))))
+             (want (if (wide? a k v 0.5 2.0) 1 0)))
+        (times (i n) (wbits! o i 2143289344))
+        (ffi-memset mk 170 n)
+        (let* ((t0 (sys-time-ns)))
+          (times (r reps)
+            (must-check! (fx= (call! a k v 0.5 2.0) want) (cat "benchmark sanity kernel " (str k) " status")))
+          (must-check! (fx> (fx- (sys-time-ns) t0) 0) "benchmark sanity clock did not move")
+          (cond ((fx= k (PH)) (gen-check! o n c "benchmark sanity Philox" 0))
+                ((fx= k (UN)) (uni-check! o n c "benchmark sanity uniform" 0))
+                ((fx= k (DR)) (dropout-check! x o mk n c 0.5 2.0 "benchmark sanity dropout" 0))
+                (t (mu-check! o f n 10007 "benchmark sanity murmur")))
+          (if (or (fx= k (UN)) (fx= k (DR)))
+            (times (i n)
+              (must-check! (not (fx= (fxand (bits o i) 2139095040) 2139095040))
+                (cat "benchmark sanity left a non-finite float at " (str i))))
+            0))))
+    (drop! (list xb ob mb fb))))
+
 ;; Run every check on one path of one build.
 (def- check-all! ((a Api)) -> i64 (!io !ffi !try !dyn)
   (lap-checks! a)
+  (signal-probes! a)
   (times (k 4) (arg-checks! a k) (overlap-checks! a k))
+  (declared! a)
+  (boundary! a)
+  (unaligned! a)
+  (guard-edges! a)
   (max-buckets! a)
   (canary! a)
   (kat! a)
@@ -916,6 +1279,8 @@
   (equality! a)
   (negzero! a)
   (rounding-checks! a)
+  (rounding-inexact! a)
+  (bench-sanity! a)
   (print (cat "[PASS] " (api-name a) ": known answers, parity sweeps, guard pages, splits, extremes, arguments and overlaps, FE flags 0"))
   0)
 
@@ -937,7 +1302,8 @@
     (must! (s/contains (step! (list (tools-verify x) "--target" target "--strict-unpriv" "--allow-fp-simd" "--air-file" mir
                                     "--obj-file" obj)) "PASS")
            "alien-ir-verify did not report PASS")
-    (if (equal target "x86-64-none") (must! (equal (s/trim (step! (list (tools-nm x) "-u" obj))) "") "undefined symbols") 0)
+    (must! (equal (s/trim (step! (list (tools-nm x) "-u" obj))) (if (equal target "x86-64-none") "" "w environ"))
+           (cat "unexpected undefined symbols for " target))
     obj))
 
 ;; Link one object into a library with no undefined symbols.
@@ -993,6 +1359,12 @@
         (must! (eq (api-wide a) (and wide (not (equal value "1")))) (cat "ALIEN_NO_AVX512=" (str value) " chose the wrong path"))
         (run! a (PH) (ph-args (buf-p scratch) 0 0 0 0 0 0 0) 0.0 0.0 "switch empty")
         (unload! a)))
+    (let ((a (load-as so "cache" "switch cache" nil)))
+      (with-switch "1" (lambda () -> i64
+        (must! (eq (fx= (call-c-fn (c-fn () -> i64) (entry (api-lib a) "v512_hash_rng_has_avx512")) 1) wide)
+               "changing ALIEN_NO_AVX512 after the probe changed the cached state")
+        (run! a (PH) (ph-args (buf-p scratch) 16 0 0 0 0 0 0) 0.0 0.0 "cached dispatch")))
+      (unload! a))
     (drop! (list scratch))
     (times (i 4)
       (let ((outer (at (vec nil "" "0" "1") i)))
@@ -1058,22 +1430,50 @@
     (list "scan freezes max" "(def- hr-xscan" "(set! mb (if (> b mb) b mb))" "(set! mb mb)")
     (list "narrow midpoint" "(def- hr-narrow" "3.4028235677973366e+38" "3.4028234663852886e+38")
     (list "hr-dropout-wide tail f32-le" "(def- hr-dropout-wide" "(f32-lt u0 keep)" "(f32-le u0 keep)")
-    (list "narrow midpoint le" "(def- hr-narrow" "(f64-lt (f64-abs v)" "(f64-le (f64-abs v)")))
+    (list "narrow midpoint le" "(def- hr-narrow" "(f64-lt (f64-abs v)" "(f64-le (f64-abs v)")
+    (list "count cap low" "(def- hr-count" "1073741824" "1073741823")
+    (list "length cap low" "(def- hr-length" "1152921504606846976" "1152921504606846975")
+    (list "single span wrap" "(def- hr-win" "(u> span (- 0xffffffffffffffff a))" "(u> 0 span)")
+    (list "scan ignores non-finite" "(def- hr-xscan" "(set! bad 1)" "(set! bad 0)")
+    (list "zero keep goes wide" "(def v512_philox_dropout_f32" "(f32-le keep 0.0)" "(f32-lt keep 0.0)")
+    (list "subnormal scale goes wide" "(def- hr-widesafe" "(not (= (bit-and (f32->bits inv) 8388607) 0))" "(= 0 1)")))
 
-;; Plant one fault, and stop if its text is missing.
+;; Plant one fault, and stop if its text is missing. The comment-only
+;; control travels through this same path and changes no code.
 (def- plant ((src str) (f (list str))) -> str
-  (let* ((from (string-find src (nth 1 f) 0)) (old (nth 2 f)) (i (if (fx< from 0) -1 (string-find src old from))))
-    (must! (fx>= i 0) (cat "fault text not found: " (car f)))
-    (cat (sub src 0 i) (nth 3 f) (sub src (fx+ i (len old)) (len src)))))
+  (if (equal (car f) "comment-only noop")
+    (cat src "\n;; Comment-only control.\n")
+    (let* ((from (string-find src (nth 1 f) 0)) (old (nth 2 f)) (i (if (fx< from 0) -1 (string-find src old from))))
+      (must! (fx>= i 0) (cat "fault text not found: " (car f)))
+      (must! (not (equal old (nth 3 f))) (cat "fault is textually empty: " (car f)))
+      (cat (sub src 0 i) (nth 3 f) (sub src (fx+ i (len old)) (len src))))))
 
-;; Compile every mutant. A mutant that does not compile is an error, not a catch.
-;; The verifiers are skipped, so that only the checks in this file can catch one.
-(def- plant-all! ((x Tools) (dir str) (src str) (fs (list (list str))) (i i64) (acc (list str))) -> (list str) (!fs !exec)
+;; Pairwise object comparison. cmp exit 1 means different bytes; any other
+;; result, including a missing file, is a setup failure.
+(def- distinct! ((obj str) (prior (list str))) -> i64 !exec
+  (if (null prior) 0
+    (let ((r (sh/exec-cmd (list "cmp" "-s" obj (car prior)) "")))
+      (must! (fx= (at r 0) 1) (cat "mutant object is not byte-distinct: " obj " and " (car prior)))
+      (distinct! obj (cdr prior)))))
+
+;; Compile every mutant. A mutant that does not compile is an error, not a
+;; catch, and its object must differ byte for byte from the clean object and
+;; from every earlier mutant. The comment-only object must instead be
+;; identical to the clean one. The verifiers are skipped, so that only the
+;; checks in this file can catch a mutant.
+(def- plant-all! ((x Tools) (dir str) (src str) (fs (list (list str))) (i i64) (acc (list str)) (objs (list str)))
+    -> (list str) (!fs !exec)
   (if (null fs) (reverse acc)
-    (let* ((stem (cat dir "/fault" (str i))) (als (cat stem ".als")) (obj (cat stem ".o")))
+    (let* ((stem (cat dir "/fault" (str i))) (als (cat stem ".als")) (obj (cat stem ".o"))
+           (noop (and (not (null (car fs))) (equal (car (car fs)) "comment-only noop"))))
       (write-file als (if (null (car fs)) src (plant src (car fs))))
       (step! (list (tools-alien x) "--file" als "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--out-obj" obj))
-      (plant-all! x dir src (cdr fs) (fx+ i 1) (cons (link! x obj (cat stem ".so")) acc)))))
+      (if noop
+        (must! (fx= (at (sh/exec-cmd (list "cmp" "-s" obj (car objs)) "") 0) 0)
+               "the comment-only control changed the object bytes")
+        (distinct! obj objs))
+      (plant-all! x dir src (cdr fs) (fx+ i 1) (cons (link! x obj (cat stem ".so")) acc)
+                  (if noop objs (cons obj objs))))))
 
 ;; Match a child-output marker only at the start of a line so folder names
 ;; containing marker text (e.g. a TMPDIR named [ALL-PASS] or [CHECK-FAIL])
@@ -1081,13 +1481,15 @@
 (def- line-mark? ((out str) (mark str)) -> bool
   (or (s/starts-with out mark) (s/contains out (cat "\n" mark))))
 
-;; Judge the child runs. The first is the unchanged source, which must pass.
-;; For numerical and contract faults only a line-start [CHECK-FAIL] from a
-;; loaded child counts; a setup failure ([SETUP-FAIL]), exit 139, a timeout
-;; exit 124 and a missing library never count. Only the four wide guard
-;; mutants and the count cap memory outlier may be caught by SIGSEGV (exit
-;; 139, signal 11) after line-start [LOADED] and before any line-start [PASS]
-;; or [ALL-PASS], so a crash after a passing arm never counts.
+;; Judge the child runs. The unchanged source and the comment-only control
+;; must both pass every arm. For numerical and contract faults only a
+;; line-start [CHECK-FAIL] from a loaded child counts; a setup failure
+;; ([SETUP-FAIL]), exit 139, a timeout exit 124 and a missing library never
+;; count. Only the four wide guard mutants and the single-span wrap mutant
+;; may be caught by SIGSEGV (exit 139, signal 11) after line-start [LOADED]
+;; and before any line-start [PASS] or [ALL-PASS], so a crash after a
+;; passing arm never counts. The exact-limit fork probes catch both count
+;; cap mutants cleanly, from either side of 2^30.
 (def- judge! ((fs (list (list str))) (rs (list any)) (caught i64)) -> i64 (!io !dyn)
   (if (null fs)
     caught
@@ -1102,11 +1504,13 @@
            (guard (if (null (car fs)) nil
              (or (equal (car (car fs)) "philox wide guard") (equal (car (car fs)) "uniform wide guard")
                  (equal (car (car fs)) "dropout wide guard") (equal (car (car fs)) "murmur wide guard")
-                 (equal (car (car fs)) "count cap"))))
+                 (equal (car (car fs)) "single span wrap"))))
            (hit (if guard (and loaded segv (not passed) (not any-pass))
              (and loaded checked (not segv) (not (fx= rc 124)) (fx< rc 128) (not (fx= rc 11)) (not passed)))))
-      (if (null (car fs))
-        (must! (fx= rc 0) (cat "the unchanged source failed in a child: " out))
+      (if (or (null (car fs)) (equal (car (car fs)) "comment-only noop"))
+        (progn
+          (must! (and (fx= rc 0) passed) (cat "a control source failed in a child: " out))
+          (if (null (car fs)) 0 (print "[PASS] comment-only noop has identical object bytes and survives both paths")))
         (progn
           (must! (or (fx= rc 0) hit) (cat "unrelated child failure for " (car (car fs)) ": " out))
           (print
@@ -1116,7 +1520,8 @@
                 ((fx= rc 0) "")
                 (guard (cat " (segv, rc " (str rc) ")"))
                 (t ""))))))
-      (judge! (cdr fs) (cdr rs) (if (or (null (car fs)) (fx= rc 0)) caught (fx+ caught 1))))))
+      (judge! (cdr fs) (cdr rs)
+              (if (or (null (car fs)) (equal (car (car fs)) "comment-only noop") (fx= rc 0)) caught (fx+ caught 1))))))
 
 ;; One child process per library, as sh/run-parallel jobs. Each child is bounded
 ;; by a 60 second timeout, and the parent kills the whole group with it.
@@ -1129,14 +1534,80 @@
 ;; suite marker from dlopen failure without LOADED, and judge! must not
 ;; count it as a catch.
 (def- faults! ((x Tools) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try !dyn)
-  (let* ((fs (cons nil (fault-list))) (exe (car (sys-argv))) (sos (plant-all! x dir (read-file (tools-src x)) fs 0 nil))
+  (let* ((fs (cons nil (cons (list "comment-only noop") (fault-list)))) (exe (car (sys-argv)))
+         (sos (plant-all! x dir (read-file (tools-src x)) fs 0 nil nil))
          (n (judge! fs (sh/run-parallel 8 (child-jobs exe sos)) 0)))
     (must! (and (fx>= n 24) (fx= n (length (fault-list)))) (cat "only " (str n) " planted faults caught"))
     (let* ((rs (sh/run-parallel 1 (child-jobs exe (list (cat dir "/nonexistent.so")))))
            (out (cat (at (car rs) 2) (at (car rs) 3))))
       (must! (and (not (s/contains out "[LOADED] ")) (not (s/contains out "[CHECK-FAIL]"))) "a missing library printed LOADED or CHECK-FAIL; judge! would count it"))
-    (print (cat "[PASS] planted faults caught: " (str n) " of " (str n)))
+    (print (cat "[PASS] byte-distinct planted faults caught: " (str n) " of " (str (length (fault-list)))))
     0))
+
+;; ---- Vector witness ----
+
+;; A temporary copy with one atomic counter inside each actual ZMM store.
+;; The counter is reset before every call, so its value is the number of
+;; 16-lane blocks that really ran, not a timing guess or a status echo.
+(def- witness-source ((src str)) -> str
+  (let* ((s1 (plant src (list "philox witness" "(def- hr-philox-wide" "(v512-storeu-i512! dst i (v512-loadu-i512 buf 0))"
+                              "(progn (static-atomic-xadd! test-wide-blocks 1 :relaxed) (v512-storeu-i512! dst i (v512-loadu-i512 buf 0)))")))
+         (s2 (plant s1 (list "uniform witness" "(def- hr-uniform-wide" "(v512-storeu-f32! dst i u01)"
+                             "(progn (static-atomic-xadd! test-wide-blocks 1 :relaxed) (v512-storeu-f32! dst i u01))")))
+         (s3 (plant s2 (list "dropout witness" "(def- hr-dropout-wide" "(v512-storeu-f32! dst i out)"
+                             "(progn (static-atomic-xadd! test-wide-blocks 1 :relaxed) (v512-storeu-f32! dst i out))")))
+         (s4 (plant s3 (list "murmur witness" "(def- hr-murmur-wide" "(v512-storeu-i512! dst i (v512-loadu-i512 buf 0))"
+                             "(progn (static-atomic-xadd! test-wide-blocks 1 :relaxed) (v512-storeu-i512! dst i (v512-loadu-i512 buf 0)))"))))
+    (cat s4
+      "\n;; Test-only block counter, removed with the temporary source.\n(static-i64 test-wide-blocks 0 :atomic)\n"
+      ";; Reset or read the number of executed ZMM blocks.\n"
+      "(def v512_hash_rng_test_blocks ((reset i64)) -> i64\n"
+      "  (if (= reset 1) (static-atomic-store! test-wide-blocks 0))\n"
+      "  (return (static-atomic-load test-wide-blocks)))\n")))
+
+;; Numerical values and exact block counts agree across tile boundaries.
+;; Fifteen elements and the forced fallback must both show zero blocks.
+(def- witness-arm! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((blocks (entry (api-lib a) "v512_hash_rng_test_blocks")) (ns (vec 15 16 17 31 32 33 1025))
+         (c (mix-counters 113)) (xb (buf (fx* 1025 4) nil)) (ob (buf (fx* 1025 4) nil))
+         (mb (buf 1025 nil)) (fb (buf (fx* 1025 8) nil)) (x (buf-p xb)) (o (buf-p ob)) (mk (buf-p mb)) (f (buf-p fb)))
+    (fill! x 0 1025 127 2.0)
+    (feats! f 0 1025 131)
+    (times (k 4)
+      (times (e (length ns))
+        (let* ((n (at ns e))
+               (v (cond ((fx= k (DR)) (dr-args o x mk n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5)))
+                        ((fx= k (MU)) (mu-args o f n 10007))
+                        (t (ph-args o n (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5))))))
+          (call-c-fn (c-fn (i64) -> i64) blocks 1)
+          (run! a k v 0.5 2.0 "vector witness")
+          (cond ((fx= k (PH)) (gen-check! o n c "vector witness Philox" 0))
+                ((fx= k (UN)) (uni-check! o n c "vector witness uniform" 0))
+                ((fx= k (DR)) (dropout-check! x o mk n c 0.5 2.0 "vector witness dropout" 0))
+                (t (mu-check! o f n 10007 "vector witness murmur")))
+          (let ((got (call-c-fn (c-fn (i64) -> i64) blocks 0)) (want (if (api-wide a) (fx/ n 16) 0)))
+            (must-check! (fx= got want)
+              (cat (api-name a) " kernel " (str k) " at n=" (str n) " ran " (str got) " ZMM blocks, want " (str want)))))))
+    (drop! (list xb ob mb fb))))
+
+;; Build the instrumented copy once at -O2. The fallback always runs; the
+;; wide arm runs whenever this suite selected the AVX-512 path.
+(def- witness! ((x Tools) (dir str) (wide bool)) -> i64 (!io !fs !fs-ro !exec !ffi !try !dyn)
+  (let* ((als (cat dir "/witness.als")) (obj (cat dir "/witness.o")))
+    (write-file als (witness-source (read-file (tools-src x))))
+    (step! (list (tools-alien x) "--file" als "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--allow-static-mut" "--verify-ir" "--ir-verify-bin" (tools-verify x) "--out-obj" obj))
+    (let ((so (link! x obj (cat dir "/witness.so"))))
+      (let ((off (load-as so "off" "witness fallback" "1")))
+        (witness-arm! off)
+        (unload! off))
+      (if wide
+        (let ((on (load-as so "on" "witness AVX-512" nil)))
+          (must! (api-wide on) "the witness library chose the fallback on an AVX-512 host")
+          (witness-arm! on)
+          (unload! on))
+        0)
+      (print "[PASS] atomic ZMM block counts and values at n=15,16,17,31,32,33,1025")
+      0)))
 
 ;; ---- Entry ----
 
@@ -1253,15 +1724,40 @@
          (masks (vec (buf-p (nth 0 mbs)) (buf-p (nth 1 mbs)) (buf-p (nth 2 mbs)) (buf-p (nth 3 mbs))))
          (verify (lambda () -> i64
                    (sample-check! j (at outs 0) (at masks 0))
+                   (sample-check! j (at outs 1) (at masks 1))
+                   (sample-check! j (at outs 3) (at masks 3))
                    (same-f32! (at outs 0) (at outs 1) n (cat (job-label j) ": 8 threads differ from 1"))
                    (same-f32! (at outs 2) (at outs 3) n (cat (job-label j) ": 8 fallback threads differ from 1"))
-                   (same-f32! (at outs 0) (at outs 2) n (cat (job-label j) ": paths disagree")))))
+                   (same-f32! (at outs 0) (at outs 2) n (cat (job-label j) ": paths disagree"))
+                   (if (fx= (job-k j) (DR))
+                     (times (i n)
+                       (let ((b0 (ffi-read-u8 (at masks 0) i)) (b1 (ffi-read-u8 (at masks 1) i))
+                             (b2 (ffi-read-u8 (at masks 2) i)) (b3 (ffi-read-u8 (at masks 3) i)))
+                         (must-check! (fx= b0 b1) (cat (job-label j) ": 8-thread AVX-512 mask differs at " (str i)))
+                         (must-check! (fx= b2 b3) (cat (job-label j) ": 8-thread fallback mask differs at " (str i)))
+                         (must-check! (fx= b0 b2) (cat (job-label j) ": AVX-512 and fallback masks differ at " (str i)))))
+                     0)
+                   (cond ((or (fx= (job-k j) (UN)) (fx= (job-k j) (DR)))
+                          (times (i n) (must-check! (not (fx= (fxand (bits (at outs 0) i) 2139095040) 2139095040))
+                                         (cat (job-label j) ": non-finite output at " (str i)))))
+                         ((fx= (job-k j) (MU))
+                          (times (i n) (must-check! (fx< (bits (at outs 0) i) (at (job-v j) 5))
+                                         (cat (job-label j) ": bucket out of range at " (str i)))))
+                         (t 0))))
+         (poison (lambda () -> i64
+                   (times (arm 4)
+                     (ffi-memset (at outs arm) 255 (fx* n 4))
+                     (ffi-memset (at masks arm) 170 n))
+                   0)))
+    (poison)
     (times (arm 4) (job! (at apis (fx/ arm 2)) (at pools (fxand arm 1)) j (at outs arm) (at masks arm) 1))
     (sample-check! j (at outs 2) (at masks 2))
     (verify)
     (let* ((warm (lambda ((arm i64)) -> i64
                    (calibrate (job! (at apis (fx/ arm 2)) (at pools (fxand arm 1)) j (at outs arm) (at masks arm) 3))))
-           (ts (rounds apis pools j outs masks (vec (warm 0) (warm 1) (warm 2) (warm 3)) 0 (vec nil nil nil nil)))
+           (reps (vec (warm 0) (warm 1) (warm 2) (warm 3)))
+           (_poison (poison))
+           (ts (rounds apis pools j outs masks reps 0 (vec nil nil nil nil)))
            (ns (lambda ((arm i64)) -> f64 (median (at ts arm) nil)))
            (rate (lambda ((w i64) (arm i64)) -> str (dec2 (f64/ (f64 w) (ns arm)))))
            (row (lambda ((arm i64)) -> str
@@ -1374,6 +1870,7 @@
     (level! x dir "-Os" wide)
     (let ((so (level! x dir "-O2" wide)))
       (switch-checks! so (car cpu))
+      (witness! x dir wide)
       (if (and wide (equal (env-value "ALIEN_V512_HASH_RNG_FAULTS") "1")) (faults! x dir) 0)
       (if (and wide (equal (env-value "ALIEN_V512_HASH_RNG_BENCH") "1")) (bench-all! so (cdr cpu)) 0))
     (print "[PASS] simd_v512_hash_rng")
