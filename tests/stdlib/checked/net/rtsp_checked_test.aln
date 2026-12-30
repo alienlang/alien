@@ -1,0 +1,1301 @@
+;;; RTSP checked codec suite: interleaved binary frames, RTSP/1.0 and 2.0 requests and responses,
+;;; smuggling refusals with exact offsets, header-iterator parity, transactional emitters, forged
+;;; metadata, byte sweeps, stress shapes, timed workloads and zero-GC probes. Every table case also
+;;; runs behind sentinel bytes with sentinels past its end, so an absolute offset can't drift quietly.
+(import rtsp_checked :as r)
+
+;; Stop with a named difference.
+(def- ck ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name " got=" (str got) " want=" (str want)))))
+;; Stop unless the claim holds.
+(def- yes ((name str) (v bool)) -> i64 (if v 0 (error name)))
+;; Copy string bytes into a buffer at p.
+(def- put-str ((s str) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str s (fx+ i 1) (u8-vec-set out (fx+ p i) (byte s i)) p)))
+;; The bytes of a string alone.
+(def- bytes ((s str)) -> !u8-vec (put-str s 0 (u8-vec-make (len s) 0) 0))
+;; Copy a span between buffers in one tail loop.
+(def- copy-to ((src &u8-vec) (i i64) (e i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i e) out (copy-to src (fx+ i 1) e (u8-vec-set out p (u8-vec-ref src i)) (fx+ p 1))))
+;; A template behind st sentinel bytes, with three more past its end.
+(def- frame ((b &u8-vec) (st i64) (pad i64)) -> !u8-vec
+  (copy-to b 0 (u8-vec-len b) (u8-vec-make (fx+ st (fx+ (u8-vec-len b) 3)) pad) st))
+;; Two templates back to back, for binary bodies and mixed streams.
+(def- join2 ((a &u8-vec) (b &u8-vec)) -> !u8-vec
+  (copy-to b 0 (u8-vec-len b)
+           (copy-to a 0 (u8-vec-len a) (u8-vec-make (fx+ (u8-vec-len a) (u8-vec-len b)) 0) 0)
+           (u8-vec-len a)))
+;; A string repeated n times by halving.
+(def- rep ((s str) (n i64)) -> str
+  (if (fx<= n 0) "" (let ((h (rep s (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 0) "" s)))))
+;; One byte as a string, for sweeps that need bytes no literal should carry.
+(def- chr ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+;; True when a byte span holds only v.
+(def- all? ((b &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (cond ((fx>= i e) t) ((not (fx= (u8-vec-ref b i) v)) nil) (t (all? b (fx+ i 1) e v))))
+;; True when metadata slots [i..e) hold only v.
+(def- mall? ((m &i64-vec) (i i64) (e i64) (v i64)) -> bool
+  (cond ((fx>= i e) t) ((not (fx= (i64-vec-ref m i) v)) nil) (t (mall? m (fx+ i 1) e v))))
+;; True when a buffer holds a string at p.
+(def- text? ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
+  (cond ((fx>= i (len s)) t)
+        ((not (fx= (u8-vec-ref b (fx+ p i)) (byte s i))) nil)
+        (t (text? b p s (fx+ i 1)))))
+;; Slots that carry absolute positions, so a shifted case shifts exactly these.
+(def- absolute? ((i i64)) -> bool
+  (or (fx= i 1) (and (fx>= i 5) (fx<= i 9)) (and (fx>= i 14) (fx<= i 17))))
+;; Compare all 18 metadata slots against a table, shifting absolute positions by st.
+(def- slots ((m &i64-vec) (want (list i64)) (st i64) (i i64)) -> i64
+  (if (fx>= i 18) 0
+    (let ((w (nth i want)))
+      (progn (ck (cat "slot " (str i) " rc " (str (nth 0 want))) (r/rtsp-meta-get m i)
+                 (if (and (absolute? i) (fx>= w 0)) (fx+ w st) w))
+             (ck (cat "raw slot " (str i)) (i64-vec-ref m i)
+                 (if (and (absolute? i) (fx>= w 0)) (fx+ w st) w))
+             (slots m want st (fx+ i 1))))))
+;; One placed case, with poisoned metadata whose two tail slots must survive untouched.
+(def- case-at ((b &u8-vec) (exact bool) (f i64) (ml i64) (mh i64) (mb i64) (want (list i64))
+               (st i64) (pad i64)) -> i64
+  (let* ((buf (frame b st pad)) (e (fx+ st (u8-vec-len b)))
+         ((m !i64-vec) (if exact (r/rtsp-validate-range buf st e f ml mh mb (i64-vec-make 20 77))
+                         (r/rtsp-stream-validate-range buf st e f ml mh mb (i64-vec-make 20 77)))))
+    (progn (slots m want st 0) (ck "meta tail" (i64-vec-ref m 18) 77)
+           (ck "meta tail 2" (i64-vec-ref m 19) 77))))
+;; A case at the buffer start and behind sentinels of two different kinds.
+(def- case3 ((b &u8-vec) (exact bool) (f i64) (ml i64) (mh i64) (mb i64) (want (list i64))) -> i64
+  (progn (case-at b exact f ml mh mb want 0 65) (case-at b exact f ml mh mb want 3 10)
+         (case-at b exact f ml mh mb want 5 36)))
+;; The metadata a failure must leave: rc, offset and completed headers, nothing else.
+(def- err ((rc i64) (off i64) (n i64)) -> (list i64)
+  (list rc off n -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+;; An exact-mode case with roomy budgets.
+(def- vx ((b &u8-vec) (f i64) (want (list i64))) -> i64 (case3 b t f 100000 100 1000 want))
+;; An exact-mode failure with roomy budgets.
+(def- bad ((b &u8-vec) (rc i64) (off i64) (n i64)) -> i64 (vx b 0 (err rc off n)))
+;; An exact-mode failure under chosen flags.
+(def- badf ((b &u8-vec) (f i64) (rc i64) (off i64) (n i64)) -> i64 (vx b f (err rc off n)))
+;; An exact-mode failure under chosen budgets.
+(def- badb ((b &u8-vec) (f i64) (ml i64) (mh i64) (mb i64) (rc i64) (off i64) (n i64)) -> i64
+  (case3 b t f ml mh mb (err rc off n)))
+;; A streaming failure under chosen flags and budgets.
+(def- bads ((b &u8-vec) (f i64) (ml i64) (mh i64) (mb i64) (rc i64) (off i64) (n i64)) -> i64
+  (case3 b nil f ml mh mb (err rc off n)))
+;; The rc of a lone exact validation, for sweeps where only acceptance matters.
+(def- rc-of ((b &u8-vec) (f i64)) -> i64
+  (r/rtsp-meta-get (r/rtsp-validate-range b 0 (u8-vec-len b) f 100000 100 1000 (r/rtsp-meta-new)) 0))
+
+;; Whole messages with every slot pinned: binary, both versions, bodies, empty reason, tabs,
+;; leading zeros, the CSeq ceiling and a token method full of punctuation.
+(def- accepts () -> i64
+  (progn
+    (vx (bytes "OPTIONS rtsp://x/y RTSP/1.0\r\nCSeq: 2\r\n\r\n") 0
+        (list 0 -1 1 1 1 40 29 40 40 40 0 2 -1 -1 0 7 8 18))
+    (vx (bytes "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Length: 3\r\n\r\nabc") 0
+        (list 0 -1 2 2 1 50 17 47 47 50 3 2 200 -1 13 15 -1 -1))
+    (vx (bytes "DESCRIBE * RTSP/2.0\r\n\r\n") 1
+        (list 0 -1 0 1 2 23 21 23 23 23 0 -1 -1 -1 0 8 9 10))
+    (vx (u8-vec-from-list (list 36 5 0 3 1 2 3)) 0
+        (list 0 -1 0 0 0 7 -1 -1 4 7 3 -1 -1 5 -1 -1 -1 -1))
+    (vx (bytes "PLAY rtsp://x RTSP/1.0\r\ncSeQ:\t0007 \t\r\nX-A:  b c \r\nContent-Length:0\r\n\r\n") 6
+        (list 0 -1 3 1 1 70 24 70 70 70 0 7 -1 -1 0 4 5 13))
+    (vx (bytes "RTSP/2.0 599 X\r\n\r\n") 1
+        (list 0 -1 0 2 2 18 16 18 18 18 0 -1 599 -1 13 14 -1 -1))
+    (vx (bytes "OPTIONS * RTSP/1.0\r\nCSeq: 4294967295\r\n\r\n") 12
+        (list 0 -1 1 1 1 40 20 40 40 40 0 4294967295 -1 -1 0 7 8 9))
+    (vx (bytes "!#$%&'*+-.^_`|~0Az rtsp://x/%20?a=b RTSP/1.0\r\n\r\n") 0
+        (list 0 -1 0 1 1 48 46 48 48 48 0 -1 -1 -1 0 18 19 35))
+    (vx (bytes "RTSP/1.0 100 Continue\r\nX:\r\nY: \t \r\nZ: a\tb c\r\n\r\n") 0
+        (list 0 -1 3 2 1 46 23 46 46 46 0 -1 100 -1 13 21 -1 -1))
+    (vx (join2 (bytes "ANNOUNCE rtsp://x RTSP/1.0\r\nContent-Length: 5\r\n\r\n$")
+               (u8-vec-from-list (list 13 10 0 255))) 0
+        (list 0 -1 1 1 1 54 28 49 49 54 5 -1 -1 -1 0 8 9 17))
+    (vx (u8-vec-from-list (list 36 255 0 0)) 0
+        (list 0 -1 0 0 0 4 -1 -1 4 4 0 -1 -1 255 -1 -1 -1 -1))
+    (vx (bytes "RTSP/1.0 200 OK \t\r\n\r\n") 0
+        (list 0 -1 0 2 1 21 19 21 21 21 0 -1 200 -1 13 17 -1 -1))
+    (vx (bytes "PLAY_NOTIFY rtsp://x RTSP/2.0\r\nCSeq: 0\r\n\r\n") 7
+        (list 0 -1 1 1 2 42 31 42 42 42 0 0 -1 -1 0 11 12 20))
+    ;; The same RTSP/1.0 message still passes when 2.0 is also allowed.
+    (ck "v1 under v2 flag" (rc-of (bytes "PLAY * RTSP/1.0\r\n\r\n") 1) 0)
+    (ck "response v1 under v2" (rc-of (bytes "RTSP/1.0 200 OK\r\n\r\n") 1) 0)
+    0))
+
+;; Every standard method under the strict flag, in both versions.
+(def- methods-loop ((xs (list str))) -> i64
+  (if (null xs) 0
+    (progn
+      (ck (cat "method " (car xs)) (rc-of (bytes (cat (car xs) " rtsp://x RTSP/1.0\r\nCSeq: 1\r\n\r\n")) 6) 0)
+      (ck (cat "method v2 " (car xs)) (rc-of (bytes (cat (car xs) " rtsp://x RTSP/2.0\r\nCSeq: 1\r\n\r\n")) 7) 0)
+      (methods-loop (cdr xs)))))
+;; The twelve names, plus near misses the strict flag must refuse and the loose mode must accept.
+(def- methods () -> i64
+  (progn
+    (methods-loop (list "DESCRIBE" "ANNOUNCE" "GET_PARAMETER" "OPTIONS" "PAUSE" "PLAY" "RECORD"
+                        "REDIRECT" "SETUP" "SET_PARAMETER" "TEARDOWN" "PLAY_NOTIFY"))
+    (badf (bytes "play * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+    (badf (bytes "PLAYS * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+    (badf (bytes "PLA * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+    (badf (bytes "PLAY_NOTIFYX * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+    (badf (bytes "GET-PARAMETER * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+    (badf (bytes "X-CUSTOM * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+    (ck "custom loose" (rc-of (bytes "X-CUSTOM * RTSP/1.0\r\n\r\n") 0) 0)
+    (ck "rtsp method" (rc-of (bytes "RTSP * RTSP/1.0\r\n\r\n") 0) 0)
+    (ck "dollar in method" (rc-of (bytes "A$B * RTSP/1.0\r\n\r\n") 0) 0)
+    0))
+
+;; Start-line refusals, each with its exact byte: framing first, then tokens, single spaces,
+;; the version in both directions, and the star policy.
+(def- start-errors () -> i64
+  (progn
+    (bad (bytes "") -3 0 0)
+    (bad (bytes "\r\n\r\n") -6 0 0)
+    (bad (bytes "\n") -5 0 0)
+    (bad (bytes "PLAY * RTSP/1.0\n\r\n") -5 15 0)
+    (bad (bytes "PLAY * RTSP/1.0\rX\r\n\r\n") -5 15 0)
+    (bad (bytes "PLAY * RTSP/1.0\r") -2 16 0)
+    (bad (bytes "PLAY * RTSP/1.0") -2 15 0)
+    (bad (bytes " PLAY * RTSP/1.0\r\n\r\n") -6 0 0)
+    (bad (bytes "\tPLAY * RTSP/1.0\r\n\r\n") -6 0 0)
+    (bad (bytes "PLAY\r\n\r\n") -6 4 0)
+    (bad (bytes "PLAY\tu RTSP/1.0\r\n\r\n") -6 4 0)
+    (bad (bytes "PLAY  * RTSP/1.0\r\n\r\n") -6 5 0)
+    (bad (bytes "PL/Y * RTSP/1.0\r\n\r\n") -6 2 0)
+    (bad (bytes "PL(Y * RTSP/1.0\r\n\r\n") -6 2 0)
+    (bad (bytes "PLAY *\r\n\r\n") -6 6 0)
+    (bad (bytes "PLAY *  RTSP/1.0\r\n\r\n") -6 7 0)
+    (bad (bytes "PLAY *\tRTSP/1.0\r\n\r\n") -6 6 0)
+    (bad (bytes "PLAY * RTSP/1.0 \r\n\r\n") -6 15 0)
+    (bad (bytes "PLAY * RTSP/1.0X\r\n\r\n") -6 15 0)
+    (bad (bytes "PLAY * RTSP/2.0\r\n\r\n") -6 12 0)
+    (badf (bytes "PLAY * RTSP/3.0\r\n\r\n") 1 -6 12 0)
+    (badf (bytes "PLAY * RTSP/0.0\r\n\r\n") 1 -6 12 0)
+    (bad (bytes "PLAY * RTSP/1.1\r\n\r\n") -6 14 0)
+    (bad (bytes "PLAY * RTSP/10.0\r\n\r\n") -6 13 0)
+    (bad (bytes "PLAY * RTSP/1,0\r\n\r\n") -6 13 0)
+    (bad (bytes "PLAY * rtsp/1.0\r\n\r\n") -6 7 0)
+    (bad (bytes "PLAY * RTSQ/1.0\r\n\r\n") -6 10 0)
+    (bad (bytes "PLAY * RTSP1.0\r\n\r\n") -6 11 0)
+    (bad (bytes "PLAY * HTTP/1.1\r\n\r\n") -6 7 0)
+    (bad (bytes "PLAY * RTSP/\r\n\r\n") -6 12 0)
+    (bad (bytes "PLAY * RTSP/1\r\n\r\n") -6 13 0)
+    (bad (bytes "PLAY * RTSP/1.\r\n\r\n") -6 14 0)
+    (badf (bytes "PLAY * RTSP/1.0\r\n\r\n") 8 -6 5 0)
+    (ck "star loose" (rc-of (bytes "PLAY * RTSP/1.0\r\n\r\n") 0) 0)
+    (ck "star inside uri" (rc-of (bytes "PLAY rtsp://x/a*b RTSP/1.0\r\n\r\n") 8) 0)
+    ;; A bare LF later in the line outranks a bad method earlier in it, by design.
+    (bad (bytes "PL/Y u\n") -5 6 0)
+    0))
+
+;; Response start lines: the status range at both edges, digit shapes, separators and controls.
+(def- response-errors () -> i64
+  (progn
+    (bad (bytes "RTSP/2.0 200 OK\r\n\r\n") -6 5 0)
+    (bad (bytes "RTSP/1.0 099 Low\r\n\r\n") -6 9 0)
+    (bad (bytes "RTSP/1.0 600 High\r\n\r\n") -6 9 0)
+    (bad (bytes "RTSP/1.0 000 Zero\r\n\r\n") -6 9 0)
+    (bad (bytes "RTSP/1.0 999 Last\r\n\r\n") -6 9 0)
+    (bad (bytes "RTSP/1.0 99 Short\r\n\r\n") -6 11 0)
+    (bad (bytes "RTSP/1.0 2000 Long\r\n\r\n") -6 12 0)
+    (bad (bytes "RTSP/1.0 2A0 Bad\r\n\r\n") -6 10 0)
+    (bad (bytes "RTSP/1.0 A00 Bad\r\n\r\n") -6 9 0)
+    (bad (bytes "RTSP/1.0 20A Bad\r\n\r\n") -6 11 0)
+    (bad (bytes "RTSP/1.0 200\r\n\r\n") -6 12 0)
+    (bad (bytes "RTSP/1.0  200 OK\r\n\r\n") -6 9 0)
+        (bad (bytes "RTSP/1.0\t200 OK\r\n\r\n") -6 8 0)
+    (bad (bytes "RTSP/1.0 200\tOK\r\n\r\n") -6 12 0)
+    (bad (bytes (cat "RTSP/1.0 200 O" (chr 1) "K\r\n\r\n")) -6 14 0)
+    (bad (bytes (cat "RTSP/1.0 200 O" (chr 127) "K\r\n\r\n")) -6 14 0)
+    (bad (bytes (cat "RTSP/1.0 200 O" (chr 128) "K\r\n\r\n")) -6 14 0)
+    (bad (bytes (cat "RTSP/1.0 200 " (chr 31) "K\r\n\r\n")) -6 13 0)
+    (bad (bytes "RTSP/\r\n\r\n") -6 5 0)
+    (bad (bytes "RTSP/1.0\r\n\r\n") -6 8 0)
+    (bad (bytes "RTSP/1.0 2\r\n\r\n") -6 10 0)
+    (bad (bytes "RTSP/1.0 20\r\n\r\n") -6 11 0)
+    (bad (bytes "RTSP/1.1 200 OK\r\n\r\n") -6 7 0)
+    (ck "status 100" (rc-of (bytes "RTSP/1.0 100 X\r\n\r\n") 0) 0)
+    (ck "status 599" (rc-of (bytes "RTSP/1.0 599 X\r\n\r\n") 0) 0)
+    (ck "status 101" (rc-of (bytes "RTSP/1.0 101 X\r\n\r\n") 0) 0)
+    0))
+
+;; Build a buffer from a string, raw bytes and another string.
+(def- around ((a str) (xs (list i64)) (z str)) -> !u8-vec
+  (join2 (join2 (bytes a) (u8-vec-from-list xs)) (bytes z)))
+;; One UTF-8 sequence in a 2.0 reason and a 2.0 header value, plus both writers.
+(def- utf8-case ((xs (list i64)) (ok bool)) -> i64
+  (let* ((reason (around "RTSP/2.0 200 Caf" xs "\r\nCSeq: 1\r\n\r\n"))
+         (header (around "PLAY rtsp://x RTSP/2.0\r\nX-Name: Caf" xs "\r\n\r\n"))
+         (src (around "X Caf" xs "")) (n (u8-vec-len src)))
+    (progn
+      (ck "utf8 reason" (rc-of reason 1) (if ok 0 -6))
+      (ck "utf8 header" (rc-of header 1) (if ok 0 -8))
+      (yes "utf8 status emit" (fx= (if (fx> (r/rtsp-emit-status-line-check src 2 n 2 200 1 1000 80 0) 0) 1 0)
+                                   (if ok 1 0)))
+      (yes "utf8 header emit" (fx= (if (fx> (r/rtsp-emit-header-check src 0 1 2 n 2 1 1000 100 80 0) 0) 1 0)
+                                   (if ok 1 0))))))
+;; Every sequence in a list under one expectation.
+(def- utf8-loop ((xs (list (list i64))) (ok bool)) -> i64
+  (if (null xs) 0 (progn (utf8-case (car xs) ok) (utf8-loop (cdr xs) ok))))
+;; Version-specific text and CSeq grammar, with the exact review triggers pinned.
+(def- versions () -> i64
+  (progn
+    (badf (bytes "OPTIONS rtsp://x RTSP/2.0\r\nCSeq: 1000000000\r\n\r\n") 1 -10 42 0)
+    (badf (bytes "OPTIONS rtsp://x RTSP/2.0\r\nCSeq: 0000000001\r\n\r\n") 1 -10 42 0)
+    (ck "v2 cseq nine" (rc-of (bytes "OPTIONS rtsp://x RTSP/2.0\r\nCSeq: 999999999\r\n\r\n") 1) 0)
+    (ck "v2 cseq zeros nine" (rc-of (bytes "OPTIONS rtsp://x RTSP/2.0\r\nCSeq: 000000001\r\n\r\n") 1) 0)
+    (ck "v1 cseq ten" (rc-of (bytes "OPTIONS rtsp://x RTSP/1.0\r\nCSeq: 1000000000\r\n\r\n") 0) 0)
+    (ck "v1 cseq zeros" (rc-of (bytes "OPTIONS rtsp://x RTSP/1.0\r\nCSeq: 0000000001\r\n\r\n") 0) 0)
+    (ck "v2 cseq emit ten" (r/rtsp-emit-header-check (bytes "CSeq 0000000001") 0 4 5 15 2 1 1000 100 40 0) -10)
+    (ck "v2 cseq emit nine" (r/rtsp-emit-header-check (bytes "CSeq 999999999") 0 4 5 14 2 1 1000 100 40 0) 17)
+    (ck "v2 cseq state" (r/rtsp-header-get
+          (r/rtsp-header-next-range (bytes "OPTIONS rtsp://x RTSP/2.0\r\n\r\n") 0 29 27 1 1000000000 -1 2 1 1000 10 100 (r/rtsp-header-new)) 0) -1)
+    (parity0 (bytes "OPTIONS rtsp://x RTSP/2.0\r\nCSeq: 0000000001\r\n\r\n") 1)
+    (parity0 (around "PLAY rtsp://x RTSP/2.0\r\nX-Name: Caf" (list 195 169) "\r\nCSeq: 1\r\n\r\n") 1)
+    (utf8-loop (list (list 195 169) (list 194 128) (list 223 191) (list 226 130 172)
+                     (list 224 160 128) (list 237 159 191) (list 238 128 128) (list 239 191 191)
+                     (list 240 159 152 128) (list 240 144 128 128) (list 244 143 191 191)) t)
+    (utf8-loop (list (list 192 175) (list 193 191) (list 224 128 128) (list 224 159 191)
+                     (list 237 160 128) (list 237 191 191) (list 240 128 128 128) (list 240 143 191 191)
+                     (list 244 144 128 128) (list 245 128 128 128) (list 128) (list 191)
+                     (list 195) (list 226 130) (list 240 159 152) (list 195 40) (list 226 130 40) (list 240 159 152 40)
+                     (list 254) (list 255)) nil)
+    (ck "v1 utf8 reason" (rc-of (around "RTSP/1.0 200 Caf" (list 195 169) "\r\n\r\n") 0) 0)
+    (ck "v1 utf8 header" (rc-of (around "PLAY * RTSP/1.0\r\nX: Caf" (list 195 169) "\r\n\r\n") 0) 0)
+    (ck "v1 utf8 bad reason" (rc-of (around "RTSP/1.0 200 Caf" (list 195 40) "\r\n\r\n") 0) -6)
+    (ck "v1 utf8 bad header" (rc-of (around "PLAY * RTSP/1.0\r\nX: Caf" (list 195 40) "\r\n\r\n") 0) -8)
+    (yes "v1 utf8 status emit" (fx> (r/rtsp-emit-status-line-check (around "Caf" (list 195 169) "") 0 5 1 200 0 1000 80 0) 0))
+    (yes "v1 utf8 header emit" (fx> (r/rtsp-emit-header-check (around "X Caf" (list 195 169) "") 0 1 2 7 1 0 1000 100 80 0) 0))
+    (ck "v2 reason two spaces" (rc-of (bytes "RTSP/2.0 200  OK\r\nCSeq: 1\r\n\r\n") 1) 0)
+    (ck "v2 reason tab" (rc-of (bytes "RTSP/2.0 200 \tOK\r\nCSeq: 1\r\n\r\n") 1) 0)
+    (ck "v2 reason only space" (rc-of (bytes "RTSP/2.0 200  \r\nCSeq: 1\r\n\r\n") 1) 0)
+    (badf (bytes "RTSP/2.0 200 \r\nCSeq: 1\r\n\r\n") 1 -6 13 0)
+    (ck "v1 reason empty" (rc-of (bytes "RTSP/1.0 200 \r\n\r\n") 0) 0)
+    (ck "v1 reason two spaces" (rc-of (bytes "RTSP/1.0 200  OK\r\n\r\n") 0) 0)
+    (ck "v2 empty reason emit" (r/rtsp-emit-status-line-check (bytes "") 0 0 2 200 1 1000 40 0) -6)
+    (ck "v2 space reason emit" (r/rtsp-emit-status-line-check (bytes " OK") 0 3 2 200 1 1000 40 0) 18)
+    (yes "v2 reason bytes" (text? (r/rtsp-emit-status-line-into (u8-vec-make 30 170) 0 (bytes " OK") 0 3 2 200 1 1000)
+                                  0 "RTSP/2.0 200  OK\r\n" 0))
+    0))
+
+;; One URI in a request of this version and in the request writer. Exact validation, streaming
+;; and both emitter routes must agree, and a refusal can't touch the destination.
+(def- uri-case-v ((uri str) (ver i64) (ok bool)) -> i64
+  (let* ((src (bytes (cat "OPTIONS " uri)))
+         (msg (bytes (cat "OPTIONS " uri (if (fx= ver 2) " RTSP/2.0\r\nCSeq: 1\r\n\r\n"
+                                           " RTSP/1.0\r\nCSeq: 1\r\n\r\n"))))
+         (f (if (fx= ver 2) 5 4)))
+    (progn
+      (ck (cat "uri " uri) (rc-of msg f) (if ok 0 -6))
+      (ck (cat "uri stream " uri)
+          (r/rtsp-meta-get (r/rtsp-stream-validate-range msg 0 (u8-vec-len msg) f 100000 100 1000
+                                                         (r/rtsp-meta-new)) 0)
+          (if ok 0 -6))
+      (yes (cat "uri emit " uri)
+           (fx= (if (fx> (r/rtsp-emit-request-line-check src 0 7 8 (u8-vec-len src) ver f 1000 300 0) 0) 1 0)
+                (if ok 1 0)))
+      (yes (cat "uri emit dst " uri)
+           (let (((dst !u8-vec) (r/rtsp-emit-request-line-into (u8-vec-make 300 170) 0 src 0 7 8
+                                                               (u8-vec-len src) ver f 1000)))
+             (if ok (text? dst 0 "OPTIONS " 0) (all? dst 0 300 170)))))))
+;; The common case: a 2.0 request.
+(def- uri-case ((uri str) (ok bool)) -> i64 (uri-case-v uri 2 ok))
+;; Every URI in a list under one expectation.
+(def- uri-loop ((xs (list str)) (ok bool)) -> i64
+  (if (null xs) 0 (progn (uri-case (car xs) ok) (uri-loop (cdr xs) ok))))
+;; Real RTSP request URIs and the shapes that merely look like them.
+(def- uris () -> i64
+  (progn
+    (uri-loop (list "*" "rtsp://x" "rtsp://x/" "rtsps://host.example:554/path"
+                    "RTSP://X" "RtSpS://x"
+                    "rtsp://[::1]/x" "rtsp://[2001:db8::1]:554"
+                    "rtsp://[::ffff:192.0.2.1]/" "rtsp://[1:2:3:4:5:6:7:8]" "rtsp://[::]"
+                    "rtsp://[1::]" "rtsp://x/%20%41" "rtsp://x?x=1" "rtsp://x/a:b@c"
+                    "rtsp://x." "rtsp://a-b.c-d" "rtsp://x:65535" "rtsp://x:00554"
+                    "rtsp://x/p?a?b/c" "rtsp://x/p?" "rtsp://x//a" "rtsp://x/!$&'()*+,;=~_.-"
+                    "rtsp://127.0.0.1" "rtsp://x/caf%C3%A9" "rtsp://x_y/path"
+                    "rtsp://%65xample.com/path" "rtsp://_x" "rtsp://-x" "rtsp://x-" "rtsp://x.123"
+                    "rtsp://x..y" "rtsp://x!$&'()*+,;=y/p" "rtsp://~x") t)
+    ;; RTSP/1.0 keeps the rtspu transport that 2.0 gives up; userinfo belongs in both.
+    (uri-case-v "rtspu://192.168.0.1:8554/stream?x=1&y=%2F" 1 t)
+    (uri-case-v "rtspu://x/a" 1 t)
+    (uri-case-v "rtsp://user:pass@host/path" 1 t)
+    (uri-case-v "rtsp://user@host/path" 1 t)
+    (uri-case "rtspu://x/a" t)
+    (uri-case "RTSPU://x/a" t)
+    (uri-case "rtsp://user:pass@host/path" t)
+    (uri-case "rtsp://user@host/path" t)
+    (ck "v2 userinfo size" (r/rtsp-emit-request-line-check (bytes "OPTIONS rtsp://user@host/path") 0 7 8 29 2 1 1000 300 0) 40)
+    (ck "v2 password size" (r/rtsp-emit-request-line-check (bytes "OPTIONS rtsp://user:pass@host/path") 0 7 8 34 2 1 1000 300 0) 45)
+    ;; Numeric hosts that aren't dotted quads are still reg-names in 2.0, and none of them is a
+    ;; hostname or an address in 1.0.
+    (uri-case "rtsp://[v1.a]" t)
+    (uri-case "rtsp://[vF.a:b]:554/p" t)
+    (uri-case "rtsp://[v.a]" nil)
+    (uri-case "rtsp://[v1.]" nil)
+    (uri-case-v "rtsp://[v1.a]" 1 nil)
+    (uri-case "rtsp://123/path" t)
+    (uri-case "rtsp://1.2.3/path" t)
+    (uri-case "rtsp://123./path" t)
+    (uri-case "rtsp://999.1.1.1" t)
+    (uri-case "rtsp://1.2.3.4.5" t)
+    (uri-case "rtsp://01.2.3.4" t)
+    (uri-case-v "rtsp://123/path" 1 nil)
+    (uri-case-v "rtsp://1.2.3/path" 1 nil)
+    (uri-case-v "rtsp://999.1.1.1" 1 nil)
+    (uri-case-v "rtsp://x_y/path" 1 nil)
+    (uri-case-v "rtsp://-x/path" 1 nil)
+    (uri-case-v "rtsp://%65xample.com/path" 1 nil)
+    (uri-case-v "rtsp://host.example:554/path" 1 t)
+    (uri-case-v "rtsp://192.168.0.1:8554/stream" 1 t)
+    (uri-case-v "rtsp://[::1]/x" 1 t)
+    (uri-loop (list "**" "u" "/path" "rtsp:x" "rtsp:/x" "rtsp:///x" "http://x" "rtspx://x"
+                    "rts://x" "rtsp://x/%ZZ" "rtsp://x/%2" "rtsp://x/%" "rtsp://x/%2G"
+                    "rtsp://x/#fragment" "rtsp://x/p?y#frag" "rtsp://x#f/p" "rtsp://x/<a>"
+                    "rtsp://x/\"a\"" "rtsp://x/{a}" "rtsp://x/a|b" "rtsp://x/a\\b" "rtsp://x/a^b"
+                    "rtsp://x/a`b" "rtsp://x/a b"
+                    "rtsp://[::1" "rtsp://[::1]x"
+                    "rtsp://[1:2:3]" "rtsp://[1::2::3]" "rtsp://[12345::]" "rtsp://[:::]"
+                    "rtsp://x:0" "rtsp://x:65536" "rtsp://x:abc" "rtsp://x:"
+                    "rtsp://x:55a" "rtsp://x:1:2" "rtsp://user@/p" "rtsp://x:99999999999"
+                    "rtsp://[1:2:3:4:5:6:7:8:9]" "rtsp://[::ffff:999.1.1.1]" "rtsp://x/%Z1" "rtsp://x/%1Z" "rtsp:abcx" "rtsp://%ZZ@x" "rtsp://a<b@x" "rtsp://%2/p" "rtsp://%ZZ/p" "rtsp://[1::2:3:4:5:6:7:8]") nil)
+    (uri-case (cat "rtsp://" (rep "a" 64)) t)
+    (uri-case (cat "rtsp://" (rep "a" 63)) t)
+    ;; The 253-byte hostname limit excludes the root dot, so a rooted name may run to 254.
+    (let* ((h253 (cat (rep "a" 63) "." (rep "b" 63) "." (rep "c" 63) "." (rep "d" 61)))
+           (h254 (cat (rep "a" 63) "." (rep "b" 63) "." (rep "c" 63) "." (rep "d" 62))))
+      (progn
+        (uri-case-v (cat "rtsp://" h253 "/path") 1 t)
+        (uri-case-v (cat "rtsp://" h253 "./path") 1 t)
+        (uri-case-v (cat "rtsp://" h254 "/path") 1 nil)
+        (uri-case-v (cat "rtsp://" h254 "./path") 1 nil)
+        (uri-case-v (cat "rtsp://" (rep "a" 64) "/path") 1 nil)
+        (ck "hostname 253 size" (r/rtsp-emit-request-line-check
+              (bytes (cat "OPTIONS rtsp://" h253 "/path")) 0 7 8 273 1 4 1000 300 0) 284)
+        (ck "hostname rooted size" (r/rtsp-emit-request-line-check
+              (bytes (cat "OPTIONS rtsp://" h253 "./path")) 0 7 8 274 1 4 1000 300 0) 285)))
+    (ck "v2 header flag" (r/rtsp-emit-header-check (bytes "X y") 0 1 2 3 2 0 1000 100 40 0) -6)
+    0))
+
+;; The smuggling table: duplicates in any case, folding, space before the colon, controls,
+;; and decimals that carry signs, junk or one digit too many.
+(def- header-errors () -> i64
+  (progn
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: 1\r\nCSeq: 2\r\n\r\n") -9 26 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: 1\r\ncseq: 2\r\n\r\n") -9 26 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSEQ: 1\r\nCSeq: junk\r\n\r\n") -9 26 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\nX: y\r\nCSeq: 1\r\nCsEq: 1\r\n\r\n") -9 32 2)
+    (bad (bytes "PLAY * RTSP/1.0\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n") -11 36 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\ncontent-length: 0\r\nCONTENT-LENGTH: 9x\r\n\r\n") -11 36 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq : 1\r\n\r\n") -8 21 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq\t: 1\r\n\r\n") -8 21 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\n CSeq: 1\r\n\r\n") -8 17 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\n\tCSeq: 1\r\n\r\n") -8 17 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nX: y\r\n folded\r\n\r\n") -8 23 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\n: 1\r\n\r\n") -8 17 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq\r\n\r\n") -8 21 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq/1: 1\r\n\r\n") -8 21 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq@1: 1\r\n\r\n") -8 21 0)
+    (bad (bytes (cat "PLAY * RTSP/1.0\r\nX: a" (chr 0) "b\r\n\r\n")) -8 21 0)
+    (bad (bytes (cat "PLAY * RTSP/1.0\r\nX: a" (chr 31) "b\r\n\r\n")) -8 21 0)
+    (bad (bytes (cat "PLAY * RTSP/1.0\r\nX: a" (chr 127) "b\r\n\r\n")) -8 21 0)
+    (bad (bytes (cat "PLAY * RTSP/1.0\r\nX: a" (chr 128) "b\r\n\r\n")) -8 21 0)
+    (bad (bytes (cat "PLAY * RTSP/1.0\r\nX: a" (chr 255) "b\r\n\r\n")) -8 21 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nX: a\n\r\n") -5 21 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nX: a\rY\r\n\r\n") -5 21 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: -1\r\n\r\n") -10 23 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: +1\r\n\r\n") -10 23 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: 1a\r\n\r\n") -10 24 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: 1 2\r\n\r\n") -10 24 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq:\r\n\r\n") -10 22 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq:  \r\n\r\n") -10 24 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: 4294967296\r\n\r\n") -10 32 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: 99999999999\r\n\r\n") -10 32 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: 42949672950\r\n\r\n") -10 33 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nContent-Length: -0\r\n\r\n") -12 33 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nContent-Length: 3.0\r\n\r\n") -12 34 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nContent-Length: 0x3\r\n\r\n") -12 34 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nContent-Length: 3;\r\n\r\n") -12 34 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nContent-Length:\r\n\r\n") -12 32 0)
+    (badf (bytes "PLAY * RTSP/1.0\r\n\r\n") 4 -10 17 0)
+    (badf (bytes "PLAY * RTSP/1.0\r\nX: y\r\n\r\n") 4 -10 23 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\nContent-Length: 5\r\n\r\nab") -2 40 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\nContent-Length: 3\r\n\r\nab") -2 40 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\nContent-Length: 2\r\n\r\nabc") -13 40 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\nX: y\r\n") -2 23 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\nX: y\r\n\r") -2 24 1)
+    (bad (bytes "PLAY * RTSP/1.0\r\n\r\nX") -13 19 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\n") -2 17 0)
+    ;; Near-miss names are ordinary headers, duplicates and all.
+    (ck "cseq2 ordinary" (rc-of (bytes "PLAY * RTSP/1.0\r\nCSeq2: junk\r\nCSeq2: junk\r\n\r\n") 0) 0)
+    (ck "cl near miss" (rc-of (bytes "PLAY * RTSP/1.0\r\nContent-Lengthx: 9\r\nContent-Lengthx: 9\r\n\r\n") 0) 0)
+    (ck "cse ordinary" (rc-of (bytes "PLAY * RTSP/1.0\r\nCSe: -1\r\n\r\n") 4) -10)
+    (ck "leading zeros cseq" (rc-of (bytes (cat "PLAY * RTSP/1.0\r\nCSeq: " (rep "0" 40) "7\r\n\r\n")) 4) 0)
+    (ck "leading zeros over" (rc-of (bytes (cat "PLAY * RTSP/1.0\r\nCSeq: " (rep "0" 40) "4294967296\r\n\r\n")) 4) -10)
+    0))
+
+;; Budgets at their edges, in both modes. The budget outranks truncation when a declared
+;; length breaks both, and a streaming scan stops at the budget rather than the buffer.
+(def- budgets () -> i64
+  (let ((m (bytes "PLAY * RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 3\r\n\r\nabc"))
+        (r (bytes "PLAY * RTSP/1.0\r\nContent-Length: 9\r\n\r\nab")))
+    (progn
+      (badb m 0 49 10 10 -4 0 0)
+      (bads m 0 49 10 10 -4 0 2)
+      (bads m 0 10 10 10 -4 0 0)
+      (bads m 0 16 10 10 -4 0 0)
+      (bads m 0 17 10 10 -4 0 0)
+      (bads m 0 18 10 10 -4 0 0)
+      (bads m 0 45 10 10 -4 0 2)
+      (case3 m nil 0 50 10 10 (list 0 -1 2 1 1 50 17 47 47 50 3 1 -1 -1 0 4 5 6))
+      (badb m 0 1000 1 10 -7 26 1)
+      (badb m 0 1000 0 10 -7 17 0)
+      (badb m 0 1000 10 2 -12 42 1)
+      (case3 m t 0 1000 2 3 (list 0 -1 2 1 1 50 17 47 47 50 3 1 -1 -1 0 4 5 6))
+      (badb (bytes "PLAY * RTSP/1.0\r\nContent-Length: 1\r\n\r\nx") 0 1000 10 0 -12 33 0)
+      (ck "zero body zero budget" (r/rtsp-meta-get
+            (r/rtsp-validate-range (bytes "PLAY * RTSP/1.0\r\nContent-Length: 0\r\n\r\n")
+                                   0 38 0 1000 10 0 (r/rtsp-meta-new)) 0) 0)
+      (ck "no headers zero budget" (r/rtsp-meta-get
+            (r/rtsp-validate-range (bytes "PLAY * RTSP/1.0\r\n\r\n") 0 19 0 1000 0 0 (r/rtsp-meta-new)) 0) 0)
+      (bads r 0 40 10 100 -4 0 1)
+      (bads r 0 100 10 100 -2 40 1)
+      ;; A folded line past the header budget still reads as folding, not as the budget.
+      (badb (bytes "PLAY * RTSP/1.0\r\nX: y\r\n z\r\n\r\n") 0 1000 1 10 -8 23 1)
+      (bads (bytes "PLAY * RTSP/1.0\r\n\r\nTAIL") 0 18 10 10 -4 0 0)
+      ;; The scan stops at the budget itself: a bare LF one byte past it can't change the answer.
+      (bads (bytes "PLAY * RTSP/1.0\r\nX: a\n\r\n") 0 21 10 10 -4 0 0)
+      (bads (bytes "PLAY * RTSP/1.0\r\nX: a\n\r\n") 0 22 10 10 -5 21 0)
+      (case3 (bytes "PLAY * RTSP/1.0\r\n\r\nTAIL") nil 0 19 10 10
+             (list 0 -1 0 1 1 19 17 19 19 19 0 -1 -1 -1 0 4 5 6))
+      0)))
+
+;; Binary framing: short headers, declared lengths, the budget, trailing bytes, and the
+;; empty stream that a caller loops on.
+(def- binary () -> i64
+  (progn
+    (bad (u8-vec-from-list (list 36)) -2 1 0)
+    (bad (u8-vec-from-list (list 36 1)) -2 2 0)
+    (bad (u8-vec-from-list (list 36 1 0)) -2 3 0)
+    (bads (u8-vec-from-list (list 36 1 0 3 1 2 3)) 0 6 10 10 -4 0 0)
+    (bads (u8-vec-from-list (list 36 1 0 3 1 2)) 0 6 10 10 -4 0 0)
+    (bads (u8-vec-from-list (list 36 1 0 3 1 2)) 0 100 10 10 -2 6 0)
+    (bads (u8-vec-from-list (list 36 1 0 0)) 0 3 10 10 -4 0 0)
+    (bads (u8-vec-from-list (list 36 1)) 0 3 10 10 -4 0 0)
+    (bad (u8-vec-from-list (list 36 1 0 1 9 9)) -13 5 0)
+    (case3 (u8-vec-from-list (list 36 1 0 1 9 9)) nil 0 100 10 10
+           (list 0 -1 0 0 0 5 -1 -1 4 5 1 -1 -1 1 -1 -1 -1 -1))
+    (bads (join2 (u8-vec-from-list (list 36 1 255 255)) (bytes "xxxxxxxxxx")) 0 100 10 10 -4 0 0)
+    (bads (join2 (u8-vec-from-list (list 36 1 255 255)) (bytes "xxxxxxxxxx")) 0 100000 10 10 -2 14 0)
+    (case3 (bytes "") nil 0 0 10 10 (list 1 -1 0 -1 -1 0 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+    (bads (bytes "X") 0 0 10 10 -4 0 0)
+    (badb (bytes "X") 0 0 10 10 -4 0 0)
+    ;; A payload that looks exactly like a text message stays payload.
+    (ck "payload is opaque" (rc-of (join2 (u8-vec-from-list (list 36 0 0 19))
+                                          (bytes "PLAY * RTSP/1.0\r\n\r\n")) 0) 0)
+    0))
+
+;; Compare all 12 header-item slots against a table.
+(def- islots ((m &i64-vec) (want (list i64)) (i i64)) -> i64
+  (if (fx>= i 12) 0
+    (progn (ck (cat "item slot " (str i)) (r/rtsp-header-get m i) (nth i want))
+           (ck (cat "item raw " (str i)) (i64-vec-ref m i) (nth i want))
+           (islots m want (fx+ i 1)))))
+;; The index after the first CRLF, found the simple way because parity samples start cleanly.
+(def- first-line-next ((b &u8-vec) (i i64)) -> i64
+  (if (fx= (u8-vec-ref b i) 13) (fx+ i 2) (first-line-next b (fx+ i 1))))
+;; The version a clean start line declares, found by looking for the literal itself.
+(def- version-of ((b &u8-vec) (i i64)) -> i64
+  (cond ((fx> (fx+ i 8) (u8-vec-len b)) 1)
+        ((text? b i "RTSP/2.0" 0) 2)
+        (t (version-of b (fx+ i 1)))))
+;; Walk the iterator to its end and hold it against the validator: the same status, offset and
+;; completed count on failure, and the same count, body span and CSeq when the message is whole.
+(def- parity-loop ((b &u8-vec) (e i64) (f i64) (ml i64) (mh i64) (mb i64) (m &i64-vec)
+                   (cursor i64) (count i64) (cseq i64) (cl i64) (item !i64-vec)) -> i64
+  (let* (((it !i64-vec) (r/rtsp-header-next-range b 0 e cursor count cseq cl (version-of b 0) f ml mh mb item))
+         (rc (r/rtsp-header-get it 0)))
+    (cond ((fx= rc 0)
+           (progn (ck "parity count grows" (r/rtsp-header-get it 2) (fx+ count 1))
+                  (yes "parity cursor grows" (fx> (r/rtsp-header-get it 7) cursor))
+                  (parity-loop b e f ml mh mb m (r/rtsp-header-get it 7) (r/rtsp-header-get it 2)
+                               (r/rtsp-header-get it 8) (r/rtsp-header-get it 9) it)))
+          ((fx= rc 1)
+           (progn (ck "parity ok" (r/rtsp-meta-get m 0) 0)
+                  (ck "parity count" (r/rtsp-header-get it 2) (r/rtsp-meta-get m 2))
+                  (ck "parity headers end" (r/rtsp-header-get it 10) (r/rtsp-meta-get m 7))
+                  (ck "parity next" (r/rtsp-header-get it 11) (r/rtsp-meta-get m 5))
+                  (ck "parity body start" (r/rtsp-header-get it 10) (r/rtsp-meta-get m 8))
+                  (ck "parity body end" (r/rtsp-header-get it 11) (r/rtsp-meta-get m 9))
+                  (ck "parity cseq" (r/rtsp-header-get it 8) (r/rtsp-meta-get m 11))
+                  (ck "parity length" (if (fx< (r/rtsp-header-get it 9) 0) 0 (r/rtsp-header-get it 9))
+                      (r/rtsp-meta-get m 10))))
+          (t (progn (ck "parity rc" rc (r/rtsp-meta-get m 0))
+                    (ck "parity offset" (r/rtsp-header-get it 1) (r/rtsp-meta-get m 1))
+                    (ck "parity failed count" (r/rtsp-header-get it 2) (r/rtsp-meta-get m 2)))))))
+;; One parity sample in streaming mode, which is the mode the iterator's end call describes.
+(def- parity ((b &u8-vec) (f i64) (ml i64) (mh i64) (mb i64)) -> i64
+  (let (((m !i64-vec) (r/rtsp-stream-validate-range b 0 (u8-vec-len b) f ml mh mb (r/rtsp-meta-new))))
+    (parity-loop b (u8-vec-len b) f ml mh mb m (first-line-next b 0) 0 -1 -1 (r/rtsp-header-new))))
+;; Parity with roomy budgets.
+(def- parity0 ((b &u8-vec) (f i64)) -> i64 (parity b f 100000 100 1000))
+
+;; Exact items, trimmed values and all, then parity over clean messages and every header failure.
+(def- iterator () -> i64
+  (let* ((h (bytes "PLAY rtsp://x RTSP/1.0\r\ncSeQ:\t0007 \t\r\nX-A:  b c \r\nEmpty:\r\nContent-Length: 3\r\n\r\nabc"))
+         ((a !i64-vec) (r/rtsp-header-next-range h 0 82 24 0 -1 -1 1 6 1000 10 100 (i64-vec-make 14 77))))
+    (progn
+      (islots a (list 0 -1 1 24 28 30 34 38 7 -1 -1 -1) 0)
+      (ck "item tail" (i64-vec-ref a 12) 77)
+      (let* (((b !i64-vec) (r/rtsp-header-next-range h 0 82 38 1 7 -1 1 6 1000 10 100 a)))
+        (progn (islots b (list 0 -1 2 38 41 44 47 50 7 -1 -1 -1) 0)
+               (yes "trimmed value" (text? h 44 "b c" 0))
+               (let* (((c !i64-vec) (r/rtsp-header-next-range h 0 82 50 2 7 -1 1 6 1000 10 100 b)))
+                 (progn (islots c (list 0 -1 3 50 55 56 56 58 7 -1 -1 -1) 0)
+                        (let* (((d !i64-vec) (r/rtsp-header-next-range h 0 82 58 3 7 -1 1 6 1000 10 100 c)))
+                          (progn (islots d (list 0 -1 4 58 72 74 75 77 7 3 -1 -1) 0)
+                                 (islots (r/rtsp-header-next-range h 0 82 77 4 7 3 1 6 1000 10 100 d)
+                                         (list 1 -1 4 -1 -1 -1 -1 79 7 3 79 82) 0)))))))
+      ;; A colon ends the name rather than joining it, which the item span proves directly.
+      (islots (r/rtsp-header-next-range (bytes "P * RTSP/1.0\r\nA:B: y\r\n\r\n") 0 23 14 0 -1 -1
+                                        1 0 1000 10 100 (r/rtsp-header-new))
+              (list 0 -1 1 14 15 16 20 22 -1 -1 -1 -1) 0)
+      (parity0 h 6)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\n\r\n") 0)
+      (parity0 (bytes "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Length: 3\r\n\r\nabcTAIL") 0)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\nCSeq: 1\r\ncseq: 2\r\n\r\n") 0)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\nContent-Length: 0\r\nCONTENT-LENGTH: 0\r\n\r\n") 0)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\n folded\r\n\r\n") 0)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\nCSeq : 1\r\n\r\n") 0)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\nCSeq: 4294967296\r\n\r\n") 0)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\nContent-Length: 3;\r\n\r\n") 0)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\nX: y\r\n\r\n") 4)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\nX: a\n\r\n") 0)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\nX: y\r\n") 0)
+      (parity0 (bytes "PLAY * RTSP/1.0\r\nContent-Length: 5\r\n\r\nab") 0)
+      (parity (bytes "PLAY * RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 3\r\n\r\nabc") 0 49 10 10)
+      (parity (bytes "PLAY * RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 3\r\n\r\nabc") 0 1000 1 10)
+      (parity (bytes "PLAY * RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 3\r\n\r\nabc") 0 1000 10 2)
+      (parity (bytes "PLAY * RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 3\r\n\r\nabc") 0 30 10 10)
+      (parity (bytes "PLAY * RTSP/1.0\r\nContent-Length: 9\r\n\r\nab") 0 40 10 100)
+      0)))
+
+;; Iterator states no honest item could have produced, plus short items and bad windows.
+(def- iterator-state () -> i64
+  (let ((h (bytes "PLAY * RTSP/1.0\r\nCSeq: 1\r\n\r\n")) (want (list -1 -1 0 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+    (progn
+      (islots (r/rtsp-header-next-range h 0 28 -1 0 -1 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 29 0 -1 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 5 28 4 0 -1 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 11 -1 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 -1 -1 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 0 1 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 0 -1 3 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 1 1 3 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 1 -2 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 1 4294967296 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 1 -1 101 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 1 -1 -2 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 0 -1 -1 1 16 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 29 17 0 -1 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 0 -1 -1 1 0 -1 10 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 0 -1 -1 1 0 1000 -1 100 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 17 0 -1 -1 1 0 1000 10 -1 (r/rtsp-header-new)) want 0)
+      (islots (r/rtsp-header-next-range h 0 28 1152921504606846975 0 -1 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+      (yes "short item" (mall? (r/rtsp-header-next-range h 0 28 17 0 -1 -1 1 0 1000 10 100 (i64-vec-make 11 5)) 0 11 -1))
+      ;; The edges of honest state still work, and a cursor past the budget reads as the budget.
+      (ck "cseq ceiling state" (r/rtsp-header-get
+            (r/rtsp-header-next-range h 0 28 26 1 4294967295 -1 1 0 1000 10 100 (r/rtsp-header-new)) 0) 1)
+      (ck "cursor at end" (r/rtsp-header-get
+            (r/rtsp-header-next-range h 0 28 28 0 -1 -1 1 0 1000 10 100 (r/rtsp-header-new)) 0) -2)
+      (islots (r/rtsp-header-next-range h 0 28 26 1 1 -1 1 0 20 10 100 (r/rtsp-header-new))
+              (list -4 0 1 -1 -1 -1 -1 -1 1 -1 -1 -1) 0)
+      0)))
+
+;; Canonical output byte for byte, with sentinels on both sides of the write.
+(def- emit-ok () -> i64
+  (let* ((src (bytes "PLAY rtsp://x"))
+         ((a !u8-vec) (r/rtsp-emit-request-line-into (u8-vec-make 40 170) 2 src 0 4 5 13 1 6 1000))
+         ((b !u8-vec) (r/rtsp-emit-status-line-into (u8-vec-make 40 170) 2 (bytes "OK") 0 2 2 205 1 1000))
+         ((c !u8-vec) (r/rtsp-emit-header-into (u8-vec-make 40 170) 2 (bytes "CSeq 42") 0 4 5 7 1 0 1000 100))
+         ((d !u8-vec) (r/rtsp-emit-header-into (u8-vec-make 20 170) 2 (bytes "Empty") 0 5 5 5 1 0 1000 100))
+         ((e !u8-vec) (r/rtsp-emit-interleaved-into (u8-vec-make 20 170) 2
+                                                    (u8-vec-from-list (list 0 13 10 255)) 0 4 255 1000)))
+    (progn
+      (ck "request size" (r/rtsp-emit-request-line-check src 0 4 5 13 1 6 1000 40 2) 24)
+      (yes "request text" (text? a 2 "PLAY rtsp://x RTSP/1.0\r\n" 0))
+      (yes "request sentinels" (and (all? a 0 2 170) (all? a 26 40 170)))
+      (ck "status size" (r/rtsp-emit-status-line-check (bytes "OK") 0 2 2 205 1 1000 40 2) 17)
+      (yes "status text" (text? b 2 "RTSP/2.0 205 OK\r\n" 0))
+      (yes "status sentinels" (and (all? b 0 2 170) (all? b 19 40 170)))
+      (yes "empty reason" (text? (r/rtsp-emit-status-line-into (u8-vec-make 20 170) 0 (bytes "") 0 0 1 100 0 1000)
+                                 0 "RTSP/1.0 100 \r\n" 0))
+      (yes "status 599" (text? (r/rtsp-emit-status-line-into (u8-vec-make 20 170) 0 (bytes "X") 0 1 1 599 0 1000)
+                               0 "RTSP/1.0 599 X\r\n" 0))
+      (ck "header size" (r/rtsp-emit-header-check (bytes "CSeq 42") 0 4 5 7 1 0 1000 100 40 2) 10)
+      (yes "header text" (text? c 2 "CSeq: 42\r\n" 0))
+      (ck "empty header size" (r/rtsp-emit-header-check (bytes "Empty") 0 5 5 5 1 0 1000 100 20 2) 8)
+      (yes "empty header canonical" (and (text? d 2 "Empty:\r\n" 0) (all? d 10 20 170)))
+      (ck "frame size" (r/rtsp-emit-interleaved-check (u8-vec-from-list (list 0 13 10 255)) 0 4 255 1000 20 2) 8)
+      (yes "frame bytes" (and (fx= (u8-vec-ref e 2) 36) (fx= (u8-vec-ref e 3) 255)
+                              (fx= (u8-vec-ref e 4) 0) (fx= (u8-vec-ref e 5) 4)
+                              (fx= (u8-vec-ref e 6) 0) (fx= (u8-vec-ref e 9) 255) (all? e 10 20 170)))
+      ;; The length really is big-endian: 300 payload bytes read 1, 44.
+      (let (((g !u8-vec) (r/rtsp-emit-interleaved-into (u8-vec-make 304 170) 0 (u8-vec-make 300 65) 0 300 3 1000)))
+        (yes "frame be length" (and (fx= (u8-vec-ref g 2) 1) (fx= (u8-vec-ref g 3) 44) (all? g 4 304 65))))
+      (ck "cseq ceiling emit" (r/rtsp-emit-header-check (bytes "CSeq 4294967295") 0 4 5 15 1 0 1000 100 40 0) 18)
+      (ck "cl at budget" (r/rtsp-emit-header-check (bytes "Content-Length 100") 0 14 15 18 1 0 1000 100 40 0) 21)
+      (ck "v2 request" (r/rtsp-emit-request-line-check src 0 4 5 13 2 1 1000 40 0) 24)
+      0)))
+
+;; Every refusal leaves the destination exactly as it found it, and the O(1) size refusals
+;; outrank content the codec has not scanned yet.
+(def- emit-refusals () -> i64
+  (let ((src (bytes "PLAY rtsp://x")) (bad (bytes "PL/Y rtsp://x")))
+    (progn
+      (yes "bad method untouched" (all? (r/rtsp-emit-request-line-into (u8-vec-make 40 170) 2 bad 0 4 5 13 1 0 1000) 0 40 170))
+      (yes "strict method untouched" (all? (r/rtsp-emit-request-line-into (u8-vec-make 40 170) 2 (bytes "CUSTOM *") 0 6 7 8 1 2 1000) 0 40 170))
+      (yes "star untouched" (all? (r/rtsp-emit-request-line-into (u8-vec-make 40 170) 2 (bytes "PLAY *") 0 4 5 6 1 8 1000) 0 40 170))
+      (yes "v2 flag untouched" (all? (r/rtsp-emit-request-line-into (u8-vec-make 40 170) 2 src 0 4 5 13 2 0 1000) 0 40 170))
+      (yes "small dst untouched" (all? (r/rtsp-emit-request-line-into (u8-vec-make 20 170) 2 src 0 4 5 13 1 0 1000) 0 20 170))
+      (yes "budget untouched" (all? (r/rtsp-emit-request-line-into (u8-vec-make 40 170) 2 src 0 4 5 13 1 0 23) 0 40 170))
+      (yes "bad status untouched" (all? (r/rtsp-emit-status-line-into (u8-vec-make 40 170) 2 (bytes "OK") 0 2 1 600 0 1000) 0 40 170))
+      (yes "bad reason untouched" (all? (r/rtsp-emit-status-line-into (u8-vec-make 40 170) 2 (bytes (cat "O" (chr 1) "K")) 0 3 1 200 0 1000) 0 40 170))
+      (yes "bad header untouched" (all? (r/rtsp-emit-header-into (u8-vec-make 40 170) 2 (bytes "CSeq 1a") 0 4 5 7 1 0 1000 100) 0 40 170))
+      (yes "bad frame untouched" (all? (r/rtsp-emit-interleaved-into (u8-vec-make 40 170) 2 src 0 13 256 1000) 0 40 170))
+      (ck "budget before content" (r/rtsp-emit-request-line-check bad 0 4 5 13 1 0 23 40 0) -4)
+      (ck "capacity before content" (r/rtsp-emit-request-line-check bad 0 4 5 13 1 0 1000 20 0) -14)
+      (ck "budget before capacity" (r/rtsp-emit-request-line-check src 0 4 5 13 1 0 23 20 0) -4)
+      (ck "wp eats room" (r/rtsp-emit-request-line-check src 0 4 5 13 1 0 1000 25 2) -14)
+      (ck "exact room" (r/rtsp-emit-request-line-check src 0 4 5 13 1 0 24 26 2) 24)
+      (ck "payload ceiling" (r/rtsp-emit-interleaved-check (u8-vec-make 65535 1) 0 65535 0 100000 100000 0) 65539)
+      (ck "payload past ceiling" (r/rtsp-emit-interleaved-check (u8-vec-make 65536 1) 0 65536 0 1 1 0) -15)
+      (ck "frame budget" (r/rtsp-emit-interleaved-check src 0 13 0 16 100 0) -4)
+      (ck "frame capacity" (r/rtsp-emit-interleaved-check src 0 13 0 1000 16 0) -14)
+      0)))
+
+;; Grammar refusals from each writer, including trimmed values and decimal headers.
+(def- emit-grammar () -> i64
+  (let ((s (bytes "PLAY rtsp://x")))
+    (progn
+      (ck "dollar method" (r/rtsp-emit-request-line-check (bytes "$PLAY *") 0 5 6 7 1 0 1000 40 0) -6)
+      (ck "empty method" (r/rtsp-emit-request-line-check s 0 0 5 13 1 0 1000 40 0) -6)
+      (ck "empty uri" (r/rtsp-emit-request-line-check s 0 4 5 5 1 0 1000 40 0) -6)
+      (ck "uri space" (r/rtsp-emit-request-line-check (bytes "PLAY a b") 0 4 5 8 1 0 1000 40 0) -6)
+      (ck "uri control" (r/rtsp-emit-request-line-check (bytes (cat "PLAY a" (chr 1) "b")) 0 4 5 8 1 0 1000 40 0) -6)
+      (ck "uri high" (r/rtsp-emit-request-line-check (bytes (cat "PLAY a" (chr 128) "b")) 0 4 5 8 1 0 1000 40 0) -6)
+      (ck "status low" (r/rtsp-emit-status-line-check (bytes "OK") 0 2 1 99 0 1000 40 0) -6)
+      (ck "status tab reason" (r/rtsp-emit-status-line-check (bytes "\tOK") 0 3 1 200 0 1000 40 0) 18)
+      (ck "reason control" (r/rtsp-emit-status-line-check (bytes (cat "O" (chr 127) "K")) 0 3 1 200 0 1000 40 0) -6)
+      (ck "reason trailing ok" (r/rtsp-emit-status-line-check (bytes "OK \t") 0 4 1 200 0 1000 40 0) 19)
+      (ck "empty name" (r/rtsp-emit-header-check s 0 0 5 13 1 0 1000 100 40 0) -8)
+      (ck "name colon" (r/rtsp-emit-header-check (bytes "X: y") 0 2 3 4 1 0 1000 100 40 0) -8)
+      (ck "name space" (r/rtsp-emit-header-check (bytes "X y z") 0 3 4 5 1 0 1000 100 40 0) -8)
+      (ck "value leading" (r/rtsp-emit-header-check (bytes "X  y") 0 1 2 4 1 0 1000 100 40 0) -8)
+      (ck "value trailing" (r/rtsp-emit-header-check (bytes "X y ") 0 1 2 4 1 0 1000 100 40 0) -8)
+      (ck "value tab edge" (r/rtsp-emit-header-check (bytes "X y\t") 0 1 2 4 1 0 1000 100 40 0) -8)
+      (ck "value control" (r/rtsp-emit-header-check (bytes (cat "X a" (chr 0) "b")) 0 1 2 5 1 0 1000 100 40 0) -8)
+      (ck "value inside tab" (r/rtsp-emit-header-check (bytes "X a\tb") 0 1 2 5 1 0 1000 100 40 0) 8)
+      (ck "cseq sign" (r/rtsp-emit-header-check (bytes "CSeq -1") 0 4 5 7 1 0 1000 100 40 0) -10)
+      (ck "cseq empty" (r/rtsp-emit-header-check (bytes "cseq") 0 4 4 4 1 0 1000 100 40 0) -10)
+      (ck "cseq over" (r/rtsp-emit-header-check (bytes "CSeq 4294967296") 0 4 5 15 1 0 1000 100 40 0) -10)
+      (ck "cl junk" (r/rtsp-emit-header-check (bytes "CONTENT-LENGTH 3;") 0 14 15 17 1 0 1000 100 40 0) -12)
+      (ck "cl over budget" (r/rtsp-emit-header-check (bytes "Content-Length 101") 0 14 15 18 1 0 1000 100 40 0) -12)
+      (ck "ordinary junk ok" (r/rtsp-emit-header-check (bytes "X -1;") 0 1 2 5 1 0 1000 100 40 0) 8)
+      0)))
+
+;; A whole message from the writers validates cleanly, and a binary frame can follow it.
+(def- roundtrip () -> i64
+  (let* (((a !u8-vec) (r/rtsp-emit-request-line-into (u8-vec-make 120 0) 0 (bytes "ANNOUNCE rtsp://x")
+                                                     0 8 9 17 2 7 1000))
+         ((b !u8-vec) (r/rtsp-emit-header-into a 28 (bytes "CSeq 9") 0 4 5 6 2 7 1000 100))
+         ((c !u8-vec) (r/rtsp-emit-header-into b 37 (bytes "Content-Length 3") 0 14 15 16 2 7 1000 100))
+         ((d !u8-vec) (u8-vec-set (u8-vec-set c 56 13) 57 10))
+         ((e !u8-vec) (copy-to (bytes "abc") 0 3 d 58))
+         ((g !u8-vec) (r/rtsp-emit-interleaved-into e 61 (bytes "RTP!") 0 4 2 1000))
+         ((m !i64-vec) (r/rtsp-stream-validate-range g 0 69 7 1000 10 100 (r/rtsp-meta-new))))
+    (progn
+      (ck "roundtrip text rc" (r/rtsp-meta-get m 0) 0)
+      (ck "roundtrip next" (r/rtsp-meta-get m 5) 61)
+      (ck "roundtrip cseq" (r/rtsp-meta-get m 11) 9)
+      (ck "roundtrip version" (r/rtsp-meta-get m 4) 2)
+      (let (((n !i64-vec) (r/rtsp-stream-validate-range g 61 69 7 1000 10 100 m)))
+        (progn (ck "roundtrip frame rc" (r/rtsp-meta-get n 0) 0)
+               (ck "roundtrip channel" (r/rtsp-meta-get n 13) 2)
+               (ck "roundtrip frame next" (r/rtsp-meta-get n 5) 69)
+               (ck "roundtrip dry" (r/rtsp-meta-get
+                     (r/rtsp-stream-validate-range g 69 69 7 1000 10 100 n) 0) 1))))))
+
+;; Membership in a short code list, so the sweeps classify bytes their own way.
+(def- member-of? ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-of? x (cdr xs)))))
+;; The test's own tchar: letters, digits, and the fifteen punctuation codes RFC 9110 lists.
+(def- tchar-test? ((x i64)) -> bool
+  (or (and (fx>= x 48) (fx<= x 57)) (and (fx>= x 65) (fx<= x 90)) (and (fx>= x 97) (fx<= x 122))
+      (member-of? x (list 33 35 36 37 38 39 42 43 45 46 94 95 96 124 126))))
+;; One sweep message with byte x in the position kind names.
+(def- sweep-message ((kind i64) (x i64)) -> !u8-vec
+  (bytes (case kind
+           (0 (cat "A" (chr x) " * RTSP/1.0\r\n\r\n"))
+           (1 (cat "P rtsp://h/a" (chr x) "b RTSP/1.0\r\n\r\n"))
+           (2 (cat "P * RTSP/1.0\r\nX: a" (chr x) "b\r\n\r\n"))
+           (3 (cat "RTSP/1.0 200 a" (chr x) "b\r\n\r\n"))
+           (4 (cat "P * RTSP/1.0\r\nA" (chr x) "B: y\r\n\r\n"))
+           (else (cat "RTSP/1.0 2" (chr x) "0 OK\r\n\r\n")))))
+;; Whether byte x belongs in that position at all.
+(def- sweep-ok? ((kind i64) (x i64)) -> bool
+  (case kind
+    (0 (tchar-test? x))
+    (1 (or (and (fx>= x 48) (fx<= x 57)) (and (fx>= x 65) (fx<= x 90)) (and (fx>= x 97) (fx<= x 122))
+           (member-of? x (list 33 36 38 39 40 41 42 43 44 45 46 47 58 59 61 63 64 95 126))))
+    (2 (or (fx= x 9) (and (fx>= x 32) (fx<= x 126))))
+    (3 (or (fx= x 9) (and (fx>= x 32) (fx<= x 126))))
+    (4 (or (tchar-test? x) (fx= x 58)))
+    (else (and (fx>= x 48) (fx<= x 57)))))
+;; All 256 bytes in one position; acceptance must match the test's classification exactly.
+(def- sweep ((kind i64) (x i64)) -> i64
+  (if (fx>= x 256) 0
+    (progn (yes (cat "sweep " (str kind) " byte " (str x))
+                (fx= (if (fx= (rc-of (sweep-message kind x) 0) 0) 1 0)
+                     (if (sweep-ok? kind x) 1 0)))
+           (sweep kind (fx+ x 1)))))
+;; Six positions, every byte there is.
+(def- sweeps () -> i64
+  (progn (sweep 0 0) (sweep 1 0) (sweep 2 0) (sweep 3 0) (sweep 4 0) (sweep 5 0) 0))
+
+;; Bad windows, flags and budgets across the exports, huge fixnums included.
+(def- arguments () -> i64
+  (let ((b (bytes "PLAY * RTSP/1.0\r\n\r\n")))
+    (progn
+      (islots (i64-vec-make 12 -1) (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1) 0)
+      (ck "neg start" (r/rtsp-meta-get (r/rtsp-validate-range b -1 19 0 100 10 10 (r/rtsp-meta-new)) 0) -1)
+      (ck "reversed" (r/rtsp-meta-get (r/rtsp-validate-range b 5 4 0 100 10 10 (r/rtsp-meta-new)) 0) -1)
+      (ck "past buffer" (r/rtsp-meta-get (r/rtsp-validate-range b 0 20 0 100 10 10 (r/rtsp-meta-new)) 0) -1)
+      (ck "huge start" (r/rtsp-meta-get (r/rtsp-validate-range b 1152921504606846975 1152921504606846975 0 100 10 10 (r/rtsp-meta-new)) 0) -1)
+      (ck "min start" (r/rtsp-meta-get (r/rtsp-validate-range b -1152921504606846976 19 0 100 10 10 (r/rtsp-meta-new)) 0) -1)
+      (ck "flags 16" (r/rtsp-meta-get (r/rtsp-validate-range b 0 19 16 100 10 10 (r/rtsp-meta-new)) 0) -1)
+      (ck "flags neg" (r/rtsp-meta-get (r/rtsp-stream-validate-range b 0 19 -1 100 10 10 (r/rtsp-meta-new)) 0) -1)
+      (ck "flags huge" (r/rtsp-meta-get (r/rtsp-validate-range b 0 19 1152921504606846975 100 10 10 (r/rtsp-meta-new)) 0) -1)
+      (ck "ml neg" (r/rtsp-meta-get (r/rtsp-validate-range b 0 19 0 -1 10 10 (r/rtsp-meta-new)) 0) -1)
+      (ck "mh neg" (r/rtsp-meta-get (r/rtsp-validate-range b 0 19 0 100 -1 10 (r/rtsp-meta-new)) 0) -1)
+      (ck "mb neg" (r/rtsp-meta-get (r/rtsp-validate-range b 0 19 0 100 10 -1 (r/rtsp-meta-new)) 0) -1)
+      (ck "huge budgets work" (r/rtsp-meta-get
+            (r/rtsp-validate-range b 0 19 7 1152921504606846975 1152921504606846975
+                                   1152921504606846975 (r/rtsp-meta-new)) 0) -10)
+      (ck "huge budgets clean" (r/rtsp-meta-get
+            (r/rtsp-validate-range b 0 19 0 1152921504606846975 1152921504606846975
+                                   1152921504606846975 (r/rtsp-meta-new)) 0) 0)
+      (yes "short meta" (mall? (r/rtsp-validate-range b 0 19 0 100 10 10 (i64-vec-make 17 5)) 0 17 -1))
+      (yes "short stream meta" (mall? (r/rtsp-stream-validate-range b 0 19 0 100 10 10 (i64-vec-make 3 5)) 0 3 -1))
+      (ck "channel neg" (r/rtsp-emit-interleaved-check b 0 4 -1 100 100 0) -1)
+      (ck "frame span out" (r/rtsp-emit-interleaved-check b 0 20 0 100 100 0) -1)
+      (ck "frame dlen neg" (r/rtsp-emit-interleaved-check b 0 4 0 100 -1 0) -1)
+      (ck "frame wp past" (r/rtsp-emit-interleaved-check b 0 4 0 100 10 11) -1)
+      (ck "frame wp neg" (r/rtsp-emit-interleaved-check b 0 4 0 100 10 -1) -1)
+      (ck "frame ml neg" (r/rtsp-emit-interleaved-check b 0 4 0 -1 100 0) -1)
+      (ck "version 0" (r/rtsp-emit-request-line-check b 0 4 5 6 0 0 100 100 0) -1)
+      (ck "version 3" (r/rtsp-emit-request-line-check b 0 4 5 6 3 1 100 100 0) -1)
+      (ck "version neg" (r/rtsp-emit-status-line-check b 0 2 -1 200 0 100 100 0) -1)
+      (ck "status neg" (r/rtsp-emit-status-line-check b 0 2 1 -1 0 100 100 0) -1)
+      (ck "status huge" (r/rtsp-emit-status-line-check b 0 2 1 1152921504606846975 0 100 100 0) -6)
+      (ck "emit flags" (r/rtsp-emit-header-check b 0 4 5 6 1 16 100 100 100 0) -1)
+      (ck "emit mb neg" (r/rtsp-emit-header-check b 0 4 5 6 1 0 100 -1 100 0) -1)
+      (ck "emit reversed" (r/rtsp-emit-header-check b 4 0 5 6 1 0 100 100 100 0) -1)
+      (ck "emit wp at end" (r/rtsp-emit-header-check b 0 4 5 6 1 0 100 100 10 10) -14)
+      ;; Reused metadata can't leak a clean message into a refused one.
+      (let* (((m !i64-vec) (r/rtsp-validate-range b 0 19 0 100 10 10 (r/rtsp-meta-new)))
+             ((n !i64-vec) (r/rtsp-validate-range b 0 18 0 100 10 10 m)))
+        (progn (ck "reuse rc" (r/rtsp-meta-get n 0) -2) (yes "reuse cleared" (mall? n 3 18 -1))))
+      0)))
+
+;; Sum of every getter over a forged vector; each slot must refuse on its own.
+(def- forged-sum ((m &i64-vec) (item bool) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (forged-sum m item (fx+ i 1) n
+                (fx+ acc (if item (r/rtsp-header-get m i) (r/rtsp-meta-get m i))))))
+;; Wide 64-bit slots, status edges, constants and messages.
+(def- forged () -> i64
+  (progn
+    (ck "forged max" (forged-sum (i64-vec-make 18 9223372036854775807) nil 0 18 0) -18)
+    (ck "forged min" (forged-sum (i64-vec-make 18 -9223372036854775808) nil 0 18 0) -18)
+    (ck "forged 2^60" (forged-sum (i64-vec-make 18 1152921504606846976) nil 0 18 0) -18)
+    (ck "forged under" (forged-sum (i64-vec-make 18 -1152921504606846977) nil 0 18 0) -18)
+    (ck "forged item max" (forged-sum (i64-vec-make 12 9223372036854775807) t 0 12 0) -12)
+    (ck "forged item min" (forged-sum (i64-vec-make 12 -9223372036854775808) t 0 12 0) -12)
+    (ck "forged item 2^60" (forged-sum (i64-vec-make 12 1152921504606846976) t 0 12 0) -12)
+    (ck "rc floor" (r/rtsp-meta-get (i64-vec-make 18 -15) 0) -15)
+    (ck "rc ceiling" (r/rtsp-meta-get (i64-vec-make 18 1) 0) 1)
+    (ck "rc past ceiling" (r/rtsp-meta-get (i64-vec-make 18 2) 0) -1)
+    (ck "rc past floor" (r/rtsp-meta-get (i64-vec-make 18 -16) 0) -1)
+    (ck "item rc past" (r/rtsp-header-get (i64-vec-make 12 2) 0) -1)
+    (ck "other slot neg" (r/rtsp-meta-get (i64-vec-make 18 -15) 5) -1)
+    (ck "other slot big" (r/rtsp-meta-get (i64-vec-make 18 1152921504606846975) 5) 1152921504606846975)
+    (ck "index past" (r/rtsp-meta-get (r/rtsp-meta-new) 18) -1)
+    (ck "index neg" (r/rtsp-meta-get (r/rtsp-meta-new) -1) -1)
+    (ck "index huge" (r/rtsp-header-get (r/rtsp-header-new) 1152921504606846975) -1)
+    (ck "short get" (r/rtsp-meta-get (i64-vec-make 17 0) 0) -1)
+    (ck "short item get" (r/rtsp-header-get (i64-vec-make 11 0) 0) -1)
+    (ck "constants" (fx+ (r/RTSP-FLAG-ALLOW-V2)
+                         (fx+ (fx* 10 (r/RTSP-FLAG-STRICT-METHODS))
+                              (fx+ (fx* 100 (r/RTSP-FLAG-REQUIRE-CSEQ))
+                                   (fx+ (fx* 1000 (r/RTSP-FLAG-ASTERISK-OPTIONS-ONLY))
+                                        (fx+ (fx* 10000 (fx+ (fx+ (r/RTSP-KIND-INTERLEAVED)
+                                                                  (fx* 3 (r/RTSP-KIND-REQUEST)))
+                                                             (fx* 7 (r/RTSP-KIND-RESPONSE))))
+                                             (fx+ (fx* 1000000 (r/RTSP-META-LEN))
+                                                  (fx* 100000000 (r/RTSP-HEADER-LEN))))))))
+        1218178421)
+    (yes "message ok" (equal (r/rtsp-rc-name 0) "ok"))
+    (yes "message dup" (equal (r/rtsp-rc-name -11) "duplicate Content-Length"))
+    (yes "message payload" (equal (r/rtsp-rc-name -15) "interleaved payload longer than 65535"))
+    (yes "message end" (equal (r/rtsp-rc-name 1) "empty stream or end of headers"))
+    (yes "message unknown" (equal (r/rtsp-rc-name 2) "unknown rtsp error"))
+    (yes "message unknown low" (equal (r/rtsp-rc-name -16) "unknown rtsp error"))
+    (yes "message unknown huge" (equal (r/rtsp-rc-name 1152921504606846975) "unknown rtsp error"))
+    (yes "message unknown min" (equal (r/rtsp-rc-name -1152921504606846976) "unknown rtsp error"))
+    0))
+
+;; The exact message for every documented code, in order.
+(def- messages-loop ((rc i64) (xs (list str))) -> i64
+  (if (null xs) 0
+    (progn (yes (cat "rc name " (str rc)) (equal (r/rtsp-rc-name rc) (car xs)))
+           (messages-loop (fx- rc 1) (cdr xs)))))
+;; Messages from 1 down to -15.
+(def- messages () -> i64
+  (messages-loop 1 (list "empty stream or end of headers" "ok"
+                         "bad arguments, bounds, flags, budgets, state or short metadata"
+                         "truncated message" "empty input" "message longer than max-len"
+                         "bare CR or LF" "bad start line" "too many headers" "bad header syntax"
+                         "duplicate CSeq" "bad or missing CSeq" "duplicate Content-Length"
+                         "bad Content-Length" "trailing bytes" "destination too small"
+                         "interleaved payload longer than 65535")))
+
+;; Boundary cases a mutation sweep found unpinned: constructor shapes, raw scalar ceilings,
+;; UTF-8 edges, address limits, honest iterator states, and neighboring bytes past every span.
+(def- adversarial () -> i64
+  (let ((b (bytes "PLAY * RTSP/1.0\r\n\r\n")))
+    (progn
+      (ck "meta new len" (i64-vec-len (r/rtsp-meta-new)) 18)
+      (yes "meta new clear" (mall? (r/rtsp-meta-new) 0 18 -1))
+      (ck "header new len" (i64-vec-len (r/rtsp-header-new)) 12)
+      (yes "header new clear" (mall? (r/rtsp-header-new) 0 12 -1))
+      (ck "all flags" (rc-of (bytes "OPTIONS * RTSP/2.0\r\nCSeq: 1\r\n\r\n") 15) 0)
+      ;; A refused window still clears every slot but rc, offset and count.
+      (let (((m !i64-vec) (r/rtsp-validate-range b 5 4 0 100 10 10 (i64-vec-make 20 77))))
+        (progn (slots m (err -1 -1 0) 0 0) (ck "bad window tail" (i64-vec-ref m 18) 77)))
+      ;; Duplicate state is carried, not rescanned, and zero is a real seen value.
+      (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: 0\r\ncseq: 0\r\n\r\n") -9 26 1)
+      (islots (r/rtsp-header-next-range
+                (bytes "PLAY * RTSP/1.0\r\nContent-Length: 3\r\nCSeq: 1\r\nCSeq: 2\r\n\r\nabc")
+                0 58 45 2 1 3 1 0 1000 10 100 (r/rtsp-header-new))
+              (list -9 45 2 -1 -1 -1 -1 -1 1 3 -1 -1) 0)
+      (utf8-loop (list (list 224 191 191) (list 237 128 128) (list 240 191 191 191)
+                       (list 244 128 128 128) (list 194 191) (list 223 128)) t)
+      (utf8-loop (list (list 224 160 127) (list 224 160 192) (list 194 127) (list 194 192)
+                       (list 240 144 128 127) (list 240 144 128 192)) nil)
+      ;; Status digits each carry weight, and a response may have no headers at all.
+      (vx (bytes "RTSP/1.0 234 X\r\n\r\n") 0
+          (list 0 -1 0 2 1 18 16 18 18 18 0 -1 234 -1 13 14 -1 -1))
+      ;; Equal-length methods that share a prefix, each one byte from a real name.
+      (badf (bytes "DESCRIBF * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+      (badf (bytes "ANNOUNCF * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+      (badf (bytes "GET_PARAMETES * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+      (badf (bytes "SET_PARAMETES * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+      (badf (bytes "REDIRECU * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+      (badf (bytes "TEARDOWO * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+      (badf (bytes "PLAY_NOTIFZ * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+      (badf (bytes "OPTIONT * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+      ;; Spans end where the caller said, whatever helpful byte sits just past them.
+      (ck "method neighbor" (r/rtsp-emit-request-line-check
+            (bytes "DESCRIBE *") 0 7 9 10 1 2 1000 40 0) -6)
+      (ck "name neighbor" (r/rtsp-emit-header-check
+            (bytes "CSeq junk") 0 3 5 9 1 0 1000 100 40 0) 11)
+      (ck "cl name neighbor" (r/rtsp-emit-header-check
+            (bytes "Content-Length junk") 0 13 15 19 1 0 1000 100 40 0) 21)
+      (ck "percent neighbor" (r/rtsp-emit-request-line-check
+            (bytes "PLAY rtsp://x/%2F") 0 4 5 16 1 0 1000 60 0) -6)
+      (ck "uri neighbor ok" (r/rtsp-emit-request-line-check
+            (bytes "PLAY rtsp://x/a#") 0 4 5 15 1 0 1000 60 0) 26)
+      (ck "value neighbor ok" (r/rtsp-emit-header-check
+            (bytes (cat "X abc" (chr 1))) 0 1 2 5 1 0 1000 100 40 0) 8)
+      (ck "cseq neighbor" (r/rtsp-emit-header-check
+            (bytes "CSeq 42949672956") 0 4 5 15 1 0 1000 100 40 0) 18)
+      (let ((m (bytes "PLAY * RTSP/1.0\r\nContent-Length: 3\r\n\r\nabc")))
+        (progn
+          (ck "end before body" (r/rtsp-meta-get
+                (r/rtsp-validate-range m 0 38 0 1000 10 10 (r/rtsp-meta-new)) 0) -2)
+          (ck "end mid crlf" (r/rtsp-meta-get
+                (r/rtsp-validate-range m 0 16 0 1000 10 10 (r/rtsp-meta-new)) 0) -2)
+          (ck "end exact neighbor" (r/rtsp-meta-get
+                (r/rtsp-validate-range (join2 m (bytes "TAIL")) 0 41 0 1000 10 10
+                                       (r/rtsp-meta-new)) 0) 0)
+          (ck "max len plus one" (r/rtsp-meta-get
+                (r/rtsp-stream-validate-range m 0 41 0 40 10 10 (r/rtsp-meta-new)) 0) -4)
+          (ck "max len exact" (r/rtsp-meta-get
+                (r/rtsp-stream-validate-range m 0 41 0 41 10 10 (r/rtsp-meta-new)) 0) 0)))
+      ;; Frame edges: a four-byte budget, a length one past the buffer, and 512 in big-endian.
+      (case3 (u8-vec-from-list (list 36 7 0 0)) t 0 4 10 10
+             (list 0 -1 0 0 0 4 -1 -1 4 4 0 -1 -1 7 -1 -1 -1 -1))
+      (bad (u8-vec-from-list (list 36 7 0 1)) -2 4 0)
+      (let (((g !u8-vec) (r/rtsp-emit-interleaved-into (u8-vec-make 516 170) 0
+                                                       (u8-vec-make 512 65) 0 512 3 1000)))
+        (yes "frame 512" (and (fx= (u8-vec-ref g 2) 2) (fx= (u8-vec-ref g 3) 0)
+                              (all? g 4 516 65))))
+      ;; Honest iterator edges: the cursor may equal the start, seen zeros need headers behind
+      ;; them, and both version ceilings are themselves admissible state.
+      (let ((h (bytes "CSeq: 1\r\n\r\n")) (want (list -1 -1 0 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+        (progn
+          (islots (r/rtsp-header-next-range h 0 11 0 0 -1 -1 1 0 1000 10 100 (r/rtsp-header-new))
+                  (list 0 -1 1 0 4 6 7 9 1 -1 -1 -1) 0)
+          (islots (r/rtsp-header-next-range h 0 11 0 0 0 -1 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+          (islots (r/rtsp-header-next-range h 0 11 0 0 -1 0 1 0 1000 10 100 (r/rtsp-header-new)) want 0)
+          (ck "v2 cseq ceiling state" (r/rtsp-header-get
+                (r/rtsp-header-next-range h 0 11 9 1 999999999 -1 2 1 1000 10 100
+                                          (r/rtsp-header-new)) 0) 1)
+          (ck "cl budget state" (r/rtsp-header-get
+                (r/rtsp-header-next-range h 0 11 9 1 -1 100 1 0 1000 10 100
+                                          (r/rtsp-header-new)) 0) -2)
+          (ck "version 3 state" (r/rtsp-header-get
+                (r/rtsp-header-next-range h 0 11 0 0 -1 -1 3 1 1000 10 100
+                                          (r/rtsp-header-new)) 0) -1)
+          (ck "v2 no flag state" (r/rtsp-header-get
+                (r/rtsp-header-next-range h 0 11 0 0 -1 -1 2 0 1000 10 100
+                                          (r/rtsp-header-new)) 0) -1)))
+      ;; Write positions past the destination are bad arguments, at it they're room refusals.
+      (ck "request wp past" (r/rtsp-emit-request-line-check b 0 4 5 6 1 0 100 10 11) -1)
+      (ck "status wp past" (r/rtsp-emit-status-line-check b 0 2 1 200 0 100 10 11) -1)
+      (ck "header wp past" (r/rtsp-emit-header-check b 0 4 5 6 1 0 100 100 10 11) -1)
+      (ck "request wp end" (r/rtsp-emit-request-line-check b 0 4 5 6 1 0 100 10 10) -14)
+      (ck "status v2 no flag" (r/rtsp-emit-status-line-check b 0 2 2 200 0 100 100 0) -6)
+      (ck "request v2 no flag" (r/rtsp-emit-request-line-check b 0 4 5 6 2 0 100 100 0) -6)
+      0)))
+
+;; Address and URI limits at their exact edges, in the version whose rule owns each one.
+(def- adversarial-uris () -> i64
+  (progn
+    (uri-case-v "rtsp://0.0.0.0" 1 t)
+    (uri-case-v "rtsp://255.255.255.255" 1 t)
+    (uri-case-v "rtsp://256.1.1.1" 1 nil)
+    (uri-case-v "rtsp://1.2.3.256" 1 nil)
+    (uri-case-v "rtsp://01.2.3.4" 1 nil)
+    (uri-case-v "rtsp://1.2.3.04" 1 nil)
+    (uri-case-v "rtsp://1..2.3" 1 nil)
+    (uri-case-v "rtsp://1.2.3.4.5" 1 nil)
+    (uri-case-v "rtsp://1234.1.1.1" 1 nil)
+    (uri-case-v "rtsp://A" 1 t)
+    (uri-case-v "rtsp://Z" 1 t)
+    (uri-case-v "rtsp://a" 1 t)
+    (uri-case-v "rtsp://z" 1 t)
+    (uri-case-v "rtsp://0a" 1 t)
+    (uri-case-v "rtsp://a0" 1 t)
+    (uri-case-v "rtsp://a-" 1 nil)
+    (uri-case-v (cat "rtsp://" (rep "a" 62) "-b") 1 nil)
+    (uri-case-v (cat "rtsp://" (rep "a" 61) "-b") 1 t)
+    (uri-case-v (cat "rtsp://" (rep "1" 62) "a") 1 t)
+    (uri-case-v (cat "rtsp://" (rep "1" 63) "a") 1 nil)
+    (uri-case "rtsp://[1:2:3:4:5:6:1.2.3.4]" t)
+    (uri-case "rtsp://[::1.2.3.4]" t)
+    (uri-case "rtsp://[1:2:3:4:5::1.2.3.4]" t)
+    (uri-case "rtsp://[1:2:3:4:5:6::1.2.3.4]" nil)
+    (uri-case "rtsp://[1:2:3:4:5:6:7::]" t)
+    (uri-case "rtsp://[1:2:3:4:5:6:7:8::]" nil)
+    (uri-case "rtsp://[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]" t)
+    (uri-case "rtsp://[1:2:3:4:5:6:7:255.255.255.255]" nil)
+    (uri-case "rtsp://[:1]" nil)
+    (uri-case "rtsp://[1:]" nil)
+    (uri-case "rtsp://[] " nil)
+    (uri-case "rtsp://[::1]:1" t)
+    (uri-case "rtsp://[::1]x:554" nil)
+    (uri-case "rtsp://x:1" t)
+    (uri-case "rtsp://x/%AF%af%A0%0f" t)
+    (uri-case "rtsp://x/%AG" nil)
+    (uri-case "rtsp://x/%GA" nil)
+    (uri-case-v "RTSPU://x/a" 1 t)
+    (uri-case-v "RtSpS://x/a" 1 t)
+    (uri-case "rtsp://u:p@x/a?b/c?d" t)
+    (uri-case "rtsp://@x/a" t)
+    (uri-case "rtsp://x/a@b:c" t)
+    (badf (bytes "PAUSF * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+    (badf (bytes "RECORF * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+    (badf (bytes "SETUQ * RTSP/1.0\r\n\r\n") 2 -6 0 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nCSeq: 1\t2\r\n\r\n") -10 24 0)
+    (bad (bytes "PLAY * RTSP/1.0\r\nContent-Length: 0001001\r\n\r\n") -12 39 0)
+    (badf (bytes "PLAY * RTSP/2.0\r\nCSeq: 1a00000000\r\n\r\n") 1 -10 24 0)
+    (badf (bytes "PLAY * RTSP/2.0\r\nCSeq: 12345678a0\r\n\r\n") 1 -10 31 0)
+    (ck "body at budget" (r/rtsp-meta-get
+          (r/rtsp-validate-range (bytes "PLAY * RTSP/1.0\r\nContent-Length: 3\r\n\r\nabc")
+                                 0 41 0 1000 10 3 (r/rtsp-meta-new)) 0) 0)
+    (ck "headers at budget" (r/rtsp-meta-get
+          (r/rtsp-validate-range (many-headers 64) 0 787 0 10000 64 10 (r/rtsp-meta-new)) 2) 64)
+    (ck "headers past budget" (r/rtsp-meta-get
+          (r/rtsp-validate-range (many-headers 64) 0 787 0 10000 63 10 (r/rtsp-meta-new)) 0) -7)
+    (uri-case "rtsp://:554/a" nil)
+    (uri-case "rtsp://u%2@x/a" nil)
+    (uri-case "rtsp://u%2F@x/a" t)
+    (uri-case "rtsp://%41x/a" t)
+    (uri-case "rtsp://x/a%41" t)
+    (uri-case "rtsp://x/a?" t)
+    (uri-case "rtsp://x??a" t)
+    (uri-case-v "rtsp://a.b-c9" 1 t)
+    (uri-case-v "rtsp://9-9" 1 t)
+    (uri-case "rtsp://[0:0:0:0:0:0:0:0]" t)
+    (uri-case "rtsp://[ffff::ffff]" t)
+    (uri-case "rtsp://[1:2:3:4:5:6:7:gggg]" nil)
+    (ck "aaaa ordinary" (rc-of (bytes "PLAY * RTSP/1.0\r\nAAAA: junk\r\n\r\n") 0) 0)
+    (ck "bang uri" (rc-of (bytes "PLAY ! RTSP/1.0\r\n\r\n") 0) -6)
+    (uri-case-v "rtsp://12.34.56" 1 nil)
+    (uri-case-v "rtsp://12.34.56." 1 nil)
+    (uri-case-v (cat "rtsp://a" (rep "1" 63)) 1 nil)
+    (uri-case "rtsp://[::1]x554" nil)
+    (uri-case "rtsp://[::1]:554x" nil)
+    (uri-case "rtsp://u/x@y" t)
+    (ck "cseq aaaa emit" (r/rtsp-emit-header-check (bytes "AAAA junk") 0 4 5 9 1 0 1000 100 40 0) 12)
+    (ck "v2 loose method" (rc-of (bytes "CUSTOM * RTSP/2.0\r\n\r\n") 1) 0)
+    (bad (bytes (cat "PLAY * RTSP/1.0\r\nX:" (chr 1) "y\r\n\r\n")) -8 19 0)
+    (bad (bytes "RTSP/1.0 \r\n\r\n") -6 9 0)
+    (utf8-loop (list (list 224 192 128) (list 237 127 128) (list 240 192 128 128)
+                     (list 244 127 128 128)) nil)
+    (uri-case "rtsp://x/%41#" nil)
+    (uri-case "rtsp://u%41#@x" nil)
+    (uri-case "rtsp://x/%40" t)
+    (uri-case "rtsp://x/%@0" nil)
+    (uri-case "rtsp://x/%`0" nil)
+    (uri-case "rtsX://x" nil)
+    (uri-case-v "rtsp://`x" 1 nil)
+    (uri-case-v "rtsp://{x" 1 nil)
+    (uri-case "rtsp://[::1:2:3:4:5:6:7]" t)
+    (uri-case "rtsp://[::1:2:3:4:5:6:7:8]" nil)
+    (bad (bytes (cat "PLAY rtsp://x/" (chr 127) " RTSP/1.0\r\n\r\n")) -6 14 0)
+    (let (((g !u8-vec) (r/rtsp-emit-interleaved-into (u8-vec-make 65539 170) 0
+                                                     (u8-vec-make 65535 65) 0 65535 3 100000)))
+      (yes "frame max bytes" (and (fx= (u8-vec-ref g 2) 255) (fx= (u8-vec-ref g 3) 255)
+                                  (fx= (u8-vec-ref g 65538) 65))))
+    0))
+
+;; Count whole messages in a stream, stopping at the dry rc 1; a failure returns its rc.
+(def- stream-count ((b &u8-vec) (p i64) (e i64) (f i64) (ml i64) (mh i64) (n i64) (m !i64-vec)) -> i64
+  (let* (((step !i64-vec) (r/rtsp-stream-validate-range b p e f ml mh 100000 m))
+         (rc (r/rtsp-meta-get step 0)))
+    (cond ((fx= rc 1) n)
+          ((fx< rc 0) rc)
+          (t (stream-count b (r/rtsp-meta-get step 5) e f ml mh (fx+ n 1) step)))))
+;; Count headers through the iterator until its blank line.
+(def- header-count ((b &u8-vec) (e i64) (cursor i64) (count i64) (cseq i64) (cl i64)
+                    (mh i64) (item !i64-vec)) -> i64
+  (let* (((it !i64-vec) (r/rtsp-header-next-range b 0 e cursor count cseq cl 1 0 1000000 mh 100000 item))
+         (rc (r/rtsp-header-get it 0)))
+    (cond ((fx= rc 1) (r/rtsp-header-get it 2))
+          ((fx< rc 0) rc)
+          (t (header-count b e (r/rtsp-header-get it 7) (r/rtsp-header-get it 2)
+                           (r/rtsp-header-get it 8) (r/rtsp-header-get it 9) mh it)))))
+;; A request with n ordinary headers.
+(def- many-headers ((n i64)) -> !u8-vec
+  (bytes (cat "PLAY * RTSP/1.0\r\n" (rep "X-H: value\r\n" n) "\r\n")))
+;; A request whose one header value runs n bytes.
+(def- long-value ((n i64)) -> !u8-vec
+  (bytes (cat "PLAY * RTSP/1.0\r\nX: " (rep "A" n) "\r\n\r\n")))
+;; n pairs of a text message and a binary frame, the multiplexed shape RTSP actually carries.
+(def- mixed ((n i64)) -> !u8-vec
+  (bytes (rep (cat "PLAY * RTSP/1.0\r\nCSeq: 1\r\n\r\n$" (chr 1) (chr 0) (chr 4) "RTP!") n)))
+;; Mixed streams back to back, a binary frame at the length ceiling, and stress shapes that
+;; would overflow any stack that grew with the input.
+(def- streams () -> i64
+  (let* ((a (bytes "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n"))
+         (b (u8-vec-from-list (list 36 0 0 4 82 84 80 33)))
+         (c (bytes "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 3\r\n\r\nabc"))
+         (d (u8-vec-from-list (list 36 1 0 0)))
+         (all (join2 (join2 a b) (join2 c (join2 d a))))
+         ((m !i64-vec) (r/rtsp-stream-validate-range all 0 (u8-vec-len all) 12 1000 10 100 (r/rtsp-meta-new))))
+    (progn
+      (ck "mixed first kind" (r/rtsp-meta-get m 3) 1)
+      (ck "mixed first next" (r/rtsp-meta-get m 5) 31)
+      (let (((n !i64-vec) (r/rtsp-stream-validate-range all 31 (u8-vec-len all) 12 1000 10 100 m)))
+        (progn (ck "mixed frame kind" (r/rtsp-meta-get n 3) 0)
+               (ck "mixed frame next" (r/rtsp-meta-get n 5) 39)
+               (ck "mixed count" (stream-count all 0 (u8-vec-len all) 12 1000 10 0 n) 5)))
+      (ck "mixed truncated tail" (stream-count all 0 (fx- (u8-vec-len all) 1) 12 1000 10 0 (r/rtsp-meta-new)) -2)
+      (ck "1000 mixed pairs" (stream-count (mixed 1000) 0 (fx* 1000 36) 4 1000 10 0 (r/rtsp-meta-new)) 2000)
+      (let* ((h (many-headers 5000)) (e (u8-vec-len h))
+             ((hm !i64-vec) (r/rtsp-validate-range h 0 e 0 1000000 5000 100 (r/rtsp-meta-new))))
+        (progn (ck "5000 headers rc" (r/rtsp-meta-get hm 0) 0)
+               (ck "5000 headers count" (r/rtsp-meta-get hm 2) 5000)
+               (ck "5000 iterated" (header-count h e 17 0 -1 -1 5000 (r/rtsp-header-new)) 5000)
+               (ck "5000 over budget" (r/rtsp-meta-get
+                     (r/rtsp-validate-range h 0 e 0 1000000 4999 100 hm) 0) -7)))
+      (ck "long value" (rc-of (long-value 50000) 0) 0)
+      (ck "long uri" (rc-of (bytes (cat "PLAY rtsp://x/" (rep "a" 50000) " RTSP/1.0\r\n\r\n")) 0) 0)
+      (ck "long method strict" (rc-of (bytes (cat (rep "A" 50000) " * RTSP/1.0\r\n\r\n")) 2) -6)
+      (let ((big (join2 (u8-vec-from-list (list 36 7 255 255)) (u8-vec-make 65535 200))))
+        (progn (ck "max frame" (rc-of big 0) 0)
+               (ck "max frame next" (r/rtsp-meta-get
+                     (r/rtsp-validate-range big 0 65539 0 65539 10 10 (r/rtsp-meta-new)) 5) 65539)))
+      0)))
+
+;; Validate one buffer many times, adding up real completed work each round.
+(def- validate-rounds ((b &u8-vec) (e i64) (mh i64) (rounds i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx<= rounds 0) acc
+    (let (((step !i64-vec) (r/rtsp-validate-range b 0 e 0 10000000 mh 100000 m)))
+      (if (fx= (r/rtsp-meta-get step 0) 0)
+        (validate-rounds b e mh (fx- rounds 1) step (fx+ acc 1)) -1))))
+;; Count a mixed stream many times over.
+(def- stream-rounds ((b &u8-vec) (e i64) (rounds i64) (acc i64)) -> i64
+  (if (fx<= rounds 0) acc
+    (let ((n (stream-count b 0 e 4 10000 10 0 (r/rtsp-meta-new))))
+      (if (fx> n 0) (stream-rounds b e (fx- rounds 1) (fx+ acc n)) -1))))
+;; A hostile header block: CSeq and Content-Length already seen, a 64 KiB value right behind
+;; them, then n pairs of names one byte from CSeq and Content-Length. A codec that rescanned
+;; earlier headers for duplicates would pay for that huge value on every pair.
+(def- hostile-headers ((n i64)) -> !u8-vec
+  (bytes (cat "PLAY * RTSP/1.0\r\nCSeq: 0\r\nContent-Length: 0\r\nX: " (rep "A" 65536) "\r\n"
+              (rep "CseX: 1\r\nContent-Lengtx: 1\r\n" n) "\r\n")))
+;; The same 260019 bytes as one header or as 20000, so header count is the only difference.
+(def- equal-bytes ((n i64)) -> !u8-vec
+  (if (fx= n 1) (bytes (cat "PLAY * RTSP/1.0\r\nX: " (rep "A" 259995) "\r\n\r\n"))
+    (bytes (cat "PLAY * RTSP/1.0\r\n" (rep "CseX: value\r\n" n) "\r\n"))))
+;; Blank-line iterator calls behind a reason of n bytes; each call costs only its own line.
+(def- blank-loop ((b &u8-vec) (e i64) (it !i64-vec) (n i64) (acc i64)) -> i64
+  (if (fx= n 0)
+    acc
+    (let* (((step !i64-vec) (r/rtsp-header-next-range b 0 e (fx- e 2) 0 -1 -1 1 0 e 10 0 it))
+           (rc (r/rtsp-header-get step 0)))
+      (blank-loop b e step (fx- n 1) (fx+ acc rc)))))
+;; Timed shapes for the runner: many headers, one long value, mixed text with binary, the
+;; hostile duplicate-check block, and equal bytes at one header against many.
+;; The return value is the work that really completed, never a marker.
+(def scale-shape ((kind i64) (n i64)) -> i64
+  (cond ((fx= kind 0) (let ((b (many-headers n)))
+                        (fx* n (validate-rounds b (u8-vec-len b) n 20 (r/rtsp-meta-new) 0))))
+        ((fx= kind 1) (let ((b (long-value n)))
+                        (fx* n (validate-rounds b (u8-vec-len b) 10 20 (r/rtsp-meta-new) 0))))
+        ((fx= kind 3) (let ((b (hostile-headers n)))
+                        (fx* (fx+ (fx* 2 n) 3)
+                             (validate-rounds b (u8-vec-len b) (fx+ (fx* 2 n) 3) 20
+                                              (r/rtsp-meta-new) 0))))
+        ((fx= kind 4) (let ((b (equal-bytes n)))
+                        (fx* (u8-vec-len b)
+                             (validate-rounds b (u8-vec-len b) 20000 20 (r/rtsp-meta-new) 0))))
+        ((fx= kind 5) (let ((b (bytes (cat "RTSP/1.0 200 " (rep "A" n) "\r\n\r\n"))))
+                        (blank-loop b (u8-vec-len b) (r/rtsp-header-new) 1000 0)))
+        (t (let ((b (mixed n))) (stream-rounds b (u8-vec-len b) 20 0)))))
+;; Oversized refusals in a loop: exact validation and both emitter routes must refuse a
+;; hostile span from its size alone, however many bytes sit behind it.
+(def- early-loop ((b &u8-vec) (dst !u8-vec) (m !i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i 10000) acc
+    (let* (((step !i64-vec) (r/rtsp-validate-range b 0 (u8-vec-len b) 2 82 10 10 m))
+           (a (r/rtsp-meta-get step 0))
+           (c (r/rtsp-emit-header-check b 0 (u8-vec-len b) 0 1 1 0 82 10 128 0))
+           (d (r/rtsp-emit-request-line-check b 0 (u8-vec-len b) 0 1 1 2 82 128 0))
+           ((out !u8-vec) (r/rtsp-emit-header-into dst 0 b 0 (u8-vec-len b) 0 1 1 0 82 10))
+           (kept (u8-vec-ref out 0)))
+      (early-loop b out step (fx+ i 1)
+                  (if (and (fx= a -4) (fx= c -4) (fx= d -4) (fx= kept 170))
+                    (fx+ acc 1) acc)))))
+;; Timed by the runner at two hostile sizes.
+(def early-refusals ((n i64)) -> i64
+  (early-loop (put-str "PLAY * RTSP/1.0\r\nX: " 0 (u8-vec-make n 65) 0)
+              (u8-vec-make 128 170) (r/rtsp-meta-new) 0 0))
+
+;; One zero-allocation round over every export: exact and streaming validation, the header
+;; iterator, all four writers with their checks, getters and messages. The planted control
+;; adds a fresh metadata vector to the same work, so its allocation must show.
+(def- probe-loop ((n i64) (b &u8-vec) (bin &u8-vec) (src &u8-vec) (m !i64-vec) (item !i64-vec)
+                  (dst !u8-vec) (planted bool) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((plant (if planted
+                    (r/rtsp-meta-get (r/rtsp-validate-range b 0 82 6 1000 10 100 (r/rtsp-meta-new)) 5) 82))
+           ((m1 !i64-vec) (r/rtsp-validate-range b 0 82 6 1000 10 100 m))
+           (a (fx+ (r/rtsp-meta-get m1 5) (fx+ (r/rtsp-meta-get m1 2) (r/rtsp-meta-get m1 11))))
+           ((i1 !i64-vec) (r/rtsp-header-next-range b 0 82 24 0 -1 -1 1 6 1000 10 100 item))
+           (c (fx+ (r/rtsp-header-get i1 7) (r/rtsp-header-get i1 8)))
+           ((i2 !i64-vec) (r/rtsp-header-next-range b 0 82 38 1 7 -1 1 6 1000 10 100 i1))
+           (d (r/rtsp-header-get i2 7))
+           ((m2 !i64-vec) (r/rtsp-stream-validate-range bin 0 8 0 1000 10 100 m1))
+           (e (fx+ (r/rtsp-meta-get m2 5) (fx+ (r/rtsp-meta-get m2 13) (r/rtsp-meta-get m2 10))))
+           (g (fx+ (r/rtsp-emit-request-line-check src 0 4 5 13 1 6 1000 128 0)
+                   (fx+ (r/rtsp-emit-status-line-check src 0 4 1 200 0 1000 128 0)
+                        (fx+ (r/rtsp-emit-header-check src 14 18 19 21 1 0 1000 100 128 0)
+                             (r/rtsp-emit-interleaved-check bin 4 8 1 1000 128 0)))))
+           ((d1 !u8-vec) (r/rtsp-emit-request-line-into dst 0 src 0 4 5 13 1 6 1000))
+           ((d2 !u8-vec) (r/rtsp-emit-header-into d1 24 src 14 18 19 21 1 0 1000 100))
+           ((d3 !u8-vec) (r/rtsp-emit-status-line-into d2 40 src 0 4 1 200 0 1000))
+           ((d4 !u8-vec) (r/rtsp-emit-interleaved-into d3 64 bin 4 8 1 1000))
+           (h (fx+ (u8-vec-ref d4 0) (fx+ (u8-vec-ref d4 24)
+                                          (fx+ (u8-vec-ref d4 40) (u8-vec-ref d4 64)))))
+           (k (fx+ (len (r/rtsp-rc-name -11)) (fx+ (r/RTSP-META-LEN) (r/RTSP-HEADER-LEN))))
+           (round (fx+ plant (fx+ a (fx+ c (fx+ d (fx+ e (fx+ g (fx+ h k)))))))))
+      (if (fx= round 663) (probe-loop (fx- n 1) b bin src m2 i2 d4 planted (fx+ acc round))
+        (error (cat "probe round " (str round)))))))
+;; Fixed setup, then n rounds; the result carries the work that completed.
+(def- probe-main ((n i64) (planted bool)) -> i64
+  (fx+ 1000000
+       (probe-loop n (bytes "PLAY rtsp://x RTSP/1.0\r\ncSeQ:\t0007 \t\r\nX-A:  b c \r\nEmpty:\r\nContent-Length: 3\r\n\r\nabc")
+                   (u8-vec-from-list (list 36 1 0 4 82 84 80 33))
+                   (bytes "PLAY rtsp://x CSeq 42")
+                   (r/rtsp-meta-new) (r/rtsp-header-new) (u8-vec-make 128 170) planted 0)))
+;; One forged round: every getter over wide slots, plus scalar refusals at the edges. Real rounds
+;; add 663 (ordinary) or 482 (forged), so every probe entry prints different completed work.
+(def- forged-loop ((n i64) (b &u8-vec) (wide &i64-vec) (low &i64-vec) (witem &i64-vec)
+                   (m !i64-vec) (item !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((a (fx+ (forged-sum wide nil 0 18 0)
+                   (fx+ (forged-sum low nil 0 18 0) (forged-sum witem t 0 12 0))))
+           ((m1 !i64-vec) (r/rtsp-validate-range b -1152921504606846976 19 16 -1 -1 -1 m))
+           ((i1 !i64-vec) (r/rtsp-header-next-range b 0 19 1152921504606846975 -1 -2 999 1 16 -1 -1 -1 item))
+           (c (fx+ (r/rtsp-meta-get m1 0) (fx+ (r/rtsp-header-get i1 0)
+                                               (fx+ (len (r/rtsp-rc-name 1152921504606846975))
+                                                    (len (r/rtsp-rc-name -1152921504606846976))))))
+           (d (fx+ (r/rtsp-emit-interleaved-check b 0 19 1152921504606846975 -1 -1 -1)
+                   (fx+ (r/rtsp-emit-request-line-check b -1 4 5 6 99 16 -1 -1 -1)
+                        (fx+ (r/rtsp-emit-status-line-check b 0 2 -1 -1 16 -1 -1 -1)
+                             (r/rtsp-emit-header-check b 0 4 5 6 1 16 -1 -1 -1 -1)))))
+           (round (fx+ 500 (fx+ a (fx+ c d)))))
+      (if (fx= round 482) (forged-loop (fx- n 1) b wide low witem m1 i1 (fx+ acc round))
+        (error (cat "forged round " (str round)))))))
+;; Identical forged setup for every round count, so the allocation delta is exact.
+(def- probe-forged ((n i64)) -> i64
+  (fx+ 2000000
+       (forged-loop n (bytes "PLAY * RTSP/1.0\r\n\r\n") (i64-vec-make 18 9223372036854775807)
+                    (i64-vec-make 18 -9223372036854775808) (i64-vec-make 12 1152921504606846976)
+                    (r/rtsp-meta-new) (r/rtsp-header-new) 0)))
+;; Setup only, the allocation baseline.
+(def gc-probe-00000 () -> i64 (probe-main 0 nil))
+;; Ten thousand rounds over every export.
+(def gc-probe-10000 () -> i64 (probe-main 10000 nil))
+;; Forged setup only, with an entry name as long as its partner's.
+(def gc-probe-forged-0000 () -> i64 (probe-forged 0))
+;; Five thousand forged-slot rounds.
+(def gc-probe-forged-5000 () -> i64 (probe-forged 5000))
+;; Positive control: two thousand rounds with one planted allocation each.
+(def gc-probe-planted () -> i64 (probe-main 2000 t))
+
+;; Run every table, sweep, stress shape and a few probe rounds.
+;; A bodyless response ends at its blank line, so the frame behind it stays a frame. A prefix that
+;; has spent its whole budget is a hard cap too, in the validator and the iterator alike.
+(def- bodyless-and-budget () -> i64
+  (let ((frame (u8-vec-from-list (list 36 0 0 0))))
+    (progn
+      (vx (bytes "RTSP/1.0 204 No Content\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\n") 0
+          (list 0 -1 2 2 1 55 25 55 55 55 0 1 204 -1 13 23 -1 -1))
+      (case3 (join2 (bytes "RTSP/1.0 204 No Content\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\n") frame)
+             nil 0 100000 100 1000 (list 0 -1 2 2 1 55 25 55 55 55 0 1 204 -1 13 23 -1 -1))
+      (bad (join2 (bytes "RTSP/1.0 204 No Content\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\n") frame) -13 55 2)
+      (ck "100 bodyless" (rc-of (bytes "RTSP/1.0 100 Continue\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\n") 0) 0)
+      (ck "304 bodyless" (rc-of (bytes "RTSP/1.0 304 Not Modified\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\n") 0) 0)
+      (parity0 (bytes "RTSP/1.0 204 No Content\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\n") 0)
+      (bads (bytes "PLAY * RTSP/1.0\r") 0 16 10 100  -4 0 0)
+      (bads (bytes "PLAY * RTSP/1.0\r\n") 0 17 10 100  -4 0 0)
+      (ck "iterator budget spent" (r/rtsp-header-get
+            (r/rtsp-header-next-range (bytes "PLAY * RTSP/1.0\r\n") 0 17 17 0 -1 -1 1 0 17 10 100
+                                      (r/rtsp-header-new)) 0) -4)
+      (ck "stream truncated under budget" (r/rtsp-meta-get
+            (r/rtsp-stream-validate-range (bytes "PLAY * RTSP/1.0\r") 0 16 0 100 10 100 (r/rtsp-meta-new)) 0) -2)
+      0)))
+
+(def main () -> str
+  (progn
+    (accepts) (methods) (versions) (uris) (start-errors) (response-errors) (header-errors) (budgets) (binary)
+    (iterator) (iterator-state) (emit-ok) (emit-refusals) (emit-grammar) (roundtrip)
+    (sweeps) (arguments) (forged) (messages) (adversarial) (adversarial-uris) (streams) (bodyless-and-budget)
+    (ck "early 256k" (early-refusals 262144) 10000)
+    (ck "probe" (probe-main 3 nil) 1001989)
+    (ck "forged probe" (probe-forged 3) 2001446)
+    (ck "planted probe" (probe-main 3 t) 1001989))
+  "RTSP_CHECKED_OK ALL_TESTS_PASSED")

@@ -1,0 +1,886 @@
+;;; RTSP 1.0 and 2.0 text messages plus dollar-sign interleaved binary frames (RFC 2326 sections 6, 7, 8
+;;; and 10.12; RFC 7826 sections 11, 12, 13 and 14; token grammar from RFC 9110 section 5.6.2). The
+;;; codec is pure, imports nothing, and reuses caller-owned metadata, so steady-state validation,
+;;; header iteration and emission allocate nothing. It never touches a socket.
+;;;
+;;; One message starts at `start`, inside `buf[start..end)`. A first byte of `$` selects an interleaved
+;;; frame: channel, a two-byte big-endian length, then exactly that many opaque payload bytes. The codec
+;;; does not scan the payload, so framing a binary frame costs O(1). Any other first byte selects a text
+;;; request or response. Text lines end in CRLF and nothing else, a deliberate anti-smuggling choice:
+;;; a bare LF or a CR that no LF follows fails with -5 even when a lenient peer might have accepted it.
+;;; The codec settles the framing of each line before it reads that line's grammar, so a bare LF reports
+;;; -5 rather than a grammar error earlier in the same line. Body bytes stay opaque, as they should.
+;;;
+;;; Flags, with unknown bits refused:
+;;;   1  also admit `RTSP/2.0`; without it only `RTSP/1.0` passes
+;;;   2  restrict methods to DESCRIBE, ANNOUNCE, GET_PARAMETER, OPTIONS, PAUSE, PLAY, RECORD, REDIRECT,
+;;;      SETUP, SET_PARAMETER, TEARDOWN and PLAY_NOTIFY
+;;;   4  require a CSeq header
+;;;   8  admit a request URI of exactly `*` only for OPTIONS; without it any method may use `*`
+;;;
+;;; Three budgets apply to every message. `max-len` caps the whole message from `start`, and in streaming
+;;; mode the scan itself stops there, so a huge buffer behind a small budget cannot cost more than the
+;;; budget allows. Exact mode refuses an oversized span before it looks at a byte. `max-headers` caps the
+;;; header count and `max-body` caps Content-Length. CSeq and Content-Length each appear at most once,
+;;; matched without regard to case because `cseq` after `CSeq` is exactly the duplicate a smuggler wants
+;;; a parser to miss. Their values are unsigned decimal and nothing else: no sign, no internal space, no
+;;; trailing junk, and overflow of the CSeq limit (4294967295) or of `max-body` fails at the digit that
+;;; crosses the limit. Leading zeros pass in RTSP/1.0, whose CSeq cap here is the u32 ceiling, but
+;;; RTSP/2.0 defines `cseq-nr = 1*9DIGIT`, so its CSeq holds one to nine digits in total and a tenth
+;;; digit fails whether or not it is a zero. Both versions carry strict UTF-8 beside ASCII in
+;;; reason phrases and header values, as RFC 2326 section 4 and RFC 7826 both require; only the
+;;; empty reason differs, which RTSP/1.0 allows and RTSP/2.0 doesn't. A 1xx, 204 or 304 response
+;;; ends at its blank line whatever Content-Length says, so an interleaved frame behind one can
+;;; never be swallowed as a body. A request URI is a lone star or a real
+;;; authority with an optional path and query, future IP literals included in RTSP/2.0. That
+;;; version also exposes an `rtspu://` request rather than hiding it, because answering it with
+;;; 501 is the caller's job; legal userinfo belongs in both, while fragments,
+;;; malformed percent escapes and bad hosts or ports never pass.
+;;;
+;;; Status codes, with the error offset in parentheses:
+;;;   0   a whole message, or one header from the iterator
+;;;   1   streaming input is empty, or the iterator reached the blank line
+;;;  -1   bad arguments, bounds, flags, budgets, iterator state or short metadata (-1)
+;;;  -2   the message is truncated, including a body or payload that runs past `end` (`end`)
+;;;  -3   exact mode got an empty span (`start`)
+;;;  -4   the message would pass `max-len` (`start`)
+;;;  -5   a bare LF, or a CR with no LF after it (that byte)
+;;;  -6   the start line is wrong: version, method, URI, status code or reason phrase (offending byte,
+;;;       the status start for a code outside 100..599, or the CR when the line ends early)
+;;;  -7   too many headers (the start of the first header past the budget)
+;;;  -8   header syntax: folded line, empty or bad name, space before the colon, control in the value
+;;;  -9   a second CSeq (its name)          -10  CSeq is malformed or required and absent
+;;; -11   a second Content-Length (its name) -12  Content-Length is malformed or past `max-body`
+;;; -13   exact mode found bytes after the message (the first trailing byte)
+;;; -14   an emitter destination is too small  -15  an interleaved payload passes 65535 bytes
+;;;
+;;; Metadata holds 18 slots: rc, error offset, header count, kind (0 interleaved, 1 request, 2 response),
+;;; version (0, 1 or 2), next position, headers start and end, body or payload start and end, content
+;;; length or payload length, CSeq, status, channel, method or reason start and end, and URI start and
+;;; end. Fields a message does not have read -1. A failure keeps rc, the offset and the number of headers
+;;; that were already complete, and clears everything else, which is what lets a caller compare the
+;;; iterator against the validator slot for slot. Short metadata is cleared within its length, and extra
+;;; slots past the documented ones keep whatever the caller put there.
+;;;
+;;; The header iterator runs the very step the validator runs, not a copy of it. The caller passes the
+;;; cursor, count, CSeq and Content-Length from the previous item -- CSeq and Content-Length start at -1
+;;; for absent, beside the message version -- and each call costs only its own line, so walking
+;;; a message stays O(N) overall. An item holds 12 slots: rc, error offset, count, name start
+;;; and end, trimmed value start and end, next cursor, CSeq, Content-Length (-1 while absent),
+;;; headers end and the position after the body. On that final item, the length slot holds the
+;;; effective body length, so a bodyless response reports 0 there rather than its wire Content-Length. The last two fill in when the iterator reaches
+;;; the blank line, and that call also applies the required CSeq, `max-len` and truncation
+;;; checks in the validator's order.
+;;;
+;;; Emitters are transactional. Each `-check` settles its scalar arguments, spans, output size against
+;;; `max-len` and the destination room before it scans any content, so refusing an oversized source
+;;; costs O(1) however large the source is. Each `-into` repeats the whole check and writes only on
+;;; success; a refusal leaves every destination byte as it found it. Header values go in already trimmed,
+;;; and the canonical form is `name: value` with one space, or `name:` alone when the value is empty.
+;;; A CSeq or Content-Length header gets the same decimal rules on the way out as on the way in, and
+;;; a method may not start with a dollar sign there either, since framing would read the line as binary.
+;;;
+;;; That zero-allocation guarantee has one precondition worth stating plainly, and it covers
+;;; validation, header iteration and writers alike. Any caller-owned metadata, iterator item or
+;;; destination passed to those calls must have been made in the same `with-arena` body, or no
+;;; arena may be open. Don't wrap a call for a record made outside in `with-arena`: the first write
+;;; in the arena copies the whole vector, extra slots included, and a result that leaves is copied
+;;; again on exit. Call without an arena, or make the records and use them inside one.
+;;;
+;;; Work stays linear in the bytes a budget admits. Framing settles each line before its grammar,
+;;; which is what gives a bare LF its own code, and that grammar then walks the line's spans a
+;;; constant number of times; no header ever sends the codec back over an earlier one, because the
+;;; duplicate state is two scalars carried forward, and bodies and payloads aren't scanned at all.
+;;;
+;;; Every public scalar passes a raw `u64<` guard before any arithmetic touches it, and the slot readers
+;;; test raw metadata words the same way, so a forged 64-bit slot cannot box, trap or pass as a size.
+(module rtsp_checked
+  (export RTSP-FLAG-ALLOW-V2 RTSP-FLAG-STRICT-METHODS RTSP-FLAG-REQUIRE-CSEQ
+          RTSP-FLAG-ASTERISK-OPTIONS-ONLY RTSP-KIND-INTERLEAVED RTSP-KIND-REQUEST
+          RTSP-KIND-RESPONSE RTSP-META-LEN RTSP-HEADER-LEN
+          rtsp-meta-new rtsp-header-new rtsp-meta-get rtsp-header-get rtsp-rc-name
+          rtsp-validate-range rtsp-stream-validate-range rtsp-header-next-range
+          rtsp-emit-interleaved-check rtsp-emit-interleaved-into
+          rtsp-emit-request-line-check rtsp-emit-request-line-into
+          rtsp-emit-status-line-check rtsp-emit-status-line-into
+          rtsp-emit-header-check rtsp-emit-header-into)
+
+  ;; Admit RTSP/2.0 alongside RTSP/1.0.
+  (def RTSP-FLAG-ALLOW-V2 () -> i64 1)
+  ;; Restrict methods to the twelve the two RFCs define.
+  (def RTSP-FLAG-STRICT-METHODS () -> i64 2)
+  ;; Require exactly one CSeq header rather than at most one.
+  (def RTSP-FLAG-REQUIRE-CSEQ () -> i64 4)
+  ;; Admit a lone star as the request URI only for OPTIONS.
+  (def RTSP-FLAG-ASTERISK-OPTIONS-ONLY () -> i64 8)
+  ;; Dollar-sign interleaved binary frame.
+  (def RTSP-KIND-INTERLEAVED () -> i64 0)
+  ;; Text request.
+  (def RTSP-KIND-REQUEST () -> i64 1)
+  ;; Text response.
+  (def RTSP-KIND-RESPONSE () -> i64 2)
+  ;; Slots in validator metadata.
+  (def RTSP-META-LEN () -> i64 18)
+  ;; Slots in a header item.
+  (def RTSP-HEADER-LEN () -> i64 12)
+
+  ;; Raw admission: negatives and words past the fixnum range both fail, without boxing.
+  (def- size? ((x i64)) -> bool (u64< x 1152921504606846976))
+  ;; Only the four documented flag bits may be set.
+  (def- flags? ((f i64)) -> bool (u64< f 16))
+  ;; One policy bit, always read after flags? has passed.
+  (def- flag? ((f i64) (v i64)) -> bool (not (fx= (fxand f v) 0)))
+  ;; Both endpoints are guarded before any subtraction or byte access.
+  (def- window? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (size? s) (size? e) (fx<= s e) (fx<= e (u8-vec-len b))))
+  ;; Budgets and flags shared by the validator and the iterator.
+  (def- budgets? ((f i64) (ml i64) (mh i64) (mb i64)) -> bool
+    (and (flags? f) (size? ml) (size? mh) (size? mb)))
+  ;; The scan limit: the earlier of the span end and the per-message budget, computed without overflow.
+  (def- limit-of ((s i64) (e i64) (ml i64)) -> i64
+    (if (fx< ml (fx- e s)) (fx+ s ml) e))
+
+  ;; Fresh validator metadata; this constructor is the only allocation on that path.
+  (def rtsp-meta-new () -> !i64-vec (i64-vec-make 18 -1))
+  ;; Fresh header item for the iterator.
+  (def rtsp-header-new () -> !i64-vec (i64-vec-make 12 -1))
+  ;; Read a documented status (-15..1) or an optional fixnum, testing the raw word with u64< so a
+  ;; forged slot never boxes. Short vectors and bad indexes read -1.
+  (def- slot ((m &i64-vec) (n i64) (i i64)) -> i64
+    (if (and (size? i) (fx< i n) (fx>= (i64-vec-len m) n)
+             (if (fx= i 0)
+               (u64< (u64+ (i64-vec-ref m i) 15) 17)
+               (u64< (u64+ (i64-vec-ref m i) 1) 1152921504606846977)))
+      (i64-vec-ref m i) -1))
+  ;; One validator metadata slot by index.
+  (def rtsp-meta-get ((m &i64-vec) (i i64)) -> i64 (slot m 18 i))
+  ;; One header item slot by index.
+  (def rtsp-header-get ((m &i64-vec) (i i64)) -> i64 (slot m 12 i))
+  ;; A plain description of a status code; anything outside -15..1 is unknown.
+  (def rtsp-rc-name ((rc i64)) -> str
+    (if (u64< (u64+ rc 15) 17)
+      (case rc
+        (0 "ok")
+        (1 "empty stream or end of headers")
+        (-1 "bad arguments, bounds, flags, budgets, state or short metadata")
+        (-2 "truncated message")
+        (-3 "empty input")
+        (-4 "message longer than max-len")
+        (-5 "bare CR or LF")
+        (-6 "bad start line")
+        (-7 "too many headers")
+        (-8 "bad header syntax")
+        (-9 "duplicate CSeq")
+        (-10 "bad or missing CSeq")
+        (-11 "duplicate Content-Length")
+        (-12 "bad Content-Length")
+        (-13 "trailing bytes")
+        (-14 "destination too small")
+        (-15 "interleaved payload longer than 65535")
+        (else "unknown rtsp error"))
+      "unknown rtsp error"))
+
+  ;; Clear slots [i..n) to -1, staying inside a short vector.
+  (def- clear ((m !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (or (fx>= i n) (fx>= i (i64-vec-len m))) m (clear (i64-vec-set m i -1) (fx+ i 1) n)))
+  ;; A failure keeps rc, the offset and the completed header count, and nothing else.
+  (def- meta-fail ((m !i64-vec) (rc i64) (off i64) (count i64)) -> !i64-vec
+    (let (((c !i64-vec) (clear m 0 18)))
+      (i64-vec-set (i64-vec-set (i64-vec-set c 0 rc) 1 off) 2 count)))
+  ;; An iterator failure keeps the state from before the offending line, so count, CSeq and
+  ;; Content-Length still describe the headers that did complete.
+  (def- item-fail ((m !i64-vec) (rc i64) (off i64) (count i64) (cseq i64) (cl i64)) -> !i64-vec
+    (let (((c !i64-vec) (clear m 0 12)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c 0 rc) 1 off) 2 count) 8 cseq) 9 cl)))
+
+  ;; RFC 9110 tchar: a visible byte that is not a separator.
+  (def- tchar? ((x i64)) -> bool
+    (and (fx>= x 33) (fx<= x 126)
+         (not (or (fx= x 34) (fx= x 40) (fx= x 41) (fx= x 44) (fx= x 47)
+                  (and (fx>= x 58) (fx<= x 64)) (and (fx>= x 91) (fx<= x 93))
+                  (fx= x 123) (fx= x 125)))))
+  ;; Visible ASCII, which is also the whole URI alphabet.
+  (def- vchar? ((x i64)) -> bool (and (fx>= x 33) (fx<= x 126)))
+  ;; A byte that may sit in a reason phrase or header value: tab, space or visible.
+  (def- field? ((x i64)) -> bool (or (fx= x 9) (and (fx>= x 32) (fx<= x 126))))
+  ;; ASCII decimal digit.
+  (def- digit? ((x i64)) -> bool (and (fx>= x 48) (fx<= x 57)))
+  ;; Space or tab.
+  (def- ows? ((x i64)) -> bool (or (fx= x 32) (fx= x 9)))
+  ;; First index at or after i whose byte is no tchar, or e.
+  (def- token-end ((b &u8-vec) (i i64) (e i64)) -> i64
+    (if (or (fx>= i e) (not (tchar? (u8-vec-ref b i)))) i (token-end b (fx+ i 1) e)))
+  ;; First index at or after i whose byte is not visible, or e.
+  (def- visible-end ((b &u8-vec) (i i64) (e i64)) -> i64
+    (if (or (fx>= i e) (not (vchar? (u8-vec-ref b i)))) i (visible-end b (fx+ i 1) e)))
+  ;; A UTF-8 continuation byte.
+  (def- cont? ((x i64)) -> bool (and (fx>= x 128) (fx<= x 191)))
+  ;; The second byte of a multibyte sequence, where the strict rules live: the ranges below are
+  ;; what keep out overlong forms, UTF-16 surrogates and anything past U+10FFFF.
+  (def- utf8-second? ((lead i64) (x i64)) -> bool
+    (cond ((fx= lead 224) (and (fx>= x 160) (fx<= x 191)))
+          ((fx= lead 237) (and (fx>= x 128) (fx<= x 159)))
+          ((fx= lead 240) (and (fx>= x 144) (fx<= x 191)))
+          ((fx= lead 244) (and (fx>= x 128) (fx<= x 143)))
+          (t (cont? x))))
+  ;; Sequence length a lead byte promises, or 0 for a lone continuation, an overlong C0/C1, or a
+  ;; lead past F4.
+  (def- utf8-len ((lead i64)) -> i64
+    (cond ((and (fx>= lead 194) (fx<= lead 223)) 2)
+          ((and (fx>= lead 224) (fx<= lead 239)) 3)
+          ((and (fx>= lead 240) (fx<= lead 244)) 4)
+          (t 0)))
+  ;; The rest of one multibyte sequence from its third byte on; each must be a continuation.
+  (def- utf8-tail? ((b &u8-vec) (i i64) (e i64)) -> bool
+    (cond ((fx>= i e) t) ((not (cont? (u8-vec-ref b i))) nil) (t (utf8-tail? b (fx+ i 1) e))))
+  ;; One strict multibyte sequence at i, returning its end or -1. A truncated sequence fails here
+  ;; rather than reading past the line, whatever byte the line framing left behind it.
+  (def- utf8-next ((b &u8-vec) (i i64) (e i64)) -> i64
+    (let ((n (utf8-len (u8-vec-ref b i))))
+      (if (or (fx= n 0) (fx> (fx+ i n) e)
+              (not (utf8-second? (u8-vec-ref b i) (u8-vec-ref b (fx+ i 1))))
+              (not (utf8-tail? b (fx+ i 2) (fx+ i n))))
+        -1 (fx+ i n))))
+  ;; First byte in [i..e) that isn't field text, or e. Both versions take strict UTF-8 beside
+  ;; ASCII, and malformed UTF-8 reports its lead byte. The version stays in the signature because
+  ;; callers already settle it, even though the text rule no longer depends on it.
+  (def- field-bad ((b &u8-vec) (i i64) (e i64) (ver i64)) -> i64
+    (cond ((fx>= i e) i)
+          ((field? (u8-vec-ref b i)) (field-bad b (fx+ i 1) e ver))
+          ((fx>= (u8-vec-ref b i) 128)
+           (let ((nx (utf8-next b i e))) (if (fx> nx 0) (field-bad b nx e ver) i)))
+          (t i)))
+  ;; First non-whitespace index in [i..e).
+  (def- trim-left ((b &u8-vec) (i i64) (e i64)) -> i64
+    (if (or (fx>= i e) (not (ows? (u8-vec-ref b i)))) i (trim-left b (fx+ i 1) e)))
+  ;; One past the last non-whitespace byte in [s..e).
+  (def- trim-right ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (or (fx<= e s) (not (ows? (u8-vec-ref b (fx- e 1))))) e (trim-right b s (fx- e 1))))
+  ;; Seven ASCII bytes in one i64, the first in the low eight bits and unused tail bytes zero.
+  ;; Literals are these integer constants, never strings read through a free accessor name, so
+  ;; a caller that defines its own string accessor has nothing here to capture. The codes stay
+  ;; visible at each call site, and two words cover the longest literal, `content-length`.
+  (def- pack ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
+    (fxor a (fxor (fxshl b 8) (fxor (fxshl c 16) (fxor (fxshl d 24)
+      (fxor (fxshl e 32) (fxor (fxshl f 40) (fxshl g 48))))))))
+  ;; Match n bytes of one packed word at p, shifting the word as bytes are spent so the loop
+  ;; carries no index and no second word.
+  (def- lit-word? ((b &u8-vec) (p i64) (n i64) (w i64)) -> bool
+    (cond ((fx<= n 0) t)
+          ((not (fx= (u8-vec-ref b p) (fxand w 255))) nil)
+          (t (lit-word? b (fx+ p 1) (fx- n 1) (fxshr w 8)))))
+  ;; Match an n-byte packed literal at p: the first seven bytes, then any tail in the second word.
+  (def- lit-at? ((b &u8-vec) (p i64) (n i64) (w0 i64) (w1 i64)) -> bool
+    (and (lit-word? b p (if (fx< n 7) n 7) w0)
+         (or (fx<= n 7) (lit-word? b (fx+ p 7) (fx- n 7) w1))))
+  ;; The span is exactly this literal. A length mismatch costs O(1), so a hostile megabyte-long
+  ;; method is refused against all twelve names without a second scan.
+  (def- word? ((b &u8-vec) (s i64) (e i64) (n i64) (w0 i64) (w1 i64)) -> bool
+    (and (fx= (fx- e s) n) (lit-at? b s n w0 w1)))
+  ;; Case-insensitive literal match against a lowercase word, because header names ignore case.
+  (def- ci-word? ((b &u8-vec) (p i64) (n i64) (w i64)) -> bool
+    (cond ((fx<= n 0) t)
+          (t (let ((x (u8-vec-ref b p)))
+               (if (fx= (if (and (fx>= x 65) (fx<= x 90)) (fx+ x 32) x) (fxand w 255))
+                 (ci-word? b (fx+ p 1) (fx- n 1) (fxshr w 8)) nil)))))
+  ;; Case-insensitive match of a whole packed literal, in the same two words as lit-at?.
+  (def- ci-at? ((b &u8-vec) (p i64) (n i64) (w0 i64) (w1 i64)) -> bool
+    (and (ci-word? b p (if (fx< n 7) n 7) w0)
+         (or (fx<= n 7) (ci-word? b (fx+ p 7) (fx- n 7) w1))))
+  ;; The span names this header, in any case.
+  (def- name? ((b &u8-vec) (s i64) (e i64) (n i64) (w0 i64) (w1 i64)) -> bool
+    (and (fx= (fx- e s) n) (ci-at? b s n w0 w1)))
+  ;; The span is OPTIONS, the one method a lone star may belong to under flag 8.
+  (def- options? ((b &u8-vec) (s i64) (e i64)) -> bool (word? b s e 7 (pack 79 80 84 73 79 78 83) 0))
+  ;; The twelve methods RFC 2326 and RFC 7826 define, in this order: DESCRIBE, ANNOUNCE,
+  ;; GET_PARAMETER, OPTIONS, PAUSE, PLAY, RECORD, REDIRECT, SETUP, SET_PARAMETER, TEARDOWN
+  ;; and PLAY_NOTIFY.
+  (def- standard-method? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (or (word? b s e 8 (pack 68 69 83 67 82 73 66) 69)
+        (word? b s e 8 (pack 65 78 78 79 85 78 67) 69)
+        (word? b s e 13 (pack 71 69 84 95 80 65 82) (pack 65 77 69 84 69 82 0))
+        (options? b s e)
+        (word? b s e 5 (pack 80 65 85 83 69 0 0) 0)
+        (word? b s e 4 (pack 80 76 65 89 0 0 0) 0)
+        (word? b s e 6 (pack 82 69 67 79 82 68 0) 0)
+        (word? b s e 8 (pack 82 69 68 73 82 69 67) 84)
+        (word? b s e 5 (pack 83 69 84 85 80 0 0) 0)
+        (word? b s e 13 (pack 83 69 84 95 80 65 82) (pack 65 77 69 84 69 82 0))
+        (word? b s e 8 (pack 84 69 65 82 68 79 87) 78)
+        (word? b s e 11 (pack 80 76 65 89 95 78 79) (pack 84 73 70 89 0 0 0))))
+  ;; The span is CSeq in any case, spelled `cseq` here because the match folds the input.
+  (def- cseq-name? ((b &u8-vec) (s i64) (e i64)) -> bool (name? b s e 4 (pack 99 115 101 113 0 0 0) 0))
+  ;; The span is Content-Length in any case, spelled `content-length` for the same reason.
+  (def- cl-name? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (name? b s e 14 (pack 99 111 110 116 101 110 116) (pack 45 108 101 110 103 116 104)))
+  ;; Unsigned decimal in [i..e), refusing overflow at the digit that would cross the limit, before
+  ;; the multiplication can overflow anything. Values are bad-flag, offset, value.
+  (def- decimal ((b &u8-vec) (i i64) (e i64) (lim i64) (v i64)) -> (values i64 i64 i64)
+    (cond ((fx>= i e) (values 0 -1 v))
+          ((not (digit? (u8-vec-ref b i))) (values 1 i -1))
+          (t (let ((d (fx- (u8-vec-ref b i) 48)))
+               (if (or (fx> d lim) (fx> v (fx/ (fx- lim d) 10)))
+                 (values 1 i -1)
+                 (decimal b (fx+ i 1) e lim (fx+ (fx* v 10) d)))))))
+  ;; A nonempty decimal span; an empty one fails where its first digit should have been.
+  (def- decimal-span ((b &u8-vec) (s i64) (e i64) (lim i64)) -> (values i64 i64 i64)
+    (if (fx>= s e) (values 1 s -1) (decimal b s e lim 0)))
+  ;; CSeq for this version: RTSP/2.0 gets 1*9DIGIT, RTSP/1.0 the u32 ceiling with leading zeros.
+  (def- cseq-span ((b &u8-vec) (s i64) (e i64) (ver i64)) -> (values i64 i64 i64)
+    (cond ((fx>= s e) (values 1 s -1))
+          ((fx= ver 2)
+           (bind ((bad i64) (off i64) (v i64))
+             (decimal b s (if (fx> e (fx+ s 9)) (fx+ s 9) e) 999999999 0)
+             (cond ((fx= bad 1) (values 1 off -1))
+                   ((fx> e (fx+ s 9)) (values 1 (fx+ s 9) -1))
+                   (t (values 0 -1 v)))))
+          (t (decimal b s e 4294967295 0))))
+
+  ;; Find the CRLF that ends the line starting before i, never scanning past the budget limit.
+  ;; Values are rc, offset, the CR index and the index after the LF. A CR at the very end of the
+  ;; budget is a cap or a truncation, not a bare CR, because its LF may simply not have arrived yet.
+  ;; A prefix that has already spent the whole budget is a cap rather than a truncation, since no
+  ;; extension of it could fit and asking the caller for more bytes would never help.
+  (def- find-line ((b &u8-vec) (i i64) (limit i64) (e i64) (s i64) (ml i64)) -> (values i64 i64 i64 i64)
+    (cond ((fx>= i limit) (if (or (fx< limit e) (fx>= (fx- limit s) ml)) (values -4 s -1 -1) (values -2 e -1 -1)))
+          ((fx= (u8-vec-ref b i) 10) (values -5 i -1 -1))
+          ((fx= (u8-vec-ref b i) 13)
+           (cond ((fx>= (fx+ i 1) limit) (if (or (fx< limit e) (fx>= (fx- limit s) ml)) (values -4 s -1 -1) (values -2 e -1 -1)))
+                 ((fx= (u8-vec-ref b (fx+ i 1)) 10) (values 0 -1 i (fx+ i 2)))
+                 (t (values -5 i -1 -1))))
+          (t (find-line b (fx+ i 1) limit e s ml))))
+  ;; Where a literal stops matching inside [p..le): -1 on a match, the CR when the line ends first.
+  (def- lit-err ((b &u8-vec) (p i64) (le i64) (n i64) (w i64)) -> i64
+    (cond ((fx<= n 0) -1)
+          ((fx>= p le) le)
+          ((not (fx= (u8-vec-ref b p) (fxand w 255))) p)
+          (t (lit-err b (fx+ p 1) le (fx- n 1) (fxshr w 8)))))
+  ;; One expected byte inside a line; -1 when it's there.
+  (def- byte-err ((b &u8-vec) (p i64) (le i64) (x i64)) -> i64
+    (cond ((fx>= p le) le) ((fx= (u8-vec-ref b p) x) -1) (t p)))
+  ;; `RTSP/1.0`, or `RTSP/2.0` under the version flag. Values are rc, offset, version, next index.
+  (def- version-at ((b &u8-vec) (p i64) (le i64) (f i64)) -> (values i64 i64 i64 i64)
+    (let ((bad (lit-err b p le 5 (pack 82 84 83 80 47 0 0))))
+      (cond ((fx>= bad 0) (values -6 bad -1 -1))
+            ((fx>= (fx+ p 5) le) (values -6 le -1 -1))
+            (t (let* ((d (u8-vec-ref b (fx+ p 5))) (dot (byte-err b (fx+ p 6) le 46))
+                      (zero (byte-err b (fx+ p 7) le 48)))
+                 (cond ((not (or (fx= d 49) (and (fx= d 50) (flag? f 1))))
+                        (values -6 (fx+ p 5) -1 -1))
+                       ((fx>= dot 0) (values -6 dot -1 -1))
+                       ((fx>= zero 0) (values -6 zero -1 -1))
+                       (t (values 0 -1 (fx- d 48) (fx+ p 8)))))))))
+  ;; Three status digits and the 100..599 range; values are rc, offset, status.
+  (def- status-at ((b &u8-vec) (p i64) (le i64)) -> (values i64 i64 i64)
+    (cond ((fx>= p le) (values -6 le -1))
+          ((not (digit? (u8-vec-ref b p))) (values -6 p -1))
+          ((fx>= (fx+ p 1) le) (values -6 le -1))
+          ((not (digit? (u8-vec-ref b (fx+ p 1)))) (values -6 (fx+ p 1) -1))
+          ((fx>= (fx+ p 2) le) (values -6 le -1))
+          ((not (digit? (u8-vec-ref b (fx+ p 2)))) (values -6 (fx+ p 2) -1))
+          (t (let ((v (fx+ (fx* 100 (fx- (u8-vec-ref b p) 48))
+                           (fx+ (fx* 10 (fx- (u8-vec-ref b (fx+ p 1)) 48))
+                                (fx- (u8-vec-ref b (fx+ p 2)) 48)))))
+               (if (and (fx>= v 100) (fx<= v 599)) (values 0 -1 v) (values -6 p -1))))))
+  ;; A response start line. One space separates the status, and the reason itself may still begin
+  ;; with spaces or tabs; RTSP/2.0 requires at least one reason character. Values are rc, offset, kind,
+  ;; version, headers start, status, reason start and reason end.
+  (def- response-line ((b &u8-vec) (s i64) (le i64) (nx i64) (f i64))
+      -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (bind ((rc i64) (off i64) (ver i64) (p i64)) (version-at b s le f)
+      (let ((sp (if (fx< rc 0) -1 (byte-err b p le 32))))
+        (cond ((fx< rc 0) (values rc off -1 -1 -1 -1 -1 -1))
+              ((fx>= sp 0) (values -6 sp -1 -1 -1 -1 -1 -1))
+              (t (bind ((src i64) (soff i64) (status i64)) (status-at b (fx+ p 1) le)
+                   (let ((sp2 (if (fx< src 0) -1 (byte-err b (fx+ p 4) le 32))))
+                     (cond ((fx< src 0) (values src soff -1 -1 -1 -1 -1 -1))
+                           ((fx>= sp2 0) (values -6 sp2 -1 -1 -1 -1 -1 -1))
+                           (t (let* ((rs (fx+ p 5)) (bad (field-bad b rs le ver)))
+                                (cond ((and (fx= ver 2) (fx>= rs le))
+                                       (values -6 rs -1 -1 -1 -1 -1 -1))
+                                      ((fx< bad le) (values -6 bad -1 -1 -1 -1 -1 -1))
+                                      (t (values 0 -1 2 ver nx status rs le)))))))))))))
+  ;; Method policy once the space after it is settled: the strict list, or any token.
+  (def- method-ok? ((b &u8-vec) (s i64) (e i64) (f i64)) -> bool
+    (or (not (flag? f 2)) (standard-method? b s e)))
+  ;; RFC 3986 unreserved byte.
+  (def- unreserved? ((x i64)) -> bool
+    (or (and (fx>= x 65) (fx<= x 90)) (and (fx>= x 97) (fx<= x 122))
+        (and (fx>= x 48) (fx<= x 57)) (fx= x 45) (fx= x 46) (fx= x 95) (fx= x 126)))
+  ;; RFC 3986 sub-delimiter.
+  (def- sub-delim? ((x i64)) -> bool
+    (or (fx= x 33) (fx= x 36) (fx= x 38) (fx= x 39) (fx= x 40) (fx= x 41) (fx= x 42)
+        (fx= x 43) (fx= x 44) (fx= x 59) (fx= x 61)))
+  ;; A plain path character; percent escapes get their own check in the span scanner.
+  (def- pchar? ((x i64)) -> bool
+    (or (unreserved? x) (sub-delim? x) (fx= x 58) (fx= x 64)))
+  ;; Hex digit for percent escapes and IPv6 groups.
+  (def- hex? ((x i64)) -> bool
+    (or (digit? x) (and (fx>= x 65) (fx<= x 70)) (and (fx>= x 97) (fx<= x 102))))
+  ;; Whether a byte belongs in userinfo (0), a path (1), a query (2) or a reg-name host (3). The disallowed visible
+  ;; bytes -- angle brackets, quotes, braces, bar, backslash, caret, backtick and hash -- are in
+  ;; none of these classes, so a fragment can't hide inside a path or query either.
+  (def- uri-class? ((kind i64) (x i64)) -> bool
+    (cond ((fx= kind 0) (or (unreserved? x) (sub-delim? x) (fx= x 58)))
+          ((fx= kind 1) (or (pchar? x) (fx= x 47)))
+          ((fx= kind 3) (or (unreserved? x) (sub-delim? x)))
+          (t (or (pchar? x) (fx= x 47) (fx= x 63)))))
+  ;; A percent-encoded span of one class. Every percent sign needs exactly two hex digits inside
+  ;; the span, which is what refuses both %ZZ and a truncated %2 at the end.
+  (def- uri-span? ((b &u8-vec) (i i64) (e i64) (kind i64)) -> bool
+    (cond ((fx>= i e) t)
+          ((fx= (u8-vec-ref b i) 37)
+           (and (fx<= (fx+ i 3) e) (hex? (u8-vec-ref b (fx+ i 1))) (hex? (u8-vec-ref b (fx+ i 2)))
+                (uri-span? b (fx+ i 3) e kind)))
+          ((uri-class? kind (u8-vec-ref b i)) (uri-span? b (fx+ i 1) e kind))
+          (t nil)))
+  ;; Where an authority ends (the first slash or question mark, or e) and its last at-sign,
+  ;; tracked in the same scan rather than walking the authority a second time to find it.
+  (def- authority-scan ((b &u8-vec) (i i64) (e i64) (seen i64)) -> (values i64 i64)
+    (if (or (fx>= i e) (fx= (u8-vec-ref b i) 47) (fx= (u8-vec-ref b i) 63)) (values i seen)
+      (authority-scan b (fx+ i 1) e (if (fx= (u8-vec-ref b i) 64) i seen))))
+  ;; First occurrence of a byte in [i..e), or -1.
+  (def- find-byte ((b &u8-vec) (i i64) (e i64) (x i64)) -> i64
+    (cond ((fx>= i e) -1) ((fx= (u8-vec-ref b i) x) i) (t (find-byte b (fx+ i 1) e x))))
+  ;; An IPv4 dotted quad in progress: octets done, digits and value in the current one. A leading
+  ;; zero is refused rather than read as octal by somebody downstream.
+  (def- ipv4-loop ((b &u8-vec) (i i64) (e i64) (octs i64) (dlen i64) (v i64)) -> bool
+    (cond ((fx>= i e) (and (fx= octs 3) (fx>= dlen 1)))
+          ((fx= (u8-vec-ref b i) 46)
+           (and (fx>= dlen 1) (fx< octs 3) (ipv4-loop b (fx+ i 1) e (fx+ octs 1) 0 0)))
+          ((digit? (u8-vec-ref b i))
+           (let ((nv (fx+ (fx* v 10) (fx- (u8-vec-ref b i) 48))))
+             (and (fx< dlen 3) (not (and (fx= dlen 1) (fx= v 0))) (fx<= nv 255)
+                  (ipv4-loop b (fx+ i 1) e octs (fx+ dlen 1) nv))))
+          (t nil)))
+  ;; A strict dotted quad.
+  (def- ipv4? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx>= (fx- e s) 7) (fx<= (fx- e s) 15) (ipv4-loop b s e 0 0 0)))
+  ;; First index at or after i that isn't a hex digit.
+  (def- hex-end ((b &u8-vec) (i i64) (e i64)) -> i64
+    (if (or (fx>= i e) (not (hex? (u8-vec-ref b i)))) i (hex-end b (fx+ i 1) e)))
+  ;; IPv6 groups after the first, tracking the count and whether a double colon already appeared.
+  ;; A dotted quad may close the address, where it spends the last two groups.
+  (def- ipv6-loop ((b &u8-vec) (i i64) (e i64) (groups i64) (dc bool)) -> bool
+    (let* ((j (hex-end b i e)) (n (fx- j i)))
+      (cond ((and (fx< j e) (fx= (u8-vec-ref b j) 46))
+             (and (ipv4? b i e) (if dc (fx< (fx+ groups 2) 8) (fx= (fx+ groups 2) 8))))
+            ((or (fx< n 1) (fx> n 4)) nil)
+            ((fx>= j e) (if dc (fx< (fx+ groups 1) 8) (fx= (fx+ groups 1) 8)))
+            ((not (fx= (u8-vec-ref b j) 58)) nil)
+            ((fx>= (fx+ j 1) e) nil)
+            ((fx= (u8-vec-ref b (fx+ j 1)) 58)
+             (cond (dc nil)
+                   ((fx>= (fx+ j 2) e) (fx< (fx+ groups 1) 8))
+                   ((fx= (u8-vec-ref b (fx+ j 2)) 58) nil)
+                   (t (ipv6-loop b (fx+ j 2) e (fx+ groups 1) t))))
+            (t (ipv6-loop b (fx+ j 1) e (fx+ groups 1) dc)))))
+  ;; A strict IPv6 address without its brackets, double colon at either edge included.
+  (def- ipv6? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (cond ((or (fx>= s e) (fx> (fx- e s) 45)) nil)
+          ((fx= (u8-vec-ref b s) 58)
+           (cond ((or (fx>= (fx+ s 1) e) (not (fx= (u8-vec-ref b (fx+ s 1)) 58))) nil)
+                 ((fx= (fx+ s 2) e) t)
+                 ((fx= (u8-vec-ref b (fx+ s 2)) 58) nil)
+                 (t (ipv6-loop b (fx+ s 2) e 0 t))))
+          (t (ipv6-loop b s e 0 nil))))
+  ;; Letters for an RFC 1123 hostname.
+  (def- alpha? ((x i64)) -> bool
+    (or (and (fx>= x 65) (fx<= x 90)) (and (fx>= x 97) (fx<= x 122))))
+  ;; RFC 1123 labels in progress: current length, whether it ended on a hyphen, and whether the
+  ;; current label is all digits, since a numeric last label is an address somebody will misread.
+  (def- host-loop ((b &u8-vec) (i i64) (e i64) (llen i64) (hyph bool) (digits bool)) -> bool
+    (cond ((fx>= i e) (and (fx>= llen 1) (not hyph) (not digits)))
+          ((fx= (u8-vec-ref b i) 46)
+           (and (fx>= llen 1) (not hyph) (fx< (fx+ i 1) e)
+                (host-loop b (fx+ i 1) e 0 nil t)))
+          ((fx= (u8-vec-ref b i) 45)
+           (and (fx>= llen 1) (fx< llen 63) (host-loop b (fx+ i 1) e (fx+ llen 1) t nil)))
+          ((digit? (u8-vec-ref b i))
+           (and (fx< llen 63) (host-loop b (fx+ i 1) e (fx+ llen 1) nil digits)))
+          ((alpha? (u8-vec-ref b i))
+           (and (fx< llen 63) (host-loop b (fx+ i 1) e (fx+ llen 1) nil nil)))
+          (t nil)))
+  ;; The RTSP/1.0 hostname: RFC 1123 labels of at most 253 bytes in all, with one trailing dot
+  ;; allowed and neither underscores nor percent escapes anywhere in it.
+  (def- hostname? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (let ((ee (if (and (fx> e s) (fx= (u8-vec-ref b (fx- e 1)) 46)) (fx- e 1) e)))
+      (and (fx< s ee) (fx<= (fx- ee s) 253) (host-loop b s ee 0 nil t))))
+  ;; An RFC 3986 reg-name for RTSP/2.0: unreserved bytes, sub-delimiters and sound percent
+  ;; escapes, with none of the authority delimiters among them. Digits and dots need no special
+  ;; case here, because a host that isn't a dotted quad still matches this rule.
+  (def- reg-name? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx< s e) (uri-span? b s e 3)))
+  ;; A port from 1 to 65535, read through the same bounded decimal as everything else.
+  (def- port? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (bind ((bad i64) (off i64) (v i64)) (decimal-span b s e 65535)
+      (and (fx= bad 0) (fx>= v 1))))
+  ;; An RFC 3986 future IP literal without its brackets: v, hex digits, a dot, then unreserved
+  ;; bytes, sub-delimiters or colons. RTSP/2.0 has to expose one rather than call it malformed.
+  (def- future-ip? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx< s e) (or (fx= (u8-vec-ref b s) 118) (fx= (u8-vec-ref b s) 86))
+         (let ((j (hex-end b (fx+ s 1) e)))
+           (and (fx> j (fx+ s 1)) (fx< j e) (fx= (u8-vec-ref b j) 46) (fx< (fx+ j 1) e)
+                (future-tail? b (fx+ j 1) e)))))
+  ;; The tail of a future literal, where a percent sign isn't an escape and doesn't belong.
+  (def- future-tail? ((b &u8-vec) (i i64) (e i64)) -> bool
+    (or (fx>= i e) (and (uri-class? 0 (u8-vec-ref b i)) (future-tail? b (fx+ i 1) e))))
+  ;; Host and optional port for this version. Brackets mean IPv6, or a future literal in 2.0, while an
+  ;; unbracketed host is a dotted quad beside an RFC 1123 hostname in RTSP/1.0 or an RFC 3986
+  ;; reg-name in RTSP/2.0.
+  (def- host-port? ((b &u8-vec) (s i64) (e i64) (ver i64)) -> bool
+    (cond ((fx>= s e) nil)
+          ((fx= (u8-vec-ref b s) 91)
+           (let ((close (find-byte b s e 93)))
+             (and (fx> close s) (or (ipv6? b (fx+ s 1) close) (and (fx= ver 2) (future-ip? b (fx+ s 1) close)))
+                  (or (fx= (fx+ close 1) e)
+                      (and (fx= (u8-vec-ref b (fx+ close 1)) 58)
+                           (port? b (fx+ close 2) e))))))
+          (t (let* ((colon (find-byte b s e 58)) (he (if (fx< colon 0) e colon)))
+               (and (or (ipv4? b s he) (if (fx= ver 2) (reg-name? b s he) (hostname? b s he)))
+                    (or (fx< colon 0) (port? b (fx+ colon 1) e)))))))
+  ;; Where the scheme ends and the authority begins, or -1. Schemes ignore case, as RFC 3986 says.
+  ;; RTSP/1.0 uses rtspu as a transport. RTSP/2.0 exposes the request too, because its caller owes
+  ;; that request a 501 and can't answer a URI this codec refused to show it.
+  (def- scheme-end ((b &u8-vec) (s i64) (e i64) (ver i64)) -> i64
+    (if (or (fx< (fx- e s) 7) (not (ci-at? b s 4 (pack 114 116 115 112 0 0 0) 0)))
+      -1
+      (let* ((x (u8-vec-ref b (fx+ s 4)))
+             (p
+               (if (or (fx= x 115) (fx= x 83) (fx= x 117) (fx= x 85))
+                 (fx+ s 5)
+                 (fx+ s 4))))
+        (if (and (fx<= (fx+ p 3) e) (lit-at? b p 3 (pack 58 47 47 0 0 0 0) 0)) (fx+ p 3) -1))))
+  ;; The path and query behind an authority in one scan, switching class at the first question
+  ;; mark rather than finding it first and then rereading the path. A hash belongs to neither
+  ;; class, so fragments fail here without a separate hunt for one.
+  (def- uri-tail? ((b &u8-vec) (i i64) (e i64) (kind i64)) -> bool
+    (cond ((fx>= i e) t)
+          ((and (fx= kind 1) (fx= (u8-vec-ref b i) 63)) (uri-tail? b (fx+ i 1) e 2))
+          ((fx= (u8-vec-ref b i) 37)
+           (and (fx<= (fx+ i 3) e) (hex? (u8-vec-ref b (fx+ i 1))) (hex? (u8-vec-ref b (fx+ i 2)))
+                (uri-tail? b (fx+ i 3) e kind)))
+          ((uri-class? kind (u8-vec-ref b i)) (uri-tail? b (fx+ i 1) e kind))
+          (t nil)))
+  ;; A whole RTSP request URI. RFC 7826 Section 20.2.2 imports its authority directly from
+  ;; RFC 3986 Section 3.2, optional userinfo and all, so userinfo belongs in both versions even
+  ;; and both versions expose the rtspu scheme. A hash anywhere in it is a fragment, and
+  ;; request URIs don't carry those, and each span's own class check is what refuses it.
+  (def- rtsp-uri? ((b &u8-vec) (s i64) (e i64) (ver i64)) -> bool
+    (let ((a (scheme-end b s e ver)))
+      (and (fx>= a 0)
+           (bind ((ae i64) (at i64)) (authority-scan b a e -1)
+             (and (or (fx< at 0) (uri-span? b a at 0))
+                  (host-port? b (if (fx< at 0) a (fx+ at 1)) ae ver)
+                  (uri-tail? b ae e 1))))))
+  ;; URI policy: a lone star, which belongs to OPTIONS alone under flag 8, or a real RTSP URI.
+  (def- uri-ok? ((b &u8-vec) (ms i64) (me i64) (us i64) (ue i64) (ver i64) (f i64)) -> bool
+    (if (and (fx= (fx- ue us) 1) (fx= (u8-vec-ref b us) 42))
+      (or (not (flag? f 8)) (options? b ms me))
+      (rtsp-uri? b us ue ver)))
+  ;; A request start line: token, single space, visible URI, single space, version, and nothing after
+  ;; the version. The URI end travels back where a response carries its status, since a request
+  ;; has no status, so nobody scans a long URI a second time just to fill metadata.
+  (def- request-line ((b &u8-vec) (s i64) (le i64) (nx i64) (f i64))
+      -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let* ((me (token-end b s le)) (sp (byte-err b me le 32)))
+      (cond ((fx= me s) (values -6 s -1 -1 -1 -1 -1 -1))
+            ((fx>= sp 0) (values -6 sp -1 -1 -1 -1 -1 -1))
+            ((not (method-ok? b s me f)) (values -6 s -1 -1 -1 -1 -1 -1))
+            (t (let* ((us (fx+ me 1)) (ue (visible-end b us le)) (sp2 (byte-err b ue le 32)))
+                 (cond ((fx= ue us) (values -6 us -1 -1 -1 -1 -1 -1))
+                       ((fx>= sp2 0) (values -6 sp2 -1 -1 -1 -1 -1 -1))
+                       (t (bind ((rc i64) (off i64) (ver i64) (p i64)) (version-at b (fx+ ue 1) le f)
+                            (cond ((fx< rc 0) (values rc off -1 -1 -1 -1 -1 -1))
+                                  ((not (fx= p le)) (values -6 p -1 -1 -1 -1 -1 -1))
+                                  ((not (uri-ok? b s me us ue ver f))
+                                   (values -6 us -1 -1 -1 -1 -1 -1))
+                                  (t (values 0 -1 1 ver nx ue s me)))))))))))
+  ;; Frame the first line, then dispatch. A token can't hold a slash, so `RTSP/` at the very start can
+  ;; only be a response, and a method named RTSP still parses as a method.
+  (def- start-line ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64))
+      -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (bind ((rc i64) (off i64) (le i64) (nx i64)) (find-line b s (limit-of s e ml) e s ml)
+      (cond ((fx< rc 0) (values rc off -1 -1 -1 -1 -1 -1))
+            ((and (fx>= (fx- le s) 5) (lit-at? b s 5 (pack 82 84 83 80 47 0 0) 0)) (response-line b s le nx f))
+            (t (request-line b s le nx f)))))
+
+  ;; Commit one header item, clearing the slots this outcome doesn't fill.
+  (def- item-write ((m !i64-vec) (rc i64) (count i64) (ns i64) (ne i64) (vs i64) (ve i64)
+                    (cursor i64) (cseq i64) (cl i64) (hend i64) (mnext i64)) -> !i64-vec
+    (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 -1) 2 count) 3 ns))
+           ((c !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 4 ne) 5 vs) 6 ve) 7 cursor)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c 8 cseq) 9 cl) 10 hend) 11 mnext)))
+  ;; Apply the CSeq and Content-Length rules to a syntactically complete header, then commit it.
+  ;; Duplicates fail before the new value is even read, since the second copy is the attack.
+  (def- header-semantic ((b &u8-vec) (cursor i64) (ns i64) (ne i64) (vs i64) (ve i64) (nx i64)
+                         (count i64) (cseq i64) (cl i64) (ver i64) (mb i64) (m !i64-vec)) -> !i64-vec
+    (cond ((cseq-name? b ns ne)
+           (if (fx>= cseq 0) (item-fail m -9 ns count cseq cl)
+             (bind ((bad i64) (off i64) (v i64)) (cseq-span b vs ve ver)
+               (if (fx= bad 1) (item-fail m -10 off count cseq cl)
+                 (item-write m 0 (fx+ count 1) ns ne vs ve nx v cl -1 -1)))))
+          ((cl-name? b ns ne)
+           (if (fx>= cl 0) (item-fail m -11 ns count cseq cl)
+             (bind ((bad i64) (off i64) (v i64)) (decimal-span b vs ve mb)
+               (if (fx= bad 1) (item-fail m -12 off count cseq cl)
+                 (item-write m 0 (fx+ count 1) ns ne vs ve nx cseq v -1 -1)))))
+          (t (item-write m 0 (fx+ count 1) ns ne vs ve nx cseq cl -1 -1))))
+  ;; One nonempty header line: no folding, the budget, a token name with the colon hard against it,
+  ;; then field text whose trimmed span is what the caller gets.
+  (def- header-line ((b &u8-vec) (cursor i64) (le i64) (nx i64) (count i64) (cseq i64) (cl i64)
+                     (ver i64) (mh i64) (mb i64) (m !i64-vec)) -> !i64-vec
+    (cond ((ows? (u8-vec-ref b cursor)) (item-fail m -8 cursor count cseq cl))
+          ((fx>= count mh) (item-fail m -7 cursor count cseq cl))
+          (t (let* ((ne (token-end b cursor le)) (colon (byte-err b ne le 58)))
+               (cond ((fx= ne cursor) (item-fail m -8 cursor count cseq cl))
+                     ((fx>= colon 0) (item-fail m -8 colon count cseq cl))
+                     (t (let ((bad (field-bad b (fx+ ne 1) le ver)))
+                          (if (fx< bad le) (item-fail m -8 bad count cseq cl)
+                            (let ((vs (trim-left b (fx+ ne 1) le)))
+                              (header-semantic b cursor cursor ne vs (trim-right b vs le)
+                                               nx count cseq cl ver mb m))))))))))
+  ;; The blank line: required CSeq first, then the message budget, then truncation, so a body that's
+  ;; both too long and missing reports the budget. No Content-Length means no body at all here,
+  ;; because RTSP frames the next message rather than reading to a closed connection. A 1xx, 204
+  ;; or 304 response has no body whatever its entity headers claim, which is what stops the next
+  ;; interleaved frame from being swallowed. The public iterator carries no status, so a status
+  ;; of -2 asks this step to read the status from its fixed offset, never the start line again.
+  ;; Response status from its fixed offset, or -1 for a request or malformed prefix. The reason
+  ;; phrase isn't touched, so a blank-line call still costs only its own line.
+  (def- fixed-status ((b &u8-vec) (s i64) (e i64) (f i64)) -> i64
+    (if (fx< (fx- e s) 13) -1
+      (bind ((rc i64) (off i64) (ver i64) (p i64)) (version-at b s (fx+ s 8) f)
+        (if (or (fx< rc 0) (not (fx= (u8-vec-ref b (fx+ s 8)) 32)) (not (fx= (u8-vec-ref b (fx+ s 12)) 32))) -1
+          (bind ((src i64) (soff i64) (status i64)) (status-at b (fx+ s 9) (fx+ s 12))
+            (if (fx< src 0) -1 status))))))
+  (def- header-finish ((b &u8-vec) (s i64) (e i64) (cursor i64) (nx i64) (count i64) (cseq i64) (cl i64)
+                       (f i64) (ml i64) (status i64) (m !i64-vec)) -> !i64-vec
+    (let* ((st (if (fx= status -2)
+                 (fixed-status b s e f) status))
+           (body (if (or (fx< cl 0) (and (fx>= st 100) (fx< st 200)) (fx= st 204) (fx= st 304)) 0 cl)))
+      (cond ((and (flag? f 4) (fx< cseq 0)) (item-fail m -10 cursor count cseq cl))
+            ((fx> body (fx- ml (fx- nx s))) (item-fail m -4 s count cseq cl))
+            ((fx> body (fx- e nx)) (item-fail m -2 e count cseq cl))
+            (t (item-write m 1 count -1 -1 -1 -1 nx cseq (if (fx< cl 0) -1 body) nx (fx+ nx body))))))
+  ;; The single header step behind both the validator and the public iterator.
+  (def- header-step ((b &u8-vec) (s i64) (e i64) (cursor i64) (count i64) (cseq i64) (cl i64)
+                     (ver i64) (f i64) (ml i64) (mh i64) (mb i64) (status i64) (m !i64-vec)) -> !i64-vec
+    (let ((limit (limit-of s e ml)))
+      (if (fx> cursor limit) (item-fail m -4 s count cseq cl)
+        (bind ((rc i64) (off i64) (le i64) (nx i64)) (find-line b cursor limit e s ml)
+          (cond ((fx< rc 0) (item-fail m rc off count cseq cl))
+                ((fx= le cursor) (header-finish b s e cursor nx count cseq cl f ml status m))
+                (t (header-line b cursor le nx count cseq cl ver mh mb m)))))))
+
+  ;; Is this iterator state one a previous item could honestly have produced? CSeq and Content-Length
+  ;; use raw u64< guards around their -1 sentinel, and seen fields can't outnumber the headers.
+  (def- state? ((s i64) (e i64) (cursor i64) (count i64) (cseq i64) (cl i64) (ver i64) (f i64)
+                (mh i64) (mb i64)) -> bool
+    (and (version? ver) (or (fx= ver 1) (flag? f 1)) (size? cursor) (size? count) (fx<= s cursor)
+         (fx<= cursor e) (fx<= count mh)
+         (u64< (u64+ cseq 1) (if (fx= ver 2) 1000000001 4294967297)) (u64< (u64+ cl 1) (u64+ mb 2))
+         (fx<= (fx+ (if (fx>= cseq 0) 1 0) (if (fx>= cl 0) 1 0)) count)))
+  ;; The next header of the message at `start`, or rc 1 at the blank line with the body span settled.
+  ;; Start at the headers start with count 0 and both fields -1, then feed each item back in.
+  (def rtsp-header-next-range ((b &u8-vec) (start i64) (end i64) (cursor i64) (count i64)
+                               (cseq i64) (content-length i64) (version i64) (flags i64) (max-len i64)
+                               (max-headers i64) (max-body i64) (item !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len item) 12) (clear item 0 12))
+          ((or (not (window? b start end)) (not (budgets? flags max-len max-headers max-body))
+               (not (state? start end cursor count cseq content-length version flags max-headers max-body)))
+           (item-fail item -1 -1 0 -1 -1))
+          (t (header-step b start end cursor count cseq content-length version flags
+                          max-len max-headers max-body -2 item))))
+
+  ;; Commit a whole message's first twelve slots, keeping the start-line fields already in 12..17.
+  (def- meta-write ((m !i64-vec) (rc i64) (count i64) (kind i64) (ver i64) (next i64) (hs i64)
+                    (he i64) (bs i64) (be i64) (cl i64) (cseq i64)) -> !i64-vec
+    (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 -1) 2 count) 3 kind))
+           ((c !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 4 ver) 5 next) 6 hs) 7 he)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c 8 bs) 9 be) 10 cl) 11 cseq)))
+  ;; Walk headers through the shared step until the blank line, one tail call per header. The metadata
+  ;; vector doubles as the item, since the item's twelve slots are its first twelve.
+  (def- text-loop ((b &u8-vec) (s i64) (e i64) (cursor i64) (count i64) (cseq i64) (cl i64)
+                   (f i64) (ml i64) (mh i64) (mb i64) (exact bool) (kind i64) (ver i64)
+                   (hs i64) (m !i64-vec)) -> !i64-vec
+    (let* (((step !i64-vec) (header-step b s e cursor count cseq cl ver f ml mh mb (if (fx= kind 2) (i64-vec-ref m 12) -1) m))
+           (rc (i64-vec-ref step 0)) (off (i64-vec-ref step 1)) (n (i64-vec-ref step 2))
+           (nx (i64-vec-ref step 7)) (cs (i64-vec-ref step 8)) (c (i64-vec-ref step 9))
+           (he (i64-vec-ref step 10)) (mnext (i64-vec-ref step 11)))
+      (cond ((fx< rc 0) (meta-fail step rc off n))
+            ((fx= rc 1)
+             (if (and exact (fx< mnext e)) (meta-fail step -13 mnext n)
+               (meta-write step 0 n kind ver mnext hs he he mnext (fx- mnext he) cs)))
+            (t (text-loop b s e nx n cs c f ml mh mb exact kind ver hs step)))))
+  ;; Text dispatch: settle the start line, park its fields in slots 12..17, then walk the headers.
+  (def- text-message ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mh i64) (mb i64)
+                      (exact bool) (m !i64-vec)) -> !i64-vec
+    (bind ((rc i64) (off i64) (kind i64) (ver i64) (hs i64) (aux i64) (ts i64) (te i64))
+      (start-line b s e f ml)
+      (if (fx< rc 0) (meta-fail m rc off 0)
+        (let* ((us (if (fx= kind 1) (fx+ te 1) -1))
+               ((c !i64-vec) (clear m 0 18))
+               ((p !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set c 12 (if (fx= kind 1) -1 aux)) 14 ts) 15 te)))
+          (text-loop b s e hs 0 -1 -1 f ml mh mb exact kind ver hs
+                     (i64-vec-set (i64-vec-set p 16 us) 17 (if (fx= kind 1) aux -1)))))))
+  ;; A dollar-sign frame: four header bytes, then a payload nobody needs to scan. The budget wins over
+  ;; truncation when the declared length breaks both, and exact mode rejects anything behind it.
+  (def- binary-frame ((b &u8-vec) (s i64) (e i64) (ml i64) (exact bool) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< ml 4) (meta-fail m -4 s 0))
+          ((fx< (fx- e s) 4) (meta-fail m -2 e 0))
+          (t (let* ((channel (u8-vec-ref b (fx+ s 1)))
+                    (n (fx+ (fx* 256 (u8-vec-ref b (fx+ s 2))) (u8-vec-ref b (fx+ s 3))))
+                    (total (fx+ 4 n)) (next (fx+ s total)))
+               (cond ((fx> total ml) (meta-fail m -4 s 0))
+                     ((fx> total (fx- e s)) (meta-fail m -2 e 0))
+                     ((and exact (fx< next e)) (meta-fail m -13 next 0))
+                     (t (let (((c !i64-vec) (clear m 0 18)))
+                          (i64-vec-set (meta-write c 0 0 0 0 next -1 -1 (fx+ s 4) next n -1)
+                                       13 channel))))))))
+  ;; Argument admission shared by both modes, then the first byte picks the framing.
+  (def- validate ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mh i64) (mb i64)
+                  (exact bool) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 18) (clear m 0 18))
+          ((or (not (window? b s e)) (not (budgets? f ml mh mb))) (meta-fail m -1 -1 0))
+          ((and exact (fx> (fx- e s) ml)) (meta-fail m -4 s 0))
+          ((fx= s e) (if exact (meta-fail m -3 s 0)
+                       (meta-write (clear m 0 18) 1 0 -1 -1 e -1 -1 -1 -1 -1 -1)))
+          ((fx= ml 0) (meta-fail m -4 s 0))
+          ((fx= (u8-vec-ref b s) 36) (binary-frame b s e ml exact m))
+          (t (text-message b s e f ml mh mb exact m))))
+  ;; Exactly one message filling `buf[start..end)`, with no trailing byte tolerated.
+  (def rtsp-validate-range ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                            (max-headers i64) (max-body i64) (meta !i64-vec)) -> !i64-vec
+    (validate b start end flags max-len max-headers max-body t meta))
+  ;; The first message in `buf[start..end)`, text or binary; slot 5 is where the next one begins, and
+  ;; an empty span reads rc 1 so a caller can loop until the stream runs dry.
+  (def rtsp-stream-validate-range ((b &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                                   (max-headers i64) (max-body i64) (meta !i64-vec)) -> !i64-vec
+    (validate b start end flags max-len max-headers max-body nil meta))
+
+  ;; A destination window: the length and write position are raw-guarded before any size arithmetic.
+  (def- dst? ((dlen i64) (wp i64)) -> bool (and (size? dlen) (size? wp) (fx<= wp dlen)))
+  ;; The two O(1) size refusals, budget before destination room, or 0 when the size fits both.
+  (def- size-err ((size i64) (ml i64) (dlen i64) (wp i64)) -> i64
+    (cond ((fx> size ml) -4) ((fx> size (fx- dlen wp)) -14) (t 0)))
+  ;; A version scalar is 1 or 2; writing 2.0 still needs the version flag.
+  (def- version? ((v i64)) -> bool (and (size? v) (or (fx= v 1) (fx= v 2))))
+  ;; Write one guarded byte; emitters only reach here after the whole check has passed.
+  (def- put ((out !u8-vec) (p i64) (x i64)) -> !u8-vec
+    (if (and (size? p) (fx< p (u8-vec-len out)) (size? x) (fx<= x 255)) (u8-vec-set out p x) out))
+  ;; Copy n bytes in one tail loop.
+  (def- copy ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0) out (copy (put out wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- n 1))))
+  ;; Write n bytes of one packed word at p, shifting it the way the matchers do.
+  (def- put-lit ((out !u8-vec) (p i64) (n i64) (w i64)) -> !u8-vec
+    (if (fx<= n 0) out (put-lit (put out p (fxand w 255)) (fx+ p 1) (fx- n 1) (fxshr w 8))))
+  ;; Write the CRLF that ends every emitted line.
+  (def- put-crlf ((out !u8-vec) (p i64)) -> !u8-vec (put (put out p 13) (fx+ p 1) 10))
+  ;; Write `RTSP/x.0` at p.
+  (def- put-version ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put (put (put (put-lit out p 5 (pack 82 84 83 80 47 0 0)) (fx+ p 5) (fx+ 48 v))
+              (fx+ p 6) 46) (fx+ p 7) 48))
+
+  ;; Interleaved frame size, or a refusal. A payload past 65535 fails before the budgets, because no
+  ;; budget could ever make it representable in two length bytes.
+  (def rtsp-emit-interleaved-check ((src &u8-vec) (sp i64) (se i64) (channel i64) (max-len i64)
+                                    (dlen i64) (wp i64)) -> i64
+    (cond ((or (not (window? src sp se)) (not (size? channel)) (fx> channel 255)
+               (not (size? max-len)) (not (dst? dlen wp))) -1)
+          ((fx> (fx- se sp) 65535) -15)
+          (t (let* ((size (fx+ 4 (fx- se sp))) (err (size-err size max-len dlen wp)))
+               (if (fx< err 0) err size)))))
+  ;; Write `$`, channel, big-endian length and payload; the destination stays untouched on refusal.
+  (def rtsp-emit-interleaved-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (se i64)
+                                   (channel i64) (max-len i64)) -> !u8-vec
+    (let ((size (rtsp-emit-interleaved-check src sp se channel max-len (u8-vec-len out) wp)))
+      (if (fx< size 0) out
+        (let ((n (fx- se sp)))
+          (copy (put (put (put (put out wp 36) (fx+ wp 1) channel)
+                          (fx+ wp 2) (fx/ n 256)) (fx+ wp 3) (fxmod n 256))
+                (fx+ wp 4) src sp n)))))
+  ;; Request line size, or a refusal: sizes first, then the version policy, method and URI.
+  (def rtsp-emit-request-line-check ((src &u8-vec) (ms i64) (me i64) (us i64) (ue i64) (version i64)
+                                     (flags i64) (max-len i64) (dlen i64) (wp i64)) -> i64
+    (cond ((or (not (window? src ms me)) (not (window? src us ue)) (not (version? version))
+               (not (flags? flags)) (not (size? max-len)) (not (dst? dlen wp))) -1)
+          (t (let* ((size (fx+ (fx- me ms) (fx+ (fx- ue us) 12))) (err (size-err size max-len dlen wp)))
+               (cond ((fx< err 0) err)
+                     ((and (fx= version 2) (not (flag? flags 1))) -6)
+                     ((or (fx= me ms) (fx= (u8-vec-ref src ms) 36) (fx< (token-end src ms me) me)
+                          (not (method-ok? src ms me flags))) -6)
+                     ((or (fx= ue us) (not (uri-ok? src ms me us ue version flags))) -6)
+                     (t size))))))
+  ;; Write `Method SP URI SP RTSP/x.0 CRLF`; nothing moves unless the whole line checked out.
+  (def rtsp-emit-request-line-into ((out !u8-vec) (wp i64) (src &u8-vec) (ms i64) (me i64)
+                                    (us i64) (ue i64) (version i64) (flags i64) (max-len i64))
+      -> !u8-vec
+    (let ((size (rtsp-emit-request-line-check src ms me us ue version flags max-len (u8-vec-len out) wp)))
+      (if (fx< size 0) out
+        (let* ((p1 (fx+ wp (fx- me ms))) (p2 (fx+ p1 (fx+ 1 (fx- ue us))))
+               ((a !u8-vec) (copy (put (copy out wp src ms (fx- me ms)) p1 32)
+                                  (fx+ p1 1) src us (fx- ue us))))
+          (put-crlf (put-version (put a p2 32) (fx+ p2 1) version) (fx+ p2 9))))))
+  ;; Status line size, or a refusal. The reason may begin with spaces or tabs and may be empty in
+  ;; RTSP/1.0, while RTSP/2.0 needs at least one character; the status must sit in 100..599.
+  (def rtsp-emit-status-line-check ((src &u8-vec) (rs i64) (re i64) (version i64) (status i64)
+                                    (flags i64) (max-len i64) (dlen i64) (wp i64)) -> i64
+    (cond ((or (not (window? src rs re)) (not (version? version)) (not (size? status))
+               (not (flags? flags)) (not (size? max-len)) (not (dst? dlen wp))) -1)
+          (t (let* ((size (fx+ 15 (fx- re rs))) (err (size-err size max-len dlen wp)))
+               (cond ((fx< err 0) err)
+                     ((and (fx= version 2) (not (flag? flags 1))) -6)
+                     ((or (fx< status 100) (fx> status 599)) -6)
+                     ((and (fx= version 2) (fx>= rs re)) -6)
+                     ((fx< (field-bad src rs re version) re) -6)
+                     (t size))))))
+  ;; Write `RTSP/x.0 SP 3DIGIT SP reason CRLF`, digits computed rather than copied from anywhere.
+  (def rtsp-emit-status-line-into ((out !u8-vec) (wp i64) (src &u8-vec) (rs i64) (re i64)
+                                   (version i64) (status i64) (flags i64) (max-len i64)) -> !u8-vec
+    (let ((size (rtsp-emit-status-line-check src rs re version status flags max-len (u8-vec-len out) wp)))
+      (if (fx< size 0) out
+        (let* (((a !u8-vec) (put (put-version out wp version) (fx+ wp 8) 32))
+               ((c !u8-vec) (put (put (put a (fx+ wp 9) (fx+ 48 (fx/ status 100)))
+                                      (fx+ wp 10) (fx+ 48 (fxmod (fx/ status 10) 10)))
+                                 (fx+ wp 11) (fx+ 48 (fxmod status 10)))))
+          (put-crlf (copy (put c (fx+ wp 12) 32) (fx+ wp 13) src rs (fx- re rs))
+                    (fx+ wp (fx+ 13 (fx- re rs))))))))
+  ;; Header content after the size refusals: a token name, an already-trimmed field value, and the
+  ;; decimal rules when the name is CSeq or Content-Length in any case.
+  (def- header-content ((src &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64) (ver i64) (mb i64)) -> i64
+    (cond ((or (fx= ne ns) (fx< (token-end src ns ne) ne)) -8)
+          ((and (fx< vs ve) (or (ows? (u8-vec-ref src vs))
+                                (ows? (u8-vec-ref src (fx- ve 1))))) -8)
+          ((fx< (field-bad src vs ve ver) ve) -8)
+          ((cseq-name? src ns ne)
+           (bind ((bad i64) (off i64) (v i64)) (cseq-span src vs ve ver)
+             (if (fx= bad 1) -10 0)))
+          ((cl-name? src ns ne)
+           (bind ((bad i64) (off i64) (v i64)) (decimal-span src vs ve mb)
+             (if (fx= bad 1) -12 0)))
+          (t 0)))
+  ;; Canonical header size, or a refusal: `name: value CRLF`, dropping even the space when the value
+  ;; is empty so the output carries no trailing whitespace to argue about.
+  (def rtsp-emit-header-check ((src &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64) (version i64) (flags i64)
+                               (max-len i64) (max-body i64) (dlen i64) (wp i64)) -> i64
+    (cond ((or (not (window? src ns ne)) (not (window? src vs ve)) (not (version? version))
+               (not (flags? flags))
+               (not (size? max-len)) (not (size? max-body)) (not (dst? dlen wp))) -1)
+          (t (let* ((size (fx+ (fx- ne ns) (fx+ (if (fx< vs ve) (fx+ 1 (fx- ve vs)) 0) 3)))
+                    (err (size-err size max-len dlen wp)))
+               (cond ((fx< err 0) err)
+                     ((and (fx= version 2) (not (flag? flags 1))) -6)
+                     (t (let ((bad (header-content src ns ne vs ve version max-body)))
+                          (if (fx< bad 0) bad size))))))))
+  ;; Write one canonical header; a bad name, value or decimal leaves the destination byte for byte.
+  (def rtsp-emit-header-into ((out !u8-vec) (wp i64) (src &u8-vec) (ns i64) (ne i64) (vs i64)
+                              (ve i64) (version i64) (flags i64) (max-len i64) (max-body i64)) -> !u8-vec
+    (let ((size (rtsp-emit-header-check src ns ne vs ve version flags max-len max-body (u8-vec-len out) wp)))
+      (if (fx< size 0) out
+        (let* ((p (fx+ wp (fx- ne ns)))
+               ((a !u8-vec) (put (copy out wp src ns (fx- ne ns)) p 58)))
+          (if (fx< vs ve)
+            (put-crlf (copy (put a (fx+ p 1) 32) (fx+ p 2) src vs (fx- ve vs))
+                      (fx+ p (fx+ 2 (fx- ve vs))))
+            (put-crlf a (fx+ p 1))))))))

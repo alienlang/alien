@@ -277,6 +277,7 @@
 ("lib-raster-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "raster")
 ("lib-regex-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "regex")
 ("lib-ropecrdt-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "ropecrdt")
+("lib-rtsp-checked-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "rtsp_checked")
 ("lib-scicomp-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "scicomp")
 ("lib-script-os-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "os")
 ("lib-script-pure-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "pure")
