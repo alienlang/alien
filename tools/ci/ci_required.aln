@@ -321,17 +321,17 @@
              (cons (cat "Makefile: the rule of " tgt " changed: check that it still does its work and fails when that fails, then first land its new pin beside the old one, and the recipe after it: " h) acc))
             (t acc))))))
 
-  ;; An error unless the sharded suite job runs the target tgt once, in an arm that a shard reaches, with only a plain number for the
-  ;; setting jobs. The Makefile pastes that into the command of a runner, so `4 --filter x` would leave out suites. form is the strict
-  ;; reading of that job: another key of the job or of the step, or a line of another kind, is an error there. runs are the runs
-  ;; that count in the whole workflow, so none may be elsewhere.
-  (def- one-run-errs ((tgt str) (jobs str) (form (pair (list str) (map str i64))) (runs (map str (list (list str))))) -> (list str)
-    (let* ((all (get-or runs tgt nil)) (ws (if (pairp all) (car all) nil)) (pre (cat jobs "=")))
-      (if (and (null (car form)) (fx= (get-or (cdr form) tgt 0) 1) (fx= (length all) 1) (fx= (length ws) 2) (equal (car ws) tgt)
-               (s/starts-with (cadr ws) pre) (s/digits-p (sub (cadr ws) (len pre) (len (cadr ws)))))
+  ;; An error unless the sharded suite job runs the target tgt once, in an arm that a shard reaches, with only a plain number from 1
+  ;; on for the setting jobs. The Makefile pastes that into the command of a runner, so `4 --filter x` would leave out suites. form is
+  ;; the strict reading of that job: another key of the job or of the step, or a line of another kind, is an error there. runs are the
+  ;; runs that count in the whole workflow, so none may be elsewhere, and whether ci-summary needs this job and checks its result.
+  (def- one-run-errs ((tgt str) (jobs str) (form (pair (list str) (map str i64))) (runs (pair (map str (list (list str))) bool))) -> (list str)
+    (let* ((all (get-or (car runs) tgt nil)) (ws (if (pairp all) (car all) nil)) (pre (cat jobs "=")))
+      (if (and (cdr runs) (null (car form)) (fx= (get-or (cdr form) tgt 0) 1) (fx= (length all) 1) (fx= (length ws) 2) (equal (car ws) tgt)
+               (s/starts-with (cadr ws) pre) (s/digits-p (sub (cadr ws) (len pre) (len (cadr ws)))) (not (s/starts-with (cadr ws) (cat pre "0"))))
         nil
         (list (cat "CI leaves the AlienDB suites out of make test-quick, so one shard of linux-domain-suites must run `make " tgt " " jobs "=N` once, with nothing "
-                "else in that make line and nothing in the job that could skip it or hide its failure. Runs that count: " (str all))))))
+                "else in that make line, N from 1 on, and nothing in the job or in ci-summary that could skip it or hide its failure. Runs that count: " (str all))))))
 
   ;; Problems with the AlienDB suites in the workflow yml. When it runs `make test-quick`, that has them all, and nothing is asked here.
   ;; When it names test-quick-without-db or the option behind it, that target and test-db must each run once. `required-recipes`
@@ -339,7 +339,7 @@
   (def db-errs ((yml str)) -> (list str)
     (if (not (or (s/contains yml "test-quick-without-db") (s/contains yml "--skip-db-suite")))
       nil
-      (let ((form (cov/check-shard-form yml)) (runs (cov/parse-ci-invoked-targets yml)))
+      (let ((form (cov/check-shard-form yml)) (runs (cov/parse-ci-workflow yml)))
         (append (one-run-errs "test-db" "DB_TEST_JOBS" form runs) (one-run-errs "test-quick-without-db" "QUICK_TEST_JOBS" form runs)))))
 
   ;; Problems with the required commands in the workflow yml and with their recipes in the Makefile text mk.

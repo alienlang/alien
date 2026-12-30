@@ -27,6 +27,9 @@
 ;; A step that runs the command `cmd`, with the key lines `keys` before its script.
 (def- step ((keys str) (cmd str)) -> str (cat "      - name: Moved\n" keys "        shell: bash\n        run: |\n          set -euo pipefail\n          " cmd "\n"))
 
+;; The start of a step of core-and-mt, a job that ci-summary checks.
+(def- other-step () -> str "      - name: AIR-M5A parity tests\n")
+
 ;; Edits that move, skip, narrow or mask the run `cmd`, whose line is `line`, each as (label edits). `at-step` starts the sharded step.
 (def- run-rows ((cmd str) (line str) (at-step str)) -> (list any)
   (let* ((instead (lambda ((label str) (to str)) -> any (list label (list (cons line to)))))
@@ -41,6 +44,9 @@
       (instead "make -n" (as (s/replace-all cmd "make " "make -n "))) (instead "MAKEFLAGS in front" (as (cat "MAKEFLAGS=-n " cmd))) (instead "a setting in front" (as (cat "ALIEN_X=1 " cmd)))
       (instead "exported MAKEFLAGS" (cat "              export MAKEFLAGS=-n\n" line)) (instead "a second setting" (as (cat cmd " DB_TEST_ARGS=x")))
       (instead "another option in the number of jobs" (as (s/replace-all cmd "=4" "=\"4 --filter pager\""))) (instead "no number of jobs" (as (s/replace-all cmd "=4" "=")))
+      (instead "no jobs" (as (s/replace-all cmd "=4" "=0"))) (instead "no jobs, longer" (as (s/replace-all cmd "=4" "=00")))
+      (list "a run in core-and-mt while ci-summary does not read the result of the sharded job"
+        (list (cons "${{ needs.linux-domain-suites.result }}" "success") (cons (other-step) (cat (step "" cmd) (other-step)))))
       (moved "in a step of its own" "" cmd) (moved "in a step for schedules" "        if: github.event_name == 'schedule'\n" cmd) (moved "in a step after failures" "        if: failure()\n" cmd)
       (moved "in a step that may fail" "        continue-on-error: true\n" cmd) (moved "in a step with MAKEFLAGS" "        env:\n          MAKEFLAGS: -n\n" cmd)
       (moved "masked in a step of its own" "" (cat cmd " || echo no")))))

@@ -42,7 +42,7 @@
     split-hws strip-unquoted-comment strip-grouped-amp join-mk-cont-loop find-mk-rule-colon mk-directive-line-p mk-define-start-p
     mk-conditional-depth leading-spaces find-yaml-kv-colon yaml-block-scalar-p unquote-yaml-scalar wf-st scan-workflow-yaml
     collect-summary-result-map advance-quote-state split-shell-cmds-loop tokenize-shell-cmd shell-assign-p target-char-p st-assert st-sum
-    check-parts-once job-pin-errs whole-job-text check-shard-form
+    check-parts-once job-pin-errs whole-job-text check-shard-form parse-ci-workflow
     ;; For ci_acr_jobs.aln, with some of the above.
     cut-entries number-lines)
 
@@ -1094,7 +1094,7 @@
               (scan-step-lines logical shards (map) 0 "" nil nil 0 nil 0 nil 0 (matrix-jobs shards) m)))))))
 
   ;; Return the invocation map and whether the pinned job is required by an active ci-summary.
-  (def- parse-ci-workflow ((yml-text str)) -> (pair (map str (list (list str))) bool)
+  (def parse-ci-workflow ((yml-text str)) -> (pair (map str (list (list str))) bool)
     (let* ((init-st (wf-st 0 -1 nil -1 "" -1 nil -1 -1 nil nil 0 -1 nil (map) (map) (map) nil))
            (w (scan-workflow-yaml (s/split-lines yml-text) init-st))
            (blocks (at w 0))
