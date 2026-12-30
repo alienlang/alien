@@ -42,7 +42,7 @@
                              (append extra (append (c-calls target heap) (list "--air-file" mir "--obj-file" obj)))))))
       obj))
 
-  ;; Verify the clean leaf for every target; the host object gets rebuilt with the header that amm_core.c includes.
+  ;; Verify the clean leaf for every target; the local object gets rebuilt with the header abi_check compares.
   (def check-targets ((root str) (tmp str) (src str) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
     (if (null xs)
       0
@@ -50,18 +50,31 @@
         (print (cat "[OK] core_boundary_test leaf verified for " t))
         (check-targets root tmp src (cdr xs)))))
 
-  ;; Link the harness with one leaf object and one build of the C wrapper. The leaf object is the tracked build, so its heap
-  ;; calls go to the tracker's amm_track_malloc and amm_track_free, which is what makes its leaks and double frees visible
-  ;; to the harness. The C wrapper makes no heap calls today. Its compile step renames malloc and free all the same, so that a
-  ;; heap call added later reaches the tracker, and its leaks fail a scenario even where there is no Valgrind. Only a compile
-  ;; step may have these flags: at a link step they do nothing, and Clang can reject unused ones under -Werror.
-  (def build-bin ((cc str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str)) -> str !exec
+  ;; The host source with other names for calloc and free, as tracked does for the leaf. The rename also
+  ;; The destructor calls the same renamed free, so the tracker sees the frees a thread's exit makes as well
+  ;; as the host's own. The context and a thread's error text live as long as the process and
+  ;; the thread do, so a scenario takes its heap baseline only after both exist on its own thread, and a
+  ;; request or encode vector that isn't freed still fails it.
+  (def- tracked-host ((src str)) -> str
+    (let ((out (s/replace-all (s/replace-all src "\"calloc\")" "\"amm_track_calloc\")") "\"free\")" "\"amm_track_free\")")))
+      (if (fx= (len out) (fx+ (len src) 20)) out (error "core_boundary_test: the host no longer declares calloc and free once"))))
+
+  ;; Compile one host source for a profile, with its heap calls tracked and its test hooks in. Returns the object.
+  (def- compile-host ((root str) (tmp str) (target str) (core-src str) (prof str) (name str)) -> str (!fs !fs-ro !exec)
+    (let* ((src (cat tmp "/" name "-host.als")) (obj (cat tmp "/" name "-core.o"))
+           (_1 (write-file src (tracked-host (read-file core-src))))
+           (_2 (must (cat "host " name)
+                     (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                           (cat root "/ext/media_mobile/core/build_host.aln") target prof "testing" obj
+                           "--source" src "-O2"))))
+      obj))
+
+  ;; Link the harness with one leaf object and one build of the host. Both objects are tracked builds, so their
+  ;; heap calls go to the tracker in hooks/, which is what makes a leaked output, request or encode vector fail
+  ;; a scenario even where there is no Valgrind.
+  (def build-bin ((cc str) (root str) (tmp str) (target str) (leaf-o str) (core-src str) (prof str) (name str)) -> str (!fs !fs-ro !exec)
     (let* ((core-o (cat tmp "/" name "-core.o")) (bin (cat tmp "/" name))
-           (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                        (cat "-DAMM_PROFILE=" prof) "-DAMM_TESTING"
-                        (cat "-I" tmp)))
-           (_1 (must (cat "C wrapper " name)
-                     (append flags (list "-Dmalloc=amm_track_malloc" "-Dfree=amm_track_free" "-c" core-src "-o" core-o))))
+           (_1 (compile-host root tmp target core-src prof name))
            (_2 (must (cat "harness " name)
                      (cons cc (append (harness-inputs tmp prof) (list core-o leaf-o "-lm" "-lpthread" "-o" bin))))))
       bin))
@@ -74,8 +87,9 @@
              (out (cat acc (at r 1) (at r 2))))
         (if (fx= (at r 0) 0) (run-modes bin (cdr ms) out) (vec (at r 0) out)))))
 
-  ;; The public and native prototypes come from the real generated headers. The wrapper includes both, and build-harness
-  ;; compares the hooks with them, so the scripted replies can't drift from the library the wrapper ships with.
+  ;; The public and native prototypes come from the real generated headers. build-harness compares the hooks
+  ;; and the drivers with them, and with the header the compiler emits for the host, so the scripted replies
+  ;; can't drift from the library the host ships with.
   (def emit-headers ((root str) (tmp str)) -> i64 !exec
     (let* ((_h (must "public header"
                      (list (cat root "/build/alien-run") (cat root "/ext/media_mobile/core/emit_amm_core.aln") (cat tmp "/amm_core.h"))))
@@ -85,7 +99,8 @@
                          "--file" (cat root "/lib/media_mods/media_ffi_full_native.aln")
                          "--out-obj" (cat tmp "/amm_native.o")))))
       0))
-  ;; Compile leaf_driver.aln or teardown_driver.aln to an object that every leaf or wrapper can be linked with.
+
+  ;; Compile leaf_driver.aln or teardown_driver.aln to an object that every leaf or host can be linked with.
   ;; From W93 R1 (7107311583a7): the worker-step and teardown drivers stay, now built against the Alien leaf.
   (def build-driver ((root str) (tmp str) (target str) (name str)) -> str !exec
     (let* ((obj (cat tmp "/" name ".o"))
@@ -100,20 +115,14 @@
            (r (sh/exec-timeout 60 nil (list bin) "")))
       (vec (at r 0) (cat (at r 1) (at r 2)))))
 
-  ;; Link teardown_driver.aln with one wrapper, the leaf and the scripted Alien hooks (W111), which replace the
+  ;; Link teardown_driver.aln with one host, the leaf and the scripted Alien hooks (W111), which replace the
   ;; scripted replies of the old C harness that W93 R1 used via -Dmain=harness_main. build-harness must run first
-  ;; so tmp holds hooks_hooks.o, hooks_full.o and hooks_sigs.s. The wrapper is compiled with the renamed heap calls of
-  ;; build-bin. Returns its exit code and output.
-  (def run-teardown-driver ((cc str) (tmp str) (driver str) (leaf-o str) (core-src str)) -> (vec any) !exec
-    (let* ((core-o (cat tmp "/teardown_driver-core.o")) (bin (cat tmp "/teardown_driver"))
-           (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                        "-DAMM_PROFILE=1" "-DAMM_TESTING"
-                        (cat "-I" tmp)))
-           (_1 (must "C wrapper teardown_driver"
-                     (append flags (list "-Dmalloc=amm_track_malloc" "-Dfree=amm_track_free" "-c" core-src "-o" core-o))))
-           (_2 (must "teardown_driver link"
-                     (list cc driver core-o leaf-o
-                           (cat tmp "/hooks_hooks.o") (cat tmp "/hooks_full.o") (cat tmp "/hooks_sigs.s")
-                           "-lm" "-lpthread" "-o" bin))))
+  ;; so tmp holds hooks_hooks.o, hooks_full.o and hooks_sigs.s. The host is the tracked build of build-bin, so
+  ;; the tracker also sees its heap calls here. Returns its exit code and output.
+  (def run-teardown-driver ((cc str) (root str) (tmp str) (target str) (driver str) (leaf-o str) (core-src str)) -> (vec any) (!fs !fs-ro !exec)
+    (let* ((core-o (compile-host root tmp target core-src "1" "teardown_driver")) (bin (cat tmp "/teardown_driver"))
+           (_ (must "teardown_driver link"
+                    (list cc driver core-o leaf-o (cat tmp "/hooks_hooks.o") (cat tmp "/hooks_full.o")
+                          (cat tmp "/hooks_sigs.s") "-lm" "-lpthread" "-o" bin))))
       (run-modes bin (list "") "")))
 )

@@ -6,18 +6,18 @@
 ;;;   full ("full" arg): AMM_PROFILE=1 full profile (lib/media_mods/media_ffi_full_native.aln; includes
 ;;;                      nativeEncode, nativeProbe, nativeDecodeRegion, nativeDecodeThumbnail,
 ;;;                      and nativeExtractMeta).
-;;; Objects and generated C headers, the public amm_core.h included, go to build/obj, so jniLibs holds only the .so.
+;;; Objects and the generated public amm_core.h go to build/obj, so jniLibs holds only the .so that ships.
 ;;; The engine is the profile above plus the JNI bridge lib/media_mods/media_jni.aln, compiled as one unit so that both
-;;; share one runtime. Java threads stay attached to it, so the core keeps it loaded (AMM_KEEP_RUNTIME) and the library
+;;; share one runtime. Java threads stay attached to it, so the host keeps it loaded (its keep mode) and the library
 ;;; never unloads (-z nodelete). AlienMedia.shutdown() is therefore final: loading the library again with dlclose and
 ;;; dlopen returns the stopped runtime, and decodes fail with amm_error=9.
 ;;; Links with -Wl,-z,max-page-size=16384, then checks the page alignment, stack header and exports of the library the
 ;;; linker wrote. A library that fails goes to build/obj with .refused added to its name. Prints [SKIP] and exits 0 when Android NDK is absent.
-;;; Only the JNI names export, by the version script (--hidden would hide them too). The Alien engine gets per-function sections and the C gets function and data
-;;; sections, so --gc-sections drops what the JNI surface never reaches, backtrace table included. The engine
+;;; Only the JNI names export, by the version script (--hidden would hide them too). The Alien engine gets per-function sections, so --gc-sections drops what the JNI surface never reaches,
+;;; backtrace table included. Typed Alien-S objects carry one text section, so the leaf and the host stay whole. The engine
 ;;; stays at -O1. On the decode profile -Os was 30-34% smaller stripped and -O2 was 41-43% larger, measured
 ;;; on aarch64 with clang and lld against stub Bionic libraries, with no NDK present. Decoding
-;;; tests/media/fixtures/sof2_prog_dri_33x25.jpg through amm_core.c on an x86-64 Linux host under cachegrind
+;;; tests/media/fixtures/sof2_prog_dri_33x25.jpg through the C wrapper of the time on an x86-64 Linux host under cachegrind
 ;;; took 193M instructions at -O1 and 598M at -Os for 200 decodes. The baseline
 ;;; examples/alienpic/assets/photos/europa/photo_0.jpg was much closer, at 184M against 200M for 20 decodes,
 ;;; so progressive JPEG is the case that decides it and the size isn't free there. The .so stays unstripped, because Gradle strips
@@ -58,7 +58,7 @@
 (def- stage-rules ((dir str)) -> bool (!fs !fs-ro)
   (progn (sh/mkdir-p (cat dir "/build")) (write-file (cat dir "/build/proguard.txt") (read-file (cat dir "/consumer-rules.pro"))) t))
 
-;; Entrypoint: checks NDK availability, compiles aarch64 Alien .o (profile and JNI bridge) + Alien-S leaf .o + amm_core.c into 16 KiB-aligned .so.
+;; Entrypoint: checks NDK availability, compiles aarch64 Alien .o (profile and JNI bridge) + Alien-S leaf and host .o into 16 KiB-aligned .so.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
   (let* ((ndk-cc (find-ndk-clang))
          (args (cdr (sys-argv)))
@@ -66,13 +66,14 @@
          (entry (if (equal profile "1") "lib/media_mods/media_ffi_full_native.aln" "lib/media_mods/media_ffi_decode_native.aln")))
     (if (equal ndk-cc "")
       (progn
-        (print "[SKIP] build_aar: Android NDK (aarch64-linux-android35-clang) not found")
+                            (print "[SKIP] build_aar: Android NDK (aarch64-linux-android35-clang) not found")
         0)
       (let* ((out-dir "ext/media_mobile/android/build/jniLibs/arm64-v8a")
              (obj-dir "ext/media_mobile/android/build/obj/arm64-v8a")
              (unit (cat obj-dir "/amm_android.aln"))
              (a-obj (cat obj-dir "/amm_alien.o"))
              (s-obj (cat obj-dir "/amm_core_leaf_s.o"))
+             (h-obj (cat obj-dir "/amm_core_host_s.o"))
              (so-out (cat out-dir "/libalien_media_jni.so")))
         (stage-rules "ext/media_mobile/android")
         (sh/rm-rf out-dir)
@@ -87,7 +88,6 @@
                                      "--android-api" "35" "--out-obj" a-obj "--lib" "-O1"
                                      "--function-sections"
                                      "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_"
-                                     "--emit-header" (cat obj-dir "/amm_native.h")
                                      "--file" unit) "")
                      (list 1 "" ""))))
           (if (not (= (at r1 0) 0))
@@ -96,28 +96,28 @@
                    1)
             (let ((rs (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                                          "--android-api" "35" "-Os" "--allow-extern-c" "--verify-ir" "--caps" "none"
-                                         "--emit-header" (cat obj-dir "/amm_leaf_s.h")
                                          "--file" "ext/media_mobile/core/amm_core_leaf_s.als" "--out-obj" s-obj) "")))
               (if (not (= (at rs 0) 0))
                 (progn (print "build_aar: alien-s leaf aarch64-linux-android compile failed") 1)
-                (let ((r2 (sh/exec-cmd (list ndk-cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                             "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
-                                             "-ffunction-sections" "-fdata-sections" "-fno-ident"
-                                             "-mno-outline-atomics" "-Wl,-z,max-page-size=16384"
-                                             "-Wl,-z,noexecstack" "-Wl,-z,relro" "-Wl,-z,now" "-Wl,-z,nodelete"
-                                             "-Wl,--gc-sections" "-Wl,--as-needed" "-Wl,--build-id=sha1"
-                                             "-Wl,-soname,libalien_media_jni.so"
-                                             (cat "-Wl,--version-script=" obj-dir "/alien_media_jni.map")
-                                             (cat "-DAMM_PROFILE=" profile) "-DAMM_KEEP_RUNTIME=1"
-                                             (cat "-I" obj-dir)
-                                             "ext/media_mobile/core/amm_core.c"
-                                             a-obj s-obj "-lm" "-o" so-out) "")))
-                  (cond
-                    ((not (= (at r2 0) 0)) (print "build_aar: NDK link failed") 1)
-                    ((not (library-ok so-out (cat obj-dir "/libalien_media_jni.so.refused"))) 1)
-                    (t
-                      (print (cat "Built " so-out))
-                      (if (null (sh/which "kotlinc"))
-                        (print "[SKIP] build_aar: kotlinc/Android SDK not found; skipping classes.jar + .aar packaging")
-                        (print "Note: stage classes.jar + AndroidManifest.xml + proguard.txt + jniLibs/arm64-v8a/libalien_media_jni.so (as jni/arm64-v8a) into alien-media.aar"))
-                      0)))))))))))
+                (let ((rhost (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                             "ext/media_mobile/core/build_host.aln" "aarch64-linux-android"
+                                             profile "keep" h-obj "-Os" "--android-api" "35") "")))
+                  (if (not (= (at rhost 0) 0))
+                    (progn (print "build_aar: alien-s host aarch64-linux-android compile failed") 1)
+                    (let ((r2 (sh/exec-cmd (list ndk-cc "-O2" "-shared" "-fPIC" "-fno-ident"
+                                                 "-mno-outline-atomics" "-Wl,-z,max-page-size=16384"
+                                                 "-Wl,-z,noexecstack" "-Wl,-z,relro" "-Wl,-z,now" "-Wl,-z,nodelete"
+                                                 "-Wl,--gc-sections" "-Wl,--as-needed" "-Wl,--build-id=sha1"
+                                                 "-Wl,-soname,libalien_media_jni.so"
+                                                 (cat "-Wl,--version-script=" obj-dir "/alien_media_jni.map")
+                                                 a-obj s-obj h-obj "-lm" "-o" so-out) "")))
+                      (cond
+                        ((not (= (at r2 0) 0)) (print "build_aar: NDK link failed") 1)
+                        ((not (library-ok so-out (cat obj-dir "/libalien_media_jni.so.refused"))) 1)
+                        (t
+                          (print (cat "Built " so-out))
+                          (if (null (sh/which "kotlinc"))
+                            (print "[SKIP] build_aar: kotlinc/Android SDK not found; skipping classes.jar + .aar packaging")
+                            (print "Note: stage classes.jar + AndroidManifest.xml + proguard.txt + jniLibs/arm64-v8a/libalien_media_jni.so (as jni/arm64-v8a) into alien-media.aar"))
+                          0))))))))))))
+)

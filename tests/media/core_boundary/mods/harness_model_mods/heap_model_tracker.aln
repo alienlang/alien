@@ -1,7 +1,7 @@
 ;;; tests/media/core_boundary/mods/harness_model_mods/heap_model_tracker.aln -- Checks, random numbers and the tracked heap of the core
 ;;; boundary harness.
-;;; The wrapper build renames malloc and free to amm_track_malloc and amm_track_free in hooks/hooks.als, so every leak and extra free
-;;; of amm_core.c is visible here. An extern-c name belongs to the whole program, so importing this module is enough to call one.
+;;; The suite renames the leaf's malloc and free and the host's calloc and free to the amm_track_* functions in
+;;; hooks/hooks.als, so every leak and extra free of either object is visible here. An extern-c name belongs to the whole program, so importing this module is enough to call one.
 
 (module mods.harness_model_mods.heap_model_tracker
   (export die chk tally one-of one-word)

@@ -64,7 +64,7 @@
   ;; Every file the C11 matrix links or includes, so a failed object unit can't leave it to guess.
   (def- sdk-c-artifacts () -> (list str)
     (list "amm_p0.o" "amm_p1.o" "sdk_c_driver.o" "sdk_c_worker.o" "sdk_c_state.o" "sdk_c_state_tsan.o"
-          "amm_core_leaf_s.o" "amm_core_leaf_os.o" "amm_leaf_s.h" "amm_core.h" "p0/amm_native.h" "p1/amm_native.h"))
+          "amm_core_leaf_s.o" "amm_core_leaf_os.o" "amm_core.h" "p0/amm_native.h" "p1/amm_native.h"))
 
   ;; The first artifact missing under wdir, or "".
   (def- missing-artifact ((wdir str) (names (list str))) -> str (!fs-ro)
@@ -97,7 +97,7 @@
                 (outs (cond ((equal group "p0") (list "amm_p0.o" "p0/amm_native.h"))
                             ((equal group "p1") (list "amm_p1.o" "p1/amm_native.h"))
                             (t (list "amm_core.h" "sdk_c_driver.o" "sdk_c_worker.o" "sdk_c_state.o" "sdk_c_state_tsan.o"
-                                     "amm_core_leaf_s.o" "amm_core_leaf_os.o" "amm_leaf_s.h"))))
+                                     "amm_core_leaf_s.o" "amm_core_leaf_os.o"))))
                 (bad (if (clear-outputs wdir outs) (sdk-c-objects alien htgt wdir group) "stale C11 objects"))
                 (missing (if (fx= (len bad) 0) (missing-artifact wdir outs) "")))
            (cond ((fx> (len bad) 0)
@@ -136,9 +136,9 @@
                  ((fx> (len missing) 0)
                   (progn (print (cat "[FAIL] sdk_c_test: " missing " is missing, so the C11 matrix has nothing complete to link")) (list 1 0)))
                  (t
-             (let ((r (sdk-c-matrix wdir gcc (sdk-c-clang))))
+             (let ((r (sdk-c-matrix htgt wdir gcc (sdk-c-clang))))
                (if (= (nth 0 r) 0)
-                 (print (cat "[PASS] sdk_c_test: Pure-Alien driver, gcc AMM_PROFILE=0/1 (-O2/-Os leaves) + -fshort-enums + prod (all 7 AMM_TESTING"
+                 (print (cat "[PASS] sdk_c_test: Pure-Alien driver, gcc AMM_PROFILE=0/1 (-O2/-Os leaves) + -fshort-enums + prod (all 8 AMM_TESTING"
                              " modes), clang, ASan+UBSan, TSan, valgrind" (if (> (nth 1 r) 0) " (minus the [SKIP] gates above)" "")))
                  nil)
                r)))))))))

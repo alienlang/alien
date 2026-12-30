@@ -1,4 +1,4 @@
-;;; tests/media/core_boundary/harness.aln -- Program that core_boundary_test.aln links with one build of amm_core.c, one build
+;;; tests/media/core_boundary/harness.aln -- Program that core_boundary_test.aln links with one build of the pthread host, one build
 ;;; of its Typed Alien-S leaf, and hooks/. Usage: harness MODE, with a scenario of mods/harness_scenarios_mods/lifecycle.aln.
 ;;; Each scenario runs in a process of its own, because a trapped runtime stays trapped.
 ;;; Status 0 follows the line CORE_BOUNDARY_<MODE>_OK, 2 an unknown mode, and 42 a line on stderr that starts with MISMATCH.

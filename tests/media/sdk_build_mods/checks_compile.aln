@@ -6,18 +6,18 @@
   (import str :as s)
   (import sdk_build_mods.support :only (report))
 
-  ;; Compiles src for the given byte order without linking; headers come from the android-full tree.
-  (def order-cc ((cc str) (root str) (d str) (src str) (extra (list str))) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-DAMM_PROFILE=1" (cat "-I" d)
-                               (cat "-I" d "/ext/media_mobile/android/build/obj/arm64-v8a"))
-                         (append extra (list (cat root "/ext/media_mobile/" src)))) ""))
+  ;; Compiles the public header that the Android packager generated into d for the given byte order, without
+  ;; linking. The header stands alone, so nothing else in that tree can rescue it.
+  (def order-cc ((cc str) (d str) (extra (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-DAMM_PROFILE=1")
+                         (append extra (list (cat d "/ext/media_mobile/android/build/obj/arm64-v8a/amm_core.h")))) ""))
 
-  ;; A source must compile as is, also under -Wundef for projects that use it, and must stop at the byte-order #error when the compiler reports big-endian.
-  (def check-order ((cc str) (root str) (d str) (src str)) -> i64 (!io !exec)
-    (let ((le (order-cc cc root d src (list "-Wundef" "-Werror")))
-          (be (order-cc cc root d src (list "-U__BYTE_ORDER__" "-D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__"))))
+  ;; The generated header must compile as is, also under -Wundef for projects that use it, and must stop at the byte-order #error when the compiler reports big-endian.
+  (def check-order ((cc str) (d str)) -> i64 (!io !exec)
+    (let ((le (order-cc cc d (list "-Wundef" "-Werror")))
+          (be (order-cc cc d (list "-U__BYTE_ORDER__" "-D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__"))))
       (report (and (fx= (at le 0) 0) (not (fx= (at be 0) 0)) (s/contains (at be 2) "requires a little-endian target"))
-              (cat src " compiles under -Wundef and its big-endian build is rejected") (cat (at le 2) (at be 2)))))
+              "the generated amm_core.h compiles under -Wundef and its big-endian build is rejected" (cat (at le 2) (at be 2)))))
 
   ;; Compiles the generated public header alone for a bare-metal clang target.
   (def header-cc ((clang str) (hdr str) (target str)) -> (tuple i64 str str) !exec

@@ -11,10 +11,9 @@
   ;; True when the recorded link call carries exactly what the Android library needs. linker_args expands
   ;; -Wl lists and -Xlinker pairs first, so a cancellation hiding in either one still shows up.
   (def media-link-ok ((args (list str))) -> bool
-    (and (la/sections-ok args)
-         (la/link-ok args "ext/media_mobile/android/build/obj/arm64-v8a/alien_media_jni.map"
-                     (list "-shared" "L:--build-id=sha1" "L:--as-needed" "L:--soname=libalien_media_jni.so" "-DAMM_KEEP_RUNTIME=1")
-                     (list "max-page-size=16384" "noexecstack" "relro" "now" "nodelete"))))
+    (la/link-ok args "ext/media_mobile/android/build/obj/arm64-v8a/alien_media_jni.map"
+                     (list "-shared" "L:--build-id=sha1" "L:--as-needed" "L:--soname=libalien_media_jni.so")
+                     (list "max-page-size=16384" "noexecstack" "relro" "now" "nodelete")))
 
   ;; Sorted names of the symbols starting with Java_ that a readelf listing defines with global binding and default
   ;; visibility. The prefix that every AlienMedia method has is dropped.
@@ -25,6 +24,22 @@
                      (if (and (s/starts-with name "Java_") (equal (nth 4 w) "GLOBAL") (equal (nth 5 w) "DEFAULT") (not (equal (nth 6 w) "UND")))
                        (put acc (s/replace-all name "Java_dev_alien_media_AlienMedia_native" "") t)
                        acc)))))
+
+  ;; True when a readelf listing has sym with the given index field, such as UND or a section number.
+  (def- symbol-is ((lines (list str)) (sym str) (und bool)) -> bool
+    (and (not (null lines))
+         (let ((w (s/split-ws (car lines))))
+           (or (and (fx= (len w) 8) (equal (nth 7 w) sym) (equal (equal (nth 6 w) "UND") und))
+               (symbol-is (cdr lines) sym und)))))
+
+  ;; The Android host keeps the runtime loaded. Its object therefore defines amm_profile itself and doesn't
+  ;; reference the runtime shutdown at all, while a production host does the opposite. Checking the compiled
+  ;; object catches a packager that stops asking for keep mode, whatever its source says.
+  (def- keep-runtime-ok ((host str)) -> bool !exec
+    (let ((lines (s/split-lines (at (sh/exec-cmd (list "readelf" "-sW" host) "") 1))))
+      (and (symbol-is lines "amm_profile" nil)
+           (not (symbol-is lines "amm_alien_lib_shutdown" t))
+           (not (symbol-is lines "amm_alien_lib_shutdown" nil)))))
 
   ;; The native methods that AlienMedia.kt declares, sorted.
   (def jni-want () -> str "AbiVersion Decode DecodeRegion DecodeThumbnail DecodeThumbnailEx Encode ExifOrientation ExtractMeta Probe Shutdown")
@@ -49,8 +64,9 @@
                    (s/contains eng-t ".text.")
                    (equal jni (jni-want))
                    (not (null args)) (media-link-ok args)
-                   (la/selfcheck) (asl/options-selfcheck))
-              "android packager links the 10 JNI names only, with section collection, and splits the engine"
+                   (la/selfcheck) (asl/options-selfcheck)
+                   (keep-runtime-ok (cat obj "/amm_core_host_s.o")))
+              "android packager links the 10 JNI names only, splits the engine, and keeps the runtime loaded"
               (cat "map=" map-t " log=" log-t " engine bytes=" (str (len eng-t)) " JNI exports=" jni))))
 
   ;; The recorded link options, run by the real clang and ld.lld on a stub, must make a library that the packager's check

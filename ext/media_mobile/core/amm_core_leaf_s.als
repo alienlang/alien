@@ -3,10 +3,10 @@
 ;;; Linux, Android, and Apple Mach-O64 (iOS, iOS Simulator, macOS) with zero GC.
 ;;; Owns overlap, limits/wire packing, span/encode/NV21 validation, struct init, output contracts, allocator records, requests, the
 ;;; worker lifecycle and most public functions of amm_core.h. Those are the leaves with default visibility. All others stay hidden.
-;;; The object needs three C functions: malloc, free and amm_run. amm_core.c next to it keeps amm_run, whose errors are thread-local,
-;;; the pthread worker, and the public functions whose C types can't be declared here.
+;;; The object needs three functions: malloc, free and amm_run. amm_core_host_s.als next to it keeps amm_run, whose errors are
+;;; thread-local, the pthread worker, and the public functions whose C types can't be declared here.
 
-;; Public C records of amm_core.h. The generated header carries their sizes and offsets, and amm_core.c compares both with its own.
+;; Public C records of amm_core.h. The generated header carries their sizes and offsets, and the suites compare both with the public header.
 (struct-layout AmmLimits (struct_size u32) (max_width u32) (max_height u32) (max_pixels u64) (max_bytes u64)
   (max_frames u32) (max_input_bytes u32) (max_output_bytes u32) (auto_orient u8))
 (struct-layout AmmImage (struct_size u32) (data u64) (len u64) (width u32) (height u32) (channels u8)
@@ -20,6 +20,10 @@
 
 ;; Return the frozen ABI version (AMM_ABI_VERSION_CURRENT).
 (def amm_abi_version () -> u32 (attrs (visibility default)) (return 1))
+
+;; True when a host context root holds an address. Only 0 (none) and 1 (building) are states. Android gives
+;; heap addresses a 0xb4 top byte, so a signed comparison would treat a real context as an error.
+(def amm_s_context_ready ((root i64)) -> i64 (return (if (or (= root 0) (= root 1)) 0 1)))
 
 ;; Return 1 iff unsigned byte spans [a0..a0+alen) and [b0..b0+blen) overlap; 0 on NULL or zero len.
 (def amm_s_spans_overlap ((a0 i64) (alen i64) (b0 i64) (blen i64)) -> i64
@@ -324,7 +328,7 @@
   (if (and (< raw_rc 0) (>= raw_rc -9)) (return (- 0 raw_rc)))
   (return -1))
 
-;; Pure worker lifecycle. amm_core.c calls amm_s_step_fx with its mutex held, stores the new state, performs the named effects and feeds back the next event.
+;; Pure worker lifecycle. The host calls amm_s_step_fx with its mutex held, stores the new state, performs the named effects and feeds back the next event.
 ;; State bits: 0-2 phase (0 new, 1 starting, 2 running, 3 draining, 4 stopped), 8 trapped, 16 startup finished, 32 startup succeeded, 64 slot taken, 128 command or stop signal pending, 256 command done.
 ;; Effect bits: 16-19 wake the condition variables idle, stopped, command and done; 20-23 operation (0 return, 1-4 wait on that variable, 5 spawn, 6 join, 7 run the command, 8 tear the runtime down); 24-27 the event that continues after it; 32 up the result code, which amm_s_outcome describes.
 ;; Caller events: 1 submit, 2 await the command, 3 shut down, 10 spawn failed, 11 spawned, 12 drain, 13 worker joined, 14 failed worker joined. Worker events: 4 take a command, 5 done, 6 trapped, 7 startup failed, 8 started, 9 latch a trap.
@@ -878,10 +882,13 @@
 ;;; Host boundary. From here on, leaves take struct pointers from C or call C, which Win64 objects can't do yet. The Win64 parity
 ;;; suite cuts the file at this line.
 
-;; A submitted command. amm_run owns the storage until the worker hands it back, and knows only its size. own is the AmmAllocCtx or
+;; A submitted command. amm_run owns the heap storage until the worker hands it back, and knows only its size. own is the AmmAllocCtx or
 ;; AmmMetaAllocCtx of the command. err is not the caller's thread-local text, which may be the input of this command.
 (struct-layout AmmRequest (kind i64) (args (ptr i64)) (extent i64) (raw i64) (rc i64) (limits (array u8 56)) (wire (array u8 32))
   (own (array u8 48)) (err (array u8 512)))
+;; Bytes of a request, so the host that allocates one can't drift from this layout.
+(def amm_s_request_bytes () -> i64 (return (sizeof AmmRequest)))
+
 ;; An AmmAllocCtx as bytes, which makes a caller's address a checked slice.
 (struct-layout AmmAllocBytes (b (array u8 16)))
 
@@ -937,6 +944,21 @@
     (while (< i n)
       (call-leaf amm_s_free (load-u64 own (shl i 3)))
       (set! i (+ i 1)))))
+
+;; Check a public call in stack storage that the host owns, before the host allocates anything. The two stack
+;; buffers come first, because a stack object may not travel in a stack argument. Admission itself keeps the
+;; frozen overlap rules: disjoint encode slots clear, an orientation becomes 1, and an overlapping output is
+;; not touched at all.
+(def amm_s_admit_host ((args (ptr i64)) (limits (slice u8 mut)) (err (slice u8 mut)) (kind i64) (profile i64)
+                       (lim (slice u8)) (out (slice u8 mut)) (olen (slice u8 mut))) -> i64
+  (return (call-leaf amm_s_prepare kind profile args lim limits out olen err)))
+
+;; Reset a record whose admitted call never reached the worker, so an allocation failure leaves the same record
+;; a worker failure would. Admission already cleared encode slots and set an orientation, while the camera
+;; output has no failure contents to promise.
+(def amm_s_fail_prepared ((kind i64) (out (slice u8 mut))) -> i64
+  (if (or (= kind 1) (= kind 3) (= kind 4)) (return 0))
+  (return (call-leaf amm_s_zero_struct out)))
 
 ;; Check a public call and fill the request that the worker will read. Returns 0, or a negative AmmError with its text in err.
 (def amm_s_open ((kind i64) (profile i64) (args (ptr i64)) (lim (slice u8)) (out (slice u8 mut)) (olen (slice u8 mut))

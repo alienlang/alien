@@ -56,7 +56,7 @@
   ;; Expected result of shipped-ok.
   (def shipped-want ((kind str)) -> str
     (if (equal kind "android")
-      "libalien_media_jni.so | alien_media_jni.map amm_alien.o amm_android.aln amm_core.h amm_core_leaf_s.o amm_leaf_s.h amm_native.h"
-      "amm_core.h module.modulemap | amm_alien.o amm_core.o amm_core_combined.o amm_core_leaf_s.o amm_leaf_s.h amm_native.h libAlienMediaCore.a"))
+      "libalien_media_jni.so | alien_media_jni.map amm_alien.o amm_android.aln amm_core.h amm_core_host_s.o amm_core_leaf_s.o"
+      "amm_core.h module.modulemap | amm_alien.o amm_core_combined.o amm_core_host_s.o amm_core_leaf_s.o libAlienMediaCore.a"))
 
 )

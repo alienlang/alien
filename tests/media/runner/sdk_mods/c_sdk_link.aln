@@ -1,4 +1,4 @@
-;;; tests/media/runner/sdk_mods/c_sdk_link.aln -- Compiles amm_core.c, probes the by-value limits ABI and links one C11 SDK test binary.
+;;; tests/media/runner/sdk_mods/c_sdk_link.aln -- Builds the pthread host, probes the by-value limits ABI and links one C11 SDK test binary.
 
 (module runner.sdk_mods.c_sdk_link
   (import sh :as sh)
@@ -41,22 +41,23 @@
             (progn (print (cat "[FAIL] sdk_c " tag " amm_limits_default runtime probe failed (rc=" (str (at r 0)) ")"))
                    (show (at r 1) (at r 2)) 1))))))
 
-  ;; Compiles amm_core.c once into amm_core_<tag>.o, verifies public amm_limits_default() via native C11 ABI on all
-  ;; ISAs, and links the Pure-Alien driver, worker library, Typed Alien-S state leaf, Alien --lib, and core leaf.
-  (def sdk-c-link ((cc str) (wdir str) (objs (list str)) (prof str) (tag str) (flags (list str)) (env (list any))) -> str (!io !fs-ro !exec)
+  ;; Builds the host variant this configuration asks for into amm_core_<tag>.o: its profile, test hooks when
+  ;; the C flags define AMM_TESTING, size optimization for the os_ tags, and TSan atomics under ThreadSanitizer.
+  ;; Then it verifies amm_limits_default() and links the driver, worker, state leaf, engine and core leaf.
+  (def sdk-c-link ((cc str) (htgt str) (wdir str) (objs (list str)) (prof str) (tag str) (flags (list str)) (env (list any))) -> str (!io !fs-ro !exec)
     (if (not (= (sdk-c-check-header cc wdir prof tag flags) 0))
       ""
       (let* ((core-obj (sh/path-join wdir (cat "amm_core_" tag ".o")))
              (bin (sh/path-join wdir (cat "sdk_c_" tag)))
              (rdyn (if (sdk-linux-host-p) (list "-rdynamic") nil))
-             (cc-core (sh/exec-cmd (append (list (timeout-path) "180" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra"
-                                                 "-Werror" "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE"
-                                                 (cat "-DAMM_PROFILE=" prof) (cat "-I" wdir)
-                                                 (cat "-I" (sh/path-join wdir (cat "p" prof))))
-                                           (append flags (list "-c" "ext/media_mobile/core/amm_core.c" "-o" core-obj))) "")))
+             (cc-core (sh/exec-cmd (append (list (timeout-path) "180" "build/alien-run" "--lib-dir" "lib"
+                                                 "ext/media_mobile/core/build_host.aln" htgt prof
+                                                 (if (member "-DAMM_TESTING" flags) "testing" "prod") core-obj
+                                                 (if (s/starts-with tag "os_") "-Os" "-O2"))
+                                           (if (member "-fsanitize=thread" flags) (list "--tsan-atomics") nil)) "")))
         (cond
           ((not (= (at cc-core 0) 0))
-           (progn (print (cat "[FAIL] sdk_c " tag " amm_core.c compile failed")) (show (at cc-core 1) (at cc-core 2)) ""))
+           (progn (print (cat "[FAIL] sdk_c " tag " host compile failed")) (show (at cc-core 1) (at cc-core 2)) ""))
           ((not (= (sdk-c-check-limits-default cc wdir core-obj (nth 3 objs) (nth 4 objs) prof tag flags env) 0))
            "")
           (t

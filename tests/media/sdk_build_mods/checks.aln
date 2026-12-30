@@ -7,10 +7,10 @@
   (import sdk_build_mods.checks_android :as android)
 
   ;; Forwards order-cc to the compile topic module.
-  (def order-cc ((cc str) (root str) (d str) (src str) (extra (list str))) -> (tuple i64 str str) !exec (compile/order-cc cc root d src extra))
+  (def order-cc ((cc str) (d str) (extra (list str))) -> (tuple i64 str str) !exec (compile/order-cc cc d extra))
 
   ;; Forwards check-order to the compile topic module.
-  (def check-order ((cc str) (root str) (d str) (src str)) -> i64 (!io !exec) (compile/check-order cc root d src))
+  (def check-order ((cc str) (d str)) -> i64 (!io !exec) (compile/check-order cc d))
 
   ;; Forwards header-cc to the compile topic module.
   (def header-cc ((clang str) (hdr str) (target str)) -> (tuple i64 str str) !exec (compile/header-cc clang hdr target))

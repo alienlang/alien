@@ -23,7 +23,7 @@
   (def- teardown ((p Plan) (w (vec i64)) (next i64)) -> (vec i64)
     (if (plan-teardown-fails p) (vec-set w (ix 0 1) next) (vec-set w (ix 0 0) 6)))
 
-  ;; Plays amm_step of amm_core.c for thread i until it blocks, releases the mutex or finishes.
+  ;; Plays the host step loop for thread i until it blocks, releases the mutex or finishes.
   (def drive ((p Plan) (w (vec i64)) (i i64) (ev i64)) -> (vec i64) !ffi
     (let* ((fx (step (at w 0) ev)) (op (fxand (fxshr fx 20) 15)) (next (fxand (fxshr fx 24) 15))
            (v (wake (vec-set w 0 (fxand fx 511)) (fxand (fxshr fx 16) 15) 0 (plan-n p)))

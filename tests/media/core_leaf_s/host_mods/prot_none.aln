@@ -5,7 +5,7 @@
   (export check-prot-none-precedence)
 
   ;; An overlap of input and output with limits on a PROT_NONE page must be INVALID_ARG, without a read of the limits.
-  (def check-prot-none-precedence ((cc str) (root str) (wd str) (tgt str) (obj str) (prof str) (san (list str)) (pre (list str)))
+  (def check-prot-none-precedence ((cc str) (wd str) (tgt str) (obj str) (prof str) (san (list str)) (pre (list str)))
                                   -> i64 (!io !exec)
-    (let ((bin (link-driver cc root wd obj "prot_none_driver" prof san)))
+    (let ((bin (link-driver cc wd obj "prot_none_driver" prof san)))
       (if (null (run-driver (cat "PROT_NONE overlap precedence (profile=" prof ")") pre (list bin prof tgt))) -1 0))))

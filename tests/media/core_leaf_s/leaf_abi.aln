@@ -14,6 +14,7 @@
           lim-max-frames! lim-max-input-bytes! lim-auto-orient lim-auto-orient!)
   (import sdk_c_driver.support_mods.heap :only (u8@ u32@ u64@ ptr@ u8! u32! u64! ptr!))
 
+  (extern-c context-ready "amm_s_context_ready" ((root i64)) -> i64)
   (extern-c spans-overlap "amm_s_spans_overlap" ((a i64) (alen i64) (b i64) (blen i64)) -> i64)
   (extern-c zero-struct "amm_s_zero_struct" ((dst c-ptr) (n i64)) -> i64)
   (extern-c copy-cstr "amm_s_copy_cstr" ((dst c-ptr) (n i64) (src c-str)) -> i64)

@@ -1922,7 +1922,7 @@
                           "examples/alienpic/playground/web/index.html" "examples/alienpic/web/index.htm" "examples/web/page.xhtml"
                           "examples/web/App.svelte" "examples/wasm/mod.wat" "tools/build.cmake" "ext/touch/helper.CXX" "ext/ml/kern.ptx"
                           "ext/game/shader.wgsl" "ext/game/shader.glsl" "tools/run.bash" "examples/web/App.tsx" "ext/touch/shim.m"
-                          "ext/touch_kit/web/ui.mjs" "ext/db_mobile/android/adm_jni.c" "ext/ml_mobile/ampk.metal" "ext/media_mobile/core/amm_core.c"
+                          "ext/touch_kit/web/ui.mjs" "ext/db_mobile/android/adm_jni.c" "ext/ml_mobile/ampk.metal" "ext/db_mobile/core/adm_core.c"
                           "ext/audio_rt/native/adsp_fifo.c" "ext/game/web/game.mjs" "examples/alienpic/ios/App.swift"
                           "examples/mvc/alienmvc_saas_client.ts" "tests/multi_target/android/Host.java" "tests/touch/test_core.c"
                           "tests/db/fixtures/fixture.c" "tests/crypto/diff_ref.c" "tests/ml/helpers/not_a_parity_ref.py" "tests/ml/m11_llama4_ref.py"

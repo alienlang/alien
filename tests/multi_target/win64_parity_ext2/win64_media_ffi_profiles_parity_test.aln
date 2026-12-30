@@ -4,7 +4,7 @@
 ;;; assembled at run time from the live lib/ entrypoint it tests: every export-c form is
 ;;; removed (C-ABI glue that --bin rejects) and, for the native pair, every extern-c host
 ;;; allocator is replaced by the pure-Alien stubs in host_stubs.aln (see the AmmAllocCtx
-;;; and AmmMetaAllocCtx protocols of ext/media_mobile/core/amm_core.c). Each assembled
+;;; and AmmMetaAllocCtx protocols of the mobile media leaf). Each assembled
 ;;; fixture drives every underlying def with generated images and exact Python-derived
 ;;; expectations. Linux -O1 is the reference; Linux -O2 and Win64 -O1 and -O2 must print
 ;;; the same bytes. A strict row check parses the transcript: the label multiset must match

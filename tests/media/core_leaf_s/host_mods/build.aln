@@ -1,18 +1,20 @@
-;;; tests/media/core_leaf_s/host_mods/build.aln -- Compiles the pure Alien drivers and the Typed Alien-S stubs of the core leaf
-;;; suite, checks their C declarations, and links and runs them with the only C there is, amm_core.c.
+;;; tests/media/core_leaf_s/host_mods/build.aln -- Compiles the pure Alien drivers, the Typed Alien-S stubs and both
+;;; profiles of the pthread host for the core leaf suite, checks the drivers' C declarations, and links and runs them.
+;;; The C compiler only links objects and preprocesses the generated header here.
 
 (module core_leaf_s.host_mods.build
   (import sh :as sh)
   (import str :as s)
-  (export must build-drivers check-declarations driver-obj stub-obj link-driver run-driver)
+  (export must build-drivers check-declarations driver-obj host-obj stub-obj link-driver run-driver)
 
   ;; Run a command that must succeed. Returns its output.
   (def must ((label str) (cmd (list str))) -> str !exec
     (let ((r (sh/exec-cmd cmd "")))
       (if (fx= (at r 0) 0) (at r 1) (error (cat "core_leaf_s_test: " label " failed:\n" (at r 1) (at r 2))))))
 
-  ;; Object of a driver, and of the stubs that stand in for the Alien media library.
+  ;; Objects of a driver, of the production host for one profile, and of the stubs that stand in for the media library.
   (def driver-obj ((wd str) (name str)) -> str (sh/path-join wd (cat name ".o")))
+  (def host-obj ((wd str) (prof str)) -> str (sh/path-join wd (cat "amm_core_host_p" prof ".o")))
   (def stub-obj ((wd str)) -> str (sh/path-join wd "amm_so_stubs.o"))
 
   ;; Compile the driver tests/media/core_leaf_s/name.aln for the host.
@@ -34,9 +36,17 @@
                     "--out-obj" (if (equal (car targets) tgt) (stub-obj wd) (sh/path-join wd "amm_so_stubs_other.o"))))
         (compile-stubs alien root wd tgt (cdr targets)))))
 
+  ;; Compile the production host for this machine and one profile, through the builder the packagers use.
+  (def- compile-host ((root str) (wd str) (tgt str) (prof str)) -> str !exec
+    (must (cat "host profile " prof)
+          (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                (sh/path-join root "ext/media_mobile/core/build_host.aln") tgt prof "prod" (host-obj wd prof) "-O2")))
+
   ;; Compile everything that the host checks link.
   (def build-drivers ((alien str) (root str) (wd str) (tgt str)) -> i64 !exec
     (let ((hosted (list "--strict-types" "--caps" "ffi,io")))
+      (compile-host root wd tgt "0")
+      (compile-host root wd tgt "1")
       (compile-stubs alien root wd tgt (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
       (compile-driver alien root wd tgt "unit_driver" hosted)
       (compile-driver alien root wd tgt "prot_none_driver" hosted)
@@ -62,17 +72,15 @@
       (print (cat "[OK] core_leaf_s_test (C declarations of the Alien drivers: " (s/trim out) ")"))
       0))
 
-  ;; Link one driver with the leaf object, and with amm_core.c built for profile prof and the stubs unless prof is "". san holds
+  ;; Link one driver with the leaf object, and with the host for profile prof and the stubs unless prof is "". The leaf's
+  ;; public functions submit through amm_run, so every program that links it for a profile links the host too. san holds
   ;; the sanitizer flags of this leg. Returns the binary.
-  (def link-driver ((cc str) (root str) (wd str) (obj str) (name str) (prof str) (san (list str))) -> str !exec
-    (let ((bin (sh/path-join wd (cat name "_p" prof (if (null san) "" "_san"))))
-          (core (sh/path-join root "ext/media_mobile/core")))
+  (def link-driver ((cc str) (wd str) (obj str) (name str) (prof str) (san (list str))) -> str !exec
+    (let ((bin (sh/path-join wd (cat name "_p" prof (if (null san) "" "_san")))))
       (must (cat "link of " name)
             (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic")
                     (append san
-                            (append (if (equal prof "") nil
-                                      (list (cat "-DAMM_PROFILE=" prof) (cat "-I" wd) (sh/path-join core "amm_core.c")
-                                            (stub-obj wd)))
+                            (append (if (equal prof "") nil (list (host-obj wd prof) (stub-obj wd)))
                                     (list (driver-obj wd name) obj "-lm" "-lpthread" "-o" bin)))))
       bin))
 

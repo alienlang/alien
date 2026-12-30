@@ -162,13 +162,13 @@ It provides reusable conditional refinement and dispatch laws that future and re
 
 - **`media-simd-r4`** (bit-exact):
   - **Ref:** [`lib/media_mods/media_row.aln`](../lib/media_mods/media_row.aln), [`lib/media_mods/media_yuv.aln`](../lib/media_mods/media_yuv.aln), [`src/air/rt/xa_air_rt_w1_fd.aln`](../src/air/rt/xa_air_rt_w1_fd.aln)
-  - **Fast:** [`src/be/x64/xa_be_x64_leaf.aln`](../src/be/x64/xa_be_x64_leaf.aln), [`src/be/a64/xa_be_a64_prog_b.aln`](../src/be/a64/xa_be_a64_prog_b.aln), [`ext/media_mobile/core/amm_core.c`](../ext/media_mobile/core/amm_core.c)
+  - **Fast:** [`src/be/x64/xa_be_x64_leaf.aln`](../src/be/x64/xa_be_x64_leaf.aln), [`src/be/a64/xa_be_a64_prog_b.aln`](../src/be/a64/xa_be_a64_prog_b.aln), [`ext/media_mobile/core/amm_core_leaf_s.als`](../ext/media_mobile/core/amm_core_leaf_s.als)
   - **Probe / Switch:** `rt_media_hw_probe` (`ALIEN_NO_HW_MEDIA={unset,3,2,1}`)
   - **Domain Lean Proofs:** [`bench/verify/media/MediaProofs.lean`](../bench/verify/media/MediaProofs.lean) (via `make verify-media`)
   - **Live Harness Check:** [`tests/media/r4_simd_test.aln`](../tests/media/r4_simd_test.aln) bit-exact across all 4 tiers (`hw-auto`, `=3`, `=2`, `=1`)
 - **`media-simd-r5`** (bit-exact):
   - **Ref:** [`lib/media_mods/media_decode_core.aln`](../lib/media_mods/media_decode_core.aln), [`lib/media_mods/media_filter.aln`](../lib/media_mods/media_filter.aln), `src/air/rt/xa_air_rt_w1_fd.aln`
-  - **Fast:** `src/be/x64/xa_be_x64_leaf.aln`, `src/be/a64/xa_be_a64_prog_b.aln`, `ext/media_mobile/core/amm_core.c`
+  - **Fast:** `src/be/x64/xa_be_x64_leaf.aln`, `src/be/a64/xa_be_a64_prog_b.aln`, `ext/media_mobile/core/amm_core_leaf_s.als`
   - **Probe / Switch:** `rt_media_hw_probe` (`ALIEN_NO_HW_MEDIA={unset,3,2,1}`)
   - **Domain Lean Proofs:** `bench/verify/media/MediaProofs.lean` (via `make verify-media`)
   - **Live Harness Check:** [`tests/media/r5_simd_test.aln`](../tests/media/r5_simd_test.aln) verifying

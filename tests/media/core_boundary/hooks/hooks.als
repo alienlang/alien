@@ -1,15 +1,16 @@
-;;; tests/media/core_boundary/hooks/hooks.als -- What amm_core.c calls while core_boundary_test.aln tests it: the tracked heap, the
+;;; tests/media/core_boundary/hooks/hooks.als -- What the host calls while core_boundary_test.aln tests it: the tracked heap, the
 ;;; scripted native library, and the body of the four concurrent decode threads.
 ;;;
-;;; These are leaves because amm_core.c calls them from its own worker thread and pthread_create starts one, and an Alien program
+;;; These are leaves because the host calls them from its own worker thread and pthread_create starts one, and an Alien program
 ;;; can't run its functions on threads it didn't create. The words that several threads share are atomic or guarded by the
-;;; tracker's lock. One command runs at a time, and its caller reads the trace only after amm_core.c hands the request back
+;;; tracker's lock. One command runs at a time, and its caller reads the trace only after the host hands the request back
 ;;; under its mutex.
 ;;;
 ;;; Build: --allow-static-mut --verify-ir --allow-extern-leaf <the leaves below>. entry_mods/harness.aln also compares every
-;;; amm_* signature here with the header that amm_core.c includes.
+;;; amm_* signature here with the generated headers, the host header among them.
 
 (extern-leaf c_malloc "malloc" ((n u64)) -> c-ptr)
+(extern-leaf c_calloc "calloc" ((n u64) (size u64)) -> c-ptr)
 (extern-leaf c_free "free" ((p c-ptr)) -> void)
 (extern-leaf c_yield "sched_yield" () -> void)
 (extern-leaf c_exit "exit" ((status i32)) -> void)
@@ -43,7 +44,7 @@
 
 ;; ---- Tracked heap ----
 
-;; The wrapper build renames malloc and free to these, so its leaks and extra frees show here. Each block ever returned
+;; The suite renames the leaf's malloc and free and the host's calloc and free to these, so their leaks and extra frees show here. Each block ever returned
 ;; keeps a row of three words, its address, its size and whether it is live, because the C library reuses addresses.
 (static-buf rows 196608 :align 8)
 (static-i64 row_count 0)
@@ -59,10 +60,9 @@
   (while (!= (static-atomic-xchg! heap_lock 1 :acquire) 0) (call-leaf c_yield)))
 (def- unlock () -> void (static-atomic-xchg! heap_lock 0 :release))
 
-;; malloc for the wrapper. The next call after cb_fail_malloc returns NULL once.
-(def amm_track_malloc ((n u64)) -> c-ptr
-  (if (!= (static-atomic-xchg! fail_malloc 0) 0) (return 0))
-  (let ((p c-ptr (call-leaf c_malloc n)) (at i64 0))
+;; Records one block of n bytes and hands it back, or NULL as it came.
+(def- tracked-block ((p c-ptr) (n u64)) -> c-ptr
+  (let ((at i64 0))
     (if (= p 0) (return 0))
     (call-leaf lock)
     (set! at (* (static-get row_count) 24))
@@ -74,6 +74,16 @@
     (call-leaf unlock)
     (return p)))
 
+;; malloc for the leaf. The next call after cb_fail_malloc returns NULL once.
+(def amm_track_malloc ((n u64)) -> c-ptr
+  (if (!= (static-atomic-xchg! fail_malloc 0) 0) (return 0))
+  (return (call-leaf tracked-block (call-leaf c_malloc n) n)))
+
+;; calloc for the host, whose context, error text and requests start zeroed. A failed call records nothing,
+;; and a call that succeeded can't have overflowed its size.
+(def amm_track_calloc ((n u64) (size u64)) -> c-ptr
+  (return (call-leaf tracked-block (call-leaf c_calloc n size) (* n size))))
+
 ;; Offset of the live row of p, or -1. The caller holds the lock.
 (def- live-row ((p c-ptr)) -> i64
   (let ((at i64 (- (* (static-get row_count) 24) 24)) (pi i64 p))
@@ -82,8 +92,8 @@
       (set! at (- at 24)))
     (return -1)))
 
-;; free for the wrapper. A block that isn't live ends the program with status 42.
-(def amm_track_free ((p c-ptr)) -> void
+;; free for the leaf and the host. A block that isn't live ends the program with status 42.
+(def amm_track_free ((p c-ptr)) -> void (attrs (visibility default))
   (if (= p 0) (return))
   (call-leaf lock)
   (let ((at i64 (call-leaf live-row p)))
@@ -105,7 +115,7 @@
     (call-leaf unlock)
     (return n)))
 
-;; Size that the wrapper asked for the live block p, or 0.
+;; Size that the leaf or the host asked for the live block p, or 0.
 (def cb_tracked_size ((p c-ptr)) -> u64
   (call-leaf lock)
   (let* ((at i64 (call-leaf live-row p)) (n i64 (if (and (>= at 0) (<= at 196584)) (load-u64 rows (+ at 8)) 0)))

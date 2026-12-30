@@ -1,11 +1,12 @@
 ;;; tests/media/sdk_c_driver/lifecycle_mods/startup_tls.aln -- AMM_TESTING cases S1 to S4 (TLS errors, startup race, teardown fail).
 
 (module sdk_c_driver.lifecycle_mods.startup_tls
-  (export test-s1-tls-and-clean-shutdown test-s2-starting-race test-startup-fail test-s4-teardown-fail)
+  (export test-s1-tls-and-clean-shutdown test-s2-starting-race test-startup-fail test-s4-teardown-fail
+          test-s8-concurrent-shutdown)
   (import sdk_c_driver.support :only (e-ok e-trapped e-shutdown png-n chk free-all hex-buf has-sub last-err))
   (import sdk_c_driver.context :only (b-set-hooks b-msg))
   (import sdk_c_driver.lifecycle_mods.common :only (op-exif op-decode op-shutdown hk-fail-init hk-fail-teardown
-          hk-start-wait b-spawn b-rc b-reset-sync b-wait-reached b-release-after-ms join-all rc-in exif-call))
+          hk-start-wait hk-cmd-wait b-spawn b-rc b-reset-sync b-wait-reached b-release-after-ms join-all rc-in exif-call))
 
   (extern-c amm-shutdown "amm_shutdown" () -> i32)
 
@@ -61,4 +62,42 @@
       (b-set-hooks (hk-fail-teardown))
       (chk (and (= (amm-shutdown) (e-trapped)) (has-sub (last-err) "teardown failed")) "s4_td shutdown")
       (chk (= (amm-shutdown) (e-trapped)) "s4_td sticky")
-      (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s4_td latches the trap"))))
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s4_td latches the trap")))
+
+  ;; Every slot in i..n-1 shut the SDK down, reported the trap, and read back its own teardown diagnostic.
+  (def- s8-check ((i i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      0
+      (progn
+        (chk (and (= (b-rc i) (e-trapped)) (has-sub (b-msg i) "teardown failed")) (cat "s8 shutdown slot " (str i)))
+        (s8-check (fx+ i 1) n))))
+
+  ;; Start a shutdown on every slot in i..n-1.
+  (def- s8-spawn ((i i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      0
+      (progn (chk (= (b-spawn i (op-shutdown) 0 0 0) 0) (cat "s8 spawn " (str i))) (s8-spawn (fx+ i 1) n))))
+
+  ;; Rounds of four shutdowns with no command holding them back, in whatever order the scheduler picks.
+  (def- s8-rounds ((k i64)) -> i64 (!io !ffi)
+    (if (fx<= k 0)
+      0
+      (progn (s8-spawn 0 4) (join-all 0 4) (s8-check 0 4) (s8-rounds (fx- k 1)))))
+
+  ;; S8: three shutdowns pile up behind a held command and drain together. A failing teardown gives every
+  ;; caller a diagnostic worth losing. Later rounds race four shutdowns against a stopped SDK, and every
+  ;; thread reads its error back after its own shutdown returns.
+  (def test-s8-concurrent-shutdown ((png int)) -> i64 (!io !ffi)
+    (progn
+      (chk (= (at (exif-call png (png-n)) 0) (e-ok)) "s8 warm-up")
+      (b-reset-sync)
+      (b-set-hooks (fxor (hk-cmd-wait) (hk-fail-teardown)))
+      (chk (= (b-spawn 0 (op-exif) png (png-n) 0) 0) "s8 spawn command")
+      (b-wait-reached)
+      (s8-spawn 1 4)
+      (b-release-after-ms 25)
+      (join-all 0 4)
+      (chk (= (b-rc 0) (e-ok)) "s8 held command")
+      (s8-check 1 4)
+      (b-set-hooks -1)
+      (s8-rounds 8))))

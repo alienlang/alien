@@ -1,0 +1,73 @@
+;;; tests/media/core_leaf_s/host_mods/faults.aln -- Host allocation faults and library unloading.
+;;;
+;;; The driver runs once per scenario against a host whose calloc and free the suite renamed. On Linux it also
+;;; unloads the production shared library while a thread still holds that library's error text.
+
+(module core_leaf_s.host_mods.faults
+  (import sh :as sh)
+  (import str :as s)
+  (import core_leaf_s.host_mods.build :only (must host-obj stub-obj))
+  (export check-host-faults)
+
+  ;; The host source with its heap calls renamed, and a check that both declarations were really there.
+  (def- fault-host ((src str)) -> str
+    (let ((out (s/replace-all (s/replace-all src "\"calloc\")" "\"amm_fault_calloc\")")
+                              "\"free\")" "\"amm_fault_free\")")))
+      (if (fx= (len out) (fx+ (len src) 20)) out
+        (error "core_leaf_s_test: the host no longer declares calloc and free once"))))
+
+  ;; Compile the fault host, its support leaves and the driver, then link the driver. Returns its binary.
+  (def- build ((alien str) (cc str) (root str) (wd str) (tgt str) (obj str)) -> str (!fs !fs-ro !exec)
+    (let* ((src (sh/path-join wd "fault-host.als")) (host (sh/path-join wd "fault-host.o"))
+           (support (sh/path-join wd "host_faults.o")) (driver (sh/path-join wd "host_fault_driver.o"))
+           (bin (sh/path-join wd "host_fault_driver")))
+      (write-file src (fault-host (read-file (sh/path-join root "ext/media_mobile/core/amm_core_host_s.als"))))
+      (must "fault host" (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                               (sh/path-join root "ext/media_mobile/core/build_host.aln") tgt "1" "prod" host
+                               "--source" src "-O2"))
+      (must "fault support" (list alien "--alien-s" "--target" tgt "-O2" "--allow-static-mut" "--allow-extern-c"
+                                  "--verify-ir" "--file" (sh/path-join root "tests/media/core_leaf_s/host_faults.als")
+                                  "--out-obj" support))
+      (must "fault driver" (list alien "-O2" "--verify-ir" "--target" tgt "--lib-dir" (sh/path-join root "lib")
+                                 "--lib-dir" (sh/path-join root "tests/media") "--strict-types" "--caps" "ffi,io,fs-ro"
+                                 "--file" (sh/path-join root "tests/media/core_leaf_s/host_fault_driver.aln")
+                                 "--out-obj" driver))
+      ;; Exporting the driver's symbols is what lets a loaded library bind to its key interposers.
+      (must "fault driver link" (append (append (list cc "-std=c11" "-O2")
+                                                (if (s/contains tgt "-apple-") (list "-Wl,-export_dynamic") (list "-rdynamic")))
+                                        (list host (stub-obj wd) driver support obj "-lm" "-lpthread" "-ldl" "-o" bin)))
+      bin))
+
+  ;; Run one scenario, reporting it by name when it fails.
+  (def- scenario ((bin str) (args (list str))) -> i64 (!io !exec)
+    (let ((r (sh/exec-timeout 60 nil (cons bin args) "")))
+      (if (fx= (at r 0) 0) 0
+        (progn (print-err (cat "[FAIL] host fault " (car args) " rc=" (str (at r 0)) ":\n" (at r 1) (at r 2))) -1))))
+
+  ;; Run every named scenario until one fails.
+  (def- scenarios ((bin str) (xs (list str))) -> i64 (!io !exec)
+    (cond ((null xs) 0)
+          ((fx< (scenario bin (list (car xs))) 0) -1)
+          (t (scenarios bin (cdr xs)))))
+
+  ;; On Linux, build the production library and run the unload rounds in the documented quiescent order.
+  ;; Darwin doesn't promise that dlclose unmaps a library, so that round has no meaning there.
+  (def- unload ((cc str) (wd str) (tgt str) (obj str) (bin str)) -> i64 (!io !exec)
+    (if (not (s/contains tgt "linux"))
+      (progn (print "[SKIP] core_leaf_s_test (library unload): dlclose need not unmap on this target") 0)
+      (let ((so (sh/path-join wd "libamm_fault_unload.so")))
+        (must "unload library" (list cc "-std=c11" "-O2" "-shared" "-fPIC" (host-obj wd "1") (stub-obj wd) obj
+                                     "-lpthread" "-o" so))
+        (scenario bin (list "dlclose" so)))))
+
+  ;; Every public entry point under each host allocation failure, overlapping outputs, shutdown, and unloading.
+  (def check-host-faults ((alien str) (cc str) (root str) (wd str) (tgt str) (obj str)) -> i64
+    (!io !fs !fs-ro !exec)
+    (let* ((bin (build alien cc root wd tgt obj))
+           (r (scenarios bin (list "exif" "decode" "region" "thumb" "thumbex" "probe" "meta" "encode" "camera"
+                                   "overlap" "shutdown" "encode-diag" "encode-cold" "cold-retire"
+                                   "cold-setspecific" "cold-key-create" "delete-retry"))))
+      (if (or (fx< r 0) (fx< (unload cc wd tgt obj bin) 0)) -1
+        (progn
+          (print "[OK] core_leaf_s_test (host allocation faults at every allocation, cold TLS ownership and failures, shutdown drain, library unload)")
+          0)))))

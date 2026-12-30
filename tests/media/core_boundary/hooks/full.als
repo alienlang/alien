@@ -1,3 +1,3 @@
-;;; tests/media/core_boundary/hooks/full.als -- Names the profile of an amm_core.c built with AMM_PROFILE=1.
+;;; tests/media/core_boundary/hooks/full.als -- Names the full profile of the host.
 
 (def cb_profile () -> i64 (return 1))

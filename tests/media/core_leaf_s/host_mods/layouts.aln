@@ -5,7 +5,7 @@
   (import str :as s)
   (export check-layouts)
 
-  ;; Public C record that a generated layout name describes, or "" for records that never leave amm_core.c.
+  ;; Public C record that a generated layout name describes, or "" for records that never leave the SDK.
   (def- public-record ((name str)) -> str
     (cond ((equal name "ammlimits") "AmmLimits") ((equal name "ammimage") "AmmImage") ((equal name "ammprobe") "AmmProbe")
           ((equal name "ammmeta") "AmmMeta") (t "")))

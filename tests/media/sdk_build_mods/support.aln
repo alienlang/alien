@@ -29,15 +29,14 @@
     (list (cons "PATH" (cat d "/bin:" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "FAKE_CC" cc)
           (cons "FAKE_LOG" (cat d "/tools.log")) (cons "FAKE_SO" (cat d "/linked.so"))))
 
-  ;; Makes a tree with the repository layout whose outputs stay private, and returns its path. The compiler refuses a
-  ;; symlinked --lib-dir, so lib is copied with its topic folders. bin holds one stand-in per name in tools.
+  ;; Makes a tree with the repository layout whose outputs stay private, and returns its path. The compiler refuses symlinked modules, so lib and the core are copied. bin holds one stand-in per name in tools.
   (def make-tree ((root str) (tmp str) (name str) (tools (list str))) -> str (!fs !fs-ro !exec)
     (let* ((d (sh/path-join tmp name)) (mm (cat root "/ext/media_mobile/")) (dm (cat d "/ext/media_mobile/")))
       (must (list "mkdir" "-p" (cat d "/build") (cat d "/bin") (cat dm "android") (cat dm "ios")))
       (must (list "ln" "-s" (cat root "/build/alien") (cat d "/build/alien")))
       (must (list "ln" "-s" (cat root "/build/alien-run") (cat d "/build/alien-run")))
       (must (list "cp" "-R" (cat root "/lib") (cat d "/lib")))
-      (must (list "ln" "-s" (cat mm "core") (cat dm "core")))
+      (must (list "cp" "-R" (cat mm "core") (cat dm "core")))
       (must (list "cp" (cat mm "android/consumer-rules.pro") (cat dm "android/consumer-rules.pro")))
       (install-tools (cat tmp "/fake_sdk_tool") (cat d "/bin/") tools)
       d))

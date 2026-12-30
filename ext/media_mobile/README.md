@@ -74,20 +74,18 @@ Preview selection defaults to off. Embedded previews can show older or different
 
 Run these from the repository root. `tests/media/sdk_build_test.aln` runs the native C11 commands exactly as written.
 
-- **Requirements:** `amm_core.c` needs a 64-bit little-endian target. Other targets stop at a compile-time `_Static_assert` or `#error`.
-- **Generated headers:** the checkout holds no C header. `core/emit_amm_core.aln` writes the public `amm_core.h` into the build directory, and your app needs only that file, so ship it beside the library you distribute. `amm_leaf_s.h` and `amm_native.h` stay private to the build.
-- **Exported names:** most functions of `amm_core.h` come from the leaf object, where they have default visibility even with `--hidden`.
-  The `amm_alien_*`, `amm_native_*` and `amm_profile_level` functions of the engine object have it too. `-fvisibility=hidden` covers only
-  the functions in `amm_core.c`: `amm_encode`, `amm_shutdown`, `amm_last_error`, `amm_limits_default`, `amm_exif_tiff_orientation` and
-  `amm_host_alloc_meta`. If you link the SDK into a shared library that must not export the others, tell the linker:
+- **Requirements:** the SDK needs a 64-bit little-endian target. The generated `amm_core.h` stops a big-endian build at its `#error`, and the host builder refuses targets it doesn't know.
+- **Generated header:** the checkout holds no C source or header. `core/emit_amm_core.aln` writes the public `amm_core.h` into the build directory, and your app needs only that file, so ship it beside the library you distribute. The SDK itself compiles no C, so the build generates no private headers.
+- **Exported names:** the functions of `amm_core.h` come from the leaf and host objects, where they have default visibility even with `--hidden`.
+  The `amm_alien_*`, `amm_native_*` and `amm_profile_level` functions of the engine object have it too. If you link the SDK into a shared library that must not export the others, tell the linker:
   - **Linux and Android (GNU ld, LLD):** pass a version script that names your own exports and ends in `local: *;`, with
     `-Wl,--version-script=FILE`. `android/build_aar.aln` does this and exports only `Java_dev_alien_media_*`.
   - **macOS and iOS (Apple ld):** there are no version scripts. List your own exports in a file for `-Wl,-exported_symbols_list,FILE`, or the
     names to hide in one for `-Wl,-unexported_symbols_list,FILE`. Both take one name per line with its leading underscore, such as
     `_amm_image_init`, and accept `*`. `ios/build_xcframework.aln` passes only `-unexported_symbol _amm_s_*`, which hides the internal
-    leaves when it merges them with `amm_core.o`. All the names above stay visible in its static library, so a framework that embeds it
+    leaves when it merges them with the host. All the names above stay visible in its static library, so a framework that embeds it
     needs such a list.
-- **Other targets:** replace `x86-64-linux` in both `build/alien` commands with your target, such as `aarch64-linux` or `aarch64-apple-darwin`. `gcc` must compile for the same target.
+- **Other targets:** replace `x86-64-linux` in the three Alien commands with your target, such as `aarch64-linux` or `aarch64-apple-darwin`. `gcc` must compile for the same target.
 
 Native C11, decode-only, with your code in `app.c`:
 
@@ -95,12 +93,11 @@ Native C11, decode-only, with your code in `app.c`:
 mkdir -p build/media_sdk/decode
 build/alien-run ext/media_mobile/core/emit_amm_core.aln build/media_sdk/decode/amm_core.h
 build/alien --alien-s --hidden --target x86-64-linux -O2 --allow-extern-c --verify-ir --caps none --file ext/media_mobile/core/amm_core_leaf_s.als \
-  --emit-header build/media_sdk/decode/amm_leaf_s.h --out-obj build/media_sdk/decode/amm_core_leaf_s.o
+  --out-obj build/media_sdk/decode/amm_core_leaf_s.o
+build/alien-run --lib-dir lib ext/media_mobile/core/build_host.aln x86-64-linux 0 prod build/media_sdk/decode/amm_core_host_s.o -O2
 build/alien --lib-dir lib --lib --target x86-64-linux --strict-types --strict-c-abi --lib-prefix amm_ \
-  --file lib/media_mods/media_ffi_decode_native.aln --emit-header build/media_sdk/decode/amm_native.h --out-obj build/media_sdk/decode/amm_native.o
-gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=0 -Ibuild/media_sdk/decode \
-  -c ext/media_mobile/core/amm_core.c -o build/media_sdk/decode/amm_core.o
-ar rcs build/media_sdk/decode/libalien_media.a build/media_sdk/decode/amm_core.o build/media_sdk/decode/amm_core_leaf_s.o build/media_sdk/decode/amm_native.o
+  --file lib/media_mods/media_ffi_decode_native.aln --out-obj build/media_sdk/decode/amm_native.o
+ar rcs build/media_sdk/decode/libalien_media.a build/media_sdk/decode/amm_core_host_s.o build/media_sdk/decode/amm_core_leaf_s.o build/media_sdk/decode/amm_native.o
 gcc -std=c11 -Ibuild/media_sdk/decode app.c build/media_sdk/decode/libalien_media.a -lpthread -lm -o app
 ```
 
@@ -110,12 +107,11 @@ Native C11, full profile, with your code in `app.c`:
 mkdir -p build/media_sdk/full
 build/alien-run ext/media_mobile/core/emit_amm_core.aln build/media_sdk/full/amm_core.h
 build/alien --alien-s --hidden --target x86-64-linux -O2 --allow-extern-c --verify-ir --caps none --file ext/media_mobile/core/amm_core_leaf_s.als \
-  --emit-header build/media_sdk/full/amm_leaf_s.h --out-obj build/media_sdk/full/amm_core_leaf_s.o
+  --out-obj build/media_sdk/full/amm_core_leaf_s.o
+build/alien-run --lib-dir lib ext/media_mobile/core/build_host.aln x86-64-linux 1 prod build/media_sdk/full/amm_core_host_s.o -O2
 build/alien --lib-dir lib --lib --target x86-64-linux --strict-types --strict-c-abi --lib-prefix amm_ \
-  --file lib/media_mods/media_ffi_full_native.aln --emit-header build/media_sdk/full/amm_native.h --out-obj build/media_sdk/full/amm_native.o
-gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=1 -Ibuild/media_sdk/full \
-  -c ext/media_mobile/core/amm_core.c -o build/media_sdk/full/amm_core.o
-ar rcs build/media_sdk/full/libalien_media.a build/media_sdk/full/amm_core.o build/media_sdk/full/amm_core_leaf_s.o build/media_sdk/full/amm_native.o
+  --file lib/media_mods/media_ffi_full_native.aln --out-obj build/media_sdk/full/amm_native.o
+ar rcs build/media_sdk/full/libalien_media.a build/media_sdk/full/amm_core_host_s.o build/media_sdk/full/amm_core_leaf_s.o build/media_sdk/full/amm_native.o
 gcc -std=c11 -Ibuild/media_sdk/full app.c build/media_sdk/full/libalien_media.a -lpthread -lm -o app
 ```
 
@@ -128,5 +124,15 @@ Other targets:
   - **Build flags (`--wasm-strip --wasm-compact`):** Release modules use a 192 KiB Wasm shadow stack, exercised by the SDK suite with 1080p VP8, JPEG, PNG, and WebP lossless encode and decode cases. Recoverable `xa-try` traps require Wasm EH. `build_web.aln` prints raw and `gzip -9n` sizes for both profiles.
   - **Live Wasm linear-memory OOB contract:** Static invalid spans (`ptr == 0`, `len <= 0`, `ptr + len > 2^32 - 1`, overlapping buffers) return `-1` (`-AMM_ERR_INVALID_ARG`). Spans that pass static range checks but exceed live `memory.size` fail closed via `rt_ffi_ptr_add_raw` -> `export-c` `0` recoverable trap sentinel BEFORE any read or write occurs (because `wasm32-web` forbids `!try` and exposes no user-level `memory.size` builtin), and `AlienMediaWasm` poisons and discards the instance on any `0` sentinel. The one exception is a heap filled by earlier calls: that call runs again, once, in a new instance (see [Media](../../docs/media.md)).
 
+### Allocation failure and unloading
+A host allocation failure still goes through argument admission on the stack. An invalid call therefore keeps its validation error and its exact output rules, including the overlapping output that admission mustn't touch, while a call that would have run returns `AMM_ERR_OOM` with the output a worker failure would leave. Encode takes that same path when its argument vector can't be allocated, and the SDK itself makes no further heap allocation on that cold-thread fallback. The context is static, admission compares the diagnostic against the known rows byte for byte on the stack, and the thread-local slot carries the exact row. If key creation fails, or the platform's `pthread_setspecific` still can't allocate its own thread-specific storage, as some C libraries do for second-level blocks, the fallback publishes the immutable row in the static context so the error text survives. That one fallback slot is process-wide rather than per-thread, and a later shutdown clears it. Shutdown drains the worker even when the calling thread can't allocate its error text.
+
+Each diagnostic buffer belongs to the one thread its pthread key holds it for, and nothing looks it up by a recyclable thread identity. Cold slots count as owners too, so retirement can't delete the key before a thread has had its chance to read a diagnostic it just produced. The destructor unlinks a buffer under a mutex of its own and frees it through the same `free` that matches `calloc`, which means a custom allocator has to provide that matched pair and outlive every thread that called the SDK. Shutdown reclaims the calling thread's node and marks the key retired. Retirement claims a deleting state before it calls `pthread_key_delete`, so no caller can create or read a replacement while deletion is in flight, and a deletion failure restores the live state instead of discarding ownership. If other threads still own diagnostics, the last one out makes that claim from its destructor, without freeing live threads' buffers from under them. A command after shutdown may create the key again, and retirement deletes that one too once its last buffer and cold slot go. `amm_last_error()` creates nothing at all.
+
+`amm_last_error()` returns a borrowed pointer. It's valid only until the next `amm_*` call on the calling thread, `amm_shutdown()` on that thread, or thread exit, so copy the text first if you need it across any of those boundaries. Shutdown reclaims the calling thread's diagnostic buffer and invalidates pointers returned earlier on that thread. Call `amm_last_error()` again after shutdown to read the shutdown diagnostic.
+
+- **Before unloading:** stop calling `amm_*`, then join or otherwise quiesce past thread exit every other thread that called the SDK. Only then call `amm_shutdown()`, copy the diagnostic if you need it, and call `dlclose()`. The destructor is library code, so a caller thread that's still exiting isn't part of the supported unload order.
+- **What's left behind:** nothing on the heap. The context is static, the key has been deleted, and repeated loads therefore consume no finite process resource. Android keeps its runtime loaded and links with `nodelete`, but the host takes this same path there.
+
 ### Unwinding and thread cancellation
-No C++ exception and no forced stack unwind may cross the public `amm_*` functions (Typed Alien-S leaf frames carry no unwind tables). The public functions are not async-cancel-safe, and any custom `malloc` or `free` replacement linked with `amm_core` must not act as a POSIX cancellation point.
+No C++ exception and no forced stack unwind may cross the public `amm_*` functions (Typed Alien-S leaf frames carry no unwind tables). The public functions are not async-cancel-safe, and any custom `calloc` or `free` replacement linked with `amm_core` must not act as a POSIX cancellation point.

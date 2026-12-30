@@ -23,7 +23,7 @@
 
   ;; The C functions that hooks.als may call. For write, bit 1 says that the text may be a static.
   (def- hook-imports () -> str
-    (cat "malloc,free,sched_yield,exit,write:b2,amm_host_alloc,amm_host_alloc_meta,amm_decode,amm_image_init,amm_image_free,"
+    (cat "malloc,calloc,free,sched_yield,exit,write:b2,amm_host_alloc,amm_host_alloc_meta,amm_decode,amm_image_init,amm_image_free,"
          "cb_profile"))
 
   ;; Compile hooks/name.als to its object with the machine code verified. The signature companions make the linker check the calls
@@ -78,26 +78,35 @@
             (cat dir "core_boundary/mods/harness_scenarios_mods/wrapper.aln")
             (cat dir "core_boundary/mods/harness_scenarios_mods/lifecycle.aln"))))
 
-  ;; File src of the media core as the compiler reads it with the flags extra, without comments and disabled code. The public
-  ;; header is the generated one in tmp, and amm_core.c comes from the checkout. The result is an argument of abi_check.
-  (def- preprocessed ((cc str) (root str) (tmp str) (group str) (src str) (extra (list str))) -> str !exec
-    (let ((path (if (equal src "amm_core.h") (cat tmp "/" src) (cat root "/ext/media_mobile/core/" src)))
-          (out (cat tmp "/abi_" group ".h")))
-      (must (cat "preprocessed " src)
-            (append (list cc "-std=c11" "-E" "-P" (cat "-I" tmp)) (append extra (list "-x" "c" path "-o" out))))
+  ;; The generated public header in tmp as the compiler reads it with the flags extra, without comments and disabled code.
+  ;; The result is an argument of abi_check.
+  (def- preprocessed ((cc str) (tmp str) (group str) (extra (list str))) -> str !exec
+    (let ((out (cat tmp "/abi_" group ".h")))
+      (must "preprocessed amm_core.h"
+            (append (list cc "-std=c11" "-E" "-P" (cat "-I" tmp)) (append extra (list "-x" "c" (cat tmp "/amm_core.h") "-o" out))))
       (cat group "=" out)))
 
-  ;; Compare those declarations with the generated headers and amm_core. A public function has to be in amm_core.h, as an
-  ;; application sees it. Only the functions that abi_check.aln lists as hidden come from amm_core.c.
+  ;; The header the compiler emits for the full-profile testing host itself, which is where amm_run and the metadata
+  ;; slot hook are declared now that no C file defines them. Building it here also keeps that variant compiling.
+  (def- host-header ((root str) (tmp str) (target str)) -> str !exec
+    (let ((out (cat tmp "/amm_host.h")))
+      (must "host header"
+            (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                  (cat root "/ext/media_mobile/core/build_host.aln") target "1" "testing" (cat tmp "/amm_host_abi.o") "-O2"
+                  "--emit-header" out))
+      (cat "host=" out)))
+
+  ;; Compare those declarations with the generated headers and the host. A public function has to be in amm_core.h, as an
+  ;; application sees it. Only the functions that abi_check.aln lists as the host's may come from its header alone.
   (def- check-declarations ((cc str) (root str) (tmp str) (target str)) -> str !exec
     (let* ((obj (compile-program root tmp target "core_leaf_s/abi_check.aln" "abi_check" (list "--caps" "io,fs-ro")))
            (bin (cat tmp "/abi_check"))
            (_ (must "abi_check link" (list cc obj "-lm" "-lpthread" "-o" bin))))
       (s/trim (must "C declarations"
                     (append (list bin (cat "leaf=" tmp "/amm_leaf_s.h") (cat "native=" tmp "/amm_native.h")
-                                  (preprocessed cc root tmp "sdk" "amm_core.h" nil)
-                                  (preprocessed cc root tmp "testing" "amm_core.h" (list "-DAMM_TESTING"))
-                                  (preprocessed cc root tmp "hidden" "amm_core.c" (list "-DAMM_TESTING" "-DAMM_PROFILE=1")) "--")
+                                  (preprocessed cc tmp "sdk" nil)
+                                  (preprocessed cc tmp "testing" (list "-DAMM_TESTING"))
+                                  (host-header root tmp target) "--")
                             (declaring-sources root))))))
 
   ;; Build everything that every harness binary shares. The headers of the leaf and of the native library must be in tmp.
@@ -108,7 +117,7 @@
       (print (cat "[OK] core_boundary_test C declarations: " (check-declarations cc root tmp target)))
       0))
 
-  ;; Linker inputs of a harness binary for one AMM_PROFILE, beside the wrapper and the leaf.
+  ;; Linker inputs of a harness binary for one profile, beside the host and the leaf.
   (def harness-inputs ((tmp str) (prof str)) -> (list str)
     (list (cat tmp "/harness.o") (cat tmp "/hooks_hooks.o") (cat tmp (if (equal prof "0") "/hooks_decode_only.o" "/hooks_full.o"))
           (cat tmp "/hooks_sigs.s")))

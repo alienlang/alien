@@ -1,8 +1,8 @@
 ;;; tests/media/core_leaf_s/prot_none_driver.aln -- Overlap precedence with unreadable decode limits, and the bounds of the public
 ;;; TIFF orientation wrapper. An overlap of input and output is INVALID_ARG before anyone reads the limits, which lie on a
 ;;; PROT_NONE page here: a read ends the program with SIGSEGV.
-;;; core_leaf_s_test.aln links it with amm_core.c, the leaf and stubs.als, and runs it as: prot_none_driver PROFILE TARGET, with the
-;;; AMM_PROFILE of that amm_core.c and the host's compiler target. A failed check prints its number, which is the status.
+;;; core_leaf_s_test.aln links it with the pthread host, the leaf and stubs.als, and runs it as: prot_none_driver PROFILE
+;;; TARGET, with the profile of that host and the machine's compiler target. A failed check prints its number, which is the status.
 
 (import core_leaf_s.driver_kit :only (with-bufs buf buf-free chk put-bytes!))
 (import core_leaf_s.leaf_abi :only (img-width img-width!))

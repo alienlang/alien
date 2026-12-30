@@ -12,8 +12,8 @@
 ;;; The last line is ABI_CHECK_OK with the number of prototypes, signatures and offsets. The status is 1 on a mismatch.
 ;;;
 ;;; The groups are leaf and native, the generated headers of the Typed Alien-S leaf and the media library; sdk and testing,
-;;; amm_core.h as the C preprocessor leaves it without and with AMM_TESTING; and hidden, the preprocessed amm_core.c. Only the
-;;; functions of the hidden group may be declared by amm_core.c alone.
+;;; amm_core.h as the C preprocessor leaves it without and with AMM_TESTING; and host, the header the compiler emits for
+;;; the full-profile testing host. Only the functions of the host group may be declared by that header alone.
 
 (import str :as s)
 
@@ -21,7 +21,8 @@
 
 ;; Functions of amm_leaf_s.h that the drivers call.
 (def- leaf-prototypes () -> (list str)
-  (list "int64_t amm_s_spans_overlap(int64_t, int64_t, int64_t, int64_t)"
+  (list "int64_t amm_s_context_ready(int64_t)"
+        "int64_t amm_s_spans_overlap(int64_t, int64_t, int64_t, int64_t)"
         "int64_t amm_s_zero_struct(uint8_t *, int64_t)"
         "int64_t amm_s_copy_cstr(uint8_t *, int64_t, const uint8_t *)"
         "int64_t amm_s_lim_span(const uint8_t *, int64_t)"
@@ -105,16 +106,16 @@
 (def- testing-prototypes () -> (list str)
   (list "void amm_test_set_hooks(const AmmTestHooks *)" "void amm_test_reset_after_shutdown(void)"))
 
-;; The only functions that amm_core.c defines without a header: the entry of the Android bridge, and a test hook.
-(def- hidden-prototypes () -> (list str)
-  (list (cat "__attribute__((visibility(\"hidden\"))) AmmError amm_run(int64_t, const int64_t *, const AmmLimits *, void *, int64_t, "
-             "size_t *)")
-        "void amm_test_set_fail_meta_slot(int)"))
+;; The only functions that the host defines without a public declaration: the entry of the Android bridge, which the
+;; --hidden build leaves without a visibility attribute, and a test hook.
+(def- host-prototypes () -> (list str)
+  (list "int32_t amm_run(int64_t, const int64_t *, void *, void *, int64_t, void *)"
+        "__attribute__((visibility(\"default\"))) void amm_test_set_fail_meta_slot(int32_t)"))
 
 ;; Expected prototypes of a group.
 (def- group-prototypes ((group str)) -> (list str)
   (cond ((equal group "leaf") (leaf-prototypes)) ((equal group "native") (native-prototypes)) ((equal group "sdk") (sdk-prototypes))
-        ((equal group "testing") (testing-prototypes)) ((equal group "hidden") (hidden-prototypes))
+        ((equal group "testing") (testing-prototypes)) ((equal group "host") (host-prototypes))
         (t (error (cat "abi_check: unknown group " group)))))
 
 ;; The integer types behind the names that amm_core.h gives them. c-kind relies on these.

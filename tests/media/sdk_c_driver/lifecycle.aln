@@ -1,11 +1,11 @@
-;;; tests/media/sdk_c_driver/lifecycle.aln -- AMM_TESTING cases S1 to S7 of sdk_c_driver.aln: thread-local
+;;; tests/media/sdk_c_driver/lifecycle.aln -- AMM_TESTING cases S1 to S8 of sdk_c_driver.aln: thread-local
 ;;; errors, startup and teardown failures, traps while draining, cancellation, and direct FFI guards.
 
 (module sdk_c_driver.lifecycle
   (export test-s1-tls-and-clean-shutdown run-case)
   (import sdk_c_driver.lifecycle_mods.common :only (hk-fail-pthread hk-fail-init))
   (import sdk_c_driver.lifecycle_mods.startup_tls :as st)
-  (import sdk_c_driver.lifecycle_mods.startup_tls :only (test-s2-starting-race test-startup-fail test-s4-teardown-fail))
+  (import sdk_c_driver.lifecycle_mods.startup_tls :only (test-s2-starting-race test-startup-fail test-s4-teardown-fail test-s8-concurrent-shutdown))
   (import sdk_c_driver.lifecycle_mods.drain_cancel :only (test-s5-trap-during-draining test-s6-cancel-safety
           test-s7-direct-ffi-guards))
 
@@ -23,4 +23,5 @@
       ((equal name "s5") (progn (test-s5-trap-during-draining png full) t))
       ((equal name "s6") (progn (test-s6-cancel-safety png) t))
       ((equal name "s7") (progn (test-s7-direct-ffi-guards png) t))
+      ((equal name "s8") (progn (test-s8-concurrent-shutdown png) t))
       (t nil))))

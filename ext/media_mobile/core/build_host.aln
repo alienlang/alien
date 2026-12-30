@@ -1,0 +1,46 @@
+#!/usr/bin/env alien-run
+;;; Build the pthread host object: TARGET PROFILE MODE OUT.o [--source PATH] [compiler flags].
+;;; PROFILE is 0 or 1. MODE is prod, testing, or keep (the Android library, which keeps its runtime loaded).
+;;; Run it from the repository root, for example:
+;;;   ./ext/media_mobile/core/build_host.aln x86-64-linux 1 prod build/amm_core_host_s.o -O2
+;;; The compiler can't see its target from inside a leaf, so this script picks the platform group. It also keeps
+;;; the test hooks and the metadata allocator in the variants that should have them, and nowhere else.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Cancellation group of a target. Bionic has no pthread_setcancelstate, and Darwin numbers the states the
+;; other way round from Linux.
+(def- platform ((target str)) -> str
+  (cond ((s/ends-with target "-android") "android")
+        ((s/contains target "-apple-") "darwin")
+        ((s/contains target "-linux") "linux")
+        (t (error (cat "build_host: unsupported target " target)))))
+
+;; Quoted groups of one variant, in the order the compiler reads them.
+(def- groups ((target str) (profile str) (mode str)) -> str
+  (let ((full (equal profile "1")))
+    (if (not (or full (equal profile "0"))) (error (cat "build_host: profile must be 0 or 1, not " profile)))
+    (if (not (member mode '("prod" "testing" "keep"))) (error (cat "build_host: unknown mode " mode)))
+    (cat "amm-host-" (platform target) ",amm-host-" (if full "full" "decode") ",amm-host-" mode
+         (if (and full (equal mode "testing")) ",amm-host-testing-full" "") ",amm-host-common")))
+
+;; Source named by --source, or the shipped one, and the flags that remain for the compiler.
+(def- split-source ((args (list str)) (flags (list str))) -> (pair str (list str))
+  (cond ((null args) (cons "ext/media_mobile/core/amm_core_host_s.als" (reverse flags)))
+        ((equal (car args) "--source") (cons (cadr args) (append (reverse flags) (cddr args))))
+        (t (split-source (cdr args) (cons (car args) flags)))))
+
+;; Compile one host variant with the same checks the leaf gets.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((args (cdr (sys-argv)))
+         (_ (if (fx< (len args) 4) (error "usage: build_host.aln TARGET PROFILE MODE OUT.o [--source PATH] [flags]")))
+         (target (nth 0 args))
+         (rest (split-source (cddr (cddr args)) nil))
+         (r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "--target" target
+                                       "--allow-extern-c" "--allow-static-mut" "--verify-ir" "--caps" "none"
+                                       "--file" (car rest) "--quoted-def" (groups target (nth 1 args) (nth 2 args))
+                                       "--out-obj" (nth 3 args))
+                                 (cdr rest)) "")))
+    (if (not (fx= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))) (print (s/trim (at r 1))))
+    (at r 0)))

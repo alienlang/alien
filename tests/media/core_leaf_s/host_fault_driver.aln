@@ -1,0 +1,272 @@
+;;; tests/media/core_leaf_s/host_fault_driver.aln -- One host allocation fault scenario per process.
+;;;
+;;; A public entry point runs with each host allocation failing in turn: the encode vector where one exists,
+;;; then this thread's error text and the request. The context is static, so it isn't one of them. Every failure must leave the output a worker
+;;; failure would leave, and the same call must recover once allocations succeed. Separate modes cover an
+;;; overlapping output under allocation failure, the diagnostic an encode allocation failure leaves, a
+;;; shutdown whose error text can't be allocated, cold-slot key ownership, failed TLS publication, failed
+;;; key deletion, and unloading the library in the documented quiescent order.
+
+(import core_leaf_s.driver_kit :only (with-bufs chk))
+(import core_leaf_s.sdk_abi)
+(import sdk_c_driver.support_mods.heap :only (fill u8@ u32@ u64@ ptr@ u8! u32! u64! ptr! has-sub cstr))
+(extern-c fault-at "amm_fault_fail_at" ((n i64)) -> void)
+(extern-c fault-rc "amm_fault_thread_rc" () -> i64)
+(extern-c fault-done "amm_fault_dl_done" () -> i64)
+(extern-c fault-release "amm_fault_dl_release" () -> void)
+(extern-c fault-reset "amm_fault_dl_reset" () -> void)
+(extern-c fault-thread "amm_fault_thread_addr" ((i i64)) -> c-ptr)
+(extern-c stub-teardowns "amm_stub_teardowns" () -> i32)
+(extern-c c-thread "pthread_create" ((th c-ptr) (attr c-ptr) (f c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+(extern-c c-yield "sched_yield" () -> i32)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-dladdr "dladdr" ((addr i64) (info c-ptr)) -> i32)
+(extern-c fault-key-creates "amm_fault_key_creates" () -> i64)
+(extern-c fault-key-destructor "amm_fault_key_destructor" () -> i64)
+(extern-c fault-key-deletes "amm_fault_key_deletes" () -> i64)
+(extern-c fault-calloc-calls "amm_fault_calloc_calls" () -> i64)
+(extern-c fault-delete-attempts "amm_fault_key_delete_attempts" () -> i64)
+(extern-c fault-thread-deletes "amm_fault_thread_deletes" () -> i64)
+(extern-c fault-fail-delete "amm_fault_fail_key_delete" () -> void)
+(extern-c fault-fail-setspecific "amm_fault_fail_setspecific" () -> void)
+(extern-c fault-fail-key-create "amm_fault_fail_key_create" () -> void)
+(extern-c fault-create-attempts "amm_fault_key_create_attempts" () -> i64)
+
+;; True when bytes i..n of p all hold v.
+(def- bytes-are ((p int) (i i64) (n i64) (v i64)) -> bool !ffi
+  (or (fx>= i n) (and (= (u8@ p i) v) (bytes-are p (fx+ i 1) n v))))
+
+;; True when p is a reset record of n bytes: its size, then zeros.
+(def- record-reset ((p int) (n i64)) -> bool !ffi (and (= (u32@ p 0) n) (bytes-are p 4 n 0)))
+
+;; Put a stale but valid output in place for mode.
+(def- stale! ((mode str) (in int) (out int) (enc int) (elen int)) -> i64 !ffi
+  (progn
+    (fill in 0 64)
+    (cond
+      ((equal mode "exif") (u8! out 0 7))
+      ((equal mode "encode") (progn (ptr! enc 0 in) (u64! elen 0 99)))
+      ((equal mode "camera") (fill out 238 64))
+      ((equal mode "probe") (progn (sdk-probe-init out) (u32! out 8 777)))
+      ((equal mode "meta") (progn (sdk-meta-init out) (u64! out 16 55) (u64! out 32 66) (u64! out 48 77)))
+      (t (progn (sdk-image-init out) (u64! out 16 55) (u32! out 24 777) (u32! out 28 888))))
+    0))
+
+;; True when mode's output is what a failure must leave.
+(def- failed-output ((mode str) (out int) (enc int) (elen int)) -> bool !ffi
+  (cond
+    ((equal mode "exif") (= (u8@ out 0) 1))
+    ((equal mode "encode") (and (= (ptr@ enc 0) 0) (= (u64@ elen 0) 0)))
+    ((equal mode "camera") (bytes-are out 0 64 238))
+    ((equal mode "probe") (record-reset out 24))
+    ((equal mode "meta") (record-reset out 56))
+    (t (record-reset out 48))))
+
+;; One valid call of mode against the stubs.
+(def- call ((mode str) (in int) (out int) (enc int) (elen int)) -> i64 !ffi
+  (cond
+    ((equal mode "exif") (sdk-exif in 8 out))
+    ((equal mode "decode") (sdk-decode in 8 0 out))
+    ((equal mode "region") (sdk-region in 8 3 5 7 9 0 out))
+    ((equal mode "thumb") (sdk-thumbnail in 8 64 64 0 out))
+    ((equal mode "thumbex") (sdk-thumbnail-ex in 8 64 64 1 0 out))
+    ((equal mode "probe") (sdk-probe in 8 out))
+    ((equal mode "meta") (sdk-extract-meta in 8 out))
+    ((equal mode "encode") (sdk-encode in 12 2 2 2 1 75 0 enc elen))
+    (t (sdk-camera in 24 4 4 4 4 2 3 5 123 out 64))))
+
+;; What the stubs answer mode once the call reaches them.
+(def- stub-rc ((mode str)) -> i64
+  (cond ((equal mode "exif") 0) ((equal mode "decode") 4) ((equal mode "encode") 6)
+        ((equal mode "camera") 1) (t 2)))
+
+;; Fail each allocation in steps, then let the call recover. Encode allocates its vector before the context,
+;; so its steps are one higher than the other entry points', and encode-diag covers the vector itself.
+(def- steps ((mode str) (xs (list i64)) (k i64) (in int) (out int) (enc int) (elen int)) -> i64 (!io !ffi)
+  (if (null xs)
+    (progn
+      (stale! mode in out enc elen)
+      (chk (and (= (call mode in out enc elen) (stub-rc mode)) (failed-output mode out enc elen)) (fx+ k 10)))
+    (progn
+      (stale! mode in out enc elen)
+      (fault-at (car xs))
+      (chk (and (= (call mode in out enc elen) 5) (failed-output mode out enc elen)) k)
+      (steps mode (cdr xs) (fx+ k 1) in out enc elen))))
+
+;; An overlapping output keeps its bytes and its validation error even when no allocation can succeed.
+(def- overlap ((in int) (elen int)) -> i64 (!io !ffi)
+  (progn
+    (fill in 65 64)
+    (fault-at 1)
+    (chk (and (= (sdk-exif in 8 (ffi-ptr-add in 2)) 1) (bytes-are in 0 64 65)) 30)
+    (u64! elen 0 99)
+    (fault-at 1)
+    (chk (and (= (sdk-encode in 12 2 2 2 1 75 0 in elen) 1) (bytes-are in 0 64 65) (= (u64@ elen 0) 99)) 31)))
+
+;; Start thread body i with arg and join it, or leave it running when join is nil.
+(def- spawn ((i i64) (arg int) (th int)) -> i64 (!io !ffi)
+  (chk (= (c-thread th 0 (fault-thread i) arg) 0) 40))
+(def- join ((th int)) -> i64 (!io !ffi) (chk (= (c-join (u64@ th 0) 0) 0) 41))
+
+;; Encode keeps its diagnostic when its argument vector can't be allocated. A valid call reports the
+;; allocation failure itself, while an overlapping output still reports the validation error and keeps its bytes.
+(def- encode-diagnostic ((in int) (out int) (enc int) (elen int)) -> i64 (!io !ffi)
+  (progn
+    (stale! "exif" in out 0 0)
+    (chk (= (call "exif" in out 0 0) 0) 80)
+    (stale! "encode" in out enc elen)
+    (fault-at 1)
+    (chk (and (= (call "encode" in out enc elen) 5) (failed-output "encode" out enc elen)
+              (equal (last-error) "amm: host output allocation failed")) 81)
+    (fill in 65 64)
+    (u64! elen 0 99)
+    (fault-at 1)
+    (chk (and (= (sdk-encode in 12 2 2 2 1 75 0 in elen) 1) (bytes-are in 0 64 65) (= (u64@ elen 0) 99)
+              (equal (last-error) "amm: overlapping encode arguments")) 82)))
+
+;; A process that has called nothing yet still gets exact encode diagnostics when the vector allocation
+;; fails, and the failed vector is the only calloc either call makes. The static context and the key need
+;; none, and the thread's slot carries the diagnostic row rather than a buffer.
+(def- encode-cold ((in int) (out int) (enc int) (elen int)) -> i64 (!io !ffi)
+  (progn
+    (chk (equal (last-error) "") 83)
+    (stale! "encode" in out enc elen)
+    (fault-at 1)
+    (chk (and (= (call "encode" in out enc elen) 5) (failed-output "encode" out enc elen)
+              (equal (last-error) "amm: host output allocation failed") (= (fault-calloc-calls) 1)) 84)
+    (fill in 65 64)
+    (u64! elen 0 99)
+    (fault-at 1)
+    (chk (and (= (sdk-encode in 12 2 2 2 1 75 0 in elen) 1) (bytes-are in 0 64 65) (= (u64@ elen 0) 99)
+              (equal (last-error) "amm: overlapping encode arguments") (= (fault-calloc-calls) 2)) 85)))
+
+;; A cold diagnostic after shutdown owns its key until its thread exits. The thread therefore reads the cold
+;; text rather than the empty shutdown diagnostic, even though retirement was already pending, and its
+;; destructor deletes the second key without needing another SDK call.
+(def- cold-retirement ((in int) (out int) (enc int) (elen int) (th int) (rec int)) -> i64 (!io !ffi)
+  (progn
+    (stale! "exif" in out 0 0)
+    (chk (= (call "exif" in out 0 0) 0) 86)
+    (chk (and (= (sdk-shutdown) 0) (= (fault-key-creates) 1) (= (fault-key-deletes) 1)
+              (equal (last-error) "")) 87)
+    (stale! "encode" in out enc elen)
+    (fill out 0 64)
+    (ptr! rec 0 in)
+    (ptr! rec 8 enc)
+    (ptr! rec 16 elen)
+    (ptr! rec 24 out)
+    (spawn 2 rec th)
+    (join th)
+    (chk (and (= (fault-rc) 5) (failed-output "encode" out enc elen)
+              (equal (cstr out) "amm: host output allocation failed")
+              (= (fault-thread-deletes) 1) (= (fault-key-creates) 2) (= (fault-key-deletes) 2)) 88)))
+
+;; A C library that can't allocate thread-specific storage doesn't lose the cold diagnostic or leak a cold
+;; slot count. The static fallback answers the read, and shutdown can still delete the only key.
+(def- cold-setspecific ((in int) (out int) (enc int) (elen int)) -> i64 (!io !ffi)
+  (progn
+    (chk (equal (last-error) "") 89)
+    (stale! "encode" in out enc elen)
+    (fault-at 1)
+    (fault-fail-setspecific)
+    (chk (and (= (call "encode" in out enc elen) 5) (failed-output "encode" out enc elen)
+              (equal (last-error) "amm: host output allocation failed")
+              (= (fault-calloc-calls) 1) (= (fault-key-creates) 1) (= (fault-key-deletes) 0)) 90)
+    (chk (and (= (sdk-shutdown) 0) (= (fault-key-creates) 1) (= (fault-key-deletes) 1)
+              (equal (last-error) "")) 91)))
+
+;; Key creation can fail too, where a process has exhausted its keys. The cold row still lands in the static
+;; context, and shutdown can create and delete a real key once the fault has passed.
+(def- cold-key-create ((in int) (out int) (enc int) (elen int)) -> i64 (!io !ffi)
+  (progn
+    (stale! "encode" in out enc elen)
+    (fault-at 1)
+    (fault-fail-key-create)
+    (chk (and (= (call "encode" in out enc elen) 5) (failed-output "encode" out enc elen)
+              (equal (last-error) "amm: host output allocation failed")
+              (= (fault-create-attempts) 1) (= (fault-key-creates) 0)) 96)
+    (chk (and (= (sdk-shutdown) 0) (= (fault-key-creates) 1) (= (fault-key-deletes) 1)
+              (equal (last-error) "")) 97)))
+
+;; A failed key deletion doesn't discard ownership or prompt a replacement. The next call reuses the live
+;; key, and its retirement deletes that original key on the second attempt.
+(def- delete-retry ((in int) (out int)) -> i64 (!io !ffi)
+  (progn
+    (stale! "exif" in out 0 0)
+    (chk (= (call "exif" in out 0 0) 0) 92)
+    (fault-fail-delete)
+    (chk (and (= (sdk-shutdown) 0) (= (fault-delete-attempts) 1) (= (fault-key-deletes) 0)) 93)
+    (stale! "exif" in out 0 0)
+    (chk (and (= (call "exif" in out 0 0) 9) (equal (last-error) "amm: runtime is shut down")
+              (= (fault-key-creates) 1) (= (fault-key-deletes) 0)) 94)
+    (chk (and (= (sdk-shutdown) 0) (= (fault-key-creates) 1) (= (fault-delete-attempts) 2)
+              (= (fault-key-deletes) 1) (equal (last-error) "")) 95)))
+
+;; The worker drains even when the shutting-down thread can't allocate its error text. Later calls keep the
+;; one key the context was built with, and reading a diagnostic creates no other.
+(def- shutdown-oom ((in int) (out int) (th int)) -> i64 (!io !ffi)
+  (progn
+    (stale! "exif" in out 0 0)
+    (chk (= (call "exif" in out 0 0) 0) 50)
+    (spawn 0 0 th)
+    (join th)
+    (chk (and (= (fault-rc) 0) (= (stub-teardowns) 2)) 51)
+    (stale! "exif" in out 0 0)
+    (chk (and (= (call "exif" in out 0 0) 9) (= (u8@ out 0) 1)
+              (equal (last-error) "amm: runtime is shut down") (= (fault-key-creates) 1)) 52)))
+
+;; Wait until the loaded-library thread reports its call.
+(def- wait-done () -> i64 !ffi (if (= (fault-done) 1) 0 (progn (c-yield) (wait-done))))
+
+;; Load the library, call it from a thread, join that thread, shut the library down, read the diagnostic
+;; and unload it. That's the documented quiescent order, and the interposed key functions show that the
+;; library created one key, that shutdown deleted it once nothing was alive, and that reading the diagnostic
+;; afterwards created no key at all.
+(def- unload-round ((so str) (k i64) (in int) (out int) (th int) (rec int)) -> i64 (!io !ffi !fs-ro)
+  (let ((lib (c-dlopen so 2)) (before (fault-key-creates)))
+    (chk (not (= lib 0)) k)
+    (let ((exif (c-dlsym lib "amm_exif_orientation")) (shut (c-dlsym lib "amm_shutdown"))
+          (last (c-dlsym lib "amm_last_error")))
+      (chk (and (not (= exif 0)) (not (= shut 0)) (not (= last 0))) (fx+ k 1))
+      (fill in 0 64)
+      (u8! out 0 7)
+      (ptr! rec 0 exif)
+      (ptr! rec 8 in)
+      (ptr! rec 16 out)
+      (fault-reset)
+      (spawn 1 rec th)
+      (wait-done)
+      (chk (and (= (fault-rc) 0) (= (fault-key-creates) (fx+ before 1))) (fx+ k 2))
+      (fault-release)
+      (join th)
+      (fill out 0 64)
+      (chk (and (not (= (c-dladdr (fault-key-destructor) out) 0)) (equal (cstr (ptr@ out 0)) so)) (fx+ k 3))
+      (chk (and (= (call-c-fn (c-fn () -> i32) shut) 0) (= (fault-key-deletes) (fault-key-creates))) (fx+ k 4))
+      (chk (and (equal (cstr (call-c-fn (c-fn () -> c-ptr) last)) "") (= (fault-key-creates) (fx+ before 1))) (fx+ k 5))
+      (chk (= (c-dlclose lib) 0) (fx+ k 6))
+      (chk (not (has-sub (read-file "/proc/self/maps") so)) (fx+ k 7)))))
+
+;; Four unload rounds, so repeated loads have to balance their keys rather than consume one each time.
+(def- unload ((so str) (in int) (out int) (th int) (rec int)) -> i64 (!io !ffi !fs-ro)
+  (progn (unload-round so 60 in out th rec) (unload-round so 70 in out th rec)
+         (unload-round so 60 in out th rec) (unload-round so 70 in out th rec)
+         (chk (and (= (fault-key-creates) 4) (= (fault-key-deletes) 4)) 79)))
+
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (with-bufs ((in 64) (out 64) (enc 8) (elen 8) (th 8) (rec 32))
+      (cond
+        ((equal (car args) "overlap") (overlap in elen))
+        ((equal (car args) "shutdown") (shutdown-oom in out th))
+        ((equal (car args) "encode-diag") (encode-diagnostic in out enc elen))
+        ((equal (car args) "encode-cold") (encode-cold in out enc elen))
+        ((equal (car args) "cold-retire") (cold-retirement in out enc elen th rec))
+        ((equal (car args) "cold-setspecific") (cold-setspecific in out enc elen))
+        ((equal (car args) "cold-key-create") (cold-key-create in out enc elen))
+        ((equal (car args) "delete-retry") (delete-retry in out))
+        ((equal (car args) "dlclose") (unload (cadr args) in out th rec))
+        ((equal (car args) "encode") (steps "encode" '(2 3) 10 in out enc elen))
+        (t (steps (car args) '(1 2) 10 in out enc elen))))))

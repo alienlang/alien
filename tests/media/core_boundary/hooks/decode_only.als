@@ -1,4 +1,4 @@
-;;; tests/media/core_boundary/hooks/decode_only.als -- Names the profile of an amm_core.c built with AMM_PROFILE=0, and stands
+;;; tests/media/core_boundary/hooks/decode_only.als -- Names the decode-only profile of the host, and stands
 ;;; in for the two functions which that build doesn't have. Nothing may call them there, so each one traps.
 
 (def cb_profile () -> i64 (return 0))

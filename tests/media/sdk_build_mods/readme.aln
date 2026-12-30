@@ -39,13 +39,14 @@
             ((fx= magic 4277009103) (if (fx= (le o 4 4) 16777228) "Mach-O aarch64" "Mach-O other"))
             (t "no object"))))
 
-  ;; Architectures of the two objects that README block n compiled from Alien, and the expected text for a target.
+  ;; Architectures of the three objects that README block n compiled from Alien, and the expected text for a target.
   (def readme-archs ((d str) (n i64)) -> str !fs-ro
     (let ((b (cat d "/build/media_sdk/" (if (fx= n 0) "decode" "full"))))
-      (cat (obj-arch (cat b "/amm_core_leaf_s.o")) ", " (obj-arch (cat b "/amm_native.o")))))
+      (cat (obj-arch (cat b "/amm_core_leaf_s.o")) ", " (obj-arch (cat b "/amm_core_host_s.o")) ", "
+           (obj-arch (cat b "/amm_native.o")))))
 
   (def want-archs ((target str)) -> str
     (let ((a (cond ((equal target "x86-64-linux") "ELF x86-64") ((equal target "aarch64-linux") "ELF aarch64") (t "Mach-O aarch64"))))
-      (cat a ", " a)))
+      (cat a ", " a ", " a)))
 
 )

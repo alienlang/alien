@@ -1,6 +1,6 @@
-;;; tests/media/core_boundary/teardown_driver.aln -- Checks that a failed runtime teardown in amm_core.c leaves the SDK trapped.
-;;; core_boundary_test.aln links this file with the C wrapper, a leaf and the scripted replies of the C harness: first with the shipped
-;;; wrapper, which must print TEARDOWN_DRIVER_OK, then with one that skips the trap, which must fail the last check.
+;;; tests/media/core_boundary/teardown_driver.aln -- Checks that a failed runtime teardown in the host leaves the SDK trapped.
+;;; core_boundary_test.aln links this file with the host, a leaf and the scripted Alien hooks: first with the shipped
+;;; host, which must print TEARDOWN_DRIVER_OK, then with one that skips the trap, which must fail the last check.
 
 (extern-c decode "amm_decode" ((in c-ptr) (n u64) (limits c-ptr) (out c-ptr)) -> i32)
 (extern-c shutdown "amm_shutdown" () -> i32)

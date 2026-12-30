@@ -9,8 +9,8 @@
   ;; A worker whose startup failed has nothing to tear down, and the stubs count both calls so the driver can see it. The clean
   ;; run comes first as the positive control: there the same counter reaches two, which is what shows that zero after a failed
   ;; startup means the worker returned early rather than never ran.
-  (def check-teardown-after-failed-start ((cc str) (root str) (wd str) (obj str) (san (list str)) (pre (list str))) -> i64 (!io !exec)
-    (let ((bin (link-driver cc root wd obj "teardown_driver" "1" san)))
+  (def check-teardown-after-failed-start ((cc str) (wd str) (obj str) (san (list str)) (pre (list str))) -> i64 (!io !exec)
+    (let ((bin (link-driver cc wd obj "teardown_driver" "1" san)))
       (if (or (null (run-driver "teardown after a clean startup" pre (list bin)))
               (null (run-driver "teardown after failed startup" pre (list bin "fail"))))
         -1 0)))

@@ -5,7 +5,7 @@
 ;;; for an exception after every JNI call that can raise, and leaves argument, range and length checks, their texts and the
 ;;; command layout to amm_core_leaf_s.als.
 ;;; Every Java thread that calls it attaches to the runtime until the thread exits. The runtime cannot unload before that,
-;;; so the library links with -z nodelete and amm_core.c is built with AMM_KEEP_RUNTIME=1.
+;;; so the library links with -z nodelete and the host is built in its keep mode.
 ;;; When the runtime could not run a call (out of memory or stack), on a new thread or an attached one, the caller gets the
 ;;; :on-error value, with no JNI call and no Java exception. nativeShutdown then returns 8 (AMM_ERR_TRAPPED) without calling
 ;;; amm_shutdown, and AlienMedia.shutdown() passes that on. For the other nine, nativeProbe leaves outProbe8 unwritten, the

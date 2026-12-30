@@ -1,7 +1,7 @@
 ;;; tests/media/sdk_c_worker.aln -- Pure-Alien foreign-pthread worker and hook library for sdk_c_driver.aln
 ;;;
 ;;; Built as a `--lib --lib-prefix sdkb_` object so `sdkb_worker` (passed to `pthread_create`) and `sdkb_hook`
-;;; (passed to `amm_test_set_hooks` and invoked on `amm_core.c`'s worker pthread) execute cleanly on foreign OS
+;;; (passed to `amm_test_set_hooks` and invoked on the host's worker pthread) execute cleanly on foreign OS
 ;;; threads without colliding with `amm_p{0,1}.o` or `sdk_c_driver.o`.
 
 (extern-c c-abort "abort" () -> void)
@@ -97,7 +97,7 @@
     (copy-err ctx s)
     0))
 
-;; C-ABI AMM_TESTING rendezvous hook called on amm_core.c's worker thread.
+;; C-ABI AMM_TESTING rendezvous hook called on the host's worker thread.
 (def sdkb-hook () -> i64 !ffi
   (do-sync 1 0))
 

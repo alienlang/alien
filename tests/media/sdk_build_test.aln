@@ -3,15 +3,15 @@
 ;;;
 ;;; - README: the two native C11 shell blocks of ext/media_mobile/README.md run verbatim, and the program they build runs.
 ;;;   Each block also runs once per other documented target, with only the target name replaced and with stand-ins for gcc
-;;;   and ar. Both Alien objects must always have the architecture of the target.
+;;;   and ar. All three Alien objects must always have the architecture of the target.
 ;;; - Packagers: build_aar.aln and build_xcframework.aln run with stand-in SDK tools. They must keep intermediates out of
 ;;;   the directories that ship, and build_aar.aln must refuse a linked library that exports a name of another package. The
 ;;;   Android link options also run through the real clang and ld.lld on a stub source. This does not replace a build with
 ;;;   the real Android NDK or Xcode.
-;;; - Byte order: amm_core.c must refuse to compile for a big-endian target.
+;;; - Byte order: the generated amm_core.h must refuse to compile for a big-endian target.
 ;;; - Web records: index.mjs must decode the same results when the page has replaced array methods and iterators.
 ;;; - Skips: a [SKIP] line from a build that succeeds is passed on, so the media runner counts it.
-;;; The stand-ins are copies of fake_sdk_tool.aln, which checks C sources against the generated headers.
+;;; The stand-ins are copies of fake_sdk_tool.aln, which checks any C source a packager still names.
 ;;; Run from the repository root. The last line is SDK_BUILD_TEST_OK.
 
 (import sh :as sh)
@@ -65,7 +65,7 @@
       (fx+ (fx+ jobs (fx+ (check-tamper root tmp) (fx+ (check-skips tmp) (check-tool tmp cc))))
            (fx+ (fx+ (check-guide root) (check-be-target root tmp))
                 (fx+ (fx+ (check-android-exports d) (check-android-link tmp d))
-                     (check-order cc root d "core/amm_core.c")))))))
+                     (check-order cc d)))))))
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)

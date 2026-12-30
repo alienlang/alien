@@ -135,13 +135,24 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `fpcr_changed`, which the C version left as the caller wrote it, and everything else matched the C object word for
   word under `qemu-aarch64`. A C embedder that included the header has to declare what it calls and link the encoded
   object now, because there's no checked-in declaration left to include.
-- **Mobile Media ships no checked-in C header:** [`emit_amm_core.aln`](../ext/media_mobile/core/emit_amm_core.aln)
+- **Mobile Media holds no C at all:** [`emit_amm_core.aln`](../ext/media_mobile/core/emit_amm_core.aln)
   now writes the public `amm_core.h` from its constant, record and declaration tables, and the XCFramework and
   Android packagers, the tested README commands and every media suite generate it into their own build directory.
   SwiftPM sees no change, because it already consumed the header from inside the binary XCFramework. Anyone who
   distributes the native library should ship the generated header beside it, rather than pointing an include
-  path at the checkout. `amm_core.c` still asserts the constants and layouts against the Typed Alien-S leaf when
-  it compiles, and the media suites still pin every prototype, typedef, field offset and width.
+  path at the checkout. The pthread wrapper is gone too: a Typed Alien-S host
+  ([`amm_core_host_s.als`](../ext/media_mobile/core/amm_core_host_s.als), built by
+  [`build_host.aln`](../ext/media_mobile/core/build_host.aln) in its production, testing or Android keep-runtime
+  mode) now owns the worker thread, its mutex and condition variables, thread-local error text and the public
+  functions whose shapes don't fit the leaf, under `--verify-ir`. The media suites still pin every prototype,
+  typedef, field offset and width, and the boundary suite tracks the heap of the host beside the leaf's, runs
+  both profiles under Memcheck and kills 13 planted host faults. Allocation failure now returns `AMM_ERR_OOM`
+  where a status exists, with admission on the stack preserving each output contract; shutdown drains without
+  allocating error text. The context is static, each diagnostic belongs to its thread, and retirement
+  deletes the pthread key once caller threads quiesce, so repeated loads leak neither heap nor keys. Reading
+  a diagnostic creates nothing, and a cold encode allocation failure keeps the exact text without another SDK heap allocation,
+  even where the C library can't provide thread-specific storage. Android keeps
+  the whole leaf and host text sections, because Typed Alien-S doesn't support function sections; the engine still gets section collection.
 
 
 - **HTTPS connections release their keys however their actor ends:** a connection actor that was killed inside `force`,

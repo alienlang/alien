@@ -244,7 +244,9 @@
       (check-image im 2 4 5)
       (sdk-image-free im)
       (chk (= (sdk-shutdown) 0) "second shutdown")
-      (chk (= (live-count) live0) "shutdown leaks nothing")))
+      ;; The baseline held this thread's error buffer, and the second shutdown reclaimed it. The concurrent
+      ;; decodes above came back through the destructor, while the static context was never on the heap.
+      (chk (= (live-count) (fx- live0 1)) "shutdown leaves no diagnostic buffer behind")))
 
   ;; Every public call of this profile, from the allocator callbacks to a restart after a shutdown.
   (def wrapper ((full bool)) -> i64 (!io !ffi)

@@ -1,7 +1,7 @@
 ;;; Pure-Alien replacements for the C host allocators of the native media FFI profiles.
 ;;; The suite injects these defs in place of the extern-c lines of the lib files, so the
 ;;; same fixture text works for --bin (Linux) and --out-obj (Win64) builds. They implement
-;;; the AmmAllocCtx and AmmMetaAllocCtx protocols of ext/media_mobile/core/amm_core.c.
+;;; the AmmAllocCtx and AmmMetaAllocCtx protocols of the mobile media leaf.
 
 ;; Pure-Alien amm_host_alloc: AmmAllocCtx {buf u64 @0, len u64 @8}; 0 on NULL ctx,
 ;; nbytes outside 0..256MiB, filled slot, or OOM. Empty output still gets a block.

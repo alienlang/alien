@@ -1,5 +1,5 @@
 ;;; tests/media/core_leaf_s/unit_driver.aln -- Unit suite of lib/media_mods/media_core_leaf_s.aln at its C ABI.
-;;; core_leaf_s_test.aln links it with amm_core.c, the leaf and stubs.als, runs it, and runs it again with the sanitizer runtimes and under
+;;; core_leaf_s_test.aln links it with the pthread host, the leaf and stubs.als, runs it, and runs it again with the sanitizer runtimes and under
 ;;; Memcheck. A failed check prints its number and exits with it as the status.
 ;;; Every record, wire buffer and text buffer is a heap block of its exact size that starts unwritten, unless a test fills it.
 

@@ -5,7 +5,7 @@
 ;;; AmmLimits, encode output-slot overlap, exact NV21 length, out_cap > 256 MiB, orientation-6 JPEG/WebP parity,
 ;;; PNG/WebP-LL/VP8/JPEG encode, NV21 grading, POSIX cancel, teardown failure, and barrier/condvar lifecycle,
 ;;; startup-failure, trap, and shutdown stress.
-;;; Built with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked with amm_core.c,
+;;; Built with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked with the pthread host,
 ;;; the Pure-Alien pthread/hook library tests/media/sdk_c_worker.aln (--lib --lib-prefix sdkb_), and the Typed
 ;;; Alien-S atomic context leaf tests/media/sdk_c_state.als (see sdk-c-check in run_media_tests.aln).
 
@@ -16,7 +16,7 @@
 (import sdk_c_driver.driver_dispatch :only (run-default))
 (import sdk_c_driver.driver_modes :only (run-neg-check))
 
-;; Entry point: `sdk_c [--neg-oob-check|--neg-uninit-check|--neg-leak-check|s2|s3|s4|s4_td|s5|s6|s7]` (s2..s7 only in AMM_TESTING builds).
+;; Entry point: `sdk_c [--neg-oob-check|--neg-uninit-check|--neg-leak-check|s2|s3|s4|s4_td|s5|s6|s7|s8]` (s2..s8 only in AMM_TESTING builds).
 (def main () -> i64 (!io !ffi)
   (init-driver-ctx)
   (let* ((args (sys-argv))

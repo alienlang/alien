@@ -1,7 +1,7 @@
-;;; tests/media/core_leaf_s/stubs.als -- What amm_core.c calls when core_leaf_s_test.aln links it without the Alien media library: an
+;;; tests/media/core_leaf_s/stubs.als -- What the pthread host calls when core_leaf_s_test.aln links it without the Alien media library: an
 ;;; empty runtime that counts its teardowns, and a native entry with one fixed result per command.
 ;;;
-;;; amm_core.c calls these from its worker thread, so they are leaves with atomic words and not Alien functions. The library keeps
+;;; The host calls these from its worker thread, so they are leaves with atomic words and not Alien functions. The library keeps
 ;;; its public symbols public here, which is why the build has no --hidden.
 
 (static-i64 teardowns 0 :atomic)

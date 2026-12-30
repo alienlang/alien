@@ -1,5 +1,5 @@
 ;;; tests/media/core_leaf_s/teardown_driver.aln -- One orientation call and a shutdown, after a clean start of the worker or a
-;;; failed one. core_leaf_s_test.aln links it with amm_core.c, the leaf and stubs.als. The argument "fail" makes the runtime
+;;; failed one. core_leaf_s_test.aln links it with the pthread host, the leaf and stubs.als. The argument "fail" makes the runtime
 ;;; refuse to start.
 ;;; A worker whose start failed has nothing to tear down, so the stubs must count no teardown call then, and two otherwise.
 ;;; The status is 0, 1 after a wrong failed start and 2 after a wrong clean one.

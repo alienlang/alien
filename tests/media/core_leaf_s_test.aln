@@ -17,8 +17,8 @@
     ((sh/file-p (sh/path-join dir "ext/media_mobile/core/amm_core_leaf_s.als")) dir)
     (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
 
-;; Generate the public header and emit the native SDK prototypes that amm_core.c includes. The full profile declares
-;; everything the decode-only one does.
+;; Generate the public header and emit the native SDK prototypes. The drivers' declarations get compared
+;; with both, and the full profile declares everything the decode-only one does.
 (def- emit-headers ((alien str) (root str) (wd str)) -> bool (!io !exec)
   (let* ((h (sh/exec-cmd (list (sh/path-join root "build/alien-run") (sh/path-join root "ext/media_mobile/core/emit_amm_core.aln")
                                (sh/path-join wd "amm_core.h")) ""))
@@ -31,14 +31,30 @@
     (or (fx= (at r 0) 0)
         (progn (print-err (cat "[FAIL] " (if (fx= (at h 0) 0) "amm_native.h" "amm_core.h") ":\n" (at r 1) (at r 2))) nil))))
 
+;; Compile the pthread host for every target too, in the mode that target ships: Android keeps its
+;; runtime loaded, and the rest release it. The full profile covers the metadata allocator as well.
+(def- check-host-targets ((root str) (wd str) (opt str) (xs (list (vec any)))) -> i64 (!io !exec)
+  (if (null xs)
+    0
+    (let* ((t (at (car xs) 0))
+           (r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                         (sh/path-join root "ext/media_mobile/core/build_host.aln") t "1"
+                                         (if (s/ends-with t "-android") "keep" "prod")
+                                         (sh/path-join wd (cat "amm_core_host_s_" t ".o")) opt)
+                                   (or (at (car xs) 1) nil)) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print (cat "[OK] core_leaf_s_test host target " t " " opt)) (check-host-targets root wd opt (cdr xs)))
+        (progn (print-err (cat "[FAIL] core_leaf_s_test host target " t ":\n" (at r 1) (at r 2))) -1)))))
+
 ;; Audit the standalone SDK build and the exact size-optimized objects used by both mobile packagers.
 (def- check-profile ((alien str) (src str) (root str) (wd str) (opt str) (nm (? str)) (lnm (? str))
                      (specs (list (vec any)))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((hdr (sh/path-join wd "amm_leaf_s.h"))
          (s1 (run-target-specs alien src wd hdr opt nm lnm specs t 0))
          (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
-         (s3 (if (fx>= s2 0) (run-host-checks alien src root wd hdr) -1)))
-    (if (fx< s3 0) -1 (fx+ s1 (fx+ s2 s3)))))
+         (s3 (if (fx>= s2 0) (check-host-targets root wd opt specs) -1))
+         (s4 (if (fx>= s3 0) (run-host-checks alien src root wd hdr) -1)))
+    (if (fx< s4 0) -1 (fx+ s1 (fx+ s2 s4)))))
 
 ;; Entry point: verify 7 targets, AArch64 disasm hygiene, the generated C header, 0 JUMP_SLOT, ASan/UBSan, Valgrind.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -64,7 +80,7 @@
           (cond
             ((fx< os 0) 1)
             ((fx= (fx+ o2 os) 0)
-             (progn (print "[PASS] core_leaf_s_test (7 targets, 3 imports, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind)")
+             (progn (print "[PASS] core_leaf_s_test (7 targets for the leaf and the host, 3 leaf imports, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind)")
                     (print "MEDIA_CORE_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] core_leaf_s_test (7 targets verified; see [SKIP] lines above)")
                       (print "MEDIA_CORE_LEAF_S_OK") 0))))))))

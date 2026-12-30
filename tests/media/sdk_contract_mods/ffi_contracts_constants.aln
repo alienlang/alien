@@ -13,7 +13,7 @@
     (list "AMM_FMT_PNG" "AMM_FMT_WEBP_LL" "AMM_FMT_WEBP_VP8" "AMM_FMT_JPEG" "AMM_FMT_GIF" "AMM_FMT_BMP" "AMM_FMT_WEBP_ANIM"))
 
   ;; Checks that the TypeScript declarations name each constant once, in exactly the line that declares its value. The value
-  ;; type is a literal, so amm_core.c (which asserts these values when it compiles) and web_sdk_suite.aln (which reads the
+  ;; type is a literal, so the header consumers (which assert these values) and web_sdk_suite.aln (which reads the
   ;; exports of index.mjs) cannot see it.
   (def- check-declared ((src str) (names (list str)) (value i64) (errs (list str))) -> (list str)
     (if (null names)

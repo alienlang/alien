@@ -9,11 +9,11 @@
   ;; Path of the clang for the clang and sanitizer builds, or "" when there is none.
   (def sdk-c-clang () -> str (!fs-ro !exec) (tc/sdk-c-clang))
 
-  ;; Builds one Typed Alien-S core leaf object and the C header that amm_core.c includes.
+  ;; Builds one Typed Alien-S core leaf object.
   (def sdk-c-leaf ((alien str) (htgt str) (wdir str) (opt str) (name str)) -> (tuple i64 str str) (!fs-ro !exec) (tc/sdk-c-leaf alien htgt wdir opt name))
 
   ;; Alien target name of this host, or "" when Typed Alien-S linking does not support it.
   (def sdk-host-target () -> str !exec (tc/sdk-host-target))
 
   ;; Runs every compiler, sanitizer and Valgrind configuration; returns (failures skips).
-  (def sdk-c-matrix ((wdir str) (gcc str) (clang str)) -> (list i64) (!io !fs !fs-ro !exec) (mx/sdk-c-matrix wdir gcc clang)))
+  (def sdk-c-matrix ((htgt str) (wdir str) (gcc str) (clang str)) -> (list i64) (!io !fs !fs-ro !exec) (mx/sdk-c-matrix htgt wdir gcc clang)))

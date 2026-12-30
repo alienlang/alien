@@ -79,9 +79,16 @@
   (def- rounds ((n i64)) -> i64 (!io !ffi)
     (if (fx= n 0) 0 (progn (case-alloc) (case-step) (case-outcomes) (rounds (fx- n 1)))))
 
-  ;; Runs one scenario. Returns 0, or 2 when mode names none.
+  ;; Runs one scenario. Returns 0, or 2 when mode names none. Reading a diagnostic first has to create
+  ;; nothing, so a scenario that reaches the host makes one refused call instead, which builds the process
+  ;; context and this thread's error text without starting the worker. Those two tracked blocks live as long
+  ;; as the process and the thread do, so the heap baselines below include them, while a request, an encode
+  ;; vector or an output that a command doesn't free still shows.
   (def scenario ((mode str)) -> i64 (!io !ffi)
-    (cond ((equal mode "direct") (direct)) ((equal mode "wrap") (wrapper (fx>= (profile) 1))) ((equal mode "trap") (trap))
-          ((equal mode "contract") (contract)) ((equal mode "teardown") (teardown)) ((equal mode "failstart") (failed-start))
-          ((equal mode "spawnfail") (failed-spawn)) (t 2)))
+    (if (equal mode "direct") (direct)
+      (progn (chk (equal (last-error) "") "no diagnostic before the first call")
+             (with-bufs ((ori 1)) (chk (= (sdk-exif 0 0 ori) 1) "refused warm-up call"))
+             (cond ((equal mode "wrap") (wrapper (fx>= (profile) 1))) ((equal mode "trap") (trap))
+                   ((equal mode "contract") (contract)) ((equal mode "teardown") (teardown))
+                   ((equal mode "failstart") (failed-start)) ((equal mode "spawnfail") (failed-spawn)) (t 2)))))
 )

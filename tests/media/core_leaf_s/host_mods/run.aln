@@ -10,6 +10,7 @@
   (import core_leaf_s.host_mods.lifecycle :only (check-lifecycle check-teardown-after-failed-start))
   (import core_leaf_s.host_mods.prot_none :only (check-prot-none-precedence))
   (import core_leaf_s.host_mods.shared_so :only (check-shared-visibility))
+  (import core_leaf_s.host_mods.faults :only (check-host-faults))
   (export run-host-checks)
 
   ;; Determine canonical Alien host target for native C11 link checks.
@@ -30,34 +31,35 @@
         (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil))))
 
   ;; Build and run every driver once: the unit suite, both profiles of the overlap precedence, and the teardown counts. san holds
-  ;; sanitizer flags, which cover amm_core.c and every heap block of the drivers, and pre is empty or a Memcheck command.
+  ;; sanitizer flags, whose runtimes see the shared heap of the host, the leaf and the drivers rather than their
+  ;; uninstrumented code, and pre is empty or a Memcheck command.
   ;; Returns the unit suite's report, or nil after a failure.
-  (def- run-drivers ((cc str) (root str) (wd str) (tgt str) (obj str) (san (list str)) (pre (list str))) -> (? str) (!io !exec)
-    (let ((unit (run-driver "unit suite" pre (list (link-driver cc root wd obj "unit_driver" "1" san)))))
+  (def- run-drivers ((cc str) (wd str) (tgt str) (obj str) (san (list str)) (pre (list str))) -> (? str) (!io !exec)
+    (let ((unit (run-driver "unit suite" pre (list (link-driver cc wd obj "unit_driver" "1" san)))))
       (if (or (null unit)
-              (fx< (check-prot-none-precedence cc root wd tgt obj "0" san pre) 0)
-              (fx< (check-prot-none-precedence cc root wd tgt obj "1" san pre) 0)
-              (fx< (check-teardown-after-failed-start cc root wd obj san pre) 0))
+              (fx< (check-prot-none-precedence cc wd tgt obj "0" san pre) 0)
+              (fx< (check-prot-none-precedence cc wd tgt obj "1" san pre) 0)
+              (fx< (check-teardown-after-failed-start cc wd obj san pre) 0))
         nil unit)))
 
   ;; The drivers once more with ASan and UBSan. Returns 0, 1 when this compiler has no sanitizer runtime, or -1.
-  (def- sanitizer-leg ((alien str) (cc str) (root str) (wd str) (tgt str) (obj str)) -> i64 (!io !fs !exec)
+  (def- sanitizer-leg ((alien str) (cc str) (wd str) (tgt str) (obj str)) -> i64 (!io !fs !exec)
     (let ((flags (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer")))
       (cond ((not (probe-san alien cc wd tgt flags))
              (progn (print "[SKIP] core_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1))
-            ((null (run-drivers cc root wd tgt obj flags nil)) -1)
+            ((null (run-drivers cc wd tgt obj flags nil)) -1)
             (t (progn (print "[OK] core_leaf_s_test (ASan + UBSan)") 0)))))
 
   ;; And under Memcheck. Returns 0, 1 without Valgrind, or -1.
-  (def- memcheck-leg ((cc str) (root str) (wd str) (tgt str) (obj str)) -> i64 (!io !fs !exec)
+  (def- memcheck-leg ((cc str) (wd str) (tgt str) (obj str)) -> i64 (!io !fs !exec)
     (if-some (vg (find-tool "valgrind"))
-      (if (null (run-drivers cc root wd tgt obj nil
+      (if (null (run-drivers cc wd tgt obj nil
                              (list vg "--error-exitcode=99" "--leak-check=full" "-q" (mcs/ld-preload-supp! wd))))
         -1
         (progn (print "[OK] core_leaf_s_test (Valgrind Memcheck: 0 errors, 0 leaks)") 0))
       (progn (print "[SKIP] core_leaf_s_test (Valgrind): valgrind not found") 1)))
 
-  ;; Run C99/C11 header checks, shared .so 0 JUMP_SLOT check, and O2 + ASan/UBSan + Valgrind driver runs.
+  ;; Run the C99 header check, shared .so 0 JUMP_SLOT check, and O2 + ASan/UBSan + Valgrind driver runs.
   (def run-host-checks ((alien str) (leaf str) (root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((htgt (host-target)))
       (if (equal htgt "")
@@ -70,12 +72,13 @@
                  (_ (check-declarations cc root wd hdr))
                  (r-lay (check-layouts alien leaf cc wd htgt))
                  (r-lc (if (fx= r-lay 0) (check-lifecycle alien cc root wd htgt obj) -1))
-                 (r-so (if (fx= r-lc 0) (check-shared-visibility cc root wd obj) -1))
-                 (unit (if (fx>= r-so 0) (run-drivers cc root wd htgt obj nil nil) nil)))
+                 (r-so (if (fx= r-lc 0) (check-shared-visibility cc wd obj) -1))
+                 (r-fault (if (fx>= r-so 0) (check-host-faults alien cc root wd htgt obj) -1))
+                 (unit (if (fx= r-fault 0) (run-drivers cc wd htgt obj nil nil) nil)))
             (if (null unit) -1
               (let* ((_ (print "[OK] core_leaf_s_test (PROT_NONE limits + overlap precedence p0+p1)"))
                      (_ (print "[OK] core_leaf_s_test (teardown runs after a clean startup and not after a failed one)"))
-                     (r-san (sanitizer-leg alien cc root wd htgt obj))
-                     (r-vg (if (fx>= r-san 0) (memcheck-leg cc root wd htgt obj) -1)))
+                     (r-san (sanitizer-leg alien cc wd htgt obj))
+                     (r-vg (if (fx>= r-san 0) (memcheck-leg cc wd htgt obj) -1)))
                 (if (fx< r-vg 0) -1 (progn (print (s/trim unit)) (fx+ r-so (fx+ r-san r-vg)))))))
           (progn (print "[SKIP] core_leaf_s_test (host C11 checks): no C compiler found") 1))))))

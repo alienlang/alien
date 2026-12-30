@@ -3,9 +3,9 @@
 ;;; Run from the repository root with build/alien-run ext/media_mobile/core/emit_amm_core.aln <output-header>
 ;;; No checked-in header remains: the packagers and the tested README commands generate this file beside the
 ;;; objects they build, and build_xcframework.aln puts it in the XCFramework that SwiftPM consumes. The tables
-;;; below are declarations only. amm_core.c asserts the constants and the record layouts against the layouts
-;;; the compiler states for amm_core_leaf_s.als when it compiles, and the media suites pin every prototype,
-;;; typedef, field offset and width, so a drifted table cannot build.
+;;; below are declarations only. The media suites compare the record layouts with the layouts the compiler
+;;; states for amm_core_leaf_s.als, and they pin every constant, prototype, typedef, field offset and width,
+;;; so a drifted table can't pass.
 
 ;; Pad a macro name so the values of one group line up.
 (def- pad ((name str)) -> str
@@ -46,7 +46,7 @@
   (cat "/* " doc " */\ntypedef struct " name " {\n" (fields rows) "} " name ";\n\n"))
 
 ;; Every public record. Their layouts must match the struct-layout forms of amm_core_leaf_s.als, which
-;; amm_core.c and the layout suite both check field by field.
+;; the layout suite checks field by field.
 (def- records () -> str
   (cat
     (record "Caller-supplied decode/encode admission limits (struct_size must equal sizeof(AmmLimits))."
@@ -75,7 +75,7 @@
     ""
     (cat "/* " (car (car rows)) " */\n" (cdr (car rows)) "\n\n" (declarations (cdr rows)))))
 
-;; The public functions, whether amm_core_leaf_s.als or amm_core.c defines them. A caller sees one header, so
+;; The public functions, whether amm_core_leaf_s.als or amm_core_host_s.als defines them. A caller sees one header, so
 ;; the split stays private to the build.
 (def- functions () -> (list (pair str str))
   (list
@@ -116,9 +116,18 @@
     (cons "Opt-in thumbnail variant (0 or 1). The embedded preview can show different content."
           (cat "AmmError amm_decode_thumbnail_ex(const uint8_t *in, size_t n, uint32_t w, uint32_t h,\n"
                "                                 uint32_t prefer_preview, const AmmLimits *limits, AmmImage *out);"))
-    (cons "Returns thread-local UTF-8 diagnostic string for the most recent error on the calling thread."
+    (cons (cat "Returns a borrowed pointer to the UTF-8 diagnostic for the most recent error on the calling\n"
+               " * thread, or the shutdown diagnostic where that thread has none. It creates no thread-local\n"
+               " * state. Where the C library could not provide thread-specific storage for a cold encode\n"
+               " * failure, one process-wide immutable row answers instead. The pointer is valid only until the next amm_* call on the calling thread,\n"
+               " * amm_shutdown() on that thread, or thread exit, so copy the text first where you need it\n"
+               " * across any of those boundaries.")
           "const char *amm_last_error(void);")
-    (cons "Drains in-flight work, stops the owned worker thread, and releases Alien runtime state."
+    (cons (cat "Drains in-flight work, stops the owned worker thread, releases Alien runtime state, and\n"
+               " * retires the diagnostic key once caller threads quiesce. It reclaims the calling thread's\n"
+               " * diagnostic buffer, which invalidates any pointer amm_last_error() returned earlier on\n"
+               " * that thread, so call amm_last_error() again afterwards to read the shutdown diagnostic.\n"
+               " * Join other SDK threads first before unloading.")
           "AmmError amm_shutdown(void);")
     (cons "Frees out->data and resets img via amm_image_init. Safe on NULL or already-freed images."
           "void amm_image_free(AmmImage *img);")

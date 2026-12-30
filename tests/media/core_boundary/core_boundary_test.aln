@@ -1,16 +1,16 @@
 #!/usr/bin/env alien-run
 ;;; tests/media/core_boundary/core_boundary_test.aln -- Differential and planted-fault suite for the decisions
-;;; that moved from ext/media_mobile/core/amm_core.c into ext/media_mobile/core/amm_core_leaf_s.als.
+;;; of ext/media_mobile/core/amm_core_leaf_s.als and its pthread host.
 ;;;
 ;;; The harness models the original C decisions independently and compares allocator sizes and
 ;;; records, lifecycle effects, handback and shutdown diagnostics, owned-slot counts, null records,
 ;;; and TIFF spans over randomized and edge inputs. A scripted amm_native_execute then records the
 ;;; exact argument vector, extent, and error capacity for every command while the suite drives the
 ;;; public C ABI in both profiles, including the shared EXIF, probe, and metadata read path and the
-;;; thumbnail preview option, its fallback, and the source it publishes. The leaf's heap calls
-;;; are tracked throughout, so a leaked or extra free fails. leaf_driver.aln checks the worker steps in all 512 states, the
+;;; thumbnail preview option, its fallback, and the source it publishes. The heap calls of the leaf and
+;;; the host are tracked throughout, so a leaked request or output, or an extra free, fails. leaf_driver.aln checks the worker steps in all 512 states, the
 ;;; public leaves, the vector of every command and the outcomes of a request without any C. teardown_driver.aln checks that the SDK stays trapped after a failed teardown.
-;;; Each planted fault rebuilds the real leaf or the real C wrapper and must fail a scenario.
+;;; Each planted fault rebuilds the real leaf or the real host and must fail a scenario.
 ;;; core_leaf_s_test.aln still owns hidden visibility, undefined symbols, reserved registers,
 ;;; sanitizers, and every lifecycle schedule; this suite adds IR verification of the emitted MIR
 ;;; against the object for Linux, Android, iOS, and macOS targets. It doesn't replace a real
@@ -18,7 +18,8 @@
 ;;; Run from the repository root. The last line is CORE_BOUNDARY_TEST_OK.
 ;;; Both clean harnesses also run under Memcheck when Valgrind is there.
 ;;; The harness is tests/media/core_boundary/harness.aln with the modules under mods/, all pure Alien, and
-;;; the functions that amm_core.c calls back are Typed Alien-S leaves under hooks/. No C is compiled but amm_core.c.
+;;; the functions that the host calls back are Typed Alien-S leaves under hooks/. No C source is compiled:
+;;; the C compiler only preprocesses the generated headers for abi_check and links the objects.
 ;;; The build, scenario, driver and planted-fault helpers live under tests/media/core_boundary/entry_mods/.
 ;;; Join of W93 R1 (7107311583a7) leaf/teardown drivers with W111 R2 (76e9eba21f49) pure Alien harness.
 
@@ -45,10 +46,10 @@
       (print "[OK] core_boundary_test (Valgrind Memcheck: 0 errors, 0 leaks, both profiles)")
       0)))
 
-;; Verify the targets, run both profiles clean, the W93 drivers, then kill every planted fault.
+;; Verify the targets, run both profiles clean and under Memcheck, the W93 drivers, then kill every planted fault.
 (def- run-all ((root str) (tmp str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((leaf (cat root "/ext/media_mobile/core/amm_core_leaf_s.als"))
-         (core (cat root "/ext/media_mobile/core/amm_core.c"))
+         (core (cat root "/ext/media_mobile/core/amm_core_host_s.als"))
          (_1 (check-targets root tmp leaf (targets)))
          (_2 (emit-headers root tmp))
          (tracked-src (cat tmp "/tracked.als"))
@@ -58,23 +59,23 @@
          (driver (build-driver root tmp target "leaf_driver"))
          (steps (run-leaf-driver cc tmp driver leaf-o))
          (_4 (need (and (fx= (at steps 0) 0) (equal (at steps 1) "LEAF_DRIVER_OK steps=3072 records=3 commands=8 frees=5 requests=8\n")) (cat "leaf driver failed:\n" (at steps 1))))
-         (full-bin (build-bin cc tmp leaf-o core "1" "clean-full"))
+         (full-bin (build-bin cc root tmp target leaf-o core "1" "clean-full"))
          (full (run-modes full-bin (modes) ""))
          (_5 (need (fx= (at full 0) 0) (cat "full profile failed:\n" (at full 1))))
-         (decode-bin (build-bin cc tmp leaf-o core "0" "clean-decode"))
+         (decode-bin (build-bin cc root tmp target leaf-o core "0" "clean-decode"))
          (decode (run-modes decode-bin (list "direct" "wrap") ""))
          (_6 (need (fx= (at decode 0) 0) (cat "decode-only profile failed:\n" (at decode 1))))
          (_7 (memcheck tmp full-bin decode-bin))
          (teardown-o (build-driver root tmp target "teardown_driver"))
-         (teardown (run-teardown-driver cc tmp teardown-o leaf-o core))
+         (teardown (run-teardown-driver cc root tmp target teardown-o leaf-o core))
          (_9 (need (and (fx= (at teardown 0) 0) (equal (at teardown 1) "TEARDOWN_DRIVER_OK\n")) (cat "teardown driver failed:\n" (at teardown 1))))
-         (k4 (run-teardown-mutant cc root tmp teardown-o leaf-o core))
+         (k4 (run-teardown-mutant cc root tmp target teardown-o leaf-o core))
          (k1 (run-mutants cc root tmp target tracked-src core leaf-o t (leaf-mutants) 0))
          (k3 (run-driver-mutants cc root tmp target tracked-src driver (driver-mutants) 0))
          (k2 (run-mutants cc root tmp target tracked-src core leaf-o nil (core-mutants) 0)))
     (print (cat (at steps 1) (at teardown 1) (s/trim (at full 1))))
     (print (cat "[PASS] core_boundary_test (both profiles, " (str (fx+ k1 k3)) " leaf and " (str (fx+ k2 k4))
-                " wrapper mutants killed, 5 targets IR-verified)"))
+                " host mutants killed, 5 targets IR-verified)"))
     0))
 
 ;; Entry point.
