@@ -1099,11 +1099,197 @@
              ((r/Err e) e)))
           ((r/Err e) e))))
 
+;; ---------------------------------------------------------------------------
+;; Glyph-name table oracle (independent copy of the sorted table plus linear-scan lookups)
+;; ---------------------------------------------------------------------------
+
+;; Oracle copy of the glyph-names table: an independent parse of every name and code point.
+(def- glyph-oracle-table () -> (list (pair str i64))
+  (list
+           (cons "AE" 198) (cons "Aacute" 193) (cons "Acircumflex" 194) (cons "Adieresis" 196) (cons "Agrave" 192) (cons "Alpha" 913) (cons "Aring" 197) (cons "Atilde" 195)
+           (cons "Beta" 914) (cons "Ccedilla" 199) (cons "Chi" 935) (cons "Delta" 8710) (cons "Eacute" 201) (cons "Ecircumflex" 202) (cons "Edieresis" 203) (cons "Egrave" 200)
+           (cons "Epsilon" 917) (cons "Eta" 919) (cons "Eth" 208) (cons "Euro" 8364) (cons "Gamma" 915) (cons "H18533" 9679) (cons "Iacute" 205) (cons "Icircumflex" 206)
+           (cons "Idieresis" 207) (cons "Ifractur" 8465) (cons "Ifraktur" 8465) (cons "Igrave" 204) (cons "Iota" 921) (cons "Kappa" 922) (cons "Lambda" 923) (cons "Lslash" 321)
+           (cons "Mu" 924) (cons "Ntilde" 209) (cons "Nu" 925) (cons "OE" 338) (cons "Oacute" 211) (cons "Ocircumflex" 212) (cons "Odieresis" 214) (cons "Ograve" 210)
+           (cons "Ohm" 8486) (cons "Omega" 8486) (cons "Omegagreek" 937) (cons "Omicron" 927) (cons "Oslash" 216) (cons "Otilde" 213) (cons "Phi" 934) (cons "Pi" 928)
+           (cons "Psi" 936) (cons "Rfractur" 8476) (cons "Rfraktur" 8476) (cons "Rho" 929) (cons "Scaron" 352) (cons "Sigma" 931) (cons "Tau" 932) (cons "Theta" 920)
+           (cons "Thorn" 222) (cons "Uacute" 218) (cons "Ucircumflex" 219) (cons "Udieresis" 220) (cons "Ugrave" 217) (cons "Upsilon" 933) (cons "Upsilon1" 978) (cons "Upsilonhooksymbol" 978)
+           (cons "Xi" 926) (cons "Yacute" 221) (cons "Ydieresis" 376) (cons "Yen" 165) (cons "Zcaron" 381) (cons "Zeta" 918) (cons "aacute" 225) (cons "acircumflex" 226)
+           (cons "acute" 180) (cons "adieresis" 228) (cons "ae" 230) (cons "agrave" 224) (cons "airplane" 9992) (cons "aleph" 8501) (cons "alpha" 945) (cons "ampersand" 38)
+           (cons "angle" 8736) (cons "angleleft" 9001) (cons "angleleftBig" 9001) (cons "angleleftBigg" 9001) (cons "angleleftbig" 9001) (cons "angleleftbigg" 9001) (cons "angleright" 9002) (cons "anglerightBig" 9002)
+           (cons "anglerightBigg" 9002) (cons "anglerightbig" 9002) (cons "anglerightbigg" 9002) (cons "apple" 63743) (cons "approxequal" 8776) (cons "approximatelyequal" 8773) (cons "aring" 229) (cons "arrowboth" 8596)
+           (cons "arrowbothv" 8597) (cons "arrowbt" 8595) (cons "arrowdblboth" 8660) (cons "arrowdblbt" 8659) (cons "arrowdbldown" 8659) (cons "arrowdbldownbt" 8659) (cons "arrowdblleft" 8656) (cons "arrowdblright" 8658)
+           (cons "arrowdbltp" 8657) (cons "arrowdblup" 8657) (cons "arrowdbluptop" 8657) (cons "arrowdown" 8595) (cons "arrowdownbt" 8595) (cons "arrowfeatheredblackNE" 10166) (cons "arrowfeatheredblackSE" 10164) (cons "arrowfeatheredblackheavyNE" 10169)
+           (cons "arrowfeatheredblackheavySE" 10167) (cons "arrowheadrightblack" 10148) (cons "arrowheadrightthreeDbottomlight" 10147) (cons "arrowheadrightthreeDtoplight" 10146) (cons "arrowheavyNE" 10138) (cons "arrowheavySE" 10136) (cons "arrowhorizex" 63719) (cons "arrowleft" 8592)
+           (cons "arrowleftdbl" 8656) (cons "arrowleftdowncorner" 8629) (cons "arrowleftright" 8596) (cons "arrowright" 8594) (cons "arrowrightbacktiltedshadowedwhite" 10155) (cons "arrowrightblack" 10145) (cons "arrowrightcircledwhiteheavy" 10162) (cons "arrowrightcurvedownblackheavy" 10149)
+           (cons "arrowrightcurveupblackheavy" 10150) (cons "arrowrightfeatheredblack" 10165) (cons "arrowrightfeatheredblackheavy" 10168) (cons "arrowrightfeatheredwhite" 10163) (cons "arrowrightfronttiltedshadowedwhite" 10156) (cons "arrowrightheavy" 10142) (cons "arrowrightleftshadedwhite" 10154) (cons "arrowrightoutlinedopen" 10174)
+           (cons "arrowrightpointed" 10139) (cons "arrowrightpointedblackheavy" 10152) (cons "arrowrightrightshadedwhite" 10153) (cons "arrowrightroundheavy" 10140) (cons "arrowrightsquatblack" 10151) (cons "arrowrighttriangle" 10141) (cons "arrowrighttriangledashed" 10143) (cons "arrowrighttriangledashedheavy" 10144)
+           (cons "arrowrighttriangleheavy" 10142) (cons "arrowrightwedge" 10172) (cons "arrowrightwedgeheavy" 10173) (cons "arrowrightwideheavy" 10132) (cons "arrowshadowrightlowerwhiteheavy" 10157) (cons "arrowshadowrightnotchedlowerwhite" 10159) (cons "arrowshadowrightnotchedupperwhite" 10161) (cons "arrowshadowrightupperwhiteheavy" 10158)
+           (cons "arrowteardropright" 10170) (cons "arrowteardroprightheavy" 10171) (cons "arrowtp" 8593) (cons "arrowup" 8593) (cons "arrowupdn" 8597) (cons "arrowupdown" 8597) (cons "arrowuptp" 8593) (cons "arrowvertex" 63718)
+           (cons "asciicircum" 94) (cons "asciitilde" 126) (cons "asterisk" 42) (cons "asteriskballoon" 10057) (cons "asteriskballoonfour" 10019) (cons "asteriskballoonheavyfour" 10020) (cons "asteriskcentered" 8727) (cons "asteriskcentreopen" 10034)
+           (cons "asteriskclubfour" 10021) (cons "asteriskheavy" 10033) (cons "asteriskmath" 8727) (cons "asteriskpointedsixteen" 10042) (cons "asteriskteardrop" 10043) (cons "asteriskteardropcentreopen" 10044) (cons "asteriskteardropfour" 10018) (cons "asteriskteardropheavy" 10045)
+           (cons "asteriskteardroppinwheelheavy" 10051) (cons "asteriskteardroppropellereight" 10058) (cons "asteriskteardroppropellerheavyeight" 10059) (cons "at" 64) (cons "atilde" 227) (cons "backslash" 92) (cons "backslashBig" 92) (cons "backslashBigg" 92)
+           (cons "backslashbig" 92) (cons "backslashbigg" 92) (cons "ballotx" 10007) (cons "ballotxheavy" 10008) (cons "bar" 124) (cons "beta" 946) (cons "blackcircle" 9679) (cons "blackdiamond" 9670)
+           (cons "blackdownpointingtriangle" 9660) (cons "blacksquare" 9632) (cons "blackstar" 9733) (cons "blackuppointingtriangle" 9650) (cons "braceex" 63732) (cons "braceleft" 123) (cons "braceleftBig" 123) (cons "braceleftBigg" 123)
+           (cons "braceleftbig" 123) (cons "braceleftbigg" 123) (cons "braceleftbt" 63731) (cons "braceleftmid" 63730) (cons "bracelefttp" 63729) (cons "braceright" 125) (cons "bracerightBig" 125) (cons "bracerightBigg" 125)
+           (cons "bracerightbig" 125) (cons "bracerightbigg" 125) (cons "bracerightbt" 63742) (cons "bracerightmid" 63741) (cons "bracerighttp" 63740) (cons "bracketleft" 91) (cons "bracketleftBig" 91) (cons "bracketleftBigg" 91)
+           (cons "bracketleftbig" 91) (cons "bracketleftbigg" 91) (cons "bracketleftbt" 63728) (cons "bracketleftex" 63727) (cons "bracketleftmid" 91) (cons "bracketlefttp" 63726) (cons "bracketright" 93) (cons "bracketrightBig" 93)
+           (cons "bracketrightBigg" 93) (cons "bracketrightbig" 93) (cons "bracketrightbigg" 93) (cons "bracketrightbt" 63739) (cons "bracketrightex" 63738) (cons "bracketrightmid" 93) (cons "bracketrighttp" 63737) (cons "breve" 728)
+           (cons "brokenbar" 166) (cons "bullet" 8226) (cons "caron" 711) (cons "carriagereturn" 8629) (cons "ccedilla" 231) (cons "cedilla" 184) (cons "cent" 162) (cons "check" 10003)
+           (cons "checkheavy" 10004) (cons "checkmark" 10003) (cons "chevronsnowflakeheavy" 10054) (cons "chi" 967) (cons "circleblack" 9679) (cons "circlecopyrt" 169) (cons "circlemultiply" 8855) (cons "circleplus" 8853)
+           (cons "circleshadowedwhite" 10061) (cons "circumflex" 710) (cons "circumflexWide" 94) (cons "circumflexWider" 94) (cons "circumflexWidest" 94) (cons "club" 9827) (cons "clubblack" 9827) (cons "clubsuitblack" 9827)
+           (cons "colon" 58) (cons "comma" 44) (cons "commaheavydoubleornament" 10078) (cons "commaheavydoubleturnedornament" 10077) (cons "commaheavyornament" 10076) (cons "commaheavyturnedornament" 10075) (cons "compasstarpointedblackeight" 10039) (cons "compasstarpointedblackheavyeight" 10040)
+           (cons "congruent" 8773) (cons "controlACK" 6) (cons "controlBEL" 7) (cons "controlBS" 8) (cons "controlCAN" 24) (cons "controlCR" 13) (cons "controlDC1" 17) (cons "controlDC2" 18)
+           (cons "controlDC3" 19) (cons "controlDC4" 20) (cons "controlDEL" 127) (cons "controlDLE" 16) (cons "controlEM" 25) (cons "controlENQ" 5) (cons "controlEOT" 4) (cons "controlESC" 27)
+           (cons "controlETB" 23) (cons "controlETX" 3) (cons "controlFF" 12) (cons "controlFS" 28) (cons "controlGS" 29) (cons "controlHT" 9) (cons "controlLF" 10) (cons "controlNAK" 21)
+           (cons "controlRS" 30) (cons "controlSI" 15) (cons "controlSO" 14) (cons "controlSOT" 2) (cons "controlSTX" 1) (cons "controlSUB" 26) (cons "controlSYN" 22) (cons "controlUS" 31)
+           (cons "controlVT" 11) (cons "copyright" 169) (cons "copyrightsans" 63721) (cons "copyrightserif" 63193) (cons "crosscentreopen" 10011) (cons "crosscentreopenheavy" 10012) (cons "currency" 164) (cons "curvedstemparagraphsignornament" 10081)
+           (cons "dagger" 8224) (cons "daggerdbl" 8225) (cons "dblarrowdown" 8659) (cons "dblarrowleft" 8660) (cons "dblarrowleftright" 8660) (cons "dblarrowright" 8658) (cons "dblarrowup" 8657) (cons "degree" 176)
+           (cons "delta" 948) (cons "diamond" 9830) (cons "diamondminusxblackwhite" 10070) (cons "diamondsolid" 9670) (cons "dieresis" 168) (cons "divide" 247) (cons "divisionslash" 8725) (cons "dollar" 36)
+           (cons "dotaccent" 729) (cons "dotlessi" 305) (cons "dotmath" 8901) (cons "eacute" 233) (cons "ecircumflex" 234) (cons "edieresis" 235) (cons "egrave" 232) (cons "eight" 56)
+           (cons "eightcircle" 9319) (cons "eightcircleinversesansserif" 10129) (cons "eightnegativecircled" 10109) (cons "eightsanscircled" 10119) (cons "eightsansnegativecircled" 10129) (cons "element" 8712) (cons "ellipsis" 8230) (cons "emdash" 8212)
+           (cons "emptyset" 8709) (cons "endash" 8211) (cons "envelope" 9993) (cons "epsilon" 949) (cons "equal" 61) (cons "equivalence" 8801) (cons "eta" 951) (cons "eth" 240)
+           (cons "euro" 8364) (cons "exclam" 33) (cons "exclamationheavyornament" 10082) (cons "exclamdown" 161) (cons "existential" 8707) (cons "fhook" 402) (cons "fi" 64257) (cons "filledbox" 9632)
+           (cons "finalsigma" 962) (cons "five" 53) (cons "fivecircle" 9316) (cons "fivecircleinversesansserif" 10126) (cons "fivenegativecircled" 10106) (cons "fivesanscircled" 10116) (cons "fivesansnegativecircled" 10126) (cons "fl" 64258)
+           (cons "floralheart" 10086) (cons "floralheartbulletrotated" 10087) (cons "floretteblack" 10047) (cons "floretteoutlinedpetalledblackeight" 10049) (cons "florettepetalledblackwhitesix" 10046) (cons "florettewhite" 10048) (cons "florin" 402) (cons "forall" 8704)
+           (cons "four" 52) (cons "fourcircle" 9315) (cons "fourcircleinversesansserif" 10125) (cons "fournegativecircled" 10105) (cons "foursanscircled" 10115) (cons "foursansnegativecircled" 10125) (cons "fraction" 8260) (cons "gamma" 947)
+           (cons "germandbls" 223) (cons "gmtr:diamondblack" 9670) (cons "gradient" 8711) (cons "grave" 96) (cons "greater" 62) (cons "greaterequal" 8805) (cons "greekcrossheavy" 10010) (cons "greekcrossoutlined" 10009)
+           (cons "guillemetleft" 171) (cons "guillemetright" 187) (cons "guillemotleft" 171) (cons "guillemotright" 187) (cons "guilsinglleft" 8249) (cons "guilsinglright" 8250) (cons "halfcirclerightblack" 9687) (cons "hatwide" 710)
+           (cons "hatwider" 710) (cons "hatwidest" 710) (cons "heart" 9829) (cons "heartblack" 9829) (cons "heartblackheavy" 10084) (cons "heartbulletrotatedblackheavy" 10085) (cons "heartexclamationheavyornament" 10083) (cons "heartsuitblack" 9829)
+           (cons "hungarumlaut" 733) (cons "hvictory" 9996) (cons "hwriting" 9997) (cons "hyphen" 45) (cons "hyphenchar" 45) (cons "hyphenminus" 45) (cons "hyphensoft" 173) (cons "iacute" 237)
+           (cons "icircumflex" 238) (cons "idieresis" 239) (cons "igrave" 236) (cons "ilde" 732) (cons "increment" 8710) (cons "infinity" 8734) (cons "integral" 8747) (cons "integralbottom" 8993)
+           (cons "integralbt" 8993) (cons "integraldisplay" 8747) (cons "integraldisplaystyle" 8747) (cons "integralex" 63733) (cons "integraltext" 8747) (cons "integraltextstyle" 8747) (cons "integraltop" 8992) (cons "integraltp" 8992)
+           (cons "intersection" 8745) (cons "iota" 953) (cons "kappa" 954) (cons "lambda" 955) (cons "latincross" 10013) (cons "latincrossoutlined" 10015) (cons "latincrossshadowedwhite" 10014) (cons "less" 60)
+           (cons "lessequal" 8804) (cons "logicaland" 8743) (cons "logicalnot" 172) (cons "logicalor" 8744) (cons "lozenge" 9674) (cons "lslash" 322) (cons "macron" 175) (cons "maltesecross" 10016)
+           (cons "middot" 183) (cons "minus" 8722) (cons "minute" 8242) (cons "misc:diamondblack" 9830) (cons "mu" 181) (cons "mu.math" 181) (cons "mu1" 181) (cons "mugreek" 956)
+           (cons "multiplicationx" 10005) (cons "multiplicationxheavy" 10006) (cons "multiply" 215) (cons "nabla" 8711) (cons "nbspace" 160) (cons "negationslash" 8260) (cons "nibblack" 10002) (cons "nibwhite" 10001)
+           (cons "nine" 57) (cons "ninecircle" 9320) (cons "ninecircleinversesansserif" 10130) (cons "ninenegativecircled" 10110) (cons "ninesanscircled" 10120) (cons "ninesansnegativecircled" 10130) (cons "nonbreakingspace" 160) (cons "notelement" 8713)
+           (cons "notelementof" 8713) (cons "notequal" 8800) (cons "notsubset" 8836) (cons "ntilde" 241) (cons "nu" 957) (cons "numbersign" 35) (cons "oacute" 243) (cons "ocircumflex" 244)
+           (cons "odieresis" 246) (cons "oe" 339) (cons "ogonek" 731) (cons "ograve" 242) (cons "ohm" 8486) (cons "omega" 969) (cons "omega1" 982) (cons "omicron" 959)
+           (cons "one" 49) (cons "one.superior" 185) (cons "onecircle" 9312) (cons "onecircleinversesansserif" 10122) (cons "onehalf" 189) (cons "onenegativecircled" 10102) (cons "onequarter" 188) (cons "onesanscircled" 10112)
+           (cons "onesansnegativecircled" 10122) (cons "onesuperior" 185) (cons "ordfeminine" 170) (cons "ordmasculine" 186) (cons "oslash" 248) (cons "otilde" 245) (cons "overscore" 175) (cons "owner" 8715)
+           (cons "paragraph" 182) (cons "parenleft" 40) (cons "parenleftBig" 40) (cons "parenleftBigg" 40) (cons "parenleftbig" 40) (cons "parenleftbigg" 40) (cons "parenleftbt" 63725) (cons "parenleftex" 63724)
+           (cons "parenleftmid" 40) (cons "parenlefttp" 63723) (cons "parenright" 41) (cons "parenrightBig" 41) (cons "parenrightBigg" 41) (cons "parenrightbig" 41) (cons "parenrightbigg" 41) (cons "parenrightbt" 63736)
+           (cons "parenrightex" 63735) (cons "parenrightmid" 41) (cons "parenrighttp" 63734) (cons "partialdiff" 8706) (cons "pencil" 9999) (cons "pencillowerright" 9998) (cons "pencilupperright" 10000) (cons "percent" 37)
+           (cons "period" 46) (cons "periodcentered" 183) (cons "perpendicular" 8869) (cons "perthousand" 8240) (cons "phi" 966) (cons "phi.math" 981) (cons "phi1" 981) (cons "phisymbolgreek" 981)
+           (cons "pi" 960) (cons "pi.math" 982) (cons "pi1" 982) (cons "pisymbolgreek" 982) (cons "plus" 43) (cons "pluscircle" 8853) (cons "plusminus" 177) (cons "pointingindexrightblack" 9755)
+           (cons "pointingindexrightwhite" 9758) (cons "prime" 8242) (cons "product" 8719) (cons "productdisplay" 8719) (cons "productdisplaystyle" 8719) (cons "producttext" 8719) (cons "producttextstyle" 8719) (cons "propersubset" 8834)
+           (cons "propersuperset" 8835) (cons "proportional" 8733) (cons "psi" 968) (cons "punctdash" 8212) (cons "question" 63) (cons "questiondown" 191) (cons "quotedbl" 34) (cons "quotedblbase" 8222)
+           (cons "quotedblleft" 8220) (cons "quotedblright" 8221) (cons "quoteleft" 8216) (cons "quoteright" 8217) (cons "quotesinglbase" 8218) (cons "quotesingle" 39) (cons "radical" 8730) (cons "radicalBig" 8730)
+           (cons "radicalBigg" 8730) (cons "radicalbig" 8730) (cons "radicalbigg" 8730) (cons "radicalbt" 8730) (cons "radicalex" 63717) (cons "rangedash" 8211) (cons "reflexsubset" 8838) (cons "reflexsuperset" 8839)
+           (cons "registered" 174) (cons "registersans" 63720) (cons "registerserif" 63194) (cons "rho" 961) (cons "ring" 730) (cons "scaron" 353) (cons "scissorsblack" 9986) (cons "scissorslowerblade" 9987)
+           (cons "scissorsupperblade" 9985) (cons "scissorswhite" 9988) (cons "second" 8243) (cons "section" 167) (cons "semicolon" 59) (cons "seven" 55) (cons "sevencircle" 9318) (cons "sevencircleinversesansserif" 10128)
+           (cons "sevennegativecircled" 10108) (cons "sevensanscircled" 10118) (cons "sevensansnegativecircled" 10128) (cons "sfthyphen" 173) (cons "sigma" 963) (cons "sigma1" 962) (cons "sigmafinal" 962) (cons "similar" 8764)
+           (cons "six" 54) (cons "sixcircle" 9317) (cons "sixcircleinversesansserif" 10127) (cons "sixnegativecircled" 10107) (cons "sixsanscircled" 10117) (cons "sixsansnegativecircled" 10127) (cons "slash" 47) (cons "slashBig" 47)
+           (cons "slashBigg" 47) (cons "slashbig" 47) (cons "slashbigg" 47) (cons "snowflake" 10052) (cons "snowflaketight" 10053) (cons "softhyphen" 173) (cons "space" 32) (cons "spacehackarabic" 32)
+           (cons "spade" 9824) (cons "spadeblack" 9824) (cons "spadesuitblack" 9824) (cons "sparkle" 10055) (cons "sparkleheavy" 10056) (cons "spokedasteriskeight" 10035) (cons "squareblack" 9632) (cons "squarelowerrightshadowedwhite" 10065)
+           (cons "squareshadowlowerrightwhite" 10063) (cons "squareshadowupperrightwhite" 10064) (cons "squaresolid" 9632) (cons "squareupperrightshadowedwhite" 10066) (cons "starblack" 9733) (cons "starcentreblackwhite" 10028) (cons "starcentreopenblack" 10027) (cons "starcentreopenpointedcircledeight" 10050)
+           (cons "starcircledwhite" 10026) (cons "starofdavid" 10017) (cons "staroutlinedblack" 10029) (cons "staroutlinedblackheavy" 10030) (cons "staroutlinedstresswhite" 10025) (cons "starpinwheel" 10031) (cons "starpointedblackeight" 10036) (cons "starpointedblackfour" 10022)
+           (cons "starpointedblacksix" 10038) (cons "starpointedblacktwelve" 10041) (cons "starpointedpinwheeleight" 10037) (cons "starpointedwhitefour" 10023) (cons "starshadowedwhite" 10032) (cons "sterling" 163) (cons "subset" 8834) (cons "subsetorequal" 8838)
+           (cons "suchthat" 8715) (cons "summation" 8721) (cons "summationdisplay" 8721) (cons "summationdisplaystyle" 8721) (cons "summationtext" 8721) (cons "summationtextstyle" 8721) (cons "superset" 8835) (cons "supersetorequal" 8839)
+           (cons "tackup" 8869) (cons "tapedrive" 9991) (cons "tau" 964) (cons "telephoneblack" 9742) (cons "telephonelocationsign" 9990) (cons "tencircle" 9321) (cons "tennegativecircled" 10111) (cons "tensanscircled" 10121)
+           (cons "tensansnegativecircled" 10131) (cons "thereexists" 8707) (cons "therefore" 8756) (cons "theta" 952) (cons "theta.math" 977) (cons "theta1" 977) (cons "thetasymbolgreek" 977) (cons "thorn" 254)
+           (cons "three" 51) (cons "three.superior" 179) (cons "threecircle" 9314) (cons "threecircleinversesansserif" 10124) (cons "threenegativecircled" 10104) (cons "threequarters" 190) (cons "threesanscircled" 10114) (cons "threesansnegativecircled" 10124)
+           (cons "threesuperior" 179) (cons "tilde" 732) (cons "tildeWide" 732) (cons "tildeWider" 732) (cons "tildeWidest" 732) (cons "tildeoperator" 8764) (cons "tildewide" 126) (cons "tildewider" 126)
+           (cons "tildewidest" 126) (cons "timescircle" 8855) (cons "trademark" 8482) (cons "trademarksans" 63722) (cons "trademarkserif" 63195) (cons "triagdn" 9660) (cons "triagup" 9650) (cons "triangle" 8710)
+           (cons "triangledownblack" 9660) (cons "triangledownsld" 9660) (cons "trianglesolid" 9650) (cons "triangleupblack" 9650) (cons "two" 50) (cons "two.superior" 178) (cons "twocircle" 9313) (cons "twocircleinversesansserif" 10123)
+           (cons "twonegativecircled" 10103) (cons "twosanscircled" 10113) (cons "twosansnegativecircled" 10123) (cons "twosuperior" 178) (cons "uacute" 250) (cons "ucircumflex" 251) (cons "udieresis" 252) (cons "ugrave" 249)
+           (cons "underscore" 95) (cons "upsilon" 965) (cons "verticalbar" 124) (cons "verticalbarheavy" 10074) (cons "verticalbarlight" 10072) (cons "verticalbarmedium" 10073) (cons "weierstrass" 8472) (cons "xi" 958)
+           (cons "yacute" 253) (cons "ydieresis" 255) (cons "yen" 165) (cons "zcaron" 382) (cons "zero" 48) (cons "zeta" 950)))
+
+;; Oracle lookup of name in the copied table (linear scan; the implementation binary-searches).
+(def- tab-lookup ((ps (list (pair str i64))) (name str)) -> i64
+  (cond
+    ((null ps) -1)
+    ((equal (car (car ps)) name) (cdr (car ps)))
+    (t (tab-lookup (cdr ps) name))))
+
+;; Byte comparison of a against b (same rule as the table order): -1, 0 or 1.
+(def- tab-cmp ((a str) (b str) (k i64)) -> i64
+  (cond
+    ((and (fx>= k (len a)) (fx>= k (len b))) 0)
+    ((fx>= k (len a)) -1)
+    ((fx>= k (len b)) 1)
+    (t
+     (let ((d (fx- (byte a k) (byte b k))))
+       (cond
+         ((fx= d 0) (tab-cmp a b (fx+ k 1)))
+         ((fx< d 0) -1)
+         (t 1))))))
+
+;; True when the copied table is strictly ascending (the binary search requires it).
+(def- tab-ascending ((ps (list (pair str i64))) (prev str) (has-prev bool)) -> bool
+  (cond
+    ((null ps) t)
+    (has-prev (and (fx< (tab-cmp prev (car (car ps)) 0) 0) (tab-ascending (cdr ps) (car (car ps)) t)))
+    (t (tab-ascending (cdr ps) (car (car ps)) t))))
+
+;; True when glyph-cp matches cp for every copied entry.
+(def- tab-agrees ((ps (list (pair str i64)))) -> bool
+  (cond
+    ((null ps) t)
+    ((fx= (pe/glyph-cp (car (car ps))) (cdr (car ps))) (tab-agrees (cdr ps)))
+    (t nil)))
+
+;; Perturbed forms of one table name (append X, first-letter case flip, drop last) checked against the oracle
+;; copy; all stay on the table branch (no table name is a single letter, a-number or uni/u form).
+(def- pert-ok? ((ps (list (pair str i64))) (nm str) (ok bool)) -> bool
+  (let* ((n (len nm))
+         (b (byte nm 0))
+         (app (cat nm "X"))
+         (sw
+           (let ((c
+                   (cond
+                     ((and (fx>= b 65) (fx<= b 90)) (fx+ b 32))
+                     ((and (fx>= b 97) (fx<= b 122)) (fx- b 32))
+                     (t b))))
+             (cat (bytes-byte c) (sub nm 1 n)))))
+    (and ok
+         (fx= (pe/glyph-cp app) (tab-lookup ps app))
+         (fx= (pe/glyph-cp sw) (tab-lookup ps sw))
+         (if (fx>= n 3) (let ((dr (sub nm 0 (fx- n 1)))) (fx= (pe/glyph-cp dr) (tab-lookup ps dr))) t))))
+
+;; True when every copied entry's perturbations agree with the oracle copy.
+(def- perts-agree ((ps (list (pair str i64))) (orig (list (pair str i64))) (ok bool)) -> bool
+  (if (null orig) ok (perts-agree ps (cdr orig) (pert-ok? ps (car (car orig)) ok))))
+
+;; Glyph-name table oracle: every copied entry, its perturbations, and the special name branches.
+(def- glyph-oracle-checks () -> (list (? str))
+  (let ((ps (glyph-oracle-table)))
+    (list (chk "glyph oracle table size" (fx= (length ps) 718))
+          (chk "glyph oracle table ascending" (tab-ascending ps "" nil))
+          (chk "glyph oracle entries agree" (tab-agrees ps))
+          (chk "glyph oracle perturbations agree" (perts-agree ps ps t))
+          (chk "glyph oracle special names"
+               (and (fx= (pe/glyph-cp "") -1)
+                    (fx= (pe/glyph-cp "/") -1)
+                    (fx= (pe/glyph-cp " ") -1)
+                    (fx= (pe/glyph-cp "A/B") -1)
+                    (fx= (pe/glyph-cp "A B") -1)
+                    (fx= (pe/glyph-cp "A") 65)
+                    (fx= (pe/glyph-cp "z") 122)
+                    (fx= (pe/glyph-cp "a") 97)
+                    (fx= (pe/glyph-cp "a0") 0)
+                    (fx= (pe/glyph-cp "a255") 255)
+                    (fx= (pe/glyph-cp "a256") -1)
+                    (fx= (pe/glyph-cp "uni0000") 0)
+                    (fx= (pe/glyph-cp "uni10FFFF") 1114111)
+                    (fx= (pe/glyph-cp "uniD800") -1)
+                    (fx= (pe/glyph-cp "uni110000") -1)
+                    (fx= (pe/glyph-cp "u0000") 0)
+                    (fx= (pe/glyph-cp "u10FFFF") 1114111)
+                    (fx= (pe/glyph-cp "uD800") -1)
+                    (fx= (pe/glyph-cp "uni") -1)
+                    (fx= (pe/glyph-cp "u") 117)
+                    (fx= (pe/glyph-cp (cat "a" (bytes-byte 200))) -1)
+                    (fx= (pe/glyph-cp (rep "e" 50)) -1))))))
+
 ;; Entry point: every check must pass.
 (def main () -> str
   (let* ((all (append (lexer-checks) (filter-checks) (enc-checks) (writer-checks) (misc-checks) (roundtrip-checks) (text-checks) (review1-checks)
                       (review1-text) (text-regress-checks) (swar-boundary-checks) (writer-serialization-checks)
-                      (reader-filter-hardening-checks) (metadata-checks) (parser-path-checks) (shared-path-checks)))
+                      (reader-filter-hardening-checks) (metadata-checks) (parser-path-checks) (shared-path-checks)
+                      (glyph-oracle-checks)))
          (bad (failures all nil)))
     (if (null bad) (cat "ALL_TESTS_PASSED checks=" (str (length all))) (cat "FAIL: " (string-join bad ", ")))))
 
