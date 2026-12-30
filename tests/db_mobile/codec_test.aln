@@ -111,9 +111,23 @@
          (not (null pc-neg))
          (equal (cd/packedchunk-data pc-neg) (ref-chunk-repeat-8 r-neg 0 "")))))
 
+;; Both numeric tags need all eight payload bytes, while a null needs none. Check every
+;; truncation against independent row-value bytes, including integer signs and finite reals.
+(def- shared-scalar-boundaries () -> bool
+  (and (kit/ok-with (cd/dec-row-vals (cat (sub (bytes-u32 1) 0 2) (bytes-byte 0)) 0 3)
+         (lambda (vs) (equal vs (vec (dbt/DbNull)))))
+       (kit/all-of (list (cons 1 (bytes-u64 1152921504606846975))
+                        (cons 1 (bytes-u64 -1152921504606846976))
+                        (cons 2 (cat (bytes-u32 0) (bytes-u32 1073217536))) (cons 2 (bytes-u64 0)))
+         (lambda (pr)
+           (let ((raw (cat (sub (bytes-u32 1) 0 2) (cat (bytes-byte (car pr)) (cdr pr)))))
+             (and (kit/err= (cd/dec-row-vals raw 0 11) 0)
+                  (kit/all-of (list 0 1 2 3 4 5 6 7)
+                    (lambda (n) (kit/err= (cd/dec-row-vals (sub raw 0 (fx+ n 3)) 0 (fx+ n 3)) 3)))))))))
+
 ;; Group 12: pins for wire and fast-chunk codec.aln guards.
 (def- g-codec-guard-pins () -> bool
-  (and (wire-codec-boundary-pins) (fast-chunk-boundary-pins)))
+  (and (wire-codec-boundary-pins) (fast-chunk-boundary-pins) (shared-scalar-boundaries)))
 
 
 ;; Pin exact on-disk 8-byte header literals (magic + LE u32 version 1) for ADSC, ADMW, ADMM, and ADRS.

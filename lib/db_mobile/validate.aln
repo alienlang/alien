@@ -17,10 +17,10 @@
     ValBadIndex ValTooManyLocalStructs ValSyncModeMismatch ValRowColCount ValRowNull ValRowType ValRowLimit
     ValRowPkMismatch val-err-msg val-err-code
     db-name-valid-p bridge-db-name-valid-p ident-valid-p encode-db-name canonicalize-f64
-    table-worst-row-bytes validate-table validate-schema row-encoded-size validate-row validate-row-checked
+    table-worst-row-bytes validate-table validate-schema vals-encoded-size row-encoded-size validate-row validate-row-checked
     replicated-schema-bytes schema-fingerprint
     mig-col-limit-ok-p mig-cols-extend-ok-p mig-prefix-vecs-ok-p mt-exact-eq-p sync-gran-eq-p mobile-idxs-eq-p
-    mig-table-ok-p)
+    mig-table-ok-p insert-table-by-id)
 
   (import result :as res)
   (import db_mobile.scalar :as sl)
@@ -397,19 +397,19 @@
   (def validate-schema ((tables (list MobileTable))) -> (res/Result i64 ValErr)
     (validate-schema-loop tables nil 2147483647 0 nil 0 0))
 
-  ;; Binary encoded size of one DbVal (no float printing: DbReal is fixed 9 bytes).
-  (def- dbval-bin-size ((v dbt/DbVal)) -> i64
-    (match v
-      (dbt/DbNull 1)
-      ((dbt/DbBool _) 2)
-      ((dbt/DbInt _) 9)
-      ((dbt/DbReal _) 9)
-      ((dbt/DbText s) (fx+ 5 (len s)))
-      ((dbt/DbBytes b) (fx+ 5 (len b)))))
-
-  ;; Sum binary encoded sizes of row.vals[i..n) into acc.
-  (def- vals-size-loop ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (vals-size-loop vs (fx+ i 1) n (fx+ acc (dbval-bin-size (vec-ref vs i))))))
+  ;; Sum exact wire sizes of vs[i..n) into acc, with the caller's boolean width (ADMW=2, ADMR=1).
+  ;; Reuse one scalar walk for stored rows and protocol replies; floats always occupy nine bytes.
+  (def vals-encoded-size ((vs (vec dbt/DbVal)) (i i64) (n i64) (bool-sz i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((sz (match (vec-ref vs i)
+                  ((dbt/DbNull) 1)
+                  ((dbt/DbInt _) 9)
+                  ((dbt/DbReal _) 9)
+                  ((dbt/DbBool _) bool-sz)
+                  ((dbt/DbText s) (fx+ 5 (len s)))
+                  ((dbt/DbBytes b) (fx+ 5 (len b))))))
+        (vals-encoded-size vs (fx+ i 1) n bool-sz (fx+ acc sz)))))
 
   ;; Fixed per-row header + sync-granularity overhead bytes for ncols columns.
   (def row-base-bytes ((tbl MobileTable) (ncols i64)) -> i64
@@ -422,7 +422,7 @@
   ;; Binary encoded size of row under tbl (including sync register metadata for synced tables; no float printing).
   (def row-encoded-size ((tbl MobileTable) (row dbt/DbRow)) -> i64
     (let* ((vs (dbt/dbrow-vals row)) (n (vec-len vs)))
-      (vals-size-loop vs 0 n (row-base-bytes tbl n))))
+      (vals-encoded-size vs 0 n 2 (row-base-bytes tbl n))))
 
   ;; Marker check-val adds to the size of a -0.0 value; far above any size sum check-row-loop accepts.
   (def- NEG0-MARK () -> i64 1099511627776)
@@ -527,14 +527,14 @@
   ;; Canonical Replicated Schema Fingerprint (sections 6.1 and 9.9)
   ;; ---------------------------------------------------------------------------
 
-  ;; Insert tbl into sorted-by-id list acc (100% tail-recursive, safe under --wasm-compact at 256 tables).
-  (def- insert-by-id-loop ((tbl MobileTable) (rest (list MobileTable)) (pref (list MobileTable)))
+  ;; Insert tbl into the ascending-by-id list after pref; schema encoding and fingerprinting share this one insertion.
+  (def insert-table-by-id ((tbl MobileTable) (rest (list MobileTable)) (pref (list MobileTable)))
       -> (list MobileTable)
     (cond
       ((null rest) (sl/dbm-rev-append pref (list tbl)))
       ((fx<= (dbt/tableschema-id (mobiletable-schema tbl)) (dbt/tableschema-id (mobiletable-schema (car rest))))
        (sl/dbm-rev-append pref (cons tbl rest)))
-      (t (insert-by-id-loop tbl (cdr rest) (cons (car rest) pref)))))
+      (t (insert-table-by-id tbl (cdr rest) (cons (car rest) pref)))))
 
   ;; Merge a and b, both in ascending id order. pref holds the tables already merged, in descending order. The rest of
   ;; one list is shared once the other is empty (tail-recursive).
@@ -556,7 +556,7 @@
       (t (sort-synced-tables (cdr tables) (fx- n 1)
            (if (fx= (sync-gran-tag (mobiletable-sync-gran (car tables))) 0)
              acc
-             (insert-by-id-loop (car tables) acc nil))))))
+             (insert-table-by-id (car tables) acc nil))))))
 
   ;; Encode one synced table's replicated columns in schema order into sb.
   (def- push-rep-cols! ((sb !strbuf) (cols (list dbt/ColDef)) (cids (vec i64)) (lims (vec ColLimit)) (i i64))

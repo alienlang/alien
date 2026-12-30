@@ -204,19 +204,19 @@
       (let ((tag (char-code-at raw off)) (p (fx+ off 1)))
         (cond
           ((fx= tag 0) (values (dbt/DbNull) p))
-          ((fx= tag 1)
-           (if (fx> (fx+ p 8) end)
-             (values (dbt/DbNull) -1)
-             (bind (n ok) (read-i61-word raw p)
-               (if ok (values (dbt/DbInt n) (fx+ p 8)) (values (dbt/DbNull) -1)))))
-          ((fx= tag 2)
-           (if (fx> (fx+ p 8) end)
-             (values (dbt/DbNull) -1)
-             (let ((hi (bytes-u32-at raw (fx+ p 4))))
-               (if (or (fx= (fxand hi 2146435072) 2146435072)
-                       (and (fx= hi 2147483648) (fx= (bytes-u32-at raw p) 0)))
-                 (values (dbt/DbNull) -1)
-                 (values (dbt/DbReal (bytes-f64-at raw p)) (fx+ p 8))))))
+          ;; Integer and real payloads share the same eight-byte boundary check.
+          ((fx<= tag 2)
+           (let ((next (fx+ p 8)))
+             (cond
+               ((fx> next end) (values (dbt/DbNull) -1))
+               ((fx= tag 1)
+                (bind (n ok) (read-i61-word raw p)
+                  (if ok (values (dbt/DbInt n) next) (values (dbt/DbNull) -1))))
+               (t (let ((hi (bytes-u32-at raw (fx+ p 4))))
+                    (if (or (fx= (fxand hi 2146435072) 2146435072)
+                            (and (fx= hi 2147483648) (fx= (bytes-u32-at raw p) 0)))
+                      (values (dbt/DbNull) -1)
+                      (values (dbt/DbReal (bytes-f64-at raw p)) next)))))))
           ((fx= tag 3)
            (if (fx>= p end)
              (values (dbt/DbNull) -1)
@@ -286,19 +286,9 @@
       ((fx= tag 2) (values (val/SyncRow) 'row))
       (t (values nil 'local))))
 
-  ;; Insert mt into ascending-by-table-id list rest (100% tail-recursive).
-  (def- ins-mt ((mt val/MobileTable) (rest (list val/MobileTable)) (pref (list val/MobileTable)))
-      -> (list val/MobileTable)
-    (cond
-      ((null rest) (sl/dbm-rev-append pref (list mt)))
-      ((fx<= (dbt/tableschema-id (val/mobiletable-schema mt))
-             (dbt/tableschema-id (val/mobiletable-schema (car rest))))
-       (sl/dbm-rev-append pref (cons mt rest)))
-      (t (ins-mt mt (cdr rest) (cons (car rest) pref)))))
-
   ;; Sort MobileTables strictly ascending by table ID (100% tail-recursive).
   (def- sort-mts ((xs (list val/MobileTable)) (acc (list val/MobileTable))) -> (list val/MobileTable)
-    (if (null xs) acc (sort-mts (cdr xs) (ins-mt (car xs) acc nil))))
+    (if (null xs) acc (sort-mts (cdr xs) (val/insert-table-by-id (car xs) acc nil))))
 
   ;; Push all columns (col-id, name, type-tag, nullable, limit flags + values) of one MobileTable (tail-rec).
   (def- push-adsc-cols! ((sb !strbuf) (cs (list dbt/ColDef)) (cids (vec i64)) (lims (vec val/ColLimit)) (i i64))
@@ -504,13 +494,11 @@
   ;; True iff DbVal v is valid for canonical encoding (finite f64, valid RFC 3629 UTF-8 text, <= MAX-ROW-BYTES).
   (def- valid-dbval-p ((v dbt/DbVal)) -> bool
     (match v
-      ((dbt/DbNull) t)
-      ((dbt/DbInt _) t)
       ((dbt/DbReal r) (dbt/db-f64-finite-p r))
-      ((dbt/DbBool _) t)
       ((dbt/DbText s)
        (and (fx<= (string-length s) (val/MAX-ROW-BYTES)) (sl/dbm-utf8-valid-p s)))
-      ((dbt/DbBytes b) (fx<= (string-length b) (val/MAX-ROW-BYTES)))))
+      ((dbt/DbBytes b) (fx<= (string-length b) (val/MAX-ROW-BYTES)))
+      (_ t)))
 
   ;; True iff every DbVal in vs[i..n) is valid for canonical encoding (100% tail-recursive).
   (def valid-vals-p ((vs (vec dbt/DbVal)) (i i64) (n i64)) -> bool
@@ -543,16 +531,7 @@
 
   ;; Exact encoded byte size of DbVals[i..n) for ADMW (bool-sz=2) or ADMR Mv (bool-sz=1) (100% tail-recursive).
   (def vals-enc-size ((vs (vec dbt/DbVal)) (i i64) (n i64) (bool-sz i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((sz (match (vec-ref vs i)
-                  ((dbt/DbNull) 1)
-                  ((dbt/DbInt _) 9)
-                  ((dbt/DbReal _) 9)
-                  ((dbt/DbBool _) bool-sz)
-                  ((dbt/DbText s) (fx+ 5 (string-length s)))
-                  ((dbt/DbBytes b) (fx+ 5 (string-length b))))))
-        (vals-enc-size vs (fx+ i 1) n bool-sz (fx+ acc sz)))))
+    (val/vals-encoded-size vs i n bool-sz acc))
 
   ;; Push already-validated WriteOps directly into sb as canonical ADMW v1 op records (100% tail-recursive).
   (def push-ops-validated! ((sb !strbuf) (ops (list WriteOp))) -> !strbuf
