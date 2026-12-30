@@ -1,0 +1,252 @@
+;;; tests/multi_target/leaf_cabi/abi_caller/host.aln -- Host program of cabi_abi_caller_test.aln: host REGS MODE NAME...
+;;;
+;;; REGS is the number of integer argument registers, and the NAMEs are the C functions of the caller's address table. MODE:
+;;;   check       calls everything through the assembly caller, prints a line per group and exits 0 if all hold
+;;;   ints        calls ac_n0 with 17 integers, and doubles with 9 doubles; the caller traps on both
+;;;   argument T  calls the first NAME with an argument of C type T, and result T with a result of type T, which are errors
+;;;   a function  calls it without arguments, or with 16 integers and 8 doubles if its name has _16, and prints RETURNED;
+;;;               the caller traps if it breaks the calling convention
+;;;
+;;; The "naive" group are calls that the Alien compiler makes itself. They also hold when the compiler breaks the convention
+;;; on both sides, which is what the assembly caller is for.
+
+(import abi_caller.kit :as k)
+(import ml.cabi_abi_caller :only (abi-index abi-block abi-free abi-caller-externs))
+
+(abi-caller-externs)
+;; The two callers again, but with the result register that the function does not use.
+(extern-c other-f64 "cabi_call_i64" ((fn c-ptr) (ints c-ptr) (n i64) (doubles c-ptr) (m i64) (dirty i64)) -> f64)
+(extern-c other-i64 "cabi_call_f64" ((fn c-ptr) (ints c-ptr) (n i64) (doubles c-ptr) (m i64) (dirty i64)) -> i64)
+(extern-c c-word "cabi_word" ((f (c-fn ((x i64) (y i32)) -> i64))) -> c-ptr)
+(extern-c nv-n16 "ac_n16" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)
+                           (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64)) -> i64)
+(extern-c nv-w16 "ac_w16" ((a i32) (b u32) (c i32) (d u32) (e i32) (f u32) (g i32) (h u32)
+                           (i i32) (j u32) (k i32) (l u32) (m i32) (n u32) (o i32) (p u32)) -> i64)
+(extern-c nv-x16 "ac_x16" ((a i32) (b u32) (c i32) (d u32) (e i32) (f u32) (g i32) (h u32)
+                           (i i32) (j u32) (k i32) (l u32) (m i32) (n u32) (o i32) (p u32)) -> i64)
+(extern-c nv-skewed "ac_skewed" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)
+                                 (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64)) -> i64)
+
+(def- at-name ((name str)) -> int (!io !ffi) (abi-fn (names (cdr (cdr (sys-argv)))) name))
+;; The NAMEs behind MODE and its T.
+(def- names ((mode (list str))) -> (list str)
+  (if (or (equal (car mode) "argument") (equal (car mode) "result")) (cdr (cdr mode)) (cdr mode)))
+(def- numbered ((name str) (n i64)) -> int (!io !ffi) (at-name (cat name (str n))))
+
+;; ---- Results: every check returns its number of failures ----
+
+(def- same ((what str) (got int) (want int)) -> i64 !io
+  (if (= got want) 0 (progn (print (cat "MISMATCH " what ": got " (str got) ", want " (str want))) 1)))
+(def- same-f64 ((what str) (got f64) (want f64)) -> i64 !io (same (cat what " bits") (f64->bits got) (f64->bits want)))
+(def- differs ((what str) (got int) (right int)) -> i64 !io
+  (if (= got right) (progn (print (cat "UNSEEN " what ": got the right result " (str got))) 1) 0))
+(def- group ((what str) (bad i64)) -> i64 !io (progn (print (cat (if (fx= bad 0) "ok " "FAILED ") what)) bad))
+(def- sum ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (sum (cdr xs)))))
+;; Failures of (check i) for i from i to n - 1.
+(def- total ((i i64) (n i64) (check (fn (i64) i64 (!io !ffi)))) -> i64 (!io !ffi)
+  (if (fx>= i n) 0 (let ((bad (check i))) (fx+ bad (total (fx+ i 1) n check)))))
+
+(def- wide ((r i64) (n i64)) -> (list int) (k/up-to 0 n (lambda ((i i64)) -> int (k/wide-arg r i))))
+(def- narrow ((r i64) (n i64)) -> (list int) (k/up-to 0 n (lambda ((i i64)) -> int (k/narrow-arg r i))))
+(def- all-dirty () -> i64 65535)
+
+;; ---- Calls by compiled code ----
+
+(defmacro spread16 (f v)
+  `(,f (nth 0 ,v) (nth 1 ,v) (nth 2 ,v) (nth 3 ,v) (nth 4 ,v) (nth 5 ,v) (nth 6 ,v) (nth 7 ,v)
+       (nth 8 ,v) (nth 9 ,v) (nth 10 ,v) (nth 11 ,v) (nth 12 ,v) (nth 13 ,v) (nth 14 ,v) (nth 15 ,v)))
+(def- naive-narrow ((r i64)) -> i64 (!io !ffi)
+  (let ((v (narrow r 16)) (want (k/fold (narrow r 16))))
+    (fx+ (same "naive ac_w16" (spread16 nv-w16 v) want) (same "naive ac_x16" (spread16 nv-x16 v) want))))
+(def- naive-check ((regs i64)) -> i64 (!io !ffi)
+  (let* ((vs (wide 0 (k/skew-count regs))) (v (wide 0 16)) (w (k/skew-args vs 0 regs)))
+    (sum (list (total 0 8 naive-narrow)
+               (same "naive ac_n16" (spread16 nv-n16 v) (k/fold (wide 0 16)))
+               (same "naive ac_skewed" (nv-skewed (nth 0 w) (nth 1 w) (nth 2 w) (nth 3 w) (nth 4 w) (nth 5 w) (nth 6 w) (nth 7 w)
+                                                  (nth 8 w) (nth 9 w) (nth 10 w) (nth 11 w) (nth 12 w) (nth 13 w) (nth 14 w))
+                     (k/fold vs))))))
+
+;; ---- Calls by the assembly caller ----
+
+(def- wide-check ((n i64)) -> i64 (!io !ffi)
+  (total 0 8 (lambda ((r i64)) -> i64
+    (same (cat "ac_n" (str n)) (abi-call-i64 (numbered "ac_n" n) (wide r n) nil 0) (k/fold (wide r n))))))
+
+;; 32-bit integers with every upper half dirty, then with clean ones, then with one dirty upper half at a time.
+(def- narrow-check ((n i64)) -> i64 (!io !ffi)
+  (total 0 8 (lambda ((r i64)) -> i64
+    (let* ((vs (narrow r n)) (want (k/fold vs)) (f (numbered "ac_w" n)) (what (cat "ac_w" (str n) " round " (str r))))
+      (sum (list (same (cat what ", all dirty") (abi-call-i64 f vs nil (all-dirty)) want)
+                 (same (cat what ", clean") (abi-call-i64 f vs nil 0) want)
+                 (total 0 n (lambda ((i i64)) -> i64
+                   (same (cat what ", dirty " (str i)) (abi-call-i64 f vs nil (fxshl 1 i)) want)))))))))
+;; The word that argument k with value v must become when its dirty bit is set: the low half of v under 0xDEAD0000 + k, or
+;; under 0xCAFE0000 + k when bit 31 is set.
+(def- dirty-word ((k i64) (v int)) -> int
+  (let ((low (mod v 4294967296)))
+    (+ low (* 4294967296 (+ (if (< low 2147483648) 3735879680 3405643776) k)))))
+;; vs, which starts at argument k, with the dirty word in place of each argument that mask marks.
+(def- dirtied ((vs (list int)) (k i64) (mask i64)) -> (list int)
+  (if (null vs) nil
+    (cons (if (fx= (fxand (fxshr mask k) 1) 0) (car vs) (dirty-word k (car vs))) (dirtied (cdr vs) (fx+ k 1) mask))))
+;; A callee without the extension must give exactly the result of the arguments that mask marks, and of the others as is.
+(def- masked ((what str) (f int) (vs (list int)) (mask i64)) -> i64 (!io !ffi)
+  (same what (abi-call-i64 f vs nil mask) (k/fold (dirtied vs 0 mask))))
+;; Without the extension the result is right on clean arguments, and dirty bit k changes argument k alone, in a register or a
+;; stack slot. Round 0 has only values with bit 31 clear, and round 1 only values with bit 31 set.
+(def- extension-check ((n i64)) -> i64 (!io !ffi)
+  (total 0 2 (lambda ((r i64)) -> i64
+    (let* ((vs (narrow r n)) (f (numbered "ac_x" n)) (what (cat "ac_x" (str n) " round " (str r))))
+      (sum (list (same (cat what ", clean") (abi-call-i64 f vs nil 0) (k/fold vs))
+                 (masked (cat what ", all dirty") f vs (all-dirty))
+                 (total 0 n (lambda ((i i64)) -> i64 (masked (cat what ", dirty " (str i)) f vs (fxshl 1 i))))))))))
+
+(def- double-arg ((i i64)) -> f64 (f64+ (f64 (fx- (fx* i 5) 11)) 0.25))
+(def- double-fold ((n i64) (arg (fn (i64) f64))) -> f64
+  (if (fx= n 0) 7.0 (f64+ (f64* (double-fold (fx- n 1) arg) 3.0) (arg (fx- n 1)))))
+;; Doubles alone, and again with 16 integers that the function does not take.
+(def- double-check ((n i64)) -> i64 (!io !ffi)
+  (total 0 2 (lambda ((r i64)) -> i64
+    (same-f64 (cat "ac_f" (str n)) (abi-call-f64 (numbered "ac_f" n) (wide 0 (fx* r 16)) (k/up-to 0 n double-arg) 0)
+              (double-fold n double-arg)))))
+(def- mixed-check ((r i64)) -> i64 (!io !ffi)
+  (let* ((v (k/fold (wide r 16))) (high (/ (- v (mod v 1048576)) 1048576)))
+    (same-f64 "ac_mixed" (abi-call-f64 (at-name "ac_mixed") (wide r 16) (k/up-to 0 8 double-arg) 0)
+              (f64+ (double-fold 8 double-arg) (f64 high)))))
+
+;; Row (V LOW): V returned as an int64_t is V, but an int32_t has only 32 defined bits, which make LOW.
+(def- result-check ((row (list int))) -> i64 (!io !ffi)
+  (let ((f (at-name "ac_word")) (v (nth 0 row)))
+    (fx+ (same "64-bit result" (abi-call-i64 f (list v) nil 0) v)
+         (same "32-bit result" (abi-call-i32 f (list v) nil 0) (nth 1 row)))))
+(def- results-check ((rows (list (list int)))) -> i64 (!io !ffi)
+  (if (null rows) 0 (fx+ (result-check (car rows)) (results-check (cdr rows)))))
+
+;; What the caller leaves in the arguments that a call does not have, and in the other result register.
+(def- junk ((i i64)) -> int (+ 6556890168739938304 i))
+(def- junk-check () -> i64 (!io !ffi)
+  (let ((f (at-name "ac_n0")) (p (abi-block nil nil)))
+    (sum (list (same "absent integers" (abi-call-i64 (at-name "ac_n16") nil nil 0) (k/fold (k/up-to 8 24 junk)))
+               (same-f64 "absent doubles" (abi-call-f64 (at-name "ac_f8") nil nil 0)
+                         (double-fold 8 (lambda ((i i64)) -> f64 (bits->f64 (junk i)))))
+               (same-f64 "double result of cabi_call_i64" (other-f64 f p 0 p 0 0) (bits->f64 (junk 255)))
+               (same "integer result of cabi_call_f64" (other-i64 f p 0 p 0 0) (junk 255))))))
+
+;; A callback that makes checked calls of its own.
+(def back ((x int) (y i64)) -> int (!io !ffi)
+  (if (fx= (fx+ (narrow-check 16) (wide-check 16)) 0) (+ x (* 1000 y)) 0))
+;; ac_apply(f, x, y) returns 3 x + f(x, y) + f(f(x, y), -7).
+(def- callback-check ((r i64)) -> i64 (!io !ffi)
+  (let* ((apply (at-name "ac_apply")) (x (- (* 123456789 r) 77)) (y (- 1 (* r 1000)))
+         (a (+ x (* 1000 y))) (b (k/fold (list x y))) (word (c-word (ffi-callback back ((x i64) (y i32)) -> i64))))
+    (fx+ (same "Alien callback" (abi-call-i64 apply (list word x y) nil 4) (+ (* 3 x) (+ a (- a 7000))))
+         (same "leaf callback" (abi-call-i64 apply (list (at-name "ac_cb") x y) nil 4) (+ (* 3 x) (+ b (k/fold (list b -7))))))))
+
+;; An export of the hosted runtime, which receives its arguments with code of its own: i64, i32 and u32 in turn.
+(def hosted ((a int) (b i64) (c i64) (d int) (e i64) (f i64) (g int) (h i64) (i i64) (j int) (k i64) (l i64) (m int) (n i64)
+             (o i64) (p int)) -> int
+  (k/fold (list a b c d e f g h i j k l m n o p)))
+(export-c "ac_hosted" hosted ((a i64) (b i32) (c u32) (d i64) (e i32) (f u32) (g i64) (h i32) (i u32) (j i64) (k i32) (l u32)
+                              (m i64) (n i32) (o u32) (p i64)) -> i64)
+(def- hosted-arg ((i i64)) -> int
+  (case (fxmod i 3) (0 (k/wide-arg 3 i)) (1 (fx- -9 i)) (else (fx- 4294967295 i))))
+(def- hosted-check () -> i64 (!io !ffi)
+  (let ((vs (k/up-to 0 16 hosted-arg)))
+    (same "ac_hosted" (abi-call-i64 (at-name "ac_hosted") vs nil 28086) (k/fold vs))))
+
+;; Everything that a callee may clobber holds junk, whether the call has arguments or not.
+(def- scratch-check () -> i64 (!io !ffi)
+  (let ((f (at-name "see_scratch")))
+    (fx+ (same "registers without junk, no arguments" (abi-call-i64 f nil nil 0) 0)
+         (same "registers without junk, 24 arguments" (abi-call-i64 f (wide 0 16) (k/up-to 0 8 double-arg) 0) 0))))
+
+;; ---- Typed calls ----
+
+(def- typed ((what str) (ret sym) (types (list sym)) (args (list num)) (want num)) -> i64 (!io !ffi)
+  (let ((got (abi-call (at-name what) ret types args)))
+    (if (equal got want) 0
+      (progn (print (cat "MISMATCH " what " -> " (str ret) ": got " (str got) ", want " (str want))) 1))))
+;; ac_word returns the register as it came, so the junk above a narrow argument is also above the narrow result. Row: type,
+;; value.
+(def- echo-check ((rows (list (pair sym int)))) -> i64 (!io !ffi)
+  (if (null rows) 0
+    (let ((ty (car (car rows))) (v (cdr (car rows))))
+      (fx+ (typed "ac_word" ty (list ty) (list v) v) (echo-check (cdr rows))))))
+(def- repeat-type ((n i64) (even sym) (odd sym)) -> (list sym)
+  (k/up-to 0 n (lambda ((i i64)) -> sym (if (fx= (fxand i 1) 0) even odd))))
+(def- interleave ((n i64)) -> (list num)
+  (k/up-to 0 n (lambda ((i i64)) -> num (if (fx= (fxand i 1) 0) (k/wide-arg 0 (fxshr i 1)) (double-arg (fxshr i 1))))))
+(def- bit-args ((bits i64)) -> (list num) (k/up-to 0 16 (lambda ((i i64)) -> num (fxand (fxshr bits i) 1))))
+(def- bools-check ((bits i64)) -> i64 (!io !ffi)
+  (typed "ac_bools" 'i64 (repeat-type 16 'bool 'bool) (bit-args bits) bits))
+(def- single-arg ((i i64)) -> num (f64+ (f64 (fx- (fx* i 5) 11)) 0.25))
+(def- typed-check () -> i64 (!io !ffi)
+  (let ((v (k/fold (k/up-to 0 8 (lambda ((i i64)) -> int (k/wide-arg 0 i))))))
+    (sum (list
+      (echo-check (list (cons 'i64 -9223372036854775808) (cons 'u64 18446744073709551615) (cons 'ptr 12970366926827028480)
+                        (cons 'i32 -5) (cons 'i32 2147483647) (cons 'i32 -2147483648) (cons 'u32 4294967295) (cons 'u32 7)
+                        (cons 'bool 0) (cons 'bool 1)))
+      (typed "ac_word" 'void '(i64) '(9) 0)
+      (total 0 8 (lambda ((r i64)) -> i64 (typed "ac_w16" 'i64 (repeat-type 16 'i32 'u32) (narrow r 16) (k/fold (narrow r 16)))))
+      (typed "ac_single" 'f32 (repeat-type 8 'f32 'f32) (k/up-to 0 8 single-arg) (double-fold 8 double-arg))
+      (typed "ac_f8" 'f64 (repeat-type 8 'f64 'f64) (k/up-to 0 8 single-arg) (double-fold 8 double-arg))
+      (typed "ac_n8" 'i64 (repeat-type 16 'i64 'f64) (interleave 16) v)
+      (total 0 16 (lambda ((i i64)) -> i64 (fx+ (bools-check (fxshl 1 i)) (bools-check (fx- 65535 (fxshl 1 i))))))
+      (typed "ac_positive" 'bool '(i32) '(-1) 0) (typed "ac_positive" 'bool '(i32) '(1) 1)
+      (typed "ac_x1" 'u32 '(u32) '(77) (+ 217 77))))))
+;; A callee that takes a whole register for a narrow argument is wrong for every value.
+(def- unclean ((what str) (ret sym) (ty sym) (v num) (right num)) -> i64 (!io !ffi)
+  (if (equal (abi-call (at-name what) ret (list ty) (list v)) right)
+    (progn (print (cat "UNSEEN " what " reads a whole register for " (str ty) " " (str v))) 1) 0))
+(def- unclean-check () -> i64 (!io !ffi)
+  (let ((wide-read (lambda ((ty sym) (v num)) -> i64 (unclean "ac_word" 'i64 ty v v))))
+    (sum (list (wide-read 'i32 5) (wide-read 'i32 -5) (wide-read 'u32 5) (wide-read 'u32 4000000000) (wide-read 'bool 0)
+               (wide-read 'bool 1) (unclean "ac_word" 'i32 'bool 0 0) (unclean "ac_word" 'i32 'bool 1 1)
+               (unclean "ac_f1" 'f64 'f32 1.0 22.0)))))
+
+;; Exports of the hosted runtime with bool parameters in registers and on the stack, and with a bool result.
+(def bools ((a bool) (b bool) (c bool) (d bool) (e bool) (f bool) (g bool) (h bool) (i bool) (j bool) (k bool) (l bool)
+            (m bool) (n bool) (o bool) (p bool)) -> int
+  (bits-from (list a b c d e f g h i j k l m n o p) 1))
+(def- bits-from ((bs (list bool)) (bit i64)) -> int
+  (if (null bs) 0 (+ (if (car bs) bit 0) (bits-from (cdr bs) (fx* bit 2)))))
+(export-c "ac_bools" bools ((a bool) (b bool) (c bool) (d bool) (e bool) (f bool) (g bool) (h bool) (i bool) (j bool) (k bool)
+                            (l bool) (m bool) (n bool) (o bool) (p bool)) -> i64)
+(def positive ((a i64)) -> bool (fx> a 0))
+(export-c "ac_positive" positive ((a i32)) -> bool)
+
+(def- check-all ((regs i64)) -> i64 (!io !ffi)
+  (sum (list
+    (group "naive: compiled calls of ac_n16, ac_w16, ac_x16 and ac_skewed agree with their callees" (naive-check regs))
+    (group "int64: 0 to 16 arguments in registers and 8-byte stack slots" (total 0 17 wide-check))
+    (group "int32 and uint32: 0 to 16 arguments with dirty upper halves" (total 0 17 narrow-check))
+    (group "double: 0 to 8 arguments" (total 0 9 double-check))
+    (group "mixed: 16 integers and 8 doubles" (total 0 8 mixed-check))
+    (group "results: all 64 bits, or only the low 32"
+      (results-check (list (list 4294967296 0) (list -4294967296 0) (list 9223372036854775807 -1) (list 2147483648 -2147483648)
+                           (list -9223372036854775807 1) (list -1 -1))))
+    (group "junk: in absent arguments and in the other result register" (junk-check))
+    (group "scratch: junk in every register that a callee may clobber" (scratch-check))
+    (group "state: clean for the callee, and the host's own afterwards"
+      (same "see_state" (abi-call-i64 (at-name "see_state") nil nil 0) 0))
+    (group "types: i64, u64, ptr, i32, u32, bool, f64, f32 and void" (typed-check))
+    (group "callbacks: into Alien code that calls again, and into a leaf" (total 0 4 callback-check))
+    (group "export-c: 16 arguments of the hosted runtime" (hosted-check))
+    (group "control: a missing extension sees each dirty bit in its own register or stack slot" (total 1 17 extension-check))
+    (group "control: a callee that reads more bits than its bool, i32, u32 or f32 has is seen" (unclean-check))
+    (group "control: stack arguments read 16 bytes apart are seen"
+      (let ((vs (wide 0 (k/skew-count regs))))
+        (differs "ac_skewed" (abi-call-i64 (at-name "ac_skewed") vs nil 0) (k/fold vs)))))))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv)) (regs (if (equal (nth 1 av) "6") 6 8)) (mode (nth 2 av)))
+    (if (equal mode "check") (if (fx= (check-all regs) 0) 0 1)
+      (progn
+        (cond ((equal mode "ints") (abi-call-i64 (at-name "ac_n0") (wide 0 17) nil 0))
+              ((equal mode "doubles") (abi-call-i64 (at-name "ac_n0") nil (k/up-to 0 9 double-arg) 0))
+              ((equal mode "argument") (abi-call (at-name (nth 4 av)) 'i64 (list (sym (nth 3 av))) (list 1)))
+              ((equal mode "result") (abi-call (at-name (nth 4 av)) (sym (nth 3 av)) nil nil))
+              ((fx>= (string-find mode "_16" 0) 0) (abi-call-i64 (at-name mode) (wide 0 16) (k/up-to 0 8 double-arg) 0))
+              (t (abi-call-i64 (at-name mode) nil nil 0)))
+        (print "RETURNED")
+        0))))

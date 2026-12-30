@@ -1,0 +1,82 @@
+;;; tests/multi_target/leaf_cabi/abi_caller/kit.aln -- Functions, arguments and expected results that cabi_abi_caller_test.aln
+;;; and its host program host.aln share. Pure, so both the test script and the linked program can import it.
+
+(module abi_caller.kit
+  (export leaf-source leaf-names skew-count skew-args wide-arg narrow-arg up-to fold)
+
+  ;; (f i), (f (+ i 1)), ... (f (- n 1)).
+  (def (up-to a) ((i i64) (n i64) (f (fn (i64) a))) -> (list a)
+    (if (fx>= i n) nil (cons (f i) (up-to (fx+ i 1) n f))))
+
+  ;; ---- Typed Alien-S functions under test ----
+
+  ;; The value every integer function computes: v = 7, then v = 31 v + a for each argument, modulo 2^64. Any exchange, shift
+  ;; or loss of arguments changes it.
+  (def- fold-expr ((n i64)) -> str
+    (if (fx= n 0) "7" (cat "(+ (* " (fold-expr (fx- n 1)) " 31) a" (str (fx- n 1)) ")")))
+  (def- leaf ((name str) (params (list str)) (n i64)) -> str
+    (cat "(def " name " (" (string-join params " ") ") -> i64\n  (return " (fold-expr n) "))\n"))
+  (def- param ((k i64) (ty str)) -> str (cat "(a" (str k) " " ty ")"))
+  (def- narrow-type ((k i64)) -> str (if (fx= (fxand k 1) 0) "i32" "u32"))
+
+  ;; ac_skewed takes its stack arguments 16 bytes apart: a padding word p follows each but the last. ac_nK takes K i64, and
+  ;; ac_wK takes i32 and u32 in turn. ac_xK is ac_wK without the extension of its parameters, since it declares them i64.
+  (def- skew-params ((k i64) (n i64) (regs i64)) -> (list str)
+    (cond ((fx= k n) nil)
+          ((or (fx< k regs) (fx= (fx+ k 1) n)) (cons (param k "i64") (skew-params (fx+ k 1) n regs)))
+          (t (cons (param k "i64") (cons (cat "(p" (str k) " i64)") (skew-params (fx+ k 1) n regs))))))
+  ;; ac_fK is the same for K doubles, with 3 for 31. ac_mixed takes 16 i64 and 8 doubles in turn and adds both sums.
+  (def- double-expr ((n i64)) -> str
+    (if (fx= n 0) "7.0" (cat "(f64+ (f64* " (double-expr (fx- n 1)) " 3.0) d" (str (fx- n 1)) ")")))
+  (def- double-param ((k i64)) -> str (cat "(d" (str k) " f64)"))
+  (def- double-leaf ((n i64)) -> str
+    (cat "(def ac_f" (str n) " (" (string-join (up-to 0 n double-param) " ") ") -> f64\n  (return " (double-expr n) "))\n"))
+  (def- mixed-leaf () -> str
+    (cat "(def ac_mixed (" (string-join (up-to 0 16 (lambda ((k i64)) -> str
+           (cat (param k "i64") (if (fx< k 8) (double-param k) "")))) " ")
+         ") -> f64\n  (return (f64+ " (double-expr 8) " (i64->f64 (sar " (fold-expr 16) " 20)))))\n"))
+
+  ;; Text of the module, for a target with regs integer argument registers.
+  (def leaf-source ((regs i64)) -> str
+    (cat (string-join (up-to 0 17 (lambda ((n i64)) -> str
+           (cat (leaf (cat "ac_n" (str n)) (up-to 0 n (lambda ((k i64)) -> str (param k "i64"))) n)
+                (leaf (cat "ac_w" (str n)) (up-to 0 n (lambda ((k i64)) -> str (param k (narrow-type k)))) n)
+                (leaf (cat "ac_x" (str n)) (up-to 0 n (lambda ((k i64)) -> str (param k "i64"))) n)))) "")
+         (string-join (up-to 0 9 double-leaf) "") (mixed-leaf)
+         (leaf "ac_skewed" (skew-params 0 (skew-count regs) regs) (skew-count regs))))
+  ;; Number of arguments of ac_skewed: as many as fit in the 16 words that a leaf can have.
+  (def skew-count ((regs i64)) -> i64 (if (fx= regs 6) 11 12))
+
+  ;; The functions of leaf-source, leaves.als and host.aln, in the order of the caller's address table.
+  (def leaf-names () -> (list str)
+    (let ((family (lambda ((name str) (n i64)) -> (list str) (up-to 0 n (lambda ((k i64)) -> str (cat name (str k)))))))
+      (append (family "ac_n" 17) (append (family "ac_w" 17) (append (family "ac_x" 17) (append (family "ac_f" 9)
+        (list "ac_mixed" "ac_skewed" "ac_word" "ac_apply" "ac_cb" "ac_hosted" "ac_single" "ac_bools" "ac_positive")))))))
+
+  ;; ---- Arguments ----
+
+  ;; Argument k of round r for i64 parameters: all 64 bits vary, and about half are negative.
+  (def wide-arg ((r i64) (k i64)) -> int
+    (let ((v (u64-rotl (u64* (fx+ k 1) 11400714819323198485) (fx* 7 r))))
+      (if (< v 9223372036854775808) v (- v 18446744073709551616))))
+  ;; Argument k of round r for ac_wK. Round 0 has only positive values with bit 31 clear, round 1 only values with bit 31
+  ;; set, and later rounds mix the extremes.
+  (def narrow-arg ((r i64) (k i64)) -> int
+    (let ((signed (fx= (fxand k 1) 0)))
+      (cond ((fx= r 0) (fx+ k 1))
+            ((fx= r 1) (if signed (fx- -1 k) (fx- 4294967295 k)))
+            (signed (nth (fxmod (fx+ k r) 6) (list -1 -2147483648 2147483647 -5 0 1234567)))
+            (t (nth (fxmod (fx+ k r) 6) (list 4294967295 0 2147483648 1 4000000000 77))))))
+  ;; The plain arguments vs as ac_skewed wants them.
+  (def skew-args ((vs (list int)) (k i64) (regs i64)) -> (list int)
+    (cond ((null vs) nil)
+          ((or (fx< k regs) (null (cdr vs))) (cons (car vs) (skew-args (cdr vs) (fx+ k 1) regs)))
+          (t (cons (car vs) (cons 0 (skew-args (cdr vs) (fx+ k 1) regs))))))
+
+  ;; What the integer functions return for vs.
+  (def fold ((vs (list int))) -> int
+    (let ((v (fold-from vs 7))) (if (< v 9223372036854775808) v (- v 18446744073709551616))))
+  (def- fold-from ((vs (list int)) (v int)) -> int
+    (if (null vs) v
+      (fold-from (cdr vs) (u64+ (u64* v 31) (if (< (car vs) 0) (+ (car vs) 18446744073709551616) (car vs))))))
+)

@@ -1,0 +1,405 @@
+;;; lib/ml/cabi_abi_caller.aln -- A C ABI caller in assembly, so that an Alien host does not test the compiler with itself.
+;;;
+;;; When one compiler makes both the caller and the callee, a calling convention bug on both sides cancels out: arguments
+;;; stored 16 bytes apart arrive if they are also read 16 bytes apart, and a missing sign extension stays unseen if the
+;;; caller always sends extended values. This caller is assembly text from this module and shares no code with the compiler.
+;;; - Integer argument k goes to register k (6 on x86-64 System V, 8 on AArch64 Linux), and the rest to stack slots 8 bytes
+;;;   apart from the aligned stack pointer on. There may be 0 to 16 of them, and 0 to 8 doubles in xmm0-7 or d0-7.
+;;; - If bit k of the dirty mask is set, integer argument k is a 32-bit parameter. Its upper half, which both ABIs leave
+;;;   undefined, becomes 0xDEAD0000 + k, or 0xCAFE0000 + k when bit 31 is set. A callee that forgets to extend it computes
+;;;   with that. Pass i32 and u32 values as plain numbers.
+;;; - Argument registers and slots without an argument, the upper lanes of FP arguments and the scratch registers hold other
+;;;   junk. The scratch registers are rax above al, r10 and xmm8-15, or x8 to x15, x17, v16-31 and the upper lanes of v8-15.
+;;;   r11 or x16 holds the address of the function. The parts of vector registers above 128 bits, mask registers and arithmetic
+;;;   flags are not filled. On return every result register except the declared one holds junk again, so the host cannot read
+;;;   a result from the wrong register.
+;;; - x18 keeps its value, on purpose. AArch64 leaves it to the platform: Darwin and Windows reserve it, and Linux and Android
+;;;   may keep a shadow call stack in it. A caller that wrote junk to it could break the process.
+;;; - The callee starts with the control state of a new process: DF clear, MXCSR 0x1f80, x87 control word 0x37f and an empty
+;;;   x87 stack, or FPCR 0. The host gets its own MXCSR, x87 control word or FPCR back.
+;;; - A function whose job is to change the floating point environment, such as fesetround, therefore always traps here when
+;;;   it changes a control bit. Every callee runs in round-to-nearest without flush-to-zero.
+;;; - The caller traps (ud2 or brk #1, which guard-trapped? in ml.cabi_callee_guard recognizes) if the callee
+;;;   - loses rbx, rbp, r12 to r15 or x19 to x29, d8 to d15, or returns with another stack pointer;
+;;;   - returns with DF set, with other MXCSR or x87 control bits, with an x87 stack that is not empty or whose top moved, or
+;;;     with another FPCR. The sticky exception flags in MXCSR, the x87 status word and FPSR may change;
+;;;   - changes a word of the stack above its arguments, from the first word after them up to and including the return address
+;;;     into the host. Words above that one belong to the host and are not checked.
+;;;   Before the call it copies every word there that is not junk (what it saved, and the return addresses) into the 32 words
+;;;   before ints, which are not on the stack. Afterwards it compares those words one by one with the copy, and the words below
+;;;   them with the junk that it put there. No change to one word can cancel a change to another.
+;;;   During the call rbx and r12 to r15, or x19 to x28, hold the address of the copy, each plus a constant of its own (r12 and
+;;;   x20 hold the complement of the address). A change to some of these registers but not all of them traps. A callee that
+;;;   rewrites all of them so that they still agree sends the caller to another address for its copy, where a comparison fails
+;;;   or the read faults, unless the words there match. The comparisons trust the copy, so a callee that also writes there can
+;;;   hide a change.
+;;; - It also traps on more arguments than it supports. It keeps no static state, so threads and callbacks may call it at any
+;;;   time, each call with a block of its own, as abi-call makes.
+;;; - cabi_call_i64 returns all 64 bits, cabi_call_i32 only the low 32, sign-extended, and cabi_call_f64 the double.
+;;;
+;;; Use: write (abi-caller-asm target names) to a .s file and give it to the compiler command that links the program. names
+;;; lists the C functions to test. The host program imports this module and has (abi-caller-externs) at its top level:
+;;;   (abi-call (abi-fn names "scale") 'f32 '(i32 bool f32) '(-3 1 0.5))   ; float scale(int32_t, bool, float)
+;;; abi-call checks every type and value first. The types are i64, u64, ptr, i32, u32, bool, f64 and f32, and void for no
+;;; result, which gives 0. Any other type, a wrong number of arguments and a value that its type cannot hold are errors.
+;;; - Everything above a value's own bits is dirty: bits 32 to 63 of i32, u32 and f32, and bits 8 to 63 of bool, whose value is
+;;;   0 or 1. abi-call ignores the same bits of a result, and a bool result whose low byte is not 0 or 1 is an error.
+;;; - A finite f32 argument must be between the negated largest f32 and the largest f32. Infinities and NaN pass.
+;;; - Clang for x86-64 counts on callers to clear bits 8 to 31 of a bool, which the ABI does not promise. Declare i32 instead of
+;;;   bool to call its code.
+;;; abi-call-i64, abi-call-i32 and abi-call-f64 take integers, doubles and the dirty mask instead of types:
+;;;   (abi-call-i64 (abi-fn names "sum3") (list 1 -2 3) nil 7)   ; sum3(int32_t, int32_t, int32_t) -> int64_t
+;;; Not covered: more than 8 floating point arguments, 8-bit and 16-bit integers, vectors, structs, and Apple's packed stack
+;;; arguments.
+
+(module ml.cabi_abi_caller
+  (export abi-caller-asm abi-index abi-block abi-free abi-narrow abi-caller-externs
+          AbiArgs AbiArgs-words AbiArgs-ints AbiArgs-floats AbiArgs-dirty abi-args abi-return-type abi-result)
+
+  ;; Text of (line k) for k from i to n - 1.
+  (def- rows ((i i64) (n i64) (line (fn (i64) str))) -> str
+    (if (fx>= i n) "" (cat (line i) (rows (fx+ i 1) n line))))
+  ;; Text of (line r) for every r in rs.
+  (def- each ((rs (list i64)) (line (fn (i64) str))) -> str
+    (if (null rs) "" (cat (line (car rs)) (each (cdr rs) line))))
+
+  ;; The frame that both callers build is one block of 40 words: 8 doubles, 16 integer arguments and 16 guard words. Word i
+  ;; starts as junk(i) = 0x5afec0de5afec000 + i. Arguments overwrite the first words of their parts. Loading the registers
+  ;; pops the doubles and the register arguments, and the stack arguments are then at the stack pointer.
+
+  ;; Bytes before ints for the copy that each caller keeps off the stack: the number of stack arguments, the stack pointer
+  ;; (x29 on AArch64), and then the words above the guard words up to the return address into the host, 10 on x86-64 and 24 on
+  ;; AArch64.
+  (def- copy-bytes () -> i64 256)
+
+  ;; ---- x86-64 System V ----
+
+  (def- x64-saved () -> (list i64) (list 12 13 14 15))
+  ;; Known value for callee-saved register r (11 stands for rbx). During the call each holds this plus the address of the copy,
+  ;; except r12, which holds this plus the complement of that address.
+  (def- x64-value ((r i64)) -> str (cat "$0x5c5c0001000000" (str r)))
+
+  ;; Entry point: call the function, turn its result into the declared one (fix), and fill the registers in junk from rcx.
+  (def- x64-entry ((name str) (fix str) (junk (list str))) -> str
+    (cat ".globl " name "\n" name ":\n  subq $8, %rsp\n  call .Lcabi_invoke\n" fix "  movabsq $0x5afec0de5afec0ff, %rcx\n"
+         (x64-fill junk) "  addq $8, %rsp\n  ret\n"))
+  (def- x64-fill ((regs (list str))) -> str
+    (if (null regs) "" (cat "  movq %rcx, %" (car regs) "\n" (x64-fill (cdr regs)))))
+  (def- x64-entries () -> str
+    (let ((scratch (list "rdx" "rsi" "rdi" "r8" "r9" "r10" "r11" "xmm1")))
+      (cat (x64-entry "cabi_call_i64" "" (cons "xmm0" scratch))
+           (x64-entry "cabi_call_i32" "  movslq %eax, %rax\n" (cons "xmm0" scratch))
+           (x64-entry "cabi_call_f64" "" (cons "rax" scratch)))))
+
+  ;; Add to register dst, which holds the known value of register r, the address of the copy in register p. r12 gets the
+  ;; complement of the address, -p - 1.
+  (def- x64-count ((r i64) (p str) (dst str)) -> str
+    (if (fx= r 12) (cat "  subq " p ", " dst "\n  decq " dst "\n") (cat "  addq " p ", " dst "\n")))
+  ;; Point rsi at the copy and fill it: the number of stack arguments in rdx, the stack pointer of the call, which is 112 bytes
+  ;; up after the pops, and the 10 words from the control state of the host to the return address into it, at 320(%rsp).
+  (def- x64-copy () -> str
+    (cat "  subq $" (str (copy-bytes)) ", %rsi\n  movq %rdx, (%rsi)\n  leaq 112(%rsp), %rax\n  movq %rax, 8(%rsi)\n"
+         (rows 0 10 (lambda ((k i64)) -> str
+           (cat "  movq " (str (fx+ 320 (fx* k 8))) "(%rsp), %rax\n  movq %rax, " (str (fx+ 16 (fx* k 8))) "(%rsi)\n")))))
+
+  ;; invoke(fn, ints, n, doubles, m, mask): fill the block at rsp and leave the number of stack arguments in rdx. The word
+  ;; above the block keeps MXCSR and the x87 control word of the host.
+  (def- x64-build () -> str
+    (cat ".Lcabi_invoke:\n  pushq %rbp\n  pushq %rbx\n" (each (x64-saved) (lambda ((r i64)) -> str (cat "  pushq %r" (str r) "\n")))
+         "  subq $328, %rsp\n  cmpq $16, %rdx\n  ja 9f\n  cmpq $8, %r8\n  ja 9f\n"
+         "  stmxcsr 320(%rsp)\n  fnstcw 324(%rsp)\n  cld\n  fninit\n  movl $0x1f80, -8(%rsp)\n  ldmxcsr -8(%rsp)\n"
+         "  movabsq $0x5afec0de5afec000, %rax\n  xorl %r10d, %r10d\n"
+         "1:\n  movq %rax, (%rsp,%r10,8)\n  incq %rax\n  incq %r10\n  cmpq $40, %r10\n  jb 1b\n"
+         "  xorl %r10d, %r10d\n"
+         "2:\n  cmpq %rdx, %r10\n  jae 4f\n  movq (%rsi,%r10,8), %rax\n  btq %r10, %r9\n  jnc 3f\n"
+         "  movl %eax, %eax\n  movl $0xdead0000, %r11d\n  movl $0xcafe0000, %ebx\n  testl %eax, %eax\n  cmovsl %ebx, %r11d\n"
+         "  addl %r10d, %r11d\n  shlq $32, %r11\n  orq %r11, %rax\n"
+         "3:\n  movq %rax, 64(%rsp,%r10,8)\n  incq %r10\n  jmp 2b\n"
+         "4:\n  xorl %r10d, %r10d\n"
+         "5:\n  cmpq %r8, %r10\n  jae 6f\n  movq (%rcx,%r10,8), %rax\n  movq %rax, (%rsp,%r10,8)\n  incq %r10\n  jmp 5b\n"
+         "6:\n  xorl %eax, %eax\n  subq $6, %rdx\n  cmovbq %rax, %rdx\n"))
+
+  ;; Load every register and call. al holds the number of doubles, as variadic functions expect.
+  (def- x64-call () -> str
+    (cat (x64-copy) "  movabsq " (x64-value 11) ", %rbx\n  addq %rsi, %rbx\n"
+         (each (x64-saved) (lambda ((r i64)) -> str
+           (cat "  movabsq " (x64-value r) ", %r" (str r) "\n" (x64-count r "%rsi" (cat "%r" (str r))))))
+         "  movq %rdi, %r11\n  movabsq $0x5afec0de5afec000, %rax\n  movq %rax, %r10\n  orq %r8, %rax\n"
+         (rows 8 16 (lambda ((k i64)) -> str
+           (cat "  movq %r10, %xmm" (str k) "\n  punpcklqdq %xmm" (str k) ", %xmm" (str k) "\n")))
+         (rows 0 8 (lambda ((k i64)) -> str
+           (cat "  movq " (str (fx* k 8)) "(%rsp), %xmm" (str k) "\n  punpcklqdq %xmm8, %xmm" (str k) "\n")))
+         "  addq $64, %rsp\n  popq %rdi\n  popq %rsi\n  popq %rdx\n  popq %rcx\n  popq %r8\n  popq %r9\n"
+         "  movq %rsp, %rbp\n  call *%r11\n"))
+
+  ;; Check DF, the control bits of MXCSR, the x87 control word, that every x87 register is empty and that the top is 0. The
+  ;; words below rsp are free here. fnstenv stores the control word, the status word and the tags 4 bytes apart.
+  (def- x64-check-control () -> str
+    (cat "  pushfq\n  popq %rcx\n  testl $0x400, %ecx\n  jne 9f\n"
+         "  stmxcsr -8(%rsp)\n  movl -8(%rsp), %ecx\n  andl $0xffffffc0, %ecx\n  cmpl $0x1f80, %ecx\n  jne 9f\n"
+         "  fnstenv -40(%rsp)\n  movzwl -40(%rsp), %ecx\n  cmpl $0x37f, %ecx\n  jne 9f\n"
+         "  movzwl -36(%rsp), %ecx\n  testl $0x3800, %ecx\n  jne 9f\n"
+         "  movzwl -32(%rsp), %ecx\n  cmpl $0xffff, %ecx\n  jne 9f\n"))
+
+  ;; Check rsp and rbp against each other, the control state, the other registers, rsp and the saved words against the copy, and
+  ;; the words from the last argument to them. rsi gets the address of the copy from rbx, and the other registers have to
+  ;; confirm it before anything is read there.
+  (def- x64-check () -> str
+    (let ((same (lambda ((r i64)) -> str
+            (cat "  movabsq " (x64-value r) ", %rdx\n" (x64-count r "%rsi" "%rdx") "  cmpq %rdx, %r" (str r) "\n  jne 9f\n")))
+          (word (lambda ((k i64)) -> str
+            (cat "  movq " (str (fx+ 208 (fx* k 8))) "(%rsp), %rdx\n  cmpq %rdx, " (str (fx+ 16 (fx* k 8))) "(%rsi)\n"
+                 "  jne 9f\n"))))
+      (cat "  cmpq %rsp, %rbp\n  jne 9f\n" (x64-check-control)
+           "  movq %rbx, %rsi\n  movabsq " (x64-value 11) ", %rdx\n  subq %rdx, %rsi\n"
+           (each (x64-saved) same) "  cmpq %rsp, 8(%rsi)\n  jne 9f\n" (rows 0 10 word)
+           "  movq (%rsi), %rcx\n  cmpq $10, %rcx\n  ja 9f\n  movabsq $0x5afec0de5afec00e, %rdx\n"
+           "7:\n  leaq (%rdx,%rcx), %r8\n  cmpq %r8, (%rsp,%rcx,8)\n  jne 9f\n  incq %rcx\n  cmpq $26, %rcx\n  jb 7b\n"
+           "  fnclex\n  ldmxcsr 208(%rsp)\n  fldcw 212(%rsp)\n"
+           "  addq $216, %rsp\n  popq %r15\n  popq %r14\n  popq %r13\n  popq %r12\n  popq %rbx\n  popq %rbp\n  ret\n"
+           "9:\n  ud2\n")))
+
+  ;; cabi_fn(i): address i of the table of n functions, or 0. cabi_word: its argument, to turn a callback into a number.
+  (def- x64-table ((n i64)) -> str
+    (cat ".globl cabi_fn\ncabi_fn:\n  xorl %eax, %eax\n  cmpq $" (str n) ", %rdi\n  jae 1f\n  leaq .Lcabi_table(%rip), %rax\n"
+         "  movq (%rax,%rdi,8), %rax\n1:\n  ret\n.globl cabi_word\ncabi_word:\n  movq %rdi, %rax\n  ret\n"))
+
+  ;; ---- AArch64 Linux ----
+
+  ;; Store or load (op stp or ldp) x19 to x28 and d8 to d15 in the 144 bytes above the frame record at x29.
+  (def- a64-saved ((op str)) -> str
+    (let ((row (lambda ((bank str) (r i64) (off i64)) -> str
+            (cat "  " op " " bank (str r) ", " bank (str (fx+ r 1)) ", [x29, #" (str off) "]\n"))))
+      (cat (each (list 19 21 23 25 27) (lambda ((r i64)) -> str (row "x" r (fx- (fx* r 8) 136))))
+           (each (list 8 10 12 14) (lambda ((r i64)) -> str (row "d" r (fx+ (fx* r 8) 32)))))))
+  ;; Add to register dst, which holds the known value of register r, the address of the copy in register p. x20 gets the
+  ;; complement of the address, -p - 1.
+  (def- a64-count ((r i64) (p str) (dst str)) -> str
+    (if (fx= r 20) (cat "  sub " dst ", " dst ", " p "\n  sub " dst ", " dst ", #1\n")
+      (cat "  add " dst ", " dst ", " p "\n")))
+  ;; Point x1 at the copy and fill it: the number of stack arguments in x2, x29, and the 24 words from the frame record at x29
+  ;; to the return address into the host, which is in the frame record of the entry point.
+  (def- a64-copy () -> str
+    (cat "  sub x1, x1, #" (str (copy-bytes)) "\n  str x2, [x1]\n  str x29, [x1, #8]\n"
+         (rows 0 24 (lambda ((k i64)) -> str
+           (cat "  ldr x9, [x29, #" (str (fx* k 8)) "]\n  str x9, [x1, #" (str (fx+ 16 (fx* k 8))) "]\n")))))
+  ;; Load the junk word i, or the known value r of a callee-saved register, into dst. During the call x19 to x28 hold their
+  ;; value plus the address of the copy (x20 plus its complement instead).
+  (def- a64-junk ((dst str) (i i64)) -> str
+    (cat "  movz " dst ", #" (str (fx+ 49152 i)) "\n  movk " dst ", #0x5afe, lsl #16\n  movk " dst ", #0xc0de, lsl #32\n  movk "
+         dst ", #0x5afe, lsl #48\n"))
+  (def- a64-value ((dst str) (r i64)) -> str (cat "  movz " dst ", #0x5c5c, lsl #48\n  movk " dst ", #" (str r) "\n"))
+
+  ;; Entry point: call the function, turn its result into the declared one (fix), and fill registers from x9.
+  (def- a64-entry ((name str) (fix str) (junk str)) -> str
+    (cat ".globl " name "\n.p2align 2\n" name ":\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  bl .Lcabi_invoke\n" fix
+         (a64-junk "x9" 255) junk (rows 1 8 (lambda ((k i64)) -> str (cat "  mov x" (str k) ", x9\n  fmov d" (str k) ", x9\n")))
+         "  ldp x29, x30, [sp], #16\n  ret\n"))
+  (def- a64-entries () -> str
+    (cat (a64-entry "cabi_call_i64" "" "  fmov d0, x9\n") (a64-entry "cabi_call_i32" "  sxtw x0, w0\n" "  fmov d0, x9\n")
+         (a64-entry "cabi_call_f64" "" "  mov x0, x9\n")))
+
+  ;; invoke(fn, ints, n, doubles, m, mask): fill the block at sp and leave the number of stack arguments in x2. [x29, #160]
+  ;; keeps FPCR of the host.
+  (def- a64-build () -> str
+    (cat ".p2align 2\n.Lcabi_invoke:\n  stp x29, x30, [sp, #-176]!\n  mov x29, sp\n" (a64-saved "stp")
+         "  sub sp, sp, #320\n  cmp x2, #16\n  b.hi 9f\n  cmp x4, #8\n  b.hi 9f\n"
+         "  mrs x9, fpcr\n  stp x9, xzr, [x29, #160]\n  msr fpcr, xzr\n" (a64-junk "x9" 0)
+         "  mov x10, #0\n1:\n  str x9, [sp, x10, lsl #3]\n  add x9, x9, #1\n  add x10, x10, #1\n  cmp x10, #40\n  b.lo 1b\n"
+         "  add x12, sp, #64\n  mov x10, #0\n"
+         "2:\n  cmp x10, x2\n  b.hs 4f\n  ldr x9, [x1, x10, lsl #3]\n  lsr x11, x5, x10\n  tbz x11, #0, 3f\n"
+         "  movz w11, #0xdead, lsl #16\n  movz w13, #0xcafe, lsl #16\n  cmp w9, #0\n  csel w11, w13, w11, lt\n"
+         "  add w11, w11, w10\n  bfi x9, x11, #32, #32\n"
+         "3:\n  str x9, [x12, x10, lsl #3]\n  add x10, x10, #1\n  b 2b\n"
+         "4:\n  mov x10, #0\n"
+         "5:\n  cmp x10, x4\n  b.hs 6f\n  ldr x9, [x3, x10, lsl #3]\n  str x9, [sp, x10, lsl #3]\n  add x10, x10, #1\n  b 5b\n"
+         "6:\n  subs x2, x2, #8\n  csel x2, xzr, x2, lo\n"))
+
+  ;; Load every register but x18, which belongs to the platform, and call.
+  (def- a64-call () -> str
+    (cat (a64-copy) (rows 19 29 (lambda ((r i64)) -> str (cat (a64-value (cat "x" (str r)) r) (a64-count r "x1" (cat "x" (str r))))))
+         "  mov x16, x0\n"
+         (each (list 0 2 4 6) (lambda ((k i64)) -> str (cat "  ldp d" (str k) ", d" (str (fx+ k 1)) ", [sp], #16\n")))
+         (each (list 0 2 4 6) (lambda ((k i64)) -> str (cat "  ldp x" (str k) ", x" (str (fx+ k 1)) ", [sp], #16\n")))
+         (rows 8 16 (lambda ((r i64)) -> str (cat (a64-value "x9" (fx+ r 22)) "  fmov d" (str r) ", x9\n")))
+         (a64-junk "x9" 0) (rows 0 16 (lambda ((r i64)) -> str (cat "  mov v" (str r) ".d[1], x9\n")))
+         (rows 16 32 (lambda ((r i64)) -> str (cat "  dup v" (str r) ".2d, x9\n")))
+         (each (list 8 10 11 12 13 14 15 17) (lambda ((r i64)) -> str (cat "  mov x" (str r) ", x9\n")))
+         "  blr x16\n"))
+
+  ;; Check sp and x29 against each other, FPCR, the other registers, x29 and the saved words against the copy, and the words
+  ;; from the last argument to them. x10 gets the address of the copy from x19, and x20 to x28 have to confirm it before
+  ;; anything is read there.
+  (def- a64-check () -> str
+    (let ((same (lambda ((r i64)) -> str
+            (cat (a64-value "x9" r) (a64-count r "x10" "x9") "  cmp x" (str r) ", x9\n  b.ne 9f\n")))
+          (word (lambda ((k i64)) -> str
+            (cat "  ldr x11, [x29, #" (str (fx* k 8)) "]\n  ldr x12, [x10, #" (str (fx+ 16 (fx* k 8))) "]\n"
+                 "  cmp x11, x12\n  b.ne 9f\n"))))
+      (cat "  add x9, sp, #192\n  cmp x9, x29\n  b.ne 9f\n  mrs x9, fpcr\n  cbnz x9, 9f\n"
+           (a64-value "x9" 19) "  sub x10, x19, x9\n" (rows 20 29 same)
+           (rows 8 16 (lambda ((r i64)) -> str
+             (cat (a64-value "x9" (fx+ r 22)) "  fmov x11, d" (str r) "\n  cmp x11, x9\n  b.ne 9f\n")))
+           "  ldr x9, [x10, #8]\n  cmp x9, x29\n  b.ne 9f\n" (rows 0 24 word)
+           "  ldr x10, [x10]\n  cmp x10, #8\n  b.hi 9f\n" (a64-junk "x9" 16)
+           "7:\n  add x11, x9, x10\n  ldr x12, [sp, x10, lsl #3]\n  cmp x11, x12\n  b.ne 9f\n  add x10, x10, #1\n"
+           "  cmp x10, #24\n  b.lo 7b\n  ldr x9, [x29, #160]\n  msr fpcr, x9\n"
+           (a64-saved "ldp") "  mov sp, x29\n  ldp x29, x30, [sp], #176\n  ret\n9:\n  brk #1\n")))
+
+  (def- a64-table ((n i64)) -> str
+    (cat ".globl cabi_fn\n.p2align 2\ncabi_fn:\n  mov x9, x0\n  mov x0, #0\n  mov x10, #" (str n) "\n  cmp x9, x10\n  b.hs 1f\n"
+         "  adrp x10, .Lcabi_table\n  add x10, x10, :lo12:.Lcabi_table\n  ldr x0, [x10, x9, lsl #3]\n1:\n  ret\n"
+         ".globl cabi_word\ncabi_word:\n  ret\n"))
+
+  ;; ---- Text and host side ----
+
+  ;; Assembly of the caller for target, x86-64-linux or aarch64-linux, with the addresses of the C functions in names.
+  (def abi-caller-asm ((target str) (names (list str))) -> str
+    (let ((n (length names)))
+      (cat ".text\n"
+           (cond
+             ((equal target "x86-64-linux") (cat (x64-entries) (x64-build) (x64-call) (x64-check) (x64-table n)))
+             ((equal target "aarch64-linux") (cat (a64-entries) (a64-build) (a64-call) (a64-check) (a64-table n)))
+             (t (error (cat "no C ABI caller for target " target))))
+           ".section .data.rel.ro,\"aw\",%progbits\n.p2align 3\n.Lcabi_table:\n" (quads names)
+           ".section .note.GNU-stack,\"\",%progbits\n")))
+  (def- quads ((names (list str))) -> str (if (null names) "" (cat "  .quad " (car names) "\n" (quads (cdr names)))))
+
+  ;; Position of name in names. An unknown name is an error.
+  (def abi-index ((names (list str)) (name str)) -> i64 (index-from names name 0))
+  (def- index-from ((names (list str)) (name str) (i i64)) -> i64
+    (cond ((null names) (error (cat "not in the C ABI caller's table: " name)))
+          ((equal (car names) name) i)
+          (t (index-from (cdr names) name (fx+ i 1)))))
+
+  ;; ---- Types ----
+
+  ;; Smallest and largest value of C type ty if it travels in an integer register, or nil.
+  (def- int-range ((ty sym)) -> (? (pair int int))
+    (cond ((eq ty 'i64) (cons -9223372036854775808 9223372036854775807))
+          ((or (eq ty 'u64) (eq ty 'ptr)) (cons 0 18446744073709551615))
+          ((eq ty 'i32) (cons -2147483648 2147483647))
+          ((eq ty 'u32) (cons 0 4294967295))
+          ((eq ty 'bool) (cons 0 1))
+          (t nil)))
+  (def- float-type? ((ty sym)) -> bool (or (eq ty 'f64) (eq ty 'f32)))
+  (def- refuse ((what str)) -> bool (error (cat "C ABI caller: " what)))
+
+  ;; Whether v is finite and its magnitude exceeds the largest f32. False for infinities and NaN.
+  (def- beyond-f32? ((v f64)) -> bool
+    (let ((size (if (f64< v 0.0) (f64- 0.0 v) v)))
+      (and (f64> size 3.4028234663852886e38) (not (f64> size 1.7976931348623157e308)))))
+
+  ;; The word for argument k, value v of type ty. For a bool, bits 8 to 31 are junk already, and cabi_call_* adds the rest. The
+  ;; upper half of an f32 is junk. Its value is rounded, as C does with a double, after the range check.
+  (def- arg-word ((k i64) (ty sym) (v num)) -> int
+    (let ((range (int-range ty)) (at (cat " (argument " (str (fx+ k 1)) ")")))
+      (cond
+        ((float-type? ty)
+         (if (and (f64p v) (not (and (eq ty 'f32) (beyond-f32? v))))
+           (if (eq ty 'f64) (f64->bits v) (+ (f64->f32-bits v) (* 4294967296 (+ 3735879680 k))))
+           (progn (refuse (cat (str v) " is no value of type " (str ty) at)) 0)))
+        ((null range) (refuse (cat "unsupported argument type " (str ty) at)) 0)
+        ((and (integerp v) (<= (car range) v) (<= v (cdr range))) (if (eq ty 'bool) (+ v 2779096320) v))
+        (t (refuse (cat (str v) " is no value of type " (str ty) at)) 0))))
+
+  ;; Arguments for cabi_call_*: the integer words and then the floating point words, how many there are of each, and the mask
+  ;; of integers of at most 32 bits.
+  (struct AbiArgs (words (list int)) (ints i64) (floats i64) (dirty i64))
+  ;; Check and convert args, which have the C types in types.
+  (def abi-args ((types (list sym)) (args (list num))) -> AbiArgs
+    (progn
+      (if (fx= (length types) (length args)) t
+        (refuse (cat (str (length args)) " arguments for " (str (length types)) " types")))
+      (args-from types args 0 nil nil 0)))
+  (def- args-from ((types (list sym)) (args (list num)) (k i64) (ints (list int)) (floats (list int)) (dirty i64)) -> AbiArgs
+    (if (null types)
+      (let ((n (length ints)) (m (length floats)))
+        (if (fx> n 16) (refuse (cat (str n) " integer arguments, but at most 16 are supported")) t)
+        (if (fx> m 8) (refuse (cat (str m) " floating point arguments, but at most 8 are supported")) t)
+        (make-AbiArgs (append (reverse ints) (reverse floats)) n m dirty))
+      (let* ((ty (car types)) (w (arg-word k ty (car args))))
+        (if (float-type? ty) (args-from (cdr types) (cdr args) (fx+ k 1) ints (cons w floats) dirty)
+          (args-from (cdr types) (cdr args) (fx+ k 1) (cons w ints) floats
+                     (if (member ty (list 'i32 'u32 'bool)) (fxor dirty (fxshl 1 (fxand (length ints) 31))) dirty))))))
+
+  ;; Check result type ty, and tell whether the result is in a floating point register.
+  (def abi-return-type ((ty sym)) -> bool
+    (cond ((float-type? ty) t)
+          ((or (eq ty 'void) (not (null (int-range ty)))) nil)
+          (t (refuse (cat "unsupported result type " (str ty))))))
+  ;; The value of type ty in the 64 bits of a result register. Only the bits of the type count. void gives 0.
+  (def abi-result ((ty sym) (raw int)) -> num
+    (let* ((word (mod raw 18446744073709551616)) (low (mod word 4294967296)) (low8 (mod word 256)))
+      (cond ((eq ty 'void) 0)
+            ((eq ty 'i64) (if (< word 9223372036854775808) word (- word 18446744073709551616)))
+            ((or (eq ty 'u64) (eq ty 'ptr)) word)
+            ((eq ty 'i32) (if (< low 2147483648) low (- low 4294967296)))
+            ((eq ty 'u32) low)
+            ((eq ty 'bool) (if (< low8 2) low8 (progn (refuse (cat "the function returned a bool of " (str low8))) 0)))
+            ((eq ty 'f64) (bits->f64 word))
+            ((eq ty 'f32) (f32-bits->f64 low))
+            (t (refuse (cat "unsupported result type " (str ty))) 0))))
+
+  ;; ints, after a check that each of them that dirty declares as 32 bits wide is an i32 or a u32.
+  (def abi-narrow ((ints (list int)) (dirty i64)) -> (list int)
+    (progn (narrow-from ints 0 dirty) ints))
+  (def- narrow-from ((ints (list int)) (k i64) (dirty i64)) -> bool
+    (cond ((or (null ints) (fx> k 15)) t)
+          ((or (fx= (fxand (fxshr dirty k) 1) 0) (and (<= -2147483648 (car ints)) (<= (car ints) 4294967295)))
+           (narrow-from (cdr ints) (fx+ k 1) dirty))
+          (t (refuse (cat (str (car ints)) " has more than 32 bits (argument " (str (fx+ k 1)) ")")))))
+
+  ;; Address of the words of ints and then those of doubles, in a buffer that has room for the caller's copy before them, as
+  ;; cabi_call_* require. Integers may be anything from -2^63 to 2^64 - 1.
+  (def abi-block ((ints (list int)) (doubles (list f64))) -> int !ffi
+    (let ((p (+ (ffi-alloc-buf (block-size ints doubles)) (copy-bytes))))
+      (put-doubles! (put-ints! p ints) doubles)
+      p))
+  (def- block-size ((ints (list int)) (doubles (list f64))) -> i64
+    (fx+ (copy-bytes) (fx+ 8 (fx* 8 (fx+ (length ints) (length doubles))))))
+  (def- put-ints! ((p int) (vs (list int))) -> int !ffi
+    (if (null vs) p
+      (progn (if (< (car vs) 0) (ffi-write-i64 p 0 (car vs)) (ffi-write-u64 p 0 (car vs)))
+             (put-ints! (+ p 8) (cdr vs)))))
+  (def- put-doubles! ((p int) (vs (list f64))) -> int !ffi
+    (if (null vs) p (progn (ffi-write-f64 p 0 (car vs)) (put-doubles! (+ p 8) (cdr vs)))))
+  ;; Free the buffer whose words abi-block put at p, of the same lists.
+  (def abi-free ((p int) (ints (list int)) (doubles (list f64))) -> bool !ffi
+    (progn (ffi-free-buf (- p (copy-bytes)) (block-size ints doubles)) t))
+
+  ;; Declares the assembly functions in a host program, and defines abi-call, abi-call-i64, abi-call-i32, abi-call-f64 and
+  ;; abi-fn. Here they would stop every script that imports this module, since only linked programs may have C functions. A
+  ;; direct call of cabi_call_* needs 256 writable bytes before ints that no other call in flight uses.
+  (defmacro abi-caller-externs ()
+    `(progn
+       (extern-c cabi-call-i64 "cabi_call_i64"
+         ((fn c-ptr) (ints c-ptr) (n i64) (doubles c-ptr) (m i64) (dirty i64)) -> i64)
+       (extern-c cabi-call-i32 "cabi_call_i32"
+         ((fn c-ptr) (ints c-ptr) (n i64) (doubles c-ptr) (m i64) (dirty i64)) -> i64)
+       (extern-c cabi-call-f64 "cabi_call_f64"
+         ((fn c-ptr) (ints c-ptr) (n i64) (doubles c-ptr) (m i64) (dirty i64)) -> f64)
+       (extern-c cabi-fn "cabi_fn" ((i i64)) -> c-ptr)
+       (def abi-fn ((names (list str)) (name str)) -> int !ffi (cabi-fn (abi-index names name)))
+       (def abi-call ((fn int) (ret sym) (types (list sym)) (args (list num))) -> num !ffi
+         (let* ((float (abi-return-type ret)) (a (abi-args types args)) (words (AbiArgs-words a)) (n (AbiArgs-ints a))
+                (p (abi-block words nil)) (q (+ p (fx* 8 n))) (m (AbiArgs-floats a)) (dirty (AbiArgs-dirty a))
+                (raw (if float (f64->bits (cabi-call-f64 fn p n q m dirty)) (cabi-call-i64 fn p n q m dirty))))
+           (abi-free p words nil)
+           (abi-result ret raw)))
+       (def abi-call-i64 ((fn int) (ints (list int)) (doubles (list f64)) (dirty i64)) -> int !ffi
+         (let* ((p (abi-block (abi-narrow ints dirty) doubles)) (n (length ints))
+                (r (cabi-call-i64 fn p n (+ p (fx* 8 n)) (length doubles) dirty)))
+           (abi-free p ints doubles)
+           r))
+       (def abi-call-i32 ((fn int) (ints (list int)) (doubles (list f64)) (dirty i64)) -> int !ffi
+         (let* ((p (abi-block (abi-narrow ints dirty) doubles)) (n (length ints))
+                (r (cabi-call-i32 fn p n (+ p (fx* 8 n)) (length doubles) dirty)))
+           (abi-free p ints doubles)
+           r))
+       (def abi-call-f64 ((fn int) (ints (list int)) (doubles (list f64)) (dirty i64)) -> f64 !ffi
+         (let* ((p (abi-block (abi-narrow ints dirty) doubles)) (n (length ints))
+                (r (cabi-call-f64 fn p n (+ p (fx* 8 n)) (length doubles) dirty)))
+           (abi-free p ints doubles)
+           r))))
+)
