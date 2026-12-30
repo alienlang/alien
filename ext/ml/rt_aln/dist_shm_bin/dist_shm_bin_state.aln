@@ -11,7 +11,7 @@
     reply-value reply-cookie Step make-Step step-state step-status step-value
     new-registry open-session gate lookup? fatal? poison
     call! teardown-call! capture! shm-init! shm-mark-closed! shm-cleanup!
-    owned-add owned-remove owned-clear
+    owned-add owned-remove owned-clear staged-into-part
     invalid foreign stale poisoned capturing mismatch aborted malformed fallback)
 
   ;; Status zero is success. The CUDA adapter reports raw CUresult values.
@@ -105,6 +105,92 @@
       st (put st 'owned (del (get st 'owned) h))))
   ;; Clears the set. Cleanup calls this after it frees every live handle.
   (def owned-clear ((st map)) -> map (put st 'owned (map)))
+  ;; Records one UPLOAD_MULTI_INTO_ARENA part in the session ledger.
+  ;; The driver presents the identity it verified for this part: the
+  ;; arena ticket, the CUDA stream (exactly 0 on a CPU session, where
+  ;; the daemon compares no stream), and the live target handles in
+  ;; descriptor order, one per tensor. A handle names its slot and
+  ;; generation, so a freed-and-reused target reads as a different
+  ;; handle and a dead one cannot be presented as live at all. The
+  ;; ledger keeps that whole identity beside the geometry, because
+  ;; geometry alone cannot tell two frames apart: the daemon accepts
+  ;; a continuation only when ticket, stream, target set, tensor
+  ;; count and frame size all match the stage in hand, and this checks
+  ;; exactly that. The descriptor table ends at 8 plus 32 per tensor,
+  ;; done starts there, and the last part of the stage in hand clears
+  ;; it. The bounds are the daemon's own, 1..256 distinct targets in a
+  ;; frame of at most 64 MiB whose table fits, a nonzero u64 ticket
+  ;; and a u64 stream. A part that does not continue the stage in
+  ;; hand -- another ticket, stream or target with the very same
+  ;; geometry, another table or size, a upto that repeats or moves
+  ;; backwards, an invalid frame, even a final part of some other
+  ;; frame -- is the daemon's mismatch: it aborts the old stage first,
+  ;; so a table-only stage simply gives way to a valid new frame,
+  ;; while a stage that queued tensor bytes poisons the session and
+  ;; the new part is never recorded.
+  (def staged-into-part ((st map) (ticket int) (stream int) (targets vec)
+                         (count int) (size int) (upto int)) -> map
+    (let ((copied (staged-part-targets st ticket stream targets count size upto))
+          (old (get st 'staged)))
+      (cond ((not (mapp old))
+             (if copied (staged-fresh st ticket stream copied count size upto) st))
+        ((and copied (staged-matches? old ticket stream copied count size upto))
+         (if (= upto size)
+           (put st 'staged nil)
+           (put st 'staged (put old 'done upto))))
+        ((> (get old 'done) (get old 'table))
+         (put (poison st (poisoned)) 'staged nil))
+        (copied (staged-fresh st ticket stream copied count size upto))
+        (t (put st 'staged nil)))))
+  ;; The daemon's continuation match, whole: exact frame identity and
+  ;; geometry, with a upto that moves done forward. A upto equal to
+  ;; done matches only at the frame end, as the compiled matcher
+  ;; allows it, and the in-place flag needs no check because this
+  ;; ledger holds in-place stages and no others.
+  (def- staged-matches? ((old map) (ticket int) (stream int) (targets list)
+                         (count int) (size int) (upto int)) -> bool
+    (and (= (get old 'ticket) ticket) (= (get old 'stream) stream)
+         (equal (get old 'targets) targets) (= (get old 'count) count)
+         (= (get old 'size) size)
+         (or (> upto (get old 'done))
+             (and (= upto (get old 'done)) (= upto size)))))
+  ;; A valid part's targets as a private list, or nil when the part
+  ;; falls outside the daemon's bounds. Copying matters: the caller
+  ;; keeps its vector, and a later write into it must never rewrite
+  ;; the identity this ledger recorded.
+  (def- staged-part-targets ((st map) (ticket int) (stream int) (targets vec)
+                             (count int) (size int) (upto int)) -> any
+    (let ((table (+ 8 (* 32 count))))
+      (if (or (not (c/handle? ticket)) (not (c/word? stream))
+              (and (not (get st 'is-cuda)) (not (= stream 0)))
+              (< count 1) (> count 256) (not (= (len targets) count))
+              (< size table) (> size 67108864) (< upto 0) (> upto size))
+        nil
+        (staged-targets-loop targets 0 count nil (map)))))
+  ;; One target per step, each a live handle no earlier descriptor
+  ;; already named, newest first until the walk ends and turns around.
+  (def- staged-targets-loop ((targets vec) (i int) (count int)
+                             (acc list) (seen map)) -> any
+    (if (= i count)
+      (reverse acc)
+      (let ((h (at targets (c/index i))))
+        (if (or (not (c/handle? h)) (has seen h))
+          nil
+          (staged-targets-loop targets (+ i 1) count (cons h acc)
+            (put seen h t))))))
+  ;; A first part, or the frame that replaced a clean stage. The stage
+  ;; records done at its table or the upto past it, whichever is
+  ;; further, because the daemon starts done at the table and only a
+  ;; copy past it moves it. A part that already carries the whole
+  ;; frame leaves nothing staged.
+  (def- staged-fresh ((st map) (ticket int) (stream int) (targets list)
+                      (count int) (size int) (upto int)) -> map
+    (let ((table (+ 8 (* 32 count))))
+      (if (= upto size)
+        (put st 'staged nil)
+        (put st 'staged
+          (map 'ticket ticket 'stream stream 'targets targets 'count count
+            'table table 'size size 'done (if (> upto table) upto table))))))
   ;; Drops the handle from the set when a tensor-free call succeeded.
   (def- after-free ((r Step) (tag sym) (args vec)) -> Step
     (if (and (eq tag 'tensor-free) (= (step-status r) 0) (= (len args) 1))
@@ -125,17 +211,22 @@
     (if (not (primitive-operands? tag args))
       (make-Step st (invalid) nil)
       (after-free (received st (shm-call d (get st 'cookie) tag args)) tag args)))
-  ;; Live capture observation. A 900 reply refuses cleanly as capturing.
-  ;; A fatal reply poisons through the shared boundary and never retries.
+  ;; Live capture observation. A 900 reply refuses cleanly as
+  ;; capturing. A fatal reply poisons through the shared boundary and
+  ;; never retries, keeping the first cause. Poison does not block the
+  ;; observation itself, because the bulk update handler reads the
+  ;; capture flag before it reads poison, so a poisoned session still
+  ;; has to answer whether a graph capture is open. Only a closed
+  ;; session refuses, without a driver call.
   (def (capture! d !e :where (ShmBinDriver d !e)) ((d d) (st map)) -> Step !e
-    (let ((rc (gate st (get st 'id) nil)))
-      (cond ((not (= rc 0)) (make-Step st rc nil))
-        (t (let* ((r (received st (capture-state d (get st 'cookie))))
-                 (rs (step-status r)) (v (step-value r)))
-             (cond ((= rs 900) (make-Step (step-state r) (capturing) nil))
-               ((not (= rs 0)) r)
-               ((not (equal v 0)) (make-Step (step-state r) (capturing) nil))
-               (t (make-Step (step-state r) 0 nil))))))))
+    (if (get st 'closed)
+      (make-Step st (stale) nil)
+      (let* ((r (received st (capture-state d (get st 'cookie))))
+             (rs (step-status r)) (v (step-value r)))
+        (cond ((= rs 900) (make-Step (step-state r) (capturing) nil))
+          ((not (= rs 0)) r)
+          ((not (equal v 0)) (make-Step (step-state r) (capturing) nil))
+          (t (make-Step (step-state r) 0 nil))))))
   ;; Mark closed: the response echo keeps its low bits and gains the closed
   ;; bit. A later publish preserves both, see serve publish.
   (def shm-mark-closed! ((st map)) -> map

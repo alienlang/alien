@@ -8,17 +8,30 @@
   (import dist_shm_bin_codec :as c)
   (import dist_shm_bin_state :as s)
   (export stage-guard! upload! download! bulk! text-step! abort-note!
-    bulk-ok-str bulk-chain! free-request-handle request-id verb-start)
+    bulk-ok-str bulk-chain! free-request-handle request-id verb-start
+    v1-stamped? sep? header-info)
 
-  ;; A staged bulk update is abandoned by any binary frame. The session
-  ;; poisons so later reads cannot see torn targets. No driver call.
+  ;; A staged in-place update is abandoned by every verb except its own
+  ;; continuation, exactly as the daemon classifies the guard: only the
+  ;; exact UPLOAD_MULTI_INTO_ARENA token keeps the stage, while binary
+  ;; frames, SHUTDOWN and a malformed verb (passed as "") all abort it.
+  ;; Only a stage that got past its descriptor table poisons the
+  ;; session, because the daemon copies frame bytes [done, upto) into
+  ;; their targets and its queued flag is set exactly when one such
+  ;; copy started. The table itself moves no tensor byte, and every
+  ;; payload starts at the table end, so done past the table is that
+  ;; flag. A table-only stage therefore drops cleanly and the frame
+  ;; runs on. No driver call either way.
   (def (stage-guard! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (verb str)) -> s/Step !e
-    (if (get st 'staged)
-      (s/make-Step (put (put st 'staged nil) 'cause
-        (if (= (get st 'cause) 0) (s/poisoned) (get st 'cause)))
-        (s/poisoned) nil)
-      (s/make-Step st 0 nil)))
+    (let ((stage (get st 'staged)))
+      (cond ((or (not (mapp stage)) (equal verb "UPLOAD_MULTI_INTO_ARENA"))
+             (s/make-Step st 0 nil))
+        ((> (get stage 'done) (get stage 'table))
+         (s/make-Step (put (put st 'staged nil) 'cause
+           (if (= (get st 'cause) 0) (s/poisoned) (get st 'cause)))
+           (s/poisoned) nil))
+        (t (s/make-Step (put st 'staged nil) 0 nil)))))
   (def- poisoned-err ((resp-cap int)) -> str
     (c/write-text "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n" resp-cap))
   (def- capture-upload-err ((resp-cap int)) -> str
@@ -210,43 +223,57 @@
       (cat acc "\n")
       (bulk-ok-loop handles (+ i 1) (cat acc " " (str (at handles (c/index i)))))))
   ;; Bulk-into runs the frame update. A chained line runs only after ok.
-  ;; The staged guard and the capture check run before any update.
+  ;; Every 0x03 frame abandons a staged update first, as the daemon does
+  ;; in each of its three branches, but that abandonment is not itself
+  ;; the reply. A bad header still reads ERR_PARSE, a chain-only frame
+  ;; still hands its line to the serve step (where a stamped SHUTDOWN
+  ;; closes even when queued bytes poisoned it, exactly as
+  ;; handle_line lets it past the poison gate), and a frame with bytes
+  ;; to update runs the update handler's own order in full: capture
+  ;; first, then poison, then the frame size bounds. A capturing
+  ;; session therefore reads ERR_CAPTURE even when the stage it just
+  ;; abandoned, or an earlier fault, poisoned it.
   (def (bulk! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (head str) (req-bytes str)) -> s/Step !e
     (let* ((resp-cap (get st 'resp-cap))
-           (g (stage-guard! d st "SHM_BIN_BULK_INTO")))
-      (if (not (= (s/step-status g) 0))
-        (s/make-Step (s/step-state g) (s/step-status g) (poisoned-err resp-cap))
-        (bulk-after-guard! d (s/step-state g) head req-bytes resp-cap))))
-  (def- (bulk-after-guard! d !e :where (s/ShmBinDriver d !e))
-    ((d d) (st map) (head str) (req-bytes str) (resp-cap int)) -> s/Step !e
-    (if (not (= (get st 'cause) 0))
-      (s/make-Step st (s/poisoned) (poisoned-err resp-cap))
-      (let ((chk (c/check-bulk head (len req-bytes))))
-        (cond ((< (c/bulkchk-code chk) 0)
-               (s/make-Step st (s/invalid)
-                 (c/write-text
-                   (if (= (c/bulkchk-code chk) -2)
-                     "ERR 0 0 ERR_PARSE empty binary bulk frame\n"
-                     "ERR 0 0 ERR_PARSE invalid binary bulk header\n")
-                   resp-cap)))
-          ((= (c/bulkchk-code chk) 1)
-           (bulk-chain-only! d st chk req-bytes resp-cap))
-          (t (bulk-frame! d st chk req-bytes resp-cap))))))
+           (chk (c/check-bulk head (len req-bytes)))
+           (next (s/step-state (stage-guard! d st "SHM_BIN_BULK_INTO"))))
+      (cond ((< (c/bulkchk-code chk) 0)
+             (s/make-Step next (s/invalid)
+               (c/write-text
+                 (if (= (c/bulkchk-code chk) -2)
+                   "ERR 0 0 ERR_PARSE empty binary bulk frame\n"
+                   "ERR 0 0 ERR_PARSE invalid binary bulk header\n")
+                 resp-cap)))
+        ((= (c/bulkchk-code chk) 1)
+         (bulk-chain-only! d next chk req-bytes resp-cap))
+        (t (bulk-frame! d next chk req-bytes resp-cap)))))
   ;; Chain-only bulk (0x03 with frame length zero) runs no update. Like the
   ;; daemon it runs only the stage guard above and then dispatches the chained
-  ;; line, even while capturing: no bulk capture refusal and no abort.
+  ;; line, even while capturing and even when the guard just poisoned the
+  ;; session: no bulk capture refusal and no abort. The serve step owns
+  ;; what that line earns, so the poisoned state travels with the chain.
   (def- (bulk-chain-only! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (chk c/BulkChk) (req-bytes str) (resp-cap int)) -> s/Step !e
     (s/make-Step st 0
       (map 'handles (vec) 'chain (sub req-bytes (c/index (c/bin-hdr)) (c/index (len req-bytes)))
         'append-out (c/bulkchk-append-out chk) 'ok t)))
+  ;; The update half, in the daemon handler's order. Capture refuses
+  ;; before poison is even read, poison refuses before the size, and a
+  ;; frame outside 8..256 KiB never reaches the driver, so a truncated
+  ;; or oversized frame cannot buy a copy and its chained line never
+  ;; runs. Only then does the driver parse the descriptor table.
   (def- (bulk-frame! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (chk c/BulkChk) (req-bytes str) (resp-cap int)) -> s/Step !e
     (let ((cap (bulk-capture! d st resp-cap)))
-      (if (not (= (s/step-status cap) 0))
-        cap
-        (bulk-frame-checked! d (s/step-state cap) chk req-bytes resp-cap))))
+      (cond ((not (= (s/step-status cap) 0)) cap)
+        ((not (= (get (s/step-state cap) 'cause) 0))
+         (s/make-Step (s/step-state cap) (s/poisoned) (poisoned-err resp-cap)))
+        ((or (< (c/bulkchk-flen chk) 8) (> (c/bulkchk-flen chk) 262144))
+         (s/make-Step (s/step-state cap) (s/invalid)
+           (c/write-text "ERR 0 0 ERR_INVALID_ARG binary bulk frame size\n"
+             resp-cap)))
+        (t (bulk-frame-checked! d (s/step-state cap) chk req-bytes resp-cap)))))
   ;; Bulk update failure line: the driver's own wording when it carries one,
   ;; else the C daemon's string for the failure kind, clipped to the cap.
   (def- bulk-failure-err ((st map) (status int) (v any) (resp-cap int)) -> str
@@ -283,46 +310,116 @@
                 (next (+ (* acc 10) d)))
            (if (> next 18446744073709551615) (cons 0 0)
              (scan-dec-at line (+ i 1) next (+ cnt 1)))))))
-  ;; Index where the verb starts, past an optional "V1 <id> " prefix. The
-  ;; wire stamps every text line with its version and request id, so the
-  ;; strip keeps the "V1 1 FREE 101" form and the bare "FREE 101" form
-  ;; reaching the same parse. A "V1 " with no decimal id before the end is
-  ;; not a well-formed request, so the index is -1 and no verb can match.
-  (def verb-start ((line str)) -> int
-    (if (and (>= (len line) 3) (equal (sub line 0 3) "V1 "))
-      (let* ((id (scan-dec line 3)) (end (+ 3 (cdr id))))
-        (if (or (= (cdr id) 0) (>= end (len line)) (not (= (byte line (c/index end)) 32)))
-          -1
-          (+ end 1)))
-      0))
-  ;; True when only spaces and the line end follow index i.
-  (def- only-space-tail ((line str) (i int)) -> bool
-    (if (>= i (len line)) t
-      (let ((b (byte line (c/index i))))
-        (and (or (= b 32) (= b 10)) (only-space-tail line (+ i 1))))))
+  ;; Header tokenization mirrors w7rt_parse_header3, the compiled leaf
+  ;; handle_line in alien_ml_rt.c calls before any verb work. Spaces and
+  ;; tabs are the only separators, in runs of any length, before V1 and
+  ;; between every token. A NUL ends the token and the line with it, as
+  ;; the leaf stops there, so a direct caller who never ran text
+  ;; validation still reads the daemon's header. Every other byte, a
+  ;; vertical tab or form feed included, stays inside its token, so
+  ;; "SHUTDOWN" plus a vertical tab is one nine-byte verb the daemon
+  ;; refuses, never a shutdown.
+  (def sep? ((b int)) -> bool (or (= b 32) (= b 9)))
+  ;; Logical line end with one trailing LF dropped, as text validation
+  ;; does before dispatch. An embedded LF stays a token byte here, and
+  ;; validation refuses such a line before this parse ever runs on it.
+  (def- line-end ((line str)) -> int
+    (if (and (> (len line) 0) (= (byte line (c/index (- (len line) 1))) 10))
+      (- (len line) 1) (len line)))
+  ;; Index of the first token byte at or after i, or the line end.
+  (def- skip-seps ((line str) (i int) (end int)) -> int
+    (if (and (< i end) (sep? (byte line (c/index i))))
+      (skip-seps line (+ i 1) end) i))
+  ;; Index of the first separator or NUL at or after i, or the line end.
+  (def- tok-end ((line str) (i int) (end int)) -> int
+    (if (and (< i end) (not (sep? (byte line (c/index i))))
+             (not (= (byte line (c/index i)) 0)))
+      (tok-end line (+ i 1) end) i))
+  ;; True where the daemon's line has ended: the line end itself, or a
+  ;; NUL, which the leaf never scans past.
+  (def- line-over? ((line str) (i int) (end int)) -> bool
+    (or (>= i end) (= (byte line (c/index i)) 0)))
+  ;; True when the whole token line[a..b) is exactly tok.
+  (def- tok-is ((line str) (a int) (b int) (tok str)) -> bool
+    (and (= (- b a) (len tok)) (equal (sub line (c/index a) (c/index b)) tok)))
+  ;; A V1 first token that is not a well-formed header. The verb index
+  ;; is -1, so no verb can match and no id echoes. The error class is
+  ;; the daemon's: 'expected when it could not read three tokens at
+  ;; all, 'invalid only once a verb token follows a bad request id.
+  (def- bad-header ((err sym)) -> map
+    (map 'stamped nil 'verb-at -1 'id 0 'err err))
+  ;; The rest of a header whose first token was V1 and ended at a1. The
+  ;; daemon needs a separator after V1, a whole-token u64 request id, a
+  ;; separator after the id, and a nonempty verb token. A bad, signed,
+  ;; or oversized id token is refused whole, never read by its digits,
+  ;; and the verb token is located before the id is judged, because a
+  ;; bad id with nothing after it still reads as a missing header.
+  (def- v1-header ((line str) (end int) (a1 int)) -> map
+    (if (line-over? line a1 end)
+      (bad-header 'expected)
+      (let ((b0 (skip-seps line a1 end)))
+        (if (line-over? line b0 end)
+          (bad-header 'expected)
+          (let ((b1 (tok-end line b0 end)))
+            (if (line-over? line b1 end)
+              (bad-header 'expected)
+              (let ((c0 (skip-seps line b1 end)) (id (scan-dec line b0)))
+                (cond ((line-over? line c0 end) (bad-header 'expected))
+                  ((not (= (cdr id) (- b1 b0))) (bad-header 'invalid))
+                  (t (map 'stamped t 'verb-at c0 'id (car id) 'err 'none))))))))))
+  ;; The one header parse every caller shares, live and gated alike:
+  ;; stamped says the line carried a well-formed "V1 <id>" header,
+  ;; verb-at is the verb token index (the first token of a bare line,
+  ;; -1 for a malformed V1 header), id is the request id when stamped,
+  ;; and err is 'none, 'expected or 'invalid in the daemon's own order.
+  ;; A bare or empty line is 'expected however many tokens it holds,
+  ;; while its verb-at still names its first token for the bare checks.
+  ;; The verb token itself is never scanned or copied here, so even a
+  ;; verb as long as the request cap costs only the first two tokens,
+  ;; and every scan moves one index forward without slicing.
+  (def header-info ((line str)) -> map
+    (let* ((end (line-end line)) (a0 (skip-seps line 0 end)))
+      (if (line-over? line a0 end)
+        (map 'stamped nil 'verb-at a0 'id 0 'err 'expected)
+        (let ((a1 (tok-end line a0 end)))
+          (if (tok-is line a0 a1 "V1")
+            (v1-header line end a1)
+            (map 'stamped nil 'verb-at a0 'id 0 'err 'expected))))))
+  ;; Index where the verb starts, past an optional "V1 <id>" header in
+  ;; any spacing the daemon accepts. A bare line keeps reaching the same
+  ;; parse, past its own leading separators, and a malformed V1 header
+  ;; gives -1 so no verb can match it.
+  (def verb-start ((line str)) -> int (get (header-info line) 'verb-at))
+  ;; True only for a well-formed stamped header. Bare lines and
+  ;; malformed V1 headers are both unstamped here, and verb-start
+  ;; separates them: a bare line has a token index, a bad header -1.
+  (def v1-stamped? ((line str)) -> bool (get (header-info line) 'stamped))
   ;; The handle of a "FREE <handle>" request at start, 0 when the line is
-  ;; not one. Exactly one decimal handle must follow and nothing else may
-  ;; follow it but spaces or the line end.
+  ;; not one. The daemon splits the rest after the verb token on the same
+  ;; separators and takes exactly one whole-token u64, so tabs and runs
+  ;; of spaces around the handle parse, while an extra token, a control
+  ;; byte in the handle, or an oversized handle all refuse.
   (def- free-handle-at ((line str) (start int)) -> int
-    (if (or (< (- (len line) start) 6)
-            (not (equal (sub line (c/index start) (c/index (+ start 5))) "FREE ")))
-      0
-      (let ((h (scan-dec line (+ start 5))))
-        (if (or (= (cdr h) 0) (not (only-space-tail line (+ (+ start 5) (cdr h)))))
-          0
-          (car h)))))
+    (let* ((end (line-end line)) (vend (tok-end line start end)))
+      (if (or (not (tok-is line start vend "FREE")) (line-over? line vend end))
+        0
+        (let ((h0 (skip-seps line vend end)))
+          (if (line-over? line h0 end)
+            0
+            (let* ((h1 (tok-end line h0 end)) (h (scan-dec line h0)))
+              (if (or (not (line-over? line (skip-seps line h1 end) end))
+                      (not (= (cdr h) (- h1 h0))))
+                0 (car h))))))))
   ;; The handle of a well-formed FREE request line, 0 when the line is not
   ;; one. A refused or malformed FREE never names a handle here, so pruning
   ;; can never fire on a request the driver refused.
   (def free-request-handle ((line str)) -> int
     (let ((start (verb-start line)))
       (if (< start 0) 0 (free-handle-at line start))))
-  ;; The request id of a "V1 <id> <verb>" line, 0 when there is none. The
-  ;; reply shapes that echo the id (SHUTDOWN's BYE) use this.
-  (def request-id ((line str)) -> int
-    (if (and (>= (len line) 3) (equal (sub line 0 3) "V1 "))
-      (car (scan-dec line 3))
-      0))
+  ;; The request id of a well-formed "V1 <id> <verb>" line, 0 when there
+  ;; is none. The reply shapes that echo the id (SHUTDOWN's BYE) use
+  ;; this, so an id token with trailing letters can never echo its digits.
+  (def request-id ((line str)) -> int (get (header-info line) 'id))
   ;; True for a driver's OK reply line. A refused FREE answers with an ERR
   ;; line, and an empty reply names no success either.
   (def- ok-reply? ((reply any)) -> bool

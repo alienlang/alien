@@ -45,28 +45,36 @@
   ;; Binary frames never reach the verb checks below.
   (def- frame-is-text ((head str) (req-bytes str)) -> bool
     (or (= (len req-bytes) 0) (not (member (byte head 0) (list 1 2 3)))))
-  ;; True when the clean form of a text frame is a "V1 <id> SHUTDOWN" line.
-  ;; The daemon refuses a bare SHUTDOWN with ERR_PARSE before any verb work,
-  ;; so only the stamped form closes. Anything after the verb token is
-  ;; ignored. A line that fails text validation is not a shutdown.
+  ;; True when the clean form of a text frame is a stamped SHUTDOWN line,
+  ;; in any spacing the daemon accepts. Spaces and tabs run freely before
+  ;; V1 and between its tokens, and anything after the verb token is
+  ;; ignored, while a control byte touching the verb makes it another
+  ;; verb. Only the stamped form closes. A line that fails text
+  ;; validation is not a shutdown.
   (def- shutdown-line? ((req-bytes str)) -> bool
     (let ((tlen (c/validate-text-line req-bytes)))
       (if (< tlen 0)
         nil
         (let* ((clean (sub req-bytes 0 (c/index tlen)))
-               (start (x/verb-start clean)))
-          (and (>= start 0) (>= (len clean) 3) (equal (sub clean 0 3) "V1 ")
-               (verb-is clean start "SHUTDOWN"))))))
-  ;; True for a bare SHUTDOWN with no "V1 <id>" stamp. The daemon answers
-  ;; ERR_PARSE and stays open, never the header parse failure of the stamped
-  ;; form. A line that fails text validation is not a bare shutdown either.
+               (hdr (x/header-info clean)))
+          (and (get hdr 'stamped)
+               (verb-is clean (get hdr 'verb-at) "SHUTDOWN"))))))
+  ;; True for a bare SHUTDOWN first token, past any leading separators,
+  ;; with no "V1 <id>" stamp. The daemon answers ERR_PARSE and stays
+  ;; open. A malformed V1 header is not bare either, because its error
+  ;; wording belongs to the text driver, and a line that fails text
+  ;; validation is not a bare shutdown.
   (def- bare-shutdown-line? ((req-bytes str)) -> bool
     (let ((tlen (c/validate-text-line req-bytes)))
       (if (< tlen 0)
         nil
-        (let ((clean (sub req-bytes 0 (c/index tlen))))
-          (and (not (and (>= (len clean) 3) (equal (sub clean 0 3) "V1 ")))
-               (verb-is clean 0 "SHUTDOWN"))))))
+        (let* ((clean (sub req-bytes 0 (c/index tlen)))
+               (hdr (x/header-info clean)) (start (get hdr 'verb-at)))
+          (and (>= start 0) (not (get hdr 'stamped))
+               (verb-is clean start "SHUTDOWN"))))))
+  ;; The ERR_PARSE line a bare SHUTDOWN earns, plain or chained.
+  (def- bare-shutdown-err ((resp-cap int)) -> str
+    (c/write-text "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n" resp-cap))
   ;; True when the verb token at start is exactly `verb`, followed by a
   ;; header separator (space or tab, as the C leaf ends a token) or the
   ;; line end, so SHUTDOWNX never reads as SHUTDOWN.
@@ -74,17 +82,22 @@
     (let ((end (+ start (len verb))))
       (and (>= (len line) end)
            (equal (sub line (c/index start) (c/index end)) verb)
-           (or (= end (len line)) (is-ws (byte line (c/index end)))))))
+           (or (= end (len line)) (x/sep? (byte line (c/index end)))))))
   ;; SHUTDOWN answers from the dispatcher itself, poisoned or not: the daemon
-  ;; never lets its poison gate block this verb. The reply echoes the request
-  ;; id ("OK <id> BYE") and the session is marked closed, so the serve loop
-  ;; stops and the shutdown is complete. No capture note, as the daemon's
-  ;; ok reply carries none.
+  ;; never lets its poison gate block this verb. It abandons a staged
+  ;; update first, because handle_line runs its stage guard before the
+  ;; poison gate and a chained line reaches this step only after the
+  ;; bulk frame ran the same guard, so plain and chained shutdown leave
+  ;; the same state. The reply echoes the request id ("OK <id> BYE") and
+  ;; the session is marked closed, so the serve loop stops and the
+  ;; shutdown is complete. No capture note, as the daemon's ok reply
+  ;; carries none.
   (def- (shutdown-step! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (seq int) (req-bytes str)) -> s/Step !e
-    (publish-step! d (s/shm-mark-closed! st) seq
-      (c/write-text (cat "OK " (str (x/request-id req-bytes)) " BYE\n") (get st 'resp-cap))
-      t nil))
+    (let ((next (s/step-state (x/stage-guard! d st "SHUTDOWN"))))
+      (publish-step! d (s/shm-mark-closed! next) seq
+        (c/write-text (cat "OK " (str (x/request-id req-bytes)) " BYE\n") (get st 'resp-cap))
+        t nil)))
   (def- (publish-step! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (seq int) (resp any) (is-text bool) (need-note bool)) -> s/Step !e
     (let ((body (as-text resp)))
@@ -101,27 +114,83 @@
     ((d d) (st map) (seq int) (head str) (req-bytes str)) -> s/Step !e
     (let ((r (x/download! d st head req-bytes)))
       (publish-step! d (s/step-state r) seq (s/step-value r) nil (bin-err? (s/step-value r)))))
+  ;; The state after the stage guard for one stamped clean line. Only
+  ;; the exact staged continuation keeps its stage, and the bounded
+  ;; verb check never scans a verb past that one name.
+  (def- (guard-stamped! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (clean str) (hdr map)) -> map !e
+    (s/step-state
+      (x/stage-guard! d st
+        (if (verb-is clean (get hdr 'verb-at) "UPLOAD_MULTI_INTO_ARENA")
+          "UPLOAD_MULTI_INTO_ARENA" ""))))
+  ;; One healthy plain text line, in handle_line's order. Framing
+  ;; failures and a header the daemon could not read go to the text
+  ;; step untouched, stage and all, because the daemon returns before
+  ;; its guard on both and the driver owns their wording. A stamped
+  ;; line has read, though, so the guard runs before dispatch: the
+  ;; staged continuation keeps its stage and reaches the driver, a
+  ;; table-only stage drops cleanly and the line runs, and a stage
+  ;; that queued tensor bytes poisons the session here, so the line
+  ;; earns its stamped poisoned error and never reaches the driver.
+  ;; SHUTDOWN and a bare shutdown never arrive here, since the
+  ;; dispatcher answers both itself.
   (def- (step-text-line! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (seq int) (line str)) -> s/Step !e
+    (let ((tlen (c/validate-text-line line)))
+      (if (< tlen 0)
+        (dispatch-text-line! d st seq line)
+        (let* ((clean (sub line 0 (c/index tlen))) (hdr (x/header-info clean)))
+          (if (not (eq (get hdr 'err) 'none))
+            (dispatch-text-line! d st seq line)
+            (let ((next (guard-stamped! d st clean hdr)))
+              (if (= (get next 'cause) 0)
+                (dispatch-text-line! d next seq line)
+                (publish-step! d next seq
+                  (c/write-text
+                    (cat "ERR " (str (get hdr 'id))
+                         " 0 ERR_SESSION_POISONED session is poisoned\n")
+                    (get st 'resp-cap)) t t))))))))
+  ;; The text step itself, published with its capture note on an error.
+  (def- (dispatch-text-line! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (seq int) (line str)) -> s/Step !e
     (let ((r (x/text-step! d st line)))
       (publish-step! d (s/step-state r) seq (s/step-value r) t (text-err? (s/step-value r)))))
+  ;; A chained line runs through the same shutdown checks as a plain
+  ;; one, because the daemon dispatches it through handle_line and a
+  ;; shutdown there still closes the ring. The dispatcher answers it
+  ;; itself, with no appended output, since the daemon appends only
+  ;; while the loop continues.
   (def- (step-bulk-chain! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (seq int) (chain str) (append-out int)) -> s/Step !e
-    (let ((r (x/bulk-chain! d st chain append-out (get st 'resp-cap))))
-      (publish-step! d (s/step-state r) seq (s/step-value r) t (text-err? (s/step-value r)))))
+    (cond ((shutdown-line? chain) (shutdown-step! d st seq chain))
+      ((bare-shutdown-line? chain)
+       (publish-step! d st seq (bare-shutdown-err (get st 'resp-cap)) t t))
+      (t (let ((r (x/bulk-chain! d st chain append-out (get st 'resp-cap))))
+           (publish-step! d (s/step-state r) seq (s/step-value r) t
+             (text-err? (s/step-value r)))))))
+  ;; A failed 0x03 frame always ends an open capture, as the daemon
+  ;; notes every !ok bulk reply without first reading its prefix. A
+  ;; response cap too small to hold "ERR " therefore still aborts the
+  ;; capture, even though no note can fit in the reply itself.
   (def- (step-bulk! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (seq int) (head str) (req-bytes str)) -> s/Step !e
     (let ((r (x/bulk! d st head req-bytes)))
       (if (not (= (s/step-status r) 0))
-        (publish-step! d (s/step-state r) seq (s/step-value r) t (text-err? (s/step-value r)))
+        (publish-step! d (s/step-state r) seq (s/step-value r) t t)
         (step-bulk-ok! d (s/step-state r) seq (s/step-value r)))))
   (def- (step-bulk-ok! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (seq int) (info map)) -> s/Step !e
     (let ((chain (get info 'chain)))
-      (if (equal chain "")
-        (let ((line (x/bulk-ok-str (get info 'handles) (get st 'resp-cap))))
-          (s/make-Step (publish st seq line) 0 line))
-        (step-bulk-chain! d st seq chain (get info 'append-out)))))
+      (cond ((equal chain "")
+             (let ((line (x/bulk-ok-str (get info 'handles) (get st 'resp-cap))))
+               (s/make-Step (publish st seq line) 0 line)))
+        ;; A chain-only frame arrives here even when its stage guard just
+        ;; poisoned the session, because the daemon marks that frame ok
+        ;; and lets handle_line decide. The gated line checks are that
+        ;; decision: a stamped SHUTDOWN closes, framing failures keep
+        ;; their ERR_PARSE, and the rest read as poisoned lines.
+        ((not (= (get st 'cause) 0)) (gated-chain-step! d st seq chain))
+        (t (step-bulk-chain! d st seq chain (get info 'append-out))))))
   ;; Publishes an already-composed reply the dispatcher never saw. The ring
   ;; rejects frames before dispatch (oversized, snapshot failure) and the C
   ;; daemon answers those with a framing error, its abort note and the
@@ -133,9 +202,20 @@
   ;; One whole frame. Errors still publish, so the sequence always counts
   ;; as served and the client never waits for a timeout. Only a sequence
   ;; outside the 31 bit range refuses without publish. That sequence can
-  ;; never come from the real ring, where the wait filters it first. The
-  ;; SHUTDOWN verb answers before the poison gate, so a poisoned session
-  ;; still closes cleanly.
+  ;; never come from the real ring, where the wait filters it first. An
+  ;; inactive session refuses before every verb check, because the
+  ;; daemon loop marks the ring active before it serves a frame, so no
+  ;; shutdown, plain or chained, can close a session that is not
+  ;; serving. Once active, the SHUTDOWN verb answers before the poison
+  ;; gate, so a poisoned session still closes cleanly. A binary frame
+  ;; always reaches its own handler next, poisoned or not, because the
+  ;; daemon loop has no poison gate in front of the 0x01, 0x02 and
+  ;; 0x03 handlers: each one abandons a staged stage and then applies
+  ;; its own order, which is not the same order for all three. Only a
+  ;; text line meets the gated checks here. A closed session, whose
+  ;; loop has already stopped, refuses every other kind of frame
+  ;; without running it, though a direct caller can still earn the
+  ;; same BYE from the shutdown check above.
   (def (shm-serve-step! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (seq int) (req-bytes str)) -> s/Step !e
     (cond ((not (and (integerp seq) (>= seq 0) (<= seq (c/seq-mask))))
@@ -145,15 +225,16 @@
                   (get st 'resp-cap))))
          (publish-step! d st seq err t t)))
       (t (let ((head (pad-head req-bytes)))
-        (cond ((and (frame-is-text head req-bytes) (shutdown-line? req-bytes))
-               (shutdown-step! d st seq req-bytes))
-          ((not (= (s/gate st (get st 'id) nil) 0))
-           (gated-step! d st seq head req-bytes))
+        (cond ((not (get st 'active))
+               (inactive-step! d st seq head req-bytes))
+          ((and (frame-is-text head req-bytes) (shutdown-line? req-bytes))
+           (shutdown-step! d st seq req-bytes))
+          ((get st 'closed) (gated-step! d st seq head req-bytes))
+          ((and (not (= (get st 'cause) 0)) (frame-is-text head req-bytes))
+           (gated-line-step! d st seq req-bytes))
           ((and (frame-is-text head req-bytes) (bare-shutdown-line? req-bytes))
            (publish-step! d st seq
-             (c/write-text "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n" (get st 'resp-cap)) t t))
-          ((not (get st 'active))
-           (inactive-step! d st seq head req-bytes))
+             (bare-shutdown-err (get st 'resp-cap)) t t))
           ((= (len req-bytes) 0)
            (step-text-line! d st seq req-bytes))
           (t (let ((op (byte head 0)))
@@ -161,79 +242,61 @@
               ((= op (c/bin-download)) (step-download! d st seq head req-bytes))
               ((= op (c/bin-bulk)) (step-bulk! d st seq head req-bytes))
               (t (step-text-line! d st seq req-bytes))))))))))
-  ;; A bulk header failure in the gated reply reads exactly as exec frames
-  ;; it: empty frames name the empty case. The daemon checks the bulk header
-  ;; before its poison gate, so a poisoned session still reads ERR_PARSE.
+  ;; A bulk header failure in the closed reply reads exactly as exec
+  ;; frames it: empty frames name the empty case.
   (def- gated-bulk-parse-err ((head str) (req-bytes str) (resp-cap int)) -> str
     (let ((chk (c/check-bulk head (len req-bytes))))
       (if (= (c/bulkchk-code chk) -2)
         (c/write-text "ERR 0 0 ERR_PARSE empty binary bulk frame\n" resp-cap)
         (c/write-text "ERR 0 0 ERR_PARSE invalid binary bulk header\n" resp-cap))))
-  ;; True for one header separator byte (space or tab), as the C leaf does.
-  (def- is-ws ((b int)) -> bool (or (= b 32) (= b 9)))
-  ;; Index of the first non-separator byte at or after i.
-  (def- skip-ws-loop ((line str) (i int)) -> int
-    (if (and (< i (len line)) (is-ws (byte line (c/index i))))
-      (skip-ws-loop line (+ i 1)) i))
-  ;; Index of the first separator byte at or after i, or the line end.
-  (def- token-end-loop ((line str) (i int)) -> int
-    (if (and (< i (len line)) (not (is-ws (byte line (c/index i)))))
-      (token-end-loop line (+ i 1)) i))
-  ;; Parses one token as u64. Returns (value . count); count 0 means the
-  ;; token is not a whole unsigned number in 0 .. 2^64-1 (empty, non-digit
-  ;; anywhere, or past the limit). Leading zeroes stay valid.
-  (def- parse-u64-loop ((tok str) (i int) (acc int) (cnt int)) -> (pair int int)
-    (cond
-      ((>= i (len tok)) (cons acc cnt))
-      (t (let ((b (byte tok (c/index i))))
-           (if (or (< b 48) (> b 57)) (cons 0 0)
-             (let ((next (+ (* acc 10) (- b 48))))
-               (if (> next 18446744073709551615) (cons 0 0)
-                 (parse-u64-loop tok (+ i 1) next (+ cnt 1)))))))))
-  (def- parse-u64-token ((tok str)) -> (pair int int)
-    (if (= (len tok) 0) (cons 0 0) (parse-u64-loop tok 0 0 0)))
-  ;; Three-token V1 header of one clean line (trailing LF already stripped).
-  ;; Returns ok (three tokens present), v1 (first token is V1), req-ok
-  ;; (second token is a whole u64), and the id value when valid.
-  (def- parse-gated-header ((line str)) -> map
-    (let* ((a0 (skip-ws-loop line 0)) (a1 (token-end-loop line a0))
-           (b0 (skip-ws-loop line a1)) (b1 (token-end-loop line b0))
-           (c0 (skip-ws-loop line b1)) (c1 (token-end-loop line c0))
-           (ok (and (> a1 a0) (> b1 b0) (> c1 c0)
-                    (< a1 (len line)) (< b1 (len line))))
-           (tok1 (if ok (sub line (c/index b0) (c/index b1)) ""))
-           (rid (parse-u64-token tok1))
-           (is-v1 (if ok (equal (sub line (c/index a0) (c/index a1)) "V1") nil)))
-      (map 'ok ok 'v1 is-v1 'req-ok (> (cdr rid) 0) 'id (car rid))))
-  ;; Error line for one gated text line (plain or chained after a chain-only
-  ;; bulk frame). Framing failures answer ERR_PARSE first. Then a missing
-  ;; three-token V1 header answers expected, a bad id answers invalid, and a
-  ;; valid id answers the poisoned line stamped with that id.
-  (def- gated-line-err ((line str) (resp-cap int)) -> str
-    (let ((tlen (c/validate-text-line line)))
+  ;; One gated text line, plain or chained after a chain-only bulk
+  ;; frame, answered with the one header parse the live path uses.
+  ;; Framing failures answer ERR_PARSE first and run no stage guard,
+  ;; because the ring refuses them before handle_line. A line whose
+  ;; header the daemon could not read earns the expected or invalid
+  ;; error, promoted to the poisoned code as its error sender does,
+  ;; and it runs no guard either. Only a stamped line reaches the
+  ;; guard, where every verb except the staged continuation itself
+  ;; abandons the stage before the poisoned line, stamped with its
+  ;; own id, goes out. A chained line arrives with the stage already
+  ;; gone, so the same step serves both routes without drifting.
+  (def- (gated-line-step! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (seq int) (line str)) -> s/Step !e
+    (let* ((resp-cap (get st 'resp-cap)) (tlen (c/validate-text-line line)))
       (if (< tlen 0)
-        (c/write-text
-          (case tlen
-            (-1 "ERR 0 0 ERR_PARSE NUL byte not allowed\n")
-            (-2 "ERR 0 0 ERR_PARSE CR not allowed\n")
-            (else "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
-          resp-cap)
-        (let* ((clean (sub line 0 (c/index tlen)))
-               (hdr (parse-gated-header clean)))
-          (cond ((or (not (get hdr 'ok)) (not (get hdr 'v1)))
-                 (c/write-text
-                   "ERR 0 0 ERR_SESSION_POISONED expected V1 <req_id> <VERB>\n"
-                   resp-cap))
-                ((not (get hdr 'req-ok))
-                 (c/write-text "ERR 0 0 ERR_SESSION_POISONED invalid req_id\n" resp-cap))
-                (t (c/write-text
-                     (cat "ERR " (str (get hdr 'id))
-                          " 0 ERR_SESSION_POISONED session is poisoned\n")
-                     resp-cap)))))))
-  ;; Bulk half of the gated dispatch. A header failure is ERR_PARSE. A frame
-  ;; with bytes to update stops at the generic poisoned line and never runs
-  ;; its chained line. A length-zero frame extracts the chained line and
-  ;; continues as a plain line through the text checks.
+        (publish-step! d st seq
+          (c/write-text
+            (case tlen
+              (-1 "ERR 0 0 ERR_PARSE NUL byte not allowed\n")
+              (-2 "ERR 0 0 ERR_PARSE CR not allowed\n")
+              (else "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
+            resp-cap) t t)
+        (gated-clean-step! d st seq (sub line 0 (c/index tlen)) resp-cap))))
+  ;; The clean half of a gated line: one header parse, then the guard
+  ;; for a stamped verb, then the exact error for its class.
+  (def- (gated-clean-step! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (seq int) (clean str) (resp-cap int)) -> s/Step !e
+    (let ((hdr (x/header-info clean)))
+      (cond ((eq (get hdr 'err) 'expected)
+             (publish-step! d st seq
+               (c/write-text
+                 "ERR 0 0 ERR_SESSION_POISONED expected V1 <req_id> <VERB>\n"
+                 resp-cap) t t))
+        ((eq (get hdr 'err) 'invalid)
+         (publish-step! d st seq
+           (c/write-text "ERR 0 0 ERR_SESSION_POISONED invalid req_id\n" resp-cap)
+           t t))
+        (t (let ((next (guard-stamped! d st clean hdr)))
+             (publish-step! d next seq
+               (c/write-text
+                 (cat "ERR " (str (get hdr 'id))
+                      " 0 ERR_SESSION_POISONED session is poisoned\n")
+                 resp-cap) t t))))))
+  ;; Bulk half of the closed dispatch, kept apart from the live handler
+  ;; so a stopped session can never copy bytes. A header failure is
+  ;; ERR_PARSE, a frame with bytes to update stops at the generic
+  ;; poisoned line, and a length-zero frame continues as a plain line
+  ;; through the text checks.
   (def- (gated-bulk-step! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (seq int) (head str) (req-bytes str) (resp-cap int)) -> s/Step !e
     (let ((code (c/bulkchk-code (c/check-bulk head (len req-bytes)))))
@@ -243,15 +306,32 @@
              (publish-step! d st seq
                (c/write-text "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n" resp-cap)
                t t))
-            (t (let ((chain (sub req-bytes (c/index (c/bin-hdr)) (c/index (len req-bytes)))))
-                 (publish-step! d st seq (gated-line-err chain resp-cap) t t))))))
-  ;; A poisoned or foreign session still answers. Download frames answer
-  ;; with 0xFF. Bulk header failures answer ERR_PARSE, bulk updates stop at
-  ;; the generic poisoned line, and plain or chained lines run the text
-  ;; checks above. All publish with a note.
+            (t (gated-chain-step! d st seq
+                 (sub req-bytes (c/index (c/bin-hdr)) (c/index (len req-bytes))))))))
+  ;; One chained line in a poisoned session, whether it was poisoned
+  ;; before the frame or by the stage guard of this very frame. A
+  ;; stamped SHUTDOWN still closes, and everything else runs the gated
+  ;; text checks, so the two routes into this state cannot drift apart.
+  (def- (gated-chain-step! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (seq int) (chain str)) -> s/Step !e
+    (if (shutdown-line? chain)
+      (shutdown-step! d st seq chain)
+      (gated-line-step! d st seq chain)))
+  ;; A closed session still answers a direct caller, without running
+  ;; anything: its loop has stopped, so no binary handler may copy
+  ;; bytes for it. A binary frame abandons a staged update first, so
+  ;; a stale stage never outlives the frame that superseded it.
+  ;; Downloads answer with 0xFF, bulk header failures keep ERR_PARSE,
+  ;; and plain or chained lines run the text checks above.
   (def- (gated-step! d !e :where (s/ShmBinDriver d !e))
-    ((d d) (st map) (seq int) (head str) (req-bytes str)) -> s/Step !e
-    (let ((resp-cap (get st 'resp-cap)) (op (if (= (len req-bytes) 0) 0 (byte head 0))))
+    ((d d) (st0 map) (seq int) (head str) (req-bytes str)) -> s/Step !e
+    (let* ((resp-cap (get st0 'resp-cap))
+           (op (if (= (len req-bytes) 0) 0 (byte head 0)))
+           (st (if (member op (list 1 2 3))
+                 (s/step-state (x/stage-guard! d st0
+                   (case op (1 "SHM_BIN_UPLOAD") (2 "SHM_BIN_DOWNLOAD")
+                     (else "SHM_BIN_BULK_INTO"))))
+                 st0)))
       (cond ((= op (c/bin-download))
              (publish-step! d st seq (gated-download-err resp-cap) nil t))
             ((= op (c/bin-bulk))
@@ -260,8 +340,13 @@
              (publish-step! d st seq
                (c/write-text "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n" resp-cap)
                t t))
-            (t (publish-step! d st seq (gated-line-err req-bytes resp-cap) t t)))))
-  ;; An inactive session answers the same way. It never reaches a driver.
+            (t (gated-line-step! d st seq req-bytes)))))
+  ;; An inactive session answers every frame the same way, before any
+  ;; verb check, so a plain stamped SHUTDOWN, a bare one and a chained
+  ;; one all stay open with the same error. Downloads keep their 0xFF
+  ;; first byte, because a client reading a download reply expects it.
+  ;; Nothing reaches the text or bulk driver; only the error publish
+  ;; can still abort an open capture.
   (def- (inactive-step! d !e :where (s/ShmBinDriver d !e))
     ((d d) (st map) (seq int) (head str) (req-bytes str)) -> s/Step !e
     (let ((resp-cap (get st 'resp-cap)) (op (if (= (len req-bytes) 0) 0 (byte head 0))))
