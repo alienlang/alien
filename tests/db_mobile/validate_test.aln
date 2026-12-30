@@ -10,6 +10,12 @@
 (import validate_test_mods.validate_index :only (g-limit-and-index-precedence g-index-order g-index-and-bytes-bounds g-dups g-index-eq g-hash-index-types))
 (import validate_test_mods.validate_order :only (g-limits-mig g-col-order g-order g-fields))
 (import validate_test_mods.validate_shared :only (err-code))
+(import db_mobile.proto :as pr)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_local :as loc)
+(import db_mobile.step_search :as sstep)
+(import db_mobile.step_full :as fstep)
+(import validate_test_mods.validate_shared :only (col no-limit sync-tbl))
 
 
 ;; Build a local table with id, nidx ordered indexes on id, and extra local structs.
@@ -56,6 +62,120 @@
          (v/mig-table-ok-p a-tbl b-ok 1)
          (not (v/mig-table-ok-p a-tbl b-extra-cids 1)))))
 
+
+;; Encode one request, failing the fixture rather than the check when the encoder refuses it.
+(def- enc ((op i64) (body pr/Mv)) -> str
+  (match (pr/admq-encode op body) ((res/Ok raw) raw) (_ (error "request fixture"))))
+
+;; Decode one response, failing the fixture when the wire bytes do not parse.
+(def- dec ((raw str)) -> pr/Msg
+  (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) (_ (error "response fixture"))))
+
+;; True iff a response carries exactly this status and diagnostic text.
+(def- err-is ((m pr/Msg) (code i64) (text str)) -> bool
+  (and (fx= (pr/msg-code m) code) (equal (pr/msg-body m) (pr/MvStr text))))
+
+;; The smallest valid local table, with one non-null integer primary key.
+(def- create-req () -> str
+  (let* ((c (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvBool nil)
+                            (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+         (tbl (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id")
+                              (pr/MvInt 0) (pr/MvInt 0) (pr/MvList (vec c))))))
+    (enc (pr/OP-CREATE)
+         (pr/MvList (vec (pr/MvList (vec tbl)) (pr/MvInt 1) (pr/MvInt 2) (pr/MvInt 2)
+                         (pr/MvInt 16777216) (pr/MvInt 1048576) (pr/MvInt 1)
+                         (pr/MvBytes "pins0001") (pr/MvInt 1))))))
+
+;; Group 22: exact validation constants and texts that no covering suite pinned. The table row cap
+;; is 2^31-1, a cell row with no columns still pays its header and sync overhead, an added bytes
+;; column needs a byte limit just as a text column does, and canonicalizing a NaN leaves it a NaN
+;; instead of quietly turning it into zero.
+(def- g-upper-validate () -> bool
+  (let* ((cell (sync-tbl 1 "t" (v/SyncCell) 'cell "id" 32))
+         (nan (v/canonicalize-f64 (f64/ 0.0 0.0))))
+    (and (fx= (v/MAX-TABLE-ROWS) 2147483647)
+         (fx= (v/row-base-bytes cell 0) 38)
+         ;; One column is the key alone, so it pays no register header either.
+         (fx= (v/row-base-bytes cell 1) 38)
+         (fx= (v/row-base-bytes cell 2) 54)
+         (not (v/mig-col-limit-ok-p (col "b" 'bytes t) (no-limit)))
+         (v/mig-col-limit-ok-p (col "b" 'bytes t) (v/col-limit-bytes 8))
+         (not (v/mig-col-limit-ok-p (col "b" 'text t) (no-limit)))
+         (not (f64= nan nan))
+         (f64= (v/canonicalize-f64 -0.0) 0.0)
+         (equal (v/val-err-msg (v/ValTooManyTables)) "admv: too many tables")
+         (equal (v/val-err-msg (v/ValRowPkMismatch))
+                "admv: row primary key disagrees with primary-key column"))))
+
+;; Group 23: local dispatch edges. All-ones entropy gives the largest 60-bit id, stats on a handle
+;; poisoned before it ever opened still says so, and a checkpoint chunk that ends exactly at the
+;; segment end is done rather than asking for one more read.
+(def- g-upper-local () -> bool
+  (let* ((fresh (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+         (id (dec (loc/local-stepout-resp
+                    (loc/local-step-raw fresh
+                      (enc (pr/OP-NEW-ID)
+                           (pr/MvList (vec (pr/MvBytes
+                                             (cat (bytes-u32 4294967295) (bytes-u32 4294967295))))))))))
+         (poisoned (loc/local-stepout-state
+                     (loc/local-step-raw fresh (enc (pr/OP-PERSIST-FAILED) (pr/MvNull)))))
+         (stats (dec (loc/local-stepout-resp (loc/local-step-raw poisoned (enc (pr/OP-STATS) (pr/MvNull))))))
+         (created (loc/local-step-raw fresh (create-req)))
+         (st (loc/local-stepout-state created))
+         (ck (loc/local-step-raw st (enc (pr/OP-MAINTAIN) (sc/i64-list-to-mv (list 1 1 67108864)))))
+         (ckm (dec (loc/local-stepout-resp ck)))
+         (xs (sc/mv-as-list (pr/msg-body ckm))))
+    (and (fx= (pr/msg-code id) 0)
+         (equal (pr/msg-body id) (pr/MvList (vec (pr/MvInt 1152921504606846975))))
+         (fx= (pr/msg-code stats) 0)
+         (equal (pr/msg-body stats)
+                (pr/MvList (vec (pr/MvInt 5) (pr/MvInt 0) (pr/MvInt 0) (pr/MvInt 0)
+                                (pr/MvBool nil) (pr/MvBool t))))
+         (fx= (pr/msg-code (dec (loc/local-stepout-resp created))) 0)
+         (fx= (pr/msg-code ckm) 0)
+         (not (null xs))
+         (let* ((name (sc/mv-as-str (vec-ref xs 0))) (seg (sc/mv-as-bytes (vec-ref xs 1)))
+                (total (if (null seg) -1 (len seg)))
+                (chunk (lambda ((mlen i64)) -> pr/Msg
+                         (dec (loc/local-stepout-resp
+                                (loc/local-step-raw (loc/local-stepout-state ck)
+                                  (enc (pr/OP-CHECKPOINT-READ-CHUNK)
+                                       (pr/MvList (vec (pr/MvStr (or name "")) (pr/MvInt 0)
+                                                       (pr/MvInt mlen))))))))))
+           (and (not (null name)) (fx> total 1)
+                (equal (pr/msg-body (chunk total))
+                       (pr/MvList (vec (pr/MvBytes (or seg "")) (pr/MvInt total) (pr/MvBool t))))
+                (let ((short (sc/mv-as-list (pr/msg-body (chunk (fx- total 1))))))
+                  (and (not (null short)) (equal (vec-ref short 2) (pr/MvBool nil)))))))))
+
+;; Group 24: search and full dispatch diagnostics. Hosts show these texts, so each one has to stay
+;; tied to its own refusal: a missing index, malformed search parameters and a query vector with
+;; no lanes are three different mistakes.
+(def- g-upper-search-full () -> bool
+  (let* ((s0 (sstep/search-step-raw (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES))
+                                    (create-req)))
+         (sst (sstep/searchstepout-state s0))
+         (missing (dec (sstep/searchstepout-resp
+                         (sstep/search-step-raw sst (enc (pr/OP-MAINTAIN) (sc/i64-list-to-mv (list 11 1)))))))
+         (bad-params (dec (sstep/searchstepout-resp
+                            (sstep/search-step-raw sst
+                              (enc (pr/OP-SEARCH)
+                                   (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "q") (pr/MvNull)
+                                                   (pr/MvBool nil) (pr/MvBool nil))))))))
+         (f0 (fstep/full-step-raw (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)) (create-req)))
+         (f1 (fstep/full-step-raw (fstep/fullstepout-state f0)
+                                  (enc (pr/OP-MAINTAIN) (sc/i64-list-to-mv (list 20 2 0 4 4194304 1)))))
+         (dim (dec (fstep/fullstepout-resp
+                     (fstep/full-step-raw (fstep/fullstepout-state f1)
+                       (enc (pr/OP-VECTOR-SEARCH)
+                            (pr/MvList (vec (pr/MvInt 2) (pr/MvList (vec)) (pr/MvInt 5) (pr/MvInt 32)
+                                            (pr/MvBool t) (pr/MvNull) (pr/MvNull) (pr/MvReal 60.0)))))))))
+    (and (fx= (pr/msg-code (dec (sstep/searchstepout-resp s0))) 0)
+         (err-is missing (sc/STATUS-INDEX-UNAVAILABLE) "adms: search index not found")
+         (err-is bad-params (sc/STATUS-BAD-REQUEST) "adms: invalid search parameters")
+         (fx= (pr/msg-code (dec (fstep/fullstepout-resp f1))) 0)
+         (err-is dim (sc/STATUS-BAD-REQUEST) "adms: query vector dimension invalid"))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (cond ((not (g-names)) 1) ((not (g-errors)) 2) ((not (g-schema-valid)) 3) ((not (g-schema-reject)) 4)
@@ -65,4 +185,6 @@
         ((not (g-rep-bytes)) 14) ((not (g-limits-mig)) 15) ((not (g-col-order)) 16) ((not (g-order)) 17)
         ((not (g-fields)) 18) ((not (g-index-eq)) 19)
         ((not (g-row-limits-and-shape)) 20) ((not (g-hash-index-types)) 21)
-        ((not (g-validate-guard-pins)) 22) (t 0)))
+        ((not (g-validate-guard-pins)) 22)
+        ((not (g-upper-validate)) 23) ((not (g-upper-local)) 24)
+        ((not (g-upper-search-full)) 25) (t 0)))
