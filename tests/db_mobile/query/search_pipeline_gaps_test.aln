@@ -1,7 +1,7 @@
 ;;; Surviving single-site faults across the search pipeline of AlienDB Mobile.
 ;;; Each group pins faults that survive all covering search suites at -O2, pairing
 ;;; every refusal with its exact valid control. Pure (--caps none --strict-types).
-;;; Nonzero result identifies the first failing group (1..9).
+;;; Nonzero result identifies the first failing group (1..12).
 
 (import result :as res)
 (import db.types :as dbt)
@@ -10,6 +10,8 @@
 (import db_mobile.search :as sr)
 (import db_mobile.search_seg :as ss)
 (import db_mobile.hybrid_search :as h)
+(import db_mobile.search_attach :as sa)
+(import db_mobile.search_merge :as smg)
 
 ;; Extract SearchErr code (0 when Ok).
 (def- (serr-code a) ((r (res/Result a sr/SearchErr))) -> i64
@@ -334,6 +336,112 @@
          (null (h/hybrid-merge q stale nil (list row) 0))
          (not (null page)) (page-hits-eq page nil) (page-hyd-eq page nil))))
 
+;; Extract the attached-segment error code (0 when Ok).
+(def- (acode a) ((r (res/Result a sa/SearchSegErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sa/search-seg-err-code e))))
+
+;; True iff tokenizing s gives exactly one token with the expected text.
+(def- one-tok-p ((s str) (want str)) -> bool
+  (match (sn/tokenize-query s)
+    ((res/Ok q) (and (fx= (len (sn/tokenizedquery-tokens q)) 1)
+                     (equal (sn/searchtoken-text (car (sn/tokenizedquery-tokens q))) want)))
+    ((res/Err _) nil)))
+
+;; Group 10: a lone continuation byte after either kind of ASCII run is invalid UTF-8, the
+;; first and last capital letters stay inside a long token, and folded counting rejects it.
+(def- g10 () -> bool
+  (let ((bad (bytes-byte 128)))
+    (and ;; Capital-led and lowercase-led runs both refuse the lone continuation byte.
+         (not (res/ok-p (sn/tokenize-query (cat "Abcdefg" bad))))
+         (not (res/ok-p (sn/tokenize-query (cat "abcdefg" bad))))
+         (one-tok-p "Abcdefg" "abcdefg")
+         (one-tok-p "abcdefg" "abcdefg")
+         ;; Long queries take the full scanner, where A and Z must not act as separators.
+         (one-tok-p "aAbcdefgh" "aabcdefgh")
+         (one-tok-p "aZbcdefgh" "azbcdefgh")
+         (not (res/ok-p (sn/count-folded-cps bad)))
+         (match (sn/count-folded-cps "abc") ((res/Ok n) (fx= n 3)) ((res/Err _) nil)))))
+
+;; Build a three-slot i32 vector from its three values.
+(def- i32-3 ((a i64) (b i64) (c i64)) -> i32-vec
+  (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 a) 1 b) 2 c))
+
+;; Group 11: exact-size top-k packing, stable merge ties, capacity growth past doubling,
+;; hash placement at slot zero, and the five-byte maximum u32 varint.
+(def- g11 () -> bool
+  (let* ((hp (su/heap-top-k64! (i64-vec-make 3 0) (i32-3 2 0 1) (i32-3 10 5 7) 0 3 3))
+         (sorted (su/merge-sort-by (list (cons 1 "a") (cons 0 "x") (cons 1 "b") (cons 1 "c"))
+                    (lambda ((a (pair i64 str)) (b (pair i64 str))) -> i64 (fx- (car a) (car b)))))
+         (grown (su/ensure-i64-cap! (i64-vec-make 4 11) 8))
+         (tab (su/cand-tab (i64-vec-set (i64-vec-make 1 0) 0 1073741831) 0 0 (i64-vec-make 8 -1)))
+         (wide (cat (bytes-byte 255) (cat (bytes-byte 255) (cat (bytes-byte 255)
+                 (cat (bytes-byte 255) (bytes-byte 15)))))))
+    (and ;; The heap holds exactly the three packed ranks, in ascending order.
+         (fx= (i64-vec-ref hp 0) 1342177281)
+         (fx= (i64-vec-ref hp 1) 1879048194)
+         (fx= (i64-vec-ref hp 2) 2684354560)
+         ;; Equal keys keep their input order.
+         (equal sorted (list (cons 0 "x") (cons 1 "a") (cons 1 "b") (cons 1 "c")))
+         ;; Doubling four slots would stop at index 8, so capacity grows one past it.
+         (fx= (i64-vec-len grown) 9) (fx= (i64-vec-ref grown 0) 11) (fx= (i64-vec-ref grown 8) 0)
+         ;; Slot zero is a real probe slot, unlike the -1 hash sentinel.
+         (fx= (i64-vec-ref tab 0) 1073741831) (fx= (i64-vec-ref tab 4) -1)
+         ;; Shift 28 still carries the last four bits of a maximum u32.
+         (fx= (su/read-uv (ext-bytes-from-str wide) 0 5 0 0) 25769803775)
+         (fx= (su/read-uv (ext-bytes-from-str (cat (sub wide 0 4) (cat (bytes-byte 143) (bytes-byte 1)))) 0 6 0 0) -1))))
+
+;; Run check on the attached view of a flushed one-doc index holding text, or fail.
+(def- with-attached ((text str) (check (fn (sa/SearchSegAttached) bool))) -> bool
+  (let* ((idx (sr/search-flush-delta (mk-idx (list (cons 7 text)))))
+         (seg (car (sr/search-index-segs idx))))
+    (match (ss/search-seg-encode (sd1 1.0) seg)
+      ((res/Err _) nil)
+      ((res/Ok raw)
+       (match (ss/search-seg-open raw)
+         ((res/Err _) nil)
+         ((res/Ok v)
+          (match (ss/search-del-encode (sd1 1.0) seg)
+            ((res/Err _) nil)
+            ((res/Ok del)
+             (match (ss/search-del-decode del)
+               ((res/Err _) nil)
+               ((res/Ok dr)
+                (match (ss/search-seg-attach-del v dr)
+                  ((res/Err _) nil)
+                  ((res/Ok att) (check att)))))))))))))
+
+;; Group 12: duplicate postings, an empty dictionary's merge price, minimum segment
+;; lengths, and a zero-size prefix page.
+(def- g12 () -> bool
+  (let* ((de (sr/make-docentry 1 nil 0 (vec 1) 1))
+         (post (sr/make-posting 0 1 (vec 1)))
+         (mk (lambda ((pv (vec (vec sr/Posting)))) -> sr/SearchSeg
+               (sr/make-searchseg 1 (vec de (sr/make-docentry 2 nil 0 (vec 0) 0))
+                 (vec (list "ab") nil) (map 1 0 2 1) (vec "ab") pv
+                 (map "a" (list 0) "ab" (list 0)) (map "a" (list 0) "ab" (list 0)) (map) (map))))
+         (junk "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+    (and ;; Reopen accepts the segment once, but the same posting twice is not ascending.
+         (fx= (serr-code (sr/search-index-from-segs (sd1 1.0) t 1 2 (list (mk (vec (vec post)))))) 0)
+         (fx= (serr-code (sr/search-index-from-segs (sd1 1.0) t 1 2
+                           (list (mk (vec (vec post post)))))) 1)
+         ;; At the exact minimum length the magic check runs, so length only refuses below it.
+         (fx= (len junk) 92)
+         (fx= (acode (sa/search-seg-open-view-ext (ext-bytes-from-str junk) nil)) 3)
+         (fx= (acode (sa/search-seg-open-view-ext (ext-bytes-from-str (sub junk 0 91)) nil)) 2)
+         (fx= (acode (sa/search-del-decode-ext (ext-bytes-from-str (sub junk 0 52)))) 3)
+         (fx= (acode (sa/search-del-decode-ext (ext-bytes-from-str (sub junk 0 51)))) 2)
+         ;; A doc without terms has an ordinary small price, not the corrupt over-budget one.
+         (with-attached ""
+           (lambda ((att sa/SearchSegAttached)) -> bool
+             (bind (bytes shared longest)
+                   (smg/admf-merge-price (sa/searchsegattached-view att) 1 32)
+               (and (fx= bytes 40) (fx= shared 0) (fx= longest 0)))))
+         ;; Asking for no prefix hits returns none, while one hit is there to take.
+         (with-attached "alpha"
+           (lambda ((att sa/SearchSegAttached)) -> bool
+             (and (null (sa/mseg-take-k-pref12 att (map) "a" 0))
+                  (equal (sa/mseg-take-k-pref12 att (map) "a" 1) (list 7))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -346,4 +454,7 @@
     ((not (g7)) 7)
     ((not (g8)) 8)
     ((not (g9)) 9)
+    ((not (g10)) 10)
+    ((not (g11)) 11)
+    ((not (g12)) 12)
     (t 0)))
