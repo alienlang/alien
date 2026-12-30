@@ -5,6 +5,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
+  (import core_layout_header :as layout)
   (export source stream-source run flags triple records host-path host-header stream-records codec gc-flag stream skip linker)
 
   ;; Production paths and object naming follow the shared audit's convention.
@@ -35,26 +36,27 @@
           ((equal tgt "aarch64-apple-darwin") "arm64-apple-macos14.0") ((equal tgt "wasm32-none") "wasm32")
           (t (error (cat "no triple for " tgt)))))
 
-  ;; Use the regular dump for the runtime so Clang names its anonymous structs by their completed typedefs.
+  ;; Until the runtime port lands, the private AmRec comes from C. Tree and node records are checked against the
+  ;; canonical Alien-S layouts below, not a second dump of the legacy C mirror.
   (def records ((cc (list str)) (tgt str) (core str) (h str)) -> (list str)
     (append cc (list (cat "--target=" (triple tgt)) "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
                      "-ferror-limit=0" "-DALIEN_TOUCH_RELEASE" "-DAM_LAYOUT_PINS" "-ffreestanding" "-fsyntax-only"
+                     "-DAmTreeHdr=LegacyTreeHdr" "-DAmTNode=LegacyTNode"
                      (cat "-I" core) "-include" h "-Xclang" "-fdump-record-layouts" (cat core "/am_runtime.c"))))
 
-  ;; The compiler's header for the records of am_layouts.als in `core`, through which the web host uses the stream's gate.
-  (def host-path ((dir str) (tgt str)) -> str (cat dir "/am_layouts_" tgt ".h"))
-  (def host-header ((core str) (dir str) (tgt str)) -> str (!exec !fs !fs-ro)
-    (let* ((h (host-path dir tgt)) (src (cat h ".als")))
-      (write-file src (cat (read-file (cat core "/am_layouts.als")) "\n(def layout_probe () -> i64 (return (sizeof AmApp)))\n"))
-      (run (list "build/alien" "--alien-s" "--hidden" "--target" tgt "--emit-struct-defs" "--emit-header" h
-                 "--file" src "--out-obj" (cat h ".o")) 0)
-      h))
+  ;; Paths of the independently emitted engine and web host records.
+  (def- host-stem ((dir str) (tgt str)) -> str (cat dir "/am_layouts_" tgt))
+  (def host-path ((dir str) (tgt str)) -> str (cat (host-stem dir tgt) ".h"))
 
-  ;; Both headers contain unused tagged records: ask Clang to lay out both sides completely. The compiler emits record names
-  ;; in lower case, so restore those of the host's two AMBS records.
+  ;; The private AmRec still comes from the live C runtime; engine records come from their canonical Alien-S source.
+  (def host-header ((core str) (dir str) (tgt str)) -> str (!exec !fs !fs-ro)
+    (layout/emit (cat core "/am_layouts.als") tgt (host-stem dir tgt)))
+
+  ;; Both headers contain unused tagged records: ask Clang to lay out both sides completely and normalize engine tags.
   (def stream-records ((cc (list str)) (tgt str) (host str) (h str)) -> (list str)
     (append cc (list (cat "--target=" (triple tgt)) "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
                      "-Damambpstreamreader=AmAmbpStreamReader" "-Damambshostgate=AmAmbsHostGate" "-Dabi_pad=_pad"
+                     "-Damtreehdr=AmTreeHdr" "-Damtnode=AmTNode" "-Damrec=AmRec"
                      "-ffreestanding" "-fsyntax-only" "-include" h "-Xclang" "-fdump-record-layouts-complete"
                      "-x" "c" host)))
 

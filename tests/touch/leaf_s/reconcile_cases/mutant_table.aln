@@ -9,25 +9,26 @@
   ;; Faults in the layout of one side: the file under ext/touch/core, a text that occurs once, its replacement, and the
   ;; pin that must fail.
   (def record-faults () -> (list (tuple str str str str))
-    (let ((leaf "am_reconcile_leaf_s.als") (h "am_runtime.h") (c "am_runtime.c") (ambs "am_layouts.als"))
+    (let ((leaf "am_reconcile_leaf_s.als") (engine "am_layouts.als") (c "am_runtime.c"))
       (list (vec leaf "(env_at u32) (pad u32)" "(pad u32) (env_at u32)" "AmTreeHdr.env_off is not tree.env_at")
             (vec leaf "(scale i32)" "(scale u32)" "AmTreeHdr.display_scale is not tree.scale")
             (vec leaf "(over u32) (from u32)" "(from u32) (over u32)" "AmTNode.base_ov is not node.over")
             (vec leaf "(link u32))" "(link u16))" "AmTNode.match is not node.link")
             (vec leaf "(at u8) (end u8)" "(end u8) (at u8)" "AmRec.end is not rec.end")
             (vec leaf "(sink u8))" "(sink u16))" "AmRec.sink is not rec.sink")
-            (vec h "vp_safe_top, vp_safe_bot" "vp_safe_bot, vp_safe_top" "AmTreeHdr.vp_safe_bot is not tree.safe_bot")
-            (vec h "uint16_t base_ov;\n    uint16_t max_ov;" "uint16_t max_ov;\n    uint16_t base_ov;"
+            (vec engine "(vp_safe_top i32) (vp_safe_bot i32)" "(vp_safe_bot i32) (vp_safe_top i32)"
+                 "AmTreeHdr.vp_safe_bot is not tree.safe_bot")
+            (vec engine "(item_h i32) (base_ov u16) (max_ov u16)" "(item_h i32) (max_ov u16) (base_ov u16)"
                  "AmTNode.max_ov is not node.over")
-            (vec h "uint32_t match; " "uint16_t match; " "AmTNode.match is not node.link")
+            (vec engine "(match u32))" "(match u16))" "AmTNode.match is not node.link")
             (vec c "order, list, listed, at" "list, order, listed, at" "AmRec.order is not rec.order")
             (vec c "listed, at, end, sink;" "listed, at, end, sink, more;" "AmRec")
-            (vec ambs "(dst_cap u32) (dst_used u32) (view_epoch u32)" "(view_epoch u32) (dst_used u32) (dst_cap u32)"
+            (vec engine "(dst_cap u32) (dst_used u32) (view_epoch u32)" "(view_epoch u32) (dst_used u32) (dst_cap u32)"
                  "AmAmbpStreamReader.dst_cap is not ambsreader.dst_cap")
-            (vec ambs "(aborted u8) (full_reset u8))\n\n(struct-layout AmAmbsHostGate"
+            (vec engine "(aborted u8) (full_reset u8))\n\n(struct-layout AmAmbsHostGate"
                  "(full_reset u8) (aborted u8))\n\n(struct-layout AmAmbsHostGate"
                  "AmAmbpStreamReader.full_reset is not ambsreader.full_reset")
-            (vec ambs "(applied_epoch u32)\n  (applied_seq u32)" "(applied_seq u32)\n  (applied_epoch u32)"
+            (vec engine "(applied_epoch u32)\n  (applied_seq u32)" "(applied_seq u32)\n  (applied_epoch u32)"
                  "AmAmbsHostGate.applied_epoch is not ambsgate.applied_epoch"))))
 
   ;; Exercise field offsets, signedness, and field count independently, including unused LP64 tail padding.

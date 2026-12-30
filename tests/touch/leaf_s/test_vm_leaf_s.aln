@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Audit the bytecode VM leaf (am_vm_leaf_s.als) and the value runtime leaf (am_rt_leaf_s.als) at both optimization tiers,
 ;;; then compare the compiled VM leaves with Typed Alien-S references.
-;;; With AM_VM_PINS, am_runtime.h compares every struct field and constant that the leaves share with C.
+;;; The core AM_VM_PINS provider compares every struct field and constant that the leaves share with C.
 ;;; vm_value_cases.aln compares values, VNodes, equality, calls and damaged modules with pinned digests and with the last
 ;;; am_vm.c and its whole core, unchanged from Git: on the host, under ASan/UBSan and Valgrind, and on AArch64 with the
 ;;; address tags of Android's heap. vm_wasm_value_plan.als does so on Wasm32.
@@ -10,6 +10,7 @@
 (import valgrind_support :as vgs)
 (import str :as s)
 (import leaf_obj_audit :as oa)
+(import core_layout_header :as layout)
 (import san_probe :as sp)
 (import helpers.vm_mutants :as mut)
 (import helpers.vm_support :as sup)
@@ -474,10 +475,13 @@
             ((s/starts-with (s/trim ln) (cat die ":")) (dwarf-die-size (cdr ls) die t))
             (t (dwarf-die-size (cdr ls) die in))))))
 
-;; Pin AmBcView and AM_BC_VERIFY_SCRATCH directly against the production C headers with zero temp C files.
-(def- check-loader-abi ((wd str) (cc str) (clang (? str))) -> i64 (!fs-ro !exec !io !dyn)
-  (let* ((defs (c-parse-defs (s/split-lines (run (list cc "-std=c11" "-Iext/touch/core" "-dM" "-E" (core "am_runtime.h")) 0)) (map)))
+;; Pin the emitted loader layout and the allocation guarantee of the live C consumer, not a header path.
+(def- check-loader-abi ((wd str) (target str) (cc str) (clang (? str))) -> i64 (!fs !fs-ro !exec !io !dyn)
+  (let* ((header (layout/emit (core "am_layouts.als") target (cat wd "/loader-layout")))
+         (defs (c-parse-defs (s/split-lines (run (list cc "-std=c11" "-Iext/touch/core" "-dM" "-E" (core "am_runtime.c")) 0)) (map)))
          (scratch (c-eval-macro defs "AM_BC_VERIFY_SCRATCH" 0)))
+    (if (not (layout/c-pin? (layout/checked-header (list cc) "" (read-file header)) "#define ambcview_SIZEOF " "#define ambcview_SIZEOF 112"))
+      (error "emitted AmBcView is not 112 bytes"))
     (if (not (= scratch 262144))
       (error (cat "AM_BC_VERIFY_SCRATCH drifted: expected 262144, got " (str scratch))))
     (cond ((not (null clang))
@@ -504,7 +508,7 @@
     (run (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" "examples/touch/counter.aln" ambc) 0)
     ;; Pin AmBcView and AM_BC_VERIFY_SCRATCH against the production headers: the Alien driver allocates
     ;; exact-size buffers, so growth would cause a write past the end under ASan rather than a silent clamp.
-    (let ((abi-skips (check-loader-abi wd cc clang)))
+    (let ((abi-skips (check-loader-abi wd tgt cc clang)))
       (expect (list (link-loader cc bin objs (list "-O2")) ambc "0") 0 "[PASS] am_vm loader bounds")
       (print "[PASS] VM loader: resealed count, truncation and pool cases against guard pages")
       (loader-mutants cc wd tgt ambc rest)

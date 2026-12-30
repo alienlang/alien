@@ -2,6 +2,7 @@
 (module varlist_cases.compat
   (import sh :as sh)
   (import str :as s)
+  (import core_layout_header :as layout)
   (import layout_cases.support :only (need-run subdir))
   (import pure_drivers.harness :as h)
   (export header public-protos check-pins)
@@ -34,12 +35,16 @@
                            "AM_MAX_LAZY_ROWS" "257U" "AM_MAX_LAZY_TOTAL" "16777217U"))
             (constants nil '("AM_ERR_INVALID" "(-2)" "AM_ERR_OOM" "(-8)" "AM_ERR_VIEWPORT_ROWS" "(-12)" "AM_OK" "1"))))
 
+  ;; Protocol constants must be loaded before any planted overrides and before the compatibility header's pins.
+  (def- pin-compile ((cc str) (hdr str) (defs str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-include" "am_protocol.h" "-fsyntax-only" "-x" "c" "-")
+                 (cat defs "#include \"" hdr "\"\n")))
+
   ;; Exact same compile command on the unchanged header must exit 0, so a broken header cannot satisfy the 21 drifts.
   (def- run-pin-control ((cc str) (dir str)) -> bool (!io !exec !fs !fs-ro)
-    (let* ((d (subdir dir "pin-control")) (c (cat d "/pin.c")))
-      (write-file (cat d "/am_layout_v2.h") (read-file (header)))
-      (write-file c "#include \"am_runtime.h\"\n#include \"am_layout_v2.h\"\n")
-      (let ((r (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-fsyntax-only" c) "")))
+    (let* ((d (subdir dir "pin-control")) (hdr (cat d "/am_layout_v2.h")))
+      (write-file hdr (layout/c-live (read-file (header))))
+      (let ((r (pin-compile cc hdr "")))
         (if (not (= (at r 0) 0))
           (error (cat "ABI pin control failed on unchanged am_layout_v2.h:\n" (at r 2)))))
       t))
@@ -47,11 +52,10 @@
   ;; Include a private copy of the header with one drift; only a static assertion may reject it.
   (def- run-pins ((cases (list (tuple str str str))) (cc str) (dir str) (done i64)) -> i64 (!io !exec !fs !fs-ro)
     (if (null cases) done
-      (let* ((m (car cases)) (d (subdir dir (cat "pin-" (str done)))) (hdr (read-file (header)))
-             (drift (at m 0)) (c (cat d "/pin.c")))
-        (write-file (cat d "/am_layout_v2.h") (if (equal drift "") hdr (h/mutate hdr drift (at m 1))))
-        (write-file c (cat "#include \"am_runtime.h\"\n" (at m 2) "#include \"am_layout_v2.h\"\n"))
-        (let ((r (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-fsyntax-only" c) "")))
+      (let* ((m (car cases)) (d (subdir dir (cat "pin-" (str done)))) (hdr (layout/c-live (read-file (header))))
+             (drift (at m 0)) (copy (cat d "/am_layout_v2.h")))
+        (write-file copy (if (equal drift "") hdr (h/mutate hdr drift (at m 1))))
+        (let ((r (pin-compile cc copy (at m 2))))
           (if (or (= (at r 0) 0) (not (s/contains (at r 2) "static assertion failed")))
             (error (cat "ABI drift was not pinned: " (at m 0) (at m 2) "\n" (at r 2)))))
         (run-pins (cdr cases) cc dir (+ done 1)))))

@@ -3,6 +3,7 @@
   (import str :as s)
   (import sh :as sh)
   (import leaf_obj_audit :as oa)
+  (import core_layout_header :as layout)
   (import layout_cases.driver :only (build-cases))
   (import layout_cases.record_abi :only (record-check))
   (import layout_cases.support :only (source need-run subdir opt-dir compile-leaf build-output leaves))
@@ -20,30 +21,46 @@
           ((member (at (car specs) 0) seen) (distinct-targets (cdr specs) seen))
           (t (distinct-targets (cdr specs) (cons (at (car specs) 0) seen)))))
 
-  ;; The targets whose C structs the pins check, with their Clang triples.
+  ;; The targets whose engine structs the pins check, with their Clang triples.
   (def- pin-targets () -> (list (tuple str str))
     (list (vec "x86-64-linux" "x86_64-linux-gnu") (vec "aarch64-linux" "aarch64-linux-gnu") (vec "wasm32-none" "wasm32")))
+
+  ;; Keep the engine oracle separate from both the original leaf and the mutant headers.
+  (def- engine-header ((dir str) (target str)) -> str
+    (cat dir "/pins/engine-" target ".h"))
 
   ;; The structs must match on 64-bit and 32-bit targets, and one field of another width in the leaf must not.
   (def- pin-each ((dir str) (cc str) (rows (list (tuple str str)))) -> i64 (!io !exec !fs !fs-ro)
     (if (null rows) 0
       (let* ((target (at (car rows) 0)) (triple (at (car rows) 1)) (od (subdir dir "pins")) (stem (cat od "/" target))
-             (hdr (cat (opt-dir dir "-Os") "/am_layout_leaf_s_" target ".h")) (src (read-file (source))) (bad (cat stem ".als")))
-        (if (not (= (record-check cc triple hdr) 0)) (error (cat "layout leaf structs differ from the C structs on " target)))
+             (hdr (cat (opt-dir dir "-Os") "/am_layout_leaf_s_" target ".h")) (src (read-file (source))) (bad (cat stem ".als"))
+             (host (layout/emit "ext/touch/core/am_layouts.als" target (cat dir "/pins/engine-" target))))
+        (if (not (= (record-check cc triple hdr host) 0)) (error (cat "layout leaf structs differ from the engine on " target)))
         (if (not (= (len (s/split-str src "(mcache_evicted u8)")) 2)) (error "non-unique struct mutant anchor"))
         (write-file bad (s/replace-all src "(mcache_evicted u8)" "(mcache_evicted u16)"))
         (compile-leaf bad target "-Os" (cat stem ".o") (cat stem ".h"))
-        (if (not (= (record-check cc triple (cat stem ".h")) 1)) (error (cat "a wider leaf field passed the pins on " target)))
+        (if (not (= (record-check cc triple (cat stem ".h") host) 1)) (error (cat "a wider leaf field passed the pins on " target)))
         (pin-each dir cc (cdr rows)))))
 
-  ;; Pins on each target, and as the C-side control the 32-bit header against the 64-bit C structs and the reverse.
+  ;; A disabled header or a later-undefined offset must not satisfy the live layout inventory.
+  (def- inactive-pins ((dir str) (cc str)) -> i64 (!exec !fs !fs-ro)
+    (let* ((hdr (cat (opt-dir dir "-Os") "/am_layout_leaf_s_x86-64-linux.h")) (text (read-file hdr))
+           (host (engine-header dir "x86-64-linux")) (bad (cat dir "/pins/inactive.h")))
+      (write-file bad (cat "#if 0\n" text "\n#endif\n"))
+      (if (not (= (record-check cc "x86_64-linux-gnu" bad host) 1)) (error "#if 0 layout pins counted as live"))
+      (write-file bad (cat text "\n#undef amturn_OFF_mcache_evicted\n"))
+      (if (not (= (record-check cc "x86_64-linux-gnu" bad host) 1)) (error "#undef layout pin counted as live"))
+      0))
+
+  ;; Also reject a leaf header generated for the other pointer width on both engine targets.
   (def- audit-pins ((dir str) (cc str)) -> i64 (!io !exec !fs !fs-ro)
     (let ((od (opt-dir dir "-Os")))
       (pin-each dir cc (pin-targets))
-      (if (not (and (= (record-check cc "x86_64-linux-gnu" (cat od "/am_layout_leaf_s_wasm32-none.h")) 1)
-                    (= (record-check cc "wasm32" (cat od "/am_layout_leaf_s_x86-64-linux.h")) 1)))
-        (error "C structs of another pointer width passed the pins"))
-      (print "[PASS] layout leaf runtime structs: sizes, offsets and field widths agree on x86-64, AArch64 and Wasm32; 5/5 mismatches refused")
+      (if (not (and (= (record-check cc "x86_64-linux-gnu" (cat od "/am_layout_leaf_s_wasm32-none.h") (engine-header dir "x86-64-linux")) 1)
+                    (= (record-check cc "wasm32" (cat od "/am_layout_leaf_s_x86-64-linux.h") (engine-header dir "wasm32-none")) 1)))
+        (error "engine structs of another pointer width passed the pins"))
+      (inactive-pins dir cc)
+      (print "[PASS] layout leaf runtime structs: x86-64, AArch64 and Wasm32 agree; 5/5 mismatches plus #if 0 and #undef refused")
       0))
 
   ;; Audit the exact leaf set, prototypes and reserved AArch64 registers at both levels.

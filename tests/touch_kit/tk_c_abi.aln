@@ -107,9 +107,9 @@
           (pin (car p) (if (integerp got) (str got) value) (cdr p)))
         (check-constants facts kind (cdr xs)))))
 
-  ;; Both compilation modes see the generated leaf ABI and the engine types.
-  (def- header-args ((nsv-header str)) -> (list str)
-    (list "-include" nsv-header "-include" "ext/touch/core/am_runtime.h" "/dev/null"))
+  ;; Keep the public C ABI in the probe as well as the compiler-emitted private engine records.
+  (def- header-args ((nsv-header str) (layouts str)) -> (list str)
+    (list "-include" nsv-header "-include" layouts "-include" "ext/touch/core/am_aot_rt.h" "/dev/null"))
 
   ;; AST types preserve signedness and pointee widths that the raw FFI cannot check.
   (def- check-prototypes ((cc str) (headers (list str)) (xs (list (pair str str)))) -> bool !exec
@@ -125,12 +125,12 @@
   ;; Retain the old C shim's ABI, wire constant, and prototype pins in Alien.
   (def- check-abi ((cc str) (headers (list str)) (lines (list str))) -> bool !exec
     (let ((facts (index-debug lines (map))))
-      (check-layout facts "AmTNode" 0 '(("extra_off" . 24) ("prop_count" . 28) ("field_id" . 36) ("total_items" . 68)))
-      (check-layout facts "AmTProp" 0 '(("prop_id" . 0) ("is_str" . 2) ("str_off" . 8) ("str_len" . 12)))
+      (check-layout facts "amtnode" 0 '(("extra_off" . 24) ("prop_count" . 28) ("field_id" . 36) ("total_items" . 68)))
+      (check-layout facts "amtprop" 0 '(("prop_id" . 0) ("is_str" . 2) ("str_off" . 8) ("str_len" . 12)))
       (check-layout facts "AmPatchEnvelope" 72 nil)
       (check-layout facts "AmMeasureEnvelope" 32 '(("measure_env_gen" . 8) ("round" . 12) ("ammq_len" . 24)))
-      (check-layout facts "AmEvRec" 64 '(("aux_seq" . 52) ("str" . 56)))
-      (check-layout facts "AmSlabConfig" 68 nil)
+      (check-layout facts "amevrec" 64 '(("aux_seq" . 52) ("str" . 56)))
+      (check-layout facts "amslabconfig" 68 nil)
       (check-constants facts "macro"
         '(("AM_AMEV_HDR_SIZE" . "20") ("AM_AMEV_REC_HDR_SIZE" . "44") ("AM_AMMR_HDR_SIZE" . "24")
           ("AM_CAP_TIMER" . "1") ("AM_CAP_HAPTIC" . "4") ("AM_CAP_NATIVE" . "32")))
@@ -145,8 +145,8 @@
           ("am_nsv_parse" . "int64_t (const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t *)")))))
 
   ;; Compile an empty unit for the debug types and macros of the forced headers, then check them.
-  (def check ((cc str) (nsv-header str)) -> bool !exec
-    (let* ((headers (header-args nsv-header))
+  (def check ((cc str) (nsv-header str) (layouts str)) -> bool !exec
+    (let* ((headers (header-args nsv-header layouts))
            (ir (run! (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c"
                                    "-g" "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-fdebug-macro"
                                    "-S" "-emit-llvm" "-o" "-") headers)

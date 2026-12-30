@@ -1,7 +1,8 @@
-;;; Compare Clang's target-specific layouts for the compiler-emitted header and the independent host types.
+;;; Compare Clang's target-specific layouts for the independently emitted layout leaf and engine records.
 (module layout_cases.record_abi
   (import str :as s)
   (import sh :as sh)
+  (import core_layout_header :as layout)
   (export record-check)
 
   ;; The complete inventory must agree even if neither side emits a missing type.
@@ -20,7 +21,7 @@
     (let* ((word (part line key ",")) (stop (string-find word ")" 0)))
       (or (s/parse-int-strict (if (< stop 0) word (sub word 0 stop))) missing)))
 
-  ;; Anonymous C structs are indexed by typedef; the other records carry their own name.
+  ;; Index each record by its tag or typedef without depending on LLVM metadata ordering.
   (def- scopes ((lines (list str)) (wanted (list str)) (out (map str str))) -> (map str str)
     (if (null lines) out
       (let* ((line (car lines)) (name (string-downcase (part line "name: \"" "\"")))
@@ -48,15 +49,15 @@
       (let* ((field (car fields)) (v (get-or xs (cat record "." field) (vec -1 -1))))
         (flatten record prefix (cdr fields) base (put xs (cat "amturn." prefix field) (vec (at v 0) (+ base (at v 1))))))))
 
-  ;; Normalize the host's two nested AmTurn members and the C spelling of the VNode padding.
+  ;; Normalize the engine's two nested AmTurn members and its spelling of the VNode padding.
   (def- host-shape ((xs (map str (tuple i64 i64))) (word-bits i64)) -> (map str (tuple i64 i64))
     (let* ((word (vec word-bits 0)) (vp (get-or xs "amturn.vp" (vec -1 -1))) (ef (get-or xs "amturn.ef" (vec -1 -1)))
            (v (flatten "amviewport" "" '("w" "h" "safe_top" "safe_bot" "scale" "safe_left" "safe_right" "keyboard_bot")
                        (at vp 1) xs))
            (all (flatten "amefwriter" "ef_" '("buf" "cap" "len" "count") (at ef 1) v))
            (pod (put (put (put all "word" word) "word.bits" word) "amvnodeobj.pad1"
-                     (get-or xs "amvnodeobj._pad1" (vec -1 -1)))))
-      (del (del (del pod "amturn.vp") "amturn.ef") "amvnodeobj._pad1")))
+                     (get-or xs "amvnodeobj.abi_pad1" (vec -1 -1)))))
+      (del (del (del pod "amturn.vp") "amturn.ef") "amvnodeobj.abi_pad1")))
 
   ;; A matching key must have a real size and offset, not two matching missing sentinels.
   (def- matching? ((keys (list str)) (got (map str (tuple i64 i64))) (want (map str (tuple i64 i64)))) -> bool
@@ -69,10 +70,10 @@
     (sh/exec-cmd (list cc (cat "--target=" triple) "-ffreestanding" "-x" "c" "-std=c11" "-Wall" "-Wextra" "-Werror"
                        "-Wno-unused-function" "-g" "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-S" "-emit-llvm" "-o" "-" path) ""))
 
-  ;; Use the original runtime records as the oracle; the varlist suite checks its two additional records separately.
+  ;; Use the canonical engine records as the oracle; the varlist suite checks two additional records separately.
   ;; Return 1 for a layout mismatch and -1 for an unrelated compiler failure.
-  (def record-check ((cc str) (triple str) (hdr str)) -> i64 (!exec !fs-ro)
-    (let* ((leaf (dump cc triple hdr)) (host (dump cc triple "ext/touch/core/am_runtime.h")))
+  (def record-check ((cc str) (triple str) (hdr str) (engine str)) -> i64 (!exec !fs-ro)
+    (let* ((leaf (dump cc triple hdr)) (host (dump cc triple engine)))
       (cond
         ((not (= (at host 0) 0)) -1)
         ((not (= (at leaf 0) 0)) (if (s/contains (at leaf 2) "static assertion failed") 1 -1))
@@ -81,8 +82,8 @@
                 (got (layouts ll (scopes ll (records) (map)) (map)))
                 (want (host-shape (layouts hl (scopes hl (append (records) '("amviewport" "amefwriter")) (map)) (map))
                                   (if (equal triple "wasm32") 32 64)))
-                (offsets (- (len (s/split-str (read-file hdr) "_OFF_")) 1)))
-           ;; Two nested host definitions contribute 14 entries. The separate varlist check covers 10 offsets.
+                (offsets (layout/offset-count (layout/checked-header (list cc) triple (read-file hdr)))))
+           ;; Two nested engine definitions contribute 14 entries. The separate varlist check covers 10 offsets.
            (if (and (= (+ (len got) 14) (len want))
                     (= (+ (- (len got) (len (records))) 10) offsets)
                     (matching? (records) got want) (matching? (map-keys got) got want)) 0 1))))))

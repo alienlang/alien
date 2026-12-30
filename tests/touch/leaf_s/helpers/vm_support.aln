@@ -5,6 +5,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
+  (import core_layout_header :as layout)
   (export ok skip fail tier-dir first-failing leaf-names check-rt check-pins)
   ;; Report one passed check.
   (def ok ((msg str)) -> i64 !io
@@ -66,20 +67,50 @@
       (let ((r (sh/exec-cmd (car cmds) "")))
         (if (= (at r 0) 0) (first-failing (cdr cmds)) (vec (car cmds) (cat (at r 1) (at r 2)))))))
 
-  ;; Compile the pins of `hdr-dir/am_runtime.h` against one emitted header. Returns the exit code, or -1 for a failure
-  ;; that is no static assertion. At -O1, as in build_wasm.aln: -O2 gives the same verdicts and takes 20 s with clang 18.
-  (def- pins-in ((hdr-dir str) (cc str) (triple str) (hdr str) (fields i64)) -> i64 !exec
-    (let ((r (sh/exec-cmd (list cc (cat "--target=" triple) "-ffreestanding" "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                "-Wno-unused-function" "-DAM_VM_PINS" (cat "-DAM_VM_FIELDS=" (str fields))
-                                (cat "-I" hdr-dir) "-include" hdr "-S" "-o" "/dev/null" "-x" "c"
-                                (sh/path-join hdr-dir "am_runtime.h")) "")))
+  ;; Line markers distinguish the provider's active text from text brought in by its includes.
+  (def- own-lines ((lines (list str)) (file-marker str) (own bool) (out (list str))) -> (list str)
+    (if (null lines) (reverse out)
+      (let ((line (car lines)))
+        (if (s/starts-with line "# ")
+          (own-lines (cdr lines) file-marker (s/contains line file-marker) out)
+          (own-lines (cdr lines) file-marker own (if own (cons line out) out))))))
+
+  ;; Process conditionals like the real pin compile, but retain __COUNTER__ and AM_VM_FIELDS in the assertion.
+  (def- owns-pins? ((path str) (flags (list str))) -> bool (!exec !fs-ro)
+    (let ((prefix "_Static_assert(__COUNTER__ - AM_FIRST_PIN == AM_VM_FIELDS,"))
+      (if (not (s/contains (layout/c-live (read-file path)) prefix)) nil
+        (let ((r (sh/exec-cmd (append flags (list "-E" "-fdirectives-only" "-x" "c" path)) "")))
+          (if (not (= (at r 0) 0)) (error (cat "cannot preprocess pin candidate " path ":\n" (at r 2))))
+          (layout/c-pin? (s/join-nonempty (own-lines (s/split-lines (at r 1)) (cat " \"" path "\"") nil nil) "\n")
+            prefix (cat prefix " \"a field of the leaf has no pin\");"))))))
+
+  ;; Collect only headers that own the active assertion under this target's compile flags.
+  (def- pin-providers ((paths (list str)) (flags (list str)) (hits (list str))) -> (list str) (!exec !fs-ro)
+    (if (null paths) hits
+      (pin-providers (cdr paths) flags (if (owns-pins? (car paths) flags) (cons (car paths) hits) hits))))
+
+  ;; An inactive or ambiguous provider must never turn the control into an empty compile that appears to pass.
+  (def- pin-header ((dir str) (flags (list str))) -> str (!exec !fs-ro)
+    (let* ((r (sh/exec-cmd (list "find" dir "-maxdepth" "1" "-type" "f" "-name" "*.h") ""))
+           (hits (if (and (= (at r 0) 0) (not (equal (at r 1) "")))
+                   (pin-providers (s/split-lines (s/trim (at r 1))) flags nil) nil)))
+      (if (= (len hits) 1) (car hits) (error (cat "expected one AM_VM_PINS provider in " dir ": " (at r 2))))))
+
+  ;; Compile the core pins against the emitted layout, including optimized protocol predicates. Only a static
+  ;; assertion can reject a mutant; compiler failures are not kills.
+  (def- pins-in ((hdr-dir str) (cc str) (triple str) (hdr str) (fields i64)) -> i64 (!exec !fs-ro)
+    (let* ((flags (list cc (cat "--target=" triple) "-ffreestanding" "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                       "-Wno-unused-function" "-DAM_VM_PINS" (cat "-DAM_VM_FIELDS=" (str fields))
+                       (cat "-I" hdr-dir) "-include" hdr))
+           (r (sh/exec-cmd (append flags (list "-S" "-o" "/dev/null" "-x" "c" (pin-header hdr-dir flags))) "")))
       (if (or (= (at r 0) 0) (s/contains (at r 2) "static assertion failed")) (at r 0) -1)))
 
-  (def- pins ((root str) (cc str) (triple str) (hdr str) (fields i64)) -> i64 !exec
+  (def- pins ((root str) (cc str) (triple str) (hdr str) (fields i64)) -> i64 (!exec !fs-ro)
     (pins-in (sh/path-join root "ext/touch/core") cc triple hdr fields))
 
-  ;; Number of field offsets in an emitted header.
-  (def- offset-count ((hdr str)) -> i64 !fs-ro (- (len (s/split-str (read-file hdr) "_OFF_")) 1))
+  ;; Count only the macros remaining after the emitted header is preprocessed for its target.
+  (def- offset-count ((cc str) (triple str) (hdr str)) -> i64 (!exec !fs-ro)
+    (layout/offset-count (layout/checked-header (list cc) triple (read-file hdr))))
 
   ;; The same for the runtime leaf with its text `old` replaced.
   (def- edited-pins ((root str) (wd str) (cc str) (target str) (triple str) (old str) (new str)) -> i64 (!exec !fs !fs-ro)
@@ -88,22 +119,33 @@
       (write-file bad (s/replace-all src old new))
       (if (null (first-failing (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" target "-Os"
                                            "--emit-struct-defs" "--file" bad "--emit-header" h "--out-obj" (cat bad ".o")))))
-        (pins root cc triple h (offset-count h)) -1)))
+        (pins root cc triple h (offset-count cc triple h)) -1)))
 
   ;; This header parity test stays while C callers remain: each constant, range or admission edit must fail AM_VM_PINS.
-  (def- proto-pins-refused ((dir str) (proto str) (cc str) (hdr str) (n i64) (ms (list (pair str str)))) -> bool (!exec !fs)
+  (def- proto-pins-refused ((dir str) (proto str) (cc str) (hdr str) (n i64) (ms (list (pair str str)))) -> bool (!exec !fs !fs-ro)
     (if (null ms) t
       (let ((old (car (car ms))) (new (cdr (car ms))))
         (if (not (= (len (s/split-str proto old)) 2)) (error (cat "protocol mutant needs one site: " old)))
         (write-file (sh/path-join dir "am_protocol.h") (s/replace-all proto old new))
         (and (= (pins-in dir cc "x86_64-linux-gnu" hdr n) 1) (proto-pins-refused dir proto cc hdr n (cdr ms))))))
 
+  ;; Mutation anchors name only live tokens, never their explanatory comments.
+  (def- protocol-lines ((lines (list str))) -> (list str)
+    (if (null lines) nil (cons (s/trim-right (car lines)) (protocol-lines (cdr lines)))))
+
+  ;; Normalize trailing whitespace left by removed comments before applying each unique anchor.
+  (def- protocol-text ((path str)) -> str !fs-ro
+    (cat (s/join-nonempty (protocol-lines (s/split-lines (layout/c-live (read-file path)))) "\n") "\n"))
+
+  ;; Check protocol drifts only against private copies of the live core headers.
   (def- check-proto-pins ((root str) (wd str) (cc str) (hdr str) (n i64)) -> bool (!exec !fs !fs-ro)
-    (let ((dir (sh/path-join wd "pin_core")) (src (sh/path-join root "ext/touch/core")))
+    (let* ((dir (sh/path-join wd "pin_core")) (src (sh/path-join root "ext/touch/core"))
+           (proto (protocol-text (sh/path-join src "am_protocol.h"))))
       (and (null (first-failing (list (list "cp" "-r" src dir))))
-           (proto-pins-refused dir (read-file (sh/path-join src "am_protocol.h")) cc hdr n
+           (progn (write-file (sh/path-join dir "am_protocol.h") proto) (= (pins-in dir cc "x86_64-linux-gnu" hdr n) 0))
+           (proto-pins-refused dir proto cc hdr n
              (list (cons "0, 255" "0, 256")
-                   (cons "MAX_LINES */\n        { 0, 2" "MAX_LINES */\n        { 0, 3")
+                   (cons "{ 0, 65535 },\n        { 0, 2" "{ 0, 65535 },\n        { 0, 3")
                    (cons "ZSTACK = 3,\n    AM_VIEW_TEXT = 4" "ZSTACK = 4,\n    AM_VIEW_TEXT = 3")
                    (cons "SWIPE = 11" "SWIPE = 10")
                    (cons "<= AM_EV_SCROLL" "<= AM_EV_NAV_POP")
@@ -113,7 +155,7 @@
 
   ;; On one target the structs match, and a missing pin, a wider field and one more field in the leaf do not.
   (def- pin-target ((root str) (wd str) (cc str) (target str) (triple str)) -> bool (!exec !fs !fs-ro)
-    (let* ((hdr (sh/path-join (tier-dir wd "-Os") (cat "am_rt_leaf_s_" target ".h"))) (n (offset-count hdr)))
+    (let* ((hdr (sh/path-join (tier-dir wd "-Os") (cat "am_rt_leaf_s_" target ".h"))) (n (offset-count cc triple hdr)))
       (and (= (pins root cc triple hdr n) 0) (= (pins root cc triple hdr (+ n 1)) 1)
            (= (edited-pins root wd cc target triple "(aot_has_render_row u8)" "(aot_has_render_row u16)") 1)
            (= (edited-pins root wd cc target triple "(unacked_effects u8) (profile u8))" "(unacked_effects u8) (profile u8) (extra u8))") 1))))
@@ -121,7 +163,7 @@
   ;; The structs and constants of the leaves on 64-bit and 32-bit targets, and headers of the other pointer width.
   (def check-pins ((root str) (wd str) (cc str)) -> i64 (!io !exec !fs !fs-ro)
     (let* ((od (tier-dir wd "-Os")) (w32 (sh/path-join od "am_rt_leaf_s_wasm32-none.h")) (x64 (sh/path-join od "am_rt_leaf_s_x86-64-linux.h"))
-           (n (offset-count w32)))
+           (n (offset-count cc "wasm32" w32)))
       (cond
         ((not (pin-target root wd cc "x86-64-linux" "x86_64-linux-gnu")) (fail "struct pins on x86-64"))
         ((not (pin-target root wd cc "aarch64-linux" "aarch64-linux-gnu")) (fail "struct pins on AArch64"))
@@ -129,5 +171,5 @@
         ((not (and (= (pins root cc "x86_64-linux-gnu" w32 n) 1) (= (pins root cc "wasm32" x64 n) 1)))
          (fail "C structs of another pointer width passed the pins"))
         ((not (check-proto-pins root wd cc x64 n)) (fail "protocol constant or predicate drift passed the pins"))
-        (t (ok (cat (str n) " struct fields and the constants of both leaves pinned to C on x86-64, AArch64 and Wasm32, 19/19 mismatches refused"))))))
+        (t (ok (cat (str n) " struct fields and the constants of both leaves pinned to C on x86-64, AArch64 and Wasm32, protocol control passed, 19/19 mismatches refused"))))))
 )

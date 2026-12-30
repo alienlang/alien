@@ -1,0 +1,92 @@
+;;; Test-only compiler adapter for the canonical Touch records, which have no leaf entry on their own.
+(module core_layout_header
+  (import sh :as sh)
+  (import str :as s)
+  (export emit c-live c-pin? offset-count checked-header unique-form)
+
+  ;; Skip a quoted C token, respecting escaped delimiters.
+  (def- quoted-end ((text str) (i i64) (n i64) (quote-byte i64)) -> i64
+    (if (>= i n) n
+      (let ((b (byte text i)))
+        (cond ((= b quote-byte) (+ i 1))
+              ((= b 92) (quoted-end text (+ i 2) n quote-byte))
+              (t (quoted-end text (+ i 1) n quote-byte))))))
+
+  ;; Replace a block comment with whitespace, keeping its newlines and separating adjacent C tokens.
+  (def- block-gap ((text str) (i i64) (end i64) (gap (list str))) -> str
+    (if (= i end) (s/join-nonempty gap "")
+      (block-gap text (+ i 1) end (if (= (byte text i) 10) (cons "\n" gap) gap))))
+
+  ;; Scan only outside quoted tokens. Keep runs of live text intact for exact declaration pins.
+  (def- clean-c ((text str) (i i64) (start i64) (n i64) (chunks (list str))) -> str
+    (cond
+      ((>= i n) (s/join-nonempty (reverse (cons (sub text start n) chunks)) ""))
+      ((or (= (byte text i) 34) (= (byte text i) 39))
+       (clean-c text (quoted-end text (+ i 1) n (byte text i)) start n chunks))
+      ((string-eq-at text i "//")
+       (let* ((end (string-find text "\n" (+ i 2)))
+              (next (if (< end 0) n end)))
+         (clean-c text next next n (cons (sub text start i) chunks))))
+      ((string-eq-at text i "/*")
+       (let ((end (string-find text "*/" (+ i 2))))
+         (if (< end 0) (error "unterminated C block comment"))
+         (clean-c text (+ end 2) (+ end 2) n (cons (block-gap text (+ i 2) end '(" ")) (cons (sub text start i) chunks)))))
+      (t (clean-c text (+ i 1) start n chunks))))
+
+  ;; Strip comments for mutation anchors only; ABI oracles below use the real C preprocessor.
+  (def c-live ((text str)) -> str
+    (let ((spliced (s/replace-all (s/replace-all text "\\\r\n" "") "\\\n" "")))
+      (clean-c spliced 0 0 (len spliced) nil)))
+
+  ;; Reject a second declaration or a mismatched declaration even if another line has the expected spelling.
+  (def- pinned-line? ((lines (list str)) (prefix str) (want str) (seen bool)) -> bool
+    (if (null lines) seen
+      (let ((line (s/trim (car lines))))
+        (if (s/starts-with line prefix)
+          (and (not seen) (equal line want) (pinned-line? (cdr lines) prefix want t))
+          (pinned-line? (cdr lines) prefix want seen)))))
+
+  ;; Accept exactly one preprocessed line with the complete expected declaration or macro spelling.
+  (def c-pin? ((live str) (prefix str) (want str)) -> bool
+    (pinned-line? (s/split-lines live) prefix want nil))
+
+  ;; -dM emits each final macro once; references and declarations cannot fill an offset inventory slot.
+  (def- offset-lines ((lines (list str)) (n i64)) -> i64
+    (if (null lines) n
+      (let* ((line (car lines))
+             (name (if (s/starts-with line "#define ") (car (s/split-str (sub line 8 (len line)) " ")) "")))
+        (offset-lines (cdr lines) (if (s/contains name "_OFF_") (+ n 1) n)))))
+
+  ;; Count the final macro inventory, after conditional compilation and #undef have taken effect.
+  (def offset-count ((live str)) -> i64 (offset-lines (s/split-lines live) 0))
+
+  ;; Expand declarations separately from final macro definitions: -dD would retain later-undefined macros.
+  (def checked-header ((cc (list str)) (triple str) (text str)) -> str !exec
+    (let* ((args (append cc (if (equal triple "") nil (list (cat "--target=" triple)))
+                        (list "-ffreestanding" "-std=c11" "-Werror" "-E" "-x" "c")))
+           (decls (sh/exec-cmd (append args '("-P" "-")) text))
+           (macros (sh/exec-cmd (append args '("-dM" "-")) text)))
+      (if (or (not (= (at decls 0) 0)) (not (= (at macros 0) 0)))
+        (error (cat "Touch header preprocessing failed:\n" (at decls 2) (at macros 2))))
+      (cat (at decls 1) "\n" (at macros 1))))
+
+  ;; Index the matching top-level form, without letting a second match hide the first.
+  (def- matching-form ((forms (list any)) (kind sym) (name sym) (hit any)) -> any
+    (if (null forms) hit
+      (let ((form (car forms)))
+        (if (and (pairp form) (eq (car form) kind) (pairp (cdr form)) (eq (cadr form) name))
+          (if (null hit) (matching-form (cdr forms) kind name form) (error (cat "duplicate " (str kind) " " (str name))))
+          (matching-form (cdr forms) kind name hit)))))
+
+  ;; Pick a single parsed top-level Alien-S form without accepting a commented or duplicate definition.
+  (def unique-form ((forms (list any)) (kind sym) (name sym)) -> any
+    (let ((hit (matching-form forms kind name nil)))
+      (if (null hit) (error (cat "missing " (str kind) " " (str name))) hit)))
+
+  ;; Emit real target layouts rather than copying size or offset calculations into a test.
+  (def emit ((source str) (target str) (stem str)) -> str (!exec !fs !fs-ro)
+    (let ((unit (cat stem ".als")) (header (cat stem ".h")))
+      (write-file unit (cat (read-file source) "\n(def layout_probe () -> i64 (return (sizeof AmApp)))\n"))
+      (let ((r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" target "--emit-struct-defs"
+                                "--emit-header" header "--file" unit "--out-obj" (cat stem ".o")) "")))
+        (if (not (= (at r 0) 0)) (error (cat "Touch layout header " target ":\n" (at r 2))) header)))))

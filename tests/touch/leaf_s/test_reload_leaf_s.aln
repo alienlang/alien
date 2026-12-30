@@ -9,6 +9,7 @@
 (import valgrind_support :as vgs)
 (import str :as s)
 (import leaf_obj_audit :as oa)
+(import core_layout_header :as layout)
 (import result :as r)
 (import wasm :as w)
 
@@ -584,12 +585,12 @@
 
 ;; Build the reload entries and the authentication object beside them. Return the entries' object.
 (def- build-host ((target str) (opt str) (dir str)) -> str (!exec !fs-ro)
-  (let ((obj (cat dir "/am_reload_s.o")) (auth (cat dir "/am_reload_auth_s.o"))
+  (let ((obj (cat dir "/am_reload_s.o")) (auth (cat dir "/am_reload_auth_s.o")) (hdr (cat dir "/am_reload_s.h"))
         (base (list "build/alien" "--alien-s" "--hidden" "--target" target opt "--allow-extern-c" "--verify-ir" "--file")))
-    (oa/need-absent (list obj auth))
-    (checked (layout-build/args "." (append base (list "ext/touch/core/am_reload_s.als" "--out-obj" obj))))
+    (oa/need-absent (list obj auth hdr))
+    (checked (layout-build/args "." (append base (list "ext/touch/core/am_reload_s.als" "--emit-struct-defs" "--emit-header" hdr "--out-obj" obj))))
     (checked (layout-build/args "." (append base (list "ext/touch/core/am_reload_auth_s.als" "--out-obj" auth))))
-    (need-written (list obj auth)) obj))
+    (need-written (list obj auth hdr)) obj))
 
 ;; Link the shipped digest and UTF-8 kernels, not an older inline C implementation.
 (def- build-codec ((target str) (opt str) (dir str)) -> str (!exec !fs-ro)
@@ -620,28 +621,78 @@
                "aarch64-apple-ios" "arm64-apple-ios17.0" "aarch64-apple-ios-sim" "arm64-apple-ios17.0-simulator"
                "aarch64-apple-darwin" "arm64-apple-macos14.0" "wasm32-none" "wasm32-unknown-unknown") tgt ""))
 
-;; Extract an ABI declaration block, failing if the delimiters are missing.
-(def- abi-block ((text str) (start str) (stop str)) -> str
-  (let* ((a (string-find text start 0)) (b (if (< a 0) -1 (string-find text stop (+ a (len start))))))
-    (if (< b 0) (error (cat "missing reload ABI block: " start)) (sub text a b))))
+;; Compare complete caller declarations, ignoring only source formatting and comments.
+(def- caller-externs ((forms (list any)) (pins (list any))) -> bool
+  (or (null pins)
+      (and (equal (layout/unique-form forms 'extern-c (cadr (car pins))) (car pins)) (caller-externs forms (cdr pins)))))
 
-;; Count lines whose trimmed text is `want`, in source or tool output.
+;; Pin a direct function-body expression, never a comment, string, quote or dead nested branch.
+(def- caller-body ((forms (list any)) (name sym) (index i64)) -> any
+  (nth index (layout/unique-form forms 'def- name)))
+
+;; Plan and migration scratch pins belong to the functions that actually use the buffers.
+(def- caller-pins ((forms (list any))) -> bool
+  (and (caller-externs forms
+         '((extern-c c_next ((patch (ptr u8)) (n i64) (plan (ptr u32 mut))) -> i64 "am_reload_s_next")
+           (extern-c c_base ((base (ptr u8)) (n i64) (plan (ptr u32 mut))) -> i64 "am_reload_s_base")
+           (extern-c c_finish ((patch (ptr u8)) (n i64) (base (ptr u8)) (base_n i64) (plan (ptr u32 mut)) (cap i64)) -> i64
+                     "am_reload_s_finish")
+           (extern-c c_emit ((out (ptr u8 mut)) (out_n i64) (base (ptr u8)) (base_n i64) (patch (ptr u8)) (n i64)
+                             (plan (ptr u32))) -> i64 "am_reload_s_emit")
+           (extern-c c_schema_hex ((out (ptr u8 mut)) (hash i64)) -> i64 "am_reload_s_schema_hex")
+           (extern-c c_structural ((desc (ptr u8)) (n i64) (types (ptr u32)) (arena (ptr u8 mut)) (cap i64) (none (ptr u8))
+                                   (none_n i64) (st (ptr u8 mut)) (st_n i64)) -> i64 "am_reload_s_migrate")))
+       (equal (layout/unique-form forms 'def- 'check-strings)
+         '(def- check-strings ((d (ptr RlDelta) :borrowed) (plan (slice u8 mut))) -> i64
+            (if (< (len plan) 72) (return -1))
+            (let ((n i64 (c_next (field-get RlDelta patch d) (field-get RlDelta patch_len d) plan)))
+              (while (> n 0)
+                (if (= (c_utf8 (ptr-add (field-get RlDelta patch d) n) (- (load-u32 plan 56) n)) 0) (return -24))
+                (set! n (c_next (field-get RlDelta patch d) (field-get RlDelta patch_len d) plan)))
+              (return n))))
+       (equal (caller-body forms 'rebuild-small 5) '(local-buf plan 328))
+       (equal (caller-body forms 'rebuild-large 5) '(local-buf plan 16456))
+       (equal (caller-body forms 'run-block 5) '(local-buf st 6760))
+       (equal (caller-body forms 'schema-name 5) '(local-buf hex 16))
+       (equal (caller-body forms 'schema-name 6) '(c_schema_hex hex (field-get RlCall hash c)))))
+
+;; Require one live declaration of the exact function, not a similarly named entry or a static redeclaration.
+(def- rebuild-decl? ((lines (list str)) (seen bool)) -> bool
+  (if (null lines) seen
+    (let* ((line (car lines)) (want " 'int (const uint8_t *, size_t, const uint8_t *, size_t, uint8_t *, size_t, size_t *, bool)'"))
+      (if (and (s/starts-with line "FunctionDecl ") (s/contains line " am_bc_rebuild_delta '"))
+        (let ((decl (s/replace-all line "_Bool)" "bool)")))
+          (and (not seen) (or (s/ends-with decl want) (s/ends-with decl (cat want " external-linkage")))
+               (rebuild-decl? (cdr lines) t)))
+        (rebuild-decl? (cdr lines) seen)))))
+
+;; The legacy JNI declaration uses int, size_t* and bool where the emitted leaf uses ptrdiff_t, RlWord* and size_t.
+;; Pin its C function type independently, without including the two incompatible spellings in one translation unit.
+(def- runtime-rebuild-pinned? ((cc str)) -> bool (!exec !fs-ro)
+  (let ((ast (checked (list cc "-std=c11" "-ffreestanding" "-fsyntax-only" "-Xclang" "-ast-dump"
+                           "-Xclang" "-ast-dump-filter=am_bc_rebuild_delta" "-include" "ext/touch/core/am_runtime.h"
+                           "-x" "c" "/dev/null"))))
+    (rebuild-decl? (s/split-lines ast) nil)))
+
+;; Pin the emitted plan and caller, plus the legacy plan constants and JNI-facing entry while the header exists.
+(def- check-runtime-abi ((cc str) (dir str)) -> bool (!exec !fs-ro)
+  (let* ((forms (parse-lisp (read-file "ext/touch/core/am_reload_s.als")))
+         (plan (layout/checked-header (list cc) "" (read-file (cat dir "/am_core_reload_leaf_s.h"))))
+         (entry (layout/checked-header (list cc) "" (read-file (cat dir "/am_reload_s.h"))))
+         (legacy (sh/file-p "ext/touch/core/am_runtime.h")))
+    (if (and (caller-pins forms)
+             (layout/c-pin? plan "#define amreloadplan_SIZEOF " "#define amreloadplan_SIZEOF 72")
+             (layout/c-pin? plan "#define amreloadplan_OFF_pos " "#define amreloadplan_OFF_pos 56")
+             (layout/c-pin? entry "ptrdiff_t am_bc_rebuild_delta("
+               "ptrdiff_t am_bc_rebuild_delta(const uint8_t *base, size_t base_len, const uint8_t *patch, size_t patch_len, uint8_t *out, size_t cap, struct rlword *out_len, size_t check_target);")
+             (layout/c-pin? entry "#define rlword_OFF_v " "#define rlword_OFF_v 0"))
+      (if (or (not legacy) (runtime-rebuild-pinned? cc)) t
+        (error "reload ABI drift: am_bc_rebuild_delta in am_runtime.h"))
+      (error "reload ABI drift in emitted headers, reload consumer or live runtime header"))))
+
+;; Count llvm-readobj lines whose trimmed text is `want`.
 (def- count-lines ((ls (list str)) (want str) (n i64)) -> i64
   (if (null ls) n (count-lines (cdr ls) want (if (equal (s/trim (car ls)) want) (+ n 1) n))))
-
-;; The leaf headers are checked by audit-headers. Pin the surviving C bridge, the migration declaration, and the
-;; 18-word plan and word-14 cursor at their actual leaf use sites.
-(def- check-runtime-abi () -> bool !fs-ro
-  (let* ((h (read-file "ext/touch/core/am_runtime.h")) (c (read-file "ext/touch/core/am_reload_s.als"))
-         (leaf (read-file "ext/touch/core/am_reload_leaf_s.als"))
-         (bridge (abi-block h "AM_CORE_LEAF_HIDDEN int am_bc_rebuild_delta" "#endif"))
-         (migrate (abi-block c "(extern-c c_structural " "\"am_reload_s_migrate\")"))
-         (plan-checks (count-lines (s/split-lines c) "(if (< (len plan) 72) (return -1))" 0)))
-    (if (and (equal (s/bytes-to-hex (sha256 bridge)) "7abe807e3071bb704e8f2b85d26d140fe3d859cddb5b0ac7677306e57553bf89")
-             (equal (s/bytes-to-hex (sha256 migrate)) "d2ceac227684a9c4197014c758f48f51acc61ed5977fdc1341a3cbf13237d814")
-             (= plan-checks 3) (s/contains leaf "(pos i64 (ptr-load-u32 plan 14))")
-             (s/contains c "(local-buf st 6760)"))
-      t (error "reload bridge, migration or plan ABI drift"))))
 
 ;; llvm-readobj must exit 0 and list exactly `n` exports, each hidden (private extern on Mach-O).
 (def- readobj-exports ((readobj str) (obj str) (fmt i64) (n i64)) -> i64 (!io !exec)
@@ -752,15 +803,21 @@
       (error (cat "reload oracle printed no verdict: " tag)) nil)
     0))
 
-;; The leaves' generated prototypes must agree with those that am_runtime.h gives their C callers.
-(def- check-prototypes ((cc str) (headers (list str))) -> str !exec
-  (checked (append (list cc "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-fsyntax-only" "-Iext/touch/core"
-                         "-include" "am_runtime.h") headers (list "-x" "c" "/dev/null"))))
+;; Check emitted entry/kernel declarations together and also against the live runtime header while it exists.
+;; Deleting that legacy header automatically leaves the emitted-header check in place.
+(def- check-prototypes ((cc str) (headers (list str))) -> str (!exec !fs-ro)
+  (let ((args (list cc "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-fsyntax-only")))
+    (checked (append args headers (list "-x" "c" "/dev/null")))
+    ;; check-runtime-abi pins the two representations separately. Both must coexist with the same leaf declarations.
+    (if (sh/file-p "ext/touch/core/am_runtime.h")
+      (checked (append args (list "-include" "ext/touch/core/am_runtime.h") (cddr headers) (list "-x" "c" "/dev/null"))) "")))
 
 ;; Differential legs over the leaves already built in `od` (-Os) and `od2` (-O2).
 (def- oracle-legs ((od str) (od2 str) (cc str) (san-cc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((obj (host-driver od target "reload_cases/reload_oracle_cases.aln" "ffi,io"))
-         (headers (list "-include" (cat od "/am_reload_leaf_s.h") "-include" (cat od "/am_core_reload_leaf_s.h"))))
+         (headers (list "-include" (cat od "/am_reload_s.h") "-include" (cat od "/am_reload_leaf_s.h")
+                        "-include" (cat od "/am_core_reload_leaf_s.h"))))
+    (check-runtime-abi cc od)
     (check-prototypes cc headers)
     (oracle-run cc nil od obj "os" "8000" "1" nil)
     (oracle-run cc nil od2 obj "o2" "8000" "2" nil)
@@ -770,7 +827,7 @@
     (+ (if-some (gcc (oa/find-tool "gcc"))
          (progn (check-prototypes gcc headers)
                 (oracle-run gcc nil od obj "gcc" "2000" "4" nil)
-                (print "[PASS] reload oracle GCC link; GCC and Clang accept the leaf headers beside am_runtime.h") 0)
+                (print "[PASS] reload oracle GCC link; GCC and Clang accept emitted headers and the runtime header when present") 0)
          (skip-leg "reload oracle GCC: gcc not found"))
        (if-some (vg (sh/which "valgrind"))
          ;; Valgrind can write its own core file even when the client is non-dumpable.
@@ -855,8 +912,7 @@
 
 ;; Check hosted, instrumented C and Valgrind paths sequentially on one isolated corpus.
 (def- hosted ((dir str) (cc str) (san-cc str) (target str) (parent str)) -> i64 (!io !exec !fs !fs-ro)
-  (let* ((_ (check-runtime-abi))
-         (od (opt-dir dir "-Os")) (src (host-driver od target "reload_cases/reload_delta_cases.aln" "ffi,io,fs"))
+  (let* ((od (opt-dir dir "-Os")) (src (host-driver od target "reload_cases/reload_delta_cases.aln" "ffi,io,fs"))
          (_ (build-codec target "-Os" od))
          (leaves (list (build-leaf nil target "-Os" od) (build-leaf t target "-Os" od)))
          (data (cat od "/cases")) (bin (cat od "/probe")) (rows (cat od "/mutant-cases"))
@@ -905,7 +961,8 @@
       (policy-mutation-test od cc target (policy-mutations))
       (suite-verdict (+ parent-skips vg-skips oracle-skips migrate-skips qemu-skips refused-skips)))))
 
-;; Run on Linux with the host's Typed Alien-S ABI.
+;; Run on Linux with the host's Typed Alien-S ABI. The reload guard checks emitted headers plus am_runtime.h
+;; while that live legacy caller contract remains; it needs only emitted headers after the legacy header is deleted.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((os (s/trim (checked (list "uname" "-s"))))
          (arch (s/trim (checked (list "uname" "-m"))))

@@ -25,7 +25,7 @@
 (def- struct-count ((p c-ptr)) -> u32
   (return (field-get AmStructObj field_count (ptr-cast p (ptr AmStructObj)))))
 
-;; Like the header helper, the first arena containing the header owns the verdict.
+;; The first arena containing the header owns the verdict.
 (def- space-of ((c (ptr AmExecCtx)) (p c-ptr)) -> (ptr AmArena)
   (let ((i i64 0) (n i64 (field-get AmExecCtx nspaces c)))
     (while (< i n)

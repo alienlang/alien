@@ -68,12 +68,21 @@
                 (vec "-Os" "ext/touch/core/am_ambp_stream.als" "am_ambp_stream.o")))
         (list (build-nsv-leaf dir)))))
 
+  ;; Build a test-only Alien-S probe so the compiler emits the engine's canonical private records for this host.
+  (def- engine-header ((target str) (dir str)) -> str (!exec !fs !fs-ro)
+    (let ((src (cat dir "/tk_layouts.als")) (hdr (cat dir "/tk_layouts.h")))
+      (write-file src (cat (read-file "ext/touch/core/am_layouts.als") "\n(def layout_probe () -> i64 (return (sizeof AmApp)))\n"))
+      (let ((r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" target "--emit-struct-defs"
+                                "--emit-header" hdr "--file" src "--out-obj" (cat dir "/tk_layouts.o")) "")))
+        (if (not (= (at r 0) 0)) (error (cat "TouchKit engine layout probe: " (at r 2))) hdr))))
+
   ;; Compile tests/touch_kit/tk_native_driver.aln, link with core + leaves + the shared test ABI, and run args.
   (def compile-and-run-driver ((clang str) (dir str) (run-args (list str))) -> (vec any) (!io !exec !fs !fs-ro)
-    (let* ((leaves (build-touch-leaves dir))
-           (bridge (abi/objects nil (host-target) dir))
+    (let* ((target (host-target)) (leaves (build-touch-leaves dir))
+           (layouts (engine-header target dir))
+           (_abi (c-abi/check clang (cat dir "/am_native_service.h") layouts))
+           (bridge (abi/objects nil target dir))
            (obj (cat dir "/tk_native_driver.o"))
-           (_abi (c-abi/check clang (cat dir "/am_native_service.h")))
            (bin (cat dir "/tk_native_driver"))
            (ar (sh/exec-cmd (list "build/alien" "--target" (host-target) "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                                   "--strict-types" "--caps" "ffi,io,fs-ro" "-O2"
