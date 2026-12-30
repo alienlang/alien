@@ -51,9 +51,11 @@
   (let ((f (c-dlsym lib name))) (must! (not (= f 0)) (cat "missing symbol " name)) f))
 
 ;; Loads the freestanding kernel using only the system linker and the Alien FFI.
-(def- build! ((target str) (src str) (stem str)) -> Api (!exec !fs-ro !ffi)
-  (let* ((alien (or (sh/getenv "ALIEN") "build/alien")) (obj (cat stem ".o")) (so (cat stem ".so"))
-         (defs (if (equal target "aarch64-linux") "bf16-kernels,bf16-aarch64" "bf16-kernels,bf16-x86-64")))
+;; The selector stays explicit so the TBI suite can compile the AArch64
+;; address policy for the native x86-64 target, where validation is integer
+;; work and this process never dereferences a tagged pointer.
+(def- build-defs! ((target str) (defs str) (src str) (stem str)) -> Api (!exec !fs-ro !ffi)
+  (let* ((alien (or (sh/getenv "ALIEN") "build/alien")) (obj (cat stem ".o")) (so (cat stem ".so")))
     (step! (list alien "--file" src "--target" target "--quoted-def" defs "-Os" "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
     (step! (list (or (sh/getenv "LD") "ld") "-shared" "-z" "noexecstack" "-o" so obj))
     (let ((lib (c-dlopen so 2)))
@@ -61,6 +63,10 @@
       (make-api lib (symbol! lib "v128_bf16_init") (symbol! lib "v128_bf16_has_simd")
         (symbol! lib "v128_bf16_check_overlap") (symbol! lib "v128_bf16_gemm_f32")
         (symbol! lib "v128_bf16_gemv_f32") (symbol! lib "v128_bf16_to_f32") (symbol! lib "v128_f32_to_bf16_rne")))))
+
+;; Builds with the selector that matches the target, as callers must.
+(def- build! ((target str) (src str) (stem str)) -> Api (!exec !fs-ro !ffi)
+  (build-defs! target (if (equal target "aarch64-linux") "v128-bf16-a64" "v128-bf16-x64") src stem))
 
 ;; Initializes a mode and checks the public dispatch query.
 (def- mode! ((p Api) (off i64)) -> i64 !ffi
@@ -305,6 +311,29 @@
                 (fx= 0 (cvt (api-wide p) mode 9 out4 a4)) (wide-ok? out a 0 9)
                 (fx= 0 (cvt (api-narrow p) mode 9 b5 out4)) (narrow-ok? b out 0 9)) "valid tagged loads and stores")))
 
+;; x86-64 keeps the original unsigned-word rules in both modes: a tagged
+;; null is a nonzero high address, a declared span may cross 2^56, and
+;; only wraparound of the full word is invalid. Every accepted case here
+;; declares work that returns before any access.
+(def- x64-full-word! ((p Api)) -> i64 !ffi
+  (let ((t4 12970366926827028480) (t5 13042424520864956416) (cross 72057594037927919))
+    (must! (and (fx= 0 (ovl p t4 0 65536 0)) (fx= 0 (ovl p t4 16 65536 16))
+                (fx= 0 (ovl p 0 0 65536 0)) (fx= 1 (ovl p 0 16 0 16))
+                (fx= 0 (ovl p cross 18 65536 16)) (fx= 0 (ovl p (+ t4 65536) 64 (+ t5 65536) 64)))
+           "x86-64 overlap query changed")
+    (dolist (off '(0 1))
+      (let ((mode (mode! p off)))
+        (must! (and (fx= 0 (gemm p mode 0 0 0 t4 131072 196608))
+                    (fx= 0 (gemm p mode 0 0 0 65536 t5 196608))
+                    (fx= 0 (gemm p mode 0 0 0 65536 131072 t4))
+                    (fx= 0 (gemv p mode 0 0 t5 131072 t4))
+                    (fx= 0 (cvt (api-wide p) mode 0 t4 65536))
+                    (fx= 0 (cvt (api-narrow p) mode 0 65536 t5))
+                    (fx= 0 (gemm p mode 1 0 9 cross 131072 196608))
+                    (fx= 0 (gemm p mode 0 1 9 65536 (+ t4 72057594037927919) 196608))
+                    (fx= -1 (gemm p mode 0 0 0 0 131072 196608)))
+               "x86-64 kernel address rules changed")))))
+
 ;; Rejections must neither touch the declared pointers nor modify real buffers.
 (def- contract! ((p Api) (mode i64) (a i64) (b i64) (out i64) (page i64)) -> i64 !ffi
   (let ((hi 18446744073709551615) (cap 1073741824) (limit 18446744071562067968))
@@ -389,6 +418,232 @@
           (unmap! st 16)
           (print "[PASS] both PROT_NONE controls SIGSEGV; live FP_INVALID and FP_OVERFLOW controls SIGFPE; raw sNaN conversions do not trap") 0)))))
 
+;; Top-byte tags exercised natively: none, 0xb4 and 0xb5 in the top byte.
+(def- tbi-tags () -> (list int) (list 0 12970366926827028480 13042424520864956416))
+
+;; Ordered tag pairs for aliases, including 0xb4 against 0xb5 and no tag.
+(def- tbi-pairs () -> (list (pair int int))
+  (let ((t4 12970366926827028480) (t5 13042424520864956416))
+    (list (cons t4 t5) (cons t5 t4) (cons t4 0) (cons 0 t4) (cons t5 0) (cons 0 t5))))
+
+;; Base whose declared bytes end at 2^56 + extra, under the given tag.
+(def- tbi-ceil ((tag int) (bytes i64) (extra i64)) -> int
+  (+ tag (fx+ (fx- 72057594037927936 bytes) extra)))
+
+;; Conjunction over fixtures, for witnesses that must report rather than stop.
+(def- (all-cases a) ((xs (list a)) (f (fn (a) bool !ffi))) -> bool !ffi
+  (if (null xs) t (and (funcall f (car xs)) (all-cases (cdr xs) f))))
+
+;; The overlap query dereferences nothing, so every operand can be checked
+;; directly under every tag: null empty and live, an end of exactly 2^56
+;; accepted in either position, 2^56 + 1 refused, tagged aliases at a
+;; zero, one-BF16 and one-f32 shift, adjacency, and disjoint retagged bases.
+(def- tbi-overlap? ((p Api)) -> bool !ffi
+  (and
+    (all-cases (tbi-tags) (lambda ((tag int)) -> bool
+      (and (fx= 1 (ovl p tag 0 65536 0)) (fx= 1 (ovl p 65536 0 tag 0))
+           (fx= 1 (ovl p tag 16 65536 16)) (fx= 1 (ovl p 65536 16 tag 16))
+           (fx= 0 (ovl p (tbi-ceil tag 16 0) 16 65536 16))
+           (fx= 0 (ovl p 65536 16 (tbi-ceil tag 16 0) 16))
+           (fx= 0 (ovl p (tbi-ceil tag 1 0) 1 65536 0))
+           (fx= 1 (ovl p (tbi-ceil tag 16 1) 16 65536 16))
+           (fx= 1 (ovl p 65536 16 (tbi-ceil tag 16 1) 16))
+           (fx= 1 (ovl p (tbi-ceil tag 1 1) 1 65536 0))
+           (fx= 0 (ovl p (+ tag 65536) 0 65536 16))
+           (fx= 0 (ovl p (+ tag 65536) 64 (+ tag 131072) 64)))))
+    (all-cases (tbi-pairs) (lambda ((pr (pair int int))) -> bool
+      (all-cases '(0 2 4 63) (lambda ((shift i64)) -> bool
+        (let ((a (+ (car pr) 65536)) (b (+ (cdr pr) (fx+ 65536 shift))))
+          (and (fx= 1 (ovl p a 64 b 64)) (fx= 1 (ovl p b 64 a 64))))))))
+    (let ((t4 12970366926827028480) (t5 13042424520864956416))
+      (and (fx= 0 (ovl p (+ t4 65536) 64 (+ t5 65600) 64))
+           (fx= 0 (ovl p (+ t5 65600) 64 (+ t4 65536) 64))
+           (fx= 0 (ovl p (+ t4 65536) 64 (+ t5 131072) 64))
+           (fx= 1 (ovl p (+ t4 65536) 18446744073709551615 131072 0))
+           (fx= 1 (ovl p 131072 0 (+ t5 65536) 18446744073709551615))))))
+
+;; Kernel cases that cannot reach memory even when a fault accepts them:
+;; empty output still declares each dot input in turn, so tagged null and
+;; both sides of 2^56 stay observable for every operand the shape allows.
+;; Conversions and outputs contribute their empty null and disjoint bases
+;; here, while their live ceiling cases run in the refusal and child suites.
+(def- tbi-empty? ((p Api) (mode i64)) -> bool !ffi
+  (and
+    (all-cases (tbi-tags) (lambda ((tag int)) -> bool
+      (let ((a (+ tag 65536)) (b (+ tag 131072)) (c (+ tag 196608))
+            (top (+ tag 72057594037927935)))
+        (and (fx= 0 (gemm p mode 0 0 0 a b c)) (fx= 0 (gemv p mode 0 0 a b c))
+             (fx= 0 (cvt (api-wide p) mode 0 c a)) (fx= 0 (cvt (api-narrow p) mode 0 a c))
+             (fx= -1 (gemm p mode 0 0 0 tag b c)) (fx= -1 (gemm p mode 0 0 0 a tag c))
+             (fx= -1 (gemm p mode 0 0 0 a b tag)) (fx= -1 (gemv p mode 0 0 tag b c))
+             (fx= -1 (gemv p mode 0 0 a tag c)) (fx= -1 (gemv p mode 0 0 a b tag))
+             (fx= -1 (cvt (api-wide p) mode 0 tag a)) (fx= -1 (cvt (api-wide p) mode 0 c tag))
+             (fx= -1 (cvt (api-narrow p) mode 0 tag c)) (fx= -1 (cvt (api-narrow p) mode 0 a tag))
+             (fx= 0 (gemm p mode 1 0 9 (tbi-ceil tag 18 0) b c))
+             (fx= -1 (gemm p mode 1 0 9 (tbi-ceil tag 18 1) b c))
+             (fx= 0 (gemm p mode 0 1 9 a (tbi-ceil tag 18 0) c))
+             (fx= -1 (gemm p mode 0 1 9 a (tbi-ceil tag 18 1) c))
+             (fx= 0 (gemv p mode 0 9 a (tbi-ceil tag 18 0) c))
+             (fx= -1 (gemv p mode 0 9 a (tbi-ceil tag 18 1) c))
+             (fx= 0 (gemm p mode 0 0 0 a b top)) (fx= 0 (gemv p mode 0 0 a b top))
+             (fx= 0 (cvt (api-wide p) mode 0 top a)) (fx= 0 (cvt (api-wide p) mode 0 c top))
+             (fx= 0 (cvt (api-narrow p) mode 0 top c)) (fx= 0 (cvt (api-narrow p) mode 0 a top))
+             (fx= 0 (gemm p mode 0 1 9 a a c)) (fx= 0 (gemm p mode 1 0 9 a a c))
+             (fx= 0 (gemv p mode 0 9 a a c))))))
+    (let* ((t4 12970366926827028480) (t5 13042424520864956416)
+           (a (+ t4 65536)) (b (+ t5 131072)) (c 196608) (alias (+ t5 65536)))
+      (and (fx= 0 (gemm p mode 0 1 9 a b c)) (fx= 0 (gemv p mode 0 9 a b c))
+           (fx= 0 (cvt (api-wide p) mode 0 c a)) (fx= 0 (cvt (api-narrow p) mode 0 b c))
+           (fx= 0 (gemm p mode 0 1 9 a alias c)) (fx= 0 (gemm p mode 1 0 9 a alias c))
+           (fx= 0 (gemv p mode 0 9 a alias c))))))
+
+;; The fault witness: integer validation plus no-access kernel shapes, in
+;; both dispatch modes. Live refusals would fault under some mutants, so
+;; only the clean suite below runs those.
+(def- tbi-witness? ((p Api) (mode i64)) -> bool !ffi
+  (and (tbi-overlap? p) (tbi-empty? p mode)))
+
+;; Live tagged null and a live end of 2^56 + 1 for every operand of every
+;; kernel, under no tag, 0xb4 and 0xb5. Clean validation refuses each call
+;; before any access, so the synthetic bases are never dereferenced.
+(def- tbi-live-limits! ((p Api) (mode i64)) -> i64 !ffi
+  (dolist (tag (tbi-tags))
+    (let ((a (+ tag 65536)) (b 131072) (c 196608))
+      (must! (and (fx= -1 (gemm p mode 1 1 9 tag b c)) (fx= -1 (gemm p mode 1 1 9 a tag c))
+                  (fx= -1 (gemm p mode 1 1 9 a b tag)) (fx= -1 (gemv p mode 1 9 tag b c))
+                  (fx= -1 (gemv p mode 1 9 a tag c)) (fx= -1 (gemv p mode 1 9 a b tag))
+                  (fx= -1 (gemm p mode 1 1 0 tag b c)) (fx= -1 (gemv p mode 1 0 a tag c))
+                  (fx= -1 (cvt (api-wide p) mode 9 tag a)) (fx= -1 (cvt (api-wide p) mode 9 c tag))
+                  (fx= -1 (cvt (api-narrow p) mode 9 tag c)) (fx= -1 (cvt (api-narrow p) mode 9 a tag)))
+             "live tagged null, every operand"))
+    (must! (and (fx= -1 (gemm p mode 1 1 9 (tbi-ceil tag 18 1) 131072 196608))
+                (fx= -1 (gemm p mode 1 1 9 65536 (tbi-ceil tag 18 1) 196608))
+                (fx= -1 (gemm p mode 1 1 9 65536 131072 (tbi-ceil tag 4 1)))
+                (fx= -1 (gemv p mode 1 9 (tbi-ceil tag 18 1) 131072 196608))
+                (fx= -1 (gemv p mode 1 9 65536 (tbi-ceil tag 18 1) 196608))
+                (fx= -1 (gemv p mode 1 9 65536 131072 (tbi-ceil tag 4 1)))
+                (fx= -1 (cvt (api-wide p) mode 9 (tbi-ceil tag 36 1) 65536))
+                (fx= -1 (cvt (api-wide p) mode 9 196608 (tbi-ceil tag 18 1)))
+                (fx= -1 (cvt (api-narrow p) mode 9 (tbi-ceil tag 18 1) 196608))
+                (fx= -1 (cvt (api-narrow p) mode 9 65536 (tbi-ceil tag 36 1))))
+           "live end of 2^56 + 1, every operand")))
+
+;; Every prohibited output/input pair under ordered tag pairs, with the
+;; second base shifted by zero, one BF16 element, or one f32 element in
+;; either address order. Shapes stay large enough that a shifted span
+;; still intersects, and the remaining operand sits far away.
+(def- tbi-aliases! ((p Api) (mode i64)) -> i64 !ffi
+  (dolist (pr (tbi-pairs))
+    (dolist (shift '(0 2 4))
+      (let* ((in (+ (car pr) 65536)) (in2 (+ (car pr) (fx+ 65536 shift)))
+             (out (+ (cdr pr) 65536)) (out2 (+ (cdr pr) (fx+ 65536 shift))) (far 262144))
+        (must! (and (fx= -1 (gemm p mode 3 3 9 in far out2))
+                    (fx= -1 (gemm p mode 3 3 9 in2 far out))
+                    (fx= -1 (gemm p mode 3 3 9 far in out2))
+                    (fx= -1 (gemm p mode 3 3 9 far in2 out))
+                    (fx= -1 (gemv p mode 3 9 in far out2))
+                    (fx= -1 (gemv p mode 3 9 in2 far out))
+                    (fx= -1 (gemv p mode 3 9 far in out2))
+                    (fx= -1 (gemv p mode 3 9 far in2 out))
+                    (fx= -1 (cvt (api-wide p) mode 9 out2 in))
+                    (fx= -1 (cvt (api-wide p) mode 9 out in2))
+                    (fx= -1 (cvt (api-narrow p) mode 9 out2 in))
+                    (fx= -1 (cvt (api-narrow p) mode 9 out in2)))
+               "tagged output/input alias, shifted in either order")))))
+
+;; Real buffers prove that a tagged alias of a real output writes nothing,
+;; and that untagged read-read aliasing still computes the exact dot.
+(def- tbi-real! ((p Api) (mode i64) (a i64) (b i64) (out i64)) -> i64 !ffi
+  (let ((t4 12970366926827028480) (t5 13042424520864956416))
+    (ffi-memset a 165 64) (ffi-memset b 165 64) (ffi-memset out 165 64)
+    (must! (and (fx= -1 (gemm p mode 1 1 9 (+ t4 out) b out))
+                (fx= -1 (gemm p mode 1 1 9 a (+ t5 (fx+ out 2)) out))
+                (fx= -1 (gemv p mode 1 9 (+ t5 out) b out))
+                (fx= -1 (gemv p mode 1 9 a (+ t4 (fx+ out 2)) out))
+                (fx= -1 (cvt (api-wide p) mode 9 out (+ t4 out)))
+                (fx= -1 (cvt (api-narrow p) mode 9 out (+ t5 (fx+ out 4))))
+                (ffi-memeq a 0 out 0 64) (ffi-memeq b 0 out 0 64))
+           "tagged alias of a real output wrote memory")
+    (fill16! a 0 9 (lambda ((_i i64)) -> i64 16256))
+    (must! (and (fx= 0 (gemm p mode 1 1 9 a a out)) (fx= (bits@ out 0) 1091567616)
+                (fx= 0 (gemv p mode 1 9 a (fx+ a 2) out))
+                (fx= 0 (gemv p mode 1 8 a (fx+ a 2) out)) (fx= (bits@ out 0) 1090519040))
+           "untagged read-read aliasing, exact and one element shifted")))
+
+;; A child that reaches memory proves validation accepted the call: on an
+;; x86-64 host a tagged or 2^56-ceiling base cannot be mapped, so acceptance
+;; is a SIGSEGV, while a refusal would return -1 and exit cleanly instead.
+(def- tbi-accepted! ((st i64) (label str) (action (fn () bool !ffi))) -> i64 !ffi
+  (must! (fx= 11 (child! st 0 action)) label))
+
+;; An end of exactly 2^56 stays live for every operand under every tag.
+;; Inputs fault on their first load and outputs on their first store, which
+;; is only reachable once null, range and overlap checks have all passed.
+(def- tbi-ceiling-live! ((p Api) (mode i64) (st i64) (a i64) (b i64) (out i64)) -> i64 !ffi
+  (dolist (tag (tbi-tags))
+    (tbi-accepted! st "GEMM A ending at 2^56"
+      (lambda () -> bool (fx= 0 (gemm p mode 1 1 9 (tbi-ceil tag 18 0) b out))))
+    (tbi-accepted! st "GEMM B ending at 2^56"
+      (lambda () -> bool (fx= 0 (gemm p mode 1 1 9 a (tbi-ceil tag 18 0) out))))
+    (tbi-accepted! st "GEMM C ending at 2^56"
+      (lambda () -> bool (fx= 0 (gemm p mode 1 1 0 a b (tbi-ceil tag 4 0)))))
+    (tbi-accepted! st "GEMV A ending at 2^56"
+      (lambda () -> bool (fx= 0 (gemv p mode 1 9 (tbi-ceil tag 18 0) b out))))
+    (tbi-accepted! st "GEMV x ending at 2^56"
+      (lambda () -> bool (fx= 0 (gemv p mode 1 9 a (tbi-ceil tag 18 0) out))))
+    (tbi-accepted! st "GEMV y ending at 2^56"
+      (lambda () -> bool (fx= 0 (gemv p mode 1 0 a b (tbi-ceil tag 4 0)))))
+    (tbi-accepted! st "widen dst ending at 2^56"
+      (lambda () -> bool (fx= 0 (cvt (api-wide p) mode 9 (tbi-ceil tag 36 0) a))))
+    (tbi-accepted! st "widen src ending at 2^56"
+      (lambda () -> bool (fx= 0 (cvt (api-wide p) mode 9 out (tbi-ceil tag 18 0)))))
+    (tbi-accepted! st "narrow dst ending at 2^56"
+      (lambda () -> bool (fx= 0 (cvt (api-narrow p) mode 9 (tbi-ceil tag 18 0) out))))
+    (tbi-accepted! st "narrow src ending at 2^56"
+      (lambda () -> bool (fx= 0 (cvt (api-narrow p) mode 9 a (tbi-ceil tag 36 0)))))))
+
+;; Disjoint retagged bases, and retagged read-read aliases of one real
+;; buffer, likewise reach memory in a child. Tagged forms cannot succeed
+;; on this host, but a refusal would be visible as a clean exit.
+(def- tbi-retagged-live! ((p Api) (mode i64) (st i64) (a i64) (b i64) (out i64)) -> i64 !ffi
+  (dolist (tag (list 12970366926827028480 13042424520864956416))
+    (tbi-accepted! st "GEMM disjoint retagged bases"
+      (lambda () -> bool (fx= 0 (gemm p mode 1 1 9 (+ tag a) (+ tag b) (+ tag out)))))
+    (tbi-accepted! st "GEMV disjoint retagged bases"
+      (lambda () -> bool (fx= 0 (gemv p mode 1 9 (+ tag a) (+ tag b) (+ tag out)))))
+    (tbi-accepted! st "widen disjoint retagged bases"
+      (lambda () -> bool (fx= 0 (cvt (api-wide p) mode 9 (+ tag out) (+ tag a)))))
+    (tbi-accepted! st "narrow disjoint retagged bases"
+      (lambda () -> bool (fx= 0 (cvt (api-narrow p) mode 9 (+ tag a) (+ tag out))))))
+  (let ((t4 12970366926827028480) (t5 13042424520864956416))
+    (tbi-accepted! st "GEMM mixed disjoint tags"
+      (lambda () -> bool (fx= 0 (gemm p mode 1 1 9 (+ t4 a) (+ t5 b) out))))
+    (tbi-accepted! st "GEMM read-read alias under 0xb4 and 0xb5"
+      (lambda () -> bool (fx= 0 (gemm p mode 1 1 9 (+ t4 a) (+ t5 a) out))))
+    (tbi-accepted! st "GEMV read-read alias under 0xb4 and no tag"
+      (lambda () -> bool (fx= 0 (gemv p mode 1 9 (+ t4 a) a out))))
+    (tbi-accepted! st "GEMV read-read alias shifted one element"
+      (lambda () -> bool (fx= 0 (gemv p mode 1 8 (+ t4 a) (+ t5 (fx+ a 2)) out))))
+    (tbi-accepted! st "conversions with mixed disjoint tags"
+      (lambda () -> bool (fx= 0 (cvt (api-wide p) mode 9 (+ t5 out) (+ t4 a)))))))
+
+;; A missing selector, or the shared kernels alone, must not compile at all.
+(def- tbi-refused-build! ((args (list str)) (label str)) -> i64 (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 60 nil args "")))
+    (must! (not (fx= (at r 0) 0)) label)))
+
+;; Both omitted-selector forms fail closed for the host target.
+(def- tbi-selectors! ((target str) (dir str) (src str)) -> i64 (!exec !fs-ro)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")))
+    (tbi-refused-build!
+      (list alien "--file" src "--target" target "-Os" "--allow-fp-simd" "--verify-ir"
+            "--out-obj" (cat dir "/no-selector.o"))
+      "omitting --quoted-def compiled")
+    (tbi-refused-build!
+      (list alien "--file" src "--target" target "--quoted-def" "v128-bf16-common"
+            "-Os" "--allow-fp-simd" "--verify-ir" "--out-obj" (cat dir "/common-alone.o"))
+      "shared kernels alone compiled without an address policy")))
+
 ;; A mutant must target one occurrence inside the named definition.
 (struct Fault (label str) (fn-name str) (old str) (new str))
 
@@ -456,6 +711,103 @@
     (let ((n (faults! target dir src mem page xs (list (read-file (cat dir "/clean.o"))))))
       (must! (fx= n (length xs)) "missing fault checks")
       (print (cat "[PASS] " (str n) "/" (str (length xs)) " byte-distinct numerical faults caught; comment-only no-op survives both modes")) 0)))
+
+;; Address-policy faults. The AArch64 helpers come first in the source, so
+;; the mutator's first same-named definition is the policy under test, and
+;; the no-access witness catches each fault without dereferencing a tag.
+(def- tbi-faults () -> (list Fault)
+  (list
+    (make-fault "TBI untagging removed" "bf16-address" "(bit-and addr 0x00ffffffffffffff)" "addr")
+    (make-fault "TBI untagging keeps the top bit" "bf16-address" "0x00ffffffffffffff" "0x80ffffffffffffff")
+    (make-fault "TBI kernels accept null" "bf16-range-ok" "(and (!= addr 0) (u<= bytes (- 0x0100000000000000 addr)))" "(u<= bytes (- 0x0100000000000000 addr))")
+    (make-fault "TBI kernels accept empty null" "bf16-range-ok" "(!= addr 0)" "(or (!= addr 0) (= bytes 0))")
+    (make-fault "TBI overlap accepts null" "bf16-span-invalid" "(or (= addr 0) (u> bytes (- 0x0100000000000000 addr)))" "(u> bytes (- 0x0100000000000000 addr))")
+    (make-fault "TBI overlap accepts empty null" "bf16-span-invalid" "(= addr 0)" "(and (= addr 0) (!= bytes 0))")
+    (make-fault "TBI kernels refuse exactly 2^56" "bf16-range-ok" "0x0100000000000000" "0x00ffffffffffffff")
+    (make-fault "TBI kernels accept 2^56 + 1" "bf16-range-ok" "0x0100000000000000" "0x0100000000000001")
+    (make-fault "TBI overlap refuses exactly 2^56" "bf16-span-invalid" "0x0100000000000000" "0x00ffffffffffffff")
+    (make-fault "TBI overlap accepts 2^56 + 1" "bf16-span-invalid" "0x0100000000000000" "0x0100000000000001")
+    (make-fault "TBI adjacency overlaps, low base first" "bf16-overlap" "(u< (- b a) an)" "(u<= (- b a) an)")
+    (make-fault "TBI adjacency overlaps, high base first" "bf16-overlap" "(u< (- a b) bn)" "(u<= (- a b) bn)")))
+
+;; Each address fault needs a byte-distinct AArch64-policy object and a
+;; witness failure in at least one mode, never a build or load failure.
+(def- tbi-faults! ((target str) (dir str) (src str) (xs (list Fault)) (seen (list str))) -> i64
+    (!io !exec !ffi !fs !fs-ro)
+  (if (null xs) 0
+    (let* ((f (car xs)) (text (mutant src f)) (stem (cat dir "/tbi-mutant-" (str (length xs)))) (file (cat stem ".als")))
+      (must! (not (equal src text)) "TBI mutant source unchanged")
+      (write-file file text)
+      (let* ((p (build-defs! target "v128-bf16-a64" file stem)) (code (read-file (cat stem ".o")))
+             (simd (tbi-witness? p (mode! p 0))) (scalar (tbi-witness? p (mode! p 1))))
+        (must! (not (member code seen)) (cat "TBI mutant object not byte-distinct: " (fault-label f)))
+        (must! (fx= 0 (c-dlclose (api-lib p))) "dlclose TBI mutant")
+        (must! (not (and simd scalar)) (cat "TBI fault survived: " (fault-label f)))
+        (print (cat "[PASS] TBI fault caught: " (fault-label f)))
+        (fx+ 1 (tbi-faults! target dir src (cdr xs) (cons code seen)))))))
+
+;; Visits build fixtures whose work runs tools rather than the FFI.
+(def- (each-exec a) ((xs (list a)) (f (fn (a) i64 (!exec !fs-ro)))) -> i64 (!exec !fs-ro)
+  (if (null xs) 0 (progn (funcall f (car xs)) (each-exec (cdr xs) f))))
+
+;; Every shipped combination carries its matching selector, passes strict
+;; unprivileged MIR and object audits, and imports no symbols at all.
+(def- build-matrix! ((dir str) (src str)) -> i64 (!io !exec !fs-ro)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien"))
+        (irv (or (sh/getenv "ALIEN_IR_VERIFY") "build/alien-ir-verify")))
+    (each-exec (list "x86-64-linux" "x86-64-none" "aarch64-linux" "aarch64-none")
+      (lambda ((target str)) -> i64 (each-exec (list "-O1" "-O2" "-Os")
+        (lambda ((opt str)) -> i64
+        (let* ((stem (cat dir "/matrix-" target opt)) (obj (cat stem ".o")) (mir (cat stem ".mir"))
+               (defs (if (s/starts-with target "aarch64-") "v128-bf16-a64" "v128-bf16-x64")))
+          (step! (list alien "--file" src "--target" target "--quoted-def" defs opt
+                       "--allow-fp-simd" "--verify-ir" "--emit-mir" mir "--out-obj" obj))
+          (step! (list irv "--air-file" mir "--target" target "--strict-unpriv"
+                       "--allow-fp-simd" "--obj-file" obj))
+          (let ((r (sh/exec-timeout 60 nil (list (or (sh/getenv "NM") "nm") "-u" obj) "")))
+            (must! (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) ""))
+                   (cat "undefined symbols in " target " " opt))))))))
+    (print "[PASS] 12/12 builds with matching selectors; strict-unpriv audits pass and nm -u is empty") 0))
+
+;; The AArch64 address policy runs natively here: on an x86-64 host the
+;; v128-bf16-a64 selector compiles for x86-64-linux, because validation is
+;; integer work and no tagged pointer is dereferenced in this process.
+;; Both dispatch modes run every operand under no tag, 0xb4 and 0xb5, and
+;; a comment-only control proves the witness itself is not the failure.
+(def- tbi-suite! ((target str) (dir str) (path str) (mem (vec i64)) (page i64)) -> i64
+    (!io !exec !ffi !fs !fs-ro)
+  (build-matrix! dir path)
+  (tbi-selectors! target dir path)
+  (let* ((p (build-defs! target "v128-bf16-a64" path (cat dir "/tbi-clean")))
+         (a (at mem 0)) (b (at mem 1)) (out (at mem 2)) (st (map! 16 3))
+         (signal (and (equal target "x86-64-linux") (not (valgrind?)))))
+    (dolist (off '(0 1))
+      (let ((mode (mode! p off)))
+        (must! (tbi-witness? p mode) "clean TBI witness")
+        (tbi-live-limits! p mode)
+        (tbi-aliases! p mode)
+        (must! (and (shape? p mode mem page 5 3 17 nil t nil) (shape? p mode mem page 4 1 19 nil t t)
+                    (cvt-tail? p mode mem page 19 nil))
+               "AArch64 policy changed untagged real work")
+        (tbi-real! p mode a b out)
+        (if signal
+          (progn (tbi-ceiling-live! p mode st a b out) (tbi-retagged-live! p mode st a b out))
+          0)))
+    (unmap! st 16)
+    (print (if signal
+             "[PASS] native AArch64 TBI, both modes: tagged null, 2^56 and 2^56 + 1, aliases, read-read, and child-proved live acceptance"
+             "[SKIP] child-proved live TBI acceptance needs an x86-64 host outside Valgrind; validation, refusals and faults still ran"))
+    (let* ((src (read-file path)) (no (cat dir "/tbi-noop")) (xs (tbi-faults)))
+      (write-file (cat no ".als") (cat src "\n;; Comment-only TBI negative control.\n"))
+      (let ((control (build-defs! target "v128-bf16-a64" (cat no ".als") no)))
+        (must! (and (tbi-witness? control (mode! control 0)) (tbi-witness? control (mode! control 1)))
+               "TBI no-op failed")
+        (must! (fx= 0 (c-dlclose (api-lib control))) "dlclose TBI no-op"))
+      (let ((n (tbi-faults! target dir src xs (list (read-file (cat dir "/tbi-clean.o"))))))
+        (must! (fx= n (length xs)) "missing TBI fault checks")
+        (print (cat "[PASS] " (str n) "/" (str (length xs)) " byte-distinct TBI faults caught; comment-only no-op survives both modes"))))
+    (must! (fx= 0 (c-dlclose (api-lib p))) "dlclose TBI clean")
+    0))
 
 ;; Checks all benchmark outputs without including checks or output clearing in elapsed time.
 (def- all-bits? ((p i64) (i i64) (n i64) (want i64) (half bool)) -> bool !ffi
@@ -529,13 +881,14 @@
       (contract! p mode a b out page)
       (let ((arm64 (equal target "aarch64-linux")))
         (tagged-overlap! p a arm64)
-        (if arm64 (tagged-kernels! p mode a b out) 0)
+        (if arm64 (tagged-kernels! p mode a b out) (x64-full-word! p))
         (print (if arm64 "[PASS] AArch64 tagged overlap, null, range and tagged loads/stores"
-          "[PASS] x86-64 overlap keeps all 64 address bits (AArch64 tag rules not executed on x86-64)")))
+          "[PASS] x86-64 overlap keeps all 64 address bits")))
       (print "[PASS] K=0..33, both guard ends, exact and bounded dots, underflow, overflow repair, and full range checks")
       (if (valgrind?) (print "[SKIP] signal-death controls under Valgrind; positive dual-end guard placements still tested")
         (live! p mode page a b out (equal target "aarch64-linux")))
       (mutation-suite! p target dir src mem page)
+      (tbi-suite! target dir src mem page)
       (unmap! (fx- a page) (fx* 3 page)) (unmap! (fx- b page) (fx* 3 page)) (unmap! (fx- out page) (fx* 3 page)))
     (if (equal (sh/getenv "ALIEN_V128_BF16_BENCH") "1")
       (progn (print "[BENCH] -Os, unpinned, best of five alternating rounds; all outputs checked")

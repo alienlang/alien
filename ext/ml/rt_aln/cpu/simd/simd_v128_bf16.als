@@ -1,7 +1,18 @@
 ;;; Portable BF16 kernels for baseline x86-64 SSE2 and AArch64 NEON.
-;;; Build with --allow-fp-simd --verify-ir and select the leaf forms with
-;;; --quoted-def bf16-kernels,bf16-x86-64 (x86-64) or bf16-kernels,bf16-aarch64 (AArch64).
-;;; Use the selector that matches --target. No libc, heap, or mutable state.
+;;; Build with --allow-fp-simd --verify-ir and exactly one target-matched
+;;; selector: --quoted-def v128-bf16-x64 for x86-64-linux and x86-64-none, or
+;;; --quoted-def v128-bf16-a64 for aarch64-linux and aarch64-none. Typed
+;;; Alien-S cannot query the target, so the selector supplies the address
+;;; policy. Omitting --quoted-def, or selecting the shared kernels alone,
+;;; fails to compile because no policy helpers exist. The wrong selector is
+;;; not a harmless default, though: v128-bf16-x64 on AArch64 treats tagged
+;;; aliases as disjoint memory, accepts a tagged null as a nonzero address,
+;;; and lets a declared span cross 2^56, while v128-bf16-a64 on x86-64 strips
+;;; a real top byte and so rejects or aliases valid high addresses. Never mix
+;;; the selector and --target outside a test that exercises validation
+;;; integers only and never dereferences a tagged pointer. There is no libc,
+;;; heap, local buffer, or mutable state; byte views of BF16 spans use byte
+;;; offsets (element index times 2), and f32 views keep element offsets.
 ;;;
 ;;; The host reads ALIEN_NO_SIMD (if applicable) and passes its boolean to init.
 ;;; Pass the returned mode as the last argument to each kernel. This makes even
@@ -9,8 +20,14 @@
 ;;; With either mode, bad dimensions (outside [0, 2^30]), NULL pointers, wrapped
 ;;; declared ranges, and output/input overlap are rejected (-1) before any write,
 ;;; even for empty work. Inputs may alias each other. Pointers need no alignment.
-;;; AArch64 checks low 56 bits for null, range and overlap (Top Byte Ignore),
-;;; without changing the pointers used for memory access. x86-64 checks all 64.
+;;; AArch64 untags a validation copy of every address with
+;;; (bit-and addr 0x00ffffffffffffff) before the null, range, and overlap
+;;; checks, so Top Byte Ignore applies in that order to every operand: a
+;;; tagged null such as 0xb400000000000000 is null for empty and live shapes,
+;;; an exclusive end of exactly 2^56 fits while 2^56 + 1 is refused, and the
+;;; same low 56 bits under 0xb4, 0xb5, or no tag is the same memory. Loads
+;;; and stores keep the caller's original tagged pointers; only validation
+;;; copies lose the top byte. x86-64 checks all 64 bits exactly as before.
 ;;; Empty work succeeds without accessing memory, except K=0 writes +0.0.
 ;;;
 ;;; Like the v512 BF16 dot kernels, both arms treat BF16 subnormal factors as
@@ -33,16 +50,9 @@
 ;;; gamma_j = j*2^-53/(1-j*2^-53). The final rounding can overflow to infinity.
 ;;; Conversions use only bits and work independently of the FP environment.
 
-;; x86-64 addresses retain the full word in range and overlap checks.
-(def bf16-x86-64 ()
-  '((def- bf16-address-mask () -> u64 (return 0xffffffffffffffff))))
-
-;; AArch64 TBI treats all top-byte tags for one address as the same memory.
-(def bf16-aarch64 ()
-  '((def- bf16-address-mask () -> u64 (return 0x00ffffffffffffff))))
-
-;; Shared leaves; select one target's address mask alongside these forms.
-(def bf16-kernels ()
+;; Shared kernels. The address policy helpers come from the target selector,
+;; so these forms alone deliberately do not compile.
+(def v128-bf16-common ()
   '(
 ;; Selects caller-owned mode 0 (scalar) or 1 (baseline SIMD).
 (def v128_bf16_init ((disable-simd i64)) -> i64
@@ -58,21 +68,20 @@
   (if (u<= a b) (return (if (u< (- b a) an) 1 0)))
   (return (if (u< (- a b) bn) 1 0)))
 
-;; Compare the last occupied byte to the address ceiling, without adding an end
-;; address that might overflow. An invalid nonempty span always returns 1.
+;; Returns 1 for overlap or for a span the target policy refuses, and 0 for
+;; disjoint or empty spans. AArch64 refuses an untagged base of zero here as
+;; well as in the kernels, for empty and live spans alike, because a tagged
+;; null is still null; x86-64 keeps its unsigned-word query unchanged, where
+;; only a nonempty span whose last byte wraps the word is invalid.
 (def v128_bf16_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
-  (let* ((mask u64 (call-leaf bf16-address-mask)) (aa u64 (bit-and a mask)) (ba u64 (bit-and b mask)))
-    (if (or (and (!= an 0) (u> (- an 1) (- mask aa)))
-            (and (!= bn 0) (u> (- bn 1) (- mask ba)))) (return 1))
+  (let* ((aa u64 (call-leaf bf16-address a)) (ba u64 (call-leaf bf16-address b)))
+    (if (or (= (call-leaf bf16-span-invalid aa an) 1)
+            (= (call-leaf bf16-span-invalid ba bn) 1)) (return 1))
     (return (call-leaf bf16-overlap aa an ba bn))))
 
 ;; Bounds dimensions so their products and byte lengths fit signed i64.
 (def- bf16-dim-ok ((n i64)) -> i64
   (return (if (and (>= n 0) (<= n 1073741824)) 1 0)))
-
-;; Non-null buffer bases leave at most mask - addr + 1 addressable bytes.
-(def- bf16-range-ok ((addr u64) (bytes u64) (mask u64)) -> i64
-  (return (if (and (!= addr 0) (u<= bytes (+ (- mask addr) 1))) 1 0)))
 
 ;; Reinterprets packed BF16 elements as bytes for unaligned SIMD loads.
 (def- bf16-bytes ((p (ptr u16))) -> (values (ptr u8) i64)
@@ -154,12 +163,12 @@
 (def v128_bf16_gemm_f32 ((m i64) (n i64) (k i64) (a (ptr u16)) (b (ptr u16)) (c (ptr f32 mut)) (mode i64)) -> i64
   (if (or (= (call-leaf bf16-dim-ok m) 0) (= (call-leaf bf16-dim-ok n) 0) (= (call-leaf bf16-dim-ok k) 0))
     (return -1))
-  (let* ((mask u64 (call-leaf bf16-address-mask))
-         (aa u64 (bit-and (ptr-addr a) mask)) (ba u64 (bit-and (ptr-addr b) mask)) (ca u64 (bit-and (ptr-addr c) mask))
+  (let* ((aa u64 (call-leaf bf16-address (ptr-addr a))) (ba u64 (call-leaf bf16-address (ptr-addr b)))
+         (ca u64 (call-leaf bf16-address (ptr-addr c)))
          (cn i64 (* m n)) (ab u64 (* (* m k) 2)) (bb u64 (* (* n k) 2)) (cb u64 (* cn 4)))
-    (if (or (= (call-leaf bf16-range-ok aa ab mask) 0)
-            (= (call-leaf bf16-range-ok ba bb mask) 0)
-            (= (call-leaf bf16-range-ok ca cb mask) 0)
+    (if (or (= (call-leaf bf16-range-ok aa ab) 0)
+            (= (call-leaf bf16-range-ok ba bb) 0)
+            (= (call-leaf bf16-range-ok ca cb) 0)
             (= (call-leaf bf16-overlap ca cb aa ab) 1)
             (= (call-leaf bf16-overlap ca cb ba bb) 1))
       (return -1))
@@ -174,10 +183,10 @@
 ;; Either direction requires the same disjoint BF16 and f32 byte spans.
 (def- bf16-cvt-ok ((n i64) (wide u64) (packed u64)) -> i64
   (if (= (call-leaf bf16-dim-ok n) 0) (return 0))
-  (let* ((mask u64 (call-leaf bf16-address-mask)) (wa u64 (bit-and wide mask)) (pa u64 (bit-and packed mask))
+  (let* ((wa u64 (call-leaf bf16-address wide)) (pa u64 (call-leaf bf16-address packed))
          (wb u64 (* n 4)) (pb u64 (* n 2)))
-    (return (if (and (= (call-leaf bf16-range-ok wa wb mask) 1)
-                     (= (call-leaf bf16-range-ok pa pb mask) 1)
+    (return (if (and (= (call-leaf bf16-range-ok wa wb) 1)
+                     (= (call-leaf bf16-range-ok pa pb) 1)
                      (= (call-leaf bf16-overlap wa wb pa pb) 0)) 1 0))))
 
 ;; BF16 -> f32, preserving all bits including signaling NaNs.
@@ -212,3 +221,43 @@
       (set! i (+ i 1)))
     (return 0)))
 ))
+
+;; AArch64 Top Byte Ignore policy. This group comes before the x86-64 group so
+;; the test fault mutator finds these same-named helpers first.
+(def v128-bf16-a64-policy ()
+  '(
+;; Strips the top byte for validation only; memory access keeps the original.
+(def- bf16-address ((addr u64)) -> u64 (return (bit-and addr 0x00ffffffffffffff)))
+
+;; An untagged base is non-null and its exclusive end stays at or below 2^56.
+;; Subtracting from the ceiling cannot overflow, and it accepts exactly 2^56
+;; while refusing 2^56 + 1 for any declared byte length.
+(def- bf16-range-ok ((addr u64) (bytes u64)) -> i64
+  (return (if (and (!= addr 0) (u<= bytes (- 0x0100000000000000 addr))) 1 0)))
+
+;; The overlap query applies the same null and ceiling rules, empty or not.
+(def- bf16-span-invalid ((addr u64) (bytes u64)) -> i64
+  (return (if (or (= addr 0) (u> bytes (- 0x0100000000000000 addr))) 1 0)))
+))
+
+;; x86-64 policy: the full 64-bit word, with the original checks verbatim.
+(def v128-bf16-x64-policy ()
+  '(
+;; Keeps all 64 address bits, so different top bytes are different memory.
+(def- bf16-address ((addr u64)) -> u64 (return addr))
+
+;; Non-null buffer bases leave at most 0xffffffffffffffff - addr + 1 bytes.
+(def- bf16-range-ok ((addr u64) (bytes u64)) -> i64
+  (return (if (and (!= addr 0) (u<= bytes (+ (- 0xffffffffffffffff addr) 1))) 1 0)))
+
+;; Only a nonempty span can be invalid, when its last byte wraps the word.
+;; Comparing the last occupied byte avoids adding an end that might overflow.
+(def- bf16-span-invalid ((addr u64) (bytes u64)) -> i64
+  (return (if (and (!= bytes 0) (u> (- bytes 1) (- 0xffffffffffffffff addr))) 1 0)))
+))
+
+;; Full x86-64 module for x86-64-linux and x86-64-none.
+(def v128-bf16-x64 () (append (v128-bf16-common) (v128-bf16-x64-policy)))
+
+;; Full AArch64 module for aarch64-linux and aarch64-none.
+(def v128-bf16-a64 () (append (v128-bf16-common) (v128-bf16-a64-policy)))
