@@ -1341,7 +1341,7 @@
     (xa-air-opt-le2 (cdr r0) "lv3_bi" "i64" "l.add" (car r0) (xa-air-iop cbo) fx)))
 
 ;; Materialize loop-invariant `f64` scalars `scs` into `(smap . ms)` (kept scalar in preheader so `v.zeroupper` never clobbers YMMs).
-(def- xa-lv3-mat-f64-scs (scs lp fx am smap ms)
+(def xa-lv3-mat-f64-scs (scs lp fx am smap ms)
   (if (null scs) (cons smap ms)
     (let ((m (xa-air-opt-loop-mat (car scs) lp fx am ms 0)))
       (if (null m) nil (xa-lv3-mat-f64-scs (cdr scs) lp fx am (put smap (str (car scs)) (car m)) (cdr m))))))
@@ -1636,11 +1636,6 @@
     (let ((cv (xa-air-opt-le1 ms "lv3_fi" "f32" "l.cvt.f32.f64" (nth (nth 1 (car specs)) dps) fx)))
       (xa-lv3-f32-inits (cdr specs) dps (cdr cv) fx (cons (car cv) acc)))))
 
-;; Materialize loop-invariant `f32` scalars `scs` into `smap`: `(smap . ms)` or nil.
-(def- xa-lv3-mat-f32-scs (scs lp fx am smap ms)
-  (if (null scs) (cons smap ms)
-    (let ((m (xa-air-opt-loop-mat (car scs) lp fx am ms 0)))
-      (if (null m) nil (xa-lv3-mat-f32-scs (cdr scs) lp fx am (put smap (str (car scs)) (car m)) (cdr m))))))
 
 ;; Load and quiet 4 `f32` lanes `(list e0 e1 e2 e3 ms)` for `f32` leaf `nd`, memoized in `ms[2]`.
 (def- xa-lv3-f32-leaf4 (nd off4 vnz lmap smap ms fx)
@@ -1692,7 +1687,7 @@
       (let* ((am (nth 1 dp)) (vl0 (nth 2 dp)) (cl (nth 4 dp)) (dps (nth 6 dp))
              (p4-nm (nth 10 dp)) (b4-nm (nth 11 dp)) (z4-nm (nth 12 dp)) (tk6 (nth 13 dp))
              (hn (vec-ref lp 5))
-             (sm (xa-lv3-mat-f32-scs scs lp fx am (map) (xa-air-opt-loop-ms tk6))))
+             (sm (xa-lv3-mat-f64-scs scs lp fx am (map) (xa-air-opt-loop-ms tk6))))
         (if (null sm) nil
           (let* ((fi (xa-lv3-f32-inits specs dps (cdr sm) fx nil))
                  (nz0 (xa-air-opt-le2 (cdr fi) "lv3_n0" "f64" "l.bitcast" (xa-air-top "f64") (xa-air-iop -9223372036854775808) fx))
@@ -1770,11 +1765,6 @@
         nil))
     nil))
 
-;; Allocate a fresh `<pfx>_<k>` SSA name absent from `valtbl`/`taken` using cursor `'__k`.
-(def- xa-ovh-w256-fresh (pfx valtbl taken)
-  (let* ((k0 (if (has taken '__k) (get taken '__k) 0))
-         (r (xa-air-opt-licm-fresh-k pfx "_" k0 valtbl taken)))
-    (cons (cdr r) (put (put taken (cdr r) t) '__k (car r)))))
 
 ;; Validate 256-bit `v.widen` (`(vec f32 4)->(vec f64 4)`) and `v.extract` (`(vec f64 4)->(vec f64 2)`).
 (def xa-ovh-w256-widen-ext-ok-p ((op str) d0 dty args valtbl) -> bool
@@ -1859,12 +1849,12 @@
 (def xa-ovh-w256-split-widen (dnm args valtbl insts-rev wmap vsub offm taken)
   (let* ((has-t (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
          (src (if has-t (nth 1 args) (car args))) (v2 '(vec "f64" 2))
-         (f0 (xa-ovh-w256-fresh "a64w_wl" valtbl taken))
-         (s2 (xa-ovh-w256-fresh "a64w_s2" valtbl (cdr f0)))
-         (s3 (xa-ovh-w256-fresh "a64w_s3" valtbl (cdr s2)))
-         (d2 (xa-ovh-w256-fresh "a64w_d2" valtbl (cdr s3)))
-         (d3 (xa-ovh-w256-fresh "a64w_d3" valtbl (cdr d2)))
-         (f1 (xa-ovh-w256-fresh "a64w_wh" valtbl (cdr d3)))
+         (f0 (xa-be-a64-w256-fresh "a64w_wl" valtbl taken))
+         (s2 (xa-be-a64-w256-fresh "a64w_s2" valtbl (cdr f0)))
+         (s3 (xa-be-a64-w256-fresh "a64w_s3" valtbl (cdr s2)))
+         (d2 (xa-be-a64-w256-fresh "a64w_d2" valtbl (cdr s3)))
+         (d3 (xa-be-a64-w256-fresh "a64w_d3" valtbl (cdr d2)))
+         (f1 (xa-be-a64-w256-fresh "a64w_wh" valtbl (cdr d3)))
          (i0 (xa-air-mki2 (list (list (car f0) v2)) "v.widen" (xa-air-top v2) src nil nil nil))
          (i1 (xa-air-mki3 (list (list (car s2) "f32")) "v.extract" (xa-air-top "f32") src (xa-air-iop 2) nil nil nil))
          (i2 (xa-air-mki3 (list (list (car s3) "f32")) "v.extract" (xa-air-top "f32") src (xa-air-iop 3) nil nil nil))

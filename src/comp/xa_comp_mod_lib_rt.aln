@@ -2545,19 +2545,13 @@
                         (cons (map) (map)) cand))
                  (ok-pns (car res)) (b1-rw (cdr res)))
             (if (fx= (map-len ok-pns) 0) fn
-              (let* ((nps (xa-lrt-set-params-f64 (xa-air-fn-params fns) ok-pns nil))
+              (let* ((nps (xa-fsc-tw-set-ps (xa-air-fn-params fns) ok-pns nil))
                      (r (xa-lrt-ubp-rw-blks blks 0 nb b1-rw ok-pns nps (map) nil))
                      (b1 (if (fx= (map-len (cdr r)) 0) (car r) (xa-air-opt-apply-subst-blks (car r) 0 nb (cdr r) nil)))
                      (f0 (xa-air-mk-fn (xa-air-fn-name fns) nps (xa-air-fn-rets fns) (xa-air-fn-effects fns)
                            (xa-air-fn-caps fns) b1 nil nil nil (xa-air-fn-attrs fns))))
                 (xa-lrt-dead-f64-box-fn (xa-air-opt-dce-fn (xa-air-opt-prune-unreachable (xa-air-opt-rebuild-fn f0 b1))))))))))))
 
-;; Replace every parameter in `ps` whose name is in `ok-pns` with unboxed `"f64"` in O(P).
-(def- xa-lrt-set-params-f64 (ps ok-pns acc)
-  (if (null ps) (reverse acc)
-    (let ((p (car ps)))
-      (xa-lrt-set-params-f64 (cdr ps) ok-pns
-        (cons (if (has ok-pns (xa-air-v-param-name p)) (list (xa-air-v-param-name p) "f64" nil) p) acc)))))
 
 ;; Single-pass CFG rewrite after batch-unboxing params `ok-pns`: bypass each block in `b1-rw` and forward `(l.load f64 pn 3)`.
 (def- xa-lrt-ubp-rw-blks ((blks vec) (b i64) (nb i64) b1-rw ok-pns nps sm acc)

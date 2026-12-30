@@ -2804,8 +2804,6 @@
       (cond ((fx= st 0) (xa-air-r5d-wl-top-backs (cdr be-vecs) idx ip jp tbid idom nb def-m stepped))
             ((and (fx> st 0) (fx<= st 8) (xa-air-r1-dom-p tbid pb idom nb))
              (xa-air-r5d-wl-top-backs (cdr be-vecs) idx ip jp tbid idom nb def-m t)) (t nil)))))
-(def- xa-air-r5d-pidx-i64 (hps nm (k i64)) -> i64
-  (cond ((null hps) -1) ((and (equal (xa-air-v-param-name (car hps)) nm) (equal (str (xa-air-v-param-type (car hps))) "i64")) k) (t (xa-air-r5d-pidx-i64 (cdr hps) nm (fx+ k 1)))))
 ;; Match top-tested `(br (l.lt/l.ge idx bd) tbid exit)` worklist header `(idx, bd)` pair in `hps`.
 (def xa-air-r5d-wl-top ((h i64) hps be-vecs body (blocks vec) bi def-m hp-m inv-ps idom (nb i64) preds-m)
   (let* ((tm (xa-air-blk-term (vec-ref blocks h))) (tas (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br")) (xa-air-term-args tm) nil))
@@ -2822,7 +2820,7 @@
          (pr (cond ((not ok) nil) ((or (and t-in (equal cop "l.lt")) (and f-in (equal cop "l.ge"))) (cons a0 a1))
                    ((or (and t-in (equal cop "l.gt")) (and f-in (equal cop "l.le"))) (cons a1 a0)) (t nil)))
          (idx (if (null pr) nil (car pr))) (bd (if (null pr) nil (cdr pr)))
-         (ip (if (null idx) -1 (xa-air-r5d-pidx-i64 hps idx 0))) (jp (if (null bd) -1 (xa-air-r5d-pidx-i64 hps bd 0))))
+         (ip (if (null idx) -1 (xa-air-r2hb-pidx hps idx 0))) (jp (if (null bd) -1 (xa-air-r2hb-pidx hps bd 0))))
     (if (and (fx>= ip 0) (fx>= jp 0) (not (fx= ip jp)) (not (has inv-ps idx)) (not (has inv-ps bd))
              (xa-air-r5d-wl-top-backs be-vecs idx ip jp tbid idom nb def-m nil))
       (list 'up-mon idx (get hp-m bd) t tbid bd jp be-vecs) nil)))

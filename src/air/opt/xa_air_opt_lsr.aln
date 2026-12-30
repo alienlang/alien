@@ -1819,9 +1819,6 @@
     ((equal (xa-r23-op (vec-ref iv i)) "l.shl") t)
     (t (xa-air-shs-has-shl3-p iv (fx+ i 1) n))))
 
-;; Build an O(1)-lookup `!map` of block-parameter names in `ps`.
-(def- xa-air-shs-pset (ps (m !map)) -> !map
-  (if (null ps) m (xa-air-shs-pset (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
 
 ;; Record every variable referenced in operand worklist `wl` (`var`, `blk-ref`, `sw-arm`) into `!map` `m`.
 (def- xa-air-shs-mark-ops (wl (m !map)) -> !map
@@ -1849,7 +1846,7 @@
 ;; Find the first eligible `(l.shl p (i 3))` in loop header `iv[0..n)` unused locally in `iv` or `tm`, in O(|ps|+|iv|+|tm|).
 (def- xa-air-shs-hdr-iv ((iv vec) (n i64) ps tm frefs)
   (if (or (fx<= n 0) (not (xa-air-shs-has-shl3-p iv 0 n))) nil
-    (let* ((pset (xa-air-shs-pset ps (map)))
+    (let* ((pset (xa-air-dm-param-set ps (map)))
            ((u0 !map) (if (null tm) (map) (xa-air-shs-mark-ops (xa-air-term-args tm) (map)))))
       (xa-air-shs-hdr-rev iv (fx- n 1) pset frefs u0 nil))))
 

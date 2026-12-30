@@ -136,8 +136,6 @@
         ((null forms) (error "opt-notes: origin metadata has more entries than top-level forms"))
         ((null origs) (error "opt-notes: origin metadata has fewer entries than top-level forms"))
         (t (xa-on-zip-form-origs (cdr forms) (cdr origs) (cons (list (car forms) nil (car origs)) acc)))))
-;; Merge keys of map `src` into map `dst`.
-(def- xa-on-merge-maps-ks (ks src dst) (if (null ks) dst (xa-on-merge-maps-ks (cdr ks) src (put dst (car ks) (get src (car ks))))))
 ;; Merge pre-shake `S` record lists `a` and `b` preserving uniqueness by `(name, kind)`.
 (def- xa-on-merge-s-recs (a b seen acc)
   (cond ((pairp a) (let* ((r (car a)) (k (cat (nth 0 r) "\t" (nth 2 r)))) (xa-on-merge-s-recs (cdr a) b (put seen k t) (if (has seen k) acc (cons r acc)))))
@@ -152,7 +150,7 @@
 (def- xa-on-collect-pre-shake (forms uforms uords orig-info) (let* ((wl0 (cond ((null orig-info) (xa-on-push-s-rev (reverse forms) nil "u" nil))
                     ((eq (car orig-info) 'names) (xa-on-push-s-rev (reverse forms) nil (cdr orig-info) nil)) (t (xa-on-zip-form-origs forms (cdr orig-info) nil))))
          (r0 (xa-on-scan-s-work wl0 nil (map) (map))) (own0 (nth 1 r0))
-         (own1 (if (and (pairp orig-info) (eq (car orig-info) 'names)) (xa-on-merge-maps-ks (map-keys (cdr orig-info)) (cdr orig-info) own0) own0)))
+         (own1 (if (and (pairp orig-info) (eq (car orig-info) 'names)) (xa-air-r2m-merge-map (map-keys (cdr orig-info)) (cdr orig-info) own0) own0)))
     (if (or (null uforms) (eq uforms forms)) (list (nth 0 r0) own1) (let* ((wl1 (if (and (pairp orig-info) (eq (car orig-info) 'forms) (not (null uords)))
                     (let ((ov (xa-air-list-to-vec (cdr orig-info)))) (xa-on-zip-ord-origs uforms uords ov (vec-len ov) nil))
                     (xa-on-push-s-rev (reverse uforms) nil own1 nil))) (r1 (xa-on-scan-s-work wl1 nil (map) own1)))

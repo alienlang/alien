@@ -507,21 +507,25 @@
        (cond
          ((or (eq hd 'const-ptr-table) (eq hd 'extern-object)) (xa-fs-s3-w64-reject (symbol-to-string hd)))
          ((and (or ext (eq hd 'def) (eq hd 'def-)) (fx> n k))
-          (let ((_p (xa-fs-s3-w64-params (nth k f)))) (xa-fs-s3-w64-gate (cdr forms) structs sdefs-p)))
+          (let ((_p (xa-fs-s3-w64-params (nth k f)))
+                (_r (if (and (fx> n (fx+ k 2)) (eq (nth (fx+ k 1) f) '->) (xa-air-l-s1-mentions-p (list (nth (fx+ k 2) f)) 'c-fn)) (xa-fs-s3-w64-reject "a (c-fn ...) result") t)))
+            (xa-fs-s3-w64-gate (cdr forms) structs sdefs-p)))
          (t (xa-fs-s3-w64-gate (cdr forms) structs sdefs-p)))))))
-;; Reject `:borrowed` and struct-pointer parameters among `ps`.
+;; Reject `:borrowed`, callback and struct-pointer parameters among `ps`.
 (def- xa-fs-s3-w64-params (ps)
   (if (not (pairp ps)) t
     (let ((ty (if (and (pairp (car ps)) (pairp (cdr (car ps)))) (nth 1 (car ps)) nil)))
       (cond
         ((xa-fs-p3-param-borrowed-p (car ps)) (xa-fs-s3-w64-reject "a :borrowed parameter"))
+        ((xa-air-l-s1-mentions-p (list ty) 'c-fn) (xa-fs-s3-w64-reject "a (c-fn ...) parameter"))
         ((and (pairp ty) (eq (car ty) 'ptr) (pairp (cdr ty)) (not (xa-air-rt-in-list-p (nth 1 ty) '(u8 u16 u32 u64 i64 f32 f64))))
          (xa-fs-s3-w64-reject (cat "a struct pointer " (format-sexp ty))))
         (t (xa-fs-s3-w64-params (cdr ps)))))))
+;; True when lexical `env` compiles a Windows COFF module.
+(def xa-fs-s3-w64-p (env)
+  (let ((sctx (xa-sb-get-val "xa-s-sctx" env))) (and (vecp sctx) (fx> (vec-len sctx) 5) (eq (vec-ref sctx 5) 'coff))))
 ;; Reject operation `what` in a leaf of a Windows COFF module (`env` carries the static context).
-(def xa-fs-s3-forbid-w64 (what env)
-  (let ((sctx (xa-sb-get-val "xa-s-sctx" env)))
-    (if (and (vecp sctx) (fx> (vec-len sctx) 5) (eq (vec-ref sctx 5) 'coff)) (xa-fs-s3-w64-reject what) t)))
+(def xa-fs-s3-forbid-w64 (what env) (if (xa-fs-s3-w64-p env) (xa-fs-s3-w64-reject what) t))
 
 ;; Map source leaf names to their exact emitted names for address initializers.
 (def- xa-fs-s3-leaf-addresses (leaves m)
@@ -614,7 +618,7 @@
          (pts (car pt-r)) (ptm (cdr pt-r))
          (ec (xa-fs-ec-prepare forms cfg okind leaves urs pts eos ro-res)))
     (vec rs rm is-wasm (not (null (vec-ref cfg 31))) has-st okind (vec-ref cfg 24) isa (vec-ref cfg 30)
-         (and is-wasm (xa-fs-s3-mentions-p forms 'wasm-heap-base)) nil tsan-p wasm-at-p
+         (and is-wasm (xa-air-l-s1-mentions-p forms 'wasm-heap-base)) nil tsan-p wasm-at-p
          (not (null (vec-ref cfg 17))) pts ptm eos eom allow-eo-m
          (vec stbl hosted-p emit-sigs-p structs forms) has-prof ec pmode)))
 (def xa-fs-s3-prepare (forms cfg leaves) (xa-fs-s3-prepare-ex forms cfg leaves nil nil))
@@ -676,13 +680,6 @@
          (error "Alien-S: module using Linux CPU probe cannot export or import 'environ' as a static, table, or extern-object (only extern-data 'environ' is allowed)"))
         (t t)))))
 
-;; True when symbol `sym` occurs anywhere in `stk` (worklist over the source forms).
-(def- xa-fs-s3-mentions-p (stk sym)
-  (cond
-    ((null stk) nil)
-    ((eq (car stk) sym) t)
-    ((pairp (car stk)) (xa-fs-s3-mentions-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) sym))
-    (t (xa-fs-s3-mentions-p (cdr stk) sym))))
 
 ;; True when the wasm32-none source mentions `(wasm-heap-base)`, so the backend must scan for `__heap_base` uses.
 (def xa-fs-s3-wasm-hb-src-p (sctx) (and (vecp sctx) (vec-ref sctx 9)))
@@ -2549,16 +2546,14 @@
 ;;; ============================================================================
 ;;; `ec` vector layout: 0 allow-ec  1 ed-map (local-name -> link-sym)  2 ed-list ((local . link-sym) ...)  3 okind  4 weak local names
 
-;; Validate `--allow-extern-c` CLI option against the output mode and Windows `--verify-ir`; returns boolean. `extern-data` and
-;; `link-name` modules have further limits (`xa-fs-ec-mode-gate`), which `extern-c` and callback modules do not share.
-(def xa-fs-ec-validate-opt (opts td has-obj has-elf has-bin)
+;; Validate `--allow-extern-c` CLI option against the output mode; returns boolean. `extern-data` and `link-name`
+;; modules have further limits (`xa-fs-ec-mode-gate`), which `extern-c` modules do not share on any target.
+(def xa-fs-ec-validate-opt (opts _td has-obj has-elf has-bin)
   (let ((allow-ec (not (null (get opts "allow-extern-c")))))
     (cond
       ((not allow-ec) nil)
       ((or (not has-obj) has-elf has-bin)
        (error "freestanding: --allow-extern-c requires --out-obj (not --out-elf or --out-bin)"))
-      ((and (xa-tgt-coff-p td) (not (null (get opts "verify-ir"))))
-       (error "freestanding: --allow-extern-c cannot be combined with --verify-ir on Windows COFF targets"))
       (t t))))
 
 ;; Wasm32 lowers `extern-data` but has no exact-case export form. Neither form combines with `--verify-ir`, because the
@@ -2579,13 +2574,6 @@
         ((and (pairp (car forms)) (or (eq (car (car forms)) 'def) (eq (car (car forms)) 'def-)) (fx>= (xa-list-len (car forms)) 6)
               (not (null (nth 3 (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr (car forms))))))))))) t)
         (t (xa-fs-ec-uses-link-name-p (cdr forms)))))
-
-;; Reject `extern-c` on Windows COFF, where only `extern-data` and `link-name` have a lowering. `call-fn-ptr` and `leaf-addr` are
-;; rejected where they expand (`xa-fs-s3-forbid-w64`).
-(def xa-fs-ec-w64-gate (forms)
-  (cond ((null forms) t)
-        ((and (pairp (car forms)) (eq (car (car forms)) 'extern-c)) (xa-fs-s3-w64-reject "extern-c"))
-        (t (xa-fs-ec-w64-gate (cdr forms)))))
 
 ;; Check relaxed C linker symbol identifier `[A-Za-z_.$][A-Za-z0-9_.$]*` (1..128) and reject reserved prefixes/names.
 ;; This matches Mach-O/ELF/COFF assembler symbol rules so Objective-C class symbols (`OBJC_CLASS_$_NSObject`,

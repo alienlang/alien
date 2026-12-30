@@ -2931,23 +2931,30 @@
       (let ((rt1 (append rt-tbls (append (if (null (at a 2)) nil (list (cons 's38d-prof (at a 2)))) (if (null (at a 3)) nil (list (cons 's38d-src (at a 3))))))))
         (xav-verify-dump-form-bound-rt (at a 0) rt1 req-arch fs-target-p)))))
 ;; Win64 route of `xav-sd-verify-form`: target and dump mode must agree, `sdf` slots 11 and 12 hold the trap mode and the
-;; DLL export list. No rule here covers S3-8a pointer, slice, table or object metadata, so a dump that has any is rejected.
+;; DLL export list, and slot 14 the `--extern-c-win64` policy. No rule here covers S3-8a pointer, slice, table or
+;; object metadata, so a dump that has any is rejected.
 (def- xav-sd-verify-w64 (form ab-rows (rt-tbls list) req-arch (sdf vec)) -> (values bool str i64 i64 i64)
   (let* ((tm (if (fx> (vec-len sdf) 11) (at sdf 11) nil)) (exps (xaw-parse-exports (if (fx> (vec-len sdf) 12) (at sdf 12) nil))) (exts (xav-rt-ext-leaves rt-tbls))
-         (br (xav-rt-p3-br-policy rt-tbls)))
+         (cs (if (fx> (vec-len sdf) 14) (at sdf 14) nil)) (br (xav-rt-p3-br-policy rt-tbls))
+         (clash (if (and (mapp cs) (mapp exts)) (map-fold (lambda ((z any) k _x) -> any (if (or (not (null z)) (not (has exts k))) z k)) nil cs) nil)))
     (cond
       ((not (xaw-form-p form)) (values nil "MIR dump mode does not match the Windows --target (expected x64-win64-alien-s)" 0 0 0))
       ((not (xaw-target-p (at sdf 3))) (values nil "x64-win64-alien-s MIR dump requires --target x86-64-pc-windows-msvc" 0 0 0))
       ((not (at sdf 0)) (values nil "x64-win64-alien-s MIR dump requires --strict-unpriv" 0 0 0))
       ((xav-v5-form-p form) (values nil "[x64-win64-alien-s MIR] AVX and AVX-512 require an ELF target" 0 0 0))
       ((stringp exps) (values nil exps 0 0 0))
+      ((and (mapp cs) (fx> (map-len cs) 0) (not (xav-rt-allow-extern-c-p rt-tbls))) (values nil "--extern-c-win64 requires --allow-extern-c" 0 0 0))
+      ((not (null clash)) (values nil (cat "symbol " clash " is both an --allow-extern-leaf import and an --extern-c-win64 function") 0 0 0))
+      ((and (mapp cs) (stringp (xaw-trap-sym tm)) (has cs (xaw-trap-sym tm))) (values nil (cat "--trap-mode symbol is also an --extern-c-win64 entry: " (xaw-trap-sym tm)) 0 0 0))
       ((not (null (cdr (xav-arr-split-meta form)))) (values nil "s3-8a-meta is not supported in x64-win64-alien-s MIR dumps" 0 0 0))
       (t
-       (let ((w (xaw-verify form exts tm)))
+       (let ((w (xaw-verify form exts tm cs)))
          (if (not (null (at w 0))) (values nil (cat "[x64-win64-alien-s MIR] " (at w 0)) 0 0 0)
-           (let* ((ae (xab-audit (car (xav-sd-split (at w 2))) ab-rows (xaw-sysv-exts exts) (at w 4) nil))
-                  (rt1 (append (xav-rt-with-ext-leaves rt-tbls (xaw-sysv-exts exts)) (list (list 'p3-br (nth 0 br) (nth 1 br) (nth 2 br) (at w 3)) (cons 'w64-objs (at w 4)))))
-                  (a (xav-sd-audit (at w 2) (vec t (at sdf 1) nil "x86-64-linux" nil nil nil nil nil (xaw-sysv-exts exts)))) (obj (at sdf 7)))
+           (let* ((rt0 (xaw-c-rt (xav-rt-with-ext-leaves rt-tbls (xaw-sysv-exts exts)) cs))
+                  (ae (xab-audit (car (xav-sd-split (at w 2))) ab-rows (xaw-sysv-exts exts) (at w 4) rt0))
+                  (rt1 (append rt0 (list (list 'p3-br (nth 0 br) (nth 1 br) (nth 2 br) (at w 3)) (cons 'w64-objs (at w 4)))))
+                  (av (xav-sd-audit-ext (at w 2) (vec t (at sdf 1) nil "x86-64-linux" nil nil nil nil nil (xaw-sysv-exts exts)) nil rt0))
+                  (a (cons (at av 0) (at av 1))) (obj (at sdf 7)))
              (if (or (stringp ae) (null (car a))) (values nil (if (stringp ae) (cat "[win64 bridge] " ae) (cdr a)) 0 0 0)
                (bind (ok msg af mf mi) (xav-verify-dump-form-bound-rt (car a) rt1 req-arch nil)
                  (cond

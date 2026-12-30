@@ -2271,9 +2271,6 @@
     (let ((lbl (car (cdr (car rels)))))
       (xa-m4b-lit-rels (cdr rels) (if (stringp lbl) (xa-sb-put lbl t m) m)))))
 
-;; Push elements `i..n-1` of vector `v` onto worklist `wl`.
-(def- xa-m4b-qval-push-vec (v (i i64) (n i64) wl)
-  (if (fx>= i n) wl (xa-m4b-qval-push-vec v (fx+ i 1) n (cons (vec-ref v i) wl))))
 
 ;; Tail-recursively collect symbol/string/bigint literals referenced inside quote values `wl` into `(list qsym qstr qbig)`,
 ;; returning `'bail` if an unknown compound value type appears.
@@ -2292,7 +2289,7 @@
            (xa-m4b-scan-qvals rem (if (equal low "t") qsym (xa-sb-put low t qsym)) qstr qbig)))
         ((stringp v) (xa-m4b-scan-qvals rem qsym (if (fx> (len v) 0) (xa-sb-put v t qstr) qstr) qbig))
         ((pairp v) (xa-m4b-scan-qvals (cons (car v) (cons (cdr v) rem)) qsym qstr qbig))
-        ((vecp v) (xa-m4b-scan-qvals (xa-m4b-qval-push-vec v 0 (vec-len v) rem) qsym qstr qbig))
+        ((vecp v) (xa-m4b-scan-qvals (xa-air-pwf-ptw-esc-push-vec v 0 (vec-len v) rem) qsym qstr qbig))
         (t 'bail)))))
 
 ;; Filter `xcmquos` keeping only `(qid . qval)` whose `xq_<qid>` label appears in `live-m` (preserving order).

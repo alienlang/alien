@@ -203,7 +203,7 @@
         ((eq (cadr (car cands)) 'fwd-cand) (xa-air-opt-l-cbr-shapes (cdr cands) m))
         (t (xa-air-opt-l-cbr-shapes (cdr cands) (put m (car (car cands)) (cadr (car cands)))))))
 ;; True when `insts[0..i]` defines `v` by an op whose truthiness `xa-air-opt-l-scan-pred-selects` can resolve.
-(def- xa-air-opt-l-cbr-known-p ((insts vec) (i i64) v) -> bool
+(def xa-air-opt-l-cbr-known-p ((insts vec) (i i64) v) -> bool
   (if (fx< i 0) nil
     (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1)))
       (if (and (pairp ds) (equal (car (car ds)) v))
@@ -1512,7 +1512,7 @@
 (def- xa-air-opt-dp-bkt-get (bkt (s str))
   (cond ((null bkt) nil) ((eq (car (car bkt)) s) (car bkt)) (t (xa-air-opt-dp-bkt-get (cdr bkt) s))))
 ;; Drops entries matching `s` or past `n` from a `(s . v)` bucket to keep FIFO-16 buckets O(1).
-(def- xa-air-opt-dp-bkt-del (bkt (s str) (n i64) acc)
+(def xa-air-opt-dp-bkt-del (bkt (s str) (n i64) acc)
   (cond ((or (null bkt) (fx<= n 0)) (reverse acc))
         ((eq (car (car bkt)) s) (xa-air-opt-dp-bkt-del (cdr bkt) s n acc))
         (t (xa-air-opt-dp-bkt-del (cdr bkt) s (fx- n 1) (cons (car bkt) acc)))))

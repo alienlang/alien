@@ -2188,19 +2188,13 @@
                      (xa-air-opt-vt-patch-iv oiv niv (fx+ i 1) ni b (put vt d0 (list (car oe) nt nf b i nop))))))))
             (t 'full)))))))
 
-;; Fast O(I) zero-alloc syntactic definition counter for `iv[i..n)` (1-dst fast path avoids `xa-list-len`).
-(def- xa-air-opt-iv-def-count ((iv vec) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (let ((ds (vec-ref (vec-ref iv i) 1)))
-      (xa-air-opt-iv-def-count iv (fx+ i 1) n
-        (cond ((null ds) acc) ((null (cdr ds)) (fx+ acc 1)) (t (fx+ acc (xa-list-len ds))))))))
 
 ;; Exact total syntactic definition count (params + inst dsts) across `blocks[b..nb)` (zero allocs, zero HAMT ops).
 (def- xa-air-opt-blks-def-count ((blocks vec) (b i64) (nb i64) (acc i64)) -> i64
   (if (fx>= b nb) acc
     (let* ((blk (vec-ref blocks b)) (ps (vec-ref blk 3)) (iv (vec-ref blk 4))
            (a1 (if (null ps) acc (fx+ acc (xa-list-len ps)))))
-      (xa-air-opt-blks-def-count blocks (fx+ b 1) nb (xa-air-opt-iv-def-count iv 0 (vec-len iv) a1)))))
+      (xa-air-opt-blks-def-count blocks (fx+ b 1) nb (xa-air-opt-vt-ex-dcnt-iv iv 0 (vec-len iv) a1)))))
 
 ;; Delete parameter names `ps` owned by block `b` from `vt`; returns `'full` if any entry is missing or owned elsewhere.
 (def- xa-air-opt-vt-del-ps (ps (b i64) vt)

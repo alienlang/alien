@@ -2246,7 +2246,7 @@
 
 ;; Compile AIR-L module `lmod` through the x86-64 or AArch64 backend, audit final MIR, layout, and encode.
 (def- xa-fs-compile-backend (lmod0 leaves priv-m cfg ro-pack ext-recs ext-cfg ext-leaves ext-set)
-  (let* ((w64 (and (xa-w64-td-p (vec-ref cfg 0)) (xa-w64-chk-leaves leaves))) (lmod (cond (w64 (xa-w64-tag-mod lmod0 ext-leaves)) ((vec-ref cfg 2) (xa-s3-v512-audit-mod lmod0 ext-leaves)) (t (xa-s3-neon-audit-mod lmod0 ext-leaves (vec-ref cfg 49)))))
+  (let* ((w64 (and (xa-w64-td-p (vec-ref cfg 0)) (xa-w64-chk-leaves leaves))) (lmod (cond (w64 (xa-w64-tag-mod lmod0 ext-leaves ext-recs)) ((vec-ref cfg 2) (xa-s3-v512-audit-mod lmod0 ext-leaves)) (t (xa-s3-neon-audit-mod lmod0 ext-leaves (vec-ref cfg 49)))))
          (pmode (if (fx> (xa-list-len ro-pack) 4) (xa-fs-s3-probe-mode (vec-ref (nth 4 ro-pack) 0)) nil)) (isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2)) (leaf-align (vec-ref cfg 12))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
@@ -2268,7 +2268,7 @@
                  (xa-be-x64-compile-mod-full-opts-fs lmod lmap cmod0 nil t nil t ext-trap-p t)
                  (xa-fs-a64-compile-fns (xa-air-mod-funcs lmod) lmap cmod0 (xa-air-ra-target-a64) nil)))
          (_cerr (if (xa-air-err-p cres) (error (cat "freestanding backend failed: " (str (cdr cres)))) t))
-         (raw-irs (xa-s3-v512-flag-irs (if is-x64 (xa-fs-x64-untail-extc (nth 0 (cdr cres)) (cdr ext-cfg) nil) (nth 0 (cdr cres))) pmode nil))
+         (raw-irs (xa-s3-v512-flag-irs (if (and is-x64 (not w64)) (xa-fs-x64-untail-extc (nth 0 (cdr cres)) (cdr ext-cfg) nil) (nth 0 (cdr cres))) pmode nil))
          (cmod1 (nth 1 (cdr cres)))
          (_nd (if (null (xa-cmod-xcmdata cmod1)) t
                 (error "freestanding: generated constant/data pool is forbidden on freestanding targets")))
@@ -2363,7 +2363,7 @@
          (outs (if (stringp emit-mir)
                  (let* ((apple (xa-tgt-apple-p td)) (exl (xa-fs-p3-pack-leaves ext-leaves apple))
                         (mlvs (xa-fs-s3-mask-raw-leaves (xa-fs-p3-pack-leaves leaves apple) sctx nil))
-                        (mir (if w64 (xa-fs-s3-mir (xa-w64-mir w-ps leaves lfuncs ext-leaves (nth 1 ro-pack)) ro-pack)
+                        (mir (if w64 (xa-fs-s3-mir (xa-w64-mir w-ps leaves lfuncs ext-leaves (nth 1 ro-pack) ext-recs) ro-pack)
                                (xa-fs-s3-mir-ex2 (xa-fs-build-mir isa apple prepped mlvs lfuncs exl (cdr (vec-ref cfg 27)) (or (vec-ref cfg 35) (vec-ref cfg 37)) smap-p elf-man
                                                    ext-recs cbret-m stbl (xa-fs-s3-aa-fn-set sctx structs mlvs prepped is-x64)) ro-pack sctx structs mlvs exl lay prepped))))
                    (cons (cons emit-mir (xa-fs-p3-vis-mir (xa-fs-p3-abi-mir (xa-s3-v512-mir mir leaves ext-leaves) leaves ext-leaves is-x64 apple) (if w64 nil leaves) is-x64 (vec-ref cfg 11) hidden-p)) outs)) outs))
@@ -2502,13 +2502,12 @@
          (sym-pfx (vec-ref cfg 11)) (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
          (qdefs (vec-ref cfg 18)) (opt-size (vec-ref cfg 26)) (hw (vec-ref cfg 27))
-         (w64-p (xa-w64-td-p td)) (allow-ec (vec-ref cfg 48)) (allow-extc (and allow-ec (not w64-p)))
+         (w64-p (xa-w64-td-p td)) (allow-ec (vec-ref cfg 48)) (allow-extc allow-ec)
          (raw-forms (xa-std-parse-lisp (read-file fpath)))
          (forms0 (xa-s3-neon-gate (xa-s3-v512-gate-forms (if (null qdefs) raw-forms (xa-fs-extract-qdefs raw-forms qdefs)) isa td allow-fp) (xa-s3-neon-feats opts isa) is-wasm))
-         (_w64ec (if (and allow-ec w64-p) (xa-fs-ec-w64-gate forms0) t))
-         (forms (if allow-extc (xa-fs-p3-outline-het-cbs forms0 (and (not is-x64) (not is-wasm))) forms0))
+         (forms (if (and allow-extc (not w64-p)) (xa-fs-p3-outline-het-cbs forms0 (and (not is-x64) (not is-wasm))) forms0))
          (extc-info (xa-air-rt-s-collect-extc forms allow-extc allow-fp))
-         (ext-recs (nth 0 extc-info))
+         (ext-recs (nth 0 extc-info)) (_w64ec (if w64-p (xa-w64-extc-gate ext-recs) t))
          (meta (xa-fs-scan-src-meta forms sym-pfx allow-fp is-wasm allow-ec (if is-wasm (xa-sb-put "*ptr-w*" 4 (map)) (map)) nil nil (map)))
          (structs (nth 0 meta))
          (leaves (nth 1 meta))
@@ -2529,7 +2528,7 @@
          (ro-raw (nth 0 ro-res))
          (sctx (xa-fs-s3-prepare-ex forms cfg leaves structs ro-res))
          (pmode (xa-fs-s3-probe-mode sctx)) (leaves (xa-s3-v512-add-leaf leaves pmode))
-         (_exst (if (and (xa-w64-td-p td) (pairp ext-leaves) (xa-fs-s3-has-p sctx)) (xa-fs-s3-w64-reject "static storage in a module with extern-leaf") t))
+         (_exst (cond ((not (and (xa-w64-td-p td) (xa-fs-s3-has-p sctx))) t) ((pairp ext-recs) (xa-fs-s3-w64-reject "static storage in a module with extern-c (split the host bridge from the module that owns the statics)")) ((pairp ext-leaves) (xa-fs-s3-w64-reject "static storage in a module with extern-leaf")) (t t)))
          (ro-pack (xa-fs-s3-ro-pack (xa-fs-pack-rodata ro-raw) sctx))
          (ext-set (xa-fs-ec-merge-ext-set (xa-fs-validate-ext-syms ext-leaves leaves (nth 3 ro-pack) trap-mode trap-sym) sctx))
          (_penv (xa-fs-s3-chk-probe-environ sctx leaves ext-set trap-mode trap-sym))
@@ -2543,9 +2542,12 @@
          (_srchk (if (and (not (null (get opts "verify-ir"))) (not allow-extc)) (xa-fs-strict-raw-ptr-check routines) t))
          (m0 (xa-fs-s3-mark-fpu-xfer-mod (xa-air-rt-lower-mod "freestanding" routines (if is-wasm td isa))))
          (_brv (if allow-br (xa-fs-p3-verify-airl-scc-depth m0 cg-info) t))
-         ;; C calls rule out inlining at `-O2`, but not the marks: the later loop passes need them in every module.
+         ;; C calls rule out inlining at `-O2`, but not the marks: the later loop passes need them in every module. A
+         ;; Windows COFF module that declares no `extern-c` keeps the inlining it had before `--allow-extern-c` reached
+         ;; Windows, exactly as it keeps its `-Os` code; the exception is Windows alone, because a callback module
+         ;; on another target declares no `extern-c` either.
          (mk0 (if (and o2-p (not opt-size) (not is-wasm)) (xa-fs-s3-mark-tracked m0 sctx structs leaves) m0))
-         (inl0 (if (and o2-p (not opt-size) (not allow-extc)) (xa-fs-p3-inline-o2 mk0 leaves (xa-fs-p3-collect-leaf-addrs forms) (cond (is-wasm 'wasm) (is-x64 'x64) (t 'a64)) ext-leaves (vec-ref cfg 49)) (cons mk0 leaves)))
+         (inl0 (if (and o2-p (not opt-size) (or (not allow-extc) (and (xa-w64-td-p td) (null ext-recs)))) (xa-fs-p3-inline-o2 mk0 leaves (xa-fs-p3-collect-leaf-addrs forms) (cond (is-wasm 'wasm) (is-x64 'x64) (t 'a64)) ext-leaves (vec-ref cfg 49)) (cons mk0 leaves)))
          (leaves (cdr inl0)) (lmodr (xa-fs-opt-lmod-raw (car inl0) o2-p opt-size is-x64 (xa-fs-s3-wasm-cfg is-wasm leaves cfg))) (lmod0 (xa-s3-v256-post-if is-x64 lmodr))
          (vr (xa-air-verify-mod-driver-opts lmod0 t nil (cdr hw)))
          (_vchk (if (car vr) t (error (cat "freestanding AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr) "")))))
@@ -2565,7 +2567,7 @@
                  (xa-fs-build-outputs cfg structs leaves-f (xa-air-mod-funcs lmod) (nth 0 cres) (nth 1 cres) (nth 2 cres) (nth 3 cres) ro-pack (nth 4 cres) (nth 5 cres) ext-recs (nth 6 cres) ext-leaves (nth 7 cres)
                    (xa-fs-s3-with-raw-leaves sctx routines) hdr-items)))
          ;; `_srchk` has shown that there are none when it ran.
-         (staged (xa-fs-stage-files (if (and (stringp (get opts "emit-mir")) (or allow-extc (null (get opts "verify-ir")))) (xa-fs-mir-mark-ptr-ops outs (get opts "emit-mir") routines) outs) (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 16) 0 nil))
+         (staged (xa-fs-stage-files (if (and (stringp (get opts "emit-mir")) (not w64-p) (or allow-extc (null (get opts "verify-ir")))) (xa-fs-mir-mark-ptr-ops outs (get opts "emit-mir") routines) outs) (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 16) 0 nil))
          (_pub (xa-fs-publish-staged staged)))
     0))
 

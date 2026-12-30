@@ -714,11 +714,11 @@
                 (let ((n (let ((v (get t0 'ln))) (if (numberp v) v 0))))
                   (put (put t0 'lid (put (if (null lid0) (map) lid0) s tl)) 'ln (fx+ n 1)))))
          (t1 (if (pairp phit) t1a
-               (put t1a 'lid-sk (put (if (null lsk0) (map) lsk0) sk (cons (cons s tl) (xa-air-opt-jt-phc-del lb0 s 15 nil))))))
+               (put t1a 'lid-sk (put (if (null lsk0) (map) lsk0) sk (cons (cons s tl) (xa-air-opt-dp-bkt-del lb0 s 15 nil))))))
          (t2 (if (fx< uid 0) t1
                (let* ((um (get t1 'utag)) (sm (get t1 'luid-sk)) (b0 (if (null sm) nil (get sm sk))))
                  (put (put t1 'utag (put (if (null um) (map) um) uid tl))
-                      'luid-sk (put (if (null sm) (map) sm) sk (cons (cons s uid) (xa-air-opt-jt-phc-del b0 s 15 nil))))))))
+                      'luid-sk (put (if (null sm) (map) sm) sk (cons (cons s uid) (xa-air-opt-dp-bkt-del b0 s 15 nil))))))))
     (cons tl t2)))
 
 ;; Stores `"lbv:"` for `d0` using raw keys for `<= 96` B names, `"@lbv:@dp<n>"` if interned, else raw + `'lbv-lg` sentinel.
@@ -1269,13 +1269,6 @@
     (let ((h (xa-air-opt-match-eq-imm (vec-ref insts i) cname)))
       (if (null h) (xa-air-opt-l-jtg-eq-imm insts (fx- i 1) cname) h))))
 
-;; True when `insts[0..i]` defines `v` by an op whose truthiness `xa-air-opt-l-scan-pred-selects` can resolve.
-(def- xa-air-opt-l-jtg-known-p ((insts vec) (i i64) v) -> bool
-  (if (fx< i 0) nil
-    (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1)))
-      (if (and (pairp ds) (equal (car (car ds)) v))
-        (let* ((op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0)))) (or (equal op "h.const") (equal op "l.tag") (equal op "l.select")))
-        (xa-air-opt-l-jtg-known-p insts (fx- i 1) v)))))
 
 ;; True when terminator operand `a` of a block with instructions `insts` may be threaded: `cname` is the branch
 ;; condition of a `br` arm (`truth` on that arm), nil for `jump`, and `'sw` for `switch`/other terminators (which
@@ -1290,7 +1283,7 @@
       (t
        (let* ((as (car (cddr r))) (v (if (and (pairp as) (null (cdr as)) (pairp (car as)) (eq (car (car as)) 'var)) (cadr (car as)) nil)))
          (cond
-           ((null cname) (and (not (null v)) (or (eq (car s) 'b1-direct) (xa-air-opt-l-jtg-known-p insts (fx- (vec-len insts) 1) v))))
+           ((null cname) (and (not (null v)) (or (eq (car s) 'b1-direct) (xa-air-opt-l-cbr-known-p insts (fx- (vec-len insts) 1) v))))
            ((eq (car s) 'b1-direct) (equal v cname))
            ((and (null as) (eq (car s) 'eq-imm))
             (let ((e (xa-air-opt-l-jtg-eq-imm insts (fx- (vec-len insts) 1) cname)))
@@ -1792,14 +1785,10 @@
       (if (not (null hit)) hit (xa-air-r5d-wl-i (cdr hps1) (fx+ i 1) all-hps hnm be-vecs blocks def-m hp-m inv-ps h)))))
 ;; Find top-tested or bottom-tested worklist `(idx, bd)` pair in `hps`.
 (def xa-air-r5d-find-worklist-iv ((h i64) hnm hps backs body (blocks vec) bi def-m hp-m inv-ps idom (nb i64) preds-m)
-  (let ((be-vecs (xa-air-r5d-pack-backs backs hnm blocks nil)))
+  (let ((be-vecs (xa-air-r2hb-pack-backs backs hnm blocks nil)))
     (if (null be-vecs) nil
       (let ((th (xa-air-r5d-wl-top h hps be-vecs body blocks bi def-m hp-m inv-ps idom nb preds-m)))
         (if (not (null th)) th (xa-air-r5d-wl-i hps 0 hps hnm be-vecs blocks def-m hp-m inv-ps h))))))
-(def- xa-air-r5d-pack-backs (backs hnm (blocks vec) acc)
-  (if (null backs) (reverse acc)
-    (let* ((pb (car backs)) (ea (xa-air-opt-loop-edge-args (vec-ref blocks pb) hnm)))
-      (xa-air-r5d-pack-backs (cdr backs) hnm blocks (cons (cons pb (if (pairp ea) (xa-air-list-to-vec ea) nil)) acc)))))
 ;; Owner-checked `valtbl` delete over tail blocks `blks[b..end)`.
 (def- xa-air-opt-vt-ex-del-blks ((blks vec) (b i64) (end i64) vt)
   (if (or (fx>= b end) (eq vt 'full)) vt (let* ((blk (vec-ref blks b)) (iv (vec-ref blk 4)) (v1 (xa-air-opt-vt-ex-del-ps (vec-ref blk 3) b vt))) (xa-air-opt-vt-ex-del-blks blks (fx+ b 1) end (xa-air-opt-vt-ex-del-iv iv 0 (vec-len iv) b v1)))))
@@ -2808,9 +2797,6 @@
     ((or (fx= (car ps) d) (xa-air-v-dom-p b (car ps) dom)) (xa-air-bof-dom-edge-p (cdr ps) d b dom))
     (t nil)))
 
-;; Collect parameter names of `ps` into `!map` `m`.
-(def- xa-air-bof-param-set (ps (m !map)) -> !map
-  (if (null ps) m (xa-air-bof-param-set (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
 
 ;; RPO walk driving `xa-air-bof-iv` with dominator-scoped state, acyclic join meets, and branch refinements.
 (def- xa-air-bof-rpo (rpo (blks vec) bi preds idom dom in-eds df vt def-m uc ss bad ent-ps est-m subst ed)
@@ -2868,7 +2854,7 @@
                  (dom (cond ((fx<= nb 1) nil) ((xa-stage0-p) (xa-air-dom-euler idom nb)) (t (xa-air-v-dom-euler idom nb))))
                  (in-eds (if (fx<= nb 1) (map) (xa-air-bof-build-in-eds rpo blks bi preds it-m (map))))
                  (ent-ps (if (null (xa-air-opt-dp-preds-at preds 0))
-                           (xa-air-bof-param-set (xa-air-blk-params (vec-ref blks 0)) (map)) (map)))
+                           (xa-air-dm-param-set (xa-air-blk-params (vec-ref blks 0)) (map)) (map)))
                  (res (xa-air-bof-rpo rpo blks bi preds idom dom in-eds df vt def-m uc ss bad ent-ps (map) (map) (map)))
                  (ed (car res)) (sub (cdr res)))
             (if (and (fx= (map-len ed) 0) (fx= (map-len sub) 0))

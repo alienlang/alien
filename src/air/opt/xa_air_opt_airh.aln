@@ -985,11 +985,6 @@
     (let ((nb1 (get blks-m b)))
       (xa-air-opt-h-merge-blks blocks (fx+ b 1) nb blks-m (cons (if (null nb1) (vec-ref blocks b) nb1) acc)))))
 
-;; Prepends block `b` onto each successor's predecessor list in dense `!vec` `pv`.
-(def- xa-air-opt-h-add-preds-v ((b i64) succs (pv !vec)) -> !vec
-  (if (null succs) pv
-    (let ((s (car succs)))
-      (xa-air-opt-h-add-preds-v b (cdr succs) (vec-set pv s (cons b (vec-ref pv s)))))))
 
 ;; Prepends `(b . edge-args)` onto each target's incoming-edge list in dense `!vec` `ev`.
 (def- xa-air-opt-h-add-edges-v ((b i64) edges (ev !vec)) -> !vec
@@ -1014,7 +1009,7 @@
     (let* ((ed (xa-air-opt-h-blk-edges (vec-ref blocks b) blkidx has-hnd)) (succs (xa-air-v-edges-to-succs ed nil)))
       (xa-air-opt-h-cfg-loop blocks (fx+ b 1) nb blkidx has-hnd
         (vec-set succs-v b succs)
-        (xa-air-opt-h-add-preds-v b succs preds-v)
+        (xa-air-pri-add-preds b succs preds-v)
         (xa-air-opt-h-add-edges-v b ed in-edges-v)))))
 
 ;; `!map` twin of `xa-air-opt-h-cfg-loop` for `nb` above the mutable flat-table cap: identical lists, returned as

@@ -2285,7 +2285,7 @@
                         (xa-be-a64-mcp-match-body r (nth 2 i4) ldn r5)))))))))))))
 
 ;; Fast zero-alloc prescan checking whether `xs` contains an inline compact `l.memset` signature (`orr-bm0 16 31 0 48` + `mul 3 1 16`).
-(def- xa-be-a64-mst-has-cand-p (xs) -> bool
+(def xa-be-a64-mst-has-cand-p (xs) -> bool
   (cond
     ((or (null xs) (null (cdr xs))) nil)
     ((and (xa-a64-i5p (car xs) 'orr-bm0 16 31 0 48) (xa-a64-i4p (cadr xs) 'mul 3 1 16)) t)

@@ -1,6 +1,7 @@
 ;;; tools/ir_verify/xa_irv_fs_win64.aln -- Independent Win64 rules for freestanding Typed Alien-S MIR
 ;;; (`"x64-win64-alien-s"` dumps, docs/designs/compiler/alien-s-windows-coff.md Section 7.1).
-;;;   1. policy: `--trap-mode`, `--export-dll`, and ordered `SYM:win64:SLOTS:RET:DIGEST` imports (RET `i|s|d|v`), never taken from the dump
+;;;   1. policy: `--trap-mode`, `--export-dll`, ordered `SYM:win64:SLOTS:RET:DIGEST` leaf imports (RET `i|s|d|v`) and
+;;;      `--extern-c-win64 SYM:SLOTS:RET` C functions, never taken from the dump
 ;;;   2. canonical shape: exact prologue with its own size table, exact epilogues, constant `rsp`, no `rbp`, local branches,
 ;;;      one trap block form per mode, and the instruction-for-instruction `xa_fs_chkstk` body
 ;;;   3. W1-W5 dataflow: saved non-volatile registers, call clobbers, home space, initialized positional arguments, bounded
@@ -9,7 +10,8 @@
 ;;;   5. static addresses that a call leaves in volatile registers
 ;;;   6. the ABI bridge: each function is rewritten into the SysV form the generic Tier-B and static-storage passes check.
 ;;;      It adds moves and recomputes known addresses at their use, so an uninitialized or static-derived value stays
-;;;      visible to those passes.
+;;;      visible to those passes. A C call stays a C call there, with the SysV corroboration derived from the Windows
+;;;      policy, so no bridged pass can keep a fact about memory that C was given.
 
 ;;; 1. Policy and signatures
 
@@ -70,6 +72,47 @@
   (if (null es) m
     (let* ((e (car es)) (n (len e)) (dp (and (fx> n 5) (equal (sub e (fx- n 5) n) ":data"))) (nm (if dp (sub e 0 (fx- n 5)) e)))
       (if (or (not (xaw-sym-ok-p nm)) (has m nm)) (cat "invalid or duplicate --export-dll entry: " e) (xaw-exports-loop (cdr es) (put m nm dp))))))
+
+;; One C argument code of `s` at `i`, as `(cons slot next)`, or nil: `i` a 64-bit integer, `I`/`U` a 32-bit one, `s`/`d`
+;; floating point, `h` an opaque `c-ptr`, `pW` a read-only pointer to `W` bytes (0 for `void`), and `mW` a typed output.
+(def- xaw-c-code ((s str) (i i64)) -> any
+  (let ((c (byte s i)))
+    (cond
+      ((or (fx= c 105) (fx= c 73) (fx= c 85)) (cons 'i (fx+ i 1)))
+      ((fx= c 115) (cons 's (fx+ i 1))) ((fx= c 100) (cons 'd (fx+ i 1))) ((fx= c 104) (cons 'h (fx+ i 1)))
+      ((and (or (fx= c 112) (fx= c 109)) (fx< (fx+ i 1) (len s)))
+       (let ((w (fx- (byte s (fx+ i 1)) 48)))
+         (if (or (and (fx= c 112) (fx= w 0)) (not (null (member w '(1 2 4 8)))))
+           (cons (list (if (fx= c 112) 'ptr 'out) w) (fx+ i 2)) nil)))
+      (t nil))))
+;; Slots of C code string `s[i..)`, or nil when a code is malformed.
+(def- xaw-c-slots ((s str) (i i64) (acc list)) -> any
+  (if (fx>= i (len s)) (reverse acc)
+    (let ((x (xaw-c-code s i))) (if (null x) nil (xaw-c-slots s (cdr x) (cons (car x) acc))))))
+;; True when C result code `r` names a pointer.
+(def- xaw-c-ptr-ret-p ((r str)) -> bool (or (equal r "h") (xav-str-starts-with-p r "p") (xav-str-starts-with-p r "m")))
+;; True when slots `ss` include an output pointer.
+(def- xaw-c-out-p ((ss list)) -> bool (and (pairp ss) (or (and (pairp (car ss)) (eq (car (car ss)) 'out)) (xaw-c-out-p (cdr ss)))))
+;; Parse one `SYM:SLOTS:RET` C policy token, or nil. The symbol takes the shared C identifier rule, so a leading
+;; underscore works exactly as it does in the compiler; a leaf import keeps its directive-safe rule instead.
+(def- xaw-c-one ((tok str)) -> any
+  (let ((ps (xaw-split tok 0 (len tok) 58 nil)))
+    (if (not (fx= (xav-list-len ps) 3)) nil
+      (let* ((ss (if (equal (nth 1 ps) "-") nil (xaw-c-slots (nth 1 ps) 0 nil))) (r (nth 2 ps))
+             (rc (if (equal r "v") t (and (fx> (len r) 0) (let ((x (xaw-c-code r 0))) (and (pairp x) (fx= (cdr x) (len r))))))))
+        (if (and (xav-extc-sym-ok-p (nth 0 ps)) (or (equal (nth 1 ps) "-") (pairp ss)) (fx<= (xav-list-len ss) 16) rc
+                 (not (and (xaw-c-ptr-ret-p r) (xaw-c-out-p ss))))
+          (cons (nth 0 ps) (vec ss r tok)) nil)))))
+;; Add the comma-separated C policy `spec` to `cur`: `(cons t map)` or `(cons nil why)`.
+(def xaw-parse-extc ((spec str) cur) -> (pair bool any)
+  (xaw-c-csv (xaw-split spec 0 (len spec) 44 nil) (if (mapp cur) cur (map))))
+;; Fold C policy tokens into `m`, refusing a symbol declared two ways.
+(def- xaw-c-csv ((ts list) (m map)) -> (pair bool any)
+  (if (null ts) (cons t m)
+    (let ((x (xaw-c-one (car ts))))
+      (cond ((null x) (cons nil (cat "invalid --extern-c-win64 entry (expected SYM:SLOTS:RET, at most 16 slots, no pointer result beside an output): " (car ts))))
+            ((and (has m (car x)) (not (equal (get m (car x)) (cdr x)))) (cons nil (cat "conflicting --extern-c-win64 entry for: " (car x))))
+            (t (xaw-c-csv (cdr ts) (put m (car x) (cdr x))))))))
 
 ;; Positional slots of signature text `(kind,...)->ret`: `i`, `s`, `d`, `(ptr W)`, and `(slice W) n`; nil if malformed. No
 ;; rule here covers `:borrowed` or a struct pointer, so both count as malformed.
@@ -572,6 +615,8 @@
            "spilled address read by an unsupported instruction")
           ((and (eq (car ad) 'exact) (not (null (member op '(72 73 74 146 147 190 388 390 391 440 441 442 443 444 445 446)))) (let ((l (xaw-frame st cx (cdr ad) w nil nil))) (and (pairp l) (xaw-part-p (cdr l)))))
            "undefined frame bytes read by an instruction that combines them")
+          ((and (eq (car ad) 'obj) (let ((o (if (and (fixnump (cdr ad)) (fx>= (cdr ad) 0) (fx< (cdr ad) (xav-list-len (at (at cx 0) 9)))) (nth (cdr ad) (at (at cx 0) 9)) nil))) (or (null o) (fx> w (fx- (cdr (cdr o)) (car o))))))
+           "stack pointer used outside its object")
           (t
            (let ((f (cond ((eq (car ad) 'exact) (let ((l (xaw-frame st cx (cdr ad) w (not (or (fx= kd 1) (fx= kd 2))) (if (and (fx= kd 4) (vecp x) (not (xaw-ad-p x))) 1 x)))) (if (and (fx= kd 4) (pairp l)) (cons (car l) 1) l)))
                           (t (cons st 1)))))
@@ -647,18 +692,25 @@
 ;; Win64 argument register of integer slot `p`.
 (def xaw-arg-reg ((p i64)) -> i64 (case p (0 1) (1 2) (2 8) (else 9)))
 ;; Check outgoing slots `ss` from position `p`: each needs a defined value of its class, and a stack pointer must be a
-;; borrow that stays inside one object. Returns nil or an error string.
+;; borrow that stays inside one object. A borrow of no known length (a `(ptr void)`, or a slice whose length the code
+;; computes) still looks up one byte, so its address must satisfy `lo <= off < hi` for the object it names: a
+;; zero-length lookup would match the previous adjacent buffer, whose end that address is. Returns nil or an error string.
 (def- xaw-args ((st vec) (cx vec) (ss list) (p i64)) -> any
   (if (null ss) nil
     (let* ((s (car ss)) (os (at (at cx 0) 9)) (fp (or (eq s 's) (eq s 'd))) (a (fx+ 32 (fx* 8 (fx- p 4))))
            (x (cond ((fx>= p 4) (xaw-slot-val (at st 2) a (if (eq s 's) 4 8))) (fp (if (fx< (xaw-xl (at st 1) p) (if (eq s 's) 1 2)) nil 1)) (t (xaw-reg st (xaw-arg-reg p)))))
            (n (if (and (pairp s) (eq (car s) 'slice)) (if (fx>= p 3) (xaw-slot-val (at st 2) (fx+ a 8) 8) (xaw-reg st (xaw-arg-reg (fx+ p 1)))) nil))
-           (len (cond ((not (pairp s)) 0) ((eq (car s) 'ptr) (nth 1 s)) ((and (eq (xaw-tag n) 'k) (fixnump (at n 1))) (fx* (at n 1) (nth 1 s))) (t 0))))
+           (len (cond ((not (pairp s)) 0) ((or (eq (car s) 'ptr) (eq (car s) 'out)) (nth 1 s)) ((and (eq (xaw-tag n) 'k) (fixnump (at n 1))) (fx* (at n 1) (nth 1 s))) (t 0))))
       (cond
         ((xaw-part-p x) (cat "argument slot " (str p) " is undefined at a call"))
         ((and fp (xaw-ad-p x)) (cat "address passed in floating-point argument slot " (str p)))
+        ((and (pairp s) (eq (car s) 'out) (eq (xaw-tag x) 'ro)) (cat "read-only address passed as the output pointer in argument slot " (str p)))
+        ((and (pairp s) (eq (car s) 'out) (not (or (eq (xaw-tag x) 'sp) (equal x (vec 'k 0))))) (cat "output pointer in argument slot " (str p) " is not a local buffer or null"))
+        ((and (eq s 'h) (xaw-ad-p x)) (cat "stack or read-only address passed in c-ptr argument slot " (str p)))
         ((and (xaw-stk-p x) (not (pairp s))) (cat "stack address passed in integer argument slot " (str p)))
-        ((and (eq (xaw-tag x) 'sp) (or (fx< len 0) (let ((o (xaw-obj-at os (at x 1) (fx+ (at x 1) len) 0))) (or (null o) (and (fx> len 0) (fx> (fx+ (at x 1) len) (cdr (cdr (cdr o))))))))) (cat "stack borrow in argument slot " (str p) " leaves its object"))
+        ((and (eq (xaw-tag x) 'pp) (pairp s) (or (eq (car s) 'ptr) (eq (car s) 'out)))
+         (cat "stack borrow in argument slot " (str p) " leaves its object"))
+        ((and (eq (xaw-tag x) 'sp) (or (fx< len 0) (let ((o (xaw-obj-at os (at x 1) (fx+ (at x 1) (if (fx> len 0) len 1)) 0))) (or (null o) (fx>= (at x 1) (cdr (cdr (cdr o)))) (and (fx> len 0) (fx> (fx+ (at x 1) len) (cdr (cdr (cdr o))))))))) (cat "stack borrow in argument slot " (str p) " leaves its object"))
         (t (xaw-args st cx (cdr ss) (fx+ p 1)))))))
 ;; Direct call: check arguments and home space, then apply the Win64 clobbers and define the return lanes.
 (def- xaw-call ((st vec) (cx vec) (tgt str)) -> any
@@ -668,7 +720,9 @@
         (cond
           ((or (fx> ar (at r 3)) (and (pairp sv) (fx< (cdr (car sv)) ar)) (and (pairp os) (fx< (car (car os)) ar))) "home space or outgoing arguments overlap other frame storage")
           ((not (null e)) e)
-          (t (let* ((rs (xaw-set-mask (at st 0) 3847 0 nil)) (r1 (if (eq (car rl) 'i) (put rs 0 1) rs)) (two (and (pairp (cdr rl)) (eq (nth 1 rl) 'i)))
+          (t (let* ((rs (xaw-set-mask (at st 0) 3847 0 nil))
+                    (w32 (and (fx> (vec-len sg) 2) (at sg 2) (or (equal (at sg 3) "I") (equal (at sg 3) "U"))))
+                    (r1 (if (eq (car rl) 'i) (put rs 0 (if w32 4 1)) rs)) (two (and (pairp (cdr rl)) (eq (nth 1 rl) 'i)))
                     (r2 (if two (put r1 (if (eq (car rl) 'i) 2 0) 1) r1)) (fl (xav-list-fold (lambda ((a list) q) -> list (if (eq q 'i) a (append a (list q)))) nil rl)))
                (vec r2 (xaw-fp-lanes (fxand (at st 1) 281204389642176) fl 0) (xaw-gran (at st 2) 0 (fxshr ar 2) nil)))))))))
 ;; XMM mask `m` with floating-point lanes `fl` defined in ascending registers from `r`.
@@ -803,15 +857,18 @@
             ((has m n) (cat "symbol " n " " (get m n)))
             (t (xaw-names-err (cdr ns) (put m n "is defined twice")))))))
 ;; Names no definition may take: sections, the probe helper, the trap target of policy `tm`, and the imports `exts`.
-(def- xaw-taken ((exts any) (tm any)) -> map
+(def- xaw-taken ((exts any) (tm any) (cs any)) -> map
   (let* ((m0 (xav-list-fold (lambda ((m map) n) -> map (put m n "has the name of a section")) (map) '(".text" ".rdata" ".data" ".bss" ".xdata" ".pdata" ".drectve")))
-         (m1 (put (put m0 "xa_fs_chkstk" "has the name of the probe helper") "rt_prim_oob" "has the name of the trap target")) (ts (xaw-trap-sym tm)) (m2 (if (stringp ts) (put m1 ts "has the name of the trap target") m1)))
-    (if (mapp exts) (map-fold (lambda ((m map) k _x) -> map (put m k "is also an import")) m2 exts) m2)))
+         (m1 (put (put m0 "xa_fs_chkstk" "has the name of the probe helper") "rt_prim_oob" "has the name of the trap target"))
+         (ts (xaw-trap-sym tm))
+         (m2 (if (stringp ts) (put m1 ts "has the name of the trap target") m1))
+         (m3 (if (mapp exts) (map-fold (lambda ((m map) k _x) -> map (put m k "is also an import")) m2 exts) m2)))
+    (if (mapp cs) (map-fold (lambda ((m map) k _x) -> map (put m k "is also an extern-c function")) m3 cs) m3)))
 ;; Error in the symbols of dump `form` with records `rs`, or nil.
-(def- xaw-syms-err ((form list) (rs list) (exts any) (tm any)) -> any
+(def- xaw-syms-err ((form list) (rs list) (exts any) (tm any) (cs any)) -> any
   (let ((ts (xaw-ro-list form)))
     (if (stringp ts) ts
-      (let ((e (xaw-names-err (xaw-def-names rs ts (xaw-drop form 5)) (xaw-taken exts tm)))) (if (null e) (xaw-reserved-err rs) e)))))
+      (let ((e (xaw-names-err (xaw-def-names rs ts (xaw-drop form 5)) (xaw-taken exts tm cs)))) (if (null e) (xaw-reserved-err rs) e)))))
 ;; First leaf of `rs` whose object symbol is reserved, as an error, or nil. A public library name can only come from the
 ;; `link-name` of an exported leaf. The dump does not record that attribute, so a public name that ends with the leaf's own name
 ;; (its label without `xfn:`) counts as the work of a prefix.
@@ -820,10 +877,15 @@
     (let* ((r (car rs)) (l (at r 0)) (n (if (xav-str-starts-with-p l "xfn:") (sub l 4 (len l)) l)) (s (at r 14)))
       (if (or (equal l "xa_fs_chkstk") (not (xav-sdo-reserved-p s)) (and (xav-sdo-public-ns-p s) (at r 15) (not (xav-str-ends-with-p s n)))) (xaw-reserved-err (cdr rs))
         (cat "leaf " n " defines reserved symbol " s)))))
-;; Call signatures `{name -> #(slots return-lanes)}` of the module's functions and the policy's imports.
-(def- xaw-sigs ((rs list) (exts any)) -> map
-  (let ((m (if (mapp exts) (map-fold (lambda ((m map) k x) -> map (put m k (vec (xaw-letters (at x 0) 0 nil) (if (equal (at x 1) "v") nil (xaw-letters (at x 1) 0 nil))))) (map) exts) (map))))
+;; Call signatures `{name -> #(slots return-lanes [c-p ret])}` of the module's functions, the policy's leaf imports and
+;; its C functions. The route has already refused a name that is both an import and a C function.
+(def- xaw-sigs ((rs list) (exts any) (cs any)) -> map
+  (let* ((m0 (if (mapp exts) (map-fold (lambda ((m map) k x) -> map (put m k (vec (xaw-letters (at x 0) 0 nil) (if (equal (at x 1) "v") nil (xaw-letters (at x 1) 0 nil))))) (map) exts) (map)))
+         (m (if (mapp cs) (map-fold (lambda ((m map) k x) -> map (put m k (vec (at x 0) (cond ((equal (at x 1) "v") nil) ((equal (at x 1) "s") '(s)) ((equal (at x 1) "d") '(d)) (t '(i))) t (at x 1)))) m0 cs) m0)))
     (xav-list-fold (lambda ((m map) r) -> map (if (equal (at r 0) "xa_fs_chkstk") m (put m (at r 0) (vec (at r 7) (at r 8))))) m rs)))
+;; True when signature `sg` is a C function's, which only the `--extern-c-win64` policy builds. A defined leaf and a leaf
+;; import both carry two fields, so no name test can tell an import from a C function: only this shape can.
+(def- xaw-c-sig-p (sg) -> bool (and (vecp sg) (fx> (vec-len sg) 2) (at sg 2)))
 ;; Label states of every function of `rs` except the helper, as `{name -> states}`, or the first dataflow error.
 (def- xaw-flows ((rs list) (sigs map) (acc map)) -> any
   (if (null rs) acc
@@ -1105,7 +1167,10 @@
 ;; branch would seem to test `r`. A bound that is no 32-bit immediate is left out.
 (def- xaw-bound-check ((r i64) (n i64) (cc str) (acc list)) -> list (if (fx> n 2147483647) acc (cons (list 5 cc "rt_prim_oob") (cons (list 10 r n) acc))))
 ;; Bridge the body from index `i` with abstract state `st` (nil in unreachable code). `fr` = `#(s0 in0 sh exit-reversed
-;; epilogue-length label-states context holds)`. An exact address never enters a bridged frame slot: its spill is dropped and
+;; epilogue-length label-states context holds tier2-out)`. Only a C call lowers `rsp` for its stack arguments, and only
+;; when a Tier-2 call owns the ordinary outgoing area, just as the Linux compiler does. A defined leaf and a leaf import
+;; are both Tier-2 calls with evidence for that area, so lowering `rsp` for an import would move the area under the C
+;; call's own stores and make them look stray. An exact address never enters a bridged frame slot: its spill is dropped and
 ;; each reload recomputes it, which is sound because the native pass rejects every other way to read such a slot.
 ;; A bit scan first clears its destination when the old value is replaced right after or may never be read again. A copy or
 ;; spill of an undefined register writes zero instead: the native pass rejects every use of such a value, so the generic passes
@@ -1128,8 +1193,11 @@
               (xaw-body (fx+ i 1) n fr
                 (cond
                   ((fx= op 9)
-                   (let* ((ss (at (get (at cx 1) (str (nth 1 ins))) 0)) (ls (xaw-locs ss 0 0 0 nil)))
-                     (cons ins (xaw-out ls ss 0 s0 st v i t 0 nil (xaw-out ls ss 0 s0 st v i nil 0 nil acc)))))
+                   (let* ((sg (get (at cx 1) (str (nth 1 ins)))) (ss (at sg 0)) (ls (xaw-locs ss 0 0 0 nil)) (mw (xaw-mem-words ls))
+                          (e (if (and (fx> (at fr 8) 0) (fx> mw 0) (xaw-c-sig-p sg)) (xaw-up16 (fx* 8 mw)) 0))
+                          (a0 (xaw-out ls ss 0 s0 st v i nil 0 nil acc))
+                          (a1 (xaw-out ls ss 0 s0 st v i t 0 nil (if (fx> e 0) (cons (list 12 4 e) a0) a0))))
+                     (if (fx> e 0) (cons (list 11 4 e) (cons ins a1)) (cons ins a1))))
                   ((null st) (pl))
                   ((and (fx= op 1) (null (xaw-reg st (nth 2 ins)))) (cons (list 4 (nth 1 ins) 0) acc))
                   ((and (fx= op 3) (equal (nth 1 ins) 4) (null (xaw-reg st (nth 3 ins)))) (cons (xaw-rebase (list 142 4 (nth 2 ins) 0) s0 (at fr 1) (at fr 2)) acc))
@@ -1142,11 +1210,19 @@
                    (xaw-bound-check (nth 1 ins) (at (xaw-reg n (nth 1 ins)) 1) "a" (pl)))
                   ((and (fx= op 2) (xaw-exact-p (xaw-reg n (nth 1 ins)))) (xaw-remat (xaw-reg n (nth 1 ins)) (nth 1 ins) s0 acc))
                   (t (pl))))))))))))
-;; Largest SysV outgoing stack area of the calls of `v`.
-(def- xaw-out-words ((v vec) (i i64) (sigs map) (n i64)) -> i64
-  (if (fx>= i (vec-len v)) n
-    (let* ((ins (at v i)) (k (if (and (fx= (car ins) 9) (has sigs (str (nth 1 ins)))) (xaw-mem-words (xaw-locs (at (get sigs (str (nth 1 ins))) 0) 0 0 0 nil)) 0)))
-      (xaw-out-words v (fx+ i 1) sigs (if (fx> k n) k n)))))
+;; Largest SysV outgoing stack area of the calls of `v`, counting only Tier-2 calls when `tier2` is true. Tier-2 evidence
+;; describes defined leaves and leaf imports, while the frame itself still has to hold a C call's stack arguments.
+(def- xaw-out-words ((v vec) (i i64) (sigs map) (n i64) (tier2 bool)) -> i64
+  (if (fx>= i (vec-len v))
+    n
+    (let* ((ins (at v i))
+           (tgt (if (fx= (car ins) 9) (str (nth 1 ins)) ""))
+           (sg (if (has sigs tgt) (get sigs tgt) nil))
+           (k
+             (if (and (vecp sg) (or (not tier2) (not (xaw-c-sig-p sg))))
+               (xaw-mem-words (xaw-locs (at sg 0) 0 0 0 nil))
+               0)))
+      (xaw-out-words v (fx+ i 1) sigs (if (fx> k n) k n) tier2))))
 ;; SysV stack-clash probes for a frame of `tot` bytes below `rbp`.
 (def- xaw-sysv-probes ((off i64) (tot i64) (acc list)) -> list
   (if (fx<= off (fx- 0 tot)) (reverse (cons '(142 4 0 0) acc)) (xaw-sysv-probes (fx- off 4096) tot (cons (list 142 5 off 0) acc))))
@@ -1158,14 +1234,15 @@
     ((and (fx= (car (car xs)) 2) (equal (nth 2 (car xs)) 5) (fx>= (nth 3 (car xs)) 16))
      (xaw-ec (cdr xs) (fx+ i 1) (if (fx< s 0) i s) (fx+ i 1) (cons (list (fxshr (fx- (nth 3 (car xs)) 16) 3) "_" i (nth 1 (car xs))) acc)))
     (t (xaw-ec (cdr xs) (fx+ i 1) s e acc))))
-(def- xaw-cs ((xs list) (i i64) (cur list) (acc list)) -> list
+(def- xaw-cs ((xs list) (i i64) (cur list) (acc list) (sigs map)) -> list
   (if (null xs) (reverse acc)
     (let* ((x (car xs)) (op (car x)))
       (cond
-        ((and (fx= op 3) (equal (nth 1 x) 4)) (xaw-cs (cdr xs) (fx+ i 1) (cons (list (fxshr (nth 2 x) 3) "_" i) cur) acc))
-        ((fx= op 9) (xaw-cs (cdr xs) (fx+ i 1) nil (if (null cur) acc (cons (cons i (cons (str (nth 1 x)) (cons (xav-list-len cur) (reverse cur)))) acc))))
-        ((or (fx= op 0) (and (fx>= op 5) (fx<= op 8)) (fx= op 21)) (xaw-cs (cdr xs) (fx+ i 1) nil acc))
-        (t (xaw-cs (cdr xs) (fx+ i 1) cur acc))))))
+        ((and (fx= op 3) (equal (nth 1 x) 4)) (xaw-cs (cdr xs) (fx+ i 1) (cons (list (fxshr (nth 2 x) 3) "_" i) cur) acc sigs))
+        ((fx= op 9) (let* ((tgt (str (nth 1 x))) (sg (if (has sigs tgt) (get sigs tgt) nil)) (is-c (xaw-c-sig-p sg)))
+                     (xaw-cs (cdr xs) (fx+ i 1) nil (if (or (null cur) is-c) acc (cons (cons i (cons tgt (cons (xav-list-len cur) (reverse cur)))) acc)) sigs)))
+        ((or (fx= op 0) (and (fx>= op 5) (fx<= op 8)) (fx= op 21)) (xaw-cs (cdr xs) (fx+ i 1) nil acc sigs))
+        (t (xaw-cs (cdr xs) (fx+ i 1) cur acc sigs))))))
 ;; Slots of `ss` that the synthetic SysV signature with locations `ls` keeps.
 (def- xaw-kept ((ls list) (ss list) (acc list)) -> list (if (null ls) (reverse acc) (xaw-kept (cdr ls) (cdr ss) (if (eq (car (car ls)) 'x) acc (cons (car ss) acc)))))
 ;; `(position type class location)` rows of the synthetic SysV signature.
@@ -1189,7 +1266,7 @@
          (hm (xaw-holds v (at r 5) in0 ls 0 (xav-list-fold (lambda ((a list) q) -> list (if (if (fx= q 10) h10 (null (member q (at r 2)))) (cons q a) a)) nil '(13 12 3 14 15 10)) (map)))
          (cs (xav-list-fold (lambda ((a list) q) -> list (if (and (null (member q (at r 2))) (null (member q (map-fold (lambda ((z list) _k x) -> list (cons x z)) nil hm)))) a (cons q a))) nil '(13 12 15 14 3)))
          (a (fx+ 8 (fx* 8 (xav-list-len cs)))) (nin (if (fx> (xav-list-len ss) 4) (fx- (xav-list-len ss) 4) 0)) (sh (fx- 0 (fx+ a (fx* 8 nin)))) (b (xaw-up16 (fx- 0 sh))) (s0 (fx- 0 (fx+ b (xaw-up16 fs))))
-         (o (xaw-up16 (fx* 8 (xaw-out-words v 0 sigs 0)))) (n (fx- (fx+ (fx- 0 s0) o) 8))
+         (o (xaw-up16 (fx* 8 (xaw-out-words v 0 sigs 0 nil)))) (ot (xaw-up16 (fx* 8 (xaw-out-words v 0 sigs 0 t)))) (n (fx- (fx+ (fx- 0 s0) o) 8))
          (offs (xaw-offs cs -16 nil))
          (tag (xav-list-fold (lambda ((x i64) q) -> i64 (case (car q) (12 (fxor (if (fx= x 0) 1515870720 x) (fxshl (fxshr (fx- 0 (cdr q)) 3) 4))) (13 (fxor (if (fx= x 0) 1515870720 x) (fxshr (fx- 0 (cdr q)) 3))) (else x))) 0 offs))
          (saves (xav-list-fold (lambda ((x list) q) -> list (cons (list 3 5 (cdr q) (car q)) x)) nil offs))
@@ -1198,7 +1275,7 @@
                 (append saves (append (if (fx> (fx+ 8 n) 4096) (xaw-sysv-probes -4096 (fx+ 8 n) nil) nil)
                                 (append stk (append (if (null stk) nil '((163 11 11))) (reverse (xaw-in-regs ls 0 nil))))))))
          (ex (append '((21) (19 5) (1 4 5)) (append (xav-list-fold (lambda ((x list) q) -> list (cons (list 2 (car q) 5 (cdr q)) x)) nil (reverse offs)) (append (if (or (fx> ng 1) (not (null (member 6 (at r 2))))) '((163 6 6)) nil) (append (if (or (fx> ng 0) (not (null (member 7 (at r 2))))) '((163 7 7)) nil) (append (if h10 '((163 10 10)) nil) (xaw-zeros w (and two (eq (nth 0 (at r 8)) 'i) (eq (nth 1 (at r 8)) 'i)))))))))
-         (bm (xaw-body (at r 5) (xaw-start r) (vec s0 in0 sh ex (xav-list-len (xaw-epilogue (at r 2) fs (at r 4))) lm (vec r sigs) hm) nil)) (xs (append pre (xav-list-fold (lambda ((x list) q) -> list (if (eq (car q) 'al) x (cons q x))) nil (reverse bm))))
+         (bm (xaw-body (at r 5) (xaw-start r) (vec s0 in0 sh ex (xav-list-len (xaw-epilogue (at r 2) fs (at r 4))) lm (vec r sigs) hm ot) nil)) (xs (append pre (xav-list-fold (lambda ((x list) q) -> list (if (eq (car q) 'al) x (cons q x))) nil (reverse bm))))
          (ec (xaw-ec xs 0 -1 0 nil)) (mi (xaw-mem-words ls)) (fstk (or (fx> mi 0) nil))
          (conv (cond ((and fstk two) '(fs-stack raw-mv)) (fstk '(fs-stack)) (two '(raw-mv)) (t 'legacy))))
     (cons
@@ -1206,21 +1283,21 @@
       (list 'ev 1 (list 'air-fn (if (xav-str-starts-with-p (at r 0) "xfn:") (sub (at r 0) 4 (len (at r 0))) (at r 0)))
         (list 'tier2-v1 (list 'sig (cons 'params (xav-list-fold (lambda ((x list) s) -> list (append x (list (xaw-rep s)))) nil ks))
                               (cons 'rets (xav-list-fold (lambda ((x list) q) -> list (append x (list (if (eq q 'i) 'i64 'f64)))) nil (at r 8))) conv)
-          (cons 'layout (xaw-layout (xaw-kept ls ls nil) ks 0 nil)) mi o (cons 'entry-copy (cons (if (fx< (nth 0 ec) 0) 0 (nth 0 ec)) (cons (nth 1 ec) (nth 2 ec)))) (cons 'calls (xaw-cs xs 0 nil nil)))))
+          (cons 'layout (xaw-layout (xaw-kept ls ls nil) ks 0 nil)) mi ot (cons 'entry-copy (cons (if (fx< (nth 0 ec) 0) 0 (nth 0 ec)) (cons (nth 1 ec) (nth 2 ec)))) (cons 'calls (xaw-cs xs 0 nil nil sigs)))))
       (cons (xav-list-fold (lambda ((x list) q) -> list (let ((z (fx- s0 8))) (cons (cons (fx+ z (car q)) (cons (fx+ z (car (cdr q))) (fx+ z (cdr (cdr q))))) x))) nil (at r 9))
         (xav-list-fold (lambda ((m map) q) -> map (if (eq (car q) 'al) (let ((k (format-sexp (nth 1 q)))) (put m k (fxand (get-or m k 3) (nth 2 q)))) m)) (map) bm)))))
 
 ;; Check a Win64 dump against policy `exts` (import map or nil) and `tm` (trap mode). Returns `#(err records form stk
 ;; objs)`: `form` is the bridged SysV dump for the generic passes, `stk` the native stack bytes of each function and `objs`
 ;; its stack objects in bridged coordinates.
-(def xaw-verify ((form list) (exts any) (tm any)) -> vec
+(def xaw-verify ((form list) (exts any) (tm any) (cs any)) -> vec
   (let* ((ext (not (null (xaw-trap-sym tm)))) (ok (and (null (nth 2 form)) (null (nth 3 form)) (pairp (nth 4 form)) (or (fx= (xav-list-len form) 5) (and (fx= (xav-list-len form) 6) (not (null (xaw-field (xaw-drop form 5) "sdata-table")))))))
-         (rs0 (if ok (xaw-fns (nth 4 form) ext (map) nil) "malformed Win64 MIR dump")) (ne (if (stringp rs0) nil (xaw-syms-err form rs0 exts tm))) (rs (if (null ne) rs0 ne)))
+         (rs0 (if ok (xaw-fns (nth 4 form) ext (map) nil) "malformed Win64 MIR dump")) (ne (if (stringp rs0) nil (xaw-syms-err form rs0 exts tm cs))) (rs (if (null ne) rs0 ne)))
     (if (stringp rs) (vec rs nil nil nil)
-      (let* ((sigs (xaw-sigs rs exts)) (he (xaw-helper-err rs 0 nil)) (f0 (if (null he) (xaw-flows rs sigs (map)) he)) (oe (if (stringp f0) nil (xaw-org-err rs sigs exts (xaw-drop form 5)))) (fm (if (null oe) f0 oe)))
+      (let* ((sigs (xaw-sigs rs exts cs)) (he (xaw-helper-err rs 0 nil)) (f0 (if (null he) (xaw-flows rs sigs (map)) he)) (oe (if (stringp f0) nil (xaw-org-err rs sigs exts (xaw-drop form 5)))) (fm (if (null oe) f0 oe)))
         (if (stringp fm) (vec fm nil nil nil)
           (let ((bs (xav-list-fold (lambda ((a list) r) -> list (if (equal (at r 0) "xa_fs_chkstk") a (cons (xaw-bridge r sigs (get fm (at r 0))) a))) nil rs)))
-            (vec nil rs (append (list (nth 0 form) "x64-alien-s" nil nil (xav-list-fold (lambda ((a list) b) -> list (cons (car b) a)) nil bs)) (xaw-drop form 5)) (xaw-native-stk rs)
+            (vec nil rs (append (append (list (nth 0 form) "x64-alien-s" nil nil (xav-list-fold (lambda ((a list) b) -> list (cons (car b) a)) nil bs)) (xaw-c-clause cs)) (xaw-drop form 5)) (xaw-native-stk rs)
               (xav-list-fold (lambda ((m map) b) -> map (put m (nth 0 (car b)) (cdr b))) (map) bs))))))))
 ;; SysV import counts `{sym -> packed}` equivalent to the Win64 policy, for the generic passes.
 (def xaw-sysv-exts ((exts any)) -> map
@@ -1228,3 +1305,37 @@
     (map-fold (lambda ((m map) k x) -> map
                 (let ((nf (xav-list-fold (lambda ((a i64) s) -> i64 (if (eq s 'i) a (fx+ a 1))) 0 (xaw-letters (at x 0) 0 nil))))
                   (put m k (xav-ext-val-pack-v (xav-ext-val-pack-b (fx- (len (at x 0)) nf) (or (equal (at x 1) "s") (equal (at x 1) "d")) (if (fx> nf 8) 8 nf) 0) (equal (at x 1) "v"))))) (map) exts)))
+
+;; `(cons ngpr nfp)` of C slots `ss`.
+(def- xaw-c-counts ((ss list)) -> (pair i64 i64)
+  (let ((nf (xav-list-fold (lambda ((a i64) q) -> i64 (if (or (eq q 's) (eq q 'd)) (fx+ a 1) a)) 0 ss))) (cons (fx- (xav-list-len ss) nf) nf)))
+;; SysV shape of the bridged call for C policy entry `x`: `#(gpr-mask fp-mask ret-tag nreg nstack)`. The bridge drops a
+;; floating-point slot past the eighth, which the native pass has checked, so only integer words reach its stack.
+(def- xaw-c-sysv ((x vec)) -> vec
+  (let* ((c (xaw-c-counts (at x 0))) (ng (car c)) (nf (cdr c)) (nr (if (fx> ng 6) 6 ng)) (r (at x 1)))
+    (vec (xav-list-fold (lambda ((a i64) b) -> i64 (fxor a b)) 0 (xaw-drop (reverse '(128 64 4 2 256 512)) (fx- 6 nr)))
+      (fx- (fxshl 1 (if (fx> nf 8) 8 nf)) 1)
+      (cond ((or (equal r "s") (equal r "d")) 2) ((xaw-c-ptr-ret-p r) 0) (t 1)) nr (if (fx> ng 6) (fx- ng 6) 0))))
+;; The bridged dump's `(extern-c ...)` clause, built from policy `cs` alone, as a one-element list or nil.
+(def- xaw-c-clause ((cs any)) -> list
+  (if (or (not (mapp cs)) (fx= (map-len cs) 0)) nil
+    (list (cons 'extern-c (map-fold (lambda ((a list) k x) -> list (let ((v (xaw-c-sysv x))) (cons (list k (at v 0) 0 (at v 2) (at v 1)) a))) nil cs)))))
+;; `rt` with the SysV scalar, floating-point and argument corroboration that C policy `cs` implies for the bridged code.
+;; Building the argument map through its own parser keeps one packing rule for both targets.
+(def xaw-c-rt ((rt list) (cs any)) -> list
+  (if (or (not (mapp cs)) (fx= (map-len cs) 0))
+    rt
+    (let ((pick (lambda ((fp bool)) -> map
+                  (map-fold (lambda ((m map) k x) -> map (if (eq (or (equal (at x 1) "s") (equal (at x 1) "d")) fp) (if (or fp (not (xaw-c-ptr-ret-p (at x 1)))) (put m k t) m) m)) (map) cs))))
+      (->> cs
+        (map-fold
+          (lambda ((a list) k x) -> list
+            (let ((v (xaw-c-sysv x)))
+              (cons (cat k "=" (str (at v 1)) ":" (str (at v 4)) ":" (str (at v 3))
+                      (cond ((equal (at x 1) "v") ":n") ((fx= (at v 2) 2) "") (t ":i"))) a)))
+          nil)
+        (xav-list-fold
+          (lambda ((m map) q) -> map (cdr (xav-parse-extc-fp-args q m)))
+          (map))
+        (xav-rt-with-extc-fp-args
+          (xav-rt-with-extc-fps (xav-rt-with-extc-scalars rt (funcall pick nil)) (funcall pick t)))))))

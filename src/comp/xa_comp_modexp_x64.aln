@@ -1359,7 +1359,7 @@
         (t nil)))
 
 ;; Count total SSA definitions (block params + inst dsts) across `iv[i..n)` for exact duplicate-SSA validation.
-(def- xa-air-opt-vt-ex-dcnt-iv ((iv vec) (i i64) (n i64) (acc i64)) -> i64
+(def xa-air-opt-vt-ex-dcnt-iv ((iv vec) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) acc
     (let ((ds (vec-ref (vec-ref iv i) 1)))
       (xa-air-opt-vt-ex-dcnt-iv iv (fx+ i 1) n

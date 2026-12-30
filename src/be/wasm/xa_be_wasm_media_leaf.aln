@@ -1690,7 +1690,7 @@
 ;;; 7. Fast Constant-RHS & Zero-Temp Overflow Lowering
 ;;; ============================================================================
 ;; Return Wasm local index of `op` if it is a plain, non-treed, non-kconst, non-slot-resident i64 SSA var, else nil.
-(def- xa-be-wasm-plain-i64-loc (op fx)
+(def xa-be-wasm-plain-i64-loc (op fx)
   (if (not (eq (xa-air-v-op-tag op) 'var))
     nil
     (let ((nm (xa-air-v-op-arg1 op)))

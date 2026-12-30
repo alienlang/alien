@@ -791,7 +791,7 @@
                        (if (and (pairp se) (eq (car (cdr se)) nm)) (car se) -1)))))
           (if (fx>= u0 0) u0
             (let* ((sm (get tests 'luid-sk))
-                   (u1 (if (null sm) nil (xa-air-opt-jt-phc-get (get sm (xa-air-opt-jt-skey nm)) nm))))
+                   (u1 (if (null sm) nil (xa-air-opt-jt-phc-get (get sm (xa-air-opt-dp-skey nm)) nm))))
               (if (numberp u1) u1 -1))))))))
 ;; Looks up predicate key for branch cond `name` via O(1) `tests['ukey][uid]` when `uid >= 0`, else `(get tests name)`.
 (def- xa-air-opt-gvn-br-key (name (uid i64) tests)
@@ -1319,23 +1319,18 @@
 ;; Pointer-equality lookup of long string `s` in a `phc` FIFO-16 bucket.
 (def xa-air-opt-jt-phc-get (bkt (s str))
   (cond ((null bkt) nil) ((eq (car (car bkt)) s) (cdr (car bkt))) (t (xa-air-opt-jt-phc-get (cdr bkt) s))))
-;; Drops entries matching `s` or past `n` from a `phc` bucket so FIFO-16 buckets stay O(1) without duplicates.
-(def xa-air-opt-jt-phc-del (bkt (s str) (n i64) acc)
-  (cond ((or (null bkt) (fx<= n 0)) (reverse acc))
-        ((eq (car (car bkt)) s) (xa-air-opt-jt-phc-del (cdr bkt) s n acc))
-        (t (xa-air-opt-jt-phc-del (cdr bkt) s (fx- n 1) (cons (car bkt) acc)))))
 ;; Looks up `#(lid rinf vinf tke extp vty)` for `> 96` B var `a` via direct `hpc[uid]` (when tagged) else FIFO-16 `phc[skey]`.
 (def- xa-air-opt-jt-op-get (jc a)
   (if (null jc) nil
     (let ((tk (cddr a)))
       (if (pairp tk) (let ((m (vec-ref jc 2))) (if (null m) nil (get m (car tk))))
-        (let ((m (vec-ref jc 5))) (if (null m) nil (xa-air-opt-jt-phc-get (get m (xa-air-opt-jt-skey (cadr a))) (cadr a))))))))
+        (let ((m (vec-ref jc 5))) (if (null m) nil (xa-air-opt-jt-phc-get (get m (xa-air-opt-dp-skey (cadr a))) (cadr a))))))))
 ;; Stores `#(lid rinf vinf tke extp vty)` `ne` for `> 96` B var `a` into `hpc[uid]` (when tagged) else FIFO-16 `phc[skey]`.
 (def- xa-air-opt-jt-op-put (jc a ne)
   (let ((tk (cddr a)))
     (if (pairp tk) (let ((m (if (null jc) nil (vec-ref jc 2)))) (xa-air-opt-jt-jc-set jc 2 (put (if (null m) (map) m) (car tk) ne)))
-      (let* ((s (cadr a)) (sk (xa-air-opt-jt-skey s)) (m (if (null jc) nil (vec-ref jc 5))) (b0 (if (null m) nil (get m sk))))
-        (xa-air-opt-jt-jc-set jc 5 (put (if (null m) (map) m) sk (cons (cons s ne) (xa-air-opt-jt-phc-del b0 s 15 nil))))))))
+      (let* ((s (cadr a)) (sk (xa-air-opt-dp-skey s)) (m (if (null jc) nil (vec-ref jc 5))) (b0 (if (null m) nil (get m sk))))
+        (xa-air-opt-jt-jc-set jc 5 (put (if (null m) (map) m) sk (cons (cons s ne) (xa-air-opt-dp-bkt-del b0 s 15 nil))))))))
 ;; Value info of operand `a` with edge-local `ekap` precedence, memoizing immutable `cst`/`valtbl` lookups (including
 ;; negative `nil` hits) in `hpc[uid]` / `phc[skey]` for `> 96` B vars.
 (def- xa-air-opt-jt-info-jc (a raw ekap cst jc)
@@ -1357,18 +1352,18 @@
 (def- xa-air-opt-jt-ext-put (ext (nm str))
   (let ((m (if (null ext) (map) ext)))
     (if (fx<= (len nm) 96) (put m nm t)
-      (let* ((sk (xa-air-opt-jt-skey nm)) (b (get m sk)))
+      (let* ((sk (xa-air-opt-dp-skey nm)) (b (get m sk)))
         (if (or (xa-air-opt-jt-ext-bkt-eq-p b nm) (xa-air-opt-jt-ext-bkt-eqv-p b nm (len nm))) m (put m sk (cons nm b)))))))
 ;; True when `hn` is in `ext-m`, checking `skey` buckets for `> 96` B names and memoizing `(ext-m . bool)` in `hpc[uid]`.
 (def- xa-air-opt-jt-ext-has-jc (ext-m (hn str) (uid i64) jc)
   (cond ((null ext-m) (cons nil jc))
         ((fx<= (len hn) 96) (cons (has ext-m hn) jc))
         ((fx< uid 0)
-         (let ((b (get ext-m (xa-air-opt-jt-skey hn))))
+         (let ((b (get ext-m (xa-air-opt-dp-skey hn))))
            (cons (and (pairp b) (or (xa-air-opt-jt-ext-bkt-eq-p b hn) (xa-air-opt-jt-ext-bkt-eqv-p b hn (len hn)))) jc)))
         (t (let* ((hpc0 (if (null jc) nil (vec-ref jc 2))) (e (if (null hpc0) nil (get hpc0 uid))))
              (if (and (not (null e)) (pairp (vec-ref e 4)) (eq (car (vec-ref e 4)) ext-m)) (cons (cdr (vec-ref e 4)) jc)
-               (let* ((b (get ext-m (xa-air-opt-jt-skey hn)))
+               (let* ((b (get ext-m (xa-air-opt-dp-skey hn)))
                       (v (and (pairp b) (or (xa-air-opt-jt-ext-bkt-eq-p b hn) (xa-air-opt-jt-ext-bkt-eqv-p b hn (len hn))))))
                  (cons v (xa-air-opt-jt-jc-set jc 2 (put (if (null hpc0) (map) hpc0) uid (xa-air-opt-jt-e-set e 4 (cons ext-m v)))))))))))
 ;; Resolves `> 96` B `(var s)` operand `a` to `(tag . ld-k)` (or nil if absent from GVN `lid`) via `utag`/`phc`/`lid`.
@@ -1401,11 +1396,6 @@
     (t (let ((cr (xa-air-opt-jt-cargs args lid utag jc nil)))
          (if (eq (car cr) 'miss) (cons nil (cdr cr))
            (cons (xa-air-opt-gvn-tag-ckey (xa-air-opt-gvn-key op (car cr) attrs hi valtbl)) (cdr cr)))))))
-;; O(1) 4-byte + length signature of string `s` (`len > 0`) for sharding `brc` HAMT buckets without scanning `s`.
-(def- xa-air-opt-jt-skey ((s str)) -> i64
-  (let ((n (len s)))
-    (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx+ (fx* n 257) (byte s 0)) 257) (byte s (fxshr n 1))) 257) (byte s (fx- n 1))) 257)
-         (byte s (if (fx> n 1) (fx- n 2) 0)))))
 ;; Pointer-equality lookup of `(bk, key)` branch comparison outcome (`'eq`, `'neg`, or `'no`) in a `brc` bucket.
 (def- xa-air-opt-jt-brc-get (al bk key)
   (cond ((null al) nil)
@@ -1537,7 +1527,7 @@
       ((or (not (pairp br)) (eq (car br) 'only) (equal (nth 1 br) (nth 2 br))) (cons nil jc1))
       ((not (and (stringp key) (stringp (car br)) (fx= (len key) (len (car br))))) (cons nil jc1))
       (t (let* ((bk (car br)) (kl (len key)) (lg (and (fx> kl 96) (fx>= p 0))) (brc0 (if (null jc1) nil (vec-ref jc1 3)))
-                (bsk (if lg (fxxor qfp (xa-air-opt-jt-skey bk)) 0)) (bb0 (if (and lg (not (null brc0))) (get brc0 bsk) nil))
+                (bsk (if lg (fxxor qfp (xa-air-opt-dp-skey bk)) 0)) (bb0 (if (and lg (not (null brc0))) (get brc0 bsk) nil))
                 (cr (if (null bb0) nil (xa-air-opt-jt-brc-get bb0 bk key)))
                 (res (cond ((not (null cr)) cr) ((or (eq bk key) (equal bk key)) 'eq)
                            (t (let ((nk (if (null nkey) (xa-air-opt-gvn-neg-key key) nkey))) (if (and (not (null nk)) (equal bk nk)) 'neg 'no)))))
@@ -1798,7 +1788,7 @@
                     (if (fx> nl (vec-ref st 1)) (vec (vec-ref st 0) nl (vec-ref st 2) (vec-ref st 3)) st)
                     (let ((ld (vec-ref st 2)) (ls (vec-ref st 3)))
                       (vec (vec-ref st 0) (vec-ref st 1) (put (if (null ld) (map) ld) k v)
-                           (put (if (null ls) (map) ls) (xa-air-opt-jt-skey k) t)))))))
+                           (put (if (null ls) (map) ls) (xa-air-opt-dp-skey k) t)))))))
     (vec m 0 nil nil) m))
 ;; Pointer-equality lookup of `nm` in a `use-name` long-miss/hit cache bucket `((s . d-or-nil) ...)`.
 (def- xa-air-opt-jt-lm-get (bkt (nm str))
@@ -1816,7 +1806,7 @@
           (xa-air-opt-jt-use-rec (get (vec-ref dp 0) nm) b acc))
         (let ((lsk (vec-ref dp 3)))
           (if (null lsk) acc
-            (let ((sk (xa-air-opt-jt-skey nm)))
+            (let ((sk (xa-air-opt-dp-skey nm)))
               (if (not (has lsk sk)) acc
                 (let* ((mk (fx- -1 (fxand sk 65535))) (bkt (get acc mk)) (ce (xa-air-opt-jt-lm-get bkt nm)))
                   (if (pairp ce) (xa-air-opt-jt-use-rec (cdr ce) b acc)
@@ -2707,7 +2697,7 @@
                (ori (xa-air-mki2 (list (list orv vty)) "v.or" (xa-air-vop prev) (xa-air-vop eqv) nil nil nil)))
           (xa-air-sbce-ws-emit-cmps ld-var (cdr bvs) vty pfx (car r1) vt tk2 orv (cons ori (cons eqi is))))))))
 ;; Allocate `n` distinct fresh AIR value names into a vector.
-(def- xa-air-sbce-ws-fresh ((n i64) (pfx str) (i i64) tbl tk acc)
+(def xa-air-sbce-ws-fresh ((n i64) (pfx str) (i i64) tbl tk acc)
   (if (fx<= n 0) (xa-air-list-to-vec (reverse acc))
     (let ((nm (xa-air-opt-loop-fresh-blk pfx "" i tbl tk)))
       (xa-air-sbce-ws-fresh (fx- n 1) pfx (fx+ i 1) tbl (put tk nm t) (cons nm acc)))))

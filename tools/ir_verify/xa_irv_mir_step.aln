@@ -1953,7 +1953,7 @@
                                                       (xav-t2-seed-raw-mv-mvmin (nth 4 form) lmod fn-mvmin icache)
                                                       fn-mvmin)) (mir-nhr (if (and (not (null mir-fns)) (null dup-err)
                                          (null b-err)) (xav-amir-compute-nhr-set mir-fns (if is-raw-s
-                                                    (xav-rt-strict-noalloc-with-ext rt-tbls ext-m)
+                                                    (xav-extc-merge-noalloc (xav-rt-strict-noalloc-with-ext rt-tbls ext-m) extc-set)
                                                     (xav-rt-tbl rt-tbls 0 (map))) icache allow-sys
                                                     (xav-rt-tsan-atomics-p rt-tbls)) (map))) (mir-ipra (if
                                          (and (not (null mir-fns)) (null dup-err) (null b-err))

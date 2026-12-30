@@ -2894,7 +2894,7 @@
            (ret-p (or (equal top "ret") (equal top "tailcall") (equal top "tailcall.u")))
            (fok (and (or br-p ret-p (equal top "trap") (equal top "unreachable")) (xa-air-r3db-iv-ok-p iv 0 ni 'fast)))
            (sok (and fok (or br-p ret-p) (xa-air-r3db-iv-ok-p iv 0 ni 'slow)))
-           ((p1 !vec) (if br-p (xa-air-opt-add-preds-v b (xa-air-r3db-targs (xa-air-term-args tm) bi nil) preds) preds)))
+           ((p1 !vec) (if br-p (xa-air-pri-add-preds b (xa-air-r3db-targs (xa-air-term-args tm) bi nil) preds) preds)))
       (xa-air-r3db-prep-v blocks (fx+ b 1) nb bi p1 (if sok bsw (cons b bsw)) (if fok bfw (cons b bfw)) (if sok (i64-vec-set siv b 1) siv)))))
 
 ;; Dense reverse-CFG BFS from `wl` over `preds` marking reachable bad blocks in `!i64-vec` `bad`.

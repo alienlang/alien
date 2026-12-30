@@ -46,6 +46,8 @@
     (print "  --allow-extern-leaf <sym[:ngpr[:gpr|void|fp[:nfp]]][:bM[:pN]],...> With --strict-unpriv: allowlist external Typed Alien-S call-leaf targets")
     (print "                      (:pN: arguments of :bM that are (ptr S), not a slice. Windows: SYM:win64:SLOTS:RET:DIGEST16, SLOTS i|s|d in order or - for none, RET i|s|d|v)")
     (print "  --trap-mode <inline|extern|sym:NAME>, --export-dll <sym[:data],...>  Windows policy: trap form and exact DLL exports")
+    (print "  --extern-c-win64 <SYM:SLOTS:RET,...> With --allow-extern-c on Windows: C functions, at most 16 positional slots (repeatable)")
+    (print "                      (SLOTS codes i i64/u64, I i32, U u32, s f32, d f64, h c-ptr, pW read-only pointer, mW output pointer, or - for none; RET v or one code)")
     (print "  --allow-extern-object <sym:size:align[:mut][:linker],...> With --strict-unpriv: allowlist external objects / linker symbols")
     (print "  --allow-crc32       With --strict-unpriv: permit static HW CRC32C (SSE4.2 / ARMv8.1 CRC32) on freestanding Alien-S dumps")
     (print "  --allow-static-mut  With --strict-unpriv: permit verified (sdata-table ...) .bss/.data static storage")
@@ -192,7 +194,7 @@
          (m (put m "tls-model" nil))
          (m (put m "android-api" nil))
          (m (put (put (put (put (put (put m "obj-file" nil) "trap-mode" nil) "export-dll" nil) "sym-prefix" nil) "fs-array-fuzz" nil) "hidden" nil))
-         (m (put (put (put (put m "allow-extern-c" nil) "extern-c-scalar" nil) "extern-c-fp" nil) "extern-c-fp-args" nil))
+         (m (put (put (put (put (put m "allow-extern-c" nil) "extern-c-scalar" nil) "extern-c-fp" nil) "extern-c-fp-args" nil) "extern-c-win64" nil))
          (m (put m "arch" "x86-64"))
          (m (put m "arch-explicit" nil))
          (m (put m "arch-val" nil))
@@ -303,7 +305,9 @@
 ;; target accepts neither count-only imports nor Linux/ELF permissions. Returns an error string or nil.
 (def- xav-w64-args-err ((cfg xai-cfg-map)) -> any
   (let* ((w (xaw-target-p (get cfg "target-val"))) (em (get cfg "allow-extern-leaf")) (mixed (and (mapp em) (map-fold (lambda ((z any) _k x) -> any (or z (not (eq (vecp x) w)))) nil em))))
-    (cond ((and (not w) (or (get cfg "trap-mode") (get cfg "export-dll"))) "--trap-mode and --export-dll require --target x86-64-pc-windows-msvc")
+    (cond ((and (not w) (or (get cfg "trap-mode") (get cfg "export-dll") (get cfg "extern-c-win64"))) "--trap-mode, --export-dll and --extern-c-win64 require --target x86-64-pc-windows-msvc")
+      ((and w (or (get cfg "extern-c-scalar") (get cfg "extern-c-fp") (get cfg "extern-c-fp-args"))) "--extern-c-scalar, --extern-c-fp and --extern-c-fp-args are System V policy; use --extern-c-win64 on a Windows --target")
+      ((and (get cfg "extern-c-win64") (not (get cfg "allow-extern-c"))) "--extern-c-win64 requires --allow-extern-c")
       (mixed (if w "--allow-extern-leaf needs SYM:win64:SLOTS:RET:DIGEST16 entries on a Windows --target" "SYM:win64:... --allow-extern-leaf entries require a Windows --target"))
       ((not w) nil) ((get cfg "allow-extern-object") "--allow-extern-object is not supported on a Windows --target") ((or (get cfg "allow-tls") (get cfg "tls-model")) "--allow-tls is not supported on a Windows --target")
       ((get cfg "tsan-atomics") "--tsan-atomics is not supported on a Windows --target") ((null (get cfg "air-file")) "a Windows --target requires --air-file")
@@ -456,6 +460,10 @@
     (xav-check-final-args cfg)
     (let* ((a (car args)) (rem (cdr args)) (bk (xav-parse-bool-flag-key a)))
       (cond
+        ((equal a "--extern-c-win64")
+         (if (null rem) (cons nil "missing value for --extern-c-win64")
+           (let ((pr (xaw-parse-extc (car rem) (get cfg "extern-c-win64"))))
+             (if (car pr) (xav-parse-args-loop (cdr rem) (put cfg "extern-c-win64" (cdr pr))) pr))))
         ((or (equal a "--extern-c-scalar") (equal a "--extern-c-fp") (equal a "--extern-c-fp-args"))
          (let ((pr (xav-parse-extc-flag a rem cfg)))
            (if (car pr) (xav-parse-args-loop (cdr rem) (cdr pr)) pr)))
@@ -1884,7 +1892,7 @@
                                        (vec (not (null (get cfg "strict-unpriv"))) (not (null (get cfg "allow-static-mut")))
                                             (not (null (get cfg "allow-tls"))) (get cfg "target-val") fs-p
                                             (get cfg "android-api") (get cfg "tls-model") (get cfg "obj-file")
-                                            (get cfg "allow-extern-object") (get cfg "allow-extern-leaf") (get cfg "sym-prefix") (get cfg "trap-mode") (get cfg "export-dll") (not (null (get cfg "hidden")))))
+                                            (get cfg "allow-extern-object") (get cfg "allow-extern-leaf") (get cfg "sym-prefix") (get cfg "trap-mode") (get cfg "export-dll") (not (null (get cfg "hidden"))) (get cfg "extern-c-win64")))
                (if ok
                  (xav-finish nil t0 t (cat "air-file=" ap " air_fns=" (str af) " mir_fns=" (str mf) " mir_insts=" (str mi)
                                            (if (and (fx> af 0) (fx= mf 0) (get cfg "strict-unpriv")) " [air-type-effect-only]" "")))

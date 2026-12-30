@@ -1815,10 +1815,6 @@
 ;; `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 (def xa-obj-prep-lmod-fpc (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract) (!io !fs-ro !try !jit)
   (xa-obj-prep-lmod-fpc-pre forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract nil))
-;; Build an O(1) lookup set of lowercase user function names in `fns`.
-(def- xa-obj-wc-fn-set (fns m)
-  (if (null fns) m
-    (xa-obj-wc-fn-set (cdr fns) (put m (str (xa-air-fn-name (car fns))) t))))
 ;; Record user callee `cn` in `(cons cmap cs)` when `cn` is another module function not yet in `cmap`.
 (def- xa-obj-wc-add-callee (cn fnm fn-set cmap cs)
   (if (and (stringp cn) (not (equal cn fnm)) (has fn-set cn) (not (has cmap cn)))
@@ -1997,7 +1993,7 @@
          (tot (xa-obj-wc-mod-insts fns max-tot 0)))
     (if (fx> tot max-tot)
       (xa-obj-add-fn-attr-mod mod "wasm-compact")
-      (let* ((fn-set (xa-obj-wc-fn-set fns (map)))
+      (let* ((fn-set (xa-air-r4d2-fn-names fns (map)))
              (cg (xa-obj-wc-build-cg fns fn-set (map) (map) (map) (map) (map) (map) (map)))
              (peeled (xa-obj-wc-kahn (xa-obj-wc-zero-indeg fns (nth 3 cg) nil) (nth 2 cg) (nth 3 cg) (map)))
              (seed (xa-obj-wc-seed-hot fns (nth 4 cg) peeled (map) nil))

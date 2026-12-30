@@ -440,7 +440,8 @@
       (let* ((sm (at tx 0)) (rows (append (xwo-ro-rows form) (xwo-rows (cdr (cdr (cdr (cdr (cdr form)))))))) (rm (xav-list-fold (lambda ((m map) r) -> map (put m (nth 0 r) r)) (map) rows)) (tsym (xaw-trap-sym tm))
              (used (xav-list-fold (lambda ((m map) c) -> map (if (has sm (nth 1 c)) m (put m (nth 1 c) t))) (map) (at tx 1)))
              (imps (xav-list-fold (lambda ((a list) k) -> list (if (equal k "rt_prim_oob") a (cons k a))) nil (map-keys used)))
-             (sigs (xwo-map (lambda (k) (xwo-sig k (if (and (mapp exts) (has exts k)) (at (get exts k) 2) "?"))) imps))
+             ;; Only a leaf import has a companion and an /INCLUDE. A C function is a plain undefined external.
+             (sigs (xav-list-fold (lambda ((a list) k) -> list (if (and (mapp exts) (has exts k)) (cons (xwo-sig k (at (get exts k) 2)) a) a)) nil imps))
              (und (append imps (append sigs (if (has used "rt_prim_oob") (list (str tsym)) nil))))
              (own (map-fold (lambda ((z any) k x) -> any (or z (and (xav-str-starts-with-p k "xa_leafsig_") (fx= (at x 1) -1)))) nil gm))
              (tc (xwo-want-rels ss t0 (at tx 1) 0 sm rm tsym)) (tf (xwo-want-rels ss t0 (at tx 2) 1 sm rm tsym)) (u (xwo-unwind ss rs sm nil 0 nil nil 0)) (dw (xwo-want-dirs exps sigs rs rows)) (rl (lambda ((n str)) -> list (let ((s (xwo-sec ss n))) (if (null s) nil (xwo-named (at s 3) nm))))))

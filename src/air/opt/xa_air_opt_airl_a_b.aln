@@ -2149,7 +2149,7 @@
                 (and (fx= scale 8) (fx= (fxand imm 7) 0) (fx<= (fxshr imm 3) 1073741824)))) t)
       ((not (xa-air-opt-licm-var-p i0)) nil)
       (t
-       (let* ((vn (nth 1 i0)) (fs (xa-air-opt-licm-facts-of vn vt)) (rk (xa-air-sbce-range-eq fs)))
+       (let* ((vn (nth 1 i0)) (fs (xa-air-opt-licm-facts-of vn vt)) (rk (xa-lvf-fact-exact-rng fs)))
          (cond
            ((and (xa-air-s3-fixnum-p rk) (fx>= rk 0) (fx<= rk 1073741824)) t)
            (t
@@ -2160,7 +2160,7 @@
                       (xa-air-opt-licm-var-p (nth 0 as)))
                  (xa-air-sbce-wl-static-i0-ok-p (nth 0 as) 8 def-m vt))
                 ((and (equal op "l.val.bits") (fx= (xa-list-len as) 1) (xa-air-opt-licm-var-p (nth 0 as)))
-                 (let ((r2 (xa-air-sbce-range-eq (xa-air-opt-licm-facts-of (nth 1 (nth 0 as)) vt))))
+                 (let ((r2 (xa-lvf-fact-exact-rng (xa-air-opt-licm-facts-of (nth 1 (nth 0 as)) vt))))
                    (and (xa-air-s3-fixnum-p r2) (fx>= r2 0) (fx<= r2 1073741824))))
                 (t nil))))))))))
 

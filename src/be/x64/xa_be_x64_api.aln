@@ -2913,7 +2913,7 @@
          (xa-be-x64-pp-abl-scan (cdr xs) (fx+ idx 1) pos-m (put back-m (nth 2 ins) t)))
         (t (xa-be-x64-pp-abl-scan (cdr xs) (fx+ idx 1) pos-m back-m))))))
 
-(def- xa-be-x64-pp-abl-widen-rev (xs acc)
+(def xa-be-x64-pp-abl-widen-rev (xs acc)
   (if (null xs) acc
     (let* ((ins (car xs)) (op (car ins)))
       (xa-be-x64-pp-abl-widen-rev (cdr xs)

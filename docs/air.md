@@ -896,7 +896,7 @@ Instruction selection runs **before** register allocation and produces target MI
   is callee-saved, falling back to `fp-tmp` when a cycle has a slot-to-slot copy), with FP slot-to-slot moves
   through `r11`. The frame descriptor names that scratch in slot 28, and separately holds the number of FP
   argument registers (8, or 6 on hosted Win64) in slot 29 and the XMM temporary list in slot 30
-  ([`xa-be-x64-fr-with-scratch`](../src/be/x64/xa_be_x64.aln#L1231));
+  ([`xa-be-x64-fr-with-scratch`](../src/be/x64/xa_be_x64.aln#L1225));
   SIMD cycles keep their 16-, 32-, and 64-byte frame temps (`simd-tmp`, `ymm-tmp`, `zmm-tmp`) and any x86-64
   in-memory FP/SIMD cycle breaks at an FP/SIMD register destination (`xa-air-ra-parcopy-find-reg-pair`) so a
   full-width reload never reads unwritten stack bytes. A GPR value never passes through an XMM register, so

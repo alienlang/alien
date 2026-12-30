@@ -1545,7 +1545,7 @@
 
 ;; Public O(N) pass folding constant-zero small `l.memset` (`8..64 B`, multiple of 8) into `stp-off 31 31` (both `-O2` and `-Os`).
 (def xa-be-a64-fold-const-zero-memset (ir call-use-m raw-mv-p)
-  (if (or (null ir) (xa-be-a64-has-ladr-p ir) (not (xa-be-a64-czm-has-cand-p ir)))
+  (if (or (null ir) (xa-be-a64-has-ladr-p ir) (not (xa-be-a64-mst-has-cand-p ir)))
     ir
     (let* ((sp0 (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil))
            (rev-blks (nth 0 sp0)) (lbl-m (nth 1 sp0)))
@@ -1558,12 +1558,6 @@
                (r (xa-be-a64-czm-rw ir (car sp) (cdr sp) (car np) (cdr np) lbl-m lin-m flag-m 477630463 477626369 call-use-m nil nil)))
           (if (null r) ir r))))))
 
-;; Fast zero-alloc gate for `xa-be-a64-fold-const-zero-memset`.
-(def- xa-be-a64-czm-has-cand-p (xs) -> bool
-  (cond
-    ((or (null xs) (null (cdr xs))) nil)
-    ((and (xa-a64-i5p (car xs) 'orr-bm0 16 31 0 48) (xa-a64-i4p (cadr xs) 'mul 3 1 16)) t)
-    (t (xa-be-a64-czm-has-cand-p (cdr xs)))))
 
 ;; True when string symbol `s` is an internal Alien runtime or outlined-epilogue target safe for same-unit branches.
 (def- xa-be-a64-ctb-int-sym-p (s) -> bool

@@ -1959,7 +1959,7 @@
                  (cons tr-blk (cons ok-blk (cons hb (cons t5b (cons bb (cons b0 acc)))))))))))))))
 
 ;; Re-number block IDs `0..nb-1` sequentially on forward block list `bs`.
-(def- xa-fsc-stk-renum (bs (i i64) acc)
+(def xa-fsc-stk-renum (bs (i i64) acc)
   (if (null bs) (xa-air-list-to-vec (reverse acc))
     (let ((b (car bs)))
       (xa-fsc-stk-renum (cdr bs) (fx+ i 1)

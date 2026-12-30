@@ -1991,21 +1991,12 @@
           xs
           (xa-rev-prepend (car sp) (xa-be-a64-p3-drop-dead-nil-movz (cdr r) t x16-ok x17-ok nil)))))))
 
-;; True when NZCV flags are proven dead entering fallthrough block `next-fwd` (`nil` = end of function).
-(def- xa-be-a64-p3-flags-dead-ft-p (next-fwd flag-m)
-  (cond
-    ((null next-fwd) t)
-    ((eq (car (car next-fwd)) 'lbl)
-     (let ((l (nth 1 (car next-fwd))))
-       (or (and (not (null flag-m)) (has flag-m l))
-           (xa-be-a64-peep-flags-dead-blk-p (xa-be-a64-peep-first-nonlbl-tail next-fwd) flag-m 16))))
-    (t (xa-be-a64-peep-flags-dead-blk-p next-fwd flag-m 16))))
 
 ;; Prove NZCV flags dead from `tail` inside one basic block, falling through into `next-fwd` (stops fail-closed at `svc`).
 (def- xa-be-a64-p3-flags-dead-blk-p (tail next-fwd flag-m fuel)
   (cond
     ((fx<= fuel 0) nil)
-    ((null tail) (xa-be-a64-p3-flags-dead-ft-p next-fwd flag-m))
+    ((null tail) (xa-be-a64-post-flags-dead-ft-p next-fwd flag-m))
     (t
      (let* ((ins (car tail)) (op (car ins)))
        (cond

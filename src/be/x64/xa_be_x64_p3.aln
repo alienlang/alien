@@ -538,16 +538,10 @@
     ((xa-be-x64-p3-logic-skip-p (car rem) r) (xa-be-x64-p3-logic-scan (cdr rem) r (fx- k 1)))
     (t nil)))
 
-;; Skip zero-byte `xdbg_*` statement marker labels in reversed prefix `rem` so `-O2` and `-O2 -g` match.
-(def xa-be-x64-p3-skip-xdbg (xs)
-  (if (and (pairp xs) (pairp (car xs)) (fx= (car (car xs)) 0) (stringp (nth 1 (car xs)))
-           (fx>= (len (nth 1 (car xs))) 5) (string-eq-at (nth 1 (car xs)) 0 "xdbg_"))
-    (xa-be-x64-p3-skip-xdbg (cdr xs))
-    xs))
 
 ;; True when `p` is a memory/`gs:` load into `r`, `and-ri r`, or `shl-ri r` whose verifier/fusion expects `(10 r 0)`.
 (def- xa-be-x64-p3-keep-cmp0-p (rem (r i64)) -> bool
-  (let ((r1 (xa-be-x64-p3-skip-xdbg rem)))
+  (let ((r1 (xa-be-x64-r2s-skip-dbg rem)))
     (and (pairp r1) (pairp (car r1))
          (case (car (car r1))
            ((2 31 34 38 42 44 70 120 135 245 247 261) (fx= (nth 1 (car r1)) r))
@@ -831,13 +825,6 @@
                    (xa-be-x64-p3-m32-dead-wl d2 tgt nil (map) lt-m sr call-ar-m win64-p 64))
             (cons tail (list i5 (list 391 acc-r b2 (nth 3 i2)) (list 391 acc-r b1 (nth 3 i1)) (list 135 acc-r b0 (nth 3 i0)))) nil))))))
 
-;; Reverse `xs` while widening short branches (`6 -> 5`, `8 -> 7`) after `m32-walk` changes instruction sizes.
-(def- xa-be-x64-p3-m32-widen-rev (xs acc)
-  (if (null xs)
-    acc
-    (let* ((ins (car xs)) (op (car ins)))
-      (xa-be-x64-p3-m32-widen-rev (cdr xs)
-        (cons (cond ((fx= op 6) (list 5 (nth 1 ins) (nth 2 ins))) ((fx= op 8) (list 7 (nth 1 ins))) (t ins)) acc)))))
 
 ;; Try coalescing flag-free load/lea producer `i0` + `(1 dst r)` when `r` is proved dead by `m32-dead-wl`.
 (def- xa-be-x64-p3-m32-coal-mov (i0 (op0 i64) r1 lt-m sr call-ar-m win64-p)
@@ -855,7 +842,7 @@
 ;; Worker for `xa-be-x64-p3-m32-walk`: tracks `chg` and `has-s` so unchanged IR stays `eq` and changed IR widens `6/8`.
 (def- xa-be-x64-p3-m32-walk-go (orig xs lt-m sr call-ar-m win64-p (chg bool) (has-s bool) acc)
   (if (null xs)
-    (cond ((not chg) orig) (has-s (xa-be-x64-p3-m32-widen-rev acc nil)) (t (reverse acc)))
+    (cond ((not chg) orig) (has-s (xa-be-x64-pp-abl-widen-rev acc nil)) (t (reverse acc)))
     (let* ((i0 (car xs)) (r1 (cdr xs)) (op0 (car i0))
            (hs1 (or has-s (fx= op0 6) (fx= op0 8)))
            (m3 (if (fx= op0 135) (xa-be-x64-p3-m32-or3 i0 r1 lt-m sr call-ar-m win64-p) nil))
@@ -1904,7 +1891,7 @@
         ((and (or (fx= xop 34) (fx= xop 35) (fx= xop 36))
               (fx= (nth 1 x) r)
               (numberp (nth 2 x)) (not (f64p (nth 2 x))) (fx= (nth 2 x) 1))
-         (let ((prev (xa-be-x64-p3-skip-xdbg (cdr rem))))
+         (let ((prev (xa-be-x64-r2s-skip-dbg (cdr rem))))
            (cond
              ((and (fx= xop 34) (pairp prev) (fx= (car (car prev)) 2) (fx= (nth 1 (car prev)) r))
               nil)
@@ -2201,7 +2188,7 @@
 ;; Late post-dedup branch cleanup: drop fallthrough `jcc`/`jmp` and invert local `jcc L; jmp tgt; L:` (never across align NOPs).
 (def- xa-be-x64-p3-late-br-walk (orig xs (chg bool) (has-s bool) acc)
   (if (null xs)
-    (cond ((not chg) orig) (has-s (xa-be-x64-p3-m32-widen-rev acc nil)) (t (reverse acc)))
+    (cond ((not chg) orig) (has-s (xa-be-x64-pp-abl-widen-rev acc nil)) (t (reverse acc)))
     (let* ((ins (car xs)) (r1 (cdr xs)) (op (car ins))
            (hs1 (or has-s (fx= op 6) (fx= op 8))))
       (cond

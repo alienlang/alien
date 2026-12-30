@@ -2383,7 +2383,7 @@
     (cons rps (nth 1 r))))
 
 ;; Allocate fresh `<pfx>_<k>` absent from `valtbl`/`taken` in O(1) amortized using monotonic symbol cursor `'__k`.
-(def- xa-be-a64-w256-fresh (pfx valtbl taken)
+(def xa-be-a64-w256-fresh (pfx valtbl taken)
   (let* ((k0 (if (has taken '__k) (get taken '__k) 0))
          (r (xa-air-opt-licm-fresh-k pfx "_" k0 valtbl taken)))
     (cons (cdr r) (put (put taken (cdr r) t) '__k (car r)))))

@@ -1387,7 +1387,7 @@
        (cons (list nil nil nil nil) vbc))
       (t
        (let* ((ivn (nth 1 init-op)) (fs (xa-air-v-val-facts ivn vt))
-              (rlo (xa-air-lvb-range-bounds fs))
+              (rlo (xa-air-opt-bw-range-fact fs))
               (ins (xa-air-vsu-def ivn vt blks))
               (hc (if (and is-val (not (null ins)) (equal (str (xa-air-inst-op ins)) "h.const")
                            (fx= (xa-list-len (xa-air-inst-args ins)) 1))
@@ -1409,14 +1409,6 @@
                    (m8 (if is-val (xa-air-v-has-fact-p fs "fix") (and (not (null b0-op)) (xa-air-lvb-mod8-p b0-op vt blks)))))
               (cons (list ge0 nil b0-op m8) vbc1)))))))))
 
-;; Return `(lo . hi)` from first `(range lo hi)` fact in `fs`, or nil.
-(def- xa-air-lvb-range-bounds (fs)
-  (cond
-    ((null fs) nil)
-    ((and (pairp (car fs)) (equal (str (car (car fs))) "range") (fx= (xa-list-len (car fs)) 3)
-          (numberp (nth 1 (car fs))) (numberp (nth 2 (car fs))))
-     (cons (nth 1 (car fs)) (nth 2 (car fs))))
-    (t (xa-air-lvb-range-bounds (cdr fs)))))
 
 ;; Integer log2 of positive power-of-2 `n`.
 (def- xa-air-lvb-log2 ((n i64) (acc i64)) -> i64
@@ -2483,7 +2475,7 @@
     (t (xa-air-dm-param-small (cdr ps) vn (fx- rem 1)))))
 
 ;; Build an O(1) lookup set of block-parameter names in `ps` into `!map` `m`.
-(def- xa-air-dm-param-set (ps (m !map)) -> !map
+(def xa-air-dm-param-set (ps (m !map)) -> !map
   (if (null ps) m (xa-air-dm-param-set (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
 
 ;; True (`t`) when `var` `vn` (not already `tag0` in `lzm0`) can potentially gain `lz & 7 == 7` from `xa-air-opt-l-dm-lz-blks`

@@ -208,18 +208,9 @@
   (if (or (null src) (fx= (map-len src) 0))
     (map)
     (xa-air-rt-put-pairs-u (map-fold (lambda (acc k v) (cons (cons k v) acc)) nil src) (map))))
-;; Parse one Alien-S v2 type designator for raw routine header indexing.
-(def- xa-air-rt-raw-parse-ty (x)
-  (cond
-    ((symbolp x)
-     (let ((s (symbol-to-string x)))
-       (if (xa-air-type-valid-p s) s (error (cat "xa-air-rt: invalid type " s)))))
-    ((stringp x) (if (xa-air-type-valid-p x) x (error (cat "xa-air-rt: invalid type " x))))
-    ((pairp x) (let ((r (xa-air-parse-type x))) (if (xa-air-err-p r) (error (cdr r)) (cdr r))))
-    (t (error "xa-air-rt: type must be symbol, string or (vec ELEM LANES)"))))
 ;; Tail-recursive return-type list parser for multi-return routines.
 (def- xa-air-rt-raw-parse-rets-l (rs acc)
-  (if (null rs) (reverse acc) (xa-air-rt-raw-parse-rets-l (cdr rs) (cons (xa-air-rt-raw-parse-ty (car rs)) acc))))
+  (if (null rs) (reverse acc) (xa-air-rt-raw-parse-rets-l (cdr rs) (cons (xa-air-rt-parse-ty (car rs)) acc))))
 ;; Parse raw return-type list `rr`, returning constant singleton lists with zero allocation for common scalar returns.
 (def- xa-air-rt-raw-parse-rets (rr)
   (cond
@@ -234,7 +225,7 @@
          ((eq r0 'b1) '("b1"))
          ((eq r0 'f32) '("f32"))
          ((eq r0 'i32) '("i32"))
-         (t (list (xa-air-rt-raw-parse-ty r0))))))
+         (t (list (xa-air-rt-parse-ty r0))))))
     (t (xa-air-rt-raw-parse-rets-l rr nil))))
 ;; Advance past an optional `-> (rets...)` return-type annotation in raw routine header tail `t0`.
 (def- xa-air-rt-raw-after-rets (t0)

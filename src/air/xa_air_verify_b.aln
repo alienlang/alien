@@ -2049,7 +2049,7 @@
 ;;; ============================================================================
 
 ;; Prepend `b` onto `pv[s]` for each successor `s` in `succs`.
-(def- xa-air-pri-add-preds ((b i64) succs (pv !vec)) -> !vec
+(def xa-air-pri-add-preds ((b i64) succs (pv !vec)) -> !vec
   (if (null succs)
     pv
     (let ((s (car succs))) (xa-air-pri-add-preds b (cdr succs) (vec-set pv s (cons b (vec-ref pv s)))))))

@@ -1685,7 +1685,7 @@
          (let ((succs (xa-air-opt-pri-blk-succs blk blkidx has-hnd)))
            (xa-air-opt-pri-loop-v-fast blocks (fx- b 1) blkidx has-hnd (cons succs succ-acc)
              (cond ((null succs) pv) ((null (cdr succs)) (let ((s0 (car succs))) (vec-set pv s0 (cons b (vec-ref pv s0)))))
-                   (t (xa-air-opt-add-preds-v b succs pv))))))))))
+                   (t (xa-air-pri-add-preds b succs pv))))))))))
 
 ;; Compact reachable blocks, building both index tables in the same pass. The input rank table
 ;; covers precisely these blocks and contains entry 0. Output positions follow original ID order.
@@ -1827,7 +1827,7 @@
                            (let* ((tedges (if (null term) nil (xa-air-v-term-edges-loop (vec-ref term 2) blkidx nil)))
                                   (ts (xa-air-v-edges-to-succs tedges nil)))
                              (if (null it-eds) ts (xa-air-v-dedup-ints (xa-append-fast ts (reverse it-eds))))))))
-             (xa-air-opt-pri-pc-loop-v blocks (fx- b 1) blkidx has-hnd (cons succs succ-acc) (xa-air-opt-add-preds-v b succs pv) (if (null term) pc0 (xa-air-opt-dp-pc-term-v term blkidx pc0)) saw1)))))))
+             (xa-air-opt-pri-pc-loop-v blocks (fx- b 1) blkidx has-hnd (cons succs succ-acc) (xa-air-pri-add-preds b succs pv) (if (null term) pc0 (xa-air-opt-dp-pc-term-v term blkidx pc0)) saw1)))))))
 
 ;; Fast zero-alloc scan: true when any block of >= 8 insts has >= 2 constant-offset `f64` `l.store`s.
 (def xa-air-r8-has-2f64st-p ((blks vec) (b i64) (nb i64) (i i64) (cnt i64)) -> bool
@@ -2492,11 +2492,6 @@
     (let ((k (car ks)))
       (xa-air-ufp-keep-called (cdr ks) cmasks ccnt (if (has ccnt k) (put acc k (get cmasks k)) acc)))))
 
-;; Insert `pre` instructions after any leading pinned `h.refine` prefix of `ilst`.
-(def- xa-air-ufp-ins-after-refine (ilst pre head-rev)
-  (if (and (pairp ilst) (equal (str (xa-air-inst-op (car ilst))) "h.refine"))
-    (xa-air-ufp-ins-after-refine (cdr ilst) pre (cons (car ilst) head-rev))
-    (xa-rev-prepend head-rev (xa-append-fast pre ilst))))
 
 ;; Amortized O(1) fresh SSA name allocator using monotonically increasing cursor `k` per caller.
 ;; Returns `(list name next-k taken2)`.
@@ -2561,7 +2556,7 @@
         (xa-air-ufp-rw-blks blks (fx+ b 1) nb cmasks vt (nth 1 r) (nth 2 r) self-nps self-pre chg cchg (cons blk acc))
         (let* ((irev (if (null tu) (nth 0 r) (nth 1 tu)))
                (ntm (if (null tu) tm (xa-air-mk-term "tailcall" (cons (car targs) (nth 0 tu)) (xa-air-term-src tm) (xa-air-term-attrs tm))))
-               (ilst (if (and (fx= b 0) (not (null self-pre))) (xa-air-ufp-ins-after-refine (reverse irev) self-pre nil) (reverse irev))))
+               (ilst (if (and (fx= b 0) (not (null self-pre))) (xa-air-rmv-ins-after-refine (reverse irev) self-pre nil) (reverse irev))))
           (xa-air-ufp-rw-blks blks (fx+ b 1) nb cmasks vt (if (null tu) (nth 1 r) (nth 2 tu)) (if (null tu) (nth 2 r) (nth 3 tu))
             self-nps self-pre t (or cchg sc)
             (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)

@@ -2145,7 +2145,7 @@
 (def- xa-obj-wasm-pp-type-uses (recs col m)
   (if (null recs) m (xa-obj-wasm-pp-type-uses (cdr recs) col (put m (nth col (car recs)) t))))
 ;; Retain live signatures, recording the old-to-new index map in declaration order.
-(def- xa-obj-wasm-pp-type-plan (types uses i j m acc)
+(def xa-obj-wasm-pp-type-plan (types uses i j m acc)
   (cond
     ((null types) (cons (reverse acc) m))
     ((not (has uses i)) (xa-obj-wasm-pp-type-plan (cdr types) uses (fx+ i 1) j m acc))

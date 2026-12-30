@@ -2741,14 +2741,6 @@
     (let ((nv (xa-air-opt-lv-noov-chk (car nvs) cx x0 ms conds)))
       (if (null nv) nil (xa-air-opt-lv-noov-chk-all (cdr nvs) cx x0 (cdr nv) (car nv))))))
 
-;; ============================================================================
-;; Index-Set Loop Splitting & 16-Byte SIMD Byte-Count Emitter
-;; ============================================================================
-;; Allocate `n` distinct fresh AIR block/value names from a single prefix `pfx` into a vector.
-(def- xa-air-r2bs-fresh ((n i64) (pfx str) (i i64) tbl tk acc)
-  (if (fx<= n 0) (xa-air-list-to-vec (reverse acc))
-    (let ((nm (xa-air-opt-loop-fresh-blk pfx "" i tbl tk)))
-      (xa-air-r2bs-fresh (fx- n 1) pfx (fx+ i 1) tbl (put tk nm t) (cons nm acc)))))
 
 ;; Substitute `sub-m` across every block dominated by `ebid` in O(B + I) using Euler-tour timestamps `tt`.
 (def- xa-air-r2bs-sub-exit ((blocks vec) (b i64) (nb i64) (ebid i64) tt sub-m edits)
@@ -2816,10 +2808,10 @@
                    (if (fx< hb hl) hb hl))
                  0))
          (use-const-u (and const-hi (fx>= hi-c lo-min)))
-         (bns (xa-air-r2bs-fresh 7 (cat hnm "_l2b") 0 bi (map) nil))
+         (bns (xa-air-sbce-ws-fresh 7 (cat hnm "_l2b") 0 bi (map) nil))
          (p-nm (xa-air-r2bs-vr bns 0)) (g0-nm (xa-air-r2bs-vr bns 1)) (g-nm (xa-air-r2bs-vr bns 2))
          (v-nm (xa-air-r2bs-vr bns 3)) (s-nm (xa-air-r2bs-vr bns 4)) (b-nm (xa-air-r2bs-vr bns 5)) (d-nm (xa-air-r2bs-vr bns 6))
-         (vs (xa-air-r2bs-fresh 36 "_l2v" hbid vt (map) nil))
+         (vs (xa-air-sbce-ws-fresh 36 "_l2v" hbid vt (map) nil))
          (vk (xa-air-r2bs-vr vs 0)) (a0 (xa-air-r2bs-vr vs 1)) (ug (xa-air-r2bs-vr vs 2)) (cg (xa-air-r2bs-vr vs 3))
          (cgl (xa-air-r2bs-vr vs 4)) (cg2 (xa-air-r2bs-vr vs 5)) (bl-v (xa-air-r2bs-vr vs 6)) (hb-v (xa-air-r2bs-vr vs 7))
          (hl-v (xa-air-r2bs-vr vs 8)) (hc-v (xa-air-r2bs-vr vs 9)) (hi-v (xa-air-r2bs-vr vs 10))

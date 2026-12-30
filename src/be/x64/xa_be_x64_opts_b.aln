@@ -365,7 +365,7 @@
           (xa-be-x64-r2s-prologue (cdr xs) t off))
          (t (if (fx> off 128) (cons off xs) nil)))))))
 ;; Skip zero-byte `xdbg_*` statement marker labels inserted under `-g` so `-O2` and `-O2 -g` codegen match.
-(def- xa-be-x64-r2s-skip-dbg (xs)
+(def xa-be-x64-r2s-skip-dbg (xs)
   (if (and (pairp xs) (pairp (car xs)) (fx= (car (car xs)) 0) (stringp (nth 1 (car xs)))
            (fx>= (len (nth 1 (car xs))) 5) (string-eq-at (nth 1 (car xs)) 0 "xdbg_"))
     (xa-be-x64-r2s-skip-dbg (cdr xs)) xs))
@@ -490,7 +490,7 @@
              (min-off (xa-be-x64-ir-min-rbp-off ir-list limit0 limit0)))
         (if (eq min-off 'bail)
           ir-list
-          (let* ((new-tot (xa-be-x64-align-up (fx- 0 min-off) 16)) (new-raw-sub (fx- new-tot top-used)))
+          (let* ((new-tot (xa-air-ra-align-up (fx- 0 min-off) 16)) (new-raw-sub (fx- new-tot top-used)))
             (if (and (fx>= new-raw-sub 0) (fx< new-raw-sub old-raw-sub))
               (xa-be-x64-patch-prologue-sub ir-list old-raw-sub new-raw-sub nil nil)
               ir-list)))))))

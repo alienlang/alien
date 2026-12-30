@@ -1401,11 +1401,6 @@
     (or (equal ts "i64") (equal ts "i32") (equal ts "i16") (equal ts "i8")
         (equal ts "b1") (equal ts "val") (equal ts "ptr") (equal ts "f64") (equal ts "f32"))))
 
-;; True when `op` is an integer comparison whose output fuses with an immediately following `l.select`.
-(def xa-air-opt-l-ic-cmp-op-p (op)
-  (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
-      (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule")
-      (equal op "l.ugt") (equal op "l.uge")))
 
 ;; Verify all instructions `i..n-1` of a candidate arm are pure, single-dst, trap-free scalar ALU ops.
 (def- xa-air-opt-l-ic-arm-ok-p (insts i n)
@@ -1536,7 +1531,7 @@
          (hoist-before-cmp
            (and (fx> np 0) (pairp l-dsts) (null (cdr l-dsts))
                 (equal (xa-air-v-dst-name (car l-dsts)) c-name)
-                (xa-air-opt-l-ic-cmp-op-p l-op)
+                (xa-be-leaf-iv-cmp-op-p l-op)
                 (or (fx= nt 0) (not (xa-air-opt-l-ic-vec-uses-p t-insts 0 nt c-name)))
                 (or (fx= ne 0) (not (xa-air-opt-l-ic-vec-uses-p e-insts 0 ne c-name))))))
     (if hoist-before-cmp

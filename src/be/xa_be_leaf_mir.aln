@@ -2146,13 +2146,6 @@
       (xa-fsc-irw-flatten blks out-v (fx+ b 1) nb
         (if (null es) (cons (vec-ref blks b) acc) (xa-append-fast es acc))))))
 
-;; Re-number block IDs `0..nb-1` sequentially on forward block list `bs`.
-(def- xa-fsc-irw-renum (bs (i i64) acc)
-  (if (null bs) (xa-air-list-to-vec (reverse acc))
-    (let ((b (car bs)))
-      (xa-fsc-irw-renum (cdr bs) (fx+ i 1)
-        (cons (xa-air-mk-blk i (xa-air-blk-name b) (xa-air-blk-params b) (xa-air-blk-insts b)
-                (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
 
 ;; Merge jump chains and inline eligible `rt_fs_{read,write,ptr_*}` helpers inside one freestanding function `fn`.
 (def- xa-fsc-inline-rw-fn (fn os-p)
@@ -2173,7 +2166,7 @@
       (let* ((done-rev (xa-fsc-irw-flatten blks (nth 0 r) 0 nb nil))
              (tb (xa-air-mk-blk 0 "_fsc_trap" nil (vec) (xa-air-mk-term "trap" (list (list 'imm-sym "bounds")) nil nil) '("cold")))
              (bs (reverse (if (nth 1 r) (cons tb done-rev) done-rev)))
-             (bv (xa-fsc-irw-renum bs 0 nil))
+             (bv (xa-fsc-stk-renum bs 0 nil))
              (fn1e (xa-air-mk-fn (xa-air-fn-name fn1) (xa-air-fn-params fn1) (xa-air-fn-rets fn1) eff1
                      (xa-air-fn-caps fn1) bv nil nil nil (xa-air-fn-attrs fn1)))
              (fn2 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn1e bv))))
@@ -2416,7 +2409,7 @@
         (xa-fsc-tw-rw-w-insts iv (fx+ i 1) n ok-pns sm (cons ins acc))))))
 
 ;; Update `ps` replacing param names in `ok-pns` with `(pnm "f64" nil)`.
-(def- xa-fsc-tw-set-ps (ps ok-pns acc)
+(def xa-fsc-tw-set-ps (ps ok-pns acc)
   (if (null ps) (reverse acc)
     (let ((p (car ps)))
       (xa-fsc-tw-set-ps (cdr ps) ok-pns

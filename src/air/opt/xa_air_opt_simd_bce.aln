@@ -111,15 +111,6 @@
       (if (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) vn))
         ins (xa-air-sbce-find-ms vn (cdr rev-is))))))
 
-;; Extract singleton fixnum `k` from `(range k k)` fact list, or nil.
-(def xa-air-sbce-range-eq (fs)
-  (cond
-    ((null fs) nil)
-    ((and (pairp (car fs)) (equal (str (car (car fs))) "range") (pairp (cdr (car fs)))
-          (pairp (cddr (car fs))) (xa-air-s3-fixnum-p (nth 1 (car fs))) (xa-air-s3-fixnum-p (nth 2 (car fs)))
-          (fx= (nth 1 (car fs)) (nth 2 (car fs))))
-     (nth 1 (car fs)))
-    (t (xa-air-sbce-range-eq (cdr fs)))))
 
 ;; Evaluate constant leaf operand `opnd` (immediate, singleton `(range k k)` fact, or `(l.val.bits x)`).
 (def- xa-air-sbce-const0 (opnd ms (fx vec))
@@ -129,7 +120,7 @@
       ((not (xa-air-opt-licm-var-p opnd)) nil)
       (t
        (let* ((vn (nth 1 opnd)) (vt (vec-ref fx 2))
-              (fs (xa-air-opt-licm-facts-of vn vt)) (rk (xa-air-sbce-range-eq fs)))
+              (fs (xa-air-opt-licm-facts-of vn vt)) (rk (xa-lvf-fact-exact-rng fs)))
          (cond
            ((and (xa-air-s3-fixnum-p rk) (xa-air-opt-tags-has-p fs "fix")
                  (equal (str (xa-air-opt-licm-type-of vn vt)) "val")) (xa-air-sbce-shl3-safe rk))
@@ -142,7 +133,7 @@
                        (fx= (xa-list-len (xa-air-inst-args ins)) 1))
                 (let* ((x (nth 0 (xa-air-inst-args ins)))
                        (xf (if (xa-air-opt-licm-var-p x) (xa-air-opt-licm-facts-of (nth 1 x) vt) nil))
-                       (xr (xa-air-sbce-range-eq xf)))
+                       (xr (xa-lvf-fact-exact-rng xf)))
                   (if (and (xa-air-s3-fixnum-p xr) (xa-air-opt-tags-has-p xf "fix")) (xa-air-sbce-shl3-safe xr) nil))
                 nil)))))))))
 
@@ -2025,14 +2016,6 @@
       (if (or (eq op 'ldr-rq) (eq op 'str-rq) (not (null (xa-air-sbce-a64-rx-info op 0)))) t
         (xa-air-sbce-a64-has-rx-p (cdr xs))))))
 
-;; Narrow `ret` exit-live from `x0..x7` (`536346879`) to `x0` only (`536346625`) for single-return `no-tc` functions.
-(def- xa-air-sbce-a64-fix-ret-live (rblks acc)
-  (if (null rblks) (reverse acc)
-    (let ((b (car rblks)))
-      (xa-air-sbce-a64-fix-ret-live (cdr rblks)
-        (cons (if (fx= (nth 5 b) 536346879)
-                (list (nth 0 b) (nth 1 b) (nth 2 b) (nth 3 b) (nth 4 b) 536346625 (nth 6 b)) b)
-              acc)))))
 
 ;; Public `-O2`-only AArch64 MIR Pillar C2 pass with explicit `(single-ret-p raw-mv-p)` ABI liveness.
 (def xa-air-sbce-a64-base-ptr-ir-ex (ir single-ret-p raw-mv-p)
@@ -2042,7 +2025,7 @@
            (sp (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477630463 477626369 tc-m raw-mv-p nil (map) nil)))
       (if (nth 2 sp) ir
         (let* ((rb0 (nth 0 sp))
-               (rev-blks (if single-ret-p (xa-air-sbce-a64-fix-ret-live rb0 nil) rb0))
+               (rev-blks (if single-ret-p (xa-be-a64-pp-fix-ret-live rb0 nil) rb0))
                (lbl-m (nth 1 sp))
                (lin (xa-be-a64-peep-live-solve rev-blks lbl-m (map) 477626369 tc-m 32))
                (bvec (xa-air-list-to-vec (reverse rev-blks)))
@@ -2934,17 +2917,11 @@
 
 ;; Rebuild block vector inserting each BMI2 guard block inline right after its `lv-avx2` selector for zero-jump fallthrough.
 (def- xa-be-x64-lvbm-build ((blks vec) (b i64) (nb i64) bmap gmap acc)
-  (if (fx>= b nb) (xa-be-x64-lvbm-renum (reverse acc) 0 nil)
+  (if (fx>= b nb) (xa-air-u8fill-renum (reverse acc) 0 nil)
     (let* ((bk (if (has bmap b) (get bmap b) (vec-ref blks b)))
            (a1 (cons bk acc)))
       (xa-be-x64-lvbm-build blks (fx+ b 1) nb bmap gmap (if (has gmap b) (cons (get gmap b) a1) a1)))))
 
-;; Renumber block ids sequentially `0..n-1` into a dense block vector.
-(def- xa-be-x64-lvbm-renum (bs (id i64) acc)
-  (if (null bs) (xa-air-list-to-vec (reverse acc))
-    (let ((b (car bs)))
-      (xa-be-x64-lvbm-renum (cdr bs) (fx+ id 1)
-        (cons (xa-air-mk-blk id (xa-air-blk-name b) (xa-air-blk-params b) (xa-air-blk-insts b) (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
 
 ;; Guard eligible `lv-avx2` loops with variable shifts behind inline `(l.cpu.has bmi2)` without cloning the whole function.
 (def xa-be-x64-lv-avx2-bmi2-fn (fn)

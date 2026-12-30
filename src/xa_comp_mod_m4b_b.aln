@@ -1643,7 +1643,7 @@
              ((null (if on-p (nth 1 opt-res) (cdr opt-res))) (xa-air-rt-bclo-table))
              (on-p (nth 1 opt-res))
              (t (cdr opt-res))))
-         (bclo-refs0 (xa-air-m4b-collect-bclo-refs-tbl lmod0b cmod0b bclo-tbl))
+         (bclo-refs0 (xa-air-rt-collect-bclo-refs-with lmod0b cmod0b bclo-tbl))
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod0b bclo-refs0))
          (lmod (if (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod0b)))
                  (xa-air-opt-no-sb2-mod
@@ -2671,7 +2671,7 @@
            (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
            (dsts (xa-air-inst-dsts ins))
            (can-swap
-             (and (fx< (fx+ i 2) n) (xa-air-opt-l-ic-cmp-op-p op) (pairp dsts) (null (cdr dsts))
+             (and (fx< (fx+ i 2) n) (xa-be-leaf-iv-cmp-op-p op) (pairp dsts) (null (cdr dsts))
                   (equal (xa-air-v-param-type (car dsts)) "b1")
                   (let* ((cnm (xa-air-v-dst-name (car dsts)))
                          (i1 (vec-ref insts (fx+ i 1))) (op1 (xa-air-opt-licm-opstr (xa-air-inst-op i1)))
@@ -2702,11 +2702,6 @@
 ;;; Overlapped Cold-Compile Drivers (Parallel bclo-tbl, Speculative hrel, Small-Mod Par)
 ;;; ============================================================================
 
-;; Collect deduplicated `rt_clo_*` references across `lmod` functions and `cmod` data reusing an already-built `bclo-tbl`.
-(def- xa-air-m4b-collect-bclo-refs-tbl (lmod cmod tbl)
-  (let* ((r0 (if (null lmod) (cons (map) nil) (xa-air-rt-collect-fns-bclos (xa-air-mod-funcs lmod) tbl (map) nil)))
-         (r2 (if (null cmod) r0 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r0) (cdr r0)))))
-    (reverse (cdr r2))))
 ;; Scan caller instructions `insts[i..n)` for escapes and call-site constant seeds without running `ipa-hrel`.
 (def- xa-air-m4b-kds-insts ((insts vec) (i i64) (n i64) cm esc-m seed-m)
   (if (fx>= i n)

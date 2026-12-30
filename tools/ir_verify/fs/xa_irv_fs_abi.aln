@@ -432,8 +432,26 @@
           (let ((k (- (xav-sd-pow2 (cdr sa)) (xav-sd-pow2 j)))) (cons (nth 1 ins) (xav-sd-iv (* (at v 1) k) (* (at v 2) k) nil)))
           nil)))))
 
+;; True when memory operand `m` stores through an address that isn't an exact frame offset or a static pointer. C may
+;; have returned an escaped buffer, so such a store may write that buffer even though no frame address appears here.
+(def- xab-esc-mem-p ((st vec) (m vec)) -> bool
+  (and (not (fx= (at m 0) 0))
+       (let ((b (if (fixnump (at m 1)) (xav-sd-get st (at m 1)) nil)) (x (if (and (fixnump (at m 2)) (fx>= (at m 2) 0)) (xav-sd-get st (at m 2)) nil)))
+         (and (not (xav-sd-st-p b)) (not (xav-sd-st-p x)) (not (fixnump (xab-mem-off st m)))))))
+;; True when `ins` may store through an untracked address: a syscall, a string or unsupported memory form that isn't
+;; one of the known loads, or a store operand that `xab-esc-mem-p` accepts.
+(def- xab-esc-store-p ((st vec) (ins list) ms (x64 bool)) -> bool
+  (cond ((and x64 (equal (car ins) 53)) t)
+        ((eq ms 'unk) (not (and x64 (not (null (member (car ins) '(430 431 436 438 477)))))))
+        ((pairp ms) (or (xab-esc-mem-p st (car ms)) (xab-esc-store-p st ins (cdr ms) x64)))
+        (t nil)))
+;; Forget every slot fact that overlaps escaped spans `esc`, keeping a partly defined slot partly defined.
+(def- xab-esc-clobber ((st vec) esc) -> vec
+  (if (null esc) st
+    (xav-sd-slots st (map-fold (lambda ((m map) k v) -> map (cond ((not (xab-c-hit-p k esc)) (put m k v)) ((xab-garb-p v) (put m k (xab-low 0))) (t m))) (map) (at st 1)))))
+
 ;; One non-control instruction of `insts`, at the index in `ctx`, from state `sc`: `(state . err)`.
-(def- xab-step ((sc vec) (ins list) (insts map) (x64 bool) (ctx vec)) -> (pair any str)
+(def- xab-step ((sc vec) esc (ins list) (insts map) (x64 bool) (ctx vec)) -> (pair any str)
   (let* ((st (xab-plain-cc sc)) (idx (at ctx 1)) (prev (if (fx> idx 0) (get insts (fx- idx 1)) nil))
          (rm (if x64 (bind (r _w _a _b) (xav-amir-rw-masks ins) r) (xav-sd-a64-rmask ins)))
          (n (xav-list-len ins))
@@ -443,12 +461,13 @@
          (o0 (cond ((or (fx= gm 0) (and (fx>= so 0) (fx= (xab-rb st so) 64))) 'ok) (x64 (xab-x64-out st ins)) (t (xab-a64-out st ins))))
          (o (if (and (fixnump o0) (fx>= o0 64)) 'ok o0))
          (gs (xab-garb-slot-p st))
+         (ms (cond ((and (not gs) (null esc)) nil) (x64 (xab-x64-mem ins)) (t (xab-a64-mem ins))))
          ;; The state after `ins` from state `s` of the transfer, where `ins` computed the flags `fg` from an undefined bit.
-         (out (lambda ((s vec) (fg i64)) -> (pair any str)
+         (out (lambda ((s0 vec) (fg i64)) -> (pair any str)
+                (let ((s (if (xab-esc-store-p st ins ms x64) (xab-esc-clobber s0 esc) s0)))
                 (if (not x64) (cons s "")
                   (let ((kp (fx- 31 (xab-flag-defs ins))))
-                    (cons (xab-with-unset (xab-with-garb (xab-keep-scan s sc ins) (fxor fg (fxand (fxand (xab-cc-garb sc) kp) (fx- 31 fg)))) (if (equal op 53) 31 (fxor (fxand (xab-unset sc) kp) (xab-flag-undef sc ins)))) "")))))
-         (ms (cond ((not gs) nil) (x64 (xab-x64-mem ins)) (t (xab-a64-mem ins)))))
+                    (cons (xab-with-unset (xab-with-garb (xab-keep-scan s sc ins) (fxor fg (fxand (fxand (xab-cc-garb sc) kp) (fx- 31 fg)))) (if (equal op 53) 31 (fxor (fxand (xab-unset sc) kp) (xab-flag-undef sc ins)))) "")))))))
     (cond
       ((and gs (if (eq ms 'unk) (xab-any-frame-p st rm 0) (xab-load-bad-p st ms)))
        (cons nil (cat (xav-sd-where ctx) "load of a stack slot reads the undefined upper half of a 32-bit C value")))
@@ -509,10 +528,16 @@
 (def- xab-put-all ((m map) (ks list) (ma map) (mb map)) -> map
   (if (null ks) m (xab-put-all (put m (car ks) (xab-low (xab-min (xab-nb (get-or ma (car ks) nil)) (xab-nb (get-or mb (car ks) nil))))) (cdr ks) ma mb)))
 
-;; Merge `st` into the entry of label index `j`; an unchanged entry adds no work.
-(def- xab-flow ((j i64) (st vec) (w vec)) -> vec
-  (let* ((old (get-or (at w 0) j nil)) (v (get-or (at w 1) j 0)) (new (xab-join old st v (cat "B" (str j)))))
-    (if (xav-sd-st-eq old new) w (vec (put (at w 0) j new) (put (at w 1) j (fx+ v 1)) (cons j (at w 2))))))
+;; Objects whose addresses C has received on either path: a list of `(lo . hi)` frame spans, or `all` when some address
+;; could not be placed. The audit carries this beside its state, because the state has only a whole-frame escape flag
+;; and that flag would discard the fact in every unrelated spill slot too.
+(def- xab-esc-join (a b) -> any
+  (cond ((or (eq a 'all) (eq b 'all)) 'all) ((null a) b) ((null b) a)
+        (t (xav-list-fold (lambda ((acc list) x) -> list (if (null (member x acc)) (cons x acc) acc)) a b))))
+;; Merge `st` and its escaped objects `esc` into the entry of label index `j`; an unchanged entry adds no work.
+(def- xab-flow ((j i64) (st vec) esc (w vec)) -> vec
+  (let* ((old (get-or (at w 0) j nil)) (v (get-or (at w 1) j 0)) (new (cons (xab-join (if (null old) nil (car old)) st v (cat "B" (str j))) (if (null old) esc (xab-esc-join (cdr old) esc)))))
+    (if (and (not (null old)) (xav-sd-st-eq (car old) (car new)) (equal (cdr old) (cdr new))) w (vec (put (at w 0) j new) (put (at w 1) j (fx+ v 1)) (cons j (at w 2))))))
 
 ;; Declared integer argument words of callee `tgt`, or -1 when they are not known.
 (def- xab-callee-words (tgt (g vec)) -> i64
@@ -554,30 +579,66 @@
 ;; Mask of the first `n` registers of `rs`.
 (def- xab-first-args ((rs list) (n i64) (m i64)) -> i64 (if (or (null rs) (fx<= n 0)) m (xab-first-args (cdr rs) (fx- n 1) (fxor m (xav-bit (car rs))))))
 
-;; Caller state after a call of `tgt`: caller-saved registers and the outgoing words, which the callee owns, are unknown, and a listed 32-bit result
-;; is canonical from a leaf of this module but has an undefined upper half from an external one.
-(def- xab-after-call ((st vec) tgt (g vec) (i i64)) -> vec
+;; Frame spans a bridged Win64 call of `tgt` was given addresses into, or `all`. Every callee counts, not only a C
+;; function, because a module leaf or an import may pass a borrowed buffer on to C or write it directly. The native
+;; pass has checked each address against the declared objects, so an address it cannot place, or a callee whose
+;; stack words aren't known, means this pass must forget the whole frame.
+(def- xab-c-kill ((st vec) tgt (g vec) (i i64)) -> any
+  (let* ((objs (at g 9)) (sg (if (and (vecp objs) (stringp tgt)) (xav-extc-cli-sig (at g 10) tgt (at g 4) i t) nil))
+         (ca (cond ((not (vecp objs)) nil) ((vecp sg) (cons (at sg 0) (at sg 1))) (t (xab-callee-args tgt g i)))))
+    (cond
+      ((null ca) nil)
+      ((fx< (cdr ca) 0) 'all)
+      (t (let* ((sp (xav-sd-get st 4)) (so (if (and (xav-sd-fr-p sp) (fixnump (at sp 1))) (at sp 1) nil))
+             (vs (if (and (null so) (fx> (cdr ca) 0)) 'all (append (xab-c-regs st (xav-sd-x64-args) (car ca) nil)
+                   (if (null so) nil (xab-c-stack st so (cdr ca) nil))))))
+        (if (eq vs 'all) 'all
+          (xav-list-fold (lambda ((a any) v) -> any
+                           (cond ((or (eq a 'all) (not (xav-sd-fr-p v))) a)
+                                 ((not (fixnump (at v 1))) 'all)
+                                 (t (let ((o (xav-w64-obj-of (at v 1) (at objs 0))))
+                                      (if (null o) 'all (cons (cons (car o) (car (cdr o))) a))))))
+            nil vs)))))))
+;; First `n` argument register values.
+(def- xab-c-regs ((st vec) (rs list) (n i64) (acc list)) -> list
+  (if (or (null rs) (fx<= n 0)) acc (xab-c-regs st (cdr rs) (fx- n 1) (cons (xav-sd-get st (car rs)) acc))))
+;; Values of `n` outgoing stack words from frame offset `so`.
+(def- xab-c-stack ((st vec) (so i64) (n i64) (acc list)) -> list
+  (if (fx<= n 0) acc (xab-c-stack st (+ so 8) (fx- n 1) (cons (get-or (at st 1) so nil) acc))))
+;; True when slot `k` lies in a killed span of `ks`.
+(def- xab-c-hit-p (k ks) -> bool
+  (or (eq ks 'all) (and (pairp ks) (or (and (< k (cdr (car ks))) (> (+ k 8) (car (car ks)))) (xab-c-hit-p k (cdr ks))))))
+
+;; `(cons state escaped)` after a call of `tgt`: caller-saved registers and the outgoing words, which the callee owns, are
+;; unknown, and a listed 32-bit result is canonical from a leaf of this module but has an undefined upper half from an
+;; external one. A call also forgets every slot that overlaps an object whose address C has received, on this call or an
+;; earlier one, read-only or not, because a helper may have handed it to C and C may have kept that address. It forgets no other
+;; slot, so a 32-bit result spilled outside the buffer keeps its extension fact. An address this pass cannot place, like
+;; the whole-frame escape the interval transfer records, still costs the whole frame.
+(def- xab-after-call ((st vec) esc tgt (g vec) (i i64)) -> pair
   (let* ((x64 (at g 3))
          (cs (if x64 (xav-sd-x64-csave) (xav-sd-a64-csave)))
          (sp (xav-sd-get st (xav-sd-spr x64)))
          ;; The callee may leave flags of its own undefined bits.
          (s1 (xav-sd-cc (xav-sd-write-mask st cs 0 nil) (if x64 (vec -1 'abi-undefined 31) nil)))
-         (esc (xav-sd-flag-p st 1)) (nw (cdr (xab-callee-args tgt g i)))
+         (nw (cdr (xab-callee-args tgt g i)))
+         (ks (if (xav-sd-flag-p st 1) 'all (xab-esc-join esc (xab-c-kill st tgt g i))))
          ;; C code with an unknown number of stack words may own every word above the stack pointer.
          (own (cond ((fx> nw 0) (fx* 8 nw)) ((or (fx= nw 0) (and (stringp tgt) (has (at g 6) tgt))) 0) (t 1099511627776)))
          (keep
            (map-fold
              (lambda ((m map) k v) -> map
                (cond
-                 ((and (not esc) (xav-sd-fr-p sp) (fixnump (at sp 1)) (>= k (+ (at sp 1) own)))
+                 ((and (not (xab-c-hit-p k ks)) (xav-sd-fr-p sp) (fixnump (at sp 1)) (>= k (+ (at sp 1) own)))
                   (put m k v))
                  ((xab-garb-p v) (put m k (xab-low 0)))
                  (t m)))
              (map)
              (at st 1)))
          (row (get-or (at g 5) (if (stringp tgt) tgt "") nil)))
-    (xav-sd-set-raw (xav-sd-slots (if x64 (xab-with-unset s1 31) s1) keep) 0
-      (cond ((or (null row) (null (cdr row))) nil) ((stringp (car row)) (xab-range (cdr row))) (t (xab-low 32))))))
+    (cons (xav-sd-set-raw (xav-sd-slots (if x64 (xab-with-unset s1 31) s1) keep) 0
+            (cond ((or (null row) (null (cdr row))) nil) ((stringp (car row)) (xab-range (cdr row))) (t (xab-low 32))))
+          ks)))
 
 ;; Error text when the function leaves at `ctx` without a canonical result, or nil. `tgt` is the tail callee, or nil at `ret`.
 (def- xab-exit-err ((st vec) tgt (g vec) (ctx vec)) -> any
@@ -592,22 +653,22 @@
       (t (cat (xav-sd-where ctx) "result register is not " (if (equal ty "i32") "sign-extended from i32" "zero-extended from u32"))))))
 
 ;; Interpret from index `i`; returns the world or an error string.
-(def- xab-walk ((i i64) (st vec) (first bool) (g vec) (w vec)) -> any
+(def- xab-walk ((i i64) (st vec) esc (first bool) (g vec) (w vec)) -> any
   (if (fx>= i (at g 2)) w
     (let* ((x64 (at g 3)) (ins (get (at g 0) i)) (ctx (vec (at g 4) i x64)) (tgt (xav-sd-call-tgt ins x64)))
       (cond
-        ((and (xav-sd-lbl-ins-p ins x64) (not first)) (xab-flow i st w))
+        ((and (xav-sd-lbl-ins-p ins x64) (not first)) (xab-flow i st esc w))
         ((or (xav-sd-call-p ins x64) (and (equal (car ins) (if x64 9 'bl)) (xav-tsan-sym-p (str (nth 1 ins)))))
-         (let ((e (xab-arg-err st tgt nil g ctx))) (if (null e) (xab-walk (fx+ i 1) (xab-after-call st tgt g i) nil g w) e)))
+         (let ((e (xab-arg-err st tgt nil g ctx))) (if (null e) (let ((a (xab-after-call st esc tgt g i))) (xab-walk (fx+ i 1) (car a) (cdr a) nil g w)) e)))
         ((if x64 (equal (car ins) 21) (eq (car ins) 'ret)) (let ((e (xab-exit-err st nil g ctx))) (if (null e) w e)))
         ((xav-sd-tail-p ins x64 (vec nil (at g 1)))
          (let* ((e0 (xab-arg-err st tgt t g ctx)) (e (if (null e0) (xab-exit-err st (nth 1 ins) g ctx) e0))) (if (null e) w e)))
-        ((or (not (null (xav-sd-br-lbl ins x64))) (xav-sd-stop-p ins x64)) (xab-branch i ins st g w))
-        (t (let ((r (xab-step st ins (at g 0) x64 ctx))) (if (equal (cdr r) "") (xab-walk (fx+ i 1) (car r) nil g w) (cdr r))))))))
+        ((or (not (null (xav-sd-br-lbl ins x64))) (xav-sd-stop-p ins x64)) (xab-branch i ins st esc g w))
+        (t (let ((r (xab-step st esc ins (at g 0) x64 ctx))) (if (equal (cdr r) "") (xab-walk (fx+ i 1) (car r) esc nil g w) (cdr r))))))))
 
 ;; Jump, conditional branch or trap at index `i`.
-(def- xab-branch ((i i64) (ins list) (sc vec) (g vec) (w vec)) -> any
-  (let* ((st (xab-plain-cc sc)) (fl (lambda ((j i64) (s vec) (w vec)) -> vec (xab-flow j (xab-with-garb s (xab-cc-garb sc)) w))) (x64 (at g 3)) (op (car ins)) (l (xav-sd-br-lbl ins x64)) (tj (if (null l) -1 (xav-sd-tgt (at g 1) l)))
+(def- xab-branch ((i i64) (ins list) (sc vec) esc (g vec) (w vec)) -> any
+  (let* ((st (xab-plain-cc sc)) (fl (lambda ((j i64) (s vec) (w vec)) -> vec (xab-flow j (xab-with-garb s (xab-cc-garb sc)) esc w))) (x64 (at g 3)) (op (car ins)) (l (xav-sd-br-lbl ins x64)) (tj (if (null l) -1 (xav-sd-tgt (at g 1) l)))
          (z (and (not x64) (or (eq op 'cbz) (eq op 'cbnz)))) (tb (and (not x64) (or (eq op 'tbz) (eq op 'tbnz)))) (ctx (vec (at g 4) i x64)))
     (cond
       ((xav-sd-stop-p ins x64) (if (fx>= tj 0) (funcall fl tj st w) w))
@@ -620,12 +681,12 @@
                         (t (cons (xav-sd-edge st (nth 1 ins) t) (xav-sd-edge st (nth 1 ins) nil)))))
               (e (if (and (fx< tj 0) (not (equal l "rt_prim_oob"))) (let ((a (xab-arg-err st l t g ctx))) (if (null a) (xab-exit-err st l g ctx) a)) nil))
               (w1 (if (or (null (car ok)) (fx< tj 0)) w (funcall fl tj (car ok) w))))
-         (cond ((stringp e) e) ((null (cdr ok)) w1) (t (xab-walk (fx+ i 1) (xab-with-garb (cdr ok) (xab-cc-garb sc)) nil g w1))))))))
+         (cond ((stringp e) e) ((null (cdr ok)) w1) (t (xab-walk (fx+ i 1) (xab-with-garb (cdr ok) (xab-cc-garb sc)) esc nil g w1))))))))
 
 ;; Run the worklist; returns nil or the first error.
 (def- xab-run ((g vec) (w vec)) -> any
   (if (null (at w 2)) nil
-    (let* ((j (car (at w 2))) (r (xab-walk j (get (at w 0) j) t g (vec (at w 0) (at w 1) (cdr (at w 2)))))) (if (stringp r) r (xab-run g r)))))
+    (let* ((j (car (at w 2))) (e (get (at w 0) j)) (r (xab-walk j (car e) (cdr e) t g (vec (at w 0) (at w 1) (cdr (at w 2)))))) (if (stringp r) r (xab-run g r)))))
 
 ;; Entry state for parameter words `ws`: each `w` register or incoming stack slot has an undefined upper half.
 (def- xab-entry ((ws str) (i i64) (rs list) (x64 bool) (st vec)) -> vec
@@ -655,7 +716,7 @@
       ((and (not (fx= (map-len rows) 0)) (or (null row) (not (stringp (car row))))) (cat nm ": function has no abi-table row"))
       ((and (pairp row) (fx>= (xab-sig-ints fe 1 "params") 0) (not (fx= (xab-sig-ints fe 1 "params") (len (car row)))))
        (cat nm ": abi-table lists " (str (len (car row))) " integer words, but the signature has " (str (xab-sig-ints fe 1 "params"))))
-      (t (xab-run g (vec (put (map) 0 st) (map) '(0)))))))
+      (t (xab-run g (vec (put (map) 0 (cons st nil)) (map) '(0)))))))
 ;; Audit every function of `fents`.
 (def- xab-fns ((fents any) (rows map) (ngs map) (x64 bool) (objm any) (cs any)) -> any
   (cond

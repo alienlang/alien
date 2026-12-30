@@ -404,12 +404,6 @@
 (def- xa-be-wasm-icall-tuse-imps (imps m)
   (if (null imps) m (xa-be-wasm-icall-tuse-imps (cdr imps) (put m (nth 2 (car imps)) t))))
 
-;; Build compacted type list and old->new type index remap from live set `uses`.
-(def- xa-be-wasm-icall-type-plan (types uses i j m acc)
-  (cond
-    ((null types) (cons (reverse acc) m))
-    ((not (has uses i)) (xa-be-wasm-icall-type-plan (cdr types) uses (fx+ i 1) j m acc))
-    (t (xa-be-wasm-icall-type-plan (cdr types) uses (fx+ i 1) (fx+ j 1) (put m i j) (cons (car types) acc)))))
 
 ;; Rewrite `call_indirect` (17) and `return_call_indirect` (19) type immediates in forward Wasm body `xs` via `tm`.
 (def- xa-be-wasm-icall-trew-body (xs tm acc)
@@ -449,7 +443,7 @@
              (uses (xa-be-wasm-icall-tuse-imps imports (xa-be-wasm-icall-tuse-funcs funcs seed))))
         (if (fx= (map-len uses) nt)
           (list types imports funcs)
-          (let ((plan (xa-be-wasm-icall-type-plan types uses 0 0 (map) nil)))
+          (let ((plan (xa-obj-wasm-pp-type-plan types uses 0 0 (map) nil)))
             (list (car plan)
                   (xa-be-wasm-icall-trew-imps imports (cdr plan) nil)
                   (xa-be-wasm-icall-trew-funcs funcs (cdr plan) nil))))))))

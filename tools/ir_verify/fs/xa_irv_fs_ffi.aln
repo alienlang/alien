@@ -1035,7 +1035,10 @@
              (cat fn-name "@" (str idx) ": non-alloca frame/stack pointer passed in x" (str r) " to extern-c " tgt))))
         (t (xav-a64-extc-arg-loop (fx+ r 1) amask st tgt ctx fn-name idx)))))))
 
-;; Merge declared `extern-c` symbols into a strict no-alloc (`sn`) set for AArch64 zero-GC verification.
+;; Merge declared `extern-c` symbols into a strict no-alloc (`sn`) set. On x86-64 that puts a C callee under the same
+;; no-heap-regs scan rule as an allowlisted leaf import: a framed caller, or one that borrows no heap register, may
+;; call it and reaches trap kind 2, while a compact unframed `push r12`/`r13` caller is disqualified outright. Any
+;; other non-module callee stays an unresolved dependency, so pruning still removes its callers.
 (def xav-extc-merge-noalloc ((sn xai-str-set) (extc-set xai-str-int-map)) -> xai-str-set
   (if (fx= (map-len extc-set) 0) sn
     (map-fold (lambda ((acc xai-str-set) (k str) _v) -> xai-str-set (put acc k t)) sn extc-set)))

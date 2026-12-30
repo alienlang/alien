@@ -2909,7 +2909,7 @@
     (if (null info) 'fail
       (let* ((abn (nth 0 info)) (ci (nth 1 info)) (ety (nth 2 info)) (eb (nth 3 info))
              (k (nth 4 info)) (init (nth 5 info)) (al-b (nth 6 info)) (spec (nth 7 info))
-             (hdr (+ (nth 6 spec) (* (xa-be-x64-align-up (+ 16 (* k eb)) 8) 256)))
+             (hdr (+ (nth 6 spec) (* (xa-air-ra-align-up (+ 16 (* k eb)) 8) 256)))
              (vset (xa-be-leaf-rw-r5a-grow ref spec (get ref "order") nil 0 nil nil nil (put (map) dn t) nil))
              (vks (map-keys vset))
              (cl (xa-be-leaf-rw-r5a-classify (vec ref spec ety eb k vset vks) vks nil nil (map))))

@@ -2963,7 +2963,7 @@
     ((or (null rem) (fx<= k 0)) nil)
     ((xa-be-x64-lv-zs-src-p (car rem) r)
      (if (and (fx= (car (car rem)) 34)
-              (let ((pv (xa-be-x64-p3-skip-xdbg (cdr rem))))
+              (let ((pv (xa-be-x64-r2s-skip-dbg (cdr rem))))
                 (and (pairp pv) (fx= (car (car pv)) 2) (fx= (nth 1 (car pv)) r))))
        nil t))
     ((xa-be-x64-lv-zs-skip-p (car rem) r) (xa-be-x64-lv-zs-scan (cdr rem) r (fx- k 1)))

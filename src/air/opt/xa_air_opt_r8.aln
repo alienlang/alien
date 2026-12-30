@@ -1462,7 +1462,7 @@
       (xa-r8cp-subst-blks blocks (fx+ b 1) nb sm
         (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) niv ntm (xa-air-blk-attrs blk)) acc)))))
 ;; Substitute constant parameters across `insts[i..n)`.
-(def- xa-r8cp-subst-insts ((insts vec) (i i64) (n i64) sm acc)
+(def xa-r8cp-subst-insts ((insts vec) (i i64) (n i64) sm acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
     (xa-r8cp-subst-insts insts (fx+ i 1) n sm (cons (xa-air-opt-subst-inst (vec-ref insts i) sm) acc))))
 ;; Specialize `callee` (pre-memloop IR) into fresh clone `clone-nm` with `pairs` substituted and run `xa-air-opt-l-fn-pre`.
@@ -1579,10 +1579,6 @@
   (if (null cands) idx
     (let ((c (car cands)))
       (xa-r8se-seed-idx (cdr cands) (put (put idx (nth 1 c) 0) (nth 2 c) 'empty)))))
-;; Substitute `sm` across `insts[i..n)` onto reversed prefix `acc`.
-(def- xa-r8se-rw-insts ((insts vec) (i i64) (n i64) sm acc)
-  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
-    (xa-r8se-rw-insts insts (fx+ i 1) n sm (cons (xa-air-opt-subst-inst (vec-ref insts i) sm) acc))))
 ;; Copy `insts[i..n)` unchanged into a new vector.
 (def- xa-r8se-slice-iv ((insts vec) (i i64) (n i64) acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
@@ -1637,7 +1633,7 @@
               (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
                       (xa-r8se-slice-iv iv st ni nil) tm at) acc))
             (let* ((sm (get sub-m b))
-                   (niv0 (xa-r8se-rw-insts iv st ni sm nil))
+                   (niv0 (xa-r8cp-subst-insts iv st ni sm nil))
                    (niv (xa-air-r1-prepend-vec (reverse spl) niv0 0 (vec-len niv0) nil))
                    (ntm (if (null tm) nil (xa-air-opt-subst-term tm sm)))
                    (nat (if (xa-air-v-has-attr-p at "cold") at (cons "cold" at))))

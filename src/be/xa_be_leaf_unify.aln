@@ -2117,7 +2117,7 @@
       (if (null re) (xa-be-leaf-cmod-emit-ro-ks (cdr ks) ro cm)
         (let* ((k (car re)) (n (nth 1 re)) (dlbl (cat "xa_lf_ro_" l))
                (md (cond ((eq k 'str) '(16 1 17)) ((eq k 'vec) '(104 8 16)) ((eq k 'u8v) '(248 1 16)) ((eq k 'i32v) '(184 4 16)) (t '(136 8 16))))
-               (al (xa-be-x64-align-up (+ (nth 2 md) (* n (nth 1 md))) 8))
+               (al (xa-air-ra-align-up (+ (nth 2 md) (* n (nth 1 md))) 8))
                (cm1 (->> cm (xa-cmod-emit-data '(50)) (xa-cmod-emit-data (list 0 dlbl))
                       (xa-cmod-emit-data (list 46 (+ (nth 0 md) (* al 256)))) (xa-cmod-emit-data (list 46 n))))
                (cm2 (cond ((eq k 'str) (xa-cmod-emit-data (list 49 (fx- al (fx+ 16 n))) (xa-cmod-emit-data (list 48 (nth 2 re)) cm1)))

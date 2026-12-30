@@ -48,11 +48,6 @@
   (cond ((null trelocs) nil)
         ((and (eq (xa-obj-tr-kind (car trelocs)) 'a64-adrp) (eq (xa-obj-tr-skind (car trelocs)) 'text)) t)
         (t (xa-be-a64-mfb-has-adrp-p (cdr trelocs)))))
-;; Mark byte offset `tg` (and `tg_aligned + 4` if unaligned) in `!map` `m`, or full `[lo..hi]` word span.
-(def- xa-be-a64-mfb-ban-pt ((tg i64) (end i64) (m !map)) -> !map
-  (if (or (fx< tg 0) (fx>= tg end)) m
-    (let* ((b (fxand tg -4)) ((m1 !map) (put m b t)))
-      (if (and (not (fx= (fxand tg 3) 0)) (fx< (fx+ b 4) end)) (put m1 (fx+ b 4) t) m1))))
 (def- xa-be-a64-mfb-ban-span ((lo i64) (hi i64) (end i64) (m !map)) -> !map
   (if (or (fx> lo hi) (fx>= lo end)) m
     (xa-be-a64-mfb-ban-span (fx+ lo 4) hi end (if (fx>= lo 0) (put m lo t) m))))
@@ -61,7 +56,7 @@
   (if (null defs) m
     (let ((d (car defs)))
       (xa-be-a64-mfb-syms (cdr defs) text-sz
-        (if (eq (xa-obj-sym-sec d) 'text) (xa-be-a64-mfb-ban-pt (xa-obj-sym-off d) text-sz m) m)))))
+        (if (eq (xa-obj-sym-sec d) 'text) (xa-obj-elf-a64-ban-pt (xa-obj-sym-off d) text-sz m) m)))))
 (def- xa-be-a64-mfb-tmeta (rels (rmap !map) (dup !map))
   (if (null rels) (cons rmap dup)
     (let* ((o (xa-obj-tr-off (car rels))) (h (has rmap o)))
@@ -87,7 +82,7 @@
               ((or (< tg 0) (>= tg text-sz)) m)
               ((fx> lw 0)
                (xa-be-a64-mfb-ban-span (fxand tg -4) (fx+ (fxand (fx+ tg (fx- lw 1)) -4) 4) text-sz m))
-              (t (xa-be-a64-mfb-ban-pt tg text-sz m)))))))))
+              (t (xa-obj-elf-a64-ban-pt tg text-sz m)))))))))
 ;; Scan unrelocated PC-relative ops in `__TEXT,__text` in O(N) into `!map` `m` (sentinel `-1` on unrelocated `ADRP`).
 (def- xa-be-a64-mfb-brs ((s str) (pos i64) (end i64) rmap (m !map)) -> !map
   (cond
@@ -116,7 +111,7 @@
               (let* ((v (fxor (fxshl (fxand (fxshr w 5) 524287) 2) (fxand (fxshr w 29) 3)))
                      (s21 (if (fx>= v 1048576) (fx- v 2097152) v)))
                 (if (fx= (fxand w 2147483648) 0)
-                  (xa-be-a64-mfb-brs s (fx+ pos 4) end rmap (xa-be-a64-mfb-ban-pt (fx+ pos s21) end m))
+                  (xa-be-a64-mfb-brs s (fx+ pos 4) end rmap (xa-obj-elf-a64-ban-pt (fx+ pos s21) end m))
                   (let ((pg (fx+ (fxand pos -4096) (fxshl s21 12))))
                     (if (and (fx>= pg 0) (fx< pg end)) (put m -1 t) (xa-be-a64-mfb-brs s (fx+ pos 4) end rmap m))))))
              (t (xa-be-a64-mfb-brs s (fx+ pos 4) end rmap m)))))))))

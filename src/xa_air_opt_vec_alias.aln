@@ -1553,7 +1553,7 @@
               (t nil))))))))
 
 ;; Materialize back-edge argument lists into vectors once so `find-bot` scans all parameters in `Theta(E*P)`.
-(def- xa-air-r2hb-pack-backs (backs hnm (blocks vec) acc)
+(def xa-air-r2hb-pack-backs (backs hnm (blocks vec) acc)
   (if (null backs) (reverse acc)
     (let* ((pb (car backs)) (ea (xa-air-opt-loop-edge-args (vec-ref blocks pb) hnm)))
       (xa-air-r2hb-pack-backs (cdr backs) hnm blocks
@@ -1616,7 +1616,7 @@
       (xa-air-r2hb-find-bot hps 0 hnm (xa-air-r2hb-pack-backs backs hnm blocks nil) blocks def-m hp-m inv-ps h idom nb vt))))
 
 ;; Return the 0-based `i64` parameter slot index of `nm` in `hps`, or `-1`.
-(def- xa-air-r2hb-pidx (hps nm (k i64)) -> i64
+(def xa-air-r2hb-pidx (hps nm (k i64)) -> i64
   (cond ((null hps) -1) ((and (equal (xa-air-v-param-name (car hps)) nm) (equal (str (xa-air-v-param-type (car hps))) "i64")) k)
         (t (xa-air-r2hb-pidx (cdr hps) nm (fx+ k 1)))))
 

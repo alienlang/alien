@@ -2500,7 +2500,7 @@
                 (if (and (equal dop "l.val.bits") (fx= (xa-list-len das) 1))
                   (xa-lvf-const-val-bits (car das) fx (fx+ d 1)) nil))))))))))
 ;; Extract exact constant `k` from a `(range k k)` fact in `fs`, or nil.
-(def- xa-lvf-fact-exact-rng (fs)
+(def xa-lvf-fact-exact-rng (fs)
   (cond
     ((null fs) nil)
     ((and (pairp (car fs)) (equal (str (car (car fs))) "range")

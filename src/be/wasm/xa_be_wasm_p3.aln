@@ -2419,17 +2419,6 @@
                (hc (xa-be-wasm-p3-hoist-consts (car ca) np (cdr ca) nspec size-p)))
           (xa-be-wasm-p3-wrap-cse (car hc) np (cdr hc) nspec size-p))))))
 
-;; Return Wasm local index of `op` if it is a plain, non-treed, non-kconst, non-slot-resident i64 SSA local, else nil.
-(def- xa-be-wasm-p3-plain-i64-loc (op fx)
-  (if (not (eq (xa-air-v-op-tag op) 'var))
-    nil
-    (let ((nm (xa-air-v-op-arg1 op)))
-      (if (and (null (xa-be-wasm-tree-of nm fx))
-               (null (xa-be-wasm-kconst-of nm fx))
-               (null (xa-be-wasm-slot-of nm fx))
-               (fx= (xa-be-wasm-lvt nm fx) 126))
-        (xa-be-wasm-loc nm fx)
-        nil))))
 
 ;; Emit direct bounds check + non-wrapping `u32` memarg base (`0 <= k <= 4096`): returns `(list acc mc k)` or `nil`.
 ;; Proof: `(u64)(base+k-4096) <= mem_size-4096-nb` => `4096 <= base+k <= mem_size-nb < 2^32` (holds up to 65,536 pages/4 GiB).
@@ -2437,7 +2426,7 @@
   (if (not (and (or (xa-be-wasm-o mc "o2") (xa-be-wasm-o mc "compact") (not (null (get mc "opt-size"))))
                 (eq (xa-air-v-op-tag off) 'imm-i)))
     nil
-    (let ((k (xa-air-v-op-arg1 off)) (lp (xa-be-wasm-p3-plain-i64-loc base fx)))
+    (let ((k (xa-air-v-op-arg1 off)) (lp (xa-be-wasm-plain-i64-loc base fx)))
       (if (or (null lp) (< k 0) (> k 4096))
         nil
         (let* ((a0 (xa-obj-wasm-local-get lp acc))
@@ -2455,7 +2444,7 @@
   (if (not (and (or (xa-be-wasm-o mc "o2") (xa-be-wasm-o mc "compact") (not (null (get mc "opt-size"))))
                 (eq (xa-air-v-op-tag off) 'imm-i)))
     nil
-    (let ((k (xa-air-v-op-arg1 off)) (lp (xa-be-wasm-p3-plain-i64-loc base fx)))
+    (let ((k (xa-air-v-op-arg1 off)) (lp (xa-be-wasm-plain-i64-loc base fx)))
       (if (or (null lp) (< k-min 0) (> k-min 4096) (< k 0) (> k 4096))
         nil
         (let* ((a0 (xa-obj-wasm-local-get lp acc))

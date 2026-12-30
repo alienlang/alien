@@ -3,6 +3,8 @@
 ;;;   2. canonical constant-`rsp` frames: the total `rbp` -> `rsp` rewrite, fixed outgoing area, prologue, epilogue,
 ;;;      page probes or `xa_fs_chkstk`, and one trap block inside each function;
 ;;;   3. the compiler's own check of that shape, and unwind records read back from the final prologue.
+;;; A direct `extern-c` call takes exactly the positional ABI clause of a leaf call, so home space, stack arguments,
+;;; alignment and unwind records come from the one frame pass. Section 1 also owns the declarations that lowering accepts.
 ;;; Instruction selection keeps its virtual `rbp` form and treats `rsi`, `rdi` and `xmm6..xmm15` as call-clobbered
 ;;; scratch, a superset of what a Win64 call destroys. The frame pass then saves every non-volatile register the final
 ;;; code writes, whichever pass picked it. Design: docs/designs/compiler/alien-s-windows-coff.md. Stage-0, xa-w64-.
@@ -39,10 +41,10 @@
                 (not (equal (xa-air-v-callee-name (xa-air-inst-args x)) "rt_prim_oob")))) t)
         (t (xa-w64-insts-call-p iv (fx+ i 1) n))))
 
-;; Flattened AIR parameter types of parsed leaf parameters `ps` (`(name kind ...)`): a slice is two `i64` words.
+;; Flattened AIR parameter types of parsed leaf parameters or canonical `extern-c` kinds: a slice is two `i64` words.
 (def- xa-w64-kind-reps (ps acc)
   (if (null ps) (reverse acc)
-    (let ((k (nth 1 (car ps))))
+    (let ((k (if (and (pairp (car ps)) (not (or (eq (car (car ps)) 'ptr) (eq (car (car ps)) 'slice) (eq (car (car ps)) 'c-fn)))) (nth 1 (car ps)) (car ps))))
       (xa-w64-kind-reps (cdr ps)
         (cond ((or (eq k 'f32) (eq k 'f64)) (cons (symbol-to-string k) acc))
               ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice))) (cons "i64" (cons "i64" acc)))
@@ -61,7 +63,47 @@
     (let* ((e (car exts)) (r (nth 4 e)))
       (xa-w64-sig-exts (cdr exts)
         (put m (nth 1 e) (list '(fs-stack) (xa-w64-kind-reps (nth 2 e) nil)
-                           (cond ((eq r 'void) nil) ((or (eq r 'f32) (eq r 'f64)) (list (symbol-to-string r))) (t '("i64")))))))))
+                           (cond ((eq r 'void) nil) ((or (eq r 'f32) (eq r 'f64)) (list (symbol-to-string r))) (t (list "i64")))))))))
+
+;; Error for an `extern-c` shape with no Win64 lowering or verifier model.
+(def- xa-w64-extc-err (nm what)
+  (error (cat "freestanding: extern-c " nm ": " what " is not supported on Windows COFF targets")))
+;; Kind of one supported canonical declaration type: `out` for a typed mutable pointer, `ptr` for any other pointer,
+;; else nil. The parser spells `c-ptr` as `(ptr void t)`, so that spelling means the same opaque handle here. A pointer
+;; result may not sit beside an output, because C could return the buffer it was given. Eight- and 16-bit integer
+;; scalars, and pointers to `i8` or `i16`, have no extension model here, while `(ptr u8)` and `(ptr u16)` do: the
+;; policy codes them `p1` and `p2`. Slices, callbacks and struct pointers have no lowering.
+(def- xa-w64-extc-ty (nm ty)
+  (cond
+    ((case ty ((i64 u64 i32 u32 f32 f64 void) t) (else nil)) nil)
+    ((and (pairp ty) (eq (car ty) 'ptr)
+          (case (nth 1 ty) ((u8 u16 u32 u64 i32 i64 f32 f64 void) t) (else nil)))
+     (if (and (nth 2 ty) (not (eq (nth 1 ty) 'void))) 'out 'ptr))
+    (t (xa-w64-extc-err nm
+         (cat "type " (format-sexp ty)
+           " (supported types are i64/u64, i32/u32, f32/f64, c-ptr, (ptr T [mut]) for T in u8/u16/u32/u64/i32/i64/f32/f64, and (ptr void); use a pointer and an explicit length instead of a slice)")))))
+;; True when canonical parameter kinds `ts` include an output pointer, checking each one.
+(def- xa-w64-extc-out-p (nm ts out)
+  (if (null ts) out (xa-w64-extc-out-p nm (cdr ts) (or (eq (xa-w64-extc-ty nm (car ts)) 'out) out))))
+;; Check parsed `extern-c` records: at most 16 positional arguments, no variadic tail, supported types only, and no
+;; pointer result beside an output pointer. Collection has already made aliases of one C symbol agree, because a call
+;; names only the symbol.
+(def xa-w64-extc-gate (recs)
+  (if (null recs) t
+    (let* ((r (car recs)) (nm (nth 0 r)) (rt (xa-w64-extc-ty nm (nth 3 r))) (out (xa-w64-extc-out-p nm (nth 2 r) nil)))
+      (cond
+        ((fx> (len (nth 1 r)) 128) (xa-w64-extc-err nm "a C symbol longer than 128 bytes"))
+        ((fx> (nth 4 r) 0) (xa-w64-extc-err nm "a :variadic prototype"))
+        ((fx> (xa-list-len (nth 2 r)) 16) (xa-w64-extc-err nm "more than 16 arguments"))
+        ((and (not (null rt)) out) (xa-w64-extc-err nm "a pointer result beside an output pointer"))
+        (t (xa-w64-extc-gate (cdr recs)))))))
+;; Map each C symbol of records `recs` to its positional call signature.
+(def- xa-w64-sig-extc (recs m)
+  (if (null recs) m
+    (let* ((r (car recs)) (k (nth 3 r)))
+      (xa-w64-sig-extc (cdr recs)
+        (put m (nth 1 r) (list (list 'fs-stack) (xa-w64-kind-reps (nth 2 r) nil)
+                           (cond ((eq k 'void) nil) ((or (eq k 'f32) (eq k 'f64)) (list (symbol-to-string k))) (t (list "i64")))))))))
 
 ;; Reject a public leaf (`def`) that returns `(values ...)`: the two-word register convention is private to the module.
 (def xa-w64-chk-leaves (leaves)
@@ -70,15 +112,16 @@
     ((and (not (nth 5 (car leaves))) (xa-fs-p3-values-ty-p (nth 6 (car leaves))))
      (error (cat "freestanding Win64: public leaf " (nth 0 (car leaves)) " cannot return (values ...); use an out-pointer parameter")))
     (t (xa-w64-chk-leaves (cdr leaves)))))
-;; Tag every function of `lmod` `fs-win64` and `fs-stack`, and give every direct leaf call a positional ABI clause.
-(def xa-w64-tag-mod (lmod exts)
-  (let* ((fns (xa-air-mod-funcs lmod)) (sm (xa-w64-sig-exts exts (xa-w64-sig-fns fns (map)))))
+;; Tag every function of `lmod` `fs-win64` and `fs-stack`, and give every direct call a positional ABI clause. `sm`
+;; pairs the leaf signatures with the `extern-c` ones, because the two kinds must never share a symbol.
+(def xa-w64-tag-mod (lmod exts recs)
+  (let* ((fns (xa-air-mod-funcs lmod)) (sm (cons (xa-w64-sig-exts exts (xa-w64-sig-fns fns (map))) (xa-w64-sig-extc recs (map)))))
     (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (xa-w64-tag-fns fns sm nil) (xa-air-mod-attrs lmod))))
 ;; Rebuild each function with its tags; more than 16 flattened parameter slots fail closed.
 (def- xa-w64-tag-fns (fns sm acc)
   (if (null fns) (reverse acc)
     (let* ((f (car fns)) (at0 (xa-air-fn-attrs f)) (blks (xa-air-fn-blocks f)) (nm (xa-air-fn-name f))
-           (_cap (xa-w64-chk-fn nm at0 (nth 1 (get sm nm))))
+           (_cap (xa-w64-chk-fn nm at0 (nth 1 (get (car sm) nm))))
            (at1 (if (xa-air-v-has-attr-p at0 "fs-stack") at0 (cons '("fs-stack" t) at0))))
       (xa-w64-tag-fns (cdr fns) sm
         (cons (xa-air-mk-fn nm (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f) (xa-air-fn-caps f)
@@ -102,17 +145,29 @@
       (xa-w64-tag-blks bs sm (fx+ i 1) n
         (cons (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
                 (xa-w64-tag-insts iv sm 0 (xa-air-v-ninsts iv) nil) (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
-;; Attach the callee's ABI clause to each `call.rt` that lacks one, and reject the FP-control forms.
+;; The `"abi"` attribute of positional signature `sg`.
+(def- xa-w64-abi-attr (sg) (list "abi" (list (nth 0 sg) (cons 'params (nth 1 sg)) (cons 'rets (nth 2 sg)))))
+;; One tagged instruction. A direct `call.ext.raw` becomes the same `call.rt` a leaf call is, without its variadic-count
+;; operand: the front end has checked the declaration, the AIR audit has checked the target, and from here the Microsoft
+;; x64 convention is the whole question. It keeps no-GC, input/output effects and every call clobber.
+(def- xa-w64-tag-inst (x sm)
+  (let* ((as (xa-air-inst-args x)) (op (str (xa-air-inst-op x)))
+         (sg (if (and (equal op "call.rt") (pairp as)) (get (car sm) (xa-air-v-callee-name as)) nil))
+         (cg (if (and (equal op "call.ext.raw") (pairp as) (pairp (cdr as))) (get (cdr sm) (xa-air-v-callee-name as)) nil)))
+    (cond
+      ((equal op "call.ext.raw")
+       (if (null cg) (error "freestanding Win64: indirect or undeclared extern-c call")
+         (xa-air-mk-inst (xa-air-inst-dsts x) "call.rt" (cons (car as) (cdr (cdr as))) (xa-air-inst-facts x) (xa-air-inst-src x)
+           (list (xa-w64-abi-attr cg) (list "nogc" t) (list "eff" 227)))))
+      ((or (null sg) (not (null (xa-air-int-abi-attr x)))) x)
+      (t (xa-air-mk-inst (xa-air-inst-dsts x) (xa-air-inst-op x) as (xa-air-inst-facts x) (xa-air-inst-src x)
+           (cons (xa-w64-abi-attr sg) (xa-air-inst-attrs x)))))))
+;; Attach the callee's ABI clause to each direct call that lacks one, and reject the FP-control forms.
 (def- xa-w64-tag-insts (iv sm i n acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
-    (let* ((x (xa-air-v-inst-at iv i)) (as (xa-air-inst-args x)) (ka (xa-air-v-get-attr (xa-air-inst-attrs x) "isa"))
-           (_fe (if (and (pairp ka) (xa-fs-s3-fp-env-isa-p (cdr ka))) (error "freestanding Win64: fp-env-enter! and fp-env-leave! are not supported on Windows yet") t))
-           (sg (if (and (equal (str (xa-air-inst-op x)) "call.rt") (pairp as)) (get sm (xa-air-v-callee-name as)) nil))
-           (nx (if (or (null sg) (not (null (xa-air-int-abi-attr x)))) x
-                 (xa-air-mk-inst (xa-air-inst-dsts x) (xa-air-inst-op x) as (xa-air-inst-facts x) (xa-air-inst-src x)
-                   (cons (list "abi" (list (nth 0 sg) (cons 'params (nth 1 sg)) (cons 'rets (nth 2 sg))))
-                         (xa-air-inst-attrs x))))))
-      (xa-w64-tag-insts iv sm (fx+ i 1) n (cons nx acc)))))
+    (let* ((x (xa-air-v-inst-at iv i)) (ka (xa-air-v-get-attr (xa-air-inst-attrs x) "isa"))
+           (_fe (if (and (pairp ka) (xa-fs-s3-fp-env-isa-p (cdr ka))) (error "freestanding Win64: fp-env-enter! and fp-env-leave! are not supported on Windows yet") t)))
+      (xa-w64-tag-insts iv sm (fx+ i 1) n (cons (xa-w64-tag-inst x sm) acc)))))
 
 ;;; ============================================================================
 ;;; 2. Operand tables (an opcode missing from every table is an error)
@@ -566,6 +621,6 @@
 (def- xa-w64-ro-spans (ds acc) (if (null ds) (reverse acc) (xa-w64-ro-spans (cdr ds) (cons (list (nth 0 (car ds)) (nth 2 (car ds)) (nth 3 (car ds))) acc))))
 ;; Dump final Win64 MIR `ps` (with the helper last when used); `fns` are the module functions before ABI tagging, `exts`
 ;; the parsed `extern-leaf` list and `ro` the `.rodata` definitions.
-(def xa-w64-mir (ps leaves fns exts ro)
+(def xa-w64-mir (ps leaves fns exts ro recs)
   (bytes-concat (list "(xa-air-mir-dump-v2 \"x64-win64-alien-s\" nil nil\n(\n"
-                      (xa-w64-mir-ents ps leaves (nth 3 (xa-w64-tag-mod (xa-air-mk-mod "" nil fns nil) exts)) (xa-air-sroa-defs-dsts leaves (map)) (xa-w64-ro-spans ro nil) nil) "))\n")))
+                      (xa-w64-mir-ents ps leaves (nth 3 (xa-w64-tag-mod (xa-air-mk-mod "" nil fns nil) exts recs)) (xa-air-sroa-defs-dsts leaves (map)) (xa-w64-ro-spans ro nil) nil) "))\n")))

@@ -2752,7 +2752,6 @@
     (let* ((ninsts (xa-tv-x64-strip-align (xa-x64-compact-tc-stores (xa-norm-insts (car irs)))))
            (flbl (if (and (pairp ninsts) (pairp (car ninsts)) (fx= (car (car ninsts)) 0) (stringp (nth 1 (car ninsts)))) (nth 1 (car ninsts)) "")))
       (xa-tv-x64-compact-irs (cdr irs) (if (equal flbl "") acc (put acc flbl ninsts))))))
-(def- xa-tv-concat-irs (irs acc) (if (null irs) (reverse acc) (xa-tv-concat-irs (cdr irs) (xa-rev-prepend (car irs) acc))))
 (def- xa-tv-dump-x64-img (res) (!fs !io !try)
   (let ((d (xa-tv-dump-dir)))
     (if (null d) nil
@@ -2777,7 +2776,7 @@
                      "\n" (xa-air-print-mod hmod))
             "\n" (xa-air-print-mod lmod) "\n" (xa-cat3 smir (xa-be-x64-mir-dump-rt-air ctx) ")\n")))
         (xa-tv-write "tv_x64_data.sexp" (format-sexp (list 'tv-x64-data-v1 (list 'udata udata) (list 'rtdata rtdata))))
-        (xa-emit-raw-ir-gas-to (xa-tv-concat-irs user-irs nil) (cat d "/tv_x64_user.s"))
+        (xa-emit-raw-ir-gas-to (xa-obj-flatten-irs-rev user-irs nil) (cat d "/tv_x64_user.s"))
         (xa-tv-write "tv_x64_img.sexp" (xa-cat5 "(tv-x64-img-v1 (codeend " (str (at parts 2)) ") (dataoff " (str (at parts 3)) (xa-cat5 ") (datasz " (str (at parts 4)) ") (dmemsz " (str (at parts 5)) (xa-cat3 ") " (xa-tv-fmt-symtab (map-keys tbl3) tbl3 (list "(symtab")) ")\n"))))))))
 (def xa-tv-finish-x64-res (res) (!fs !io !try)
   (cond ((and (vecp res) (eq (at res 0) 'tv-x64-pkg)) (let ((inner (at res 1)) (hsrc (at res 2))) (if (stringp hsrc) (xa-tv-write "tv_hmod_src.sexp" hsrc) nil) (xa-tv-dump-x64-img inner) (at inner 1)))
@@ -2833,7 +2832,7 @@
              (ef (xa-tv-fmt-exports exps flm exp-tags nil)) (pfx (if (stringp lib-pfx) lib-pfx "")))
         (xa-tv-dump-obj-meta lmod1 flm top-fn "x86-64" pfx obj-mode ef)
         (xa-tv-write "tv_x64_obj_mir.sexp" (xa-cat5 "(" (xa-be-x64-mir-dump-root) (if o2-p " \"air-obj-o2\" nil\n" " \"air-obj\" nil\n") (xa-air-print-mod lmod1) (xa-cat3 "\n" smir ")\n")))
-        (xa-emit-raw-ir-gas-to (xa-tv-concat-irs u-irs nil) (cat d "/tv_x64_user.s")) (xa-emit-raw-ir-gas-to ncode (cat d "/tv_x64_ncode.s"))
+        (xa-emit-raw-ir-gas-to (xa-obj-flatten-irs-rev u-irs nil) (cat d "/tv_x64_user.s")) (xa-emit-raw-ir-gas-to ncode (cat d "/tv_x64_ncode.s"))
         (xa-tv-write "tv_x64_obj.sexp" (format-sexp (list 'tv-x64-obj-v1 (list 'obj-mode obj-mode) (list 'lib-pfx pfx) (list 'text-sz text-sz) (list 'ncode-sz ncode-sz)
           (list 'u-base u-base) (list 'u-pos u-pos) (list 'rt-base rt-base) (list 'rt-pos rt-pos) (list 'data-sz data-sz) (list 'bss-sz bss-sz) (list 'exports ef) (list 'udata udata) (list 'ndata ndata))))))))
 ;; Wrapper for flat x86-64 ELF64 `--lib` paths (`pure-leaf` and `live`) where `.text` equals `[0, ncode-sz)`.

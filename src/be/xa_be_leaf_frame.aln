@@ -1820,7 +1820,7 @@
                   (a0 (if al-p (xa-be-leaf-rw-arg ins 0) nil))
                   (n (if (and al-p (pairp a0) (eq (car a0) 'imm-i) (numberp (nth 1 a0)) (not (f64p (nth 1 a0))) (>= (nth 1 a0) 1) (<= (nth 1 a0) 2048)) (nth 1 a0) 0)))
              (cond ((and al-p (fx= n 0)) -1)
-                   (t (xa-be-leaf-al-blks bs i (fx+ k 1) (if (fx> n 0) (fx+ tot (xa-be-x64-align-up n 8)) tot))))))))))
+                   (t (xa-be-leaf-al-blks bs i (fx+ k 1) (if (fx> n 0) (fx+ tot (xa-air-ra-align-up n 8)) tot))))))))))
 (def xa-be-leaf-mem-mode (lfn tags ro-names)
   (let ((fmem (xa-be-leaf-mem-ok-p lfn tags)) (al (xa-be-leaf-al-blks (xa-air-fn-blocks lfn) 0 0 0)))
     (cond

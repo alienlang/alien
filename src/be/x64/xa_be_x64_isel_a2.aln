@@ -537,7 +537,7 @@
          (imm-raw-sz (if sz-imm-p (xa-air-v-op-arg1 op-sz) 0))
          (imm-oob (and sz-imm-p (or (< imm-raw-sz 0) (> imm-raw-sz 536870912))))
          (imm-eff-sz (if (and sz-imm-p (not imm-oob))
-                       (let ((a (xa-be-x64-align-up imm-raw-sz 8))) (if (fx< a 8) 8 a))
+                       (let ((a (xa-air-ra-align-up imm-raw-sz 8))) (if (fx< a 8) 8 a))
                        0))
          (const-fast-p (and (not fill-p)
                             sz-imm-p
@@ -2427,13 +2427,6 @@
 ;;; Extended x86-64 BMI1+BMI2 Versioning (`nb <= 400`, `vc >= 6`)
 ;;; ============================================================================
 
-;; True when `ins` is a 64-bit variable-count shift (`l.shl`/`l.shr`/`l.sar` with `'var` shift count).
-(def- xa-be-x64-bm2x-vsh-p (ins) -> bool
-  (let ((op (str (xa-air-inst-op ins))))
-    (and (or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar"))
-         (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
-           (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")
-                (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (cadr as)) 'var))))))
 
 ;; True when `ins` is a 64-bit `l.ctz` eligible for BMI1 `tzcnt`.
 (def- xa-be-x64-bm2x-ctz-p (ins) -> bool
@@ -2449,7 +2442,7 @@
               (and (equal op "l.cpu.has") (pairp (xa-air-inst-args ins))
                    (equal (str (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))) "bmi2")))
         nil
-        (let* ((sv (xa-be-x64-bm2x-vsh-p ins))
+        (let* ((sv (xa-be-x64-bmi2-vshift-p ins))
                (cz (and (not sv) (xa-be-x64-bm2x-ctz-p ins))))
           (xa-be-x64-bm2x-scan-iv iv (fx+ i 1) n (if sv (fx+ vsh 1) vsh) (if (or sv cz) (fx+ vc 1) vc)))))))
 
@@ -2464,29 +2457,19 @@
             (xa-be-x64-bm2x-scan-blks blks (fx+ b 1) nb
               (or has-lp (xa-air-v-has-attr-p at "loop-header")) (car r) (cdr r))))))))
 
-;; Rename dsts of `ds` with suffix `sfx`, returning `(new-ds . sub1)`.
-(def- xa-be-x64-bm2x-rn-ds (ds sfx sub acc)
-  (if (null ds) (cons (reverse acc) sub)
-    (let* ((d (car ds)) (nm (xa-air-v-dst-name d)) (nn (cat nm sfx)))
-      (xa-be-x64-bm2x-rn-ds (cdr ds) sfx (put sub nm (xa-air-vop nn)) (cons (cons nn (cdr d)) acc)))))
 
-;; Rename block params `ps` with suffix `sfx`, returning `(new-ps . sub1)`.
-(def- xa-be-x64-bm2x-rn-ps (ps sfx sub acc)
-  (if (null ps) (cons (reverse acc) sub)
-    (let* ((p (car ps)) (nm (xa-air-v-param-name p)) (nn (cat nm sfx)))
-      (xa-be-x64-bm2x-rn-ps (cdr ps) sfx (put sub nm (xa-air-vop nn)) (cons (cons nn (cdr p)) acc)))))
 
 ;; Collect dst renames for instructions `iv[i..n)` into `vsub`.
 (def- xa-be-x64-bm2x-collect-iv ((iv vec) (i i64) (n i64) sfx vsub)
   (if (fx>= i n) vsub
-    (xa-be-x64-bm2x-collect-iv iv (fx+ i 1) n sfx (cdr (xa-be-x64-bm2x-rn-ds (xa-air-inst-dsts (vec-ref iv i)) sfx vsub nil)))))
+    (xa-be-x64-bm2x-collect-iv iv (fx+ i 1) n sfx (cdr (xa-be-x64-bmi2-rn-ds (xa-air-inst-dsts (vec-ref iv i)) sfx vsub nil)))))
 
 ;; Collect rename maps `(var-sub . blk-sub)` across all blocks `0..nb-1`.
 (def- xa-be-x64-bm2x-collect-rn ((blks vec) (b i64) (nb i64) sfx vsub bsub)
   (if (fx>= b nb) (cons vsub bsub)
     (let* ((blk (vec-ref blks b)) (bn (str (xa-air-blk-name blk)))
            (bsub1 (put bsub bn (cat bn sfx)))
-           (vsub1 (cdr (xa-be-x64-bm2x-rn-ps (xa-air-blk-params blk) sfx vsub nil)))
+           (vsub1 (cdr (xa-be-x64-bmi2-rn-ps (xa-air-blk-params blk) sfx vsub nil)))
            (iv (xa-air-blk-insts blk)))
       (xa-be-x64-bm2x-collect-rn blks (fx+ b 1) nb sfx (xa-be-x64-bm2x-collect-iv iv 0 (vec-len iv) sfx vsub1) bsub1))))
 
@@ -2498,12 +2481,12 @@
 (def- xa-be-x64-bm2x-clone-iv ((iv vec) (i i64) (n i64) sfx vsub bsub acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
     (let* ((ins (vec-ref iv i))
-           (nds (car (xa-be-x64-bm2x-rn-ds (xa-air-inst-dsts ins) sfx (map) nil)))
+           (nds (car (xa-be-x64-bmi2-rn-ds (xa-air-inst-dsts ins) sfx (map) nil)))
            (nas (xa-be-x64-bmi2-rw-ops (xa-air-inst-args ins) vsub bsub nil))
            (fs0 (xa-air-inst-facts ins))
            (fs1 (if (and (pairp fs0) (xa-air-opt-subst-facts-need-p fs0 vsub)) (xa-air-opt-subst-facts fs0 vsub nil) fs0))
            (at0 (xa-air-inst-attrs ins))
-           (at1 (if (or (xa-be-x64-bm2x-vsh-p ins) (xa-be-x64-bm2x-ctz-p ins)) (cons (list 'bmi2 t) at0) at0)))
+           (at1 (if (or (xa-be-x64-bmi2-vshift-p ins) (xa-be-x64-bm2x-ctz-p ins)) (cons (list 'bmi2 t) at0) at0)))
       (xa-be-x64-bm2x-clone-iv iv (fx+ i 1) n sfx vsub bsub
         (cons (xa-air-mk-inst nds (xa-air-inst-op ins) nas fs1 (xa-air-inst-src ins) at1) acc)))))
 
@@ -2511,18 +2494,13 @@
 (def- xa-be-x64-bm2x-clone-blks ((blks vec) (b i64) (nb i64) (base i64) sfx vsub bsub acc)
   (if (fx>= b nb) (reverse acc)
     (let* ((blk (vec-ref blks b)) (bn (get bsub (str (xa-air-blk-name blk))))
-           (nps (xa-air-opt-subst-params (car (xa-be-x64-bm2x-rn-ps (xa-air-blk-params blk) sfx (map) nil)) vsub))
+           (nps (xa-air-opt-subst-params (car (xa-be-x64-bmi2-rn-ps (xa-air-blk-params blk) sfx (map) nil)) vsub))
            (niv (xa-be-x64-bm2x-clone-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) sfx vsub bsub nil))
            (tm (xa-air-blk-term blk))
            (ntm (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm) (xa-be-x64-bmi2-rw-ops (xa-air-term-args tm) vsub bsub nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))))
       (xa-be-x64-bm2x-clone-blks blks (fx+ b 1) nb base sfx vsub bsub
         (cons (xa-air-mk-blk (fx+ base b) bn nps niv ntm (xa-air-blk-attrs blk)) acc)))))
 
-;; Collect SSA vars proven in `[0, 63]` across all cloned blocks `blks[b..nb)`.
-(def- xa-be-x64-bm2x-u63-blks ((blks vec) (b i64) (nb i64) u63)
-  (if (fx>= b nb) u63
-    (let ((iv (xa-air-blk-insts (vec-ref blks b))))
-      (xa-be-x64-bm2x-u63-blks blks (fx+ b 1) nb (xa-be-x64-bmi2-u63-iv-mx iv 0 (vec-len iv) u63)))))
 
 ;; Fusion discards operand hints and regenerates the BMI2 marker. Allow only those and DCE-removable
 ;; effects (none or read); fail closed on semantic or unknown tags, even after a leading `(bmi2 t)`.
@@ -2652,7 +2630,7 @@
 (def- xa-be-x64-bm2x-fuse-bzhi (cln)
   (let* ((bv (xa-air-list-to-vec cln)) (nb (vec-len bv)))
     (if (not (xa-be-x64-bm2x-has-shl1-p bv 0 nb)) cln
-      (let* ((u63 (xa-be-x64-bm2x-u63-blks bv 0 nb (xa-be-x64-u63-seed-blks bv 0 nb (map))))
+      (let* ((u63 (xa-be-x64-bmi2-u63-blks-mx bv 0 nb (xa-be-x64-u63-seed-blks bv 0 nb (map))))
              (em (xa-be-x64-bm2x-build-em bv nb u63)))
         (if (and (fx= (map-len u63) 0) (fx= (map-len em) 0)) cln
           (xa-be-x64-bzhi-drop-masks (xa-be-x64-bzhi-fuse-bv cln bv nb u63 em) u63 em))))))
@@ -2661,7 +2639,7 @@
 (def- xa-be-x64-bm2x-orig-blks ((blks vec) (b i64) (nb i64) (base i64) sfx vsub acc)
   (if (fx>= b nb) (reverse acc)
     (let* ((blk (vec-ref blks b))
-           (ps0 (if (fx= b 0) (car (xa-be-x64-bm2x-rn-ps (xa-air-blk-params blk) sfx (map) nil)) (xa-air-blk-params blk)))
+           (ps0 (if (fx= b 0) (car (xa-be-x64-bmi2-rn-ps (xa-air-blk-params blk) sfx (map) nil)) (xa-air-blk-params blk)))
            (nps (xa-air-opt-subst-params ps0 vsub))
            (niv (xa-air-opt-subst-insts-if-changed (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) vsub))
            (ntm (xa-air-opt-subst-term (xa-air-blk-term blk) vsub)))
@@ -2777,13 +2755,6 @@
       (xa-be-x64-bmi2-s41-rw-blks (cdr cln) s41-m b1-m
         (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) niv ntm (xa-air-blk-attrs blk)) acc)))))
 
-;; Renumber block list `bs` with sequential IDs `id..` into a vector.
-(def- xa-be-x64-bmi2-renum (bs (id i64) acc)
-  (if (null bs) (xa-air-list-to-vec (reverse acc))
-    (let ((b (car bs)))
-      (xa-be-x64-bmi2-renum (cdr bs) (fx+ id 1)
-        (cons (xa-air-mk-blk id (xa-air-blk-name b) (xa-air-blk-params b)
-                (xa-air-blk-insts b) (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
 
 ;; Assemble final BMI2 / BMI2+SSE4.1 / SSE4.1 (2-way or 3-way wide-copy) versioned function, folding `(l.cpu.has sse41)`.
 (def xa-be-x64-bmi2-ver-finish (fn b0ps b0nm b0bm pargs cln orig need-bmi2 need-s41)
@@ -2825,7 +2796,7 @@
                   (xa-append-fast hdr0 (list (xa-air-mk-blk 2 "_a512_disp" nil (xa-air-list-to-vec (list c2)) t2 nil))))))
          (orig-c (xa-be-x64-tag-cold-ver orig nil)) (cln2-c (if wide-p (xa-be-x64-tag-cold-ver cln2 nil) nil))
          (body (if wide-p (xa-append-fast cln1 (xa-append-fast cln2-c orig-c)) (xa-append-fast cln1 orig-c)))
-         (fn1 (xa-air-opt-rebuild-fn fn (xa-be-x64-bmi2-renum (xa-append-fast hdr body) 0 nil))))
+         (fn1 (xa-air-opt-rebuild-fn fn (xa-air-u8fill-renum (xa-append-fast hdr body) 0 nil))))
     (if need-s41 (let ((cfn (xa-be-x64-bmi2-s41-clean fn1))) (if (null cfn) fn cfn)) fn1)))
 
 ;; Extended x86-64 BMI1+BMI2(+SSE4.1+AVX2/AVX-512 wide-copy) hot-loop function versioning (`nb <= 400`, `vsh >= 1`, `vc >= 6`).
@@ -2858,7 +2829,7 @@
               (let* ((sfx (nth 0 sfxs)) (osfx (nth 1 sfxs)) (fsfx (nth 2 sfxs))
                      (rn (xa-be-x64-bm2x-collect-rn blks 0 nb sfx (map) (map)))
                      (pargs (xa-be-x64-bm2x-plist b0ps t nil))
-                     (ovsub (cdr (xa-be-x64-bm2x-rn-ps b0ps osfx (map) nil)))
+                     (ovsub (cdr (xa-be-x64-bmi2-rn-ps b0ps osfx (map) nil)))
                      (b0nm (str (xa-air-blk-name b0)))
                      (need-s41 (not (fx= (fxand (xa-be-x64-bmi2-s41-scan-blks blks 0 nb 0) 1) 0)))
                      (cln1 (xa-be-x64-bm2x-fuse-bzhi (xa-be-x64-bm2x-clone-blks blks 0 nb 1 sfx (car rn) (cdr rn) nil)))

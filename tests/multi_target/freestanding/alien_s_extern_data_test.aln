@@ -565,8 +565,8 @@
          (chk (fx= (at (comp alien "wasm32-none" "-O2" ec f-c o) 0) 0) "extern-c module compiles on wasm32-none")
          (neg-chk (comp alien "x86-64-none" "-O2" ev f-mx o) "cannot be combined with --verify-ir" "neg: extern-data beside extern-c + --verify-ir rejected")
          (neg-chk (comp alien "wasm32-none" "-O2" ec f-mx o) "not supported on wasm32-none" "neg: link-name beside extern-c on wasm32-none rejected")
-         (neg-chk (comp alien "x86-64-windows" "-O2" ec f-c o) "extern-c is not supported on Windows" "neg: extern-c on Windows rejected")
-         (neg-chk (comp alien "x86-64-windows" "-O2" ec f-cb o) "call-fn-ptr is not supported on Windows" "neg: call-fn-ptr on Windows rejected")
+         (chk (fx= (at (comp alien "x86-64-windows" "-O2" ec f-c o) 0) 0) "extern-c module compiles on Win64 with --allow-extern-c")
+         (neg-chk (comp alien "x86-64-windows" "-O2" ec f-cb o) "not supported on Windows COFF targets" "neg: call-fn-ptr on Windows rejected")
          (neg-chk (comp alien "x86-64-none" "-O2" ec f-sy o) "collides" "neg: extern-data and extern-c naming one symbol rejected")
          (neg-chk (comp alien "x86-64-none" "-O2" ec f-ln o) "collides with extern-c symbol" "neg: link-name naming an extern-c symbol rejected"))))
 

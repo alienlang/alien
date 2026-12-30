@@ -128,8 +128,6 @@
 ;; Slice `insts[i..n)` into a new instruction vector.
 (def- xa-xis-slice-insts (insts (i i64) (n i64) acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc)) (xa-xis-slice-insts insts (fx+ i 1) n (cons (vec-ref insts i) acc))))
-;; Build a linear `!map` set of parameter names from parameter list `ps`.
-(def- xa-xis-param-set (ps (m !map)) -> !map (if (null ps) m (xa-xis-param-set (cdr ps) (put m (xa-air-v-param-name (car ps)) t))))
 
 ;; Strip leading entry-parameter `(h.check ...)` guards into parameter facts.
 (def- xa-xis-strip-entry-checks (fn)
@@ -138,7 +136,7 @@
       fn
       (let* ((b0 (vec-ref blks 0)) (insts (xa-air-blk-insts b0)) (ni (vec-len insts))
              (ps (xa-air-fn-params fn))
-             (sc (xa-xis-scan-entry-checks insts 0 ni (xa-xis-param-set ps (map)) (map) (map)))
+             (sc (xa-xis-scan-entry-checks insts 0 ni (xa-air-dm-param-set ps (map)) (map) (map)))
              (k (nth 0 sc)))
         (if (fx= k 0)
           (xa-air-opt-h-inline-fold-one fn)

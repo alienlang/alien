@@ -2437,10 +2437,6 @@
                    (if (or (null vk) (not (xa-air-opt-kb-word-p (cdr vk))) (< (cdr vk) 0) (> (cdr vk) 1024)) nil
                      (xa-air-r8us-hi-acc (car vk) cx (fx+ d 1) (fx+ off (cdr vk))))))
                 (t nil)))))))))
-;; True for binary integer comparison opcodes eligible for loop-invariant unswitching.
-(def- xa-air-r8us-cmp-op-p (op)
-  (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt")
-      (equal op "l.ge") (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")))
 ;; Match constant-index bounds compare against a loop-invariant length: returns `(list min-k-excl len-root pol)` or nil.
 (def- xa-air-r8us-match-ult-c (op a0 a1 dset (h i64) (cx vec))
   (let* ((t0 (xa-air-v-op-tag a0)) (t1 (xa-air-v-op-tag a1))
@@ -2480,7 +2476,7 @@
                (op (xa-air-r8-opstr ins))
                (as (xa-air-inst-args ins))
                (ds (xa-air-inst-dsts ins)))
-          (if (not (and (xa-air-r8us-cmp-op-p op) (fx= (xa-list-len as) 2) (pairp ds) (null (cdr ds))
+          (if (not (and (xa-be-leaf-iv-cmp-op-p op) (fx= (xa-list-len as) 2) (pairp ds) (null (cdr ds))
                         (equal (str (xa-air-v-param-type (car ds))) "b1")))
             (xa-air-r8us-scan-body bids (fx+ i 1) hd cx ms)
             (let* ((h (car hd))

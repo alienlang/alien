@@ -1197,9 +1197,11 @@ hash-map indexing:
     `b` (`bool`). A slice is `ii`, and an empty list is `-`. `<ret>` uses the same letters, plus `v` for `void` in Phase W2.
     `<h16>` is the expected companion digest, 16 hexadecimal digits. Count-only entries are rejected on Win64.
   - **Phase W2 formats:**
-    - `--allow-extern-c <sym>:win64:<slots>:<ret>[:stack=<bytes>]`. A trailing `+` in `<slots>` marks a variadic function,
-      and the letters before it are the fixed parameters. C functions have no companion, so there is no digest. `stack=`
-      is an optional trusted bound for everything below the call, including callbacks.
+    - `--extern-c-win64 SYM:SLOTS:RET`, beside the plain `--allow-extern-c` flag, is the form that shipped. `SLOTS` codes
+      at most 16 positional arguments (`i`, `I`/`U`, `s`/`d`, `h` for `c-ptr`, `pW` for a read-only pointer to `W` bytes,
+      and `mW` for an output, or `-` for none), and `RET` is `v` or one of those codes. Variadics and callbacks have no
+      Win64 lowering, so there's no trailing `+` and no trusted `stack=` bound. C functions have no companion, so
+      there's no digest either.
     - `--allow-extern-object <sym>:win64:<size>:<align>:<ro|mut>:<h16>`. The digest covers the full field layout, so two
       layouts with equal size and alignment are still told apart.
   - **Trap policy: `--trap-mode <inline|extern|sym:NAME>`** is a new verifier flag with the compiler's meaning and the

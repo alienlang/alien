@@ -2353,12 +2353,14 @@
 ;; (with exact byte-size AND RA-spill-increase abort guards). Returns `(list lmod' leaves' compiled-res)`. `lmod0` is `lmodr` with
 ;; its AVX2 guards checked and `vzeroupper` placed. Only `lmodr` is inlined: a `vzeroupper` that came along with a callee would
 ;; destroy the 256-bit values that later passes keep live across it. `lmod0` compiles first, so its CPU-feature audit sees every
-;; contract call before inlining removes it.
+;; contract call before inlining removes it. `--allow-extern-c` still bars inlining everywhere except a Windows COFF
+;; module with no `extern-c` declaration, which keeps the code it had before that flag reached Windows: a callback
+;; module on another target declares no `extern-c` either, and inlining one loses its callback signature evidence.
 (def xa-fs-p3-compile-with-inline (lmodr lmod0 leaves0 priv-m cfg ro-raw ro-pack is-wasm o2-p opt-size allow-fp trap-mode trap-sym addr-set hb-src-p ext-recs ext-cfg ext-leaves ext-set)
   (let* ((allow-br (vec-ref cfg 35))
          (tsan-p (and (fx> (vec-len cfg) 42) (vec-ref cfg 42)))
          (allow-fp-w (if (and (fx> (vec-len cfg) 43) (vec-ref cfg 43)) (cons allow-fp t) allow-fp))
-         (inl (if (and opt-size (not (car ext-cfg))) (xa-air-opt-l-inline-fs-mod lmodr leaves0 addr-set opt-size (cond (is-wasm 'wasm) ((vec-ref cfg 2) 'x64) (t 'a64))) (list lmod0 leaves0 nil)))
+         (inl (if (and opt-size (or (not (car ext-cfg)) (and (xa-w64-td-p (vec-ref cfg 0)) (null ext-recs)))) (xa-air-opt-l-inline-fs-mod lmodr leaves0 addr-set opt-size (cond (is-wasm 'wasm) ((vec-ref cfg 2) 'x64) (t 'a64))) (list lmod0 leaves0 nil)))
          (lmod1 (nth 0 inl)) (leaves1 (nth 1 inl)) (did-inl (nth 2 inl)))
     (if (not did-inl)
       (list lmod0 leaves0

@@ -40,7 +40,7 @@
            (li (nth 1 items)))
       (if (and (fx= (car li) 0)
                (fx= (xa-lookup-label (nth 1 li) (cdr p1)) 8)
-               (fx= (car p1) (fx+ 8 (xa-be-x64-align-up (fx+ n 1) 8))))
+               (fx= (car p1) (fx+ 8 (xa-air-ra-align-up (fx+ n 1) 8))))
         (xa-be-x64-raw-str-align-ok-p (fx- n 1))
         nil))))
 

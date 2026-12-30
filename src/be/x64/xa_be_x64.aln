@@ -29,12 +29,6 @@
 ;; Check whether a signed integer fits in x86-64's sign-extended imm32/disp32
 ;; encoding window ([-2^31, 2^31 - 1]) for compact ALU and memory forms.
 (def xa-be-x64-i32-fits (n) (and (>= n -2147483648) (<= n 2147483647)))
-;; Round a non-negative byte size up to the next multiple of the alignment
-;; boundary for stack frames, SIMD spill slots, and static data objects.
-(def xa-be-x64-align-up ((n i64) (align i64)) -> i64
-  (if (or (fx<= align 1) (fx<= n 0))
-    (if (fx< n 0) 0 n)
-    (let ((rem (fxmod n align))) (if (fx= rem 0) n (fx+ n (fx- align rem))))))
 ;; Return the larger of two fixnums; used when sizing per-function staging slots.
 (def xa-be-x64-max2 ((a i64) (b i64)) -> i64 (if (fx>= a b) a b))
 ;; Structural membership predicate over a list; used to avoid forbidden scratch
@@ -768,9 +762,9 @@
          ;; Allocate 16B SIMD slots next (aligned up to 16)
          (pos-after-16
            (if (fx> n16 0)
-             (let ((first16 (xa-be-x64-align-up pos-after-saved 16))) (fx+ first16 (fx* 16 n16)))
+             (let ((first16 (xa-air-ra-align-up pos-after-saved 16))) (fx+ first16 (fx* 16 n16)))
              pos-after-saved))
-         ((rmap0 !map) (if (fx> n16 0) (xa-be-x64-map-16b-slots s16 (xa-be-x64-align-up pos-after-saved 16) (map)) (map)))
+         ((rmap0 !map) (if (fx> n16 0) (xa-be-x64-map-16b-slots s16 (xa-air-ra-align-up pos-after-saved 16) (map)) (map)))
          ;; Scalar 8B raw slots
          (rmap1 (xa-be-x64-map-8b-slots s8 pos-after-16 rmap0))
          (pos-after-8 (fx+ pos-after-16 (fx* 8 n8)))
@@ -782,14 +776,14 @@
                        (map-fold (lambda (acc _k ent) (or acc (and (pairp ent) (pairp (cdr ent)) (fx>= (xa-be-x64-v-bytes (cadr ent)) 64))))
                          nil valtbl)))
          (tmp-sz (if has-zmm 112 64))
-         (tmp-base (xa-be-x64-align-up pos-after-prof 16))
+         (tmp-base (xa-air-ra-align-up pos-after-prof 16))
          (tmp0-off (fx- 0 (fx+ tmp-base 16)))
          (tmp1-off (fx- 0 (fx+ tmp-base 32)))
          (tmp2-off (fx- 0 (fx+ tmp-base 48)))
          (tmp3-off (fx- 0 (fx+ tmp-base tmp-sz)))
          ;; Stack-allocated raw scratch buffers (l.alloca) below tmp0..tmp3, 16B aligned
-         (alloca-start-pos (xa-be-x64-align-up (fx+ tmp-base tmp-sz) 16))
-         (alloca-end-pos (xa-be-x64-align-up (fx+ alloca-start-pos total-alloca-bytes) 16))
+         (alloca-start-pos (xa-air-ra-align-up (fx+ tmp-base tmp-sz) 16))
+         (alloca-end-pos (xa-air-ra-align-up (fx+ alloca-start-pos total-alloca-bytes) 16))
          (alloca-base-rbp-off (if has-alloca (fx- 0 alloca-end-pos) 0))
          (al-req (if (and has-alloca (mapp alloca-offs-map) (numberp (get alloca-offs-map 'align))) (get alloca-offs-map 'align) 16))
          (t2-pad (if (and (fx> al-req 16) (fx> t2-out 0)) (xa-air-ra-align-up t2-out al-req) t2-out))
@@ -797,7 +791,7 @@
            (cond
              (frameless-p 0)
              (has-alloca (fx+ alloca-end-pos t2-pad))
-             (t (fx+ (xa-be-x64-align-up (fx+ tmp-base tmp-sz) 16) t2-out))))
+             (t (fx+ (xa-air-ra-align-up (fx+ tmp-base tmp-sz) 16) t2-out))))
          (raw-sub (if frameless-p 0 (fx- total-below top-used)))
          (xloc-v (xa-be-x64-build-xloc-vec vregs (fx- nv 1) (vec-ref rscan 2) rmap1 tmp0-off tmp1-off nil))
          (xloc-map (if (null xloc-v) (xa-be-x64-build-xloc-map vregs 0 nv loc-map rmap1 tmp0-off tmp1-off (map)) xloc-v))
@@ -1325,7 +1319,7 @@
       (xa-cmod-emit-data (list 50))
       (xa-cmod-emit-data (list 0 lbl))
       (xa-cmod-emit-data (list 48 payload))
-      (xa-cmod-emit-data (list 49 (fx- (xa-be-x64-align-up (fx+ n 1) 8) n))))))
+      (xa-cmod-emit-data (list 49 (fx- (xa-air-ra-align-up (fx+ n 1) 8) n))))))
 ;; Pack a list of byte values little-endian into 64-bit data words in the module data section.
 (def xa-be-x64-emit-byte-list-data (xs cm)
   (if (null xs)
@@ -1373,7 +1367,7 @@
          (xs (if (null payload) nil (xa-be-x64-vec-to-list payload))) (n (xa-list-len xs))
          (knum (cond ((equal kind "u8-vec") 248) ((equal kind "i32-vec") 184) (t 136)))
          (eb (cond ((equal kind "u8-vec") 1) ((equal kind "i32-vec") 4) (t 8)))
-         (hdr (+ knum (* (xa-be-x64-align-up (+ 16 (* n eb)) 8) 256)))
+         (hdr (+ knum (* (xa-air-ra-align-up (+ 16 (* n eb)) 8) 256)))
          (cm1 (->> (nth 2 st1) (xa-cmod-emit-data (list 50)) (xa-cmod-emit-data (list 0 lbl))
                 (xa-cmod-emit-data (list 46 hdr)) (xa-cmod-emit-data (list 46 n)))))
     (->> (cond ((equal kind "u8-vec") (xa-be-x64-emit-byte-list-data xs cm1))
@@ -1478,7 +1472,7 @@
                          (st1 (cdr lp))
                          (bs (xa-be-x64-vec-to-list payload))
                          (n (xa-list-len bs))
-                         (aligned (xa-be-x64-align-up (+ 17 n) 8))
+                         (aligned (xa-air-ra-align-up (+ 17 n) 8))
                          (hdr (+ 16 (* aligned 256)))
                          (cm0 (->> (nth 2 st1)
                                 (xa-cmod-emit-data (list 50))
@@ -2600,7 +2594,7 @@
             (xa-air-opt-rebuild-fn-bi fn sblks1 (xa-air-fn-blkidx fn))))))))
 
 ;; True when `ins` is a 64-bit variable-count shift (`l.shl`/`l.shr`/`l.sar` with non-immediate shift count).
-(def- xa-be-x64-bmi2-vshift-p (ins) -> bool
+(def xa-be-x64-bmi2-vshift-p (ins) -> bool
   (let ((op (str (xa-air-inst-op ins))))
     (and (or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar"))
          (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
@@ -2673,13 +2667,13 @@
           (xa-be-x64-bmi2-loop-mul-sum mbs lset 0))))))
 
 ;; Rename dsts of `ds` with suffix `sfx`, returning `(new-ds . sub1)`.
-(def- xa-be-x64-bmi2-rn-ds (ds sfx sub acc)
+(def xa-be-x64-bmi2-rn-ds (ds sfx sub acc)
   (if (null ds) (cons (reverse acc) sub)
     (let* ((d (car ds)) (nm (xa-air-v-dst-name d)) (nn (cat nm sfx)))
       (xa-be-x64-bmi2-rn-ds (cdr ds) sfx (put sub nm (xa-air-vop nn)) (cons (cons nn (cdr d)) acc)))))
 
 ;; Rename block params `ps` with suffix `sfx`, returning `(new-ps . sub1)`.
-(def- xa-be-x64-bmi2-rn-ps (ps sfx sub acc)
+(def xa-be-x64-bmi2-rn-ps (ps sfx sub acc)
   (if (null ps) (cons (reverse acc) sub)
     (let* ((p (car ps)) (nm (xa-air-v-param-name p)) (nn (cat nm sfx)))
       (xa-be-x64-bmi2-rn-ps (cdr ps) sfx (put sub nm (xa-air-vop nn)) (cons (cons nn (cdr p)) acc)))))
@@ -2715,12 +2709,6 @@
                 (t (xa-air-opt-subst-op o vsub)))
           acc)))))
 
-;; True when no renamed key in `ks` (`k + sfx`) collides with `tbl` or `other`.
-(def- xa-be-x64-bmi2-sfx-ok-p (ks sfx tbl other) -> bool
-  (cond
-    ((null ks) t)
-    ((let ((nn (cat (car ks) sfx))) (or (has tbl nn) (and (not (null other)) (has other nn)))) nil)
-    (t (xa-be-x64-bmi2-sfx-ok-p (cdr ks) sfx tbl other))))
 
 ;; Pick a collision-free `(sfx . osfx)` against `vt` and `bi` (returns `nil` after 8 attempts).
 ;; Collect param names of `ps` into a list.

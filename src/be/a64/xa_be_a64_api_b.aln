@@ -2060,7 +2060,7 @@
          " rt_prim_oob rt_prim_oob_val rt_div_zero rt_fx_ovf rt_err_i64raw_ovf rt_err_type rt_err_match_arity rt_err_match_fail rt_err_pair rt_err_not_num rt_err_i64_val rt_err_arity rt_sb_stack_err rt_sb_cap_err rt_sandbox_fuel_err rt_gc_oom ")))
 
 ;; Narrow `ret` exit-live from `x0..x7` (`536346879`) to `x0` only (`536346625`) for single-return `no-tc` functions.
-(def- xa-be-a64-pp-fix-ret-live (rblks acc)
+(def xa-be-a64-pp-fix-ret-live (rblks acc)
   (if (null rblks)
     (reverse acc)
     (let ((b (car rblks)))

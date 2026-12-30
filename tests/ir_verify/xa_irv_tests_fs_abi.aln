@@ -706,9 +706,124 @@
           (list "x64-neg-raw-rt-tail-extern-c" "x64" tail rt-ec nil
             "[x64-alien-s MIR] xfn:raw_rt_tail@1: raw Alien-S forbids instruction (7 \"rt_b_not\")"))))
 
+;; Win64 soundness rows: indexed `pp` with `m8`, `p0` at a slot end, zero-length borrows of the second of two adjacent
+;; buffers, `xab` escape that kills only the escaped object and survives a later call, an unknown stack offset failing
+;; closed, and `tier2-v1` evidence keeping `--allow-extern-leaf` imports apart from C functions.
+(def- xav-win64-sound-selftest () -> str
+  (let* ((regs (lambda (x) -> vec (vec x x x x x x x x x x x x x x x x)))
+         (cx (lambda ((os list)) -> vec (vec (vec "xfn:f" (vec) nil 100 nil 0 nil nil nil os (map)) (map))))
+         (one (funcall cx (list (cons 100 (cons 116 116)))))
+         ;; Two buffers with no gap: the second starts exactly where the first ends.
+         (two (funcall cx (list (cons 100 (cons 116 116)) (cons 116 (cons 132 132)))))
+         (st (lambda (x) -> vec (vec (funcall regs x) 0 (map) 31)))
+         (e-pp (xaw-args (funcall st (vec 'pp 0)) one (list (list 'out 8)) 0))
+         (e-p0 (xaw-args (funcall st (vec 'sp 116)) one (list (list 'ptr 0)) 0))
+         (e-ok (xaw-args (funcall st (vec 'sp 100)) one (list (list 'ptr 8)) 0))
+         (e-mid (xaw-args (funcall st (vec 'sp 108)) one (list (list 'out 8)) 0))
+         ;; A `(ptr void)` and a slice of computed length, each naming the second buffer, plus one past that buffer.
+         (e-void (xaw-args (funcall st (vec 'sp 116)) two (list (list 'ptr 0)) 0))
+         (e-slice (xaw-args (funcall st (vec 'sp 116)) two (list (list 'slice 1)) 0))
+         (e-past (xaw-args (funcall st (vec 'sp 132)) two (list (list 'ptr 0)) 0))
+         (e-int (xaw-args (funcall st 1) one (list (list 'out 4)) 0))
+         (e-null (xaw-args (funcall st (vec 'k 0)) one (list (list 'out 4)) 0))
+         (small (funcall cx (list (cons 100 (cons 104 104)))))
+         (pp-st (vec (put (funcall regs 1) 1 (vec 'pp 0)) 0 (map) 31))
+         (e-wide (xaw-mem-step pp-st small '(44 0 1 2 0) (xaw-mem '(44 0 1 2 0))))
+         (e-fits (xaw-mem-step pp-st small '(42 0 1 2 0) (xaw-mem '(42 0 1 2 0))))
+         (xs (list (list 3 4 0 7) (list 3 4 8 7) (list 9 "imp7")))
+         (imp (vec (list 'i 'i 'i 'i 'i 'i 'i) (list 'i)))
+         (cs (xaw-cs xs 0 nil nil (map "imp7" imp)))
+         (has-imp (and (pairp cs) (equal (nth 1 (car cs)) "imp7") (not (xaw-c-sig-p imp)) (xaw-c-sig-p (vec (list 'i) (list 'i) t "i"))))
+         (st-h1 (vec (map 7 (vec 4 -16) 4 (vec 4 nil)) (map) nil nil 0 0))
+         (g-h1 (vec (list) (map) 0 t "f" (map) (map) nil 0 (vec (list (list -32 0))) (vec (map "c1" 1575424) nil nil nil)))
+         (ks-h1 (xab-c-kill st-h1 "c1" g-h1 0))
+         (esc-h1 (cdr (xab-after-call st-h1 nil "c1" g-h1 0)))
+         ;; The buffer is [-96, -80). An `i32` result sits at -40 and a `u32` one at -32, both outside it.
+         (g-m1 (vec (list) (map) 0 t "f" (map) (map) nil 0 (vec (list (list -96 -80 -80)))
+                 (vec (cdr (xav-parse-extc-fp-args "cv=0:0:1:i,cg=0:0:1:i" nil)) nil nil nil)))
+         (st-m1 (vec (map 7 (vec 4 -96) 4 (vec 4 -128)) (map -96 (xav-sd-k 0) -40 (xab-range "i32") -32 (xab-range "u32")) nil nil 0 0))
+         (a1 (xab-after-call st-m1 nil "cv" g-m1 0))
+         ;; Store zero into the buffer again, then make an unrelated C call: C kept the address, so it may write it again.
+         (a2 (xab-after-call (xav-sd-slots (car a1) (put (at (car a1) 1) -96 (xav-sd-k 0))) (cdr a1) "cg" g-m1 1))
+         (kept (lambda ((a pair)) -> bool (and (not (has (at (car a) 1) -96))
+                                                (equal (get-or (at (car a) 1) -40 nil) (xab-range "i32"))
+                                                (equal (get-or (at (car a) 1) -32 nil) (xab-range "u32"))))))
+    (cond
+      ((null e-pp) "C1 pp m8 was not refused")
+      ((null e-p0) "C1 p0 at slot end was not refused")
+      ((not (null e-ok)) (cat "C1 valid sp ptr was refused: " (str e-ok)))
+      ((not (null e-mid)) (cat "C1 valid sp out was refused: " (str e-mid)))
+      ((not (null e-void)) (cat "M3 (ptr void) to the second adjacent buffer was refused: " (str e-void)))
+      ((not (null e-slice)) (cat "M3 computed-length slice of the second adjacent buffer was refused: " (str e-slice)))
+      ((null e-past) "M3 p0 one past the second adjacent buffer was not refused")
+      ((null e-int) "a plain integer passed as an output pointer")
+      ((not (null e-null)) "null was refused as an output pointer")
+      ((not (stringp e-wide)) "an indexed access wider than its object was not refused")
+      ((stringp e-fits) "an indexed access that fits its object was refused")
+      ((not (eq ks-h1 'all)) "H1 unknown stack offset did not fail closed")
+      ((not (eq esc-h1 'all)) "H1 frame escape not recorded across C calls")
+      ((not (funcall kept a1)) "M1 a C call kept its buffer or discarded an unrelated i32/u32 spill slot")
+      ((not (funcall kept a2)) "M1 a later C call kept a rewritten escaped buffer or discarded an unrelated i32/u32 spill slot")
+      ((not has-imp) "H2 extern-leaf call missing from tier2-v1 evidence, or an import looks like a C function")
+      (t ""))))
+
+;; Escape sets through the walk and its joins, on forged MIR. Each program gives C the buffer at [-96, -80), writes
+;; zero into that buffer again, makes an unrelated C call, and returns the buffer as an `i32`. C may have kept the
+;; address, so every program that escapes the buffer must fail; dropping the set at a call, an ordinary step, a
+;; label, or either branch edge, or failing to join it where paths meet, makes one of them pass instead. The clean
+;; twin shows the shape itself is fine, and the direct joins pin both arrival orders plus the work a grown set adds
+;; when the state itself hasn't moved.
+(def- xav-win64-esc-selftest () -> str
+  (let* ((st (vec (map 4 (vec 4 -128)) (map) nil nil 0 0))
+         (run (lambda ((ins list)) -> any
+                (let* ((ix (xav-sd-index ins t 0 (map) (map)))
+                       (g (vec (car ix) (cdr ix) (map-len (car ix)) t "f" (map "xfn:helper" (cons "xx" nil) "xfn:helper7" (cons "xxxxxxx" nil)) (map "imp" 2) "i32" 1
+                               (vec (list (list -96 -80 -80) (list -80 -64 -64)))
+                               (vec (cdr (xav-parse-extc-fp-args "cv=0:0:1:i,cg=0:0:1:i" nil)) nil nil nil))))
+                  (xab-run g (vec (put (map) 0 (cons st nil)) (map) '(0))))))
+         ;; Rewrite the buffer, call C about something else, and return the buffer without extending it.
+         (tl '((4 0 0) (3 4 32 0) (4 7 1) (9 "cg") (2 0 4 32) (21)))
+         (cv '((14 7 4 32) (9 "cv")))
+         (bad (lambda ((ins list)) -> bool
+                (let ((e (funcall run ins))) (and (stringp e) (fx>= (string-find e "not sign-extended from i32" 0) 0)))))
+         (a (list (cons -96 -80))) (b (list (cons -80 -64)))
+         (w0 (vec (map) (map) nil))
+         (both (lambda ((e any)) -> bool (and (pairp e) (not (null (member (car a) e))) (not (null (member (car b) e))))))
+         (j1 (cdr (get (at (xab-flow 5 st b (xab-flow 5 st a w0)) 0) 5)))
+         (j2 (cdr (get (at (xab-flow 5 st a (xab-flow 5 st b w0)) 0) 5)))
+         ;; The state at the label doesn't move here, so only the grown escape set can put it back on the worklist.
+         (w1 (xab-flow 5 st nil w0))
+         (w2 (xab-flow 5 st a (vec (at w1 0) (at w1 1) nil))))
+    (cond
+      ((not (null (funcall run tl))) "escape clean twin was refused")
+      ((not (funcall bad (append cv tl))) "escape dropped at a call or an ordinary step")
+      ((not (funcall bad (append cv (cons '(0 1) tl)))) "escape dropped at a label")
+      ((not (funcall bad (append cv (append '((28 6 6) (5 "e" 2) (4 0 0) (21) (0 2)) tl)))) "escape dropped on a taken branch")
+      ((not (funcall bad (append cv (append (cons '(28 6 6) (cons '(5 "e" 3) tl)) '((0 3) (4 0 0) (21)))))) "escape dropped on a fall-through branch")
+      ((not (funcall bad (append '((28 6 6) (5 "e" 2)) (append cv (cons '(0 2) tl))))) "escape not joined where a clean and an escaped path meet")
+      ((not (funcall bad (append '((28 6 6) (5 "e" 3) (0 2)) (append tl (append '((0 3)) (append cv '((8 2)))))))) "escape not joined on a back edge")
+      ;; A helper or an import may hand the buffer to C, and an unknown callee may read any stack word.
+      ((not (funcall bad (append '((14 7 4 32) (4 6 16) (9 "xfn:helper")) tl))) "escape through a module helper was kept")
+      ((not (funcall bad (append '((4 0 0) (3 4 32 0) (14 7 4 32) (4 6 16) (9 "xfn:helper") (2 0 4 32) (21)) nil))) "a helper call kept the buffer it received")
+      ((not (funcall bad (append '((14 7 4 32) (4 6 16) (9 "imp")) tl))) "escape through an extern-leaf import was kept")
+      ((not (funcall bad (append '((14 0 4 32) (3 4 0 0) (9 "xfn:helper7")) tl))) "escape in a helper stack argument was kept")
+      ((not (funcall bad (append '((9 "mystery")) tl))) "an unknown callee didn't cost the whole frame")
+      ;; C may return the escaped buffer, so a store through an untracked address may write it again.
+      ((not (funcall bad (append cv '((4 0 0) (3 4 32 0) (4 1 -1) (136 3 4 1) (2 0 4 32) (21))))) "an untracked base store kept an escaped buffer")
+      ((not (funcall bad (append cv '((4 0 0) (3 4 32 0) (4 1 -1) (43 3 6 1 4) (2 0 4 32) (21))))) "an untracked indexed store kept an escaped buffer")
+      ((not (funcall bad (append cv '((4 0 0) (3 4 32 0) (54) (2 0 4 32) (21))))) "a string store kept an escaped buffer")
+      ((not (funcall both j1)) "xab-flow lost an escaped object, first path first")
+      ((not (funcall both j2)) "xab-flow lost an escaped object, second path first")
+      ((not (eq (cdr (get (at (xab-flow 5 st 'all (xab-flow 5 st a w0)) 0) 5)) 'all)) "xab-flow narrowed a whole-frame escape")
+      ((not (equal (at w2 2) '(5))) "xab-flow didn't requeue a label whose escape set alone had grown")
+      (t ""))))
+
 ;; Self-test suite verifying positive and forged-MIR negative `extern-c` checks on both x86-64 and AArch64.
 (def xav-extc-selftests () -> (pair bool str)
-  (let* ((rt-s (xav-make-rt-tables-opts t))
+  (let ((we (let ((e (xav-win64-esc-selftest))) (if (equal e "") (xav-win64-sound-selftest) e))))
+    (if (not (equal we ""))
+      (cons nil we)
+      (let* ((rt-s (xav-make-rt-tables-opts t))
          (rt-ec (xav-rt-with-allow-extern-c rt-s))
          (rt-ec-fp (xav-rt-with-allow-fp-simd rt-ec))
          (rt-fp-sc (xav-rt-with-extc-fps rt-ec-fp (put (map) "c_mix_f64" t))) (rt-int (xav-rt-with-extc-fp-args rt-ec (map "c_add_one" 33554432)))
@@ -737,6 +852,14 @@
                                  '(ev 1 (air-fn "bx") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))))
                          '(extern-c ("c_mix_f64" 966 0 1 0)))))
          (x64-neg-fp-arg (xav-extc-x-fixture "xfn:fpa" '((1 7 5) (9 "c_add_one")) "c_add_one" t))
+         ;; The forged compact caller: `push r12; mov r12, rdi; call cf; mov rax, r12; pop r12; ret`, with
+         ;; `--extern-c-scalar cf` and cf's exact argument count. Dropping every non-module callee from the
+         ;; no-heap-regs call graph made this verify, because nothing was left to disqualify the borrow.
+         (rt-cf (xav-rt-with-extc-fp-args (xav-rt-with-extc-scalars rt-ec (map "cf" t)) (cdr (xav-parse-extc-fp-args "cf=0:0:1:i" nil))))
+         (x64-neg-nhr-c '(xa-air-mir-dump-v2 "x64-alien-s" nil nil
+                           (("xfn:f" 0 24 t ((0 "xfn:f") (18 12) (1 12 7) (9 "cf") (1 0 12) (19 12) (21))
+                             nil (ev 1 (air-fn "f") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))))
+                           (extern-c ("cf" 128 0 1 0))))
          (a64-pos (xav-extc-a-fixture "caller" '((movz 0 42 0)) "c_add_one" nil "c_add_one" t))
          (a64-pos-fp (xav-extc-a-fixture "fpcaller" nil "c_mix_f64" '((fmov-xd 0 0)) '("c_mix_f64" 255 0 2) t))
          (a64-neg-fp-ptr (xav-extc-a-fixture "fpcaller" nil "c_mix_f64" '((fmov-xd 0 0)) '("c_mix_f64" 255 0 0) t))
@@ -773,6 +896,7 @@
         (list "x64-neg-dead-xmm-restored-use" "x64" (funcall x64-borrow 24 nil '(96 5 -16 14) '((80 0 14))) rt-ec-fp nil "call-clobbered XMM register xmm14")
         (list "x64-neg-dead-xmm-store" "x64" (funcall x64-borrow 24 nil '(96 4 0 14) '((4 0 0))) rt-ec-fp nil "call-clobbered XMM register xmm14")
         (list "x64-neg-fp-arg" "x64" x64-neg-fp-arg rt-ec nil "non-alloca frame")
+        (list "x64-neg-unframed-r12-extern-c" "x64" x64-neg-nhr-c rt-cf nil "R4 violation: unframed push of heap register")
         (list "a64-pos" "a64" a64-pos rt-int t "")
         (list "a64-pos-fp" "a64" a64-pos-fp rt-fp-sc t "")
         (list "a64-neg-fp-untrusted" "a64" a64-pos-fp rt-ec-fp nil "call-clobbered NEON/FP register v0")
@@ -784,9 +908,8 @@
         (list "a64-neg-isr" "a64" a64-neg-isr rt-ec nil "isr")
         (list "a64-neg-neon" "a64" a64-neg-neon rt-ec-fp nil "call-clobbered NEON/FP")
         (list "a64-neg-q8" "a64" a64-neg-q8 rt-ec-fp nil "upper 64 bits")
-        (list "a64-neg-fp-arg" "a64" a64-neg-fp-arg rt-ec nil "non-alloca frame")) (append (xav-extc-raw-policy-rows rt-s rt-ec)
-              (append (xav-extc-form-rows) (append (xav-extc-lane-rows) (append (xav-ln-rows) (xav-extc-r0-rows)))))))
-      0)))
+        (list "a64-neg-fp-arg" "a64" a64-neg-fp-arg rt-ec nil "non-alloca frame")) (append (xav-extc-raw-policy-rows rt-s rt-ec) (append (xav-extc-form-rows) (append (xav-extc-lane-rows) (append (xav-ln-rows) (xav-extc-r0-rows)))))))
+      0)))))
 
 ;; Reserved prefixes, `:variadic` markers, `al`, and extra call forms `v@k` of the `extern-c` trailer.
 (def- xav-extc-form-rows () -> list

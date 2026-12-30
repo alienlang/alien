@@ -112,7 +112,8 @@
     (print "                            bit i of :bM lets GPR argument i take a :borrowed slice or (ptr S), e.g. sym:b1)")
     (print "  --allow-extern-object <s> Authorize external objects / linker symbols (<sym:size:align[:mut][:linker],...>, repeatable)")
     (print "  --emit-leaf-sigs          Emit hidden zero-size xa_leafsig_* link-time ABI companion symbols on public defs (--out-obj only)")
-    (print "  --allow-extern-c          Permit opt-in zero-GC (extern-c ...) declarations, (leaf-addr ...), and (call-fn-ptr ...) C callbacks (--out-obj only, not on Windows),")
+    (print "  --allow-extern-c          Permit opt-in zero-GC (extern-c ...) declarations (--out-obj only), including verified Win64 COFF calls of at")
+    (print "                            most 16 scalar or pointer arguments, and (leaf-addr ...) / (call-fn-ptr ...) C callbacks off Windows,")
     (print "                            and C/host FFI (--out-obj only): extern-data/extern-addr on every object target, wasm32-none")
     (print "                            included (:weak is wasm32-none only), and (attrs (link-name ...)) on native targets;")
     (print "                            neither form combines with --verify-ir, used or not")
@@ -419,8 +420,6 @@
       ((and (not wasm-none-p) (not (null (get opts "allow-weak")))) "--allow-weak requires --target wasm32-none")
       ((and wasm-none-p (not (null (get opts "allow-extern-object-rev")))) "--allow-extern-object is not supported on wasm32-none")
       ((and wasm-none-p (get opts "emit-leaf-sigs")) "--emit-leaf-sigs is not supported on wasm32-none")
-      ((and (get opts "allow-extern-c") (get opts "verify-ir") (xac-windows-target-p opts))
-       "--allow-extern-c cannot be combined with --verify-ir on Windows targets (split verified kernels from host bridge .o)")
       ((and (not has-obj) (get opts "emit-leaf-sigs")) "--emit-leaf-sigs requires --out-obj")
       ((not (null al-err)) al-err)
       ((and (not fs-none-p) (get opts "allow-priv-isa")) "--allow-priv-isa requires a *-none freestanding target")
@@ -1614,6 +1613,38 @@
          (xac-fs-push-extc-scalars (cdr forms) is-a64 apple-a64 (put seen (car el) 1) (cons (car el) (cons "--extern-c-fp" acc))))
         (t (xac-fs-push-extc-scalars (cdr forms) is-a64 apple-a64 seen acc))))))
 
+;; Policy code of one Windows `extern-c` type, or nil for a type the compiler refuses. Returning nil matters: the driver
+;; must never invent a letter for a declaration that has no lowering.
+(def- xac-fs-w64-c-ty ((ty any) (ret-p bool)) -> any
+  (cond
+    ((and ret-p (eq ty 'void)) "v") ((or (eq ty 'i64) (eq ty 'u64)) "i") ((eq ty 'i32) "I") ((eq ty 'u32) "U")
+    ((eq ty 'f32) "s") ((eq ty 'f64) "d") ((eq ty 'c-ptr) "h")
+    ((and (pairp ty) (eq (car ty) 'ptr) (or (fx= (len ty) 2) (and (fx= (len ty) 3) (eq (nth 2 ty) 'mut))))
+     (let ((w (case (nth 1 ty) ((u8) "1") ((u16) "2") ((u32 i32 f32) "4") ((u64 i64 f64) "8") ((void) "0") (else nil))))
+       (cond ((null w) nil) ((and (equal w "0") (fx= (len ty) 3)) "h") (t (cat (if (fx= (len ty) 3) "m" "p") w)))))
+    (t nil)))
+;; Slot codes of parameters `ps`, or nil when one has no Windows code.
+(def- xac-fs-w64-c-ps ((ps any) (acc str)) -> any
+  (cond ((null ps) (if (equal acc "") "-" acc))
+        ((not (pairp ps)) nil)
+        (t (let ((c (and (pairp (car ps)) (pairp (cdr (car ps))) (xac-fs-w64-c-ty (nth 1 (car ps)) nil))))
+             (if (null c) nil (xac-fs-w64-c-ps (cdr ps) (cat acc c)))))))
+;; `SYM:SLOTS:RET` for one supported Windows declaration, or nil.
+(def- xac-fs-w64-c-one ((f any)) -> any
+  (let ((ec (xac-fs-extc-info f nil nil)))
+    (if (or (null ec) (fx> (nth 4 ec) 0)) nil
+      (let* ((ps (nth (if (stringp (nth 2 f)) 3 2) f)) (sl (xac-fs-w64-c-ps ps "")) (r (xac-fs-w64-c-ty (nth 1 ec) t)))
+        (if (or (null sl) (null r) (fx> (len ps) 16)
+                (and (or (equal r "h") (xac-starts-with-p r "p") (xac-starts-with-p r "m")) (fx>= (xac-fs-find-byte sl 0 (len sl) 109) 0)))
+          nil (cons (nth 0 ec) (cat (nth 0 ec) ":" sl ":" r)))))))
+;; Push one `--extern-c-win64` entry per declared C symbol.
+(def- xac-fs-push-w64-c ((forms any) (seen map) (acc xac-StrList)) -> xac-StrList
+  (if (not (pairp forms)) acc
+    (let ((e (xac-fs-w64-c-one (car forms))))
+      (if (and (pairp e) (not (has seen (car e))))
+        (xac-fs-push-w64-c (cdr forms) (put seen (car e) t) (cons (cdr e) (cons "--extern-c-win64" acc)))
+        (xac-fs-push-w64-c (cdr forms) seen acc)))))
+
 ;; True when the freestanding target is `wasm32-none` (verified from the staged `.o`, not a MIR dump).
 (def- xac-fs-wasm-p ((opts xac-Opts)) -> bool
   (equal (xac-target-name opts) "wasm32-none"))
@@ -1776,15 +1807,16 @@
            (r6 (if (and (xac-fs-wasm-p opts) (get opts "allow-extern-c"))
                  (xac-push-opt-kv r5d "--allow-extern-c" (xac-fs-wasm-extc-manifest src-bytes))
                  (let ((r5e (xac-push-opt-flag r5d "--allow-extern-c" (get opts "allow-extern-c"))))
-                   (if (get opts "allow-extern-c")
+                   (cond ((and (get opts "allow-extern-c") (xac-windows-target-p opts)) (xac-fs-push-w64-c forms (map) r5e))
+                         ((get opts "allow-extern-c")
                      (let* ((tnm (xac-target-name opts))
                             (is-a64 (or (xac-starts-with-p tnm "aarch64") (xac-starts-with-p tnm "arm64")))
                             (apple-a64 (or (xac-starts-with-p tnm "aarch64-apple") (xac-starts-with-p tnm "arm64-apple")))
                             (pfx (if (stringp (get opts "sym-prefix")) (get opts "sym-prefix") ""))
                             (cbctx (xac-fs-collect-cb-ctx forms is-a64 (map) (map) (map) (map)))
                             (r5f (xac-fs-push-extc-scalars forms is-a64 apple-a64 (map) r5e)))
-                       (xac-fs-push-cb-fp-args forms is-a64 pfx cbctx r5f))
-                     r5e))))
+                       (xac-fs-push-cb-fp-args forms is-a64 pfx cbctx r5f)))
+                         (t r5e)))))
            (r6c (xac-push-opt-flag r6 "--allow-const-ptr-table" (xac-fs-needs-cpt-p opts forms)))
            (r7 (xac-push-opt-kv r6c "--allow-extern-leaf" ext-arg))
            (r8 (xac-fs-push-rep r7 "--allow-extern-object" (reverse (map-get-or opts "allow-extern-object-rev" nil))))

@@ -2547,7 +2547,7 @@
     (t (xa-be-a64-post-mids-no-write-p (cdr mids) wbit))))
 
 ;; True when NZCV flags are proven dead entering the fallthrough block `next-fwd` (`nil` = end of function).
-(def- xa-be-a64-post-flags-dead-ft-p (next-fwd flag-m)
+(def xa-be-a64-post-flags-dead-ft-p (next-fwd flag-m)
   (cond
     ((null next-fwd) t)
     ((eq (car (car next-fwd)) 'lbl)

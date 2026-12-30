@@ -347,12 +347,6 @@
        (xa-air-opt-kb-k (xa-air-opt-kb-wrap (* 8 (xa-air-v-op-arg1 a0)))))
       ((and (pairp a0) (eq (car a0) 'imm-nil)) (xa-air-opt-kb-k 7)) (t nil))))
 
-;; Negate a comparison opcode for false-arm `l.select` range refinement.
-(def- xa-air-opt-kb-neg-cmp (op)
-  (cond ((equal op "l.lt") "l.ge") ((equal op "l.ge") "l.lt") ((equal op "l.le") "l.gt")
-        ((equal op "l.gt") "l.le") ((equal op "l.ult") "l.uge") ((equal op "l.uge") "l.ult")
-        ((equal op "l.ule") "l.ugt") ((equal op "l.ugt") "l.ule") ((equal op "l.eq") "l.ne")
-        ((equal op "l.ne") "l.eq") (t "")))
 
 ;; Flip a comparison opcode when normalizing `k op x` to `x op' k`.
 (def- xa-air-opt-kb-flip-cmp (op)
@@ -423,10 +417,10 @@
                  (if (or (null blo) (null bhi) (< hir a)) nil
                    (let ((rav (xa-air-opt-kb-mk-ref bav (if (> a blo) a blo) (if (< hir bhi) hir bhi))))
                      (if in-t (list bx rav bav) (list bx bav rav))))))
-              ((or (not x64) (null k) (null lo) (null hi) (equal (xa-air-opt-kb-neg-cmp nop) "")) nil)
+              ((or (not x64) (null k) (null lo) (null hi) (equal (xa-air-opt-l-dp-neg-cmp nop) "")) nil)
               (t
                (let ((rt (xa-air-opt-kb-ref-rng nop lo hi k))
-                     (rf (xa-air-opt-kb-ref-rng (xa-air-opt-kb-neg-cmp nop) lo hi k)))
+                     (rf (xa-air-opt-kb-ref-rng (xa-air-opt-l-dp-neg-cmp nop) lo hi k)))
                  (list x (xa-air-opt-kb-mk-ref xav (car rt) (cdr rt))
                        (xa-air-opt-kb-mk-ref xav (car rf) (cdr rf))))))))))))
 

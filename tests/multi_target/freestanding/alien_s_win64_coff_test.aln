@@ -18,6 +18,10 @@
 ;;;      machines without Windows tools, so there ALIEN_NO_SKIP lets a missing Wine or MinGW clang be skipped.
 ;;;      The runs always use a private prefix, never the WINEPREFIX of the caller, and stop its server (WINESERVER, or the
 ;;;      one beside `wine`) at the end.
+;;;   7. Direct C calls: 0, 4, 5 and 16 mixed arguments, outputs in registers and stack slots, handles, 32-bit results
+;;;      spilled beside an escaped buffer, adjacent buffers, and a leaf import beside C calls of 5 to 12 arguments, at
+;;;      every level. The section adds no C at all: `--verify-ir` re-encodes each object from its own table and checks
+;;;      its code, relocations, symbols and directives byte for byte, and forged MIR covers the refusals.
 
 (import sh :as sh)
 (import str :as s)
@@ -957,6 +961,190 @@
       (progn (write-file f (nth 2 (nth 4 (lay-bad)))) (w-ok "emit an S3-8a dump for Linux" (append lin (list "--file" f "--emit-mir" mut))) (w-irv irv mut nil nil)))))
 
 ;;; ============================================================================
+;;; 7. Direct C calls
+;;; ============================================================================
+
+;; C calls for every argument count that changes the convention. `run16s` exchanges the fifth and sixth arguments of
+;; `run16`, so the two stack slots can't hold the same value by accident. `runout` and `runout8` return the 8 bytes
+;; that C wrote into their buffer, once with the buffer in a register and once in a stack argument.
+(def- extc-src () -> str
+  (w-lines (list
+    "(extern-c wc0 () -> i64 \"wc0\")"
+    "(extern-c wc4 ((a i64) (b f64) (c i32) (d f32)) -> i64 \"wc4\")"
+    "(extern-c wc5 ((a f64) (b i64) (c f32) (d u32) (e i64)) -> i64 \"wc5\")"
+    "(extern-c wc16 ((a i64) (b f64) (c i32) (d f32) (e i64) (f i64) (g f64) (h u32) (i f32) (j i64) (k f64) (l i64) (m f32) (n u32) (o f64) (p i64)) -> i64 \"wc16\")"
+    "(extern-c wout ((a i32) (b u32) (p (ptr u32 mut))) -> i32 \"wout\")"
+    "(extern-c wu32 ((a i64)) -> u32 \"wu32\")"
+    "(extern-c wvoid ((p (ptr u32 mut))) -> void \"wvoid\")"
+    "(extern-c wcprobe ((a i64)) -> i64 \"wcprobe\")"
+    "(extern-c wmk ((n i64)) -> c-ptr \"wmk\")"
+    "(extern-c wuse ((h c-ptr) (n i64)) -> i64 \"wuse\")"
+    "(extern-c wro ((p (ptr u8)) (n i64)) -> i64 \"wro\")"
+    "(extern-c wout8 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (p (ptr u32 mut))) -> i64 \"wout8\")"
+    "(extern-c wro16 ((p (ptr u16)) (n i64)) -> i64 \"wro16\")"
+    "(extern-c _aligned_malloc ((n i64) (a i64)) -> c-ptr)"
+    "(extern-c wf32 ((a f32)) -> f32 \"wf32\")"
+    "(extern-c wf64 ((a f64) (n i64)) -> f64 \"wf64\")"
+    "(def run0 () -> i64 (return (+ (wc0) (wcprobe 1))))"
+    "(def run4 ((n i64)) -> i64 (return (wc4 (+ n 2) (f64+ (i64->f64 n) 1.5) (+ n 7) (f32 2.25))))"
+    "(def run5 ((n i64)) -> i64 (return (wc5 (f64+ (i64->f64 n) 0.5) (+ n 3) (f32 1.25) (+ n 11) (+ n 101))))"
+    "(def run16 ((n i64)) -> i64 (return (wc16 (+ n 1) 1.5 (+ n 3) (f32 2.25) (+ n 5) (+ n 17) 3.5 (+ n 7) (f32 4.75) (+ n 9) 5.5 (+ n 11) (f32 6.25) (+ n 13) 7.5 (+ n 15))))"
+    "(def run16s ((n i64)) -> i64 (return (wc16 (+ n 1) 1.5 (+ n 3) (f32 2.25) (+ n 17) (+ n 5) 3.5 (+ n 7) (f32 4.75) (+ n 9) 5.5 (+ n 11) (f32 6.25) (+ n 13) 7.5 (+ n 15))))"
+    "(def runout ((n i64)) -> i32 (local-buf q 16) (wout n (+ n 4) q) (return (load-u64 q 0)))"
+    "(def runout8 ((n i64)) -> i32 (local-buf q 16) (wout8 n n n n n n n q) (return (load-u64 q 0)))"
+    "(def runro16 ((n i64)) -> i64 (local-buf q 16) (return (wro16 q n)))"
+    "(def runret ((n i64)) -> i64 (local-buf q 16) (return (wout n (+ n 4) q)))"
+    "(def runu ((n i64)) -> i64 (return (wu32 n)))"
+    "(def runv ((n i64)) -> i64 (local-buf q 16) (wvoid q) (return (+ n (load-u32 q 4))))"
+    "(def runh ((n i64)) -> i64 (let ((h c-ptr (_aligned_malloc 16 8))) (return (+ (wuse h n) (wuse (wmk n) 1)))))"
+    "(def runro ((n i64)) -> i64 (return (wro (bytes \"hello-win64\") n)))"
+    "(def runf32 ((n i64)) -> f32 (return (f32+ (wf32 (f32 1.25)) (f32 2.5))))"
+    "(def runf64 ((n i64)) -> f64 (return (f64+ (wf64 (i64->f64 n) n) 0.5)))\n")))
+;; Exact command-line policy of `extc-src`. The dump declares none of it.
+(def- extc-pol () -> str "wc0:-:i,wc4:idIs:i,wc5:disUi:i,wc16:idIsiidUsidisUdi:i,wout:IUm4:I,wu32:i:U,wvoid:m4:v,wcprobe:i:i,wmk:i:h,wuse:hi:i,wro:p1i:i,wout8:iiiiiiim4:i,wro16:p2i:i,_aligned_malloc:ii:h,wf32:s:s,wf64:di:d")
+;; `(label expected source)` for each C shape the compiler itself must refuse.
+(def- extc-bad () -> (list (list str))
+  (let ((ty "is not supported on Windows COFF targets") (out "output pointer must be a local-buf or null"))
+    (list
+      (list "i8 argument" ty "(extern-c g ((a i8)) -> i64 \"g\")\n(def f ((a i64)) -> i64 (return (g a)))\n")
+      (list "u16 result" ty "(extern-c g ((a i64)) -> u16 \"g\")\n(def f ((a i64)) -> i64 (return (g a)))\n")
+      (list "output through (ptr i8 mut)" ty "(extern-c g ((p (ptr i8 mut))) -> i64 \"g\")\n(def f () -> i64 (local-buf q 16) (return (g q)))\n")
+      (list "output through (ptr i16 mut)" ty "(extern-c g ((p (ptr i16 mut))) -> i64 \"g\")\n(def f () -> i64 (local-buf q 16) (return (g q)))\n")
+      (list "slice argument" "use a pointer and an explicit length" "(extern-c g ((s (slice u8))) -> i64 \"g\")\n(def f ((s (slice u8))) -> i64 (return (g s)))\n")
+      (list "variadic prototype" "a :variadic prototype" "(extern-c g ((a i64) (b i64)) -> i64 \"g\" :variadic 1)\n(def f ((a i64)) -> i64 (return (g a a)))\n")
+      (list "17 arguments" "more than 16 arguments" (cat "(extern-c g (" (w-join (w-gen (lambda ((i i64)) -> str (cat "(a" (str i) " i64)")) 16 nil) " ") ") -> i64 \"g\")\n(def f () -> i64 (return 0))\n"))
+      (list "pointer result beside an output" "pointer result beside an output pointer" "(extern-c g ((p (ptr u32 mut))) -> c-ptr \"g\")\n(def f () -> i64 (return 0))\n")
+      (list "callback argument" ty "(extern-c g ((c (c-fn ((a i64)) -> i64))) -> i64 \"g\")\n(def f () -> i64 (return 0))\n")
+      (list "c-fn leaf parameter" "a (c-fn ...) parameter" "(def f ((c (c-fn ((a i64)) -> i64))) -> i64 (return 0))\n")
+      (list "c-fn leaf result" "a (c-fn ...) result" "(def f () -> (c-fn ((a i64)) -> i64) (return 0))\n")
+      (list "local-buf as c-ptr" "cannot be passed as a Windows extern-c c-ptr" "(extern-c g ((p c-ptr)) -> i64 \"g\")\n(def f () -> i64 (local-buf q 16) (return (g q)))\n")
+      (list "parameter passed on as an output" out "(extern-c g ((p (ptr u32 mut))) -> i64 \"g\")\n(def f ((p (ptr u32 mut))) -> i64 (return (g p)))\n")
+      (list "slice parameter passed on as an output" out "(extern-c g ((p (ptr u8 mut))) -> i64 \"g\")\n(def f ((s (slice u8 mut))) -> i64 (return (g s)))\n")
+      (list "constant as an output" out "(extern-c g ((p (ptr u8 mut))) -> i64 \"g\")\n(def f () -> i64 (return (g (bytes \"hello\"))))\n")
+      (list "static storage beside extern-c" "static storage in a module with extern-c" "(static-buf s 16 :mut)\n(extern-c g ((a i64)) -> i64 \"g\")\n(def f ((a i64)) -> i64 (return (g a)))\n")
+      (list "one symbol declared two ways" "conflicting extern-c signatures" "(extern-c g ((a i64)) -> i64 \"g\")\n(extern-c h ((a f64)) -> i64 \"g\")\n(def f () -> i64 (return 0))\n")
+      (list "local vtable call-fn-ptr beside a C call" "call-fn-ptr is not supported on Windows COFF targets" "(extern-c g ((p (ptr u32 mut))) -> i64 \"g\")\n(struct-layout Ops (open (c-fn ((x i64)) -> i64)))\n(def f ((h c-ptr) (n i64)) -> i64 (local-buf q 16) (g q) (let* ((o (ptr Ops) (ptr-cast h (ptr Ops))) (op (c-fn ((x i64)) -> i64) (field-get Ops open o))) (return (call-fn-ptr op n))))\n")
+      (list "extern-data under verification" "extern-data / link-name cannot be combined with --verify-ir" "(extern-data x \"x\")\n(def f () -> i64 (return 0))\n"))))
+;; A 32-bit C result spilled outside a buffer that C already received, then an unrelated C call. Eight values stay live
+;; across both calls, so the result really is in a spill slot, and writing their sum into the buffer keeps them used.
+(def- extc-spill-src () -> str
+  (let* ((vals (w-join (w-gen (lambda ((i i64)) -> str (cat "(a" (str i) " i64 (bit-xor (+ n " (str (fx+ 1 (fx* i 7))) ") (shr n " (str (fx+ i 1)) ")))")) 7 nil) " "))
+         (sum "(+ (+ (+ (+ (+ (+ (+ (+ a0 a1) a2) a3) a4) a5) a6) a7) z)")
+         (fn (lambda ((nm str) (c str) (ty str)) -> str
+               (cat "(def " nm " ((n i64)) -> " ty " (local-buf q 16) (let* (" vals ") (cv q) (let* ((r i64 (" c " n)) (z i64 (cg n))) (put-u64! q 0 " sum ") (return r))))"))))
+    (w-lines (list "(extern-c ci ((n i64)) -> i32 \"ci\")" "(extern-c cu ((n i64)) -> u32 \"cu\")"
+               "(extern-c cv ((p (ptr u32 mut))) -> void \"cv\")" "(extern-c cg ((n i64)) -> i64 \"cg\")"
+               (funcall fn "fi" "ci" "i32") (cat (funcall fn "fu" "cu" "u32") "\n")))))
+;; Rows that need their own module: spilled 32-bit results, adjacent buffers, and a leaf import with stack arguments
+;; beside C calls of 5 to 12 arguments, plus the two policy clashes.
+(def- test-extc-rows ((al str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/extc-rows.aln")) (pol1 (lambda ((x str)) -> (list str) (list "--allow-extern-c" "--extern-c-win64" x)))
+         (ps (lambda ((n i64)) -> str (w-join (w-gen (lambda ((i i64)) -> str (cat "(a" (str i) " i64)")) (fx- n 1) nil) " ")))
+         (ns (lambda ((n i64) (x str)) -> str (w-join (w-gen (lambda ((_i i64)) -> str x) (fx- n 1) nil) " ")))
+         (ii (lambda ((n i64)) -> str (bytes-concat (w-gen (lambda ((_i i64)) -> str "i") (fx- n 1) nil)))))
+    (write-file src (extc-spill-src))
+    (w-each (lambda ((opt str)) (w-build al irv src (cat d "/extc-spill" opt) opt '("--allow-extern-c") (pol1 "ci:i:I,cu:i:U,cv:m4:v,cg:i:i"))) '("-O1" "-O2" "-Os"))
+    ;; The second buffer starts where the first ends, and neither borrow has a length the verifier can read off the code.
+    (write-file src (w-lines (list "(extern-c g ((p (ptr void)) (n i64)) -> i64 \"g\")"
+      "(def fv ((n i64)) -> i64 (local-buf a 16) (local-buf b 16) (put! a 0 1) (return (+ (load-u8 a 0) (g b n))))"
+      "(def- k ((s (slice u8)) (n i64)) -> i64 (return (+ (len s) n)))"
+      "(def fs ((n i64)) -> i64 (local-buf a 16) (local-buf b 16) (put! a 0 1) (slice-sub w b 0 n) (return (+ (load-u8 a 0) (call-leaf k w n))))\n")))
+    (w-each (lambda ((opt str)) (w-build al irv src (cat d "/extc-adj" opt) opt '("--allow-extern-c") (pol1 "g:p0i:i"))) '("-O1" "-O2" "-Os"))
+    (write-file src (cat "(extern-leaf imp (" (ps 8) ") -> i64)\n(def f ((n i64)) -> i64 (return (call-leaf imp " (ns 8 "n") ")))\n"))
+    (w-ok "compile the eight-argument import without a policy" (list al "--alien-s" "--target" "x86-64-windows" "--file" src "--out-obj" (cat d "/extc-imp0.obj")))
+    (let ((imp (list "--allow-extern-leaf" (cat "imp:win64:iiiiiiii:i:" (w-dig (read-file (cat d "/extc-imp0.obj")) "imp")))))
+      (w-each (lambda ((n i64))
+          (write-file src (cat "(extern-leaf imp (" (ps 8) ") -> i64)\n(extern-c g (" (ps n) ") -> i64 \"g\")\n"
+                            "(def f ((n i64)) -> i64 (return (+ (call-leaf imp " (ns 8 "n") ") (g " (ns n "n") "))))\n"))
+          (w-each (lambda ((opt str)) (w-build al irv src (cat d "/extc-imp" (str n) opt) opt (append '("--allow-extern-c") imp) (append imp (pol1 (cat "g:" (ii n) ":i"))))) '("-O1" "-O2" "-Os")))
+        '(5 6 7 8 9 10 11 12))
+      (let ((mir (cat d "/extc-imp12-O2.mir")))
+        (w-fail "a symbol that's both an import and a C function" "is both an --allow-extern-leaf import and an --extern-c-win64 function"
+          (w-irv irv mir nil (append imp (pol1 "g:iiiiiiiiiiii:i,imp:iiiiiiii:i"))))
+        (w-fail "the trap symbol is also a C function" "--trap-mode symbol is also an --extern-c-win64 entry"
+          (w-irv irv mir nil (append imp (append '("--trap-mode" "sym:g") (pol1 "g:iiiiiiiiiiii:i")))))))))
+
+;; Compile the inlining module at `opt` with flags `fl`, keeping its object and MIR under `tag`.
+(def- extc-inl-go ((al str) (d str) (src str) (opt str) (tag str) (fl (list str))) -> bool (!io !exec)
+  (w-ok (cat "compile the inlining module " opt " " tag)
+    (append (list al "--alien-s" "--target" "x86-64-windows" "--verify-ir" "--allow-fp-simd" "--allow-static-mut" opt
+                  "--file" src "--out-obj" (cat d "/extc-inl" opt tag ".obj") "--emit-mir" (cat d "/extc-inl" opt tag ".mir")) fl)))
+
+;; `--allow-extern-c` alone must not change a Windows module's code. The vector caller really does inline both helpers
+;; at `-O2` and `-Os`, so checking that they're gone keeps the byte comparison from passing by accident, and the same
+;; module with a C declaration keeps them, because that's the case the flag is meant to bar.
+(def- test-extc-inline ((al str) (d str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/extc-inl.aln"))
+         (body (w-lines (list "(def- hh ((a i64) (b i64)) -> i64 (return (+ a (* b 3))))"
+           "(def- vv ((s (slice u8)) (out (slice u8 mut))) -> i64 (put-v128! out 0 (v128-u8x16-add-sat (load-v128 s 0) (load-v128 s 16))) (return 7))"
+           "(def f ((s (slice u8)) (out (slice u8 mut)) (i i64)) -> i64 (let* ((q i64 (call-leaf hh i 5)) (z i64 (call-leaf vv s out))) (put-v128! out 16 (v128-u8x16-add-sat (load-v128 s 32) (load-v128 s 48))) (return (+ (+ q z) (load-u8 s i)))))\n"))))
+    (write-file src body)
+    (w-each (lambda ((opt str))
+        (progn (extc-inl-go al d src opt "plain" nil) (extc-inl-go al d src opt "extc" '("--allow-extern-c"))
+          (w-check (cat "a Windows module with no C declaration inlines and doesn't change under --allow-extern-c " opt)
+            (and (not (s/contains (read-file (cat d "/extc-inl" opt "plain.mir")) "xfn:hh"))
+                 (not (s/contains (read-file (cat d "/extc-inl" opt "plain.mir")) "xfn:vv"))
+                 (equal (read-file (cat d "/extc-inl" opt "plain.obj")) (read-file (cat d "/extc-inl" opt "extc.obj")))
+                 (equal (read-file (cat d "/extc-inl" opt "plain.mir")) (read-file (cat d "/extc-inl" opt "extc.mir")))))))
+      '("-O2" "-Os"))
+    (write-file src (cat body "(extern-c g ((a i64)) -> i64 \"g\")\n(def h ((n i64)) -> i64 (return (g n)))\n"))
+    (w-each (lambda ((opt str))
+        (progn (extc-inl-go al d src opt "decl" '("--allow-extern-c"))
+          (w-check (cat "a Windows module that declares C doesn't inline " opt)
+            (and (s/contains (read-file (cat d "/extc-inl" opt "decl.mir")) "xfn:hh")
+                 (s/contains (read-file (cat d "/extc-inl" opt "decl.mir")) "xfn:vv")))))
+      '("-O2" "-Os"))))
+
+;; Compile and verify the C fixture, and refuse forged code and policy. Nothing here can be skipped.
+(def- test-extc ((al str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/extc.aln")) (pol (list "--allow-extern-c" "--extern-c-win64" (extc-pol)))
+         (b0 (list al "--alien-s" "--target" "x86-64-windows" "--allow-extern-c" "--allow-static-mut" "--allow-fp-simd" "--verify-ir" "--out-obj" (cat d "/extc-bad.obj"))))
+    (write-file src (extc-src))
+    (w-each (lambda ((opt str)) (w-build al irv src (cat d "/extc" opt) opt '("--allow-extern-c") pol)) '("-O1" "-O2" "-Os"))
+    (let* ((mir (cat d "/extc-O2.mir")) (m (read-file mir)) (o (read-file (cat d "/extc-O2.obj"))) (f (cat d "/extc-mut.mir"))
+           (bad (lambda ((label str) (need str) (x str)) (progn (write-file f x) (w-fail label need (w-irv irv f nil pol)))))
+           (pol1 (lambda ((s str)) -> (list str) (list "--allow-extern-c" "--extern-c-win64" s))))
+      (w-check "a C symbol has no leaf companion or /INCLUDE"
+        (and (s/contains o "_aligned_malloc") (s/contains o "wc16") (s/contains o "wout8") (not (s/contains o "xa_leafsig_wc16")) (not (s/contains o "/INCLUDE:xa_leafsig_w"))))
+      (w-check "the C calls reach the object as relocations" (fx> (w-u16 o (fx+ (w-sec o ".text" 0) 32)) 8))
+      ;; Each buffer held zero before the call, and each leaf returns the 8 bytes C wrote into it. Removing the sign
+      ;; extension must therefore fail: bypassing `xab-c-kill` makes both pass, and skipping its stack-argument scan
+      ;; makes the second one pass, because that buffer travels in a stack slot through `r11`.
+      (bad "forged sign extension over a C-written local-buf" "result register is not sign-extended from i32"
+        (w-sub m "(\"xfn:runout\"" "(34 0 32)\n(36 0 32)\n" ""))
+      (bad "forged sign extension over a buffer passed in a stack argument" "result register is not sign-extended from i32"
+        (w-sub m "(\"xfn:runout8\"" "(34 0 32)\n(36 0 32)\n" ""))
+      (bad "32-bit C result returned without extension" "return register 0 is undefined" (w-sub m "(\"xfn:runu\"" "(56 0 0)\n" ""))
+      (bad "missing sixth stack argument" "argument slot 5 is undefined" (w-sub m "(\"xfn:run16\"" "(3 4 40 6)\n" ""))
+      (bad "dump declares its own C function" "malformed Win64 MIR dump" (s/replace-all m "\n(abi-table" "\n(extern-c \"wc0\")\n(abi-table"))
+      (w-fail "read-only address as an output pointer" "read-only address passed as the output pointer"
+        (w-irv irv mir nil (pol1 (s/replace-all (extc-pol) "wro:p1i" "wro:m1i"))))
+      (w-fail "stack or read-only address as c-ptr" "c-ptr argument slot" (w-irv irv mir nil (pol1 (s/replace-all (extc-pol) "wro:p1i" "wro:hi"))))
+      (w-fail "undeclared C target" "undeclared target wc0" (w-irv irv mir nil (pol1 (s/replace-all (extc-pol) "wc0:-:i," ""))))
+      (w-fail "C call without --allow-extern-c" "--extern-c-win64 requires --allow-extern-c" (w-irv irv mir nil (list "--extern-c-win64" (extc-pol))))
+      (w-fail "user-written :c on a leaf import" "invalid --allow-extern-leaf entry"
+        (w-irv irv mir nil '("--allow-extern-leaf" "wc0:win64:-:i:0000000000000000:c")))
+      (w-fail "user-written c slot" "invalid --extern-c-win64 entry" (w-irv irv mir nil (pol1 "wc0:c:i")))
+      (w-fail "System V C policy on Windows" "are System V policy" (w-irv irv mir nil '("--allow-extern-c" "--extern-c-scalar" "wc0")))
+      (w-fail "17 policy slots" "invalid --extern-c-win64 entry" (w-irv irv mir nil (pol1 "wc0:iiiiiiiiiiiiiiiii:i")))
+      (w-fail "pointer result beside an output in policy" "invalid --extern-c-win64 entry" (w-irv irv mir nil (pol1 "wc0:m4:h")))
+      (w-each (lambda ((r (list str))) (w-src-bad b0 d (cat "compiler refuses " (car r)) (nth 1 r) (nth 2 r))) (extc-bad))
+      ;; A local Tier-2 call and a C call can both need stack arguments in one leaf.
+      (write-file src "(extern-c g ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (h i64) (i i64)) -> i64 \"g\")\n(def- k ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (h i64) (i i64)) -> i64 (return (+ a i)))\n(def f ((n i64)) -> i64 (return (+ (g n n n n n n n n) (call-leaf k n n n n n n n n))))\n")
+      (w-each (lambda ((opt str)) (w-build al irv src (cat d "/extc-mix" opt) opt '("--allow-extern-c") (pol1 "g:iiiiiiii:i"))) '("-O1" "-O2" "-Os"))
+      ;; A helper may hand a borrowed buffer to C, and C may return an escaped buffer for a later store. Removing
+      ;; the sign extension from either load must fail, because the zero written before those events proves nothing.
+      (write-file src "(extern-c keep ((p (ptr u8)) (n i64)) -> i64 \"keep\")\n(extern-c cg ((n i64)) -> i64 \"cg\")\n(def fwd ((s (slice u8)) (n i64)) -> i64 (return (keep s n)))\n(def f ((n i64)) -> i32 (local-buf q 16) (put-u64! q 0 0) (call-leaf fwd q n) (cg n) (return (load-u64 q 0)))\n")
+      (w-each (lambda ((opt str)) (progn (w-build al irv src (cat d "/extc-helper" opt) opt '("--allow-extern-c") (pol1 "keep:p1i:i,cg:i:i"))
+        (write-file f (w-sub (read-file (cat d "/extc-helper" opt ".mir")) "(\"xfn:f\"" "(34 0 32)\n(36 0 32)\n" ""))
+        (w-fail (cat "buffer escaped through a helper " opt) "result register is not sign-extended from i32" (w-irv irv f nil (pol1 "keep:p1i:i,cg:i:i"))))) '("-O1" "-O2" "-Os"))
+      (write-file src "(extern-c c_save ((p (ptr u32 mut))) -> void \"c_save\")\n(extern-c c_get () -> (ptr u32 mut) \"c_get\")\n(def f () -> i32 (local-buf q 16) (c_save q) (let ((p (ptr u32 mut) (c_get))) (put-u64! q 0 0) (ptr-put-u32! p 1 4294967295) (return (load-u64 q 0))))\n")
+      (w-build al irv src (cat d "/extc-store") "-O1" '("--allow-extern-c") (pol1 "c_save:m4:v,c_get:-:m4"))
+      (write-file f (w-sub (read-file (cat d "/extc-store.mir")) "(\"xfn:f\"" "(34 0 32)\n(36 0 32)\n" ""))
+      (w-fail "escaped buffer rewritten through a C-returned pointer" "result register is not sign-extended from i32" (w-irv irv f nil (pol1 "c_save:m4:v,c_get:-:m4")))
+      (test-extc-inline al d) (test-extc-rows al irv d))))
+
+;;; ============================================================================
 ;;; 6. Live run under Wine
 ;;; ============================================================================
 
@@ -1200,7 +1388,7 @@
         (write-file (cat d "/acc.aln") (acc-src)) (write-file (cat d "/rec.aln") (rec-src)) (write-file (cat d "/code.aln") (code-src)) (write-file (cat d "/vec.aln") (vec-src))
         (write-file (cat d "/lay.aln") (lay-src)) (write-file (cat d "/f32.aln") (f32-src)) (write-file (cat d "/fpn.aln") (fpn-src))
         (test-positives al irv d '("-O1" "-O2" "-Os"))
-        (test-mir irv d) (test-precision irv d) (test-words irv d) (test-extents irv d) (test-residue irv d) (test-rmw-origin irv d) (test-partial irv d) (test-low32 irv d) (test-flags irv d) (test-fp-slots irv d) (test-frame-bits irv d) (test-names irv d) (test-budget irv d) (test-import-saves irv d) (test-objects irv d) (test-imports al irv d) (test-live-imports al irv d) (test-cli al irv d) (test-struct-arrays al irv d)
+        (test-mir irv d) (test-precision irv d) (test-words irv d) (test-extents irv d) (test-residue irv d) (test-rmw-origin irv d) (test-partial irv d) (test-low32 irv d) (test-flags irv d) (test-fp-slots irv d) (test-frame-bits irv d) (test-names irv d) (test-budget irv d) (test-import-saves irv d) (test-objects irv d) (test-imports al irv d) (test-live-imports al irv d) (test-cli al irv d) (test-struct-arrays al irv d) (test-extc al irv d)
         (let ((sk (fx+ (test-prefix al d) (test-live al d))))
           (print (if (fx= sk 0)
                    "alien_s_win64_coff_test: ALL PASSED (0 skips)"

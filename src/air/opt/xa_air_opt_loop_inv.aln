@@ -1045,7 +1045,7 @@
               (eq (xa-air-v-op-tag (car as)) 'var) (has cmps (xa-air-v-op-arg1 (car as))))
          t)
         ((and one (equal (str (xa-air-v-param-type (car ds))) "b1") (fx= (xa-list-len as) 2)
-              (xa-air-opt-l-ic-cmp-op-p op)
+              (xa-be-leaf-iv-cmp-op-p op)
               (or (and (eq (xa-air-v-op-tag (car as)) 'var) (has b0d (xa-air-v-op-arg1 (car as))))
                   (and (eq (xa-air-v-op-tag (cadr as)) 'var) (has b0d (xa-air-v-op-arg1 (cadr as))))))
          (xa-air-his-b0-cmp-sel-p iv (fx+ i 1) n b0d (put cmps (xa-air-v-dst-name (car ds)) t)))
@@ -1140,7 +1140,7 @@
 ;; Classify pure non-trapping hoistable op for `xa-air-opt-hoist-inv-sel-fn`: `'cmp`, `'sel`, `'alu`, or nil.
 (def- xa-air-his-op-kind ((op str) (dty str) as (al i64) dn brc sset)
   (cond
-    ((and (equal dty "b1") (fx= al 2) (not (has brc dn)) (xa-air-opt-l-ic-cmp-op-p op)) 'cmp)
+    ((and (equal dty "b1") (fx= al 2) (not (has brc dn)) (xa-be-leaf-iv-cmp-op-p op)) 'cmp)
     ((and (equal op "l.select") (fx= al 3) (or (equal dty "i64") (equal dty "i32"))) 'sel)
     ((and (or (equal dty "i64") (equal dty "i32")) (fx= al 2) (xa-air-his-any-in-p as sset)
           (fx>= (len op) 4) (fx= (byte op 0) 108) (fx= (byte op 1) 46)

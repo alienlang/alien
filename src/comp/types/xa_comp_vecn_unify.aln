@@ -2578,7 +2578,7 @@
         (xa-air-pwf-ro2-cands (cdr fns) m lst)))))
 
 ;; Record reverse call edges `callee -> nm` for `cs`; returns `(ok . rev1)`.
-(def- xa-air-pwf-ro2-rev (nm cs m rev)
+(def xa-air-pwf-ro2-rev (nm cs m rev)
   (if (null cs) (cons t rev)
     (let ((c (car cs)))
       (cond
@@ -2589,7 +2589,7 @@
                (if (and (pairp prev) (equal (car prev) nm)) rev (put rev c (cons nm prev))))))))))
 
 ;; Propagate read-only rejections across reverse call edges `rev` in `O(V + E)` time.
-(def- xa-air-pwf-ro2-prop (callers wl rev m)
+(def xa-air-pwf-ro2-prop (callers wl rev m)
   (cond
     ((pairp callers)
      (let ((caller (car callers)))

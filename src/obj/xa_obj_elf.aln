@@ -1710,7 +1710,7 @@
         (t (xa-obj-elf-a64-has-tadrp-p (cdr trelocs)))))
 
 ;; Mark byte offset `tg` (and `tg_aligned + 4` if unaligned, catching interior `[pc+1..pc+7]` refs) in `!map` `m`.
-(def- xa-obj-elf-a64-ban-pt ((tg i64) (end i64) (m !map)) -> !map
+(def xa-obj-elf-a64-ban-pt ((tg i64) (end i64) (m !map)) -> !map
   (if (or (fx< tg 0) (fx>= tg end)) m
     (let* ((b (fxand tg -4)) ((m1 !map) (put m b t)))
       (if (and (not (fx= (fxand tg 3) 0)) (fx< (fx+ b 4) end)) (put m1 (fx+ b 4) t) m1))))

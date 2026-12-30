@@ -879,11 +879,6 @@
                        (xa-air-v-edges-to-succs alledges nil)))))
        (xa-air-opt-pri-loop blocks (fx- b 1) blkidx has-hnd (cons succs succ-acc) (xa-air-opt-add-preds-u b succs preds-m))))))
 
-;; O(1) dense `!vec` predecessor accumulator for `xa-air-opt-pri-loop-v` (zero per-edge HAMT hashing).
-(def xa-air-opt-add-preds-v ((b i64) succs (pv !vec)) -> !vec
-  (if (null succs) pv
-    (let ((s (car succs)))
-      (xa-air-opt-add-preds-v b (cdr succs) (vec-set pv s (cons b (vec-ref pv s)))))))
 
 ;; Materialize non-empty entries of dense predecessor vector `pv` into a `!map` once (1 `put` per block).
 (def xa-air-opt-pv-to-map ((pv vec) (b i64) (nb i64) (m !map)) -> !map
@@ -2164,40 +2159,19 @@
 (def xa-air-pwf-ro-cs-in-p (cs m)
   (cond ((null cs) t) ((not (has m (car cs))) nil) (t (xa-air-pwf-ro-cs-in-p (cdr cs) m))))
 
-;; Record reverse call edges `callee -> nm` for `cs`; returns `(ok . rev1)` (`ok = nil` if any callee is not in `m`).
-(def- xa-air-pwf-ro-rev-edges (nm cs m rev)
-  (if (null cs)
-    (cons t rev)
-    (let ((c (car cs)))
-      (cond
-        ((not (has m c)) (cons nil rev))
-        ((equal c nm) (xa-air-pwf-ro-rev-edges nm (cdr cs) m rev))
-        (t (let ((prev (get rev c)))
-             (xa-air-pwf-ro-rev-edges nm (cdr cs) m
-               (if (and (pairp prev) (equal (car prev) nm)) rev (put rev c (cons nm prev))))))))))
 
 ;; Build reverse edges over candidates `lst` and seed rejection worklist `wl` with callers of non-candidate callees.
 (def- xa-air-pwf-ro-seed (lst m rev wl)
   (if (null lst)
-    (xa-air-pwf-ro-prop nil wl rev m)
+    (xa-air-pwf-ro2-prop nil wl rev m)
     (let* ((e (car lst)) (nm (car e)))
       (if (not (has m nm))
         (xa-air-pwf-ro-seed (cdr lst) m rev wl)
-        (let ((rr (xa-air-pwf-ro-rev-edges nm (cdr e) m rev)))
+        (let ((rr (xa-air-pwf-ro2-rev nm (cdr e) m rev)))
           (if (car rr)
             (xa-air-pwf-ro-seed (cdr lst) m (cdr rr) wl)
             (xa-air-pwf-ro-seed (cdr lst) (del m nm) (cdr rr) (cons nm wl))))))))
 
-;; Propagate read-only rejections across reverse call edges `rev` in linear `O(V + E)` time without sorting.
-(def- xa-air-pwf-ro-prop (callers wl rev m)
-  (cond
-    ((pairp callers)
-     (let ((caller (car callers)))
-       (if (has m caller)
-         (xa-air-pwf-ro-prop (cdr callers) (cons caller wl) rev (del m caller))
-         (xa-air-pwf-ro-prop (cdr callers) wl rev m))))
-    ((pairp wl) (xa-air-pwf-ro-prop (get rev (car wl)) (cdr wl) rev m))
-    (t m)))
 
 ;; Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions in `O(V + E)`,
 ;; tagging clean functions `t` and alias-capable functions `'al`.
