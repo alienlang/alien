@@ -1274,6 +1274,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - Runs [`tests/os/linux/test_linux_sys.aln`](../tests/os/linux/test_linux_sys.aln): verifies the `als_linux_*` system-call
     leaves for x86-64 and AArch64, compares their numbers with a table, links them with an Alien test program into static
     ELF files without C or libc, and runs these natively and in `qemu-aarch64`.
+  - Runs [`tests/os/run_os_linux_a64_static_test.aln`](../tests/os/run_os_linux_a64_static_test.aln) with `--tls-only`:
+    checks that the static ELF linker skips an unreferenced empty `.tbss` and rejects every other allocated TLS or compressed section.
 - **`make bench-alienhal`:** Runs [`bench/alien_os/alienhal_bench.aln`](../bench/alien_os/alienhal_bench.aln) (full Section 10 HW-HAL benchmark suite: native x86-64 `-O2`, Typed Alien-S S2 `TimePage` seqlock leaf, Wasm32 `-O2`, C11 `-O3` twin, linked-delta footprints, writing [`bench/alien_os/alienhal_results.json`](../bench/alien_os/alienhal_results.json) and responsive Light/Dark SVGs).
 - **`make bench-aliennet`:** Runs [`bench/os_net/run_bench.aln`](../bench/os_net/run_bench.aln) (AlienOS
   Networking v3 Section 8 comparative benchmark suite: pinned 1-core userspace TCP ring, provenance

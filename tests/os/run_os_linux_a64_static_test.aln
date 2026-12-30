@@ -2,10 +2,13 @@
 ;;; Build and run a static AArch64 Linux role with no C, no libc and no system linker.
 ;;; Run from the repository root with build/alien-run --lib-dir lib. Pass --require-live-a64
 ;;; to fail rather than skip when qemu-aarch64 or the ELF inspection tools are missing.
+;;; Pass --tls-only to run just the linker's TLS section checks, which need no such tools
+;;; (make test-os-hal does this in CI). The full run includes them too.
 ;;;
 ;;; QEMU user mode proves the ELF layout, startup stack, syscalls, collection and exit status.
 ;;; It isn't a kernel boot, so this test doesn't claim that the binary has run as PID 1.
 
+(import abi_thunks :as th)
 (import sh :as sh)
 (import str :as s)
 
@@ -124,6 +127,89 @@
       (cat label " should fail closed without writing " out " (rc=" (str (at r 0)) ")"))
     (print (cat "[PASS] " label))
     t))
+
+;; Overwrite the bytes of raw at off with those of new.
+(def- patch ((raw str) (off i64) (new str)) -> str
+  (cat (sub raw 0 off) new (sub raw (fx+ off (len new)) (len raw))))
+
+;; Overwrite one 32-bit field of section header i.
+(def- patch-shdr ((raw str) (i i64) (field i64) (v i64)) -> str
+  (patch raw (fx+ (fx+ (small-u64 raw 40) (fx* i 64)) field) (bytes-u32 v)))
+
+;; Give symbol i this st_info and section, with value and size 0. An abi_thunks object has its symbols in section 5.
+(def- patch-sym ((raw str) (i i64) (info i64) (sec i64)) -> str
+  (patch raw (fx+ (fx+ (small-u64 raw (fx+ (fx+ (small-u64 raw 40) 320) 24)) (fx* i 24)) 4)
+    (bytes-concat (list (bytes-byte info) (bytes-byte 0) (bytes-byte sec) (bytes-byte 0) (bytes-u32 0) (bytes-u32 0)
+                        (bytes-u32 0) (bytes-u32 0)))))
+
+;; Link the object bytes raw as name. An empty want requires success and returns the image; otherwise the link must
+;; fail with want in its message and write nothing.
+(def- link-tls-case ((work str) (name str) (raw str) (want str)) -> str (!exec !io !fs !fs-ro)
+  (let* ((obj (cat work "/tls-" name ".o"))
+         (out (cat work "/tls-" name ".elf"))
+         (_w (write-file obj raw))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "lib/os/linux_mods/elf_link_static.aln"
+                           "--entry" "_start" "--out" out obj) ""))
+         (diag (cat name " gave rc=" (str (at r 0)) ": " (at r 1) (at r 2))))
+    (if (equal want "")
+      (progn (require (and (fx= (at r 0) 0) (sh/file-p out)) (cat "linker must accept " diag))
+             (read-file out))
+      (progn (require (and (not (fx= (at r 0) 0)) (not (sh/file-p out)) (s/contains (at r 2) want))
+               (cat "linker must reject with \"" want "\", but " diag))
+             ""))))
+
+;; Link every (name bytes message) case.
+(def- link-tls-cases ((work str) (cases (list (tuple str str str)))) -> bool (!exec !io !fs !fs-ro)
+  (if (null cases)
+    t
+    (let ((c (car cases)))
+      (link-tls-case work (at c 0) (at c 1) (at c 2))
+      (link-tls-cases work (cdr cases)))))
+
+;; The linker skips the empty .tbss of an abi_thunks object and nothing else that is TLS or compressed. Each rejected
+;; object differs from the accepted one only in the fields named. Its sections are 1 .text, 2 .rela.text, 3 .tbss and
+;; 5 .symtab, and its symbols 1 _start, 2 role (which _start calls) and 3 spare (which nothing refers to).
+(def- run-tls-proof ((work str) (target str)) -> bool (!exec !io !fs !fs-ro)
+  (let* ((z (bytes-byte 0))
+         (thunks (list (th/start "_start" "role") (th/cpuid "role") (th/cpuid "spare")))
+         (raw (th/object target thunks nil))
+         (hdr (fx+ (small-u64 raw 40) 192))
+         (tdata (s/replace-all raw (cat ".tbss" z ".note") (cat ".tdata" z "note"))) ;; same length, and the note section loses its name
+         (sec "TLS or compressed input section rejected: ")
+         (tbss (cat sec ".tbss"))
+         (sym "symbol defined in empty TLS section: spare")
+         (f (lambda ((name str)) -> str (cat target "-" name))))
+    (require (and (fx= (bytes-u32-at raw (fx+ hdr 4)) 8) (fx= (small-u64 raw (fx+ hdr 8)) 1027)
+                  (fx= (small-u64 raw (fx+ hdr 32)) 0) (not (equal tdata raw)))
+      "abi_thunks objects no longer have an empty NOBITS .tbss as section 3")
+    ;; The image must be the one that a non-allocated section gives, so the skipped .tbss leaves no trace.
+    (require (equal (link-tls-case work (f "empty-tbss") raw "")
+                    (link-tls-case work (f "no-alloc") (patch-shdr raw 3 8 0) ""))
+      "an empty .tbss changed the linked image")
+    (link-tls-cases work
+      (list (vec (f "unused-section-symbol") (patch-sym raw 3 3 3) "")
+            (vec (f "thunk-tls-block") (th/object target (cons (th/tls "my_tls" 8 nil) thunks) nil) tbss)
+            (vec (f "nonempty-tbss") (patch-shdr raw 3 32 8) tbss)
+            (vec (f "progbits-tbss") (patch-shdr raw 3 4 1) tbss)
+            (vec (f "exec-tbss") (patch-shdr raw 3 8 1031) tbss)
+            (vec (f "compressed-tbss") (patch-shdr raw 3 8 3075) tbss)
+            (vec (f "compressed-data") (patch-shdr (patch-shdr raw 3 4 1) 3 8 2051) tbss)
+            (vec (f "empty-tdata") (patch-shdr tdata 3 4 1) (cat sec ".tdata"))
+            (vec (f "nobits-tdata") tdata (cat sec ".tdata"))
+            (vec (f "global-symbol") (patch-sym raw 3 22 3) sym)
+            (vec (f "weak-symbol") (patch-sym raw 3 38 3) sym)
+            (vec (f "local-symbol") (patch-sym raw 3 6 3) sym)
+            (vec (f "global-section-symbol") (patch-sym raw 3 19 3) sym)
+            (vec (f "relocation-to-tbss") (patch-sym raw 2 3 3) "relocation targets skipped section: .tbss")
+            (vec (f "relocation-in-tbss") (patch-shdr raw 2 44 3) "RELA targets empty TLS section: .rela.text")))
+    (print (cat "[PASS] " target " linker skips only an unreferenced empty NOBITS .tbss"))
+    t))
+
+;; Check TLS sections on both machines.
+(def- run-tls-proofs ((work str)) -> i64 (!exec !io !fs !fs-ro)
+  (run-tls-proof work "x86-64-linux")
+  (run-tls-proof work "aarch64-linux")
+  0)
 
 ;; The 300001-byte EINTR payload expectation: 36-byte cycle cut exact, plus print's newline.
 (def- eintr-expected () -> str
@@ -352,6 +438,7 @@
     (run-role qemu timeout-bin debug-elf (list "alpha" "beta") 37 ok-out
       "debug role with relocated .eh_frame under qemu-aarch64")
     (run-g-proof work pal readelf)
+    (run-tls-proofs work)
     (run-role qemu timeout-bin elf (list "a" "b" "c") 1 ""
       "uncaught Alien error still cleans up and exits nonzero")
     (run-role qemu timeout-bin elf (list "a" "b" "c" "d") 1 "linux-a64-role wrap\n"
@@ -394,8 +481,9 @@
          (readelf (or (sh/which "llvm-readelf") (sh/which "readelf")))
          (timeout-bin (sh/which "timeout")))
     (cond
+      ((equal args (list "--tls-only")) (sh/with-temp-dir "linux-a64-static-tls" run-tls-proofs))
       ((and (not (null args)) (not (equal args (list "--require-live-a64"))))
-       (print-err "Usage: run_os_linux_a64_static_test.aln [--require-live-a64]") 1)
+       (print-err "Usage: run_os_linux_a64_static_test.aln [--require-live-a64 | --tls-only]") 1)
       ((or (null qemu) (null nm) (null readelf) (null timeout-bin))
        (let ((msg "static AArch64 Linux role requires qemu-aarch64, nm or llvm-nm, readelf or llvm-readelf, and timeout"))
          (if (null args) (progn (print (cat "[SKIP] " msg)) 0) (progn (print-err msg) 1))))
