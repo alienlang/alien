@@ -316,25 +316,25 @@
       (if (and (mapp m) (has m id) (fixnump (get m id))) (get m id) nil)))
   ;; Emits a sorted JSON object of integer values at the given indentation.
   (def- emit-int-map ((m any) (ind str)) -> str (let ((ks (s/sort-strings (keep-int-keys (map-keys m) m nil))))
-      (if (null ks) "{}" (cat "{\n" (join-int-kv ks m (cat ind "  ") "") "\n" ind "}"))))
+      (if (null ks) "{}" (cat "{\n" (join-int-kv ks m (cat ind "  ") nil) "\n" ind "}"))))
   ;; Keeps string keys of m whose values are integers.
   (def- keep-int-keys ((ks (list any)) (m any) (acc (list str))) -> (list str) (cond ((null ks) acc)
       ((and (stringp (car ks)) (fixnump (get m (car ks)))) (keep-int-keys (cdr ks) m (cons (car ks) acc))) (t (keep-int-keys (cdr ks) m acc))))
-  ;; Joins sorted integer key-value lines.
-  (def- join-int-kv ((ks (list str)) (m any) (ind str) (acc str)) -> str (if (null ks) acc (join-int-kv (cdr ks) m ind
-                   (cat acc (if (equal acc "") "" ",\n") ind (jstr (car ks)) ": " (str (get m (car ks)))))))
+  ;; Joins sorted integer key-value lines from reversed chunks, so a large metric map isn't copied once per metric.
+  (def- join-int-kv ((ks (list str)) (m any) (ind str) (acc (list str))) -> str (if (null ks) (bytes-concat (reverse acc)) (join-int-kv (cdr ks) m ind
+                   (cons (cat (if (null acc) "" ",\n") ind (jstr (car ks)) ": " (str (get m (car ks)))) acc))))
   ;; Emits a sorted JSON object of string values at the given indentation.
   (def- emit-str-map ((m any) (ind str)) -> str (let ((ks (s/sort-strings (keep-str-keys (map-keys m) m nil))))
-      (if (null ks) "{}" (cat "{\n" (join-str-kv ks m (cat ind "  ") "") "\n" ind "}"))))
+      (if (null ks) "{}" (cat "{\n" (join-str-kv ks m (cat ind "  ") nil) "\n" ind "}"))))
   ;; Keeps string keys of m whose values are strings.
   (def- keep-str-keys ((ks (list any)) (m any) (acc (list str))) -> (list str) (cond ((null ks) acc)
       ((and (stringp (car ks)) (stringp (get m (car ks)))) (keep-str-keys (cdr ks) m (cons (car ks) acc))) (t (keep-str-keys (cdr ks) m acc))))
-  ;; Joins sorted string key-value lines.
-  (def- join-str-kv ((ks (list str)) (m any) (ind str) (acc str)) -> str (if (null ks) acc (join-str-kv (cdr ks) m ind
-                   (cat acc (if (equal acc "") "" ",\n") ind (jstr (car ks)) ": " (jstr (get m (car ks)))))))
-  ;; Emits a one-line JSON string array.
-  (def- emit-str-vec ((xs (list any)) (acc str)) -> str (if (null xs) (cat "[" acc "]")
-      (emit-str-vec (cdr xs) (cat acc (if (equal acc "") "" ", ") (jstr (str (car xs)))))))
+  ;; Joins sorted string key-value lines from reversed chunks.
+  (def- join-str-kv ((ks (list str)) (m any) (ind str) (acc (list str))) -> str (if (null ks) (bytes-concat (reverse acc)) (join-str-kv (cdr ks) m ind
+                   (cons (cat (if (null acc) "" ",\n") ind (jstr (car ks)) ": " (jstr (get m (car ks)))) acc))))
+  ;; Emits a one-line JSON string array from reversed chunks.
+  (def- emit-str-vec ((xs (list any)) (acc (list str))) -> str (if (null xs) (cat "[" (bytes-concat (reverse acc)) "]")
+      (emit-str-vec (cdr xs) (cons (cat (if (null acc) "" ", ") (jstr (str (car xs)))) acc))))
   ;; Keys of m that are not in `known`, sorted, before acc.
   (def- other-keys ((m any) (known (list str)) (acc (list str))) -> (list str) (keep-other (reverse (s/sort-strings (map-keys m))) known acc))
   ;; Loop of other-keys over keys in reverse order.
@@ -342,27 +342,28 @@
     (if (null ks) acc (keep-other (cdr ks) known (if (member (car ks) known) acc (cons (car ks) acc)))))
   ;; Keeps the keys that m has.
   (def- keep-present ((ks (list str)) (m any)) -> (list str) (cond ((null ks) nil) ((has m (car ks)) (cons (car ks) (keep-present (cdr ks) m))) (t (keep-present (cdr ks) m))))
-  ;; Emits the members `ks` of m with any JSON values, one on each line after acc.
-  (def- emit-members ((ks (list str)) (m any) (acc str)) -> str
-    (if (null ks) acc (emit-members (cdr ks) m (cat acc (if (equal acc "") "" ",\n") "      " (jstr (car ks)) ": " (js/encode (get m (car ks)))))))
+  ;; Emits the members `ks` of m with any JSON values, one on each line after the reversed chunks in acc. A profile
+  ;; passes its whole metrics object as one chunk, so extra fields must not copy that object again.
+  (def- emit-members ((ks (list str)) (m any) (acc (list str))) -> str
+    (if (null ks) (bytes-concat (reverse acc)) (emit-members (cdr ks) m (cons (cat (if (null acc) "" ",\n") "      " (jstr (car ks)) ": " (js/encode (get m (car ks)))) acc))))
   ;; Emits the debts or raises array: of each entry the `known` keys in that order, then all others sorted, so no field is lost.
-  (def- emit-entries ((xs (list any)) (known (list str)) (acc str)) -> str (cond ((and (null xs) (equal acc "")) "[]") ((null xs) (cat "[\n" acc "\n  ]"))
-      (t (emit-entries (cdr xs) known (cat acc (if (equal acc "") "" ",\n") "    {\n" (emit-members (append (keep-present known (car xs)) (other-keys (car xs) known nil)) (car xs) "") "\n    }")))))
+  (def- emit-entries ((xs (list any)) (known (list str)) (acc (list str))) -> str (cond ((and (null xs) (null acc)) "[]") ((null xs) (cat "[\n" (bytes-concat (reverse acc)) "\n  ]"))
+      (t (emit-entries (cdr xs) known (cons (cat (if (null acc) "" ",\n") "    {\n" (emit-members (append (keep-present known (car xs)) (other-keys (car xs) known nil)) (car xs) nil) "\n    }") acc)))))
   ;; Emits the profiles array with sorted metric maps, and any other field of a profile after them.
-  (def- emit-profiles ((ps (list any)) (acc str)) -> str (cond ((and (null ps) (equal acc "")) "[]") ((null ps) (cat "[\n" acc "\n  ]"))
-      (t (emit-profiles (cdr ps) (cat acc (if (equal acc "") "" ",\n") "    {\n      \"host\": " (jstr (js/jget-str (car ps) "host" "")) ",\n"
-                             (emit-members (other-keys (car ps) (list "host" "metrics") nil) (car ps) (cat "      \"metrics\": " (emit-int-map (js/jget-map (car ps) "metrics" (make-map)) "      "))) "\n    }")))))
+  (def- emit-profiles ((ps (list any)) (acc (list str))) -> str (cond ((and (null ps) (null acc)) "[]") ((null ps) (cat "[\n" (bytes-concat (reverse acc)) "\n  ]"))
+      (t (emit-profiles (cdr ps) (cons (cat (if (null acc) "" ",\n") "    {\n      \"host\": " (jstr (js/jget-str (car ps) "host" "")) ",\n"
+                             (emit-members (other-keys (car ps) (list "host" "metrics") nil) (car ps) (list (cat "      \"metrics\": " (emit-int-map (js/jget-map (car ps) "metrics" (make-map)) "      ")))) "\n    }") acc)))))
   ;; Serializes a budgets map deterministically as Schema v3 JSON preserving all sections.
   (def emit-budgets ((b any)) -> str (cat "{\n" "  \"schema\": \"alien-perf-guard/v3\",\n"
-         "  \"notes\": " (emit-str-vec (vec-to-list (js/jget-vec b "notes" (vec))) "") ",\n"
+         "  \"notes\": " (emit-str-vec (vec-to-list (js/jget-vec b "notes" (vec))) nil) ",\n"
          "  \"tolerance_bp\": " (emit-int-map (js/jget-map b "tolerance_bp" (make-map)) "  ") ",\n"
          "  \"ratchet_floor_bp\": " (emit-int-map (js/jget-map b "ratchet_floor_bp" (make-map)) "  ") ",\n"
          "  \"abs_limit_bytes\": " (emit-int-map (js/jget-map b "abs_limit_bytes" (make-map)) "  ") ",\n"
          "  \"workloads\": " (emit-str-map (js/jget-map b "workloads" (make-map)) "  ") ",\n"
-         "  \"debts\": " (emit-entries (vec-to-list (js/jget-vec b "debts" (vec))) (list "metric" "since" "owner" "reason" "expires") "") ",\n"
-         "  \"raises\": " (emit-entries (vec-to-list (js/jget-vec b "raises" (vec))) (list "metric" "old" "new" "to" "reason" "approver") "") ",\n"
+         "  \"debts\": " (emit-entries (vec-to-list (js/jget-vec b "debts" (vec))) (list "metric" "since" "owner" "reason" "expires") nil) ",\n"
+         "  \"raises\": " (emit-entries (vec-to-list (js/jget-vec b "raises" (vec))) (list "metric" "old" "new" "to" "reason" "approver") nil) ",\n"
          "  \"goals\": " (emit-int-map (js/jget-map b "goals" (make-map)) "  ") ",\n" "  \"sizes\": " (emit-int-map (js/jget-map b "sizes" (make-map)) "  ") ",\n"
-         "  \"profiles\": " (emit-profiles (vec-to-list (js/jget-vec b "profiles" (vec))) "") "\n" "}\n"))
+         "  \"profiles\": " (emit-profiles (vec-to-list (js/jget-vec b "profiles" (vec))) nil) "\n" "}\n"))
   ;; ===========================================================================
   ;; Two-gate verdict engine (Gate 1 baseline delta + Gate 2 cumulative budget)
   ;; ===========================================================================

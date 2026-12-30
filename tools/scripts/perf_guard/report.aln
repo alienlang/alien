@@ -27,9 +27,11 @@
       ((s/ends-with id ".cg_d1m") " D1m") ((s/ends-with id "_us") " us") ((or (s/ends-with id ".ps_per_call") (s/ends-with id "_ps")) " ps/call")
       ((or (s/ends-with id ".loc") (s/ends-with id "_loc")) " lines") ((s/ends-with id "_kb") " KiB") ((s/ends-with id ".dirty_pages") " pages")
       ((or (s/ends-with id ".gc_count") (s/ends-with id ".x100") (s/starts-with id "invariant.") (equal id "info.elf_missing_gnu_stack")) "") ((or (s/ends-with id "_shard_cost") (s/ends-with id "_mins")) " min") ((s/ends-with id "secs") " s") ((s/starts-with id "ci.workflow.") " jobs") (t " B")))
-  ;; Emits a JSON string array on one line.
-  (def emit-str-vec ((xs (list any)) (acc str)) -> str (if (null xs) (cat "[" acc "]")
-      (emit-str-vec (cdr xs) (cat acc (if (equal acc "") "" ", ") (pgv/jstr (str (car xs)))))))
+  ;; Emits a JSON string array on one line after the reversed chunks in acc.
+  (def- emit-str-vec-loop ((xs (list any)) (acc (list str))) -> str (if (null xs) (cat "[" (bytes-concat (reverse acc)) "]")
+      (emit-str-vec-loop (cdr xs) (cons (cat (if (null acc) "" ", ") (pgv/jstr (str (car xs)))) acc))))
+  ;; Emits a JSON string array on one line, keeping a non-empty acc as its first chunk.
+  (def emit-str-vec ((xs (list any)) (acc str)) -> str (emit-str-vec-loop xs (if (equal acc "") nil (list acc))))
   ;; Default classifier identifying real-world application and library rows when no callback is passed.
   (def- default-app-row-p ((id str)) -> bool (or (s/contains id ".app_") (s/contains id "browser_web") (s/contains id "alienpic")
         (s/contains id "media_os_a64") (s/contains id "codec_") (s/contains id "stage2") (s/starts-with id "size.compiler.")))
@@ -200,12 +202,14 @@
       (if (or (fx< d1 0) (fx<= d2 d1)) "" (let ((stem (sub id (fx+ d1 1) d2))) (if (has idx stem) (get idx stem) "")))))
   ;; Convenience single-row lookup of canonical `workload_sha` for metric `id` from `wls`.
   (def row-workload-sha ((id str) (wls any)) -> str (lookup-workload-sha (build-workload-sha-index wls) id))
-  ;; Emits JSON array body of report rows (O(rows) using prebuilt `wl-idx` so every pinned workload row carries its canonical `workload_sha`).
-  (def- rows-json ((rows (list any)) (wl-idx (map str str)) (acc str)) -> str (if (null rows) acc (let* ((r (car rows))
+  ;; Emits JSON array body of report rows from reversed chunks, in time linear in the rows and output bytes. It uses
+  ;; prebuilt `wl-idx` so every pinned workload row carries its canonical `workload_sha`; concatenating onto the
+  ;; growing report instead copied the whole report once per row.
+  (def- rows-json ((rows (list any)) (wl-idx (map str str)) (acc (list str))) -> str (if (null rows) (bytes-concat (reverse acc)) (let* ((r (car rows))
            (ws (lookup-workload-sha wl-idx (at r 0)))) (rows-json (cdr rows) wl-idx
-                   (cat acc (if (equal acc "") "" ",") "{\"id\":" (pgv/jstr (at r 0)) ",\"cat\":" (pgv/jstr (at r 1)) ",\"value\":" (str (at r 2))
+                   (cons (cat (if (null acc) "" ",") "{\"id\":" (pgv/jstr (at r 0)) ",\"cat\":" (pgv/jstr (at r 1)) ",\"value\":" (str (at r 2))
                         ",\"budget\":" (str (at r 3)) ",\"limit\":" (str (at r 4)) ",\"verdict\":" (pgv/jstr (at r 5)) ",\"delta_bp\":" (str (at r 6))
-                        ",\"samples\":" (str (at r 7)) (if (fx> (len ws) 0) (cat ",\"workload_sha\":" (pgv/jstr ws)) "") "}")))))
+                        ",\"samples\":" (str (at r 7)) (if (fx> (len ws) 0) (cat ",\"workload_sha\":" (pgv/jstr ws)) "") "}") acc)))))
   ;; Emits an alien-perf-guard-report/v2 JSON string with full provenance, status, errors and ordered rows.
   (def report-json-v2 ((prov any) (mode str) (perf-ok bool) (status str) (errs (list str)) (rows (list any)) (app-row-fn any)) -> str
     (let* ((p (if (mapp prov) prov (make-map))) (fl (if (has p "flags") (get p "flags") nil)) (s2m (js/jget-str p "stage2_rss_mode" ""))
@@ -229,7 +233,7 @@
            (if (equal els "") "" (cat ",\"examples_loc_scope\":" (pgv/jstr els)))
            (if (equal exs "") "" (cat ",\"ext_loc_scope\":" (pgv/jstr exs))) ",\"flags\":" (emit-str-vec (if (pairp fl) fl nil) "")
            ",\"expected_count\":" (str (js/jget-int p "expected_count" 0)) ",\"measured_count\":" (str (js/jget-int p "measured_count" (len rows)))
-           ",\"status\":" (pgv/jstr status) ",\"errors\":" (emit-str-vec errs "") ",\"rows\":[" (rows-json ordered wl-idx "") "]}\n")))
+           ",\"status\":" (pgv/jstr status) ",\"errors\":" (emit-str-vec errs "") ",\"rows\":[" (rows-json ordered wl-idx nil) "]}\n")))
   ;; Atomically writes an ERROR v2 JSON report to json-out so exit 2 never leaves a stale PASS report.
   (def write-error-report ((json-out str) (prov any) (mode str) (perf-ok bool) (errs (list str)) (rows (list any)) (app-row-fn any)) -> bool (!fs-ro !fs !try)
     (if (equal json-out "") t (sh/write-atomic json-out (report-json-v2 prov mode perf-ok "ERROR" errs rows app-row-fn) nil)))

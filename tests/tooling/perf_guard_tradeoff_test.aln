@@ -11,6 +11,7 @@
 (import str :as s)
 (import perf_guard_tradeoff :as pgt)
 (import perf_guard_verdict :as pgv)
+(import perf_guard.report :as pgr)
 (import devtools.perf_guard_verdict :as pgshim)
 
 ;; Record one assertion failure and print diagnostic message when ok is false.
@@ -1201,6 +1202,41 @@
       (chk (and (fx= rc 0) (equal d (list ".profiles[0].metrics.compile.hello_o1_x64.insns differs")))
         (cat "a ratchet must change one metric only, rc " (str rc) ": " (string-join d ", ")) fails))))
 
+;; Metrics m0..m(n-1) for the emission scale check.
+(def- scale-metrics ((i i64) (n i64) (m any)) -> any
+  (if (fx>= i n) m (scale-metrics (fx+ i 1) n (put m (cat "runtime.bench_" (str i) "_o2_x64.insns") (fx+ 100000 i)))))
+
+;; Report rows for the same metrics, in order.
+(def- scale-rows ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (scale-rows (fx+ i 1) n
+      (cons (vec (cat "runtime.bench_" (str i) "_o2_x64.insns") "runtime_insns" (fx+ 100000 i) 110000 113300 "PASS" -900 3) acc))))
+
+;; Budgets and report JSON must not copy the growing output once per metric or row. At 48000, the old code spent
+;; several seconds here, while chunked emission takes tens of milliseconds, so a generous bound still catches it.
+(def- test-emit-scale ((fails i64)) -> i64 !io
+  (let* ((n 48000)
+         (b (map "schema" "alien-perf-guard/v3" "notes" (vec "a") "tolerance_bp" (make-map) "ratchet_floor_bp" (make-map)
+                 "abs_limit_bytes" (make-map) "workloads" (make-map) "debts" (vec) "raises" (vec) "goals" (make-map)
+                 "sizes" (make-map) "profiles" (vec (map "host" "h" "metrics" (scale-metrics 0 n (make-map)) "zz" 1))))
+         (rs (scale-rows 0 n nil))
+         (t0 (sys-time-ns)) (bud (pgv/emit-budgets b))
+         (rep (pgr/report-json-v2 (make-map) "full" t "PASS" nil rs nil))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (->> fails
+      (chk (and (fx< ms 2000)
+                (s/contains bud "\"runtime.bench_0_o2_x64.insns\": 100000")
+                (s/contains bud "\"runtime.bench_47999_o2_x64.insns\": 147999")
+                (s/contains bud "\"zz\": 1")
+                (s/ends-with bud "}\n")
+                (s/contains rep "{\"id\":\"runtime.bench_0_o2_x64.insns\"")
+                (s/contains rep "{\"id\":\"runtime.bench_47999_o2_x64.insns\"")
+                (s/ends-with rep "]}\n"))
+           (cat "large budgets and report emission is linear (" (str ms) " ms)"))
+      (chk (and (equal (pgr/emit-str-vec nil "") "[]") (equal (pgr/emit-str-vec (list "x") "pre") "[pre, \"x\"]"))
+           "emit-str-vec keeps a non-empty prefix chunk"))))
+
 ;; Run all perf_guard_tradeoff regression checks and return failure count.
 (def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json")
@@ -1228,6 +1264,7 @@
         test-r3-crypto-move-and-trailer-hardening
         test-provider-fallback
         test-emit-keeps-fields
+        test-emit-scale
         test-tier1-list))))
 
 ;; Entry point for tests/run_pkg_test.aln and --run main invocations.
