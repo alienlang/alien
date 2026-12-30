@@ -1,6 +1,6 @@
 # AlienMoE: Pure-OSS Dual-Architecture A100 (sm_80) and Hopper H100 (sm_90a) Mixture-of-Experts Engine
 
-Status: approved (v10; unanimous 3/3 independent 3-LLM review: 0C/0H/0M/0L across Gemini 4 Neon, Claude Opus 5.5, and GPT-6.2 Sol).
+Status: approved (v10; unanimous 3/3 independent 3-LLM review: 0C/0H/0M/0L across independent reviewer, independent reviewer, and independent-reviewer Sol).
 
 ## 1. Mission, Scope & Repo Boundaries
 

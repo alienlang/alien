@@ -12,7 +12,7 @@ Read this guide when you write, revise, or review a design doc (new ones live ca
 
 ## 2. The Panel and the Gate
 
-- **Panel:** three independent, read-only reviewers from different families: `gemini-4-neon`, `claude-opus-5-6`, and `gpt-6.3-astra`. Follow the [review playbook](agents/review.md) for emergency fallbacks. None of them wrote the doc. Each round, every reviewer re-reviews the whole doc and gets the same prompt.
+- **Panel:** three independent, read-only reviewers from different families: `independent-reviewer`, `independent-reviewer`, and `independent-reviewer`. Follow the [review playbook](agents/review.md) for emergency fallbacks. None of them wrote the doc. Each round, every reviewer re-reviews the whole doc and gets the same prompt.
 - **Report format:** each reviewer returns:
   - `VERDICT`: `APPROVE` or `REQUEST_CHANGES`;
   - `COUNTS`: the number of CRITICAL, HIGH, MEDIUM, and LOW findings;
@@ -55,7 +55,7 @@ Read this guide when you write, revise, or review a design doc (new ones live ca
     design specs under `docs/designs/` with review reconciliation transcripts kept out of checked-in prose.
   - All LOC hygiene signals (`tools/scripts/loc_hygiene.aln` / `[LOC-ADVISORY]`) are **strictly non-blocking (exit 0)** and never block legitimate compiler, perf, proof, or burn-down landings.
   - **Pause Net-New Niche Scientific Stdlib Domains:** Do not propose or land net-new niche scientific or engineering stdlib domains in `alienlang/alien` (maintain existing modules cleanly; niche scientific packages belong in `alien-sci`).
-- **Gate:** all three reviewers approve the same version in the same round, or the decision authority (Gemini 4 Neon when driving the workstream, otherwise the maintainer) approves the doc after escalation or round-5 empirical settlement.
+- **Gate:** all three reviewers approve the same version in the same round, or the decision authority (independent reviewer when driving the workstream, otherwise the maintainer) approves the doc after escalation or round-5 empirical settlement.
 - **Stopping rule:** once two consecutive rounds have no core CRITICAL or HIGH finding, open or new, every
   open non-core MEDIUM moves into the wave plan without needing the raising reviewer's acceptance.
   A non-core HIGH still needs a fix or an accepted deferral. Eligibility is decided when all reports of a
@@ -75,7 +75,7 @@ Read this guide when you write, revise, or review a design doc (new ones live ca
   - Rounds count from the doc's first round. A redesign inside the doc does not reset the count.
   - **Round 5 empirical short-circuit:** if after 5 rounds the remaining open issues are empirically resolvable (or concern speculative non-core harness/script edge cases after the core is verified), stop deliberating, settle them with the concrete empirical test/measurement or simplify out the speculative scope, and wrap up immediately.
   - **Round 15 universal hard cap:** if any review has not closed after 15 rounds (including genuinely non-empirical core architecture, policy, or safety findings, or any unresolved non-core HIGH), stop and settle the open findings with a concise tradeoff recommendation. A review already past round 15 when this guide landed escalates after its next round.
-  - **When Gemini 4 Neon (`gemini-4-neon`) is driving the workstream, Neon decides the review outcome
+  - **When independent reviewer (`independent-reviewer`) is driving the workstream, Neon decides the review outcome
     directly without asking the maintainer** (whether to fold in named final fixes and approve, approve
     as-is, accept named findings into the wave plan, rescope, or grant another round). Otherwise, the
     recorded empirical result closes empirically settled findings, and any remaining gate closure or

@@ -100,8 +100,8 @@ Small individually rational regressions cannot silently compound forever. `bench
 ## Layer 5: 3-Tier Governance
 
 - **Tier A (`AUTO_APPROVE`):** `ROI_norm >= 1.50n`, within standard caps, zero budget raises, zero red-line waivers, no priced bucket with `dmult = 2`, and final Gate 1 + Gate 2 checks pass. Standard commit review applies.
-- **Tier B (`REVIEW_BORDERLINE`):** `1.00n <= ROI_norm < 1.50n`, or raising a budget, using borderline caps, relying on a verified `#1`-flip (for the material-win floor, reduced `3.0x` hurdle, or compile borderline), using `o2-paydown`, or touching a priced bucket with `dmult = 2`. Requires unanimous 3-LLM `Reviewed-By:` **and** a `Tradeoff-Rationale:` trailer tied to `subject=`.
-- **Tier C (`MAINTAINER_OVERRIDE`):** Waiving a cross-profile red line (requires scoped `Maintainer-Approval:` plus any applicable Tier B obligations without forcing Tier B on waiver-only overrides). Policy loosening in `tradeoff.json`, widening `budgets.json` `tolerance_bp` (within hard code ceilings), or deleting protected `abs_limit_bytes` entries separately requires `Perf-Policy-Change: loosen`, 3-LLM `Reviewed-By:`, and scoped `Maintainer-Approval:`.
+- **Tier B (`REVIEW_BORDERLINE`):** `1.00n <= ROI_norm < 1.50n`, or raising a budget, using borderline caps, relying on a verified `#1`-flip (for the material-win floor, reduced `3.0x` hurdle, or compile borderline), using `o2-paydown`, or touching a priced bucket with `dmult = 2`. Requires unanimous 3-LLM private review tracking (never include review trailers in public commits) **and** a `Tradeoff-Rationale:` trailer tied to `subject=`.
+- **Tier C (`MAINTAINER_OVERRIDE`):** Waiving a cross-profile red line (requires scoped `Maintainer-Approval:` plus any applicable Tier B obligations without forcing Tier B on waiver-only overrides). Policy loosening in `tradeoff.json`, widening `budgets.json` `tolerance_bp` (within hard code ceilings), or deleting protected `abs_limit_bytes` entries separately requires `Perf-Policy-Change: loosen`, 3-LLM private review tracking (never include review trailers in public commits), and scoped `Maintainer-Approval:`.
 
 ## Compiler Code-Size Re-Baselining Policy (`compiler-size-policy`)
 
@@ -121,8 +121,8 @@ commits intervened):
 - **No runtime regression:** Zero `runtime.*.insns` regression and zero `#1` surrenders introduced by those commits.
 - **No copy-pasta bloat:** Every `src/*.aln` and `tools/**/*.aln` module stays `<= 3,000` LOC, every function stays `<= 150` LOC, and `Stage-2 == Stage-3` holds.
 - **Mechanical enforcement (`--score-tradeoff --budget-raise` & `check_pre_push.aln`):** A
-  `compiler-size-policy:` raise fails closed unless `Reviewed-By:` / `--reviewed-by` carries the designated
-  3-LLM panel (the `check_pre_push.aln` seat rule, so a same-family substitute such as `claude-sonnet-5-5`
+  `compiler-size-policy:` raise fails closed unless private review tracking (never include review trailers in public commits) / `--reviewed-by` carries the designated
+  3-LLM panel (the `check_pre_push.aln` seat rule, so a same-family substitute such as `independent-reviewer`
   or a 1-reviewer commit fails closed), the raise set contains no ordinary raise, and the full
   protected-to-head `budgets.json` diff loosens nothing else: every other `sizes`, `abs_limit_bytes`
   (all 11 Rule 2a ceilings plus any present `abs_limit_bytes` entry; pure-`.aln` `size.tools.loc` is
@@ -172,11 +172,11 @@ make check-pre-push
   ```text
   Perf-Budget-Raise: size.compiler.text 31600000->31900000 compiler-size-policy: 0 O0/O1 reg, <=+0.10% O2 reg, 0 runtime reg, 0 #1 surrenders, src<=3000 & fns<=150 LOC, S2==S3
   ```
-- **Non-optimization exemption** (Gate 1 only, never masks Gate 2; `Perf-Exempt-Confirmed:` must match the commit's `Reviewed-By:` tier):
+- **Non-optimization exemption** (Gate 1 only, never masks Gate 2; `Perf-Exempt-Confirmed:` must match the commit's private review tracking (never include review trailers in public commits) tier):
   ```text
   Perf-Exempt: size.hello_o1_x64.bytes correctness: bounds check added for malformed input header (+24 B)
-  Perf-Exempt-Confirmed: size.hello_o1_x64.bytes gemini-4-neon, claude-opus-5-6, gpt-6.3-astra
-  Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)
+  Perf-Exempt-Confirmed: size.hello_o1_x64.bytes independent-reviewer, independent-reviewer, independent-reviewer
+  private review tracking (omitted from public commits)
   ```
 
 ## Full Normative Specification & Implementation

@@ -5,9 +5,9 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 ## 1. Mandatory Tiered Cross-Family Adversarial Review Protocol
 
 - **Zero Unreviewed Pushes:** NEVER push unreviewed changes to `main`. Self-review never satisfies any review gate.
-- **Four-Family Allowlist (`{Gemini: 1, Claude: 2, OpenAI: 4, Muse: 8}`):**
-  - Designated panel seats: Gemini (`gemini-4-neon`, alias `neon`, `gemini-4-carbon`, `gemini-helium`), Claude (`claude-opus-5-6`, alias `opus`, fallback `claude-opus-5-5`), OpenAI (`gpt-6.2-sol`, alias `sol`, legacy/fallback `gpt-6.3-astra`, `gpt-6.3-astra-aws`, `gpt-6-luna`, `gpt-6.1-sol`) and Muse (strictly the exact literal lowercase token `muse` only; uppercase, suffixed, or unlisted tokens are rejected fail-closed).
-  - Two models from one family never fill two seats and duplicate same-family entries in `Reviewed-By:` are rejected. Syntax requires an ASCII space before `(`, no empty comma fields, no control whitespace, and exact `(0C/0H/0M)` or `(0C/0H/0M/<N>L)` without interior spaces.
+- **Four-Family Allowlist (`{reviewer: 1, reviewer: 2, OpenAI: 4, Muse: 8}`):**
+  - Designated panel seats: independent adversarial reviewers (tracked privately; public commits omit review trailers and model names).
+  - Two models from one family never fill two seats and duplicate same-family entries in private review tracking (never include review trailers in public commits) are rejected. Syntax requires an ASCII space before `(`, no empty comma fields, no control whitespace, and exact `(0C/0H/0M)` or `(0C/0H/0M/<N>L)` without interior spaces.
 - **Tiered `3 / 2 / 1` Path Classification (Maximum Tier Across Touched Paths, Fail-Closed Default Tier 2):**
   - **Tier 3 (`>= 3` distinct designated panel families, unanimous `0C/0H/0M`):** ALL changes touching `src/`, crypto/TLS/QUIC/Noise/sealing/keychain/auth/security/sandbox/ACR modules (including auth/security `lib/web/` such as `auth.aln`/`oidc.aln`/`mw.aln`/`webhook*.aln`, `lib/secret_mods/webauth*`, and `lib/browser/cors|csp`), `tests/crypto*`, `tests/security*`, `tests/ci/`, `ext/*crypt*`, `ext/*security*`, the Tier 1 burn-down list, `.githooks/`, `.github/`, `tools/ci/`, `Makefile`/`GNUmakefile`, release/packaging/deployer scripts (`install.sh`, `install.ps1`, `packaging/`, `tools/scripts/release/`, `tools/scripts/deploy_oss_playground.aln`), Perf-Guard budgets/ledger/Debt-Bank/GPU/ML guards (`bench/perf_guard/`, `bench/history/perf_guard*`, `tools/scripts/history/bench_history*`, `tools/scripts/check-pure-aln-gpu.aln`, `tools/scripts/ml_guard/`, `tools/scripts/check_pre_push.aln`, `tools/scripts/perf_guard*`, `sync-doc-links.aln`), every file under `bench/verify/` except non-crypto `*.lean` and `*.md` (plus all crypto/TLS/QUIC/keystore/JWT `*.lean` proofs and any `100755` `bench/verify/` file), external GitHub PRs (`--require-3-llm`) and wave consolidations.
   - **Tier 2 (`>= 2` distinct allowlisted families):** standard `lib/` (including non-auth `lib/web/` such as `html.aln`, `cache_core.aln`, `http_cond.aln`), `ext/` and `tests/` files that the Tier 1 burn-down list does not name, `tools/`, `examples/`, non-crypto `*.lean` proofs, non-exempt `bench/` (including non-exempt `bench/` SVGs) and any unclassified path. Add a third independent family seat if the two seats disagree or either raises a CRITICAL or HIGH finding.
@@ -73,7 +73,7 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
 
 ## 3. Resolution Gate & 5-Round Empirical Short-Circuit Rule
 
-- **Resolution Gate:** Fix every valid CRITICAL/HIGH/MEDIUM finding, add a regression test, and re-verify (`make test` + fixed point + `make check-pre-push` + Lean 4 where applicable) **before committing and pushing**. When `gemini-4-neon` drives the workstream, Neon decides review outcomes (validity, disposition, approval/escalation) directly without asking the maintainer.
+- **Resolution Gate:** Fix every valid CRITICAL/HIGH/MEDIUM finding, add a regression test, and re-verify (`make test` + fixed point + `make check-pre-push` + Lean 4 where applicable) **before committing and pushing**. When the lead reviewer drives the workstream, it decides review outcomes (validity, disposition, approval/escalation) directly without asking the maintainer.
 - **5-Round Empirical Short-Circuit Rule:** Cap multi-round design reviews, adversarial code audits, and
   agent deliberations at **5 rounds** whenever remaining open issue(s) can be resolved empirically
   (executable repro, unit/differential test, benchmark, PMU/disassembly counter check, hardware/RTL run,
@@ -83,7 +83,7 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   refuted findings close with the evidence, confirmed findings are fixed and regression-tested per the
   Resolution Gate, and speculative non-core harness complexity may be simplified away. This stops redundant
   review loops without waiving verified correctness or `0C/0H/0M` on core code (`src/`, `ext/`, security,
-  crypto, or proofs). When `gemini-4-neon` drives the workstream, Neon decides the wrap-up outcome directly
+  crypto, or proofs). When the lead reviewer drives the workstream, it decides the wrap-up outcome directly
   without asking the maintainer; otherwise the recorded empirical result closes the disputed findings
   (escalating only remaining approvals or genuinely non-empirical architecture, policy, or safety tradeoffs
   concisely to the maintainer). A review already past round 5 applies the short-circuit after its next
@@ -97,29 +97,29 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   reviews). Unanimous approval is required on core semantics, safety/proof plan, public contracts, and
   benchmark claims (or a decision after escalation); integration details close with stated invariants and
   named wave tests, remaining non-core MEDIUM items move into the wave plan, empirically resolvable disputes
-  short-circuit after 5 rounds, and any review unclosed after 15 rounds escalates. When `gemini-4-neon`
+  short-circuit after 5 rounds, and any review unclosed after 15 rounds escalates. When `independent-reviewer`
   drives the workstream, Neon decides the review/escalation outcome directly without asking the maintainer
   and records the decision in the doc; otherwise escalate a concise tradeoff to the maintainer.
 
-## 5. `Reviewed-By:` Commit Trailers & Mechanical Git Hooks
+## 5. private review tracking (never include review trailers in public commits) Commit Trailers & Mechanical Git Hooks
 
-- **Commit Trailer Format:** Every commit touching Tier 1, Tier 2 or Tier 3 paths MUST include a `Reviewed-By:` trailer naming its independent reviewer(s) from the strict 4-family allowlist and passing verdict, for example:
-  - `Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)` (Tier 3: 3 distinct designated panel families)
-  - `Reviewed-By: gemini-4-neon, muse (0C/0H/0M)` (Tier 2: 2 distinct families on standard `lib/`/`tools/`/`*.lean` and unlisted `ext/`/`tests/` files)
-  - `Reviewed-By: muse (0C/0H/0M)` (Tier 1: 1 distinct family on `docs/`/`*.svg`/files on the Tier 1 burn-down list/non-Tier-3 mechanical moves)
-- **Bot co-author.** A commit with a `Reviewed-By:` trailer whose author address is `12111+yariv@users.noreply.github.com` must hold this
+- **Commit Trailer Format:** Every commit touching Tier 1, Tier 2 or Tier 3 paths MUST include a private review tracking (never include review trailers in public commits) trailer naming its independent reviewer(s) from the strict 4-family allowlist and passing verdict, for example:
+  - private review tracking (never include review trailers in public commits) (Tier 3: 3 distinct designated panel families)
+  - private review tracking (never include review trailers in public commits) (Tier 2: 2 distinct families on standard `lib/`/`tools/`/`*.lean` and unlisted `ext/`/`tests/` files)
+  - private review tracking (never include review trailers in public commits) (Tier 1: 1 distinct family on `docs/`/`*.svg`/files on the Tier 1 burn-down list/non-Tier-3 mechanical moves)
+- **Bot co-author.** A commit with a private review tracking (never include review trailers in public commits) trailer whose author address is `12111+yariv@users.noreply.github.com` must hold this
   exact line once in its last paragraph: `Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>`.
   - Agents commit with that address, and a commit doesn't show whether an agent or the maintainer wrote it, so the rule covers both.
   - Commits of other authors and commits without a review trailer don't need the line. The gate checks it wherever it checks reviews.
     It leaves out what `main` already has, unless the pushed commit itself is on `main`.
-  - Only lines that Git reads as trailers count, for the review and for the bot. A `Reviewed-By:` that the text only quotes doesn't.
+  - Only lines that Git reads as trailers count, for the review and for the bot. A private review tracking (never include review trailers in public commits) that the text only quotes doesn't.
 - **Tier 3 provider blocks.** When a provider blocks the review, record the unavailable families once in
   `Provider-Block-Fallback: <family>[, <family>]` in the same commit trailer block. Use exact lowercase
   `claude`, `gemini`, `openai`, or `muse`, separated by a comma and one ASCII space. Empty, duplicate, folded,
   or malformed records fail the gate.
-  - Keep at least two distinct designated panel families in `Reviewed-By:`, each with a clean `0C/0H/0M`
+  - Keep at least two distinct designated panel families in private review tracking (never include review trailers in public commits), each with a clean `0C/0H/0M`
     verdict (an optional low count is allowed). Reviewer and blocked families must be disjoint and must
-    total at least three. For example, `Reviewed-By: claude-opus-5-6, muse (0C/0H/0M/1L)` can accompany
+    total at least three. For example, private review tracking (never include review trailers in public commits) can accompany
     `Provider-Block-Fallback: gemini`.
   - Tier 3 requires at least three distinct designated reviewer families when the fallback trailer is absent.
     Count actual reviews for separate Perf-Guard rules that explicitly require three reviewers.
@@ -133,7 +133,7 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
     `/node_modules/` or `/build/` paths, binary blobs, OSS leaks, Unicode dashes (`U+2013`/`U+2014`),
     Markdown/HTML tables, `alien-fmt` drift, LOC caps, unapproved `budgets.json` raises, and direct
     `README.md` edits/deletions at `git commit` time.
-  - `.githooks/pre-push` (`--require-ff`): enforces fast-forward pushes, outgoing history IP/blob checks, base-pinned detached-worktree doc/budget checks, and strict per-trailer `Reviewed-By:` validation on pushes to `main`. (`make check-pre-push` runs the self-test plus `PRE_PUSH_BASE..HEAD` validation locally; `.githooks/pre-push` adds `--require-ff` on push.)
+  - `.githooks/pre-push` (`--require-ff`): enforces fast-forward pushes, outgoing history IP/blob checks, base-pinned detached-worktree doc/budget checks, and strict per-trailer private review tracking (never include review trailers in public commits) validation on pushes to `main`. (`make check-pre-push` runs the self-test plus `PRE_PUSH_BASE..HEAD` validation locally; `.githooks/pre-push` adds `--require-ff` on push.)
 - **At most 50 files per directory:** both hooks run [`check-dir-density.aln`](../../tools/scripts/pre_push/check-dir-density.aln).
   A change fails when it leaves a directory over the larger of 50 and its count of direct tracked files on the comparison commit.
   - The comparison commit is the remote's current commit for a push to `main`, and the merge base with `main` for a topic push or a commit.
@@ -179,7 +179,7 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   allowlist (`README.md`, `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`,
   `*_measurements.json`, `*_timings*.json` outside `bench/perf_guard/` and `bench/verify/`, excluding specs
   like `bench/SPEC.md`, oracle/pin/fixture/config JSONs, and SHA-256-audited `bench/ml/results_*.json`
-  parity scorecards) skip `Reviewed-By:` while still running all hygiene, IP, blob, symlink, and doc checks.
+  parity scorecards) skip private review tracking (never include review trailers in public commits) while still running all hygiene, IP, blob, symlink, and doc checks.
   [`tools/ci/pre-push-gate.yml`](../../tools/ci/pre-push-gate.yml) provides the ready-to-copy
   base-controlled `pull_request_target` GitHub Actions template pending maintainer activation under
   `.github/workflows/`. Never pass `--no-verify` unless explicitly authorized by the project owner.
@@ -195,7 +195,7 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
    `docs/why-alien-is-fast.md`, the owning `canonical docs/*.md guides`, `bench/<domain>/README.md`, and
    `docs/rendered/`, and pass both `./tools/scripts/update-bench-docs.aln --check` and
    `./tools/scripts/sync-doc-links.aln --check`.
-3. **Universal 3-Frontier-LLM Adversarial Audit + Big-O Gate:** Independent read-only red-team approval (`0C/0H/0M`) from any 3 distinct designated families (`gemini-4-neon` / `gemini-4-carbon` / `gemini-helium`, `claude-opus-5-6`, `gpt-6.2-sol`, `muse`) over the final diff, sealing every valid finding with regression tests and fresh verification.
+3. **Universal 3-Frontier-LLM Adversarial Audit + Big-O Gate:** Independent read-only red-team approval (`0C/0H/0M`) from any 3 distinct designated families (`independent-reviewer` / `independent-reviewer` / `independent-reviewer`, `independent-reviewer`, `independent-reviewer`, `muse`) over the final diff, sealing every valid finding with regression tests and fresh verification.
 4. **Full Build, Fixed-Point, Test, Proof & Hygiene Gate:** Stage-2 == Stage-3 fixed point (if `src/`
    changed), `make check-perf-guard` green, domain/sanitizer/E2E suites green (honest `[SKIP]` only for
    missing optional tools/hardware), Mobile Safari on iOS Simulator check for web/Wasm demos where
@@ -208,7 +208,7 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
 - **Split Oversized PRs:** Warmly thank contributors whose PR spans unrelated subsystems or exceeds reliable line-by-line review size, explain the reviewability concern, and ask them to split it into focused self-contained PRs.
 - **Full Verification & Tiered Multi-Family Audit on Every New or Updated PR:** Verify locally in an
   isolated worktree (build, tests, `alien-fmt --check`, ASCII, `STRICT_IP_HITS=0`) and run the required
-  panel from the 4-family allowlist (`gemini-4-neon` / `gemini-4-carbon` / `gemini-helium`, `claude-opus-5-6`, `gpt-6.2-sol`, `muse`) checking correctness,
+  panel from the 4-family allowlist (`independent-reviewer` / `independent-reviewer` / `independent-reviewer`, `independent-reviewer`, `independent-reviewer`, `muse`) checking correctness,
   security, edge cases, Big-O, bloat, test coverage, and Alien coding rules on every new or updated PR.
   Merge (preserving full contributor attribution) only once the required panel approves (`0C/0H/0M`), local
   verification passes, and CI is green.

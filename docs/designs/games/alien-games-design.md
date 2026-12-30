@@ -1,6 +1,6 @@
 # AlienGames: Mobile-First Game SDK, Zero-Server Wasm Showcase & Live-Code Runtime Design (`game`)
 
-Status: Approved (Round 15: 2/3 panel APPROVE [Opus 5.5, Gemini 4 Neon] + orchestrator escalation folding agreed MEDIUMs `R14-3`, `R15-1`, `R15-2`).
+Status: Approved (Round 15: 2/3 panel APPROVE [independent reviewer, independent reviewer] + orchestrator escalation folding agreed MEDIUMs `R14-3`, `R15-1`, `R15-2`).
 Code locations: `lib/game/`, `ext/game/`, `examples/games/`, `tests/game/`, `bench/game/`, `bench/verify/game/`, `tools/scripts/alien-games.aln`.
 Live showcase target URL: `https://alienlang.github.io/alien/games/`.
 

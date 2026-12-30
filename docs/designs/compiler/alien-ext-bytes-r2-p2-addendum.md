@@ -8,7 +8,7 @@
 
 # Runtime Request R2 Phase 2 Addendum: Zero-Copy `ADMH v1` Vector `mmap` Views and `ADMS v2` 64 KiB Block-CRC Lazy-Verified Cold Reopen
 
-- **Status**: Approved (v8.1; Claude Opus 5.5 + Gemini 4 Neon `APPROVE`, GPT-6.2 Sol Round 8 clarifications `R8-01..04` folded under [`docs/design-review.md`](../../design-review.md)).
+- **Status**: Approved (v8.1; independent reviewer + independent reviewer `APPROVE`, independent-reviewer Sol Round 8 clarifications `R8-01..04` folded under [`docs/design-review.md`](../../design-review.md)).
 - **Parent design**: [`alien-ext-bytes-r2-design.md`](alien-ext-bytes-r2-design.md) (approved v15; Waves R2-1..R2-3 landed).
 - **Scope**:
   - **Part 1 (`VectorSegView` for Standalone `ADMH v1`):** Zero-copy `ext-bytes` POSIX `mmap` views over existing `ADMH v1` HNSW snapshots via `adm_db_vec_{reopen_file,rebuild,drop,export_file}` (`lib/db_mobile/vector_mods/vector_seg_view.aln`), retaining legacy ADMQ `OP-MAINTAIN` actions `25`/`26`.

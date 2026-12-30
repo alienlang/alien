@@ -1,6 +1,6 @@
 # Structured Optimization-Bailout Diagnostics (`--opt-notes` & `--fail-on-opt-fallback`) Design
 
-Status: Approved (3-LLM design review settled across 15 rounds per [`docs/design-review.md`](../../design-review.md); Gemini 4 Neon and Claude Opus 5.5 `APPROVE 0C/0H/0M/0L`, GPT-6.2 Sol findings `ON-01..ON-53` resolved).
+Status: Approved (3-LLM design review settled across 15 rounds per [`docs/design-review.md`](../../design-review.md); independent reviewer and independent reviewer `APPROVE 0C/0H/0M/0L`, independent-reviewer Sol findings `ON-01..ON-53` resolved).
 
 *Design inspiration credit: Structured per-function optimization-bailout diagnostics and CI fallback gating were inspired by `anthropics/rattle` (Anthropic PBC, Apache-2.0). This design and implementation are 100% clean-room pure Alien (`.aln`).*
 

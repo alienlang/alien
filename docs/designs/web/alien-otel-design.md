@@ -1,6 +1,6 @@
 # Alien OpenTelemetry & Zero-Cost Compile-Time Tracing Design
 
-Status: Approved (v15 final; Round 15 closure: Gemini 4 Neon & Claude Opus 5.5 `APPROVE` `0C/0H/0M/0L`; GPT-6.2 Sol remaining items `S15-1..S15-3` folded under `docs/design-review.md`).
+Status: Approved (v15 final; Round 15 closure: independent reviewer & independent reviewer `APPROVE` `0C/0H/0M/0L`; independent-reviewer Sol remaining items `S15-1..S15-3` folded under `docs/design-review.md`).
 
 ---
 
@@ -104,4 +104,4 @@ Non-core integration tests settled in implementation waves: Darwin/Windows clock
 
 ## 10. Design Review Record & Round 15 Approval Decision
 
-Converged across 15 independent 3-way adversarial review rounds (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol`) into approved v15 final, with Round 15 fixes (`S15-1` idempotent `begin-shutdown` resume, `S15-2` full post-reservation gen check & complete Step 3 active-shard sweep, `S15-3` `OtelRingModel.lean` coverage) folded into Sections 3-8.
+Converged across 15 independent 3-way adversarial review rounds (`independent-reviewer`, `independent-reviewer`, `independent-reviewer`) into approved v15 final, with Round 15 fixes (`S15-1` idempotent `begin-shutdown` resume, `S15-2` full post-reservation gen check & complete Step 3 active-shard sweep, `S15-3` `OtelRingModel.lean` coverage) folded into Sections 3-8.

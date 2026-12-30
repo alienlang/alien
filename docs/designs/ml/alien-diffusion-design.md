@@ -1,6 +1,6 @@
 # AlienDiffusion: Native Pure-Alien and Direct CUDA Diffusion Transformer Inference Engine
 
-Status: Approved (unanimous 3-LLM adversarial design review: Gemini 4 Neon, Claude Opus 5.5, GPT-6.2 Sol; `0C/0H/0M`).
+Status: Approved (unanimous 3-LLM adversarial design review: independent reviewer, independent reviewer, independent-reviewer Sol; `0C/0H/0M`).
 
 ---
 

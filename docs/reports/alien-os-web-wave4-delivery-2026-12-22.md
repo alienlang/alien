@@ -7,7 +7,7 @@
 - Remote confirmation: git ls-remote origin refs/heads/main returned 7ccad3e7df4456e6385b069d4c5b1b58c21c6192 right after the push.
 - Push mode: plain fast-forward with an explicit refspec to refs/heads/main. No force push.
 - Title: perf(os,uk_web): Wave 4c knock-outs (PAL check-free recycled zeroing, 512 KiB guest nursery, short-text escape fast path, asymmetric vCPU:vhost layouts) + 5-round results
-- Scope: 19 files touched, 0 files under src/. The commit carries three Reviewed-By trailers (gemini-4-neon, claude-opus-5-5, gpt-6.2-sol, each 0C/0H/0M/0L).
+- Scope: 19 files touched, 0 files under src/. The commit carries three Reviewed-By trailers (independent-reviewer, independent-reviewer, independent-reviewer, each 0C/0H/0M/0L).
 
 Rebase history during landing: the reviewed tree sat on 11bf24291e. While we were landing, origin/main moved twice:
 - First to 75ec7441c0. That range overlapped two of our files, lib/web/h1.aln and lib/web/html_escape.aln, where upstream added small u64 literal fast paths. The rebase applied cleanly with no conflicts.
@@ -106,7 +106,7 @@ Adversarial audit: 5 rounds by a 3-LLM panel.
   - 1 critical: RX starvation.
   - 2 high: zero-copy TX lifetime, and a stale flags write-back.
   - Several medium and low findings, including moving CPU-list parsing out of Go and adding canonical digest checks.
-- Round 5 was unanimous APPROVE with 0C/0H/0M/0L from Gemini 4 Neon, Claude Opus 5.5 and GPT-6.2 Sol.
+- Round 5 was unanimous APPROVE with 0C/0H/0M/0L from independent reviewer, independent reviewer and independent-reviewer Sol.
 
 ## 6. Notes
 

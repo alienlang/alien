@@ -1,6 +1,6 @@
 # Alien Large Cold `-O2` & Self-Compile Speed Design
 
-**Status:** approved final (v6; 3-way adversarial design review Rounds 1-5 completed across `gemini-4-neon`, `claude-opus-5-5`, and `gpt-6.2-sol`).
+**Status:** approved final (v6; 3-way adversarial design review Rounds 1-5 completed across `independent-reviewer`, `independent-reviewer`, and `independent-reviewer`).
 **Reviewed Baseline Commit:** `2474756bc5` (`origin/main`; stored `bench/rattle/results.json` records Alien `8cf20f6448` vs Rattle `3237c1496b`).
 **Attribution:** 100% clean-room pure-Alien (`.aln`) compiler and native-linker architecture. Lane C prebuilt stdlib artifacts are inspired by [`anthropics/rattle`](https://github.com/anthropics/rattle) `-O3` `.rti`/`.rts` crates.
 **Scope:** Strictly general-purpose compiler and linker engineering targeting large cold `-O2` compiles (`compile_awfy_all14`, `compile_json_xlang`) and `-O1` compiler self-hosting (`stage2_self`):
@@ -155,4 +155,4 @@ Cold from-source (`alien -O2 --no-stdlib-cache`) remains the primary cold-compil
 
 ## 9. Design Review Record & Final Closure Decision
 
-Iterated through Rounds 1-5 across `gemini-4-neon`, `claude-opus-5-5`, and `gpt-6.2-sol` per [`docs/design-review.md`](../../design-review.md), closing PTW paired-driver scoping, monotone gross-work budgets, single-level flat FBIP dense tables with Stage-0 `alloc_len <= 256` cap, `XAOA` `124`-byte / `28`-section framed `XREL2` + Lean-checked codec, and total zero-`imm-data` `.xis` side-table invariants.
+Iterated through Rounds 1-5 across `independent-reviewer`, `independent-reviewer`, and `independent-reviewer` per [`docs/design-review.md`](../../design-review.md), closing PTW paired-driver scoping, monotone gross-work budgets, single-level flat FBIP dense tables with Stage-0 `alloc_len <= 256` cap, `XAOA` `124`-byte / `28`-section framed `XREL2` + Lean-checked codec, and total zero-`imm-data` `.xis` side-table invariants.

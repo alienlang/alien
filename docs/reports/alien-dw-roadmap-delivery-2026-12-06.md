@@ -61,6 +61,6 @@
 ## 3. Formal Verification, Adversarial Review & Quality Gates
 
 - **Lean 4.36.0 (`bench/verify/dw/DwOptProofs.lean`):** **43 / 43 theorems verified** (zone-map pruning, predicate pushdown, join rewrites, monoid aggregations, Bloom filters, ASOF causality, bounds/page safety, MVCC + lease vacuum invariants).
-- **Cross-Model Adversarial Reviews (Claude Opus 5.5 + Gemini 4 Neon):** Unanimous `APPROVE` on every wave (Design 3/3, M1c 4/4, M2a 2/2, M2b 2/2, M3 2/2).
+- **Cross-Model Adversarial Reviews (independent reviewer + independent reviewer):** Unanimous `APPROVE` on every wave (Design 3/3, M1c 4/4, M2a 2/2, M2b 2/2, M3 2/2).
 - **Functional & Stress Test Suite (`tests/dw/run_dw_tests.aln`):** **13 / 13 PASS** across `-O1`, `-O2`, and `GC64K` (`--gc-size 65536`).
 - **Compiler & Repo Hygiene:** Phase 0 PASS (`151-mod==all`, `size ratchet OK`), `sync-doc-links --check` PASS (`2329 links, 0 errors, 0 drift`), `alien-fmt --check` PASS, zero `src/` modifications in Waves 2--4, zero em-dashes, clean OSS hygiene.

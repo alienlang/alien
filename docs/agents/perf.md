@@ -118,7 +118,7 @@ Before writing custom hot parsers, hash tables, or math loops, reuse Alien's ver
     the tightened `bench/perf_guard/budgets.json` in the same commit. Outside an eligible reviewed
     compiler-size re-baseline above, raise any other budget only by hand in an explicitly reviewed commit
     naming the metric, measured cost, and justification; never widen `tolerance_bp` (outside a governed
-    `Perf-Policy-Change: loosen` + `Maintainer-Approval:` + 3-LLM `Reviewed-By:` policy commit within hard
+    `Perf-Policy-Change: loosen` + `Maintainer-Approval:` + 3-LLM private review tracking (never include review trailers in public commits) policy commit within hard
     code ceilings), delete a metric, or
     change a guard workload without re-baselining it in the same commit. Gate self-tests, debug tables, and
     target-specific passes out of `hello -O1`.

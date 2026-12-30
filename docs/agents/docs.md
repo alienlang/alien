@@ -39,7 +39,7 @@ Keep `README.md` concise and human-friendly (highlights, verified runnable examp
   (`[DUP-GUIDE]`).
 
   All Alien specs, roadmaps, and engineering reports live canonically in GitHub rather than off-repo trackers;
-  keep per-round review summaries concise in commit `Reviewed-By:` trailers, PR reviews, or `docs/`.
+  keep per-round review summaries concise in commit private review tracking (never include review trailers in public commits) trailers, PR reviews, or `docs/`.
   Use the [design index](../designs/README.md) to choose a domain. Verification designs, including Lean extraction
   and proof provenance, belong in `docs/designs/compiler/`.
 - **One Data Point Per Sub-Bullet:** Always split lines packing multiple benchmark comparisons or metrics into separate sub-bullets (one comparison/metric per sub-bullet).

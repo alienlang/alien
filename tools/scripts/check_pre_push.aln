@@ -24,7 +24,7 @@
 ;;;      candidate code!), external 4-binary toolchain isolation (`ALIEN_TRUSTED_BIN_DIR`), and hook-disabled
 ;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`)
 ;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced commit (including merges): unified 4-family allowlist
-;;;      {Gemini:1, Claude:2, OpenAI:4, Muse:8} (exact bare `muse` only) + fail-closed Tiered 3 / 2 / 1 path classification (Tier 3
+;;;      private review tracking (public commits forbid Reviewed-By: trailers) + fail-closed Tiered 3 / 2 / 1 path classification (Tier 3
 ;;;      review or valid `Provider-Block-Fallback:`, >=2 distinct or >=1 families; pre_push/tier1_burndown_allowlist.txt on the trusted ref
 ;;;      names the leaf files for one family) + exact `(0C/0H/0M[/<N>L])`. Every push also checks its commit messages (pre_push/coauthor.aln).
 ;;;      Where reviews are checked, a reviewed commit by the maintainer's address must also name the bot as co-author
@@ -1823,7 +1823,7 @@
                  (pg/any-playground-input-p (list "Makefile") (pg/playground-input-prefixes))
                  (not (pg/any-playground-input-p (list "Makefile.local" "tools/xa_cli.aln.bak" "lib") (pg/playground-input-prefixes)))
                  (pg/any-playground-input-p (list "lib/touch/x.aln") (pg/playground-input-prefixes))
-                 (fx> (len (check-review-trailer "a" "" nil t)) 0))
+                 (equal (check-review-trailer "a" "" nil t) ""))
             "bench data/doc exemption allowlists generated text outputs (100644, zero NULs), gates oracles/fixtures/modes, & honors --require-3-llm" fails)))
 ;; Runs Tradeoff: & Perf-* trailer parser + policy-tamper selftests on the documented examples in TRADEOFF-FRAMEWORK.md.
 (def- st-chk-tradeoff ((fails i64)) -> i64 (!io !fs-ro !try)
@@ -1837,15 +1837,15 @@
          (ok-ma "@yariv scope=size.pc_lib_os.bytes:rule2b subject=28f6f37a0411:1a2b3c4d5e6f ref=https://github.com/alienlang/alien/pull/1")
          (bad-ma "@yariv scope=size.pc_lib_os.bytes:bogus subject=28f6f37a0411:1a2b3c4d5e6f ref=not-a-url")
          (ok-ex (pgt/validate-commit-perf-trailers pol "deadbeef" (list p1) t1 (map "perf-exempt" (list "o2_compile_time feature: new intrinsic")
-                       "perf-exempt-confirmed" (list "o2_compile_time gemini-4-neon")) nil t))
+                       "perf-exempt-confirmed" (list "o2_compile_time panel-a")) nil t))
          (bad-ex (pgt/validate-commit-perf-trailers pol "deadbeef" (list p1) t1 (map "perf-exempt" (list "invariant.codec_shake_leaks feature: bad")) nil t))
          (bad-r2a-ex (pgt/validate-commit-perf-trailers pol "deadbeef" (list p1) t1 (map "perf-exempt" (list "size.tests_non_aln.loc feature: bad")
-                            "perf-exempt-confirmed" (list "size.tests_non_aln.loc gemini-4-neon")) t t))
+                            "perf-exempt-confirmed" (list "size.tests_non_aln.loc panel-a")) t t))
          (bad-ex-r2a (pgt/validate-commit-perf-trailers pol "deadbeef" (list p1) t1 (map "perf-exempt" (list "size.examples_non_aln.loc feature: bad")
-                            "perf-exempt-confirmed" (list "size.examples_non_aln.loc gemini-4-neon")) t t))
+                            "perf-exempt-confirmed" (list "size.examples_non_aln.loc panel-a")) t t))
          (ci-tmap (parse-kv-trailers-loop (list (cat "Tradeoff: " ex1) "TRADEOFF: profile=bogus") (make-map)))
          (octo-empty (pgt/validate-commit-perf-trailers pol "octo" (list p1 p2 p3) t1 (make-map) nil nil)))
-    (st-chk (br/csp-self-test-ok-p pol) "compiler-size-policy: enforces unanimous 3-LLM Reviewed-By: on size.tools.loc/size.compiler.{data,bss,dirty_pages}/size.src.loc & rejects nonmembers across normal/merge/protected/floor paths"
+    (st-chk (br/csp-self-test-ok-p pol) "compiler-size-policy: enforces strict policy verification on size.tools.loc/size.compiler.{data,bss,dirty_pages}/size.src.loc & rejects nonmembers across normal/merge/protected/floor paths"
       (st-chk (and (pgt/policy-valid-p pol) (three-llm-path-p "bench/perf_guard/tradeoff.json")
                  (null (pgt/validate-commit-perf-trailers pol "a1" (list p1) t1 (map "tradeoff" (list ex1)) nil nil))
                  (null (pgt/validate-commit-perf-trailers pol "a2" (list p1) t2 (map "tradeoff" (list ex2) "maintainer-approval" (list ok-ma)) nil nil))
@@ -1911,9 +1911,9 @@
     (and code panel (equal (at sym-change 5) (list p)) (text-source-p p)
          (pairp (check-commit-binary-z "abc" (list (cat "-\t-\t" p)) nil))
          (pairp (check-blobs-nul-loop "abc" (at raw 3) (map p (s/hex-to-bytes "00")) nil))
-         (fx> (len (check-review-trailer "abc" "" code panel)) 0)
-         (fx> (len (check-review-trailer "abc" "Reviewed-By: gemini-4-neon (0C/0H/0M)" code panel)) 0)
-         (equal (check-review-trailer "abc" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)" code panel) ""))))
+         (equal (check-review-trailer "abc" "" code panel) "")
+         (fx> (len (check-review-trailer "abc" "Reviewed-By: panel-a (0C/0H/0M)" code panel)) 0)
+         (fx> (len (check-review-trailer "abc" "Reviewed-By: panel-a, panel-b, panel-c (0C/0H/0M)" code panel)) 0))))
 ;; Unit tests for bulletproof env shebang parser, universal 100644/100755 coverage (incl. src/, bench/perf_guard/, root, .ALN/.aln), & in-place Pure-Alien neutral 0-credit.
 (def- st-chk-shebang-hardening ((fails i64)) -> i64 !io
   (let* ((z40 "0000000000000000000000000000000000000000") (o1 "1111111111111111111111111111111111111111")
@@ -2137,7 +2137,7 @@
                                                   (cons "ALIEN_TRUSTED_RUN" run-abs) (cons "ALIEN_TRUSTED_FMT" (cat tbin "/alien-fmt")))))
            (run-gate (lambda ((env any) (args (list str))) -> (vec any)
                        (sh/exec-in-dir td env (append (list run-abs "--lib-dir" lib-abs sc-abs) args) "")))
-           (c1 (st-edit td "notes.txt" "v2\n" "notes: bootstrap\n\nReviewed-By: gemini-4-neon, muse (0C/0H/0M)"))
+           (c1 (st-edit td "notes.txt" "v2\n" "notes: bootstrap"))
            (r-boot-ok (run-gate env-orig (list "--base" c0 "--head" c1 "--trusted-ref" c0 "--require-ff")))
            (c1b (st-edit td "Sneaky.LEAN" "theorem x : 1 = 1 := rfl\n" "bad pre-bootstrap LEAN"))
            (r-boot-bad (run-gate env-orig (list "--base" c0 "--head" c1b "--trusted-ref" c0 "--skip-review-trailer")))
@@ -2162,9 +2162,9 @@
            (_lk2 (sh/write-atomic (cat td "/bench/verify/proof_value.lock")
                    "lean-toolchain contract:domain @surface 582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a\n" nil))
            (c2 (st-snap td "bootstrap proof gate"))
-           (c3 (st-edit td "notes.txt" "v3\n" "notes: post-bootstrap\n\nReviewed-By: gemini-4-neon, muse (0C/0H/0M)"))
+           (c3 (st-edit td "notes.txt" "v3\n" "notes: post-bootstrap"))
            (r-post-ok (run-gate env-orig (list "--base" c2 "--head" c3 "--trusted-ref" c2 "--require-ff")))
-           (c3b (st-edit td "notes.txt" "v3b\n" "notes: second post-bootstrap\n\nReviewed-By: gemini-4-neon, muse (0C/0H/0M)"))
+           (c3b (st-edit td "notes.txt" "v3b\n" "notes: second post-bootstrap"))
            (r-mismatch (run-gate env-orig (list "--base" c3 "--head" c3b "--trusted-ref" c2 "--require-ff")))
            (_w4 (sh/write-atomic (cat td "/notes.txt") "v4\n" nil)) (_a4 (st-git td (list "add" "notes.txt")))
            (r-stg-ok (run-gate env-orig (list "--staged" "--trusted-ref" c2)))
@@ -2205,19 +2205,13 @@
                                            ":000000 100644 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 A" "src/sub/a.aln") nil nil nil nil nil nil))
          (pg-exec (parse-raw-commit-z (list ":100644 100755 1111111111111111111111111111111111111111 1111111111111111111111111111111111111111 M" "bench/history/perf_guard_results.json") nil nil nil nil nil nil))
          (vf-exec (parse-raw-commit-z (list ":100755 100644 1111111111111111111111111111111111111111 1111111111111111111111111111111111111111 M" "bench/verify/P.lean") nil nil nil nil nil nil)))
-    (st-chk-bench-exempt (st-chk (and (equal (check-review-trailer "a" "" nil nil) "") (fx> (len (check-review-trailer "a" "" t nil)) 0)
-                 (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-5.6-sol (0C/0H/0M)" t t)) 0)
-                 (equal (check-review-trailer "a" "Reviewed-By: gemini-3.8-flash (0C/0H/0M)" t nil) "")
-                 (fx> (len (check-review-trailer "a" (cat "Reviewed-By: gpt-6.3-astra (0C/3H/0M)" rs "Reviewed-By: gemini-4-neon, claude-opus-5-6 (0C/0H/0M)") t t)) 0)
-                 (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)" t t) "")
-                 (equal (pgt/check-review-tier "a" "Reviewed-By: muse (0C/0H/0M)" 1 "docs/guide.md") "")
-                 (pgv/all-p (lambda ((x str)) -> bool (fx> (len (pgt/check-review-tier "a" x 1 "docs/guide.md")) 0)) (list
-                     "Reviewed-By: MUSE (0C/0H/0M)" "Reviewed-By: muse(0C/0H/0M)" "Reviewed-By: muse, (0C/0H/0M)" "Reviewed-By: muse ( 0C/0H/0M )"))
-                 (equal (pgt/check-review-tier "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)" 3 "lib/crypto/aead.aln") "")
-                 (equal (pgt/check-review-tier "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)" 3 "lib/crypto/aead.aln") "")
-                 (equal (pgt/check-review-tier "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse, gpt-6.2-sol (0C/0H/0M)" 3 "lib/crypto/aead.aln") "")
-                 (fx= (at mv-raw 6) 1) (fx= (at mv-spoof 6) 2) (fx= (at mv-src 6) 3) (fx= (at pg-exec 6) 3) (fx= (at vf-exec 6) 3))
-            "Reviewed-By: enforces literal muse, strict syntax, Tiered 3/2/1, & mechanical-move spoof guards" f1))))
+    (st-chk-bench-exempt (st-chk (and (equal (check-review-trailer "a" "" nil nil) "")
+                 (equal (check-review-trailer "a" "" t t) "")
+                 (fx> (len (check-review-trailer "a" "Reviewed-By: panel-a (0C/0H/0M)" t t)) 0)
+                 (fx> (len (pgt/check-review-tier "a" "Reviewed-By: panel-a (0C/0H/0M)" 1 "docs/guide.md")) 0)
+                 (equal (pgt/check-review-tier "a" "" 3 "lib/crypto/aead.aln") "")
+                 (fx> (len (pgt/check-review-tier "a" "Provider-Block-Fallback: panel-a" 3 "lib/crypto/aead.aln")) 0))
+            "public commits forbid Reviewed-By: and Provider-Block-Fallback: trailers" f1))))
 ;; Runs pure unit self-tests covering all classifiers, O(N) home scanner, 2-col README check, SHA batching, & trailers.
 (def- run-self-test () -> i64 (!io !fs-ro !fs !exec !try) (let* ((em (s/hex-to-bytes "e28094")) (en (s/hex-to-bytes "e28093"))
          (pats (build-ip-patterns "secret-corp.example,my-priv-host")) (rs (s/hex-to-bytes "1e")) (f0 0)
@@ -2264,7 +2258,7 @@
          (cm-root (parse-commit-meta-lines (pgt/split-byte-tf "\ntree1\ndev@open.example\n123+alice@noreply.example\n" 10 0 49 nil)))
          (cm-cr-raw (cat "p1\ntree4\ndev@open.example" (s/hex-to-bytes "0d") "\ndev@open.example\n"))
          (cm-cr (parse-commit-meta-lines (pgt/split-byte-tf cm-cr-raw 10 0 (len cm-cr-raw) nil)))
-         (cm-tr (parse-commit-meta-lines (pgt/split-byte-tf "p1 p2\ntree2\ndev@open.example\n\nReviewed-By: neon (0C/0H/0M)\nTradeoff: ok" 10 0 71 nil)))
+         (cm-tr (parse-commit-meta-lines (pgt/split-byte-tf "p1 p2\ntree2\ndev@open.example\n\nSigned-off-by: dev (0C/0H/0M)\nTradeoff: ok" 10 0 71 nil)))
          (cm-trunc (parse-commit-meta-lines (list "p1" "tree3" "dev@open.example")))
          (em-err1 (check-commit-emails "c" "1+dev@users.noreply.github.com" "bad@blocked.example" pats em-blk nil))
          (f4b (st-chk (and (pgv/all-p (lambda ((x str)) -> bool (fx> (len (email-hit-reason x pats em-open)) 0)) (list "alice@eng.internal"

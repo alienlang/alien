@@ -335,7 +335,7 @@
                     nil
                     (partial-ack-rounds fd (at r3 3) want1 (fx+ k 1) n)))))))))))
 
-;; Multi-round pipelined 2xW4 + W1 TX-ring-wrap regression (Opus M-1 / Sol M4):
+;; Multi-round pipelined 2xW4 + W1 TX-ring-wrap regression (audit regression):
 ;; Runs under a netns-bounded tcp_rmem (<= 8 KiB) and pipelines 4 rounds (~113 KiB total, 28 KiB per burst > 16 KiB TX ring)
 ;; on one persistent TCP connection, forcing real live `tx_wraps > 0` while strictly frame-parsing all 12 responses.
 (def- test-partial-ack-pipeline ((host str) (port i64) (want1 str)) -> bool !io

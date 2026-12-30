@@ -113,4 +113,4 @@ Weight, input, and precision disclosure: Multimodal OSS runs use deterministic s
 - `tools/scripts/sync-doc-links.aln --check`: PASS (0 errors).
 - `make check-pure-aln-gpu` and `make check-test-hygiene`: PASS (0 violations; `ml-h100-vit-mm-check` wired in `Makefile` with `$(ML_RT_BUILD)/alien-ml-rt` dependency).
 - `tools/scripts/check-oss-hygiene.aln`: PASS (`STRICT_IP_HITS=0`, 0 binary blobs, ASCII-only, 0 Markdown tables).
-- `tools/scripts/check_pre_push.aln`: 0 non-review violations; `--require-3-llm` is verified after unanimous 3-LLM read-only adversarial audit (`gemini-4-neon`, `claude-opus-5-6`, `gpt-6.2-sol`) and `Reviewed-By:` trailer amendment.
+- `tools/scripts/check_pre_push.aln`: 0 non-review violations; `--require-3-llm` is verified after unanimous 3-LLM read-only adversarial audit (`independent-reviewer`, `independent-reviewer`, `independent-reviewer`) and private review tracking (never include review trailers in public commits) trailer amendment.

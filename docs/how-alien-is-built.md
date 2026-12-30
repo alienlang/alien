@@ -24,13 +24,13 @@ lives in [`AGENTS.md`](../AGENTS.md), the [role briefs](../AGENTS.md#role-playbo
 
 - **Design-doc gate before implementation ([Design Review Process](design-review.md)):** Every new subsystem
   or major redesign starts with a written `docs/ALIEN-*-DESIGN.md` specification reviewed iteratively across
-  three independent frontier model families (Claude, Gemini, and GPT). Unanimous `APPROVE` is required on
+  three independent frontier model families (independent reviewers, and GPT). Unanimous `APPROVE` is required on
   core architecture, semantics, safety and proof plans, public API/ABI, and benchmark methodology before
   product implementation begins (capped at 15 rounds with explicit escalation rules).
 - **Tiered cross-family adversarial code audit & 100% pre-push review
   ([`docs/agents/review.md`](agents/review.md#1-mandatory-tiered-cross-family-adversarial-review-protocol)):**
   Zero unreviewed changes are pushed to `main`. The unified hook allowlist recognizes four independent
-  reviewer families (`{Gemini: 1, Claude: 2, OpenAI: 4, Muse: 8}`, with strict literal lowercase `muse` only) and
+  reviewer families (`{reviewer: 1, reviewer: 2, OpenAI: 4, Muse: 8}`, with strict literal lowercase `muse` only) and
   enforces tiered `3 / 2 / 1` cross-family review by taking the maximum tier across all touched paths:
   Tier 3 (`>= 3` distinct designated panel families, unanimous `0C/0H/0M`) for [`src/`](../src/),
   crypto/TLS/QUIC/Noise/sealing/keychain/auth/security/sandbox/ACR modules,
@@ -47,7 +47,7 @@ lives in [`AGENTS.md`](../AGENTS.md), the [role briefs](../AGENTS.md#role-playbo
   with two distinct clean designated reviewer families and at least three families across the two trailers.
   Round 2+ uses delta-only re-review of `REQUEST_CHANGES`
   seats unless new files outside prior scope were touched. Staged commit hygiene and non-`.aln` freeze
-  checks run at commit time via `.githooks/pre-commit` (`--staged`), while `Reviewed-By:` commit trailers
+  checks run at commit time via `.githooks/pre-commit` (`--staged`), while private review tracking (never include review trailers in public commits) commit trailers
   (exempting only regular `100644` generated benchmark result/summary/chart/README refreshes under
   [`bench/`](../bench/) outside [`bench/perf_guard/`](../bench/perf_guard/) and
   [`bench/verify/`](../bench/verify/), while keeping all oracles/pins/budgets/proofs/source gated) and

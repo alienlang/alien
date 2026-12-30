@@ -1,6 +1,6 @@
 # AlienVLM: Native Pure-Alien and Dual-Architecture CUDA Vision-Language Multimodal Inference Engine
 
-Status: approved (v16, unanimous 3/3 APPROVE with 0C/0H/0M/0L from Gemini 4 Neon, Claude Opus 5.5, and OpenAI GPT-6.2 Sol).
+Status: approved (v16, unanimous 3/3 APPROVE with 0C/0H/0M/0L from independent reviewer, independent reviewer, and OpenAI independent-reviewer Sol).
 
 ## 1. Mission, Scope, Reuse Boundaries, Licensing, and Non-Goals
 
