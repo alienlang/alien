@@ -75,15 +75,11 @@
 ;;; first with identical wp and dlen <= (u8-vec-len dst). Writers recheck
 ;;; defensively and leave dst strictly untouched on any error.
 (module ical_line_checked
-  (export FLAG-NONE FLAG-ALLOW-LF FLAG-ALLOW-GROUP FLAG-ENFORCE-75 FLAG-STRICT-DUP-PARAM
-          ical-meta-new ical-meta-rc ical-meta-err-off ical-meta-name-start
-          ical-meta-name-end ical-meta-group-start ical-meta-group-end
-          ical-meta-param-count ical-meta-value-start ical-meta-value-end
-          ical-meta-unfold-len ical-meta-fold-count ical-meta-flags-seen
-          ical-validate-into ical-validate-with-scratch-into ical-valid? ical-line-next-into ical-param-next-into
-          ical-unfold-check ical-unfold-into ical-fold-check ical-fold-into
-          ical-err-msg)
-
+  (export FLAG-NONE FLAG-ALLOW-LF FLAG-ALLOW-GROUP FLAG-ENFORCE-75 FLAG-STRICT-DUP-PARAM ical-meta-new ical-meta-rc
+    ical-meta-err-off ical-meta-name-start ical-meta-name-end ical-meta-group-start ical-meta-group-end
+    ical-meta-param-count ical-meta-value-start ical-meta-value-end ical-meta-unfold-len ical-meta-fold-count
+    ical-meta-flags-seen ical-validate-into ical-validate-with-scratch-into ical-valid? ical-line-next-into
+    ical-param-next-into ical-unfold-check ical-unfold-into ical-fold-check ical-fold-into ical-err-msg)
   ;; Default strict CRLF handling.
   (def FLAG-NONE () -> i64 0)
   ;; Admit bare LF folds and LF line terminators in addition to CRLF.
@@ -98,12 +94,10 @@
   (def ical-meta-new () -> !i64-vec (i64-vec-make 12 -1))
   ;; Raw unsigned range guard before a potentially boxed metadata return.
   (def- slot ((m &i64-vec) (i i64)) -> i64
-    (if (and (fx>= (i64-vec-len m) 12) (u64< (i64-vec-ref m i) 1099511627776))
-      (i64-vec-ref m i) -1))
+    (if (and (fx>= (i64-vec-len m) 12) (u64< (i64-vec-ref m i) 1099511627776)) (i64-vec-ref m i) -1))
   ;; Accept only documented signed status values without boxing corrupt slots.
   (def ical-meta-rc ((m &i64-vec)) -> i64
-    (if (and (fx>= (i64-vec-len m) 12) (u64< (u64+ (i64-vec-ref m 0) 15) 17))
-      (i64-vec-ref m 0) -1))
+    (if (and (fx>= (i64-vec-len m) 12) (u64< (u64+ (i64-vec-ref m 0) 15) 17)) (i64-vec-ref m 0) -1))
   ;; Absolute diagnostic offset, or next position on success.
   (def ical-meta-err-off ((m &i64-vec)) -> i64 (slot m 1))
   ;; First byte of the property name.
@@ -126,14 +120,11 @@
   (def ical-meta-fold-count ((m &i64-vec)) -> i64 (slot m 10))
   ;; Observed feature bits: 1 group, 2 LF, 4 params, 8 quoted value.
   (def ical-meta-flags-seen ((m &i64-vec)) -> i64
-    (if (and (fx>= (i64-vec-len m) 12) (u64< (i64-vec-ref m 11) 16))
-      (i64-vec-ref m 11) -1))
-
+    (if (and (fx>= (i64-vec-len m) 12) (u64< (i64-vec-ref m 11) 16)) (i64-vec-ref m 11) -1))
   ;; O(1) admission, before arithmetic or byte reads; caps at 1024 params.
   (def- args? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64)) -> bool
-    (and (u64< s 1099511627776) (u64< e 1099511627776) (fx<= s e)
-         (fx<= e (u8-vec-len b)) (u64< f 16) (u64< ml 1152921504606846976)
-         (u64< mp 1152921504606846976) (fx<= mp 1024)))
+    (and (u64< s 1099511627776) (u64< e 1099511627776) (fx<= s e) (fx<= e (u8-vec-len b)) (u64< f 16)
+      (u64< ml 1152921504606846976) (u64< mp 1152921504606846976) (fx<= mp 1024)))
   ;; Pack a diagnostic into a bounded negative fixnum.
   (def- fail ((rc i64) (p i64)) -> i64 (fx- rc (fx* p 16)))
   ;; Decode the public error from a packed diagnostic.
@@ -142,598 +133,373 @@
   (def- offset ((r i64)) -> i64 (if (fx= r -1) -1 (fxshr (fx- 0 r) 4)))
   ;; Fold length at p (CRLF WSP, or LF WSP under the LF flag); 0 if none.
   (def- fold-at ((b &u8-vec) (p i64) (e i64) (f i64)) -> i64
-    (cond ((fx>= p e) 0)
-      ((fx= (u8-vec-ref b p) 13)
-       (if (and (fx< (fx+ p 2) e) (fx= (u8-vec-ref b (fx+ p 1)) 10)
-                (or (fx= (u8-vec-ref b (fx+ p 2)) 32) (fx= (u8-vec-ref b (fx+ p 2)) 9))) 3 0))
-      ((and (fx> (fxand f 1) 0) (fx= (u8-vec-ref b p) 10)
-            (fx< (fx+ p 1) e) (or (fx= (u8-vec-ref b (fx+ p 1)) 32) (fx= (u8-vec-ref b (fx+ p 1)) 9))) 2)
-      (t 0)))
+    (cond ((fx>= p e) 0) ((fx= (u8-vec-ref b p) 13)
+        (if (and (fx< (fx+ p 2) e) (fx= (u8-vec-ref b (fx+ p 1)) 10)
+            (or (fx= (u8-vec-ref b (fx+ p 2)) 32) (fx= (u8-vec-ref b (fx+ p 2)) 9))) 3 0))
+      ((and (fx> (fxand f 1) 0) (fx= (u8-vec-ref b p) 10) (fx< (fx+ p 1) e)
+          (or (fx= (u8-vec-ref b (fx+ p 1)) 32) (fx= (u8-vec-ref b (fx+ p 1)) 9))) 2) (t 0)))
   ;; Advance past one logical byte unit, skipping a fold sequence at p.
   (def- adv ((b &u8-vec) (p i64) (e i64) (f i64)) -> i64
-    (if (fx>= p e) p
-      (let ((n (fold-at b p e f))) (if (fx> n 0) (fx+ p n) (fx+ p 1)))))
+    (if (fx>= p e) p (let ((n (fold-at b p e f))) (if (fx> n 0) (fx+ p n) (fx+ p 1)))))
   ;; Position of the next logical byte, skipping all consecutive folds at p.
   (def- fskip ((b &u8-vec) (p i64) (e i64) (f i64)) -> i64
     (let ((n (fold-at b p e f))) (if (fx> n 0) (fskip b (fx+ p n) e f) p)))
   ;; iana-token byte: ALPHA, DIGIT or hyphen.
   (def- tok? ((c i64)) -> bool
-    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
-        (and (fx>= c 97) (fx<= c 122)) (fx= c 45)))
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 45)))
   ;; Trimmed token end, one past the last token byte (folds outside excluded).
   (def- tok-span ((b &u8-vec) (p i64) (e i64) (f i64) (last i64)) -> i64
-    (cond ((fx>= p e) last)
-      ((fx> (fold-at b p e f) 0) (tok-span b (adv b p e f) e f last))
-      ((tok? (u8-vec-ref b p)) (tok-span b (adv b p e f) e f (fx+ p 1)))
-      (t last)))
+    (cond ((fx>= p e) last) ((fx> (fold-at b p e f) 0) (tok-span b (adv b p e f) e f last))
+      ((tok? (u8-vec-ref b p)) (tok-span b (adv b p e f) e f (fx+ p 1))) (t last)))
   ;; Forbidden value byte: CTL or DEL (HTAB stays legal).
-  (def- ctl? ((c i64)) -> bool
-    (and (fx< c 128) (or (fx>= c 127) (and (fx< c 32) (not (fx= c 9))))))
+  (def- ctl? ((c i64)) -> bool (and (fx< c 128) (or (fx>= c 127) (and (fx< c 32) (not (fx= c 9))))))
   ;; Unquoted paramtext byte: SAFE-CHAR ASCII (separators end it).
   (def- safe? ((c i64)) -> bool
-    (or (fx= c 32) (fx= c 9) (fx= c 33) (and (fx>= c 35) (fx<= c 43))
-        (and (fx>= c 45) (fx<= c 57)) (and (fx>= c 60) (fx<= c 126))))
+    (or (fx= c 32) (fx= c 9) (fx= c 33) (and (fx>= c 35) (fx<= c 43)) (and (fx>= c 45) (fx<= c 57))
+      (and (fx>= c 60) (fx<= c 126))))
   ;; Quoted-string byte: any printable byte except DQUOTE (and HTAB).
-  (def- qsafe? ((c i64)) -> bool
-    (or (fx= c 9) (and (fx>= c 32) (fx<= c 126) (not (fx= c 34)))))
-  ;; End of one unquoted value; position of "," ";" ":" or end, or fail.
-  ;; SAFE-CHAR is ASCII-safe plus NON-US-ASCII (U+0080..U+009F included).
-  (def- uval-loop ((b &u8-vec) (p i64) (e i64) (f i64)
-                   (rem i64) (cp i64) (mn i64)) -> i64
+  (def- qsafe? ((c i64)) -> bool (or (fx= c 9) (and (fx>= c 32) (fx<= c 126) (not (fx= c 34)))))
+  ;; End of one unquoted value; position of "," ";" ":" or end, or fail. SAFE-CHAR is ASCII-safe plus NON-US-ASCII
+  ;; (U+0080..U+009F included).
+  (def- uval-loop ((b &u8-vec) (p i64) (e i64) (f i64) (rem i64) (cp i64) (mn i64)) -> i64
     (cond ((fx>= p e) (if (fx= rem 0) p (fail -8 p)))
       ((fx> (fold-at b p e f) 0) (uval-loop b (adv b p e f) e f rem cp mn))
-      ((fx> rem 0)
-       (let ((c (u8-vec-ref b p)))
-         (if (not (and (fx>= c 128) (fx<= c 191))) (fail -8 p)
-           (let* ((ncp (fxor (fxshl cp 6) (fxand c 63))) (nrem (fx- rem 1)))
-             (cond ((fx> nrem 0) (uval-loop b (fx+ p 1) e f nrem ncp mn))
-               ((or (fx< ncp mn) (fx> ncp 1114111)
-                    (and (fx>= ncp 55296) (fx<= ncp 57343))) (fail -8 p))
-               (t (uval-loop b (fx+ p 1) e f 0 0 0)))))))
-      ((or (fx= (u8-vec-ref b p) 44) (fx= (u8-vec-ref b p) 59)
-           (fx= (u8-vec-ref b p) 58)) p)
+      ((fx> rem 0) (let ((c (u8-vec-ref b p)))
+          (if (not (and (fx>= c 128) (fx<= c 191))) (fail -8 p)
+            (let* ((ncp (fxor (fxshl cp 6) (fxand c 63))) (nrem (fx- rem 1)))
+              (cond ((fx> nrem 0) (uval-loop b (fx+ p 1) e f nrem ncp mn))
+                ((or (fx< ncp mn) (fx> ncp 1114111) (and (fx>= ncp 55296) (fx<= ncp 57343))) (fail -8 p))
+                (t (uval-loop b (fx+ p 1) e f 0 0 0)))))))
+      ((or (fx= (u8-vec-ref b p) 44) (fx= (u8-vec-ref b p) 59) (fx= (u8-vec-ref b p) 58)) p)
       ((fx>= (u8-vec-ref b p) 128)
-       (let ((c (u8-vec-ref b p)))
-         (cond ((and (fx>= c 194) (fx<= c 223)) (uval-loop b (fx+ p 1) e f 1 (fxand c 31) 0))
-           ((and (fx>= c 224) (fx<= c 239)) (uval-loop b (fx+ p 1) e f 2 (fxand c 15) 2048))
-           ((and (fx>= c 240) (fx<= c 244)) (uval-loop b (fx+ p 1) e f 3 (fxand c 7) 65536))
-           (t (fail -8 p)))))
-      ((safe? (u8-vec-ref b p)) (uval-loop b (adv b p e f) e f 0 0 0))
-      (t (fail -8 p))))
-  ;; Position after the closing quote, or fail for CTL/DEL/unterminated.
-  ;; QSAFE-CHAR likewise includes NON-US-ASCII (U+0080..U+009F too).
-  (def- qval-loop ((b &u8-vec) (p i64) (e i64) (f i64)
-                   (rem i64) (cp i64) (mn i64)) -> i64
-    (cond ((fx>= p e) (fail -9 p))
-      ((fx> (fold-at b p e f) 0) (qval-loop b (adv b p e f) e f rem cp mn))
-      ((fx> rem 0)
-       (let ((c (u8-vec-ref b p)))
-         (if (not (and (fx>= c 128) (fx<= c 191))) (fail -9 p)
-           (let* ((ncp (fxor (fxshl cp 6) (fxand c 63))) (nrem (fx- rem 1)))
-             (cond ((fx> nrem 0) (qval-loop b (fx+ p 1) e f nrem ncp mn))
-               ((or (fx< ncp mn) (fx> ncp 1114111)
-                    (and (fx>= ncp 55296) (fx<= ncp 57343))) (fail -9 p))
-               (t (qval-loop b (fx+ p 1) e f 0 0 0)))))))
-      ((fx= (u8-vec-ref b p) 34) (fx+ p 1))
+        (let ((c (u8-vec-ref b p)))
+          (cond ((and (fx>= c 194) (fx<= c 223)) (uval-loop b (fx+ p 1) e f 1 (fxand c 31) 0))
+            ((and (fx>= c 224) (fx<= c 239)) (uval-loop b (fx+ p 1) e f 2 (fxand c 15) 2048))
+            ((and (fx>= c 240) (fx<= c 244)) (uval-loop b (fx+ p 1) e f 3 (fxand c 7) 65536)) (t (fail -8 p)))))
+      ((safe? (u8-vec-ref b p)) (uval-loop b (adv b p e f) e f 0 0 0)) (t (fail -8 p))))
+  ;; Position after the closing quote, or fail for CTL/DEL/unterminated. QSAFE-CHAR likewise includes NON-US-ASCII
+  ;; (U+0080..U+009F too).
+  (def- qval-loop ((b &u8-vec) (p i64) (e i64) (f i64) (rem i64) (cp i64) (mn i64)) -> i64
+    (cond ((fx>= p e) (fail -9 p)) ((fx> (fold-at b p e f) 0) (qval-loop b (adv b p e f) e f rem cp mn))
+      ((fx> rem 0) (let ((c (u8-vec-ref b p)))
+          (if (not (and (fx>= c 128) (fx<= c 191))) (fail -9 p)
+            (let* ((ncp (fxor (fxshl cp 6) (fxand c 63))) (nrem (fx- rem 1)))
+              (cond ((fx> nrem 0) (qval-loop b (fx+ p 1) e f nrem ncp mn))
+                ((or (fx< ncp mn) (fx> ncp 1114111) (and (fx>= ncp 55296) (fx<= ncp 57343))) (fail -9 p))
+                (t (qval-loop b (fx+ p 1) e f 0 0 0))))))) ((fx= (u8-vec-ref b p) 34) (fx+ p 1))
       ((fx>= (u8-vec-ref b p) 128)
-       (let ((c (u8-vec-ref b p)))
-         (cond ((and (fx>= c 194) (fx<= c 223)) (qval-loop b (fx+ p 1) e f 1 (fxand c 31) 0))
-           ((and (fx>= c 224) (fx<= c 239)) (qval-loop b (fx+ p 1) e f 2 (fxand c 15) 2048))
-           ((and (fx>= c 240) (fx<= c 244)) (qval-loop b (fx+ p 1) e f 3 (fxand c 7) 65536))
-           (t (fail -9 p)))))
-      ((qsafe? (u8-vec-ref b p)) (qval-loop b (adv b p e f) e f 0 0 0))
-      (t (fail -9 p))))
+        (let ((c (u8-vec-ref b p)))
+          (cond ((and (fx>= c 194) (fx<= c 223)) (qval-loop b (fx+ p 1) e f 1 (fxand c 31) 0))
+            ((and (fx>= c 224) (fx<= c 239)) (qval-loop b (fx+ p 1) e f 2 (fxand c 15) 2048))
+            ((and (fx>= c 240) (fx<= c 244)) (qval-loop b (fx+ p 1) e f 3 (fxand c 7) 65536)) (t (fail -9 p)))))
+      ((qsafe? (u8-vec-ref b p)) (qval-loop b (adv b p e f) e f 0 0 0)) (t (fail -9 p))))
   ;; One param value packed as end | quoted<<40; empty values accepted.
   (def- one-val ((b &u8-vec) (p i64) (e i64) (f i64)) -> i64
-    (cond ((fx>= p e) p)
-      ((fx> (fold-at b p e f) 0) (one-val b (adv b p e f) e f))
+    (cond ((fx>= p e) p) ((fx> (fold-at b p e f) 0) (one-val b (adv b p e f) e f))
       ((fx= (u8-vec-ref b p) 34)
-       (let ((r (qval-loop b (adv b p e f) e f 0 0 0)))
-         (cond ((fx< r 0) r)
-           (t (fxor r (fxshl 1 40))))))
+        (let ((r (qval-loop b (adv b p e f) e f 0 0 0))) (cond ((fx< r 0) r) (t (fxor r (fxshl 1 40))))))
       (t (uval-loop b p e f 0 0 0))))
   ;; All values of one param: end | count<<40 | quoted<<58, or fail.
   (def- pval-max ((b &u8-vec) (p i64) (e i64) (f i64) (n i64) (q i64)) -> i64
     (let ((r (one-val b p e f)))
-      (if (fx< r 0)
-        r
-        (let* ((end (fxand r 1099511627775))
-               (nn (if (fx< n 262143) (fx+ n 1) n))
-               (qq (fxor q (fxshr r 40)))
-               (end2 (fskip b end e f)))
-          (if (and (fx< end2 e) (fx= (u8-vec-ref b end2) 44))
-            (pval-max b (adv b end2 e f) e f nn qq)
+      (if (fx< r 0) r (let* ((end (fxand r 1099511627775)) (nn (if (fx< n 262143) (fx+ n 1) n))
+            (qq (fxor q (fxshr r 40))) (end2 (fskip b end e f)))
+          (if (and (fx< end2 e) (fx= (u8-vec-ref b end2) 44)) (pval-max b (adv b end2 e f) e f nn qq)
             (fxor end2 (fxor (fxshl nn 40) (fxshl qq 58))))))))
   ;; End of one ";name=value,..." param after its name; separator or fail.
   (def- param-end ((b &u8-vec) (p i64) (e i64) (f i64)) -> i64
-    (let* ((s (fskip b p e f))
-           (qs (tok-span b s e f s))
-           (q (fskip b qs e f)))
-      (cond ((fx= qs s) (fail -7 s))
-        ((not (and (fx< q e) (fx= (u8-vec-ref b q) 61))) (fail -6 q))
-        (t (let ((r (pval-max b (adv b q e f) e f 0 0)))
-             (if (fx< r 0) r (fxand r 1099511627775)))))))
+    (let* ((s (fskip b p e f)) (qs (tok-span b s e f s)) (q (fskip b qs e f)))
+      (cond ((fx= qs s) (fail -7 s)) ((not (and (fx< q e) (fx= (u8-vec-ref b q) 61))) (fail -6 q))
+        (t (let ((r (pval-max b (adv b q e f) e f 0 0))) (if (fx< r 0) r (fxand r 1099511627775)))))))
   ;; ASCII fold for duplicate comparison.
   (def- lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
   ;; Unfolded case-insensitive equality over trimmed spans, folds skipped.
-  (def- name-eq-loop ((b &u8-vec) (p i64) (e1 i64) (q i64) (e2 i64)
-                      (le i64) (f i64)) -> bool
-    (cond ((and (fx>= p e1) (fx>= q e2)) t)
-      ((or (fx>= p e1) (fx>= q e2)) nil)
+  (def- name-eq-loop ((b &u8-vec) (p i64) (e1 i64) (q i64) (e2 i64) (le i64) (f i64)) -> bool
+    (cond ((and (fx>= p e1) (fx>= q e2)) t) ((or (fx>= p e1) (fx>= q e2)) nil)
       (t (let ((n1 (fold-at b p le f)) (n2 (fold-at b q le f)))
-           (cond ((fx> n1 0) (name-eq-loop b (fx+ p n1) e1 q e2 le f))
-             ((fx> n2 0) (name-eq-loop b p e1 (fx+ q n2) e2 le f))
-             (t (and (fx= (lower (u8-vec-ref b p)) (lower (u8-vec-ref b q)))
-                     (name-eq-loop b (fx+ p 1) e1 (fx+ q 1) e2 le f))))))))
+          (cond ((fx> n1 0) (name-eq-loop b (fx+ p n1) e1 q e2 le f))
+            ((fx> n2 0) (name-eq-loop b p e1 (fx+ q n2) e2 le f))
+            (t (and (fx= (lower (u8-vec-ref b p)) (lower (u8-vec-ref b q)))
+                (name-eq-loop b (fx+ p 1) e1 (fx+ q 1) e2 le f))))))))
   ;; Case-insensitive unfolded span comparison without allocating substrings.
   (def- name-eq? ((b &u8-vec) (p i64) (q i64) (s i64) (e i64) (le i64) (f i64)) -> bool
-    (and (fx> (fx- q p) 0) (fx> (fx- e s) 0)
-         (name-eq-loop b p q s e le f)))
+    (and (fx> (fx- q p) 0) (fx> (fx- e s) 0) (name-eq-loop b p q s e le f)))
   ;; Prior-param scan over validated input only, bounded by the cap.
-  (def- dup-loop ((b &u8-vec) (p i64) (stop i64) (e i64) (f i64)
-                  (s i64) (te i64)) -> bool
-    (if (fx>= p stop)
-      nil
-      (let ((q0 (fskip b p e f)))
-        (cond
-          ((or (fx>= q0 e) (fx>= q0 stop) (fx>= p e)) nil)
-          ((fx= (u8-vec-ref b q0) 58) nil)
-          (t
-           (let* ((pn (fskip b (adv b q0 e f) e f))
-                  (qs (tok-span b pn e f pn))
-                  (r (param-end b pn e f)))
-             (cond ((fx= qs pn) nil)
-               ((fx< r 0) nil)
-               ((fx> r stop) (name-eq? b pn qs s te e f))
-               (t (or (name-eq? b pn qs s te e f)
-                      (dup-loop b r stop e f s te))))))))))
+  (def- dup-loop ((b &u8-vec) (p i64) (stop i64) (e i64) (f i64) (s i64) (te i64)) -> bool
+    (if (fx>= p stop) nil (let ((q0 (fskip b p e f)))
+        (cond ((or (fx>= q0 e) (fx>= q0 stop) (fx>= p e)) nil) ((fx= (u8-vec-ref b q0) 58) nil)
+          (t (let* ((pn (fskip b (adv b q0 e f) e f)) (qs (tok-span b pn e f pn)) (r (param-end b pn e f)))
+              (cond ((fx= qs pn) nil) ((fx< r 0) nil) ((fx> r stop) (name-eq? b pn qs s te e f))
+                (t (or (name-eq? b pn qs s te e f) (dup-loop b r stop e f s te))))))))))
   ;; Logical value scan with a UTF-8 state machine across folds.
-  (def- val-loop ((b &u8-vec) (p i64) (e i64) (f i64)
-                  (rem i64) (cp i64) (mn i64)) -> i64
+  (def- val-loop ((b &u8-vec) (p i64) (e i64) (f i64) (rem i64) (cp i64) (mn i64)) -> i64
     (cond ((fx>= p e) (if (fx= rem 0) p (fail -12 p)))
       ((fx> (fold-at b p e f) 0) (val-loop b (adv b p e f) e f rem cp mn))
       ((fx= (u8-vec-ref b p) 13)
-       (cond ((fx> rem 0) (fail -12 p))
-         ((and (fx< (fx+ p 1) e) (fx= (u8-vec-ref b (fx+ p 1)) 10)) p)
-         (t (fail -14 p))))
-      ((fx= (u8-vec-ref b p) 10)
-       (cond ((fx> rem 0) (fail -12 p))
-         ((fx> (fxand f 1) 0) p)
-         (t (fail -14 p))))
+        (cond ((fx> rem 0) (fail -12 p)) ((and (fx< (fx+ p 1) e) (fx= (u8-vec-ref b (fx+ p 1)) 10)) p)
+          (t (fail -14 p)))) ((fx= (u8-vec-ref b p) 10)
+        (cond ((fx> rem 0) (fail -12 p)) ((fx> (fxand f 1) 0) p) (t (fail -14 p))))
       (t (let ((c (u8-vec-ref b p)))
-           (cond
-             ((fx> rem 0)
-              (if (not (and (fx>= c 128) (fx<= c 191))) (fail -12 p)
+          (cond ((fx> rem 0) (if (not (and (fx>= c 128) (fx<= c 191))) (fail -12 p)
                 (let* ((ncp (fxor (fxshl cp 6) (fxand c 63))) (nrem (fx- rem 1)))
                   (cond ((fx> nrem 0) (val-loop b (fx+ p 1) e f nrem ncp mn))
-                    ((or (fx< ncp mn) (fx> ncp 1114111)
-                         (and (fx>= ncp 55296) (fx<= ncp 57343))) (fail -12 p))
+                    ((or (fx< ncp mn) (fx> ncp 1114111) (and (fx>= ncp 55296) (fx<= ncp 57343))) (fail -12 p))
                     (t (val-loop b (fx+ p 1) e f 0 0 0))))))
-             ((fx< c 128)
-              (if (ctl? c) (fail -11 p) (val-loop b (fx+ p 1) e f 0 0 0)))
-             ((and (fx>= c 194) (fx<= c 223)) (val-loop b (fx+ p 1) e f 1 (fxand c 31) 0))
-             ((and (fx>= c 224) (fx<= c 239)) (val-loop b (fx+ p 1) e f 2 (fxand c 15) 2048))
-             ((and (fx>= c 240) (fx<= c 244)) (val-loop b (fx+ p 1) e f 3 (fxand c 7) 65536))
-             (t (fail -12 p)))))))
+            ((fx< c 128) (if (ctl? c) (fail -11 p) (val-loop b (fx+ p 1) e f 0 0 0)))
+            ((and (fx>= c 194) (fx<= c 223)) (val-loop b (fx+ p 1) e f 1 (fxand c 31) 0))
+            ((and (fx>= c 224) (fx<= c 239)) (val-loop b (fx+ p 1) e f 2 (fxand c 15) 2048))
+            ((and (fx>= c 240) (fx<= c 244)) (val-loop b (fx+ p 1) e f 3 (fxand c 7) 65536)) (t (fail -12 p)))))))
   ;; Parameter fold: ";" params then ":". Returns value end or fail.
-  (def- params-loop ((b &u8-vec) (p i64) (e i64) (f i64)
-                    (mp i64) (ps i64) (n i64)) -> i64
-    (cond ((fx>= p e) (fail -6 p))
-      ((fx> (fold-at b p e f) 0) (params-loop b (adv b p e f) e f mp ps n))
+  (def- params-loop ((b &u8-vec) (p i64) (e i64) (f i64) (mp i64) (ps i64) (n i64)) -> i64
+    (cond ((fx>= p e) (fail -6 p)) ((fx> (fold-at b p e f) 0) (params-loop b (adv b p e f) e f mp ps n))
       ((fx= (u8-vec-ref b p) 58) (val-loop b (adv b p e f) e f 0 0 0))
       ((fx= (u8-vec-ref b p) 59)
-       (cond ((fx>= n mp) (fail -3 p))
-         ((and (fx> (fxand f 8) 0) (fx>= n 64)) (fail -3 p))
-         (t (let* ((q (fskip b (adv b p e f) e f))
-                   (r (param-end b q e f)))
-              (cond ((fx< r 0) r)
-                ((and (fx> (fxand f 8) 0)
-                      (let* ((qs (tok-span b q e f q)))
-                        (dup-loop b ps p e f q qs))) (fail -10 q))
-                (t (params-loop b r e f mp ps (fx+ n 1))))))))
-      (t (fail -6 p))))
+        (cond ((fx>= n mp) (fail -3 p)) ((and (fx> (fxand f 8) 0) (fx>= n 64)) (fail -3 p))
+          (t (let* ((q (fskip b (adv b p e f) e f)) (r (param-end b q e f)))
+              (cond ((fx< r 0) r) ((and (fx> (fxand f 8) 0)
+                    (let* ((qs (tok-span b q e f q))) (dup-loop b ps p e f q qs))) (fail -10 q))
+                (t (params-loop b r e f mp ps (fx+ n 1)))))))) (t (fail -6 p))))
   ;; Physical tally over a validated value span: folds | lf<<48, or fail.
-  (def- tally ((b &u8-vec) (p i64) (e i64) (f i64)
-              (phys i64) (folds i64) (lf i64)) -> i64
+  (def- tally ((b &u8-vec) (p i64) (e i64) (f i64) (phys i64) (folds i64) (lf i64)) -> i64
     (cond ((fx>= p e) (fxor (if (fx< folds 16777215) folds 16777215) (fxshl lf 48)))
       (t (let ((n (fold-at b p e f)))
-           (cond ((fx> n 0)
-                  (tally b (fx+ p n) e f 1 (fx+ folds 1) (if (fx= n 2) 1 lf)))
-                ((fx= (u8-vec-ref b p) 13) (fail -14 p))
-                ((fx= (u8-vec-ref b p) 10) (fail -14 p))
-                ((and (fx> (fxand f 4) 0) (fx> (fx+ phys 1) 75)) (fail -13 (fx+ p 1)))
-                (t (tally b (fx+ p 1) e f (fx+ phys 1) folds lf)))))))
+          (cond ((fx> n 0) (tally b (fx+ p n) e f 1 (fx+ folds 1) (if (fx= n 2) 1 lf)))
+            ((fx= (u8-vec-ref b p) 13) (fail -14 p)) ((fx= (u8-vec-ref b p) 10) (fail -14 p))
+            ((and (fx> (fxand f 4) 0) (fx> (fx+ phys 1) 75)) (fail -13 (fx+ p 1)))
+            (t (tally b (fx+ p 1) e f (fx+ phys 1) folds lf)))))))
   ;; Shared production grammar. Returns value end, or a packed failure.
   (def- scan ((b &u8-vec) (s i64) (e i64) (f i64) (mp i64)) -> i64
-    (let* ((ns (fskip b s e f))
-           (t1s (tok-span b ns e f ns))
-           (t1 (fskip b t1s e f)))
-      (cond ((fx= t1s ns) (fail -4 ns))
-        ((and (fx< t1 e) (fx= (u8-vec-ref b t1) 46) (fx= (fxand f 2) 0)) (fail -5 t1))
-        (t (let* ((dot (and (fx< t1 e) (fx= (u8-vec-ref b t1) 46)))
-                  (ns2 (if dot (fskip b (adv b t1 e f) e f) ns))
-                  (nes (tok-span b ns2 e f ns2))
-                  (ne (fskip b nes e f)))
-             (cond ((and dot (fx= nes ns2)) (fail -4 ns2))
-               (t (let ((r (params-loop b ne e f mp ne 0)))
-                    (if (fx< r 0) r
-                      (let ((sd (tally b s r f 0 0 0)))
-                        (if (fx< sd 0) sd r)))))))))))
+    (let* ((ns (fskip b s e f)) (t1s (tok-span b ns e f ns)) (t1 (fskip b t1s e f)))
+      (cond ((fx= t1s ns) (fail -4 ns)) ((and (fx< t1 e) (fx= (u8-vec-ref b t1) 46) (fx= (fxand f 2) 0)) (fail -5 t1))
+        (t (let* ((dot (and (fx< t1 e) (fx= (u8-vec-ref b t1) 46))) (ns2 (if dot (fskip b (adv b t1 e f) e f) ns))
+              (nes (tok-span b ns2 e f ns2)) (ne (fskip b nes e f)))
+            (cond ((and dot (fx= nes ns2)) (fail -4 ns2))
+              (t (let ((r (params-loop b ne e f mp ne 0)))
+                  (if (fx< r 0) r (let ((sd (tally b s r f 0 0 0))) (if (fx< sd 0) sd r)))))))))))
   ;; Grammar without the scratchless dup cap, for the scratch path.
   (def- scan-nodup ((b &u8-vec) (s i64) (e i64) (f i64) (mp i64)) -> i64
-    (let* ((ns (fskip b s e f))
-           (t1s (tok-span b ns e f ns))
-           (t1 (fskip b t1s e f)))
-      (cond ((fx= t1s ns) (fail -4 ns))
-        ((and (fx< t1 e) (fx= (u8-vec-ref b t1) 46) (fx= (fxand f 2) 0)) (fail -5 t1))
-        (t (let* ((dot (and (fx< t1 e) (fx= (u8-vec-ref b t1) 46)))
-                  (ns2 (if dot (fskip b (adv b t1 e f) e f) ns))
-                  (nes (tok-span b ns2 e f ns2))
-                  (ne (fskip b nes e f)))
-             (cond ((and dot (fx= nes ns2)) (fail -4 ns2))
-               (t (let ((r (params-loop b ne e (fxand f 7) mp ne 0)))
-                    (if (fx< r 0) r
-                      (let ((sd (tally b s r f 0 0 0)))
-                        (if (fx< sd 0) sd r)))))))))))
+    (let* ((ns (fskip b s e f)) (t1s (tok-span b ns e f ns)) (t1 (fskip b t1s e f)))
+      (cond ((fx= t1s ns) (fail -4 ns)) ((and (fx< t1 e) (fx= (u8-vec-ref b t1) 46) (fx= (fxand f 2) 0)) (fail -5 t1))
+        (t (let* ((dot (and (fx< t1 e) (fx= (u8-vec-ref b t1) 46))) (ns2 (if dot (fskip b (adv b t1 e f) e f) ns))
+              (nes (tok-span b ns2 e f ns2)) (ne (fskip b nes e f)))
+            (cond ((and dot (fx= nes ns2)) (fail -4 ns2))
+              (t (let ((r (params-loop b ne e (fxand f 7) mp ne 0)))
+                  (if (fx< r 0) r (let ((sd (tally b s r f 0 0 0))) (if (fx< sd 0) sd r)))))))))))
   ;; Count logical bytes in [s, vend); unfolded length, exact.
   (def- count-logical ((b &u8-vec) (p i64) (vend i64) (f i64) (n i64)) -> i64
-    (cond ((fx>= p vend) n)
-      ((fx> (fold-at b p vend f) 0)
-       (count-logical b (adv b p vend f) vend f n))
+    (cond ((fx>= p vend) n) ((fx> (fold-at b p vend f) 0) (count-logical b (adv b p vend f) vend f n))
       (t (count-logical b (fx+ p 1) vend f (fx+ n 1)))))
   ;; One parameter of the stats pass, packed as end | count<<40 | q<<58.
   (def- stats-one ((b &u8-vec) (p i64) (e i64) (f i64)) -> i64
-    (let* ((s0 (fskip b p e f))
-           (pn (fskip b (adv b s0 e f) e f))
-           (qs (tok-span b pn e f pn))
-           (q (fskip b qs e f)))
-      (cond ((fx= qs pn) (fail -7 pn))
-        ((not (and (fx< q e) (fx= (u8-vec-ref b q) 61))) (fail -6 q))
+    (let* ((s0 (fskip b p e f)) (pn (fskip b (adv b s0 e f) e f)) (qs (tok-span b pn e f pn)) (q (fskip b qs e f)))
+      (cond ((fx= qs pn) (fail -7 pn)) ((not (and (fx< q e) (fx= (u8-vec-ref b q) 61))) (fail -6 q))
         (t (pval-max b (adv b q e f) e f 0 0)))))
   ;; Pack stats result: value-start field | count<<40 | quoted<<58.
-  (def- stats-pack ((vs i64) (n i64) (q i64)) -> i64
-    (fxor vs (fxor (fxshl n 40) (fxshl (if (fx> q 0) 1 0) 58))))
+  (def- stats-pack ((vs i64) (n i64) (q i64)) -> i64 (fxor vs (fxor (fxshl n 40) (fxshl (if (fx> q 0) 1 0) 58))))
   ;; Count params and detect quoted values on a validated line.
-  (def- stats-loop ((b &u8-vec) (p i64) (e i64) (f i64)
-                    (n i64) (q i64)) -> i64
+  (def- stats-loop ((b &u8-vec) (p i64) (e i64) (f i64) (n i64) (q i64)) -> i64
     (let ((q0 (fskip b p e f)))
       (if (fx>= q0 e) (stats-pack (fx+ q0 1) n q)
         (let ((b0 (u8-vec-ref b q0)))
           (cond ((fx= b0 58) (stats-pack (fx+ q0 1) n q))
-            ((fx= b0 59)
-             (let ((r (stats-one b q0 e f)))
-               (if (fx< r 0) r
-                 (stats-loop b (fxand r 1099511627775) e f (fx+ n 1)
-                             (fxor q (fxshr r 58))))))
+            ((fx= b0 59) (let ((r (stats-one b q0 e f)))
+                (if (fx< r 0) r (stats-loop b (fxand r 1099511627775) e f (fx+ n 1) (fxor q (fxshr r 58))))))
             (t (stats-pack (fx+ q0 1) n q)))))))
   ;; Write all twelve summary slots, preserving any tail slots.
-  (def- meta ((m !i64-vec) (rc i64) (off i64) (ns i64) (ne i64)
-              (gs i64) (ge i64) (n i64) (vs i64) (ve i64)
-              (ul i64) (fc i64) (fl i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-          m 0 rc) 1 off) 2 ns) 3 ne) 4 gs) 5 ge) 6 n) 7 vs) 8 ve) 9 ul)
-      10 fc) 11 fl))
+  (def- meta ((m !i64-vec) (rc i64) (off i64) (ns i64) (ne i64) (gs i64) (ge i64) (n i64) (vs i64) (ve i64) (ul i64)
+      (fc i64) (fl i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set
+          (i64-vec-set (i64-vec-set (i64-vec-set
+                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 ns) 3
+                      ne) 4 gs) 5 ge) 6 n) 7 vs) 8 ve) 9 ul) 10 fc) 11 fl))
   ;; Deterministic metadata failure with no partially committed counts.
-  (def- fail-into ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
-    (meta m rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+  (def- fail-into ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec (meta m rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
   ;; Collect validated spans and counts by re-walking the accepted line.
-  (def- collect ((b &u8-vec) (s i64) (vend i64) (e i64) (f i64)
-                 (m !i64-vec)) -> !i64-vec
-    (let* ((ns (fskip b s e f))
-           (t1s (tok-span b ns e f ns))
-           (t1 (fskip b t1s e f))
-           (dot (and (fx> (fxand f 2) 0) (fx< t1 e) (fx= (u8-vec-ref b t1) 46)))
-           (ns2 (if dot (fskip b (adv b t1 e f) e f) ns))
-           (nes (tok-span b ns2 e f ns2))
-           (ne (fskip b nes e f))
-           (sd (tally b s vend f 0 0 0))
-           (ul (count-logical b s vend f 0))
-           (next (if (fx< vend e)
-                     (if (fx= (u8-vec-ref b vend) 13) (fx+ vend 2) (fx+ vend 1))
-                     vend))
-           (st (stats-loop b ne e f 0 0))
-           (fl (fxor (if dot 1 0)
-                     (if (or (fx> (fxshr sd 48) 0)
-                           (and (fx< vend e) (fx= (u8-vec-ref b vend) 10))) 2 0))))
-      (meta m 0 next ns2 nes
-        (if dot ns -1) (if dot t1s -1)
-        (fxand (fxshr st 40) 262143)
-        (fxand st 1099511627775) vend ul
-        (fxand sd 16777215)
-        (fx+ fl (fx+ (if (fx> (fxand (fxshr st 40) 262143) 0) 4 0)
-                     (if (fx> (fxshr st 58) 0) 8 0))))))
+  (def- collect ((b &u8-vec) (s i64) (vend i64) (e i64) (f i64) (m !i64-vec)) -> !i64-vec
+    (let* ((ns (fskip b s e f)) (t1s (tok-span b ns e f ns)) (t1 (fskip b t1s e f))
+        (dot (and (fx> (fxand f 2) 0) (fx< t1 e) (fx= (u8-vec-ref b t1) 46)))
+        (ns2 (if dot (fskip b (adv b t1 e f) e f) ns)) (nes (tok-span b ns2 e f ns2)) (ne (fskip b nes e f))
+        (sd (tally b s vend f 0 0 0)) (ul (count-logical b s vend f 0))
+        (next (if (fx< vend e) (if (fx= (u8-vec-ref b vend) 13) (fx+ vend 2) (fx+ vend 1)) vend))
+        (st (stats-loop b ne e f 0 0))
+        (fl (fxor (if dot 1 0) (if (or (fx> (fxshr sd 48) 0) (and (fx< vend e) (fx= (u8-vec-ref b vend) 10))) 2 0))))
+      (meta m 0 next ns2 nes (if dot ns -1) (if dot t1s -1) (fxand (fxshr st 40) 262143) (fxand st 1099511627775) vend
+        ul (fxand sd 16777215) (fx+ fl
+          (fx+ (if (fx> (fxand (fxshr st 40) 262143) 0) 4 0) (if (fx> (fxshr st 58) 0) 8 0))))))
   ;; Full checked summary; next position on success, offset on failure.
-  (def ical-validate-into ((b &u8-vec) (s i64) (e i64) (f i64)
-                           (ml i64) (mp i64) (m !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len m) 12) m)
-      ((not (args? b s e f ml mp)) (fail-into m -1 -1))
+  (def ical-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 12) m) ((not (args? b s e f ml mp)) (fail-into m -1 -1))
       ((fx> (fx- e s) ml) (fail-into m -2 s))
       (t (let ((r (scan b s e f mp)))
-           (if (fx< r 0) (fail-into m (status r) (offset r))
-             (let* ((nx (if (fx< r e)
-                            (if (fx= (u8-vec-ref b r) 13) (fx+ r 2) (fx+ r 1))
-                            r)))
-               (if (fx< nx e) (fail-into m -14 nx)
-                 (collect b s r e f m))))))))
+          (if (fx< r 0) (fail-into m (status r) (offset r))
+            (let* ((nx (if (fx< r e) (if (fx= (u8-vec-ref b r) 13) (fx+ r 2) (fx+ r 1)) r)))
+              (if (fx< nx e) (fail-into m -14 nx) (collect b s r e f m))))))))
   ;; Allocation-free scalar predicate over the shared scanner.
-  (def ical-valid? ((b &u8-vec) (s i64) (e i64) (f i64)
-                    (ml i64) (mp i64)) -> bool
+  (def ical-valid? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64)) -> bool
     (if (or (not (args? b s e f ml mp)) (fx> (fx- e s) ml)) nil
-      (let ((r (scan b s e f mp)))
-        (and (fx>= r 0) (fx= (after-line b r e) e)))))
+      (let ((r (scan b s e f mp))) (and (fx>= r 0) (fx= (after-line b r e) e)))))
   ;; Streaming line iterator over a multi-line calendar/vCard stream.
-  (def ical-line-next-into ((b &u8-vec) (s i64) (e i64) (pos i64)
-                            (f i64) (ml i64) (mp i64) (m !i64-vec)) -> !i64-vec
-    (cond ((fx< (i64-vec-len m) 12) m)
-      ((or (not (args? b s e f ml mp)) (fx< pos s) (fx> pos e)) (fail-into m -1 -1))
-      ((fx> (fx- e s) ml) (fail-into m -2 s))
-      ((fx= pos e) (meta m 0 e -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+  (def ical-line-next-into ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (ml i64) (mp i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 12) m) ((or (not (args? b s e f ml mp)) (fx< pos s) (fx> pos e)) (fail-into m -1 -1))
+      ((fx> (fx- e s) ml) (fail-into m -2 s)) ((fx= pos e) (meta m 0 e -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
       (t (let ((r (scan b pos e f mp)))
-           (if (fx< r 0) (fail-into m (status r) (offset r))
-             (i64-vec-set (collect b pos r e f m) 0 1))))))
+          (if (fx< r 0) (fail-into m (status r) (offset r)) (i64-vec-set (collect b pos r e f m) 0 1))))))
   ;; Write the eight-slot parameter result, preserving any tail slots.
-  (def- pmeta ((m !i64-vec) (rc i64) (next i64) (ns i64)
-               (ne i64) (vs i64) (ve i64) (n i64) (q i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 next) 2 ns)
-      3 ne) 4 vs) 5 ve) 6 n) 7 q))
+  (def- pmeta ((m !i64-vec) (rc i64) (next i64) (ns i64) (ne i64) (vs i64) (ve i64) (n i64) (q i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set
+          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 next) 2 ns) 3 ne) 4 vs) 5 ve) 6
+        n) 7 q))
   ;; Streaming parameter iterator over one property's parameter list.
-  (def ical-param-next-into ((b &u8-vec) (ps i64) (pe i64) (pos i64)
-                             (f i64) (mp i64) (m !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len m) 8) m)
-      ((or (not (u64< ps 1099511627776)) (not (u64< pe 1099511627776))
-           (not (u64< pos 1099511627776)) (not (u64< f 16))
-           (not (u64< mp 1152921504606846976)) (fx> mp 1024)
-           (fx> ps pe) (fx> pe (u8-vec-len b))
-           (fx< pos ps) (fx> pos pe)) (pmeta m -1 -1 -1 -1 -1 -1 -1 -1))
+  (def ical-param-next-into ((b &u8-vec) (ps i64) (pe i64) (pos i64) (f i64) (mp i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 8) m)
+      ((or (not (u64< ps 1099511627776)) (not (u64< pe 1099511627776)) (not (u64< pos 1099511627776))
+          (not (u64< f 16)) (not (u64< mp 1152921504606846976)) (fx> mp 1024) (fx> ps pe) (fx> pe (u8-vec-len b))
+          (fx< pos ps) (fx> pos pe)) (pmeta m -1 -1 -1 -1 -1 -1 -1 -1))
       ((fx>= pos pe) (pmeta m 0 pe -1 -1 -1 -1 -1 -1))
-      (t
-       (let ((q (fskip b pos pe f)))
-         (cond
-           ((fx>= q pe) (pmeta m -1 -1 -1 -1 -1 -1 -1 -1))
-           ((fx= (u8-vec-ref b q) 58) (pmeta m 0 pe -1 -1 -1 -1 -1 -1))
-           ((not (fx= (u8-vec-ref b q) 59))
-            (pmeta m -6 pos -1 -1 -1 -1 -1 -1))
-           ((fx= mp 0) (pmeta m -3 pos -1 -1 -1 -1 -1 -1))
-           (t
-            (let* ((pn (fskip b (adv b q pe f) pe f))
-                   (nes (tok-span b pn pe f pn))
-                   (ne (fskip b nes pe f))
-                   (r (param-end b pn pe f)))
-              (cond ((fx< r 0) (pmeta m (status r) (offset r) -1 -1 -1 -1 -1 -1))
-                ((fx= nes pn) (pmeta m -7 pn -1 -1 -1 -1 -1 -1))
-                (t (let* ((v (pval-max b (adv b ne pe f) pe f 0 0)))
-                     (cond ((fx< v 0) (pmeta m (status v) (offset v) -1 -1 -1 -1 -1 -1))
-                       (t (pmeta m 1 (fxand v 1099511627775) pn nes
-                            (fskip b (adv b ne pe f) pe f)
-                            (fxand v 1099511627775)
-                            (fxand (fxshr v 40) 262143)
-                            (fxand (fxshr v 58) 1))))))))))))))
+      (t (let ((q (fskip b pos pe f)))
+          (cond ((fx>= q pe) (pmeta m -1 -1 -1 -1 -1 -1 -1 -1))
+            ((fx= (u8-vec-ref b q) 58) (pmeta m 0 pe -1 -1 -1 -1 -1 -1))
+            ((not (fx= (u8-vec-ref b q) 59)) (pmeta m -6 pos -1 -1 -1 -1 -1 -1))
+            ((fx= mp 0) (pmeta m -3 pos -1 -1 -1 -1 -1 -1))
+            (t (let* ((pn (fskip b (adv b q pe f) pe f)) (nes (tok-span b pn pe f pn)) (ne (fskip b nes pe f))
+                  (r (param-end b pn pe f)))
+                (cond ((fx< r 0) (pmeta m (status r) (offset r) -1 -1 -1 -1 -1 -1))
+                  ((fx= nes pn) (pmeta m -7 pn -1 -1 -1 -1 -1 -1))
+                  (t (let* ((v (pval-max b (adv b ne pe f) pe f 0 0)))
+                      (cond ((fx< v 0) (pmeta m (status v) (offset v) -1 -1 -1 -1 -1 -1))
+                        (t (pmeta m 1 (fxand v 1099511627775) pn nes (fskip b (adv b ne pe f) pe f)
+                            (fxand v 1099511627775) (fxand (fxshr v 40) 262143) (fxand (fxshr v 58) 1))))))))))))))
   ;; Unfolded name compare for scratch sorting, folds skipped.
-  (def- cmp-loop ((b &u8-vec) (p i64) (e1 i64) (q i64) (e2 i64)
-                  (le i64) (f i64)) -> i64
-    (cond ((and (fx>= p e1) (fx>= q e2)) 0)
-      ((fx>= p e1) -1)
-      ((fx>= q e2) 1)
+  (def- cmp-loop ((b &u8-vec) (p i64) (e1 i64) (q i64) (e2 i64) (le i64) (f i64)) -> i64
+    (cond ((and (fx>= p e1) (fx>= q e2)) 0) ((fx>= p e1) -1) ((fx>= q e2) 1)
       (t (let ((n1 (fold-at b p le f)) (n2 (fold-at b q le f)))
-           (cond ((fx> n1 0) (cmp-loop b (fx+ p n1) e1 q e2 le f))
-             ((fx> n2 0) (cmp-loop b p e1 (fx+ q n2) e2 le f))
-             (t (let ((a (lower (u8-vec-ref b p))) (c (lower (u8-vec-ref b q))))
-                  (cond ((fx< a c) -1) ((fx> a c) 1)
-                    (t (cmp-loop b (fx+ p 1) e1 (fx+ q 1) e2 le f))))))))))
+          (cond ((fx> n1 0) (cmp-loop b (fx+ p n1) e1 q e2 le f)) ((fx> n2 0) (cmp-loop b p e1 (fx+ q n2) e2 le f))
+            (t (let ((a (lower (u8-vec-ref b p))) (c (lower (u8-vec-ref b q))))
+                (cond ((fx< a c) -1) ((fx> a c) 1) (t (cmp-loop b (fx+ p 1) e1 (fx+ q 1) e2 le f))))))))))
   ;; Swap two scratch entries in place.
   (def- swap-entries ((sc !i64-vec) (i i64) (j i64)) -> !i64-vec
-    (let* ((i2 (fx* i 2)) (j2 (fx* j 2))
-           (a0 (i64-vec-ref sc i2)) (a1 (i64-vec-ref sc (fx+ i2 1)))
-           (b0 (i64-vec-ref sc j2)) (b1 (i64-vec-ref sc (fx+ j2 1))))
+    (let* ((i2 (fx* i 2)) (j2 (fx* j 2)) (a0 (i64-vec-ref sc i2)) (a1 (i64-vec-ref sc (fx+ i2 1)))
+        (b0 (i64-vec-ref sc j2)) (b1 (i64-vec-ref sc (fx+ j2 1))))
       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set sc i2 b0) (fx+ i2 1) b1) j2 a0) (fx+ j2 1) a1)))
   ;; Sift one heap node down into its subtree.
-  (def- sift-loop ((b &u8-vec) (le i64) (f i64) (sc !i64-vec)
-                   (n i64) (i i64)) -> !i64-vec
-    (let* ((l (fx+ (fx* i 2) 1))
-           (r (fx+ l 1))
-           (c1 (if (fx< l n)
-                 (cmp-loop b (i64-vec-ref sc (fx* i 2)) (i64-vec-ref sc (fx+ (fx* i 2) 1))
-                   (i64-vec-ref sc (fx* l 2)) (i64-vec-ref sc (fx+ (fx* l 2) 1)) le f)
-                 0))
-           (s1 (if (fx< l n) (i64-vec-ref sc (fx* i 2)) 0))
-           (s2 (if (fx< l n) (i64-vec-ref sc (fx* l 2)) 0))
-           (less1 (and (fx< l n) (or (fx= c1 -1) (and (fx= c1 0) (fx< s1 s2)))))
-           (m1 (if less1 l i))
-           (c2 (if (fx< r n)
-                 (cmp-loop b (i64-vec-ref sc (fx* m1 2)) (i64-vec-ref sc (fx+ (fx* m1 2) 1))
-                   (i64-vec-ref sc (fx* r 2)) (i64-vec-ref sc (fx+ (fx* r 2) 1)) le f)
-                 0))
-           (s3 (if (fx< r n) (i64-vec-ref sc (fx* m1 2)) 0))
-           (s4 (if (fx< r n) (i64-vec-ref sc (fx* r 2)) 0))
-           (less2 (and (fx< r n) (or (fx= c2 -1) (and (fx= c2 0) (fx< s3 s4)))))
-           (m2 (if less2 r m1)))
-      (if (fx= m2 i) sc
-        (sift-loop b le f (swap-entries sc i m2) n m2))))
+  (def- sift-loop ((b &u8-vec) (le i64) (f i64) (sc !i64-vec) (n i64) (i i64)) -> !i64-vec
+    (let* ((l (fx+ (fx* i 2) 1)) (r (fx+ l 1))
+        (c1 (if (fx< l n) (cmp-loop b (i64-vec-ref sc (fx* i 2)) (i64-vec-ref sc (fx+ (fx* i 2) 1))
+              (i64-vec-ref sc (fx* l 2)) (i64-vec-ref sc (fx+ (fx* l 2) 1)) le f) 0))
+        (s1 (if (fx< l n) (i64-vec-ref sc (fx* i 2)) 0)) (s2 (if (fx< l n) (i64-vec-ref sc (fx* l 2)) 0))
+        (less1 (and (fx< l n) (or (fx= c1 -1) (and (fx= c1 0) (fx< s1 s2))))) (m1 (if less1 l i))
+        (c2 (if (fx< r n) (cmp-loop b (i64-vec-ref sc (fx* m1 2)) (i64-vec-ref sc (fx+ (fx* m1 2) 1))
+              (i64-vec-ref sc (fx* r 2)) (i64-vec-ref sc (fx+ (fx* r 2) 1)) le f) 0))
+        (s3 (if (fx< r n) (i64-vec-ref sc (fx* m1 2)) 0)) (s4 (if (fx< r n) (i64-vec-ref sc (fx* r 2)) 0))
+        (less2 (and (fx< r n) (or (fx= c2 -1) (and (fx= c2 0) (fx< s3 s4))))) (m2 (if less2 r m1)))
+      (if (fx= m2 i) sc (sift-loop b le f (swap-entries sc i m2) n m2))))
   ;; Heapify from index i downward to zero.
-  (def- build-loop ((b &u8-vec) (le i64) (f i64) (sc !i64-vec)
-                    (n i64) (i i64)) -> !i64-vec
-    (if (fx< i 0) sc
-      (build-loop b le f (sift-loop b le f sc n i) n (fx- i 1))))
+  (def- build-loop ((b &u8-vec) (le i64) (f i64) (sc !i64-vec) (n i64) (i i64)) -> !i64-vec
+    (if (fx< i 0) sc (build-loop b le f (sift-loop b le f sc n i) n (fx- i 1))))
   ;; Extract the max until only the smallest remains sorted.
-  (def- sort-loop ((b &u8-vec) (le i64) (f i64) (sc !i64-vec)
-                   (end i64)) -> !i64-vec
-    (if (fx<= end 0) sc
-      (sort-loop b le f (sift-loop b le f (swap-entries sc 0 end) end 0) (fx- end 1))))
+  (def- sort-loop ((b &u8-vec) (le i64) (f i64) (sc !i64-vec) (end i64)) -> !i64-vec
+    (if (fx<= end 0) sc (sort-loop b le f (sift-loop b le f (swap-entries sc 0 end) end 0) (fx- end 1))))
   ;; In-place heapsort of the first n scratch entries.
   (def- heap-sort ((b &u8-vec) (le i64) (f i64) (sc !i64-vec) (n i64)) -> !i64-vec
-    (if (fx<= n 1) sc
-      (sort-loop b le f (build-loop b le f sc n (fx- (fx/ n 2) 1)) (fx- n 1))))
+    (if (fx<= n 1) sc (sort-loop b le f (build-loop b le f sc n (fx- (fx/ n 2) 1)) (fx- n 1))))
   ;; Earliest second occurrence among sorted equals, or -1 when clean.
-  (def- dup-scan ((b &u8-vec) (le i64) (f i64) (sc !i64-vec)
-                  (n i64) (i i64) (best i64)) -> i64
+  (def- dup-scan ((b &u8-vec) (le i64) (f i64) (sc !i64-vec) (n i64) (i i64) (best i64)) -> i64
     (if (fx>= i (fx- n 1)) best
       (let ((c (cmp-loop b (i64-vec-ref sc (fx* i 2)) (i64-vec-ref sc (fx+ (fx* i 2) 1))
-                   (i64-vec-ref sc (fx* (fx+ i 1) 2)) (i64-vec-ref sc (fx+ (fx* (fx+ i 1) 2) 1)) le f)))
-        (if (fx= c 0)
-          (let ((cand (if (fx< (i64-vec-ref sc (fx* i 2)) (i64-vec-ref sc (fx* (fx+ i 1) 2)))
-                        (i64-vec-ref sc (fx* (fx+ i 1) 2))
-                        (i64-vec-ref sc (fx* i 2)))))
+              (i64-vec-ref sc (fx* (fx+ i 1) 2)) (i64-vec-ref sc (fx+ (fx* (fx+ i 1) 2) 1)) le f)))
+        (if (fx= c 0) (let ((cand (if (fx< (i64-vec-ref sc (fx* i 2)) (i64-vec-ref sc (fx* (fx+ i 1) 2)))
+                  (i64-vec-ref sc (fx* (fx+ i 1) 2)) (i64-vec-ref sc (fx* i 2)))))
             (dup-scan b le f sc n (fx+ i 1) (if (or (fx= best -1) (fx< cand best)) cand best)))
           (dup-scan b le f sc n (fx+ i 1) best)))))
   ;; Fill scratch pairs from a validated line, returning scratch only.
   (def- collect-loop-sc ((b &u8-vec) (p i64) (e i64) (f i64) (n i64) (sc !i64-vec)) -> !i64-vec
-    (cond ((fx>= p e) sc)
-      ((fx> (fold-at b p e f) 0) (collect-loop-sc b (adv b p e f) e f n sc))
+    (cond ((fx>= p e) sc) ((fx> (fold-at b p e f) 0) (collect-loop-sc b (adv b p e f) e f n sc))
       ((fx= (u8-vec-ref b p) 58) sc)
       ((fx= (u8-vec-ref b p) 59)
-       (let* ((q (fskip b (adv b p e f) e f))
-              (qs (tok-span b q e f q))
-              (r (param-end b q e f)))
-         (if (fx< r 0) sc
-           (collect-loop-sc b r e f (fx+ n 1)
-             (i64-vec-set (i64-vec-set sc (fx* n 2) q) (fx+ (fx* n 2) 1) qs)))))
-      (t sc)))
+        (let* ((q (fskip b (adv b p e f) e f)) (qs (tok-span b q e f q)) (r (param-end b q e f)))
+          (if (fx< r 0) sc (collect-loop-sc b r e f (fx+ n 1)
+              (i64-vec-set (i64-vec-set sc (fx* n 2) q) (fx+ (fx* n 2) 1) qs))))) (t sc)))
   ;; Name-end of a validated line for the scratch collector.
   (def- scratch-start ((b &u8-vec) (s i64) (e i64) (f i64)) -> i64
-    (let* ((ns (fskip b s e f))
-           (t1s (tok-span b ns e f ns))
-           (t1 (fskip b t1s e f))
-           (dot (and (fx> (fxand f 2) 0) (fx< t1 e) (fx= (u8-vec-ref b t1) 46)))
-           (ns2 (if dot (fskip b (adv b t1 e f) e f) ns))
-           (nes (tok-span b ns2 e f ns2)))
+    (let* ((ns (fskip b s e f)) (t1s (tok-span b ns e f ns)) (t1 (fskip b t1s e f))
+        (dot (and (fx> (fxand f 2) 0) (fx< t1 e) (fx= (u8-vec-ref b t1) 46)))
+        (ns2 (if dot (fskip b (adv b t1 e f) e f) ns)) (nes (tok-span b ns2 e f ns2)))
       (fskip b nes e f)))
   ;; Scratch validate sharing collect for metadata after dup sorting.
-  (def ical-validate-with-scratch-into ((b &u8-vec) (s i64) (e i64) (f i64)
-                                        (ml i64) (mp i64) (m !i64-vec) (sc !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len m) 12) m)
-      ((not (args? b s e f ml mp)) (fail-into m -1 -1))
-      ((fx> (fx- e s) ml) (fail-into m -2 s))
-      ((fx< (i64-vec-len sc) (fx* mp 2)) (fail-into m -1 -1))
+  (def ical-validate-with-scratch-into
+    ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (m !i64-vec) (sc !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 12) m) ((not (args? b s e f ml mp)) (fail-into m -1 -1))
+      ((fx> (fx- e s) ml) (fail-into m -2 s)) ((fx< (i64-vec-len sc) (fx* mp 2)) (fail-into m -1 -1))
       (t (let ((r (scan-nodup b s e f mp)))
-           (if (fx< r 0) (fail-into m (status r) (offset r))
-             (let* ((nx (if (fx< r e)
-                             (if (fx= (u8-vec-ref b r) 13) (fx+ r 2) (fx+ r 1))
-                             r)))
-               (cond ((fx< nx e) (fail-into m -14 nx))
-                 ((and (fx> (fxand f 8) 0) (fx> mp 0))
-                  (let* ((st (stats-loop b (scratch-start b s e f) e f 0 0))
-                         (n (fxand (fxshr st 40) 262143))
-                         ((sc1 !i64-vec) (collect-loop-sc b (scratch-start b s e f) e f 0 sc))
-                         ((sc2 !i64-vec) (heap-sort b e f sc1 n))
-                         (dup (dup-scan b e f sc2 n 0 -1)))
-                    (if (fx< dup 0) (collect b s r e f m) (fail-into m -10 dup))))
-                 (t (collect b s r e f m)))))))))
+          (if (fx< r 0) (fail-into m (status r) (offset r))
+            (let* ((nx (if (fx< r e) (if (fx= (u8-vec-ref b r) 13) (fx+ r 2) (fx+ r 1)) r)))
+              (cond ((fx< nx e) (fail-into m -14 nx))
+                ((and (fx> (fxand f 8) 0) (fx> mp 0))
+                  (let* ((st (stats-loop b (scratch-start b s e f) e f 0 0)) (n (fxand (fxshr st 40) 262143))
+                      ((sc1 !i64-vec) (collect-loop-sc b (scratch-start b s e f) e f 0 sc))
+                      ((sc2 !i64-vec) (heap-sort b e f sc1 n)) (dup (dup-scan b e f sc2 n 0 -1)))
+                    (if (fx< dup 0) (collect b s r e f m) (fail-into m -10 dup)))) (t (collect b s r e f m)))))))))
   ;; Window, caps and destination room before any scanning.
-  (def- room? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64)
-              (mp i64) (dlen i64) (wp i64)) -> i64
-    (cond ((or (not (u64< s 1099511627776)) (not (u64< e 1099511627776))
-               (not (u64< dlen 1152921504606846976))
-               (not (u64< wp 1152921504606846976)) (fx> wp dlen)
-               (fx> s e) (fx> e (u8-vec-len b)) (not (u64< f 16))
-               (not (u64< ml 1152921504606846976))
-               (not (u64< mp 1152921504606846976)) (fx> mp 1024)) -1)
-      ((fx> (fx- e s) ml) -2)
-      ((fx= dlen 0) -15)
-      (t 0)))
+  (def- room? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (dlen i64) (wp i64)) -> i64
+    (cond ((or (not (u64< s 1099511627776)) (not (u64< e 1099511627776)) (not (u64< dlen 1152921504606846976))
+          (not (u64< wp 1152921504606846976)) (fx> wp dlen) (fx> s e) (fx> e (u8-vec-len b)) (not (u64< f 16))
+          (not (u64< ml 1152921504606846976)) (not (u64< mp 1152921504606846976)) (fx> mp 1024)) -1)
+      ((fx> (fx- e s) ml) -2) ((fx= dlen 0) -15) (t 0)))
   ;; Position just after the end of a scanned line (no terminator => r).
   (def- after-line ((b &u8-vec) (r i64) (e i64)) -> i64
-    (cond
-      ((fx>= r e) r)
-      ((fx= (u8-vec-ref b r) 13) (fx+ r 2))
-      (t (fx+ r 1))))
+    (cond ((fx>= r e) r) ((fx= (u8-vec-ref b r) 13) (fx+ r 2)) (t (fx+ r 1))))
   ;; Validate the line and return the exact unfolded byte length.
-  (def ical-unfold-check ((b &u8-vec) (s i64) (e i64) (f i64)
-                          (ml i64) (mp i64) (dlen i64) (wp i64)) -> i64
+  (def ical-unfold-check ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (dlen i64) (wp i64)) -> i64
     (let ((a (room? b s e f ml mp dlen wp)))
-      (if (not (fx= a 0))
-        a
-        (let ((r (scan b s e f mp)))
-          (cond
-            ((fx< r 0) (status r))
-            ((fx< (after-line b r e) e) -14)
-            (t
-             (let ((ul (count-logical b s r f 0)))
-               (if (fx> ul (fx- dlen wp)) -15 ul))))))))
+      (if (not (fx= a 0)) a (let ((r (scan b s e f mp)))
+          (cond ((fx< r 0) (status r)) ((fx< (after-line b r e) e) -14)
+            (t (let ((ul (count-logical b s r f 0))) (if (fx> ul (fx- dlen wp)) -15 ul))))))))
   ;; Copy logical bytes while skipping fold sequences.
-  (def- unfold-copy ((b &u8-vec) (p i64) (vend i64) (f i64)
-                     (d !u8-vec) (w i64)) -> !u8-vec
-    (cond ((fx>= p vend) d)
-      ((fx> (fold-at b p vend f) 0) (unfold-copy b (adv b p vend f) vend f d w))
+  (def- unfold-copy ((b &u8-vec) (p i64) (vend i64) (f i64) (d !u8-vec) (w i64)) -> !u8-vec
+    (cond ((fx>= p vend) d) ((fx> (fold-at b p vend f) 0) (unfold-copy b (adv b p vend f) vend f d w))
       (t (unfold-copy b (fx+ p 1) vend f (u8-vec-set d w (u8-vec-ref b p)) (fx+ w 1)))))
   ;; Unfold after successful preflight; dst is strictly untouched on error.
-  (def ical-unfold-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64)
-                         (mp i64) (d !u8-vec) (wp i64)) -> !u8-vec
+  (def ical-unfold-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (d !u8-vec) (wp i64)) -> !u8-vec
     (if (fx< (ical-unfold-check b s e f ml mp (u8-vec-len d) wp) 0) d
-      (let ((r (scan b s e f mp)))
-        (unfold-copy b s r f d wp))))
+      (let ((r (scan b s e f mp))) (unfold-copy b s r f d wp))))
   ;; UTF-8 codepoint length at a lead boundary (input already validated).
-  (def- clen ((c i64)) -> i64
-    (cond ((fx< c 128) 1) ((fx< c 224) 2) ((fx< c 240) 3) (t 4)))
+  (def- clen ((c i64)) -> i64 (cond ((fx< c 128) 1) ((fx< c 224) 2) ((fx< c 240) 3) (t 4)))
   ;; Advance over n logical bytes, crossing folds as needed.
   (def- skipn ((b &u8-vec) (p i64) (n i64) (e i64) (f i64)) -> i64
-    (cond ((fx= n 0) p)
-      ((fx> (fold-at b p e f) 0) (skipn b (adv b p e f) n e f))
+    (cond ((fx= n 0) p) ((fx> (fold-at b p e f) 0) (skipn b (adv b p e f) n e f))
       (t (skipn b (fx+ p 1) (fx- n 1) e f))))
   ;; Folded output byte count without writing.
-  (def- fold-size-loop ((b &u8-vec) (p i64) (vend i64) (f i64)
-                        (phys i64) (n i64)) -> i64
-    (cond ((fx>= p vend) n)
-      ((fx> (fold-at b p vend f) 0)
-       (fold-size-loop b (adv b p vend f) vend f phys n))
-      (t (let* ((l (clen (u8-vec-ref b p)))
-                (fold? (and (fx> phys 0) (fx> (fx+ phys l) 75)))
-                (phys2 (if fold? 1 phys)))
-             (fold-size-loop b (skipn b p l vend f) vend f
-                             (fx+ phys2 l) (fx+ n (if fold? (fx+ l 3) l)))))))
+  (def- fold-size-loop ((b &u8-vec) (p i64) (vend i64) (f i64) (phys i64) (n i64)) -> i64
+    (cond ((fx>= p vend) n) ((fx> (fold-at b p vend f) 0) (fold-size-loop b (adv b p vend f) vend f phys n))
+      (t (let* ((l (clen (u8-vec-ref b p))) (fold? (and (fx> phys 0) (fx> (fx+ phys l) 75)))
+            (phys2 (if fold? 1 phys)))
+          (fold-size-loop b (skipn b p l vend f) vend f (fx+ phys2 l) (fx+ n (if fold? (fx+ l 3) l)))))))
   ;; Validate the line and return the exact folded byte length.
-  (def ical-fold-check ((b &u8-vec) (s i64) (e i64) (f i64)
-                        (ml i64) (mp i64) (dlen i64) (wp i64)) -> i64
+  (def ical-fold-check ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (dlen i64) (wp i64)) -> i64
     (let ((a (room? b s e f ml mp dlen wp)))
-      (if (not (fx= a 0))
-        a
-        (let ((r (scan b s e f mp)))
-          (cond
-            ((fx< r 0) (status r))
-            ((fx< (after-line b r e) e) -14)
-            (t
-             (let ((sz (fold-size-loop b s r f 0 0)))
-               (if (fx> sz (fx- dlen wp)) -15 sz))))))))
+      (if (not (fx= a 0)) a (let ((r (scan b s e f mp)))
+          (cond ((fx< r 0) (status r)) ((fx< (after-line b r e) e) -14)
+            (t (let ((sz (fold-size-loop b s r f 0 0))) (if (fx> sz (fx- dlen wp)) -15 sz))))))))
   ;; Copy n logical bytes from a boundary, crossing folds as needed.
-  (def- fold-copy ((b &u8-vec) (p i64) (n i64) (e i64) (f i64)
-                   (d !u8-vec) (w i64)) -> !u8-vec
-    (cond ((fx= n 0) d)
-      ((fx> (fold-at b p e f) 0) (fold-copy b (adv b p e f) n e f d w))
-      (t (fold-copy b (fx+ p 1) (fx- n 1) e f
-                    (u8-vec-set d w (u8-vec-ref b p)) (fx+ w 1)))))
+  (def- fold-copy ((b &u8-vec) (p i64) (n i64) (e i64) (f i64) (d !u8-vec) (w i64)) -> !u8-vec
+    (cond ((fx= n 0) d) ((fx> (fold-at b p e f) 0) (fold-copy b (adv b p e f) n e f d w))
+      (t (fold-copy b (fx+ p 1) (fx- n 1) e f (u8-vec-set d w (u8-vec-ref b p)) (fx+ w 1)))))
   ;; Emit folded bytes, breaking only at codepoint boundaries.
-  (def- fold-emit-loop ((b &u8-vec) (p i64) (vend i64) (f i64)
-                        (phys i64) (d !u8-vec) (w i64)) -> !u8-vec
-    (cond ((fx>= p vend) d)
-      ((fx> (fold-at b p vend f) 0)
-       (fold-emit-loop b (adv b p vend f) vend f phys d w))
-      (t (let* ((l (clen (u8-vec-ref b p)))
-                (fold? (and (fx> phys 0) (fx> (fx+ phys l) 75)))
-                ((d1 !u8-vec) (if fold? (u8-vec-set (u8-vec-set (u8-vec-set d w 13) (fx+ w 1) 10)
-                                          (fx+ w 2) 32) d))
-                (w1 (if fold? (fx+ w 3) w))
-                (phys2 (if fold? 1 phys)))
-             (fold-emit-loop b (skipn b p l vend f) vend f (fx+ phys2 l)
-                             (fold-copy b p l vend f d1 w1) (fx+ w1 l))))))
+  (def- fold-emit-loop ((b &u8-vec) (p i64) (vend i64) (f i64) (phys i64) (d !u8-vec) (w i64)) -> !u8-vec
+    (cond ((fx>= p vend) d) ((fx> (fold-at b p vend f) 0) (fold-emit-loop b (adv b p vend f) vend f phys d w))
+      (t (let* ((l (clen (u8-vec-ref b p))) (fold? (and (fx> phys 0) (fx> (fx+ phys l) 75)))
+            ((d1 !u8-vec) (if fold? (u8-vec-set (u8-vec-set (u8-vec-set d w 13) (fx+ w 1) 10) (fx+ w 2) 32) d))
+            (w1 (if fold? (fx+ w 3) w)) (phys2 (if fold? 1 phys)))
+          (fold-emit-loop b (skipn b p l vend f) vend f (fx+ phys2 l) (fold-copy b p l vend f d1 w1) (fx+ w1 l))))))
   ;; Fold after successful preflight; dst is strictly untouched on error.
-  (def ical-fold-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64)
-                       (mp i64) (d !u8-vec) (wp i64)) -> !u8-vec
+  (def ical-fold-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (d !u8-vec) (wp i64)) -> !u8-vec
     (if (fx< (ical-fold-check b s e f ml mp (u8-vec-len d) wp) 0) d
-      (let ((r (scan b s e f mp)))
-        (fold-emit-loop b s r f 0 d wp))))
+      (let ((r (scan b s e f mp))) (fold-emit-loop b s r f 0 d wp))))
   ;; Static, allocation-free public error messages.
   (def ical-err-msg ((rc i64)) -> str
-    (case rc (0 "ok") (-1 "bad bounds, flags, limits, workspace or size")
-      (-2 "max-len exceeded") (-3 "max-params exceeded")
-      (-4 "empty property name") (-5 "invalid name or group character")
-      (-6 "expected separator, equals or colon") (-7 "invalid param name")
-      (-8 "invalid param value") (-9 "quoted param value malformed")
-      (-10 "duplicate param name") (-11 "value control byte")
-      (-12 "value UTF-8 malformed") (-13 "physical line over 75 octets")
-      (-14 "malformed line framing") (-15 "insufficient destination room")
-      (else "unknown ical_line_checked error"))))
+    (case rc (0 "ok") (-1 "bad bounds, flags, limits, workspace or size") (-2 "max-len exceeded")
+      (-3 "max-params exceeded") (-4 "empty property name") (-5 "invalid name or group character")
+      (-6 "expected separator, equals or colon") (-7 "invalid param name") (-8 "invalid param value")
+      (-9 "quoted param value malformed") (-10 "duplicate param name") (-11 "value control byte")
+      (-12 "value UTF-8 malformed") (-13 "physical line over 75 octets") (-14 "malformed line framing")
+      (-15 "insufficient destination room") (else "unknown ical_line_checked error"))))
