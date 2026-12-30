@@ -966,6 +966,8 @@
                 (or (xal-open-self-calls-p (cdr (car cls)) nm ms) (xal-open-clauses-p (cdr cls) nm ms))))))
 
 ;; Is `g` a comparison, or the `not` of one, that names a variable of `ms`?
+;; This goes by the name alone: a variable of that name which a `let` or a pattern binds again counts too. Such a function then keeps
+;; the text of all others, and Lean may refuse it, but accepts nothing false.
 (def- xal-measure-guard-p (g ms)
   (and (pairp g)
        (if (and (eq (car g) 'not) (pairp (cdr g)))
