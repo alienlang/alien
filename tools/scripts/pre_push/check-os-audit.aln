@@ -8,7 +8,7 @@
 ;;;   FREEZE_HITS     AlienFS work beside the compiler and the verification tools
 ;;; Two commits in one push may do these things one after the other. A commit that cannot be two, such as a move of many files, can
 ;;; carry the line `OS-Audit-Exempt: one commit because REASON`, with a REASON in at least three words. It takes the first two kinds of
-;;; hits away, and only when `Reviewed-By:` lines of the same commit name three designated families, without Provider-Block-Fallback.
+;;; hits away when the commit carries no forbidden public review or Provider-Block-Fallback trailers (review is tracked privately).
 ;;; A merge is judged as in the OS suites. A protected file that Git itself merges cleanly, whatever else the merge does, can carry an
 ;;; edit that the other side made to the same file under its old, unprotected name. The gate does not see that. None of the 1,682 merges
 ;;; of main up to December 2026 did it. The gate rebuilds a merge with Git's ordinary text merge and does not read .gitattributes: a
@@ -56,9 +56,7 @@
       ((null (member x footer)) "does not stand in the last paragraph with the other trailers")
       ((fx< (word-count (s/split-char (sub x n (len x)) 32) 0) 3) "needs a reason of at least three words, names of tasks and numbers not counted")
       ((pairp (key-lines ls "provider-block-fallback")) "does not count beside Provider-Block-Fallback")
-      ((not (at rev 0)) "needs Reviewed-By lines that are valid and passed")
-      ((fx< (pgt/family-mask-count (at rev 3)) 3)
-       (cat "needs Reviewed-By lines of three designated families, but has " (str (pgt/family-mask-count (at rev 3)))))
+      ((not (at rev 0)) "cannot appear beside forbidden public review or provider trailers")
       (t ""))))
 
 ;; #(error waivers): (sha error) for each commit of revs whose message names the trailer.
@@ -114,7 +112,7 @@
          (w (if (equal (at h 0) "") (waivers git "." revs) h))
          (r (if (equal (at w 0) "") (ga/with-prepared-units git "." (at h 1) (lambda (r ctx) (vec (at r 0) (at r 1)))) w)))
     (if (not (equal (at r 0) "")) (list (cat "cannot judge this push: " (if (equal (at w 0) "") (judge-err git (at r 0)) (at r 0))))
-      (let* ((units (at r 1)) (waived (counting (at w 1) (map))) (or-else ". If that is impossible, `OS-Audit-Exempt: one commit because REASON` and three reviews let it pass"))
+      (let* ((units (at r 1)) (waived (counting (at w 1) (map))) (or-else ". If that is impossible, `OS-Audit-Exempt: one commit because REASON` lets it pass"))
         (->> (wrong (at w 1) nil)
           (hit-errs (ga/question-hits 'crypto units (map)) waived "CRYPTO_HITS" "OS, HAL or AlienFS work beside crypto files" or-else)
           (hit-errs (ga/question-hits 'whole-edit units (map)) waived "ZERO_EDIT_HITS" "Whole-Access work beside frozen paths" or-else)

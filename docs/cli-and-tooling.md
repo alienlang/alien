@@ -1642,8 +1642,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     AlienFS work and the compiler or the verification tools. Two commits in one push may do both.
   - **Merges:** work on one side and a protected file that the merge itself changes or settles.
   - **Way out:** the line `OS-Audit-Exempt: one commit because REASON` among the trailers, at most 240 bytes of ASCII text with a
-    reason of three words or more, beside private review tracking (never include review trailers in public commits) lines of three designated families and without
-    `Provider-Block-Fallback:`. It does not lift the third rule or any other check. The gate prints each commit that it lets
+    reason of three words or more, without forbidden public review or `Provider-Block-Fallback:` trailers (multi-family review is
+    tracked privately outside git). It does not lift the third rule or any other check. The gate prints each commit that it lets
     pass, without the reason, and the HAL, AlienFS and Whole-Access suites read it too.
   - **Not work:** the D2 manifest, and its pin in `tests/run_alienfs_hw_storage_test.aln` when that is all that
     an ordinary commit changes there. A merge that settles two such updates of one compiler file has to be a rebase.

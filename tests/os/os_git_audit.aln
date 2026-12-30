@@ -355,20 +355,23 @@
                                   ("merge" "-q" "-s" "ours" "--allow-unrelated-histories" "--no-edit" "upstream")))
          (expect (funcall audit git dir "base") "hit" "ours merge of unrelated roots")))
 
-  ;; A trailer with three reviews takes the crypto hits of its own commit away. The suite reads it as the push gate does, and a
-  ;; replacement object of this machine cannot bring one along.
+  ;; A valid OS-Audit-Exempt trailer takes the crypto hits of its own commit away when no forbidden public review or fallback
+  ;; trailers appear. The suite reads it as the push gate does, and a replacement object of this machine cannot bring one along.
   (def- waiver-fixture ((git str) (dir str) (domain str) (audit (fn (str str str) str (!io !fs !fs-ro !exec !try)))) -> bool
     (!io !fs !fs-ro !exec !try)
     (let* ((why "OS-Audit-Exempt: one commit because both files change the same interface\n") (crypto "lib/crypto_fixture.aln")
-           (two "Reviewed-By: gemini-4-neon, muse (0C/0H/0M)\n") (three "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)\n")
+           (short-why "OS-Audit-Exempt: one commit because short\n")
+           (bad-rev "Reviewed-By: reviewer-a (0C/0H/0M)\n")
+           (bad-fb "Provider-Block-Fallback: family-a\n")
            (amend (lambda ((msg str)) -> bool (fixture-git git dir (list "commit" "--amend" "-q" "-m" (cat "mixed\n\n" msg))))))
       (and (fixture-steps git dir '(("init" "-qb" "os") ("commit" "--allow-empty" "-qm" "base") ("tag" "base")))
            (fixture-write git dir domain "os\n") (fixture-write git dir crypto "crypto\n")
            (fixture-git git dir (list "commit" "-qm" "mixed"))
-           (amend (cat three why)) (expect (funcall audit git dir "base") "pass" "waiver with three reviews")
+           (amend why) (expect (funcall audit git dir "base") "pass" "waiver with valid reason")
            (fixture-git git dir (list "tag" "waived"))
-           (amend (cat two why)) (expect (funcall audit git dir "base") "hit" "waiver with two reviews")
-           (amend why) (expect (funcall audit git dir "base") "hit" "waiver without a review")
+           (amend (cat bad-rev why)) (expect (funcall audit git dir "base") "hit" "waiver with forbidden review trailer")
+           (amend (cat bad-fb why)) (expect (funcall audit git dir "base") "hit" "waiver with fallback trailer")
+           (amend short-why) (expect (funcall audit git dir "base") "hit" "waiver without three-word reason")
            (fixture-git git dir (list "replace" "HEAD" "waived"))
            (expect (funcall audit git dir "base") "hit" "waiver from a replacement object")
            (fixture-steps git dir '(("replace" "-d" "HEAD") ("reset" "--hard" "waived")))

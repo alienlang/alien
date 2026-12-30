@@ -3331,7 +3331,7 @@ R=1
                 (let ((r (fs-audit-branch git dir (ga/audit-base git dir "base") strict t))) (if (equal (at r 0) "") (map-keys (at r 1)) (list (at r 0)))))))
     (and (gf/fixture-steps git dir '(("init" "-qb" "os") ("commit" "--allow-empty" "-qm" "base") ("tag" "base")))
          (gf/fixture-write git dir "lib/os/fs_mods/fs_core.aln" "os\n") (gf/fixture-write git dir "lib/crypto.aln" "crypto\n")
-         (gf/fixture-git git dir (list "commit" "-qm" (cat "mixed\n\nReviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)\n"
+         (gf/fixture-git git dir (list "commit" "-qm" (cat "mixed\n\n"
                                                            "OS-Audit-Exempt: one commit because both files change the same interface\n")))
          (null (hits nil)) (null (hits t))
          (gf/fixture-write git dir "src/z.aln" "compiler\n")
