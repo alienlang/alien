@@ -60,17 +60,11 @@
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (module base58_checked
   (export B58-FLAG-NONE B58-FLAG-FLICKR-ALPHABET B58-FLAG-ALLOW-EMPTY B58-DEFAULT-MAX-LEN
-          b58-meta-new b58-meta-rc b58-err-msg
-          b58-decoded-max-size b58-encoded-max-size
-          b58-decode-work-size b58-encode-work-size
-          b58-decode-exact-size-into b58-encode-exact-size-into
-          b58-validate-into b58-validate b58-valid?
-          b58-decode-check b58-decode-into
-          b58-encode-check b58-encode-into)
+          b58-meta-new b58-meta-rc b58-err-msg b58-decoded-max-size b58-encoded-max-size
+          b58-decode-work-size b58-encode-work-size b58-decode-exact-size-into b58-encode-exact-size-into
+          b58-validate-into b58-validate b58-valid? b58-decode-check b58-decode-into b58-encode-check b58-encode-into)
 
-  ;; ==========================================================================
   ;; 1. Constants, Bounds & Safe Buffer Primitives
-  ;; ==========================================================================
 
   ;; Maximum Alien 61-bit signed fixnum (`2^60 - 1`).
   (def- max-fixnum () -> i64 1152921504606846975)
@@ -94,20 +88,16 @@
   (def B58-DEFAULT-MAX-LEN () -> i64 256)
 
   ;; True iff `flags` contains only defined bits (`0..3`).
-  (def- flags-valid? ((flags i64)) -> bool
-    (and (fx>= flags 0) (fx<= flags 3)))
+  (def- flags-valid? ((flags i64)) -> bool (and (fx>= flags 0) (fx<= flags 3)))
 
   ;; True iff the Flickr alphabet flag bit is set.
-  (def- flickr? ((flags i64)) -> bool
-    (fx= (fxmod flags 2) 1))
+  (def- flickr? ((flags i64)) -> bool (fx= (fxmod flags 2) 1))
 
   ;; True iff the allow-empty flag bit is set.
-  (def- allow-empty? ((flags i64)) -> bool
-    (fx= (fxmod (fx/ flags 2) 2) 1))
+  (def- allow-empty? ((flags i64)) -> bool (fx= (fxmod (fx/ flags 2) 2) 1))
 
   ;; Return alphabet kind integer (`1` Flickr, `0` Bitcoin/IPFS/Solana).
-  (def- alpha-kind ((flags i64)) -> i64
-    (if (flickr? flags) 1 0))
+  (def- alpha-kind ((flags i64)) -> i64 (if (flickr? flags) 1 0))
 
   ;; True iff `[start..end)` is a valid slice inside a buffer of length `n`.
   (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
@@ -118,74 +108,53 @@
     (and (check-bounds n start end) (flags-valid? flags) (fx>= max-len 0)))
 
   ;; Safe single-byte load from `&u8-vec` returning `0` when out of bounds.
-  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
-    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
 
   ;; Safe single-byte store into `!u8-vec` leaving `out` unchanged when out of bounds.
   (def- put-u8 ((out !u8-vec) (i i64) (b i64)) -> !u8-vec
-    (if (and (fx>= i 0) (fx< i (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
-      (u8-vec-set out i b)
-      out))
+    (if (and (fx>= i 0) (fx< i (u8-vec-len out)) (fx>= b 0) (fx<= b 255)) (u8-vec-set out i b) out))
 
   ;; Safe metadata/work slot read returning `-1` when out of bounds.
-  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
-    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64 (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-ref m i) -1))
 
   ;; Safe metadata/work slot write leaving `m` unchanged when out of bounds.
   (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
     (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
 
-  ;; ==========================================================================
   ;; 2. Metadata Buffer & Error Messages
-  ;; ==========================================================================
 
   ;; Allocate a fresh 10-slot metadata vector initialized to `-1`.
-  (def b58-meta-new () -> !i64-vec
-    (i64-vec-make 10 -1))
+  (def b58-meta-new () -> !i64-vec (i64-vec-make 10 -1))
 
   ;; Return `0` on valid result or negative error code (`-1` if `meta` has fewer than 10 slots).
-  (def b58-meta-rc ((meta &i64-vec)) -> i64
-    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 8)))
+  (def b58-meta-rc ((meta &i64-vec)) -> i64 (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 8)))
 
   ;; Overwrite slots `0..9` of `meta`, leaving slots `>= 10` untouched (and `< 10` meta untouched).
   (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
-                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
-    (if (fx< (i64-vec-len meta) 10)
-      meta
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec (if (fx< (i64-vec-len meta) 10) meta
       (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
         (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
         5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
 
   ;; Human-readable static message for a Base58 status/error code.
-  (def b58-err-msg ((code i64)) -> str
-    (case code
-      (0 "ok")
-      (-1 "invalid bounds, flags, budget, or undersized metadata")
-      (-2 "input exceeds max-len DoS budget")
-      (-3 "empty Base58 input")
-      (-4 "invalid Base58 character")
-      (-5 "insufficient destination or work capacity")
+  (def b58-err-msg ((code i64)) -> str (case code (0 "ok")
+      (-1 "invalid bounds, flags, budget, or undersized metadata") (-2 "input exceeds max-len DoS budget")
+      (-3 "empty Base58 input") (-4 "invalid Base58 character") (-5 "insufficient destination or work capacity")
       (-6 "size arithmetic overflow")
       (else "unknown error")))
 
-  ;; ==========================================================================
   ;; 3. Data-Dependent Base58 Alphabet Mapping (Zero Heap Tables)
-  ;; ==========================================================================
 
   ;; Map ASCII byte `b` to Base58 digit `0..57` (`-1` if excluded/invalid) for Bitcoin or Flickr alphabet.
-  (def- char->digit ((b i64) (use-flickr bool)) -> i64
-    (cond
-      ((and (fx>= b 49) (fx<= b 57)) (fx- b 49))
-      (use-flickr
-       (cond
+  (def- char->digit ((b i64) (use-flickr bool)) -> i64 (cond
+      ((and (fx>= b 49) (fx<= b 57)) (fx- b 49)) (use-flickr (cond
          ((and (fx>= b 97) (fx<= b 107)) (fx- b 88))
          ((and (fx>= b 109) (fx<= b 122)) (fx- b 89))
          ((and (fx>= b 65) (fx<= b 72)) (fx- b 31))
          ((and (fx>= b 74) (fx<= b 78)) (fx- b 32))
          ((and (fx>= b 80) (fx<= b 90)) (fx- b 33))
          (t -1)))
-      (t
-       (cond
+      (t (cond
          ((and (fx>= b 65) (fx<= b 72)) (fx- b 56))
          ((and (fx>= b 74) (fx<= b 78)) (fx- b 57))
          ((and (fx>= b 80) (fx<= b 90)) (fx- b 58))
@@ -194,152 +163,108 @@
          (t -1)))))
 
   ;; Map Base58 digit `0..57` to ASCII byte (`49` `'1'` fallback for out-of-range inputs).
-  (def- digit->char ((d i64) (use-flickr bool)) -> i64
-    (cond
+  (def- digit->char ((d i64) (use-flickr bool)) -> i64 (cond
       ((or (fx< d 0) (fx> d 57)) 49)
-      ((fx<= d 8) (fx+ d 49))
-      (use-flickr
-       (cond
+      ((fx<= d 8) (fx+ d 49)) (use-flickr (cond
          ((fx<= d 19) (fx+ d 88))
          ((fx<= d 33) (fx+ d 89))
          ((fx<= d 41) (fx+ d 31))
          ((fx<= d 46) (fx+ d 32))
          (t (fx+ d 33))))
-      (t
-       (cond
+      (t (cond
          ((fx<= d 16) (fx+ d 56))
          ((fx<= d 21) (fx+ d 57))
          ((fx<= d 32) (fx+ d 58))
          ((fx<= d 43) (fx+ d 64))
          (t (fx+ d 65))))))
 
-  ;; ==========================================================================
   ;; 4. Overflow-Free Size Bound & Scratch-Work Sizing Helpers
-  ;; ==========================================================================
 
-  ;; Overflow-safe `ceil(n * mul / 1000)` dividing before multiplying (`-6` on invalid/overflow).
-  ;; Requires `0 < mul <= 2000` so `(n % 1000) * mul + 999` never overflows a 61-bit fixnum.
-  (def- ceil-mul-1000 ((n i64) (mul i64)) -> i64
-    (cond
+  ;; Overflow-safe `ceil(n * mul / 1000)` dividing before multiplying (`-6` on invalid/overflow). Requires `0 < mul <=
+  ;; 2000` so `(n % 1000) * mul + 999` never overflows a 61-bit fixnum.
+  (def- ceil-mul-1000 ((n i64) (mul i64)) -> i64 (cond
       ((or (fx< n 0) (fx<= mul 0)) -6)
       ((fx= n 0) 0)
-      (t (let ((q (fx/ n 1000))
-               (r (fxmod n 1000))
-               (mx (max-fixnum)))
-           (if (fx> q (fx/ mx mul))
-             -6
-             (let ((hi (fx* q mul))
-                   (lo (fx/ (fx+ (fx* r mul) 999) 1000)))
+      (t (let ((q (fx/ n 1000)) (r (fxmod n 1000)) (mx (max-fixnum))) (if (fx> q (fx/ mx mul)) -6
+             (let ((hi (fx* q mul)) (lo (fx/ (fx+ (fx* r mul) 999) 1000)))
                (if (fx> hi (fx- mx lo)) -6 (fx+ hi lo))))))))
 
-  ;; Return safe upper bound on decoded bytes for any `n`-char Base58 input (`-1` if invalid/overflow).
-  ;; Exact for all-`'1'` inputs of length `n` (which decode to `n` leading zero bytes).
-  (def b58-decoded-max-size ((n i64)) -> i64
-    (if (or (fx< n 0) (fx> n (max-fixnum))) -1 n))
+  ;; Return safe upper bound on decoded bytes for any `n`-char Base58 input (`-1` if invalid/overflow). Exact for
+  ;; all-`'1'` inputs of length `n` (which decode to `n` leading zero bytes).
+  (def b58-decoded-max-size ((n i64)) -> i64 (if (or (fx< n 0) (fx> n (max-fixnum))) -1 n))
 
   ;; Return overflow-safe conservative decoded upper bound `lead + ceil(rem * 733 / 1000)`, or `-6`.
-  (def- decoded-bound ((lead i64) (rem i64)) -> i64
-    (cond
+  (def- decoded-bound ((lead i64) (rem i64)) -> i64 (cond
       ((or (fx< lead 0) (fx< rem 0)) -6)
       ((fx= rem 0) (if (fx> lead (max-fixnum)) -6 lead))
-      (t (let ((p (ceil-mul-1000 rem 733)))
-           (if (or (fx< p 0) (fx> lead (fx- (max-fixnum) p))) -6 (fx+ lead p))))))
+      (t (let ((p (ceil-mul-1000 rem 733))) (if (or (fx< p 0) (fx> lead (fx- (max-fixnum) p))) -6 (fx+ lead p))))))
 
-  ;; Return conservative upper bound on encoded Base58 chars for `n` raw bytes (`-1` if invalid/overflow).
-  ;; Uses divide-before-multiply `q * 1366 + (r * 1366 + 999) / 1000` to avoid intermediate overflow.
-  (def b58-encoded-max-size ((n i64)) -> i64
-    (if (fx< n 0)
-      -1
-      (let ((p (ceil-mul-1000 n 1366)))
-        (if (fx< p 0) -1 p))))
+  ;; Return conservative upper bound on encoded Base58 chars for `n` raw bytes (`-1` if invalid/overflow). Uses
+  ;; divide-before-multiply `q * 1366 + (r * 1366 + 999) / 1000` to avoid intermediate overflow.
+  (def b58-encoded-max-size ((n i64)) -> i64 (if (fx< n 0) -1 (let ((p (ceil-mul-1000 n 1366))) (if (fx< p 0) -1 p))))
 
   ;; Return overflow-safe conservative encoded upper bound `lead + ceil(rem * 1366 / 1000)`, or `-6`.
-  (def- encoded-bound ((lead i64) (rem i64)) -> i64
-    (cond
+  (def- encoded-bound ((lead i64) (rem i64)) -> i64 (cond
       ((or (fx< lead 0) (fx< rem 0)) -6)
       ((fx= rem 0) (if (fx> lead (max-fixnum)) -6 lead))
-      (t (let ((p (ceil-mul-1000 rem 1366)))
-           (if (or (fx< p 0) (fx> lead (fx- (max-fixnum) p))) -6 (fx+ lead p))))))
+      (t (let ((p (ceil-mul-1000 rem 1366))) (if (or (fx< p 0) (fx> lead (fx- (max-fixnum) p))) -6 (fx+ lead p))))))
 
   ;; Required `!i64-vec` length for `b58-decode-exact-size-into` on inputs up to `n` chars (`-1` on invalid).
-  (def b58-decode-work-size ((n i64)) -> i64
-    (cond
+  (def b58-decode-work-size ((n i64)) -> i64 (cond
       ((or (fx< n 0) (fx> n (max-fixnum))) -1)
       ((fx<= n 98) 1)
-      (t (let ((p (ceil-mul-1000 n 733)))
-           (if (fx< p 0) -1 (fx+ (fx+ (fx/ (fx- p 1) 6) 1) 1))))))
+      (t (let ((p (ceil-mul-1000 n 733))) (if (fx< p 0) -1 (fx+ (fx+ (fx/ (fx- p 1) 6) 1) 1))))))
 
   ;; Required `!i64-vec` length for `b58-encode-exact-size-into` on inputs up to `n` bytes (`-1` on invalid).
-  (def b58-encode-work-size ((n i64)) -> i64
-    (cond
+  (def b58-encode-work-size ((n i64)) -> i64 (cond
       ((fx< n 0) -1)
       ((fx<= n 70) 1)
-      (t (let ((p (ceil-mul-1000 n 1366)))
-           (if (fx< p 0) -1 (fx+ (fx+ (fx/ (fx- p 1) 8) 1) 1))))))
+      (t (let ((p (ceil-mul-1000 n 1366))) (if (fx< p 0) -1 (fx+ (fx+ (fx/ (fx- p 1) 8) 1) 1))))))
 
-  ;; ==========================================================================
   ;; 5. Scanning Helpers (Self-Tail-Recursive, O(n))
-  ;; ==========================================================================
 
   ;; Count consecutive leading `'1'` (ASCII 49) bytes starting at `i` in `src[i..end)`.
   (def- count-leading-ones ((src &u8-vec) (i i64) (end i64) (acc i64)) -> i64
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (cond
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (cond
       ((fx>= i end) acc)
       ((fx= (get-u8 src i) 49) (count-leading-ones src (fx+ i 1) end (fx+ acc 1)))
       (t acc)))
 
   ;; Count consecutive leading `0x00` bytes starting at `i` in `src[i..end)`.
   (def- count-leading-zeros ((src &u8-vec) (i i64) (end i64) (acc i64)) -> i64
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (cond
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (cond
       ((fx>= i end) acc)
       ((fx= (get-u8 src i) 0) (count-leading-zeros src (fx+ i 1) end (fx+ acc 1)))
       (t acc)))
 
   ;; Scan `src[i..end)` left-to-right; return `-1` if all valid Base58 chars, else first bad offset.
   (def- scan-bad-char ((src &u8-vec) (i i64) (end i64) (use-flickr bool)) -> i64
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (cond
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (cond
       ((fx>= i end) -1)
       ((fx< (char->digit (get-u8 src i) use-flickr) 0) i)
       (t (scan-bad-char src (fx+ i 1) end use-flickr))))
 
-  ;; ==========================================================================
   ;; 6. Unboxed 12-Limb Exact Base58 <-> Bytes Engine (`rem <= 98` / `<= 70`)
-  ;; ==========================================================================
 
   ;; Number of significant base-256 bytes in a positive integer fitting in one `256^6` limb.
   (def- limb-byte-len ((v i64) (acc i64)) -> i64
-    (requires (and (fx>= v 0) (fx>= acc 0)))
-    (decreases v)
-    (if (fx= v 0) acc (limb-byte-len (fx/ v 256) (fx+ acc 1))))
+    (requires (and (fx>= v 0) (fx>= acc 0))) (decreases v) (if (fx= v 0) acc (limb-byte-len (fx/ v 256) (fx+ acc 1))))
 
   ;; Number of significant base-58 digits in a positive integer fitting in one `58^8` limb.
   (def- limb-b58-len ((v i64) (acc i64)) -> i64
-    (requires (and (fx>= v 0) (fx>= acc 0)))
-    (decreases v)
-    (if (fx= v 0) acc (limb-b58-len (fx/ v 58) (fx+ acc 1))))
+    (requires (and (fx>= v 0) (fx>= acc 0))) (decreases v) (if (fx= v 0) acc (limb-b58-len (fx/ v 58) (fx+ acc 1))))
 
   ;; Extract byte `off` (`0` = LSB, `5` = MSB) from a `256^6` limb.
   (def- limb-byte-at ((v i64) (off i64)) -> i64
-    (requires (fx>= off 0))
-    (decreases off)
-    (if (fx<= off 0) (fxmod v 256) (limb-byte-at (fx/ v 256) (fx- off 1))))
+    (requires (fx>= off 0)) (decreases off) (if (fx<= off 0) (fxmod v 256) (limb-byte-at (fx/ v 256) (fx- off 1))))
 
   ;; Extract base-58 digit `off` (`0` = LSB, `7` = MSB) from a `58^8` limb.
   (def- limb-b58-at ((v i64) (off i64)) -> i64
-    (requires (fx>= off 0))
-    (decreases off)
-    (if (fx<= off 0) (fxmod v 58) (limb-b58-at (fx/ v 58) (fx- off 1))))
+    (requires (fx>= off 0)) (decreases off) (if (fx<= off 0) (fxmod v 58) (limb-b58-at (fx/ v 58) (fx- off 1))))
 
   ;; Exact decoded byte count for 12 base-`256^6` limbs (`0` when all limbs are zero).
   (def- dec12-len ((l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
-                   (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> i64
-    (cond
+                   (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> i64 (cond
       ((fx> l11 0) (fx+ 66 (limb-byte-len l11 0)))
       ((fx> l10 0) (fx+ 60 (limb-byte-len l10 0)))
       ((fx> l9 0) (fx+ 54 (limb-byte-len l9 0)))
@@ -356,8 +281,7 @@
 
   ;; Exact encoded Base58 char count for 12 base-`58^8` limbs (`0` when all limbs are zero).
   (def- enc12-len ((l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
-                   (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> i64
-    (cond
+                   (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> i64 (cond
       ((fx> l11 0) (fx+ 88 (limb-b58-len l11 0)))
       ((fx> l10 0) (fx+ 80 (limb-b58-len l10 0)))
       ((fx> l9 0) (fx+ 72 (limb-b58-len l9 0)))
@@ -374,41 +298,29 @@
 
   ;; Select limb `idx` (`0..11`) from 12 unboxed `i64` limbs.
   (def- pick12 ((idx i64) (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
-                (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> i64
-    (case idx
-      (0 l0) (1 l1) (2 l2) (3 l3) (4 l4) (5 l5)
-      (6 l6) (7 l7) (8 l8) (9 l9) (10 l10) (11 l11)
+                (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> i64 (case idx
+      (0 l0) (1 l1) (2 l2) (3 l3) (4 l4) (5 l5) (6 l6) (7 l7) (8 l8) (9 l9) (10 l10) (11 l11)
       (else 0)))
 
   ;; Write `count` copies of byte `b` at `dst[wp..wp+count)`.
   (def- fill-u8 ((dst !u8-vec) (wp i64) (count i64) (b i64)) -> !u8-vec
-    (requires (fx>= count 0))
-    (decreases count)
+    (requires (fx>= count 0)) (decreases count)
     (if (fx<= count 0) dst (fill-u8 (put-u8 dst wp b) (fx+ wp 1) (fx- count 1) b)))
 
   ;; Emit `plen` big-endian payload bytes from 12 base-`256^6` limbs into `dst[wp..wp+plen)`.
-  (def- dec12-emit ((dst !u8-vec) (wp i64) (lsb i64)
-                    (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
+  (def- dec12-emit ((dst !u8-vec) (wp i64) (lsb i64) (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
                     (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> !u8-vec
-    (requires (fx>= lsb -1))
-    (decreases (fx+ lsb 1))
-    (if (fx< lsb 0)
-      dst
+    (requires (fx>= lsb -1)) (decreases (fx+ lsb 1)) (if (fx< lsb 0) dst
       (let* ((limb (pick12 (fx/ lsb 6) l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11))
-             (byte (limb-byte-at limb (fxmod lsb 6))))
-        (dec12-emit (put-u8 dst wp byte) (fx+ wp 1) (fx- lsb 1)
+             (byte (limb-byte-at limb (fxmod lsb 6)))) (dec12-emit (put-u8 dst wp byte) (fx+ wp 1) (fx- lsb 1)
                     l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11))))
 
   ;; Emit `plen` big-endian Base58 chars from 12 base-`58^8` limbs into `dst[wp..wp+plen)`.
   (def- enc12-emit ((dst !u8-vec) (wp i64) (lsb i64) (use-flickr bool)
                     (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
                     (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> !u8-vec
-    (requires (fx>= lsb -1))
-    (decreases (fx+ lsb 1))
-    (if (fx< lsb 0)
-      dst
-      (let* ((limb (pick12 (fx/ lsb 8) l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11))
-             (dig (limb-b58-at limb (fxmod lsb 8))))
+    (requires (fx>= lsb -1)) (decreases (fx+ lsb 1)) (if (fx< lsb 0) dst
+      (let* ((limb (pick12 (fx/ lsb 8) l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11)) (dig (limb-b58-at limb (fxmod lsb 8))))
         (enc12-emit (put-u8 dst wp (digit->char dig use-flickr)) (fx+ wp 1) (fx- lsb 1) use-flickr
                     l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11))))
 
@@ -416,11 +328,8 @@
   (def- dec12-fold-len ((src &u8-vec) (i i64) (end i64) (use-flickr bool)
                         (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
                         (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> i64
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (if (fx>= i end)
-      (dec12-len l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11)
-      (let* ((base (dec-base))
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (if (fx>= i end)
+      (dec12-len l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11) (let* ((base (dec-base))
              (d (char->digit (get-u8 src i) use-flickr))
              (a0 (fx+ (fx* l0 58) d)) (n0 (fxmod a0 base)) (c0 (fx/ a0 base))
              (a1 (fx+ (fx* l1 58) c0)) (n1 (fxmod a1 base)) (c1 (fx/ a1 base))
@@ -440,12 +349,9 @@
   (def- dec12-fold-emit ((src &u8-vec) (i i64) (end i64) (use-flickr bool) (dst !u8-vec) (wp i64)
                          (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
                          (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> !u8-vec
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (if (fx>= i end)
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (if (fx>= i end)
       (let ((plen (dec12-len l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11)))
-        (dec12-emit dst wp (fx- plen 1) l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11))
-      (let* ((base (dec-base))
+        (dec12-emit dst wp (fx- plen 1) l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11)) (let* ((base (dec-base))
              (d (char->digit (get-u8 src i) use-flickr))
              (a0 (fx+ (fx* l0 58) d)) (n0 (fxmod a0 base)) (c0 (fx/ a0 base))
              (a1 (fx+ (fx* l1 58) c0)) (n1 (fxmod a1 base)) (c1 (fx/ a1 base))
@@ -462,15 +368,10 @@
         (dec12-fold-emit src (fx+ i 1) end use-flickr dst wp n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11))))
 
   ;; Fold raw bytes `src[i..end)` into 12 base-`58^8` limbs and return exact Base58 char count.
-  (def- enc12-fold-len ((src &u8-vec) (i i64) (end i64)
-                        (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
+  (def- enc12-fold-len ((src &u8-vec) (i i64) (end i64) (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
                         (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> i64
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (if (fx>= i end)
-      (enc12-len l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11)
-      (let* ((base (enc-base))
-             (b (get-u8 src i))
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (if (fx>= i end)
+      (enc12-len l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11) (let* ((base (enc-base)) (b (get-u8 src i))
              (a0 (fx+ (fx* l0 256) b)) (n0 (fxmod a0 base)) (c0 (fx/ a0 base))
              (a1 (fx+ (fx* l1 256) c0)) (n1 (fxmod a1 base)) (c1 (fx/ a1 base))
              (a2 (fx+ (fx* l2 256) c1)) (n2 (fxmod a2 base)) (c2 (fx/ a2 base))
@@ -489,14 +390,10 @@
   (def- enc12-fold-emit ((src &u8-vec) (i i64) (end i64) (use-flickr bool) (dst !u8-vec) (wp i64)
                          (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64) (l5 i64)
                          (l6 i64) (l7 i64) (l8 i64) (l9 i64) (l10 i64) (l11 i64)) -> !u8-vec
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (if (fx>= i end)
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (if (fx>= i end)
       (let ((plen (enc12-len l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11)))
-        (enc12-emit dst wp (fx- plen 1) use-flickr l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11))
-      (let* ((base (enc-base))
-             (b (get-u8 src i))
-             (a0 (fx+ (fx* l0 256) b)) (n0 (fxmod a0 base)) (c0 (fx/ a0 base))
+        (enc12-emit dst wp (fx- plen 1) use-flickr l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11)) (let* ((base (enc-base))
+             (b (get-u8 src i)) (a0 (fx+ (fx* l0 256) b)) (n0 (fxmod a0 base)) (c0 (fx/ a0 base))
              (a1 (fx+ (fx* l1 256) c0)) (n1 (fxmod a1 base)) (c1 (fx/ a1 base))
              (a2 (fx+ (fx* l2 256) c1)) (n2 (fxmod a2 base)) (c2 (fx/ a2 base))
              (a3 (fx+ (fx* l3 256) c2)) (n3 (fxmod a3 base)) (c3 (fx/ a3 base))
@@ -510,304 +407,195 @@
              (a11 (fx+ (fx* l11 256) c10)) (n11 (fxmod a11 base)))
         (enc12-fold-emit src (fx+ i 1) end use-flickr dst wp n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11))))
 
-  ;; ==========================================================================
   ;; 7. Arbitrary-Size Zero-GC Exact-Length Work Helpers (`!i64-vec`)
-  ;; ==========================================================================
 
   ;; Zero `work[i..hi)`.
   (def- zero-i64 ((work !i64-vec) (i i64) (hi i64)) -> !i64-vec
-    (requires (and (fx>= i 0) (fx<= i hi)))
-    (decreases (fx- hi i))
+    (requires (and (fx>= i 0) (fx<= i hi))) (decreases (fx- hi i))
     (if (fx>= i hi) work (zero-i64 (put-i64 work i 0) (fx+ i 1) hi)))
 
   ;; One multiply-by-58 + carry step across LSB-first base-`256^6` limbs `work[k..end-k)`.
   (def- dec-work-step ((work !i64-vec) (k i64) (end-k i64) (carry i64)) -> !i64-vec
-    (requires (and (fx>= k 1) (fx<= k end-k)))
-    (decreases (fx- end-k k))
-    (if (fx>= k end-k)
-      work
-      (let* ((base (dec-base))
-             (cur (if (and (fx>= k 0) (fx< k (i64-vec-len work))) (i64-vec-ref work k) 0))
-             (acc (fx+ (fx* cur 58) carry))
-             (rem (fxmod acc base))
-             (nc (fx/ acc base)))
+    (requires (and (fx>= k 1) (fx<= k end-k))) (decreases (fx- end-k k)) (if (fx>= k end-k) work
+      (let* ((base (dec-base)) (cur (if (and (fx>= k 0) (fx< k (i64-vec-len work))) (i64-vec-ref work k) 0))
+             (acc (fx+ (fx* cur 58) carry)) (rem (fxmod acc base)) (nc (fx/ acc base)))
         (dec-work-step (put-i64 work k rem) (fx+ k 1) end-k nc))))
 
   ;; Fold valid Base58 chars `src[i..end)` into LSB-first base-`256^6` limbs `work[1..end-k)`.
-  (def- dec-work-loop ((src &u8-vec) (i i64) (end i64) (use-flickr bool)
-                       (work !i64-vec) (end-k i64)) -> !i64-vec
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (if (fx>= i end)
-      work
+  (def- dec-work-loop ((src &u8-vec) (i i64) (end i64) (use-flickr bool) (work !i64-vec) (end-k i64)) -> !i64-vec
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (if (fx>= i end) work
       (let* ((d (char->digit (get-u8 src i) use-flickr))
-             ((w2 !i64-vec) (dec-work-step work 1 end-k d)))
-        (dec-work-loop src (fx+ i 1) end use-flickr w2 end-k))))
+             ((w2 !i64-vec) (dec-work-step work 1 end-k d))) (dec-work-loop src (fx+ i 1) end use-flickr w2 end-k))))
 
   ;; Scan MSB-down across `work[1..k]` to compute exact decoded payload byte length.
   (def- dec-work-len ((work &i64-vec) (k i64)) -> i64
-    (requires (fx>= k 0))
-    (decreases k)
-    (cond
+    (requires (fx>= k 0)) (decreases k) (cond
       ((fx<= k 0) 0)
       ((fx> (get-i64 work k) 0) (fx+ (fx* (fx- k 1) 6) (limb-byte-len (get-i64 work k) 0)))
       (t (dec-work-len work (fx- k 1)))))
 
   ;; One multiply-by-256 + carry step across LSB-first base-`58^8` limbs `work[k..end-k)`.
   (def- enc-work-step ((work !i64-vec) (k i64) (end-k i64) (carry i64)) -> !i64-vec
-    (requires (and (fx>= k 1) (fx<= k end-k)))
-    (decreases (fx- end-k k))
-    (if (fx>= k end-k)
-      work
-      (let* ((base (enc-base))
-             (cur (if (and (fx>= k 0) (fx< k (i64-vec-len work))) (i64-vec-ref work k) 0))
-             (acc (fx+ (fx* cur 256) carry))
-             (rem (fxmod acc base))
-             (nc (fx/ acc base)))
+    (requires (and (fx>= k 1) (fx<= k end-k))) (decreases (fx- end-k k)) (if (fx>= k end-k) work
+      (let* ((base (enc-base)) (cur (if (and (fx>= k 0) (fx< k (i64-vec-len work))) (i64-vec-ref work k) 0))
+             (acc (fx+ (fx* cur 256) carry)) (rem (fxmod acc base)) (nc (fx/ acc base)))
         (enc-work-step (put-i64 work k rem) (fx+ k 1) end-k nc))))
 
   ;; Fold raw bytes `src[i..end)` into LSB-first base-`58^8` limbs `work[1..end-k)`.
-  (def- enc-work-loop ((src &u8-vec) (i i64) (end i64)
-                       (work !i64-vec) (end-k i64)) -> !i64-vec
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (if (fx>= i end)
-      work
-      (let* ((b (get-u8 src i))
-             ((w2 !i64-vec) (enc-work-step work 1 end-k b)))
-        (enc-work-loop src (fx+ i 1) end w2 end-k))))
+  (def- enc-work-loop ((src &u8-vec) (i i64) (end i64) (work !i64-vec) (end-k i64)) -> !i64-vec
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (if (fx>= i end) work (let* ((b (get-u8 src i))
+             ((w2 !i64-vec) (enc-work-step work 1 end-k b))) (enc-work-loop src (fx+ i 1) end w2 end-k))))
 
   ;; Scan MSB-down across `work[1..k]` to compute exact encoded Base58 char length.
   (def- enc-work-len ((work &i64-vec) (k i64)) -> i64
-    (requires (fx>= k 0))
-    (decreases k)
-    (cond
+    (requires (fx>= k 0)) (decreases k) (cond
       ((fx<= k 0) 0)
       ((fx> (get-i64 work k) 0) (fx+ (fx* (fx- k 1) 8) (limb-b58-len (get-i64 work k) 0)))
       (t (enc-work-len work (fx- k 1)))))
 
-  ;; ==========================================================================
   ;; 8. In-Place Big-Radix Fallback (`rem > 98` decode / `rem > 70` encode)
-  ;; ==========================================================================
 
   ;; Left-shift `count` bytes from `dst[src-i..)` to `dst[dst-i..)`.
   (def- shift-left-copy ((dst !u8-vec) (src-i i64) (dst-i i64) (count i64)) -> !u8-vec
-    (requires (fx>= count 0))
-    (decreases count)
-    (if (fx<= count 0)
-      dst
+    (requires (fx>= count 0)) (decreases count) (if (fx<= count 0) dst
       (let ((b (if (and (fx>= src-i 0) (fx< src-i (u8-vec-len dst))) (u8-vec-ref dst src-i) 0)))
         (shift-left-copy (put-u8 dst dst-i b) (fx+ src-i 1) (fx+ dst-i 1) (fx- count 1)))))
 
   ;; Left-shift `count` base-58 digits from `dst[src-i..)` to `dst[dst-i..)` converting each digit to ASCII.
   (def- shift-left-b58 ((dst !u8-vec) (src-i i64) (dst-i i64) (count i64) (use-flickr bool)) -> !u8-vec
-    (requires (fx>= count 0))
-    (decreases count)
-    (if (fx<= count 0)
-      dst
+    (requires (fx>= count 0)) (decreases count) (if (fx<= count 0) dst
       (let ((d (if (and (fx>= src-i 0) (fx< src-i (u8-vec-len dst))) (u8-vec-ref dst src-i) 0)))
         (shift-left-b58 (put-u8 dst dst-i (digit->char d use-flickr))
                         (fx+ src-i 1) (fx+ dst-i 1) (fx- count 1) use-flickr))))
 
   ;; Skip leading zero bytes in `dst[i..end-dst)` and return the first nonzero index.
   (def- skip-zero-bytes ((dst &u8-vec) (i i64) (end-dst i64)) -> i64
-    (requires (and (fx>= i 0) (fx<= i end-dst)))
-    (decreases (fx- end-dst i))
-    (cond
+    (requires (and (fx>= i 0) (fx<= i end-dst))) (decreases (fx- end-dst i)) (cond
       ((fx>= i end-dst) end-dst)
       ((fx= (get-u8 dst i) 0) (skip-zero-bytes dst (fx+ i 1) end-dst))
       (t i)))
 
   ;; Multiply full fixed slice `dst[lo..j]` by 58 + `carry` modulo 256 (zero-alloc).
   (def- dec-inplace-step-full ((dst !u8-vec) (j i64) (lo i64) (carry i64)) -> !u8-vec
-    (requires (fx>= j (fx- lo 1)))
-    (decreases (fx+ (fx- j lo) 1))
-    (if (fx< j lo)
-      dst
+    (requires (fx>= j (fx- lo 1))) (decreases (fx+ (fx- j lo) 1)) (if (fx< j lo) dst
       (let ((acc (fx+ (fx* (if (and (fx>= j 0) (fx< j (u8-vec-len dst))) (u8-vec-ref dst j) 0) 58) carry)))
         (dec-inplace-step-full (put-u8 dst j (fxmod acc 256)) (fx- j 1) lo (fx/ acc 256)))))
 
   ;; In-place Base58 decode into zero-initialized `dst[lo..end-dst)` (strictly zero-alloc).
   (def- dec-inplace-loop ((src &u8-vec) (i i64) (end i64) (use-flickr bool)
                           (dst !u8-vec) (lo i64) (end-dst i64)) -> !u8-vec
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (if (fx>= i end)
-      dst
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (if (fx>= i end) dst
       (let* ((d (char->digit (get-u8 src i) use-flickr))
              ((d2 !u8-vec) (dec-inplace-step-full dst (fx- end-dst 1) lo d)))
         (dec-inplace-loop src (fx+ i 1) end use-flickr d2 lo end-dst))))
 
   ;; Multiply full fixed slice `dst[lo..j]` by 256 + `carry` modulo 58 (zero-alloc).
   (def- enc-inplace-step-full ((dst !u8-vec) (j i64) (lo i64) (carry i64)) -> !u8-vec
-    (requires (fx>= j (fx- lo 1)))
-    (decreases (fx+ (fx- j lo) 1))
-    (if (fx< j lo)
-      dst
+    (requires (fx>= j (fx- lo 1))) (decreases (fx+ (fx- j lo) 1)) (if (fx< j lo) dst
       (let ((acc (fx+ (fx* (if (and (fx>= j 0) (fx< j (u8-vec-len dst))) (u8-vec-ref dst j) 0) 256) carry)))
         (enc-inplace-step-full (put-u8 dst j (fxmod acc 58)) (fx- j 1) lo (fx/ acc 58)))))
 
   ;; In-place Base58 encode into zero-initialized `dst[lo..end-dst)` (strictly zero-alloc).
-  (def- enc-inplace-loop ((src &u8-vec) (i i64) (end i64)
-                          (dst !u8-vec) (lo i64) (end-dst i64)) -> !u8-vec
-    (requires (and (fx>= i 0) (fx<= i end)))
-    (decreases (fx- end i))
-    (if (fx>= i end)
-      dst
-      (let* ((b (get-u8 src i))
+  (def- enc-inplace-loop ((src &u8-vec) (i i64) (end i64) (dst !u8-vec) (lo i64) (end-dst i64)) -> !u8-vec
+    (requires (and (fx>= i 0) (fx<= i end))) (decreases (fx- end i)) (if (fx>= i end) dst (let* ((b (get-u8 src i))
              ((d2 !u8-vec) (enc-inplace-step-full dst (fx- end-dst 1) lo b)))
         (enc-inplace-loop src (fx+ i 1) end d2 lo end-dst))))
 
-  ;; Decode large Base58 payload (`rem > 98`) in-place inside `dst[wp..wp+lead+work-cap)`,
-  ;; zeroing all trailing scratch bytes past `wp + exact`.
+  ;; Decode large Base58 payload (`rem > 98`) in-place inside `dst[wp..wp+lead+work-cap)`, zeroing all trailing
+  ;; scratch bytes past `wp + exact`.
   (def- dec-inplace-run ((src &u8-vec) (start i64) (end i64) (lead i64) (work-cap i64)
-                         (use-flickr bool) (dst !u8-vec) (wp i64)) -> !u8-vec
-    (let* ((lo (fx+ wp lead))
+                         (use-flickr bool) (dst !u8-vec) (wp i64)) -> !u8-vec (let* ((lo (fx+ wp lead))
            (end-dst (fx+ lo work-cap))
            ((d0 !u8-vec) (fill-u8 dst wp (fx+ lead work-cap) 0))
            ((d1 !u8-vec) (dec-inplace-loop src (fx+ start lead) end use-flickr d0 lo end-dst))
-           (first (skip-zero-bytes d1 lo end-dst))
-           (cnt (fx- end-dst first))
-           ((d2 !u8-vec) (shift-left-copy d1 first lo cnt)))
-      (fill-u8 d2 (fx+ lo cnt) (fx- work-cap cnt) 0)))
+           (first (skip-zero-bytes d1 lo end-dst)) (cnt (fx- end-dst first))
+           ((d2 !u8-vec) (shift-left-copy d1 first lo cnt))) (fill-u8 d2 (fx+ lo cnt) (fx- work-cap cnt) 0)))
 
-  ;; Encode large raw payload (`rem > 70`) in-place inside `dst[wp..wp+lead+work-cap)`,
-  ;; zeroing all trailing scratch bytes past `wp + exact` so none can parse as Base58.
+  ;; Encode large raw payload (`rem > 70`) in-place inside `dst[wp..wp+lead+work-cap)`, zeroing all trailing scratch
+  ;; bytes past `wp + exact` so none can parse as Base58.
   (def- enc-inplace-run ((src &u8-vec) (start i64) (end i64) (lead i64) (work-cap i64)
-                         (use-flickr bool) (dst !u8-vec) (wp i64)) -> !u8-vec
-    (let* ((lo (fx+ wp lead))
+                         (use-flickr bool) (dst !u8-vec) (wp i64)) -> !u8-vec (let* ((lo (fx+ wp lead))
            (end-dst (fx+ lo work-cap))
            ((d0 !u8-vec) (fill-u8 dst wp lead 49))
            ((d1 !u8-vec) (fill-u8 d0 lo work-cap 0))
            ((d2 !u8-vec) (enc-inplace-loop src (fx+ start lead) end d1 lo end-dst))
-           (first (skip-zero-bytes d2 lo end-dst))
-           (cnt (fx- end-dst first))
+           (first (skip-zero-bytes d2 lo end-dst)) (cnt (fx- end-dst first))
            ((d3 !u8-vec) (shift-left-b58 d2 first lo cnt use-flickr)))
       (fill-u8 d3 (fx+ lo cnt) (fx- work-cap cnt) 0)))
 
-  ;; ==========================================================================
   ;; 9. Public Strict Wire Validator & Exact-Length Queries
-  ;; ==========================================================================
 
-  ;; Compute exact decoded byte length for ANY valid Base58 input (`0..max-len`) with zero heap allocation.
-  ;; Writes exact length (or `-1..-6`) into `work[0]`; leaves `work` untouched if empty and slots past scratch untouched.
+  ;; Compute exact decoded byte length for ANY valid Base58 input (`0..max-len`) with zero heap allocation. Writes
+  ;; exact length (or `-1..-6`) into `work[0]`; leaves `work` untouched if empty and slots past scratch untouched.
   (def b58-decode-exact-size-into ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                                   (work !i64-vec)) -> !i64-vec
-    (cond
+                                   (work !i64-vec)) -> !i64-vec (cond
       ((fx< (i64-vec-len work) 1) work)
       ((not (check-src-args (u8-vec-len src) start end flags max-len)) (put-i64 work 0 -1))
-      (t
-       (let ((in-len (fx- end start))
-             (use-flickr (flickr? flags)))
-         (cond
+      (t (let ((in-len (fx- end start)) (use-flickr (flickr? flags))) (cond
            ((fx> in-len max-len) (put-i64 work 0 -2))
            ((fx= in-len 0) (put-i64 work 0 (if (allow-empty? flags) 0 -3)))
-           (t
-            (let* ((lead (count-leading-ones src start end 0))
-                   (bad (scan-bad-char src (fx+ start lead) end use-flickr)))
-              (if (fx>= bad 0)
-                (put-i64 work 0 -4)
-                (let* ((rem (fx- in-len lead))
-                       (max-dec (decoded-bound lead rem)))
-                  (cond
+           (t (let* ((lead (count-leading-ones src start end 0))
+                   (bad (scan-bad-char src (fx+ start lead) end use-flickr))) (if (fx>= bad 0) (put-i64 work 0 -4)
+                (let* ((rem (fx- in-len lead)) (max-dec (decoded-bound lead rem))) (cond
                     ((fx= rem 0) (put-i64 work 0 lead))
                     ((fx< max-dec 0) (put-i64 work 0 -6))
-                    ((fx<= rem 98)
-                     (put-i64 work 0 (fx+ lead (dec12-fold-len src (fx+ start lead) end use-flickr
+                    ((fx<= rem 98) (put-i64 work 0 (fx+ lead (dec12-fold-len src (fx+ start lead) end use-flickr
                                                                0 0 0 0 0 0 0 0 0 0 0 0))))
-                    (t
-                     (let* ((max-pay (fx- max-dec lead))
-                            (limbs (fx+ (fx/ (fx- max-pay 1) 6) 1))
-                            (end-k (fx+ limbs 1)))
-                       (if (fx< (i64-vec-len work) end-k)
-                         (put-i64 work 0 -5)
+                    (t (let* ((max-pay (fx- max-dec lead)) (limbs (fx+ (fx/ (fx- max-pay 1) 6) 1))
+                            (end-k (fx+ limbs 1))) (if (fx< (i64-vec-len work) end-k) (put-i64 work 0 -5)
                          (let* (((w0 !i64-vec) (zero-i64 work 1 end-k))
                                 ((w1 !i64-vec) (dec-work-loop src (fx+ start lead) end use-flickr w0 end-k))
-                                (plen (dec-work-len w1 limbs)))
-                           (put-i64 w1 0 (fx+ lead plen))))))))))))))))
+                                (plen (dec-work-len w1 limbs))) (put-i64 w1 0 (fx+ lead plen))))))))))))))))
 
-  ;; Compute exact encoded Base58 byte length for ANY valid raw input (`0..max-len`) with zero heap allocation.
-  ;; Writes exact length (or `-1..-6`) into `work[0]`; leaves `work` untouched if empty and slots past scratch untouched.
+  ;; Compute exact encoded Base58 byte length for ANY valid raw input (`0..max-len`) with zero heap allocation. Writes
+  ;; exact length (or `-1..-6`) into `work[0]`; leaves `work` untouched if empty and slots past scratch untouched.
   (def b58-encode-exact-size-into ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                                   (work !i64-vec)) -> !i64-vec
-    (cond
+                                   (work !i64-vec)) -> !i64-vec (cond
       ((fx< (i64-vec-len work) 1) work)
       ((not (check-src-args (u8-vec-len src) start end flags max-len)) (put-i64 work 0 -1))
-      (t
-       (let ((in-len (fx- end start)))
-         (cond
+      (t (let ((in-len (fx- end start))) (cond
            ((fx> in-len max-len) (put-i64 work 0 -2))
            ((fx= in-len 0) (put-i64 work 0 (if (allow-empty? flags) 0 -3)))
-           (t
-            (let* ((lead (count-leading-zeros src start end 0))
-                   (rem (fx- in-len lead))
-                   (max-enc (encoded-bound lead rem)))
-              (cond
+           (t (let* ((lead (count-leading-zeros src start end 0)) (rem (fx- in-len lead))
+                   (max-enc (encoded-bound lead rem))) (cond
                 ((fx= rem 0) (put-i64 work 0 lead))
                 ((fx< max-enc 0) (put-i64 work 0 -6))
-                ((fx<= rem 70)
-                 (put-i64 work 0 (fx+ lead (enc12-fold-len src (fx+ start lead) end
+                ((fx<= rem 70) (put-i64 work 0 (fx+ lead (enc12-fold-len src (fx+ start lead) end
                                                            0 0 0 0 0 0 0 0 0 0 0 0))))
-                (t
-                 (let* ((max-pay (fx- max-enc lead))
-                        (limbs (fx+ (fx/ (fx- max-pay 1) 8) 1))
-                        (end-k (fx+ limbs 1)))
-                   (if (fx< (i64-vec-len work) end-k)
-                     (put-i64 work 0 -5)
+                (t (let* ((max-pay (fx- max-enc lead)) (limbs (fx+ (fx/ (fx- max-pay 1) 8) 1)) (end-k (fx+ limbs 1)))
+                   (if (fx< (i64-vec-len work) end-k) (put-i64 work 0 -5)
                      (let* (((w0 !i64-vec) (zero-i64 work 1 end-k))
                             ((w1 !i64-vec) (enc-work-loop src (fx+ start lead) end w0 end-k))
-                            (plen (enc-work-len w1 limbs)))
-                       (put-i64 w1 0 (fx+ lead plen))))))))))))))
+                            (plen (enc-work-len w1 limbs))) (put-i64 w1 0 (fx+ lead plen))))))))))))))
 
-  ;; Validate `src[start..end)` against `flags` and `max-len`, resetting all 10 slots of `meta`.
-  ;; Slots `>= 10` are left untouched on both success and error; `< 10` meta is left untouched.
-  (def b58-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                          (meta !i64-vec)) -> !i64-vec
+  ;; Validate `src[start..end)` against `flags` and `max-len`, resetting all 10 slots of `meta`. Slots `>= 10` are
+  ;; left untouched on both success and error; `< 10` meta is left untouched.
+  (def b58-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (meta !i64-vec)) -> !i64-vec
     (cond
       ((fx< (i64-vec-len meta) 10) meta)
-      ((not (check-src-args (u8-vec-len src) start end flags max-len))
-       (meta-write meta -1 0 0 -1 -1 -1 -1 0 -1 -1))
-      (t
-       (let ((in-len (fx- end start))
-             (alpha (alpha-kind flags))
-             (use-flickr (flickr? flags)))
-         (cond
-           ((fx> in-len max-len)
-            (meta-write meta in-len 0 0 -1 -1 alpha flags 0 -2 (fx+ start max-len)))
-           ((fx= in-len 0)
-            (if (allow-empty? flags)
-              (meta-write meta 0 0 0 0 0 alpha flags 0 0 start)
+      ((not (check-src-args (u8-vec-len src) start end flags max-len)) (meta-write meta -1 0 0 -1 -1 -1 -1 0 -1 -1))
+      (t (let ((in-len (fx- end start)) (alpha (alpha-kind flags)) (use-flickr (flickr? flags))) (cond
+           ((fx> in-len max-len) (meta-write meta in-len 0 0 -1 -1 alpha flags 0 -2 (fx+ start max-len)))
+           ((fx= in-len 0) (if (allow-empty? flags) (meta-write meta 0 0 0 0 0 alpha flags 0 0 start)
               (meta-write meta 0 0 0 -1 -1 alpha flags 0 -3 start)))
-           (t
-            (let* ((lead (count-leading-ones src start end 0))
-                   (bad (scan-bad-char src (fx+ start lead) end use-flickr)))
-              (if (fx>= bad 0)
-                (meta-write meta in-len lead 0 -1 -1 alpha flags 0 -4 bad)
-                (let* ((rem (fx- in-len lead))
-                       (max-dec (decoded-bound lead rem)))
-                  (if (fx< max-dec 0)
-                    (meta-write meta in-len lead rem -1 -1 alpha flags 0 -6 start)
-                    (let ((exact-dec
-                           (cond
+           (t (let* ((lead (count-leading-ones src start end 0))
+                   (bad (scan-bad-char src (fx+ start lead) end use-flickr))) (if (fx>= bad 0)
+                (meta-write meta in-len lead 0 -1 -1 alpha flags 0 -4 bad) (let* ((rem (fx- in-len lead))
+                       (max-dec (decoded-bound lead rem))) (if (fx< max-dec 0)
+                    (meta-write meta in-len lead rem -1 -1 alpha flags 0 -6 start) (let ((exact-dec (cond
                              ((fx= rem 0) lead)
-                             ((fx<= rem 98)
-                              (fx+ lead (dec12-fold-len src (fx+ start lead) end use-flickr
+                             ((fx<= rem 98) (fx+ lead (dec12-fold-len src (fx+ start lead) end use-flickr
                                                         0 0 0 0 0 0 0 0 0 0 0 0)))
                              (t -1))))
                       (meta-write meta in-len lead rem max-dec exact-dec alpha flags 0 0 end))))))))))))
 
   ;; Zero-alloc strict Base58 wire validator returning `0` on ok or `-1..-6` on failure.
   (def b58-validate ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> i64
-    (if (not (check-src-args (u8-vec-len src) start end flags max-len))
-      -1
-      (let ((in-len (fx- end start)))
-        (cond
+    (if (not (check-src-args (u8-vec-len src) start end flags max-len)) -1 (let ((in-len (fx- end start))) (cond
           ((fx> in-len max-len) -2)
           ((fx= in-len 0) (if (allow-empty? flags) 0 -3))
-          (t
-           (let* ((lead (count-leading-ones src start end 0))
-                  (bad (scan-bad-char src (fx+ start lead) end (flickr? flags))))
-             (cond
+          (t (let* ((lead (count-leading-ones src start end 0))
+                  (bad (scan-bad-char src (fx+ start lead) end (flickr? flags)))) (cond
                ((fx>= bad 0) -4)
                ((fx< (decoded-bound lead (fx- in-len lead)) 0) -6)
                (t 0))))))))
@@ -816,120 +604,68 @@
   (def b58-valid? ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)) -> bool
     (fx= (b58-validate src start end flags max-len) 0))
 
-  ;; ==========================================================================
   ;; 10. Public Zero-GC Base58 <-> Raw Bytes Decoder & Canonical Encoder
-  ;; ==========================================================================
 
-  ;; Validate Base58 input and verify `dst[wp..dst-len)` capacity.
-  ;; Returns exact decoded length for `rem <= 98`, conservative `max_decoded` workspace bound
-  ;; for `rem > 98`, or `-1..-6`.
-  (def b58-decode-check ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                         (dst-len i64) (wp i64)) -> i64
+  ;; Validate Base58 input and verify `dst[wp..dst-len)` capacity. Returns exact decoded length for `rem <= 98`,
+  ;; conservative `max_decoded` workspace bound for `rem > 98`, or `-1..-6`.
+  (def b58-decode-check ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (dst-len i64) (wp i64)) -> i64
     (if (or (not (check-src-args (u8-vec-len src) start end flags max-len))
-            (fx< dst-len 0) (fx< wp 0) (fx> wp dst-len))
-      -1
-      (let ((in-len (fx- end start))
-            (room (fx- dst-len wp))
-            (use-flickr (flickr? flags)))
-        (cond
+            (fx< dst-len 0) (fx< wp 0) (fx> wp dst-len)) -1 (let ((in-len (fx- end start)) (room (fx- dst-len wp))
+            (use-flickr (flickr? flags))) (cond
           ((fx> in-len max-len) -2)
           ((fx= in-len 0) (if (allow-empty? flags) 0 -3))
-          (t
-           (let* ((lead (count-leading-ones src start end 0))
-                  (bad (scan-bad-char src (fx+ start lead) end use-flickr)))
-             (if (fx>= bad 0)
-               -4
-               (let ((rem (fx- in-len lead)))
-                 (cond
+          (t (let* ((lead (count-leading-ones src start end 0))
+                  (bad (scan-bad-char src (fx+ start lead) end use-flickr))) (if (fx>= bad 0) -4
+               (let ((rem (fx- in-len lead))) (cond
                    ((fx= rem 0) (if (fx< room lead) -5 lead))
-                   ((fx<= rem 98)
-                    (let ((need (fx+ lead (dec12-fold-len src (fx+ start lead) end use-flickr
-                                                          0 0 0 0 0 0 0 0 0 0 0 0))))
-                      (if (fx< room need) -5 need)))
-                   (t
-                    (let ((max-dec (decoded-bound lead rem)))
-                      (cond
+                   ((fx<= rem 98) (let ((need (fx+ lead (dec12-fold-len src (fx+ start lead) end use-flickr
+                                                          0 0 0 0 0 0 0 0 0 0 0 0)))) (if (fx< room need) -5 need)))
+                   (t (let ((max-dec (decoded-bound lead rem))) (cond
                         ((fx< max-dec 0) -6)
                         ((fx< room max-dec) -5)
                         (t max-dec)))))))))))))
 
-  ;; Zero-GC validated Base58 decoder into `dst[wp..)`.
-  ;; For `rem > 98`, writes exact bytes at `dst[wp..wp+exact)` and zeroes `dst[wp+exact..wp+max_dec)`.
-  ;; Leaves `dst` completely untouched on ANY error (including bad args, invalid char, or short room).
+  ;; Zero-GC validated Base58 decoder into `dst[wp..)`. For `rem > 98`, writes exact bytes at `dst[wp..wp+exact)` and
+  ;; zeroes `dst[wp+exact..wp+max_dec)`. Leaves `dst` completely untouched on ANY error (including bad args, invalid
+  ;; char, or short room).
   (def b58-decode-into ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
                         (dst !u8-vec) (wp i64)) -> !u8-vec
-    (let ((need (b58-decode-check src start end flags max-len (u8-vec-len dst) wp)))
-      (if (fx< need 0)
-        dst
-        (let ((in-len (fx- end start)))
-          (if (fx= in-len 0)
-            dst
-            (let* ((use-flickr (flickr? flags))
-                   (lead (count-leading-ones src start end 0))
-                   (rem (fx- in-len lead)))
-              (cond
+    (let ((need (b58-decode-check src start end flags max-len (u8-vec-len dst) wp))) (if (fx< need 0) dst
+        (let ((in-len (fx- end start))) (if (fx= in-len 0) dst (let* ((use-flickr (flickr? flags))
+                   (lead (count-leading-ones src start end 0)) (rem (fx- in-len lead))) (cond
                 ((fx= rem 0) (fill-u8 dst wp lead 0))
-                ((fx<= rem 98)
-                 (let (((d0 !u8-vec) (fill-u8 dst wp lead 0)))
-                   (dec12-fold-emit src (fx+ start lead) end use-flickr d0 (fx+ wp lead)
-                                    0 0 0 0 0 0 0 0 0 0 0 0)))
-                (t
-                 (let ((max-dec (decoded-bound lead rem)))
-                   (if (fx< max-dec 0)
-                     dst
+                ((fx<= rem 98) (let (((d0 !u8-vec) (fill-u8 dst wp lead 0)))
+                   (dec12-fold-emit src (fx+ start lead) end use-flickr d0 (fx+ wp lead) 0 0 0 0 0 0 0 0 0 0 0 0)))
+                (t (let ((max-dec (decoded-bound lead rem))) (if (fx< max-dec 0) dst
                      (dec-inplace-run src start end lead (fx- max-dec lead) use-flickr dst wp)))))))))))
 
-  ;; Validate raw byte span and verify `dst[wp..dst-len)` capacity for canonical Base58 encoding.
-  ;; Returns exact encoded length for `rem <= 70`, conservative `max_encoded` workspace bound
-  ;; for `rem > 70`, or `-1..-6`.
-  (def b58-encode-check ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
-                         (dst-len i64) (wp i64)) -> i64
+  ;; Validate raw byte span and verify `dst[wp..dst-len)` capacity for canonical Base58 encoding. Returns exact
+  ;; encoded length for `rem <= 70`, conservative `max_encoded` workspace bound for `rem > 70`, or `-1..-6`.
+  (def b58-encode-check ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (dst-len i64) (wp i64)) -> i64
     (if (or (not (check-src-args (u8-vec-len src) start end flags max-len))
-            (fx< dst-len 0) (fx< wp 0) (fx> wp dst-len))
-      -1
-      (let ((in-len (fx- end start))
-            (room (fx- dst-len wp)))
+            (fx< dst-len 0) (fx< wp 0) (fx> wp dst-len)) -1 (let ((in-len (fx- end start)) (room (fx- dst-len wp)))
         (cond
           ((fx> in-len max-len) -2)
           ((fx= in-len 0) (if (allow-empty? flags) 0 -3))
-          (t
-           (let* ((lead (count-leading-zeros src start end 0))
-                  (rem (fx- in-len lead)))
-             (cond
+          (t (let* ((lead (count-leading-zeros src start end 0)) (rem (fx- in-len lead))) (cond
                ((fx= rem 0) (if (fx< room lead) -5 lead))
-               ((fx<= rem 70)
-                (let ((need (fx+ lead (enc12-fold-len src (fx+ start lead) end
-                                                      0 0 0 0 0 0 0 0 0 0 0 0))))
-                  (if (fx< room need) -5 need)))
-               (t
-                (let ((max-enc (encoded-bound lead rem)))
-                  (cond
+               ((fx<= rem 70) (let ((need (fx+ lead (enc12-fold-len src (fx+ start lead) end
+                                                      0 0 0 0 0 0 0 0 0 0 0 0)))) (if (fx< room need) -5 need)))
+               (t (let ((max-enc (encoded-bound lead rem))) (cond
                     ((fx< max-enc 0) -6)
                     ((fx< room max-enc) -5)
                     (t max-enc)))))))))))
 
-  ;; Zero-GC canonical Base58 encoder into `dst[wp..)`.
-  ;; For `rem > 70`, writes exact chars at `dst[wp..wp+exact)` and zeroes `dst[wp+exact..wp+max_enc)`.
-  ;; Leaves `dst` completely untouched on ANY error (including bad args, budget overrun, or short room).
+  ;; Zero-GC canonical Base58 encoder into `dst[wp..)`. For `rem > 70`, writes exact chars at `dst[wp..wp+exact)` and
+  ;; zeroes `dst[wp+exact..wp+max_enc)`. Leaves `dst` completely untouched on ANY error (including bad args, budget
+  ;; overrun, or short room).
   (def b58-encode-into ((src &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
                         (dst !u8-vec) (wp i64)) -> !u8-vec
-    (let ((need (b58-encode-check src start end flags max-len (u8-vec-len dst) wp)))
-      (if (fx< need 0)
-        dst
-        (let ((in-len (fx- end start)))
-          (if (fx= in-len 0)
-            dst
-            (let* ((use-flickr (flickr? flags))
-                   (lead (count-leading-zeros src start end 0))
-                   (rem (fx- in-len lead)))
-              (cond
+    (let ((need (b58-encode-check src start end flags max-len (u8-vec-len dst) wp))) (if (fx< need 0) dst
+        (let ((in-len (fx- end start))) (if (fx= in-len 0) dst (let* ((use-flickr (flickr? flags))
+                   (lead (count-leading-zeros src start end 0)) (rem (fx- in-len lead))) (cond
                 ((fx= rem 0) (fill-u8 dst wp lead 49))
-                ((fx<= rem 70)
-                 (let (((d0 !u8-vec) (fill-u8 dst wp lead 49)))
-                   (enc12-fold-emit src (fx+ start lead) end use-flickr d0 (fx+ wp lead)
-                                    0 0 0 0 0 0 0 0 0 0 0 0)))
-                (t
-                 (let ((max-enc (encoded-bound lead rem)))
-                   (if (fx< max-enc 0)
-                     dst
+                ((fx<= rem 70) (let (((d0 !u8-vec) (fill-u8 dst wp lead 49)))
+                   (enc12-fold-emit src (fx+ start lead) end use-flickr d0 (fx+ wp lead) 0 0 0 0 0 0 0 0 0 0 0 0)))
+                (t (let ((max-enc (encoded-bound lead rem))) (if (fx< max-enc 0) dst
                      (enc-inplace-run src start end lead (fx- max-enc lead) use-flickr dst wp))))))))))))
