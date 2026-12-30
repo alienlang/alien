@@ -2,6 +2,7 @@
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
+(import audio_rt.ir :as ir)
 (import audio_rt.sched :as sc)
 (import audio_rt.eval :as ev)
 (import audio_rt.f32_exact :as fe)
@@ -142,8 +143,39 @@
        (fx= (len (rvw/sinc-kernel-vals 32000)) 96)))
 ;; Pre-scaled kOutputDenseBias[0] is exactly -50 / 256.
 (def- bias-ok () -> bool (f64= (rvw/output-dense-bias-f64) -0.1953125))
+;; Length of the constant image for region `nm`, or -1 when it is absent.
+(def- const-len-of ((cs (list sc/ConstInit)) (nm str)) -> i64
+  (cond ((null cs) -1)
+        ((equal (sc/constinit-region (car cs)) nm) (len (sc/constinit-values (car cs))))
+        (t (const-len-of (cdr cs) nm))))
+;; Every region has a constant image that fills it exactly.
+(def- regions-fit ((rs (list ir/Region)) (cs (list sc/ConstInit))) -> bool
+  (or (null rs)
+      (and (fx= (const-len-of cs (ir/region-name (car rs))) (ir/region-count (car rs)))
+           (regions-fit (cdr rs) cs))))
+;; Region and constant counts match, and every region is filled exactly. Together they rule
+;; out a missing, duplicated or extra image, which is what `program-violations` requires.
+(def- consts-fit ((rs (list ir/Region)) (cs (list sc/ConstInit))) -> bool
+  (and (fx= (len rs) (len cs)) (regions-fit rs cs)))
+;; The legacy weight tables use the shipped layouts: stride-24 DCT rows padded with zeros and
+;; each Opus ramp weight duplicated for the real and imaginary lanes.
+(def- weight-layout-ok () -> bool
+  (let* ((cs (rvw/rnn-vad-weight-const-inits 24000))
+         (dct (sc/constinit-values (nth 7 cs))) (base (rvw/dct22-table-vals))
+         (opus (sc/constinit-values (nth 9 cs))) (ramp (rvw/opus-ramp-vals)))
+    (and (fx= (len dct) 528) (equal (nth 0 dct) (nth 0 base)) (equal (nth 21 dct) (nth 21 base))
+         (equal (nth 22 dct) (ev/VF 0.0)) (equal (nth 23 dct) (ev/VF 0.0))
+         (equal (nth 24 dct) (nth 22 base)) (equal (nth 525 dct) (nth 483 base))
+         (equal (nth 527 dct) (ev/VF 0.0)) (fx= (len opus) 480)
+         (equal (nth 0 opus) (nth 0 ramp)) (equal (nth 1 opus) (nth 0 ramp))
+         (equal (nth 478 opus) (nth 239 ramp)) (equal (nth 479 opus) (nth 239 ramp)))))
 ;; Pure weight-table spot checks that run without upstream sources or toolchains.
-(def check-tables () -> i64 (if (and (dct00-ok) (qcos-ok) (sinc-len-ok) (bias-ok)) 0 1))
+(def check-tables () -> i64
+  (if (and (dct00-ok) (qcos-ok) (sinc-len-ok) (bias-ok) (weight-layout-ok)
+           (consts-fit (rvw/rnn-vad-weight-const-regions 16000) (rvw/rnn-vad-weight-const-inits 16000))
+           (consts-fit (rvw/rnn-vad-weight-const-regions 24000) (rvw/rnn-vad-weight-const-inits 24000))
+           (consts-fit (rvw/rnn-vad-weight-const-regions 32000) (rvw/rnn-vad-weight-const-inits 32000))
+           (consts-fit (rvw/rnn-vad-weight-const-regions 48000) (rvw/rnn-vad-weight-const-inits 48000))) 0 1))
 ;; Other sample rates are refused with the exact contract message.
 (def- sinc-sr-err? () -> bool !try
   (let ((r (xa-try (lambda () (rvw/sinc-kernel-vals 8000)))))
@@ -152,6 +184,13 @@
 (def- b85-neg-err? () -> bool !try
   (let ((r (xa-try (lambda () (rvw/b85-words "*****" -1 nil)))))
     (and (eq (at r 0) 'err) (equal (at r 1) "b85-words: index out of bounds"))))
+;; A quarter-wave size must be a positive multiple of four, since other sizes have no exact zero at n/4.
+(def- qcos-err? ((n i64)) -> bool !try
+  (let ((r (xa-try (lambda () (rvw/qcos-table-vals n)))))
+    (and (eq (at r 0) 'err)
+         (equal (at r 1)
+                (cat "audio_rt.nodes_rnn_vad_weights: qcos-table-vals n must be a "
+                     "positive multiple of 4")))))
 ;; Decoder edge cases: the u32 ceiling, bytes outside the alphabet, and the resampler rate guard.
 (def check-edges () -> i64 !try
   (if (and (b85-err? (encode-word 4294967296 5 "") 5)
@@ -163,6 +202,7 @@
            (b85-err? ")))))" 5)
            (b85-err? "!!!!!" 5)
            (b85-neg-err?)
+           (qcos-err? 0) (qcos-err? -4) (qcos-err? 2) (qcos-err? 6) (qcos-err? 481)
            (sinc-sr-err?)) 0 1))
 ;; Sum of transported samples for the trace goldens.
 (def- tsum ((bs str) (i i64) (n i64) (acc f64)) -> f64
@@ -184,6 +224,43 @@
          (fv (if-some (v f2) (match (at v 2) ((ev/VF x) x) (_ -1.0)) -2.0)))
     (if (and (f64= fa 0.014813539572060108) (f64= ft 3198807.6277990416) (f64= fv 0.46389955282211304)) 0
       (progn (print-err (cat "[FAIL] rnnoise_parity_test: trace goldens changed " (str fa) " " (str ft) " " (str fv))) 1))))
+;; Deterministic period-100 sign pattern at `pos`/`neg`.
+(def- sign-pattern ((i i64) (n i64) (pos f64) (neg f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (let ((h (fxand (fx* (fx+ (fxmod i 100) 1) 2654435761) 4294967295)))
+      (sign-pattern (fx+ i 1) n pos neg (cons (if (fx= (fxand (fxshr h 13) 1) 0) pos neg) acc)))))
+;; Two blocks of one pattern through the trace program.
+(def- hostile-trace ((p sc/Program) (xs (list f64))) -> sc/SchedState
+  (let ((o (host/sched-block p (host/sched-start p 48000 nil) (list xs) 480)))
+    (sc/schedout-state (host/sched-block p (sc/schedout-state o) (list xs) 480))))
+;; `xs` with its first three samples replaced by `a`, `b` and `c`.
+(def- with-head3 ((xs (list f64)) (a f64) (b f64) (c f64)) -> (list f64)
+  (cons a (cons b (cons c (cdr (cdr (cdr xs)))))))
+;; The shared scale clamp pre-rails finite input before the 32768 multiply, so `1e35`
+;; saturates like full scale without overflowing f32, instead of reading as exact silence
+;; with a zero VAD probability. NaN and both infinities must still read as exact silence
+;; in those samples, which the same block with zeros there pins bit-exactly.
+(def- check-hostile-scale () -> i64 !io
+  (let* ((p (rnn/rnnoise-trace-program t))
+         (full (sign-pattern 0 480 1.0 -1.0 nil))
+         (inf (f64/ 1.0 0.0))
+         (a (hostile-trace p (sign-pattern 0 480 1.0e35 -1.0e35 nil)))
+         (b (hostile-trace p full))
+         (c (hostile-trace p (with-head3 full (f64/ 0.0 0.0) inf (f64- 0.0 inf))))
+         (d (hostile-trace p (with-head3 full 0.0 0.0 0.0)))
+         (same (lambda ((x sc/SchedState) (y sc/SchedState) (nm str)) -> bool
+                 (equal (ev/slab-get (sc/schedstate-slab x) nm)
+                        (ev/slab-get (sc/schedstate-slab y) nm))))
+         (f (ev/slab-get (sc/schedstate-slab b) "rn_f"))
+         (vad (if-some (v f) (match (at v 1) ((ev/VF x) x) (_ -1.0)) -2.0)))
+    (if (and (funcall same a b "rn_tr") (funcall same a b "rn_pbuf")
+             (funcall same a b "rn_h_den") (f64> vad 0.0)
+             (funcall same c d "rn_tr") (funcall same c d "rn_pbuf")
+             (funcall same c d "rn_h_den"))
+      0
+      (progn
+        (print-err "[FAIL] rnnoise_parity_test: hostile input did not match its exact twin")
+        1))))
 ;; Entry point: returns 0 on pass (or `[SKIP]` if upstream `RNNOISE_SRC_DIR` or `clang`/`clang++` is absent).
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (cond
@@ -194,6 +271,7 @@
      (progn (print-err "[FAIL] rnnoise_parity_test: b85-words validation failed") 1))
     ((not (fx= (check-edges) 0))
      (progn (print-err "[FAIL] rnnoise_parity_test: decoder edge cases") 1))
+    ((not (fx= (check-hostile-scale) 0)) 1)
     ((not (fx= (check-tables) 0))
      (progn (print-err "[FAIL] rnnoise_parity_test: weight-table reference") 1))
     (t

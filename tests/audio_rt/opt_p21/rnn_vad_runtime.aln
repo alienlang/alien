@@ -1,12 +1,12 @@
 ;;; Silence, non-finite and overdrive runtime checks for rnn_vad_test.aln.
 
 (module opt_p21.rnn_vad_runtime
-  (export t-w7-runtime t-w10b-runtime t-overdrive)
+  (export t-w7-runtime t-w10b-runtime t-overdrive t-w10b-hostile)
   (import ml.math_pure :as mp)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_rnn_vad :as nrv)
   (import audio_rt_test_helpers :only (rep-f take-n))
-  (import dsp.sample_helpers :only (all-finite drop-n sample-list finite-p finite-in-range-p))
+  (import dsp.sample_helpers :only (all-finite drop-n sample-list finite-p finite-in-range-p max-abs))
   (import audio_rt_ref_helpers :only (start mono first-sample repeat-block process-trace))
 
   ;; A 240-sample voiced-like harmonic block.
@@ -88,4 +88,35 @@
            (all-finite (car (nth 0 b))) (all-finite (car (nth 1 b))) (all-finite (car (nth 2 b)))
            (probability-p (trace-sample b 0 1)) (probability-p (trace-sample b 1 1))
            (probability-p (trace-sample b 2 1)))))
+
+  ;; Deterministic period-100 sign pattern at `pos`/`neg`, so pitch search sees a real lag.
+  (def- sign-pattern ((i i64) (n i64) (pos f64) (neg f64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc)
+      (let ((h (fxand (fx* (fx+ (fxmod i 100) 1) 2654435761) 4294967295)))
+        (sign-pattern (fx+ i 1) n pos neg (cons (if (fx= (fxand (fxshr h 13) 1) 0) pos neg) acc)))))
+
+  ;; Exact equality of two sample lists.
+  (def- lists-equal ((a (list f64)) (b (list f64))) -> bool
+    (or (and (null a) (null b))
+      (and (not (or (null a) (null b))) (f64= (car a) (car b)) (lists-equal (cdr a) (cdr b)))))
+
+  ;; `1e35` must saturate like full scale through W10b, not like silence. The shared scale
+  ;; clamp pre-rails it before the 32768 multiply, so both output channels match full scale
+  ;; bit-exactly, with non-zero bounded audio and a non-zero VAD probability. The sign
+  ;; pattern complements the alternating block in `t-overdrive`, since pitch search sees a
+  ;; real lag here instead of a Nyquist tone.
+  (def t-w10b-hostile () -> bool
+    (let* ((p (nrv/w10b-full-program 16000 t))
+           (h (sign-pattern 0 160 1.0e35 -1.0e35 nil))
+           (f (sign-pattern 0 160 1.0 -1.0 nil))
+           (z (rep-f 160 0.0 nil))
+           (th (process-trace p (start p 16000) (list (list h) (list h) (list z) (list z)) 160 nil))
+           (tf (process-trace p (start p 16000) (list (list f) (list f) (list z) (list z)) 160 nil))
+           (ha1 (nth 0 (nth 1 th))) (hv1 (nth 1 (nth 1 th)))
+           (fa1 (nth 0 (nth 1 tf))) (fv1 (nth 1 (nth 1 tf)))
+           (ha2 (nth 0 (nth 2 th))) (hv2 (nth 1 (nth 2 th)))
+           (fa2 (nth 0 (nth 2 tf))) (fv2 (nth 1 (nth 2 tf))))
+      (and (lists-equal ha1 fa1) (lists-equal hv1 fv1) (lists-equal ha2 fa2) (lists-equal hv2 fv2)
+           (all-finite ha1) (all-finite hv1) (f64> (max-abs ha1 0.0) 0.0)
+           (not (f64> (max-abs ha1 0.0) 1.01)) (f64> (car hv1) 0.0) (probability-p (car hv1)))))
 )

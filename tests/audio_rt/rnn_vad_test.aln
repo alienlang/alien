@@ -13,7 +13,7 @@
 (import audio_rt_test_helpers :only (first-fail fabs))
 (import audio_rt_ref_helpers :only (start mono channel f64v profile-cases))
 (import opt_p21.rnn_vad_fft :only (check-ir check-3be t-fft480))
-(import opt_p21.rnn_vad_runtime :only (t-w7-runtime t-w10b-runtime t-overdrive))
+(import opt_p21.rnn_vad_runtime :only (t-w7-runtime t-w10b-runtime t-overdrive t-w10b-hostile))
 
 ;; Exact `tanh(x)` in f64 for accuracy check.
 (def- f64-tanh ((x f64)) -> f64
@@ -71,4 +71,4 @@
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-fft480) (t-tansig) (t-w7-backends) (t-w10b-full-backends)
-                    (t-w7-runtime) (t-w10b-runtime) (t-overdrive)) 1))
+                    (t-w7-runtime) (t-w10b-runtime) (t-overdrive) (t-w10b-hostile)) 1))

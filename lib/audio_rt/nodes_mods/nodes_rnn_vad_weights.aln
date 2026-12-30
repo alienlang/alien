@@ -233,7 +233,9 @@ G+Vx@AD4C|YzyyD_x.I1{hW`LSeZMXSe.r7z/d*fIhg5w1Q,aVmNUwVwc$cxQsv:QBi~_+AMctktg@x8
         (qcos-loop (fx- k 1) q n (cons (ev/VF v) acc)))))
 
   ;; Compact `(n/4 + 1)`-float quarter-wave cosine table reconstructing all FFT twiddles for `n`.
-  (def qcos-table-vals ((n i64)) -> (list ev/Val) (let ((q (fxshr n 2))) (qcos-loop q q n nil)))
+  (def qcos-table-vals ((n i64)) -> (list ev/Val) (if (or (fx<= n 0) (not (fx= (fxmod n 4) 0)))
+      (error "audio_rt.nodes_rnn_vad_weights: qcos-table-vals n must be a positive multiple of 4")
+      (let ((q (fxshr n 2))) (qcos-loop q q n nil))))
 
   ;; Compact 23-float quarter-wave table `cos(m * pi / 44)` (exact `0.0` at `m = 22`) reconstructing all 484 `rv_dct22` entries.
   (def dct22-qcos-vals () -> (list ev/Val) (qcos-table-vals 88))
@@ -351,6 +353,15 @@ G+Vx@AD4C|YzyyD_x.I1{hW`LSeZMXSe.r7z/d*fIhg5w1Q,aVmNUwVwc$cxQsv:QBi~_+AMctktg@x8
       (if (fx= sr 24000) nil
         (list (ir/make-region "rv_sinc_k" (ir/EF32) (sinc-kernel-len sr) 16 (ir/KConst) "")))))
 
+  ;; Pad each 22-entry DCT row in `xs` with two zeros, giving the stride-24 layout the GEMV reads.
+  (def- pad-dct22-rows ((xs (list ev/Val)) (k i64) (acc (list ev/Val))) -> (list ev/Val)
+    (cond ((fx= k 22) (pad-dct22-rows xs 0 (cons (ev/VF 0.0) (cons (ev/VF 0.0) acc))))
+          ((null xs) (reverse acc)) (t (pad-dct22-rows (cdr xs) (fx+ k 1) (cons (car xs) acc)))))
+
+  ;; Duplicate each value in `xs` for the real and imaginary lanes of the 4-wide band loop.
+  (def- dup-vals ((xs (list ev/Val)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null xs) (reverse acc) (dup-vals (cdr xs) (cons (car xs) (cons (car xs) acc)))))
+
   ;; `ConstInit` payloads matching `rnn-vad-weight-const-regions`.
   (def rnn-vad-weight-const-inits ((sr i64)) -> (list sc/ConstInit)
     (append
@@ -362,9 +373,9 @@ G+Vx@AD4C|YzyyD_x.I1{hW`LSeZMXSe.r7z/d*fIhg5w1Q,aVmNUwVwc$cxQsv:QBi~_+AMctktg@x8
         (sc/make-constinit "rv_wgru_b" (b-gru-pack-vals))
         (sc/make-constinit "rv_wout_w" (w-out-pack-vals))
         (sc/make-constinit "rv_tansig" (tansig-lut-vals))
-        (sc/make-constinit "rv_dct22" (dct22-table-vals))
+        (sc/make-constinit "rv_dct22" (pad-dct22-rows (dct22-table-vals) 0 nil))
         (sc/make-constinit "rv_hvorb" (half-vorbis-vals))
-        (sc/make-constinit "rv_opus_w" (opus-ramp-vals))
+        (sc/make-constinit "rv_opus_w" (dup-vals (opus-ramp-vals) nil))
         (sc/make-constinit "rv_opus_b" (opus-bidx-vals))
         (sc/make-constinit "rv_sh_m" (subharm-mult-vals))
         (sc/make-constinit "rv_sh_t" (subharm-thr-vals)))

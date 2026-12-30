@@ -850,7 +850,8 @@
       (block-program (cat "adsp_rv_net" (if fused "_f" "_u")) "rn" 42 42 1 1 (list 24000) fused 16777216 ps nil regs
                      blk-body (stmts (out 0 (ld "rv_prob" 0))) nil consts)))
 
-  ;; 24 kHz FloatS16 diagnostic Program exposing `[eb_ref[0..19], feat[0..41], is_sil, prob, p48]` on `out 0`.
+  ;; 24 kHz FloatS16 diagnostic exposing `[eb_ref[0..19], feat[0..41], is_sil, prob, p48]` on `out 0`.
+  ;; Input clamps to FloatS16 first, so a hostile magnitude cannot overflow the LPC autocorrelation.
   (def features-trace-program ((fused bool)) -> sc/Program
     (let* ((regs (append (rnn-vad-const-regions 24000)
                          (append (rnn-vad-state-regions 24000 "rv")
@@ -858,7 +859,7 @@
                                        (ir/make-region "rv_tr" (ir/EF32) 240 16 (ir/KState) "rv")
                                        (ir/make-region "rv_rd" (ir/EI32) 4 16 (ir/KState) "rv")))))
            (blk-body (stmts
-                       (for "i" 240 (st-f "rv_src" "i" (guard (in 0 "i") 0.0)))
+                       (for "i" 240 (st-f "rv_src" "i" (min (max (guard (in 0 "i") 0.0) -32768.0) 32767.0)))
                        (splice (emit-rnn-vad-block fused 24000 "rv_src"))
                        (for "i" 20 (st-f "rv_tr" "i" (safe (ld "rv_ebref" "i"))))
                        (for "i" 42 (st-f "rv_tr" (+ 20 "i") (safe (ld "rv_feat" "i"))))

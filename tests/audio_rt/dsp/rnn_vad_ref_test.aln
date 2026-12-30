@@ -278,8 +278,52 @@
 ;; Appended groups: activations, FFT, and silence law (original groups 1-4 kept first).
 (def- t-tansig-all () -> bool (and (check-tansig-one t) (check-tansig-one nil)))
 (def- t-fft-all () -> bool (and (fft-impulse-ok t) (fft-impulse-ok nil) (fft-dc-ok t) (fft-dc-ok nil) (fft-rand-ok t) (fft-rand-ok nil)))
+;; Deterministic period-100 sign pattern at `pos`/`neg`, so pitch search sees a real lag.
+(def- sign-pattern ((i i64) (n i64) (pos f64) (neg f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (let ((h (fxand (fx* (fx+ (fxmod i 100) 1) 2654435761) 4294967295)))
+      (sign-pattern (fx+ i 1) n pos neg (cons (if (fx= (fxand (fxshr h 13) 1) 0) pos neg) acc)))))
+;; Exact equality of two sample vectors.
+(def- vecs-equal ((a f64-vec) (b f64-vec) (i i64)) -> bool
+  (and (fx= (f64-vec-len a) (f64-vec-len b))
+       (or (fx>= i (f64-vec-len a))
+           (and (f64= (f64-vec-ref a i) (f64-vec-ref b i)) (vecs-equal a b (fx+ i 1))))))
+;; Advance `prog` through `k` copies of one block.
+(def- hostile-run ((prog sc/Program) (st sc/SchedState) (xs (list f64)) (n i64) (k i64)) -> sc/SchedState
+  (if (fx<= k 0) st
+    (hostile-run prog (sc/schedout-state (sc/sched-process prog st (list xs) n)) xs n (fx- k 1))))
+;; `xs` with its first three samples replaced by `a`, `b` and `c`.
+(def- with-head3 ((xs (list f64)) (a f64) (b f64) (c f64)) -> (list f64)
+  (cons a (cons b (cons c (cdr (cdr (cdr xs)))))))
+;; Hostile magnitudes saturate like full scale, never like silence. The trace program takes
+;; FloatS16, so `1e18` must clamp before the LPC autocorrelation can overflow to NaN. The
+;; normalized program keeps the shared scale clamp, which pre-rails finite input to
+;; `[-65536, 65536]` before the 32768 multiply, so `1e35` reaches full scale without ever
+;; overflowing f32. NaN and both infinities in the trace input must read as exact silence
+;; in those samples, which the same block with zeros there pins bit-exactly.
+(def- t-hostile-scale () -> bool
+  (let* ((pt (nrv/features-trace-program t))
+         (full (sign-pattern 0 240 32767.0 -32768.0 nil))
+         (inf (f64/ 1.0 0.0))
+         (bad (with-head3 full (f64/ 0.0 0.0) inf (f64- 0.0 inf)))
+         (ta (hostile-run pt (start pt 24000) (sign-pattern 0 240 1.0e18 -1.0e18 nil) 240 2))
+         (tb (hostile-run pt (start pt 24000) full 240 2))
+         (tc (hostile-run pt (start pt 24000) bad 240 2))
+         (td (hostile-run pt (start pt 24000) (with-head3 full 0.0 0.0 0.0) 240 2))
+         (p7 (nrv/w7-rnn-vad-program 24000 t))
+         (wa (hostile-run p7 (start p7 24000) (sign-pattern 0 240 1.0e35 -1.0e35 nil) 240 2))
+         (wb (hostile-run p7 (start p7 24000) (sign-pattern 0 240 1.0 -1.0 nil) 240 2)))
+    (and (vecs-equal (region ta "rv_tr") (region tb "rv_tr") 0)
+         (vecs-equal (region ta "rv_lpr") (region tb "rv_lpr") 0)
+         (vecs-equal (region tc "rv_tr") (region td "rv_tr") 0)
+         (vecs-equal (region tc "rv_lpr") (region td "rv_lpr") 0)
+         (vecs-equal (region tc "rv_pbuf") (region td "rv_pbuf") 0)
+         (vecs-equal (region wa "rv_pbuf") (region wb "rv_pbuf") 0)
+         (vecs-equal (region wa "rv_f") (region wb "rv_f") 0)
+         (vecs-equal (region wa "rv_gru_h") (region wb "rv_gru_h") 0)
+         (f64> (f64-vec-ref (region wb "rv_f") 1) 0.5))))
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-net t) (t-net nil) (t-trace t) (t-trace nil) (t-tansig-all) (t-fft-all)
-                    (t-silence-law t) (t-silence-law nil))
+                    (t-silence-law t) (t-silence-law nil) (t-hostile-scale))
                 1))
