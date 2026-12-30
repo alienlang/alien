@@ -138,6 +138,7 @@
 ("check_ml_rt_size_test" (wave 1 width 8 limit 120) (kind cmd dir ".") "build/alien-run" "tests/tools/check_ml_rt_size_test.aln")
 ("cli-flag-handling" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/tooling/t2_cli_flags.aln")
 ("cli-libdir-checkonly" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/toolchain/cli_libdir_checkonly_test.aln")
+("cli-warn-unicode-parity" (wave 1 width 8) (kind temp-cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/compiler" "tests/compiler/driver/cli_warn_unicode_parity_test.aln")
 ("compiler-fast-xao" (wave 1 width 8 limit 1200) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/toolchain/compiler_fast_xao_test.aln")
 ("core-diff-pins" (wave 1 width 8 limit 1800) (kind owned dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify" "tests/tooling/core_diff_test.aln")
 ("cpp20-render-regress" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/tooling/t2_cpp20_render_regress.aln")

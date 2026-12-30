@@ -1,0 +1,284 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
+;;; tests/compiler/driver/cli_warn_unicode_parity_test.aln -- Drift/parity check between the CLI's embedded
+;;; UCD 16.0.0 display-width/GCB/DFA tables in tools/alien_cli/xa_cli_warn_unreach.aln and lib/unicode_mods/.
+;;;
+;;; Parses the exact literal tables straight out of tools/alien_cli/xa_cli_warn_unreach.aln so any table
+;;; perturbation, reversion to multi-chunk `(cat ...)`, missing provenance/license notice, or UCD bump drift
+;;; fails immediately.
+
+(import sh :as sh)
+(import unicode :as u)
+(import unicode_data_seg :as sd)
+(import unicode_seg :as sg)
+
+;; Print PASS or FAIL line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 (!io)
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label " :: " detail)) 1)))
+
+;; Return true when `haystack` contains substring `needle`.
+(def- has-sub ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; Decode one base-91 ASCII digit ('#'..'[' -> 0..56, ']'..'~' -> 57..90), matching xac-warn-b91.
+(def- b91 ((c i64)) -> i64
+  (fx- (fx- c 35) (fxshr (fx+ c 35) 7)))
+
+;; Skip ASCII whitespace starting at `i` in `s`.
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((b (at s i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+    (skip-ws s (fx+ i 1) n)
+    i))
+
+;; Extract a single literal string body for `(def- <fn-name> () -> str "...")`; returns "" if missing or using `cat`.
+(def- extract-str-fn ((src str) (fn-name str)) -> str
+  (let* ((marker (cat "(def- " fn-name " () -> str"))
+         (pos (string-find src marker 0)))
+    (if (fx< pos 0)
+      ""
+      (let* ((n (len src))
+             (i0 (skip-ws src (fx+ pos (len marker)) n)))
+        (if (or (fx>= i0 n) (not (fx= (at src i0) 34)))
+          ""
+          (let ((e (string-find src "\"" (fx+ i0 1))))
+            (if (fx< e 0) "" (sub src (fx+ i0 1) e))))))))
+
+;; Parse a non-negative base-10 integer starting at `i` in `s`, returning `(cons value next-i)`.
+(def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
+  (if (and (fx< i n) (let ((b (at s i))) (and (fx>= b 48) (fx<= b 57))))
+    (parse-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (at s i) 48)))
+    (cons acc i)))
+
+;; Parse space-separated unsigned integers from `s[i..end)` into reversed list `acc`.
+(def- parse-uints ((s str) (i i64) (end i64) (acc (list i64))) -> (list i64)
+  (let ((i0 (skip-ws s i end)))
+    (if (fx>= i0 end)
+      (reverse acc)
+      (let ((p (parse-uint s i0 end 0)))
+        (if (fx= (cdr p) i0)
+          nil
+          (parse-uints s (cdr p) end (cons (car p) acc)))))))
+
+;; Populate preallocated vector `v` from list `xs` starting at index `i`.
+(def- fill-vec ((v vec) (xs (list i64)) (i i64)) -> vec
+  (if (null xs)
+    v
+    (fill-vec (vec-set v i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Extract integer vector literal `'#(...)` for `(def- xac-warn-wtab () -> vec ...)` or empty vec on error.
+(def- extract-wtab ((src str)) -> vec
+  (let* ((marker "(def- xac-warn-wtab () -> vec")
+         (pos (string-find src marker 0)))
+    (if (fx< pos 0)
+      (vec-make 0 0)
+      (let* ((n (len src))
+             (i0 (skip-ws src (fx+ pos (len marker)) n)))
+        (if (or (fx>= (fx+ i0 2) n)
+                (not (fx= (at src i0) 39))
+                (not (fx= (at src (fx+ i0 1)) 35))
+                (not (fx= (at src (fx+ i0 2)) 40)))
+          (vec-make 0 0)
+          (let ((e (string-find src ")" (fx+ i0 3))))
+            (if (fx< e 0)
+              (vec-make 0 0)
+              (let ((xs (parse-uints src (fx+ i0 3) e nil)))
+                (if (null xs) (vec-make 0 0) (fill-vec (vec-make (len xs) 0) xs 0))))))))))
+
+;; Verify `wtab` ranges are sorted, non-overlapping, in `0..0x10FFFF`, and carry width bit 0 or 1.
+(def- check-wtab-bounds ((wt vec) (i i64) (n i64) (prev-end i64)) -> str
+  (if (fx>= i n)
+    ""
+    (let* ((ent (at wt i))
+           (st (fxshr ent 22))
+           (en (fxand (fxshr ent 1) 2097151)))
+      (cond
+        ((or (fx< st 0) (fx> en 1114111) (fx> st en))
+         (cat "bad range at idx " (str i) ": " (str st) ".." (str en)))
+        ((and (fx> i 0) (fx<= st prev-end))
+         (cat "unsorted/overlap at idx " (str i) ": " (str st) " <= " (str prev-end)))
+        (t (check-wtab-bounds wt (fx+ i 1) n en))))))
+
+;; Binary search extracted `wt` for scalar `cp`, returning 0 or 2 on match and 1 otherwise.
+(def- wtab-bsearch ((wt vec) (cp i64) (lo i64) (hi i64)) -> i64
+  (if (fx> lo hi)
+    1
+    (let* ((mid (fxshr (fx+ lo hi) 1))
+           (ent (at wt mid))
+           (st (fxshr ent 22))
+           (en (fxand (fxshr ent 1) 2097151)))
+      (cond
+        ((fx< cp st) (wtab-bsearch wt cp lo (fx- mid 1)))
+        ((fx> cp en) (wtab-bsearch wt cp (fx+ mid 1) hi))
+        ((fx= (fxand ent 1) 1) 2)
+        (t 0)))))
+
+;; Terminal width matching `xac-warn-cp-width` over extracted vector `wt`.
+(def- got-cp-width ((wt vec) (cp i64)) -> i64
+  (cond
+    ((and (fx>= cp 32) (fx< cp 127)) 1)
+    ((fx< cp 127) 0)
+    (t (wtab-bsearch wt cp 0 (fx- (vec-len wt) 1)))))
+
+;; Lookup packed `gcb + 18 * emoji` over extracted `top`, `mid`, `leaf` strings matching `xac-warn-gcb-em`.
+(def- got-gcb-em ((top str) (mid str) (leaf str) (cp i64)) -> i64
+  (let ((pg (b91 (at top (fxshr cp 12)))))
+    (if (fx= pg 0)
+      0
+      (let* ((mo (fx+ (fxshl (fx- pg 1) 8) (fxshl (fxand (fxshr cp 5) 127) 1)))
+             (bi (fx+ (fx* (b91 (at mid mo)) 91) (b91 (at mid (fx+ mo 1))))))
+        (b91 (at leaf (fx+ (fxshl bi 5) (fxand cp 31))))))))
+
+;; Encode non-surrogate Unicode scalar `cp` into its UTF-8 string.
+(def- utf8-encode ((cp i64)) -> str
+  (cond
+    ((fx< cp 128) (bytes-byte cp))
+    ((fx< cp 2048)
+     (bytes-concat (list (bytes-byte (fxor 192 (fxshr cp 6)))
+                         (bytes-byte (fxor 128 (fxand cp 63))))))
+    ((fx< cp 65536)
+     (bytes-concat (list (bytes-byte (fxor 224 (fxshr cp 12)))
+                         (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+                         (bytes-byte (fxor 128 (fxand cp 63))))))
+    (t
+     (bytes-concat (list (bytes-byte (fxor 240 (fxshr cp 18)))
+                         (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+                         (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+                         (bytes-byte (fxor 128 (fxand cp 63))))))))
+
+;; Validate every page index in `top` stays within `0..npages`.
+(def- chk-top ((top str) (i i64) (npages i64)) -> str
+  (if (fx>= i (len top))
+    ""
+    (let ((pg (b91 (at top i))))
+      (if (or (fx< pg 0) (fx> pg npages))
+        (cat "gcb-top out of range at " (str i) ": " (str pg))
+        (chk-top top (fx+ i 1) npages)))))
+
+;; Validate every 2-digit block index in `mid` stays within `0..nblks-1`.
+(def- chk-mid ((mid str) (i i64) (nblks i64)) -> str
+  (if (fx>= i (len mid))
+    ""
+    (let ((bi (fx+ (fx* (b91 (at mid i)) 91) (b91 (at mid (fx+ i 1))))))
+      (if (or (fx< bi 0) (fx>= bi nblks))
+        (cat "gcb-mid out of range at " (str i) ": " (str bi))
+        (chk-mid mid (fx+ i 2) nblks)))))
+
+;; Validate every leaf entry in `leaf` stays within `0..35` (`gcb + 18 * emoji`).
+(def- chk-leaf ((leaf str) (i i64)) -> str
+  (if (fx>= i (len leaf))
+    ""
+    (let ((ge (b91 (at leaf i))))
+      (if (or (fx< ge 0) (fx>= ge 36))
+        (cat "gcb-leaf out of range at " (str i) ": " (str ge))
+        (chk-leaf leaf (fx+ i 1))))))
+
+;; Validate every byte in `top`, `mid`, `leaf` stays within printable base-91 bounds and valid table indices.
+(def- check-trie-bounds ((top str) (mid str) (leaf str) (npages i64) (nblks i64)) -> str
+  (let ((e1 (chk-top top 0 npages)))
+    (if (fx> (len e1) 0)
+      e1
+      (let ((e2 (chk-mid mid 0 nblks)))
+        (if (fx> (len e2) 0) e2 (chk-leaf leaf 0))))))
+
+;; Exhaustively verify `gcb-em` and `wtab` across all non-surrogate U+0000..U+10FFFF scalars against lib/unicode_mods/.
+(def- check-all-codepoints ((wt vec) (top str) (mid str) (leaf str) (cp i64)) -> str
+  (cond
+    ((fx> cp 1114111) "")
+    ((and (fx>= cp 55296) (fx<= cp 57343))
+     (let ((gw (got-cp-width wt cp)))
+       (if (fx= gw 1)
+         (check-all-codepoints wt top mid leaf (fx+ cp 1))
+         (cat "surrogate width drift at cp=" (str cp) " got=" (str gw) " want=1"))))
+    (t
+     (let* ((k (sd/seg-code cp))
+            (want-gcb (fx- (byte (sd/seg-gcol) (fx- k 35)) 35))
+            (want-em (if (u/emoji? cp) 1 0))
+            (want-ge (fx+ want-gcb (fx* 18 want-em)))
+            (got-ge (got-gcb-em top mid leaf cp)))
+       (if (not (fx= got-ge want-ge))
+         (cat "gcb/em drift at cp=" (str cp) " got=" (str got-ge) " want=" (str want-ge))
+         (let* ((got-w (got-cp-width wt cp))
+                (want-w (u/display-width (utf8-encode cp))))
+           (if (not (fx= got-w want-w))
+             (cat "width drift at cp=" (str cp) " got=" (str got-w) " want=" (str want-w))
+             (check-all-codepoints wt top mid leaf (fx+ cp 1)))))))))
+
+;; Find a class code `k` in `35..93` whose `seg-gcol` column equals `col`, or -1.
+(def- find-class-for-col ((col i64) (k i64)) -> i64
+  (cond
+    ((fx>= k 94) -1)
+    ((fx= (fx- (byte (sd/seg-gcol) (fx- k 35)) 35) col) k)
+    (t (find-class-for-col col (fx+ k 1)))))
+
+;; Exhaustively verify all 12 x 18 = 216 transitions of `gdfa` against `unicode_seg/grapheme-code-step`.
+(def- check-dfa ((gdfa str) (st i64) (col i64)) -> str
+  (cond
+    ((fx>= st 12) "")
+    ((fx>= col 18) (check-dfa gdfa (fx+ st 1) 0))
+    (t
+     (let ((k (find-class-for-col col 35)))
+       (if (fx< k 0)
+         (cat "no class code for gcb col " (str col))
+         (let* ((want (sg/grapheme-code-step st k))
+                (got (at gdfa (fx+ (fxshl st 5) col))))
+           (if (and (fx= (fxand got 31) (fxand want 31))
+                    (eq (fx>= got 64) (fx>= want 64)))
+             (check-dfa gdfa st (fx+ col 1))
+             (cat "gdfa drift at st=" (str st) " col=" (str col)
+                  " got=" (str got) " want=" (str want)))))))))
+
+;; Run full provenance, format, bounds, codepoint, and DFA parity checks against tools/alien_cli/xa_cli_warn_unreach.aln.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((cli-path (sh/getenv-or "CLI_WARN_FILE" "tools/alien_cli/xa_cli_warn_unreach.aln"))
+         (src (read-file cli-path))
+         (lic-ok (and (sh/file-p "tests/data/unicode/LICENSE")
+                      (fx> (len (read-file "tests/data/unicode/LICENSE")) 0)
+                      (has-sub src "UCD 16.0.0")
+                      (has-sub src "Unicode License v3")
+                      (has-sub src "tests/data/unicode/LICENSE")))
+         (f0 (report lic-ok
+               "cli-unicode: provenance and Unicode License v3 notice present"
+               (cat "missing notice or LICENSE for " cli-path)))
+         (wt (extract-wtab src))
+         (top (extract-str-fn src "xac-warn-gcb-top"))
+         (mid (extract-str-fn src "xac-warn-gcb-mid"))
+         (leaf (extract-str-fn src "xac-warn-gcb-leaf"))
+         (gdfa (extract-str-fn src "xac-warn-gdfa"))
+         (fmt-ok (and (fx> (vec-len wt) 0)
+                      (fx= (len top) 272)
+                      (fx> (len mid) 0)
+                      (fx= (fxand (len mid) 255) 0)
+                      (fx> (len leaf) 0)
+                      (fx= (fxand (len leaf) 31) 0)
+                      (fx= (len gdfa) 384)))
+         (f1 (report fmt-ok
+               "cli-unicode: embedded tables are single literals with expected dimensions"
+               (cat "wtab=" (str (vec-len wt))
+                    " top=" (str (len top))
+                    " mid=" (str (len mid))
+                    " leaf=" (str (len leaf))
+                    " gdfa=" (str (len gdfa)))))
+         (f2 (if (not fmt-ok)
+               1
+               (let* ((ew (check-wtab-bounds wt 0 (vec-len wt) -1))
+                      (et (check-trie-bounds top mid leaf (fxshr (len mid) 8) (fxshr (len leaf) 5))))
+                 (report (and (fx= (len ew) 0) (fx= (len et) 0))
+                   "cli-unicode: wtab ranges and 3-level GCB trie indices are in bounds"
+                   (cat ew " " et)))))
+         (f3 (if (not fmt-ok)
+               1
+               (let ((ed (check-dfa gdfa 0 0)))
+                 (report (fx= (len ed) 0)
+                   "cli-unicode: all 12x18 gdfa transitions match unicode_seg/grapheme-code-step"
+                   ed))))
+         (f4 (if (or (fx> f2 0) (fx> f3 0))
+               1
+               (let ((ec (check-all-codepoints wt top mid leaf 0)))
+                 (report (fx= (len ec) 0)
+                   "cli-unicode: all 1,114,112 codepoints match unicode_data_seg and display-width"
+                   ec))))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+    (if (fx= fails 0)
+      (progn (print "ALL CLI WARN UNICODE PARITY CHECKS PASSED!") 0)
+      (progn (print (cat "CLI WARN UNICODE PARITY FAILED: " (str fails) " check(s)")) 1))))
