@@ -2,13 +2,14 @@
 ;;; `required-commands` must run where its failure fails the job. Each target in `required-recipes` has a recipe in the Makefile,
 ;;; and everything there that decides what the recipe does matches a SHA-256 pin. Without a rule, but still in `.PHONY`, make says
 ;;; "Nothing to be done" and ends with 0. The multi-target suites run in core-and-mt or, once the workflow names it, in the
-;;; job linux-mt-suites, which is pinned as a whole and must run every shard once.
+;;; job linux-mt-suites, which is pinned as a whole and must run every shard once. When CI leaves the AlienDB suites out of
+;;; `make test-quick`, one shard of linux-domain-suites must run them once and whole.
 
 (module ci_required
   (import ci_coverage :as cov)
   (import crypto :as crypto)
   (import str :as s)
-  (export check-required run-self-test)
+  (export check-required run-self-test db-errs)
 
   ;; The NEON harness as a gate. It leaves the id of this run and attempt in m13-linux.ok when both of its marker lines are there.
   (def- neon-gate () -> str
@@ -262,6 +263,7 @@
           (list "compiler-repeat-check" "9697d7754bedceaf38432dbaf8483b3d0174b9c1f07ea714c345fdc7da22a358")
           ;; They must pass on `--shard`, or every ACR job would run the same units. ci_acr_jobs.aln pins the jobs.
           (list "test-acr" "4bf6b467c8154c00d2a8744669cdf3a775b61f840d30cc24d373bc128ff40543")
+          (list "test-db" "c145421e55b10ebd1ea8fac3d6df5d1b826db82281b6eccfc585f9cde28f7757")
           (list "test-acr-a64" "316c603081eed056e4a9270fd21db76a5c44c8ce055f227df76977dc746cf8b5")))
 
   ;; True when the word w is the variable name, alone or followed by something that is no letter, digit, `_` or `-`.
@@ -319,9 +321,30 @@
              (cons (cat "Makefile: the rule of " tgt " changed: check that it still does its work and fails when that fails, then first land its new pin beside the old one, and the recipe after it: " h) acc))
             (t acc))))))
 
+  ;; An error unless the sharded suite job runs the target tgt once, in an arm that a shard reaches, with only a plain number for the
+  ;; setting jobs. The Makefile pastes that into the command of a runner, so `4 --filter x` would leave out suites. form is the strict
+  ;; reading of that job: another key of the job or of the step, or a line of another kind, is an error there. runs are the runs
+  ;; that count in the whole workflow, so none may be elsewhere.
+  (def- one-run-errs ((tgt str) (jobs str) (form (pair (list str) (map str i64))) (runs (map str (list (list str))))) -> (list str)
+    (let* ((all (get-or runs tgt nil)) (ws (if (pairp all) (car all) nil)) (pre (cat jobs "=")))
+      (if (and (null (car form)) (fx= (get-or (cdr form) tgt 0) 1) (fx= (length all) 1) (fx= (length ws) 2) (equal (car ws) tgt)
+               (s/starts-with (cadr ws) pre) (s/digits-p (sub (cadr ws) (len pre) (len (cadr ws)))))
+        nil
+        (list (cat "CI leaves the AlienDB suites out of make test-quick, so one shard of linux-domain-suites must run `make " tgt " " jobs "=N` once, with nothing "
+                "else in that make line and nothing in the job that could skip it or hide its failure. Runs that count: " (str all))))))
+
+  ;; Problems with the AlienDB suites in the workflow yml. When it runs `make test-quick`, that has them all, and nothing is asked here.
+  ;; When it names test-quick-without-db or the option behind it, that target and test-db must each run once. `required-recipes`
+  ;; pins the recipe of test-db.
+  (def db-errs ((yml str)) -> (list str)
+    (if (not (or (s/contains yml "test-quick-without-db") (s/contains yml "--skip-db-suite")))
+      nil
+      (let ((form (cov/check-shard-form yml)) (runs (cov/parse-ci-invoked-targets yml)))
+        (append (one-run-errs "test-db" "DB_TEST_JOBS" form runs) (one-run-errs "test-quick-without-db" "QUICK_TEST_JOBS" form runs)))))
+
   ;; Problems with the required commands in the workflow yml and with their recipes in the Makefile text mk.
   (def check-required ((mk str) (yml str)) -> (list str)
-    (append (check-required-commands yml) (append (append (start-errs yml (start-pins)) (mt-errs yml (mt-job-pins))) (recipe-errs (required-recipes) (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil) nil))))
+    (append (append (check-required-commands yml) (db-errs yml)) (append (append (start-errs yml (start-pins)) (mt-errs yml (mt-job-pins))) (recipe-errs (required-recipes) (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil) nil))))
 
   ;; Number of rows (label from to want) whose verdict on the workflow with `from` replaced by `to` is not want.
   (def- required-cases ((rows (list any)) (yml str) (fails i64)) -> i64 !io
