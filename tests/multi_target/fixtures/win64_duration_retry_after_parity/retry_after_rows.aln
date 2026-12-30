@@ -1,0 +1,240 @@
+(import retry_after_checked :as ra)
+(import observe :as obs)
+
+;; Validate an interior slice and print rc plus all metadata slots.
+(def- val ((tag str) (wire str) (flags i64) (max-delay i64) (slots i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (ra/retry-after-validate-into src sp ep flags max-delay (i64-vec-make slots 703))))
+    (print (cat tag "=" (str (ra/retry-after-meta-rc m)) (obs/slots m)))))
+
+;; Make status slot 0 distinguishable from its neighbours even on a short vector.
+(def- meta-status ((tag str) (n i64) (v i64)) -> nil !io
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-make n 631) 0 v)))
+    (print (cat tag "=" (str (ra/retry-after-meta-rc m)) (obs/slots m)))))
+
+;; Emit delay-seconds into a sentinel-filled buffer and record size, check, and full hex.
+(def- emit-delay ((tag str) (d i64) (extra i64)) -> nil !io
+  (let* ((sz (ra/retry-after-emit-delay-size d))
+         (wsz (if (fx< sz 0) 0 sz))
+         (cap (fx+ (fx+ 5 wsz) extra))
+         (chk (ra/retry-after-emit-delay-check d cap 5))
+         ((out !u8-vec) (ra/retry-after-emit-delay-into (u8-vec-make cap 165) 5 d)))
+    (print (cat tag "=" (str sz) ":" (str chk) ":" (obs/buffer-hex out)))))
+
+;; Emit 29-byte IMF-fixdate into a sentinel-filled buffer and record size, check, and full hex.
+(def- emit-date ((tag str) (u i64) (extra i64)) -> nil !io
+  (let* ((sz (ra/retry-after-emit-date-size u))
+         (wsz (if (fx< sz 0) 0 sz))
+         (cap (fx+ (fx+ 5 wsz) extra))
+         (chk (ra/retry-after-emit-date-check u cap 5))
+         ((out !u8-vec) (ra/retry-after-emit-date-into (u8-vec-make cap 165) 5 u)))
+    (print (cat tag "=" (str sz) ":" (str chk) ":" (obs/buffer-hex out)))))
+
+;; Canonicalize an interior slice into a sentinel-filled buffer and record size, check, and full hex.
+(def- emit-canon ((tag str) (wire str) (flags i64) (max-delay i64) (extra i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         (sz (ra/retry-after-emit-canonical-size src sp ep flags max-delay))
+         (wsz (if (fx< sz 0) 0 sz))
+         (cap (fx+ (fx+ 5 wsz) extra))
+         (chk (ra/retry-after-emit-canonical-check src sp ep flags max-delay cap 5))
+         ((out !u8-vec) (ra/retry-after-emit-canonical-into (u8-vec-make cap 165) 5 src sp ep flags max-delay)))
+    (print (cat tag "=" (str sz) ":" (str chk) ":" (obs/buffer-hex out)))))
+
+;; Emit delay-seconds at a caller-chosen offset into a fixed buffer.
+(def- emit-delay-at ((tag str) (d i64) (wp i64) (cap i64)) -> nil !io
+  (let* ((sz (ra/retry-after-emit-delay-size d))
+         (chk (ra/retry-after-emit-delay-check d cap wp))
+         ((out !u8-vec) (ra/retry-after-emit-delay-into (u8-vec-make cap 165) wp d)))
+    (print (cat tag "=" (str sz) ":" (str chk) ":" (obs/buffer-hex out)))))
+
+;; Emit a date at a caller-chosen offset into a fixed buffer.
+(def- emit-date-at ((tag str) (u i64) (wp i64) (cap i64)) -> nil !io
+  (let* ((sz (ra/retry-after-emit-date-size u))
+         (chk (ra/retry-after-emit-date-check u cap wp))
+         ((out !u8-vec) (ra/retry-after-emit-date-into (u8-vec-make cap 165) wp u)))
+    (print (cat tag "=" (str sz) ":" (str chk) ":" (obs/buffer-hex out)))))
+
+;; Validate a slice with caller-chosen bounds over a fixed buffer.
+(def- val-span ((tag str) (sp i64) (ep i64)) -> nil !io
+  (let* ((src (obs/input "x?!120q^"))
+         ((m !i64-vec) (ra/retry-after-validate-into src sp ep 0 120 (i64-vec-make 12 703))))
+    (print (cat tag "=" (str (ra/retry-after-meta-rc m)) (obs/slots m)))))
+
+;; Check delay-seconds caps, max-delay-sec bounds, leading zeros, OWS, and policy flags.
+(def- delay-and-flags () -> nil !io
+  (val "delay-zero" "0" 0 0 12)
+  (val "delay-zero-over" "1" 0 0 12)
+  (val "delay-cap-below" "119" 0 120 12)
+  (val "delay-cap-exact" "120" 0 120 12)
+  (val "delay-cap-over" "121" 0 120 12)
+  (val "delay-max-exact" "576460752303423487" 0 576460752303423487 12)
+  (val "delay-max-over" "576460752303423488" 0 576460752303423487 12)
+  (val "max-delay-neg" "0" 0 -1 12)
+  (val "max-delay-over" "0" 0 576460752303423488 12)
+  (val "flag-neg" "10" -1 120 12)
+  (val "flag-conflict" "10" 24 120 12)
+  (val "flag-over-32" "10" 32 120 12)
+  (val "flag-delay-only-ok" "10" 8 120 12)
+  (val "flag-date-only-refuses-delay" "10" 16 120 12)
+  (val "flag-delay-only-refuses-date" "Thu, 01 Jan 1970 00:00:00 GMT" 8 120 12)
+  (val "lzero-refused" "05" 0 120 12)
+  (val "lzero-allowed" "05" 2 120 12)
+  (val "lzero-00-refused" "00" 0 120 12)
+  (val "ows-lead-refused" " 10" 0 120 12)
+  (val "ows-lead-allowed" " 10" 1 120 12)
+  (val "ows-tab-allowed" "\t10\t" 1 120 12)
+  (val "empty" "" 0 120 12)
+  (val "ows-only" "  " 1 120 12)
+  (val "delay-trail" "10x" 0 120 12)
+  (val "delay-nul" (cat "10" (bytes-byte 0)) 0 120 12)
+  (val "delay-plus" "+10" 0 120 12)
+  (val "delay-ows-trail-refused" "10 " 0 120 12)
+  (val "flag-31-conflict" "10" 31 120 12)
+  (val "flag-15" "10" 15 120 12)
+  (val "flag-23" "Thu, 01 Jan 1970 00:00:00 GMT" 23 120 12)
+  (val-span "span-neg" -1 6)
+  (val-span "span-past" 3 9)
+  (val-span "span-reversed" 7 6)
+  (val-span "span-empty-end" 8 8)
+  (val-span "span-whole" 0 8))
+
+;; Check IMF-fixdate grammar, leap years, Gregorian weekday, and error precedence.
+(def- date-and-calendar () -> nil !io
+  (val "date-epoch" "Thu, 01 Jan 1970 00:00:00 GMT" 0 120 12)
+  (val "date-max" "Fri, 31 Dec 9999 23:59:59 GMT" 0 120 12)
+  (val "date-leap-2000" "Tue, 29 Feb 2000 12:00:00 GMT" 0 120 12)
+  (val "date-leap-2004" "Sun, 29 Feb 2004 12:00:00 GMT" 0 120 12)
+  (val "date-nonleap-2100" "Mon, 29 Feb 2100 12:00:00 GMT" 0 120 12)
+  (val "date-year-1969" "Wed, 31 Dec 1969 23:59:59 GMT" 0 120 12)
+  (val "date-trunc" "Thu, 01 Jan 1970 00:00:00 GM" 0 120 12)
+  (val "date-bad-day" "Xhu, 01 Jan 1970 00:00:00 GMT" 0 120 12)
+  (val "date-bad-delim" "Thu; 01 Jan 1970 00:00:00 GMT" 0 120 12)
+  (val "date-bad-month" "Thu, 01 Foo 1970 00:00:00 GMT" 0 120 12)
+  (val "date-leap-sec" "Thu, 01 Jan 1970 23:59:60 GMT" 0 120 12)
+  (val "date-bad-tz" "Thu, 01 Jan 1970 00:00:00 UTC" 0 120 12)
+  (val "date-bad-wday" "Fri, 01 Jan 1970 00:00:00 GMT" 0 120 12)
+  (val "date-skip-wday" "Fri, 01 Jan 1970 00:00:00 GMT" 4 120 12)
+  (val "date-trail" "Thu, 01 Jan 1970 00:00:00 GMT!" 0 120 12)
+  (val "date-rfc850" "Sunday, 06-Nov-94 08:49:37 GMT" 0 120 12)
+  (val "date-asctime" "Sun Nov  6 08:49:37 1994" 0 120 12)
+  (val "date-hour-23" "Thu, 01 Jan 1970 23:00:00 GMT" 0 120 12)
+  (val "date-hour-24" "Thu, 01 Jan 1970 24:00:00 GMT" 0 120 12)
+  (val "date-minute-59" "Thu, 01 Jan 1970 00:59:00 GMT" 0 120 12)
+  (val "date-minute-60" "Thu, 01 Jan 1970 00:60:00 GMT" 0 120 12)
+  (val "date-day-00" "Thu, 00 Jan 1970 00:00:00 GMT" 0 120 12)
+  (val "date-day-32" "Thu, 32 Jan 1970 00:00:00 GMT" 0 120 12)
+  (val "date-apr-31" "Wed, 31 Apr 1970 00:00:00 GMT" 0 120 12)
+  (val "date-apr-30" "Thu, 30 Apr 1970 00:00:00 GMT" 0 120 12)
+  (val "date-nul" (cat "Thu, 01 Jan 1970 00:00:00 GMT" (bytes-byte 0)) 0 120 12)
+  (val "date-trunc-1" "T" 0 120 12)
+  (val "date-trunc-2" "Th" 0 120 12)
+  (val "date-trunc-3" "Thu" 0 120 12)
+  (val "date-trunc-4" "Thu," 0 120 12)
+  (val "date-trunc-5" "Thu, " 0 120 12)
+  (val "date-trunc-6" "Thu, 0" 0 120 12)
+  (val "date-trunc-7" "Thu, 01" 0 120 12)
+  (val "date-trunc-8" "Thu, 01 " 0 120 12)
+  (val "date-trunc-9" "Thu, 01 J" 0 120 12)
+  (val "date-trunc-10" "Thu, 01 Ja" 0 120 12)
+  (val "date-trunc-11" "Thu, 01 Jan" 0 120 12)
+  (val "date-trunc-12" "Thu, 01 Jan " 0 120 12)
+  (val "date-trunc-13" "Thu, 01 Jan 1" 0 120 12)
+  (val "date-trunc-14" "Thu, 01 Jan 19" 0 120 12)
+  (val "date-trunc-15" "Thu, 01 Jan 197" 0 120 12)
+  (val "date-trunc-16" "Thu, 01 Jan 1970" 0 120 12)
+  (val "date-trunc-17" "Thu, 01 Jan 1970 " 0 120 12)
+  (val "date-trunc-18" "Thu, 01 Jan 1970 0" 0 120 12)
+  (val "date-trunc-19" "Thu, 01 Jan 1970 00" 0 120 12)
+  (val "date-trunc-20" "Thu, 01 Jan 1970 00:" 0 120 12)
+  (val "date-trunc-21" "Thu, 01 Jan 1970 00:0" 0 120 12)
+  (val "date-trunc-22" "Thu, 01 Jan 1970 00:00" 0 120 12)
+  (val "date-trunc-23" "Thu, 01 Jan 1970 00:00:" 0 120 12)
+  (val "date-trunc-24" "Thu, 01 Jan 1970 00:00:0" 0 120 12)
+  (val "date-trunc-25" "Thu, 01 Jan 1970 00:00:00" 0 120 12)
+  (val "date-trunc-26" "Thu, 01 Jan 1970 00:00:00 " 0 120 12)
+  (val "date-trunc-27" "Thu, 01 Jan 1970 00:00:00 G" 0 120 12)
+  (val "date-trunc-28" "Thu, 01 Jan 1970 00:00:00 GM" 0 120 12)
+  (print (cat "cal-leap="
+              (str (if (ra/retry-after-leap-year? 1999) 1 0)) ":"
+              (str (if (ra/retry-after-leap-year? 2000) 1 0)) ":"
+              (str (if (ra/retry-after-leap-year? 2004) 1 0)) ":"
+              (str (if (ra/retry-after-leap-year? 2100) 1 0)) ":"
+              (str (if (ra/retry-after-leap-year? 2400) 1 0)) ":"
+              (str (ra/retry-after-days-in-month 2000 2)) ":"
+              (str (ra/retry-after-days-in-month 2100 2)) ":"
+              (str (ra/retry-after-days-in-month 2026 4)) ":"
+              (str (ra/retry-after-days-in-month 0 1)) ":"
+              (str (ra/retry-after-days-in-month 1 1)) ":"
+              (str (ra/retry-after-days-in-month 9999 1)) ":"
+              (str (ra/retry-after-days-in-month 10000 1)))))
+
+;; Check meta slot 0 bounds, short/tail storage, and exact-fit emits with sentinels.
+(def- meta-and-emit () -> nil !io
+  (meta-status "meta-short" 11 -6)
+  (meta-status "meta-exact" 12 -6)
+  (meta-status "meta-larger" 14 -6)
+  (meta-status "meta-rc-zero" 12 0)
+  (meta-status "meta-rc-min" 12 -14)
+  (meta-status "meta-rc-below" 12 -15)
+  (meta-status "meta-rc-above" 12 1)
+  (val "storage-short" "120" 0 120 11)
+  (val "storage-exact" "120" 0 120 12)
+  (val "storage-tail" "120" 0 120 14)
+  (emit-delay "emit-delay-zero" 0 2)
+  (emit-delay "emit-delay-zero-exact" 0 0)
+  (emit-delay "emit-delay-zero-short" 0 -1)
+  (emit-delay "emit-delay-120" 120 2)
+  (emit-delay "emit-delay-120-exact" 120 0)
+  (emit-delay "emit-delay-120-short" 120 -1)
+  (emit-delay "emit-delay-max" 576460752303423487 2)
+  (emit-delay "emit-delay-max-exact" 576460752303423487 0)
+  (emit-delay "emit-delay-max-short" 576460752303423487 -1)
+  (emit-date "emit-date-epoch" 0 2)
+  (emit-date "emit-date-epoch-exact" 0 0)
+  (emit-date "emit-date-epoch-short" 0 -1)
+  (emit-date "emit-date-max" 253402300799 2)
+  (emit-date "emit-date-max-exact" 253402300799 0)
+  (emit-date "emit-date-max-short" 253402300799 -1)
+  (emit-canon "canon-delay" " 05 " 3 120 2)
+  (emit-canon "canon-delay-short" " 05 " 3 120 -1)
+  (emit-canon "canon-date" "Fri, 01 Jan 1970 00:00:00 GMT" 4 120 2)
+  (emit-canon "canon-date-short" "Fri, 01 Jan 1970 00:00:00 GMT" 4 120 -1)
+  (emit-canon "canon-delay-exact" " 05 " 3 120 0)
+  (emit-canon "canon-date-exact" "Fri, 01 Jan 1970 00:00:00 GMT" 4 120 0)
+  (emit-canon "canon-120" " 0120 " 3 120 2)
+  (emit-canon "canon-120-exact" " 0120 " 3 120 0)
+  (emit-canon "canon-120-short" " 0120 " 3 120 -1)
+  (emit-canon "canon-max" "576460752303423487" 0 576460752303423487 2)
+  (emit-canon "canon-max-exact" "576460752303423487" 0 576460752303423487 0)
+  (emit-canon "canon-max-short" "576460752303423487" 0 576460752303423487 -1)
+  (emit-canon "canon-date-only-exact" "Fri, 01 Jan 1970 00:00:00 GMT" 20 120 0)
+  (emit-canon "canon-date-only-short" "Fri, 01 Jan 1970 00:00:00 GMT" 20 120 -1)
+  (emit-canon "canon-delay-only-exact" "120" 8 120 0)
+  (emit-canon "canon-delay-only-short" "120" 8 120 -1)
+  (emit-canon "canon-invalid" "10x" 0 120 2)
+  (emit-canon "canon-over-cap" "121" 0 120 2)
+  (emit-delay "emit-delay-neg" -1 2)
+  (emit-delay "emit-delay-over" 576460752303423488 2)
+  (emit-date "emit-date-neg" -1 2)
+  (emit-date "emit-date-over" 253402300800 2)
+  (emit-delay-at "emit-delay-wp-neg" 120 -1 8)
+  (emit-delay-at "emit-delay-wp-zero" 120 0 3)
+  (emit-delay-at "emit-delay-wp-end" 120 8 8)
+  (emit-date-at "emit-date-wp-neg" 0 -1 32)
+  (emit-date-at "emit-date-wp-zero" 0 0 29)
+  (emit-date-at "emit-date-wp-past" 0 33 32)
+  (emit-canon "canon-zero" "0" 0 120 2)
+  (emit-canon "canon-zero-exact" "0" 0 120 0)
+  (emit-canon "canon-zero-short" "0" 0 120 -1)
+  (emit-date-at "emit-date-neg-roomy" -1 0 32)
+  (emit-date-at "emit-date-over-roomy" 253402300800 0 32)
+  (emit-delay-at "emit-delay-neg-roomy" -1 0 32))
+
+(def xa-cli-main () -> i64 !io
+  (delay-and-flags)
+  (date-and-calendar)
+  (meta-and-emit)
+  (print "complete")
+  0)

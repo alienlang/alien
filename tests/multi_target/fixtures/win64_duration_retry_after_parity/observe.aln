@@ -1,0 +1,44 @@
+(module observe
+  (export input micro-input slots buffer-hex)
+
+  (import str :as s)
+
+  ;; Copy the string bytes without interpreting them as Unicode characters.
+  (def- fill ((text str) (i i64) (buf !u8-vec)) -> u8-vec
+    (if (fx= i (len text)) buf
+      (fill text (fx+ i 1) (u8-vec-set buf i (byte text i)))))
+
+  ;; Allocate exactly the number of input bytes.
+  (def input ((text str)) -> u8-vec
+    (fill text 0 (u8-vec-make (len text) 0)))
+
+  ;; Copy text into a byte buffer at an offset.
+  (def- fill-at ((text str) (i i64) (off i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx= i (len text)) buf
+      (fill-at text (fx+ i 1) (fx+ off 1) (u8-vec-set buf off (byte text i)))))
+
+  ;; Copy prefix + 0xC2 0xB5 + suffix into an exact-length byte vector.
+  (def micro-input ((pre str) (suf str)) -> u8-vec
+    (let* ((plen (len pre))
+           (total (fx+ plen (fx+ 2 (len suf))))
+           ((b0 !u8-vec) (fill-at pre 0 0 (u8-vec-make total 0)))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 plen 194) (fx+ plen 1) 181)))
+      (fill-at suf 0 (fx+ plen 2) b1)))
+
+  ;; Collect slot fragments in reverse, then join them once. Building the
+  ;; list and the single join are both linear, unlike repeated concatenation.
+  (def- slots-loop ((buf &i64-vec) (i i64) (acc (list str))) -> str
+    (if (fx= i (i64-vec-len buf)) (string-join (reverse acc) "")
+      (slots-loop buf (fx+ i 1) (cons (cat ":" (str (i64-vec-ref buf i))) acc))))
+
+  ;; Show the entire metadata vector, including any slots after the record.
+  (def slots ((buf &i64-vec)) -> str (slots-loop buf 0 nil))
+
+  ;; Collect lowercase hex fragments in reverse, then join them once, so
+  ;; each byte keeps its exact two-digit form in linear time.
+  (def- hex-loop ((buf &u8-vec) (i i64) (acc (list str))) -> str
+    (if (fx= i (u8-vec-len buf)) (string-join (reverse acc) "")
+      (hex-loop buf (fx+ i 1) (cons (s/bytes-to-hex (bytes-byte (u8-vec-ref buf i))) acc))))
+
+  ;; Show the entire destination, including the prefix and suffix sentinels.
+  (def buffer-hex ((buf &u8-vec)) -> str (hex-loop buf 0 nil)))
