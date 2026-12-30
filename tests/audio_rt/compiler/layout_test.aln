@@ -428,8 +428,50 @@
          (equal (nth 0 v-dups) "region 'r0': duplicate name")
          (equal (nth 499 v-dups) "region 'r499': duplicate name"))))
 
+;; Build n single-element state regions named r0..r<n-1>.
+(def- mk-cycle-regs ((i i64) (n i64) (acc (list ir/Region))) -> (list ir/Region)
+  (if (fx>= i n) (reverse acc)
+    (mk-cycle-regs (fx+ i 1) n (cons (st (cat "r" (str i)) 1) acc))))
+
+;; Build unguarded stores forming a single ring r0 <- r1 <- ... <- r<n-1> <- r0 (when wrap?) or an acyclic chain.
+(def- mk-ring-stmts ((i i64) (n i64) (wrap bool) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n) (reverse acc)
+    (let* ((dst (cat "r" (str i)))
+           (src (cond
+                  ((fx< (fx+ i 1) n) (ld (cat "r" (str (fx+ i 1)))))
+                  (wrap (ld "r0"))
+                  (t (ir/XIn 0)))))
+      (mk-ring-stmts (fx+ i 1) n wrap (cons (stow dst src) acc)))))
+
+;; Group 20: cyclic-write SCC detection matches reachability across self-loops, guarded members, acyclic bridges,
+;; and a 320-node cycle (preserving exact write-order diagnostics in O(V + E + W)).
+(def- t-guard-cycle-sccs () -> bool
+  (let* ((grd (lambda ((e ir/Expr)) -> ir/Expr (ir/XGuard (ir/TF32) e (ir/XF32 0))))
+         (k-self (kern (list (st "a" 1)) (list (frame (list (stow "a" (ld "a")))))))
+         (k-half (kern (list (st "a" 1) (st "b" 1))
+                       (list (frame (list (stow "a" (ld "b")) (stow "b" (funcall grd (ld "a"))))))))
+         (k-bridge (kern (list (st "a" 1) (st "b" 1) (st "c" 1) (st "d" 1) (st "e" 1))
+                         (list (frame (list (stow "a" (ld "b")) (stow "b" (sum (ld "a") (ld "c")))
+                                            (stow "c" (ld "d")) (stow "d" (ld "e")) (stow "e" (ld "d")))))))
+         (k-dup (kern (list (st "a" 1) (st "b" 1))
+                      (list (frame (list (stow "a" (ld "b")) (stow "b" (ld "a")) (stow "a" (ld "b")))))))
+         (n 320)
+         (k-ring (kern (mk-cycle-regs 0 n nil) (list (frame (mk-ring-stmts 0 n t nil)))))
+         (k-chain (kern (mk-cycle-regs 0 n nil) (list (frame (mk-ring-stmts 0 n nil nil)))))
+         (vr (gd/guard-violations k-ring (list (list nil)))))
+    (and (equal (gd/guard-violations k-self (list (list nil))) (list (cyclic "a")))
+         (equal (gd/guard-violations k-half (list (list nil))) (list (cyclic "a")))
+         (equal (gd/guard-violations k-bridge (list (list nil)))
+                (list (cyclic "e") (cyclic "d") (cyclic "b") (cyclic "a")))
+         (equal (gd/guard-violations k-dup (list (list nil)))
+                (list (cyclic "a") (cyclic "b") (cyclic "a")))
+         (fx= (len vr) n)
+         (equal (nth 0 vr) (cyclic (cat "r" (str (fx- n 1)))))
+         (equal (nth (fx- n 1) vr) (cyclic "r0"))
+         (null (gd/guard-violations k-chain (list (list nil)))))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-interleaved) (t-overflow) (t-pin)
                     (t-guard-union) (t-guard-names) (t-last-use-ext) (t-free-names) (t-xfade-names)
-                    (t-set-ties) (t-for-peak) (t-xfade-skip) (t-order-and-scale)) 1))
+                    (t-set-ties) (t-for-peak) (t-xfade-skip) (t-order-and-scale) (t-guard-cycle-sccs)) 1))

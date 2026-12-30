@@ -432,27 +432,89 @@
       (if (or (not (ctx-has-bitsfi c)) (fx<= fuel 1) (subset-p (walk-rpers w) rp)) w
         (walk-kernel-fp c sts wrs bitsifs (walk-rpers w) (fx- fuel 1)))))
 
-  ;; Regions written from a value that depends on `u`.
-  (def- next-nodes ((ws (list Write)) (u str) (acc (list str))) -> (list str)
-    (if (null ws) acc
-      (next-nodes (cdr ws) u (if (not (ir/name-member-p u (write-srcs (car ws)))) acc (sadd (write-dst (car ws)) acc)))))
+  ;; True when every write in `ws` is already guarded (fast path skips cycle graph construction).
+  (def- all-writes-ok-p ((ws (list Write))) -> bool
+    (or (null ws) (and (write-ok (car ws)) (all-writes-ok-p (cdr ws)))))
 
-  ;; BFS reachability from `frontier` to `target`.
-  (def- reaches-p ((ws (list Write)) (target str) (frontier (list str)) (visited (list str))) -> bool
-    (cond
-      ((null frontier) nil)
-      ((ir/name-equal-p (car frontier) target) t)
-      ((ir/name-member-p (car frontier) visited) (reaches-p ws target (cdr frontier) visited))
-      (t (reaches-p ws target (append (cdr frontier) (next-nodes ws (car frontier) nil)) (cons (car frontier) visited)))))
+  ;; Prepend `val` to adjacency list map `g[k]` in O(1).
+  (def- push-adj ((g (map str (list str))) (k str) (val str)) -> (map str (list str))
+    (map-put g k (cons val (or (map-get g k) nil))))
 
-  ;; Check that every float write (or raw encoded float write) in `ws` to a persistent region on a cycle of the writes `all` is guarded.
-  (def- check-cyclic-writes ((all (list Write)) (ws (list Write)) (acc (list str))) -> (list str)
+  ;; Add directed edges `u -> dst` for all `u` in `srcs` into `(adj, radj, cyclic, nodes)`.
+  (def- add-write-edges ((dst str) (srcs (list str)) (adj (map str (list str))) (radj (map str (list str)))
+                         (cyc (map str bool)) (nodes (list str)))
+      -> (values (map str (list str)) (map str (list str)) (map str bool) (list str))
+    (if (null srcs)
+      (values adj radj cyc nodes)
+      (let ((u (car srcs)))
+        (if (ir/name-equal-p u dst)
+          (add-write-edges dst (cdr srcs) adj radj (map-put cyc u t) nodes)
+          (let ((nodes1 (if (map-has adj u) nodes (cons u nodes))))
+            (add-write-edges dst (cdr srcs) (push-adj adj u dst) (push-adj radj dst u) cyc nodes1))))))
+
+  ;; Build forward graph `adj`, reverse graph `radj`, self-loop map `cyc`, and source vertex list `nodes` in O(W + E).
+  (def- build-dep-graph ((ws (list Write)) (adj (map str (list str))) (radj (map str (list str)))
+                         (cyc (map str bool)) (nodes (list str)))
+      -> (values (map str (list str)) (map str (list str)) (map str bool) (list str))
+    (if (null ws)
+      (values adj radj cyc nodes)
+      (bind (a1 r1 c1 n1) (add-write-edges (write-dst (car ws)) (write-srcs (car ws)) adj radj cyc nodes)
+        (build-dep-graph (cdr ws) a1 r1 c1 n1))))
+
+  ;; Iterative O(1)-stack DFS over adjacency map `g`, prepending post-order vertices onto `out`.
+  (def- kosaraju-dfs ((g (map str (list str))) (stk (list (pair str (list str))))
+                      (vis (map str bool)) (out (list str))) -> (values (map str bool) (list str))
+    (if (null stk)
+      (values vis out)
+      (let* ((top (car stk)) (u (car top)) (ns (cdr top)))
+        (if (null ns)
+          (kosaraju-dfs g (cdr stk) vis (cons u out))
+          (let ((w (car ns)) (stk1 (cons (cons u (cdr ns)) (cdr stk))))
+            (if (map-has vis w)
+              (kosaraju-dfs g stk1 vis out)
+              (kosaraju-dfs g (cons (cons w (or (map-get g w) nil)) stk1) (map-put vis w t) out)))))))
+
+  ;; Pass 1: collect Kosaraju finish order (last finished first) across all vertices in `nodes`.
+  (def- kosaraju-order ((adj (map str (list str))) (nodes (list str))
+                        (vis (map str bool)) (ord (list str))) -> (list str)
+    (if (null nodes) ord
+      (let ((u (car nodes)))
+        (if (map-has vis u)
+          (kosaraju-order adj (cdr nodes) vis ord)
+          (bind (vis1 ord1) (kosaraju-dfs adj (list (cons u (or (map-get adj u) nil))) (map-put vis u t) ord)
+            (kosaraju-order adj (cdr nodes) vis1 ord1))))))
+
+  ;; Mark every vertex in `comp` inside cyclic map `cyc`.
+  (def- mark-scc-cyclic ((comp (list str)) (cyc (map str bool))) -> (map str bool)
+    (if (null comp) cyc (mark-scc-cyclic (cdr comp) (map-put cyc (car comp) t))))
+
+  ;; Pass 2: peel SCCs from `radj` in reverse finish order; every SCC with >= 2 nodes lies on a directed cycle.
+  (def- kosaraju-sccs ((radj (map str (list str))) (ord (list str))
+                       (vis (map str bool)) (cyc (map str bool))) -> (map str bool)
+    (if (null ord) cyc
+      (let ((u (car ord)))
+        (if (map-has vis u)
+          (kosaraju-sccs radj (cdr ord) vis cyc)
+          (bind (vis1 comp) (kosaraju-dfs radj (list (cons u (or (map-get radj u) nil))) (map-put vis u t) nil)
+            (kosaraju-sccs radj (cdr ord) vis1 (if (not (null (cdr comp))) (mark-scc-cyclic comp cyc) cyc)))))))
+
+  ;; Emit cyclic-write diagnostics in original write order using O(1) membership in `cyclic`.
+  (def- emit-cyclic-errs ((ws (list Write)) (cyclic (map str bool)) (acc (list str))) -> (list str)
     (if (null ws) (reverse acc)
-      (let ((rn (write-dst (car ws))))
-        (check-cyclic-writes all (cdr ws)
-          (if (and (not (write-ok (car ws))) (reaches-p all rn (next-nodes all rn nil) nil))
+      (let* ((w (car ws)) (rn (write-dst w)))
+        (emit-cyclic-errs (cdr ws) cyclic
+          (if (and (not (write-ok w)) (map-has cyclic rn))
             (cons (cat "unguarded write to cyclic float state '" rn "' (section 5.3)") acc)
             acc)))))
+
+  ;; Check that every float write (or raw encoded float write) in `ws` to a persistent region on a cycle of `all` is guarded in O(V + E + W).
+  (def- check-cyclic-writes ((all (list Write)) (ws (list Write)) (acc (list str))) -> (list str)
+    (if (all-writes-ok-p ws)
+      (reverse acc)
+      (bind (adj radj self-cyc nodes) (build-dep-graph all (map) (map) (map) nil)
+        (let* ((ord (kosaraju-order adj nodes (map) nil))
+               (cyclic (kosaraju-sccs radj ord (map) self-cyc)))
+          (emit-cyclic-errs ws cyclic acc)))))
 
   ;; Return every recurrence-guard and state-dependent BitsIF violation of `k` given step wire links (`wire-refs`, one list per step where each element is `nil` for a kernel input or `(step-idx . port)` for a frame step).
   (def guard-violations ((k ir/Kernel) (wire-refs (list (list (? (pair i64 i64)))))) -> (list str)
