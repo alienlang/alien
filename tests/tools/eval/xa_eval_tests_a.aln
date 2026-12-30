@@ -1461,7 +1461,44 @@
     (xae-test-t9c-trait-errors)
     (xae-test-t9c-module-traits)
     (xae-test-t9c-module-macros)
-    (xae-test-t9c-xat)))
+    (xae-test-t9c-xat)
+    (xae-test-t9c-cycle-scale)))
+
+;; Builds a most-recent-first visit path of `n` names `t0..t{n-1}` closing on `nm`.
+(def- xae-test-cycle-path ((i i64) (n i64) (nm str) acc)
+  (if (fx>= i n)
+    (append (reverse acc) (list nm))
+    (xae-test-cycle-path (fx+ i 1) n nm (cons (cat "t" (str i)) acc))))
+
+;; Exact length of the cycle string for `n` `t<i>` names: first seg, seps and names, separator, acc.
+(def- xae-test-cycle-len ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    acc
+    (xae-test-cycle-len (fx+ i 1) n (fx+ acc (fx+ (len (cat "t" (str i))) 4)))))
+
+;; Suite: supertrait-cycle diagnostics render in linear time with byte-identical output.
+;; The diagnostic used to prepend each name into a growing string, recopying the whole
+;; prefix per step, so a long cycle cost O(N^2) in the path length; the join-once
+;; rendering stays linear and produces the same string.
+(def- xae-test-t9c-cycle-scale () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-ok "t9c-cycle-empty"
+      (xae-trait-cycle-str nil "nm" "nm") "nm")
+    (xae-assert-ok "t9c-cycle-single"
+      (xae-trait-cycle-str (list "nm") "nm" "nm") "nm -> nm")
+    (xae-assert-ok "t9c-cycle-two"
+      (xae-trait-cycle-str (list "a" "b") "b" "b") "b -> a -> b")
+    (xae-assert-ok "t9c-cycle-three"
+      (xae-trait-cycle-str (list "a" "b" "c") "c" "c") "c -> b -> a -> c")
+    (xae-assert-ok "t9c-cycle-not-found"
+      (xae-trait-cycle-str (list "a" "b") "z" "z") "b -> a -> z")
+    (let* ((path (xae-test-cycle-path 0 200000 "nm" nil))
+           (explen (fx+ (fx+ (len "nm") (xae-test-cycle-len 0 200000 0)) (fx+ 4 (len "nm"))))
+           (t0 (sys-time-ns))
+           (s (xae-trait-cycle-str path "nm" "nm"))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (and (fx= (len s) explen)
+           (fx< ms 2000)))))
 
 ;; Check effect agreement, inference, and the specialization depth limit.
 (def- xae-test-t9c-xat-specialization () (!io !fs !net !exec !actors !jit !try)

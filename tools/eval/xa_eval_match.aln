@@ -1328,12 +1328,23 @@
     (let ((nm (xae-trait-form-name (car fs))))
       (xae-trait-name-map (cdr fs) (if (or (equal nm "") (has acc nm)) acc (put acc nm (car fs)))))))
 
-;; Renders the supertrait cycle that closes on `nm` from the active visit path (most recent first).
-(def xae-trait-cycle-str (path (nm str) (acc str)) -> str
+;; Collects the path elements before `nm` in display order (most recent ... oldest-by-nm), flagged by `found`:
+;; linear in path length, so a long supertrait cycle cannot make the diagnostic quadratic in the string size.
+(def- xae-trait-cycle-collect (path (nm str) acc)
   (cond
-    ((not (pairp path)) acc)
-    ((equal (car path) nm) (cat nm " -> " acc))
-    (t (xae-trait-cycle-str (cdr path) nm (cat (car path) " -> " acc)))))
+    ((not (pairp path)) (cons nil acc))
+    ((equal (car path) nm) (cons t acc))
+    (t (xae-trait-cycle-collect (cdr path) nm (cons (car path) acc)))))
+
+;; Renders the supertrait cycle that closes on `nm` from the active visit path (most recent first).
+;; Segments are collected once and joined once, so rendering costs O(path) instead of recopying the
+;; growing string for every step.
+(def xae-trait-cycle-str (path (nm str) (acc str)) -> str
+  (if (not (pairp path))
+    acc
+    (let* ((col (xae-trait-cycle-collect path nm nil))
+           (segs (cdr col)))
+      (cat (string-join (if (car col) (cons nm segs) segs) " -> ") " -> " acc))))
 
 ;; Depth-first visit of one trait name: its supertraits are emitted first, and meeting a name already on the visit
 ;; path is the cycle error. Returns (values done emitted-reversed).
