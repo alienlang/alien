@@ -82,7 +82,7 @@
   ;; Checked declarations and O(1) lookup indices shared by cold and incremental lowering.
   ;; `stubs` maps type names to typedefs without their fields.
   (struct FeEnv (cap-mask i64) (types (list MirTypeDef)) (stubs (map str (? MirTypeDef))) (names Names)
-    (fn-index (map str (? FnSig))) (form-index (map i64 i64)) (current-fn str))
+    (fn-index (map str (? FnSig))) (form-index (map i64 i64)) (current (? FnSig)))
   ;; Resolve a function name in O(1) with a single HAMT lookup.
   (def- find-env-fn ((env FeEnv) (name str)) -> (res/Option FnSig)
     (let ((v (get-or (feenv-fn-index env) name nil))) (if (null v) (res/None) (res/Some v))))
@@ -99,7 +99,7 @@
   (def fe-form-fn-index ((env FeEnv) (pos i64)) -> i64 (get-or (feenv-form-index env) pos -1))
   ;; Look up a user type definition by name (one-shot scan; type expressions use the stub map).
   (def- find-typedef ((types (list MirTypeDef)) (name str)) -> (res/Option MirTypeDef) (cond ((null types) (res/None))
-          ((equal (sx/ascii-lower (mirtypedef-name (car types))) (sx/ascii-lower name)) (res/Some (car types))) (t (find-typedef (cdr types) name))))
+          ((fe-seq? (sx/ascii-lower (mirtypedef-name (car types))) (sx/ascii-lower name)) (res/Some (car types))) (t (find-typedef (cdr types) name))))
   ;; Look up a user type definition by 0-based type-idx.
   (def- find-typedef-idx ((types (list MirTypeDef)) (idx i64)) -> (res/Option MirTypeDef)
     (cond ((null types) (res/None)) ((fx= (mirtypedef-type-idx (car types)) idx) (res/Some (car types))) (t (find-typedef-idx (cdr types) idx))))
@@ -109,30 +109,30 @@
   ;; Direct self-tail-recursive type parser (mode 0 = eval SExpr, mode 1 = apply TyFrame stack).
   (def- parse-type-loop ((mode i64) (cur-s sx/SExpr) (cur-t MirType) (types (map str (? MirTypeDef))) (stk (list TyFrame))) -> TypeRes (cond ((fx= mode 0)
        (match cur-s ((sx/SNil) (parse-type-loop 1 cur-s (MTNil) types stk)) ((sx/SSym raw-nm) (let ((nm (sx/ascii-lower raw-nm)))
-            (cond ((or (equal nm "i64") (equal nm "int") (equal nm "i59")) (parse-type-loop 1 cur-s (MTI59) types stk))
-              ((equal nm "bool") (parse-type-loop 1 cur-s (MTBool) types stk))
-              ((or (equal nm "str") (equal nm "string")) (parse-type-loop 1 cur-s (MTStr) types stk))
-              ((equal nm "nil") (parse-type-loop 1 cur-s (MTNil) types stk)) ((equal nm "vnode") (parse-type-loop 1 cur-s (MTVNode) types stk))
-              ((equal nm "style") (parse-type-loop 1 cur-s (MTStyle) types stk)) ((equal nm "effect") (parse-type-loop 1 cur-s (MTEffect) types stk))
-              ((equal nm "event") (parse-type-loop 1 cur-s (MTEvent) types stk))
-              ((equal nm "amstval") (parse-type-loop 1 cur-s (MTAmstVal) types stk))
-              ((equal nm "viewtree") (parse-type-loop 1 cur-s (MTViewTree) types stk))
-              ((or (equal nm "f64") (equal nm "float")) (TyErr (p/AM-ERR-INVALID) "float types are forbidden in Touch Pure Profile"))
-              ((equal nm "map") (TyErr (p/AM-ERR-INVALID) "unordered map types are forbidden in Touch Pure Profile"))
-              ((or (equal nm "fn") (equal nm "lambda")) (TyErr (p/AM-ERR-INVALID) "function/closure types are forbidden in Touch Pure Profile"))
-              ((sx/effect-tag? nm) (TyErr (p/AM-ERR-CAP-DENIED) (cat "effect tag forbidden: " raw-nm))) (t (let ((td (get types raw-nm)))
+            (case nm (("i64" "int" "i59") (parse-type-loop 1 cur-s (MTI59) types stk))
+              (("bool") (parse-type-loop 1 cur-s (MTBool) types stk))
+              (("str" "string") (parse-type-loop 1 cur-s (MTStr) types stk))
+              (("nil") (parse-type-loop 1 cur-s (MTNil) types stk)) (("vnode") (parse-type-loop 1 cur-s (MTVNode) types stk))
+              (("style") (parse-type-loop 1 cur-s (MTStyle) types stk)) (("effect") (parse-type-loop 1 cur-s (MTEffect) types stk))
+              (("event") (parse-type-loop 1 cur-s (MTEvent) types stk))
+              (("amstval") (parse-type-loop 1 cur-s (MTAmstVal) types stk))
+              (("viewtree") (parse-type-loop 1 cur-s (MTViewTree) types stk))
+              (("f64" "float") (TyErr (p/AM-ERR-INVALID) "float types are forbidden in Touch Pure Profile"))
+              (("map") (TyErr (p/AM-ERR-INVALID) "unordered map types are forbidden in Touch Pure Profile"))
+              (("fn" "lambda") (TyErr (p/AM-ERR-INVALID) "function/closure types are forbidden in Touch Pure Profile"))
+              (else (if (sx/effect-tag? nm) (TyErr (p/AM-ERR-CAP-DENIED) (cat "effect tag forbidden: " raw-nm)) (let ((td (get types raw-nm)))
                    (if (null td) (TyErr (p/AM-ERR-SCHEMA-MISMATCH) (cat "unknown type: " raw-nm))
-                     (parse-type-loop 1 cur-s (MTRef (mirtypedef-type-idx td) (mirtypedef-name td)) types stk))))))) ((sx/SList items)
-          (if (null items) (parse-type-loop 1 cur-s (MTNil) types stk) (match (car items) ((sx/SSym hd) (cond
-                 ((equal hd "list") (if (not (fx= (len items) 2)) (TyErr (p/AM-ERR-INVALID) "list type expects 1 type argument")
-                    (parse-type-loop 0 (car (cdr items)) cur-t types (cons (TfList) stk)))) ((equal hd "vec")
+                     (parse-type-loop 1 cur-s (MTRef (mirtypedef-type-idx td) (mirtypedef-name td)) types stk)))))))) ((sx/SList items)
+          (if (null items) (parse-type-loop 1 cur-s (MTNil) types stk) (match (car items) ((sx/SSym hd) (case hd
+                 (("list") (if (not (fx= (len items) 2)) (TyErr (p/AM-ERR-INVALID) "list type expects 1 type argument")
+                    (parse-type-loop 0 (car (cdr items)) cur-t types (cons (TfList) stk)))) (("vec")
                   (if (not (fx= (len items) 2)) (TyErr (p/AM-ERR-INVALID) "vec type expects 1 type argument")
-                    (parse-type-loop 0 (car (cdr items)) cur-t types (cons (TfVec) stk)))) ((equal hd "pair")
+                    (parse-type-loop 0 (car (cdr items)) cur-t types (cons (TfVec) stk)))) (("pair")
                   (if (not (fx= (len items) 3)) (TyErr (p/AM-ERR-INVALID) "pair type expects 2 type arguments")
                     (parse-type-loop 0 (car (cdr items)) cur-t types (cons (TfPairA (car (cdr (cdr items)))) stk))))
-                 ((or (equal hd "fn") (equal hd "lambda")) (TyErr (p/AM-ERR-INVALID) "closure/function types are forbidden in Touch Pure Profile"))
-                 ((equal hd "map") (TyErr (p/AM-ERR-INVALID) "unordered map types are forbidden in Touch Pure Profile"))
-                 (t (TyErr (p/AM-ERR-SCHEMA-MISMATCH) (cat "unsupported type constructor: " hd)))))
+                 (("fn" "lambda") (TyErr (p/AM-ERR-INVALID) "closure/function types are forbidden in Touch Pure Profile"))
+                 (("map") (TyErr (p/AM-ERR-INVALID) "unordered map types are forbidden in Touch Pure Profile"))
+                 (else (TyErr (p/AM-ERR-SCHEMA-MISMATCH) (cat "unsupported type constructor: " hd)))))
               (_ (TyErr (p/AM-ERR-INVALID) "malformed type expression"))))) (_ (TyErr (p/AM-ERR-INVALID) "invalid type expression"))))
       ((null stk) (TyOk cur-t)) (t (let ((rest (cdr stk))) (match (car stk) ((TfList) (parse-type-loop 1 cur-s (MTList cur-t) types rest))
              ((TfVec) (parse-type-loop 1 cur-s (MTVec cur-t) types rest)) ((TfPairA b) (parse-type-loop 0 b cur-t types (cons (TfPairB cur-t) rest)))
@@ -142,8 +142,7 @@
   ;; Tail-recursive AMSD type expression encoder (O(1) stack on Wasm32).
   (def- enc-sd-texpr-go ((ty MirType) (depth i64) (pfx (list str))) -> (res/Result str str)
     (if (fx> depth 64) (res/Err "State schema exceeds max nesting depth 64") (match ty
-        ((MTNil) (res/Ok (bytes-concat (reverse (cons (bytes-byte 0) pfx))))) ((MTBool) (res/Ok (bytes-concat (reverse (cons (bytes-byte 1) pfx)))))
-        ((MTI59) (res/Ok (bytes-concat (reverse (cons (bytes-byte 2) pfx))))) ((MTStr) (res/Ok (bytes-concat (reverse (cons (bytes-byte 3) pfx)))))
+        ((or (MTNil) (MTBool) (MTI59) (MTStr)) (res/Ok (bytes-concat (reverse (cons (bytes-byte (match ty ((MTNil) 0) ((MTBool) 1) ((MTI59) 2) (_ 3))) pfx)))))
         ((MTList et) (enc-sd-texpr-go et (fx+ depth 1) (cons (bytes-byte 4) pfx)))
         ((MTVec et) (enc-sd-texpr-go et (fx+ depth 1) (cons (bytes-byte 5) pfx)))
         ((MTRef idx _) (res/Ok (bytes-concat (reverse (cons (cat (bytes-byte 8) (sx/wr-u16 idx)) pfx)))))
@@ -185,12 +184,9 @@
   (def- check-state-serializable ((ty MirType) (tmap (map i64 MirTypeDef)) (seen (map i64 bool)) (depth i64)
                                   (done (map i64 i64)) (sib (map i64 (pair i64 bool))) (budget i64)) -> (res/Result SerRes str) (cond
       ((fx> depth 64) (res/Err "State schema depth exceeds 64")) ((fx<= budget 0) (res/Err "State schema complexity budget exceeded"))
-      (t (let ((b1 (fx- budget 1))) (match ty ((MTNil) (res/Ok (make-serres done sib 0 nil b1))) ((MTBool) (res/Ok (make-serres done sib 0 nil b1)))
-             ((MTI59) (res/Ok (make-serres done sib 0 nil b1))) ((MTStr) (res/Ok (make-serres done sib 0 nil b1)))
-             ((MTList et) (let-result ((r (check-state-serializable et tmap seen (fx+ depth 1) done sib b1)))
-                            (res/Ok (make-serres (serres-done r) (serres-sib r) (fx+ 1 (serres-sd r)) (serres-cyc r) (serres-rem r)))))
-             ((MTVec et) (let-result ((r (check-state-serializable et tmap seen (fx+ depth 1) done sib b1)))
-                           (res/Ok (make-serres (serres-done r) (serres-sib r) (fx+ 1 (serres-sd r)) (serres-cyc r) (serres-rem r))))) ((MTRef idx _)
+      (t (let ((b1 (fx- budget 1))) (match ty ((or (MTNil) (MTBool) (MTI59) (MTStr)) (res/Ok (make-serres done sib 0 nil b1)))
+             ((or (MTList et) (MTVec et)) (let-result ((r (check-state-serializable et tmap seen (fx+ depth 1) done sib b1)))
+                            (res/Ok (make-serres (serres-done r) (serres-sib r) (fx+ 1 (serres-sd r)) (serres-cyc r) (serres-rem r))))) ((MTRef idx _)
               (cond ((has seen idx) (res/Ok (make-serres done sib 0 t b1))) ((has done idx) (let ((sd (get done idx)))
                    (if (fx> (fx+ depth sd) 64) (res/Err "State schema depth exceeds 64") (res/Ok (make-serres done sib sd nil b1))))) ((has sib idx)
                  (let ((sp (get sib idx)))
@@ -219,8 +215,8 @@
   ;; Scan one MirType expression for AMST serializability, max list/vec wrapper depth, and newly discovered MTRef indices.
   (def- ub-scan-ty ((ty MirType) (w i64) (tmap (map i64 MirTypeDef)) (vis (map i64 bool)) (q (list i64))) -> (res/Result (tuple i64 (map i64 bool) (list i64)) str)
     (if (fx> w 64) (res/Err "State schema depth exceeds 64") (match ty
-        ((MTNil) (res/Ok (vec w vis q))) ((MTBool) (res/Ok (vec w vis q))) ((MTI59) (res/Ok (vec w vis q))) ((MTStr) (res/Ok (vec w vis q)))
-        ((MTList et) (ub-scan-ty et (fx+ w 1) tmap vis q)) ((MTVec et) (ub-scan-ty et (fx+ w 1) tmap vis q)) ((MTRef idx _)
+        ((or (MTNil) (MTBool) (MTI59) (MTStr)) (res/Ok (vec w vis q)))
+        ((or (MTList et) (MTVec et)) (ub-scan-ty et (fx+ w 1) tmap vis q)) ((MTRef idx _)
          (cond ((not (has tmap idx)) (res/Err "dangling type reference in State"))
                ((has vis idx) (res/Ok (vec w vis q))) (t (res/Ok (vec w (put vis idx t) (cons idx q))))))
         (_ (res/Err "State type contains non-serializable component")))))
@@ -257,16 +253,16 @@
   (def- collect-type-stubs ((forms (list sx/SExpr)) (idx i64) (acc (map str (? MirTypeDef)))) -> (res/Result (map str (? MirTypeDef)) str) (if (null forms)
       (res/Ok acc) (match (car forms) ((sx/SList items) (if (null items)
            (collect-type-stubs (cdr forms) idx acc) (match (car items) ((sx/SSym hd) (cond
-                ((or (equal hd "struct") (equal hd "data")) (if (fx< (len items) 2) (res/Err (cat hd ": missing type name")) (match (car (cdr items))
+                ((or (fe-seq? hd "struct") (fe-seq? hd "data")) (if (fx< (len items) 2) (res/Err (cat hd ": missing type name")) (match (car (cdr items))
                      ((sx/SSym tname) (match (sx/check-user-ident "type" tname) ((res/Some msg) (res/Err msg)) ((res/None)
                          (if (has acc tname) (res/Err (cat "duplicate type name: " tname))
                            (collect-type-stubs (cdr forms) (fx+ idx 1)
-                             (put acc tname (make-mirtypedef tname idx (equal hd "data") nil nil)))))))
+                             (put acc tname (make-mirtypedef tname idx (fx= (len hd) 4) nil nil)))))))
                      (_ (res/Err (cat hd ": type name must be a symbol")))))) (t (collect-type-stubs (cdr forms) idx acc))))
              (_ (collect-type-stubs (cdr forms) idx acc))))) (_ (collect-type-stubs (cdr forms) idx acc)))))
   ;; Return true iff a field named fname is already in fs (at most 255 names, lowercased by the reader).
   (def- field-name-taken? ((fname str) (fs (list MirField))) -> bool (cond
-      ((null fs) nil) ((equal (mirfield-name (car fs)) fname) t) (t (field-name-taken? fname (cdr fs)))))
+      ((null fs) nil) ((fe-seq? (mirfield-name (car fs)) fname) t) (t (field-name-taken? fname (cdr fs)))))
   ;; Parse a list of (field-name Type) specifications, rejecting invalid or
   ;; duplicate (case-insensitive, as in native Alien) field names.
   (def- parse-field-specs ((specs (list sx/SExpr)) (types (map str (? MirTypeDef))) (acc (list MirField))) -> (res/Result (list MirField) str)
@@ -286,7 +282,7 @@
              (_ (res/Err "ADT constructor name must be a symbol"))))) (_ (res/Err "ADT constructor clause must be a list")))))
   ;; Return true iff a constructor named cname is in cs.
   (def- ctor-name-in? ((cname str) (cs (list MirCtor))) -> bool (cond
-      ((null cs) nil) ((equal (mirctor-name (car cs)) cname) t) (t (ctor-name-in? cname (cdr cs)))))
+      ((null cs) nil) ((fe-seq? (mirctor-name (car cs)) cname) t) (t (ctor-name-in? cname (cdr cs)))))
   ;; Return the first constructor of cs whose name is already registered in
   ;; ctors (user, struct `make-*`, Event or AmstVal), or None. Shadowing a
   ;; registered constructor would silently retarget calls and patterns.
@@ -325,7 +321,7 @@
   (def- parse-params ((ps sx/SExpr) (types (map str (? MirTypeDef)))) -> (res/Result (list MirParam) str) (match ps
       ((sx/SNil) (res/Ok nil)) ((sx/SList items) (parse-params-loop items types nil)) (_ (res/Err "function parameter list must be a list or nil"))))
   ;; Return true iff a parameter named pnm is already in ps.
-  (def- param-name-taken? ((pnm str) (ps (list MirParam))) -> bool (cond ((null ps) nil) ((equal (mirparam-name (car ps)) pnm) t)
+  (def- param-name-taken? ((pnm str) (ps (list MirParam))) -> bool (cond ((null ps) nil) ((fe-seq? (mirparam-name (car ps)) pnm) t)
       (t (param-name-taken? pnm (cdr ps)))))
   ;; Validate one parameter name: identifier rules plus uniqueness, since a
   ;; repeated name silently aliased two argument slots (R15 M-1).
@@ -349,21 +345,21 @@
                   (rest (cdr (cdr (cdr items))))) (let-result ((params (parse-params params-e types)))
                 (if (fx> (len params) 16) (res/Err (cat "function arity exceeds 16: " fname))
                   (parse-def-ret-and-body fname is-priv fidx params rest types))))))) (_ (res/Err "def name must be a symbol")))))
+  ;; Scan the body forms of a def for forbidden effects and build its signature.
+  (def- finish-def ((fname str) (is-priv bool) (fidx i64) (params (list MirParam)) (rty MirType) (body (list sx/SExpr)))
+      -> (res/Result FnSig str) (match (sx/scan-forbidden-effects body)
+      ((res/Some ef) (res/Err (cat "effects are forbidden in Touch Pure Profile: " ef)))
+      ((res/None) (res/Ok (make-fnsig fname fidx is-priv params rty
+                            (if (null (cdr body)) (car body) (sx/SList (cons (sx/SSym "progn") body))))))))
   ;; Parse optional -> RetType and body expressions of a top-level def.
   (def- parse-def-ret-and-body ((fname str) (is-priv bool) (fidx i64) (params (list MirParam)) (rest (list sx/SExpr))
                                 (types (map str (? MirTypeDef)))) -> (res/Result FnSig str) (if (null rest)
-      (res/Err (cat "def missing body: " fname)) (match (car rest) ((sx/SSym s) (if (equal s "->")
+      (res/Err (cat "def missing body: " fname)) (match (car rest) ((sx/SSym s) (if (fe-seq? s "->")
            (if (fx< (len rest) 3) (res/Err (cat "def missing return type or body: " fname))
-             (match (parse-type (car (cdr rest)) types) ((TyErr _ m) (res/Err m)) ((TyOk rty) (let ((after (cdr (cdr rest))))
-                  (match (sx/scan-forbidden-effects after) ((res/Some ef) (res/Err (cat "effects are forbidden in Touch Pure Profile: " ef)))
-                    ((res/None) (let ((body (if (fx= (len after) 1) (car after) (sx/SList (cons (sx/SSym "progn") after)))))
-                       (res/Ok (make-fnsig fname fidx is-priv params rty body))))))))) (match (sx/scan-forbidden-effects rest)
-             ((res/Some ef) (res/Err (cat "effects are forbidden in Touch Pure Profile: " ef))) ((res/None)
-              (let ((body (if (fx= (len rest) 1) (car rest)
-                            (sx/SList (cons (sx/SSym "progn") rest))))) (res/Ok (make-fnsig fname fidx is-priv params (MTAny) body)))))))
-        (_ (match (sx/scan-forbidden-effects rest) ((res/Some ef) (res/Err (cat "effects are forbidden in Touch Pure Profile: " ef))) ((res/None)
-            (let ((body (if (fx= (len rest) 1) (car rest)
-                          (sx/SList (cons (sx/SSym "progn") rest))))) (res/Ok (make-fnsig fname fidx is-priv params (MTAny) body)))))))))
+             (match (parse-type (car (cdr rest)) types) ((TyErr _ m) (res/Err m))
+               ((TyOk rty) (finish-def fname is-priv fidx params rty (cdr (cdr rest))))))
+           (finish-def fname is-priv fidx params (MTAny) rest)))
+        (_ (finish-def fname is-priv fidx params (MTAny) rest)))))
   ;; Retain only headers in the call index, caching unshadowed arity in body-sexpr (0 runtime shadow checks!).
   (def- index-fns ((fns (list FnSig)) (env FeEnv) (idx (map str (? FnSig)))) -> (map str (? FnSig)) (if (null fns) idx
       (let* ((sg (car fns)) (nm (fnsig-name sg)) (ft (if (fast-call-unshadowed? nm env) (sx/SInt (len (fnsig-params sg))) (sx/SNil))))
@@ -373,7 +369,7 @@
       ((has seen (fnsig-name (car fns))) (fnsig-name (car fns))) (t (first-dup-fn (cdr fns) (put seen (fnsig-name (car fns)) t)))))
   ;; Fail pass 1, reporting a duplicate among the functions before the failing form (fns, newest first) in place of msg.
   (def- pass1-err ((fns (list FnSig)) (code i64) (msg str)) -> Pass1Res (let ((dup (first-dup-fn (reverse fns) (map))))
-      (if (equal dup "") (P1Err code msg) (P1Err (p/AM-ERR-INVALID) (cat "duplicate function: " dup)))))
+      (if (fx= (len dup) 0) (P1Err code msg) (P1Err (p/AM-ERR-INVALID) (cat "duplicate function: " dup)))))
   ;; Register the constructor, predicate and accessors that a struct declaration generates. The predicate of the struct
   ;; itself joins last, so a field named `p` keeps native accessor precedence.
   (def- register-struct ((tname str) (tidx i64) (fs (list MirField)) (ns Names)) -> (res/Result Names str)
@@ -395,26 +391,26 @@
   ;; Run Pass 1 over all top-level forms, building types, helpers, caps, and fn signatures.
   (def- run-pass1-loop ((forms (list sx/SExpr)) (stubs (map str (? MirTypeDef))) (cap-mask i64) (types (list MirTypeDef)) (ns Names)
                         (fns (list FnSig)) (fidx i64)) -> Pass1Res
-    (if (null forms) (let* ((env (make-feenv cap-mask (reverse types) stubs ns (map) (map) "")) (idx (index-fns fns env (map))))
+    (if (null forms) (let* ((env (make-feenv cap-mask (reverse types) stubs ns (map) (map) nil)) (idx (index-fns fns env (map))))
         ;; Two functions with one name leave the index short.
         (if (fx= (len idx) fidx) (P1Ok (feenv-with-fn-index env idx) (reverse fns))
           (pass1-err fns (p/AM-ERR-INVALID) ""))) (match (car forms)
         ((sx/SList items) (if (null items) (pass1-err fns (p/AM-ERR-INVALID) "empty top-level form") (match (car items)
-             ((sx/SSym hd) (cond ((or (equal hd "def") (equal hd "def-")) (match (parse-def-form items (equal hd "def-") fidx stubs)
+             ((sx/SSym hd) (case hd (("def" "def-") (match (parse-def-form items (fx= (len hd) 4) fidx stubs)
                    ((res/Err e) (pass1-err fns (if (sx/str-starts-with? e "effects") (p/AM-ERR-CAP-DENIED) (p/AM-ERR-INVALID)) e))
                    ((res/Ok sig) (run-pass1-loop (cdr forms) stubs cap-mask types ns (cons sig fns) (fx+ fidx 1)))))
-                ((equal hd "defmacro") (pass1-err fns (p/AM-ERR-INVALID) "user defmacro is forbidden in Touch Pure Profile"))
-                ((equal hd "caps") (let ((cm (sx/parse-caps-list (cdr items) 0)))
+                (("defmacro") (pass1-err fns (p/AM-ERR-INVALID) "user defmacro is forbidden in Touch Pure Profile"))
+                (("caps") (let ((cm (sx/parse-caps-list (cdr items) 0)))
                    (if (fx< cm 0) (pass1-err fns (p/AM-ERR-CAP-DENIED) "unknown capability in (caps ...)")
                      (run-pass1-loop (cdr forms) stubs (fxor cap-mask cm) types ns fns fidx))))
-                ((equal hd "struct") (match (car (cdr items)) ((sx/SSym tname) (let ((stub (get stubs tname)))
+                (("struct") (match (car (cdr items)) ((sx/SSym tname) (let ((stub (get stubs tname)))
                       (if (null stub) (pass1-err fns (p/AM-ERR-INVALID) "internal: missing struct stub")
                         (let ((tidx (mirtypedef-type-idx stub))) (match (parse-field-specs (cdr (cdr items)) stubs nil)
                            ((res/Err e) (pass1-err fns (p/AM-ERR-SCHEMA-MISMATCH) e)) ((res/Ok fs) (match (register-struct tname tidx fs ns)
                               ((res/Err e) (pass1-err fns (p/AM-ERR-INVALID) e)) ((res/Ok ns1)
                                (run-pass1-loop (cdr forms) stubs cap-mask (cons (make-mirtypedef tname tidx nil fs nil) types) ns1 fns fidx)))))))))
                    (_ (pass1-err fns (p/AM-ERR-INVALID) "struct name must be a symbol"))))
-                ((equal hd "data") (match (car (cdr items)) ((sx/SSym tname) (let ((stub (get stubs tname)))
+                (("data") (match (car (cdr items)) ((sx/SSym tname) (let ((stub (get stubs tname)))
                       (if (null stub) (pass1-err fns (p/AM-ERR-INVALID) "internal: missing data stub")
                         (let ((tidx (mirtypedef-type-idx stub))) (match (parse-adt-ctors (cdr (cdr items)) 0 stubs nil)
                            ((res/Err e) (pass1-err fns (p/AM-ERR-SCHEMA-MISMATCH) e)) ((res/Ok cs) (if (null cs)
@@ -422,7 +418,7 @@
                              (match (register-data tname tidx cs stubs ns) ((res/Err e) (pass1-err fns (p/AM-ERR-INVALID) e)) ((res/Ok ns1)
                                (run-pass1-loop (cdr forms) stubs cap-mask (cons (make-mirtypedef tname tidx t nil cs) types) ns1 fns fidx))))))))))
                    (_ (pass1-err fns (p/AM-ERR-INVALID) "data name must be a symbol"))))
-                (t (pass1-err fns (p/AM-ERR-INVALID) (cat "unsupported top-level form: " hd)))))
+                (else (pass1-err fns (p/AM-ERR-INVALID) (cat "unsupported top-level form: " hd)))))
              (_ (pass1-err fns (p/AM-ERR-INVALID) "top-level form head must be a symbol")))))
         (_ (pass1-err fns (p/AM-ERR-INVALID) "top-level item must be a list form")))))
   ;; Pass 2: Expression lowering and profile validation (fail-closed)
@@ -440,7 +436,7 @@
   (def- build-cons-list ((xs (list MirExpr))) -> MirExpr (build-cons-rev (reverse xs) (MENil)))
   ;; Return true iff name is the binding name of some MirBind in bs.
   (def- bind-name-taken? ((name str) (bs (list MirBind))) -> bool
-    (cond ((null bs) nil) ((equal (mirbind-name (car bs)) name) t) (t (bind-name-taken? name (cdr bs)))))
+    (cond ((null bs) nil) ((fe-seq? (mirbind-name (car bs)) name) t) (t (bind-name-taken? name (cdr bs)))))
   ;; Fold reversed (test . body) cond pairs into nested MEIf ending with base (O(1) stack).
   (def- fold-cond-ifs ((rev-pairs (list (pair MirExpr MirExpr))) (base MirExpr)) -> MirExpr (if (null rev-pairs) base
       (let ((p (car rev-pairs))) (fold-cond-ifs (cdr rev-pairs) (MEIf (car p) (cdr p) base)))))
@@ -451,7 +447,7 @@
               ((res/Some full) (bi/make-ctorinfo nm (mirtypedef-type-idx td) 0 (len (mirtypedef-fields full))))))))))
   ;; Extend locals list with non-wildcard pattern variables.
   (def- add-pat-locals ((vs (list str)) (locals (list str))) -> (list str) (if (null vs) locals
-      (let ((v (car vs))) (add-pat-locals (cdr vs) (if (equal v "_") locals (cons v locals))))))
+      (let ((v (car vs))) (add-pat-locals (cdr vs) (if (fe-seq? v "_") locals (cons v locals))))))
   ;; Explicit continuation frames for O(1)-stack SExpr -> MirExpr lowering on Wasm32.
   (data LowFrame (LfList (kind i64) (hd str) (rem (list sx/SExpr)) (acc (list MirExpr)) (locals (list str)) (in-tail bool))
     (LfProgn (rem (list sx/SExpr)) (acc (list MirExpr)) (locals (list str)) (in-tail bool))
@@ -468,7 +464,7 @@
     (LfMatchArm (sc MirExpr) (cnm str) (tidx i64) (cid i64) (bvs (list str)) (rem (list sx/SExpr))
                 (locals (list str)) (in-tail bool) (acc (list MirMatchArm))))
   ;; One transition of the direct self-tail-recursive lowering state machine. LsSlow evaluates an expression that
-  ;; try-lower-expr-fast has just refused, so it goes straight to lower-eval.
+  ;; the fast path could not finish, so it goes straight to lower-eval.
   (data LowStep (LsEval (e sx/SExpr) (locals (list str)) (in-tail bool) (stk (list LowFrame)))
     (LsSlow (e sx/SExpr) (locals (list str)) (in-tail bool) (stk (list LowFrame)))
     (LsRet (m MirExpr) (stk (list LowFrame))) (LsErr (code i64) (msg str)))
@@ -479,15 +475,15 @@
   ;; Schedule the next sequential let* binding, draining consecutive fast-lowerable bindings without LfLetStar frames.
   (def- step-let-star ((bs (list sx/SExpr)) (body (list sx/SExpr)) (locals (list str)) (in-tail bool)
                        (acc (list MirBind)) (stk (list LowFrame)) (env FeEnv)) -> LowStep (if (null bs)
-      (let ((rbs (reverse acc))) (if (and (pairp body) (null (cdr body))) (let ((bm (try-lower-expr-fast (car body) locals env in-tail)))
-            (if (not (null bm)) (LsRet (MELet rbs bm) stk) (LsSlow (car body) locals in-tail (cons (LfWrapLet rbs) stk))))
+      (let ((rbs (reverse acc))) (if (and (pairp body) (null (cdr body))) (match (lower-fast-step (car body) locals env (if in-tail 13 12))
+            ((LsRet bm _) (LsRet (MELet rbs bm) stk)) (s (step-onto (with-frame s (LfWrapLet rbs)) stk)))
           (step-body body locals in-tail (cons (LfWrapLet rbs) stk)))) (match (car bs)
         ((sx/SList pair) (if (not (and (pairp pair) (pairp (cdr pair)) (null (cdr (cdr pair)))))
            (LsErr (p/AM-ERR-INVALID) "let binding must be (var expr)") (match (car pair)
              ((sx/SSym vnm) (match (sx/check-user-ident "let* binding" vnm) ((res/Some msg) (LsErr (p/AM-ERR-INVALID) msg)) ((res/None)
-                 (let* ((rhs (car (cdr pair))) (fm (try-lower-expr-fast rhs locals env nil)))
-                   (if (not (null fm)) (step-let-star (cdr bs) body (cons vnm locals) in-tail (cons (make-mirbind vnm fm) acc) stk env)
-                     (LsSlow rhs locals nil (cons (LfLetStar vnm (cdr bs) body locals in-tail acc) stk)))))))
+                 (match (lower-fast-step (car (cdr pair)) locals env 12)
+                   ((LsRet fm _) (step-let-star (cdr bs) body (cons vnm locals) in-tail (cons (make-mirbind vnm fm) acc) stk env))
+                     (s (step-onto (with-frame s (LfLetStar vnm (cdr bs) body locals in-tail acc)) stk))))))
              (_ (LsErr (p/AM-ERR-INVALID) "let binding name must be a symbol"))))) (_ (LsErr (p/AM-ERR-INVALID) "let binding must be a list")))))
   ;; Schedule the next parallel let binding (evaluating RHS against outer locals) or the let body.
   (def- step-let-par ((bs (list sx/SExpr)) (body (list sx/SExpr)) (outer (list str)) (new-loc (list str))
@@ -504,7 +500,7 @@
                    (acc (list (pair MirExpr MirExpr))) (stk (list LowFrame))) -> LowStep (cond
       ((null clauses) (LsRet (fold-cond-ifs acc (MENil)) stk))
       ((fx> n 128) (LsErr (p/AM-ERR-INVALID) "cond clause count exceeds nesting limit (128)")) (t (match (car clauses) ((sx/SList cl)
-          (if (fx< (len cl) 2) (LsErr (p/AM-ERR-INVALID) "cond clause requires test and body") (match (car cl) ((sx/SBool tv)
+          (if (or (null cl) (null (cdr cl))) (LsErr (p/AM-ERR-INVALID) "cond clause requires test and body") (match (car cl) ((sx/SBool tv)
                (if tv (step-body (cdr cl) locals in-tail (cons (LfCondFold acc) stk)) (step-cond (cdr clauses) locals in-tail n acc stk)))
               (_ (LsEval (car cl) locals nil (cons (LfCondTest (cdr cl) (cdr clauses) locals in-tail n acc) stk))))))
          (_ (LsErr (p/AM-ERR-INVALID) "cond clause must be a list"))))))
@@ -512,7 +508,7 @@
   (def- step-case-arm ((sc MirExpr) (arms (list sx/SExpr)) (locals (list str)) (in-tail bool)
                        (acc (list MirCaseArm)) (def-e MirExpr) (seen-def bool) (stk (list LowFrame))) -> LowStep (cond
       ((null arms) (LsRet (MECase sc (reverse acc) def-e) stk)) (seen-def (LsErr (p/AM-ERR-INVALID) "case default arm must be last and unique"))
-      (t (match (car arms) ((sx/SList cl) (if (fx< (len cl) 2)
+      (t (match (car arms) ((sx/SList cl) (if (or (null cl) (null (cdr cl)))
             (LsErr (p/AM-ERR-INVALID) "case arm requires key and body") (step-body (cdr cl) locals in-tail
               (cons (LfCaseArm sc (car cl) (cdr arms) locals in-tail acc def-e) stk)))) (_ (LsErr (p/AM-ERR-INVALID) "case arm must be a list"))))))
   ;; Validate one constructor match arm and schedule its body onto the lowering machine.
@@ -524,9 +520,9 @@
   ;; Schedule the next match arm body or finish MEMatch once all arms are lowered.
   (def- step-match-arm ((sc MirExpr) (arms (list sx/SExpr)) (env FeEnv) (locals (list str)) (in-tail bool)
                         (acc (list MirMatchArm)) (stk (list LowFrame))) -> LowStep (if (null arms)
-      (LsRet (MEMatch sc (reverse acc)) stk) (match (car arms) ((sx/SList cl) (if (fx< (len cl) 2)
+      (LsRet (MEMatch sc (reverse acc)) stk) (match (car arms) ((sx/SList cl) (if (or (null cl) (null (cdr cl)))
            (LsErr (p/AM-ERR-INVALID) "match arm requires pattern and body") (let ((pat (car cl)) (body (cdr cl)) (rem (cdr arms)))
-             (match pat ((sx/SSym w) (cond ((equal w "_")
+             (match pat ((sx/SSym w) (cond ((fe-seq? w "_")
                    (step-body body locals in-tail (cons (LfMatchArm sc "_" -1 -1 nil rem locals in-tail acc) stk)))
                   (t (let ((ci (find-ctor-in (feenv-names env) (sx/ascii-lower w)))) (if (not (null ci))
                      (if (fx= (bi/ctorinfo-arity ci) 0) (step-ctor-arm sc w ci nil body rem env locals in-tail acc stk)
@@ -563,13 +559,11 @@
           ((MEIf c te ee) (plf-max-idx-exprs (cons c (cons te (cons ee rest))) acc))
           ((MECase sc arms de) (plf-max-idx-exprs (cons sc (cons de (plf-push-case arms rest))) acc))
           ((MEMatch sc arms) (let ((pr (plf-push-match arms (cons sc rest) acc))) (plf-max-idx-exprs (car pr) (cdr pr))))
-          ((MEAnd es) (plf-max-idx-exprs (plf-push-exprs es rest) acc)) ((MEOr es) (plf-max-idx-exprs (plf-push-exprs es rest) acc))
-          ((MENot a) (plf-max-idx-exprs (cons a rest) acc)) ((MEProgn es) (plf-max-idx-exprs (plf-push-exprs es rest) acc))
-          ((MEBinOp _ l r) (plf-max-idx-exprs (cons l (cons r rest)) acc)) ((MEStrOp _ es) (plf-max-idx-exprs (plf-push-exprs es rest) acc))
-          ((MEPrim _ es) (plf-max-idx-exprs (plf-push-exprs es rest) acc)) ((MEMkStruct _ _ es) (plf-max-idx-exprs (plf-push-exprs es rest) acc))
-          ((MEStructGet a _ _) (plf-max-idx-exprs (cons a rest) acc)) ((MEStructPred a _ _) (plf-max-idx-exprs (cons a rest) acc))
+          ((MEBinOp _ l r) (plf-max-idx-exprs (cons l (cons r rest)) acc))
+          ((or (MENot a) (MEStructGet a _ _) (MEStructPred a _ _)) (plf-max-idx-exprs (cons a rest) acc))
           ((MEMkVNode _ k pr bd ch st ex) (plf-max-idx-exprs (cons k (cons pr (cons bd (cons ch (cons st (cons ex rest)))))) acc))
-          ((MECall _ _ es _ _) (plf-max-idx-exprs (plf-push-exprs es rest) acc)) (_ (plf-max-idx-exprs rest acc))))))
+          ((or (MEAnd es) (MEOr es) (MEProgn es) (MEStrOp _ es) (MEPrim _ es) (MEMkStruct _ _ es) (MECall _ _ es _ _))
+           (plf-max-idx-exprs (plf-push-exprs es rest) acc)) (_ (plf-max-idx-exprs rest acc))))))
   ;; Build the canonical range-checked body of dynamic `(pack-layout-flags w ac r)` for binding names wn/acn/rn.
   (def fe-pack-layout-flags-body ((wn str) (acn str) (rn str)) -> MirExpr (let* ((wv (MEVar wn)) (acv (MEVar acn)) (rv (MEVar rn))
            (ok (MEAnd (list (MEBinOp ">=" wv (MEInt 0)) (MEBinOp "<=" wv (MEInt 2)) (MEBinOp ">=" acv (MEInt 0)) (MEBinOp "<=" acv (MEInt 5))
@@ -594,96 +588,101 @@
   (def- lower-ui-box ((hd str) (kind i64) (args (list MirExpr)) (n i64)) -> ExprRes (if (fx= n 3)
       (let* ((a0 (car args)) (r1 (cdr args)) (a1 (car r1)) (a2 (car (cdr r1)))) (ExOk (MEMkVNode kind a0 (MENil) (MENil) a2 a1 (MENil))))
       (ex-arity hd "3")))
+  ;; First argument, or nil MIR when the call is short; the arity checks still reject those calls.
+  (def- arg-hd ((xs (list MirExpr))) -> MirExpr (if (null xs) (MENil) (car xs)))
+  ;; Remaining arguments, or the empty list when the call is short.
+  (def- arg-tl ((xs (list MirExpr))) -> (list MirExpr) (if (null xs) nil (cdr xs)))
   ;; Lower UI VNode constructor call into MEMkVNode matching am_runtime.h convention (reuses caller-known arg count n).
-  (def- lower-ui-ctor ((hd str) (args (list MirExpr)) (n i64) (locals (list str))) -> ExprRes (cond ((equal hd "v-text") (if (fx= n 3)
-         (let* ((a0 (car args)) (r1 (cdr args)))
-           (ExOk (MEMkVNode (p/AM-VIEW-TEXT) a0 (mk-kv-vec1 (p/AM-PROP-TEXT) (car (cdr r1))) (MENil) (MENil) (car r1) (MENil)))) (ex-arity hd "3")))
-      ((equal hd "v-vstack") (lower-ui-box hd (p/AM-VIEW-VSTACK) args n))
-      ((equal hd "make-style") (if (or (fx= n 17) (fx= n 18)) (ExOk (MEPrim "vec" args)) (ex-arity hd "17 or 18")))
-      ((equal hd "default-style") (if (fx= n 0) (ExOk (MENil)) (ex-arity hd "0")))
-      ((equal hd "pack-layout-flags") (lower-pack-layout-flags args locals))
-      ((or (equal hd "make-bind") (equal hd "make-prop")) (if (fx= n 2) (ExOk (MEPrim "cons" args)) (ex-arity hd "2"))) ((equal hd "make-effect")
+  (def- lower-ui-ctor ((hd str) (args (list MirExpr)) (n i64) (locals (list str))) -> ExprRes (let* ((a0 (arg-hd args)) (r1 (arg-tl args)) (a1 (arg-hd r1)) (r2 (arg-tl r1)) (a2 (arg-hd r2)) (r3 (arg-tl r2))
+        (a3 (arg-hd r3)) (r4 (arg-tl r3)) (a4 (arg-hd r4)) (r5 (arg-tl r4)) (a5 (arg-hd r5)) (r6 (arg-tl r5)) (a6 (arg-hd r6)) (r7 (arg-tl r6))
+        (a7 (arg-hd r7)) (r8 (arg-tl r7)) (a8 (arg-hd r8)) (a9 (arg-hd (arg-tl r8)))) (case hd (("v-text") (if (fx= n 3)
+         (ExOk (MEMkVNode (p/AM-VIEW-TEXT) a0 (mk-kv-vec1 (p/AM-PROP-TEXT) a2) (MENil) (MENil) a1 (MENil))) (ex-arity hd "3")))
+      (("v-vstack") (lower-ui-box hd (p/AM-VIEW-VSTACK) args n))
+      (("make-style") (if (or (fx= n 17) (fx= n 18)) (ExOk (MEPrim "vec" args)) (ex-arity hd "17 or 18")))
+      (("default-style") (if (fx= n 0) (ExOk (MENil)) (ex-arity hd "0")))
+      (("pack-layout-flags") (lower-pack-layout-flags args locals))
+      (("make-bind" "make-prop") (if (fx= n 2) (ExOk (MEPrim "cons" args)) (ex-arity hd "2"))) (("make-effect")
        (cond ((fx= n 2) (ExOk (MEPrim "make-effect" args)))
              ((fx= n 3) (ExOk (MEProgn (list (car args) (MEPrim "make-effect" (cdr args)))))) (t (ex-arity hd "2 or 3"))))
-      ((equal hd "make-present") (if (fx= n 4) (ExOk (MEPrim "vec" args)) (ex-arity hd "4"))) ((equal hd "view-tree")
-       (cond ((fx= n 1) (ExOk (car args))) ((fx>= n 2) (ExOk (MEPrim "vec" args))) (t (ex-arity hd ">=1")))) ((equal hd "v-node")
+      (("make-present") (if (fx= n 4) (ExOk (MEPrim "vec" args)) (ex-arity hd "4"))) (("view-tree")
+       (cond ((fx= n 1) (ExOk (car args))) ((fx>= n 2) (ExOk (MEPrim "vec" args))) (t (ex-arity hd ">=1")))) (("v-node")
        (if (not (fx= n 7)) (ex-arity hd "7") (match (car args) ((MEInt k) (if (and (fx>= k 0) (fx<= k 12))
-              (ExOk (MEMkVNode k (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args)))
+              (ExOk (MEMkVNode k a1 a2 a3 a4 a5 a6))
               (ExErr (p/AM-ERR-INVALID) "v-node kind must be integer constant 0..12")))
            (_ (ExErr (p/AM-ERR-INVALID) "v-node kind must be integer constant 0..12")))))
-      ((equal hd "v-box") (lower-ui-box hd (p/AM-VIEW-BOX) args n)) ((equal hd "v-hstack") (lower-ui-box hd (p/AM-VIEW-HSTACK) args n))
-      ((equal hd "v-zstack") (lower-ui-box hd (p/AM-VIEW-ZSTACK) args n)) ((equal hd "v-button")
-       (if (fx= n 4) (ExOk (MEMkVNode (p/AM-VIEW-BUTTON) (nth 0 args) (mk-kv-vec1 (p/AM-PROP-TEXT) (nth 2 args))
-                          (mk-kv-vec1 (p/AM-EV-TAP) (nth 3 args)) (MENil) (nth 1 args) (MENil))) (ex-arity hd "4")))
-      ((equal hd "v-text-field") (if (fx= n 5) (ExOk (MEMkVNode (p/AM-VIEW-TEXT-FIELD) (nth 0 args)
-                          (MEPrim "vec" (list (mk-kv (p/AM-PROP-FIELD-ID) (nth 2 args)) (mk-kv (p/AM-PROP-TEXT) (nth 3 args))))
-                          (mk-kv-vec1 (p/AM-EV-TEXT-CHANGE) (nth 4 args)) (MENil) (nth 1 args) (MENil))) (ex-arity hd "5")))
-      ((equal hd "v-image") (if (fx= n 3)
-         (ExOk (MEMkVNode (p/AM-VIEW-IMAGE) (nth 0 args) (mk-kv-vec1 (p/AM-PROP-ASSET-ID) (nth 2 args)) (MENil) (MENil) (nth 1 args) (MENil)))
-         (ex-arity hd "3"))) ((equal hd "v-scroll-view")
-       (cond ((fx= n 3) (ExOk (MEMkVNode (p/AM-VIEW-SCROLL-VIEW) (nth 0 args) (MENil) (MENil) (nth 2 args) (nth 1 args) (MENil))))
-             ((fx= n 5) (ExOk (MEMkVNode (p/AM-VIEW-SCROLL-VIEW) (nth 0 args) (MENil) (MENil)
-                                         (nth 2 args) (nth 1 args) (MEPrim "vec" (list (nth 3 args) (nth 4 args)))))) (t (ex-arity hd "3 or 5"))))
-      ((equal hd "v-lazy-list") (if (fx= n 10)
-         (ExOk (MEMkVNode (p/AM-VIEW-LAZY-LIST) (nth 0 args) (MENil) (mk-kv-vec1 (p/AM-EV-SCROLL) (nth 9 args)) (MENil) (nth 1 args)
-                          (MEPrim "vec" (list (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args) (nth 7 args) (nth 8 args)))))
-         (ex-arity hd "10"))) ((equal hd "v-toggle")
-       (if (fx= n 4) (ExOk (MEMkVNode (p/AM-VIEW-TOGGLE) (nth 0 args) (mk-kv-vec1 (p/AM-PROP-CHECKED) (nth 2 args))
-                          (mk-kv-vec1 (p/AM-EV-TOGGLE) (nth 3 args)) (MENil) (nth 1 args) (MENil))) (ex-arity hd "4"))) ((equal hd "v-spacer")
-       (if (fx= n 2) (ExOk (MEMkVNode (p/AM-VIEW-SPACER) (nth 0 args) (MENil) (MENil) (MENil) (nth 1 args) (MENil))) (ex-arity hd "2")))
-      ((equal hd "v-native") (if (fx= n 4) (ExOk (MEMkVNode (p/AM-VIEW-NATIVE) (nth 0 args)
-                          (MEPrim "vec" (list (mk-kv (p/AM-PROP-NATIVE-KIND) (nth 2 args)) (mk-kv (p/AM-PROP-NATIVE-CONFIG) (nth 3 args))))
-                          (MENil) (MENil) (nth 1 args) (MENil))) (ex-arity hd "4")))
-      (t (ExErr (p/AM-ERR-INVALID) (cat "unknown ui constructor: " hd)))))
+      (("v-box") (lower-ui-box hd (p/AM-VIEW-BOX) args n)) (("v-hstack") (lower-ui-box hd (p/AM-VIEW-HSTACK) args n))
+      (("v-zstack") (lower-ui-box hd (p/AM-VIEW-ZSTACK) args n)) (("v-button")
+       (if (fx= n 4) (ExOk (MEMkVNode (p/AM-VIEW-BUTTON) a0 (mk-kv-vec1 (p/AM-PROP-TEXT) a2)
+                          (mk-kv-vec1 (p/AM-EV-TAP) a3) (MENil) a1 (MENil))) (ex-arity hd "4")))
+      (("v-text-field") (if (fx= n 5) (ExOk (MEMkVNode (p/AM-VIEW-TEXT-FIELD) a0
+                          (MEPrim "vec" (list (mk-kv (p/AM-PROP-FIELD-ID) a2) (mk-kv (p/AM-PROP-TEXT) a3)))
+                          (mk-kv-vec1 (p/AM-EV-TEXT-CHANGE) a4) (MENil) a1 (MENil))) (ex-arity hd "5")))
+      (("v-image") (if (fx= n 3)
+         (ExOk (MEMkVNode (p/AM-VIEW-IMAGE) a0 (mk-kv-vec1 (p/AM-PROP-ASSET-ID) a2) (MENil) (MENil) a1 (MENil)))
+         (ex-arity hd "3"))) (("v-scroll-view")
+       (cond ((fx= n 3) (ExOk (MEMkVNode (p/AM-VIEW-SCROLL-VIEW) a0 (MENil) (MENil) a2 a1 (MENil))))
+             ((fx= n 5) (ExOk (MEMkVNode (p/AM-VIEW-SCROLL-VIEW) a0 (MENil) (MENil)
+                                         a2 a1 (MEPrim "vec" (list a3 a4))))) (t (ex-arity hd "3 or 5"))))
+      (("v-lazy-list") (if (fx= n 10)
+         (ExOk (MEMkVNode (p/AM-VIEW-LAZY-LIST) a0 (MENil) (mk-kv-vec1 (p/AM-EV-SCROLL) a9) (MENil) a1
+                          (MEPrim "vec" (list a2 a3 a4 a5 a6 a7 a8))))
+         (ex-arity hd "10"))) (("v-toggle")
+       (if (fx= n 4) (ExOk (MEMkVNode (p/AM-VIEW-TOGGLE) a0 (mk-kv-vec1 (p/AM-PROP-CHECKED) a2)
+                          (mk-kv-vec1 (p/AM-EV-TOGGLE) a3) (MENil) a1 (MENil))) (ex-arity hd "4"))) (("v-spacer")
+       (if (fx= n 2) (ExOk (MEMkVNode (p/AM-VIEW-SPACER) a0 (MENil) (MENil) (MENil) a1 (MENil))) (ex-arity hd "2")))
+      (("v-native") (if (fx= n 4) (ExOk (MEMkVNode (p/AM-VIEW-NATIVE) a0
+                          (MEPrim "vec" (list (mk-kv (p/AM-PROP-NATIVE-KIND) a2) (mk-kv (p/AM-PROP-NATIVE-CONFIG) a3)))
+                          (MENil) (MENil) a1 (MENil))) (ex-arity hd "4")))
+      (else (ExErr (p/AM-ERR-INVALID) (cat "unknown ui constructor: " hd))))))
   ;; Lower a call of a resolved constructor.
   (def- lower-ctor-ci ((ci bi/CtorInfo) (hd str) (args (list MirExpr)) (n i64)) -> ExprRes (cond ((fx= (bi/ctorinfo-type-idx ci) 32000)
        (ExErr (p/AM-ERR-INVALID) (cat "Event constructors are host-created and only valid as match patterns: " hd)))
       ((not (fx= n (bi/ctorinfo-arity ci))) (ExErr (p/AM-ERR-INVALID) (cat "constructor arity mismatch: " hd)))
       (t (ExOk (MEMkStruct (bi/ctorinfo-type-idx ci) (bi/ctorinfo-ctor-id ci) args)))))
+  ;; True iff a tail call to fs goes to the function being lowered, by resolved slot rather than by name.
+  (def- self-tail? ((fs FnSig) (env FeEnv)) -> bool (let ((cur (feenv-current env))) (and (not (null cur)) (fx= (fnsig-fn-idx fs) (fnsig-fn-idx cur)))))
   ;; Lower a call to user function fs, which hd names.
   (def- lower-fn-call ((fs FnSig) (hd str) (args (list MirExpr)) (n i64) (env FeEnv) (in-tail bool)) -> ExprRes
-    (if (fx= n (len (fnsig-params fs))) (ExOk (MECall hd (fnsig-fn-idx fs) args in-tail (and in-tail (equal hd (feenv-current-fn env)))))
+    (if (fx= n (len (fnsig-params fs))) (ExOk (MECall hd (fnsig-fn-idx fs) args in-tail (and in-tail (self-tail? fs env))))
       (ExErr (p/AM-ERR-INVALID) (cat "call arity mismatch: " hd))))
-  ;; Lower a call to a constructor, accessor, predicate, or user function in env via O(1) HAMT maps. A function that index-fns
-  ;; marks as unshadowed (SInt) needs only its own lookup.
-  ;; An operator that came after apps could use its name is only tried last, so whatever an app defines under that name wins.
-  (def- lower-call-env ((hd str) (args (list MirExpr)) (n i64) (env FeEnv) (locals (list str)) (in-tail bool)) -> ExprRes
-    (let ((fs (get (feenv-fn-index env) hd)) (ns (feenv-names env)))
-      (if (and (not (null fs)) (match (fnsig-body-sexpr fs) ((sx/SInt _) t) (_ nil))) (lower-fn-call fs hd args n env in-tail)
-        (let ((ci (find-ctor-in ns hd))) (if (not (null ci)) (lower-ctor-ci ci hd args n) (let ((ai (get (names-accs ns) hd)))
-          (if (not (null ai)) (if (fx= n 1) (ExOk (MEStructGet (car args) (bi/accessorinfo-field-idx ai) (bi/accessorinfo-type-idx ai)))
-              (ExErr (p/AM-ERR-INVALID) (cat "accessor expects 1 arg: " hd))) (let ((pi (get (names-preds ns) hd)))
-              (cond ((not (null pi)) (if (fx= n 1) (ExOk (MEStructPred (car args) (bi/predinfo-type-idx pi) (bi/predinfo-ctor-id pi)))
-                       (ExErr (p/AM-ERR-INVALID) (cat "predicate expects 1 arg: " hd))))
-                ((not (null fs)) (lower-fn-call fs hd args n env in-tail))
-                (t (let ((ci2 (find-ctor-in ns (sx/ascii-lower hd)))) (if (null ci2) (lower-late-strop hd args n env locals)
-                     (lower-ctor-ci ci2 hd args n)))))))))))))
+  ;; Lower a call to a constructor, accessor, predicate, or user function in env via O(1) HAMT maps. A function that index-fns marks as
+  ;; unshadowed (SInt) needs only its own lookup, so lower-call handles it; a late operator is tried last, so an app definition wins.
+  (def- lower-call-env ((fs (? FnSig)) (hd str) (args (list MirExpr)) (n i64) (env FeEnv) (locals (list str)) (in-tail bool)) -> ExprRes
+    (let* ((ns (feenv-names env)) (ci (find-ctor-in ns hd)))
+      (if (not (null ci)) (lower-ctor-ci ci hd args n) (let ((ai (get (names-accs ns) hd)))
+        (if (not (null ai)) (if (fx= n 1) (ExOk (MEStructGet (car args) (bi/accessorinfo-field-idx ai) (bi/accessorinfo-type-idx ai)))
+            (ExErr (p/AM-ERR-INVALID) (cat "accessor expects 1 arg: " hd))) (let ((pi (get (names-preds ns) hd)))
+            (cond ((not (null pi)) (if (fx= n 1) (ExOk (MEStructPred (car args) (bi/predinfo-type-idx pi) (bi/predinfo-ctor-id pi)))
+                     (ExErr (p/AM-ERR-INVALID) (cat "predicate expects 1 arg: " hd))))
+              ((not (null fs)) (lower-fn-call fs hd args n env in-tail))
+              (t (let ((ci2 (find-ctor-in ns (sx/ascii-lower hd)))) (if (null ci2) (lower-late-strop hd args n env locals)
+                   (lower-ctor-ci ci2 hd args n)))))))))))
   ;; Lower variadic +, -, * (and mob+/mob-/mob*) with fast 2-arg path and 128-arg nesting cap (out-of-line for Wasm32).
   (def- lower-variadic-arith ((op str) (args (list MirExpr)) (n i64)) -> ExprRes (cond
       ((fx< n 0) (lower-variadic-arith op args 0)) ((fx= n 2) (ExOk (MEBinOp op (car args) (car (cdr args)))))
       ((fx> n 128) (ExErr (p/AM-ERR-INVALID) (cat "variadic " op " exceeds nesting limit (128)")))
-      ((fx= n 1) (ExOk (if (equal op "-") (MEBinOp "-" (MEInt 0) (car args)) (car args))))
-      ((fx= n 0) (cond ((equal op "+") (ExOk (MEInt 0))) ((equal op "*") (ExOk (MEInt 1))) (t (ExErr (p/AM-ERR-INVALID) "- expects >=1 args"))))
+      ((fx= n 1) (ExOk (if (fe-seq? op "-") (MEBinOp "-" (MEInt 0) (car args)) (car args))))
+      ((fx= n 0) (cond ((fe-seq? op "+") (ExOk (MEInt 0))) ((fe-seq? op "*") (ExOk (MEInt 1))) (t (ExErr (p/AM-ERR-INVALID) "- expects >=1 args"))))
       (t (ExOk (fold-binop op (car args) (cdr args))))))
   ;; Type of argument e as far as the front end knows it, else MTAny. Locals are untyped, so only a parameter of the
   ;; current function that no inner binding hides has a type.
   (def- arg-type ((e MirExpr) (env FeEnv) (locals (list str))) -> MirType (match e
-      ((MEVar nm) (let ((fs (get-or (feenv-fn-index env) (feenv-current-fn env) nil))) (if (null fs) (MTAny) (param-type nm (fnsig-params fs) locals))))
+      ((MEVar nm) (let ((fs (feenv-current env))) (if (null fs) (MTAny) (param-type nm (fnsig-params fs) locals))))
       ((MECall nm _ _ _ _) (let ((fs (get-or (feenv-fn-index env) nm nil))) (if (null fs) (MTAny) (fnsig-ret-ty fs))))
       ((MEStructGet _ fidx tidx) (cond ((fx= tidx 32000) (if (fx= fidx 7) (MTStr) (MTI59)))
          (t (match (find-typedef-idx (feenv-types env) tidx) ((res/None) (MTAny))
               ((res/Some td) (let ((fs (mirtypedef-fields td))) (if (fx< fidx (len fs)) (mirfield-ty (nth fidx fs)) (MTAny))))))))
-      ((MEPrim op _) (cond ((equal op "vec") (MTVec (MTAny)))
-         ((sx/str-in-list? op (list "vec-len" "mob-min" "mob-max" "mob-abs" "mob-clamp")) (MTI59))
-         ((sx/str-in-list? op (list "nilp" "pairp" "vecp" "strp" "intp" "structp")) (MTBool)) (t (MTAny))))
-      ((MENot _) (MTBool)) ((MEStructPred _ _ _) (MTBool)) (_ (infer-expr-type e (feenv-types env)))))
+      ((MEPrim op _) (case op (("vec") (MTVec (MTAny)))
+         (("vec-len" "mob-min" "mob-max" "mob-abs" "mob-clamp") (MTI59))
+         (("nilp" "pairp" "vecp" "strp" "intp" "structp") (MTBool)) (else (MTAny))))
+      ((or (MENot _) (MEStructPred _ _ _)) (MTBool)) (_ (infer-expr-type e (feenv-types env)))))
   ;; Declared type of parameter nm, or MTAny when it is no parameter or an inner binding of that name hides it.
   (def- param-type ((nm str) (ps (list MirParam)) (locals (list str))) -> MirType (cond ((null ps) (MTAny))
-      ((not (equal (mirparam-name (car ps)) nm)) (param-type nm (cdr ps) locals))
+      ((not (fe-seq? (mirparam-name (car ps)) nm)) (param-type nm (cdr ps) locals))
       ((sx/str-in-list? nm (rest-after nm locals)) (MTAny)) (t (mirparam-ty (car ps)))))
   ;; The names after the first nm in xs.
   (def- rest-after ((nm str) (xs (list str))) -> (list str)
-    (cond ((null xs) nil) ((equal (car xs) nm) (cdr xs)) (t (rest-after nm (cdr xs)))))
+    (cond ((null xs) nil) ((fe-seq? (car xs) nm) (cdr xs)) (t (rest-after nm (cdr xs)))))
   ;; Source spelling of a type in a diagnostic.
   (def- type-label ((ty MirType)) -> str (match ty ((MTNil) "nil") ((MTBool) "bool") ((MTI59) "i64") ((MTStr) "str") ((MTVNode) "VNode")
       ((MTStyle) "Style") ((MTEffect) "Effect") ((MTEvent) "Event") ((MTAmstVal) "AmstVal") ((MTViewTree) "ViewTree")
@@ -697,50 +696,68 @@
           (cat hd " argument " (str i) " (" (car (car want)) ") must be " (type-label w) ", got " (type-label ty))))))
   ;; MIR operation, and names and types of the arguments, of a string operator whose name an app may define itself, or nil.
   (def- late-strop ((hd str)) -> (? (pair str (list (pair str MirType))))
-    (cond ((equal hd "str-starts-with?") (cons "starts-with" (list (cons "text" (MTStr)) (cons "prefix" (MTStr)))))
-      ((equal hd "str-slice-floor") (cons "slice-floor" (list (cons "text" (MTStr)) (cons "start" (MTI59)) (cons "end" (MTI59))))) (t nil)))
+    (cond ((fe-seq? hd "str-starts-with?") (cons "starts-with" (list (cons "text" (MTStr)) (cons "prefix" (MTStr)))))
+      ((fe-seq? hd "str-slice-floor") (cons "slice-floor" (list (cons "text" (MTStr)) (cons "start" (MTI59)) (cons "end" (MTI59))))) (t nil)))
   ;; Lower a call that names nothing the app defines: a late string operator, or an error.
   (def- lower-late-strop ((hd str) (args (list MirExpr)) (n i64) (env FeEnv) (locals (list str))) -> ExprRes
     (let ((op (late-strop hd)))
       (cond ((null op) (ExErr (p/AM-ERR-INVALID) (cat "unknown function or operator: " hd)))
         ((not (fx= n (len (cdr op)))) (ex-arity hd (str (len (cdr op)))))
         (t (let ((e (args-type-error hd 1 args (cdr op) env locals)))
-             (if (equal e "") (ExOk (MEStrOp (car op) args)) (ExErr (p/AM-ERR-INVALID) e)))))))
-  ;; Reverse a 1..3-element MirExpr list inline before falling back to rt_b_reverse, returning (values reversed len).
-  (def- rev-mir-len ((xs (list MirExpr))) -> (values (list MirExpr) i64) (if (null xs) (values nil 0) (let ((r1 (cdr xs))) (if (null r1) (values xs 1)
-          (let ((r2 (cdr r1))) (if (null r2) (values (cons (car r1) (cons (car xs) nil)) 2)
-              (let ((r3 (cdr r2))) (if (null r3) (values (cons (car r2) (cons (car r1) (cons (car xs) nil))) 3)
-                  (let ((rv (reverse xs))) (values rv (len rv)))))))))))
-  ;; Lower a call form (hd args...) with precomputed arg count n and single-fallback dispatch (zero rt_b_length on 0..3 args!).
-  (def- lower-call ((hd str) (args (list MirExpr)) (n i64) (env FeEnv) (locals (list str)) (in-tail bool)) -> ExprRes (let ((nh (len hd)))
-      (cond ((and (fx= nh 1) (let ((b (byte hd 0))) (or (fx= b 43) (fx= b 45) (fx= b 42))))
-         (lower-variadic-arith hd args n)) ((and (fx= nh 1) (let ((b (byte hd 0))) (or (fx= b 62) (fx= b 60) (fx= b 61))))
-         (if (fx= n 2) (ExOk (MEBinOp hd (car args) (car (cdr args)))) (ex-arity hd "2"))) ((or (equal hd "mob+") (equal hd "mob-") (equal hd "mob*"))
-         (lower-variadic-arith (sub hd 3 4) args n)) ((equal hd "!=")
-         (if (fx= n 2) (ExOk (MENot (MEBinOp "=" (car args) (car (cdr args))))) (ex-arity "!=" "2"))) ((equal hd "not")
-         (if (fx= n 1) (ExOk (MENot (car args))) (ExErr (p/AM-ERR-INVALID) "not expects 1 arg"))) ((equal hd "str-cat")
-         (cond ((fx> n 128) (ExErr (p/AM-ERR-INVALID) "variadic str-cat exceeds nesting limit (128)"))
-               ((fx= n 0) (ExOk (MEStr ""))) ((fx= n 1) (ExOk (car args))) (t (ExOk (fold-str-cat (car args) (cdr args)))))) ((equal hd "int->str")
-         (if (fx= n 1) (ExOk (MEStrOp "from-int" args)) (ExErr (p/AM-ERR-INVALID) "int->str expects 1 arg")))
-        ((equal hd "vec") (ExOk (MEPrim "vec" args))) ((equal hd "list")
-         (if (fx> n 128) (ExErr (p/AM-ERR-INVALID) "list literal exceeds nesting limit (128)") (ExOk (build-cons-list args)))) ((equal hd "ev-kind")
-         (if (fx= n 1) (ExOk (MEBinOp "bit-and" (MEStructGet (car args) 255 32000) (MEInt 65535)))
-           (ExErr (p/AM-ERR-INVALID) "ev-kind expects 1 arg"))) ((bi/ui-ctor? hd) (lower-ui-ctor hd args n locals))
-        (t (match (bi/binop-fixed2-spec hd) ((res/Some sp) (if (fx= n 2) (ExOk (MEBinOp (bi/opspec-op sp) (car args) (car (cdr args))))
+             (if (fx= (len e) 0) (ExOk (MEStrOp (car op) args)) (ExErr (p/AM-ERR-INVALID) e)))))))
+  ;; Reverse a MirExpr list onto acc with a typed tail loop, returning (values reversed len).
+  (def- rev-mir-len ((xs (list MirExpr)) (acc (list MirExpr)) (n i64)) -> (values (list MirExpr) i64)
+    (if (null xs) (values acc n) (rev-mir-len (cdr xs) (cons (car xs) acc) (fx+ n 1))))
+  ;; Lower a call form (hd args...) with precomputed arg count n. A function that index-fns marks as unshadowed
+  ;; (SInt) needs only its own lookup, and the string case sends a builtin head straight to its arm.
+  (def- lower-call ((hd str) (args (list MirExpr)) (n i64) (env FeEnv) (locals (list str)) (in-tail bool)) -> ExprRes
+    (let ((fs (get (feenv-fn-index env) hd)))
+      (if (and (not (null fs)) (match (fnsig-body-sexpr fs) ((sx/SInt _) t) (_ nil))) (lower-fn-call fs hd args n env in-tail)
+    (case hd (("+" "-" "*") (lower-variadic-arith hd args n))
+      ((">" "<" "=") (if (fx= n 2) (ExOk (MEBinOp hd (car args) (car (cdr args)))) (ex-arity hd "2")))
+      (("mob+" "mob-" "mob*") (lower-variadic-arith (sub hd 3 4) args n))
+      (("!=") (if (fx= n 2) (ExOk (MENot (MEBinOp "=" (car args) (car (cdr args))))) (ex-arity "!=" "2")))
+      (("not") (if (fx= n 1) (ExOk (MENot (car args))) (ExErr (p/AM-ERR-INVALID) "not expects 1 arg")))
+      (("str-cat") (cond ((fx> n 128) (ExErr (p/AM-ERR-INVALID) "variadic str-cat exceeds nesting limit (128)"))
+               ((fx= n 0) (ExOk (MEStr ""))) ((fx= n 1) (ExOk (car args))) (t (ExOk (fold-str-cat (car args) (cdr args))))))
+      (("int->str") (if (fx= n 1) (ExOk (MEStrOp "from-int" args)) (ExErr (p/AM-ERR-INVALID) "int->str expects 1 arg")))
+      (("vec") (ExOk (MEPrim "vec" args)))
+      (("list") (if (fx> n 128) (ExErr (p/AM-ERR-INVALID) "list literal exceeds nesting limit (128)") (ExOk (build-cons-list args))))
+      (("ev-kind") (if (fx= n 1) (ExOk (MEBinOp "bit-and" (MEStructGet (car args) 255 32000) (MEInt 65535)))
+           (ExErr (p/AM-ERR-INVALID) "ev-kind expects 1 arg")))
+      (else (if (bi/ui-ctor? hd) (lower-ui-ctor hd args n locals)
+        (match (bi/binop-fixed2-spec hd) ((res/Some sp) (if (fx= n 2) (ExOk (MEBinOp (bi/opspec-op sp) (car args) (car (cdr args))))
               (ExErr (p/AM-ERR-INVALID) (bi/opspec-err sp)))) ((res/None) (match (bi/strop-fixed-spec hd) ((res/Some sp)
                (if (fx= n (bi/opspec-arity sp)) (ExOk (MEStrOp (bi/opspec-op sp) args)) (ExErr (p/AM-ERR-INVALID) (bi/opspec-err sp))))
               ((res/None) (match (bi/prim-fixed-spec hd) ((res/Some sp) (if (fx= n (bi/opspec-arity sp)) (ExOk (MEPrim (bi/opspec-op sp) args))
-                    (ExErr (p/AM-ERR-INVALID) (bi/opspec-err sp)))) ((res/None) (lower-call-env hd args n env locals in-tail)))))))))))
+                    (ExErr (p/AM-ERR-INVALID) (bi/opspec-err sp)))) ((res/None) (lower-call-env fs hd args n env locals in-tail)))))))))))))
   ;; Finish an LfList continuation once all element expressions have been lowered.
   (def- finish-list ((kind i64) (hd str) (es (list MirExpr)) (n i64) (env FeEnv) (locals (list str)) (in-tail bool) (stk (list LowFrame))) -> LowStep
-    (cond ((fx= kind 0) (LsRet (MEPrim "vec" es) stk)) ((fx= kind 1) (LsRet (MEAnd es) stk)) ((fx= kind 2) (LsRet (MEOr es) stk))
-      (t (match (lower-call hd es n env locals in-tail) ((ExErr c m) (LsErr c m)) ((ExOk me) (LsRet me stk))))))
-  ;; Schedule a list of argument expressions (SVec=0, and=1, or=2, call=3), draining leading fast args with zero LfList frames.
+    (case kind ((0) (LsRet (MEPrim "vec" es) stk)) ((1) (LsRet (MEAnd es) stk)) ((2) (LsRet (MEOr es) stk))
+      (else (match (lower-call hd es n env locals in-tail) ((ExErr c m) (LsErr c m)) ((ExOk me) (LsRet me stk))))))
+  ;; Schedule a list of argument expressions (SVec=0, and=1, or=2, call=3), draining its arguments on the fast path.
   (def- start-list ((kind i64) (hd str) (es (list sx/SExpr)) (env FeEnv) (locals (list str)) (in-tail bool) (stk (list LowFrame))) -> LowStep
-    (if (null es) (finish-list kind hd nil 0 env locals in-tail stk)
-      (bind ((rem (list sx/SExpr)) (acc (list MirExpr))) (drain-fast-args es nil locals env) (if (null rem)
-          (bind ((rev (list MirExpr)) (n i64)) (rev-mir-len acc) (finish-list kind hd rev n env locals in-tail stk))
-          (LsSlow (car rem) locals nil (cons (LfList kind hd (cdr rem) acc locals in-tail) stk))))))
+    (if (null es) (finish-list kind hd nil 0 env locals in-tail stk) (drain-fast-args es nil locals env kind hd in-tail stk)))
+  ;; Kind of a call head: 1 and, 2 or, 3 if, 4 cond, 5 case, 6 let*, 7 let, 8 lambda/fn, 9 match, 10 progn,
+  ;; 11 defmacro, 12 forbidden map op, 13 forbidden effect op, 14 forbidden float op, 15 a container UI
+  ;; constructor, and 0 for every ordinary call. The full machine and the fast path share this one table, so the
+  ;; fast path can't quietly accept a head the machine would reject, and neither walks the forbidden-op tables.
+  ;; The names, grouped by length so an ordinary head only meets the names it could be, spell out exactly the
+  ;; forbidden names in touch.fe_builtins. Containers keep the machine route, which still drains their
+  ;; children on the fast path. The guard keeps this one copy of the table out of line.
+  (def- head-kind ((hd str) (guard i64)) -> i64 (if (fx< guard 0) (head-kind hd 0) (case (len hd)
+      ((2) (case hd (("or") 2) (("if") 3) (("fn") 8) (else 0)))
+      ((3) (case hd (("and") 1) (("let") 7) (("map" "put" "get" "has" "del") 12) (("say") 13) (else 0)))
+      ((4) (case hd (("cond") 4) (("case") 5) (("let*") 6) (("send" "recv" "exit" "eval") 13) (("f64+" "f64-" "f64*" "f64/" "f64=" "f64<" "f64>") 14) (else 0)))
+      ((5) (case hd (("match") 9) (("progn") 10) (("print" "spawn" "error") 13) (("f64<=" "f64>=" "float") 14) (("v-box") 15) (else 0)))
+      ((6) (case hd (("lambda") 8) (("xa-try") 13) (("to-f64") 14) (("v-node") 15) (else 0)))
+      ((7) (case hd (("map-get" "map-put" "map-set" "map-has" "map-del" "map-len") 12) (("println") 13) (("f64-abs") 14) (else 0)))
+      ((8) (case hd (("defmacro") 11) (("make-map" "map-keys" "map-vals") 12) (("sys-exec" "sleep-ms" "jit-eval") 13) (("f64-sqrt" "f64-ceil") 14) (("v-vstack" "v-hstack" "v-zstack") 15) (else 0)))
+      ((9) (case hd (("read-file") 13) (("f64-floor") 14) (("view-tree") 15) (else 0)))
+      ((10) (case hd (("write-file" "tcp-listen") 13) (else 0)))
+      ((11) (case hd (("tcp-connect") 13) (("v-lazy-list") 15) (else 0)))
+      ((13) (case hd (("v-scroll-view") 15) (else 0)))
+      (else 0))))
   ;; Non-recursive evaluation step for one SExpr in the Touch Pure Profile lowering machine.
   (def- lower-eval ((e sx/SExpr) (env FeEnv) (locals (list str)) (in-tail bool) (stk (list LowFrame))) -> LowStep (match e
       ((sx/SNil) (LsRet (MENil) stk)) ((sx/SBool v) (LsRet (MEBool v) stk))
@@ -753,20 +770,19 @@
        (cond ((sx/effect-tag? nm) (LsErr (p/AM-ERR-CAP-DENIED) (cat "effect tag forbidden: " nm)))
          ((sx/str-in-list? nm locals) (LsRet (MEVar nm) stk)) (t (LsErr (p/AM-ERR-INVALID) (cat "unbound variable: " nm)))))
       ((sx/SList items) (if (null items) (LsRet (MENil) stk) (match (car items)
-           ((sx/SSym hd) (case (if (fx> (len hd) 0) (byte hd 0) 0) (105 (if (equal hd "if") (let ((r1 (cdr items))) (if (or (null r1) (null (cdr r1)))
+           ((sx/SSym hd) (let ((r1 (cdr items))) (case (head-kind hd 0)
+              ((3) (if (or (null r1) (null (cdr r1)))
                      (LsErr (p/AM-ERR-INVALID) "if expects 2 or 3 arguments") (let* ((r2 (cdr r1)) (r3 (cdr r2)))
                        (if (and (pairp r3) (pairp (cdr r3))) (LsErr (p/AM-ERR-INVALID) "if expects 2 or 3 arguments")
                          (LsEval (car r1) locals nil (cons (LfIfCond (car r2) (if (null r3) nil (car r3)) locals in-tail) stk))))))
-                 (start-list 3 hd (cdr items) env locals in-tail stk))) (99 (cond ((equal hd "cond") (step-cond (cdr items) locals in-tail 0 nil stk))
-                 ((equal hd "case") (let ((r1 (cdr items)))
-                    (if (or (null r1) (null (cdr r1))) (LsErr (p/AM-ERR-INVALID) "case requires scrutinee and arms")
-                      (LsEval (car r1) locals nil (cons (LfCaseSc (cdr r1) locals in-tail) stk)))))
-                 (t (start-list 3 hd (cdr items) env locals in-tail stk)))) (108 (cond ((equal hd "let*")
-                  (let ((r1 (cdr items))) (if (or (null r1) (null (cdr r1))) (LsErr (p/AM-ERR-INVALID) "let* requires bindings and body")
+              ((4) (step-cond r1 locals in-tail 0 nil stk))
+              ((5) (if (or (null r1) (null (cdr r1))) (LsErr (p/AM-ERR-INVALID) "case requires scrutinee and arms")
+                      (LsEval (car r1) locals nil (cons (LfCaseSc (cdr r1) locals in-tail) stk))))
+              ((6) (if (or (null r1) (null (cdr r1))) (LsErr (p/AM-ERR-INVALID) "let* requires bindings and body")
                       (match (car r1) ((sx/SNil) (step-body (cdr r1) locals in-tail stk))
                         ((sx/SList bs) (step-let-star bs (cdr r1) locals in-tail nil stk env))
-                        (_ (LsErr (p/AM-ERR-INVALID) "let* bindings must be a list")))))) ((equal hd "let")
-                  (let ((r1 (cdr items))) (if (or (null r1) (null (cdr r1))) (LsErr (p/AM-ERR-INVALID) "let requires bindings and body")
+                        (_ (LsErr (p/AM-ERR-INVALID) "let* bindings must be a list")))))
+              ((7) (if (or (null r1) (null (cdr r1))) (LsErr (p/AM-ERR-INVALID) "let requires bindings and body")
                       (match (car r1) ((sx/SNil) (step-body (cdr r1) locals in-tail stk)) ((sx/SList bs) (if (and (pairp bs) (null (cdr bs)))
                            (match (car bs) ((sx/SList pr) (if (and (pairp pr) (pairp (cdr pr)) (null (cdr (cdr pr)))) (match (car pr)
                                   ((sx/SSym vnm) (match (sx/check-user-ident "let binding" vnm) ((res/Some msg) (LsErr (p/AM-ERR-INVALID) msg))
@@ -775,32 +791,17 @@
                                 (step-let-par bs (cdr r1) locals locals in-tail 0 nil nil stk)))
                              (_ (step-let-par bs (cdr r1) locals locals in-tail 0 nil nil stk)))
                            (step-let-par bs (cdr r1) locals locals in-tail 0 nil nil stk)))
-                        (_ (LsErr (p/AM-ERR-INVALID) "let bindings must be a list"))))))
-                 ((equal hd "lambda") (LsErr (p/AM-ERR-INVALID) "closures/lambdas are forbidden in Touch Pure Profile"))
-                 (t (start-list 3 hd (cdr items) env locals in-tail stk)))) (109 (cond ((equal hd "match")
-                  (let ((r1 (cdr items))) (if (or (null r1) (null (cdr r1))) (LsErr (p/AM-ERR-INVALID) "match requires scrutinee and arms")
-                      (LsEval (car r1) locals nil (cons (LfMatchSc (cdr r1) locals in-tail) stk)))))
-                 ((bi/forbidden-map-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Touch Pure Profile: " hd)))
-                 (t (start-list 3 hd (cdr items) env locals in-tail stk)))) (97
-               (if (equal hd "and") (start-list 1 "" (cdr items) env locals nil stk) (start-list 3 hd (cdr items) env locals in-tail stk)))
-              (111 (if (equal hd "or") (start-list 2 "" (cdr items) env locals nil stk) (start-list 3 hd (cdr items) env locals in-tail stk))) (112
-               (cond ((equal hd "progn") (step-body (cdr items) locals in-tail stk))
-                 ((bi/forbidden-map-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Touch Pure Profile: " hd)))
-                 ((bi/forbidden-effect-op? hd) (LsErr (p/AM-ERR-CAP-DENIED) (cat "effectful op forbidden in Touch Pure Profile: " hd)))
-                 (t (start-list 3 hd (cdr items) env locals in-tail stk)))) (102
-               (cond ((equal hd "fn") (LsErr (p/AM-ERR-INVALID) "closures/lambdas are forbidden in Touch Pure Profile"))
-                 ((bi/forbidden-float-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "float op forbidden in Touch Pure Profile: " hd)))
-                 (t (start-list 3 hd (cdr items) env locals in-tail stk)))) (100
-               (cond ((equal hd "defmacro") (LsErr (p/AM-ERR-INVALID) "defmacro is forbidden in Touch Pure Profile"))
-                 ((bi/forbidden-map-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Touch Pure Profile: " hd)))
-                 (t (start-list 3 hd (cdr items) env locals in-tail stk)))) ((103 104)
-               (if (bi/forbidden-map-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Touch Pure Profile: " hd))
-                 (start-list 3 hd (cdr items) env locals in-tail stk))) (116
-               (cond ((bi/forbidden-float-op? hd) (LsErr (p/AM-ERR-INVALID) (cat "float op forbidden in Touch Pure Profile: " hd)))
-                 ((bi/forbidden-effect-op? hd) (LsErr (p/AM-ERR-CAP-DENIED) (cat "effectful op forbidden in Touch Pure Profile: " hd)))
-                 (t (start-list 3 hd (cdr items) env locals in-tail stk)))) ((115 119 114 120 101 106)
-               (if (bi/forbidden-effect-op? hd) (LsErr (p/AM-ERR-CAP-DENIED) (cat "effectful op forbidden in Touch Pure Profile: " hd))
-                 (start-list 3 hd (cdr items) env locals in-tail stk))) (else (start-list 3 hd (cdr items) env locals in-tail stk))))
+                        (_ (LsErr (p/AM-ERR-INVALID) "let bindings must be a list")))))
+              ((8) (LsErr (p/AM-ERR-INVALID) "closures/lambdas are forbidden in Touch Pure Profile"))
+              ((9) (if (or (null r1) (null (cdr r1))) (LsErr (p/AM-ERR-INVALID) "match requires scrutinee and arms")
+                      (LsEval (car r1) locals nil (cons (LfMatchSc (cdr r1) locals in-tail) stk))))
+              ((1) (start-list 1 "" r1 env locals nil stk)) ((2) (start-list 2 "" r1 env locals nil stk))
+              ((10) (step-body r1 locals in-tail stk))
+              ((11) (LsErr (p/AM-ERR-INVALID) "defmacro is forbidden in Touch Pure Profile"))
+              ((12) (LsErr (p/AM-ERR-INVALID) (cat "unordered map op forbidden in Touch Pure Profile: " hd)))
+              ((13) (LsErr (p/AM-ERR-CAP-DENIED) (cat "effectful op forbidden in Touch Pure Profile: " hd)))
+              ((14) (LsErr (p/AM-ERR-INVALID) (cat "float op forbidden in Touch Pure Profile: " hd)))
+              (else (start-list 3 hd r1 env locals in-tail stk)))))
            (_ (LsErr (p/AM-ERR-INVALID) "dynamic/higher-order call head forbidden in Touch Pure Profile")))))))
   ;; Cold continuation-frame application step for frames not handled inline by lower-loop.
   (def- lower-apply ((f LowFrame) (m MirExpr) (rest (list LowFrame)) (env FeEnv)) -> LowStep (match f
@@ -817,7 +818,7 @@
       ((LfCondFold acc) (LsRet (fold-cond-ifs acc m) rest))
       ((LfCaseSc arms locals in-tail) (step-case-arm m arms locals in-tail nil (MENil) nil rest)) ((LfCaseArm sc key rem locals in-tail acc def-e)
        (match key ((sx/SBool tv) (if tv (step-case-arm sc rem locals in-tail acc m t rest) (LsErr (p/AM-ERR-INVALID) "invalid false key in case")))
-         ((sx/SSym s) (if (or (equal s "else") (equal s "_")) (step-case-arm sc rem locals in-tail acc m t rest)
+         ((sx/SSym s) (if (or (fe-seq? s "else") (fe-seq? s "_")) (step-case-arm sc rem locals in-tail acc m t rest)
             (LsErr (p/AM-ERR-INVALID) (cat "case key must be integer or t: " s))))
          ((sx/SInt k) (step-case-arm sc rem locals in-tail (cons (make-mircasearm (list k) m) acc) def-e nil rest)) ((sx/SList ks)
           (match (sx/parse-case-keys ks nil) ((res/Err e) (LsErr (p/AM-ERR-INVALID) e))
@@ -832,33 +833,28 @@
       (let ((k (car xs))) (if (and (fx= (len k) n) (or (fx= n 0) (and (fx= (byte k 0) b0) (string-eq-at k 0 nm)))) t (local-has-go? nm n b0 (cdr xs))))))
   (def- local-has? ((nm str) (xs (list str))) -> bool
     (and (pairp xs) (or (local-eq? nm xs) (let ((n (len nm))) (local-has-go? nm n (if (fx> n 0) (byte nm 0) 0) xs)))))
-  ;; Fast [a-z][a-z0-9-]* identifier check (guarantees valid 1..255 user ident with zero Option alloc, handles t1..t30/btn-ok).
-  (def- lower-ident-ok? ((s str) (i i64) (n i64)) -> bool (if (fx>= i n) t
-      (let ((b (byte s i))) (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx> i 0) (or (and (fx>= b 48) (fx<= b 57)) (fx= b 45)))) (lower-ident-ok? s (fx+ i 1) n) nil))))
   ;; Typed string leaf lowerer with inline 8..16B pure-ASCII SWAR fast path (zero out-of-line bytes-find-non-ascii on short strings!).
   (def- try-lower-str ((s str)) -> (? MirExpr) (let ((n (len s)) (m8 (u64-or (u64-shl 2155905152 32) 2155905152)))
       (if (or (fx= n 0) (and (fx>= n 8) (fx<= n 16) (u64= (u64-and (u64-or (bytes-u64-at s 0) (bytes-u64-at s (fx- n 8))) m8) 0))
               (fx= (bytes-find-non-ascii s 0) n) (c/utf8-valid? s)) (MEStr s) nil)))
   ;; Lower a simple leaf SExpr (SSym, SInt, SStr) without stack traffic; returns nil if non-leaf or invalid.
   (def- try-lower-leaf ((e sx/SExpr) (locals (list str))) -> (? MirExpr) (match e
+      ((sx/SNil) (MENil)) ((sx/SBool v) (MEBool v))
       ((sx/SSym nm) (if (local-has? nm locals) (MEVar nm) nil))
       ((sx/SInt v) (if (and (fx>= v -288230376151711744) (fx<= v 288230376151711743)) (MEInt v) nil)) ((sx/SStr s) (try-lower-str s)) (_ nil)))
-  ;; Lower a list of leaf SExprs (e.g. 17/18-arg make-style) directly into (values source-order-mir count), or (values nil -1) on non-leaf.
-  (def- lower-leaf-args ((xs (list sx/SExpr)) (locals (list str)) (n i64) (acc (list MirExpr))) -> (values (list MirExpr) i64)
-    (if (null xs) (values (reverse acc) n) (match (car xs) ((sx/SInt v) (if (and (fx>= v -288230376151711744) (fx<= v 288230376151711743))
+  ;; Lower the leaf prefix of xs (e.g. make-style) into (values reversed-mir count remaining-tail); the tail is nil when xs is all leaves.
+  (def- lower-leaf-args ((xs (list sx/SExpr)) (locals (list str)) (n i64) (acc (list MirExpr))) -> (values (list MirExpr) i64 (list sx/SExpr))
+    (if (null xs) (values acc n nil) (match (car xs) ((sx/SInt v) (if (and (fx>= v -288230376151711744) (fx<= v 288230376151711743))
            (let ((r1 (cdr xs)) (a1 (cons (MEInt v) acc))) (if (pairp r1) (match (car r1) ((sx/SInt v2)
                   (if (and (fx>= v2 -288230376151711744) (fx<= v2 288230376151711743))
-                    (lower-leaf-args (cdr r1) locals (fx+ n 2) (cons (MEInt v2) a1)) (values nil -1)))
-                 (_ (lower-leaf-args r1 locals (fx+ n 1) a1))) (values (reverse a1) (fx+ n 1)))) (values nil -1)))
-        (e0 (let ((m (try-lower-leaf e0 locals))) (if (null m) (values nil -1) (lower-leaf-args (cdr xs) locals (fx+ n 1) (cons m acc))))))))
-  ;; Zero-alloc space-delimited token lookup in a padded static word list (`" ... "`), O(1) stack on Wasm32.
-  (def- in-word-list? ((wl str) (w str) (pos i64)) -> bool (let ((idx (string-find wl w pos))) (cond ((fx< idx 0) nil)
-        ((and (fx> idx 0) (fx= (byte wl (fx- idx 1)) 32) (fx= (byte wl (fx+ idx (len w))) 32)) t) (t (in-word-list? wl w (fx+ idx 1))))))
+                    (lower-leaf-args (cdr r1) locals (fx+ n 2) (cons (MEInt v2) a1)) (values a1 (fx+ n 1) r1)))
+                 (_ (lower-leaf-args r1 locals (fx+ n 1) a1))) (values a1 (fx+ n 1) nil))) (values acc n xs)))
+        (e0 (let ((m (try-lower-leaf e0 locals))) (if (null m) (values acc n xs) (lower-leaf-args (cdr xs) locals (fx+ n 1) (cons m acc))))))))
   ;; True iff >=2-char user function name hd is NOT shadowed by any special form, forbidden op, builtin, ctor, accessor, or pred.
   (def- fast-call-unshadowed? ((hd str) (env FeEnv)) -> bool
     (and (null (find-ctor-in (feenv-names env) hd)) (null (get (names-accs (feenv-names env)) hd)) (null (get (names-preds (feenv-names env)) hd))
-         (not (in-word-list? " != and cond case defmacro ev-kind fn if int->str let let* lambda list match mob+ mob- mob* not or progn str-cat vec " hd 0))
-         (not (bi/forbidden-map-op? hd)) (not (bi/forbidden-effect-op? hd)) (not (bi/forbidden-float-op? hd))
+         (fx= (head-kind hd 0) 0)
+         (case hd (("!=" "ev-kind" "int->str" "list" "mob+" "mob-" "mob*" "not" "str-cat" "vec") nil) (else t))
          (not (bi/ui-ctor? hd)) (res/none-p (bi/binop-fixed2-spec hd)) (res/none-p (bi/strop-fixed-spec hd)) (res/none-p (bi/prim-fixed-spec hd))))
   ;; Typed string length helper (inlined -> zero polymorphic rt_b_len under non-strict callers).
   (def- fe-slen ((s str)) -> i64 (len s))
@@ -872,85 +868,119 @@
   (def- fe-su56 ((s str) (i i64)) -> i64 (bytes-u56-at s i))
   ;; Typed exact string equality helper (zero polymorphic rt_b_equal).
   (def- fe-seq? ((a str) (b str)) -> bool (and (fx= (len a) (len b)) (string-eq-at a 0 b)))
-  ;; Single self-recursive O(1)-stack (depth <= 6) fast-path lowerer (in-tail packed in bit 0 of dt; 0 rt_b_len, 0 rt_b_char_code_at, 0 rt_b_equal!).
-  (def- try-lower-fast-d ((e sx/SExpr) (locals (list str)) (env FeEnv) (cur-fn str) (dt i64)) -> (? MirExpr) (match e
-      ((sx/SList items) (let ((depth (fxshr dt 1))) (if (or (fx<= depth 0) (null items)) nil (match (car items)
-             ((sx/SSym hd) (let ((t1 (cdr items)) (nh (fe-slen hd)) (d1n (fxshl (fx- depth 1) 1)) (in-tail (not (fx= (fxand dt 1) 0))))
-                (cond ((fx= nh 0) nil) ((fx= nh 1) (let ((d (fx- (fe-sbyte hd 0) 42)))
-                     (if (and (pairp t1) (pairp (cdr t1)) (null (cdr (cdr t1))) (fx>= d 0) (fx<= d 20) (not (fx= (fxand (fxshr 1835019 d) 1) 0)))
-                       (let ((m1 (try-lower-leaf (car t1) locals))) (if (null m1) nil (let* ((a2 (car (cdr t1))) (l2 (try-lower-leaf a2 locals))
-                                  (m2 (if (not (null l2)) l2 (try-lower-fast-d a2 locals env cur-fn d1n)))) (if (null m2) nil (MEBinOp hd m1 m2)))))
-                       nil))) ((null t1) (if (and (fx= nh 13) (fx= (fe-su32 hd 0) 1634100580) (fx= (fe-su32 hd 4) 762604661)
-                            (fx= (fe-su56 hd 6) 28548241548324212)) (MENil) nil)) ((null (cdr t1))
-                   (if (and (fx= nh 8) (fx= (fe-su32 hd 0) 762605161) (fx= (fe-su32 hd 4) 1920234302))
-                     (let* ((a1 (car t1)) (l1 (try-lower-leaf a1 locals)) (m1 (if (not (null l1)) l1 (try-lower-fast-d a1 locals env cur-fn d1n))))
-                       (if (null m1) nil (MEStrOp "from-int" (list m1)))) (let ((ai (get (names-accs (feenv-names env)) hd)))
-                       (if (null ai) nil (let ((m1 (try-lower-leaf (car t1) locals))) (if (null m1) nil (MEStructGet m1 (bi/accessorinfo-field-idx ai) (bi/accessorinfo-type-idx ai))))))))
-                  ((null (cdr (cdr t1))) (cond ((and (fx= nh 2) (fx= (fe-sbyte hd 1) 61) (let ((b0 (fe-sbyte hd 0))) (or (fx= b0 62) (fx= b0 60))))
-                      (let ((m1 (try-lower-leaf (car t1) locals))) (if (null m1) nil (let ((m2 (try-lower-leaf (car (cdr t1)) locals))) (if (null m2) nil (MEBinOp hd m1 m2))))))
-                     ((and (fx= nh 3) (fx= (fe-su16 hd 0) 25974) (fx= (fe-sbyte hd 2) 99))
-                      (let ((m1 (try-lower-fast-d (car t1) locals env cur-fn d1n))) (if (null m1) nil (let ((m2 (try-lower-fast-d (car (cdr t1)) locals env cur-fn d1n))) (if (null m2) nil (MEPrim "vec" (list m1 m2)))))))
-                     ;; At most two levels of these: a deeper try would repeat too much work when it fails.
-                     ((or (equal hd "vec-get") (equal hd "make-prop") (equal hd "make-bind") (equal hd "cons"))
-                      (let* ((d3 (fx- d1n 4)) (m1 (try-lower-fast-d (car t1) locals env cur-fn d3))) (if (null m1) nil
-                          (let ((m2 (try-lower-fast-d (car (cdr t1)) locals env cur-fn d3)))
-                            (if (null m2) nil (MEPrim (if (fx= nh 7) hd "cons") (list m1 m2)))))))
-                     (t (let ((fs (get (feenv-fn-index env) hd)))
-                          (if (and (not (null fs)) (match (fnsig-body-sexpr fs) ((sx/SInt ar) (fx= ar 2)) (_ nil)))
-                            (let ((m1 (try-lower-fast-d (car t1) locals env cur-fn d1n))) (if (null m1) nil
-                                (let ((m2 (try-lower-fast-d (car (cdr t1)) locals env cur-fn d1n)))
-                                  (if (null m2) nil (MECall hd (fnsig-fn-idx fs) (list m1 m2) in-tail (and in-tail (fe-seq? hd cur-fn))))))) nil)))))
-                  ((null (cdr (cdr (cdr t1)))) (let ((b0 (fe-sbyte hd 0)) (r2 (cdr t1))) (case b0
-                       ((105) (if (and (fx= nh 2) (fx= (fe-sbyte hd 1) 102))
-                          (let ((mc (try-lower-fast-d (car t1) locals env cur-fn d1n)) (d1t (fxor d1n (fxand dt 1)))) (if (null mc) nil
-                              (let* ((ta (car r2)) (tl (try-lower-leaf ta locals)) (mt (if (not (null tl)) tl (try-lower-fast-d ta locals env cur-fn d1t))))
-                                (if (null mt) nil (let* ((ea (car (cdr r2))) (el (try-lower-leaf ea locals)) (me (if (not (null el)) el (try-lower-fast-d ea locals env cur-fn d1t))))
-                                    (if (null me) nil (MEIf mc mt me))))))) nil))
-                       ((118) (cond ((and (fx= nh 6) (fx= (fe-su32 hd 0) 1702112630) (fx= (fe-su16 hd 4) 29816))
-                            (let ((m0 (try-lower-leaf (car t1) locals))) (if (null m0) nil
-                              (let* ((sa (car r2)) (m1 (match sa ((sx/SList si) (if (and (pairp si) (null (cdr si)))
-                                         (match (car si) ((sx/SSym sh) (if (and (fx= (fe-slen sh) 13) (fx= (fe-su32 sh 0) 1634100580) (fx= (fe-su32 sh 4) 762604661) (fx= (fe-su56 sh 6) 28548241548324212)) (MENil) (try-lower-fast-d sa locals env cur-fn d1n))) (_ nil))
-                                         (try-lower-fast-d sa locals env cur-fn d1n))) (_ (try-lower-fast-d sa locals env cur-fn d1n)))))
-                                (if (null m1) nil (let ((m2 (try-lower-fast-d (car (cdr r2)) locals env cur-fn d1n)))
-                                    (if (null m2) nil (MEMkVNode (p/AM-VIEW-TEXT) m0 (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-PROP-TEXT)) m2)))) (MENil) (MENil) m1 (MENil)))))))))
-                          ((and (fx= nh 8) (fx= (fe-su32 hd 0) 1937124726) (fx= (fe-su32 hd 4) 1801675124))
-                           (let ((m0 (try-lower-leaf (car t1) locals))) (if (null m0) nil (let ((m1 (try-lower-fast-d (car r2) locals env cur-fn d1n)))
-                             (if (null m1) nil (let ((m2 (try-lower-fast-d (car (cdr r2)) locals env cur-fn d1n)))
-                               (if (null m2) nil (MEMkVNode (p/AM-VIEW-VSTACK) m0 (MENil) (MENil) m2 m1 (MENil))))))))) (t nil)))
-                       ((115) (if (and (fx= nh 7) (fx= (fe-su56 hd 0) 32758175890568307))
-                          (let ((m0 (try-lower-fast-d (car t1) locals env cur-fn d1n))) (if (null m0) nil
-                              (let* ((a1 (car r2)) (l1 (try-lower-leaf a1 locals)) (m1 (if (not (null l1)) l1 (try-lower-fast-d a1 locals env cur-fn d1n))))
-                                (if (null m1) nil (let ((m2 (try-lower-fast-d (car (cdr r2)) locals env cur-fn d1n))) (if (null m2) nil (MEStrOp "cat" (list (MEStrOp "cat" (list m0 m1)) m2)))))))) nil))
-                       (else nil)))) ((and (fx= nh 10) (fx= (fe-su32 hd 0) 1701536109) (fx= (fe-su32 hd 4) 2037674797) (fx= (fe-su16 hd 8) 25964))
-                   (bind ((es (list MirExpr)) (na i64)) (lower-leaf-args t1 locals 0 nil) (if (or (fx= na 17) (fx= na 18)) (MEPrim "vec" es) nil)))
-                  (t nil)))) (_ nil))))) (_ (try-lower-leaf e locals))))
-  ;; Fast inline lowering of SSym, SInt, SStr, or bounded-depth fast SList (depth <= 6 -> O(1) stack) without allocating LowStep.
-  (def- try-lower-expr-fast ((e sx/SExpr) (locals (list str)) (env FeEnv) (in-tail bool)) -> (? MirExpr)
-    (try-lower-fast-d e locals env (feenv-current-fn env) (if in-tail 13 12)))
-  ;; Drain consecutive fast-lowerable arguments in a list/call without allocating LfList frames or cons pair.
-  (def- drain-fast-args ((rem (list sx/SExpr)) (acc (list MirExpr)) (locals (list str)) (env FeEnv)) -> (values (list sx/SExpr) (list MirExpr))
-    (if (null rem) (values nil acc) (let ((m1 (try-lower-expr-fast (car rem) locals env nil)))
-        (if (null m1) (values rem acc) (drain-fast-args (cdr rem) (cons m1 acc) locals env)))))
-  ;; Register-threaded direct self-tail-recursive lowering driver with zero-frame leaf-arg draining and inline if/let* frames.
-  ;; mode 0 = lower e, 1 = return m to the top frame, 2 = lower e, which the fast path has refused.
+  ;; Fast frames fr, outermost first, reversed onto a machine stack. The fast path returns at most its depth
+  ;; bound of them, and the machine boundary pays one cons per frame.
+  (def- frames-onto ((fr (list LowFrame)) (stk (list LowFrame))) -> (list LowFrame)
+    (if (null fr) stk (frames-onto (cdr fr) (cons (car fr) stk))))
+  ;; Put outer frame f in front of the frames a slow fast step already carries. An error keeps its diagnostic.
+  (def- with-frame ((s (? LowStep)) (f LowFrame)) -> LowStep (match s
+      ((LsSlow e l it fr) (LsSlow e l it (cons f fr))) (_ (if (null s) (LsErr 0 "") s))))
+  ;; Hand a fast step to the machine above stk.
+  (def- step-onto ((s LowStep) (stk (list LowFrame))) -> LowStep (match s
+      ((LsSlow e l it fr) (LsSlow e l it (frames-onto fr stk))) (_ s)))
+  ;; Lower every argument of a list on the fast path. An argument the machine must finish keeps the arguments
+  ;; before it in an LfList frame, so nothing lowered here is ever lowered again. dt bounds the nesting, and the
+  ;; frame list an argument returns is no longer than that bound.
+  (def- fast-args ((xs (list sx/SExpr)) (locals (list str)) (env FeEnv) (dt i64) (acc (list MirExpr)) (kind i64) (hd str) (in-tail bool) ) -> (values (? MirExpr) (? LowStep))
+    (if (null xs) (bind ((es (list MirExpr)) (n i64)) (rev-mir-len acc nil 0)
+        (match (finish-list kind hd es n env locals in-tail nil) ((LsRet m _) (values m nil)) (s (values nil s))))
+      (bind ((m1 (? MirExpr)) (s (? LowStep))) (lower-fast-d (car xs) locals env dt)
+        (if (not (null m1)) (fast-args (cdr xs) locals env dt (cons m1 acc) kind hd in-tail)
+          (values nil (with-frame s (LfList kind hd (cdr xs) acc locals in-tail)))))))
+  ;; Generic fast call: and/or, plus any head the full machine would send to lower-call once it had the arguments.
+  ;; Special forms, containers and forbidden operators go to the machine before any argument is touched, because
+  ;; lower-eval owns those meanings. Every other head finishes through finish-list itself, so constructors,
+  ;; accessors, predicates, user functions and UI constructors keep exactly the slow precedence, and a call the
+  ;; machine would refuse reports that error once its arguments are known good, in the same order.
+  (def- lower-many ((e sx/SExpr) (hd str) (t1 (list sx/SExpr)) (locals (list str)) (env FeEnv) (dt i64) (in-tail bool)) -> (values (? MirExpr) (? LowStep))
+    (let ((k (head-kind hd 0))) (if (fx> k 2) (values nil (LsSlow e locals in-tail nil))
+        (fast-args t1 locals env dt nil (if (fx= k 0) 3 k) (if (fx= k 0) hd "") (and (fx= k 0) in-tail)))))
+  ;; Two fast arguments after acc (reversed), or the slow step of the first one the machine must finish, framed
+  ;; as the call hd so the machine completes it through lower-call with every earlier argument kept.
+  (def- fast-args2 ((hd str) (t1 (list sx/SExpr)) (acc (list MirExpr)) (locals (list str)) (env FeEnv) (dt i64) (in-tail bool))
+      -> (values (? MirExpr) (? MirExpr) (? LowStep))
+    (bind ((m1 (? MirExpr)) (s (? LowStep))) (lower-fast-d (car t1) locals env dt)
+      (if (null m1) (values nil nil (with-frame s (LfList 3 hd (cdr t1) acc locals in-tail)))
+        (bind ((m2 (? MirExpr)) (s2 (? LowStep))) (lower-fast-d (car (cdr t1)) locals env dt)
+          (if (null m2) (values nil nil (with-frame s2 (LfList 3 hd nil (cons m1 acc) locals in-tail))) (values m1 m2 nil))))))
+  ;; Three-argument fast shapes with their own frames: if and v-vstack. Everything else is a generic call.
+  (def- lower-fast-3 ((e sx/SExpr) (hd str) (t1 (list sx/SExpr)) (nh i64) (locals (list str)) (env FeEnv) (dt i64) (d1n i64) (in-tail bool))
+      -> (values (? MirExpr) (? LowStep)) (if (fx< dt 0) (lower-fast-3 e hd t1 nh locals env 0 d1n in-tail) (let ((b0 (fe-sbyte hd 0)) (r2 (cdr t1))) (case b0
+((105) (if (and (fx= nh 2) (fx= (fe-sbyte hd 1) 102))
+(bind ((mc (? MirExpr)) (s (? LowStep))) (lower-fast-d (car t1) locals env d1n)
+  (if (null mc) (values nil (with-frame s (LfIfCond (car r2) (car (cdr r2)) locals in-tail)))
+    (bind ((mt (? MirExpr)) (s2 (? LowStep))) (lower-fast-d (car r2) locals env (fxor d1n (fxand dt 1)))
+      (if (null mt) (values nil (with-frame s2 (LfIfThen mc (car (cdr r2)) locals in-tail)))
+        (bind ((me (? MirExpr)) (s3 (? LowStep))) (lower-fast-d (car (cdr r2)) locals env (fxor d1n (fxand dt 1)))
+          (if (null me) (values nil (with-frame s3 (LfIfElse mc mt))) (values (MEIf mc mt me) nil)))))))
+(lower-many e hd t1 locals env d1n in-tail)))
+((118) (cond
+((and (fx= nh 8) (fx= (fe-su32 hd 0) 1937124726) (fx= (fe-su32 hd 4) 1801675124))
+(let ((m0 (try-lower-leaf (car t1) locals)))
+  (if (null m0) (values nil (LsSlow e locals in-tail nil))
+    (bind ((m1 (? MirExpr)) (m2 (? MirExpr)) (s (? LowStep))) (fast-args2 hd r2 (list m0) locals env d1n in-tail)
+      (if (and (not (null m1)) (not (null m2))) (values (MEMkVNode (p/AM-VIEW-VSTACK) m0 (MENil) (MENil) m2 m1 (MENil)) nil) (values nil s))))))
+(t (lower-many e hd t1 locals env d1n in-tail))))
+(else (lower-many e hd t1 locals env d1n in-tail))))))
+  ;; Bounded-depth fast lowerer (depth <= 6, in-tail packed in bit 0 of dt). It returns the MIR, or a slow step
+  ;; for the smallest shape the full O(1)-stack machine must finish, with a frame for every call around it, so
+  ;; no argument lowered here is ever lowered again.
+  (def- lower-fast-d ((e sx/SExpr) (locals (list str)) (env FeEnv) (dt i64)) -> (values (? MirExpr) (? LowStep)) (match e
+      ((sx/SList items) (let ((depth (fxshr dt 1))) (cond ((null items) (values (MENil) nil))
+            ((fx<= depth 0) (values nil (LsSlow e locals (not (fx= (fxand dt 1) 0)) nil)))
+            (t (match (car items)
+((sx/SSym hd) (let ((t1 (cdr items)) (nh (fe-slen hd)) (d1n (fxshl (fx- depth 1) 1)) (in-tail (not (fx= (fxand dt 1) 0))))
+(cond ((fx= nh 0) (values nil (LsSlow e locals in-tail nil))) ((null t1) (if (and (fx= nh 13) (fx= (fe-su32 hd 0) 1634100580) (fx= (fe-su32 hd 4) 762604661)
+(fx= (fe-su56 hd 6) 28548241548324212)) (values (MENil) nil) (lower-many e hd t1 locals env d1n in-tail))) ((null (cdr t1))
+(if (and (fx= nh 8) (fx= (fe-su32 hd 0) 762605161) (fx= (fe-su32 hd 4) 1920234302))
+(bind ((m1 (? MirExpr)) (s (? LowStep))) (lower-fast-d (car t1) locals env d1n)
+  (if (null m1) (values nil (with-frame s (LfList 3 hd nil nil locals in-tail))) (values (MEStrOp "from-int" (list m1)) nil)))
+(let ((ai (get (names-accs (feenv-names env)) hd)))
+(if (null ai) (lower-many e hd t1 locals env d1n in-tail)
+(bind ((m1 (? MirExpr)) (s (? LowStep))) (lower-fast-d (car t1) locals env d1n)
+  (if (null m1) (values nil (with-frame s (LfList 3 hd nil nil locals in-tail)))
+    (values (MEStructGet m1 (bi/accessorinfo-field-idx ai) (bi/accessorinfo-type-idx ai)) nil)))))))
+((null (cdr (cdr t1))) (cond ((or (and (fx= nh 1) (let ((d (fx- (fe-sbyte hd 0) 37))) (and (fx>= d 0) (fx<= d 25) (not (fx= (fxand (fxshr 58721633 d) 1) 0)))))
+          (and (fx= nh 2) (fx= (fe-sbyte hd 1) 61) (let ((b0 (fe-sbyte hd 0))) (or (fx= b0 62) (fx= b0 60)))))
+(bind ((m1 (? MirExpr)) (m2 (? MirExpr)) (s (? LowStep))) (fast-args2 hd t1 nil locals env d1n in-tail)
+  (if (and (not (null m1)) (not (null m2))) (values (MEBinOp hd m1 m2) nil) (values nil s))))
+;; These spend extra depth, so a long chain reaches the machine sooner.
+((or (fe-seq? hd "vec-get") (fe-seq? hd "make-prop") (fe-seq? hd "make-bind") (fe-seq? hd "cons"))
+(bind ((m1 (? MirExpr)) (m2 (? MirExpr)) (s (? LowStep))) (fast-args2 hd t1 nil locals env (fx- d1n 4) in-tail)
+  (if (and (not (null m1)) (not (null m2))) (values (MEPrim (if (fx= nh 7) hd "cons") (list m1 m2)) nil) (values nil s))))
+(t (let ((fs (get (feenv-fn-index env) hd)))
+(if (and (not (null fs)) (match (fnsig-body-sexpr fs) ((sx/SInt ar) (fx= ar 2)) (_ nil)))
+(bind ((m1 (? MirExpr)) (m2 (? MirExpr)) (s (? LowStep))) (fast-args2 hd t1 nil locals env d1n in-tail)
+  (if (and (not (null m1)) (not (null m2))) (values (MECall hd (fnsig-fn-idx fs) (list m1 m2) in-tail (and in-tail (self-tail? fs env))) nil) (values nil s)))
+(lower-many e hd t1 locals env d1n in-tail))))))
+((null (cdr (cdr (cdr t1)))) (lower-fast-3 e hd t1 nh locals env dt d1n in-tail)) ((and (fx= nh 10) (fx= (fe-su32 hd 0) 1701536109) (fx= (fe-su32 hd 4) 2037674797) (fx= (fe-su16 hd 8) 25964))
+(bind ((es (list MirExpr)) (na i64) (rem (list sx/SExpr))) (lower-leaf-args t1 locals 0 nil)
+  (if (and (null rem) (or (fx= na 17) (fx= na 18))) (values (MEPrim "vec" (reverse es)) nil) (fast-args rem locals env d1n es 3 hd in-tail))))
+(t (lower-many e hd t1 locals env d1n in-tail))))) (_ (values nil (LsSlow e locals (not (fx= (fxand dt 1) 0)) nil))))))))
+      (_ (let ((m (try-lower-leaf e locals))) (if (null m) (values nil (LsSlow e locals (not (fx= (fxand dt 1) 0)) nil)) (values m nil))))))
+  ;; Lower-fast-d as a machine step, for callers that already hold a stack.
+  (def- lower-fast-step ((e sx/SExpr) (locals (list str)) (env FeEnv) (dt i64)) -> LowStep
+    (bind ((m (? MirExpr)) (s (? LowStep))) (lower-fast-d e locals env dt) (cond ((not (null m)) (LsRet m nil)) ((not (null s)) s) (t (LsErr 0 "")))))
+  ;; Arguments of a machine list, as a machine step.
+  (def- drain-fast-args ((rem (list sx/SExpr)) (acc (list MirExpr)) (locals (list str)) (env FeEnv) (kind i64) (hd str) (in-tail bool) (stk (list LowFrame))) -> LowStep
+    (bind ((m (? MirExpr)) (s (? LowStep))) (fast-args rem locals env 12 acc kind hd in-tail)
+      (cond ((not (null m)) (LsRet m stk)) ((not (null s)) (step-onto s stk)) (t (LsErr 0 "")))))
+  ;; Register-threaded direct self-tail-recursive lowering driver with fast argument draining and inline if/let* frames.
+  ;; mode 0 = lower e, 1 = return m to the top frame, 2 = lower e, which the fast path could not finish.
   (def- lower-loop ((mode i64) (e sx/SExpr) (m MirExpr) (locals (list str)) (in-tail bool) (stk (list LowFrame)) (env FeEnv)) -> ExprRes
-    (cond ((fx= mode 0) (let ((fast (try-lower-expr-fast e locals env in-tail)))
-         (if (null fast) (lower-loop 2 e m locals in-tail stk env) (lower-loop 1 e fast locals in-tail stk env))))
-      ((fx= mode 2) (match (lower-eval e env locals in-tail stk)
-         ((LsErr c msg) (ExErr c msg)) ((LsRet m1 s1) (lower-loop 1 e m1 locals in-tail s1 env))
+    (cond ((fx= mode 0) (match (lower-fast-step e locals env (if in-tail 13 12))
+         ((LsRet fast _) (lower-loop 1 e fast locals in-tail stk env)) ((LsErr c msg) (ExErr c msg))
+         ((LsSlow e1 l1 it1 fr) (lower-loop 2 e1 m l1 it1 (frames-onto fr stk) env)) ((LsEval e1 l1 it1 fr) (lower-loop 0 e1 m l1 it1 (frames-onto fr stk) env))))
+      ((fx= mode 2) (match (lower-eval e env locals in-tail stk) ((LsErr c msg) (ExErr c msg)) ((LsRet m1 s1) (lower-loop 1 e m1 locals in-tail s1 env))
          ((LsEval e1 l1 it1 s1) (lower-loop 0 e1 m l1 it1 s1 env)) ((LsSlow e1 l1 it1 s1) (lower-loop 2 e1 m l1 it1 s1 env))))
       ((null stk) (ExOk m)) (t (let ((fr (car stk)) (rest (cdr stk)))
          (match fr ((LfList kind hd rem acc l2 it2)
-            (bind ((rem1 (list sx/SExpr)) (acc1 (list MirExpr))) (drain-fast-args rem (cons m acc) l2 env) (if (not (null rem1))
-                (lower-loop 2 (car rem1) m l2 nil (cons (LfList kind hd (cdr rem1) acc1 l2 it2) rest) env)
-                (bind ((es (list MirExpr)) (n i64)) (rev-mir-len acc1) (if (fx= kind 3)
-                    (match (lower-call hd es n env l2 it2) ((ExErr c msg) (ExErr c msg)) ((ExOk me) (lower-loop 1 e me l2 it2 rest env)))
-                    (lower-loop 1 e (cond ((fx= kind 0) (MEPrim "vec" es)) ((fx= kind 1) (MEAnd es)) (t (MEOr es))) l2 it2 rest env))))))
+            (match (drain-fast-args rem (cons m acc) l2 env kind hd it2 rest) ((LsErr c msg) (ExErr c msg)) ((LsRet m1 s1) (lower-loop 1 e m1 l2 it2 s1 env))
+                ((LsEval e1 l1 it1 s1) (lower-loop 0 e1 m l1 it1 s1 env)) ((LsSlow e1 l1 it1 s1) (lower-loop 2 e1 m l1 it1 s1 env))))
            ((LfWrapLet bs) (lower-loop 1 e (MELet bs m) locals in-tail rest env))
            ((LfIfCond te ee l2 it2) (lower-loop 0 te m l2 it2 (cons (LfIfThen m ee l2 it2) rest) env)) ((LfIfThen ce ee l2 it2)
             (if (null ee) (lower-loop 1 e (MEIf ce m (MENil)) l2 it2 rest env) (lower-loop 0 ee m l2 it2 (cons (LfIfElse ce m) rest) env)))
-           ((LfIfElse ce te) (lower-loop 1 e (MEIf ce te m) locals in-tail rest env)) (_ (match (lower-apply fr m rest env)
-                ((LsErr c msg) (ExErr c msg)) ((LsRet m1 s1) (lower-loop 1 e m1 locals in-tail s1 env))
+           ((LfIfElse ce te) (lower-loop 1 e (MEIf ce te m) locals in-tail rest env)) (_ (match (lower-apply fr m rest env) ((LsErr c msg) (ExErr c msg)) ((LsRet m1 s1) (lower-loop 1 e m1 locals in-tail s1 env))
                 ((LsEval e1 l1 it1 s1) (lower-loop 0 e1 m l1 it1 s1 env)) ((LsSlow e1 l1 it1 s1) (lower-loop 2 e1 m l1 it1 s1 env)))))))))
   ;; Validate and lower a single SExpr into MirExpr under Touch Pure Profile (O(1) stack).
   (def- lower-expr ((e sx/SExpr) (env FeEnv) (locals (list str)) (in-tail bool)) -> ExprRes (lower-loop 0 e (MENil) locals in-tail nil env))
@@ -961,7 +991,7 @@
           (t (param-names (cdr ps) (cons (mirparam-name (car ps)) acc)))))
   ;; Lower one checked header and body with the same lexical and tail rules on both paths.
   (def- lower-fn ((sg FnSig) (env FeEnv)) -> (res/Result MirFn (pair i64 str)) (let* ((name (fnsig-name sg)) (ps (fnsig-params sg))
-           (fn-env (if (equal (feenv-current-fn env) name) env (feenv-with-current-fn env name))))
+           (fn-env (feenv-with-current env sg)))
       (match (lower-expr (fnsig-body-sexpr sg) fn-env (param-names ps nil) t) ((ExErr c m) (res/Err (cons c (cat name ": " m))))
         ((ExOk body-me) (res/Ok (make-mirfn name (fnsig-fn-idx sg) (fnsig-is-private sg) ps (fnsig-ret-ty sg) body-me))))))
   ;; Lower all top-level functions into MirFn list.
@@ -969,9 +999,9 @@
     (if (null sigs) (res/Ok (reverse acc))
       (match (lower-fn (car sigs) env) ((res/Err ep) (res/Err ep)) ((res/Ok mf) (lower-all-fns (cdr sigs) env (cons mf acc))))))
   ;; Structural equality for inferred MirTypes (used to unify MEIf branches fail-closed).
-  (def- mirtype-same? ((a MirType) (b MirType)) -> bool (match a ((MTNil) (match b ((MTNil) t) (_ nil))) ((MTBool) (match b ((MTBool) t) (_ nil)))
-      ((MTI59) (match b ((MTI59) t) (_ nil))) ((MTStr) (match b ((MTStr) t) (_ nil)))
-      ((MTVNode) (match b ((MTVNode) t) (_ nil))) ((MTRef ia _) (match b ((MTRef ib _) (fx= ia ib)) (_ nil))) (_ nil)))
+  (def- mirtype-same? ((a MirType) (b MirType)) -> bool (match (cons a b)
+      ((or (cons (MTNil) (MTNil)) (cons (MTBool) (MTBool)) (cons (MTI59) (MTI59)) (cons (MTStr) (MTStr)) (cons (MTVNode) (MTVNode))) t)
+      ((cons (MTRef ia _) (MTRef ib _)) (fx= ia ib)) (_ nil)))
   ;; Infer root State type from init's lowered body when not annotated or named State.
   (def- infer-expr-type ((e MirExpr) (types (list MirTypeDef))) -> MirType (match e
       ((MENil) (MTNil)) ((MEBool _) (MTBool)) ((MEInt _) (MTI59)) ((MEStr _) (MTStr)) ((MEMkVNode _ _ _ _ _ _ _) (MTVNode))
@@ -979,8 +1009,8 @@
       ((MELet _ body) (infer-expr-type body types))
       ((MEIf _ te ee) (let ((t1 (infer-expr-type te types)) (t2 (infer-expr-type ee types))) (if (mirtype-same? t1 t2) t1 (MTAny))))
       ((MEProgn es) (if (null es) (MTNil) (infer-expr-type (car (reverse es)) types)))
-      ((MEBinOp op _ _) (if (sx/str-in-list? op (list "=" "<" "<=" ">" ">=")) (MTBool) (MTI59)))
-      ((MEStrOp op _) (cond ((or (equal op "byte-len") (equal op "codepoints")) (MTI59)) ((or (equal op "eq") (equal op "starts-with")) (MTBool)) (t (MTStr)))) (_ (MTAny))))
+      ((MEBinOp op _ _) (case op (("=" "<" "<=" ">" ">=") (MTBool)) (else (MTI59))))
+      ((MEStrOp op _) (case op (("byte-len" "codepoints") (MTI59)) (("eq" "starts-with") (MTBool)) (else (MTStr)))) (_ (MTAny))))
   ;; Resolve the root State MirType from State type def, init return annotation, or init body.
   (def- resolve-state-type ((types (list MirTypeDef)) (init-fn MirFn)) -> MirType (let ((rty (mirfn-ret-ty init-fn)))
       (match rty ((MTAny) (match (find-typedef types "State")
@@ -1010,14 +1040,14 @@
                            fns e-init e-upd e-view e-mig e-rrow))))))))))))
   ;; Identify both accepted declaration heads in the expanded reader output.
   (def- def-head ((form sx/SExpr)) -> str (match form
-      ((sx/SList items) (if (null items) "" (match (car items) ((sx/SSym hd) (if (or (equal hd "def") (equal hd "def-")) hd "")) (_ "")))) (_ "")))
+      ((sx/SList items) (if (null items) "" (match (car items) ((sx/SSym hd) (if (or (fe-seq? hd "def") (fe-seq? hd "def-")) hd "")) (_ "")))) (_ "")))
   ;; Associate reader positions with the same dense indices allocated by pass 1.
   (def- index-forms ((forms (list sx/SExpr)) (pos i64) (fn-idx i64) (idx (map i64 i64))) -> (map i64 i64) (cond ((null forms) idx)
-          ((equal (def-head (car forms)) "") (index-forms (cdr forms) (fx+ pos 1) fn-idx idx))
+          ((fx= (len (def-head (car forms))) 0) (index-forms (cdr forms) (fx+ pos 1) fn-idx idx))
           (t (index-forms (cdr forms) (fx+ pos 1) (fx+ fn-idx 1) (put idx pos fn-idx)))))
   ;; True iff xs holds the symbol `->>` at any depth. Recursion is bounded by the nesting limit of the reader (128).
-  (def- has-thread? ((xs (list sx/SExpr))) -> bool (if (null xs) nil (or (match (car xs) ((sx/SList items) (has-thread? items))
-          ((sx/SVec items) (has-thread? items)) ((sx/SSym nm) (equal nm "->>")) (_ nil)) (has-thread? (cdr xs)))))
+  (def- has-thread? ((xs (list sx/SExpr))) -> bool (if (null xs) nil (or (match (car xs) ((or (sx/SList items) (sx/SVec items)) (has-thread? items))
+          ((sx/SSym nm) (case nm (("->>") t) (else nil))) (_ nil)) (has-thread? (cdr xs)))))
   ;; True iff the forms of src can hold a `->>` list. A scan of src (for `->>`, or `|`, whose escapes could spell it) is the
   ;; quicker test, unless long comments make src long for its forms: those are not in forms, so the walk never reads them.
   (def- may-thread? ((src str) (forms (list sx/SExpr))) -> bool (if (fx> (len src) (fx* 2048 (len forms))) (has-thread? forms)
@@ -1040,47 +1070,16 @@
   (def fe-compile ((src str)) -> FeResult (match (compile-src src nil) ((res/Err ep) (FeErr (car ep) (cdr ep))) ((res/Ok em) (FeOk (cdr em)))))
   ;; Lower only edits whose declarations still match the cached function slot.
   (def- lower-matching-def ((items (list sx/SExpr)) (hd str) (env FeEnv) (idx i64)) -> (res/Result MirFn str)
-    (match (parse-def-form items (equal hd "def-") idx (feenv-stubs env)) ((res/Err m) (res/Err m))
+    (match (parse-def-form items (fx= (len hd) 4) idx (feenv-stubs env)) ((res/Err m) (res/Err m))
       ((res/Ok sg) (match (find-env-fn env (fnsig-name sg)) ((res/None) (res/Err "function name changed")) ((res/Some old)
           (if (and (fx= (fnsig-fn-idx old) idx) (equal (fnsig-is-private old) (fnsig-is-private sg))
                    (equal (fnsig-params old) (fnsig-params sg)) (equal (fnsig-ret-ty old) (fnsig-ret-ty sg)))
             (match (lower-fn sg env) ((res/Ok fn) (res/Ok fn)) ((res/Err ep) (res/Err (cdr ep)))) (res/Err "function signature changed")))))))
-  ;; Typed let* binding identifier validator (`vnm` statically `str` -> zero rt_b_len / rt_b_char_code_at!).
-  (def- fast-bind-id-ok? ((vnm str)) -> bool (let ((vn (len vnm)))
-      (cond ((fx= vn 1) (let ((b0 (byte vnm 0))) (or (and (fx>= b0 97) (fx<= b0 122)) (fx= b0 95))))
-            ((and (fx>= vn 2) (fx<= vn 255) (lower-ident-ok? vnm 0 vn)) t) (t (res/none-p (sx/check-user-ident "let* binding" vnm))))))
-  ;; Zero-frame sequential let* / 1-binding let drainer for fe-lower-parsed-body (bypasses 20.7 KiB lower-loop + lower-eval!).
-  (def- drain-let-fast ((bs (list sx/SExpr)) (body sx/SExpr) (locals (list str)) (env FeEnv) (cur-fn str) (acc (list MirBind))) -> (? MirExpr)
-    (if (null bs) (let ((bm (try-lower-fast-d body locals env cur-fn 13))) (if (null bm) nil (MELet (if (and (pairp acc) (null (cdr acc))) acc (reverse acc)) bm)))
-      (match (car bs) ((sx/SList pr) (if (and (pairp pr) (pairp (cdr pr)) (null (cdr (cdr pr)))) (match (car pr) ((sx/SSym vnm)
-              (if (not (or (and (fx= (fe-slen vnm) 1) (let ((b0 (fe-sbyte vnm 0))) (and (fx>= b0 97) (fx<= b0 122)))) (fast-bind-id-ok? vnm))) nil
-                (let* ((ve (car (cdr pr))) (fm (match ve ((sx/SList bi)
-                         (if (and (pairp bi) (pairp (cdr bi)) (pairp (cdr (cdr bi))) (null (cdr (cdr (cdr bi))))) (match (car bi) ((sx/SSym bh)
-                             (if (and (fx= (fe-slen bh) 1) (let ((d (fx- (fe-sbyte bh 0) 42))) (and (fx>= d 0) (fx<= d 20) (not (fx= (fxand (fxshr 1835019 d) 1) 0)))))
-                               (let ((l1 (try-lower-leaf (car (cdr bi)) locals))) (if (null l1) (try-lower-fast-d ve locals env cur-fn 12)
-                                   (let* ((a2 (car (cdr (cdr bi)))) (l2 (try-lower-leaf a2 locals)) (m2 (if (not (null l2)) l2 (try-lower-fast-d a2 locals env cur-fn 10))))
-                                     (if (null m2) nil (MEBinOp bh l1 m2))))) (try-lower-fast-d ve locals env cur-fn 12))) (_ nil))
-                           (try-lower-fast-d ve locals env cur-fn 12))) (_ (try-lower-leaf ve locals)))))
-                  (if (null fm) nil (drain-let-fast (cdr bs) body (cons vnm locals) env cur-fn (cons (make-mirbind vnm fm) acc)))))) (_ nil)) nil)) (_ nil))))
-  ;; Typed top-level let*/let head dispatcher (`hd` statically `str` -> zero rt_b_len / rt_b_equal!).
-  (def- try-lower-body-hd ((hd str) (bs0 sx/SExpr) (be sx/SExpr) (body sx/SExpr) (locals (list str)) (env FeEnv) (cur-fn str)) -> (? MirExpr)
-    (let ((nh (len hd))) (cond
-        ((and (fx= nh 4) (fx= (bytes-u32-at hd 0) 712271212)) (match bs0 ((sx/SList bs) (drain-let-fast bs be locals env cur-fn nil)) (_ nil)))
-        ((and (fx= nh 3) (fx= (bytes-u16-at hd 0) 25964) (fx= (byte hd 2) 116))
-         (match bs0 ((sx/SList bs) (if (and (pairp bs) (null (cdr bs))) (drain-let-fast bs be locals env cur-fn nil) nil)) (_ nil)))
-        (t (try-lower-fast-d body locals env cur-fn 13)))))
-  ;; Fast body lowerer bypassing lower-loop + lower-eval for top-level let*, 1-binding let, and direct fast expressions.
-  (def- try-lower-body-fast ((body sx/SExpr) (locals (list str)) (env FeEnv) (cur-fn str)) -> (? MirExpr) (match body
-      ((sx/SList items) (if (and (pairp items) (pairp (cdr items)) (pairp (cdr (cdr items))) (null (cdr (cdr (cdr items)))))
-         (match (car items) ((sx/SSym hd) (try-lower-body-hd hd (car (cdr items)) (car (cdr (cdr items))) body locals env cur-fn))
-           (_ nil)) (try-lower-fast-d body locals env cur-fn 13))) (_ (try-lower-fast-d body locals env cur-fn 13))))
-  ;; Lower a pre-parsed single body SExpr for cached function slot (fn-name, idx), or nil on slot mismatch/error (zero FeEnv/Some/Ok alloc on fast path).
+  ;; Lower a pre-parsed single body SExpr for cached function slot (fn-name, idx), or nil on slot mismatch/error.
   (def fe-lower-parsed-body ((body sx/SExpr) (fn-name str) (env FeEnv) (idx i64)) -> (? MirFn) (let ((old (get (feenv-fn-index env) fn-name)))
-      (if (and (not (null old)) (fx= (fnsig-fn-idx old) idx)) (let* ((ps (fnsig-params old)) (locs (param-names ps nil))
-               (fast (try-lower-body-fast body locs env fn-name))) (if (not (null fast))
-            (make-mirfn fn-name idx (fnsig-is-private old) ps (fnsig-ret-ty old) fast)
-            (let ((fn-env (if (equal (feenv-current-fn env) fn-name) env (feenv-with-current-fn env fn-name)))) (match (lower-expr body fn-env locs t)
-                ((ExOk body-me) (make-mirfn fn-name idx (fnsig-is-private old) ps (fnsig-ret-ty old) body-me)) ((ExErr _ _) nil))))) nil)))
+      (if (and (not (null old)) (fx= (fnsig-fn-idx old) idx)) (let ((ps (fnsig-params old)))
+            (match (lower-expr body (feenv-with-current env old) (param-names ps nil) t)
+              ((ExOk body-me) (make-mirfn fn-name idx (fnsig-is-private old) ps (fnsig-ret-ty old) body-me)) ((ExErr _ _) nil))) nil)))
   ;; Fast body-only lowering when raw preserves the cached `(def[-] name params -> ret-ty` header prefix byte-for-byte.
   (def fe-lower-cached-body ((raw str) (hdr str) (fn-name str) (env FeEnv) (idx i64)) -> (res/Result MirFn str) (let* ((hl (len hdr)) (n (len raw))
            (po (if (and (fx> hl 0) (fx< hl n) (fx= (byte raw (fx- n 1)) 41) (string-eq-at raw 0 hdr)
@@ -1093,7 +1092,7 @@
          (let* ((no-thread (and (fx< (string-find raw "->>" 0) 0) (fx< (bytes-find-byte raw 0 124) 0)))
                 (form (if no-thread (car forms) (sx/expand-sexpr (car forms)))) (hd (def-head form)))
            (if (and (not no-thread) (not (sx/sexpr-list-depth-ok? (list form) 128))) (res/Err "expanded expression exceeds max depth (128)")
-             (match form ((sx/SList items) (if (equal hd "") (res/Err "expected def or def-") (lower-matching-def items hd env idx)))
+             (match form ((sx/SList items) (if (fx= (len hd) 0) (res/Err "expected def or def-") (lower-matching-def items hd env idx)))
                (_ (res/Err "expected a definition")))))))))
   ;; Format a Touch frontend error with file:line:col, source line, caret underline, and fix hint.
   (def fe-format-diag ((src str) (file str) (code i64) (msg str)) -> str (sx/format-fe-diag src file code msg))
