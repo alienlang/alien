@@ -459,7 +459,6 @@
      (let ((row (xcl-shim-op-lookup name smap)))
        (if (null row) nil (vec 4 0 row))))))
 
-
 ;; List of all C-ABI shim symbol names (plus AArch64 TC and outlined trampoline helpers) for default `--ct-leaf` discovery.
 (def xcl-shim-known-names ((arch str))
   (xcl-shim-known-loop (xcl-shim-ops)
@@ -1502,7 +1501,6 @@
         acc))
     (map) syms))
 
-
 ;; True when `[va, va + 8)` lies completely inside a non-executable `PT_LOAD` segment carrying `req-pf` (`PF_W=2` or
 ;; `PF_R=4`, `!PF_X`) and its 4 KiB loader page span overlaps no `PT_LOAD` segment lacking `req-pf` or carrying `PF_X`.
 (def- xcl-ptload-rw-ok ((s str) (phoff i64) (phent i64) (phnum i64) (i i64) (va i64) (hits i64) (req-pf i64)) -> bool
@@ -2074,6 +2072,75 @@
       ((and (not (equal (get cx "arch") "aarch64")) (not (fx= (fxand m 16775168) 16775168)))
        (xcl-err cx i "slow shim returned without putting the common TCB slots and %gs.base back"))
       (t cx))))
+
+;;; A second, add-only gate pass over an x86-64 stock slow shim. The audit above runs first and unchanged, with no new
+;;; bits in its states and no new worklist visits, and this pass runs only when that verdict is clean. It repeats the
+;;; fixpoint with four more facts in the progress word and keeps nothing but the common-slot return failure, so it can
+;;; only add a refusal: the extra bits can move the 64-visit widening threshold inside this pass, which is why reaching
+;;; that threshold, or running out of fuel, is itself a failure here rather than something the pass widens through.
+;;; Bit 536870912 marks the pass. Bits 33554432 and 67108864 record a differing base compare and whether every store
+;;; of `TCB[70032]` ran under one. Bits 134217728 and 268435456 say a handler has been installed on every path and a
+;;; call that could throw has run on every path after it, which the handler indices in `st[86]` can't say because they
+;;; join by union. Storing the trap IP, the entry depth at 70040 or the frame slot at 73904 shuts the call fact again,
+;;; so a later turn of the trampoline can't inherit it from an earlier one, whether its back edge leaves before the
+;;; first call or from the end of an exit. Only 73904 and 70032, the two slots an exit puts back after the depth, may
+;;; still earn their bits with the call fact shut.
+
+;; True when `st` belongs to the gate pass rather than to the audit itself.
+(def xcl-gate-p (st) -> bool (not (fx= (fxand (xcl-rv st 87) 536870912) 0)))
+
+;; The gate pass's TCB store: the audit's own restore rule, with its handler test shut unless the gate facts allow a
+;; restore, and the gate facts updated around it. The slot table and the values a slot accepts aren't repeated here.
+(def xcl-gate-restore (st (d i64) (w i64) (v i64) (pk i64))
+  (let* ((m (xcl-rv st 87)) (inst (and (fx= w 8) (fx= d 360) (fx>= (xcl-global-ci v) 0)))
+         (open (and (not (fx= (fxand m 134217728) 0))
+                    (or (not (fx= (fxand m 268435456) 0)) (fx= d 73904) (fx= d 70032))))
+         (st1 (xcl-set (xcl-shim-slow-restore (if open st (xcl-set st 86 -1)) d w v pk) 86 (xcl-rv st 86)))
+         (m1 (xcl-rv st1 87))
+         (m2 (if inst (fxor (xcl-bit-clr m1 268435456) 134217728) m1))
+         (m3 (if (and (fx= w 8) (fx= d 70032) (fx= (fxand m 33554432) 0)) (xcl-bit-clr m2 67108864) m2)))
+    (xcl-set st1 87 (if (and (fx= w 8) (or (fx= d 70040) (fx= d 73904))) (xcl-bit-clr m3 268435456) m3))))
+
+;; Either edge of a base compare in the gate pass. The differing edge records itself, and the equal edge discharges
+;; `TCB[70032]` only while every store of that slot ran under a differing compare. The caller's base and the saved host
+;; base share tag `43`, so the audit still can't tell which of them a compare or a restore is holding.
+(def xcl-gate-gs-eq (st ins (taken bool))
+  (let* ((cls (at ins 9)) (eq-p (if (fx= cls 5) taken (not taken)))
+         (a (xcl-rv st (xcl-rv st 81))) (b (xcl-rv st (xcl-rv st 82))) (m (xcl-rv st 87)))
+    (if (not (or (and (fx= a 43) (fx= b 11)) (and (fx= a 11) (fx= b 43)))) st
+      (xcl-set st 87
+        (if eq-p (fxor (xcl-bit-clr m 33554432) (if (fx= (fxand m 67108864) 0) 4194304 12582912))
+          (fxor m 33554432))))))
+
+;; A call in the gate pass: the audit's call transfer unchanged, then the call fact, which a call that could throw
+;; opens only where a handler had already been installed on every path.
+(def xcl-gate-step-call (st ins cx)
+  (let* ((r (xcl-shim-step-call st ins cx))
+         (m (fxor (xcl-rv (car r) 87) 536870912)))
+    (cons
+      (xcl-set (car r)
+        87
+        (cond
+          ((not (xcl-shim-throwing-p (at ins 10))) m)
+          ((fx= (fxand (xcl-rv st 87) 134217728) 0) (xcl-bit-clr m 268435456))
+          (t (fxor m 268435456))))
+      (cdr r))))
+
+;; Failures the gate pass adds for the clean x86-64 slow shim whose audit started at `cx0`: its common-slot return
+;; failure, a fixpoint that didn't converge, or a leader that reached the widening threshold.
+(def xcl-shim-gate-errs (cx0 (sym str))
+  (let* ((st0 (get (get cx0 "st") 0))
+         (stg (xcl-set st0 87 (fxor (xcl-rv st0 87) 603979776)))
+         (cx (xcl-fix (put cx0 "st" (put (map) 0 stg)) 400000))
+         (es (xav-list-fold
+                (lambda (acc k)
+                  (let ((e (get (get cx "eset") k)))
+                    (if (or (fx>= (string-find e "without putting the common TCB slots" 0) 0)
+                            (fx>= (string-find e "did not converge" 0) 0))
+                      (cons (cat sym e) acc) acc)))
+                nil (get cx "errs")))
+         (wide (map-fold (lambda ((acc bool) (k i64) (v i64)) -> bool (or acc (fx> v 64))) nil (get cx "vis"))))
+    (if wide (cons (cat sym ": shim restore gate pass reached its widening limit") es) es)))
 
 ;; Fast integer membership in short register-key list `xs` (zero generic `equal` dispatch).
 (def xcl-int-in-p ((x i64) xs) -> bool

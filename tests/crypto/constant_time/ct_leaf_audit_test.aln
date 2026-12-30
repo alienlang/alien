@@ -3252,6 +3252,79 @@
                 "duplicate executable symbol definitions" "GZ62_a64_dup" (car r)))
             14))))
 
+;; `b` with every `(offset . bytes)` of `ps` planted, or "" when one site was not found.
+(def- stock-patches ((b str) (ps (list (pair i64 str)))) -> str
+  (cond ((null ps) b) ((fx< (car (car ps)) 0) "") (t (stock-patches (patch-at b (car (car ps)) (cdr (car ps))) (cdr ps)))))
+
+;; The reentrant entry of a stock slow shim made into a loop whose early return only becomes feasible on the second turn.
+;; `rbx` starts at the known-nonzero 1 and the trim test branches on it to the epilogue, so that edge is infeasible until
+;; the loop has put a plain scalar there; a branch past the trap IP then goes back to the entry, and the reentrant flag
+;; keeps that state apart from the first entry instead of joining with it. The entry stores therefore run again with a
+;; handler already installed, which is where a gate on the handler indices alone called the raised depth and the zeroed
+;; outer slots restores. The trim counters and the trap-context restores the loop would otherwise spoil are nopped, and
+;; `TCB[320]` takes the scalar in `rax` rather than its constant, so nothing but the restore gate decides the plant. It
+;; passed the audit before a call that could throw had to run before any store counted.
+(def- x64-loop-plant ((b str) (f (pair i64 i64)) (gs bool) (e1 i64) (epi i64)) -> str
+  (let* ((p (lambda ((hx str)) -> i64 (fn-pattern b f hx)))
+         (k (lambda ((hx str) (n i64)) -> i64 (fn-pattern-k b f hx n 0)))
+         (back (if gs (funcall p "0f83") (let ((x (funcall p "4883f9000f84"))) (if (fx< x 0) -1 (fx+ x 4)))))
+         (tgt (funcall p (if gs "65488b042598110100" "49c7828800000001000000")))
+         (trap (if gs "654c891c2558010000" "4d899f58010000")) (trap2 (if gs "654c891c2560010000" "4d899f60010000"))
+         (n (if gs 9 7)))
+    (stock-patches b
+      (append (list (cons (funcall p "bb07000000") (hex-bytes "bb01000000" 0 nil))
+                    (cons (funcall p (if gs "6548c704254001000003000000" "49c7874001000003000000"))
+                      (cat (hex-bytes (if gs "654889042540010000" "49898740010000") 0 nil) (nops 4 "")))
+                    (cons (if (fx< e1 0) -1 (fx- e1 3)) (hex-bytes "4885db" 0 nil))
+                    (cons e1 (x64-je-bytes e1 epi (if gs 15 6)))
+                    (cons (funcall k "49c7c2fffffffff04d0fc113" 1) (cat (hex-bytes "4889c3" 0 nil) (nops 9 "")))
+                    (cons (funcall k "49c7c2fcfffffff04d0fc113" 1) (nops 12 ""))
+                    (cons (if (fx< back 0) -1 (fx+ back 2)) (bytes-u32 (fxand (fx- tgt (fx+ back 6)) 4294967295)))
+                    (cons (funcall k trap 0) (nops n "")) (cons (funcall k trap 1) (nops n ""))
+                    (cons (funcall k trap2 0) (nops n "")) (cons (funcall k trap2 1) (nops n "")))
+        (if gs nil (list (cons (funcall p "498b97000000004881c200220000") (nops 14 ""))))))))
+
+;; An x86-64 `jmp` or `jne` at file offset `o` to file offset `to`, padded with nops to `n` or 6 bytes.
+(def- x64-jmp-bytes ((o i64) (to i64) (n i64)) -> str
+  (cat (bytes-byte 233) (cat (bytes-u32 (fxand (fx- to (fx+ o 5)) 4294967295)) (nops (fx- n 5) ""))))
+(def- x64-jne-bytes ((o i64) (to i64)) -> str
+  (cat (hex-bytes "0f85" 0 nil) (bytes-u32 (fxand (fx- to (fx+ o 6)) 4294967295))))
+
+;; The same early return, with the back edge leaving from the shared epilogue instead. The first turn runs a call that
+;; could throw and puts every tracked slot back, and only then branches to the reentrant entry, where `rbx` holds the
+;; saved `TCB[320]` scalar and `rax` the decremented depth. A gate that never shut its call fact again accepted this,
+;; because the later turn inherited the earlier one's call. The branch lives in the catch handler's untracked
+;; trap-context restores, which the handler jumps over.
+(def- x64-late-loop-plant ((b str) (f (pair i64 i64)) (gs bool) (e1 i64) (epi i64)) -> str
+  (let* ((p (lambda ((hx str)) -> i64 (fn-pattern b f hx)))
+         (k (lambda ((hx str) (n i64)) -> i64 (fn-pattern-k b f hx n 0)))
+         (tn (if gs 39 33)) (cave0 (funcall k "4c8b5d98" 1)) (cave (fx+ cave0 5))
+         (code (cat (hex-bytes "4c89d84885c0" 0 nil)
+                 (cat (x64-jne-bytes (fx+ cave 6) (funcall p "49c7828800000001000000"))
+                   (if gs (cat (hex-bytes "498b72704d8b5a784c39de" 0 nil) (x64-jmp-bytes (fx+ cave 23) (fx+ epi 11) 5))
+                     (cat (hex-bytes "498b024c89d4" 0 nil) (x64-jmp-bytes (fx+ cave 18) (fx+ epi 6) 5)))))))
+    (stock-patches b
+      (list (cons (funcall p "bb07000000") (hex-bytes "bb01000000" 0 nil))
+            (cons (funcall p (if gs "6548c704254001000003000000" "49c7874001000003000000"))
+              (cat (hex-bytes (if gs "654889042540010000" "49898740010000") 0 nil) (nops 4 "")))
+            (cons (if (fx< e1 0) -1 (fx- e1 3)) (hex-bytes "4885db" 0 nil))
+            (cons e1 (x64-je-bytes e1 epi (if gs 15 6)))
+            (cons (funcall k "4c8b5d98" 0) (cat (hex-bytes "488b5dc0" 0 nil) (nops (if gs 9 7) "")))
+            (cons (funcall p "4d8b9a90000000") (hex-bytes "498b8290000000" 0 nil))
+            (cons (funcall k (if gs "654c891c25b0200100" "4d899fb0200100") 1)
+              (hex-bytes (if gs "6548890425b0200100" "498987b0200100") 0 nil))
+            (cons cave0 (x64-jmp-bytes cave0 (fx+ cave0 tn) 5))
+            (cons cave (cat code (nops (fx- (fx- tn 5) (len code)) "")))
+            (cons epi (x64-jmp-bytes epi cave (if gs 11 6)))))))
+
+;; A counting loop in the reentrant exit's untracked trap-context restores. Its bound grows on every turn, so the
+;; fixpoint reaches its 64-visit widening threshold, and the audit accepts the loop because nothing it computes is
+;; used. The gate pass must refuse it there rather than widen a bounded scalar into one a restore accepts.
+(def- x64-widen-plant ((b str) (f (pair i64 i64)) (gs bool)) -> str
+  (let* ((cave (fn-pattern b f "4c8b5d98")) (tn (if gs 39 33))
+         (code (cat (hex-bytes "bf000000004883c7014885db" 0 nil) (x64-jne-bytes (fx+ cave 12) (fx+ cave 5)))))
+    (stock-patches b (list (cons cave (cat code (nops (fx- tn (len code)) "")))))))
+
 ;; One x86-64 build of the stock slow shim with catch cleanup, TCB restores and, in the `gs` build, the caller's
 ;; `%gs.base` dropped or rearranged (`GZ62`). The plain error setter is the handle-take case: the file defines the `_h`
 ;; setter, so each catch handler has to call that one, and dropping the call has to fail as well. The early returns take
@@ -3260,9 +3333,11 @@
 ;; nops): the entry has already raised the depth at `TCB[70040]` and, on the reentrant path, zeroed outer slots, but no
 ;; call that could throw has run, so only the stores themselves can make those returns fail. In the `gs` build the
 ;; inverted attach check returns -3 on the path where `rt_lib_enter` did switch the base, and the saved host base at
-;; `TCB[70032]` is dropped from the shared exit and from the shared catch exit.
+;; `TCB[70032]` is dropped from the shared exit and from the shared catch exit. The loop plant above runs in both builds.
+;; In the `gs` build the entry's base compare also loses its branch, so the entry stores `TCB[70032]` on both edges and
+;; the exit's equal edge must not discharge it; that plant passed before the compare had to guard the store.
 (def- check-x64-stock-exit ((ivf str) (dir str) (mode str) (b str) (fs (list str))) -> (pair (list str) i64) (!fs !exec)
-  (let ((gs (equal mode "gs")) (total (if (equal mode "gs") 21 14)))
+  (let ((gs (equal mode "gs")) (total (if (equal mode "gs") 25 17)))
     (if (fx<= (len b) 64) (cons (cons (cat "GZ62_x64_" mode " setup failed") fs) total)
       (let* ((e (elf-fields b)) (sh (at e 0)) (sn (at e 1)) (so (at e 2))
              (fn (lambda ((nm str)) -> i64 (car (find-elf-sym b sh sn so nm))))
@@ -3297,17 +3372,28 @@
                              (a64-row "gs_jump_skip" (if (fx< j 0) -1 (fx+ j 3)) (bytes-byte 235) back)
                              (a64-row "attach_invert" (if (fx< at 0) -1 (fx+ at 4)) (bytes-byte 133) back)
                              (a64-row "nop_host_gs" (fn-pattern-k b f host 0 0) (nops 7 "") back)
-                             (a64-row "nop_host_gs_catch" (fn-pattern-k b f host 1 0) (nops 7 "") back))))))
+                             (a64-row "nop_host_gs_catch" (fn-pattern-k b f host 1 0) (nops 7 "") back)
+                             (a64-row "host_gs_unguarded" (let ((x (fn-pattern b f "4839c27407"))) (if (fx< x 0) -1 (fx+ x 3))) (nops 2 "") back))))))
              (r (stock-plants ivf dir (cat "GZ62_x64_" mode) b cs 0 fs))
              (order (if (or (fx< s0 0) (fx< a0 0)) ""
                       (patch-at (patch-at b s0 (x64-call-bytes s0 (funcall fn ar))) a0 (x64-call-bytes a0 (funcall fn h)))))
              (f1 (if (equal order "") (cons (cat "GZ62_x64_" mode "_order setup failed") (car r))
                    (run-elf-patch ivf dir (cat "GZ62_x64_" mode "_order") order "xa_lf_slow_alien_sha256" ret (cat "GZ62_x64_" mode "_order") (car r))))
+             (loop (x64-loop-plant b f gs e1 epi))
+             (f2 (if (equal loop "") (cons (cat "GZ62_x64_" mode "_loop setup failed") f1)
+                   (run-elf-patch ivf dir (cat "GZ62_x64_" mode "_loop") loop "xa_lf_slow_alien_sha256" back (cat "GZ62_x64_" mode "_loop") f1)))
+             (late (x64-late-loop-plant b f gs e1 epi))
+             (f3 (if (equal late "") (cons (cat "GZ62_x64_" mode "_late_loop setup failed") f2)
+                   (run-elf-patch ivf dir (cat "GZ62_x64_" mode "_late_loop") late "xa_lf_slow_alien_sha256" back (cat "GZ62_x64_" mode "_late_loop") f2)))
+             (wide (x64-widen-plant b f gs))
+             (f4 (if (equal wide "") (cons (cat "GZ62_x64_" mode "_widen setup failed") f3)
+                   (run-elf-patch ivf dir (cat "GZ62_x64_" mode "_widen") wide "xa_lf_slow_alien_sha256"
+                     "shim restore gate pass reached its widening limit" (cat "GZ62_x64_" mode "_widen") f3)))
              (dup (if gs (dup-alias b sh sn so un) "x")))
-        (cons (cond ((not gs) f1)
-                    ((equal dup "") (cons "GZ62_x64_gs_dup setup failed" f1))
+        (cons (cond ((not gs) f4)
+                    ((equal dup "") (cons "GZ62_x64_gs_dup setup failed" f4))
                     (t (run-elf-patch ivf dir "GZ62_x64_gs_dup" dup "xa_lf_slow_alien_sha256"
-                         "duplicate executable symbol definitions" "GZ62_x64_gs_dup" f1)))
+                         "duplicate executable symbol definitions" "GZ62_x64_gs_dup" f4)))
               total)))))
 
 ;; A matrix object of the group below, or "" when its build did not leave one.

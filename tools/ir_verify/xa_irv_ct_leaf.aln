@@ -553,7 +553,9 @@
 ;; A TCB store that the closed world accepts, with the slow-shim restore bit of its slot (`xcl-shim-slow-restore`).
 (def- xcl-store-tcb (st (d i64) (w i64) (v i64) (vk i64) (pub-sc bool) (pk i64) sub-p)
   (let ((r (xcl-store-tcb-impl st d w v vk pub-sc pk sub-p)))
-    (if (null (cdr r)) (cons (xcl-shim-slow-restore (car r) d w v pk) nil) r)))
+    (if (null (cdr r))
+      (cons (if (and (fx= pk 6) (xcl-gate-p (car r))) (xcl-gate-restore (car r) d w v pk)
+              (xcl-shim-slow-restore (car r) d w v pk)) nil) r)))
 
 ;; Policy-aware store: strict TCB/TCB_HI/CATCH_REC/GLOBAL/TC_SAVE_BUF/CALLER_FP/ChaCha20/outp separation.
 ;; Clears stale trap FP/SP and save-buffer tokens and enforces the pk == 8 buf[136]/TCB[360] pairing.
@@ -1109,7 +1111,8 @@
 (def xcl-zref (st ins (taken bool) (pk i64))
   (let ((cls (at ins 9)))
     (cond
-      ((and (fx= pk 6) (or (fx= cls 5) (fx= cls 6)) (fx>= (xcl-rv st 81) 0) (fx>= (xcl-rv st 82) 0)) (xcl-shim-gs-eq st ins taken))
+      ((and (fx= pk 6) (or (fx= cls 5) (fx= cls 6)) (fx>= (xcl-rv st 81) 0) (fx>= (xcl-rv st 82) 0))
+       (if (xcl-gate-p st) (xcl-gate-gs-eq st ins taken) (xcl-shim-gs-eq st ins taken)))
       ((and (or (fx= cls 5) (fx= cls 6)) (fx>= (xcl-rv st 81) 0) (fx= (xcl-rv st 82) -1) (fx= (xcl-rv st 83) -2))
        (let* ((r (xcl-rv st 81)) (v (xcl-rv st r)) (zero (if (fx= cls 5) taken (not taken))))
          (cond
@@ -1305,7 +1308,8 @@
         ((or (fx= op 3) (fx= op 4)) (xcl-walk-cbr cx i ins st prev))
         (t
          (let* ((r (cond
-                     ((fx= op 18) (xcl-shim-step-call st ins cx))
+                     ((fx= op 18) (if (and (fx= pk 6) (xcl-gate-p st)) (xcl-gate-step-call st ins cx)
+                                    (xcl-shim-step-call st ins cx)))
                      ((fx>= op 25) (xcl-step-parts st (at ins 10) (get cx "av") nil))
                      ((fx>= op 19) (xcl-shim-step-op st ins i cx))
                      (t (xcl-step st ins (get cx "av")))))
@@ -1630,6 +1634,9 @@
                       ((and (null errs2) (fx< nv (at pol 1)))
                        (list (cat sym ": pinned leaf has " (str nv) " verdict branches, not the declared " (str (at pol 1)))))
                       (t errs2)))
+         ;; The verdict above is already final. A clean x86-64 slow shim gets one more pass, which can only add to it.
+         (errs3 (if (and (null errs3) (fx= pk 6) (equal arch "x86-64") (fx> n 0) (null r-errs))
+                  (xcl-shim-gate-errs cx0 sym) errs3))
          (need-h (if (and (or (fx= pk 6) (fx= pk 8)) (equal arch "aarch64"))
                    (xav-append-fast (if (xcl-shim-has-call-kind-p (at r 0) 0 n 'tc-save) '("__xa_a64_tramp_tc_save") nil)
                      (xav-append-fast (if (xcl-shim-has-call-kind-p (at r 0) 0 n 'tc-rest) '("__xa_a64_tramp_tc_rest") nil)
