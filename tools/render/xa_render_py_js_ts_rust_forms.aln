@@ -1458,6 +1458,27 @@
     uq
     (xar-env-add-keys (put uq (car ks) tm) tm (cdr ks))))
 
+;; Lowercased symbol names of a `:only` list, in source order, skipping non-symbols.
+(def- xar-import-only-keys (xs acc)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xar-import-only-keys (cdr xs)
+      (if (symbolp (car xs)) (cons (string-downcase (str (car xs))) acc) acc))))
+
+;; Names one import adds: `:only` wins, an alias adds none, else exports or all definitions come in.
+;; Scopes start empty and only imports grow the map, so reserving just these keeps `used` exact.
+(def xar-import-added-keys (has-al has-on onlys tm stbl)
+  (cond
+    ((and has-on (xar-proper-list-p onlys)) (xar-import-only-keys onlys nil))
+    (has-al nil)
+    (t
+     (let* ((exp-all (if (null stbl) nil (get stbl (cat "__mod_exp_all_" tm))))
+            (exps (if (null stbl) nil (get stbl (cat "__mod_exps_" tm)))))
+       (if (and (not exp-all) (not (null exps)))
+         (map-keys exps)
+         (let ((defs (if (null stbl) nil (get stbl (cat "__mod_defs_" tm)))))
+           (if (null defs) nil (map-keys defs))))))))
+
 ;; Reserve sanitized imported identifier names in the `used` set so local variables do not collide
 ;; with imported symbols.
 (def xar-add-used-idents (ks lang kw used)
@@ -1507,19 +1528,9 @@
                       (xar-ts-bind-only-rmap onlys tm kw stbl (xar-env-rmap env))
                       (xar-env-rmap env)))
                (uq0 (let ((m (xar-env-unqual env))) (if (null m) (map) m)))
-               (uq1
-                 (cond
-                   ((and has-on (xar-proper-list-p onlys))
-                    (xar-env-add-only uq0 tm onlys))
-                   (has-al uq0)
-                   (t
-                    (let* ((exp-all (if (null stbl) nil (get stbl (cat "__mod_exp_all_" tm))))
-                           (exps (if (null stbl) nil (get stbl (cat "__mod_exps_" tm)))))
-                      (if (and (not exp-all) (not (null exps)))
-                        (xar-env-add-keys uq0 tm (map-keys exps))
-                        (let ((defs (if (null stbl) nil (get stbl (cat "__mod_defs_" tm)))))
-                          (if (null defs) uq0 (xar-env-add-keys uq0 tm (map-keys defs)))))))))
-               (u1 (xar-add-used-idents (map-keys uq1) lang kw (xar-env-used env)))
+               (added (xar-import-added-keys has-al has-on onlys tm stbl))
+               (uq1 (xar-env-add-keys uq0 tm added))
+               (u1 (xar-add-used-idents added lang kw (xar-env-used env)))
                (u2 (put u1 (xar-sanitize-ident apfx lang kw) t)))
           (vec rm1 u2 kw (xar-env-curmod env) al1 uq1))))))
 

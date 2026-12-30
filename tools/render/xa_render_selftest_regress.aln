@@ -2318,6 +2318,40 @@
            (xar-st-scale-linear-ok (xar-st-scale-structs 0 250 nil) big "cpp"))
       "2000 C++ structs scale linearly and forward fields stay boxed")))
 
+;; Build `n` one-export inline modules followed by an import of every one of them.
+(def- xar-st-scale-imports ((i i64) (n i64) (mods xar-StrList) (imps xar-StrList)) -> str
+  (if (fx>= i n)
+    (cat (bytes-concat (reverse mods)) (bytes-concat (reverse imps)))
+    (xar-st-scale-imports (fx+ i 1) n
+      (cons (cat "(module m" (str i) " (export f" (str i) ") (def f" (str i) " () " (str i) "))\n") mods)
+      (cons (cat "(import m" (str i) ")\n") imps))))
+
+;; Require linear scaling for one pair of sources in every language in `langs`.
+(def- xar-st-scale-langs-ok ((small str) (big str) (langs xar-StrList)) -> bool (!io)
+  (if (null langs)
+    t
+    (and (xar-st-scale-linear-ok small big (car langs))
+         (xar-st-scale-langs-ok small big (cdr langs)))))
+
+;; Applying an import must only reserve the names that import adds, in the shared, Go/C++,
+;; and Swift/Kotlin scopes, while whole-module and :only imports keep reserving theirs.
+(def- xar-st-import-scale-ok () -> bool (!io)
+  (let* ((pin-src (cat "(module m (export foo-bar) (def foo-bar () 41))\n"
+                       "(module n (export baz-qux) (def baz-qux () 1))\n"
+                       "(import m)\n(import n :only (baz-qux))\n"
+                       "(def g ((foo_bar i64)) -> i64 (+ foo_bar (foo-bar)))\n"
+                       "(def h ((baz_qux i64)) -> i64 (+ baz_qux (baz-qux)))\n"))
+         (pin-forms (cdr (xar-parse-lisp pin-src)))
+         (small (xar-st-scale-imports 0 500 nil nil))
+         (big (xar-st-scale-imports 0 4000 nil nil)))
+    (xar-st-report "import-scale"
+      (and (xar-has-all (xar-st-m-rs pin-src pin-forms "py" nil)
+             "def g(foo_bar_2: int)" "def h(baz_qux_2: int)")
+           (xar-has-all (xar-st-m-rs pin-src pin-forms "cpp" nil)
+             "g(int64_t foo_bar_2)" "h(int64_t baz_qux_2)")
+           (xar-st-scale-langs-ok small big (list "py" "go" "cpp" "swift")))
+      "4000 imports scale linearly and imported names stay reserved")))
+
 (def xar-st-render-malformed () (!io !try)
   (let* ((langs (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin" "compact"))
          (cases (list
@@ -2405,7 +2439,7 @@
                        (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin") "Match error:"))
          (erl-wide-ok (xar-st-erl-wide-ok))
          (wd-ok (xar-st-wide-deep-ok))
-         (scale-ok (and (xar-st-rust-struct-scale-ok) (xar-st-cpp-struct-scale-ok)))
+         (scale-ok (and (xar-st-rust-struct-scale-ok) (xar-st-cpp-struct-scale-ok) (xar-st-import-scale-ok)))
          (tr-st-ok (and (xar-st-slash-trait-and-strip-ok) (xar-st-map-fold-ok)))
          (cmp-ok (and (eq (at cr1 0) 'ok) (equal (car (at cr1 1)) cf1)
                       (eq (at cr2 0) 'ok) (equal (car (at cr2 1)) cf2)

@@ -510,20 +510,10 @@
                  (al0 (xar-env-aliases env))
                  (al1 (put (if (null al0) (map) al0) apfx tm))
                  (uq0 (let ((m (xar-env-unqual env))) (if (null m) (map) m)))
-                 (uq1
-                   (cond
-                     ((and has-on (xar-proper-list-p onlys))
-                      (xar-env-add-only uq0 tm onlys))
-                     (has-al uq0)
-                     (t
-                      (let* ((exp-all (if (null stbl) nil (get stbl (cat "__mod_exp_all_" tm))))
-                             (exps (if (null stbl) nil (get stbl (cat "__mod_exps_" tm)))))
-                        (if (and (not exp-all) (not (null exps)))
-                          (xar-env-add-keys uq0 tm (map-keys exps))
-                          (let ((defs (if (null stbl) nil (get stbl (cat "__mod_defs_" tm)))))
-                            (if (null defs) uq0 (xar-env-add-keys uq0 tm (map-keys defs)))))))))
+                 (added (xar-import-added-keys has-al has-on onlys tm stbl))
+                 (uq1 (xar-env-add-keys uq0 tm added))
                  (kw (xar-env-kw env))
-                 (u1 (xar-L-add-used-idents (map-keys uq1) kw (xar-env-used env)))
+                 (u1 (xar-L-add-used-idents added kw (xar-env-used env)))
                  (u2 (put u1 (xar-L-sanitize-ident apfx kw) t)))
             (xar-env-with-mod (xar-env-with-used env u2) (xar-env-curmod env) al1 uq1)))))))
 
