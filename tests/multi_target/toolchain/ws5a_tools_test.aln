@@ -119,6 +119,48 @@
                     (cat "rc=" (str rc-kt) " err=" err-kt))))
           (fx+ f1 f2))))))
 
+;; Verify Swift/Kotlin escape bidi controls in string literals (Trojan-source
+;; safety, matching py/js/ts/rust) while passing other valid UTF-8 through.
+(def ws5a-test-render-sk-bidi ((td str)) -> i64 (!io !fs !exec)
+  (let* ((rtl (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
+         (lrm (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 142)))
+         (arlm (cat (bytes-byte 216) (bytes-byte 156)))
+         (lsep (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)))
+         (emoji (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (src (cat "(def m-bidi () \"a" rtl "b\")\n"
+                   "(def m-lrm () \"a" lrm "b\")\n"
+                   "(def m-arlm () \"a" arlm "b\")\n"
+                   "(def m-lsep () \"a" lsep "b\")\n"
+                   "(def m-emoji () \"a" emoji "b\")\n"
+                   "(def main () (m-bidi))\n"))
+         (p (cat td "/render_sk_bidi.aln")))
+    (bytes-write-file src p 420)
+    (bind (rc-sw out-sw err-sw) (ws5a-exec (list "./build/alien-render" "--lang" "swift" p))
+      (bind (rc-kt out-kt err-kt) (ws5a-exec (list "./build/alien-render" "--lang" "kotlin" p))
+        (let ((f1 (chk-indented "alien-render swift escapes bidi controls in strings"
+                    (and (fx= rc-sw 0)
+                         (has-substr-p out-sw "a\\u{202e}b")
+                         (has-substr-p out-sw "a\\u{200e}b")
+                         (has-substr-p out-sw "a\\u{061c}b")
+                         (not (has-substr-p out-sw rtl))
+                         (not (has-substr-p out-sw lrm))
+                         (not (has-substr-p out-sw arlm))
+                         (has-substr-p out-sw lsep)
+                         (has-substr-p out-sw emoji))
+                    (cat "rc=" (str rc-sw) " err=" err-sw)))
+              (f2 (chk-indented "alien-render kotlin escapes bidi controls in strings"
+                    (and (fx= rc-kt 0)
+                         (has-substr-p out-kt "a\\u202eb")
+                         (has-substr-p out-kt "a\\u200eb")
+                         (has-substr-p out-kt "a\\u061cb")
+                         (not (has-substr-p out-kt rtl))
+                         (not (has-substr-p out-kt lrm))
+                         (not (has-substr-p out-kt arlm))
+                         (has-substr-p out-kt lsep)
+                         (has-substr-p out-kt emoji))
+                    (cat "rc=" (str rc-kt) " err=" err-kt))))
+          (fx+ f1 f2))))))
+
 ;; Verify alien-lean and alien-verify preserve pure export-c proofs and reject pure calls to extern-c / ffi-*.
 (def ws5a-test-lean-verify ((td str)) -> i64 (!io !fs !exec)
   (let* ((good-src (cat "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n"
@@ -276,9 +318,10 @@
     (let ((fails (fx+ (ws5a-test-fmt td)
                       (fx+ (ws5a-test-render td)
                            (fx+ (ws5a-test-render-sk-bool td)
-                                (fx+ (ws5a-test-lean-verify td)
-                                     (fx+ (ws5a-test-eval td)
-                                          (ws5a-test-air td))))))))
+                                (fx+ (ws5a-test-render-sk-bidi td)
+                                     (fx+ (ws5a-test-lean-verify td)
+                                          (fx+ (ws5a-test-eval td)
+                                               (ws5a-test-air td)))))))))
       (if (fx= fails 0)
         (progn
           (print "=== WS-5A Tools Parity: ALL PASSED ===")

@@ -37,11 +37,16 @@
           (xar-sk-escape-str-loop s (fx+ i 1) n (fx+ i 1)
             (cons (xar-sk-esc-ascii cc kt) (xar-cge-flush s seg i acc)) kt)
           (xar-sk-escape-str-loop s (fx+ i 1) n seg acc kt))
-        (let ((k (xar-utf8-seq-len s i n)))
-          (if (fx> k 0)
-            (xar-sk-escape-str-loop s (fx+ i k) n seg acc kt)
-            (xar-sk-escape-str-loop s (fx+ i 1) n (fx+ i 1)
-              (cons (xar-sk-u-byte cc kt) (xar-cge-flush s seg i acc)) kt)))))))
+        ;; Escape bidi controls like the py/js/ts/rust pipeline (Swift `\u{h}`, Kotlin `\uHHHH`).
+        (let ((bk (xar-cpp-bidi-len s i n)))
+          (if (fx> bk 0)
+            (xar-sk-escape-str-loop s (fx+ i bk) n (fx+ i bk)
+              (cons (xar-bidi-esc s i bk (if kt "py" "rust")) (xar-cge-flush s seg i acc)) kt)
+            (let ((k (xar-utf8-seq-len s i n)))
+              (if (fx> k 0)
+                (xar-sk-escape-str-loop s (fx+ i k) n seg acc kt)
+                (xar-sk-escape-str-loop s (fx+ i 1) n (fx+ i 1)
+                  (cons (xar-sk-u-byte cc kt) (xar-cge-flush s seg i acc)) kt)))))))))
 ;; Wrap a byte string in a Swift or Kotlin double-quoted string literal.
 (def xar-sk-escape-str ((s str) (kt bool)) -> str
   (xar-sk-escape-str-loop s 0 (len s) 0 nil kt))
