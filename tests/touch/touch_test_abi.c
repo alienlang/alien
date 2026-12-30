@@ -15,7 +15,7 @@
 
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
 typedef int16_t i16; typedef int32_t i32; typedef int64_t i64;
-/* List active rows instead of compiling them when the Alien checker asks. */
+/* Report active rows without compiling them when the Alien checker asks for facts. */
 #ifdef AM_TEST_ABI_FACTS
 #define S(...) "S " #__VA_ARGS__
 #define M(...) "M " #__VA_ARGS__
@@ -54,20 +54,17 @@ int32_t am_t_utf8_valid(const uint8_t *p, uint64_t n) { return am_utf8_valid(p, 
 uint32_t am_t_utf8_cps(const uint8_t *p, uint64_t n) { return am_utf8_codepoints(p, (size_t)n); }
 void am_t_sha256(const uint8_t *d, uint64_t n, uint8_t out[32]) { am_sha256(d, (size_t)n, out); }
 
-/* am_t_fn returns the inline helper or entry point of that name, or NULL if this build has none. */
+/* am_t_fn returns the C function of that name: a static inline helper, or an
+ * entry point that some builds leave out. NULL where this build has none. */
 typedef void (*AmTFn)(void);
 #endif
 
 #if !defined(AM_TEST_ONLY_ANIM) && !defined(AM_TEST_ONLY_PHASE0)
 #include <sys/stat.h>
 #include "am_runtime.h"
+#include "am_ambp_stream.h"
 #include "am_layout_v2.h"
 #include "am_primitives.h"
-#ifdef AM_IOS_ABI_ASSERTS
-#include "am_layouts.h" /* emitted from am_layouts.als */
-S(AmAmbpStreamReader, 40) M(AmAmbpStreamReader, dst_used, 12, u32) M(AmAmbpStreamReader, started, 32, u8) M(AmAmbpStreamReader, aborted, 34, u8)
-S(AmAmbsHostGate, 72) M(AmAmbsHostGate, applied_epoch, 52, u32) M(AmAmbsHostGate, applied_seq, 56, u32) M(AmAmbsHostGate, has_inflight, 69, u8)
-#endif
 #ifdef AM_TEST_WITH_PTHREAD
 #include <pthread.h>
 #include <stdlib.h>
@@ -84,8 +81,12 @@ M(AmTNode, kind, 32, u8) M(AmTNode, x, 44, i32) M(AmTNode, y, 48, i32) M(AmTNode
 M(AmTreeHdr, env_off, 56, u32) S(AmWave3EnvBlock, 16)
 M(AmWave3EnvBlock, safe_left, 0, i32) M(AmWave3EnvBlock, safe_right, 4, i32) M(AmWave3EnvBlock, keyboard_bot, 8, i32)
 S(AmMKey, 32) M(AmMKey, max_w_q4, 12, i32) M(AmMKey, text, 16, const u8 *) M(AmMKey, text_len, 24, u16)
-S(AmVarList, 24) S(AmPrimSection, 24) S(AmPrimPinned, 16) S(AmVarListWindow, 40) M(AmVarListWindow, window_origin_y_q4, 8, i64)
-M(AmVarListWindow, content_h_q4, 16, i64) M(AmVarListWindow, clamped_scroll_q4, 32, i64) S(AmAppStats, 32) M(AmAppStats, frame_arena_peak, 8, u32)
+S(AmAmbpStreamReader, 40) M(AmAmbpStreamReader, dst_used, 12, u32) M(AmAmbpStreamReader, started, 32, u8)
+M(AmAmbpStreamReader, aborted, 34, u8) S(AmAmbsHostGate, 72) M(AmAmbsHostGate, applied_epoch, 52, u32)
+M(AmAmbsHostGate, applied_seq, 56, u32) M(AmAmbsHostGate, has_inflight, 69, u8) S(AmVarList, 24)
+S(AmPrimSection, 24) S(AmPrimPinned, 16) S(AmVarListWindow, 40) M(AmVarListWindow, window_origin_y_q4, 8, i64)
+M(AmVarListWindow, content_h_q4, 16, i64) M(AmVarListWindow, clamped_scroll_q4, 32, i64)
+S(AmAppStats, 32) M(AmAppStats, frame_arena_peak, 8, u32)
 S(AmApp, 197936) S(AmExecCtx, 120) S(AmSlabConfig, 68) S(AmVNodeObj, 152) S(AmLayoutStyle, 60) S(AmBindEntry, 8)
 A(magic, 0, u32) A(host_policy_mask, 4, u32) A(owner_tid, 8, size_t) A(busy, 16, u32) M(AmApp, owns_slab, 20, bool) A(gc_runs, 40, u32)
 A(gc_compactions, 44, u32) A(cfg.tree_snapshot_bytes, 72, u32) A(cfg.patch_buf_bytes, 64, u32)
