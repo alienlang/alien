@@ -332,6 +332,11 @@
           (same "plan buffer dtype"
                 (m/dlpack-validate-ptr-args "input" (list (m/make-dlptrarg 4096 1 42 0)))
                 (er -1 "ERR_INVALID_ARG bad input[0] dtype or numel"))
+          (same "plan buffer flags stop at the u32 maximum"
+                (list (m/dlpack-validate-ptr-args "input" (list (m/make-dlptrarg 4096 1 0 4294967295)))
+                      (m/dlpack-validate-ptr-args "input" (list (m/make-dlptrarg 4096 1 0 4294967295)
+                                                                (m/make-dlptrarg 8192 1 0 4294967296))))
+                (list '(ok 4) (er -1 "ERR_INVALID_ARG bad input[1] dtype or numel")))
           (same "too many plan buffers" (m/dlpack-validate-ptr-args "input" (repeat-arg 4097 nil))
                 (er -1 "ERR_INVALID_ARG plan IO count out of range"))
           (same "plan buffers at the count limit" (let ((r (m/dlpack-validate-ptr-args "input" (repeat-arg 4096 nil))))
@@ -403,6 +408,10 @@
             (same "negative stride" (chk (tens 4096 2 2 1 (f32) '(4) '(-1) 0))
                   (er -9 "ERR_UNSUPPORTED non-contiguous DLPack tensor"))
             (same "a dim of 1 carries anything" (chk (tens 4096 2 2 3 (f32) '(2 1 4) '(4 -999 1) 0)) '(ok 0 8))
+            (same "a dim of 1 still needs an i64 stride"
+                  (list (chk (tens 4096 2 2 3 (f32) '(2 1 4) '(4 9223372036854775807 1) 0))
+                        (chk (tens 4096 2 2 3 (f32) '(2 1 4) '(4 9223372036854775808 1) 0)))
+                  (list '(ok 0 8) (er -9 "ERR_UNSUPPORTED non-contiguous DLPack tensor")))
             (same "empty ignores strides" (chk (tens 0 2 2 2 (f32) '(0 3) '(7 7) 0)) '(ok 0 0))
             (same "stride length" (chk (tens 4096 2 2 2 (f32) '(2 3) '(3) 0))
                   (er -9 "ERR_UNSUPPORTED non-contiguous DLPack tensor"))
@@ -498,6 +507,12 @@
                     (m/dlview-dev-ptr (pay (view (sess y) (drv y) (pay y)))))
                   4112)
             (same "cpu device id ignored" (car (reply (imp (cpu) (world) (mgd (tens 4096 1 999 1 (f32) '(4) nil 0)) 1))) 'ok)
+            (same "cpu device id stops at the i32 maximum"
+                  (let* ((a (imp (cpu) (world) (mgd (tens 4096 1 2147483647 1 (f32) '(4) nil 0)) 1))
+                         (b (imp (sess a) (drv a) (mgd2 (tens 8192 1 2147483648 1 (f32) '(4) nil 0)) 1)))
+                    (list (car (reply a)) (reply b) (pay (stats (sess b) (drv b)))
+                          (m/dlview-data (pay (view (sess b) (drv b) (pay a)))) (calls (drv b) 'deleter)))
+                  (list 'ok (er -9 "ERR_UNSUPPORTED DLPack device mismatch") '(1 16 0) 4096 nil))
             (same "cuda device id"
                   (reply (imp (gpu) (world) (mgd (tens 4096 2 3 1 (f32) '(4) nil 0)) 1))
                   (er -9 "ERR_UNSUPPORTED DLPack CUDA device_id mismatch"))

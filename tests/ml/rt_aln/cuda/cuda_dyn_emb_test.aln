@@ -583,12 +583,51 @@
       (check "device span stops at 64 GiB" (and (not (null view)) (= (d/tensor-count (tensor! view)) 17179869184)
         (= (cdr (d/bind-device s0 (owner) 0 17179869185 (compute))) 0))))))
 
+;; Tensor sizes and Adam narrowing: a refused call returns its error as data
+;; and leaves the live table exactly as it found it.
+(def- test-tensor-sizes () -> bool (!io !try)
+  (let* ((cr (create (fresh nil) "4" "2" "f32" "lru" "0" "0")) (h (str (value-h cr)))
+         (k1 (host (d/reply-session cr) 4 (vec 7))) (w1 (host (car k1) 0 (vec 1082130432 1086324736)))
+         (ir (require-ok (op (car w1) "DYN_EMB_IMPORT" (list h (str (cdr k1)) (str (cdr w1))))))
+         (k2 (host (d/reply-session ir) 4 (vec 9 10)))
+         (w3 (host (car k2) 0 (vec 1065353216 1073741824 1077936128)))
+         (ids (host (car w3) 4 (vec 7))) (empty (host (car ids) 2 (vec 0 0)))
+         (offs (host (car empty) 2 (vec 0 1))) (d1 (host (car offs) 0 (vec 1065353216)))
+         (d2 (host (car d1) 0 (vec 1065353216 1073741824))) (s0 (car d2))
+         (short-import (xa-try (lambda () (op s0 "DYN_EMB_IMPORT" (list h (str (cdr k2)) (str (cdr w3)))))))
+         (bi (if (eq (at short-import 0) 'ok) (at short-import 1) nil))
+         (stats "size=1 cap=4 hits=0 misses=0 inserts=1 evictions=0")
+         (tab (lambda ((r (d/Reply Mock))) (table! (d/find-table (d/reply-session r) (parse-h h)))))
+         (bd (op s0 "DYN_EMB_BWD_SGD" (list h (str (cdr d1)) (str (cdr ids)) (str (cdr empty)) "0.5" "0" "0")))
+         (exact (op s0 "DYN_EMB_BWD_SGD" (list h (str (cdr d2)) (str (cdr ids)) (str (cdr offs)) "0.5" "0" "0")))
+         (adam (lambda ((b1 str)) (op s0 "DYN_EMB_BWD_ADAM"
+                 (list h (str (cdr d2)) (str (cdr ids)) (str (cdr offs)) "0.5" "1" "0" b1 "0.5" "0"))))
+         (near (adam "0.99999994")) (rounded (adam "0.99999998")))
+    (and
+      (check "import weights need every row element"
+        (and (equal (d/reply-value ir) "1") (not (null bi)) (equal (code bi) "ERR_RANGE")
+             (equal (msg bi) "DYN_EMB_IMPORT weights too small") (silent? bi)
+             (equal (tde/table-stats (tab bi)) stats) (= (tde/table-find (tab bi) 9) -1)
+             (equal (tde/row-weights (tde/table-row (tab bi) 0)) (vec 1082130432 1086324736))))
+      (check "backward dout needs the full output row"
+        (and (equal (code bd) "ERR_RANGE") (equal (msg bd) "DYN_EMB_BWD_ADAGRAD dout size mismatch")
+             (equal (tde/table-stats (tab bd)) stats)
+             (equal (tde/row-weights (tde/table-row (tab bd) 0)) (vec 1082130432 1086324736))
+             (equal (d/reply-value exact) "1")
+             (equal (tde/row-weights (tde/table-row (tab exact) 0)) (vec 1080033280 1084227584))))
+      (check "Adam beta1 that narrows to one is refused"
+        (and (equal (d/reply-value near) "1") (= (tde/row-step (tde/table-row (tab near) 0)) 1)
+             (equal (code rounded) "ERR_INVALID_ARG")
+             (equal (msg rounded) "invalid DYN_EMB_BWD_ADAM betas") (silent? rounded)
+             (equal (tde/table-stats (tab rounded)) stats) (= (tde/row-step (tde/table-row (tab rounded) 0)) 0)
+             (equal (tde/row-weights (tde/table-row (tab rounded) 0)) (vec 1082130432 1086324736)))))))
+
 ;; Run the same entry in alien-run and in each native optimization mode.
-(def xa-cli-main () -> int !io
+(def xa-cli-main () -> int (!io !try)
   (if (and (test-hash) (test-rank) (test-wire) (test-philox) (test-forward) (test-training) (test-bf16)
            (test-adagrad-lanes) (test-backward-wire) (test-ownership) (test-span)
            (fatal-cases '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911))
            (nonfatal-case 704) (nonfatal-case 713) (nonfatal-case 900) (nonfatal-case 999)
-           (test-capture) (test-lifecycle) (test-rollback) (test-export-rollback) (test-device-forward) (test-epoch) (test-r3-regressions) (test-limits))
+           (test-capture) (test-lifecycle) (test-rollback) (test-export-rollback) (test-device-forward) (test-epoch) (test-r3-regressions) (test-limits) (test-tensor-sizes))
     (progn (print "[PASS] cuda_dyn_emb strict mock and numerical suite") 0) 1))
-(def main () -> int !io (xa-cli-main))
+(def main () -> int (!io !try) (xa-cli-main))
