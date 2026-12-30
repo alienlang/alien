@@ -94,8 +94,12 @@
                     (cat core "adm_codec_s.als"))
               (step k "adm_core_leaf_s" (append leaf (list "--allow-extern-c")) (cat lib "adm_core_leaf_s.aln"))
               (step k "adm_store_leaf_s" leaf (cat lib "adm_store_leaf_s.aln"))
-              ;; The Apple hooks call a function of this leaf and check its signature mark at link time.
-              (step k "adm_store_posix_leaf_s" (if apple (append leaf (list "--emit-leaf-sigs")) leaf) (cat core "adm_store_posix_leaf_s.aln")))
+              ;; The Apple hooks call a function of this leaf and check its signature mark at link time. The storage adapter
+              ;; includes its header.
+              (step k "adm_store_posix_leaf_s"
+                    (append (if apple (append leaf (list "--emit-leaf-sigs")) leaf)
+                            (list "--emit-header" (cat (kit-out k) "/adm_store_posix_leaf_s.h")))
+                    (cat core "adm_store_posix_leaf_s.aln")))
         (append
           (if apple
             (list (step k "adm_apple_hooks_s" (list "--hidden" "--verify-ir" "--allow-extern-leaf" "adm_sp_s_boot_take:4")
@@ -115,7 +119,8 @@
     (if (android-p tgt) "{\n  global:\n    Java_com_alien_dbmobile_*;\n  local:\n    *;\n};\n" nil))
 
   ;; The C files of ext/db_mobile/core that every library still has beside the objects of the kit. A file that takes over a duty
-  ;; of adm_core.c belongs here too; apple-gaps gets the text of these files and of no other.
+  ;; of adm_core.c belongs here too; apple-gaps gets the text of these files and of no other. They need the output folder of
+  ;; engine-steps on their include path.
   (def adapter-sources () -> (list str) (list "adm_store_posix.c"))
 
   ;; Command that links every object of k and extra (the storage adapter and, on Android, the JNI objects) to out: a static
@@ -401,7 +406,7 @@
           (t (wrong-visibility (cdr ds) want o (cons (cat o ": " (def-name (car ds)) (if want " is hidden" " is visible")) acc)))))
 
   ;; Platform duties on Apple that neither objs nor c-texts fulfill: the functions of
-  ;; the private Apple hooks in adm_leaf_s.h (hooks) and the call of adm_codec_s_cpu, without which the codec never uses
+  ;; the private Apple hooks (hooks) and the call of adm_codec_s_cpu, without which the codec never uses
   ;; the CRC32C instructions. Their home is adm_store_posix.c. adm_core.c stays until a real Apple
   ;; build and start test clears its removal. objs are the objects of the build for tgt and c-texts
   ;; the texts of adapter-sources. Only code sure to be compiled for tgt counts. The call must be

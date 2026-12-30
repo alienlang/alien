@@ -15,7 +15,8 @@
 
   ;; ---- Objects ----
 
-  ;; Compile host_codec_native.o and the lib/db_mobile + core leaves the whitebox driver links; nil on success.
+  ;; Compile host_codec_native.o and the lib/db_mobile + core leaves the whitebox driver links, and the C header of the store
+  ;; leaf, which the fixtures call; nil on success.
   (def build-wb-deps ((root str) (wd str) (tgt str)) -> (? str) (!io !fs-ro !exec !actors !try)
     (let* ((alien (sh/path-join root "build/alien"))
            (leaf (lambda ((src str) (obj str)) -> (list str)
@@ -29,7 +30,7 @@
                       "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
                       "--out-obj" (sh/path-join wd "hc.o"))
                 (leaf "lib/db_mobile/adm_core_leaf_s.aln" "cleaf.o")
-                (leaf "lib/db_mobile/adm_store_leaf_s.aln" "sleaf.o")
+                (append (leaf "lib/db_mobile/adm_store_leaf_s.aln" "sleaf.o") (list "--emit-header" (sh/path-join wd "adm_store_leaf_s.h")))
                 (leaf "ext/db_mobile/core/adm_core_s.aln" "core_s.o"))))))
 
   ;; Libc functions that wb_hooks.als imports, with their argument counts, and the static delete that its thread body calls.
@@ -118,7 +119,8 @@
       (append (list "-D_GNU_SOURCE" "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" "-Dstatic=static __attribute__((used))"
                     "-Dfail_stat=(*(int *)wb_hook(2))" "-Dnegative_size=(*(int *)wb_hook(10))")
         (append (support/each (lambda ((d str)) -> str (cat "-I" d)) dirs)
-                (list "-include" (sh/path-join wd "wb_trap.h") "-include" "adm_store_posix.c" "-include" (sh/path-join wd (cat main ".h"))
+                (list "-include" (sh/path-join wd "wb_trap.h") "-include" "adm_store_posix.c"
+                      "-include" (sh/path-join wd "adm_store_leaf_s.h") "-include" (sh/path-join wd (cat main ".h"))
                       "-c" src "-o" obj)))))
 
   ;; Command that makes the exposed names of object obj global, in place, with the tool oc.
@@ -182,7 +184,7 @@
   ;; Builds the unit of every build bs and makes its names global; nil on success.
   (def- build-units ((root str) (wd str) (bs (list Build))) -> (? str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((src (sh/path-join wd "pleaf_wb.c")) (_w (write-file src (fixture-source nil))) (_t (write-trap-header wd))
-           (dirs (list (sh/path-join root "ext/db_mobile/core"))) (oc (or (objs/find-objcopy) "objcopy")))
+           (dirs (list (sh/path-join root "ext/db_mobile/core") wd)) (oc (or (objs/find-objcopy) "objcopy")))
       (or (support/first-bad
             (support/batch wd (support/each (lambda ((b Build)) -> (list str)
                                               (tu-argv wd (strict-cc b) dirs "wb_full" src (unit-obj wd (build-tag b)))) bs)))
@@ -266,7 +268,7 @@
     (let* ((dir (sh/path-join wd name)) (_m (sh/mkdir-p dir)) (c (sh/path-join dir "adm_store_posix.c"))
            (_h (write-file (sh/path-join dir "adm_store.h") hdr)) (_c (write-file c src)))
       (list cc "-std=c11" "-fsyntax-only" "-w" "-Wno-incompatible-pointer-types" (cat "-I" dir)
-            (cat "-I" (sh/path-join root "ext/db_mobile/core")) c)))
+            (cat "-I" (sh/path-join root "ext/db_mobile/core")) (cat "-I" wd) c)))
 
   ;; src with its only occurrence of old replaced by new, or "" when there is not exactly one.
   (def- replace-only ((src str) (old str) (new str)) -> str
@@ -358,7 +360,7 @@
                          (if cc23 (list (make-delete "Clang 23 plain" "delete_23" cc23 native nil nil)) nil)))
              (compile (lambda ((b Delete)) -> (list str)
                         (append (list (delete-cc b) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DADM_NO_NATIVE_ENGINE" "-pthread" "-ffunction-sections"
-                                      "-fno-jump-tables" "-Dstatic=static __attribute__((used))" (cat "-I" core-dir))
+                                      "-fno-jump-tables" "-Dstatic=static __attribute__((used))" (cat "-I" core-dir) (cat "-I" wd))
                                 (append (delete-flags b) (list "-c" (delete-src b) "-o" (obj b))))))
              (program (lambda ((hooks (list str)) (b Delete)) -> (vec any)
                         (vec (delete-label b)

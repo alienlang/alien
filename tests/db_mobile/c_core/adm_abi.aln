@@ -2,7 +2,7 @@
 ;;;
 ;;; The table is Alien data: a C name is a string, and everything else is a symbol, a number or a list. adm_abi_check.aln spells
 ;;; every row as C11 static assertions against ext/db_mobile/core/adm_core.h, the two core sources and the system headers, so a
-;;; row that no longer matches its header fails to compile. The suites also use some of these offsets as plain numbers.
+;;; row that no longer matches its header fails to compile. The rows of the leaves are compared with the headers that the compiler writes. The suites also use some of these offsets as plain numbers.
 ;;; The macros below turn a function row into the callback, the import or the call of a suite, so what Alien passes is the
 ;;; signature that the C compiler has compared with the declaration.
 ;;;
@@ -126,7 +126,7 @@
       ((offsetof "struct dirent" "d_reclen") 16) ((sizeof "struct dirent" "d_reclen") 2) ((offsetof "struct dirent" "d_name") (19 19 21)) ((offsetof "struct utsname" "sysname") 0)
       ((offsetof "struct utsname" "machine") (260 260 nil)) ((sizeof "struct utsname") 2048 <=)
       ((sizeof "pthread_mutex_t") 64 <=) ((sizeof "pthread_cond_t") 64 <=) ((sizeof "pthread_t") 8)
-      ((sizeof (ptr void)) 8) ((sizeof size) 8) ((sizeof "ssize_t") 8) ((sizeof "off_t") 8) ((sizeof int) 4) ((sizeof bool) 1)
+      ((sizeof (ptr void)) 8) ((sizeof "uintptr_t") 8) ((sizeof size) 8) ((sizeof "ssize_t") 8) ((sizeof "off_t") 8) ((sizeof int) 4) ((sizeof bool) 1)
       ((sizeof "pid_t") 4) ((sizeof status) 4)
       ("ADM_FAULT_NONE" 0) ("ADM_FAULT_FILE_WRITE" 1) ("ADM_FAULT_FILE_FLUSH" 2) ("ADM_DUR_CLASS_POWER" 2)
       ("ADM_ADMP_MIN_BYTES" 21) ("ADM_ADMR_MAX_BYTES" 4194304) ("ADM_OK" 0) ("ADM_ERR_BAD_RECORD" -2) ("ADM_ERR_CAPACITY_EXCEEDED" -11) ("ADM_ERR_UNKNOWN_OUTCOME" -14) ("ADM_SEG_KIND_ROWS" 2) ("ADM_SEG_KIND_REGISTERS" 3) ("ADM_ABI_ERR_NO_RESP" -5) ("ADM_ABI_ERR_RESP_PENDING" -6)
@@ -145,10 +145,20 @@
       ("ADM_ERR_DURABILITY_LOST" -15) ("ADM_ERR_IO" -16) ("ADM_ERR_UNSUPPORTED_PROFILE" -17)
       ("ADM_ERR_AUTH_FAILED" -18) ("ADM_ERR_WRONG_KEY" -19) ("ADM_ERR_BUSY" -20) ("ADM_ERR_UNMAP_FAILED" -21)
       ("ADM_MAX_ENC_NAME_BYTES" 240) ("ADM_MAX_LOGS" 16) ("ADM_MMAP_FLAG_V2_CAP" 256) ("ADM_OPEN_OPTS_V2_VERSION" 2)
-      ("ADM_OPEN_VERIFY_LAZY_BLOCK" 2) ("ADM_QUAR_CAP" 64) ("ADM_SEAL_KEY_BYTES" 32) ("ADM_SEAL_SALT_BYTES" 24)
+      ("ADM_OPEN_VERIFY_LAZY_BLOCK" 2) ("ADM_QUAR_CAP" 64) ("ADM_SEAL_KEY_BYTES" 32) ("ADM_SEAL_DB_ID_BYTES" 32) ("ADM_SEAL_SALT_BYTES" 24)
+      ("ADM_BRIDGE_MAX_NAME_BYTES" 64)
       ("ADM_SEG_KIND_GENESIS" 1) ("ADM_SEG_KIND_SEARCH" 4) ("ADM_SEG_KIND_VECTOR" 6) ("ADM_SLOT_FRAME_HEAD" 32)
       ("ADM_SLOT_FRAME_TAIL" 16) ("ADM_U60_MAX" 1152921504606846975) ("ADM_VEC_IMPORT_CERTIFY_LANES" 2)
       ("ADM_VEC_IMPORT_INPLACE_IMMUTABLE" 1)))
+
+  ;; Rows (member type) of the options and keys that the Android bridge fills in by offset. Equal width is not enough there.
+  (def- member-types () -> (list any)
+    '(("AdmOpenOptsV2.struct_size" u32) ("AdmOpenOptsV2.abi_version" u32) ("AdmOpenOptsV2.require_writable" i32)
+      ("AdmOpenOptsV2.mmap_override" i32) ("AdmOpenOptsV2.open_defs_mv" (ptr const u8)) ("AdmOpenOptsV2.open_defs_mv_len" size)
+      ("AdmOpenOptsV2.open_verify" i32) ("AdmOpenOptsV2.seg_format_override" i32)
+      ("AdmSealKeyConfig.db_id" (ptr const u8)) ("AdmSealKeyConfig.db_id_len" size) ("AdmSealKeyConfig.dek_atrest" (ptr const u8))
+      ("AdmSealKeyConfig.dek_atrest_len" size) ("AdmSealKeyConfig.group_id" u64) ("AdmSealKeyConfig.dek_sync" (ptr const u8))
+      ("AdmSealKeyConfig.dek_sync_len" size) ("AdmSealKeyConfig.min_generation" u64)))
 
   ;; Rows (function result parameters) of the public tables and hooks. A function is a member that points to one, a typedef of
   ;; such a pointer, or the name of a declared function.
@@ -230,10 +240,29 @@
       ("adm_s_seal_pack_req" i64 ((ptr u8) i64 i64 (ptr const i64) (ptr const u8) i64))
       ("adm_s_suspect_log_next_cand" i64 ((ptr const u8) i64 i64 (ptr i64)))))
 
-  ;; The same of adm_leaf_s.h: leaves with no production C caller, which only suites call.
-  (def- leaf-fns () -> (list any)
+  ;; The private Apple hooks. adm_store_posix.c defines all four and adm_core.c declares the one that it calls.
+  (def- memory-hook () -> (list any) '(("adm_apple_proc_available_memory" u64 ())))
+  (def- hook-fns () -> (list any)
+    (append (memory-hook)
+            '(("adm_apple_exclude_backup" status ((ptr const char))) ("adm_apple_set_protection" status ((ptr const char)))
+              ("adm_apple_read_boot_id" bool ((ptr char) size)))))
+
+  ;; Leaves with no production C caller, which only suites call: those of lib/db_mobile/adm_core_leaf_s.aln, then those of
+  ;; adm_store_leaf_s.aln beside it.
+  (def- core-leaf-fns () -> (list any)
     '(("adm_s_mv_skip_one" i64 ((ptr const u8) i64 i64))
-      ("adm_s_parse_vec_receipt" i64 ((ptr const u8) i64 i64 (ptr i64)))))
+      ("adm_s_parse_vec_receipt" i64 ((ptr const u8) i64 i64 (ptr i64)))
+      ("adm_s_copy_cstr" i64 ((ptr u8) i64 i64 i64 (ptr const u8) i64))
+      ("adm_s_rd_span_into" i64 ((ptr const u8) i64 i64 i64 (ptr i64) i64))
+      ("adm_s_rd_list_cnt" i64 ((ptr const u8) i64 i64))
+      ("adm_s_vec_heap_op" i64 ((ptr u8) i64 i64 i64 i64 (ptr u64)))
+      ("adm_s_parse_open_select_logs" i64 ((ptr const u8) i64 i64 (ptr i64)))
+      ("adm_s_log_name_eq" i64 ((ptr const u8) i64 i64))
+      ("adm_s_path_next_comp" i64 ((ptr const u8) i64 i64 (ptr i64)))))
+  (def- store-leaf-fns () -> (list any)
+    '(("adm_s_ed_fast_slot_plan" i64 (i64 (ptr const i64) (ptr i64)))
+      ("adm_s_ed_classify_state" i64 ((ptr const i64)))
+      ("adm_s_store_log_update" i64 (i64 (ptr u8) i64 i64 (ptr const i64) (ptr i64)))))
 
   ;; The row of xs named n.
   (def- row ((n any) (xs (list any))) -> any
@@ -248,11 +277,12 @@
   ;; Code for table number v. A triple becomes a vector, out of which host-pick of adm_test_ffi.aln takes this host's number.
   (def- num ((v any)) -> any (if (pairp v) (cons 'vec v) v))
 
-  ;; (abi-table): the struct, constant and function rows of adm_core.h, then those of adm_core.c, of
-  ;; adm_store_posix.c and of adm_leaf_s.h, as quoted data.
+  ;; (abi-table): the struct, constant, function and member type rows of adm_core.h, then those of adm_core.c, of
+  ;; adm_store_posix.c, of adm_core_leaf_s.h and of adm_store_leaf_s.h, as quoted data.
   (defmacro abi-table ()
-    `'((,(struct-rows) ,(const-rows) ,(fn-rows)) (,(private-rows) ,(private-consts) ,(private-fns))
-       (,(store-rows) ,(store-consts) nil) (nil nil ,(leaf-fns))))
+    `'((,(struct-rows) ,(const-rows) ,(fn-rows) ,(member-types))
+       (,(private-rows) ,(private-consts) ,(append (memory-hook) (private-fns)) nil)
+       (,(store-rows) ,(store-consts) ,(hook-fns) nil) (nil nil ,(core-leaf-fns) nil) (nil nil ,(store-leaf-fns) nil)))
 
   ;; (abi-off "struct" "member"): the offset of the member.
   (defmacro abi-off (s m) (num (nth 1 (member-row s m))))
@@ -305,7 +335,7 @@
 
   ;; The signature of function f as (parameters -> result), its parameters with names, or as types only.
   (def- fn-sig ((f any) (named any)) -> (list any)
-    (let* ((r (row f (append (fn-rows) (append (private-fns) (leaf-fns))))) (ts (ffi-types (nth 2 r))))
+    (let* ((r (row f (append (fn-rows) (append (private-fns) (core-leaf-fns))))) (ts (ffi-types (nth 2 r))))
       (list (if named (ffi-params ts '(a b c d e f g h i)) ts) '-> (ffi-type (nth 1 r)))))
 
   ;; (abi-callback "function" f): the C function pointer of the Alien function f, with that signature.

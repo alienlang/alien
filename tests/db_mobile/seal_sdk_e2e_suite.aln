@@ -83,19 +83,23 @@
 (def- ensure-seal-objs ((c Ctx)) -> bool (!io !fs-ro !exec)
   (and (aobj c "lib/db_mobile/profile_seal_native.aln" (lib-flags c "-O1" "adm_seal_"))
        (aobj c "lib/db_mobile/host_codec_native.aln" (lib-flags c "-O2" "adm_hc_"))))
-;; Everything the native programs link: the engine, seal and codec profiles, and the four leaves.
+;; Everything the native programs link: the engine, seal and codec profiles, and the four leaves. The POSIX leaf also
+;; writes the header that the adapter includes.
 (def- ensure-engine ((c Ctx)) -> bool (!io !fs-ro !exec)
   (and (aobj c "lib/db_mobile/profile_full_native.aln" (lib-flags c "-O1" ""))
        (ensure-seal-objs c)
        (all-of '("lib/db_mobile/adm_core_leaf_s.aln" "lib/db_mobile/adm_store_leaf_s.aln"
                  "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_core_s.aln")
          (lambda ((src str)) -> bool
-           (aobj c src (append '("--alien-s" "--hidden" "-O2")
-                               (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))))))
+           (aobj c src (append (list "--alien-s" "--hidden" "-O2")
+                               (cond ((s/contains src "adm_core_leaf_s") (list "--allow-extern-c"))
+                                     ((s/ends-with src "/adm_store_posix_leaf_s.aln")
+                                      (list "--emit-header" (w c "adm_store_posix_leaf_s.h")))
+                                     (t nil))))))))
 ;; The strict C11 compiler command of every native program here.
 (def- cc-cmd ((c Ctx)) -> (list str)
   (list (Ctx-cc c) "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-DADM_HAS_SEAL"
-        "-DADM_ENABLE_TEST_HOOKS" (cat "-I" (r c "ext/db_mobile/core"))))
+        "-DADM_ENABLE_TEST_HOOKS" (cat "-I" (r c "ext/db_mobile/core")) (cat "-I" (Ctx-wd c))))
 ;; The objects both native programs share, including helper name of c_core_objs.aln.
 (def- helper ((c Ctx) (name str)) -> bool (!io !fs-ro !exec)
   (ensure c name (objs/helper-argv (Ctx-root c) "x86-64-linux" name (o c name)) name))

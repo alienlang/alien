@@ -4,12 +4,13 @@
 #endif
 
 #include "adm_store.h"
-#include "adm_leaf_s.h"
+#include "adm_store_posix_leaf_s.h" /* Written by --emit-header. */
 
-/* Core and store leaves (hidden, verbatim --emit-header lines). */
+/* Typed Alien-S leaf forward declarations (hidden, verbatim --emit-header lines). */
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility push(hidden)
 #endif
+int64_t adm_codec_s_cpu(int64_t hw);
 int64_t adm_s_adme_log_hdr_valid(const uint8_t *hdr_base, int64_t hdr_len, int64_t calc_crc);
 int64_t adm_s_admn_fast_pair_decide(const uint8_t *g_hdr_base, int64_t g_hdr_len, const uint8_t *o_hdr_base, int64_t o_hdr_len, int64_t has_other);
 int64_t adm_s_adrs_prefetch_targets(const uint8_t *hbuf_base, int64_t hbuf_len, int64_t file_sz, uint64_t *out_blocks);
@@ -83,7 +84,7 @@ int64_t adm_s_store_policy(int64_t mode, const int64_t *vals, int64_t *out);
 #error "AlienDB Mobile POSIX target requires Linux/Android O_PATH or Apple F_GETPATH (vec parent ancestry check)"
 #endif
 
-/* Portable non-Apple stubs for the private Apple hooks in adm_leaf_s.h; Apple implementation below. */
+/* Portable non-Apple stubs for the private Apple hooks; Apple implementation below. */
 #ifndef __APPLE__
 AdmStatus adm_apple_exclude_backup(const char *path) { (void)path; return ADM_OK; }
 AdmStatus adm_apple_set_protection(const char *path) { (void)path; return ADM_OK; }

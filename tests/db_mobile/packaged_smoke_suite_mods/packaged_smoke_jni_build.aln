@@ -6,7 +6,7 @@
   (import host.packaged_consumer_jni_abi :as ja)
   (import host.jni_bridge :as bridge)
   (import packaged_smoke_suite_mods.packaged_smoke_common :only (Runs job ran))
-  (export JniBuild JniBuild-root JniBuild-cc JniBuild-tgt JniBuild-cflags JniBuild-san jni-host-target jni-path jni-alien-objs jni-alien-jobs jni-state-obj jni-alien-ok? edit-all hooked compile-argv link-argv jni-build)
+  (export JniBuild JniBuild-root JniBuild-cc JniBuild-wd JniBuild-tgt JniBuild-cflags JniBuild-san jni-host-target jni-path jni-alien-objs jni-alien-jobs jni-state-obj jni-alien-ok? edit-all hooked compile-argv link-argv jni-build)
 
   ;; Alien target of this host, or "" when the driver can't run here. The bridge calls getauxval, so only a Linux host
   ;; can link it, and the Android objects cover the other CPUs.
@@ -23,10 +23,14 @@
   ;; Path of a file in the work directory.
   (def jni-path ((b JniBuild) (name str)) -> str (sh/path-join (JniBuild-wd b) name))
 
-  ;; Alien objects of the adm_jni pass, as (source name flags...).
-  (def jni-alien-objs ((root str)) -> (list (list str))
-    (list (list "lib/db_mobile/adm_jni_leaf_s.aln" "leaf" "--alien-s" "--hidden")
-          (list "ext/db_mobile/android/adm_jni_shell_leaf_s.aln" "shell_leaf" "--alien-s" "--hidden")
+  ;; Alien objects of the adm_jni pass, as (source name flags...). The leaves and the codec, which only the declaration
+  ;; check needs, also write their C headers.
+  (def jni-alien-objs ((root str) (wd str)) -> (list (list str))
+    (list (list "lib/db_mobile/adm_jni_leaf_s.aln" "leaf" "--alien-s" "--hidden" "--emit-header" (sh/path-join wd "leaf.h"))
+          (list "ext/db_mobile/android/adm_jni_shell_leaf_s.aln" "shell_leaf" "--alien-s" "--hidden"
+                "--emit-header" (sh/path-join wd "shell_leaf.h"))
+          (list "ext/db_mobile/core/adm_codec_s.als" "codec" "--hidden" "--allow-static-mut" "--allow-crc32"
+                "--emit-header" (sh/path-join wd "codec.h"))
           (list "tests/db_mobile/host/packaged_consumer_sync_open_s.als" "sync_open" "--hidden" "--trap-mode" "sym:jm_dead")
           (list "tests/media/sdk_c_state.als" "slot" "--hidden" "--allow-static-mut")
           (list "tests/db_mobile/host/packaged_consumer_jni_driver.aln" "driver" "--strict-types" "--caps" "ffi,io" "--lib"

@@ -6,7 +6,7 @@
   (import host.packaged_consumer_jni_abi :as ja)
   (import host.jni_bridge :as bridge)
   (import packaged_smoke_suite_mods.packaged_smoke_common :only (Runs job run-jobs ran member? check-obj-magic passed))
-  (import packaged_smoke_suite_mods.packaged_smoke_jni_build :only (JniBuild JniBuild-root JniBuild-tgt JniBuild-san jni-host-target jni-path jni-alien-objs jni-alien-jobs jni-state-obj jni-alien-ok? jni-build))
+  (import packaged_smoke_suite_mods.packaged_smoke_jni_build :only (JniBuild JniBuild-root JniBuild-wd JniBuild-tgt JniBuild-san jni-host-target jni-path jni-alien-objs jni-alien-jobs jni-state-obj jni-alien-ok? jni-build))
   (import packaged_smoke_suite_mods.packaged_smoke_jni_decls :only (decl-tasks jni-headers header-jobs decl-texts check-jni-declarations check-jni-missing-core))
   (import packaged_smoke_suite_mods.packaged_smoke_jni_variants :only (Mutant Mutant-id Mutant-row mutant-outcome exit-line-note slice-mutants jni-variants run-jni-jobs variant-result baseline-ok? item-mutants))
   (export check-jni-item check-case-counts jni-pass)
@@ -143,12 +143,12 @@
       (cond
         ((null (JniPass-cc p)) (print "[SKIP] packaged_consumer_smoke adm_jni: cc/clang not found") 1)
         ((null b) (print "[SKIP] packaged_consumer_smoke adm_jni: unsupported host target") 1)
-        ((not (jni-alien-ok? runs (append (jni-alien-objs root) (list (jni-state-obj))))) -1)
+        ((not (jni-alien-ok? runs (append (jni-alien-objs root (JniBuild-wd b)) (list (jni-state-obj))))) -1)
         ((not (null sl)) (passed (check-jni-slice runs sl)))
         (t (if (null (JniBuild-san b))
              (print "[SKIP] packaged_consumer_smoke adm_jni ASan/UBSan: sanitizer runtime unavailable")
              0)
-           (if (not (fx= (check-jni-declarations root runs texts (JniPass-misses p)) 0)) -1
+           (if (not (fx= (check-jni-declarations root (JniBuild-wd b) runs texts (JniPass-misses p)) 0)) -1
              (passed (check-jni-driver b runs (cdr (nth 2 texts)))))))))
   ;; Compare the size of one fault list of jni_mutants.aln with its pin.
   (def- check-case-count ((name str) (got i64) (want i64)) -> i64 !io
@@ -170,11 +170,11 @@
            (b (if (or own (not (null ms))) (jni-build root wd cc tgt) nil)))
       (if (null b)
         (make-JniPass cc nil (make-map) nil nil)
-        (let* ((runs1 (run-jobs w (cons (job "state" (bridge/state-argv root tgt (jni-path b "state.o")))
-                                        (append (header-jobs b (jni-headers))
-                                                (jni-alien-jobs root wd tgt (jni-alien-objs root))))
+        (let* ((runs0 (run-jobs w (cons (job "state" (bridge/state-argv root tgt (jni-path b "state.o")))
+                                        (jni-alien-jobs root wd tgt (jni-alien-objs root wd)))
                                 (make-map)))
-               (texts (decl-texts root runs1))
+               (runs1 (run-jobs w (header-jobs b (jni-headers root wd)) runs0))
+               (texts (decl-texts root wd runs1))
                (misses (if own (decl-tasks texts (mutants/decl-cases)) nil))
                (more (if own (android-jobs b (android-targets)) nil)))
           (make-JniPass cc b (run-jni-jobs b w more (jni-variants (cdr (nth 2 texts)) tgt own ms) runs1) texts misses))))))

@@ -331,7 +331,7 @@
                     (compile-typed root wd tgt nm nil)
                     (build-core root wd use-cc san variant)
                     (done-p (run-tool (cat nm " link")
-                                      (append (list use-cc "-std=c11" "-O1" "-g" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                                      (append (list use-cc "-std=c11" "-O1" "-g" (cat "-I" (sh/path-join root "ext/db_mobile/core")) (cat "-I" wd))
                                               (append san
                                                       (append (list (sh/path-join wd (cat nm ".o")) (sh/path-join wd (cat "wb_core_" variant ".o"))
                                                                     (sh/path-join wd "wb_hooks.o") (sh/path-join wd "wb_words.o")

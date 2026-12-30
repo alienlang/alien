@@ -329,6 +329,7 @@
                     (c0p (if (= c0c 0)
                            (run "Compile db_mobile Typed Alien-S adm_store_posix_leaf_s.o"
                              (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
+                                   "--emit-header" (cat db-dir "/adm_store_posix_leaf_s.h")
                                    "--file" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "--out-obj" pleaf-obj))
                            1))
                     (c0s (if (= c0p 0)
@@ -356,7 +357,7 @@
                           (run "Link AlienPic Studio v10 db_mobile Native shell smoke (UBSan-trap)"
                             (list clang "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
                                   "-fsanitize=undefined" "-fsanitize-trap=undefined" "-pthread"
-                                  "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core"
+                                  "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core" (cat "-I" db-dir)
                                   par-obj worker-obj wops-obj "ext/db_mobile/core/adm_core.c"
                                   "ext/db_mobile/core/adm_store_posix.c"
                                   hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj "-o" bin))

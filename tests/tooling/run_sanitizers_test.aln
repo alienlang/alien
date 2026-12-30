@@ -238,9 +238,16 @@
   (vec "ml_mobile pool probe"
        (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_runtime.aln" "--emit-pool-probe" wd) nil nil 300))
 
-;; Compile job for the Typed Alien-S db_mobile leaf object <stem>.o built from src (shared across sanitizer tiers).
+;; Compile job for the Typed Alien-S db_mobile leaf object <stem>.o and its C header <stem>.h, which the C sources
+;; include, built from src (shared across sanitizer tiers).
 (def- dbm-alien-s-spec ((wd str) (stem str) (src str)) -> any !exec
-  (alien-s-leaf-job (cat "db_mobile " stem ".o build") src (sh/path-join wd (cat stem ".o"))))
+  (vec (cat "db_mobile " stem ".o build")
+       (layout-build/args "."
+         (append (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) (layout-build/opt-flag src)
+                       "--verify-ir" "--emit-header" (sh/path-join wd (cat stem ".h")))
+                 (append (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)
+                         (list "--file" src "--out-obj" (sh/path-join wd (cat stem ".o"))))))
+       nil nil 300))
 
 ;; Compile job for one freestanding Typed Alien-S ml_mobile leaf object (shared across sanitizer tiers). An empty qdef
 ;; selects a standalone .als.
@@ -1188,7 +1195,7 @@
                               (append (tier-base t0)
                                       (cons "-DADM_NO_NATIVE_ENGINE"
                                             (cons "-Iext/db_mobile/core"
-                                                  (append (dbm-core-srcs wd)
+                                                  (append (cons (cat "-I" wd) (dbm-core-srcs wd))
                                   (list "-pthread" "-lm" "-ldl" "-o" (art wd t0 "dbm_c_store_conformance"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")

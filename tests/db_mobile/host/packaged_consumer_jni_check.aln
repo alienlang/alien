@@ -269,40 +269,44 @@
     (if (and (fx>= got 0) (fx= got want)) nil
       (list (cat what ": adm_jni.aln uses " (str want) ", the headers lay out " (str got)))))
 
-  ;; The bridge addresses its call frame, the core's config and options, and its process-wide block by byte offset.
-  ;; Lay those records out from the preprocessed headers and compare every offset it uses, along with the room it
-  ;; reserves for a mutex, a thread key and the teardown scratch of all 80 slots.
+  ;; The bridge's call frame in order: the constant that names each field, or "" for one that the bridge doesn't address, and
+  ;; the field's size. The leaves write the four words of the pin and take three keys of 32 bytes in front of the core's config.
+  (def- frame-fields ((cfg i64) (opts i64)) -> (list (pair str i64))
+    (list (cons "" 8) (cons "F-PTR" 8) (cons "F-RESP" 8) (cons "F-IS-SHELL" 8)
+          ;; Three int32 and their padding.
+          (cons "F-STATUS" 16) (cons "F-REQ" 8) (cons "F-SIZES" 8) (cons "F-CAP" 8) (cons "F-RESP-LEN" 8) (cons "F-KEYS" 96)
+          (cons "F-CFG" cfg) (cons "F-NAME" 128) (cons "F-IO" 40) (cons "F-OPTS" opts) (cons "F-DB" 16) (cons "F-LENS" 24)
+          (cons "F-DONE" 8) (cons "F-VAL" 8) (cons "F-HANDLE" 8) (cons "F-BYTES" 0)))
+
+  ;; One error for each field of fs whose constant isn't the end of the fields before it, at-b.
+  (def- frame-errors ((forms any) (fs (list (pair str i64))) (at-b i64)) -> (list str)
+    (if (null fs) nil
+      (let ((name (car (car fs))) (rest (frame-errors forms (cdr fs) (fx+ at-b (cdr (car fs))))))
+        (if (or (equal name "") (fx= (constant forms name) at-b)) rest
+          (cons (cat "call frame " name ": adm_jni.aln uses " (str (constant forms name)) ", its fields put it at " (str at-b))
+                rest)))))
+
+  ;; The bridge addresses its call frame, the core's config and options, and its process-wide block by byte offset. Compare
+  ;; every offset it uses with the sizes of the fields before it, taking the core's records from the preprocessed headers,
+  ;; along with the room it reserves for a mutex, a thread key and the teardown scratch of all 80 slots.
   (def layout-errors ((c-text str) (bridge-text str)) -> (list str)
     (let* ((ts (d/c-tokens c-text)) (fs (source-forms bridge-text))
-           (call (d/c-layout ts "AdmJniCall")) (pin (d/c-layout ts "AdmJniPin"))
-           (keys (d/c-layout ts "AdmJniSealKeys")) (cfg (d/c-layout ts "AdmConfig"))
+           (keys (d/c-layout ts "AdmSealKeyConfig")) (cfg (d/c-layout ts "AdmConfig"))
            (opts (d/c-layout ts "AdmOpenOptsV2"))
-           (k (lambda ((name str)) -> i64 (constant fs name)))
-           (in-call (lambda ((outer str) (x d/CLayout) (inner str)) -> i64
-                      (fx+ (at-field call outer) (at-field x inner)))))
+           (k (lambda ((name str)) -> i64 (constant fs name))))
       (append
-        (layout-is "AdmJniCall.pin.shell" (in-call "pin" pin "shell") (k "F-PTR"))
-        (layout-is "AdmJniCall.pin.resp" (in-call "pin" pin "resp") (k "F-RESP"))
-        (layout-is "AdmJniCall.pin.is_shell" (in-call "pin" pin "is_shell") (k "F-IS-SHELL"))
-        (layout-is "AdmJniCall.status" (at-field call "status") (k "F-STATUS"))
-        (layout-is "AdmJniCall.req" (at-field call "req") (k "F-REQ"))
-        (layout-is "AdmJniCall.sizes" (at-field call "sizes") (k "F-SIZES"))
-        (layout-is "AdmJniCall.sizes[1]" (fx+ (at-field call "sizes") 8) (k "F-CAP"))
-        (layout-is "AdmJniCall.resp_len" (at-field call "resp_len") (k "F-RESP-LEN"))
-        (layout-is "AdmJniCall.keys" (at-field call "keys") (k "F-KEYS"))
-        (layout-is "AdmJniCall.keys.cfg" (in-call "keys" keys "cfg") (k "F-CFG"))
-        (layout-is "AdmJniCall.name" (at-field call "name") (k "F-NAME"))
-        (layout-is "sizeof AdmJniCall" (d/clayout-size call) (k "F-IO"))
+        (frame-errors fs (frame-fields (d/clayout-size keys) (d/clayout-size opts)) 0)
         (layout-is "sizeof AdmConfig" (d/clayout-size cfg) 32)
         (layout-is "AdmConfig.root_dir" (at-field cfg "root_dir") 0)
         (layout-is "AdmConfig.container_dir" (at-field cfg "container_dir") 8)
         (layout-is "AdmConfig.process_budget_bytes" (at-field cfg "process_budget_bytes") 16)
         (layout-is "AdmConfig.max_open_slots" (at-field cfg "max_open_slots") 24)
-        (layout-is "sizeof AdmOpenOptsV2" (d/clayout-size opts) (fx- (k "F-DB") (k "F-OPTS")))
         (layout-is "AdmOpenOptsV2.require_writable" (at-field opts "require_writable") 8)
         (layout-is "AdmOpenOptsV2.open_defs_mv" (at-field opts "open_defs_mv") 16)
         (layout-is "AdmOpenOptsV2.open_defs_mv_len" (at-field opts "open_defs_mv_len") 24)
-        (layout-is "sizeof AdmJniTable" (d/clayout-size (d/c-layout ts "AdmJniTable")) (k "TAB-BYTES"))
+        ;; 16 shells of 24 bytes, 64 databases of 64 bytes and two counters, as adm_jni_leaf_s.aln lays them out.
+        (if (fx= (k "TAB-BYTES") (fx+ (fx+ (fx* 16 24) (fx* 64 64)) 16)) nil
+          (list (cat "the slot table has " (str (k "TAB-BYTES")) " bytes in adm_jni.aln, not 4496")))
         (if (and (fx> (d/clayout-size (d/c-layout ts "pthread_mutex_t")) 0)
                  (fx<= (d/clayout-size (d/c-layout ts "pthread_mutex_t")) (fx- (k "ST-KEY") (k "TAB-BYTES"))))
           nil

@@ -165,7 +165,8 @@
          (r2d (if (fx= r2c 0)
                 (run-step (cat "compile adm_store_posix_leaf_s " slice-name)
                   (list alien-bin "--alien-s" "--hidden" "--target" alien-target "--minos" slice-minos
-                        "-O2" "--verify-ir" "--emit-leaf-sigs" "--file" pleaf-aln "--out-obj" pleaf-obj))
+                        "-O2" "--verify-ir" "--emit-leaf-sigs" "--emit-header" (sh/path-join sdir "adm_store_posix_leaf_s.h")
+                        "--file" pleaf-aln "--out-obj" pleaf-obj))
                 r2c))
          (r2e (if (fx= r2d 0)
                 (run-step (cat "compile adm_core_s " slice-name)
@@ -196,7 +197,7 @@
         (if (or (null cc-bin) (null sdk-path))
           1
           (let* ((base-cf (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-arch" "arm64"
-                                "-isysroot" sdk-path min-flag (cat "-I" core-dir)))
+                                "-isysroot" sdk-path min-flag (cat "-I" core-dir) (cat "-I" sdir)))
                  (cflags (if with-seal (append base-cf (list "-DADM_HAS_SEAL")) base-cf))
                  (r4 (run-step (cat "compile adm_store_posix.c " slice-name)
                        (append cflags (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-obj))))

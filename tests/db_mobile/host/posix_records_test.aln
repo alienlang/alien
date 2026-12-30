@@ -72,7 +72,7 @@
                           "#undef fstat\n#define fstat records_fstat\n"))
     (and (command (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-D_GNU_SOURCE"
                         "-ffunction-sections" "-fdata-sections" "-include" hook
-                        (cat "-I" core) "-c" src "-o" raw))
+                        (cat "-I" core) (cat "-I" wd) "-c" src "-o" raw))
          (command (list objcopy "--globalize-symbol=read_bounded" "--globalize-symbol=pread_all"
                         "--globalize-symbol=errno_status" "--globalize-symbol=close_result"
                         "--globalize-symbol=inspect_record" raw out)))))
@@ -119,7 +119,8 @@
          (prior (sh/path-join core "adm_store_posix.c")) (source (sh/path-join core "adm_store_posix_leaf_s.aln"))
          (obj (sh/path-join wd "posix.o")) (_d (sh/mkdir-p (sh/path-join wd "files"))))
     (cond
-      ((not (and (leaf alien target source obj nil)
+      ;; The adapter includes the header of the shipped leaf.
+      ((not (and (leaf alien target source obj (list "--emit-header" (sh/path-join wd "adm_store_posix_leaf_s.h")))
                  (leaf alien target (sh/path-join core "adm_codec_s.als") (sh/path-join wd "codec.o")
                        (list "--allow-static-mut" "--allow-crc32"))
                  (leaf alien target (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")

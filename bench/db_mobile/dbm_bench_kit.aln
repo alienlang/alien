@@ -132,11 +132,12 @@
   (def must-exec-all ((cmds (list (list str)))) -> i64 (!exec !io)
     (if (null cmds) 0 (progn (must-exec-argv (car cmds)) (must-exec-all (cdr cmds)))))
 
-  ;; Argv that compiles one Alien-S leaf source (repo-relative src) into wd/obj.
-  (def- alien-s-leaf-argv ((alien-bin str) (root str) (wd str) (src str) (obj str)) -> (list str)
-    (append (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
-                  "--file" (sh/path-join root src) "--out-obj" (sh/path-join wd obj))
-            (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))
+  ;; Argv that compiles one Alien-S leaf source (repo-relative src) into wd/stem.o, with its C header wd/stem.h.
+  (def- alien-s-leaf-argv ((alien-bin str) (root str) (wd str) (src str) (stem str)) -> (list str)
+    (append (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2")
+            (append (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)
+                    (list "--emit-header" (sh/path-join wd (cat stem ".h"))
+                          "--file" (sh/path-join root src) "--out-obj" (sh/path-join wd (cat stem ".o"))))))
 
   ;; Argv list building the shared native ADM objects in wd: host codec (adm_hc_ prefix) plus 4 Alien-S leaves.
   (def adm-leaf-argvs ((alien-bin str) (root str) (wd str)) -> (list (list str))
@@ -144,11 +145,11 @@
                 "--lib-prefix" "adm_hc_" "--lib-dir" (sh/path-join root "lib")
                 "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
                 "--out-obj" (sh/path-join wd "host_codec_native.o"))
-          (alien-s-leaf-argv alien-bin root wd "lib/db_mobile/adm_core_leaf_s.aln" "adm_core_leaf_s.o")
-          (alien-s-leaf-argv alien-bin root wd "lib/db_mobile/adm_store_leaf_s.aln" "adm_store_leaf_s.o")
+          (alien-s-leaf-argv alien-bin root wd "lib/db_mobile/adm_core_leaf_s.aln" "adm_core_leaf_s")
+          (alien-s-leaf-argv alien-bin root wd "lib/db_mobile/adm_store_leaf_s.aln" "adm_store_leaf_s")
           (alien-s-leaf-argv alien-bin root wd "ext/db_mobile/core/adm_store_posix_leaf_s.aln"
-                             "adm_store_posix_leaf_s.o")
-          (alien-s-leaf-argv alien-bin root wd "ext/db_mobile/core/adm_core_s.aln" "adm_core_s.o")))
+                             "adm_store_posix_leaf_s")
+          (alien-s-leaf-argv alien-bin root wd "ext/db_mobile/core/adm_core_s.aln" "adm_core_s")))
 
   ;; Run each argv in order while the previous result succeeded; return the first failure or the last result.
   (def exec-chain ((prev (tuple i64 str str)) (cmds (list (list str)))) -> (tuple i64 str str) !exec

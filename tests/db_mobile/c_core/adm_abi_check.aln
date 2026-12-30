@@ -1,9 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/c_core/adm_abi_check.aln -- Compile-only check of adm_abi.aln against the C headers and adm_core.c, run by c_core_suite.aln.
 ;;;
-;;;   build/alien-run --lib-dir lib tests/db_mobile/c_core/adm_abi_check.aln <core-dir> <cc> ...
+;;;   build/alien-run --lib-dir lib tests/db_mobile/c_core/adm_abi_check.aln <core-dir> <header-dir> <cc> ...
 ;;;
-;;; Turns every table number and every function type into one C11 static assertion and pipes the result to each <cc> -fsyntax-only
+;;; <header-dir> holds the headers that build/alien --emit-header writes for the leaves: adm_core_leaf_s.h, adm_store_leaf_s.h and
+;;; adm_store_posix_leaf_s.h.
+;;;
+;;; Turns every table number and every function or member type into one C11 static assertion and pipes the result to each <cc> -fsyntax-only
 ;;; -Werror. Controls then change every number, and the result and each parameter of every function, one row at a time in the
 ;;; source, and each compiler must report each changed row by name.
 
@@ -103,6 +106,14 @@
 (def- fn-lines ((rs (list any))) -> str
   (if (null rs) "" (let ((r (car rs))) (cat (fn-line (fn-name (car r)) (car r) (nth 1 r) (nth 2 r)) (fn-lines (cdr rs))))))
 
+;; The assertions of the member type rows, each with its type changed if drifted is set.
+(def- type-lines ((rs (list any)) (drifted bool)) -> str
+  (if (null rs)
+    ""
+    (let* ((m (car (car rs))) (ty (nth 1 (car rs))))
+      (cat (assertion (cat "type " m) (cat "_Generic(&" (fn-expr m) ", " (c-type (if drifted (drift-type ty) ty)) " *: 1, default: 0)") "==" 1)
+           (type-lines (cdr rs) drifted)))))
+
 ;; Another type of the same size where there is one: the other signedness, or a pointer to const or not.
 (def- drift-type ((c any)) -> any
   (cond
@@ -129,17 +140,18 @@
       (cat (fn-line (cat (fn-name (car r)) " result") (car r) (drift-type (nth 1 r)) (nth 2 r)) (drift-params r 0) (drift-fns (cdr rs))))))
 
 ;; The translation unit of table tb after the product file inc, which comes first, so it must also compile on its own. fns are the
-;; assertions of its function rows.
+;; assertions of its function and member type rows.
 (def- source ((inc str) (tb any) (fns str)) -> str
   (cat "#include \"" inc "\"\n#include <dirent.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <poll.h>\n#include <signal.h>\n#include <stdlib.h>\n"
        "#include <sys/file.h>\n#include <sys/stat.h>\n#include <sys/syscall.h>\n#include <sys/utsname.h>\n#include <sys/wait.h>\n#include <time.h>\n#include <unistd.h>\n"
        (struct-lines (nth 0 tb)) (const-lines (nth 1 tb)) fns))
 
-;; Compiles src with cc; returns #(status stdout stderr). No error limit, so that the controls see every report.
-(def- compile-src ((cc str) (dir str) (src str)) -> any !exec
-  (sh/exec-cmd (list cc "-std=c11" "-D_GNU_SOURCE" "-DADM_ENABLE_TEST_HOOKS" "-DADM_TEST_FAULT_INJECT" "-Wall" "-Wextra" "-Werror" (cat "-I" dir)
+;; Compiles src with cc, which finds headers in dirs; returns #(status stdout stderr). No error limit, so that the controls see every report.
+(def- compile-src ((cc str) (dirs (list str)) (src str)) -> any !exec
+  (sh/exec-cmd (append (cons cc (include-flags dirs)) (list "-std=c11" "-D_GNU_SOURCE" "-DADM_ENABLE_TEST_HOOKS" "-DADM_TEST_FAULT_INJECT" "-Wall" "-Wextra" "-Werror"
                      (if (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang") "-ferror-limit=0" "-fmax-errors=0")
-                     "-fsyntax-only" "-x" "c" "-") src))
+                     "-fsyntax-only" "-x" "c" "-")) src))
+(def- include-flags ((dirs (list str))) -> (list str) (if (null dirs) nil (cons (cat "-I" (car dirs)) (include-flags (cdr dirs)))))
 
 ;; Table number v changed: a value that an exact row and a <= row must both reject.
 (def- drift ((v any) (up bool)) -> any
@@ -187,26 +199,28 @@
     (cond ((s/contains u "Darwin") "__APPLE__") ((s/contains u "x86_64") "__x86_64__") (t "__aarch64__"))))
 
 ;; Checks table tb of the product file inc with every compiler; returns the number of failures.
-(def- check-all ((dir str) (inc str) (ccs (list str)) (tb any) (bad i64)) -> i64 (!io !exec)
+(def- check-all ((dirs (list str)) (inc str) (ccs (list str)) (tb any) (bad i64)) -> i64 (!io !exec)
   (if (null ccs)
     bad
-    (let* ((cc (car ccs)) (src (source inc tb (fn-lines (nth 2 tb)))) (r (compile-src cc dir src)) (ok (fx= (at r 0) 0))
-           (dsrc (source inc (list (drift-structs (nth 0 tb)) (drift-consts (nth 1 tb))) (drift-fns (nth 2 tb)))) (d (compile-src cc dir dsrc))
+    (let* ((cc (car ccs)) (src (source inc tb (cat (fn-lines (nth 2 tb)) (type-lines (nth 3 tb) nil)))) (r (compile-src cc dirs src)) (ok (fx= (at r 0) 0))
+           (dsrc (source inc (list (drift-structs (nth 0 tb)) (drift-consts (nth 1 tb))) (cat (drift-fns (nth 2 tb)) (type-lines (nth 3 tb) t)))) (d (compile-src cc dirs dsrc))
            (m (if ok (missed (s/split-lines dsrc) (cat (at d 2) "\n") (this-host) nil 0) 1)))
       (print (cat (if ok "[PASS] " "[FAIL] ") "the Alien ABI table matches " inc " and the system headers (" cc ", "
                   (str (count-of src "_Static_assert(" 0 0)) " assertions)" (if ok "" (cat "\n" (at r 2)))))
       (if (fx= m 0) (print (cat "[PASS] every changed row is rejected (" inc ", " cc ")")) nil)
-      (check-all dir inc (cdr ccs) tb (fx+ bad (fx+ (if ok 0 1) m))))))
+      (check-all dirs inc (cdr ccs) tb (fx+ bad (fx+ (if ok 0 1) m))))))
+
+;; Checks each table of tbs against its product file of incs; returns bad plus the number of failures.
+(def- check-files ((dirs (list str)) (ccs (list str)) (incs (list str)) (tbs (list any)) (bad i64)) -> i64 (!io !exec)
+  (if (null incs) bad (check-files dirs ccs (cdr incs) (cdr tbs) (check-all dirs (car incs) ccs (car tbs) bad))))
 
 ;; Entry: exits 0 iff every compiler accepts the table and rejects every changed row.
 (def xa-cli-main () -> i64 (!io !exec)
   (let ((av (cdr (sys-argv))))
     (cond
-      ((or (null av) (null (cdr av))) (print-err "usage: adm_abi_check.aln <core-dir> <cc> ...") 2)
-      ((fx= (check-all (car av) "adm_leaf_s.h" (cdr av) (nth 3 (abi-table))
-                       (check-all (car av) "adm_store_posix.c" (cdr av) (nth 2 (abi-table))
-                                  (check-all (car av) "adm_core.c" (cdr av) (nth 1 (abi-table))
-                                             (check-all (car av) "adm_core.h" (cdr av) (nth 0 (abi-table)) 0))))
+      ((fx< (len av) 3) (print-err "usage: adm_abi_check.aln <core-dir> <header-dir> <cc> ...") 2)
+      ((fx= (check-files (list (car av) (cadr av)) (cddr av)
+                         (list "adm_core.h" "adm_core.c" "adm_store_posix.c" "adm_core_leaf_s.h" "adm_store_leaf_s.h") (abi-table) 0)
             0)
        0)
       (t 1))))

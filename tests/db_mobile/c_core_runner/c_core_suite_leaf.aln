@@ -165,12 +165,12 @@
   ;; and adm_core_s.h) pre-included, so every caller-local leaf declaration in either caller
   ;; has a prior emitted declaration in the same TU and drift fails. The codec isn't one of
   ;; the four: its emitted i64 view conflicts with the narrowed public wrappers in
-  ;; adm_types.h, so check-codec-cpu pins the one codec declaration in adm_leaf_s.h instead.
+  ;; adm_types.h, so check-codec-cpu pins the one codec declaration in adm_store_posix.c instead.
   ;; -D_GNU_SOURCE mirrors the TU's own top-of-file define, which -include order would
   ;; otherwise precede.
   (def- caller-tu-argv ((cc str) (core-dir str) (hdrs (list str)) (src str)) -> (list str)
-    (append (c11-cmd cc core-dir (list "-fsyntax-only") (list "-DADM_NO_NATIVE_ENGINE" "-D_GNU_SOURCE"))
-            (append (include-args hdrs) (list "-include" "adm_leaf_s.h" "-include" "adm_store.h" src))))
+    (append (c11-cmd cc core-dir (sh/dirname (car hdrs)) (list "-fsyntax-only") (list "-DADM_NO_NATIVE_ENGINE" "-D_GNU_SOURCE"))
+            (append (include-args hdrs) (list "-include" "adm_store.h" src))))
 
   ;; The adm_codec_s_cpu declaration as --emit-header writes it.
   (def- codec-cpu-decl () -> str "int64_t adm_codec_s_cpu(int64_t hw);")
@@ -192,13 +192,13 @@
       (let ((bad (s/replace-all h (codec-cpu-decl) (cat (car (car forms)) (codec-cpu-decl) (cadr (car forms))))))
         (commented-cpu-accepted h (cdr forms) (if (codec-cpu-decl-p bad) (fx+ n 1) n)))))
 
-  ;; 0 iff the emitted codec header and the private adm_leaf_s.h both carry the exact
+  ;; 0 iff the emitted codec header and its caller adm_store_posix.c both carry the exact
   ;; adm_codec_s_cpu declaration line in code. A commented, macro-body or drifted copy doesn't count.
   (def- check-codec-cpu ((core-dir str) (codec-hdr str)) -> i64 (!io !fs-ro)
-    (let* ((leaf-h (read-file (sh/path-join core-dir "adm_leaf_s.h")))
-           (loose (commented-cpu-accepted leaf-h (hidden-forms) 0)))
+    (let* ((caller (read-file (sh/path-join core-dir "adm_store_posix.c")))
+           (loose (commented-cpu-accepted caller (hidden-forms) 0)))
       (cond
-        ((not (and (codec-cpu-decl-p (read-file codec-hdr)) (codec-cpu-decl-p leaf-h)))
+        ((not (and (codec-cpu-decl-p (read-file codec-hdr)) (codec-cpu-decl-p caller)))
          (print-err "[FAIL] adm_codec_s_cpu declaration drifted from --emit-header") 1)
         ((not (fx= loose 0))
          (print-err (cat "[FAIL] adm_codec_s_cpu check accepts " (str loose) " of 8 hidden forms")) 1)
@@ -224,7 +224,7 @@
               (progn (print-err (cat "[FAIL] caller-TU mutation " label ": cc accepted drifted " dst)) 1)
               (progn (print (cat "[PASS] caller-TU mutation " label " rejected")) 0)))))))
 
-  ;; Check that the emitted headers and adm_leaf_s.h declare the same functions, then run the unit and edge cases of
+  ;; Check that the emitted headers and the callers declare the same functions, then run the unit and edge cases of
   ;; c_core_wb/wb_leaf_unit_suite.aln on adm_{core,store}_leaf_s.o.
   (def run-leaf-s-unit-check ((root str) (wd str) (cc str) (hdrs (list str)) (codec-hdr str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
@@ -235,10 +235,9 @@
            (inputs (append drv (cons posix-c (host-objs wd)))))
       (if (null drv)
         1
-        (try-cmd (sh/exec-cmd (append (c11-cmd cc core-dir (list "-fsyntax-only") nil)
-                                      (append (include-args hdrs)
-                                              (list "-include" "adm_leaf_s.h" "-include" "adm_store.h" "-x" "c" "/dev/null"))) "")
-                 "adm_leaf_s.h against --emit-header" 1
+        (try-cmd (sh/exec-cmd (append (c11-cmd cc core-dir wd (list "-fsyntax-only") nil)
+                                      (append (include-args hdrs) (list "-include" "adm_store.h" "-x" "c" "/dev/null"))) "")
+                 "the --emit-header files together" 1
           (run-steps
             (check-caller-tu cc core-dir hdrs core-c)
             (check-caller-tu cc core-dir hdrs posix-c)
@@ -263,7 +262,7 @@
               "int64_t adm_s_adme_log_hdr_valid(const uint8_t *hdr_base, int64_t hdr_len, int64_t calc_crc);"
               "int64_t adm_s_adme_log_hdr_valid(int64_t hdr_base, const uint8_t *hdr_len, int64_t calc_crc);"
               "swapped adm_s_adme_log_hdr_valid parameters")
-            (c11-link-run (append (c11-cmd cc core-dir (list "-O2") nil) (append inputs (list "-lpthread" "-lm" "-o" drv-exe)))
+            (c11-link-run (append (c11-cmd cc core-dir wd (list "-O2") nil) (append inputs (list "-lpthread" "-lm" "-o" drv-exe)))
                           nil (list drv-exe wd) "adm_leaf_s unit build" "adm_leaf_s unit run"
                           "[PASS] adm_{core,store}_leaf_s unit" ""))))))
 
@@ -280,7 +279,7 @@
                                      (sh/path-join core-dir "adm_core.c"))
                                (append (leaf-objs wd) (list (sh/path-join wd "adm_codec_s.o")))))
                (rc (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-DADM_NO_NATIVE_ENGINE"
-                                              (cat "-I" core-dir))
+                                              (cat "-I" core-dir) (cat "-I" wd))
                                         (append inputs (list "-lpthread" "-o" so))) "")))
           (if (not (fx= (at rc 0) 0))
             (progn (print-err (cat "[FAIL] adm_leaf_s .so link: " (at rc 2))) 1)

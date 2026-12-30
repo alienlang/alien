@@ -45,11 +45,16 @@
   (append (list "--strict-types" "--strict-c-abi" "--lib" "--lib-dir" (sh/path-join root "lib")) more))
 (def- leaf-objs ((root str) (wd str) (xs (list str))) -> (list Job)
   (if (null xs) nil
-    (cons (alien-obj root wd (car xs) (cat (sh/basename (car xs)) ".o") (append (list "--alien-s" "--hidden" "-O2") (if (s/contains (car xs) "adm_core_leaf_s") (list "--allow-extern-c") nil))) (leaf-objs root wd (cdr xs)))))
+    (let ((base (sh/basename (car xs))))
+      (cons (alien-obj root wd (car xs) (cat base ".o")
+              (append (list "--alien-s" "--hidden" "-O2" "--emit-header"
+                            (sh/path-join wd (cat (sub base 0 (fx- (len base) 4)) ".h")))
+                      (if (s/contains (car xs) "adm_core_leaf_s") (list "--allow-extern-c") nil)))
+            (leaf-objs root wd (cdr xs))))))
 ;; Compile a C source of the core with the renamed calls.
 (def- c-obj ((root str) (wd str) (cc str) (src str)) -> Job
   (job (cat src " compile")
-    (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" (sh/path-join root "ext/db_mobile/core"))
+    (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" (sh/path-join root "ext/db_mobile/core")) (cat "-I" wd)
           "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL" "-D_GNU_SOURCE" "-include" (sh/path-join wd "hook.h")
           "-c" (sh/path-join root src) "-o" (sh/path-join wd (cat (sh/basename src) ".o")))))
 ;; Header that renames every call. It reads libc's declarations first: a fortified inline or a 64-bit
@@ -62,18 +67,16 @@
     (let ((f (at (car xs) 1)))
       (cat "extern " (at (car xs) 0) " pw_" f "(" (at (car xs) 2) ");\n#undef " f "\n#define " f " pw_" f "\n" (renames (cdr xs))))))
 
-;; Every object that the four programs share. The C sources need hook.h in wd.
+;; Every other object that the four programs share. The C sources need hook.h and the headers of the leaves in wd.
 (def- shared-objs ((root str) (wd str) (cc str)) -> (list Job)
-  (append
-    (list (alien-obj root wd "tests/db_mobile/host/c_power_suite.aln" "suite.o"
-            (list "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/db_mobile/c_core")))
-          (c-obj root wd cc "ext/db_mobile/core/adm_core.c")
-          (alien-obj root wd "lib/db_mobile/profile_seal_native.aln" "seal.o" (lib-flags root (list "-O1" "--lib-prefix" "adm_seal_")))
-          (c-obj root wd cc "ext/db_mobile/core/adm_store_posix.c")
-          (alien-obj root wd "ext/db_mobile/core/adm_codec_s.als" "codec.o" (list "--hidden" "-O2" "--allow-static-mut" "--allow-crc32"))
-          (alien-obj root wd "tests/db_mobile/c_core/adm_test_state.als" "adm_test_state.o"
-            (list "--alien-s" "--hidden" "-O2" "--allow-static-mut" "--allow-syscall" "--verify-ir")))
-    (leaf-objs root wd (leaves))))
+  (list (alien-obj root wd "tests/db_mobile/host/c_power_suite.aln" "suite.o"
+          (list "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/db_mobile/c_core")))
+        (c-obj root wd cc "ext/db_mobile/core/adm_core.c")
+        (alien-obj root wd "lib/db_mobile/profile_seal_native.aln" "seal.o" (lib-flags root (list "-O1" "--lib-prefix" "adm_seal_")))
+        (c-obj root wd cc "ext/db_mobile/core/adm_store_posix.c")
+        (alien-obj root wd "ext/db_mobile/core/adm_codec_s.als" "codec.o" (list "--hidden" "-O2" "--allow-static-mut" "--allow-crc32"))
+        (alien-obj root wd "tests/db_mobile/c_core/adm_test_state.als" "adm_test_state.o"
+          (list "--alien-s" "--hidden" "-O2" "--allow-static-mut" "--allow-syscall" "--verify-ir"))))
 ;; The engine of every profile.
 (def- profile-objs ((root str) (wd str) (ps (list str))) -> (list Job)
   (if (null ps) nil
@@ -89,10 +92,12 @@
                                               "codec.o" "adm_core_leaf_s.aln.o" "adm_store_leaf_s.aln.o" "adm_store_posix_leaf_s.aln.o" "adm_core_s.aln.o")))
                     (list "-pthread" "-lm" "-ldl" "-o" (sh/path-join wd (cat "c_power_" (car ps))))))
           (links wd cc (cdr ps)))))
-;; Compile every object, the longest ones first, then link the programs, four commands at a time.
+;; Compile the leaves with their headers, then every other object, the longest ones first, then link the programs, four
+;; commands at a time.
 (def- build ((root str) (wd str) (cc str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (write-file (sh/path-join wd "hook.h") (hook-header))
-  (and (all-ok (sh/run-parallel 4 (append (profile-objs root wd (list "full" "search" "core" "local")) (shared-objs root wd cc))))
+  (and (all-ok (sh/run-parallel 4 (leaf-objs root wd (leaves))))
+       (all-ok (sh/run-parallel 4 (append (profile-objs root wd (list "full" "search" "core" "local")) (shared-objs root wd cc))))
        (all-ok (sh/run-parallel 4 (links wd cc (profiles))))))
 ;; One unsealed and one sealed run of every profile, as jobs [id, program and arguments, environment, directory, seconds].
 (def- jobs ((wd str) (ps (list str))) -> (list any)

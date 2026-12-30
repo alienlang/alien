@@ -35,7 +35,7 @@
     (list (funcall c (list "--hidden" "--allow-static-mut" "--allow-crc32") (cat core "adm_codec_s.als") "adm_codec_s.o")
           (funcall c (append leaf (list "--allow-extern-c")) "lib/db_mobile/adm_core_leaf_s.aln" "adm_core_leaf_s.o")
           (funcall c leaf "lib/db_mobile/adm_store_leaf_s.aln" "adm_store_leaf_s.o")
-          (funcall c (append leaf (list "--emit-leaf-sigs")) (cat core "adm_store_posix_leaf_s.aln") "adm_store_posix_leaf_s.o")
+          (funcall c (append leaf (list "--emit-leaf-sigs" "--emit-header" (sh/path-join wd "adm_store_posix_leaf_s.h"))) (cat core "adm_store_posix_leaf_s.aln") "adm_store_posix_leaf_s.o")
           (funcall c leaf (cat core "adm_core_s.aln") "adm_core_s.o")
           (funcall c (list "--hidden" "--verify-ir" "--allow-extern-leaf" "adm_sp_s_boot_take:4")
                    (cat core "adm_apple_hooks_s.als") "adm_apple_hooks_s.o")
@@ -69,7 +69,7 @@
                            (paths wd (list "adm_test_state.o" "platform_qual_suite.o" "adm_codec_s.o" "adm_core_leaf_s.o"
                                            "adm_store_leaf_s.o" "adm_store_posix_leaf_s.o" "adm_core_s.o" "adm_apple_hooks_s.o"))))
              (cmd (append (list (car san) "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                "-DADM_NO_NATIVE_ENGINE" (cat "-I" core-dir))
+                                "-DADM_NO_NATIVE_ENGINE" (cat "-I" core-dir) (cat "-I" wd))
                           (cdr san) srcs (list "-pthread" "-lm" "-ldl" "-o" exe)))
              (rc (sh/exec-cmd cmd "")))
         (if (not (fx= (at rc 0) 0))
