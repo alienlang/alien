@@ -337,26 +337,25 @@
                      (list "-pthread" "-lm" "-o" (sh/path-join dir "teardown")))))))
 
 ;; Run the teardown cases. An empty `want` asks for a clean pass. Otherwise the run must fail and say `want`, and a
-;; timeout (124) never counts, even if the expected text appeared before the hang.
+;; timeout (124, or 137 when escalation to SIGKILL was needed) never counts, even after the expected text.
 (def- run-teardown ((dir str) (tag str) (env (list str)) (want str)) -> bool (!io !exec)
   (let* ((r (sh/exec-timeout 60 nil (append (list "env" "-u" "ASAN_OPTIONS" "-u" "TSAN_OPTIONS" "-u" "AUV3_BUSY_UNCHECKED")
                                             env (list (sh/path-join dir "teardown"))) ""))
          (out (cat (at r 1) (at r 2))))
     (if (if (equal want "") (and (fx= (at r 0) 0) (equal out "AUv3 teardown ok\n"))
-          (and (not (fx= (at r 0) 0)) (not (fx= (at r 0) 124)) (s/contains out want)))
+          (and (not (fx= (at r 0) 0)) (not (fx= (at r 0) 124)) (not (fx= (at r 0) 137)) (s/contains out want)))
       (progn (print (cat "[OK] AUv3 teardown " tag (if (equal want "") "" (cat ": " want)))) t)
       (bad (cat "[FAIL] AUv3 teardown " tag " returned " (str (at r 0)) "\n" out)))))
 
 ;; The unsafe ways to destroy an adapter: name, production text, replacement, the case that must fail, and what
 ;; AddressSanitizer reports with the block checks off, or "" when no instrumented code has to touch the fault. The
-;; retired list is walked only by the uninstrumented Alien-S leaf and gate step, so a stale link leaves ASan silent
-;; while the driver drains a freed context forever. A wrong return value is plain behavior too.
+;; driver makes the retired successor read visible to ASan before the Alien-S leaf walks the list.
 (def- teardown-mutations () -> (list (vec str))
   (list (vec "busy context freed" "if (adsp_gate_close_and_wait(&ctx->gate, 0u) == 1) {" "if (ctx) {" "busy destroy step 2" "heap-use-after-free")
         (vec "idle context leaks" "adsp_auv3_ctx_release(ctx);\n      free(ctx);\n    } else" "free(ctx);\n    } else" "late return step 5" "leaked in")
         (vec "busy context forgotten" "if (busy) ad->retired_list = busy;" "(void)busy;" "busy destroy step 2" "heap-use-after-free")
         (vec "slab freed twice" "  adsp_s_auv3_ctx_clear((uint8_t *)ctx, sizeof(*ctx));\n" "" "busy destroy between idle contexts step 2" "double-free")
-        (vec "stale retired link" "      ctx->retired_next = busy;\n" "" "busy destroy between idle contexts step 2" "")
+        (vec "stale retired link" "      ctx->retired_next = busy;\n" "" "busy destroy between idle contexts step 2" "heap-use-after-free")
         (vec "timed-out wait frees" "ad->quiesce_timeout_ns) == 1)" "ad->quiesce_timeout_ns) >= 0)" "late return step 2" "heap-use-after-free")
         (vec "busy adapter freed" "  if (ad->retired_list) return 1;\n" "" "busy release step 2" "heap-use-after-free")
         (vec "idle adapter leaks" "  free(ad);\n" "" "idle release step 2" "leaked in")
@@ -376,7 +375,7 @@
 
 ;; Kill one fault in the AddressSanitizer build. A fault ASan can see runs with the block checks off, so the faulty
 ;; access itself must report. The rest keep those checks on and must fail the same step they fail at -O2, which
-;; catches the stale retired link before anything follows it instead of masking or skipping the fault.
+;; catches wrong return values even though they do not produce a sanitizer diagnostic.
 (def- kill-asan-teardown ((root str) (dir str) (cc str) (flags (list str)) (leaves (list str)) (env (list str)) (m (vec str)))
     -> bool (!io !fs !fs-ro !exec)
   (if (equal (at m 4) "")
