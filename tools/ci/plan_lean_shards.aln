@@ -331,16 +331,45 @@
 (def- slicer-p ((w str)) -> bool (!fs-ro !try)
   (and (s/starts-with w "./") (s/ends-with w "mutants.aln") (slices-p (s/split-lines (sh/read-file-or w "")))))
 
+;; True when `w` holds a redirection outside quotes and escapes, from byte `i` on, where `q` is the open quote, or
+;; when the quotes of `w` cannot be trusted at all. The shell takes `--jobs >out` and `--jobs 4>out` apart, so
+;; neither word is the value that it looks like here. A quote that never closes proves nothing either, and an
+;; expansion or a backtick inside double quotes can hold a `"` of its own: in `--jobs "$$(echo '"')">out.txt`
+;; the shell is still inside the substitution where a scan of quotes alone thinks the word has turned quoted
+;; again, so the redirection behind it must not hide there. Such a value is refused rather than read.
+(def- redirect-p ((w str) (i i64) (q i64)) -> bool
+  (if (fx>= i (len w))
+    (fx> q 0)
+    (let* ((c (byte w i)) (n (if (fx< (fx+ i 1) (len w)) (byte w (fx+ i 1)) 0)))
+      (cond
+        ((and (fx= c 92) (not (fx= q 39))) (redirect-p w (fx+ i 2) q))
+        ((and (fx= q 34) (or (fx= c 96) (and (fx= c 36) (or (fx= n 40) (fx= n 123))))) t)
+        ((fx> q 0) (redirect-p w (fx+ i 1) (if (fx= c q) 0 q)))
+        ((or (fx= c 34) (fx= c 39)) (redirect-p w (fx+ i 1) c))
+        ((or (fx= c 60) (fx= c 62)) t)
+        (t (redirect-p w (fx+ i 1) 0))))))
+
 ;; True when ws are only options with a value that leave the slice alone, up to the end of the recipe.
 (def- last-args-p ((ws (list str))) -> bool
   (cond ((null ws) t)
         ((equal (car ws) ";") (or (null (cdr ws)) (and (equal (cadr ws) ";") (last-args-p (cdr ws)))))
         (t (and (not (null (member (car ws) (list "--suite" "--lean" "--jobs" "--fuzz-iters")))) (pairp (cdr ws))
-                (null (member (byte (cadr ws) 0) (list 45 59 124 38 40 41 96))) (last-args-p (cddr ws))))))
+                (null (member (byte (cadr ws) 0) (list 45 59 124 38 40 41 96))) (not (redirect-p (cadr ws) 0 0))
+                (last-args-p (cddr ws))))))
+
+;; True when `x` from `i` on holds only bytes of a shell variable name, whose first byte is a letter or `_`.
+;; A target name may also hold `.` and `-`, and may start with a digit, but the shell runs `a.b=1`, `x-y=1` and
+;; `1x=1` as commands rather than assignments.
+(def- shell-name-p ((x str) (i i64)) -> bool
+  (cond ((fx>= i (len x)) (fx> i 0))
+        (t (let ((c (byte x i)))
+             (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95)
+                      (and (fx> i 0) (fx>= c 48) (fx<= c 57)))
+                  (shell-name-p x (fx+ i 1)))))))
 
 ;; True for NAME=value.
 (def- assignment-p ((w str)) -> bool
-  (let ((n (string-find w "=" 0))) (and (fx> n 0) (name-ok-p (sub w 0 n) 0))))
+  (let ((n (string-find w "=" 0))) (and (fx> n 0) (shell-name-p (sub w 0 n) 0))))
 
 ;; The values of --suite in the words of a command.
 (def- suites-in ((ws (list str))) -> (list str)
@@ -522,6 +551,24 @@
         (and (refuses (cat pre "echo " run) t) (refuses (cat pre "false && " run) t) (refuses "\ttrue" t)
              (refuses (cat pre "./bench/verify/no-such-mutants.aln") t) (refuses (cat pre "./bench/verify/brotli_checked/test-brotli-mutants.aln") t))))))))))
 
+;; A word that only looks like an assignment or an option value. The shell runs `a.b=1` as a command, with the
+;; program as one of its arguments, and a redirection leaves `--jobs` without the value that the planner read.
+(def- assignment-fails () -> i64 (!io !fs-ro !try)
+  (let ((run (st-run)) (pre "\t@set -eu; \\\n\t"))
+    (fx+ (chk "a command that looks like an assignment does not run the program"
+           (and (refuses (cat pre "a.b=1 " run) t) (refuses (cat pre "x-y=1 " run) t)
+                (refuses (cat pre "1x=1 " run) t) (refuses (cat pre ".x=1 " run) t)
+                (refuses (cat pre "x.=1 " run) t) (refuses (cat pre "a.b=1; " run) t)))
+      (chk "a redirection is not an option value, and plain assignments still are"
+        (and (refuses (cat pre run " --jobs >out.txt") t) (refuses (cat pre run " --lean <in.txt") t)
+             (refuses (cat pre run " --jobs 4>out.txt") t) (refuses (cat pre run " --jobs 2>err.txt") t)
+             (refuses (cat pre run " --jobs \"$$(echo '\"')\">out.txt") t)
+             (refuses (cat pre run " --jobs \"4") t) (refuses (cat pre run " --jobs '4") t)
+             (refuses (cat pre run " --jobs \"`echo 4`\"") t) (refuses (cat pre run " --jobs \"$${x}\"") t)
+             (refuses (cat pre run " --jobs \"$(JOBS)\"") t)
+             (refuses (cat pre "x1=1 _x=2 " run " --jobs 4") nil)
+             (refuses (cat pre run " --lean \"a>b\" --jobs $(JOBS)") nil))))))
+
 ;; How many targets shards k to 0 have, in front of acc.
 (def- shard-sizes ((lines (list str)) (k i64) (acc (list i64))) -> (list i64)
   (if (fx< k 0) acc (shard-sizes lines (fx- k 1) (cons (len (s/split-ws (shard-text lines (str k) nil))) acc))))
@@ -654,7 +701,7 @@
             (mixup-fails mk c)))))))))
 
 (def- self-test () -> i64 (!io !fs-ro !exec !try)
-  (let ((fails (fx+ (fx+ (unit-fails) (fx+ (recipe-fails) (fx+ (rule-fails) (skip-fails)))) (fx+ (live-fails) (fx+ (receipt-fails) (guard-fails))))))
+  (let ((fails (fx+ (fx+ (unit-fails) (fx+ (recipe-fails) (fx+ (assignment-fails) (fx+ (rule-fails) (skip-fails))))) (fx+ (live-fails) (fx+ (receipt-fails) (guard-fails))))))
     (if (fx= fails 0) (progn (print "[PASS] plan_lean_shards --self-test") 0)
       (progn (print-err (cat "[FAIL] plan_lean_shards --self-test: " (str fails) " check(s)")) 1))))
 
