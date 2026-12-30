@@ -15,7 +15,7 @@
   (import db.types :as dbt)
   (import db.acr_raft_tcp :as rtcp)
   (import testkit :as tk)
-  (export with-ports WAIT-MS now-ms same-rows disk-term quiet-term same-logs campaigns Node node-handle node-pid Ctx ctx-dir ctx-ports chk sh1 must-sh nap node-dir slurp said start-under
+  (export with-ports WAIT-MS now-ms same-rows call-by status-by acked-by rows-within disk-term quiet-term same-logs campaigns Node node-handle node-pid Ctx ctx-dir ctx-ports chk sh1 must-sh nap node-dir slurp said start-under
           start-with start-limited start must-start kill9 call status seen row-bytes put-rec recs ask ae ae-after
           fd-size-of doubled zeros text-3m ended-p end-of stopped-p refuses-p ends-under-p limit replace-by
           replace-tmp put-back term-of rows-p read-row long-wal frame meta-bytes made-log leader-of put-once put-any
@@ -52,13 +52,15 @@
   ;; Milliseconds of a clock that never goes back.
   (def now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
 
-  ;; Ask with f until there is an answer. nil: nobody is there, which shows at once, or there was none before the time until. A
-  ;; try that took half a second or more was only too slow, on this side or on the other one.
-  (def- (patient a) ((f (fn () (res/Result a str) !io)) (until i64)) -> (? a) !io
-    (let ((t0 (now-ms)))
-      (match (f)
-        ((res/Ok x) x)
-        ((res/Err _) (let ((t1 (now-ms))) (if (or (fx< (fx- t1 t0) 500) (fx> t1 until)) nil (patient f until)))))))
+  ;; Ask with f until there is an answer, at the latest at the time until: f gets how long one try may take, 4 s or what is
+  ;; left. An answer counts only when it is there by then. nil: nobody is there, which shows at once, or there was none in
+  ;; time. A try that took half a second or more was only too slow, on this side or on the other one.
+  (def- (patient a) ((f (fn (i64) (res/Result a str) !io)) (until i64)) -> (? a) !io
+    (let* ((t0 (now-ms)) (left (fx- until t0)))
+      (if (fx<= left 0) nil
+        (match (f (if (fx< left 4000) left 4000))
+          ((res/Ok x) (if (fx> (now-ms) until) nil x))
+          ((res/Err _) (if (fx< (fx- (now-ms) t0) 500) nil (patient f until)))))))
 
   ;; Sleep for ms milliseconds.
   (def nap ((ms i64)) -> bool !actors (let ((_ (recv-timeout ms))) t))
@@ -110,17 +112,25 @@
     (if (null n) t
       (let* ((_k (sys-exec (list "/bin/kill" "-9" (node-pid n)) "")) (_w (xa-try (lambda () -> i64 (proc-wait (node-handle n)))))) t)))
 
-  ;; Send a request to port p; nil when nobody is there. A write is sent once and waited for, since each time it comes it puts
-  ;; its entry into the log again. The other requests do no more when they come twice, and are sent again when the reply takes
-  ;; too long.
-  (def call ((p i64) (rpc rtcp/RaftTcpRpc)) -> (? rtcp/RaftTcpRpc) !io
-    (if (write-p rpc) (match (rtcp/raft-tcp-client-call "127.0.0.1" p rpc (WAIT-MS)) ((res/Ok r) r) ((res/Err _) nil))
-      (patient (lambda () -> (res/Result rtcp/RaftTcpRpc str) (rtcp/raft-tcp-client-call "127.0.0.1" p rpc 4000)) (fx+ (now-ms) (WAIT-MS)))))
+  ;; Every wait that has a deadline gives it to what it calls, so that nothing in it waits longer: call-by, status-by, and
+  ;; what is built on them. call and status have 60 s of their own.
+
+  ;; Send a request to port p and wait up to the time until; nil when nobody is there. A write is sent once and waited for,
+  ;; since each time it comes it puts its entry into the log again. The other requests do no more when they come twice, and
+  ;; are sent again when the reply takes too long.
+  (def call-by ((p i64) (rpc rtcp/RaftTcpRpc) (until i64)) -> (? rtcp/RaftTcpRpc) !io
+    (if (write-p rpc)
+      (let ((left (fx- until (now-ms))))
+        (if (fx<= left 0) nil
+          (match (rtcp/raft-tcp-client-call "127.0.0.1" p rpc left) ((res/Ok r) (if (fx> (now-ms) until) nil r)) ((res/Err _) nil))))
+      (patient (lambda ((ms i64)) -> (res/Result rtcp/RaftTcpRpc str) (rtcp/raft-tcp-client-call "127.0.0.1" p rpc ms)) until)))
+  (def call ((p i64) (rpc rtcp/RaftTcpRpc)) -> (? rtcp/RaftTcpRpc) !io (call-by p rpc (fx+ (now-ms) (WAIT-MS))))
   (def- write-p ((rpc rtcp/RaftTcpRpc)) -> bool (match rpc ((rtcp/ClientPut _ _ _) t) ((rtcp/ClientDel _ _) t) (_ nil)))
 
   ;; Status of the node on port p, or nil when it isn't there.
-  (def status ((p i64)) -> (? rtcp/RaftTcpNodeStatus) !io
-    (patient (lambda () -> (res/Result rtcp/RaftTcpNodeStatus str) (rtcp/raft-tcp-client-status "127.0.0.1" p 4000)) (fx+ (now-ms) (WAIT-MS))))
+  (def status-by ((p i64) (until i64)) -> (? rtcp/RaftTcpNodeStatus) !io
+    (patient (lambda ((ms i64)) -> (res/Result rtcp/RaftTcpNodeStatus str) (rtcp/raft-tcp-client-status "127.0.0.1" p ms)) until))
+  (def status ((p i64)) -> (? rtcp/RaftTcpNodeStatus) !io (status-by p (fx+ (now-ms) (WAIT-MS))))
 
   ;; Rows and commit index of the node on port p, for a label.
   (def seen ((p i64)) -> str !io
@@ -216,15 +226,17 @@
   (def put-back ((path str)) -> str (!exec) (must-sh "rm -rf \"$1\"; if [ -e \"$1.kept\" ]; then mv \"$1.kept\" \"$1\"; fi" path))
 
   ;; Current term of the node on port p, or 0.
-  (def term-of ((p i64)) -> i64 !io (let ((s (status p))) (if (null s) 0 (rtcp/rafttcpnodestatus-term s))))
+  (def term-of ((p i64)) -> i64 !io (term-by p (fx+ (now-ms) (WAIT-MS))))
+  (def- term-by ((p i64) (until i64)) -> i64 !io (let ((s (status-by p until))) (if (null s) 0 (rtcp/rafttcpnodestatus-term s))))
 
   ;; True when the node on port p has rows rows.
-  (def rows-p ((p i64) (rows i64)) -> bool !io
-    (let ((s (status p))) (and (not (null s)) (fx= (rtcp/rafttcpnodestatus-row-count s) rows))))
+  (def rows-p ((p i64) (rows i64)) -> bool !io (rows-by p rows (fx+ (now-ms) (WAIT-MS))))
+  (def- rows-by ((p i64) (rows i64) (until i64)) -> bool !io
+    (let ((s (status-by p until))) (and (not (null s)) (fx= (rtcp/rafttcpnodestatus-row-count s) rows))))
 
   ;; Status of a local read of row k on port p with its text: (0 . text) when it is there.
   (def read-row ((p i64) (k i64)) -> (pair i64 str) !io
-    (let ((pr (patient (lambda () -> (res/Result (pair i64 (? dbt/DbRow)) str) (rtcp/raft-tcp-client-get "127.0.0.1" p 1 k nil 4000)) (fx+ (now-ms) (WAIT-MS)))))
+    (let ((pr (patient (lambda ((ms i64)) -> (res/Result (pair i64 (? dbt/DbRow)) str) (rtcp/raft-tcp-client-get "127.0.0.1" p 1 k nil ms)) (fx+ (now-ms) (WAIT-MS)))))
       (if (null pr) (cons -1 "no answer")
         (let ((row (cdr pr))) (cons (car pr) (if (null row) "" (match (at (dbt/dbrow-vals row) 1) ((dbt/DbText x) x) (_ "?"))))))))
 
@@ -282,26 +294,29 @@
   ;; == Three nodes ==
 
   ;; The nodes of ids that answer as leader.
-  (def leaders ((c Ctx) (ids (list i64))) -> (list i64) !io
+  (def leaders ((c Ctx) (ids (list i64))) -> (list i64) !io (leaders-by c ids (fx+ (now-ms) (WAIT-MS))))
+  (def- leaders-by ((c Ctx) (ids (list i64)) (until i64)) -> (list i64) !io
     (if (null ids) nil
-      (let ((s (status (at (ctx-ports c) (car ids)))))
-        (if (and (not (null s)) (eq (rtcp/rafttcpnodestatus-role s) 'leader)) (cons (car ids) (leaders c (cdr ids))) (leaders c (cdr ids))))))
+      (let* ((s (status-by (at (ctx-ports c) (car ids)) until)) (others (leaders-by c (cdr ids) until)))
+        (if (and (not (null s)) (eq (rtcp/rafttcpnodestatus-role s) 'leader)) (cons (car ids) others) others))))
 
   ;; Wait for exactly one leader among ids; it, or -1.
   (def leader-of ((c Ctx) (ids (list i64))) -> i64 (!io !actors) (leader-until c ids (fx+ (now-ms) (WAIT-MS))))
   (def- leader-until ((c Ctx) (ids (list i64)) (until i64)) -> i64 (!io !actors)
-    (let ((l (leaders c ids)))
+    (let ((l (leaders-by c ids until)))
       (cond ((and (not (null l)) (null (cdr l))) (car l)) ((fx> (now-ms) until) -1) (t (let ((_ (nap 50))) (leader-until c ids until))))))
 
   ;; Write row k through node i, once, waiting up to 3 s: the status, or -1 without an answer.
-  (def put-once ((c Ctx) (i i64) (k i64)) -> (pair i64 i64) !io
-    (match (rtcp/raft-tcp-client-call "127.0.0.1" (at (ctx-ports c) i) (rtcp/ClientPut 1 k (row-bytes k "x")) 3000)
-      ((res/Ok (rtcp/ClientResp s hint _)) (cons s hint)) (_ (cons -1 -1))))
+  (def put-once ((c Ctx) (i i64) (k i64)) -> (pair i64 i64) !io (put-once-by c i k (fx+ (now-ms) 3000)))
+  (def- put-once-by ((c Ctx) (i i64) (k i64) (until i64)) -> (pair i64 i64) !io
+    (match (call-by (at (ctx-ports c) i) (rtcp/ClientPut 1 k (row-bytes k "x")) (min2 until (fx+ (now-ms) 3000)))
+      ((rtcp/ClientResp s hint _) (cons s hint)) (_ (cons -1 -1))))
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
   ;; Write row k, trying the nodes in turn from i on and following hints; t when it is acknowledged.
   (def put-any ((c Ctx) (i i64) (k i64)) -> bool (!io !actors) (put-until c i k (fx+ (now-ms) (WAIT-MS))))
   (def- put-until ((c Ctx) (i i64) (k i64) (until i64)) -> bool (!io !actors)
-    (let ((r (put-once c i k)))
+    (let ((r (put-once-by c i k until)))
       (cond ((fx= (car r) 0) t) ((fx> (now-ms) until) nil)
             (t (let* ((_ (nap 50)) (h (cdr r))) (put-until c (if (and (fx>= h 0) (fx< h 3) (not (fx= h i))) h (fxmod (fx+ i 1) 3)) k until))))))
 
@@ -310,9 +325,11 @@
     (if (or (fx> lo hi) (not (put-any c i lo))) 0 (fx+ 1 (puts c i (fx+ lo 1) hi))))
 
   ;; Wait until every node of ids has rows rows.
-  (def all-rows ((c Ctx) (ids (list i64)) (rows i64)) -> bool (!io !actors) (rows-until c ids rows (fx+ (now-ms) (WAIT-MS))))
+  (def all-rows ((c Ctx) (ids (list i64)) (rows i64)) -> bool (!io !actors) (rows-within c ids rows (WAIT-MS)))
+  ;; all-rows with ms milliseconds for it.
+  (def rows-within ((c Ctx) (ids (list i64)) (rows i64) (ms i64)) -> bool (!io !actors) (rows-until c ids rows (fx+ (now-ms) ms)))
   (def- rows-until ((c Ctx) (ids (list i64)) (rows i64) (until i64)) -> bool (!io !actors)
-    (cond ((null ids) t) ((rows-p (at (ctx-ports c) (car ids)) rows) (rows-until c (cdr ids) rows until))
+    (cond ((null ids) t) ((rows-by (at (ctx-ports c) (car ids)) rows until) (rows-until c (cdr ids) rows until))
           ((fx> (now-ms) until) nil) (t (let ((_ (nap 50))) (rows-until c ids rows until)))))
 
   ;; The highest term that the nodes of ids have on their disks. This doesn't disturb them, as a status request does: a node with many
@@ -335,15 +352,16 @@
   ;; Wait until all nodes have applied the same entries: the number of their rows, or -1.
   (def same-rows ((c Ctx)) -> i64 (!io !actors) (same-until c (fx+ (now-ms) (WAIT-MS))))
   (def- same-until ((c Ctx) (until i64)) -> i64 (!io !actors)
-    (let* ((s (lambda ((i i64)) -> (pair i64 i64) (let ((x (status (at (ctx-ports c) i)))) (if (null x) (cons (fx- -1 i) 0) (cons (rtcp/rafttcpnodestatus-row-count x) (rtcp/rafttcpnodestatus-commit-idx x))))))
+    (let* ((s (lambda ((i i64)) -> (pair i64 i64) (let ((x (status-by (at (ctx-ports c) i) until))) (if (null x) (cons (fx- -1 i) 0) (cons (rtcp/rafttcpnodestatus-row-count x) (rtcp/rafttcpnodestatus-commit-idx x))))))
            (a (s 0)))
       (cond ((and (equal a (s 1)) (equal a (s 2))) (car a)) ((fx> (now-ms) until) -1) (t (let ((_ (nap 50))) (same-until c until))))))
 
   ;; Wait until the node on port p has raised its term n more times, as one that hears no leader does: t when it has. So it has
   ;; gone through its clock and its files that often since this was called.
-  (def campaigns ((p i64) (n i64)) -> bool (!io !actors) (term-until p (fx+ (term-of p) n) (fx+ (now-ms) (WAIT-MS))))
+  (def campaigns ((p i64) (n i64)) -> bool (!io !actors)
+    (let ((until (fx+ (now-ms) (WAIT-MS)))) (term-until p (fx+ (term-by p until) n) until)))
   (def- term-until ((p i64) (tm i64) (until i64)) -> bool (!io !actors)
-    (cond ((fx>= (term-of p) tm) t) ((fx> (now-ms) until) nil) (t (let ((_ (nap 50))) (term-until p tm until)))))
+    (cond ((fx>= (term-by p until) tm) t) ((fx> (now-ms) until) nil) (t (let ((_ (nap 50))) (term-until p tm until)))))
 
   ;; The two nodes that aren't i.
   (def others ((i i64)) -> (list i64) (cond ((fx= i 0) (list 1 2)) ((fx= i 1) (list 0 2)) (t (list 0 1))))
@@ -433,12 +451,12 @@
   (def- named ((s i64)) -> sym (cond ((fx= s 0) 'done) ((fx= s (rtcp/RAFT-ST-FULL)) 'full) (t 'other)))
 
   ;; Actor: send w to port p and the status of the answer to `to`.
-  (def- sender ((p i64) (w rtcp/RaftTcpRpc) (to (pid i64))) -> bool (!io !actors) (progn (send to (answer p w)) t))
+  (def- sender ((p i64) (w rtcp/RaftTcpRpc) (to (pid i64))) -> bool (!io !actors) (progn (send to (answer p w 8000)) t))
 
   ;; Send write w to the node on port p: its status; -1 when the answer is lost, which is that the node closed the connection
   ;; or nothing came; -2 for everything else, such as no connection, a reply that doesn't frame or check, or another reply.
-  (def- answer ((p i64) (w rtcp/RaftTcpRpc)) -> i64 !io
-    (match (rtcp/raft-tcp-client-call "127.0.0.1" p w 8000)
+  (def- answer ((p i64) (w rtcp/RaftTcpRpc) (left i64)) -> i64 !io
+    (match (rtcp/raft-tcp-client-call "127.0.0.1" p w (if (fx< left 8000) (if (fx< left 1) 1 left) 8000))
       ((res/Ok r) (match r ((rtcp/ClientResp s _ _) s) (_ -2)))
       ((res/Err e) (if (or (equal e "read header timeout/eof") (equal e "read body timeout/eof")) -1 -2))))
 
@@ -477,20 +495,20 @@
 
   (def- fate ((p i64) (w rtcp/RaftTcpRpc) (log str) (off i64) (tries i64) (until i64)) -> sym (!io !fs !actors)
     (let ((m (recv-timeout 50)))
-      (cond ((and (not (null m)) (fx>= (cdr m) 0)) (named (cdr m)))
+      (cond ((fx> (now-ms) until) 'other)
+            ((and (not (null m)) (fx>= (cdr m) 0)) (named (cdr m)))
             ((and (not (null m)) (fx= (cdr m) -2)) 'other)
             ((logged-p log off w) 'taken)
-            ((fx> (now-ms) until) 'other)
             ((null m) (fate p w log off tries until))
-            ((not (again-p p log off w tries)) (if (logged-p log off w) 'taken 'other))
+            ((not (again-p p log off w tries until)) (if (logged-p log off w) 'taken 'other))
             (t (progn (spawn sender (list p w (self))) (fate p w log off (fx- tries 1) until))))))
 
   ;; The answer to w is lost: the node has closed the connection, after 4 s of waiting for its core. So w is ahead of a read
   ;; that is sent now, and when that is answered, the node has handled w. True when it has no record of w then, so that w
   ;; can be sent again without a second record, and a try is left. A local read is used, which a leader without peers
   ;; answers too.
-  (def- again-p ((p i64) (log str) (off i64) (w rtcp/RaftTcpRpc) (tries i64)) -> bool (!io !fs)
-    (and (fx> tries 1) (not (null (call p (rtcp/ClientGet 1 1 nil)))) (not (logged-p log off w))))
+  (def- again-p ((p i64) (log str) (off i64) (w rtcp/RaftTcpRpc) (tries i64) (until i64)) -> bool (!io !fs)
+    (and (fx> tries 1) (not (null (call-by p (rtcp/ClientGet 1 1 nil) until))) (not (logged-p log off w))))
 
   ;; Send write w to node 0, a leader whose peers don't answer: `taken`, `full` or `other`.
   (def sent ((c Ctx) (w rtcp/RaftTcpRpc)) -> sym (!io !fs !actors)
@@ -498,17 +516,19 @@
 
   ;; Send write w to the node on port p, a leader whose peers answer: `done`, `full` or `other`. A lost answer is treated as
   ;; in fate: a write without a record is sent again; one with a record is done when a read shows it, and isn't sent again.
-  (def acked ((c Ctx) (p i64) (w rtcp/RaftTcpRpc)) -> sym (!io !fs !actors)
-    (let ((log (log-of-port c p 0))) (acked-try p w log (fd-size-of log) 5)))
-  (def- acked-try ((p i64) (w rtcp/RaftTcpRpc) (log str) (off i64) (tries i64)) -> sym (!io !fs !actors)
-    (let ((a (answer p w)))
-      (cond ((fx>= a 0) (named a))
+  (def acked ((c Ctx) (p i64) (w rtcp/RaftTcpRpc)) -> sym (!io !fs !actors) (acked-by c p w (fx+ (now-ms) (WAIT-MS))))
+  (def acked-by ((c Ctx) (p i64) (w rtcp/RaftTcpRpc) (until i64)) -> sym (!io !fs !actors)
+    (let ((log (log-of-port c p 0))) (acked-try p w log (fd-size-of log) 5 until)))
+  (def- acked-try ((p i64) (w rtcp/RaftTcpRpc) (log str) (off i64) (tries i64) (until i64)) -> sym (!io !fs !actors)
+    (let ((a (answer p w (fx- until (now-ms)))))
+      (cond ((fx> (now-ms) until) 'other)
+            ((fx>= a 0) (named a))
             ((fx= a -2) 'other)
-            ((again-p p log off w tries) (acked-try p w log off (fx- tries 1)))
-            ((logged-p log off w) (shown p w (fx+ (now-ms) (WAIT-MS))))
+            ((again-p p log off w tries until) (acked-try p w log off (fx- tries 1) until))
+            ((logged-p log off w) (shown p w until))
             (t 'other))))
   (def- shown ((p i64) (w rtcp/RaftTcpRpc) (until i64)) -> sym (!io !actors)
-    (match (match w ((rtcp/ClientPut tid pk _) (call p (rtcp/ClientGet tid pk t))) ((rtcp/ClientDel tid pk) (call p (rtcp/ClientGet tid pk t))) (_ nil))
+    (match (match w ((rtcp/ClientPut tid pk _) (call-by p (rtcp/ClientGet tid pk t) until)) ((rtcp/ClientDel tid pk) (call-by p (rtcp/ClientGet tid pk t) until)) (_ nil))
       ((rtcp/ClientResp s _ row)
        (cond ((shows-p w s row) 'done)
              ((or (fx= s (rtcp/RAFT-ST-NOT-LEADER)) (fx> (now-ms) until)) 'other)
