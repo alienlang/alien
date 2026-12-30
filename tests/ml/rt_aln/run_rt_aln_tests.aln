@@ -65,13 +65,22 @@
      (pick-tests (cdr files) (cons (sub (car files) 0 (fx- (len (car files)) 4)) acc)))
     (t (pick-tests (cdr files) acc))))
 
+;; The session suite from wire, when it's there. The other wire suites run
+;; under their own gates, and naming this one keeps the runner from picking
+;; up wire files it would then look for in the wrong folder.
+(def- pick-wire-tests ((files (list str))) -> (list str)
+  (if (null (member "p1_session_dir_test.aln" files)) nil (list "p1_session_dir_test")))
+
 ;; First name that is no test, or "".
 (def- unknown-name ((names (list str)) (all (list str))) -> str
   (cond ((null names) "") ((null (member (car names) all)) (car names)) (t (unknown-name (cdr names) all))))
 
 ;; Source file of a test. all_modules is generated.
 (def- source-of ((name str) (tmp str)) -> str
-  (if (equal name "all_modules") (sh/path-join tmp "all_modules.aln") (cat (test-dir) "/" name ".aln")))
+  (cond
+    ((equal name "all_modules") (sh/path-join tmp "all_modules.aln"))
+    ((equal name "p1_session_dir_test") (cat (test-dir) "/wire/p1_session_dir_test.aln"))
+    (t (cat (test-dir) "/" name ".aln"))))
 
 ;; Every test in every mode.
 (def- exes-of ((names (list str)) (modes (list str)) (tmp str)) -> (list Exe)
@@ -293,7 +302,7 @@
   (let* ((av (sys-argv))
          (n (sh/nproc))
          (o (parse-args (if (pairp av) (cdr av) nil) (make-opts (cond ((fx> n 8) 8) ((fx< n 1) 1) (t n)) (modes-of "all") nil "")))
-         (all (if (sh/dir-p (test-dir)) (pick-tests (sys-readdir (test-dir)) (list "all_modules")) nil))
+         (all (if (sh/dir-p (test-dir)) (append (pick-tests (sys-readdir (test-dir)) (list "all_modules")) (pick-wire-tests (sys-readdir (cat (test-dir) "/wire")))) nil))
          (names (if (null (opts-names o)) all (opts-names o)))
          (alien (alien-path)))
     (cond

@@ -1605,6 +1605,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/ml/rt_aln/wire/p1_core_admin_verbs_test.aln`
 - `tests/ml/rt_aln/wire/p1_core_verbs_test.aln`
 - `tests/ml/rt_aln/wire/p1_elem_verbs_test.aln`
+- `tests/ml/rt_aln/wire/p1_session_dir_test.aln`
 - `tests/ml/rt_aln/wire/p1_socket_io_test.aln`
 - `tests/ml/rt_aln/wire/p1_transport_test.aln`
 - `tests/ml/rt_aln/wire/p3_client_verb_typos_test.aln`

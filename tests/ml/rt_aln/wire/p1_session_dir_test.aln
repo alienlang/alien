@@ -1,0 +1,3167 @@
+;;; tests/ml/rt_aln/wire/p1_session_dir_test.aln -- Standalone security suite for wire.session_dir.
+;;;
+;;; The suite builds every fixture inside one private temporary directory from
+;;; sh/with-temp-dir, so a run leaves nothing behind in /tmp and no check depends on
+;;; what another server left there. Two processes start 110 sessions each at the same
+;;; moment in one shared base, with no delay and the same nonce range, while holding
+;;; every session they made. A forked child tries to remove its parent's session, a
+;;; removed handle gets its descriptor number reused on purpose, and a session gets
+;;; moved aside so a replacement can stand at its name. ACL checks run against live
+;;; POSIX lists that the mode bits alone can't explain: a sticky folder whose access
+;;; list grants a named user write, and a mode 0700 folder whose default list does.
+;;; Seccomp races stop a target on the call that opens the window, and only that
+;;; target carries the filter. It sends the listener to its supervisor first, so
+;;; the supervisor can list folders or start a real session under any library.
+;;;
+;;; Fault-to-check map. Each line names a fault that was planted in the module by
+;;; hand and the check that then printed a real [FAIL] line, so the map claims only
+;;; what the suite was seen to catch.
+;;;   staging folders swept too .... t-sweep staging folder survives the sweep
+;;;   rename may replace ........... t-collisions planted final folder keeps its inode
+;;;   staging collision not retried  t-collisions staging collision still creates
+;;;   creator process not checked .. inline fork check child was refused
+;;;   entry inode not checked ...... t-double reused descriptor keeps its mode
+;;;   leaf inode not checked ....... t-replace original .lock survives refusal
+;;;   x86-64 open flags hardcoded .. t-flags aarch64 lock create flags
+;;;   .lock links followed ......... t-sweep symlink-lock folder survives
+;;;   ACLs not read ................ t-acl-live default ACL refuses mode 0700 walk
+;;;   sweep mode not checked ....... t-sweep wrong-mode 0755 folder survives
+;;;   live lock ignored ............ t-sweep live-locked folder survives
+;;;   foreign names swept .......... t-sweep alien-ml-other-canary survives
+;;;   .lock type not checked ....... t-sweep fifo-lock folder survives
+;;;   created mode not forced ...... t-umask session creates under umask 0777
+;;;   link limit raised ............ t-walk chain past twenty links refuses
+;;;   writable folder accepted ..... t-walk group-write 0720 refuses
+;;;   base descriptor leaked ....... t-fd zero descriptor delta across cycles
+;;;   link target trusted blindly .... t-churn churned link never resolves to the
+;;;                                   unsafe folder
+;;;   dot links refused wrongly .... t-walk link to dot resolves the same way
+;;;   same-fs bind crossed ......... t-mount mount point inside session is
+;;;                                   not crossed (bind at victim)
+;;;   readdir error read as EOF .... t-eio injected getdents failure reports not-ok
+;;;   swept mount folder crossed ... t-sweepmount swept mount folder survives
+;;;   unknown mount allowed ........ t-boundary fail-closed refuses unknown mount
+;;;   sweep recursed nested ........ t-sweep nested payload survives the sweep
+;;;   sweep read 0400 lock ......... t-sweep 0400 lock folder survives
+;;;   abort unlinked new lock ...... t-abort abort keeps unacquired lock name
+;;;   fchmod before verify ......... t-replace moved folder keeps its mode
+;;;   cleanup crossed a mount ...... t-mount mount point inside session is
+;;;                                   not crossed
+;;;   uname fail-open .............. t-unamefail uname failure still refuses
+;;;                                   the bind mount
+;;;   statx no fdinfo .............. t-statx statx ENOSYS still removes
+;;;                                   via fdinfo
+;;;   staging chmod before verify .. t-staging-swap planted staging keeps
+;;;                                   its mode without chmod
+;;;   sweep kept nested lock ...... t-sweep nested .lock is swept like C
+;;;   sweep skipped nested lock .... t-depth too-deep .lock is swept like C
+;;;   read-only tree wedged ........ t-readonly read-only contents remove
+;;;   missing rename race .......... t-race two racers on one missing base
+;;;                                   always land
+;;;   relative tmp honored ......... t-chain relative tmp is never chosen
+;;;   empty path read as gone ...... t-flags empty path never reads as a folder
+;;;   e_machine misread ............ t-flags e_machine 183 reads as aarch64
+;;;   pin swapped inode ............ t-staging-swap pin with swapped inode
+;;;                                   refuses
+;;;   pin swapped device ........... t-staging-swap pin with swapped device
+;;;                                   refuses
+;;;   pin zero expected inode ...... t-staging-swap pin with zero expected
+;;;                                   inode refuses
+;;;   finish swapped inode ......... t-staging-swap finish with swapped inode
+;;;                                   refuses
+;;;   finish zero identity ......... t-staging-swap finish with zero identity
+;;;                                   refuses
+;;;   transient bind dropped lock .. t-sweepbind transient bind keeps lock
+;;;                                   and later sweeps
+;;;   sweep leaf check removed ..... t-sweepleaf sweep leaf check keeps the
+;;;                                   swapped-in replacement
+;;;   pin mount check removed ...... t-sweepmount swept mount folder survives
+;;;   0700 parent not checked ...... t-umask missing leaf under 0755 parent
+;;;                                   refuses
+;;;   listing status ignored ....... t-eio injected getdents failure reports
+;;;                                   not-ok
+;;;   0500 dropped lock first ...... t-abort read-only refusal keeps the
+;;;                                   original lock inode
+;;;   restored lock lost CLOEXEC ... t-abort direct restore keeps
+;;;                                   FD_CLOEXEC via dup3
+;;;   entry check removed .......... t-double entry mismatch refuses while
+;;;                                   leaf still matches
+;;;   churn vacuous ................ t-churn churn link resolves to the
+;;;                                   safe folder first
+;;;   lock published before lock ... t-restore-faults flock fault leaves no
+;;;                                   .lock behind
+;;;   refused pin lost identity .... t-emfile descriptor limit leaves no
+;;;                                   staging folder
+;;;   EBUSY restore removed ........ t-remove-busy bind-mounted session
+;;;                                   keeps a locked .lock
+;;;   EINTR not retried ............ t-restore-eintr interrupted restore
+;;;                                   steps still publish the lock
+;;;   root branch typed wrong ...... t-abort read-only refusal keeps the
+;;;                                   original lock inode, run as root
+;;;   sweep trusted an old inode ... t-sweepreplaced replaced lock keeps
+;;;                                   the live payload
+;;;   snapshot trusted a 0755 swap  t-stagingreplaced swapped 0755 staging
+;;;                                   keeps its mode
+;;;   abort removed a 0755 victim .. t-created abort keeps the 0755 victim
+;;;   renameat 38 dropped .......... t-restore-faults aarch64 renameat is
+;;;                                   syscall 38
+;;;   sweep listing dropped lock ... t-sweeplisting failed folder listing
+;;;                                   keeps .lock
+;;;   finish leaf check skipped .... t-finishleaf finish leaf check keeps
+;;;                                   the replacement
+;;;   second lock check removed .... t-sweep-lock-swap second lock check
+;;;                                   keeps the planted lock
+;;;   first listing check removed .. t-listing-passes first-listing listing
+;;;                                   keeps the lock inode
+;;;   second listing check removed . t-listing-passes second-listing listing
+;;;                                   keeps the lock inode
+;;;   missing mode check removed ... t-missing-swaps missing-0755 missing
+;;;                                   leaf refuses
+;;;   non-empty staging adopted .... t-staging-nonempty non-empty staging
+;;;                                   keeps its file
+;;;   populated leaf refused ....... t-missing-swaps two servers on one
+;;;                                   missing base both create
+;;;   mode mask dropped bits ....... t-created abort keeps the setuid folder
+;;;   link bound removed ........... t-created three links never looks created
+;;;   abort lock guard removed ..... t-created abort keeps a swapped-in lock
+;;;   restore unlink guard removed . t-sweep-restore-lock failed restore
+;;;                                   fchmod keeps the planted lock
+;;;   restored lock not chmodded ... t-sweep-restore-lock restored sweep lock
+;;;                                   is 0600 under umask 0777
+;;;   leaf check after rename ...... t-finishmoved finish leaf check after
+;;;                                   the rename refuses
+;;;   finish unlink guard removed .. t-finishmoved finish cleanup keeps the
+;;;                                   planted lock
+;;;   hidden name trusted .......... t-restore-identity restore-hidden leaves
+;;;                                   the planted name as found
+;;;   published lock trusted ....... t-restore-identity restore-published
+;;;                                   restore publishes no unheld lock
+;;;   cleanup unlink trusted ....... t-restore-identity restore-cleanup
+;;;                                   leaves the planted name as found
+;;;   failed rewind read as empty .. t-lseek failed rewind reports not-ok,
+;;;                                   never empty
+;;;   removal leaf check removed ... t-removeleaf removal leaf check keeps
+;;;                                   the replacement
+;;;   removal lock trusted ......... t-restore-eintr removal refuses a lock
+;;;                                   restored by another process
+;;;   lockless lock unlinked ....... t-lockless-lock planted lock stands
+;;;                                   untouched
+;;;   abort identity removed ....... t-created abort keeps an empty 0700
+;;;                                   replacement
+;;;   missing link followed ........ t-missing-swaps missing-link missing
+;;;                                   leaf refuses
+;;;   nested leaf check removed .... t-clear-nested-swap nested leaf check
+;;;                                   keeps the replacement
+;;;   nested listing ignored ....... t-clear-nested-listing failed nested
+;;;                                   listing keeps the folder
+;;;   restore descriptor leaked .... t-abort direct restore leaves no
+;;;                                   extra descriptor
+;;;   nonce made constant .......... t-collisions two random sessions
+;;;                                   stand at once
+;;;   owner bit read for access .... t-faccessat faulted faccessat refuses
+;;;                                   with its own errno
+;;;   lockless EBUSY not restored .. t-remove-busy-lockless lockless
+;;;                                   bind-mounted session gets its lock back
+;;;   e_machine high byte ignored .. t-flags e_machine high byte never
+;;;                                   reads as aarch64
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/wire/p1_session_dir_test.aln --link-exe /tmp/p1_session_dir_test --link-lib dl --link-lib pthread --link-lib m && /tmp/p1_session_dir_test
+
+(import wire.session_dir :as w)
+(import str :as s)
+(import sh :as sh)
+
+(extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+(extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c c-symlink "symlink" ((old c-str) (new c-str)) -> i32)
+(extern-c c-rename "rename" ((old c-str) (new c-str)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-fstatat "fstatat" ((dirfd i32) (name c-str) (st c-ptr) (flags i32)) -> i32)
+(extern-c c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i64)) -> i32)
+(extern-c c-flock "flock" ((fd i32) (op i32)) -> i32)
+(extern-c c-fdopendir "fdopendir" ((fd i32)) -> c-ptr)
+(extern-c c-readdir "readdir" ((dir c-ptr)) -> c-ptr)
+(extern-c c-closedir "closedir" ((dir c-ptr)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-geteuid "geteuid" () -> u32)
+(extern-c c-umask "umask" ((mask u32)) -> u32)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-setxattr "setxattr" ((path c-str) (name c-str) (value c-ptr) (size u64) (flags i32)) -> i32)
+(extern-c c-removexattr "removexattr" ((path c-str) (name c-str)) -> i32)
+(extern-c c-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c c-fork "fork" () -> i64)
+(extern-c c-waitpid "waitpid" ((pid i64) (st c-ptr) (flags i32)) -> i64)
+(extern-c c-exit-now "_exit" ((code i32)) -> void)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-dup2 "dup2" ((old i32) (new i32)) -> i32)
+(extern-c c-statfs "statfs" ((path c-str) (buf c-ptr)) -> i32)
+(extern-c c-unshare "unshare" ((flags i32)) -> i32)
+(extern-c c-getgid "getgid" () -> u32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-mount "mount" ((src c-str) (dst c-str) (fstype c-str) (flags u64) (data c-ptr)) -> i32)
+(extern-c c-umount2 "umount2" ((dst c-str) (flags i32)) -> i32)
+(extern-c c-syscall "syscall" ((nr i64) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (e c-ptr) (f c-ptr)) -> i64)
+(extern-c c-ioctl "ioctl" ((fd i32) (op u64) (out c-ptr)) -> i32)
+(extern-c c-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
+(extern-c c-getrlimit "getrlimit" ((what i32) (out c-ptr)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((what i32) (lim c-ptr)) -> i32)
+(extern-c c-readlink "readlink" ((path c-str) (buf c-ptr) (len u64)) -> i64)
+(extern-c c-socketpair "socketpair" ((domain i32) (kind i32) (protocol i32) (out c-ptr)) -> i32)
+(extern-c c-sendmsg "sendmsg" ((fd i32) (msg c-ptr) (flags i32)) -> i64)
+(extern-c c-recvmsg "recvmsg" ((fd i32) (msg c-ptr) (flags i32)) -> i64)
+(extern-c c-chown "chown" ((path c-str) (uid u32) (gid u32)) -> i32)
+
+;; #(passed failed skipped). A skipped fixture is its own count, because
+;; a host without seccomp notifications or namespaces hasn't passed the
+;; checks those fixtures carry.
+(type Tally (tuple i64 i64 i64))
+
+;; Records one check, printing a verbatim failure line when it doesn't hold.
+(def- chk ((n Tally) (got any) (want any) (label str)) -> Tally !io
+  (if (equal got want)
+    (vec (fx+ (at n 0) 1) (at n 1) (at n 2))
+    (progn (print (cat "[FAIL] " label ": got " (format-sexp got) ", want " (format-sexp want)))
+           (vec (at n 0) (fx+ (at n 1) 1) (at n 2)))))
+
+;; Records a check unless its fixture skipped, in which case it records a
+;; skip. The caller has still evaluated got, which stays harmless on a
+;; skipped fixture, but the banner never counts it as a pass.
+(def- chk-maybe ((n Tally) (skip bool) (got any) (want any) (label str)) -> Tally !io
+  (if skip (vec (at n 0) (at n 1) (fx+ (at n 2) 1)) (chk n got want label)))
+
+;; Machine text from a 1024-byte utsname buffer.
+(def- machine-of () -> str !ffi
+  (let* ((ub (ffi-alloc-buf 1024))
+         (rc (c-uname ub))
+         (raw (if (fx= rc 0) (ffi-read-cstr (ffi-ptr-add ub 260) 65) nil))
+         (m (if (stringp raw) raw "")))
+    (progn (ffi-free-buf ub 1024) m)))
+
+;; True when the suite runs on aarch64. uname answers first, because the flag
+;; checks want an oracle the module didn't produce. One test faults uname on
+;; purpose, though, and the suite's own stat helper still has to read modes
+;; in that child. A failed uname therefore falls back to the executable's ELF
+;; header, which answers the same on both hosts, instead of quietly reading
+;; an empty machine name as x86-64 and picking x86-64 stat offsets on
+;; aarch64.
+(def- a64-p? () -> bool !ffi
+  (let ((m (machine-of)))
+    (if (equal m "")
+      (w/host-aarch64)
+      (or (equal m "aarch64") (equal m "armv8l") (equal m "arm64")))))
+
+;; #(mode ino) for a name without following links, with mode -1 when it's gone.
+;; An empty path answers -2, never -1, so a fixture that lost its path can't
+;; read as "gone" and pass a check it never earned.
+(def- stat-of ((path str)) -> (tuple i64 int) !ffi
+  (if (equal path "")
+    (vec -2 0)
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstatat -100 path st 256))
+           (mode (if (fx= rc 0) (ffi-read-u32 st (if (a64-p?) 16 24)) -1))
+           (ino (if (fx= rc 0) (ffi-read-u64 st 8) 0)))
+      (progn (ffi-free-buf st 256) (vec mode ino)))))
+
+;; Permission and special bits of a name, or -1 when it doesn't exist. An
+;; empty path stays -2 from stat-of, so it can never equal a real mode or -1.
+(def- mode-of ((path str)) -> i64 !ffi
+  (let ((m (at (stat-of path) 0)))
+    (cond
+      ((fx= m -2) -2)
+      ((fx< m 0) -1)
+      (t (fxand m 4095)))))
+
+;; Inode of a name, or 0 when it doesn't exist.
+(def- ino-of ((path str)) -> int !ffi
+  (at (stat-of path) 1))
+
+;; Device of a name at full width, or 0 when it doesn't exist. st_dev sits at
+;; offset 0 on both hosts.
+(def- dev-of ((path str)) -> int !ffi
+  (let* ((st (ffi-alloc-buf 256))
+         (rc (c-fstatat -100 path st 256))
+         (dev (if (fx= rc 0) (ffi-read-u64 st 0) 0)))
+    (progn (ffi-free-buf st 256) dev)))
+
+;; Entries in one folder, or -1 when it can't be listed. The listing goes
+;; through the module's own status call, so a listing that never finished
+;; can't read as an empty folder here either.
+(def- entry-count ((path str)) -> i64 !ffi
+  (let ((fd (c-open path (w/dir-read-flags (a64-p?)) 0)))
+    (if (fx< fd 0)
+      -1
+      (let ((st (w/entries-status fd)))
+        (progn (c-close fd) (if (at st 0) (len (at st 1)) -1))))))
+
+;; True when path/.lock is a lock someone else holds. The probe opens its own
+;; description and asks for the lock without waiting, which is the same word
+;; the sweep acts on.
+(def- lock-held-p ((path str)) -> bool !ffi
+  (let ((fd (c-open (cat path "/.lock") 2 0)))
+    (if (fx< fd 0)
+      nil
+      (let ((rc (c-flock fd 6)))
+        (progn (c-close fd) (fx< rc 0))))))
+
+;; A private fixture folder at exactly 0700.
+(def- mk700 ((path str)) -> nil !ffi
+  (progn (c-mkdir path 448) (c-chmod path 448) nil))
+
+;; An empty regular file at 0600.
+(def- mkfile ((path str)) -> nil !ffi
+  (let ((fd (c-open path 66 384)))
+    (progn (if (fx>= fd 0) (c-close fd) -1) nil)))
+
+;; Handle from a session-dir call, or nil when creation refused. The refusal
+;; message prints here, since a later check can only say the handle was missing.
+(def- session-or-nil ((base str) (nonce i64)) -> any (!io !fs !fs-ro !ffi)
+  (let ((r (w/session-dir base "" nonce)))
+    (if (eq (car r) 'ok)
+      (cdr r)
+      (progn (print (cat "INFO session-dir refused: " (cdr r))) nil))))
+
+;; Path of a handle, or a scratch path under root for a refused creation, so a
+;; failed setup never names /blob or /keep outside the temporary folder.
+(def- path-of ((h any) (root str)) -> str
+  (if (null h) (cat root "/no-handle") (w/sessionhandle-path h)))
+
+;; True when removing a handle succeeds.
+(def- removed-p ((h any)) -> bool (!fs !fs-ro !ffi)
+  (and (not (null h)) (eq (car (w/remove-dir h)) 'ok)))
+
+;; Entries in an open directory stream apart from . and .. .
+(def- count-list ((dir c-ptr) (n i64)) -> i64 !ffi
+  (let ((ent (c-readdir dir)))
+    (if (ffi-ptr-null? ent)
+      n
+      (let* ((raw (ffi-read-cstr (ffi-ptr-add ent 19) 256))
+             (name (if (stringp raw) raw "")))
+        (count-list dir (if (or (equal name "") (equal name ".") (equal name "..")) n (fx+ n 1)))))))
+
+;; Open descriptors of this process, counted the same way every time so the
+;; descriptor doing the counting cancels out of any delta.
+(def- count-fds () -> i64 !ffi
+  (let ((rfd (c-open "/proc/self/fd" (w/proc-dir-flags (a64-p?)) 0)))
+    (if (fx< rfd 0)
+      -1
+      (let ((dup (c-fcntl rfd 1030 0)))
+        (if (fx< dup 0)
+          (progn (c-close rfd) -1)
+          (let ((dir (c-fdopendir dup)))
+            (if (ffi-ptr-null? dir)
+              (progn (c-close dup) (c-close rfd) -1)
+              (let ((n (count-list dir 0)))
+                (progn (c-closedir dir) (c-close rfd) n)))))))))
+
+;; Exit code of a waited child, or -1 when it didn't exit normally.
+(def- exit-code ((status i64)) -> i64
+  (if (fx= (fxand status 127) 0) (fxand (fxshr status 8) 255) -1))
+
+;; Waits for one child and returns its exit code.
+(def- wait-code ((pid i64)) -> i64 !ffi
+  (let* ((st (ffi-alloc-buf 16))
+         (wr (c-waitpid pid st 0))
+         (status (ffi-read-i32 st 0)))
+    (progn (ffi-free-buf st 16) (if (fx< wr 0) -1 (exit-code status)))))
+
+;; One 20-byte ELF header with e_machine low byte mach at offset 18 and a bad
+;; magic byte when bad is 1, with zeros elsewhere.
+(def- elf-hdr ((mach i64) (bad i64)) -> str
+  (cat (bytes-byte (if (fx= bad 1) 0 127)) (bytes-byte 69) (bytes-byte 76) (bytes-byte 70)
+       (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+       (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+       (bytes-byte 0) (bytes-byte 0) (bytes-byte mach) (bytes-byte 0)))
+
+;; Open flags and ACL parsing. The flag values are spelled out for both hosts,
+;; because a hardcoded x86-64 O_NOFOLLOW still passes every live check on x86-64.
+(def- t-flags ((n0 Tally)) -> Tally (!io !ffi)
+  (let* ((n (chk n0 (w/traverse-flags nil) 2818048 "x86-64 traverse flags"))
+         (n (chk n (w/traverse-flags t) 2670592 "aarch64 traverse flags"))
+         (n (chk n (w/dir-read-flags nil) 720896 "x86-64 directory read flags"))
+         (n (chk n (w/dir-read-flags t) 573440 "aarch64 directory read flags"))
+         (n (chk n (w/proc-dir-flags nil) 589824 "x86-64 proc directory flags"))
+         (n (chk n (w/proc-dir-flags t) 540672 "aarch64 proc directory flags"))
+         (n (chk n (w/lock-open-flags nil) 657408 "x86-64 lock open flags"))
+         (n (chk n (w/lock-open-flags t) 559104 "aarch64 lock open flags"))
+         (n (chk n (w/lock-create-flags nil) 655554 "x86-64 lock create flags"))
+         (n (chk n (w/lock-create-flags t) 557250 "aarch64 lock create flags"))
+         (n (chk n (w/sweep-lock-flags nil) 657410 "x86-64 sweep lock flags"))
+         (n (chk n (w/sweep-lock-flags t) 559106 "aarch64 sweep lock flags"))
+         (n (chk n (w/link-pin-flags nil) 2752512 "x86-64 link pin flags"))
+         (n (chk n (w/link-pin-flags t) 2654208 "aarch64 link pin flags"))
+         (n (chk n (w/host-traverse-flags) (if (a64-p?) 2670592 2818048) "host flags match the host"))
+         (n (chk n (w/plain-path-p "/tmp") t "plain absolute path"))
+         (n (chk n (w/plain-path-p "rel") nil "plain relative refuses"))
+         (n (chk n (w/plain-path-p "/a/../b") nil "plain traversal refuses"))
+         (n (chk n (w/plain-path-p "/a b") nil "plain space refuses"))
+         (n (chk n (w/plain-path-p (cat "/a" (bytes-byte 9) "b")) nil "plain tab refuses"))
+         (n (chk n (mode-of "") -2 "empty path never reads as a folder"))
+         (n (chk n (w/elf-aarch64-p (elf-hdr 183 0)) t "e_machine 183 reads as aarch64"))
+         (n (chk n (w/elf-aarch64-p (elf-hdr 62 0)) nil "e_machine 62 reads as x86-64"))
+         (n (chk n (w/elf-aarch64-p (elf-hdr 183 1)) nil "bad ELF magic never reads as aarch64"))
+         (n (chk n (w/elf-aarch64-p (cat (sub (elf-hdr 183 0) 0 19) (bytes-byte 1))) nil "e_machine high byte never reads as aarch64"))
+         (n (chk n (w/elf-aarch64-p (sub (elf-hdr 183 0) 0 19)) nil "19-byte ELF header never reads as aarch64"))
+         (n (chk n (w/elf-aarch64-p "short") nil "short ELF header never reads as aarch64"))
+         (n (chk n (w/host-aarch64) (a64-p?) "host arch matches the executable header")))
+    (progn (print (cat "INFO machine=" (machine-of))) n)))
+
+;; One little-endian u32 for a hand-built ACL.
+(def- u32le-test ((n i64)) -> str
+  (cat (bytes-byte (fxand n 255))
+       (bytes-byte (fxand (fxshr n 8) 255))
+       (bytes-byte (fxand (fxshr n 16) 255))
+       (bytes-byte (fxand (fxshr n 24) 255))))
+
+;; One ACL entry with its tag, permission, and id.
+(def- entry ((tag i64) (perm i64) (id i64)) -> str
+  (cat (bytes-byte (fxand tag 255)) (bytes-byte (fxand (fxshr tag 8) 255))
+       (bytes-byte (fxand perm 255)) (bytes-byte (fxand (fxshr perm 8) 255))
+       (u32le-test id)))
+
+;; ACL parsing on its own, including the mask arithmetic a live folder can't show
+;; at every combination.
+(def- t-acl-parse ((n0 Tally)) -> Tally !io
+  (let* ((ver (u32le-test 2))
+         (owner (entry 1 7 4294967295))
+         (n (chk n0 (w/acl-scan ver) t "empty ACL refuses"))
+         (n (chk n (w/acl-scan (cat (u32le-test 1) owner)) t "bad ACL version refuses"))
+         (n (chk n (w/acl-scan (cat ver owner "x")) t "bad ACL length refuses"))
+         (n (chk n (w/acl-scan (cat ver owner (entry 99 7 0))) t "unknown ACL tag refuses"))
+         (n (chk n (w/acl-scan (cat ver owner (entry 16 5 0) (entry 16 5 0))) t "double ACL mask refuses"))
+         (n (chk n (w/acl-scan (cat ver owner (entry 2 2 1000) (entry 16 5 0))) nil "mask strips named write"))
+         (n (chk n (w/acl-scan (cat ver owner (entry 2 2 1000) (entry 16 7 0))) t "named user write refuses"))
+         (n (chk n (w/acl-scan (cat ver owner (entry 32 2 0))) t "other write refuses"))
+         (n (chk n (w/acl-scan (cat ver owner)) nil "owner-only ACL passes")))
+    n))
+
+;; Builds links chain<k> through chain24, the last of them naming priv.
+(def- make-chain ((root str) (k i64)) -> nil !ffi
+  (if (fx> k 24)
+    nil
+    (progn (c-symlink (if (fx= k 24) "priv" (cat "chain" (str (fx+ k 1)))) (cat root "/chain" (str k)))
+           (make-chain root (fx+ k 1)))))
+
+;; The walk against unsafe modes, links that reach them, loops, a chain longer
+;; than the hop limit, and the sticky folder that should pass.
+(def- t-walk ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/walk"))
+         (d0 (mk700 base))
+         (priv (cat base "/priv"))
+         (d1 (mk700 priv))
+         (unsafe (cat base "/unsafe"))
+         (d2 (c-mkdir unsafe 511))
+         (d3 (c-chmod unsafe 511))
+         (grp (cat base "/grp"))
+         (d4 (c-mkdir grp 464))
+         (d5 (c-chmod grp 464))
+         (sticky (cat base "/sticky"))
+         (d6 (c-mkdir sticky 1023))
+         (d7 (c-chmod sticky 1023))
+         (d8 (c-symlink "unsafe" (cat base "/link-bad")))
+         (d9 (c-symlink "priv" (cat base "/link-good")))
+         (d10 (c-symlink unsafe (cat base "/abs-bad")))
+         (d11 (c-symlink priv (cat base "/abs-good")))
+         (d12 (c-symlink "loop-b" (cat base "/loop-a")))
+         (d13 (c-symlink "loop-a" (cat base "/loop-b")))
+         (d14 (c-symlink "../walk/priv" (cat base "/climb")))
+         (d15 (make-chain base 0))
+         (d16 (c-symlink "." (cat base "/dot")))
+         (d17 (c-symlink "./" (cat base "/dot-slash")))
+         (d18 (c-symlink "/" (cat base "/root-link")))
+         (rbad (w/open-dir (cat base "/link-bad")))
+         (n (chk n0 (not (equal (at rbad 0) "")) t "symlink to 0777 refuses"))
+         (rgood (w/open-dir (cat base "/link-good")))
+         (n (chk n (equal (at rgood 0) "") t "symlink to private opens"))
+         (n (chk n (at rgood 2) priv "canonical path through link"))
+         (rabs (w/open-dir (cat base "/abs-bad")))
+         (n (chk n (not (equal (at rabs 0) "")) t "absolute link to 0777 refuses"))
+         (rabsg (w/open-dir (cat base "/abs-good")))
+         (n (chk n (at rabsg 2) priv "absolute link to private resolves"))
+         (rdot (w/open-dir (cat base "/dot")))
+         (n (chk n (equal (at rdot 0) "") t "link to dot resolves"))
+         (n (chk n (at rdot 2) base "link to dot names the folder itself"))
+         (rdotsub (w/open-dir (cat base "/dot/priv")))
+         (n (chk n (at rdotsub 2) priv "link to dot continues beneath it"))
+         (rslash (w/open-dir (cat base "/dot-slash/priv")))
+         (n (chk n (at rslash 2) priv "link to ./ resolves the same way"))
+         (rroot (w/open-dir (cat base "/root-link")))
+         (n (chk n (at rroot 2) "/" "link to root resolves to the root"))
+         (rloop (w/open-dir (cat base "/loop-a")))
+         (n (chk n (not (equal (at rloop 0) "")) t "symlink loop refuses"))
+         (rchain (w/open-dir (cat base "/chain0")))
+         (n (chk n (not (equal (at rchain 0) "")) t "chain past twenty links refuses"))
+         (rshort (w/open-dir (cat base "/chain22")))
+         (n (chk n (at rshort 2) priv "short chain still resolves"))
+         (rclimb (w/open-dir (cat base "/climb")))
+         (n (chk n (not (equal (at rclimb 0) "")) t "climbing link target refuses"))
+         (rgrp (w/open-dir grp))
+         (n (chk n (not (equal (at rgrp 0) "")) t "group-write 0720 refuses"))
+         (rsticky (w/open-dir sticky))
+         (n (chk n (equal (at rsticky 0) "") t "sticky 1777 opens"))
+         (rmiss (w/open-dir (cat base "/no-such")))
+         (n (chk n (not (equal (at rmiss 0) "")) t "missing folder refuses"))
+         (rbase (w/open-dir base))
+         (n (chk n (w/link-bad (at rbase 1) "priv") "" "non-symlink is not a bad link"))
+         (n (chk n (w/link-bad (at rbase 1) "link-good") "" "own link is not a bad link")))
+    (progn (c-close (at rgood 1)) (c-close (at rabsg 1)) (c-close (at rshort 1))
+           (c-close (at rsticky 1)) (c-close (at rroot 1))
+           (c-close (at rdot 1)) (c-close (at rdotsub 1)) (c-close (at rslash 1))
+           (c-close (at rbase 1)) n)))
+
+;; Live POSIX ACLs the mode check can't be blamed for. An access list can't grant
+;; write at mode 0700 at all, since chmod rewrites the mask from the mode, so the
+;; access case uses a sticky folder the mode check passes. The default case keeps
+;; a real 0700 mode, which the suite verifies before it trusts the refusal.
+(def- t-acl-live ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((dir (cat root "/acldir"))
+         (d0 (mk700 dir))
+         (acl (cat (u32le-test 2)
+                   (entry 1 7 4294967295)
+                   (entry 2 2 12345)
+                   (entry 4 0 4294967295)
+                   (entry 16 2 4294967295)
+                   (entry 32 0 4294967295)))
+         (buf (ffi-alloc-buf 64))
+         (d1 (ffi-write-bytes buf (len acl) acl))
+         (d2 (c-chmod dir 960))
+         (rc1 (c-setxattr dir "system.posix_acl_access" buf (len acl) 0))
+         (n (chk n0 rc1 0 "access ACL installs"))
+         (n (chk n (fx= (fxand (mode-of dir) 512) 512) t "access ACL folder stays sticky"))
+         (racc (w/open-dir dir))
+         (n (chk n (s/contains (at racc 0) "access list") t "access ACL refuses sticky walk"))
+         (d3 (c-removexattr dir "system.posix_acl_access"))
+         (d4 (c-chmod dir 448))
+         (rc2 (c-setxattr dir "system.posix_acl_default" buf (len acl) 0))
+         (n (chk n rc2 0 "default ACL installs"))
+         (n (chk n (mode-of dir) 448 "default ACL folder is exactly 0700"))
+         (rdef (w/open-dir dir))
+         (n (chk n (s/contains (at rdef 0) "access list") t "default ACL refuses mode 0700 walk"))
+         (d5 (c-removexattr dir "system.posix_acl_default"))
+         (d6 (c-chmod dir 448))
+         (rok (w/open-dir dir))
+         (n (chk n (equal (at rok 0) "") t "walk passes once the ACL goes away")))
+    (progn (c-close (at rok 1)) (ffi-free-buf buf 64) n)))
+
+;; One ordinary session from creation to removal, including the handle fields,
+;; nested contents under a 0000 folder, and a base whose mode changes afterward.
+(def- t-basic ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/basic"))
+         (d0 (mk700 base))
+         (h (session-or-nil base 1234567))
+         (path (path-of h root))
+         (n (chk n0 (not (null h)) t "session creates"))
+         (n (chk n (s/starts-with path (cat base "/alien-ml-" (str (c-geteuid)) "-" (str (c-getpid)) "-")) t "session name holds uid and pid"))
+         (n (chk n (mode-of path) 448 "session is 0700"))
+         (n (chk n (mode-of (cat path "/.lock")) 384 ".lock is 0600"))
+         (n (chk n (if (null h) -1 (w/sessionhandle-creator-pid h)) (c-getpid) "handle holds creator pid"))
+         (n (chk n (and (not (null h)) (fx>= (w/sessionhandle-dir-fd h) 0) (fx>= (w/sessionhandle-lock-fd h) 0)) t "handle holds both descriptors"))
+         (n (chk n (and (not (null h)) (= (w/sessionhandle-ino h) (ino-of path))) t "handle inode matches the folder"))
+         (d1 (mkfile (cat "/proc/self/fd/" (str (if (null h) -1 (w/sessionhandle-dir-fd h))) "/rt.sock")))
+         (n (chk n (mode-of (cat path "/rt.sock")) 384 "held descriptor reaches the session"))
+         (d2 (mkfile (cat path "/b_1.bin")))
+         (d3 (mk700 (cat path "/nested")))
+         (d4 (mkfile (cat path "/nested/deep")))
+         (d5 (c-chmod (cat path "/nested") 0))
+         (n (chk n (removed-p h) t "session with nested 0000 contents removes"))
+         (n (chk n (mode-of path) -1 "session folder is gone"))
+         (h2 (session-or-nil (cat base "///") 1234568))
+         (n (chk n (not (null h2)) t "session under trailing slashes creates"))
+         (d6 (c-chmod base 511))
+         (n (chk n (removed-p h2) t "removal survives a 0777 base"))
+         (d7 (c-chmod base 448))
+         (bad (w/session-dir (cat root "/walk/unsafe") "" 1234569))
+         (n (chk n (eq (car bad) 'err) t "unsafe explicit base refuses"))
+         (rel (w/session-dir "relative" "" 1234570))
+         (n (chk n (eq (car rel) 'err) t "relative explicit base refuses")))
+    n))
+
+;; The sweep's whole guest list in one base. Every survivor carries a real .lock
+;; unless the missing lock is the point, so a mode or name check can't pass by
+;; accident on a folder that had nothing to lock.
+(def- t-sweep ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/sweep"))
+         (uid (str (c-geteuid)))
+         (d0 (mk700 base))
+         (dead (cat base "/alien-ml-" uid "-999991-1"))
+         (nested (cat base "/alien-ml-" uid "-999990-1"))
+         (lock0400 (cat base "/alien-ml-" uid "-999989-1"))
+         (live (cat base "/alien-ml-" uid "-999992-1"))
+         (m755 (cat base "/alien-ml-" uid "-999993-1"))
+         (m720 (cat base "/alien-ml-" uid "-999994-1"))
+         (init (cat base "/.alien-ml-init-99999-9"))
+         (canary (cat base "/alien-ml-other-canary"))
+         (foreign (cat base "/alien-ml-" (str (fx+ (c-geteuid) 11111)) "-1-1"))
+         (nolock (cat base "/alien-ml-" uid "-999995-1"))
+         (linklock (cat base "/alien-ml-" uid "-999996-1"))
+         (fifolock (cat base "/alien-ml-" uid "-999997-1"))
+         (dirlock (cat base "/alien-ml-" uid "-999998-1"))
+         (outside (cat base "/outside-keep"))
+         (d1 (mk700 dead)) (d2 (mkfile (cat dead "/.lock"))) (d3 (mkfile (cat dead "/blob")))
+         (n1 (mk700 nested)) (n2 (mkfile (cat nested "/.lock"))) (n3 (mkfile (cat nested "/blob")))
+         (n4 (mk700 (cat nested "/payload"))) (n5 (mkfile (cat nested "/payload/deep")))
+         (n6 (mk700 lock0400)) (n7 (mkfile (cat lock0400 "/.lock"))) (n8 (c-chmod (cat lock0400 "/.lock") 256))
+         (n9 (mkfile (cat lock0400 "/blob")))
+         (d7 (mk700 live)) (d8 (mkfile (cat live "/.lock"))) (d9 (mkfile (cat live "/blob")))
+         (d10 (c-mkdir m755 493)) (d11 (c-chmod m755 493)) (d12 (mkfile (cat m755 "/.lock")))
+         (d13 (c-mkdir m720 464)) (d14 (c-chmod m720 464)) (d15 (mkfile (cat m720 "/.lock")))
+         (d16 (mk700 init)) (d17 (mkfile (cat init "/.lock"))) (d18 (mkfile (cat init "/blob")))
+         (d19 (mk700 canary)) (d20 (mkfile (cat canary "/.lock")))
+         (d21 (mk700 foreign)) (d22 (mkfile (cat foreign "/.lock")))
+         (d23 (mk700 nolock)) (d24 (mkfile (cat nolock "/blob")))
+         (d25 (mkfile outside))
+         (d26 (mk700 linklock)) (d27 (c-symlink outside (cat linklock "/.lock")))
+         (d28 (mk700 fifolock)) (d29 (c-mkfifo (cat fifolock "/.lock") 384))
+         (d30 (mk700 dirlock)) (d31 (mk700 (cat dirlock "/.lock")))
+         (lockfd (c-open (cat live "/.lock") 2 384))
+         (fl (c-flock lockfd 6))
+         (n (chk n0 fl 0 "live fixture lock is held"))
+         (h (session-or-nil base 2000001))
+         (n (chk n (not (null h)) t "session creates after the sweep"))
+         (n (chk n (mode-of dead) -1 "dead finished folder is swept"))
+         (n (chk n (mode-of nested) 448 "nested payload folder survives the sweep"))
+         (n (chk n (mode-of (cat nested "/payload/deep")) 384 "nested payload survives the sweep"))
+         (n (chk n (mode-of (cat nested "/.lock")) -1 "nested .lock is swept like C"))
+         (is-root-sweep (fx= (c-geteuid) 0))
+         (n (chk-maybe n is-root-sweep (mode-of lock0400) 448 "0400 lock folder survives"))
+         (n (chk-maybe n is-root-sweep (mode-of (cat lock0400 "/.lock")) 256 "0400 lock survives"))
+         (n (chk n (mode-of live) 448 "live-locked folder survives"))
+         (n (chk n (mode-of (cat live "/blob")) 384 "live folder contents survive"))
+         (n (chk n (mode-of m755) 493 "wrong-mode 0755 folder survives"))
+         (n (chk n (mode-of m720) 464 "wrong-mode 0720 folder survives"))
+         (n (chk n (mode-of init) 448 "staging folder survives the sweep"))
+         (n (chk n (mode-of canary) 448 "alien-ml-other-canary survives"))
+         (n (chk n (mode-of foreign) 448 "another uid's folder survives"))
+         (n (chk n (mode-of nolock) 448 "folder without .lock survives"))
+         (n (chk n (mode-of linklock) 448 "symlink-lock folder survives"))
+         (n (chk n (mode-of outside) 384 "symlink lock target survives"))
+         (n (chk n (mode-of fifolock) 448 "fifo-lock folder survives"))
+         (n (chk n (mode-of dirlock) 448 "directory-lock folder survives"))
+         (n (chk n (removed-p h) t "sweeping session removes")))
+    (progn (c-close lockfd) (if (fx= (c-geteuid) 0) (print "[SKIP] root: 0400 sweep lock") nil) n)))
+
+;; A dead folder under a read-only parent keeps its .lock: the sweep checks
+;; the leaf before unlinking and restores the lock when rmdir fails, so the
+;; empty folder is never stranded. Skipped as root, where 0500 still allows
+;; the removal.
+(def- t-sweep-parent ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/sweep-parent"))
+         (d0 (mk700 base))
+         (dead (cat base "/alien-ml-" (str (c-geteuid)) "-999940-1"))
+         (d1 (mk700 dead))
+         (d2 (mkfile (cat dead "/.lock")))
+         (d3 (c-chmod base 320))
+         (is-root (fx= (c-geteuid) 0))
+         (attempt (if is-root (cons 'skip t) (w/session-dir base "" 2000002)))
+         (n (chk-maybe n0 is-root (eq (car attempt) 'err) t "read-only sweep start refuses to create"))
+         (n (chk-maybe n is-root (mode-of (cat dead "/.lock")) 384 "read-only sweep restores lock"))
+         (n (chk-maybe n is-root (mode-of dead) 448 "read-only sweep keeps empty folder"))
+         (d4 (c-chmod base 448))
+         (h (session-or-nil base 2000003))
+         (n (chk n (removed-p h) t "sweep-parent session removes")))
+    (progn (if (fx= (c-geteuid) 0) (print "[SKIP] root: read-only sweep parent") nil) n)))
+
+;; Name collisions at both steps. The planted final folder is empty, which is
+;; exactly what a plain rename would silently overwrite, so its inode is the
+;; proof rather than its mere presence.
+(def- t-collisions ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/collide"))
+         (pid (str (c-getpid)))
+         (d0 (mk700 base))
+         (init (cat base "/.alien-ml-init-" pid "-3000001"))
+         (d1 (mk700 init))
+         (d2 (mkfile (cat init "/keep")))
+         (init-ino (ino-of init))
+         (h (session-or-nil base 3000001))
+         (n (chk n0 (not (null h)) t "staging collision still creates"))
+         (n (chk n (= (ino-of init) init-ino) t "planted staging folder keeps its inode"))
+         (n (chk n (mode-of (cat init "/keep")) 384 "planted staging contents survive"))
+         (n (chk n (removed-p h) t "retried session removes"))
+         (final (cat base "/alien-ml-" (str (c-geteuid)) "-" pid "-3000002"))
+         (d3 (mk700 final))
+         (final-ino (ino-of final))
+         (h2 (session-or-nil base 3000002))
+         (n (chk n (not (null h2)) t "final-name collision still creates"))
+         (n (chk n (not (equal (path-of h2 root) final)) t "session took a fresh final name"))
+         (n (chk n (= (ino-of final) final-ino) t "planted final folder keeps its inode"))
+         (n (chk n (mode-of (cat base "/.alien-ml-init-" pid "-3000002")) -1 "collided staging folder is cleaned up"))
+         (n (chk n (removed-p h2) t "fresh-named session removes"))
+         ;; Two sessions that both draw their own name and stand at once. A
+         ;; constant nonce makes the second start collide with the first on
+         ;; every retry, so it can't hide behind one lucky random name.
+         (r1 (session-or-nil base 0))
+         (r2 (session-or-nil base 0))
+         (n (chk n (and (not (null r1)) (not (null r2))) t "two random sessions stand at once"))
+         (n (chk n (not (equal (path-of r1 root) (path-of r2 root))) t "random sessions draw different names"))
+         (n (chk n (removed-p r1) t "first random session removes"))
+         (n (chk n (removed-p r2) t "second random session removes")))
+    n))
+
+;; A planted staging name at 0755 must never be chmodded or adopted: creation
+;; retries on a fresh name and the victim keeps its mode and inode. Direct pin
+;; and finish calls then exercise the post-mkdirat swap: a mismatched expected
+;; identity or a zero expected inode refuses before any chmod, returns no
+;; victim identity, and leaves the victim standing, while the exact identity
+;; still pins. Removing either staging-swap check fails here.
+(def- t-staging-swap ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/staging-swap"))
+         (pid (str (c-getpid)))
+         (d0 (mk700 base))
+         (init (cat base "/.alien-ml-init-" pid "-3000003"))
+         (d1 (c-mkdir init 493))
+         (d2 (c-chmod init 493))
+         (victim-ino (ino-of init))
+         (h (session-or-nil base 3000003))
+         (n (chk n0 (not (null h)) t "swapped staging still creates"))
+         (n (chk n (mode-of init) 493 "planted staging keeps its mode without chmod"))
+         (n (chk n (= (ino-of init) victim-ino) t "planted staging keeps its inode"))
+         (n (chk n (not (equal (path-of h root) init)) t "session took a fresh name"))
+         (a64 (a64-p?))
+         (pin-base (cat base "/pin-case"))
+         (d3 (c-mkdir pin-base 493))
+         (d4 (c-chmod pin-base 493))
+         (pin-ino (ino-of pin-base))
+         (rdir (w/open-dir base))
+         (pfd (at rdir 1))
+         (dev (if (null h) 0 (w/sessionhandle-dev h)))
+         (pmnt (w/mount-id-of-fd pfd))
+         (bad-ino (w/pin-owned-dir pfd "pin-case" a64 dev pmnt dev (+ pin-ino 1)))
+         (n (chk n (at bad-ino 0) -1 "pin with swapped inode refuses"))
+         (n (chk n (at bad-ino 1) 0 "pin refusal returns no victim device"))
+         (n (chk n (at bad-ino 2) 0 "pin refusal returns no victim inode"))
+         (n (chk n (mode-of pin-base) 493 "pin mismatch keeps victim mode without chmod"))
+         (n (chk n (= (ino-of pin-base) pin-ino) t "pin mismatch keeps victim inode"))
+         (bad-dev (w/pin-owned-dir pfd "pin-case" a64 dev pmnt (+ dev 1) pin-ino))
+         (n (chk n (at bad-dev 0) -1 "pin with swapped device refuses"))
+         (n (chk n (mode-of pin-base) 493 "pin device mismatch keeps victim mode"))
+         (zero (w/pin-owned-dir pfd "pin-case" a64 dev pmnt dev 0))
+         (n (chk n (at zero 0) -1 "pin with zero expected inode refuses"))
+         (n (chk n (mode-of pin-base) 493 "pin zero keeps victim mode without chmod"))
+         (good (w/pin-owned-dir pfd "pin-case" a64 dev pmnt dev pin-ino))
+         (n (chk n (fx>= (at good 0) 0) t "pin with exact identity succeeds"))
+         (n (chk n (at good 2) pin-ino "pin success returns the folder inode"))
+         (d5 (if (fx>= (at good 0) 0) (c-close (at good 0)) -1))
+         (fin-init (cat base "/fin-init"))
+         (d6 (c-mkdir fin-init 493))
+         (d7 (c-chmod fin-init 493))
+         (fin-ino (ino-of fin-init))
+         (dfd (c-open fin-init (w/dir-read-flags a64) 0))
+         (rdir2 (w/open-dir base))
+         (pfd2 (at rdir2 1))
+         (canon (at rdir2 2))
+         (fin-bad (w/finish-session pfd2 canon "fin-init" "fin-final" dfd dev (+ fin-ino 1) (c-getpid) 1 a64))
+         (n (chk n (eq (car fin-bad) (quote err)) t "finish with swapped inode refuses"))
+         (n (chk n (mode-of fin-init) 493 "finish mismatch keeps staging mode"))
+         (n (chk n (= (ino-of fin-init) fin-ino) t "finish mismatch keeps staging inode"))
+         (n (chk n (mode-of (cat base "/fin-final")) -1 "finish mismatch publishes nothing"))
+         (n (chk n (mode-of (cat fin-init "/.lock")) -1 "finish mismatch creates no lock"))
+         (fin-zero (w/finish-session pfd2 canon "fin-init" "fin-final" -1 0 0 (c-getpid) 1 a64))
+         (n (chk n (eq (car fin-zero) (quote err)) t "finish with zero identity refuses"))
+         (n (chk n (mode-of fin-init) 493 "finish zero keeps staging mode"))
+         (n (chk n (removed-p h) t "fresh session removes")))
+    (progn (if (fx>= pfd 0) (c-close pfd) -1) (if (fx>= pfd2 0) (c-close pfd2) -1) n)))
+
+;; A session moved aside with a replacement at its name. Removal has to refuse
+;; before clearing anything, and the descriptors stay open so putting the folder
+;; back makes the same handle removable.
+(def- t-replace ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/replace"))
+         (d0 (mk700 base))
+         (h (session-or-nil base 4000001))
+         (path (path-of h root))
+         (backup (cat base "/moved-original"))
+         (d1 (mkfile (cat path "/blob")))
+         (d2 (c-rename path backup))
+         (d3 (mk700 path))
+         (d4 (mkfile (cat path "/keep")))
+         (keep-ino (ino-of path))
+         (r (if (null h) (cons 'ok t) (w/remove-dir h)))
+         (n (chk n0 (and (eq (car r) 'err) (s/contains (cdr r) "moved or replaced")) t "removal of replaced name refuses"))
+         (n (chk n (= (ino-of path) keep-ino) t "replacement keeps its inode"))
+         (n (chk n (mode-of (cat path "/keep")) 384 "replacement contents survive"))
+         (n (chk n (mode-of (cat backup "/.lock")) 384 "original .lock survives refusal"))
+         (n (chk n (mode-of (cat backup "/blob")) 384 "original contents survive refusal"))
+         (d5 (c-unlink (cat path "/keep")))
+         (d6 (c-rmdir path))
+         (d7 (c-rename backup path))
+         (n (chk n (= (ino-of path) (if (null h) 0 (w/sessionhandle-ino h))) t "restored session keeps its inode"))
+         (n (chk n (removed-p h) t "restored session removes through the same handle")))
+    n))
+
+;; A second removal, then a third one after dup2 deliberately puts another
+;; directory on the handle's old descriptor number. That directory's 0755 mode
+;; shows whether the entry inode check ran before any chmod could touch it.
+(def- t-double ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/double"))
+         (d0 (mk700 base))
+         (h (session-or-nil base 5000001))
+         (dir-fd (if (null h) -1 (w/sessionhandle-dir-fd h)))
+         (n (chk n0 (removed-p h) t "first removal succeeds"))
+         (r2 (if (null h) (cons 'ok t) (w/remove-dir h)))
+         (n (chk n (eq (car r2) 'err) t "second removal refuses"))
+         (canary (cat base "/canary"))
+         (d1 (c-mkdir canary 493))
+         (d2 (c-chmod canary 493))
+         (d3 (mkfile (cat canary "/keep")))
+         (cfd (c-open canary (w/dir-read-flags (a64-p?)) 0))
+         (d4 (if (and (fx>= cfd 0) (fx>= dir-fd 0) (not (fx= cfd dir-fd)))
+               (progn (c-dup2 cfd dir-fd) (c-close cfd))
+               0))
+         (r3 (if (null h) (cons 'ok t) (w/remove-dir h)))
+         (n (chk n (eq (car r3) 'err) t "removal through a reused descriptor refuses"))
+         (n (chk n (mode-of canary) 493 "reused descriptor keeps its mode"))
+         (n (chk n (mode-of (cat canary "/keep")) 384 "reused descriptor folder survives"))
+         (n (chk n (fx>= (c-fcntl dir-fd 1 0) 0) t "reused descriptor stays open"))
+         (h4 (session-or-nil base 5000002))
+         (path4 (path-of h4 root))
+         (dir-fd4 (if (null h4) -1 (w/sessionhandle-dir-fd h4)))
+         (canary2 (cat base "/canary2"))
+         (d5 (c-mkdir canary2 493))
+         (d6 (c-chmod canary2 493))
+         (d7 (mkfile (cat canary2 "/keep")))
+         (cfd2 (c-open canary2 (w/dir-read-flags (a64-p?)) 0))
+         (d8 (if (and (fx>= cfd2 0) (fx>= dir-fd4 0) (not (fx= cfd2 dir-fd4)))
+               (progn (c-dup2 cfd2 dir-fd4) (c-close cfd2))
+               0))
+         (r4 (if (null h4) (cons 'ok t) (w/remove-dir h4)))
+         (n (chk n (eq (car r4) 'err) t "entry mismatch refuses while leaf still matches"))
+         (n (chk n (mode-of canary2) 493 "entry mismatch keeps canary mode without fchmod"))
+         (n (chk n (mode-of (cat canary2 "/keep")) 384 "entry mismatch keeps canary contents"))
+         (n (chk n (mode-of path4) 448 "entry mismatch keeps the live session folder"))
+         (n (chk n (mode-of (cat path4 "/.lock")) 384 "entry mismatch keeps the live session lock"))
+         (d9 (if (fx>= dir-fd4 0) (c-close dir-fd4) -1))
+         (d10 (if (null h4) -1 (c-close (w/sessionhandle-lock-fd h4))))
+         (d11 (c-unlink (cat path4 "/.lock")))
+         (d12 (c-rmdir path4)))
+    (progn (if (fx>= dir-fd 0) (c-close dir-fd) -1) n)))
+
+;; A folder past the clear depth keeps its payload while the shallow C sweep
+;; still drops the top-level .lock. Forty-deep nesting is past the recursive
+;; bound and the shallow sweep bound alike, so the deep payload stands alone.
+(def- mk-deep ((dir str) (k i64)) -> nil !ffi
+  (if (fx<= k 0)
+    nil
+    (let ((n (cat dir "/d" (str k))))
+      (progn (c-mkdir n 448) (c-chmod n 448) (mk-deep n (fx- k 1))))))
+
+(def- t-depth ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/deep-msg"))
+         (d0 (mk700 base))
+         (dead (cat base "/alien-ml-" (str (c-geteuid)) "-999901-1"))
+         (d1 (mk700 dead))
+         (d2 (mkfile (cat dead "/.lock")))
+         (d3 (mk-deep dead 40))
+         (h (session-or-nil base 1237001))
+         (n (chk n0 (not (null h)) t "session creates after deep sweep"))
+         (n (chk n (mode-of dead) 448 "too-deep folder survives the sweep"))
+         (n (chk n (mode-of (cat dead "/.lock")) -1 "too-deep .lock is swept like C"))
+         (n (chk n (mode-of (cat dead "/d40")) 448 "first deep level survives too"))
+         (n (chk n (removed-p h) t "sweeping session removes")))
+    n))
+
+;; Read-only files and folders inside a session remove cleanly: the clear pins
+;; each subfolder and restores its mode through that descriptor, and unlinking
+;; a read-only file needs the folder's write bit, which the clear re-establishes.
+(def- t-readonly ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/readonly"))
+         (d0 (mk700 base))
+         (h (session-or-nil base 1236001))
+         (path (path-of h root))
+         (ro (cat path "/ro"))
+         (d1 (mk700 ro))
+         (d2 (mkfile (cat ro "/keep")))
+         (d3 (mkfile (cat path "/ro-file")))
+         (d4 (c-chmod (cat ro "/keep") 292))
+         (d5 (c-chmod (cat path "/ro-file") 292))
+         (d6 (c-chmod ro 365))
+         (n (chk n0 (mode-of ro) 365 "read-only nested folder is 0555"))
+         (n (chk n (mode-of (cat ro "/keep")) 292 "read-only file is 0444"))
+         (n (chk n (removed-p h) t "read-only contents remove cleanly"))
+         (n (chk n (mode-of path) -1 "read-only session folder is gone")))
+    n))
+;; A missing base and its session under umask 0777, plus an existing 0755 base
+;; whose mode creation has no business changing.
+(def- t-umask ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((old (c-umask 511))
+         (base (cat root "/base0777"))
+         (h (session-or-nil base 6000001))
+         (d1 (c-umask old))
+         (n (chk n0 (not (null h)) t "session creates under umask 0777"))
+         (n (chk n (mode-of base) 448 "missing base is 0700 under umask 0777"))
+         (n (chk n (mode-of (path-of h root)) 448 "session is 0700 under umask 0777"))
+         (n (chk n (mode-of (cat (path-of h root) "/.lock")) 384 ".lock is 0600 under umask 0777"))
+         (n (chk n (removed-p h) t "umask session removes"))
+         (open-base (cat root "/base0755"))
+         (d2 (c-mkdir open-base 493))
+         (d3 (c-chmod open-base 493))
+         (h2 (session-or-nil open-base 6000002))
+         (n (chk n (not (null h2)) t "session under an existing 0755 base creates"))
+         (n (chk n (mode-of open-base) 493 "existing base keeps its mode"))
+         (n (chk n (removed-p h2) t "0755-base session removes"))
+         (parent755 (cat root "/parent755"))
+         (d4 (c-mkdir parent755 493))
+         (d5 (c-chmod parent755 493))
+         (missing (cat parent755 "/leaf"))
+         (refused (w/session-dir missing "" 6000003))
+         (n (chk n (eq (car refused) (quote err)) t "missing leaf under 0755 parent refuses"))
+         (n (chk n (mode-of missing) -1 "refused missing leaf is not created"))
+         (n (chk n (mode-of parent755) 493 "refused parent keeps its mode")))
+    n))
+
+;; Mount-id boundary on its own. Unknown on either side refuses fail-closed
+;; even with the same device, equal mounts allow across overlayfs devices,
+;; unequal mounts refuse even with the same device, and only off Linux does
+;; the device alone decide.
+(def- t-boundary ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((n (chk n0 (w/same-mount-p 100 100 123 123 t) t "same mount same device allows"))
+         (n (chk n (w/same-mount-p 100 100 123 999 t) t "same mount different device allows overlayfs"))
+         (n (chk n (w/same-mount-p 100 100 123 999 nil) nil "same mount different device refuses off Linux"))
+         (n (chk n (w/same-mount-p 100 200 123 123 t) nil "different mount same device refuses bind"))
+         (n (chk n (w/same-mount-p -1 100 123 123 t) nil "unknown root refuses fail-closed"))
+         (n (chk n (w/same-mount-p 100 -1 123 123 t) nil "unknown entry refuses fail-closed"))
+         (n (chk n (w/same-mount-p -1 -1 123 123 t) nil "both unknown refuses fail-closed"))
+         (n (chk n (w/same-mount-p 0 100 123 123 t) nil "zero root refuses fail-closed"))
+         (n (chk n (w/same-mount-p 100 0 123 123 t) nil "zero entry refuses fail-closed"))
+         (base (cat root "/boundary"))
+         (d0 (mk700 base))
+         (h (session-or-nil base 1238009))
+         (path (path-of h root))
+         (d1 (mkfile (cat path "/canary")))
+         (refused (w/same-mount-p -1 -1 (if (null h) 0 (w/sessionhandle-dev h)) (if (null h) 0 (w/sessionhandle-dev h)) t))
+         (n (chk n refused nil "forced unknown refuses before any unlink"))
+         (n (chk n (mode-of (cat path "/canary")) 384 "canary without unlinking survives forced unknown"))
+         (n (chk n (mode-of (cat path "/.lock")) 384 ".lock without unlinking survives forced unknown"))
+         (n (chk n (removed-p h) t "session removes once mounts are known")))
+    n))
+
+;; Aborting staging never unlinks a lock it never acquired, and refusal never
+;; mutates the moved folder. A direct abort with lfd -1 keeps a foreign lock
+;; name standing; a moved folder keeps its mode; a read-only parent refuses
+;; before .lock is touched, so the original lock inode still stands. Removal
+;; that fails only after the unlink gets its own bind-mount check later.
+(def- t-abort ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/abort"))
+         (d0 (mk700 base))
+         (stage (cat base "/stage-keep"))
+         (d1 (mk700 stage))
+         (d2 (mkfile (cat stage "/.lock")))
+         (d3 (c-chmod (cat stage "/.lock") 384))
+         (rd (c-open stage (w/dir-read-flags (a64-p?)) 0))
+         (pfd (c-open base (w/dir-read-flags (a64-p?)) 0))
+         (a64 (a64-p?))
+         (st (w/abort-created pfd "stage-keep" rd -1 0 0 a64))
+         (n (chk n0 (mode-of (cat stage "/.lock")) 384 "abort keeps unacquired lock name"))
+         (n (chk n (mode-of stage) 448 "abort keeps its staging folder"))
+         (h (session-or-nil base 1238010))
+         (path (path-of h root))
+         (backup (cat base "/abort-moved"))
+         (d4 (c-rename path backup))
+         (d5 (c-chmod backup 493))
+         (repl (mk700 path))
+         (d6 (mkfile (cat path "/keep")))
+         (r (if (null h) (cons 'ok t) (w/remove-dir h)))
+         (n (chk n (eq (car r) 'err) t "moved abort refuses"))
+         (n (chk n (mode-of backup) 493 "moved folder keeps its mode without fchmod"))
+         (n (chk n (mode-of (cat backup "/.lock")) 384 "moved lock survives refusal"))
+         (mbase (cat root "/abort-parent"))
+         (d7 (mk700 mbase))
+         (h2 (session-or-nil mbase 1238011))
+         (path2 (path-of h2 root))
+         (is-root (fx= (c-geteuid) 0))
+         (d8 (c-chmod mbase 320))
+         (lock-ino-before (ino-of (cat path2 "/.lock")))
+         (r2
+           (cond
+             (is-root (cons 'skip t))
+             ((null h2) (cons 'ok t))
+             (t (w/remove-dir h2))))
+         (n (chk-maybe n is-root (eq (car r2) 'err) t "read-only parent removal refuses"))
+         (n (chk-maybe n is-root (mode-of (cat path2 "/.lock")) 384 "read-only refusal keeps the lock"))
+         ;; Root skips the removal, so its lock stands untouched and the same
+         ;; inode comparison holds there too. No root branch is needed.
+         (n (chk n (= (ino-of (cat path2 "/.lock")) lock-ino-before) t "read-only refusal keeps the original lock inode"))
+         (n (chk-maybe n is-root (mode-of path2) 448 "read-only refusal keeps the folder"))
+         (lock-fd2 (if (null h2) -1 (w/sessionhandle-lock-fd h2)))
+         (cloexec (if (fx>= lock-fd2 0) (c-fcntl lock-fd2 1 0) -1))
+         (n (chk-maybe n is-root (fxand cloexec 1) 1 "kept lock still has FD_CLOEXEC"))
+         (d9 (c-chmod mbase 448))
+         (n (chk n (removed-p h2) t "restored parent removes cleanly"))
+         (h3 (session-or-nil base 1238012))
+         (path3 (path-of h3 root))
+         (dir-fd3 (if (null h3) -1 (w/sessionhandle-dir-fd h3)))
+         (lock-fd3 (if (null h3) -1 (w/sessionhandle-lock-fd h3)))
+         (du (c-unlink (cat path3 "/.lock")))
+         (fds-before (count-fds))
+         (rs (w/restore-lock dir-fd3 lock-fd3 a64))
+         (n (chk n (count-fds) fds-before "direct restore leaves no extra descriptor"))
+         (cloexec3 (if (fx>= lock-fd3 0) (c-fcntl lock-fd3 1 0) -1))
+         (n (chk n (mode-of (cat path3 "/.lock")) 384 "direct restore recreates lock"))
+         (n (chk n (lock-held-p path3) t "direct restore publishes the lock already held"))
+         (n (chk n (entry-count path3) 1 "direct restore leaves no hidden lock name"))
+         (n (chk n (if (fx>= cloexec3 0) (fxand cloexec3 1) -1) 1 "direct restore keeps FD_CLOEXEC via dup3"))
+         (n (chk n (removed-p h3) t "directly restored session removes")))
+    (progn (c-close pfd) (if (fx= (c-geteuid) 0) (print "[SKIP] root: read-only parent removal") nil) n)))
+
+;; Classic BPF emission for one seccomp instruction of the test-only filter.
+;; The buffer is int, never i64: a tagged heap pointer on aarch64 stands
+;; above 2^63 and an i64 parameter traps on it.
+(def- bpf! ((buf int) (i i64) (code i64) (jt i64) (jf i64) (k i64)) -> nil !ffi
+  (let ((off (fx* i 8)))
+    (ffi-write-u16 buf off code)
+    (ffi-write-u8 buf (fx+ off 2) jt)
+    (ffi-write-u8 buf (fx+ off 3) jf)
+    (ffi-write-i32 buf (fx+ off 4) k)
+    nil))
+
+;; Refuses one syscall number for every descriptor with the given errno
+;; (5 for EIO, 38 for ENOSYS). Seccomp filters only, no production hooks.
+(def- deny-syscall-all ((nr i64) (err i64)) -> bool !ffi
+  (let ((buf (ffi-alloc-buf 64)) (prog (ffi-alloc-buf 16)))
+    (bpf! buf 0 32 0 0 0)
+    (bpf! buf 1 21 0 3 nr)
+    (bpf! buf 2 6 0 0 (fx+ 327680 err))
+    (bpf! buf 3 6 0 0 2147418112)
+    (bpf! buf 4 6 0 0 2147418112)
+    (bpf! buf 5 6 0 0 2147418112)
+    (ffi-write-u16 prog 0 6)
+    (ffi-write-u64 prog 8 buf)
+    (let ((ok (and (fx= (c-prctl 38 1 0 0 0) 0) (fx= (c-prctl 22 2 prog 0 0) 0))))
+      (ffi-free-buf prog 16)
+      (ffi-free-buf buf 64)
+      ok)))
+
+;; Refuses two syscall numbers with the given errno. One library call can
+;; reach the kernel through either of two numbers, and a filter that names
+;; only one of them faults nothing at all on the host that picks the other.
+(def- deny-syscalls-all ((a i64) (b i64) (err i64)) -> bool !ffi
+  (let ((buf (ffi-alloc-buf 64)) (prog (ffi-alloc-buf 16)))
+    (bpf! buf 0 32 0 0 0)
+    (bpf! buf 1 21 2 0 a)
+    (bpf! buf 2 21 1 0 b)
+    (bpf! buf 3 6 0 0 2147418112)
+    (bpf! buf 4 6 0 0 (fx+ 327680 err))
+    (ffi-write-u16 prog 0 5)
+    (ffi-write-u64 prog 8 buf)
+    (let ((ok (and (fx= (c-prctl 38 1 0 0 0) 0) (fx= (c-prctl 22 2 prog 0 0) 0))))
+      (ffi-free-buf prog 16)
+      (ffi-free-buf buf 64)
+      ok)))
+
+;; A listing that can't read stays failed, never empty. fdopendir succeeds on a
+;; readable descriptor and the first getdents64 fails EIO under seccomp: the
+;; answer must be not-ok, and the folder keeps its .lock. Exits 97 when seccomp
+;; itself is unavailable, reported as an explicit skip by the caller.
+(def- t-eio ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/eio"))
+         (d0 (mk700 base))
+         (dead (cat base "/alien-ml-" (str (c-geteuid)) "-999950-1"))
+         (n1 (mk700 dead)) (n2 (mkfile (cat dead "/.lock"))) (n3 (mkfile (cat dead "/blob")))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 "injected getdents failure reports not-ok"))
+              (rfd (c-open base (w/dir-read-flags (a64-p?)) 0))
+              (good (w/entries-status rfd))
+              (n (chk n (at good 0) t "readable listing reports ok"))
+              (n (chk-maybe n skip (mode-of (cat dead "/.lock")) 384 "faulted listing keeps .lock")))
+         (progn (c-close rfd)
+                (print (cat "INFO eio child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print "[SKIP] t-eio: seccomp unavailable") nil)
+                n)))
+      ((fx= pid 0)
+       (let* ((fd (c-open base (w/dir-read-flags (a64-p?)) 0))
+              (dup (c-fcntl fd 1030 0))
+              (dir (c-fdopendir dup)))
+         (if (ffi-ptr-null? dir)
+           (c-exit-now 1)
+           0)
+         (let* ((a64 (a64-p?))
+                (nr (if a64 61 217))
+                (ok (deny-syscall-all nr 5)))
+           (if (not ok)
+             (c-exit-now 97)
+             0)
+           (let ((bad (w/list-entries dir nil)))
+             (c-closedir dir)
+             (let ((st (w/entries-status fd)))
+               (cond
+                 ((at bad 1) (c-exit-now 1))
+                 ((at st 0) (c-exit-now 1))
+                 (t 0))
+               ;; Creation can't prove its staging folder empty either, so
+               ;; it refuses and cleans the staging folder up rather than
+               ;; adopting a folder it couldn't list.
+               (let ((r (w/session-dir base "" 1238105)))
+                 (c-exit-now
+                   (if (and (eq (car r) 'err)
+                            (fx= (mode-of (cat dead "/.lock")) 384)
+                            (fx= (mode-of (cat dead "/blob")) 384))
+                     0 1))))))
+         n0))
+      (t (chk n0 t nil "fork for the eio check")))))
+
+;; Creates k sessions with consecutive nonces, collecting the handles it got.
+(def- mk-many ((base str) (nonce i64) (k i64) (acc any)) -> any (!io !fs !fs-ro !ffi)
+  (if (fx<= k 0)
+    acc
+    (let ((h (session-or-nil base nonce)))
+      (mk-many base (fx+ nonce 1) (fx- k 1) (if (null h) acc (cons h acc))))))
+
+;; Number of handles in a list.
+(def- count-handles ((xs any) (n i64)) -> i64
+  (if (null xs) n (count-handles (cdr xs) (fx+ n 1))))
+
+;; Removes every handle, counting the removals that succeeded.
+(def- rm-many ((xs any) (n i64)) -> i64 (!fs !fs-ro !ffi)
+  (if (null xs)
+    n
+    (rm-many (cdr xs) (if (removed-p (car xs)) (fx+ n 1) n))))
+
+;; Forty sessions held at once, which no fixed-size registry of the old shape
+;; would have allowed, and a descriptor delta across cycles and refusals.
+(def- t-fd ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/many"))
+         (d0 (mk700 base))
+         (before (count-fds))
+         (many (mk-many base 7000000 40 nil))
+         (n (chk n0 (count-handles many 0) 40 "forty sessions held at once"))
+         (n (chk n (rm-many many 0) 40 "forty sessions all remove"))
+         (deep1 (cat root "/" (s/repeat "a" 240)))
+         (d9 (mk700 deep1))
+         (deep2 (cat deep1 "/" (s/repeat "b" 240)))
+         (d10 (mk700 deep2))
+         (dh (session-or-nil deep2 7000001))
+         (n (chk n (fx> (len (path-of dh root)) 503) t "session past 503 path bytes creates"))
+         (n (chk n (removed-p dh) t "deep session removes"))
+         (n (chk n (count-fds) before "zero descriptor delta across cycles"))
+         (unsafe (cat root "/walk/unsafe"))
+         (d1 (leak-loop unsafe 40))
+         (d2 (leak-loop (cat root "/walk/loop-a") 40))
+         (d3 (leak-loop (cat root "/walk/climb") 40))
+         (n (chk n (count-fds) before "zero descriptor delta across walk refusals")))
+    (progn (print (cat "INFO descriptors before=" (str before) " after=" (str (count-fds)))) n)))
+
+;; Walks one refusing path k times, dropping each answer.
+(def- leak-loop ((path str) (k i64)) -> nil (!fs !fs-ro !ffi)
+  (if (fx<= k 0)
+    nil
+    (progn (w/open-dir path) (leak-loop path (fx- k 1)))))
+
+;; One process's share of the concurrent stress: k sessions created and held in a
+;; shared base, then all removed. The return is k only when every step worked.
+(def- stress-own ((base str) (k i64)) -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((many (mk-many base 8000000 k nil))
+         (made (count-handles many 0))
+         (gone (rm-many many 0)))
+    (if (and (fx= made k) (fx= gone k)) k -1)))
+
+;; True when /dev/shm has at least 64 MiB available, mirroring the module's
+;; own room test so the chain order is only asserted when it can apply.
+(def- shm-room-test () -> bool !ffi
+  (let* ((st (ffi-alloc-buf 256))
+         (rc (c-statfs "/dev/shm" st))
+         (bsize (if (fx= rc 0) (ffi-read-i64-fx st 8) 0))
+         (avail (if (fx= rc 0) (ffi-read-i64-fx st 32) 0)))
+    (progn (ffi-free-buf st 256)
+           (and (fx= rc 0) (fx> bsize 0) (fx> avail 0)
+                (fx>= avail (fx+ 1 (fx/ 67108863 bsize)))))))
+
+;; The base selection chain: an explicit base (the caller's ALIEN_ML_TMPDIR)
+;; stands alone over every other slot, an empty base takes /dev/shm with room,
+;; then the caller's tmp text (TMPDIR), then /tmp, and relative values are
+;; ignored on both slots the way the C code ignores a relative TMPDIR.
+(def- t-chain ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((explicit (cat root "/chain-explicit"))
+         (d0 (mk700 explicit))
+         (unsafe (cat root "/walk/unsafe"))
+         (h1 (w/session-dir explicit unsafe 1235001))
+         (p1 (if (eq (car h1) 'ok) (w/sessionhandle-path (cdr h1)) ""))
+         (n (chk n0 (s/starts-with p1 (cat explicit "/alien-ml-")) t "explicit base stands alone over unsafe tmp"))
+         (n (chk n (removed-p (if (eq (car h1) 'ok) (cdr h1) nil)) t "explicit-base session removes"))
+         (rel (w/session-dir "" "rel" 1235002))
+         (p2 (if (eq (car rel) 'ok) (w/sessionhandle-path (cdr rel)) ""))
+         (n (chk n (not (s/starts-with p2 "rel")) t "relative tmp is never chosen"))
+         (n (chk n (or (s/starts-with p2 "/dev/shm/") (s/starts-with p2 "/tmp/")) t "relative tmp falls back to shm or tmp"))
+         (n (chk n (removed-p (if (eq (car rel) 'ok) (cdr rel) nil)) t "relative-tmp session removes"))
+         (bad (w/session-dir "" unsafe 1235003))
+         (p3 (if (eq (car bad) 'ok) (w/sessionhandle-path (cdr bad)) ""))
+         (n (chk n (not (s/starts-with p3 unsafe)) t "unsafe tmp is skipped for another slot"))
+         (n (chk n (or (s/starts-with p3 "/dev/shm/") (s/starts-with p3 "/tmp/")) t "unsafe tmp falls back to shm or tmp"))
+         (n (chk n (removed-p (if (eq (car bad) 'ok) (cdr bad) nil)) t "unsafe-tmp session removes"))
+         (empty (w/session-dir "" "" 1235004))
+         (p4 (if (eq (car empty) 'ok) (w/sessionhandle-path (cdr empty)) ""))
+         (n (chk n (or (s/starts-with p4 "/dev/shm/") (s/starts-with p4 "/tmp/")) t "empty chain lands in shm or tmp"))
+         (n (chk n (removed-p (if (eq (car empty) 'ok) (cdr empty) nil)) t "empty-chain session removes"))
+         (safe-tmp (cat root "/chain-tmp"))
+         (d9 (mk700 safe-tmp))
+         (ordered (w/session-dir "" safe-tmp 1235005))
+         (p5 (if (eq (car ordered) 'ok) (w/sessionhandle-path (cdr ordered)) ""))
+         (n (chk n (if (shm-room-test)
+                    (s/starts-with p5 "/dev/shm/")
+                    (s/starts-with p5 (cat safe-tmp "/alien-ml-")))
+                   t "chain slot order holds"))
+         (n (chk n (removed-p (if (eq (car ordered) 'ok) (cdr ordered) nil)) t "ordered-chain session removes")))
+    n))
+
+;; A churner swaps one link between a private and an unsafe target while the
+;; walker resolves it hundreds of times. A safe walk either refuses (unsafe
+;; or missing link) or names the private folder; it must never name the
+;; unsafe one, however the swap landed. Two equally-valid targets can't
+;; prove this harness (a torn read between two valid links resolves the
+;; other link correctly by race), so the mutant kill rides those cases
+;; instead: the canonical-path check below weaponized in combination.
+(def- churn-child ((link str) (a str) (b str) (k i64)) -> nil !ffi
+  (if (fx<= k 0)
+    nil
+    (progn (c-unlink link) (c-symlink a link)
+           (c-unlink link) (c-symlink b link)
+           (churn-child link a b (fx- k 1)))))
+
+;; Resolves link k times, counting walks that land somewhere but not on priv
+;; and walks that land on priv, so the harness is non-vacuous.
+(def- churn-loop ((link str) (priv str) (k i64) (bad i64) (good i64)) -> (pair i64 i64) (!fs !fs-ro !ffi)
+  (if (fx<= k 0)
+    (cons bad good)
+    (let ((r (w/open-dir link)))
+      (if (equal (at r 0) "")
+        (let* ((hit (equal (at r 2) priv))
+               (b (fx+ bad (if hit 0 1)))
+               (g (fx+ good (if hit 1 0))))
+          (progn (c-close (at r 1)) (churn-loop link priv (fx- k 1) b g)))
+        (churn-loop link priv (fx- k 1) bad good)))))
+
+(def- t-churn ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/churn"))
+         (d0 (mk700 base))
+         (priv (cat base "/priv"))
+         (d1 (mk700 priv))
+         (unsafe (cat base "/unsafe"))
+         (d1u (c-mkdir unsafe 511))
+         (d1v (c-chmod unsafe 511))
+         (link (cat base "/swap"))
+         (d4 (c-symlink priv link))
+         ;; The safe resolution is proved before the churn starts, so the
+         ;; harness isn't vacuous and doesn't need a lucky race under load.
+         (before (w/open-dir link))
+         (d5 (if (fx>= (at before 1) 0) (c-close (at before 1)) -1))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((res (churn-loop link priv 400 0 0))
+              (code (wait-code pid))
+              (n (chk n0 (car res) 0 "churned link never resolves to the unsafe folder"))
+              (n (chk n (at before 2) priv "churn link resolves to the safe folder first")))
+         n))
+      ((fx= pid 0)
+       (progn (churn-child link priv unsafe 2000) (c-exit-now 0) n0))
+      (t (chk n0 t nil "fork for the churn check")))))
+
+;; NOTE: no uid_map is written. A bare unshare leaves every host file
+;; unmapped as the overflow uid, including root-owned / and /tmp, and
+;; euid becomes that overflow uid, so the owner checks compare equal
+;; everywhere. Mapping would instead hide root files as nobody. The
+;; cleanup must not cross a filesystem boundary: not onto a /dev/shm
+;; bind (another device), and not onto a same-filesystem bind of a
+;; sibling victim folder (same device, different mount). The child
+;; owns its own sessions inside the mount namespace, plants both
+;; binds, and removes its own handles, so removal really reaches the
+;; mount check instead of refusing on a foreign pid. Both removals
+;; must refuse with every canary intact, then succeed once the binds
+;; are unmounted. Exit 97 (user+mount namespaces denied) prints a
+;; SKIP and passes explicitly instead of silently.
+(def- t-mount ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/mount-boundary"))
+         (d0 (mk700 base))
+         (src (cat "/dev/shm/alien-mount-src-" (str (c-getpid))))
+         (d1 (mk700 src))
+         (d2 (mkfile (cat src "/keep")))
+         (victim (cat root "/victim"))
+         (d3 (mk700 victim))
+         (d4 (mkfile (cat victim "/victim-file")))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 "mount point inside session is not crossed"))
+              (n (chk-maybe n skip (mode-of (cat src "/keep")) 384 "canary on the other device survives"))
+              (n (chk-maybe n skip (mode-of (cat victim "/victim-file")) 384 "canary behind the same-device bind survives"))
+              (d5 (c-unlink (cat src "/keep")))
+              (d6 (c-rmdir src)))
+         (progn (print (cat "INFO mount child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print "[SKIP] t-mount: userns/mount unavailable") nil)
+                n)))
+      ((fx= pid 0)
+       (progn
+         (if (fx< (c-unshare 268566528) 0)
+           (c-exit-now 97)
+           0)
+         (let* ((h2 (session-or-nil base 1238002))
+                (path2 (path-of h2 root))
+                (h3 (session-or-nil base 1238003))
+                (path3 (path-of h3 root))
+                (mp2 (cat path2 "/mnt"))
+                (d1 (c-mkdir mp2 448))
+                (d2 (c-mount src mp2 "none" 4096 0))
+                (mp3 (cat path3 "/mnt"))
+                (d3 (c-mkdir mp3 448))
+                (d4 (c-mount victim mp3 "none" 4096 0)))
+           (cond
+             ((or (null h2) (null h3)) (c-exit-now 1))
+             ((or (fx< d2 0) (fx< d4 0)) (c-exit-now 97))
+             (t 0))
+           (let ((r2 (w/remove-dir h2))
+                 (r3 (w/remove-dir h3)))
+             (cond
+               ((not (and (eq (car r2) 'err) (eq (car r3) 'err))) (c-exit-now 1))
+               ((s/contains (cdr r2) "another process") (c-exit-now 1))
+               ((s/contains (cdr r3) "another process") (c-exit-now 1))
+               ((not (and (fx= (mode-of (cat mp2 "/keep")) 384)
+                          (fx= (mode-of (cat mp3 "/victim-file")) 384)
+                          (fx= (mode-of (cat path2 "/.lock")) 384)
+                          (fx= (mode-of (cat path3 "/.lock")) 384)))
+                (c-exit-now 1))
+               (t 0))
+             (let ((u2 (c-umount2 mp2 0))
+                   (u3 (c-umount2 mp3 0))
+                   (r2b (w/remove-dir h2))
+                   (r3b (w/remove-dir h3)))
+               (c-exit-now
+                 (if (and (fx= u2 0) (fx= u3 0)
+                          (eq (car r2b) 'ok) (eq (car r3b) 'ok)
+                          (fx= (mode-of (cat src "/keep")) 384)
+                          (fx= (mode-of (cat victim "/victim-file")) 384))
+                   0 1))))
+           n0)))
+      (t (chk n0 t nil "fork for the mount check")))))
+
+;; A dead session-shaped folder must refuse the sweep when the folder itself is
+;; a mount, even one whose device matches the base's (a same-filesystem bind).
+;; The dead name is built inside the child after unshare with the child's own
+;; effective uid, so the sweep's shape check matches and the folder is really
+;; opened: disabling both mount checks in sweep-one then deletes the victim
+;; and fails this check. No uid_map is written, like the other namespace
+;; tests. Exit 97 on denial is reported as an explicit skip.
+(def- t-sweepmount ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/sweepmount"))
+         (d0 (mk700 base))
+         (victim (cat root "/sweepmount-victim"))
+         (d1 (mk700 victim))
+         (d2 (mkfile (cat victim "/victim-file")))
+         (d2b (mkfile (cat victim "/.lock")))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 "swept mount folder survives the sweep"))
+              (n (chk-maybe n skip (mode-of (cat victim "/victim-file")) 384 "victim behind the sweep mount survives")))
+         (progn (print (cat "INFO sweepmount child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print "[SKIP] t-sweepmount: userns unavailable") nil)
+                n)))
+      ((fx= pid 0)
+       (progn
+         (if (fx< (c-unshare 268566528) 0)
+           (c-exit-now 97)
+           0)
+         (let* ((dead (cat base "/alien-ml-" (str (c-geteuid)) "-999950-1"))
+                (d3 (mk700 dead))
+                (d4 (mkfile (cat dead "/.lock")))
+                (d5 (mk700 (cat dead "/mnt")))
+                (d1 (c-mount victim dead "none" 4096 0))
+                (h (if (fx>= d1 0)
+                     (session-or-nil base 1239001)
+                     nil))
+                (d2 (if (and (not (null h)) (removed-p h)) 0 1))
+                (rdir (w/open-dir base))
+                (pfd (at rdir 1))
+                (a64 (a64-p?))
+                (pdev (if (null h) 0 (w/sessionhandle-dev h)))
+                (pmnt (w/mount-id-of-fd pfd))
+                (leaf (cat "alien-ml-" (str (c-geteuid)) "-999950-1"))
+                (lino (ino-of dead))
+                (pinned (if (fx>= d1 0)
+                          (w/pin-owned-dir pfd leaf a64 pdev pmnt pdev lino)
+                          (vec -1 0 0))))
+           (cond
+             ((fx< d1 0) (c-exit-now 97))
+             ((not (and (fx= (mode-of (cat victim "/victim-file")) 384) (fx= d2 0))) (c-exit-now 1))
+             ((fx>= (at pinned 0) 0) (c-exit-now 1))
+             ((not (and (= (at pinned 1) 0) (= (at pinned 2) 0))) (c-exit-now 1))
+             (t (c-exit-now 0))))
+         n0))
+      (t (chk n0 t nil "fork for the sweepmount check")))))
+;; A transient bind mount over one entry inside a dead folder must keep
+;; .lock so a later sweep after the unmount can still prove the folder
+;; dead and clean it up. The child plants the bind inside the stale
+;; folder, sweeps with a fresh session, and checks .lock stands; it
+;; then unmounts and sweeps again, and checks the folder is gone. A
+;; sweep that dropped .lock on the first pass would leave the folder
+;; unkilled on the second pass. Exit 97 on denial is an explicit skip.
+(def- t-sweepbind ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/sweepbind"))
+         (d0 (mk700 base))
+         (victim (cat root "/sweepbind-victim"))
+         (d1 (mk700 victim))
+         (d2 (mkfile (cat victim "/victim-file")))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 "transient bind keeps lock and later sweeps")))
+         (progn (print (cat "INFO sweepbind child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print "[SKIP] t-sweepbind: userns/mount unavailable") nil)
+                n)))
+      ((fx= pid 0)
+       (progn
+         (if (fx< (c-unshare 268566528) 0)
+           (c-exit-now 97)
+           0)
+         (let* ((dead (cat base "/alien-ml-" (str (c-geteuid)) "-999949-1"))
+                (d3 (mk700 dead))
+                (d4 (mkfile (cat dead "/.lock")))
+                (d5 (mkfile (cat dead "/blob")))
+                (d6 (mk700 (cat dead "/mnt")))
+                (d1 (c-mount victim (cat dead "/mnt") "none" 4096 0))
+                (h1 (if (fx>= d1 0)
+                      (session-or-nil base 1239002)
+                      nil)))
+           (cond
+             ((fx< d1 0) (c-exit-now 97))
+             ((null h1) (c-exit-now 1))
+             ((not (and (fx= (mode-of (cat dead "/.lock")) 384)
+                        (fx= (mode-of (cat victim "/victim-file")) 384)
+                        (fx= (mode-of (cat dead "/mnt")) 448)))
+              (c-exit-now 1))
+             (t 0))
+           (let ((u (c-umount2 (cat dead "/mnt") 0))
+                 (rm (c-rmdir (cat dead "/mnt")))
+                 (h2 (session-or-nil base 1239003)))
+             (cond
+               ((fx< u 0) (c-exit-now 1))
+               ((fx< rm 0) (c-exit-now 1))
+               ((null h2) (c-exit-now 1))
+               ((fx= (mode-of dead) -1) (c-exit-now 0))
+               (t (c-exit-now 1))))
+           n0)
+         n0))
+      (t (chk n0 t nil "fork for the sweepbind check")))))
+
+;; One barriered race pair: two children released at the same moment on one
+;; missing base. One wins the staged rename, or finds the finished leaf
+;; already there, and the other adopts that same safe leaf either way.
+;; Forks are sequential with the child handled before the next fork, so no
+;; child ever forks a grandchild, and the parent waits exactly both workers.
+(def- race-child ((base str) (nonce i64)) -> i64 (!io !fs !fs-ro !ffi)
+  (let ((h (session-or-nil base nonce)))
+    (if (and (not (null h)) (removed-p h)) 0 1)))
+
+(def- race-pair ((base str) (nonce i64)) -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((pipe-buf (ffi-alloc-buf 8))
+         (d0 (c-pipe pipe-buf))
+         (rd (ffi-read-i32 pipe-buf 0))
+         (wr (ffi-read-i32 pipe-buf 4))
+         (a (c-fork)))
+    (cond
+      ((fx= a 0)
+       (progn (c-close wr) (c-read rd pipe-buf 1) (c-close rd)
+              (c-exit-now (race-child base nonce)))
+       0)
+      ((fx> a 0)
+       (let* ((b (c-fork)))
+         (cond
+           ((fx= b 0)
+            (progn (c-close wr) (c-read rd pipe-buf 1) (c-close rd)
+                   (c-exit-now (race-child base nonce)))
+            0)
+           ((fx> b 0)
+            (let* ((d1 (c-close rd))
+                   (d2 (c-write wr pipe-buf 2))
+                   (d3 (c-close wr))
+                   (ca (wait-code a))
+                   (cb (wait-code b))
+                   (d4 (c-rmdir base)))
+              (progn (ffi-free-buf pipe-buf 8)
+                     (fx+ (if (fx= ca 0) 1 0) (if (fx= cb 0) 1 0)))))
+           (t (progn (c-close rd) (c-close wr) (wait-code a)
+                     (ffi-free-buf pipe-buf 8) 0)))))
+      (t (progn (if (fx>= rd 0) (c-close rd) -1) (if (fx>= wr 0) (c-close wr) -1)
+                (ffi-free-buf pipe-buf 8) 0)))))
+
+(def- race-pairs ((base str) (k i64) (good i64)) -> i64 (!io !fs !fs-ro !ffi)
+  (if (fx<= k 0)
+    good
+    (race-pairs base (fx- k 1) (fx+ good (race-pair base 8002001)))))
+
+(def- t-race ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/race-base"))
+         (d (race-pairs base 10 0)))
+    (chk n0 d 20 "two racers on one missing base always land")))
+
+;; With uname failing, cleanup must still require mount ids: a same-device
+;; bind mount inside a live session is refused and its canary stands, while
+;; an ordinary non-empty session still removes. Exit 97 when userns, mount,
+;; or seccomp is denied.
+(def- t-unamefail ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/unamefail"))
+         (d0 (mk700 base))
+         (src (cat "/dev/shm/alien-uname-src-" (str (c-getpid))))
+         (d1 (mk700 src))
+         (d2 (mkfile (cat src "/keep")))
+         (victim (cat root "/uname-victim"))
+         (d3 (mk700 victim))
+         (d4 (mkfile (cat victim "/victim-file")))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 "uname failure still refuses the bind mount"))
+              (n (chk-maybe n skip (mode-of (cat src "/keep")) 384 "uname-failure canary survives"))
+              (n (chk-maybe n skip (mode-of (cat victim "/victim-file")) 384 "uname-failure bind canary survives"))
+              (d5 (c-unlink (cat src "/keep")))
+              (d6 (c-rmdir src)))
+         (progn (print (cat "INFO unamefail child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print "[SKIP] t-unamefail: userns/mount/seccomp unavailable") nil)
+                n)))
+      ((fx= pid 0)
+       (progn
+         (if (fx< (c-unshare 268566528) 0)
+           (c-exit-now 97)
+           0)
+         (let* ((h0 (session-or-nil base 1238101))
+                (path0 (path-of h0 root))
+                (d0 (mkfile (cat path0 "/plain")))
+                (h1 (session-or-nil base 1238102))
+                (path1 (path-of h1 root))
+                (mp (cat path1 "/mnt"))
+                (d1 (c-mkdir mp 448))
+                (d2 (c-mount victim mp "none" 4096 0))
+                (nr (if (a64-p?) 160 63))
+                (ok (deny-syscall-all nr 5)))
+           (cond
+             ((or (null h0) (null h1) (fx< d2 0)) (c-exit-now 97))
+             ((not ok) (c-exit-now 97))
+             (t 0))
+           (let ((r0 (w/remove-dir h0))
+                 (r1 (w/remove-dir h1)))
+             (c-exit-now (if (and (eq (car r0) 'ok)
+                                  (eq (car r1) 'err)
+                                  (fx= (mode-of (cat mp "/victim-file")) 384))
+                             0 1)))
+           n0)))
+      (t (chk n0 t nil "fork for the uname-failure check")))))
+
+;; With statx returning ENOSYS, mount ids must come from fdinfo: a non-empty
+;; session still removes, while a bind mount is still refused. Exit 97 when
+;; userns, mount, or seccomp is denied.
+(def- t-statx ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/statx"))
+         (d0 (mk700 base))
+         (victim (cat root "/statx-victim"))
+         (d1 (mk700 victim))
+         (d2 (mkfile (cat victim "/victim-file")))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 "statx ENOSYS still removes via fdinfo"))
+              (n (chk-maybe n skip (mode-of (cat victim "/victim-file")) 384 "statx-ENOSYS bind canary survives")))
+         (progn (print (cat "INFO statx child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print "[SKIP] t-statx: userns/mount/seccomp unavailable") nil)
+                n)))
+      ((fx= pid 0)
+       (progn
+         (if (fx< (c-unshare 268566528) 0)
+           (c-exit-now 97)
+           0)
+         (let* ((h0 (session-or-nil base 1238201))
+                (path0 (path-of h0 root))
+                (d0 (mkfile (cat path0 "/plain")))
+                (h1 (session-or-nil base 1238202))
+                (path1 (path-of h1 root))
+                (mp (cat path1 "/mnt"))
+                (d1 (c-mkdir mp 448))
+                (d2 (c-mount victim mp "none" 4096 0))
+                (nr (if (a64-p?) 291 332))
+                (ok (deny-syscall-all nr 38)))
+           (cond
+             ((or (null h0) (null h1) (fx< d2 0)) (c-exit-now 97))
+             ((not ok) (c-exit-now 97))
+             (t 0))
+           (let ((r0 (w/remove-dir h0))
+                 (r1 (w/remove-dir h1)))
+             (c-exit-now (if (and (eq (car r0) 'ok)
+                                  (eq (car r1) 'err)
+                                  (fx= (mode-of (cat mp "/victim-file")) 384))
+                             0 1)))
+           n0)))
+      (t (chk n0 t nil "fork for the statx check")))))
+
+;; Lock restore under faults, descriptor limits, and a busy mount
+
+;; Syscall numbers for the restore steps, per host. Publishing uses plain
+;; rename flags, and stock glibc lowers that call to renameat on both
+;; hosts, while a flagged rename still needs renameat2. The filters name
+;; both numbers on both hosts, because naming renameat2 alone would fault
+;; nothing on aarch64 and the restore would sail through its own check.
+(def- nr-fchmod ((a64 bool)) -> i64 (if a64 52 91))
+(def- nr-flock ((a64 bool)) -> i64 (if a64 32 73))
+(def- nr-dup3 ((a64 bool)) -> i64 (if a64 24 292))
+(def- nr-renameat ((a64 bool)) -> i64 (if a64 38 264))
+(def- nr-renameat2 ((a64 bool)) -> i64 (if a64 276 316))
+(def- nr-uname ((a64 bool)) -> i64 (if a64 160 63))
+(def- nr-getdents ((a64 bool)) -> i64 (if a64 61 217))
+(def- nr-fstatat ((a64 bool)) -> i64 (if a64 79 262))
+(def- nr-lseek ((a64 bool)) -> i64 (if a64 62 8))
+(def- nr-yield ((a64 bool)) -> i64 (if a64 124 24))
+(def- nr-unlinkat ((a64 bool)) -> i64 (if a64 35 263))
+(def- nr-faccessat ((a64 bool)) -> i64 (if a64 48 269))
+(def- nr-faccessat2 () -> i64 439)
+
+;; True when nr is either rename form on this host.
+(def- rename-syscall-p ((nr i64) (a64 bool)) -> bool
+  (or (fx= nr (nr-renameat a64)) (fx= nr (nr-renameat2 a64))))
+
+;; One faulted restore step. The child drops nothing itself: the parent has
+;; already unlinked .lock from a live session, the child faults one syscall
+;; with EIO and runs the real restore, and the parent then asks a real sweep
+;; whether the session still stands. Publishing .lock before the lock is held
+;; would leave an unlocked .lock here, and the sweep would take the live
+;; folder. Exit 97 when seccomp itself is unavailable.
+(def- restore-fault-once ((n0 Tally) (root str) (base str) (label str) (nr i64) (nr2 i64) (nonce i64)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((h (session-or-nil base nonce))
+         (path (path-of h root))
+         (d0 (c-unlink (cat path "/.lock")))
+         (dir-fd (if (null h) -1 (w/sessionhandle-dir-fd h)))
+         (lock-fd (if (null h) -1 (w/sessionhandle-lock-fd h)))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 (cat label " fault leaves the folder empty")))
+              (n (chk-maybe n skip (mode-of (cat path "/.lock")) -1 (cat label " fault leaves no .lock behind")))
+              (n (chk-maybe n skip (entry-count path) 0 (cat label " fault leaves no hidden lock name")))
+              (h2 (session-or-nil base (fx+ nonce 500)))
+              (n (chk n (mode-of path) 448 (cat "sweep keeps the live folder after a " label " fault")))
+              (n (chk n (removed-p h2) t (cat "sweeping session removes after a " label " fault")))
+              (n (chk n (removed-p h) t (cat "lockless session still removes after a " label " fault"))))
+         (progn (print (cat "INFO restore-" label " child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print (cat "[SKIP] t-restore-faults-" label ": seccomp unavailable")) nil)
+                n)))
+      ((fx= pid 0)
+       (progn (if (deny-syscalls-all nr nr2 5) 0 (c-exit-now 97))
+              (w/restore-lock dir-fd lock-fd (a64-p?))
+              (c-exit-now (if (and (fx= (mode-of (cat path "/.lock")) -1)
+                                   (fx= (entry-count path) 0))
+                            0 1))
+              n0))
+      (t (chk n0 t nil (cat "fork for the " label " fault check"))))))
+
+;; Every step that could publish or finish a restored lock, faulted in turn.
+(def- t-restore-faults ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/restore-faults"))
+         (d0 (mk700 base))
+         (a64 (a64-p?))
+         ;; The numbers are spelled out, since a dropped aarch64 renameat
+         ;; still passes every live fault on x86-64.
+         (n (chk n0 (nr-renameat t) 38 "aarch64 renameat is syscall 38"))
+         (n (chk n (nr-renameat2 t) 276 "aarch64 renameat2 is syscall 276"))
+         (n (chk n (nr-renameat nil) 264 "x86-64 renameat is syscall 264"))
+         (n (chk n (nr-renameat2 nil) 316 "x86-64 renameat2 is syscall 316"))
+         (n (restore-fault-once n root base "fchmod" (nr-fchmod a64) (nr-fchmod a64) 1239001))
+         (n (restore-fault-once n root base "flock" (nr-flock a64) (nr-flock a64) 1239002))
+         (n (restore-fault-once n root base "dup3" (nr-dup3 a64) (nr-dup3 a64) 1239003))
+         (n (restore-fault-once n root base "rename" (nr-renameat a64) (nr-renameat2 a64) 1239004)))
+    n))
+
+;; Moves one seccomp listener over a socket, or receives it. The target
+;; installs its filter and sends the listener here, which is what keeps the
+;; supervisor outside the filter entirely. A supervisor that installed the
+;; filter before forking would run under it too, and glibc 2.34 routes the
+;; fstat inside fdopendir through newfstatat, so listing a folder to land a
+;; swap stopped the supervisor on its own listener with nobody left to
+;; answer. Layouts are the Linux user API on both hosts: msghdr 56 bytes,
+;; iovec 16, and room for one descriptor in the control message at 24.
+(def- transfer-listener ((sock i64) (fd i64) (sending bool)) -> i64 !ffi
+  (let ((m (ffi-alloc-buf 56)) (v (ffi-alloc-buf 16))
+        (u (ffi-alloc-buf 24)) (b (ffi-alloc-buf 1)))
+    (ffi-memset m 0 56)
+    (ffi-memset v 0 16)
+    (ffi-memset u 0 24)
+    (ffi-memset b 0 1)
+    (ffi-write-u64 v 0 b)
+    (ffi-write-u64 v 8 1)
+    (ffi-write-u64 m 16 v)
+    (ffi-write-u64 m 24 1)
+    (ffi-write-u64 m 32 u)
+    (ffi-write-u64 m 40 24)
+    (if sending
+      (progn (ffi-write-u8 b 0 120)
+             (ffi-write-u64 u 0 20)
+             (ffi-write-i32 u 8 1)
+             (ffi-write-i32 u 12 1)
+             (ffi-write-i32 u 16 fd))
+      nil)
+    (let* ((rc (if sending (c-sendmsg sock m 0) (c-recvmsg sock m 1073741824)))
+           (out (cond
+                  (sending (if (fx= rc 1) 0 -1))
+                  ((or (not (fx= rc 1))
+                       (< (ffi-read-u64 m 40) 20)
+                       (< (ffi-read-u64 u 0) 20)
+                       (not (fx= (ffi-read-i32 u 8) 1))
+                       (not (fx= (ffi-read-i32 u 12) 1)))
+                   -1)
+                  (t (ffi-read-i32 u 16)))))
+      (progn (ffi-free-buf m 56) (ffi-free-buf v 16)
+             (ffi-free-buf u 24) (ffi-free-buf b 1) out))))
+
+;; Runs a target under a filter only the target carries, with this process
+;; as its supervisor. The target makes the listener, sends it over a
+;; socketpair, and closes its own copy before the work starts, so every call
+;; the supervisor makes while it lands a racing change stays untraced. A
+;; target that can't make a listener exits 97 and the supervisor returns
+;; that code, which keeps unsupported hosts as explicit skips.
+(def- traced-here ((make (fn () i64 (!io !fs !fs-ro !ffi)))
+                   (target (fn () i64 (!io !fs !fs-ro !ffi)))
+                   (supervise (fn (i64 i64) i64 (!io !fs !fs-ro !ffi)))) -> i64 (!io !fs !fs-ro !ffi)
+  (let ((sv (ffi-alloc-buf 8)))
+    (if (not (fx= (c-socketpair 1 524289 0 sv) 0))
+      (progn (ffi-free-buf sv 8) 97)
+      (let* ((ours (ffi-read-i32 sv 0))
+             (theirs (ffi-read-i32 sv 4))
+             (d0 (ffi-free-buf sv 8))
+             (pid (c-fork)))
+        (cond
+          ((fx= pid 0)
+           (progn (c-close ours)
+                  (let ((listener (make)))
+                    (cond
+                      ((fx< listener 0) (progn (c-close theirs) (c-exit-now 97)))
+                      ((not (fx= (transfer-listener theirs listener t) 0))
+                       (progn (c-close listener) (c-close theirs) (c-exit-now 1)))
+                      (t (progn (c-close listener) (c-close theirs)
+                                (c-exit-now (target))))))
+                  1))
+          ((fx> pid 0)
+           (progn (c-close theirs)
+                  (let ((listener (transfer-listener ours -1 nil)))
+                    (progn (c-close ours)
+                           (if (fx< listener 0)
+                             (wait-code pid)
+                             (let ((code (supervise listener pid)))
+                               (progn (c-close listener) code)))))))
+          (t (progn (c-close ours) (c-close theirs) 1)))))))
+
+;; The same arrangement with the supervisor in its own child, so a fixture's
+;; supervisor state and descriptors never leak back into the suite.
+(def- traced ((make (fn () i64 (!io !fs !fs-ro !ffi)))
+              (target (fn () i64 (!io !fs !fs-ro !ffi)))
+              (supervise (fn (i64 i64) i64 (!io !fs !fs-ro !ffi)))) -> i64 (!io !fs !fs-ro !ffi)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx> pid 0) (wait-code pid))
+      ((fx= pid 0) (progn (c-exit-now (traced-here make target supervise)) 1))
+      (t 1))))
+
+;; A seccomp listener that sends the restore syscalls to a supervisor
+;; and allows everything else. The filter can't count, which is exactly why
+;; the notification form is here: the supervisor can interrupt the first
+;; attempt of each step and let the retry through. -1 when the kernel or the
+;; host won't give the test a listener.
+(def- notif-listener ((a64 bool)) -> i64 (!io !fs !fs-ro !ffi)
+  (if (not (continue-supported-p)) -1
+  (let ((buf (ffi-alloc-buf 64)) (prog (ffi-alloc-buf 16)))
+    (ffi-memset buf 0 64)
+    (ffi-memset prog 0 16)
+    (bpf! buf 0 32 0 0 0)
+    (bpf! buf 1 21 5 0 (nr-fchmod a64))
+    (bpf! buf 2 21 4 0 (nr-flock a64))
+    (bpf! buf 3 21 3 0 (nr-dup3 a64))
+    (bpf! buf 4 21 2 0 (nr-renameat a64))
+    (bpf! buf 5 21 1 0 (nr-renameat2 a64))
+    (bpf! buf 6 6 0 0 2147418112)
+    (bpf! buf 7 6 0 0 2143289344)
+    (ffi-write-u16 prog 0 8)
+    (ffi-write-u64 prog 8 buf)
+    (let ((fd (if (fx= (c-prctl 38 1 0 0 0) 0)
+                (c-syscall (if a64 277 317) 1 8 prog 0 0 0)
+                -1)))
+      (progn (ffi-free-buf prog 16) (ffi-free-buf buf 64) fd)))))
+
+;; True when nr names a restore step the supervisor hasn't interrupted yet.
+(def- first-notif-p ((nr i64) (a64 bool) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) -> bool
+  (or (and (fx= nr (nr-fchmod a64)) (fx= c1 0))
+      (and (fx= nr (nr-flock a64)) (fx= c2 0))
+      (and (fx= nr (nr-dup3 a64)) (fx= c3 0))
+      (and (rename-syscall-p nr a64) (fx= c4 0))))
+
+;; True when a notification is waiting. The kernel hands each one over
+;; once, so the supervisor polls first and only a readable listener reaches
+;; the receive.
+(def- notif-poll ((listener i64)) -> i64 !ffi
+  (let ((pfd (ffi-alloc-buf 8)))
+    (ffi-memset pfd 0 8)
+    (ffi-write-i32 pfd 0 listener)
+    (ffi-write-u16 pfd 4 1)
+    (let* ((rc (c-poll pfd 1 50))
+           (rev (if (fx> rc 0) (ffi-read-u16 pfd 6) 0)))
+      (ffi-free-buf pfd 8)
+      (cond ((not (fx= (fxand rev 1) 0)) 1)
+            ((not (fx= (fxand rev 16) 0)) 2)
+            (t 0)))))
+
+;; Supervisor loop for the interrupted restore. Counts arrive per step, and
+;; success needs the target to exit cleanly after every step was seen at
+;; least twice, because a step that never retried would show exactly one
+;; attempt. The rounds are bounded so a wedged target fails the check
+;; instead of hanging the suite.
+(def- supervise-eintr ((listener i64) (pid i64) (a64 bool) (c1 i64) (c2 i64) (c3 i64) (c4 i64) (rounds i64)) -> i64 !ffi
+  (let* ((st (ffi-alloc-buf 16))
+         (wr (c-waitpid pid st 1))
+         (status (ffi-read-i32 st 0)))
+    (ffi-free-buf st 16)
+    (cond
+      ((fx= wr pid)
+       (if (and (fx= (exit-code status) 0)
+                (fx>= c1 2) (fx>= c2 2) (fx>= c3 2) (fx>= c4 2))
+         0 1))
+      ((fx<= rounds 0) 1)
+      (t (let ((ev (notif-poll listener)))
+           (cond
+             ((fx= ev 1) (supervise-step listener pid a64 c1 c2 c3 c4 rounds))
+             ((fx= ev 2)
+              (if (and (fx= (wait-code pid) 0)
+                       (fx>= c1 2) (fx>= c2 2) (fx>= c3 2) (fx>= c4 2))
+                0 1))
+             (t (supervise-eintr listener pid a64 c1 c2 c3 c4 (fx- rounds 1)))))))))
+
+;; One waiting notification, answered by its own number and counts. The
+;; buffer has to start zeroed, because the kernel rejects any nonzero input
+;; byte. Layouts match the Linux user API on both hosts: the notification is
+;; 80 bytes with the syscall number at 16, and the response is 24 bytes with
+;; the error at 16 and flags at 20.
+(def- supervise-step ((listener i64) (pid i64) (a64 bool) (c1 i64) (c2 i64) (c3 i64) (c4 i64) (rounds i64)) -> i64 !ffi
+  (let ((req (ffi-alloc-buf 80)) (resp (ffi-alloc-buf 24)))
+    (ffi-memset req 0 80)
+    (ffi-memset resp 0 24)
+    (if (not (fx= (c-ioctl listener 3226476800 req) 0))
+      (progn (ffi-free-buf req 80) (ffi-free-buf resp 24)
+             (supervise-eintr listener pid a64 c1 c2 c3 c4 (fx- rounds 1)))
+      (let ((nr (ffi-read-i32 req 16)))
+        (ffi-write-u64 resp 0 (ffi-read-u64 req 0))
+        (if (first-notif-p nr a64 c1 c2 c3 c4)
+          (ffi-write-i32 resp 16 -4)
+          (ffi-write-i32 resp 20 1))
+        (c-ioctl listener 3222806785 resp)
+        (ffi-free-buf req 80)
+        (ffi-free-buf resp 24)
+        (supervise-eintr listener pid a64
+                         (fx+ c1 (if (fx= nr (nr-fchmod a64)) 1 0))
+                         (fx+ c2 (if (fx= nr (nr-flock a64)) 1 0))
+                         (fx+ c3 (if (fx= nr (nr-dup3 a64)) 1 0))
+                         (fx+ c4 (if (rename-syscall-p nr a64) 1 0))
+                         rounds)))))
+
+;; A signal interrupting each restore step once changes nothing the caller
+;; can see. Only the target carries the notification filter, and it sends
+;; the listener to its supervisor before the restore starts. Exit 97 when
+;; notifications are unavailable, as under Valgrind.
+(def- t-restore-eintr ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/restore-eintr"))
+         (d0 (mk700 base))
+         (h (session-or-nil base 1239010))
+         (path (path-of h root))
+         (d1 (c-unlink (cat path "/.lock")))
+         (dir-fd (if (null h) -1 (w/sessionhandle-dir-fd h)))
+         (lock-fd (if (null h) -1 (w/sessionhandle-lock-fd h)))
+         (a64 (a64-p?))
+         (code (traced (lambda () -> i64 (notif-listener a64))
+                       (lambda () -> i64
+                         (progn (w/restore-lock dir-fd lock-fd a64)
+                                (if (and (fx= (mode-of (cat path "/.lock")) 384)
+                                         (fx= (entry-count path) 1)
+                                         (fx= (fxand (c-fcntl lock-fd 1 0) 1) 1)
+                                         (lock-held-p path))
+                                  0 1)))
+                       (lambda ((listener i64) (pid i64)) -> i64
+                         (supervise-eintr listener pid a64 0 0 0 0 400))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "interrupted restore steps still publish the lock"))
+         (n (chk-maybe n skip (mode-of (cat path "/.lock")) 384 "interrupted restore leaves a 0600 lock"))
+         (n (chk-maybe n skip (entry-count path) 1 "interrupted restore leaves no hidden name"))
+         ;; The restore ran in the child, so the parent's descriptor
+         ;; still holds the old unlinked lock. Removal has to refuse
+         ;; the lock it doesn't hold, and the fixture tidies itself.
+         (r (if (null h) (cons 'ok t) (w/remove-dir h)))
+         (n (chk-maybe n skip (eq (car r) 'err) t "removal refuses a lock restored by another process"))
+         (n (chk-maybe n skip (mode-of (cat path "/.lock")) 384 "refused removal keeps the restored lock"))
+         (d2 (c-unlink (cat path "/.lock")))
+         (d3 (c-rmdir path)))
+    (progn (print (cat "INFO restore-eintr child exit=" (str code) (if skip " (skipped)" "")))
+           (if skip (print "[SKIP] t-restore-eintr: seccomp notifications unavailable") nil)
+           n)))
+
+;; Closes descriptors from i through 127 in a child that wants a known limit.
+(def- close-from ((i i64)) -> nil !ffi
+  (if (fx> i 127) nil (progn (c-close i) (close-from (fx+ i 1)))))
+
+;; Five creations under a tight descriptor limit, counting the ones that
+;; reach the staging pin and refuse there.
+(def- emfile-attempts ((base str) (needle str) (k i64) (good i64)) -> i64 (!fs !fs-ro !ffi)
+  (if (fx<= k 0)
+    good
+    (let ((r (w/session-dir base "" 0)))
+      (emfile-attempts base needle (fx- k 1)
+                       (fx+ good (if (and (eq (car r) 'err)
+                                          (s/contains (cdr r) needle))
+                                   1 0))))))
+
+;; A refused staging pin cleans up the folder that call created. The child
+;; closes everything above the standard streams and sets the descriptor
+;; limit to five, which is exactly where creation walks the base, makes the
+;; staging folder, and then can't pin it. The error text proves every attempt
+;; really reached the pin, so an empty base afterwards can't pass by never
+;; trying. A missing base leaf under a private parent hits the same refused
+;; pin at this limit, so the child tries that one too and the parent has to
+;; end empty as well.
+(def- t-emfile ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/emfile"))
+         (d0 (mk700 base))
+         (parent (cat root "/emfile-parent"))
+         (d1 (mk700 parent))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 "descriptor limit refuses at the staging pin"))
+              (n (chk-maybe n skip (entry-count base) 0 "descriptor limit leaves no staging folder"))
+              (n (chk-maybe n skip (entry-count parent) 0 "descriptor limit leaves no missing base leaf"))
+              (h (session-or-nil base 1239020))
+              (n (chk n (removed-p h) t "base still creates sessions after the limit")))
+         (progn (print (cat "INFO emfile child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print "[SKIP] t-emfile: setrlimit unavailable") nil)
+                n)))
+      ((fx= pid 0)
+       (let ((lim (ffi-alloc-buf 16)))
+         (close-from 3)
+         (if (not (fx= (c-getrlimit 7 lim) 0))
+           (c-exit-now 97)
+           0)
+         (ffi-write-u64 lim 0 5)
+         (if (not (fx= (c-setrlimit 7 lim) 0))
+           (c-exit-now 97)
+           0)
+         (c-exit-now (if (and (fx= (emfile-attempts base "cannot pin" 5 0) 5)
+                              (fx= (emfile-attempts (cat parent "/missing") "No such file" 5 0) 5))
+                       0 1))
+         n0))
+      (t (chk n0 t nil "fork for the descriptor limit check")))))
+
+;; Deterministic races through a seccomp supervisor, plus the pins those
+;; races need beside them. Polling can't land inside these windows on
+;; purpose, so the kernel stops the target on the call that opens the
+;; window and the supervisor makes the racing change before that call runs.
+
+;; A listener that sends one syscall number to a supervisor and allows the
+;; rest. The target installs it on itself alone, so the supervisor doesn't
+;; have to avoid any call while it waits.
+(def- raw-listener-one ((a64 bool) (nr i64)) -> i64 !ffi
+  (let ((buf (ffi-alloc-buf 64)) (prog (ffi-alloc-buf 16)))
+    (ffi-memset buf 0 64)
+    (ffi-memset prog 0 16)
+    (bpf! buf 0 32 0 0 0)
+    (bpf! buf 1 21 1 0 nr)
+    (bpf! buf 2 6 0 0 2147418112)
+    (bpf! buf 3 6 0 0 2143289344)
+    (ffi-write-u16 prog 0 4)
+    (ffi-write-u64 prog 8 buf)
+    (let ((fd (if (fx= (c-prctl 38 1 0 0 0) 0)
+                (c-syscall (if a64 277 317) 1 8 prog 0 0 0)
+                -1)))
+      (progn (ffi-free-buf prog 16) (ffi-free-buf buf 64) fd))))
+
+;; True when a name can be opened. Supervisors use this as a cheap shape
+;; check before they decide whether a stopped call is the one they want.
+(def- exists-p ((path str)) -> bool !ffi
+  (let ((fd (c-open path 524288 0)))
+    (if (fx< fd 0) nil (progn (c-close fd) t))))
+
+;; Names in one folder, or nil when it can't be listed.
+(def- names-of ((path str)) -> (list str) !ffi
+  (let ((fd (c-open path (w/dir-read-flags (a64-p?)) 0)))
+    (if (fx< fd 0)
+      nil
+      (let ((st (w/entries-status fd)))
+        (progn (c-close fd) (if (at st 0) (at st 1) nil))))))
+
+;; First name with a prefix, or "".
+(def- find-prefix ((names (list str)) (prefix str)) -> str
+  (cond
+    ((null names) "")
+    ((s/starts-with (car names) prefix) (car names))
+    (t (find-prefix (cdr names) prefix))))
+
+;; Whether this kernel honours SECCOMP_USER_NOTIF_FLAG_CONTINUE, proved by
+;; stopping a harmless sched_yield in a throwaway target and checking the
+;; reply itself. A listener can exist on a kernel without continuation, so
+;; creating one proves too little: the target would sit blocked and a
+;; supported-feature question would read as a failure. Only the throwaway
+;; target carries the probe filter, and the supervisor receives its
+;; listener the same way every other fixture's supervisor does.
+(def- continue-supported-p () -> bool (!io !fs !fs-ro !ffi)
+  (let ((a64 (a64-p?)))
+    (fx= (traced (lambda () -> i64 (raw-listener-one a64 (nr-yield a64)))
+                 (lambda () -> i64
+                   (if (fx= (c-syscall (nr-yield a64) 0 0 0 0 0 0) 0) 0 1))
+                 (lambda ((listener i64) (pid i64)) -> i64
+                   (probe-loop listener pid 100)))
+         0)))
+
+;; One probe notification. A refused continuation reply gets an error reply
+;; in its place, which unblocks the target before the probe reports 97.
+(def- probe-loop ((listener i64) (pid i64) (rounds i64)) -> i64 !ffi
+  (if (fx<= rounds 0)
+    97
+    (let ((ev (notif-poll listener)))
+      (cond
+        ((fx= ev 2) (wait-code pid))
+        ((not (fx= ev 1)) (probe-loop listener pid (fx- rounds 1)))
+        (t (let ((req (ffi-alloc-buf 80)) (resp (ffi-alloc-buf 24)))
+         (ffi-memset req 0 80)
+         (ffi-memset resp 0 24)
+         (if (not (fx= (c-ioctl listener 3226476800 req) 0))
+           (progn (ffi-free-buf req 80) (ffi-free-buf resp 24)
+                  (probe-loop listener pid (fx- rounds 1)))
+           (progn (ffi-write-u64 resp 0 (ffi-read-u64 req 0))
+                  (ffi-write-i32 resp 20 1)
+                  (let ((rc (c-ioctl listener 3222806785 resp)))
+                    (if (not (fx= rc 0))
+                      (progn (ffi-write-i32 resp 20 0)
+                             (ffi-write-i32 resp 16 -5)
+                             (c-ioctl listener 3222806785 resp)
+                             (ffi-free-buf req 80) (ffi-free-buf resp 24)
+                             (wait-code pid)
+                             97)
+                      (progn (ffi-free-buf req 80) (ffi-free-buf resp 24)
+                             (wait-code pid))))))))))))
+
+;; A notification listener only when continuation really works, so every
+;; supervised fixture skips cleanly on a kernel that can't run it.
+(def- notif-listener-one ((a64 bool) (nr i64)) -> i64 (!io !fs !fs-ro !ffi)
+  (if (continue-supported-p) (raw-listener-one a64 nr) -1))
+
+;; Path one descriptor of another process names, or "" when it can't be
+;; read. A duplicate names the same folder as the descriptor it came from,
+;; so a listing can be told apart by the folder it's reading.
+(def- fd-target ((pid i64) (fd i64)) -> str !ffi
+  (let* ((buf (ffi-alloc-buf 4096))
+         (n (c-readlink (cat "/proc/" (str pid) "/fd/" (str fd)) buf 4096))
+         (out (if (fx> n 0) (ffi-read-str buf n) "")))
+    (progn (ffi-free-buf buf 4096) out)))
+
+;; Swaps the hidden restore name in path for a planted file, keeping the
+;; real hidden file at aside. False when no hidden name stands there yet.
+(def- swap-hidden ((path str) (aside str)) -> bool !ffi
+  (let ((name (find-prefix (names-of path) ".lock.restore-")))
+    (if (equal name "")
+      nil
+      (progn (c-rename (cat path "/" name) aside) (mkfile (cat path "/" name)) t))))
+
+;; Listing faults, told apart by the folder the descriptor names. Kind 3
+;; faults every listing of it, kind 6 only the first listing call, and kind
+;; 7 only listings after the payload has gone, which is the second pass.
+;; Faulting one pass at a time matters, since a fixture that faults both
+;; lets either guard hide the loss of the other.
+(def- listing-action ((kind i64) (pid i64) (arg i64) (a str) (acted i64)) -> (tuple i64 i64) !ffi
+  (cond
+    ((not (equal (fd-target pid arg) a)) (vec acted 0))
+    ((fx= kind 3) (vec (fx+ acted 1) 5))
+    ((fx= kind 6) (if (fx= acted 0) (vec 1 5) (vec acted 0)))
+    ((exists-p (cat a "/blob")) (vec acted 0))
+    (t (vec (fx+ acted 1) 5))))
+
+;; A real second server on a base, under the strictest umask. Its handle
+;; value drops on purpose while its descriptors stay open in the
+;; supervisor, so the session is genuinely live, with its lock held, while
+;; the stopped creator resumes. True only when that start succeeded.
+(def- peer-session-p ((base str)) -> bool (!io !fs !fs-ro !ffi)
+  (let* ((old (c-umask 511))
+         (r (w/session-dir base "" 1239301))
+         (d0 (c-umask old)))
+    (eq (car r) 'ok)))
+
+;; Folder swaps and plants. Kind 2 stands a 0755 folder at a known staging
+;; name, kind 8 finds the staging folder under a base and replaces it with
+;; a non-empty one, and kind 4 swaps a swept leaf at the first fstatat after
+;; its .lock has gone. Kind 16 does the same for a nested folder once its
+;; payload has been cleared, which lands the swap on the nested leaf check
+;; itself. Kinds 14 and 19 through 22 plant something at a missing base
+;; leaf while the creator is stopped on the rename that would publish its
+;; staging folder: a populated safe folder, 0755, 0777, a link to a private
+;; folder, and a folder prepared with another owner. Kind 18 instead runs a
+;; real peer to completion at that same stopped rename. A failed peer
+;; still counts as acted, so the supervisor won't retry it at a later
+;; rename, and the parent's session count is what catches the failure.
+(def- folder-action ((kind i64) (a str) (b str)) -> (tuple i64 i64) (!io !fs !fs-ro !ffi)
+  (cond
+    ((fx= kind 4)
+     (cond
+       ((exists-p (cat a "/.lock")) (vec 0 0))
+       ((fx= (c-rename a (cat b "/backup-keep")) 0)
+        (progn (c-rename (cat b "/repl-keep") a) (vec 1 0)))
+       (t (vec 0 0))))
+    ((fx= kind 15)
+     (let ((name (find-prefix (names-of a) "alien-ml-")))
+       (if (or (equal name "") (exists-p (cat a "/" name "/.lock")))
+         (vec 0 0)
+         (folder-action 4 (cat a "/" name) a))))
+    ((fx= kind 8)
+     (let ((name (find-prefix (names-of a) ".alien-ml-init-")))
+       (if (equal name "")
+         (vec 0 0)
+         (let ((stage (cat a "/" name)))
+           (if (fx= (c-rename stage b) 0)
+             (progn (mk700 stage) (mkfile (cat stage "/blob")) (vec 1 0))
+             (vec 0 0))))))
+    ((fx= kind 16)
+     (if (and (exists-p a) (not (exists-p (cat a "/blob"))))
+       (folder-action 4 a b)
+       (vec 0 0)))
+    ((fx= kind 18) (vec (if (peer-session-p a) 1 2) 0))
+    ((fx= kind 14) (progn (mk700 a) (mkfile (cat a "/blob")) (vec 1 0)))
+    ((fx= kind 19) (progn (c-mkdir a 493) (c-chmod a 493) (vec 1 0)))
+    ((fx= kind 20) (progn (c-mkdir a 511) (c-chmod a 511) (vec 1 0)))
+    ((fx= kind 21) (progn (c-symlink b a) (vec 1 0)))
+    ((fx= kind 22) (progn (c-rename b a) (vec 1 0)))
+    ((not (fx= (c-rename a b) 0)) (vec 0 0))
+    (t (progn (c-mkdir a 493) (c-chmod a 493) (vec 1 0)))))
+
+;; Lock swaps. Kind 5 replaces a swept .lock during its first listing,
+;; kind 9 moves a staging folder aside at its flock and replaces the lock
+;; inside it, kinds 10 and 12 replace a hidden restore name (12 also
+;; faults the stopped call), kind 11 replaces .lock at the first fstatat
+;; after publication, kind 13 replaces a sweep's restored .lock while
+;; faulting its fchmod, and kind 17 plants a lock in a lockless session at
+;; the first unlinkat its removal reaches.
+(def- lock-action ((kind i64) (a str) (b str)) -> (tuple i64 i64) !ffi
+  (cond
+    ((fx= kind 5)
+     (progn (c-rename (cat a "/.lock") b) (mkfile (cat a "/.lock")) (vec 1 0)))
+    ((fx= kind 9)
+     (progn (c-rename a b)
+            (c-unlink (cat b "/.lock"))
+            (mkfile (cat b "/.lock"))
+            (mk700 a)
+            (vec 1 0)))
+    ((or (fx= kind 10) (fx= kind 12))
+     (if (swap-hidden a b)
+       (progn (mkfile (cat a "/.lock")) (vec 1 (if (fx= kind 12) 5 0)))
+       (vec 0 0)))
+    ((fx= kind 17) (progn (mkfile (cat a "/.lock")) (vec 1 0)))
+    ((fx= kind 11)
+     (if (exists-p (cat a "/.lock"))
+       (progn (c-rename (cat a "/.lock") b) (mkfile (cat a "/.lock")) (vec 1 0))
+       (vec 0 0)))
+    (t (if (exists-p (cat a "/.lock"))
+         (progn (c-rename (cat a "/.lock") b) (mkfile (cat a "/.lock")) (vec 1 5))
+         (vec 0 0)))))
+
+;; One racing change, as #(acted errno), where errno 0 lets the stopped
+;; call run. Kind 1 publishes a locked replacement lock over a name whose
+;; old lock the supervisor still holds, releasing the old inode first the
+;; way dup3 does inside a real restore. The rest divide by what they swap
+;; or fault, and each acts once unless its listing fault says otherwise.
+(def- race-action ((kind i64) (pid i64) (arg i64) (held i64) (a str) (b str) (acted i64)) -> (tuple i64 i64) (!io !fs !fs-ro !ffi)
+  (cond
+    ((or (fx= kind 3) (fx= kind 6) (fx= kind 7)) (listing-action kind pid arg a acted))
+    ((fx> acted 0) (vec acted 0))
+    ((fx= kind 1)
+     (progn (if (fx>= held 0) (c-close held) -1)
+            (c-rename a b)
+            (vec 1 0)))
+    ((fx= kind 5)
+     (if (equal (fd-target pid arg) a) (lock-action kind a b) (vec 0 0)))
+    ((or (fx= kind 2) (fx= kind 4) (fx= kind 8) (fx= kind 14) (fx= kind 15)
+         (fx= kind 16) (fx= kind 18) (fx= kind 19) (fx= kind 20)
+         (fx= kind 21) (fx= kind 22))
+     (folder-action kind a b))
+    (t (lock-action kind a b))))
+
+;; Runs one supervised race and returns the supervisor's exit code: 0 when
+;; the change really landed and the target finished cleanly, 97 when
+;; notifications or continuation aren't available. The filter lives only in
+;; the target, so the supervisor can list folders, stat names, and start a
+;; real session of its own while it answers, whatever calls its library
+;; routes those through.
+(def- supervised ((nr i64) (kind i64) (a str) (b str) (target (fn () i64 (!io !fs !fs-ro !ffi)))) -> i64 (!io !fs !fs-ro !ffi)
+  (traced (lambda () -> i64 (notif-listener-one (a64-p?) nr))
+          target
+          (lambda ((listener i64) (pid i64)) -> i64
+            (supervise-race listener pid kind -1 a b 0 400))))
+
+;; Supervisor loop for one race. Success needs the target to exit cleanly
+;; after the racing change really happened, so a filter that saw nothing
+;; can't pass by standing still.
+(def- supervise-race ((listener i64) (pid i64) (kind i64) (held i64) (a str) (b str) (acted i64) (rounds i64)) -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((st (ffi-alloc-buf 16))
+         (wr (c-waitpid pid st 1))
+         (status (ffi-read-i32 st 0)))
+    (ffi-free-buf st 16)
+    (cond
+      ((fx= wr pid) (if (and (fx= (exit-code status) 0) (fx> acted 0)) 0 1))
+      ((fx<= rounds 0) 1)
+      (t (let ((ev (notif-poll listener)))
+           (cond
+             ((fx= ev 1) (race-step listener pid kind held a b acted rounds))
+             ((fx= ev 2) (if (and (fx= (wait-code pid) 0) (fx> acted 0)) 0 1))
+             (t (supervise-race listener pid kind held a b acted (fx- rounds 1)))))))))
+
+;; One waiting race notification. The arguments start at offset 32 of the
+;; notification, so a listing names its descriptor there.
+(def- race-step ((listener i64) (pid i64) (kind i64) (held i64) (a str) (b str) (acted i64) (rounds i64)) -> i64 (!io !fs !fs-ro !ffi)
+  (let ((req (ffi-alloc-buf 80)) (resp (ffi-alloc-buf 24)))
+    (ffi-memset req 0 80)
+    (ffi-memset resp 0 24)
+    (if (not (fx= (c-ioctl listener 3226476800 req) 0))
+      (progn (ffi-free-buf req 80) (ffi-free-buf resp 24)
+             (supervise-race listener pid kind held a b acted (fx- rounds 1)))
+      (let ((got (race-action kind pid (ffi-read-i64-fx req 32) held a b acted)))
+        (ffi-write-u64 resp 0 (ffi-read-u64 req 0))
+        (if (fx> (at got 1) 0)
+          (ffi-write-i32 resp 16 (fx- 0 (at got 1)))
+          (ffi-write-i32 resp 20 1))
+        (c-ioctl listener 3222806785 resp)
+        (ffi-free-buf req 80)
+        (ffi-free-buf resp 24)
+        (supervise-race listener pid kind held a b (at got 0) rounds)))))
+
+;; A sweep that locked the old lock inode leaves the live folder alone. The
+;; parent holds the original .lock and a locked replacement, and the
+;; supervisor stops the sweep on its flock, releases the original, and
+;; renames the replacement onto .lock before the flock runs. The sweep
+;; then holds a lock on an inode no name reaches, which proves nothing:
+;; the payload, the replacement lock, and the folder all have to stand.
+(def- t-sweepreplaced ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/sweep-replaced"))
+         (d0 (mk700 base))
+         (dead (cat base "/alien-ml-" (str (c-geteuid)) "-999946-1"))
+         (d1 (mk700 dead)) (d2 (mkfile (cat dead "/.lock"))) (d3 (mkfile (cat dead "/blob")))
+         (repl (cat base "/replacement-lock"))
+         (d4 (mkfile repl))
+         (old-fd (c-open (cat dead "/.lock") 2 0))
+         (d5 (c-flock old-fd 6))
+         (repl-fd (c-open repl 2 0))
+         (d6 (c-flock repl-fd 6))
+         (old-ino (ino-of (cat dead "/.lock")))
+         (repl-ino (ino-of repl))
+         (a64 (a64-p?))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (progn (c-close old-fd)
+              (let* ((code (wait-code pid))
+                     (skip (fx= code 97))
+                     (n (chk-maybe n0 skip code 0 "replaced lock sweep still creates its own session"))
+                     (n (chk-maybe n skip (mode-of dead) 448 "replaced lock keeps the live folder"))
+                     (n (chk-maybe n skip (mode-of (cat dead "/blob")) 384 "replaced lock keeps the live payload"))
+                     (n (chk-maybe n skip (= (ino-of (cat dead "/.lock")) repl-ino) t "replaced lock keeps the new lock inode"))
+                     (n (chk-maybe n skip (lock-held-p dead) t "replaced lock stays held after the sweep")))
+                (progn (c-close repl-fd)
+                       (print (cat "INFO sweep-replaced child exit=" (str code) (if skip " (skipped)" "")))
+                       (if skip (print "[SKIP] t-sweepreplaced: seccomp notifications unavailable") nil)
+                       n))))
+      ((fx= pid 0)
+       (progn (c-exit-now
+                (traced-here (lambda () -> i64 (notif-listener-one a64 (nr-flock a64)))
+                             (lambda () -> i64
+                               (progn (c-close old-fd)
+                                      (let ((h (session-or-nil base 1239105)))
+                                        (if (and (not (null h)) (removed-p h)) 0 1))))
+                             (lambda ((listener i64) (target i64)) -> i64
+                               (supervise-race listener target 1 old-fd repl (cat dead "/.lock") 0 400))))
+              n0))
+      (t (chk n0 t nil "fork for the replaced lock check")))))
+
+;; A 0755 folder swapped in between mkdirat and its snapshot is never
+;; chmodded, adopted, or removed. The supervisor stops the creation on
+;; the snapshot call itself, moves the real staging folder aside, and
+;; stands the victim at the staging name before the snapshot runs, so the
+;; snapshot is the first thing that sees the victim.
+(def- t-stagingreplaced ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/staging-replaced"))
+         (d0 (mk700 base))
+         (aside (cat base "/real-staging"))
+         (victim (cat base "/victim-keep"))
+         (a64 (a64-p?))
+         (code (traced (lambda () -> i64 (notif-listener-one a64 (nr-fstatat a64)))
+                       (lambda () -> i64
+                         (let ((r (w/session-dir base "" 1239101)))
+                           (if (and (eq (car r) 'err) (s/contains (cdr r) "cannot pin")) 0 1)))
+                       (lambda ((listener i64) (target i64)) -> i64
+                         (let* ((staging (cat base "/.alien-ml-init-" (str target) "-1239101"))
+                                (code (supervise-race listener target 2 -1 staging aside 0 400))
+                                ;; The staging name carries the target's process
+                                ;; id, so the supervisor hands the parent a fixed
+                                ;; name for whatever the creation left there.
+                                (d1 (c-rename staging victim)))
+                           code))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "swapped 0755 staging refuses at the snapshot"))
+         (n (chk-maybe n skip (mode-of victim) 493 "swapped 0755 staging keeps its mode"))
+         (n (chk-maybe n skip (mode-of aside) 448 "real staging folder stands aside untouched"))
+         (n (chk-maybe n skip (entry-count base) 2 "swapped staging publishes no session")))
+    (progn (print (cat "INFO staging-replaced child exit=" (str code) (if skip " (skipped)" "")))
+           (if skip (print "[SKIP] t-stagingreplaced: seccomp notifications unavailable") nil)
+           n)))
+
+;; A folder listing that fails during the sweep keeps .lock. Only the dead
+;; folder's listing faults here, told apart by the folder its descriptor
+;; names, while the base listing and the new session's own removal run for
+;; real. A sweep that read the failure as an empty folder would unlink
+;; .lock and strand the payload without proof.
+(def- t-sweeplisting ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/sweep-listing"))
+         (d0 (mk700 base))
+         (dead (cat base "/alien-ml-" (str (c-geteuid)) "-999945-1"))
+         (d1 (mk700 dead)) (d2 (mkfile (cat dead "/.lock"))) (d3 (mkfile (cat dead "/blob")))
+         (lock-ino (ino-of (cat dead "/.lock")))
+         (a64 (a64-p?))
+         (code (supervised (nr-getdents a64) 3 dead ""
+                           (lambda () -> i64
+                             (let ((h (session-or-nil base 1239106)))
+                               (if (and (not (null h)) (removed-p h)) 0 1)))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "failed folder listing still creates its own session"))
+         (n (chk-maybe n skip (mode-of (cat dead "/.lock")) 384 "failed folder listing keeps .lock"))
+         (n (chk-maybe n skip (= (ino-of (cat dead "/.lock")) lock-ino) t "failed folder listing keeps the lock inode"))
+         (n (chk-maybe n skip (mode-of (cat dead "/blob")) 384 "failed folder listing keeps the payload")))
+    (progn (print (cat "INFO sweep-listing child exit=" (str code) (if skip " (skipped)" "")))
+           (if skip (print "[SKIP] t-sweeplisting: seccomp notifications unavailable") nil)
+           n)))
+
+;; Cleanup of a created folder, by the identity its snapshot gave. A 0755
+;; victim and a folder that still holds a file both stand, while the
+;; folders mkdirat really makes go away, including the 0000 folder a
+;; strict umask leaves. A setgid base finishes the set: its staging folder
+;; inherits setgid, and the session still arrives at exactly 0700.
+(def- t-created ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/created"))
+         (d0 (mk700 base))
+         (a64 (a64-p?))
+         (pfd (c-open base (w/dir-read-flags a64) 0))
+         (victim (cat base "/victim"))
+         (d1 (c-mkdir victim 493)) (d2 (c-chmod victim 493))
+         (victim-ino (ino-of victim))
+         (d3 (w/abort-created pfd "victim" -1 -1 (dev-of victim) victim-ino a64))
+         (n (chk n0 (mode-of victim) 493 "abort keeps the 0755 victim"))
+         (n (chk n (= (ino-of victim) victim-ino) t "abort keeps the victim inode"))
+         (own (cat base "/own"))
+         (d4 (mk700 own))
+         (d5 (w/abort-created pfd "own" -1 -1 (dev-of own) (ino-of own) a64))
+         (n (chk n (mode-of own) -1 "abort removes its own 0700 folder"))
+         (zero (cat base "/umask-zero"))
+         (d6 (mk700 zero)) (d7 (c-chmod zero 0))
+         (d8 (w/abort-created pfd "umask-zero" -1 -1 (dev-of zero) (ino-of zero) a64))
+         (n (chk n (mode-of zero) -1 "abort removes a 0000 staging folder"))
+         (full (cat base "/full"))
+         (d9 (mk700 full)) (d10 (mkfile (cat full "/blob")))
+         (d11 (w/abort-created pfd "full" -1 -1 (dev-of full) (ino-of full) a64))
+         (n (chk n (mode-of full) 448 "abort keeps a folder that isn't empty"))
+         (n (chk n (mode-of (cat full "/blob")) 384 "abort keeps the folder's file"))
+         ;; Setuid and sticky stand in the forbidden mask, each on its own
+         ;; empty folder, so dropping either bit from the mask removes one.
+         (suid (cat base "/setuid"))
+         (e0 (c-mkdir suid 448)) (e1 (c-chmod suid 2496))
+         (e2 (w/abort-created pfd "setuid" -1 -1 (dev-of suid) (ino-of suid) a64))
+         (n (chk n (mode-of suid) 2496 "abort keeps the setuid folder"))
+         (stick (cat base "/sticky"))
+         (e3 (c-mkdir stick 448)) (e4 (c-chmod stick 960))
+         (e5 (w/abort-created pfd "sticky" -1 -1 (dev-of stick) (ino-of stick) a64))
+         (n (chk n (mode-of stick) 960 "abort keeps the sticky folder"))
+         ;; A lock swapped in after this call took its own isn't the lock
+         ;; cleanup may unlink, and the folder then isn't empty either.
+         (swapped (cat base "/swapped-lock"))
+         (e6 (mk700 swapped)) (e7 (mkfile (cat swapped "/.lock")))
+         (sdfd (c-open swapped (w/dir-read-flags a64) 0))
+         (slfd (c-open (cat swapped "/.lock") 2 0))
+         (e8 (c-unlink (cat swapped "/.lock"))) (e9 (mkfile (cat swapped "/.lock")))
+         (planted-ino (ino-of (cat swapped "/.lock")))
+         (e10 (w/abort-created pfd "swapped-lock" sdfd slfd (dev-of swapped) (ino-of swapped) a64))
+         (n (chk n (= (ino-of (cat swapped "/.lock")) planted-ino) t "abort keeps a swapped-in lock"))
+         (n (chk n (mode-of swapped) 448 "abort keeps the folder holding it"))
+         ;; An empty 0700 replacement has exactly the shape cleanup is
+         ;; allowed to remove, so only the device and inode can tell it
+         ;; from the folder this call made. Both halves get their own call.
+         (moved (cat base "/moved-created"))
+         (moved-aside (cat base "/moved-created-aside"))
+         (e11 (mk700 moved))
+         (moved-dev (dev-of moved)) (moved-ino (ino-of moved))
+         (e12 (c-rename moved moved-aside)) (e13 (mk700 moved))
+         (moved-repl-ino (ino-of moved))
+         (e14 (w/abort-created pfd "moved-created" -1 -1 moved-dev moved-ino a64))
+         (n (chk n (mode-of moved) 448 "abort keeps an empty 0700 replacement"))
+         (n (chk n (= (ino-of moved) moved-repl-ino) t "abort keeps the replacement inode"))
+         (n (chk n (= (ino-of moved-aside) moved-ino) t "abort keeps the real folder aside"))
+         (e15 (w/abort-created pfd "moved-created" -1 -1 (+ moved-dev 1) moved-repl-ino a64))
+         (n (chk n (= (ino-of moved) moved-repl-ino) t "abort with the wrong device keeps the folder"))
+         ;; A link count of three means subfolders where the filesystem
+         ;; counts them. The emptiness check covers that folder live, so
+         ;; the bound itself is pinned on the stat answer.
+         (n (chk n (w/created-dir-p (vec 0 16832 (c-geteuid) 7 9 0 1)) t "btrfs link count looks created"))
+         (n (chk n (w/created-dir-p (vec 0 16832 (c-geteuid) 7 9 0 2)) t "tmpfs link count looks created"))
+         (n (chk n (w/created-dir-p (vec 0 16832 (c-geteuid) 7 9 0 3)) nil "three links never looks created"))
+         (n (chk n (w/created-dir-p (vec 0 16832 (c-geteuid) 7 9 0 0)) nil "no links never looks created"))
+         (sgid (cat root "/setgid-base"))
+         (d12 (c-mkdir sgid 493)) (d13 (c-chmod sgid 1517))
+         (h (session-or-nil sgid 1239107))
+         (n (chk n (mode-of (path-of h root)) 448 "setgid base session is exactly 0700"))
+         (n (chk n (mode-of sgid) 1517 "setgid base keeps its mode"))
+         (n (chk n (removed-p h) t "setgid base session removes")))
+    (progn (c-close pfd) n)))
+
+;; The leaf check after the pin, on its own. The pinned descriptor still
+;; names the real staging folder, so the identity check passes, and only
+;; the leaf has moved: a 0755 replacement stands at the staging name.
+;; Without the leaf check the rename would publish that replacement under
+;; the final name before anything noticed.
+(def- t-finishleaf ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/finish-leaf"))
+         (d0 (mk700 base))
+         (a64 (a64-p?))
+         (init (cat base "/leaf-init"))
+         (aside (cat base "/leaf-aside"))
+         (d1 (mk700 init))
+         (dfd (c-open init (w/dir-read-flags a64) 0))
+         (dev (dev-of init))
+         (ino (ino-of init))
+         (d2 (c-rename init aside))
+         (d3 (c-mkdir init 493)) (d4 (c-chmod init 493))
+         (repl-ino (ino-of init))
+         (rdir (w/open-dir base))
+         (pfd (at rdir 1))
+         (r (w/finish-session pfd (at rdir 2) "leaf-init" "leaf-final" dfd dev ino (c-getpid) 1 a64))
+         (n (chk n0 (eq (car r) 'err) t "finish leaf check refuses the replacement"))
+         (n (chk n (mode-of init) 493 "finish leaf check keeps the replacement"))
+         (n (chk n (= (ino-of init) repl-ino) t "finish leaf check keeps the replacement inode"))
+         (n (chk n (mode-of (cat base "/leaf-final")) -1 "finish leaf check publishes nothing"))
+         (n (chk n (mode-of aside) 448 "finish leaf check keeps the real staging folder"))
+         (n (chk n (mode-of (cat aside "/.lock")) -1 "finish leaf check creates no lock")))
+    (progn (if (fx>= pfd 0) (c-close pfd) -1) n)))
+
+;; Removal that fails after .lock is gone, for real. The child bind-mounts
+;; its own session onto itself, which keeps the leaf inode identical and the
+;; parent writable while the final removal answers EBUSY. That's the one
+;; honest way into the restore inside removal, and dropping that restore
+;; fails this check by name. No uid_map is written, like the other namespace
+;; checks. Exit 97 on denial is an explicit skip.
+(def- t-remove-busy ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/remove-busy"))
+         (d0 (mk700 base))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 "bind-mounted session keeps a locked .lock"))
+              (n (chk-maybe n skip (entry-count base) 0 "bind-mount base ends empty")))
+         (progn (print (cat "INFO remove-busy child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print "[SKIP] t-remove-busy: userns/mount unavailable") nil)
+                n)))
+      ((fx= pid 0)
+       (progn
+         (if (fx< (c-unshare 268566528) 0)
+           (c-exit-now 97)
+           0)
+         (let* ((h (session-or-nil base 1239030))
+                (path (path-of h root))
+                (d1 (mkfile (cat path "/blob")))
+                (m (if (null h) -1 (c-mount path path "none" 4096 0))))
+           (cond
+             ((null h) (c-exit-now 1))
+             ((fx< m 0) (c-exit-now 97))
+             (t 0))
+           (let ((r (w/remove-dir h)))
+             (cond
+               ((not (and (eq (car r) 'err) (s/contains (cdr r) "resource busy")))
+                (c-exit-now 1))
+               ((not (and (fx= (mode-of (cat path "/.lock")) 384)
+                          (fx= (mode-of (cat path "/blob")) -1)
+                          (fx= (entry-count path) 1)
+                          (lock-held-p path)
+                          (fx= (fxand (c-fcntl (w/sessionhandle-lock-fd h) 1 0) 1) 1)))
+                (c-exit-now 1))
+               (t 0))
+             (let* ((h2 (session-or-nil base 1239031))
+                    (kept (and (fx= (mode-of path) 448)
+                               (fx= (mode-of (cat path "/.lock")) 384)
+                               (lock-held-p path)))
+                    (gone2 (removed-p h2))
+                    (u (c-umount2 path 0)))
+               (c-exit-now (if (and kept gone2 (fx= u 0) (removed-p h)) 0 1)))))
+         n0))
+      (t (chk n0 t nil "fork for the bind-mounted removal check")))))
+
+;; The retry after a restore that never landed. The child bind-mounts its
+;; session onto itself and then drops .lock by hand, which is the state a
+;; faulted restore leaves behind. Removal has no lock to unlink, the mount
+;; still answers EBUSY, and the live session has to come out of that second
+;; failure with a held .lock rather than staying lockless for good.
+(def- t-remove-busy-lockless ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/remove-busy-lockless"))
+         (d0 (mk700 base))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 "lockless bind-mounted session gets its lock back"))
+              (n (chk-maybe n skip (entry-count base) 0 "lockless bind-mount base ends empty")))
+         (progn (print (cat "INFO remove-busy-lockless child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print "[SKIP] t-remove-busy-lockless: userns/mount unavailable") nil)
+                n)))
+      ((fx= pid 0)
+       (progn
+         (if (fx< (c-unshare 268566528) 0)
+           (c-exit-now 97)
+           0)
+         (let* ((h (session-or-nil base 1239032))
+                (path (path-of h root))
+                (m (if (null h) -1 (c-mount path path "none" 4096 0)))
+                (d1 (c-unlink (cat path "/.lock"))))
+           (cond
+             ((null h) (c-exit-now 1))
+             ((fx< m 0) (c-exit-now 97))
+             (t 0))
+           (let ((r (w/remove-dir h)))
+             (cond
+               ((not (and (eq (car r) 'err) (s/contains (cdr r) "resource busy")))
+                (c-exit-now 1))
+               ((not (and (fx= (mode-of (cat path "/.lock")) 384)
+                          (fx= (entry-count path) 1)
+                          (lock-held-p path)))
+                (c-exit-now 1))
+               (t 0))
+             (c-exit-now (if (and (fx= (c-umount2 path 0) 0) (removed-p h)) 0 1))))
+         n0))
+      (t (chk n0 t nil "fork for the lockless bind-mounted removal check")))))
+
+;; The suite's own stat helper under a faulted uname. The parent knows the
+;; host before the filter exists, and the child then has to answer the same
+;; and read a real mode. On x86-64 an empty machine name would happen to
+;; agree, so this check earns its keep on aarch64, where the old helper
+;; picked x86-64 offsets.
+(def- t-uname-stat ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/uname-stat"))
+         (d0 (mk700 base))
+         (d1 (mkfile (cat base "/keep")))
+         (known (a64-p?))
+         (pid (c-fork)))
+    (cond
+      ((fx> pid 0)
+       (let* ((code (wait-code pid))
+              (skip (fx= code 97))
+              (n (chk-maybe n0 skip code 0 "stat helper keeps the host when uname fails")))
+         (progn (print (cat "INFO uname-stat child exit=" (str code) (if skip " (skipped)" "")))
+                (if skip (print "[SKIP] t-uname-stat: seccomp unavailable") nil)
+                n)))
+      ((fx= pid 0)
+       (progn (if (deny-syscall-all (nr-uname known) 5) 0 (c-exit-now 97))
+              (c-exit-now (if (and (equal (a64-p?) known)
+                                   (fx= (mode-of (cat base "/keep")) 384)
+                                   (fx= (mode-of base) 448))
+                            0 1))
+              n0))
+      (t (chk n0 t nil "fork for the uname stat check")))))
+
+;; Prints one supervised fixture's outcome, with its skip when it skipped.
+(def- note-skip ((label str) (code i64)) -> nil !io
+  (progn (print (cat "INFO " label " child exit=" (str code) (if (fx= code 97) " (skipped)" "")))
+         (if (fx= code 97) (print (cat "[SKIP] " label ": seccomp notifications or continuation unavailable")) nil)))
+
+;; Runs a target in a child and returns its exit code.
+(def- fork-code ((target (fn () i64 (!io !fs !fs-ro !ffi)))) -> i64 (!io !fs !fs-ro !ffi)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx> pid 0) (wait-code pid))
+      ((fx= pid 0) (progn (c-exit-now (target)) 1))
+      (t 1))))
+
+;; A session of the target's own, removed again: the usual proof that the
+;; supervised call ran the whole start rather than stopping at the race.
+(def- own-session ((base str) (nonce i64)) -> i64 (!io !fs !fs-ro !ffi)
+  (let ((h (session-or-nil base nonce)))
+    (if (and (not (null h)) (removed-p h)) 0 1)))
+
+;; The sweep leaf check, landed on purpose. The supervisor stops the sweep
+;; on the first fstatat after .lock has gone, and that call is the leaf
+;; check itself, so the replacement stands there before the check runs and
+;; never inside the kernel window after it. Polling couldn't promise that,
+;; which is why this fixture used to flake under load.
+(def- t-sweepleaf ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/sweepleaf"))
+         (d0 (mk700 base))
+         (dead (cat base "/alien-ml-" (str (c-geteuid)) "-999948-1"))
+         (d1 (mk700 dead)) (d2 (mkfile (cat dead "/.lock"))) (d3 (mkfile (cat dead "/blob")))
+         (repl (cat base "/repl-keep")) (d4 (mk700 repl)) (repl-ino (ino-of repl))
+         (code (supervised (nr-fstatat (a64-p?)) 4 dead base
+                           (lambda () -> i64 (own-session base 1239201))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "sweep leaf race still creates its own session"))
+         (n (chk-maybe n skip (= (ino-of dead) repl-ino) t "sweep leaf check keeps the swapped-in replacement"))
+         (n (chk-maybe n skip (mode-of (cat base "/backup-keep/.lock")) 384 "moved swept folder gets its lock back"))
+         (n (chk-maybe n skip (entry-count dead) 0 "swapped-in replacement stays empty")))
+    (progn (note-skip "t-sweepleaf" code) n)))
+
+;; The removal leaf check at the same controlled point. The target owns its
+;; session, because a handle belongs to its creating process, and the
+;; supervisor finds that session by name once its .lock has gone.
+(def- t-removeleaf ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/remove-leaf"))
+         (d0 (mk700 base)) (repl (cat base "/repl-keep")) (d1 (mk700 repl))
+         (repl-ino (ino-of repl))
+         (code (supervised (nr-fstatat (a64-p?)) 15 base base
+                           (lambda () -> i64
+                             (let* ((h (session-or-nil base 1239202))
+                                    (r (if (null h) (cons 'ok t) (w/remove-dir h))))
+                               (if (and (eq (car r) 'err) (s/contains (cdr r) "replacement stays")) 0 1)))))
+         (skip (fx= code 97))
+         (name (find-prefix (names-of base) "alien-ml-"))
+         (n (chk-maybe n0 skip code 0 "removal leaf race refuses the replacement"))
+         (n (chk-maybe n skip (= (ino-of (cat base "/" name)) repl-ino) t "removal leaf check keeps the replacement"))
+         (n (chk-maybe n skip (mode-of (cat base "/backup-keep/.lock")) 384 "moved session keeps a restored lock")))
+    (progn (note-skip "t-removeleaf" code) n)))
+
+;; A .lock swapped in during the clear. The post-flock check has passed by
+;; then, so only the second identity check stands between the planted lock
+;; and the unlink.
+(def- t-sweep-lock-swap ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/sweep-lock-swap"))
+         (d0 (mk700 base))
+         (dead (cat base "/alien-ml-" (str (c-geteuid)) "-999944-1"))
+         (d1 (mk700 dead)) (d2 (mkfile (cat dead "/.lock"))) (d3 (mkfile (cat dead "/blob")))
+         (old-ino (ino-of (cat dead "/.lock"))) (aside (cat base "/aside-lock"))
+         (code (supervised (nr-getdents (a64-p?)) 5 dead aside
+                           (lambda () -> i64 (own-session base 1239203))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "lock-swap sweep still creates its own session"))
+         (n (chk-maybe n skip (mode-of dead) 448 "second lock check keeps the folder"))
+         (n (chk-maybe n skip (mode-of (cat dead "/.lock")) 384 "second lock check keeps the planted lock"))
+         (n (chk-maybe n skip (= (ino-of aside) old-ino) t "the lock the sweep took stands aside"))
+         (n (chk-maybe n skip (mode-of (cat dead "/blob")) -1 "the clear really ran before the check")))
+    (progn (note-skip "t-sweep-lock-swap" code) n)))
+
+;; One listing pass faulted on its own, so the other pass's guard can't
+;; hide its loss.
+(def- listing-pass ((n0 Tally) (root str) (name str) (kind i64) (blob-want i64) (nonce i64)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/" name))
+         (d0 (mk700 base))
+         (dead (cat base "/alien-ml-" (str (c-geteuid)) "-999943-1"))
+         (d1 (mk700 dead)) (d2 (mkfile (cat dead "/.lock"))) (d3 (mkfile (cat dead "/blob")))
+         (lock-ino (ino-of (cat dead "/.lock")))
+         (code (supervised (nr-getdents (a64-p?)) kind dead ""
+                           (lambda () -> i64 (own-session base nonce))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 (cat name " listing still creates its own session")))
+         (n (chk-maybe n skip (= (ino-of (cat dead "/.lock")) lock-ino) t (cat name " listing keeps the lock inode")))
+         (n (chk-maybe n skip (mode-of (cat dead "/blob")) blob-want (cat name " listing payload stands as expected"))))
+    (progn (note-skip name code) n)))
+
+;; Both passes, one at a time.
+(def- t-listing-passes ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((n (listing-pass n0 root "first-listing" 6 384 1239204))
+         (n (listing-pass n root "second-listing" 7 -1 1239205)))
+    n))
+
+;; A handle for a session at a name the fixture already knows, finished in
+;; the process that will own it. The parent prepared and pinned the staging
+;; folder, so the target only has to publish it.
+(def- finish-known ((pfd i64) (canon str) (init str) (final str) (dfd i64) (dev int) (ino int) (a64 bool)) -> any (!io !fs !fs-ro !ffi)
+  (let ((r (w/finish-session pfd canon init final dfd dev ino (c-getpid) 1 a64)))
+    (if (eq (car r) 'ok) (cdr r) nil)))
+
+;; A nested folder swapped in after its payload was cleared. The prepared
+;; folder moves into the session in one rename, so the first fstatat that
+;; sees the nested name without its blob is the leaf check before the
+;; nested removal itself. Dropping that check removes the empty
+;; replacement and lets the whole session go.
+(def- t-clear-nested-swap ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/clear-nested"))
+         (d0 (mk700 base)) (init (cat base "/init")) (final (cat base "/final"))
+         (prepared (cat base "/prepared")) (nested (cat final "/nested"))
+         (d1 (mk700 init)) (d2 (mk700 prepared)) (d3 (mkfile (cat prepared "/blob")))
+         (repl (cat base "/repl-keep")) (d4 (mk700 repl)) (repl-ino (ino-of repl))
+         (a64 (a64-p?)) (dfd (c-open init (w/dir-read-flags a64) 0))
+         (dev (dev-of init)) (ino (ino-of init))
+         (rdir (w/open-dir base)) (pfd (at rdir 1)) (canon (at rdir 2))
+         (code (supervised (nr-fstatat a64) 16 nested base
+                           (lambda () -> i64
+                             (let ((h (finish-known pfd canon "init" "final" dfd dev ino a64)))
+                               (if (null h)
+                                 1
+                                 (progn (c-rename prepared nested)
+                                        (let ((r (w/remove-dir h)))
+                                          (if (and (eq (car r) 'err)
+                                                   (s/contains (cdr r) "cannot clear"))
+                                            0 1))))))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "nested swap refuses the clear"))
+         (n (chk-maybe n skip (= (ino-of nested) repl-ino) t "nested leaf check keeps the replacement"))
+         (n (chk-maybe n skip (mode-of (cat base "/backup-keep")) 448 "cleared nested folder stands aside"))
+         (n (chk-maybe n skip (mode-of (cat base "/backup-keep/blob")) -1 "the nested clear really ran"))
+         (n (chk-maybe n skip (mode-of (cat final "/.lock")) 384 "nested swap keeps the session lock")))
+    (progn (if (fx>= pfd 0) (c-close pfd) -1) (if (fx>= dfd 0) (c-close dfd) -1)
+           (note-skip "t-clear-nested-swap" code) n)))
+
+;; A nested listing that never finishes. The nested folder is empty, so a
+;; clear that ignored the failed listing could still remove it on the
+;; leaf check alone and finish the session. The listing has to gate the
+;; removal instead.
+(def- t-clear-nested-listing ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/clear-nested-listing"))
+         (d0 (mk700 base)) (init (cat base "/init")) (final (cat base "/final"))
+         (prepared (cat base "/prepared")) (nested (cat final "/nested"))
+         (d1 (mk700 init)) (d2 (mk700 prepared))
+         (a64 (a64-p?)) (dfd (c-open init (w/dir-read-flags a64) 0))
+         (dev (dev-of init)) (ino (ino-of init))
+         (rdir (w/open-dir base)) (pfd (at rdir 1)) (canon (at rdir 2))
+         (code (supervised (nr-getdents a64) 3 nested ""
+                           (lambda () -> i64
+                             (let ((h (finish-known pfd canon "init" "final" dfd dev ino a64)))
+                               (if (null h)
+                                 1
+                                 (progn (c-rename prepared nested)
+                                        (let ((r (w/remove-dir h)))
+                                          (if (and (eq (car r) 'err)
+                                                   (s/contains (cdr r) "cannot clear"))
+                                            0 1))))))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "failed nested listing refuses the clear"))
+         (n (chk-maybe n skip (mode-of nested) 448 "failed nested listing keeps the folder"))
+         (n (chk-maybe n skip (mode-of (cat final "/.lock")) 384 "failed nested listing keeps the lock")))
+    (progn (if (fx>= pfd 0) (c-close pfd) -1) (if (fx>= dfd 0) (c-close dfd) -1)
+           (note-skip "t-clear-nested-listing" code) n)))
+
+;; A lock planted in a lockless session at the first unlinkat removal
+;; reaches. A removal that skipped the identity check because the listing
+;; was empty, then unlinked .lock anyway, would delete this planted file
+;; and succeed. The fixed removal has no lock unlink to stop on, so the
+;; supervisor lands the plant on the final directory removal and the
+;; kernel answers that the folder isn't empty.
+(def- t-lockless-lock ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/lockless-lock"))
+         (d0 (mk700 base)) (init (cat base "/init")) (final (cat base "/final"))
+         (aside (cat base "/real-lock")) (d1 (mk700 init))
+         (a64 (a64-p?)) (dfd (c-open init (w/dir-read-flags a64) 0))
+         (dev (dev-of init)) (ino (ino-of init))
+         (rdir (w/open-dir base)) (pfd (at rdir 1)) (canon (at rdir 2))
+         (code (supervised (nr-unlinkat a64) 17 final ""
+                           (lambda () -> i64
+                             (let ((h (finish-known pfd canon "init" "final" dfd dev ino a64)))
+                               (if (null h)
+                                 1
+                                 (progn (c-rename (cat final "/.lock") aside)
+                                        (let ((r (w/remove-dir h)))
+                                          (if (and (eq (car r) 'err)
+                                                   (s/contains (cdr r) "Directory not empty"))
+                                            0 1))))))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "lockless removal refuses a planted lock"))
+         (n (chk-maybe n skip (mode-of (cat final "/.lock")) 384 "planted lock stands untouched"))
+         (n (chk-maybe n skip (mode-of final) 448 "lockless folder stands around it"))
+         (n (chk-maybe n skip (mode-of aside) 384 "the real lock keeps its mode")))
+    (progn (if (fx>= pfd 0) (c-close pfd) -1) (if (fx>= dfd 0) (c-close dfd) -1)
+           (note-skip "t-lockless-lock" code) n)))
+
+;; Parent writability has to come from faccessat, and its errno has to
+;; reach the caller. The child makes a real session under a writable 0700
+;; parent, then faults both faccessat forms with EROFS. An owner-write-bit
+;; check would see the bit, never make the call, and remove the session,
+;; while hardcoded error text would call a read-only filesystem a
+;; permission problem.
+(def- t-faccessat ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/faccessat"))
+         (d0 (mk700 base)) (a64 (a64-p?))
+         (code (fork-code
+                 (lambda () -> i64
+                   (let* ((h (session-or-nil base 1239214))
+                          (path (path-of h root))
+                          (lock-ino (ino-of (cat path "/.lock"))))
+                     (cond
+                       ((null h) 1)
+                       ((not (deny-syscalls-all (nr-faccessat a64) (nr-faccessat2) 30)) 97)
+                       (t (let ((r (w/remove-dir h)))
+                            (if (and (eq (car r) 'err)
+                                     (s/contains (cdr r) "Read-only file system")
+                                     (= (ino-of (cat path "/.lock")) lock-ino))
+                              0 1))))))))
+         (skip (fx= code 97))
+         (name (find-prefix (names-of base) "alien-ml-"))
+         (n (chk-maybe n0 skip code 0 "faulted faccessat refuses with its own errno"))
+         (n (chk-maybe n skip (mode-of (cat base "/" name "/.lock")) 384 "faulted faccessat keeps the lock"))
+         (n (chk-maybe n skip (mode-of (cat base "/" name)) 448 "faulted faccessat keeps the folder")))
+    (progn (note-skip "t-faccessat" code) n)))
+
+;; One unsafe thing planted at a missing base leaf. The supervisor stops
+;; the creator on the rename that would publish its finished staging
+;; folder and plants the leaf first, so that rename really loses without
+;; replacement and the safe-existing-base check is the only thing that can
+;; refuse what stands there.
+(def- missing-plant ((n0 Tally) (root str) (name str) (kind i64) (b str) (want i64) (blob i64) (nonce i64)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((parent (cat root "/" name))
+         (d0 (mk700 parent)) (leaf (cat parent "/missing"))
+         (code (supervised (nr-renameat2 (a64-p?)) kind leaf b
+                           (lambda () -> i64
+                             (if (eq (car (w/session-dir leaf "" nonce)) 'err) 0 1))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 (cat name " missing leaf refuses")))
+         (n (chk-maybe n skip (mode-of leaf) want (cat name " missing leaf keeps its mode")))
+         (n (chk-maybe n skip (mode-of (cat leaf "/blob")) blob (cat name " leaf contents stand as expected")))
+         (n (chk-maybe n skip (entry-count parent) 1 (cat name " cleans only its own staging folder"))))
+    (progn (note-skip name code) n)))
+
+;; A populated safe leaf at that same stopped rename. A base a peer has
+;; already started using looks exactly like this, and session removal
+;; never deletes a base, so the creator adopts the leaf and the file in it
+;; stands through the whole session.
+(def- t-missing-full ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((parent (cat root "/missing-full"))
+         (d0 (mk700 parent)) (leaf (cat parent "/missing"))
+         (code (supervised (nr-renameat2 (a64-p?)) 14 leaf ""
+                           (lambda () -> i64
+                             (let ((h (session-or-nil leaf 1239207)))
+                               (if (and (not (null h)) (removed-p h)) 0 1)))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "populated safe missing leaf creates a session"))
+         (n (chk-maybe n skip (mode-of leaf) 448 "populated safe leaf keeps its mode"))
+         (n (chk-maybe n skip (mode-of (cat leaf "/blob")) 384 "populated safe leaf keeps its file"))
+         (n (chk-maybe n skip (entry-count leaf) 1 "the adopted session removes only itself"))
+         (n (chk-maybe n skip (entry-count parent) 1 "populated leaf leaves no staging folder")))
+    (progn (note-skip "t-missing-full" code) n)))
+
+;; Another owner's populated leaf, where the host lets the fixture make
+;; one. An unprivileged process can't chown a folder to someone else, so
+;; that host reports an explicit skip instead of pretending the owner
+;; check ran.
+(def- t-missing-owner ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((victim (cat root "/missing-owner-victim"))
+         (d0 (mk700 victim)) (d1 (mkfile (cat victim "/blob")))
+         (other (if (fx= (c-geteuid) 12345) 12346 12345))
+         (chowned (c-chown victim other 4294967295)))
+    (if (not (fx= chowned 0))
+      (let* ((n (chk-maybe n0 t 0 0 "missing-owner missing leaf refuses"))
+             (n (chk-maybe n t 0 0 "missing-owner missing leaf keeps its mode"))
+             (n (chk-maybe n t 0 0 "missing-owner leaf contents stand as expected"))
+             (n (chk-maybe n t 0 0 "missing-owner cleans only its own staging folder")))
+        (progn (print "[SKIP] t-missing-owner: this process can't chown a folder to another user") n))
+      (missing-plant n0 root "missing-owner" 22 victim 448 384 1239215))))
+
+;; Two real servers starting on one missing base, landed on purpose. The
+;; supervisor stops the first server on the rename that would publish its
+;; finished base staging folder, then runs a second server to completion
+;; on the same base before letting the first one resume. Both servers use
+;; umask 0777, so neither leaf nor session can arrive ready through
+;; mkdirat alone. The second server's live session is already inside the
+;; leaf when the first rename loses, and both sessions have to stand
+;; afterwards with no staging folder anywhere.
+(def- t-missing-peer ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((parent (cat root "/missing-peer"))
+         (d0 (mk700 parent))
+         (leaf (cat parent "/missing"))
+         (code (supervised (nr-renameat2 (a64-p?)) 18 leaf ""
+                           (lambda () -> i64
+                             (progn (c-umask 511)
+                                    (let ((h (session-or-nil leaf 1239302)))
+                                      (if (null h) 1 0))))))
+         (skip (fx= code 97))
+         (names (names-of leaf))
+         (n (chk-maybe n0 skip code 0 "two servers on one missing base both create"))
+         (n (chk-maybe n skip (mode-of leaf) 448 "the shared missing base is exactly 0700"))
+         (n (chk-maybe n skip (entry-count leaf) 2 "both servers hold a session in the base"))
+         (n (chk-maybe n skip (find-prefix names ".alien-ml-") "" "neither server leaves a staging folder in the base"))
+         (n (chk-maybe n skip (entry-count parent) 1 "neither server leaves a base staging folder")))
+    (progn (note-skip "t-missing-peer" code) n)))
+
+;; The missing-base race from every side: a real peer that wins, a
+;; populated safe leaf, and the unsafe leaves that same adoption check has
+;; to refuse. The symlink names a private folder, so following it would
+;; give the check a folder it could otherwise adopt.
+(def- t-missing-swaps ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((target (cat root "/missing-link-target"))
+         (d0 (mk700 target)) (d1 (mkfile (cat target "/keep")))
+         (n (t-missing-peer n0 root))
+         (n (t-missing-full n root))
+         (n (missing-plant n root "missing-0755" 19 "" 493 -1 1239206))
+         (n (missing-plant n root "missing-0777" 20 "" 511 -1 1239216))
+         (n (missing-plant n root "missing-link" 21 target 511 -1 1239217))
+         (n (chk n (mode-of (cat target "/keep")) 384 "the link target keeps its file"))
+         (n (chk n (entry-count target) 1 "the link target gains no session"))
+         (n (t-missing-owner n root)))
+    n))
+
+;; A non-empty 0700 staging folder swapped in before the snapshot. The
+;; folder mkdirat made was empty, so this one isn't adopted and its file
+;; isn't deleted by a later removal.
+(def- t-staging-nonempty ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/staging-full"))
+         (d0 (mk700 base)) (aside (cat base "/real-staging"))
+         (code (supervised (nr-fstatat (a64-p?)) 8 base aside
+                           (lambda () -> i64
+                             (let ((r (w/session-dir base "" 1239208)))
+                               (if (and (eq (car r) 'err) (s/contains (cdr r) "wasn't empty")) 0 1)))))
+         (skip (fx= code 97))
+         (name (find-prefix (names-of base) ".alien-ml-init-"))
+         (n (chk-maybe n0 skip code 0 "non-empty staging refuses to be adopted"))
+         (n (chk-maybe n skip (mode-of (cat base "/" name "/blob")) 384 "non-empty staging keeps its file"))
+         (n (chk-maybe n skip (mode-of aside) 448 "real staging folder stands aside empty")))
+    (progn (note-skip "t-staging-nonempty" code) n)))
+
+;; A staging folder moved aside at its flock, with a replacement standing
+;; at its name and a planted lock inside the real folder. The rename
+;; publishes the replacement, so only the leaf check after it can refuse,
+;; and cleanup then has to keep the lock it never took.
+(def- t-finishmoved ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/finish-moved"))
+         (d0 (mk700 base)) (init (cat base "/moved-init")) (aside (cat base "/moved-aside"))
+         (d1 (mk700 init)) (a64 (a64-p?))
+         (dfd (c-open init (w/dir-read-flags a64) 0))
+         (dev (dev-of init)) (ino (ino-of init))
+         (rdir (w/open-dir base)) (pfd (at rdir 1)) (canon (at rdir 2))
+         (code (supervised (nr-flock a64) 9 init aside
+                           (lambda () -> i64
+                             (let ((r (w/finish-session pfd canon "moved-init" "moved-final" dfd dev ino (c-getpid) 1 a64)))
+                               (if (eq (car r) 'err) 0 1)))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "finish leaf check after the rename refuses"))
+         (n (chk-maybe n skip (mode-of (cat base "/moved-final")) 448 "published replacement stands untouched"))
+         (n (chk-maybe n skip (mode-of (cat aside "/.lock")) 384 "finish cleanup keeps the planted lock"))
+         (n (chk-maybe n skip (= (ino-of aside) ino) t "the real staging folder stands aside")))
+    (progn (if (fx>= pfd 0) (c-close pfd) -1) (if (fx>= dfd 0) (c-close dfd) -1)
+           (note-skip "t-finishmoved" code) n)))
+
+;; One live restore whose name was swapped at a controlled point.
+(def- restore-swap ((n0 Tally) (root str) (name str) (nr i64) (kind i64) (entries i64) (nonce i64)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/" name))
+         (d0 (mk700 base)) (h (session-or-nil base nonce)) (path (path-of h root))
+         (d1 (c-unlink (cat path "/.lock")))
+         (dir-fd (if (null h) -1 (w/sessionhandle-dir-fd h)))
+         (lock-fd (if (null h) -1 (w/sessionhandle-lock-fd h)))
+         (aside (cat base "/real-hidden")) (a64 (a64-p?))
+         (code (supervised nr kind path aside
+                           (lambda () -> i64 (progn (w/restore-lock dir-fd lock-fd a64) 0))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 (cat name " restore finishes")))
+         (n (chk-maybe n skip (mode-of (cat path "/.lock")) -1 (cat name " restore publishes no unheld lock")))
+         (n (chk-maybe n skip (mode-of aside) 384 (cat name " keeps the real replacement")))
+         (n (chk-maybe n skip (entry-count path) entries (cat name " leaves the planted name as found")))
+         (n (chk n (removed-p h) t (cat name " session still removes"))))
+    (progn (note-skip name code) n)))
+
+;; The three restore identity points: the hidden name before the rename,
+;; .lock after it, and the hidden name on a failure path.
+(def- t-restore-identity ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((a64 (a64-p?))
+         (n (restore-swap n0 root "restore-hidden" (nr-dup3 a64) 10 1 1239209))
+         (n (restore-swap n root "restore-published" (nr-fstatat a64) 11 0 1239210))
+         (n (restore-swap n root "restore-cleanup" (nr-fchmod a64) 12 1 1239211)))
+    n))
+
+;; A sweep's restored lock: its fchmod has to undo a strict umask, and a
+;; failed fchmod may drop only the file the sweep created.
+(def- t-sweep-restore-lock ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((is-root (fx= (c-geteuid) 0))
+         (base (cat root "/sweep-restore"))
+         (d0 (mk700 base))
+         (dead (cat base "/alien-ml-" (str (c-geteuid)) "-999942-1"))
+         (d1 (mk700 dead)) (d2 (mkfile (cat dead "/.lock"))) (d3 (mkfile (cat dead "/blob")))
+         (aside (cat root "/sweep-restore-aside")) (d4 (c-chmod base 320))
+         (code (if is-root 97
+                 (supervised (nr-fchmod (a64-p?)) 13 dead aside
+                             (lambda () -> i64
+                               (if (eq (car (w/session-dir base "" 1239212)) 'err) 0 1)))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "read-only sweep restore finishes"))
+         (n (chk-maybe n skip (mode-of (cat dead "/.lock")) 384 "failed restore fchmod keeps the planted lock"))
+         (n (chk-maybe n skip (mode-of aside) 384 "the sweep's own restored lock stands aside"))
+         (d5 (c-chmod base 448))
+         (ubase (cat root "/sweep-restore-umask"))
+         (d6 (mk700 ubase))
+         (udead (cat ubase "/alien-ml-" (str (c-geteuid)) "-999941-1"))
+         (d7 (mk700 udead)) (d8 (mkfile (cat udead "/.lock"))) (d9 (c-chmod ubase 320))
+         (ucode (if is-root 97
+                  (fork-code (lambda () -> i64
+                               (progn (c-umask 511)
+                                      (if (eq (car (w/session-dir ubase "" 1239213)) 'err) 0 1))))))
+         (uskip (fx= ucode 97))
+         (n (chk-maybe n uskip ucode 0 "strict-umask sweep restore finishes"))
+         (n (chk-maybe n uskip (mode-of (cat udead "/.lock")) 384 "restored sweep lock is 0600 under umask 0777"))
+         (d10 (c-chmod ubase 448)))
+    (progn (note-skip "t-sweep-restore-lock" code)
+           (if (fx= ucode 97) (print "[SKIP] t-sweep-restore-umask: root removes a read-only parent") nil)
+           n)))
+
+;; A failed rewind isn't an empty folder. The child lists a canary first,
+;; which leaves the shared offset at the end, and then faults lseek.
+(def- t-lseek ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((base (cat root "/lseek"))
+         (d0 (mk700 base)) (d1 (mkfile (cat base "/canary")))
+         (code (fork-code
+                 (lambda () -> i64
+                   (let* ((fd (c-open base (w/dir-read-flags (a64-p?)) 0))
+                          (first (w/entries-status fd)))
+                     (cond
+                       ((not (and (at first 0) (fx= (len (at first 1)) 1))) 1)
+                       ((not (deny-syscall-all (nr-lseek (a64-p?)) 5)) 97)
+                       ((at (w/entries-status fd) 0) 1)
+                       (t 0))))))
+         (skip (fx= code 97))
+         (n (chk-maybe n0 skip code 0 "failed rewind reports not-ok, never empty"))
+         (n (chk n (mode-of (cat base "/canary")) 384 "canary stands behind the failed rewind")))
+    (progn (note-skip "t-lseek" code) n)))
+
+;; A tagged aarch64 heap pointer serializes at full unsigned width. The
+;; address here is a value in a buffer rather than a live pointer, which is
+;; the part an i64 write would trap on.
+(def- t-tagged ((n0 Tally)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 16))
+         (d0 (ffi-write-u64 buf 8 12970366927132448376))
+         (n (chk n0 (ffi-read-u64 buf 8) 12970366927132448376 "tagged 0xb4 pointer keeps its full width")))
+    (progn (ffi-free-buf buf 16) n)))
+
+;; The suite proper. Several checks fork their own children for namespaces,
+;; fault filters, or descriptor limits, and each of those children stays
+;; inside the check that made it.
+(def- suite ((n0 Tally) (root str)) -> Tally (!io !fs !fs-ro !ffi)
+  (let* ((n (t-flags n0))
+         (n (t-acl-parse n))
+         (n (t-walk n root))
+         (n (t-acl-live n root))
+         (n (t-basic n root))
+         (n (t-sweep n root))
+         (n (t-sweep-parent n root))
+         (n (t-collisions n root))
+         (n (t-staging-swap n root))
+         (n (t-replace n root))
+         (n (t-double n root))
+         (n (t-umask n root))
+         (n (t-fd n root))
+         (n (t-depth n root))
+         (n (t-readonly n root))
+         (n (t-chain n root))
+         (n (t-sweepmount n root))
+         (n (t-sweepbind n root))
+         (n (t-sweepleaf n root))
+         (n (t-boundary n root))
+         (n (t-abort n root))
+         (n (t-eio n root))
+         (n (t-churn n root))
+         (n (t-mount n root))
+         (n (t-unamefail n root))
+         (n (t-statx n root))
+         (n (t-restore-faults n root))
+         (n (t-restore-eintr n root))
+         (n (t-emfile n root))
+         (n (t-sweepreplaced n root))
+         (n (t-stagingreplaced n root))
+         (n (t-sweeplisting n root))
+         (n (t-created n root))
+         (n (t-finishleaf n root))
+         (n (t-remove-busy n root))
+         (n (t-remove-busy-lockless n root))
+         (n (t-uname-stat n root))
+         (n (t-removeleaf n root))
+         (n (t-sweep-lock-swap n root))
+         (n (t-listing-passes n root))
+         (n (t-clear-nested-swap n root))
+         (n (t-clear-nested-listing n root))
+         (n (t-lockless-lock n root))
+         (n (t-faccessat n root))
+         (n (t-missing-swaps n root))
+         (n (t-staging-nonempty n root))
+         (n (t-finishmoved n root))
+         (n (t-restore-identity n root))
+         (n (t-sweep-restore-lock n root))
+         (n (t-lseek n root))
+         (n (t-tagged n))
+         (n (t-race n root)))
+    n))
+
+(def main () -> i64 (!io !fs !fs-ro !ffi !exec !try)
+  (let ((n (sh/with-temp-dir "p1_session_dir"
+             (lambda ((dir str)) -> (tuple i64 i64 i64)
+               (let* ((r (w/open-dir dir))
+                      (root (if (equal (at r 0) "") (at r 2) dir))
+                      (d0 (if (fx>= (at r 1) 0) (c-close (at r 1)) -1))
+                      (n (chk (vec 0 0 0) (equal (at r 0) "") t "private temporary directory walks clean"))
+                      (n (suite n root))
+                      ;; The fork checks stay inline in this caller. A child gets
+                      ;; the real handle and tries the real removal, and its exit
+                      ;; code says whether the call refused, so the parent isn't
+                      ;; inferring refusal from a folder that happens to remain.
+                      (fbase (cat root "/fork"))
+                      (d1 (mk700 fbase))
+                      (fh (session-or-nil fbase 9000001))
+                      (fpath (path-of fh root))
+                      (d2 (mkfile (cat fpath "/blob")))
+                      (fpid (c-fork))
+                      (n (cond
+                           ((fx> fpid 0)
+                            (let* ((code (wait-code fpid))
+                                   (n (chk n code 0 "forked child was refused"))
+                                   (n (chk n (mode-of fpath) 448 "parent folder survives the child"))
+                                   (n (chk n (mode-of (cat fpath "/blob")) 384 "parent contents survive the child"))
+                                   (n (chk n (mode-of (cat fpath "/.lock")) 384 "parent lock survives the child"))
+                                   (n (chk n (fx>= (c-fcntl (if (null fh) -1 (w/sessionhandle-dir-fd fh)) 1 0) 0) t "parent dir descriptor stays open"))
+                                   (n (chk n (fx>= (c-fcntl (if (null fh) -1 (w/sessionhandle-lock-fd fh)) 1 0) 0) t "parent lock descriptor stays open"))
+                                   (n (chk n (removed-p fh) t "parent removes its own session")))
+                              n))
+                           ((fx= fpid 0)
+                            (let ((r (if (null fh) (cons 'ok t) (w/remove-dir fh))))
+                              (c-exit-now (if (and (eq (car r) 'err) (s/contains (cdr r) "another process")) 0 1)) n))
+                           (t (chk n t nil "fork for the child check"))))
+                      ;; Concurrent starts: a pipe releases the child at the same
+                      ;; moment the parent begins, and both processes run 110
+                      ;; creations in one base with no delay between them.
+                      (cbase (cat root "/concurrent"))
+                      (d3 (mk700 cbase))
+                      (pipe-buf (ffi-alloc-buf 8))
+                      (d4 (c-pipe pipe-buf))
+                      (rd (ffi-read-i32 pipe-buf 0))
+                      (wr (ffi-read-i32 pipe-buf 4))
+                      (cpid (c-fork))
+                      (n (cond
+                           ((fx> cpid 0)
+                            (let* ((d5 (c-close rd))
+                                   (d6 (c-write wr pipe-buf 1))
+                                   (d7 (c-close wr))
+                                   (own (stress-own cbase 110))
+                                   (code (wait-code cpid))
+                                   (n (chk n own 110 "parent starts 110 concurrent sessions"))
+                                   (n (chk n code 0 "child starts 110 concurrent sessions"))
+                                   (fd (c-open cbase (w/dir-read-flags (a64-p?)) 0))
+                                   (dir (if (fx< fd 0) 0 (c-fdopendir fd)))
+                                   (left (if (ffi-ptr-null? dir) -1 (count-list dir 0)))
+                                   (d8 (if (ffi-ptr-null? dir) -1 (c-closedir dir)))
+                                   (n (chk n left 0 "concurrent stress leaves the base empty")))
+                              n))
+                           ((fx= cpid 0)
+                            (progn (c-close wr)
+                                   (c-read rd pipe-buf 1)
+                                   (c-close rd)
+                                   (c-exit-now (if (fx= (stress-own cbase 110) 110) 0 1))
+                                   n))
+                           (t (chk n t nil "fork for the concurrent check")))))
+                 (progn (ffi-free-buf pipe-buf 8) n))))))
+    (progn (print (cat (if (fx= (at n 1) 0) "[PASS]" "[FAIL]") " p1_session_dir: "
+                       (str (at n 0)) " checks passed, " (str (at n 2)) " skipped, "
+                       (str (at n 1)) " failed"))
+           (if (fx= (at n 1) 0) 0 1))))
