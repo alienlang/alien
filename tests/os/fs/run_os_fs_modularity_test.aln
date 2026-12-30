@@ -1665,6 +1665,7 @@
       (s/starts-with p "tools/ir_verify/")
       (equal p "tools/xa_ir_verify.aln")
       (s/starts-with p "tools/eval/")
+      (equal p "tools/common/xa_scope_scan.aln")
       (s/starts-with p "tools/lean/")
       (s/starts-with p "tools/verify/")
       (equal p "bench/verify/AlienPrelude.lean")))
@@ -2876,6 +2877,7 @@ R=1
                         (ga/crypto-owned-path-p "lib/pki_mods/x509_verify.aln")
                         (alienfs-compiler-freeze-path-p "src/xa_air_rt_w1_data_aead.aln")
                         (alienfs-compiler-freeze-path-p "src/xa_comp_mod_tramp.aln")
+                        (alienfs-compiler-freeze-path-p "tools/common/xa_scope_scan.aln")
                         (mixed-crypto-fail-p "examples/alien_os/smp_net_x64/server_fs.aln"
                           (list "lib/pki_mods/x509.aln" "tests/crypto_test.aln" "tests/x509_test.aln" "bench/crypto/run.aln"
                                 "src/xa_comp_aead_x64.aln" "src/xa_air_rt_w1_data_str.aln" "tests/acr/t64_acr_quic_pq_hw_aead.aln"
