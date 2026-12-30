@@ -1,0 +1,500 @@
+;;; tests/ml/rt_aln/ffi/p3_sdk_metal_vulkan_abi_test.aln -- The retained Metal and Vulkan adapters, bound from Alien.
+;;; Run it from the repository root; the rt_aln section of tests/ml/run_ml_tests.aln also finds it:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --link-lib dl --link-lib pthread --link-lib m \
+;;;     --link-exe BIN --file tests/ml/rt_aln/ffi/p3_sdk_metal_vulkan_abi_test.aln && BIN
+;;; This source is both the suite and its mock adapter library. The suite compiles itself again with --lib and
+;;; --link-shared, where the export-c rows below become a recording DSO with the exact C signature of every
+;;; rt_metal_* and rt_vulkan_* function, then loads that DSO through ffi.sdk_metal_vulkan_abi and calls all 62
+;;; wrappers with values chosen to distinguish neighbouring arguments where their types permit. Each call
+;;; checks the result and the words the DSO received, which catches swapped pairs and misplaced floats in the
+;;; tested calls; small dimensions can't prove register width, so widths rest on the explicit C types that
+;;; both signature tables carry. Alien reserves
+;;; rt_ for its own runtime, so the mock exports mock_* names and sdk-load-with maps them onto the exact names
+;;; the bridge asks for; a separate path load of the same DSO proves those requested names really are rt_*.
+;;; Set ALIEN_SDK_TEST_MODE to os, o1 or gc64 to build the mock in the caller's mode. No GPU is needed, and the
+;;; suite compiles no C of its own.
+
+(import ffi.sdk_metal_vulkan_abi :as sdk)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-close "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+;; Fixture state lives in one test-owned buffer, because Alien has no mutable globals for a DSO to keep.
+;; The suite publishes its address in the environment before dlopen: words 0/8/16 hold the call count, last
+;; row and a forced status, recorded arguments start at 128, per-row counts at 512, text scratch at 2048,
+;; the mock context at 4096 and the caller's own buffers at 8192.
+(def- state () -> int !ffi
+  (let ((p (c-getenv "ALIEN_SDK_MOCK_STATE"))) (if (= p 0) 0 (or (s/parse-int-strict (ffi-read-cstr p 32)) 0))))
+;; A small exact integer as i64, for statuses and indexes that came back through memory.
+(def- fx ((x int)) -> i64 (if (fixnump x) x 0))
+;; One state word by byte offset.
+(def- word ((off i64)) -> int !ffi (ffi-read-i64 (state) off))
+;; Stores one state word.
+(def- word! ((off i64) (v int)) -> nil !ffi (ffi-write-i64 (state) off v))
+;; The mock context both backends hand back from init.
+(def- mock-ctx () -> int !ffi (+ (state) 4096))
+;; Writes NUL-terminated text at p and answers p, for names and error strings the bridge copies out.
+(def- text! ((p int) (v str)) -> int !ffi
+  (ffi-write-bytes p (len v) v) (ffi-write-u8 p (len v) 0) p)
+;; Records one call: counts it, remembers the row, and stores every argument as a u64 word after clearing
+;; the sixteen slots, so stale words from a wider call can't satisfy a narrower one.
+(def- record! ((id i64) (args (list int))) -> nil !ffi
+  (word! 0 (+ (word 0) 1)) (word! 8 id) (word! (+ 512 (* id 8)) (+ (word (+ 512 (* id 8))) 1))
+  (ffi-memset (+ (state) 128) 0 128) (record-args! 128 args))
+;; The argument words of record!, in C order.
+(def- record-args! ((off i64) (args (list int))) -> nil !ffi
+  (if (null args) nil (progn (word! off (car args)) (record-args! (fx+ off 8) (cdr args)))))
+
+;; Fills RtMetalInfo with distinguishable values, including a simdgroup pair a swapped decode would flip.
+(def- fill-metal-info! ((p int)) -> i64 !ffi
+  (ffi-memset p 0 208) (text! p "Mock Metal")
+  (each-word! p '((128 4294967296) (144 7) (152 12345) (160 3) (168 4096) (176 11) (184 13) (192 17)))
+  (ffi-write-u8 p 136 1) (ffi-write-u8 p 137 1) (ffi-write-u8 p 200 1) 0)
+;; Fills RtVulkanInfo at the offsets rt_vulkan_ops.c asserts.
+(def- fill-vulkan-info! ((p int)) -> i64 !ffi
+  (ffi-memset p 0 440) (text! p "Mock Vulkan") (text! (+ p 256) "mock-loader.so")
+  (each-word! p '((400 2147483648) (416 9) (424 23456) (432 19)))
+  (ffi-write-i32 p 384 4198400) (ffi-write-i32 p 388 4318) (ffi-write-i32 p 392 4660) (ffi-write-i32 p 396 2)
+  (ffi-write-u8 p 408 1) 0)
+;; Writes (offset u64) rows into a struct the caller owns.
+(def- each-word! ((p int) (rows (list (list int)))) -> nil !ffi
+  (if (null rows) nil
+    (progn (ffi-write-u64 p (car (car rows)) (nth 1 (car rows))) (each-word! p (cdr rows)))))
+;; Status result by mock kind. A forced status wins before any output is written, which is how the suite
+;; checks passthrough and the bridge's folding of a code nobody defined.
+(def- mock-status ((kind i64) (args (list int))) -> i64 !ffi
+  (cond ((not (= (word 16) 0)) (fx (word 16)))
+        ((or (fx= kind 1) (fx= kind 2))
+         (let ((err (nth (if (fx= kind 1) 1 2) args)) (sz (nth (if (fx= kind 1) 2 3) args)))
+           (ffi-write-i64 (car args) 0 (mock-ctx))
+           (if (and (not (= err 0)) (> sz 0)) (ffi-write-u8 err 0 0) nil) 0))
+        ((fx= kind 3) (ffi-write-u64 (nth 2 args) 0 8199) 0)
+        ((fx= kind 4) (fill-metal-info! (nth 1 args)))
+        ((fx= kind 5) (fill-vulkan-info! (nth 1 args)))
+        (t 0)))
+;; Pointer or text result, where strings live in state scratch the suite frees with everything else.
+(def- mock-ptr ((kind i64) (args (list int))) -> int !ffi
+  (cond ((fx= kind 6) (text! (+ (state) 2048) "mock Metal error"))
+        ((fx= kind 7) (text! (+ (state) 2048) "mock Vulkan error"))
+        ((fx= kind 8)
+         (let ((i (fx (car args))))
+           (if (and (fx>= i 0) (fx< i 15)) (text! (+ (state) 2048) (nth i (sdk/sdk-vulkan-kernel-names))) 0)))
+        ((fx= kind 9)
+         (if (= (nth 2 args) 0) nil (ffi-write-u64 (nth 2 args) 0 1234)) (+ (state) 6000))
+        (t 0)))
+;; Bool result; the id guard runs the real unsigned comparisons instead of answering blindly.
+(def- mock-bool ((kind i64) (args (list int))) -> bool !ffi
+  (if (fx= kind 10)
+    (sdk/sdk-metal-embed-ids-ok (car args) (fx (nth 1 args)) (fx (nth 2 args)) (fx (nth 3 args))) t))
+;; Compile-time form mapping for the mock table.
+(def- mf (f xs acc) (if (null xs) (reverse acc) (mf f (cdr xs) (cons (f (car xs)) acc))))
+;; Alien type behind one C type in a mock row.
+(def- mock-ty (t)
+  (cond ((or (eq t 'u32) (eq t 'i32)) 'i64) ((eq t 'bool) 'bool) ((eq t 'f32) 'f64) (t 'int)))
+;; One argument as the u64 word the suite compares, with floats kept as their exact f32 bits.
+(def- mock-word (a)
+  (cond ((eq (cadr a) 'bool) `(if ,(car a) 1 0)) ((eq (cadr a) 'f32) `(f64->f32-bits ,(car a))) (t (car a))))
+;; Mock kind as a small integer, since symbols don't belong in a leaf export's data.
+(def- mock-code (k)
+  (cond ((eq k 'init) 1) ((eq k 'init-ex) 2) ((eq k 'alloc) 3) ((eq k 'info-m) 4) ((eq k 'info-v) 5)
+        ((eq k 'err-m) 6) ((eq k 'err-v) 7) ((eq k 'kname) 8) ((eq k 'contents) 9) ((eq k 'ids) 10) (t 0)))
+;; One recording export in C types, independent of the bridge's tags; status kinds honor a forced status
+;; before writing outputs, while pointer and text results don't consult it.
+(defmacro mock-op (id cname fn ret kind args)
+  (let ((body (cond ((eq ret 'st) `(mock-status ,(mock-code kind) mock-args)) ((eq ret 'bool) `(and (fx= (mock-status 0 mock-args) 0) (mock-bool ,(mock-code kind) mock-args)))
+                    ((eq ret 'void) `(progn (mock-status 0 mock-args) nil)) ((eq ret 'u64) `(+ ,(if (eq kind 'active-m) 7 9) (mock-status 0 mock-args)))
+                    (t `(mock-ptr ,(mock-code kind) mock-args)))))
+    `(progn
+       (def- ,fn (,@(mf (lambda (a) (list (car a) (mock-ty (cadr a)))) args nil))
+         -> ,(cond ((eq ret 'st) 'i64) ((eq ret 'bool) 'bool) ((eq ret 'void) 'nil) (t 'int)) !ffi
+         (let ((mock-args (list ,@(mf mock-word args nil)))) (record! ,id mock-args) ,body))
+       (export-c ,cname ,fn ,args -> ,(cond ((eq ret 'st) 'i32) ((eq ret 'u64) 'u64)
+                                            ((or (eq ret 'ptr) (eq ret 'str)) 'c-ptr) (t ret))))))
+
+(mock-op 0 "mock_metal_is_available" mock-metal-is-available bool bool ())
+(mock-op 1 "mock_metal_init" mock-metal-init st init ((out c-ptr) (err c-ptr) (errsz u64)))
+(mock-op 2 "mock_metal_destroy" mock-metal-destroy void void ((ctx c-ptr)))
+(mock-op 3 "mock_metal_info" mock-metal-info st info-m ((ctx c-ptr) (out c-ptr)))
+(mock-op 4 "mock_metal_sync" mock-metal-sync st st ((ctx c-ptr)))
+(mock-op 5 "mock_metal_last_error" mock-metal-last-error str err-m ((ctx c-ptr)))
+(mock-op 6 "mock_metal_active_handles" mock-metal-active-handles u64 active-m ((ctx c-ptr)))
+(mock-op 7 "mock_metal_alloc" mock-metal-alloc st alloc ((ctx c-ptr) (nbytes u64) (out c-ptr)))
+(mock-op 8 "mock_metal_free" mock-metal-free st st ((ctx c-ptr) (handle u64)))
+(mock-op 9 "mock_metal_upload" mock-metal-upload st st ((ctx c-ptr) (handle u64) (buf c-ptr) (nbytes u64)))
+(mock-op 10 "mock_metal_download" mock-metal-download st st ((ctx c-ptr) (handle u64) (buf c-ptr) (nbytes u64)))
+(mock-op 11 "mock_metal_pool_trim" mock-metal-pool-trim st st ((ctx c-ptr)))
+(mock-op 12 "mock_metal_gemm_f32" mock-metal-gemm-f32 st st ((ctx c-ptr) (a u64) (b u64) (o u64) (m u32) (n u32) (k u32) (ta bool) (tb bool)))
+(mock-op 13 "mock_metal_gemm_f16" mock-metal-gemm-f16 st st ((ctx c-ptr) (a u64) (b u64) (o u64) (m u32) (n u32) (k u32) (ta bool) (tb bool)))
+(mock-op 14 "mock_metal_gemv_f32" mock-metal-gemv-f32 st st ((ctx c-ptr) (a u64) (b u64) (y u64) (n u32) (k u32) (tb bool)))
+(mock-op 15 "mock_metal_gemv_f16" mock-metal-gemv-f16 st st ((ctx c-ptr) (a u64) (b u64) (y u64) (n u32) (k u32) (tb bool)))
+(mock-op 16 "mock_metal_q8_0_gemv" mock-metal-q8-0-gemv st st ((ctx c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32)))
+(mock-op 17 "mock_metal_q4_g32_gemv" mock-metal-q4-g32-gemv st st ((ctx c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32) (group u32)))
+(mock-op 18 "mock_metal_rmsnorm_f32" mock-metal-rmsnorm-f32 st st ((ctx c-ptr) (x u64) (w u64) (y u64) (rows u32) (dim u32) (eps f32)))
+(mock-op 19 "mock_metal_rope_f32" mock-metal-rope-f32 st st ((ctx c-ptr) (x u64) (cos u64) (sin u64) (y u64) (rows u32) (s u32) (dim u32) (bwd bool)))
+(mock-op 20 "mock_metal_softmax_f32" mock-metal-softmax-f32 st st ((ctx c-ptr) (x u64) (y u64) (rows u32) (dim u32)))
+(mock-op 21 "mock_metal_causal_sdpa_f32" mock-metal-causal-sdpa-f32 st st ((ctx c-ptr) (q u64) (k u64) (v u64) (o u64) (bb u32) (hh u32) (hkv u32) (sq u32) (sk u32) (dim u32) (scale f32) (causal bool)))
+(mock-op 22 "mock_metal_swiglu_f32" mock-metal-swiglu-f32 st st ((ctx c-ptr) (g u64) (u u64) (o u64) (n u32)))
+(mock-op 23 "mock_metal_rope_ex_f32" mock-metal-rope-ex-f32 st st ((ctx c-ptr) (x u64) (cos u64) (sin u64) (y u64) (rows u32) (s u32) (dim u32) (pos u32) (bwd bool)))
+(mock-op 24 "mock_metal_sdpa_strided_f32" mock-metal-sdpa-strided-f32 st st ((ctx c-ptr) (q u64) (k u64) (v u64) (o u64) (bb u32) (hh u32) (hkv u32) (sq u32) (sk u32) (skc u32) (dim u32) (scale f32) (causal bool)))
+(mock-op 25 "mock_metal_add_f32" mock-metal-add-f32 st st ((ctx c-ptr) (a u64) (b u64) (o u64) (n u32)))
+(mock-op 26 "mock_metal_embed_f32" mock-metal-embed-f32 st st ((ctx c-ptr) (table u64) (ids u64) (o u64) (cnt u32) (dim u32) (v u32) (kind i32)))
+(mock-op 27 "mock_metal_cast_f32_to_f16" mock-metal-cast-f32-to-f16 st st ((ctx c-ptr) (x u64) (y u64) (n u32)))
+(mock-op 28 "mock_metal_cast_f16_to_f32" mock-metal-cast-f16-to-f32 st st ((ctx c-ptr) (x u64) (y u64) (n u32)))
+(mock-op 29 "mock_metal_copy_strided_f32" mock-metal-copy-strided-f32 st st ((ctx c-ptr) (src u64) (dst u64) (desc c-ptr)))
+(mock-op 30 "mock_metal_set_simdgroup" mock-metal-set-simdgroup st st ((ctx c-ptr) (enable bool)))
+(mock-op 31 "mock_metal_simdgroup_active" mock-metal-simdgroup-active bool bool ((ctx c-ptr)))
+(mock-op 32 "mock_metal_set_sdpa_split" mock-metal-set-sdpa-split st st ((ctx c-ptr) (split u32)))
+(mock-op 33 "mock_metal_buffer_contents" mock-metal-buffer-contents ptr contents ((ctx c-ptr) (handle u64) (out c-ptr)))
+(mock-op 34 "mock_vulkan_is_available" mock-vulkan-is-available bool bool ())
+(mock-op 35 "mock_vulkan_init" mock-vulkan-init st init ((out c-ptr) (err c-ptr) (errsz u64)))
+(mock-op 36 "mock_vulkan_init_ex" mock-vulkan-init-ex st init-ex ((out c-ptr) (path c-ptr) (err c-ptr) (errsz u64)))
+(mock-op 37 "mock_vulkan_destroy" mock-vulkan-destroy void void ((ctx c-ptr)))
+(mock-op 38 "mock_vulkan_info" mock-vulkan-info st info-v ((ctx c-ptr) (out c-ptr)))
+(mock-op 39 "mock_vulkan_last_error" mock-vulkan-last-error str err-v ((ctx c-ptr)))
+(mock-op 40 "mock_vulkan_active_handles" mock-vulkan-active-handles u64 active-v ((ctx c-ptr)))
+(mock-op 41 "mock_vulkan_kernel_name" mock-vulkan-kernel-name str kname ((idx i32)))
+(mock-op 42 "mock_vulkan_alloc" mock-vulkan-alloc st alloc ((ctx c-ptr) (nbytes u64) (out c-ptr)))
+(mock-op 43 "mock_vulkan_free" mock-vulkan-free st st ((ctx c-ptr) (handle u64)))
+(mock-op 44 "mock_vulkan_upload" mock-vulkan-upload st st ((ctx c-ptr) (handle u64) (buf c-ptr) (nbytes u64)))
+(mock-op 45 "mock_vulkan_download" mock-vulkan-download st st ((ctx c-ptr) (handle u64) (buf c-ptr) (nbytes u64)))
+(mock-op 46 "mock_vulkan_add_f32" mock-vulkan-add-f32 st st ((ctx c-ptr) (a u64) (b u64) (o u64) (n u32)))
+(mock-op 47 "mock_vulkan_swiglu_f32" mock-vulkan-swiglu-f32 st st ((ctx c-ptr) (g u64) (u u64) (o u64) (n u32)))
+(mock-op 48 "mock_vulkan_rmsnorm_f32" mock-vulkan-rmsnorm-f32 st st ((ctx c-ptr) (x u64) (w u64) (y u64) (rows u32) (dim u32) (eps f32)))
+(mock-op 49 "mock_vulkan_softmax_f32" mock-vulkan-softmax-f32 st st ((ctx c-ptr) (x u64) (y u64) (rows u32) (dim u32)))
+(mock-op 50 "mock_vulkan_rope_f32" mock-vulkan-rope-f32 st st ((ctx c-ptr) (x u64) (cos u64) (sin u64) (y u64) (rows u32) (s u32) (dim u32) (bwd bool)))
+(mock-op 51 "mock_vulkan_gemm_f32" mock-vulkan-gemm-f32 st st ((ctx c-ptr) (a u64) (b u64) (o u64) (m u32) (n u32) (k u32) (ta bool) (tb bool)))
+(mock-op 52 "mock_vulkan_gemv_f32" mock-vulkan-gemv-f32 st st ((ctx c-ptr) (a u64) (b u64) (y u64) (n u32) (k u32) (tb bool)))
+(mock-op 53 "mock_vulkan_q8_0_gemv" mock-vulkan-q8-0-gemv st st ((ctx c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32)))
+(mock-op 54 "mock_vulkan_embed_f32" mock-vulkan-embed-f32 st st ((ctx c-ptr) (table u64) (ids u64) (o u64) (cnt u32) (dim u32) (v u32) (kind i32)))
+(mock-op 55 "mock_vulkan_q4_g32_gemv" mock-vulkan-q4-g32-gemv st st ((ctx c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32) (group u32)))
+(mock-op 56 "mock_vulkan_sdpa_f32" mock-vulkan-sdpa-f32 st st ((ctx c-ptr) (q u64) (k u64) (v u64) (o u64) (bb u32) (hh u32) (hkv u32) (sq u32) (sk u32) (skc u32) (dim u32) (scale f32) (causal bool)))
+(mock-op 57 "mock_vulkan_cast_f32_to_f16" mock-vulkan-cast-f32-to-f16 st st ((ctx c-ptr) (x u64) (y u64) (n u32)))
+(mock-op 58 "mock_vulkan_cast_f16_to_f32" mock-vulkan-cast-f16-to-f32 st st ((ctx c-ptr) (x u64) (y u64) (n u32)))
+(mock-op 59 "mock_vulkan_copy_strided_f32" mock-vulkan-copy-strided-f32 st st ((ctx c-ptr) (src u64) (dst u64) (desc c-ptr)))
+(mock-op 60 "mock_vulkan_q4_g32_gemm" mock-vulkan-q4-g32-gemm st st ((ctx c-ptr) (a u64) (w u64) (s u64) (o u64) (m u32) (n u32) (k u32) (group u32)))
+(mock-op 61 "mock_vulkan_embed_ids_ok" mock-vulkan-embed-ids-ok bool ids ((ids c-ptr) (cnt u32) (v u32) (kind i32)))
+
+;; One failed check stops the suite with both values, so the broken contract is the one named.
+(def- check! ((label str) (want any) (got any)) -> i64 !io
+  (if (equal want got) 1 (error (cat "[FAIL] " label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+;; The recorded argument words, as many as the call should have sent.
+(def- recorded ((n i64) (i i64) (acc (list int))) -> (list int) !ffi
+  (if (fx>= i n) (reverse acc) (recorded n (fx+ i 1) (cons (word (+ 128 (* i 8))) acc))))
+;; Result, row and arguments of one dispatched call.
+(def- call! ((label str) (want any) (got any) (id i64) (args (list int))) -> i64 (!ffi !io)
+  (+ (check! label want got) (check! (cat label " row") id (word 8))
+     (check! (cat label " arguments") args (recorded (len args) 0 nil))))
+;; Caller buffers at fixed offsets in the state block, shared by both backend sections.
+(defmacro with-buffers (&rest body)
+  `(let* ((b (+ (state) 8192)) (ctx (mock-ctx)) (out b) (minfo (+ b 64)) (vinfo (+ b 320)) (aout (+ b 768))
+          (cout (+ b 784)) (err (+ b 1024)) (desc (+ b 1536)) (ids (+ b 2048)) (host (+ b 2560))
+          (pathp (+ b 3072)))
+     ,@body))
+;; Every Metal wrapper once, in header order, with the RMSNorm weight at zero and neighbouring arguments distinguished.
+(def- metal-calls! ((api sdk/SdkApi)) -> i64 (!ffi !io)
+  (with-buffers (+
+    (call! "rt_metal_is_available" t (sdk/sdk-metal-is-available api) 0 nil)
+    (call! "rt_metal_init" 0 (sdk/sdk-metal-init api out err 128) 1 (list out err 128))
+    (call! "rt_metal_destroy" 0 (sdk/sdk-metal-destroy api ctx) 2 (list ctx))
+    (call! "rt_metal_info" 0 (sdk/sdk-metal-info api ctx minfo) 3 (list ctx minfo))
+    (call! "rt_metal_sync" 0 (sdk/sdk-metal-sync api ctx) 4 (list ctx))
+    (call! "rt_metal_last_error" "mock Metal error" (sdk/sdk-metal-last-error api ctx) 5 (list ctx))
+    (call! "rt_metal_active_handles" 7 (sdk/sdk-metal-active-handles api ctx) 6 (list ctx))
+    (call! "rt_metal_alloc" 0 (sdk/sdk-metal-alloc api ctx 4096 aout) 7 (list ctx 4096 aout))
+    (call! "rt_metal_free" 0 (sdk/sdk-metal-free api ctx 4103) 8 (list ctx 4103))
+    (call! "rt_metal_upload" 0 (sdk/sdk-metal-upload api ctx 4103 host 64) 9 (list ctx 4103 host 64))
+    (call! "rt_metal_download" 0 (sdk/sdk-metal-download api ctx 4103 host 64) 10 (list ctx 4103 host 64))
+    (call! "rt_metal_pool_trim" 0 (sdk/sdk-metal-pool-trim api ctx) 11 (list ctx))
+    (call! "rt_metal_gemm_f32" 0 (sdk/sdk-metal-gemm-f32 api ctx 4103 8200 12295 3 5 7 t nil) 12 (list ctx 4103 8200 12295 3 5 7 1 0))
+    (call! "rt_metal_gemm_f16" 0 (sdk/sdk-metal-gemm-f16 api ctx 4103 8200 12295 3 5 7 t nil) 13 (list ctx 4103 8200 12295 3 5 7 1 0))
+    (call! "rt_metal_gemv_f32" 0 (sdk/sdk-metal-gemv-f32 api ctx 4103 8200 12295 3 5 t) 14 (list ctx 4103 8200 12295 3 5 1))
+    (call! "rt_metal_gemv_f16" 0 (sdk/sdk-metal-gemv-f16 api ctx 4103 8200 12295 3 5 t) 15 (list ctx 4103 8200 12295 3 5 1))
+    (call! "rt_metal_q8_0_gemv" 0 (sdk/sdk-metal-q8-0-gemv api ctx 4103 8200 12295 16390 3 5) 16 (list ctx 4103 8200 12295 16390 3 5))
+    (call! "rt_metal_q4_g32_gemv" 0 (sdk/sdk-metal-q4-g32-gemv api ctx 4103 8200 12295 16390 3 5 32) 17 (list ctx 4103 8200 12295 16390 3 5 32))
+    (call! "rt_metal_rmsnorm_f32" 0 (sdk/sdk-metal-rmsnorm-f32 api ctx 4103 0 8200 3 5 0.00001) 18 (list ctx 4103 0 8200 3 5 (f64->f32-bits 0.00001)))
+    (call! "rt_metal_rope_f32" 0 (sdk/sdk-metal-rope-f32 api ctx 4103 8200 12295 16390 3 5 7 t) 19 (list ctx 4103 8200 12295 16390 3 5 7 1))
+    (call! "rt_metal_softmax_f32" 0 (sdk/sdk-metal-softmax-f32 api ctx 4103 8200 3 5) 20 (list ctx 4103 8200 3 5))
+    (call! "rt_metal_causal_sdpa_f32" 0 (sdk/sdk-metal-causal-sdpa-f32 api ctx 4103 8200 12295 16390 3 5 7 11 13 17 0.125 t) 21 (list ctx 4103 8200 12295 16390 3 5 7 11 13 17 (f64->f32-bits 0.125) 1))
+    (call! "rt_metal_swiglu_f32" 0 (sdk/sdk-metal-swiglu-f32 api ctx 4103 8200 12295 3) 22 (list ctx 4103 8200 12295 3))
+    (call! "rt_metal_rope_ex_f32" 0 (sdk/sdk-metal-rope-ex-f32 api ctx 4103 8200 12295 16390 3 5 7 11 t) 23 (list ctx 4103 8200 12295 16390 3 5 7 11 1))
+    (call! "rt_metal_sdpa_strided_f32" 0 (sdk/sdk-metal-sdpa-strided-f32 api ctx 4103 8200 12295 16390 3 5 7 11 13 17 19 0.125 t) 24 (list ctx 4103 8200 12295 16390 3 5 7 11 13 17 19 (f64->f32-bits 0.125) 1))
+    (call! "rt_metal_add_f32" 0 (sdk/sdk-metal-add-f32 api ctx 4103 8200 12295 3) 25 (list ctx 4103 8200 12295 3))
+    (call! "rt_metal_embed_f32" 0 (sdk/sdk-metal-embed-f32 api ctx 4103 8200 12295 3 5 7 2) 26 (list ctx 4103 8200 12295 3 5 7 2))
+    (call! "rt_metal_cast_f32_to_f16" 0 (sdk/sdk-metal-cast-f32-to-f16 api ctx 4103 8200 3) 27 (list ctx 4103 8200 3))
+    (call! "rt_metal_cast_f16_to_f32" 0 (sdk/sdk-metal-cast-f16-to-f32 api ctx 4103 8200 3) 28 (list ctx 4103 8200 3))
+    (call! "rt_metal_copy_strided_f32" 0 (sdk/sdk-metal-copy-strided-f32 api ctx 4103 8200 desc) 29 (list ctx 4103 8200 desc))
+    (call! "rt_metal_set_simdgroup" 0 (sdk/sdk-metal-set-simdgroup api ctx t) 30 (list ctx 1))
+    (call! "rt_metal_simdgroup_active" t (sdk/sdk-metal-simdgroup-active api ctx) 31 (list ctx))
+    (call! "rt_metal_set_sdpa_split" 0 (sdk/sdk-metal-set-sdpa-split api ctx 2) 32 (list ctx 2))
+    (call! "rt_metal_buffer_contents" (+ (state) 6000) (sdk/sdk-metal-buffer-contents api ctx 4103 cout) 33 (list ctx 4103 cout))
+    )))
+;; Every Vulkan wrapper once, including the loader-path init and the adapter's own kernel name.
+(def- vulkan-calls! ((api sdk/SdkApi)) -> i64 (!ffi !io)
+  (with-buffers (+
+    (call! "rt_vulkan_is_available" t (sdk/sdk-vulkan-is-available api) 34 nil)
+    (call! "rt_vulkan_init" 0 (sdk/sdk-vulkan-init api out err 128) 35 (list out err 128))
+    (call! "rt_vulkan_init_ex" 0 (sdk/sdk-vulkan-init-ex api out pathp err 128) 36 (list out pathp err 128))
+    (call! "rt_vulkan_destroy" 0 (sdk/sdk-vulkan-destroy api ctx) 37 (list ctx))
+    (call! "rt_vulkan_info" 0 (sdk/sdk-vulkan-info api ctx vinfo) 38 (list ctx vinfo))
+    (call! "rt_vulkan_last_error" "mock Vulkan error" (sdk/sdk-vulkan-last-error api ctx) 39 (list ctx))
+    (call! "rt_vulkan_active_handles" 9 (sdk/sdk-vulkan-active-handles api ctx) 40 (list ctx))
+    (call! "rt_vulkan_kernel_name" "alien_vk_q4_g32_gemm" (sdk/sdk-vulkan-kernel-name api 14) 41 (list 14))
+    (call! "rt_vulkan_alloc" 0 (sdk/sdk-vulkan-alloc api ctx 4096 aout) 42 (list ctx 4096 aout))
+    (call! "rt_vulkan_free" 0 (sdk/sdk-vulkan-free api ctx 4103) 43 (list ctx 4103))
+    (call! "rt_vulkan_upload" 0 (sdk/sdk-vulkan-upload api ctx 4103 host 64) 44 (list ctx 4103 host 64))
+    (call! "rt_vulkan_download" 0 (sdk/sdk-vulkan-download api ctx 4103 host 64) 45 (list ctx 4103 host 64))
+    (call! "rt_vulkan_add_f32" 0 (sdk/sdk-vulkan-add-f32 api ctx 4103 8200 12295 3) 46 (list ctx 4103 8200 12295 3))
+    (call! "rt_vulkan_swiglu_f32" 0 (sdk/sdk-vulkan-swiglu-f32 api ctx 4103 8200 12295 3) 47 (list ctx 4103 8200 12295 3))
+    (call! "rt_vulkan_rmsnorm_f32" 0 (sdk/sdk-vulkan-rmsnorm-f32 api ctx 4103 0 8200 3 5 0.00001) 48 (list ctx 4103 0 8200 3 5 (f64->f32-bits 0.00001)))
+    (call! "rt_vulkan_softmax_f32" 0 (sdk/sdk-vulkan-softmax-f32 api ctx 4103 8200 3 5) 49 (list ctx 4103 8200 3 5))
+    (call! "rt_vulkan_rope_f32" 0 (sdk/sdk-vulkan-rope-f32 api ctx 4103 8200 12295 16390 3 5 7 t) 50 (list ctx 4103 8200 12295 16390 3 5 7 1))
+    (call! "rt_vulkan_gemm_f32" 0 (sdk/sdk-vulkan-gemm-f32 api ctx 4103 8200 12295 3 5 7 t nil) 51 (list ctx 4103 8200 12295 3 5 7 1 0))
+    (call! "rt_vulkan_gemv_f32" 0 (sdk/sdk-vulkan-gemv-f32 api ctx 4103 8200 12295 3 5 t) 52 (list ctx 4103 8200 12295 3 5 1))
+    (call! "rt_vulkan_q8_0_gemv" 0 (sdk/sdk-vulkan-q8-0-gemv api ctx 4103 8200 12295 16390 3 5) 53 (list ctx 4103 8200 12295 16390 3 5))
+    (call! "rt_vulkan_embed_f32" 0 (sdk/sdk-vulkan-embed-f32 api ctx 4103 8200 12295 3 5 7 2) 54 (list ctx 4103 8200 12295 3 5 7 2))
+    (call! "rt_vulkan_q4_g32_gemv" 0 (sdk/sdk-vulkan-q4-g32-gemv api ctx 4103 8200 12295 16390 3 5 32) 55 (list ctx 4103 8200 12295 16390 3 5 32))
+    (call! "rt_vulkan_sdpa_f32" 0 (sdk/sdk-vulkan-sdpa-f32 api ctx 4103 8200 12295 16390 3 5 7 11 13 17 19 0.125 t) 56 (list ctx 4103 8200 12295 16390 3 5 7 11 13 17 19 (f64->f32-bits 0.125) 1))
+    (call! "rt_vulkan_cast_f32_to_f16" 0 (sdk/sdk-vulkan-cast-f32-to-f16 api ctx 4103 8200 3) 57 (list ctx 4103 8200 3))
+    (call! "rt_vulkan_cast_f16_to_f32" 0 (sdk/sdk-vulkan-cast-f16-to-f32 api ctx 4103 8200 3) 58 (list ctx 4103 8200 3))
+    (call! "rt_vulkan_copy_strided_f32" 0 (sdk/sdk-vulkan-copy-strided-f32 api ctx 4103 8200 desc) 59 (list ctx 4103 8200 desc))
+    (call! "rt_vulkan_q4_g32_gemm" 0 (sdk/sdk-vulkan-q4-g32-gemm api ctx 4103 8200 12295 16390 3 5 7 32) 60 (list ctx 4103 8200 12295 16390 3 5 7 32))
+    (call! "rt_vulkan_embed_ids_ok" t (sdk/sdk-vulkan-embed-ids-ok api ids 3 5 2) 61 (list ids 3 5 2))
+    )))
+;; The outputs those calls wrote, decoded by the bridge rather than by offsets repeated here.
+(def- outputs! () -> i64 (!ffi !io)
+  (with-buffers
+    (let* ((m (or (sdk/sdk-metal-info-decode minfo) (error "Metal info decode"))) (v (or (sdk/sdk-vulkan-info-decode vinfo) (error "Vulkan info decode"))))
+      (+ (check! "last init wrote the context" ctx (ffi-read-i64 out 0))
+         (check! "last alloc wrote a handle" 8199 (ffi-read-u64 aout 0))
+         (check! "buffer contents size" 1234 (ffi-read-u64 cout 0))
+         (check! "Metal info" (list "Mock Metal" 4294967296 t t 7 12345 3 4096 11 13 17 t nil)
+           (list (sdk/metalinfo-device m) (sdk/metalinfo-max-buffer m) (sdk/metalinfo-unified m)
+                 (sdk/metalinfo-available m) (sdk/metalinfo-active m) (sdk/metalinfo-live m)
+                 (sdk/metalinfo-pool-buffers m) (sdk/metalinfo-pool-bytes m) (sdk/metalinfo-pool-hits m)
+                 (sdk/metalinfo-pool-misses m) (sdk/metalinfo-dispatches m) (sdk/metalinfo-simdgroup-matrix m)
+                 (sdk/metalinfo-simdgroup-enabled m)))
+         (check! "Vulkan info" (list "Mock Vulkan" "mock-loader.so" 4198400 4318 4660 2 2147483648 t 9 23456 19)
+           (list (sdk/vulkaninfo-device v) (sdk/vulkaninfo-loader v) (sdk/vulkaninfo-api-version v)
+                 (sdk/vulkaninfo-vendor v) (sdk/vulkaninfo-device-id v) (sdk/vulkaninfo-device-type v)
+                 (sdk/vulkaninfo-max-range v) (sdk/vulkaninfo-available v) (sdk/vulkaninfo-active v)
+                 (sdk/vulkaninfo-live v) (sdk/vulkaninfo-dispatches v)))
+         (check! "every row ran once in the call tables" 62 (rows-once 0 0))))))
+;; How many of the 62 mock rows ran exactly once.
+(def- rows-once ((i i64) (n i64)) -> i64 !ffi
+  (cond ((fx>= i 62) n) ((= (word (+ 512 (* i 8))) 1) (rows-once (fx+ i 1) (fx+ n 1))) (t (rows-once (fx+ i 1) n))))
+;; Symbol sets against the headers themselves, plus the constants and kernel tables a header-free caller needs.
+(def- headers! () -> i64 (!ffi !io !fs-ro)
+  (let ((mh (read-file "ext/ml/rt_metal_ops.h")) (vh (read-file "ext/ml/rt_vulkan_ops.h"))
+        (sh2 (read-file "ext/ml/rt_vulkan_spirv.h")))
+    (+ (check! "Metal symbol count" 34 (len (sdk/sdk-metal-symbols)))
+       (check! "Vulkan symbol count" 28 (len (sdk/sdk-vulkan-symbols)))
+       (check! "Metal symbols present in header text" 34 (named mh (sdk/sdk-metal-symbols) 0))
+       (check! "Vulkan symbols present in header text" 28 (named vh (sdk/sdk-vulkan-symbols) 0))
+       (check! "Metal first header occurrence arities" '(0 3 1 2 1 1 1 3 2 4 4 1 9 9 7 7 7 8 7 9 5 13 5 10 14 5 8 4 4 4 2 1 2 3) (arities mh (sdk/sdk-metal-symbols) nil))
+       (check! "Vulkan first header occurrence arities" '(0 3 4 1 2 1 1 1 3 2 4 4 5 5 7 5 9 9 7 7 8 8 14 4 4 4 9 4) (arities vh (sdk/sdk-vulkan-symbols) nil))
+       (check! "no duplicate symbols" 62 (distinct (s/sort-strings (append (sdk/sdk-metal-symbols) (sdk/sdk-vulkan-symbols))) 0))
+       (check! "statuses" '(0 -1 -2 -3 -4 -5 -6 -7) (pair-vals (sdk/sdk-statuses) nil))
+       (check! "dtypes and ids" '((0 1 2 3 4) (0 1 2))
+         (list (pair-vals (sdk/sdk-metal-dtypes) nil) (pair-vals (sdk/sdk-id-kinds) nil)))
+       (check! "limits and sizes" '(4294966783 2147483647 208 440 64)
+         (list (sdk/sdk-metal-max-dim) (sdk/sdk-vulkan-max-elems) (sdk/sdk-metal-info-bytes)
+               (sdk/sdk-vulkan-info-bytes) (sdk/sdk-copy3d-bytes)))
+       (check! "kernel counts and Metal name bounds" '(18 16 15 "alien_gemm_f16_sg" "")
+         (list (sdk/sdk-metal-kernel-count) (sdk/sdk-metal-base-kernel-count) (sdk/sdk-vulkan-kernel-count)
+               (sdk/sdk-metal-kernel-name 17) (sdk/sdk-metal-kernel-name 18)))
+       (check! "SPIR-V sdpa row" '("alien_vk_sdpa_f32" 4 -1 10 256 64 1) (sdk/sdk-spv-kernel-info 10))
+       (check! "SPIR-V gemm row" '("alien_vk_gemm_f32" 3 -1 5 0 16 16) (sdk/sdk-spv-kernel-info 5))
+       (check! "SPIR-V row outside" nil (sdk/sdk-spv-kernel-info 15))
+       (check! "SPIR-V magic in header" t (s/contains sh2 "0x07230203"))
+       (check! "handle shape" '(t nil nil 7 1)
+         (list (sdk/sdk-handle-valid? 4103) (sdk/sdk-handle-valid? 4095)
+               (sdk/sdk-handle-valid? 1152921504606846976) (sdk/sdk-handle-slot 4103)
+               (sdk/sdk-handle-generation 4103))))))
+;; How many symbols appear in the header text followed by an opening parenthesis.
+(def- named ((h str) (names (list str)) (n i64)) -> i64
+  (if (null names) n (named h (cdr names) (if (s/contains h (cat (car names) "(")) (fx+ n 1) n))))
+;; Argument count at each symbol's first header occurrence, where (void) is zero and commas separate the rest.
+(def- arities ((h str) (names (list str)) (acc (list i64))) -> (list i64)
+  (if (null names) (reverse acc)
+    (let* ((i (string-find h (cat (car names) "(") 0)) (j (string-find h ")" i)) (s (sub h i j)))
+      (arities h (cdr names) (cons (if (s/ends-with s "(void") 0 (fx+ (commas s 0 0) 1)) acc)))))
+;; Commas in a prototype's argument list.
+(def- commas ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i (len s)) n (commas s (fx+ i 1) (if (fx= (byte s i) 44) (fx+ n 1) n))))
+;; Distinct names in a sorted list, so a repeated symbol can't hide behind the total count.
+(def- distinct ((xs (list str)) (n i64)) -> i64
+  (cond ((null xs) n) ((and (not (null (cdr xs))) (equal (car xs) (car (cdr xs)))) (distinct (cdr xs) n))
+        (t (distinct (cdr xs) (fx+ n 1)))))
+;; Values of a name table, in order.
+(def- pair-vals ((xs (list (pair str i64))) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (pair-vals (cdr xs) (cons (cdr (car xs)) acc))))
+;; Descriptor packing and the three header inlines, at their boundaries rather than in the middle.
+(def- inlines! () -> i64 (!ffi !io)
+  (with-buffers
+    (ffi-memset desc 165 64)
+    (let ((bad (+ (check! "descriptor overflow refused" -7
+                    (sdk/sdk-copy3d-write! desc (list 4294967296 1 1 0 0 0 0 0 0)))
+                  (check! "refusal left the first descriptor byte" 165 (ffi-read-u8 desc 0))
+                  (check! "descriptor shape refused" -2 (sdk/sdk-copy3d-write! desc '(1 2 3)))
+                  (check! "descriptor NULL" -2 (sdk/sdk-copy3d-write! 0 '(1 1 1 0 0 0 0 0 0))))))
+      (+ bad (check! "descriptor write" 0 (sdk/sdk-copy3d-write! desc (list 2 3 4 1 20 6 2 30 8)))
+         (check! "descriptor padding" 0 (ffi-read-u32 desc 12))
+         (check! "descriptor round trip" '(2 3 4 1 20 6 2 30 8) (sdk/sdk-copy3d-read desc))
+         (check! "copy inside both" 0 (sdk/sdk-metal-copy3d-check desc 100 100))
+         (check! "copy source short" -2 (sdk/sdk-metal-copy3d-check desc 36 100))
+         (check! "copy destination short" -2 (sdk/sdk-metal-copy3d-check desc 100 50))
+         (check! "auto split" '(4 4 2 1 0)
+           (list (sdk/sdk-metal-sdpa-auto-split 0 0) (sdk/sdk-metal-sdpa-auto-split 318 1)
+                 (sdk/sdk-metal-sdpa-auto-split 320 1) (sdk/sdk-metal-sdpa-auto-split 640 1)
+                 (sdk/sdk-metal-sdpa-auto-split -1 1)))
+         (copy-cases! desc) (id-cases! ids)))))
+;; Copy no-op, cap, u64 overflow and both overlap rules, each through a freshly packed descriptor.
+(def- copy-cases! ((d int)) -> i64 (!ffi !io)
+  (+ (copy-case! d "zero dimension before cap" (list 0 4294967295 1 0 0 0 0 0 0) 0)
+     (copy-case! d "dimension cap" (list 4294966784 1 1 0 0 0 0 0 0) -7)
+     (copy-case! d "stride overflow" (list 3 1 1 0 18446744073709551615 0 0 0 0) -7)
+     (copy-case! d "overlapping rows" (list 1 2 4 0 0 4 0 0 3) -2)
+     (copy-case! d "overlapping planes" (list 2 2 4 0 8 4 0 7 4) -2)
+     (check! "copy NULL descriptor" -2 (sdk/sdk-metal-copy3d-check 0 10 10))))
+;; One packed descriptor checked against generous extents.
+(def- copy-case! ((d int) (label str) (vals (list int)) (want i64)) -> i64 (!ffi !io)
+  (sdk/sdk-copy3d-write! d vals) (check! label want (sdk/sdk-metal-copy3d-check d 1000 1000)))
+;; Token ids in all three kinds, with negatives, the i32 cap, NULL and a bad kind.
+(def- id-cases! ((p int)) -> i64 (!ffi !io)
+  (ffi-write-i64 p 0 0) (ffi-write-i64 p 8 4) (ffi-write-i64 p 16 2)
+  (ffi-write-i32 p 64 0) (ffi-write-i32 p 68 -1)
+  (+ (check! "i64 ids" t (sdk/sdk-metal-embed-ids-ok p 3 5 2))
+     (check! "i64 id at vocabulary" nil (sdk/sdk-metal-embed-ids-ok p 3 4 2))
+     (check! "negative i32 id" nil (sdk/sdk-metal-embed-ids-ok (+ p 64) 2 4294967295 1))
+     (check! "u32 id at vocabulary" nil (sdk/sdk-metal-embed-ids-ok (+ p 64) 2 4294967295 0))
+     (check! "zero ids need nothing" t (sdk/sdk-metal-embed-ids-ok 0 0 0 99))
+     (check! "NULL ids" nil (sdk/sdk-metal-embed-ids-ok 0 1 5 0))
+     (check! "bad id kind" nil (sdk/sdk-metal-embed-ids-ok p 1 5 3))))
+;; One allocation refusal, with the caller output cell prefilled so any bridge write on the refusal path
+;; shows up; the NULL-output rows use the same cell as a witness even though they pass 0 instead.
+(def- sentinel! ((cell int)) -> nil !ffi (ffi-write-u64 cell 0 777))
+;; The caller output cell after a refusal.
+(def- sentinel ((cell int)) -> int !ffi (ffi-read-u64 cell 0))
+(defmacro alloc-refusal! (label want cell call)
+  `(progn (sentinel! ,cell)
+          (let ((rc ,call))
+            (+ (check! ,label ,want rc)
+               (check! (cat ,label " left the output untouched") 777 (sentinel ,cell))))))
+;; One delegated call, where the DSO call count proves the bridge really dispatched it.
+(defmacro dispatched! (label want call)
+  `(let* ((before (word 0)) (rc ,call))
+     (+ (check! ,label ,want rc)
+        (check! (cat ,label " dispatched once") (+ before 1) (word 0)))))
+;; Unbound APIs fail closed by return type, and loading refuses emptiness, absence and partial libraries.
+(def- loading! ((so str)) -> i64 (!ffi !io)
+  (with-buffers (let ((m (sdk/sdk-metal-null-api)) (v (sdk/sdk-vulkan-null-api)))
+    (+ (check! "unbound Vulkan free beats NULL context" -1 (sdk/sdk-vulkan-free v 0 4103))
+       (alloc-refusal! "unbound Metal alloc beats NULL arguments" -1 aout (sdk/sdk-metal-alloc m 0 0 0))
+       (check! "unbound Vulkan info beats NULL arguments" -1 (sdk/sdk-vulkan-info v 0 0))
+       (check! "unbound status" '(-1 -1 -1) (list (sdk/sdk-metal-sync m 123) (sdk/sdk-metal-destroy m 123)
+                                                    (sdk/sdk-vulkan-add-f32 v 123 4103 8200 12295 3)))
+       (check! "unbound values" '(nil nil "" 0 0)
+         (list (sdk/sdk-metal-is-available m) (sdk/sdk-vulkan-is-available v) (sdk/sdk-metal-last-error m 123)
+               (sdk/sdk-vulkan-active-handles v 123) (sdk/sdk-metal-buffer-contents m 123 4103 0)))
+       (check! "empty path" 'err (car (sdk/sdk-metal-load-path! "")))
+       (check! "missing library" 'err (car (sdk/sdk-vulkan-load-path! (cat so ".absent"))))
+       (check! "path load names a missing rt symbol" t
+         (s/contains (cdr (sdk/sdk-metal-load-path! so)) "rt_metal_is_available"))
+       (check! "unknown backend" 'err (car (sdk/sdk-load-with 7 (lambda (n) 1) 0 nil)))
+       (check! "null unload" 0 (sdk/sdk-unload! m))))))
+;; Refusals that must never reach the DSO, with the call count as the witness, plus delegated and forced cases.
+(def- refusals! ((m sdk/SdkApi) (v sdk/SdkApi)) -> i64 (!ffi !io)
+  (with-buffers
+    (let* ((before (word 0))
+           (n (+ (check! "wrong backend" -1 (sdk/sdk-vulkan-add-f32 m ctx 4103 8200 12295 3))
+                 (check! "NULL context op" -6 (sdk/sdk-metal-add-f32 m 0 4103 8200 12295 3))
+                 (check! "NULL context info" -2 (sdk/sdk-vulkan-info v 0 vinfo))
+                 (alloc-refusal! "Metal NULL context alloc" -2 aout (sdk/sdk-metal-alloc m 0 64 aout))
+                 (alloc-refusal! "Vulkan NULL context alloc" -2 aout (sdk/sdk-vulkan-alloc v 0 64 aout))
+                 (alloc-refusal! "Metal NULL output" -2 aout (sdk/sdk-metal-alloc m ctx 64 0))
+                 (alloc-refusal! "Vulkan NULL output" -2 aout (sdk/sdk-vulkan-alloc v ctx 64 0))
+                 (alloc-refusal! "wrong-backend Vulkan alloc" -1 aout (sdk/sdk-vulkan-alloc m ctx 64 aout))
+                 (alloc-refusal! "wrong-backend Metal alloc" -1 aout (sdk/sdk-metal-alloc v ctx 64 aout))
+                 (check! "zero handle" -6 (sdk/sdk-metal-free m ctx 0))
+                 (check! "generation-zero handle" -6 (sdk/sdk-vulkan-free v ctx 4095))
+                 (check! "forged handle" -6 (sdk/sdk-metal-free m ctx 1152921504606846976))
+                 (check! "negative dimension" -2 (sdk/sdk-metal-add-f32 m ctx 4103 8200 12295 -1))
+                 (check! "dimension past u32" -7 (sdk/sdk-vulkan-add-f32 v ctx 4103 8200 12295 4294967296))
+                 (alloc-refusal! "Metal negative size" -2 aout (sdk/sdk-metal-alloc m ctx -1 aout))
+                 (alloc-refusal! "Vulkan negative size" -2 aout (sdk/sdk-vulkan-alloc v ctx -1 aout))
+                 (alloc-refusal! "Metal size past u64" -7 aout (sdk/sdk-metal-alloc m ctx 18446744073709551616 aout))
+                 (alloc-refusal! "Vulkan size past u64" -7 aout (sdk/sdk-vulkan-alloc v ctx 18446744073709551616 aout))
+                 (check! "negative pointer" -2 (sdk/sdk-metal-upload m ctx 4103 -8 64))
+                 (check! "enum past int" -2 (sdk/sdk-metal-embed-f32 m ctx 4103 8200 12295 1 2 3 2147483648))
+                 (check! "nothing dispatched" before (word 0)))))
+      (word! 16 -3) (ffi-write-u64 aout 0 777)
+      (let ((f (+ (check! "mock status passes through" -3 (sdk/sdk-metal-alloc m ctx 64 aout))
+                  (check! "forced mock alloc failure left the sentinel" 777 (ffi-read-u64 aout 0)))))
+        (word! 16 77)
+        (let ((g (check! "undefined status becomes exec" -5 (sdk/sdk-metal-sync m ctx))))
+          (word! 16 0)
+          (+ n f g (dispatched! "no-op shape still delegates" 0 (sdk/sdk-metal-gemm-f32 m ctx 4103 8200 12295 0 4294967295 7 t nil))
+             (dispatched! "kernel name outside" "" (sdk/sdk-vulkan-kernel-name v 15))
+             (dispatched! "NULL upload at zero bytes delegates" 0 (sdk/sdk-vulkan-upload v ctx 4103 0 0))))))))
+;; Compiler mode of the mock, matching the caller when the runner says which mode that was.
+(def- mock-mode () -> (list str) !exec
+  (let ((m (sh/getenv-or "ALIEN_SDK_TEST_MODE" "o2")))
+    (cond ((equal m "os") '("-Os")) ((equal m "o1") '("-O1")) ((equal m "gc64") '("-O1" "--gc-size" "65536"))
+          ((equal m "o2") '("-O2")) (t (error "ALIEN_SDK_TEST_MODE must be os, o1, gc64 or o2")))))
+;; Runs one tool and keeps its diagnostics when it fails.
+(def- run-tool! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat (string-join argv " ") "\n" (at r 1) "\n" (at r 2))))))
+;; A lookup that maps the bridge's exact rt_* names onto the mock's exports, optionally dropping one symbol.
+(defmacro lookup (lib drop)
+  `(lambda (name) (if (equal name ,drop) 0 (c-sym ,lib (cat "mock_" (sub name 3 (len name)))))))
+;; Unwraps a loaded API or fails with the loader's message.
+(def- must-api ((r (pair sym any))) -> sdk/SdkApi
+  (if (eq (car r) 'ok) (cdr r) (error (cat "[FAIL] load mock: " (cdr r)))))
+;; Calls one lifecycle export of the mock DSO by name.
+(def- lifecycle! ((lib int) (name str)) -> i64 !ffi
+  (let ((p (c-sym lib name))) (if (= p 0) -99 (call-c-fn (c-fn () -> i32) p))))
+;; Builds the mock, runs every section against it, then shuts the DSO down and frees the state it recorded in.
+(def- run! ((tmp str)) -> i64 (!ffi !io !exec !fs-ro)
+  (let* ((so (sh/path-join tmp "libmock_sdk.so")) (st (c-calloc 1 16384)))
+    (if (= st 0) (error "fixture allocation") nil)
+    (c-setenv "ALIEN_SDK_MOCK_STATE" (str st) 1)
+    (run-tool! (append (cons "build/alien" (mock-mode))
+                 (list "--lib" "--lib-prefix" "sdkm_" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln"
+                       "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m" "--link-shared" so
+                       "--file" "tests/ml/rt_aln/ffi/p3_sdk_metal_vulkan_abi_test.aln")))
+    (let* ((lib (c-open so 2)) (a (check! "dlopen mock" t (not (= lib 0))))
+           (b (check! "mock runtime init" 0 (lifecycle! lib "sdkm_alien_lib_init")))
+           (missing (sdk/sdk-load-with 0 (lookup lib "rt_metal_sync") lib nil))
+           (c (check! "partial library named" t (s/contains (cdr missing) "rt_metal_sync")))
+           (m (must-api (sdk/sdk-load-with 0 (lookup lib "") lib nil)))
+           (v (must-api (sdk/sdk-load-with 1 (lookup lib "") lib nil)))
+           (prep (with-buffers (text! pathp "mock-loader.so")
+                   (sdk/sdk-copy3d-write! desc (list 2 3 4 1 20 6 2 30 8))
+                   (ffi-write-i64 ids 0 0) (ffi-write-i64 ids 8 4) (ffi-write-i64 ids 16 2) 0))
+           (calls (+ (metal-calls! m) (vulkan-calls! v) (outputs!)))
+           (again (c-open so 2))
+           (owned (must-api (sdk/sdk-load-with 0 (lookup again "") again t)))
+           (life (+ (check! "owned unload returned ok" 0 (sdk/sdk-unload! owned))
+                    (check! "borrowed unload returned ok" 0 (sdk/sdk-unload! m))
+                    (check! "original API still syncs after owned-handle unload" 0 (sdk/sdk-metal-sync m (mock-ctx)))))
+           (rest (+ (headers!) (inlines!) (loading! so) (refusals! m v)))
+           (down (+ (check! "mock thread detach" 0 (lifecycle! lib "sdkm_alien_lib_thread_detach"))
+                    (check! "mock shutdown" 0 (lifecycle! lib "sdkm_alien_lib_shutdown"))
+                    (check! "mock dlclose" 0 (c-close lib)))))
+      (c-unsetenv "ALIEN_SDK_MOCK_STATE") (c-free st)
+      (print (cat "[PASS] Metal and Vulkan SDK ABI: " (str (+ a b c prep calls life rest down)) " checks"))
+      0)))
+;; The mock is an ELF shared library, so other hosts say so instead of pretending to have run it.
+(def main () -> i64 (!ffi !io !exec !fs !fs-ro !try)
+  (let ((os (sh/exec-cmd '("uname" "-s") "")))
+    (if (equal (s/trim (at os 1)) "Linux") (sh/with-temp-dir "sdk-metal-vulkan" run!)
+      (progn (print "[SKIP-SUITE] Metal and Vulkan SDK ABI: requires Linux") 0))))

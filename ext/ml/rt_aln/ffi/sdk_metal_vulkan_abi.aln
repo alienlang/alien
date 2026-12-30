@@ -1,0 +1,458 @@
+;;; ext/ml/rt_aln/ffi/sdk_metal_vulkan_abi.aln -- Pure Alien loader for the retained Metal and Vulkan SDK adapters.
+;;;
+;;; The cutover keeps five adapter files, rt_metal_ops.{m,h} and rt_vulkan_ops.{c,h} with rt_vulkan_spirv.h,
+;;; because only they talk to the vendor SDKs. Their libraries export exactly 34 rt_metal_* and 28
+;;; rt_vulkan_* functions; this module binds all of them through dlopen, dlsym and call-c-fn, so callers need
+;;; no header, C shim or link-time adapter. Helpers stay hidden, hence the Alien header inlines below, and
+;;; the pure submods drivers still bypass these libraries for callers that don't load the adapters.
+;;; Validation splits where it can split honestly. Every wrapper checks entry-point availability and backend
+;;; before it looks at any argument, so a missing entry point answers -1 from status and void wrappers (false,
+;;; zero or empty text from the others) even when the arguments are also bad. Only then does it check arguments
+;;; in C argument order for NULL contexts and outputs, malformed handles and values that don't fit their C
+;;; types, while shapes, no-op dimensions, enum kinds, aliasing and stale handles belong to the adapter
+;;; planners that see the slot table and pin the documented status order. A bridge refusal isn't dispatched and
+;;; leaves caller outputs untouched; a dispatched failure can clear an output first, because several C entry
+;;; points do that. Statuses keep their C values, with anything outside 0 and -1..-7 folded to -5. Pointers,
+;;; sizes and handles are unsigned exact integers in the u64 range (handles must also have the minted shape),
+;;; 0 is NULL, kernels are synchronous and a context is single-threaded. Link with --link-lib dl.
+(module ffi.sdk_metal_vulkan_abi
+  (export SdkApi sdkapi-kind sdkapi-handle sdkapi-owned
+          sdk-metal-null-api sdk-vulkan-null-api sdk-metal-symbols sdk-vulkan-symbols sdk-load-with
+          sdk-metal-load-path! sdk-vulkan-load-path! sdk-unload! sdk-loaded?
+          sdk-statuses sdk-metal-max-dim sdk-vulkan-max-elems sdk-handle-valid?
+          sdk-handle-slot sdk-handle-generation sdk-metal-kernel-names sdk-vulkan-kernel-names
+          sdk-metal-kernel-name sdk-metal-kernel-count sdk-metal-base-kernel-count sdk-vulkan-kernel-count
+          sdk-spv-constants sdk-spv-kernel-info sdk-metal-dtypes sdk-id-kinds
+          MetalInfo metalinfo-device metalinfo-max-buffer metalinfo-unified metalinfo-available
+          metalinfo-active metalinfo-live metalinfo-pool-buffers metalinfo-pool-bytes metalinfo-pool-hits
+          metalinfo-pool-misses metalinfo-dispatches metalinfo-simdgroup-matrix metalinfo-simdgroup-enabled
+          VulkanInfo vulkaninfo-device vulkaninfo-loader vulkaninfo-api-version vulkaninfo-vendor
+          vulkaninfo-device-id vulkaninfo-device-type vulkaninfo-max-range vulkaninfo-available
+          vulkaninfo-active vulkaninfo-live vulkaninfo-dispatches sdk-metal-info-bytes sdk-vulkan-info-bytes
+          sdk-metal-info-decode sdk-vulkan-info-decode sdk-copy3d-bytes sdk-copy3d-write! sdk-copy3d-read
+          sdk-metal-sdpa-auto-split sdk-metal-copy3d-check sdk-metal-embed-ids-ok
+          sdk-metal-is-available sdk-metal-init sdk-metal-destroy sdk-metal-info sdk-metal-sync sdk-metal-last-error
+          sdk-metal-active-handles sdk-metal-alloc sdk-metal-free sdk-metal-upload sdk-metal-download
+          sdk-metal-pool-trim sdk-metal-gemm-f32 sdk-metal-gemm-f16 sdk-metal-gemv-f32 sdk-metal-gemv-f16
+          sdk-metal-q8-0-gemv sdk-metal-q4-g32-gemv sdk-metal-rmsnorm-f32 sdk-metal-rope-f32 sdk-metal-softmax-f32
+          sdk-metal-causal-sdpa-f32 sdk-metal-swiglu-f32 sdk-metal-rope-ex-f32 sdk-metal-sdpa-strided-f32
+          sdk-metal-add-f32 sdk-metal-embed-f32 sdk-metal-cast-f32-to-f16 sdk-metal-cast-f16-to-f32
+          sdk-metal-copy-strided-f32 sdk-metal-set-simdgroup sdk-metal-simdgroup-active sdk-metal-set-sdpa-split
+          sdk-metal-buffer-contents
+          sdk-vulkan-is-available sdk-vulkan-init sdk-vulkan-init-ex sdk-vulkan-destroy sdk-vulkan-info
+          sdk-vulkan-last-error sdk-vulkan-active-handles sdk-vulkan-kernel-name sdk-vulkan-alloc sdk-vulkan-free
+          sdk-vulkan-upload sdk-vulkan-download sdk-vulkan-add-f32 sdk-vulkan-swiglu-f32 sdk-vulkan-rmsnorm-f32
+          sdk-vulkan-softmax-f32 sdk-vulkan-rope-f32 sdk-vulkan-gemm-f32 sdk-vulkan-gemv-f32 sdk-vulkan-q8-0-gemv
+          sdk-vulkan-embed-f32 sdk-vulkan-q4-g32-gemv sdk-vulkan-sdpa-f32 sdk-vulkan-cast-f32-to-f16
+          sdk-vulkan-cast-f16-to-f32 sdk-vulkan-copy-strided-f32 sdk-vulkan-q4-g32-gemm sdk-vulkan-embed-ids-ok)
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((handle c-ptr)) -> i32)
+  (extern-c c-dlerror "dlerror" () -> c-ptr)
+  ;; One bound adapter (kind 0 Metal, 1 Vulkan), its entry points by exact C name, and library ownership.
+  (struct SdkApi (kind i64) (handle int) (owned bool) (fns (map str int)))
+  ;; ---- ABI constants -----------------------------------------------------------------------------------------
+  ;; The status set both headers share, by name, for comparing against the plain C values below.
+  (def sdk-statuses () -> (list (pair str i64))
+    '(("ok" . 0) ("unavailable" . -1) ("invalid-arg" . -2) ("oom" . -3) ("compile" . -4) ("exec" . -5)
+      ("bad-handle" . -6) ("overflow" . -7)))
+  ;; Largest Metal dimension, UINT32_MAX - 512, so shader loops can step without wrapping.
+  (def sdk-metal-max-dim () -> i64 4294966783)
+  ;; Largest shader-indexed Vulkan extent, 2^31 - 1 elements.
+  (def sdk-vulkan-max-elems () -> i64 2147483647)
+  ;; RtMetalDtype by name, in header order.
+  (def sdk-metal-dtypes () -> (list (pair str i64)) '(("f32" . 0) ("f16" . 1) ("i8" . 2) ("u8" . 3) ("i32" . 4)))
+  ;; Token id kinds, which RtMetalIdKind and RtVulkanIdKind deliberately share.
+  (def sdk-id-kinds () -> (list (pair str i64)) '(("u32" . 0) ("i32" . 1) ("i64" . 2)))
+  ;; The shape both adapters mint, a nonzero 48-bit generation over a 12-bit slot; liveness is theirs to judge.
+  (def sdk-handle-valid? ((h int)) -> bool (and (>= h 4096) (< h 1152921504606846976)))
+  ;; Slot of a well-formed handle, or -1 when the handle isn't one.
+  (def sdk-handle-slot ((h int)) -> i64 (if (sdk-handle-valid? h) (fx+ (mod h 4096) 0) -1))
+  ;; Generation of a well-formed handle, or 0 when the handle isn't one.
+  (def sdk-handle-generation ((h int)) -> int (if (sdk-handle-valid? h) (/ h 4096) 0))
+  ;; The 18 MSL kernels in enum order, where 16 and 17 are the optional simdgroup-matrix GEMMs.
+  (def sdk-metal-kernel-names () -> (list str)
+    '("alien_gemm_f32" "alien_gemm_f16" "alien_gemv_f32" "alien_gemv_f16" "alien_q8_0_gemv" "alien_q4_g32_gemv"
+      "alien_rmsnorm_f32" "alien_rope_f32" "alien_softmax_f32" "alien_causal_sdpa_f32" "alien_swiglu_f32"
+      "alien_add_f32" "alien_embed_f32" "alien_cast_f32_to_f16" "alien_cast_f16_to_f32" "alien_copy_strided_f32"
+      "alien_gemm_f32_sg" "alien_gemm_f16_sg"))
+  ;; All Metal kernels, RT_METAL_KERNEL_COUNT.
+  (def sdk-metal-kernel-count () -> i64 18)
+  ;; The portable Metal library without simdgroup kernels, RT_METAL_BASE_KERNEL_COUNT.
+  (def sdk-metal-base-kernel-count () -> i64 16)
+  ;; Metal kernel name by enum, matching the header's inline table; out of range isn't a kernel, so it's "".
+  (def sdk-metal-kernel-name ((idx i64)) -> str (if (and (fx>= idx 0) (fx< idx 18)) (nth idx (sdk-metal-kernel-names)) ""))
+  ;; The 15 SPIR-V kernels in RT_SPV_K_* order, which is also what rt_vulkan_kernel_name answers.
+  (def sdk-vulkan-kernel-names () -> (list str)
+    '("alien_vk_add_f32" "alien_vk_swiglu_f32" "alien_vk_rmsnorm_f32" "alien_vk_softmax_f32" "alien_vk_rope_f32"
+      "alien_vk_gemm_f32" "alien_vk_gemv_f32" "alien_vk_q8_0_gemv" "alien_vk_embed_f32" "alien_vk_q4_g32_gemv"
+      "alien_vk_sdpa_f32" "alien_vk_cast_f32_to_f16" "alien_vk_cast_f16_to_f32" "alien_vk_copy_strided_f32"
+      "alien_vk_q4_g32_gemm"))
+  ;; All Vulkan kernels, RT_VULKAN_KERNEL_COUNT and RT_SPV_KERNEL_COUNT alike.
+  (def sdk-vulkan-kernel-count () -> i64 15)
+  ;; SPIR-V header, registry and enumerant constants that rt_vulkan_spirv.h names.
+  (def sdk-spv-constants () -> (list (pair str i64))
+    '(("magic" . 119734787) ("version" . 65536) ("workgroup" . 64) ("tile" . 16) ("max-push-words" . 10)
+      ("op-capability" . 17) ("storage-push-constant" . 9) ("storage-buffer" . 12) ("gl-compute" . 5)
+      ("local-size" . 17) ("pack-half-2x16" . 58) ("unpack-half-2x16" . 62)))
+  ;; One RtSpvKernelInfo row (name bindings u32-binding push-words float-mask x y); -1 is UINT32_MAX, nil is NULL.
+  (def sdk-spv-kernel-info ((idx i64)) -> (list any)
+    (let ((rows '((3 -1 1 0 64 1) (3 -1 1 0 64 1) (3 -1 4 4 64 1) (2 -1 2 0 64 1) (4 -1 4 0 64 1)
+                  (3 -1 5 0 16 16) (3 -1 3 0 64 1) (4 1 2 0 64 1) (3 1 4 0 64 1) (4 1 3 0 64 1)
+                  (4 -1 10 256 64 1) (2 1 1 0 64 1) (2 0 1 0 64 1) (2 -1 9 0 64 1) (4 1 4 0 64 1))))
+      (if (and (fx>= idx 0) (fx< idx 15)) (cons (nth idx (sdk-vulkan-kernel-names)) (nth idx rows)) nil)))
+  ;; ---- Struct layouts ----------------------------------------------------------------------------------------
+  ;; LP64 offsets from the headers and rt_vulkan_ops.c's assertions; text fields stop at NUL or their width.
+  ;; RtMetalInfo, decoded once so callers don't repeat byte arithmetic at every use.
+  (struct MetalInfo (device str) (max-buffer int) (unified bool) (available bool) (active int) (live int)
+          (pool-buffers int) (pool-bytes int) (pool-hits int) (pool-misses int) (dispatches int)
+          (simdgroup-matrix bool) (simdgroup-enabled bool))
+  ;; RtVulkanInfo, loader path and physical-device facts included.
+  (struct VulkanInfo (device str) (loader str) (api-version i64) (vendor i64) (device-id i64)
+          (device-type i64) (max-range int) (available bool) (active int) (live int) (dispatches int))
+  ;; Size of RtMetalInfo, where padding after the bool pairs puts active_handles at 144 and the end at 208.
+  (def sdk-metal-info-bytes () -> i64 208)
+  ;; Size of RtVulkanInfo, pinned by rt_vulkan_ops.c at 440 with dispatches at 432.
+  (def sdk-vulkan-info-bytes () -> i64 440)
+  ;; Size of the copy descriptor both adapters share.
+  (def sdk-copy3d-bytes () -> i64 64)
+  ;; Bytes of a fixed field up to its first NUL.
+  (def- field-text ((p int) (off i64) (n i64)) -> str !ffi (let* ((s (ffi-read-str (+ p off) n)) (i (string-find s (bytes-byte 0) 0)))
+      (if (fx< i 0) s (sub s 0 i))))
+  ;; A C bool byte, where any nonzero value is true even though the adapters only write 0 or 1.
+  (def- field-bool ((p int) (off i64)) -> bool !ffi (not (fx= (ffi-read-u8 p off) 0)))
+  ;; Decodes RtMetalInfo at p, or nil for NULL and out-of-range pointers.
+  (def sdk-metal-info-decode ((p int)) -> (? MetalInfo) !ffi
+    (if (not (fx= (chk-req p) 0)) nil
+      (make-metalinfo (field-text p 0 128) (ffi-read-u64 p 128) (field-bool p 136) (field-bool p 137)
+        (ffi-read-u64 p 144) (ffi-read-u64 p 152) (ffi-read-u64 p 160) (ffi-read-u64 p 168)
+        (ffi-read-u64 p 176) (ffi-read-u64 p 184) (ffi-read-u64 p 192) (field-bool p 200) (field-bool p 201))))
+  ;; Decodes RtVulkanInfo at p, or nil for NULL and out-of-range pointers.
+  (def sdk-vulkan-info-decode ((p int)) -> (? VulkanInfo) !ffi
+    (if (not (fx= (chk-req p) 0)) nil
+      (make-vulkaninfo (field-text p 0 256) (field-text p 256 128) (ffi-read-u32 p 384) (ffi-read-u32 p 388)
+        (ffi-read-u32 p 392) (ffi-read-u32 p 396) (ffi-read-u64 p 400) (field-bool p 408)
+        (ffi-read-u64 p 416) (ffi-read-u64 p 424) (ffi-read-u64 p 432))))
+  ;; Packs nine copy fields (u32 extents, zero padding, six u64 strides), validating all before any write.
+  (def sdk-copy3d-write! ((p int) (vals (list int))) -> i64 !ffi
+    (let ((e (cond ((not (fx= (chk-req p) 0)) (chk-req p)) ((not (fx= (len vals) 9)) -2)
+                   (t (first-err (list (chk-dim (nth 0 vals)) (chk-dim (nth 1 vals)) (chk-dim (nth 2 vals))
+                                       (chk-u64 (nth 3 vals)) (chk-u64 (nth 4 vals)) (chk-u64 (nth 5 vals))
+                                       (chk-u64 (nth 6 vals)) (chk-u64 (nth 7 vals)) (chk-u64 (nth 8 vals))))))))
+      (if (not (fx= e 0)) e
+        (progn (ffi-memset p 0 64)
+               (ffi-write-i32 p 0 (nth 0 vals)) (ffi-write-i32 p 4 (nth 1 vals)) (ffi-write-i32 p 8 (nth 2 vals))
+               (write-words! p 16 (cdr (cdr (cdr vals)))) 0))))
+  ;; Writes u64 words from off on, for the descriptor's stride half.
+  (def- write-words! ((p int) (off i64) (vals (list int))) -> nil !ffi (if (null vals) nil (progn (ffi-write-u64 p off (car vals)) (write-words! p (fx+ off 8) (cdr vals)))))
+  ;; The nine descriptor fields at p in write order, or nil when p isn't a usable pointer.
+  (def sdk-copy3d-read ((p int)) -> (list int) !ffi
+    (if (not (fx= (chk-req p) 0)) nil
+      (list (ffi-read-u32 p 0) (ffi-read-u32 p 4) (ffi-read-u32 p 8) (ffi-read-u64 p 16) (ffi-read-u64 p 24)
+            (ffi-read-u64 p 32) (ffi-read-u64 p 40) (ffi-read-u64 p 48) (ffi-read-u64 p 56))))
+  ;; ---- Header inlines, in Alien ------------------------------------------------------------------------------
+  ;; Hidden w5a_md_metal_* leaves back these in the header, so their exact logic lives here instead.
+  ;; Simdgroups per SDPA row, 1 or 2 once 160 threadgroups are reached and otherwise 4; non-u64 gets 0.
+  (def sdk-metal-sdpa-auto-split ((rows int) (bh int)) -> i64
+    (if (or (not (fx= (chk-u64 rows) 0)) (not (fx= (chk-u64 bh) 0))) 0
+      (let ((q4 (+ (/ rows 4) (if (= (mod rows 4) 0) 0 1))) (q2 (+ (/ rows 2) (mod rows 2))))
+        (cond ((>= (* q4 bh) 160) 1) ((>= (* q2 bh) 160) 2) (t 4)))))
+  ;; Last index a strided copy touches: -7 when it leaves u64, -2 when it leaves the buffer, else 0.
+  (def- copy-last ((off int) (m0 int) (s0 int) (m1 int) (s1 int) (m2 int) (elems int)) -> i64
+    (let ((last (+ off (* m0 s0) (* m1 s1) m2)))
+      (cond ((> last 18446744073709551615) -7) ((>= last elems) -2) (t 0))))
+  ;; rt_metal_copy3d_check exactly: zero dimension no-ops first, then caps, extents and distinct addresses.
+  (def sdk-metal-copy3d-check ((p int) (src int) (dst int)) -> i64 !ffi
+    (let ((c (sdk-copy3d-read p)))
+      (cond ((null c) -2) ((or (not (fx= (chk-u64 src) 0)) (not (fx= (chk-u64 dst) 0))) -2)
+            ((or (= (nth 0 c) 0) (= (nth 1 c) 0) (= (nth 2 c) 0)) 0)
+            ((or (> (nth 0 c) 4294966783) (> (nth 1 c) 4294966783) (> (nth 2 c) 4294966783)) -7)
+            (t (copy-checked c src dst)))))
+  ;; The nonzero, in-cap half of sdk-metal-copy3d-check, where each extent becomes its last index.
+  (def- copy-checked ((c (list int)) (src int) (dst int)) -> i64
+    (let* ((m0 (- (nth 0 c) 1)) (m1 (- (nth 1 c) 1)) (m2 (- (nth 2 c) 1))
+           (s (copy-last (nth 3 c) m0 (nth 4 c) m1 (nth 5 c) m2 src))
+           (d (copy-last (nth 6 c) m0 (nth 7 c) m1 (nth 8 c) m2 dst)))
+      (cond ((not (fx= s 0)) s) ((not (fx= d 0)) d)
+            ((and (> (nth 1 c) 1) (< (nth 8 c) (nth 2 c))) -2)
+            ((and (> (nth 0 c) 1) (< (nth 7 c) (+ (* m1 (nth 8 c)) (nth 2 c)))) -2) (t 0))))
+  ;; rt_metal_embed_ids_ok: zero ids pass first, unsigned compares reject negatives, i32 caps at 2^31.
+  (def sdk-metal-embed-ids-ok ((ids int) (cnt i64) (v i64) (kind i64)) -> bool !ffi
+    (cond ((fx= cnt 0) t)
+          ((or (not (fx= (chk-u32 cnt) 0)) (not (fx= (chk-u32 v) 0)) (= ids 0) (not (fx= (chk-ptr ids) 0))
+               (fx< kind 0) (fx> kind 2)) nil)
+          (t (ids-from ids 0 cnt v kind))))
+  ;; The same check from id i on.
+  (def- ids-from ((ids int) (i i64) (cnt i64) (v i64) (kind i64)) -> bool !ffi
+    (cond ((fx>= i cnt) t)
+          ((fx= kind 2) (and (< (ffi-read-u64 ids (fx* i 8)) v) (ids-from ids (fx+ i 1) cnt v kind)))
+          (t (let ((lim (if (and (fx= kind 1) (fx> v 2147483648)) 2147483648 v)))
+               (and (fx< (ffi-read-u32 ids (fx* i 4)) lim) (ids-from ids (fx+ i 1) cnt v kind))))))
+  ;; ---- Argument checks and dispatch --------------------------------------------------------------------------
+  ;; Checks answer C statuses in argument order; a dimension past u32 overflows, as the planners would say.
+  ;; This API is the other backend's, or no backend at all.
+  (def- chk-api ((api SdkApi) (kind i64)) -> i64 (if (fx= (sdkapi-kind api) kind) 0 -1))
+  ;; A pointer is a u64 address; NULL has its own checks where a function won't take it.
+  (def- chk-ptr ((p int)) -> i64 (cond ((< p 0) -2) ((> p 18446744073709551615) -7) (t 0)))
+  ;; An output or descriptor the adapter dereferences unconditionally.
+  (def- chk-req ((p int)) -> i64 (if (= p 0) -2 (chk-ptr p)))
+  ;; A context whose NULL resolves no slot, which both adapters report as a bad handle.
+  (def- chk-ctx-h ((p int)) -> i64 (if (= p 0) -6 (chk-ptr p)))
+  ;; A required buffer handle, at least in the form the adapters mint.
+  (def- chk-handle ((h int)) -> i64 (if (sdk-handle-valid? h) 0 -6))
+  ;; The RMSNorm weight, where zero binds the adapter's dummy buffer instead.
+  (def- chk-opt ((h int)) -> i64 (if (= h 0) 0 (chk-handle h)))
+  ;; A size_t or uint64_t, which shares the pointer range check.
+  (def- chk-u64 ((n int)) -> i64 (chk-ptr n))
+  ;; A uint32_t dimension or count.
+  (def- chk-u32 ((n i64)) -> i64 (cond ((fx< n 0) -2) ((fx> n 4294967295) -7) (t 0)))
+  ;; A descriptor extent held as an exact integer before packing.
+  (def- chk-dim ((n int)) -> i64 (cond ((< n 0) -2) ((> n 4294967295) -7) (t 0)))
+  ;; A C int or enum, where the adapter judges which in-range values mean anything.
+  (def- chk-i32 ((n i64)) -> i64 (if (and (fx>= n -2147483648) (fx<= n 2147483647)) 0 -2))
+  ;; The first refusal, or 0 when every check passed.
+  (def- first-err ((xs (list i64))) -> i64 (cond ((null xs) 0) ((fx= (car xs) 0) (first-err (cdr xs))) (t (car xs))))
+  ;; Entry point by exact C name, or 0 in an unbound API.
+  (def- fn-ptr ((api SdkApi) (name str)) -> int (let ((p (get (sdkapi-fns api) name))) (if (null p) 0 p)))
+  ;; A defined status, with anything else from a stale library folded to an execution error.
+  (def- norm-st ((rc i64)) -> i64 (if (and (fx<= rc 0) (fx>= rc -7)) rc -5))
+  ;; Bounded C text, where NULL and an unterminated run both become the empty string.
+  (def- cstr-or-empty ((p int)) -> str !ffi (if (= p 0) "" (let ((s (ffi-read-cstr p 4096))) (if (stringp s) s ""))))
+  ;; Compile-time form mapping for the call macro.
+  (def- map-forms (f xs acc) (if (null xs) (reverse acc) (map-forms f (cdr xs) (cons (f (car xs)) acc))))
+  ;; C type of an argument tag, from contexts and handles through the float slot eps and scale occupy.
+  (def- arg-c-type (t)
+    (cond ((member t '(x c p r)) 'c-ptr) ((eq t 'd) 'u32) ((eq t 'i) 'i32)
+          ((eq t 'b) 'bool) ((eq t 'f) 'f32) (t 'u64)))
+  ;; Check form for one tagged argument. Bool is already typed, while the FFI converts an f64 float to f32;
+  ;; that conversion can round or overflow, and the bridge deliberately adds no float range refusal.
+  (def- arg-check (a)
+    (let ((t (cadr a)))
+      (if (or (eq t 'b) (eq t 'f)) 0
+        (list (cond ((eq t 'x) 'chk-ctx-h) ((eq t 'c) 'chk-req) ((eq t 'r) 'chk-req)
+                    ((eq t 'h) 'chk-handle) ((eq t 'o) 'chk-opt) ((eq t 'd) 'chk-u32)
+                    ((eq t 'i) 'chk-i32) ((eq t 'u) 'chk-u64) (t 'chk-ptr)) (car a)))))
+  ;; Availability first, arguments only for a bound entry point, then the exact signature. Missing entry
+  ;; points answer -1, false, zero or empty text by return, whatever the arguments hold.
+  (defmacro sdk-call (kind name ret args)
+    (let* ((call (append (list 'call-c-fn
+                               (list 'c-fn (map-forms (lambda (a) (arg-c-type (cadr a))) args nil) '->
+                                     (cond ((eq ret 'st) 'i32) ((eq ret 'bool) 'bool) ((eq ret 'void) 'void)
+                                           ((eq ret 'u64) 'u64) (t 'c-ptr)))
+                               'sdk-fp)
+                         (map-forms car args nil)))
+           (done (cond ((eq ret 'st) (list 'norm-st call)) ((eq ret 'void) (list 'progn call 0))
+                       ((eq ret 'str) (list 'cstr-or-empty call)) (t call)))
+           (bad (cond ((or (eq ret 'st) (eq ret 'void)) 'sdk-e) ((eq ret 'bool) nil) ((eq ret 'str) "") (t 0)))
+           (absent (cond ((or (eq ret 'st) (eq ret 'void)) -1) ((eq ret 'bool) nil) ((eq ret 'str) "") (t 0))))
+      `(let ((sdk-fp (fn-ptr api ,name)))
+         (cond ((= sdk-fp 0) ,absent) ((not (fx= (chk-api api ,kind) 0)) ,absent)
+               (t (let ((sdk-e (first-err (list ,@(map-forms arg-check args nil)))))
+                    (if (not (fx= sdk-e 0)) ,bad ,done)))))))
+  ;; ---- Loading -----------------------------------------------------------------------------------------------
+  ;; A partial adapter is worse than none, so loading requires the whole symbol set and names what's missing.
+  ;; Every function libalien_ml_metal exports, in header order.
+  (def sdk-metal-symbols () -> (list str)
+    '("rt_metal_is_available" "rt_metal_init" "rt_metal_destroy" "rt_metal_info" "rt_metal_sync"
+      "rt_metal_last_error" "rt_metal_active_handles" "rt_metal_alloc" "rt_metal_free" "rt_metal_upload"
+      "rt_metal_download" "rt_metal_pool_trim" "rt_metal_gemm_f32" "rt_metal_gemm_f16" "rt_metal_gemv_f32"
+      "rt_metal_gemv_f16" "rt_metal_q8_0_gemv" "rt_metal_q4_g32_gemv" "rt_metal_rmsnorm_f32" "rt_metal_rope_f32"
+      "rt_metal_softmax_f32" "rt_metal_causal_sdpa_f32" "rt_metal_swiglu_f32" "rt_metal_rope_ex_f32"
+      "rt_metal_sdpa_strided_f32" "rt_metal_add_f32" "rt_metal_embed_f32" "rt_metal_cast_f32_to_f16"
+      "rt_metal_cast_f16_to_f32" "rt_metal_copy_strided_f32" "rt_metal_set_simdgroup" "rt_metal_simdgroup_active"
+      "rt_metal_set_sdpa_split" "rt_metal_buffer_contents"))
+  ;; Every function libalien_ml_vulkan exports, in header order.
+  (def sdk-vulkan-symbols () -> (list str)
+    '("rt_vulkan_is_available" "rt_vulkan_init" "rt_vulkan_init_ex" "rt_vulkan_destroy" "rt_vulkan_info"
+      "rt_vulkan_last_error" "rt_vulkan_active_handles" "rt_vulkan_kernel_name" "rt_vulkan_alloc" "rt_vulkan_free"
+      "rt_vulkan_upload" "rt_vulkan_download" "rt_vulkan_add_f32" "rt_vulkan_swiglu_f32" "rt_vulkan_rmsnorm_f32"
+      "rt_vulkan_softmax_f32" "rt_vulkan_rope_f32" "rt_vulkan_gemm_f32" "rt_vulkan_gemv_f32" "rt_vulkan_q8_0_gemv"
+      "rt_vulkan_embed_f32" "rt_vulkan_q4_g32_gemv" "rt_vulkan_sdpa_f32" "rt_vulkan_cast_f32_to_f16"
+      "rt_vulkan_cast_f16_to_f32" "rt_vulkan_copy_strided_f32" "rt_vulkan_q4_g32_gemm" "rt_vulkan_embed_ids_ok"))
+  ;; Metal on a host without it, which on Linux is the ordinary case rather than an error to handle first.
+  (def sdk-metal-null-api () -> SdkApi (make-sdkapi 0 0 nil (map)))
+  ;; Vulkan before a loader or device has been found.
+  (def sdk-vulkan-null-api () -> SdkApi (make-sdkapi 1 0 nil (map)))
+  ;; Whether this API carries entry points, as opposed to being a null API.
+  (def sdk-loaded? ((api SdkApi)) -> bool (fx> (len (map-keys (sdkapi-fns api))) 0))
+  ;; Symbol set of a kind, or nil for a kind that isn't a backend.
+  (def- kind-symbols ((kind i64)) -> (list str) (cond ((fx= kind 0) (sdk-metal-symbols)) ((fx= kind 1) (sdk-vulkan-symbols)) (t nil)))
+  ;; Backend name for loader messages.
+  (def- kind-name ((kind i64)) -> str (if (fx= kind 0) "Metal" "Vulkan"))
+  ;; Resolves names into (entry points . missing), keeping every missing name for one useful message.
+  (def- (resolve !e) ((lookup (fn (str) int !e)) (names (list str)) (fns (map str int)) (missing (list str)))
+    -> (pair (map str int) (list str)) !e
+    (if (null names) (cons fns (reverse missing))
+      (let ((p (lookup (car names))))
+        (if (= p 0) (resolve lookup (cdr names) fns (cons (car names) missing))
+          (resolve lookup (cdr names) (put fns (car names) p) missing)))))
+  ;; Builds an API from any lookup, as cu-load-with does; mocks need it because Alien reserves rt_ exports.
+  ;; Returns (ok . SdkApi), or (err . message) naming every missing symbol.
+  (def (sdk-load-with !e) ((kind i64) (lookup (fn (str) int !e)) (handle int) (owned bool))
+    -> (pair sym any) !e
+    (let ((names (kind-symbols kind)))
+      (if (null names) (cons 'err (cat "unknown SDK backend kind " (str kind)))
+        (let ((r (resolve lookup names (map) nil)))
+          (if (null (cdr r)) (cons 'ok (make-sdkapi kind handle owned (car r)))
+            (cons 'err (cat (kind-name kind) " adapter lacks " (string-join (cdr r) ", "))))))))
+  ;; True when a path can name a library, since dlopen("") would hand back the main program instead.
+  (def- path-ok? ((path str)) -> bool (and (fx> (len path) 0) (fx< (string-find path (bytes-byte 0) 0) 0)))
+  ;; Opens with immediate binding, and closes a library that loads but lacks symbols before returning its error.
+  (def- load-path! ((kind i64) (path str)) -> (pair sym any) !ffi
+    (if (not (path-ok? path)) (cons 'err "adapter path is empty or holds a NUL byte")
+      (let ((h (c-dlopen path 2)))
+        (if (= h 0) (cons 'err (cat "dlopen(" path ") failed: " (cstr-or-empty (c-dlerror))))
+          (let ((r (sdk-load-with kind (lambda (name) (c-dlsym h name)) h t)))
+            (if (eq (car r) 'ok) r (progn (c-dlclose h) r)))))))
+  ;; Loads libalien_ml_metal; off macOS its unavailable stubs bind through the same signatures.
+  (def sdk-metal-load-path! ((path str)) -> (pair sym any) !ffi (load-path! 0 path))
+  ;; Loads libalien_ml_vulkan by path or soname, where the adapter itself still probes for a Vulkan loader.
+  (def sdk-vulkan-load-path! ((path str)) -> (pair sym any) !ffi (load-path! 1 path))
+  ;; Closes an owned library after its contexts are gone; call it at most once, because the API is dead
+  ;; afterwards and doesn't track that it was closed. Borrowed APIs answer 0 without closing anything.
+  (def sdk-unload! ((api SdkApi)) -> i64 !ffi (if (and (sdkapi-owned api) (not (= (sdkapi-handle api) 0)) (not (fx= (c-dlclose (sdkapi-handle api)) 0))) -5 0))
+  ;; ---- Metal, in header order --------------------------------------------------------------------------------
+  ;; Whether the loaded Metal adapter reports a usable device; an unbound API is simply unavailable.
+  (def sdk-metal-is-available ((api SdkApi)) -> bool !ffi (sdk-call 0 "rt_metal_is_available" bool ()))
+  ;; Creates a Metal context into out, with the adapter's bounded error text in err when it cannot.
+  (def sdk-metal-init ((api SdkApi) (out int) (err int) (errsz int)) -> i64 !ffi (sdk-call 0 "rt_metal_init" st ((out r) (err p) (errsz u))))
+  ;; Releases a Metal context, or does nothing for NULL; 0 means the call was dispatched.
+  (def sdk-metal-destroy ((api SdkApi) (ctx int)) -> i64 !ffi (sdk-call 0 "rt_metal_destroy" void ((ctx p))))
+  ;; Fills the 208-byte RtMetalInfo at out, which sdk-metal-info-decode then reads by exact offsets.
+  (def sdk-metal-info ((api SdkApi) (ctx int) (out int)) -> i64 !ffi (sdk-call 0 "rt_metal_info" st ((ctx c) (out r))))
+  ;; Waits for the Metal queue, even though every compute call already completed before returning.
+  (def sdk-metal-sync ((api SdkApi) (ctx int)) -> i64 !ffi (sdk-call 0 "rt_metal_sync" st ((ctx c))))
+  ;; The context's last error text, copied with a bound so a bad adapter cannot run the read away.
+  (def sdk-metal-last-error ((api SdkApi) (ctx int)) -> str !ffi (sdk-call 0 "rt_metal_last_error" str ((ctx p))))
+  ;; Live Metal buffer handles, which must reach zero once a caller frees everything it allocated.
+  (def sdk-metal-active-handles ((api SdkApi) (ctx int)) -> int !ffi (sdk-call 0 "rt_metal_active_handles" u64 ((ctx p))))
+  ;; Allocates an uninitialized pooled buffer and writes its generation-tagged handle to out.
+  (def sdk-metal-alloc ((api SdkApi) (ctx int) (nbytes int) (out int)) -> i64 !ffi (sdk-call 0 "rt_metal_alloc" st ((ctx c) (nbytes u) (out r))))
+  ;; Returns one buffer to the pool; a stale generation stays the adapter's bad-handle call to make.
+  (def sdk-metal-free ((api SdkApi) (ctx int) (handle int)) -> i64 !ffi (sdk-call 0 "rt_metal_free" st ((ctx x) (handle h))))
+  ;; Copies host bytes into a buffer, with NULL accepted only as the adapter allows it for zero bytes.
+  (def sdk-metal-upload ((api SdkApi) (ctx int) (handle int) (buf int) (nbytes int)) -> i64 !ffi (sdk-call 0 "rt_metal_upload" st ((ctx x) (handle h) (buf p) (nbytes u))))
+  ;; Copies buffer bytes back to the host, leaving the length-versus-buffer check to the adapter.
+  (def sdk-metal-download ((api SdkApi) (ctx int) (handle int) (buf int) (nbytes int)) -> i64 !ffi (sdk-call 0 "rt_metal_download" st ((ctx x) (handle h) (buf p) (nbytes u))))
+  ;; Drops every cached pooled buffer without touching handles that are still live.
+  (def sdk-metal-pool-trim ((api SdkApi) (ctx int)) -> i64 !ffi (sdk-call 0 "rt_metal_pool_trim" st ((ctx c))))
+  ;; FP32 GEMM with either operand transposed, using the simdgroup kernels when the adapter enables them.
+  (def sdk-metal-gemm-f32 ((api SdkApi) (ctx int) (a int) (b int) (o int) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> i64 !ffi
+    (sdk-call 0 "rt_metal_gemm_f32" st ((ctx x) (a h) (b h) (o h) (m d) (n d) (k d) (ta b) (tb b))))
+  ;; FP16 GEMM with the same row-major layouts and transpose flags as the FP32 form.
+  (def sdk-metal-gemm-f16 ((api SdkApi) (ctx int) (a int) (b int) (o int) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> i64 !ffi
+    (sdk-call 0 "rt_metal_gemm_f16" st ((ctx x) (a h) (b h) (o h) (m d) (n d) (k d) (ta b) (tb b))))
+  ;; FP32 matrix-vector product for decode, where tb chooses between the two matrix layouts.
+  (def sdk-metal-gemv-f32 ((api SdkApi) (ctx int) (a int) (b int) (y int) (n i64) (k i64) (tb bool)) -> i64 !ffi (sdk-call 0 "rt_metal_gemv_f32" st ((ctx x) (a h) (b h) (y h) (n d) (k d) (tb b))))
+  ;; FP16 matrix-vector product with the FP32 form's layouts and status order.
+  (def sdk-metal-gemv-f16 ((api SdkApi) (ctx int) (a int) (b int) (y int) (n i64) (k i64) (tb bool)) -> i64 !ffi (sdk-call 0 "rt_metal_gemv_f16" st ((ctx x) (a h) (b h) (y h) (n d) (k d) (tb b))))
+  ;; Q8_0 dequantizing GEMV, with one FP32 scale for each output row.
+  (def sdk-metal-q8-0-gemv ((api SdkApi) (ctx int) (a int) (w int) (s int) (y int) (n i64) (k i64)) -> i64 !ffi (sdk-call 0 "rt_metal_q8_0_gemv" st ((ctx x) (a h) (w h) (s h) (y h) (n d) (k d))))
+  ;; Grouped 4-bit dequantizing GEMV; the adapter planner judges the group size after the handles.
+  (def sdk-metal-q4-g32-gemv ((api SdkApi) (ctx int) (a int) (w int) (s int) (y int) (n i64) (k i64) (group i64)) -> i64 !ffi
+    (sdk-call 0 "rt_metal_q4_g32_gemv" st ((ctx x) (a h) (w h) (s h) (y h) (n d) (k d) (group d))))
+  ;; Row RMSNorm with an optional weight, which is why this one handle may be zero.
+  (def sdk-metal-rmsnorm-f32 ((api SdkApi) (ctx int) (x int) (w int) (y int) (rows i64) (dim i64) (eps f64)) -> i64 !ffi
+    (sdk-call 0 "rt_metal_rmsnorm_f32" st ((ctx x) (x h) (w o) (y h) (rows d) (dim d) (eps f))))
+  ;; NeoX half-split RoPE from position zero, or its inverse rotation when bwd is set.
+  (def sdk-metal-rope-f32 ((api SdkApi) (ctx int) (x int) (cos int) (sin int) (y int) (rows i64) (s i64) (dim i64) (bwd bool)) -> i64 !ffi
+    (sdk-call 0 "rt_metal_rope_f32" st ((ctx x) (x h) (cos h) (sin h) (y h) (rows d) (s d) (dim d) (bwd b))))
+  ;; Max-shifted row softmax with the header's NaN and infinity rules.
+  (def sdk-metal-softmax-f32 ((api SdkApi) (ctx int) (x int) (y int) (rows i64) (dim i64)) -> i64 !ffi (sdk-call 0 "rt_metal_softmax_f32" st ((ctx x) (x h) (y h) (rows d) (dim d))))
+  ;; Grouped-query SDPA over a packed KV cache whose capacity is exactly sk.
+  (def sdk-metal-causal-sdpa-f32 ((api SdkApi) (ctx int) (q int) (k int) (v int) (o int) (bb i64) (hh i64) (hkv i64) (sq i64) (sk i64) (dim i64) (scale f64) (causal bool)) -> i64 !ffi
+    (sdk-call 0 "rt_metal_causal_sdpa_f32" st ((ctx x) (q h) (k h) (v h) (o h) (bb d) (hh d) (hkv d) (sq d) (sk d) (dim d) (scale f) (causal b))))
+  ;; Elementwise SwiGLU, silu(gate) times up.
+  (def sdk-metal-swiglu-f32 ((api SdkApi) (ctx int) (g int) (u int) (o int) (n i64)) -> i64 !ffi (sdk-call 0 "rt_metal_swiglu_f32" st ((ctx x) (g h) (u h) (o h) (n d))))
+  ;; RoPE with an explicit position offset, which cached decoding needs.
+  (def sdk-metal-rope-ex-f32 ((api SdkApi) (ctx int) (x int) (cos int) (sin int) (y int) (rows i64) (s i64) (dim i64) (pos i64) (bwd bool)) -> i64 !ffi
+    (sdk-call 0 "rt_metal_rope_ex_f32" st ((ctx x) (x h) (cos h) (sin h) (y h) (rows d) (s d) (dim d) (pos d) (bwd b))))
+  ;; SDPA over a KV cache with capacity skc and only sk live key rows, bottom-right causal mask included.
+  (def sdk-metal-sdpa-strided-f32 ((api SdkApi) (ctx int) (q int) (k int) (v int) (o int) (bb i64) (hh i64) (hkv i64) (sq i64) (sk i64) (skc i64) (dim i64) (scale f64) (causal bool)) -> i64 !ffi
+    (sdk-call 0 "rt_metal_sdpa_strided_f32" st ((ctx x) (q h) (k h) (v h) (o h) (bb d) (hh d) (hkv d) (sq d) (sk d) (skc d) (dim d) (scale f) (causal b))))
+  ;; Elementwise FP32 residual add.
+  (def sdk-metal-add-f32 ((api SdkApi) (ctx int) (a int) (b int) (o int) (n i64)) -> i64 !ffi (sdk-call 0 "rt_metal_add_f32" st ((ctx x) (a h) (b h) (o h) (n d))))
+  ;; Token embedding gather; the adapter validates the id kind and every id after resolving handles.
+  (def sdk-metal-embed-f32 ((api SdkApi) (ctx int) (table int) (ids int) (o int) (cnt i64) (dim i64) (v i64) (kind i64)) -> i64 !ffi
+    (sdk-call 0 "rt_metal_embed_f32" st ((ctx x) (table h) (ids h) (o h) (cnt d) (dim d) (v d) (kind i))))
+  ;; FP32 to FP16 cast with round-to-nearest-even and overflow to infinity.
+  (def sdk-metal-cast-f32-to-f16 ((api SdkApi) (ctx int) (x int) (y int) (n i64)) -> i64 !ffi (sdk-call 0 "rt_metal_cast_f32_to_f16" st ((ctx x) (x h) (y h) (n d))))
+  ;; Exact FP16 to FP32 cast.
+  (def sdk-metal-cast-f16-to-f32 ((api SdkApi) (ctx int) (x int) (y int) (n i64)) -> i64 !ffi (sdk-call 0 "rt_metal_cast_f16_to_f32" st ((ctx x) (x h) (y h) (n d))))
+  ;; 3D strided FP32 copy from a 64-byte descriptor, which sdk-copy3d-write! packs and the adapter checks.
+  (def sdk-metal-copy-strided-f32 ((api SdkApi) (ctx int) (src int) (dst int) (desc int)) -> i64 !ffi (sdk-call 0 "rt_metal_copy_strided_f32" st ((ctx x) (src h) (dst h) (desc p))))
+  ;; Toggles simdgroup-matrix GEMM routing, refusing to enable it on a device without the pipelines.
+  (def sdk-metal-set-simdgroup ((api SdkApi) (ctx int) (enable bool)) -> i64 !ffi (sdk-call 0 "rt_metal_set_simdgroup" st ((ctx c) (enable b))))
+  ;; Whether eligible GEMM shapes currently route to the simdgroup kernels.
+  (def sdk-metal-simdgroup-active ((api SdkApi) (ctx int)) -> bool !ffi (sdk-call 0 "rt_metal_simdgroup_active" bool ((ctx p))))
+  ;; Forces the SDPA key split to 1, 2 or 4 simdgroups per row, or restores the automatic choice with 0.
+  (def sdk-metal-set-sdpa-split ((api SdkApi) (ctx int) (split i64)) -> i64 !ffi (sdk-call 0 "rt_metal_set_sdpa_split" st ((ctx c) (split d))))
+  ;; CPU-visible shared buffer address and logical size; dispatched NULL and stale cases keep the adapter's
+  ;; clearing behavior, while a bridge refusal for an out-of-range value writes nothing.
+  (def sdk-metal-buffer-contents ((api SdkApi) (ctx int) (handle int) (out int)) -> int !ffi (sdk-call 0 "rt_metal_buffer_contents" ptr ((ctx p) (handle u) (out p))))
+  ;; ---- Vulkan, in header order -------------------------------------------------------------------------------
+  ;; Whether the loaded Vulkan adapter can open a device; an unbound API is simply unavailable.
+  (def sdk-vulkan-is-available ((api SdkApi)) -> bool !ffi (sdk-call 1 "rt_vulkan_is_available" bool ()))
+  ;; Creates a Vulkan context through the default loader probe, with bounded error text on failure.
+  (def sdk-vulkan-init ((api SdkApi) (out int) (err int) (errsz int)) -> i64 !ffi (sdk-call 1 "rt_vulkan_init" st ((out r) (err p) (errsz u))))
+  ;; Creates a context through the loader path at path, where NULL still means the default probe.
+  (def sdk-vulkan-init-ex ((api SdkApi) (out int) (path int) (err int) (errsz int)) -> i64 !ffi (sdk-call 1 "rt_vulkan_init_ex" st ((out r) (path p) (err p) (errsz u))))
+  ;; Tears a Vulkan context down, or does nothing for NULL; 0 means the call was dispatched.
+  (def sdk-vulkan-destroy ((api SdkApi) (ctx int)) -> i64 !ffi (sdk-call 1 "rt_vulkan_destroy" void ((ctx p))))
+  ;; Fills the 440-byte RtVulkanInfo at out, which sdk-vulkan-info-decode then reads by exact offsets.
+  (def sdk-vulkan-info ((api SdkApi) (ctx int) (out int)) -> i64 !ffi (sdk-call 1 "rt_vulkan_info" st ((ctx c) (out r))))
+  ;; The context's last error text, copied with a bound so a bad adapter cannot run the read away.
+  (def sdk-vulkan-last-error ((api SdkApi) (ctx int)) -> str !ffi (sdk-call 1 "rt_vulkan_last_error" str ((ctx p))))
+  ;; Live Vulkan buffer handles, which must reach zero once a caller frees everything it allocated.
+  (def sdk-vulkan-active-handles ((api SdkApi) (ctx int)) -> int !ffi (sdk-call 1 "rt_vulkan_active_handles" u64 ((ctx p))))
+  ;; SPIR-V kernel name from the adapter itself, or an empty string when it returns NULL out of range.
+  (def sdk-vulkan-kernel-name ((api SdkApi) (idx i64)) -> str !ffi (sdk-call 1 "rt_vulkan_kernel_name" str ((idx i))))
+  ;; Allocates uninitialized host-visible device memory and writes its generation-tagged handle to out.
+  (def sdk-vulkan-alloc ((api SdkApi) (ctx int) (nbytes int) (out int)) -> i64 !ffi (sdk-call 1 "rt_vulkan_alloc" st ((ctx c) (nbytes u) (out r))))
+  ;; Frees one buffer; a stale generation stays the adapter's bad-handle call to make.
+  (def sdk-vulkan-free ((api SdkApi) (ctx int) (handle int)) -> i64 !ffi (sdk-call 1 "rt_vulkan_free" st ((ctx x) (handle h))))
+  ;; Copies host bytes into a buffer, with NULL accepted only as the adapter allows it for zero bytes.
+  (def sdk-vulkan-upload ((api SdkApi) (ctx int) (handle int) (buf int) (nbytes int)) -> i64 !ffi (sdk-call 1 "rt_vulkan_upload" st ((ctx x) (handle h) (buf p) (nbytes u))))
+  ;; Copies buffer bytes back to the host, leaving the length-versus-buffer check to the adapter.
+  (def sdk-vulkan-download ((api SdkApi) (ctx int) (handle int) (buf int) (nbytes int)) -> i64 !ffi (sdk-call 1 "rt_vulkan_download" st ((ctx x) (handle h) (buf p) (nbytes u))))
+  ;; Elementwise FP32 add, where any aliasing is allowed.
+  (def sdk-vulkan-add-f32 ((api SdkApi) (ctx int) (a int) (b int) (o int) (n i64)) -> i64 !ffi (sdk-call 1 "rt_vulkan_add_f32" st ((ctx x) (a h) (b h) (o h) (n d))))
+  ;; Elementwise SwiGLU, silu(gate) times up, with aliasing allowed.
+  (def sdk-vulkan-swiglu-f32 ((api SdkApi) (ctx int) (g int) (u int) (o int) (n i64)) -> i64 !ffi (sdk-call 1 "rt_vulkan_swiglu_f32" st ((ctx x) (g h) (u h) (o h) (n d))))
+  ;; Row RMSNorm with an optional weight, which is why this one handle may be zero.
+  (def sdk-vulkan-rmsnorm-f32 ((api SdkApi) (ctx int) (x int) (w int) (y int) (rows i64) (dim i64) (eps f64)) -> i64 !ffi
+    (sdk-call 1 "rt_vulkan_rmsnorm_f32" st ((ctx x) (x h) (w o) (y h) (rows d) (dim d) (eps f))))
+  ;; Max-shifted row softmax with the header's NaN and infinity rules.
+  (def sdk-vulkan-softmax-f32 ((api SdkApi) (ctx int) (x int) (y int) (rows i64) (dim i64)) -> i64 !ffi (sdk-call 1 "rt_vulkan_softmax_f32" st ((ctx x) (x h) (y h) (rows d) (dim d))))
+  ;; NeoX half-split RoPE, or its inverse rotation when bwd is set.
+  (def sdk-vulkan-rope-f32 ((api SdkApi) (ctx int) (x int) (cos int) (sin int) (y int) (rows i64) (s i64) (dim i64) (bwd bool)) -> i64 !ffi
+    (sdk-call 1 "rt_vulkan_rope_f32" st ((ctx x) (x h) (cos h) (sin h) (y h) (rows d) (s d) (dim d) (bwd b))))
+  ;; Tiled FP32 GEMM with either operand transposed; the output must not alias an input.
+  (def sdk-vulkan-gemm-f32 ((api SdkApi) (ctx int) (a int) (b int) (o int) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> i64 !ffi
+    (sdk-call 1 "rt_vulkan_gemm_f32" st ((ctx x) (a h) (b h) (o h) (m d) (n d) (k d) (ta b) (tb b))))
+  ;; FP32 matrix-vector product, where tb chooses between the two matrix layouts.
+  (def sdk-vulkan-gemv-f32 ((api SdkApi) (ctx int) (a int) (b int) (y int) (n i64) (k i64) (tb bool)) -> i64 !ffi
+    (sdk-call 1 "rt_vulkan_gemv_f32" st ((ctx x) (a h) (b h) (y h) (n d) (k d) (tb b))))
+  ;; Q8_0 dequantizing GEMV, with one FP32 scale for each output row.
+  (def sdk-vulkan-q8-0-gemv ((api SdkApi) (ctx int) (a int) (w int) (s int) (y int) (n i64) (k i64)) -> i64 !ffi
+    (sdk-call 1 "rt_vulkan_q8_0_gemv" st ((ctx x) (a h) (w h) (s h) (y h) (n d) (k d))))
+  ;; Token embedding gather with Metal's id kinds, no-op and host id checks.
+  (def sdk-vulkan-embed-f32 ((api SdkApi) (ctx int) (table int) (ids int) (o int) (cnt i64) (dim i64) (v i64) (kind i64)) -> i64 !ffi
+    (sdk-call 1 "rt_vulkan_embed_f32" st ((ctx x) (table h) (ids h) (o h) (cnt d) (dim d) (v d) (kind i))))
+  ;; Grouped 4-bit dequantizing GEMV; the adapter planner judges the group size after the handles.
+  (def sdk-vulkan-q4-g32-gemv ((api SdkApi) (ctx int) (a int) (w int) (s int) (y int) (n i64) (k i64) (group i64)) -> i64 !ffi
+    (sdk-call 1 "rt_vulkan_q4_g32_gemv" st ((ctx x) (a h) (w h) (s h) (y h) (n d) (k d) (group d))))
+  ;; Grouped-query SDPA over a KV cache with capacity skc and a bottom-right causal mask.
+  (def sdk-vulkan-sdpa-f32 ((api SdkApi) (ctx int) (q int) (k int) (v int) (o int) (bb i64) (hh i64) (hkv i64) (sq i64) (sk i64) (skc i64) (dim i64) (scale f64) (causal bool)) -> i64 !ffi
+    (sdk-call 1 "rt_vulkan_sdpa_f32" st ((ctx x) (q h) (k h) (v h) (o h) (bb d) (hh d) (hkv d) (sq d) (sk d) (skc d) (dim d) (scale f) (causal b))))
+  ;; FP32 to FP16 cast through the SPIR-V packing kernel.
+  (def sdk-vulkan-cast-f32-to-f16 ((api SdkApi) (ctx int) (x int) (y int) (n i64)) -> i64 !ffi (sdk-call 1 "rt_vulkan_cast_f32_to_f16" st ((ctx x) (x h) (y h) (n d))))
+  ;; FP16 to FP32 cast through the SPIR-V unpacking kernel.
+  (def sdk-vulkan-cast-f16-to-f32 ((api SdkApi) (ctx int) (x int) (y int) (n i64)) -> i64 !ffi (sdk-call 1 "rt_vulkan_cast_f16_to_f32" st ((ctx x) (x h) (y h) (n d))))
+  ;; 3D strided FP32 copy from the same 64-byte descriptor Metal uses, NULL included for the adapter to judge.
+  (def sdk-vulkan-copy-strided-f32 ((api SdkApi) (ctx int) (src int) (dst int) (desc int)) -> i64 !ffi (sdk-call 1 "rt_vulkan_copy_strided_f32" st ((ctx x) (src h) (dst h) (desc p))))
+  ;; Grouped 4-bit dequantizing GEMM for prefill, which Metal does not offer.
+  (def sdk-vulkan-q4-g32-gemm ((api SdkApi) (ctx int) (a int) (w int) (s int) (o int) (m i64) (n i64) (k i64) (group i64)) -> i64 !ffi
+    (sdk-call 1 "rt_vulkan_q4_g32_gemm" st ((ctx x) (a h) (w h) (s h) (o h) (m d) (n d) (k d) (group d))))
+  ;; Whether every little-endian token id lies in [0, v), as the adapter's own host guard sees it.
+  (def sdk-vulkan-embed-ids-ok ((api SdkApi) (ids int) (cnt i64) (v i64) (kind i64)) -> bool !ffi (sdk-call 1 "rt_vulkan_embed_ids_ok" bool ((ids p) (cnt d) (v d) (kind i)))))
