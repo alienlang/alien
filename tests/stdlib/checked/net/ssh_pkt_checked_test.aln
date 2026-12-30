@@ -1,0 +1,864 @@
+;;; SSH-2 checked wire codec suite: banners, binary packets in exact and
+;;; streaming mode, string, mpint and name-list primitives with an iterator
+;;; walk, KEXINIT, Ed25519, RSA and ECDSA key blobs, canonical writers with
+;;; untouched destinations, wide scalars at every public argument, and the
+;;; zero-GC and scaling probes the package runner drives.
+(import ssh_pkt_checked :as s)
+
+;; ============================================================================
+;; Helpers and fixtures
+;; ============================================================================
+
+;; Stop with a named difference.
+(def- ck ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name " got=" (str got) " want=" (str want)))))
+
+;; Stop unless v holds.
+(def- yes ((name str) (v bool)) -> i64 (if v 0 (error name)))
+
+;; Bytes of a string as a list, for readable fixtures.
+(def- bl-from ((x str) (i i64)) -> (list i64)
+  (if (fx>= i (len x)) nil (cons (byte x i) (bl-from x (fx+ i 1)))))
+
+;; Bytes of a string.
+(def- bl ((x str)) -> (list i64) (bl-from x 0))
+
+;; n copies of one byte.
+(def- fill ((n i64) (c i64)) -> (list i64)
+  (if (fx<= n 0) nil (cons c (fill (fx- n 1) c))))
+
+;; Big-endian u32 bytes. Fixtures may name lengths no buffer could hold.
+(def- u32l ((n i64)) -> (list i64)
+  (list (fxand (fxshr n 24) 255) (fxand (fxshr n 16) 255)
+    (fxand (fxshr n 8) 255) (fxand n 255)))
+
+;; One wire string around a body list.
+(def- wl ((body (list i64))) -> (list i64) (append (u32l (length body)) body))
+
+;; One wire string around text.
+(def- wt ((x str)) -> (list i64) (wl (bl x)))
+
+;; Store a list into a fresh vector.
+(def- vec-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out (vec-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; A byte vector holding exactly xs.
+(def- vec ((xs (list i64))) -> !u8-vec (vec-loop (u8-vec-make (length xs) 0) xs 0))
+
+;; xs behind pre sentinel bytes and before three more, so slices get tested
+;; against neighbours that would extend a field if a bound slipped.
+(def- framed ((xs (list i64)) (pre i64) (pad i64)) -> !u8-vec
+  (vec-loop (u8-vec-make (fx+ pre (fx+ (length xs) 3)) pad) xs pre))
+
+;; True iff b[p..] starts with xs.
+(def- bytes? ((b &u8-vec) (p i64) (xs (list i64))) -> bool
+  (or (null xs) (and (fx= (u8-vec-ref b p) (car xs)) (bytes? b (fx+ p 1) (cdr xs)))))
+
+;; True iff every byte of b is c, which is how untouched destinations check out.
+(def- all? ((b &u8-vec) (i i64) (c i64)) -> bool
+  (or (fx>= i (u8-vec-len b)) (and (fx= (u8-vec-ref b i) c) (all? b (fx+ i 1) c))))
+
+;; A packet of total bytes in the buffer: length word, padding byte, filler.
+(def- pkt ((pl i64) (pad i64) (total i64)) -> (list i64)
+  (append (append (u32l pl) (list pad)) (fill (fx- total 5) 65)))
+
+;; Ten KEXINIT lists, with list zap emptied when zap is in range. The language
+;; lists, 8 and 9, start empty the way real peers send them.
+(def- kex-lists ((k i64) (zap i64)) -> (list i64)
+  (if (fx= k 10) nil
+    (append (if (or (fx= k zap) (fx>= k 8)) (wl nil) (wt "a"))
+      (kex-lists (fx+ k 1) zap))))
+
+;; A whole KEXINIT with a chosen cookie byte, boolean, and reserved word.
+(def- kex ((zap i64) (cookie i64) (flag i64) (reserved i64)) -> (list i64)
+  (append (cons 20 (fill 16 cookie))
+    (append (kex-lists 0 zap) (append (list flag) (u32l reserved)))))
+
+;; The plain KEXINIT most checks start from.
+(def- kex-ok () -> (list i64) (kex -1 7 0 0))
+
+;; An ECDSA blob with a chosen curve name, point size, and point prefix.
+(def- ec ((ty str) (curve str) (n i64) (pref i64)) -> (list i64)
+  (append (wt ty) (append (wt curve) (wl (cons pref (fill (fx- n 1) 9))))))
+
+;; ============================================================================
+;; Banners
+;; ============================================================================
+
+;; One banner answer at three slice offsets, sentinels on both sides.
+(def- banner-is ((name str) (xs (list i64)) (f i64) (want i64)) -> i64
+  (progn
+    (ck name (s/ssh-banner-validate-range (vec xs) 0 (length xs) f) want)
+    (ck (cat name " slice") (s/ssh-banner-validate-range (framed xs 3 65) 3 (fx+ 3 (length xs)) f) want)
+    (ck (cat name " slice0") (s/ssh-banner-validate-range (framed xs 5 0) 5 (fx+ 5 (length xs)) f) want)))
+
+;; Every byte in the software version and in the comment, one at a time.
+(def- banner-bytes ((c i64)) -> i64
+  (if (fx= c 256) 0
+    (progn
+      (ck (cat "soft byte " (str c))
+        (s/ssh-banner-validate-range (vec (append (bl "SSH-2.0-A") (append (list c) (bl "B\r\n")))) 0 13 0)
+        (if (and (fx>= c 32) (fx<= c 126) (not (fx= c 45))) 0 -5))
+      (ck (cat "comment byte " (str c))
+        (s/ssh-banner-validate-range (vec (append (bl "SSH-2.0-A x") (append (list c) (bl "y\r\n")))) 0 15 0)
+        (if (and (fx>= c 32) (fx<= c 126)) 0 -5))
+      (banner-bytes (fx+ c 1)))))
+
+;; Banner shapes, the 255-byte cap, and the compatibility prefix.
+(def- banners () -> i64
+  (progn
+    (banner-is "plain" (bl "SSH-2.0-OpenSSH_9.6p1\r\n") 0 0)
+    (banner-is "libssh2" (bl "SSH-2.0-libssh2_1.11.0\r\n") 0 0)
+    (banner-is "hyphen in software" (bl "SSH-2.0-my-server-1.2\r\n") 0 -5)
+    (banner-is "hyphen first in software" (bl "SSH-2.0--server\r\n") 0 -5)
+    (banner-is "hyphen last in software" (bl "SSH-2.0-server-\r\n") 0 -5)
+    (banner-is "hyphen only software" (bl "SSH-2.0--\r\n") 0 -5)
+    (banner-is "hyphen software 199" (bl "SSH-1.99-my-server\r\n") 1 -5)
+    (banner-is "hyphen software before comment" (bl "SSH-2.0-my-server words\r\n") 0 -5)
+    (banner-is "hyphens in comment" (bl "SSH-2.0-OpenSSH_9.6 my-server-1.2 -- fine\r\n") 0 0)
+    (banner-is "hyphen in protoversion" (bl "SSH-2-0-OpenSSH_9.6\r\n") 0 -5)
+    (banner-is "double hyphen before protocol" (bl "SSH--2.0-OpenSSH\r\n") 0 -5)
+    (banner-is "tab in software" (bl "SSH-2.0-Open\tSSH\r\n") 0 -5)
+    (banner-is "space splits software" (bl "SSH-2.0-Open SSH-9.6\r\n") 0 0)
+    (banner-is "comment" (bl "SSH-2.0-x some words here\r\n") 0 0)
+    (banner-is "one char" (bl "SSH-2.0-X\r\n") 0 0)
+    (banner-is "punct" (bl "SSH-2.0-!#$%&'()*+,/:;<=>?@[\\]^_`{|}~\r\n") 0 0)
+    (banner-is "199 ok" (bl "SSH-1.99-old\r\n") 1 0)
+    (banner-is "199 comment" (bl "SSH-1.99-old here\r\n") 1 0)
+    (banner-is "199 refused" (bl "SSH-1.99-old\r\n") 0 -5)
+    (banner-is "199 other bits" (bl "SSH-1.99-old\r\n") 7 0)
+    (banner-is "1.5" (bl "SSH-1.5-old\r\n") 1 -5)
+    (banner-is "3.0" (bl "SSH-3.0-new\r\n") 1 -5)
+    (banner-is "bare lf" (bl "SSH-2.0-Xyz\n") 0 -5)
+    (banner-is "bare cr" (bl "SSH-2.0-Xyz\r") 0 -5)
+    (banner-is "lf cr" (bl "SSH-2.0-X\n\r") 0 -5)
+    (banner-is "no term" (bl "SSH-2.0-Xyzzy") 0 -5)
+    (banner-is "empty soft" (bl "SSH-2.0-\r\n") 0 -5)
+    (banner-is "space soft" (bl "SSH-2.0- x\r\n") 0 -5)
+    (banner-is "trailing space" (bl "SSH-2.0-X \r\n") 0 -5)
+    (banner-is "lowercase" (bl "ssh-2.0-Xyz\r\n") 0 -5)
+    (banner-is "no dash" (bl "SSH-2.0Xyzzy\r\n") 0 -5)
+    (banner-is "short" (bl "SSH-2.0-X\r") 0 -5)
+    (banner-is "empty" nil 0 -5)
+    (banner-is "nul" (append (bl "SSH-2.0-X") (append (list 0) (bl "y\r\n"))) 0 -5)
+    (banner-is "embedded cr" (bl "SSH-2.0-X\ry\r\n") 0 -5)
+    (banner-is "embedded lf" (bl "SSH-2.0-X\ny\r\n") 0 -5)
+    (banner-is "del" (append (bl "SSH-2.0-X") (append (list 127) (bl "y\r\n"))) 0 -5)
+    (banner-is "high" (append (bl "SSH-2.0-X") (append (list 195) (bl "y\r\n"))) 0 -5)
+    (banner-is "tab comment" (bl "SSH-2.0-X a\tb\r\n") 0 -5)
+    (banner-is "ctl first in comment" (append (bl "SSH-2.0-X ") (append (list 1) (bl "b\r\n"))) 0 -5)
+    (banner-is "tab first in comment" (bl "SSH-2.0-X \tb\r\n") 0 -5)
+    (banner-is "255" (append (bl "SSH-2.0-") (append (fill 245 97) (bl "\r\n"))) 0 0)
+    (banner-is "256" (append (bl "SSH-2.0-") (append (fill 246 97) (bl "\r\n"))) 0 -2)
+    (banner-is "255 comment" (append (bl "SSH-2.0-x ") (append (fill 243 98) (bl "\r\n"))) 0 0)
+    (banner-is "199 at cap" (append (bl "SSH-1.99-") (append (fill 244 97) (bl "\r\n"))) 1 0)
+    (banner-is "199 over" (append (bl "SSH-1.99-") (append (fill 245 97) (bl "\r\n"))) 1 -2)
+    (banner-is "long garbage" (fill 300 0) 0 -2)
+    (banner-bytes 0)
+    0))
+
+;; ============================================================================
+;; Binary packets
+;; ============================================================================
+
+;; One exact packet answer.
+(def- pkt-is ((name str) (xs (list i64)) (blk i64) (mac i64) (mx i64) (want i64)) -> i64
+  (progn
+    (ck name (s/ssh-pkt-validate-range (vec xs) 0 (length xs) blk mac mx) want)
+    (ck (cat name " slice") (s/ssh-pkt-validate-range (framed xs 4 255) 4 (fx+ 4 (length xs)) blk mac mx) want)))
+
+;; Framing in both modes, including the lengths that used to overflow parsers.
+(def- packets () -> i64
+  (let ((good (pkt 12 4 16)) (aes (pkt 28 10 48)))
+    (progn
+      (pkt-is "minimum" good 8 0 35000 0)
+      (pkt-is "minimum 16" good 16 0 35000 0)
+      (pkt-is "minimum 32" good 32 0 35000 -6)
+      (pkt-is "aes mac" aes 16 16 35000 0)
+      (pkt-is "block 32" (pkt 28 4 32) 32 0 35000 0)
+      (pkt-is "block 64" (pkt 60 4 64) 64 0 35000 0)
+      (pkt-is "block 64 mac" (pkt 60 4 96) 64 32 35000 0)
+      (pkt-is "empty payload" (pkt 12 11 16) 8 0 35000 0)
+      (pkt-is "one payload" (pkt 12 10 16) 8 0 35000 0)
+      (pkt-is "pad 3" (pkt 12 3 16) 8 0 35000 -6)
+      (pkt-is "pad 0" (pkt 12 0 16) 8 0 35000 -6)
+      (pkt-is "pad is length" (pkt 12 12 16) 8 0 35000 -6)
+      (pkt-is "pad past length" (pkt 12 255 16) 8 0 35000 -6)
+      (pkt-is "length 11" (pkt 11 4 15) 8 0 35000 -6)
+      (pkt-is "length 4 aligned" (pkt 4 4 8) 8 0 35000 -6)
+      (pkt-is "length 0" (u32l 0) 8 0 35000 -6)
+      (pkt-is "misaligned 13" (pkt 13 4 17) 8 0 35000 -6)
+      (pkt-is "misaligned 20 of 16" (pkt 20 4 24) 16 0 35000 -6)
+      (pkt-is "aligned 20 of 8" (pkt 20 4 24) 8 0 35000 0)
+      (pkt-is "trailing" (append good (list 0)) 8 0 35000 -4)
+      (pkt-is "trailing mac" aes 16 15 35000 -4)
+      (pkt-is "short mac" aes 16 17 35000 -3)
+      (pkt-is "truncated body" (pkt 12 4 15) 8 0 35000 -3)
+      (pkt-is "only length" (u32l 12) 8 0 35000 -3)
+      (pkt-is "three bytes" (list 0 0 0) 8 0 35000 -3)
+      (pkt-is "empty" nil 8 0 35000 -3)
+      (pkt-is "cap exact" (pkt 12 4 16) 8 0 12 0)
+      (pkt-is "cap under" (pkt 12 4 16) 8 0 11 -2)
+      (pkt-is "cap zero" (pkt 12 4 16) 8 0 0 -2)
+      (pkt-is "huge length" (pkt 4294967295 4 16) 8 0 35000 -2)
+      (pkt-is "wrapping length" (pkt 4294967292 4 16) 8 0 35000 -2)
+      (pkt-is "huge length no cap" (pkt 4294967292 4 16) 8 0 1152921504606846975 -3)
+      (pkt-is "huge misaligned no cap" (pkt 4294967295 4 16) 8 0 1152921504606846975 -6)
+      (pkt-is "huge mac" good 8 1152921504606846975 35000 -3)
+      (ck "big real"
+        (s/ssh-pkt-validate-range (u8-vec-set (put32 (u8-vec-make 35000 65) 34996) 4 200) 0 35000 8 0 35000) 0)
+      (pkt-is "block 0" good 0 0 35000 -1)
+      (pkt-is "block 4" good 4 0 35000 -1)
+      (pkt-is "block 7" good 7 0 35000 -1)
+      (pkt-is "block 9" good 9 0 35000 -1)
+      (pkt-is "block 128" good 128 0 35000 -1)
+      (pkt-is "block negative" good -8 0 35000 -1)
+      (pkt-is "mac negative" good 8 -1 35000 -1)
+      (pkt-is "cap negative" good 8 0 -1 -1)
+      (ck "stream end" (s/ssh-pkt-stream-validate-range (vec (append good good)) 0 32 8 0 35000) 16)
+      (ck "stream second" (s/ssh-pkt-stream-validate-range (vec (append good good)) 16 32 8 0 35000) 32)
+      (ck "stream mac" (s/ssh-pkt-stream-validate-range (vec (append aes (fill 9 0))) 0 57 16 16 35000) 48)
+      (ck "stream junk after" (s/ssh-pkt-stream-validate-range (vec (append good (fill 40 255))) 0 56 8 0 35000) 16)
+      (ck "stream truncated" (s/ssh-pkt-stream-validate-range (vec (pkt 12 4 15)) 0 15 8 0 35000) -3)
+      (ck "stream framing" (s/ssh-pkt-stream-validate-range (vec (pkt 12 3 16)) 0 16 8 0 35000) -6)
+      (ck "stream slice" (s/ssh-pkt-stream-validate-range (framed good 7 0) 7 26 8 0 35000) 23)
+      (ck "payload start" (s/ssh-pkt-payload-start (framed aes 7 0) 7 55 16 16 35000) 12)
+      (ck "payload end" (s/ssh-pkt-payload-end (framed aes 7 0) 7 55 16 16 35000) 29)
+      (ck "payload empty start" (s/ssh-pkt-payload-start (vec (pkt 12 11 16)) 0 16 8 0 35000) 5)
+      (ck "payload empty end" (s/ssh-pkt-payload-end (vec (pkt 12 11 16)) 0 16 8 0 35000) 5)
+      (ck "payload bad" (s/ssh-pkt-payload-end (vec good) 0 16 32 0 35000) -6)
+      0)))
+
+;; ============================================================================
+;; Primitives
+;; ============================================================================
+
+;; Every one-byte mpint, under both sign policies.
+(def- mpint-bytes ((c i64)) -> i64
+  (if (fx= c 256) 0
+    (let ((b (vec (wl (list c)))))
+      (progn
+        (ck (cat "mpint byte " (str c)) (s/ssh-mpint-validate-range b 0 5 0) (if (fx= c 0) -7 0))
+        (ck (cat "mpint nonneg " (str c)) (s/ssh-mpint-validate-range b 0 5 2)
+          (if (or (fx= c 0) (fx>= c 128)) -7 0))
+        (mpint-bytes (fx+ c 1))))))
+
+;; String and mpint shapes, with the minimal-encoding edges spelled out.
+(def- primitives () -> i64
+  (progn
+    (ck "string empty" (s/ssh-string-validate-range (vec (wl nil)) 0 4) 0)
+    (ck "string bytes" (s/ssh-string-validate-range (vec (wl (list 0 255 0))) 0 7) 0)
+    (ck "string huge" (s/ssh-string-validate-range (vec (u32l 4294967295)) 0 4) -3)
+    (ck "string truncated" (s/ssh-string-validate-range (vec (append (u32l 3) (list 1 2))) 0 6) -3)
+    (ck "string trailing" (s/ssh-string-validate-range (vec (append (wl (list 1)) (list 2))) 0 6) -4)
+    (ck "string short header" (s/ssh-string-validate-range (vec (list 0 0 0)) 0 3) -3)
+    (ck "mpint zero" (s/ssh-mpint-validate-range (vec (wl nil)) 0 4 0) 0)
+    (ck "mpint zero byte" (s/ssh-mpint-validate-range (vec (wl (list 0))) 0 5 0) -7)
+    (ck "mpint zero two" (s/ssh-mpint-validate-range (vec (wl (list 0 0))) 0 6 0) -7)
+    (ck "mpint 127" (s/ssh-mpint-validate-range (vec (wl (list 127))) 0 5 0) 0)
+    (ck "mpint 128" (s/ssh-mpint-validate-range (vec (wl (list 0 128))) 0 6 0) 0)
+    (ck "mpint 128 padded" (s/ssh-mpint-validate-range (vec (wl (list 0 0 128))) 0 7 0) -7)
+    (ck "mpint lead zero clear" (s/ssh-mpint-validate-range (vec (wl (list 0 127))) 0 6 0) -7)
+    (ck "mpint minus one" (s/ssh-mpint-validate-range (vec (wl (list 255))) 0 5 0) 0)
+    (ck "mpint minus one padded" (s/ssh-mpint-validate-range (vec (wl (list 255 255))) 0 6 0) -7)
+    (ck "mpint ff 7f" (s/ssh-mpint-validate-range (vec (wl (list 255 127))) 0 6 0) 0)
+    (ck "mpint ff 80" (s/ssh-mpint-validate-range (vec (wl (list 255 128))) 0 6 0) -7)
+    (ck "mpint 80 00" (s/ssh-mpint-validate-range (vec (wl (list 128 0))) 0 6 0) 0)
+    (ck "mpint negative refused" (s/ssh-mpint-validate-range (vec (wl (list 255 127))) 0 6 2) -7)
+    (ck "mpint zero nonneg" (s/ssh-mpint-validate-range (vec (wl nil)) 0 4 2) 0)
+    (ck "mpint 128 nonneg" (s/ssh-mpint-validate-range (vec (wl (list 0 255))) 0 6 2) 0)
+    (ck "mpint huge" (s/ssh-mpint-validate-range (vec (u32l 4294967295)) 0 4 0) -3)
+    (ck "mpint trailing" (s/ssh-mpint-validate-range (vec (append (wl (list 1)) (list 2))) 0 6 0) -4)
+    (ck "mpint long" (s/ssh-mpint-validate-range (vec (wl (cons 0 (cons 128 (fill 60 3))))) 0 66 2) 0)
+    (mpint-bytes 0)
+    0))
+
+;; Walk a name-list with the iterator and answer the last code, counting names
+;; into acc. Comparing this with the exact validator is the parity check.
+(def- walk ((b &u8-vec) (st i64) (p i64) (e i64) (m !i64-vec) (acc i64)) -> i64
+  (let* (((m1 !i64-vec) (s/ssh-namelist-next-range b st p e m))
+         (rc (s/ssh-item-get m1 0))
+         (nx (s/ssh-item-get m1 3)))
+    (cond
+      ((fx= rc 0) (walk b st nx e m1 (fx+ acc 1)))
+      ((fx= rc 1) acc)
+      (t rc))))
+
+;; Validator and iterator walk must agree on one fixture, count included.
+(def- namelist-is ((name str) (xs (list i64)) (want i64) (count i64)) -> i64
+  (let ((b (framed xs 2 44)) (e (fx+ 2 (length xs))))
+    (progn
+      (ck name (s/ssh-namelist-validate-range b 2 e) want)
+      (ck (cat name " walk") (walk b 2 6 e (s/ssh-item-new) 0)
+        (if (fx= want 0) count want)))))
+
+;; Every byte as a whole name, so the comma fails as an empty name.
+(def- name-bytes ((c i64)) -> i64
+  (if (fx= c 256) 0
+    (progn
+      (ck (cat "name byte " (str c)) (s/ssh-namelist-validate-range (vec (wl (list c))) 0 5)
+        (if (and (fx>= c 33) (fx<= c 126) (not (fx= c 44))) 0 -8))
+      (name-bytes (fx+ c 1)))))
+
+;; Name-list grammar, iterator records, and cursor refusals.
+(def- namelists () -> i64
+  (progn
+    (namelist-is "empty list" (wl nil) 0 0)
+    (namelist-is "one name" (wt "curve25519-sha256") 0 1)
+    (namelist-is "several" (wt "aes128-ctr,aes192-ctr,aes256-ctr") 0 3)
+    (namelist-is "domain name" (wt "x@example.com") 0 1)
+    (namelist-is "64" (wl (fill 64 97)) 0 1)
+    (namelist-is "65" (wl (fill 65 97)) -8 0)
+    (namelist-is "65 second" (wl (append (bl "a,") (fill 65 98))) -8 0)
+    (namelist-is "leading comma" (wt ",a") -8 0)
+    (namelist-is "trailing comma" (wt "a,") -8 0)
+    (namelist-is "double comma" (wt "a,,b") -8 0)
+    (namelist-is "only comma" (wt ",") -8 0)
+    (namelist-is "space" (wt "a b") -8 0)
+    (namelist-is "nul name" (wl (list 97 0 98)) -8 0)
+    (namelist-is "high name" (wl (list 97 200)) -8 0)
+    (namelist-is "del name" (wl (list 97 127)) -8 0)
+    (namelist-is "huge list" (u32l 4294967295) -3 0)
+    (namelist-is "truncated list" (append (u32l 5) (bl "ab")) -3 0)
+    (namelist-is "trailing list" (append (wt "a") (list 98)) -4 0)
+    (namelist-is "bad names beat trailing" (append (wt "a,") (list 98)) -8 0)
+    (namelist-is "empty with trailing" (append (wl nil) (list 98)) -4 0)
+    (namelist-is "short header" (list 0 0) -3 0)
+    (name-bytes 0)
+    (let* ((b (framed (wt "ab,cde") 2 44))
+           ((m1 !i64-vec) (s/ssh-namelist-next-range b 2 6 12 (i64-vec-make 6 77)))
+           (a (s/ssh-item-get m1 3))
+           ((m2 !i64-vec) (s/ssh-namelist-next-range b 2 a 12 m1))
+           ((m3 !i64-vec) (s/ssh-namelist-next-range b 2 (s/ssh-item-get m2 3) 12 m2)))
+      (progn
+        (ck "item canary" (i64-vec-ref m3 4) 77)
+        (ck "done rc" (s/ssh-item-get m3 0) 1)
+        (ck "done start" (s/ssh-item-get m3 1) -1)
+        (ck "done end" (s/ssh-item-get m3 2) -1)
+        (ck "done next" (s/ssh-item-get m3 3) 12)))
+    (let* ((b (framed (wt "ab,cde") 2 44))
+           ((m1 !i64-vec) (s/ssh-namelist-next-range b 2 6 12 (s/ssh-item-new))))
+      (progn
+        (ck "item rc" (s/ssh-item-get m1 0) 0) (ck "item start" (s/ssh-item-get m1 1) 6)
+        (ck "item end" (s/ssh-item-get m1 2) 8) (ck "item next" (s/ssh-item-get m1 3) 9)
+        (ck "item idx high" (s/ssh-item-get m1 4) -1)
+        (ck "item idx negative" (s/ssh-item-get m1 -1) -1)
+        (let* (((m2 !i64-vec) (s/ssh-namelist-next-range b 2 7 12 m1)))
+          (progn (ck "mid name cursor" (s/ssh-item-get m2 0) -1)
+            (ck "mid name next" (s/ssh-item-get m2 3) -1)
+            (let* (((m3 !i64-vec) (s/ssh-namelist-next-range b 2 8 12 m2)))
+              (ck "comma cursor" (s/ssh-item-get m3 0) -1))))))
+    (let* ((b (vec (wt "ab")))
+           ((short !i64-vec) (s/ssh-namelist-next-range b 0 4 6 (i64-vec-make 3 77)))
+           ((empty !i64-vec) (s/ssh-namelist-next-range b 0 4 6 (i64-vec-make 0 0))))
+      (progn
+        (ck "short item cleared" (i64-vec-ref short 0) -1)
+        (ck "short item read" (s/ssh-item-get short 0) -1)
+        (ck "empty item" (i64-vec-len empty) 0)))
+    0))
+
+;; ============================================================================
+;; KEXINIT and key blobs
+;; ============================================================================
+
+;; Emptying any algorithm list fails; the language lists may stay empty.
+(def- kex-zaps ((k i64)) -> i64
+  (if (fx= k 8) 0
+    (progn (ck (cat "kex empty " (str k))
+             (s/ssh-kexinit-validate-range (vec (kex k 7 0 0)) 0 (length (kex k 7 0 0)) 0) -8)
+      (kex-zaps (fx+ k 1)))))
+
+;; KEXINIT in a realistic spelling and in each of its failure modes.
+(def- kexinits () -> i64
+  (let* ((names (append (wt "curve25519-sha256,ecdh-sha2-nistp256")
+                  (append (wt "ssh-ed25519,rsa-sha2-512")
+                    (append (wt "aes128-ctr") (append (wt "aes128-ctr")
+                      (append (wt "hmac-sha2-256") (append (wt "hmac-sha2-256")
+                        (append (wt "none") (append (wt "none")
+                          (append (wt "en") (wt "")))))))))))
+         (real (append (cons 20 (fill 16 200)) (append names (list 1 0 0 0 0)))))
+    (progn
+      (ck "kex real" (s/ssh-kexinit-validate-range (framed real 3 20) 3 (fx+ 3 (length real)) 4) 0)
+      (ck "kex plain" (s/ssh-kexinit-validate-range (vec (kex-ok)) 0 (length (kex-ok)) 0) 0)
+      (ck "kex cookie zeros" (s/ssh-kexinit-validate-range (vec (kex -1 0 0 0)) 0 (length (kex-ok)) 0) 0)
+      (ck "kex bool 1" (s/ssh-kexinit-validate-range (vec (kex -1 7 1 0)) 0 (length (kex-ok)) 4) 0)
+      (ck "kex bool 2 loose" (s/ssh-kexinit-validate-range (vec (kex -1 7 2 0)) 0 (length (kex-ok)) 0) 0)
+      (ck "kex bool 255 loose" (s/ssh-kexinit-validate-range (vec (kex -1 7 255 0)) 0 (length (kex-ok)) 3) 0)
+      (ck "kex bool 2 strict" (s/ssh-kexinit-validate-range (vec (kex -1 7 2 0)) 0 (length (kex-ok)) 4) -9)
+      (ck "kex reserved low" (s/ssh-kexinit-validate-range (vec (kex -1 7 0 1)) 0 (length (kex-ok)) 0) -9)
+      (ck "kex reserved high" (s/ssh-kexinit-validate-range (vec (kex -1 7 0 16777216)) 0 (length (kex-ok)) 0) -9)
+      (ck "kex type 19" (s/ssh-kexinit-validate-range (vec (cons 19 (cdr (kex-ok)))) 0 (length (kex-ok)) 0) -9)
+      (ck "kex type 21" (s/ssh-kexinit-validate-range (vec (cons 21 (cdr (kex-ok)))) 0 (length (kex-ok)) 0) -9)
+      (ck "kex type only" (s/ssh-kexinit-validate-range (vec (list 21)) 0 1 0) -9)
+      (ck "kex empty input" (s/ssh-kexinit-validate-range (vec nil) 0 0 0) -3)
+      (ck "kex short cookie" (s/ssh-kexinit-validate-range (vec (cons 20 (fill 15 7))) 0 16 0) -3)
+      (ck "kex no lists" (s/ssh-kexinit-validate-range (vec (cons 20 (fill 16 7))) 0 17 0) -3)
+      (ck "kex trailing" (s/ssh-kexinit-validate-range (vec (append (kex-ok) (list 0))) 0 (fx+ 1 (length (kex-ok))) 0) -4)
+      (ck "kex short tail" (s/ssh-kexinit-validate-range (vec (kex-ok)) 0 (fx- (length (kex-ok)) 1) 0) -3)
+      (kex-zaps 0)
+      (let ((bad (append (cons 20 (fill 16 7))
+                   (append (wt "a,,b") (append (kex-lists 1 -1) (list 0 0 0 0 0))))))
+        (ck "kex double comma" (s/ssh-kexinit-validate-range (vec bad) 0 (length bad) 0) -8))
+      (let ((bad (append (cons 20 (fill 16 7))
+                   (append (u32l 4294967295) (kex-lists 1 -1)))))
+        (ck "kex huge list" (s/ssh-kexinit-validate-range (vec bad) 0 (length bad) 0) -3))
+      (let ((bad (append (cons 20 (fill 16 7))
+                   (append (wl (fill 65 97)) (append (kex-lists 1 -1) (list 0 0 0 0 0))))))
+        (ck "kex long name" (s/ssh-kexinit-validate-range (vec bad) 0 (length bad) 0) -8))
+      0)))
+
+;; One key blob answer, plain and sliced.
+(def- key-is ((name str) (xs (list i64)) (want i64)) -> i64
+  (progn
+    (ck name (s/ssh-pubkey-validate-range (vec xs) 0 (length xs)) want)
+    (ck (cat name " slice") (s/ssh-pubkey-validate-range (framed xs 3 65) 3 (fx+ 3 (length xs))) want)))
+
+;; The five key types and the ways their blobs go wrong.
+(def- pubkeys () -> i64
+  (let ((ed (append (wt "ssh-ed25519") (wl (fill 32 5))))
+        (rsa (append (wt "ssh-rsa")
+               (append (wl (list 1 0 1)) (wl (cons 0 (cons 128 (fill 255 3))))))))
+    (progn
+      (key-is "ed25519" ed 0)
+      (key-is "ed25519 31" (append (wt "ssh-ed25519") (wl (fill 31 5))) -10)
+      (key-is "ed25519 33" (append (wt "ssh-ed25519") (wl (fill 33 5))) -10)
+      (key-is "ed25519 empty" (append (wt "ssh-ed25519") (wl nil)) -10)
+      (key-is "ed25519 trailing" (append ed (list 0)) -4)
+      (key-is "ed25519 truncated" (append (wt "ssh-ed25519") (append (u32l 32) (fill 31 5))) -3)
+      (key-is "rsa" rsa 0)
+      (key-is "rsa small" (append (wt "ssh-rsa") (append (wl (list 3)) (wl (list 127)))) 0)
+      (key-is "rsa e zero" (append (wt "ssh-rsa") (append (wl nil) (wl (list 127)))) -10)
+      (key-is "rsa n zero" (append (wt "ssh-rsa") (append (wl (list 3)) (wl nil))) -10)
+      (key-is "rsa e negative" (append (wt "ssh-rsa") (append (wl (list 255)) (wl (list 127)))) -10)
+      (key-is "rsa n negative" (append (wt "ssh-rsa") (append (wl (list 3)) (wl (list 128 0)))) -10)
+      (key-is "rsa e padded" (append (wt "ssh-rsa") (append (wl (list 0 3)) (wl (list 127)))) -7)
+      (key-is "rsa n padded" (append (wt "ssh-rsa") (append (wl (list 3)) (wl (list 0 127)))) -7)
+      (key-is "rsa trailing" (append rsa (list 1)) -4)
+      (key-is "rsa missing n" (append (wt "ssh-rsa") (wl (list 3))) -3)
+      (key-is "p256" (ec "ecdsa-sha2-nistp256" "nistp256" 65 4) 0)
+      (key-is "p384" (ec "ecdsa-sha2-nistp384" "nistp384" 97 4) 0)
+      (key-is "p521" (ec "ecdsa-sha2-nistp521" "nistp521" 133 4) 0)
+      (key-is "p256 wrong curve" (ec "ecdsa-sha2-nistp256" "nistp384" 65 4) -10)
+      (key-is "p521 wrong curve" (ec "ecdsa-sha2-nistp521" "nistp256" 133 4) -10)
+      (key-is "p256 short point" (ec "ecdsa-sha2-nistp256" "nistp256" 64 4) -10)
+      (key-is "p256 long point" (ec "ecdsa-sha2-nistp256" "nistp256" 66 4) -10)
+      (key-is "p384 p256 point" (ec "ecdsa-sha2-nistp384" "nistp384" 65 4) -10)
+      (key-is "p256 compressed" (ec "ecdsa-sha2-nistp256" "nistp256" 65 2) -10)
+      (key-is "p256 prefix 3" (ec "ecdsa-sha2-nistp256" "nistp256" 65 3) -10)
+      (key-is "p256 prefix 0" (ec "ecdsa-sha2-nistp256" "nistp256" 65 0) -10)
+      (key-is "dss" (append (wt "ssh-dss") (wl (fill 32 5))) -10)
+      (key-is "unknown" (append (wt "x-experimental") (wl nil)) -10)
+      (key-is "case" (append (wt "SSH-ED25519") (wl (fill 32 5))) -10)
+      (key-is "empty type" (wl nil) -10)
+      (key-is "no type" nil -3)
+      (key-is "huge type" (u32l 4294967295) -3)
+      0)))
+
+;; ============================================================================
+;; Writers
+;; ============================================================================
+
+;; Every byte in the software span the writer is handed, and every byte in
+;; the comment span. The minus sign and all whitespace belong to neither the
+;; software version nor, apart from the space itself, the comment.
+(def- banner-emit-bytes ((c i64)) -> i64
+  (if (fx= c 256) 0
+    (let ((src (vec (list 65 c 66))))
+      (progn
+        (ck (cat "emit soft byte " (str c)) (s/ssh-emit-banner-check src 0 3 3 3 0 0 64)
+          (if (and (fx>= c 33) (fx<= c 126) (not (fx= c 45))) 13 -5))
+        (yes (cat "emit soft byte untouched " (str c))
+          (or (and (fx>= c 33) (fx<= c 126) (not (fx= c 45)))
+            (all? (s/ssh-emit-banner-into src 0 3 3 3 0 (u8-vec-make 32 170) 0) 0 170)))
+        (ck (cat "emit comment byte " (str c)) (s/ssh-emit-banner-check src 0 1 0 3 0 0 64)
+          (if (and (fx>= c 32) (fx<= c 126)) 15 -5))
+        (banner-emit-bytes (fx+ c 1))))))
+
+;; Banner, header, string, and mpint writers, refusals included. Every refusal
+;; gets a sentinel destination, because a partial write is the real failure.
+(def- writers () -> i64
+  (let ((src (vec (append (bl "OpenSSH_9.6") (bl "hello world")))))
+    (progn
+      (ck "banner check" (s/ssh-emit-banner-check src 0 11 11 22 0 2 64) 33)
+      (ck "banner check plain" (s/ssh-emit-banner-check src 0 11 11 11 0 0 64) 21)
+      (ck "banner check 199" (s/ssh-emit-banner-check src 0 11 11 11 1 0 64) 22)
+      (ck "banner check room" (s/ssh-emit-banner-check src 0 11 11 11 0 44 64) -1)
+      (ck "banner check exact room" (s/ssh-emit-banner-check src 0 11 11 11 0 43 64) 21)
+      (ck "banner check empty" (s/ssh-emit-banner-check src 3 3 3 3 0 0 64) -5)
+      (ck "banner check space" (s/ssh-emit-banner-check src 11 22 22 22 0 0 64) -5)
+      (banner-emit-bytes 0)
+      (let ((bad (vec (bl "my-server-1.2\thello"))))
+        (progn
+          (ck "banner check hyphen" (s/ssh-emit-banner-check bad 0 13 13 13 0 0 64) -5)
+          (ck "banner check hyphen 199" (s/ssh-emit-banner-check bad 0 13 13 13 1 0 64) -5)
+          (yes "banner hyphen untouched"
+            (all? (s/ssh-emit-banner-into bad 0 13 13 13 0 (u8-vec-make 40 170) 0) 0 170))
+          (ck "banner check tab" (s/ssh-emit-banner-check bad 13 19 19 19 0 0 64) -5)
+          (yes "banner tab untouched"
+            (all? (s/ssh-emit-banner-into bad 13 19 19 19 0 (u8-vec-make 40 170) 0) 0 170))))
+      (let* ((ok-src (vec (append (bl "libssh2_1.11.0") (bl "my-server -- fine"))))
+             ((d !u8-vec) (s/ssh-emit-banner-into ok-src 0 14 14 31 0 (u8-vec-make 64 170) 0)))
+        (progn
+          (yes "banner hyphen comment bytes"
+            (bytes? d 0 (bl "SSH-2.0-libssh2_1.11.0 my-server -- fine\r\n")))
+          (ck "banner hyphen comment validator" (s/ssh-banner-validate-range d 0 42 0) 0)))
+      (let (((d !u8-vec) (s/ssh-emit-banner-into src 0 11 11 22 0 (u8-vec-make 40 170) 2)))
+        (progn
+          (yes "banner bytes" (bytes? d 2 (bl "SSH-2.0-OpenSSH_9.6 hello world\r\n")))
+          (ck "banner validator" (s/ssh-banner-validate-range d 2 35 0) 0)
+          (ck "banner canary" (u8-vec-ref d 1) 170)
+          (ck "banner canary after" (u8-vec-ref d 35) 170)))
+      (let (((d !u8-vec) (s/ssh-emit-banner-into src 0 11 11 11 1 (u8-vec-make 40 170) 0)))
+        (progn (yes "banner 199 bytes" (bytes? d 0 (bl "SSH-1.99-OpenSSH_9.6\r\n")))
+          (ck "banner 199 validator" (s/ssh-banner-validate-range d 0 22 1) 0)))
+      (yes "banner refusal untouched"
+        (all? (s/ssh-emit-banner-into src 11 22 22 22 0 (u8-vec-make 40 170) 0) 0 170))
+      (yes "banner room untouched"
+        (all? (s/ssh-emit-banner-into src 0 11 11 22 0 (u8-vec-make 20 170) 0) 0 170))
+      (yes "banner flags untouched"
+        (all? (s/ssh-emit-banner-into src 0 11 11 11 8 (u8-vec-make 40 170) 0) 0 170))
+      (let ((big (vec (fill 300 97))))
+        (progn (ck "banner check long" (s/ssh-emit-banner-check big 0 246 246 246 0 0 400) -2)
+          (ck "banner check cap" (s/ssh-emit-banner-check big 0 245 245 245 0 0 255) 255)
+          (yes "banner long untouched"
+            (all? (s/ssh-emit-banner-into big 0 246 246 246 0 (u8-vec-make 400 170) 0) 0 170))))
+      (ck "header check" (s/ssh-emit-pkt-header-check 28 10 16 35000 3 32) 5)
+      (ck "header check cap" (s/ssh-emit-pkt-header-check 28 10 16 27 0 32) -2)
+      (ck "header check alignment" (s/ssh-emit-pkt-header-check 29 10 16 35000 0 32) -6)
+      (ck "header check minimum" (s/ssh-emit-pkt-header-check 4 4 8 35000 0 32) -6)
+      (ck "header check pad" (s/ssh-emit-pkt-header-check 12 3 8 35000 0 32) -6)
+      (ck "header check pad end" (s/ssh-emit-pkt-header-check 12 12 8 35000 0 32) -6)
+      (ck "header check pad byte" (s/ssh-emit-pkt-header-check 508 256 8 35000 0 32) -6)
+      (ck "header check block" (s/ssh-emit-pkt-header-check 12 4 9 35000 0 32) -1)
+      (ck "header check room" (s/ssh-emit-pkt-header-check 12 4 8 35000 28 32) -1)
+      (ck "header check huge" (s/ssh-emit-pkt-header-check 4294967296 4 8 1152921504606846975 0 32) -2)
+      (let (((d !u8-vec) (s/ssh-emit-pkt-header-into 28 10 16 35000 (u8-vec-make 32 170) 3)))
+        (progn (yes "header bytes" (bytes? d 3 (list 0 0 0 28 10)))
+          (ck "header canary" (u8-vec-ref d 8) 170)))
+      (let (((d !u8-vec) (s/ssh-emit-pkt-header-into 16777212 4 8 20000000 (u8-vec-make 8 170) 0)))
+        (yes "header large word" (bytes? d 0 (list 0 255 255 252 4))))
+      (yes "header refusal untouched"
+        (all? (s/ssh-emit-pkt-header-into 29 10 16 35000 (u8-vec-make 32 170) 0) 0 170))
+      (ck "string check" (s/ssh-emit-string-check src 0 11 1 32) 15)
+      (ck "string check empty" (s/ssh-emit-string-check src 4 4 0 4) 4)
+      (ck "string check room" (s/ssh-emit-string-check src 0 11 0 14) -1)
+      (ck "string check span" (s/ssh-emit-string-check src 0 23 0 64) -1)
+      (let (((d !u8-vec) (s/ssh-emit-string-into src 0 11 (u8-vec-make 32 170) 1)))
+        (progn (yes "string bytes" (bytes? d 1 (wt "OpenSSH_9.6")))
+          (ck "string round trip" (s/ssh-string-validate-range d 1 16) 0)))
+      (yes "string refusal untouched"
+        (all? (s/ssh-emit-string-into src 0 11 (u8-vec-make 14 170) 0) 0 170))
+      0)))
+
+;; One mpint writer case: the size, the bytes, and the validator's verdict.
+(def- mpint-writes ((name str) (xs (list i64)) (f i64) (want (list i64))) -> i64
+  (let ((src (framed xs 2 99)))
+    (progn
+      (ck (cat name " check") (s/ssh-emit-mpint-check src 2 (fx+ 2 (length xs)) f 1 32) (length want))
+      (let (((d !u8-vec) (s/ssh-emit-mpint-into src 2 (fx+ 2 (length xs)) f (u8-vec-make 32 170) 1)))
+        (progn (yes (cat name " bytes") (bytes? d 1 want))
+          (ck (cat name " canary") (u8-vec-ref d (fx+ 1 (length want))) 170)
+          (ck (cat name " round trip")
+            (s/ssh-mpint-validate-range d 1 (fx+ 1 (length want)) f) 0))))))
+
+;; Canonicalization strips exactly the bytes the validator would complain about.
+(def- mpint-writer () -> i64
+  (progn
+    (mpint-writes "mpint empty" nil 0 (wl nil))
+    (mpint-writes "mpint zero" (list 0) 2 (wl nil))
+    (mpint-writes "mpint zeros" (list 0 0 0) 2 (wl nil))
+    (mpint-writes "mpint one" (list 0 0 1) 2 (wl (list 1)))
+    (mpint-writes "mpint 127" (list 0 127) 2 (wl (list 127)))
+    (mpint-writes "mpint 128" (list 0 0 128) 2 (wl (list 0 128)))
+    (mpint-writes "mpint ff" (list 0 255) 2 (wl (list 0 255)))
+    (mpint-writes "mpint minus one" (list 255 255 255) 0 (wl (list 255)))
+    (mpint-writes "mpint ff7f" (list 255 255 127) 0 (wl (list 255 127)))
+    (mpint-writes "mpint 8000" (list 255 128 0) 0 (wl (list 128 0)))
+    (mpint-writes "mpint big" (cons 0 (cons 0 (cons 128 (fill 20 3)))) 2
+      (wl (cons 0 (cons 128 (fill 20 3)))))
+    (let ((src (vec (list 255 127))))
+      (progn (ck "mpint negative check" (s/ssh-emit-mpint-check src 0 2 2 0 32) -7)
+        (yes "mpint negative untouched"
+          (all? (s/ssh-emit-mpint-into src 0 2 2 (u8-vec-make 32 170) 0) 0 170))
+        (ck "mpint room" (s/ssh-emit-mpint-check src 0 2 0 0 5) -1)
+        (yes "mpint room untouched"
+          (all? (s/ssh-emit-mpint-into src 0 2 0 (u8-vec-make 5 170) 0) 0 170))))
+    0))
+
+;; ============================================================================
+;; Arguments, wide scalars, and scale
+;; ============================================================================
+
+;; Plain bad arguments on every entry point.
+(def- arguments () -> i64
+  (let ((b (vec (pkt 12 4 16))))
+    (progn
+      (ck "flags" (s/SSH_FLAG_ALLOW_199) 1)
+      (ck "flags mpint" (s/SSH_FLAG_MPINT_NONNEG) 2)
+      (ck "flags bool" (s/SSH_FLAG_STRICT_BOOLEAN) 4)
+      (ck "default cap" (s/SSH_DEFAULT_MAX_PKT) 35000)
+      (ck "kex msg" (s/SSH_MSG_KEXINIT) 20)
+      (ck "span reversed" (s/ssh-banner-validate-range b 5 4 0) -1)
+      (ck "span past end" (s/ssh-pkt-validate-range b 0 17 8 0 35000) -1)
+      (ck "span negative" (s/ssh-string-validate-range b -1 4) -1)
+      (ck "flags high" (s/ssh-kexinit-validate-range b 0 16 8) -1)
+      (ck "flags negative" (s/ssh-mpint-validate-range b 0 4 -1) -1)
+      (ck "pubkey span" (s/ssh-pubkey-validate-range b 0 99) -1)
+      (ck "namelist span" (s/ssh-namelist-validate-range b 9 4) -1)
+      (ck "emit wp negative" (s/ssh-emit-string-check b 0 4 -1 32) -1)
+      (ck "emit dlen negative" (s/ssh-emit-string-check b 0 4 0 -1) -1)
+      (ck "emit wp past" (s/ssh-emit-string-check b 0 0 33 32) -1)
+      (ck "forged item max" (s/ssh-item-get (i64-vec-make 4 9223372036854775807) 0) -1)
+      (ck "forged item min" (s/ssh-item-get (i64-vec-make 4 -9223372036854775808) 1) -1)
+      (ck "forged item 2^60" (s/ssh-item-get (i64-vec-make 4 1152921504606846976) 2) -1)
+      (ck "item low endpoint" (s/ssh-item-get (i64-vec-make 4 -1152921504606846976) 3) -1152921504606846976)
+      (ck "item high endpoint" (s/ssh-item-get (i64-vec-make 4 1152921504606846975) 0) 1152921504606846975)
+      0)))
+
+;; One wide value in every public scalar position. Writers answer through
+;; their check export and through a sentinel destination, since a destination
+;; can't itself carry -1. Taking int here keeps the literal unconverted.
+(def- wide-one ((w int)) -> i64
+  (let ((b (vec (append (pkt 12 4 16) (wt "a,b")))))
+    (progn
+      (ck "w banner s" (s/ssh-banner-validate-range b w 16 0) -1)
+      (ck "w banner e" (s/ssh-banner-validate-range b 0 w 0) -1)
+      (ck "w banner f" (s/ssh-banner-validate-range b 0 16 w) -1)
+      (ck "w pkt s" (s/ssh-pkt-validate-range b w 16 8 0 35000) -1)
+      (ck "w pkt e" (s/ssh-pkt-validate-range b 0 w 8 0 35000) -1)
+      (ck "w pkt blk" (s/ssh-pkt-validate-range b 0 16 w 0 35000) -1)
+      (ck "w pkt mac" (s/ssh-pkt-validate-range b 0 16 8 w 35000) -1)
+      (ck "w pkt max" (s/ssh-pkt-validate-range b 0 16 8 0 w) -1)
+      (ck "w stream s" (s/ssh-pkt-stream-validate-range b w 16 8 0 35000) -1)
+      (ck "w stream e" (s/ssh-pkt-stream-validate-range b 0 w 8 0 35000) -1)
+      (ck "w stream blk" (s/ssh-pkt-stream-validate-range b 0 16 w 0 35000) -1)
+      (ck "w stream mac" (s/ssh-pkt-stream-validate-range b 0 16 8 w 35000) -1)
+      (ck "w stream max" (s/ssh-pkt-stream-validate-range b 0 16 8 0 w) -1)
+      (ck "w payload s" (s/ssh-pkt-payload-start b w 16 8 0 35000) -1)
+      (ck "w payload mac" (s/ssh-pkt-payload-start b 0 16 8 w 35000) -1)
+      (ck "w payload end e" (s/ssh-pkt-payload-end b 0 w 8 0 35000) -1)
+      (ck "w payload end max" (s/ssh-pkt-payload-end b 0 16 8 0 w) -1)
+      (ck "w string s" (s/ssh-string-validate-range b w 16) -1)
+      (ck "w string e" (s/ssh-string-validate-range b 0 w) -1)
+      (ck "w mpint s" (s/ssh-mpint-validate-range b w 16 0) -1)
+      (ck "w mpint e" (s/ssh-mpint-validate-range b 0 w 0) -1)
+      (ck "w mpint f" (s/ssh-mpint-validate-range b 0 16 w) -1)
+      (ck "w namelist s" (s/ssh-namelist-validate-range b w 16) -1)
+      (ck "w namelist e" (s/ssh-namelist-validate-range b 0 w) -1)
+      (ck "w next s" (s/ssh-item-get (s/ssh-namelist-next-range b w 20 23 (s/ssh-item-new)) 0) -1)
+      (ck "w next p" (s/ssh-item-get (s/ssh-namelist-next-range b 16 w 23 (s/ssh-item-new)) 0) -1)
+      (ck "w next e" (s/ssh-item-get (s/ssh-namelist-next-range b 16 20 w (s/ssh-item-new)) 0) -1)
+      (ck "w item idx" (s/ssh-item-get (s/ssh-item-new) w) -1)
+      (ck "w kex s" (s/ssh-kexinit-validate-range b w 16 0) -1)
+      (ck "w kex e" (s/ssh-kexinit-validate-range b 0 w 0) -1)
+      (ck "w kex f" (s/ssh-kexinit-validate-range b 0 16 w) -1)
+      (ck "w key s" (s/ssh-pubkey-validate-range b w 16) -1)
+      (ck "w key e" (s/ssh-pubkey-validate-range b 0 w) -1)
+      (ck "w emit banner sp" (s/ssh-emit-banner-check b w 4 4 4 0 0 64) -1)
+      (ck "w emit banner se" (s/ssh-emit-banner-check b 0 w 4 4 0 0 64) -1)
+      (ck "w emit banner cp" (s/ssh-emit-banner-check b 0 4 w 4 0 0 64) -1)
+      (ck "w emit banner ce" (s/ssh-emit-banner-check b 0 4 4 w 0 0 64) -1)
+      (ck "w emit banner f" (s/ssh-emit-banner-check b 0 4 4 4 w 0 64) -1)
+      (ck "w emit banner wp" (s/ssh-emit-banner-check b 0 4 4 4 0 w 64) -1)
+      (ck "w emit banner dlen" (s/ssh-emit-banner-check b 0 4 4 4 0 0 w) -1)
+      (ck "w header pl" (s/ssh-emit-pkt-header-check w 4 8 35000 0 32) -1)
+      (ck "w header pad" (s/ssh-emit-pkt-header-check 12 w 8 35000 0 32) -1)
+      (ck "w header blk" (s/ssh-emit-pkt-header-check 12 4 w 35000 0 32) -1)
+      (ck "w header max" (s/ssh-emit-pkt-header-check 12 4 8 w 0 32) -1)
+      (ck "w header wp" (s/ssh-emit-pkt-header-check 12 4 8 35000 w 32) -1)
+      (ck "w header dlen" (s/ssh-emit-pkt-header-check 12 4 8 35000 0 w) -1)
+      (ck "w emit string sp" (s/ssh-emit-string-check b w 4 0 32) -1)
+      (ck "w emit string se" (s/ssh-emit-string-check b 0 w 0 32) -1)
+      (ck "w emit string wp" (s/ssh-emit-string-check b 0 4 w 32) -1)
+      (ck "w emit string dlen" (s/ssh-emit-string-check b 0 4 0 w) -1)
+      (ck "w emit mpint sp" (s/ssh-emit-mpint-check b w 4 0 0 32) -1)
+      (ck "w emit mpint se" (s/ssh-emit-mpint-check b 0 w 0 0 32) -1)
+      (ck "w emit mpint f" (s/ssh-emit-mpint-check b 0 4 w 0 32) -1)
+      (ck "w emit mpint wp" (s/ssh-emit-mpint-check b 0 4 0 w 32) -1)
+      (ck "w emit mpint dlen" (s/ssh-emit-mpint-check b 0 4 0 0 w) -1)
+      (yes "w banner into" (all? (s/ssh-emit-banner-into b 0 4 4 4 0 (u8-vec-make 32 170) w) 0 170))
+      (yes "w header into" (all? (s/ssh-emit-pkt-header-into w 4 8 35000 (u8-vec-make 32 170) 0) 0 170))
+      (yes "w string into" (all? (s/ssh-emit-string-into b 0 w (u8-vec-make 32 170) 0) 0 170))
+      (yes "w mpint into" (all? (s/ssh-emit-mpint-into b w 4 0 (u8-vec-make 32 170) 0) 0 170))
+      0)))
+
+;; The four values that matter, plus one loaded back out of a forged slot.
+;; -2^60 is a fixnum, so it has to fail on the range rather than on the type.
+(def- wide-args () -> i64
+  (progn
+    (wide-one 1152921504606846976)
+    (wide-one -1152921504606846976)
+    (wide-one 9223372036854775807)
+    (wide-one -9223372036854775808)
+    (let ((x (i64-vec-ref (i64-vec-set (i64-vec-make 1 0) 0 9223372036854775807) 0))
+          (b (vec (pkt 12 4 16))))
+      (progn (ck "forged slot packet" (s/ssh-pkt-validate-range b x 16 8 0 35000) -1)
+        (ck "forged slot cap" (s/ssh-pkt-validate-range b 0 16 8 0 x) -1)
+        (ck "forged slot emit" (s/ssh-emit-string-check b 0 4 x 32) -1)))
+    0))
+
+;; A name-list of n one-byte names, built straight into a vector.
+(def- names-vec ((n i64)) -> !u8-vec
+  (let* ((body (fx- (fx* 2 n) 1))
+         ((b !u8-vec) (u8-vec-make (fx+ 4 body) 44)))
+    (names-fill (put32 b body) 0 n)))
+
+;; Length word for a fixture vector.
+(def- put32 ((b !u8-vec) (n i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 (fxand (fxshr n 24) 255))
+                1 (fxand (fxshr n 16) 255)) 2 (fxand (fxshr n 8) 255)) 3 (fxand n 255)))
+
+;; The name bytes themselves; the vector already holds the commas.
+(def- names-fill ((b !u8-vec) (k i64) (n i64)) -> !u8-vec
+  (if (fx>= k n) b
+    (names-fill (u8-vec-set b (fx+ 4 (fx* 2 k)) (fx+ 97 (fxmod k 26))) (fx+ k 1) n)))
+
+;; 5,000 names through the validator and the iterator. Constant stack is the
+;; point, and the compact Wasm32 run is where a deep walk would show up.
+(def- stress () -> i64
+  (let ((b (names-vec 5000)))
+    (progn
+      (ck "stress validate" (s/ssh-namelist-validate-range b 0 (u8-vec-len b)) 0)
+      (ck "stress walk" (walk b 0 4 (u8-vec-len b) (s/ssh-item-new) 0) 5000)
+      (let ((big (u8-vec-make 1048576 65)))
+        (progn (ck "hostile banner" (s/ssh-banner-validate-range big 0 1048576 0) -2)
+          (ck "hostile packet" (s/ssh-pkt-validate-range big 0 1048576 8 0 35000) -2)))
+      0)))
+
+;; ============================================================================
+;; Allocation and timing probes
+;; ============================================================================
+
+;; One ordinary round over caller-owned state, exercising every export that
+;; doesn't allocate. The accumulator takes a figure from each call, so a loop
+;; that stopped early or a call that quietly failed both move the total.
+(def- probe-loop ((n i64) (ban &u8-vec) (pk &u8-vec) (kx &u8-vec) (ky &u8-vec)
+                  (nl &u8-vec) (src &u8-vec) (m !i64-vec) (d !u8-vec)
+                  (plant? bool) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((a (s/ssh-banner-validate-range ban 0 21 0))
+           (b (s/ssh-pkt-validate-range pk 0 48 16 16 35000))
+           (c (s/ssh-pkt-stream-validate-range pk 0 48 16 16 35000))
+           (e (fx- (s/ssh-pkt-payload-end pk 0 48 16 16 35000)
+                (s/ssh-pkt-payload-start pk 0 48 16 16 35000)))
+           (g (s/ssh-kexinit-validate-range kx 0 (u8-vec-len kx) 4))
+           (h (s/ssh-pubkey-validate-range ky 0 (u8-vec-len ky)))
+           (i (s/ssh-namelist-validate-range nl 0 12))
+           (j (s/ssh-mpint-validate-range nl 12 17 2))
+           (k (s/ssh-string-validate-range nl 0 12))
+           ((m1 !i64-vec) (s/ssh-namelist-next-range nl 0 4 12 m))
+           (l (fx+ (s/ssh-item-get m1 2) (s/ssh-item-get m1 3)))
+           (q (fx+ (s/ssh-emit-banner-check src 0 11 11 11 0 0 128)
+                (fx+ (s/ssh-emit-pkt-header-check 28 10 16 35000 32 128)
+                  (fx+ (s/ssh-emit-string-check src 0 11 48 128)
+                    (s/ssh-emit-mpint-check src 16 20 2 80 128)))))
+           ((d1 !u8-vec) (s/ssh-emit-banner-into src 0 11 11 11 0 d 0))
+           ((d2 !u8-vec) (s/ssh-emit-pkt-header-into 28 10 16 35000 d1 32))
+           ((d3 !u8-vec) (s/ssh-emit-string-into src 0 11 d2 48))
+           ((d4 !u8-vec) (s/ssh-emit-mpint-into src 16 20 2 d3 80))
+           (plant (if plant? (u8-vec-ref (u8-vec-make 64 7) 63) 7))
+           (step (fx+ plant (fx+ c (fx+ e (fx+ l (fx+ q (fx+ (u8-vec-ref d4 0)
+                (fx+ (u8-vec-ref d4 36) (fx+ (u8-vec-ref d4 52) (u8-vec-ref d4 85))))))))))
+           (bad (fx+ a (fx+ b (fx+ g (fx+ h (fx+ i (fx+ j k))))))))
+      (probe-loop (fx- n 1) ban pk kx ky nl src m1 d4 plant?
+        (fx+ acc (if (fx= bad 0) step -1000000))))))
+
+;; Fixed setup, then n rounds. The base keeps one round and a few thousand
+;; rounds at the same stdout width, so the allocation delta is all loop.
+(def- probe-main ((n i64) (plant? bool)) -> i64
+  (let* ((ban (vec (bl "SSH-2.0-OpenSSH_9.6\r\n")))
+         (pk (vec (pkt 28 10 48)))
+         (kx (vec (kex-ok)))
+         (ky (vec (append (wt "ssh-ed25519") (wl (fill 32 5)))))
+         (nl (vec (append (wt "aes,hmac") (wl (list 1)))))
+         (src (vec (append (bl "OpenSSH_9.6") (list 0 0 0 0 0 0 0 0 128 1))))
+         (acc (probe-loop n ban pk kx ky nl src (s/ssh-item-new) (u8-vec-make 128 0) plant? 0)))
+    (fx+ 100000000 acc)))
+
+;; One forged round: wide scalars at several entries and planted record slots.
+;; Each call must answer -1, and the accumulator counts the refusals it saw.
+(def- forged-loop ((n i64) (b &u8-vec) (fm &i64-vec) (m !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((a (s/ssh-pkt-validate-range b 1152921504606846976 16 8 0 35000))
+           (c (s/ssh-pkt-validate-range b 0 16 8 9223372036854775807 35000))
+           (e (s/ssh-kexinit-validate-range b 0 16 -9223372036854775808))
+           (g (s/ssh-banner-validate-range b -1152921504606846976 16 0))
+           (h (s/ssh-emit-string-check b 0 4 9223372036854775807 32))
+           (i (s/ssh-emit-mpint-check b 0 4 0 0 -9223372036854775808))
+           (j (s/ssh-item-get fm 0))
+           (k (s/ssh-item-get fm 1))
+           ((m1 !i64-vec) (s/ssh-namelist-next-range b 0 1152921504606846976 16 m))
+           ((d1 !u8-vec) (s/ssh-emit-banner-into b 0 4 4 4 0 d 9223372036854775807))
+           (sum (fx+ a (fx+ c (fx+ e (fx+ g (fx+ h (fx+ i (fx+ j (fx+ k (s/ssh-item-get m1 0))))))))))
+           (keep (u8-vec-ref d1 0)))
+      (forged-loop (fx- n 1) b fm m1 d1
+        (fx+ acc (if (and (fx= sum -9) (fx= keep 170)) 9 -1000000))))))
+
+;; Identical forged setup at every round count.
+(def- probe-forged ((n i64)) -> i64
+  (let* ((fm (i64-vec-set (i64-vec-set (s/ssh-item-new) 0 9223372036854775807) 1 -9223372036854775808))
+         (acc (forged-loop n (vec (pkt 12 4 16)) fm (s/ssh-item-new) (u8-vec-make 32 170) 0)))
+    (fx+ 100000000 acc)))
+
+;; One ordinary round, the allocation baseline.
+(def gc-probe-1 () -> i64 (probe-main 1 nil))
+
+;; Five thousand ordinary rounds, which must cost no more bytes than one.
+(def gc-probe-5000 () -> i64 (probe-main 5000 nil))
+
+;; One forged round, the forged baseline.
+(def gc-probe-forged-1 () -> i64 (probe-forged 1))
+
+;; Five thousand forged rounds.
+(def gc-probe-forged-5000 () -> i64 (probe-forged 5000))
+
+;; Positive control: the ordinary loop with one real allocation per round.
+(def gc-probe-planted () -> i64 (probe-main 2000 t))
+
+;; 10,000 refusals of a megabyte each way. The banner cap and the packet cap
+;; both run before any scan, so the size of the buffer can't matter.
+(def- early-loop ((big &u8-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let ((a (s/ssh-banner-validate-range big 0 1048576 0))
+          (b (s/ssh-pkt-validate-range big 0 1048576 8 0 35000)))
+      (early-loop big (fx- n 1) (fx+ acc (if (and (fx= a -2) (fx= b -2)) 1 -1000000))))))
+
+;; Timed early refusals for the package runner.
+(def early-refusals () -> i64 (early-loop (u8-vec-make 1048576 65) 10000 0))
+
+;; Repeated validation and a full iterator walk of one name-list.
+(def- scale-names ((b &u8-vec) (reps i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx<= reps 0) acc
+    (let ((rc (s/ssh-namelist-validate-range b 0 (u8-vec-len b)))
+          (seen (walk b 0 4 (u8-vec-len b) (s/ssh-item-new) 0)))
+      (scale-names b (fx- reps 1) m (fx+ acc (if (fx= rc 0) seen -1000000))))))
+
+;; Repeated string emission and validation of one body.
+(def- scale-copy ((src &u8-vec) (d !u8-vec) (reps i64) (acc i64)) -> i64
+  (if (fx<= reps 0) acc
+    (let* ((n (u8-vec-len src))
+           (sz (s/ssh-emit-string-check src 0 n 0 (u8-vec-len d)))
+           ((d1 !u8-vec) (s/ssh-emit-string-into src 0 n d 0))
+           (rc (s/ssh-string-validate-range d1 0 sz))
+           (last (u8-vec-ref d1 (fx+ n 3))))
+      (scale-copy src d1 (fx- reps 1)
+        (fx+ acc (if (and (fx= rc 0) (fx= last 65)) n -1000000))))))
+
+;; One timed shape: 0 walks n names, 1 copies an n-byte string. Both run a
+;; fixed number of repetitions and report the work they completed.
+(def scale-shape ((kind i64) (n i64)) -> i64
+  (if (fx= kind 0)
+    (scale-names (names-vec n) 100 (s/ssh-item-new) 0)
+    (scale-copy (u8-vec-make n 65) (u8-vec-make (fx+ n 4) 0) 100 0)))
+
+;; Everything, plus one round of each probe so a broken accumulator shows here
+;; and not only in the runner's allocation gate.
+(def main () -> str
+  (progn
+    (banners) (packets) (primitives) (namelists) (kexinits) (pubkeys)
+    (writers) (mpint-writer) (arguments) (wide-args) (stress)
+    (ck "probe one" (gc-probe-1) 100000434)
+    (ck "probe forged" (probe-forged 3) 100000027)
+    (ck "scale names small" (scale-shape 0 50) 5000)
+    (ck "scale copy small" (scale-shape 1 64) 6400))
+  "SSH_PKT_CHECKED_OK ALL_TESTS_PASSED")

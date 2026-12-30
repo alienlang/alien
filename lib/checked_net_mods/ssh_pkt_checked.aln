@@ -1,0 +1,667 @@
+;;; Pure, zero-GC SSH-2 wire codec for the identification banner, the binary
+;;; packet, the `string`, `mpint` and `name-list` primitives, KEXINIT, and the
+;;; common public key blobs (`--caps none --strict-types
+;;; --fail-on-opt-fallback`, no imports, no networking, and no cryptography).
+;;;
+;;; The module follows RFC 4253 sections 4.2, 6, 6.6 and 7.1, RFC 4251
+;;; sections 5 and 6, RFC 5656 for ECDSA, and RFC 8709 for Ed25519. Every
+;;; validator reads only its caller's `[start,end)` span, and it checks a wire
+;;; length against the bytes that remain before it adds that length to any
+;;; offset. That order matters for `packet_length` in particular: the cap test
+;;; comes before `4 + mac-len` arithmetic, so a near-2^32 length cannot wrap
+;;; into a small packet, and a short buffer costs O(1) rather than a scan.
+;;; Scanning walks are direct self-tail loops, so accepted input takes O(n)
+;;; time and constant stack even without Wasm tail calls.
+;;;
+;;; Flags form one bitmask, and an unknown bit fails closed with `-1`:
+;;;   1  SSH_FLAG_ALLOW_199        the banner may say `SSH-1.99-`, and the
+;;;                                banner writer then emits that prefix
+;;;   2  SSH_FLAG_MPINT_NONNEG     an mpint may not be negative
+;;;   4  SSH_FLAG_STRICT_BOOLEAN   KEXINIT's boolean byte must be 0 or 1
+;;; Without the strict boolean bit, every non-zero boolean byte means true,
+;;; as RFC 4251 section 5 requires of readers.
+;;;
+;;; Result codes stay small and stable:
+;;;   -1  bad arguments: bounds, flags, block size, caps, room, short item,
+;;;       or a scalar outside the fixnum range
+;;;   -2  a size cap: a banner over 255 bytes, or `packet_length` over max-pkt
+;;;   -3  truncated input, including a wire length past the span
+;;;   -4  trailing bytes where an exact value was required
+;;;   -5  banner syntax
+;;;   -6  packet framing: minimum size, block alignment, or padding
+;;;   -7  mpint encoding: a non-minimal form, or a negative value the flags
+;;;       or the key grammar refuse
+;;;   -8  name-list syntax, including an empty algorithm list in KEXINIT
+;;;   -9  KEXINIT shape: the type byte, the boolean, or the reserved word
+;;;  -10  a public key blob: unknown type, wrong curve or point, or a
+;;;       non-positive RSA value
+;;;
+;;; `packet_length` counts the padding-length byte, the payload, and the
+;;; padding, exactly as RFC 4253 section 6 defines it. The encrypted part,
+;;; `4 + packet_length`, must reach 16 bytes and land on a multiple of the
+;;; caller's block size (8, 16, 32, or 64). Padding runs to at least 4 bytes
+;;; and stays below `packet_length`, which leaves a payload of zero or more
+;;; bytes. The MAC sits outside `packet_length`, so the exact validator
+;;; demands `4 + packet_length + mac-len` bytes and the streaming validator
+;;; returns the absolute offset just past them. The 35000-byte default cap is
+;;; `SSH_DEFAULT_MAX_PKT`; callers pass it in, because the useful ceiling is
+;;; their own policy rather than a property of the framing.
+;;;
+;;; A name-list may be empty, which is how the language lists in KEXINIT
+;;; normally travel, but the eight algorithm lists may not. Names hold
+;;; printable US-ASCII apart from the comma, and RFC 4251 section 6 caps each
+;;; one at 64 characters. The iterator validates one name per call and checks
+;;; the wire header plus its cursor in O(1), so a whole walk stays O(n) and
+;;; ends with either the done record or the code the exact validator gives.
+;;;
+;;; Writers follow the usual checked rule: the `-check` export proves every
+;;; argument, span, and byte of room first, and the `-into` export repeats
+;;; that proof before it stores anything. A refusal therefore leaves every
+;;; byte of the destination as it was. Source and destination buffers must be
+;;; distinct, because the destination is affine and the source is borrowed.
+;;;
+;;; Every public scalar is typed `int`. The entry point gates it with
+;;; `fixnump`, and the core then admits it again through raw unboxed `u64+`
+;;; and `u64<` (a word `w` is a fixnum exactly when `(w + 2^60) < 2^61`).
+;;; Values such as 2^60, -2^60 in a length slot, INT64_MAX, and INT64_MIN
+;;; thus return `-1` -- an untouched destination for a writer -- without
+;;; boxing a bignum, trapping, or allocating at any optimization level. The
+;;; iterator record gets the same raw guard on read, since a caller may have
+;;; planted any 64-bit word in a slot.
+(module ssh_pkt_checked
+  (export SSH_FLAG_ALLOW_199 SSH_FLAG_MPINT_NONNEG SSH_FLAG_STRICT_BOOLEAN
+          SSH_DEFAULT_MAX_PKT SSH_MSG_KEXINIT
+          ssh-item-new ssh-item-get
+          ssh-banner-validate-range
+          ssh-pkt-validate-range ssh-pkt-stream-validate-range
+          ssh-pkt-payload-start ssh-pkt-payload-end
+          ssh-string-validate-range ssh-mpint-validate-range
+          ssh-namelist-validate-range ssh-namelist-next-range
+          ssh-kexinit-validate-range ssh-pubkey-validate-range
+          ssh-emit-banner-check ssh-emit-banner-into
+          ssh-emit-pkt-header-check ssh-emit-pkt-header-into
+          ssh-emit-string-check ssh-emit-string-into
+          ssh-emit-mpint-check ssh-emit-mpint-into)
+
+  ;; Admit the SSH-1.99 compatibility banner.
+  (def SSH_FLAG_ALLOW_199 () -> i64 1)
+
+  ;; Refuse negative mpint values.
+  (def SSH_FLAG_MPINT_NONNEG () -> i64 2)
+
+  ;; Require a boolean byte of exactly 0 or 1.
+  (def SSH_FLAG_STRICT_BOOLEAN () -> i64 4)
+
+  ;; RFC 4253 section 6.1 asks implementations to handle 35000-byte packets.
+  (def SSH_DEFAULT_MAX_PKT () -> i64 35000)
+
+  ;; The KEXINIT message type, RFC 4253 section 7.1.
+  (def SSH_MSG_KEXINIT () -> i64 20)
+
+  ;; ==========================================================================
+  ;; Admission, bytes, and the iterator record
+  ;; ==========================================================================
+
+  ;; Raw 61-bit fixnum admission, run before any fx operation on a scalar.
+  (def- fix-range? ((x i64)) -> bool
+    (u64< (u64+ (u64 x) 1152921504606846976) 2305843009213693952))
+
+  ;; True iff [s,e) sits inside a buffer of n bytes; no subtraction runs first.
+  (def- span? ((n i64) (s i64) (e i64)) -> bool
+    (and (fix-range? s) (fix-range? e) (fx<= 0 s) (fx<= s e) (fx<= e n)))
+
+  ;; True iff flags sets only the three known bits.
+  (def- flags? ((f i64)) -> bool (and (fix-range? f) (fx<= 0 f) (fx<= f 7)))
+
+  ;; One policy bit, always read after flags? has admitted the word.
+  (def- bit? ((f i64) (v i64)) -> bool (not (fx= (fxand f v) 0)))
+
+  ;; True iff x is a nonnegative size a caller may pass as a cap or a length.
+  (def- size? ((x i64)) -> bool (and (fix-range? x) (fx<= 0 x)))
+
+  ;; The cipher block sizes the framing accepts, all powers of two from 8 up.
+  (def- block? ((b i64)) -> bool
+    (and (fix-range? b) (or (fx= b 8) (fx= b 16) (fx= b 32) (fx= b 64))))
+
+  ;; Byte at i, or 0 outside the buffer, so a walk never traps on its bound.
+  (def- load ((b &u8-vec) (i i64)) -> i64
+    (if (and (fx<= 0 i) (fx< i (u8-vec-len b))) (u8-vec-ref b i) 0))
+
+  ;; Big-endian u32 at p. Four bytes must already be proven; the result stays
+  ;; below 2^32, so it is always a fixnum and never needs a sign extension.
+  (def- be32 ((b &u8-vec) (p i64)) -> i64
+    (fx+ (fx* (load b p) 16777216)
+      (fx+ (fx* (load b (fx+ p 1)) 65536)
+        (fx+ (fx* (load b (fx+ p 2)) 256) (load b (fx+ p 3))))))
+
+  ;; True iff b[p..p+len) spells s exactly, with len taken from s itself.
+  (def- text? ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+      (and (fx= (load b (fx+ p i)) (byte s i)) (text? b p s (fx+ i 1)))))
+
+  ;; Printable US-ASCII with no space, which is the name-list character set.
+  (def- graph? ((c i64)) -> bool (and (fx>= c 33) (fx<= c 126)))
+
+  ;; A software-version byte. RFC 4253 section 4.2 holds the protocol and
+  ;; software versions to printable US-ASCII apart from whitespace and the
+  ;; minus sign, because a minus sign is what separates the three banner
+  ;; fields and a reader splitting on it has to find exactly two. The protocol
+  ;; version needs no predicate of its own here, since the validator accepts
+  ;; only the literal 2.0 or 1.99, but the software version is free text and
+  ;; so it gets the full rule. Names keep their hyphen: curve25519-sha256 is a
+  ;; name, not a version.
+  (def- soft? ((c i64)) -> bool (and (graph? c) (not (fx= c 45))))
+
+  ;; Allocate the caller-owned iterator record once, outside every hot path.
+  (def ssh-item-new () -> !i64-vec (i64-vec-make 4 -1))
+
+  ;; Clear 0..n-1 slots to -1, for a record too short to hold an answer.
+  (def- clear-loop ((m !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) m (clear-loop (i64-vec-set m i -1) (fx+ i 1) n)))
+
+  ;; Write the four iterator slots: rc, name start, name end, next cursor.
+  (def- item-write ((m !i64-vec) (rc i64) (a i64) (z i64) (nx i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 4) (let ((n (i64-vec-len m))) (clear-loop m 0 n))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 a) 2 z) 3 nx)))
+
+  ;; Slot idx of an iterator record, or -1 when the record is short, the index
+  ;; is out of range, or the slot holds a word outside the fixnum range. The
+  ;; raw u64< test runs on the unboxed word, so INT64_MAX never boxes.
+  (def ssh-item-get ((m &i64-vec) (idx int)) -> i64
+    (if (and (fixnump idx) (fix-range? idx) (fx<= 0 idx) (fx< idx 4)
+          (not (u64< (i64-vec-len m) 4)))
+      (let ((w (u64 (i64-vec-ref m idx))))
+        (if (u64< (u64+ w 1152921504606846976) 2305843009213693952)
+          (let ((x (u64->i64 w))) (if (fixnump x) x -1))
+          -1))
+      -1))
+
+  ;; ==========================================================================
+  ;; The identification banner (RFC 4253 section 4.2)
+  ;; ==========================================================================
+
+  ;; First index in [p,e) that isn't a software-version byte; the walk stops
+  ;; at a space, at the CRLF, and at every byte the banner may not carry.
+  (def- soft-end ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (and (fx< p e) (soft? (load b p))) (soft-end b (fx+ p 1) e) p))
+
+  ;; True iff every byte of [p,e) is printable or a space.
+  (def- comment? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (or (fx>= p e)
+      (and (fx>= (load b p) 32) (fx<= (load b p) 126) (comment? b (fx+ p 1) e))))
+
+  ;; Syntax past the prefix: a nonempty software version, then either the CRLF
+  ;; or one space and a nonempty comment. A minus sign stops the software walk
+  ;; and then isn't the space that would start a comment, so it fails wherever
+  ;; it sits in the version, while the comment walk below takes it happily.
+  ;; Body end z already excludes CRLF, so an embedded CR, LF, NUL, or DEL
+  ;; simply isn't printable and fails here too.
+  (def- banner-body ((b &u8-vec) (p i64) (z i64)) -> i64
+    (let ((q (soft-end b p z)))
+      (cond ((fx= q p) -5)
+        ((fx= q z) 0)
+        ((not (fx= (load b q) 32)) -5)
+        ((fx>= (fx+ q 1) z) -5)
+        ((comment? b (fx+ q 1) z) 0)
+        (t -5))))
+
+  ;; Fixnum-only banner core. The 255-byte cap counts the CRLF and runs before
+  ;; the scan, so a hostile megabyte is refused without being read.
+  (def- banner-core ((b &u8-vec) (s i64) (e i64) (f i64)) -> i64
+    (cond ((not (and (span? (u8-vec-len b) s e) (flags? f))) -1)
+      ((fx> (fx- e s) 255) -2)
+      ((fx< (fx- e s) 11) -5)
+      ((not (and (fx= (load b (fx- e 2)) 13) (fx= (load b (fx- e 1)) 10))) -5)
+      ((text? b s "SSH-2.0-" 0) (banner-body b (fx+ s 8) (fx- e 2)))
+      ((and (bit? f 1) (fx>= (fx- e s) 12) (text? b s "SSH-1.99-" 0))
+       (banner-body b (fx+ s 9) (fx- e 2)))
+      (t -5)))
+
+  ;; 0 iff [s,e) is exactly one identification string, CRLF included.
+  (def ssh-banner-validate-range ((b &u8-vec) (s int) (e int) (f int)) -> i64
+    (if (and (fixnump s) (fixnump e) (fixnump f)) (banner-core b s e f) -1))
+
+  ;; ==========================================================================
+  ;; The binary packet (RFC 4253 section 6)
+  ;; ==========================================================================
+
+  ;; Framing once the length word is in hand; exact? picks the two modes.
+  ;; The cap comes first, then the minimum and the alignment, then the padding
+  ;; byte. Only after all of that does the code ask whether the declared packet
+  ;; and its MAC fit, and it asks by subtraction, so mac-len may be any
+  ;; nonnegative fixnum without an addition that could overflow.
+  (def- pkt-shape ((b &u8-vec) (s i64) (e i64) (blk i64) (mac i64) (mx i64)
+                   (exact? bool)) -> i64
+    (let ((pl (be32 b s)))
+      (cond ((fx> pl mx) -2)
+        ((fx< pl 12) -6)
+        ((not (fx= (fxmod (fx+ 4 pl) blk) 0)) -6)
+        ((fx< (fx- e s) 5) -3)
+        ((or (fx< (load b (fx+ s 4)) 4) (fx>= (load b (fx+ s 4)) pl)) -6)
+        (t (let ((rest (fx- (fx- e s) (fx+ 4 pl))))
+             (cond ((fx< rest 0) -3)
+               ((fx> mac rest) -3)
+               ((and exact? (fx< mac rest)) -4)
+               (exact? 0)
+               (t (fx+ s (fx+ 4 (fx+ pl mac))))))))))
+
+  ;; Shared packet admission. A span shorter than the length word is truncated,
+  ;; not malformed, which is what a streaming reader needs to hear.
+  (def- pkt-core ((b &u8-vec) (s i64) (e i64) (blk i64) (mac i64) (mx i64)
+                  (exact? bool)) -> i64
+    (cond ((not (and (span? (u8-vec-len b) s e) (block? blk) (size? mac) (size? mx))) -1)
+      ((fx< (fx- e s) 4) -3)
+      (t (pkt-shape b s e blk mac mx exact?))))
+
+  ;; 0 iff [s,e) is exactly one packet plus mac-len MAC bytes.
+  (def ssh-pkt-validate-range ((b &u8-vec) (s int) (e int) (blk int) (mac int)
+                               (mx int)) -> i64
+    (if (and (fixnump s) (fixnump e) (fixnump blk) (fixnump mac) (fixnump mx))
+      (pkt-core b s e blk mac mx t) -1))
+
+  ;; The offset just past the packet that starts at s, MAC included, or a
+  ;; negative code. Bytes past the declared end are never read.
+  (def ssh-pkt-stream-validate-range ((b &u8-vec) (s int) (e int) (blk int)
+                                      (mac int) (mx int)) -> i64
+    (if (and (fixnump s) (fixnump e) (fixnump blk) (fixnump mac) (fixnump mx))
+      (pkt-core b s e blk mac mx nil) -1))
+
+  ;; The payload's own span for an exact packet, or the validator's code, so a
+  ;; caller doesn't have to redo the padding arithmetic it just had checked.
+  (def- pkt-bound ((b &u8-vec) (s i64) (e i64) (blk i64) (mac i64) (mx i64)
+                   (start? bool)) -> i64
+    (let ((rc (pkt-core b s e blk mac mx t)))
+      (cond
+        ((fx< rc 0) rc)
+        (start? (fx+ s 5))
+        (t (fx- (fx+ s (fx+ 4 (be32 b s))) (load b (fx+ s 4)))))))
+
+  ;; Absolute payload start of an exact packet, or a negative code.
+  (def ssh-pkt-payload-start ((b &u8-vec) (s int) (e int) (blk int) (mac int)
+                              (mx int)) -> i64
+    (if (and (fixnump s) (fixnump e) (fixnump blk) (fixnump mac) (fixnump mx))
+      (pkt-bound b s e blk mac mx t) -1))
+
+  ;; Absolute payload end of an exact packet, or a negative code.
+  (def ssh-pkt-payload-end ((b &u8-vec) (s int) (e int) (blk int) (mac int)
+                            (mx int)) -> i64
+    (if (and (fixnump s) (fixnump e) (fixnump blk) (fixnump mac) (fixnump mx))
+      (pkt-bound b s e blk mac mx nil) -1))
+
+  ;; ==========================================================================
+  ;; Wire primitives (RFC 4251 section 5)
+  ;; ==========================================================================
+
+  ;; End of the string body that starts at p, or -3. The u32 length is compared
+  ;; with what remains before it joins any offset, so 0xFFFFFFFF is just short.
+  (def- string-end ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (fx< (fx- e p) 4) -3
+      (let ((n (be32 b p)))
+        (if (fx> n (fx- e (fx+ p 4))) -3 (fx+ p (fx+ 4 n))))))
+
+  ;; Exact-value tail shared by the three primitive validators.
+  (def- exact-rc ((nx i64) (e i64)) -> i64
+    (cond ((fx< nx 0) nx) ((fx< nx e) -4) (t 0)))
+
+  ;; 0 iff [s,e) is exactly one string: a u32 length and that many bytes.
+  (def ssh-string-validate-range ((b &u8-vec) (s int) (e int)) -> i64
+    (if (and (fixnump s) (fixnump e) (span? (u8-vec-len b) s e))
+      (exact-rc (string-end b s e) e) -1))
+
+  ;; Content rules for an mpint body of n bytes at p, assuming the framing fit.
+  ;; Zero travels as a zero length, and a leading 0x00 or 0xFF earns its place
+  ;; only when the next byte's top bit would otherwise flip the sign.
+  (def- mpint-body ((b &u8-vec) (p i64) (n i64) (f i64)) -> i64
+    (cond ((fx= n 0) 0)
+      ((and (fx= n 1) (fx= (load b p) 0)) -7)
+      ((and (fx>= n 2) (fx= (load b p) 0)
+         (fx= (fxand (load b (fx+ p 1)) 128) 0)) -7)
+      ((and (fx>= n 2) (fx= (load b p) 255)
+         (not (fx= (fxand (load b (fx+ p 1)) 128) 0))) -7)
+      ((and (bit? f 2) (not (fx= (fxand (load b p) 128) 0))) -7)
+      (t 0)))
+
+  ;; Offset just past the mpint at p, or a negative code.
+  (def- mpint-end ((b &u8-vec) (p i64) (e i64) (f i64)) -> i64
+    (let ((nx (string-end b p e)))
+      (if (fx< nx 0) nx
+        (let ((rc (mpint-body b (fx+ p 4) (be32 b p) f)))
+          (if (fx< rc 0) rc nx)))))
+
+  ;; 0 iff [s,e) is exactly one minimally encoded mpint.
+  (def ssh-mpint-validate-range ((b &u8-vec) (s int) (e int) (f int)) -> i64
+    (if (and (fixnump s) (fixnump e) (fixnump f) (span? (u8-vec-len b) s e) (flags? f))
+      (exact-rc (mpint-end b s e f) e) -1))
+
+  ;; One name from p, bounded by the list's own end z. The result is the name's
+  ;; end -- a comma or z -- or -8. Both the validator and the iterator call
+  ;; this walk, which is what keeps the two in exact agreement.
+  (def- name-end ((b &u8-vec) (p i64) (z i64) (n i64)) -> i64
+    (cond ((fx>= p z) (if (fx= n 0) -8 p))
+      ((fx= (load b p) 44) (if (fx= n 0) -8 p))
+      ((not (graph? (load b p))) -8)
+      ((fx>= n 64) -8)
+      (t (name-end b (fx+ p 1) z (fx+ n 1)))))
+
+  ;; A whole nonempty name body in one byte walk, with n holding the length of
+  ;; the name in progress. The caller keeps an empty body away from this loop,
+  ;; so n == 0 at the end can only mean a trailing comma. One direct tail loop
+  ;; for the body is also what keeps 5,000 names flat on a small Wasm stack.
+  (def- names-core ((b &u8-vec) (p i64) (z i64) (n i64)) -> i64
+    (cond ((fx>= p z) (if (fx= n 0) -8 0))
+      ((fx= (load b p) 44) (if (fx= n 0) -8 (names-core b (fx+ p 1) z 0)))
+      ((not (graph? (load b p))) -8)
+      ((fx>= n 64) -8)
+      (t (names-core b (fx+ p 1) z (fx+ n 1)))))
+
+  ;; Offset just past the name-list at p, or a negative code. A required list
+  ;; -- an algorithm list rather than a language list -- may not be empty.
+  (def- namelist-end ((b &u8-vec) (p i64) (e i64) (need? bool)) -> i64
+    (let ((nx (string-end b p e)))
+      (cond ((fx< nx 0) nx)
+        ((and need? (fx= (be32 b p) 0)) -8)
+        ((and (fx< (fx+ p 4) nx) (fx< (names-core b (fx+ p 4) nx 0) 0)) -8)
+        (t nx))))
+
+  ;; 0 iff [s,e) is exactly one name-list, empty one included.
+  (def ssh-namelist-validate-range ((b &u8-vec) (s int) (e int)) -> i64
+    (if (and (fixnump s) (fixnump e) (span? (u8-vec-len b) s e))
+      (exact-rc (namelist-end b s e nil) e) -1))
+
+  ;; One iterator step once the header and the cursor have been admitted. A
+  ;; cursor on the list end is done only when the list is empty or a name just
+  ;; ended there; after a comma it is the trailing-comma error. Bytes past the
+  ;; declared list surface only at that point, because the validator judges
+  ;; the names before it judges the trailing bytes, and a walk that answered
+  ;; -4 for a list the validator calls -8 wouldn't be in parity with it.
+  (def- next-name ((b &u8-vec) (s i64) (p i64) (z i64) (e i64) (m !i64-vec)) -> !i64-vec
+    (cond ((and (fx= p z) (or (fx= p (fx+ s 4)) (not (fx= (load b (fx- p 1)) 44))))
+           (if (fx< z e) (item-write m -4 -1 -1 -1) (item-write m 1 -1 -1 z)))
+      (t (let ((q (name-end b p z 0)))
+           (if (fx< q 0) (item-write m q -1 -1 -1)
+             (item-write m 0 p q (if (fx= q z) z (fx+ q 1))))))))
+
+  ;; Cursor admission for the name-list that starts at s. The header must fit
+  ;; its span, and a cursor must sit at the body's start, on the list end, or
+  ;; just past a comma. Anything else is a cursor
+  ;; no walk could have produced, so it fails closed rather than guessing.
+  (def- namelist-next-core ((b &u8-vec) (s i64) (p i64) (e i64) (m !i64-vec)) -> !i64-vec
+    (cond ((not (and (span? (u8-vec-len b) s e) (fix-range? p)))
+           (item-write m -1 -1 -1 -1))
+      ((fx< (fx- e s) 4) (item-write m -3 -1 -1 -1))
+      (t (let ((nx (string-end b s e)))
+           (cond ((fx< nx 0) (item-write m nx -1 -1 -1))
+             ((not (and (fx<= (fx+ s 4) p) (fx<= p nx)
+                     (or (fx= p (fx+ s 4)) (fx= (load b (fx- p 1)) 44)
+                       (fx= p nx))))
+              (item-write m -1 -1 -1 -1))
+             (t (next-name b s p nx e m)))))))
+
+  ;; The next name of the exact name-list [s,e), into a four-slot record.
+  ;; Start with the cursor at s+4 and pass slot 3 back each time; rc is 0 for
+  ;; a name, 1 when the list is spent, and the validator's code otherwise.
+  (def ssh-namelist-next-range ((b &u8-vec) (s int) (p int) (e int) (m !i64-vec)) -> !i64-vec
+    (if (and (fixnump s) (fixnump p) (fixnump e))
+      (namelist-next-core b s p e m)
+      (item-write m -1 -1 -1 -1)))
+
+  ;; ==========================================================================
+  ;; KEXINIT (RFC 4253 section 7.1)
+  ;; ==========================================================================
+
+  ;; Ten lists from p: the eight algorithm lists must name something, while
+  ;; the two language lists may stay empty.
+  (def- kex-lists ((b &u8-vec) (p i64) (e i64) (k i64)) -> i64
+    (if (fx= k 10) p
+      (let ((nx (namelist-end b p e (fx< k 8))))
+        (if (fx< nx 0) nx (kex-lists b nx e (fx+ k 1))))))
+
+  ;; The tail past the lists: the boolean, a reserved word of zero, then the
+  ;; exact end of the payload.
+  (def- kex-tail ((b &u8-vec) (p i64) (e i64) (f i64)) -> i64
+    (cond ((fx< p 0) p)
+      ((fx< (fx- e p) 5) -3)
+      ((and (bit? f 4) (fx> (load b p) 1)) -9)
+      ((not (fx= (be32 b (fx+ p 1)) 0)) -9)
+      ((fx< (fx+ p 5) e) -4)
+      (t 0)))
+
+  ;; Fixnum-only KEXINIT core; the type byte is judged before the length, so a
+  ;; wrong message isn't reported as a short one.
+  (def- kex-core ((b &u8-vec) (s i64) (e i64) (f i64)) -> i64
+    (cond ((not (and (span? (u8-vec-len b) s e) (flags? f))) -1)
+      ((fx= s e) -3)
+      ((not (fx= (load b s) 20)) -9)
+      ((fx< (fx- e s) 17) -3)
+      (t (kex-tail b (kex-lists b (fx+ s 17) e 0) e f))))
+
+  ;; 0 iff [s,e) is exactly one SSH_MSG_KEXINIT payload, cookie included.
+  (def ssh-kexinit-validate-range ((b &u8-vec) (s int) (e int) (f int)) -> i64
+    (if (and (fixnump s) (fixnump e) (fixnump f)) (kex-core b s e f) -1))
+
+  ;; ==========================================================================
+  ;; Public key blobs (RFC 4253 section 6.6, RFC 5656, RFC 8709)
+  ;; ==========================================================================
+
+  ;; True iff the string at p, known to fit, holds exactly s.
+  (def- string-is? ((b &u8-vec) (p i64) (s str)) -> bool
+    (and (fx= (be32 b p) (len s)) (text? b (fx+ p 4) s 0)))
+
+  ;; True iff the mpint at p, known to fit, is positive: some bytes, top bit clear.
+  (def- positive? ((b &u8-vec) (p i64)) -> bool
+    (and (fx> (be32 b p) 0) (fx= (fxand (load b (fx+ p 4)) 128) 0)))
+
+  ;; An RSA value: minimally encoded, then strictly positive.
+  (def- rsa-value ((b &u8-vec) (p i64) (e i64)) -> i64
+    (let ((nx (mpint-end b p e 0)))
+      (cond ((fx< nx 0) nx) ((not (positive? b p)) -10) (t nx))))
+
+  ;; A string of exactly n bytes at p, or -3 when it doesn't fit and -10 when
+  ;; it fits at the wrong size.
+  (def- fixed-string ((b &u8-vec) (p i64) (e i64) (n i64)) -> i64
+    (let ((nx (string-end b p e)))
+      (cond ((fx< nx 0) nx) ((not (fx= (be32 b p) n)) -10) (t nx))))
+
+  ;; The uncompressed ECDSA point: the curve's own length and a 0x04 prefix.
+  (def- ec-point ((b &u8-vec) (p i64) (e i64) (n i64)) -> i64
+    (let ((nx (fixed-string b p e n)))
+      (cond ((fx< nx 0) nx) ((not (fx= (load b (fx+ p 4)) 4)) -10) (t nx))))
+
+  ;; An ECDSA body once its type matched: the curve name has to agree with the
+  ;; type, because a p256 label over a p384 point is a key nobody can use.
+  (def- ec-body ((b &u8-vec) (p i64) (e i64) (curve str) (n i64)) -> i64
+    (let ((nx (string-end b p e)))
+      (cond ((fx< nx 0) nx)
+        ((not (string-is? b p curve)) -10)
+        (t (exact-rc (ec-point b nx e n) e)))))
+
+  ;; An RSA body: e and then n, each positive, with nothing after them.
+  (def- rsa-body ((b &u8-vec) (p i64) (e i64)) -> i64
+    (let ((nx (rsa-value b p e)))
+      (if (fx< nx 0) nx (exact-rc (rsa-value b nx e) e))))
+
+  ;; Dispatch on the type string. An unknown or misspelled type is -10 rather
+  ;; than a guess at its shape, and ssh-dss stays unsupported on purpose.
+  (def- pubkey-body ((b &u8-vec) (s i64) (p i64) (e i64)) -> i64
+    (cond ((string-is? b s "ssh-ed25519") (exact-rc (fixed-string b p e 32) e))
+      ((string-is? b s "ssh-rsa") (rsa-body b p e))
+      ((string-is? b s "ecdsa-sha2-nistp256") (ec-body b p e "nistp256" 65))
+      ((string-is? b s "ecdsa-sha2-nistp384") (ec-body b p e "nistp384" 97))
+      ((string-is? b s "ecdsa-sha2-nistp521") (ec-body b p e "nistp521" 133))
+      (t -10)))
+
+  ;; 0 iff [s,e) is exactly one Ed25519, RSA, or NIST ECDSA public key blob.
+  ;; The arithmetic is not judged: a point on the curve and a sane modulus are
+  ;; the verifier's business, and this function only proves the wire shape.
+  (def ssh-pubkey-validate-range ((b &u8-vec) (s int) (e int)) -> i64
+    (if (and (fixnump s) (fixnump e) (span? (u8-vec-len b) s e))
+      (let ((nx (string-end b s e)))
+        (if (fx< nx 0) nx (pubkey-body b s nx e)))
+      -1))
+
+  ;; ==========================================================================
+  ;; Canonical writers
+  ;; ==========================================================================
+
+  ;; True iff wp names a write position inside a destination of dlen bytes and
+  ;; n more bytes fit there. The room test subtracts, so a huge n can't wrap.
+  (def- room? ((wp i64) (dlen i64) (n i64)) -> bool
+    (and (fix-range? wp) (fix-range? dlen) (fx<= 0 wp) (fx<= wp dlen)
+      (fx<= n (fx- dlen wp))))
+
+  ;; Store one byte at a position the check already proved.
+  (def- put ((d !u8-vec) (p i64) (c i64)) -> !u8-vec
+    (if (and (fx<= 0 p) (fx< p (u8-vec-len d)) (fx<= 0 c) (fx<= c 255))
+      (u8-vec-set d p c) d))
+
+  ;; Store a big-endian u32; n is a span length or an admitted packet length.
+  (def- put32 ((d !u8-vec) (p i64) (n i64)) -> !u8-vec
+    (put (put (put (put d p (fxand (fxshr n 24) 255)) (fx+ p 1) (fxand (fxshr n 16) 255))
+           (fx+ p 2) (fxand (fxshr n 8) 255)) (fx+ p 3) (fxand n 255)))
+
+  ;; Copy [p,e) of src to wp in one tail walk.
+  (def- copy ((src &u8-vec) (p i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx>= p e) d
+      (copy src (fx+ p 1) e (put d wp (load src p)) (fx+ wp 1))))
+
+  ;; Store a literal prefix, for the two banner spellings.
+  (def- put-text ((d !u8-vec) (wp i64) (s str) (i i64)) -> !u8-vec
+    (if (fx>= i (len s)) d
+      (put-text (put d (fx+ wp i) (byte s i)) wp s (fx+ i 1))))
+
+  ;; Banner size once the spans are admitted, or a negative code. The software
+  ;; span goes through the same walk the validator uses, so the writer can't
+  ;; emit a version with a minus sign or whitespace in it, and the comment
+  ;; span keeps the looser printable rule. An empty comment span means no
+  ;; comment at all, not a trailing space.
+  (def- banner-check-core ((src &u8-vec) (sp i64) (se i64) (cp i64) (ce i64)
+                           (f i64) (wp i64) (dlen i64)) -> i64
+    (cond ((not (and (span? (u8-vec-len src) sp se) (span? (u8-vec-len src) cp ce)
+                  (flags? f) (fix-range? wp) (fix-range? dlen) (fx<= 0 wp) (fx<= wp dlen))) -1)
+      ((or (fx= sp se) (fx< (soft-end src sp se) se)) -5)
+      ((not (comment? src cp ce)) -5)
+      (t (let ((n (fx+ (if (bit? f 1) 9 8)
+                    (fx+ (fx- se sp)
+                      (fx+ (if (fx= cp ce) 0 (fx+ 1 (fx- ce cp))) 2)))))
+           (cond ((fx> n 255) -2) ((not (room? wp dlen n)) -1) (t n))))))
+
+  ;; Bytes a banner writer call needs, or a negative code. Nothing is stored.
+  (def ssh-emit-banner-check ((src &u8-vec) (sp int) (se int) (cp int) (ce int)
+                              (f int) (wp int) (dlen int)) -> i64
+    (if (and (fixnump sp) (fixnump se) (fixnump cp) (fixnump ce) (fixnump f)
+          (fixnump wp) (fixnump dlen))
+      (banner-check-core src sp se cp ce f wp dlen) -1))
+
+  ;; The banner itself, written only after the whole call has been proved.
+  (def- banner-write ((src &u8-vec) (sp i64) (se i64) (cp i64) (ce i64) (f i64)
+                      (d !u8-vec) (wp i64) (n i64)) -> !u8-vec
+    (let* ((pre (if (bit? f 1) "SSH-1.99-" "SSH-2.0-"))
+           ((a !u8-vec) (put-text d wp pre 0))
+           ((q i64) (fx+ wp (len pre)))
+           ((c !u8-vec) (copy src sp se a q))
+           ((r i64) (fx+ q (fx- se sp)))
+           ((g !u8-vec) (if (fx= cp ce) c
+                           (copy src cp ce (put c r 32) (fx+ r 1)))))
+      (put (put g (fx+ wp (fx- n 2)) 13) (fx+ wp (fx- n 1)) 10)))
+
+  ;; Write `SSH-2.0-<software>[ <comment>]\r\n` at wp, or leave dst untouched.
+  ;; The compatibility bit selects the SSH-1.99 prefix instead.
+  (def ssh-emit-banner-into ((src &u8-vec) (sp int) (se int) (cp int) (ce int)
+                             (f int) (d !u8-vec) (wp int)) -> !u8-vec
+    (if (and (fixnump sp) (fixnump se) (fixnump cp) (fixnump ce) (fixnump f) (fixnump wp))
+      (let ((n (banner-check-core src sp se cp ce f wp (u8-vec-len d))))
+        (if (fx< n 0) d (banner-write src sp se cp ce f d wp n)))
+      d))
+
+  ;; Packet header proof. The caller owns the payload and the random padding,
+  ;; but the lengths still have to describe a packet the validator would take.
+  (def- header-check-core ((pl i64) (pad i64) (blk i64) (mx i64) (wp i64)
+                           (dlen i64)) -> i64
+    (cond ((not (and (size? pl) (size? pad) (block? blk) (size? mx)
+                  (fix-range? wp) (fix-range? dlen) (fx<= 0 wp) (fx<= wp dlen))) -1)
+      ((fx> pl mx) -2)
+      ((fx> pl 4294967295) -2)
+      ((fx< pl 12) -6)
+      ((not (fx= (fxmod (fx+ 4 pl) blk) 0)) -6)
+      ((or (fx< pad 4) (fx>= pad pl) (fx> pad 255)) -6)
+      ((not (room? wp dlen 5)) -1)
+      (t 5)))
+
+  ;; 5 when the header fits and the framing holds, else a negative code.
+  (def ssh-emit-pkt-header-check ((pl int) (pad int) (blk int) (mx int) (wp int)
+                                  (dlen int)) -> i64
+    (if (and (fixnump pl) (fixnump pad) (fixnump blk) (fixnump mx)
+          (fixnump wp) (fixnump dlen))
+      (header-check-core pl pad blk mx wp dlen) -1))
+
+  ;; Write the length word and the padding-length byte at wp.
+  (def ssh-emit-pkt-header-into ((pl int) (pad int) (blk int) (mx int)
+                                 (d !u8-vec) (wp int)) -> !u8-vec
+    (if (and (fixnump pl) (fixnump pad) (fixnump blk) (fixnump mx) (fixnump wp)
+          (fx> (header-check-core pl pad blk mx wp (u8-vec-len d)) 0))
+      (put (put32 d wp pl) (fx+ wp 4) pad)
+      d))
+
+  ;; String proof: the body span, a length a u32 can carry, and the room.
+  (def- string-check-core ((src &u8-vec) (sp i64) (se i64) (wp i64) (dlen i64)) -> i64
+    (cond ((not (and (span? (u8-vec-len src) sp se) (fix-range? wp) (fix-range? dlen) (fx<= 0 wp) (fx<= wp dlen))) -1)
+      ((fx> (fx- se sp) 4294967295) -2)
+      ((not (room? wp dlen (fx+ 4 (fx- se sp)))) -1)
+      (t (fx+ 4 (fx- se sp)))))
+
+  ;; Bytes a string writer call needs, or a negative code.
+  (def ssh-emit-string-check ((src &u8-vec) (sp int) (se int) (wp int) (dlen int)) -> i64
+    (if (and (fixnump sp) (fixnump se) (fixnump wp) (fixnump dlen))
+      (string-check-core src sp se wp dlen) -1))
+
+  ;; Write a u32 length and the body bytes at wp.
+  (def ssh-emit-string-into ((src &u8-vec) (sp int) (se int) (d !u8-vec) (wp int)) -> !u8-vec
+    (if (and (fixnump sp) (fixnump se) (fixnump wp)
+          (fx> (string-check-core src sp se wp (u8-vec-len d)) 0))
+      (copy src sp se (put32 d wp (fx- se sp)) (fx+ wp 4))
+      d))
+
+  ;; First byte of the minimal form of a two's-complement span. A leading 0x00
+  ;; drops out while the next byte keeps the sign clear, and a leading 0xFF
+  ;; drops out while the next byte keeps it set. The walk stops one byte short
+  ;; of the end, so an all-zero span still answers with its last byte.
+  (def- mpint-first ((src &u8-vec) (p i64) (e i64)) -> i64
+    (cond ((fx>= (fx+ p 1) e) p)
+      ((and (fx= (load src p) 0) (fx= (fxand (load src (fx+ p 1)) 128) 0))
+       (mpint-first src (fx+ p 1) e))
+      ((and (fx= (load src p) 255) (not (fx= (fxand (load src (fx+ p 1)) 128) 0)))
+       (mpint-first src (fx+ p 1) e))
+      (t p)))
+
+  ;; Body length of the canonical mpint for [sp,se), where zero takes no bytes.
+  (def- mpint-canon-len ((src &u8-vec) (sp i64) (se i64)) -> i64
+    (if (fx= sp se) 0
+      (let ((p (mpint-first src sp se)))
+        (if (and (fx= (fx- se p) 1) (fx= (load src p) 0)) 0 (fx- se p)))))
+
+  ;; Mpint proof. The source is two's-complement bytes, minimal or not, and an
+  ;; empty span means zero. A negative value needs its top bit set, which the
+  ;; stripped form preserves, so the flag can be judged on the source itself.
+  (def- mpint-check-core ((src &u8-vec) (sp i64) (se i64) (f i64) (wp i64)
+                          (dlen i64)) -> i64
+    (cond ((not (and (span? (u8-vec-len src) sp se) (flags? f)
+                  (fix-range? wp) (fix-range? dlen) (fx<= 0 wp) (fx<= wp dlen))) -1)
+      ((and (bit? f 2) (fx< sp se) (not (fx= (fxand (load src sp) 128) 0))) -7)
+      ((fx> (fx- se sp) 4294967295) -2)
+      (t (let ((n (fx+ 4 (mpint-canon-len src sp se))))
+           (if (room? wp dlen n) n -1)))))
+
+  ;; Bytes an mpint writer call needs after canonicalization, or a negative code.
+  (def ssh-emit-mpint-check ((src &u8-vec) (sp int) (se int) (f int) (wp int)
+                             (dlen int)) -> i64
+    (if (and (fixnump sp) (fixnump se) (fixnump f) (fixnump wp) (fixnump dlen))
+      (mpint-check-core src sp se f wp dlen) -1))
+
+  ;; Write the minimal mpint for a two's-complement span at wp.
+  (def ssh-emit-mpint-into ((src &u8-vec) (sp int) (se int) (f int) (d !u8-vec)
+                            (wp int)) -> !u8-vec
+    (if (and (fixnump sp) (fixnump se) (fixnump f) (fixnump wp)
+          (fx> (mpint-check-core src sp se f wp (u8-vec-len d)) 0))
+      (let ((n (mpint-canon-len src sp se)))
+        (copy src (fx- se n) se (put32 d wp n) (fx+ wp 4)))
+      d)))
