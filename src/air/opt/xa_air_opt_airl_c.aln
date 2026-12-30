@@ -1293,9 +1293,9 @@
             (xa-on-ret fn4 (if on-p (xa-on-fn-names (nth 2 r) nil) nil) on-p)))))))
 
 ;; Scan blocks `b..nb-1` for single-site non-tail loop calls or plain/mutual tailcall loops; returns `(list upd-rev app-fwd cfns has-mut-call)`.
-(def- xa-air-opt-l-sl-tl-scan (caller-fn blks b nb lcands self-nm caller-vt caller-fm upred cret pfx0 next-id cnt bacc app-acc cfns has-mut)
+(def- xa-air-opt-l-sl-tl-scan (caller-fn blks b nb lcands self-nm caller-vt caller-fm upred cret pfx0 next-id cnt bacc app-rev cfns has-mut)
   (if (fx>= b nb)
-    (list bacc app-acc cfns has-mut)
+    (list bacc (reverse app-rev) cfns has-mut)
     (let* ((blk (vec-ref blks b))
            (insts (xa-air-blk-insts blk))
            (ni (vec-len insts))
@@ -1320,7 +1320,7 @@
                (b-cont (xa-air-mk-blk (fx+ next-id cnb) cont-nm (list cparam) (xa-air-opt-l-sl-slice-insts insts (fx+ ci 1) ni nil) (xa-air-blk-term blk)
                          (if (and (not (null ld)) (not (xa-air-v-has-attr-p ba0 "cold"))) (list (list "lv-bce-disp" (str (cdr ld)))) nil))))
           (xa-air-opt-l-sl-tl-scan caller-fn blks (fx+ b 1) nb lcands self-nm caller-vt caller-fm upred cret pfx0 (fx+ (fx+ next-id cnb) 1) (fx+ cnt 1)
-            (cons b-pre bacc) (xa-append-fast app-acc (xa-append-fast cloned (list b-cont))) (cons callee cfns) has-mut))
+            (cons b-pre bacc) (cons b-cont (xa-rev-prepend cloned app-rev)) (cons callee cfns) has-mut))
         (let* ((tm (xa-air-blk-term blk))
                (top (if (null tm) "" (let ((o (xa-air-term-op tm))) (if (stringp o) o (str o)))))
                (targs (if (null tm) nil (xa-air-term-args tm)))
@@ -1354,8 +1354,8 @@
                            (xa-air-mk-term "jump" (list (xa-air-bref b0-nm (cdr targs))) (xa-air-term-src tm) nil)
                            (let ((ba (xa-air-blk-attrs blk))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))))
               (xa-air-opt-l-sl-tl-scan caller-fn blks (fx+ b 1) nb lcands self-nm caller-vt caller-fm upred cret pfx0 (fx+ next-id cnb) (fx+ cnt 1)
-                (cons nblk bacc) (xa-append-fast app-acc cloned) (cons callee cfns) (or has-mut (not (eq mut-tgt 'none)))))
-            (xa-air-opt-l-sl-tl-scan caller-fn blks (fx+ b 1) nb lcands self-nm caller-vt caller-fm upred cret pfx0 next-id cnt (cons blk bacc) app-acc cfns has-mut)))))))
+                (cons nblk bacc) (xa-rev-prepend cloned app-rev) (cons callee cfns) (or has-mut (not (eq mut-tgt 'none)))))
+            (xa-air-opt-l-sl-tl-scan caller-fn blks (fx+ b 1) nb lcands self-nm caller-vt caller-fm upred cret pfx0 next-id cnt (cons blk bacc) app-rev cfns has-mut)))))))
 
 ;; Post-PTW/loop-versioning/splice algebraic fold + unbox-tag-iv pass over `fns` (preserves `eq` on zero changes).
 (def xa-air-opt-l-sl-post-alg (fns0 fns acc chg)
