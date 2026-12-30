@@ -27,7 +27,7 @@
 (extern-c c-render "adsp_auv3_render_c_locked" ((ad c-ptr) (ctx c-ptr) (ts i64) (frames u32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> i32)
 
 ;; The test block, reachable from every callback. Words at 0: callback inside the kernel, permission to leave, status
-;; and unchecked mode. Then the frees at 16, refused frees at 24, thread at 32, adapter at 40, vtable at 64,
+;; and unchecked mode. Then the frees at 16, refused frees at 24, thread at 32, adapter at 40, probe scratch at 48, vtable at 64,
 ;; descriptor at 208, input and output lists at 264 and 296, eight samples each at 328 and 360, live blocks at 392, the
 ;; only parameter at 520, and at 560 the last value that the kernel was sent for it.
 (def- rig () -> int !ffi (ab-ctx-get))
@@ -145,6 +145,13 @@
       (and (= (ffi-read-ptr ad 160) 0) (= (ffi-read-ptr ad 168) ctx) (= (ffi-read-ptr ctx 83336) 0)
            (fx= (ab-ld32-acq ctx) gate) (not (= (ffi-read-ptr ctx 16) 0)))))
 
+;; Alien-S follows retired_next without sanitizer instrumentation. Before the next destroy traverses that list, read
+;; the successor's link through libc so ASan diagnoses a freed successor instead of hanging in destroy. The control
+;; thread alone owns the retired list, and this probe does not change it or release the blocked callback.
+(def- touch-retired-successor ((r int) (ad int) (ctx int)) -> i64 !ffi
+  (let ((next (if (= (ffi-read-ptr ad 168) ctx) (ffi-read-ptr ctx 83336) 0)))
+    (if (= next 0) 0 (c-memcpy (+ r 48) (+ next 83336) 8))))
+
 ;; Destroy until nothing is retired, without joining first, so only the gate orders the callback before the free.
 (def- drain ((ad int)) -> i64 !ffi
   (c-destroy ad)
@@ -169,7 +176,8 @@
          (ctx (if (and ok (not (= older 0))) (fresh ad) 0)) (idle (if chain 8 0)))
     (cond ((or (= ctx 0) (not (enter r nil)) (and chain (= (fresh ad) 0))) 1)
           ((progn (c-destroy ad) (not (and (kept? ad ctx 3) (blocks? r 4 idle)))) 2)
-          ((progn (c-destroy ad) (not (and (kept? ad ctx 3) (blocks? r 4 idle)))) 3)
+          ((progn (if (and chain (unchecked?)) (touch-retired-successor r ad ctx) 0)
+                  (c-destroy ad) (not (and (kept? ad ctx 3) (blocks? r 4 idle)))) 3)
           ((progn (ab-st32-rel (+ r 4) 1) (drain ad) (not (blocks? r 0 (fx+ idle 4)))) 4)
           ((not (rendered? r)) 5)
           (t (c-free ad) 0))))
