@@ -69,7 +69,7 @@
        ("patch_buf_bytes" 16 u32) ("effect_buf_bytes" 20 u32) ("mmq_buf_bytes" 28 u32) ("mcache_slots" 32 u32)
        ("mcache_max_entries" 36 u32) ("mcache_pool_bytes" 40 u32) ("reload_amst_bytes" 44 u32)
        ("bc_max_bytes" 48 u32) ("bc_max_consts" 52 u32) ("bc_max_strs" 56 u32) ("bc_verify_scratch_bytes" 64 u32))
-      ("AmPw" nil 24
+      ("AmPw" alien 24
        ("buf" 0 (* u8)) ("cap" 8 u32) ("len" 12 u32) ("ops" 16 u32) ("count_only" 20 bool) ("overflow" 21 bool))
       ("AmEfWriter" nil 24
        ("len" 12 u32) ("count" 16 u32))
@@ -81,9 +81,9 @@
        ("ckpt_amst[0]" 0 u8) ("ckpt_len" 65536 u32) ("ckpt_schema_hash" 65544 u64) ("has_ckpt" 131092 bool)
        ("ev_off[0]" 196632 u32) ("ev_len[0]" 196888 u32) ("turn_count" 197144 u32))
       ("AmBpOp" nil 136 ("prop_id" 20 u16) ("str" 48 (*c u8)) ("str_len" 56 u32) ("payload" 120 (*c u8)))
-      ("AmFlexItem" nil 32) ("AmLazyIn" nil 56) ("AmLazyOut" nil 56) ("AmBcView" nil 112)
+      ("AmFlexItem" alien 32) ("AmLazyIn" alien 56) ("AmLazyOut" alien 56) ("AmBcView" nil 112)
       ("AmWave3EnvBlock" nil 16 ("safe_left" 0 i32) ("safe_right" 4 i32) ("keyboard_bot" 8 i32))
-      ("AmMKey" nil 32 ("max_w_q4" 12 i32) ("text" 16 (*c u8)) ("text_len" 24 u16))
+      ("AmMKey" alien 32 ("max_w_q4" 12 i32) ("text" 16 (*c u8)) ("text_len" 24 u16))
       ("AmAmbpStreamReader" alien 40 ("dst_used" 12 u32) ("started" 32 u8) ("aborted" 34 u8))
       ("AmAmbsHostGate" alien 72 ("reader.dst" 0 (* u8)) ("reader.dst_cap" 8 u32) ("dst" 40 (* u8)) ("dst_cap" 48 u32) ("applied_epoch" 52 u32) ("applied_seq" 56 u32) ("has_inflight" 69 u8))
       ("AmVarList" nil 24) ("AmPrimSection" nil 24) ("AmPrimPinned" nil 16)

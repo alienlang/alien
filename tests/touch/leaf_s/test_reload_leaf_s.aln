@@ -625,19 +625,23 @@
   (let* ((a (string-find text start 0)) (b (if (< a 0) -1 (string-find text stop (+ a (len start))))))
     (if (< b 0) (error (cat "missing reload ABI block: " start)) (sub text a b))))
 
-;; Pin the declarations paired with the generated headers: the runtime's C ones and the reload's own of the migration
-;; kernel. Its 13-word stride also sizes the block.
-(def- check-runtime-abi () -> bool !fs-ro
-  (let* ((h (read-file "ext/touch/core/am_runtime.h")) (c (read-file "ext/touch/core/am_reload_s.als"))
-         (abi (cat (abi-block h "enum { AM_RELOAD_PLAN_WORDS" "#endif")
-                   (abi-block c "(extern-c c_structural " "\"am_reload_s_migrate\")"))))
-    (if (and (equal (s/bytes-to-hex (sha256 abi)) "b5b8df567d6309fdc909492ba3d2799859f3f3dcc8a7c2664ff0b82fe6a0bd1c")
-             (s/contains c "(local-buf st 6760)"))
-      t (error "reload ABI drift in am_runtime.h or am_reload_s.als"))))
-
-;; Count llvm-readobj lines whose trimmed text is `want`.
+;; Count lines whose trimmed text is `want`, in source or tool output.
 (def- count-lines ((ls (list str)) (want str) (n i64)) -> i64
   (if (null ls) n (count-lines (cdr ls) want (if (equal (s/trim (car ls)) want) (+ n 1) n))))
+
+;; The leaf headers are checked by audit-headers. Pin the surviving C bridge, the migration declaration, and the
+;; 18-word plan and word-14 cursor at their actual leaf use sites.
+(def- check-runtime-abi () -> bool !fs-ro
+  (let* ((h (read-file "ext/touch/core/am_runtime.h")) (c (read-file "ext/touch/core/am_reload_s.als"))
+         (leaf (read-file "ext/touch/core/am_reload_leaf_s.als"))
+         (bridge (abi-block h "AM_CORE_LEAF_HIDDEN int am_bc_rebuild_delta" "#endif"))
+         (migrate (abi-block c "(extern-c c_structural " "\"am_reload_s_migrate\")"))
+         (plan-checks (count-lines (s/split-lines c) "(if (< (len plan) 72) (return -1))" 0)))
+    (if (and (equal (s/bytes-to-hex (sha256 bridge)) "7abe807e3071bb704e8f2b85d26d140fe3d859cddb5b0ac7677306e57553bf89")
+             (equal (s/bytes-to-hex (sha256 migrate)) "d2ceac227684a9c4197014c758f48f51acc61ed5977fdc1341a3cbf13237d814")
+             (= plan-checks 3) (s/contains leaf "(pos i64 (ptr-load-u32 plan 14))")
+             (s/contains c "(local-buf st 6760)"))
+      t (error "reload bridge, migration or plan ABI drift"))))
 
 ;; llvm-readobj must exit 0 and list exactly `n` exports, each hidden (private extern on Mach-O).
 (def- readobj-exports ((readobj str) (obj str) (fmt i64) (n i64)) -> i64 (!io !exec)
@@ -757,7 +761,6 @@
 (def- oracle-legs ((od str) (od2 str) (cc str) (san-cc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((obj (host-driver od target "reload_cases/reload_oracle_cases.aln" "ffi,io"))
          (headers (list "-include" (cat od "/am_reload_leaf_s.h") "-include" (cat od "/am_core_reload_leaf_s.h"))))
-    (check-runtime-abi)
     (check-prototypes cc headers)
     (oracle-run cc nil od obj "os" "8000" "1" nil)
     (oracle-run cc nil od2 obj "o2" "8000" "2" nil)
@@ -852,7 +855,8 @@
 
 ;; Check hosted, instrumented C and Valgrind paths sequentially on one isolated corpus.
 (def- hosted ((dir str) (cc str) (san-cc str) (target str) (parent str)) -> i64 (!io !exec !fs !fs-ro)
-  (let* ((od (opt-dir dir "-Os")) (src (host-driver od target "reload_cases/reload_delta_cases.aln" "ffi,io,fs"))
+  (let* ((_ (check-runtime-abi))
+         (od (opt-dir dir "-Os")) (src (host-driver od target "reload_cases/reload_delta_cases.aln" "ffi,io,fs"))
          (_ (build-codec target "-Os" od))
          (leaves (list (build-leaf nil target "-Os" od) (build-leaf t target "-Os" od)))
          (data (cat od "/cases")) (bin (cat od "/probe")) (rows (cat od "/mutant-cases"))

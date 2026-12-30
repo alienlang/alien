@@ -253,13 +253,40 @@ Cross-role identity reuse (swapping a main root with a presentation root, or pro
 - **`AMMQ v1` / `AMMR v1` (Synchronous Measurement Exchange)**:
   - `AMMQ`: 24-byte naturally aligned header (`magic="AMMQ"`, `version:u16=1`, `round:u16`, `pending_token:u64`, `measure_env_gen:u32`, `req_count:u32 <= 512`), records `(req_id:u32, font_id:u16, font_weight:u16, font_size_q4:i32, max_w_q4:i32, max_lines:u16, text_len:u16, utf8[])`.
   - `AMMR`: 24-byte naturally aligned header (`magic="AMMR"`, `version:u16=1`, `round:u16`, `pending_token:u64`, `measure_env_gen:u32`, `res_count:u32 <= 512`), records `(req_id:u32, w_q4:i32, h_q4:i32)`.
-- **`AMST v1` (Complete Canonical Closure-Free State Serialization)**:
-  - 16-byte header (`magic="AMST"`, `version=1`, `reserved=0`, `schema_hash:u64`), followed by canonical schema descriptor + tagged value tree covering ALL permitted `State` shapes:
-    - `TAG_NIL(0)`, `TAG_BOOL(1)`, `TAG_I59(2)`, `TAG_UTF8(3)`, `TAG_LIST(4)`, `TAG_VEC(5)`, `TAG_STRUCT(6, type_name + field_name/val pairs)`, `TAG_ADT(7, type_name + ctor_name + field_vals)`.
-  - Hard encode/decode caps: `depth <= 64`, `expanded_nodes <= 100000`, `bytes <= 4 MiB`.
-    - `AMST` serialization runs a **bounded traversal** that stops immediately on the first exceeded cap and returns `AM_ERR_STATE_TOO_LARGE` transactionally (leaving committed code and state untouched).
-    - Hot-reload state preservation applies strictly to states within this expanded-tree envelope, so heavily shared DAGs fail closed cleanly rather than hanging or corrupting state, and the dev client may explicitly request a fresh-state reload.
-  - Migration signature: `(def migrate ((old-state AmstVal) (old-schema-hex str)) -> State ...)` receives a lossless 16-char lowercase ASCII hex schema identifier and typed `AmstVal` ADT (runtime tag layout defined in `am_runtime.h` / `am_aot_rt.h`).
+#### AMSD and AMST v1 wire grammar
+
+AMSD is the canonical `State` schema descriptor in AMBC section 5 and in AMST. Integers are little-endian; each
+numeric tag in the grammar is one byte.
+
+```text
+desc  := type_count:u16 named{type_count} root:texpr
+named := 6 name field_count:u16 {name texpr}{field_count}
+       | 7 name ctor_count:u16 {name field_count:u16 texpr{field_count}}{ctor_count}
+name  := len:u16 utf8[len]                         (1 <= len <= 255)
+texpr := 0 NIL | 1 BOOL | 2 I59 | 3 UTF8 | 4 texpr LIST | 5 texpr VEC
+       | 8 idx:u16 REF                            (idx < type_count)
+```
+
+The descriptor is consumed exactly: at most 64 KiB, `type_count <= 0x7000`, nesting depth at most 64, and field
+and constructor counts at most 255 (at least one constructor for an ADT). `schema_hash` is the first eight bytes
+of `SHA-256(desc)` interpreted as a little-endian `u64`. At runtime, struct and ADT values are `AmStructObj` with
+`type_tag = ((idx + 1) << 16) | ctor` (`ctor = 0` for a struct). Lists are nil-terminated pair chains; vectors are vecs.
+
+AMST starts with a 16-byte header (`magic="AMST"`, `version:u16=1`, `reserved:u16=0`, `schema_hash:u64`), then
+`desc_len:u32`, the `desc_len` descriptor bytes, and one value:
+
+```text
+val := 0 NIL | 1 b:u8 BOOL (0 or 1) | 2 n:i64 I59 | 3 len:u32 utf8[len] UTF8
+     | 4 count:u32 val{count} LIST | 5 count:u32 val{count} VEC
+     | 6 name field_count:u16 {name val}{field_count} STRUCT
+     | 7 name name(ctor) field_count:u16 val{field_count} ADT
+```
+
+The encode/decode caps are depth 64, 100,000 expanded nodes and 4 MiB. The bounded encoder stops at the first
+exceeded cap and returns `AM_ERR_STATE_TOO_LARGE` without changing committed code or state. This also bounds the
+serialized expansion of heavily shared DAGs. The dev client can explicitly request a fresh-state reload.
+`(def migrate ((old-state AmstVal) (old-schema-hex str)) -> State ...)` receives the typed `AmstVal` ADT and the
+16-character lowercase ASCII hex schema identifier.
 
 ### 3.3 `AMBC v1`: Exact 48-Byte Naturally Aligned Header & Verified Register VM (`am_vm_leaf_s.als`)
 

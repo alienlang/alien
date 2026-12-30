@@ -142,10 +142,9 @@
         ((equal (car paths) path) (without (cdr paths) path))
         (t (cons (car paths) (without (cdr paths) path)))))
 
-;; The historical Git inputs retain am_reconcile.c and its .aln leaf. Use the last VM's private memory header with
-;; current layouts; the reconciler's older header lacks the unsigned conversion needed by the shared protocol.
-(def- historical-reconciler ((cc str) (dir str) (defs (list str)) (base str) (memory str) (common (list str))) -> (list str) (!fs !exec)
-  (let ((src (cat dir "/original_reconcile.c")) (obj (cat dir "/original_reconcile.o"))
+;; Compile the pinned C reconciler and its leaf against the same revision's headers as the C runtime.
+(def- historical-reconciler ((cc str) (dir str) (defs (list str)) (base str) (headers str) (common (list str))) -> (list str) (!fs !exec)
+  (let ((src (cat headers "/original_reconcile.c")) (obj (cat dir "/original_reconcile.o"))
         (leaf-src (cat dir "/original_reconcile_leaf.aln")) (leaf (cat dir "/original_reconcile_leaf.o"))
         (current (cat dir "/am_reconcile_leaf_s.o")))
     (write-file src (run-ok "read historical reconciler" (list "git" "show" (cat base ":ext/touch/core/am_reconcile.c"))))
@@ -153,8 +152,7 @@
       (run-ok "read historical reconcile leaf" (list "git" "show" (cat base ":ext/touch/core/am_reconcile_leaf_s.aln"))))
     (build-leaf (native/dbm-host-alien-target) "-O2" leaf-src leaf nil)
     (run-ok "compile the historical reconciler"
-      (append (list cc "-O2" "-std=c11" "-Iext/touch/core" "-include" memory "-DAM_LIS_SCRATCH(m)=(10U*(uint32_t)(m)+8U)") defs
-              (list "-c" src "-o" obj)))
+      (append (list cc "-O2" "-std=c11" "-Werror=implicit-function-declaration" "-I" headers) defs (list "-c" src "-o" obj)))
     (cons obj (cons leaf (without common current)))))
 
 ;; Drop the current layout leaf from a link that brings its own.
@@ -169,8 +167,7 @@
         ((or (s/ends-with (car objs) "/am_vm_leaf_s.o") (s/ends-with (car objs) "/am_rt_leaf_s.o")) (without-values (cdr objs)))
         (t (cons (car objs) (without-values (cdr objs))))))
 
-;; Use the last VM's source, its leaf, and its own headers, unchanged from Git. Share only its memory header with the older
-;; reconciler, which still uses the current layouts.
+;; Use the last VM's source, its leaf, and its own headers, unchanged from Git.
 (def- old-values ((cc str) (dir str) (defs (list str)) (common (list str))) -> (list str) (!fs !exec)
   (let* ((base "c020cb95447bf2410b1e41dffcda356b5c994178") (core (cat base ":ext/touch/core/"))
          (hdr (cat dir "/original_vm_headers")) (obj (cat dir "/original_vm.o"))
@@ -184,26 +181,33 @@
     (build-leaf (native/dbm-host-alien-target) "-O2" leaf-src leaf nil)
     (cons obj (cons leaf (without-values common)))))
 
-;; Recompile the exact historical C runtime with its C layout, in one unit, and its core and layout leaves when Git
-;; history is available. The fixed trace lets downstream source archives run the suite.
+;; Pick the original revision or a newer pinned snapshot of the C baseline for shallow Git clones.
+(def- baseline-source ((refs (list str))) -> (tuple str str) !exec
+  (if (null refs) (vec "" "")
+    (let* ((base (car refs))
+           (r (sh/exec-cmd (list "git" "show" (cat base ":ext/touch/core/am_layout.c") (cat base ":ext/touch/core/am_runtime.c")) "")))
+      (if (= (at r 0) 0) (vec base (at r 1)) (baseline-source (cdr refs))))))
+
+;; Recompile the historical runtime, layout and reconciler with their own headers. Source archives use the pinned trace.
 (def- baseline ((cc str) (dir str) (defs (list str)) (common (list str))) -> str (!fs !exec !io)
-  (let* ((base "8c59a84a9d9b3515caf22b60b5965a098975d680")
-         (r (sh/exec-cmd (list "git" "show" (cat base ":ext/touch/core/am_layout.c") (cat base ":ext/touch/core/am_runtime.c")) ""))
-         (host (native/dbm-host-alien-target)))
-    (if (= (at r 0) 0)
+  (let* ((input (baseline-source '("8c59a84a9d9b3515caf22b60b5965a098975d680" "2347294b65f5fc476c261a988cfe68e318334bd0")))
+         (base (at input 0)) (host (native/dbm-host-alien-target)))
+    (if (not (equal base ""))
       (let ((src (cat dir "/original.aln")) (obj (cat dir "/original.o"))
-            (layout-src (cat dir "/original_layout.aln")) (layout (cat dir "/original_layout.o")))
+            (layout-src (cat dir "/original_layout.aln")) (layout (cat dir "/original_layout.o"))
+            (headers (cat dir "/original")))
         (write-file src (run-ok "read historical core leaves" (list "git" "show" (cat base ":lib/touch/am_core_leaf_s.aln"))))
         (write-file layout-src
           (run-ok "read historical layout leaves" (list "git" "show" (cat base ":ext/touch/core/am_layout_leaf_s.aln"))))
         (build-leaf host "-O2" src obj nil)
         (build-leaf host "-O2" layout-src layout nil)
-        (sh/mkdir-p (cat dir "/original"))
+        (sh/mkdir-p headers)
+        (old-headers base headers (old-header-names))
+        (print (cat "[INFO] Building the historical C runtime and reconciler from " base))
         (run-ok "historical C runtime"
-          (build-probe cc "-O2" dir
-            (cons (cat "-I" (old-headers base (cat dir "/original") (old-header-names))) defs)
-            (without-layout (historical-reconciler cc dir defs base (cat dir "/original_vm_headers/am_mem.h") (old-values cc dir defs common)))
-            (at r 1) (list obj layout) nil)))
+          (build-probe cc "-O2" dir (cons (cat "-I" headers) defs)
+            (without-layout (historical-reconciler cc dir defs base headers (old-values cc dir defs common)))
+            (at input 1) (list obj layout) nil)))
       (progn (print "[INFO] Git baseline unavailable. Using the recorded trace of the original C runtime.")
              (expected-trace (not (null defs)))))))
 

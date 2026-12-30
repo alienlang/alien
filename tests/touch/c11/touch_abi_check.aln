@@ -9,6 +9,7 @@
 (import abi_mods.header_facts :as h)
 (import abi_mods.layout_probe :as probe)
 (import touch.wasm_abi :only (wasm-abi-rows))
+(import touch.layout_build :as layout-build)
 (import touch_abi :only (abi-table built-fn))
 (import abi_objs :as abi)
 (import uikit.ios_host_pins :only (pin-structs pin-consts))
@@ -103,9 +104,31 @@
 (def- anim-record? ((name str)) -> bool
   (member name '("AmAnimEngine" "AmAnimOut" "AmAnimHandle" "AmSpringConfig" "AmHeroRect")))
 
-;; These former inline C helpers now belong only to the Phase 0 Alien-S adapter.
+;; Only these Phase 0 helpers lack a shipped C declaration.
 (def- retired-helper? ((name str)) -> bool
   (member name '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64")))
+
+;; Check these adapter declarations independently of the live C declaration inventory.
+(def- adapter-helper? ((name str)) -> bool
+  (or (retired-helper? name)
+      (member name '("am_wr_u32" "am_arena_init" "am_arena_alloc_obj" "am_arena_alloc_obj_uninit"))))
+
+;; Exact emitted declarations. Whole-register lengths and tags are separate from the narrow driver projection.
+(def- codec-fns () -> (list any)
+  '(("am_ammq_write_header" nil i32 (* u64) u32 u64 u32 u32)
+    ("am_pw_finish" nil void (*c u32) u32 u32 u32)
+    ("am_pw_create" nil void (* u32) u32 u32)
+    ("am_pw_present_begin" nil void (* u32) u32 u32)
+    ("am_pw_present_entry" nil void (* u32) u32 u32 u32 (*c u8) u32)
+    ("am_pw_set_i32" nil void (* u32) u32 u32 u32)
+    ("am_pw_set_str" nil void (* u32) u32 u32 (*c u8) u32)
+    ("am_pw_unset" nil void (* u32) u32 u32)
+    ("am_pw_bind" nil void (* u32) u32 u32 u32)
+    ("am_sd_index" dev i32 (* u8) (*c u8) u32 (* u32) (* u32))))
+
+;; Codec declarations used by the drivers are checked at their leaf instead of in an unused C header.
+(def- codec-fn? ((name str)) -> bool
+  (or (s/starts-with name "am_pw_") (member name '("am_ammq_write_header" "am_sd_index"))))
 
 ;; Select exactly the previously asserted rows for a given translation unit.
 (def- selected ((rows (list any)) (phase sym) (bits i64) (which sym)) -> (list any)
@@ -115,7 +138,7 @@
                                ((eq which 'fn) (and (not (eq (nth 1 r) 'alien)) (s/starts-with (car r) "am_anim_"))) (t nil))
                          (built? (nth 1 r) bits phase)))
            (tail (selected (cdr rows) phase bits which)))
-      (if (and keep (not (and (eq which 'fn) (retired-helper? (car r))))) (cons r tail) tail))))
+      (if (and keep (not (and (eq which 'fn) (or (retired-helper? (car r)) (codec-fn? (car r)))))) (cons r tail) tail))))
 
 ;; Convert each frontend declaration to a canonical signature before comparing it.
 (def- actual-prototype ((info dw/Info) (sig any)) -> (list any)
@@ -214,7 +237,7 @@
 (def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
   (cond ((eq phase 'phase0) '(2 7 42 28))
         ((eq phase 'anim) (if wasm '(5 24 0 6) '(5 26 0 6)))
-        (t (nth bits '((48 343 56 84) (44 333 54 66) (48 343 56 75) (44 333 54 65))))))
+        (t (nth bits '((43 334 56 74) (39 324 54 57) (43 334 56 65) (39 324 54 56))))))
 
 ;; Each header is forced into the compiler's input in dependency order.
 (def- includes ((names (list str))) -> (list str)
@@ -238,7 +261,6 @@
            (member "AMUIKitOps" "unset_prop" 80 (fn i32 (* void) u32 u32))
            (member "AmReloadAuth" "last_reload_seq" 40 u64) (size "AmApp" 197944) (size "AmViewKind" 1)
            (value "AM_ERR_BUSY" -20) (member "AmAotVTable" "fn_migrate" 56 (fn i32 (* "AmExecCtx") u64 u64 (* u64)))
-           (member "AmPw" "count_only" 21 bool)
            (layout "sizeof(((AmDevTape *)0)->ckpt_amst)" 65535) (layout "sizeof(((AmDevTape *)0)->ev_buf)" 65537)
            (fn "am_ios_host_tape_count" i32 (*c "AmIosHost")) (member "AmPatchEnvelope" "patch_len" 28 u32)
            (fn "am_ios_host_apply_patch" i32 (* "AmIosHost") (*c "AmPatchEnvelope") (* i32))
@@ -247,7 +269,6 @@
            (value "AM_EV_TAP" 3)))
         ((= bits 1)
          '((member "AmAppStats" "frame_arena_peak" 12 u32)
-           (fn "am_pw_set_str" void (* "AmPw") u32 u16 (*c u8) u32)
            (fn "am_ios_host_load_bytecode" i32 (* "AmIosHost") (*c u8))
            (member "AmIosListWindow" "item_h_q4" 16 u32)))
         ((= bits 2)
@@ -258,7 +279,8 @@
 (def- alien-drift-rows () -> (list any)
   '((size "AmAmbpStreamReader" 36) (member "AmAmbsHostGate" "applied_seq" 56 i32) (member "AmAmbsHostGate" "has_inflight" 68 u8)
     (size "AmIosIndexEntry" 9) (member "AmIosIndexEntry" "value" 0 u32) (member "AmNativeServiceArgs" "has_url" 2 u16)
-    (member "AmNativeServiceArgs" "text_len" 7952 size)
+    (member "AmNativeServiceArgs" "text_len" 7952 size) (member "AmPw" "count_only" 21 bool)
+    (size "AmFlexItem" 24) (member "AmMKey" "text" 20 (*c u8))
     (size "AmDecayConfig" 50) (member "AmDecayConfig" "max_bound" 16 f64) (member "AmDecayConfig" "has_bounds" 48 u16)))
 
 ;; A valid baseline must reject each mutated offset, size, type, value or prototype.
@@ -370,34 +392,64 @@
           (macro-drift cs)))
       bad)))
 
-;; Preserve prototype checks against the compiler-emitted adapter header, not retired C bodies.
-(def- expose-retired ((src str) (names (list str))) -> str
+;; Make private Phase 0 adapter functions visible to header emission in the scratch copy.
+(def- expose-adapters ((src str) (names (list str))) -> str
   (if (null names) src
-    (expose-retired (s/replace-all src (cat "(def- " (car names) " ") (cat "(def " (car names) " ")) (cdr names))))
-(def- retired-rows ((rows (list any))) -> (list any)
+    (expose-adapters (s/replace-all src (cat "(def- " (car names) " ") (cat "(def " (car names) " ")) (cdr names))))
+
+;; Project the Phase 0 fixture signatures to the types used by the Alien-S adapters.
+(def- adapter-rows ((rows (list any))) -> (list any)
   (cond ((null rows) nil)
-        ((retired-helper? (car (car rows)))
-         (let* ((r (car rows)) (r (if (member (car r) '("am_mob_add" "am_mob_sub"))
-                                  (cons (car r) (cons (cadr r) (cons 'i32 (cdr (cddr r))))) r)))
-           (cons r (retired-rows (cdr rows)))))
-        (t (retired-rows (cdr rows)))))
-(def- check-retired ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
+        ((adapter-helper? (car (car rows)))
+         (let* ((r (car rows)) (name (car r))
+                (types (cond ((member name '("am_mob_add" "am_mob_sub")) (cons 'i32 (cdr (cddr r))))
+                             ((equal name "am_arena_init") '(void (* u8) (* u8) size u32))
+                             ((member name '("am_arena_alloc_obj" "am_arena_alloc_obj_uninit")) '((* void) (* void) u32 u32))
+                             (t (cddr r)))))
+           (cons (cons name (cons 'phase0 types)) (adapter-rows (cdr rows)))))
+        (t (adapter-rows (cdr rows)))))
+
+;; Preserve the independent prototype checks against the compiler-emitted adapter header.
+(def- check-adapters ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((obj (abi/phase0-object '("phase0" "release") "x86-64-linux" "-O2" dir "adapter"
                                 (read-file "tests/touch/abi_s/phase0.als")))
          (src (cat dir "/adapter.als")) (hdr (cat dir "/adapter.h"))
-         (rows (retired-rows (nth 2 tb))))
-    (write-file src (expose-retired (read-file src) '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64")))
+         (rows (adapter-rows (nth 2 tb))))
+    (write-file src (expose-adapters (read-file src) (probe/each (lambda ((r any)) -> str (car r)) rows)))
     (probe/run (list "build/alien" "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-extern-c"
                      "--verify-ir" "--file" src "--emit-header" hdr "--out-obj" obj) "")
     (let* ((flags (list "-include" hdr)) (stem (cat dir "/adapter-info"))
            (text (h/compile-info cc flags stem (not (h/compiler-clang cc)))) (full (not (null text)))
            (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
-           (bad (+ (same "retired adapter prototype count" 4 (len rows))
+           (bad (+ (same "Phase 0 adapter prototype count" 8 (len rows))
                    (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) rows 0))))
       (+ bad (if (and full (= bad 0))
-               (drift-controls "retired adapter" info 8 nil (map) decls
+               (drift-controls "Phase 0 adapter" info 8 nil (map) decls
                  '((fn "am_mob_add" i64 i64 i64 (* i64)) (fn "am_mob_sub" void i64 i64 (* i64))
-                   (fn "am_wr_i64" void (* u8) i32) (fn "am_rd_i64" i32 (*c u8)))) 0)))))
+                   (fn "am_wr_i64" void (* u8) i32) (fn "am_rd_i64" i32 (*c u8))
+                   (fn "am_arena_init" void (* u8) (* u8) size u8))) 0)))))
+
+;; The driver inventory stays independent of the emitted prototype facts.
+(def- codec-fn-names ((rows (list any))) -> (list str)
+  (if (null rows) nil
+    (let ((name (car (car rows))) (tail (codec-fn-names (cdr rows))))
+      (if (codec-fn? name) (cons name tail) tail))))
+
+;; Compile the live leaf with its shipping layouts; no copied C declaration can satisfy this check.
+(def- check-codec-fns ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs-ro !io)
+  (let* ((hdr (cat dir "/codec.h")) (stem (cat dir "/codec-info")) (rows (codec-fns))
+         (old (codec-fn-names (nth 2 tb)))
+         (_ (probe/run (layout-build/args "."
+               (list "build/alien" "--alien-s" "--target" "x86-64-linux" "-Os" "--file" "ext/touch/core/am_codec_leaf_s.als"
+                     "--emit-header" hdr "--out-obj" (cat dir "/codec.o"))) ""))
+         (flags (list "-include" hdr)) (text (h/compile-info cc flags stem (not (h/compiler-clang cc))))
+         (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
+         (bad (+ (same "codec prototype inventory" old (probe/each (lambda ((r any)) -> str (car r)) rows))
+                 (sum-check (lambda ((r any)) -> i64 (if text (check-fn info decls r) (check-declared decls r))) rows 0))))
+    (if (= bad 0) (print (cat "[PASS] " (h/compiler-path cc) ": 10 codec leaf prototypes")) nil)
+    (+ bad (if (and text (= bad 0))
+      (drift-controls "codec leaf" info 8 nil (map) decls
+        '((fn "am_pw_set_str" void (* u32) u32 u32 (*c u8) u16))) 0))))
 
 ;; The rows of records that C does not declare.
 (def- alien-rows ((rows (list any))) -> (list any)
@@ -475,7 +527,7 @@
                        ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux") (t "x86-64-linux")))
          (hdr (probe/emit-layouts dir target))
          (info (dw/read-info (or (h/compile-info cc (list "-include" hdr) (cat dir "/alien") nil) "")))
-         (bad (+ (same "Alien-only row counts" '(5 25 0 0) (counts (alien-rows (nth 0 tb)) nil nil 0))
+         (bad (+ (same "Alien-only row counts" '(10 34 0 0) (counts (alien-rows (nth 0 tb)) nil nil 0))
                  (sum-check (lambda ((r any)) -> i64 (check-record info 8 t r)) (append (nth 0 tb) (pin-structs)) 0)
                  (sum-check (lambda ((r any)) -> i64
                    (let ((value (layout-value info (car r) 8 t)))
@@ -548,12 +600,13 @@
   (if (null ccs) 0
     (let ((cc (h/look-up (car ccs))))
       (+ (check-anim-alien dir cc tb)
+         (if (eq mode 'anim) 0 (check-codec-fns dir cc tb))
          (cond ((eq mode 'anim) (+ (check-alien dir cc tb) (animation dir cc tb)))
                ((eq mode 'dev) (+ (check-alien dir cc tb)
                                  (check-c dir cc tb "dev" '("-D_GNU_SOURCE") 'full 0 nil)))
                ((eq mode 'release) (+ (check-alien dir cc tb)
                                      (check-c dir cc tb "release" '("-D_GNU_SOURCE" "-DALIEN_TOUCH_RELEASE") 'full 1 nil)))
-               (t (+ (check-alien dir cc tb) (check-retired dir cc tb)
+               (t (+ (check-alien dir cc tb) (check-adapters dir cc tb)
                      (hosted dir cc tb 0) (check-free dir cc tb)
                      (animation dir cc tb)
                      ;; A host with every tool still runs the shorter check of a host without a dumper.

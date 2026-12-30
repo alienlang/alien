@@ -1,4 +1,4 @@
-/* Temporary compatibility for the C adapters, emitted C11 apps, and the C ABI tests. */
+/* Freestanding helpers for the C adapters and emitted C11 apps. */
 #ifndef ALIEN_TOUCH_MEM_H
 #define ALIEN_TOUCH_MEM_H
 
@@ -29,10 +29,6 @@ extern "C" {
 #else
 #  define AM_SHARED(link, type, name, args) link type name args
 #endif
-
-/* ========================================================================= */
-/* Freestanding memory helpers                                               */
-/* ========================================================================= */
 
 /* Native hosted builds avoid libc PLT dispatch overhead on small copies/compares
  * (<= 64 B covers >95% of touch props, binds, strings & vecs) while letting
@@ -129,9 +125,7 @@ static inline bool am_ct_memeq(const uint8_t *a, const uint8_t *b, size_t n) {
     return diff == 0;
 }
 
-/* ========================================================================= */
-/* Explicit little-endian wire readers/writers (zero unaligned struct casts) */
-/* ========================================================================= */
+/* Little-endian wire loads and stores without unaligned struct casts. */
 
 /* Two's complement without implementation-defined casts. */
 static inline int64_t am_u64_to_i64(uint64_t u) {
@@ -152,7 +146,7 @@ static inline uint64_t am_rd_u64(const uint8_t *p) { uint64_t v; __builtin_memcp
 static inline int32_t  am_rd_i32(const uint8_t *p) { int32_t  v; __builtin_memcpy(&v, p, 4); return v; }
 static inline void am_wr_u32(uint8_t *p, uint32_t v) { __builtin_memcpy(p, &v, 4); }
 static inline void am_wr_u64(uint8_t *p, uint64_t v) { __builtin_memcpy(p, &v, 8); }
-static inline void am_wr_i32(uint8_t *p, int32_t  v) { __builtin_memcpy(p, &v, 4); }
+static inline void am_wr_i32(uint8_t *p, int32_t v) { __builtin_memcpy(p, &v, 4); }
 #else
 static inline uint16_t am_rd_u16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -191,9 +185,7 @@ static inline void am_wr_i32(uint8_t *p, int32_t v) {
 
 #endif
 
-/* ========================================================================= */
-/* Strict length-delimited RFC 3629 UTF-8 validation (allows embedded U+0000)*/
-/* ========================================================================= */
+/* Length-delimited RFC 3629 UTF-8 (allows embedded U+0000). */
 
 #pragma GCC visibility push(hidden)
 int64_t am_codec_s_utf8(const uint8_t *s_base, int64_t s_len);
@@ -202,9 +194,7 @@ static inline bool am_utf8_valid(const uint8_t *s, size_t len) {
     return am_codec_s_utf8(s, (int64_t)len) != 0;
 }
 
-/* ========================================================================= */
-/* Normative I_MOB (signed 59-bit) checked arithmetic (zero C11 UB)          */
-/* ========================================================================= */
+/* Checked signed 59-bit I_MOB arithmetic. */
 
 #define AM_I_MOB_MIN (-INT64_C(288230376151711744)) /* -2^58 */
 #define AM_I_MOB_MAX ( INT64_C(288230376151711743)) /*  2^58 - 1 */
@@ -288,10 +278,6 @@ static inline int64_t am_clamp_i64(int64_t x, int64_t lo, int64_t hi) {
     if (x > hi) return hi;
     return x;
 }
-
-/* ========================================================================= */
-/* Freestanding SHA-256 (FIPS 180-4)                                        */
-/* ========================================================================= */
 
 #pragma GCC visibility push(hidden)
 int64_t am_codec_s_sha256(const uint8_t *msg_base, int64_t msg_len, const uint8_t *prefix_base, int64_t prefix_len,

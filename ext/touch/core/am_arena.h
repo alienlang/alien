@@ -1,18 +1,5 @@
-/*
- * ext/touch/core/am_arena.h -- Freestanding 8-byte aligned bump arenas with
- * provenance verification for AlienTouch (touch, TOUCH.md 2.2/4.3).
- *
- * Every heap object starts with an 8-byte AmObjHdr (kind_tag, arena_id,
- * flags, payload_len) and is 8-byte aligned. Raw scratch blocks (no header)
- * are only ever allocated from scratch arenas that are never scanned.
- *
- * The execution context lists the arenas a turn may read. An AmVal is only dereferenced after am_val_obj()
- * proves that its pointer lies inside one of them and carries the expected tag.
- *
- * Header flag layout (AmObjHdr.flags):
- *   bit 0       AM_OBJ_FLAG_FROZEN (mob-freeze: promote on next evacuation)
- *   bits 4..7   survival age (saturating at 15)
- */
+/* 8-byte aligned bump arenas. am_val_obj checks the execution context's readable arenas
+ * before dereferencing an AmVal. Raw scratch blocks have no object header and are not scanned. */
 #ifndef ALIEN_TOUCH_ARENA_H
 #define ALIEN_TOUCH_ARENA_H
 
@@ -85,9 +72,7 @@ static inline AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_
     return h;
 }
 
-/* Allocates a headered object whose caller immediately initializes all payload_len bytes.
- * Only the 0..7 trailing 8-byte alignment pad bytes are zeroed so the arena remains
- * deterministic with zero redundant memset traffic. */
+/* The caller initializes the payload; only the trailing alignment pad is cleared. */
 static inline AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
     AmObjHdr *h = am_arena_alloc_obj_header(a, kind_tag, payload_len);
     if (h != NULL) {
@@ -97,10 +82,7 @@ static inline AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, 
     return h;
 }
 
-/*
- * Provenance check (TOUCH 2.2): 8-byte aligned, header and payload fully
- * inside [base, base + used], header arena_id matches, and kind_tag matches.
- */
+/* Check alignment, arena provenance, tag and bounds before admitting an object. */
 static inline bool am_ptr_valid(const AmArena *a, const void *p, uint8_t kind_tag) {
     if (((uintptr_t)p & 7U) != 0U) return false;
     if (!am_arena_contains(a, p, 8U)) return false;

@@ -22,6 +22,27 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   Adding `F_SEAL_WRITE` via `F_ADD_SEALS` returns `-EBUSY` while writable mappings remain (including a read-only shared mapping created from a read-write descriptor) or while pages remain pinned in a pipe (among other kernel page-pin checks).
   Private mappings and read-only mappings from read-only descriptors do not block it, and new private writable mappings stay allowed after sealing.
   The module exports 25 new POSIX and Linux constants (`EPERM`, `SEEK-SET`, `F-ADD-SEALS`, `RENAME-NOREPLACE`, and others), so callers with local definitions of those names should import it qualified (`:as`).
+- **Touch internal C headers:** Use `alien --alien-s --emit-header` on the following sources instead of
+  getting these declarations from `am_runtime.h`:
+  - `ext/touch/core/am_codec_leaf_s.als`: `AmPw`, `am_amev_decode`, `am_ascii_id_valid`, `am_bytes_have_nul`,
+    `am_eff_native_validate_payload`, `am_deep_link_route_valid`, `am_amef_parse_header`, `am_ammq_write_header`,
+    `am_pw_begin`, `am_pw_finish`, `am_pw_create`, `am_pw_set_root`, `am_pw_present_begin`, `am_pw_present_entry`,
+    `am_pw_remove_child`, `am_pw_destroy`, `am_pw_move_child`, `am_pw_insert_child`, `am_pw_set_i32`,
+    `am_pw_set_str`, `am_pw_unset`, `am_pw_bind`, `am_pw_frame`, `am_pw_list_window`, `am_pw_scroll_to`,
+    `am_pw_scroll_restore`, `am_sd_index`, `am_amst_encode`, `am_amst_header`, `am_amst_decode_direct`,
+    `am_amst_decode_amstval`.
+  - `ext/touch/core/am_layouts.als` (joined to the codec, with `--emit-struct-defs`): `AmMKey`, `AmFlexItem`,
+    `AmLazyIn`, `AmLazyOut`.
+  - `ext/touch/core/am_reload_leaf_s.als`: `am_reload_s_base`, `am_reload_s_finish`, `am_reload_s_schema_hex`.
+  - `lib/touch/am_core_reload_leaf_s.aln` (Typed Alien-S): `am_reload_s_next`, `am_reload_s_emit`, `am_reload_s_hash`,
+    `am_reload_s_skip_name`, `am_reload_s_skip_texpr`, `am_reload_s_name_eq`, `am_reload_s_ctor`, `am_reload_s_heights`.
+  - `lib/touch/am_core_leaf_s.aln` (Typed Alien-S): `am_core_s_rd_le`, `am_core_s_wr_le`, `am_core_s_utf8_at`,
+    `am_core_s_prop_i32_valid`, `am_core_s_ambp_present`, `am_core_s_ambp_list_win`, `am_core_s_ambp_next_op`,
+    `am_core_s_wire_op`.
+  - The inline `am_tree_find_prop` has no leaf symbol; scan the node's `am_tree_props` as needed.
+  - The private AMST constructor and reload plan constants no longer have C names. Public protocol enum typedefs
+    and reload flags and modes remain. See [header migration details](internals/touch-memory-compatibility.md#removed-am_runtimeh-declarations)
+    and the [AMSD and AMST v1 wire grammar](internals/touch-internals.md#amsd-and-amst-v1-wire-grammar).
 - **The CoreAudio duplex engine has no C file:** `adsp_coreaudio_duplex_leaf_s.als` now holds `adsp_ca_duplex_ctx_init`,
   `adsp_ca_duplex_ctx_destroy` and `adsp_ca_duplex_render_callback` next to the policy leaves that already made their
   decisions, and the 95 lines of `adsp_coreaudio_duplex.c` are gone. The header is unchanged. Builds drop the C file, add

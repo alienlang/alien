@@ -16,11 +16,11 @@
   (list "amobjhdr" "ampairobj" "amarena" "amexecctx" "amaotvtable" "amevhdr" "amevrec"
         "amasyncreceipt" "amtextrevreceipt" "amscrollackreceipt" "ampatchenvelope" "ammeasureenvelope"
         "amslabconfig" "ammentry" "ammreq" "amasyncslot" "amviewport" "amstagedscroll"
-        "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ampw" "ambcheader" "amcodeslot" "amturn" "amappstats" "amapp"
+        "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ambcheader" "amcodeslot" "amturn" "amappstats" "amapp"
         "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth"
         "amvarlist" "amvarlistwindow" "amanimengine" "amanimout" "amspringconfig" "amprimsection" "amprimpinned"
-        "ambpop" "amwave3envblock" "amtreehdr" "amtprop" "amtbind" "amtpresent" "ammkey" "ambcview" "amflexitem"
-        "amlazyin" "amlazyout" "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj" "nodeidx"
+        "ambpop" "amwave3envblock" "amtreehdr" "amtprop" "amtbind" "amtpresent" "ambcview"
+        "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj" "nodeidx"
         "amherorect"))
 
 ;; The native handle and iOS host records are not part of the Wasm bridge.
@@ -31,10 +31,28 @@
 (def- native-headers () -> (list str)
   '("-include" "ext/touch/ios/am_ios_reconciler.h"))
 
-;; Records without a C declaration. String and vector payloads start just after AmObjHdr. am_ios_leaf_s.aln reads an index
-;; entry as two u32 words, and the iOS test ABI writes the service arguments. The AMBS records belong to am_ambp_stream.als.
+;; Records without a C declaration: heap headers, host and stream records, decay config, and codec/layout scratch records.
 (def- alien-records () -> (list str)
-  '("amstrobj" "amvecobj" "amiosindexentry" "amnativeserviceargs" "amambpstreamreader" "amambshostgate" "amdecayconfig"))
+  '("amstrobj" "amvecobj" "amiosindexentry" "amnativeserviceargs" "amambpstreamreader" "amambshostgate"
+    "amdecayconfig" "ampw" "ammkey" "amflexitem" "amlazyin" "amlazyout"))
+
+;; Exact size and direct field inventory of the retired C codec and layout records.
+(def- scratch-rows ((w i64)) -> (list (tuple str i64 i64))
+  (list (vec "ampw" -1 (+ w 16)) (vec "ampw.buf" 0 w) (vec "ampw.cap" w 4) (vec "ampw.len" (+ w 4) 4)
+        (vec "ampw.ops" (+ w 8) 4) (vec "ampw.count_only" (+ w 12) 1) (vec "ampw.overflow" (+ w 13) 1)
+        (vec "ammkey" -1 (+ 16 (* 2 w))) (vec "ammkey.font_id" 0 2) (vec "ammkey.font_weight" 2 2)
+        (vec "ammkey.max_lines" 4 2) (vec "ammkey.font_size_q4" 8 4) (vec "ammkey.max_w_q4" 12 4)
+        (vec "ammkey.text" 16 w) (vec "ammkey.text_len" (+ 16 w) 2)
+        (vec "amflexitem" -1 32) (vec "amflexitem.base" 0 8) (vec "amflexitem.min" 8 8) (vec "amflexitem.max" 16 8)
+        (vec "amflexitem.grow" 24 4) (vec "amflexitem.shrink" 28 4)
+        (vec "amlazyin" -1 56) (vec "amlazyin.total" 0 4) (vec "amlazyin.item_h" 4 4) (vec "amlazyin.viewport_h" 8 4)
+        (vec "amlazyin.display_scale" 12 4) (vec "amlazyin.base_ov" 16 2) (vec "amlazyin.max_ov" 18 2) (vec "amlazyin.velocity" 20 4)
+        (vec "amlazyin.committed_eff" 24 8) (vec "amlazyin.committed_max_scroll" 32 8) (vec "amlazyin.committed_jump_seq" 40 4)
+        (vec "amlazyin.req_jump_seq" 44 4) (vec "amlazyin.req_jump_target" 48 8)
+        (vec "amlazyout" -1 56) (vec "amlazyout.max_scroll" 0 8) (vec "amlazyout.clamped_scroll" 8 8)
+        (vec "amlazyout.staged_jump_seq" 16 4) (vec "amlazyout.gen_bumped" 20 1) (vec "amlazyout.new_jump" 21 1)
+        (vec "amlazyout.vis_first" 24 4) (vec "amlazyout.vis_end" 28 4) (vec "amlazyout.first_idx" 32 4) (vec "amlazyout.end_idx" 36 4)
+        (vec "amlazyout.content_h" 40 8) (vec "amlazyout.window_origin" 48 8)))
 
 ;; Their full inventory in bytes, as (name offset size) with offset -1 for the record itself. w is the size of a usize.
 (def- alien-rows ((w i64)) -> (list (tuple str i64 i64))
@@ -231,7 +249,8 @@
          (wanted (if release (release-records all) all))
          (c (read-dump dump all)) (alien-dump (clang-dump clang ct header nil))
          (alien (read-dump alien-dump wanted)) (own (read-dump alien-dump (alien-records)))
-         (pinned (alien-facts (alien-rows (if web 4 8)) (map))))
+         (word (if web 4 8))
+         (pinned (alien-facts (append (alien-rows word) (scratch-rows word)) (map))))
         (if (not (and (complete? wanted c) (complete? wanted alien)))
           (progn (print (cat "[FAIL] " label ": a dump is empty or missing an engine record")) 1)
           (let ((bad (+ (compare "C" (map-keys c) c alien 0) (compare "Alien-S" (map-keys alien) alien c 0)

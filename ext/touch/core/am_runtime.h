@@ -1,39 +1,5 @@
-/*
- * ext/touch/core/am_runtime.h -- Internal shared contract of the AlienTouch
- * C11 core engine (touch, TOUCH.md 3, 4): AmApp layout, flat
- * tree_snapshot format, measurement cache, code slots, AMSD schema grammar,
- * codec/layout/reconcile/VM/GC cross-module prototypes.
- *
- * Freestanding: no libc headers. Only am_app_create/am_app_destroy allocate
- * (through the pluggable allocator hook or hosted calloc/free); every other
- * buffer is carved from one fixed slab (see am_app_create_in_buffer).
- *
- * ---------------------------------------------------------------------------
- * AMSD v1: canonical State schema descriptor (AMBC section 5, AMST header)
- * ---------------------------------------------------------------------------
- *   desc   := type_count:u16  named{type_count}  root:texpr
- *   named  := 6 name                       field_count:u16 {name texpr}*   (STRUCT)
- *           | 7 name  ctor_count:u16(>=1)  {name field_count:u16 texpr*}*  (ADT)
- *   name   := len:u16 (1..255) utf8[len]
- *   texpr  := 0 NIL | 1 BOOL | 2 I59 | 3 UTF8 | 4 texpr LIST | 5 texpr VEC
- *           | 8 idx:u16 REF (idx < type_count)
- *   type_count <= 0x7000, nesting depth <= 64, field/ctor counts <= 255,
- *   total <= 64 KiB, exact consumption. Runtime representation: STRUCT and
- *   ADT values are AmStructObj with type_tag = ((idx + 1) << 16) | ctor
- *   (ctor = 0 for STRUCT); LIST is a nil-terminated pair chain; VEC a vec.
- *   schema_hash = first 8 bytes (LE) of SHA-256(desc).
- *
- * AMST v1 value tree (after 16-byte header and desc_len:u32 + desc bytes):
- *   0 NIL | 1 b:u8(0/1) BOOL | 2 i64 I59 | 3 len:u32 utf8 UTF8
- *   | 4 count:u32 val* LIST | 5 count:u32 val* VEC
- *   | 6 name field_count:u16 {name val}* STRUCT
- *   | 7 name name(ctor) field_count:u16 val* ADT
- *
- * snapshot_bytes(tree) = 64 (header) + 144 * node_count
- *   + sum_nodes align8(16 * prop_count + 8 * bind_count)
- *   + sum_str_props align8(byte_len) + 16 * present_count
- *   + sum_present align8(title_len)
- */
+/* Internal freestanding core ABI: slab, object and snapshot layouts and C adapters.
+ * See docs/internals/touch-internals.md (AMSD and AMST v1 wire grammar). */
 #ifndef ALIEN_TOUCH_RUNTIME_H
 #define ALIEN_TOUCH_RUNTIME_H
 
@@ -58,14 +24,8 @@
 extern "C" {
 #endif
 
-/* ========================================================================= */
-/* AMBC v1 modules and AMDP v1 patches                                       */
-/*                                                                           */
-/* am_vm_leaf_s.als specifies the instruction set, am_reload_leaf_s.als the  */
-/* patch layout. A module is this header, then constants (kind:u32, i64),    */
-/* strings (off:u32, len:u32), functions (start:u32, end:u32, arity:u16,     */
-/* locals:u16), code words, the AMSD descriptor and a SHA-256 trailer.       */
-/* ========================================================================= */
+/* AMBC v1: header, constants, strings, functions, code, AMSD and SHA-256.
+ * See am_vm_leaf_s.als for the instruction set and am_reload_leaf_s.als for AMDP. */
 
 #define AM_BC_MAX_CONSTS        65536U
 #define AM_BC_MAX_STRS          65536U
@@ -112,47 +72,18 @@ enum { AM_BC_IMM_NIL, AM_BC_IMM_FALSE, AM_BC_IMM_TRUE };
 #define AM_EVENT_TYPE_ID        0x7D00U
 #define AM_EVENT_FIELD_COUNT    8U
 #define AM_EFFECT_TYPE_ID       0x7E00U
-/* AmstVal ADT: Nil, Bool b, I59 n, Utf8 s, List vec, Vec vec, Struct name fields, Adt name ctor vals. */
 #define AM_AMST_TYPE_ID         0x7F00U
-#define AM_AMST_CTOR_NIL        0U
-#define AM_AMST_CTOR_BOOL       1U
-#define AM_AMST_CTOR_I59        2U
-#define AM_AMST_CTOR_UTF8       3U
-#define AM_AMST_CTOR_LIST       4U
-#define AM_AMST_CTOR_VEC        5U
-#define AM_AMST_CTOR_STRUCT     6U
-#define AM_AMST_CTOR_ADT        7U
 
 static inline uint32_t am_struct_tag(uint16_t type_id, uint16_t ctor_id) {
     return ((uint32_t)type_id << 16) | (uint32_t)ctor_id;
 }
 
-/* MAKE_VNODE / am_rt_mk_vnode argument convention (argc 2..7, missing=nil)  */
-/*   [0] kind:i59 (AmViewKind 0..11)                                         */
-/*   [1] key:i59                                                             */
-/*   [2] props:   nil | vec of pairs (prop_id:i59 . i59-or-str)              */
-/*   [3] binds:   nil | vec of pairs (ev_kind:i59 . handler_id:i59)          */
-/*   [4] children:nil | vec of vnodes (containers only)                      */
-/*   [5] style:   nil | vec of 17 (legacy) or 18 (v2 layout_flags) i59      */
-/*                in AmLayoutStyle field order                              */
-/*   [6] extra:   nil | vec: LAZY_LIST [list_id, total_items, item_h_q4,     */
-/*                base_overscan, max_overscan, jump_target_y_q4, jump_seq];  */
-/*                SCROLL_VIEW [jump_target_y_q4, jump_seq]                   */
-/* view(state) returns a vnode (main root) or a vec                          */
-/*   [main_root_vnode, screen...] with screen = vec                          */
-/*   [screen_id:i59, pres_kind:i59 (1..3), title:str, root:vnode].           */
-/* update(state, ev) returns pair (new_state . effects) where effects is     */
-/*   nil, a proper list, or a vec of effect structs.                         */
-
+/* MAKE_VNODE argument positions shared with am_rt_leaf_s.als; omitted arguments are nil. */
 enum { AM_VN_ARG_KIND, AM_VN_ARG_KEY, AM_VN_ARG_PROPS, AM_VN_ARG_BINDS, AM_VN_ARG_CHILDREN, AM_VN_ARG_STYLE,
        AM_VN_ARG_EXTRA, AM_VN_ARGC_MAX, AM_VN_ARGC_MIN = 2 };
 #define AM_VN_STYLE_FIELDS     17U
 #define AM_VN_STYLE_FIELDS_V2  18U
 #define AM_VN_FLAG_HAS_JUMP    0x01U
-
-/* ========================================================================= */
-/* Sizing constants                                                          */
-/* ========================================================================= */
 
 #define AM_LAYOUT_SCRATCH_BYTES   (8U * 1024U * 1024U)
 #define AM_MMQ_BUF_BYTES          (1024U * 1024U)
@@ -168,10 +99,6 @@ enum { AM_VN_ARG_KIND, AM_VN_ARG_KEY, AM_VN_ARG_PROPS, AM_VN_ARG_BINDS, AM_VN_AR
 #define AM_TOGGLE_W_Q4            816
 #define AM_TOGGLE_H_Q4            496
 
-/* ========================================================================= */
-/* Thread identity & allocator hooks                                         */
-/* ========================================================================= */
-
 uintptr_t am_current_tid(void);
 
 typedef void  (*AmFreeFn)(void *p);
@@ -179,22 +106,8 @@ typedef void  (*AmFreeFn)(void *p);
 size_t am_app_required_bytes(void);
 AmApp *am_app_create_in_buffer(uint32_t host_policy_mask, void *buf, size_t len);
 
-/* ========================================================================= */
-/* Slab footprint tiers (feat-compact-slab)                                  */
-/*                                                                           */
-/* am_app_required_bytes() / am_app_create() / am_app_create_in_buffer()     */
-/* keep the historical worst-case slab (~114 MiB) for 100% backward          */
-/* compatibility. Hosts that know their app is a simple control surface or   */
-/* a virtualized feed can size the slab explicitly via AmSlabConfig:         */
-/*                                                                           */
-/*   AM_SLAB_WIDGET   <1 MiB   widgets, App Clips, and wasm32 embeds         */
-/*   AM_SLAB_COMPACT  <4 MiB   simple apps (counter, forms, small dialogs)   */
-/*   AM_SLAB_FEED     <8 MiB   virtualized feeds up to 16,777,216 rows       */
-/*   AM_SLAB_MAX     ~114 MiB  worst-case (identical to am_app_required_bytes) */
-/*                                                                           */
-/* All compiled apps emit byte-identical AMBP/AMEF wire output regardless    */
-/* of the tier; only buffer capacities (and so OOM thresholds) change.       */
-/* ========================================================================= */
+/* Opt-in slab tiers change capacities and OOM thresholds, not the AMBP/AMEF format.
+ * The create/required_bytes APIs without a config use the worst-case AM_SLAB_MAX. */
 
 typedef struct {
     uint32_t frame_arena_bytes;        /* per-turn allocations for view() */
@@ -248,9 +161,7 @@ AmApp *am_app_create_with_config_profile(uint32_t profile, uint32_t host_policy_
                                          const AmSlabConfig *cfg);
 uint32_t am_app_profile(const AmApp *app);
 
-/* ========================================================================= */
-/* Codec (am_codec_leaf_s.als)                                               */
-/* ========================================================================= */
+/* Codec records and entry points used by the C adapters. */
 
 typedef struct {
     uint16_t flags;
@@ -272,10 +183,6 @@ typedef struct {
     const uint8_t *str;
 } AmEvRec;
 
-#ifndef __wasm__
-int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
-                   AmEvRec *recs, uint32_t max_recs);
-#endif
 int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmEvHdr *hdr,
                            AmEvRec *recs, uint32_t max_recs);
 #ifndef __wasm__
@@ -284,14 +191,6 @@ int am_amev_write_header(uint8_t *buf, size_t cap, uint16_t flags, uint32_t view
                          uint32_t frame_seq, uint32_t event_count);
 int am_amev_write_record(uint8_t *buf, size_t cap, const AmEvRec *rec);
 #endif
-
-/* Independent validation helpers for AM_VIEW_NATIVE and AM_EFF_NATIVE. */
-bool am_ascii_id_valid(const uint8_t *s, uint32_t len, uint32_t max_len);
-bool am_bytes_have_nul(const uint8_t *s, uint32_t len);
-int  am_eff_native_validate_payload(const uint8_t *s, uint32_t len);
-/* Wave 3 DEEP_LINK canonical route grammar (`/` or `/` + `[A-Za-z0-9_-]+`
- * segments, no dots, escapes, query, fragment, ports; sec. A.5.4). */
-bool am_deep_link_route_valid(const uint8_t *s, uint32_t len);
 
 typedef struct {
     uint8_t *buf;
@@ -304,50 +203,13 @@ void am_amef_begin(AmEfWriter *w, uint8_t *buf, uint32_t cap);
 int  am_amef_add(AmEfWriter *w, uint32_t effect_id, uint8_t kind,
                  const uint8_t *payload, uint32_t payload_len);
 void am_amef_finish(AmEfWriter *w, uint32_t code_epoch);
-#ifndef __wasm__
-int  am_amef_parse_header(const uint8_t *buf, size_t len, uint32_t *code_epoch, uint32_t *count);
-#endif
 
-int am_ammq_write_header(uint8_t *buf, uint16_t round, uint64_t token,
-                         uint32_t measure_env_gen, uint32_t req_count);
 int am_ammr_parse_header(const uint8_t *buf, size_t len, uint16_t *round, uint64_t *token,
                          uint32_t *measure_env_gen, uint32_t *res_count);
 #ifndef __wasm__
 int am_ammr_write_header(uint8_t *buf, size_t cap, uint16_t round, uint64_t token,
                          uint32_t measure_env_gen, uint32_t res_count);
 #endif
-
-/* AMBP writer (count_only mode measures reset_ops / reset_bytes). */
-typedef struct {
-    uint8_t *buf;
-    uint32_t cap;
-    uint32_t len;
-    uint32_t ops;
-    bool     count_only;
-    bool     overflow;
-} AmPw;
-
-AM_WASM_NOINLINE void am_pw_begin(AmPw *w, uint8_t *buf, uint32_t cap, bool count_only);
-void am_pw_finish(AmPw *w, uint16_t flags, uint32_t view_epoch, uint32_t frame_seq);
-void am_pw_create(AmPw *w, uint32_t id, uint8_t kind);
-void am_pw_set_root(AmPw *w, uint32_t id);
-void am_pw_present_begin(AmPw *w, uint8_t depth, uint32_t total_title_bytes);
-void am_pw_present_entry(AmPw *w, uint32_t screen_id, uint32_t root_id, uint8_t pres_kind,
-                         const uint8_t *title, uint16_t title_len);
-void am_pw_remove_child(AmPw *w, uint32_t parent, uint32_t child);
-void am_pw_destroy(AmPw *w, uint32_t id);
-void am_pw_move_child(AmPw *w, uint32_t parent, uint32_t child, uint32_t idx);
-void am_pw_insert_child(AmPw *w, uint32_t parent, uint32_t child, uint32_t idx);
-void am_pw_set_i32(AmPw *w, uint32_t id, uint16_t prop, int32_t v);
-void am_pw_set_str(AmPw *w, uint32_t id, uint16_t prop, const uint8_t *s, uint16_t len);
-void am_pw_unset(AmPw *w, uint32_t id, uint16_t prop);
-void am_pw_bind(AmPw *w, uint32_t id, uint8_t ev_kind, uint32_t handler);
-AM_WASM_NOINLINE void am_pw_frame(AmPw *w, uint32_t id, int32_t x, int32_t y, int32_t wq, int32_t hq);
-void am_pw_list_window(AmPw *w, uint32_t id, uint32_t list_id, uint32_t total, uint32_t first,
-                       uint32_t end, int32_t item_h, int64_t content_h, int64_t origin,
-                       int64_t restore, uint32_t scroll_gen, uint32_t jump_seq);
-void am_pw_scroll_to(AmPw *w, uint32_t id, int64_t target, uint32_t jump_seq);
-void am_pw_scroll_restore(AmPw *w, uint32_t id, int64_t restore, uint32_t jump_seq);
 
 /* AMBP reader (hosts/tests): strict structural decode of one op. */
 typedef struct {
@@ -374,29 +236,12 @@ int am_ambp_next_op_profile(uint32_t profile, const uint8_t *buf, size_t len,
                             size_t *pos, AmBpOp *op);
 #endif
 
-/* AMSD schema + AMST state serialization */
+/* AMSD schema validation for runtime state. */
 int  am_schema_check(const uint8_t *desc, uint32_t len);
-#ifndef ALIEN_TOUCH_RELEASE
-int  am_sd_index(AmExecCtx *ctx, const uint8_t *desc, uint32_t desc_len,
-                 uint32_t **out_types, uint32_t *out_type_count);
-#endif
 uint64_t am_schema_hash(const uint8_t *desc, uint32_t len);
 int  am_state_conforms(AmExecCtx *ctx, AmVal v, const uint8_t *desc, uint32_t desc_len);
-/* out may not overlap desc: that is AM_ERR_INVALID, and nothing is written. */
-int  am_amst_encode(AmExecCtx *ctx, AmVal state, const uint8_t *desc, uint32_t desc_len,
-                    uint8_t *out, uint32_t cap, uint32_t *out_len);
-/* Parses the AMST header + embedded descriptor without decoding values. */
-int  am_amst_header(const uint8_t *buf, uint32_t len, uint64_t *schema_hash,
-                    const uint8_t **desc, uint32_t *desc_len, uint32_t *values_off);
-/* Decodes values directly against desc (must equal the embedded desc). */
-int  am_amst_decode_direct(AmExecCtx *ctx, const uint8_t *buf, uint32_t len,
-                           const uint8_t *desc, uint32_t desc_len, AmVal *out);
-/* Decodes the value tree into the generic AmstVal ADT (type 0x7F00). */
-int  am_amst_decode_amstval(AmExecCtx *ctx, const uint8_t *buf, uint32_t len, AmVal *out);
 
-/* ========================================================================= */
-/* Flat self-contained tree snapshot (zero pointers)                         */
-/* ========================================================================= */
+/* Flat self-contained tree snapshot (zero pointers). */
 
 #define AM_TREE_MAGIC   0x53544D41U /* "AMTS" */
 
@@ -508,17 +353,6 @@ static inline AmTBind *am_tree_binds(uint8_t *buf, const AmTNode *n) {
 static inline uint32_t am_tree_bytes(const AmTreeHdr *h) {
     return 64U + h->node_count * (uint32_t)sizeof(AmTNode) + h->back_bytes;
 }
-static inline AmTProp *am_tree_find_prop(uint8_t *buf, const AmTNode *n, uint16_t id) {
-    AmTProp *p = am_tree_props(buf, n);
-    for (uint32_t i = 0; i < n->prop_count; ++i) {
-        if (p[i].prop_id == id) return &p[i];
-    }
-    return NULL;
-}
-
-/* ========================================================================= */
-/* Measurement cache and suspended measurement batch                         */
-/* ========================================================================= */
 
 /* A slot of the measurement cache. C only reserves and clears the slots. am_layout_leaf_s.als alone reads and fills their
  * 40 bytes, and it lays them out in its own way, like an AmMReq, not by these fields. */
@@ -549,17 +383,7 @@ typedef struct {
     uint32_t answered;
 } AmMReq;
 
-typedef struct {
-    uint16_t font_id, font_weight, max_lines;
-    int32_t  font_size_q4, max_w_q4;
-    const uint8_t *text;
-    uint16_t text_len;
-} AmMKey;
-
-/* ========================================================================= */
-/* Code slots (VM bytecode or AOT vtable)                                    */
-/* ========================================================================= */
-
+/* Code slots (VM bytecode or AOT vtable). */
 typedef struct {
     bool               loaded;
     bool               is_aot;
@@ -609,10 +433,6 @@ int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len
 /* Invokes fn_idx with argc args (exact arity) under ctx metering. */
 int am_vm_invoke(AmApp *app, AmCodeSlot *slot, AmExecCtx *ctx, uint16_t fn_idx,
                  const AmVal *args, uint32_t argc, AmVal *out);
-
-/* ========================================================================= */
-/* Turn context and AmApp                                                    */
-/* ========================================================================= */
 
 typedef enum {
     AM_TURN_IDLE    = 0,
@@ -787,53 +607,13 @@ struct AmApp {
 
 #define AM_APP_MAGIC 0x50414D41U /* "AMAP" */
 
-/* ========================================================================= */
-/* Kernel entrypoints (layout driver and reconcile in am_runtime.c)          */
-/* ========================================================================= */
-
-typedef struct {
-    int64_t base;
-    int64_t min;
-    int64_t max;
-    int32_t grow;
-    int32_t shrink;
-} AmFlexItem;
-
-typedef struct {
-    uint32_t total;
-    int32_t  item_h;
-    int32_t  viewport_h;
-    int32_t  display_scale;
-    uint16_t base_ov, max_ov;
-    int32_t  velocity;
-    int64_t  committed_eff;
-    int64_t  committed_max_scroll;
-    uint32_t committed_jump_seq;
-    uint32_t req_jump_seq;
-    int64_t  req_jump_target;
-} AmLazyIn;
-
-typedef struct {
-    int64_t  max_scroll;
-    int64_t  clamped_scroll;
-    uint32_t staged_jump_seq;
-    bool     gen_bumped;
-    bool     new_jump;
-    uint32_t vis_first, vis_end;
-    uint32_t first_idx, end_idx;
-    int64_t  content_h;
-    int64_t  window_origin;
-} AmLazyOut;
-
 int  am_layout_run(AmApp *app);
 
 /* Reconcile in am_reconcile_leaf_s.als (TOUCH 3.1, 4.2, 4.3). Both return the patch length or an error. */
 int am_reconcile_emit(AmApp *app);
 int am_reconcile_recovery(AmApp *app);
 
-/* ========================================================================= */
-/* Runtime internals (am_runtime.c / am_reload_s.als)                        */
-/* ========================================================================= */
+/* Runtime internals (am_runtime.c / am_reload_s.als). */
 
 void am_ctx_setup(AmApp *app, AmExecCtx *ctx, AmCodeSlot *slot);
 int  am_engine_init(AmApp *app, AmCodeSlot *slot, AmVal *out);
@@ -924,11 +704,7 @@ typedef struct AmLiveReloadReport {
     uint32_t was_full_reset;   /* 1 iff the emitted patch had AMBP_FLAG_FULL_RESET */
 } AmLiveReloadReport;
 
-/* Flagged hot reload dispatch used by the dev live-reload server. flags is
- * a bitmask of AM_RELOAD_FLAG_*; out_report is optional (may be NULL), all 0
- * if this call fails. Only AM_RELOAD_FLAG_FORCE_RESET drops the State: a
- * migration short of memory, work or levels returns AM_ERR_OOM, AM_ERR_FUEL
- * or AM_ERR_STATE_TOO_LARGE and leaves the app as it was. */
+/* Dev reload. The optional report is zeroed on failure, which preserves the app's State. */
 int am_app_hot_reload_live(AmApp *app, const uint8_t *ambc, size_t len,
                            const uint8_t *opt_viewport_amev, size_t opt_vp_len,
                            uint32_t flags,
@@ -989,41 +765,15 @@ int  am_dev_tape_replay_reload(AmApp *app, const AmDevTape *tape,
 #endif
 #endif
 
-/* Private dev ABI. test_reload_leaf_s checks leaf prototypes and the C plan size and cursor. */
 #ifndef ALIEN_TOUCH_RELEASE
-enum { AM_RELOAD_PLAN_WORDS = 18, AM_RELOAD_PLAN_POS = 14 };
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_base(const uint8_t *blob, int64_t len, uint32_t *layout);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_finish(const uint8_t *patch, int64_t patch_len, const uint8_t *base,
-                                              int64_t base_len, uint32_t *plan, int64_t cap);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_schema_hex(uint8_t *out, int64_t hash);
 AM_CORE_LEAF_HIDDEN int am_bc_rebuild_delta(const uint8_t *base, size_t len, const uint8_t *patch,
                                            size_t patch_len, uint8_t *out, size_t cap, size_t *out_len, bool check_target);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_next(const uint8_t *p, int64_t len, uint32_t *plan);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_emit(uint8_t *out, int64_t out_len, const uint8_t *base, int64_t base_len,
-                                             const uint8_t *p, int64_t len, const uint32_t *plan);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_hash(const uint8_t *s, int64_t len);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_skip_name(const uint8_t *d, int64_t len, int64_t pos);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_skip_texpr(const uint8_t *d, int64_t len, int64_t pos);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_name_eq(const uint8_t *d, int64_t len, int64_t pos,
-                                                const uint8_t *nm, int64_t nm_len);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_ctor(const uint8_t *d, int64_t len, int64_t pos, const uint8_t *nm,
-                                             int64_t nm_len, const uint8_t *hs, int64_t types);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_heights(const uint8_t *d, int64_t len, const uint32_t *types_off,
-                                                uint8_t *hs, int64_t types, const uint8_t *nm, int64_t nm_len);
 #endif
 
 #ifndef __wasm__
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "am_core_leaf_s requires a little-endian target"
 #endif
-AM_CORE_LEAF_HIDDEN int64_t am_core_s_rd_le(const uint8_t *b, int64_t off, int64_t w);
-AM_CORE_LEAF_HIDDEN int64_t am_core_s_wr_le(uint8_t *b, int64_t off, int64_t val, int64_t w);
-AM_CORE_LEAF_HIDDEN int64_t am_core_s_utf8_at(const uint8_t *s, int64_t off, int64_t slen);
-AM_CORE_LEAF_HIDDEN int64_t am_core_s_prop_i32_valid(int64_t prop_id, int64_t val);
-AM_CORE_LEAF_HIDDEN int64_t am_core_s_ambp_present(const uint8_t *buf, int64_t poff, int64_t rem, uint32_t *op_out, int64_t *out_need);
-AM_CORE_LEAF_HIDDEN int64_t am_core_s_ambp_list_win(const uint8_t *buf, int64_t poff, uint32_t *op_out);
-AM_CORE_LEAF_HIDDEN int64_t am_core_s_ambp_next_op(const uint8_t *buf, int64_t blen, int64_t profile, int64_t *pos_io, uint32_t *op_out);
-AM_CORE_LEAF_HIDDEN int64_t am_core_s_wire_op(uint8_t *buf, int64_t cap, int64_t mode, int64_t *meta, const uint8_t *str_p, int64_t str_len);
 AM_CORE_LEAF_HIDDEN int64_t am_core_s_i59_op(int64_t op_id, int64_t av, int64_t bv, int64_t cv, int64_t *out_val);
 #endif
 

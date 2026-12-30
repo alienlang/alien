@@ -1,5 +1,5 @@
 ;;; AlienTouch wire codecs: AMEV v1 events, AMEF and AMMQ/AMMR headers, AMBP v1 patches, AMSD schema descriptors,
-;;; State conformance and AMST v1 snapshots. Every entry that C calls follows its am_runtime.h prototype.
+;;; State conformance and AMST v1 snapshots. Use --emit-header for leaf declarations not in am_runtime.h.
 ;;;
 ;;; The bytes are untrusted. Each read follows a check of the bytes that remain, a packet must be consumed exactly, and
 ;;; an error leaves the outputs as the format's rules say. A C caller may leave junk above a u8, u16 or bool

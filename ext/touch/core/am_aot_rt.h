@@ -1,11 +1,4 @@
-/*
- * ext/touch/core/am_aot_rt.h -- Phase 0 Frozen Uniform AmVal, Arena, VNode,
- * AmPatchEnvelope, AmAotVTable, and Public Runtime C ABI for AlienTouch.
- *
- * Shared by the C core, generated freestanding AOT C11 modules
- * (aot_c11.aln), Typed Alien-S iOS host, and Android JNI bridge
- * (am_jni_bridge.c). Zero libc stdio/stdlib dependency.
- */
+/* Freestanding runtime C ABI for the core, emitted AOT C11 and native hosts. */
 #ifndef ALIEN_TOUCH_AOT_RT_H
 #define ALIEN_TOUCH_AOT_RT_H
 
@@ -14,10 +7,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* ========================================================================= */
-/* Uniform 64-Bit AmVal Representation (TOUCH §2.2)                     */
-/* ========================================================================= */
 
 typedef uint64_t AmVal;
 
@@ -68,10 +57,6 @@ static inline void *am_val_raw_ptr(AmVal v) {
     return (void *)(uintptr_t)(v & ~AM_TAG_MASK);
 }
 
-/* ========================================================================= */
-/* 8-Byte Aligned Arena Objects and Arena Provenance                         */
-/* ========================================================================= */
-
 enum {
     AM_ARENA_FRAME   = 0,
     AM_ARENA_STATE_0 = 1,
@@ -87,7 +72,7 @@ enum {
 typedef struct {
     uint8_t  kind_tag;    /* AmValTag (2..6) */
     uint8_t  arena_id;
-    uint16_t flags;       /* survival age / AM_OBJ_FLAG_FROZEN */
+    uint16_t flags;       /* bit 0 frozen, bits 4..7 survival age */
     uint32_t payload_len; /* byte length of payload following this 8-byte hdr */
 } AmObjHdr;
 
@@ -112,10 +97,6 @@ typedef struct {
     size_t   used;
     uint8_t  arena_id;
 } AmArena;
-
-/* ========================================================================= */
-/* Layout & VNode Structures (Shared by layout.c, reconcile.c, vm.c, AOT)    */
-/* ========================================================================= */
 
 typedef struct {
     int32_t w_q4;          /* -1 = auto */
@@ -176,10 +157,6 @@ typedef struct {
     AmBindEntry  *binds;
     AmVal        *children;          /* array of child AmVal (AM_TAG_VNODE) */
 } AmVNodeObj;
-
-/* ========================================================================= */
-/* Execution Context, Patch Envelope & AOT VTable                            */
-/* ========================================================================= */
 
 typedef struct AmApp AmApp;
 typedef struct AmExecCtx AmExecCtx;
@@ -268,9 +245,7 @@ typedef struct {
                       AmVal *out_state); /* NULL if absent */
 } AmAotVTable;
 
-/* ========================================================================= */
-/* AOT Runtime Helper ABI (called by generated freestanding C11 code)        */
-/* ========================================================================= */
+/* Runtime helpers called by emitted C11. */
 
 AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
                       const uint8_t *utf8, uint32_t byte_len, int *err);
@@ -308,16 +283,13 @@ AmVal am_rt_freeze(AmExecCtx *ctx, AmVal v, int *err);
 /* C adapters; emitted C11 meters context fields inline. */
 int   am_rt_enter_fn(AmExecCtx *ctx);
 AmVal am_rt_mk_str(AmExecCtx *ctx, const uint8_t *utf8, uint32_t byte_len, int *err);
-/* The remaining adapter definitions require prototypes even without C callers. */
 #ifndef __wasm__
 AmVal am_rt_i59_op(AmExecCtx *ctx, uint32_t op_id, AmVal a, AmVal b, int *err);
 AmVal am_rt_i59_clamp(AmExecCtx *ctx, AmVal x, AmVal lo, AmVal hi, int *err);
 #endif
 AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t type_tag, int *err);
 
-/* ========================================================================= */
-/* Public Core Runtime C API (am_runtime.c)                                  */
-/* ========================================================================= */
+/* Host API (am_runtime.c). */
 
 AmApp *am_app_create(uint32_t host_policy_mask);
 void   am_app_destroy(AmApp *app);
