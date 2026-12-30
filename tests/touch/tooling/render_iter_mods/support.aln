@@ -12,7 +12,7 @@
   (import crypto :as crypto)
   (export aln-lines! bounds-cases! bounds-fn! check check-gif-digest check-no-orphans check-ulimit-f1
           expect-fail fail-cases! has-nonzero-byte make-classic-ios-dir make-photo-frames-dir str-append-rev
-          sum-checks! verify-gif-roundtrip vid-argv write-raw-video write-synth-png)
+          sum-checks! verify-gif-roundtrip vid-argv write-capture-gif write-raw-video write-synth-png)
 
   ;; ---------------------------------------------------------------------------
   ;; Fail-closed compile-time macros for host runners and emitted .aln fixtures
@@ -304,6 +304,41 @@
          (match (png/png-encode im)
            ((res/Err _) nil)
            ((res/Ok bs) (progn (write-file path bs) t)))))))
+
+  ;; Fill one 280x210 RGBA capture frame with 40x42 colour blocks, so every crop the combiner
+  ;; takes still holds several colours while the encoded GIF stays under 10 KB.
+  (def- fill-capture-loop ((i i64) (n i64) (seed i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((bx (fx/ (fxmod i 280) 40)) (by (fx/ (fx/ i 280) 42)) (o (fxshl i 2))
+             (r (fxand (fx+ seed (fx+ (fx* bx 19) (fx* by 7))) 255))
+             (g (fxand (fx+ (fx* seed 3) (fx+ (fx* bx 5) (fx* by 23))) 255))
+             (b (fxand (fx+ (fx* seed 7) (fx+ (fx* bx 11) (fx* by 13))) 255))
+             ((b1 !u8-vec) (u8-vec-set out o r))
+             ((b2 !u8-vec) (u8-vec-set b1 (fx+ o 1) g))
+             ((b3 !u8-vec) (u8-vec-set b2 (fx+ o 2) b)))
+        (fill-capture-loop (fx+ i 1) n seed (u8-vec-set b3 (fx+ o 3) 255)))))
+
+  ;; One synthetic capture frame; the 4:3 shape matches the published 840x630 captures, so the
+  ;; combiner produces exactly the same stacked and 3-pane geometry from it.
+  (def- capture-frame ((seed i64)) -> (res/Result img/Image str)
+    (img/image-make 280 210 4 8
+                    (fill-capture-loop 0 (fx* 280 210) seed (u8-vec-make (fx* (fx* 280 210) 4) 0))))
+
+  ;; Write a 2-frame synthetic capture GIF with the given frame seeds and delays in centiseconds.
+  ;; Tests use these instead of the published captures, which are multi-megabyte files on the
+  ;; docs-assets release, so nothing here needs the network or a cache.
+  (def write-capture-gif ((path str) (seed-a i64) (seed-b i64) (delays (list i64))) -> bool !fs
+    (match (capture-frame seed-a)
+      ((res/Err _) nil)
+      ((res/Ok a)
+       (match (capture-frame seed-b)
+         ((res/Err _) nil)
+         ((res/Ok b)
+          (match (gif/gif-encode-anim (list a b) delays 0)
+            ((res/Err _) nil)
+            ((res/Ok bs)
+             (and (fx< (len bs) 10240) (progn (write-file path bs) t)))))))))
 
   ;; Write 8 numbered synthetic PNG frames (pfx0.png .. pfx7.png) inside dir.
   (def- write-seq8-pngs ((dir str) (pfx str) (i i64) (base-r i64) (base-g i64) (base-b i64)) -> bool (!fs !try)

@@ -42,10 +42,12 @@ Whenever building, updating, or deploying any interactive web or GitHub Pages Wa
   optimizations land, `bench/touch/*` benchmarks update, or new AlienTouch iteration GIFs are rendered,
   ALWAYS: (1) re-capture live Android 15 / iOS Simulator timings & screenshots (`AM_PROFILE_UI_V1` with live
   `AM_EV_PINCH` zoom, updating `bench/touch/iteration_timings_{ios,android}.json`), (2) re-render ALL THREE
-  committed GIFs (`docs/assets/showcases/touch-iteration-ios.gif`,
-  `docs/assets/showcases/touch-iteration-android.gif`, and stacked
-  `docs/assets/touch-iteration-combined.gif`) via `./bench/touch/render_iteration_gif.aln` (default
-  `--gap 16`) and confirm `--check` passes, (3) visually inspect extracted keyframes (clean panel alignment,
+  published GIFs (`touch-iteration-ios.gif`, `touch-iteration-android.gif`, and stacked
+  `touch-iteration-combined.gif`, which live on the non-latest
+  [`docs-assets`](https://github.com/alienlang/alien/releases/tag/docs-assets) release rather than in the git
+  tree) via `./bench/touch/render_iteration_gif.aln` (default `--gap 16`), upload the rendered files from
+  `${TMPDIR:-/tmp}/alien-docs-assets-<uid>/` to that release, update the SHA-256 pins in
+  `bench/touch/render_iteration_gif.aln` and `bench/gif_webp/run.aln`, and confirm `--check` passes, (3) visually inspect extracted keyframes (clean panel alignment,
   zero header/footer overlap, visible `2.4x` pinch-zoom parity on AlienPic), (4) sync live headline timings
   in `docs/touch.md` and `README.md` (routing `README.md` prose through the documentation maintainer) in the
   same commit before pushing, and (5) publish the updated combined GIF as a shareable review artifact in

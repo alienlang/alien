@@ -27,8 +27,18 @@
                   (progn (print (cat "[PASS] " label ": " got)) t)
                   (progn (print (cat "[FAIL] " label ": Go=" want " Alien=" got)) nil)))))))))
 
-  ;; Runs bidirectional Go <-> Alien checks for synthetic animations and optional real repo GIFs.
-  (def run-checks ((go-bin str) (tmp str) (full bool)) -> bool (!io !fs !exec)
+  ;; Asks Go for a 2-frame synthetic capture stand-in and reports whether it stayed under 10 KB.
+  ;; The published AlienTouch captures are multi-megabyte files on the docs-assets release, so the
+  ;; full oracle can't read them without the network. Go encodes these instead, with a 256-colour
+  ;; palette, a sub-rectangle second frame carrying its own palette, and a disposal, which keeps
+  ;; a real external encoder in the comparison rather than only Alien's own output.
+  (def- write-capture ((go-bin str) (path str) (w i64) (h i64) (seed i64)) -> bool (!fs-ro !exec !try)
+    (let* ((r (sh/exec-cmd (list go-bin "gen-capture" path (str w) (str h) (str seed)) ""))
+           (raw (sh/read-file-or path nil)))
+      (and (fx= (at r 0) 0) (stringp raw) (fx< (len raw) 10240))))
+
+  ;; Runs bidirectional Go <-> Alien checks for synthetic animations, plus capture-shaped ones in full mode.
+  (def run-checks ((go-bin str) (tmp str) (full bool)) -> bool (!io !fs !exec !try)
     (let* ((lim (c/codec-default-limits))
            (go-gen (sh/path-join tmp "go_disposal.gif"))
            (gr (sh/exec-cmd (list go-bin "gen" go-gen) ""))
@@ -39,17 +49,17 @@
            (p-reset (sh/path-join tmp "alien_lzw_reset.gif"))
            (_w1 (write-file p-anim (ok (gif/gif-encode-anim (list f0 f1 f2) (list 4 8 12) 5))))
            (_w2 (write-file p-trans (ok (gif/gif-encode-anim-opts (list t0 t1 t0) (list 5 10 15) 0 t lim))))
-           (_w3 (write-file p-reset (ok (gif/gif-encode-opts (synth-frame 128 96 9 nil) t lim)))))
+           (_w3 (write-file p-reset (ok (gif/gif-encode-opts (synth-frame 128 96 9 nil) t lim))))
+           (p-ios (sh/path-join tmp "capture_ios.gif"))
+           (p-and (sh/path-join tmp "capture_android.gif"))
+           (ok-cap (and full (write-capture go-bin p-ios 128 96 11) (write-capture go-bin p-and 120 90 21))))
       (and (fx= (at gr 0) 0)
            (check-gif-file go-bin "Go->Alien 4-disposal animation" go-gen)
            (check-gif-file go-bin "Alien->Go animated delta GIF" p-anim)
            (check-gif-file go-bin "Alien->Go transparent dithered GIF" p-trans)
            (check-gif-file go-bin "Alien->Go LZW-reset 128x96 GIF" p-reset)
            (or (not full)
-               (and (or (not (sh/file-p "docs/assets/showcases/touch-iteration-ios.gif"))
-                        (check-gif-file go-bin "Go->Alien real docs/assets/showcases/touch-iteration-ios.gif"
-                                        "docs/assets/showcases/touch-iteration-ios.gif"))
-                    (or (not (sh/file-p "docs/assets/showcases/touch-iteration-android.gif"))
-                        (check-gif-file go-bin "Go->Alien real docs/assets/showcases/touch-iteration-android.gif"
-                                        "docs/assets/showcases/touch-iteration-android.gif")))))))
+               (and ok-cap
+                    (check-gif-file go-bin "Go->Alien Go-encoded 128x96 capture" p-ios)
+                    (check-gif-file go-bin "Go->Alien Go-encoded 120x90 capture" p-and))))))
 )

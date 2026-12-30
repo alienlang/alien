@@ -4,11 +4,15 @@
 ;;; real pure-Alien simulation engines, rasterizes their AGDL v1 binary draw-lists (including shaded
 ;;; 3D/2D triangles op=5, additive HDR glow flags&1, soft-core laser beams, shockwave rings, and world
 ;;; theme gradients op=12), and encodes:
-;;;   1. docs/assets/alien-games-showcase.gif          (640x400, 28 frames, side-by-side 2D + 3D)
-;;;   2. docs/assets/showcases/alien-games-2d-plasma-rift.gif    (360x440, 24 frames, flagship 2D)
-;;;   3. docs/assets/showcases/alien-games-3d-hyperion.gif       (360x440, 24 frames, flagship 3D)
+;;;   1. alien-games-showcase.gif          (640x400, 28 frames, side-by-side 2D + 3D)
+;;;   2. alien-games-2d-plasma-rift.gif    (360x440, 24 frames, flagship 2D)
+;;;   3. alien-games-3d-hyperion.gif       (360x440, 24 frames, flagship 3D)
+;;; Those three live on the non-latest docs-assets GitHub release, not in the git tree: rendering
+;;; writes them to the release cache for upload, and --check fetches the published bytes and
+;;; compares them with a fresh render. The two smaller 3D showcases stay in docs/assets/.
 
 (import sh :as sh)
+(import devtools.docs_assets :as docs)
 (import result :as r)
 (import image :as img)
 (import image_codec :as ic)
@@ -21,6 +25,12 @@
 (import hyperion_3d :as h3)
 (import aether_drift_3d :as ad)
 (import void_sentinel_3d :as vs)
+
+;; Where one rendered showcase belongs: the published cache copy when checking, and the cache
+;; path a render writes for upload otherwise. The same SHA-256 pins sit in
+;; tools/scripts/build-games-site.aln, which copies these files into the site.
+(def- showcase-path ((name str) (want str) (chk bool)) -> str (!io !fs !fs-ro !exec !try)
+  (if chk (docs/fetch-docs-asset name want) (docs/docs-asset-output-path name)))
 
 (def- clamp255 ((v i64)) -> i64
   (cond
@@ -579,25 +589,28 @@
                  "(SET-PARAM 1 2.6) BOSS RAGE")))
       (build-solo-vs nsv ovv (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons (delay-for-frame i) acc-d)))))
 
-(def- emit-or-check ((out-path str) (fd (pair (list img/Image) (list i64))) (label str) (chk bool)) -> i64 (!io !fs !fs-ro)
+(def- emit-or-check ((out-path str) (fd (pair (list img/Image) (list i64))) (label str) (chk bool)) -> i64 (!io !fs !fs-ro !try)
   (match (gife/encode (car fd) (cdr fd) 0 nil (ic/codec-default-limits))
     ((r/Err e) (progn (print (cat "[FAIL] " label ": " e "\n")) 1))
     ((r/Ok bytes)
       (cond
         ((fx> (len bytes) 1572864)
          (progn (print (cat "[FAIL] " label ": exceeds 1.5 MiB cap (" (str (len bytes)) " B)\n")) 1))
+        ((fx= (len out-path) 0)
+         (progn (print (cat "[FAIL] " label ": the published showcase GIF is unavailable\n")) 1))
         (chk
-         (if (and (sh/file-p out-path) (gcore/ag-bytes-eq? (read-file out-path) bytes))
-           (progn (print (cat "[PASS] " label " --check: fresh (" (str (len bytes)) " B)\n")) 0)
-           (progn (print (cat "[FAIL] " label " --check: stale or missing " out-path "\n")) 1)))
+         (let ((raw (sh/read-file-or out-path nil)))
+           (if (and (stringp raw) (gcore/ag-bytes-eq? raw bytes))
+             (progn (print (cat "[PASS] " label " --check: fresh (" (str (len bytes)) " B)\n")) 0)
+             (progn (print (cat "[FAIL] " label " --check: stale, missing or unreadable " out-path "\n")) 1))))
         (t
          (progn
            (sh/mkdir-p (sh/dirname out-path))
-           (write-file out-path bytes)
-           (print (cat "[PASS] " label ": wrote " out-path " (" (str (len bytes)) " B)\n"))
-           0))))))
+           (if (sh/write-atomic out-path bytes 420)
+             (progn (print (cat "[PASS] " label ": wrote " out-path " (" (str (len bytes)) " B)\n")) 0)
+             (progn (print (cat "[FAIL] " label ": cannot write " out-path "\n")) 1))))))))
 
-(def- run-all ((chk bool)) -> i64 (!io !fs !fs-ro)
+(def- run-all ((chk bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ov2 (compile-audit-eval-agmp
                 "(mutate (set-param 1 2.0) (set-param 2 5.0) (set-param 6 2.4) (set-param 8 3.4) (set-param 13 6.5))"
                 (pr/pr-param-contract) 1))
@@ -614,14 +627,20 @@
          (s3 (step-h3-n (h3/h3-init 20263000 360 640) 20 0 ""))
          (sa (step-ad-n (ad/ad-init 20268000 360 640) 20 0 ""))
          (sv (step-vs-n (vs/vs-init 20269001 360 640) 24 0 ""))
-         (rc0 (emit-or-check "docs/assets/alien-games-showcase.gif" (build-dual s2 s3 ov2 ov3 0 32 24 nil nil) "showcase-dual" chk))
-         (rc1 (emit-or-check "docs/assets/showcases/alien-games-2d-plasma-rift.gif" (build-solo-2d s2 ov2 0 30 24 nil nil) "showcase-2d" chk))
-         (rc2 (emit-or-check "docs/assets/showcases/alien-games-3d-hyperion.gif" (build-solo-3d s3 ov3 0 30 20 nil nil) "showcase-3d" chk))
-         (rc3 (emit-or-check "docs/assets/alien-games-3d-aether-drift.gif" (build-solo-ad sa ova 0 30 20 nil nil) "showcase-aether-3d" chk))
-         (rc4 (emit-or-check "docs/assets/alien-games-3d-void-sentinel.gif" (build-solo-vs sv ovv 0 30 24 nil nil) "showcase-void-sentinel-3d" chk)))
+         ;; Resolve the cache paths before writing anything, so a refused cache doesn't leave
+         ;; the two showcases that still live in the tree freshly written beside stale ones.
+         (p0 (showcase-path "alien-games-showcase.gif" "ea62c3810dbbc939c36ecf48452c4f6b67f25d24c87755acc11cc1b1e22bcdb5" chk))
+         (p1 (showcase-path "alien-games-2d-plasma-rift.gif" "524ff8d0da70e0b32e897ac494f6d2e8b089cf2263061ae2a60ef3a2b7b26322" chk))
+         (p2 (showcase-path "alien-games-3d-hyperion.gif" "929aaaba9645f50124e954e723feae12d291d455e60cf32366beaeaf03623f52" chk))
+         (ready (and (fx> (len p0) 0) (fx> (len p1) 0) (fx> (len p2) 0)))
+         (rc0 (if ready (emit-or-check p0 (build-dual s2 s3 ov2 ov3 0 32 24 nil nil) "showcase-dual" chk) 1))
+         (rc1 (if ready (emit-or-check p1 (build-solo-2d s2 ov2 0 30 24 nil nil) "showcase-2d" chk) 1))
+         (rc2 (if ready (emit-or-check p2 (build-solo-3d s3 ov3 0 30 20 nil nil) "showcase-3d" chk) 1))
+         (rc3 (if ready (emit-or-check "docs/assets/alien-games-3d-aether-drift.gif" (build-solo-ad sa ova 0 30 20 nil nil) "showcase-aether-3d" chk) 1))
+         (rc4 (if ready (emit-or-check "docs/assets/alien-games-3d-void-sentinel.gif" (build-solo-vs sv ovv 0 30 24 nil nil) "showcase-void-sentinel-3d" chk) 1)))
     (if (and (fx= rc0 0) (fx= rc1 0) (fx= rc2 0) (fx= rc3 0) (fx= rc4 0))
       0
       (error "render_showcase_gif_core: one or more showcase GIF checks failed"))))
 
-(def main-gen () -> i64 (!io !fs !fs-ro) (run-all nil))
-(def main-check () -> i64 (!io !fs !fs-ro) (run-all t))
+(def main-gen () -> i64 (!io !fs !fs-ro !exec !try) (run-all nil))
+(def main-check () -> i64 (!io !fs !fs-ro !exec !try) (run-all t))

@@ -18,6 +18,9 @@
 ;;; module cache, exactly as the serial runner ran it.
 
 (import sh :as sh)
+(import result :as res)
+(import image :as img)
+(import gif :as gif)
 
 ;; One parallel job id names its kind and suite; specs and results mirror sh/run-parallel's 5-element shape.
 (type game-id (tuple str str))
@@ -38,6 +41,46 @@
 ;; Select only a supported optimization level for the pure suites.
 (def- game-opt () -> str !exec
   (if (equal (sh/getenv "ALIEN_GAME_OPT") "-O1") "-O1" "-O2"))
+
+;; Fill one 64x48 RGBA frame with 16x12 colour blocks, so its GIF stays well under 10 KB.
+(def- fill-showcase-loop ((i i64) (n i64) (seed i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((bx (fx/ (fxmod i 64) 16)) (by (fx/ (fx/ i 64) 12)) (o (fxshl i 2))
+           (r (fxand (fx+ seed (fx+ (fx* bx 41) (fx* by 17))) 255))
+           (g (fxand (fx+ (fx* seed 3) (fx+ (fx* bx 13) (fx* by 53))) 255))
+           (b (fxand (fx+ (fx* seed 7) (fx+ (fx* bx 29) (fx* by 31))) 255))
+           ((b1 !u8-vec) (u8-vec-set out o r))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ o 1) g))
+           ((b3 !u8-vec) (u8-vec-set b2 (fx+ o 2) b)))
+      (fill-showcase-loop (fx+ i 1) n seed (u8-vec-set b3 (fx+ o 3) 255)))))
+
+;; Write one 2-frame synthetic showcase GIF, reporting whether it stayed under 10 KB.
+(def- write-showcase-gif ((path str) (seed i64)) -> bool !fs
+  (let ((frame (lambda ((sd i64)) -> (res/Result img/Image str)
+                 (img/image-make 64 48 4 8
+                                 (fill-showcase-loop 0 (fx* 64 48) sd (u8-vec-make (fx* (fx* 64 48) 4) 0))))))
+    (match (funcall frame seed)
+      ((res/Err _) nil)
+      ((res/Ok a)
+       (match (funcall frame (fx+ seed 90))
+         ((res/Err _) nil)
+         ((res/Ok b)
+          (match (gif/gif-encode-anim (list a b) (list 10 10) 0)
+            ((res/Err _) nil)
+            ((res/Ok bs) (and (fx< (len bs) 10240) (progn (write-file path bs) t))))))))))
+
+;; Seed the three published showcase GIFs with synthetic stand-ins below tmp and return that
+;; directory, or "" when one couldn't be written. The real files are on the docs-assets release,
+;; and a test run shouldn't need the network to build a site whose GIFs no suite inspects, so
+;; the runner names this directory through ALIEN_DOCS_ASSETS_DIR for every job it starts.
+(def- seed-showcase-gifs ((tmp str)) -> str !fs
+  (let* ((dir (cat tmp "/docs-assets")) (_ (sh/mkdir-p dir)))
+    (if (and (write-showcase-gif (cat dir "/alien-games-showcase.gif") 20)
+             (write-showcase-gif (cat dir "/alien-games-2d-plasma-rift.gif") 60)
+             (write-showcase-gif (cat dir "/alien-games-3d-hyperion.gif") 120))
+      dir
+      "")))
 
 ;; One pure suite row: name, suite file, first extra source (or ""), second extra source (or ""),
 ;; and "1" only for the suite that also passes --verify-ir.
@@ -217,14 +260,17 @@
              ;; The compiler validates its content-addressed cache, including source and flags. Share the run's own
              ;; 0700 temp dir within this run only; each suite still owns its staged directory and invokes every check.
              (mod-cache (or (sh/getenv "ALIEN_MOD_CACHE") tmp))
+             (assets (seed-showcase-gifs tmp))
              (env (list (cons "PATH" path-env)
                         (cons "HOME" home)
                         (cons "TMPDIR" tmp)
                         (cons "ALIEN_MOD_CACHE" mod-cache)
+                        (cons "ALIEN_DOCS_ASSETS_DIR" assets)
                         (cons "ALIEN_POOL_MAX_WORKERS" (or (sh/getenv "ALIEN_POOL_MAX_WORKERS") "1"))))
              (cold (list (cons "PATH" path-env)
                          (cons "HOME" home)
                          (cons "TMPDIR" tmp)
+                         (cons "ALIEN_DOCS_ASSETS_DIR" assets)
                          (cons "ALIEN_POOL_MAX_WORKERS" (or (sh/getenv "ALIEN_POOL_MAX_WORKERS") "1"))))
              ;; Phase 1 builds the site and runs the pure suites; phase 2 runs the script suites, which read
              ;; the site outputs, only after phase 1 is fully green, exactly as the serial runner ordered them.
@@ -237,7 +283,7 @@
              (ok-skip-chk (and (has-skip-marker? "" "[SKIP] stderr-only notice")
                                (has-skip-marker? "[PASS] ok\n[SKIP] line2" "")
                                (not (has-skip-marker? "[PASS] mentions [SKIP] inline" "")))))
-        (if (not (fx= spec-count (len results)))
+        (if (or (fx= (len assets) 0) (not (fx= spec-count (len results))))
           (progn (print (cat "[FAIL] test-game: parallel result count mismatch (got "
                              (str (len results)) "/" (str spec-count) ")")) 1)
           (let* ((tally (report-loop results t nil))

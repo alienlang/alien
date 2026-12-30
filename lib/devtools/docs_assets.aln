@@ -1,0 +1,290 @@
+;;; lib/devtools/docs_assets.aln -- The cache for large showcase GIFs that live on the non-latest
+;;; docs-assets GitHub release instead of in the git tree.
+;;;
+;;; The default cache is ${TMPDIR:-/tmp}/alien-docs-assets-<uid>, and it has to be a real
+;;; directory that this user owns with mode 0700, because /tmp is shared and a predictable name
+;;; there is otherwise an invitation. A caller may name its own directory through
+;;; ALIEN_DOCS_ASSETS_DIR, which is how an offline run or a test supplies the files itself, and
+;;; that directory still has to be one this user owns and nobody else can write to. The path is
+;;; normalized lexically before anything looks at it, so neither a trailing slash nor a dot
+;;; component can disguise a link, and links at the directory, at a file, or at any ancestor are
+;;; refused. Ancestors have to belong to this user or to root, and they can't be writable by
+;;; anybody else unless they're sticky, which is what keeps a shared /tmp usable while stopping
+;;; another user from swapping the cache out from under a check.
+;;;
+;;; A caller-named directory is taken as given, while the shared cache only ever serves bytes
+;;; that match the SHA-256 a caller pins. Downloads land in an exclusive mode-0600 temporary
+;;; file that mktemp created, and they are renamed only after their digest matches, so a partial
+;;; or substituted download never becomes the cached copy. After re-rendering a GIF, upload it
+;;; to the release and then update its pin in every script that fetches it.
+
+(module devtools.docs_assets
+  (import sh :as sh)
+  (import str :as s)
+  (export fetch-docs-asset fetch-docs-asset-status docs-asset-output-path install-verified-download)
+
+  ;; sys-lstat metadata for path, or nil when it is missing or can't be reached. sys-lstat raises
+  ;; on an unsearchable parent and on other errnos, so every caller here goes through this.
+  (def- lstat-or-nil ((path str)) -> (? (list i64)) (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> (? (list i64)) (sys-lstat path)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; This user's numeric id as text, or "" when id won't answer with one.
+  (def- uid-text () -> str !exec
+    (let* ((r (sh/exec-cmd (list "id" "-u") "")) (uid (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (not (null (s/parse-uint uid))) (fx<= (len uid) 10)) uid "")))
+
+  ;; The numeric id of whoever owns path itself, or -1 when ls can't say. sys-lstat doesn't carry
+  ;; a uid and stat's format flags don't agree between Linux and macOS, while ls -ldn prints the
+  ;; mode, link count and ids in that order on both, whatever the name holds.
+  (def- owner-uid ((path str)) -> i64 !exec
+    (let* ((r (sh/exec-cmd (list "ls" "-ldn" "--" path) ""))
+           (fields (if (fx= (at r 0) 0) (s/split-ws (at r 1)) nil))
+           (uid (if (fx>= (length fields) 3) (s/parse-uint (nth 2 fields)) nil)))
+      (if (null uid) -1 uid)))
+
+  ;; True when this user owns path itself.
+  (def- owned-p ((path str)) -> bool !exec
+    (let ((me (uid-text)))
+      (and (fx> (len me) 0) (fx= (owner-uid path) (s/parse-uint me)))))
+
+  ;; True on macOS, where /tmp and /var are links into /private that the system itself maintains.
+  (def- darwin-p () -> bool !exec
+    (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
+
+  ;; A cache path spelled the way the checks below will use it: absolute, with dot components,
+  ;; repeated slashes and trailing slashes already gone, and macOS's own /tmp and /var links
+  ;; replaced by where they lead. Normalizing first matters because the kernel resolves a dot or
+  ;; a trailing slash through a link, so lstat on the raw spelling wouldn't see the link at all.
+  ;; A dot-dot is refused rather than collapsed, though, since collapsing one lexically across a
+  ;; link would name a different directory from the one the system would have reached. Returns ""
+  ;; when the path can't be made absolute, as with a deleted working directory.
+  (def- normalize-dir ((d str)) -> str (!fs-ro !exec !try)
+    (let* ((r (if (pairp (member ".." (s/split-char d 47)))
+                (vec 'err "..")
+                (xa-try (lambda () -> (? str) (sh/abs-path d)))))
+           (abs (if (eq (at r 0) 'ok) (at r 1) nil)))
+      (cond
+        ((not (stringp abs)) (if (pairp (member ".." (s/split-char d 47))) ".." ""))
+        ((darwin-p)
+         (cond
+           ((or (equal abs "/tmp") (s/starts-with abs "/tmp/")) (cat "/private" abs))
+           ((or (equal abs "/var") (s/starts-with abs "/var/")) (cat "/private" abs))
+           (t abs)))
+        (t abs))))
+
+  ;; The cache directory paired with whether the caller named it, normalized before any check.
+  ;; The directory is "" when the shared cache can't be named for this user.
+  (def- docs-assets-dir () -> (pair str bool) (!fs-ro !exec !try)
+    (let ((d (sh/getenv "ALIEN_DOCS_ASSETS_DIR")))
+      (if (and (stringp d) (fx> (len d) 0))
+        (cons (normalize-dir d) t)
+        (let* ((t0 (sh/getenv "TMPDIR")) (uid (uid-text)))
+          (if (fx= (len uid) 0)
+            (cons "" nil)
+            (cons (normalize-dir (sh/path-join (if (and (stringp t0) (fx> (len t0) 0)) t0 "/tmp")
+                                               (cat "alien-docs-assets-" uid)))
+                  nil))))))
+
+  ;; Report why a docs asset is unavailable and return the empty path.
+  (def- docs-asset-fail ((name str) (why str)) -> str !io
+    (progn
+      (print-err (cat "[FAIL] docs asset " name ": " why
+                      " (set ALIEN_DOCS_ASSETS_DIR to a directory you own that holds it, or let curl"
+                      " fetch it from https://github.com/alienlang/alien/releases/download/docs-assets/"
+                      name ")"))
+      ""))
+
+  ;; Note why the release couldn't be reached, without calling it a failure, since a caller
+  ;; may reasonably skip on a host that has no network and runners treat a printed failure as one.
+  (def- docs-asset-offline ((name str) (why str)) -> str !io
+    (progn (print-err (cat "docs asset " name " isn't available: " why)) ""))
+
+  ;; True when mode describes an entry of the wanted kind, with no special bits, that nobody but
+  ;; its owner can write to. The shared cache goes further and allows no group or other access.
+  (def- mode-ok-p ((mode i64) (kind i64) (named bool)) -> bool
+    (and (fx= (fxand mode 61440) kind)
+         (fx= (fxand mode 3584) 0)
+         (fx= (fxand mode (if named 18 63)) 0)))
+
+  ;; True when dir is a real directory this user owns with safe permissions. A symlink fails the
+  ;; kind check, since lstat on the normalized spelling reports the link itself.
+  (def- safe-dir-p ((dir str) (named bool)) -> bool (!fs-ro !exec !try)
+    (let ((st (lstat-or-nil dir)))
+      (and (not (null st)) (mode-ok-p (nth 2 st) 16384 named)
+           (fx= (fxand (nth 2 st) 320) 320) (owned-p dir))))
+
+  ;; True when path is absent, which is the only state besides a safe file that a caller may use.
+  (def- absent-p ((path str)) -> bool (!fs-ro !try)
+    (null (lstat-or-nil path)))
+
+  ;; True when path is a real regular file this user owns and nobody else can write to. Files get
+  ;; the caller-named rule in both caches, since an mktemp download is 0600 and a seeded copy
+  ;; that only its owner can write is no less trustworthy for being readable.
+  (def- safe-file-p ((path str)) -> bool (!fs-ro !exec !try)
+    (let ((st (lstat-or-nil path)))
+      (and (not (null st)) (mode-ok-p (nth 2 st) 32768 t) (owned-p path))))
+
+  ;; True when an ancestor can't be used to swap what's below it: it's a real directory this
+  ;; user or root owns, it carries no set-user bit, and nobody else can write to it
+  ;; unless it's sticky. The sticky case is what /tmp is, since only an entry's owner can rename
+  ;; or remove it there.
+  (def- trusted-ancestor-p ((dir str)) -> bool (!fs-ro !exec !try)
+    (let ((st (lstat-or-nil dir)))
+      (and (not (null st))
+           (let* ((mode (nth 2 st)) (uid (owner-uid dir)) (me (uid-text)))
+             (and (fx= (fxand mode 61440) 16384)
+                  (fx= (fxand mode 2048) 0)
+                  (fx> (len me) 0)
+                  (or (fx= uid 0) (fx= uid (s/parse-uint me)))
+                  (or (fx= (fxand mode 18) 0) (fx= (fxand mode 512) 512)))))))
+
+  ;; Walk the components below current, creating each missing one mode 0700 and checking what
+  ;; stands there either way. Creating them one at a time rather than with mkdir-p means no
+  ;; parent is ever briefly writable by anybody else, and an unsearchable or unwritable ancestor
+  ;; simply fails the walk instead of raising out of it. The last component is the cache itself,
+  ;; so it gets the stricter rule.
+  (def- ensure-components ((current str) (parts (list str)) (named bool)) -> bool (!fs !fs-ro !exec !try)
+    (if (null parts)
+      (safe-dir-p current named)
+      (let* ((next (if (equal current "/") (cat "/" (car parts)) (cat current "/" (car parts))))
+             (leaf (null (cdr parts)))
+             (ok (if leaf (safe-dir-p next named) (trusted-ancestor-p next))))
+        (cond
+          (ok (if leaf t (ensure-components next (cdr parts) named)))
+          ((not (absent-p next)) nil)
+          (t
+           ;; mkdir losing to a concurrent creator is fine, so what matters is the entry that
+           ;; stands there afterwards and whether it passes the same check.
+           (let ((_r (sh/exec-cmd (list "mkdir" "-m" "700" "--" next) "")))
+             (if leaf
+               (safe-dir-p next named)
+               (and (trusted-ancestor-p next) (ensure-components next (cdr parts) named)))))))))
+
+  ;; The cache directory, creating what's missing on the way to it, or "" when anything already
+  ;; there isn't safe to use. That covers the leaf and every ancestor, because a private leaf
+  ;; below a directory another user can write to isn't private in any sense that helps.
+  (def- ensure-cache-dir ((name str)) -> (pair str bool) (!io !fs !fs-ro !exec !try)
+    (let* ((dp (docs-assets-dir)) (dir (car dp)) (named (cdr dp)))
+      (cond
+        ((equal dir "..")
+         (cons (docs-asset-fail name "the cache directory can't contain a .. component") named))
+        ((fx= (len dir) 0)
+         (cons (docs-asset-fail name "cannot work out a cache directory for this user") named))
+        ((equal dir "/")
+         (cons (docs-asset-fail name "the cache directory can't be the root directory") named))
+        ((and (trusted-ancestor-p "/")
+              (ensure-components "/" (cdr (s/split-char dir 47)) named))
+         dp)
+        (t
+         (cons (docs-asset-fail name
+                                (cat "the cache directory, or a directory above it, isn't one you own with safe permissions: "
+                                     dir))
+               named)))))
+
+  ;; The contents of a safe cached file, or nil when it can't be read. An unreadable file is a
+  ;; refusal here rather than an exception out of the caller.
+  (def- cached-bytes ((path str)) -> (? str) (!fs-ro !try)
+    (sh/read-file-or path nil))
+
+  ;; Fetch name into the cache if the cached copy is missing or does not match want, its pinned
+  ;; SHA-256, and answer ("ok" . path), ("offline" . "") when the release can't be reached, or
+  ;; ("refused" . "") for everything else. Keeping those last two apart is what lets a check skip
+  ;; on a host without a network while still failing on an unsafe cache, a missing release file,
+  ;; or bytes that don't match their pin.
+  (def fetch-docs-asset-status ((name str) (want str)) -> (pair str str) (!io !fs !fs-ro !exec !try)
+    (let* ((dp (ensure-cache-dir name)) (dir (car dp)) (named (cdr dp)))
+      (if (fx= (len dir) 0)
+        (cons "refused" "")
+        (let ((dst (sh/path-join dir name)))
+          (cond
+            ((safe-file-p dst)
+             (let ((raw (cached-bytes dst)))
+               (cond
+                 ((null raw)
+                  (cons "refused" (docs-asset-fail name (cat "the cached file can't be read: " dst))))
+                 ((or named (equal (s/bytes-to-hex (sha256 raw)) want)) (cons "ok" dst))
+                 ;; Bytes in the cache that don't match the pin are a failure in their own right,
+                 ;; so a refetch that can't reach the release doesn't turn them into a skip.
+                 (t (let ((got (download-docs-asset name want dir dst)))
+                      (if (equal (car got) "offline")
+                        (cons "refused"
+                              (docs-asset-fail name
+                                               (cat "the cached file doesn't match its pinned SHA-256: " dst)))
+                        got))))))
+            ((not (absent-p dst))
+             (cons "refused"
+                   (docs-asset-fail name (cat "the cached file isn't a regular file you own: " dst))))
+            ;; A directory the caller named is their offline copy, so a file missing from it is
+            ;; an error to report rather than a reason to reach for the network and write there.
+            (named
+             (cons "refused"
+                   (docs-asset-fail name
+                                    (cat "it isn't in the directory ALIEN_DOCS_ASSETS_DIR names: " dir))))
+            (t (download-docs-asset name want dir dst)))))))
+
+  ;; The cached path for name, or "" when it can't be obtained for any reason.
+  (def fetch-docs-asset ((name str) (want str)) -> str (!io !fs !fs-ro !exec !try)
+    (cdr (fetch-docs-asset-status name want)))
+
+  ;; Install a downloaded temporary file at dst, but only when its bytes match want and dst is
+  ;; still absent or a regular file this user owns. A temporary file that passed the safety
+  ;; check goes away either way, a
+  ;; mismatch leaves any cached copy alone, and each failure says which step refused. This is
+  ;; exported so a test can cover the digest and rename rules without a network.
+  (def install-verified-download ((name str) (tmp str) (dst str) (want str)) -> str (!io !fs !fs-ro !exec !try)
+    (let ((raw (if (safe-file-p tmp) (cached-bytes tmp) nil)))
+      (cond
+        ;; A temporary file that didn't pass the safety check isn't ours to remove, since it may
+        ;; not even be a regular file this user owns.
+        ((not (stringp raw)) (docs-asset-fail name "the download can't be read back"))
+        ((not (equal (s/bytes-to-hex (sha256 raw)) want))
+         (progn (xa-try (lambda () -> bool (sys-unlink tmp)))
+                (docs-asset-fail name "the download does not match its pinned SHA-256")))
+        ((not (or (absent-p dst) (safe-file-p dst)))
+         (progn (xa-try (lambda () -> bool (sys-unlink tmp)))
+                (docs-asset-fail name (cat "the cached file isn't a regular file you own: " dst))))
+        ((sys-rename tmp dst) dst)
+        (t (progn (xa-try (lambda () -> bool (sys-unlink tmp)))
+                  (docs-asset-fail name (cat "cannot rename the verified download into place: " dst)))))))
+
+  ;; Download name over HTTPS into an exclusive temporary file inside the private cache, then
+  ;; hand it to install-verified-download, which checks the digest before anything is renamed.
+  (def- download-docs-asset ((name str) (want str) (dir str) (dst str)) -> (pair str str) (!io !fs !fs-ro !exec !try)
+    (let ((curl (sh/which "curl")) (tmp (sh/mktemp-file dir "docs-asset")))
+      (cond
+        ((null curl)
+         (progn (if (stringp tmp) (xa-try (lambda () -> bool (sys-unlink tmp))) (vec 'ok t))
+                (cons "refused" (docs-asset-fail name "curl not found"))))
+        ((not (stringp tmp))
+         (cons "refused" (docs-asset-fail name (cat "cannot create a temporary file in " dir))))
+        (t
+         (let ((r (sh/exec-cmd (list curl "-fsSL" "--proto" "=https" "--proto-redir" "=https"
+                                     "--retry" "3" "--connect-timeout" "15" "--max-time" "300" "-o" tmp
+                                     (cat "https://github.com/alienlang/alien/releases/download/docs-assets/" name))
+                               "")))
+           (cond
+             ((fx= (at r 0) 0)
+              (let ((p (install-verified-download name tmp dst want)))
+                (cons (if (fx> (len p) 0) "ok" "refused") p)))
+             ;; Only a host that can't resolve or connect (curl 6 and 7) counts as offline. A
+             ;; server that answered with an error, a TLS or proxy failure, a redirect loop and
+             ;; a local write error all mean something real went wrong.
+             (t
+              (progn
+                (xa-try (lambda () -> bool (sys-unlink tmp)))
+                (if (or (fx= (at r 0) 6) (fx= (at r 0) 7))
+                  (cons "offline" (docs-asset-offline name (cat "curl failed: " (s/trim (at r 2)))))
+                  (cons "refused" (docs-asset-fail name (cat "curl failed: " (s/trim (at r 2))))))))))))))
+
+  ;; Where a render writes name, creating the private cache and refusing whatever is already at
+  ;; that path unless it's absent or a regular file this user owns. A planted symlink therefore
+  ;; stops the render instead of redirecting it at some other file.
+  (def docs-asset-output-path ((name str)) -> str (!io !fs !fs-ro !exec !try)
+    (let ((dir (car (ensure-cache-dir name))))
+      (if (fx= (len dir) 0)
+        ""
+        (let ((dst (sh/path-join dir name)))
+          (if (or (absent-p dst) (safe-file-p dst))
+            dst
+            (docs-asset-fail name (cat "the output path isn't absent or a regular file you own: " dst))))))))

@@ -58,7 +58,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#3-mobile-alientouch"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-touch-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-touch-icon.svg"><img src="docs/assets/alien-touch-icon.svg" alt="3. Mobile (AlienTouch)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/touch.md">Guide</a> · <a href="docs/touch-kit.md">Touch Kit</a> · <a href="docs/media.md">Media</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/media/">Media Studio</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Touch GIF</a> · <a href="docs/assets/touch-kit-showcase.gif">Touch Kit GIF</a> · <a href="docs/assets/alien-media-showcase.gif">Media GIF</a>)<br>
+      <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/touch.md">Guide</a> · <a href="docs/touch-kit.md">Touch Kit</a> · <a href="docs/media.md">Media</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/media/">Media Studio</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="https://github.com/alienlang/alien/releases/download/docs-assets/touch-iteration-combined.gif">Touch GIF</a> · <a href="docs/assets/touch-kit-showcase.gif">Touch Kit GIF</a> · <a href="docs/assets/alien-media-showcase.gif">Media GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
       • <strong>0.024 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (343x/30x under 120 Hz), <strong>266x-4,613x</strong> faster live edits, <strong>475</strong> public Lean proofs.
     </td>
@@ -68,7 +68,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#4-games-aliengames"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-games-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-games-icon.svg"><img src="docs/assets/alien-games-icon.svg" alt="4. Games (AlienGames)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/games.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="docs/assets/alien-games-showcase.gif">Live GIF</a>)<br>
+      <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/games.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="https://github.com/alienlang/alien/releases/download/docs-assets/alien-games-showcase.gif">Live GIF</a>)<br>
       • A pure, deterministic 2D &amp; 3D Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
       • <strong>1.29x</strong> JS / <strong>1.55x</strong> Go Wasm on 6.5k-entity sims (<strong>1.09x</strong> Bun &amp; <strong>1.34x</strong> Node on 200-circle), <strong>26.6x</strong> smaller Wasm than Go, <strong>1.57 ms</strong> live hot-reload, <strong>140</strong> public Lean proofs.
     </td>
@@ -735,7 +735,7 @@ def loss_and_grads(params, x, target):
     - **22** compiler-extracted Lean 4 proofs certifying all 256 sRGB WCAG LUT entries (`< 4 Q8` contrast error)
   - **532** public Lean 4 UI proofs (`0 sorry`, zero skipped proof steps inside Lean: **57** compiler-extracted from `.aln` [**35** Touch + **22** Touch Kit] + **475** hand-written core/host abstract models, verified via `make verify-touch`; [Quickstart](docs/touch-quickstart.md) · [Widget Gallery & API Guide](docs/touch.md#dual-platform-widget-gallery-real-ios-262--android-15-captures) · [Touch Kit](docs/touch-kit.md) · [Direct ARM64 AOT](docs/designs/touch/touch-wave3.md))
 
-![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
+![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](https://github.com/alienlang/alien/releases/download/docs-assets/touch-iteration-combined.gif)
 
 *50 FPS side-by-side live captures (`AlienPic` vs matched `SwiftPic` on iOS 26.2 and `NativePic` on Android 15); the matched iOS recording shows M1 timings (`9.1 ms` vs `3.02 s` SwiftUI), while newer M4 Pro iOS 26.2 runs measure `5.58 ms` reload (`0.21 ms` scroll, `0.024 ms` touch).*
 
@@ -958,7 +958,7 @@ It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zer
   - **140** public (**145** total) machine-checked Lean 4 proofs over 21 extracted guard kernels (`G-P1..G-P20`; [proofs](bench/verify/game/GameProofs.lean))
   - **20,000-case** reactive fuzzer and **2,000-program** Wasm 1.0 differential oracle
 
-![AlienGames: Live 60 Hz Zero-Import Wasm32 2D & 3D Showcase](docs/assets/alien-games-showcase.gif)
+![AlienGames: Live 60 Hz Zero-Import Wasm32 2D & 3D Showcase](https://github.com/alienlang/alien/releases/download/docs-assets/alien-games-showcase.gif)
 
 *Live 60 Hz Wasm32 capture (`640x400`) running **Plasma Rift** and **Hyperion 3D** with a `1.8 ms` mid-gameplay `.aln` hot-reload ([Aether Drift 3D GIF](docs/assets/alien-games-3d-aether-drift.gif) · [Void Sentinel 3D GIF](docs/assets/alien-games-3d-void-sentinel.gif)).*
 

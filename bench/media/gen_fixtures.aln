@@ -1,7 +1,9 @@
 ;;; bench/media/gen_fixtures.aln -- writes the raw tiles the scored fixtures are built from (design Section 9.2).
 ;;; Decodes the 49 AlienPic sample photos (examples/alienpic/assets/photos/<world>/photo_<i>.jpg, 640x480) to raw RGB8 tiles and the
-;;; first composited frame of the AlienTouch capture (docs/assets/showcases/touch-iteration-ios.gif) to raw RGBA8, all from the
-;;; checked-out repository; bench/media/media_arms.aln prep then builds the mosaics and encodes the fixtures, and the
+;;; first composited frame of the pinned AlienTouch capture (docs-assets/touch-iteration-ios.gif in the staged
+;;; source tree) to raw RGBA8. bench/media/run.aln stages both from the fixture commit in git history, since the
+;;; current capture lives on the docs-assets release and its first frame is not the pinned one;
+;;; bench/media/media_arms.aln prep then builds the mosaics and encodes the fixtures, and the
 ;;; runner records every fixture by SHA-256 in results.json.
 ;;; Run: build/alien -O2 --lib-dir lib --lib-dir examples/alienpic --file bench/media/gen_fixtures.aln --run main \
 ;;;        --args '("<repo>" "<out-dir>")'
@@ -31,10 +33,10 @@
 (def- dump-loop ((root str) (dir str) (i i64) (n i64) (acc str)) -> str !fs
   (if (fx>= i n) acc (dump-loop root dir (fx+ i 1) n (dump-jpeg root dir i))))
 
-;; Generates the scored fixtures from the repository files under root into dir.
+;; Generates the scored fixtures from the staged fixture-commit files under root into dir.
 (def main ((root str) (dir str)) -> str (!io !fs)
   (let* ((shape (dump-loop root dir 0 49 ""))
-         (g (ok (gif/gif-decode (read-file (cat root "/docs/assets/showcases/touch-iteration-ios.gif")))))
+         (g (ok (gif/gif-decode (read-file (cat root "/docs-assets/touch-iteration-ios.gif")))))
          (gw (img/image-width g))
          (gh (img/image-height g)))
     (if (not (and (fx= gw 840) (fx= gh 630) (fx= (img/image-channels g) 4)))

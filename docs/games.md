@@ -31,12 +31,12 @@ All seven showcase games share touch-first mobile and keyboard/mouse controls, u
 - **Titan Defense ([`examples/games/titan_defense/`](../examples/games/titan_defense/)):** Live-codeable Alien Tower Defense on Titan's methane canyons. Build Plasma Turrets, Cryo Pylons, and chain-lightning Tesla Coils on a `9x13` grid. A breadth-first search checks that towers leave a path to the exit. Edit turret scripts mid-wave via `AGMP v1` and share zero-server `?agmp=` live-mod links.
 
 <p align="center">
-  <img src="assets/alien-games-showcase.gif" alt="AlienGames live 60 Hz Wasm32 showcase: Plasma Rift (2D) and Hyperion 3D (3D)" width="640" />
+  <img src="https://github.com/alienlang/alien/releases/download/docs-assets/alien-games-showcase.gif" alt="AlienGames live 60 Hz Wasm32 showcase: Plasma Rift (2D) and Hyperion 3D (3D)" width="640" />
 </p>
 
 <p align="center">
-  <img src="assets/showcases/alien-games-2d-plasma-rift.gif" alt="Plasma Rift 2D live gameplay" width="300" />
-  <img src="assets/showcases/alien-games-3d-hyperion.gif" alt="Hyperion 3D live gameplay" width="300" />
+  <img src="https://github.com/alienlang/alien/releases/download/docs-assets/alien-games-2d-plasma-rift.gif" alt="Plasma Rift 2D live gameplay" width="300" />
+  <img src="https://github.com/alienlang/alien/releases/download/docs-assets/alien-games-3d-hyperion.gif" alt="Hyperion 3D live gameplay" width="300" />
 </p>
 
 <p align="center">

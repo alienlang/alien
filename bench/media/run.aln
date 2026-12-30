@@ -645,10 +645,12 @@
 
 ;; ------------------------------------------------------------------------------------------------ fixtures
 ;; Extracts the fixture sources at the pinned commit into src (the photos and the capture GIF), staging each
-;; pinned-commit path at its current repository path so gen_fixtures.aln reads one layout from src or a live checkout.
+;; photo at its current repository path. The capture comes from git history rather than the docs-assets
+;; release, because the release holds the current capture while the fixture manifest pins the first frame
+;; of the older one at the fixture commit, so it is staged under src/docs-assets/ for gen_fixtures.aln.
 (def- extract-sources ((t0 Tools) (src str)) -> i64 (!fs !exec !try)
   (progn
-    (extract-each t0 src (cons (cons "docs/assets/touch-iteration-ios.gif" "docs/assets/showcases/touch-iteration-ios.gif")
+    (extract-each t0 src (cons (cons "docs/assets/touch-iteration-ios.gif" "docs-assets/touch-iteration-ios.gif")
                                (photo-pairs (photo-files t0) nil)))))
 
 ;; The first 49 AlienPic photo files under assets/photos/, printed by the shared map from photo number to file.
@@ -663,7 +665,8 @@
     (photo-pairs (cdr xs) (cons (cons (cat "examples/alienpic/assets/" (sh/basename (car xs)))
                                       (cat "examples/alienpic/assets/photos/" (car xs))) acc))))
 
-;; Writes each pinned-commit file (car) to its current repository path (cdr) under src.
+;; Writes each pinned-commit file (car) to its staged path (cdr) under src, which is the current
+;; repository path for a photo and docs-assets/ for the capture the release now holds.
 (def- extract-each ((t0 Tools) (src str) (files (list (pair str str)))) -> i64 (!fs !exec !try)
   (if (null files)
     0

@@ -24,7 +24,7 @@
       (if (fx= (at r 0) 0) r (go-build go tmp (sh/path-join tmp "gocache") src bin))))
 
   ;; Builds the temporary Go oracle once and runs the requested check scope.
-  (def run-oracle ((full bool)) -> str (!io !fs !exec)
+  (def run-oracle ((full bool)) -> str (!io !fs !exec !try)
     (let* ((env-go (sh/getenv "ALIEN_GO_BIN"))
            (go (cond
                  ((and (stringp env-go) (fx> (len env-go) 0)) (if (sh/exec-p env-go) env-go nil))

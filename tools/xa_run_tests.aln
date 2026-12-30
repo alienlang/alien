@@ -2001,6 +2001,9 @@
     (xrt-cmd-job "fmt_growth_test" "" (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/stdlib/growth" "tests/tools/fmt/fmt_growth_test.aln") env-s wd 240)
     (xrt-cmd-job "repo_template_test" "" (xrt-aln-script repo "tests/repo_template/repo_template_test.aln" nil) env-s wd 120)
     (xrt-cmd-job "validate_results_a64_test" "" (xrt-aln-script repo "tests/multi_target/aarch64/validate_results_a64_test.aln" nil) env-s wd 300)
+    ;; The published captures are on the docs-assets release, so --check reports [SKIP] on a host
+    ;; that can't reach it and fails on anything else. That keeps the real check in every full run
+    ;; and in code CI, not only in the docs-only job, without breaking an offline local run.
     (xrt-cmd-job "render_iteration_gif --check" "" (xrt-aln-script repo "bench/touch/render_iteration_gif.aln" (list "--check")) env-s wd nil)
     (xrt-cmd-job "sync-doc-links --check" "" (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) env-s wd nil)
     (xrt-cmd-job "update-bench-docs --check" "" (xrt-aln-script repo "tools/scripts/update-bench-docs.aln" (list "--check")) env-s wd nil))))

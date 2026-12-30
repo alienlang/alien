@@ -6,6 +6,7 @@
 ;;; nebula_drop, swarm_gliese, kepler_dash, titan_defense), alien_games_livec.wasm, and audited adsp_game_sfx.unshared.wasm.
 
 (import sh :as sh)
+(import devtools.docs_assets :as docs)
 (import str :as s)
 (import path :as path)
 (import script_cli_helpers :as script)
@@ -58,6 +59,19 @@
 ;; Copy an optional file src to dst atomically if src exists; returns nil if src exists but writing fails.
 (def- copy-file-optional ((src str) (dst str)) -> bool (!fs !fs-ro !try)
   (if (sh/file-p src) (copy-file-checked src dst) t))
+
+;; The three published showcase GIFs from the release cache, in site order, or nil when one
+;; can't be obtained. Fetching them before any compile means a missing network or an unsafe
+;; cache stops the build at once rather than after a dozen Wasm builds. The same SHA-256 pins
+;; sit in examples/games/render_showcase_gif_core.aln, which renders these files.
+(def- fetch-showcases () -> (list str) (!io !fs !fs-ro !exec !try)
+  (let* ((a (docs/fetch-docs-asset "alien-games-2d-plasma-rift.gif"
+                                   "524ff8d0da70e0b32e897ac494f6d2e8b089cf2263061ae2a60ef3a2b7b26322"))
+         (b (docs/fetch-docs-asset "alien-games-3d-hyperion.gif"
+                                   "929aaaba9645f50124e954e723feae12d291d455e60cf32366beaeaf03623f52"))
+         (c (docs/fetch-docs-asset "alien-games-showcase.gif"
+                                   "ea62c3810dbbc939c36ecf48452c4f6b67f25d24c87755acc11cc1b1e22bcdb5")))
+    (if (and (fx> (len a) 0) (fx> (len b) 0) (fx> (len c) 0)) (list a b c) nil)))
 
 ;; Compile one Wasm32-web Alien module into out-wasm.
 (def- build-wasm ((alien-bin str) (entry str) (out-wasm str)) -> bool (!io !exec !try)
@@ -112,7 +126,8 @@
       ((not (ensure-dirs-loop req-dirs))
        (progn (print-err (cat "[FAIL] build-games-site: failed to create output directories under " out-dir)) 1))
       (t
-        (let* ((b1 (build-wasm alien-bin "examples/games/saucer_breaker/saucer_breaker_wasm.aln" sb-wasm))
+        (let* ((gifs (fetch-showcases))
+               (b1 (and (pairp gifs) (build-wasm alien-bin "examples/games/saucer_breaker/saucer_breaker_wasm.aln" sb-wasm)))
                (b2 (if b1 (build-wasm alien-bin "examples/games/nebula_drop/nebula_drop_wasm.aln" nd-wasm) nil))
                (b2b (if b2 (build-wasm alien-bin "examples/games/swarm_gliese/swarm_gliese_wasm.aln" sg-wasm) nil))
                (b2c (if b2b (build-wasm alien-bin "examples/games/kepler_dash/kepler_dash_wasm.aln" kd-wasm) nil))
@@ -160,9 +175,9 @@
                    (ok8c (copy-file-checked "docs/assets/cards/alien-games-card-swarm.svg" (cat out-dir "/assets/alien-games-card-swarm.svg")))
                    (ok8d (copy-file-checked "docs/assets/cards/alien-games-card-kepler.svg" (cat out-dir "/assets/alien-games-card-kepler.svg")))
                    (ok8e (copy-file-checked "docs/assets/cards/alien-games-card-titan.svg" (cat out-dir "/assets/alien-games-card-titan.svg")))
-                   (ok8f (copy-file-checked "docs/assets/showcases/alien-games-2d-plasma-rift.gif" (cat out-dir "/assets/alien-games-2d-plasma-rift.gif")))
-                   (ok8g (copy-file-checked "docs/assets/showcases/alien-games-3d-hyperion.gif" (cat out-dir "/assets/alien-games-3d-hyperion.gif")))
-                   (ok8h (copy-file-checked "docs/assets/alien-games-showcase.gif" (cat out-dir "/assets/alien-games-showcase.gif")))
+                   (ok8f (copy-file-checked (nth 0 gifs) (cat out-dir "/assets/alien-games-2d-plasma-rift.gif")))
+                   (ok8g (copy-file-checked (nth 1 gifs) (cat out-dir "/assets/alien-games-3d-hyperion.gif")))
+                   (ok8h (copy-file-checked (nth 2 gifs) (cat out-dir "/assets/alien-games-showcase.gif")))
                    (ok8o1 (copy-file-optional "docs/assets/cards/alien-games-card-plasma.svg" (cat out-dir "/assets/alien-games-card-plasma.svg")))
                    (ok8o2 (copy-file-optional "docs/assets/cards/alien-games-card-hyperion.svg" (cat out-dir "/assets/alien-games-card-hyperion.svg")))
                    (ok9 (copy-file-checked sb-wasm (cat out-dir "/saucer_breaker/saucer_breaker.wasm")))

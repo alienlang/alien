@@ -7,53 +7,70 @@
   (import render_iter_mods.support :only (aln-lines! check check-gif-digest check-no-orphans check-ulimit-f1
                                           fail-cases! has-nonzero-byte make-classic-ios-dir
                                           make-photo-frames-dir str-append-rev sum-checks! verify-gif-roundtrip
-                                          write-raw-video write-synth-png))
+                                          write-capture-gif write-raw-video write-synth-png))
   (export run-check-and-combine-tests run-platform-tests run-video-and-neg-tests)
 
-  ;; Run render_iteration_gif.aln --combine on committed showcase GIFs, verify round-trip + digest.
-  (def- run-combine-case ((out str) (layout str) (exp-w i64) (exp-h i64) (exp-bytes i64) (exp-sha str)
-                          (extra (list str))) -> i64 (!io !fs-ro !exec !try)
+  ;; Run render_iteration_gif.aln --combine on the synthetic captures, verify round-trip + digest.
+  (def- run-combine-case ((top str) (bot str) (out str) (layout str) (exp-w i64) (exp-h i64) (exp-bytes i64)
+                          (exp-sha str) (extra (list str))) -> i64 (!io !fs-ro !exec !try)
     (let* ((argv (str-append-rev
                    (reverse (list "build/alien-run" "--lib-dir" "lib" "bench/touch/render_iteration_gif.aln"
-                                  "--combine" "--top" "docs/assets/showcases/touch-iteration-ios.gif"
-                                  "--bottom" "docs/assets/showcases/touch-iteration-android.gif"
+                                  "--combine" "--top" top "--bottom" bot
                                   "--out" out "--layout" layout))
                    extra))
            (r (sh/exec-timed argv ""))
-           (v (verify-gif-roundtrip out exp-w exp-h 383 "ALIENTOUCH_SIG:")))
+           ;; The captures run 8.00 s with a 10 cs shortest frame, so --step 2 yields 40 output
+           ;; frames and walks the 3-pane chrome through every act the published captures reach,
+           ;; while staying under the GIF decoder's anti-bomb frame budget for so small a file.
+           (v (verify-gif-roundtrip out exp-w exp-h 40 "ALIENTOUCH_SIG:")))
       (sum-checks!
         (check (fx= (at r 0) 0)
                (cat "live --combine --layout " layout " (" (str (at r 3)) " ms): " (s/trim (at r 1))))
         (check (car v) (cat layout " round-trip lib/gif decode: " (cdr v)))
         (check-gif-digest (cat layout " combine") out exp-bytes exp-sha))))
 
-  ;; Suite 1 + Suite 2: --check and live --combine (stack + 3pane) on committed GIFs.
+  ;; Suite 1 + Suite 2: live --combine (stack + 3pane) on synthetic 2-frame captures, then --check
+  ;; against the directory holding them. The published captures are multi-megabyte files on the
+  ;; docs-assets release, so the suite renders its own under tmp and names that directory through
+  ;; ALIEN_DOCS_ASSETS_DIR, which keeps every check below off the network.
   (def run-check-and-combine-tests ((tmp str) (gif-bin str)) -> i64 (!io !fs !fs-ro !exec !try)
-    (let* ((chk-r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
-                                     "bench/touch/render_iteration_gif.aln" "--check") ""))
-           (out-stack (sh/path-join tmp "combined_stack.gif"))
+    (let* ((assets (sh/path-join tmp "docs-assets"))
+           (_ (sh/mkdir-p assets))
+           (ios-g (sh/path-join assets "touch-iteration-ios.gif"))
+           (and-g (sh/path-join assets "touch-iteration-android.gif"))
+           (ok-g (and (write-capture-gif ios-g 20 120 (list 400 400))
+                      (write-capture-gif and-g 60 180 (list 10 790))))
+           (out-stack (sh/path-join assets "touch-iteration-combined.gif"))
            (out-3p (sh/path-join tmp "combined_3pane.gif"))
            ;; Also test direct gif_core --diff-tol 64 works cleanly
-           (out-dt (sh/path-join tmp "combined_dt.gif"))
-           (r-dt (sh/exec-cmd
-                   (list gif-bin "--combine" "docs/assets/showcases/touch-iteration-ios.gif"
-                         "docs/assets/showcases/touch-iteration-android.gif"
-                         "--out" out-dt "--layout" "3pane"
-                         "--timings-ios" "bench/touch/iteration_timings_ios.json"
-                         "--timings-android" "bench/touch/iteration_timings_android.json"
-                         "--step" "10" "--diff-tol" "64" "--comment" "ALIENTOUCH_SIG:dt=1") ""))
-           (v-dt (verify-gif-roundtrip out-dt 968 620 70 "ALIENTOUCH_SIG:dt=1")))
+           (out-dt (sh/path-join tmp "combined_dt.gif")))
       (sum-checks!
-        (check (fx= (at chk-r 0) 0) "render_iteration_gif.aln --check exits 0")
-        (run-combine-case out-stack "stack" 800 1216 7212502
-          "9e4b2eb296bed4c410080c6c15bb813d501ea9530c2345c7913346138ed0908e"
+        (check ok-g "synthetic 2-frame captures generated under tmp, each under 10 KB")
+        (run-combine-case ios-g and-g out-stack "stack" 800 1216 42484
+          "aeba8982438e6c01a578c66ee806ccfc0e9ec24340f18bcf443c43398a78891e"
           (list "--width" "800" "--gap" "16" "--step" "2"))
-        (run-combine-case out-3p "3pane" 968 620 5175094
-          "54901e75790e93057327bec3955d9ac2c099a766f48abf87f537657d06589586"
+        (run-combine-case ios-g and-g out-3p "3pane" 968 620 45249
+          "248c295309bdc23d1f066478af7c637f8651c8ccc2868def73d7706b32442447"
           (list "--timings-ios" "bench/touch/iteration_timings_ios.json"
                 "--timings-android" "bench/touch/iteration_timings_android.json" "--step" "2"))
-        (check (fx= (at r-dt 0) 0) "gif_core --combine --diff-tol 64 exits 0")
-        (check (car v-dt) (cat "diff-tol round-trip lib/gif decode: " (cdr v-dt))))))
+        (let* ((r-dt (sh/exec-cmd
+                       (list gif-bin "--combine" ios-g and-g
+                             "--out" out-dt "--layout" "3pane"
+                             "--timings-ios" "bench/touch/iteration_timings_ios.json"
+                             "--timings-android" "bench/touch/iteration_timings_android.json"
+                             "--step" "10" "--diff-tol" "64" "--comment" "ALIENTOUCH_SIG:dt=1") ""))
+               (v-dt (verify-gif-roundtrip out-dt 968 620 8 "ALIENTOUCH_SIG:dt=1"))
+               (chk-r (sh/exec-env (list (cons "ALIEN_DOCS_ASSETS_DIR" assets))
+                                   (list "build/alien-run" "--lib-dir" "lib"
+                                         "bench/touch/render_iteration_gif.aln" "--check") "")))
+          (sum-checks!
+            (check (fx= (at r-dt 0) 0) "gif_core --combine --diff-tol 64 exits 0")
+            (check (car v-dt) (cat "diff-tol round-trip lib/gif decode: " (cdr v-dt)))
+            (check-gif-digest "diff-tol combine" out-dt 44024
+                              "c689e00e6607ac1e7f5f9b47cf4c93f5332f907922e5fbedd7f81ca72741d54c")
+            (check (fx= (at chk-r 0) 0)
+                   (cat "render_iteration_gif.aln --check exits 0 on the named cache: "
+                        (s/trim (cat (at chk-r 1) (at chk-r 2))))))))))
 
   ;; Suite 3: Live --platform ios (3-Act + classic) and --platform android rendering from synthetic PNGs.
   (def run-platform-tests ((tmp str) (gif-bin str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -130,8 +147,8 @@
                    (list "timeout" "5" gif-bin "--combine" fifo-p fifo-p
                          "--out" (sh/path-join tmp "fi_g.gif") "--layout" "stack"))
                  (drv "driver stack rejects >1 MiB timing JSON before read" 1
-                   "--layout" "stack" "--top" "docs/assets/showcases/touch-iteration-ios.gif"
-                   "--bottom" "docs/assets/showcases/touch-iteration-android.gif"
+                   "--layout" "stack" "--top" (sh/path-join tmp "docs-assets/touch-iteration-ios.gif")
+                   "--bottom" (sh/path-join tmp "docs-assets/touch-iteration-android.gif")
                    "--timings-ios" big-json "--timings-android" "bench/touch/iteration_timings_android.json"
                    "--out" (sh/path-join tmp "ov_j.gif")))
                (check (fx= (sh/file-size araw) araw-sz0)
@@ -153,8 +170,8 @@
                  (cat "\"" vid-bin "\" ios \"" araw "\" \"" nraw "\" 64 128 \"" nr-png "\" \"" na-png
                       "\" 0.21 0.024 0.24 5.58 0.76 1.06 1.48 F --max-frames 1 --out \"" cap-vid "\""))
                (check-ulimit-f1 "combine"
-                 (cat "\"" gif-bin "\" --combine docs/assets/showcases/touch-iteration-ios.gif"
-                      " docs/assets/showcases/touch-iteration-android.gif --out \"" cap-cmb
+                 (cat "\"" gif-bin "\" --combine \"" (sh/path-join tmp "docs-assets/touch-iteration-ios.gif")
+                      "\" \"" (sh/path-join tmp "docs-assets/touch-iteration-android.gif") "\" --out \"" cap-cmb
                       "\" --layout stack --width 400 --gap 8 --step 20"))
                (check-ulimit-f1 "platform"
                  (cat "\"" gif-bin "\" --platform ios --timings \"" t-ios

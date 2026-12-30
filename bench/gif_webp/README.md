@@ -4,7 +4,7 @@ Head-to-head comparison of Alien's pure zero-dependency native image codecs (`gi
 
 ## Workloads
 
-1. **GIF decode (repo iOS GIF)**: Decode and composite all frames of [`docs/assets/showcases/touch-iteration-ios.gif`](../../docs/assets/showcases/touch-iteration-ios.gif) (595 frames, 8.5 MiB) to straight RGBA8.
+1. **GIF decode (published iOS GIF)**: Decode and composite all frames of [`touch-iteration-ios.gif`](https://github.com/alienlang/alien/releases/download/docs-assets/touch-iteration-ios.gif) (621 frames at 840x630, 6.5 MiB) to straight RGBA8.
 2. **GIF decode (60f 512x512)**: Decode and composite a deterministic 60-frame 512x512 delta-cropped animated GIF to straight RGBA8.
 3. **GIF encode (512x512)**: Quantize a 512x512 RGBA8 image to 256 colors and LZW-encode to GIF89a; every arm's output is verified by decoding with both Go `image/gif.DecodeAll` and Alien `gif`. Note: Alien, C, Node, and Python run the same undithered RGB444 popularity lookup table, whereas Go stdlib `image/gif.Encode` uses the fixed Plan9 palette with Floyd-Steinberg dithering (use `gif-encode-opts` with `dither = t` for Floyd-Steinberg in Alien).
 4. **VP8L encode (512x512)**: Encode a 512x512 RGBA8 image to lossless WebP VP8L (Subtract-Green + LZ77 + canonical Huffman); every arm's output is decoded back to verify bit-exact SHA-256 parity with `raw_512.rgba`.
@@ -19,9 +19,11 @@ Run from the repository root (pass a scratch directory, a single CPU core for `t
 PATH="$PWD/build:$PATH" ./bench/gif_webp/run.aln /tmp/gif_webp_bench 4 5
 ```
 
-When a sanitizing C compiler is available (selected through `ALIEN_ML_SAN_CC`, `ALIEN_ML_SANITIZER_CC`, `clang`, `gcc`, or `cc`), `run.aln` first builds `baseline.c` with `-fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror` and verifies all 6 workloads cleanly before timing `-O3`.
+The runner fetches the iOS capture from the `docs-assets` release into `${TMPDIR:-/tmp}/alien-docs-assets-<uid>/`, checking its pinned SHA-256, and `ALIEN_DOCS_ASSETS_DIR` can name a directory that already holds it. When a sanitizing C compiler is available (selected through `ALIEN_ML_SAN_CC`, `ALIEN_ML_SANITIZER_CC`, `clang`, `gcc`, or `cc`), `run.aln` first builds `baseline.c` with `-fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror` and verifies all 6 workloads cleanly before timing `-O3`.
 
 ## Measured Results
+
+The iOS capture has been re-rendered since these numbers were taken, and it now holds 621 frames rather than 595, so the `gif-dec-ios` digest and timings below describe the earlier capture until somebody reruns the suite on a pinned host. The other workloads build their fixtures from fixed seeds and they haven't moved.
 
 Medians of 3 interleaved rounds with rotating arm order, pinned to CPU 4 (`taskset -c 4`) on a shared 192-vCPU AMD EPYC Genoa host (load average `37.55, 32.38, 32.30` at start; `25.03, 30.23, 31.59` at end). C baseline verified ASan+UBSan clean on 6/6 workloads. All decode outputs and VP8L round-trips matched SHA-256 bit-for-bit across all participating arms:
 
@@ -31,7 +33,7 @@ Medians of 3 interleaved rounds with rotating arm order, pinned to CPU 4 (`tasks
 - `vp8l-dec-1024`: `78d911db3c6301601e985fe396767dc981d475a1b3d76484adc6cbd22f4c8a8d`
 - `bmp-dec-1024`: `1147ddaa8af667a710d6cf35b37c0740d676d42368cc2acdbe498f3d50098b62`
 
-- **GIF decode (repo iOS GIF, 595f):**
+- **GIF decode (published iOS GIF, 595f):**
   - **Alien -O2 (ms):** 392.7
   - **C -O3 (ms):** 428.5
   - **Go stdlib (ms):** 746.2

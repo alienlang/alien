@@ -16,10 +16,32 @@
 ;;;       [--frames-android <dir>] [--timings-android <json>]
 ;;;   build/alien-run --lib-dir lib bench/touch/render_iteration_gif.aln \
 ;;;       [--mp4-ios <file.mp4>] [--mp4-android <file.mp4>] [--ffmpeg <bin>]
+;;;
+;;; The three published captures live on the non-latest docs-assets GitHub release, not in the
+;;; git tree. --check and a bare --combine fetch them into ${TMPDIR:-/tmp}/alien-docs-assets-<uid>/
+;;; (ALIEN_DOCS_ASSETS_DIR names another cache), while rendering writes the cache copies that
+;;; then get uploaded to the release, after which the SHA-256 pins below need updating.
 
 (import result :as res)
 (import sh :as sh)
+(import devtools.docs_assets :as docs)
 (import str :as s)
+
+;; The published iOS capture, fetched and checked against its pin, as ("ok" . path) or a reason
+;; it isn't available. bench/gif_webp/run.aln pins the same file, so update both when it changes.
+(def- published-ios-gif () -> (pair str str) (!io !fs !fs-ro !exec !try)
+  (docs/fetch-docs-asset-status "touch-iteration-ios.gif"
+                    "9ec2b34f46b13898dddfb249aae6e0d40dd627203d7063dfaf08b4009238babf"))
+
+;; The published Android capture, fetched and checked against its pin.
+(def- published-android-gif () -> (pair str str) (!io !fs !fs-ro !exec !try)
+  (docs/fetch-docs-asset-status "touch-iteration-android.gif"
+                    "72fe454a1209b19395e16267019e80eca118e690cf8518ab61fcd2d18f1b11c9"))
+
+;; The published combined capture, fetched and checked against its pin.
+(def- published-combined-gif () -> (pair str str) (!io !fs !fs-ro !exec !try)
+  (docs/fetch-docs-asset-status "touch-iteration-combined.gif"
+                    "c18e71528f64462a43931f56d0edadc60bf07a02bc58c2733869f818eadee1e8"))
 
 ;; Parsed CLI options for the render_iteration_gif.aln driver.
 (struct DriverOpts
@@ -148,7 +170,7 @@
 (def- build-renderer ((root str) (bin str)) -> bool (!io !fs-ro !exec)
   (build-alien-bin root "bench/touch/render_iteration_gif_core.aln" bin))
 
-;; Creates the parent directory of an output GIF (for example docs/assets/showcases/) before any writer runs.
+;; Creates the parent directory of an output GIF (for example the docs-assets cache) before any writer runs.
 (def- ensure-out-dir ((path str)) -> bool !fs
   (sh/mkdir-p (sh/dirname path)))
 
@@ -249,12 +271,9 @@
          (fx= (byte data (fx- (len data) 1)) 59)
          (s/contains data sig))))
 
-;; Verify committed GIFs and timing JSON files under --check mode relative to repo root.
-(def- run-check ((root str)) -> i64 (!io !fs-ro !fs !try)
-  (let* ((ios-g (sh/path-join root "docs/assets/showcases/touch-iteration-ios.gif"))
-         (and-g (sh/path-join root "docs/assets/showcases/touch-iteration-android.gif"))
-         (cmb-g (sh/path-join root "docs/assets/touch-iteration-combined.gif"))
-         (ios-j (sh/path-join root "bench/touch/iteration_timings_ios.json"))
+;; Verify three captures and the timing JSON files, including the combined GIF's freshness tag.
+(def- check-gifs ((root str) (ios-g str) (and-g str) (cmb-g str)) -> i64 (!io !fs-ro !fs !try)
+  (let* ((ios-j (sh/path-join root "bench/touch/iteration_timings_ios.json"))
          (and-j (sh/path-join root "bench/touch/iteration_timings_android.json"))
          (ok-ios-g (valid-gif-p ios-g))
          (ok-and-g (valid-gif-p and-g))
@@ -270,11 +289,36 @@
     (print (cat "android json: " (if ok-and-j "OK" "FAIL")))
     (if (and ok-ios-g ok-and-g ok-cmb-g ok-cmb-f ok-ios-j ok-and-j) 0 1)))
 
+;; Verify the published captures under --check, fetching them from the docs-assets release first.
+;; A host that can't reach the release gets a [SKIP], because a local test run shouldn't fail for
+;; want of a network, while an unsafe cache, a missing release file or bytes that don't match
+;; their pin all still fail. A render checks its own output through check-gifs instead, since the
+;; release still holds the previous captures until the new ones are uploaded.
+(def- run-check ((root str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((ios (published-ios-gif))
+         ;; Ask for all three before deciding, because cached bytes can be checked without a
+         ;; network and an unreachable capture shouldn't hide a tampered one beside it. Any
+         ;; refusal then dominates a skip, whichever order they turned up in.
+         (and-g (published-android-gif))
+         (cmb (published-combined-gif))
+         (status (cond
+                   ((or (equal (car ios) "refused") (equal (car and-g) "refused")
+                        (equal (car cmb) "refused")) "refused")
+                   ((or (equal (car ios) "offline") (equal (car and-g) "offline")
+                        (equal (car cmb) "offline")) "offline")
+                   (t "ok"))))
+    (cond
+      ((equal status "offline")
+       (progn
+         (print "[SKIP] render_iteration_gif --check: the docs-assets release isn't reachable from this host")
+         0))
+      ((not (equal status "ok")) 1)
+      (t (check-gifs root (cdr ios) (cdr and-g) (cdr cmb))))))
+
 ;; Construct default DriverOpts anchored at repo root.
 (def- default-driver-opts ((root str)) -> DriverOpts
   (make-driveropts nil nil nil nil "" "" ""
-    (sh/path-join root "docs/assets/showcases/touch-iteration-ios.gif")
-    (sh/path-join root "docs/assets/showcases/touch-iteration-android.gif")
+    "" ""
     "" "stack" "800" "16" "2" "0" "" "" "" "" ""
     (sh/path-join root "bench/touch/iteration_timings_ios.json")
     (sh/path-join root "bench/touch/iteration_timings_android.json")))
@@ -494,6 +538,7 @@
                    (t-ios str) (t-and str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((sig (timings-signature t-ios t-and)))
     (cond
+      ((fx= (len out-gif) 0) 1)
       ((or (not (sh/file-p top-gif)) (not (sh/file-p bot-gif)))
        (progn (print (cat "[FAIL] missing source GIF(s): " top-gif " / " bot-gif)) 1))
       ((= (len sig) 0)
@@ -544,52 +589,62 @@
 ;; Render requested platform GIFs and automatically refresh the combined README GIF.
 (def- render-all ((root str) (frames-ios str) (t-ios str) (frames-and str) (t-and str))
     -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((ios-g (sh/path-join root "docs/assets/showcases/touch-iteration-ios.gif"))
-         (and-g (sh/path-join root "docs/assets/showcases/touch-iteration-android.gif"))
-         (cmb-g (sh/path-join root "docs/assets/touch-iteration-combined.gif"))
+  (let* ((ios-g (docs/docs-asset-output-path "touch-iteration-ios.gif"))
+         (and-g (docs/docs-asset-output-path "touch-iteration-android.gif"))
+         (cmb-g (docs/docs-asset-output-path "touch-iteration-combined.gif"))
          (ios-j (sh/path-join root "bench/touch/iteration_timings_ios.json"))
          (and-j (sh/path-join root "bench/touch/iteration_timings_android.json"))
          (rendered
-           (sh/with-temp-dir "alien-gif-"
+           (and (fx> (len ios-g) 0) (fx> (len and-g) 0) (fx> (len cmb-g) 0)
+                (sh/with-temp-dir "alien-gif-"
              (lambda (tmp)
                (let* ((bin (sh/path-join tmp "render_iteration_gif_core"))
                       (built (build-renderer root bin))
                       (ok-i
                         (cond
                           ((not built) nil)
-                          ((= (len frames-ios) 0) t)
+                          ((= (len frames-ios) 0) (fx> (len (cdr (published-ios-gif))) 0))
                           (t (and (render-one bin "ios" t-ios frames-ios ios-g)
                                   (sync-timings t-ios ios-j)))))
                       (ok-a
                         (cond
                           ((not built) nil)
-                          ((= (len frames-and) 0) t)
+                          ((= (len frames-and) 0) (fx> (len (cdr (published-android-gif))) 0))
                           (t (and (render-one bin "android" t-and frames-and and-g)
                                   (sync-timings t-and and-j))))))
-                 (and built ok-i ok-a))))))
+                 (and built ok-i ok-a)))))))
     (if (not rendered)
       1
       (let ((comb (run-combine root ios-g and-g cmb-g "2" "0" "stack" "800" "16" nil nil ios-j and-j)))
-        (if (and (= comb 0) (= (run-check root) 0)) 0 1)))))
+        (if (and (= comb 0) (= (check-gifs root ios-g and-g cmb-g) 0)) 0 1)))))
 
 ;; Transcode a 60 FPS studio MP4 side-by-side capture into a 50 FPS high-FPS
-;; README GIF (840x630, 20 ms frame delay, deterministic bayer_scale=5 palette).
-(def- transcode-mp4-gif ((ffmpeg str) (in-mp4 str) (out-gif str)) -> bool (!io !fs !fs-ro !exec)
+;; README GIF (840x630, 20 ms frame delay, deterministic bayer_scale=5 palette). ffmpeg writes an
+;; exclusive temporary file beside the output and the result is renamed into place only when the
+;; output still isn't a link, so -y never follows one into some other file.
+(def- transcode-mp4-gif ((ffmpeg str) (in-mp4 str) (out-gif str)) -> bool (!io !fs !fs-ro !exec !try)
   (if (not (sh/file-p in-mp4))
     (progn
       (print (cat "[FAIL] missing input mp4: " in-mp4))
       nil)
     (let* ((vf "fps=50,scale=840:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle")
-           (argv (list ffmpeg "-y" "-v" "error" "-i" in-mp4 "-vf" vf "-loop" "0" out-gif))
            (_mk (ensure-out-dir out-gif))
-           (res (sh/exec-cmd argv "")))
-      (if (= (at res 0) 0)
-        (progn
-          (print (cat "[OK] transcoded 50 FPS GIF -> " out-gif))
-          t)
-        (progn
-          (print (cat "[FAIL] ffmpeg transcode: " (at res 2)))
-          nil)))))
+           (tmp (sh/mktemp-file (sh/dirname out-gif) "transcode")))
+      (if (not (stringp tmp))
+        (progn (print (cat "[FAIL] ffmpeg transcode: no temporary file beside " out-gif)) nil)
+        (let ((res (sh/exec-cmd (list ffmpeg "-y" "-v" "error" "-i" in-mp4 "-vf" vf "-loop" "0" "-f" "gif" tmp)
+                                "")))
+          (if (and (= (at res 0) 0) (not (sh/symlink-p out-gif)) (sys-rename tmp out-gif))
+            (progn
+              (print (cat "[OK] transcoded 50 FPS GIF -> " out-gif))
+              t)
+            (progn
+              (xa-try (lambda () -> bool (sys-unlink tmp)))
+              (print (cat "[FAIL] ffmpeg transcode: "
+                          (if (fx> (len (s/trim (at res 2))) 0)
+                            (s/trim (at res 2))
+                            (cat "ffmpeg exited " (str (at res 0)) ", or " out-gif " isn't safe to replace"))))
+              nil)))))))
 
 ;; Verify that Pure-Alien bench/touch/render_iteration_video.aln compiles cleanly at -O2.
 (def- check-video-compositor ((root str)) -> bool (!io !fs-ro !fs !exec !try)
@@ -603,25 +658,25 @@
     -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((ff-opt (if (> (len ff-arg) 0) ff-arg (sh/which "ffmpeg")))
          (vid-ok (check-video-compositor root))
-         (ios-g (sh/path-join root "docs/assets/showcases/touch-iteration-ios.gif"))
-         (and-g (sh/path-join root "docs/assets/showcases/touch-iteration-android.gif"))
-         (cmb-g (sh/path-join root "docs/assets/touch-iteration-combined.gif"))
+         (ios-g (docs/docs-asset-output-path "touch-iteration-ios.gif"))
+         (and-g (docs/docs-asset-output-path "touch-iteration-android.gif"))
+         (cmb-g (docs/docs-asset-output-path "touch-iteration-combined.gif"))
          (ios-j (sh/path-join root "bench/touch/iteration_timings_ios.json"))
          (and-j (sh/path-join root "bench/touch/iteration_timings_android.json")))
-    (if (or (null ff-opt) (not vid-ok))
+    (if (or (null ff-opt) (not vid-ok) (fx= (len ios-g) 0) (fx= (len and-g) 0) (fx= (len cmb-g) 0))
       (progn
         (if (null ff-opt) (print "[FAIL] ffmpeg not found (pass --ffmpeg PATH)") nil)
         1)
-      (let* ((ok-i (if (= (len mp4-ios) 0) t
+      (let* ((ok-i (if (= (len mp4-ios) 0) (fx> (len (cdr (published-ios-gif))) 0)
                      (and (transcode-mp4-gif ff-opt mp4-ios ios-g)
                           (sync-timings t-ios ios-j))))
-             (ok-a (if (= (len mp4-and) 0) t
+             (ok-a (if (= (len mp4-and) 0) (fx> (len (cdr (published-android-gif))) 0)
                      (and (transcode-mp4-gif ff-opt mp4-and and-g)
                           (sync-timings t-and and-j)))))
         (if (not (and ok-i ok-a))
           1
           (let ((comb (run-combine root ios-g and-g cmb-g "2" "0" "stack" "800" "16" nil nil ios-j and-j)))
-            (if (and (= comb 0) (= (run-check root) 0)) 0 1)))))))
+            (if (and (= comb 0) (= (check-gifs root ios-g and-g cmb-g) 0)) 0 1)))))))
 
 ;; CLI entry point: strictly parses args, then verifies GIFs under --check, combines, or re-renders platforms.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
@@ -629,13 +684,21 @@
     (match (parse-driver-cli (cdr (sys-argv)) (default-driver-opts root))
       ((res/Err e) (progn (print-err e) 2))
       ((res/Ok o)
-       (let ((cmb-out (if (> (len (driveropts-out-gif o)) 0)
-                        (driveropts-out-gif o)
-                        (sh/path-join root "docs/assets/touch-iteration-combined.gif"))))
+       (let* ((cmb-out (cond
+                         ((> (len (driveropts-out-gif o)) 0) (driveropts-out-gif o))
+                         ((driveropts-do-combine o) (docs/docs-asset-output-path "touch-iteration-combined.gif"))
+                         (t "")))
+              ;; A bare --combine works on the published captures; explicit paths are used as given.
+              (top-gif (if (and (driveropts-do-combine o) (= (len (driveropts-top-gif o)) 0))
+                         (cdr (published-ios-gif))
+                         (driveropts-top-gif o)))
+              (bot-gif (if (and (driveropts-do-combine o) (= (len (driveropts-bot-gif o)) 0))
+                         (cdr (published-android-gif))
+                         (driveropts-bot-gif o))))
          (cond
            ((driveropts-check-only o) (run-check root))
            ((driveropts-do-combine o)
-            (run-combine root (driveropts-top-gif o) (driveropts-bot-gif o) cmb-out
+            (run-combine root top-gif bot-gif cmb-out
                          (driveropts-step o) (driveropts-diff-tol o) (driveropts-layout o)
                          (driveropts-width o) (driveropts-gap o)
                          (driveropts-explicit-w o) (driveropts-explicit-g o)

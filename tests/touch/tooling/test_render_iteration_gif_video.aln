@@ -5,9 +5,10 @@
 ;;;      fill-round-rect! exact circular corners, 5x7 font, area & bilinear
 ;;;      resamplers, touch rings, averaged histogram + exact 24-bit palette
 ;;;      quantization, and parse-f64-strict scientific notation
-;;;   1. render_iteration_gif.aln --check exits 0
+;;;   1. render_iteration_gif.aln --check exits 0 on a named docs-assets cache
 ;;;   2. Live --combine in BOTH --layout stack (800x1216) and --layout 3pane (968x620)
-;;;      on real committed docs/assets/showcases/touch-iteration-{ios,android}.gif with
+;;;      on synthetic 2-frame 280x210 captures rendered under tmp (the published captures are
+;;;      multi-megabyte files on the docs-assets release), with exact digests, the
 ;;;      ALIENTOUCH_SIG: comment and lib/image_mods/gif round-trip decode
 ;;;   3. Live --platform ios and --platform android rendering from synthetic PNGs
 ;;;      generated via lib/image_mods/png + timing JSONs -> valid 860x700 GIF89a round-trip

@@ -2,6 +2,7 @@
 ;;; Head-to-head pinned, interleaved, SHA-256-verified benchmark for GIF89a, VP8L WebP, and BMP24/32.
 ;;; Usage: ./bench/gif_webp/run.aln <scratch-dir> [cpu] [rounds]
 (import sh :as sh)
+(import devtools.docs_assets :as docs)
 (import str :as s)
 (import bench :as stat)
 (import san_probe :as sp)
@@ -156,7 +157,7 @@
       (print "")
       (print "| Workload | Alien -O2 (ms) | C -O3 (ms) | Go stdlib (ms) | Node V8 (ms) | Python 3 (ms) |")
       (print "| --- | ---: | ---: | ---: | ---: | ---: |")
-      (print-row out "GIF decode (repo iOS GIF)" "gif-dec-ios")
+      (print-row out "GIF decode (release iOS GIF)" "gif-dec-ios")
       (print-row out "GIF decode (60f 512x512)" "gif-dec-60")
       (print-row out "GIF encode (512x512)" "gif-enc-512")
       (print-row out "VP8L encode (512x512)" "vp8l-enc-512")
@@ -166,8 +167,10 @@
       0)))
 
 ;; Builds all arms, generates fixtures, runs optional C ASan+UBSan verification, then benchmarks.
+;; The iOS capture it decodes comes from the docs-assets release cache, because the multi-megabyte
+;; showcase GIFs no longer sit in the git tree.
 (def- build-and-run ((dir str) (cpu str) (nrounds i64) (alien str) (gcc str) (go str) (node str)
-                     (python str) (taskset str) (sha str) (uptime str)) -> i64 (!io !fs !exec)
+                     (python str) (taskset str) (sha str) (uptime str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((aa (sh/path-join dir "alien-arm"))
          (cc (sh/path-join dir "c-arm"))
          (cc-san (sh/path-join dir "c-arm-san"))
@@ -175,7 +178,14 @@
          (go-env (list (cons "GOCACHE" (sh/path-join dir "gocache")) (cons "GOPATH" (sh/path-join dir "gopath"))))
          (san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
     (step nil nil (list "/bin/mkdir" "-p" dir))
-    (step nil nil (list "/bin/cp" "-f" "docs/assets/showcases/touch-iteration-ios.gif" (sh/path-join dir "ios.gif")))
+    (let* ((ios (docs/fetch-docs-asset "touch-iteration-ios.gif"
+                                  "9ec2b34f46b13898dddfb249aae6e0d40dd627203d7063dfaf08b4009238babf"))
+           ;; write-atomic rather than cp, since cp would happily write through a link planted in the
+           ;; caller's scratch directory.
+           (raw (if (fx> (len ios) 0) (sh/read-file-or ios nil) nil)))
+      (if (and (stringp raw) (sh/write-atomic (sh/path-join dir "ios.gif") raw 420))
+        nil
+        (error "bench/gif_webp: the iOS capture is unavailable")))
     (step nil nil (list alien "-O2" "--strict-types" "--caps" "io,fs" "--lib-dir" "lib"
                         "--file" "bench/gif_webp/alien_arm.aln" "--bin" aa))
     (step nil nil (list aa "--call" "main" "--args" (str (list dir "gen" "gen"))))
@@ -192,7 +202,7 @@
     (measure (make-tools aa cc gg node python taskset sha uptime) dir cpu nrounds)))
 
 ;; Parses CLI arguments (<scratch-dir> [cpu] [rounds]) and validates all required benchmark tools.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (dir (if (pairp args) (car args) nil))
          (cpu (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) "0"))

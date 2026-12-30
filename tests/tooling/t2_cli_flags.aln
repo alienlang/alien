@@ -7,6 +7,9 @@
 (import fs_safe :as fs)
 (import sjson :as j)
 (import crypto :as cr)
+(import result :as res)
+(import image :as img)
+(import gif :as gif)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec
@@ -2704,6 +2707,143 @@
 (def- run-tools-script ((alien-run str) (env-base (list any)) (sc str) (args (list str))) -> (vec any) !exec
   (sh/exec-env env-base (append (list alien-run "--lib-dir" "lib" sc) args) ""))
 
+;; Fill one 280x210 RGBA capture frame with 40x42 colour blocks, so the encoded GIF stays under 10 KB.
+(def- fill-capture-loop ((i i64) (n i64) (seed i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((bx (fx/ (fxmod i 280) 40)) (by (fx/ (fx/ i 280) 42)) (o (fxshl i 2))
+           (r (fxand (fx+ seed (fx+ (fx* bx 19) (fx* by 7))) 255))
+           (g (fxand (fx+ (fx* seed 3) (fx+ (fx* bx 5) (fx* by 23))) 255))
+           (b (fxand (fx+ (fx* seed 7) (fx+ (fx* bx 11) (fx* by 13))) 255))
+           ((b1 !u8-vec) (u8-vec-set out o r))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ o 1) g))
+           ((b3 !u8-vec) (u8-vec-set b2 (fx+ o 2) b)))
+      (fill-capture-loop (fx+ i 1) n seed (u8-vec-set b3 (fx+ o 3) 255)))))
+
+;; Write a 2-frame synthetic capture GIF. The published AlienTouch captures are multi-megabyte
+;; files on the docs-assets release, so this group renders its own inputs under the scratch
+;; directory and never needs the network or a cache.
+(def- write-capture-gif ((path str) (seed-a i64) (seed-b i64) (delays (list i64))) -> bool !fs
+  (let ((frame (lambda ((seed i64)) -> (res/Result img/Image str)
+                 (img/image-make 280 210 4 8
+                                 (fill-capture-loop 0 (fx* 280 210) seed
+                                                    (u8-vec-make (fx* (fx* 280 210) 4) 0))))))
+    (match (funcall frame seed-a)
+      ((res/Err _) nil)
+      ((res/Ok a)
+       (match (funcall frame seed-b)
+         ((res/Err _) nil)
+         ((res/Ok b)
+          (match (gif/gif-encode-anim (list a b) delays 0)
+            ((res/Err _) nil)
+            ((res/Ok bs) (and (fx< (len bs) 10240) (progn (write-file path bs) t))))))))))
+
+;; The docs-assets cache refuses every foreign-controlled path a shared /tmp invites, and it
+;; fails closed instead of throwing on one it can't read. Each case runs the shipped module in
+;; its own process, because the cache location comes from the environment.
+(def- run-docs-assets-safety ((alien-run str) (tdir str) (env-base (list any))) -> bool (!io !fs !exec !try)
+  (let* ((dir (sh/path-join tdir "docs-assets-safety"))
+         (_ (sh/mkdir-p dir))
+         (probe (sh/path-join dir "probe.aln"))
+         (_ (write-file probe
+              (cat "(import devtools.docs_assets :as docs)\n"
+                   "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)\n"
+                   "  (let* ((a (cdr (sys-argv))) (mode (nth 0 a)) (name (nth 1 a))\n"
+                   "         (p (if (equal mode \"output\") (docs/docs-asset-output-path name)\n"
+                   "              (docs/fetch-docs-asset name (nth 2 a)))))\n"
+                   "    (progn (print (cat \"PATH=\" p)) (if (fx> (len p) 0) 0 1))))\n")))
+         (install (sh/path-join dir "install.aln"))
+         (_ (write-file install
+              (cat "(import devtools.docs_assets :as docs)\n"
+                   "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)\n"
+                   "  (let* ((a (cdr (sys-argv)))\n"
+                   "         (p (docs/install-verified-download \"a.gif\" (nth 0 a) (nth 1 a) (nth 2 a))))\n"
+                   "    (if (fx> (len p) 0) 0 1)))\n")))
+         (want (cr/sha256-hex "GIF89a-synthetic"))
+         (run (lambda (env args)
+                (sh/exec-env (append env-base env)
+                             (append (list alien-run "--no-cache" "--lib-dir" "lib" probe) args) "")))
+         ;; A safe caller-named directory, the same directory reached through a link with a
+         ;; trailing slash, a linked file inside a safe directory, and one anyone can write to.
+         (_s (sh/exec-cmd (list "/bin/sh" "-c"
+              (cat "set -eu; d=$1; mkdir -p \"$d/safe\" \"$d/linked\" \"$d/open\" \"$d/unreadable\"; "
+                   "printf GIF89a-synthetic > \"$d/safe/a.gif\"; printf VICTIM > \"$d/victim\"; "
+                   "ln -s \"$d/safe\" \"$d/dir-link\"; ln -s \"$d/victim\" \"$d/linked/a.gif\"; "
+                   "printf GIF89a-synthetic > \"$d/open/a.gif\"; chmod 777 \"$d/open\"; "
+                   "printf GIF89a-synthetic > \"$d/unreadable/a.gif\"; chmod 000 \"$d/unreadable/a.gif\"")
+              "sh" dir) ""))
+         (ok-hit (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/safe"))) (list "fetch" "a.gif" want)))
+         (r-dirlink (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/dir-link/"))) (list "fetch" "a.gif" want)))
+         (r-filelink (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/linked"))) (list "fetch" "a.gif" want)))
+         (r-open (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/open"))) (list "fetch" "a.gif" want)))
+         (r-unread (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/unreadable"))) (list "fetch" "a.gif" want)))
+         (r-outlink (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/linked"))) (list "output" "a.gif")))
+         ;; The shared cache is stricter: a directory this user owns but others can read is still
+         ;; refused, and one the module creates itself is private.
+         (uid (s/trim (at (sh/exec-cmd (list "id" "-u") "") 1)))
+         (_s2 (sh/exec-cmd (list "/bin/sh" "-c"
+              (cat "set -eu; d=$1; u=$2; mkdir -p \"$d/public/alien-docs-assets-$u\" \"$d/fresh\"; "
+                   "printf GIF89a-synthetic > \"$d/public/alien-docs-assets-$u/a.gif\"; "
+                   "chmod 755 \"$d/public/alien-docs-assets-$u\"")
+              "sh" dir uid) ""))
+         (r-public (run (list (cons "TMPDIR" (cat dir "/public")) (cons "ALIEN_DOCS_ASSETS_DIR" nil)) (list "fetch" "a.gif" want)))
+         (r-fresh (run (list (cons "TMPDIR" (cat dir "/fresh")) (cons "ALIEN_DOCS_ASSETS_DIR" nil)) (list "output" "a.gif")))
+         (fresh-dir (cat dir "/fresh/alien-docs-assets-" uid))
+         (fresh-mode (let ((st (sys-lstat fresh-dir))) (if (null st) 0 (fxand (nth 2 st) 511))))
+         ;; The digest rules a download goes through, driven directly because a test has no
+         ;; network: a mismatch keeps the cached copy, a match renames over it, and a link at
+         ;; the destination is refused even when the bytes are right.
+         (_s3 (sh/exec-cmd (list "/bin/sh" "-c"
+              (cat "set -eu; d=$1; printf OLD > \"$d/safe/b.gif\"; printf WRONG > \"$d/safe/tmp1\"; "
+                   "printf GIF89a-synthetic > \"$d/safe/tmp2\"; printf GIF89a-synthetic > \"$d/safe/tmp3\"")
+              "sh" dir) ""))
+         (inst (lambda (tmp dst)
+                 (sh/exec-env env-base (list alien-run "--no-cache" "--lib-dir" "lib" install tmp dst want) "")))
+         (r-mismatch (inst (cat dir "/safe/tmp1") (cat dir "/safe/b.gif")))
+         (kept (read-file (cat dir "/safe/b.gif")))
+         (r-match (inst (cat dir "/safe/tmp2") (cat dir "/safe/b.gif")))
+         (r-instlink (inst (cat dir "/safe/tmp3") (cat dir "/linked/a.gif")))
+         (r-missing (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/safe"))) (list "fetch" "missing.gif" want)))
+         ;; Dot components can't disguise a link either, and a private leaf below a directory
+         ;; anybody can write to isn't usable, while an unsearchable ancestor fails cleanly.
+         (_s4 (sh/exec-cmd (list "/bin/sh" "-c"
+              (cat "set -eu; d=$1; mkdir -p \"$d/swap/cache\" \"$d/sticky/cache\" \"$d/locked/sub\"; "
+                   "printf GIF89a-synthetic > \"$d/swap/cache/a.gif\"; chmod 700 \"$d/swap/cache\"; chmod 777 \"$d/swap\"; "
+                   "printf GIF89a-synthetic > \"$d/sticky/cache/a.gif\"; chmod 700 \"$d/sticky/cache\"; chmod 1777 \"$d/sticky\"; "
+                   "chmod 000 \"$d/locked\"")
+              "sh" dir) ""))
+         (r-dot (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/dir-link/."))) (list "fetch" "a.gif" want)))
+         (r-dot2 (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/dir-link/./"))) (list "fetch" "a.gif" want)))
+         (r-up (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/dir-link/../safe"))) (list "fetch" "a.gif" want)))
+         (r-swap (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/swap/cache"))) (list "fetch" "a.gif" want)))
+         (r-sticky (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/sticky/cache"))) (list "fetch" "a.gif" want)))
+         (r-locked (run (list (cons "ALIEN_DOCS_ASSETS_DIR" (cat dir "/locked/sub/assets"))) (list "fetch" "a.gif" want)))
+         (_u (sh/exec-cmd (list "/bin/sh" "-c" "chmod 755 \"$1/locked\" \"$1/swap\"; chmod 755 \"$1/sticky\"" "sh" dir) "")))
+    (and (fx= (at _s 0) 0) (fx= (at _s2 0) 0)
+         (fx= (at ok-hit 0) 0) (s/contains (at ok-hit 1) (cat dir "/safe/a.gif"))
+         (fx= (at r-dirlink 0) 1) (fx= (at r-filelink 0) 1) (fx= (at r-open 0) 1)
+         ;; Root reads a mode-000 file whatever the bits say, so that case only binds other users.
+         (or (root-user-p) (and (fx= (at r-unread 0) 1)
+                                 (s/contains (at r-unread 2) "[FAIL] docs asset")
+                                 (not (s/contains (at r-unread 2) "Backtrace"))))
+         (fx= (at r-outlink 0) 1) (equal (read-file (cat dir "/victim")) "VICTIM")
+         (fx= (at r-public 0) 1)
+         (fx= (at r-fresh 0) 0) (fx= fresh-mode 448)
+         (fx= (at _s3 0) 0) (fx= (at r-mismatch 0) 1) (equal kept "OLD")
+         (fx= (at r-match 0) 0) (equal (read-file (cat dir "/safe/b.gif")) "GIF89a-synthetic")
+         (not (sh/file-p (cat dir "/safe/tmp2")))
+         (fx= (at r-instlink 0) 1) (equal (read-file (cat dir "/victim")) "VICTIM")
+         ;; A named directory missing a file is an error, never a download into the caller's tree.
+         (fx= (at r-missing 0) 1) (not (sh/file-p (cat dir "/safe/missing.gif")))
+         (fx= (at _s4 0) 0) (fx= (at r-dot 0) 1) (fx= (at r-dot2 0) 1)
+         ;; A dot-dot is refused outright, since collapsing one lexically across a link would
+         ;; name a different directory from the one the system would have reached.
+         (fx= (at r-up 0) 1)
+         (fx= (at r-swap 0) 1) (fx= (at r-sticky 0) 0)
+         (or (root-user-p) (and (fx= (at r-locked 0) 1)
+                                 (s/contains (at r-locked 2) "[FAIL] docs asset")
+                                 (not (s/contains (at r-locked 2) "Backtrace")))))))
+
 ;; Write-mode chart regeneration into scratch --roots with NO docs/assets/ at all: update-bench-docs and EACH standalone
 ;; generator (embedded, AWFY, OTel, Rattle, AlienTrain, Touch clean AOT, RecSys) runs in its own clean input-only root and
 ;; must create every output parent itself, emit exactly its expected output set, and byte-match the committed files; the
@@ -2758,15 +2898,22 @@
                (list "bench/ml/results/results_a100_recsys.json")
                (list "docs/assets/bench/ml/recsys/ml-recsys-1-light.svg" "docs/assets/bench/ml/recsys/ml-recsys-1-dark.svg" "docs/assets/bench/ml/recsys/ml-recsys-2-light.svg" "docs/assets/bench/ml/recsys/ml-recsys-2-dark.svg" "docs/assets/bench/ml/recsys/ml-recsys-3-light.svg" "docs/assets/bench/ml/recsys/ml-recsys-3-dark.svg" "docs/assets/bench/ml/recsys/ml-recsys-4-light.svg" "docs/assets/bench/ml/recsys/ml-recsys-4-dark.svg")))
          (gif-out (sh/path-join tdir "fresh-gif/docs/assets/showcases/touch-iteration-combined.gif"))
+         (gif-ios (sh/path-join tdir "capture_ios.gif"))
+         (gif-and (sh/path-join tdir "capture_android.gif"))
+         (ok-cap (and (write-capture-gif gif-ios 20 120 (list 400 400))
+                      (write-capture-gif gif-and 60 180 (list 10 790))))
          (r-gif (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "bench/touch/render_iteration_gif.aln" "--combine"
-                                            "--top" "docs/assets/showcases/touch-iteration-ios.gif"
-                                            "--bottom" "docs/assets/showcases/touch-iteration-android.gif"
-                                            "--out" gif-out) "")))
+                                            "--top" gif-ios "--bottom" gif-and
+                                            "--out" gif-out) ""))
+         (gif-raw (sh/read-file-or gif-out ""))
+         (ok-cache (run-docs-assets-safety alien-run tdir env-base)))
     (chk (and made (fx= (at r-wipe 0) 0) (fx= (at r-ubd 0) 0) (fx= (len ubd-want) 140) ubd-ok
               (not neg-stray) (not neg-mut) (not neg-del) restored empty-ok (not neg-locked) (not (sh/dir-p locked))
               g1 g2 g3 g4 g5 g6 g7
-              (fx= (at r-gif 0) 0) (fx> (len (sh/read-file-or gif-out "")) 0))
-         "write-mode update-bench-docs, each standalone chart generator, and the Touch GIF combiner create their docs/assets/ output dirs in clean --roots" fail)))
+              ok-cap (fx= (at r-gif 0) 0) (fx> (len gif-raw) 10240)
+              (s/starts-with gif-raw "GIF89a") (fx= (byte gif-raw (fx- (len gif-raw) 1)) 59)
+              (s/contains gif-raw "ALIENTOUCH_SIG:") ok-cache)
+         "write-mode update-bench-docs, each standalone chart generator, and the Touch GIF combiner create their docs/assets/ output dirs in clean --roots, and the docs-assets cache refuses linked, open and unreadable paths" fail)))
 
 ;; Stages inputs into a brand-new input-only root d (no docs/assets/), runs one standalone generator in write mode, and
 ;; returns t when it exits 0 and docs/assets/ holds EXACTLY the expected files, each byte-matching its committed copy.

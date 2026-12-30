@@ -1,9 +1,9 @@
-;;; Live bidirectional Go image/gif differential oracle (real repo GIFs + Alien-encoded animations).
+;;; Live bidirectional Go image/gif differential oracle over synthetic captures and Alien-encoded animations.
 ;;; Gracefully emits [SKIP] and GIF_ORACLE_SKIP when the optional Go toolchain is absent.
 (import gif_oracle_mods.runtime :only (run-oracle))
 
-;; Runs the full live Go bidirectional oracle including both real repository GIF animations.
-(def main () -> str (!io !fs !exec) (run-oracle t))
+;; Runs the full live Go bidirectional oracle, including both synthetic capture animations.
+(def main () -> str (!io !fs !exec !try) (run-oracle t))
 
 ;; Runs the synthetic bidirectional Go oracle (used for fast AArch64 emulation verification).
-(def main-fast () -> str (!io !fs !exec) (run-oracle nil))
+(def main-fast () -> str (!io !fs !exec !try) (run-oracle nil))

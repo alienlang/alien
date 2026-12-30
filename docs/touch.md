@@ -47,7 +47,7 @@ AlienTouch compiles one pure `--strict-types` `.aln` UI codebase onto authentic 
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch/touch-clean-aot-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch/touch-clean-aot-light.svg"><img src="assets/bench/touch/touch-clean-aot-light.svg" alt="AlienTouch Clean AOT Compile Time and Binary Size" width="390"></picture>
 </p>
 
-![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](assets/touch-iteration-combined.gif)
+![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](https://github.com/alienlang/alien/releases/download/docs-assets/touch-iteration-combined.gif)
 
 *50 FPS side-by-side live captures (`AlienPic` vs `SwiftPic` on iOS 26.2 and `NativePic` on Android 15); see [Live Capture Pipeline](#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline) below for full per-platform breakdowns and reproduction commands.*
 
@@ -373,11 +373,11 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 2. GPU pinch-to-zoom (`1.0x -> 2.4x`), pan, and double-tap heart burst animation.
 3. A 1-line live Native Light -> Native Dark hot reload mid-zoom preserving scroll, zoom, and like state.
 
-![AlienPic vs Native SwiftUI (iOS 26.2): 50 FPS Live Capture](assets/showcases/touch-iteration-ios.gif)
+![AlienPic vs Native SwiftUI (iOS 26.2): 50 FPS Live Capture](https://github.com/alienlang/alien/releases/download/docs-assets/touch-iteration-ios.gif)
 
 *Matched 50 FPS live capture (`AlienPic` vs `SwiftPic` on Apple Silicon M1 iOS 26.2: `9.1 ms` vs `3.02 s` SwiftUI); newer M4 Pro runs below measure `5.58 ms` reload (`0.21 ms` scroll, `0.024 ms` touch).*
 
-![AlienPic vs Native Android 15: 50 FPS Live Capture](assets/showcases/touch-iteration-android.gif)
+![AlienPic vs Native Android 15: 50 FPS Live Capture](https://github.com/alienlang/alien/releases/download/docs-assets/touch-iteration-android.gif)
 
 **Headline live-capture results (60 FPS continuous capture):**
 
