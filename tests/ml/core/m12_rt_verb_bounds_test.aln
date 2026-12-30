@@ -19,7 +19,7 @@
 (import sh :as sh)
 (import testkit :as tk)
 (import result :as r)
-(import ml.runtime_build :as rb)
+(import ml.runtime :as rt)
 (import ml.runtime_bulk :as bulk)
 (import ml_core_pure_helpers :only (check))
 
@@ -268,7 +268,7 @@
         (override (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
     (if (and (not asan) (fx> (len override) 0))
       override
-      (let ((b (rb/build-daemon "." asan)))
+      (let ((b (rt/rt-build-daemon "." asan)))
         (cond
           ((eq (car b) 'ok) (str (cdr b)))
           ((or (eq (car b) 'no-cc) (eq (car b) 'no-sanitizer))

@@ -6,8 +6,9 @@
 ;;; compiler-rt (the system clang on many hosts) or a stale ALIEN_ML_SAN_CC turned gates that used to [SKIP], fall
 ;;; back to a plain build, or pass with the old clang into hard failures: m12_bh10 gate 5 ("'sanitizer/asan_interface.h'
 ;;; file not found"), m10_infer_perf gate 9b, the m9_q4_bitident_r14 clang builds, the m8_bug_swarm_r1 [6/6] runtime
-;;; suites, the m10_shm_ipc TSan ring stress, m10_ml_pool_stress gates 2 and 3, the m9_c11cuda_r13 ASan/TSan daemons
-;;; and m7_mixed_prec gate M7-2b. ml.runtime_build san-cc-for now probes each candidate (compile, link and run
+;;; suites, the TSan ring stress now in m10_shm_ring_legacy_c_test.aln, gates 2 and 3 now in
+;;; m10_ml_pool_legacy_c_test.aln, the m9_c11cuda_r13 ASan/TSan daemons and m7_mixed_prec gate M7-2b.
+;;; ml.runtime_build san-cc-for now probes each candidate (compile, link and run
 ;;; with the gate's own flags) and those gates report [SKIP] or build plainly when no candidate works.
 ;;;
 ;;; R77 (review of R75): san-cc-for reused one fixed probe binary path and never removed it, so a second call in the

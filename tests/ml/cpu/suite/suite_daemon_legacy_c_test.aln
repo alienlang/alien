@@ -1,0 +1,43 @@
+;;; tests/ml/cpu/suite/suite_daemon_legacy_c_test.aln -- The m18 daemon-cache
+;;; check for the legacy C runtime, split from suite_runner_test.aln.
+;;;
+;;; This check writes a stub daemon with the legacy builder's source-hash
+;;; sidecar, so it ends with the C runtime and its cache. The runner planning,
+;;; stub-repository, and process-lifetime checks that stay are in
+;;; suite_runner_test.aln.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir tests/ml tests/ml/cpu/suite/suite_daemon_legacy_c_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as build)
+
+;; Stop with an error unless got is what want says.
+(def- check ((name str) (got any) (want any)) -> bool
+  (if (equal got want) t (error (cat name ": " (format-sexp got) " instead of " (format-sexp want)))))
+
+;; The real m18 starts the daemon in the folder that run_ml_tests.aln names, when that fits the sources. Here it is a script that
+;; notes its start and ends. ALIEN_ML_SAN_CC names a file that does not exist, which must not matter.
+(def- daemon-checks ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bin (sh/path-join dir "alien-ml-rt")) (log (sh/path-join dir "log")) (body (cat "#!/bin/sh\necho started >>'" log "'\nexit 1\n"))
+         (_1 (write-file bin body)) (_2 (sh/exec-cmd (list "chmod" "755" bin) ""))
+         (_3 (write-file (cat bin ".rt_src.sha256") (cat (build/compute-rt-src-hash "." "ext/ml" nil t t t) ":" (s/bytes-to-hex (sha256 body)) "\n")))
+         (r (sh/exec-env (list (cons "ALIEN_ML_RT_DIR" dir) (cons "ALIEN_ML_SAN_CC" (sh/path-join dir "none")) (cons "ALIEN_ML_RT_BIN" nil)
+                               (cons "ALIEN_ML_NO_GEN_PTX" nil) (cons "ALIEN_ML_NO_GEN_SPIRV" nil) (cons "ALIEN_ML_NO_GEN_MSL" nil))
+              (list "build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" "tests/ml" "--file" "tests/ml/cpu/m18_qdecode_bf16_fast_test.aln"
+                    "--run" "main") "")))
+    (if (s/contains (at r 1) "[SKIP-SUITE]")
+      (progn (print "[SKIP] the daemon that m18 starts: m18 does not run on this CPU") t)
+      (progn
+        (check (cat "daemon that m18 starts, after it said " (at r 1) (at r 2)) (sh/read-file-or log "") "started\n")
+        (print "[PASS] m18 starts the daemon of its run")))))
+
+
+;; Entry point for the legacy daemon-cache check.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (check "run from the repo root (ext/ml/alien_ml_rt.c not found)"
+         (sh/file-p "ext/ml/alien_ml_rt.c") t)
+  (sh/with-temp-dir "ml-suite" (lambda (dir) (daemon-checks dir)))
+  (print "ML_SUITE_DAEMON_LEGACY_C_OK")
+  0)

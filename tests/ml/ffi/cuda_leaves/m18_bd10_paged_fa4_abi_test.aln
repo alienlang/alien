@@ -82,6 +82,8 @@
 ;; Builds and runs the Alien mock-CUDA adapter test under Clang trapping UBSan and Valgrind.
 (def- run-all! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((ldir (sh/path-join tmp "ov"))
+         (_rt (chk! "run from the repo root (ext/ml/alien_ml_rt.c not found)"
+                    (sh/file-p "ext/ml/alien_ml_rt.c")))
          (_mk (sh/mkdir-p ldir))
          (ov (rb/emit-ptx-overlays-into "." ldir "ptx"))
          (_ovk (chk! (cat "emit-ptx-overlays-into failed: " (str (cdr ov))) (eq (car ov) 'ok)))

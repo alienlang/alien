@@ -1,6 +1,7 @@
 ;;; tests/ml/cpu/suite/suite_runner_test.aln -- Checks how run_ml_tests.aln plans a run, what it starts, and that it leaves
-;;; nothing running. For that it runs run_ml_tests.aln itself in a repository of stubs. The only real suite that it starts is
-;;; m18, which gets a stub for its daemon and ends there.
+;;; nothing running. For that it runs run_ml_tests.aln itself in a repository of stubs, and it
+;;; starts no real suite. The check that gave m18 a stub daemon by faking the legacy C daemon
+;;; cache lives in suite_daemon_legacy_c_test.aln and ends with the C runtime.
 ;;;
 ;;; Run from the repository root:
 ;;;   build/alien-run --lib-dir lib --lib-dir tests/ml tests/ml/cpu/suite/suite_runner_test.aln
@@ -10,7 +11,6 @@
 (import cpu.suite.schedule :as sched)
 (import cpu.suite.limits :as limits)
 (import cpu.suite.session :as session)
-(import ml.runtime_build :as build)
 
 ;; Stop with an error unless got is what want says.
 (def- check ((name str) (got any) (want any)) -> bool
@@ -68,22 +68,6 @@
       (list "m3a" "pure_gpu_b" "pure_gpu_z" "m1a" "pure_gpu_t" "serve_a" "m1b" "m2b" "m3b" "m0_f"))
     (check "one section for the parts" (sched/join-pure-gpu secs (list "pure_gpu_b" "pure_gpu_t" "pure_gpu_z"))
       (list "pure_gpu" "m0_f" "m3b" "m2b" "m1a" "m3a" "serve_a" "m1b"))))
-
-;; The real m18 starts the daemon in the folder that run_ml_tests.aln names, when that fits the sources. Here it is a script that
-;; notes its start and ends. ALIEN_ML_SAN_CC names a file that does not exist, which must not matter.
-(def- daemon-checks ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((bin (sh/path-join dir "alien-ml-rt")) (log (sh/path-join dir "log")) (body (cat "#!/bin/sh\necho started >>'" log "'\nexit 1\n"))
-         (_1 (write-file bin body)) (_2 (sh/exec-cmd (list "chmod" "755" bin) ""))
-         (_3 (write-file (cat bin ".rt_src.sha256") (cat (build/compute-rt-src-hash "." "ext/ml" nil t t t) ":" (s/bytes-to-hex (sha256 body)) "\n")))
-         (r (sh/exec-env (list (cons "ALIEN_ML_RT_DIR" dir) (cons "ALIEN_ML_SAN_CC" (sh/path-join dir "none")) (cons "ALIEN_ML_RT_BIN" nil)
-                               (cons "ALIEN_ML_NO_GEN_PTX" nil) (cons "ALIEN_ML_NO_GEN_SPIRV" nil) (cons "ALIEN_ML_NO_GEN_MSL" nil))
-              (list "build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" "tests/ml" "--file" "tests/ml/cpu/m18_qdecode_bf16_fast_test.aln"
-                    "--run" "main") "")))
-    (if (s/contains (at r 1) "[SKIP-SUITE]")
-      (progn (print "[SKIP] the daemon that m18 starts: m18 does not run on this CPU") t)
-      (progn
-        (check (cat "daemon that m18 starts, after it said " (at r 1) (at r 2)) (sh/read-file-or log "") "started\n")
-        (print "[PASS] m18 starts the daemon of its run")))))
 
 ;;; ---- run_ml_tests.aln in a repository of stubs ----
 
@@ -158,8 +142,9 @@
       "m64_cpu_opt_hot_batch18_test*2 m65_cpu_opt_hot_batch19_test*2 m66_cpu_opt_hot_batch20_test*2"
       "m67_cpu_opt_hot_batch21_test*2 m68_hstu_aliens_test m6_cuda_cert_test m70_pr1_istft_aliens_test"
       "m71_aarch64_ml_parity_test m9_cgraph_ptx_audit_test m9_cudagraph_r12_test ml_deferred_ops ml_num_cast_test*2"
-      "ptx_emit_cabi_test pure_aln_gpu_bridge_test pure_aln_gpu_sm90a_bridge_test suite_runner_test"
-      "test_h100_infer_pure_aln_cert test_h100_oss_frameworks_pure_aln_cert test_h100_w4a16_pure_aln_cert test_pure_aln")
+      "ptx_emit_cabi_test pure_aln_gpu_bridge_test pure_aln_gpu_sm90a_bridge_test"
+      "suite_daemon_legacy_c_test suite_runner_test test_h100_infer_pure_aln_cert"
+      "test_h100_oss_frameworks_pure_aln_cert test_h100_w4a16_pure_aln_cert test_pure_aln")
     " ")))
 
 ;; The entries of want that ran has less often than they say.
@@ -673,7 +658,6 @@
   (limit-checks)
   (plan-checks)
   (print "[PASS] CPU and memory limits, and plans")
-  (sh/with-temp-dir "ml-suite" (lambda (dir) (daemon-checks dir)))
   (sh/with-temp-dir "ml-suite"
     (lambda (dir)
       (let* ((root (or (sh/cwd) "."))

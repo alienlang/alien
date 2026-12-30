@@ -12,7 +12,6 @@
 (import ml.nn :as nn)
 (import ml.optim :as opt)
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
 (import ml.exec_rt :as ex)
 (import ml.dist :as dist)
 (import ml.ann :as ann)
@@ -781,6 +780,23 @@
     (assert-true "duplicate-vector mutant: kvq_reduce_f32 rejected" (not (pa-reduce-ok (pa-dup-mutant kf) nil)))
     (assert-true "wrong-row mutant (row operand = 0): kvq_reduce_bf16 rejected" (not (pa-reduce-ok (pa-mutant kh "zero") t)))))
 
+;; Emits one retained PTX overlay family with ext/ml/kernels/emit_ml_ptx.aln into a private
+;; directory and returns that directory. This suite reads only the emitted header, so it
+;; runs the emitter itself rather than the runtime builder, which would also build the
+;; legacy leaf objects that a daemon link needs.
+(def- emit-overlay! ((only str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/mktemp-dir "m12-bh9-ptx-"))
+         (_d (assert-true "mktemp-dir for PTX overlay" (stringp dir)))
+         (env-ar (sh/getenv-or "ALIEN_RUN" ""))
+         (ar (if (and (fx> (len env-ar) 0) (sh/exec-p env-ar)) env-ar "build/alien-run"))
+         (r (sh/exec-env (list (cons "TMPDIR" dir) (cons "ALIEN_RUN" ar) (cons "ALIEN_LIB_DIR" "lib"))
+              (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
+                    "--out-dir" dir "--only" only) "")))
+    (if (fx= (at r 0) 0)
+      dir
+      (progn (sh/rm-rf dir)
+             (error (cat "FAIL [emit " only " PTX overlay]: " (at r 1) (at r 2)))))))
+
 ;; Tests cuda_paged_attn.aln wire injection rejection and block-table manager boundary guards.
 (def- test-cuda-paged-attn! ((sess-sock rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((h-guard (assert-ok "pa guard" (rt/rt-fill sess-sock 'f32 4 1.0)))
@@ -803,26 +819,22 @@
       (assert-true "pa-slot-mapping mismatched lengths errors" (not (eq (at rsm 0) 'ok))))
     ;; Pure-Alien overlay rt_cuda_paged_attn_ptx.h: the reduce and decode/merge kernels must compute
     ;; their tmp/mp/lp addresses with 64-bit mul.wide.u32 products.
-    (let ((ov (rb/emit-ptx-overlays "." "paged-attn")))
-      (assert-true (cat "emit paged-attn PTX overlay: " (str (cdr ov))) (eq (car ov) 'ok))
-      (let* ((odir (car (cdr ov)))
-             (r (xa-try
-                  (lambda () -> bool
-                    (verify-pa-ptx-64bit-addrs (read-file (sh/path-join odir "rt_cuda_paged_attn_ptx.h"))))))
-             (_rm (sh/rm-rf odir)))
-        (if (and (vecp r) (eq (at r 0) 'ok))
-          (at r 1)
-          (error (str (at r 1))))))
-    (let ((kv (rb/emit-ptx-overlays "." "kv-quant")))
-      (assert-true (cat "emit kv-quant PTX overlay: " (str (cdr kv))) (eq (car kv) 'ok))
-      (let* ((kdir (car (cdr kv)))
-             (kr (xa-try (lambda () -> bool
-                           (let ((khdr (read-file (sh/path-join kdir "rt_cuda_kv_quant_ptx.h"))))
-                             (and (verify-kvq-left-fold khdr) (verify-kvq-reduce-addrs khdr))))))
-             (_rk (sh/rm-rf kdir)))
-        (if (and (vecp kr) (eq (at kr 0) 'ok))
-          (at kr 1)
-          (error (str (at kr 1))))))
+    (let* ((odir (emit-overlay! "paged-attn"))
+           (r (xa-try
+                (lambda () -> bool
+                  (verify-pa-ptx-64bit-addrs (read-file (sh/path-join odir "rt_cuda_paged_attn_ptx.h"))))))
+           (_rm (sh/rm-rf odir)))
+      (if (and (vecp r) (eq (at r 0) 'ok))
+        (at r 1)
+        (error (str (at r 1)))))
+    (let* ((kdir (emit-overlay! "kv-quant"))
+           (kr (xa-try (lambda () -> bool
+                         (let ((khdr (read-file (sh/path-join kdir "rt_cuda_kv_quant_ptx.h"))))
+                           (and (verify-kvq-left-fold khdr) (verify-kvq-reduce-addrs khdr))))))
+           (_rk (sh/rm-rf kdir)))
+      (if (and (vecp kr) (eq (at kr 0) 'ok))
+        (at kr 1)
+        (error (str (at kr 1)))))
     (assert-handles! "after test-cuda-paged-attn!" sess-sock 0)
     (print "  [PASS] cuda_paged_attn.aln")))
 

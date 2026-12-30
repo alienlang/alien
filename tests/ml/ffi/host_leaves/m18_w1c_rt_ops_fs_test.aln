@@ -621,6 +621,7 @@
         (cons "tests/ml/runtime_leaves/w18_pure_drivers/c_rows.aln" "only returns C text; its importers, the W8A, W10B and W10C suites, link the w2+w4 leaves and are scanned")
         (cons "tests/tooling/perf_guard_tradeoff_test.aln" "lists runtime source paths as inputs of the change classifier; compiles no C")
         (cons "tests/ml/m13_vulkan_ml_test.aln" "source audit only: reads alien_ml_rt.c text and runs no compile of it")
+        (cons "tests/ml/cpu/suite/suite_daemon_legacy_c_test.aln" "names the C path only to check the repo root; gives m18 a stub daemon and compiles no C")
         (cons "tests/ml/ffi/host_leaves/m18_w2e_video_jagged_deltanet_fs_test.aln" "audits the Wave 2 E batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
         (cons "tests/ml/ffi/host_leaves/m18_w2f_nvfp4_tts_flux_fs_test.aln" "audits the Wave 2 F batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")
         (cons "tests/ml/ffi/host_leaves/m18_w2g_ffi_moe_awq_fs_test.aln" "audits the Wave 2 G batch alone (zero-UND, .so leak, UBSan C-ABI); runs no CPU verb")

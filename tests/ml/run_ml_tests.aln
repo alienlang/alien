@@ -976,6 +976,7 @@
     (o1-acr "recsys" "m32_recsys_http1_plain_test" "M32_RECSYS_HTTP1_PLAIN_TEST_OK")
     (ml "core/regressions" "m10_audit_fixes_r14_test" all)
     (ml "core" "m10_shm_ipc_test" cli "[PASS] m10_shm_ipc_test: all functional, safety, fallback, and latency checks passed!")
+    (ml "core" "m10_shm_ring_legacy_c_test" cli "[PASS] m10_shm_ring_legacy_c_test: TSan and Valgrind ring stress passed!")
     (ml "gpu/plan" "m10_gpu_plan_unify_test" cli passed)
     (ml "gpu" "m10_formal_gpu_proofs_test" all)
     (ml-pure "gpu/plan" "cuda_mem_plan_test" passed)
@@ -3010,7 +3011,7 @@
 ;; time (runs 52338741275 & 52356146122): cpu_a..cpu_d hold the first 70 of the 76 workers. cpu_e and cpu_f share the last
 ;; six, which outgrew one part: four and two of them, because a part runs two side by side, and a third one would leave a slot
 ;; idle at the end. With two workers on 4 CPUs both take about 20 min, cpu_f with ML_TEST_TAIL=1 included.
-;; pure_gpu splits the 91 jobs into 32 parts (a..z, aa..af), breaking the
+;; pure_gpu splits the 92 jobs into 32 parts (a..z, aa..af), breaking the
 ;; former pure_gpu_t (1166s -> 3 parts <= 498s) and pure_gpu_z (>1500s timeout -> 5 parts <= 472s) well below the 1500s
 ;; worker limit. The table is data rather than a cond, so check-part-cuts catches a merge keeping two entries.
 ;; Each split suite keeps both halves in the part the original suite occupied, and the cuts after it shift
@@ -3368,7 +3369,9 @@
              ("MXFP4 quantizer PTX against the reference (m18_mxfp4_quant_ptx_exec_test)" raw
               ("--lib-dir" "ext/ml/kernels" "tests/ml/gpu/m18_mxfp4_quant_ptx_exec_test.aln") "M18_MXFP4_QUANT_PTX_EXEC_ALL_PASSED")
              ("How this runner plans a run, what it starts, and how it ends its suites (suite_runner_test)" raw
-              ("--lib-dir" "tests/ml" "tests/ml/cpu/suite/suite_runner_test.aln") "ML_SUITE_RUNNER_OK")))
+              ("--lib-dir" "tests/ml" "tests/ml/cpu/suite/suite_runner_test.aln") "ML_SUITE_RUNNER_OK")
+             ("The stub daemon that m18 starts from its run folder (suite_daemon_legacy_c_test)" raw
+              ("--lib-dir" "tests/ml" "tests/ml/cpu/suite/suite_daemon_legacy_c_test.aln") "ML_SUITE_DAEMON_LEGACY_C_OK")))
          (fsm-job (vec (vec "Pure-Alien AlienFSM smoke, adversarial ABI & fuzz suite (ext/ml/fsm)" "DIFFERENTIAL FUZZING COMPLETE")
                        (list "/bin/sh" "-c"
                              "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")

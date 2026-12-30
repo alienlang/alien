@@ -61,6 +61,8 @@
 ;; Checks the traces under the host compiler, Clang trapping UBSan and Valgrind.
 (def- run-all! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((pdir (sh/realpath dir))
+         (_rt (check! "run from the repo root (ext/ml/alien_ml_rt.c not found)"
+                      (sh/file-p "ext/ml/alien_ml_rt.c")))
          (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
          (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
          (flags (preserves-flags cc))
