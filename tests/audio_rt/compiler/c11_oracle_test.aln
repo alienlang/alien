@@ -6,6 +6,8 @@
 
 (import sh :as sh)
 (import result :as res)
+(import audio_rt.ir :as ir)
+(import audio_rt.f32_exact :as fe)
 (import audio_rt.gain_kernel :as gk)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.sched :as sc)
@@ -15,6 +17,7 @@
 (import c11_oracle_test_mods.programs :only (core-chain-program xf-fb-program))
 (import c11_oracle_test_mods.st_launcher :only (find-repo-root))
 (import c11_oracle_test_mods.a64_gcc_b :only (run-gcc-gate run-oracles))
+(import compiler.oracle_helpers :only (region-offset))
 
 
 ;; Pure prototype guard for the emitted translation unit.
@@ -35,10 +38,150 @@
        ""
        "prototype mismatch"))))
 
+;; Fold all 8 lanes of a TMask8 into an FNV-style accumulator so Clang shares the `s <= s` predicate.
+(def- fold-mask8 ((nm str) (k i64) (acc ir/Expr)) -> ir/Expr
+  (if (fx= k 8) acc
+    (fold-mask8 nm (fx+ k 1)
+      (ir/XIBin (ir/IXor) (ir/TI32)
+        (ir/XIBin (ir/IMulW) (ir/TI32) acc (ir/XInt (ir/TI32) 16777619))
+        (ir/XSelect (ir/TI32) (ir/XExtract (ir/TMask8) k (ir/XVar nm)) (ir/XInt (ir/TI32) 77) (ir/XInt (ir/TI32) 13))))))
+
+;; Kernel exercising FCanon(FSqrt(x)) + BitsFI for scalar f64/f32 with a splatted TMask8 predicate
+;; on `s <= s`, plus TF32x4 FCanon(FSqrt(v)) stored raw to KState region `vout` via adsp_st_f32x4
+;; (bypassing adsp_canon32 in SOut/BitsFI) so reverting adsp_canon_f32x4 to `a == a` fails bit-exact.
+(def- sqrt-canon-program () -> sc/Program
+  (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (f32x4 (ir/TF32x4)) (i32 (ir/TI32)) (i64 (ir/TI64))
+         (in0 (ir/XIn 0))
+         (dinf (ir/XFBin (ir/FDiv) f64 (ir/XCvt (ir/CvtF32F64) f32 f64 in0) (ir/XF64 0.0)))
+         (vbuf (ir/make-region "vbuf" (ir/EF32) 4 16 (ir/KScratch) "n"))
+         (vout (ir/make-region "vout" (ir/EF32) 4 16 (ir/KState) "n"))
+         (body (list
+                 (ir/SLet "s64" f64 (ir/XFUn (ir/FSqrt) f64 dinf))
+                 (ir/SLet "s32" f32 (ir/XFUn (ir/FSqrt) f32 in0))
+                 (ir/SStore f32 "vbuf" (ir/IConst 0) in0)
+                 (ir/SStore f32 "vbuf" (ir/IConst 1) (ir/XF32 (fe/f32-bits -4.0)))
+                 (ir/SStore f32 "vbuf" (ir/IConst 2) (ir/XF32 (fe/f32-bits 9.0)))
+                 (ir/SStore f32 "vbuf" (ir/IConst 3) (ir/XF32 (fe/f32-bits 0.0)))
+                 (ir/SLet "vin" f32x4 (ir/XLoad f32x4 "vbuf" (ir/IConst 0)))
+                 (ir/SLet "sv4" f32x4 (ir/XFUn (ir/FSqrt) f32x4 (ir/XVar "vin")))
+                 (ir/SLet "cv4" f32x4 (ir/XFUn (ir/FCanon) f32x4 (ir/XVar "sv4")))
+                 (ir/SStore f32x4 "vout" (ir/IConst 0) (ir/XVar "cv4"))
+                 (ir/SLet "m64" (ir/TMask8) (ir/XSplat (ir/TMask8) (ir/XFCmp (ir/FLe) f64 (ir/XVar "s64") (ir/XVar "s64"))))
+                 (ir/SLet "m32" (ir/TMask8) (ir/XSplat (ir/TMask8) (ir/XFCmp (ir/FLe) f32 (ir/XVar "s32") (ir/XVar "s32"))))
+                 (ir/SLet "h64" i32 (ir/XCvt (ir/CvtFI32) f64 i32
+                                      (ir/XCvt (ir/CvtS) i64 f64
+                                        (ir/XIBin (ir/IShrU) i64
+                                          (ir/XCvt (ir/BitsFI) f64 i64 (ir/XFUn (ir/FCanon) f64 (ir/XVar "s64")))
+                                          (ir/XInt i64 48)))))
+                 (ir/SLet "h32" i32 (ir/XIBin (ir/IShrU) i32
+                                      (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "s32")))
+                                      (ir/XInt i32 16)))
+                 (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "h64")))
+                 (ir/SOut 1 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "h32")))
+                 (ir/SOut 2 (ir/XCvt (ir/CvtS) i32 f32 (fold-mask8 "m64" 0 (ir/XVar "h64"))))
+                 (ir/SOut 3 (ir/XCvt (ir/CvtS) i32 f32 (fold-mask8 "m32" 0 (ir/XVar "h32"))))
+                 (ir/SOut 4 (ir/XExtract f32x4 0 (ir/XVar "cv4")))
+                 (ir/SOut 5 (ir/XExtract f32x4 1 (ir/XVar "cv4")))
+                 (ir/SOut 6 (ir/XExtract f32x4 2 (ir/XVar "cv4")))
+                 (ir/SOut 7 (ir/XExtract f32x4 3 (ir/XVar "cv4")))))
+         (st (ir/make-step "n" (ir/SKFrame) 1 8 body))
+         (k (ir/make-kernel "adsp_sqrt_canon" 16 1 8 (list 48000) 4 4 4 nil 16384 (list vbuf vout) (list st))))
+    (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)))
+                      (list (sc/WireOut 0 0) (sc/WireOut 0 1) (sc/WireOut 0 2) (sc/WireOut 0 3)
+                            (sc/WireOut 0 4) (sc/WireOut 0 5) (sc/WireOut 0 6) (sc/WireOut 0 7))
+                      nil nil nil)))
+
+;; Pure-Alien driver source linked against `adsp_sqrt_canon`; reads raw `vbuf` bytes from slab.
+(def- sqrt-canon-driver-src ((voff i64)) -> str
+  (cat
+    "(extern-c c-calloc \"calloc\" ((nmemb u64) (sz u64)) -> c-ptr)\n"
+    "(extern-c k-init \"adsp_sqrt_canon_init\" ((slab c-ptr) (sr u32)) -> i32)\n"
+    "(extern-c k-proc \"adsp_sqrt_canon_process_interleaved\" ((slab c-ptr) (in c-ptr) (out c-ptr) (frames u32)) -> i32)\n"
+    "(def main () -> i64 (!io !ffi)\n"
+    "  (let* ((slab (c-calloc 1 65536))\n"
+    "         (in (c-calloc 1 64))\n"
+    "         (out (c-calloc 1 128))\n"
+    "         (slab-a (fxand (fx+ slab 127) -128))\n"
+    "         (_0 (ffi-write-f32 in 0 -1.0))\n"
+    "         (_1 (ffi-write-f32 in 4 4.0))\n"
+    "         (r0 (k-init slab-a 48000))\n"
+    "         (r1 (k-proc slab-a in out 1))\n"
+    "         (v0 (ffi-read-u32 slab-a " (str voff) "))\n"
+    "         (v1 (ffi-read-u32 slab-a " (str (fx+ voff 4)) "))\n"
+    "         (v2 (ffi-read-u32 slab-a " (str (fx+ voff 8)) "))\n"
+    "         (v3 (ffi-read-u32 slab-a " (str (fx+ voff 12)) "))\n"
+    "         (r2 (k-proc slab-a in out 2)))\n"
+    "    (if (or (not (fx= r0 0)) (not (fx= r1 0)) (not (fx= r2 0))) 2\n"
+    "      (progn\n"
+    "        (print (cat (str (ffi-read-u32 out 0)) \" \" (str (ffi-read-u32 out 4)) \" \"\n"
+    "                    (str (ffi-read-u32 out 8)) \" \" (str (ffi-read-u32 out 12)) \" \"\n"
+    "                    (str (ffi-read-u32 out 32)) \" \" (str (ffi-read-u32 out 36)) \" \"\n"
+    "                    (str (ffi-read-u32 out 40)) \" \" (str (ffi-read-u32 out 44)) \" \"\n"
+    "                    (str v0) \" \" (str v1) \" \" (str v2) \" \" (str v3)))\n"
+    "        0))))\n"))
+
+;; Expected scalar outputs on `[-1.0, 4.0]` plus frame-0 raw TF32x4 `vbuf` bits.
+(def- sqrt-canon-expected ((p sc/Program)) -> str
+  (let* ((st (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
+         (r (sc/sched-process p st (list (list -1.0 4.0)) 2))
+         (outs (sc/schedout-outs r))
+         (b (lambda ((ch i64) (fr i64)) -> str (str (fe/f32-bits (nth fr (nth ch outs)))))))
+    (cat (b 0 0) " " (b 1 0) " " (b 2 0) " " (b 3 0) " "
+         (b 0 1) " " (b 1 1) " " (b 2 1) " " (b 3 1) " "
+         (b 4 0) " " (b 5 0) " " (b 6 0) " " (b 7 0))))
+
+;; Compile and run `adsp_sqrt_canon` for each `(compiler . flags)` entry and require exact match with `want`.
+(def- run-sqrt-canon-matrix ((drv str) (csrc str) (dir str) (want str) (cases (list (pair str (list str)))))
+    -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let* ((cc (car (car cases)))
+           (flags (cdr (car cases)))
+           (tag (cat cc " " (str flags)))
+           (obj (sh/path-join dir "sc_k.o"))
+           (bin (sh/path-join dir "sc_bin"))
+           (cr (sh/exec-cmd (append (cons cc flags) (list "-std=c11" "-c" csrc "-o" obj)) ""))
+           (lr (if (fx= (at cr 0) 0)
+                 (sh/exec-cmd (list cc drv obj "-lm" "-o" bin) "")
+                 cr))
+           (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list bin) "") lr)))
+      (cond
+        ((not (fx= (at cr 0) 0)) (cat "sqrt_canon compile (" tag ") failed: " (at cr 2)))
+        ((not (fx= (at lr 0) 0)) (cat "sqrt_canon link (" tag ") failed: " (at lr 2)))
+        ((not (fx= (at rr 0) 0)) (cat "sqrt_canon run (" tag ") rc=" (str (at rr 0)) ": " (at rr 2)))
+        ((not (equal (at rr 1) (cat want "\n")))
+         (cat "sqrt_canon mismatch (" tag "): got " (at rr 1) " want " want "\n"))
+        (t (run-sqrt-canon-matrix drv csrc dir want (cdr cases)))))))
+
+;; Regression check: Clang 21 -O0/-O1/-O2 (incl. -fno-math-errno) and GCC 14 -O2 match eval bit-exact.
+(def- run-sqrt-canon-check ((clang str) (gcc str) (root str) (dir str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((p (sqrt-canon-program))
+         (want (sqrt-canon-expected p))
+         (csrc (sh/path-join dir "adsp_sqrt_canon.c"))
+         (dsrc (sh/path-join dir "sc_drv.aln"))
+         (dobj (sh/path-join dir "sc_drv.o")))
+    (match (c11/emit-c11 p)
+      ((res/Err m) (cat "sqrt_canon emit failed: " m))
+      ((res/Ok src)
+       (write-file csrc src)
+       (write-file dsrc (sqrt-canon-driver-src (region-offset p "vout")))
+       (let ((dr (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                    "-O1" "--caps" "ffi,io" "--file" dsrc "--out-obj" dobj) "")))
+         (if (not (fx= (at dr 0) 0))
+           (cat "sqrt_canon driver build failed: " (at dr 1) (at dr 2))
+           (let ((cases (append (list (cons clang (list "-O0"))
+                                      (cons clang (list "-O1"))
+                                      (cons clang (list "-O2"))
+                                      (cons clang (list "-O2" "-fno-math-errno")))
+                                (if (equal gcc "")
+                                  (progn (print "[SKIP] sqrt_canon GCC -O2 check: gcc not found") nil)
+                                  (list (cons gcc (list "-O2")))))))
+             (run-sqrt-canon-matrix dobj csrc dir want cases))))))))
+
 ;; Run the GCC gate before the Clang builds and report the first failed check.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((root (find-repo-root))
          (clang (or (sh/which "clang") ""))
+         (gcc (or (sh/which "gcc") ""))
          (ps (list (gk/gain-mix-program "adsp_gm_f" t) (gk/gain-mix-program "adsp_gm_u" nil) (ops-program)
                    (kw1/w1-gain-mix t) (kw1/w1-biquad8 t) (kw1/w2-svf16 t) (kw1/w1-delay t)
                    (core-chain-program) (xf-fb-program)))
@@ -51,5 +194,6 @@
       ((equal clang "") (progn (print "[SKIP] C11 backend audits and differential oracle: clang not found") 0))
       (t (sh/with-temp-dir "adsp-c11-oracle"
            (lambda ((dir str)) -> i64
-             (let ((e (run-oracles clang root dir ps)))
+             (let* ((e0 (run-sqrt-canon-check clang gcc root dir))
+                    (e (if (equal e0 "") (run-oracles clang root dir ps) e0)))
                (if (equal e "") 0 (progn (print-err (cat "[FAIL] " e)) 1)))))))))

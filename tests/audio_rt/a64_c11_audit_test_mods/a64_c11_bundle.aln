@@ -58,7 +58,7 @@
                                      "adsp_w1_biquad8_process" "ADSP_KERNEL_adsp_w1_biquad8_H"))
                        (miss (missing-names need src))
                        (miss-h (missing-names need-h hdr)))
-                  (if (and (null miss) (null miss-h) (equal src src2) (not (s/contains hdr "ADSP_HIDDEN")) (equal (man/sha256-hex src) "fb9811dd90a138075479b46287e5a35eeb9bcafe5ec11d1782ff18074e102f18") (equal (man/sha256-hex hdr) "0a606c8838fc610cae421c0ed0cd50df6014884575149e541693c0c5f8c83ca8")
+                  (if (and (null miss) (null miss-h) (equal src src2) (not (s/contains hdr "ADSP_HIDDEN")) (equal (man/sha256-hex src) "43ba6936d6d905220ecf64da44a13307bd3fb73d8a082ed55be26c124f7068c1") (equal (man/sha256-hex hdr) "0a606c8838fc610cae421c0ed0cd50df6014884575149e541693c0c5f8c83ca8")
                            (s/contains src " + ") (s/contains src " * ") (s/contains src " - ")
                            (s/contains src "adsp_clamp32"))
                     0

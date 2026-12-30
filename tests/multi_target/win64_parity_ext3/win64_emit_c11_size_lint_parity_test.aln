@@ -6,7 +6,7 @@
 ;;; oracle.
 ;;;
 ;;; Rules held by rows:
-;;; - emit: preamble length 25884, line count 452, byte sum 2015519 and weighted sum hold.
+;;; - emit: preamble length 26304, line count 463, byte sum 2045367 and weighted sum hold.
 ;;; - emit: marker counts hold near 156 ADSP_FN, 23 adsp_rd_, 22 adsp_wr_, 3 _Static_assert.
 ;;; - emit: head hex 2f2a2047656e65726174656420627920617564696f5f7274 and tail hex
 ;;;   202873697a655f7429736c6f74202a203475293b0a7d0a0a hold.
