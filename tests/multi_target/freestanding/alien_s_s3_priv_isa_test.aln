@@ -754,11 +754,64 @@
       (s36-check (cat "R3 Item 1: addsd NOT hoisted before wrap_xs_restore (" opt ")")
         (and (fx>= cpos 0) (fx> apos cpos))))))
 
-(def- s36-rep-str-loop ((s str) (n i64) (acc list)) -> str
-  (if (fx<= n 0) (bytes-concat acc) (s36-rep-str-loop s (fx- n 1) (cons s acc))))
+;; Dump of a module with the FPU-transfer leaf xfn:fx0 and the functions fs.
+(def- s36-fx-dump ((fs (list str))) -> str
+  (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil (\n"
+       "(\"xfn:fx0\" 0 0 fpu-xfer ((0 \"xfn:fx0\") (18 5) (1 5 4) (20 0) (12 4 520) (435 4) (11 4 520) (4 0 7) (1 4 5) (19 5) (21)) nil)\n"
+       (bytes-concat fs) "))\n"))
+;; A function that makes the calls cs.
+(def- s36-fx-caller ((nm str) (cs (list str))) -> str
+  (cat "(\"" nm "\" 0 0 t ((0 \"" nm "\") (18 5) (1 5 4) (20 0) (12 4 72) " (bytes-concat cs) "(4 0 7) (1 4 5) (19 5) (21)) nil)\n"))
+(def- s36-fx-call ((nm str)) -> str (cat "(9 \"" nm "\") "))
+(def- s36-fx-nth ((i i64)) -> str (cat "xfn:c" (str i)))
+(def- s36-fx-list ((i i64) (f any) (acc (list str))) -> (list str) (if (fx< i 0) acc (s36-fx-list (fx- i 1) f (cons (f i) acc))))
+;; Three shapes of n: `calls` repeats one callee, `callees` calls n different functions, and in `chain` each of n functions calls the one before it
+;; and the leaf, and one function calls them all. The function with the many calls comes last: before its
+;; callees, `callees` already takes quadratic time in a healthy verifier.
+(def- s36-fx-module ((shape str) (n i64)) -> str
+  (let ((all (cons (s36-fx-call "xfn:fx0") (s36-fx-list (fx- n 1) (lambda ((i i64)) -> str (s36-fx-call (s36-fx-nth i))) nil))) (many "xfn:many"))
+    (s36-fx-dump
+      (cond
+        ((equal shape "calls") (list (s36-fx-caller many (s36-fx-list (fx- n 1) (lambda ((i i64)) -> str (s36-fx-call "xfn:fx0")) nil))))
+        ((equal shape "callees")
+         (s36-fx-list (fx- n 1) (lambda ((i i64)) -> str (cat "(\"" (s36-fx-nth i) "\" 0 0 t ((0 \"" (s36-fx-nth i) "\") (21)) nil)\n")) (list (s36-fx-caller many all))))
+        (t (s36-fx-list (fx- n 1) (lambda ((i i64)) -> str
+                                    (s36-fx-caller (s36-fx-nth i) (list (if (fx> i 0) (s36-fx-call (s36-fx-nth (fx- i 1))) "") (s36-fx-call "xfn:fx0"))))
+             (list (s36-fx-caller many all))))))))
+
+;; User processor time of a verifier run in ms, from the shell's `times`. Time spent waiting for a processor does not count.
+(def- s36-cpu-ms ((label str) (irv str) (mir str)) -> i64 (!io !exec)
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "LC_ALL=C; export LC_ALL; \"$@\" && times" "sh" irv "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" mir) ""))
+         (ls (s/split-lines (s/trim (at r 1)))) (u (car (s/split-ws (car (reverse ls))))) (m (s/index-of u "m")) (dot (s/index-of u ".")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "IR-VERIFY PASS") (fx> m 0) (fx> dot m) (s/ends-with u "s"))
+      (fx+ (fx* (fx+ (fx* (s36-uint (sub u 0 m)) 60) (s36-uint (sub u (fx+ m 1) dot))) 1000)
+           (s36-uint (sub (cat (sub u (fx+ dot 1) (fx- (len u) 1)) "000") 0 3)))
+      (error (cat "[FAIL] " label ": verifier or times failed (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+(def- s36-uint ((x str)) -> i64 (let ((v (s/parse-uint x))) (if (null v) (error (cat "[FAIL] no number in the output of times: " x)) v)))
+(def- s36-least ((label str) (irv str) (mir str) (k i64) (best i64)) -> i64 (!io !exec)
+  (if (fx<= k 0) best (let ((ms (s36-cpu-ms label irv mir))) (s36-least label irv mir (fx- k 1) (if (fx< ms best) ms best)))))
+
+;; Least time of up to k runs, which end with the first one under lim.
+(def- s36-least-under ((label str) (irv str) (mir str) (lim i64) (k i64) (best i64)) -> i64 (!io !exec)
+  (if (or (fx<= k 0) (fx< best lim)) best
+    (s36-least-under label irv mir lim (fx- k 1) (s36-least label irv mir 1 best))))
+
+;; Verifies the shape with n and with 8n. The larger one may take at most 22 times the processor time. A healthy verifier takes 8 to 15 times, and a
+;; walk that is quadratic 64 times once it dominates. Over the limit both are measured again, at most three times, and the least times count.
+;; A walk that adds only a few percent at these sizes is not seen, such as one that takes the length of the list of functions for each function.
+(def- s36-linear ((irv str) (mir str) (shape str) (n i64)) -> bool (!io !fs !exec)
+  (let ((nm (cat "R3 Item 6: " shape)) (big (cat mir ".big")))
+    (write-file mir (s36-fx-module shape n))
+    (write-file big (s36-fx-module shape (fx* 8 n)))
+    (s36-linear-try nm irv mir big n 3 1000000 1000000)))
+(def- s36-linear-try ((nm str) (irv str) (mir str) (big str) (n i64) (left i64) (a0 i64) (b0 i64)) -> bool (!io !exec)
+  (let* ((a (s36-least nm irv mir 3 a0)) (b (s36-least nm irv big 1 b0)) (ok (fx<= b (fx* 22 a))))
+    (if (and (not ok) (fx> left 1))
+      (s36-linear-try nm irv mir big n (fx- left 1) a b)
+      (s36-check (cat nm ", " (str (fx* 8 n)) " within 22 times the processor time of " (str n) " (" (str b) " and " (str a) " ms)") ok))))
 
 ;; Section 6: R3 surgical regressions (Item 1 LICM MIR barrier at -O1/-O2/-Os, Item 2 pause in hw-isr/Ring-3/FPU,
-;; Item 6 4096-call O(V+E) BFS timing < 250ms, Item 7 -O2 local-buf --verify-elf-mir, Item 8 -Os Ring-3 --verify-elf-mir,
+;; Item 6 O(V+E) BFS timing < 250ms for 4096 calls and its growth for three shapes, Item 7 -O2 local-buf --verify-elf-mir, Item 8 -Os Ring-3 --verify-elf-mir,
 ;; Item 9 CLI malformed privileged operand returns IR-VERIFY FAIL without LispError).
 (def- s36-run-r3-regressions ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
   (let* ((live-src (sh/path-join td "r3_live.aln"))
@@ -802,20 +855,16 @@
     (s36-ok "R3 Item 8: iretq/sysretq -Os --verify-elf-mir PASS"
       (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa"
             "--verify-elf-mir" os-elf "--air-file" os-mir))
-    ;; Item 6: 4,096 repeated calls to an FPU-transfer leaf verify linearly in < 250 ms.
-    (write-file bfs-mir
-      (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil (\n"
-           "(\"xfn:fx0\" 0 0 fpu-xfer ((0 \"xfn:fx0\") (18 5) (1 5 4) (20 0) (12 4 520) "
-           "(435 4) (11 4 520) (4 0 7) (1 4 5) (19 5) (21)) nil)\n"
-           "(\"xfn:many\" 0 0 t ((0 \"xfn:many\") (18 5) (1 5 4) (20 0) (12 4 72) "
-           (s36-rep-str-loop "(9 \"xfn:fx0\") " 4096 nil)
-           "(4 0 7) (1 4 5) (19 5) (21)) nil)\n))\n"))
-    (let* ((t0 (sys-time-ns))
-           (bo (s36-ok "R3 Item 6: 4,096 repeated FPU-transfer calls verify PASS"
-                 (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" bfs-mir)))
-           (ms (/ (- (sys-time-ns) t0) 1000000)))
-      (print (cat "  [INFO] R3 Item 6 4,096-call BFS wall time: " (str ms) " ms (output: " bo ")"))
-      (s36-check (cat "R3 Item 6: 4,096-call BFS < 250 ms (got " (str ms) " ms)") (and (stringp bo) (< ms 250))))
+    ;; Item 6: 4,096 repeated calls to an FPU-transfer leaf verify in < 250 ms of processor time. The least of up to five runs counts.
+    (write-file bfs-mir (s36-fx-module "calls" 4096))
+    (s36-ok "R3 Item 6: 4,096 repeated FPU-transfer calls verify PASS"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" bfs-mir))
+    (let ((ms (s36-least-under "R3 Item 6: 4,096-call BFS" irv bfs-mir 250 5 1000000)))
+      (s36-check (cat "R3 Item 6: 4,096-call BFS < 250 ms (got " (str ms) " ms)") (fx< ms 250)))
+    ;; The time grows with the size and not with its square, for each way to be large.
+    (s36-linear irv bfs-mir "calls" 16384)
+    (s36-linear irv bfs-mir "callees" 4096)
+    (s36-linear irv bfs-mir "chain" 1024)
     ;; Item 9: malformed privileged operand & dotted instruction list return structured IR-VERIFY FAIL (zero LispError).
     (write-file bad-mir
       "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:bad\" 0 0 fpu-xfer ((0 \"xfn:bad\") (435 \"bad\") (21)) nil)))\n")
