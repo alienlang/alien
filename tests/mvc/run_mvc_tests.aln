@@ -320,11 +320,12 @@
     (suite env dir (cat "privacy" opt) (list opt "--file" "tests/mvc/privacy_r63_regress_test.aln")
       (cons (cons label (list "--call" "main")) (cons (gc-run label) more)))))
 
-;; The main function of an ACR MVC suite, with its own isolated ALIEN_MVC_TEST_DIR and an explicit timeout.
+;; The main function of an ACR MVC suite, with its own isolated ALIEN_MVC_TEST_DIR and an explicit timeout. name is the path
+;; of the suite under tests/mvc without .aln; its last part names the module, the directory and the job.
 (def- acr-case-timeout ((dir str) (name str) (opt str) (extra-env (list (pair str str))) (timeout-s i64)) -> acr-case !fs
-  (let* ((root (sh/path-join dir (cat "acr-" opt "-" name)))
+  (let* ((root (sh/path-join dir (cat "acr-" opt "-" (sh/basename name))))
          (_ (if (sys-mkdir root) t (error (cat "Could not create temp dir: " root)))))
-    (vec name "main" (cat name " --acr " opt)
+    (vec name "main" (cat (sh/basename name) " --acr " opt)
          (append (list (cons "ALIEN_MVC_TEST_DIR" root)
                        (cons "ALIEN_MVC_TEST_SECRET" "fullstack-env-fixture-not-for-production"))
                  extra-env)
@@ -349,11 +350,7 @@
         (t (entries-of name (cdr cases)))))
 
 ;; Name of the function in a group that calls the entry function of a case.
-(def- group-entry ((c acr-case)) -> str (cat (at c 0) "-" (at c 1)))
-
-;; Source file of the ACR suite name: tests/mvc itself is at its 50-file limit, so the scaling suite has its own folder.
-(def- suite-path ((name str)) -> str
-  (cat "tests/mvc/" (if (equal name "mvc_core17_test") "big_o/" "") name ".aln"))
+(def- group-entry ((c acr-case)) -> str (cat (sh/basename (at c 0)) "-" (at c 1)))
 
 ;; Stage the suites of cases as modules in root, and return the program that imports them, contains the text host and calls
 ;; their entry functions. A copy is the unchanged text of the suite on the same lines, inside a module form.
@@ -361,14 +358,14 @@
     -> str (!fs !fs-ro !try)
   (if (null cases)
     (cat imports host defs)
-    (let* ((c (car cases)) (name (at c 0)) (old (not (null (member name seen))))
+    (let* ((c (car cases)) (name (at c 0)) (mod (sh/basename name)) (old (not (null (member name seen))))
            (_ (if old ""
-                (stage-source (sh/path-join root (cat name ".aln"))
-                  (cat "(module " name " (export " (entries-of name all) ") "
-                       (read-file (suite-path name)) "\n)\n")))))
+                (stage-source (sh/path-join root (cat mod ".aln"))
+                  (cat "(module " mod " (export " (entries-of name all) ") "
+                       (read-file (cat "tests/mvc/" name ".aln")) "\n)\n")))))
       (group-source root host (cdr cases) all (cons name seen)
-        (if old imports (cat imports "(import " name " :as " name ")\n"))
-        (cat defs "(def " (group-entry c) " () -> i64 (!io !actors !fs !fs-ro !exec !try) (" name "/" (at c 1) "))\n")))))
+        (if old imports (cat imports "(import " mod " :as " mod ")\n"))
+        (cat defs "(def " (group-entry c) " () -> i64 (!io !actors !fs !fs-ro !exec !try) (" mod "/" (at c 1) "))\n")))))
 
 ;; ACR MVC suites built as the modules of one program. The file host is the main program around them, exactly as it is when it
 ;; is built alone, without a module around it; host-tests are its own tests, which run the same binary. Names that the MVC
@@ -498,8 +495,8 @@
        (thread-vars env) (at env 0) 605))
 
 ;; Build the job for a test that starts its own compiler and verifier runs: the token text test, the one for sessions and
-;; login flows, and the one for MFA secrets. It may leave out its AArch64 runs only when a64 is nil, that is, when there is
-;; no qemu-aarch64.
+;; login flows, the one for MFA secrets, and the one for live channels. It may leave out its AArch64 runs only when a64 is
+;; nil, that is, when there is no qemu-aarch64.
 (def- mk-line-job ((env runner) (a64 bool) (path str) (label str) (marker str)) -> mvc-job
   (vec (vec label (if a64 'full-line 'line) marker)
        (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" path)
@@ -509,7 +506,8 @@
 (def- line-tests ((env runner) (a64 bool)) -> (list mvc-test)
   (list (cons "" (mk-line-job env a64 "tests/mvc/mvc_token_mint_ct_test.aln" "mvc_token_mint_ct_test" "MVC_TOKEN_MINT_CT_PASSED"))
         (cons "" (mk-line-job env a64 "tests/mvc/constant_time/mvc_session_auth_ct_test.aln" "mvc_session_auth_ct_test" "MVC_SESSION_AUTH_CT_PASSED"))
-        (cons "" (mk-line-job env a64 "tests/mvc/constant_time/mvc_mfa_ct_test.aln" "mvc_mfa_ct_test" "MVC_MFA_CT_PASSED"))))
+        (cons "" (mk-line-job env a64 "tests/mvc/constant_time/mvc_mfa_ct_test.aln" "mvc_mfa_ct_test" "MVC_MFA_CT_PASSED"))
+        (cons "" (mk-line-job env a64 "tests/mvc/live_ct/mvc_w8_live_ch_ct_test.aln" "mvc_w8_live_ch_ct_test" "LIVE_CH_CT_PASSED"))))
 
 ;; How count-par-mvc counts one result r after 3 failed and 5 skipped jobs and 7 [SKIP] lines: 'pass, 'skip, 'fail or 'other.
 (def- counted-as ((r mvc-res)) -> sym (!io !fs-ro)
@@ -548,11 +546,10 @@
 
 ;; What is wrong with the rule that a skip counts only without qemu-aarch64: sample outputs counted wrongly in either case,
 ;; and jobs of plan, for which qemu was found or not, that are not the line tests of that case. A fast plan has none.
-;; The live channel job after them is a 'line job in either case, so a skip of that one always counts.
 (def- skip-rule-faults ((env runner) (plan (list mvc-test)) (qemu (? str)) (fast bool)) -> (list str) (!io !fs-ro)
   (let ((line-p (lambda ((x mvc-test)) -> bool (not (null (member (at (at (cdr x) 0) 1) '(line full-line))))))
         (wanted (cond (fast nil) ((null qemu) (line-tests env nil)) (t (line-tests env t)))))
-    (append (if (equal (keep-if line-p plan) (if fast nil (append wanted (list (cons "" (mk-livech-job env)))))) nil (list "the jobs that may skip are not those for this machine\n"))
+    (append (if (equal (keep-if line-p plan) wanted) nil (list "the jobs that may skip are not those for this machine\n"))
       (append (all-outcome-faults (line-tests env t) t) (all-outcome-faults (line-tests env nil) nil)))))
 
 ;; plan when skip-rule-faults finds nothing, else an error, so that no test runs under a wrong rule.
@@ -564,14 +561,6 @@
 ;; The elements of xs for which f holds, in order.
 (def- (keep-if a) ((f (fn (a) bool)) (xs (list a))) -> (list a)
   (cond ((null xs) nil) ((funcall f (car xs)) (cons (car xs) (keep-if f (cdr xs)))) (t (keep-if f (cdr xs)))))
-
-;; Build the job for the live channel CT test, a line-mode job because a missing qemu-aarch64
-;; skips only the AArch64 runtime runs (LIVE_CH_CT_PASSED-WITH-SKIPS).
-(def- mk-livech-job ((env runner)) -> mvc-job
-  (vec (vec "live_ct/mvc_w8_live_ch_ct_test" 'line "LIVE_CH_CT_PASSED")
-       (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
-             "--lib-dir" "lib" "tests/mvc/live_ct/mvc_w8_live_ch_ct_test.aln")
-       (thread-vars env) (at env 0) 905))
 
 ;; Join plans in order.
 (def- join-plans ((plans (list mvc-plan))) -> mvc-plan
@@ -632,7 +621,7 @@
                 (vec "mvc_w8_foundations_test" "main-mbox" "mvc_w8_foundations_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=64)"
                      (list (cons "ALIEN_ACR_MAX_MBOX" "64")) 180))
           (acr-mains dir (list "mvc_w8_auth_acr_test" "mvc_w8_admin_acr_test" "mvc_w8_foundations_test" "mvc_w8_live_acr_test"
-                               "mvc_w8_integrated_test" "mvc_core17_test") "-O2"))))))
+                               "mvc_w8_integrated_test" "big_o/mvc_core17_test") "-O2"))))))
 
 ;; The telemetry suite on the cooperative ACR runtime at -O1 with one worker and small mailboxes.
 (def- acr-coop ((env runner) (dir str)) -> mvc-plan
@@ -649,7 +638,7 @@
     (cons (acr-main dir "mvc_w8_oidc_acr_test" "-O1" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
           (acr-mains dir (list "mvc_w8_live_acr_test" "mvc_w7_ext_acr_test" "mvc_w8_integrated_test" "mvc_w8_foundations_test"
                                "mvc_w8_auth_acr_test" "mvc_w8_admin_acr_test" "fuzz_w7_mvc_adversarial_test" "mvc_fullstack_test"
-                               "mvc_p6_perf_test" "mvc_cache_repo_acr_test" "mvc_w75_range_head_test" "mvc_core17_test") "-O1"))))
+                               "mvc_p6_perf_test" "mvc_cache_repo_acr_test" "mvc_w75_range_head_test" "big_o/mvc_core17_test") "-O1"))))
 
 ;; The AlienPic programs of every platform.
 (def- ap-plan ((env runner) (dir str)) -> mvc-plan !fs
@@ -713,7 +702,7 @@
           (append (map-list test (funcall cli (without (cli-parts) (early-cli-parts))))
             (append (line-tests env a64)
               (map-list test (list (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED")
-                                   (mk-ct-job env "mvc_stream_ct_test" "MVC_STREAM_CT_PASSED") (mk-livech-job env))))))))
+                                   (mk-ct-job env "mvc_stream_ct_test" "MVC_STREAM_CT_PASSED"))))))))
 
 ;; The elements of xs that are not in ys.
 (def- without ((xs (list str)) (ys (list str))) -> (list str)

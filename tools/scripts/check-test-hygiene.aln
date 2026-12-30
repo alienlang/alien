@@ -230,32 +230,40 @@
         (names-path-p haystack (cat rel "/" f))
         (s/contains haystack (cat word " ")) (s/contains haystack (cat word ";")) (s/contains haystack (cat word "\n")))))
 
-;; In-memory check of names-test-p: every accepted spelling, then longer names, bare tails and messages that must not count.
+;; In-memory check of names-test-p: every accepted spelling, then longer names, bare tails and messages that must not count;
+;; and of unwired with touch-test-p: a named test, one in a folder, test_ names in folders (one named bare) and a helper.
 (def- names-self-check () -> i64 !io
   (let ((ok (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.aln"))))
     (if (and (ok "(\"x/a_test.aln\")") (ok "(job \"x/a_test\")") (ok "'tests/w/x/a_test.aln'") (ok "run tests/w/x/a_test.aln; fi")
              (not (ok "\"x/a_test.aln.bak\" \"x/a_test_old\"")) (not (ok "\"a_test.aln\" \"y/x/a_test.aln\""))
-             (not (ok "run tests/w/x/a_test.aln.bak; echo \"[SKIP] tests/w/x/a_test.aln: no node\"")))
+             (not (ok "run tests/w/x/a_test.aln.bak; echo \"[SKIP] tests/w/x/a_test.aln: no node\""))
+             (equal (unwired (list "a_test.aln" "x/a_test.aln" "x/y/test_b.aln" "x/test_c.aln" "x/sweep.aln") touch-test-p "tests/w" "\"a_test.aln\" \"tests/w/x/test_c.aln\" \"test_b\" (cat \"tests/w/x/y/\" name \".aln\")")
+                    (list "unwired file 'x/a_test.aln'" "unwired file 'x/y/test_b.aln'")))
       0
       (progn (print-err "[FAIL] check-test-hygiene: internal test-name matching self-check failed") 1))))
 
-;; Print one failure per file that the text does not name; returns fails plus their count.
-(def- unnamed-tests ((files (list str)) (rel str) (haystack str) (fails i64)) -> i64 !io
-  (cond
-    ((null files) fails)
-    ((names-test-p haystack rel (car files)) (unnamed-tests (cdr files) rel haystack fails))
-    (t
-     (progn
-       (print-err (cat "[FAIL] " rel ": unwired file '" (car files) "'"))
-       (unnamed-tests (cdr files) rel haystack (fx+ fails 1))))))
+;; One message for each of the files of tests tree rel that test? takes for a test and the text does not name.
+(def- unwired ((files (list str)) (test? (fn (str) bool)) (rel str) (haystack str)) -> (list str)
+  (cond ((null files) nil)
+        ((or (not (funcall test? (car files))) (names-test-p haystack rel (car files))) (unwired (cdr files) test? rel haystack))
+        (t (cons (cat "unwired file '" (car files) "'") (unwired (cdr files) test? rel haystack)))))
 
 ;; Check that the text names every *_test.aln file of tests tree rel and its folders. Anything test_tree cannot vouch for
 ;; fails too, repeated file names included, so a stray copy cannot pass as the wired test whose name it shares.
 (def- check-wired-tree ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
   (let ((w (tt/tree (sh/path-join root rel) "_test.aln")))
-    (unnamed-tests (pick-matching (car w) "_test.aln" nil) rel haystack (fx+ fails (report-diags rel (cdr w))))))
+    (fx+ (fx+ fails (report-diags rel (cdr w))) (report-diags rel (unwired (car w) (lambda ((f str)) -> bool (s/ends-with f "_test.aln")) rel haystack)))))
 
-;; True when basename-bearing path p names a Touch test file (test_*.aln or *_test.aln).
+;; The files that touch-test-p takes for tests.
+(def- test-files ((files (list str))) -> (list str)
+  (cond ((null files) nil) ((touch-test-p (car files)) (cons (car files) (test-files (cdr files)))) (t (test-files (cdr files)))))
+
+;; The same for *_test.aln and test_*.aln files at any depth below rel. A flat copy of one of them fails too.
+(def- check-wired-any ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
+  (let* ((w (tt/walk (sh/path-join root rel))) (tests (s/sort-strings (test-files (car w)))))
+    (flat-copies-loop rel tests (nested-names tests (make-map)) (fx+ fails (report-diags rel (append (cdr w) (unwired tests touch-test-p rel haystack)))))))
+
+;; True when basename-bearing path p names a test file of Touch or AlienMVC (test_*.aln or *_test.aln).
 (def- touch-test-p ((p str)) -> bool
   (let ((b (sh/basename p)))
     (or (and (s/starts-with b "test_") (s/ends-with b ".aln")) (s/ends-with b "_test.aln"))))
@@ -2966,7 +2974,7 @@
              (f2 (check-wired-tree root "tests/web" web-r (fx+ f1 (names-self-check))))
              (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
              (f4 (check-touch-tree root f3))
-             (f5 (check-wired-list "tests/mvc" (dir-either (sh/path-join root "tests/mvc") "test_" ".aln" "_test.aln") mvc-r f4))
+             (f5 (check-wired-any root "tests/mvc" mvc-r f4))
              (f5s (check-wired-list "tests/surface" (dir-either (sh/path-join root "tests/surface") "test_" ".aln" "_test.aln") surf-r f5))
              (f5a (check-wired-tree root "tests/audio_rt" art-r f5s))
              (f5b (check-wired-list "tests/media" (dir-either (sh/path-join root "tests/media") "test_" ".aln" "_test.aln") media-r f5a))
