@@ -856,6 +856,45 @@
     (test-bsr reg st dt)
     0))
 
+;; Require an exact code and message, naming what came back instead.
+(def expect-msg ((name str) (r (pair sym any)) (want str)) -> i64
+  (let ((got (if (eq (car r) 'ok) "accepted"
+                 (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+    (check (cat name " expected " want ", got " got) (equal got want))))
+
+;; Index, block, and row-count limits, each run at its last accepted value and one past it.
+(def test-limits ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((dt (rt/DT-F64))
+         (one (f-tensor st dt (list 1) (list 5.0)))
+         (row (i-tensor st (list 1))))
+    (let ((a (triple-of st (unwrap (call reg st "SPARSE_COO_TO_CSR"
+                                         (list (hs row) (hs (i-tensor st (list 3))) (hs one) "2" "4"))
+                                   "coo last column"))))
+      (check-csr "coo last column" a (list 0 0 1) (list 3) (list 5.0)))
+    (expect-msg "coo column equal to cols"
+                (call reg st "SPARSE_COO_TO_CSR"
+                      (list (hs row) (hs (i-tensor st (list 4))) (hs one) "2" "4"))
+                "ERR_INVALID_ARG: column index out of bounds at position 0")
+    ;; A 1 by 1 block is the smallest. No indptr can hold 2^33 block rows plus one entry, so
+    ;; that count is refused outright while 2^33 - 1 still goes on to the length check.
+    (let* ((ip (i-tensor st (list 0 1)))
+           (ix (i-tensor st (list 0)))
+           (v (f-tensor st dt (list 1 1 1) (list 3.0)))
+           (b (f-tensor st dt (list 1 1) (list 2.0)))
+           (c (f-tensor st dt (list 1 1) (list 9.0)))
+           (args (lambda (rows bw)
+                   (list (hs ip) (hs ix) (hs v) rows "1" "1" bw (hs b) (hs c) "1" "0"))))
+      (unwrap (call reg st "SPARSE_BSR_SPMM" (args "1" "1")) "bsr 1 by 1 block")
+      (check-f "bsr 1 by 1 block" c (list 6.0))
+      (expect-msg "bsr zero block width" (call reg st "SPARSE_BSR_SPMM" (args "1" "0"))
+                  "ERR_INVALID_ARG: BSR block dimensions must be positive")
+      (expect-msg "bsr 2^33 - 1 block rows" (call reg st "SPARSE_BSR_SPMM" (args "8589934591" "1"))
+                  "ERR_SHAPE: indptr must hold one entry per block row, plus one")
+      (expect-msg "bsr 2^33 block rows" (call reg st "SPARSE_BSR_SPMM" (args "8589934592" "1"))
+                  "ERR_OOM: sparse output exceeds the tensor size limit")
+      (check-f "refused bsr calls leave c alone" c (list 6.0)))
+    0))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -878,6 +917,8 @@
     (print "sparse: hostile scalars, bytes, and aliasing ok")
     (test-scaling-order reg st)
     (print "sparse: alpha scaling order and sddmm k aliasing ok")
+    (test-limits reg st)
+    (print "sparse: index, block, and row-count limits ok")
     (rt/rt-state-destroy! st)
     (print "test_cpu_sparse_csr: PASS")
     0))

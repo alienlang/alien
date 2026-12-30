@@ -1157,6 +1157,86 @@
     (print (cat "log-mel n_fft=8192: timing and accuracy checks completed" (if (under-memcheck?) " (under Valgrind Memcheck, timing informational)" "") "\n"))
     ok))
 
+;; Dispatch a verb that should fail with one exact code and message, naming what came back.
+(def- refused? ((st rt/RtState) (reg rt/VerbRegistry) (name str) (verb str) (args (list str))
+                (code str) (msg str)) -> bool (!ffi !dyn !io)
+  (let* ((r (rt/verb-dispatch reg st verb args))
+         (got (if (eq (car r) 'ok) "accepted"
+                  (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+    (check (cat name " [" got "]") (equal got (cat code ": " msg)))))
+
+;; The height kernel, height stride and height dilation are tested at their maxima, and width
+;; padding is tested at kernel minus one with unit dilation. One more is refused each time.
+(def- test-pool-limits ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((hcol (mk-empty st 1 (list 1 1 1025 1)))
+         (hlong (mk-empty st 1 (list 1 1 65537 1)))
+         (hrow (mk st 1 (list 1 1 1 3) (list 1.0 2.0 3.0)))
+         (hpair (mk st 1 (list 1 1 1 2) (list 1.0 3.0)))
+         (range "pooling kernel, stride, padding, dilation, or flag out of range")
+         (pool (lambda (h ks) (slot st (call st reg "CPU_MAX_POOL2D" (cons (str h) ks)))))
+         (refuse (lambda (name h ks)
+                   (refused? st reg name "CPU_MAX_POOL2D" (cons (str h) ks) "ERR_INVALID_ARG" range))))
+    (fill-index (slot st hcol) 0)
+    (fill-index (slot st hlong) 0)
+    (and (check "pool kernel 1024"
+                (vals-ok? (pool hcol (list "1024" "1" "1" "1" "0" "0" "1" "1" "0"))
+                          (list 1023.0 1024.0) 0 0.0))
+         (refuse "pool kernel 1025" hcol (list "1025" "1" "1" "1" "0" "0" "1" "1" "0"))
+         (check "pool stride 65536"
+                (vals-ok? (pool hlong (list "1" "1" "65536" "1" "0" "0" "1" "1" "0"))
+                          (list 0.0 65536.0) 0 0.0))
+         (refuse "pool stride 65537" hlong (list "1" "1" "65537" "1" "0" "0" "1" "1" "0"))
+         (check "pool dilation 1024"
+                (vals-ok? (pool hcol (list "2" "1" "1" "1" "0" "0" "1024" "1" "0"))
+                          (list 1024.0) 0 0.0))
+         (refuse "pool dilation 1025" hcol (list "2" "1" "1" "1" "0" "0" "1025" "1" "0"))
+         ;; Padding of kernel - 1 leaves one real pixel in each end window.
+         (check "pool width padding 2 for kernel 3"
+                (vals-ok? (pool hrow (list "1" "3" "1" "1" "0" "2" "1" "1" "0"))
+                          (list 1.0 2.0 3.0 3.0 3.0) 0 0.0))
+         (refuse "pool width padding 3 for kernel 3" hrow
+                 (list "1" "3" "1" "1" "0" "3" "1" "1" "0"))
+         (let ((wide (slot st (call st reg "CPU_ADAPTIVE_AVG_POOL2D" (list (str hpair) "1" "65536")))))
+           (check "adaptive width 65536 repeats each pixel 32768 times"
+                  (and (equal (rt/tensorslot-shape wide) (list 1 1 1 65536))
+                       (f64= (at wide 0) 1.0) (f64= (at wide 32767) 1.0)
+                       (f64= (at wide 32768) 3.0) (f64= (at wide 65535) 3.0))))
+         (refused? st reg "adaptive width 65537" "CPU_ADAPTIVE_AVG_POOL2D"
+                   (list (str hpair) "1" "65537") "ERR_INVALID_ARG"
+                   "adaptive output size out of range"))))
+
+;; The longest transform, the longest hop and the narrowest band work, and one step more is refused.
+(def- test-audio-limits ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((hw (mk-empty st 1 (list 16)))
+         (bank (lambda (n lo hi)
+                 (list "f64" n "1" "16000" lo hi "htk" "none")))
+         (spec (lambda (hop)
+                 (list (str hw) "16" hop "2" "1" "16000" "0" "0" "1e-10" "slaney" "none" "ln")))
+         (longest (slot st (call st reg "CPU_MEL_FILTERBANK" (bank "65536" "0" "0"))))
+         ;; Half of the 8 kHz mel value is 700 * (sqrt(1 + 8000 / 700) - 1) Hz.
+         (mid (f64* 700.0 (f64- (f64sqrt (f64/ 8700.0 700.0)) 1.0))))
+    (fill-sine (slot st hw) 0 1000.0)
+    (let ((one (slot st (call st reg "CPU_LOG_MEL_SPEC" (spec "17"))))
+          (hop (slot st (call st reg "CPU_LOG_MEL_SPEC" (spec "16777216"))))
+          (narrow (slot st (call st reg "CPU_MEL_FILTERBANK" (bank "16" "1000" "1000.0000000000001")))))
+      (and (check "filterbank n_fft 65536"
+                  (and (equal (rt/tensorslot-shape longest) (list 1 32769))
+                       (f64= (at longest 0) 0.0)
+                       (close? (at longest 4096) (f64/ 1000.0 mid) 1.0e-12)
+                       (close? (at longest 20480) (f64/ 3000.0 (f64- 8000.0 mid)) 1.0e-12)))
+           (refused? st reg "filterbank n_fft 65537" "CPU_MEL_FILTERBANK" (bank "65537" "0" "0")
+                     "ERR_INVALID_ARG" "n_fft or n_mels out of range")
+           (check "log-mel hop 16777216 gives the one centered frame"
+                  (and (equal (rt/tensorslot-shape hop) (list 2 1)) (same? one hop 0 0.0)
+                       (f64> (at hop 0) -20.0)))
+           (refused? st reg "log-mel hop 16777217" "CPU_LOG_MEL_SPEC" (spec "16777217")
+                     "ERR_INVALID_ARG" "hop out of range")
+           ;; No bin lies strictly inside a band one f64 step wide.
+           (check "filterbank band of one f64 step"
+                  (and (equal (rt/tensorslot-shape narrow) (list 1 9)) (all-close? narrow 0 0.0 0.0)))
+           (refused? st reg "filterbank band of zero width" "CPU_MEL_FILTERBANK" (bank "16" "1000" "1000")
+                     "ERR_INVALID_ARG" "need 0 <= f_min < f_max <= sample_rate / 2")))))
+
 ;; Run every suite against one state and registry, then report a single verdict.
 (def main () -> i64 (!ffi !dyn !io !fs-ro)
   (let* ((st (rt/rt-state-new 1))
@@ -1175,7 +1255,9 @@
          (k (test-regressions st reg))
          (l (test-ceil-and-extremes st reg))
          (m (test-fft-log-mel st reg))
-         (ok (and names a b c d e f g h i j k l m)))
+         (n (test-pool-limits st reg))
+         (o (test-audio-limits st reg))
+         (ok (and names a b c d e f g h i j k l m n o)))
     (rt/rt-state-destroy! st)
     (if ok
       (progn (print "test_cpu_vision_audio: PASS\n") 0)

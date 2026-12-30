@@ -16,7 +16,7 @@
 
 ;; Fails the executable on the first mismatch, naming the case.
 (def- check ((pass bool) (label str)) -> bool
-  (if pass t (error (cat "linalg_fft test failed: " label))))
+  (if pass t (error (cat "FAIL: linalg_fft: " label))))
 
 ;; Magnitude.
 (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -26,7 +26,7 @@
 
 ;; Checks that an error bound holds; a NaN error fails.
 (def- check-small ((err f64) (tol f64) (label str)) -> bool
-  (if (f64< err tol) t (error (cat "linalg_fft test failed: " label ": error " (str err)))))
+  (if (f64< err tol) t (error (cat "FAIL: linalg_fft: " label ": error " (str err)))))
 
 ;; Reconstruction tolerance for a dtype.
 (def- tol-of ((dt i64)) -> f64 (if (fx= dt (rt/DT-F32)) 1e-5 1e-11))
@@ -91,7 +91,7 @@
 ;; Dispatches a verb that must succeed and returns its raw payload.
 (def- run ((e Env) (verb str) (args (list str))) -> any (!ffi !dyn)
   (let ((r (rt/verb-dispatch (env-reg e) (env-st e) verb args)))
-    (if (eq (car r) 'ok) (cdr r) (error (cat verb " failed: " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r)))))))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "FAIL: " verb ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r)))))))
 
 ;; The only output of a verb.
 (def- run1 ((e Env) (verb str) (args (list str))) -> rt/TensorSlot (!ffi !dyn) (slot-of e (run e verb args)))
@@ -430,7 +430,7 @@
 
 ;; Unwraps a reference result.
 (def- must ((r any)) -> any
-  (match r ((res/Ok v) v) ((res/Err msg) (error msg))))
+  (match r ((res/Ok v) v) ((res/Err msg) (error (cat "FAIL: num.linalg: " msg)))))
 
 ;; Entry (i, j) scaled by s[j], which turns an orthogonal factor into the left side of a reconstruction.
 (def- scale-columns ((e Env) (q rt/TensorSlot) (s rt/TensorSlot) (m i64) (k i64)) -> rt/TensorSlot !ffi
@@ -663,6 +663,74 @@
     (check (equal (rt/tensorslot-shape (car (run-all e "STFT_1D" (list (h (zeros e dt (list 16))) "16" "8" "rect" "0")))) (list 1 9))
       "STFT single frame edge")))
 
+;; A verb must fail with this exact code and message.
+(def- expect-refusal ((e Env) (verb str) (args (list str)) (want str) (label str)) -> bool (!ffi !dyn)
+  (let* ((r (rt/verb-dispatch (env-reg e) (env-st e) verb args))
+         (got (if (eq (car r) 'ok) "accepted" (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+    (check (equal got want) (cat label ", got " got))))
+
+;; A right-hand side may have 2^28 columns and no more. The empty batch keeps the tensors without data.
+(def- check-max-columns ((e Env)) -> bool (!ffi !dyn)
+  (let* ((a (h (zeros e (rt/DT-F32) (list 0 1 1))))
+         (args (lambda (k) (list a (h (zeros e (rt/DT-F32) (list 0 1 k)))))))
+    (check (equal (rt/tensorslot-shape (run1 e "LINALG_LU_SOLVE" (args 268435456))) (list 0 1 268435456))
+      "2^28 columns keep their shape")
+    (expect-refusal e "LINALG_LU_SOLVE" (args 268435457) "ERR_SHAPE: b does not match the batch or row count of a"
+      "2^28 + 1 columns are refused")))
+
+;; [[1, 0], [x, 1]] is symmetric up to a tolerance of 1e-5 in f32 and 1e-10 in f64. The largest x within it
+;; factors, with x itself below the diagonal, and the next representable one is refused. Both come from their
+;; bits, since a decimal literal can round to a value several steps away.
+(def- check-symmetry-limit ((e Env)) -> bool (!ffi !dyn)
+  (let ((refused "ERR_INVALID_ARG: matrix is not symmetric")
+        (f32-limit 925353388) (f64-limit 4457293557087583675)
+        (m (lambda (dt x) (tensor e dt (list 2 2) (list 1.0 0.0 x 1.0)))))
+    (check (and (fx= (f64->f32-bits 1e-5) f32-limit) (f64= (bits->f64 f64-limit) 1e-10)) "limits are 1e-5 and 1e-10")
+    (let* ((a (m (rt/DT-F32) (f32-bits->f64 f32-limit)))
+           (r (rt/verb-dispatch (env-reg e) (env-st e) "LINALG_CHOLESKY" (list (h a)))))
+      (check (eq (car r) 'ok) "f32 asymmetry of 1e-5 is accepted")
+      (check (f64= (el (slot-of e (cdr r)) 2) (el a 2)) "f32 factor keeps the entry at the limit"))
+    (expect-refusal e "LINALG_CHOLESKY" (list (h (m (rt/DT-F32) (f32-bits->f64 (fx+ f32-limit 1))))) refused
+      "f32 asymmetry one step above 1e-5")
+    (let ((r (rt/verb-dispatch (env-reg e) (env-st e) "LINALG_CHOLESKY"
+               (list (h (m (rt/DT-F64) (bits->f64 f64-limit)))))))
+      (check (eq (car r) 'ok) "f64 asymmetry of 1e-10 is accepted")
+      (check (f64= (el (slot-of e (cdr r)) 2) 1e-10) "f64 factor keeps the entry at the limit"))
+    (expect-refusal e "LINALG_CHOLESKY" (list (h (m (rt/DT-F64) (bits->f64 (+ f64-limit 1))))) refused
+      "f64 asymmetry one step above 1e-10")))
+
+;; [[1, 1], [1, 1 + k eps]] has a second pivot of exactly k eps. At 9 eps the bottom-right inverse entry equals the
+;; binary64 result of 1 divided by 9 eps, while at 8 eps the matrix is singular to working precision.
+(def- check-lu-tight-pivot ((e Env)) -> bool (!ffi !dyn)
+  (let* ((step 2.220446049250313e-16)
+         (m (lambda (k) (list (h (tensor e (rt/DT-F64) (list 2 2) (list 1.0 1.0 1.0 (f64+ 1.0 (f64* k step))))))))
+         (r (rt/verb-dispatch (env-reg e) (env-st e) "LINALG_INV" (m 9.0))))
+    (check (eq (car r) 'ok) "an LU pivot of 9 eps is accepted")
+    (check (f64= (el (slot-of e (cdr r)) 3) (f64/ 1.0 (f64* 9.0 step))) "inverse entry at a pivot of 9 eps")
+    (expect-refusal e "LINALG_INV" (m 8.0) "ERR_SINGULAR: matrix is singular to working precision"
+      "an LU pivot of 8 eps is refused")))
+
+;; The shortest transforms, and the longest centered frame a signal can reflect into.
+(def- check-transform-limits ((e Env)) -> bool (!ffi !dyn)
+  (let* ((dt (rt/DT-F64)) (x (tensor e dt (list 3) (list 2.0 -3.0 5.0))) (short (h (zeros e dt (list 8))))
+         (re (h (tensor e dt (list 1) (list 5.0)))) (im (h (tensor e dt (list 1) (list 0.0))))
+         (z (run-all e "STFT_1D" (list (h x) "1" "1" "hann"))))
+    ;; A one-point window is 1 whatever its shape, so each frame is its own sample.
+    (check (and (equal (rt/tensorslot-shape (car z)) (list 3 1)) (f64= (el (car z) 0) 2.0)
+                (f64= (el (car z) 1) -3.0) (f64= (el (car z) 2) 5.0)) "one-point frames return the samples")
+    (expect-refusal e "STFT_1D" (list (h x) "0" "1" "hann") "ERR_INVALID_ARG: n-fft and hop must be positive"
+      "an n-fft of zero is refused")
+    ;; Reflection reaches at most n - 1 samples past an end, so 8 samples allow a half frame of 7, not 8.
+    (let ((r (rt/verb-dispatch (env-reg e) (env-st e) "STFT_1D" (list short "15" "4"))))
+      (check (eq (car r) 'ok) "a half frame of 7 reflects into 8 samples"))
+    (check-stft e dt 8 15 4 "hann" t)
+    (expect-refusal e "STFT_1D" (list short "16" "4") "ERR_SHAPE: signal is too short for n-fft"
+      "a half frame of 8 is refused for 8 samples")
+    ;; One bin belongs to a one-point signal, but the default length of 2 (bins - 1) is zero.
+    (check (f64= (el (run1 e "IRFFT_1D" (list re im "1")) 0) 5.0) "one bin gives a one-point signal")
+    (expect-refusal e "IRFFT_1D" (list re im) "ERR_SHAPE: n must be positive with n / 2 + 1 bins"
+      "a default length of zero is refused")))
+
 ;; Runs one group of checks against a fresh runtime state, whose tensor table is finite.
 (def- group ((reg rt/VerbRegistry) (label str) (f (fn (Env) any (!ffi !dyn)))) -> any (!io !ffi !dyn)
   (let ((st (rt/rt-state-new 1)))
@@ -678,6 +746,10 @@
       (lambda (e) (for-sizes e (dtypes) (list 1 2 3 8 17 40) check-cholesky)))
     (group reg "Cholesky pivot at and just above the limit of 8 eps" check-cholesky-tight-pivot)
     (group reg "largest matrix dimension" check-max-dim)
+    (group reg "largest right-hand side column count" check-max-columns)
+    (group reg "asymmetry at and just above the tolerance" check-symmetry-limit)
+    (group reg "LU pivot at and just above the limit of 8 eps" check-lu-tight-pivot)
+    (group reg "shortest transforms and longest reflected frame" check-transform-limits)
     (group reg "triangular solve, 8 flag combinations x 4 sizes x f32/f64"
       (lambda (e) (for-sizes e (dtypes) (list 1 2 7 24) (lambda (e2 dt n) (check-triangular e2 dt n 0)))))
     (group reg "LU solve and inverse, 6 sizes x f32/f64" (lambda (e) (for-sizes e (dtypes) (list 1 2 3 8 17 40) check-lu)))
