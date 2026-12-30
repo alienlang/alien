@@ -215,7 +215,8 @@
   (def (ffi-table-close s) ((tbl (FfiSlotTable s)) (h int)) -> (pair (FfiSlotTable s) i64)
     (if (not (fixnump h))
       (cons tbl (ADM-ABI-ERR-RANGE))
-      (let ((slots (ffislottable-slots tbl)))
-        (if (or (fx< h 1) (not (has slots h)))
+      ;; Deleting a handle that isn't in the table (they start at 1) leaves its size alone.
+      (let* ((slots (ffislottable-slots tbl)) (left (del slots h)))
+        (if (fx= (len left) (len slots))
           (cons tbl (ADM-ABI-ERR-BAD-HANDLE))
-          (cons (make-ffislottable (ffislottable-next-gen tbl) (ffislottable-max-slots tbl) (del slots h)) 0))))))
+          (cons (make-ffislottable (ffislottable-next-gen tbl) (ffislottable-max-slots tbl) left) 0))))))

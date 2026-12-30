@@ -30,7 +30,20 @@
   ;; Each byte offset in the nonempty tamper table must fall back to the slow path.
   (def- select-flips-slow-p ((h i64) (qbuf int) (rbuf int) (req str) (offs (list i64))) -> bool !ffi
     (and (not (null offs)) (select-path-p h qbuf rbuf (flip-byte req (car offs) 64) "SLOW")
+         ;; A resealed frame CRC doesn't rescue a damaged frame header either.
+         (or (fx>= (car offs) 22)
+             (select-path-p h qbuf rbuf (seal-crc (sub (flip-byte req (car offs) 64) 0 65567)) "SLOW"))
          (or (null (cdr offs)) (select-flips-slow-p h qbuf rbuf req (cdr offs)))))
+  ;; A slot whose tail repeats one nonzero word, with both CRC words forged to the values the zero-tail shortcut
+  ;; derives, must still go the slow way: only the zero check stands between it and the fast path.
+  (def- select-forged-tail-slow-p ((h i64) (qbuf int) (rbuf int) (slot str) (off i64)) -> bool !ffi
+    (let* ((ones 4294967295) (n (fx- 65532 off))
+           (body (cat (sub slot 0 off) (repeat-chunk-loop (bytes-byte 1) n (strbuf-new n))))
+           (crc (fxxor (flib/crc32c-mul (fxxor (bytes-crc32c body 0 2048) ones) 3529967469 0) ones))
+           (head (sub (enc-req (pr/OP-OPEN-SELECT) (mv-list (pr/MvBytes slot) (pr/MvBytes ""))) 0 26))
+           (frame (bytes-concat (list head (dsc/dbm-append-u32 body crc) (bytes-byte 6) (repeat-chunk-loop (bytes-byte 0) 4 (strbuf-new 4))))))
+      (select-path-p h qbuf rbuf
+        (dsc/dbm-append-u32 frame (flib/crc32c-slot-frame (bytes-crc32c head 0 26) 0)) "SLOW")))
   ;; Check one slot shape in both positions: intact requests take the fast path, damaged ones never do, and a nonzero tail
   ;; or stale slot CRC is refused even when the outer CRC32C is recomputed. The derived frame CRC matches a full pass.
   (def- select-shape-ok-p ((h i64) (qbuf int) (rbuf int) (slot str)) -> bool !ffi
@@ -39,12 +52,14 @@
                            (mv-list (pr/MvBytes (if first s "")) (pr/MvBytes (if first "" s))))))
            (r0 (funcall req slot t)) (r1 (funcall req slot nil))
            (dirty (seal-crc (sub (flip-byte slot 65531 1) 0 65532)))
-           (offs (list 5 13 18 22 25 40 121 2073 2074 40000 65557 65558 65561 65562 65566 65567 65570)))
+           (offs (list 0 4 5 8 13 16 18 20 21 22 25 40 121 2073 2074 40000 65557 65558 65561 65562 65566 65567 65570)))
       (and (fx= (flib/crc32c-slot-frame (bytes-crc32c r0 0 26) 0) (bytes-crc32c r0 0 65567))
            (fx= (flib/crc32c-slot-frame (bytes-crc32c r1 0 31) 1) (bytes-crc32c r1 0 65567))
            (select-path-p h qbuf rbuf r0 "FAST0") (select-path-p h qbuf rbuf r1 "FAST1")
            (select-flips-slow-p h qbuf rbuf r0 offs) (select-flips-slow-p h qbuf rbuf r1 offs)
            (select-path-p h qbuf rbuf (funcall req dirty t) "SLOW")
+           (select-path-p h qbuf rbuf (funcall req (seal-crc (sub (flip-byte slot 0 64) 0 65532)) t) "SLOW")
+           (select-path-p h qbuf rbuf (funcall req (seal-crc (sub (flip-byte slot 4 64) 0 65532)) nil) "SLOW")
            (select-path-p h qbuf rbuf (funcall req (flip-byte slot 65533 1) t) "SLOW")
            (select-path-p h qbuf rbuf (funcall req (flip-byte slot 100 1) nil) "SLOW"))))
 
@@ -53,6 +68,7 @@
   (def test-open-select-crc () -> bool !ffi
     (let* ((qbuf (ffi-alloc-buf 65600)) (rbuf (ffi-alloc-buf 4096)) (h (flib/r1-adm-open 5))
            (ok (and (chk "osel-small" (select-shape-ok-p h qbuf rbuf (mk-slot 0 1 1 11)))
+                    (chk "osel-forged-tail" (select-forged-tail-slow-p h qbuf rbuf (mk-slot 0 1 1 11) 232))
                     (chk "osel-2048" (select-shape-ok-p h qbuf rbuf (mk-slot 8 0 29 12)))
                     (chk "osel-2052" (select-shape-ok-p h qbuf rbuf (mk-slot 3 0 30 13)))
                     (chk "osel-large" (select-shape-ok-p h qbuf rbuf (mk-slot 64 512 64 14)))

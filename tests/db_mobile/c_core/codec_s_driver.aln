@@ -125,7 +125,7 @@
        "Ed-0123456789abcdef" "ed_0123456789abcdef" "manifest.0" "manifest.1" "manifest.2" "manifest.10" "manifest0" "genesis.adms" "genesis.admt"
        "log-1.adml" "log-2.adml" "log-0.adml" "log-01.adml" "log-.adml" "log-12.admlx" "log-1152921504606846975.adml"
        "log-1152921504606846976.adml" "log-9999999999999999999.adml" "log-18446744073709551617.adml" "log-1.adms" "log-" "log-007x" "log-x"
-       "seg-1-0.adms" "seg-12-0.adms" "seg-0-0.adms" "seg-01-0.adms" "seg-1-00.adms" "seg-1-01.adms" "seg-7-19.adms" "seg-1-0.adml" "seg--0.adms"
+       "seg-1-0.adms" "seg-1-0.admsx" "seg-12-0.adms" "seg-0-0.adms" "seg-01-0.adms" "seg-1-00.adms" "seg-1-01.adms" "seg-7-19.adms" "seg-1-0.adml" "seg--0.adms"
        "seg-1-.adms" "seg-1-0-0.adms" "seg-1152921504606846975-0.adms" "seg-1152921504606846976-0.adms" "seg-1152921504606846975-1.adms"
        "seg-1152921504606846975-123.adms" "seg-1152921504606846975-1234.adms" "seg-11529215046068469-1152921.adms" "seg-1152921504606846-11529215.adms" (cat "log-7" (fill "x" 59)) (cat "log-7" (fill "x" 60)) ".intent-failed-" ".intent-failed-unknown" ".intent-failed-b1"
        ".intent-failed-b2" ".intent-failed-.." ".intent-failed" ".intent-failedxb1" "xintent-failed-b1" "8f14e45f-ceea-467a-9575-1b3a9c1f0d11"

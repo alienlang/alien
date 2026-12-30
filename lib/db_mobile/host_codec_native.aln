@@ -91,7 +91,7 @@
     (let ((c (byte s i)))
       (cond
         ((fx<= (fxand (fx- c 65) 255) 25)
-         (encode-name-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 43) (fx+ c 32))))
+         (encode-name-loop s (fx+ i 1) n (strbuf-push-u16! sb (fxor 43 (fxshl (fx+ c 32) 8)))))
         ((or (fx<= (fxand (fx- c 97) 255) 25) (fx<= (fxand (fx- c 48) 255) 9)
              (fx= c 95) (fx= c 45))
          (encode-name-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
@@ -154,24 +154,17 @@
         (let ((fname (st/intent-failed-name boot-known bid)))
           (if (and (not (null fname)) (write-cstr-fit out out-cap fname)) (HC-OK) (HC-ERR-BAD-ARG)))))))
 
-;; Return true iff foreign ptr[off..off+n) equals Alien string s[i..n).
-(def- ptr-eq-str ((p int) (off i64) (s str) (i i64) (n i64)) -> bool !ffi
+;; Return true iff foreign ptr[i..n) equals Alien string s[i..n), stopping at the first difference.
+(def- ptr-eq-str ((p int) (s str) (i i64) (n i64)) -> bool !ffi
   (cond ((fx>= i n) t)
-        ((not (fx= (ffi-read-u8 p (fx+ off i)) (char-code-at s i))) nil)
-        (t (ptr-eq-str p off s (fx+ i 1) n))))
-
-;; Check whether C string at ptr begins with the exact 15-byte prefix ".intent-failed-".
-(def- has-intent-prefix-p ((ptr int) (i i64)) -> bool !ffi
-  (if (fx>= i 15)
-    t
-    (let ((c (ffi-read-u8 ptr i)))
-      (if (not (fx= c (char-code-at ".intent-failed-" i))) nil (has-intent-prefix-p ptr (fx+ i 1))))))
+        ((not (fx= (ffi-read-u8 p i) (byte s i))) nil)
+        (t (ptr-eq-str p s (fx+ i 1) n))))
 
 ;; Return 1 iff fname is an active .intent-failed-* marker for the current boot (fail-closed :on-error 1).
 (def hc-intent-failed-active ((fname int) (cur-boot-known bool) (cur-boot-id int)) -> i64 !ffi
   (cond
     ((ffi-ptr-null? fname) 0)
-    ((not (has-intent-prefix-p fname 0)) 0)
+    ((not (ptr-eq-str fname ".intent-failed-" 0 15)) 0)
     ((not cur-boot-known) 1)
     (t (let ((cur-s (read-cstr-max cur-boot-id 128))
              (full-s (read-cstr-max fname 143)))
@@ -184,9 +177,13 @@
 ;; ADMK / ADMT / ADMD / ADMF Record Codecs & Zero-Copy ADMN Slot Header Parser
 ;; ---------------------------------------------------------------------------
 
+;; True iff any of three required pointers is NULL.
+(def- any-null-p ((a int) (b int) (c int)) -> bool
+  (or (ffi-ptr-null? a) (ffi-ptr-null? b) (ffi-ptr-null? c)))
+
 ;; Encode AdmCreationRec (offset 0:mode, 1:cls, 8:heap_budget, 16:ed_id[17], 33:enc_name[241]) as ADMK or ADMT.
 (def- encode-creation-rec ((is-stable bool) (rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
-  (if (or (ffi-ptr-null? rec) (ffi-ptr-null? out) (ffi-ptr-null? out-len))
+  (if (any-null-p rec out out-len)
     (HC-ERR-BAD-ARG)
     (let* ((mode (ffi-read-u8 rec 0))
            (cls (ffi-read-u8 rec 1))
@@ -209,23 +206,24 @@
     (ffi-write-u8 name-ptr name-len 0)
     (HC-OK)))
 
+;; Expected name at exp-nm when a decoder's pointers and lo..hi record length are usable, else nil.
+(def- read-dec-name ((buf int) (len int) (exp-ed int) (exp-nm int) (out int) (lo i64) (hi i64)) -> (? str) !ffi
+  (if (or (any-null-p buf exp-ed out) (not (fixnump len)) (fx< len lo) (fx> len hi)) nil
+    (read-cstr-max exp-nm 240)))
+
 ;; Decode ADMK or ADMT record from buf[0..len) and populate AdmCreationRec *out.
 (def- decode-creation-rec ((is-stable bool) (buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
-  (if (or (ffi-ptr-null? buf) (ffi-ptr-null? exp-ed) (ffi-ptr-null? exp-nm) (ffi-ptr-null? out)
-          (not (fixnump len)) (fx< len 43) (fx> len 282))
-    (HC-ERR-BAD-RECORD)
-    (let ((ed-s (read-cstr-max exp-ed 16))
-          (nm-s (read-cstr-max exp-nm 240)))
-      (if (or (null ed-s) (null nm-s))
-        (HC-ERR-BAD-RECORD)
-        (let ((cr (st/dec-creation-rec is-stable (ffi-read-str buf len) ed-s nm-s)))
-          (if (null cr)
-            (HC-ERR-BAD-RECORD)
-            (progn
-              (ffi-write-u8 out 0 (st/creationrec-mode cr))
-              (ffi-write-u8 out 1 (st/creationrec-cls cr))
-              (ffi-write-u64 out 8 (st/creationrec-heap-budget cr))
-              (write-rec-names out 16 ed-s nm-s))))))))
+  (let* ((nm (read-dec-name buf len exp-ed exp-nm out 43 282)) (ed (if (null nm) nil (read-cstr-max exp-ed 16))))
+    (if (or (null ed) (null nm))
+      (HC-ERR-BAD-RECORD)
+      (let ((cr (st/dec-creation-rec is-stable (ffi-read-str buf len) ed nm)))
+        (if (null cr)
+          (HC-ERR-BAD-RECORD)
+          (progn
+            (ffi-write-u8 out 0 (st/creationrec-mode cr))
+            (ffi-write-u8 out 1 (st/creationrec-cls cr))
+            (ffi-write-u64 out 8 (st/creationrec-heap-budget cr))
+            (write-rec-names out 16 ed nm)))))))
 
 ;; Encode .created (ADMK) record.
 (def hc-admk-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
@@ -245,7 +243,7 @@
 
 ;; Encode .destroying (ADMD) record from AdmDestroyRec (0:mode, 1:cls, 2:ed_id[17], 19:enc_name[241]).
 (def hc-admd-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
-  (if (or (ffi-ptr-null? rec) (ffi-ptr-null? out) (ffi-ptr-null? out-len))
+  (if (any-null-p rec out out-len)
     (HC-ERR-BAD-ARG)
     (let* ((mode (ffi-read-u8 rec 0))
            (cls (ffi-read-u8 rec 1))
@@ -257,24 +255,20 @@
 
 ;; Decode and validate .destroying (ADMD) record into AdmDestroyRec *out.
 (def hc-admd-decode ((buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
-  (if (or (ffi-ptr-null? buf) (ffi-ptr-null? exp-ed) (ffi-ptr-null? exp-nm) (ffi-ptr-null? out)
-          (not (fixnump len)) (fx< len 35) (fx> len 274))
-    (HC-ERR-BAD-RECORD)
-    (let ((ed-s (read-cstr-max exp-ed 16))
-          (nm-s (read-cstr-max exp-nm 240)))
-      (if (or (null ed-s) (null nm-s))
-        (HC-ERR-BAD-RECORD)
-        (let ((dr (st/dec-destroy-rec (ffi-read-str buf len) ed-s nm-s)))
-          (if (null dr)
-            (HC-ERR-BAD-RECORD)
-            (progn
-              (ffi-write-u8 out 0 (st/destroyrec-mode dr))
-              (ffi-write-u8 out 1 (st/destroyrec-cls dr))
-              (write-rec-names out 2 ed-s nm-s))))))))
+  (let* ((nm (read-dec-name buf len exp-ed exp-nm out 35 274)) (ed (if (null nm) nil (read-cstr-max exp-ed 16))))
+    (if (or (null ed) (null nm))
+      (HC-ERR-BAD-RECORD)
+      (let ((dr (st/dec-destroy-rec (ffi-read-str buf len) ed nm)))
+        (if (null dr)
+          (HC-ERR-BAD-RECORD)
+          (progn
+            (ffi-write-u8 out 0 (st/destroyrec-mode dr))
+            (ffi-write-u8 out 1 (st/destroyrec-cls dr))
+            (write-rec-names out 2 ed nm)))))))
 
 ;; Encode .write-failed (ADMF) record from AdmWriteFailedRec (0:boot_known, 1:boot_id[129], 130:ed_id[17], 147:enc_name[241]).
 (def hc-admf-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
-  (if (or (ffi-ptr-null? rec) (ffi-ptr-null? out) (ffi-ptr-null? out-len))
+  (if (any-null-p rec out out-len)
     (HC-ERR-BAD-ARG)
     (let* ((bk (not (fx= (ffi-read-u8 rec 0) 0)))
            (bid (read-rec-cstr rec 1 130))
@@ -286,67 +280,61 @@
 
 ;; Decode and validate .write-failed (ADMF) record into AdmWriteFailedRec *out.
 (def hc-admf-decode ((buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
-  (if (or (ffi-ptr-null? buf) (ffi-ptr-null? exp-ed) (ffi-ptr-null? exp-nm) (ffi-ptr-null? out)
-          (not (fixnump len)) (fx< len 37) (fx> len 404))
-    (HC-ERR-BAD-RECORD)
-    (let ((ed-s (read-cstr-max exp-ed 16))
-          (nm-s (read-cstr-max exp-nm 240)))
-      (if (or (null ed-s) (null nm-s))
-        (HC-ERR-BAD-RECORD)
-        (let ((wf (st/dec-failed-rec (ffi-read-str buf len) ed-s nm-s)))
-          (if (null wf)
-            (HC-ERR-BAD-RECORD)
-            (progn
-              (ffi-write-u8 out 0 (if (st/writefailedrec-boot-known wf) 1 0))
-              (write-cstr-fit (ffi-ptr-add out 1) 129 (st/writefailedrec-boot-id wf))
-              (write-rec-names out 130 ed-s nm-s))))))))
+  (let* ((nm (read-dec-name buf len exp-ed exp-nm out 37 404)) (ed (if (null nm) nil (read-cstr-max exp-ed 16))))
+    (if (or (null ed) (null nm))
+      (HC-ERR-BAD-RECORD)
+      (let ((wf (st/dec-failed-rec (ffi-read-str buf len) ed nm)))
+        (if (null wf)
+          (HC-ERR-BAD-RECORD)
+          (progn
+            (ffi-write-u8 out 0 (if (st/writefailedrec-boot-known wf) 1 0))
+            (write-cstr-fit (ffi-ptr-add out 1) 129 (st/writefailedrec-boot-id wf))
+            (write-rec-names out 130 ed nm)))))))
 
-;; Validate common 64 KiB ADMN v1 slot framing, CRC32C, gen in [1..DB_U60_MAX], and durability pair.
-(def- admn-slot-ok-p ((slot int) (len int)) -> bool !ffi
-  (let ((sbytes (sg/ADMN-SLOT-BYTES)))
-    (and (not (ffi-ptr-null? slot)) (fixnump len) (fx= len sbytes)
+;; True iff a 64 KiB ADMN v1 slot has the right length, magic, version and trailing CRC32C.
+(def- admn-frame-ok-p ((slot int) (len int)) -> bool !ffi
+  (let ((end (fx- (sg/ADMN-SLOT-BYTES) 4)))
+    (and (not (ffi-ptr-null? slot)) (fixnump len) (fx= len (sg/ADMN-SLOT-BYTES))
          (fx= (ffi-read-u32 slot 0) 1313686593) (fx= (ffi-read-u32 slot 4) (sg/ADMN-VERSION))
-         (fx= (ffi-crc32c slot (fx- sbytes 4)) (ffi-read-u32 slot (fx- sbytes 4)))
-         (let ((gen (ffi-read-u64 slot 8)))
-           (and (fixnump gen) (fx>= gen 1) (fx<= gen (dbt/DB-U60-MAX))
-                (sg/durability-valid-p (ffi-read-u8 slot 16) (ffi-read-u8 slot 17)))))))
+         (fx= (ffi-crc32c slot end) (ffi-read-u32 slot end)))))
 
 ;; Zero-copy validate a 64 KiB ADMN v1 manifest slot directly from raw pointer (0 B GC alloc)
-;; and populate AdmSlotHeader (0:gen, 8:mode, 9:cls, 16:heap_budget).
+;; and populate AdmSlotHeader (0:gen, 8:mode, 9:cls, 16:heap_budget). A budget outside [0..DB_U60_MAX] reads as -1.
 (def hc-admn-slot-header ((slot int) (len int) (out int)) -> i64 !ffi
-  (if (or (ffi-ptr-null? out) (not (admn-slot-ok-p slot len)))
+  (if (or (ffi-ptr-null? out) (not (admn-frame-ok-p slot len)))
     (HC-ERR-BAD-RECORD)
-    (let* ((raw-bud (ffi-read-u64 slot 20))
-           (bud (if (and (fixnump raw-bud) (fx>= raw-bud 0) (fx<= raw-bud (dbt/DB-U60-MAX))) raw-bud -1)))
-      (ffi-write-u64 out 0 (ffi-read-u64 slot 8))
-      (ffi-write-u8 out 8 (ffi-read-u8 slot 16))
-      (ffi-write-u8 out 9 (ffi-read-u8 slot 17))
-      (ffi-write-i64 out 16 bud)
-      (HC-OK))))
+    (let ((gen (ffi-read-u64 slot 8)) (mode (ffi-read-u8 slot 16)) (cls (ffi-read-u8 slot 17))
+          (bud (ffi-read-u64 slot 20)))
+      (if (not (and (fixnump gen) (fx>= gen 1) (fx<= gen (dbt/DB-U60-MAX)) (sg/durability-valid-p mode cls)))
+        (HC-ERR-BAD-RECORD)
+        (progn
+          (ffi-write-u64 out 0 gen)
+          (ffi-write-u8 out 8 mode)
+          (ffi-write-u8 out 9 cls)
+          (ffi-write-i64 out 16 (if (and (fixnump bud) (fx>= bud 0) (fx<= bud (dbt/DB-U60-MAX))) bud -1))
+          (HC-OK))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Wave 2A: Pure Mountinfo, Edition Classifier, Name Parsers & Error Mappers
 ;; ---------------------------------------------------------------------------
 
-;; Parse canonical unsigned decimal u60 in ptr[i..e) (no leading zero except "0"); returns -1 on invalid.
-(def- ptr-parse-u60 ((p int) (i i64) (e i64) (acc i64) (first bool)) -> i64 !ffi
-  (if (fx>= i e) (if first -1 acc)
-    (let ((c (ffi-read-u8 p i)))
-      (cond ((or (fx< c 48) (fx> c 57) (and first (fx= c 48) (fx< (fx+ i 1) e))) -1)
-            (t (let ((d (fx- c 48)))
-                 (if (fx> acc (fx/ (fx- (dbt/DB-U60-MAX) d) 10)) -1
-                   (ptr-parse-u60 p (fx+ i 1) e (fx+ (fx* acc 10) d) nil))))))))
+;; Match the canonical decimal of v >= 0 backward from ptr[e-1], not before s; returns its first offset or -1.
+(def- match-dec-back ((p int) (s i64) (e i64) (v i64)) -> i64 !ffi
+  (let ((i (fx- e 1)) (q (fx/ v 10)))
+    (cond ((or (fx< i s) (not (fx= (ffi-read-u8 p i) (fx+ 48 (fx- v (fx* q 10)))))) -1)
+          ((fx= q 0) i)
+          (t (match-dec-back p s i q)))))
 
 ;; Return true iff foreign span ptr[s..e) equals canonical decimal "maj:min".
 (def- ptr-eq-dev ((p int) (s i64) (e i64) (maj i64) (min i64)) -> bool !ffi
-  (let ((col (ffi-find-byte p s e 58)))
-    (and (fx> col s) (fx< (fx+ col 1) e) (fx= (ptr-parse-u60 p s col 0 t) maj) (fx= (ptr-parse-u60 p (fx+ col 1) e 0 t) min))))
+  (let ((col (fx- (match-dec-back p s e min) 1)))
+    (and (fx> col s) (fx= (ffi-read-u8 p col) 58) (fx= (match-dec-back p s col maj) s))))
 
 ;; Return true iff CSV option span ptr[pos..oe) contains tok (optionally allowing ":..." suffix).
 (def- csv-has-tok ((p int) (pos i64) (oe i64) (tok str) (tlen i64) (colon bool)) -> bool !ffi
   (let* ((cm (ffi-find-byte p pos oe 44)) (se (if (fx< cm 0) oe cm)) (sl (fx- se pos)))
     (cond ((and (or (fx= sl tlen) (and colon (fx> sl tlen) (fx= (ffi-read-u8 p (fx+ pos tlen)) 58)))
-                (ptr-eq-str p pos tok 0 tlen)) t)
+                (ptr-eq-str (ffi-ptr-add p pos) tok 0 tlen)) t)
           ((fx< cm 0) nil)
           (t (csv-has-tok p (fx+ cm 1) oe tok tlen colon)))))
 
@@ -354,37 +342,44 @@
 (def- csv-either ((p int) (s6 i64) (e6 i64) (so i64) (soe i64) (tok str) (colon bool)) -> bool !ffi
   (or (csv-has-tok p s6 e6 tok (len tok) colon) (csv-has-tok p so soe tok (len tok) colon)))
 
-;; Advance past spaces at i in [i..e) and return (tok-start . tok-end), with tok-start == e if exhausted.
-(def- next-sp-tok ((p int) (i i64) (e i64)) -> (pair i64 i64) !ffi
-  (if (or (fx>= i e) (not (fx= (ffi-read-u8 p i) 32)))
-    (let ((sp (if (fx>= i e) -1 (ffi-find-byte p i e 32)))) (cons i (if (fx< sp 0) e sp)))
-    (next-sp-tok p (fx+ i 1) e)))
+;; Offset of the first byte in [i..e) that isn't a space, or e.
+(def- skip-sp ((p int) (i i64) (e i64)) -> i64 !ffi
+  (if (and (fx< i e) (fx= (ffi-read-u8 p i) 32)) (skip-sp p (fx+ i 1) e) i))
+
+;; End of the token that starts at i: the next space in [i..e), or e.
+(def- tok-end ((p int) (i i64) (e i64)) -> i64 !ffi
+  (let ((sp (ffi-find-byte p i e 32))) (if (fx< sp 0) e sp)))
+
+;; End of the first token at or after i.
+(def- next-tok-end ((p int) (i i64) (e i64)) -> i64 !ffi (tok-end p (skip-sp p i e) e))
 
 ;; Scan space-delimited tokens in [pos..nl): mode 0 checks overlong dev match, mode 1 finds "-" separator end.
 (def- scan-mi-toks ((p int) (pos i64) (nl i64) (mode i64) (maj i64) (min i64)) -> i64 !ffi
-  (let* ((t0 (next-sp-tok p pos nl)) (ts (car t0)) (te (cdr t0)))
+  (let* ((ts (skip-sp p pos nl)) (te (tok-end p ts nl)))
     (cond ((fx>= ts nl) (if (fx= mode 0) 0 -1))
           ((fx= mode 0) (if (ptr-eq-dev p ts te maj min) 1 (scan-mi-toks p te nl 0 maj min)))
           ((and (fx= (fx- te ts) 1) (fx= (ffi-read-u8 p ts) 45)) te)
           (t (scan-mi-toks p te nl 1 maj min)))))
 
+;; Classify the filesystem [fs..fe) under its mount options [s6..e6) and super options [so..soe): 1 POWER, else -1.
+(def- mi-fs-class ((p int) (s6 i64) (e6 i64) (fs i64) (fe i64) (so i64) (soe i64)) -> i64 !ffi
+  (cond ((or (not (fx= (fx- fe fs) 4)) (csv-either p s6 e6 so soe "nobarrier" nil)
+             (csv-either p s6 e6 so soe "barrier=0" nil)) -1)
+        ((ptr-eq-str (ffi-ptr-add p fs) "ext4" 0 4) 1)
+        ((and (ptr-eq-str (ffi-ptr-add p fs) "f2fs" 0 4) (not (csv-either p s6 e6 so soe "checkpoint=disable" t))
+              (or (csv-either p s6 e6 so soe "fsync_mode=posix" nil)
+                  (csv-either p s6 e6 so soe "fsync_mode=strict" nil))) 1)
+        (t -1)))
+
 ;; Evaluate one mountinfo line [s..nl) with llen < 2048: returns 0 (unrelated), 1 (matched POWER), -1 (fail-closed).
 (def- parse-mi-line ((p int) (s i64) (nl i64) (maj i64) (min i64)) -> i64 !ffi
-  (let* ((t1 (next-sp-tok p s nl)) (t2 (next-sp-tok p (cdr t1) nl)) (t3 (next-sp-tok p (cdr t2) nl)))
-    (if (or (fx>= (car t3) nl) (not (ptr-eq-dev p (car t3) (cdr t3) maj min))) 0
-      (let* ((t4 (next-sp-tok p (cdr t3) nl)) (t5 (next-sp-tok p (cdr t4) nl)) (t6 (next-sp-tok p (cdr t5) nl))
-             (ad (if (fx>= (car t6) nl) -1 (scan-mi-toks p (cdr t6) nl 1 0 0))))
+  (let* ((s3 (skip-sp p (next-tok-end p (next-tok-end p s nl) nl) nl)) (e3 (tok-end p s3 nl)))
+    (if (not (ptr-eq-dev p s3 e3 maj min)) 0
+      (let* ((s6 (skip-sp p (next-tok-end p (next-tok-end p e3 nl) nl) nl)) (e6 (tok-end p s6 nl))
+             (ad (scan-mi-toks p e6 nl 1 0 0)))
         (if (fx< ad 0) -1
-          (let* ((tfs (next-sp-tok p ad nl)) (tsr (next-sp-tok p (cdr tfs) nl)) (tso (next-sp-tok p (cdr tsr) nl))
-                 (s6 (car t6)) (e6 (cdr t6)) (fs (car tfs)) (fl (fx- (cdr tfs) fs)) (so (car tso)) (soe (cdr tso)))
-            (if (or (fx>= fs nl) (fx>= so nl)) -1
-              (let ((nb (or (csv-either p s6 e6 so soe "nobarrier" nil) (csv-either p s6 e6 so soe "barrier=0" nil))))
-                (cond ((and (fx= fl 4) (ptr-eq-str p fs "ext4" 0 4)) (if nb -1 1))
-                      ((and (fx= fl 4) (ptr-eq-str p fs "f2fs" 0 4))
-                       (if (and (not nb) (not (csv-either p s6 e6 so soe "checkpoint=disable" t))
-                                (or (csv-either p s6 e6 so soe "fsync_mode=posix" nil)
-                                    (csv-either p s6 e6 so soe "fsync_mode=strict" nil))) 1 -1))
-                      (t -1))))))))))
+          (let* ((fs (skip-sp p ad nl)) (fe (tok-end p fs nl)) (so (skip-sp p (next-tok-end p fe nl) nl)))
+            (if (fx>= so nl) -1 (mi-fs-class p s6 e6 fs fe so (tok-end p so nl)))))))))
 
 ;; Scan mountinfo lines in ptr[off..n) using SIMD ffi-find-byte; returns 2 (POWER) iff >= 1 match and all pass, else 1.
 (def- parse-mi-loop ((p int) (off i64) (n i64) (maj i64) (min i64) (found bool)) -> i64 !ffi
@@ -406,26 +401,24 @@
           (fx>= (ffi-find-byte text 0 tlen 0) 0) (fx>= (ffi-find-byte text 0 tlen 13) 0))
     1 (parse-mi-loop text 0 tlen maj min nil)))
 
-;; Parse decimal u60 prefix at ptr[i..lim); stops at first non-digit and returns (val . next-i).
-(def- parse-dec-prefix ((p int) (i i64) (lim i64) (acc i64)) -> (pair i64 i64) !ffi
-  (if (fx>= i lim) (cons acc i)
-    (let ((c (ffi-read-u8 p i)))
-      (if (or (fx< c 48) (fx> c 57)) (cons acc i)
-        (let ((d (fx- c 48)))
-          (if (fx> acc (fx/ (fx- (dbt/DB-U60-MAX) d) 10)) (cons -1 i)
-            (parse-dec-prefix p (fx+ i 1) lim (fx+ (fx* acc 10) d))))))))
+;; Parse decimal u60 prefix at ptr[i..lim); returns its value and the first unread offset, or -1 on overflow.
+(def- parse-dec-prefix ((p int) (i i64) (lim i64) (acc i64)) -> (values i64 i64) !ffi
+  (if (fx>= i lim) (values acc i)
+    (let ((d (fxand (fx- (ffi-read-u8 p i) 48) 255)))
+      (cond ((fx> d 9) (values acc i))
+            ((fx> acc (fx/ (fx- (dbt/DB-U60-MAX) d) 10)) (values -1 i))
+            (t (parse-dec-prefix p (fx+ i 1) lim (fx+ (fx* acc 10) d)))))))
 
 ;; Parse sequence number from filename: mode 0="log-<u60>...", mode 1="seg-<u60>-0.adms"; returns 0 on mismatch.
 (def hc-parse-seq-name ((mode i64) (fname int)) -> int !ffi
   (let ((n (if (ffi-ptr-null? fname) -1 (cstr-len-bounded fname 0 64))))
-    (cond
-      ((and (fx= mode 0) (fx>= n 5) (ptr-eq-str fname 0 "log-" 0 4))
-       (let ((v (car (parse-dec-prefix fname 4 n 0)))) (if (fx> v 0) v 0)))
-      ((and (fx= mode 1) (fx>= n 12) (ptr-eq-str fname 0 "seg-" 0 4)
-            (fx>= (ffi-read-u8 fname 4) 49) (fx<= (ffi-read-u8 fname 4) 57))
-       (let* ((pr (parse-dec-prefix fname 4 n 0)) (v (car pr)) (nx (cdr pr)))
-         (if (and (fx> v 0) (fx= (fx- n nx) 7) (ptr-eq-str fname nx "-0.adms" 0 7)) v 0)))
-      (t 0))))
+    (if (not (or (and (fx= mode 0) (fx>= n 5) (ptr-eq-str fname "log-" 0 4))
+                 (and (fx= mode 1) (fx>= n 12) (ptr-eq-str fname "seg-" 0 4) (not (fx= (ffi-read-u8 fname 4) 48)))))
+      0
+      (bind (v nx) (parse-dec-prefix fname 4 n 0)
+        (if (and (fx> v 0)
+                 (or (fx= mode 0) (and (fx= (fx- n nx) 7) (ptr-eq-str (ffi-ptr-add fname nx) "-0.adms" 0 7))))
+          v 0)))))
 
 ;; Validate AlienTouch bridge storeId (1..64 bytes of [a-zA-Z0-9_-]); returns ADM_OK (0) or ADM_ERR_BAD_ARG (-1).
 (def hc-bridge-validate-store-id ((sid int)) -> i64 !ffi
