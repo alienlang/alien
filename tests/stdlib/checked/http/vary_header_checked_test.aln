@@ -1,0 +1,1054 @@
+;;; RFC 9110 12.5.5 Vary header conformance: error codes, meta, iterator, matcher, emitter.
+;;; Also the allocation probe (gc-probe-0 / gc-probe-2000) exercised by run_pkg_test.aln
+;;; at -O1 / -O2 / -Os; it touches every zero-alloc export, so any future alloc leaks.
+;;; The `oracle` entry checks one Python-generated TSV line per case (validator rc and
+;;; absolute err-off, full iterator spans, matcher verdict, canonical bytes); the
+;;; `early-refusals` and `scaling` entries drive the O(1) refusal and N-vs-4N gates.
+(import vary_header_checked :as v)
+
+;; Fail-loud assertion with the mutation-gate tag (rc 1, never a fake PASS string).
+(def- must ((ok bool) (tag str)) -> bool
+  (if ok t (error (cat "VARY_ASSERT " tag))))
+
+;; Strings here are wire literals; copy bytes without any Unicode conversion.
+(def- fill ((s str) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (>= i (len s)) b (fill s (u8-vec-set b i (byte s i)) (+ i 1))))
+
+;; Borrowable input for fixed goldens.
+(def- wire ((s str)) -> u8-vec (fill s (u8-vec-make (len s) 0) 0))
+
+;; Repeat a wire fragment, front to back.
+(def- rep ((s str) (n i64) (acc str)) -> str (if (<= n 0) acc (rep s (- n 1) (cat acc s))))
+
+;; Match consecutive record slots against their expected values.
+(def- slots ((m &i64-vec) (i i64) (want (list i64))) -> bool
+  (or (null want) (and (= (i64-vec-ref m i) (car want)) (slots m (+ i 1) (cdr want)))))
+
+;; Validate with ample budgets except where a case sets them; check rc and err-off.
+(def- rc-of ((s str) (start i64) (end i64) (f i64) (ml i64) (mf i64) (want i64) (want-off i64)) -> bool
+  (let ((m (v/vary-validate (wire s) start end f ml mf)))
+    (and (= (v/vary-meta-rc m) want) (= (v/vary-meta-err-off m) want-off))))
+
+;; Validate from 0 with default budgets and check the rc only.
+(def- code ((s str) (f i64)) -> i64
+  (v/vary-meta-rc (v/vary-validate (wire s) 0 (len s) f 4096 4096)))
+
+;; Each fixture checks the exact error class, not just rejection.
+(def- cases-n ((f i64) (want i64) (xs (list str))) -> bool
+  (or (null xs) (and (= (code (car xs) f) want) (cases-n f want (cdr xs)))))
+
+;; Default-budget validation returning the element count.
+(def- cnt ((s str) (f i64)) -> i64
+  (v/vary-meta-field-count (v/vary-validate (wire s) 0 (len s) f 4096 4096)))
+
+;; -1: every argument out of range, at both start = 0 and start > 0 / no-start forms.
+(def- args () -> bool
+  (let ((b (wire "Accept")))
+    (and (rc-of "Accept" -1 6 0 4096 4096 -1 -1)
+         (rc-of "Accept" 0 7 0 4096 4096 -1 0)
+         (rc-of "Accept" 4 3 0 4096 4096 -1 4)
+         (rc-of "Accept" 0 6 -1 4096 4096 -1 0)
+         (rc-of "Accept" 0 6 16 4096 4096 -1 0)
+         (rc-of "Accept" 0 6 32 4096 4096 -1 0)
+         (rc-of "Accept" 0 6 0 -1 4096 -1 0)
+         (rc-of "Accept" 0 6 0 4096 -1 -1 0)
+         (rc-of "Accept" 0 6 4 4096 65 -1 0)
+         (rc-of "Accept" 0 6 4 4096 64 0 6)
+         (rc-of "Accept" 0 6 0 5 4096 -10 6)
+         (rc-of "Accept" 0 6 0 6 4096 0 6)
+         (rc-of "Accept" 0 6 15 4096 64 0 6)
+         (= (v/vary-meta-rc (v/vary-validate-into b 0 6 0 4096 4096 (i64-vec-make 11 9))) -1)
+         (= (v/vary-meta-flags-seen (v/vary-validate b 0 6 16 4096 4096)) 16)
+         (= (v/vary-meta-rc (v/vary-validate b 0 6 15 4096 64)) 0))))
+
+;; Iterator arguments: bad spans and flags report -1 at `start`, over-max-len -10.
+(def- iter-args () -> bool
+  (let ((b (wire "Accept")))
+    (and (= (i64-vec-ref (v/vary-next-field-into b 0 -1 6 0 4096 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 7 6 0 4096 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 2 1 6 0 4096 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 0 7 0 4096 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b -1 0 6 0 4096 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 0 6 16 4096 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 0 6 -1 4096 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 0 6 0 -1 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 0 6 0 5 (i64-vec-make 5 0)) 4) -10)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 0 6 0 5 (i64-vec-make 5 0)) 0) 6)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 0 6 0 6 (i64-vec-make 5 0)) 4) 0)
+         (= (i64-vec-ref (v/vary-next-field-into (wire "01234567") 2 2 8 0 6 (i64-vec-make 5 0)) 4) 0))))
+
+;; -2 / -11: empty header vs empty elements, at offsets 0 and > 0.
+(def- empty () -> bool
+  (and (rc-of "" 0 0 0 4096 4096 -2 0)
+       (rc-of "   " 0 3 0 4096 4096 -2 3)
+       (rc-of "X " 1 2 0 4096 4096 -2 2)
+       (rc-of "," 0 1 0 4096 4096 -11 0)
+       (rc-of " , " 0 3 0 4096 4096 -11 1)
+       (rc-of ",Accept" 0 7 0 4096 4096 -11 0)
+       (rc-of "Accept," 0 7 0 4096 4096 -11 7)
+       (rc-of "Accept, ,Origin" 0 14 0 4096 4096 -11 8)
+       (cases-n 1 0 (list "" "   " "," " , " ",Accept" "Accept," "Accept, ,Origin" " , , "))
+       (= (cnt ",Accept" 1) 1)
+       (= (cnt "Accept," 1) 1)))
+
+;; Byte-vector bad-byte fixture helper.
+(def- bin1 ((xs (list i64)) (a i64) (e i64) (want i64) (want-off i64)) -> bool
+  (let ((m (v/vary-validate (u8-vec-from-list xs) a e 0 4096 4096)))
+    (and (= (v/vary-meta-rc m) want) (= (v/vary-meta-err-off m) want-off))))
+
+;; -3 / -12: printable separators vs control / non-ASCII bytes, at 0 and > 0.
+(def- bad-bytes () -> bool
+  (and (cases-n 0 -3 (list "A/B" "A;B" "A=B" "A[B" "A]B" "A{B" "A}B" "A?B" "A@B" "A<B" "A>B" "A(B" "A)B" " a;b"))
+       (bin1 (list 97 34) 0 2 -3 1)
+       (bin1 (list 65 58 66) 0 3 -3 1)
+       (bin1 (list 88 88 65 128 66) 2 5 -12 3)
+       (bin1 (list 65 11 66) 0 3 -12 1)
+       (bin1 (list 65 12 66) 0 3 -12 1)
+       (bin1 (list 65 127 66) 0 3 -12 1)
+       (bin1 (list 65 128 66) 0 3 -12 1)
+       (bin1 (list 65 255 66) 0 3 -12 1)))
+
+;; Every RFC 9110 separator byte is refused as -3 inside an entry (single-char sweep).
+(def- seps () -> bool
+  (and (bin1 (list 65 34 66) 0 3 -3 1)
+       (bin1 (list 65 40 66) 0 3 -3 1)
+       (bin1 (list 65 41 66) 0 3 -3 1)
+       (bin1 (list 65 47 66) 0 3 -3 1)
+       (bin1 (list 65 58 66) 0 3 -3 1)
+       (bin1 (list 65 59 66) 0 3 -3 1)
+       (bin1 (list 65 60 66) 0 3 -3 1)
+       (bin1 (list 65 61 66) 0 3 -3 1)
+       (bin1 (list 65 62 66) 0 3 -3 1)
+       (bin1 (list 65 63 66) 0 3 -3 1)
+       (bin1 (list 65 64 66) 0 3 -3 1)
+       (bin1 (list 65 91 66) 0 3 -3 1)
+       (bin1 (list 65 92 66) 0 3 -3 1)
+       (bin1 (list 65 93 66) 0 3 -3 1)
+       (bin1 (list 65 123 66) 0 3 -3 1)
+       (bin1 (list 65 125 66) 0 3 -3 1)
+       (bin1 (list 65 0 66) 0 3 -12 1)
+       (bin1 (list 65 31 66) 0 3 -12 1)))
+
+;; -4: pseudo-headers refuse at the `:`, never confused with a mid-token `:` (-3).
+(def- pseudo () -> bool
+  (and (rc-of ":path" 0 5 0 4096 4096 -4 0)
+       (rc-of ":" 0 1 0 4096 4096 -4 0)
+       (rc-of "Accept, :path" 0 13 0 4096 4096 -4 8)
+       (rc-of "  " 0 2 0 4096 4096 -2 2)
+       (= (code "A:B" 0) -3)))
+
+;; -5: SP-separated tokens without a comma.
+(def- missing-comma () -> bool
+  (and (rc-of "Accept Encoding" 0 15 0 4096 4096 -5 7)
+       (rc-of " Accept Encoding" 0 16 0 4096 4096 -5 8)
+       (rc-of "A B" 0 3 0 4096 4096 -5 2)))
+
+;; -6 / -8: wildcards under strict / mixed / forbid, at 0 and > 0.
+(def- wildcards () -> bool
+  (and (rc-of "*" 0 1 0 4096 4096 0 1)
+       (rc-of "*" 0 1 8 4096 4096 -8 0)
+       (rc-of "*, Origin" 0 9 0 4096 4096 -6 3)
+       (rc-of "Origin, *" 0 9 0 4096 4096 -6 8)
+       (rc-of "*, Origin" 0 9 2 4096 4096 0 9)
+       (rc-of "Origin, *" 0 9 2 4096 4096 0 9)
+       (rc-of "*, Origin" 0 9 8 4096 4096 -8 0)
+       (rc-of "Origin, *" 0 9 8 4096 4096 -8 8)
+       (rc-of "*, Origin" 0 9 10 4096 4096 -8 0)
+       (= (code "* , *" 0) 0)
+       (= (code "* , *" 8) -8)))
+
+;; Wildcard counts and single-char low-byte fields (metric-level wildcard checks).
+;; is-wildcard is strictly 0 or 1 (cache-safety contract), even with two stars.
+(def- multi-star () -> bool
+  (let ((a (v/vary-validate (wire "*") 0 1 0 4096 4096))
+        (b (v/vary-validate (wire "* , *") 0 5 0 4096 4096))
+        (c (v/vary-validate (wire "*, Accept") 0 9 2 4096 4096))
+        (d (v/vary-validate (wire "!") 0 1 0 4096 4096))
+        (e (v/vary-validate (wire "A") 0 1 0 4096 4096))
+        (g (v/vary-validate (wire "*, Accept, *") 0 12 2 4096 4096)))
+    (and (slots a 0 (list 0 1 0 1 0 0 0 0 1 -1 0 0))
+         (slots b 0 (list 0 5 0 1 0 0 0 0 1 -1 0 0))
+         (slots g 0 (list 0 12 1 1 4 0 1 0 1 3 6 2))
+         (= (v/vary-meta-field-count c) 1)
+         (= (v/vary-meta-is-wildcard c) 1)
+         (= (v/vary-meta-is-wildcard b) 1)
+         (= (v/vary-meta-is-wildcard g) 1)
+         (= (v/vary-meta-field-count g) 1)
+         (= (v/vary-meta-canon-len g) 1)
+         (= (v/vary-meta-canon-len c) 1)
+         (= (v/vary-meta-unknown-count c) 0)
+         (= (v/vary-meta-common-mask c) 4)
+         (= (v/vary-meta-common-mask (v/vary-validate (wire "Accept, *") 0 9 2 4096 4096)) 4)
+         (= (v/vary-meta-field-count d) 1)
+         (= (v/vary-meta-is-wildcard d) 0)
+         (= (v/vary-meta-unknown-count d) 1)
+         (= (v/vary-meta-field-count e) 1)
+         (= (v/vary-meta-is-wildcard e) 0)
+         (rc-of "*, *, A" 0 7 0 4096 4096 -6 6)
+         (rc-of "*, *, A" 0 7 2 4096 4096 0 7))))
+
+;; Entry-shape errors (-3 / -4 / -12) beat identity errors (-6) and budgets (-9).
+(def- precedence () -> bool
+  (and (rc-of "/A" 0 2 0 4096 0 -3 0)
+       (rc-of "*, /A" 0 4 0 4096 4096 -3 3)
+       (rc-of "*, :p" 0 4 0 4096 4096 -4 3)
+       (rc-of "A A" 0 3 4 4096 64 -5 2)
+       (rc-of "A, A X" 0 6 4 4096 64 -7 3)
+       (rc-of "A, A" 0 4 4 4096 1 -9 3)))
+
+;; -7 / -9: duplicates and field budgets (cardinality counts field-names only).
+;; has-dup is sticky once a duplicate is seen.
+(def- dups () -> bool
+  (and (rc-of "Accept, accept" 0 14 4 4096 64 -7 8)
+       (rc-of "Accept, Accept" 0 14 4 4096 64 -7 8)
+       (rc-of "Accept, accept" 0 14 0 4096 4096 0 14)
+       (= (v/vary-meta-has-dup (v/vary-validate (wire "Accept, accept") 0 14 0 4096 4096)) 1)
+       (= (v/vary-meta-has-dup (v/vary-validate (wire "Accept, Origin") 0 14 0 4096 4096)) 0)
+       (= (v/vary-meta-has-dup (v/vary-validate (wire "A, A, B") 0 7 0 4096 4096)) 1)
+       (= (v/vary-meta-has-dup (v/vary-validate (wire "A, B, B, C") 0 10 0 4096 4096)) 1)
+       (= (v/vary-meta-has-dup (v/vary-validate (wire "A, B, C, D") 0 10 0 4096 4096)) 0)
+       (rc-of "A, B, C, A" 0 10 0 4096 3 -9 9)
+       (rc-of "A, B, C" 0 7 0 4096 3 0 7)
+       (rc-of "*" 0 1 0 4096 0 0 1)
+       (rc-of "A, *" 0 4 2 4096 1 0 4)))
+
+;; Wildcards never consume the duplicate lookback: 65+ stars between two copies
+;; of one field name still report has-dup = 1 and -7 under FLAG-REJECT.
+(def- star-dups () -> bool
+  (let ((s65 (cat "A" (rep ", *" 65 "") ", A"))
+        (s70 (cat "A" (rep ", *" 70 "") ", A")))
+    (and (= (v/vary-meta-rc (v/vary-validate (wire s65) 0 (len s65) 6 4096 64)) -7)
+         (= (v/vary-meta-has-dup (v/vary-validate (wire s65) 0 (len s65) 2 4096 4096)) 1)
+         (= (v/vary-meta-rc (v/vary-validate (wire s70) 0 (len s70) 6 4096 64)) -7)
+         (= (v/vary-meta-has-dup (v/vary-validate (wire s70) 0 (len s70) 2 4096 4096)) 1)
+         (= (v/vary-meta-field-count (v/vary-validate (wire s70) 0 (len s70) 2 4096 4096)) 2))))
+
+;; Prefixes are not duplicates or matches: length equality is exact.
+(def- prefix-dups () -> bool
+  (and (rc-of "Accept, AcceptX" 0 15 4 4096 64 0 15)
+       (= (v/vary-meta-has-dup (v/vary-validate (wire "Accept, AcceptX") 0 15 0 4096 4096)) 0)
+       (= (v/vary-contains-field? (wire "Accept") 0 6 (wire "AcceptX") 0 7 0 4096 4096) 0)
+       (= (v/vary-contains-field? (wire "AcceptX") 0 7 (wire "Accept") 0 6 0 4096 4096) 0)))
+
+;; -10: max-len global pre-check reports err-off at `end`.
+(def- long () -> bool
+  (and (rc-of " Accept" 0 7 0 6 4096 -10 7)
+       (rc-of " Accept" 1 7 0 6 4096 0 7)
+       (rc-of " Accept" 0 7 0 7 4096 0 7)
+       (= (v/vary-canonical-size (wire " Accept") 1 7 0 6 4096) 6)))
+
+;; Each common name alone at offset 0: exact mask bit (kills every letter-offset fault).
+;; Uppercase spellings pin the A / Z fold edges (65 and 90).
+(def- common-names () -> bool
+  (let ((bit (lambda ((s str) (want i64))
+               (= (v/vary-meta-common-mask (v/vary-validate (wire s) 0 (len s) 0 4096 4096)) want))))
+    (and (bit "accept-encoding" 1) (bit "accept-language" 2) (bit "accept" 4)
+         (bit "origin" 8) (bit "user-agent" 16) (bit "cookie" 32)
+         (bit "authorization" 64) (bit "accept-charset" 128) (bit "range" 256)
+         (bit "save-data" 512)
+         (bit "ACCEPT" 4) (bit "AUTHORIZATION" 64) (bit "Accept" 4)
+         (bit "ACCEPT-ENCODING" 1) (bit "Save-Data" 512))))
+
+;; Uppercase detection: A / Z edge bytes, neighbors, and stickiness once set.
+(def- upper-bytes () -> bool
+  (and (= (v/vary-meta-has-upper (v/vary-validate (wire "ABC") 0 3 0 4096 4096)) 1)
+       (= (v/vary-meta-has-upper (v/vary-validate (wire "aBC") 0 3 0 4096 4096)) 1)
+       (= (v/vary-meta-has-upper (v/vary-validate (wire "a-b") 0 3 0 4096 4096)) 0)
+       (= (v/vary-meta-has-upper (v/vary-validate (wire "A") 0 1 0 4096 4096)) 1)
+       (= (v/vary-meta-has-upper (v/vary-validate (wire "Z") 0 1 0 4096 4096)) 1)
+       (= (v/vary-meta-has-upper (v/vary-validate (wire "a") 0 1 0 4096 4096)) 0)
+       (= (v/vary-meta-has-upper (v/vary-validate (wire "z") 0 1 0 4096 4096)) 0)
+       (= (v/vary-meta-has-upper (v/vary-validate (wire "Ab, cd") 0 6 0 4096 4096)) 1)
+       (= (v/vary-meta-has-upper (v/vary-validate (wire "cd, Ab") 0 6 0 4096 4096)) 1)
+       (= (v/vary-meta-has-upper (v/vary-validate (wire "ab, CD, ef") 0 10 0 4096 4096)) 1)))
+
+;; First-field span at offset > 0 (length must not absorb the start position).
+(def- first-off () -> bool
+  (let ((m (v/vary-validate (wire "  Accept") 0 8 0 4096 4096)))
+    (and (= (v/vary-meta-first-field-off m) 2) (= (v/vary-meta-first-field-len m) 6))))
+
+;; All 10 common headers in mixed case: ids, bitmask, unknown count, first-field span.
+(def- commons () -> bool
+  (let* ((s "Accept-Encoding, ACCEPT-language, aCCEPT, Origin, User-Agent, COOKIE, Authorization, accept-charset, Range, Save-Data, X-Extra")
+         (m (v/vary-validate (wire s) 0 (len s) 0 4096 4096)))
+    (and (slots m 0 (list 0 (len s) 11 0 1023 1 1 0 126 0 15))
+         (= (v/vary-meta-first-field-len m) 15)
+         (cases-n 0 0 (list "ACCEPT-ENCODING" "accept-language" "range")))))
+
+;; Digit fields and mixed spans: full metric rows with digits and unknown names.
+(def- digits-meta () -> bool
+  (let ((m (v/vary-validate (wire "K1, X-Extra2") 0 12 0 4096 4096)))
+    (and (slots m 0 (list 0 12 2 0 0 2 1 0 12 0 2 0))
+         (= (v/vary-meta-first-field-len m) 2))))
+
+;; Iterator: exact (off, len, cid, next, rc) tuples over a mixed header, plus strictness.
+(def- itn ((s str) (start i64) (end i64) (f i64) (pos i64)
+          (off i64) (l i64) (cid i64) (nx i64) (rc i64)) -> bool
+  (let ((o (v/vary-next-field-into (wire s) start pos end f 4096 (i64-vec-make 5 9))))
+    (and (= (i64-vec-ref o 0) off) (= (i64-vec-ref o 1) l) (= (i64-vec-ref o 2) cid)
+         (= (i64-vec-ref o 3) nx) (= (i64-vec-ref o 4) rc))))
+
+;; Walk one full iterator sequence, checking every entry slot, then done.
+(def- iters () -> bool
+  (let* ((s "Accept-Encoding, origin, X-Extra") (b (wire s))
+         (o1 (v/vary-next-field-into b 0 0 (len s) 0 4096 (i64-vec-make 5 9)))
+         (n1 (i64-vec-ref o1 3))
+         (o2 (v/vary-next-field-into b 0 n1 (len s) 0 4096 (i64-vec-make 5 9)))
+         (n2 (i64-vec-ref o2 3))
+         (o3 (v/vary-next-field-into b 0 n2 (len s) 0 4096 (i64-vec-make 5 9)))
+         (n3 (i64-vec-ref o3 3))
+         (o4 (v/vary-next-field-into b 0 n3 (len s) 0 4096 (i64-vec-make 5 9))))
+    (and (= (i64-vec-ref o1 0) 0) (= (i64-vec-ref o1 1) 15) (= (i64-vec-ref o1 2) 0) (= (i64-vec-ref o1 4) 0)
+         (= (i64-vec-ref o2 0) 17) (= (i64-vec-ref o2 1) 6) (= (i64-vec-ref o2 2) 3) (= (i64-vec-ref o2 4) 0)
+         (= (i64-vec-ref o3 0) 25) (= (i64-vec-ref o3 1) 7) (= (i64-vec-ref o3 2) -1) (= (i64-vec-ref o3 4) 0)
+         (= (i64-vec-ref o4 4) 2)
+         (itn "*" 0 1 0 0 0 1 -1 1 1)
+         (itn "*" 0 1 8 0 0 0 -1 0 -8)
+         (itn "A, *" 0 4 0 3 3 1 -1 4 1)
+         (itn "A," 0 2 0 0 0 1 -1 1 0)
+         (itn "A," 0 2 0 1 2 0 -1 2 -11)
+         (itn ",A" 0 2 0 0 0 0 -1 0 -11)
+         (itn ",A" 0 2 1 0 1 1 -1 2 0)
+         (itn "" 0 0 0 0 0 0 -1 0 -2)
+         (itn "" 0 0 1 0 0 0 -1 0 2)
+         (itn "   " 0 3 0 0 3 0 -1 3 -2)
+         (itn "A" 0 1 0 1 1 0 -1 1 2)
+         (itn "A " 0 2 0 1 2 0 -1 2 2)
+         (itn "xx,A" 2 4 0 2 2 0 -1 2 -11)
+         (itn "xx   " 2 5 0 2 5 0 -1 5 -2)
+         (itn "xx,A" 2 4 1 2 3 1 -1 4 0)
+         (itn "xxA, B" 2 6 0 2 2 1 -1 3 0)
+         (itn "xxA, B" 2 6 0 3 5 1 -1 6 0)
+         (= (i64-vec-ref (v/vary-next-field-into (wire "A") 0 1 1 0 4096 (i64-vec-make 4 7)) 0) 7))))
+
+;; Iterator mirrors validator shape errors at the same absolute offsets.
+(def- iter-mirror () -> bool
+  (let* ((b (wire "*, /A"))
+         (o1 (v/vary-next-field-into b 0 0 4 0 4096 (i64-vec-make 5 0)))
+         (o2 (v/vary-next-field-into b 0 (i64-vec-ref o1 3) 4 0 4096 (i64-vec-make 5 0))))
+    (and (itn "/A" 0 2 0 0 0 0 -1 0 -3)
+         (itn ":p" 0 2 0 0 0 0 -1 0 -4)
+         (itn "A B" 0 3 0 0 2 0 -1 2 -5)
+         (= (i64-vec-ref o1 4) 1)
+         (= (i64-vec-ref o2 4) -3)
+         (= (i64-vec-ref o2 0) 3))))
+
+;; Iterator is stateless: -6 / -7 / -9 never fire here (validate first for those).
+(def- iter-stateless () -> bool
+  (let* ((a (wire "*, A"))
+         (s1 (v/vary-next-field-into a 0 0 4 0 4096 (i64-vec-make 5 0)))
+         (s2 (v/vary-next-field-into a 0 (i64-vec-ref s1 3) 4 0 4096 (i64-vec-make 5 0)))
+         (s3 (v/vary-next-field-into a 0 (i64-vec-ref s2 3) 4 0 4096 (i64-vec-make 5 0)))
+         (b (wire "A, A"))
+         (t1 (v/vary-next-field-into b 0 0 4 4 4096 (i64-vec-make 5 0)))
+         (t2 (v/vary-next-field-into b 0 (i64-vec-ref t1 3) 4 4 4096 (i64-vec-make 5 0)))
+         (t3 (v/vary-next-field-into b 0 (i64-vec-ref t2 3) 4 4 4096 (i64-vec-make 5 0))))
+    (and (= (i64-vec-ref s1 4) 1) (= (i64-vec-ref s1 0) 0)
+         (= (i64-vec-ref s2 4) 0) (= (i64-vec-ref s2 0) 3)
+         (= (i64-vec-ref s3 4) 2)
+         (= (i64-vec-ref t1 4) 0) (= (i64-vec-ref t2 4) 0) (= (i64-vec-ref t3 4) 2))))
+
+;; Matcher: match / wildcard / no-match / invalid-name / invalid-header.
+(def- matchy ((s str) (n str)) -> i64
+  (v/vary-contains-field? (wire s) 0 (len s) (wire n) 0 (len n) 0 4096 4096))
+
+;; Match result and error precedence batteries.
+(def- matcher () -> bool
+  (and (= (matchy "Accept-Encoding, Origin" "accept-encoding") 1)
+       (= (matchy "Accept-Encoding, Origin" "ORIGIN") 1)
+       (= (matchy "Accept-Encoding" "Cookie") 0)
+       (= (matchy "*" "Cookie") 2)
+       (= (matchy "* , *" "Cookie") 2)
+       (= (matchy ",a" "a") -11)
+       (= (matchy "" "a") -2)
+       (= (matchy "*, a" "a") -6)
+       (= (matchy "A, *" "a") -6)
+       (= (v/vary-contains-field? (wire "*, a") 0 4 (wire "a") 0 1 2 4096 4096) 2)
+       (= (matchy "A, B" "") -1)
+       (= (matchy "A, B" "A:B") -1)
+       (= (matchy "A, B" "A B") -1)
+       (= (matchy "A, B" ":b") -1)
+       (= (v/vary-contains-field? (wire "A, B") 0 4 (wire "a") 0 1 0 3 4096) -10)
+       (= (v/vary-contains-field? (wire "Origin") 0 6 (wire "xxorigin") 2 8 0 4096 4096) 1)
+       (= (v/vary-contains-field? (wire "A, B") 0 4 (wire "a") 0 1 4 4096 64) 1)
+       (= (v/vary-contains-field? (wire "A, a") 0 4 (wire "a") 0 1 4 4096 64) -7)
+       (= (v/vary-contains-field? (wire " Accept") 1 7 (wire "accept") 0 6 0 6 4096) 1)
+       (= (matchy "User-Agent" "user-agent") 1)
+       (= (matchy "Cookie" "COOKIE") 1)
+       (= (matchy "Authorization" "AUTHORIZATION") 1)
+       (= (matchy "Accept-Charset" "accept-charset") 1)
+       (= (matchy "Range" "range") 1)
+       (= (matchy "Save-Data" "SAVE-DATA") 1)
+       (= (matchy "Accept-Language" "accept-language") 1)
+       (= (matchy "X-Extra" "Range") 0)))
+
+;; Emitter: canonical goldens and untouched dst on every error.
+(def- dst-same ((a !u8-vec) (b &u8-vec) (i i64)) -> bool
+  (and (= (u8-vec-len a) (u8-vec-len b))
+       (or (>= i (u8-vec-len a)) (and (= (u8-vec-ref a i) (u8-vec-ref b i)) (dst-same a b (+ i 1))))))
+
+;; Bytes [0, n) of a equal bytes of b byte for byte.
+(def- same-n ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> bool
+  (or (>= i n) (and (= (u8-vec-ref a i) (u8-vec-ref b i)) (same-n a b (+ i 1) n))))
+
+;; Bytes [n, len) of o still hold the 62 sentinel (no emitter overrun past canon).
+(def- tail-ok ((o &u8-vec) (i i64)) -> bool
+  (or (>= i (u8-vec-len o)) (and (= (u8-vec-ref o i) 62) (tail-ok o (+ i 1)))))
+
+;; Emit into a fresh dst and check the golden canonical image plus the sentinel tail.
+(def- golden ((s str) (f i64) (want str)) -> bool
+  (let ((n (v/vary-canonical-size (wire s) 0 (len s) f 4096 4096)))
+    (and (= n (len want))
+         (= (v/vary-canonical-size (wire s) 0 (len s) f 4096 4096) n)
+         (let ((o (v/vary-emit-canonical-into (wire s) 0 (len s) (u8-vec-make 256 62) 0 f 4096 4096)))
+           (and (same-n o (wire want) 0 n) (tail-ok o n))))))
+
+(def- canon () -> bool
+  (and (golden " Accept-Encoding " 0 "accept-encoding")
+       (golden "Accept-Encoding, Origin" 0 "accept-encoding, origin")
+       (golden "A, B" 0 "a, b")
+       (golden "A, B" 2 "a, b")
+       (golden "A, B, C" 0 "a, b, c")
+       (golden "A, B, C, D" 0 "a, b, c, d")
+       (golden "A, B " 0 "a, b")
+       (golden "A,B,  C" 0 "a, b, c")
+       (golden "*" 0 "*")
+       (golden "*, Accept" 2 "*")
+       (golden "Accept, *" 2 "*")
+       (golden "* , *" 0 "*")
+       (golden "!" 0 "!")
+       (golden "!, A" 0 "!, a")
+       (golden "K1" 0 "k1")
+       (golden "" 1 "")
+       (= (v/vary-canonical-size (wire ",Accept,") 0 8 1 4096 4096) 6)
+       (= (v/vary-canonical-size (wire ",Accept,") 0 8 0 4096 4096) -11)
+       (= (v/vary-canonical-size (wire "*,, Accept ,,") 0 12 3 4096 4096) 1)))
+
+;; Exact-fit dst at wp = 0 and wp > 0 (fields and wildcards): image exact, prefix intact.
+(def- exact-fit () -> bool
+  (let ((a (v/vary-emit-canonical-into (wire "Accept") 0 6 (u8-vec-make 6 61) 0 0 4096 4096))
+        (b (v/vary-emit-canonical-into (wire "A") 0 1 (u8-vec-make 4 61) 3 0 4096 4096))
+        (w (v/vary-emit-canonical-into (wire "*, Accept") 0 9 (u8-vec-make 8 61) 5 2 4096 4096))
+        (w0 (v/vary-emit-canonical-into (wire "*") 0 1 (u8-vec-make 4 61) 3 0 4096 4096)))
+    (and (same-n a (wire "accept") 0 6)
+         (= (u8-vec-ref b 0) 61) (= (u8-vec-ref b 1) 61) (= (u8-vec-ref b 2) 61)
+         (= (u8-vec-ref b 3) 97)
+         (= (u8-vec-ref w 0) 61) (= (u8-vec-ref w 1) 61) (= (u8-vec-ref w 2) 61)
+         (= (u8-vec-ref w 3) 61) (= (u8-vec-ref w 4) 61) (= (u8-vec-ref w 5) 42)
+         (= (u8-vec-ref w 6) 61) (= (u8-vec-ref w 7) 61)
+         (= (u8-vec-ref w0 0) 61) (= (u8-vec-ref w0 1) 61) (= (u8-vec-ref w0 2) 61)
+         (= (u8-vec-ref w0 3) 42)
+         (same-n (v/vary-emit-canonical-into (wire " Accept") 1 7 (u8-vec-make 6 61) 0 0 6 4096)
+                 (wire "accept") 0 6))))
+
+;; Untouched dst on invalid wp, insufficient room, and invalid headers.
+(def- untouched () -> bool
+  (and (expect-untouched "Accept" 0 6 -1 0 16)
+       (expect-untouched "Accept" 0 6 17 0 16)
+       (expect-untouched "Accept" 0 6 0 0 5)
+       (not (expect-untouched "Accept" 0 6 0 0 7))
+       (= (u8-vec-ref (v/vary-emit-canonical-into (wire "Accept") 0 6 (u8-vec-make 64 61) 0 0 4096 4096) 0) 97)
+       (= (u8-vec-ref (v/vary-emit-canonical-into (wire "A") 0 1 (u8-vec-make 64 61) 2 0 4096 4096) 0) 61)
+       (= (u8-vec-ref (v/vary-emit-canonical-into (wire "A") 0 1 (u8-vec-make 64 61) 2 0 4096 4096) 2) 97)))
+
+;; Emit with one temporary dst and report whether the image stayed 61-filled (untouched).
+(def- expect-untouched ((s str) (a i64) (e i64) (wp i64) (f i64) (dlen i64)) -> bool
+  (dst-same (v/vary-emit-canonical-into (wire s) a e (u8-vec-make dlen 61) wp f 4096 4096)
+            (u8-vec-make dlen 61) 0))
+
+;; Emit with budgets and report whether dst stayed 61-filled (untouched).
+(def- expect-untouched-b ((s str) (f i64) (ml i64) (mf i64)) -> bool
+  (dst-same (v/vary-emit-canonical-into (wire s) 0 (len s) (u8-vec-make 64 61) 0 f ml mf)
+            (u8-vec-make 64 61) 0))
+
+;; Every refusal class leaves dst 100% untouched (-1 args, -2..-12 header, short room).
+(def- untouched-all () -> bool
+  (and (expect-untouched-b "Accept" 16 4096 4096)
+       (expect-untouched-b "" 0 4096 4096)
+       (expect-untouched-b "A;" 0 4096 4096)
+       (expect-untouched-b ":a" 0 4096 4096)
+       (expect-untouched-b "A B" 0 4096 4096)
+       (expect-untouched-b "*,A" 0 4096 4096)
+       (expect-untouched-b "A,a" 4 4096 64)
+       (expect-untouched-b "*" 8 4096 4096)
+       (expect-untouched-b "A,B" 0 4096 1)
+       (expect-untouched-b "Accept" 0 2 4096)
+       (expect-untouched-b "A," 0 4096 4096)
+       (expect-untouched-vec (list 65 1 66) 0 4096 4096)))
+
+(def- api-surface () -> bool
+  (and (= (v/vary-flag-none) 0) (= (v/vary-flag-allow-empty-elements) 1)
+       (= (v/vary-flag-allow-mixed-wildcard) 2) (= (v/vary-flag-reject-duplicates) 4)
+       (= (v/vary-flag-forbid-wildcard) 8) (= (v/vary-meta-len) 12)
+       (= (v/vary-common-accept-encoding) 0) (= (v/vary-common-save-data) 9)
+       (= (v/vary-common-accept-language) 1) (= (v/vary-common-accept) 2)
+       (= (v/vary-common-origin) 3) (= (v/vary-common-user-agent) 4)
+       (= (v/vary-common-cookie) 5) (= (v/vary-common-authorization) 6)
+       (= (v/vary-common-accept-charset) 7) (= (v/vary-common-range) 8)
+       (= (i64-vec-len (v/vary-meta-new)) 12)
+       (v/vary-tchar? 42) (not (v/vary-tchar? 58)) (not (v/vary-tchar? 127))
+       (v/vary-tchar? 33) (v/vary-tchar? 126) (v/vary-tchar? 97)
+       (v/vary-tchar? 65) (v/vary-tchar? 90)
+       (not (v/vary-tchar? 64)) (not (v/vary-tchar? 91))
+       (v/vary-valid? (wire "Accept") 0 6 0 4096 4096)
+       (not (v/vary-valid? (wire "Accept;") 0 7 0 4096 4096))))
+
+;; Expected tchar bitmap for bytes 0..255 (1 = tchar, RFC 9110 5.6.2).
+(def- tchar-table () -> str
+  (cat "0000000000000000000000000000000001011111001101101111111111000000"
+       "0111111111111111111111111110001111111111111111111111111111101010"
+       "0000000000000000000000000000000000000000000000000000000000000000"
+       "0000000000000000000000000000000000000000000000000000000000000000"))
+
+;; Exhaustive tchar sweep: all 256 bytes against the hardcoded bitmap.
+(def- tchar-loop ((i i64)) -> bool
+  (or (fx>= i 256)
+      (and (equal (v/vary-tchar? i) (fx= (byte (tchar-table) i) 49))
+           (tchar-loop (fx+ i 1)))))
+
+(def- tchar-exhaustive () -> bool (tchar-loop 0))
+
+;; Meta record: tail untouched, short meta untouched, stale slots fully reset.
+(def- record () -> bool
+  (and (slots (v/vary-validate-into (wire "Accept, Xray") 0 12 0 4096 4096 (i64-vec-make 20 77)) 0 (list 0 12 2 0 4 1 1 0 12 0 6 0))
+       (slots (v/vary-validate-into (wire "Accept, Xray") 0 12 0 4096 4096 (i64-vec-make 20 77)) 12 (list 77 77 77 77 77 77 77 77))
+       (= (i64-vec-len (v/vary-validate-into (wire "Accept") 0 6 0 4096 4096 (i64-vec-make 8 41))) 8)
+       (slots (v/vary-validate-into (wire "Accept") 0 6 0 4096 4096 (i64-vec-make 8 41)) 0 (list 41 41 41 41 41 41 41 41))
+       (slots (v/vary-validate-into (wire ";") 0 1 0 4096 4096 (i64-vec-make 12 41)) 0 (list -3 0 0 0 0 0 0 0 0 0 0 0))
+       (= (v/vary-meta-rc (v/vary-validate (wire "Accept") 0 6 0 4096 4096)) 0)))
+
+(def- extremes () -> bool
+  (let* ((b (wire "Accept")) (rbad (v/vary-validate-into b -1152921504606846976 6 0 4096 4096 (i64-vec-make 12 7)))
+         (carry (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 1152921504606846975) 1 -1152921504606846976) 2 1152921504606846975) 3 -1152921504606846976) 4 1152921504606846975) 5 -1152921504606846976) 6 1152921504606846975) 7 -1152921504606846976) 8 1152921504606846975) 9 -1152921504606846976) 10 1152921504606846975) 11 -1152921504606846976)))
+    (and (= (v/vary-meta-rc rbad) -1) (= (v/vary-meta-err-off rbad) -1152921504606846976)
+         (= (v/vary-meta-rc (v/vary-validate-into b 0 6 0 4096 4096 (i64-vec-make 12 0))) 0)
+         (= (v/vary-meta-rc carry) 1152921504606846975)
+         (= (v/vary-meta-err-off carry) -1152921504606846976)
+         (= (v/vary-meta-field-count carry) 1152921504606846975)
+         (= (v/vary-meta-is-wildcard carry) -1152921504606846976)
+         (= (v/vary-meta-common-mask carry) 1152921504606846975)
+         (= (v/vary-meta-unknown-count carry) -1152921504606846976)
+         (= (v/vary-meta-has-upper carry) 1152921504606846975)
+         (= (v/vary-meta-has-dup carry) -1152921504606846976)
+         (= (v/vary-meta-canon-len carry) 1152921504606846975)
+         (= (v/vary-meta-first-field-off carry) -1152921504606846976)
+         (= (v/vary-meta-first-field-len carry) 1152921504606846975)
+         (= (v/vary-meta-flags-seen carry) -1152921504606846976)
+         (= (v/vary-meta-rc (i64-vec-make 5 0)) -1)
+         (= (v/vary-meta-first-field-off (i64-vec-make 5 0)) -1))))
+
+;; Full 64-bit slot words (INT64_MAX / INT64_MIN / 2^60 / -2^60 - 1) clamp to -1
+;; in every accessor: unboxed reads that never box and never trap.
+(def- wide-slots () -> bool
+  (let ((w (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 12 9223372036854775807) 1 -9223372036854775808) 2 1152921504606846976) 3 -1152921504606846977)))
+    (and (= (v/vary-meta-rc w) -1)
+         (= (v/vary-meta-err-off w) -1)
+         (= (v/vary-meta-field-count w) -1)
+         (= (v/vary-meta-is-wildcard w) -1)
+         (= (v/vary-meta-common-mask w) -1)
+         (= (v/vary-meta-unknown-count w) -1)
+         (= (v/vary-meta-has-upper w) -1)
+         (= (v/vary-meta-has-dup w) -1)
+         (= (v/vary-meta-canon-len w) -1)
+         (= (v/vary-meta-first-field-off w) -1)
+         (= (v/vary-meta-first-field-len w) -1)
+         (= (v/vary-meta-flags-seen w) -1))))
+
+;; Short vectors: rc reads -1, first-field-off -1, every other slot 0.
+(def- short-vecs () -> bool
+  (let ((s (i64-vec-make 11 99)))
+    (and (= (v/vary-meta-rc s) -1)
+         (= (v/vary-meta-err-off s) 0)
+         (= (v/vary-meta-field-count s) 0)
+         (= (v/vary-meta-is-wildcard s) 0)
+         (= (v/vary-meta-common-mask s) 0)
+         (= (v/vary-meta-unknown-count s) 0)
+         (= (v/vary-meta-has-upper s) 0)
+         (= (v/vary-meta-has-dup s) 0)
+         (= (v/vary-meta-canon-len s) 0)
+         (= (v/vary-meta-first-field-off s) -1)
+         (= (v/vary-meta-first-field-len s) 0)
+         (= (v/vary-meta-flags-seen s) 0)
+         (= (i64-vec-len (v/vary-validate-into (wire "A") 0 1 0 4096 4096 (i64-vec-make 0 0))) 0)
+         (= (i64-vec-len (v/vary-next-field-into (wire "A") 0 0 1 0 4096 (i64-vec-make 0 7))) 0))))
+
+;; Duplicate lookback window: exact within 64 entries (flag 4 caps at 64 anyway).
+;; `fillers` makes n distinct fields K0..K{n-1} joined by ", " so only the wrapped A pair can dup.
+(def- fillers ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (fillers (fx- n 1) (cat acc "K" (str n) ", "))))
+
+(def- window () -> bool
+  (let ((near (cat "A, " (fillers 62 "") "A"))
+        (far (cat "A, " (fillers 70 "") "A"))
+        (at64 (cat "A, " (fillers 63 "") "A"))
+        (at65 (cat "A, " (fillers 64 "") "A")))
+    (and (= (v/vary-meta-has-dup (v/vary-validate (wire near) 0 (len near) 0 4096 4096)) 1)
+         (= (v/vary-meta-has-dup (v/vary-validate (wire far) 0 (len far) 0 4096 4096)) 0)
+         (= (v/vary-meta-has-dup (v/vary-validate (wire at64) 0 (len at64) 0 4096 4096)) 1)
+         (= (v/vary-meta-has-dup (v/vary-validate (wire at65) 0 (len at65) 0 4096 4096)) 0)
+         (= (v/vary-meta-rc (v/vary-validate (wire near) 0 (len near) 4 4096 64)) -7)
+         (= (v/vary-meta-rc (v/vary-validate (wire far) 0 (len far) 4 4096 64)) -9))))
+
+;; Lookback never reads before start: the prefix copy of A is invisible to the slice.
+(def- lookback-bound () -> bool
+  (and (= (v/vary-meta-has-dup (v/vary-validate (wire "A, A") 3 4 0 4096 4096)) 0)
+       (= (v/vary-meta-field-count (v/vary-validate (wire "A, A") 3 4 0 4096 4096)) 1)
+       (= (v/vary-meta-has-dup (v/vary-validate (wire "A, B") 0 4 0 4096 4096)) 0)
+       (= (v/vary-meta-rc (v/vary-validate (wire "A, A") 3 4 4 4096 64)) 0)))
+
+;; Extreme fixnum scalars fail closed with -1 / untouched dst (u64< guards first).
+(def- big-args () -> bool
+  (let ((b (wire "Accept")))
+    (and (= (v/vary-meta-rc (v/vary-validate b 1152921504606846975 6 0 4096 4096)) -1)
+         (= (v/vary-meta-rc (v/vary-validate b 0 1152921504606846975 0 4096 4096)) -1)
+         (= (v/vary-meta-rc (v/vary-validate b 0 6 1152921504606846975 4096 4096)) -1)
+         (= (v/vary-meta-rc (v/vary-validate b 0 6 0 1152921504606846975 4096)) 0)
+         (= (v/vary-meta-rc (v/vary-validate b 0 6 0 4096 -1152921504606846976)) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 1152921504606846975 6 0 4096 (i64-vec-make 5 0)) 4) -1)
+         (= (v/vary-contains-field? b 0 6 (wire "a") 1 1152921504606846975 0 4096 4096) -1)
+         (= (v/vary-contains-field? b 0 6 (wire "a") 0 1 0 1152921504606846975 4096) 0)
+         (dst-same (v/vary-emit-canonical-into b 0 6 (u8-vec-make 64 61) 1152921504606846975 0 4096 4096)
+                   (u8-vec-make 64 61) 0)
+         (dst-same (v/vary-emit-canonical-into b 1152921504606846975 6 (u8-vec-make 64 61) 0 0 4096 4096)
+                   (u8-vec-make 64 61) 0))))
+
+;; Wide scalars (2^60 / INT64_MAX / INT64_MIN) fail closed with -1 at every public
+;; entry, never a trap. This helper takes int so a wide literal never needs i64
+;; conversion on its way in.
+(def- wide-one ((w int)) -> bool
+  (let ((b (wire "Accept")) (nc (wire "a")))
+    (and (= (v/vary-canonical-size b w 1 0 1 1) -1)
+         (= (v/vary-canonical-size b 0 w 0 1 1) -1)
+         (= (v/vary-canonical-size b 0 1 w 1 1) -1)
+         (= (v/vary-canonical-size b 0 1 0 w 1) -1)
+         (= (v/vary-canonical-size b 0 1 0 1 w) -1)
+         (= (v/vary-meta-rc (v/vary-validate b w 1 0 1 1)) -1)
+         (= (v/vary-meta-rc (v/vary-validate b 0 w 0 1 1)) -1)
+         (= (v/vary-meta-rc (v/vary-validate b 0 1 w 1 1)) -1)
+         (= (v/vary-meta-rc (v/vary-validate b 0 1 0 w 1)) -1)
+         (= (v/vary-meta-rc (v/vary-validate b 0 1 0 1 w)) -1)
+         (= (v/vary-meta-rc (v/vary-validate-into b w 1 0 1 1 (i64-vec-make 12 0))) -1)
+         (= (v/vary-meta-err-off (v/vary-validate-into b w 1 0 1 1 (i64-vec-make 12 0))) -1)
+         (= (v/vary-meta-rc (v/vary-validate-into b 0 w 0 1 1 (i64-vec-make 12 0))) -1)
+         (= (v/vary-meta-rc (v/vary-validate-into b 0 1 w 1 1 (i64-vec-make 12 0))) -1)
+         (= (v/vary-meta-flags-seen (v/vary-validate-into b 0 1 w 1 1 (i64-vec-make 12 0))) -1)
+         (= (v/vary-meta-rc (v/vary-validate-into b 0 1 0 w 1 (i64-vec-make 12 0))) -1)
+         (= (v/vary-meta-rc (v/vary-validate-into b 0 1 0 1 w (i64-vec-make 12 0))) -1)
+         (not (v/vary-valid? b w 1 0 1 1))
+         (not (v/vary-valid? b 0 w 0 1 1))
+         (= (i64-vec-ref (v/vary-next-field-into b w 0 1 0 1 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 w 1 0 1 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 0 w 0 1 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 0 1 w 1 (i64-vec-make 5 0)) 4) -1)
+         (= (i64-vec-ref (v/vary-next-field-into b 0 0 1 0 w (i64-vec-make 5 0)) 4) -1)
+         (= (v/vary-contains-field? b w 1 nc 0 1 0 1 1) -1)
+         (= (v/vary-contains-field? b 0 w nc 0 1 0 1 1) -1)
+         (= (v/vary-contains-field? b 0 1 nc w 1 0 1 1) -1)
+         (= (v/vary-contains-field? b 0 1 nc 0 w 0 1 1) -1)
+         (= (v/vary-contains-field? b 0 1 nc 0 1 w 1 1) -1)
+         (= (v/vary-contains-field? b 0 1 nc 0 1 0 w 1) -1)
+         (= (v/vary-contains-field? b 0 1 nc 0 1 0 1 w) -1)
+         (dst-same (v/vary-emit-canonical-into b w 1 (u8-vec-make 64 61) 0 0 1 1) (u8-vec-make 64 61) 0)
+         (dst-same (v/vary-emit-canonical-into b 0 w (u8-vec-make 64 61) 0 0 1 1) (u8-vec-make 64 61) 0)
+         (dst-same (v/vary-emit-canonical-into b 0 1 (u8-vec-make 64 61) w 0 1 1) (u8-vec-make 64 61) 0)
+         (dst-same (v/vary-emit-canonical-into b 0 1 (u8-vec-make 64 61) 0 w 1 1) (u8-vec-make 64 61) 0)
+         (dst-same (v/vary-emit-canonical-into b 0 1 (u8-vec-make 64 61) 0 0 w 1) (u8-vec-make 64 61) 0)
+         (dst-same (v/vary-emit-canonical-into b 0 1 (u8-vec-make 64 61) 0 0 1 w) (u8-vec-make 64 61) 0)
+         (not (v/vary-tchar? w)))))
+
+;; Every wide scalar fails closed at every entry.
+(def- wide-args () -> bool
+  (and (wide-one 1152921504606846976) (wide-one 9223372036854775807) (wide-one -9223372036854775808)))
+
+;; A wide word loaded back out of an i64-vec slot is refused identically,
+;; and the exact repro (2^60 start on a one-byte buffer) returns -1.
+(def- wide-vec () -> bool
+  (let ((x (i64-vec-ref (i64-vec-set (i64-vec-make 1 0) 0 1152921504606846976) 0))
+        (b (wire "Accept")) (nc (wire "a")))
+    (and (= (v/vary-canonical-size (u8-vec-from-list '(65)) 1152921504606846976 1 0 1 1) -1)
+         (= (v/vary-canonical-size b x 1 0 1 1) -1)
+         (= (v/vary-meta-rc (v/vary-validate b x 1 0 1 1)) -1)
+         (not (v/vary-valid? b x 1 0 1 1))
+         (= (i64-vec-ref (v/vary-next-field-into b x 0 1 0 1 (i64-vec-make 5 0)) 4) -1)
+         (= (v/vary-contains-field? b x 1 nc 0 1 0 1 1) -1)
+         (dst-same (v/vary-emit-canonical-into b x 1 (u8-vec-make 64 61) 0 0 1 1) (u8-vec-make 64 61) 0)
+         (dst-same (v/vary-emit-canonical-into b 0 1 (u8-vec-make 64 61) x 0 1 1) (u8-vec-make 64 61) 0)
+         (not (v/vary-tchar? x)))))
+
+;; 5,000-field stress: constant stack on every target (incl. Wasm32 compact/no-tail-call).
+(def- stress () -> bool
+  (let* ((s (cat (rep "Ab, " 5000 "") "X")) (b (wire s))
+         (m (v/vary-validate b 0 (len s) 0 40000 20000)))
+    (and (= (v/vary-meta-rc m) 0) (= (v/vary-meta-field-count m) 5001)
+         (= (v/vary-meta-canon-len m) 20001)
+         (= (cnt (cat (rep "a, " 64 "") "z") 0) 65))))
+
+;; 1 MiB buffer with an early bad byte: refused (and refused fast; see commit notes).
+(def- big () -> bool
+  (let* ((b (u8-vec-make 1048576 65)))
+    (and (= (v/vary-meta-rc (v/vary-validate (u8-vec-set b 3 59) 0 1048576 0 1048576 4096)) -3)
+         (= (v/vary-meta-err-off (v/vary-validate (u8-vec-set b 3 59) 0 1048576 0 1048576 4096)) 3))))
+
+;; Padded wire vector: `pre` 0xEF bytes, then s, then tail bytes (for slice tests).
+(def- pv-n ((v !u8-vec) (i i64) (e i64) (byte i64)) -> !u8-vec
+  (if (fx>= i e) v (pv-n (u8-vec-set v i byte) (fx+ i 1) e byte)))
+
+(def- pv-s ((v !u8-vec) (i i64) (s str) (j i64) (slen i64)) -> !u8-vec
+  (if (fx>= j slen) v (pv-s (u8-vec-set v i (byte s j)) (fx+ i 1) s (fx+ j 1) slen)))
+
+(def- pv-t ((v !u8-vec) (i i64) (tail (list i64))) -> !u8-vec
+  (if (null tail) v (pv-t (u8-vec-set v i (car tail)) (fx+ i 1) (cdr tail))))
+
+(def- pv-m ((v !u8-vec) (i i64) (mid (list i64))) -> !u8-vec
+  (if (null mid) v (pv-m (u8-vec-set v i (car mid)) (fx+ i 1) (cdr mid))))
+
+(def- pv ((pre i64) (s str) (tail (list i64))) -> u8-vec
+  (let ((sl (len s)))
+    (pv-t (pv-s (pv-n (u8-vec-make (fx+ pre (fx+ sl (len tail))) 0) 0 pre 239) pre s 0 sl)
+           (fx+ pre sl) tail)))
+
+(def- pvb ((pre i64) (mid (list i64)) (tail (list i64))) -> u8-vec
+  (let ((ml (len mid)))
+    (pv-t (pv-m (pv-n (u8-vec-make (fx+ pre (fx+ ml (len tail))) 0) 0 pre 239) pre mid)
+           (fx+ pre ml) tail)))
+
+(def- prc ((pre i64) (s str) (tail (list i64)) (f i64) (ml i64) (mf i64) (wrc i64) (woff i64)) -> bool
+  (let ((m (v/vary-validate (pv pre s tail) pre (fx+ pre (len s)) f ml mf)))
+    (and (= (v/vary-meta-rc m) wrc) (= (v/vary-meta-err-off m) (fx+ pre woff)))))
+
+(def- prcb ((pre i64) (mid (list i64)) (tail (list i64)) (f i64) (ml i64) (mf i64) (wrc i64) (woff i64)) -> bool
+  (let ((m (v/vary-validate (pvb pre mid tail) pre (fx+ pre (len mid)) f ml mf)))
+    (and (= (v/vary-meta-rc m) wrc) (= (v/vary-meta-err-off m) (fx+ pre woff)))))
+
+;; Emit with byte-list input and report whether dst stayed 61-filled (untouched).
+(def- expect-untouched-vec ((mid (list i64)) (f i64) (ml i64) (mf i64)) -> bool
+  (dst-same (v/vary-emit-canonical-into (u8-vec-from-list mid) 0 (len mid) (u8-vec-make 64 61) 0 f ml mf)
+            (u8-vec-make 64 61) 0))
+
+;; Slices at start > 0 with valid and invalid bytes immediately behind `end`.
+(def- slices () -> bool
+  (and (prc 0 "Accept" nil 0 4096 4096 0 6)
+       (prc 7 "Accept" nil 0 4096 4096 0 6)
+       (prc 7 "Accept" (list 44 32 67 111 111 107 105 101) 0 4096 4096 0 6)
+       (prc 7 "Accept" (list 59 106 117 110 107) 0 4096 4096 0 6)
+       (prc 7 "Accept" (list 0 255 1) 0 4096 4096 0 6)
+       (prc 5 "A;B" nil 0 4096 4096 -3 1)
+       (prc 5 "A;B" (list 44 32 67) 0 4096 4096 -3 1)
+       (prc 5 "A;B" (list 1 2 3) 0 4096 4096 -3 1)
+       (prc 3 "," nil 0 4096 4096 -11 0)
+       (prc 3 "," (list 65) 0 4096 4096 -11 0)
+       (prc 1 ":p" (list 0) 0 4096 4096 -4 0)
+       (prc 4 "A B" (list 44) 0 4096 4096 -5 2)
+       (prc 2 "*" (list 44 65) 0 4096 4096 0 1)
+       (prc 2 "Origin, *" (list 0) 0 4096 4096 -6 8)
+       (prc 6 "A, a" nil 4 4096 64 -7 3)
+       (prc 6 "A, B, C" (list 255) 0 4096 2 -9 6)
+       (prc 1 "Accept" nil 0 3 4096 -10 6)
+       (prcb 9 (list 65 1 66) (list 65) 0 4096 4096 -12 1)))
+
+;; One suffix-invariance case: bad prefix reports (wrc, woff) under every tail.
+(def- suf-tail ((pre (list i64)) (f i64) (ml i64) (mf i64) (wrc i64) (woff i64) (tails (list (list i64)))) -> bool
+  (or (null tails)
+      (and (let ((m (v/vary-validate (u8-vec-from-list (append pre (car tails))) 0 (len pre) f ml mf)))
+             (and (= (v/vary-meta-rc m) wrc) (= (v/vary-meta-err-off m) woff)))
+           (suf-tail pre f ml mf wrc woff (cdr tails)))))
+
+;; Suffix tails: bare, valid continuation, star, invalid bytes, controls, long token.
+(def- suf-tails () -> (list (list i64))
+  (list nil
+        (list 44 32 77 111 114 101)
+        (list 32 42)
+        (list 59 47 42 106 117 110 107)
+        (list 0 255 1 127)
+        (list 44 32 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80)))
+
+;; Every bad prefix is suffix-invariant: same (rc, err-off) whatever trails behind end.
+(def- suffix () -> bool
+  (let ((tails (suf-tails)))
+    (and (suf-tail nil 0 4096 4096 -2 0 tails)
+         (suf-tail (list 32 32) 0 4096 4096 -2 2 tails)
+         (suf-tail (list 44) 0 4096 4096 -11 0 tails)
+         (suf-tail (list 65 59 66) 0 4096 4096 -3 1 tails)
+         (suf-tail (list 58 112) 0 4096 4096 -4 0 tails)
+         (suf-tail (list 65 32 66) 0 4096 4096 -5 2 tails)
+         (suf-tail (list 42 44 32 65) 0 4096 4096 -6 3 tails)
+         (suf-tail (list 65 44 32 97) 4 4096 64 -7 3 tails)
+         (suf-tail (list 42) 8 4096 4096 -8 0 tails)
+         (suf-tail (list 65 44 66) 0 4096 1 -9 2 tails)
+         (suf-tail (list 65 99 99 101 112 116) 0 3 4096 -10 6 tails)
+         (suf-tail (list 65 44) 0 4096 4096 -11 2 tails)
+         (suf-tail (list 65 1 66) 0 4096 4096 -12 1 tails)
+         (suf-tail (list 65 99 99 101 112 116) 0 4096 4096 0 6 tails))))
+
+;; Behind-end: validator, iterator, matcher and emitter never read at/past `end`.
+(def- walk-count ((buf &u8-vec) (start i64) (end i64) (flags i64) (pos i64) (n i64)) -> i64
+  (let ((o (v/vary-next-field-into buf start pos end flags 4096 (i64-vec-make 5 0))))
+    (cond ((or (fx= (i64-vec-ref o 4) 0) (fx= (i64-vec-ref o 4) 1))
+           (walk-count buf start end flags (i64-vec-ref o 3) (fx+ n 1)))
+          ((fx= (i64-vec-ref o 4) 2) n)
+          (t -1000))))
+
+(def- walk-term ((buf &u8-vec) (start i64) (end i64) (flags i64) (pos i64)) -> (list i64)
+  (let ((o (v/vary-next-field-into buf start pos end flags 4096 (i64-vec-make 5 0))))
+    (cond ((or (fx= (i64-vec-ref o 4) 0) (fx= (i64-vec-ref o 4) 1))
+           (walk-term buf start end flags (i64-vec-ref o 3)))
+          (t (list (i64-vec-ref o 4) (i64-vec-ref o 0))))))
+
+(def- behind-end () -> bool
+  (let ((good (pv 7 "Accept, Origin" (list 59 106 117 110 107 0 255)))
+        (good2 (pv 7 "Accept, Origin" (list 44 32 67 111 111 107 105 101)))
+        (bad (pv 5 "A;B" (list 44 32 67 111 111 107 105 101)))
+        (bad2 (pv 5 "A;B" (list 0 1 2)))
+        (nm (wire "origin")))
+    (and (= (v/vary-meta-rc (v/vary-validate good 7 21 0 4096 4096)) 0)
+         (= (v/vary-meta-rc (v/vary-validate good2 7 21 0 4096 4096)) 0)
+         (= (v/vary-meta-field-count (v/vary-validate good 7 21 0 4096 4096)) 2)
+         (= (walk-count good 7 21 0 7 0) 2)
+         (= (walk-count good2 7 21 0 7 0) 2)
+         (= (v/vary-contains-field? good 7 21 nm 0 6 0 4096 4096) 1)
+         (= (v/vary-contains-field? good2 7 21 nm 0 6 0 4096 4096) 1)
+         (= (v/vary-canonical-size good 7 21 0 4096 4096) 14)
+         (= (v/vary-meta-has-upper (v/vary-validate (pv 2 "abc" (list 67 68)) 2 5 0 4096 4096)) 0)
+         (same-n (v/vary-emit-canonical-into good 7 21 (u8-vec-make 64 61) 0 0 4096 4096)
+                 (wire "accept, origin") 0 14)
+         (equal (walk-term bad 5 8 0 5) (list -3 6))
+         (equal (walk-term bad2 5 8 0 5) (list -3 6))
+         (= (v/vary-contains-field? bad 5 8 nm 0 6 0 4096 4096) -3)
+         (dst-same (v/vary-emit-canonical-into bad 5 8 (u8-vec-make 16 61) 0 0 4096 4096)
+                   (u8-vec-make 16 61) 0))))
+
+;; Steady-state probe: every zero-alloc export once per iteration over caller-owned
+;; state, plus one wide-scalar refusal of each export (rc -1 each, 0 B per round).
+;; Per round: canonical-size 32 + match 1 + 12 accessor reads 93 + tchar 1 + iter rc 0
+;; + emitter first byte 97 - wide rc 4 = 220. Each !-vec is consumed once per iteration.
+(def- acc-sum ((m &i64-vec)) -> i64
+  (fx+ (v/vary-meta-rc m)
+       (fx+ (v/vary-meta-err-off m)
+            (fx+ (v/vary-meta-field-count m)
+                 (fx+ (v/vary-meta-is-wildcard m)
+                      (fx+ (v/vary-meta-common-mask m)
+                           (fx+ (v/vary-meta-unknown-count m)
+                                (fx+ (v/vary-meta-has-upper m)
+                                     (fx+ (v/vary-meta-has-dup m)
+                                          (fx+ (v/vary-meta-canon-len m)
+                                               (fx+ (v/vary-meta-first-field-off m)
+                                                    (fx+ (v/vary-meta-first-field-len m)
+                                                         (v/vary-meta-flags-seen m)))))))))))))
+
+(def- spin ((n i64) (m !i64-vec) (out !i64-vec) (dst !u8-vec) (s &u8-vec) (nbuf &u8-vec) (acc i64)) -> i64
+  (if (<= n 0) acc
+    (let* (((m1 !i64-vec) (v/vary-validate-into s 0 (len s) 0 4096 4096 m))
+           ((o1 !i64-vec) (v/vary-next-field-into s 0 0 (len s) 0 4096 out))
+           ((d1 !u8-vec) (v/vary-emit-canonical-into s 0 (len s) dst 0 0 4096 4096))
+           (step (fx+ (fx+ (v/vary-canonical-size s 0 (len s) 0 4096 4096)
+                           (v/vary-contains-field? s 0 (len s) nbuf 0 6 0 4096 4096))
+                      (fx+ (acc-sum m1)
+                           (fx+ (if (v/vary-tchar? 42) 1 0)
+                                (fx+ (i64-vec-ref o1 4) (u8-vec-ref d1 0))))))
+           ((m2 !i64-vec) (v/vary-validate-into s 1152921504606846976 1 0 1 1 m1))
+           ((o2 !i64-vec) (v/vary-next-field-into s 0 0 1 9223372036854775807 1 o1))
+           ((d2 !u8-vec) (v/vary-emit-canonical-into s 0 1 d1 1152921504606846976 0 1 1))
+           (wstep (fx+ (fx+ (v/vary-meta-rc m2) (i64-vec-ref o2 4))
+                        (fx+ (v/vary-canonical-size s 1152921504606846976 1 0 1 1)
+                             (fx+ (v/vary-contains-field? s 1152921504606846976 1 nbuf 0 1 0 1 1)
+                                  (if (v/vary-tchar? 1152921504606846976) 1 0))))))
+      (spin (fx- n 1) m2 o2 d2 s nbuf (fx+ acc (fx+ step wstep))))))
+
+;; Allocation probe: warm the caller-owned state, then run n steady iterations.
+(def- run-gc-probe ((n i64)) -> str
+  (let ((r (spin n (v/vary-meta-new) (i64-vec-make 5 0) (u8-vec-make 256 0)
+                 (wire "Accept-Encoding, Origin, X-Extra") (wire "origin") 0)))
+    (if (= r (* 220 n)) "VARY_GC_PROBE_OK" (error "vary test FAIL: probe accumulator changed"))))
+
+;; Baseline of the allocation probe.
+(def gc-probe-0 () -> str (run-gc-probe 1))
+
+;; Warm half of the probe; its ALLOC_BYTES must match gc-probe-0 exactly at -O1, -O2, -Os.
+(def gc-probe-2000 () -> str (run-gc-probe 2001))
+
+;; Oracle support: lowercase hex decode (Python emits bytes.hex()).
+(def- hexval ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+        ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+        (t (error "VARY_ASSERT oracle-hex"))))
+
+(def- unhex-loop ((s str) (p i64) (v !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= p (len s)) v
+    (unhex-loop s (fx+ p 2)
+                (u8-vec-set v i (fx+ (fx* (hexval (byte s p)) 16) (hexval (byte s (fx+ p 1)))))
+                (fx+ i 1))))
+
+(def- unhex ((s str)) -> u8-vec
+  (cond
+    ((fx= (len s) 0) (u8-vec-make 0 0))
+    ((fx= (fxmod (len s) 2) 1) (error "VARY_ASSERT oracle-hexlen"))
+    (t (unhex-loop s 0 (u8-vec-make (fx/ (len s) 2) 0) 0))))
+
+;; Bytes of a starting at ai equal bytes of b starting at bi for n bytes.
+(def- same-at ((a &u8-vec) (b &u8-vec) (ai i64) (bi i64) (n i64)) -> bool
+  (or (fx<= n 0) (and (fx= (u8-vec-ref a ai) (u8-vec-ref b bi)) (same-at a b (fx+ ai 1) (fx+ bi 1) (fx- n 1)))))
+
+;; Bytes [i, e) of o all hold v.
+(def- sentinel-range ((o &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (u8-vec-ref o i) v) (sentinel-range o (fx+ i 1) e v))))
+
+;; Oracle line columns: flags maxfields namehex inputhex rc off match canonhex
+;; fc wc mask unk upper dup foff flen fields itrc itoff start wp.
+(def- oracle-col ((s str) (p i64) (k i64)) -> (values str i64)
+  (if (fx= k 20)
+    (let ((e (string-find s "\n" p)))
+      (if (fx< e 0) (error "VARY_ASSERT oracle-eol") (values (sub s p e) (fx+ e 1))))
+    (let ((t (string-find s "\t" p)))
+      (if (fx< t 0) (error "VARY_ASSERT oracle-tab") (values (sub s p t) (fx+ t 1))))))
+
+(def- oracle-cols ((s str) (p i64) (k i64) (acc (list str))) -> (values (list str) i64)
+  (if (fx> k 20) (values (reverse acc) p)
+    (bind ((c str) (np i64)) (oracle-col s p k)
+      (oracle-cols s np (fx+ k 1) (cons c acc)))))
+
+;; Parse one `off,len,cid` field segment.
+(def- parse-seg ((s str)) -> (list i64)
+  (let ((a (string-find s "," 0)))
+    (if (fx< a 0) (error "VARY_ASSERT oracle-seg")
+      (let ((b (string-find s "," (fx+ a 1))))
+        (if (fx< b 0) (error "VARY_ASSERT oracle-seg2")
+          (list (int (sub s 0 a)) (int (sub s (fx+ a 1) b)) (int (sub s (fx+ b 1) (len s)))))))))
+
+;; Parse the `off,len,cid;...` field list (empty string means no fields).
+(def- parse-fields ((s str) (p i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= p (len s)) (reverse acc)
+    (let ((e (string-find s ";" p)))
+      (if (fx< e 0) (reverse (cons (parse-seg (sub s p (len s))) acc))
+        (parse-fields s (fx+ e 1) (cons (parse-seg (sub s p e)) acc))))))
+
+;; Walk the iterator, comparing every yielded entry against the expected field list
+;; and the terminal (rc, off) against the expected iterator verdict.
+(def- oracle-walk ((buf &u8-vec) (n i64) (flags i64) (start i64) (pos i64) (fields (list (list i64))) (itrc i64) (itoff i64) (ln i64)) -> bool
+  (let* ((o (v/vary-next-field-into buf start pos n flags 4096 (i64-vec-make 5 0)))
+         (rc (i64-vec-ref o 4)))
+    (cond ((or (fx= rc 0) (fx= rc 1))
+           (if (null fields)
+             (error (cat "VARY_ASSERT oracle-iter-extra line=" (str ln)))
+             (let ((f (car fields)))
+               (if (and (fx= (i64-vec-ref o 0) (car f))
+                        (fx= (i64-vec-ref o 1) (car (cdr f)))
+                        (fx= (i64-vec-ref o 2) (car (cdr (cdr f)))))
+                 (oracle-walk buf n flags start (i64-vec-ref o 3) (cdr fields) itrc itoff ln)
+                 (error (cat "VARY_ASSERT oracle-iter-span line=" (str ln)))))))
+          (t (if (and (fx= rc itrc) (fx= (i64-vec-ref o 0) itoff) (null fields))
+               t
+               (error (cat "VARY_ASSERT oracle-iter-term line=" (str ln))))))))
+
+;; Check one oracle line: validator (all 12 slots), iterator, matcher and emitter.
+(def- oracle-line ((cols (list str)) (ln i64)) -> bool
+  (let* ((flags (int (nth 0 cols)))
+         (maxfields (int (nth 1 cols)))
+         (name (unhex (nth 2 cols)))
+         (input (unhex (nth 3 cols)))
+         (want-rc (int (nth 4 cols)))
+         (want-off (int (nth 5 cols)))
+         (want-match (int (nth 6 cols)))
+         (canon (unhex (nth 7 cols)))
+         (want-fc (int (nth 8 cols)))
+         (want-wc (int (nth 9 cols)))
+         (want-mask (int (nth 10 cols)))
+         (want-unk (int (nth 11 cols)))
+         (want-upper (int (nth 12 cols)))
+         (want-dup (int (nth 13 cols)))
+         (want-foff (int (nth 14 cols)))
+         (want-flen (int (nth 15 cols)))
+         (fields (parse-fields (nth 16 cols) 0 nil))
+         (itrc (int (nth 17 cols)))
+         (itoff (int (nth 18 cols)))
+         (start (int (nth 19 cols)))
+         (wp (int (nth 20 cols)))
+         (n (u8-vec-len input))
+         (nlen (u8-vec-len name))
+         (m (v/vary-validate input start n flags 4096 maxfields)))
+    (and (if (and (fx= (v/vary-meta-rc m) want-rc)
+                  (fx= (v/vary-meta-err-off m) want-off)
+                  (fx= (v/vary-meta-field-count m) want-fc)
+                  (fx= (v/vary-meta-is-wildcard m) want-wc)
+                  (fx= (v/vary-meta-common-mask m) want-mask)
+                  (fx= (v/vary-meta-unknown-count m) want-unk)
+                  (fx= (v/vary-meta-has-upper m) want-upper)
+                  (fx= (v/vary-meta-has-dup m) want-dup)
+                  (fx= (v/vary-meta-canon-len m) (u8-vec-len canon))
+                  (fx= (v/vary-meta-first-field-off m) want-foff)
+                  (fx= (v/vary-meta-first-field-len m) want-flen)
+                  (fx= (v/vary-meta-flags-seen m) flags))
+             t
+             (error (cat "VARY_ASSERT oracle-rc line=" (str ln))))
+         (oracle-walk input n flags start start fields itrc itoff ln)
+         (if (fx= (v/vary-contains-field? input start n name 0 nlen flags 4096 maxfields) want-match)
+           t
+           (error (cat "VARY_ASSERT oracle-match line=" (str ln))))
+         (if (fx< want-rc 0)
+           (and (if (fx= (v/vary-canonical-size input start n flags 4096 maxfields) want-rc)
+                  t
+                  (error (cat "VARY_ASSERT oracle-size line=" (str ln))))
+                (if (dst-same (v/vary-emit-canonical-into input start n (u8-vec-make 64 61) wp flags 4096 maxfields)
+                              (u8-vec-make 64 61) 0)
+                  t
+                  (error (cat "VARY_ASSERT oracle-emit-untouched line=" (str ln)))))
+           (and (if (fx= (v/vary-canonical-size input start n flags 4096 maxfields) (u8-vec-len canon))
+                  t
+                  (error (cat "VARY_ASSERT oracle-size-ok line=" (str ln))))
+                (let ((o (v/vary-emit-canonical-into input start n (u8-vec-make 8192 62) wp flags 4096 maxfields)))
+                  (if (and (sentinel-range o 0 wp 62)
+                           (same-at o canon wp 0 (u8-vec-len canon))
+                           (tail-ok o (fx+ wp (u8-vec-len canon))))
+                    t
+                    (error (cat "VARY_ASSERT oracle-emit line=" (str ln))))))))))
+
+;; Differential oracle input: one TAB-separated expectation line per newline.
+;; The Python oracle supplies every expectation; this function never derives them.
+(def- oracle-loop ((s str) (p i64) (n i64) (ln i64)) -> i64
+  (if (fx>= p (len s)) n
+    (bind ((cols (list str)) (np i64)) (oracle-cols s p 0 nil)
+      (if (oracle-line cols ln) (oracle-loop s np (fx+ n 1) (fx+ ln 1))
+        (error (cat "VARY_ASSERT oracle-line line=" (str ln)))))))
+
+;; Batch oracle endpoint avoids one process per trial.
+(def oracle ((s str)) -> i64 (oracle-loop s 0 0 0))
+
+;; 10,000 O(1) early refusals of a 1 MiB buffer; the runner times best-of-5 < 25 ms.
+(def- refuse-loop ((b &u8-vec) (m !i64-vec) (n i64)) -> !i64-vec
+  (if (fx<= n 0) m
+    (let (((m1 !i64-vec) (v/vary-validate-into b 0 1048576 0 1048576 4096 m)))
+      (if (and (fx= (v/vary-meta-rc m1) -3) (fx= (v/vary-meta-err-off m1) 3))
+        (refuse-loop b m1 (fx- n 1))
+        (error "VARY_ASSERT early-refusal")))))
+
+(def early-refusals () -> str
+  (let* ((b (u8-vec-make 1048576 65)) (bb (u8-vec-set b 3 59)))
+    (progn
+      (refuse-loop bb (v/vary-meta-new) 10000)
+      "VARY_EARLY_REFUSALS_OK")))
+
+;; Mutants must produce an explicit failed assertion, not a process or compiler failure.
+(def main () -> str
+  (progn
+    (must (api-surface) "api") (must (tchar-exhaustive) "tchar")
+    (must (args) "args") (must (iter-args) "iter-args") (must (empty) "empty")
+    (must (bad-bytes) "bad-bytes") (must (seps) "seps") (must (pseudo) "pseudo")
+    (must (missing-comma) "missing-comma") (must (wildcards) "wildcards")
+    (must (multi-star) "multi-star") (must (precedence) "precedence")
+    (must (dups) "dups") (must (prefix-dups) "prefix-dups") (must (long) "long")
+    (must (common-names) "common-names") (must (upper-bytes) "upper-bytes")
+    (must (first-off) "first-off")
+    (must (commons) "commons") (must (digits-meta) "digits-meta")
+    (must (iters) "iters") (must (iter-mirror) "iter-mirror")
+    (must (iter-stateless) "iter-stateless") (must (matcher) "matcher")
+    (must (canon) "canon") (must (exact-fit) "exact-fit")
+    (must (untouched) "untouched") (must (untouched-all) "untouched-all")
+    (must (record) "record") (must (extremes) "extremes")
+    (must (wide-slots) "wide-slots") (must (short-vecs) "short-vecs")
+    (must (window) "window") (must (star-dups) "star-dups")
+    (must (lookback-bound) "lookback-bound") (must (big-args) "big-args")
+    (must (wide-args) "wide-args") (must (wide-vec) "wide-vec")
+    (must (stress) "stress") (must (big) "big")
+    (must (slices) "slices") (must (suffix) "suffix") (must (behind-end) "behind-end")
+    (must (equal (gc-probe-0) "VARY_GC_PROBE_OK") "probe")
+    "VARY_HEADER_CHECKED_OK ALL_TESTS_PASSED"))
