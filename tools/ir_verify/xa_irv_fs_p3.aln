@@ -2870,7 +2870,7 @@
     (incoming-slot 15260 15291) (last-shift 15300 15300) (shifted-bound 15301 15303) (c-call-floor 15304 15304)
     (lower-bound 24000 24027) (length-bound 24098 24098) (length-diff-mask 24099 24099) (length-diff 24100 24127)
     (upper-mask 24199 24199) (upper-bound 24200 24227) (dynamic-alloca 29900 29927) (dynamic-mask 29930 29930) (stray-buffer 29940 29947)
-    (realign 29990 29994) (shift-source-mask 30100 30100) (shift-source 30101 30128)
+    (realign 29990 29994) (shift-source-mask 30100 30100) (shift-source 30101 30128) (affine-mask 30130 30130) (affine 30131 30158)
     (slot-flags 100000 108192) (slot-lower 120000 128192) (slot-length-diff 139999 148192) (slot-upper 160000 168192)
     (stack-pointer-spill 179999 188192) (label-word 199999 208192)))
 

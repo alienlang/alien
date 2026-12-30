@@ -169,6 +169,155 @@
     (and (fixnump k) (fx>= k 1) (fx<= k 3) (fx>= rm 0) (fx< rm 28)
          (not (fx= (fxand (get-or c (fx+ 15300 k) 0) (xav-bit rm)) 0)))))
 
+
+;; Exact affine register relations `d = A * b + C` (modulo `2^64`) in `consts[30131 + d]`, with the live-register mask in
+;; `consts[30130]`. Loop strength reduction turns a bounded row into a loop-carried scaled offset, and the join that widens
+;; a changed derived upper bound then drops that offset's bound even though the loop guard still bounds the row on every
+;; edge. The relation survives instead, because an in-place step of either side only moves `C`, while every other write to
+;; `d` or `b` drops it. Only `xav-a64-step-ro-consts` reads these facts, and only for a non-negative offset that fits the
+;; existing one-MiB window, so a relation never widens any other proof.
+
+;; Pack `d = A * b + C` as `b | (A << 5) | ((C + 2^20) << 17)`, or 0 when a field leaves the tracked window.
+(def- xav-a64-aff-pack ((b i64) (a i64) (c i64)) -> i64
+  (if (and (fx>= b 0) (fx< b 28) (fx>= a 1) (fx<= a 4095) (fx>= c -1048576) (fx<= c 1048576))
+    (fxor b (fxor (fxshl a 5) (fxshl (fx+ c 1048576) 17))) 0))
+
+;; Base register, coefficient and constant of a packed affine relation `e`.
+(def- xav-a64-aff-b ((e i64)) -> i64 (fxand e 31))
+(def- xav-a64-aff-a ((e i64)) -> i64 (fxand (fxshr e 5) 4095))
+(def- xav-a64-aff-c ((e i64)) -> i64 (fx- (fxshr e 17) 1048576))
+
+;; Live affine relation for `r` in `cin`, else 0. The mask decides, so a key a join left behind can never be read back.
+(def- xav-a64-aff-get ((cin xai-int-int-map) (r i64)) -> i64
+  (if (and (fx>= r 0) (fx< r 28) (not (fx= (fxand (get-or cin 30130 0) (xav-bit r)) 0))) (get-or cin (fx+ 30131 r) 0) 0))
+
+;; Expression for `r`: its live relation when it has one, otherwise `r` itself as the base.
+(def- xav-a64-aff-self ((cin xai-int-int-map) (r i64)) -> i64
+  (let ((e (xav-a64-aff-get cin r))) (if (not (fx= e 0)) e (xav-a64-aff-pack r 1 0))))
+
+;; Signed step of an immediate add or subtract `ins`, else nil. Operands are already validated as imm12.
+(def- xav-a64-aff-imm ((ins list) op) -> (? i64)
+  (if (not (case op ((add-i adds-i sub-i subs-i add-i12 adds-i12 sub-i12 subs-i12) t) (else nil))) nil
+    (let ((k (xav-i3 ins)))
+      (if (not (and (fixnump k) (fx>= k 0) (fx<= k 4095))) nil
+        (let ((m (if (case op ((add-i12 adds-i12 sub-i12 subs-i12) t) (else nil)) (fxshl k 12) k)))
+          (if (case op ((sub-i subs-i sub-i12 subs-i12) t) (else nil)) (fx- 0 m) m))))))
+
+;; Relation `e` scaled by the positive factor `k`, else 0 when the result leaves the tracked window.
+(def- xav-a64-aff-scale ((e i64) (k i64)) -> i64
+  (if (or (fx= e 0) (fx< k 1) (fx> k 4095)) 0
+    (xav-a64-aff-pack (xav-a64-aff-b e) (fx* (xav-a64-aff-a e) k) (fx* (xav-a64-aff-c e) k))))
+
+;; Sum (`sgn` 1) or difference (`sgn` -1) of two relations over one base, else 0. A difference must keep `A >= 1`.
+(def- xav-a64-aff-add ((e1 i64) (e2 i64) (sgn i64)) -> i64
+  (if (or (fx= e1 0) (fx= e2 0) (not (fx= (xav-a64-aff-b e1) (xav-a64-aff-b e2)))) 0
+    (xav-a64-aff-pack (xav-a64-aff-b e1) (fx+ (xav-a64-aff-a e1) (fx* sgn (xav-a64-aff-a e2)))
+                      (fx+ (xav-a64-aff-c e1) (fx* sgn (xav-a64-aff-c e2))))))
+
+;; Shift of a full 64-bit left shift `ins` (`ubfm rd, s, 64-k, 63-k` or `lsl-i`), else -1. A bitfield insert that drops high
+;; source bits is not a shift, so it never earns a relation.
+(def- xav-a64-aff-lsl ((ins list) op) -> i64
+  (if (not (and (or (eq op 'ubfm) (eq op 'lsl-i)) (fixnump (xav-i3 ins)))) -1
+    (let ((k (cond ((eq op 'lsl-i) (xav-i3 ins))
+                   ((equal (xav-i4 ins) (fx- (xav-i3 ins) 1)) (fx- 64 (xav-i3 ins)))
+                   (t -1))))
+      (if (and (fx>= k 1) (fx<= k 11)) k -1))))
+
+;; Exact small positive constant in `r`, else 0. Static-address markers sit far below zero, so none of them qualifies.
+(def- xav-a64-aff-const ((cin xai-int-int-map) (r i64)) -> i64
+  (if (and (fx>= r 0) (fx< r 28) (has cin r))
+    (let ((v (get cin r))) (if (and (fx>= v 1) (fx<= v 4095)) v 0)) 0))
+
+;; Relation the single-destination instruction `ins` establishes for `d` from the pre-state facts `cin`, else 0. Copies and
+;; immediate steps only carry a relation the source already had, which keeps ordinary arithmetic out of the map.
+(def- xav-a64-aff-cand ((ins list) op (cin xai-int-int-map)) -> i64
+  (let ((rn (if (fixnump (xav-i2 ins)) (xav-i2 ins) -1)) (rm (if (fixnump (xav-i3 ins)) (xav-i3 ins) -1))
+        (im (xav-a64-aff-imm ins op)) (sh (xav-a64-aff-lsl ins op)))
+    (cond
+      ((eq op 'mov-rr) (xav-a64-aff-get cin rn))
+      ((not (null im))
+       (let ((e (xav-a64-aff-get cin rn)))
+         (if (fx= e 0) 0 (xav-a64-aff-pack (xav-a64-aff-b e) (xav-a64-aff-a e) (fx+ (xav-a64-aff-c e) im)))))
+      ((fx>= sh 0) (xav-a64-aff-scale (xav-a64-aff-self cin rn) (fxshl 1 sh)))
+      ((case op ((add-r adds-r add-ext) t) (else nil))
+       (xav-a64-aff-add (xav-a64-aff-self cin rn) (xav-a64-aff-self cin rm) 1))
+      ((case op ((sub-r subs-r sub-ext) t) (else nil))
+       (xav-a64-aff-add (xav-a64-aff-self cin rn) (xav-a64-aff-self cin rm) -1))
+      ((or (eq op 'add-r-lsl) (eq op 'sub-r-lsl))
+       (let ((k (xav-i4 ins)))
+         (if (not (and (fixnump k) (fx>= k 0) (fx<= k 11))) 0
+           (xav-a64-aff-add (xav-a64-aff-self cin rn)
+                            (xav-a64-aff-scale (xav-a64-aff-self cin rm) (fxshl 1 k))
+                            (if (eq op 'add-r-lsl) 1 -1)))))
+      ((or (eq op 'mul) (eq op 'madd))
+       (let* ((k2 (xav-a64-aff-const cin rm)) (k1 (xav-a64-aff-const cin rn))
+              (e (cond ((fx> k2 0) (xav-a64-aff-scale (xav-a64-aff-self cin rn) k2))
+                       ((fx> k1 0) (xav-a64-aff-scale (xav-a64-aff-self cin rm) k1))
+                       (t 0))) (ra (if (eq op 'madd) (xav-i4 ins) 31)))
+         (cond ((fx= e 0) 0)
+               ((equal ra 31) e)
+               ((fixnump ra) (xav-a64-aff-add e (xav-a64-aff-self cin ra) 1))
+               (t 0))))
+      (t 0))))
+
+;; Carry the live relations in mask `m` across write mask `dm`. Register `inc` steps in place by `dl` when it is not -1, which
+;; moves the constant of its own relation and of every relation built on it; any other write to a side drops the relation.
+(def- xav-a64-aff-loop ((c xai-int-int-map) (cin xai-int-int-map) (m i64) (dm i64) (inc i64) (dl i64) (r i64) (nm i64))
+  -> xai-int-int-map
+  (cond ((or (fx= m 0) (fx>= r 28)) (if (fx= nm 0) (if (has c 30130) (del c 30130) c) (put c 30130 nm)))
+        ((fx= (fxand m 1) 0) (xav-a64-aff-loop c cin (fxshr m 1) dm inc dl (fx+ r 1) nm))
+        (t (let* ((e (xav-a64-aff-get cin r)) (b (xav-a64-aff-b e)) (k (fx+ 30131 r))
+                  (e1 (cond ((fx= e 0) 0)
+                            ((fx= inc b) (xav-a64-aff-pack b (xav-a64-aff-a e) (fx- (xav-a64-aff-c e) (fx* (xav-a64-aff-a e) dl))))
+                            ((fx= inc r) (xav-a64-aff-pack b (xav-a64-aff-a e) (fx+ (xav-a64-aff-c e) dl)))
+                            ((not (fx= (fxand dm (fxor (xav-bit r) (xav-bit b))) 0)) 0)
+                            (t e))))
+             (xav-a64-aff-loop (cond ((fx> e1 0) (put c k e1)) ((has c k) (del c k)) (t c))
+                               cin (fxshr m 1) dm inc dl (fx+ r 1) (if (fx> e1 0) (fxor nm (xav-bit r)) nm))))))
+
+;; Advance the affine relations across `ins`, whose writes are `dm` (calls already expanded to every caller-saved register).
+;; A relation may never name its own destination as the base, because that register holds the new value afterwards.
+(def xav-a64-aff-step ((ins list) (st vec) (c xai-int-int-map) (dm i64)) -> xai-int-int-map
+  (if (fx= dm 0) c
+    (let* ((op (car ins)) (cin (at st 13)) (m0 (fxand (get-or cin 30130 0) 268435455))
+           (d (if (and (pairp (cdr ins)) (fixnump (xav-i1 ins))) (xav-i1 ins) -1))
+           (im (xav-a64-aff-imm ins op))
+           (inc (if (and (not (null im)) (fx>= d 0) (fx< d 28) (equal (xav-i2 ins) d) (fx= dm (xav-bit d))) d -1))
+           (c1 (if (fx= m0 0) c (xav-a64-aff-loop c cin m0 dm inc (if (null im) 0 im) 0 0)))
+           (e (if (and (fx>= d 0) (fx< d 28) (fx= dm (xav-bit d))) (xav-a64-aff-cand ins op cin) 0)))
+      (if (or (fx= e 0) (fx= (xav-a64-aff-b e) d)) c1
+        (put (put c1 (fx+ 30131 d) e) 30130 (fxor (get-or c1 30130 0) (xav-bit d)))))))
+
+;; Merge affine relations at a join: a register keeps one only when both edges carry the identical relation for it.
+(def- xav-a64-aff-merge-loop ((c xai-int-int-map) (ca xai-int-int-map) (cb xai-int-int-map) (m i64) (r i64) (nm i64))
+  -> xai-int-int-map
+  (cond ((or (fx= m 0) (fx>= r 28)) (if (fx= nm 0) (if (has c 30130) (del c 30130) c) (put c 30130 nm)))
+        ((fx= (fxand m 1) 0) (xav-a64-aff-merge-loop c ca cb (fxshr m 1) (fx+ r 1) nm))
+        (t (let* ((ea (xav-a64-aff-get ca r)) (k (fx+ 30131 r)) (keep (and (fx> ea 0) (fx= ea (xav-a64-aff-get cb r)))))
+             (xav-a64-aff-merge-loop (cond (keep (put c k ea)) ((has c k) (del c k)) (t c))
+                                     ca cb (fxshr m 1) (fx+ r 1) (if keep (fxor nm (xav-bit r)) nm))))))
+
+;; Affine relations of a join of `ca` and `cb`, written into `c`. Identical relations are the only ones that can survive,
+;; which is what makes a loop head converge without widening the scaled offset away.
+(def xav-a64-aff-merge ((c xai-int-int-map) (ca xai-int-int-map) (cb xai-int-int-map)) -> xai-int-int-map
+  (let ((m (fxand (fxor (get-or ca 30130 0) (get-or cb 30130 0)) 268435455)))
+    (if (fx= m 0) c (xav-a64-aff-merge-loop c ca cb m 0 0))))
+
+;; Largest value of `r` that its affine relation proves, or -1. The base must be a clean scalar with an unsigned bound, and
+;; the constant must not be negative: without a lower bound for the base, a negative constant could wrap the sum around
+;; `2^64`. A maximum inside the one-MiB window then cannot wrap either.
+(def xav-a64-aff-ub-mx ((r i64) (st vec)) -> i64
+  (let ((e (xav-a64-aff-get (at st 13) r)))
+    (if (fx= e 0) -1
+      (let* ((b (xav-a64-aff-b e)) (k (xav-a64-aff-c e))
+             (sa (fxor (fxand (at st 25) 1073741823) (fxshr (at st 25) 30)))
+             (mp (fxand (get-or (at st 13) 15033 0) 268435455)))
+        (if (or (fx= b r) (fx< k 0) (xav-a64-frame-ptr-reg-p b st)
+                (not (fx= (fxand (fxor sa mp) (xav-bit b)) 0)) (fx= (fxand (at st 7) (xav-bit b)) 0))
+          -1
+          (let* ((u (fxand (get (at st 6) b) 2147483647)) (mx (fx+ (fx* (xav-a64-aff-a e) (fx- u 1)) k)))
+            (if (and (fx>= u 1) (fx<= mx 1048576)) mx -1)))))))
+
 ;; Promote `bc` (16) from a derived origin slot `eo`: unscaled `< 0` inherits `bc`; scaled `< -500000` (factor `<= 72`) requires `ub <= 65536`.
 (def- xav-a64-s-der-obc ((c xai-int-int-map) (eo i64)) -> i64
   (cond
@@ -1555,7 +1704,7 @@
          (c4b (xav-a64-s-merge-bmask c4c (fxand (get-or ca 24099 0) (get-or cb 24099 0)) 24100 24099 0 0))
          (c5 (xav-a64-s-merge-eq c4b ca cb (fxand (get-or ca 15036 0) (get-or cb 15036 0)) 0 0)))
     (if (eq ca cb)
-      c5
+      (xav-a64-aff-merge c5 ca cb)
       (let* ((ga (get-or ca 15192 0)) (gb (get-or cb 15192 0))
              ;; Re-normalize merged generation to 0 so loop-body O(1) clears converge instead of climbing 15192.
              (c5h (if (has c5 15304) (del c5 15304) c5)) (c5g (if (has c5h 15192) (del c5h 15192) c5h))
@@ -1602,9 +1751,9 @@
                      (t ac)))
                  c5g
                  ca)))
-        (map-fold (lambda ((ac xai-int-int-map) (k i64) (vb i64)) -> xai-int-int-map
+        (xav-a64-aff-merge (map-fold (lambda ((ac xai-int-int-map) (k i64) (vb i64)) -> xai-int-int-map
                     (if (or (fx< k 15260) (and (fx>= k 15292) (fx< k 100000)) (fx> k 108192) (has ca k) (fx= (fxand vb 260) 0)) ac
-                      (put ac k (fxand vb 260)))) c6 cb)))))
+                      (put ac k (fxand vb 260)))) c6 cb) ca cb)))))
 
 ;; Dump and verify a `.aln` source file through default AArch64 MIR at `-O1` or `-O2`.
 (def xav-a64-verify-lisp-rt ((comp str) (lisp-path str) (td str) (tag str) (o2 bool) (rt-tbls list))

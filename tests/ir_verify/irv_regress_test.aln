@@ -10,6 +10,17 @@
     (if (fx> (len (at r 2)) 0) (print (at r 2)) nil)
     (at r 0)))
 
+;; Compile the strength-reduced table scans with the verifier on, since only the real backend forms the loop address.
+(def- irv-ro-loop-builds ((tmp str) (cases (list (pair str str)))) -> i64 (!io !exec !try)
+  (if (null cases)
+    (progn (print "[PASS] strength-reduced read-only table loops on x86-64 and AArch64") 0)
+    (let* ((arch (car (car cases))) (opt (cdr (car cases)))
+           (r (sh/exec-cmd (list "./build/alien" "--file" "tests/ir_verify/ro_loop_positive.als" opt
+                             "--target" arch "--alien-s" "--hidden" "--verify-ir" "--ir-verify-bin"
+                             "./build/alien-ir-verify" "--out-obj" (cat tmp "/ro-loop.o")) "")))
+      (if (fx= (at r 0) 0) (irv-ro-loop-builds tmp (cdr cases))
+        (progn (print-err (cat "[FAIL] strength-reduced table loops " arch " " opt ": " (at r 2))) (at r 0))))))
+
 (def- irv-summary-builds ((tmp str) (cases (list (pair str str)))) -> i64 (!io !exec !try)
   (if (null cases)
     (progn (print "[PASS] transitive read-only and mutable leaf arguments on x86-64 and AArch64") 0)
@@ -21,7 +32,12 @@
         (progn (print-err (cat "[FAIL] transitive leaf arguments " arch " " opt ": " (at r 2))) (at r 0))))))
 
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let ((rc (sh/with-temp-dir "irv-summaries" (lambda ((tmp str)) -> i64
+  (let* ((rc (sh/with-temp-dir "irv-summaries" (lambda ((tmp str)) -> i64
                (irv-summary-builds tmp '(("x86-64-linux" . "-O1") ("x86-64-linux" . "-O2") ("x86-64-linux" . "-Os")
-                                         ("aarch64-linux" . "-O1") ("aarch64-linux" . "-O2") ("aarch64-linux" . "-Os")))))))
-    (if (fx= rc 0) (irv-shared-regress) rc)))
+                                         ("aarch64-linux" . "-O1") ("aarch64-linux" . "-O2") ("aarch64-linux" . "-Os"))))))
+                (rc2 (if (fx= rc 0)
+                       (sh/with-temp-dir "irv-ro-loop" (lambda ((tmp str)) -> i64
+                         (irv-ro-loop-builds tmp '(("aarch64-linux" . "-O1") ("aarch64-linux" . "-O2") ("aarch64-linux" . "-Os")
+                                                  ("x86-64-linux" . "-O2") ("x86-64-linux" . "-Os")))))
+                       rc)))
+    (if (fx= rc2 0) (irv-shared-regress) rc2)))
