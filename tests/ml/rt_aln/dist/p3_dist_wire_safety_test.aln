@@ -1,0 +1,309 @@
+;;; tests/ml/rt_aln/dist/p3_dist_wire_safety_test.aln -- malformed distributed headers and wire descriptors
+;;; must return the module's own error values, and a closed admin session must still answer its accessors.
+;;; Each group pairs the bad input with a valid control, so a refusal cannot pass by refusing everything.
+;;;
+;;; Run from the repository root:
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/dist \
+;;;     --file tests/ml/rt_aln/dist/p3_dist_wire_safety_test.aln --link-exe /tmp/p3_dist_wire_safety_test \
+;;;     --link-lib dl --link-lib pthread --link-lib m && /tmp/p3_dist_wire_safety_test
+
+(import cpu.rt_iface :as rt)
+(import dist_nccl_core :as d)
+(import dist_nccl_plan :as p)
+(import wire.core_admin_verbs :as a)
+(import wire.transport :as tr)
+
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+
+;; Records one check. State packs the total under a million and the failures above it. The macro runs the check
+;; itself inside xa-try, because the regressions this suite guards against trap before they can return a boolean:
+;; a trap still has to arrive as this check's named [FAIL], not as a dead test binary.
+(def- chk-result ((st0 i64) (r any) (label str)) -> i64 !io
+  (if (and (eq (at r 0) 'ok) (at r 1))
+    (fx+ st0 1)
+    (progn (print (cat "[FAIL] " label (if (eq (at r 0) 'err) (cat ": " (at r 1)) "")))
+           (fx+ st0 1000001))))
+(defmacro chk (st expr label)
+  `(chk-result ,st (xa-try (lambda () -> bool ,expr)) ,label))
+
+;; A gathered header whose magic, rank and capacity are right, so only its length or the world can refuse it.
+(def- header-of ((j i64)) -> str
+  (p/fx-header (p/make-pf 0 1 1 4 0 0) (vec j 1024 0 0 0 32768 0 0 0 16 0 0 0 0 0)))
+(def- header () -> str (header-of 0))
+;; Whole, valid headers for ranks j to n-1, so a world check cannot hide behind a short buffer.
+(def- headers ((j i64) (n i64) (acc (list str))) -> str
+  (if (fx= j n) (bytes-concat (reverse acc)) (headers (fx+ j 1) n (cons (header-of j) acc))))
+
+;; True for the malformed-exchange verdict with no rank to blame and no limits adopted.
+(def- malformed? ((v vec)) -> bool
+  (and (fx= (at v 0) 1) (fx= (at v 1) -1) (null (at v 2)) (null (at v 3)) (null (at v 4))))
+
+;; A short host readback used to reach the checksum field and trap. It is status 1 now, like the
+;; fast-exchange verifier, whether the gathered headers, this rank's header or the world is wrong.
+(def- test-headers ((st0 i64)) -> i64 (!io !try)
+  (let* ((h (header))
+         (st1 (chk st0 (fx= (at (p/fx-verify h h 1 32768 t nil 1024) 0) 0) "a whole header still agrees"))
+         (st2 (chk st1 (malformed? (p/fx-verify (sub h 0 64) h 1 32768 t nil 1024))
+                   "a truncated gathered header is malformed"))
+         (st3 (chk st2 (malformed? (p/fx-verify (cat h "x") h 1 32768 t nil 1024))
+                   "trailing gathered bytes are malformed"))
+         (st4 (chk st3 (malformed? (p/fx-verify h (sub h 0 64) 1 32768 t nil 1024))
+                   "a truncated local header is malformed"))
+         (st5 (chk st4 (malformed? (p/fx-verify "" h 0 32768 t nil 1024)) "world zero is malformed"))
+         (st6 (chk st5 (malformed? (p/fx-verify (headers 0 257 nil) h 257 32768 t nil 1024))
+                   "a world past 256 is malformed even with every header present"))
+         (st7 (chk st6 (malformed? (p/fx-verify h h 2 32768 t nil 1024))
+                   "one header cannot answer for two ranks")))
+    (chk st7 (fx= (at (p/fx-verify (cat (sub h 0 127) "?") h 1 32768 t nil 1024) 0) 1)
+         "a whole header with a bad checksum keeps its old verdict")))
+
+
+;;; ---- The exchange through the real dispatcher ----
+;;;
+;;; The header checks above name the verdict; these run two NCCL ranks through DIST_ALLREDUCE 0 1 sum 100, which
+;;; is where a verdict with no rank to blame used to trap while the refusal was being described. The mock driver
+;;; is the smallest one that path needs: flat memory, the copies, and a board where the collectives meet. A rank
+;;; whose peer hasn't posted stops with return-val and runs again once the board holds both halves, exactly as
+;;; the big dist_nccl_core suite schedules its ranks. Everything before the collective is local and deterministic,
+;;; so replaying it changes nothing. The one fault the driver injects is in mem-read, which hands back fewer than
+;;; the 256 header bytes it was asked for, with rank 0's magic intact or ruined.
+
+;; Flat mock memory based at 1000000, big enough for the tensor, its result and the exchange blocks.
+(def- mock-zeros ((n i64)) -> str (bytes-from-tvec (u8-vec-make n 0) 0 n))
+(def- mock-get ((rt map) (ptr any) (n any)) -> str
+  (sub (get rt ':mem) (fx- ptr 1000000) (fx- (fx+ ptr n) 1000000)))
+(def- mock-put ((rt map) (ptr any) (b str)) -> map
+  (let* ((m (get rt ':mem)) (o (fx- ptr 1000000)))
+    (put rt ':mem (cat (sub m 0 o) b (sub m (fx+ o (len b)) (len m))))))
+;; Bump allocation, with a gap so neighbouring blocks never share an address.
+(def- mock-alloc ((rt map) (n any)) -> any
+  (let ((a (get rt ':next))) (cons a (put rt ':next (fx+ (fx+ a n) 16)))))
+
+;; Posts this rank's bytes for the next collective and returns both ranks', or blocks until the peer posts.
+(def- mock-meet ((rt map) (b str)) -> any
+  (let* ((n (get rt ':coll))
+         (board (put (get rt ':board) (list n (get rt ':rank)) b)))
+    (if (or (null (get board (list n 0))) (null (get board (list n 1))))
+      (return-val (vec 'blocked board))
+      (cons (list (get board (list n 0)) (get board (list n 1)))
+            (put (put rt ':board board) ':coll (fx+ n 1))))))
+
+;; The readback the host gets for the gathered headers: cut of the 256 bytes, with rank 0's magic ruined when
+;; the case asks for it. Every other read is exact.
+(def- mock-read ((rt map) (ptr any) (n any)) -> str
+  (let ((b (mock-get rt ptr n)))
+    (if (fx= n 256)
+      (sub (if (get rt ':bad-magic) (cat "XXXX" (sub b 4 (len b))) b) 0 (get rt ':cut))
+      b)))
+
+;; One tensor slot allocation, in the shape prepare expects back.
+(def- mock-tensor-alloc ((rt map) (a any)) -> any
+  (let* ((nb (fx* (cadr a) (p/dtype-size (car a))))
+         (x (mock-alloc rt nb))
+         (h (get rt ':next-h))
+         (s (d/make-slot h (car a) (cadr a) nb t (car x) nil nil nil)))
+    (cons s (put (put (cdr x) ':slots (put (get rt ':slots) h s)) ':next-h (fx+ h 1)))))
+
+;; The driver the dispatcher calls. It knows only the operations one allreduce reaches on a rank with ordered
+;; copies and a stream query, and it raises on anything else rather than guessing a reply.
+(def- mock-driver ((area sym) (op sym) (a any) (rt map)) -> any
+  (case op
+    ((lookup) (cons (get (get rt ':slots) (car a)) rt))
+    ((mmap?) (cons nil rt))
+    ((alloc) (mock-tensor-alloc rt a))
+    ((free) (cons t (if (eq area 'tensor) (put rt ':slots (del (get rt ':slots) (car a))) rt)))
+    ((env) (cons nil rt))
+    ((now-ms) (cons 0 rt))
+    ((malloc) (mock-alloc rt (car a)))
+    ((mem-write) (cons t (mock-put rt (car a) (cadr a))))
+    ((mem-read) (cons (mock-read rt (car a) (cadr a)) rt))
+    ((mem-alloc) (let ((x (mock-alloc rt (car a)))) (cons (cons 0 (car x)) (cdr x))))
+    ((htod-async dtoh-async dtod-async) (cons 0 (mock-put rt (car a) (mock-get rt (cadr a) (nth 2 a)))))
+    ((stream-query sync capture-state comm-abort) (cons 0 rt))
+    ((async-error) (cons (cons 0 0) rt))
+    ((all-gather)
+     (let ((r (mock-meet rt (mock-get rt (car a) (nth 2 a)))))
+       (cons 0 (mock-put (cdr r) (cadr a) (cat (caar r) (cadr (car r)))))))
+    ((all-reduce)
+     (let* ((r (mock-meet rt (mock-get rt (car a) 8))) (x (caar r)) (y (cadr (car r))))
+       (cons 0 (mock-put (cdr r) (cadr a)
+                         (cat (bytes-u32 (fx+ (bytes-u32-at x 0) (bytes-u32-at y 0)))
+                              (bytes-u32 (fx+ (bytes-u32-at x 4) (bytes-u32-at y 4))))))))
+    ((graph-req os-req-bytes os-req-mask os-host os-req-two) (cons 0 rt))
+    ((prefer-p2p) (cons nil rt))
+    ((os-after-exchange sleep-us defer warn) (cons t rt))
+    (else (error (cat "mock driver doesn't know " (format-sexp (list area op)))))))
+
+;; A rank of a live two-rank NCCL group, holding tensor 100: i32s 1 and 2 on rank 0, 10 and 20 on rank 1. The
+;; group starts from the runtime's own empty group, so the first exchange is the one a real group would run.
+(def- mock-state ((rank i64) (board map) (cut i64) (bad bool)) -> map
+  (let ((rt (d/dist-nccl-init-state
+             (map ':cuda t ':loaded t ':mock nil ':capturing nil ':capture-stuck nil ':capture-gid 3 ':stream 7
+                  ':device rank ':owner nil ':session 1 ':epoch 1 ':poisoned nil
+                  ':graphs (map 3 (map ':mask 0 ':gen (map)))
+                  ':cu-syms (map 'htod-async t 'dtoh-async t 'dtod-async t 'stream-query t 'mem-alloc t)
+                  ':board board ':rank rank ':cut cut ':bad-magic bad ':next 1000016 ':next-h 1000 ':coll 0
+                  ':slots (map 100 (d/make-slot 100 2 2 8 t 1000000 nil nil nil))
+                  ':mem (cat (bytes-u32 (if (fx= rank 0) 1 10)) (bytes-u32 (if (fx= rank 0) 2 20))
+                             (mock-zeros 524280))))))
+    (d/dist-group-set rt 0 (map-merge (d/dist-group rt 0)
+                                      (map ':rank rank ':w 2 ':nccl t ':active t ':comm 1 ':tmo 5000)))))
+
+;; One allreduce on one rank, plus a second verb when the case should have aborted the group. Returns
+;; #(done board reply second-reply rt), or the board alone while this rank waits for its peer.
+(def- mock-run ((rank i64) (board map) (cut i64) (bad bool)) -> any
+  (catch-return
+    (let* ((r (d/dist-nccl-try-dispatch mock-driver (mock-state rank board cut bad)
+                                        "DIST_ALLREDUCE" '("0" "1" "sum" "100")))
+           (r2 (if (fx< cut 256)
+                 (d/dist-nccl-try-dispatch mock-driver (cdr r)
+                                           "DIST_ALLREDUCE" '("0" "2" "sum" "100"))
+                 (cons nil (cdr r)))))
+      (vec 'done (get (cdr r2) ':board) (car r) (car r2) (cdr r2)))))
+
+;; Runs both ranks until each finishes, handing each the board the other left behind.
+(def- mock-sim ((board map) (cut i64) (bad bool) (x any) (y any) (rounds i64)) -> any
+  (cond
+    ((and (not (null x)) (not (null y))) (list x y))
+    ((fx> rounds 10) (error "mock ranks wait forever"))
+    (t (let* ((a (if (null x) (mock-run 0 board cut bad) x))
+              (b (if (null y) (mock-run 1 (at a 1) cut bad) y)))
+         (mock-sim (at b 1) cut bad
+                   (if (eq (at a 0) 'done) a nil) (if (eq (at b 0) 'done) b nil) (fx+ rounds 1))))))
+
+;; True for a dispatcher error reply with this code.
+(def- mock-err? ((r any) (code str)) -> bool
+  (and (eq (at r 0) 'err) (equal (at r 1) code)))
+
+;; What a truncated readback has to produce on one rank: the schedule-mismatch refusal naming the bytes that
+;; arrived, a group the consistent abort closed gracefully, and a next verb that sees the group aborted.
+(def- mock-refused? ((x any) (cut i64)) -> bool
+  (let* ((g (d/dist-group (at x 4) 0)) (text (at (at x 2) 2)))
+    (and (mock-err? (at x 2) "ERR_DIST_SCHEDULE_MISMATCH")
+         (fx>= (string-find text (cat (str cut) " bytes for 2 ranks") 0) 0)
+         (fx< (string-find text "Index out of bounds" 0) 0)
+         (mock-err? (at x 3) "ERR_DIST_GROUP_ABORTED")
+         (not (null (get g ':aborted))) (not (null (get g ':graceful)))
+         (not (null (get g ':lane-reported))))))
+
+;; The control: a whole readback still agrees, the reduction still runs, and the group stays healthy.
+(def- mock-gathered? ((x any)) -> bool
+  (let* ((rt (at x 4)) (s (get (get rt ':slots) 1000)))
+    (and (eq (at (at x 2) 0) 'ok) (equal (at (at x 2) 1) "1000") (not (null s))
+         (equal (mock-get rt (d/slot-ptr s) 8) (cat (bytes-u32 11) (bytes-u32 22)))
+         (null (get (d/dist-group rt 0) ':aborted)))))
+
+;; Both ranks of one readback case, judged the way its length demands.
+(def- mock-exchange? ((cut i64) (bad bool)) -> bool
+  (let ((xs (mock-sim (map) cut bad nil nil 0)))
+    (if (fx= cut 256)
+      (and (mock-gathered? (car xs)) (mock-gathered? (cadr xs)))
+      (and (mock-refused? (car xs) cut) (mock-refused? (cadr xs) cut)))))
+
+;; A short readback used to trap in the refusal, before the group could abort (and a bad magic in rank 0 made
+;; that a regression from a clean refusal). Each length now refuses and aborts on both ranks.
+(def- test-exchange ((st0 i64)) -> i64 (!io !try)
+  (let* ((st1 (chk st0 (mock-exchange? 256 nil) "two ranks still complete a whole exchange"))
+         (st2 (chk st1 (mock-exchange? 255 nil)
+                   "two ranks refuse a 255-byte readback and abort the group"))
+         (st3 (chk st2 (mock-exchange? 255 t)
+                   "two ranks refuse 255 bytes with bad magic in rank 0 and abort"))
+         (st4 (chk st3 (mock-exchange? 128 t)
+                   "two ranks refuse 128 bytes with bad magic in rank 0 and abort")))
+    (chk st4 (mock-exchange? 128 nil) "two ranks refuse one whole header for two ranks and abort")))
+
+;; A descriptor past i32 used to trap in the FFI, because the public checks only refused negatives.
+;; Every entry now returns its documented failure before a syscall can see the value.
+(def- test-descriptors ((st0 i64) (dir str)) -> i64 (!io !ffi !try)
+  (let* ((bad 4294967297)
+         (edge 2147483648)
+         (st1 (chk st0 (fx= (tr/fd-write-str bad "x") -1) "writing a huge descriptor fails cleanly"))
+         (st2 (chk st1 (fx= (tr/fd-write-str edge "x") -1) "the first descriptor past i32 fails cleanly"))
+         (st2b (chk st2 (and (fx= (tr/fd-write-exact 2147483647 0 0) 0)
+                             (fx= (tr/fd-read-exact 2147483647 0 0) 0)
+                             (fx= (tr/fd-write-str 2147483647 "") 0))
+                    "the largest i32 descriptor still passes the range guard"))
+         (st3 (chk st2b (fx= (tr/fd-write-exact bad 0 0) -1) "even an empty write refuses a huge descriptor"))
+         (st4 (chk st3 (fx= (tr/fd-read-exact bad 0 0) -1) "even an empty read refuses a huge descriptor"))
+         (st5 (chk st4 (not (tr/fd-close bad)) "closing a huge descriptor is a no-op"))
+         (st6 (chk st5 (fx= (tr/fd-reader-new bad) 0) "a reader refuses a huge descriptor"))
+         (st7 (chk st6 (fx= (tr/unix-accept bad) -1) "accept refuses a huge listener"))
+         (st8 (chk st7 (fx= (tr/WireBlob-nbytes (tr/blob-read-safe bad "x.bin" 16)) -1)
+                   "a blob read refuses a huge directory"))
+         (st9 (chk st8 (not (tr/blob-write-safe bad "x.bin" 0 0)) "a blob write refuses a huge directory"))
+         (st10 (chk st9 (fx= (tr/WireBlob-nbytes (tr/blob-mmap-safe bad "x.bin" 16)) -1)
+                    "a blob map refuses a huge directory"))
+         (st11 (chk st10 (not (tr/blob-unlink-safe bad "x.bin")) "a blob unlink refuses a huge directory"))
+         (st12 (chk st11 (fx= (tr/WireShm-nbytes (tr/shm-create-safe bad "rpc.shm" 4096)) -1)
+                    "shared memory refuses a huge directory"))
+         (st13 (chk st12 (tr/shm-close! (tr/make-wireshm 0 -1 bad))
+                    "closing a failed ring doesn't close its bogus descriptor"))
+         (dir-fd (tr/dir-open-safe dir))
+         (reader (if (fx>= dir-fd 0) (tr/fd-reader-new dir-fd) 0))
+         (sink (c-open "/dev/null" 1 0))
+         (st14 (chk st13 (and (fx>= dir-fd 0) (not (fx= reader 0))) "a real directory still gets a reader"))
+         (st15 (chk st14 (and (fx>= sink 0) (fx= (tr/fd-write-str sink "x") 1)) "a real descriptor still writes")))
+    (tr/fd-reader-free! reader)
+    (chk st15 (and (tr/fd-close sink) (tr/fd-close dir-fd)) "real descriptors still close")))
+
+;; Closing frees the admin cell, but reply framing may still ask for INFO state. Only the failed-op
+;; accessor used to check that, so the rest trapped. Shared determinism stays exact after close.
+(def- test-closed ((st0 i64) (dir str)) -> i64 (!io !ffi !try)
+  (let* ((st (rt/rt-state-new 1))
+         (opened (a/admin-open st dir nil)))
+    (if (not (eq (car opened) 'ok))
+      (progn (rt/rt-state-destroy! st) (chk st0 nil "the admin session opens"))
+      (let* ((ses (cdr opened)))
+        (a/admin-dispatch! ses "EPOCH_PUSH" nil)
+        (a/admin-dispatch! ses "SET_TF32" (list "1"))
+        (a/admin-dispatch! ses "SET_DETERMINISTIC" (list "1"))
+        (a/admin-dispatch! ses "SET_PLAN_CGRAPH" (list "1"))
+        (let* ((st1 (chk st0 (and (fx= (a/admin-epoch-depth ses) 1) (a/admin-tf32? ses)
+                                  (a/admin-deterministic? ses) (fx= (a/admin-cgraph-mode ses) 1))
+                         "a live session reports its switches"))
+               (st2 (chk st1 (eq (car (a/admin-close! ses)) 'ok) "the session closes"))
+               (st3 (chk st2 (fx= (a/admin-last-failed-op ses) -1) "a closed session has no failed op"))
+               (st4 (chk st3 (fx= (a/admin-epoch-depth ses) 0) "a closed session has no epochs"))
+               (st5 (chk st4 (fx= (a/admin-kept-count ses) 0) "a closed session keeps nothing"))
+               (st6 (chk st5 (not (a/admin-tf32? ses)) "a closed session has no local switches"))
+               (st7 (chk st6 (fx= (a/admin-cgraph-mode ses) 0) "a closed session follows the environment"))
+               (st8 (chk st7 (and (not (a/admin-shm-active? ses)) (= (a/admin-shm-ptr ses) 0))
+                         "a closed session has no ring"))
+               (st9 (chk st8 (a/admin-deterministic? ses) "shared determinism outlives the admin cell"))
+               (st10 (chk st9 (and (= (a/admin-live-bytes ses) 0) (= (a/admin-peak-bytes ses) 0))
+                          "shared byte counts outlive the admin cell"))
+               (st11 (chk st10 (eq (car (a/admin-close! ses)) 'ok) "closing twice stays harmless")))
+          (rt/rt-state-destroy! st)
+          st11)))))
+
+;; Every group, in a private directory that the cleanup removes however the groups end. The rmdir check keeps
+;; the directory honest on a normal run, and the cleanup repeats it harmlessly after a failure or a trap in the
+;; setup the checks themselves don't cover.
+(def- run-groups ((dir str)) -> i64 (!io !ffi !try)
+  (unwind-protect
+      (let ((st (test-closed (test-descriptors (test-exchange (test-headers 0)) dir) dir)))
+        (chk st (fx= (c-rmdir dir) 0) "the directory leaves empty"))
+    (c-rmdir dir)))
+
+;; Makes a private directory, runs every group there, and leaves nothing behind.
+(def main () -> i64 (!io !ffi !try)
+  (let* ((tmpl "/tmp/alien-dist-wire-safety-XXXXXX") (n (len tmpl)) (p (ffi-alloc-buf (fx+ n 1))))
+    (ffi-write-bytes p n tmpl)
+    (ffi-write-u8 p n 0)
+    (let ((made (c-mkdtemp p)))
+      (if (= made 0)
+        (progn (ffi-free-buf p (fx+ n 1)) (print "[FAIL] temporary directory") 1)
+        (let* ((dir (ffi-read-str p n))
+               (ran (xa-try (lambda () -> i64 (run-groups dir))))
+               (st (if (eq (at ran 0) 'ok)
+                     (at ran 1)
+                     (progn (print (cat "[FAIL] suite setup: " (at ran 1))) 1000001)))
+               (fails (fx/ st 1000000))
+               (total (fxmod st 1000000)))
+          (ffi-free-buf p (fx+ n 1))
+          (print (if (fx= fails 0)
+                   (cat "P3_DIST_WIRE_SAFETY_TEST_PASSED " (str total) " checks")
+                   (cat "P3_DIST_WIRE_SAFETY_TEST failed " (str fails) " of " (str total) " checks")))
+          (if (fx= fails 0) 0 1))))))

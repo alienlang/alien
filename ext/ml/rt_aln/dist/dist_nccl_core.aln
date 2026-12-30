@@ -662,8 +662,17 @@
     (if (and (<= n 0) (= v 0)) acc (hex-loop (/ v 16) (fx- n 1) (cat (sub "0123456789abcdef" (int (mod v 16)) (fx+ 1 (int (mod v 16)))) acc))))
   (def- hex16 ((v int)) -> str (hex-loop v 16 ""))
 
+  ;; True when a verdict names a rank whose whole 128-byte header is in all. A short or overlong readback has
+  ;; no rank to blame, so nothing may read a field of it, not even to describe the refusal.
+  (def- fx-blamed? ((v vec) (all str)) -> bool
+    (let ((j (at v 1))) (and (fx>= j 0) (fx<= (fx* 128 (fx+ j 1)) (len all)))))
+
   ;; Describes a verdict of fx-verify. all holds the gathered headers, mine this rank's.
   (def- fx-refusal ((rt map) (id i64) (v vec) (all str) (pf p/Pf)) -> any
+    (if (not (fx-blamed? v all))
+      (fail "ERR_DIST_SCHEDULE_MISMATCH"
+            (cat "schedule exchange readback is malformed (" (str (len all)) " bytes for "
+                 (str (gv rt id ':w)) " ranks); the gathered headers cannot be trusted"))
     (let* ((j (at v 1)) (o (fx* 128 j)) (g (dist-group rt id)) (u (lambda ((k i64)) -> str (str (bytes-u32-at all (fx+ o k)))))
            (runs (lambda (n h) -> str (cat (str n) " (" (hex16 h) ")"))) (m "ERR_DIST_SCHEDULE_MISMATCH"))
       (case (at v 0)
@@ -683,7 +692,7 @@
         (else (let ((q (p/pf-at all (fx+ o 16))))
                 (fail m (cat "collective schedule mismatch with rank " (str j) " (seq=" (vs (p/pf-seq pf) (p/pf-seq q)) ", op="
                              (vs (pf-op pf) (pf-op q)) ", numel=" (vs (p/pf-m1 pf) (p/pf-m1 q)) ", dtype=" (vs (p/pf-m2 pf) (p/pf-m2 q))
-                             ", arg=" (vs (p/pf-m3 pf) (p/pf-m3 q)) ")")))))))
+                             ", arg=" (vs (p/pf-m3 pf) (p/pf-m3 q)) ")"))))))))
 
   ;; Adopts the limits every rank just verified and forgets the runs they covered.
   (def- fx-adopt ((rt map) (id i64) (lim map)) -> map
@@ -702,8 +711,11 @@
           (let up (fx-adopt rt id (at v 2)))
           (<- r (c 'peer 'os-after-exchange (list id (pf-op pf)) up))
           (if (dnerr-p r) (fail-peers c rt id r) (done (cons (m1-list (at v 3) nil) (at v 4)))))
-        (let ((e (fx-refusal rt id v all pf)) (up (if (null (at v 2)) rt (fx-adopt rt id (at v 2)))))
-          (if (fx= st 4) (cons e up) (do-rt up (run (abort-consistent c up id)) (cons e up)))))))
+        ;; Only a local rejection by a rank whose header arrived whole keeps the group healthy. A readback
+        ;; with no rank to blame adopts no limits and still aborts the group, exactly as a mismatch does.
+        (let* ((blamed (fx-blamed? v all)) (e (fx-refusal rt id v all pf))
+               (up (if (or (null (at v 2)) (not blamed)) rt (fx-adopt rt id (at v 2)))))
+          (if (and (fx= st 4) blamed) (cons e up) (do-rt up (run (abort-consistent c up id)) (cons e up)))))))
 
   (def- (fx-exchange !e) ((c (fn (sym sym any map) any !e)) (rt map) (id i64) (pf p/Pf) (check bool) (inl any)) -> pair !e
     (let* ((w (gv rt id ':w)) (rank (gv rt id ':rank)) (cap (gv rt id ':mode-cap)) (stride (+ 128 cap)))

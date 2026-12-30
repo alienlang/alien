@@ -977,6 +977,10 @@
   ;; 2 trusted runs diverged, 3 asynchronous runs diverged, 4 a rank rejected locally, 5 schedule mismatch. Limits are
   ;; nil before agreement on the group's history. rode says whether an inline payload was usable on every rank.
   (def fx-verify ((all str) (mine str) (w i64) (inline-env int) (check-m1 bool) (inline bool) (cap int)) -> vec
+    ;; A short readback is a malformed exchange, not an index trap. The lengths and the world have to agree
+    ;; before any header field is read, exactly as the fast-exchange verifier checks its gathered headers.
+    (if (or (fx< w 1) (fx> w 256) (not (fx= (len all) (fx* w 128))) (not (fx= (len mine) 128)))
+      (vec 1 -1 nil nil nil)
     (let* ((bad1 (first-rank 0 w (lambda ((j i64)) -> bool
                                    (or (not (string-eq-at all (fx* j 128) "AFX1")) (not (fx= (hu all j 4) j))
                                        (not (= (hu all j 8) cap))
@@ -1003,7 +1007,7 @@
                              (next (cond ((all-inline ps w im) (if (> up im) im up)) ((> top im) 0) (t (get lim ':mode-cap))))
                              (odd (first-rank 0 w (lambda ((j i64)) -> bool
                                                     (or (not (fx= (hu all j 12) 1)) (not (= (pf-m1 (at pv j)) (pf-m1 me))))))))
-                        (vec 0 -1 (put lim ':mode-cap next) ps (and inline (or (not per-rank) (fx< odd 0))))))))))))))
+                        (vec 0 -1 (put lim ':mode-cap next) ps (and inline (or (not per-rank) (fx< odd 0)))))))))))))))
 
   ;;; ---- Fused allreduce ----
 

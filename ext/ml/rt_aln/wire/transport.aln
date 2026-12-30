@@ -109,9 +109,15 @@
   (def daemon-ppid () -> i64 !ffi
     (c-getppid))
 
-  ;; Closes a descriptor, ignoring a negative one. It never retries on EINTR, where the descriptor state is unclear.
+  ;; True for a descriptor the i32 C arguments can hold. A larger i64 is not an alias for its low word: the
+  ;; FFI refuses it with a trap, so every public entry that takes a descriptor checks this before any syscall.
+  (def- fd-p ((fd i64)) -> bool
+    (and (fx>= fd 0) (fx<= fd 2147483647)))
+
+  ;; Closes a descriptor, ignoring one no syscall could name. It never retries on EINTR, where the descriptor
+  ;; state is unclear.
   (def fd-close ((fd i64)) -> bool !ffi
-    (if (fx< fd 0) nil (fx= (c-close fd) 0)))
+    (if (not (fd-p fd)) nil (fx= (c-close fd) 0)))
 
   ;; True when a byte occurs in s.
   (def- has-byte-p ((s str) (b i64)) -> bool
@@ -150,7 +156,7 @@
 
   ;; True when a block of nbytes can start at buf. A null pointer is fine only when there is nothing to move.
   (def- io-block-p ((fd i64) (buf i64) (nbytes i64)) -> bool
-    (and (fx>= fd 0) (fx>= nbytes 0) (or (fx= nbytes 0) (not (fx= buf 0)))))
+    (and (fd-p fd) (fx>= nbytes 0) (or (fx= nbytes 0) (not (fx= buf 0)))))
 
   ;; The read loop of rt_fd_rw_exact: EINTR retries, a short read continues, and 0 means the peer is done.
   (def- read-loop ((fd i64) (buf i64) (nbytes i64) (off i64)) -> i64 !ffi
@@ -188,7 +194,7 @@
   (def fd-write-str ((fd i64) (s str)) -> i64 !ffi
     (let ((n (len s)))
       (cond
-        ((fx< fd 0) -1)
+        ((not (fd-p fd)) -1)
         ((fx= n 0) 0)
         (t (let ((buf (c-malloc n)))
              (if (fx= buf 0)
@@ -272,7 +278,7 @@
 
   ;; A reader over fd with a 64 KiB buffer, or 0 when memory runs out. It borrows fd and never closes it.
   (def fd-reader-new ((fd i64)) -> i64 !ffi
-    (if (fx< fd 0)
+    (if (not (fd-p fd))
       0
       (let* ((r (c-calloc 1 64))
              (buf (if (fx= r 0) 0 (c-malloc 65536))))
@@ -436,7 +442,7 @@
   ;; both for that stop and for a real error, and daemon-stop-requested? tells them apart. A client that leaves
   ;; before the accept (ECONNABORTED 103) sends the loop around again rather than costing the daemon its socket.
   (def unix-accept ((lfd i64)) -> i64 !ffi
-    (if (fx< lfd 0)
+    (if (not (fd-p lfd))
       -1
       (let ((ready (wait-readable lfd)))
         (if (not (fx= ready 1))
@@ -499,7 +505,7 @@
   ;; allowed size before anything allocates. A hard link inside the directory still opens, exactly as in C, which
   ;; is one reason the session directory itself stays 0700.
   (def blob-read-safe ((dir-fd i64) (name str) (max-bytes i64)) -> WireBlob !ffi
-    (if (or (fx< dir-fd 0) (not (valid-blob-name? name)) (fx< max-bytes 0))
+    (if (or (not (fd-p dir-fd)) (not (valid-blob-name? name)) (fx< max-bytes 0))
       (blob-failed)
       (let* ((a64 (host-aarch64?))
              (fd (c-openat dir-fd name (open-flags a64 0) 0)))
@@ -524,7 +530,7 @@
   ;; failed write unlinks the name so nobody consumes a partial download. That unlink can in principle remove a
   ;; file someone swapped in mid-write, which the 0700 session directory is there to prevent.
   (def blob-write-safe ((dir-fd i64) (name str) (ptr i64) (nbytes i64)) -> bool !ffi
-    (if (or (fx< dir-fd 0) (not (valid-blob-name? name)) (fx< nbytes 0) (and (fx> nbytes 0) (fx= ptr 0)))
+    (if (or (not (fd-p dir-fd)) (not (valid-blob-name? name)) (fx< nbytes 0) (and (fx> nbytes 0) (fx= ptr 0)))
       nil
       (let* ((a64 (host-aarch64?))
              (fd (c-openat dir-fd name (open-flags a64 1) 384)))
@@ -539,7 +545,7 @@
   ;; heap copy. An empty file maps to ptr 0 and nbytes 0. Whoever truncates the file afterwards can still turn a
   ;; later touch into SIGBUS, and nothing here guards that; the C SIGBUS recovery belongs with the mmap consumer.
   (def blob-mmap-safe ((dir-fd i64) (name str) (max-bytes i64)) -> WireBlob !ffi
-    (if (or (fx< dir-fd 0) (not (valid-blob-name? name)) (fx< max-bytes 0))
+    (if (or (not (fd-p dir-fd)) (not (valid-blob-name? name)) (fx< max-bytes 0))
       (blob-failed)
       (let* ((a64 (host-aarch64?))
              (fd (c-openat dir-fd name (open-flags a64 0) 0)))
@@ -566,7 +572,7 @@
 
   ;; Removes one blob by its checked name, for blob release and shutdown cleanup.
   (def blob-unlink-safe ((dir-fd i64) (name str)) -> bool !ffi
-    (if (and (fx>= dir-fd 0) (valid-blob-name? name)) (fx= (c-unlinkat dir-fd name 0) 0) nil))
+    (if (and (fd-p dir-fd) (valid-blob-name? name)) (fx= (c-unlinkat dir-fd name 0) 0) nil))
 
   ;; Shared memory file
 
@@ -583,7 +589,7 @@
   ;; shm_open, O_EXCL at 0600, an exclusive flock held for the region's life so clients can probe it, then a shared
   ;; read-write mapping. An existing name fails instead of being reused, symlinks included.
   (def shm-create-safe ((dir-fd i64) (name str) (nbytes i64)) -> WireShm !ffi
-    (if (or (fx< dir-fd 0) (not (valid-blob-name? name)) (fx<= nbytes 0))
+    (if (or (not (fd-p dir-fd)) (not (valid-blob-name? name)) (fx<= nbytes 0))
       (make-wireshm 0 -1 -1)
       (let ((fd (c-openat dir-fd name (open-flags (host-aarch64?) 3) 384)))
         (if (fx< fd 0) (make-wireshm 0 -1 -1) (shm-map dir-fd name fd nbytes)))))
@@ -594,5 +600,5 @@
     (let ((unmapped (if (or (fx= (WireShm-ptr shm) 0) (fx<= (WireShm-nbytes shm) 0))
                       t
                       (fx= (c-munmap (WireShm-ptr shm) (WireShm-nbytes shm)) 0))))
-      (if (fx>= (WireShm-fd shm) 0) (c-close (WireShm-fd shm)))
+      (if (fd-p (WireShm-fd shm)) (c-close (WireShm-fd shm)))
       unmapped)))
