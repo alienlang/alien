@@ -53,7 +53,7 @@ Status: **Shipped / Archived** (v12 approved; Waves 4A-4G / G2-1..G2-6 on `main`
 ## 5. Safety Argument, Verifier Contracts, and Adversarial Test Matrix
 
 - **5.1 Verifier Scope, Memory Safety, and Capability Enforcement:** preserves `--caps ffi`, strict C-ABI checks, stack alignment, nonvolatile registers, DWARF/SEH/Mach-O unwind validity, zero GC rooting hazards (zero allocations in leaf clones).
-- **5.2 Adversarial Negative Test Matrix (Mandatory Fail-Closed Verification):** `tests/multi_target/leaf_cabi/leaf_cabi_test.aln` and `tests/multi_target/leaf_cabi/leaf_cabi_w4b.aln`: balanced `tc-r15` callback error clearing, `c-ptr` NULL/bounds/alias faults, post-effect bailout rejection, division-by-zero / `INT64_MIN / -1` traps, Win64 `xmm6..xmm15` 128-bit preservation, DWARF/SEH unwind, counterfactual `TC[320] == 3` witness, `llvm-objdump` GS/syscall mutation kills.
+- **5.2 Adversarial Negative Test Matrix (Mandatory Fail-Closed Verification):** `leaf_cabi_test.aln`, `leaf_cabi_partc_test.aln` and `leaf_cabi_gate_test.aln` in `tests/multi_target/leaf_cabi/` (`leaf_cabi_suites.aln` says which suite runs which group): balanced `tc-r15` callback error clearing, `c-ptr` NULL/bounds/alias faults, post-effect bailout rejection, division-by-zero / `INT64_MIN / -1` traps, Win64 `xmm6..xmm15` 128-bit preservation, DWARF/SEH unwind, counterfactual `TC[320] == 3` witness, `llvm-objdump` GS/syscall mutation kills.
 
 ## 6. Benchmark Methodology, Preconditions, and Acceptance Criteria
 

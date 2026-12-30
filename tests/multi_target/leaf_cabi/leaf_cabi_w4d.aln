@@ -12,6 +12,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_cabi_pool :as pool)
+  (import leaf_cabi_suites :as lcs)
   (import cabi_host_build :as hb)
   (export w4d-run)
 
@@ -159,7 +160,8 @@
 
   ;; Entrypoint called by tests/multi_target/leaf_cabi/leaf_cabi_test.aln.
   (def w4d-run (st comp alien dir) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((_c comp)
+    (let* ((st (lcs/lcs-start dir "w4d" st))
+           (_c comp)
            (oc (w4d-tool "OBJCOPY" '("llvm-objcopy" "objcopy") '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/objcopy")))
            (gcc (w4d-tool "GCC" '("gcc") '("/usr/bin/gcc"))))
       (if (or (null oc) (null gcc))
@@ -176,4 +178,4 @@
                (s2 (w4d-live-x64 s1 m alien oc gcc dir "r15" "x86-64-linux" '("--lib-tc=r15")))
                (s3 (w4d-live-x64 s2 m alien oc gcc dir "android" "x86-64-linux-android" nil))
                (s4 (w4d-live-a64 s3 m alien dir)))
-          (w4d-live-win64 s4 m alien gcc dir))))))
+          (lcs/lcs-finish dir "w4d" (w4d-live-win64 s4 m alien gcc dir)))))))

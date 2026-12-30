@@ -104,8 +104,7 @@
 
 ;; The slowest known multi-target suites, longest first: the first part of `heavy-names`.
 (def- heavy-names-1 () -> (list str)
-  (list "leaf_cabi_test.aln"
-    "win64_parity_harness_self_test.aln"
+  (list "win64_parity_harness_self_test.aln"
     "win64_crypto_tls_parity_test.aln"
     "win64_num_stats_sci_parity_test.aln"
     "win64_ml_cpu_parity_test.aln"
@@ -114,13 +113,16 @@
     "win64_peg_query_parity_test.aln"
     "win64_wire_schema_diff_parity_test.aln"
     "compiler_concat_test.aln"
+    "leaf_cabi_gate_test.aln"
     "win64_image_camera_parity_test.aln"
     "dense_airl_parity_test.aln"
     "win64_markup_text_parity_test.aln"
+    "leaf_cabi_test.aln"
     "win64_compress_codecs_parity_test.aln"
     "win64_geom_color_viz_parity_test.aln"
     "par_pool_l1_nested_test.aln"
     "win64_gc_exc_stack_stress_test.aln"
+    "leaf_cabi_partc_test.aln"
     "win64_db_wal_parity_test.aln"
     "win64_crypto_tls_auth_parity_test.aln"
     "wasm_embedded_gc_peak_test.aln"
@@ -466,9 +468,49 @@
   (if (null lines) 0
     (progn (print (cat "  " (car lines))) (print-skip-lines (cdr lines)))))
 
+;; The three parts of the leaf C-ABI matrix, in the folder tests/multi_target/leaf_cabi of a checkout. A part that exits 0
+;; without its work must not pass, and a lost part cannot fail by itself. The rule, for any checkout and not only the current one:
+;; - Such a suite passes only with its own final summary line on stdout (`summary-problem` in lib/testkit.aln).
+;; - A search fails when it covers that folder and does not find all three. It covers it when --dir is the folder itself,
+;;   tests/multi_target, tests or the top of the checkout. What counts is the folder that is really searched, with symlinks in
+;;   its path resolved. A tree without that folder is not this repository's tree, so there the check does not apply.
+(def- leaf-suites () -> (list str) '("leaf_cabi_test.aln" "leaf_cabi_partc_test.aln" "leaf_cabi_gate_test.aln"))
+
+;; Line that says why suite `path` did not pass although it exited 0 with the stdout `out`, or "". A search can reach the folder
+;; through a symlink, so the path counts as written and with symlinks resolved.
+(def- summary-gap ((path str) (out str) (rc i64)) -> str (!fs-ro !exec)
+  (let* ((bn (sh/basename path)) (end (cat "/tests/multi_target/leaf_cabi/" bn))
+         (leaf-p (and (fx= rc 0) (member bn (leaf-suites)) (or (s/ends-with (or (sh/abs-path path) path) end) (s/ends-with (or (sh/realpath path) "") end))))
+         (why (if leaf-p (tk/summary-problem (sub bn 0 (fx- (len bn) 4)) out) nil)))
+    (if (null why) "" (cat "\n[FAIL] " path ": " why))))
+
+;; Where the leaf_cabi folder lies below the searched folder `real`, or nil when the search does not cover one. `rests` pairs
+;; an end of `real` with the rest of the path.
+(def- leaf-below ((real str) (rests (list (pair str str)))) -> (? str) !fs-ro
+  (cond ((null rests) nil)
+        ((and (s/ends-with real (car (car rests))) (sh/dir-p (cat real (cdr (car rests))))) (cdr (car rests)))
+        (t (leaf-below real (cdr rests)))))
+
+;; Set of the absolute forms of `paths`.
+(def- path-set ((paths (list str)) (acc (map str bool))) -> (map str bool) !fs-ro
+  (if (null paths) acc (path-set (cdr paths) (put acc (or (sh/abs-path (car paths)) (car paths)) t))))
+
+;; Print a [FAIL] line for each of `names` in the folder `dir` that is not in `found`, and count them.
+(def- report-lost-loop ((names (list str)) (dir str) (found (map str bool)) (n i64)) -> i64 !io
+  (cond ((null names) n)
+        ((has found (cat dir "/" (car names))) (report-lost-loop (cdr names) dir found n))
+        (t (print (cat "[FAIL] " dir "/" (car names) ": the suite is missing, or its first line does not mention alien-run"))
+           (report-lost-loop (cdr names) dir found (fx+ n 1)))))
+
+;; Report and count the leaf C-ABI suites that a search of `dir`, which discovered the paths `all`, should have found.
+(def- report-lost ((dir str) (all (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((rest (leaf-below (or (sh/realpath dir) (sh/abs-path dir) dir) '(("/tests/multi_target/leaf_cabi" . "") ("/tests/multi_target" . "/leaf_cabi")
+                                            ("/tests" . "/multi_target/leaf_cabi") ("" . "/tests/multi_target/leaf_cabi")))))
+    (if (null rest) 0 (report-lost-loop (leaf-suites) (cat (or (sh/abs-path dir) dir) rest) (path-set all (make-map)) 0))))
+
 ;; Report parallel suite results in deterministic order, returning #(passed failed skips).
 (def- report-results ((results (list MtRes)) (verbose bool) (pass i64) (fail i64) (skips i64))
-  -> (tuple i64 i64 i64) !io
+  -> (tuple i64 i64 i64) (!io !fs-ro !exec)
   (if (null results)
     (vec pass fail skips)
     (let* ((r (car results))
@@ -477,8 +519,9 @@
            (out (at r 2))
            (err (at r 3))
            (ms (at r 4))
-           (combined (if (fx> (len err) 0) (cat out "\n" err) out)))
-      (if (fx= rc 0)
+           (gap (summary-gap path out rc))
+           (combined (cat (if (fx> (len err) 0) (cat out "\n" err) out) gap)))
+      (if (and (fx= rc 0) (equal gap ""))
         (let ((skip-lines (tk/skip-scan combined)))
           (print (cat (if (null skip-lines) "[PASS] " "[PASS-WITH-SKIPS] ") path " (" (str ms) " ms)"))
           (print-skip-lines skip-lines)
@@ -556,7 +599,8 @@
                                      (if strict-skips " --strict-skips" "") ") ===")))
                       (_ (stop-core-dumps))
                       (results (sh/run-parallel jobs job-list))
-                      (tally (report-results results verbose 0 0 0))
+                      (lost (if find-p (report-lost dir all) 0))
+                      (tally (report-results results verbose 0 lost 0))
                       (passed (at tally 0))
                       (failed (at tally 1))
                       (skips (at tally 2))

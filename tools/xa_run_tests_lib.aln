@@ -7,13 +7,14 @@
   (import devtools.mod_path :as mp)
   (import sh :as sh)
   (import str :as s)
+  (import testkit :as tk)
   (export XrtLibJobSpec xrt-sfx-p xrt-entry-kind xrt-lstat-kind-p xrt-resolve-regress-fixture
           xrt-safe-home-p xrt-augment-path xrt-detect-affinity-cpus
           xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files xrt-fmt-exceptions
           xrt-fmt-job xrt-fmt-self-test xrt-stage0-probe-root
           xrt-quick-checks xrt-quick-problem xrt-quick-limit xrt-quick-jobs xrt-quick-gap xrt-jobs-named xrt-quick-self-test
           xrt-quick-stand-in xrt-quick-log xrt-quick-meet xrt-quick-empty-repo xrt-quick-failed
-          xrt-wave1-lib-jobs xrt-compression-manifest xrt-a64-mt-manifest xrt-topic-sources)
+          xrt-wave1-lib-jobs xrt-compression-manifest xrt-a64-mt-manifest xrt-leaf-cabi-manifest xrt-summary-gap xrt-summary-self-test xrt-topic-sources)
 
   ;; A command label, repository-relative script path, and ordered script arguments.
   (type XrtLibJobSpec (tuple str str (list str)))
@@ -494,6 +495,63 @@
     (list
       (pkg-job "lib-zstd-test" (list "zstd"))
       (pkg-job "lib-lz4-test" (list "lz4"))))
+
+  ;; List the three suites of the leaf C-ABI matrix run inside xrt-mt-ml-jobs; leaf_cabi_suites.aln says what each one runs.
+  (def xrt-leaf-cabi-manifest () -> (list XrtLibJobSpec)
+    (list
+      (vec "leaf-cabi" "tests/multi_target/leaf_cabi/leaf_cabi_test.aln" nil)
+      (vec "leaf-cabi-partc" "tests/multi_target/leaf_cabi/leaf_cabi_partc_test.aln" nil)
+      (vec "leaf-cabi-gate" "tests/multi_target/leaf_cabi/leaf_cabi_gate_test.aln" nil)))
+
+  ;; Why job `label` did not pass although it exited 0 with the stdout `out`, or nil: each job of xrt-leaf-cabi-manifest must
+  ;; print the final summary line of its suite.
+  (def xrt-summary-gap ((label str) (out str) (rc i64)) -> (? str)
+    (let ((name (if (fx= rc 0) (summary-name-loop (xrt-leaf-cabi-manifest) label) nil)))
+      (if (null name) nil (tk/summary-problem name out))))
+
+  ;; Results of leaf C-ABI jobs as (label stdout stderr rc want): `want` is "pass", "rc" for a failure by its exit code alone,
+  ;; "reported" for one by a printed failure line, which fails any job, or the reason why exit code 0 is not a pass. Other jobs
+  ;; need no line.
+  (def- summary-cases () -> (list (tuple str str str i64 str))
+    (let* ((good "=== leaf_cabi_gate_test: PASS=5 FAIL=0 SKIP=0 ===") (gone "no line \"=== leaf_cabi_gate_test: PASS=... ===\"") (g "leaf-cabi-gate")
+           (odd (lambda ((l str)) -> (tuple str str str i64 str) (vec g l "" 0 (cat "not a pass: " l)))))
+      (list (vec "fake-other" "no line" "" 0 "pass") (vec g (cat "  [PASS] x\n" good "\nbye") "" 0 "pass")
+        (vec "leaf-cabi" "=== leaf_cabi_test: PASS=9 FAIL=0 SKIP=2 ===" "" 0 "pass") (vec "leaf-cabi" good "" 0 "no line \"=== leaf_cabi_test: PASS=... ===\"")
+        (vec "leaf-cabi-partc" "=== leaf_cabi_partc_test: PASS=9 FAIL=0 SKIP=0 ===" "" 0 "pass") (vec "leaf-cabi-partc" "" "" 0 "no line \"=== leaf_cabi_partc_test: PASS=... ===\"")
+        (vec g "" "" 0 gone) (vec g "=== leaf_cabi_partc_test: PASS=5 FAIL=0 SKIP=0 ===" "" 0 gone) (vec g (cat "x " good) "" 0 gone)
+        (funcall odd "=== leaf_cabi_gate_test: PASS=0 FAIL=0 SKIP=0 ===") (funcall odd "=== leaf_cabi_gate_test: PASS=5 FAIL=1 SKIP=0 ===")
+        (funcall odd "=== leaf_cabi_gate_test: PASS= FAIL=0 SKIP=0 ===") (funcall odd "=== leaf_cabi_gate_test: PASS=05 FAIL=0 SKIP=0 ===")
+        (funcall odd "=== leaf_cabi_gate_test: PASS=5 FAIL=0 SKIP=00 ===") (funcall odd "=== leaf_cabi_gate_test: PASS=5  FAIL=0 SKIP=0 ===")
+        (funcall odd (cat good " ")) (vec g (cat good "\n" good) "" 0 "2 summary lines instead of one")
+        (vec g (cat good "\n  [FAIL] late") "" 0 "a result after the summary line: [FAIL] late") (vec g (cat good "\n[PASS] late") "" 0 "a result after the summary line: [PASS] late")
+        (vec g (cat good "\nx\n [SKIP] late") "" 0 "a result after the summary line: [SKIP] late")
+        (vec g "" good 0 gone) (vec g good good 0 "pass") (vec g good "[FAIL] on stderr" 0 "reported") (vec g good "" 3 "rc") (vec g "" "" 3 "rc"))))
+
+  ;; True when the verdict `v`, (summary-rc . lines), on job `label` with exit code `rc` is `want`, as in summary-cases.
+  (def- summary-verdict-p ((v (pair i64 (list str))) (label str) (rc i64) (want str)) -> bool
+    (let* ((txt (cat "\n" (string-join (cdr v) "\n") "\n")) (why (cat "\n[FAIL] " label ": ")) (fail (cat "\n[FAIL] " label " (rc=")))
+      (cond ((equal want "pass") (and (fx= (car v) 0) (s/contains txt (cat "\n[PASS] " label)) (not (s/contains txt why))))
+            ((equal want "reported") (and (fx= (car v) 1) (s/contains txt (cat "\n[FAIL] " label " (exit 0, but reported: ")) (not (s/contains txt why))))
+            ((equal want "rc") (and (fx= (car v) 1) (s/contains txt (cat fail (str rc) ")\n")) (not (s/contains txt why))))
+            (t (and (fx= (car v) 1) (s/contains txt (cat fail "1)\n")) (s/contains txt (cat why want "\n")))))))
+
+  ;; Cases of `cases` with a wrong verdict on result path `path`.
+  (def- (summary-wrong !e) ((judge (fn (sym str str str i64) (pair i64 (list str)) !e)) (path sym) (cases (list (tuple str str str i64 str))) (acc (list str))) -> (list str) !e
+    (if (null cases) acc
+      (let* ((c (car cases)) (v (funcall judge path (at c 0) (at c 1) (at c 2) (at c 3))))
+        (summary-wrong judge path (cdr cases)
+          (if (summary-verdict-p v (at c 0) (at c 3) (at c 4)) acc (cons (cat (str path) " " (at c 0) " should give: " (at c 4)) acc))))))
+
+  ;; Run every case on each of the four result paths of alien-runner; `judge` gives the verdict. Returns the wrong ones.
+  (def (xrt-summary-self-test !e) ((judge (fn (sym str str str i64) (pair i64 (list str)) !e))) -> (list str) !e
+    (summary-wrong judge 'only (summary-cases) (summary-wrong judge 'actor (summary-cases)
+      (summary-wrong judge 'wave (summary-cases) (summary-wrong judge 'serial (summary-cases) nil)))))
+
+  ;; File name without .aln of the job `label` in `specs`, or nil.
+  (def- summary-name-loop ((specs (list XrtLibJobSpec)) (label str)) -> (? str)
+    (cond ((null specs) nil)
+          ((equal (at (car specs) 0) label) (let ((f (sh/basename (at (car specs) 1)))) (sub f 0 (fx- (len f) 4))))
+          (t (summary-name-loop (cdr specs) label))))
 
   ;; List the AArch64 multi-target runtime and codegen gates run inside xrt-mt-ml-jobs.
   (def xrt-a64-mt-manifest () -> (list XrtLibJobSpec)

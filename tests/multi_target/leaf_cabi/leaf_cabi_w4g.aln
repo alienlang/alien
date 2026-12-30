@@ -13,6 +13,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_cabi_pool :as pool)
+  (import leaf_cabi_suites :as lcs)
   (import cabi_host_build :as hb)
   (export w4g-run)
   ;; Record one pass or fail check and update `(pass fail mand-skip opt-skip)` state.
@@ -173,7 +174,8 @@
 
   ;; Entrypoint called by tests/multi_target/leaf_cabi/leaf_cabi_test.aln.
   (def w4g-run (st comp alien dir) (!io !fs !fs-ro !exec !actors !try)
-    (let ((oc (w4g-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/usr/bin/llvm-objcopy")))
+    (let ((st (lcs/lcs-start dir "w4g" st))
+          (oc (w4g-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/usr/bin/llvm-objcopy")))
           (gcc (w4g-tool "CC" '("gcc" "cc" "clang") '("/usr/bin/gcc" "/usr/bin/cc" "/usr/bin/clang"))))
       (if (or (null oc) (null gcc))
         (w4g-skip st "W4G live parity suite" "objcopy or gcc")
@@ -195,4 +197,4 @@
                (s6 (w4g-forced-differs s5 m comp dir "x86-64-linux" nil))
                (s7 (w4g-forced-differs s6 m comp dir "x86-64-pc-windows-msvc" '("--win64-leaf-tier2")))
                (s8 (w4g-live-x64 s7 m (w4g-objcli comp) alien oc gcc dir "sysv-forced" "x86-64-linux" '("--leaf-force-loopraw"))))
-          (w4g-live-win64 s8 m (w4g-objcli comp) alien gcc dir "win64-forced" '("--leaf-force-loopraw")))))))
+          (lcs/lcs-finish dir "w4g" (w4g-live-win64 s8 m (w4g-objcli comp) alien gcc dir "win64-forced" '("--leaf-force-loopraw"))))))))

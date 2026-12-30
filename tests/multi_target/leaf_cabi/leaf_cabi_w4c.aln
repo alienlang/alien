@@ -12,6 +12,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_cabi_pool :as pool)
+  (import leaf_cabi_suites :as lcs)
   (import cabi_host_build :as hb)
   (export w4c-run)
 
@@ -185,7 +186,8 @@
       (w4c-chk st (cat "W4C compile-time guard: ~500-block guarded / mod * + Tier-0 export compiles in < 1.0 s (" (str ms) " ms)") ok)))
 
   (def w4c-run (st comp alien dir) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((oc-x64 (w4c-tool "OBJCOPY" '("llvm-objcopy") '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/llvm-objcopy" "/usr/bin/objcopy")))
+    (let* ((st (lcs/lcs-start dir "w4c" st))
+           (oc-x64 (w4c-tool "OBJCOPY" '("llvm-objcopy") '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/llvm-objcopy" "/usr/bin/objcopy")))
            (gcc (w4c-tool "GCC" '("gcc") '("/usr/bin/gcc"))))
       (cond
         ((null oc-x64) (w4c-skip st "W4C live parity hosts" "objcopy"))
@@ -204,4 +206,4 @@
                 (s3 (w4c-live-x64 s2 m alien oc-x64 gcc dir "android-r15" "x86-64-linux-android" nil))
                 (s4 (w4c-live-a64 s3 m alien dir))
                 (s5 (w4c-live-win64 s4 m alien gcc dir)))
-           (w4c-compile-time-guard s5 alien dir)))))))
+           (lcs/lcs-finish dir "w4c" (w4c-compile-time-guard s5 alien dir))))))))

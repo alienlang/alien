@@ -1,0 +1,10 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/leaf_cabi/leaf_cabi_partc_test.aln -- Wave 4A-1 Part C groups of the Section 5.2 matrix of
+;;; docs/designs/compiler/alien-leaf-cabi-design.md. leaf_cabi_c.aln lists the tests; leaf_cabi_suites.aln says which suite runs what.
+
+(import leaf_cabi_c :as lcc)
+(import leaf_cabi_suites :as lcs)
+
+;; Run Part C. Fails on any FAIL or missing mandatory tool.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lcs/lcs-run "leaf_cabi_partc_test" "Wave 4A-1 Part C: Section 5.2 Tests #1, #3-#9, #11, #12, #14, #15a-#15c" lcc/lcc-partc))

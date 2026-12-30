@@ -11,6 +11,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_cabi_pool :as pool)
+  (import leaf_cabi_suites :as lcs)
   (import cabi_host_build :as hb)
   (export par-run)
 
@@ -376,7 +377,8 @@
           (par-chk st name ok)))))
 
   (def par-run (st _comp alien dir) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((oc (par-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/opt/llvm/bin/llvm-objcopy")))
+    (let* ((st (lcs/lcs-start dir "parity" st))
+           (oc (par-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/opt/llvm/bin/llvm-objcopy")))
            (gcc (par-tool "CC" '("gcc" "cc") '("/usr/bin/gcc" "/usr/bin/cc")))
            (live (and (not (null oc)) (not (null gcc))))
            (m (if live
@@ -409,4 +411,4 @@
                  (par-live-x64 s7 m alien oc gcc dir "r15" "x86-64-linux" "-O2" '("--lib-tc=r15"))))
            (s9 (if (or (null oc) (null gcc)) (par-skip s8 "Parity live android" "objcopy or gcc")
                  (par-live-x64 s8 m alien oc gcc dir "android" "x86-64-linux-android" "-O2" nil))))
-      (par-full-probe (par-live-a64 s9 m alien dir) dir))))
+      (lcs/lcs-finish dir "parity" (par-full-probe (par-live-a64 s9 m alien dir) dir)))))

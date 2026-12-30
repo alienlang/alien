@@ -173,6 +173,8 @@
 ("jit-export-a64-storex-lean" (wave 1 width 8) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/compiler" "tests/compiler/driver/jit_export_a64_storex_lean_test.aln")
 ("large-o2-twin-budget" (wave 1 width 8 limit 300) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/optimizer/large_o2_twin_budget_test.aln")
 ("leaf-cabi" (wave 1 width 8 limit 180) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/leaf_cabi/leaf_cabi_test.aln")
+("leaf-cabi-gate" (wave 1 width 8 limit 180) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/leaf_cabi/leaf_cabi_gate_test.aln")
+("leaf-cabi-partc" (wave 1 width 8 limit 180) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/leaf_cabi/leaf_cabi_partc_test.aln")
 ("leaf-cabi-r3w-shared-join" (wave 1 width 8 limit 180) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/leaf_cabi/leaf_cabi_r3w_shared_join_test.aln")
 ("leaf-t2-crc32-user-fuse" (wave 1 width 8 limit 180) "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/leaf_cabi/leaf_t2_crc32_user_fuse_test.aln")
 ("lean-provenance" (wave 1 width 8) "build/alien-run" "tests/tooling/lean_provenance_test.aln")

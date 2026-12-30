@@ -9,7 +9,7 @@
   (export check-assembled backend-entry compile-aln
           resolve-selftest-compiler selftest-source-files
           skip-scan skip-tools
-          fail! finish! skip! skip-suite! fail-lines has-skip-suite has-output-line
+          fail! finish! skip! skip-suite! fail-lines has-skip-suite has-output-line summary-problem
           expect-eq expect-contains expect-rc)
 
   ;; Ordered list of strings for tool names, commands, and diagnostic messages.
@@ -568,6 +568,40 @@
       ((null lines) nil)
       ((let ((ln (trim-str (car lines)))) (or (equal ln m) (equal ln qm))) t)
       (t (output-line-loop (cdr lines) m qm))))
+
+  ;; Why the standard output `out` does not show that suite `name` passed, or nil: it needs exactly one line
+  ;; `=== NAME: PASS=n FAIL=0 SKIP=k ===` with n above 0, written just so, and after it no line that starts, indented or not,
+  ;; with [PASS, [FAIL or [SKIP, so no note such as [SKIP-NOTE] either. For runners, because a suite can exit 0 without doing
+  ;; its work. Pass stdout only, so that both runners read the same.
+  (def summary-problem ((name str) (out str)) -> (? str)
+    (let* ((head (cat "=== " name ": ")) (all (s/split-lines out)) (ls (lines-from all head nil)))
+      (cond ((null ls) (cat "no line \"" head "PASS=... ===\""))
+            ((not (null (cdr ls))) (cat (str (len ls)) " summary lines instead of one"))
+            ((not (summary-pass-p head (car ls))) (cat "not a pass: " (car ls)))
+            (t (let ((late (late-result all head nil))) (if (null late) nil (cat "a result after the summary line: " late)))))))
+
+  ;; First result line after the line that starts with `head`, trimmed, or nil. `seen` is true after that line.
+  (def- late-result ((lines StrList) (head str) (seen bool)) -> (? str)
+    (if (null lines) nil
+      (let ((ln (trim-str (car lines))))
+        (if (and seen (or (s/starts-with ln "[PASS") (s/starts-with ln "[FAIL") (s/starts-with ln "[SKIP"))) ln
+          (late-result (cdr lines) head (or seen (s/starts-with (car lines) head)))))))
+
+  ;; Lines of `lines` that start with `head`.
+  (def- lines-from ((lines StrList) (head str) (acc StrList)) -> StrList
+    (cond ((null lines) (reverse acc))
+          ((s/starts-with (car lines) head) (lines-from (cdr lines) head (cons (car lines) acc)))
+          (t (lines-from (cdr lines) head acc))))
+
+  ;; True when `line` is `head` followed by PASS=n FAIL=0 SKIP=k ===, with n above 0.
+  (def- summary-pass-p ((head str) (line str)) -> bool
+    (let ((w (s/split-ws (sub line (len head) (len line)))))
+      (and (fx= (len w) 4)
+           (let ((n (s/parse-pos-int (after-eq (nth 0 w)))) (k (s/parse-uint (after-eq (nth 2 w)))))
+             (and (not (null n)) (not (null k)) (equal line (cat head "PASS=" (str n) " FAIL=0 SKIP=" (str k) " ===")))))))
+
+  ;; Text after the first five bytes of `w`, such as the number of PASS=12.
+  (def- after-eq ((w str)) -> str (if (fx> (len w) 5) (sub w 5 (len w)) ""))
 
   ;; Tests whether marker is a whole trimmed line of text, bare or in the quoted form a returned string prints, so a short marker such as t or 42 never matches inside an unrelated line; nil for a non-string or empty marker.
   (def has-output-line ((text CheckValue) (marker CheckValue)) -> bool

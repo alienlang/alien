@@ -1,0 +1,16 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/leaf_cabi/leaf_cabi_gate_test.aln -- The full Section 6.3 qualification gate (Test #12 per format) of
+;;; docs/designs/compiler/alien-leaf-cabi-design.md: every kernel and wave fixture on 8 targets, then the gate's own self-tests.
+;;; leaf_cabi_suites.aln says which suite runs what.
+
+(import sh :as sh)
+(import leaf_cabi_c :as lcc)
+(import leaf_cabi_suites :as lcs)
+
+;; Run the gate. It fails by itself when llvm-objdump or llvm-dwarfdump is missing.
+(def- gate-groups ((st (list i64)) (_comp str) (alien str) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (lcc/lcc-gate st (cat (sh/dirname alien) "/alien-run") dir))
+
+;; Fails on any FAIL.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (lcs/lcs-run "leaf_cabi_gate_test" "Section 6.3 gate: bench/leaf_cabi/qualify.aln" gate-groups))
