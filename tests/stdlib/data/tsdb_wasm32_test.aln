@@ -2,6 +2,7 @@
 (import store.tsdb :as db)
 (import store.tsdb_bits :as tb)
 (import store.tsdb_gorilla :as tg)
+(import store.tsdb_index :as ix)
 (import result :as r)
 
 ;; Aborts with diagnostic label what when predicate p is false.
@@ -133,6 +134,28 @@
                           (fx= (i64-vec-ref (tg/samples-ts sm) (fx- n 1)) (fx- n 1)))))
               "multichunk-100x120-o1-stack")))))
 
+;; Builds n 5-digit label pairs in mode (0 asc, 1 desc, 2 zigzag) to verify O(1) Wasm32 stack in labels-canonical.
+(def- mk-wasm-labels ((i i64) (n i64) (mode i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= i n) acc
+    (let* ((k (cond ((fx= mode 0) (fx- (fx- n 1) i))
+                    ((fx= mode 1) i)
+                    (t (let ((j (fx- (fx- n 1) i))) (if (fx< (fxor j 1) n) (fxxor j 1) j)))))
+           (nm (cat "l_" (str (fx+ 10000 k)))))
+      (mk-wasm-labels (fx+ i 1) n mode (cons (cons nm "v") acc)))))
+
+;; Verifies strictly ascending 5,000-label canonical output in O(1) stack.
+(def- check-sorted-5k ((xs (list ix/Label)) (i i64)) -> bool
+  (cond
+    ((null xs) (fx= i 5000))
+    ((equal (ix/label-name (car xs)) (cat "l_" (str (fx+ 10000 i)))) (check-sorted-5k (cdr xs) (fx+ i 1)))
+    (t nil)))
+
+;; Verifies O(1) Wasm32 --wasm-no-tail-call stack across 5,000-label ascending, descending, and zigzag sets.
+(def- check-labels-5k-o1-stack ((mode i64) (tag str)) -> bool
+  (match (ix/labels-canonical (mk-wasm-labels 0 5000 mode nil) 6000 64)
+    ((r/Err e) (error (cat tag ": " e)))
+    ((r/Ok xs) (check (check-sorted-5k xs 0) tag))))
+
 ;; Runs all Wasm32 --wasm-compact --wasm-no-tail-call O(1)-stack singleton, multi-chunk, >=2-growth, and sig=64 checks.
 (def main () -> str
   (let* ((k 320)
@@ -145,6 +168,9 @@
     (check-multichunk-o1-stack 32 "multichunk-256-100bit-dod")
     (check-multichunk-o1-stack 0 "multichunk-256-unit-dod")
     (check-100x120-o1-stack)
+    (check-labels-5k-o1-stack 0 "labels-5k-asc-o1-stack")
+    (check-labels-5k-o1-stack 1 "labels-5k-desc-o1-stack")
+    (check-labels-5k-o1-stack 2 "labels-5k-zigzag-o1-stack")
     (bind ((ts i64-vec) (vs f64-vec)) (fill-late-grow2 0 2400 1000000 17 (i64-vec-make 2400 0) (f64-vec-make 2400 0.0))
       (check-pair-roundtrip ts vs 2400 14561 "late-grow2-raw-vec"))
     (check-noisy-roundtrip 256 2 1000 "held-noisy-zmod2")

@@ -981,6 +981,143 @@
          (bkt-amn (bind ((nb i64) (_s i64-vec) (_c i64-vec) (_a f64-vec) (_m f64-vec)) (q/bucket-avg-max sm -10) (fx= nb 0))))
     (and ev-ok ev-inc-ok bkt-agg-ok bkt-bnd-ok bkt-am0 bkt-amn)))
 
+;; True when byte c is valid at index 0 (or >0 when rest) of a label name, used as oracle for 0..255 sweep.
+(def- ref-name-byte? ((c i64) (rest bool)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 65) (fx<= c 90))
+      (fx= c 95)
+      (and rest (fx>= c 48) (fx<= c 57))))
+
+;; Exhaustively checks all 256 byte values at index pos inside an otherwise valid label name of length nlen.
+(def- check-name-bytes-at ((nlen i64) (pos i64) (b i64)) -> bool
+  (if (fx>= b 256) t
+    (let* ((pfx (th/rep-str "a" pos (strbuf-new nlen)))
+           (sfx (th/rep-str "z" (fx- (fx- nlen pos) 1) (strbuf-new nlen)))
+           (nm (cat pfx (bytes-byte b) sfx))
+           (want-ok (ref-name-byte? b (fx> pos 0)))
+           (got (ix/labels-canonical (list (cons nm "1")) 8 64))
+           (ok (if want-ok
+                 (match got ((r/Ok xs) (and (fx= (length xs) 1) (equal (ix/label-name (car xs)) nm))) (_ nil))
+                 (match got ((r/Err e) (equal e "tsdb: invalid label name")) (_ nil)))))
+      (and ok (check-name-bytes-at nlen pos (fx+ b 1))))))
+
+;; Checks exact error message msg from labels-canonical.
+(def- canon-err-eq? ((ps (list (pair str str))) (ml i64) (mb i64) (msg str)) -> bool
+  (match (ix/labels-canonical ps ml mb)
+    ((r/Err e) (equal e msg))
+    ((r/Ok _) nil)))
+
+;; Checks exact sorted label names of labels-canonical.
+(def- canon-names-eq? ((ps (list (pair str str))) (ml i64) (mb i64) (want (list str))) -> bool
+  (match (ix/labels-canonical ps ml mb)
+    ((r/Err _) nil)
+    ((r/Ok xs) (names-match-loop xs want))))
+
+;; True when label list xs has exact names want.
+(def- names-match-loop ((xs (list ix/Label)) (want (list str))) -> bool
+  (cond
+    ((null xs) (null want))
+    ((null want) nil)
+    ((equal (ix/label-name (car xs)) (car want)) (names-match-loop (cdr xs) (cdr want)))
+    (t nil)))
+
+;; Verifies odd-run preservation in merge-pv-pairs (3 MEq postings) and merge-pairs (3- and 5-value unions).
+(def- index-odd-merges-ok? () -> bool
+  (let* ((s0 (canon (list (cons "a" "1") (cons "b" "1") (cons "c" "1") (cons "host" "web-0") (cons "tier" "p-0"))))
+         (s1 (canon (list (cons "a" "1") (cons "b" "1") (cons "c" "2") (cons "host" "web-1") (cons "tier" "p-1"))))
+         (s2 (canon (list (cons "a" "1") (cons "b" "2") (cons "c" "1") (cons "host" "web-2") (cons "tier" "p-2"))))
+         (s3 (canon (list (cons "a" "2") (cons "b" "1") (cons "c" "1") (cons "host" "db-0") (cons "tier" "p-3"))))
+         (s4 (canon (list (cons "a" "2") (cons "b" "2") (cons "c" "2") (cons "host" "db-1") (cons "tier" "p-4"))))
+         (idx (ix/index-add
+                (ix/index-add
+                  (ix/index-add
+                    (ix/index-add (ix/index-add (ix/index-empty) s0) s1)
+                    s2)
+                  s3)
+                s4))
+         (ma (ix/matcher-eq "a" "1"))
+         (mb (ix/matcher-eq "b" "1"))
+         (mc (ix/matcher-eq "c" "1")))
+    (and (equal (ix/index-candidates idx (list ma mb mc)) (list 0))
+         (equal (ix/index-candidates idx (list mb mc ma)) (list 0))
+         (equal (ix/index-candidates idx (list mc ma mb)) (list 0))
+         (equal (ix/index-candidates idx (list (ix/matcher-prefix "host" "web-"))) (list 0 1 2))
+         (equal (ix/index-candidates idx (list (ix/matcher-prefix "tier" "p-"))) (list 0 1 2 3 4)))))
+
+;; Exercises SWAR name validation, word/tail str-cmp lanes, natural-run merges, and error precedence.
+(def- labels-canonical-swar-and-runs-ok? () -> bool
+  (let* ((p4k (th/rep-str "k" 4092 (strbuf-new 4096)))
+         (hi200 (cat "abc" (bytes-byte 200) "x")))
+    (and
+      ;; Exhaustive 0..255 byte sweep across short (1, 3) and SWAR (4, 8, 9) positions and lanes 0..3.
+      (check-name-bytes-at 1 0 0)
+      (check-name-bytes-at 3 0 0)
+      (check-name-bytes-at 3 2 0)
+      (check-name-bytes-at 4 0 0)
+      (check-name-bytes-at 4 3 0)
+      (check-name-bytes-at 8 0 0)
+      (check-name-bytes-at 8 4 0)
+      (check-name-bytes-at 8 7 0)
+      (check-name-bytes-at 9 8 0)
+      ;; str-cmp exact -1/0/1 across short/early-diff, LE nibble/byte-order masks, high bytes, and 4 KiB prefixes.
+      (fx= (ix/str-cmp "" "") 0)
+      (fx= (ix/str-cmp "" "a") -1)
+      (fx= (ix/str-cmp "a" "") 1)
+      (fx= (ix/str-cmp "aa" "ba") -1)
+      (fx= (ix/str-cmp "ba" "aa") 1)
+      (fx= (ix/str-cmp "aa" "ab") -1)
+      (fx= (ix/str-cmp "ab" "aa") 1)
+      (fx= (ix/str-cmp "abcdefghi" "bbcdefghi") -1)
+      (fx= (ix/str-cmp "xacdefghi" "xbcdefghi") -1)
+      (fx= (ix/str-cmp "xyadefghi" "xybdefghi") -1)
+      (fx= (ix/str-cmp "xyzwafghi" "xyzwbfghi") -1)
+      (fx= (ix/str-cmp "xyzwuvsta" "xyzwuvstb") -1)
+      (fx= (ix/str-cmp "abcd" "abcd") 0)
+      (fx= (ix/str-cmp "abcd" "abce") -1)
+      (fx= (ix/str-cmp "abce" "abcd") 1)
+      (fx= (ix/str-cmp "aa__" "cb__") -1)
+      (fx= (ix/str-cmp "cb__" "aa__") 1)
+      (fx= (ix/str-cmp "A1aa" "Q0aa") -1)
+      (fx= (ix/str-cmp "Q0aa" "A1aa") 1)
+      (fx= (ix/str-cmp "xxxxxxxxA1aa" "xxxxxxxxQ0aa") -1)
+      (fx= (ix/str-cmp "xxxxxxxxQ0aa" "xxxxxxxxA1aa") 1)
+      (fx= (ix/str-cmp "xxxxxxxxxA1aa" "xxxxxxxxxQ0aa") -1)
+      (fx= (ix/str-cmp "xxxxxxxxxQ0aa" "xxxxxxxxxA1aa") 1)
+      (fx= (ix/str-cmp "xxxxxxxxxxxxxxxxA1aa" "xxxxxxxxxxxxxxxxQ0aa") -1)
+      (fx= (ix/str-cmp "abcd" "abcde") -1)
+      (fx= (ix/str-cmp "abcdefghi" "abcdefgh") 1)
+      (fx= (ix/str-cmp hi200 "abczx") 1)
+      (fx= (ix/str-cmp (cat p4k "aa") (cat p4k "ab")) -1)
+      (fx= (ix/str-cmp (cat p4k "az") (cat p4k "aa")) 1)
+      (index-odd-merges-ok?)
+      ;; Single-run (singleton, ascending, descending), 2-run, and >=3-run zigzag merges + empty drops.
+      (canon-names-eq? (list (cons "up" "1")) 8 64 (list "up"))
+      (canon-names-eq? (list (cons "a" "1") (cons "b" "2") (cons "c" "3") (cons "d" "4")) 8 64
+                       (list "a" "b" "c" "d"))
+      (canon-names-eq? (list (cons "d" "4") (cons "c" "3") (cons "b" "2") (cons "a" "1")) 8 64
+                       (list "a" "b" "c" "d"))
+      (canon-names-eq? (list (cons "c" "1") (cons "a" "2") (cons "d" "3") (cons "b" "4")) 8 64
+                       (list "a" "b" "c" "d"))
+      (canon-names-eq? (list (cons "b" "1") (cons "d" "2") (cons "a" "3")) 8 64
+                       (list "a" "b" "d"))
+      (canon-names-eq? (list (cons "b" "1") (cons "a" "2") (cons "d" "3") (cons "c" "4")
+                             (cons "f" "5") (cons "e" "6") (cons "g" "7")) 8 64
+                       (list "a" "b" "c" "d" "e" "f" "g"))
+      (canon-names-eq? (list (cons "z" "") (cons "b" "1") (cons "m" "") (cons "a" "2")) 8 64
+                       (list "a" "b"))
+      ;; Exact error precedence across empty, max-labels, invalid name, byte limit, and duplicates.
+      (canon-err-eq? nil 8 64 "tsdb: empty label set")
+      (canon-err-eq? (list (cons "a" "") (cons "b" "")) 8 64 "tsdb: empty label set")
+      (canon-err-eq? nil -1 64 "tsdb: too many labels")
+      (canon-err-eq? (list (cons "1bad" "1") (cons "a" "2")) 1 64 "tsdb: too many labels")
+      (canon-err-eq? (list (cons "12345" "1")) 8 4 "tsdb: invalid label name")
+      (canon-err-eq? (list (cons "abcde" "1")) 8 4 "tsdb: label exceeds byte limit")
+      (canon-err-eq? (list (cons "a" "1") (cons "a" "2") (cons "1bad" "3")) 8 64 "tsdb: invalid label name")
+      (canon-err-eq? (list (cons "a" "1") (cons "a" "2") (cons "b" "12345")) 8 4 "tsdb: label exceeds byte limit")
+      (canon-err-eq? (list (cons "b" "1") (cons "a" "2") (cons "b" "3")) 8 64 "tsdb: duplicate label name")
+      (canon-err-eq? (list (cons "b" "1") (cons "a" "2") (cons "d" "3") (cons "c" "4")
+                           (cons "f" "5") (cons "a" "6")) 8 64 "tsdb: duplicate label name"))))
+
 ;; Entry point: "ALL_TESTS_PASSED <codec digest> <model digest>" or the first failure.
 (def main () -> str
   (cond
@@ -991,6 +1128,7 @@
     ((not (int-codec?)) "FAIL: integer codec")
     ((not (spaced-matchers?)) "FAIL: selector whitespace and matcher contents")
     ((not (matchers?)) "FAIL: matchers and selectors")
+    ((not (labels-canonical-swar-and-runs-ok?)) "FAIL: labels-canonical SWAR and natural-run parity")
     ((not (payload-ok?)) "FAIL: NaN payload through the engine")
     ((not (misaligned-group-ok?)) "FAIL: misaligned group-by")
     ((not (bucket-avg-max-ok?)) "FAIL: bucket-avg-max parity")
