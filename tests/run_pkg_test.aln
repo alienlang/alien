@@ -9560,12 +9560,24 @@
     ((has idx section) (run-row-list repo alien tmp (keep-rows (get idx section) bad nil) tally))
     (t tally)))
 
-;; Runs each section in xs using pre-built rows and idx in O(A) dispatch overhead.
-(def- run-sections-with (repo-dir alien tmp-dir xs rows idx bad tally) (!io !fs !exec !dyn)
-  (if (null xs)
+;; Runs each section of ys in a folder of its own under tmp-dir.
+(def- run-sections-apart (repo-dir alien tmp-dir ys rows idx bad tally) (!io !fs !exec !dyn)
+  (if (null ys)
     tally
-    (run-sections-with repo-dir alien tmp-dir (cdr xs) rows idx bad
-      (run-section-with repo-dir alien tmp-dir (car xs) rows idx bad tally))))
+    (let ((dir (sh/path-join tmp-dir (car ys))))
+      (run-sections-apart repo-dir alien tmp-dir (cdr ys) rows idx bad
+        (if (sh/mkdir-p dir)
+          (run-section-with repo-dir alien dir (car ys) rows idx bad tally)
+          (progn (print (cat "[FAIL] " (car ys) ": cannot make its folder " dir)) (cons (car tally) (fx+ (cdr tally) 1))))))))
+
+;; Runs each section in xs using pre-built rows and idx in O(A) dispatch overhead. When there is more than one, each gets a
+;; folder of its own, so that no section finds a file that another one built; `all` counts as the sections it stands for.
+;; A worker of the parallel pool has one section, which keeps tmp-dir itself.
+(def- run-sections-with (repo-dir alien tmp-dir xs rows idx bad tally) (!io !fs !exec !dyn)
+  (let ((ys (if (member "all" xs) (expand-sections-loop xs (map) nil) xs)))
+    (cond ((null ys) tally)
+          ((null (cdr ys)) (run-section-with repo-dir alien tmp-dir (car ys) rows idx bad tally))
+          (t (run-sections-apart repo-dir alien tmp-dir ys rows idx bad tally)))))
 
 ;; Runs the selected section (or every `all` row) and returns the updated (pass . fail) tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec !dyn !try)
