@@ -8,6 +8,7 @@
 
 (import result :as res)
 (import macros :only (let-result))
+(import db.types :as dbt)
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
 (import db_mobile.validate :as val)
@@ -15,8 +16,9 @@
 (import db_mobile.engine :as en)
 (import db_mobile.row_seg_view :as rsv)
 (import db_mobile.verified_view :as vv)
-(import step_cases.engine_rows :only (Eng? EngRes steps all= err= ok-str fill-b mk-tbl mk-row2 put1 puts row-is-p hl-live hl-ret tbl-in tbl1 c-tag))
-(import step_cases.engine_kit :only (create eng0 gen0 open-listed reopen stage held write ckpt ck-eng seg-of mig l32))
+(import db_mobile.search :as srch)
+(import step_cases.engine_rows :only (Eng? EngRes steps all= err= ok-str fill-b mk-tbl mk-row2 put1 del1 puts row-is-p hl-live hl-ret tbl-in tbl1 c-tag dels))
+(import step_cases.engine_kit :only (create eng0 gen0 open-listed reopen stage held write land pay-of ckpt ck-eng seg-of mig l32 publish))
 (import step_cases.engine_commit_cases :only (g-create-poison-est g-commit-admit g-ckpt-rotate))
 (import step_cases.engine_migrate_cases :only (g-migrate-recover g-c2-regressions))
 (import step_cases.engine_guard_cases :only (g-c3-regressions))
@@ -486,6 +488,687 @@
          (err= (mig ro 99 (c-tag) 3 (l32)) 3)
          (err= (mig ro 1 (c-tag) 3 (val/col-limit-none)) 2))))
 
+;; Replay one write batch at lsn, confirmed durable, with compaction allowed.
+(def- stor-replay ((e en/Engine) (lsn i64) (ops (list cd/WriteOp))) -> EngRes
+  (en/eng-apply-replay-frame-opt e (lg/ADML-OP-WRITE) lsn (ok-str (cd/admw-encode ops)) t t))
+
+;; A listed search segment needs the tombstones of replay, because search recovery deletes
+;; them from the checkpointed index before it puts the overlay rows. The plain control really
+;; does compact on the last frame, losing its tombstone with the segment. The same frames under
+;; a listed search segment keep the segment, so replay can't charge its rows for a compaction
+;; it won't perform, and the tombstone survives.
+(def- g-stor-search-tombstones () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "items" 'local 20000)) 2 110000 7 "SALT0001"))
+          (e1 (write (eng0 cr) (puts 1 3 (fill-b 65 12000))))
+          (ck (ckpt e1 1))
+          (:let b (fill-b 66 12000))
+          (:let segs (en/engine-listed-segs e1))
+          (:let with-search (append segs (list (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" 100 0 1 1 1))))
+          (p0 (open-listed (gen0 cr) 35000 e1 (en/engine-listed-logs e1) segs (map) 1 0 1 t))
+          (p1 (en/eng-load-row-segment p0 (seg-of ck)))
+          (p2 (stor-replay p1 2 (del1 1)))
+          (:check (and (fx= (len (en/tablesnap-tombstones (tbl1 p2))) 1)
+                       ;; A heap segment's tombstone is heap too, at the same 24 bytes a mapped one costs.
+                       (fx= (hl-live p2) (fx+ (hl-live p1) 24))
+                       (not (null (en/tablesnap-seg-view (tbl1 p2))))))
+          (p3 (stor-replay p2 3 (put1 2 b)))
+          (p4 (stor-replay p3 4 (put1 3 b)))
+          (:check (and (null (en/tablesnap-seg-view (tbl1 p4))) (fx= (en/tablesnap-row-count (tbl1 p4)) 2)
+                       (fx= (len (en/tablesnap-tombstones (tbl1 p4))) 0) (row-is-p p4 1 (mk-row2 3 b))))
+          (s0 (open-listed (gen0 cr) 35000 e1 (en/engine-listed-logs e1) with-search (map) 1 0 1 t))
+          (s1 (en/eng-load-row-segment s0 (seg-of ck)))
+          (s2 (stor-replay s1 2 (del1 1)))
+          (s3 (stor-replay s2 3 (put1 2 b)))
+          (s4 (stor-replay s3 4 (put1 3 b)))
+          (:check (and (fx= (len (en/tablesnap-tombstones (tbl1 s4))) 1)
+                       (not (null (en/tablesnap-seg-view (tbl1 s4))))))
+          ;; Overwriting a delta row forces the segment out of the heap. Search compaction
+          ;; still can't drop the delete of row 1, or recovery would resurrect it.
+          (s5 (stor-replay s4 5 (put1 2 b)))
+          (:check (and (has (en/tablesnap-tombstones (tbl1 s5)) 1) (has (en/tablesnap-tombstones (tbl1 s5)) 3)
+                       (null (en/tablesnap-seg-view (tbl1 s5)))))
+          ;; A later delete of a cut row that compaction materialized still has its tombstone.
+          (s6 (stor-replay s5 6 (del1 3))))
+    (and (has (en/tablesnap-tombstones (tbl1 s6)) 1) (has (en/tablesnap-tombstones (tbl1 s6)) 3)
+         (fx= (en/tablesnap-row-count (tbl1 s6)) 1) (row-is-p s6 1 (mk-row2 2 b)))))
+
+;; A host mapping isn't heap, but decoding a row out of it is. A tight replay refuses the
+;; scratch while an ample one retains nothing for it. A tombstone that a reader snapshot still
+;; owns stays charged until that snapshot retires, and one mapped view costs once.
+(def- g-stor-mapped-accounting () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "items" 'local 20000)) 2 500000 7 "SALT0001"))
+          (e1 (write (eng0 cr) (put1 1 (fill-b 65 12000))))
+          (ck (ckpt e1 1))
+          (snap (guard-snap ck))
+          (ew (en/eng-ckpt-seg-written (ck-eng ck)))
+          (mp (en/eng-on-manifest-published-rebase ew (en/ckptstartresult-manifest-gen ck) snap))
+          (:let em (en/manifestpubresult-engine mp))
+          (sd (stage em (del1 1)))
+          (:check (and (fx= (hl-ret (held sd)) 0)
+                       (fx= (len (en/tablesnap-tombstones (tbl-in (en/engine-staged-head-snap (held sd)) 1))) 1)))
+          (ed (land sd))
+          (sr (stage ed (put1 1 "again")))
+          (:check (and (fx= (len (en/tablesnap-tombstones (tbl1 ed))) 1) (fx= (hl-ret (held sr)) 24)))
+          (er1 (land sr))
+          (:check (fx= (hl-ret er1) 0))
+          (sw (stage em (put1 1 "small")))
+          (:check (fx= (hl-ret (held sw)) 0))
+          (:let logs (en/engine-listed-logs e1))
+          (:let segs (en/engine-listed-segs e1))
+          (l0 (open-listed (gen0 cr) 0 e1 logs segs (map) 1 0 1 t))
+          (l1 (en/eng-load-row-segment-ext-v2-pre l0 "" (ext-bytes-from-str (seg-of ck)) 0 t 1 nil))
+          ;; A thousand bytes past the mapping can't hold the decoded row, although the
+          ;; payload and tombstone would fit. Enough scratch admits it and retains nothing.
+          (r0 (open-listed (gen0 cr) (fx- 500000 (fx+ (hl-live l1) 1000)) e1 logs segs (map) 1 0 1 t))
+          (r1 (en/eng-load-row-segment-ext-v2-pre r0 "" (ext-bytes-from-str (seg-of ck)) 0 t 1 nil))
+          (:check (err= (stor-replay r1 2 (del1 1)) 11))
+          (a0 (open-listed (gen0 cr) (fx- 500000 (fx+ (hl-live l1) 30000)) e1 logs segs (map) 1 0 1 t))
+          (a1 (en/eng-load-row-segment-ext-v2-pre a0 "" (ext-bytes-from-str (seg-of ck)) 0 t 1 nil))
+          (r2 (stor-replay a1 2 (del1 1)))
+          (:check (and (fx= (en/tablesnap-row-count (tbl1 r2)) 0) (fx= (hl-ret r2) 0)
+                       (fx= (len (en/tablesnap-tombstones (tbl1 r2))) 1)))
+          (cr2 (create (list (mk-tbl 1 "notes" 'local 256) (mk-tbl 2 "other" 'local 256)) 2 2097152 7 "SALT0001"))
+          (e2 (write (eng0 cr2) (list (cd/OpPut 1 (mk-row2 1 "alpha")) (cd/OpPut 2 (mk-row2 1 "bravo")))))
+          (ck2 (ckpt e2 1))
+          (snap2 (guard-snap ck2))
+          (ew2 (en/eng-ckpt-seg-written (ck-eng ck2)))
+          (mp2 (en/eng-on-manifest-published-rebase ew2 (en/ckptstartresult-manifest-gen ck2) snap2))
+          (:let er (en/manifestpubresult-engine mp2)))
+    ;; The mapped view holds a 64-byte descriptor, the schema, and two 64-byte table directories.
+    (and (fx= (hl-live er) (fx+ (hl-live (eng0 cr2)) (fx+ 192 (len (en/dbsnap-schema-bytes snap2)))))
+         (row-is-p er 1 (mk-row2 1 "alpha")) (row-is-p er 2 (mk-row2 1 "bravo")))))
+
+;; A search-listed writer that's been promoted under a tight heap deletes most of its segment
+;; and overwrites the rest. Replay charges the same retained rows and payload that admission
+;; charged, so that exact sequence reopens and search still sees every tombstone.
+(def- g-stor-reopen-contract () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "items" 'local 256)) 2 500000 7 "SALT0001"))
+          (e1 (write (eng0 cr) (puts 1 500 "x")))
+          (ck (ckpt e1 1))
+          (:let segs (append (en/engine-listed-segs e1)
+                             (list (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" 100 0 1 1 1))))
+          (:let logs (en/engine-listed-logs e1))
+          (s0 (open-listed (gen0 cr) 375000 e1 logs segs (map) 1 0 1 t))
+          (s1 (en/eng-load-row-segment s0 (seg-of ck)))
+          (:let m (sg/make-manifest 2 2 2 500000 (en/dbsnap-schema-fp (en/engine-pub-snap e1)) 1 1 1 2 nil segs
+                                    (list (mut-log 1 "SALT0001" 1 1) (mut-log 2 "SALT0002" 2 0))))
+          (rw (guard-promote s1 m))
+          (sd (stage rw (dels 1 450)))
+          (e2 (land sd))
+          (:let b "y")
+          (sw (stage e2 (put1 451 b)))
+          (:check (res/ok-p (land sw)))
+          (r0 (open-listed (gen0 cr) 375000 e1 logs segs (map) 1 0 1 t))
+          (r1 (en/eng-load-row-segment r0 (seg-of ck)))
+          (r2 (en/eng-apply-replay-frame-opt r1 (lg/ADML-OP-WRITE) 2 (pay-of sd) t t))
+          (r3 (en/eng-apply-replay-frame-opt r2 (lg/ADML-OP-WRITE) 3 (pay-of sw) t t)))
+    (and (fx= (len (en/tablesnap-tombstones (tbl1 r3))) 450)
+         (not (null (en/tablesnap-seg-view (tbl1 r3))))
+         (fx= (en/tablesnap-row-count (tbl1 r3)) 50) (row-is-p r3 1 (mk-row2 451 b)))))
+
+;; An unconfirmed migration materializes table 1 while table 2 keeps the mapped view. The
+;; durable snapshot holds that same view in both tables, and identity, not table id, shows
+;; that its descriptor hasn't left the live ledger. Only its schema bytes stay retained.
+(def- g-stor-snapshot-identity () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256) (mk-tbl 2 "other" 'local 256)) 2 2097152 7 "SALT0001"))
+          (e1 (write (eng0 cr) (list (cd/OpPut 1 (mk-row2 1 "alpha")) (cd/OpPut 2 (mk-row2 1 "bravo")))))
+          (ck (ckpt e1 1))
+          (:let logs (en/engine-listed-logs e1)) (:let segs (en/engine-listed-segs e1))
+          (w0 (open-listed (gen0 cr) 0 e1 logs segs (en/engine-log-sizes e1) 1 0 1 nil))
+          (w1 (en/eng-load-row-segment-ext-v2-pre w0 "" (ext-bytes-from-str (seg-of ck)) 0 t 1 nil))
+          (sm (mig w1 1 (c-tag) 3 (l32)))
+          (r0 (open-listed (gen0 cr) 0 e1 logs segs (map) 1 0 1 t))
+          (r1 (en/eng-load-row-segment-ext-v2-pre r0 "" (ext-bytes-from-str (seg-of ck)) 0 t 1 nil))
+          (r2 (en/eng-apply-replay-frame-checked r1 (lg/ADML-OP-MIGRATE) 2 (pay-of sm) nil)))
+    (and (null (en/tablesnap-seg-view (tbl-in (en/engine-pub-snap r2) 1)))
+         (not (null (en/tablesnap-seg-view (tbl-in (en/engine-pub-snap r2) 2))))
+         (fx= (hl-ret r2) (len (en/dbsnap-schema-bytes (en/engine-dur-snap r2))))
+         (row-is-p r2 2 (mk-row2 1 "bravo")))))
+
+;; Fill table 2 with 1,000-byte rows from pk on until the writer refuses one.
+(def- stor-fill-small ((e en/Engine) (pk i64)) -> en/Engine
+  (match (stage e (list (cd/OpPut 2 (mk-row2 pk (fill-b 65 1000)))))
+    ((res/Err _) e)
+    ((res/Ok sr) (match (land sr) ((res/Ok e1) (stor-fill-small e1 (fx+ pk 1))) (_ e)))))
+
+;; Pressure cases for the charges the ledger can otherwise lose. An overlay writer that never
+;; attached its checkpoint view still reopens under search, a mapped row can be deleted or
+;; shrunk after another table fills the heap, and migration peaks keep their tombstones.
+(def- g-stor-pressure () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "items" 'local 2000)) 2 700000 7 "SALT0001"))
+          (e1 (write (eng0 cr) (puts 1 200 (fill-b 65 1000))))
+          (ck (ckpt e1 1))
+          (mp (publish (ck-eng ck) ck))
+          (:let ew (en/manifestpubresult-engine mp))
+          (sd (stage ew (dels 1 200))) (e2 (land sd))
+          (si (stage e2 (puts 1001 1140 (fill-b 66 1000)))) (e3 (land si))
+          (so (stage e3 (puts 1001 1140 (fill-b 67 1000))))
+          (:check (res/ok-p (land so)))
+          (:let segs (append (en/engine-listed-segs e1)
+                             (list (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" 100 0 1 1 1))))
+          (r0 (open-listed (gen0 cr) 0 e1 (en/engine-listed-logs e1) segs (map) 1 0 1 t))
+          (r1 (en/eng-load-row-segment r0 (seg-of ck)))
+          (r2 (en/eng-apply-replay-frame-opt r1 (lg/ADML-OP-WRITE) 2 (pay-of sd) t t))
+          (r3 (en/eng-apply-replay-frame-opt r2 (lg/ADML-OP-WRITE) 3 (pay-of si) t t))
+          (r4 (en/eng-apply-replay-frame-opt r3 (lg/ADML-OP-WRITE) 4 (pay-of so) t t))
+          (:check (and (fx= (en/tablesnap-row-count (tbl1 r4)) 140)
+                       (has (en/tablesnap-tombstones (tbl1 r4)) 1)
+                       (has (en/tablesnap-tombstones (tbl1 r4)) 200)
+                       (fx>= (len (en/tablesnap-tombstones (tbl1 r4))) 200)
+                       (row-is-p r4 1 (mk-row2 1140 (fill-b 67 1000)))))
+          (crb (create (list (mk-tbl 1 "big" 'local 60000) (mk-tbl 2 "small" 'local 2000)) 2 100000 7 "SALT0001"))
+          (eb (write (eng0 crb) (put1 1 (fill-b 65 45000))))
+          (ckb (ckpt eb 1)) (snapb (guard-snap ckb)) (ewb (en/eng-ckpt-seg-written (ck-eng ckb)))
+          (mpb (en/eng-on-manifest-published-rebase ewb (en/ckptstartresult-manifest-gen ckb) snapb))
+          (:let full (stor-fill-small (en/manifestpubresult-engine mpb) 1))
+          (:check (and (res/ok-p (stage full (del1 1)))
+                       (res/ok-p (stage full (put1 1 "tiny")))))
+          ;; Writer scratch itself: a thousand bytes past a mapping can't decode its row.
+          (crm (create (list (mk-tbl 1 "items" 'local 20000)) 2 500000 7 "SALT0001"))
+          (em (write (eng0 crm) (put1 1 (fill-b 65 12000)))) (ckm (ckpt em 1))
+          (l0 (open-listed (gen0 crm) 0 em (en/engine-listed-logs em) (en/engine-listed-segs em) (map) 1 0 1 t))
+          (l1 (en/eng-load-row-segment-ext-v2-pre l0 "" (ext-bytes-from-str (seg-of ckm)) 0 t 1 nil))
+          (w0 (open-listed (gen0 crm) (fx- 500000 (fx+ (hl-live l1) 1000)) em (en/engine-listed-logs em)
+                           (en/engine-listed-segs em) (en/engine-log-sizes em) 1 0 1 nil))
+          (w1 (en/eng-load-row-segment-ext-v2-pre w0 "" (ext-bytes-from-str (seg-of ckm)) 0 t 1 nil))
+          (wf (en/eng-finish-open-phase w1))
+          (:check (err= (stage wf (del1 1)) 11))
+          ;; Migration retained and replay peaks each include the old table's tombstone.
+          (crg (create (list (mk-tbl 1 "items" 'local 20000)) 2 500000 7 "SALT0001"))
+          (eg (write (eng0 crg) (puts 1 2 (fill-b 65 12000)))) (ckg (ckpt eg 1))
+          (g0 (open-listed (gen0 crg) 0 eg (en/engine-listed-logs eg) (en/engine-listed-segs eg)
+                           (en/engine-log-sizes eg) 1 0 1 nil))
+          (g1 (en/eng-load-row-segment-ext-v2-pre g0 "" (ext-bytes-from-str (seg-of ckg)) 0 t 1 nil))
+          (g2 (stor-replay g1 2 (del1 1)))
+          (:let ts (tbl1 g2))
+          (:let old (fx+ (fx+ (en/dbsnap-total-live-bytes (en/engine-pub-snap g2)) (en/tablesnap-pinned-seg-bytes ts))
+                         (fx+ (en/tablesnap-chunk-heap-bytes ts) 24)))
+          (sm (mig g2 1 (c-tag) 3 (l32)))
+          (:check (fx= (hl-ret (held sm)) old))
+          (:let usable (fx- (fx+ (hl-live (held sm)) (fx+ old (len (pay-of sm)))) 1))
+          (t0 (open-listed (gen0 crg) (fx- 500000 usable) eg (en/engine-listed-logs eg)
+                           (en/engine-listed-segs eg) (map) 1 0 1 t))
+          (t1 (en/eng-load-row-segment-ext-v2-pre t0 "" (ext-bytes-from-str (seg-of ckg)) 0 t 1 nil))
+          (t2 (stor-replay t1 2 (del1 1))))
+    (err= (en/eng-apply-replay-frame-checked t2 (lg/ADML-OP-MIGRATE) 3 (pay-of sm) t) 11)))
+
+;; Edge keys that don't exist leave no tombstone in a materialized table, a replay row with
+;; missing columns fails the same way with and without a segment, and an exhausted checkpoint
+;; id is a capacity refusal that a read-only fallback can answer.
+(def- g-stor-boundaries () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (e1 (write (eng0 cr) (put1 1 "alpha")))
+          (:let top (dbt/DB-I61-MAX))
+          (sd (stage e1 (list (cd/OpDel 1 top) (cd/OpDel 1 (dbt/DB-I61-MIN)) (cd/OpDel 1 99))))
+          (:let ts (tbl-in (en/engine-staged-head-snap (held sd)) 1))
+          (:check (and (fx= (en/tablesnap-row-count ts) 1) (fx= (len (en/tablesnap-tombstones ts)) 0)
+                       (fx= (hl-ret (held sd)) 0)))
+          (:let short (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))))
+          (ck (ckpt e1 1))
+          (ro (reopen (gen0 cr) (eng0 cr)))
+          (rl (en/eng-load-row-segment ro (seg-of ck)))
+          (:check (and (err= (stor-replay ro 1 short) 2) (err= (stor-replay rl 2 short) 2)
+                       (row-is-p rl 1 (mk-row2 1 "alpha"))))
+          ;; The same short row inside a legacy segment is corruption. Its valid twin loads.
+          (:let snap (en/engine-pub-snap e1))
+          (:let v1 (lambda ((row dbt/DbRow)) -> str
+                     (let ((pay (ok-str (cd/adrs-encode (en/dbsnap-schema-bytes snap)
+                                                         (list (cd/make-adrstablerows 1 (list row)))))))
+                       (ok-str (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) (en/dbsnap-schema-fp snap) 1 0 0 1 (len pay) 1) pay)))))
+          (:check (err= (en/eng-load-row-segment ro (v1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))) 12))
+          (rv (en/eng-load-row-segment ro (v1 (mk-row2 1 "alpha"))))
+          (:check (row-is-p rv 1 (mk-row2 1 "alpha")))
+          (:let m (mut-manifest cr 2 (list (mut-log 2 "SALT0002" 1 0))))
+          (r-m (mut-open-ro cr m (dbt/DB-U60-MAX)))
+          (rw (en/eng-promote-writable-open r-m m (put (map) 2 36) 1 0 t))
+          (:check (and (fx= (en/engine-last-ckpt-id rw) (dbt/DB-U60-MAX))
+                       (en/engine-rebuild-fence-pending rw)
+                       (err= (ckpt rw (fx+ (dbt/DB-U60-MAX) 1)) 11)
+                       (err= (en/eng-ckpt-start rw (fx+ (dbt/DB-U60-MAX) 1) -1) 1)))
+          (fin (en/eng-finish-open-phase r-m)))
+    (and (en/engine-read-only fin) (not (en/engine-poisoned fin))
+         (fx= (en/engine-published-lsn fin) 0))))
+
+;; Segments of e with a listed search segment added.
+(def- stor-search-segs ((e en/Engine)) -> (list sg/SegEntry)
+  (append (en/engine-listed-segs e)
+          (list (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" 100 0 1 1 1))))
+
+;; n puts of title b at keys base, base + 64, and so on, so no two rows share a dense chunk.
+(def- stor-spaced-puts ((base i64) (i i64) (n i64) (b str)) -> (list cd/WriteOp)
+  (if (fx>= i n) nil
+    (cons (cd/OpPut 1 (mk-row2 (fx+ base (fx* i 64)) b)) (stor-spaced-puts base (fx+ i 1) n b))))
+
+;; Deletes of the keys stor-spaced-puts wrote.
+(def- stor-spaced-dels ((base i64) (i i64) (n i64)) -> (list cd/WriteOp)
+  (if (fx>= i n) nil (cons (cd/OpDel 1 (fx+ base (fx* i 64))) (stor-spaced-dels base (fx+ i 1) n))))
+
+;; Replay one staged frame at lsn.
+(def- stor-replay-pay ((e en/Engine) (lsn i64) (pay str)) -> EngRes
+  (en/eng-apply-replay-frame-opt e (lg/ADML-OP-WRITE) lsn pay t t))
+
+;; Open e1's checkpoint segment for recovery, with or without a listed search segment.
+(def- stor-open-seg ((cr en/CreateResult) (e1 en/Engine) (seg str) (search bool)) -> EngRes
+  (let-result ((r0 (open-listed (gen0 cr) 0 e1 (en/engine-listed-logs e1)
+                                (if search (stor-search-segs e1) (en/engine-listed-segs e1))
+                                (en/engine-log-sizes e1) 1 0 1 nil)))
+    (en/eng-load-row-segment r0 seg)))
+
+;; Checkpoint e and rebase it onto the host-mapped view of that exact segment.
+(def- stor-rebase ((e en/Engine) (cid i64)) -> EngRes
+  (let-result ((ck (ckpt e cid)) (snap (guard-snap ck)) (ew (en/eng-ckpt-seg-written (ck-eng ck)))
+               (mp (en/eng-on-manifest-published-rebase ew (en/ckptstartresult-manifest-gen ck) snap)))
+    (res/Ok (en/manifestpubresult-engine mp))))
+
+;; A valid 87-byte v1 segment whose payload is "ADR" and whose checksum starts with 'S', so the
+;; bytes at the ADRS offset spell "ADRS" even though no ADRS header follows. The checkpoint id
+;; that gives that checksum byte is searched for, not guessed.
+(def- stor-short-v1 ((fp str) (cid i64)) -> str
+  (let ((seg (ok-str (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 3 cid) "ADR"))))
+    (if (fx= (char-code-at seg 83) 83) seg (stor-short-v1 fp (fx+ cid 1)))))
+
+;; A buffer too short for an ADRS header is bad payload, never a trap, and the engine's own
+;; guards answer before the buffer is looked at at all.
+(def- g-stor-short-segment () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (ro (reopen (gen0 cr) (eng0 cr)))
+          (:let short (cat (fill-b 0 80) "ADRS"))
+          (:let v1 (stor-short-v1 (en/dbsnap-schema-fp (en/engine-pub-snap (eng0 cr))) 1))
+          (:check (and (fx= (len short) 84) (fx= (len v1) 87) (string-eq-at v1 80 "ADRS")
+                       (res/ok-p (sg/adms-decode v1))))
+          (:check (and (err= (en/eng-load-row-segment ro short) 12)
+                       (err= (en/eng-load-row-segment ro v1) 12)
+                       (err= (en/eng-load-row-segment ro (cat short "xyz")) 12)
+                       (err= (en/eng-load-row-segment (car (en/eng-on-io-fail ro)) short) 5)
+                       (err= (en/eng-load-row-segment (car (en/eng-on-io-fail ro)) v1) 5)))
+          (live (en/eng-finish-open-phase ro)))
+    (err= (en/eng-load-row-segment live short) 6)))
+
+;; Grow table 1 toward target 1,000-byte rows, checkpointing onto a host mapping after each
+;; batch and halving the batch whenever one is refused.
+(def- stor-grow ((e en/Engine) (pk i64) (cid i64) (n i64) (target i64)) -> EngRes
+  (if (fx> pk target) (res/Ok e)
+    (let ((hi (if (fx> (fx+ pk (fx- n 1)) target) target (fx+ pk (fx- n 1)))))
+      (match (write e (puts pk hi (fill-b 65 1000)))
+        ((res/Err _) (if (fx> n 1) (stor-grow e pk cid (fxshr n 1) target) (res/Ok e)))
+        ((res/Ok e1) (let-result ((e2 (stor-rebase e1 cid))) (stor-grow e2 (fx+ hi 1) (fx+ cid 1) n target)))))))
+
+;; A mapped database of exactly target 1,000-byte rows, plus an empty second table.
+(def- stor-mapped ((target i64)) -> (Eng? (pair en/CreateResult en/Engine))
+  (let-result ((cr (create (list (mk-tbl 1 "items" 'local 2000) (mk-tbl 2 "other" 'local 2000))
+                           2 1000000 7 "SALT0001"))
+               (e (stor-grow (eng0 cr) 1 1 50 target)))
+    (res/Ok (cons cr e))))
+
+;; True iff a mapped database of target rows still takes a tiny insert, a same-size update, a
+;; format switch and an empty-table migration. None of these is a reason to freeze it.
+(def- stor-mapped-usable-p ((target i64)) -> bool
+  (steps ((pr (stor-mapped target))
+          (:let cr (car pr)) (:let e (cdr pr))
+          (:check (and (fx= (en/tablesnap-row-count (tbl1 e)) target)
+                       (not (null (en/tablesnap-seg-view (tbl1 e))))
+                       (res/ok-p (stage e (put1 9999 "x")))
+                       (res/ok-p (stage e (put1 1 (fill-b 66 1000))))
+                       (res/ok-p (stage e (del1 1)))
+                       (res/ok-p (en/eng-set-seg-format e 2 8000000))))
+          ;; The empty table migrates on a fresh mapped open of the latest checkpoint.
+          (ck (ckpt e (fx+ (en/engine-last-ckpt-id e) 1)))
+          (r0 (open-listed (gen0 cr) 0 e (en/engine-listed-logs e) (en/engine-listed-segs e) (en/engine-log-sizes e) 1 0 1 nil))
+          (r1 (en/eng-load-row-segment-ext-v2-pre r0 "" (ext-bytes-from-str (seg-of ck)) 0 t 1 nil))
+          (sm (mig r1 2 (c-tag) 3 (l32))))
+    (fx= (en/tablesnap-row-count (tbl1 (held sm))) target)))
+
+;; Fill table 1 with 1,000-byte rows from pk until the writer refuses one.
+(def- stor-fill1 ((e en/Engine) (pk i64)) -> en/Engine
+  (match (stage e (put1 pk (fill-b 65 1000)))
+    ((res/Err _) e)
+    ((res/Ok sr) (match (land sr) ((res/Ok e1) (stor-fill1 e1 (fx+ pk 1))) (_ e)))))
+
+;; A host mapping costs the checkpoint estimate and nothing more, because that estimate counts
+;; every row once and decoding holds one row. Mapping a database therefore keeps its capacity:
+;; it grows past 850 rows, a full one still deletes or shrinks a mapped row, and 214 overlay
+;; rows fit beside a ten-byte mapped row.
+(def- g-stor-mapped-capacity () -> bool
+  (and (all= stor-mapped-usable-p t (list 460 600 850))
+       (steps ((pr (stor-mapped 900))
+               (:let e (cdr pr))
+               (:let snap (en/engine-pub-snap e))
+               (:check (and (fx= (en/tablesnap-row-count (tbl1 e)) 863)
+                            (fx= (en/snap-del-room snap 1) (en/snap-ckpt-est snap))
+                            (res/ok-p (stage e (del1 1)))
+                            (res/ok-p (stage e (put1 1 "tiny")))
+                            (res/ok-p (stage e (put1 9999 "x")))))
+               (cr (create (list (mk-tbl 1 "items" 'local 2000)) 2 500000 7 "SALT0001"))
+               (e1 (write (eng0 cr) (put1 1 "1234567890")))
+               (em (stor-rebase e1 1)))
+         (fx= (en/tablesnap-row-count (tbl1 (stor-fill1 em 2))) 215))))
+
+;; True iff overwriting a 100,000-byte row without attaching its checkpoint view replays cleanly
+;; when the database is reopened on a host mapping, under budget bud.
+(def- stor-100k-p ((bud i64)) -> bool
+  (steps ((cr (create (list (mk-tbl 1 "items" 'local 120000)) 2 bud 7 "SALT0001"))
+          (e1 (write (eng0 cr) (put1 1 (fill-b 65 100000))))
+          (ck (ckpt e1 1)) (mp (publish (ck-eng ck) ck))
+          (so (stage (en/manifestpubresult-engine mp) (put1 1 (fill-b 66 100000))))
+          (:check (res/ok-p (land so)))
+          (r0 (open-listed (gen0 cr) 0 e1 (en/engine-listed-logs e1) (en/engine-listed-segs e1) (map) 1 0 1 t))
+          (r1 (en/eng-load-row-segment-ext-v2-pre r0 "" (ext-bytes-from-str (seg-of ck)) 0 t 1 nil))
+          (r2 (stor-replay-pay r1 2 (pay-of so))))
+    (row-is-p r2 1 (mk-row2 1 (fill-b 66 100000)))))
+
+;; Decode scratch is one decoded row, pinned to the byte: a replay delete fits with exactly the
+;; tombstone, the payload and that one row to spare, and one byte less refuses it.
+(def- g-stor-decode-scratch () -> bool
+  (and (all= stor-100k-p t (list 310000 340000 370000 400000))
+       (steps ((cr (create (list (mk-tbl 1 "items" 'local 20000)) 2 500000 7 "SALT0001"))
+               (e1 (write (eng0 cr) (put1 1 (fill-b 65 12000))))
+               (ck (ckpt e1 1))
+               (:let seg (seg-of ck))
+               (l0 (open-listed (gen0 cr) 0 e1 (en/engine-listed-logs e1) (en/engine-listed-segs e1) (map) 1 0 1 t))
+               (l1 (en/eng-load-row-segment-ext-v2-pre l0 "" (ext-bytes-from-str seg) 0 t 1 nil))
+               (:let pay (ok-str (cd/admw-encode (del1 1))))
+               (:let usable (fx+ (hl-live l1) (fx+ 24 (fx+ (len pay)
+                                 (en/dbsnap-total-live-bytes (en/engine-pub-snap l1))))))
+               (a0 (open-listed (gen0 cr) (fx- 500000 usable) e1 (en/engine-listed-logs e1)
+                                (en/engine-listed-segs e1) (map) 1 0 1 t))
+               (a1 (en/eng-load-row-segment-ext-v2-pre a0 "" (ext-bytes-from-str seg) 0 t 1 nil))
+               (:check (res/ok-p (stor-replay-pay a1 2 pay)))
+               (b0 (open-listed (gen0 cr) (fx+ (fx- 500000 usable) 1) e1 (en/engine-listed-logs e1)
+                                (en/engine-listed-segs e1) (map) 1 0 1 t))
+               (b1 (en/eng-load-row-segment-ext-v2-pre b0 "" (ext-bytes-from-str seg) 0 t 1 nil)))
+         (err= (stor-replay-pay b1 2 pay) 11))))
+
+;; n copies of the same put, as one batch that overwrites one row n times.
+(def- stor-rep-put ((n i64) (pk i64) (b str)) -> (list cd/WriteOp)
+  (if (fx<= n 0) nil (cons (cd/OpPut 1 (mk-row2 pk b)) (stor-rep-put (fx- n 1) pk b))))
+
+;; Write a sequence with no checkpoint view attached, then replay it with search listed. The
+;; cut-key set search needs isn't row state, so replay charges exactly what the writer charged.
+;; Each sequence fills the heap with a batch overwrite after deleting most or all of the cut.
+(def- g-stor-search-replay () -> bool
+  (and (steps ((cr (create (list (mk-tbl 1 "items" 'local 4000)) 2 700000 7 "SALT0001"))
+               (e1 (write (eng0 cr) (puts 1 1300 "12345678")))
+               (ck (ckpt e1 1)) (mp (publish (ck-eng ck) ck))
+               (sd (stage (en/manifestpubresult-engine mp) (dels 1 1300))) (e2 (land sd))
+               (si (stage e2 (stor-spaced-puts 2001 0 108 (fill-b 66 2000)))) (e3 (land si))
+               (so (stage e3 (stor-spaced-puts 2001 0 108 (fill-b 67 2000)))) (e4 (land so))
+               (r1 (stor-open-seg cr e1 (seg-of ck) t))
+               (r2 (stor-replay-pay r1 2 (pay-of sd))) (r3 (stor-replay-pay r2 3 (pay-of si)))
+               (r4 (stor-replay-pay r3 4 (pay-of so))))
+         (and (fx= (hl-live r4) (hl-live e4)) (has (en/tablesnap-tombstones (tbl1 r4)) 1300)
+              (fx= (en/tablesnap-row-count (tbl1 r4)) 108)))
+       (steps ((cr (create (list (mk-tbl 1 "items" 'local 4000)) 2 700000 7 "SALT0001"))
+               (e1 (write (eng0 cr) (puts 1 300 "x")))
+               (ck (ckpt e1 1)) (mp (publish (ck-eng ck) ck))
+               (sd (stage (en/manifestpubresult-engine mp) (dels 1 299))) (e2 (land sd))
+               (so (stage e2 (stor-rep-put 166 300 (fill-b 67 2000)))) (e3 (land so))
+               (r1 (stor-open-seg cr e1 (seg-of ck) t))
+               (r2 (stor-replay-pay r1 2 (pay-of sd))) (r3 (stor-replay-pay r2 3 (pay-of so))))
+         (and (fx<= (hl-live r3) (hl-live e3)) (has (en/tablesnap-tombstones (tbl1 r3)) 299)
+              (row-is-p r3 1 (mk-row2 300 (fill-b 67 2000)))))
+       (steps ((cr (create (list (mk-tbl 1 "items" 'local 120000)) 2 700000 7 "SALT0001"))
+               (e1 (write (eng0 cr) (puts 1 1800 "x")))
+               (ck (ckpt e1 1)) (mp (publish (ck-eng ck) ck))
+               (sd (stage (en/manifestpubresult-engine mp) (dels 1 1800))) (e2 (land sd))
+               (si (stage e2 (puts 2001 2002 (fill-b 66 116000)))) (e3 (land si))
+               (so (stage e3 (puts 2001 2002 (fill-b 67 116000)))) (e4 (land so))
+               (r1 (stor-open-seg cr e1 (seg-of ck) t))
+               (r2 (stor-replay-pay r1 2 (pay-of sd))) (r3 (stor-replay-pay r2 3 (pay-of si)))
+               (r4 (stor-replay-pay r3 4 (pay-of so))))
+         (and (fx= (hl-live r4) (hl-live e4)) (has (en/tablesnap-tombstones (tbl1 r4)) 1800)
+              (fx= (en/tablesnap-row-count (tbl1 r4)) 2)))))
+
+;; Fill with spaced 1,000-byte rows until refused, keeping every payload for replay.
+(def- stor-fill-rec ((e en/Engine) (pk i64) (pays (list str))) -> (pair en/Engine (list str))
+  (match (stage e (put1 pk (fill-b 66 1000)))
+    ((res/Err _) (cons e (reverse pays)))
+    ((res/Ok sr) (match (land sr)
+                   ((res/Ok e1) (stor-fill-rec e1 (fx+ pk 64) (cons (pay-of sr) pays)))
+                   (_ (cons e (reverse pays)))))))
+
+;; Replay payloads in order from lsn.
+(def- stor-replay-all ((e en/Engine) (lsn i64) (pays (list str))) -> EngRes
+  (if (null pays) (res/Ok e)
+    (let-result ((e1 (stor-replay-pay e lsn (car pays)))) (stor-replay-all e1 (fx+ lsn 1) (cdr pays)))))
+
+;; Promote a replayed engine under a fresh log, keeping segs listed.
+(def- stor-promote ((cr en/CreateResult) (e en/Engine) (segs (list sg/SegEntry)) (bud i64)) -> EngRes
+  (let* ((plsn (en/engine-published-lsn e))
+         (m (sg/make-manifest 2 2 2 bud (en/dbsnap-schema-fp (en/engine-pub-snap (eng0 cr))) 1 1 plsn 2 nil segs
+                              (list (mut-log 1 "SALT0001" 1 plsn) (mut-log 2 "SALT0002" (fx+ plsn 1) 0)))))
+    (en/eng-promote-writable-open e m (put (put (map) 1 60) 2 36) 1 1 nil)))
+
+;; Open a search-listed checkpoint with gc-headroom, delete row 1 and overwrite rows 2 to 8,
+;; never compacting during replay, so promotion is what has to free the dead segment.
+(def- stor-tight-search ((cr en/CreateResult) (e1 en/Engine) (seg str) (headroom i64)) -> EngRes
+  (let-result ((r0 (open-listed (gen0 cr) headroom e1 (en/engine-listed-logs e1) (stor-search-segs e1)
+                                (en/engine-log-sizes e1) 1 0 1 nil))
+               (r1 (en/eng-load-row-segment r0 seg))
+               (r2 (en/eng-apply-replay-frame-opt r1 (lg/ADML-OP-WRITE) 2
+                     (ok-str (cd/admw-encode (del1 1))) t nil)))
+    (guard-replay r2 2 3 (fill-b 66 12000))))
+
+;; A search-listed database that was filled until the writer refused a row reopens, promotes and
+;; stays usable. A put of a cut row retains that row and nothing else, and deleting every row
+;; leaves no tombstone bytes behind.
+(def- g-stor-search-promote () -> bool
+  (steps ((:let mt (mk-tbl 1 "items" 'local 2000))
+          (cr (create (list mt) 2 700000 7 "SALT0001"))
+          (e1 (write (eng0 cr) (stor-spaced-puts 1 0 300 (fill-b 65 1000))))
+          (ck (ckpt e1 1)) (mp (publish (ck-eng ck) ck))
+          (sd (stage (en/manifestpubresult-engine mp) (stor-spaced-dels 1 0 300))) (e2 (land sd))
+          (:let fr (stor-fill-rec e2 100001 nil)) (:let pays (cdr fr))
+          (r1 (stor-open-seg cr e1 (seg-of ck) t))
+          (r2 (stor-replay-pay r1 2 (pay-of sd))) (r3 (stor-replay-all r2 3 pays))
+          (rw (stor-promote cr r3 (stor-search-segs e1) 700000))
+          (:check (and (fx> (len pays) 250) (null (en/tablesnap-seg-view (tbl1 rw)))
+                       (has (en/tablesnap-tombstones (tbl1 rw)) 100001)
+                       (res/ok-p (stage rw (del1 100001)))
+                       (res/ok-p (ckpt (en/eng-owning-state rw) 2))
+                       (res/ok-p (stage rw (put1 999999 "x")))))
+          (sp (stage rw (put1 100001 "tiny")))
+          (:check (fx= (hl-ret (held sp))
+                       (fx+ 128 (val/row-encoded-size mt (mk-row2 100001 (fill-b 66 1000))))))
+          (sdel (stage rw (stor-spaced-dels 100001 0 (len pays)))) (empty (land sdel)))
+    (and (fx= (en/tablesnap-row-count (tbl1 empty)) 0)
+         (fx= (hl-live empty) (hl-live (eng0 cr))) (fx= (hl-ret empty) 0)
+         ;; Replay kept this segment, and the heap is one byte short of the room it needs. Search
+         ;; recovery reads the cut-key set after promotion, so promotion can compact and keep it.
+         (steps ((cr2 (create (list (mk-tbl 1 "items" 'local 20000)) 2 500000 7 "SALT0001"))
+                 (e1 (write (eng0 cr2) (puts 1 8 (fill-b 65 12000))))
+                 (ck (ckpt e1 1))
+                 (loose (stor-tight-search cr2 e1 (seg-of ck) 0))
+                 (:let room (en/snap-del-room (en/engine-pub-snap loose) 1))
+                 (q (stor-tight-search cr2 e1 (seg-of ck) (fx- 500000 (fx- (fx+ (hl-live loose) room) 1))))
+                 (:check (not (null (en/tablesnap-seg-view (tbl1 q)))))
+                 (rw (stor-promote cr2 q (stor-search-segs e1) 500000)))
+           (and (null (en/tablesnap-seg-view (tbl1 rw))) (has (en/tablesnap-tombstones (tbl1 rw)) 1)
+                (res/ok-p (ckpt (en/eng-owning-state rw) 2)) (res/ok-p (stage rw (del1 2))))))))
+
+;; Apply tombstones and delta rows to a search index the way open recovery does, then query q.
+(def- stor-search-hits ((idx srch/SearchIndex) (ts en/TableSnap) (q str)) -> i64
+  (let* ((dead (stor-search-delete idx (map-keys (en/tablesnap-tombstones ts))))
+         (rows (en/tablesnap-all-delta-rows ts))
+         (live (stor-search-put dead rows (map-keys rows))))
+    (match (srch/search-query live q (srch/make-searchopts 10 nil 1) nil)
+      ((res/Ok r) (len (srch/searchqueryresult-hits r))) ((res/Err _) -1))))
+
+;; Delete every key of pks from idx.
+(def- stor-search-delete ((idx srch/SearchIndex) (pks (list i64))) -> srch/SearchIndex
+  (if (null pks) idx (stor-search-delete (srch/search-delete idx (car pks)) (cdr pks))))
+
+;; Put every row of rows into idx. A refused row leaves the index as it was, which the hit
+;; counts in the test would catch.
+(def- stor-search-put ((idx srch/SearchIndex) (rows (map i64 dbt/DbRow)) (pks (list i64))) -> srch/SearchIndex
+  (if (null pks) idx
+    (stor-search-put (match (srch/search-put idx (car pks) (dbt/dbrow-vals (get rows (car pks))) nil)
+                       ((res/Ok i1) i1) ((res/Err _) idx))
+                     rows (cdr pks))))
+
+;; A migration materializes its table, so it carries the cut-key set with it. Search recovery
+;; can't resurrect a row deleted before the migration, or one the migration found live and a
+;; later frame deleted.
+(def- g-stor-search-migration () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (e1 (write (eng0 cr) (list (cd/OpPut 1 (mk-row2 1 "alpha")) (cd/OpPut 1 (mk-row2 2 "bravo")))))
+          (ck (ckpt e1 1))
+          (s1 (stor-open-seg cr e1 (seg-of ck) t))
+          (s2 (stor-replay s1 2 (del1 1)))
+          ;; The staged open-time migration keeps the set too.
+          (sm (mig s2 1 (c-tag) 3 (l32)))
+          (:let staged-ts (tbl-in (en/engine-staged-head-snap (held sm)) 1))
+          (:check (and (has (en/tablesnap-tombstones staged-ts) 1)
+                       (has (en/tablesnap-tombstones staged-ts) 2)))
+          (r1 (stor-open-seg cr e1 (seg-of ck) t))
+          (r2 (stor-replay r1 2 (del1 1)))
+          (r3 (en/eng-apply-replay-frame-opt r2 (lg/ADML-OP-MIGRATE) 3 (pay-of sm) t t))
+          (:let sd (srch/make-searchdef 1 1 (vec (srch/make-fieldspec 1 1.0))
+                                        (srch/make-staticrankspec nil 0 nil))))
+    (match (srch/search-index-new sd)
+      ((res/Err _) nil)
+      ((res/Ok i0)
+       (let* ((rows (put (put (map) 1 (mk-row2 1 "alpha")) 2 (mk-row2 2 "bravo")))
+              (cut (srch/search-flush-delta (stor-search-put i0 rows (list 1 2)))))
+         (and (fx= (stor-search-hits cut (tbl1 r3) "alpha") 0)
+              (fx= (stor-search-hits cut (tbl1 r3) "bravo") 1)
+              (steps ((r4 (stor-replay r3 4 (del1 2))))
+                (and (has (en/tablesnap-tombstones (tbl1 r4)) 2)
+                     (fx= (stor-search-hits cut (tbl1 r4) "bravo") 0)))))))))
+
+;; n puts of row 1 with a delete between each pair, so the frame starts and ends with the row live
+;; whenever a delete came before it.
+(def- stor-cycles ((n i64) (b str)) -> (list cd/WriteOp)
+  (if (fx<= n 1) (put1 1 b)
+    (cons (car (put1 1 b)) (cons (cd/OpDel 1 1) (stor-cycles (fx- n 1) b)))))
+
+;; The same cycles with an absent table 2 delete after every operation, so no two table 1
+;; operations share a run and only the frame's starting tombstones can settle the charge.
+(def- stor-split-cycles ((ops (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (null ops) nil
+    (cons (car ops) (cons (cd/OpDel 2 99) (stor-split-cycles (cdr ops))))))
+
+;; Open e1's checkpoint on a host mapping with the given headroom, for recovery or for writing.
+(def- stor-open-mapped ((cr en/CreateResult) (e1 en/Engine) (seg str) (headroom i64) (ro bool)) -> EngRes
+  (let-result ((r0 (open-listed (gen0 cr) headroom e1 (en/engine-listed-logs e1) (en/engine-listed-segs e1)
+                                (if ro (map) (en/engine-log-sizes e1)) 1 0 1 ro)))
+    (en/eng-load-row-segment-ext-v2-pre r0 "" (ext-bytes-from-str seg) 0 t 1 nil)))
+
+;; Delete and put cycles can't manufacture tombstone charges. A staged frame retains at most the
+;; one tombstone its starting snapshot held, even when another table splits every run, and a key
+;; that ends where it started retains none. Replay holds no starting snapshot at all, so its exact
+;; boundary is the final live charge plus the replaced rows and the payload, with one byte less
+;; refusing the frame. That boundary covers a log an overlay writer committed without a view, a
+;; mapped writer at its exact staging limit, and host-mapped reopen, and the live charge matches.
+(def- g-stor-tomb-cycles () -> bool
+  (steps ((:let mt (mk-tbl 1 "items" 'local 20000))
+          (:let b (fill-b 66 100))
+          (:let ops (stor-cycles 120 b))
+          (:let pay (ok-str (cd/admw-encode ops)))
+          (:let old (fx+ 128 (val/row-encoded-size mt (mk-row2 1 b))))
+          (:let rep (fx* 119 old))
+          (cr (create (list mt (mk-tbl 2 "other" 'local 256)) 2 500000 7 "SALT0001"))
+          (e1 (write (eng0 cr) (put1 1 (fill-b 65 100))))
+          (ck (ckpt e1 1))
+          (:let seg (seg-of ck))
+          ;; The overlay writer never attached the checkpoint view. Its cycles retain the rows
+          ;; they replace and no tombstone, because the cut-key state isn't in its ledger.
+          (mp (publish (ck-eng ck) ck))
+          (sd (stage (en/manifestpubresult-engine mp) (del1 1))) (e2 (land sd))
+          (so (stage e2 ops))
+          (:check (and (null (en/tablesnap-seg-view (tbl1 e2))) (fx= (hl-ret (held so)) rep)))
+          (e3 (land so))
+          ;; Measure the mapped final charge loosely, then pin replay to the exact byte.
+          (l1 (stor-open-mapped cr e1 seg 0 t))
+          (l2 (stor-replay-pay l1 2 (pay-of sd)))
+          (l3 (stor-replay-pay l2 3 (pay-of so)))
+          (:let usable (fx+ (hl-live l3) (fx+ rep (len pay))))
+          (:let headroom (fx- 500000 usable))
+          (r1 (stor-open-mapped cr e1 seg headroom t))
+          (r2 (stor-replay-pay r1 2 (pay-of sd)))
+          (:check (fx= (len (en/tablesnap-tombstones (tbl1 r2))) 1))
+          (r3 (stor-replay-pay r2 3 (pay-of so)))
+          (:check (and (fx= (hl-live r3) (hl-live l3)) (fx= (hl-ret r3) 0)
+                       (fx= (len (en/tablesnap-tombstones (tbl1 r3))) 0) (row-is-p r3 1 (mk-row2 1 b))))
+          (x1 (stor-open-mapped cr e1 seg (fx+ headroom 1) t))
+          (x2 (stor-replay-pay x1 2 (pay-of sd)))
+          (:check (err= (stor-replay-pay x2 3 (pay-of so)) 11))
+          ;; A mapped writer's queue does hold the starting snapshot, so staging needs the one
+          ;; real tombstone as well. At exactly that limit it commits and then reopens, while one
+          ;; byte less refuses the staging itself.
+          (:let whead (fx- headroom 24))
+          (w0 (stor-open-mapped cr e1 seg whead nil))
+          (w1 (en/eng-finish-open-phase w0))
+          (wd (stage w1 (del1 1))) (w2 (land wd))
+          (ws (stage w2 ops))
+          (:check (and (fx= (hl-ret (held ws)) (fx+ rep 24)) (fx= (hl-live (held ws)) (hl-live l3))))
+          (w3 (land ws))
+          (:check (fx= (hl-live w3) (hl-live r3)))
+          (y0 (stor-open-mapped cr e1 seg (fx+ whead 1) nil))
+          (y1 (en/eng-finish-open-phase y0))
+          (y2 (write y1 (del1 1)))
+          (:check (err= (stage y2 ops) 11))
+          (v1 (stor-open-mapped cr e1 seg whead t))
+          (v2 (stor-replay-pay v1 2 (pay-of wd)))
+          (v3 (stor-replay-pay v2 3 (pay-of ws)))
+          (:check (and (fx= (hl-live v3) (hl-live w3)) (row-is-p v3 1 (mk-row2 1 b))))
+          ;; Split runs and a final delete settle the same way, and a plain in-memory frame with
+          ;; no segment at all retains only its replaced rows.
+          (m0 (stor-open-mapped cr e1 seg 0 nil))
+          (m1 (en/eng-finish-open-phase m0))
+          (m2 (write m1 (del1 1)))
+          (ms (stage m2 (stor-split-cycles (stor-cycles 3 b))))
+          (:check (fx= (hl-ret (held ms)) (fx+ (fx* 2 old) 24)))
+          (me (stage m2 (append (stor-split-cycles (stor-cycles 3 b)) (del1 1))))
+          (:check (fx= (hl-ret (held me)) (fx* 3 old)))
+          (cri (create (list mt) 2 500000 7 "SALT0001"))
+          (i1 (write (eng0 cri) (put1 1 (fill-b 65 100))))
+          (i2 (write i1 (del1 1)))
+          (is (stage i2 ops)))
+    (and (fx= (hl-ret (held is)) rep) (res/ok-p (land is)) (row-is-p e3 1 (mk-row2 1 b)))))
+
+;; Promotion won't compact for a search segment the engine didn't know about, because that
+;; compaction wouldn't keep the cut-key set. The plain control on the same tight engine does
+;; compact. A migration of a materialized table likewise retains its rows without charging the
+;; cut-key set, whether it's staged or replayed; the mapped charge is pinned in the pressure group.
+(def- g-stor-unknown-search () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "items" 'local 20000)) 2 500000 7 "SALT0001"))
+          (e1 (write (eng0 cr) (puts 1 8 (fill-b 65 12000))))
+          (ck (ckpt e1 1))
+          (:let loose (guard-open cr e1 (seg-of ck) 0))
+          (:check (res/ok-p loose))
+          (:let r0 (match loose ((res/Ok e) e) (_ e1)))
+          (:let headroom (fx- 500000 (fx- (fx+ (hl-live r0) (en/snap-del-room (en/engine-pub-snap r0) 1)) 1)))
+          (q (guard-open cr e1 (seg-of ck) headroom))
+          (:let m (sg/make-manifest 2 2 2 500000 (en/dbsnap-schema-fp (en/engine-pub-snap e1)) 1 1 9 2 nil
+                                    (stor-search-segs e1)
+                                    (list (mut-log 1 "SALT0001" 1 9) (mut-log 2 "SALT0002" 10 0))))
+          (rw (guard-promote q m))
+          (:check (and (not (null (en/tablesnap-seg-view (tbl1 rw))))
+                       (fx> (en/tablesnap-pinned-seg-bytes (tbl1 rw)) 0)))
+          (plain (guard-promote q (guard-manifest cr 10 9)))
+          (:check (null (en/tablesnap-seg-view (tbl1 plain))))
+          ;; Search compaction materializes this table with the whole three-key cut set. Its
+          ;; migration then has no view, so those keys add nothing to the retained old table.
+          (cr2 (create (list (mk-tbl 1 "items" 'local 20000)) 2 110000 7 "SALT0001"))
+          (f1 (write (eng0 cr2) (puts 1 3 (fill-b 65 12000))))
+          (ck2 (ckpt f1 1))
+          (:let b (fill-b 66 12000))
+          (s0 (open-listed (gen0 cr2) 35000 f1 (en/engine-listed-logs f1) (stor-search-segs f1) (en/engine-log-sizes f1) 1 0 1 nil))
+          (s1 (en/eng-load-row-segment s0 (seg-of ck2)))
+          (s2 (stor-replay s1 2 (del1 1)))
+          (s3 (stor-replay s2 3 (put1 2 b)))
+          (s4 (stor-replay s3 4 (put1 3 b)))
+          (s5 (stor-replay s4 5 (put1 2 b)))
+          (:let ts (tbl1 s5))
+          (:check (and (null (en/tablesnap-seg-view ts)) (fx= (len (en/tablesnap-tombstones ts)) 3)))
+          (sm (mig s5 1 (c-tag) 3 (l32)))
+          (:check (fx= (hl-ret (held sm))
+                       (fx+ (en/dbsnap-total-live-bytes (en/engine-pub-snap s5))
+                            (en/tablesnap-chunk-heap-bytes ts))))
+          (r6 (en/eng-apply-replay-frame-opt s5 (lg/ADML-OP-MIGRATE) 6 (pay-of sm) t t)))
+    (and (null (en/tablesnap-seg-view (tbl1 r6))) (has (en/tablesnap-tombstones (tbl1 r6)) 1)
+         (fx= (en/dbsnap-schema-version (en/engine-pub-snap r6)) 2))))
+
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
   (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
@@ -500,4 +1183,5 @@
                     g-mut-failed-gen g-mut-cutover-log g-mut-rebase-unflushed g-mut-loaded-ckpt-id
                     g-mut-attach-format g-state-transition-bugs g-diagnostics-accounting g-open-promote-bounds
                     g-commit-poison-bounds g-migrate-order g-promote-before-room g-rebase-frontiers
-                    g-rebase-identity) 1))
+                    g-rebase-identity g-stor-search-tombstones g-stor-mapped-accounting g-stor-reopen-contract g-stor-snapshot-identity g-stor-pressure g-stor-boundaries g-stor-short-segment g-stor-mapped-capacity
+                    g-stor-decode-scratch g-stor-search-replay g-stor-search-promote g-stor-search-migration g-stor-tomb-cycles g-stor-unknown-search) 1))

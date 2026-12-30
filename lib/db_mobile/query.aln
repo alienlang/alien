@@ -506,10 +506,11 @@
            (keys (cond (scan rc) ((or direct point) 0) (t (en/tablesnap-delta-count ts))))
            (pred-w (fx+ leaf-w per-w))
            (row-w (if (or scan (and (null sv) (not direct))) pred-w (fx+ pred-w (QRY-MIN-COL-WIDTH))))
-           ;; A scan pays for every physical row, overlay row and tombstone, even if none is live or fits max-rows.
+           ;; A scan pays for every physical row and overlay row, even if none is live or fits max-rows. It pays for
+           ;; tombstones only beside a segment, because a materialized scan never reads the cut-key set.
            (td (if (and scan sv) (rsv/row-seg-find-table sv tid) nil))
            (phys (if (null td) 0 (rsv/rowsegtabledir-nrows td)))
-           (scan-n (if scan (fx+ (fx+ phys (en/tablesnap-delta-count ts)) (map-len tombs)) 0)))
+           (scan-n (if scan (fx+ (fx+ phys (en/tablesnap-delta-count ts)) (if (null td) 0 (map-len tombs))) 0)))
        (bind (work heap)
              (chk-sbud keys est-n row-w (if point 0 sort-w)
                        (cd/add-u60 (cd/add-u60 lit-w fixed-w) (fx* scan-n (QRY-MIN-COL-WIDTH))) per-h

@@ -12,6 +12,9 @@
 (import db_mobile.verified_view :as vv)
 (import db_mobile.engine :as en)
 (import db_mobile.query :as qr)
+(import db_mobile.log :as lg)
+(import step_cases.engine_rows :only (steps ok-str mk-tbl del1 puts dels tbl1 c-tag))
+(import step_cases.engine_kit :only (create eng0 gen0 open-listed write pay-of ckpt seg-of mig l32))
 
 ;; Bind successful setup or query results, failing the enclosing check on error.
 (defmacro with-ok (bindings body)
@@ -1089,11 +1092,48 @@
                 (pks-are c nil) (not (qr/qryresult-has-more c))
                 (fx<= (qr/qryresult-work-charged c) 100))))))
 
+;; A materialized scan never reads the cut-key set, so an empty search-listed table that still
+;; carries 200 tombstones scans for no tombstone work at all. The mapped control really does merge
+;; those tombstones with its 200 physical rows: 400 keys at 16 units each is its exact boundary,
+;; and half that budget refuses it. The migration is what materializes the first table, after a
+;; replay delete of all but one row and before a replay delete of the last one.
+(def- scan-tombstones-p () -> bool
+  (steps ((cr (create (list (mk-tbl 1 "items" 'local 256)) 2 500000 7 "SALT0001"))
+          (e1 (write (eng0 cr) (puts 1 200 "x")))
+          (ck (ckpt e1 1))
+          (:let segs (append (en/engine-listed-segs e1)
+                             (list (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" 100 0 1 1 1))))
+          (:let del-pay (lambda ((ops (list cd/WriteOp))) -> str (ok-str (cd/admw-encode ops))))
+          (s0 (open-listed (gen0 cr) 0 e1 (en/engine-listed-logs e1) segs (en/engine-log-sizes e1) 1 0 1 nil))
+          (s1 (en/eng-load-row-segment s0 (seg-of ck)))
+          (s2 (en/eng-apply-replay-frame-opt s1 (lg/ADML-OP-WRITE) 2 (del-pay (dels 1 199)) t t))
+          (sm (mig s2 1 (c-tag) 3 (l32)))
+          (s3 (en/eng-apply-replay-frame-opt s2 (lg/ADML-OP-MIGRATE) 3 (pay-of sm) t t))
+          (s4 (en/eng-apply-replay-frame-opt s3 (lg/ADML-OP-WRITE) 4 (del-pay (del1 200)) t t))
+          (r0 (open-listed (gen0 cr) 0 e1 (en/engine-listed-logs e1) (en/engine-listed-segs e1) (map) 1 0 1 t))
+          (r1 (en/eng-load-row-segment r0 (seg-of ck)))
+          (r2 (en/eng-apply-replay-frame-opt r1 (lg/ADML-OP-WRITE) 2 (del-pay (dels 1 200)) t t))
+          (:let sid (qr/make-snapid 1 1))
+          (:let scan (lambda ((e en/Engine) (w i64)) -> (res/Result qr/QryResult qr/QryErr)
+                       (unpaged (en/engine-pub-snap e) sid 1 (qr/AccScan) (qr/QPredTrue) nil
+                                (qr/make-qrybudget w 1000000 10)))))
+    (and (null (en/tablesnap-seg-view (tbl1 s4))) (not (null (en/tablesnap-seg-view (tbl1 r2))))
+         (fx= (en/tablesnap-row-count (tbl1 s4)) 0) (fx= (en/tablesnap-row-count (tbl1 r2)) 0)
+         (fx= (en/tablesnap-delta-count (tbl1 s4)) 0)
+         (fx= (map-len (en/tablesnap-tombstones (tbl1 s4))) 200)
+         (fx= (map-len (en/tablesnap-tombstones (tbl1 r2))) 200)
+         (with-ok ((empty (scan s4 1)) (mapped (scan r2 6400)))
+           (and (null (qr/qryresult-rows empty)) (fx= (qr/qryresult-work-charged empty) 0)
+                (null (qr/qryresult-rows mapped)) (fx= (qr/qryresult-work-charged mapped) 6400)
+                (code-is (scan s4 3200) 0) (code-is (scan r2 3200) 5)
+                (code-is (scan r2 6399) 5))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (let ((snap (mk-fixture-snap)))
     (cond
       ((null snap) 99)
+      ((not (scan-tombstones-p)) 37)
       ((not (error-contract-p)) 25)
       ((not (default-contract-p)) 26)
       ((not (boolean-comparisons-p)) 27)
