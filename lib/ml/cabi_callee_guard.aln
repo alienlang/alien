@@ -1,18 +1,16 @@
 ;;; lib/ml/cabi_callee_guard.aln -- Assembly guards that check the callee-saved register contract of C ABI functions.
 ;;;
-;;; An Alien program reloads its values after a C call, so it does not notice a callee that lost a callee-saved register. A C caller notices only if its compiler
-;;; happened to keep a live value in that register. A guard always notices. guard_NAME takes the arguments of NAME, fills every callee-saved register with a known
-;;; value, calls the function, and traps unless each of them and the stack pointer came back intact. The trap is a signal, so it cannot be mistaken for an exit status.
+;;; An Alien caller reloads after a C call, and a C caller notices a lost callee-saved register only when it kept
+;;; a live value there, so a guard checks every one on every call. guard_NAME fills them with known values, calls NAME,
+;;; and traps unless they and the stack pointer return intact. The trap is a signal, not an exit status.
 ;;;
-;;; The guards are assembly text from this module, not compiled code. They stay an independent check when one compiler made both the caller and the callee. They
-;;; know nothing about argument types, so they do not check that the two sides agree on those.
+;;; The guards are assembly text, not compiled code, so they stay independent when one compiler made both sides. They
+;;; know nothing about argument types and don't check that the sides agree on those.
 ;;;
-;;; Registers: rbx, rbp and r12 to r15 on x86-64 System V, x19 to x29 and d8 to d15 on AArch64 Linux and Apple. Integer, pointer and floating point arguments and
-;;; results pass through unchanged, with up to 64 bytes of arguments on the stack. Every guard unconditionally copies a fixed 64-byte window above the caller's stack
-;;; arguments (even for functions with fewer or zero stack arguments), so callers must ensure that 64 bytes above the stack argument area are readable.
+;;; Registers: rbx, rbp, r12-r15 on x86-64; x19-x29 and d8-d15 on AArch64. Arguments and results pass through, with up
+;;; to 64 stack bytes. Every guard copies a fixed 64-byte window above the stack arguments, so those bytes must be readable.
 ;;;
-;;; Use: declare "guard_NAME" in the calling program, link it with the object that build-guards writes, then let check-guard-faults prove that the program
-;;; reaches every guard and that no lost register goes unseen.
+;;; Use: declare guard_NAME, link the build-guards object, then let check-guard-faults reach every guard.
 
 (module ml.cabi_callee_guard
   (import sh :as sh)
@@ -29,7 +27,8 @@
 
   (def- x64? ((target str)) -> bool (equal target "x86-64-linux"))
 
-  ;; x86-64 guard. rbp holds the stack pointer during the call, so one comparison checks both. No argument register changes before the call and no result register after it. Each push of 120(%rsp) copies one stack argument word, last word first.
+  ;; x86-64 guard. rbp holds the stack pointer during the call, so one comparison checks both. No argument register changes
+  ;; before the call and no result register after it. Each push of 120(%rsp) copies one stack argument word, last word first.
   (def- x64-guard ((name str) (symbol str) (fault str)) -> str
     (let* ((saved (list 12 13 14 15))
            (value (lambda ((r i64)) -> str (cat "$0x5a5a0001000000" (str r))))
@@ -51,14 +50,15 @@
   (def- a64-value ((dst str) (r i64)) -> str
     (cat "  movz " dst ", #0x5a5a, lsl #48\n  movk " dst ", #" (str r) "\n"))
 
-  ;; Stores or loads (op stp or ldp) all nine register pairs at x29: x19 to x28, then the low halves of v8 to v15, which are the part that a callee must keep.
+  ;; Stores or loads (op stp or ldp) all nine register pairs at x29: x19 to x28, then the low halves of v8 to v15, which are the
+  ;; part that a callee must keep.
   (def- a64-pairs ((op str)) -> str
     (let ((row (lambda ((bank str) (r i64) (off i64)) -> str
             (cat "  " op " " bank (str r) ", " bank (str (fx+ r 1)) ", [x29, #" (str off) "]\n"))))
       (cat (lines (list 19 21 23 25 27) (lambda ((r i64)) -> str (row "x" r (fx- (fx* r 8) 136))))
            (lines (list 8 10 12 14) (lambda ((r i64)) -> str (row "d" r (fx+ (fx* r 8) 32)))))))
 
-  ;; AArch64 guard; us is the symbol prefix of the object format. x29 holds the frame address during the call. x9 and x10 carry neither arguments nor results. d8 to d15 hold values 30 to 37.
+  ;; AArch64 guard; us prefixes symbols, x29 holds the frame, x9 and x10 are free, and d8 to d15 hold 30 to 37.
   (def- a64-guard ((name str) (symbol str) (us str) (fault str)) -> str
     (let* ((gprs (list 19 20 21 22 23 24 25 26 27 28)) (fprs (list 8 9 10 11 12 13 14 15))
            (check (lambda ((reg str) (r i64)) -> str (cat (a64-value "x9" r) "  cmp " reg ", x9\n  b.ne 1f\n"))))
@@ -92,13 +92,13 @@
   (def build-guards ((cc (list str)) (target str) (guards (list (pair str str))) (obj str)) -> bool (!io !fs !exec !try)
     (assemble cc target guards "" "" obj))
 
-  ;; True for the raw sys-exec status of a program that a guard stopped: SIGILL from ud2, SIGTRAP from brk. A signal is a negative status there, so an ordinary exit with 132 or 133 does not count.
+  ;; True for the raw sys-exec status of a program that a guard stopped: SIGILL from ud2, SIGTRAP from brk. A signal is a
+  ;; negative status there, so an ordinary exit with 132 or 133 does not count.
   (def guard-trapped? ((target str) (status i64)) -> bool (fx= status (if (x64? target) -4 -5)))
 
-  ;; The command that runs argv with core dumps stopped, for a program that is meant to trap. The core limit has to be 1 byte, not 0: when
-  ;; /proc/sys/kernel/core_pattern starts with a `|`, the kernel ignores a limit of 0 and hands every crash to a program, which can take a second per trap,
-  ;; while it writes nothing for 1 byte. Setting 0 here would also undo the 1-byte limit that a test runner already set for the whole suite. Where prlimit is
-  ;; missing, as on macOS, a limit of 0 does stop a core file, so that stays the fallback. The signal a trap dies of doesn't change either way.
+  ;; Runs argv with core dumps stopped, for a program meant to trap. The limit is 1 byte, not 0, because a piped
+  ;; core handler ignores 0 and can take a second per crash, while 1 byte writes nothing. Without prlimit, as on
+  ;; macOS, 0 does stop a core file, so that stays the fallback.
   (def no-core-argv ((argv (list str))) -> (list str)
     (append (list "/bin/sh" "-c" "/usr/bin/prlimit --core=1: --pid $$ 2>/dev/null || ulimit -c 0; exec \"$@\"" "sh") argv))
 
@@ -124,8 +124,8 @@
             (if (guard-trapped? target status) (faults-from cc target guards link run dir faults (fx+ k 1) n)
               (cat "guard_" name " did not trap (status " (str status) ") on" fault)))))))
 
-  ;; Proves that a program calls every function in guards through its guard, and that the guards see the loss of each callee-saved register and of the stack pointer. link holds the objects and linker options of the program without its guards, run a command to start it with,
-  ;; such as an emulator, or nil. Returns "" or what went unseen.
+  ;; Proves that a program calls every function in guards through its guard and that each lost callee-saved register
+  ;; or stack pointer is seen. link omits the guards; run may start an emulator. Returns "" or what went unseen.
   (def check-guard-faults ((cc (list str)) (target str) (guards (list (pair str str))) (link (list str)) (run (list str)) (dir str))
       -> str (!io !fs !exec !try)
     (let* ((faults (losses target)) (g (length guards)) (f (length faults)))

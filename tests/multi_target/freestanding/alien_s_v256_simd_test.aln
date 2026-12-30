@@ -615,18 +615,28 @@
 (def- leaf-args ((name str)) -> (list str)
   (if (equal name "ffi") (list "--allow-extern-c") (list "--allow-bounded-recursion")))
 
+;; The soft and hard core limits a shell prints for itself.
+(def- v256-core-argv () -> (list str)
+  (list "/bin/sh" "-c" "/usr/bin/prlimit --core --pid $$ --noheadings --output SOFT,HARD"))
+
 ;; The suite traps hundreds of processes on purpose, so the core limit they run under decides whether it takes
-;; seconds or minutes. This checks the wrapper itself, starting from the 0 that a piped core dump handler
-;; ignores (soft only, since a plain `ulimit -c 0` also zeroes the hard limit): what comes out has to be 1 byte,
-;; unless a hard limit of 0 leaves no room to raise it.
+;; seconds or minutes. This checks the wrapper itself, and it reads the hard limit first because that can't be
+;; judged from the result: a plain `ulimit -c 0` zeroes the hard limit too, so the old wrapper and a broken
+;; prlimit both print "0 0", which looks exactly like a host that arrived with no room to raise the soft limit.
+;; Only a host that really arrived that way gets a pass at 0. Everywhere else the wrapper, starting from the
+;; soft 0 that a piped handler ignores, has to produce 1 byte and leave the hard limit alone.
 (def- check-no-core () -> bool (!io !fs-ro !exec)
   (if (not (sh/exec-p "/usr/bin/prlimit"))
-    t
-    (let* ((inner (guard/no-core-argv (list "/bin/sh" "-c" "/usr/bin/prlimit --core --pid $$ --noheadings --output SOFT,HARD")))
-           (r (run-rc (append (list "/bin/sh" "-c" "ulimit -S -c 0; exec \"$@\"" "sh") inner)))
+    (progn (print "[NOTE] /usr/bin/prlimit not found, so trapping programs fall back to ulimit -c 0") t)
+    (let* ((b (run-rc (v256-core-argv)))
+           (bw (s/split-ws (cdr b)))
+           (r (run-rc (append (list "/bin/sh" "-c" "ulimit -S -c 0; exec \"$@\"" "sh") (guard/no-core-argv (v256-core-argv)))))
            (w (s/split-ws (cdr r))))
-      (ck (cat "trapping programs run with a 1-byte core limit (got " (s/trim (cdr r)) ")")
-          (and (fx= (car r) 0) (fx= (len w) 2) (or (equal (nth 0 w) "1") (equal (nth 1 w) "0")))))))
+      (ck (cat "trapping programs get a 1-byte core limit when the host allows one (incoming " (s/trim (cdr b)) ", got " (s/trim (cdr r)) ")")
+          (and (fx= (car b) 0) (fx= (car r) 0) (fx= (len bw) 2) (fx= (len w) 2)
+               (if (equal (nth 1 bw) "0")
+                 (equal w bw)
+                 (and (equal (nth 0 w) "1") (equal (nth 1 w) (nth 1 bw)))))))))
 
 ;; Run the kernel bounds traps: each case runs in its own process and must die with SIGILL (status -4).
 (def- v256-run-bounds ((exe-prefix str) (cases i64) (i i64)) -> bool (!io !exec)
