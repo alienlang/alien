@@ -2,17 +2,39 @@
 ;;;
 ;;; ABI: rows, num_src, width and edges are signed counts in [0, 2^30]. The caller supplies live spans for
 ;;; rowptr[rows+1], indices[edges], src[num_src*width], out[rows*width] and, for the weighted operation,
-;;; weights[edges]. CSR offsets and indices are 32-bit; weights are passed as their raw IEEE f32 words.
-;;; Even for zero sizes, all pointers must be non-null. out must not overlap any input's used byte range.
-;;; Inputs may alias each other but must stay immutable until return. A rejected call returns -1 without
-;;; writing; a successful call returns 0. Linux reads ALIEN_NO_AVX512=1 on the module's first CPU check.
+;;; weights[edges]. Offsets and indices are u32 words, so an index such as 0xffffffff is simply at or above
+;;; num_src and gets rejected; there are no signed or 64-bit index forms. Weights use their raw IEEE f32
+;;; words. Every pointer must be non-null, even for zero sizes, but no pointer needs any particular
+;;; alignment. Inputs may alias each other when they stay immutable until return.
 ;;;
-;;; Both paths fold in CSR order in f32. Weighted aggregation rounds multiply and add separately and skips
-;;; both signs of zero weight, without reading the corresponding features. Max uses the x86 max rule:
-;;; if either operand is NaN or the values compare equal, take the newer operand (including signed zeros).
-;;; An empty segment writes +0.0 for every operation. Width zero still validates the entire CSR.
+;;; Validation checks the dimensions, nulls and byte ranges before it reads the CSR, and it then validates
+;;; the whole CSR even at width zero, at zero edges and behind zero weights. The output must be disjoint
+;;; from every declared input span, down to the last byte, and a span whose end reaches or passes 2^64
+;;; counts as wrapping and gets rejected. Because all of this finishes before either implementation runs,
+;;; a rejected call returns -1 without writing anything; a successful call returns 0.
+;;;
+;;; There is no init entry point and no mode to get wrong. The compiler's CPU guard caches its decision on
+;;; the module's first check, which v512_gnn_has_avx512 also performs, so changing the environment after
+;;; that check can't change dispatch. On Linux, exactly ALIEN_NO_AVX512=1 before the first check selects
+;;; the scalar path. Widths above one use masked 16-lane vectors when the guard holds; width one stays
+;;; scalar on every host.
+;;;
+;;; Scope: the accuracy and path-agreement promises assume the default IEEE-754 floating-point environment,
+;;; with round-to-nearest-even and FTZ/DAZ off. Both paths fold each lane in CSR order in f32, so each step
+;;; rounds to within half an ulp for finite, non-overflowing arithmetic, although cancellation rules out a
+;;; fixed relative bound against a real-valued reduction. Weighted aggregation rounds its multiply and add
+;;; separately. Mean divides in f32 by the f32-rounded degree, which matters only past 2^24 edges in one
+;;; segment. Max follows the x86 rule: when either operand is a NaN or the values compare equal, it takes
+;;; the newer operand, including signed zeros and a signaling NaN, whose bits it returns untouched. An empty
+;;; segment writes +0.0 for every operation. Either sign of zero weight skips the source read entirely, and
+;;; masked tail lanes zero the features and the weight alike, so padding sNaNs and infinities
+;;; can't reach the arithmetic. Real operands still take part in IEEE arithmetic and may trap when traps
+;;; are live, with trap order and partial output differing between paths. The set of floating-point
+;;; exception flags isn't part of the contract, and neither are the payloads of arithmetic NaN results.
+;;; Outside this scope, only argument validation and memory safety are promised.
 
-;; Returns 1 for intersecting half-open byte ranges or an unsigned end-address wrap, otherwise 0.
+;; Returns 1 for intersecting half-open byte ranges, or an end that reaches or passes 2^64, otherwise 0.
+;; The wrap test runs before the empty test, so a wrapping span loses even against an empty neighbour.
 (def v512_gnn_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
   (if (or (u> an (- -1 a)) (u> bn (- -1 b))) (return 1))
   (if (or (= an 0) (= bn 0)) (return 0))
@@ -106,7 +128,7 @@
       (set! r (+ r 1))))
   (return 0))
 
-;; Validates even empty work, and calls the vector leaf only under the compiler's CPU guard.
+;; Validates even empty work, and calls the vector leaf only above width one and under the CPU guard.
 (def- gnn-dispatch ((rows i64) (num_src i64) (width i64) (edges i64)
                     (rowptr (ptr u32)) (indices (ptr u32)) (weights (ptr u32))
                     (src (ptr f32)) (out (ptr f32 mut)) (op i64)) -> i64
