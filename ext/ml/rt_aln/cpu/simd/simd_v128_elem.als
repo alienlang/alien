@@ -1,15 +1,46 @@
 ;;; Portable four-lane f32 elementwise kernels and fused add + RMSNorm.
 ;;; Baseline SSE2 on x86-64 and NEON on AArch64; the host enables FP/SIMD.
-;;; No environment access or writable dispatch state. The host passes the
-;;; token from v128_elem_init to each kernel (use off=1 for ALIEN_NO_SIMD=1).
+;;; Build with --allow-fp-simd --verify-ir and exactly one address selector:
+;;;
+;;;   --quoted-def v128-elem-x64 for --target x86-64-linux and x86-64-none
+;;;   --quoted-def v128-elem-a64 for --target aarch64-linux and aarch64-none
+;;;
+;;; Typed Alien-S has no arch-id query, so the caller picks address validation
+;;; at compile time and the selector must match --target. Omitting the
+;;; selector fails closed, because the file then contains no leaves. No
+;;; environment access or writable dispatch state. The host passes the token
+;;; from v128_elem_init to each kernel (use off=1 for ALIEN_NO_SIMD=1).
 ;;; Pointers designate accessible f32 spans; unaligned pointers work cleanly.
 ;;; Invalid lengths, nulls, wrapped endpoints and forbidden overlaps return -1
 ;;; before any access, even for empty work. Read-only inputs may overlap.
-;;; On AArch64, validation ignores the top byte and bounds endpoints by 2^56;
-;;; memory accesses retain the original tagged pointers. Different tags are
-;;; not exact aliases. x86-64 retains its full unsigned address checks.
-;;; Build with --quoted-def v128-elem-x64 or --quoted-def v128-elem-a64:
-;;; the compiler's quoted-source selector supplies the target address policy.
+;;;
+;;; The x86-64 selector keeps the full unsigned address checks. Null means
+;;; the address itself is zero and the exported overlap checker refuses it
+;;; even for an empty range, no range may wrap past 2^64, and different top
+;;; bytes are different memory.
+;;;
+;;; The AArch64 selector applies Top Byte Ignore (TBI), where the hardware
+;;; ignores bits[63:56]. Android MTE and HWASan tags such as 0xb4 and 0xb5
+;;; live in that byte, so validation untags every address copy with AND
+;;; 0x00ffffffffffffff before the null, endpoint and overlap tests below.
+;;; Untagged zero counts as null and is refused even for empty work. A span
+;;; or checked range may end exactly at 2^56, but one byte past that limit
+;;; is refused. The same low 56 bits under 0xb4 versus 0xb5, or 0xb4 versus
+;;; untagged, are the same memory for overlap and for the RMSNorm output
+;;; distinctness check. Memory accesses keep the caller's original tagged
+;;; pointer, because only the validation copies are untagged. Different
+;;; tags are still not exact aliases: an in-place operand must use the
+;;; identical tagged pointer, since a second tag for one allocation need
+;;; not be the tag the hardware accepts for it.
+;;;
+;;; A wrong selector is unsafe, not merely strict. The x64 definitions on
+;;; AArch64 would accept a tagged null, treat differently tagged aliases as
+;;; disjoint and then overwrite an unread input, and accept a span crossing
+;;; 2^56 whose accesses wrap in the low 56 bits. The a64 definitions on
+;;; x86-64 would strip meaningful high bits, reject valid high ranges, and
+;;; conflate distinct addresses. Only the test suite builds the a64
+;;; definitions for an x86-64 host, and only so synthetic validation calls
+;;; can run natively there.
 ;;;
 ;;; FP: ordinary arithmetic can raise IEEE exceptions on active operands.
 ;;; Abs/neg preserve payload bits, min/max/ReLU/clamp use integer lane ordering
@@ -40,7 +71,15 @@
 (def v128_elem_has_simd ((simd i64)) -> i64
   (return (if (= simd 1) 1 0)))
 
-;; Only exact aliases are permitted for a writable and a read-only span.
+;; Validated spans go through the selected policy's exported checker, so the
+;; untagging, null and endpoint rules exist once and no kernel can drift
+;; from them. Spans reach here only after elem-span-ok, so the checker can
+;; answer just 0 or 1; empty spans never overlap.
+(def- elem-overlap ((a u64) (an i64) (b u64) (bn i64)) -> i64
+  (return (call-leaf v128_elem_check_overlap a an b bn)))
+
+;; Only identical pointers are permitted as an exact writable/read-only
+;; alias. The same low bits under another tag reach the overlap check.
 (def- elem-partial ((a u64) (b u64) (bytes i64)) -> i64
   (return (if (= a b) 0 (call-leaf elem-overlap a bytes b bytes))))
 
@@ -431,46 +470,49 @@
     (return 0)))
   ))
 
-;; x86-64 retains unsigned 64-bit validation, including synthetic high spans.
+;; Full 64-bit address validation for x86-64 targets.
 (def v128-elem-x64-policy ()
   '(
-;; Check full unsigned half-open spans; the endpoint 2^64 is unrepresentable.
+;; Check full unsigned half-open ranges. Null is invalid even when its range
+;; is empty, matching every kernel, and the endpoint 2^64 is unrepresentable,
+;; so a range that reaches it has wrapped.
 (def v128_elem_check_overlap ((a u64) (an i64) (b u64) (bn i64)) -> i64
-  (if (or (< an 0) (< bn 0)) (return -1))
+  (if (or (= a 0) (= b 0) (< an 0) (< bn 0)) (return -1))
   (let ((ae u64 (+ a an)) (be u64 (+ b bn)))
     (if (or (u< ae a) (u< be b)) (return -1))
     (return (if (and (> an 0) (> bn 0) (u< a be) (u< b ae)) 1 0))))
 ;; Check a bounded nonnegative count in elements, before byte multiplication.
 (def- elem-span-ok ((a u64) (n i64)) -> i64
   (return (if (and (!= a 0) (u<= n (shr (bit-xor a -1) 2))) 1 0)))
-;; The caller has validated both endpoints; empty spans never overlap.
-(def- elem-overlap ((a u64) (an i64) (b u64) (bn i64)) -> i64
-  (return (if (and (> an 0) (> bn 0) (u< a (+ b bn)) (u< b (+ a an))) 1 0)))
 ;; Compare full 64-bit addresses for distinctness even when a span is empty.
 (def- elem-same ((a u64) (b u64)) -> i64
   (return (if (= a b) 1 0)))
   ))
 
-;; AArch64 strips only the top byte for validation, never for memory access.
+;; Top Byte Ignore address validation for AArch64 targets. These helpers
+;; untag only their own address copies; kernel accesses keep the caller's
+;; original tagged pointers.
 (def v128-elem-a64-policy ()
   '(
-;; Strip tags before null, endpoint and overlap checks. A half-open endpoint
-;; may equal 2^56, but neither range may cross into its tag byte.
+;; Untag both bases before any test, because the hardware ignores the top
+;; byte. Untagged zero is null even for an empty range, and comparing each
+;; length with the room below 2^56 allows an end exactly there while
+;; refusing one byte more, without forming a wrapping end address.
 (def v128_elem_check_overlap ((a u64) (an i64) (b u64) (bn i64)) -> i64
   (if (or (< an 0) (< bn 0)) (return -1))
-  (let ((x u64 (bit-and a 0x00ffffffffffffff)) (y u64 (bit-and b 0x00ffffffffffffff)))
-    (if (or (= x 0) (= y 0) (u> an (- 72057594037927936 x))
-            (u> bn (- 72057594037927936 y))) (return -1))
-    (return (if (and (> an 0) (> bn 0) (u< x (+ y bn)) (u< y (+ x an))) 1 0))))
-;; Normalize before null and element-space checks, without touching access pointers.
+  (let ((ua u64 (bit-and a 0x00ffffffffffffff)) (ub u64 (bit-and b 0x00ffffffffffffff)))
+    (if (or (= ua 0) (= ub 0) (u> an (- 0x0100000000000000 ua))
+            (u> bn (- 0x0100000000000000 ub))) (return -1))
+    (return (if (and (> an 0) (> bn 0) (u< ua (+ ub bn)) (u< ub (+ ua an))) 1 0))))
+;; Untag the declared base before the null test, so a tagged null fails even
+;; when the work is empty. Shifting the room below 2^56 down to elements
+;; allows a span ending exactly there and refuses one byte past it, before
+;; any byte multiplication could overflow.
 (def- elem-span-ok ((a u64) (n i64)) -> i64
-  (let ((x u64 (bit-and a 0x00ffffffffffffff)))
-    (return (if (and (!= x 0) (u<= n (shr (- 72057594037927936 x) 2))) 1 0))))
-;; Already-validated spans overlap by their low 56-bit addresses, not tags.
-(def- elem-overlap ((a u64) (an i64) (b u64) (bn i64)) -> i64
-  (let ((x u64 (bit-and a 0x00ffffffffffffff)) (y u64 (bit-and b 0x00ffffffffffffff)))
-    (return (if (and (> an 0) (> bn 0) (u< x (+ y bn)) (u< y (+ x an))) 1 0))))
-;; Compare low 56-bit addresses so distinct tags on the same base fail even for empty work.
+  (let ((up u64 (bit-and a 0x00ffffffffffffff)))
+    (return (if (and (!= up 0) (u<= n (shr (- 0x0100000000000000 up) 2))) 1 0))))
+;; Compare low 56-bit addresses so distinct tags on one base fail the
+;; RMSNorm output distinctness check even for empty work.
 (def- elem-same ((a u64) (b u64)) -> i64
   (return (if (= (bit-and a 0x00ffffffffffffff) (bit-and b 0x00ffffffffffffff)) 1 0)))
   ))
